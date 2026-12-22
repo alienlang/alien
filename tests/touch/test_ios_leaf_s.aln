@@ -1,0 +1,640 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_ios_leaf_s.aln -- 5-target ELF64 + Mach-O64 binary audit, AArch64 x18/x28
+;;; disassembly check, C99/C11 --emit-header parity, 3-mode shared-library 0 JUMP_SLOT + hidden-
+;;; visibility check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_ios_leaf_s.aln` (Wave 4C).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Walk upward from `dir` looking for `lib/touch/am_ios_leaf_s.aln`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "lib/touch/am_ios_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a host binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
+(def- rd-u16 ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; Read little-endian unsigned 32-bit integer from byte string `bs` at offset `off`.
+(def- rd-u32 ((bs str) (off i64)) -> i64
+  (fxor (rd-u16 bs off) (fxshl (rd-u16 bs (fx+ off 2)) 16)))
+
+;; Read little-endian unsigned 64-bit integer from `bs` at `off`; fail closed (-1) if bits 60..63 are set.
+(def- rd-u64 ((bs str) (off i64)) -> i64
+  (let ((hi (rd-u32 bs (fx+ off 4))))
+    (if (fx> hi 268435455) -1 (fxor (rd-u32 bs off) (fxshl hi 32)))))
+
+;; Advance index `p` in `bs` until NUL byte or `lim`.
+(def- cstr-end ((bs str) (p i64) (lim i64)) -> i64
+  (if (or (fx>= p lim) (fx= (byte bs p) 0)) p (cstr-end bs (fx+ p 1) lim)))
+
+;; Extract NUL-terminated ASCII string from `bs` starting at `off` bounded by `lim`.
+(def- cstr-at ((bs str) (off i64) (lim i64)) -> str
+  (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
+
+;; Return the canonical list of all 18 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
+(def- expected-leaf-names () -> (list str)
+  (list "am_ios_s_index_get" "am_ios_s_index_op" "am_ios_s_index_rehash" "am_ios_s_grow_cap"
+        "am_ios_s_pending_rm" "am_ios_s_pending_op" "am_ios_s_node_find" "am_ios_s_tree_walk"
+        "am_ios_s_node_life" "am_ios_s_children_op" "am_ios_s_node_op" "am_ios_s_sat_add"
+        "am_ios_s_validate_lazy" "am_ios_s_pass1_prop" "am_ios_s_pass1_scroll" "am_ios_s_check_present"
+        "am_ios_s_validate_misc" "am_ios_s_ammq_op"))
+
+;; Map `nm` to its index 0..17 in `names`, or -1 if unexpected.
+(def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
+  (cond
+    ((null names) -1)
+    ((equal nm (car names)) idx)
+    (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
+
+;; Mark `nm` in 18-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
+(def- mark-leaf-sym ((nm str) (seen i64)) -> i64
+  (let ((b (leaf-bit nm (expected-leaf-names) 0)))
+    (if (fx< b 0)
+      -1
+      (let ((bit (fxshl 1 b)))
+        (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
+
+;; Walk Mach-O64 LC_SYMTAB nlist_64 entries: verify 0 N_UNDF and exact 18 N_PEXT|N_EXT|N_SECT `_am_ios_s_*` leaves.
+(def- scan-macho-syms ((bs str) (symoff i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
+  (if (fx>= i nsyms)
+    seen
+    (let* ((e (fx+ symoff (fx* i 16)))
+           (n-strx (rd-u32 bs e))
+           (n-type (byte bs (fx+ e 4)))
+           (is-stab (not (fx= (fxand n-type 224) 0)))
+           (kind (fxand n-type 14)))
+      (cond
+        (is-stab (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen))
+        ((fx= kind 0) -1)
+        (t (let ((nm (cstr-at bs (fx+ stroff n-strx) strend)))
+             (if (s/starts-with nm "_am_ios_s_")
+               (let ((nseen (if (and (fx= kind 14) (fx= (fxand n-type 17) 17))
+                              (mark-leaf-sym (sub nm 1 (len nm)) seen)
+                              -1)))
+                 (if (fx< nseen 0) -1 (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) nseen)))
+               (scan-macho-syms bs symoff nsyms stroff strend (fx+ i 1) seen))))))))
+
+;; Walk Mach-O64 load commands looking for LC_SYMTAB (cmd=2) and audit its symbol table.
+(def- audit-macho-cmds ((bs str) (pos i64) (cmd-end i64) (left i64)) -> i64
+  (cond
+    ((fx<= left 0) -1)
+    ((fx> (fx+ pos 8) cmd-end) -1)
+    (t
+     (let ((cmd (rd-u32 bs pos))
+           (csz (rd-u32 bs (fx+ pos 4))))
+       (cond
+         ((or (fx< csz 8) (fx> (fx+ pos csz) cmd-end)) -1)
+         ((fx= cmd 2)
+          (if (fx< csz 24)
+            -1
+            (let* ((symoff (rd-u32 bs (fx+ pos 8)))
+                   (nsyms (rd-u32 bs (fx+ pos 12)))
+                   (stroff (rd-u32 bs (fx+ pos 16)))
+                   (strsz (rd-u32 bs (fx+ pos 20)))
+                   (blen (len bs)))
+              (cond
+                ((or (fx< symoff 0) (fx< nsyms 0) (fx< stroff 0) (fx< strsz 0)
+                     (fx> symoff blen) (fx> (fx* nsyms 16) (fx- blen symoff))
+                     (fx> stroff blen) (fx> strsz (fx- blen stroff)))
+                 -1)
+                ((fx= (scan-macho-syms bs symoff nsyms stroff (fx+ stroff strsz) 0 0) 262143)
+                 0)
+                (t -1)))))
+         (t (audit-macho-cmds bs (fx+ pos csz) cmd-end (fx- left 1))))))))
+
+;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 18 STB_GLOBAL+STV_HIDDEN `am_ios_s_*` leaves.
+(def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
+  (if (fx>= i nsyms)
+    seen
+    (let* ((e (fx+ symoff (fx* i entsz)))
+           (st-name (rd-u32 bs e))
+           (st-bind (fxshr (byte bs (fx+ e 4)) 4))
+           (st-other (byte bs (fx+ e 5)))
+           (st-shndx (rd-u16 bs (fx+ e 6))))
+      (if (fx= st-shndx 0)
+        -1
+        (let ((nm (cstr-at bs (fx+ stroff st-name) strend)))
+          (if (s/starts-with nm "am_ios_s_")
+            (let ((nseen (if (and (fx= st-bind 1) (fx= (fxand st-other 3) 2))
+                           (mark-leaf-sym nm seen)
+                           -1)))
+              (if (fx< nseen 0) -1 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
+            (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
+
+;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 18 STB_GLOBAL+STV_HIDDEN leaves.
+(def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((sh (fx+ shoff (fx* i shent)))
+           (shtype (rd-u32 bs (fx+ sh 4))))
+      (if (not (fx= shtype 2))
+        (audit-elf-symtab bs shoff shent shnum (fx+ i 1))
+        (let* ((symoff (rd-u64 bs (fx+ sh 24)))
+               (symsz (rd-u64 bs (fx+ sh 32)))
+               (stridx (rd-u32 bs (fx+ sh 40)))
+               (entsz (rd-u64 bs (fx+ sh 56)))
+               (blen (len bs)))
+          (if (or (fx< symoff 0) (fx< symsz 0) (fx< entsz 24) (fx>= stridx shnum)
+                  (fx> symoff blen) (fx> symsz (fx- blen symoff)))
+            -1
+            (let* ((str-sh (fx+ shoff (fx* stridx shent)))
+                   (stroff (rd-u64 bs (fx+ str-sh 24)))
+                   (strsz (rd-u64 bs (fx+ str-sh 32))))
+              (cond
+                ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
+                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0) 262143)
+                 0)
+                (t -1)))))))))
+
+;; Verify ELF64 (fmt=0) or Mach-O64 (fmt=1) magic, arch, 0 UND, and exact 18 hidden (`STV_HIDDEN`/`N_PEXT`) leaves.
+(def- verify-obj ((obj str) (fmt i64) (want-mach i64)) -> i64 (!fs-ro)
+  (let* ((bs (read-file obj)) (blen (len bs)))
+    (cond
+      ((fx< blen 64) -1)
+      ((fx= fmt 1)
+       (let ((ncmds (rd-u32 bs 16)) (szcmds (rd-u32 bs 20)))
+         (if (or (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1)))
+                 (fx< szcmds 0) (fx> szcmds (fx- blen 32)))
+           -1
+           (audit-macho-cmds bs 32 (fx+ 32 szcmds) ncmds))))
+      ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
+      ;; ELFCLASS64 (byte 4 == 2), ELFDATA2LSB (byte 5 == 1), ET_REL (u16@16 == 1), e_machine == want-mach.
+      ((not (and (fx= (byte bs 4) 2) (fx= (byte bs 5) 1) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
+      (t (let ((shoff (rd-u64 bs 40)) (shent (rd-u16 bs 58)) (shnum (rd-u16 bs 60)))
+           (if (or (fx< shoff 0) (fx< shent 64) (fx> shoff blen) (fx> (fx* shnum shent) (fx- blen shoff)))
+             -1
+             (audit-elf-symtab bs shoff shent shnum 0)))))))
+
+;; Compile and verify each target spec `(tgt extra fmt arch)` with `--hidden`; returns -1 on fail, else 0.
+(def- run-target-specs ((alien str) (src str) (wd str) (hdr str)
+                        (xs (list (vec any))) (emit-h bool)) -> i64 (!io !fs-ro !exec)
+  (if (null xs)
+    0
+    (let* ((sp (car xs))
+           (tgt (at sp 0)) (extra (at sp 1)) (fmt (at sp 2)) (mach (at sp 3))
+           (obj (sh/path-join wd (cat "am_ios_leaf_s_" tgt ".o")))
+           (hargs (if emit-h (list "--emit-header" hdr) nil))
+           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+                        (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+           (rc (sh/exec-cmd cmd ""))
+           (vr (if (fx= (at rc 0) 0) (verify-obj obj fmt mach) -1)))
+      (if (fx< vr 0)
+        (progn (print-err (cat "[FAIL] test_ios_leaf_s target " tgt " (rc=" (str (at rc 0)) "):\n" (at rc 1) (at rc 2))) -1)
+        (progn
+          (print (cat "[OK] test_ios_leaf_s target " tgt " (" (str (len (read-file obj))) " B, 0 UND, 18 hidden)"))
+          (run-target-specs alien src wd hdr (cdr xs) nil))))))
+
+;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
+(def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
+  (let ((i (string-find text reg pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((prev (if (fx> i 0) (byte text (fx- i 1)) 32))
+             (next-i (fx+ i (len reg)))
+             (nxt (if (fx< next-i (len text)) (byte text next-i) 32))
+             (is-alnum (lambda ((c i64)) -> bool
+                         (or (and (fx>= c 48) (fx<= c 57))
+                             (and (fx>= c 65) (fx<= c 90))
+                             (and (fx>= c 97) (fx<= c 122))
+                             (fx= c 95)))))
+        (if (and (not (is-alnum prev)) (not (is-alnum nxt)))
+          t
+          (has-reg-token-p text reg (fx+ i 1)))))))
+
+;; Probe an AArch64-capable disassembler on PATH.
+(def- find-a64-objdump () -> (? str) !exec
+  (if-some (lo (find-tool "llvm-objdump"))
+    lo
+    (if-some (ao (find-tool "aarch64-linux-gnu-objdump"))
+      ao
+      (if-some (od (find-tool "objdump"))
+        (let ((ir (sh/exec-cmd (list od "--info") "")))
+          (if (and (fx= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil))
+        nil))))
+
+;; Audit AArch64 disassembly for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
+(def- audit-a64-disasm ((wd str)) -> i64 (!io !exec)
+  (if-some (aod (find-a64-objdump))
+    (let* ((ra (sh/exec-cmd (list aod "-d" (sh/path-join wd "am_ios_leaf_s_aarch64-linux.o")) ""))
+           (oa (at ra 1))
+           (ok (and (fx= (at ra 0) 0)
+                    (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
+                    (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0)))))
+      (if ok
+        (progn (print "[OK] test_ios_leaf_s (AArch64 disasm: 0 x18/x28)") 0)
+        (progn (print-err "[FAIL] test_ios_leaf_s: AArch64 disassembly touches x18/x28") -1)))
+    (progn (print "[SKIP] test_ios_leaf_s (AArch64 disasm): no AArch64-capable objdump found") 1)))
+
+;; Determine canonical Alien host target for native C11 link checks.
+(def- host-target () -> str !exec
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+          (t ""))))
+
+;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
+(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+  (let* ((src (sh/path-join wd "san_probe.c"))
+         (bin (sh/path-join wd "san_probe"))
+         (_ (write-file src "int main(void) { return 0; }\n"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+;; Prefix each relative path in `ps` with `root`.
+(def- join-paths ((root str) (ps (list str))) -> (list str)
+  (if (null ps) nil (cons (sh/path-join root (car ps)) (join-paths root (cdr ps)))))
+
+;; Build -shared -fPIC .so in one iOS reconciler build mode and verify 0 JUMP_SLOT & 0 exported am_ios_s_*.
+(def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str)
+                    (label str) (aot-only bool) (extra (list str))) -> i64 (!io !exec)
+  (let* ((so (sh/path-join wd (cat "libam_ios_" label ".so")))
+         (core (append (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                             "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                             "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                             "ext/touch/core/am_reconcile.c" "ext/touch/core/am_runtime.c"
+                             "ext/touch/core/am_vm.c")
+                       (if aot-only nil (list "ext/touch/core/am_reload.c"))))
+         (cpaths (join-paths root core))
+         (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
+                            "-Wall" "-Wextra" "-Werror"
+                            (cat "-I" (sh/path-join root "ext/touch/core"))
+                            (cat "-I" (sh/path-join root "ext/touch/ios")))
+                      (append extra (cons (sh/path-join root "ext/touch/ios/am_ios_reconciler.c")
+                                          (append cpaths (list obj "-o" so))))))
+         (cr (sh/exec-cmd cmd ""))
+         (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
+         (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
+    (cond
+      ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
+      ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
+      ((s/contains (at rr 1) "am_ios_s_")
+       (progn (print-err (cat "[FAIL] shared .so " label " has relocation for am_ios_s_*:\n" (at rr 1))) -1))
+      ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
+      ((s/contains (at sr 1) "am_ios_s_")
+       (progn (print-err (cat "[FAIL] shared .so " label " exports am_ios_s_* in dynsym:\n" (at sr 1))) -1))
+      (t 0))))
+
+;; Verify 0 JUMP_SLOT & 0 exported am_ios_s_* across DEV, RELEASE, and AOT_ONLY shared links.
+(def- check-shared-visibility ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !exec)
+  (if-some (re (find-tool "readelf"))
+    (let* ((r0 (check-one-so cc re root wd obj "dev" nil nil))
+           (r1 (if (fx= r0 0) (check-one-so cc re root wd obj "rel" nil (list "-DALIEN_TOUCH_RELEASE")) -1))
+           (r2 (if (fx= r1 0) (check-one-so cc re root wd obj "aot" t (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")) -1)))
+      (if (fx= r2 0)
+        (progn (print "[OK] test_ios_leaf_s (shared -fPIC .so dev+rel+aot: 0 JUMP_SLOT & 0 exported am_ios_s_*)") 0)
+        -1))
+    (progn (print "[SKIP] test_ios_leaf_s (shared .so visibility): readelf not found") 1)))
+
+;; Unit test C source part 1: headers, hash index, rehash, grow_cap, pending scroll ops.
+(def- unit-c-part1 ((emit-hdr str)) -> str
+  (cat
+    "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"am_ios_reconciler.h\"\n#include \"am_ios_index.h\"\n"
+    "#include \"am_ios_leaf_s.h\"\n#include \"" emit-hdr "\"\n\n"
+    "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"IOS LEAF FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
+    "static int test_index_grow_pending(void) {\n"
+    "  AmIosIndexEntry tab[16]; memset(tab, 0, sizeof(tab));\n"
+    "  /* Non-pow2 / key=0 / NULL guards */\n"
+    "  CHK(am_ios_s_index_get(NULL, 16, 1) == 0 && am_ios_s_index_get((uint32_t *)tab, 12, 1) == 0, 1);\n"
+    "  CHK(am_ios_s_index_op((uint32_t *)tab, 12 | (1LL << 32), 1, 9) == -1, 2);\n"
+    "  CHK(am_ios_s_index_op((uint32_t *)tab, 16 | (1LL << 32), 0, 9) == -1, 3);\n"
+    "  /* Put, update, erase with backward-shift across collisions */\n"
+    "  for (uint32_t k = 1; k <= 12; ++k) CHK(am_ios_s_index_op((uint32_t *)tab, 16 | (1LL << 32), k, k * 10U) == 1, 4);\n"
+    "  CHK(am_ios_s_index_op((uint32_t *)tab, 16 | (1LL << 32), 5, 555) == 0, 5);\n"
+    "  CHK(am_ios_s_index_get((uint32_t *)tab, 16, 5) == 555, 6);\n"
+    "  for (uint32_t k = 1; k <= 12; k += 2) CHK(am_ios_s_index_op((uint32_t *)tab, 16 | (2LL << 32), k, 0) == 1, 7);\n"
+    "  CHK(am_ios_s_index_op((uint32_t *)tab, 16 | (2LL << 32), 1, 0) == 0, 8);\n"
+    "  for (uint32_t k = 2; k <= 12; k += 2) CHK(am_ios_s_index_get((uint32_t *)tab, 16, k) == k * 10U, 9);\n"
+    "  AmIosIndexEntry tab2[32]; memset(tab2, 0, sizeof(tab2));\n"
+    "  CHK(am_ios_s_index_rehash((uint32_t *)tab2, 32, (uint32_t *)tab, 16) == 6, 10);\n"
+    "  for (uint32_t k = 2; k <= 12; k += 2) CHK(am_ios_s_index_get((uint32_t *)tab2, 32, k) == k * 10U, 11);\n"
+    "  /* grow_cap overflow & boundary checks */\n"
+    "  CHK(am_ios_s_grow_cap(0, 1, 16, 1024, 8) == 16 && am_ios_s_grow_cap(16, 17, 16, 1024, 8) == 32, 12);\n"
+    "  CHK(am_ios_s_grow_cap(16, 1025, 16, 1024, 8) == 0 && am_ios_s_grow_cap(0, 1, 16, INT64_MAX, INT64_MAX) == 0, 13);\n"
+    "  CHK(am_ios_s_grow_cap(-1, 4, 16, 64, 8) == 0 && am_ios_s_grow_cap(0, 1, 16, 64, 0) == 0, 14);\n"
+    "  /* Pending scroll slot, swap-remove, and ack retirement */\n"
+    "  struct { uint32_t lid; int64_t y; uint32_t gen, seq, jseq; } ps[4] = {\n"
+    "    {10, 100, 1, 5, 2}, {20, 200, 2, 7, 3}, {30, 300, 3, 9, 4}, {0}\n"
+    "  };\n"
+    "  AmIosIndexEntry pidx[16]; memset(pidx, 0, sizeof(pidx));\n"
+    "  for (uint32_t i = 0; i < 3; ++i) CHK(am_ios_s_index_op((uint32_t *)pidx, 16 | (1LL << 32), ps[i].lid, i + 1U) == 1, 15);\n"
+    "  int64_t pm[3] = {3, 16, 20};\n"
+    "  CHK(am_ios_s_pending_op(NULL, (uint32_t *)pidx, NULL, pm, 0) == 1, 16);\n"
+    "  AmScrollAckReceipt acks[2] = {{10, 1, 5}, {20, 2, 999}};\n"
+    "  pm[2] = 2;\n"
+    "  CHK(am_ios_s_pending_op((uint32_t *)ps, (uint32_t *)pidx, (uint32_t *)acks, pm, 2) == 2 && pm[0] == 2, 17);\n"
+    "  CHK(am_ios_s_index_get((uint32_t *)pidx, 16, 10) == 0 && am_ios_s_index_get((uint32_t *)pidx, 16, 30) == 1, 18);\n"
+    "  return 0;\n}\n\n"))
+
+;; Unit test C source part 2: overlay node_find, tree_walk, node_life, children_op, node_op, validate_lazy.
+(def- unit-c-part2 () -> str
+  (cat
+    "static int test_tree_children_and_lazy(void) {\n"
+    "  uint32_t sn[4 * 80], bn[4 * 80]; memset(sn, 0, sizeof(sn)); memset(bn, 0, sizeof(bn));\n"
+    "  AmIosIndexEntry sids[16], bids[16]; memset(sids, 0, sizeof(sids)); memset(bids, 0, sizeof(bids));\n"
+    "  /* Base: node 1 (parent 0), node 2 (parent 1); Stage: node 3 (parent 2), tombstone on node 1? No, test live + tombstone */\n"
+    "  CHK(am_ios_s_node_life(bn + 0, NULL, NULL, 1 | ((int64_t)1 << 32), 1, 0) == 0, 20);\n"
+    "  CHK(am_ios_s_node_life(bn + 80, NULL, NULL, 2 | ((int64_t)1 << 32), 2, 0) == 0, 21);\n"
+    "  bn[80 + 1] = 1; /* node 2 parent=1 */\n"
+    "  CHK(am_ios_s_index_op((uint32_t *)bids, 16 | (1LL << 32), 1, 1) == 1, 22);\n"
+    "  CHK(am_ios_s_index_op((uint32_t *)bids, 16 | (1LL << 32), 2, 2) == 1, 23);\n"
+    "  CHK(am_ios_s_node_life(sn + 0, NULL, NULL, 3 | ((int64_t)1 << 32), 3, 0) == 0, 24);\n"
+    "  sn[1] = 2; /* node 3 parent=2 */\n"
+    "  CHK(am_ios_s_index_op((uint32_t *)sids, 16 | (1LL << 32), 3, 1) == 1, 25);\n"
+    "  int64_t caps = 16 | (16LL << 32);\n"
+    "  CHK(am_ios_s_node_find(sn, (uint32_t *)sids, bn, (uint32_t *)bids, caps, 3) == 1, 26);\n"
+    "  CHK(am_ios_s_node_find(sn, (uint32_t *)sids, bn, (uint32_t *)bids, caps, 2) == -2, 27);\n"
+    "  int64_t wm[3] = {0, 1, 3};\n"
+    "  CHK(am_ios_s_tree_walk(sn, (uint32_t *)sids, bn, (uint32_t *)bids, caps, wm) == 1, 28);\n"
+    "  wm[0] = 1; wm[1] = 3; wm[2] = 0;\n"
+    "  CHK(am_ios_s_tree_walk(sn, (uint32_t *)sids, bn, (uint32_t *)bids, caps, wm) == 3, 29);\n"
+    "  wm[0] = 2; wm[1] = 2; wm[2] = 1;\n"
+    "  CHK(am_ios_s_tree_walk(sn, (uint32_t *)sids, bn, (uint32_t *)bids, caps, wm) == 3, 30);\n"
+    "  /* Children array ops: insert, find, move left/right, remove */\n"
+    "  uint32_t ch[8] = {0};\n"
+    "  CHK(am_ios_s_children_op(ch, 0, 10, 0 | (1LL << 32)) == 1, 31);\n"
+    "  CHK(am_ios_s_children_op(ch, 1, 20, 1 | (1LL << 32)) == 2, 32);\n"
+    "  CHK(am_ios_s_children_op(ch, 2, 15, 1 | (1LL << 32)) == 3, 33);\n"
+    "  CHK(ch[0]==10 && ch[1]==15 && ch[2]==20 && am_ios_s_children_op(ch, 3, 15, 0) == 1, 34);\n"
+    "  CHK(am_ios_s_children_op(ch, 3, 10, 2 | (3LL << 32)) == 0 && ch[0]==15 && ch[1]==20 && ch[2]==10, 35);\n"
+    "  CHK(am_ios_s_children_op(ch, 3, 10, 0 | (3LL << 32)) == 0 && ch[0]==10 && ch[1]==15 && ch[2]==20, 36);\n"
+    "  CHK(am_ios_s_children_op(ch, 3, 15, 2LL << 32) == 2 && ch[0]==10 && ch[1]==20, 37);\n"
+    "  /* sat_add saturation + node_op frame/scroll + validate_lazy */\n"
+    "  CHK(am_ios_s_sat_add(INT64_MAX, 1) == INT64_MAX && am_ios_s_sat_add(INT64_MIN, -1) == INT64_MIN, 38);\n"
+    "  uint32_t ln[80]; memset(ln, 0, sizeof(ln));\n"
+    "  CHK(am_ios_s_node_life(ln, NULL, NULL, 99 | ((int64_t)AM_VIEW_SCROLL_VIEW << 32), 1, 0) == 0, 39);\n"
+    "  int32_t xywh[4] = {0, 0, 400, 800};\n"
+    "  CHK(am_ios_s_node_op(ln, (uint32_t *)xywh, 7, 0) == 0 && ln[12] == 7 && (ln[18] & 1) == 1, 40);\n"
+    "  ln[6] = (uint32_t)2000; ln[20] = 5000; ln[21] = 0;\n"
+    "  CHK(am_ios_s_node_op(ln, NULL, 16, 2) == 0 && ln[20] == 1200, 41);\n"
+    "  ln[6] = (uint32_t)AM_Q4_COORD_MAX;\n"
+    "  CHK(am_ios_s_node_op(ln, NULL, 128, 2) == AM_ERR_OVERFLOW, 42);\n"
+    "  /* validate_lazy + lazy_row + retire_jumps */\n"
+    "  uint32_t lz[80], rw[80]; memset(lz, 0, sizeof(lz)); memset(rw, 0, sizeof(rw));\n"
+    "  CHK(am_ios_s_node_life(lz, NULL, NULL, 50 | ((int64_t)AM_VIEW_LAZY_LIST << 32), 1, 0) == 0, 43);\n"
+    "  lz[2] = 2; lz[10] = 640; lz[12] = 1; lz[19] = (1U << 8) | (1U << 16); lz[13] = 2; lz[20] = 100;\n"
+    "  lz[26] = 77; lz[27] = 100; lz[28] = 0; lz[29] = 2; lz[30] = 640;\n"
+    "  int64_t ch64 = 64000, rst64 = 100; memcpy(&lz[32], &ch64, 8); memcpy(&lz[38], &rst64, 8); lz[41] = 2;\n"
+    "  CHK(am_ios_s_validate_lazy(lz, NULL, 16, am_lazy_phys_surface_q4(16)) == 0, 44);\n"
+    "  lz[2] = 1; lz[29] = 1; CHK(am_ios_s_validate_lazy(lz, NULL, 16, am_lazy_phys_surface_q4(16)) == -1, 441);\n"
+    "  lz[2] = 2; lz[29] = 2; lz[41] = 9; CHK(am_ios_s_validate_lazy(lz, NULL, 16, am_lazy_phys_surface_q4(16)) == -1, 45);\n"
+    "  lz[41] = 2; rw[18] = 1; rw[8] = 0; rw[10] = 640;\n"
+    "  CHK(am_ios_s_node_op(rw, lz, 0, 3) == 0 && am_ios_s_node_op(rw, lz, 1, 3) == -1, 46);\n"
+    "  return 0;\n}\n\n"))
+
+;; Unit test C source part 3: pass1_prop, pass1_scroll, check_present, validate_misc, ammq_op, main.
+(def- unit-c-part3 () -> str
+  (cat
+    "static int test_pass1_and_validators(void) {\n"
+    "  uint32_t nd[80]; memset(nd, 0, sizeof(nd));\n"
+    "  CHK(am_ios_s_node_life(nd, NULL, NULL, 5 | ((int64_t)AM_VIEW_NATIVE << 32), 1, 0) == 0, 50);\n"
+    "  const uint8_t nk[] = \"map_view.1\";\n"
+    "  CHK(am_ios_s_pass1_prop(nd, nk, 10, AM_BP_SET_PROP_STR | ((int64_t)AM_PROP_NATIVE_KIND << 16), 0) == 0, 51);\n"
+    "  CHK(((nd[17] >> 16) & 255U) == 10U, 52);\n"
+    "  CHK(am_ios_s_pass1_prop(nd, nk, 10, AM_BP_SET_PROP_STR | ((int64_t)AM_PROP_NATIVE_KIND << 16), 0) == 0, 53);\n"
+    "  CHK(am_ios_s_pass1_prop(nd, (const uint8_t *)\"other_view\", 10, AM_BP_SET_PROP_STR | ((int64_t)AM_PROP_NATIVE_KIND << 16), 0) == -1, 54);\n"
+    "  CHK(am_ios_s_pass1_prop(nd, (const uint8_t *)\"BAD\", 3, AM_BP_SET_PROP_STR | ((int64_t)AM_PROP_NATIVE_KIND << 16), 0) == -1, 55);\n"
+    "  CHK(am_ios_s_pass1_prop(nd, NULL, 0, AM_BP_UNSET_PROP | ((int64_t)AM_PROP_NATIVE_KIND << 16), 0) == -1, 56);\n"
+    "  const uint8_t cfg_bad[4] = {'a', 0, 'b', 'c'};\n"
+    "  CHK(am_ios_s_pass1_prop(nd, cfg_bad, 4, AM_BP_SET_PROP_STR | ((int64_t)AM_PROP_NATIVE_CONFIG << 16), 0) == -1, 57);\n"
+    "  /* pass1_scroll UINT64_MAX exhaustion */\n"
+    "  AmBpOp bop; memset(&bop, 0, sizeof(bop)); bop.op = AM_BP_BIND_EVENT; bop.a = AM_EV_SCROLL; bop.b = 77;\n"
+    "  int64_t nb[2] = {-1, 0};\n"
+    "  CHK(am_ios_s_pass1_scroll(nd, (uint32_t *)&bop, nb, AM_BP_BIND_EVENT | (1 << 9) | (1 << 10)) == AM_ERR_EPOCH_EXHAUSTED, 58);\n"
+    "  nb[0] = 41;\n"
+    "  CHK(am_ios_s_pass1_scroll(nd, (uint32_t *)&bop, nb, AM_BP_BIND_EVENT | (1 << 9) | (1 << 10)) == 0 && nb[0] == 42 && nd[44 + AM_EV_SCROLL] == 77, 59);\n"
+    "  /* check_present duplicates & main root collision */\n"
+    "  struct { uint32_t sid, rid; uint8_t k; uint8_t *b; uint16_t l; } pr[2] = {{1, 10, 0, NULL, 0}, {2, 20, 0, NULL, 0}};\n"
+    "  CHK(am_ios_s_check_present((uint32_t *)pr, 2, 20, 0) == 1 && am_ios_s_check_present((uint32_t *)pr, 2, 99, 0) == 0, 60);\n"
+    "  CHK(am_ios_s_check_present((uint32_t *)pr, 2, 99, 1) == 0 && am_ios_s_check_present((uint32_t *)pr, 2, 10, 1) == -1, 61);\n"
+    "  pr[1].sid = 1; CHK(am_ios_s_check_present((uint32_t *)pr, 2, 99, 1) == -1, 62);\n"
+    "  /* validate_misc: ops_ok, patch_hdr, ammq_hdr, sticky_sections */\n"
+    "  uint64_t ops[12]; for (int i = 0; i < 12; ++i) ops[i] = (uint64_t)(i + 1);\n"
+    "  CHK(am_ios_s_validate_misc((uint8_t *)ops, sizeof(ops), 0, 0, 0, 0) == 1, 63);\n"
+    "  ops[11] = 0; CHK(am_ios_s_validate_misc((uint8_t *)ops, sizeof(ops), 0, 0, 0, 0) == 0, 64);\n"
+    "  CHK(am_ios_s_validate_misc(NULL, 0, 1 | (2LL << 8), 1 | (1LL << 32), 0, 1) == 0, 65);\n"
+    "  CHK(am_ios_s_validate_misc(NULL, 0, 0 | (2LL << 8), 2 | (5LL << 32), 4, 1) == 0, 66);\n"
+    "  CHK(am_ios_s_validate_misc(NULL, 0, 2 | (2LL << 8), 2 | (5LL << 32), 4, 1) == -1, 67);\n"
+    "  AmPrimSection secs[2] = {{1, 100, 32}, {2, 200, 48}};\n"
+    "  CHK(am_ios_s_validate_misc((uint8_t *)secs, sizeof(secs), 2, 150, 0, 3) == 1, 68);\n"
+    "  secs[1].top = 50; CHK(am_ios_s_validate_misc((uint8_t *)secs, sizeof(secs), 2, 150, 0, 3) == -1, 69);\n"
+    "  /* ammq_op decode & ammr write */\n"
+    "  uint8_t q[46]; memset(q, 0, sizeof(q));\n"
+    "  am_wr_u32(q, AM_MAGIC_AMMQ); am_wr_u16(q + 4, AM_PROTO_VERSION); am_wr_u64(q + 8, 777); am_wr_u32(q + 16, 3); am_wr_u32(q + 20, 1);\n"
+    "  am_wr_u32(q + 24, 99); am_wr_u16(q + 28, 1); am_wr_u16(q + 30, 400); am_wr_i32(q + 32, 256); am_wr_i32(q + 36, 1600); am_wr_u16(q + 40, 2); am_wr_u16(q + 42, 2);\n"
+    "  CHK(am_ios_s_validate_misc(q, sizeof(q), 777, 3, 0, 2) == 1, 70);\n"
+    "  int64_t mf[7] = {0}; CHK(am_ios_s_ammq_op(NULL, 0, q, sizeof(q), 24, mf) == 46 && mf[0]==99 && mf[6]==2, 71);\n"
+    "  uint8_t r[36]; memset(r, 0, sizeof(r)); int64_t mr[3] = {99, 120, 32};\n"
+    "  CHK(am_ios_s_ammq_op(r, sizeof(r), NULL, 0, -1, mr) == 0 && am_rd_u32(r + 24) == 99 && am_rd_i32(r + 28) == 120, 72);\n"
+    "  mr[1] = -1; CHK(am_ios_s_ammq_op(r, sizeof(r), NULL, 0, -1, mr) == -1, 73);\n"
+    "  mr[1] = 120; CHK(am_ios_s_ammq_op(r, sizeof(r), NULL, 0, INT64_MIN, mr) == -1, 74);\n"
+    "  CHK(am_ios_s_ammq_op(r, sizeof(r), NULL, 0, -513, mr) == -1, 75);\n"
+    "  CHK(am_ios_s_ammq_op(NULL, 0, q, sizeof(q), INT64_MAX, mf) == -1, 76);\n"
+    "  return 0;\n}\n\n"
+    "int main(void) {\n"
+    "  int r = test_index_grow_pending(); if (r) return r;\n"
+    "  r = test_tree_children_and_lazy(); if (r) return r;\n"
+    "  r = test_pass1_and_validators(); if (r) return r;\n"
+    "  printf(\"[OK] test_ios_leaf_s (unit + boundary + overflow + backward-shift + header parity)\\n\");\n"
+    "  return 0;\n}\n"))
+
+;; C11 source for H1 realloc-OOM injection & retry regression test (decoded_ops + pending_scrolls).
+(def- oom-c-src () -> str
+  (cat
+    "#include <limits.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"am_ios_reconciler.h\"\n#include \"AMUIKitMockRuntime.h\"\n"
+    "extern void *__real_realloc(void *ptr, size_t sz);\n"
+    "static size_t g_fail_sz = 0; static int g_fail_hits = 0;\n"
+    "void *__wrap_realloc(void *ptr, size_t sz) {\n"
+    "  if (ptr != NULL && g_fail_sz != 0 && sz == g_fail_sz) { g_fail_sz = 0; g_fail_hits++; return NULL; }\n"
+    "  return __real_realloc(ptr, sz);\n}\n"
+    "#define OCHK(cond, code) do { if (!(cond)) { fprintf(stderr, \"OOM FAIL %d\\n\", (code)); return (code); } } while (0)\n"
+    "static int apply_buf(AmIosHost *h, const uint8_t *buf, uint32_t len) {\n"
+    "  AmPatchEnvelope env = {0}; env.patch_bytes = buf; env.patch_len = len;\n"
+    "  bool need_reset = false; return am_ios_host_apply_patch(h, &env, &need_reset);\n}\n"
+    "int main(void) {\n"
+    "  AmMockUIKit mock; am_mock_uikit_init(&mock);\n"
+    "  AMUIKitOps ops = am_mock_uikit_ops();\n"
+    "  AmIosHost *h = am_ios_host_create(0, &ops, &mock);\n"
+    "  OCHK(h != NULL, 1);\n"
+    "  /* 1) Seed decoded_ops (cap=16) with 3-op reset patch, then fail 16->32 realloc & retry */\n"
+    "  uint8_t b1[2048], b2[8192], b3[8192]; AmPw pw;\n"
+    "  am_pw_begin(&pw, b1, sizeof(b1), false);\n"
+    "  am_pw_create(&pw, 1, AM_VIEW_VSTACK); am_pw_set_root(&pw, 1); am_pw_frame(&pw, 1, 0, 0, 6400, 12800);\n"
+    "  am_pw_finish(&pw, AMBP_FLAG_FULL_RESET, 1, 1); OCHK(!pw.overflow && apply_buf(h, b1, pw.len) == AM_OK, 2);\n"
+    "  am_pw_begin(&pw, b2, sizeof(b2), false);\n"
+    "  for (uint32_t k = 0; k < 20; ++k) am_pw_frame(&pw, 1, 0, 0, 6400, 12800);\n"
+    "  am_pw_finish(&pw, 0, 1, 2); OCHK(!pw.overflow, 3);\n"
+    "  g_fail_sz = 32U * sizeof(AmBpOp); g_fail_hits = 0;\n"
+    "  OCHK(apply_buf(h, b2, pw.len) == AM_ERR_OOM && g_fail_hits == 1, 4);\n"
+    "  /* Old decoded_ops pointer must remain intact for a smaller patch and for a full retry */\n"
+    "  am_pw_begin(&pw, b1, sizeof(b1), false); am_pw_frame(&pw, 1, 0, 0, 6400, 12800);\n"
+    "  am_pw_finish(&pw, 0, 1, 2); OCHK(!pw.overflow && apply_buf(h, b1, pw.len) == AM_OK, 5);\n"
+    "  am_pw_begin(&pw, b2, sizeof(b2), false);\n"
+    "  for (uint32_t k = 0; k < 20; ++k) am_pw_frame(&pw, 1, 0, 0, 6400, 12800);\n"
+    "  am_pw_finish(&pw, 0, 1, 3); OCHK(!pw.overflow && apply_buf(h, b2, pw.len) == AM_OK, 6);\n"
+    "  /* 2) Create 9 LazyList nodes, fill pending_scrolls (cap=8), fail 8->16 realloc (512 B) & retry */\n"
+    "  am_pw_begin(&pw, b3, sizeof(b3), false);\n"
+    "  am_pw_create(&pw, 1, AM_VIEW_VSTACK); am_pw_set_root(&pw, 1); am_pw_frame(&pw, 1, 0, 0, 6400, 12800);\n"
+    "  for (uint32_t k = 1; k <= 9; ++k) {\n"
+    "    uint32_t nid = 10U + k;\n"
+    "    am_pw_create(&pw, nid, AM_VIEW_LAZY_LIST); am_pw_insert_child(&pw, 1, nid, k - 1U);\n"
+    "    am_pw_frame(&pw, nid, 0, 0, 6400, 1600); am_pw_bind(&pw, nid, AM_EV_SCROLL, 100U + k);\n"
+    "    am_pw_list_window(&pw, nid, k, 0, 0, 0, 640, 0, 0, 0, 1, 0);\n"
+    "  }\n"
+    "  am_pw_finish(&pw, AMBP_FLAG_FULL_RESET, 2, 1); OCHK(!pw.overflow && apply_buf(h, b3, pw.len) == AM_OK, 7);\n"
+    "  uint64_t inc[10] = {0}; uint32_t gen = 0, jseq = 0; int64_t py = 0; bool hp = false;\n"
+    "  for (uint32_t k = 1; k <= 9; ++k) OCHK(am_ios_host_get_scroll_state(h, 10U + k, &inc[k], &gen, &jseq, &py, &hp) == AM_OK, 8);\n"
+    "  for (uint32_t k = 1; k <= 8; ++k)\n"
+    "    (void)am_ios_host_send_scroll_provenance(h, 10U + k, 100U + k, 2, inc[k], 1, 0, 1, (int64_t)k * 160, 1600, 0, 10);\n"
+    "  g_fail_sz = 16U * 32U; g_fail_hits = 0;\n"
+    "  OCHK(am_ios_host_send_scroll_provenance(h, 19, 109, 2, inc[9], 1, 0, 1, 1440, 1600, 0, 11) == AM_ERR_OOM && g_fail_hits == 1, 9);\n"
+    "  /* Old pending_scrolls must remain live (no NULL deref / no leak) and retry must succeed */\n"
+    "  OCHK(am_ios_host_get_scroll_state(h, 11, &inc[1], &gen, &jseq, &py, &hp) == AM_OK && hp && py == 160, 10);\n"
+    "  int r9 = am_ios_host_send_scroll_provenance(h, 19, 109, 2, inc[9], 1, 0, 1, 1440, 1600, 0, 12);\n"
+    "  OCHK(r9 != AM_ERR_OOM, 11);\n"
+    "  OCHK(am_ios_host_get_scroll_state(h, 19, &inc[9], &gen, &jseq, &py, &hp) == AM_OK && hp && py == 1440, 12);\n"
+    "  am_ios_host_destroy(h);\n"
+    "  printf(\"[OK] test_ios_leaf_s (realloc OOM injection + retry: decoded_ops & pending_scrolls)\\n\");\n"
+    "  return 0;\n}\n"))
+
+;; Prefix every relative path in `ps` with `root`.
+(def- prefix-paths ((root str) (ps (list str))) -> (list str)
+  (if (null ps) nil (cons (sh/path-join root (car ps)) (prefix-paths root (cdr ps)))))
+
+;; Build and execute H1 realloc-OOM injection + retry test (direct + Valgrind Memcheck on ELF hosts).
+(def- run-oom-check ((cc str) (root str) (wd str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (inc-core (sh/path-join root "ext/touch/core"))
+         (inc-ios (sh/path-join root "ext/touch/ios"))
+         (src (sh/path-join wd "am_ios_oom_test.c"))
+         (bin (sh/path-join wd "am_ios_oom_test")))
+    (if (not (equal os "Linux"))
+      (progn (print "[SKIP] test_ios_leaf_s (realloc OOM wrap): -Wl,--wrap requires GNU/ELF linker") 1)
+      (progn
+        (write-file src (oom-c-src))
+        (let* ((core (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_anim.c"
+                           "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                           "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                           "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+                           "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
+                           "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"))
+               (cpaths (prefix-paths root core))
+               (cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,--wrap=realloc"
+                                  (cat "-I" inc-core) (cat "-I" inc-ios) src)
+                            (append cpaths (list obj "-lpthread" "-lm" "-o" bin))))
+               (cr (sh/exec-cmd cmd "")))
+          (if (not (fx= (at cr 0) 0))
+            (progn (print-err (cat "[FAIL] OOM wrap build:\n" (at cr 2))) -1)
+            (let ((er (sh/exec-cmd (list bin) "")))
+              (if (not (fx= (at er 0) 0))
+                (progn (print-err (cat "[FAIL] OOM wrap run:\n" (at er 1) (at er 2))) -1)
+                (progn
+                  (print (s/trim (at er 1)))
+                  (if-some (vg (find-tool "valgrind"))
+                    (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" bin) "")))
+                      (if (fx= (at ev 0) 0)
+                        (progn (print "[OK] test_ios_leaf_s (OOM wrap Valgrind Memcheck: 0 errors, 0 leaks)") 0)
+                        (progn (print-err (cat "[FAIL] OOM wrap Valgrind:\n" (at ev 1) (at ev 2))) -1)))
+                    (progn (print "[SKIP] test_ios_leaf_s (OOM wrap Valgrind): valgrind not found") 1)))))))))))
+
+;; Run C99/C11 header checks, 3-mode shared .so 0 JUMP_SLOT check, O2 + ASan/UBSan + Valgrind unit + OOM tests.
+(def- run-host-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((htgt (host-target)))
+    (if (equal htgt "")
+      (progn (print "[SKIP] test_ios_leaf_s (host C11 checks): unsupported host target") 1)
+      (if-some (cc (or (find-tool "clang") (find-tool "gcc")))
+        (let* ((inc-core (sh/path-join root "ext/touch/core"))
+               (inc-ios (sh/path-join root "ext/touch/ios"))
+               (obj (sh/path-join wd (cat "am_ios_leaf_s_" htgt ".o")))
+               (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
+               (r-so (if (fx= (at c99 0) 0) (check-shared-visibility cc root wd obj) -1))
+               (src (sh/path-join wd "am_ios_leaf_unit.c"))
+               (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (unit-c-part3))))
+               (b-o2 (sh/path-join wd "am_ios_leaf_unit_o2"))
+               (c-o2 (if (fx>= r-so 0)
+                       (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                          (cat "-I" inc-core) (cat "-I" inc-ios) src obj "-o" b-o2) "")
+                       (list 1 "" "")))
+               (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
+               (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+               (r-san (if (fx= (at e-o2 0) 0)
+                        (if (probe-san cc wd san-fl)
+                          (let* ((b-s (sh/path-join wd "am_ios_leaf_unit_asan"))
+                                 (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                                                (cat "-I" inc-core) (cat "-I" inc-ios))
+                                                          (append san-fl (list src obj "-o" b-s))) "")))
+                            (if (fx= (at cs 0) 0)
+                              (let ((es (sh/exec-cmd (list b-s) "")))
+                                (if (fx= (at es 0) 0)
+                                  (progn (print "[OK] test_ios_leaf_s (ASan + UBSan)") 0)
+                                  (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2))) -1)))
+                              (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) -1)))
+                          (progn (print "[SKIP] test_ios_leaf_s (ASan+UBSan): sanitizer runtime unavailable") 1))
+                        -1))
+               (r-vg (if (fx>= r-san 0)
+                       (if-some (vg (find-tool "valgrind"))
+                         (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" b-o2) "")))
+                           (if (fx= (at ev 0) 0)
+                             (progn (print "[OK] test_ios_leaf_s (Valgrind Memcheck: 0 errors, 0 leaks)") 0)
+                             (progn (print-err (cat "[FAIL] Valgrind:\n" (at ev 1) (at ev 2))) -1)))
+                         (progn (print "[SKIP] test_ios_leaf_s (Valgrind): valgrind not found") 1))
+                       -1))
+               (r-oom (if (fx>= r-vg 0) (run-oom-check cc root wd obj) -1)))
+          (cond
+            ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
+            ((fx< r-so 0) -1)
+            ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
+            ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-oom 0)) -1)
+            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-san (fx+ r-vg r-oom)))))))
+        (progn (print "[SKIP] test_ios_leaf_s (host C11 checks): no C compiler found") 1)))))
+
+;; Regression check: setting bit 61 (0x20 = ASCII space at e_shoff+7, byte 47) on an ELF64 .o must fail closed.
+(def- check-elf-hi-bit-reject ((wd str)) -> i64 (!io !fs !fs-ro)
+  (let* ((good-o (sh/path-join wd "am_ios_leaf_s_x86-64-linux.o"))
+         (bs (read-file good-o))
+         (bad-o (sh/path-join wd "am_ios_leaf_s_hi61_bad.o"))
+         (mut (cat (sub bs 0 47) " " (sub bs 48 (len bs)))))
+    (write-file bad-o mut)
+    (if (and (fx= (byte bs 47) 0) (fx= (byte mut 47) 32)
+             (fx< (rd-u64 mut 40) 0) (not (fx= (verify-obj bad-o 0 62) 0)))
+      (progn (print "[OK] test_ios_leaf_s (ELF64 bit-61 e_shoff corruption rejected fail-closed)") 0)
+      (progn (print-err "[FAIL] test_ios_leaf_s: bit-61 corrupted ELF64 e_shoff was not rejected") -1))))
+
+;; Entry point: verify 5 ELF64+Mach-O64 targets, AArch64 disasm hygiene, C99/C11 header parity, 0 JUMP_SLOT, ASan/UBSan, Valgrind, OOM wrap.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (find-root-up (sh/cwd)))
+         (alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "lib/touch/am_ios_leaf_s.aln"))
+         (specs (list (vec "x86-64-linux" nil 0 62)
+                      (vec "aarch64-linux" nil 0 183)
+                      (vec "aarch64-apple-darwin" nil 1 16777228)
+                      (vec "aarch64-apple-ios" (list "--minos" "15.0") 1 16777228)
+                      (vec "aarch64-apple-ios-sim" (list "--minos" "15.0") 1 16777228))))
+    (sh/with-temp-dir "am-ios-leaf-s"
+      (lambda ((tmp str)) -> i64
+        (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+               (hdr (sh/path-join wd "am_ios_leaf_s_emit.h"))
+               (s1 (run-target-specs alien src wd hdr specs t))
+               (s1b (if (fx>= s1 0) (check-elf-hi-bit-reject wd) -1))
+               (s2 (if (fx>= s1b 0) (audit-a64-disasm wd) -1))
+               (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
+          (cond
+            ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0)) 1)
+            ((fx= (fx+ s1 (fx+ s1b (fx+ s2 s3))) 0)
+             (progn (print "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 18 hidden, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM)")
+                    (print "TOUCH_IOS_LEAF_S_OK") 0))
+            (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (5 targets verified; see [SKIP] lines above)")
+                      (print "TOUCH_IOS_LEAF_S_OK") 0))))))))

@@ -23,11 +23,13 @@
  * request every trial so the timing reflects the actual work.
  *
  * Build:
+ *   build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir \
+ *     --file lib/touch/am_ios_leaf_s.aln --out-obj am_ios_leaf_s.o
  *   clang -std=c11 -O2 -Wall -Wextra -Werror \
  *     -Iext/touch/core -Iext/touch/ios \
  *     bench/touch/bench_reload_iter.c ext/touch/core/am_*.c \
  *     ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c \
- *     -o bench-reload-iter
+ *     am_ios_leaf_s.o -o bench-reload-iter
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>

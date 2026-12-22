@@ -411,11 +411,13 @@
        tmp "/smoke17 --release --aot-only --a11y-strict && "
        "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target ambc --out "
        tmp "/smoke17_ambc --release --a11y-strict && "
+       "t=$(case \"$(uname -s):$(uname -m)\" in Linux:x86_64) echo x86-64-linux;; Linux:aarch64|Linux:arm64) echo aarch64-linux;; Darwin:arm64|Darwin:aarch64) echo aarch64-apple-darwin;; *) echo \"FAIL: unsupported host $(uname -s)/$(uname -m)\" >&2; exit 1;; esac) && "
+       "./build/alien --alien-s --hidden --target \"$t\" -O2 --verify-ir --file lib/touch/am_ios_leaf_s.aln --out-obj " tmp "/smoke17/am_ios_leaf_s.o && "
        "cc -std=c11 -O2 -Wall -Wextra -Werror -DALIEN_TOUCH_AOT_ONLY -DAM_AOT_ONLY=1 -DAB_V17_SHARED_ENGINE=1 -Dalien_browser_vtable=am_aot_vtable "
        "-Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v17.c " tmp "/smoke17/app.c " tmp "/mobile_v17_engine.o "
        "ext/touch/core/am_ambp_stream.c ext/touch/core/am_codec.c ext/touch/core/am_layout.c ext/touch/core/am_layout_v2.c "
        "ext/touch/core/am_primitives.c ext/touch/core/am_reconcile.c ext/touch/core/am_runtime.c ext/touch/core/am_vm.c "
-       "ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c -lm -lpthread -o " tmp "/smoke17/smoke_v17_aot_only && "
+       "ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c " tmp "/smoke17/am_ios_leaf_s.o -lm -lpthread -o " tmp "/smoke17/smoke_v17_aot_only && "
        "syms=$(nm -g " tmp "/smoke17/smoke_v17_aot_only) && "
        "(printf '%s\\n' \"$syms\" | grep -qE 'am_vm_|am_reload_|am_dev_tape_|am_app_hot_reload'; rc=$?; [ \"$rc\" -eq 1 ]) && "
        tmp "/smoke17/smoke_v17_aot_only && "
@@ -423,7 +425,7 @@
        "-Iext/touch/core -Iext/touch/ios examples/alien_browser/mobile/smoke_v17.c " tmp "/smoke17/app.c " tmp "/mobile_v17_engine.o "
        "ext/touch/core/am_ambp_stream.c ext/touch/core/am_codec.c ext/touch/core/am_layout.c ext/touch/core/am_layout_v2.c "
        "ext/touch/core/am_primitives.c ext/touch/core/am_reconcile.c ext/touch/core/am_runtime.c ext/touch/core/am_reload.c ext/touch/core/am_vm.c "
-       "ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c -lm -lpthread -o " tmp "/smoke17/smoke_v17_ambc && "
+       "ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c " tmp "/smoke17/am_ios_leaf_s.o -lm -lpthread -o " tmp "/smoke17/smoke_v17_ambc && "
        tmp "/smoke17/smoke_v17_ambc " tmp "/smoke17_ambc/app.ambc; "
        "else echo '[SKIP] 18. smoke_v17.c C11 AOT-only & AMBC audit: cc or nm not found'; fi"))
 
