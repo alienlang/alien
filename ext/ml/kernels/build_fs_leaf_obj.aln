@@ -1061,7 +1061,27 @@
                nil)))
     (append ng (append qd wc))))
 
-;; Returns all selected Wave 1B + Wave 2 + Wave 5A + Wave 3 + Wave 4 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name [rel-prelude]).
+;; Returns true iff batch selector sel includes Wave 7A freestanding Typed Alien-S leaves.
+(def- w7a-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w7a") (equal sel "fs-leaves")))
+
+;; Returns Wave 7A (rt_dyn_emb.h + rt_parquet_ops.h) freestanding Typed Alien-S leaf specs matching sel.
+(def- w7a-leaf-specs ((sel str)) -> (list (list str))
+  (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
+    (if (w7a-selected-p sel)
+      (list (list "ext/ml/kernels/rt_dyn_emb_leaves.aln"
+                  "xa-de-layout-src,xa-de-fp-src,xa-de-ht-src,xa-de-evict-src,xa-de-ops-a-src,xa-de-ops-b-src"
+                  "rt_dyn_emb_leaves.o" p)
+            (list "ext/ml/kernels/rt_parquet_wire_leaves.aln"
+                  "xa-pqw-layout-src,xa-pqw-codec-src,xa-pqw-rle-src,xa-pqw-thrift-a-src,xa-pqw-thrift-b-src,xa-pqw-schema-src,xa-pqw-schema-b-src,xa-pqw-footer-src,xa-pqw-chunk-src,xa-pqw-page-src"
+                  "rt_parquet_wire_leaves.o" p)
+            (list "ext/ml/kernels/rt_parquet_arrow_leaves.aln"
+                  "xa-pqa-layout-src,xa-pqa-fb-a-src,xa-pqa-fb-b-src,xa-pqa-fb-c-src,xa-pqa-views-a-src,xa-pqa-views-b-src,xa-pqa-hash-src,xa-pqa-proj-a-src,xa-pqa-proj-b-src"
+                  "rt_parquet_arrow_leaves.o" p))
+      nil)))
+
+;; Returns all selected Wave 1B + Wave 2 + Wave 5A + Wave 3 + Wave 4 + Wave 7A freestanding Typed Alien-S leaf specs.
 (def- w2-leaf-specs ((sel str)) -> (list (list str))
   (let* ((want-b2 (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b2")))
          (want-w5a (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w5a")))
@@ -1088,7 +1108,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (w4-leaf-specs sel)))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (w7a-leaf-specs sel))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1149,7 +1169,8 @@
       (if (or w4b2-all (equal sel "w4e")) (list "-DALIEN_ML_HAVE_W4E_LEAVES") nil)
       (if (or w4-all (equal sel "w4a")) (list "-DALIEN_ML_HAVE_W4A_LEAVES") nil)
       (if (or w4-all (equal sel "w4b") (equal sel "w4b-leaves")) (list "-DALIEN_ML_HAVE_W4B_LEAVES") nil)
-      (if (or w4-all (equal sel "w4c") (equal sel "w4c-leaves")) (list "-DALIEN_ML_HAVE_W4C_LEAVES") nil))))
+      (if (or w4-all (equal sel "w4c") (equal sel "w4c-leaves")) (list "-DALIEN_ML_HAVE_W4C_LEAVES") nil)
+      (if (w7a-selected-p sel) (list "-DALIEN_ML_HAVE_W7A_LEAVES") nil))))
 
 ;; Tail-recursively builds each leaf in specs and collects its output object path.
 (def- run-batch-loop ((rem (list (list str))) (repo str) (out-dir str) (alien str) (comp str) (verifier str)
@@ -1192,10 +1213,32 @@
 (def- print-lines! ((xs (list str))) -> i64 !io
   (if (null xs) 0 (progn (print (car xs)) (print-lines! (cdr xs)))))
 
-;; Builds all selected W2/W5A/W3/W4 leaves into out-dir, optionally archives them, and prints flags + .o paths.
+;; Walks up parent directories of p all the way to "." or "/" and refuses any symlink component (fail-closed on depth budget).
+(def- refuse-symlink-ancestors! ((p str) (depth i64)) -> i64 (!fs-ro)
+  (let ((d (sh/dirname p)))
+    (cond
+      ((or (fx= (len d) 0) (equal d ".") (equal d "/") (equal d p)) 0)
+      ((fx<= depth 0)
+       (error (cat "build_fs_leaf_obj: path nesting exceeds traversal budget: " p)))
+      ((symlink-path-p d)
+       (error (cat "build_fs_leaf_obj: symlinked ancestor directory refused: " d)))
+      (t (refuse-symlink-ancestors! d (fx- depth 1))))))
+
+;; Refuses symlinked ext, ext/ml, ext/ml/kernels, or any ancestor above repo (protects both batch and standalone builds).
+(def- refuse-symlink-kernel-tree! ((repo str)) -> i64 (!fs-ro)
+  (let ((p1 (sh/path-join repo "ext"))
+        (p2 (sh/path-join repo "ext/ml"))
+        (p3 (sh/path-join repo "ext/ml/kernels")))
+    (refuse-symlink-ancestors! p3 256)
+    (if (or (symlink-path-p repo) (symlink-path-p p1) (symlink-path-p p2) (symlink-path-p p3))
+      (error (cat "build_fs_leaf_obj: symlinked kernel source tree refused under: " repo))
+      0)))
+
+;; Builds all selected W2/W5A/W3/W4/W7A leaves into out-dir, optionally archives them, and prints flags + .o paths.
 (def- run-batch! ((sel str) (repo str) (out-dir str) (arch-out str) (alien str) (comp str) (verifier str) (tgt str)
                   (fmt str) (hidden bool) (plat-id i64) (minos-opt str) (minos-u32 i64) (meta-key str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((w2-s (if (equal sel "w2+w4") (w2-leaf-specs "w2") (w2-leaf-specs sel)))
+  (let* ((_sk1 (refuse-symlink-kernel-tree! repo))
+         (w2-s (if (equal sel "w2+w4") (w2-leaf-specs "w2") (w2-leaf-specs sel)))
          (specs (append w2-s (w4-b1-leaf-specs sel))))
     (if (null specs)
       (error (cat "build_fs_leaf_obj: unknown batch selector: " sel))
@@ -1285,4 +1328,7 @@
             (stamp-key (map-get-or opts "--stamp-key" "")))
         (if (or (fx= (len src) 0) (fx= (len qdef) 0) (fx= (len out) 0))
           (error "usage: build_fs_leaf_obj.aln --src <file> --quoted-def <def> --out <out.o>"))
+        (refuse-symlink-kernel-tree! repo)
+        (refuse-symlink-ancestors! src 256)
+        (if (fx> (len prelude) 0) (refuse-symlink-ancestors! prelude 256) 0)
         (build-one-leaf! src qdef out prelude stamp-key alien comp verifier tgt fmt hidden plat-id minos-opt minos-u32 meta-key)))))
