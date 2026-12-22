@@ -803,10 +803,10 @@
     (check-gir-vec-align-specs rec-ptx (list (list "alien_fill_u64" "st.global.v2.u64 " "st.global.u64 ")))
     (check-gir-vec-align-specs jag80-ptx (jag-quant-specs "sm_80"))
     (check-gir-vec-align-specs jag89-ptx (jag-quant-specs "sm_89"))
-    (check-entry-align-specs
+    (check-gir-vec-align-specs
       dst-ptx
-      (list (cons "alien_dist_f32_to_bf16" "L_TAIL:")
-            (cons "alien_dist_bf16_to_f32" "L_TAIL:")))))
+      (list (list "alien_dist_f32_to_bf16" "st.global.v2.u32 " "st.global.u16 ")
+            (list "alien_dist_bf16_to_f32" "st.global.v4.f32 " "st.global.f32 ")))))
 
 ;; Emit all build-time Pure-Alien PTX overlays into ptx-dir using emit_ml_ptx.aln (tmp-dir must exist and be canonical).
 (def- emit-generated-ptx-overlays ((tmp-dir str) (ptx-dir str)) -> bool (!fs !fs-ro !exec)
