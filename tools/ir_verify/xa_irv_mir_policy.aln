@@ -840,16 +840,16 @@
 ;; `src/xa_air_rt_w1_uring.aln`), so a call reads exactly its argument registers rather than all six.
 (def- xav-amir-rt-arity-fd ((nm str)) -> i64
   (cond
-    ((or (equal nm "rt_b_fd_close") (equal nm "rt_b_fd_size") (equal nm "rt_b_fd_fstat") (equal nm "rt_b_fd_fdatasync") (equal nm "rt_b_fd_fsync_dir")
+    ((or (equal nm "rt_b_fd_close") (equal nm "rt_b_fd_size") (equal nm "rt_b_fd_fstat") (equal nm "rt_b_fd_fsync") (equal nm "rt_b_fd_readdir") (equal nm "rt_b_fd_fdatasync") (equal nm "rt_b_fd_fsync_dir")
          (equal nm "rt_b_fd_munmap") (equal nm "rt_b_fd_mmap_len")) 1)
     ((or (equal nm "rt_b_fd_write_append") (equal nm "rt_b_fd_ftruncate") (equal nm "rt_b_fd_flock")
          (equal nm "rt_b_fd_mmap_read_i64")) 2)
-    ((or (equal nm "rt_b_fd_open") (equal nm "rt_b_fd_unlinkat") (equal nm "rt_b_fd_fstatat") (equal nm "rt_b_fd_pread") (equal nm "rt_b_fd_pwrite") (equal nm "rt_b_fd_pread_u8")
+    ((or (equal nm "rt_b_fd_open") (equal nm "rt_b_fd_unlinkat") (equal nm "rt_b_fd_fstatat") (equal nm "rt_b_fd_mkdirat") (equal nm "rt_b_fd_pread") (equal nm "rt_b_fd_pwrite") (equal nm "rt_b_fd_pread_u8")
          (equal nm "rt_b_fd_fallocate") (equal nm "rt_b_fd_fallocate_keep_size") (equal nm "rt_b_fd_mmap_ro")
          (equal nm "rt_b_fd_mmap_read_u8") (equal nm "rt_b_fd_mmap_read_i64_vec") (equal nm "rt_b_fd_mmap_read_f64_vec")
          (equal nm "rt_b_fd_mmap_read_i32_vec") (equal nm "rt_b_fd_mmap_read_f32_vec")) 3)
     ((equal nm "rt_b_fd_openat") 4)
-    ((equal nm "rt_b_fd_pwrite_u8") 5)
+    ((or (equal nm "rt_b_fd_pwrite_u8") (equal nm "rt_b_fd_renameat2")) 5)
     (t -1)))
 
 ;; Exact fixed arity for `rt_b_*` helpers (high char buckets 'l'..'x', mirroring `xa-be-x64-rt-fixed-arity-b-hi`).
@@ -925,7 +925,7 @@
                 (equal nm "rt_b_sym") (equal nm "rt_b_string_downcase") (equal nm "rt_b_string_to_symbol")
                 (equal nm "rt_b_symbol_to_string") (equal nm "rt_b_string_to_number") (equal nm "rt_b_sha256")
                 (equal nm "rt_b_sys_stat") (equal nm "rt_b_sys_lstat") (equal nm "rt_b_sys_eaccess_x") (equal nm "rt_b_sys_eaccess_x_status") (equal nm "rt_b_sys_readlink")
-                (equal nm "rt_b_sys_mkdir") (equal nm "rt_b_sys_unlink") (equal nm "rt_b_sys_readdir")
+                (equal nm "rt_b_sys_mkdir") (equal nm "rt_b_sys_unlink") (equal nm "rt_b_sys_readdir") (equal nm "rt_b_sys_readdir_result")
                 (equal nm "rt_b_slice_to_string") (equal nm "rt_b_slice_to_symbol")
                 (equal nm "rt_b_shm_ring_attach") (equal nm "rt_b_shm_ring_close") (equal nm "rt_b_strbuf_new")
                 (equal nm "rt_b_sys_random_bytes") (equal nm "rt_b_secret_slot_from_bytes")

@@ -893,10 +893,83 @@
     ((null parts) (reverse acc))
     (t (xa-air-rt-w1f-lazy-expand (cdr parts) (car parts) tmpls acc))))
 
-;; Returns the 17 `w1_fd` part lists in canonical order.
+;; POSIX Wave #2 fd/dir routines: fd-fsync, fd-readdir, fd-mkdirat, and fd-renameat2.
+(def- xa-air-rt-w1f-part-posix2 ()
+  '(
+    (routine "rt_b_fd_fsync" ((fd_v val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 4)
+      (if (!= (and (val->i64 fd_v) 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
+      (impl
+        (wasm32 (ret (fix-word (shl -38 3))))
+        (portable
+          (let ((fd i64 (sar (val->i64 fd_v) 3)) (rc i64 -4))
+            (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
+            (while (== rc -4) (set! rc (sys fsync fd)))
+            (ret (fix-word (shl rc 3)))))))
+    (routine "rt_b_fd_readdir" ((fd_v val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 2)
+      (if (!= (and (val->i64 fd_v) 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
+      (impl
+        (wasm32 (ret (fix-word (shl -38 3))))
+        (portable
+          (let ((fd i64 (sar (val->i64 fd_v) 3)))
+            (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
+            (impl
+              (windows (ret (fix-word (shl -38 3))))
+              (portable
+                (let ((dot ptr (alloca 8)) (oflags i64 (if (== (arch-id) 0) 589824 540672)) (cur_fd i64 -4))
+                  (store i8 dot 0 (trunc i8 46))
+                  (store i8 dot 1 (trunc i8 0))
+                  (while (== cur_fd -4) (set! cur_fd (sys openat fd (ptr->i64 dot) oflags 0)))
+                  (if (< cur_fd 0) (ret (fix-word (shl cur_fd 3))))
+                  (store i64 (i64->ptr (+ (tc-load base) 65520)) 0 (+ cur_fd 1))
+                  (tailcall "rt_w1s_readdir_cur_fd" cur_fd))))))))
+    (routine "rt_b_fd_mkdirat" ((dirfd_v val) (path val) (mode_v val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 4)
+      (if (!= (and (val->i64 path) 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+      (if (or (!= (and (val->i64 dirfd_v) 7) 0) (!= (and (val->i64 mode_v) 7) 0))
+        (progn (call-void "rt_err_not_num") (ret (nil))))
+      (if (!= (call "rt_w1s_str_has_nul" path) 0) (ret (fix-word (shl -22 3))))
+      (impl
+        (wasm32 (ret (fix-word (shl -38 3))))
+        (portable
+          (let* (($x1 37 ((dfd dirfd_v) (am mode_v))))
+            (if (and (!= dfd -100) (u> dfd 2147483647)) (ret (fix-word (shl -9 3))))
+            (if (or (< am 0) (> am 4095)) (ret (fix-word (shl -22 3))))
+            (impl
+              (windows (ret (fix-word (shl -38 3))))
+              (portable
+                (let ((cpath i64 (+ (- (val->i64 path) 2) 16)) (rc i64 -4))
+                  (while (== rc -4) (set! rc (sys mkdirat dfd cpath am)))
+                  (ret (fix-word (shl rc 3))))))))))
+    (routine "rt_b_fd_renameat2" ((olddirfd_v val) (oldname val) (newdirfd_v val) (newname val) (flags_v val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 4)
+      (if (or (!= (and (val->i64 oldname) 7) 2) (!= (and (val->i64 newname) 7) 2))
+        (progn (call-void "rt_err_not_str") (ret (nil))))
+      (if (or (!= (and (val->i64 olddirfd_v) 7) 0) (!= (and (val->i64 newdirfd_v) 7) 0)
+              (!= (and (val->i64 flags_v) 7) 0))
+        (progn (call-void "rt_err_not_num") (ret (nil))))
+      (if (or (!= (call "rt_w1s_str_has_nul" oldname) 0) (!= (call "rt_w1s_str_has_nul" newname) 0))
+        (ret (fix-word (shl -22 3))))
+      (impl
+        (wasm32 (ret (fix-word (shl -38 3))))
+        (portable
+          (let* (($x1 37 ((dfd1 olddirfd_v) (dfd2 newdirfd_v) (fl flags_v))))
+            (if (or (and (!= dfd1 -100) (u> dfd1 2147483647))
+                    (and (!= dfd2 -100) (u> dfd2 2147483647)))
+              (ret (fix-word (shl -9 3))))
+            (if (or (!= (and fl -8) 0) (and (!= (and fl 2) 0) (!= (and fl 5) 0)))
+              (ret (fix-word (shl -22 3))))
+            (let ((csrc i64 (+ (- (val->i64 oldname) 2) 16))
+                  (cdst i64 (+ (- (val->i64 newname) 2) 16))
+                  (rc i64 -4))
+              (while (== rc -4) (set! rc (sys renameat2 dfd1 csrc dfd2 cdst fl)))
+              (ret (fix-word (shl rc 3))))))))))
+
+;; Returns the 18 `w1_fd` part lists in canonical order.
 (def- xa-air-rt-w1f-parts ()
   (list
-    (xa-air-rt-w1f-part-01) (xa-air-rt-w1f-part-02) (xa-air-rt-w1f-part-03) (xa-air-rt-w1f-part-04)
+    (xa-air-rt-w1f-part-01) (xa-air-rt-w1f-part-posix2) (xa-air-rt-w1f-part-02) (xa-air-rt-w1f-part-03) (xa-air-rt-w1f-part-04)
     (xa-air-rt-w1f-u8-copy-fast-part) (xa-air-rt-w1f-part-05) (xa-air-rt-w1f-part-06) (xa-air-rt-w1f-part-07) (xa-air-rt-w1f-part-08)
     (xa-air-rt-w1f-part-09) (xa-air-rt-w1f-part-10) (xa-air-rt-w1f-part-11) (xa-air-rt-w1f-part-12)
     (xa-air-rt-w1f-part-13) (xa-air-rt-w1f-part-14) (xa-air-rt-w1f-part-15) (xa-air-rt-w1f-part-16)
