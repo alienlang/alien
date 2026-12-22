@@ -1,0 +1,145 @@
+;;; tests/touch/test_touch_layout_v2_c.aln -- Pure-Alien C11-FFI unit, 10K Fenwick
+;;; LazyList, 1,500-trial fuzz, 3,000-trial anchor fuzz, and --parity oracle harness.
+
+(import touch_ffi_core :as fc)
+
+(extern-c c-vl-init "am_varlist_init"
+  ((vl c-ptr) (hb c-ptr) (bb c-ptr) (cap u32) (cnt u32) (ih c-ptr) (dh i32)) -> i32)
+(extern-c c-vl-set-h "am_varlist_set_height" ((vl c-ptr) (idx u32) (nh i32) (od c-ptr)) -> i32)
+(extern-c c-vl-prefix "am_varlist_prefix" ((vl c-ptr) (k u32)) -> i64)
+(extern-c c-vl-total "am_varlist_total_height" ((vl c-ptr)) -> i64)
+(extern-c c-vl-find "am_varlist_find_offset" ((vl c-ptr) (y i64)) -> u32)
+(extern-c c-vl-win "am_varlist_window" ((vl c-ptr) (sy i64) (vh i64) (ov u32) (out c-ptr)) -> i32)
+(extern-c c-vl-anchor "am_varlist_anchor_scroll" ((os i64) (aoy i64) (any i64) (th i64) (vh i64)) -> i64)
+
+;; Deterministic LCG matching test_touch_layout_v2.c.
+(def- lcg-next ((s int)) -> int (mod (+ (* s 48271) 12345) 2147483647))
+
+;; Print one parity window line matching test_touch_layout_v2.c format.
+(def- print-window ((tag str) (rc i64) (w int)) -> i64 (!io !ffi)
+  (progn
+    (if (not (fx= rc 0))
+      (print (cat tag " ERR " (str rc) " " (str (fc/rd-i64 w 32)) " " (str (fc/rd-i64 w 24))))
+      (print (cat tag " " (str (fc/rd-u32 w 0)) " " (str (fc/rd-u32 w 4)) " "
+                  (str (fc/rd-i64 w 8)) " " (str (fc/rd-i64 w 32)))))
+    0))
+
+;; Write list of i32 heights into native buffer p.
+(def- wr-i32-list! ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) i (progn (fc/wr-i32! p (fx* i 4) (car xs)) (wr-i32-list! p (fx+ i 1) (cdr xs)))))
+
+;; Emit --parity stdout lines matching test_touch_layout_v2.aln expectations.
+(def- emit-parity () -> i64 (!io !ffi)
+  (let* ((ih (fc/xalloc 64)) (hb (fc/xalloc 64)) (bb (fc/xalloc 136))
+         (dh (fc/xalloc 4000)) (db (fc/xalloc 8008))
+         (vl (fc/xalloc 24)) (w (fc/xalloc 40))
+         (big-i60 1152921504606846975))
+    (wr-i32-list! ih 0 (list 320 480 160 960 640 240 1280 400 800 512 10 99999 720 352 608 448))
+    (fc/require! (fx= (c-vl-init vl hb bb 16 16 ih 320) 0) "init 16")
+    (let ((anc-old (c-vl-prefix vl 8)))
+      (fc/require! (and (fx= (c-vl-set-h vl 3 1440 0) 0) (fx= (c-vl-set-h vl 11 2048 0) 0)) "set-h")
+      (let ((anc-new (c-vl-prefix vl 8)) (tot (c-vl-total vl)))
+        (print (cat "VL tot=" (str tot) " p0=" (str (c-vl-prefix vl 0))
+                    " p5=" (str (c-vl-prefix vl 5)) " p16=" (str (c-vl-prefix vl 16))
+                    " f0=" (str (c-vl-find vl 0)) " f999=" (str (c-vl-find vl 999))
+                    " f3500=" (str (c-vl-find vl 3500))
+                    " anc=" (str (c-vl-anchor 1850 anc-old anc-new tot 1400))))
+        (print-window "VW0" (c-vl-win vl 0 1200 2 w) w)
+        (print-window "VW1" (c-vl-win vl 1850 1400 1 w) w)
+        (print-window "VW2" (c-vl-win vl 999999 1000 3 w) w)))
+    (fc/require! (fx= (c-vl-init vl dh db 1000 1000 0 16) 0) "init 1000")
+    (print-window "VW3" (c-vl-win vl 1600 3200 64 w) w)
+    (print-window "VW4" (c-vl-win vl 1600 4112 0 w) w)
+    (print-window "VW5" (c-vl-win vl 999999 3200 64 w) w)
+    (print (cat "ANCX "
+                (str (c-vl-anchor big-i60 (- -1 big-i60) big-i60 big-i60 0)) " "
+                (str (c-vl-anchor (- -1 big-i60) big-i60 (- -1 big-i60) 100 0))))
+    (fc/xfree w) (fc/xfree vl) (fc/xfree db) (fc/xfree dh) (fc/xfree bb) (fc/xfree hb) (fc/xfree ih)
+    0))
+
+;; Fill 10,000 initial heights.
+(def- fill-10k! ((ih int) (i i64)) -> i64 !ffi
+  (if (fx>= i 10000)
+    0
+    (progn
+      (fc/wr-i32! ih (fx* i 4) (fx+ 320 (fx* (mod (fx* i 37) 17) 64)))
+      (fill-10k! ih (fx+ i 1)))))
+
+;; Fill n fuzz heights in hbuf and return updated LCG seed.
+(def- fill-fuzz-h! ((hb int) (i i64) (n i64) (tm i64) (s int)) -> int !ffi
+  (if (fx>= i n)
+    s
+    (let* ((s1 (lcg-next s))
+           (h (if (fx= tm 0) 16 (fx+ 16 (int (mod s1 (if (fx= tm 1) 48 2000)))))))
+      (fc/wr-i32! hb (fx* i 4) h)
+      (fill-fuzz-h! hb (fx+ i 1) n tm s1))))
+
+;; Compute exact visible range (vf . ve) via independent O(N) running sum over fixture heights hb.
+(def- scan-vis ((hb int) (i i64) (n i64) (acc i64) (cs i64) (vp i64) (vf i64) (ve i64)) -> (pair i64 i64) !ffi
+  (if (fx>= i n)
+    (cons vf ve)
+    (let* ((p0 acc)
+           (p1 (fx+ acc (fc/rd-i32 hb (fx* i 4))))
+           (hit (and (fx< p0 (fx+ cs vp)) (fx> p1 cs))))
+      (scan-vis hb (fx+ i 1) n p1 cs vp (if (and hit (fx< i vf)) i vf) (if hit (fx+ i 1) ve)))))
+
+;; 1,500-trial Fenwick window property fuzz loop.
+(def- fuzz-win-loop ((vl int) (hb int) (bb int) (w int) (trial i64) (s int)) -> i64 (!io !ffi)
+  (if (fx>= trial 1500)
+    0
+    (let* ((s1 (lcg-next s))
+           (n (fx+ 1 (int (mod s1 3000))))
+           (s2 (fill-fuzz-h! hb 0 n (mod trial 3) s1)))
+      (fc/require! (fx= (c-vl-init vl hb bb n n hb 16) 0) "fuzz init")
+      (let* ((tot (c-vl-total vl))
+             (s3 (lcg-next s2)) (vp (fx+ 1 (int (mod s3 6000))))
+             (s4 (lcg-next s3)) (sc (int (mod s4 (fx+ tot 1))))
+             (s5 (lcg-next s4)) (ov (int (mod s5 80)))
+             (rc (c-vl-win vl sc vp ov w))
+             (cs (fc/rd-i64-fx w 32))
+             (vfe (scan-vis hb 0 n 0 cs vp n 0))
+             (vf (car vfe)) (ve (cdr vfe)))
+        (fc/require! (not (fx= vf n)) "non-empty vis")
+        (if (fx> (fx- ve vf) 256)
+          (fc/require! (fx= rc -11) "viewport rows err")
+          (let ((wf (fc/rd-u32 w 0)) (we (fc/rd-u32 w 4)))
+            (fc/require! (and (fx= rc 0) (fx<= wf vf) (fx>= we ve) (fx<= we n)
+                              (fx<= (fx- we wf) 256) (fx<= (fx- vf wf) ov) (fx<= (fx- we ve) ov)
+                              (fx= (fc/rd-i64-fx w 8) (c-vl-prefix vl wf)))
+                         "window invariants")))
+        (fuzz-win-loop vl hb bb w (fx+ trial 1) s5)))))
+
+;; 3,000-trial extreme-value scroll-anchor fuzz loop.
+(def- fuzz-anchor-loop ((vals (vec int)) (trial i64) (s int)) -> i64 (!io !ffi)
+  (if (fx>= trial 3000)
+    0
+    (let* ((f (lcg-next s)) (g (lcg-next f)) (h (lcg-next g)) (q (lcg-next h))
+           (a3 (at vals (int (mod q 6))))
+           (sc (c-vl-anchor (at vals (int (mod f 6))) (at vals (int (mod g 6)))
+                            (at vals (int (mod h 6))) a3 (at vals (int (mod (/ q 2048) 6))))))
+      (fc/require! (and (>= sc 0) (or (< a3 0) (<= sc a3))) "anchor bounds")
+      (fuzz-anchor-loop vals (fx+ trial 1) q))))
+
+;; Entrypoint supporting `--parity` and default full unit + fuzz run.
+(def main () -> i64 (!io !ffi)
+  (let ((args (sys-argv)))
+    (if (and (>= (len args) 2) (equal (nth 1 args) "--parity"))
+      (emit-parity)
+      (let* ((hb (fc/xalloc 40000)) (ih (fc/xalloc 40000)) (bb (fc/xalloc 80008))
+             (vl (fc/xalloc 24)) (w (fc/xalloc 40)) (dp (fc/xalloc 8))
+             (big-i60 1152921504606846975)
+             (vals (vec -9223372036854775808 -9223372036854775807 -1 0 big-i60 9223372036854775807)))
+        (fill-10k! ih 0)
+        (fc/require! (fx= (c-vl-init vl hb bb 10000 10000 ih 320) 0) "init 10k")
+        (let ((p5k (c-vl-prefix vl 5000)))
+          (fc/require! (and (fx= (c-vl-find vl p5k) 5000)
+                            (fx= (c-vl-set-h vl 100 1920 dp) 0)
+                            (fx= (fx- (c-vl-prefix vl 5000) p5k) (fc/rd-i64-fx dp 0))
+                            (fx= (c-vl-set-h vl 10000 320 0) -7))
+                       "10k checks"))
+        (fuzz-win-loop vl hb bb w 0 777)
+        (fuzz-anchor-loop vals 0 5)
+        (fc/require! (= (c-vl-anchor 9223372036854775802 -9223372036854775803 9223372036854775807 100 10) 90) "anchor ext")
+        (fc/xfree dp) (fc/xfree w) (fc/xfree vl) (fc/xfree bb) (fc/xfree ih) (fc/xfree hb)
+        (print "[PASS] C11 am_layout_v2 (AmVarList): 10,000-item Fenwick + scroll anchor + fail-closed limits")
+        0))))

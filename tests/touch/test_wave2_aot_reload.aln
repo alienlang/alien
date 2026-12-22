@@ -262,6 +262,16 @@
 ;; --- C compile + run drivers ---
 
 ;; Compile the aggregated harness linking all AOT C modules and the core
+;; Resolve the Alien --target triple for the current host OS and architecture.
+(def- host-alien-target () -> str !exec
+  (let ((os-name (strip-newline (car (cdr (sys-exec (list "uname" "-s") "")))))
+        (arch (strip-newline (car (cdr (sys-exec (list "uname" "-m") ""))))))
+    (cond
+      ((and (equal os-name "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
+      ((equal os-name "Darwin") (error (cat "unsupported Darwin host arch: " arch)))
+      ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+      (t "x86-64-linux"))))
+
 ;; C11 kernels with host -O2 -Wall -Wextra -Werror; returns 0 on success.
 (def- compile-harness ((cc str) (dir str) (bin str) (release bool)) -> i64 (!exec !io)
   (let* ((rel-flag (if release (list "-DALIEN_TOUCH_RELEASE") nil))
@@ -280,14 +290,17 @@
          (aot-cs-full (if release
                         aot-cs
                         (append aot-cs (list (cat dir "/reload_v2.c")))))
+         (obj (cat dir "/wave2_harness.o"))
+         (rc0 (shell (list "build/alien" "--target" (host-alien-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
+                           "--file" "tests/touch/test_wave2_aot_harness.aln" "--out-obj" obj)))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                             "-Iext/touch/core"
-                             "tests/touch/test_wave2_aot_harness.c")
+                             "-DAM_TEST_VTABLES_WAVE2" "-Iext/touch/core"
+                             obj "tests/touch/touch_test_abi.c")
                        (append aot-cs-full
                                (append rel-flag
                                        (append (core-srcs)
                                                (list "-o" bin)))))))
-    (shell argv)))
+    (if (= rc0 0) (shell argv) rc0)))
 
 ;; Cross-compile one AOT C module only (no linking) to verify portable code.
 (def- cross-compile ((target str) (extra-flags (list str)) (c-path str) (o-path str))

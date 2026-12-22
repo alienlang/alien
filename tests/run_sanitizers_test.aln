@@ -45,9 +45,9 @@
 (def- touch-harnesses () -> (list (list str))
   (list (list "test_wave1b_core" "0 failures")
         (list "test_ui_v1_core" "[PASS]")
-        (list "test_r60_view_order_regress" "0 mismatches")
-        (list "test_r79_vnode_admission" "0 mismatches")
-        (list "test_wave3_amev_validation" "[PASS]")))
+        (list "test_r60_view_order_regress_c" "0 mismatches")
+        (list "test_r79_vnode_admission_c" "0 mismatches")
+        (list "test_wave3_amev_validation_c" "[PASS]")))
 
 ;; The ml_mobile executor units plus the FP-environment bridge (docs/ALIEN-ML-MOBILE-DESIGN.md); the
 ;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
@@ -473,10 +473,6 @@
     (reverse acc)
     (core-objs wd t0 (cdr us) (cons (art wd t0 (cat (car us) ".o")) acc))))
 
-;; True when Touch harness h is a Pure-Alien FFI suite linked with touch_test_abi.c.
-(def- touch-aln-harness-p ((h str)) -> bool
-  (or (equal h "test_wave1b_core") (equal h "test_ui_v1_core")))
-
 ;; Compile job for one Pure-Alien Touch harness object (shared across sanitizer tiers).
 (def- touch-aln-spec ((wd str) (h str)) -> any !exec
   (vec (cat "touch " h ".o build")
@@ -484,16 +480,47 @@
              "--file" (cat "tests/touch/" h ".aln") "--out-obj" (sh/path-join wd (cat "touch_" h ".o")))
        nil nil 300))
 
-;; Link jobs of one tier: each Touch harness against the tier's prebuilt core objects.
+;; Build compile jobs for all Pure-Alien Touch harnesses in hs.
+(def- touch-aln-specs ((wd str) (hs (list (list str))) (tail (list any))) -> (list any) !exec
+  (if (null hs)
+    tail
+    (cons (touch-aln-spec wd (car (car hs))) (touch-aln-specs wd (cdr hs) tail))))
+
+;; Emit R79 literal-pool AMBC/AOT fixtures into wd/touch-str-pool during the compile phase.
+(def- touch-str-pool-emit-spec ((wd str)) -> any !exec
+  (vec "touch R79 str-pool fixtures emit"
+       (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+             "tests/touch/test_r79_aot_str_pool.aln" "--emit-only" (cat wd "/touch-str-pool"))
+       nil nil 300))
+
+;; Compile job for tests/touch/test_r79_aot_str_pool_c.aln (shared across sanitizer tiers).
+(def- touch-str-pool-aln-spec ((wd str)) -> any !exec
+  (vec "touch test_r79_aot_str_pool_c.o build"
+       (list "build/alien" "--target" (dbm-host-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
+             "--file" "tests/touch/test_r79_aot_str_pool_c.aln"
+             "--out-obj" (sh/path-join wd "touch_test_r79_aot_str_pool_c.o"))
+       nil nil 300))
+
+;; Link job for one tier's test_r79_aot_str_pool_c binary against generated AOT C modules and prebuilt Touch core.
+(def- touch-str-pool-link-spec ((wd str) (t0 Tier)) -> any
+  (let ((sdir (cat wd "/touch-str-pool")))
+    (vec (cat (tier-name t0) " touch test_r79_aot_str_pool_c build")
+         (append (tier-base t0)
+                 (append (list "-Iext/touch/core" "-DAM_TEST_VTABLES_R79_POOL"
+                               (sh/path-join wd "touch_test_r79_aot_str_pool_c.o")
+                               "tests/touch/touch_test_abi.c"
+                               (cat sdir "/pool601.c") (cat sdir "/bytes10.c") (cat sdir "/big10.c"))
+                         (append (core-objs wd t0 (touch-core) nil)
+                                 (list "-lm" "-o" (art wd t0 "test_r79_aot_str_pool_c")))))
+         nil nil 300)))
+
+;; Link jobs of one tier: each Pure-Alien Touch harness against the tier's prebuilt core objects.
 (def- link-specs ((wd str) (t0 Tier) (hs (list (list str))) (acc (list any))) -> (list any)
   (if (null hs)
     (reverse acc)
     (let* ((h (car (car hs)))
-           (aln-p (touch-aln-harness-p h))
            (extra (if (equal h "test_wave1b_core") (list "-DAM_TEST_WITH_PTHREAD") nil))
-           (srcs (if aln-p
-                   (list (sh/path-join wd (cat "touch_" h ".o")) "tests/touch/touch_test_abi.c")
-                   (list (cat "tests/touch/" h ".c")))))
+           (srcs (list (sh/path-join wd (cat "touch_" h ".o")) "tests/touch/touch_test_abi.c")))
       (link-specs wd t0 (cdr hs)
         (cons (vec (cat (tier-name t0) " touch " h " build")
                    (append (tier-base t0)
@@ -539,7 +566,11 @@
                                   "[ALL PASS] AlienTrain-GPU host whitebox")
                       (append (append (mlm-format-checks wd t0) (mlm-fenv-checks wd t0 (mlm-tiers)))
                               (append (smoke-checks vm nm (stage0-smokes) nil)
-                                      (touch-checks wd t0 (touch-harnesses) nil))))))))
+                                      (cons (make-check (vec (cat nm " touch test_r79_aot_str_pool_c")
+                                                             (list (art wd t0 "test_r79_aot_str_pool_c") (cat wd "/touch-str-pool"))
+                                                             (san-env) nil 120)
+                                                        "[PASS] big10")
+                                            (touch-checks wd t0 (touch-harnesses) nil)))))))))
 
 ;; Valgrind Memcheck argv prefix shared by the migrated native Alien harness checks.
 (def- vg-prefix ((vg str)) -> (list str)
@@ -608,6 +639,26 @@
                                  "--error-exitcode=99" (art wd trap "dbm_c_store_conformance"))
                            nil nil 300)
                       "[PASS] c_store_conformance_test")
+          (make-check (vec "Valgrind touch test_r60_view_order_regress_c"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                 "--error-exitcode=99" (art wd trap "test_r60_view_order_regress_c"))
+                           nil nil 300)
+                      "0 mismatches")
+          (make-check (vec "Valgrind touch test_r79_vnode_admission_c"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                 "--error-exitcode=99" (art wd trap "test_r79_vnode_admission_c"))
+                           nil nil 300)
+                      "0 mismatches")
+          (make-check (vec "Valgrind touch test_wave3_amev_validation_c"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                 "--error-exitcode=99" (art wd trap "test_wave3_amev_validation_c"))
+                           nil nil 300)
+                      "[PASS]")
+          (make-check (vec "Valgrind touch test_r79_aot_str_pool_c"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                 "--error-exitcode=99" (art wd trap "test_r79_aot_str_pool_c") (cat wd "/touch-str-pool"))
+                           nil nil 300)
+                      "[PASS] big10")
           (make-check (vec "Valgrind ml_mobile rt_speech_e2e (diff-ops)"
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
                                  (art wd trap "ampk_rt_speech_e2e") "diff-ops" (cat wd "/mlm-speech/diff_vectors.txt"))
@@ -847,7 +898,8 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-pthread" "-lm" "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil)))))))))))))
+                         (cons (touch-str-pool-link-spec wd t0)
+                               (link-specs wd t0 (touch-harnesses) nil))))))))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
@@ -884,9 +936,10 @@
                                (cons (mlm-rt-alien-spec wd) (cons (mlm-rt-state-spec wd)
                                (cons (mlm-rt-fenv-spec wd) (cons (mlm-rt-format-spec wd) (cons (mlm-rt-tok-spec wd)
                                (cons (mlm-rt-vision-spec wd) (cons (mlm-rt-speech-spec wd)
-                               (cons (touch-aln-spec wd "test_wave1b_core")
-                               (cons (touch-aln-spec wd "test_ui_v1_core")
-                                     (tier-jobs wd tiers 'compile nil)))))))))))))))))))))))))
+                               (cons (touch-str-pool-emit-spec wd)
+                               (cons (touch-str-pool-aln-spec wd)
+                               (touch-aln-specs wd (touch-harnesses)
+                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))
