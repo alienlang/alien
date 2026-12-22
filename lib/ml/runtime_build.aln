@@ -6,7 +6,7 @@
   (import str :as s)
   (import sh :as sh)
   (import san_probe :as sp)
-  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags compute-rt-src-hash)
+  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags compute-rt-src-hash)
 
   ;; Filters directory entries to either *.aln (aln-p=t) or *.{c,h,m} (aln-p=nil).
   (def- filter-ext-files ((entries (list str)) (aln-p bool) (acc (list str))) -> (list str)
@@ -39,7 +39,7 @@
 
   ;; True iff path is a regular file executable by the effective user (faccessat2 AT_EACCESS first so EACCES dirs return nil).
   (def- user-exec-p ((path str)) -> bool (!fs-ro !exec)
-    (and (fx> (len path) 0)
+    (and (fx> (len path) 0) (fx< (bytes-find-byte path 0 0) 0)
          (let ((s (sys-eaccess-x-status path)))
            (if (fx= s -1)
              (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "unset -f test 2>/dev/null; test -f \"$1\" && test -x \"$1\"" "--" path) "") 0) 0)
@@ -90,14 +90,14 @@
   ;; True when environment variable k is set to "1".
   (def- env-opt-out-p ((k str)) -> bool (!fs-ro !exec) (equal (sh/getenv-or k "") "1"))
 
-  ;; Resolves alien-run for emitting Pure-Alien PTX overlays (ALIEN_RUN, repo build/alien-run, then PATH).
+  ;; Resolves alien-run for Pure-Alien PTX/leaf builds (ALIEN_RUN, repo build/alien-run, ./build/alien-run, strict $PATH).
   (def- find-alien-run ((repo-root str)) -> (? str) (!fs-ro !exec)
-    (let* ((env-ar (sh/getenv-or "ALIEN_RUN" ""))
-           (local-ar (sh/path-join repo-root "build/alien-run")))
+    (let ((env-ar (sh/getenv-or "ALIEN_RUN" "")) (local-ar (sh/path-join repo-root "build/alien-run")))
       (cond
-        ((and (fx> (len env-ar) 0) (sh/file-p env-ar) (sh/exec-p env-ar)) env-ar)
-        ((and (sh/file-p local-ar) (sh/exec-p local-ar)) local-ar)
-        (t (sh/which "alien-run")))))
+        ((user-exec-p env-ar) env-ar)
+        ((user-exec-p local-ar) local-ar)
+        ((user-exec-p "./build/alien-run") "./build/alien-run")
+        (t (which-in-path "alien-run")))))
 
   ;; Returns t iff a /proc/cpuinfo flag names an ISA extension that -march=native code may use.
   (def- isa-flag-p ((f str)) -> bool
@@ -294,30 +294,13 @@
     (let* ((tmp (cat path ".tmp." (s/bytes-to-hex (sys-random-bytes 8)))) (_w (write-file tmp content)))
       (if (sys-rename tmp path) t (progn (sys-unlink tmp) nil))))
 
-  ;; Strips trailing '/' characters while preserving root "/" so sys-lstat never follows a trailing-slash symlink.
-  (def- strip-trailing-slashes-go ((p str) (n i64)) -> str
+  ;; Walks end index backwards past trailing '/' and '/.' segments in O(N) (preserving "/" and ".").
+  (def- strip-trail-end ((p str) (n i64)) -> i64
     (cond
-      ((and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
-       (strip-trailing-slashes-go p (fx- n 1)))
-      ((fx= n (len p)) p)
-      (t (sub p 0 n))))
-
-  ;; Strips trailing '/' characters while preserving root "/" so sys-lstat never follows a trailing-slash symlink.
-  (def- strip-trailing-slashes ((p str)) -> str (strip-trailing-slashes-go p (len p)))
-
-  ;; Verifies every existing ancestor component of dir is a real non-symlink directory (refuses symlinked ancestors).
-  (def- check-dir-ancestors-p ((dir str)) -> bool !fs-ro
-    (let ((d (strip-trailing-slashes dir)))
-      (if (or (fx= (len d) 0) (equal d ".") (equal d "/")) t
-        (let ((ls (sys-lstat d)))
-          (if (or (null ls) (not (pairp ls)) (not (fx= (fxand (nth 2 ls) 61440) 16384))) nil
-            (let ((parent (sh/dirname d)))
-              (if (or (equal parent d) (equal parent ".") (equal parent "/")) t (check-dir-ancestors-p parent))))))))
-
-  ;; Removes a single trailing LF from `pwd -P` output without trimming significant whitespace in directory names.
-  (def- strip-one-trailing-nl ((s str)) -> str
-    (let ((n (len s)))
-      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+      ((and (fx> n 1) (fx= (byte p (fx- n 1)) 47)) (strip-trail-end p (fx- n 1)))
+      ((and (fx> n 2) (fx= (byte p (fx- n 2)) 47) (fx= (byte p (fx- n 1)) 46)) (strip-trail-end p (fx- n 2)))
+      ((and (fx= n 2) (fx= (byte p 0) 47) (fx= (byte p 1) 46)) 1)
+      (t n)))
 
   ;; Resolves an existing directory to its physical POSIX `pwd -P` path (immune to CDPATH, rejects empty input).
   (def- resolve-physical-dir ((dir str)) -> (? str) !exec
@@ -325,12 +308,17 @@
       nil
       (let* ((op (if (fx= (byte dir 0) 47) dir (cat "./" dir)))
              (r (sh/exec-cmd (list "/bin/sh" "-c" "unset -f cd pwd 2>/dev/null; CDPATH= cd -P -- \"$1\" >/dev/null && pwd -P" "--" op) ""))
-             (out (strip-one-trailing-nl (at r 1))))
+             (raw (at r 1)) (rn (len raw))
+             (out (if (and (fx> rn 0) (fx= (byte raw (fx- rn 1)) 10)) (sub raw 0 (fx- rn 1)) raw)))
         (if (and (fx= (at r 0) 0) (fx> (len out) 0) (fx= (byte out 0) 47)) out nil))))
 
-  ;; Verifies dir and all its ancestor components are real non-symlink directories and returns its canonical path.
+  ;; Checks ONLY the target out-dir via sys-lstat (allowing symlinked TMPDIR ancestors) and returns its physical POSIX path.
   (def- canon-dir-posix ((dir str)) -> (? str) (!fs-ro !exec)
-    (if (or (fx= (len dir) 0) (not (check-dir-ancestors-p dir))) nil (resolve-physical-dir dir)))
+    (let* ((n0 (len dir)) (n (strip-trail-end dir n0)) (d (if (fx= n n0) dir (sub dir 0 n))))
+      (if (or (fx= (len d) 0) (equal d "..") (s/ends-with d "/.."))
+        nil
+        (let ((ls (sys-lstat d)))
+          (if (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 16384)) (resolve-physical-dir d) nil)))))
 
   ;; Verifies every emitted .h overlay inside dir is a regular non-symlink file.
   (def- overlay-headers-regular-p ((dir str) (names (list str))) -> bool !fs-ro
@@ -350,7 +338,7 @@
 
   ;; Invokes build_fs_leaf_obj.aln with hidden visibility and resolved alien/verifier tools; returns (ok . stdout) or (err . msg).
   (def- run-leaf-builder ((repo-root str) (ar str) (lib-dir str) (ptx-dir str) (args (list str)) (tag str)) -> (pair sym any) (!fs !fs-ro !exec)
-    (let* ((al (find-leaf-tool repo-root "alien"))
+    (let* ((al (or (find-leaf-tool repo-root "alien") (if (user-exec-p "./build/alien") "./build/alien" nil)))
            (ral (if (stringp al) (resolve-real-file (str al) 32) nil))
            (vf (resolve-leaf-bin ral repo-root (list "alien-ir-verify"))))
       (if (or (null ral) (null vf))
@@ -382,7 +370,7 @@
   ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into an existing non-symlink directory out-dir.
   (def emit-ptx-overlays-into ((repo-root str) (out-dir str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let* ((emit-script (sh/path-join repo-root "ext/ml/kernels/emit_ml_ptx.aln"))
-           (leaf-only-p (not (null (member only (list "w2" "w2b1" "w2b2" "common" "w2d" "w2g" "w2e" "w2f" "w2h")))))
+           (leaf-only-p (not (null (member only (list "w2" "w2b1" "w2b2" "common" "w2d" "w2g" "w2e" "w2f" "w2h" "w5a")))))
            (ar (find-alien-run repo-root)))
       (cond
         ((and (not leaf-only-p) (not (sh/file-p emit-script)))
@@ -392,7 +380,8 @@
          (let ((ptx-dir (canon-dir-posix out-dir)))
            (if (null ptx-dir)
              (cons 'err (cat "emit-ptx-overlays: out-dir missing, symlinked, or invalid: " out-dir))
-             (let* ((lib-dir (sh/path-join repo-root "lib"))
+             (let* ((rlib (sh/path-join repo-root "lib"))
+                    (lib-dir (if (sh/dir-p rlib) rlib "lib"))
                     (mode (if leaf-only-p only "w2"))
                     (w2 (run-leaf-builder repo-root (str ar) lib-dir ptx-dir
                           (list "--batch-w2" mode "--repo-root" repo-root "--out-dir" ptx-dir) "W2 leaves")))
@@ -418,17 +407,24 @@
                             (if (eq (car lo) 'ok) (cons 'ok (overlay-flags only ptx-dir spv-o w2-flags)) lo)))
                          (t (cons 'ok (overlay-flags only ptx-dir nil w2-flags)))))))))))))))
 
-  ;; Builds all Wave 2 freestanding Typed Alien-S leaf objects into out-dir and returns their compile/link flags.
+  ;; Builds all Wave 2 + Wave 5A freestanding Typed Alien-S leaf objects into out-dir and returns their compile/link flags.
   (def w2-leaf-flags ((repo-root str) (out-dir str)) -> (list str) (!fs !fs-ro !exec)
     (let ((r (emit-ptx-overlays-into repo-root out-dir "w2")))
       (if (eq (car r) 'ok) (cdr r) (error (cat "w2-leaf-flags: " (str (cdr r)))))))
+
+  ;; Builds all 3 Wave 5A freestanding Typed Alien-S leaf objects into out-dir, returning (ok . flags) or (err . msg).
+  (def build-w5a-leaves ((repo-root str) (out-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
+    (emit-ptx-overlays-into repo-root out-dir "w5a"))
+
+  ;; Builds all 3 Wave 5A freestanding Typed Alien-S leaf objects into out-dir and returns their compile/link flags.
+  (def w5a-leaf-flags ((repo-root str) (out-dir str)) -> (list str) (!fs !fs-ro !exec)
+    (let ((r (build-w5a-leaves repo-root out-dir))) (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))
 
   ;; Emits Pure-Alien PTX overlays (all or a specific --only selector) into a canonicalized private temp dir.
   (def emit-ptx-overlays ((repo-root str) (only str)) -> (pair sym any) (!fs !fs-ro !exec)
     (let ((raw-dir (sh/mktemp-dir "alien_ml_rt_ptx_")))
       (if (not (stringp raw-dir)) (cons 'err "emit-ptx-overlays: mktemp-dir failed for Pure-Alien PTX overlays")
-        (let* ((ls (sys-lstat (strip-trailing-slashes raw-dir)))
-               (ptx-dir (if (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 16384)) (resolve-physical-dir raw-dir) nil)))
+        (let ((ptx-dir (canon-dir-posix raw-dir)))
           (if (null ptx-dir)
             (progn (sh/rm-rf raw-dir) (cons 'err (cat "emit-ptx-overlays: failed canonicalizing temp dir: " raw-dir)))
             (let ((r (emit-ptx-overlays-into repo-root ptx-dir only)))

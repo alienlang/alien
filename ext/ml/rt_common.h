@@ -2878,6 +2878,14 @@ static inline bool rt_op_errf(char *errcode, char *errbuf, size_t errsz,
     return false;
 }
 
+/* Shared 40-byte slot descriptor passed to Wave 5A freestanding Alien-S planning leaves. */
+typedef struct {
+    int64_t present, dtype, numel;
+    uint64_t ptr, nbytes;
+} W5aSlot;
+_Static_assert(sizeof(W5aSlot) == 40 && offsetof(W5aSlot, dtype) == 8 && offsetof(W5aSlot, numel) == 16 &&
+               offsetof(W5aSlot, ptr) == 24 && offsetof(W5aSlot, nbytes) == 32, "W5aSlot ABI");
+
 #endif /* ALIEN_ML_RT_COMMON_H */
 
 /* Forward declarations shared between modules, defined in alien_ml_rt.c and rt_cuda_streams.h.

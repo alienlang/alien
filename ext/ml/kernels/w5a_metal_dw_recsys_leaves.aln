@@ -1,0 +1,185 @@
+;;; ext/ml/kernels/w5a_metal_dw_recsys_leaves.aln -- Freestanding Typed Alien-S leaves for Wave 5A
+;;; Metal ops and ALDW FFI config/norm/rows validation across:
+;;;   rt_metal_ops.h, rt_ffi_dw.h.
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+
+;; Returns the Typed Alien-S module forms for Wave 5A Metal and ALDW FFI leaves.
+(def xa-w5a-metal-dw-recsys-leaves-src ()
+  '(
+    ;; RtMetalCopy3D (64 B): matches C struct layout (u32 n0, n1, n2, pad0; u64 src/dst off/s0/s1).
+    (struct-layout W5aMetalCopy3D
+      (n0 u32) (n1 u32) (n2 u32) (pad0 u32)
+      (src_off u64) (src_s0 u64) (src_s1 u64)
+      (dst_off u64) (dst_s0 u64) (dst_s1 u64))
+
+    ;; RtFfiDwConfig (104 B): exact C ABI layout (13 u64 fields, hash_seed at offset 96).
+    (struct-layout W5aDwCfg
+      (batch_size u64) (d_dense u64) (n_tables u64) (n_uhm_seqs u64)
+      (uhm_max_len u64) (n_task_labels u64) (backend u64) (repeat u64)
+      (sparse_offset_dtype u64) (max_sparse_ids u64) (max_uhm_ids u64)
+      (max_frame_bytes u64) (hash_seed u64))
+
+    ;; FFI DW config validation output (96 B): caps[0..5] (48 B) + dtypes[0..5] (48 B).
+    (struct-layout W5aDwCfgOut
+      (cap0 u64) (cap1 u64) (cap2 u64) (cap3 u64) (cap4 u64) (cap5 u64)
+      (dt0 i64) (dt1 i64) (dt2 i64) (dt3 i64) (dt4 i64) (dt5 i64))
+
+    ;; -----------------------------------------------------------------------
+    ;; 1. rt_metal_ops.h leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Selects Metal SDPA key-split (1, 2, or 4 simdgroups per query row) with overflow protection.
+    ;; Returns 1 if ceil(rows_per_kv / 4) * bh_kv >= 160, 2 if ceil(rows_per_kv / 2) * bh_kv >= 160, else 4.
+    (def w5a_md_metal_sdpa_auto_split ((rows_per_kv i64) (bh_kv i64)) -> i64
+      (let* ((q4 i64 (+ (shr rows_per_kv 2) (if (!= (bit-and rows_per_kv 3) 0) 1 0)))
+             (p4 i64 (* q4 bh_kv)))
+        (if (or (!= (umulh q4 bh_kv) 0) (u>= p4 160)) (return 1))
+        (let* ((q2 i64 (+ (shr rows_per_kv 1) (bit-and rows_per_kv 1)))
+               (p2 i64 (* q2 bh_kv)))
+          (if (or (!= (umulh q2 bh_kv) 0) (u>= p2 160)) (return 2))
+          (return 4))))
+
+    ;; Validates RtMetalCopy3D (64 B) against src/dst extents with 64-bit overflow and distinct-dst checks.
+    ;; Returns 0 (RT_METAL_OK), -2 (RT_METAL_ERR_INVALID_ARG), or -7 (RT_METAL_ERR_OVERFLOW).
+    (def w5a_md_metal_copy3d_check ((c_bytes (slice u8)) (src_elems i64) (dst_elems i64)) -> i64
+      (if (< (len c_bytes) 64) (return -2))
+      (let ((n0 i64 (field-get W5aMetalCopy3D n0 c_bytes 0))
+            (n1 i64 (field-get W5aMetalCopy3D n1 c_bytes 0))
+            (n2 i64 (field-get W5aMetalCopy3D n2 c_bytes 0)))
+        (if (or (= n0 0) (or (= n1 0) (= n2 0))) (return 0))
+        ;; RT_METAL_MAX_DIM = UINT32_MAX - 512 = 4294966783.
+        (if (or (u> n0 4294966783) (or (u> n1 4294966783) (u> n2 4294966783))) (return -7))
+        (let ((m0 i64 (- n0 1)) (m1 i64 (- n1 1)) (m2 i64 (- n2 1))
+              (soff i64 (field-get W5aMetalCopy3D src_off c_bytes 0))
+              (ss0 i64 (field-get W5aMetalCopy3D src_s0 c_bytes 0))
+              (ss1 i64 (field-get W5aMetalCopy3D src_s1 c_bytes 0)))
+          (if (or (!= (umulh m0 ss0) 0) (!= (umulh m1 ss1) 0)) (return -7))
+          (let* ((a i64 (* m0 ss0)) (b i64 (* m1 ss1))
+                 (s1 i64 (+ soff a))
+                 (s2 i64 (+ s1 b))
+                 (slast i64 (+ s2 m2)))
+            (if (or (u< s1 soff) (or (u< s2 s1) (u< slast s2))) (return -7))
+            (if (u>= slast src_elems) (return -2))))
+        (let ((m0 i64 (- n0 1)) (m1 i64 (- n1 1)) (m2 i64 (- n2 1))
+              (doff i64 (field-get W5aMetalCopy3D dst_off c_bytes 0))
+              (ds0 i64 (field-get W5aMetalCopy3D dst_s0 c_bytes 0))
+              (ds1 i64 (field-get W5aMetalCopy3D dst_s1 c_bytes 0)))
+          (if (or (!= (umulh m0 ds0) 0) (!= (umulh m1 ds1) 0)) (return -7))
+          (let* ((a i64 (* m0 ds0)) (b i64 (* m1 ds1))
+                 (d1 i64 (+ doff a))
+                 (d2 i64 (+ d1 b))
+                 (dlast i64 (+ d2 m2)))
+            (if (or (u< d1 doff) (or (u< d2 d1) (u< dlast d2))) (return -7))
+            (if (u>= dlast dst_elems) (return -2))
+            (if (and (u> n1 1) (u< ds1 n2)) (return -2))
+            (if (and (u> n0 1) (u< ds0 (+ b n2))) (return -2))))
+        (return 0)))
+
+    ;; Validates T little-endian token IDs (kind: 0=u32, 1=i32, 2=i64) are all in [0, vocab).
+    ;; Rejects negative slice lengths before any shr/u> check; folds signed rejection into one
+    ;; unsigned compare per element (vocab <= UINT32_MAX < 2^63; for i32, lim = min(vocab, 2^31)).
+    (def w5a_md_metal_embed_ids_ok ((ids (slice u8)) (t_cnt i64) (vocab i64) (kind i64)) -> i64
+      (if (or (< t_cnt 0) (or (< kind 0) (> kind 2))) (return 0))
+      (if (= t_cnt 0) (return 1))
+      (if (u> vocab 4294967295) (return 0))
+      (let ((n i64 (len ids)) (idx i64 0))
+        (if (< n 0) (return 0))
+        (if (= kind 2)
+          (let ()
+            (if (u> t_cnt (shr n 3)) (return 0))
+            (let ((end i64 (shl t_cnt 3)))
+              (while (< idx end)
+                (if (u>= (load-u64 ids idx) vocab) (return 0))
+                (set! idx (+ idx 8))))
+            (return 1)))
+        (if (u> t_cnt (shr n 2)) (return 0))
+        (let ((end i64 (shl t_cnt 2))
+              (lim i64 (if (and (= kind 1) (u> vocab 2147483648)) 2147483648 vocab)))
+          (while (< idx end)
+            (if (u>= (load-u32 ids idx) lim) (return 0))
+            (set! idx (+ idx 4)))
+          (return 1))))
+
+    ;; -----------------------------------------------------------------------
+    ;; 2. rt_ffi_dw.h leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Validates RtFfiDwConfig (104 B), rows count, and norm count; writes 6 byte capacities and
+    ;; 6 RtDtype codes to out (W5aDwCfgOut, 96 B). Checks INVALID (-1) strictly before LIMIT (-4).
+    (def w5a_md_ffi_dw_config ((cfg (slice u8)) (rows i64) (norm i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len cfg) 104) (< (len out) 96)) (return -1))
+      (let ((b i64 (field-get W5aDwCfg batch_size cfg 0))
+            (dd i64 (field-get W5aDwCfg d_dense cfg 0))
+            (nt i64 (field-get W5aDwCfg n_tables cfg 0))
+            (nu i64 (field-get W5aDwCfg n_uhm_seqs cfg 0))
+            (uml i64 (field-get W5aDwCfg uhm_max_len cfg 0))
+            (nl i64 (field-get W5aDwCfg n_task_labels cfg 0))
+            (be i64 (field-get W5aDwCfg backend cfg 0))
+            (rep i64 (field-get W5aDwCfg repeat cfg 0))
+            (sod i64 (field-get W5aDwCfg sparse_offset_dtype cfg 0))
+            (ms i64 (field-get W5aDwCfg max_sparse_ids cfg 0))
+            (mu i64 (field-get W5aDwCfg max_uhm_ids cfg 0))
+            (mfb i64 (field-get W5aDwCfg max_frame_bytes cfg 0)))
+        (if (or (= b 0) (or (u> b 4294967295) (or (u> dd 4294967295) (or (u> nt 4294967295)
+              (or (u> nu 4294967295) (or (u> uml 4294967295) (or (u> nl 4294967295)
+              (or (u> be 2) (or (u> rep 1) (or (and (!= sod 2) (!= sod 4))
+              (or (!= rows nt) (or (!= norm (shl dd 1))
+              (or (and (= nt 0) (!= ms 0)) (or (and (= nu 0) (!= mu 0)) (u< mfb 120)))))))))))))))
+          (return -1))
+        ;; FFI_DW_LIMIT_BYTES = 64 GiB = 68719476736 (0x1000000000); /8 = 8589934592; /4 = 17179869184.
+        (let* ((offs i64 (+ (* b nt) 1))
+               (hist i64 (* b nu))
+               (bd i64 (* b dd))
+               (bl i64 (* b nl)))
+          (if (or (u> mfb 68719476736)
+                  (or (u> mu 8589934592)
+                  (or (u>= hist 8589934592)
+                  (or (and (= sod 2) (u> ms 2147483647))
+                  (or (and (!= uml 0) (or (!= (umulh hist uml) 0) (u> (* hist uml) 8589934592)))
+                      (u> bd 17179869184))))))
+            (return -4))
+          (let* ((ow i64 (if (= sod 2) 4 8))
+                 (hu i64 (* hist uml)))
+            (if (or (u> bd 34359738368)
+                    (or (!= (umulh offs ow) 0)
+                    (or (u> (* offs ow) 68719476736)
+                    (or (u> ms 8589934592)
+                    (or (u> hu 8589934592)
+                        (u> bl 17179869184))))))
+              (return -4))
+            (field-put! W5aDwCfgOut cap0 out 0 (shl bd 1))
+            (field-put! W5aDwCfgOut cap1 out 0 (* offs ow))
+            (field-put! W5aDwCfgOut cap2 out 0 (shl ms 3))
+            (field-put! W5aDwCfgOut cap3 out 0 (shl hu 3))
+            (field-put! W5aDwCfgOut cap4 out 0 (shl bl 2))
+            (field-put! W5aDwCfgOut cap5 out 0 (shl bl 2))
+            (field-put! W5aDwCfgOut dt0 out 0 8)
+            (field-put! W5aDwCfgOut dt1 out 0 sod)
+            (field-put! W5aDwCfgOut dt2 out 0 4)
+            (field-put! W5aDwCfgOut dt3 out 0 4)
+            (field-put! W5aDwCfgOut dt4 out 0 0)
+            (field-put! W5aDwCfgOut dt5 out 0 0)
+            (return 0)))))
+
+    ;; Validates norm[0..n_norm) (f64 finite, |v| <= FLT_MAX) and rows[0..n_tables) (in [1, INT64_MAX]).
+    ;; Rejects negative slice lengths before any shr/u> check. Returns 0 (RT_DW_OK) or -1 (RT_DW_INVALID).
+    (def w5a_md_ffi_dw_validate_norm_rows ((norm_f64 (slice u8)) (rows_u64 (slice u8))
+                                           (n_norm i64) (n_tables i64)) -> i64
+      (let ((nl i64 (len norm_f64)) (rl i64 (len rows_u64)))
+        (if (or (< nl 0) (or (< rl 0) (or (< n_norm 0) (or (< n_tables 0)
+              (or (u> n_norm (shr nl 3)) (u> n_tables (shr rl 3)))))))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i n_norm)
+            (let ((mag i64 (bit-and (load-u64 norm_f64 (shl i 3)) 9223372036854775807)))
+              ;; (double)FLT_MAX = 0x47EFFFFFE0000000 = 5183643170566569984; rejects NaN/Inf too.
+              (if (u> mag 5183643170566569984) (return -1)))
+            (set! i (+ i 1))))
+        (let ((i i64 0))
+          (while (< i n_tables)
+            (let ((r i64 (load-u64 rows_u64 (shl i 3))))
+              (if (or (= r 0) (u> r 9223372036854775807)) (return -1)))
+            (set! i (+ i 1))))
+        (return 0)))))
