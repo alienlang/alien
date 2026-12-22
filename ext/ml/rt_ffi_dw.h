@@ -2,11 +2,18 @@
 #define ALIEN_ML_RT_FFI_DW_H
 
 /* Private implementation for alien_ml_rt_lib.c, after ffi_check_poison.
- * The public declarations below belong in rt_ffi_api.h at integration. */
+ * The public declarations below belong in rt_ffi_api.h at integration.
+ * Config and norm/rows validation: ext/ml/kernels/w5a_metal_dw_recsys_leaves.aln. */
 #include <float.h>
+#include <stddef.h>
+#include <stdint.h>
 /* Keep stand-alone users of alien_ml_rt_lib.c linkable. This is the shared
  * library's only copy of the native implementation. */
 #include "rt_dw_stream.c"
+
+#ifndef ALIEN_ML_HAVE_W5A_LEAVES
+#error "ext/ml/rt_ffi_dw.h requires -DALIEN_ML_HAVE_W5A_LEAVES + w5a_metal_dw_recsys_leaves.o"
+#endif
 
 /* The definition lives with the runtime's typed tensor write helpers. */
 static int32_t ffi_write_slot_locked(RtState *st, RtSlot *s, const void *src, uint64_t nbytes);
@@ -14,15 +21,30 @@ static int32_t ffi_write_slot_locked(RtState *st, RtSlot *s, const void *src, ui
 /* The public RtFfiDwConfig, RtFfiDwBatch and function declarations are in
  * rt_ffi_api.h. */
 
+typedef struct {
+    uint64_t caps[RT_FFI_DW_TARGETS];
+    int64_t dtypes[RT_FFI_DW_TARGETS];
+} W5aDwCfgOut;
+
 _Static_assert(offsetof(RtFfiDwConfig, hash_seed) == 96 && sizeof(RtFfiDwConfig) == 104 &&
-               sizeof(RtFfiDwBatch) == 16, "ALDW Alien FFI layout");
-_Static_assert((int)RT_DW_ARGS == RT_FFI_DW_TARGETS, "ALDW target count");
+               sizeof(RtFfiDwBatch) == 16 && (int)RT_DW_ARGS == RT_FFI_DW_TARGETS &&
+               sizeof(W5aDwCfgOut) == 96 && offsetof(W5aDwCfgOut, dtypes) == 48 &&
+               SIZE_MAX >= (UINT64_C(64) << 30) && RT_DW_OK == 0 && RT_DW_INVALID == -1 &&
+               RT_DW_LIMIT == -4 && RT_DW_CUDA == 2 && RT_DW_HEADER_BYTES == 120 &&
+               RT_FFI_I32 == 2 && RT_FFI_I64 == 4 &&
+               DT_F32 == 0 && DT_I32 == 2 && DT_I64 == 4 && DT_BF16 == 8,
+               "ALDW Alien FFI and W5a ABI pin");
+
+extern int64_t w5a_md_ffi_dw_config(const uint8_t *cfg, int64_t clen, int64_t rows, int64_t norm,
+                                    uint8_t *out, int64_t olen);
+extern int64_t w5a_md_ffi_dw_validate_norm_rows(const uint8_t *norm, int64_t nlen,
+                                                const uint8_t *rows, int64_t rlen,
+                                                int64_t n_norm, int64_t n_tables);
 
 struct FfiDwStream {
     rt_dw_stream_t *native;
     uint64_t id;
-    size_t capacities[RT_FFI_DW_TARGETS];
-    RtDtype dtypes[RT_FFI_DW_TARGETS];
+    W5aDwCfgOut cfg_out;
     bool cuda, leased, fork_locked;
     rt_dw_gpu_slab_t slab;
 };
@@ -65,7 +87,6 @@ static void ffi_dw_atfork_child(void) {
 
 /* Serialized by the runtime entry mutex; stream IDs never alias reopened streams. */
 static uint64_t g_ffi_dw_id;
-#define FFI_DW_LIMIT_BYTES (UINT64_C(64) << 30)
 
 static int32_t ffi_dw_status(const char *op, int rc) {
     switch (rc) {
@@ -109,31 +130,14 @@ static int32_t ffi_dw_check_cuda(RtState *st, bool copy) {
 }
 
 /* Validate array lengths and arithmetic before conversion, allocation or file I/O.
- * The native stream validates the input layout and wire format independently. */
+ * The native stream validates the input layout and wire format independently.
+ * Calls w5a_md_ffi_dw_config first so RT_DW_INVALID takes precedence over RT_DW_LIMIT. */
 static int ffi_dw_config(struct FfiDwStream *dw, const RtFfiDwConfig *c, uint64_t rows, uint64_t norm) {
-    if (c->batch_size == 0 || c->batch_size > UINT32_MAX || c->d_dense > UINT32_MAX ||
-        c->n_tables > UINT32_MAX || c->n_uhm_seqs > UINT32_MAX || c->uhm_max_len > UINT32_MAX ||
-        c->n_task_labels > UINT32_MAX || c->backend > RT_DW_CUDA || c->repeat > 1 ||
-        (c->sparse_offset_dtype != RT_FFI_I32 && c->sparse_offset_dtype != RT_FFI_I64) ||
-        rows != c->n_tables || norm != 2 * c->d_dense ||
-        (!c->n_tables && c->max_sparse_ids) || (!c->n_uhm_seqs && c->max_uhm_ids) ||
-        c->max_frame_bytes < RT_DW_HEADER_BYTES) return RT_DW_INVALID;
-    uint64_t b = c->batch_size, offsets = b * c->n_tables + 1, history = b * c->n_uhm_seqs;
-    if (c->max_frame_bytes > FFI_DW_LIMIT_BYTES || c->max_frame_bytes > PTRDIFF_MAX ||
-        c->max_uhm_ids > FFI_DW_LIMIT_BYTES / 8 || history >= FFI_DW_LIMIT_BYTES / 8 ||
-        (c->sparse_offset_dtype == RT_FFI_I32 && c->max_sparse_ids > INT32_MAX) ||
-        (c->uhm_max_len && history > (FFI_DW_LIMIT_BYTES / 8) / c->uhm_max_len) ||
-        b * c->d_dense > FFI_DW_LIMIT_BYTES / 4 || norm > SIZE_MAX / sizeof(double) ||
-        rows > SIZE_MAX / sizeof(uint64_t)) return RT_DW_LIMIT;
-    const uint64_t counts[] = {b * c->d_dense, offsets, c->max_sparse_ids,
-                               history * c->uhm_max_len, b * c->n_task_labels, b * c->n_task_labels};
-    const RtDtype dtypes[] = {DT_BF16, (RtDtype)c->sparse_offset_dtype, DT_I64, DT_I64, DT_F32, DT_F32};
-    for (unsigned i = 0; i < RT_FFI_DW_TARGETS; ++i) {
-        size_t width = rt_dtype_size(dtypes[i]);
-        if (counts[i] > FFI_DW_LIMIT_BYTES / width || counts[i] > SIZE_MAX / width) return RT_DW_LIMIT;
-        dw->capacities[i] = (size_t)counts[i] * width;
-        dw->dtypes[i] = dtypes[i];
-    }
+    int rc = (int)w5a_md_ffi_dw_config((const uint8_t *)c, (int64_t)sizeof(*c), (int64_t)rows, (int64_t)norm,
+                                       (uint8_t *)&dw->cfg_out, (int64_t)sizeof(dw->cfg_out));
+    if (rc != RT_DW_OK) return rc;
+    if (norm > SIZE_MAX / sizeof(double) || rows > SIZE_MAX / sizeof(uint64_t) || c->max_frame_bytes > PTRDIFF_MAX)
+        return RT_DW_LIMIT;
     return RT_DW_OK;
 }
 
@@ -141,21 +145,15 @@ static int ffi_dw_config(struct FfiDwStream *dw, const RtFfiDwConfig *c, uint64_
  * native stream owns the file; on failure we still own it and close it here. */
 static int ffi_dw_start(struct FfiDwStream *dw, const char *path, const RtFfiDwConfig *c,
                         const uint64_t *rows, const double *norm, size_t n) {
+    const uint8_t *np = (const uint8_t *)(norm ? norm : (const double *)&dw);
+    const uint8_t *rp = (const uint8_t *)(rows ? rows : (const uint64_t *)&dw);
+    if (w5a_md_ffi_dw_validate_norm_rows(np, (int64_t)(n * sizeof(double)),
+                                         rp, (int64_t)((size_t)c->n_tables * sizeof(uint64_t)),
+                                         (int64_t)n, (int64_t)c->n_tables) != RT_DW_OK)
+        return RT_DW_INVALID;
     float *f32 = n ? malloc(n * sizeof(*f32)) : NULL;
     if (n && !f32) return RT_DW_NOMEM;
-    for (size_t i = 0; i < n; ++i) {
-        if (!isfinite(norm[i]) || fabs(norm[i]) > FLT_MAX) {
-            free(f32);
-            return RT_DW_INVALID;
-        }
-        f32[i] = (float)norm[i];
-    }
-    for (uint64_t i = 0; i < c->n_tables; ++i) {
-        if (rows[i] == 0 || rows[i] > INT64_MAX) {
-            free(f32);
-            return RT_DW_INVALID;
-        }
-    }
+    for (size_t i = 0; i < n; ++i) f32[i] = (float)norm[i];
     rt_dw_source_t source = rt_dw_source_file_open(path);
     if (!source.read_batch) {
         int rc = errno == ENOMEM ? RT_DW_NOMEM : RT_DW_IO;
@@ -222,13 +220,14 @@ RT_FFI_API int32_t alien_ml_ffi_dw_open(RtFfiState *handle, const char *path, co
  * targets (including writable mappings) so a CPU copy cannot fault midway. */
 static int32_t ffi_dw_targets(RtState *st, const struct FfiDwStream *dw, const uint64_t *targets, RtSlot **slots) {
     for (unsigned i = 0; i < RT_FFI_DW_TARGETS; ++i) {
-        if (!targets[i] && !dw->capacities[i]) continue;
+        if (!targets[i] && !dw->cfg_out.caps[i]) continue;
         RtSlot *s = rt_lookup_handle_peek(st, targets[i]);
         if (!s) return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE ALDW target %u", i);
-        if (s->dtype != dw->dtypes[i]) return ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE ALDW target %u", i);
+        if (s->dtype != (RtDtype)dw->cfg_out.dtypes[i])
+            return ffi_fail(RT_FFI_E_DTYPE, "ERR_BAD_DTYPE ALDW target %u", i);
         if (s->is_cuda != dw->cuda || s->is_mmap || s->is_metal || s->is_kv_pool || s->is_external || rt_slot_is_readonly(s))
             return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED ALDW target %u storage", i);
-        if (s->nbytes < dw->capacities[i])
+        if (s->nbytes < (size_t)dw->cfg_out.caps[i])
             return ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE ALDW target %u capacity", i);
         for (unsigned j = 0; j < i; ++j)
             if (slots[j] == s) return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG duplicate ALDW target %u", i);
@@ -243,7 +242,7 @@ static int32_t ffi_dw_copy(RtState *st, struct FfiDwStream *dw, RtSlot *const *s
         const RtDlPtrArg *a = &dw->slab.args[i];
         if (!a->numel) continue;
         RtSlot *s = slots[i];
-        size_t n = (size_t)a->numel * rt_dtype_size(dw->dtypes[i]);
+        size_t n = (size_t)a->numel * rt_dtype_size((RtDtype)dw->cfg_out.dtypes[i]);
         if (dw->cuda) {
             s->last_use_epoch = st->comp_epoch ? st->comp_epoch : 1u;
             if (st->cu.cuMemcpyDtoDAsync_v2(s->dev_ptr, a->dev_ptr, n, st->cu.stream) != CUDA_SUCCESS)

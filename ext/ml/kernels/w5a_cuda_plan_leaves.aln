@@ -1,0 +1,301 @@
+;;; ext/ml/kernels/w5a_cuda_plan_leaves.aln -- Freestanding Typed Alien-S leaves for Wave 5A
+;;; CUDA kernel dispatch validation, dimension/grid/alignment/bounds planning across:
+;;;   rt_cuda_moe_w4_tc.h, q3_bf16_dispatch.h.
+;;;
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+
+;; Returns the Typed Alien-S module forms for Wave 5A CUDA kernel planning leaves.
+(def xa-w5a-cuda-plan-leaves-src ()
+  '(
+    ;; Shared 40-byte slot descriptor (present, dtype, numel, ptr, nbytes).
+    (struct-layout W5aSlot
+      (present i64) (dtype i64) (numel i64) (ptr u64) (nbytes u64))
+
+    ;; MoE W4 TC request (64 B) and output (64 B).
+    (struct-layout W5aMwReq
+      (kind i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (d5 i64) (f64_bits i64))
+    (struct-layout W5aMwOut
+      (fn_idx i64) (gx i64) (gy i64) (gz i64) (rgx i64) (bucket i64) (total i64) (pad0 i64))
+
+    ;; Q3 BF16 MoE request (48 B) and output (16 B).
+    (struct-layout W5aQ3Req
+      (kind i64) (t_dim i64) (k i64) (e i64) (ff i64) (d i64))
+    (struct-layout W5aQ3Out
+      (gx i64) (gy i64))
+
+    ;; -----------------------------------------------------------------------
+    ;; Internal pure-integer helpers (STB_LOCAL via def-)
+    ;; -----------------------------------------------------------------------
+
+    ;; Unsigned 64-bit integer division (returns 0 on den == 0).
+    (def- w5a_cp_udiv ((num i64) (den i64)) -> i64
+      (if (= den 0) (return 0))
+      (if (u< num den) (return 0))
+      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
+        (while (>= sh 0)
+          (let ((dv i64 (shl den sh)))
+            (if (u>= r dv)
+              (let ()
+                (set! r (- r dv))
+                (set! q (bit-or q (shl 1 sh))))))
+          (set! sh (- sh 1)))
+        (return q)))
+
+    ;; Wrap-proof unsigned byte-range overlap check for [a0, a0+an) vs [b0, b0+bn).
+    (def- w5a_cp_ranges_overlap ((a0 i64) (an i64) (b0 i64) (bn i64)) -> i64
+      (if (or (= an 0) (= bn 0)) (return 0))
+      (if (u<= a0 b0)
+        (return (if (u< (- b0 a0) an) 1 0))
+        (return (if (u< (- a0 b0) bn) 1 0))))
+
+    ;; Returns 1 iff present slot ia overlaps present slot ib (O(1) wrap-proof bounds check).
+    (def- w5a_cp_slots_overlap ((slots (slice u8)) (ia i64) (ib i64)) -> i64
+      (let ((n i64 (len slots)))
+        (if (or (< n 40) (or (< ia 0) (< ib 0))) (return 0))
+        (let ((lim i64 (- n 40)))
+          (if (or (!= (umulh ia 40) 0) (!= (umulh ib 40) 0)) (return 0))
+          (let ((oa i64 (* ia 40)) (ob i64 (* ib 40)))
+            (if (or (u> oa lim) (u> ob lim)) (return 0))
+            (if (or (<= (field-get W5aSlot present slots oa) 0)
+                    (<= (field-get W5aSlot present slots ob) 0))
+              (return 0))
+            (return (call-leaf w5a_cp_ranges_overlap
+                      (field-get W5aSlot ptr slots oa) (field-get W5aSlot nbytes slots oa)
+                      (field-get W5aSlot ptr slots ob) (field-get W5aSlot nbytes slots ob)))))))
+
+    ;; Returns 1 iff slot idx is present (> 0), matches dtype dt, has numel >= need, and satisfies alignment.
+    ;; When dt < 0, accepts either DT_U32 (3) or DT_I32 (2). Uses O(1) wrap-proof idx*40 <= n-40 bounds check.
+    (def- w5a_cp_slot_fits ((slots (slice u8)) (idx i64) (dt i64) (need i64) (req_align16 i64)) -> i64
+      (let ((n i64 (len slots)))
+        (if (or (< n 40) (or (< idx 0) (< need 0))) (return 0))
+        (if (!= (umulh idx 40) 0) (return 0))
+        (let ((off i64 (* idx 40)))
+          (if (u> off (- n 40)) (return 0))
+          (if (<= (field-get W5aSlot present slots off) 0) (return 0))
+          (let ((sdt i64 (field-get W5aSlot dtype slots off))
+                (snum i64 (field-get W5aSlot numel slots off))
+                (sptr i64 (field-get W5aSlot ptr slots off)))
+            (if (< dt 0)
+              (if (and (!= sdt 2) (!= sdt 3)) (return 0))
+              (if (!= sdt dt) (return 0)))
+            (if (or (< snum 0) (u< snum need)) (return 0))
+            (if (and (!= req_align16 0) (!= (bit-and sptr 15) 0)) (return 0))
+            (return 1)))))
+
+    ;; Validates W4T expert stack (rows x cols per expert) + ids/offs/pairs slots.
+    ;; kind=0 (GU): rows=2*I, cols=D, o_idx=4; kind=1 (DN): rows=D, cols=I, o_idx=5.
+    (def- w5a_cp_mw_dims_ok ((req (slice u8)) (slots (slice u8)) (kind i64)) -> i64
+      (if (or (< (len req) 64) (< (len slots) (if (= kind 0) 280 360))) (return 0))
+      (let* ((t_dim i64 (field-get W5aMwReq d0 req 0))
+             (d1 i64 (field-get W5aMwReq d1 req 0))
+             (rows i64 (if (= kind 0) (shl d1 1) d1))
+             (cols i64 (field-get W5aMwReq d2 req 0))
+             (e_dim i64 (field-get W5aMwReq d3 req 0))
+             (k_dim i64 (field-get W5aMwReq d4 req 0))
+             (o_idx i64 (if (= kind 0) 4 5)))
+        (if (or (<= t_dim 0) (or (<= d1 0) (or (<= rows 0) (or (<= cols 0) (or (<= e_dim 0) (<= k_dim 0))))))
+          (return 0))
+        (if (or (!= (bit-and rows 15) 0) (!= (bit-and cols 127) 0)) (return 0))
+        (if (!= (umulh t_dim k_dim) 0) (return 0))
+        (let ((tot i64 (* t_dim k_dim))
+              (pw_one i64 (* rows (shr cols 3))))
+          (if (or (u> tot 2147483647) (or (!= (umulh rows (shr cols 3)) 0)
+                (or (!= (umulh e_dim pw_one) 0)
+                (or (!= (umulh e_dim rows) 0) (!= (umulh (* e_dim rows) (shr cols 7)) 0)))))
+            (return 0))
+          (let ((words i64 (* e_dim pw_one))
+                (nsc i64 (* (* e_dim rows) (shr cols 7))))
+            (if (or (= (call-leaf w5a_cp_slot_fits slots 1 3 words 1) 0)
+                    (or (= (call-leaf w5a_cp_slot_fits slots 2 0 nsc 1) 0)
+                    (or (= (call-leaf w5a_cp_slot_fits slots 3 2 tot 1) 0)
+                    (or (= (call-leaf w5a_cp_slot_fits slots o_idx -1 (+ e_dim 1) 1) 0)
+                        (= (call-leaf w5a_cp_slot_fits slots (+ o_idx 1) -1 tot 1) 0)))))
+              (return 0))
+            (return 1)))))
+
+    ;; Verifies outs[o0..o0+no) do not overlap ins[0..ni) or each other (O(1) wrap-proof bounds check).
+    (def- w5a_cp_disjoint_range ((slots (slice u8)) (ni i64) (o0 i64) (no i64)) -> i64
+      (let ((n i64 (len slots)))
+        (if (or (< n 40) (or (< ni 0) (or (< o0 0) (< no 0)))) (return 0))
+        (let ((oend i64 (+ o0 no)))
+          (if (u< oend o0) (return 0))
+          (let ((need i64 (if (u> ni oend) ni oend)))
+            (if (or (!= (umulh need 40) 0) (u> (* need 40) n)) (return 0)))
+          (let ((i i64 0))
+            (while (< i no)
+              (let ((oi i64 (+ o0 i)) (j i64 0))
+                (while (< j ni)
+                  (if (!= (call-leaf w5a_cp_slots_overlap slots oi j) 0) (return 0))
+                  (set! j (+ j 1)))
+                (set! j (+ i 1))
+                (while (< j no)
+                  (if (!= (call-leaf w5a_cp_slots_overlap slots oi (+ o0 j)) 0) (return 0))
+                  (set! j (+ j 1))))
+              (set! i (+ i 1))))
+          (return 1))))
+
+    ;; -----------------------------------------------------------------------
+    ;; 1. rt_cuda_moe_w4_tc.h leaves
+    ;;   n32 threshold = 8 (average pairs/expert threshold for 32-token kernels)
+    ;;   max parallel pass phases = 8 per (block, expert)
+    ;;   row-streaming down kernel inter-column cap = 512
+    ;;   dn_n8 rows/block = 512 (2^9), dn_n32 rows/block = 256 (2^8)
+    ;; -----------------------------------------------------------------------
+
+    ;; Unified validator/planner for DSTC_MOE_GU (kind=0), DSTC_MOE_DN (kind=1), DSTC_ROUTE (kind=2).
+    ;; Returns 0 on success or negative error code (-1 dim, -2 slot/align, -3 alias).
+    (def w5a_cp_mw_plan ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 64) (< (len out) 64)) (return -1))
+      (let ((kind i64 (field-get W5aMwReq kind req 0)))
+        (if (= kind 0)
+          (let ((t_dim i64 (field-get W5aMwReq d0 req 0))
+                (i_dim i64 (field-get W5aMwReq d1 req 0))
+                (d_dim i64 (field-get W5aMwReq d2 req 0))
+                (e_dim i64 (field-get W5aMwReq d3 req 0))
+                (k_dim i64 (field-get W5aMwReq d4 req 0)))
+            (if (or (< (len slots) 280)
+                    (or (< t_dim 1) (or (> t_dim 65535) (or (< i_dim 64) (or (> i_dim 65536)
+                    (or (!= (bit-and i_dim 63) 0) (or (< d_dim 128) (or (> d_dim 65536)
+                    (or (!= (bit-and d_dim 127) 0) (or (< e_dim 1) (or (> e_dim 512)
+                    (or (< k_dim 1) (> k_dim 16)))))))))))))
+              (return -1))
+            (let ((tot i64 (* t_dim k_dim)) (nx i64 (* t_dim d_dim)) (ni i64 (* (* t_dim k_dim) i_dim)))
+              (if (or (= (call-leaf w5a_cp_mw_dims_ok req slots 0) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 0 8 nx 1) 0)
+                          (= (call-leaf w5a_cp_slot_fits slots 6 8 ni 1) 0)))
+                (return -2))
+              (if (= (call-leaf w5a_cp_disjoint_range slots 4 4 3) 0) (return -3))
+              (let* ((n32 i64 (if (u>= tot (shl e_dim 3)) 1 0))
+                     (ps i64 (if (!= n32 0) 5 3))
+                     (gz0 i64 (shr (+ t_dim (- (shl 1 ps) 1)) ps))
+                     (gz i64 (if (> gz0 8) 8 gz0))
+                     (sk2 i64 (if (and (= n32 0) (and (= (bit-and d_dim 511) 0)
+                                       (and (>= d_dim 2048) (u< tot e_dim)))) 1 0)))
+                (field-put! W5aMwOut fn_idx out 0 (if (!= n32 0) 3 (if (!= sk2 0) 2 1)))
+                (field-put! W5aMwOut gx out 0 (if (!= sk2 0) (shr i_dim 5) (shr i_dim 6)))
+                (field-put! W5aMwOut gy out 0 e_dim)
+                (field-put! W5aMwOut gz out 0 gz)
+                (field-put! W5aMwOut bucket out 0 (if (!= n32 0) 1 (if (!= sk2 0) 3 0)))
+                (field-put! W5aMwOut total out 0 tot)
+                (return 0)))))
+        (if (= kind 1)
+          (let ((t_dim i64 (field-get W5aMwReq d0 req 0))
+                (d_dim i64 (field-get W5aMwReq d1 req 0))
+                (i_dim i64 (field-get W5aMwReq d2 req 0))
+                (e_dim i64 (field-get W5aMwReq d3 req 0))
+                (k_dim i64 (field-get W5aMwReq d4 req 0)))
+            (if (or (< (len slots) 360)
+                    (or (< t_dim 1) (or (> t_dim 65535) (or (< d_dim 128) (or (> d_dim 65536)
+                    (or (!= (bit-and d_dim 127) 0) (or (< i_dim 128) (or (> i_dim 65536)
+                    (or (!= (bit-and i_dim 127) 0) (or (< e_dim 1) (or (> e_dim 512)
+                    (or (< k_dim 1) (> k_dim 16)))))))))))))
+              (return -1))
+            (let ((tot i64 (* t_dim k_dim)))
+              (if (or (= (call-leaf w5a_cp_mw_dims_ok req slots 1) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 0 8 (* tot i_dim) 1) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 4 0 tot 1) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 7 0 (* tot d_dim) 1) 0)
+                          (= (call-leaf w5a_cp_slot_fits slots 8 8 (* t_dim d_dim) 1) 0)))))
+                (return -2))
+              (if (= (call-leaf w5a_cp_disjoint_range slots 7 7 2) 0) (return -3))
+              (let* ((n32 i64 (if (u>= tot (shl e_dim 3)) 1 0))
+                     (rgx i64 (shr (+ (shr d_dim 2) 255) 8)))
+                (field-put! W5aMwOut rgx out 0 rgx)
+                (field-put! W5aMwOut gy out 0 e_dim)
+                (field-put! W5aMwOut total out 0 tot)
+                (if (> i_dim 512)
+                  (let ()
+                    (field-put! W5aMwOut fn_idx out 0 6)
+                    (field-put! W5aMwOut gx out 0 (shr d_dim 7))
+                    (field-put! W5aMwOut gz out 0 1)
+                    (field-put! W5aMwOut bucket out 0 2))
+                  (let* ((rsh i64 (if (!= n32 0) 8 9))
+                         (psh i64 (if (!= n32 0) 5 3))
+                         (gz0 i64 (shr (+ t_dim (- (shl 1 psh) 1)) psh))
+                         (gz i64 (if (> gz0 8) 8 gz0)))
+                    (field-put! W5aMwOut fn_idx out 0 (if (!= n32 0) 5 4))
+                    (field-put! W5aMwOut gx out 0 (shr (+ d_dim (- (shl 1 rsh) 1)) rsh))
+                    (field-put! W5aMwOut gz out 0 gz)
+                    (field-put! W5aMwOut bucket out 0 (if (!= n32 0) 1 0))))
+                (return 0)))))
+        (if (= kind 2)
+          (let ((t_dim i64 (field-get W5aMwReq d0 req 0))
+                (e_dim i64 (field-get W5aMwReq d1 req 0))
+                (ng i64 (field-get W5aMwReq d2 req 0))
+                (tg i64 (field-get W5aMwReq d3 req 0))
+                (k_dim i64 (field-get W5aMwReq d4 req 0))
+                (norm i64 (field-get W5aMwReq d5 req 0))
+                (rs i64 (field-get W5aMwReq f64_bits req 0)))
+            ;; rs must be finite, strictly > 0.0 and <= 1e6 (0x412E848000000000 = 4696837146684686336).
+            (if (or (< (len slots) 160)
+                    (or (< t_dim 1) (or (> t_dim 16777216) (or (< e_dim 2) (or (> e_dim 512)
+                    (or (< ng 1) (or (> ng 64) (or (< tg 1) (or (> tg ng)
+                    (or (< k_dim 1) (or (> k_dim 16) (or (< norm 0) (or (> norm 1)
+                    (or (!= (shr rs 63) 0) (or (= rs 0) (u> rs 4696837146684686336))))))))))))))))
+              (return -1))
+            (let ((gsize i64 (call-leaf w5a_cp_udiv e_dim ng)))
+              (if (or (!= (* gsize ng) e_dim) (or (< gsize 2) (> k_dim (* tg gsize)))) (return -1))
+              (if (or (!= (umulh t_dim e_dim) 0) (!= (umulh t_dim k_dim) 0)) (return -2))
+              (let ((te i64 (* t_dim e_dim)) (tk i64 (* t_dim k_dim)))
+                (if (or (= (call-leaf w5a_cp_slot_fits slots 0 0 te 1) 0)
+                        (or (= (call-leaf w5a_cp_slot_fits slots 1 0 e_dim 1) 0)
+                        (or (= (call-leaf w5a_cp_slot_fits slots 2 2 tk 1) 0)
+                            (= (call-leaf w5a_cp_slot_fits slots 3 0 tk 1) 0))))
+                  (return -2))
+                (if (= (call-leaf w5a_cp_disjoint_range slots 2 2 2) 0) (return -3))
+                (field-put! W5aMwOut gx out 0 t_dim)
+                (return 0)))))
+        (return -1)))
+
+    ;; -----------------------------------------------------------------------
+    ;; 2. q3_bf16_dispatch.h leaves
+    ;; -----------------------------------------------------------------------
+
+    ;; Unified validator/planner for Q3_MOE_BF16_GATE_UP_SILU (kind=0) and DOWN_ACC (kind=1).
+    ;; Returns 0 on success or -1 (dims/bad handles), -2 (T*K > 65535), -3 (dtype/shape/alias).
+    (def w5a_cp_q3_bf16_plan ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len req) 48) (< (len out) 16)) (return -1))
+      (let ((kind i64 (field-get W5aQ3Req kind req 0))
+            (t_dim i64 (field-get W5aQ3Req t_dim req 0))
+            (k_dim i64 (field-get W5aQ3Req k req 0))
+            (e_dim i64 (field-get W5aQ3Req e req 0))
+            (ff i64 (field-get W5aQ3Req ff req 0))
+            (d_dim i64 (field-get W5aQ3Req d req 0)))
+        (if (or (< t_dim 1) (or (> t_dim 65535) (or (< k_dim 1) (or (> k_dim 16)
+              (or (< e_dim 1) (or (> e_dim 256) (or (< ff 8) (or (> ff 65536)
+              (or (!= (bit-and ff 7) 0) (or (< d_dim 8) (or (> d_dim 65536) (!= (bit-and d_dim 7) 0))))))))))))
+          (return -1))
+        (let* ((tot i64 (* t_dim k_dim)) (td i64 (* t_dim d_dim)) (tff i64 (* tot ff)))
+          (if (= kind 0)
+            (let ((w_need i64 (* (* e_dim (shl ff 1)) d_dim)))
+              (if (< (len slots) 160) (return -1))
+              (if (> tot 65535) (return -2))
+              (if (or (= (call-leaf w5a_cp_slot_fits slots 0 8 td 0) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 1 2 tot 0) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 2 8 w_need 0) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 3 8 tff 0) 0)
+                      (or (!= (call-leaf w5a_cp_slots_overlap slots 3 0) 0)
+                      (or (!= (call-leaf w5a_cp_slots_overlap slots 3 1) 0)
+                          (!= (call-leaf w5a_cp_slots_overlap slots 3 2) 0)))))))
+                (return -3))
+              (field-put! W5aQ3Out gx out 0 (shr (+ ff 31) 5))
+              (field-put! W5aQ3Out gy out 0 tot)
+              (return 0)))
+          (if (= kind 1)
+            (let ((w_need i64 (* (* e_dim d_dim) ff)))
+              (if (< (len slots) 200) (return -1))
+              (if (or (= (call-leaf w5a_cp_slot_fits slots 0 8 tff 0) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 1 2 tot 0) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 2 0 tot 0) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 3 8 w_need 0) 0)
+                      (or (= (call-leaf w5a_cp_slot_fits slots 4 8 td 0) 0)
+                      (or (!= (call-leaf w5a_cp_slots_overlap slots 4 0) 0)
+                      (or (!= (call-leaf w5a_cp_slots_overlap slots 4 1) 0)
+                      (or (!= (call-leaf w5a_cp_slots_overlap slots 4 2) 0)
+                          (!= (call-leaf w5a_cp_slots_overlap slots 4 3) 0)))))))))
+                (return -3))
+              (field-put! W5aQ3Out gx out 0 (shr (+ d_dim 7) 3))
+              (field-put! W5aQ3Out gy out 0 t_dim)
+              (return 0))))
+        (return -1)))))
