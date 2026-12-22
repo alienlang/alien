@@ -1,0 +1,518 @@
+;;; ext/ml/kernels/rt_ep8_train_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_cuda_ep8_train.h.
+;;;
+;;; Implements O(1) verb classification, overflow-checked MoE geometry/dtype/aliasing validation
+;;; for all EP8T RPCs (LOAD_MOE_SHARD_W4, W4_QUANT_SYNTH, AUXFREE_BIAS_UPD, MOE_EP_FWD,
+;;; MOE_EP_BWD), host All-to-All routing schedule & span-table planning, transfer byte accounting,
+;;; buffer growth sizing, and grid planners (ep8_as_*).
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_ep8_train.h).
+(def xa-ep8-layout-src ()
+  '(
+    ;; Flat descriptor for one device slot (40 bytes, 5 x i64).
+    (struct-layout Ep8Slot
+      (dev_ptr i64) (numel i64) (nbytes i64) (dtype i64) (present i64))
+
+    ;; Geometry validation request (72 bytes, 9 x i64).
+    (struct-layout Ep8Dims
+      (w i64) (t_tok i64) (d i64) (inter i64) (e i64)
+      (k i64) (r i64) (norm_topk i64) (flags i64))
+
+    ;; Simple RPC (LOAD_SHARD / W4_QUANT / BIAS_UPD) request (64 bytes, 8 x i64).
+    (struct-layout Ep8SimpleReq
+      (op i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (d5 i64) (d6 i64))
+
+    ;; Simple RPC output plan (64 bytes, 8 x i64).
+    (struct-layout Ep8SimplePlan
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (err i64))
+
+    ;; MOE_EP_FWD / MOE_EP_BWD validation request (112 bytes, 14 x i64).
+    (struct-layout Ep8MoeReq
+      (is_bwd i64) (w i64) (rank i64) (t_tok i64)
+      (d i64) (inter i64) (e i64) (k i64)
+      (r i64) (norm_topk i64) (flags i64) (pl_valid i64)
+      (pl_has_cache i64) (pl_key_ok i64))
+
+    ;; MOE_EP_FWD / MOE_EP_BWD validation plan (96 bytes, 12 x i64).
+    (struct-layout Ep8MoePlan
+      (e_local i64) (tk i64) (g_cw i64) (g_sc i64)
+      (d_cw i64) (d_sc i64) (logits_bytes i64) (send_bytes i64)
+      (route_gx i64) (n_rd i64) (n_ri i64) (err i64))
+
+    ;; Routing schedule build config (56 bytes, 7 x i64).
+    (struct-layout Ep8PlanCfg
+      (w i64) (rank i64) (e i64) (e_local i64)
+      (d i64) (inter i64) (has_batched_gemm i64))
+
+    ;; Routing schedule header at offset 0 of RtEp8tSched (88 bytes, 11 x i64).
+    ;; Followed in RtEp8tSched by:
+    ;;   off    88: send_cnt[16]      (64 B, i32)
+    ;;   off   152: send_off[16]      (64 B, i32)
+    ;;   off   216: recv_cnt[16]      (64 B, i32)
+    ;;   off   280: recv_off[16]      (64 B, i32)
+    ;;   off   344: exp_offs[257]     (1028 B, i32)
+    ;;   off  1372: src_offs[257]     (1028 B, i32)
+    ;;   off  2400: global_counts[256](1024 B, i32)
+    ;;   off  3424: exp_cur[256]      (1024 B, i32 scratch)
+    ;;   off  4448: spans[12288]      (49152 B, u32) -> total 53600 B.
+    (struct-layout Ep8SchedHdr
+      (total_recv i64) (c_max i64) (batched i64) (n_spans i64)
+      (local_rows i64) (recv_bytes i64) (local_d_bytes i64) (inter_bytes i64)
+      (wtmp_bytes i64) (swiglu_gx i64) (err i64))))
+
+;; Core helpers: division, verb classification, dims, slot fits/overlap, grid & buffer sizing.
+(def xa-ep8-util-src ()
+  '(
+    ;; Unsigned 64-bit remainder num % den (den > 0).
+    (def- ep8_u64_rem ((num i64) (den i64)) -> i64
+      (if (= den 0) (return 0))
+      (return (- num (* (call-leaf w3_udiv64 num den) den))))
+
+    ;; Classifies EP8T_* verb & checks ntoks == 3 + nargs.
+    ;; Returns: 0 not EP8T_, -1 unknown EP8T_, -(100+nargs) arg count mismatch, 1..8 valid verb id.
+    (def ep8_as_classify_verb ((v (slice u8)) (ntoks i64)) -> i64
+      (let ((n i64 (len v)))
+        (if (or (< n 5) (!= (load-u32 v 0) 1412976709) (!= (at v 4) 95)) (return 0))
+        (let ((vid i64 -1) (nargs i64 0))
+          ;; 1: EP8T_PREPARE (len 12, nargs 0)
+          (if (and (= n 12) (= (load-u32 v 5) 1346720336) (= (load-u16 v 9) 21057) (= (at v 11) 69))
+            (progn (set! vid 1) (set! nargs 0)))
+          ;; 2: EP8T_COMM_STATS (len 15, nargs 1)
+          (if (and (= n 15) (= (load-u32 v 5) 1296912195) (= (load-u32 v 9) 1096045407) (= (load-u16 v 13) 21332))
+            (progn (set! vid 2) (set! nargs 1)))
+          ;; 3: EP8T_LOAD_MOE_SHARD_W4 (len 22, nargs 12)
+          (if (and (= n 22) (= (load-u32 v 5) 1145130828) (= (load-u32 v 9) 1162825055)
+                   (= (load-u32 v 13) 1095258975) (= (load-u32 v 17) 1465861202) (= (at v 21) 52))
+            (progn (set! vid 3) (set! nargs 12)))
+          ;; 4: EP8T_W4_QUANT_SYNTH (len 19, nargs 5)
+          (if (and (= n 19) (= (load-u32 v 5) 1365193815) (= (load-u32 v 9) 1414414677)
+                   (= (load-u32 v 13) 1314476895) (= (load-u16 v 17) 18516))
+            (progn (set! vid 4) (set! nargs 5)))
+          ;; 5: EP8T_AUXFREE_BIAS_UPD (len 21, nargs 5)
+          (if (and (= n 21) (= (load-u32 v 5) 1180194113) (= (load-u32 v 9) 1598375250)
+                   (= (load-u32 v 13) 1396787522) (= (load-u32 v 17) 1146115423))
+            (progn (set! vid 5) (set! nargs 5)))
+          ;; 6: EP8T_MOE_EP_FWD (len 15, nargs 37)
+          (if (and (= n 15) (= (load-u32 v 5) 1598377805) (= (load-u32 v 9) 1180651589) (= (load-u16 v 13) 17495))
+            (progn (set! vid 6) (set! nargs 37)))
+          ;; 7: EP8T_MOE_EP_BWD (len 15, nargs 40)
+          (if (and (= n 15) (= (load-u32 v 5) 1598377805) (= (load-u32 v 9) 1113542725) (= (load-u16 v 13) 17495))
+            (progn (set! vid 7) (set! nargs 40)))
+          ;; 8: EP8T_RELEASE_CACHES (len 19, nargs 0)
+          (if (and (= n 19) (= (load-u32 v 5) 1162626386) (= (load-u32 v 9) 1598378817)
+                   (= (load-u32 v 13) 1212367171) (= (load-u16 v 17) 21317))
+            (progn (set! vid 8) (set! nargs 0)))
+          (if (< vid 0) (return -1))
+          (if (!= ntoks (+ 3 nargs)) (return (- 0 (+ 100 nargs))))
+          (return vid))))
+
+    ;; Checks Ep8Slot at index idx fits (dt, need) matching rt_l3_fits.
+    (def- ep8_fits_at ((slots (slice u8)) (idx i64) (dt i64) (need i64)) -> i64
+      (let ((base i64 (* idx 40)))
+        (if (or (< idx 0) (> (+ base 40) (len slots))) (return 0))
+        (if (= (field-get Ep8Slot present slots base) 0) (return 0))
+        (if (!= (field-get Ep8Slot dtype slots base) dt) (return 0))
+        (return (if (u>= (field-get Ep8Slot numel slots base) need) 1 0))))
+
+    ;; Returns 1 iff slots[ia] and slots[ib] overlap matching rt_l3_overlap.
+    (def- ep8_ov_at ((slots (slice u8)) (ia i64) (ib i64)) -> i64
+      (let ((ba i64 (* ia 40)) (bb i64 (* ib 40)))
+        (if (or (< ia 0) (< ib 0) (> (+ ba 40) (len slots)) (> (+ bb 40) (len slots))) (return 1))
+        (if (or (= (field-get Ep8Slot present slots ba) 0) (= (field-get Ep8Slot present slots bb) 0)) (return 0))
+        (let* ((a0 i64 (field-get Ep8Slot dev_ptr slots ba))
+               (na i64 (field-get Ep8Slot nbytes slots ba))
+               (b0 i64 (field-get Ep8Slot dev_ptr slots bb))
+               (nb i64 (field-get Ep8Slot nbytes slots bb))
+               (umax i64 -1)
+               (a1 i64 (if (u<= a0 (- umax na)) (+ a0 na) umax))
+               (b1 i64 (if (u<= b0 (- umax nb)) (+ b0 nb) umax)))
+          (return (if (and (u< a0 b1) (u< b0 a1)) 1 0)))))
+
+    ;; Checks outs[out_lo..out_lo+nout) do not alias each other or ins[in_lo..in_lo+nin).
+    (def- ep8_no_alias ((slots (slice u8)) (out_lo i64) (nout i64) (in_lo i64) (nin i64)) -> i64
+      (let ((i i64 0))
+        (while (< i nout)
+          (let ((oi i64 (+ out_lo i)) (j i64 (+ i 1)))
+            (while (< j nout)
+              (if (!= (call-leaf ep8_ov_at slots oi (+ out_lo j)) 0) (return 0))
+              (set! j (+ j 1)))
+            (set! j 0)
+            (while (< j nin)
+              (if (!= (call-leaf ep8_ov_at slots oi (+ in_lo j)) 0) (return 0))
+              (set! j (+ j 1))))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Computes remote All-to-All transfer bytes: sum_{p != rank} send_cnt[p] * D * 2 (overflow-safe).
+    (def ep8_as_a2a_xfer_bytes ((send_cnt (slice u8)) (w i64) (rank i64) (d i64)) -> i64
+      (if (or (< w 1) (> w 16) (< d 0) (> d 65536) (< (len send_cnt) (shl w 2))) (return 0))
+      (let ((rb i64 (shl d 1)) (tot i64 0) (p i64 0))
+        (while (< p w)
+          (if (!= p rank)
+            (let* ((cnt i64 (load-u32 send_cnt (shl p 2)))
+                   (add i64 (* cnt rb)))
+              (set! tot (if (u<= tot (- -1 add)) (+ tot add) -1))))
+          (set! p (+ p 1)))
+        (return tot)))
+
+    ;; Computes buffer ensure sizing: want = max(need, 16), grow = want + (want >> 2) (saturating).
+    (def ep8_as_buf_grow ((need i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 16) (return -1))
+      (let* ((want i64 (if (u> need 16) need 16))
+             (extra i64 (shr want 2))
+             (grow i64 (if (u<= want (- -1 extra)) (+ want extra) want)))
+        (put-u64! out 0 want)
+        (put-u64! out 8 grow)
+        (return 0)))
+
+    ;; Computes W4 dequant grid gx = min(ceil(N*(K>>3)/256), 65535) (overflow-safe).
+    (def ep8_as_dequant_gx ((n i64) (k i64)) -> i64
+      (if (or (<= n 0) (<= k 0)) (return 0))
+      (let ((k8 i64 (shr k 3)))
+        (if (= k8 0) (return 0))
+        (if (!= (umulh n k8) 0) (return 65535))
+        (let ((words i64 (* n k8)))
+          (if (u> words -256) (return 65535))
+          (let ((gx i64 (shr (+ words 255) 8)))
+            (return (if (u> gx 65535) 65535 gx))))))
+
+    ;; Computes SwiGLU grid gx = min(ceil(rows*inter/256), 65535) (overflow-safe).
+    (def- ep8_swiglu_gx ((rows i64) (inter i64)) -> i64
+      (if (or (<= rows 0) (<= inter 0)) (return 0))
+      (if (!= (umulh rows inter) 0) (return 65535))
+      (let ((n i64 (* rows inter)))
+        (if (u> n -256) (return 65535))
+        (let ((gx i64 (shr (+ n 255) 8)))
+          (return (if (u> gx 65535) 65535 gx)))))))
+
+;; RPC validators: LOAD_MOE_SHARD_W4, W4_QUANT_SYNTH, AUXFREE_BIAS_UPD, MOE_EP_FWD, MOE_EP_BWD.
+(def xa-ep8-ops-src ()
+  '(
+    ;; Validates op=1 LOAD_MOE_SHARD_W4, op=2 W4_QUANT_SYNTH, op=3 AUXFREE_BIAS_UPD.
+    (def ep8_as_plan_simple ((req (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof Ep8SimpleReq)) (< (len plan) (sizeof Ep8SimplePlan))) (return -1))
+      (let ((op i64 (field-get Ep8SimpleReq op req 0))
+            (d0 i64 (field-get Ep8SimpleReq d0 req 0))
+            (d1 i64 (field-get Ep8SimpleReq d1 req 0))
+            (d2 i64 (field-get Ep8SimpleReq d2 req 0))
+            (d3 i64 (field-get Ep8SimpleReq d3 req 0))
+            (d4 i64 (field-get Ep8SimpleReq d4 req 0)))
+        (if (= op 1)
+          ;; LOAD_MOE_SHARD_W4: d0=layer, d1=e_start, d2=E_local, d3=I, d4=D; slots[0..5]=gc,gs,uc,us,dc,ds.
+          (progn
+            (if (or (< (len slots) 240) (< d0 0) (< d1 0) (> d1 1000000) (< d2 1) (> d2 256)
+                    (< d3 128) (!= (bit-and d3 127) 0) (< d4 128) (!= (bit-and d4 127) 0))
+              (return -1))
+            (let ((d3_8 i64 (shr d3 3)) (d3_128 i64 (shr d3 7))
+                  (d4_8 i64 (shr d4 3)) (d4_128 i64 (shr d4 7)))
+              (if (or (!= (umulh d3 d4_8) 0) (!= (umulh d3 d4_128) 0)
+                      (!= (umulh d4 d3_8) 0) (!= (umulh d4 d3_128) 0))
+                (return -2))
+              (let ((g_cw i64 (* d3 d4_8)) (g_sc i64 (* d3 d4_128))
+                    (d_cw i64 (* d4 d3_8)) (d_sc i64 (* d4 d3_128)))
+                (if (or (!= (umulh d2 g_cw) 0) (!= (umulh d2 g_sc) 0)
+                        (!= (umulh d2 d_cw) 0) (!= (umulh d2 d_sc) 0))
+                  (return -2))
+                (let ((t_gcw i64 (* d2 g_cw)) (t_gsc i64 (* d2 g_sc))
+                      (t_dcw i64 (* d2 d_cw)) (t_dsc i64 (* d2 d_sc)))
+                  (if (or (= (call-leaf ep8_fits_at slots 0 3 t_gcw) 0)
+                          (= (call-leaf ep8_fits_at slots 1 0 t_gsc) 0)
+                          (= (call-leaf ep8_fits_at slots 2 3 t_gcw) 0)
+                          (= (call-leaf ep8_fits_at slots 3 0 t_gsc) 0)
+                          (= (call-leaf ep8_fits_at slots 4 3 t_dcw) 0)
+                          (= (call-leaf ep8_fits_at slots 5 0 t_dsc) 0)
+                          (= (call-leaf ep8_no_alias slots 0 6 0 0) 0))
+                    (return -3))
+                  (if (!= (umulh d3 d4) 0) (return -4))
+                  (let ((id i64 (* d3 d4)))
+                    (if (!= (umulh id 4) 0) (return -4))
+                    (field-put! Ep8SimplePlan v0 plan 0 g_cw)
+                    (field-put! Ep8SimplePlan v1 plan 0 g_sc)
+                    (field-put! Ep8SimplePlan v2 plan 0 d_cw)
+                    (field-put! Ep8SimplePlan v3 plan 0 d_sc)
+                    (field-put! Ep8SimplePlan v4 plan 0 (shl id 2))
+                    (field-put! Ep8SimplePlan err plan 0 0)
+                    (return 0)))))))
+        (if (= op 2)
+          ;; W4_QUANT_SYNTH: d0=N, d1=K; slots[0..2]=src, codes, scales.
+          (progn
+            (if (or (< (len slots) 120) (< d0 1) (< d1 128) (!= (bit-and d1 127) 0)) (return -1))
+            (let ((k8 i64 (shr d1 3)) (k128 i64 (shr d1 7)))
+              (if (or (!= (umulh d0 d1) 0) (!= (umulh d0 k8) 0) (!= (umulh d0 k128) 0)) (return -2))
+              (let* ((ne i64 (* d0 d1)) (cw i64 (* d0 k8)) (sc i64 (* d0 k128))
+                     (sdt i64 (field-get Ep8Slot dtype slots 0)))
+                (if (or (and (!= sdt 8) (!= sdt 0))
+                        (= (call-leaf ep8_fits_at slots 0 sdt ne) 0)
+                        (= (call-leaf ep8_fits_at slots 1 3 cw) 0)
+                        (= (call-leaf ep8_fits_at slots 2 0 sc) 0)
+                        (!= (call-leaf ep8_ov_at slots 1 2) 0)
+                        (!= (call-leaf ep8_ov_at slots 1 0) 0)
+                        (!= (call-leaf ep8_ov_at slots 2 0) 0))
+                  (return -3))
+                (let ((gx i64 (shr (+ sc 7) 3)))
+                  (if (or (u< (+ sc 7) sc) (u> gx 2147483647)) (return -4))
+                  (field-put! Ep8SimplePlan v0 plan 0 (if (= sdt 8) 1 0))
+                  (field-put! Ep8SimplePlan v1 plan 0 gx)
+                  (field-put! Ep8SimplePlan err plan 0 0)
+                  (return 0))))))
+        (if (= op 3)
+          ;; AUXFREE_BIAS_UPD: d0=E, d1=gamma_ge0, d2=max_abs_gt0; slots[0..1]=cnt, bias.
+          (progn
+            (if (or (< (len slots) 80) (< d0 1) (> d0 256) (= d1 0) (= d2 0)) (return -1))
+            (let ((cdt i64 (field-get Ep8Slot dtype slots 0)))
+              (if (or (and (!= cdt 2) (!= cdt 3))
+                      (= (call-leaf ep8_fits_at slots 0 cdt d0) 0)
+                      (= (call-leaf ep8_fits_at slots 1 0 d0) 0)
+                      (!= (call-leaf ep8_ov_at slots 0 1) 0))
+                (return -3))
+              (field-put! Ep8SimplePlan err plan 0 0)
+              (return 0))))
+        (return -1)))
+
+    ;; Checks common base MoE slots (x, w_rtr, W4 experts) at indices [0..8] (with opt bias/dy at idx 2).
+    (def- ep8_check_base_slots ((req (slice u8)) (slots (slice u8)) (el i64)) -> i64
+      ;; FWD ins: 0=x, 1=w_rtr, 2=bias(opt), 3=gc, 4=gs, 5=uc, 6=us, 7=dc, 8=ds.
+      ;; BWD ins: 0=x, 1=w_rtr, 2=dy, 3=gc, 4=gs, 5=uc, 6=us, 7=dc, 8=ds.
+      (let* ((is_bwd i64 (field-get Ep8MoeReq is_bwd req 0))
+             (t_tok i64 (field-get Ep8MoeReq t_tok req 0))
+             (d i64 (field-get Ep8MoeReq d req 0))
+             (inter i64 (field-get Ep8MoeReq inter req 0))
+             (e i64 (field-get Ep8MoeReq e req 0))
+             (g_cw i64 (* inter (shr d 3)))
+             (g_sc i64 (* inter (shr d 7)))
+             (d_cw i64 (* d (shr inter 3)))
+             (d_sc i64 (* d (shr inter 7))))
+        (if (or (= (call-leaf ep8_fits_at slots 0 8 (* t_tok d)) 0)
+                (= (call-leaf ep8_fits_at slots 1 8 (* e d)) 0)
+                (= (call-leaf ep8_fits_at slots 3 3 (* el g_cw)) 0)
+                (= (call-leaf ep8_fits_at slots 4 0 (* el g_sc)) 0)
+                (= (call-leaf ep8_fits_at slots 5 3 (* el g_cw)) 0)
+                (= (call-leaf ep8_fits_at slots 6 0 (* el g_sc)) 0)
+                (= (call-leaf ep8_fits_at slots 7 3 (* el d_cw)) 0)
+                (= (call-leaf ep8_fits_at slots 8 0 (* el d_sc)) 0))
+          (return 0))
+        (if (!= is_bwd 0)
+          (if (= (call-leaf ep8_fits_at slots 2 8 (* t_tok d)) 0) (return 0))
+          (if (and (!= (field-get Ep8Slot present slots 80) 0)
+                   (= (call-leaf ep8_fits_at slots 2 0 e) 0))
+            (return 0)))
+        (return 1)))
+
+    ;; Validates EP8T_MOE_EP_FWD (is_bwd=0, 24 slots) or EP8T_MOE_EP_BWD (is_bwd=1, 28 slots).
+    ;; FWD slot layout: ins[0..14] (x,w_rtr,bias,gc,gs,uc,us,dc,ds,ga16,gb16,ua16,ub16,da16,db16),
+    ;;                  outs[15..23] (ws_probs,ws_ids,ws_wts,ws_perm,ws_inv,ws_ret,out_y,aux_out,gcnt_out).
+    ;; BWD slot layout: ins[0..19] (x,w_rtr,dy,gc,gs,uc,us,dc,ds,ga16..db16,ws_probs,ws_ids,ws_wts,ws_perm,ws_ret),
+    ;;                  outs[20..27] (dx_out,dw_rtr,dga,dgb,dua,dub,dda,ddb).
+    (def ep8_as_validate_moe ((req (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof Ep8MoeReq)) (< (len plan) (sizeof Ep8MoePlan))) (return -1))
+      (let* ((is_bwd i64 (field-get Ep8MoeReq is_bwd req 0))
+             (w i64 (field-get Ep8MoeReq w req 0))
+             (t_tok i64 (field-get Ep8MoeReq t_tok req 0))
+             (d i64 (field-get Ep8MoeReq d req 0))
+             (inter i64 (field-get Ep8MoeReq inter req 0))
+             (e i64 (field-get Ep8MoeReq e req 0))
+             (k i64 (field-get Ep8MoeReq k req 0))
+             (r i64 (field-get Ep8MoeReq r req 0))
+             (nt i64 (field-get Ep8MoeReq norm_topk req 0))
+             (fl i64 (field-get Ep8MoeReq flags req 0)))
+        (if (< (len slots) (if (!= is_bwd 0) 1120 960)) (return -3))
+        ;; Inline dims check matching ep8_as_check_dims.
+        (if (or (< w 1) (> w 16) (< t_tok 1) (> t_tok 262144)
+                (< d 128) (> d 65536) (!= (bit-and d 127) 0)
+                (< inter 128) (> inter 65536) (!= (bit-and inter 127) 0)
+                (< e 1) (> e 256) (!= (call-leaf ep8_u64_rem e w) 0)
+                (< k 1) (> k 16) (> k e) (< r 0) (> r 256)
+                (and (!= nt 0) (!= nt 1)) (!= fl 3))
+          (return -1))
+        (let* ((mx i64 (if (> d inter) d inter))
+               (tk i64 (* t_tok k))
+               (tkw i64 (* tk w))
+               (el i64 (call-leaf w3_udiv64 e w)))
+          (if (or (!= (umulh tkw mx) 0) (!= (umulh (* tkw mx) 2) 0)
+                  (u> (shl (* tkw mx) 1) 68719476736))
+            (return -1))
+          (if (!= is_bwd 0)
+            (if (or (= (field-get Ep8MoeReq pl_valid req 0) 0)
+                    (= (field-get Ep8MoeReq pl_has_cache req 0) 0)
+                    (= (field-get Ep8MoeReq pl_key_ok req 0) 0))
+              (return -2)))
+          (let ((g_cw i64 (* inter (shr d 3))) (g_sc i64 (* inter (shr d 7)))
+                (d_cw i64 (* d (shr inter 3))) (d_sc i64 (* d (shr inter 7)))
+                (td i64 (* t_tok d)) (te i64 (* t_tok e)) (tkd i64 (* tk d)))
+            (if (= (call-leaf ep8_check_base_slots req slots el) 0)
+              (return -3))
+            (if (= is_bwd 0)
+              (progn
+                (if (or (= (call-leaf ep8_fits_at slots 15 0 te) 0)
+                        (= (call-leaf ep8_fits_at slots 16 2 tk) 0)
+                        (= (call-leaf ep8_fits_at slots 17 0 tk) 0)
+                        (= (call-leaf ep8_fits_at slots 18 2 tk) 0)
+                        (= (call-leaf ep8_fits_at slots 19 2 tk) 0)
+                        (= (call-leaf ep8_fits_at slots 20 8 tkd) 0)
+                        (= (call-leaf ep8_fits_at slots 21 8 td) 0)
+                        (and (!= (field-get Ep8Slot present slots 880) 0)
+                             (= (call-leaf ep8_fits_at slots 22 0 1) 0))
+                        (and (!= (field-get Ep8Slot present slots 920) 0)
+                             (= (call-leaf ep8_fits_at slots 23 2 e) 0))
+                        (= (call-leaf ep8_no_alias slots 15 9 0 15) 0))
+                  (return -3)))
+              (progn
+                (if (or (= (call-leaf ep8_fits_at slots 15 0 te) 0)
+                        (= (call-leaf ep8_fits_at slots 16 2 tk) 0)
+                        (= (call-leaf ep8_fits_at slots 17 0 tk) 0)
+                        (= (call-leaf ep8_fits_at slots 18 2 tk) 0)
+                        (= (call-leaf ep8_fits_at slots 19 8 tkd) 0)
+                        (= (call-leaf ep8_fits_at slots 20 8 td) 0)
+                        (= (call-leaf ep8_fits_at slots 21 0 (* e d)) 0)
+                        (= (call-leaf ep8_no_alias slots 20 8 0 20) 0))
+                  (return -3))))
+            (let ((n_rd i64 (* (* el r) d)) (n_ri i64 (* (* el r) inter)))
+              (if (> r 0)
+                (progn
+                  (if (or (= (call-leaf ep8_fits_at slots 9 8 n_rd) 0)
+                          (= (call-leaf ep8_fits_at slots 10 8 n_ri) 0)
+                          (= (call-leaf ep8_fits_at slots 11 8 n_rd) 0)
+                          (= (call-leaf ep8_fits_at slots 12 8 n_ri) 0)
+                          (= (call-leaf ep8_fits_at slots 13 8 n_ri) 0)
+                          (= (call-leaf ep8_fits_at slots 14 8 n_rd) 0))
+                    (return -4))
+                  (if (!= is_bwd 0)
+                    (if (or (= (call-leaf ep8_fits_at slots 22 0 n_rd) 0)
+                            (= (call-leaf ep8_fits_at slots 23 0 n_ri) 0)
+                            (= (call-leaf ep8_fits_at slots 24 0 n_rd) 0)
+                            (= (call-leaf ep8_fits_at slots 25 0 n_ri) 0)
+                            (= (call-leaf ep8_fits_at slots 26 0 n_ri) 0)
+                            (= (call-leaf ep8_fits_at slots 27 0 n_rd) 0))
+                      (return -4)))))
+              (field-put! Ep8MoePlan e_local plan 0 el)
+              (field-put! Ep8MoePlan tk plan 0 tk)
+              (field-put! Ep8MoePlan g_cw plan 0 g_cw)
+              (field-put! Ep8MoePlan g_sc plan 0 g_sc)
+              (field-put! Ep8MoePlan d_cw plan 0 d_cw)
+              (field-put! Ep8MoePlan d_sc plan 0 d_sc)
+              (field-put! Ep8MoePlan logits_bytes plan 0 (shl te 2))
+              (field-put! Ep8MoePlan send_bytes plan 0 (shl tkd 1))
+              (field-put! Ep8MoePlan route_gx plan 0 (shr (+ t_tok 3) 2))
+              (field-put! Ep8MoePlan n_rd plan 0 n_rd)
+              (field-put! Ep8MoePlan n_ri plan 0 n_ri)
+              (field-put! Ep8MoePlan err plan 0 0)
+              (return 0))))))))
+
+;; Host MoE routing schedule, prefix offsets, batched heuristic, and span-table planner.
+(def xa-ep8-sched-src ()
+  '(
+    ;; Reads signed i32 from flat contiguous all_counts[p * E + e] (4 bytes per entry).
+    (def- ep8_cnt_at ((counts (slice u8)) (e_tot i64) (p i64) (e i64)) -> i64
+      (let ((raw i64 (load-u32 counts (shl (+ (* p e_tot) e) 2))))
+        (return (sar (shl raw 32) 32))))
+
+    ;; Builds complete host MoE routing schedule & span table into RtEp8tSched directly from
+    ;; flat contiguous all_counts[W * E] (zero memmove needed). Returns 0 ok, <0 on invalid bounds.
+    (def ep8_as_build_plan ((cfg (slice u8)) (counts (slice u8)) (sched (slice u8 mut))) -> i64
+      (if (or (< (len cfg) (sizeof Ep8PlanCfg)) (< (len sched) 53600)) (return -1))
+      (let* ((w i64 (field-get Ep8PlanCfg w cfg 0))
+             (rank i64 (field-get Ep8PlanCfg rank cfg 0))
+             (e_tot i64 (field-get Ep8PlanCfg e cfg 0))
+             (el i64 (field-get Ep8PlanCfg e_local cfg 0))
+             (d i64 (field-get Ep8PlanCfg d cfg 0))
+             (inter i64 (field-get Ep8PlanCfg inter cfg 0))
+             (has_bg i64 (field-get Ep8PlanCfg has_batched_gemm cfg 0)))
+        (if (or (< w 1) (> w 16) (< rank 0) (>= rank w) (< e_tot 1) (> e_tot 256)
+                (< el 1) (> el e_tot) (!= (* w el) e_tot) (< d 1) (> d 65536) (< inter 1) (> inter 65536)
+                (< (len counts) (shl (* w e_tot) 2)))
+          (return -1))
+        ;; Reject negative or overflowing counts up front before any offset computation.
+        (let ((ci i64 0) (nc i64 (* w e_tot)))
+          (while (< ci nc)
+            (let ((cv i64 (sar (shl (load-u32 counts (shl ci 2)) 32) 32)))
+              (if (or (< cv 0) (> cv 67108864)) (return -2)))
+            (set! ci (+ ci 1))))
+        ;; 1. global_counts[0..E-1] (off 2400) and src_offs[0..E] (off 1372).
+        (put-u32! sched 1372 0)
+        (let ((e i64 0) (so i64 0))
+          (while (< e e_tot)
+            (let ((gc i64 0) (p i64 0))
+              (while (< p w)
+                (set! gc (+ gc (call-leaf ep8_cnt_at counts e_tot p e)))
+                (set! p (+ p 1)))
+              (if (> gc 2147483647) (return -2))
+              (put-u32! sched (+ 2400 (shl e 2)) gc)
+              (set! so (+ so (call-leaf ep8_cnt_at counts e_tot rank e)))
+              (if (> so 2147483647) (return -2))
+              (put-u32! sched (+ 1372 (shl (+ e 1) 2)) so))
+            (set! e (+ e 1))))
+        ;; 2. send_cnt (88), send_off (152), recv_cnt (216), recv_off (280).
+        (let ((p i64 0) (s_acc i64 0) (r_acc i64 0) (rank_base i64 (* rank el)))
+          (while (< p w)
+            (let ((sc i64 0) (rc i64 0) (le i64 0) (p_base i64 (* p el)))
+              (while (< le el)
+                (set! sc (+ sc (call-leaf ep8_cnt_at counts e_tot rank (+ p_base le))))
+                (set! rc (+ rc (call-leaf ep8_cnt_at counts e_tot p (+ rank_base le))))
+                (set! le (+ le 1)))
+              (if (or (> sc 2147483647) (> rc 2147483647) (> (+ s_acc sc) 2147483647) (> (+ r_acc rc) 2147483647))
+                (return -2))
+              (put-u32! sched (+ 88 (shl p 2)) sc)
+              (put-u32! sched (+ 152 (shl p 2)) s_acc)
+              (set! s_acc (+ s_acc sc))
+              (put-u32! sched (+ 216 (shl p 2)) rc)
+              (put-u32! sched (+ 280 (shl p 2)) r_acc)
+              (set! r_acc (+ r_acc rc)))
+            (set! p (+ p 1)))
+          ;; 3. exp_offs[0..E_local] (off 344) & c_max.
+          (put-u32! sched 344 0)
+          (let ((le i64 0) (eo i64 0) (c_max i64 0))
+            (while (< le el)
+              (let ((n i64 0) (p2 i64 0))
+                (while (< p2 w)
+                  (set! n (+ n (call-leaf ep8_cnt_at counts e_tot p2 (+ rank_base le))))
+                  (set! p2 (+ p2 1)))
+                (if (or (> n 2147483647) (> (+ eo n) 2147483647)) (return -2))
+                (set! eo (+ eo n))
+                (put-u32! sched (+ 344 (shl (+ le 1) 2)) eo)
+                (if (> n c_max) (set! c_max n)))
+              (set! le (+ le 1)))
+            (let* ((use_b i64 (if (and (> el 1) (> r_acc 0) (> c_max 0) (!= has_bg 0)
+                                       (<= (* el c_max) (+ (shl r_acc 2) 256))) 1 0))
+                   (cm_out i64 (if (!= use_b 0) c_max 0))
+                   (lrows i64 (if (!= use_b 0) (* el c_max) r_acc)))
+              (if (> lrows 2147483647) (return -2))
+              ;; 4. Initialize exp_cur[0..el-1] (off 3424) & build spans[ns*3] (off 4448).
+              (set! le 0)
+              (while (< le el)
+                (let ((init_c i64 (if (!= use_b 0) (* le c_max) (load-u32 sched (+ 344 (shl le 2))))))
+                  (put-u32! sched (+ 3424 (shl le 2)) init_c))
+                (set! le (+ le 1)))
+              (let ((ns i64 0) (p3 i64 0))
+                (while (< p3 w)
+                  (let ((rcur i64 (load-u32 sched (+ 280 (shl p3 2)))) (le2 i64 0))
+                    (while (< le2 el)
+                      (let ((nr i64 (call-leaf ep8_cnt_at counts e_tot p3 (+ rank_base le2))))
+                        (if (> nr 0)
+                          (let* ((ec_off i64 (+ 3424 (shl le2 2)))
+                                 (ec_v i64 (load-u32 sched ec_off))
+                                 (sp_off i64 (+ 4448 (* ns 12))))
+                            (put-u32! sched sp_off rcur)
+                            (put-u32! sched (+ sp_off 4) ec_v)
+                            (put-u32! sched (+ sp_off 8) nr)
+                            (set! ns (+ ns 1))
+                            (set! rcur (+ rcur nr))
+                            (put-u32! sched ec_off (+ ec_v nr)))))
+                      (set! le2 (+ le2 1))))
+                  (set! p3 (+ p3 1)))
+                (let ((rb i64 (if (> r_acc 0) (shl (* r_acc d) 1) 16))
+                      (ldb i64 (if (> lrows 0) (shl (* lrows d) 1) 16))
+                      (ib i64 (if (> lrows 0) (shl (* lrows inter) 1) 16))
+                      (wb i64 (shl (* (* (if (!= use_b 0) el 1) inter) d) 1))
+                      (sgx i64 (call-leaf ep8_swiglu_gx lrows inter)))
+                  (field-put! Ep8SchedHdr total_recv sched 0 r_acc)
+                  (field-put! Ep8SchedHdr c_max sched 0 cm_out)
+                  (field-put! Ep8SchedHdr batched sched 0 use_b)
+                  (field-put! Ep8SchedHdr n_spans sched 0 ns)
+                  (field-put! Ep8SchedHdr local_rows sched 0 lrows)
+                  (field-put! Ep8SchedHdr recv_bytes sched 0 rb)
+                  (field-put! Ep8SchedHdr local_d_bytes sched 0 ldb)
+                  (field-put! Ep8SchedHdr inter_bytes sched 0 ib)
+                  (field-put! Ep8SchedHdr wtmp_bytes sched 0 wb)
+                  (field-put! Ep8SchedHdr swiglu_gx sched 0 sgx)
+                  (field-put! Ep8SchedHdr err sched 0 0)
+                  (return 0))))))))))

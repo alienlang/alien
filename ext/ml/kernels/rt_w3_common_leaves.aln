@@ -1,0 +1,91 @@
+;;; ext/ml/kernels/rt_w3_common_leaves.aln -- Shared build-time freestanding Alien-S primitives for Wave 3 leaves.
+;;; Prepended via `build_fs_leaf_obj.aln --prelude` so udiv64, sext32, FNV-1a, hex, and RtDtype sizing live in
+;;; one place instead of being duplicated across the 14 Wave 3 leaf modules. All helpers are `def-` (private).
+
+(def xa-w3-common-src ()
+  '(
+    ;; Sign-extends a 32-bit value stored in the low 32 bits of an i64.
+    (def- w3_sext32 ((v i64)) -> i64
+      (return (sar (shl v 32) 32)))
+
+    ;; Overflow-safe unsigned 64-bit integer division (returns 0 if d == 0).
+    (def- w3_udiv64 ((a i64) (d i64)) -> i64
+      (if (= d 0) (return 0))
+      (if (u< a d) (return 0))
+      (let ((q i64 0) (r i64 a) (s i64 (- (clz d) (clz a))))
+        (while (>= s 0)
+          (let ((dv i64 (shl d s)))
+            (if (u>= r dv)
+              (progn
+                (set! r (- r dv))
+                (set! q (bit-or q (shl 1 s))))))
+          (set! s (- s 1)))
+        (return q)))
+
+    ;; Hex nibble decoder: '0'..'9' -> 0..9, 'a'..'f'/'A'..'F' -> 10..15, else -1.
+    (def- w3_hexval ((c i64)) -> i64
+      (if (and (>= c 48) (<= c 57)) (return (- c 48)))
+      (if (and (>= c 97) (<= c 102)) (return (- c 87)))
+      (if (and (>= c 65) (<= c 70)) (return (- c 55)))
+      (return -1))
+
+    ;; Lowercase hex ASCII character for nibble 0..15.
+    (def- w3_lohex ((v i64)) -> i64
+      (return (if (< v 10) (+ 48 v) (+ 87 v))))
+
+    ;; 32-bit FNV-1a over slice s[off..off+n) (caller validates bounds).
+    (def- w3_fnv1a32_at ((s (slice u8)) (off i64) (n i64)) -> i64
+      (let ((h i64 2166136261) (i i64 0))
+        (while (< i n)
+          (set! h (bit-and (* (bit-xor h (at s (+ off i))) 16777619) 4294967295))
+          (set! i (+ i 1)))
+        (return h)))
+
+    ;; 64-bit FNV-1a over slice s[off..off+n) starting from seed.
+    (def- w3_fnv1a64_at ((s (slice u8)) (off i64) (n i64) (seed i64)) -> i64
+      (let ((h i64 seed) (i i64 0))
+        (while (< i n)
+          (set! h (* (bit-xor h (at s (+ off i))) 1099511628211))
+          (set! i (+ i 1)))
+        (return h)))
+
+    ;; RtDtype element size in bytes: F32/I32/U32=4, F64/I64/U64=8, F16/BF16=2, BOOL/U8=1, else 0.
+    (def- w3_rt_dtype_size ((dt i64)) -> i64
+      (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
+      (if (or (= dt 1) (= dt 4) (= dt 5)) (return 8))
+      (if (or (= dt 7) (= dt 8)) (return 2))
+      (if (or (= dt 6) (= dt 9)) (return 1))
+      (return 0))))
+
+;; Opt-in signed-decimal parser (strtoll whitespace/sign parity); included only by modules that call it.
+(def xa-w3-parse-i64-src ()
+  '(
+    ;; Parses signed decimal in [lo, hi] matching libc strtoll (leading ASCII whitespace, optional +/-, -0 -> 0).
+    ;; Writes result to out[0..8) and returns 1 on success, 0 on failure.
+    (def- w3_parse_i64_bound ((s (slice u8)) (lo i64) (hi i64) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len s)))
+        (if (or (<= n 0) (< (len out) 8)) (return 0))
+        (let ((i i64 0) (neg i64 0))
+          (while (< i n)
+            (let ((ws i64 (at s i)))
+              (if (or (= ws 32) (and (>= ws 9) (<= ws 13)))
+                (set! i (+ i 1))
+                (break))))
+          (if (>= i n) (return 0))
+          (let ((c0 i64 (at s i)))
+            (if (= c0 45) (progn (set! neg 1) (set! i (+ i 1)))
+              (if (= c0 43) (set! i (+ i 1)))))
+          (if (>= i n) (return 0))
+          (let ((acc i64 0) (lim i64 (if (!= neg 0) -9223372036854775808 9223372036854775807))
+                (l10 i64 922337203685477580))
+            (while (< i n)
+              (let ((ch i64 (at s i)))
+                (if (or (< ch 48) (> ch 57)) (return 0))
+                (let ((d i64 (- ch 48)))
+                  (if (or (u> acc l10) (and (= acc l10) (u> d (if (!= neg 0) 8 7)))) (return 0))
+                  (set! acc (+ (* acc 10) d))))
+              (set! i (+ i 1)))
+            (let ((v i64 (if (!= neg 0) (if (= acc lim) lim (- 0 acc)) acc)))
+              (if (or (< v lo) (> v hi)) (return 0))
+              (put-u64! out 0 v)
+              (return 1))))))))

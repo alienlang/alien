@@ -55,11 +55,11 @@
  * 2 .visible .entry kernels, PTX 7.0 sm_80, 0 .local, 0 spills, 0 B stack).
  * ------------------------------------------------------------------------- */
 
-#include <setjmp.h>
-#include <stdarg.h>
-#include <sys/mman.h>
 #include "rt_common.h"
 #include "rt_path_guard.h"
+#include <setjmp.h>
+#include <stddef.h>
+#include <sys/mman.h>
 
 #define RT_ST_MAX_FILES 16
 #define RT_ST_MAX_SHARDS 256u
@@ -71,6 +71,7 @@
 #define RT_ST_MAX_NAME 4096u
 #define RT_ST_CHUNK ((size_t)32 * 1024 * 1024)
 #define RT_ST_PAYLOAD 65536
+#define RT_ST_IDX_POOL_HDR 141600u
 
 #ifndef RT_CUDA_ERROR_DIST_TIMEOUT
 #define RT_CUDA_ERROR_DIST_TIMEOUT ((CUresult)0x7fff0d17)
@@ -82,20 +83,204 @@
 #define RT_ST_UNUSED
 #endif
 
-/* Pure-Alien PTX emitted into build-time overlay rt_safetensors_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_safetensors.aln;
- * 2 .visible .entry kernels, PTX 7.0 sm_80, 0 .local, 0 spills, 0 B stack). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_safetensors_ptx.h"
 #endif
 
 /* ---------------------------------------------------------------------------
- * dtype table
+ * Pinned flat C-ABI structs shared with rt_safetensors_*leaves.aln
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    uint64_t pos, out_len;
+    int64_t err_code;
+    uint64_t val;
+} RtStpLexState;
+typedef struct {
+    int64_t err_code;
+    uint64_t n_tensors, name_bytes, n_shards, shard_bytes;
+} RtStpPrescanOut;
+typedef struct {
+    uint64_t name_off;
+    uint32_t name_len, shard, dtype, rank;
+    uint64_t shape[RT_ST_MAX_RANK], numel, begin, end;
+} RtStpTensorRec;
+typedef struct {
+    int64_t err_code;
+    uint64_t err_idx, err_a, err_b;
+} RtStpParseDiag;
+typedef struct {
+    uint64_t name_off;
+    uint32_t name_len, shard;
+} RtStpIdxEnt;
+typedef struct {
+    uint64_t name_off;
+    uint32_t name_len, pad;
+} RtStpShardRec;
+
+typedef struct {
+    int64_t src_dtype, dst_dtype, dst_flags;
+    uint64_t dst_numel, t_numel, elem_off, t_nbytes, pad;
+} RtStLoadReq;
+typedef struct {
+    int64_t err_code, same, sc, dc;
+    uint64_t threads;
+} RtStLoadPlan;
+typedef struct {
+    uint64_t rows, src_row_bytes, col_byte_off, copy_bytes, dst_row_bytes, map_len_rem;
+} RtStStridedReq;
+typedef struct {
+    uint64_t base_len;
+    int64_t sliced;
+    uint64_t r0, nr, c0, nc;
+} RtStQuantTok;
+typedef struct {
+    int64_t dtype, rank;
+    uint64_t s0, s1, nr, nc;
+} RtStQuantSrcDesc;
+typedef struct {
+    uint64_t slot_id, dev_ptr, nbytes, numel;
+    int64_t flags_dt;
+} RtStQuantSlotDesc;
+typedef struct {
+    int64_t group, nnames;
+    RtStQuantSlotDesc packed, scales, codes;
+} RtStQuantW4Req;
+typedef struct {
+    int64_t err_code, err_idx;
+    uint64_t n_rows, k_cols, padded_k, words, code_words, nscales, max_bytes;
+} RtStQuantW4Plan;
+typedef struct {
+    int64_t group, t_dtype, t_rank;
+    uint64_t t_s0, t_s1, r0, nr, c0, nc;
+    RtStQuantSlotDesc codes, scales;
+} RtStQuantSliceReq;
+typedef struct {
+    int64_t err_code, sdt;
+    uint64_t code_words, nscales, es, dst_row_bytes, src_row_bytes, chunk_rows;
+    int64_t full_cols;
+} RtStQuantSlicePlan;
+typedef struct {
+    int64_t t_dtype, t_rank;
+    uint64_t t_s0, t_s1, r0, nr, c0, nc, dst_numel;
+    int64_t dst_dtype, dst_flags;
+    uint64_t pad;
+} RtStLoadSliceReq;
+typedef struct {
+    int64_t err_code;
+    uint64_t es, src_row_bytes, copy_bytes;
+    int64_t full_cols;
+} RtStLoadSlicePlan;
+typedef struct {
+    uint64_t name_off;
+    uint32_t name_len, rank;
+    uint64_t shape[RT_ST_MAX_RANK], handle;
+} RtStWriterRec;
+typedef struct {
+    char *name;
+    uint32_t name_len;
+    uint8_t rank;
+    uint64_t shape[RT_ST_MAX_RANK];
+    uint64_t handle;
+} RtStWriterEntry;
+typedef struct {
+    int64_t dtype;
+    uint64_t numel, nbytes;
+} RtStWriteSlot;
+typedef struct {
+    int64_t err_code;
+    uint64_t err_idx, err_a, err_b, header_len, data_bytes;
+} RtStWritePlan;
+typedef struct {
+    uint64_t idx;
+    uint32_t dtype, rank;
+    uint64_t shape[RT_ST_MAX_RANK], nbytes, file_off;
+} RtStFmtTensor;
+
+_Static_assert(sizeof(RtStpLexState) == 32 && offsetof(RtStpLexState, val) == 24, "StpLexState layout");
+_Static_assert(sizeof(RtStpPrescanOut) == 40 && offsetof(RtStpPrescanOut, shard_bytes) == 32, "StpPrescanOut layout");
+_Static_assert(sizeof(RtStpTensorRec) == 112 && offsetof(RtStpTensorRec, shape) == 24 &&
+                   offsetof(RtStpTensorRec, end) == 104,
+               "StpTensorRec layout");
+_Static_assert(sizeof(RtStpParseDiag) == 32 && offsetof(RtStpParseDiag, err_b) == 24, "StpParseDiag layout");
+_Static_assert(sizeof(RtStpIdxEnt) == 16 && offsetof(RtStpIdxEnt, shard) == 12, "StpIdxEnt layout");
+_Static_assert(sizeof(RtStpShardRec) == 16 && offsetof(RtStpShardRec, name_len) == 8, "StpShardRec layout");
+_Static_assert(sizeof(RtStLoadReq) == 64 && sizeof(RtStLoadPlan) == 40, "StLoadReq/Plan layout");
+_Static_assert(sizeof(RtStStridedReq) == 48 && sizeof(RtStQuantTok) == 48, "StStridedReq/StQuantTok layout");
+_Static_assert(sizeof(RtStQuantSrcDesc) == 48 && sizeof(RtStQuantSlotDesc) == 40, "StQuantSrc/SlotDesc layout");
+_Static_assert(sizeof(RtStQuantW4Req) == 136 && offsetof(RtStQuantW4Req, packed) == 16 && sizeof(RtStQuantW4Plan) == 72,
+               "StQuantW4Req/Plan layout");
+_Static_assert(sizeof(RtStQuantSliceReq) == 152 && offsetof(RtStQuantSliceReq, codes) == 72 &&
+                   sizeof(RtStQuantSlicePlan) == 72,
+               "StQuantSliceReq/Plan layout");
+_Static_assert(sizeof(RtStLoadSliceReq) == 96 && sizeof(RtStLoadSlicePlan) == 40, "StLoadSliceReq/Plan layout");
+_Static_assert(sizeof(RtStWriterRec) == 88 && offsetof(RtStWriterRec, shape) == 16 &&
+                   offsetof(RtStWriterRec, handle) == 80,
+               "StWriterEntry layout");
+_Static_assert(sizeof(RtStWriteSlot) == 24 && sizeof(RtStWritePlan) == 48, "StWriteSlot/Plan layout");
+_Static_assert(sizeof(RtStFmtTensor) == 96 && offsetof(RtStFmtTensor, shape) == 16 &&
+                   offsetof(RtStFmtTensor, file_off) == 88,
+               "StFmtTensor layout");
+
+#ifndef ALIEN_ML_HAVE_W3A_LEAVES
+#error                                                                                                                 \
+    "ext/ml/rt_safetensors.h requires -DALIEN_ML_HAVE_W3A_LEAVES + rt_safetensors_parse_leaves.o + rt_safetensors_leaves.o"
+#endif
+extern int64_t stp_as_pct_decode(const uint8_t *in, int64_t in_len, uint8_t *out, int64_t out_len);
+extern int64_t stp_as_utf8_len(const uint8_t *in, int64_t in_len, int64_t pos);
+extern int64_t stp_as_utf8_valid(const uint8_t *in, int64_t in_len);
+extern int64_t stp_as_parse_hlen(const uint8_t *lenb, int64_t lenb_len, int64_t fsize);
+extern int64_t stp_as_json_ws(const uint8_t *in, int64_t in_len, int64_t pos);
+extern int64_t stp_as_json_string(const uint8_t *in, int64_t in_len, uint8_t *out, int64_t out_len, uint8_t *st,
+                                  int64_t st_len);
+extern int64_t stp_as_json_skip_val(const uint8_t *in, int64_t in_len, uint8_t *st, int64_t st_len, int64_t depth);
+extern int64_t stp_as_hdr_prescan(const uint8_t *h, int64_t h_len, uint8_t *out, int64_t out_len);
+extern int64_t stp_as_hdr_parse(const uint8_t *h, int64_t h_len, uint8_t *recs, int64_t recs_len, uint8_t *names,
+                                int64_t names_len);
+extern int64_t stp_as_hdr_validate_tile(uint8_t *recs, int64_t recs_len, uint8_t *order, int64_t order_len,
+                                        uint8_t *diag, int64_t diag_len);
+extern int64_t stp_as_sort_dedup_names(const uint8_t *recs, int64_t recs_len, const uint8_t *names, int64_t names_len,
+                                       uint8_t *order, int64_t order_len);
+extern int64_t stp_as_sort_dedup_idx(const uint8_t *ents, int64_t ents_len, const uint8_t *names, int64_t names_len,
+                                     uint8_t *order, int64_t order_len);
+extern int64_t stp_as_idx_prescan(const uint8_t *j, int64_t j_len, uint8_t *out, int64_t out_len);
+extern int64_t stp_as_idx_parse(const uint8_t *j, int64_t j_len, uint8_t *ents, int64_t ents_len, uint8_t *pools,
+                                int64_t pools_len);
+
+extern int64_t st_as_float_code(int64_t dt);
+extern int64_t st_as_raw_dtype(int64_t di);
+extern int64_t st_as_match_verb(const uint8_t *op, int64_t len);
+extern int64_t st_as_slots_overlap(int64_t ida, int64_t pa, int64_t na, int64_t idb, int64_t pb, int64_t nb);
+extern int64_t st_as_plan_strided_rows(const uint8_t *req, int64_t req_len);
+extern int64_t st_as_plan_load_tensor(const uint8_t *req, int64_t req_len, uint8_t *out, int64_t out_len);
+extern int64_t st_as_parse_quant_tok(const uint8_t *tok, int64_t tok_len, uint8_t *out, int64_t out_len);
+extern int64_t st_as_validate_quant_win(int64_t s0, int64_t s1, int64_t r0, int64_t nr, int64_t c0, int64_t nc);
+extern int64_t st_as_plan_quant_w4(const uint8_t *req, int64_t req_len, const uint8_t *srcs, int64_t srcs_len,
+                                   uint8_t *out, int64_t out_len);
+extern int64_t st_as_plan_quant_w4_slice(const uint8_t *req, int64_t req_len, uint8_t *out, int64_t out_len);
+extern int64_t st_as_plan_load_slice(const uint8_t *req, int64_t req_len, uint8_t *out, int64_t out_len);
+extern int64_t st_as_json_escaped_len(const uint8_t *s, int64_t len);
+extern int64_t st_as_parse_shape_spec(const uint8_t *spec, int64_t spec_len, uint8_t *ent, int64_t ent_len);
+extern int64_t st_as_writer_find(const uint8_t *idx, int64_t idx_len, const uint8_t *ents, int64_t ents_len,
+                                 const uint8_t *pool, int64_t pool_len);
+extern int64_t st_as_writer_rehash(uint8_t *idx, int64_t idx_len, const uint8_t *ents, int64_t ents_len,
+                                   const uint8_t *pool, int64_t pool_len);
+extern int64_t st_as_writer_put(uint8_t *idx, int64_t idx_len, const uint8_t *ents, int64_t ents_len,
+                                const uint8_t *pool, int64_t pool_len);
+extern int64_t st_as_writer_plan_header(uint8_t *ents, int64_t ents_len, const uint8_t *pool, int64_t pool_len,
+                                        uint8_t *sp, int64_t sp_len);
+extern int64_t st_as_writer_emit_header(const uint8_t *ents, int64_t ents_len, const uint8_t *sp, int64_t sp_len,
+                                        uint8_t *out, int64_t out_len);
+extern int64_t st_as_fmt_list_entry(const uint8_t *name, int64_t name_len, const uint8_t *meta, int64_t meta_len,
+                                    uint8_t *out, int64_t out_len);
+extern int64_t st_as_fmt_info(const uint8_t *meta, int64_t meta_len, uint8_t *out, int64_t out_len);
+
+/* ---------------------------------------------------------------------------
+ * Dtype metadata (referenced by external loader headers)
  * ------------------------------------------------------------------------- */
 typedef struct {
     const char *name;
     uint8_t size;
-    int rt; /* matching RtDtype, or -1 */
+    int rt;
 } RtStDtypeInfo;
 
 static const RtStDtypeInfo rt_st_dtypes[] = {
@@ -105,16 +290,15 @@ static const RtStDtypeInfo rt_st_dtypes[] = {
 };
 #define RT_ST_NDTYPES ((int)(sizeof(rt_st_dtypes) / sizeof(rt_st_dtypes[0])))
 
-static int rt_st_dtype_from_rt(RtDtype dt) {
-    for (int i = 0; i < RT_ST_NDTYPES; ++i) {
-        if (rt_st_dtypes[i].rt == (int)dt) return i;
-    }
-    return -1;
-}
-
 /* f32 / bf16 / f16 kernel codes for st_convert and st_quant_w4, or -1. */
 static int rt_st_float_code(RtDtype dt) {
-    return dt == DT_F32 ? 0 : dt == DT_BF16 ? 1 : dt == DT_F16 ? 2 : -1;
+    return (int)st_as_float_code((int64_t)dt);
+}
+/* True iff two live CUDA slots refer to the same slot or overlapping byte ranges (incl. distinct DLPack views). */
+static inline bool rt_st_slots_overlap(const RtSlot *a, const RtSlot *b) {
+    if (!a || !b) return false;
+    return st_as_slots_overlap((int64_t)(uintptr_t)a, (int64_t)(uint64_t)a->dev_ptr, (int64_t)(uint64_t)a->nbytes,
+                               (int64_t)(uintptr_t)b, (int64_t)(uint64_t)b->dev_ptr, (int64_t)(uint64_t)b->nbytes) != 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -122,22 +306,16 @@ static int rt_st_float_code(RtDtype dt) {
  * ------------------------------------------------------------------------- */
 typedef struct {
     char *name;
-    uint32_t name_len;
-    uint32_t shard;
-    uint8_t dtype;
-    uint8_t rank;
-    uint64_t shape[RT_ST_MAX_RANK];
-    uint64_t numel;
-    uint64_t begin, end;
+    uint32_t name_len, shard;
+    uint8_t dtype, rank;
+    uint64_t shape[RT_ST_MAX_RANK], numel, begin, end;
 } RtStTensor;
 
 typedef struct {
     int fd;
     uint8_t *map;
     size_t map_len;
-    uint64_t header_len;
-    uint64_t data_off; /* 8 + header_len */
-    uint64_t data_len;
+    uint64_t header_len, data_off, data_len;
 } RtStShard;
 
 typedef struct {
@@ -145,51 +323,39 @@ typedef struct {
     uint32_t gen;
     RtStShard *shards;
     uint32_t nshards;
-    uint64_t header_len;
-    uint64_t data_len;
+    uint64_t header_len, data_len;
     RtStTensor *tensors;
     uint32_t n;
-    uint32_t *by_name; /* tensor indices sorted by name */
+    uint32_t *by_name;
+    char *name_pool;
 } RtStFile;
-
-typedef struct {
-    char *name;
-    uint32_t name_len;
-    uint8_t rank;
-    uint64_t shape[RT_ST_MAX_RANK];
-    uint64_t handle;
-} RtStWriterEntry;
 
 typedef struct {
     bool in_use;
     uint32_t gen;
     char path[PATH_MAX];
-    RtStWriterEntry *entries;
+    RtStWriterRec *entries;
     uint32_t n, cap;
-    uint32_t *name_index; /* open-addressing hash of entry index + 1 (0 = empty), hcap slots */
+    uint32_t *name_index; /* hcap u32 slots + 4 u32 scratch trailer for st_as_writer_find */
     uint32_t hcap;
-    uint64_t header_min;  /* lower bound of the header bytes the entries so far need */
+    char *name_pool;
+    size_t name_len, name_cap;
+    uint64_t header_min;
 } RtStWriter;
 
 typedef struct {
     RtStFile files[RT_ST_MAX_FILES];
     RtStWriter writers[RT_ST_MAX_WRITERS];
     uint32_t next_gen;
-    /* pinned double-buffered staging */
     CUresult (*cuMemAllocHost_v2)(void **, size_t);
     CUresult (*cuMemFreeHost)(void *);
     void *pinned[2];
     CUevent ev[2];
-    bool ev_pending[2];
-    bool pinned_tried;
-    /* kernels */
+    bool ev_pending[2], pinned_tried;
     CUmodule mod;
     CUfunction fn_convert, fn_quant;
-    /* stats */
-    uint64_t tensors_loaded;
-    uint64_t bytes_loaded;
+    uint64_t tensors_loaded, bytes_loaded, bytes_saved;
     double load_seconds;
-    uint64_t bytes_saved;
 } RtStState;
 
 #ifndef RT_STATE_HAS_SAFETENSORS
@@ -203,12 +369,11 @@ static struct {
 static RtStState *rt_st_side_get(const RtState *st) {
     pthread_mutex_lock(&g_rt_st_mu);
     RtStState *out = NULL;
-    for (int i = 0; i < RT_ST_SIDETABLE_CAP; ++i) {
+    for (int i = 0; i < RT_ST_SIDETABLE_CAP; ++i)
         if (g_rt_st_slots[i].owner == st) {
             out = g_rt_st_slots[i].state;
             break;
         }
-    }
     pthread_mutex_unlock(&g_rt_st_mu);
     return out;
 }
@@ -268,7 +433,7 @@ RT_ST_UNUSED static RtStState *rt_st_state(RtState *st) {
         if (!fresh) return NULL;
         fresh->next_gen = 1;
         s = rt_st_side_get_or_insert(st, fresh);
-        if (s != fresh) free(fresh); /* lost the race (s is the winner's state) or the table is full (s == NULL) */
+        if (s != fresh) free(fresh);
     }
     return s;
 #endif
@@ -286,10 +451,8 @@ static double rt_st_now(void) {
     } while (0)
 
 /* ---------------------------------------------------------------------------
- * SIGBUS guard around reads of the mapping (uses rt_common.h's chaining guard)
+ * SIGBUS guard + thin Alien-S wrappers for percent/UTF-8/JSON lexing
  * ------------------------------------------------------------------------- */
-
-/* Copies n bytes out of a mapping; returns false if the pages vanished (SIGBUS). */
 static bool rt_st_guarded_copy(void *dst, const void *src, size_t n) {
     return rt_memcpy_sigbus_guarded(dst, src, n);
 }
@@ -310,67 +473,106 @@ static bool rt_st_guarded_copy_rows(uint8_t *dst, size_t dst_stride, const uint8
     return ok;
 }
 
-/* ---------------------------------------------------------------------------
- * Percent decoding / encoding of protocol tokens
- * ------------------------------------------------------------------------- */
-static int rt_st_hexval(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
+RT_ST_UNUSED static int rt_st_hexval(char c) {
+    return (c >= '0' && c <= '9')   ? c - '0'
+           : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+           : (c >= 'A' && c <= 'F') ? c - 'A' + 10
+                                    : -1;
+}
+
+RT_ST_UNUSED static size_t rt_st_utf8_len(const uint8_t *p, const uint8_t *end) {
+    return (size_t)stp_as_utf8_len(p, (int64_t)(end - p), 0);
 }
 
 /* Decodes %XX escapes into out (NUL-terminated); rejects %00, bad escapes and overflow. */
 static bool rt_st_pct_decode(const char *in, char *out, size_t outsz, size_t *out_len) {
-    size_t o = 0;
-    for (size_t i = 0; in[i]; ++i) {
-        unsigned char c = (unsigned char)in[i];
-        if (c == '%') {
-            int h = rt_st_hexval(in[i + 1]);
-            int l = h < 0 ? -1 : rt_st_hexval(in[i + 2]);
-            if (h < 0 || l < 0) return false;
-            c = (unsigned char)(h * 16 + l);
-            if (c == 0) return false;
-            i += 2;
-        }
-        if (o + 1 >= outsz) return false;
-        out[o++] = (char)c;
-    }
-    out[o] = '\0';
-    if (out_len) *out_len = o;
+    int64_t r = stp_as_pct_decode((const uint8_t *)in, (int64_t)strlen(in), (uint8_t *)out, (int64_t)outsz);
+    if (r < 0) return false;
+    if (out_len) *out_len = (size_t)r;
     return true;
 }
 
-/* Appends name to buf with every byte outside [A-Za-z0-9._/-] percent-encoded. */
-static bool rt_st_pct_encode(char *buf, size_t bufsz, size_t *pos, const char *name, size_t len) {
-    static const char hex[] = "0123456789ABCDEF";
-    size_t p = *pos;
-    for (size_t i = 0; i < len; ++i) {
-        unsigned char c = (unsigned char)name[i];
-        bool plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                     c == '.' || c == '_' || c == '/' || c == '-';
-        if (plain) {
-            if (p + 1 >= bufsz) return false;
-            buf[p++] = (char)c;
-        } else {
-            if (p + 3 >= bufsz) return false;
-            buf[p++] = '%';
-            buf[p++] = hex[c >> 4];
-            buf[p++] = hex[c & 15];
-        }
-    }
-    buf[p] = '\0';
-    *pos = p;
-    return true;
-}
-
-/* ---------------------------------------------------------------------------
- * Strict JSON header parser (safetensors schema only)
- * ------------------------------------------------------------------------- */
 typedef struct {
     const uint8_t *p, *end;
     char err[160];
 } RtStLex;
+
+static const char *rt_st_parse_err_str(int64_t c) {
+    static const char *const tbl[] = {"parse error",
+                                      "expected string",
+                                      "raw control character in string",
+                                      "truncated escape",
+                                      "bad \\u escape",
+                                      "unpaired high surrogate",
+                                      "unpaired low surrogate",
+                                      "U+0000 in string",
+                                      "invalid escape",
+                                      "invalid UTF-8 in string",
+                                      "string too long",
+                                      "unterminated string",
+                                      "expected unsigned integer",
+                                      "leading zero in integer",
+                                      "integer overflow",
+                                      "non-integer number",
+                                      "header must start with '{'",
+                                      "expected ':' after member name",
+                                      "duplicate __metadata__",
+                                      "__metadata__ must be an object",
+                                      "expected ':' in __metadata__",
+                                      "__metadata__ values must be strings",
+                                      "expected '}' after __metadata__",
+                                      "too many tensors",
+                                      "tensor entry must be an object",
+                                      "empty tensor entry",
+                                      "expected ':' in tensor entry",
+                                      "duplicate dtype",
+                                      "unknown dtype",
+                                      "duplicate shape",
+                                      "shape must be an array",
+                                      "rank exceeds 8",
+                                      "expected ']' after shape",
+                                      "duplicate data_offsets",
+                                      "data_offsets must be an array",
+                                      "data_offsets needs two integers",
+                                      "data_offsets needs exactly two integers",
+                                      "unknown key in tensor entry",
+                                      "expected '}' after tensor entry",
+                                      "tensor entry needs dtype, shape and data_offsets",
+                                      "expected '}' or ',' in header",
+                                      "trailing bytes after header object",
+                                      "shape product overflows",
+                                      "tensor byte size overflows",
+                                      "data_offsets outside the data section",
+                                      "data_offsets span mismatch",
+                                      "data_offsets gap or overlap",
+                                      "unreferenced trailing bytes",
+                                      "duplicate tensor name",
+                                      "metadata nesting too deep",
+                                      "unexpected end of JSON value",
+                                      "expected ':' in metadata object",
+                                      "expected '}' in metadata object",
+                                      "expected ']' in metadata array",
+                                      "bad JSON number",
+                                      "bad JSON fraction",
+                                      "bad JSON exponent",
+                                      "invalid JSON value",
+                                      "index JSON must start with '{'",
+                                      "expected ':' in index JSON",
+                                      "duplicate metadata key",
+                                      "duplicate weight_map key",
+                                      "weight_map must be an object",
+                                      "expected ':' in weight_map",
+                                      "unsafe or invalid shard filename in weight_map",
+                                      "too many shards in weight_map",
+                                      "too many tensors in weight_map",
+                                      "expected '}' or ',' in weight_map",
+                                      "unknown top-level key in index JSON",
+                                      "expected '}' or ',' in index JSON",
+                                      "trailing bytes after index JSON object",
+                                      "index JSON must contain a non-empty weight_map",
+                                      "invalid buffer capacity"};
+    return (c >= 0 && (size_t)c < sizeof(tbl) / sizeof(tbl[0])) ? tbl[c] : "parse error";
+}
 
 static bool rt_st_fail(RtStLex *lx, const char *msg) {
     if (!lx->err[0]) snprintf(lx->err, sizeof(lx->err), "%s", msg);
@@ -378,7 +580,7 @@ static bool rt_st_fail(RtStLex *lx, const char *msg) {
 }
 
 static void rt_st_ws(RtStLex *lx) {
-    while (lx->p < lx->end && (*lx->p == ' ' || *lx->p == '\t' || *lx->p == '\n' || *lx->p == '\r')) lx->p++;
+    lx->p += (size_t)stp_as_json_ws(lx->p, (int64_t)(lx->end - lx->p), 0);
 }
 
 static bool rt_st_expect(RtStLex *lx, char c, const char *msg) {
@@ -393,408 +595,128 @@ static bool rt_st_peek(RtStLex *lx, char c) {
     return lx->p < lx->end && *lx->p == (uint8_t)c;
 }
 
-static int rt_st_hex4(const uint8_t *p, const uint8_t *end) {
-    if (end - p < 4) return -1;
-    int v = 0;
-    for (int i = 0; i < 4; ++i) {
-        int h = rt_st_hexval((char)p[i]);
-        if (h < 0) return -1;
-        v = v * 16 + h;
-    }
-    return v;
-}
-
-static size_t rt_st_utf8_put(uint8_t *o, uint32_t cp) {
-    if (cp < 0x80) { o[0] = (uint8_t)cp; return 1; }
-    if (cp < 0x800) { o[0] = (uint8_t)(0xC0 | (cp >> 6)); o[1] = (uint8_t)(0x80 | (cp & 0x3F)); return 2; }
-    if (cp < 0x10000) {
-        o[0] = (uint8_t)(0xE0 | (cp >> 12)); o[1] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
-        o[2] = (uint8_t)(0x80 | (cp & 0x3F));
-        return 3;
-    }
-    o[0] = (uint8_t)(0xF0 | (cp >> 18)); o[1] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
-    o[2] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F)); o[3] = (uint8_t)(0x80 | (cp & 0x3F));
-    return 4;
-}
-
-/* Length of a well-formed UTF-8 sequence starting at p (RFC 3629), or 0. */
-static size_t rt_st_utf8_len(const uint8_t *p, const uint8_t *end) {
-    uint8_t c = p[0];
-    size_t avail = (size_t)(end - p);
-    if (c < 0x80) return 1;
-    if (c >= 0xC2 && c <= 0xDF) return (avail >= 2 && (p[1] & 0xC0) == 0x80) ? 2 : 0;
-    if (c >= 0xE0 && c <= 0xEF) {
-        if (avail < 3 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
-        if (c == 0xE0 && p[1] < 0xA0) return 0;   /* overlong */
-        if (c == 0xED && p[1] > 0x9F) return 0;   /* UTF-16 surrogate */
-        return 3;
-    }
-    if (c >= 0xF0 && c <= 0xF4) {
-        if (avail < 4 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return 0;
-        if (c == 0xF0 && p[1] < 0x90) return 0;   /* overlong */
-        if (c == 0xF4 && p[1] > 0x8F) return 0;   /* > U+10FFFF */
-        return 4;
-    }
-    return 0;
-}
-
 /* Parses one JSON string. When out is non-NULL it receives a malloc'd NUL-terminated copy. */
 static bool rt_st_string(RtStLex *lx, char **out, uint32_t *out_len) {
-    rt_st_ws(lx);
-    if (lx->p >= lx->end || *lx->p != '"') return rt_st_fail(lx, "expected string");
-    lx->p++;
-    uint8_t *buf = NULL;
-    size_t cap = 0, n = 0;
+    uint8_t tmp[RT_ST_MAX_NAME + 1];
+    RtStpLexState ls = {0, 0, 0, out ? 1u : 0u};
+    if (stp_as_json_string(lx->p, (int64_t)(lx->end - lx->p), tmp, out ? (int64_t)sizeof(tmp) : 0, (uint8_t *)&ls,
+                           (int64_t)sizeof(ls)) < 0)
+        return rt_st_fail(lx, rt_st_parse_err_str(ls.err_code));
+    lx->p += (size_t)ls.pos;
     if (out) {
-        cap = 64;
-        buf = (uint8_t *)malloc(cap);
+        char *buf = (char *)malloc((size_t)ls.out_len + 1u);
         if (!buf) return rt_st_fail(lx, "out of memory");
+        memcpy(buf, tmp, (size_t)ls.out_len + 1u);
+        *out = buf;
     }
-    bool ok = false;
-    while (lx->p < lx->end) {
-        uint8_t c = *lx->p;
-        uint8_t tmp[4];
-        size_t tl = 0;
-        if (c == '"') {
-            lx->p++;
-            ok = true;
-            break;
-        }
-        if (c < 0x20) {
-            rt_st_fail(lx, "raw control character in string");
-            break;
-        }
-        if (c == '\\') {
-            if (lx->end - lx->p < 2) { rt_st_fail(lx, "truncated escape"); break; }
-            uint8_t e = lx->p[1];
-            lx->p += 2;
-            uint32_t cp = 0;
-            switch (e) {
-                case '"': cp = '"'; break;
-                case '\\': cp = '\\'; break;
-                case '/': cp = '/'; break;
-                case 'b': cp = 8; break;
-                case 'f': cp = 12; break;
-                case 'n': cp = 10; break;
-                case 'r': cp = 13; break;
-                case 't': cp = 9; break;
-                case 'u': {
-                    int h = rt_st_hex4(lx->p, lx->end);
-                    if (h < 0) { rt_st_fail(lx, "bad \\u escape"); goto done; }
-                    lx->p += 4;
-                    cp = (uint32_t)h;
-                    if (cp >= 0xD800 && cp <= 0xDBFF) {
-                        if (lx->end - lx->p < 6 || lx->p[0] != '\\' || lx->p[1] != 'u') {
-                            rt_st_fail(lx, "unpaired high surrogate");
-                            goto done;
-                        }
-                        int lo = rt_st_hex4(lx->p + 2, lx->end);
-                        if (lo < 0xDC00 || lo > 0xDFFF) { rt_st_fail(lx, "unpaired high surrogate"); goto done; }
-                        lx->p += 6;
-                        cp = 0x10000u + ((cp - 0xD800u) << 10) + ((uint32_t)lo - 0xDC00u);
-                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
-                        rt_st_fail(lx, "unpaired low surrogate");
-                        goto done;
-                    }
-                    if (cp == 0) { rt_st_fail(lx, "U+0000 in string"); goto done; }
-                    break;
-                }
-                default:
-                    rt_st_fail(lx, "invalid escape");
-                    goto done;
-            }
-            tl = rt_st_utf8_put(tmp, cp);
-        } else {
-            tl = rt_st_utf8_len(lx->p, lx->end);
-            if (tl == 0) { rt_st_fail(lx, "invalid UTF-8 in string"); break; }
-            memcpy(tmp, lx->p, tl);
-            lx->p += tl;
-        }
-        if (out && n + tl > RT_ST_MAX_NAME) { rt_st_fail(lx, "string too long"); break; }
-        if (buf) {
-            size_t need = 0;
-            if (__builtin_add_overflow(n, tl, &need) || __builtin_add_overflow(need, (size_t)1u, &need) ||
-                need > (size_t)PTRDIFF_MAX) {
-                rt_st_fail(lx, "string size overflow");
-                break;
-            }
-            if (need > cap) {
-                size_t ncap = cap ? cap : 64u;
-                while (ncap < need) ncap = (ncap > (size_t)PTRDIFF_MAX / 2u) ? need : ncap * 2u;
-                uint8_t *nb = (uint8_t *)realloc(buf, ncap);
-                if (!nb) { rt_st_fail(lx, "out of memory"); break; }
-                buf = nb;
-                cap = ncap;
-            }
-            memcpy(buf + n, tmp, tl);
-        }
-        n += tl;
-    }
-done:
-    if (!ok) {
-        if (!lx->err[0]) rt_st_fail(lx, "unterminated string");
-        free(buf);
-        return false;
-    }
-    if (buf) {
-        buf[n] = '\0';
-        *out = (char *)buf;
-    }
-    if (out_len) *out_len = (uint32_t)n;
+    if (out_len) *out_len = (uint32_t)ls.out_len;
     return true;
 }
 
-/* Plain JSON unsigned integer: [0-9]+ without leading zeros, no sign/fraction/exponent. */
-static bool rt_st_uint(RtStLex *lx, uint64_t *out) {
-    rt_st_ws(lx);
-    if (lx->p >= lx->end || *lx->p < '0' || *lx->p > '9') return rt_st_fail(lx, "expected unsigned integer");
-    if (*lx->p == '0' && lx->p + 1 < lx->end && lx->p[1] >= '0' && lx->p[1] <= '9')
-        return rt_st_fail(lx, "leading zero in integer");
-    uint64_t v = 0;
-    while (lx->p < lx->end && *lx->p >= '0' && *lx->p <= '9') {
-        uint64_t d = (uint64_t)(*lx->p - '0');
-        if (v > (UINT64_MAX - d) / 10u) return rt_st_fail(lx, "integer overflow");
-        v = v * 10u + d;
-        lx->p++;
-    }
-    if (lx->p < lx->end && (*lx->p == '.' || *lx->p == 'e' || *lx->p == 'E'))
-        return rt_st_fail(lx, "non-integer number");
-    *out = v;
-    return true;
-}
-
-static bool rt_st_metadata(RtStLex *lx) {
-    if (!rt_st_expect(lx, '{', "__metadata__ must be an object")) return false;
-    if (rt_st_peek(lx, '}')) { lx->p++; return true; }
-    for (;;) {
-        if (!rt_st_string(lx, NULL, NULL)) return false;
-        if (!rt_st_expect(lx, ':', "expected ':' in __metadata__")) return false;
-        if (!rt_st_peek(lx, '"')) return rt_st_fail(lx, "__metadata__ values must be strings");
-        if (!rt_st_string(lx, NULL, NULL)) return false;
-        if (rt_st_peek(lx, ',')) { lx->p++; continue; }
-        return rt_st_expect(lx, '}', "expected '}' after __metadata__");
-    }
-}
-
-static bool rt_st_tensor_obj(RtStLex *lx, RtStTensor *t) {
-    bool have_dtype = false, have_shape = false, have_off = false;
-    if (!rt_st_expect(lx, '{', "tensor entry must be an object")) return false;
-    if (rt_st_peek(lx, '}')) return rt_st_fail(lx, "empty tensor entry");
-    for (;;) {
-        char *key = NULL;
-        uint32_t klen = 0;
-        if (!rt_st_string(lx, &key, &klen)) return false;
-        if (!rt_st_expect(lx, ':', "expected ':' in tensor entry")) { free(key); return false; }
-        bool ok = true;
-        if (strcmp(key, "dtype") == 0 && klen == 5) {
-            if (have_dtype) ok = rt_st_fail(lx, "duplicate dtype");
-            char *dn = NULL;
-            uint32_t dl = 0;
-            if (ok && !rt_st_string(lx, &dn, &dl)) ok = false;
-            if (ok) {
-                int found = -1;
-                for (int i = 0; i < RT_ST_NDTYPES; ++i) {
-                    if (strlen(rt_st_dtypes[i].name) == dl && strcmp(rt_st_dtypes[i].name, dn) == 0) found = i;
-                }
-                if (found < 0) ok = rt_st_fail(lx, "unknown dtype");
-                else t->dtype = (uint8_t)found;
-            }
-            free(dn);
-            have_dtype = true;
-        } else if (strcmp(key, "shape") == 0 && klen == 5) {
-            if (have_shape) ok = rt_st_fail(lx, "duplicate shape");
-            if (ok) ok = rt_st_expect(lx, '[', "shape must be an array");
-            t->rank = 0;
-            if (ok && rt_st_peek(lx, ']')) {
-                lx->p++;
-            } else if (ok) {
-                for (;;) {
-                    uint64_t d = 0;
-                    if (t->rank >= RT_ST_MAX_RANK) { ok = rt_st_fail(lx, "rank exceeds 8"); break; }
-                    if (!rt_st_uint(lx, &d)) { ok = false; break; }
-                    t->shape[t->rank++] = d;
-                    if (rt_st_peek(lx, ',')) { lx->p++; continue; }
-                    ok = rt_st_expect(lx, ']', "expected ']' after shape");
-                    break;
-                }
-            }
-            have_shape = true;
-        } else if (strcmp(key, "data_offsets") == 0 && klen == 12) {
-            if (have_off) ok = rt_st_fail(lx, "duplicate data_offsets");
-            ok = ok && rt_st_expect(lx, '[', "data_offsets must be an array") && rt_st_uint(lx, &t->begin) &&
-                 rt_st_expect(lx, ',', "data_offsets needs two integers") && rt_st_uint(lx, &t->end) &&
-                 rt_st_expect(lx, ']', "data_offsets needs exactly two integers");
-            have_off = true;
-        } else {
-            ok = rt_st_fail(lx, "unknown key in tensor entry");
-        }
-        free(key);
-        if (!ok) return false;
-        if (rt_st_peek(lx, ',')) { lx->p++; continue; }
-        if (!rt_st_expect(lx, '}', "expected '}' after tensor entry")) return false;
-        break;
-    }
-    if (!have_dtype || !have_shape || !have_off) return rt_st_fail(lx, "tensor entry needs dtype, shape and data_offsets");
-    return true;
-}
-
-static int rt_st_cmp_name(const RtStTensor *a, const RtStTensor *b) {
-    uint32_t m = a->name_len < b->name_len ? a->name_len : b->name_len;
-    int c = memcmp(a->name, b->name, m);
-    if (c) return c;
-    return a->name_len < b->name_len ? -1 : a->name_len > b->name_len ? 1 : 0;
-}
-
-static _Thread_local RtStTensor *g_rt_st_sort_base; /* qsort comparator context (per thread) */
-
-static int rt_st_qsort_name(const void *x, const void *y) {
-    return rt_st_cmp_name(&g_rt_st_sort_base[*(const uint32_t *)x], &g_rt_st_sort_base[*(const uint32_t *)y]);
-}
-
-static int rt_st_qsort_off(const void *x, const void *y) {
-    const RtStTensor *a = &g_rt_st_sort_base[*(const uint32_t *)x];
-    const RtStTensor *b = &g_rt_st_sort_base[*(const uint32_t *)y];
-    if (a->begin != b->begin) return a->begin < b->begin ? -1 : 1;
-    if (a->end != b->end) return a->end < b->end ? -1 : 1;
-    return 0;
-}
-
-static void rt_st_free_tensors(RtStTensor *ts, uint32_t n) {
-    if (!ts) return;
-    for (uint32_t i = 0; i < n; ++i) free(ts[i].name);
-    free(ts);
-}
-
-/* Parses and validates a header (h, hlen) against data_len bytes of tensor data. */
-static bool rt_st_parse_header(const uint8_t *h, size_t hlen, uint64_t data_len, RtStTensor **out_t,
-                               uint32_t *out_n, uint32_t **out_by_name, char *err, size_t errsz) {
-    RtStLex lx;
-    memset(&lx, 0, sizeof(lx));
-    lx.p = h;
-    lx.end = h + hlen;
-    RtStTensor *ts = NULL;
-    uint32_t n = 0, cap = 0;
-    uint32_t *order = NULL;
-    bool have_meta = false;
-    bool ok = false;
-    if (hlen == 0 || h[0] != '{') {
-        rt_st_fail(&lx, "header must start with '{'");
-        goto out;
-    }
-    lx.p++;
-    if (rt_st_peek(&lx, '}')) {
-        lx.p++;
-    } else {
-        for (;;) {
-            char *key = NULL;
-            uint32_t klen = 0;
-            if (!rt_st_string(&lx, &key, &klen)) goto out;
-            if (!rt_st_expect(&lx, ':', "expected ':' after member name")) { free(key); goto out; }
-            if (klen == 12 && strcmp(key, "__metadata__") == 0) {
-                free(key);
-                if (have_meta) { rt_st_fail(&lx, "duplicate __metadata__"); goto out; }
-                have_meta = true;
-                if (!rt_st_metadata(&lx)) goto out;
-            } else {
-                if (n >= RT_ST_MAX_TENSORS) { free(key); rt_st_fail(&lx, "too many tensors"); goto out; }
-                if (n == cap) {
-                    uint32_t ncap = cap ? cap * 2 : 64;
-                    RtStTensor *nt = (RtStTensor *)realloc(ts, (size_t)ncap * sizeof(RtStTensor));
-                    if (!nt) { free(key); rt_st_fail(&lx, "out of memory"); goto out; }
-                    ts = nt;
-                    cap = ncap;
-                }
-                RtStTensor *t = &ts[n];
-                memset(t, 0, sizeof(*t));
-                t->name = key;
-                t->name_len = klen;
-                n++;
-                if (!rt_st_tensor_obj(&lx, t)) goto out;
-            }
-            if (rt_st_peek(&lx, ',')) { lx.p++; continue; }
-            if (!rt_st_expect(&lx, '}', "expected '}' or ',' in header")) goto out;
-            break;
-        }
-    }
-    rt_st_ws(&lx);
-    if (lx.p != lx.end) {
-        rt_st_fail(&lx, "trailing bytes after header object");
-        goto out;
-    }
-    /* Per-tensor sizes. */
-    for (uint32_t i = 0; i < n; ++i) {
-        RtStTensor *t = &ts[i];
-        uint64_t numel = 1;
-        for (uint8_t d = 0; d < t->rank; ++d) {
-            if (__builtin_mul_overflow(numel, t->shape[d], &numel)) {
-                rt_st_fail(&lx, "shape product overflows");
-                goto out;
-            }
-        }
-        uint64_t nbytes = 0;
-        if (__builtin_mul_overflow(numel, (uint64_t)rt_st_dtypes[t->dtype].size, &nbytes)) {
-            rt_st_fail(&lx, "tensor byte size overflows");
-            goto out;
-        }
-        if (t->end < t->begin || t->end > data_len) {
-            snprintf(lx.err, sizeof(lx.err), "tensor %u data_offsets outside the data section", i);
-            goto out;
-        }
-        if (t->end - t->begin != nbytes) {
-            snprintf(lx.err, sizeof(lx.err), "tensor %u data_offsets span %" PRIu64 " bytes, shape needs %" PRIu64,
-                     i, t->end - t->begin, nbytes);
-            goto out;
-        }
-        t->numel = numel;
-    }
-    order = (uint32_t *)malloc((size_t)(n ? n : 1) * sizeof(uint32_t));
-    if (!order) { rt_st_fail(&lx, "out of memory"); goto out; }
-    /* Offsets must tile the data section exactly. */
-    for (uint32_t i = 0; i < n; ++i) order[i] = i;
-    g_rt_st_sort_base = ts;
-    qsort(order, n, sizeof(uint32_t), rt_st_qsort_off);
-    {
-        uint64_t expect = 0;
-        for (uint32_t i = 0; i < n; ++i) {
-            const RtStTensor *t = &ts[order[i]];
-            if (t->begin != expect) {
-                snprintf(lx.err, sizeof(lx.err), "data_offsets leave a gap or overlap at byte %" PRIu64, expect);
-                goto out;
-            }
-            expect = t->end;
-        }
-        if (expect != data_len) {
-            snprintf(lx.err, sizeof(lx.err), "data section has %" PRIu64 " unreferenced trailing bytes", data_len - expect);
-            goto out;
-        }
-    }
-    /* Unique names; keep the name order for lookups. */
-    for (uint32_t i = 0; i < n; ++i) order[i] = i;
-    g_rt_st_sort_base = ts;
-    qsort(order, n, sizeof(uint32_t), rt_st_qsort_name);
-    for (uint32_t i = 1; i < n; ++i) {
-        if (rt_st_cmp_name(&ts[order[i - 1]], &ts[order[i]]) == 0) {
-            rt_st_fail(&lx, "duplicate tensor name");
-            goto out;
-        }
-    }
-    ok = true;
-out:
-    g_rt_st_sort_base = NULL;
-    if (!ok) {
-        snprintf(err, errsz, "invalid safetensors header: %s", lx.err[0] ? lx.err : "parse error");
-        rt_st_free_tensors(ts, n);
-        free(order);
-        return false;
-    }
-    *out_t = ts;
-    *out_n = n;
-    *out_by_name = order;
+/* Skips any valid RFC 8259 JSON value (bounded recursion depth) for the index "metadata" block. */
+static bool rt_st_skip_json_val(RtStLex *lx, int depth) {
+    RtStpLexState ls = {0, 0, 0, 0};
+    if (stp_as_json_skip_val(lx->p, (int64_t)(lx->end - lx->p), (uint8_t *)&ls, (int64_t)sizeof(ls), (int64_t)depth) <
+        0)
+        return rt_st_fail(lx, rt_st_parse_err_str(ls.err_code));
+    lx->p += (size_t)ls.pos;
     return true;
 }
 
 /* ---------------------------------------------------------------------------
- * File table (single file or multi-shard HF model.safetensors.index.json)
+ * Header parser (delegated to stp_as_hdr_* & stp_as_sort_dedup_names)
+ * ------------------------------------------------------------------------- */
+static bool rt_st_parse_header(const uint8_t *h, size_t hlen, uint64_t data_len, RtStTensor **out_t, uint32_t *out_n,
+                               uint32_t **out_by_name, char **out_pool, char *err, size_t errsz) {
+    RtStpPrescanOut pre;
+    memset(&pre, 0, sizeof(pre));
+    if (stp_as_hdr_prescan(h, (int64_t)hlen, (uint8_t *)&pre, (int64_t)sizeof(pre)) < 0) {
+        snprintf(err, errsz, "invalid safetensors header: %s", rt_st_parse_err_str(pre.err_code));
+        return false;
+    }
+    uint32_t n = (uint32_t)pre.n_tensors;
+    size_t n_alloc = n ? (size_t)n : 1u, pool_sz = pre.name_bytes ? (size_t)pre.name_bytes : 1u;
+    RtStpTensorRec *recs = (RtStpTensorRec *)calloc(n_alloc, sizeof(*recs));
+    char *pool = (char *)malloc(pool_sz);
+    uint32_t *order = (uint32_t *)malloc(n_alloc * 2u * sizeof(uint32_t));
+    RtStTensor *ts = (RtStTensor *)calloc(n_alloc, sizeof(*ts));
+    if (!recs || !pool || !order || !ts) {
+        snprintf(err, errsz, "invalid safetensors header: out of memory");
+        free(recs);
+        free(pool);
+        free(order);
+        free(ts);
+        return false;
+    }
+    bool ok = true;
+    int64_t pr = stp_as_hdr_parse(h, (int64_t)hlen, (uint8_t *)recs, (int64_t)(n_alloc * sizeof(*recs)),
+                                  (uint8_t *)pool, (int64_t)pool_sz);
+    if (pr < 0 || (uint64_t)pr != (uint64_t)n) {
+        snprintf(err, errsz, "invalid safetensors header: %s", rt_st_parse_err_str(pr < 0 ? -pr : 0));
+        ok = false;
+    }
+    if (ok) {
+        RtStpParseDiag diag = {0, 0, data_len, (uint64_t)n};
+        if (stp_as_hdr_validate_tile((uint8_t *)recs, (int64_t)(n_alloc * sizeof(*recs)), (uint8_t *)order,
+                                     (int64_t)(n_alloc * 2u * sizeof(uint32_t)), (uint8_t *)&diag,
+                                     (int64_t)sizeof(diag)) < 0) {
+            if (diag.err_code == 44)
+                snprintf(err, errsz,
+                         "invalid safetensors header: tensor %" PRIu64 " data_offsets outside the data section",
+                         diag.err_idx);
+            else if (diag.err_code == 45)
+                snprintf(err, errsz,
+                         "invalid safetensors header: tensor %" PRIu64 " data_offsets span %" PRIu64
+                         " bytes, shape needs %" PRIu64,
+                         diag.err_idx, diag.err_a, diag.err_b);
+            else if (diag.err_code == 46)
+                snprintf(err, errsz, "invalid safetensors header: data_offsets leave a gap or overlap at byte %" PRIu64,
+                         diag.err_a);
+            else if (diag.err_code == 47)
+                snprintf(err, errsz,
+                         "invalid safetensors header: data section has %" PRIu64 " unreferenced trailing bytes",
+                         diag.err_a);
+            else
+                snprintf(err, errsz, "invalid safetensors header: %s", rt_st_parse_err_str(diag.err_code));
+            ok = false;
+        }
+    }
+    if (ok && n > 0 &&
+        stp_as_sort_dedup_names((const uint8_t *)recs, (int64_t)((size_t)n * sizeof(*recs)), (const uint8_t *)pool,
+                                (int64_t)pool_sz, (uint8_t *)order, (int64_t)((size_t)n * 2u * sizeof(uint32_t))) < 0) {
+        snprintf(err, errsz, "invalid safetensors header: duplicate tensor name");
+        ok = false;
+    }
+    if (ok) {
+        for (uint32_t i = 0; i < n; ++i) {
+            ts[i].name = pool + recs[i].name_off;
+            ts[i].name_len = recs[i].name_len;
+            ts[i].shard = recs[i].shard;
+            ts[i].dtype = (uint8_t)recs[i].dtype;
+            ts[i].rank = (uint8_t)recs[i].rank;
+            memcpy(ts[i].shape, recs[i].shape, sizeof(ts[i].shape));
+            ts[i].numel = recs[i].numel;
+            ts[i].begin = recs[i].begin;
+            ts[i].end = recs[i].end;
+        }
+        uint32_t *shrunk = (uint32_t *)realloc(order, n_alloc * sizeof(uint32_t));
+        if (shrunk) order = shrunk;
+        free(recs);
+        *out_t = ts;
+        *out_n = n;
+        *out_by_name = order;
+        *out_pool = pool;
+        return true;
+    }
+    free(recs);
+    free(pool);
+    free(order);
+    free(ts);
+    return false;
+}
+
+/* ---------------------------------------------------------------------------
+ * File table & lookup (single file or multi-shard HF index.json)
  * ------------------------------------------------------------------------- */
 static void rt_st_close_shard(RtStShard *sh) {
     if (!sh) return;
@@ -811,7 +733,8 @@ static void rt_st_close_file(RtStFile *f) {
         for (uint32_t i = 0; i < f->nshards; ++i) rt_st_close_shard(&f->shards[i]);
         free(f->shards);
     }
-    rt_st_free_tensors(f->tensors, f->n);
+    free(f->tensors);
+    free(f->name_pool);
     free(f->by_name);
     uint32_t gen = f->gen;
     memset(f, 0, sizeof(*f));
@@ -821,24 +744,24 @@ static void rt_st_close_file(RtStFile *f) {
 static RtStFile *rt_st_file(RtStState *s, const char *tok) {
     uint64_t fid = 0;
     if (!rt_parse_u64(tok, &fid) || fid == 0) return NULL;
-    uint64_t idx = (fid - 1) % RT_ST_MAX_FILES, gen = (fid - 1) / RT_ST_MAX_FILES;
-    RtStFile *f = &s->files[idx];
-    return (f->in_use && f->gen == gen) ? f : NULL;
+    RtStFile *f = &s->files[(fid - 1u) % RT_ST_MAX_FILES];
+    return (f->in_use && f->gen == (fid - 1u) / RT_ST_MAX_FILES) ? f : NULL;
 }
 
 static int rt_st_bsearch_name(const RtStTensor *ts, const uint32_t *by_name, uint32_t n,
                               const char *name, size_t len) {
-    RtStTensor key;
-    memset(&key, 0, sizeof(key));
-    key.name = (char *)name;
-    key.name_len = (uint32_t)len;
     uint32_t lo = 0, hi = n;
     while (lo < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        int c = rt_st_cmp_name(&ts[by_name[mid]], &key);
+        uint32_t mid = lo + (hi - lo) / 2u;
+        const RtStTensor *a = &ts[by_name[mid]];
+        size_t m = a->name_len < len ? a->name_len : len;
+        int c = memcmp(a->name, name, m);
+        if (c == 0) c = a->name_len < len ? -1 : a->name_len > len ? 1 : 0;
         if (c == 0) return (int)by_name[mid];
-        if (c < 0) lo = mid + 1;
-        else hi = mid;
+        if (c < 0)
+            lo = mid + 1u;
+        else
+            hi = mid;
     }
     return -1;
 }
@@ -846,8 +769,7 @@ static int rt_st_bsearch_name(const RtStTensor *ts, const uint32_t *by_name, uin
 static int rt_st_lookup(const RtStFile *f, const char *tok) {
     if (tok[0] == '#') {
         uint64_t i = 0;
-        if (!rt_parse_u64(tok + 1, &i) || i >= f->n) return -1;
-        return (int)i;
+        return (rt_parse_u64(tok + 1, &i) && i < f->n) ? (int)i : -1;
     }
     char name[RT_ST_MAX_NAME + 1];
     size_t len = 0;
@@ -859,7 +781,7 @@ static int rt_st_lookup(const RtStFile *f, const char *tok) {
  * resolved with the rt_path_guard.h confinement (persist-asan): every open failure uses a fixed message, so the reply
  * is not an existence oracle; O_NONBLOCK keeps a FIFO from wedging the single-threaded daemon and S_ISREG rejects it. */
 static bool rt_st_open_shard_file(RtState *st, const char *path, const char *verb, RtStShard *out_sh,
-                                  RtStTensor **out_ts, uint32_t *out_n, uint32_t **out_by,
+                                  RtStTensor **out_ts, uint32_t *out_n, uint32_t **out_by, char **out_pool,
                                   char *errcode, char *errbuf, size_t errsz) {
     memset(out_sh, 0, sizeof(*out_sh));
     out_sh->fd = -1;
@@ -889,30 +811,32 @@ static bool rt_st_open_shard_file(RtState *st, const char *path, const char *ver
         return false;
     }
     uint8_t lenb[8];
-    uint64_t hlen = 0;
     bool ok = rt_st_guarded_copy(lenb, map, 8);
-    for (int i = 7; ok && i >= 0; --i) hlen = (hlen << 8) | lenb[i];
+    int64_t hlen_r = ok ? stp_as_parse_hlen(lenb, 8, (int64_t)fsize) : -1;
     char perr[256] = {0};
     uint8_t *hcopy = NULL;
     RtStTensor *ts = NULL;
-    uint32_t n = 0;
-    uint32_t *by_name = NULL;
+    uint32_t n = 0, *by_name = NULL;
+    char *pool = NULL;
     if (!ok) {
         snprintf(perr, sizeof(perr), "file truncated while reading the header length");
-    } else if (hlen < 2 || hlen > RT_ST_MAX_HEADER || hlen > (uint64_t)fsize - 8u) {
-        snprintf(perr, sizeof(perr), "header length %" PRIu64 " invalid for a %zu-byte file", hlen, fsize);
+    } else if (hlen_r < 0) {
+        uint64_t raw_hl = 0;
+        for (int i = 7; i >= 0; --i)
+            raw_hl = (raw_hl << 8) | lenb[i];
+        snprintf(perr, sizeof(perr), "header length %" PRIu64 " invalid for a %zu-byte file", raw_hl, fsize);
         ok = false;
     } else {
-        hcopy = (uint8_t *)malloc((size_t)hlen);
+        hcopy = (uint8_t *)malloc((size_t)hlen_r);
         if (!hcopy) {
             snprintf(perr, sizeof(perr), "out of memory");
             ok = false;
-        } else if (!rt_st_guarded_copy(hcopy, map + 8, (size_t)hlen)) {
+        } else if (!rt_st_guarded_copy(hcopy, map + 8, (size_t)hlen_r)) {
             snprintf(perr, sizeof(perr), "file truncated while reading the header");
             ok = false;
         } else {
-            ok = rt_st_parse_header(hcopy, (size_t)hlen, (uint64_t)fsize - 8u - hlen, &ts, &n, &by_name,
-                                    perr, sizeof(perr));
+            ok = rt_st_parse_header(hcopy, (size_t)hlen_r, (uint64_t)fsize - 8u - (uint64_t)hlen_r, &ts, &n, &by_name,
+                                    &pool, perr, sizeof(perr));
         }
     }
     free(hcopy);
@@ -926,12 +850,13 @@ static bool rt_st_open_shard_file(RtState *st, const char *path, const char *ver
     out_sh->fd = fd;
     out_sh->map = map;
     out_sh->map_len = fsize;
-    out_sh->header_len = hlen;
-    out_sh->data_off = 8u + hlen;
-    out_sh->data_len = (uint64_t)fsize - 8u - hlen;
+    out_sh->header_len = (uint64_t)hlen_r;
+    out_sh->data_off = 8u + (uint64_t)hlen_r;
+    out_sh->data_len = (uint64_t)fsize - 8u - (uint64_t)hlen_r;
     *out_ts = ts;
     *out_n = n;
     *out_by = by_name;
+    *out_pool = pool;
     return true;
 }
 
@@ -943,9 +868,10 @@ static bool rt_st_open_single_into(RtState *st, const char *path, RtStFile *f, c
         return false;
     }
     RtStTensor *ts = NULL;
-    uint32_t n = 0;
-    uint32_t *by_name = NULL;
-    if (!rt_st_open_shard_file(st, path, "SAFETENSORS_OPEN", &shards[0], &ts, &n, &by_name, errcode, errbuf, errsz)) {
+    uint32_t n = 0, *by_name = NULL;
+    char *pool = NULL;
+    if (!rt_st_open_shard_file(st, path, "SAFETENSORS_OPEN", &shards[0], &ts, &n, &by_name, &pool, errcode, errbuf,
+                               errsz)) {
         free(shards);
         return false;
     }
@@ -960,105 +886,13 @@ static bool rt_st_open_single_into(RtState *st, const char *path, RtStFile *f, c
     f->tensors = ts;
     f->n = n;
     f->by_name = by_name;
-    return true;
-}
-
-static bool rt_st_open(RtState *st, RtStState *s, const char *path_tok, char *payload, size_t psz,
-                       char *errcode, char *errbuf, size_t errsz) {
-    char path[PATH_MAX];
-    if (!rt_st_pct_decode(path_tok, path, sizeof(path), NULL) || !path[0]) {
-        RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN: bad path token");
-        return false;
-    }
-    int slot = -1;
-    for (int i = 0; i < RT_ST_MAX_FILES; ++i) {
-        if (!s->files[i].in_use) { slot = i; break; }
-    }
-    if (slot < 0) {
-        RT_ST_ERR("ERR_OOM", "SAFETENSORS_OPEN: too many open files (max %d)", RT_ST_MAX_FILES);
-        return false;
-    }
-    RtStFile *f = &s->files[slot];
-    if (!rt_st_open_single_into(st, path, f, errcode, errbuf, errsz)) return false;
-    f->gen++;
-    uint64_t fid = (uint64_t)f->gen * RT_ST_MAX_FILES + (uint64_t)slot + 1u;
-    snprintf(payload, psz, "%" PRIu64 " %u %" PRIu64 " %" PRIu64, fid, f->n, f->data_len, f->header_len);
-    return true;
-}
-
-/* Skips any valid RFC 8259 JSON value (bounded recursion depth) for the index "metadata" block. */
-static bool rt_st_skip_json_val(RtStLex *lx, int depth) {
-    if (depth > 16) return rt_st_fail(lx, "metadata nesting too deep");
-    rt_st_ws(lx);
-    if (lx->p >= lx->end) return rt_st_fail(lx, "unexpected end of JSON value");
-    uint8_t c = *lx->p;
-    if (c == '"') return rt_st_string(lx, NULL, NULL);
-    if (c == '{') {
-        lx->p++;
-        if (rt_st_peek(lx, '}')) { lx->p++; return true; }
-        for (;;) {
-            if (!rt_st_string(lx, NULL, NULL)) return false;
-            if (!rt_st_expect(lx, ':', "expected ':' in metadata object")) return false;
-            if (!rt_st_skip_json_val(lx, depth + 1)) return false;
-            if (rt_st_peek(lx, ',')) { lx->p++; continue; }
-            return rt_st_expect(lx, '}', "expected '}' in metadata object");
-        }
-    }
-    if (c == '[') {
-        lx->p++;
-        if (rt_st_peek(lx, ']')) { lx->p++; return true; }
-        for (;;) {
-            if (!rt_st_skip_json_val(lx, depth + 1)) return false;
-            if (rt_st_peek(lx, ',')) { lx->p++; continue; }
-            return rt_st_expect(lx, ']', "expected ']' in metadata array");
-        }
-    }
-    if (c == 't' && lx->end - lx->p >= 4 && memcmp(lx->p, "true", 4) == 0) { lx->p += 4; return true; }
-    if (c == 'f' && lx->end - lx->p >= 5 && memcmp(lx->p, "false", 5) == 0) { lx->p += 5; return true; }
-    if (c == 'n' && lx->end - lx->p >= 4 && memcmp(lx->p, "null", 4) == 0) { lx->p += 4; return true; }
-    if (c == '-' || (c >= '0' && c <= '9')) {
-        if (*lx->p == '-') lx->p++;
-        if (lx->p >= lx->end || *lx->p < '0' || *lx->p > '9') return rt_st_fail(lx, "bad JSON number");
-        if (*lx->p == '0') { lx->p++; }
-        else { while (lx->p < lx->end && *lx->p >= '0' && *lx->p <= '9') lx->p++; }
-        if (lx->p < lx->end && *lx->p == '.') {
-            lx->p++;
-            if (lx->p >= lx->end || *lx->p < '0' || *lx->p > '9') return rt_st_fail(lx, "bad JSON fraction");
-            while (lx->p < lx->end && *lx->p >= '0' && *lx->p <= '9') lx->p++;
-        }
-        if (lx->p < lx->end && (*lx->p == 'e' || *lx->p == 'E')) {
-            lx->p++;
-            if (lx->p < lx->end && (*lx->p == '+' || *lx->p == '-')) lx->p++;
-            if (lx->p >= lx->end || *lx->p < '0' || *lx->p > '9') return rt_st_fail(lx, "bad JSON exponent");
-            while (lx->p < lx->end && *lx->p >= '0' && *lx->p <= '9') lx->p++;
-        }
-        return true;
-    }
-    return rt_st_fail(lx, "invalid JSON value");
-}
-
-typedef struct {
-    char *name;
-    uint32_t name_len;
-    uint32_t shard;
-} RtStIndexEntry;
-
-/* Rejects unsafe shard basenames (no slashes, backslashes, empty, "." or ".."). */
-static bool rt_st_safe_shard_name(const char *s, uint32_t len) {
-    if (len == 0 || len > 512u) return false;
-    if ((len == 1 && s[0] == '.') || (len == 2 && s[0] == '.' && s[1] == '.')) return false;
-    for (uint32_t i = 0; i < len; ++i) {
-        if (s[i] == '/' || s[i] == '\\' || s[i] == '\0') return false;
-    }
+    f->name_pool = pool;
     return true;
 }
 
 /* Opens a HuggingFace model.safetensors.index.json and all referenced shards into a standalone RtStFile. */
 static bool rt_st_open_index_into(RtState *st, const char *path, RtStFile *f, char *errcode, char *errbuf,
                                   size_t errsz) {
-    /* Confined resolution (rt_path_guard.h, persist-asan): the index file and every shard it names (resolved next to
-     * it, rt_st_open_shard_file) stay under the allowed roots, symlinks are refused, and open failures use a fixed
-     * message (no existence oracle). */
     RtPathRef ref;
     const char *pcode = NULL, *pmsg = NULL;
     if (!rt_pg_resolve(st, path, false, &ref, &pcode, &pmsg)) {
@@ -1077,14 +911,13 @@ static bool rt_st_open_index_into(RtState *st, const char *path, RtStFile *f, ch
         RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: not a valid index JSON file");
         return false;
     }
-    size_t fsize = (size_t)sb.st_size;
+    size_t fsize = (size_t)sb.st_size, got = 0;
     uint8_t *jbuf = (uint8_t *)malloc(fsize);
     if (!jbuf) {
         close(fd);
         RT_ST_ERR("ERR_OOM", "SAFETENSORS_OPEN_INDEX: out of memory");
         return false;
     }
-    size_t got = 0;
     while (got < fsize) {
         ssize_t r = read(fd, jbuf + got, fsize - got);
         if (r < 0 && errno == EINTR) continue;
@@ -1098,213 +931,131 @@ static bool rt_st_open_index_into(RtState *st, const char *path, RtStFile *f, ch
         return false;
     }
 
-    /* Base directory prefix of path (including trailing '/'). */
+    RtStpPrescanOut pre;
+    memset(&pre, 0, sizeof(pre));
+    if (stp_as_idx_prescan(jbuf, (int64_t)fsize, (uint8_t *)&pre, (int64_t)sizeof(pre)) < 0) {
+        free(jbuf);
+        RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: %.200s", rt_st_parse_err_str(pre.err_code));
+        return false;
+    }
+    uint32_t nentries = (uint32_t)pre.n_tensors;
+    size_t pools_sz = RT_ST_IDX_POOL_HDR + (size_t)pre.name_bytes;
+    RtStpIdxEnt *ents = (RtStpIdxEnt *)malloc((size_t)nentries * sizeof(*ents));
+    uint8_t *pools = (uint8_t *)malloc(pools_sz);
+    if (!ents || !pools) {
+        free(jbuf);
+        free(ents);
+        free(pools);
+        RT_ST_ERR("ERR_OOM", "SAFETENSORS_OPEN_INDEX: out of memory");
+        return false;
+    }
+    int64_t ns_r = stp_as_idx_parse(jbuf, (int64_t)fsize, (uint8_t *)ents, (int64_t)((size_t)nentries * sizeof(*ents)),
+                                    pools, (int64_t)pools_sz);
+    free(jbuf);
+    if (ns_r <= 0) {
+        free(ents);
+        free(pools);
+        RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: %.200s", rt_st_parse_err_str(ns_r < 0 ? -ns_r : 0));
+        return false;
+    }
+    uint32_t nshards = (uint32_t)ns_r;
+    const RtStpShardRec *srecs = (const RtStpShardRec *)(pools + 2048);
     const char *slash = strrchr(path, '/');
     size_t dir_len = slash ? (size_t)(slash - path + 1) : 0;
 
-    RtStLex lx;
-    memset(&lx, 0, sizeof(lx));
-    lx.p = jbuf;
-    lx.end = jbuf + fsize;
-
-    char *shard_names[RT_ST_MAX_SHARDS];
-    uint32_t nshards = 0;
-    RtStIndexEntry *entries = NULL;
-    uint32_t nentries = 0, cap_entries = 0;
-    bool have_wmap = false, have_meta = false, parse_ok = false;
-
-    if (!rt_st_expect(&lx, '{', "index JSON must start with '{'")) goto parse_done;
-    if (rt_st_peek(&lx, '}')) {
-        lx.p++;
-    } else {
-        for (;;) {
-            char *key = NULL;
-            uint32_t klen = 0;
-            if (!rt_st_string(&lx, &key, &klen)) goto parse_done;
-            if (!rt_st_expect(&lx, ':', "expected ':' in index JSON")) { free(key); goto parse_done; }
-            if (klen == 8 && strcmp(key, "metadata") == 0) {
-                free(key);
-                if (have_meta) { rt_st_fail(&lx, "duplicate metadata key"); goto parse_done; }
-                have_meta = true;
-                if (!rt_st_skip_json_val(&lx, 0)) goto parse_done;
-            } else if (klen == 10 && strcmp(key, "weight_map") == 0) {
-                free(key);
-                if (have_wmap) { rt_st_fail(&lx, "duplicate weight_map key"); goto parse_done; }
-                have_wmap = true;
-                if (!rt_st_expect(&lx, '{', "weight_map must be an object")) goto parse_done;
-                if (rt_st_peek(&lx, '}')) {
-                    lx.p++;
-                } else {
-                    for (;;) {
-                        char *tname = NULL, *sname = NULL;
-                        uint32_t tlen = 0, slen = 0;
-                        if (!rt_st_string(&lx, &tname, &tlen)) goto parse_done;
-                        if (!rt_st_expect(&lx, ':', "expected ':' in weight_map")) { free(tname); goto parse_done; }
-                        if (!rt_st_string(&lx, &sname, &slen)) { free(tname); goto parse_done; }
-                        if (!rt_st_safe_shard_name(sname, slen)) {
-                            free(tname); free(sname);
-                            rt_st_fail(&lx, "unsafe or invalid shard filename in weight_map");
-                            goto parse_done;
-                        }
-                        uint32_t si = nshards;
-                        for (uint32_t i = 0; i < nshards; ++i) {
-                            if (strcmp(shard_names[i], sname) == 0) { si = i; break; }
-                        }
-                        if (si == nshards) {
-                            if (nshards >= RT_ST_MAX_SHARDS) {
-                                free(tname); free(sname);
-                                rt_st_fail(&lx, "too many shards in weight_map");
-                                goto parse_done;
-                            }
-                            shard_names[nshards++] = sname;
-                        } else {
-                            free(sname);
-                        }
-                        if (nentries >= RT_ST_MAX_TENSORS) {
-                            free(tname);
-                            rt_st_fail(&lx, "too many tensors in weight_map");
-                            goto parse_done;
-                        }
-                        if (nentries == cap_entries) {
-                            uint32_t nc = cap_entries ? cap_entries * 2 : 256;
-                            RtStIndexEntry *ne = (RtStIndexEntry *)realloc(entries, (size_t)nc * sizeof(*ne));
-                            if (!ne) { free(tname); rt_st_fail(&lx, "out of memory"); goto parse_done; }
-                            entries = ne;
-                            cap_entries = nc;
-                        }
-                        entries[nentries].name = tname;
-                        entries[nentries].name_len = tlen;
-                        entries[nentries].shard = si;
-                        nentries++;
-                        if (rt_st_peek(&lx, ',')) { lx.p++; continue; }
-                        if (!rt_st_expect(&lx, '}', "expected '}' or ',' in weight_map")) goto parse_done;
-                        break;
-                    }
-                }
-            } else {
-                free(key);
-                rt_st_fail(&lx, "unknown top-level key in index JSON");
-                goto parse_done;
-            }
-            if (rt_st_peek(&lx, ',')) { lx.p++; continue; }
-            if (!rt_st_expect(&lx, '}', "expected '}' or ',' in index JSON")) goto parse_done;
-            break;
-        }
-    }
-    rt_st_ws(&lx);
-    if (lx.p != lx.end) {
-        rt_st_fail(&lx, "trailing bytes after index JSON object");
-        goto parse_done;
-    }
-    if (!have_wmap || nentries == 0 || nshards == 0) {
-        rt_st_fail(&lx, "index JSON must contain a non-empty weight_map");
-        goto parse_done;
-    }
-    parse_ok = true;
-
-parse_done:
-    free(jbuf);
-    if (!parse_ok) {
-        for (uint32_t i = 0; i < nshards; ++i) free(shard_names[i]);
-        for (uint32_t i = 0; i < nentries; ++i) free(entries[i].name);
-        free(entries);
-        RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: %.200s", lx.err[0] ? lx.err : "parse error");
-        return false;
-    }
-
-    /* Open and validate every referenced shard file. */
-    RtStShard *shards = (RtStShard *)calloc(nshards, sizeof(RtStShard));
-    RtStTensor **sh_ts = (RtStTensor **)calloc(nshards, sizeof(RtStTensor *));
-    uint32_t *sh_n = (uint32_t *)calloc(nshards, sizeof(uint32_t));
-    uint32_t **sh_by = (uint32_t **)calloc(nshards, sizeof(uint32_t *));
+    RtStShard *shards = (RtStShard *)calloc(nshards, sizeof(*shards));
+    RtStTensor **sh_ts = (RtStTensor **)calloc(nshards, sizeof(*sh_ts));
+    uint32_t *sh_n = (uint32_t *)calloc(nshards, sizeof(*sh_n));
+    uint32_t **sh_by = (uint32_t **)calloc(nshards, sizeof(*sh_by));
+    char **sh_pool = (char **)calloc(nshards, sizeof(*sh_pool));
     RtStTensor *ts = NULL;
-    uint32_t ts_n = 0;
-    uint32_t *by_name = NULL;
-    uint32_t opened = 0;
+    uint32_t *by_name = NULL, opened = 0;
+    char *name_pool = NULL;
     uint64_t total_data = 0, total_hdr = 0;
-    bool ok = (shards && sh_ts && sh_n && sh_by);
+    bool ok = (shards && sh_ts && sh_n && sh_by && sh_pool);
     if (!ok) RT_ST_ERR("ERR_OOM", "SAFETENSORS_OPEN_INDEX: out of memory");
 
     for (uint32_t i = 0; ok && i < nshards; ++i) {
         shards[i].fd = -1;
+        const char *sn = (const char *)(pools + srecs[i].name_off);
         char spath[PATH_MAX];
-        if (dir_len + strlen(shard_names[i]) + 1 > sizeof(spath)) {
+        if (dir_len + srecs[i].name_len + 1u > sizeof(spath)) {
             RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: shard path too long");
             ok = false;
             break;
         }
         memcpy(spath, path, dir_len);
-        strcpy(spath + dir_len, shard_names[i]);
+        memcpy(spath + dir_len, sn, srecs[i].name_len + 1u);
         if (!rt_st_open_shard_file(st, spath, "SAFETENSORS_OPEN_INDEX", &shards[i], &sh_ts[i], &sh_n[i], &sh_by[i],
-                                   errcode, errbuf, errsz)) {
+                                   &sh_pool[i], errcode, errbuf, errsz)) {
             ok = false;
             break;
         }
-        opened = i + 1;
+        opened = i + 1u;
         total_data += shards[i].data_len;
         total_hdr += shards[i].header_len;
     }
-
     if (ok) {
-        ts = (RtStTensor *)calloc(nentries, sizeof(RtStTensor));
-        by_name = (uint32_t *)malloc((size_t)nentries * sizeof(uint32_t));
-        if (!ts || !by_name) {
+        ts = (RtStTensor *)calloc(nentries, sizeof(*ts));
+        by_name = (uint32_t *)malloc((size_t)nentries * 2u * sizeof(uint32_t));
+        name_pool = (char *)malloc((size_t)pre.name_bytes);
+        if (!ts || !by_name || !name_pool) {
             RT_ST_ERR("ERR_OOM", "SAFETENSORS_OPEN_INDEX: out of memory");
             ok = false;
+        } else {
+            memcpy(name_pool, pools + RT_ST_IDX_POOL_HDR, (size_t)pre.name_bytes);
         }
     }
-
-    /* Resolve every weight_map tensor inside its assigned shard. */
     for (uint32_t i = 0; ok && i < nentries; ++i) {
-        uint32_t si = entries[i].shard;
-        int ti = rt_st_bsearch_name(sh_ts[si], sh_by[si], sh_n[si], entries[i].name, entries[i].name_len);
+        uint32_t si = ents[i].shard;
+        uint64_t noff = ents[i].name_off - RT_ST_IDX_POOL_HDR;
+        const char *tn = name_pool + noff;
+        int ti = rt_st_bsearch_name(sh_ts[si], sh_by[si], sh_n[si], tn, ents[i].name_len);
         if (ti < 0) {
-            RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: tensor %.120s not found in shard %.80s",
-                      entries[i].name, shard_names[si]);
+            RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: tensor %.120s not found in shard %.80s", tn,
+                      (const char *)(pools + srecs[si].name_off));
             ok = false;
             break;
         }
-        ts[ts_n] = sh_ts[si][ti];
-        ts[ts_n].name = entries[i].name;
-        entries[i].name = NULL;
-        ts[ts_n].shard = si;
-        by_name[ts_n] = ts_n;
-        ts_n++;
+        ts[i] = sh_ts[si][ti];
+        ts[i].name = name_pool + noff;
+        ts[i].shard = si;
     }
-
     if (ok) {
-        g_rt_st_sort_base = ts;
-        qsort(by_name, ts_n, sizeof(uint32_t), rt_st_qsort_name);
-        g_rt_st_sort_base = NULL;
-        for (uint32_t i = 1; i < ts_n; ++i) {
-            if (rt_st_cmp_name(&ts[by_name[i - 1]], &ts[by_name[i]]) == 0) {
-                RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: duplicate tensor %.160s in weight_map",
-                          ts[by_name[i]].name);
-                ok = false;
-                break;
-            }
+        int64_t dr = stp_as_sort_dedup_idx((const uint8_t *)ents, (int64_t)((size_t)nentries * sizeof(*ents)),
+                                           (const uint8_t *)name_pool, (int64_t)pre.name_bytes, (uint8_t *)by_name,
+                                           (int64_t)((size_t)nentries * 2u * sizeof(uint32_t)));
+        if (dr < 0) {
+            uint32_t dup_i = (uint32_t)(-dr - 1);
+            RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: duplicate tensor %.160s in weight_map",
+                      dup_i < nentries ? ts[dup_i].name : "");
+            ok = false;
         }
     }
-
     for (uint32_t i = 0; i < nshards; ++i) {
-        free(shard_names[i]);
-        if (sh_ts) rt_st_free_tensors(sh_ts[i], sh_n ? sh_n[i] : 0);
+        if (sh_ts) free(sh_ts[i]);
+        if (sh_pool) free(sh_pool[i]);
         if (sh_by) free(sh_by[i]);
     }
-    free(sh_ts); free(sh_n); free(sh_by);
-    for (uint32_t i = 0; i < nentries; ++i) free(entries[i].name);
-    free(entries);
-
+    free(sh_ts);
+    free(sh_n);
+    free(sh_by);
+    free(sh_pool);
+    free(ents);
+    free(pools);
     if (!ok) {
         if (shards) {
-            for (uint32_t i = 0; i < opened; ++i) rt_st_close_shard(&shards[i]);
+            for (uint32_t i = 0; i < opened; ++i)
+                rt_st_close_shard(&shards[i]);
             free(shards);
         }
-        rt_st_free_tensors(ts, ts_n);
+        free(ts);
+        free(name_pool);
         free(by_name);
         return false;
     }
-
+    uint32_t *shrunk = (uint32_t *)realloc(by_name, (size_t)nentries * sizeof(uint32_t));
+    if (shrunk) by_name = shrunk;
     uint32_t gen = f->gen;
     memset(f, 0, sizeof(*f));
     f->in_use = true;
@@ -1314,29 +1065,34 @@ parse_done:
     f->header_len = total_hdr;
     f->data_len = total_data;
     f->tensors = ts;
-    f->n = ts_n;
+    f->n = nentries;
     f->by_name = by_name;
+    f->name_pool = name_pool;
     return true;
 }
 
-/* SAFETENSORS_OPEN_INDEX path: opens a HuggingFace model.safetensors.index.json and all referenced shards. */
-static bool rt_st_open_index(RtState *st, RtStState *s, const char *path_tok, char *payload, size_t psz,
-                             char *errcode, char *errbuf, size_t errsz) {
+static bool rt_st_open_common(RtState *st, RtStState *s, const char *path_tok, bool is_idx, char *payload, size_t psz,
+                              char *errcode, char *errbuf, size_t errsz) {
+    const char *verb = is_idx ? "SAFETENSORS_OPEN_INDEX" : "SAFETENSORS_OPEN";
     char path[PATH_MAX];
     if (!rt_st_pct_decode(path_tok, path, sizeof(path), NULL) || !path[0]) {
-        RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_OPEN_INDEX: bad path token");
+        RT_ST_ERR("ERR_INVALID_ARG", "%s: bad path token", verb);
         return false;
     }
     int slot = -1;
-    for (int i = 0; i < RT_ST_MAX_FILES; ++i) {
-        if (!s->files[i].in_use) { slot = i; break; }
-    }
+    for (int i = 0; i < RT_ST_MAX_FILES; ++i)
+        if (!s->files[i].in_use) {
+            slot = i;
+            break;
+        }
     if (slot < 0) {
-        RT_ST_ERR("ERR_OOM", "SAFETENSORS_OPEN_INDEX: too many open files (max %d)", RT_ST_MAX_FILES);
+        RT_ST_ERR("ERR_OOM", "%s: too many open files (max %d)", verb, RT_ST_MAX_FILES);
         return false;
     }
     RtStFile *f = &s->files[slot];
-    if (!rt_st_open_index_into(st, path, f, errcode, errbuf, errsz)) return false;
+    if (!(is_idx ? rt_st_open_index_into(st, path, f, errcode, errbuf, errsz)
+                 : rt_st_open_single_into(st, path, f, errcode, errbuf, errsz)))
+        return false;
     f->gen++;
     uint64_t fid = (uint64_t)f->gen * RT_ST_MAX_FILES + (uint64_t)slot + 1u;
     snprintf(payload, psz, "%" PRIu64 " %u %" PRIu64 " %" PRIu64, fid, f->n, f->data_len, f->header_len);
@@ -1354,10 +1110,10 @@ static bool rt_st_check_size(const RtStShard *sh, char *errcode, char *errbuf, s
 }
 
 /* ---------------------------------------------------------------------------
- * CUDA helpers: module, pinned staging, chunked upload
+ * CUDA helpers: module, pinned staging, parallel pread & chunked upload
  * ------------------------------------------------------------------------- */
 static bool rt_st_cuda_ok(const RtState *st) {
-    return rt_w4t_supported(st); /* real CUDA device, sm_80+ (RT_ST_PTX targets sm_80) */
+    return rt_w4t_supported(st);
 }
 
 static bool rt_st_ensure_module(RtState *st, RtStState *s, char *errcode, char *errbuf, size_t errsz) {
@@ -1393,7 +1149,7 @@ static void rt_st_pinned_init(RtState *st, RtStState *s) {
     if (!s->cuMemAllocHost_v2 || !s->cuMemFreeHost || !st->cu.cuMemcpyHtoDAsync_v2) return;
     for (int i = 0; i < 2; ++i) {
         if (s->cuMemAllocHost_v2(&s->pinned[i], RT_ST_CHUNK) != CUDA_SUCCESS) s->pinned[i] = NULL;
-        if (st->cu.cuEventCreate(&s->ev[i], 0x2 /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) s->ev[i] = NULL;
+        if (st->cu.cuEventCreate(&s->ev[i], 0x2) != CUDA_SUCCESS) s->ev[i] = NULL;
     }
     if (!s->pinned[0] || !s->pinned[1] || !s->ev[0] || !s->ev[1]) {
         for (int i = 0; i < 2; ++i) {
@@ -1415,7 +1171,6 @@ static bool rt_st_wait_buf(RtState *st, RtStState *s, int b) {
     return true;
 }
 
-/* Streams nbytes at shard offset off into device memory dst (or host memory hdst on CPU sessions). */
 typedef struct {
     int fd;
     uint8_t *dst;
@@ -1425,7 +1180,6 @@ typedef struct {
 } RtStParPreadArgs;
 
 #ifdef ALIEN_ML_RT_TEST_HOOKS
-/* Test-only deterministic mid-transfer short-read fault injector (zero cost in production builds). */
 __attribute__((visibility("default"))) size_t g_rt_st_test_fail_after_bytes = 0;
 #endif
 
@@ -1450,11 +1204,10 @@ static bool rt_st_pread_exact(int fd, uint8_t *dst, uint64_t off, size_t len) {
 #ifdef ALIEN_ML_RT_TEST_HOOKS
             if (inject_lim > 0u && done >= inject_lim) return false;
 #endif
-        } else if (r < 0 && errno == EINTR) {
+        } else if (r < 0 && errno == EINTR)
             continue;
-        } else {
-            return false; /* 0 = EOF (same-page or mid-read truncation!), or read error */
-        }
+        else
+            return false;
     }
     return true;
 }
@@ -1463,9 +1216,8 @@ static void rt_st_par_pread_worker(void *arg, int tid, int nt) {
     RtStParPreadArgs *a = (RtStParPreadArgs *)arg;
     size_t off0 = ((a->nbytes * (size_t)tid) / (size_t)nt) & ~(size_t)4095u;
     size_t off1 = (tid + 1 == nt) ? a->nbytes : (((a->nbytes * (size_t)(tid + 1)) / (size_t)nt) & ~(size_t)4095u);
-    if (off1 > off0) {
-        if (!rt_st_pread_exact(a->fd, a->dst + off0, a->file_off + (uint64_t)off0, off1 - off0)) a->bad[tid] = 1;
-    }
+    if (off1 > off0 && !rt_st_pread_exact(a->fd, a->dst + off0, a->file_off + (uint64_t)off0, off1 - off0))
+        a->bad[tid] = 1;
 }
 
 static bool rt_st_upload(RtState *st, RtStState *s, const RtStShard *sh, uint64_t off, uint64_t nbytes,
@@ -1478,11 +1230,6 @@ static bool rt_st_upload(RtState *st, RtStState *s, const RtStShard *sh, uint64_
     const uint8_t *src = sh->map + off;
     double t0 = rt_st_now();
     if (hdst) {
-        /* Owned host snapshot via pread(2) (parallelized on st->pool for >= 1 MiB, capped at 8 streams,
-         * with THP hint for >= 2 MiB fresh buffers): catches any truncation including same-4KiB-page
-         * truncation with zero SIGBUS/signal races. Atomic staging applies to CPU SAFETENSORS_LOAD_INTO
-         * (copying into an existing destination slot only after all streams succeed), while fresh
-         * SAFETENSORS_LOAD slots use direct pread into the newly allocated buffer without an extra staging copy. */
 #ifdef MADV_HUGEPAGE
         if (nbytes >= (2u << 20)) {
             uintptr_t a0 = (uintptr_t)hdst & ~(uintptr_t)4095u;
@@ -1492,23 +1239,15 @@ static bool rt_st_upload(RtState *st, RtStState *s, const RtStShard *sh, uint64_
         bool ok = true;
         if (nbytes >= (1u << 20)) {
             rt_pool_init(&st->pool);
-            int nt = st->pool.nthreads;
-            if (nt > 8) nt = 8;
+            int nt = st->pool.nthreads > 8 ? 8 : st->pool.nthreads;
             if (nt > 1) {
-                RtStParPreadArgs pa;
-                memset(&pa, 0, sizeof(pa));
-                pa.fd = sh->fd;
-                pa.dst = (uint8_t *)hdst;
-                pa.file_off = off;
-                pa.nbytes = (size_t)nbytes;
+                RtStParPreadArgs pa = {sh->fd, (uint8_t *)hdst, off, (size_t)nbytes, {0}};
                 rt_pool_run(&st->pool, nt, rt_st_par_pread_worker, &pa);
                 for (int i = 0; i < nt; ++i) if (pa.bad[i]) ok = false;
-            } else {
+            } else
                 ok = rt_st_pread_exact(sh->fd, (uint8_t *)hdst, off, (size_t)nbytes);
-            }
-        } else {
+        } else
             ok = rt_st_pread_exact(sh->fd, (uint8_t *)hdst, off, (size_t)nbytes);
-        }
         if (!ok) {
             RT_ST_ERR("ERR_IO", "safetensors file was truncated or unreadable during load");
             return false;
@@ -1571,32 +1310,29 @@ static bool rt_st_upload(RtState *st, RtStState *s, const RtStShard *sh, uint64_
     return true;
 }
 
-/* Streams rows of a 2-D shard slice [rows, copy_bytes] with row stride src_row_bytes starting at
- * (off + col_byte_off) into device memory dst with row stride dst_row_bytes (>= copy_bytes, zero-padded). */
 RT_ST_UNUSED static bool rt_st_upload_strided_rows(RtState *st, RtStState *s, const RtStShard *sh, uint64_t off,
                                       uint64_t rows, uint64_t src_row_bytes, uint64_t col_byte_off,
                                       uint64_t copy_bytes, uint64_t dst_row_bytes, CUdeviceptr dst,
                                       char *errcode, char *errbuf, size_t errsz) {
     if (!rt_st_check_size(sh, errcode, errbuf, errsz)) return false;
     if (rows == 0) return true;
-    if (copy_bytes > dst_row_bytes || col_byte_off > src_row_bytes || copy_bytes > src_row_bytes - col_byte_off) {
-        RT_ST_ERR("ERR_INVALID_ARG", "invalid strided slice geometry");
-        return false;
-    }
-    uint64_t span = 0;
-    if (__builtin_mul_overflow(rows - 1u, src_row_bytes, &span) || __builtin_add_overflow(span, col_byte_off, &span) ||
-        __builtin_add_overflow(span, copy_bytes, &span) || off > sh->map_len || span > sh->map_len - off) {
+    if (off > sh->map_len) {
         RT_ST_ERR("ERR_INVALID_ARG", "strided tensor slice outside the mapping");
         return false;
     }
+    RtStStridedReq sreq = {rows, src_row_bytes, col_byte_off, copy_bytes, dst_row_bytes, (uint64_t)sh->map_len - off};
+    int64_t max_rows_r = st_as_plan_strided_rows((const uint8_t *)&sreq, (int64_t)sizeof(sreq));
+    if (max_rows_r <= 0) {
+        RT_ST_ERR("ERR_INVALID_ARG", "%s",
+                  max_rows_r == -2   ? "strided tensor slice outside the mapping"
+                  : max_rows_r == -3 ? "strided row exceeds staging chunk"
+                                     : "invalid strided slice geometry");
+        return false;
+    }
+    uint64_t max_rows = (uint64_t)max_rows_r;
     const uint8_t *src = sh->map + off;
     double t0 = rt_st_now();
     rt_st_pinned_init(st, s);
-    uint64_t max_rows = dst_row_bytes > 0 ? RT_ST_CHUNK / dst_row_bytes : 0;
-    if (max_rows == 0) {
-        RT_ST_ERR("ERR_INVALID_ARG", "strided row exceeds staging chunk");
-        return false;
-    }
     uint8_t *heap_tmp = s->pinned[0] ? NULL : (uint8_t *)malloc(RT_ST_CHUNK);
     if (!s->pinned[0] && !heap_tmp) {
         RT_ST_ERR("ERR_OOM", "staging buffer allocation failed");
@@ -1606,9 +1342,8 @@ RT_ST_UNUSED static bool rt_st_upload_strided_rows(RtState *st, RtStState *s, co
     uint64_t r = 0;
     bool ok = true;
     while (ok && r < rows) {
-        uint64_t take = rows - r;
-        if (take > max_rows) take = max_rows;
-        uint8_t *buf = s->pinned[0] ? s->pinned[b] : heap_tmp;
+        uint64_t take = (rows - r) < max_rows ? (rows - r) : max_rows;
+        uint8_t *buf = s->pinned[0] ? (uint8_t *)s->pinned[b] : heap_tmp;
         if (s->pinned[0] && !rt_st_wait_buf(st, s, b)) {
             RT_ST_ERR("ERR_SESSION_POISONED", "staging event sync failed");
             ok = false;
@@ -1635,15 +1370,12 @@ RT_ST_UNUSED static bool rt_st_upload_strided_rows(RtState *st, RtStState *s, co
             }
             s->ev_pending[b] = true;
             b ^= 1;
-        } else {
-            if ((st->cu.cuMemcpyHtoDAsync_v2
-                     ? st->cu.cuMemcpyHtoDAsync_v2(dp, buf, len, st->cu.stream)
-                     : st->cu.cuMemcpyHtoD_v2(dp, buf, len)) != CUDA_SUCCESS ||
-                rt_cuda_sync(st) != CUDA_SUCCESS) {
-                RT_ST_ERR("ERR_CUDA", "staged strided upload failed");
-                ok = false;
-                break;
-            }
+        } else if ((st->cu.cuMemcpyHtoDAsync_v2 ? st->cu.cuMemcpyHtoDAsync_v2(dp, buf, len, st->cu.stream)
+                                                : st->cu.cuMemcpyHtoD_v2(dp, buf, len)) != CUDA_SUCCESS ||
+                   rt_cuda_sync(st) != CUDA_SUCCESS) {
+            RT_ST_ERR("ERR_CUDA", "staged strided upload failed");
+            ok = false;
+            break;
         }
         r += take;
     }
@@ -1670,27 +1402,37 @@ static int rt_st_launch(RtState *st, CUfunction fn, uint64_t threads, void **par
 }
 
 /* ---------------------------------------------------------------------------
+ * LOAD / LOAD_INTO / LOAD_QUANT_W4 / LOAD_QUANT_W4_SLICE / LOAD_SLICE_INTO
+ * ------------------------------------------------------------------------- */
+static RtStQuantSlotDesc rt_st_slot_desc(const RtSlot *s) {
+    if (!s) return (RtStQuantSlotDesc){0, 0, 0, 0, 255};
+    int64_t f = (int64_t)s->dtype | (s->is_cuda ? 256 : 0) |
+                ((s->is_mmap || rt_slot_is_readonly(s) || s->is_kv_pool) ? 512 : 0);
+    return (RtStQuantSlotDesc){(uint64_t)(uintptr_t)s, (uint64_t)s->dev_ptr, (uint64_t)s->nbytes, (uint64_t)s->numel,
+                               f};
+}
+
+/* ---------------------------------------------------------------------------
  * LOAD / LOAD_INTO / LOAD_QUANT_W4
  * ------------------------------------------------------------------------- */
 static bool rt_st_load_tensor(RtState *st, RtStState *s, RtStFile *f, const RtStTensor *t, RtSlot *dst,
                               uint64_t elem_off, bool atomic_stage, char *errcode, char *errbuf, size_t errsz) {
-    if (dst->is_mmap || rt_slot_is_readonly(dst) || dst->is_kv_pool) {
-        RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
-        return false;
-    }
-    const RtStDtypeInfo *fd = &rt_st_dtypes[t->dtype];
-    bool raw_fp8_u8 = (dst->dtype == DT_U8 && fd->size == 1 &&
-                       (strcmp(fd->name, "F8_E4M3") == 0 || strcmp(fd->name, "F8_E5M2") == 0));
-    bool same = (fd->rt >= 0 && (RtDtype)fd->rt == dst->dtype) || raw_fp8_u8;
-    int sc = fd->rt >= 0 ? rt_st_float_code((RtDtype)fd->rt) : -1;
-    int dc = rt_st_float_code(dst->dtype);
-    if (!same && (sc < 0 || dc < 0)) {
-        RT_ST_ERR("ERR_DTYPE", "cannot load %s tensor into a slot of dtype %d", fd->name, (int)dst->dtype);
-        return false;
-    }
-    if (elem_off > (uint64_t)dst->numel || t->numel > (uint64_t)dst->numel - elem_off) {
-        RT_ST_ERR("ERR_INVALID_ARG", "tensor (%" PRIu64 " elements) does not fit the slot at offset %" PRIu64,
-                  t->numel, elem_off);
+    int64_t df = (dst->is_cuda ? 1 : 0) | ((dst->is_mmap || rt_slot_is_readonly(dst) || dst->is_kv_pool) ? 2 : 0);
+    RtStLoadReq req = {(int64_t)t->dtype, (int64_t)dst->dtype, df, (uint64_t)dst->numel, t->numel,
+                       elem_off,          t->end - t->begin,   0};
+    RtStLoadPlan pl;
+    memset(&pl, 0, sizeof(pl));
+    if (st_as_plan_load_tensor((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl)) < 0) {
+        if (pl.err_code == 1)
+            RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
+        else if (pl.err_code == 2)
+            RT_ST_ERR("ERR_DTYPE", "cannot load %s tensor into a slot of dtype %d", rt_st_dtypes[t->dtype].name,
+                      (int)dst->dtype);
+        else if (pl.err_code == 3)
+            RT_ST_ERR("ERR_INVALID_ARG", "tensor (%" PRIu64 " elements) does not fit the slot at offset %" PRIu64,
+                      t->numel, elem_off);
+        else
+            RT_ST_ERR("ERR_UNSUPPORTED", "dtype conversion requires a CUDA session");
         return false;
     }
     if (t->numel == 0) return true;
@@ -1699,13 +1441,7 @@ static bool rt_st_load_tensor(RtState *st, RtStState *s, RtStFile *f, const RtSt
     const RtStShard *sh = &f->shards[t->shard];
     if (!dst->is_cuda) {
         uint8_t *h = (uint8_t *)dst->host_ptr + elem_off * es;
-        if (!same) {
-            RT_ST_ERR("ERR_UNSUPPORTED", "dtype conversion requires a CUDA session");
-            return false;
-        }
         if (atomic_stage) {
-            /* Atomic staging for SAFETENSORS_LOAD_INTO: commit into caller's existing slot ONLY after
-             * all pread streams complete so any mid-transfer EOF/truncation leaves dst 100% untouched. */
             uint8_t *stg = (uint8_t *)malloc((size_t)nbytes);
             if (!stg) {
                 RT_ST_ERR("ERR_OOM", "SAFETENSORS_LOAD_INTO staging buffer OOM");
@@ -1719,7 +1455,7 @@ static bool rt_st_load_tensor(RtState *st, RtStState *s, RtStFile *f, const RtSt
         return rt_st_upload(st, s, sh, sh->data_off + t->begin, nbytes, 0, h, errcode, errbuf, errsz);
     }
     CUdeviceptr d = dst->dev_ptr + (CUdeviceptr)(elem_off * es);
-    if (same) return rt_st_upload(st, s, sh, sh->data_off + t->begin, nbytes, d, NULL, errcode, errbuf, errsz);
+    if (pl.same) return rt_st_upload(st, s, sh, sh->data_off + t->begin, nbytes, d, NULL, errcode, errbuf, errsz);
     if (!rt_st_cuda_ok(st) || !rt_st_ensure_module(st, s, errcode, errbuf, errsz)) {
         if (errcode && !errcode[0]) RT_ST_ERR("ERR_UNSUPPORTED", "dtype conversion requires a real CUDA device");
         return false;
@@ -1733,15 +1469,14 @@ static bool rt_st_load_tensor(RtState *st, RtStState *s, RtStFile *f, const RtSt
     bool ok = rt_st_upload(st, s, sh, sh->data_off + t->begin, nbytes, tmp, NULL, errcode, errbuf, errsz);
     if (ok) {
         uint64_t n = t->numel;
+        int sc = (int)pl.sc, dc = (int)pl.dc;
         void *params[] = {&tmp, &d, &n, &sc, &dc};
-        uint64_t threads = n < (uint64_t)1 << 26 ? n : (uint64_t)1 << 26;
-        ok = rt_st_launch(st, s->fn_convert, threads, params, errcode, errbuf, errsz) > 0;
+        ok = rt_st_launch(st, s->fn_convert, pl.threads, params, errcode, errbuf, errsz) > 0;
     }
     rt_cuda_free_dev(st, tmp, talloc);
     return ok;
 }
 
-/* One SAFETENSORS_LOAD_QUANT_W4 source, a whole 2-D tensor or its [r0, r0 + nr) x [c0, c0 + nc) window. */
 typedef struct {
     int idx;
     uint64_t r0, nr, c0, nc;
@@ -1751,52 +1486,32 @@ typedef struct {
 static int rt_st_quant_src(const RtStFile *f, const char *tok, RtStQuantSrc *src) {
     memset(src, 0, sizeof(*src));
     src->idx = -1;
-    const char *at = strrchr(tok, '@');
-    uint64_t v[4] = {0, 0, 0, 0};
-    bool sliced = false;
-    if (at && at != tok && at[1]) {
-        int colons = 0, digits = 0;
-        bool good = true;
-        for (const char *q = at + 1; *q && good; ++q) {
-            if (*q == ':') {
-                good = digits > 0;
-                colons++;
-                digits = 0;
-            } else {
-                good = *q >= '0' && *q <= '9' && ++digits <= 19;
-            }
-        }
-        if (good && colons == 3 && digits > 0) {
-            unsigned long long a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-            sliced = sscanf(at + 1, "%llu:%llu:%llu:%llu", &a0, &a1, &a2, &a3) == 4;
-            v[0] = a0, v[1] = a1, v[2] = a2, v[3] = a3;
-        }
-    }
-    if (sliced) {
-        size_t blen = (size_t)(at - tok);
+    RtStQuantTok qt;
+    memset(&qt, 0, sizeof(qt));
+    st_as_parse_quant_tok((const uint8_t *)tok, (int64_t)strlen(tok), (uint8_t *)&qt, (int64_t)sizeof(qt));
+    if (qt.sliced) {
         char base[RT_ST_MAX_NAME * 3 + 1];
-        if (blen >= sizeof(base)) return -1;
-        memcpy(base, tok, blen);
-        base[blen] = '\0';
+        if (qt.base_len >= sizeof(base)) return -1;
+        memcpy(base, tok, (size_t)qt.base_len);
+        base[qt.base_len] = '\0';
         src->idx = rt_st_lookup(f, base);
-    } else {
+    } else
         src->idx = rt_st_lookup(f, tok);
-    }
     if (src->idx < 0) return -1;
     const RtStTensor *t = &f->tensors[src->idx];
     if (t->rank != 2) return src->idx;
-    if (!sliced) {
+    if (!qt.sliced) {
         src->nr = t->shape[0];
         src->nc = t->shape[1];
         return src->idx;
     }
-    if (v[1] == 0 || v[3] == 0 || v[0] > t->shape[0] || v[1] > t->shape[0] - v[0] || v[2] > t->shape[1] ||
-        v[3] > t->shape[1] - v[2])
+    if (st_as_validate_quant_win((int64_t)t->shape[0], (int64_t)t->shape[1], (int64_t)qt.r0, (int64_t)qt.nr,
+                                 (int64_t)qt.c0, (int64_t)qt.nc) < 0)
         return -2;
-    src->r0 = v[0];
-    src->nr = v[1];
-    src->c0 = v[2];
-    src->nc = v[3];
+    src->r0 = qt.r0;
+    src->nr = qt.nr;
+    src->c0 = qt.c0;
+    src->nc = qt.nc;
     return src->idx;
 }
 
@@ -1812,14 +1527,25 @@ static bool rt_st_quant_upload(RtState *st, RtStState *s, const RtStFile *f, con
                                      errcode, errbuf, errsz);
 }
 
-/* True iff two live CUDA slots refer to the same slot or overlapping byte ranges (incl. distinct DLPack views). */
-static bool rt_st_slots_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b) return false;
-    if (a == b) return true;
-    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
-    uint64_t ab = (uint64_t)a->nbytes, bb = (uint64_t)b->nbytes;
-    if (!a0 || !b0 || ab == 0 || bb == 0) return false;
-    return (a0 <= b0) ? ((b0 - a0) < ab) : ((a0 - b0) < bb);
+static bool rt_st_quant_read_flag(RtState *st, CUdeviceptr err, const char *nf_msg, char *errcode, char *errbuf,
+                                  size_t errsz) {
+    uint32_t flag = 0;
+    bool cp = st->cu.cuMemcpyDtoHAsync_v2 && st->cu.cuMemcpyDtoHAsync_v2(&flag, err, 4, st->cu.stream) == CUDA_SUCCESS;
+    CUresult sr = cp ? rt_cuda_sync(st) : CUDA_SUCCESS;
+    if (cp && sr == RT_CUDA_ERROR_DIST_TIMEOUT && !st->poisoned) {
+        RT_ST_ERR("ERR_DIST_TIMEOUT", "quantization error-flag readback timed out behind a comm join");
+        return false;
+    }
+    if (!cp || sr != CUDA_SUCCESS) {
+        st->poisoned = true;
+        RT_ST_ERR("ERR_SESSION_POISONED", "quantization error-flag readback failed");
+        return false;
+    }
+    if (flag) {
+        RT_ST_ERR("ERR_INVALID_ARG", "%s", nf_msg);
+        return false;
+    }
+    return true;
 }
 
 static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names, int nnames, RtSlot *packed,
@@ -1832,12 +1558,12 @@ static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names,
         RT_ST_ERR("ERR_INVALID_ARG", "group must be 32, 64 or 128");
         return false;
     }
-    RtStQuantSrc src[64];
     if (nnames < 1 || nnames > 64) {
         RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_LOAD_QUANT_W4 takes 1 to 64 tensor names");
         return false;
     }
-    uint64_t K = 0, N = 0, max_bytes = 0;
+    RtStQuantSrc src[64];
+    RtStQuantSrcDesc sdesc[64];
     for (int i = 0; i < nnames; ++i) {
         int ti = rt_st_quant_src(f, names[i], &src[i]);
         if (ti == -2) {
@@ -1849,65 +1575,44 @@ static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names,
             return false;
         }
         const RtStTensor *t = &f->tensors[ti];
-        int rt = rt_st_dtypes[t->dtype].rt;
-        if (t->rank != 2 || rt < 0 || rt_st_float_code((RtDtype)rt) < 0) {
-            RT_ST_ERR("ERR_INVALID_ARG", "tensor %.200s must be a 2-D f32/bf16/f16 matrix", names[i]);
-            return false;
-        }
-        if (i == 0) K = src[i].nc;
-        if (src[i].nc != K || src[i].nr == 0) {
+        sdesc[i] = (RtStQuantSrcDesc){t->dtype, t->rank, t->shape[0], t->shape[1], src[i].nr, src[i].nc};
+    }
+    RtStQuantW4Req req = {group, nnames, rt_st_slot_desc(packed), rt_st_slot_desc(scales), rt_st_slot_desc(codes)};
+    RtStQuantW4Plan pl;
+    memset(&pl, 0, sizeof(pl));
+    if (st_as_plan_quant_w4((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)sdesc,
+                            (int64_t)((size_t)nnames * sizeof(sdesc[0])), (uint8_t *)&pl, (int64_t)sizeof(pl)) < 0) {
+        if (pl.err_code == 3)
+            RT_ST_ERR("ERR_INVALID_ARG", "tensor %.200s must be a 2-D f32/bf16/f16 matrix", names[pl.err_idx]);
+        else if (pl.err_code == 4)
             RT_ST_ERR("ERR_INVALID_ARG", "tensors must share K and have rows");
-            return false;
-        }
-        if (src[i].nr > 0x7fffffffULL || N + src[i].nr > 0x7fffffffULL) {
+        else if (pl.err_code == 5)
             RT_ST_ERR("ERR_INVALID_ARG", "total rows N must stay below 2^31");
-            return false;
-        }
-        N += src[i].nr;
-        uint64_t bytes = src[i].nr * src[i].nc * (uint64_t)rt_st_dtypes[t->dtype].size;
-        if (bytes > max_bytes) max_bytes = bytes;
-    }
-    if (K == 0 || K % (uint64_t)group != 0 || N > 0x7fffffffULL || K > 0x7fffffffULL) {
-        RT_ST_ERR("ERR_INVALID_ARG", "K must be a positive multiple of the group size");
-        return false;
-    }
-    uint32_t n32 = (uint32_t)N, k32 = (uint32_t)K, g32 = (uint32_t)group;
-    uint32_t padded_k = rt_w4t_ceil_div(k32, 128u) * 128u;
-    uint64_t words = rt_w4t_packed_words(n32, padded_k);
-    uint64_t code_words = N * ((K + 7u) / 8u);
-    uint64_t nscales = N * (K / (uint64_t)group);
-    if (packed->is_mmap || rt_slot_is_readonly(packed) || packed->is_kv_pool ||
-        scales->is_mmap || rt_slot_is_readonly(scales) || scales->is_kv_pool ||
-        (codes && (codes->is_mmap || rt_slot_is_readonly(codes) || codes->is_kv_pool))) {
-        RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
-        return false;
-    }
-    if (words > UINT32_MAX || !packed->is_cuda || packed->dtype != DT_U32 || (uint64_t)packed->numel != words ||
-        !scales->is_cuda || scales->dtype != DT_F32 || (uint64_t)scales->numel != nscales ||
-        (codes && (!codes->is_cuda || codes->dtype != DT_U32 || (uint64_t)codes->numel != code_words)) ||
-        rt_st_slots_overlap(packed, scales) ||
-        (codes && (rt_st_slots_overlap(codes, packed) || rt_st_slots_overlap(codes, scales)))) {
-        RT_ST_ERR("ERR_INVALID_ARG", "packed must be u32[%" PRIu64 "], scales f32[%" PRIu64 "], codes 0 or u32[%" PRIu64 "]",
-                  words, nscales, code_words);
+        else if (pl.err_code == 6)
+            RT_ST_ERR("ERR_INVALID_ARG", "K must be a positive multiple of the group size");
+        else if (pl.err_code == 7)
+            RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
+        else
+            RT_ST_ERR("ERR_INVALID_ARG",
+                      "packed must be u32[%" PRIu64 "], scales f32[%" PRIu64 "], codes 0 or u32[%" PRIu64 "]", pl.words,
+                      pl.nscales, pl.code_words);
         return false;
     }
     if (!rt_st_ensure_module(st, s, errcode, errbuf, errsz) || !rt_w4t_ensure_module(st, errcode, errbuf, errsz))
         return false;
     CUdeviceptr raw = 0, cbuf = 0, err = 0;
     size_t raw_alloc = 0, cbuf_alloc = 0, err_alloc = 0;
-    bool ok = rt_cuda_alloc_dev(st, (size_t)max_bytes, &raw, &raw_alloc) &&
-              rt_cuda_alloc_dev(st, 4, &err, &err_alloc);
-    if (ok && !codes) ok = rt_cuda_alloc_dev(st, (size_t)(code_words * 4u), &cbuf, &cbuf_alloc);
-    if (!ok) {
-        RT_ST_ERR("ERR_OOM", "temporary device buffers for quantization could not be allocated");
-    }
-    CUdeviceptr pc = codes ? codes->dev_ptr : cbuf;
-    CUdeviceptr ps = scales->dev_ptr, pp = packed->dev_ptr;
+    bool ok =
+        rt_cuda_alloc_dev(st, (size_t)pl.max_bytes, &raw, &raw_alloc) && rt_cuda_alloc_dev(st, 4, &err, &err_alloc);
+    if (ok && !codes) ok = rt_cuda_alloc_dev(st, (size_t)(pl.code_words * 4u), &cbuf, &cbuf_alloc);
+    if (!ok) RT_ST_ERR("ERR_OOM", "temporary device buffers for quantization could not be allocated");
+    CUdeviceptr pc = codes ? codes->dev_ptr : cbuf, ps = scales->dev_ptr, pp = packed->dev_ptr;
     if (ok && st->cu.cuMemsetD32Async(err, 0u, 1, st->cu.stream) != CUDA_SUCCESS) {
         RT_ST_ERR("ERR_CUDA", "cuMemsetD32Async failed");
         ok = false;
     }
-    uint32_t row_off = 0;
+    uint32_t row_off = 0, n32 = (uint32_t)pl.n_rows, k32 = (uint32_t)pl.k_cols, g32 = (uint32_t)group,
+             pk32 = (uint32_t)pl.padded_k;
     for (int i = 0; ok && i < nnames; ++i) {
         const RtStTensor *t = &f->tensors[src[i].idx];
         ok = rt_st_quant_upload(st, s, f, &src[i], raw, errcode, errbuf, errsz);
@@ -1915,32 +1620,14 @@ static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names,
         int sdt = rt_st_float_code((RtDtype)rt_st_dtypes[t->dtype].rt);
         uint32_t rows = (uint32_t)src[i].nr;
         void *params[] = {&raw, &sdt, &pc, &ps, &rows, &k32, &g32, &row_off, &err};
-        uint64_t threads = (uint64_t)rows * (k32 / g32) * 32u;
-        ok = rt_st_launch(st, s->fn_quant, threads, params, errcode, errbuf, errsz) > 0;
+        ok = rt_st_launch(st, s->fn_quant, (uint64_t)rows * (k32 / g32) * 32u, params, errcode, errbuf, errsz) > 0;
         row_off += rows;
     }
     if (ok) {
-        void *params[] = {&pc, &pp, &n32, &k32, &padded_k};
-        ok = rt_st_launch(st, st->cu.fn_w4t_pack, words, params, errcode, errbuf, errsz) > 0;
+        void *params[] = {&pc, &pp, &n32, &k32, &pk32};
+        ok = rt_st_launch(st, st->cu.fn_w4t_pack, pl.words, params, errcode, errbuf, errsz) > 0;
     }
-    uint32_t flag = 0;
-    if (ok) {
-        /* Read the flag on the session stream (it may be a non-blocking side stream). */
-        bool cp = st->cu.cuMemcpyDtoHAsync_v2 && st->cu.cuMemcpyDtoHAsync_v2(&flag, err, 4, st->cu.stream) == CUDA_SUCCESS;
-        CUresult sr = cp ? rt_cuda_sync(st) : CUDA_SUCCESS;
-        if (cp && sr == RT_CUDA_ERROR_DIST_TIMEOUT && !st->poisoned) {
-            /* A bounded comm-join wait expired (groups aborted, streams drained): not a fault (C5 review R-5). */
-            RT_ST_ERR("ERR_DIST_TIMEOUT", "quantization error-flag readback timed out behind a comm join");
-            ok = false;
-        } else if (!cp || sr != CUDA_SUCCESS) {
-            st->poisoned = true;
-            RT_ST_ERR("ERR_SESSION_POISONED", "quantization error-flag readback failed");
-            ok = false;
-        } else if (flag) {
-            RT_ST_ERR("ERR_INVALID_ARG", "non-finite weights found while quantizing");
-            ok = false;
-        }
-    }
+    if (ok) ok = rt_st_quant_read_flag(st, err, "non-finite weights found while quantizing", errcode, errbuf, errsz);
     if (!ok && !st->poisoned) (void)rt_cuda_sync(st);
     if (raw) rt_cuda_free_dev(st, raw, raw_alloc);
     if (cbuf) rt_cuda_free_dev(st, cbuf, cbuf_alloc);
@@ -1956,101 +1643,68 @@ static bool rt_st_quant_w4_slice(RtState *st, RtStState *s, RtStFile *f, const c
         RT_ST_ERR("ERR_UNSUPPORTED", "SAFETENSORS_LOAD_QUANT_W4_SLICE requires an sm_80+ CUDA device");
         return false;
     }
-    if (group != 32 && group != 64 && group != 128) {
-        RT_ST_ERR("ERR_INVALID_ARG", "group must be 32, 64 or 128");
-        return false;
-    }
     int ti = rt_st_lookup(f, name);
     if (ti < 0) {
         RT_ST_ERR("ERR_NOT_FOUND", "tensor %.200s not found", name);
         return false;
     }
     const RtStTensor *t = &f->tensors[ti];
-    int rt_dt = rt_st_dtypes[t->dtype].rt;
-    int sdt = rt_dt >= 0 ? rt_st_float_code((RtDtype)rt_dt) : -1;
-    if (t->rank != 2 || sdt < 0) {
-        RT_ST_ERR("ERR_INVALID_ARG", "tensor %.200s must be a 2-D f32/bf16/f16 matrix", name);
-        return false;
-    }
-    if (nrows == 0 || ncols == 0 || row_off > t->shape[0] || nrows > t->shape[0] - row_off ||
-        col_off > t->shape[1] || ncols > t->shape[1] - col_off ||
-        ncols % (uint64_t)group != 0 || nrows > 0x7fffffffULL || ncols > 0x7fffffffULL) {
-        RT_ST_ERR("ERR_INVALID_ARG", "invalid W4 slice geometry for %.200s", name);
-        return false;
-    }
-    uint64_t code_words = nrows * ((ncols + 7u) / 8u);
-    uint64_t nscales = nrows * (ncols / (uint64_t)group);
-    if (codes->is_mmap || rt_slot_is_readonly(codes) || codes->is_kv_pool ||
-        scales->is_mmap || rt_slot_is_readonly(scales) || scales->is_kv_pool) {
-        RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
-        return false;
-    }
-    if (!codes->is_cuda || (codes->dtype != DT_U32 && codes->dtype != DT_I32) || (uint64_t)codes->numel != code_words ||
-        !scales->is_cuda || scales->dtype != DT_F32 || (uint64_t)scales->numel != nscales ||
-        rt_st_slots_overlap(codes, scales)) {
-        RT_ST_ERR("ERR_INVALID_ARG", "codes must be u32/i32[%" PRIu64 "], scales f32[%" PRIu64 "]",
-                  code_words, nscales);
+    RtStQuantSliceReq req = {group,
+                             t->dtype,
+                             t->rank,
+                             t->shape[0],
+                             t->shape[1],
+                             row_off,
+                             nrows,
+                             col_off,
+                             ncols,
+                             rt_st_slot_desc(codes),
+                             rt_st_slot_desc(scales)};
+    RtStQuantSlicePlan pl;
+    memset(&pl, 0, sizeof(pl));
+    if (st_as_plan_quant_w4_slice((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl)) <
+        0) {
+        if (pl.err_code == 1)
+            RT_ST_ERR("ERR_INVALID_ARG", "group must be 32, 64 or 128");
+        else if (pl.err_code == 2)
+            RT_ST_ERR("ERR_INVALID_ARG", "tensor %.200s must be a 2-D f32/bf16/f16 matrix", name);
+        else if (pl.err_code == 3)
+            RT_ST_ERR("ERR_INVALID_ARG", "invalid W4 slice geometry for %.200s", name);
+        else if (pl.err_code == 4)
+            RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
+        else
+            RT_ST_ERR("ERR_INVALID_ARG", "codes must be u32/i32[%" PRIu64 "], scales f32[%" PRIu64 "]", pl.code_words,
+                      pl.nscales);
         return false;
     }
     if (!rt_st_ensure_module(st, s, errcode, errbuf, errsz)) return false;
-
-    uint64_t es = (uint64_t)rt_st_dtypes[t->dtype].size;
-    uint64_t dst_row_bytes = ncols * es;
-    uint64_t src_row_bytes = t->shape[1] * es;
-    uint64_t total_slice_bytes = nrows * dst_row_bytes;
-    uint64_t raw_cap = 16ULL * 1024ULL * 1024ULL;
-    if (raw_cap < dst_row_bytes) raw_cap = dst_row_bytes;
-    if (raw_cap > total_slice_bytes) raw_cap = total_slice_bytes;
-    uint32_t chunk_rows = (uint32_t)(raw_cap / dst_row_bytes);
-    if (chunk_rows < 1u) chunk_rows = 1u;
-    if ((uint64_t)chunk_rows > nrows) chunk_rows = (uint32_t)nrows;
-
     CUdeviceptr raw = 0, err = 0;
     size_t raw_alloc = 0, err_alloc = 0;
-    bool ok = rt_cuda_alloc_dev(st, (size_t)((uint64_t)chunk_rows * dst_row_bytes), &raw, &raw_alloc) &&
+    bool ok = rt_cuda_alloc_dev(st, (size_t)(pl.chunk_rows * pl.dst_row_bytes), &raw, &raw_alloc) &&
               rt_cuda_alloc_dev(st, 4, &err, &err_alloc);
-    if (!ok) {
-        RT_ST_ERR("ERR_OOM", "temporary device buffers for slice quantization could not be allocated");
-    }
+    if (!ok) RT_ST_ERR("ERR_OOM", "temporary device buffers for slice quantization could not be allocated");
     if (ok && st->cu.cuMemsetD32Async(err, 0u, 1, st->cu.stream) != CUDA_SUCCESS) {
         RT_ST_ERR("ERR_CUDA", "cuMemsetD32Async failed");
         ok = false;
     }
     const RtStShard *sh = &f->shards[t->shard];
     CUdeviceptr pc = codes->dev_ptr, ps = scales->dev_ptr;
-    uint32_t k32 = (uint32_t)ncols, g32 = (uint32_t)group;
-    bool full_cols = (col_off == 0 && ncols == t->shape[1]);
-    for (uint32_t r0 = 0; ok && r0 < (uint32_t)nrows; r0 += chunk_rows) {
-        uint32_t take = (uint32_t)nrows - r0;
-        if (take > chunk_rows) take = chunk_rows;
-        uint64_t off = sh->data_off + t->begin + (row_off + (uint64_t)r0) * src_row_bytes;
-        if (full_cols) {
-            ok = rt_st_upload(st, s, sh, off, (uint64_t)take * dst_row_bytes, raw, NULL, errcode, errbuf, errsz);
-        } else {
-            ok = rt_st_upload_strided_rows(st, s, sh, off, take, src_row_bytes, col_off * es, dst_row_bytes,
-                                           dst_row_bytes, raw, errcode, errbuf, errsz);
-        }
+    int sdt = (int)pl.sdt;
+    uint32_t k32 = (uint32_t)ncols, g32 = (uint32_t)group, cr32 = (uint32_t)pl.chunk_rows;
+    for (uint32_t r0 = 0; ok && r0 < (uint32_t)nrows; r0 += cr32) {
+        uint32_t take = ((uint32_t)nrows - r0) < cr32 ? ((uint32_t)nrows - r0) : cr32;
+        uint64_t off = sh->data_off + t->begin + (row_off + (uint64_t)r0) * pl.src_row_bytes;
+        ok = pl.full_cols
+                 ? rt_st_upload(st, s, sh, off, (uint64_t)take * pl.dst_row_bytes, raw, NULL, errcode, errbuf, errsz)
+                 : rt_st_upload_strided_rows(st, s, sh, off, take, pl.src_row_bytes, col_off * pl.es, pl.dst_row_bytes,
+                                             pl.dst_row_bytes, raw, errcode, errbuf, errsz);
         if (!ok) break;
         void *params[] = {&raw, &sdt, &pc, &ps, &take, &k32, &g32, &r0, &err};
-        uint64_t threads = (uint64_t)take * (uint64_t)(k32 / g32) * 32u;
-        ok = rt_st_launch(st, s->fn_quant, threads, params, errcode, errbuf, errsz) > 0;
+        ok = rt_st_launch(st, s->fn_quant, (uint64_t)take * (uint64_t)(k32 / g32) * 32u, params, errcode, errbuf,
+                          errsz) > 0;
     }
-    uint32_t flag = 0;
-    if (ok) {
-        bool cp = st->cu.cuMemcpyDtoHAsync_v2 && st->cu.cuMemcpyDtoHAsync_v2(&flag, err, 4, st->cu.stream) == CUDA_SUCCESS;
-        CUresult sr = cp ? rt_cuda_sync(st) : CUDA_SUCCESS;
-        if (cp && sr == RT_CUDA_ERROR_DIST_TIMEOUT && !st->poisoned) {
-            RT_ST_ERR("ERR_DIST_TIMEOUT", "quantization error-flag readback timed out behind a comm join");
-            ok = false;
-        } else if (!cp || sr != CUDA_SUCCESS) {
-            st->poisoned = true;
-            RT_ST_ERR("ERR_SESSION_POISONED", "quantization error-flag readback failed");
-            ok = false;
-        } else if (flag) {
-            RT_ST_ERR("ERR_INVALID_ARG", "non-finite weights found while quantizing slice");
-            ok = false;
-        }
-    }
+    if (ok)
+        ok = rt_st_quant_read_flag(st, err, "non-finite weights found while quantizing slice", errcode, errbuf, errsz);
     if (!ok && !st->poisoned) (void)rt_cuda_sync(st);
     if (raw) rt_cuda_free_dev(st, raw, raw_alloc);
     if (err) rt_cuda_free_dev(st, err, err_alloc);
@@ -2066,45 +1720,44 @@ static bool rt_st_load_slice_into(RtState *st, RtStState *s, RtStFile *f, const 
         RT_ST_ERR("ERR_NOT_FOUND", "tensor %.200s not found", name);
         return false;
     }
-    if (dst->is_mmap || rt_slot_is_readonly(dst) || dst->is_kv_pool) {
-        RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
-        return false;
-    }
     const RtStTensor *t = &f->tensors[ti];
-    const RtStDtypeInfo *fd = &rt_st_dtypes[t->dtype];
-    if (t->rank != 2 || fd->rt < 0 || (RtDtype)fd->rt != dst->dtype || !dst->is_cuda) {
-        RT_ST_ERR("ERR_DTYPE", "SAFETENSORS_LOAD_SLICE_INTO requires a 2-D tensor matching the CUDA slot dtype");
+    int64_t df = (dst->is_cuda ? 1 : 0) | ((dst->is_mmap || rt_slot_is_readonly(dst) || dst->is_kv_pool) ? 2 : 0);
+    RtStLoadSliceReq req = {t->dtype, t->rank, t->shape[0],          t->shape[1],         row_off, nrows,
+                            col_off,  ncols,   (uint64_t)dst->numel, (int64_t)dst->dtype, df,      0};
+    RtStLoadSlicePlan pl;
+    memset(&pl, 0, sizeof(pl));
+    if (st_as_plan_load_slice((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl)) < 0) {
+        if (pl.err_code == 1)
+            RT_ST_ERR("ERR_INVALID_ARG", "cannot overwrite an mmap or kv-pool slot");
+        else if (pl.err_code == 2)
+            RT_ST_ERR("ERR_DTYPE", "SAFETENSORS_LOAD_SLICE_INTO requires a 2-D tensor matching the CUDA slot dtype");
+        else
+            RT_ST_ERR("ERR_INVALID_ARG", "slice [%" PRIu64 "+%" PRIu64 ", %" PRIu64 "+%" PRIu64 "] invalid for %.200s",
+                      row_off, nrows, col_off, ncols, name);
         return false;
     }
-    if (nrows == 0 || ncols == 0 || row_off > t->shape[0] || nrows > t->shape[0] - row_off ||
-        col_off > t->shape[1] || ncols > t->shape[1] - col_off || nrows > (uint64_t)dst->numel / ncols) {
-        RT_ST_ERR("ERR_INVALID_ARG", "slice [%" PRIu64 "+%" PRIu64 ", %" PRIu64 "+%" PRIu64 "] invalid for %.200s",
-                  row_off, nrows, col_off, ncols, name);
-        return false;
-    }
-    uint64_t es = (uint64_t)fd->size;
-    uint64_t src_row_bytes = t->shape[1] * es;
-    uint64_t copy_bytes = ncols * es;
     const RtStShard *sh = &f->shards[t->shard];
-    uint64_t off = sh->data_off + t->begin + row_off * src_row_bytes;
-    bool ok;
-    if (col_off == 0 && ncols == t->shape[1]) {
-        ok = rt_st_upload(st, s, sh, off, nrows * copy_bytes, dst->dev_ptr, NULL, errcode, errbuf, errsz);
-    } else {
-        ok = rt_st_upload_strided_rows(st, s, sh, off, nrows, src_row_bytes, col_off * es, copy_bytes, copy_bytes,
-                                       dst->dev_ptr, errcode, errbuf, errsz);
-    }
+    uint64_t off = sh->data_off + t->begin + row_off * pl.src_row_bytes;
+    bool ok = pl.full_cols
+                  ? rt_st_upload(st, s, sh, off, nrows * pl.copy_bytes, dst->dev_ptr, NULL, errcode, errbuf, errsz)
+                  : rt_st_upload_strided_rows(st, s, sh, off, nrows, pl.src_row_bytes, col_off * pl.es, pl.copy_bytes,
+                                              pl.copy_bytes, dst->dev_ptr, errcode, errbuf, errsz);
     if (ok) s->tensors_loaded++;
     return ok;
 }
 
 /* ---------------------------------------------------------------------------
+ * Writer (FNV-1a hash index, header plan & serialization delegated to st_as_*)
+ * ------------------------------------------------------------------------- */
+#define RT_ST_ENTRY_MIN_JSON 50u
+
+/* ---------------------------------------------------------------------------
  * Writer
  * ------------------------------------------------------------------------- */
 static void rt_st_writer_reset(RtStWriter *w) {
-    for (uint32_t i = 0; i < w->n; ++i) free(w->entries[i].name);
     free(w->entries);
     free(w->name_index);
+    free(w->name_pool);
     uint32_t gen = w->gen;
     memset(w, 0, sizeof(*w));
     w->gen = gen;
@@ -2113,42 +1766,8 @@ static void rt_st_writer_reset(RtStWriter *w) {
 static RtStWriter *rt_st_writer(RtStState *s, const char *tok) {
     uint64_t wid = 0;
     if (!rt_parse_u64(tok, &wid) || wid == 0) return NULL;
-    uint64_t idx = (wid - 1) % RT_ST_MAX_WRITERS, gen = (wid - 1) / RT_ST_MAX_WRITERS;
-    RtStWriter *w = &s->writers[idx];
-    return (w->in_use && w->gen == gen) ? w : NULL;
-}
-
-/* Minimum JSON bytes of one header entry besides its escaped name body:
- * ',' (1) + 2 quotes + ':{"dtype":"' (11) + 2-char dtype + '","shape":[' (11) + '],"data_offsets":[' (18) + "0,0" (3)
- * + ']}' (2) = 50. */
-#define RT_ST_ENTRY_MIN_JSON 50u
-
-/* Exact length of the JSON string body rt_st_json_str emits for (s, n), without the quotes. */
-static uint64_t rt_st_json_len(const char *s, size_t n) {
-    uint64_t len = 0;
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        len += (c == '"' || c == '\\') ? 2u : (c < 0x20 ? 6u : 1u);
-    }
-    return len;
-}
-
-static uint32_t rt_st_name_hash(const char *s, size_t n) {
-    uint32_t h = 2166136261u; /* FNV-1a */
-    for (size_t i = 0; i < n; ++i) h = (h ^ (uint8_t)s[i]) * 16777619u;
-    return h;
-}
-
-/* Inserts entry idx (already stored in w->entries) into the name index; capacity is reserved beforehand. */
-static void rt_st_writer_index_put(RtStWriter *w, uint32_t idx) {
-    const RtStWriterEntry *e = &w->entries[idx];
-    uint32_t mask = w->hcap - 1u;
-    for (uint32_t p = rt_st_name_hash(e->name, e->name_len) & mask;; p = (p + 1u) & mask) {
-        if (w->name_index[p] == 0) {
-            w->name_index[p] = idx + 1u;
-            return;
-        }
-    }
+    RtStWriter *w = &s->writers[(wid - 1u) % RT_ST_MAX_WRITERS];
+    return (w->in_use && w->gen == (wid - 1u) / RT_ST_MAX_WRITERS) ? w : NULL;
 }
 
 /* Keeps the index at most half full for n entries, rehashing on growth. */
@@ -2156,79 +1775,15 @@ static bool rt_st_writer_index_reserve(RtStWriter *w, uint32_t n) {
     if (w->hcap >= 2u * n && w->hcap) return true;
     uint32_t nc = w->hcap ? w->hcap : 128u;
     while (nc < 2u * n) nc *= 2u;
-    uint32_t *ni = (uint32_t *)calloc(nc, sizeof(*ni));
+    uint32_t *ni = (uint32_t *)calloc((size_t)nc + 4u, sizeof(*ni));
     if (!ni) return false;
     free(w->name_index);
     w->name_index = ni;
     w->hcap = nc;
-    for (uint32_t i = 0; i < w->n; ++i) rt_st_writer_index_put(w, i);
-    return true;
-}
-
-/* True when the writer already holds a tensor named (name, n). */
-static bool rt_st_writer_find(const RtStWriter *w, const char *name, uint32_t n) {
-    if (!w->hcap) return false;
-    uint32_t mask = w->hcap - 1u;
-    for (uint32_t p = rt_st_name_hash(name, n) & mask;; p = (p + 1u) & mask) {
-        uint32_t v = w->name_index[p];
-        if (v == 0) return false;
-        const RtStWriterEntry *e = &w->entries[v - 1u];
-        if (e->name_len == n && memcmp(e->name, name, n) == 0) return true;
-    }
-}
-
-/* Appends a JSON string literal for (s, n) to buf. */
-static bool rt_st_json_str(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
-    if (!buf || !len || !cap || (n > 0u && !s)) return false;
-    size_t esc = 0, need = 0;
-    if (__builtin_mul_overflow(n, (size_t)6u, &esc) ||
-        __builtin_add_overflow(esc, (size_t)3u, &esc) ||
-        __builtin_add_overflow(*len, esc, &need) ||
-        need > (size_t)PTRDIFF_MAX) return false;
-    if (need > *cap) {
-        size_t nc = *cap ? *cap : 4096u;
-        while (nc < need) nc = (nc > (size_t)PTRDIFF_MAX / 2u) ? need : nc * 2u;
-        char *nb = (char *)realloc(*buf, nc);
-        if (!nb) return false;
-        *buf = nb;
-        *cap = nc;
-    }
-    char *o = *buf + *len;
-    *o++ = '"';
-    for (size_t i = 0; i < n; ++i) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '"' || c == '\\') { *o++ = '\\'; *o++ = (char)c; }
-        else if (c < 0x20) { o += snprintf(o, 7u, "\\u%04x", c); }
-        else *o++ = (char)c;
-    }
-    *o++ = '"';
-    *len = (size_t)(o - *buf);
-    return true;
-}
-
-static bool rt_st_appendf(char **buf, size_t *len, size_t *cap, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
-static bool rt_st_appendf(char **buf, size_t *len, size_t *cap, const char *fmt, ...) {
-    if (!buf || !len || !cap || !fmt) return false;
-    char tmp[512];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n < 0 || (size_t)n >= sizeof(tmp)) return false;
-    size_t need = 0;
-    if (__builtin_add_overflow(*len, (size_t)n, &need) ||
-        __builtin_add_overflow(need, (size_t)1u, &need) ||
-        need > (size_t)PTRDIFF_MAX) return false;
-    if (need > *cap) {
-        size_t nc = *cap ? *cap : 4096u;
-        while (nc < need) nc = (nc > (size_t)PTRDIFF_MAX / 2u) ? need : nc * 2u;
-        char *nb = (char *)realloc(*buf, nc);
-        if (!nb) return false;
-        *buf = nb;
-        *cap = nc;
-    }
-    memcpy(*buf + *len, tmp, (size_t)n);
-    *len += (size_t)n;
+    if (w->n > 0)
+        (void)st_as_writer_rehash((uint8_t *)w->name_index, (int64_t)((size_t)nc * 4u), (const uint8_t *)w->entries,
+                                  (int64_t)((size_t)w->n * sizeof(*w->entries)), (const uint8_t *)w->name_pool,
+                                  (int64_t)w->name_len);
     return true;
 }
 
@@ -2249,66 +1804,54 @@ static bool rt_st_write_all(int fd, const void *buf, size_t len) {
 
 static bool rt_st_commit(RtState *st, RtStState *s, RtStWriter *w, char *payload, size_t psz,
                          char *errcode, char *errbuf, size_t errsz) {
-    /* Resolve and validate every entry first. */
-    for (uint32_t i = 0; i < w->n; ++i) {
-        RtSlot *sl = rt_lookup_handle(st, w->entries[i].handle);
-        if (!sl) {
-            RT_ST_ERR("ERR_STALE_HANDLE", "tensor %u of the writer references a freed slot", i);
-            return false;
-        }
-        if (rt_st_dtype_from_rt(sl->dtype) < 0) {
-            RT_ST_ERR("ERR_DTYPE", "slot dtype %d has no safetensors dtype", (int)sl->dtype);
-            return false;
-        }
-        RtStWriterEntry *e = &w->entries[i];
-        if (e->rank == 0xff) { /* 1-D default shape */
-            e->rank = 1;
-            e->shape[0] = (uint64_t)sl->numel;
-        }
-        /* Any overflowing partial product fails here: the loader rejects it too, even when a later 0 dim would
-         * make the saturated product 0 and match an empty slot. */
-        uint64_t numel = 1;
-        for (uint8_t d = 0; d < e->rank; ++d) {
-            if (__builtin_mul_overflow(numel, e->shape[d], &numel)) {
-                RT_ST_ERR("ERR_INVALID_ARG", "shape of tensor %u overflows 64-bit element counts", i);
-                return false;
-            }
-        }
-        if (numel != (uint64_t)sl->numel) {
-            RT_ST_ERR("ERR_INVALID_ARG", "shape of tensor %u has %" PRIu64 " elements, slot has %" PRId64,
-                      i, numel, sl->numel);
-            return false;
-        }
-    }
-    char *hdr = NULL;
-    size_t hlen = 0, hcap = 0;
-    bool ok = rt_st_appendf(&hdr, &hlen, &hcap, "{\"__metadata__\":{\"format\":\"pt\",\"writer\":\"alien-ml\"}");
-    uint64_t off = 0;
-    for (uint32_t i = 0; ok && i < w->n; ++i) {
-        RtStWriterEntry *e = &w->entries[i];
-        RtSlot *sl = rt_lookup_handle(st, e->handle);
-        int di = rt_st_dtype_from_rt(sl->dtype);
-        ok = rt_st_appendf(&hdr, &hlen, &hcap, ",") && rt_st_json_str(&hdr, &hlen, &hcap, e->name, e->name_len) &&
-             rt_st_appendf(&hdr, &hlen, &hcap, ":{\"dtype\":\"%s\",\"shape\":[", rt_st_dtypes[di].name);
-        for (uint8_t d = 0; ok && d < e->rank; ++d)
-            ok = rt_st_appendf(&hdr, &hlen, &hcap, "%s%" PRIu64, d ? "," : "", e->shape[d]);
-        ok = ok && rt_st_appendf(&hdr, &hlen, &hcap, "],\"data_offsets\":[%" PRIu64 ",%" PRIu64 "]}", off, off + sl->nbytes);
-        off += sl->nbytes;
-    }
-    ok = ok && rt_st_appendf(&hdr, &hlen, &hcap, "}");
-    while (ok && (8 + hlen) % 8 != 0) ok = rt_st_appendf(&hdr, &hlen, &hcap, " ");
-    if (ok && (uint64_t)hlen > RT_ST_MAX_HEADER) {
-        free(hdr);
-        RT_ST_ERR("ERR_INVALID_ARG", "header of %zu bytes exceeds the 100 MiB loader limit", hlen);
+    size_t sl_bytes = (size_t)w->n * sizeof(RtStWriteSlot);
+    size_t sp_cap = sl_bytes + (w->name_len > sizeof(RtStWritePlan) ? w->name_len : sizeof(RtStWritePlan)) + 64u;
+    uint8_t *sp = (uint8_t *)calloc(1, sp_cap);
+    if (!sp) {
+        RT_ST_ERR("ERR_OOM", "header construction failed");
         return false;
     }
-    if (!ok) {
+    RtStWriteSlot *slots = (RtStWriteSlot *)sp;
+    for (uint32_t i = 0; i < w->n; ++i) {
+        RtSlot *sl = rt_lookup_handle(st, w->entries[i].handle);
+        slots[i] = sl ? (RtStWriteSlot){(int64_t)sl->dtype, (uint64_t)sl->numel, (uint64_t)sl->nbytes}
+                      : (RtStWriteSlot){-1, 0, 0};
+    }
+    uint8_t dummy_ent[sizeof(RtStWriterRec)] = {0}, dummy_pool[1] = {0};
+    const uint8_t *pool_p = w->name_pool ? (const uint8_t *)w->name_pool : dummy_pool;
+    uint8_t *ents_p = w->entries ? (uint8_t *)w->entries : dummy_ent;
+    int64_t pr = st_as_writer_plan_header(ents_p, (int64_t)((size_t)w->n * sizeof(RtStWriterRec)), pool_p,
+                                          (int64_t)w->name_len, sp, (int64_t)(sl_bytes + sizeof(RtStWritePlan)));
+    RtStWritePlan plan;
+    memcpy(&plan, sp + sl_bytes, sizeof(plan));
+    if (pr < 0) {
+        free(sp);
+        if (plan.err_code == 1)
+            RT_ST_ERR("ERR_STALE_HANDLE", "tensor %" PRIu64 " of the writer references a freed slot", plan.err_idx);
+        else if (plan.err_code == 2)
+            RT_ST_ERR("ERR_DTYPE", "slot dtype %" PRIu64 " has no safetensors dtype", plan.err_a);
+        else if (plan.err_code == 3)
+            RT_ST_ERR("ERR_INVALID_ARG", "shape of tensor %" PRIu64 " overflows 64-bit element counts", plan.err_idx);
+        else if (plan.err_code == 4)
+            RT_ST_ERR("ERR_INVALID_ARG", "shape of tensor %" PRIu64 " has %" PRIu64 " elements, slot has %" PRIu64,
+                      plan.err_idx, plan.err_a, plan.err_b);
+        else
+            RT_ST_ERR("ERR_INVALID_ARG", "header of %" PRIu64 " bytes exceeds the 100 MiB loader limit",
+                      plan.header_len);
+        return false;
+    }
+    if (w->name_len > 0) memcpy(sp + sl_bytes, w->name_pool, w->name_len);
+    size_t full_hdr_sz = 8u + (size_t)plan.header_len;
+    uint8_t *hdr = (uint8_t *)malloc(full_hdr_sz);
+    if (!hdr || st_as_writer_emit_header(ents_p, (int64_t)((size_t)w->n * sizeof(RtStWriterRec)), sp,
+                                         (int64_t)(sl_bytes + w->name_len), hdr,
+                                         (int64_t)full_hdr_sz) != (int64_t)full_hdr_sz) {
+        free(sp);
         free(hdr);
         RT_ST_ERR("ERR_OOM", "header construction failed");
         return false;
     }
-    /* Re-resolve at commit time: the confined walk yields the destination directory fd, and the data goes to an
-     * exclusive 0600 temp file in it that is renamed over the leaf only if the leaf may be replaced. */
+    free(sp);
     RtPathRef ref;
     const char *pcode = NULL, *pmsg = NULL;
     if (!rt_pg_resolve(st, w->path, true, &ref, &pcode, &pmsg)) {
@@ -2325,9 +1868,7 @@ static bool rt_st_commit(RtState *st, RtStState *s, RtStWriter *w, char *payload
         RT_ST_ERR("ERR_IO", "SAFETENSORS_SAVE_COMMIT: cannot create the output file in its directory");
         return false;
     }
-    uint8_t lenb[8];
-    for (int i = 0; i < 8; ++i) lenb[i] = (uint8_t)((uint64_t)hlen >> (8 * i));
-    ok = rt_st_write_all(fd, lenb, 8) && rt_st_write_all(fd, hdr, hlen);
+    bool ok = rt_st_write_all(fd, hdr, full_hdr_sz);
     free(hdr);
     if (!ok) RT_ST_ERR("ERR_IO", "write failed: %s", strerror(errno));
     bool need_sync = false;
@@ -2347,27 +1888,20 @@ static bool rt_st_commit(RtState *st, RtStState *s, RtStWriter *w, char *payload
             need_sync = true;
         }
         rt_st_pinned_init(st, s);
-        uint8_t *heap = NULL;
-        void *buf = s->pinned[0];
-        if (!buf) {
-            heap = (uint8_t *)malloc(RT_ST_CHUNK);
-            buf = heap;
-        }
+        uint8_t *heap = s->pinned[0] ? NULL : (uint8_t *)malloc(RT_ST_CHUNK);
+        void *buf = s->pinned[0] ? s->pinned[0] : heap;
         if (!buf) {
             RT_ST_ERR("ERR_OOM", "download buffer allocation failed");
             ok = false;
             break;
         }
-        /* The pinned buffers may still be the source of an in-flight upload: reusing one after a failed wait
-         * would download over a buffer the device may still read. */
-        for (int b = 0; ok && b < 2; ++b) {
+        for (int b = 0; ok && b < 2; ++b)
             if (!rt_st_wait_buf(st, s, b)) {
                 RT_ST_ERR("ERR_SESSION_POISONED", "staging buffer event wait failed during save");
                 ok = false;
             }
-        }
         for (size_t done = 0; ok && done < sl->nbytes;) {
-            size_t len = sl->nbytes - done < RT_ST_CHUNK ? sl->nbytes - done : RT_ST_CHUNK;
+            size_t len = (sl->nbytes - done) < RT_ST_CHUNK ? (sl->nbytes - done) : RT_ST_CHUNK;
             if (st->cu.cuMemcpyDtoH_v2(buf, sl->dev_ptr + done, len) != CUDA_SUCCESS) {
                 st->poisoned = true;
                 RT_ST_ERR("ERR_SESSION_POISONED", "cuMemcpyDtoH failed during save");
@@ -2395,56 +1929,53 @@ static bool rt_st_commit(RtState *st, RtStState *s, RtStWriter *w, char *payload
         return false;
     }
     rt_pg_release(&ref);
-    uint64_t total = 8u + (uint64_t)hlen + off;
+    uint64_t total = (uint64_t)full_hdr_sz + plan.data_bytes;
     s->bytes_saved += total;
     snprintf(payload, psz, "%" PRIu64, total);
     return true;
 }
 
-/* Parses "name[:d0xd1x...]" (name percent-decoded) into a writer entry. */
-static bool rt_st_parse_spec(const char *tok, RtStWriterEntry *e) {
+static bool rt_st_parse_spec_rec(const char *tok, RtStWriterRec *e, char *name_out, size_t *name_len_out) {
     char buf[RT_ST_MAX_NAME * 3 + 512];
     size_t tl = strlen(tok);
     if (tl >= sizeof(buf)) return false;
-    memcpy(buf, tok, tl + 1);
+    memcpy(buf, tok, tl + 1u);
     char *colon = strchr(buf, ':');
-    e->rank = 0xff;
+    e->rank = 0xffu;
     if (colon) {
         *colon = '\0';
-        char *p = colon + 1;
-        e->rank = 0;
-        if (strcmp(p, "s") != 0) { /* "s" = scalar */
-            for (;;) {
-                if (e->rank >= RT_ST_MAX_RANK || *p < '0' || *p > '9') return false;
-                char *end = NULL;
-                errno = 0;
-                unsigned long long v = strtoull(p, &end, 10);
-                if (errno || end == p) return false;
-                e->shape[e->rank++] = (uint64_t)v;
-                if (*end == '\0') break;
-                if (*end != 'x') return false;
-                p = end + 1;
-            }
-        }
+        if (st_as_parse_shape_spec((const uint8_t *)(colon + 1), (int64_t)strlen(colon + 1), (uint8_t *)e,
+                                   (int64_t)sizeof(*e)) < 0)
+            return false;
     }
-    char name[RT_ST_MAX_NAME + 1];
     size_t nl = 0;
-    if (!rt_st_pct_decode(buf, name, sizeof(name), &nl) || nl == 0 || strcmp(name, "__metadata__") == 0) return false;
-    for (size_t i = 0; i < nl;) { /* names must stay valid UTF-8 so the loader can read the file back */
-        size_t ul = rt_st_utf8_len((const uint8_t *)name + i, (const uint8_t *)name + nl);
-        if (ul == 0) return false;
-        i += ul;
-    }
-    e->name = strdup(name);
+    if (!rt_st_pct_decode(buf, name_out, RT_ST_MAX_NAME + 1u, &nl) || nl == 0 ||
+        (nl == 12u && memcmp(name_out, "__metadata__", 12u) == 0) ||
+        !stp_as_utf8_valid((const uint8_t *)name_out, (int64_t)nl))
+        return false;
+    *name_len_out = nl;
+    return true;
+}
+
+RT_ST_UNUSED static bool rt_st_parse_spec(const char *tok, RtStWriterEntry *e) {
+    RtStWriterRec rec;
+    memset(&rec, 0, sizeof(rec));
+    char name_out[RT_ST_MAX_NAME + 1];
+    size_t nl = 0;
+    if (!rt_st_parse_spec_rec(tok, &rec, name_out, &nl)) return false;
+    e->name = strdup(name_out);
+    if (!e->name) return false;
     e->name_len = (uint32_t)nl;
-    return e->name != NULL;
+    e->rank = (uint8_t)rec.rank;
+    memcpy(e->shape, rec.shape, sizeof(e->shape));
+    return true;
 }
 
 /* ---------------------------------------------------------------------------
- * Teardown
+ * Teardown & fork drop
  * ------------------------------------------------------------------------- */
 RT_ST_UNUSED static void rt_safetensors_teardown(RtState *st) {
-    rt_pg_cleanup_session(st); /* session-scoped SAVE / PROF_EXPORT_CHROME outputs (rt_path_guard.h) */
+    rt_pg_cleanup_session(st);
 #ifdef RT_STATE_HAS_SAFETENSORS
     RtStState *s = (RtStState *)st->safetensors;
     st->safetensors = NULL;
@@ -2455,7 +1986,6 @@ RT_ST_UNUSED static void rt_safetensors_teardown(RtState *st) {
     for (int i = 0; i < RT_ST_MAX_FILES; ++i) rt_st_close_file(&s->files[i]);
     for (int i = 0; i < RT_ST_MAX_WRITERS; ++i) rt_st_writer_reset(&s->writers[i]);
     if (st->cu.loaded && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
-        /* Pending convert / quantize kernels may still reference the module. */
         if (st->cu.stream) (void)rt_cuda_sync(st);
         for (int b = 0; b < 2; ++b) {
             if (s->ev_pending[b] && s->ev[b] && st->cu.cuEventSynchronize)
@@ -2465,16 +1995,13 @@ RT_ST_UNUSED static void rt_safetensors_teardown(RtState *st) {
         }
         if (s->mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(s->mod);
     } else if (st->cu.is_capturing || st->cu.capture_stuck) {
-        for (int b = 0; b < 2; ++b) {
+        for (int b = 0; b < 2; ++b)
             if (s->pinned[b]) (void)rt_cublas_defer_stuck_handle(s->pinned[b]);
-        }
         if (s->mod) (void)rt_cublas_defer_stuck_handle((void *)s->mod);
     }
     free(s);
 }
 
-/* Drops every inherited safetensors side-table entry in a fork() child: unmaps and closes child
- * file descriptors and frees child heap state without calling CUDA or unlinking parent files. */
 RT_ST_UNUSED static void rt_safetensors_fork_drop_all(void) {
 #ifndef RT_STATE_HAS_SAFETENSORS
     pthread_mutex_lock(&g_rt_st_mu);
@@ -2498,7 +2025,6 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
                                        char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
     if (strncmp(verb, "SAFETENSORS_", 12) != 0) return 0;
     payload[0] = '\0';
-    const char *op = verb + 12;
     if (st->is_cuda && st->cu.is_capturing) {
         RT_ST_ERR("ERR_INVALID_ARG", "%s is not allowed during CUDA Graph capture", verb);
         return -1;
@@ -2508,15 +2034,16 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
         RT_ST_ERR("ERR_OOM", "safetensors state allocation failed");
         return -1;
     }
-    if (strcmp(op, "OPEN") == 0) {
-        if (ntoks != 4) { RT_ST_ERR("ERR_PARSE", "SAFETENSORS_OPEN expects path"); return -1; }
-        return rt_st_open(st, s, toks[3], payload, psz, errcode, errbuf, errsz) ? 1 : -1;
+    const char *op = verb + 12;
+    int64_t vid = st_as_match_verb((const uint8_t *)op, (int64_t)strlen(op));
+    if (vid == 1 || vid == 2) {
+        if (ntoks != 4) {
+            RT_ST_ERR("ERR_PARSE", "%s expects path", verb);
+            return -1;
+        }
+        return rt_st_open_common(st, s, toks[3], vid == 2, payload, psz, errcode, errbuf, errsz) ? 1 : -1;
     }
-    if (strcmp(op, "OPEN_INDEX") == 0) {
-        if (ntoks != 4) { RT_ST_ERR("ERR_PARSE", "SAFETENSORS_OPEN_INDEX expects path"); return -1; }
-        return rt_st_open_index(st, s, toks[3], payload, psz, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    if (strcmp(op, "STAT") == 0) {
+    if (vid == 3) {
         int nf = 0, nw = 0;
         for (int i = 0; i < RT_ST_MAX_FILES; ++i) nf += s->files[i].in_use;
         for (int i = 0; i < RT_ST_MAX_WRITERS; ++i) nw += s->writers[i].in_use;
@@ -2527,12 +2054,14 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
                  s->pinned[0] ? 2 * RT_ST_CHUNK : (size_t)0);
         return 1;
     }
-    if (strcmp(op, "SAVE_BEGIN") == 0) {
+    if (vid == 4) {
         if (ntoks != 4) { RT_ST_ERR("ERR_PARSE", "SAFETENSORS_SAVE_BEGIN expects path"); return -1; }
         int slot = -1;
-        for (int i = 0; i < RT_ST_MAX_WRITERS; ++i) {
-            if (!s->writers[i].in_use) { slot = i; break; }
-        }
+        for (int i = 0; i < RT_ST_MAX_WRITERS; ++i)
+            if (!s->writers[i].in_use) {
+                slot = i;
+                break;
+            }
         if (slot < 0) { RT_ST_ERR("ERR_OOM", "too many open writers"); return -1; }
         RtStWriter *w = &s->writers[slot];
         if (!rt_st_pct_decode(toks[3], w->path, sizeof(w->path) - 64, NULL) || !w->path[0]) {
@@ -2540,7 +2069,6 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
             RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_SAVE_BEGIN: bad path token");
             return -1;
         }
-        /* Early policy check (repeated at COMMIT, where the file is actually written). */
         RtPathRef ref;
         const char *pcode = NULL, *pmsg = NULL;
         if (!rt_pg_resolve(st, w->path, true, &ref, &pcode, &pmsg)) {
@@ -2554,81 +2082,103 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
         snprintf(payload, psz, "%" PRIu64, (uint64_t)w->gen * RT_ST_MAX_WRITERS + (uint64_t)slot + 1u);
         return 1;
     }
-    if (strcmp(op, "SAVE_ADD") == 0 || strcmp(op, "SAVE_COMMIT") == 0 || strcmp(op, "SAVE_ABORT") == 0) {
-        bool add = op[5] == 'A' && op[6] == 'D';
-        if (ntoks != (add ? 6 : 4)) {
-            RT_ST_ERR("ERR_PARSE", "%s", add ? "SAFETENSORS_SAVE_ADD expects wid name[:shape] handle" : "expects wid");
+    if (vid >= 5 && vid <= 7) {
+        if (ntoks != (vid == 5 ? 6 : 4)) {
+            RT_ST_ERR("ERR_PARSE", "%s",
+                      vid == 5 ? "SAFETENSORS_SAVE_ADD expects wid name[:shape] handle" : "expects wid");
             return -1;
         }
         RtStWriter *w = rt_st_writer(s, toks[3]);
         if (!w) { RT_ST_ERR("ERR_INVALID_ARG", "stale or unknown writer id"); return -1; }
-        if (strcmp(op, "SAVE_ABORT") == 0) {
+        if (vid == 7) {
             rt_st_writer_reset(w);
             return 1;
         }
-        if (!add) {
+        if (vid == 6) {
             bool ok = rt_st_commit(st, s, w, payload, psz, errcode, errbuf, errsz);
             rt_st_writer_reset(w);
             return ok ? 1 : -1;
         }
         uint64_t h = 0;
-        RtStWriterEntry e;
+        RtStWriterRec e;
         memset(&e, 0, sizeof(e));
+        char name_buf[RT_ST_MAX_NAME + 1];
+        size_t nl = 0;
         if (!rt_parse_u64(toks[5], &h) || !rt_lookup_handle(st, h)) {
             RT_ST_ERR("ERR_STALE_HANDLE", "SAFETENSORS_SAVE_ADD: invalid handle");
             return -1;
         }
-        if (!rt_st_parse_spec(toks[4], &e)) {
+        if (!rt_st_parse_spec_rec(toks[4], &e, name_buf, &nl)) {
             RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_SAVE_ADD: bad name[:d0xd1...] spec");
             return -1;
         }
-        if (rt_st_writer_find(w, e.name, e.name_len)) {
-            free(e.name);
-            RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_SAVE_ADD: duplicate tensor name");
-            return -1;
+        if (w->name_len + nl + 1u > w->name_cap) {
+            size_t nc = w->name_cap ? w->name_cap : 1024u;
+            while (nc < w->name_len + nl + 1u)
+                nc *= 2u;
+            char *np = (char *)realloc(w->name_pool, nc);
+            if (!np) {
+                RT_ST_ERR("ERR_OOM", "writer name pool growth failed");
+                return -1;
+            }
+            w->name_pool = np;
+            w->name_cap = nc;
+        }
+        memcpy(w->name_pool + w->name_len, name_buf, nl + 1u);
+        if (w->hcap > 0) {
+            uint64_t key_meta[2] = {(uint64_t)w->name_len, (uint64_t)nl};
+            memcpy((uint8_t *)w->name_index + (size_t)w->hcap * 4u, key_meta, 16u);
+            if (st_as_writer_find((const uint8_t *)w->name_index, (int64_t)((size_t)w->hcap * 4u + 16u),
+                                  (const uint8_t *)w->entries, (int64_t)((size_t)w->n * sizeof(*w->entries)),
+                                  (const uint8_t *)w->name_pool, (int64_t)(w->name_len + nl + 1u))) {
+                RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_SAVE_ADD: duplicate tensor name");
+                return -1;
+            }
         }
         if (w->n >= RT_ST_MAX_WRITER_TENSORS) {
-            free(e.name);
             RT_ST_ERR("ERR_OOM", "writer holds too many tensors");
             return -1;
         }
-        /* Header budget: the entry needs at least its escaped JSON name plus RT_ST_ENTRY_MIN_JSON bytes, so the
-         * writer is refused here, long before COMMIT would build a header the loader rejects. */
-        uint64_t need = w->header_min + rt_st_json_len(e.name, e.name_len) + RT_ST_ENTRY_MIN_JSON;
+        uint64_t need = w->header_min + (uint64_t)st_as_json_escaped_len((const uint8_t *)name_buf, (int64_t)nl) +
+                        RT_ST_ENTRY_MIN_JSON;
         if (need > RT_ST_MAX_HEADER) {
-            free(e.name);
             RT_ST_ERR("ERR_INVALID_ARG", "SAFETENSORS_SAVE_ADD: header would exceed the 100 MiB loader limit");
             return -1;
         }
-        if (!rt_st_writer_index_reserve(w, w->n + 1)) {
-            free(e.name);
+        if (!rt_st_writer_index_reserve(w, w->n + 1u)) {
             RT_ST_ERR("ERR_OOM", "writer index growth failed");
             return -1;
         }
         if (w->n == w->cap) {
-            uint32_t nc = w->cap ? w->cap * 2 : 64;
-            RtStWriterEntry *ne = (RtStWriterEntry *)realloc(w->entries, (size_t)nc * sizeof(*ne));
-            if (!ne) { free(e.name); RT_ST_ERR("ERR_OOM", "writer growth failed"); return -1; }
+            uint32_t nc = w->cap ? w->cap * 2u : 64u;
+            RtStWriterRec *ne = (RtStWriterRec *)realloc(w->entries, (size_t)nc * sizeof(*ne));
+            if (!ne) {
+                RT_ST_ERR("ERR_OOM", "writer growth failed");
+                return -1;
+            }
             w->entries = ne;
             w->cap = nc;
         }
+        e.name_off = (uint64_t)w->name_len;
+        e.name_len = (uint32_t)nl;
         e.handle = h;
-        w->entries[w->n] = e;
-        rt_st_writer_index_put(w, w->n);
-        w->n++;
+        w->name_len += nl + 1u;
+        w->entries[w->n++] = e;
+        (void)st_as_writer_put((uint8_t *)w->name_index, (int64_t)((size_t)w->hcap * 4u), (const uint8_t *)w->entries,
+                               (int64_t)((size_t)w->n * sizeof(*w->entries)), (const uint8_t *)w->name_pool,
+                               (int64_t)w->name_len);
         w->header_min = need;
         return 1;
     }
-    /* Remaining verbs address an open file. */
     if (ntoks < 4) { RT_ST_ERR("ERR_PARSE", "%s expects a file id", verb); return -1; }
     RtStFile *f = rt_st_file(s, toks[3]);
     if (!f) { RT_ST_ERR("ERR_INVALID_ARG", "stale or unknown safetensors file id"); return -1; }
-    if (strcmp(op, "CLOSE") == 0) {
+    if (vid == 8) {
         if (ntoks != 4) { RT_ST_ERR("ERR_PARSE", "SAFETENSORS_CLOSE expects fid"); return -1; }
         rt_st_close_file(f);
         return 1;
     }
-    if (strcmp(op, "LIST") == 0) {
+    if (vid == 9) {
         uint64_t start = 0, max = 0;
         if (ntoks != 6 || !rt_parse_u64(toks[4], &start) || !rt_parse_u64(toks[5], &max)) {
             RT_ST_ERR("ERR_PARSE", "SAFETENSORS_LIST expects fid start max");
@@ -2639,48 +2189,21 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
             RT_ST_ERR("ERR_INTERNAL", "payload too small");
             return -1;
         }
-        size_t pos = (size_t)p0;
-        size_t next_pos = pos + 24u; /* reserve room for the "next" field */
+        size_t pos = (size_t)p0, next_pos = pos + 24u, bsz = psz - next_pos, bp = 0;
         char *body = payload + next_pos;
-        size_t bsz = psz - next_pos, bp = 0;
         body[0] = '\0';
         uint64_t i = start;
         for (; i < f->n && i - start < max; ++i) {
             const RtStTensor *t = &f->tensors[i];
-            size_t save = bp;
-            char tmp[256];
-            int nlen = snprintf(tmp, sizeof(tmp), "%s%" PRIu64 ":", bp ? " " : "", i);
-            bool ok = nlen > 0 && (size_t)nlen < sizeof(tmp) && bp + (size_t)nlen + 1u < bsz;
-            if (ok) { memcpy(body + bp, tmp, (size_t)nlen); bp += (size_t)nlen; body[bp] = '\0'; }
-            ok = ok && rt_st_pct_encode(body, bsz, &bp, t->name, t->name_len);
-            if (ok) {
-                int w = snprintf(tmp, sizeof(tmp), ":%s:", rt_st_dtypes[t->dtype].name);
-                size_t m = 0;
-                ok = w > 0 && (size_t)w < sizeof(tmp);
-                if (ok) m = (size_t)w;
-                for (uint8_t d = 0; ok && d < t->rank; ++d) {
-                    w = snprintf(tmp + m, sizeof(tmp) - m, "%s%" PRIu64, d ? "x" : "", t->shape[d]);
-                    if (w < 0 || (size_t)w >= sizeof(tmp) - m) { ok = false; break; }
-                    m += (size_t)w;
-                }
-                if (ok && t->rank == 0) {
-                    w = snprintf(tmp + m, sizeof(tmp) - m, "s");
-                    if (w < 0 || (size_t)w >= sizeof(tmp) - m) ok = false;
-                    else m += (size_t)w;
-                }
-                if (ok) {
-                    w = snprintf(tmp + m, sizeof(tmp) - m, ":%" PRIu64, t->end - t->begin);
-                    if (w < 0 || (size_t)w >= sizeof(tmp) - m) ok = false;
-                    else m += (size_t)w;
-                }
-                ok = ok && m > 0u && m < sizeof(tmp) && bp + m + 1u < bsz;
-                if (ok) { memcpy(body + bp, tmp, m); bp += m; body[bp] = '\0'; }
-            }
-            if (!ok) {
-                bp = save;
+            RtStFmtTensor fm = {i, t->dtype, t->rank, {0}, t->end - t->begin, bp ? 1u : 0u};
+            memcpy(fm.shape, t->shape, sizeof(fm.shape));
+            int64_t w = st_as_fmt_list_entry((const uint8_t *)t->name, (int64_t)t->name_len, (const uint8_t *)&fm,
+                                             (int64_t)sizeof(fm), (uint8_t *)(body + bp), (int64_t)(bsz - bp));
+            if (w < 0) {
                 body[bp] = '\0';
                 break;
             }
+            bp += (size_t)w;
         }
         if (i == start && start < f->n && max > 0) {
             RT_ST_ERR("ERR_INTERNAL", "SAFETENSORS_LIST: entry %" PRIu64 " does not fit the reply", start);
@@ -2697,30 +2220,20 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
         if (bp) payload[pos + (size_t)nl] = ' ';
         return 1;
     }
-    if (strcmp(op, "INFO") == 0) {
+    if (vid == 10) {
         if (ntoks != 5) { RT_ST_ERR("ERR_PARSE", "SAFETENSORS_INFO expects fid name"); return -1; }
         int i = rt_st_lookup(f, toks[4]);
         if (i < 0) { RT_ST_ERR("ERR_NOT_FOUND", "tensor not found"); return -1; }
         const RtStTensor *t = &f->tensors[i];
-        int m = snprintf(payload, psz, "%d %s %u ", i, rt_st_dtypes[t->dtype].name, t->rank);
-        size_t pos = (m > 0 && psz > 0) ? ((size_t)m < psz ? (size_t)m : psz - 1) : 0;
-        for (uint8_t d = 0; d < t->rank && pos + 1 < psz; ++d) {
-            int w = snprintf(payload + pos, psz - pos, "%s%" PRIu64, d ? "x" : "", t->shape[d]);
-            if (w <= 0) break;
-            pos = ((size_t)w < psz - pos) ? (pos + (size_t)w) : (psz - 1);
-        }
-        if (t->rank == 0 && pos + 1 < psz) {
-            int w = snprintf(payload + pos, psz - pos, "s");
-            if (w > 0) pos = ((size_t)w < psz - pos) ? (pos + (size_t)w) : (psz - 1);
-        }
-        if (pos + 1 < psz) {
-            (void)snprintf(payload + pos, psz - pos, " %" PRIu64 " %" PRIu64, t->end - t->begin,
-                           f->shards[t->shard].data_off + t->begin);
-        }
+        RtStFmtTensor fm = {(uint64_t)i, t->dtype,          t->rank,
+                            {0},         t->end - t->begin, f->shards[t->shard].data_off + t->begin};
+        memcpy(fm.shape, t->shape, sizeof(fm.shape));
+        if (st_as_fmt_info((const uint8_t *)&fm, (int64_t)sizeof(fm), (uint8_t *)payload, (int64_t)psz) < 0)
+            payload[0] = '\0';
         return 1;
     }
-    if (strcmp(op, "LOAD") == 0 || strcmp(op, "LOAD_INTO") == 0) {
-        bool into = op[4] == '_';
+    if (vid == 11 || vid == 12) {
+        bool into = (vid == 12);
         if (ntoks != (into ? 7 : 6)) {
             RT_ST_ERR("ERR_PARSE", "%s", into ? "SAFETENSORS_LOAD_INTO expects fid name dst elem_off"
                                              : "SAFETENSORS_LOAD expects fid name dtype|raw");
@@ -2743,16 +2256,12 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
         }
         RtDtype dt;
         if (strcmp(toks[5], "raw") == 0) {
-            if (rt_st_dtypes[t->dtype].rt >= 0) {
-                dt = (RtDtype)rt_st_dtypes[t->dtype].rt;
-            } else if (rt_st_dtypes[t->dtype].size == 1 &&
-                       (strcmp(rt_st_dtypes[t->dtype].name, "F8_E4M3") == 0 ||
-                        strcmp(rt_st_dtypes[t->dtype].name, "F8_E5M2") == 0)) {
-                dt = DT_U8;
-            } else {
+            int64_t rdt = st_as_raw_dtype((int64_t)t->dtype);
+            if (rdt < 0) {
                 RT_ST_ERR("ERR_DTYPE", "%s tensors have no runtime dtype", rt_st_dtypes[t->dtype].name);
                 return -1;
             }
+            dt = (RtDtype)rdt;
         } else if (!rt_parse_dtype(toks[5], &dt)) {
             RT_ST_ERR("ERR_PARSE", "bad dtype");
             return -1;
@@ -2770,7 +2279,7 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
         snprintf(payload, psz, "%" PRIu64, h);
         return 1;
     }
-    if (strcmp(op, "LOAD_QUANT_W4") == 0) {
+    if (vid == 13) {
         uint64_t hp = 0, hs = 0, hc = 0;
         int group = 0;
         if (ntoks < 9 || !rt_parse_u64(toks[4], &hp) || !rt_parse_u64(toks[5], &hs) || !rt_parse_u64(toks[6], &hc) ||
@@ -2784,15 +2293,15 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
             RT_ST_ERR("ERR_STALE_HANDLE", "SAFETENSORS_LOAD_QUANT_W4: invalid handle");
             return -1;
         }
-        return rt_st_quant_w4(st, s, f, toks + 8, ntoks - 8, packed, scales, codes, group, errcode, errbuf, errsz)
-                   ? 1 : -1;
+        return rt_st_quant_w4(st, s, f, toks + 8, ntoks - 8, packed, scales, codes, group, errcode, errbuf, errsz) ? 1
+                                                                                                                   : -1;
     }
-    if (strcmp(op, "LOAD_QUANT_W4_SLICE") == 0) {
-        uint64_t hc = 0, hs = 0, row_off = 0, nrows = 0, col_off = 0, ncols = 0;
+    if (vid == 14) {
+        uint64_t hc = 0, hs = 0, r0 = 0, nr = 0, c0 = 0, nc = 0;
         int group = 0;
         if (ntoks != 12 || !rt_parse_u64(toks[4], &hc) || !rt_parse_u64(toks[5], &hs) ||
-            !rt_parse_int(toks[6], &group) || !rt_parse_u64(toks[7], &row_off) ||
-            !rt_parse_u64(toks[8], &nrows) || !rt_parse_u64(toks[9], &col_off) || !rt_parse_u64(toks[10], &ncols)) {
+            !rt_parse_int(toks[6], &group) || !rt_parse_u64(toks[7], &r0) || !rt_parse_u64(toks[8], &nr) ||
+            !rt_parse_u64(toks[9], &c0) || !rt_parse_u64(toks[10], &nc)) {
             RT_ST_ERR("ERR_PARSE", "SAFETENSORS_LOAD_QUANT_W4_SLICE expects fid codes scales group r0 nr c0 nc name");
             return -1;
         }
@@ -2801,13 +2310,14 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
             RT_ST_ERR("ERR_STALE_HANDLE", "SAFETENSORS_LOAD_QUANT_W4_SLICE: invalid handle");
             return -1;
         }
-        return rt_st_quant_w4_slice(st, s, f, toks[11], codes, scales, group, row_off, nrows, col_off, ncols,
-                                    errcode, errbuf, errsz) ? 1 : -1;
+        return rt_st_quant_w4_slice(st, s, f, toks[11], codes, scales, group, r0, nr, c0, nc, errcode, errbuf, errsz)
+                   ? 1
+                   : -1;
     }
-    if (strcmp(op, "LOAD_SLICE_INTO") == 0) {
-        uint64_t hd = 0, row_off = 0, nrows = 0, col_off = 0, ncols = 0;
-        if (ntoks != 10 || !rt_parse_u64(toks[5], &hd) || !rt_parse_u64(toks[6], &row_off) ||
-            !rt_parse_u64(toks[7], &nrows) || !rt_parse_u64(toks[8], &col_off) || !rt_parse_u64(toks[9], &ncols)) {
+    if (vid == 15) {
+        uint64_t hd = 0, r0 = 0, nr = 0, c0 = 0, nc = 0;
+        if (ntoks != 10 || !rt_parse_u64(toks[5], &hd) || !rt_parse_u64(toks[6], &r0) || !rt_parse_u64(toks[7], &nr) ||
+            !rt_parse_u64(toks[8], &c0) || !rt_parse_u64(toks[9], &nc)) {
             RT_ST_ERR("ERR_PARSE", "SAFETENSORS_LOAD_SLICE_INTO expects fid name dst r0 nr c0 nc");
             return -1;
         }
@@ -2816,8 +2326,7 @@ RT_NOINLINE RT_ST_UNUSED static int rt_safetensors_try_dispatch(RtState *st, con
             RT_ST_ERR("ERR_STALE_HANDLE", "SAFETENSORS_LOAD_SLICE_INTO: invalid destination");
             return -1;
         }
-        return rt_st_load_slice_into(st, s, f, toks[4], dst, row_off, nrows, col_off, ncols,
-                                     errcode, errbuf, errsz) ? 1 : -1;
+        return rt_st_load_slice_into(st, s, f, toks[4], dst, r0, nr, c0, nc, errcode, errbuf, errsz) ? 1 : -1;
     }
     RT_ST_ERR("ERR_PARSE", "unknown SAFETENSORS verb");
     return -1;

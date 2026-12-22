@@ -501,9 +501,10 @@
       (let* ((w2d-r (rtbuild/emit-ptx-overlays-into "." tmp "w2d"))
              (w2b1-r (rtbuild/emit-ptx-overlays-into "." tmp "w2b1"))
              (w5a-r (rtbuild/emit-ptx-overlays-into "." tmp "w5a"))
-             (_wd (chk! (cat "build W2D/W2B1/W5A leaves for UBSan host: " (str (cdr w2d-r)))
-                        (and (eq (car w2d-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok))))
-             (w2d-flags (append (cdr w2d-r) (append (cdr w2b1-r) (cdr w5a-r))))
+             (w3-r (rtbuild/emit-ptx-overlays-into "." tmp "w3"))
+             (_wd (chk! (cat "build W2D/W2B1/W5A/W3 leaves for UBSan host: " (str (cdr w2d-r)))
+                        (and (eq (car w2d-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok))))
+             (w2d-flags (append (cdr w2d-r) (append (cdr w2b1-r) (append (cdr w5a-r) (cdr w3-r)))))
              (lr (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                     "--out-dir" tmp "--alien" (find-tool "alien")) ""))
              (_lr (chk! (cat "build rt_lib leaves for UBSan host: " (at lr 2)) (fx= (at lr 0) 0)))

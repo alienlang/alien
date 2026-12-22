@@ -370,20 +370,16 @@ static void native_hardening_cases(void) {
         }
     }
 
-    /* 9. rt_st_json_str & rt_st_appendf: reject size_t overflow without infinite doubling loop; valid escapes work. */
+    /* 9. Safetensors Alien-S JSON escape & header emit. */
     {
-        char *jbuf = NULL;
-        size_t jlen = 0, jcap = 0;
-        CHECK(!rt_st_json_str(&jbuf, &jlen, &jcap, NULL, 1u));
-        CHECK(!rt_st_json_str(&jbuf, &jlen, &jcap, "a", SIZE_MAX / 6u));
-        jlen = SIZE_MAX - 2u;
-        CHECK(!rt_st_json_str(&jbuf, &jlen, &jcap, "a", 1u));
-        CHECK(!rt_st_appendf(&jbuf, &jlen, &jcap, "abc"));
-        jlen = 0u;
-        CHECK(rt_st_json_str(&jbuf, &jlen, &jcap, "a\"b\x01", 4u));
-        CHECK(rt_st_appendf(&jbuf, &jlen, &jcap, ":1"));
-        CHECK(jbuf != NULL && jlen == 14u && memcmp(jbuf, "\"a\\\"b\\u0001\":1", 14u) == 0);
-        free(jbuf);
+        CHECK(st_as_json_escaped_len((const uint8_t *)"a", -1) < 0 &&
+              st_as_json_escaped_len((const uint8_t *)"a\"b\x01", 4) == 10);
+        RtStWriterRec r = {.name_len = 4, .rank = 1, .shape = {1}};
+        struct { RtStWriteSlot s; char nm[4]; } p = {{DT_F32, 1, 4}, {'a', '"', 'b', 1}};
+        uint8_t h[160] = {0};
+        int64_t n = st_as_writer_emit_header((const uint8_t *)&r, 88, (const uint8_t *)&p, 28, h, 152);
+        CHECK(n > 64 && n <= 152 && strstr((const char *)(h + 8), "\"a\\\"b\\u0001\":") != NULL);
+        CHECK(st_as_writer_emit_header((const uint8_t *)&r, -1, (const uint8_t *)&p, 28, h, 152) < 0);
     }
 
     /* 10. rt_omni_parse_wav: rejects NULL/truncated/malformed inputs and handles odd trailing chunks without overflow. */
