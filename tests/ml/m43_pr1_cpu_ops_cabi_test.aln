@@ -1,0 +1,1566 @@
+;;; tests/ml/m43_pr1_cpu_ops_cabi_test.aln -- Pure-Alien C-ABI regression suite for PR #1 CPU ops.
+;;; Retires tests/ml/m43_pr1_cpu_ops_c_test.c (2,039 C LOC) with 100% assertion parity across all 10
+;;; regression groups: SDPA causal/edges, PROT_NONE guard-page stride-2 Conv1d, fork foreign DLPack
+;;; deleter, dlpack plan_run_ptrs + allowlist, safetensors snapshot/truncation, CPU_ISTFT_F64 hardening
+;;; & 1T==8T determinism, ConvTranspose2d/Conv1d/Conv2d big-kernel/crop/sparse/NaN/Inf, readonly guards,
+;;; wire-dim overflows, and subnormal/padded-Inf/all-pos error-code regressions.
+
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-unlink "unlink" ((p c-str)) -> i32)
+(extern-c c-rmdir "rmdir" ((p c-str)) -> i32)
+(extern-c c-truncate "truncate" ((p c-str) (sz i64)) -> i32)
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-fopen "fopen" ((p c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fseek "fseek" ((fp c-ptr) (off i64) (whence i32)) -> i32)
+(extern-c c-fwrite "fwrite" ((ptr c-ptr) (sz u64) (nmemb u64) (fp c-ptr)) -> u64)
+(extern-c c-fclose "fclose" ((fp c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-sin "sin" ((x f64)) -> f64)
+(extern-c c-cos "cos" ((x f64)) -> f64)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+(extern-c c-ldexp "ldexp" ((x f64) (e i32)) -> f64)
+
+;; Minimal C shim hooks: fork()+foreign deleter callback, PROT_NONE guard page, DLPack struct import, test hooks.
+(extern-c m43-fork-del "m43_test_fork_foreign_deleter" () -> i32)
+(extern-c m43-guard-alloc "m43_guard_alloc" ((xbytes u64) (out-base c-ptr) (out-len c-ptr)) -> c-ptr)
+(extern-c m43-guard-free "m43_guard_free" ((base c-ptr) (map-len u64)) -> void)
+(extern-c m43-dlpack-import-f32 "m43_dlpack_import_f32"
+  ((st c-ptr) (data c-ptr) (ndim i32) (shape c-ptr) (strides c-ptr) (take i32) (oh c-ptr)) -> i32)
+(extern-c m43-hooks-enabled "m43_hooks_enabled" () -> i32)
+(extern-c m43-qd-scratch-cap "m43_qd_scratch_cap" ((st c-ptr)) -> u64)
+(extern-c m43-set-st-fail-after "m43_set_st_fail_after" ((n u64)) -> void)
+
+;; Public libalien_ml_rt.so C-ABI entrypoints.
+(extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-rpc "alien_ml_ffi_rpc" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
+(extern-c ffi-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-write "alien_ml_ffi_write" ((st c-ptr) (h u64) (src c-ptr) (nb u64)) -> i32)
+(extern-c ffi-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (onb c-ptr)) -> i32)
+(extern-c ffi-tensor-view "alien_ml_ffi_tensor_view" ((st c-ptr) (h u64) (v c-ptr)) -> i32)
+(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+(extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+(extern-c dlp-plan-ptrs "alien_ml_dlpack_plan_run_ptrs"
+  ((st c-ptr) (pid i64) (stream u64) (nin i32) (ins c-ptr) (nout i32) (outs c-ptr) (flags u32)) -> i32)
+
+;; Fail-closed assertion helper.
+(def- check! ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "CHECK FAILED m43_pr1_cpu_ops_cabi: " msg)) (error msg))))
+
+;; Checked calloc wrapper failing closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+  (let ((p (c-calloc (if (fx> n 0) n 1) sz)))
+    (check! (not (= p 0)) "calloc")
+    p))
+
+;; Floating-point predicates and helpers.
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def- f64-nan? ((x f64)) -> bool (not (f64= x x)))
+(def- f64-inf? ((x f64)) -> bool (or (f64= x (f64/ 1.0 0.0)) (f64= x (f64/ -1.0 0.0))))
+(def- f64-fin? ((x f64)) -> bool (and (f64= x x) (not (f64-inf? x))))
+
+;; Reads f32 element idx from C float* buffer as f64.
+(def- r-f32 ((p int) (idx i64)) -> f64 !ffi
+  (f32-bits->f64 (ffi-read-i32 p (fx* idx 4))))
+
+;; Writes f64 value narrowed to f32 at element idx of C float* buffer.
+(def- w-f32! ((p int) (idx i64) (v f64)) -> bool !ffi
+  (ffi-write-i32 p (fx* idx 4) (f64->f32-bits v))
+  t)
+
+;; Writes raw f32 bit pattern (u32) at element idx of C float* buffer.
+(def- w-f32-bits! ((p int) (idx i64) (bits i64)) -> bool !ffi
+  (ffi-write-i32 p (fx* idx 4) bits)
+  t)
+
+;; Reads f64 element idx from C double* buffer.
+(def- r-f64 ((p int) (idx i64)) -> f64 !ffi
+  (bits->f64 (ffi-read-u64 p (fx* idx 8))))
+
+;; Writes f64 element idx into C double* buffer.
+(def- w-f64! ((p int) (idx i64) (v f64)) -> bool !ffi
+  (ffi-write-u64 p (fx* idx 8) (f64->bits v))
+  t)
+
+;; Sends a V1 RPC line and returns (rc . response-string).
+(def- rpc-raw! ((st int) (req-id str) (body str)) -> (pair i64 str) (!io !ffi)
+  (let* ((wire (cat "V1 " req-id " " body))
+         (wn (len wire))
+         (wb (alloc! (fx+ wn 1) 1))
+         (ob (alloc! 512 1))
+         (olen (alloc! 1 8)))
+    (ffi-write-bytes wb wn wire)
+    (let* ((rc (ffi-rpc st wb wn ob 511 olen))
+           (on (ffi-read-i64-fx olen 0))
+           (cap (if (fx< on 511) on 511))
+           (resp (if (fx> cap 0) (ffi-read-str ob cap) "")))
+      (c-free wb) (c-free ob) (c-free olen)
+      (cons rc resp))))
+
+;; Runs V1 RPC asserting OK 1 response.
+(def- rpc-ok-void! ((st int) (body str)) -> bool (!io !ffi)
+  (let ((r (rpc-raw! st "1" body)))
+    (check! (and (fx= (car r) 0) (s/starts-with (cdr r) "OK 1"))
+            (cat "RPC FAIL [" body "] -> [" (cdr r) "]"))))
+
+;; Runs V1 RPC asserting OK 1 <u64> response and returns parsed handle/id.
+(def- rpc-ok-u64! ((st int) (body str)) -> int (!io !ffi)
+  (let ((r (rpc-raw! st "1" body)))
+    (check! (and (fx= (car r) 0) (s/starts-with (cdr r) "OK 1 "))
+            (cat "RPC FAIL [" body "] -> [" (cdr r) "]"))
+    (let* ((tail (s/trim (sub (cdr r) 5 (len (cdr r)))))
+           (sp (string-find tail " " 0))
+           (tok (if (fx>= sp 0) (sub tail 0 sp) tail))
+           (v (s/parse-int-strict tok)))
+      (check! (not (null v)) (cat "RPC bad u64 [" body "] -> [" (cdr r) "]"))
+      v)))
+
+;; Runs V1 RPC asserting an error reply (not OK).
+(def- rpc-expect-err! ((st int) (body str)) -> bool (!io !ffi)
+  (let ((r (rpc-raw! st "9" body)))
+    (check! (not (and (fx= (car r) 0) (s/starts-with (cdr r) "OK ")))
+            (cat "EXPECTED ERR [" body "] got [" (cdr r) "]"))))
+
+;; Runs V1 RPC asserting an error reply containing want-code.
+(def- rpc-expect-err-code! ((st int) (body str) (want-code str)) -> bool (!io !ffi)
+  (let ((r (rpc-raw! st "9" body)))
+    (check! (and (not (and (fx= (car r) 0) (s/starts-with (cdr r) "OK ")))
+                 (s/contains (cdr r) want-code))
+            (cat "EXPECTED ERR " want-code " for [" body "] got [" (cdr r) "]"))))
+
+;; Uploads n elements of dtype dt (0=f32, 1=f64) and returns handle.
+(def- up! ((st int) (dt i64) (src int) (n i64)) -> int (!io !ffi)
+  (let ((hp (alloc! 1 8)))
+    (check! (fx= (ffi-upload st dt src n hp) 0) "ffi-upload")
+    (let ((h (ffi-read-u64 hp 0))) (c-free hp) h)))
+
+;; Downloads numel f32 elements into dst asserting exact byte count.
+(def- dl-f32! ((st int) (h int) (dst int) (numel i64)) -> bool (!io !ffi)
+  (let ((nbp (alloc! 1 8)) (want (fx* numel 4)))
+    (let ((rc (ffi-download st h dst want nbp)) (got (ffi-read-i64-fx nbp 0)))
+      (c-free nbp)
+      (check! (and (fx= rc 0) (fx= got want)) "download_f32"))))
+
+;; Downloads numel f64 elements into dst asserting exact byte count.
+(def- dl-f64! ((st int) (h int) (dst int) (numel i64)) -> bool (!io !ffi)
+  (let ((nbp (alloc! 1 8)) (want (fx* numel 8)))
+    (let ((rc (ffi-download st h dst want nbp)) (got (ffi-read-i64-fx nbp 0)))
+      (c-free nbp)
+      (check! (and (fx= rc 0) (fx= got want)) "download_f64"))))
+
+;; Frees handle asserting RT_FFI_OK.
+(def- free-h! ((st int) (h int)) -> bool (!io !ffi)
+  (check! (fx= (ffi-free st h) 0) "ffi-free"))
+
+;; Returns true when running under Valgrind (LD_PRELOAD contains vgpreload).
+(def- under-valgrind? () -> bool !ffi
+  (let ((p (c-getenv "LD_PRELOAD")))
+    (if (= p 0) nil (s/contains (or (ffi-read-cstr p 512) "") "vgpreload"))))
+
+;; ---------------------------------------------------------------------------
+;; Group 1 & 2: SDPA causal Sq != Sk + all--Inf + masked tail + biased small-prob
+;; ---------------------------------------------------------------------------
+
+;; Computes dot(Q[i], K[j]) in f64.
+(def- sdpa-dot ((q int) (k int) (i i64) (j i64) (d-cnt i64) (d i64) (acc f64)) -> f64 !ffi
+  (if (fx>= d d-cnt)
+    acc
+    (sdpa-dot q k i j d-cnt (fx+ d 1)
+              (f64+ acc (f64* (r-f32 q (fx+ (fx* i d-cnt) d)) (r-f32 k (fx+ (fx* j d-cnt) d)))))))
+
+;; Computes raw scores p[0..jn) and returns their maximum m.
+(def- sdpa-scores! ((q int) (k int) (b int) (p int) (i i64) (sk i64) (d-cnt i64) (jn i64) (sc f64) (j i64) (m f64))
+    -> f64 !ffi
+  (if (fx>= j jn)
+    m
+    (let* ((s (sdpa-dot q k i j d-cnt 0 0.0))
+           (bv (if (= b 0) 0.0 (r-f32 b (fx+ (fx* i sk) j))))
+           (v (f64+ (f64* s sc) bv)))
+      (w-f64! p j v)
+      (sdpa-scores! q k b p i sk d-cnt jn sc (fx+ j 1) (if (f64> v m) v m)))))
+
+;; Exponentiates p[0..jn) shifted by m and returns sum.
+(def- sdpa-exp-sum! ((p int) (jn i64) (m f64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j jn)
+    acc
+    (let ((e (c-exp (f64- (r-f64 p j) m))))
+      (w-f64! p j e)
+      (sdpa-exp-sum! p jn m (fx+ j 1) (f64+ acc e)))))
+
+;; Weighted sum over j=0..jn-1 for column d.
+(def- sdpa-val-col ((p int) (v int) (jn i64) (d-cnt i64) (d i64) (sum f64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j jn)
+    acc
+    (sdpa-val-col p v jn d-cnt d sum (fx+ j 1)
+                  (f64+ acc (f64* (f64/ (r-f64 p j) sum) (r-f32 v (fx+ (fx* j d-cnt) d)))))))
+
+;; Writes one row i of reference SDPA output.
+(def- sdpa-ref-row! ((q int) (k int) (v int) (b int) (p int) (out int)
+                     (sq i64) (sk i64) (d-cnt i64) (causal bool) (sc f64) (i i64)) -> bool !ffi
+  (let* ((raw-jn (if causal (fx+ (fx+ i (fx- sk sq)) 1) sk))
+         (jn (cond ((fx< raw-jn 0) 0) ((fx> raw-jn sk) sk) (t raw-jn))))
+    (if (fx= jn 0)
+      (zero-f32-row! out (fx* i d-cnt) 0 d-cnt)
+      (let ((m (sdpa-scores! q k b p i sk d-cnt jn sc 0 (f64/ -1.0 0.0))))
+        (if (f64= m (f64/ -1.0 0.0))
+          (zero-f32-row! out (fx* i d-cnt) 0 d-cnt)
+          (let ((sum (sdpa-exp-sum! p jn m 0 0.0)))
+            (sdpa-write-cols! p v out i jn d-cnt sum 0)))))))
+
+;; Zeroes d-cnt f32s starting at base.
+(def- zero-f32-row! ((out int) (base i64) (d i64) (d-cnt i64)) -> bool !ffi
+  (if (fx>= d d-cnt) t (progn (w-f32! out (fx+ base d) 0.0) (zero-f32-row! out base (fx+ d 1) d-cnt))))
+
+;; Writes columns 0..d-cnt-1 for row i.
+(def- sdpa-write-cols! ((p int) (v int) (out int) (i i64) (jn i64) (d-cnt i64) (sum f64) (d i64)) -> bool !ffi
+  (if (fx>= d d-cnt)
+    t
+    (progn
+      (w-f32! out (fx+ (fx* i d-cnt) d) (sdpa-val-col p v jn d-cnt d sum 0 0.0))
+      (sdpa-write-cols! p v out i jn d-cnt sum (fx+ d 1)))))
+
+;; Computes exact FP64 reference for bottom-right causal SDPA across all rows.
+(def- sdpa-ref-rows! ((q int) (k int) (v int) (b int) (p int) (out int)
+                      (sq i64) (sk i64) (d-cnt i64) (causal bool) (sc f64) (i i64)) -> bool !ffi
+  (if (fx>= i sq)
+    t
+    (progn
+      (sdpa-ref-row! q k v b p out sq sk d-cnt causal sc i)
+      (sdpa-ref-rows! q k v b p out sq sk d-cnt causal sc (fx+ i 1)))))
+
+;; Fills an f32 buffer with amp * sin(step * i + ph) or cos when use-cos? is true.
+(def- fill-trig-f32! ((p int) (i i64) (n i64) (amp f64) (step f64) (ph f64) (use-cos? bool)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((arg (f64+ (f64* step (f64 i)) ph))
+           (v (f64* amp (if use-cos? (c-cos arg) (c-sin arg)))))
+      (w-f32! p i v)
+      (fill-trig-f32! p (fx+ i 1) n amp step ph use-cos?))))
+
+;; Asserts |got[i] - ref[i]| < tol for i in [0, n).
+(def- check-f32-close! ((got int) (ref int) (i i64) (n i64) (tol f64) (msg str)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn
+      (check! (f64< (f64-abs (f64- (r-f32 got i) (r-f32 ref i))) tol) msg)
+      (check-f32-close! got ref (fx+ i 1) n tol msg))))
+
+;; Runs one (Sq, Sk, D) causal SDPA + SDPA_BIAS parity check.
+(def- sdpa-one-shape! ((st int) (sq i64) (sk i64) (d i64)) -> bool (!io !ffi)
+  (let* ((sc (f64/ 1.0 (c-sqrt (f64 d))))
+         (q (alloc! (fx* sq d) 4)) (k (alloc! (fx* sk d) 4)) (v (alloc! (fx* sk d) 4))
+         (b (alloc! (fx* sq sk) 4)) (ref (alloc! (fx* sq d) 4)) (got (alloc! (fx* sq d) 4))
+         (p (alloc! sk 8)))
+    (fill-trig-f32! q 0 (fx* sq d) 0.4 0.013 0.1 nil)
+    (fill-trig-f32! k 0 (fx* sk d) 0.4 0.017 0.2 t)
+    (fill-trig-f32! v 0 (fx* sk d) 0.4 0.023 0.3 nil)
+    (fill-trig-f32! b 0 (fx* sq sk) 0.1 0.011 0.0 t)
+    (let* ((hq (up! st 0 q (fx* sq d))) (hk (up! st 0 k (fx* sk d)))
+           (hv (up! st 0 v (fx* sk d))) (hb (up! st 0 b (fx* sq sk)))
+           (ho (rpc-ok-u64! st (cat "CPU_SDPA_FWD " (str hq) " " (str hk) " " (str hv)
+                                    " 1 " (str sq) " " (str sk) " " (str d) " 1 " (str sc)))))
+      (dl-f32! st ho got (fx* sq d)) (free-h! st ho)
+      (sdpa-ref-rows! q k v 0 p ref sq sk d t sc 0)
+      (check-f32-close! got ref 0 (fx* sq d) 1.0e-4 "sdpa causal")
+      (let ((hob (rpc-ok-u64! st (cat "CPU_SDPA_BIAS_FWD " (str hq) " " (str hk) " " (str hv) " " (str hb)
+                                      " 1 " (str sq) " " (str sk) " " (str d) " 1 " (str sc) " 0 " (str sk) " 1"))))
+        (dl-f32! st hob got (fx* sq d)) (free-h! st hob)
+        (sdpa-ref-rows! q k v b p ref sq sk d t sc 0)
+        (check-f32-close! got ref 0 (fx* sq d) 1.0e-4 "sdpa bias causal"))
+      (free-h! st hq) (free-h! st hk) (free-h! st hv) (free-h! st hb))
+    (c-free q) (c-free k) (c-free v) (c-free b) (c-free ref) (c-free got) (c-free p)
+    t))
+
+;; Fills K[j*D]=1, V[j*D]=1 for j in [0, sk).
+(def- fill-kv-ones! ((k int) (v int) (j i64) (sk i64) (d i64)) -> bool !ffi
+  (if (fx>= j sk)
+    t
+    (progn (w-f32! k (fx* j d) 1.0) (w-f32! v (fx* j d) 1.0) (fill-kv-ones! k v (fx+ j 1) sk d))))
+
+;; Checks got[0..d) == 0.0.
+(def- check-f32-zeros! ((got int) (d i64) (d-cnt i64)) -> bool (!io !ffi)
+  (if (fx>= d d-cnt) t (progn (check! (f64= (r-f32 got d) 0.0) "all--Inf zero") (check-f32-zeros! got (fx+ d 1) d-cnt))))
+
+;; Fills bias rows for small-prob test: B[i,0]=0, B[i,1..sk)=-88.0.
+(def- fill-small-prob-bias! ((b int) (i i64) (sq i64) (sk i64)) -> bool !ffi
+  (if (fx>= i sq)
+    t
+    (progn
+      (w-f32! b (fx* i sk) 0.0)
+      (fill-f32-const! b (fx+ (fx* i sk) 1) (fx* (fx+ i 1) sk) -88.0)
+      (fill-small-prob-bias! b (fx+ i 1) sq sk))))
+
+;; Fills f32 range [i, n) with constant value v.
+(def- fill-f32-const! ((p int) (i i64) (n i64) (v f64)) -> bool !ffi
+  (if (fx>= i n) t (progn (w-f32! p i v) (fill-f32-const! p (fx+ i 1) n v))))
+
+;; Group 1 & 2 driver: SDPA causal Sq!=Sk + all--Inf + masked tail + biased small-prob.
+(def- test-sdpa-causal-and-edges! ((st int)) -> bool (!io !ffi)
+  (sdpa-one-shape! st 1 512 64)
+  (sdpa-one-shape! st 4 128 64)
+  (sdpa-one-shape! st 64 256 64)
+  (sdpa-one-shape! st 200 100 64)
+  ;; Unbiased all--Inf + masked tail Sk=73 + huge negative score row
+  (let* ((sq 6) (sk 73) (d 64)
+         (q (alloc! (fx* sq d) 4)) (k (alloc! (fx* sk d) 4))
+         (v (alloc! (fx* sk d) 4)) (got (alloc! (fx* sq d) 4)))
+    (w-f32! q 0 (f64/ -1.0 0.0))
+    (fill-kv-ones! k v 0 sk d)
+    (w-f32! q d -1.0e30)
+    (let* ((hq (up! st 0 q (fx* sq d))) (hk (up! st 0 k (fx* sk d))) (hv (up! st 0 v (fx* sk d)))
+           (ho (rpc-ok-u64! st (cat "CPU_SDPA_FWD " (str hq) " " (str hk) " " (str hv) " 1 6 73 64 0 1.0"))))
+      (dl-f32! st ho got (fx* sq d)) (free-h! st ho)
+      (check-f32-zeros! got 0 d)
+      (let ((g1 (r-f32 got d)))
+        (check! (and (f64-fin? g1) (f64< (f64-abs (f64- g1 1.0)) 1.0e-4)) "huge neg score row"))
+      (free-h! st hq) (free-h! st hk) (free-h! st hv))
+    (c-free q) (c-free k) (c-free v) (c-free got))
+  ;; Biased small-probability (-104 < d < -87) finite output
+  (let* ((sq 6) (sk 64) (d 64)
+         (q (alloc! (fx* sq d) 4)) (k (alloc! (fx* sk d) 4)) (v (alloc! (fx* sk d) 4))
+         (b (alloc! (fx* sq sk) 4)) (got (alloc! (fx* sq d) 4)))
+    (fill-small-prob-bias! b 0 sq sk)
+    (w-f32! v d 1.35e37)
+    (let* ((hq (up! st 0 q (fx* sq d))) (hk (up! st 0 k (fx* sk d)))
+           (hv (up! st 0 v (fx* sk d))) (hb (up! st 0 b (fx* sq sk)))
+           (ho (rpc-ok-u64! st (cat "CPU_SDPA_BIAS_FWD " (str hq) " " (str hk) " " (str hv) " " (str hb)
+                                    " 1 6 64 64 0 1.0 0 64 1"))))
+      (dl-f32! st ho got (fx* sq d)) (free-h! st ho)
+      (let ((g0 (r-f32 got 0)) (ex (f64* (c-exp -88.0) 1.35e37)))
+        (check! (and (f64-fin? g0) (f64< (f64/ (f64-abs (f64- g0 ex)) ex) 1.0e-3)) "biased small-prob"))
+      (free-h! st hq) (free-h! st hk) (free-h! st hv) (free-h! st hb))
+    (c-free q) (c-free k) (c-free v) (c-free b) (c-free got))
+  (print "  [PASS] SDPA causal Sq!=Sk (1/512, 4/128, 64/256, 200/100) + all--Inf + masked tail + biased small-prob")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Group 3: PROT_NONE guard-page stride-2 CPU_CONV1D_FWD + writable DLPack import
+;; ---------------------------------------------------------------------------
+
+;; Fills f32 buffer with scale * ((i % modv) - bias).
+(def- fill-mod-f32! ((p int) (i i64) (n i64) (modv i64) (bias i64) (scale f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (w-f32! p i (f64* scale (f64 (fx- (fxmod i modv) bias))))
+      (fill-mod-f32! p (fx+ i 1) n modv bias scale))))
+
+;; Reference last output tap for Conv1d channel co.
+(def- conv1d-ref-last ((xp int) (wp int) (cin i64) (lin i64) (co i64) (k-cnt i64) (stride i64) (pad i64)
+                       (o i64) (ci i64) (k i64) (acc f64)) -> f64 !ffi
+  (cond
+    ((fx>= ci cin) acc)
+    ((fx>= k k-cnt) (conv1d-ref-last xp wp cin lin co k-cnt stride pad o (fx+ ci 1) 0 acc))
+    (t
+     (let* ((ix (fx+ (fx- (fx* o stride) pad) k))
+            (term (if (and (fx>= ix 0) (fx< ix lin))
+                    (f64* (r-f32 xp (fx+ (fx* ci lin) ix))
+                          (r-f32 wp (fx+ (fx* (fx+ (fx* co cin) ci) k-cnt) k)))
+                    0.0)))
+       (conv1d-ref-last xp wp cin lin co k-cnt stride pad o ci (fx+ k 1) (f64+ acc term))))))
+
+;; Verifies last output tap across all Cout channels.
+(def- check-conv1d-last! ((got int) (xp int) (wp int) (cin i64) (lin i64) (cout i64) (lout i64)
+                          (k i64) (stride i64) (pad i64) (co i64)) -> bool (!io !ffi)
+  (if (fx>= co cout)
+    t
+    (let ((ref (conv1d-ref-last xp wp cin lin co k stride pad (fx- lout 1) 0 0 0.0)))
+      (check! (f64< (f64-abs (f64- (r-f32 got (fx+ (fx* co lout) (fx- lout 1))) ref)) 1.0e-4) "guard conv1d")
+      (check-conv1d-last! got xp wp cin lin cout lout k stride pad (fx+ co 1)))))
+
+;; Runs one PROT_NONE guard-page stride-2 Conv1d case.
+(def- guard-conv1d-case! ((st int) (cin i64) (lin i64) (cout i64) (k i64) (stride i64) (pad i64)) -> bool (!io !ffi)
+  (let* ((xel (fx* cin lin)) (xbytes (fx* xel 4))
+         (meta (alloc! 2 8))
+         (xp (m43-guard-alloc xbytes meta (+ meta 8)))
+         (_ck (check! (not (= xp 0)) "guard_alloc"))
+         (base (ffi-read-u64 meta 0)) (mlen (ffi-read-i64-fx meta 8))
+         (sh (alloc! 3 8)) (sr (alloc! 3 8)) (hp (alloc! 1 8)) (vw (alloc! 64 1)))
+    (fill-mod-f32! xp 0 xel 29 14 0.01)
+    (ffi-write-i64 sh 0 1) (ffi-write-i64 sh 8 cin) (ffi-write-i64 sh 16 lin)
+    (ffi-write-i64 sr 0 xel) (ffi-write-i64 sr 8 lin) (ffi-write-i64 sr 16 1)
+    (check! (fx= (m43-dlpack-import-f32 st xp 3 sh sr 0 hp) 0) "from_dlpack")
+    (let ((hx (ffi-read-u64 hp 0)))
+      (check! (and (fx= (ffi-tensor-view st hx vw) 0) (fx= (ffi-read-i32 vw 56) 0)) "dlpack writable view")
+      (check! (fx= (ffi-write st hx xp xbytes) 0) "ffi_write on imported dlpack")
+      (let* ((wel (fx* (fx* cout cin) k))
+             (wp (alloc! wel 4))
+             (_fw (fill-mod-f32! wp 0 wel 13 6 0.05))
+             (hw (up! st 0 wp wel))
+             (hy (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hx) " " (str hw) " 0 1 "
+                                      (str cin) " " (str lin) " " (str cout) " " (str k) " "
+                                      (str stride) " " (str pad) " 1")))
+             (lout (fx+ 1 (fx/ (fx- (fx+ lin (fx* 2 pad)) k) stride)))
+             (got (alloc! (fx* cout lout) 4)))
+        (dl-f32! st hy got (fx* cout lout))
+        (check-conv1d-last! got xp wp cin lin cout lout k stride pad 0)
+        (free-h! st hy) (free-h! st hw) (free-h! st hx)
+        (c-free wp) (c-free got)))
+    (c-free meta) (c-free sh) (c-free sr) (c-free hp) (c-free vw)
+    (m43-guard-free base mlen)
+    t))
+
+;; Group 3 driver.
+(def- test-conv1d-guard-page! ((st int)) -> bool (!io !ffi)
+  (guard-conv1d-case! st 2 31 4 1 2 0)
+  (guard-conv1d-case! st 4 3008 4 3 2 1)
+  (print "  [PASS] PROT_NONE guard-page stride-2 CPU_CONV1D_FWD + writable DLPack import")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Group 5: alien_ml_dlpack_plan_run_ptrs + stateful POP_CPU_VERB allowlist
+;; ---------------------------------------------------------------------------
+
+;; Writes one 24-byte RtDlPtrArg at buf + idx*24.
+(def- set-ptr-arg! ((buf int) (idx i64) (ptr int) (numel i64) (dt i64) (fl i64)) -> bool !ffi
+  (let ((off (fx* idx 24)))
+    (ffi-write-u64 buf off ptr)
+    (ffi-write-i64 buf (fx+ off 8) numel)
+    (ffi-write-i32 buf (fx+ off 16) dt)
+    (ffi-write-i32 buf (fx+ off 20) fl)
+    t))
+
+;; Fills f32 buffer with (i + 1) * scale.
+(def- fill-1based-f32! ((p int) (i i64) (n i64) (scale f64)) -> bool !ffi
+  (if (fx>= i n) t (progn (w-f32! p i (f64* (f64 (fx+ i 1)) scale)) (fill-1based-f32! p (fx+ i 1) n scale))))
+
+;; Group 5 driver: dlpack plan_run_ptrs on 4 fused CPU plans + stateful verb rejection.
+(def- test-dlpack-plan-ptrs! ((st int)) -> bool (!io !ffi)
+  (let ((ins (alloc! 3 24)) (outa (alloc! 1 24)))
+    ;; Plan 1: CPU_PAD_1D
+    (let* ((pid (rpc-ok-u64! st "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;CPU_PAD_1D p:0 2 16 2 2 1"))
+           (ib (alloc! 32 4)) (ob (alloc! 40 4)))
+      (fill-1based-f32! ib 0 32 1.0)
+      (set-ptr-arg! ins 0 ib 32 0 0) (set-ptr-arg! outa 0 ob 40 0 0)
+      (check! (fx= (dlp-plan-ptrs st pid 0 1 ins 1 outa 0) 0) "plan_run_ptrs pad1d")
+      (check! (and (f64= (r-f32 ob 0) (r-f32 ib 2)) (f64= (r-f32 ob 1) (r-f32 ib 1)) (f64= (r-f32 ob 2) (r-f32 ib 0))) "pad1d reflect")
+      (rpc-ok-void! st (cat "PLAN_FREE " (str pid)))
+      (c-free ib) (c-free ob))
+    ;; Plan 2: CPU_ROPE_INTERLEAVED
+    (let* ((pid (rpc-ok-u64! st "PLAN_CREATE_INLINE INPUTS 3;OUTPUTS 1 0;NOPS 1;CPU_ROPE_INTERLEAVED p:0 p:1 p:2 1 4 4 0"))
+           (rx (alloc! 32 4)) (rc (alloc! 16 4)) (rs (alloc! 16 4)) (ro (alloc! 32 4)))
+      (fill-1based-f32! rx 0 32 0.25) (fill-f32-const! rc 0 16 0.6) (fill-f32-const! rs 0 16 0.8)
+      (set-ptr-arg! ins 0 rx 32 0 0) (set-ptr-arg! ins 1 rc 16 0 0) (set-ptr-arg! ins 2 rs 16 0 0)
+      (set-ptr-arg! outa 0 ro 32 0 0)
+      (check! (fx= (dlp-plan-ptrs st pid 0 3 ins 1 outa 0) 0) "plan_run_ptrs rope")
+      (check! (f64< (f64-abs (f64- (r-f32 ro 0) (f64- (f64* (r-f32 rx 0) 0.6) (f64* (r-f32 rx 1) 0.8)))) 1.0e-5) "rope[0]")
+      (check! (f64< (f64-abs (f64- (r-f32 ro 1) (f64+ (f64* (r-f32 rx 0) 0.8) (f64* (r-f32 rx 1) 0.6)))) 1.0e-5) "rope[1]")
+      (rpc-ok-void! st (cat "PLAN_FREE " (str pid)))
+      (c-free rx) (c-free rc) (c-free rs) (c-free ro))
+    ;; Plan 3: CPU_CONV1D_FWD
+    (let* ((pid (rpc-ok-u64! st "PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;CPU_CONV1D_FWD p:0 p:1 0 1 2 16 2 3 1 1 1"))
+           (cx (alloc! 32 4)) (cw (alloc! 12 4)) (cy (alloc! 32 4)))
+      (fill-1based-f32! cx 0 32 0.1) (fill-f32-const! cw 0 12 0.25)
+      (set-ptr-arg! ins 0 cx 32 0 0) (set-ptr-arg! ins 1 cw 12 0 0) (set-ptr-arg! outa 0 cy 32 0 0)
+      (check! (fx= (dlp-plan-ptrs st pid 0 2 ins 1 outa 0) 0) "plan_run_ptrs conv1d")
+      (check! (and (f64-fin? (r-f32 cy 0)) (f64> (r-f32 cy 0) 0.0)) "conv1d out")
+      (rpc-ok-void! st (cat "PLAN_FREE " (str pid)))
+      (c-free cx) (c-free cw) (c-free cy))
+    ;; Plan 4: CPU_SDPA_FWD
+    (let* ((pid (rpc-ok-u64! st "PLAN_CREATE_INLINE INPUTS 3;OUTPUTS 1 0;NOPS 1;CPU_SDPA_FWD p:0 p:1 p:2 1 8 64 16 0 0.25"))
+           (sq (alloc! 128 4)) (sk (alloc! 1024 4)) (sv (alloc! 1024 4)) (so (alloc! 128 4)))
+      (fill-f32-const! sq 0 128 0.1) (fill-f32-const! sk 0 1024 0.1) (fill-f32-const! sv 0 1024 2.0)
+      (set-ptr-arg! ins 0 sq 128 0 0) (set-ptr-arg! ins 1 sk 1024 0 0) (set-ptr-arg! ins 2 sv 1024 0 0)
+      (set-ptr-arg! outa 0 so 128 0 0)
+      (check! (fx= (dlp-plan-ptrs st pid 0 3 ins 1 outa 0) 0) "plan_run_ptrs sdpa")
+      (check! (f64< (f64-abs (f64- (r-f32 so 0) 2.0)) 1.0e-4) "sdpa out")
+      (rpc-ok-void! st (cat "PLAN_FREE " (str pid)))
+      (c-free sq) (c-free sk) (c-free sv) (c-free so))
+    (c-free ins) (c-free outa))
+  (rpc-expect-err! st "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;CPU_WPACK f32 p:0 0 16 16")
+  (rpc-expect-err! st "PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 1 0;NOPS 1;CPU_POOL_PIN idle")
+  (print "  [PASS] dlpack plan_run_ptrs on fused CPU plans + stateful POP_CPU_VERB allowlist rejection")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Group 6: SAFETENSORS_LOAD snapshot immunity, same-page & 2 MiB truncations
+;; ---------------------------------------------------------------------------
+
+;; Checked foreign-memory buffer slice enforcing non-NULL pointer and bounds.
+(struct FSlice (ptr int) (bytes i64))
+
+;; Allocates a zeroed foreign-memory slice of n * sz bytes with bounds tracking.
+(def- fslice-alloc! ((n i64) (sz i64)) -> FSlice (!io !ffi)
+  (check! (and (fx>= n 0) (fx> sz 0)) "fslice-alloc bounds")
+  (let ((nb (fx* n sz)))
+    (make-fslice (alloc! (if (fx> nb 0) nb 1) 1) nb)))
+
+;; Releases a foreign-memory slice.
+(def- fslice-free! ((s FSlice)) -> bool !ffi
+  (c-free (fslice-ptr s))
+  t)
+
+;; Writes len bytes from Alien string src into foreign slice s at offset 0 with bounds check.
+(def- fslice-copy-str! ((s FSlice) (src str)) -> bool (!io !ffi)
+  (let ((n (len src)))
+    (check! (fx<= n (fslice-bytes s)) "fslice-copy-str bounds")
+    (if (fx> n 0) (ffi-write-bytes (fslice-ptr s) n src) nil)
+    t))
+
+;; Writes a SafeTensors file (8-byte LE header length + JSON header + payload) in Pure Alien.
+(def- write-st-file! ((path str) (hdr str) (payload int) (plen i64)) -> bool (!io !ffi)
+  (check! (fx>= plen 0) "write-st-file plen >= 0")
+  (let* ((hl (len hdr))
+         (fp (c-fopen path "wb"))
+         (hlb (fslice-alloc! 8 1))
+         (hb (fslice-alloc! (fx+ hl 1) 1)))
+    (check! (not (= fp 0)) (cat "fopen wb " path))
+    (ffi-write-u64 (fslice-ptr hlb) 0 hl)
+    (fslice-copy-str! hb hdr)
+    (let* ((w1 (c-fwrite (fslice-ptr hlb) 8 1 fp))
+           (w2 (if (fx> hl 0) (c-fwrite (fslice-ptr hb) 1 hl fp) 0))
+           (w3 (if (fx> plen 0) (c-fwrite payload 1 plen fp) 0))
+           (cl (c-fclose fp)))
+      (fslice-free! hlb) (fslice-free! hb)
+      (and (fx= w1 1) (fx= w2 hl) (fx= w3 plen) (fx= cl 0)))))
+
+;; Writes n raw bytes from C buffer data to path in Pure Alien.
+(def- write-raw-file! ((path str) (data int) (n i64)) -> bool (!io !ffi)
+  (check! (fx>= n 0) "write-raw-file n >= 0")
+  (let ((fp (c-fopen path "wb")))
+    (check! (not (= fp 0)) (cat "fopen wb " path))
+    (let ((w (if (fx> n 0) (c-fwrite data 1 n fp) 0))
+          (cl (c-fclose fp)))
+      (and (fx= w n) (fx= cl 0)))))
+
+;; Fills foreign slice s with byte-val for i in [0, n).
+(def- fill-u8-loop! ((p int) (i i64) (n i64) (bv i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (ffi-write-u8 p i bv) (fill-u8-loop! p (fx+ i 1) n bv))))
+
+;; Overwrites n bytes at offset off in path with byte-val in Pure Alien.
+(def- overwrite-at! ((path str) (off i64) (bv i64) (n i64)) -> bool (!io !ffi)
+  (check! (and (fx>= off 0) (fx>= n 0)) "overwrite-at bounds")
+  (let ((fp (c-fopen path "r+b"))
+        (buf (fslice-alloc! n 1)))
+    (check! (not (= fp 0)) (cat "fopen r+b " path))
+    (fill-u8-loop! (fslice-ptr buf) 0 n (fxand bv 255))
+    (let* ((sk (c-fseek fp off 0))
+           (wr (if (and (fx= sk 0) (fx> n 0)) (c-fwrite (fslice-ptr buf) 1 n fp) 0))
+           (cl (c-fclose fp)))
+      (fslice-free! buf)
+      (and (fx= sk 0) (fx= wr n) (fx= cl 0)))))
+
+;; Creates a private temp directory using mkdtemp under $TMPDIR (or /tmp).
+(def- mk-private-tmp! () -> str (!io !ffi)
+  (let* ((ep (c-getenv "TMPDIR"))
+         (es (if (= ep 0) "" (or (ffi-read-cstr ep 256) "")))
+         (base (if (fx> (len es) 0) es "/tmp"))
+         (tmpl (cat base "/m43_cabi_XXXXXX"))
+         (tb (fslice-alloc! (fx+ (len tmpl) 1) 1)))
+    (fslice-copy-str! tb tmpl)
+    (let ((res (c-mkdtemp (fslice-ptr tb))))
+      (check! (not (= res 0)) "mkdtemp failed")
+      (let ((dir (or (ffi-read-cstr res 512) "")))
+        (fslice-free! tb)
+        (check! (fx> (len dir) 0) "mkdtemp empty")
+        dir))))
+
+;; Group 6 driver using private tmp-dir.
+(def- test-safetensors-truncations! ((st int) (tmp-dir str)) -> bool (!io !ffi)
+  (let* ((p1 (cat tmp-dir "/m43_st_1.safetensors"))
+         (hdr "{\"w\":{\"dtype\":\"F32\",\"shape\":[64],\"data_offsets\":[0,256]}}")
+         (hlen (len hdr))
+         (orig (alloc! 64 4)) (got (alloc! 64 4)))
+    (fill-1based-f32! orig 0 64 0.5)
+    (check! (write-st-file! p1 hdr orig 256) "write st1")
+    (let* ((sid (rpc-ok-u64! st (cat "SAFETENSORS_OPEN " p1)))
+           (h (rpc-ok-u64! st (cat "SAFETENSORS_LOAD " (str sid) " w f32"))))
+      (check! (overwrite-at! p1 (fx+ 8 hlen) 255 256) "overwrite st1")
+      (dl-f32! st h got 64)
+      (check! (ffi-memeq got 0 orig 0 256) "snapshot immunity")
+      (free-h! st h)
+      (check! (fx= (c-truncate p1 (fx+ (fx+ 8 hlen) 64)) 0) "truncate st1")
+      (rpc-expect-err! st (cat "SAFETENSORS_LOAD " (str sid) " w f32"))
+      (rpc-ok-void! st (cat "SAFETENSORS_CLOSE " (str sid))))
+    (c-unlink p1) (c-free orig) (c-free got))
+  (let* ((p2 (cat tmp-dir "/m43_st_2.safetensors"))
+         (hdr2 "{\"w\":{\"dtype\":\"F32\",\"shape\":[524288],\"data_offsets\":[0,2097152]}}")
+         (hlen2 (len hdr2))
+         (big (alloc! 2097152 1)))
+    (check! (write-st-file! p2 hdr2 big 2097152) "write st2")
+    (c-free big)
+    (let ((sid2 (rpc-ok-u64! st (cat "SAFETENSORS_OPEN " p2))))
+      (check! (fx= (c-truncate p2 (fx+ (fx+ 8 hlen2) 1048576)) 0) "truncate st2")
+      (rpc-expect-err! st (cat "SAFETENSORS_LOAD " (str sid2) " w f32"))
+      (rpc-ok-void! st (cat "SAFETENSORS_CLOSE " (str sid2))))
+    (c-unlink p2))
+  (print "  [PASS] SAFETENSORS_LOAD snapshot immunity, same-page (64->16 f32) & 2 MiB truncation safety")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Group 7: CPU_ISTFT_F64 hardening & 1T == 8T bit-exact determinism
+;; ---------------------------------------------------------------------------
+
+;; Fills periodic Hann window and 1e200-scaled copy.
+(def- fill-hann-f64! ((w int) (wh int) (i i64) (nfft i64)) -> bool !ffi
+  (if (fx>= i nfft)
+    t
+    (let ((v (f64* 0.5 (f64- 1.0 (c-cos (f64/ (f64* 6.283185307179586476925286766559 (f64 i)) (f64 nfft)))))))
+      (w-f64! w i v) (w-f64! wh i (f64* v 1.0e200))
+      (fill-hann-f64! w wh (fx+ i 1) nfft))))
+
+;; Fills synthetic STFT re/im frames for determinism test.
+(def- fill-stft-f64! ((re int) (im int) (f i64) (b i64) (nf i64) (nb i64)) -> bool !ffi
+  (cond
+    ((fx>= f nf) t)
+    ((fx>= b nb) (fill-stft-f64! re im (fx+ f 1) 0 nf nb))
+    (t
+     (let ((idx (fx+ (fx* f nb) b)))
+       (w-f64! re idx (c-sin (f64* 0.07 (f64 idx))))
+       (w-f64! im idx (if (or (fx= b 0) (fx= b (fx- nb 1))) 0.0 (c-cos (f64* 0.09 (f64 idx)))))
+       (fill-stft-f64! re im f (fx+ b 1) nf nb)))))
+
+;; Checks 1e200-scaled iSTFT output oh[i] ~ o1[i] * 1e-200.
+(def- check-istft-huge! ((o1 int) (oh int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (let* ((v (r-f64 oh i)) (ev (f64* (r-f64 o1 i) 1.0e-200)))
+      (check! (and (f64-fin? v) (f64<= (f64-abs (f64- v ev)) (f64* 1.0e-12 (f64+ (f64-abs ev) 1.0e-200)))) "istft 1e200")
+      (check-istft-huge! o1 oh (fx+ i 1) n))))
+
+;; Runs 1T == 8T bit-exact determinism for one nf (and 1e200 check when check-huge? is true).
+(def- istft-1t-vs-8t-one! ((nf i64) (win int) (win-huge int) (check-huge? bool)) -> bool (!io !ffi)
+  (let* ((nfft 512) (hop 128) (nb 257)
+         (out-len (fx* (fx- nf 1) hop))
+         (re (alloc! (fx* nf nb) 8)) (im (alloc! (fx* nf nb) 8))
+         (o1 (alloc! out-len 8)) (o8 (alloc! out-len 8)))
+    (fill-stft-f64! re im 0 0 nf nb)
+    (let ((s1 (ffi-create "cpu" 1)))
+      (check! (not (= s1 0)) "create s1")
+      (let* ((hre (up! s1 1 re (fx* nf nb))) (him (up! s1 1 im (fx* nf nb))) (hw (up! s1 1 win nfft))
+             (ho1 (rpc-ok-u64! s1 (cat "CPU_ISTFT_F64 " (str hre) " " (str him) " " (str hw) " 512 128 1 0"))))
+        (dl-f64! s1 ho1 o1 out-len) (free-h! s1 ho1)
+        (if check-huge?
+          (let* ((hwh (up! s1 1 win-huge nfft))
+                 (oh (alloc! out-len 8))
+                 (hoh (rpc-ok-u64! s1 (cat "CPU_ISTFT_F64 " (str hre) " " (str him) " " (str hwh) " 512 128 1 0"))))
+            (dl-f64! s1 hoh oh out-len) (free-h! s1 hoh) (free-h! s1 hwh)
+            (check-istft-huge! o1 oh 0 out-len)
+            (c-free oh))
+          nil)
+        (free-h! s1 hre) (free-h! s1 him) (free-h! s1 hw)
+        (check! (fx= (ffi-destroy s1) 0) "destroy s1")))
+    (let ((s8 (ffi-create "cpu" 8)))
+      (check! (not (= s8 0)) "create s8")
+      (let* ((hre (up! s8 1 re (fx* nf nb))) (him (up! s8 1 im (fx* nf nb))) (hw (up! s8 1 win nfft))
+             (ho8 (rpc-ok-u64! s8 (cat "CPU_ISTFT_F64 " (str hre) " " (str him) " " (str hw) " 512 128 1 0"))))
+        (dl-f64! s8 ho8 o8 out-len)
+        (check! (ffi-memeq o1 0 o8 0 (fx* out-len 8)) "istft 1T==8T bitwise")
+        (free-h! s8 ho8) (free-h! s8 hre) (free-h! s8 him) (free-h! s8 hw)
+        (check! (fx= (ffi-destroy s8) 0) "destroy s8")))
+    (c-free re) (c-free im) (c-free o1) (c-free o8)
+    t))
+
+;; Fills an f64 buffer from a list of f64 values.
+(def- fill-f64-list! ((p int) (i i64) (xs (list f64))) -> bool !ffi
+  (if (null xs) t (progn (w-f64! p i (car xs)) (fill-f64-list! p (fx+ i 1) (cdr xs)))))
+
+;; Fills an f64 buffer range [i, n) with constant value v.
+(def- fill-f64-const! ((p int) (i i64) (n i64) (v f64)) -> bool !ffi
+  (if (fx>= i n) t (progn (w-f64! p i v) (fill-f64-const! p (fx+ i 1) n v))))
+
+;; Helper running one CPU_ISTFT_F64 RPC on raw f64 buffers, downloading out_len f64s into a fresh C buffer.
+(def- run-istft-f64! ((st int) (re int) (im int) (w int) (nf-nb i64) (nfft i64)
+                      (hop i64) (center i64) (req-len i64) (out-len i64)) -> int (!io !ffi)
+  (let* ((hre (up! st 1 re nf-nb)) (him (up! st 1 im nf-nb)) (hw (up! st 1 w nfft))
+         (ho (rpc-ok-u64! st (cat "CPU_ISTFT_F64 " (str hre) " " (str him) " " (str hw) " "
+                                  (str nfft) " " (str hop) " " (str center) " " (str req-len))))
+         (out (alloc! out-len 8)))
+    (dl-f64! st ho out out-len)
+    (free-h! st ho) (free-h! st hre) (free-h! st him) (free-h! st hw)
+    out))
+
+;; Helper asserting CPU_ISTFT_F64 rejects inputs cleanly.
+(def- expect-istft-err! ((st int) (re int) (im int) (w int) (nf-nb i64) (nfft i64)
+                         (hop i64) (center i64) (req-len i64)) -> bool (!io !ffi)
+  (let* ((hre (up! st 1 re nf-nb)) (him (up! st 1 im nf-nb)) (hw (up! st 1 w nfft)))
+    (rpc-expect-err! st (cat "CPU_ISTFT_F64 " (str hre) " " (str him) " " (str hw) " "
+                             (str nfft) " " (str hop) " " (str center) " " (str req-len)))
+    (free-h! st hre) (free-h! st him) (free-h! st hw)))
+
+;; Verifies K-block NOLA output against exact weighted reference.
+(def- check-kblock! ((got int) (w int) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 10)
+    t
+    (let* ((num (f64+ (f64+ (if (and (fx>= i 0) (fx< i 8)) (r-f64 w i) 0.0)
+                            (if (and (fx>= (fx- i 1) 0) (fx< (fx- i 1) 8)) (r-f64 w (fx- i 1)) 0.0))
+                      (if (and (fx>= (fx- i 2) 0) (fx< (fx- i 2) 8)) (r-f64 w (fx- i 2)) 0.0)))
+           (w0 (if (and (fx>= i 0) (fx< i 8)) (r-f64 w i) 0.0))
+           (w1 (if (and (fx>= (fx- i 1) 0) (fx< (fx- i 1) 8)) (r-f64 w (fx- i 1)) 0.0))
+           (w2 (if (and (fx>= (fx- i 2) 0) (fx< (fx- i 2) 8)) (r-f64 w (fx- i 2)) 0.0))
+           (den (f64+ (f64+ (f64* w0 w0) (f64* w1 w1)) (f64* w2 w2)))
+           (ev (f64/ num den))
+           (gv (r-f64 got i)))
+      (check! (and (f64-fin? gv) (f64<= (f64-abs (f64- gv ev)) (f64* 1.0e-12 (f64-abs ev)))) "istft kblock")
+      (check-kblock! got w (fx+ i 1)))))
+
+;; Checks all n f64 elements in out are finite.
+(def- check-all-f64-fin! ((p int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n) t (progn (check! (f64-fin? (r-f64 p i)) "istft finite") (check-all-f64-fin! p (fx+ i 1) n))))
+
+;; Part A of iSTFT edge tests: K-block, cropped slice, 2-pt DBL_MAX, NOLA reject, 4-pt DBL_MAX/DBL_TRUE_MIN,
+;; 16-frame 3e-320 subnormal, tiny-overlap, 2-pt zero reject, local NOLA [1e155/1e200], mixed-scale.
+(def- istft-edges-a! ((st int)) -> bool (!io !ffi)
+  (let ((dmax 1.7976931348623157e308) (dmin (c-ldexp 1.0 -1074)) (bigx (c-ldexp 1.0 1022)))
+    ;; (a) K-block [1e10, 1..1, 1e10]
+    (let ((w (alloc! 8 8)) (re (alloc! 15 8)) (im (alloc! 15 8)))
+      (fill-f64-list! w 0 (list 1.0e10 1.0 1.0 1.0 1.0 1.0 1.0 1.0e10))
+      (w-f64! re 0 8.0) (w-f64! re 5 8.0) (w-f64! re 10 8.0)
+      (let ((got (run-istft-f64! st re im w 15 8 1 0 0 10)))
+        (check-kblock! got w 0) (c-free got))
+      (c-free w) (c-free re) (c-free im))
+    ;; (b) Cropped slice [1,0,1,1]
+    (let ((w (alloc! 4 8)) (re (alloc! 6 8)) (im (alloc! 6 8)))
+      (fill-f64-list! w 0 '(1.0 0.0 1.0 1.0)) (w-f64! re 0 4.0) (w-f64! re 3 4.0)
+      (let ((got (run-istft-f64! st re im w 6 4 3 1 1 1)))
+        (check! (and (f64-fin? (r-f64 got 0)) (f64< (f64-abs (f64- (r-f64 got 0) 1.0)) 1.0e-12)) "istft cropped")
+        (c-free got))
+      (c-free w) (c-free re) (c-free im))
+    ;; (c) 2-pt DBL_MAX + (d) [10,1e-8] NOLA reject + 2-pt zero reject
+    (let ((w2 (alloc! 2 8)) (re2 (alloc! 2 8)) (im2 (alloc! 2 8))
+          (w4 (alloc! 4 8)) (re6 (alloc! 6 8)) (im6 (alloc! 6 8)))
+      (fill-f64-list! w2 0 '(1.0 1.0)) (fill-f64-list! re2 0 (list dmax dmax))
+      (let ((g2 (run-istft-f64! st re2 im2 w2 2 2 1 0 0 2)))
+        (check! (and (f64-fin? (r-f64 g2 0)) (f64= (r-f64 g2 0) dmax) (f64= (r-f64 g2 1) 0.0)) "2pt DBL_MAX")
+        (c-free g2))
+      (fill-f64-list! w4 0 '(10.0 1.0e-8 10.0 10.0)) (w-f64! re6 0 1.0) (w-f64! re6 3 1.0)
+      (expect-istft-err! st re6 im6 w4 6 4 4 0 0)
+      (fill-f64-list! w2 0 '(0.0 0.0)) (fill-f64-list! re2 0 '(1.0 0.0))
+      (expect-istft-err! st re2 im2 w2 2 2 1 0 0)
+      (c-free w2) (c-free re2) (c-free im2) (c-free w4) (c-free re6) (c-free im6))
+    ;; 4-pt DBL_MAX, 4-pt DBL_TRUE_MIN, mixed-scale [3e-320, 0, 3e-320]+i[0, DBL_MAX, 0], local NOLA [1e155/1e200]
+    (let ((w4 (alloc! 4 8)) (re3 (alloc! 3 8)) (im3 (alloc! 3 8)))
+      (fill-f64-const! w4 0 4 1.0)
+      (fill-f64-const! re3 0 3 dmax)
+      (let ((o (run-istft-f64! st re3 im3 w4 3 4 4 0 0 4)))
+        (check! (and (f64= (r-f64 o 0) dmax) (f64= (r-f64 o 1) 0.0) (f64= (r-f64 o 2) 0.0) (f64= (r-f64 o 3) 0.0)) "4pt DBL_MAX")
+        (c-free o))
+      (fill-f64-const! re3 0 3 dmin)
+      (let ((o (run-istft-f64! st re3 im3 w4 3 4 4 0 0 4)))
+        (check! (and (f64= (r-f64 o 0) dmin) (f64= (r-f64 o 1) 0.0) (f64= (r-f64 o 2) 0.0) (f64= (r-f64 o 3) 0.0)) "4pt DBL_TRUE_MIN")
+        (c-free o))
+      (fill-f64-list! re3 0 '(3.0e-320 0.0 3.0e-320)) (fill-f64-list! im3 0 (list 0.0 dmax 0.0))
+      (let ((o (run-istft-f64! st re3 im3 w4 3 4 4 0 0 4)))
+        (check! (and (f64= (r-f64 o 0) 1.5e-320) (f64= (r-f64 o 1) (f64* -0.5 dmax))
+                     (f64= (r-f64 o 2) 1.5e-320) (f64= (r-f64 o 3) (f64* 0.5 dmax))) "mixed-scale")
+        (c-free o))
+      (fill-f64-list! re3 0 '(4.0 0.0 0.0)) (fill-f64-const! im3 0 3 0.0)
+      (w-f64! w4 0 1.0e155)
+      (let ((o (run-istft-f64! st re3 im3 w4 3 4 4 0 0 4)))
+        (check! (and (f64<= (f64-abs (f64- (r-f64 o 0) 1.0e-155)) 1.0e-167)
+                     (f64<= (f64-abs (f64- (r-f64 o 1) 1.0)) 1.0e-12)
+                     (f64<= (f64-abs (f64- (r-f64 o 2) 1.0)) 1.0e-12)
+                     (f64<= (f64-abs (f64- (r-f64 o 3) 1.0)) 1.0e-12)) "local 1e155 all 4 samples")
+        (c-free o))
+      (w-f64! w4 0 1.0e200)
+      (let ((o (run-istft-f64! st re3 im3 w4 3 4 4 0 0 4)))
+        (check! (and (f64<= (f64-abs (f64- (r-f64 o 0) 1.0e-200)) 1.0e-212)
+                     (f64<= (f64-abs (f64- (r-f64 o 1) 1.0)) 1.0e-12)
+                     (f64<= (f64-abs (f64- (r-f64 o 2) 1.0)) 1.0e-12)
+                     (f64<= (f64-abs (f64- (r-f64 o 3) 1.0)) 1.0e-12)) "local 1e200 all 4 samples")
+        (c-free o))
+      (c-free w4) (c-free re3) (c-free im3))
+    ;; 16-frame 3e-320 subnormal DC + tiny-overlap w=[1, 2/1, DBL_TRUE_MIN, 1]
+    (let ((re (alloc! (fx* 16 257) 8)) (im (alloc! (fx* 16 257) 8)) (w (alloc! 512 8)))
+      (fill-f64-const! w 0 512 1.0) (w-f64! re (fx* 7 257) 3.0e-320)
+      (let* ((olen (fx+ 512 (fx* 15 128))) (o (run-istft-f64! st re im w (fx* 16 257) 512 128 0 0 olen))
+             (ex (f64/ (f64/ 3.0e-320 512.0) 4.0)))
+        (check-all-f64-fin! o 0 olen)
+        (check! (f64<= (f64-abs (f64- (r-f64 o (fx+ (fx* 7 128) 10)) ex)) (f64* 2.0 dmin)) "16f subnormal")
+        (c-free o))
+      (c-free re) (c-free im) (c-free w))
+    (istft-tiny-overlap! st bigx dmin 2.0)
+    (istft-tiny-overlap! st bigx dmin 1.0)))
+
+;; Checks tiny-overlap w=[1, w1, DBL_TRUE_MIN, 1].
+(def- istft-tiny-overlap! ((st int) (bigx f64) (dmin f64) (w1 f64)) -> bool (!io !ffi)
+  (let ((re (alloc! 6 8)) (im (alloc! 6 8)) (w (alloc! 4 8)))
+    (fill-f64-list! re 0 (list bigx (f64- 0.0 bigx) bigx 0.0 0.0 0.0))
+    (fill-f64-list! w 0 (list 1.0 w1 dmin 1.0))
+    (let ((o (run-istft-f64! st re im w 6 4 1 0 0 5))
+          (ex (f64/ (c-ldexp 1.0 -52) (f64* w1 w1))))
+      (check! (and (f64= (r-f64 o 0) 0.0) (f64= (r-f64 o 1) 0.0) (f64= (r-f64 o 3) 0.0) (f64= (r-f64 o 4) 0.0)
+                   (f64<= (f64-abs (f64- (r-f64 o 2) ex)) (f64* 1.0e-14 ex))) "tiny-overlap")
+      (c-free o))
+    (c-free re) (c-free im) (c-free w)
+    t))
+
+;; Checks nf frames of n_fft=8 spread output at samples 0 and 4.
+(def- check-spread-frames! ((o int) (f i64) (nf i64) (nfft i64) (want f64) (tol f64)) -> bool (!io !ffi)
+  (if (fx>= f nf)
+    t
+    (progn
+      (check! (and (f64<= (f64-abs (f64- (r-f64 o (fx* f nfft)) want)) tol)
+                   (f64<= (f64-abs (f64- (r-f64 o (fx+ (fx* f nfft) 4)) want)) tol)) "spread frame")
+      (check-spread-frames! o (fx+ f 1) nf nfft want tol))))
+
+;; Checks strided samples of n_fft=16 quarter-turn twiddle test == 1.0.
+(def- check-tw16! ((o int) (n i64) (step i64)) -> bool (!io !ffi)
+  (if (fx>= n 16) t (progn (check! (f64<= (f64-abs (f64- (r-f64 o n) 1.0)) 1.0e-12) "tw16") (check-tw16! o (fx+ n step) step))))
+
+;; Checks bin-1 fast-path n_fft=16 samples against (cos - sin)/8.
+(def- check-bin1-16! ((o int) (n i64)) -> bool (!io !ffi)
+  (if (fx>= n 16)
+    t
+    (let* ((th (f64/ (f64* 6.283185307179586476925286766559 (f64 n)) 16.0))
+           (ex (f64/ (f64- (c-cos th) (c-sin th)) 8.0)))
+      (check! (f64<= (f64-abs (f64- (r-f64 o n) ex)) 1.0e-14) "bin1-16")
+      (check-bin1-16! o (fx+ n 1)))))
+
+;; Helper filling 8 identical frames of n_fft=8 spread spectrum.
+(def- fill-spread8! ((re int) (f i64)) -> bool !ffi
+  (if (fx>= f 8)
+    t
+    (progn
+      (w-f64! re (fx* f 5) 1.0e-100) (w-f64! re (fx+ (fx* f 5) 2) 1.0e100) (w-f64! re (fx+ (fx* f 5) 4) -2.0e100)
+      (fill-spread8! re (fx+ f 1)))))
+
+;; Helper filling 8 identical frames of n_fft=32 batch8 spread spectrum.
+(def- fill-spread32! ((re int) (f i64) (p497 f64) (p498 f64)) -> bool !ffi
+  (if (fx>= f 8)
+    t
+    (progn
+      (w-f64! re (fx* f 17) 0.5) (w-f64! re (fx+ (fx* f 17) 8) p497) (w-f64! re (fx+ (fx* f 17) 16) (f64- 0.0 p498))
+      (fill-spread32! re (fx+ f 1) p497 p498))))
+
+;; Part B of iSTFT edge tests: spread triggers (1e-100/1e100, 0x1p449, batch8 n_fft=32), 3-frame OLA 1/3,
+;; stage twiddles (n_fft=16 k=4, k=2, k=1), and 4500-frame late-NaN scratch trim.
+(def- istft-edges-b! ((st int)) -> bool (!io !ffi)
+  (let ((dmax 1.7976931348623157e308) (w8 (alloc! 8 8)) (w4 (alloc! 4 8)) (w16 (alloc! 16 8)) (w32 (alloc! 32 8)))
+    (fill-f64-const! w8 0 8 1.0) (fill-f64-const! w4 0 4 1.0)
+    (fill-f64-const! w16 0 16 1.0) (fill-f64-const! w32 0 32 1.0)
+    ;; nf=1 and nf=8 spread [1e-100, 0, 1e100, 0, -2e100]
+    (let ((re (alloc! 40 8)) (im (alloc! 40 8)))
+      (fill-spread8! re 0)
+      (let ((o1 (run-istft-f64! st re im w8 5 8 8 0 0 8))
+            (o8 (run-istft-f64! st re im w8 40 8 8 0 0 64)))
+        (check-spread-frames! o1 0 1 8 1.25e-101 1.0e-114)
+        (check-spread-frames! o8 0 8 8 1.25e-101 1.0e-114)
+        (c-free o1) (c-free o8))
+      (c-free re) (c-free im))
+    ;; 3-frame OLA [DBL_MAX, 4, -DBL_MAX] and [2^500, 4, -2^500] -> 1/3
+    (let ((re (alloc! 9 8)) (im (alloc! 9 8)) (third (f64/ 1.0 3.0)))
+      (w-f64! re 0 dmax) (w-f64! re 3 4.0) (w-f64! re 6 (f64- 0.0 dmax))
+      (let ((o (run-istft-f64! st re im w4 9 4 1 0 0 6)))
+        (check! (and (f64<= (f64-abs (f64- (r-f64 o 2) third)) 1.0e-15)
+                     (f64<= (f64-abs (f64- (r-f64 o 3) third)) 1.0e-15)) "ola 1/3 dmax")
+        (c-free o))
+      (w-f64! re 0 (c-ldexp 1.0 500)) (w-f64! re 6 (f64- 0.0 (c-ldexp 1.0 500)))
+      (let ((o (run-istft-f64! st re im w4 9 4 1 0 0 6)))
+        (check! (and (f64<= (f64-abs (f64- (r-f64 o 2) third)) 1.0e-15)
+                     (f64<= (f64-abs (f64- (r-f64 o 3) third)) 1.0e-15)) "ola 1/3 2^500")
+        (c-free o))
+      (c-free re) (c-free im))
+    ;; n_fft=8 spread triggers: 2^497/-2^498, 2^457/-2^458, 2^-441/2^20/-2^21
+    (let ((re (alloc! 5 8)) (im (alloc! 5 8)))
+      (fill-f64-list! re 0 (list 0.5 0.0 (c-ldexp 1.0 497) 0.0 (f64- 0.0 (c-ldexp 1.0 498))))
+      (let ((o (run-istft-f64! st re im w8 5 8 8 0 0 8))) (check-spread-frames! o 0 1 8 0.0625 1.0e-15) (c-free o))
+      (fill-f64-list! re 0 (list 0.5 0.0 (c-ldexp 1.0 457) 0.0 (f64- 0.0 (c-ldexp 1.0 458))))
+      (let ((o (run-istft-f64! st re im w8 5 8 8 0 0 8))) (check-spread-frames! o 0 1 8 0.0625 1.0e-15) (c-free o))
+      (fill-f64-list! re 0 (list (c-ldexp 1.0 -441) 0.0 (c-ldexp 1.0 20) 0.0 (f64- 0.0 (c-ldexp 1.0 21))))
+      (let ((o (run-istft-f64! st re im w8 5 8 8 0 0 8)))
+        (check! (f64<= (f64-abs (f64- (r-f64 o 0) (c-ldexp 1.0 -444))) (c-ldexp 1.0 -480)) "spread 2^-441")
+        (c-free o))
+      (c-free re) (c-free im))
+    ;; n_fft=32 nf=8 batch8 spread triggers (2^497/-2^498 & frame-3 2^448/-2^449)
+    (let ((re (alloc! (fx* 8 17) 8)) (im (alloc! (fx* 8 17) 8)))
+      (fill-spread32! re 0 (c-ldexp 1.0 497) (c-ldexp 1.0 498))
+      (let ((o (run-istft-f64! st re im w32 (fx* 8 17) 32 32 0 0 256)))
+        (check-spread-frames! o 0 8 32 0.015625 1.0e-15) (c-free o))
+      (fill-f64-const! re 0 (fx* 8 17) 0.0)
+      (w-f64! re (fx* 3 17) 0.5) (w-f64! re (fx+ (fx* 3 17) 8) (c-ldexp 1.0 448))
+      (w-f64! re (fx+ (fx* 3 17) 16) (f64- 0.0 (c-ldexp 1.0 449)))
+      (let ((o (run-istft-f64! st re im w32 (fx* 8 17) 32 32 0 0 256)))
+        (check! (and (f64<= (f64-abs (f64- (r-f64 o (fx* 3 32)) 0.015625)) 1.0e-15)
+                     (f64<= (f64-abs (f64- (r-f64 o (fx+ (fx* 3 32) 4)) 0.015625)) 1.0e-15)) "batch8 frame3")
+        (c-free o))
+      (c-free re) (c-free im))
+    ;; n_fft=16 stage twiddles (k=4, k=2, k=1)
+    (let ((re (alloc! 9 8)) (im (alloc! 9 8)))
+      (w-f64! re 0 16.0) (w-f64! im 4 1.0e200)
+      (let ((o (run-istft-f64! st re im w16 9 16 16 0 0 16))) (check-tw16! o 0 2) (c-free o))
+      (w-f64! im 4 0.0) (w-f64! im 2 1.0e200)
+      (let ((o (run-istft-f64! st re im w16 9 16 16 0 0 16))) (check-tw16! o 0 4) (c-free o))
+      (w-f64! re 0 0.0) (w-f64! im 2 0.0) (w-f64! re 1 1.0) (w-f64! im 1 1.0)
+      (let ((o (run-istft-f64! st re im w16 9 16 16 0 0 16))) (check-bin1-16! o 0) (c-free o))
+      (c-free re) (c-free im))
+    ;; 4500-frame n_fft=4096 late-NaN error (+ hook-gated scratch trim check when hooks compiled in)
+    (let ((re (alloc! (fx* 4500 2049) 8)) (im (alloc! (fx* 4500 2049) 8)) (w4k (alloc! 4096 8)))
+      (fill-f64-const! w4k 0 4096 1.0)
+      (w-f64! re (fx+ (fx* 4499 2049) 10) (f64/ 0.0 0.0))
+      (expect-istft-err! st re im w4k (fx* 4500 2049) 4096 1024 1 0)
+      (if (fx= (m43-hooks-enabled) 1)
+        (check! (fx= (m43-qd-scratch-cap st) 0) "4500f late-NaN qd_scratch_cap trimmed to 0")
+        t)
+      (c-free re) (c-free im) (c-free w4k))
+    (c-free w8) (c-free w4) (c-free w16) (c-free w32)
+    t))
+
+;; Group 7 driver.
+(def- test-istft-hardening! () -> bool (!io !ffi)
+  (let ((win (alloc! 512 8)) (win-huge (alloc! 512 8)))
+    (fill-hann-f64! win win-huge 0 512)
+    (istft-1t-vs-8t-one! 40 win win-huge t)
+    (istft-1t-vs-8t-one! 72 win win-huge nil)
+    (istft-1t-vs-8t-one! 100 win win-huge nil)
+    (istft-1t-vs-8t-one! 126 win win-huge nil)
+    (c-free win) (c-free win-huge))
+  (let ((st (ffi-create "cpu" 4)))
+    (check! (not (= st 0)) "istft create 4T")
+    (istft-edges-a! st)
+    (istft-edges-b! st)
+    (check! (fx= (ffi-destroy st) 0) "istft destroy 4T"))
+  (print (if (fx= (m43-hooks-enabled) 1)
+           "  [PASS] CPU_ISTFT_F64 1T==8T + subnormal DBL_TRUE_MIN/3e-320 + tiny-overlap + 4pt DBL_MAX + NOLA + 4500f >32MiB NaN trim (hooks)"
+           "  [PASS] CPU_ISTFT_F64 1T==8T + subnormal DBL_TRUE_MIN/3e-320 + tiny-overlap + 4pt DBL_MAX + NOLA + 4500f late-NaN error"))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Group 8: ConvTranspose2d / Conv1d / Conv2d big-kernel, crop, patch16, sparse, NaN/Inf
+;; ---------------------------------------------------------------------------
+
+;; Checks out[i] ~ scale * w[i] for i in [0, n).
+(def- check-scaled-f32! ((out int) (w int) (scale f64) (i i64) (n i64) (tol f64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn
+      (check! (f64<= (f64-abs (f64- (r-f32 out i) (f64* scale (r-f32 w i)))) tol) "scaled f32")
+      (check-scaled-f32! out w scale (fx+ i 1) n tol))))
+
+;; Checks depthwise Conv1d L=1, K=8192, pad=8191 outputs.
+(def- check-dw-conv1d! ((y int) (w int) (o i64)) -> bool (!io !ffi)
+  (if (fx>= o 8192)
+    t
+    (progn
+      (check! (f64<= (f64-abs (f64- (r-f32 y o) (f64+ (f64* 2.0 (r-f32 w (fx- 8191 o))) 0.5))) 1.0e-5) "dw conv1d")
+      (check-dw-conv1d! y w (fx+ o 1)))))
+
+;; Checks dense Conv1d C=2, L=1, K=8192, pad=8191 outputs.
+(def- check-dense-conv1d! ((y int) (w int) (co i64) (o i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= co 2) t)
+    ((fx>= o 8192) (check-dense-conv1d! y w (fx+ co 1) 0))
+    (t
+     (let* ((kk (fx- 8191 o))
+            (bc (if (fx= co 0) 0.25 -0.75))
+            (ev (f64+ (f64+ (f64* 1.5 (r-f32 w (fx+ (fx* (fx* co 2) 8192) kk)))
+                            (f64* -0.5 (r-f32 w (fx+ (fx* (fx+ (fx* co 2) 1) 8192) kk)))) bc)))
+       (check! (f64<= (f64-abs (f64- (r-f32 y (fx+ (fx* co 8192) o)) ev)) 1.0e-5) "dense conv1d")
+       (check-dense-conv1d! y w co (fx+ o 1))))))
+
+;; Checks dense Conv2d 1x1, K=128x128, pad=127 outputs.
+(def- check-dense-conv2d! ((y int) (w int) (r i64) (c i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= r 128) t)
+    ((fx>= c 128) (check-dense-conv2d! y w (fx+ r 1) 0))
+    (t
+     (let ((ev (f64+ (f64* 3.0 (r-f32 w (fx+ (fx* (fx- 127 r) 128) (fx- 127 c)))) 0.5)))
+       (check! (f64<= (f64-abs (f64- (r-f32 y (fx+ (fx* r 128) c)) ev)) 1.0e-5) "dense conv2d")
+       (check-dense-conv2d! y w r (fx+ c 1))))))
+
+;; Reference scalar dot for patch16 Conv2d at (co, oh, ow).
+(def- patch16-ref ((xp int) (wp int) (co i64) (oh i64) (ow i64) (ci i64) (kh i64) (kw i64) (acc f64)) -> f64 !ffi
+  (cond
+    ((fx>= ci 2) acc)
+    ((fx>= kh 16) (patch16-ref xp wp co oh ow (fx+ ci 1) 0 0 acc))
+    ((fx>= kw 16) (patch16-ref xp wp co oh ow ci (fx+ kh 1) 0 acc))
+    (t
+     (let* ((xi (fx+ (fx* (fx+ (fx* ci 80) (fx+ (fx* oh 16) kh)) 80) (fx+ (fx* ow 16) kw)))
+            (wi (fx+ (fx* (fx+ (fx* (fx+ (fx* co 2) ci) 16) kh) 16) kw)))
+       (patch16-ref xp wp co oh ow ci kh (fx+ kw 1) (f64+ acc (f64* (r-f32 xp xi) (r-f32 wp wi))))))))
+
+;; Verifies all 54 x 5 x 5 patch16 Conv2d outputs.
+(def- check-patch16! ((yp int) (xp int) (wp int) (bp int) (co i64) (oh i64) (ow i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= co 54) t)
+    ((fx>= oh 5) (check-patch16! yp xp wp bp (fx+ co 1) 0 0))
+    ((fx>= ow 5) (check-patch16! yp xp wp bp co (fx+ oh 1) 0))
+    (t
+     (let ((ref (f64+ (patch16-ref xp wp co oh ow 0 0 0 0.0) (r-f32 bp co)))
+           (got (r-f32 yp (fx+ (fx* co 25) (fx+ (fx* oh 5) ow)))))
+       (check! (f64<= (f64-abs (f64- got ref)) 2.0e-4) "patch16 conv2d")
+       (check-patch16! yp xp wp bp co oh (fx+ ow 1))))))
+
+;; Fills patch16 inputs with deterministic formula (i * mul + add) % modv - bias.
+(def- fill-linmod-f32! ((p int) (i i64) (n i64) (mul i64) (add i64) (modv i64) (bias i64) (scale f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (w-f32! p i (f64* (f64 (fx- (fxmod (fx+ (fx* i mul) add) modv) bias)) scale))
+      (fill-linmod-f32! p (fx+ i 1) n mul add modv bias scale))))
+
+;; Part A of ConvT2d/Conv1d/Conv2d tests: 128x128, 1023x1023 crop, scatter bias, flipped-GEMM +Inf, dw Conv1d.
+(def- conv-big-part-a! ((st int) (under-vg bool)) -> f64 (!io !ffi)
+  (let* ((k2 16384) (x0 (alloc! 1 4)) (w (alloc! k2 4)) (out (alloc! k2 4)))
+    (w-f32! x0 0 2.5) (fill-mod-f32! w 0 k2 19 9 0.25)
+    (let* ((hx (up! st 0 x0 1)) (hw (up! st 0 w k2)) (t0 (sys-time-ns))
+           (ho (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hx) " " (str hw) " none 1 1 1 1 1 128 128 0 0")))
+           (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e6)))
+      (dl-f32! st ho out k2) (check-scaled-f32! out w 2.5 0 k2 1.0e-6)
+      (check! (f64< ms 100.0) "128x128 ms")
+      (free-h! st ho) (free-h! st hx) (free-h! st hw) (c-free x0) (c-free w) (c-free out)
+      ;; 1023x1023 center crop
+      (let* ((kb2 (fx* 1023 1023)) (x1 (alloc! 1 4)) (y1 (alloc! 1 4)) (wb (alloc! kb2 4)))
+        (w-f32! x1 0 3.25) (w-f32! wb (fx+ (fx* 511 1023) 511) -4.0)
+        (let* ((hxb (up! st 0 x1 1)) (hwb (up! st 0 wb kb2)) (tc0 (sys-time-ns))
+               (hob (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hxb) " " (str hwb) " 0 1 1 1 1 1 1023 1023 511 511")))
+               (msc (f64/ (f64 (fx- (sys-time-ns) tc0)) 1.0e6)))
+          (dl-f32! st hob y1 1)
+          (check! (and (f64<= (f64-abs (f64- (r-f32 y1 0) -13.0)) 1.0e-6) (f64< msc (if under-vg 25.0 2.0))) "1023 crop")
+          (free-h! st hob) (free-h! st hxb) (free-h! st hwb))
+        (c-free x1) (c-free y1) (c-free wb))
+      ;; Scatter post-accumulation bias
+      (let ((x2 (alloc! 2 4)) (w2 (alloc! 18 4)) (b1 (alloc! 1 4)) (y9 (alloc! 9 4)))
+        (w-f32! x2 0 16777216.0) (w-f32! x2 1 -16777216.0) (fill-f32-const! w2 0 18 1.0) (w-f32! b1 0 1.0)
+        (let* ((hx2 (up! st 0 x2 2)) (hw2 (up! st 0 w2 18)) (hb1 (up! st 0 b1 1))
+               (ho2 (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hx2) " " (str hw2) " " (str hb1) " 1 2 1 1 1 3 3 0 0"))))
+          (dl-f32! st ho2 y9 9)
+          (check-f32-eq-const! y9 0 9 1.0 "scatter bias")
+          (free-h! st ho2) (free-h! st hx2) (free-h! st hw2) (free-h! st hb1))
+        (c-free x2) (c-free w2) (c-free b1) (c-free y9))
+      ;; Flipped-GEMM +Inf corner & active 0*Inf=NaN
+      (let ((x16 (alloc! 16 4)) (w9 (alloc! 9 4)) (y16 (alloc! 16 4)))
+        (fill-f32-const! x16 0 16 1.0) (fill-f32-const! w9 0 9 1.0) (w-f32! w9 0 (f64/ 1.0 0.0))
+        (let* ((hx16 (up! st 0 x16 16)) (hw9 (up! st 0 w9 9))
+               (ho16 (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hx16) " " (str hw9) " 0 1 1 4 4 1 3 3 1 1"))))
+          (dl-f32! st ho16 y16 16)
+          (check! (and (f64-fin? (r-f32 y16 15)) (f64<= (f64-abs (f64- (r-f32 y16 15) 4.0)) 1.0e-6)
+                       (f64-inf? (r-f32 y16 0)) (f64> (r-f32 y16 0) 0.0)) "flipped gemm inf")
+          (w-f32! x16 5 0.0)
+          (let* ((hxz (up! st 0 x16 16))
+                 (hoz (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hxz) " " (str hw9) " 0 1 1 4 4 1 3 3 1 1"))))
+            (dl-f32! st hoz y16 16)
+            (check! (and (f64-nan? (r-f32 y16 0)) (f64-fin? (r-f32 y16 15)) (f64<= (f64-abs (f64- (r-f32 y16 15) 4.0)) 1.0e-6)) "flipped gemm 0*inf")
+            (free-h! st hoz) (free-h! st hxz))
+          (free-h! st ho16) (free-h! st hx16) (free-h! st hw9))
+        (c-free x16) (c-free w9) (c-free y16))
+      ;; Depthwise Conv1d L=1 K=8192 pad=8191
+      (let ((xdw (alloc! 1 4)) (bdw (alloc! 1 4)) (wdw (alloc! 8192 4)) (ydw (alloc! 8192 4)))
+        (w-f32! xdw 0 2.0) (w-f32! bdw 0 0.5) (fill-mod-f32! wdw 0 8192 13 6 1.0)
+        (let* ((hxd (up! st 0 xdw 1)) (hwd (up! st 0 wdw 8192)) (hbd (up! st 0 bdw 1)) (td0 (sys-time-ns))
+               (hod (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hxd) " " (str hwd) " " (str hbd) " 1 1 1 1 8192 1 8191 1")))
+               (msd (f64/ (f64 (fx- (sys-time-ns) td0)) 1.0e6)))
+          (dl-f32! st hod ydw 8192) (check-dw-conv1d! ydw wdw 0)
+          (check! (f64< msd (if under-vg 50.0 5.0)) "dw conv1d ms")
+          (free-h! st hod) (free-h! st hxd) (free-h! st hwd) (free-h! st hbd))
+        (c-free xdw) (c-free bdw) (c-free wdw) (c-free ydw))
+      ms)))
+
+;; Checks p[i] == want for i in [0, n).
+(def- check-f32-eq-const! ((p int) (i i64) (n i64) (want f64) (msg str)) -> bool (!io !ffi)
+  (if (fx>= i n) t (progn (check! (f64= (r-f32 p i) want) msg) (check-f32-eq-const! p (fx+ i 1) n want msg))))
+
+;; Part B of ConvT2d/Conv1d/Conv2d tests: patch16 Conv2d, 0*NaN/Inf + left-clip, 2x2 +Inf, dense Conv1d/2d.
+(def- conv-big-part-b! ((st int) (under-vg bool)) -> bool (!io !ffi)
+  ;; Patch16 Conv2d
+  (let ((xp (alloc! 12800 4)) (wp (alloc! 27648 4)) (bp (alloc! 54 4)) (yp (alloc! 1350 4)))
+    (fill-linmod-f32! xp 0 12800 7 3 29 14 0.05)
+    (fill-linmod-f32! wp 0 27648 11 5 23 11 0.03)
+    (fill-mod-f32! bp 0 54 100 27 0.125)
+    (let* ((hxp (up! st 0 xp 12800)) (hwp (up! st 0 wp 27648)) (hbp (up! st 0 bp 54))
+           (hop (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hxp) " " (str hwp) " " (str hbp) " 1 2 80 80 54 16 16 16 16 0 0"))))
+      (dl-f32! st hop yp 1350) (check-patch16! yp xp wp bp 0 0 0)
+      (free-h! st hop) (free-h! st hxp) (free-h! st hwp) (free-h! st hbp))
+    (c-free xp) (c-free wp) (c-free bp) (c-free yp))
+  ;; 0*NaN, 0*Inf, finite left-clipped ph=1 pw=1, and 2x2 +Inf
+  (let ((x1 (alloc! 1 4)) (w25 (alloc! 25 4)) (y9 (alloc! 9 4)))
+    (fill-1based-f32! w25 0 25 1.0) (w-f32! w25 6 (f64/ 0.0 0.0)) (w-f32! w25 7 (f64/ 1.0 0.0))
+    (let* ((hxz (up! st 0 x1 1)) (hwn (up! st 0 w25 25))
+           (hon (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hxz) " " (str hwn) " 0 1 1 1 1 1 5 5 1 1"))))
+      (dl-f32! st hon y9 9)
+      (check! (and (f64-nan? (r-f32 y9 0)) (f64-nan? (r-f32 y9 1)) (f64= (r-f32 y9 2) 0.0)) "0*nan/inf")
+      (free-h! st hon) (free-h! st hxz) (free-h! st hwn))
+    (w-f32! x1 0 2.0) (fill-1based-f32! w25 0 25 1.0)
+    (let* ((hxf (up! st 0 x1 1)) (hwf (up! st 0 w25 25))
+           (hof (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hxf) " " (str hwf) " 0 1 1 1 1 1 5 5 1 1"))))
+      (dl-f32! st hof y9 9)
+      (check-left-clip! y9 w25 0 0)
+      (free-h! st hof) (free-h! st hxf) (free-h! st hwf))
+    (c-free x1) (c-free w25) (c-free y9))
+  (let ((x4 (alloc! 4 4)) (w9 (alloc! 9 4)) (y4 (alloc! 4 4)))
+    (fill-f32-const! x4 0 4 1.0) (w-f32! w9 0 (f64/ 1.0 0.0))
+    (let* ((hxi (up! st 0 x4 4)) (hwi (up! st 0 w9 9))
+           (hoi (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hxi) " " (str hwi) " 0 1 1 2 2 1 3 3 1 1"))))
+      (dl-f32! st hoi y4 4)
+      (check! (and (f64-inf? (r-f32 y4 0)) (f64> (r-f32 y4 0) 0.0)
+                   (f64= (r-f32 y4 1) 0.0) (f64= (r-f32 y4 2) 0.0) (f64= (r-f32 y4 3) 0.0)) "2x2 +Inf")
+      (free-h! st hoi) (free-h! st hxi) (free-h! st hwi))
+    (c-free x4) (c-free w9) (c-free y4))
+  ;; Dense Conv1d C=2 L=1 K=8192 & Dense Conv2d 1x1 K=128x128
+  (let ((xd (alloc! 2 4)) (bd (alloc! 2 4)) (wd (alloc! 32768 4)) (yd (alloc! 16384 4)))
+    (w-f32! xd 0 1.5) (w-f32! xd 1 -0.5) (w-f32! bd 0 0.25) (w-f32! bd 1 -0.75) (fill-mod-f32! wd 0 32768 11 5 0.25)
+    (let* ((hxd (up! st 0 xd 2)) (hwd (up! st 0 wd 32768)) (hbd (up! st 0 bd 2)) (t0 (sys-time-ns))
+           (hod (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hxd) " " (str hwd) " " (str hbd) " 1 2 1 2 8192 1 8191 1")))
+           (ms1 (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e6)))
+      (dl-f32! st hod yd 16384) (check-dense-conv1d! yd wd 0 0)
+      (check! (f64< ms1 (if under-vg 50.0 5.0)) "dense conv1d ms")
+      (free-h! st hod) (free-h! st hxd) (free-h! st hwd) (free-h! st hbd))
+    (c-free xd) (c-free bd) (c-free wd) (c-free yd))
+  (let ((x2 (alloc! 1 4)) (b2 (alloc! 1 4)) (w2 (alloc! 16384 4)) (y2 (alloc! 16384 4)))
+    (w-f32! x2 0 3.0) (w-f32! b2 0 0.5) (fill-mod-f32! w2 0 16384 17 8 0.25)
+    (let* ((hx2 (up! st 0 x2 1)) (hw2 (up! st 0 w2 16384)) (hb2 (up! st 0 b2 1)) (t0 (sys-time-ns))
+           (ho2 (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx2) " " (str hw2) " " (str hb2) " 1 1 1 1 1 128 128 1 1 127 127")))
+           (ms2 (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e6)))
+      (dl-f32! st ho2 y2 16384) (check-dense-conv2d! y2 w2 0 0)
+      (check! (f64< ms2 (if under-vg 50.0 5.0)) "dense conv2d ms")
+      (free-h! st ho2) (free-h! st hx2) (free-h! st hw2) (free-h! st hb2))
+    (c-free x2) (c-free b2) (c-free w2) (c-free y2))
+  t)
+
+;; Checks 3x3 left-clipped finite ConvT2d outputs.
+(def- check-left-clip! ((yf int) (wf int) (r i64) (c i64)) -> bool (!io !ffi)
+  (cond
+    ((fx>= r 3) t)
+    ((fx>= c 3) (check-left-clip! yf wf (fx+ r 1) 0))
+    (t
+     (check! (f64<= (f64-abs (f64- (r-f32 yf (fx+ (fx* r 3) c)) (f64* 2.0 (r-f32 wf (fx+ (fx* (fx+ r 1) 5) (fx+ c 1)))))) 1.0e-6) "left clip")
+     (check-left-clip! yf wf r (fx+ c 1)))))
+
+;; Helper for channel-heavy Conv1d setup/check.
+(def- fill-ch-heavy! ((xh int) (wh int) (c i64)) -> bool !ffi
+  (if (fx>= c 128)
+    t
+    (progn
+      (w-f32! xh (fx* c 48) 1.0)
+      (w-f32! wh (fx+ (fx* (fx* c 128) 100) 50) (f64* (f64 (fx+ c 1)) 0.25))
+      (fill-ch-heavy! xh wh (fx+ c 1)))))
+
+;; Verifies channel-heavy Conv1d outputs.
+(def- check-ch-heavy! ((yh int) (co i64)) -> bool (!io !ffi)
+  (if (fx>= co 128)
+    t
+    (progn
+      (check! (f64<= (f64-abs (f64- (r-f32 yh (fx* co 49)) (f64* (f64 (fx+ co 1)) 0.25))) 1.0e-4) "ch-heavy")
+      (check-ch-heavy! yh (fx+ co 1)))))
+
+;; Part C: stride=INT64_MAX, pure-padding Conv1d/2d, boundary-only sparse Conv1d, channel-heavy Conv1d, "none" bias.
+(def- conv-big-part-c! ((st int) (under-vg bool)) -> bool (!io !ffi)
+  ;; stride=INT64_MAX Conv1d & Conv2d
+  (let ((x4 (alloc! 4 4)) (w3 (alloc! 3 4)) (b1 (alloc! 1 4)) (y1 (alloc! 1 4))
+        (x16 (alloc! 16 4)) (w9 (alloc! 9 4)))
+    (fill-1based-f32! x4 0 4 1.0) (w-f32! w3 0 0.5) (w-f32! w3 1 1.0) (w-f32! w3 2 -0.5) (w-f32! b1 0 7.0)
+    (let* ((hx (up! st 0 x4 4)) (hw (up! st 0 w3 3)) (hb (up! st 0 b1 1))
+           (ho (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hx) " " (str hw) " " (str hb) " 1 1 4 1 3 9223372036854775807 1 1"))))
+      (dl-f32! st ho y1 1) (check! (f64<= (f64-abs (f64- (r-f32 y1 0) 7.0)) 1.0e-5) "stride max conv1d")
+      (free-h! st ho) (free-h! st hx) (free-h! st hw) (free-h! st hb))
+    (fill-1based-f32! x16 0 16 1.0) (fill-f32-const! w9 0 9 1.0)
+    (let* ((hx (up! st 0 x16 16)) (hw (up! st 0 w9 9)) (hb (up! st 0 b1 1))
+           (ho (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx) " " (str hw) " " (str hb)
+                                    " 1 1 4 4 1 3 3 9223372036854775807 9223372036854775807 1 1"))))
+      (dl-f32! st ho y1 1) (check! (f64<= (f64-abs (f64- (r-f32 y1 0) 21.0)) 1.0e-5) "stride max conv2d")
+      (free-h! st ho) (free-h! st hx) (free-h! st hw) (free-h! st hb))
+    ;; Pure-padding Conv1d + Conv2d
+    (let ((w16 (alloc! 16 4)) (y2 (alloc! 2 4)) (x64 (alloc! 64 4)) (w64 (alloc! 64 4)) (y4 (alloc! 4 4)))
+      (fill-f32-const! w16 0 16 100.0) (w-f32! b1 0 3.5)
+      (let* ((hx (up! st 0 x16 16)) (hw (up! st 0 w16 16)) (hb (up! st 0 b1 1))
+             (ho (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hx) " " (str hw) " " (str hb) " 1 1 16 1 16 62 31 1"))))
+        (dl-f32! st ho y2 2) (check! (and (f64= (r-f32 y2 0) 3.5) (f64= (r-f32 y2 1) 3.5)) "purepad conv1d")
+        (free-h! st ho) (free-h! st hx) (free-h! st hw) (free-h! st hb))
+      (fill-f32-const! x64 0 64 10.0) (fill-f32-const! w64 0 64 20.0) (w-f32! b1 0 -1.25)
+      (let* ((hx (up! st 0 x64 64)) (hw (up! st 0 w64 64)) (hb (up! st 0 b1 1))
+             (ho (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx) " " (str hw) " " (str hb) " 1 1 8 8 1 8 8 30 30 15 15"))))
+        (dl-f32! st ho y4 4) (check-f32-eq-const! y4 0 4 -1.25 "purepad conv2d")
+        (free-h! st ho) (free-h! st hx) (free-h! st hw) (free-h! st hb))
+      ;; Boundary-only sparse Conv1d Cin=2
+      (let ((x1k (alloc! 2000 4)) (w1k (alloc! 2000 4)))
+        (w-f32! x1k 0 3.0) (w-f32! x1k 999 -2.0) (w-f32! x1k 1000 1.5) (w-f32! x1k 1999 4.0)
+        (w-f32! w1k 999 4.0) (w-f32! w1k 0 5.0) (w-f32! w1k 1999 2.0) (w-f32! w1k 1000 -3.0)
+        (let* ((hx (up! st 0 x1k 2000)) (hw (up! st 0 w1k 2000))
+               (ho (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hx) " " (str hw) " 0 1 2 1000 1 1000 1998 999 1"))))
+          (dl-f32! st ho y2 2)
+          (check! (and (f64<= (f64-abs (f64- (r-f32 y2 0) 15.0)) 1.0e-5)
+                       (f64<= (f64-abs (f64- (r-f32 y2 1) -22.0)) 1.0e-5)) "boundary sparse conv1d")
+          (free-h! st ho) (free-h! st hx) (free-h! st hw))
+        (c-free x1k) (c-free w1k))
+      (c-free w16) (c-free y2) (c-free x64) (c-free w64) (c-free y4))
+    ;; Channel-heavy Conv1d (native only)
+    (if (not under-vg)
+      (let ((xh (alloc! (fx* 128 48) 4)) (wh (alloc! (fx* 16384 100) 4)) (yh (alloc! (fx* 128 49) 4)))
+        (fill-ch-heavy! xh wh 0)
+        (let* ((hx (up! st 0 xh (fx* 128 48))) (hw (up! st 0 wh (fx* 16384 100))) (t0 (sys-time-ns))
+               (ho (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hx) " " (str hw) " 0 1 128 48 128 100 1 50 1")))
+               (msch (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e6)))
+          (dl-f32! st ho yh (fx* 128 49)) (check-ch-heavy! yh 0)
+          (check! (f64< msch 50.0) "ch-heavy ms")
+          (free-h! st ho) (free-h! st hx) (free-h! st hw))
+        (c-free xh) (c-free wh) (c-free yh))
+      nil)
+    ;; "none" bias on Conv1d and Conv2d
+    (w-f32! b1 0 3.0)
+    (let* ((hx4 (up! st 0 x4 4)) (hw1 (up! st 0 b1 1))
+           (h1 (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hx4) " " (str hw1) " none 1 1 4 1 1 1 0 1")))
+           (h2 (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx4) " " (str hw1) " none 1 1 2 2 1 1 1 1 1 0 0"))))
+      (free-h! st h1) (free-h! st h2) (free-h! st hx4) (free-h! st hw1))
+    (c-free x4) (c-free w3) (c-free b1) (c-free y1) (c-free x16) (c-free w9)
+    t))
+
+;; Hook-gated ConvTranspose2d Cout-balanced early-return scratch-trim check (> 32 MiB wf_bytes).
+(def- test-conv-t2d-scratch-trim! ((st int)) -> bool (!io !ffi)
+  (let ((xb (alloc! 4096 4)) (wb (alloc! (fx* 1024 (fx* 4500 2)) 4)))
+    (w-f32! xb 0 1.0) (w-f32! wb 0 2.0)
+    (let* ((hxb (up! st 0 xb 4096))
+           (hwb (up! st 0 wb (fx* 1024 (fx* 4500 2))))
+           (hob (rpc-ok-u64! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hxb) " " (str hwb) " 0 1 1024 2 2 4500 2 1 1 0"))))
+      (check! (fx= (m43-qd-scratch-cap st) 0) "ConvTranspose2d >32MiB Cout-balanced qd_scratch_cap trimmed to 0")
+      (free-h! st hob) (free-h! st hxb) (free-h! st hwb))
+    (c-free xb) (c-free wb)
+    (print "  [PASS] ConvTranspose2d >32MiB Cout-balanced scratch trim (hooks)")
+    t))
+
+;; Group 8 driver.
+(def- test-conv-t2d-and-none-bias! ((st int)) -> bool (!io !ffi)
+  (let* ((uv (under-valgrind?))
+         (ms (conv-big-part-a! st uv)))
+    (conv-big-part-b! st uv)
+    (if (fx= (m43-hooks-enabled) 1) (test-conv-t2d-scratch-trim! st) t)
+    (conv-big-part-c! st uv)
+    (print (cat "  [PASS] ConvTranspose2d 1x1*128x128 (" (s/fmt-f64-2 ms) " ms) + 1x1*1023x1023 crop + 0*NaN + left-clip UBSan + 'none' bias"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Group 9: Readonly TBE_MMAP_OPEN rejection & wire-dim INT64_MAX overflows
+;; ---------------------------------------------------------------------------
+
+;; Fills fdat[i] = 100.0 + i.
+(def- fill-100-f32! ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (w-f32! p i (f64+ 100.0 (f64 i))) (fill-100-f32! p (fx+ i 1) n))))
+
+;; Fills sent[i] = -777.5 - i for partial-read rollback sentinel check.
+(def- fill-sent-f32! ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (w-f32! p i (f64- -777.5 (f64 i))) (fill-sent-f32! p (fx+ i 1) n))))
+
+;; Hook-gated SAFETENSORS_LOAD_INTO partial-read atomic rollback check (sentinel untouched + exact retry).
+(def- test-st-load-into-rollback! ((st int) (fid int) (fdat int)) -> bool (!io !ffi)
+  (let ((sent (alloc! 64 4)) (after (alloc! 64 4)))
+    (fill-sent-f32! sent 0 64)
+    (let* ((hdst (up! st 0 sent 64))
+           (cmd (cat "SAFETENSORS_LOAD_INTO " (str fid) " w " (str hdst) " 0")))
+      (m43-set-st-fail-after 64)
+      (rpc-expect-err! st cmd)
+      (m43-set-st-fail-after 0)
+      (dl-f32! st hdst after 64)
+      (check! (ffi-memeq sent 0 after 0 256) "SAFETENSORS_LOAD_INTO short-pread rollback left sentinel untouched")
+      (rpc-ok-void! st cmd)
+      (dl-f32! st hdst after 64)
+      (check! (ffi-memeq fdat 0 after 0 256) "SAFETENSORS_LOAD_INTO retry after rollback exact")
+      (free-h! st hdst))
+    (c-free sent) (c-free after)
+    t))
+
+;; Verifies read-only TBE_MMAP_OPEN slot rejects mutators (SAFETENSORS_LOAD_INTO and FILL) and hook rollback.
+(def- test-readonly-mmap! ((st int) (tmp-dir str)) -> bool (!io !ffi)
+  (let* ((p-st (cat tmp-dir "/m43_ro.safetensors"))
+         (p-mm (cat tmp-dir "/m43_ro.mmap"))
+         (hdr "{\"w\":{\"dtype\":\"F32\",\"shape\":[64],\"data_offsets\":[0,256]}}")
+         (fdat (alloc! 64 4)) (tv (alloc! 64 1)))
+    (fill-100-f32! fdat 0 64)
+    (check! (write-st-file! p-st hdr fdat 256) "write ro st")
+    (check! (write-raw-file! p-mm fdat 256) "write ro mm")
+    (let* ((fid (rpc-ok-u64! st (cat "SAFETENSORS_OPEN " p-st)))
+           (hro (rpc-ok-u64! st (cat "TBE_MMAP_OPEN " p-mm " f32 64 0"))))
+      (check! (and (fx= (ffi-tensor-view st hro tv) 0) (fx= (ffi-read-i32 tv 56) 1)) "mmap read_only == 1")
+      (rpc-expect-err! st (cat "SAFETENSORS_LOAD_INTO " (str fid) " w " (str hro) " 0"))
+      (rpc-expect-err! st (cat "FILL " (str hro) " 1.0"))
+      (free-h! st hro)
+      (if (fx= (m43-hooks-enabled) 1) (test-st-load-into-rollback! st fid fdat) t)
+      (rpc-ok-void! st (cat "SAFETENSORS_CLOSE " (str fid))))
+    (c-unlink p-st) (c-unlink p-mm) (c-free fdat) (c-free tv)
+    (print (if (fx= (m43-hooks-enabled) 1)
+             "  [PASS] rt_slot_is_readonly rejection + SAFETENSORS_LOAD_INTO atomic rollback (hooks)"
+             "  [PASS] rt_slot_is_readonly rejection"))
+    t))
+
+;; Validly-typed wire-dim negative & INT64_MAX overflow rejection across all 8 PR #1 verbs.
+(def- test-wire-dim-overflows! ((st int)) -> bool (!io !ffi)
+  (let ((xf (alloc! 16 4)) (wf1 (alloc! 1 4)) (wf9 (alloc! 9 4))
+        (xd (alloc! 12 8)) (xw (alloc! 4 8)))
+    (w-f32! wf1 0 1.0) (w-f32! wf9 0 1.0)
+    (w-f64! xd 0 1.0) (w-f64! xd 3 1.0) (w-f64! xd 6 1.0) (w-f64! xd 9 1.0)
+    (fill-f64-const! xw 0 4 1.0)
+    (let* ((hxf (up! st 0 xf 16)) (hwf1 (up! st 0 wf1 1)) (hwf9 (up! st 0 wf9 9))
+           (hxd (up! st 1 xd 12)) (hxw (up! st 1 xw 4)) (im "9223372036854775807"))
+      (rpc-expect-err! st (cat "CPU_PAD_1D " (str hxf) " 1 16 " im " 0 0"))
+      (rpc-expect-err! st (cat "CPU_PAD_2D " (str hxf) " 1 4 4 -1 0 0"))
+      (rpc-expect-err! st (cat "CPU_ROPE_INTERLEAVED " (str hxf) " " (str hxf) " " (str hxf) " 1 1 " im " 0"))
+      (rpc-expect-err! st (cat "CPU_SDPA_BIAS_FWD " (str hxf) " " (str hxf) " " (str hxf) " " (str hxf) " 1 4 4 4 0 0.5 0 " im " 1"))
+      (rpc-expect-err! st (cat "CPU_CONV1D_FWD " (str hxf) " " (str hwf1) " 0 1 1 16 1 1 1 " im " 1"))
+      (rpc-expect-err! st (cat "CPU_CONV2D_FWD " (str hxf) " " (str hwf9) " 0 -1 1 4 4 1 3 3 1 1 0 0"))
+      (rpc-expect-err! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hxf) " " (str hwf9) " 0 1 1 4 4 1 -3 3 0 0"))
+      (rpc-expect-err! st (cat "CPU_CONV_TRANSPOSE2D_FWD " (str hxf) " " (str hwf9) " 0 1 1 4 4 1 3 3 " im " 0"))
+      (rpc-expect-err! st (cat "CPU_ISTFT_F64 " (str hxd) " " (str hxd) " " (str hxw) " 4 2 1 " im))
+      (free-h! st hxf) (free-h! st hwf1) (free-h! st hwf9) (free-h! st hxd) (free-h! st hxw))
+    (c-free xf) (c-free wf1) (c-free wf9) (c-free xd) (c-free xw)
+    (print "  [PASS] Validly-typed wire-dim negative & INT64_MAX overflow rejection (all 8 PR #1 verbs)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Group 10: Subnormal SDPA, Conv1d/2d padded 0*Inf/NaN, iSTFT fe=-598/-625, all-pos error codes
+;; ---------------------------------------------------------------------------
+
+;; Runs one subnormal SDPA fwd + bwd_kv parity check at (dval, sk).
+(def- sdpa-subnorm-one! ((st int) (dval f64) (sk i64)) -> bool (!io !ffi)
+  (let ((q (alloc! 1 4)) (k (alloc! 32 4)) (v (alloc! 32 4))
+        (dout (alloc! 1 4)) (yb (alloc! 1 4)) (dv (alloc! 32 4)))
+    (w-f32! q 0 1.0) (w-f32! dout 0 1.0)
+    (fill-f32-const! k 0 sk -1000.0) (w-f32! k 0 0.0) (w-f32! k 1 dval) (w-f32! v 1 1.0e35)
+    (let* ((hq (up! st 0 q 1)) (hk (up! st 0 k sk)) (hv (up! st 0 v sk)) (hdo (up! st 0 dout 1))
+           (ho (rpc-ok-u64! st (cat "CPU_SDPA_FWD " (str hq) " " (str hk) " " (str hv) " 1 1 " (str sk) " 1 0 1.0")))
+           (exp-d (f32-bits->f64 (f64->f32-bits (c-exp dval))))
+           (v35 (f32-bits->f64 (f64->f32-bits 1.0e35)))
+           (exp-y (f32-bits->f64 (f64->f32-bits (f64* exp-d v35)))))
+      (dl-f32! st ho yb 1)
+      (check! (f64= (r-f32 yb 0) exp-y) "sdpa subnorm fwd")
+      (let ((hdv (rpc-ok-u64! st (cat "CPU_SDPA_BWD_KV " (str hdo) " " (str hq) " " (str hk) " "
+                                      (str hv) " " (str ho) " 1 1 " (str sk) " 1 0 1.0 1"))))
+        (dl-f32! st hdv dv sk)
+        (check! (f64= (r-f32 dv 1) exp-d) "sdpa subnorm bwd")
+        (free-h! st hdv))
+      (free-h! st hq) (free-h! st hk) (free-h! st hv) (free-h! st hdo) (free-h! st ho))
+    (c-free q) (c-free k) (c-free v) (c-free dout) (c-free yb) (c-free dv)
+    t))
+
+;; Checks y[i] is +Inf when i==inf-idx, else NaN (when inf-idx < 0, all NaN).
+(def- check-nan-except-inf! ((y int) (i i64) (n i64) (inf-idx i64) (msg str)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (let ((v (r-f32 y i)))
+      (if (fx= i inf-idx)
+        (check! (and (f64-inf? v) (f64> v 0.0)) msg)
+        (check! (f64-nan? v) msg))
+      (check-nan-except-inf! y (fx+ i 1) n inf-idx msg))))
+
+;; Checks y[lo..hi) are all +Inf.
+(def- check-range-posinf! ((y int) (i i64) (hi i64) (msg str)) -> bool (!io !ffi)
+  (if (fx>= i hi)
+    t
+    (let ((v (r-f32 y i)))
+      (check! (and (f64-inf? v) (f64> v 0.0)) msg)
+      (check-range-posinf! y (fx+ i 1) hi msg))))
+
+;; Conv1d depthwise & sparse padded 0*Inf/NaN=NaN checks (2a..2d).
+(def- check-conv1d-padded-inf! ((st int)) -> bool (!io !ffi)
+  (let ((pinf (f64/ 1.0 0.0)) (qnan (f64/ 0.0 0.0)))
+    ;; 2a. Depthwise left boundary (groups=2)
+    (let ((x1 (alloc! 20 4)) (w1 (alloc! 10 4)) (y1 (alloc! 20 4)))
+      (fill-1based-f32! x1 0 20 1.0) (fill-f32-const! w1 0 10 1.0) (w-f32! w1 0 pinf)
+      (let* ((hx (up! st 0 x1 20)) (hw (up! st 0 w1 10))
+             (hy (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hx) " " (str hw) " none 1 2 10 2 5 1 2 2"))))
+        (dl-f32! st hy y1 20)
+        (check! (and (f64-nan? (r-f32 y1 0)) (f64-nan? (r-f32 y1 1)) (f64-inf? (r-f32 y1 2)) (f64-fin? (r-f32 y1 10))) "2a")
+        (free-h! st hx) (free-h! st hw) (free-h! st hy))
+      (c-free x1) (c-free w1) (c-free y1))
+    ;; 2b. Depthwise right (P2), exact-k0 (P3), dual (P5)
+    (let ((xd (alloc! 10 4)) (wd (alloc! 5 4)) (yd (alloc! 10 4)))
+      (fill-1based-f32! xd 0 10 1.0)
+      (let ((hxd (up! st 0 xd 10)))
+        (fill-f32-const! wd 0 5 1.0) (w-f32! wd 4 pinf)
+        (let* ((hwd (up! st 0 wd 5)) (hyd (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hxd) " " (str hwd) " none 1 1 10 1 5 1 2 1"))))
+          (dl-f32! st hyd yd 10) (check-range-posinf! yd 0 8 "2b-r")
+          (check! (and (f64-nan? (r-f32 yd 8)) (f64-nan? (r-f32 yd 9))) "2b-r nan")
+          (free-h! st hwd) (free-h! st hyd))
+        (fill-f32-const! wd 0 5 1.0) (w-f32! wd 1 pinf)
+        (let* ((hwd (up! st 0 wd 5)) (hyd (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hxd) " " (str hwd) " none 1 1 10 1 5 1 2 1"))))
+          (dl-f32! st hyd yd 10) (check! (and (f64-nan? (r-f32 yd 0)) (f64-inf? (r-f32 yd 1)) (f64> (r-f32 yd 1) 0.0)) "2b-k0")
+          (free-h! st hwd) (free-h! st hyd))
+        (fill-f32-const! wd 0 5 1.0) (w-f32! wd 0 pinf) (w-f32! wd 4 pinf)
+        (let* ((hwd (up! st 0 wd 5)) (hyd (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hxd) " " (str hwd) " none 1 1 10 1 5 1 2 1"))))
+          (dl-f32! st hyd yd 10)
+          (check! (and (f64-nan? (r-f32 yd 0)) (f64-nan? (r-f32 yd 1)) (f64-nan? (r-f32 yd 8)) (f64-nan? (r-f32 yd 9))) "2b-both nan")
+          (check-range-posinf! yd 2 8 "2b-both inf")
+          (free-h! st hwd) (free-h! st hyd))
+        (free-h! st hxd))
+      (c-free xd) (c-free wd) (c-free yd))
+    ;; 2c. Depthwise pad=1 NaN weight (P4)
+    (let ((x4 (alloc! 4 4)) (w3 (alloc! 3 4)) (y4 (alloc! 4 4)))
+      (fill-1based-f32! x4 0 4 1.0) (w-f32! w3 0 qnan)
+      (let* ((hx (up! st 0 x4 4)) (hw (up! st 0 w3 3))
+             (hy (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hx) " " (str hw) " none 1 1 4 1 3 1 1 1"))))
+        (dl-f32! st hy y4 4) (check-nan-except-inf! y4 0 4 -1 "2c")
+        (free-h! st hx) (free-h! st hw) (free-h! st hy))
+      (c-free x4) (c-free w3) (c-free y4))
+    ;; 2d. Sparse Conv1d P1a & P1b
+    (let ((xs (alloc! 2 4)) (ws (alloc! 62 4)) (ys (alloc! 31 4)))
+      (fill-f32-const! xs 0 2 1.0) (fill-f32-const! ws 0 62 1.0) (w-f32! ws 36 pinf)
+      (let* ((hxs (up! st 0 xs 2)) (hws (up! st 0 ws 62))
+             (hys (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hxs) " " (str hws) " none 1 2 1 1 31 1 30 1"))))
+        (dl-f32! st hys ys 31) (check-nan-except-inf! ys 0 31 25 "2d-P1a")
+        (free-h! st hws) (free-h! st hys)
+        (fill-f32-const! ws 0 62 1.0) (w-f32! ws 5 pinf) (w-f32! ws 51 pinf)
+        (let* ((hws2 (up! st 0 ws 62))
+               (hys2 (rpc-ok-u64! st (cat "CPU_CONV1D_FWD " (str hxs) " " (str hws2) " none 1 2 1 1 31 1 30 1"))))
+          (dl-f32! st hys2 ys 31) (check-nan-except-inf! ys 0 31 -1 "2d-P1b")
+          (free-h! st hws2) (free-h! st hys2))
+        (free-h! st hxs))
+      (c-free xs) (c-free ws) (c-free ys))
+    t))
+
+;; Sparse Conv2d padded 0*Inf=NaN checks (2e: corner, P9, P6, P8, P7).
+(def- check-conv2d-padded-inf! ((st int)) -> bool (!io !ffi)
+  (let ((pinf (f64/ 1.0 0.0)) (x1 (alloc! 1 4)) (w49 (alloc! 49 4)) (y49 (alloc! 49 4)))
+    (w-f32! x1 0 1.0)
+    (let ((hx1 (up! st 0 x1 1)))
+      ;; Corner (0,0) -> only 48 is +Inf
+      (fill-f32-const! w49 0 49 1.0) (w-f32! w49 0 pinf)
+      (let* ((hw (up! st 0 w49 49)) (hy (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx1) " " (str hw) " none 1 1 1 1 1 7 7 1 1 6 6"))))
+        (dl-f32! st hy y49 49) (check-nan-except-inf! y49 0 49 48 "2e-corner") (free-h! st hw) (free-h! st hy))
+      ;; P9: (0,6) -> only 42 is +Inf
+      (fill-f32-const! w49 0 49 1.0) (w-f32! w49 6 pinf)
+      (let* ((hw (up! st 0 w49 49)) (hy (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx1) " " (str hw) " none 1 1 1 1 1 7 7 1 1 6 6"))))
+        (dl-f32! st hy y49 49) (check-nan-except-inf! y49 0 49 42 "2e-P9") (free-h! st hw) (free-h! st hy))
+      ;; P6: 3x3 pad=3 bias=7 center -> only 12 is +Inf
+      (let ((w6 (alloc! 9 4)) (b6 (alloc! 1 4)) (y6 (alloc! 25 4)))
+        (fill-f32-const! w6 0 9 1.0) (w-f32! w6 4 pinf) (w-f32! b6 0 7.0)
+        (let* ((hw (up! st 0 w6 9)) (hb (up! st 0 b6 1))
+               (hy (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx1) " " (str hw) " " (str hb) " 1 1 1 1 1 3 3 1 1 3 3"))))
+          (dl-f32! st hy y6 25) (check-nan-except-inf! y6 0 25 12 "2e-P6")
+          (free-h! st hw) (free-h! st hb) (free-h! st hy))
+        (c-free w6) (c-free b6) (c-free y6))
+      ;; P8: 33x1 ph=32 pw=0 -> only 32 is +Inf
+      (let ((w8 (alloc! 33 4)) (y8 (alloc! 33 4)))
+        (fill-f32-const! w8 0 33 1.0) (w-f32! w8 0 pinf)
+        (let* ((hw (up! st 0 w8 33)) (hy (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx1) " " (str hw) " none 1 1 1 1 1 33 1 1 1 32 0"))))
+          (dl-f32! st hy y8 33) (check-nan-except-inf! y8 0 33 32 "2e-P8") (free-h! st hw) (free-h! st hy))
+        (c-free w8) (c-free y8))
+      (free-h! st hx1))
+    ;; P7: Cin=2, 7x7 pad=6, Inf at (ci=1, 6, 6) -> only 0 is +Inf
+    (let ((x7 (alloc! 2 4)) (w7 (alloc! 98 4)))
+      (fill-f32-const! x7 0 2 1.0) (fill-f32-const! w7 0 98 1.0) (w-f32! w7 97 pinf)
+      (let* ((hx (up! st 0 x7 2)) (hw (up! st 0 w7 98))
+             (hy (rpc-ok-u64! st (cat "CPU_CONV2D_FWD " (str hx) " " (str hw) " none 1 2 1 1 1 7 7 1 1 6 6"))))
+        (dl-f32! st hy y49 49) (check-nan-except-inf! y49 0 49 0 "2e-P7")
+        (free-h! st hx) (free-h! st hw) (free-h! st hy))
+      (c-free x7) (c-free w7))
+    (c-free x1) (c-free w49) (c-free y49)
+    t))
+
+;; All-position ERR_STALE_HANDLE / ERR_INVALID_ARG check for one bad handle hb and expected error code ec.
+(def- check-all-pos-err! ((st int) (hb int) (hf int) (hd int) (ec str)) -> bool (!io !ffi)
+  (let ((sb (str hb)) (sf (str hf)) (sd (str hd)))
+    (rpc-expect-err-code! st (cat "CPU_PAD_1D " sb " 1 4 1 1 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_PAD_2D " sb " 1 2 2 1 1 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_ROPE_INTERLEAVED " sb " " sf " " sf " 1 1 2 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_ROPE_INTERLEAVED " sf " " sb " " sf " 1 1 2 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_ROPE_INTERLEAVED " sf " " sf " " sb " 1 1 2 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_SDPA_BIAS_FWD " sb " " sf " " sf " " sf " 1 1 1 4 0 0.5 0 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_SDPA_BIAS_FWD " sf " " sb " " sf " " sf " 1 1 1 4 0 0.5 0 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_SDPA_BIAS_FWD " sf " " sf " " sb " " sf " 1 1 1 4 0 0.5 0 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_SDPA_BIAS_FWD " sf " " sf " " sf " " sb " 1 1 1 4 0 0.5 0 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_CONV1D_FWD " sb " " sf " none 1 1 4 1 1 1 0 1") ec)
+    (rpc-expect-err-code! st (cat "CPU_CONV1D_FWD " sf " " sb " none 1 1 4 1 1 1 0 1") ec)
+    (rpc-expect-err-code! st (cat "CPU_CONV1D_FWD " sf " " sf " " sb " 1 1 4 1 1 1 0 1") ec)
+    (rpc-expect-err-code! st (cat "CPU_CONV2D_FWD " sb " " sf " none 1 1 2 2 1 1 1 1 1 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_CONV2D_FWD " sf " " sb " none 1 1 2 2 1 1 1 1 1 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_CONV2D_FWD " sf " " sf " " sb " 1 1 2 2 1 1 1 1 1 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_CONV_TRANSPOSE2D_FWD " sb " " sf " none 1 1 2 2 1 1 1 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_CONV_TRANSPOSE2D_FWD " sf " " sb " none 1 1 2 2 1 1 1 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_CONV_TRANSPOSE2D_FWD " sf " " sf " " sb " 1 1 2 2 1 1 1 0 0") ec)
+    (rpc-expect-err-code! st (cat "CPU_ISTFT_F64 " sb " " sd " " sd " 4 2 0 4") ec)
+    (rpc-expect-err-code! st (cat "CPU_ISTFT_F64 " sd " " sb " " sd " 4 2 0 4") ec)
+    (rpc-expect-err-code! st (cat "CPU_ISTFT_F64 " sd " " sd " " sb " 4 2 0 4") ec)
+    t))
+
+;; Group 10 driver.
+(def- test-parity-and-errcodes! ((st int) (tmp-dir str)) -> bool (!io !ffi)
+  ;; 1. SDPA subnormal fwd & bwd KV
+  (sdpa-subnorm-one! st -92.0 32) (sdpa-subnorm-one! st -92.0 2)
+  (sdpa-subnorm-one! st -102.0 32) (sdpa-subnorm-one! st -102.0 2)
+  ;; 2. Conv1d & Conv2d padded 0*Inf/NaN = NaN
+  (check-conv1d-padded-inf! st)
+  (check-conv2d-padded-inf! st)
+  ;; 3. CPU_ISTFT_F64 fe=-598 and fe=-625 multi-band peeling
+  (let ((re (alloc! 5 8)) (im (alloc! 5 8)) (w (alloc! 8 8)))
+    (fill-f64-list! re 0 '(1.0e-180 0.0 -0.5e-180 0.0 1.0e-315))
+    (fill-f64-const! w 0 8 1.0)
+    (let ((y (run-istft-f64! st re im w 5 8 8 0 8 8)))
+      (check! (and (f64<= (f64-abs (f64- (r-f64 y 0) 1.25e-316)) 1.0e-321)
+                   (f64<= (f64-abs (f64- (r-f64 y 4) 1.25e-316)) 1.0e-321)) "istft fe=-598")
+      (c-free y))
+    (fill-f64-list! re 0 (list (c-ldexp 1.0 -625) 0.0 (f64- 0.0 (c-ldexp 1.0 -626)) 0.0 (c-ldexp 1.0 -1074)))
+    (fill-f64-const! w 0 8 (c-ldexp 1.0 -18))
+    (let ((y (run-istft-f64! st re im w 5 8 8 0 8 8)) (want (c-ldexp 1.0 -1059)))
+      (check! (and (f64= (r-f64 y 0) want) (f64= (r-f64 y 4) want)) "istft fe=-625")
+      (c-free y))
+    (c-free re) (c-free im) (c-free w))
+  ;; 4. All-position ERR_STALE_HANDLE & ERR_INVALID_ARG
+  (let* ((f4 (alloc! 4 4)) (d4 (alloc! 4 8)) (fmm (alloc! 64 4))
+         (p-mm (cat tmp-dir "/m43_p12.mmap")))
+    (fill-1based-f32! f4 0 4 1.0) (fill-f64-list! d4 0 '(1.0 2.0 3.0 4.0)) (fill-f32-const! fmm 0 64 1.0)
+    (check! (write-raw-file! p-mm fmm 256) "write p12 mm")
+    (let* ((hf (up! st 0 f4 4)) (hd (up! st 1 d4 4)) (hstale (up! st 0 f4 4))
+           (_fs (free-h! st hstale))
+           (hmm (rpc-ok-u64! st (cat "TBE_MMAP_OPEN " p-mm " f32 64 0"))))
+      (check-all-pos-err! st hstale hf hd "ERR_STALE_HANDLE")
+      (check-all-pos-err! st hmm hf hd "ERR_INVALID_ARG")
+      (free-h! st hmm) (free-h! st hf) (free-h! st hd))
+    (c-unlink p-mm) (c-free f4) (c-free d4) (c-free fmm))
+  (print "  [PASS] SDPA subnormal fwd/bwd (-92,-102) + Conv1d/2d padded 0*Inf/NaN=NaN + iSTFT fe=-598/-625 + all-pos ERR_STALE_HANDLE/ERR_INVALID_ARG")
+  t)
+
+;; Hook-only fast driver: exercises late-NaN iSTFT scratch trim, ConvT2d >32MiB scratch trim, and rollback.
+(def- run-hooks-only! ((tmp-dir str)) -> i64 (!io !ffi)
+  (check! (fx= (m43-hooks-enabled) 1) "--hooks-only requires ALIEN_ML_RT_TEST_HOOKS build")
+  (let ((st (ffi-create "cpu" 4)))
+    (check! (not (= st 0)) "hooks create cpu 4T")
+    ;; 1. 4500-frame n_fft=4096 late-NaN scratch trim
+    (let ((re (alloc! (fx* 4500 2049) 8)) (im (alloc! (fx* 4500 2049) 8)) (w4k (alloc! 4096 8)))
+      (fill-f64-const! w4k 0 4096 1.0)
+      (w-f64! re (fx+ (fx* 4499 2049) 10) (f64/ 0.0 0.0))
+      (expect-istft-err! st re im w4k (fx* 4500 2049) 4096 1024 1 0)
+      (check! (fx= (m43-qd-scratch-cap st) 0) "hooks: 4500f late-NaN qd_scratch_cap == 0")
+      (c-free re) (c-free im) (c-free w4k))
+    (print "  [PASS] CPU_ISTFT_F64 4500f >32MiB late-NaN scratch trim (hooks)")
+    ;; 2. ConvTranspose2d >32MiB Cout-balanced scratch trim
+    (test-conv-t2d-scratch-trim! st)
+    ;; 3. SAFETENSORS_LOAD_INTO partial-read atomic rollback + retry
+    (test-readonly-mmap! st tmp-dir)
+    (let ((sp (alloc! 3 8)))
+      (ffi-write-i64 sp 0 -1) (ffi-write-i64 sp 8 -1) (ffi-write-i64 sp 16 -1)
+      (check! (and (fx= (ffi-stats st sp (+ sp 8) (+ sp 16)) 0)
+                   (fx= (ffi-read-i64-fx sp 0) 0) (fx= (ffi-read-i64-fx sp 8) 0)) "hooks zero leaks")
+      (c-free sp))
+    (check! (fx= (ffi-destroy st) 0) "hooks destroy cpu 4T"))
+  (print "M43_PR1_CPU_OPS_HOOKS_PASSED")
+  0)
+
+;; Suite entrypoint: accepts optional private tmp-dir (else creates one securely via mkdtemp) and optional --hooks-only.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (a1 (if (and (pairp av) (pairp (cdr av))) (car (cdr av)) ""))
+         (a2 (if (and (pairp av) (pairp (cdr av)) (pairp (cdr (cdr av)))) (car (cdr (cdr av))) ""))
+         (hooks-only (or (equal a1 "--hooks-only") (equal a2 "--hooks-only")))
+         (arg-dir (cond ((and (fx> (len a1) 0) (not (s/starts-with a1 "-"))) a1)
+                        ((and (fx> (len a2) 0) (not (s/starts-with a2 "-"))) a2)
+                        (t "")))
+         (owned (fx= (len arg-dir) 0))
+         (tmp-dir (if owned (mk-private-tmp!) arg-dir))
+         (rc (if hooks-only
+               (run-hooks-only! tmp-dir)
+               (progn
+                 (check! (fx= (m43-fork-del) 0) "fork foreign DLPack deleter safety")
+                 (print "  [PASS] fork() skips foreign DLPack deleter in child, calls once in parent")
+                 (test-istft-hardening!)
+                 (let ((st (ffi-create "cpu" 8)))
+                   (check! (not (= st 0)) "create cpu 8T")
+                   (test-sdpa-causal-and-edges! st)
+                   (test-conv1d-guard-page! st)
+                   (test-conv-t2d-and-none-bias! st)
+                   (test-dlpack-plan-ptrs! st)
+                   (test-safetensors-truncations! st tmp-dir)
+                   (test-readonly-mmap! st tmp-dir)
+                   (test-wire-dim-overflows! st)
+                   (test-parity-and-errcodes! st tmp-dir)
+                   (let ((sp (alloc! 3 8)))
+                     (ffi-write-i64 sp 0 -1) (ffi-write-i64 sp 8 -1) (ffi-write-i64 sp 16 -1)
+                     (check! (and (fx= (ffi-stats st sp (+ sp 8) (+ sp 16)) 0)
+                                  (fx= (ffi-read-i64-fx sp 0) 0) (fx= (ffi-read-i64-fx sp 8) 0)) "zero leaks")
+                     (c-free sp))
+                   (check! (fx= (ffi-destroy st) 0) "destroy cpu 8T"))
+                 (print "M43_PR1_CPU_OPS_C_PASSED")
+                 0))))
+    (if owned (c-rmdir tmp-dir) nil)
+    rc))
