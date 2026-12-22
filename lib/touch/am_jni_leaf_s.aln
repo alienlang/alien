@@ -77,19 +77,19 @@
         (put! table (+ (+ foff 1) nlen) 0) (put-u64! table (+ foff 136) vtable_addr) (put! table foff 1) (return 0)))))
 
 ;; Stage (op<2: op==1 stages pending, else clears & returns 1 incl. negative AM_ERR_*) or consume (op==2 off, op==3 rec).
-(def am_jni_s_tape_op ((staged (slice u8 mut)) (amev (slice u8)) (op i64) (token i64)) -> i64
+(def am_jni_s_tape_op ((staged (slice u8 mut)) (amev (slice u8)) (op i64) (tape_id i64)) -> i64
   (if (< (len staged) 65548) (return 0))
   (if (>= op 2)
-    (let ((plen i64 (load-u32 staged 8)) (ptok i64 (load-u64 staged 0)))
+    (let ((plen i64 (load-u32 staged 8)) (pseq i64 (load-u64 staged 0)))
       (if (= plen 0) (return 0)) (put-u64! staged 0 0) (put-u32! staged 8 0)
-      (return (if (and (= op 3) (= ptok token) (<= plen 65536)) plen 0))))
+      (return (if (and (= op 3) (= pseq tape_id) (<= plen 65536)) plen 0))))
   (put-u64! staged 0 0) (put-u32! staged 8 0)
   (if (!= op 1) (return 1))
   (let ((n i64 (len amev)) (i i64 0))
     (if (or (<= n 0) (> n 65536)) (return 0))
     (while (<= (+ i 8) n) (put-u64! staged (+ 12 i) (load-u64 amev i)) (set! i (+ i 8)))
     (while (< i n) (put! staged (+ 12 i) (at amev i)) (set! i (+ i 1)))
-    (put-u64! staged 0 token) (put-u32! staged 8 n) (return 1)))
+    (put-u64! staged 0 tape_id) (put-u32! staged 8 n) (return 1)))
 
 ;; Length/buffer validators: mode 0=slice, 1=slice_full, 2=bytecode, 3=delta_cap, 4=copy_out_ok.
 (def am_jni_s_check_len ((mode i64) (a i64) (b i64) (c i64)) -> i64
