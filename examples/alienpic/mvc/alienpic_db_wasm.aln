@@ -2,6 +2,9 @@
 ;;; for standalone AlienPic's pure AlienDB Mobile (lib/db_mobile/{log,registers,search_norm}) engine.
 ;;; Completely stateless across calls (passes ADML v1 WAL hex in/out), so the exact same code
 ;;; runs on Browser wasm32-web, iOS arm64 (--lib), and Android arm64 (--lib) with zero host globals.
+;;; Also owns every pure piece of the web/db.mjs bridge: touch.bridge.db.v1 body validation and
+;;; search/apply routing, hydration and sync_remote event lists, and the status-strip label, so the
+;;; JS side keeps only WebAssembly span, storage, and DOM glue.
 
 (import result :as res)
 (import alienpic_db :as apdb)
@@ -16,95 +19,196 @@
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf out-cap s) n))))
 
-;; Append wal_hex field onto compact state JSON returned by apdb-state-json.
+;; True when the caller's spans are unusable: negative or oversized lengths, or a null non-empty input.
+(def- bad-span? ((in-ptr any) (in-len i64) (out-cap i64)) -> bool !ffi
+  (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0)
+      (and (fx> in-len 0) (ffi-ptr-null? in-ptr))))
+
+;; Read the caller's input span as a byte string ("" when empty).
+(def- read-in ((in-ptr any) (in-len i64)) -> str !ffi
+  (if (fx= in-len 0) "" (ffi-read-str in-ptr in-len)))
+
+;; Failure object {"ok":false,"error":msg<extra>} (extra carries empty search fields).
+(def- err-json ((msg str) (extra str)) -> str
+  (cat "{\"ok\":false,\"error\":" (apdb/apdb-quote-str msg) extra "}"))
+
+;; Empty search result fields appended to search failures.
+(def- no-hits () -> str ",\"count\":0,\"hits\":[]")
+
+;; Decode hex-encoded ADML v1 WAL and open/hydrate an AlienDB Mobile session (empty -> fresh seeded DB).
+(def- open-hex ((wal-hex str)) -> (res/Result apdb/ApDbSession str)
+  (match (apdb/apdb-bytes-from-hex wal-hex)
+    ((res/Err msg) (res/Err msg))
+    ((res/Ok wal-raw) (apdb/apdb-open wal-raw))))
+
+;; Index of the first byte b in s at or after i, or -1.
+(def- find-byte ((s str) (b i64) (i i64)) -> i64
+  (cond ((fx>= i (len s)) -1) ((fx= (byte s i) b) i) (t (find-byte s b (fx+ i 1)))))
+
+;; Index of the first occurrence of short marker m in s at or after i, or -1 (linear for constant-size m).
+(def- find-str ((s str) (m str) (i i64)) -> i64
+  (cond ((fx> (fx+ i (len m)) (len s)) -1) ((string-eq-at s i m) i) (t (find-str s m (fx+ i 1)))))
+
+;; Non-negative decimal digits starting at byte i of s, stopping at the first non-digit (0 when none).
+(def- digits-at ((s str) (i i64) (acc i64)) -> i64
+  (if (or (fx< i 0) (fx>= i (len s)))
+    acc
+    (let ((c (byte s i)))
+      (if (or (fx< c 48) (fx> c 57)) acc (digits-at s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))))))
+
+;; One host event [op,arg1,arg2,"str"] for the alienpic.db_bridge view (kind 18 native event).
+(def- ev ((op i64) (a1 i64) (a2 i64) (txt str)) -> str
+  (cat "[" (str op) "," (str a1) "," (str a2) "," (apdb/apdb-quote-str txt) "]"))
+
+;; Concatenate events xs as a JSON array in one linear strbuf pass (sep is "[" first, then ",").
+(def- join-evs ((xs (list str)) (sep str) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str (strbuf-push-str! sb (if (equal sep "[") "[]" "]")))
+    (join-evs (cdr xs) "," (strbuf-push-str! (strbuf-push-str! sb sep) (car xs)))))
+
+;; Index of the first non-digit byte of s at or after i.
+(def- digit-end ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digit-end s (fx+ i 1)) i))
+
+;; Prepend one [op,id,0,""] event per id of the comma-separated int array starting at byte i onto acc.
+(def- id-evs ((op i64) (js str) (i i64) (acc (list str))) -> (list str)
+  (let ((e (digit-end js i)))
+    (cond
+      ((fx= e i) acc)
+      ((and (fx< e (len js)) (fx= (byte js e) 44))
+       (id-evs op js (fx+ e 1) (cons (ev op (digits-at js i 0) 0 "") acc)))
+      (t (cons (ev op (digits-at js i 0) 0 "") acc)))))
+
+;; Events for the sorted int array apdb-state-json emits after marker (a key preceded by an unescaped quote,
+;; so it cannot occur inside a JSON string), prepended onto acc; reuses apdb's canonical register scan.
+(def- arr-evs ((op i64) (js str) (marker str) (acc (list str))) -> (list str)
+  (let ((p (find-str js marker 0)))
+    (if (fx< p 0) acc (id-evs op js (fx+ p (len marker)) acc))))
+
+;; Prepend one [4,pid,0,body] event per stored comment (in session order) onto acc.
+(def- comment-evs ((cms (list apdb/ApComment)) (acc (list str))) -> (list str)
+  (if (null cms)
+    acc
+    (let ((c (car cms)))
+      (comment-evs (cdr cms) (cons (ev 4 (apdb/apcomment-pid c) 0 (apdb/apcomment-body c)) acc)))))
+
+;; Full UI hydration events from state JSON js: likes(1), unlikes(6), saved(2), follows(3), comments(4),
+;; HLC merges(8), and tx(5).
+(def- hydrate-evs ((s apdb/ApDbSession) (js str)) -> str
+  (let* ((a1 (arr-evs 6 js ",\"unlikes\":[" (arr-evs 1 js ",\"likes\":[" nil)))
+         (a2 (arr-evs 3 js ",\"follows\":[" (arr-evs 2 js ",\"saved\":[" a1)))
+         (a3 (comment-evs (apdb/apdbsession-comments s) a2))
+         (sm (apdb/apdbsession-sync-count s))
+         (a4 (if (fx> sm 0) (cons (ev 8 sm 0 "") a3) a3))
+         (a5 (cons (ev 5 (apdb/apdbsession-tx-seq s) (apdb/apdbsession-photo-count s) "") a4)))
+    (join-evs (reverse a5) "[" (strbuf-new 256))))
+
+;; Status-strip label JSON string: photos, tx, optional HLC merges, and ADML v1 WAL bytes (U+00B7 separators).
+(def- label-json ((s apdb/ApDbSession)) -> str
+  (let ((sm (apdb/apdbsession-sync-count s))
+        (dot " \\u00b7 "))
+    (cat "\"AlienDB Mobile" dot (str (apdb/apdbsession-photo-count s)) dot "tx #" (str (apdb/apdbsession-tx-seq s))
+         (if (fx> sm 0) (cat dot "HLC " (str sm)) "")
+         dot "ADML v1 (" (str (len (apdb/apdbsession-wal s))) "B)\"")))
+
+;; Append wal_hex, status label, and hydration events onto compact state JSON returned by apdb-state-json.
 (def- state-with-wal ((sess apdb/ApDbSession)) -> str
   (let ((base (apdb/apdb-state-json sess)))
     (cat (sub base 0 (fx- (len base) 1))
-         ",\"wal_hex\":" (apdb/apdb-quote-str (apdb/apdb-wal-hex sess)) "}")))
+         ",\"wal_hex\":" (apdb/apdb-quote-str (apdb/apdb-wal-hex sess))
+         ",\"label\":" (label-json sess)
+         ",\"ev\":" (hydrate-evs sess base) "}")))
 
-;; Open/hydrate AlienDB Mobile from persisted hex-encoded ADML v1 WAL (empty -> fresh seeded DB).
-(def alienpic-db-open ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0))
-    -1
-    (let ((wal-hex (if (or (fx= in-len 0) (ffi-ptr-null? in-ptr)) "" (ffi-read-str in-ptr in-len))))
-      (match (apdb/apdb-bytes-from-hex wal-hex)
-        ((res/Err msg)
-         (write-out (cat "{\"ok\":false,\"error\":" (apdb/apdb-quote-str msg) "}") out-buf out-cap))
-        ((res/Ok wal-raw)
-         (match (apdb/apdb-open wal-raw)
-           ((res/Err msg)
-            (write-out (cat "{\"ok\":false,\"error\":" (apdb/apdb-quote-str msg) "}") out-buf out-cap))
-           ((res/Ok sess)
-            (write-out (state-with-wal sess) out-buf out-cap))))))))
+;; Fail-closed touch.bridge.db.v1 effect result (status -26, zero events).
+(def- bridge-reject () -> str "{\"status\":-26,\"detail\":\"\",\"ev\":[]}")
 
-;; Apply one touch.bridge.db.v1 request envelope: {"wal_hex":"...","store":"alienpic_main","mode":"aql","query":"..."}.
-(def alienpic-db-apply ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (if (or (fx<= in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
-    -1
-    (let ((raw (ffi-read-str in-ptr in-len)))
-      (match (apdb/apdb-parse-flat-obj raw)
-        ((res/Err _)
-         (write-out "{\"ok\":false,\"error\":\"invalid apply envelope\"}" out-buf out-cap))
-        ((res/Ok obj)
-         (let ((wal-hex (apdb/apdb-obj-str obj "wal_hex" "")))
-           (match (apdb/apdb-bytes-from-hex wal-hex)
-             ((res/Err msg)
-              (write-out (cat "{\"ok\":false,\"error\":" (apdb/apdb-quote-str msg) "}") out-buf out-cap))
-             ((res/Ok wal-raw)
-              (match (apdb/apdb-open wal-raw)
-                ((res/Err msg)
-                 (write-out (cat "{\"ok\":false,\"error\":" (apdb/apdb-quote-str msg) "}") out-buf out-cap))
-                ((res/Ok sess)
-                 (match (apdb/apdb-apply-bridge-json sess raw)
-                   ((res/Err msg)
-                    (write-out (cat "{\"ok\":false,\"error\":" (apdb/apdb-quote-str msg) "}") out-buf out-cap))
-                   ((res/Ok sess1)
-                    (write-out (state-with-wal sess1) out-buf out-cap)))))))))))))
+;; Accept only the exact flat {"store":"alienpic_main","mode":"aql","query":"..."} body (for search too) with a
+;; non-empty, NUL-free query string.
+(def- bridge-req-ok? ((req (map str apdb/ApJVal))) -> bool
+  (let ((q (apdb/apdb-obj-str req "query" "")))
+    (and (fx= (map-len req) 3) (equal (apdb/apdb-obj-str req "store" "") (apdb/APDB-STORE-ID))
+         (equal (apdb/apdb-obj-str req "mode" "") "aql") (fx> (len q) 0) (fx< (find-byte q 0 0) 0))))
 
-;; Query live catalog photos from AlienDB Mobile (pass wal_hex to reflect on-demand upserted rows).
-(def alienpic-db-photos ((in-ptr any) (in-len i64) (after-pk i64) (limit i64)
-                         (out-buf any) (out-cap i64)) -> i64 !ffi
-  (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0))
-    -1
-    (let ((wal-hex (if (or (fx= in-len 0) (ffi-ptr-null? in-ptr)) "" (ffi-read-str in-ptr in-len))))
-      (match (apdb/apdb-bytes-from-hex wal-hex)
-        ((res/Err _) (write-out "[]" out-buf out-cap))
-        ((res/Ok wal-raw)
-         (match (apdb/apdb-open wal-raw)
-           ((res/Err _) (write-out "[]" out-buf out-cap))
-           ((res/Ok sess)
-            (write-out (apdb/apdb-photos-json sess after-pk limit) out-buf out-cap))))))))
+;; "search:<q>" bridge query: BM25 count detail plus one [7,count,top_id,"top_title"] event. The top hit's id and
+;; already-escaped title literal are sliced straight out of apdb-search-json (markers that start with an unescaped
+;; quote cannot occur inside JSON strings, and each hit's title directly precedes its score_milli).
+(def- bridge-search ((sess apdb/ApDbSession) (q str)) -> str
+  (let* ((js (apdb/apdb-search-json sess q 12))
+         (m-cnt ",\"count\":")
+         (m-id ",\"hits\":[{\"id\":")
+         (m-ttl ",\"title\":")
+         (cm (find-str js m-cnt 0))
+         (h (find-str js m-id 0))
+         (tt (if (fx< h 0) -1 (find-str js m-ttl h)))
+         (sm (if (fx< tt 0) -1 (find-str js ",\"score_milli\":" tt)))
+         (cnt (str (digits-at js (fx+ cm (len m-cnt)) 0)))
+         (top (if (fx< sm 0)
+                "-1,\"\""
+                (cat (str (digits-at js (fx+ h (len m-id)) 0)) "," (sub js (fx+ tt (len m-ttl)) sm)))))
+    (if (or (fx< cm 0) (not (string-eq-at js 0 "{\"ok\":true,")))
+      (bridge-reject)
+      (cat "{\"status\":0,\"detail\":\"bm25:" cnt "\",\"ev\":[[7," cnt "," top "]]}"))))
 
-;; Run deterministic fold-v1 BM25 search: {"wal_hex":"...","query":"...","limit":12}.
-(def alienpic-db-search ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (if (or (fx<= in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
-    -1
-    (let ((raw (ffi-read-str in-ptr in-len)))
-      (match (apdb/apdb-parse-flat-obj raw)
-        ((res/Err _)
-         (write-out "{\"ok\":false,\"error\":\"invalid search envelope\",\"count\":0,\"hits\":[]}" out-buf out-cap))
-        ((res/Ok obj)
-         (let ((wal-hex (apdb/apdb-obj-str obj "wal_hex" ""))
-               (query (apdb/apdb-obj-str obj "query" ""))
-               (lim (apdb/apdb-obj-int obj "limit" 12)))
-           (match (apdb/apdb-bytes-from-hex wal-hex)
-             ((res/Err msg)
-              (write-out (cat "{\"ok\":false,\"error\":" (apdb/apdb-quote-str msg) ",\"count\":0,\"hits\":[]}") out-buf out-cap))
-             ((res/Ok wal-raw)
-              (match (apdb/apdb-open wal-raw)
-                ((res/Err msg)
-                 (write-out (cat "{\"ok\":false,\"error\":" (apdb/apdb-quote-str msg) ",\"count\":0,\"hits\":[]}") out-buf out-cap))
-                ((res/Ok sess)
-                 (write-out (apdb/apdb-search-json sess query lim) out-buf out-cap)))))))))))
+;; Echo events for an applied sync_remote:<kind>:<id>:<0|1>:<hlc_ms>:<replica> query: like(1)/unlike(6)
+;; for "like" kinds, then the HLC merge count (8); "" for local queries. apdb already validated the fields.
+(def- sync-evs ((q str) (merges i64)) -> str
+  (if (not (string-eq-at q 0 "sync_remote:"))
+    ""
+    (let* ((c1 (find-byte q 58 12))
+           (c2 (if (fx< c1 0) -1 (find-byte q 58 (fx+ c1 1))))
+           (c3 (if (fx< c2 0) -1 (find-byte q 58 (fx+ c2 1))))
+           (pid (if (fx< c2 0) 0 (digits-at q (fx+ c1 1) 0)))
+           (merge (ev 8 merges pid "")))
+      (if (and (fx>= c3 0) (equal (sub q 12 c1) "like"))
+        (cat (ev (if (equal (sub q (fx+ c2 1) c3) "1") 1 6) pid 0 "") "," merge)
+        merge))))
 
-(export-c "alienpic_db_open" alienpic-db-open
-  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+;; Apply one validated bridge body, returning detail, sync echo events, and the new hydrated state.
+(def- bridge-apply ((sess apdb/ApDbSession) (body str) (query str)) -> str
+  (match (apdb/apdb-apply-bridge-json sess body)
+    ((res/Err _) (bridge-reject))
+    ((res/Ok s1)
+     (cat "{\"status\":0,\"detail\":\"db:tx=" (str (apdb/apdbsession-tx-seq s1)) "\",\"ev\":["
+          (sync-evs query (apdb/apdbsession-sync-count s1)) "],\"state\":" (state-with-wal s1) "}"))))
 
-(export-c "alienpic_db_apply" alienpic-db-apply
-  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+;; Route one flat touch.bridge.db.v1 body against sess: "search:<q>" runs BM25, anything else appends to the WAL.
+(def- bridge-json ((sess apdb/ApDbSession) (body str)) -> str
+  (match (apdb/apdb-parse-flat-obj body)
+    ((res/Err _) (bridge-reject))
+    ((res/Ok req)
+     (let ((query (apdb/apdb-obj-str req "query" "")))
+       (cond
+         ((not (bridge-req-ok? req)) (bridge-reject))
+         ((string-eq-at query 0 "search:") (bridge-search sess (sub query 7 (len query))))
+         (t (bridge-apply sess body query)))))))
 
-(export-c "alienpic_db_photos" alienpic-db-photos
-  ((in-ptr c-ptr) (in-len i64) (after-pk i64) (limit i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+;; Run one op against the session reopened from wal_hex: open -> hydrated state, bridge -> effect result,
+;; search -> fold-v1 BM25 result, photos -> catalog page.
+(def- op-json ((op str) (env (map str apdb/ApJVal)) (sess apdb/ApDbSession)) -> str
+  (cond
+    ((equal op "open") (state-with-wal sess))
+    ((equal op "bridge") (bridge-json sess (apdb/apdb-obj-str env "body" "")))
+    ((equal op "search")
+     (apdb/apdb-search-json sess (apdb/apdb-obj-str env "query" "") (apdb/apdb-obj-int env "limit" 12)))
+    ((equal op "photos")
+     (apdb/apdb-photos-json sess (apdb/apdb-obj-int env "after" 0) (apdb/apdb-obj-int env "limit" 24)))
+    (t (err-json "unknown op" (no-hits)))))
 
-(export-c "alienpic_db_search" alienpic-db-search
+;; One envelope {"op":"open|bridge|search|photos","wal_hex":"...",...}: an unreadable envelope or WAL fails closed
+;; (bridge -> status -26, every other op -> {"ok":false,"error":...,"count":0,"hits":[]}). An absent or non-string
+;; wal_hex maps to the invalid-hex sentinel "?", so only an explicit "" opens a fresh session.
+(def- call-json ((raw str)) -> str
+  (match (apdb/apdb-parse-flat-obj raw)
+    ((res/Err _) (err-json "invalid envelope" (no-hits)))
+    ((res/Ok env)
+     (let ((op (apdb/apdb-obj-str env "op" "")))
+       (match (open-hex (apdb/apdb-obj-str env "wal_hex" "?"))
+         ((res/Err msg) (if (equal op "bridge") (bridge-reject) (err-json msg (no-hits))))
+         ((res/Ok sess) (op-json op env sess)))))))
+
+;; Single stateless C-ABI entry for every AlienDB Mobile op (see call-json), on wasm32-web and native --lib alike.
+(def alienpic-db-call ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (bad-span? in-ptr in-len out-cap) -1 (write-out (call-json (read-in in-ptr in-len)) out-buf out-cap)))
+
+(export-c "alienpic_db_call" alienpic-db-call
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

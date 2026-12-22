@@ -496,7 +496,7 @@
                             (cons "andStage" (b/r "_as")) (cons "andMount" (b/r "_am")) (cons "aria" (b/r "_ar"))
                             (cons "fullStage" (b/rp (list "_sh" "stage" "dataset" "amPlatform"))) (cons "switches" (b/r "_sw")))))))
 
-  ;; Build Flows 28..60 (viewport/kbd through AlienDB + destroy).
+  ;; Build Flows 28..62 (viewport/kbd through AlienDB + destroy + bridge hardening).
   (def- flows-part-b ((assets-rel str)) -> (list any)
     (list
       ;; 28..33: viewport_kbd, transitions, offline_store, snap, LTR, RTL
@@ -558,9 +558,239 @@
       ;; 60: destroy
       (list (b/s-let "_f" (b/jlen (b/r "faults")))
             (b/s-call0 (list "host" "destroy") nil)
-            (b/s-outs (list (cons "ok" (b/jt)) (cons "faults" (b/r "_f")))))))
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "faults" (b/r "_f")))))
+      ;; 61..62: alienpic_db.wasm bridge hardening (fake faulty cores, then real routing)
+      (step-db-hardening-fakes)
+      (step-db-hardening-real)))
 
-  ;; Build complete 61-block sequential flow plan for alienpic_e2e_test.aln.
+  ;; Fake alienpic_db core over a real 2-page memory behind a real instantiateAlienPicDb handle <as>D (h.core swapped):
+  ;; alloc pops ptrs, free logs [ptr,size] into <as>F (or runs free-fn), and alienpic_db_call bumps <as>N, writes
+  ;; payload at the output pointer, then returns ret (or runs call-fn).
+  (def- fake-core ((as str) (ptrs (list any)) (payload any) (ret any) (call-fn any) (free-fn any)) -> (list any)
+    (let* ((mem (cat as "M"))
+           (body (list (b/s-inc (cat as "N") 1)
+                       (b/s-new "_v" (list "Uint8Array") (list (b/rp (list mem "buffer")) (b/r "op")))
+                       (b/s-call0 (list "_v" "set") (list payload))))
+           (free-log (b/jfn (list "p" "n") (list (b/s-push (cat as "F") (b/jlist (list (b/r "p") (b/r "n")))))
+                            (b/jundef))))
+      (list
+        (b/s-new mem (list "WebAssembly" "Memory") (list (b/jmap (list (cons "initial" 2)))))
+        (b/s-let (cat as "F") (b/jvec))
+        (b/s-let (cat as "P") (b/jlist ptrs))
+        (b/s-let (cat as "N") 0)
+        (b/s-let as (b/jmap (list
+          (cons "memory" (b/r mem))
+          (cons "alien_wasm_alloc" (b/jfn (list "n") (list (b/s-call "_p" (list (cat as "P") "shift") nil)) (b/r "_p")))
+          (cons "alien_wasm_free" (if (null free-fn) free-log free-fn))
+          (cons "alienpic_db_call"
+                (if (null call-fn) (b/jfn (list "ip" "il" "op" "oc") body ret) call-fn)))))
+        (b/s-call (cat as "D") (list "dbm" "instantiateAlienPicDb") (list (b/r "dbBytes")))
+        (b/s-set (list (cat as "D") "h") "core" (b/r as)))))
+
+  ;; True when any byte of fake core as's memory is non-zero (spans not wiped).
+  (def- mem-dirty ((as str)) -> any
+    (b/jsome (b/u8 (b/rp (list (cat as "M") "buffer"))) "x" (b/jne (b/r "x") 0)))
+
+  ;; Outputs for one fake-core case: try result, error text, frees log, dirty memory, core kept, fn call count.
+  (def- fake-outs ((k str) (as str) (res str)) -> (list any)
+    (list (cons (cat k "Ok") (b/rp (list res "ok"))) (cons (cat k "Err") (b/jor (list (b/ropt (list res "err")) "")))
+          (cons (cat k "Frees") (b/r (cat as "F"))) (cons (cat k "Dirty") (mem-dirty as))
+          (cons (cat k "Kept") (b/jeq (b/rp (list (cat as "D") "h" "core")) (b/r as)))
+          (cons (cat k "Calls") (b/r (cat as "N")))))
+
+  ;; One fake-core case k: build core _f<k> answering payload (ret = its length), then try handle method m on args.
+  (def- fake-case ((k str) (ptrs (list any)) (payload any) (m str) (args (list any))) -> (list any)
+    (let ((as (cat "_f" k)))
+      (append (fake-core as ptrs payload (b/jlen payload) nil nil)
+              (list (b/s-try (cat "_r" k) (list (cat as "D") m) args)))))
+
+  ;; Malformed-result payloads (each must drop the core): event arity, non-finite status, null photo row,
+  ;; non-finite hit score, events on a rejected effect, an out-of-range event op, bad state shapes, a fractional
+  ;; pointer, a rejected effect carrying state:false, and a core asking to resize twice with a strictly growing
+  ;; request (spare pointers let a missing single-retry guard reach a third call).
+  (def- shape-cases () -> (list any)
+    (append
+      (fake-case "f" (list 1024 4096) (b/utf8 "{\"status\":0,\"detail\":\"x\",\"ev\":[[1,2,0]]}") "bridge"
+                 (list "" "{}"))
+      (fake-case "g" (list 1024 4096) (b/utf8 "{\"status\":1e999,\"detail\":\"x\",\"ev\":[]}") "bridge" (list "" "{}"))
+      (fake-case "p" (list 1024 4096) (b/utf8 "[null]") "photos" (list "" 0 5))
+      (fake-case "s" (list 1024 4096)
+                 (b/utf8 (cat "{\"ok\":true,\"count\":1,\"hits\":[{\"id\":1,\"world\":0,\"creator\":0,"
+                              "\"title\":\"x\",\"score_milli\":1e999}]}"))
+                 "search" (list "" "x" 12))
+      (fake-case "t" (list 1024 4096) (b/utf8 "{\"status\":-26,\"detail\":\"\",\"ev\":[[1,2,0,\"\"]]}") "bridge"
+                 (list "" "{}"))
+      (fake-case "u" (list 1024 4096) (b/utf8 "{\"status\":0,\"detail\":\"\",\"ev\":[[9,2,0,\"\"]]}") "bridge"
+                 (list "" "{}"))
+      (fake-case "v" (list 1024 4096) (b/utf8 (state-json "00" 1 1)) "open" (list ""))
+      (fake-case "w" (list 1024 4096) (b/utf8 (state-json "0g" 1 1)) "open" (list ""))
+      (fake-case "y" (list 1024 4096) (b/utf8 (state-json "00" 1 2)) "open" (list ""))
+      (fake-case "q" (list 1024 4096)
+                 (b/utf8 (cat "{\"ok\":false,\"error\":\"e\",\"count\":0,\"hits\":[{\"id\":1,\"world\":0,"
+                              "\"creator\":0,\"title\":\"x\",\"score_milli\":1}]}"))
+                 "search" (list "" "x" 12))
+      (fake-case "j" (list 1024 4096) (b/utf8 "{\"status\":-26,\"detail\":\"x\",\"ev\":[]}") "bridge" (list "" "{}"))
+      (fake-case "k" (list 1024.5 4096) (b/utf8 "{}") "open" (list ""))
+      (fake-case "h" (list 1024 4096) (b/utf8 "{\"status\":-26,\"detail\":\"\",\"ev\":[],\"state\":false}") "bridge"
+                 (list "" "{}"))
+      (fake-core "_fm" (list 1024 4096 8192 12288 16384 20480) (b/utf8 "{}")
+                 (b/jcond (b/jeq (b/r "_fmN") 1) -70001 -80001) nil nil)
+      (list (b/s-try "_rm" (list "_fmD" "bridge") (list "" "{}")))))
+
+  ;; Minimal hydrated-state reply: wal_hex hex over 1 WAL byte at tx, closed by a [5,ev-tx,24,""] marker.
+  (def- state-json ((hex str) (tx i64) (ev-tx i64)) -> str
+    (cat "{\"ok\":true,\"tx\":" (str tx) ",\"wal_bytes\":1,\"photos\":24,\"sync_merges\":0,\"likes\":[],"
+         "\"unlikes\":[],\"saved\":[],\"follows\":[],\"comments\":[],\"wal_hex\":\"" hex "\",\"label\":\"x\","
+         "\"ev\":[[5," (str ev-tx) ",24,\"\"]]}"))
+
+  ;; Bridge hardening over fake cores: success wipe+free, invalid UTF-8, aliased spans, OOB span overlapping the
+  ;; input, trap + reboot, bad length, free trap, malformed shapes, and one output resize.
+  (def- step-db-hardening-fakes () -> (list any)
+    (let* ((okj "{\"status\":0,\"detail\":\"ok\",\"ev\":[[1,2,0,\"x\"]]}")
+           (ok-pl (b/utf8 okj)) (ok-ret (b/jlen (b/utf8 okj))))
+      (append
+        (fake-case "a" (list 1024 4096) ok-pl "bridge" (list "" "{}"))
+        (fake-case "b" (list 1024 4096) (b/u8 (b/jlist (list 195 40))) "open" (list ""))
+        (fake-case "c" (list 1024 1030) ok-pl "bridge" (list "" "{}"))
+        (fake-case "o" (list 131000 130990) ok-pl "open" (list ""))
+        (fake-core "_fd" (list 1024 4096) ok-pl ok-ret (b/jthrow-fn "boom" "RuntimeError") nil)
+        (list (b/s-try "_rd" (list "_fdD" "bridge") (list "" "{}"))
+              (b/s-try "_rd2" (list "_fdD" "open") (list "")))
+        (fake-core "_fe" (list 1024 4096) ok-pl (b/jinf 1) nil nil)
+        (list (b/s-try "_re" (list "_feD" "open") (list "")))
+        (fake-core "_fx" (list 1024 4096) ok-pl ok-ret nil (b/jthrow-fn "free boom" "RuntimeError"))
+        (list (b/s-try "_rx" (list "_fxD" "bridge") (list "" "{}")))
+        (shape-cases)
+        (fake-core "_fr" (list 1024 4096 8192 12288) ok-pl (b/jcond (b/jeq (b/r "_frN") 1) -70001 ok-ret) nil nil)
+        (list (b/s-try "_rr" (list "_frD" "bridge") (list "" "{}"))
+              (b/s-outs (append
+                (list (cons "ok" (b/jt)) (cons "aStatus" (b/jnullish (b/ropt (list "_ra" "v" "status")) -1))
+                      (cons "dRecov" (b/jor (list (b/ropt (list "_rd2" "v" "ok")) (b/jf))))
+                      (cons "rStatus" (b/jnullish (b/ropt (list "_rr" "v" "status")) -1)))
+                (fake-outs "a" "_fa" "_ra") (fake-outs "b" "_fb" "_rb") (fake-outs "c" "_fc" "_rc")
+                (fake-outs "o" "_fo" "_ro") (fake-outs "d" "_fd" "_rd") (fake-outs "e" "_fe" "_re")
+                (fake-outs "x" "_fx" "_rx") (fake-outs "f" "_ff" "_rf") (fake-outs "g" "_fg" "_rg")
+                (fake-outs "p" "_fp" "_rp") (fake-outs "s" "_fs" "_rs") (fake-outs "t" "_ft" "_rt")
+                (fake-outs "u" "_fu" "_ru") (fake-outs "v" "_fv" "_rv") (fake-outs "w" "_fw" "_rw")
+                (fake-outs "y" "_fy" "_ry") (fake-outs "q" "_fq" "_rq") (fake-outs "j" "_fj" "_rj")
+                (fake-outs "k" "_fk" "_rk") (fake-outs "h" "_fh" "_rh") (fake-outs "m" "_fm" "_rm")
+                (fake-outs "r" "_fr" "_rr")))))))
+
+  ;; Flat touch.bridge.db.v1 body for alienpic_main/aql with raw JSON query value q.
+  (def- aql-body ((q str)) -> str (cat "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":" q "}"))
+
+  ;; Malformed bodies the real core must reject with status -26: extra key, non-string, NUL, bad mode, and a
+  ;; search query under a foreign store and mode.
+  (def- reject-cases () -> (list (pair str str))
+    (list (cons "x4" "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"like:1:1\",\"x\":\"y\"}")
+          (cons "xInt" (aql-body "1")) (cons "xNul" (aql-body "\"like:1:1\\u0000\""))
+          (cons "xMode" "{\"store\":\"alienpic_main\",\"mode\":\"sql\",\"query\":\"like:1:1\"}")
+          (cons "xEvil" "{\"store\":\"evil\",\"mode\":\"sql\",\"query\":\"search:Kepler\"}")))
+
+  ;; One bridge call step per reject case, stored as _<name>.
+  (def- reject-steps ((cs (list (pair str str))) (acc (list any))) -> (list any)
+    (if (null cs) (reverse acc)
+      (let ((c (car cs)))
+        (reject-steps (cdr cs) (cons (b/s-call (cat "_" (car c)) (list "_rdb" "bridge") (list "" (cdr c))) acc)))))
+
+  ;; One (name . status) output pair per reject case.
+  (def- reject-outs ((cs (list (pair str str))) (acc (list any))) -> (list any)
+    (if (null cs) (reverse acc)
+      (reject-outs (cdr cs) (cons (cons (car (car cs)) (b/rp (list (cat "_" (car (car cs))) "status"))) acc))))
+
+  ;; JS-side input guards on the real handle: lone surrogates, non-string walHex, NaN ranges, 16 MiB input cap.
+  (def- input-guard-steps () -> (list any)
+    (list
+      (b/s-call "_lone" (list "String" "fromCharCode") (list 55296))
+      (b/s-try "_rl" (list "_rdb" "open") (list (b/r "_lone")))
+      (b/s-try "_rq" (list "_rdb" "search") (list "" (b/r "_lone") 12))
+      (b/s-try "_rn" (list "_rdb" "open") (list (b/jn)))
+      (b/s-try "_rp" (list "_rdb" "photos") (list "" (b/jnan) 5))
+      (b/s-try "_rbig" (list "_rdb" "open") (list (b/rep "0" 16777300)))
+      (b/s-let "_iwf" (b/rp (list "String" "prototype" "isWellFormed")))
+      (b/s-del (list "String" "prototype") "isWellFormed")
+      (b/s-try "_rl2" (list "_rdb" "search") (list "" (b/r "_lone") 12))
+      (b/s-call "_pair" (list "String" "fromCodePoint") (list 128512))
+      (b/s-try "_rpair" (list "_rdb" "search") (list "" (b/r "_pair") 12))
+      (b/s-set (list "String" "prototype") "isWellFormed" (b/r "_iwf"))
+      (b/s-try "_rpz" (list "_rdb" "photos") (list "zz" 0 5))
+      (b/s-let "_pzKept" (b/sbool (b/rp (list "_rdb" "h" "core"))))))
+
+  ;; Raw alienpic_db_call ABI on the live core: write envelope env into a fresh span and decode the reply into as.
+  (def- raw-abi-steps ((as str) (env str)) -> (list any)
+    (let ((core (list "_rdb" "h" "core")))
+      (list
+        (b/s-let "_rb" (b/utf8 env))
+        (b/s-call "_rip" (append core (list "alien_wasm_alloc")) (list 4096))
+        (b/s-call "_rop" (append core (list "alien_wasm_alloc")) (list 65536))
+        (b/s-new "_riv" (list "Uint8Array") (list (b/rp (append core (list "memory" "buffer"))) (b/r "_rip")))
+        (b/s-call0 (list "_riv" "set") (list (b/r "_rb")))
+        (b/s-call "_rcn" (append core (list "alienpic_db_call"))
+                  (list (b/r "_rip") (b/bi (b/jlen (b/r "_rb"))) (b/r "_rop") (b/bi 65536)))
+        (b/s-new "_rov" (list "Uint8Array")
+                 (list (b/rp (append core (list "memory" "buffer"))) (b/r "_rop") (b/num (b/r "_rcn"))))
+        (b/s-new "_rtd" (list "TextDecoder") nil)
+        (b/s-call as (list "_rtd" "decode") (list (b/r "_rov")))
+        (b/s-call0 (append core (list "alien_wasm_free")) (list (b/r "_rop") 65536))
+        (b/s-call0 (append core (list "alien_wasm_free")) (list (b/r "_rip") 4096)))))
+
+  ;; Startup: a trap opening the stored WAL keeps its bytes for the whole session; an ok:false WAL is replaced.
+  (def- startup-steps () -> (list any)
+    (let ((sk "alienpic:adml:v1"))
+      (append
+        (fake-core "_fz" (list 1024 4096) (b/utf8 "{}") 2 (b/jthrow-fn "boot boom" "RuntimeError") nil)
+        (list
+          (b/s-mk "_lsz" "mock_ls" (b/jmap (list (cons "init" (b/jmap (list (cons sk "41444d4c0100")))))))
+          (b/s-call "_sz" (list "dbm" "attachAlienPicDb")
+                    (list (b/jmap (list (cons "host" (b/jmap nil)) (cons "db" (b/r "_fzD"))
+                                        (cons "storage" (b/rp (list "_lsz" "storage")))))))
+          (b/s-call "_az" (list "_sz" "applyFlatJson") (list (aql-body "\"like:1:1\"")))
+          (b/s-call "_wz" (list "_lsz" "storage" "getItem") (list sk))
+          (b/s-mk "_lsy" "mock_ls" (b/jmap (list (cons "init" (b/jmap (list (cons sk "zz")))))))
+          (b/s-call "_sy" (list "dbm" "attachAlienPicDb")
+                    (list (b/jmap (list (cons "host" (b/jmap nil)) (cons "wasmBytes" (b/r "dbBytes"))
+                                        (cons "storage" (b/rp (list "_lsy" "storage")))))))
+          (b/s-call "_wy" (list "_lsy" "storage" "getItem") (list sk))
+          (b/s-call "_wy2" (list "_sy" "walHex") nil)))))
+
+  ;; Real alienpic_db.wasm bridge routing: strict bodies, apply/search/sync_remote events, exact top hits (single
+  ;; and multi-digit ids), exact hydration lists, input guards, and startup WAL preservation.
+  (def- step-db-hardening-real () -> (list any)
+    (let ((wal (b/rp (list "_like" "state" "wal_hex"))))
+      (append
+        (list (b/s-call "_rdb" (list "dbm" "instantiateAlienPicDb") (list (b/r "dbBytes"))))
+        (reject-steps (reject-cases) nil)
+        (list
+          (b/s-call "_like" (list "_rdb" "bridge") (list "" (aql-body "\"like:1:1\"")))
+          (b/s-call "_srch" (list "_rdb" "bridge") (list wal (aql-body "\"search:Kepler\"")))
+          (b/s-call "_dsr" (list "_rdb" "search") (list wal "Kepler" 12))
+          (b/s-call "_s14" (list "_rdb" "bridge") (list wal (aql-body "\"search:14\"")))
+          (b/s-call "_d14" (list "_rdb" "search") (list wal "14" 12))
+          (b/s-call "_sync" (list "_rdb" "bridge") (list wal (aql-body "\"sync_remote:like:3:1:1700000000005:2\""))))
+        (input-guard-steps)
+        (raw-abi-steps "_abiNone" "{\"op\":\"open\"}")
+        (raw-abi-steps "_abiInt" "{\"op\":\"open\",\"wal_hex\":1}")
+        (raw-abi-steps "_abiFresh" "{\"op\":\"open\",\"wal_hex\":\"\"}")
+        (startup-steps)
+        (list
+          (b/s-outs (append
+            (list (cons "ok" (b/jt)) (cons "like" (b/r "_like")) (cons "srch" (b/r "_srch")) (cons "sync" (b/r "_sync"))
+                  (cons "dsr" (b/r "_dsr")) (cons "s14" (b/r "_s14")) (cons "d14" (b/r "_d14"))
+                  (cons "loneErr" (b/jor (list (b/ropt (list "_rl" "err")) "")))
+                  (cons "loneQErr" (b/jor (list (b/ropt (list "_rq" "err")) "")))
+                  (cons "nullErr" (b/jor (list (b/ropt (list "_rn" "err")) "")))
+                  (cons "photosErr" (b/jor (list (b/ropt (list "_rp" "err")) "")))
+                  (cons "bigErr" (b/jor (list (b/ropt (list "_rbig" "err")) "")))
+                  (cons "lone2Err" (b/jor (list (b/ropt (list "_rl2" "err")) "")))
+                  (cons "pairOk" (b/rp (list "_rpair" "ok")))
+                  (cons "pzErr" (b/jor (list (b/ropt (list "_rpz" "err")) ""))) (cons "pzKept" (b/r "_pzKept"))
+                  (cons "abiNone" (b/jparse (b/r "_abiNone"))) (cons "abiInt" (b/jparse (b/r "_abiInt")))
+                  (cons "abiFresh" (b/jparse (b/r "_abiFresh")))
+                  (cons "zApply" (b/r "_az")) (cons "zStored" (b/r "_wz"))
+                  (cons "yStored" (b/r "_wy")) (cons "yWal" (b/r "_wy2")))
+            (reject-outs (reject-cases) nil)))))))
+
+  ;; Build complete 63-block sequential flow plan for alienpic_e2e_test.aln.
   (def build-ap-flows ((assets-rel str) (alien-txt str) (fire-txt str)) -> (list any)
     (append (flows-part-a alien-txt fire-txt) (flows-part-b assets-rel)))
 )
