@@ -90,9 +90,13 @@
   (def- numeric-ty-p ((ty sym)) -> bool
     (or (ir/int-ty-p ty) (ir/float-ty-p ty)))
 
-  ;; Returns t iff ty is allowed for atomic-add and warp shuffle operations.
+  ;; Returns t iff ty is allowed for atomic-add operations.
   (def- atomic-shfl-ty-p ((ty sym)) -> bool
     (or (eq ty 'f32) (eq ty 'i32) (eq ty 'u32)))
+
+  ;; Returns t iff ty is allowed for warp shuffles (64-bit values move as two exact 32-bit halves).
+  (def- shfl-ty-p ((ty sym)) -> bool
+    (or (atomic-shfl-ty-p ty) (eq ty 'f64) (eq ty 'i64) (eq ty 'u64)))
 
   ;; Returns t iff p is a global slice parameter (read-only or mutable).
   (def- slice-param-p ((p ir/GirParam)) -> bool
@@ -396,7 +400,7 @@
                (err (cat "duplicate parameter name: " pname)))
               ((not (or (eq pkind 'scalar) (eq pkind 'slice-ro) (eq pkind 'slice-mut)))
                (err (cat "invalid parameter kind for " pname ": " (str pkind))))
-              ((not (or (ir/scalar-ty-p pty) (and (eq pkind 'slice-mut) (eq pty 'u16))))
+              ((not (or (ir/scalar-ty-p pty) (and (not (eq pkind 'scalar)) (eq pty 'u16))))
                (err (cat "invalid parameter element type for " pname ": " (str pty))))
               (t
                 (let ((pmap1 (put pmap pname p))
@@ -606,8 +610,8 @@
     (if (not (fx= (length e) 4))
       (err (cat (str tag) " expects 4 elements"))
       (let ((ty (nth 1 e)) (val-e (nth 2 e)) (arg-e (nth 3 e)))
-        (if (not (atomic-shfl-ty-p ty))
-          (err (cat (str tag) " requires f32, i32, or u32 type, got " (str ty)))
+        (if (not (shfl-ty-p ty))
+          (err (cat (str tag) " requires f32, f64, i32, u32, i64, or u64 type, got " (str ty)))
           (let-ok _w (check-warp-collective ctx st (str tag))
             (let-expr tv _uv st1 ctx st val-e
               (if (not (eq tv ty))
@@ -727,9 +731,10 @@
            (let ((p (get pmap sname)))
              (cond
                ((not (slice-param-p p)) (err (cat "e-load-global target is not a slice: " sname)))
-               ((or (eq ty 'u16) (not (eq ty (ir/girparam-elem-ty p))))
+               ((not (eq ty (if (eq (ir/girparam-elem-ty p) 'u16) 'u32 (ir/girparam-elem-ty p))))
                 (err (cat "e-load-global type mismatch on " sname ": expected "
-                          (str (ir/girparam-elem-ty p)) ", got " (str ty))))
+                          (if (eq (ir/girparam-elem-ty p) 'u16) "u32 (u16 carrier)" (str (ir/girparam-elem-ty p)))
+                          ", got " (str ty))))
                (t
                 (let-expr ti ui st1 ctx st idx-e
                   (if (not (eq ti 'i64))
@@ -1090,7 +1095,9 @@
                ((not (eq (ir/girparam-kind p) 'slice-mut))
                 (err (cat "cannot store to immutable/non-mut slice: " sname)))
                ((not (eq ty (if (eq (ir/girparam-elem-ty p) 'u16) 'u32 (ir/girparam-elem-ty p))))
-                (err (cat "s-store-global value type incompatible with " sname ": " (str ty))))
+                (err (cat "s-store-global value type incompatible with " sname ": expected "
+                          (if (eq (ir/girparam-elem-ty p) 'u16) "u32 (u16 carrier)" (str (ir/girparam-elem-ty p)))
+                          ", got " (str ty))))
                ((cp-async-src-races-p ctx st sname)
                 (check-cp-async-src-write ctx st sname "put!"))
                (t

@@ -408,9 +408,11 @@
           ((not (idx-ty-p (ety ix))) (cat "T1: " what " index must have an integer type"))
           ((and has-vl (not (eq (ety vl) ty))) (cat "T1: " what " value type does not match the element type " (str ty)))
           (t nil)))
-  ;; Typed slice access check for parameter sname (nil element type when sname is not a slice).
-  (def- slice-acc-err ((cx V2Ctx) (what str) (sname any) (ty any) (ix any) (vl any) (has-vl bool)) -> any
-    (let ((p (slice-of cx sname))) (typed-acc-err what (if (null p) nil (cdr p)) ty ix vl has-vl)))
+  ;; Typed slice access check for parameter sname (nil element type when sname is not a slice); when
+  ;; allow-u16-carrier is t (plain e-load-global / s-store-global only), u16 slices admit u32 register-carrier accesses.
+  (def- slice-acc-err ((cx V2Ctx) (what str) (sname any) (ty any) (ix any) (vl any) (has-vl bool) (allow-u16-carrier bool)) -> any
+    (let* ((p (slice-of cx sname)) (et (if (null p) nil (cdr p))))
+      (typed-acc-err what (if (and allow-u16-carrier (eq et 'u16) (eq ty 'u32)) 'u32 et) ty ix vl has-vl)))
   ;; Warp-collective convergence: CTA-uniform control (no divergence or divergent return) and a non-empty
   ;; warp-aligned block. Returns nil when legal or an error string.
   (def- warp-conv-err ((cx V2Ctx) (st V2State) (what str)) -> any
@@ -519,7 +521,8 @@
                   (eq (ety (nth 2 e)) 'bool) (eq (ety (nth 3 e)) ty) (eq (ety (nth 4 e)) ty))
            nil "T1: e-select requires bool condition and matching arm types")))
       ((eq tag 'e-load-global)
-       (if (null (slice-of cx (nth 2 e))) "e-load-global from undeclared slice" (slice-acc-err cx "e-load-global" (nth 2 e) (nth 1 e) (nth 3 e) nil nil)))
+       (if (null (slice-of cx (nth 2 e))) "e-load-global from undeclared slice"
+         (slice-acc-err cx "e-load-global" (nth 2 e) (nth 1 e) (nth 3 e) nil nil t)))
       ((eq tag 'e-load-shared)
        (cond ((fx<= (smem-eb st (nth 2 e)) 0) "e-load-shared from undeclared shared array")
              ((and (v2state-check-t2 st) (not (v2-drained-p st))) "T2_sm80: shared load before cp.async sequence drain")
@@ -529,9 +532,9 @@
        (cond ((not (mut-slice-p cx (nth 2 e))) "e-atomic-add on read-only or undeclared slice")
              ((not (mem-sym-p (nth 1 e) '(u32 s32 i32 u64 i64 f32 f64))) "T1: illegal e-atomic-add type")
              (t (or (cp-src-hazard-err st (nth 2 e))
-                    (slice-acc-err cx "e-atomic-add" (nth 2 e) (nth 1 e) (nth 3 e) (nth 4 e) t)))))
+                    (slice-acc-err cx "e-atomic-add" (nth 2 e) (nth 1 e) (nth 3 e) (nth 4 e) t nil)))))
       ((mem-sym-p tag '(e-shfl-down e-shfl-xor))
-       (if (not (and (symbolp (nth 1 e)) (fx= (ir/ty-bytes (nth 1 e)) 4)
+       (if (not (and (symbolp (nth 1 e)) (or (fx= (ir/ty-bytes (nth 1 e)) 4) (mem-sym-p (nth 1 e) '(f64 i64 u64)))
                      (node-p (nth 2 e)) (eq (ety (nth 2 e)) (nth 1 e))
                      (node-p (nth 3 e)) (mem-sym-p (ety (nth 3 e)) '(i32 s32 u32))))
          (cat "T1: illegal " (str tag) " operand or result type")
@@ -565,7 +568,7 @@
        (cond ((not (cond ((eq tag 'e-shfl-sync)
                           (and (symbolp (nth 1 e)) (fx= (ir/ty-bytes (nth 1 e)) 4) (eq (ety (nth 4 e)) (nth 1 e))
                                (mem-sym-p (nth 2 e) '(bfly down up idx))
-                               (mem-sym-p (ety (nth 5 e)) '(i32 u32)) (mem-sym-p (ety (nth 6 e)) '(i32 u32))))
+                               (mem-sym-p (ety (nth 5 e)) '(i32 s32 u32)) (mem-sym-p (ety (nth 6 e)) '(i32 s32 u32))))
                          ((eq tag 'e-vote-sync)
                           (and (mem-sym-p (nth 2 e) '(ballot any all)) (eq (ety (nth 4 e)) 'bool)
                                (if (eq (nth 2 e) 'ballot) (mem-sym-p (nth 1 e) '(u32 b32)) (eq (nth 1 e) 'bool))))
@@ -587,14 +590,14 @@
       ((eq tag 'e-ld-mem)
        (cond ((not (mem-qual-ok-p 'ld (nth 3 e) (nth 2 e))) "T1: illegal memory scope or order")
              ((null (slice-of cx (nth 4 e))) "e-ld-mem from undeclared slice")
-             (t (slice-acc-err cx "e-ld-mem" (nth 4 e) (nth 1 e) (nth 5 e) nil nil))))
+             (t (slice-acc-err cx "e-ld-mem" (nth 4 e) (nth 1 e) (nth 5 e) nil nil nil))))
       ((eq tag 'e-atom-mem)
        (cond ((not (mem-qual-ok-p 'atom (nth 3 e) (nth 2 e))) "T1: illegal memory scope or order")
              ((not (atom-op-ty-ok-p (nth 4 e) (nth 1 e)))
               (cat "T1: illegal e-atom-mem op/type " (str (nth 4 e)) " ." (str (nth 1 e))))
              ((not (mut-slice-p cx (nth 5 e))) "e-atom-mem on read-only or undeclared slice")
              (t (or (cp-src-hazard-err st (nth 5 e))
-                    (slice-acc-err cx "e-atom-mem" (nth 5 e) (nth 1 e) (nth 6 e) (nth 7 e) t)))))
+                    (slice-acc-err cx "e-atom-mem" (nth 5 e) (nth 1 e) (nth 6 e) (nth 7 e) t nil)))))
       (t (cat "unknown GIR expression tag: " (str tag)))))
   ;; Validates a list of expressions, threading V2State.
   (def- v2-check-exprs ((es (list any)) (cx V2Ctx) (st V2State)) -> (pair sym any)
@@ -945,7 +948,7 @@
                      ((and stm (not (mem-qual-ok-p 'st (nth 2 s) (nth 1 s)))) "T1: illegal s-st-mem scope or order")
                      (stm (if (mut-slice-p cx (nth 4 s))
                             (or (cp-src-hazard-err st (nth 4 s))
-                                (slice-acc-err cx w (nth 4 s) (nth 3 s) (nth 5 s) (nth 6 s) t))
+                                (slice-acc-err cx w (nth 4 s) (nth 3 s) (nth 5 s) (nth 6 s) t nil))
                             "s-st-mem to read-only or undeclared slice"))
                      ((eq tag 's-store-shared)
                       (cond ((fx<= (smem-eb st (nth 1 s)) 0) "s-store-shared to undeclared shared array")
@@ -956,7 +959,7 @@
                      ((and (eq tag 's-atomic-add-void) (not (mem-sym-p (nth 2 s) '(u32 s32 i32 u64 i64 f32 f64))))
                       "T1: illegal s-atomic-add-void type")
                      (t (or (cp-src-hazard-err st (nth 1 s))
-                            (slice-acc-err cx w (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) t))))))
+                            (slice-acc-err cx w (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s) t (eq tag 's-store-global)))))))
       (if (not (null er)) (cons 'err er)
         (let ((re (v2-check-exprs (if stm (list (nth 5 s) (nth 6 s)) (list (nth 3 s) (nth 4 s))) cx st)))
           (if (and (eq (car re) 'ok) (eq tag 's-store-shared))
