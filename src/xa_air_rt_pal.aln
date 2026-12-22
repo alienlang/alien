@@ -967,7 +967,10 @@
         \"rt_pal_fcntl_nonblock\" rfd 1)) ($x15 (== err 0) err (call \"rt_pal_fcntl_nonblock\" wfd 1))) ($x11
         (!= err 0) (call-void \"rt_pal_close\" rfd) (call-void \"rt_pal_close\" wfd) (ret err)) (ret 0))))
         (portable (ret (sys pipe2 fds flags)))))")
-    (routine "rt_pal_sys_mkdirat" (($x7 dirfd path mode)) i64 (tailcall "rt_pal_mkdir" path mode))
+    (parse-s "rt_pal_sys_mkdirat" (($x7 dirfd path mode)) (i64) (attrs noguard)
+      "(routine \"rt_pal_sys_mkdirat\" (($x7 dirfd path mode)) i64 (impl (apple ($x8 (dfd (if (== dirfd
+        -100) -2 dirfd) rc (sext i64 (trunc i32 (call-ext-raw \"mkdirat\" 0 dfd path mode)))) (if (< rc 0)
+        (tailcall \"rt_pal_neg_errno\")) (ret 0))) (portable (ret (sys mkdirat dirfd path mode)))))")
     (parse-s "rt_pal_sys_unlinkat" (($x7 dirfd path flags)) (i64) (attrs noguard)
       "(routine \"rt_pal_sys_unlinkat\" (($x7 dirfd path flags)) i64 (impl (apple ($x8 (dfd (if (== dirfd
         -100) -2 dirfd) dfl ($x12 (and flags 512) 128 0) rc (sext i64 (trunc i32 (call-ext-raw \"unlinkat\"

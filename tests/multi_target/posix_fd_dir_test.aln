@@ -1,8 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/posix_fd_dir_test.aln -- Multi-target test suite for POSIX/Linux fd/dir primitives:
-;;; sys-rename-noreplace, sys-rename-exchange, fd-fstat, fd-fstatat, fd-openat, and fd-unlinkat across x86-64 Linux,
-;;; --jit-aln, AArch64 Linux (qemu-aarch64), alien-eval, Wasm32 WASI (fail-closed target cap reject), Darwin AArch64
-;;; Mach-O + Win64 COFF disassembly pins, --caps gates, and seccomp-backed 128-bit mtime_ns carry checks.
+;;; Wave #12 (sys-rename-noreplace, sys-rename-exchange, fd-fstat, fd-openat, fd-unlinkat),
+;;; Wave #21 (fd-fstatat), and Wave #2 (fd-fsync, fd-readdir, sys-readdir-result, fd-mkdirat, fd-renameat2)
+;;; across x86-64 Linux, --jit-aln, AArch64 Linux (qemu-aarch64), alien-eval, Wasm32 WASI
+;;; (fail-closed target cap reject), Darwin AArch64 Mach-O + Win64 COFF disassembly pins,
+;;; --caps gates, and seccomp-backed 128-bit mtime_ns carry checks.
 
 (import str :as s)
 (import sh :as sh)
@@ -250,27 +252,257 @@
     "         (>= rfd 0) (equal rtxt \"hello-posix-fd-dir\") ok-probe ok-mt ok-fsat (= sym-rc -40)\n"
     "         (= bad-o1 -9) (= bad-o2 -22) (= bad-o3 -22) (= bad-o4 -22) nul-o\n"
     "         (= u-ok 0) (= u-no -2) (= u-sym 0) (= u-isdir -21) (= u-rmdir 0)\n"
-    "         (= u-bad1 -22) (= u-bad2 -9) nul-u (test-abs-dirfd root))))\n"
+    "         (= u-bad1 -22) (= u-bad2 -9) nul-u (test-abs-dirfd root))))\n"))
+
+;; Part 2b of standalone native test source: Wave #2 fd-fsync, fd-readdir, sys-readdir-result, fd-mkdirat, fd-renameat2.
+(def- posix-native-src-wave2 () -> str
+  (cat
+    "(def- list-has-str (xs target)\n"
+    "  (cond ((null xs) nil) ((equal (car xs) target) t) (t (list-has-str (cdr xs) target))))\n"
+    "(def- mk-long-files (dfd i n) (!fs)\n"
+    "  (if (>= i n) t\n"
+    "    (let* ((nm (cat \"wave2_long_dirent_filename_entry_padding_\" (str i) \".dat\"))\n"
+    "           (f (fd-openat dfd nm (+ 2 4 8 64) 384))\n"
+    "           (cl (if (>= f 0) (fd-close f) -1)))\n"
+    "      (and (>= f 0) (= cl 0) (mk-long-files dfd (+ i 1) n)))))\n"
+    "(def- rm-long-files (dfd i n) (!fs)\n"
+    "  (if (>= i n) t\n"
+    "    (let* ((nm (cat \"wave2_long_dirent_filename_entry_padding_\" (str i) \".dat\"))\n"
+    "           (rc (fd-unlinkat dfd nm 0)))\n"
+    "      (and (= rc 0) (rm-long-files dfd (+ i 1) n)))))\n"
+    "(def- test-wave2-fsync-mkdir (root) (!fs !fs-ro !try)\n"
+    "  (let* ((dfd (fd-openat -100 root (+ 512 64) 0))\n"
+    "         (mk1 (fd-mkdirat dfd \"w2_sub\" 493))\n"
+    "         (mk-ex (fd-mkdirat dfd \"w2_sub\" 493))\n"
+    "         (abs-d (cat root \"/w2_cwd_sub\"))\n"
+    "         (mk-cwd (fd-mkdirat -100 abs-d 493))\n"
+    "         (mk-nul (fd-mkdirat dfd (nul-str \"a\" \"b\") 493))\n"
+    "         (mk-emp (fd-mkdirat dfd \"\" 493))\n"
+    "         (mk-bad1 (fd-mkdirat -1 \"x\" 493))\n"
+    "         (mk-bad2 (fd-mkdirat 2147483648 \"x\" 493))\n"
+    "         (mk-bad3 (fd-mkdirat 999999 \"x\" 493))\n"
+    "         (mk-bm1 (fd-mkdirat dfd \"bm1\" -1))\n"
+    "         (mk-bm2 (fd-mkdirat dfd \"bm2\" 4096))\n"
+    "         (mk-ty1 (eq (at (xa-try (lambda () (fd-mkdirat \"x\" \"a\" 493))) 0) 'err))\n"
+    "         (mk-ty2 (eq (at (xa-try (lambda () (fd-mkdirat dfd 123 493))) 0) 'err))\n"
+    "         (sfd (fd-openat dfd \"w2_sub\" (+ 512 64) 0))\n"
+    "         (fs-dir (fd-fsync sfd))\n"
+    "         (ffd (fd-openat sfd \"f.txt\" (+ 2 4 8 64) 384))\n"
+    "         (_pw (fd-pwrite ffd \"sync-data\" 0))\n"
+    "         (fs-file (fd-fsync ffd))\n"
+    "         (_cf (fd-close ffd))\n"
+    "         (fs-cl (fd-fsync ffd))\n"
+    "         (fs-neg (fd-fsync -1))\n"
+    "         (fs-big (fd-fsync 2147483648))\n"
+    "         (fs-bad (fd-fsync 999999))\n"
+    "         (fs-ty (eq (at (xa-try (lambda () (fd-fsync \"bad\"))) 0) 'err))\n"
+    "         (_u1 (fd-unlinkat sfd \"f.txt\" 0))\n"
+    "         (_cs (fd-close sfd))\n"
+    "         (_u2 (fd-unlinkat dfd \"w2_sub\" 512))\n"
+    "         (_u3 (fd-unlinkat -100 abs-d 512))\n"
+    "         (_cd (fd-close dfd)))\n"
+    "    (and (>= dfd 0) (= mk1 0) (= mk-ex -17) (= mk-cwd 0) (= mk-nul -22) (= mk-emp -2)\n"
+    "         (= mk-bad1 -9) (= mk-bad2 -9) (= mk-bad3 -9) (= mk-bm1 -22) (= mk-bm2 -22)\n"
+    "         mk-ty1 mk-ty2 (>= sfd 0) (= fs-dir 0) (= fs-file 0)\n"
+    "         (= fs-cl -9) (= fs-neg -9) (= fs-big -9) (= fs-bad -9) fs-ty)))\n"
+    "(def- test-wave2-readdir (root) (!fs !fs-ro !try)\n"
+    "  (let* ((dfd (fd-openat -100 root (+ 512 64) 0))\n"
+    "         (_m1 (fd-mkdirat dfd \"w2_empty\" 493))\n"
+    "         (efd (fd-openat dfd \"w2_empty\" (+ 512 64) 0))\n"
+    "         (re1 (fd-readdir efd))\n"
+    "         (re2 (sys-readdir-result (cat root \"/w2_empty\")))\n"
+    "         (_ce (fd-close efd))\n"
+    "         (_m2 (fd-mkdirat dfd \"w2_big\" 493))\n"
+    "         (bfd (fd-openat dfd \"w2_big\" (+ 512 64) 0))\n"
+    "         (ok-mk (mk-long-files bfd 0 240))\n"
+    "         (rb1 (fd-readdir bfd))\n"
+    "         (rb2 (fd-readdir bfd))\n"
+    "         (rb3 (with-arena (fd-readdir bfd)))\n"
+    "         (rs1 (sys-readdir-result (cat root \"/w2_big\")))\n"
+    "         (ok-big (and ok-mk (pairp rb1) (= (len rb1) 240) (pairp rb2) (= (len rb2) 240)\n"
+    "                      (pairp rb3) (= (len rb3) 240) (pairp rs1) (= (len rs1) 240)\n"
+    "                      (list-has-str rb1 \"wave2_long_dirent_filename_entry_padding_0.dat\")\n"
+    "                      (list-has-str rb1 \"wave2_long_dirent_filename_entry_padding_120.dat\")\n"
+    "                      (list-has-str rb1 \"wave2_long_dirent_filename_entry_padding_239.dat\")\n"
+    "                      (not (list-has-str rb1 \".\")) (not (list-has-str rb1 \"..\"))))\n"
+    "         (regfd (fd-openat dfd \"probe.dat\" 64 0))\n"
+    "         (r-notdir (fd-readdir regfd))\n"
+    "         (_cr (fd-close regfd))\n"
+    "         (r-closed (fd-readdir regfd))\n"
+    "         (r-neg (fd-readdir -1))\n"
+    "         (r-big (fd-readdir 2147483648))\n"
+    "         (r-bad (fd-readdir 999999))\n"
+    "         (rs-miss (sys-readdir-result (cat root \"/w2_no_such_dir\")))\n"
+    "         (rs-file (sys-readdir-result (cat root \"/probe.dat\")))\n"
+    "         (rs-nul (sys-readdir-result (nul-str root \"/x\")))\n"
+    "         (r-ty1 (eq (at (xa-try (lambda () (fd-readdir \"bad\"))) 0) 'err))\n"
+    "         (r-ty2 (eq (at (xa-try (lambda () (sys-readdir-result 123))) 0) 'err))\n"
+    "         (_rm (rm-long-files bfd 0 240))\n"
+    "         (_cb (fd-close bfd))\n"
+    "         (_u1 (fd-unlinkat dfd \"w2_big\" 512))\n"
+    "         (_u2 (fd-unlinkat dfd \"w2_empty\" 512))\n"
+    "         (_cd (fd-close dfd)))\n"
+    "    (and (null re1) (null re2) ok-big (= r-notdir -20) (= r-closed -9)\n"
+    "         (= r-neg -9) (= r-big -9) (= r-bad -9) (= rs-miss -2) (= rs-file -20)\n"
+    "         (= rs-nul -22) r-ty1 r-ty2)))\n"
+    "(def- test-wave2-renameat2 (root) (!fs !fs-ro !try)\n"
+    "  (let* ((dfd (fd-openat -100 root (+ 512 64) 0))\n"
+    "         (_m1 (fd-mkdirat dfd \"w2_d1\" 493))\n"
+    "         (_m2 (fd-mkdirat dfd \"w2_d2\" 493))\n"
+    "         (d1 (fd-openat dfd \"w2_d1\" (+ 512 64) 0))\n"
+    "         (d2 (fd-openat dfd \"w2_d2\" (+ 512 64) 0))\n"
+    "         (p1a (cat root \"/w2_d1/a\")) (p1b (cat root \"/w2_d1/b\"))\n"
+    "         (p2a (cat root \"/w2_d2/a\")) (p2b (cat root \"/w2_d2/b\"))\n"
+    "         (_wa (write-file p1a \"val-A\")) (_wb (write-file p2b \"val-B\"))\n"
+    "         (r0 (fd-renameat2 d1 \"a\" d2 \"a\" 0))\n"
+    "         (ok0 (and (= r0 0) (null (sys-lstat p1a)) (equal (read-file p2a) \"val-A\")))\n"
+    "         (r-nr-ex (fd-renameat2 d2 \"a\" d2 \"b\" 1))\n"
+    "         (ok-nr-ex (and (= r-nr-ex -17) (equal (read-file p2a) \"val-A\") (equal (read-file p2b) \"val-B\")))\n"
+    "         (r-nr-ok (fd-renameat2 d2 \"a\" d1 \"b\" 1))\n"
+    "         (ok-nr-ok (and (= r-nr-ok 0) (null (sys-lstat p2a)) (equal (read-file p1b) \"val-A\")))\n"
+    "         (r-ex (fd-renameat2 d1 \"b\" d2 \"b\" 2))\n"
+    "         (ok-ex (and (= r-ex 0) (equal (read-file p1b) \"val-B\") (equal (read-file p2b) \"val-A\")))\n"
+    "         (r-cwd (fd-renameat2 -100 p1b -100 p1a 1))\n"
+    "         (ok-cwd (and (= r-cwd 0) (equal (read-file p1a) \"val-B\")))\n"
+    "         (r-nul1 (fd-renameat2 d1 (nul-str \"a\" \"x\") d2 \"b\" 0))\n"
+    "         (r-nul2 (fd-renameat2 d1 \"a\" d2 (nul-str \"b\" \"x\") 0))\n"
+    "         (r-bad1 (fd-renameat2 -1 \"a\" d2 \"b\" 0))\n"
+    "         (r-bad2 (fd-renameat2 d1 \"a\" -1 \"b\" 0))\n"
+    "         (r-bad3 (fd-renameat2 999999 \"a\" d2 \"b\" 0))\n"
+    "         (r-bad4 (fd-renameat2 d1 \"a\" 2147483648 \"b\" 0))\n"
+    "         (r-fl1 (fd-renameat2 d1 \"a\" d2 \"b\" 3))\n"
+    "         (r-fl2 (fd-renameat2 d1 \"a\" d2 \"b\" 8))\n"
+    "         (r-fl3 (fd-renameat2 d1 \"a\" d2 \"b\" -1))\n"
+    "         (r-fl4 (fd-renameat2 d1 \"a\" d2 \"b\" 6))\n"
+    "         (r-fl5 (fd-renameat2 d1 \"a\" d2 \"b\" 7))\n"
+    "         (r-ty1 (eq (at (xa-try (lambda () (fd-renameat2 \"x\" \"a\" d2 \"b\" 0))) 0) 'err))\n"
+    "         (r-ty2 (eq (at (xa-try (lambda () (fd-renameat2 d1 1 d2 \"b\" 0))) 0) 'err))\n"
+    "         (_u1 (fd-unlinkat d1 \"a\" 0)) (_u2 (fd-unlinkat d2 \"b\" 0))\n"
+    "         (_c1 (fd-close d1)) (_c2 (fd-close d2))\n"
+    "         (_u3 (fd-unlinkat dfd \"w2_d1\" 512)) (_u4 (fd-unlinkat dfd \"w2_d2\" 512))\n"
+    "         (_cd (fd-close dfd)))\n"
+    "    (and ok0 ok-nr-ex ok-nr-ok ok-ex ok-cwd\n"
+    "         (= r-nul1 -22) (= r-nul2 -22) (= r-bad1 -9) (= r-bad2 -9)\n"
+    "         (= r-bad3 -9) (= r-bad4 -9) (= r-fl1 -22) (= r-fl2 -22) (= r-fl3 -22)\n"
+    "         (= r-fl4 -22) (= r-fl5 -22) r-ty1 r-ty2)))\n"))
+
+;; Part 2c of standalone native test source: Opus M1 normal/error FD-close pin and Neon H1 stack-guard unwind pin.
+(def- posix-native-src-wave2-fdleak () -> str
+  (cat
+    "(def- count-open-fds () (!fs-ro)\n"
+    "  (let ((xs (sys-readdir-result \"/proc/self/fd\"))) (if (pairp xs) (len xs) -1)))\n"
+    "(def- mix-readdir-loop (n bfd efd regfd bpath mpath npath) (!fs-ro)\n"
+    "  (if (<= n 0) t\n"
+    "    (let ((r1 (fd-readdir bfd)) (r2 (fd-readdir efd)) (r3 (sys-readdir-result bpath))\n"
+    "          (r4 (fd-readdir regfd)) (r5 (sys-readdir-result mpath)) (r6 (sys-readdir-result npath)))\n"
+    "      (and (pairp r1) (null r2) (pairp r3) (= r4 -20) (= r5 -2) (= r6 -22)\n"
+    "           (mix-readdir-loop (- n 1) bfd efd regfd bpath mpath npath)))))\n"
+    "(def- probe-next-fd (dfd) (!fs)\n"
+    "  (let* ((f (fd-openat dfd \"probe.dat\" 64 0)) (_c (if (>= f 0) (fd-close f) -1))) f))\n"
+    "(def- chk-no-stale-close (dfd exp-fd) (!fs !fs-ro !try)\n"
+    "  (let* ((f (fd-openat dfd \"probe.dat\" 64 0))\n"
+    "         (tr (xa-try (lambda () (error \"stale-close-probe\"))))\n"
+    "         (st (if (>= f 0) (fd-fstat f) -1))\n"
+    "         (cl (if (>= f 0) (fd-close f) -1)))\n"
+    "    (and (= f exp-fd) (eq (at tr 0) 'err) (vecp st) (= cl 0))))\n"
+    "(def- test-wave2-fd-close (root) (!fs !fs-ro !try)\n"
+    "  (let* ((dfd (fd-openat -100 root (+ 512 64) 0))\n"
+    "         (_m1 (fd-mkdirat dfd \"w2_lc_e\" 493))\n"
+    "         (_m2 (fd-mkdirat dfd \"w2_lc_b\" 493))\n"
+    "         (_wf (write-file (cat root \"/w2_lc_b/item.txt\") \"ok\"))\n"
+    "         (efd (fd-openat dfd \"w2_lc_e\" (+ 512 64) 0))\n"
+    "         (bfd (fd-openat dfd \"w2_lc_b\" (+ 512 64) 0))\n"
+    "         (regfd (fd-openat dfd \"probe.dat\" 64 0))\n"
+    "         (bpath (cat root \"/w2_lc_b\"))\n"
+    "         (mpath (cat root \"/w2_lc_missing\"))\n"
+    "         (npath (nul-str root \"/lc\"))\n"
+    "         (exp-fd (probe-next-fd dfd))\n"
+    "         (ok-s1 (and (pairp (fd-readdir bfd)) (chk-no-stale-close dfd exp-fd)))\n"
+    "         (ok-s2 (and (= (fd-readdir regfd) -20) (chk-no-stale-close dfd exp-fd)))\n"
+    "         (ok-s3 (and (pairp (sys-readdir-result bpath)) (chk-no-stale-close dfd exp-fd)))\n"
+    "         (ok-s4 (and (= (sys-readdir-result mpath) -2) (chk-no-stale-close dfd exp-fd)))\n"
+    "         (c0 (count-open-fds))\n"
+    "         (ok-loop (mix-readdir-loop 16 bfd efd regfd bpath mpath npath))\n"
+    "         (c1 (count-open-fds))\n"
+    "         (_c1 (fd-close regfd)) (_c2 (fd-close bfd)) (_c3 (fd-close efd))\n"
+    "         (_u1 (fd-unlinkat -100 (cat root \"/w2_lc_b/item.txt\") 0))\n"
+    "         (_u2 (fd-unlinkat dfd \"w2_lc_b\" 512)) (_u3 (fd-unlinkat dfd \"w2_lc_e\" 512))\n"
+    "         (_cd (fd-close dfd)))\n"
+    "    (and (>= exp-fd 0) ok-s1 ok-s2 ok-s3 ok-s4 (> c0 0) ok-loop (= c0 c1))))\n"
+    "(def- probe-rd-depth (d is-fd arg) (!fs-ro)\n"
+    "  (if (<= d 0)\n"
+    "    (let ((res (if is-fd (fd-readdir arg) (sys-readdir-result arg))))\n"
+    "      (if (or (null res) (pairp res)) 1 -1))\n"
+    "    (let ((v (probe-rd-depth (fx- d 1) is-fd arg)))\n"
+    "      (if (< v 0) -1 (fxand (fxxor (fx+ v 1) (fxand d 15)) 1048575)))))\n"
+    "(def- rd-depth-status (d is-fd arg) (!fs-ro !try)\n"
+    "  (let ((tr (xa-try (lambda () (probe-rd-depth d is-fd arg)))))\n"
+    "    (cond\n"
+    "      ((and (vecp tr) (>= (vec-len tr) 2) (eq (at tr 0) 'ok) (numberp (at tr 1)) (>= (at tr 1) 0)) 0)\n"
+    "      ((and (vecp tr) (>= (vec-len tr) 2) (eq (at tr 0) 'err)\n"
+    "            (stringp (at tr 1)) (>= (string-find (at tr 1) \"Stack overflow\" 0) 0)) 1)\n"
+    "      (t -1))))\n"
+    "(def- find-err-hi (hi is-fd arg) (!fs-ro !try)\n"
+    "  (if (> hi 1048576) -1\n"
+    "    (let ((st (rd-depth-status hi is-fd arg)))\n"
+    "      (cond ((= st 1) hi) ((= st 0) (find-err-hi (* hi 2) is-fd arg)) (t -1)))))\n"
+    "(def- bsearch-err-depth (lo hi is-fd arg) (!fs-ro !try)\n"
+    "  (if (>= (+ lo 1) hi) hi\n"
+    "    (let* ((mid (+ lo (/ (- hi lo) 2)))\n"
+    "           (st (rd-depth-status mid is-fd arg)))\n"
+    "      (cond ((= st 1) (bsearch-err-depth lo mid is-fd arg))\n"
+    "            ((= st 0) (bsearch-err-depth mid hi is-fd arg))\n"
+    "            (t -1)))))\n"
+    "(def- trap-rd-burst (i n base-d is-fd arg) (!fs-ro !try)\n"
+    "  (if (>= i n) t\n"
+    "    (and (= (rd-depth-status (+ base-d (fxand i 7)) is-fd arg) 1)\n"
+    "         (trap-rd-burst (+ i 1) n base-d is-fd arg))))\n"
+    "(def- test-wave2-stack-unwind (root) (!fs !fs-ro !try)\n"
+    "  (let* ((dfd (fd-openat -100 root (+ 512 64) 0))\n"
+    "         (hi1 (find-err-hi 64 t dfd))\n"
+    "         (d1 (if (> hi1 0) (bsearch-err-depth (/ hi1 2) hi1 t dfd) -1))\n"
+    "         (hi2 (find-err-hi 64 nil root))\n"
+    "         (d2 (if (> hi2 0) (bsearch-err-depth (/ hi2 2) hi2 nil root) -1))\n"
+    "         (ok-edge (and (> d1 1) (> d2 1)\n"
+    "                       (= (rd-depth-status (- d1 1) t dfd) 0) (= (rd-depth-status d1 t dfd) 1)\n"
+    "                       (= (rd-depth-status (- d2 1) nil root) 0) (= (rd-depth-status d2 nil root) 1)))\n"
+    "         (c0 (count-open-fds))\n"
+    "         (ok-b1 (if ok-edge (trap-rd-burst 0 32 d1 t dfd) nil))\n"
+    "         (ok-b2 (if ok-edge (trap-rd-burst 0 32 d2 nil root) nil))\n"
+    "         (c1 (count-open-fds))\n"
+    "         (_cd (fd-close dfd)))\n"
+    "    (and (> c0 0) ok-edge ok-b1 ok-b2 (= c0 c1))))\n"))
+
+;; Main driver appended to standalone native test source.
+(def- posix-native-src-main () -> str
+  (cat
     "(def main () (!io !fs !fs-ro !try)\n"
     "  (let* ((av (cli-args)) (root (nth 0 av))\n"
     "         (edev (string-to-number (nth 1 av))) (eino (string-to-number (nth 2 av)))\n"
     "         (euid (string-to-number (nth 3 av))) (esec (string-to-number (nth 4 av))))\n"
-    "    (if (and (test-mtime-carry-128) (test-renames root) (test-fd-dir root edev eino euid esec))\n"
+    "    (if (and (test-mtime-carry-128) (test-renames root) (test-fd-dir root edev eino euid esec)\n"
+    "             (test-wave2-fsync-mkdir root) (test-wave2-readdir root) (test-wave2-renameat2 root)\n"
+    "             (test-wave2-fd-close root) (test-wave2-stack-unwind root))\n"
     "      (progn (print \"POSIX_FD_DIR_OK\") 0)\n"
     "      (progn (print \"POSIX_FD_DIR_FAIL\") (error \"posix fd/dir check failed\")))))\n"
     "(main)\n"))
 
-;; Module-macro shielding regression source exercising all 6 new POSIX builtins under caller shadowing.
+;; Module-macro shielding regression source exercising all 11 POSIX builtins under caller shadowing.
 (def- posix-mod-macro-src ((use-pwrite bool) (eval-root str)) -> str
   (cat
     "(module pfd_mac\n"
-    "  (export m-ren-nr m-ren-ex m-openat m-fstat m-fstatat m-unlinkat)\n"
+    "  (export m-ren-nr m-ren-ex m-openat m-fstat m-fstatat m-unlinkat m-fsync m-readdir m-sreaddir m-mkdirat m-ren2)\n"
     "  (defmacro m-ren-nr (a b) `(sys-rename-noreplace ,a ,b))\n"
     "  (defmacro m-ren-ex (a b) `(sys-rename-exchange ,a ,b))\n"
     "  (defmacro m-openat (d p f m) `(fd-openat ,d ,p ,f ,m))\n"
     "  (defmacro m-fstat (fd) `(fd-fstat ,fd))\n"
     "  (defmacro m-fstatat (d p f) `(fd-fstatat ,d ,p ,f))\n"
-    "  (defmacro m-unlinkat (d p f) `(fd-unlinkat ,d ,p ,f)))\n"
+    "  (defmacro m-unlinkat (d p f) `(fd-unlinkat ,d ,p ,f))\n"
+    "  (defmacro m-fsync (fd) `(fd-fsync ,fd))\n"
+    "  (defmacro m-readdir (fd) `(fd-readdir ,fd))\n"
+    "  (defmacro m-sreaddir (p) `(sys-readdir-result ,p))\n"
+    "  (defmacro m-mkdirat (d p m) `(fd-mkdirat ,d ,p ,m))\n"
+    "  (defmacro m-ren2 (d1 s d2 dst fl) `(fd-renameat2 ,d1 ,s ,d2 ,dst ,fl)))\n"
     "(import pfd_mac)\n"
     "(def main () (!io !fs !fs-ro)\n"
     (if (fx> (len eval-root) 0)
@@ -282,6 +514,11 @@
     "         (fd-fstat (lambda (fd) -999))\n"
     "         (fd-fstatat (lambda (d p f) -999))\n"
     "         (fd-unlinkat (lambda (d p f) -999))\n"
+    "         (fd-fsync (lambda (fd) -999))\n"
+    "         (fd-readdir (lambda (fd) -999))\n"
+    "         (sys-readdir-result (lambda (p) -999))\n"
+    "         (fd-mkdirat (lambda (d p m) -999))\n"
+    "         (fd-renameat2 (lambda (d1 s d2 dst fl) -999))\n"
     "         (dfd (m-openat -100 root (+ 512 64) 0))\n"
     "         (pa (cat root \"/ma.txt\")) (pb (cat root \"/mb.txt\")) (pc (cat root \"/mc.txt\"))\n"
     (if use-pwrite
@@ -289,17 +526,26 @@
       "         (_wa (write-file pa \"mac-a\"))\n         (fa (m-openat dfd \"ma.txt\" 64 0))\n")
     "         (sta (m-fstat fa))\n"
     "         (stat-a (m-fstatat dfd \"ma.txt\" 1))\n"
+    "         (fsa (m-fsync fa))\n"
     "         (_ca (fd-close fa))\n"
     "         (r1 (m-ren-nr pa pb))\n"
     "         (_wc (write-file pc \"mac-c\"))\n"
     "         (r2 (m-ren-nr pb pc))\n"
     "         (r3 (m-ren-ex pb pc))\n"
     "         (ok-sw (and (equal (read-file pb) \"mac-c\") (equal (read-file pc) \"mac-a\")))\n"
-    "         (u1 (m-unlinkat dfd \"mb.txt\" 0))\n"
+    "         (mk1 (m-mkdirat dfd \"mdir\" 493))\n"
+    "         (mfd (m-openat dfd \"mdir\" (+ 512 64) 0))\n"
+    "         (rd1 (m-readdir mfd))\n"
+    "         (rd2 (m-sreaddir (cat root \"/mdir\")))\n"
+    "         (_cm (fd-close mfd))\n"
+    "         (r4 (m-ren2 dfd \"mb.txt\" dfd \"md.txt\" 1))\n"
+    "         (u1 (m-unlinkat dfd \"md.txt\" 0))\n"
     "         (u2 (m-unlinkat dfd \"mc.txt\" 0))\n"
+    "         (u3 (m-unlinkat dfd \"mdir\" 512))\n"
     "         (_cd (fd-close dfd)))\n"
-    "    (if (and (>= dfd 0) (>= fa 0) (vecp sta) (= (at sta 4) 5) (vecp stat-a) (= (at stat-a 4) 5)\n"
-    "             (= r1 0) (= r2 -17) (= r3 0) ok-sw (= u1 0) (= u2 0))\n"
+    "    (if (and (>= dfd 0) (>= fa 0) (vecp sta) (= (at sta 4) 5) (vecp stat-a) (= (at stat-a 4) 5) (= fsa 0)\n"
+    "             (= r1 0) (= r2 -17) (= r3 0) ok-sw (= mk1 0) (null rd1) (null rd2)\n"
+    "             (= r4 0) (= u1 0) (= u2 0) (= u3 0))\n"
     "      (progn (print \"POSIX_MOD_MACRO_OK\") 0)\n"
     "      (progn (print \"POSIX_MOD_MACRO_FAIL\") (error \"mod macro check failed\")))))\n"
     "(main)\n"))
@@ -315,7 +561,25 @@
     "           (st (if (>= fd 0) (fd-fstat fd) -1))\n"
     "           (_cl (if (>= fd 0) (fd-close fd) 0)))\n"
     "      (and (>= fd 0) (vecp st) (= (at st 5) (cadr c)) (check-eval-mtimes dfd (cdr cases))))))\n"
-    "(def- eval-ro-check () !fs-ro (and (= (fd-fstat -1) -9) (= (fd-fstatat -1 \"x\" 0) -9)))\n"
+    "(def- eval-ro-check () !fs-ro (and (= (fd-fstat -1) -9) (= (fd-fstatat -1 \"x\" 0) -9) (= (fd-readdir -1) -9) (= (sys-readdir-result \"/nonexistent_pfd_eval\") -2)))\n"
+    "(def- eval-fd-cnt () !fs-ro (let ((xs (sys-readdir-result \"/proc/self/fd\"))) (if (pairp xs) (len xs) -1)))\n"
+    "(def- eval-probe-next-fd (dfd) !fs\n"
+    "  (let* ((f (fd-openat dfd \"probe.dat\" 64 0)) (_c (if (>= f 0) (fd-close f) -1))) f))\n"
+    "(def- eval-stack-boom (n)\n"
+    "  (if (<= n 0) 0 (fxand (fxxor (fx+ (eval-stack-boom (fx- n 1)) 1) (fxand n 15)) 1048575)))\n"
+    "(def- eval-no-stale-close (dfd exp-fd) (!fs !fs-ro !try)\n"
+    "  (let* ((f (fd-openat dfd \"probe.dat\" 64 0))\n"
+    "         (tr (xa-try (lambda () (eval-stack-boom 100000000))))\n"
+    "         (st (if (>= f 0) (fd-fstat f) -1))\n"
+    "         (cl (if (>= f 0) (fd-close f) -1)))\n"
+    "    (and (= f exp-fd) (vecp tr) (>= (vec-len tr) 2) (eq (at tr 0) 'err)\n"
+    "         (stringp (at tr 1)) (>= (string-find (at tr 1) \"Stack overflow\" 0) 0)\n"
+    "         (vecp st) (= cl 0))))\n"
+    "(def- eval-mix-rd (n d regfd dp mp np) !fs-ro\n"
+    "  (if (<= n 0) t\n"
+    "    (and (pairp (fd-readdir d)) (pairp (sys-readdir-result dp)) (= (fd-readdir regfd) -20)\n"
+    "         (= (sys-readdir-result mp) -2) (= (sys-readdir-result np) -22)\n"
+    "         (eval-mix-rd (- n 1) d regfd dp mp np))))\n"
     "(def main () (!io !fs !fs-ro !try)\n"
     "  (let* ((root \"" root "\")\n"
     "         (a (cat root \"/ea\")) (b (cat root \"/eb\")) (c (cat root \"/ec\"))\n"
@@ -356,16 +620,50 @@
     "                      (= (fd-unlinkat 2147483648 b 0) -9)))\n"
     "         (u1 (fd-unlinkat 999999 b 0)) (u2 (fd-unlinkat dfd \"ec\" 0))\n"
     "         (u3 (fd-unlinkat dfd \"sub_dir\" 0)) (u4 (fd-unlinkat dfd \"sub_dir\" 512))\n"
+    "         (w2-mk (fd-mkdirat dfd \"ev_w2\" 493))\n"
+    "         (w2-d (fd-openat dfd \"ev_w2\" (+ 512 64) 0))\n"
+    "         (w2-fs (fd-fsync w2-d))\n"
+    "         (w2-re1 (fd-readdir w2-d))\n"
+    "         (_w2a (write-file (cat root \"/ev_w2/f1\") \"A\"))\n"
+    "         (_w2b (write-file (cat root \"/ev_w2/f2\") \"B\"))\n"
+    "         (w2-r1 (fd-readdir w2-d))\n"
+    "         (w2-r2 (fd-readdir w2-d))\n"
+    "         (w2-sr (sys-readdir-result (cat root \"/ev_w2\")))\n"
+    "         (w2-rn1 (fd-renameat2 w2-d \"f1\" w2-d \"f2\" 1))\n"
+    "         (w2-rn2 (fd-renameat2 w2-d \"f1\" w2-d \"f2\" 2))\n"
+    "         (w2-reg (fd-openat dfd \"probe.dat\" 64 0))\n"
+    "         (w2-ef (eval-probe-next-fd dfd))\n"
+    "         (w2-sc1 (and (pairp (fd-readdir w2-d)) (eval-no-stale-close dfd w2-ef)))\n"
+    "         (w2-sc2 (and (= (fd-readdir w2-reg) -20) (eval-no-stale-close dfd w2-ef)))\n"
+    "         (w2-sc3 (and (pairp (sys-readdir-result (cat root \"/ev_w2\"))) (eval-no-stale-close dfd w2-ef)))\n"
+    "         (w2-sc4 (and (= (sys-readdir-result (cat root \"/ev_w2_no\")) -2) (eval-no-stale-close dfd w2-ef)))\n"
+    "         (w2-c0 (eval-fd-cnt))\n"
+    "         (w2-lc (eval-mix-rd 16 w2-d w2-reg (cat root \"/ev_w2\") (cat root \"/ev_w2_no\") (nul-str root \"/ev\")))\n"
+    "         (w2-c1 (eval-fd-cnt))\n"
+    "         (_w2regc (fd-close w2-reg))\n"
+    "         (ok-w2 (and (= w2-mk 0) (= w2-fs 0) (null w2-re1)\n"
+    "                     (pairp w2-r1) (= (len w2-r1) 2) (= (len w2-r2) 2) (= (len w2-sr) 2)\n"
+    "                     (= w2-rn1 -17) (= w2-rn2 0) (>= w2-ef 0) w2-sc1 w2-sc2 w2-sc3 w2-sc4\n"
+    "                     (> w2-c0 0) w2-lc (= w2-c0 w2-c1)\n"
+    "                     (equal (read-file (cat root \"/ev_w2/f1\")) \"B\")\n"
+    "                     (equal (read-file (cat root \"/ev_w2/f2\")) \"A\")\n"
+    "                     (= (fd-fsync -1) -9) (= (fd-mkdirat dfd (nul-str \"a\" \"b\") 493) -22)\n"
+    "                     (= (fd-renameat2 w2-d \"f1\" w2-d \"f2\" 6) -22)\n"
+    "                     (= (fd-renameat2 w2-d \"f1\" w2-d \"f2\" 7) -22)\n"
+    "                     (= (fd-renameat2 w2-d (nul-str \"a\" \"b\") w2-d \"f2\" 0) -22)\n"
+    "                     (= (sys-readdir-result (nul-str root \"/x\")) -22)))\n"
+    "         (_w2u1 (fd-unlinkat w2-d \"f1\" 0)) (_w2u2 (fd-unlinkat w2-d \"f2\" 0))\n"
+    "         (_w2c (fd-close w2-d)) (_w2u3 (fd-unlinkat dfd \"ev_w2\" 512))\n"
     "         (nul1 (eq (at (xa-try (lambda () (sys-rename-noreplace (nul-str root \"/x\") c))) 0) 'err))\n"
     "         (nul2 (eq (at (xa-try (lambda () (fd-openat dfd (nul-str \"a\" \"b\") 0 0))) 0) 'err))\n"
     "         (_cd (fd-close dfd)))\n"
     "    (if (and (test-mtime-carry-128) (eval-ro-check)\n"
-    "             ok-ren ok-st ok-fsat ok-mt ok-abs (= u1 0) (= u2 0) (= u3 -21) (= u4 0) nul1 nul2)\n"
+    "             ok-ren ok-st ok-fsat ok-mt ok-abs ok-w2 (= u1 0) (= u2 0) (= u3 -21) (= u4 0) nul1 nul2)\n"
     "      (progn (print \"POSIX_EVAL_DIRECT_OK\") 0)\n"
     "      (progn (print \"POSIX_EVAL_DIRECT_FAIL\") (error \"eval direct failed\")))))\n"
     "(main)\n"))
 
-;; Minimal Apple Darwin / Win64 PAL --lib source referencing append-file, fd-open, and all 6 new primitives.
+;; Minimal Apple Darwin / Win64 PAL --lib source referencing append-file, fd-open, and all 11 POSIX primitives.
 (def- posix-pal-smoke-src () -> str
   (cat
     "(def- p_smoke ((x i64)) -> i64 (!fs !fs-ro)\n"
@@ -376,11 +674,218 @@
     "        (_4 (fd-open \"a\" 0 0))\n"
     "        (_5 (fd-openat -100 \"a\" 576 0))\n"
     "        (_6 (fd-unlinkat -100 \"a\" 512))\n"
-    "        (_7 (fd-fstatat x \"a\" 1)))\n"
+    "        (_7 (fd-fstatat x \"a\" 1))\n"
+    "        (_8 (fd-fsync x))\n"
+    "        (_9 (fd-readdir x))\n"
+    "        (_10 (sys-readdir-result \"a\"))\n"
+    "        (_11 (fd-mkdirat -100 \"a\" 493))\n"
+    "        (_12 (fd-renameat2 -100 \"a\" -100 \"b\" 1))\n"
+    "        (_13 (sys-mkdir \"a\")))\n"
     "    0))\n"
     "(export-c \"posix_pal_smoke\" p_smoke ((x i64)) -> i64)\n"))
 
-;; Extract one disassembled function section `<sym>:` up to the next blank line from `objdump -d` output.
+;; Return numeric value 0..15 for ASCII hex byte `b`, or -1 if non-hex.
+(def- hex-byte-val ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+;; Return true iff `s` is non-empty and all characters are ASCII hex digits.
+(def- all-hex-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx<= n 0) nil)
+    ((fx>= i n) t)
+    ((fx< (hex-byte-val (byte s i)) 0) nil)
+    (t (all-hex-p s (fx+ i 1) n))))
+
+;; Return true iff `tok` is a 2-hex-digit (x86-64 byte) or 8-hex-digit (AArch64 word) encoding column token.
+(def- hex-enc-word-p ((tok str)) -> bool
+  (let ((n (len tok))) (and (or (fx= n 2) (fx= n 8)) (all-hex-p tok 0 n))))
+
+;; Lowercase ASCII letters in `s` and strip leading '0' digits (keeping "0" if all zeros); return "" if non-hex.
+(def- norm-hex-pc-loop ((s str) (i i64) (n i64) (started bool) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (if started (strbuf-to-str out) "0")
+    (let* ((b (byte s i))
+           (v (hex-byte-val b)))
+      (if (fx< v 0)
+        ""
+        (let ((lb (if (and (fx>= b 65) (fx<= b 70)) (fx+ b 32) b)))
+          (if (and (not started) (fx= lb 48))
+            (norm-hex-pc-loop s (fx+ i 1) n nil out)
+            (norm-hex-pc-loop s (fx+ i 1) n t (strbuf-push-byte! out lb))))))))
+
+;; Normalize a hex PC token (optional "0x" prefix, optional leading zeros, mixed case) to canonical lowercase hex.
+(def- norm-hex-pc ((raw str)) -> str
+  (let* ((t0 (s/trim raw))
+         (n (len t0))
+         (s (if (and (fx>= n 2) (or (equal (sub t0 0 2) "0x") (equal (sub t0 0 2) "0X"))) (sub t0 2 n) t0)))
+    (if (fx= (len s) 0) "" (norm-hex-pc-loop s 0 (len s) nil (strbuf-new (len s))))))
+
+;; Parse unsigned hex digits in `s[i..n)` into a `u64`, or return nil on invalid input.
+(def- parse-u64-hex ((s str) (i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n)
+    acc
+    (let ((d (hex-byte-val (byte s i))))
+      (if (fx< d 0) nil (parse-u64-hex s (fx+ i 1) n (u64+ (u64-shl acc (u64 4)) (u64 d)))))))
+
+;; Parse a signed/unsigned 64-bit immediate (decimal, `0x...`, `-0x...`, or 64-bit two's-complement hex) into decimal.
+(def- norm-int-imm ((raw str)) -> str
+  (let* ((s (s/trim raw))
+         (n (len s)))
+    (cond
+      ((fx= n 0) "")
+      ((and (fx>= n 4) (equal (sub s 0 3) "-0x"))
+       (if (fx> (fx- n 3) 16)
+         ""
+         (let ((u (parse-u64-hex s 3 n (u64 0)))) (if (null u) "" (str (- 0 (u64->i64 u)))))))
+      ((and (fx>= n 3) (or (equal (sub s 0 2) "0x") (equal (sub s 0 2) "0X")))
+       (if (fx> (fx- n 2) 16)
+         ""
+         (let ((u (parse-u64-hex s 2 n (u64 0)))) (if (null u) "" (str (u64->i64 u))))))
+      (t (if-some (v (s/parse-int-strict s)) (str v) "")))))
+
+;; Normalize an immediate token prefixed with `#` or `$` to canonical signed decimal (e.g. `#-0x5` -> `#-5`).
+(def- norm-imm-tok ((tok str)) -> str
+  (let ((t0 (s/trim tok)))
+    (if (fx< (len t0) 2)
+      t0
+      (let ((p (sub t0 0 1)))
+        (if (or (equal p "#") (equal p "$"))
+          (let ((v (norm-int-imm (sub t0 1 (len t0))))) (if (fx> (len v) 0) (cat p v) t0))
+          t0)))))
+
+;; Join normalized sub-operands inside `[...]` without spaces (e.g. `[x17, #0xff0]` -> `[x17,#4080]`).
+(def- norm-bracket-parts ((parts (list str)) (acc str)) -> str
+  (if (null parts)
+    acc
+    (let* ((p (norm-imm-tok (car parts)))
+           (next (if (fx= (len acc) 0) p (cat acc "," p))))
+      (norm-bracket-parts (cdr parts) next))))
+
+;; Normalize a single operand token across GNU and LLVM objdump formatting.
+(def- norm-single-op ((raw str)) -> str
+  (let* ((t0 (s/trim raw))
+         (n (len t0)))
+    (cond
+      ((fx= n 0) "")
+      ((and (fx>= n 2) (equal (sub t0 0 1) "[") (equal (sub t0 (fx- n 1) n) "]"))
+       (cat "[" (norm-bracket-parts (s/split-char (sub t0 1 (fx- n 1)) 44) "") "]"))
+      ((and (fx>= n 3) (equal (sub t0 0 1) "[") (equal (sub t0 (fx- n 2) n) "]!"))
+       (cat "[" (norm-bracket-parts (s/split-char (sub t0 1 (fx- n 2)) 44) "") "]!"))
+      ((and (fx> n 4) (equal (sub t0 0 4) "lsl "))
+       (cat "lsl " (norm-imm-tok (sub t0 4 n))))
+      (t (norm-imm-tok t0)))))
+
+;; Split operand string `s` on commas at bracket/paren depth 0 and normalize each operand.
+(def- split-ops-loop ((s str) (i i64) (n i64) (start i64) (depth i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n)
+    (let ((tail (norm-single-op (sub s start n))))
+      (apply vec (reverse (if (fx> (len tail) 0) (cons tail acc) acc))))
+    (let ((b (byte s i)))
+      (cond
+        ((or (fx= b 91) (fx= b 40)) (split-ops-loop s (fx+ i 1) n start (fx+ depth 1) acc))
+        ((or (fx= b 93) (fx= b 41))
+         (split-ops-loop s (fx+ i 1) n start (if (fx> depth 0) (fx- depth 1) 0) acc))
+        ((and (fx= b 44) (fx= depth 0))
+         (split-ops-loop s (fx+ i 1) n (fx+ i 1) 0 (cons (norm-single-op (sub s start i)) acc)))
+        (t (split-ops-loop s (fx+ i 1) n start depth acc))))))
+
+;; Strip inline disassembly comments (`//`, `;`, or ` # `) from one line.
+(def- strip-disasm-comment ((ln str)) -> str
+  (let* ((p1 (string-find ln "//" 0))
+         (s1 (if (fx>= p1 0) (sub ln 0 p1) ln))
+         (p2 (string-find s1 ";" 0))
+         (s2 (if (fx>= p2 0) (sub s1 0 p2) s1))
+         (p3 (string-find s2 " # " 0)))
+    (if (fx>= p3 0) (sub s2 0 p3) s2)))
+
+;; Normalize x86-64 AT&T mnemonics so GNU (`mov`/`cmp`/`test`/`call`) and LLVM (`movq`/`cmpq`/`testq`/`callq`) match.
+(def- norm-x64-mnem ((m str)) -> str
+  (cond
+    ((or (equal m "movq") (equal m "movl")) "mov")
+    ((or (equal m "cmpq") (equal m "cmpl")) "cmp")
+    ((or (equal m "testq") (equal m "testl") (equal m "testb")) "test")
+    ((or (equal m "sarq") (equal m "sarl")) "sar")
+    ((or (equal m "shlq") (equal m "shll")) "shl")
+    ((equal m "callq") "call")
+    ((equal m "retq") "ret")
+    ((or (equal m "leaq") (equal m "leal")) "lea")
+    ((or (equal m "andq") (equal m "andl")) "and")
+    ((or (equal m "orq") (equal m "orl")) "or")
+    ((or (equal m "xorq") (equal m "xorl")) "xor")
+    ((equal m "pushq") "push")
+    ((equal m "popq") "pop")
+    ((or (equal m "subq") (equal m "subl")) "sub")
+    ((or (equal m "addq") (equal m "addl")) "add")
+    (t m)))
+
+;; Normalize AArch64 mnemonics so GNU (`b.cc`/`b.cs`) and LLVM (`b.lo`/`b.hs`) match.
+(def- norm-a64-mnem ((m str)) -> str
+  (cond ((equal m "b.cc") "b.lo") ((equal m "b.cs") "b.hs") (t m)))
+
+;; Skip leading spaces/tabs and hex encoding words in `s`, returning the offset of the mnemonic or `(len s)`.
+(def- skip-enc-words ((s str) (i i64) (n i64)) -> i64
+  (let ((i0 (skip-ws-idx s i n)))
+    (if (fx>= i0 n)
+      n
+      (let* ((i1 (skip-nonws-idx s i0 n))
+             (tok (sub s i0 i1)))
+        (if (hex-enc-word-p tok) (skip-enc-words s i1 n) i0)))))
+
+;; Advance index past ASCII space/tab characters.
+(def- skip-ws-idx ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (not (or (fx= (byte s i) 32) (fx= (byte s i) 9)))) i (skip-ws-idx s (fx+ i 1) n)))
+
+;; Advance index past non-space, non-tab characters.
+(def- skip-nonws-idx ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s i) 32) (fx= (byte s i) 9))
+    i
+    (skip-nonws-idx s (fx+ i 1) n)))
+
+;; Parse disassembled text into `#(insns pc-map relocs sym-map)` with O(1) vec indexing and O(1) maps.
+(def- parse-disasm-loop ((lines (list str)) (is-a64 bool) (insns (list any)) (idx i64)
+                         (pc-map (map str i64)) (relocs (map str str)) (sym-map (map str str))) -> (vec any)
+  (if (null lines)
+    (vec (apply vec (reverse insns)) pc-map relocs sym-map)
+    (let* ((ln (strip-disasm-comment (car lines)))
+           (cpos (string-find ln ":" 0)))
+      (if (fx<= cpos 0)
+        (parse-disasm-loop (cdr lines) is-a64 insns idx pc-map relocs sym-map)
+        (let ((lhs (s/trim (sub ln 0 cpos))))
+          (if (s/contains lhs "<")
+            (let* ((htoks (s/split-ws lhs))
+                   (hpc (if (pairp htoks) (norm-hex-pc (car htoks)) ""))
+                   (hsym (op-call-sym lhs))
+                   (sm2 (if (and (fx> (len hpc) 0) (fx> (len hsym) 0)) (put sym-map hpc hsym) sym-map)))
+              (parse-disasm-loop (cdr lines) is-a64 insns idx pc-map relocs sm2))
+            (let ((pc (norm-hex-pc lhs)))
+              (if (fx= (len pc) 0)
+                (parse-disasm-loop (cdr lines) is-a64 insns idx pc-map relocs sym-map)
+                (let* ((rhs (sub ln (fx+ cpos 1) (len ln)))
+                       (rtoks (s/split-ws rhs)))
+                  (if (and (pairp rtoks) (pairp (cdr rtoks))
+                           (or (equal (car rtoks) "BRANCH26") (equal (car rtoks) "ARM64_RELOC_BRANCH26")))
+                    (parse-disasm-loop (cdr lines) is-a64 insns idx pc-map (put relocs pc (car (cdr rtoks))) sym-map)
+                    (let* ((rn (len rhs))
+                           (i-ws (skip-ws-idx rhs 0 rn))
+                           (m0 (skip-enc-words rhs i-ws rn)))
+                      (if (or (fx<= m0 i-ws) (fx>= m0 rn))
+                        (parse-disasm-loop (cdr lines) is-a64 insns idx pc-map relocs sym-map)
+                        (let* ((m1 (skip-nonws-idx rhs m0 rn))
+                               (rmnem (sub rhs m0 m1))
+                               (mnem (if is-a64 (norm-a64-mnem rmnem) (norm-x64-mnem rmnem)))
+                               (ops (split-ops-loop rhs m1 rn m1 0 nil)))
+                          (parse-disasm-loop (cdr lines) is-a64
+                            (cons (vec pc mnem ops) insns) (fx+ idx 1) (put pc-map pc idx) relocs sym-map))))))))))))))
+
+;; Parse full or per-function disassembly text into `#(insns pc-map relocs sym-map)`.
+(def- parse-disasm ((text str) (is-a64 bool)) -> (vec any)
+  (parse-disasm-loop (s/split-lines text) is-a64 nil 0 (map) (map) (map)))
+
+;; Extract one disassembled function section `<sym>:` up to the next blank line from `objdump`/`llvm-objdump` output.
 (def- extract-disasm-fn ((dis str) (sym str)) -> str
   (let* ((hdr (cat "<" sym ">:"))
          (p0 (string-find dis hdr 0)))
@@ -389,98 +894,1688 @@
       (let ((p1 (string-find dis "\n\n" p0)))
         (if (fx< p1 0) (sub dis p0 (len dis)) (sub dis p0 p1))))))
 
-;; Find the first index in `lines` (at or after `idx`) containing both `a` and `b`, or -1 if absent.
-(def- disasm-find-line ((lines (list str)) (idx i64) (a str) (b str)) -> i64
-  (if (null lines)
-    -1
-    (let ((ln (car lines)))
-      (if (and (s/contains ln a) (s/contains ln b)) idx (disasm-find-line (cdr lines) (fx+ idx 1) a b)))))
+;; Return the normalized hex target PC of a branch/jump operand (e.g. `0x59e4 <...>` -> `"59e4"`).
+(def- op-branch-pc ((op str)) -> str
+  (let ((toks (s/split-ws op))) (if (pairp toks) (norm-hex-pc (car toks)) "")))
 
-;; Extract the hex jump target token right after `mnem` (e.g. `jne    9976 <...>` -> "9976"), or "".
-(def- disasm-branch-target ((ln str) (mnem str)) -> str
-  (let* ((toks (s/split-ws ln)))
-    (disasm-tok-after toks mnem)))
+;; Return the exact symbol name inside `<...>` of a call operand (e.g. `0xbe7b <rt_pal_open>` -> `"rt_pal_open"`).
+(def- op-call-sym ((op str)) -> str
+  (let* ((p0 (string-find op "<" 0))
+         (p1 (if (fx>= p0 0) (string-find op ">" p0) -1)))
+    (if (and (fx>= p0 0) (fx> p1 (fx+ p0 1))) (sub op (fx+ p0 1) p1) "")))
 
-;; Return the token immediately following `mnem` in `toks`, or "".
-(def- disasm-tok-after ((toks (list str)) (mnem str)) -> str
+;; Return the `k`-th operand of parsed instruction `ins`, or "" when out of range.
+(def- insn-op ((ins (vec any)) (k i64)) -> str
+  (let ((ops (at ins 2))) (if (and (fx>= k 0) (fx< k (vec-len ops))) (at ops k) "")))
+
+;; Look up instruction index for normalized PC `pc` in `pc-map`, or return -1.
+(def- pc-idx ((pc-map (map str i64)) (pc str)) -> i64
+  (if (fx= (len pc) 0) -1 (if-some (i (get pc-map pc)) i -1)))
+
+;; Return the exact `BRANCH26` relocation symbol attached to instruction `ins`, or "".
+(def- insn-reloc ((relocs (map str str)) (ins (vec any))) -> str
+  (if-some (s (get relocs (at ins 0))) s ""))
+
+;; Map AArch64 32-bit `wN` register to its 64-bit `xN` counterpart (or "" if not a `w*` register).
+(def- a64-w-to-x ((reg str)) -> str
+  (if (and (fx>= (len reg) 2) (equal (sub reg 0 1) "w")) (cat "x" (sub reg 1 (len reg))) ""))
+
+;; Map AArch64 64-bit `xN` (or 32-bit `wN`) register to its 32-bit `wN` counterpart (or "" if neither).
+(def- a64-x-to-w ((reg str)) -> str
   (cond
-    ((or (null toks) (null (cdr toks))) "")
-    ((equal (car toks) mnem) (car (cdr toks)))
-    (t (disasm-tok-after (cdr toks) mnem))))
+    ((and (fx>= (len reg) 2) (equal (sub reg 0 1) "x")) (cat "w" (sub reg 1 (len reg))))
+    ((and (fx>= (len reg) 2) (equal (sub reg 0 1) "w")) reg)
+    (t "")))
 
-;; Return true iff `lines` has an instruction at exact address token `addr:` loading `imm` into %rax.
-(def- disasm-addr-loads-rax-p ((lines (list str)) (addr str) (imm str)) -> bool
-  (if (or (null lines) (fx= (len addr) 0))
+;; Find first index in `insns[lo..hi)` where `mnem` matches and `op0`/`op1` match (empty string = wildcard).
+(def- find-insn-range ((insns (vec any)) (lo i64) (hi i64) (mnem str) (op0 str) (op1 str)) -> i64
+  (let ((n (vec-len insns)))
+    (find-insn-loop insns (if (fx< lo 0) 0 lo) (if (fx> hi n) n hi) mnem op0 op1)))
+
+;; Linear O(1)-per-step scan over `insns[i..hi)`.
+(def- find-insn-loop ((insns (vec any)) (i i64) (hi i64) (mnem str) (op0 str) (op1 str)) -> i64
+  (if (fx>= i hi)
+    -1
+    (let ((ins (at insns i)))
+      (if (and (or (fx= (len mnem) 0) (equal (at ins 1) mnem))
+               (or (fx= (len op0) 0) (equal (insn-op ins 0) op0))
+               (or (fx= (len op1) 0) (equal (insn-op ins 1) op1)))
+        i
+        (find-insn-loop insns (fx+ i 1) hi mnem op0 op1)))))
+
+;; Find first x86-64 `call` instruction in `insns[lo..hi)` targeting exact symbol `sym`, or -1.
+(def- find-x64-call ((insns (vec any)) (lo i64) (hi i64) (sym str)) -> i64
+  (let ((n (vec-len insns)))
+    (find-x64-call-loop insns (if (fx< lo 0) 0 lo) (if (fx> hi n) n hi) sym)))
+
+;; Linear scan for exact `<sym>` x86-64 call target.
+(def- find-x64-call-loop ((insns (vec any)) (i i64) (hi i64) (sym str)) -> i64
+  (if (fx>= i hi)
+    -1
+    (let ((ins (at insns i)))
+      (if (and (equal (at ins 1) "call") (equal (op-call-sym (insn-op ins 0)) sym))
+        i
+        (find-x64-call-loop insns (fx+ i 1) hi sym)))))
+
+;; Find first AArch64 `bl` instruction in `insns[lo..hi)` with exact `BRANCH26` relocation symbol `sym`, or -1.
+(def- find-a64-bl-reloc ((insns (vec any)) (relocs (map str str)) (lo i64) (hi i64) (sym str)) -> i64
+  (let ((n (vec-len insns)))
+    (find-a64-bl-loop insns relocs (if (fx< lo 0) 0 lo) (if (fx> hi n) n hi) sym)))
+
+;; Linear scan for exact `BRANCH26` relocation symbol on `bl`.
+(def- find-a64-bl-loop ((insns (vec any)) (relocs (map str str)) (i i64) (hi i64) (sym str)) -> i64
+  (if (fx>= i hi)
+    -1
+    (let ((ins (at insns i)))
+      (if (and (equal (at ins 1) "bl") (equal (insn-reloc relocs ins) sym))
+        i
+        (find-a64-bl-loop insns relocs (fx+ i 1) hi sym)))))
+
+;; Return true iff `mnem` is an x86-64 control-transfer instruction.
+(def- x64-ctrl-p ((m str)) -> bool
+  (or (equal m "call") (equal m "jmp") (equal m "ret")
+      (and (fx>= (len m) 2) (equal (sub m 0 1) "j"))))
+
+;; Return true iff `r` is a 64-bit callee-saved x86-64 register (never `%rax`/`%eax`/`%ax`/`%al`).
+(def- x64-callee-saved-reg-p ((r str)) -> bool
+  (or (equal r "%rbx") (equal r "%r12") (equal r "%r13") (equal r "%r14")
+      (equal r "%r15") (equal r "%rsi") (equal r "%rdi")))
+
+;; Strict allowlist of x86-64 epilogue instructions guaranteed to preserve `%rax` through `ret`.
+(def- x64-epilogue-safe-insn-p ((ins (vec any)) (tagged bool)) -> bool
+  (let ((m (at ins 1))
+        (op0 (insn-op ins 0))
+        (op1 (insn-op ins 1)))
+    (or (equal m "nop")
+        (and (equal m "mov") (s/ends-with op0 "(%rbp)") (x64-callee-saved-reg-p op1))
+        (and (equal m "mov") (equal op0 "%rbp") (equal op1 "%rsp"))
+        (and (equal m "add") (s/starts-with op0 "$") (equal op1 "%rsp"))
+        (and (equal m "pop") (or (equal op0 "%rbp") (x64-callee-saved-reg-p op0)))
+        (and (equal m "mov") (equal op0 "$0")
+             (or (and (not tagged) (s/ends-with op1 "(%r15)"))
+                 (equal op1 "0xe0(%r15)") (equal op1 "224(%r15)"))))))
+
+;; Verify that straight-line x86-64 epilogue starting at `i` reaches `ret` using ONLY allowlisted `%rax`-preserving ops.
+(def- x64-straight-ret-p ((insns (vec any)) (i i64) (steps i64) (tagged bool)) -> bool
+  (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx<= steps 0))
     nil
-    (let* ((ln (car lines))
-           (toks (s/split-ws ln)))
-      (if (and (pairp toks) (equal (car toks) (cat addr ":")))
-        (and (s/contains ln "mov") (s/contains ln imm) (s/contains ln ",%rax"))
-        (disasm-addr-loads-rax-p (cdr lines) addr imm)))))
+    (let ((ins (at insns i)))
+      (cond
+        ((equal (at ins 1) "ret") t)
+        ((x64-epilogue-safe-insn-p ins tagged) (x64-straight-ret-p insns (fx+ i 1) (fx- steps 1) tagged))
+        (t nil)))))
 
-;; Verify that `op` + `imm` appears in `lines` at index >= `after`, immediately followed by `br` (exact branch polarity)
-;; jumping to an address that loads `ret-imm` into %rax, strictly BEFORE calling `call-sym`.
-(def- win64-guard-before-call-p ((lines (list str)) (after i64) (op str) (imm str) (br str) (ret-imm str)
-                                 (call-sym str)) -> bool
-  (let* ((i-call (disasm-find-line lines 0 "call" call-sym))
-         (tail (if (fx> after 0) (drop lines after) lines))
-         (rel-op (disasm-find-line tail 0 op imm))
-         (i-op (if (fx< rel-op 0) -1 (fx+ after rel-op)))
-         (i-br (fx+ i-op 1)))
-    (if (or (fx< i-op 0) (fx< i-call 0) (fx>= i-br i-call) (fx>= i-br (len lines)))
+;; Verify Win64 block at `pc` loads `ret-imm` into `%rax` and returns (with `shl $3, %rax` when `tagged` is true).
+(def- win64-block-returns-p ((insns (vec any)) (pc-map (map str i64)) (pc str) (ret-imm str) (tagged bool)) -> bool
+  (let ((i (pc-idx pc-map pc)))
+    (if (fx< i 0)
       nil
-      (let* ((br-ln (nth i-br lines))
-             (tgt (disasm-branch-target br-ln br)))
-        (disasm-addr-loads-rax-p lines tgt ret-imm)))))
+      (let ((ins (at insns i)))
+        (cond
+          ((not (and (equal (at ins 1) "mov") (equal (insn-op ins 0) ret-imm) (equal (insn-op ins 1) "%rax")))
+           nil)
+          (tagged
+           (and (fx< (fx+ i 1) (vec-len insns))
+                (let ((sh (at insns (fx+ i 1))))
+                  (and (equal (at sh 1) "shl") (equal (insn-op sh 0) "$3") (equal (insn-op sh 1) "%rax")))
+                (x64-straight-ret-p insns (fx+ i 2) 10 t)))
+          (t (x64-straight-ret-p insns (fx+ i 1) 10 nil)))))))
 
-;; Drop the first `n` elements of list `xs` tail-recursively.
-(def- drop ((xs (list str)) (n i64)) -> (list str)
-  (if (or (null xs) (fx<= n 0)) xs (drop (cdr xs) (fx- n 1))))
+;; Push up to two non-negative successor indices `s1`/`s2` onto `work` in O(1) without list `append`.
+(def- push-succs2 ((work (list i64)) (s1 i64) (s2 i64)) -> (list i64)
+  (let ((w1 (if (fx>= s1 0) (cons s1 work) work))) (if (fx>= s2 0) (cons s2 w1) w1)))
 
-;; Verify Win64 COFF disassembly: append-file's 0xA0441 is accepted by rt_pal_sys_openat while fd-open/fd-openat
-;; fail closed with -38 (-ENOSYS) via exact test/cmp + jne ordering BEFORE calling rt_pal_sys_openat.
+;; Return `#(escaped-p s1 s2)` for x86-64 instruction `i` inside one function; indirect/unknown jumps fail closed.
+(def- x64-fn-succs ((insns (vec any)) (pc-map (map str i64)) (i i64)) -> (vec any)
+  (let* ((ins (at insns i))
+         (m (at ins 1))
+         (op0 (insn-op ins 0)))
+    (cond
+      ((equal m "ret") (vec nil -1 -1))
+      ((equal m "jmp")
+       (let ((t0 (pc-idx pc-map (op-branch-pc op0))))
+         (if (fx>= t0 0) (vec nil t0 -1) (vec t -1 -1))))
+      ((and (fx>= (len m) 2) (equal (sub m 0 1) "j"))
+       (let ((t0 (pc-idx pc-map (op-branch-pc op0))))
+         (cond
+           ((fx>= t0 0) (vec nil (fx+ i 1) t0))
+           ((equal (op-call-sym op0) "rt_sb_stack_err") (vec nil (fx+ i 1) -1))
+           (t (vec t (fx+ i 1) -1)))))
+      (t (vec nil (fx+ i 1) -1)))))
+
+;; Strictly O(N) worklist DFS over x86-64 CFG using O(1) FBIP `!u8-vec` visited array; returns `(cons escaped-p vis)`.
+(def- x64-reachable-loop ((insns (vec any)) (pc-map (map str i64)) (work (list i64))
+                          (vis !u8-vec) (blocked i64)) -> (pair bool u8-vec)
+  (if (null work)
+    (cons nil vis)
+    (let ((cur (car work))
+          (rest (cdr work)))
+      (cond
+        ((fx= cur blocked) (x64-reachable-loop insns pc-map rest vis blocked))
+        ((or (fx< cur 0) (fx>= cur (vec-len insns))) (cons t vis))
+        ((fx= (u8-vec-ref vis cur) 1) (x64-reachable-loop insns pc-map rest vis blocked))
+        (t (let ((sr (x64-fn-succs insns pc-map cur)))
+             (if (at sr 0)
+               (cons t (u8-vec-set vis cur 1))
+               (x64-reachable-loop insns pc-map
+                 (push-succs2 rest (at sr 1) (at sr 2))
+                 (u8-vec-set vis cur 1) blocked))))))))
+
+;; Run x86-64 reachability from entry index 0 with `blocked` skipped.
+(def- x64-reachable-set ((insns (vec any)) (pc-map (map str i64)) (blocked i64)) -> (pair bool u8-vec)
+  (x64-reachable-loop insns pc-map (list 0) (u8-vec-make (vec-len insns) 0) blocked))
+
+;; Return true iff `insns[lo..hi)` contains zero x86-64 control-transfer instructions.
+(def- x64-no-ctrl-range-p ((insns (vec any)) (lo i64) (hi i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((x64-ctrl-p (at (at insns lo) 1)) nil)
+    (t (x64-no-ctrl-range-p insns (fx+ lo 1) hi))))
+
+;; Verify `insns[i..hi)` (tag-check prefix) has no `jmp`/`ret`/`call`, and every conditional branch traps immediately.
+(def- x64-prefix-traps-only-p ((insns (vec any)) (pc-map (map str i64)) (i i64) (hi i64)) -> bool
+  (if (fx>= i hi)
+    t
+    (let* ((ins (at insns i))
+           (m (at ins 1)))
+      (cond
+        ((or (equal m "jmp") (equal m "ret") (equal m "call")) nil)
+        ((and (fx>= (len m) 2) (equal (sub m 0 1) "j"))
+         (let ((t0 (pc-idx pc-map (op-branch-pc (insn-op ins 0)))))
+           (and (fx>= t0 0)
+                (let* ((ti (at insns t0))
+                       (sym (if (equal (at ti 1) "call") (op-call-sym (insn-op ti 0)) "")))
+                  (or (equal sym "rt_err_not_str") (equal sym "rt_err_not_num")))
+                (x64-prefix-traps-only-p insns pc-map (fx+ i 1) hi))))
+        (t (x64-prefix-traps-only-p insns pc-map (fx+ i 1) hi))))))
+
+;; Verify x86-64 guard `op imm, reg` + exact `br` -> returning `ret-imm` (tagged or raw) strictly before `limit`.
+(def- win64-guard-before-p ((parsed (vec any)) (after i64) (op str) (imm str) (reg str)
+                            (br str) (ret-imm str) (tagged bool) (limit i64)) -> bool
+  (let* ((insns (at parsed 0))
+         (pc-map (at parsed 1))
+         (i-op (find-insn-range insns after limit op imm reg))
+         (i-br (fx+ i-op 1)))
+    (if (or (fx< i-op 0) (fx< limit 0) (fx>= i-br limit) (fx>= i-br (vec-len insns)))
+      nil
+      (let ((br-ins (at insns i-br)))
+        (and (equal (at br-ins 1) br)
+             (win64-block-returns-p insns pc-map (op-branch-pc (insn-op br-ins 0)) ret-imm tagged))))))
+
+;; Find `mov <src>, <dst>` immediately followed by `sar $3, <dst>` in `insns[lo..hi)`; returns `(cons idx dst)`.
+(def- win64-find-untag ((insns (vec any)) (lo i64) (hi i64) (src str)) -> (pair i64 str)
+  (let ((i (find-insn-range insns lo hi "mov" src "")))
+    (if (or (fx< i 0) (fx>= (fx+ i 1) hi))
+      (cons -1 "")
+      (let* ((dst (insn-op (at insns i) 1))
+             (nxt (at insns (fx+ i 1))))
+        (if (and (equal (at nxt 1) "sar") (equal (insn-op nxt 0) "$3") (equal (insn-op nxt 1) dst))
+          (cons (fx+ i 1) dst)
+          (win64-find-untag insns (fx+ i 1) hi src))))))
+
+;; Return true iff `idx` was visited in `u8-vec` `vis`.
+(def- vis-has-p ((vis u8-vec) (idx i64)) -> bool
+  (and (fx>= idx 0) (fx< idx (u8-vec-len vis)) (fx= (u8-vec-ref vis idx) 1)))
+
+;; Verify Win64 `rt_b_fd_mkdirat` CFG dominance from entry through NUL, dirfd, and mode guards to tagged `-38` return.
+(def- check-win64-fd-mkdirat-cfg ((insns (vec any)) (pc-map (map str i64))
+                                  (i-nul i64) (i-g0 i64) (i-md i64) (i-enosys i64)) -> bool
+  (let ((r-no-nul (x64-reachable-set insns pc-map i-nul))
+        (r-no-g0 (x64-reachable-set insns pc-map i-g0))
+        (r-no-md (x64-reachable-set insns pc-map i-md))
+        (r-all (x64-reachable-set insns pc-map -1)))
+    (and (not (car r-no-nul)) (not (vis-has-p (cdr r-no-nul) i-enosys)) (not (vis-has-p (cdr r-no-nul) i-g0))
+         (not (car r-no-g0)) (not (vis-has-p (cdr r-no-g0) i-enosys)) (not (vis-has-p (cdr r-no-g0) i-md))
+         (not (car r-no-md)) (not (vis-has-p (cdr r-no-md) i-enosys))
+         (not (car r-all)) (vis-has-p (cdr r-all) i-nul) (vis-has-p (cdr r-all) i-enosys))))
+
+;; Verify Win64 `rt_b_fd_mkdirat` entry provenance, straight-line validation, CFG dominance, and allowlisted returns.
+(def- check-win64-fd-mkdirat ((p (vec any))) -> bool
+  (let* ((insns (at p 0))
+         (pc-map (at p 1))
+         (n (vec-len insns))
+         (i-cap (find-x64-call insns 0 n "rt_w1s_chk_cap"))
+         (i-save-fd (if (fx> i-cap 0) (find-insn-range insns 0 i-cap "mov" "%rdi" "") -1))
+         (i-save-pa (if (fx> i-cap 0) (find-insn-range insns 0 i-cap "mov" "%rsi" "") -1))
+         (i-save-md (if (fx> i-cap 0) (find-insn-range insns 0 i-cap "mov" "%rdx" "") -1))
+         (fd-src (if (fx>= i-save-fd 0) (insn-op (at insns i-save-fd) 1) ""))
+         (pa-src (if (fx>= i-save-pa 0) (insn-op (at insns i-save-pa) 1) ""))
+         (md-src (if (fx>= i-save-md 0) (insn-op (at insns i-save-md) 1) ""))
+         (i-nul (find-x64-call insns 0 n "rt_w1s_str_has_nul"))
+         (ok-no-pal (and (fx< (find-x64-call insns 0 n "rt_pal_sys_mkdirat") 0)
+                         (fx< (find-x64-call insns 0 n "rt_pal_mkdir") 0)))
+         (ok-prefix (and (fx> i-cap 0) (fx> i-nul (fx+ i-cap 1))
+                         (fx> (len fd-src) 0) (fx> (len pa-src) 0) (fx> (len md-src) 0)
+                         (not (equal fd-src pa-src)) (not (equal fd-src md-src)) (not (equal pa-src md-src))
+                         (x64-prefix-traps-only-p insns pc-map (fx+ i-cap 1) (fx- i-nul 1))
+                         (let ((pa-mv (at insns (fx- i-nul 1))))
+                           (and (equal (at pa-mv 1) "mov") (equal (insn-op pa-mv 0) pa-src)
+                                (equal (insn-op pa-mv 1) "%rdi")))))
+         (ok-nul (and ok-prefix (fx< (fx+ i-nul 2) n)
+                      (let ((t-ins (at insns (fx+ i-nul 1))) (j-ins (at insns (fx+ i-nul 2))))
+                        (and (equal (at t-ins 1) "test") (equal (insn-op t-ins 0) "%rax")
+                             (equal (insn-op t-ins 1) "%rax") (equal (at j-ins 1) "jne")
+                             (win64-block-returns-p insns pc-map (op-branch-pc (insn-op j-ins 0)) "$-22" t)))))
+         (u-fd (if ok-nul (win64-find-untag insns (fx+ i-nul 3) n fd-src) (cons -1 "")))
+         (u-md (if (fx>= (car u-fd) 0) (win64-find-untag insns (fx+ i-nul 3) n md-src) (cons -1 "")))
+         (fd-reg (cdr u-fd))
+         (md-reg (cdr u-md))
+         (i-g0 (if (and (fx>= (car u-fd) 0) (fx>= (car u-md) 0))
+                 (fx+ (if (fx> (car u-fd) (car u-md)) (car u-fd) (car u-md)) 1)
+                 -1)))
+    (if (or (not ok-no-pal) (not ok-nul) (fx< i-g0 0) (equal fd-reg md-reg) (fx>= (fx+ i-g0 9) n)
+            (not (x64-no-ctrl-range-p insns (fx+ i-nul 3) i-g0)))
+      nil
+      (let* ((c-cwd (at insns i-g0))
+             (j-cwd (at insns (fx+ i-g0 1)))
+             (c-max (at insns (fx+ i-g0 2)))
+             (j-max (at insns (fx+ i-g0 3)))
+             (i-md (fx+ i-g0 4))
+             (t-neg (at insns i-md))
+             (j-neg (at insns (fx+ i-md 1)))
+             (c-hi (at insns (fx+ i-md 2)))
+             (j-hi (at insns (fx+ i-md 3)))
+             (i-enosys (fx+ i-md 4)))
+        (and (equal (at c-cwd 1) "cmp") (equal (insn-op c-cwd 0) "$-100") (equal (insn-op c-cwd 1) fd-reg)
+             (equal (at j-cwd 1) "je") (fx= (pc-idx pc-map (op-branch-pc (insn-op j-cwd 0))) i-md)
+             (equal (at c-max 1) "cmp") (equal (insn-op c-max 0) "$2147483647") (equal (insn-op c-max 1) fd-reg)
+             (equal (at j-max 1) "ja")
+             (win64-block-returns-p insns pc-map (op-branch-pc (insn-op j-max 0)) "$-9" t)
+             (equal (at t-neg 1) "test") (equal (insn-op t-neg 0) md-reg) (equal (insn-op t-neg 1) md-reg)
+             (equal (at j-neg 1) "js")
+             (win64-block-returns-p insns pc-map (op-branch-pc (insn-op j-neg 0)) "$-22" t)
+             (equal (at c-hi 1) "cmp") (equal (insn-op c-hi 0) "$4095") (equal (insn-op c-hi 1) md-reg)
+             (equal (at j-hi 1) "jg")
+             (win64-block-returns-p insns pc-map (op-branch-pc (insn-op j-hi 0)) "$-22" t)
+             (win64-block-returns-p insns pc-map (at (at insns i-enosys) 0) "$-38" t)
+             (check-win64-fd-mkdirat-cfg insns pc-map i-nul i-g0 i-md i-enosys))))))
+
+;; Verify Win64 COFF disassembly text (normalized for both GNU objdump and LLVM llvm-objdump).
+(def- check-win64-disasm-text ((dis str)) -> bool
+  (let* ((p-app (parse-disasm (extract-disasm-fn dis "rt_b_append_file") nil))
+         (p-pal (parse-disasm (extract-disasm-fn dis "rt_pal_sys_openat") nil))
+         (p-open (parse-disasm (extract-disasm-fn dis "rt_b_fd_open") nil))
+         (p-openat (parse-disasm (extract-disasm-fn dis "rt_b_fd_openat") nil))
+         (p-fdmk (parse-disasm (extract-disasm-fn dis "rt_b_fd_mkdirat") nil))
+         (p-palmk (parse-disasm (extract-disasm-fn dis "rt_pal_sys_mkdirat") nil))
+         (app-i (at p-app 0))
+         (i-app-f (find-insn-range app-i 0 (vec-len app-i) "mov" "$656449" ""))
+         (i-app-c (find-x64-call app-i 0 (vec-len app-i) "rt_pal_sys_openat"))
+         (ok-app (and (fx>= i-app-f 0) (fx< i-app-f i-app-c)))
+         (pal-i (at p-pal 0))
+         (i-pal-open (find-x64-call pal-i 0 (vec-len pal-i) "rt_pal_open"))
+         (ok-pal (and (fx< (find-insn-range pal-i 0 (vec-len pal-i) "test" "$-526148" "") 0)
+                      (fx< (find-insn-range pal-i 0 (vec-len pal-i) "test" "$-525892" "") 0)
+                      (win64-guard-before-p p-pal 0 "cmp" "$-100" "%rdi" "jne" "$-38" nil i-pal-open)))
+         (open-i (at p-open 0))
+         (i-open-pal (find-x64-call open-i 0 (vec-len open-i) "rt_pal_sys_openat"))
+         (ok-open (and (win64-guard-before-p p-open 0 "test" "$-1024" "" "jne" "$-38" t i-open-pal)
+                       (win64-guard-before-p p-open 0 "test" "$-525892" "" "jne" "$-38" t i-open-pal)))
+         (oat-i (at p-openat 0))
+         (i-w1f (find-x64-call oat-i 0 (vec-len oat-i) "rt_w1f_flags"))
+         (i-oat-pal (find-x64-call oat-i 0 (vec-len oat-i) "rt_pal_sys_openat"))
+         (ok-openat (and (fx>= i-w1f 0)
+                         (win64-guard-before-p p-openat 0 "cmp" "$2147483647" "" "ja" "$-9" t i-w1f)
+                         (win64-guard-before-p p-openat 0 "test" "$-1024" "" "jne" "$-22" t i-w1f)
+                         (win64-guard-before-p p-openat i-w1f "cmp" "$-100" "" "jne" "$-38" t i-oat-pal)
+                         (win64-guard-before-p p-openat i-w1f "test" "$-525892" "" "jne" "$-38" t i-oat-pal)))
+         (p-fsat (parse-disasm (extract-disasm-fn dis "rt_b_fd_fstatat") nil))
+         (fsat-i (at p-fsat 0))
+         (i-fsat-pal (find-x64-call fsat-i 0 (vec-len fsat-i) "rt_pal_sys_fstatat"))
+         (p-pfsat (parse-disasm (extract-disasm-fn dis "rt_pal_sys_fstatat") nil))
+         (pfsat-i (at p-pfsat 0))
+         (ok-fstatat (and (fx>= i-fsat-pal 0)
+                          (win64-guard-before-p p-fsat 0 "cmp" "$2147483647" "" "ja" "$-9" t i-fsat-pal)
+                          (win64-guard-before-p p-fsat 0 "cmp" "$1" "" "jne" "$-22" t i-fsat-pal)
+                          (fx>= (find-insn-range pfsat-i 0 (vec-len pfsat-i) "mov" "$-38" "") 0)
+                          (fx>= (find-insn-range pfsat-i 0 (vec-len pfsat-i) "ret" "" "") 0)))
+         (ok-fdmk (check-win64-fd-mkdirat p-fdmk))
+         (pmk-i (at p-palmk 0))
+         (i-pmk-c (find-x64-call pmk-i 0 (vec-len pmk-i) "rt_pal_mkdir"))
+         (ok-palmk (win64-guard-before-p p-palmk 0 "cmp" "$-100" "%rdi" "jne" "$-38" nil i-pmk-c)))
+    (and ok-app ok-pal ok-open ok-openat ok-fstatat ok-fdmk ok-palmk)))
+
+;; Locate a GNU `objdump` binary whose `--info` contains `target-tag`, or nil.
+(def- find-gnu-objdump ((cands (list str)) (target-tag str)) -> (? str) (!fs-ro !exec)
+  (if (null cands)
+    nil
+    (let* ((c (car cands))
+           (p (if (s/contains c "/") (if (sh/file-p c) c nil) (sh/which c))))
+      (if (null p)
+        (find-gnu-objdump (cdr cands) target-tag)
+        (let ((ri (sys-exec (list p "--info") "")))
+          (if (and (fx= (nth 0 ri) 0) (s/contains (nth 1 ri) target-tag))
+            p
+            (find-gnu-objdump (cdr cands) target-tag)))))))
+
+;; Locate an `llvm-objdump` binary via `LLVM_OBJDUMP`, `PATH`, or `/opt/llvm/bin/llvm-objdump`, or nil.
+(def- find-llvm-objdump () -> (? str) (!fs-ro !exec)
+  (find-llvm-objdump-loop
+    (list (sh/getenv "LLVM_OBJDUMP") "llvm-objdump" "/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
+
+;; Probe each LLVM objdump candidate with `--version` containing `"LLVM"`.
+(def- find-llvm-objdump-loop ((cands (list any))) -> (? str) (!fs-ro !exec)
+  (if (null cands)
+    nil
+    (let* ((c (car cands))
+           (p (cond
+                ((not (stringp c)) nil)
+                ((fx= (len c) 0) nil)
+                ((s/contains c "/") (if (sh/file-p c) c nil))
+                (t (sh/which c)))))
+      (if (null p)
+        (find-llvm-objdump-loop (cdr cands))
+        (let ((rv (sys-exec (list p "--version") "")))
+          (if (and (fx= (nth 0 rv) 0) (s/contains (cat (nth 1 rv) (nth 2 rv)) "LLVM"))
+            p
+            (find-llvm-objdump-loop (cdr cands))))))))
+
+;; Run Win64 COFF disassembly checks on BOTH GNU `objdump` and LLVM `llvm-objdump` when available.
 (def- check-win64-disasm ((st (pair i64 i64)) (wobj str)) -> (pair i64 i64) (!io !fs-ro !exec)
-  (let ((od (sh/which "objdump")))
-    (if (null od)
-      (pfd-skip st "Win64 COFF disassembly (append-file + fd-open/fd-openat)" "objdump not found")
-      (let* ((r (pfd-run "objdump -d win64.obj" (list od "-d" wobj)))
-             (dis (nth 1 r))
-             (l-app (s/split-lines (extract-disasm-fn dis "rt_b_append_file")))
-             (l-pal (s/split-lines (extract-disasm-fn dis "rt_pal_sys_openat")))
-             (l-open (s/split-lines (extract-disasm-fn dis "rt_b_fd_open")))
-             (l-openat (s/split-lines (extract-disasm-fn dis "rt_b_fd_openat")))
-             (l-fstatat (s/split-lines (extract-disasm-fn dis "rt_b_fd_fstatat")))
-             (fn-pal-fsat (extract-disasm-fn dis "rt_pal_sys_fstatat"))
-             (i-app-f (disasm-find-line l-app 0 "$0xa0441" ""))
-             (i-app-c (disasm-find-line l-app 0 "call" "<rt_pal_sys_openat>"))
-             (ok-app (and (fx= (nth 0 r) 0) (fx>= i-app-f 0) (fx< i-app-f i-app-c)))
-             (fn-pal (extract-disasm-fn dis "rt_pal_sys_openat"))
-             (ok-pal (and (not (s/contains fn-pal "fff7f8bc"))
-                          (not (s/contains fn-pal "fff7f9bc"))
-                          (win64-guard-before-call-p l-pal 0 "cmp" "$0xffffffffffffff9c" "jne"
-                            "$0xffffffffffffffda" "<rt_pal_open>")))
-             (ok-open (and (win64-guard-before-call-p l-open 0 "test" "$0xfffffffffffffc00" "jne"
-                             "$0xffffffffffffffda" "<rt_pal_sys_openat>")
-                           (win64-guard-before-call-p l-open 0 "test" "$0xfffffffffff7f9bc" "jne"
-                             "$0xffffffffffffffda" "<rt_pal_sys_openat>")))
-             (i-w1f (disasm-find-line l-openat 0 "call" "<rt_w1f_flags>"))
-             (ok-openat (and (fx>= i-w1f 0)
-                             (win64-guard-before-call-p l-openat 0 "cmp" "$0x7fffffff" "ja"
-                               "$0xfffffffffffffff7" "<rt_w1f_flags>")
-                             (win64-guard-before-call-p l-openat 0 "test" "$0xfffffffffffffc00" "jne"
-                               "$0xffffffffffffffea" "<rt_w1f_flags>")
-                             (win64-guard-before-call-p l-openat i-w1f "cmp" "$0xffffffffffffff9c" "jne"
-                               "$0xffffffffffffffda" "<rt_pal_sys_openat>")
-                             (win64-guard-before-call-p l-openat i-w1f "test" "$0xfffffffffff7f9bc" "jne"
-                               "$0xffffffffffffffda" "<rt_pal_sys_openat>")))
-             (ok-fstatat (and (win64-guard-before-call-p l-fstatat 0 "cmp" "$0x7fffffff" "ja"
-                                "$0xfffffffffffffff7" "<rt_pal_sys_fstatat>")
-                              (win64-guard-before-call-p l-fstatat 0 "cmp" "$0x1" "jne"
-                                "$0xffffffffffffffea" "<rt_pal_sys_fstatat>")
-                              (s/contains fn-pal-fsat "$0xffffffffffffffda")
-                              (s/contains fn-pal-fsat "ret"))))
-        (pfd-chk st "Win64 COFF disassembly (append-file + fd-open/fd-openat/fd-fstatat ordered guards + -ENOSYS)"
-          (and ok-app ok-pal ok-open ok-openat ok-fstatat))))))
+  (let* ((god (find-gnu-objdump (list "/usr/local/bin/objdump" "objdump") "pe-x86-64"))
+         (lod (find-llvm-objdump)))
+    (if (and (null god) (null lod))
+      (pfd-skip st "Win64 COFF disassembly (GNU + LLVM)" "neither GNU objdump nor llvm-objdump found")
+      (let* ((s1 (if (null god)
+                   st
+                   (let ((r (pfd-run "GNU objdump -d win64.obj" (list god "-d" wobj))))
+                     (pfd-chk st "Win64 COFF disassembly via GNU objdump (openat, fd-mkdirat -38, rt_pal_sys_mkdirat)"
+                       (and (fx= (nth 0 r) 0) (check-win64-disasm-text (nth 1 r)))))))
+             (s2 (if (null lod)
+                   s1
+                   (let ((r (pfd-run "LLVM llvm-objdump -d win64.obj" (list lod "-d" wobj))))
+                     (pfd-chk s1 "Win64 COFF disassembly via LLVM llvm-objdump (openat, fd-mkdirat -38, rt_pal_sys_mkdirat)"
+                       (and (fx= (nth 0 r) 0) (check-win64-disasm-text (nth 1 r))))))))
+        s2))))
+
+;; Return true iff `m` is an AArch64 control-transfer instruction.
+(def- a64-ctrl-p ((m str)) -> bool
+  (or (equal m "b") (equal m "bl") (equal m "br") (equal m "blr") (equal m "ret")
+      (equal m "retaa") (equal m "retab") (equal m "cbz") (equal m "cbnz")
+      (equal m "tbz") (equal m "tbnz") (and (fx>= (len m) 2) (equal (sub m 0 2) "b."))))
+
+;; Return true iff `m` is any AArch64 memory-writing instruction (`st*`, LSE atomics, `dc`).
+(def- a64-mem-write-p ((m str)) -> bool
+  (or (s/starts-with m "st") (s/starts-with m "swp") (s/starts-with m "cas")
+      (s/starts-with m "ldadd") (s/starts-with m "ldclr") (s/starts-with m "ldeor")
+      (s/starts-with m "ldset") (s/starts-with m "ldsmax") (s/starts-with m "ldsmin")
+      (s/starts-with m "ldumax") (s/starts-with m "ldumin") (equal m "dc")))
+
+;; Return true iff `r` is an AArch64 callee-saved 64-bit register (`x19`..`x28`).
+(def- a64-callee-saved-x-p ((r str)) -> bool
+  (or (equal r "x19") (equal r "x20") (equal r "x21") (equal r "x22") (equal r "x23")
+      (equal r "x24") (equal r "x25") (equal r "x26") (equal r "x27") (equal r "x28")))
+
+;; Parse signed byte offset from normalized `[base]` or `[base,#off]` (optional trailing `!`), or nil.
+(def- a64-parse-slot-off ((slot str) (base str)) -> (? i64)
+  (let* ((s (if (s/ends-with slot "!") (sub slot 0 (fx- (len slot) 1)) slot))
+         (exact (cat "[" base "]"))
+         (pfx (cat "[" base ",#")))
+    (cond
+      ((equal s exact) 0)
+      ((and (s/starts-with s pfx) (s/ends-with s "]"))
+       (s/parse-int-strict (sub s (len pfx) (fx- (len s) 1))))
+      (t nil))))
+
+;; Format normalized `[base]` or `[base,#off]`.
+(def- a64-fmt-slot ((base str) (off i64)) -> str
+  (if (fx= off 0) (cat "[" base "]") (cat "[" base ",#" (str off) "]")))
+
+;; Map an `[x29,#off]` slot to its `[sp,#(frame-sz + off)]` alias, or `""`.
+(def- a64-fp-sp-alias ((fp-slot str) (frame-sz i64)) -> str
+  (if (fx<= frame-sz 0)
+    ""
+    (if-some (off (a64-parse-slot-off fp-slot "x29"))
+      (a64-fmt-slot "sp" (fx+ frame-sz off))
+      "")))
+
+;; Return true iff operand `op` matches `fp-slot` or its non-empty `sp-alias`.
+(def- a64-slot-match-p ((op str) (fp-slot str) (sp-alias str)) -> bool
+  (or (equal op fp-slot) (and (fx> (len sp-alias) 0) (equal op sp-alias))))
+
+;; Return true iff two `[base,#off]` slots overlap given store width `w` bytes against an 8-byte target slot.
+(def- a64-slot-overlap-base-p ((mem str) (w i64) (tslot str) (base str)) -> bool
+  (if (fx= (len tslot) 0)
+    nil
+    (if-some (mo (a64-parse-slot-off mem base))
+      (if-some (to (a64-parse-slot-off tslot base))
+        (and (fx< mo (fx+ to 8)) (fx< to (fx+ mo w)))
+        nil)
+      nil)))
+
+;; Return true iff memory-writing instruction `ins` overlaps `fp-slot` or `sp-alias` (or is an unanalyzable atomic).
+(def- a64-store-hits-slot-p ((ins (vec any)) (fp-slot str) (sp-alias str)) -> bool
+  (let ((m (at ins 1)))
+    (if (not (a64-mem-write-p m))
+      nil
+      (let* ((is-pair (or (equal m "stp") (equal m "stnp")))
+             (is-xr (or (equal m "stxr") (equal m "stlxr") (equal m "stxrb") (equal m "stxrh")))
+             (mem (cond ((or is-pair is-xr) (insn-op ins 2))
+                        ((or (s/starts-with m "str") (s/starts-with m "stur") (s/starts-with m "stlr")) (insn-op ins 1))
+                        (t "")))
+             (w (if is-pair 16 8)))
+        (if (fx= (len mem) 0)
+          t
+          (or (a64-slot-overlap-base-p mem w fp-slot "x29")
+              (a64-slot-overlap-base-p mem w sp-alias "sp")))))))
+
+;; Return true iff AArch64 instruction `ins` writes register `xreg` (or its 32-bit `w` alias).
+(def- a64-writes-reg-p ((ins (vec any)) (xreg str)) -> bool
+  (let* ((m (at ins 1))
+         (wreg (a64-x-to-w xreg))
+         (op0 (insn-op ins 0))
+         (op1 (insn-op ins 1)))
+    (cond
+      ((or (fx= (len xreg) 0) (a64-ctrl-p m) (a64-mem-write-p m) (equal m "nop")
+           (equal m "cmp") (equal m "cmn") (equal m "tst") (equal m "ccmp") (equal m "ccmn"))
+       nil)
+      ((or (equal m "ldp") (equal m "ldnp"))
+       (or (equal op0 xreg) (equal op0 wreg) (equal op1 xreg) (equal op1 wreg)))
+      (t (or (equal op0 xreg) (equal op0 wreg))))))
+
+;; Return true iff AArch64 instruction `m` can fall through to `i + 1`.
+(def- a64-falls-through-p ((m str)) -> bool
+  (not (or (equal m "ret") (equal m "b") (equal m "br") (equal m "retaa") (equal m "retab"))))
+
+;; Return target instruction index of a direct AArch64 branch/call instruction, or -1 if none/unresolved.
+(def- a64-branch-target-idx ((ins (vec any)) (pc-map (map str i64))) -> i64
+  (let ((m (at ins 1)))
+    (cond
+      ((or (equal m "b") (equal m "bl") (and (fx>= (len m) 2) (equal (sub m 0 2) "b.")))
+       (pc-idx pc-map (op-branch-pc (insn-op ins 0))))
+      ((or (equal m "cbz") (equal m "cbnz"))
+       (pc-idx pc-map (op-branch-pc (insn-op ins 1))))
+      ((or (equal m "tbz") (equal m "tbnz"))
+       (pc-idx pc-map (op-branch-pc (insn-op ins 2))))
+      (t -1))))
+
+;; Return true iff `sym` is an allowed external `BRANCH26` symbol inside Darwin `rt_pal_dir_list_fd_result`.
+(def- a64-allowed-ext-reloc-p ((sym str)) -> bool
+  (or (equal sym "___error") (equal sym "_fdopendir") (equal sym "_readdir")
+      (equal sym "_closedir") (equal sym "_close") (equal sym "_mmap") (equal sym "_munmap")))
+
+;; Return true iff `cur` (`bl _closedir`) is immediately preceded by loading `dirp-slot` (or `dirp-sp`) into `x0`.
+(def- a64-closedir-arg-ok-p ((insns (vec any)) (cur i64) (dirp-slot str) (dirp-sp str)) -> bool
+  (and (fx> cur 0)
+       (let ((pr (at insns (fx- cur 1))))
+         (and (or (equal (at pr 1) "ldur") (equal (at pr 1) "ldr"))
+              (equal (insn-op pr 0) "x0")
+              (a64-slot-match-p (insn-op pr 1) dirp-slot dirp-sp)))))
+
+;; Return true iff straight-line entry starting at `i` calls `bl` with exact relocation `sym` (preserving `x0`/`x1`).
+(def- a64-entry-calls-reloc-p ((insns (vec any)) (relocs (map str str)) (i i64) (steps i64)
+                               (sym str) (keep-x0 bool) (keep-x1 bool)) -> bool
+  (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx<= steps 0))
+    nil
+    (let* ((ins (at insns i))
+           (m (at ins 1)))
+      (cond
+        ((equal m "bl") (equal (insn-reloc relocs ins) sym))
+        ((a64-ctrl-p m) nil)
+        ((and keep-x0 (a64-writes-reg-p ins "x0")) nil)
+        ((and keep-x1 (a64-writes-reg-p ins "x1")) nil)
+        (t (a64-entry-calls-reloc-p insns relocs (fx+ i 1) (fx- steps 1) sym keep-x0 keep-x1))))))
+
+;; Return true iff `bl` at `i-bl` either directly relocates to `sym` or targets a local PAL wrapper calling `sym`.
+(def- a64-bl-wraps-reloc-p ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                            (i-bl i64) (sym str) (keep-x0 bool) (keep-x1 bool)) -> bool
+  (if (or (fx< i-bl 0) (fx>= i-bl (vec-len insns)))
+    nil
+    (let ((ins (at insns i-bl)))
+      (cond
+        ((not (equal (at ins 1) "bl")) nil)
+        ((equal (insn-reloc relocs ins) sym) t)
+        (t (let ((t0 (pc-idx pc-map (op-branch-pc (insn-op ins 0)))))
+             (and (fx>= t0 0) (a64-entry-calls-reloc-p insns relocs t0 8 sym keep-x0 keep-x1))))))))
+
+;; Return true iff `bl` at `i-bl` wraps `_mmap` (allowing PAL flag-translation branches inside the small wrapper).
+(def- a64-bl-wraps-mmap-p ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str)) (i-bl i64)) -> bool
+  (if (or (fx< i-bl 0) (fx>= i-bl (vec-len insns)))
+    nil
+    (let ((ins (at insns i-bl)))
+      (cond
+        ((not (equal (at ins 1) "bl")) nil)
+        ((equal (insn-reloc relocs ins) "_mmap") t)
+        (t (let ((t0 (pc-idx pc-map (op-branch-pc (insn-op ins 0)))))
+             (and (fx>= t0 0) (a64-mmap-wrap-scan insns relocs t0 24))))))))
+
+;; Scan up to `steps` instructions of a local `_mmap` wrapper verifying `BRANCH26 _mmap` before any `ret`/`bl`.
+(def- a64-mmap-wrap-scan ((insns (vec any)) (relocs (map str str)) (i i64) (steps i64)) -> bool
+  (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx<= steps 0))
+    nil
+    (let* ((ins (at insns i))
+           (m (at ins 1)))
+      (cond
+        ((equal m "bl") (equal (insn-reloc relocs ins) "_mmap"))
+        ((or (equal m "ret") (equal m "br") (equal m "blr") (equal m "retaa") (equal m "retab")) nil)
+        (t (a64-mmap-wrap-scan insns relocs (fx+ i 1) (fx- steps 1)))))))
+
+;; Verify out-of-line stack-overflow trap stub (`adrp x0, ...; add x0, x0, ...; b <throw>`) outside `[fn-lo, fn-hi]`.
+(def- a64-stack-trap-stub-p ((insns (vec any)) (pc-map (map str i64)) (sym-map (map str str))
+                             (i-trap i64) (fn-lo i64) (fn-hi i64)) -> bool
+  (let ((n (vec-len insns)))
+    (if (or (fx< i-trap 0) (fx>= (fx+ i-trap 2) n)
+            (and (fx>= i-trap fn-lo) (fx<= i-trap fn-hi)))
+      nil
+      (let* ((a0 (at insns i-trap))
+             (a1 (at insns (fx+ i-trap 1)))
+             (a2 (at insns (fx+ i-trap 2)))
+             (i-thr (if (equal (at a2 1) "b") (pc-idx pc-map (op-branch-pc (insn-op a2 0))) -1)))
+        (and (has sym-map (at a0 0))
+             (equal (at a0 1) "adrp") (equal (insn-op a0 0) "x0")
+             (equal (at a1 1) "add") (equal (insn-op a1 0) "x0") (equal (insn-op a1 1) "x0")
+             (fx>= i-thr 0) (fx< i-thr n)
+             (or (fx< i-thr fn-lo) (fx> i-thr fn-hi))
+             (has sym-map (at (at insns i-thr) 0))
+             (equal (at (at insns i-thr) 1) "stp"))))))
+
+;; Bounded O(1) verification that local errno-mapper leaf `t0` stays outside `[fn-lo, fn-hi]`, never calls, and never stores.
+(def- a64-errno-mapper-leaf-p ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                               (sym-map (map str str)) (t0 i64) (fn-lo i64) (fn-hi i64)) -> bool
+  (and (fx>= t0 0) (fx< t0 (vec-len insns))
+       (or (fx< t0 fn-lo) (fx> t0 fn-hi))
+       (has sym-map (at (at insns t0) 0))
+       (a64-leaf-dfs insns pc-map relocs (list t0) (map) t0 (fx+ t0 512) fn-lo fn-hi 512)))
+
+;; Bounded DFS checking a small pure leaf helper (`no bl`, `no indirect br`, `no stores`, `no relocs`).
+(def- a64-leaf-dfs ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str)) (work (list i64))
+                    (vis (map i64 bool)) (lo i64) (hi i64) (fn-lo i64) (fn-hi i64) (budget i64)) -> bool
+  (cond
+    ((null work) t)
+    ((fx<= budget 0) nil)
+    (t (let ((cur (car work))
+             (rest (cdr work)))
+         (cond
+           ((has vis cur) (a64-leaf-dfs insns pc-map relocs rest vis lo hi fn-lo fn-hi budget))
+           ((or (fx< cur lo) (fx>= cur hi) (fx>= cur (vec-len insns))
+                (and (fx>= cur fn-lo) (fx<= cur fn-hi)))
+            nil)
+           (t (let* ((ins (at insns cur))
+                     (m (at ins 1))
+                     (vis2 (put vis cur t)))
+                (cond
+                  ((or (fx> (len (insn-reloc relocs ins)) 0) (a64-mem-write-p m)
+                       (equal m "bl") (equal m "br") (equal m "blr") (equal m "retaa") (equal m "retab"))
+                   nil)
+                  ((equal m "ret")
+                   (a64-leaf-dfs insns pc-map relocs rest vis2 lo hi fn-lo fn-hi (fx- budget 1)))
+                  ((equal m "b")
+                   (let ((tg (a64-branch-target-idx ins pc-map)))
+                     (and (fx>= tg 0)
+                          (a64-leaf-dfs insns pc-map relocs (cons tg rest) vis2 lo hi fn-lo fn-hi (fx- budget 1)))))
+                  ((a64-ctrl-p m)
+                   (let ((tg (a64-branch-target-idx ins pc-map)))
+                     (and (fx>= tg 0)
+                          (a64-leaf-dfs insns pc-map relocs (push-succs2 rest (fx+ cur 1) tg)
+                            vis2 lo hi fn-lo fn-hi (fx- budget 1)))))
+                  (t (a64-leaf-dfs insns pc-map relocs (cons (fx+ cur 1) rest)
+                       vis2 lo hi fn-lo fn-hi (fx- budget 1)))))))))))
+
+;; Classify a `bl` instruction at `cur` into bitmask flags (bit2=rd, bit3=cl, bit4=bad-cl-arg, bit5=close, bit6=bad-bl).
+(def- a64-walk-bl-flags ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                         (sym-map (map str str)) (ctx (vec any)) (cur i64)) -> i64
+  (let* ((ins (at insns cur))
+         (rel (insn-reloc relocs ins))
+         (fn-lo (at ctx 2))
+         (fn-hi (at ctx 3))
+         (i-emap (at ctx 7))
+         (i-clw (at ctx 8))
+         (dirp-slot (at ctx 11))
+         (dirp-sp (at ctx 12))
+         (mode (at ctx 14)))
+    (if (fx> (len rel) 0)
+      (let* ((f0 (if (a64-allowed-ext-reloc-p rel) 0 64))
+             (f1 (if (equal rel "_readdir") (fxor f0 4) f0))
+             (f2 (if (equal rel "_closedir")
+                   (fxor (fxor f1 8) (if (a64-closedir-arg-ok-p insns cur dirp-slot dirp-sp) 0 16))
+                   f1)))
+        (if (equal rel "_close") (fxor f2 32) f2))
+      (let* ((t0 (pc-idx pc-map (op-branch-pc (insn-op ins 0))))
+             (in-fn (and (fx>= fn-hi 0) (fx>= t0 fn-lo) (fx<= t0 fn-hi)))
+             (is-sym (and (fx>= t0 0) (fx< t0 (vec-len insns)) (has sym-map (at (at insns t0) 0))))
+             (is-clw (or (and (fx>= i-clw 0) (fx= t0 i-clw))
+                         (and (fx>= t0 0) (not in-fn)
+                              (a64-bl-wraps-reloc-p insns pc-map relocs cur "_close" t nil))))
+             (bad-mode (cond
+                         ((fx= mode 2) (not (fx= t0 i-emap)))
+                         ((fx= mode 3) (not (or (fx= t0 i-emap) (and is-clw (fx= t0 i-clw)))))
+                         (t nil)))
+             (f0 (if (or (fx< t0 0) in-fn (not is-sym) bad-mode) 64 0)))
+        (if is-clw (fxor f0 32) f0)))))
+
+;; Check memory-write and register invariants at `cur`; returns bitmask (bit7=bad-store, bit11=fd-clobber).
+(def- a64-walk-store-flags ((insns (vec any)) (ctx (vec any)) (cur i64)) -> i64
+  (let* ((ins (at insns cur))
+         (m (at ins 1))
+         (i-tc (at ctx 4))
+         (i-cbz (at ctx 5))
+         (i-pre-err (at ctx 6))
+         (tc-slot (at ctx 9))
+         (tc-sp (at ctx 10))
+         (dirp-slot (at ctx 11))
+         (dirp-sp (at ctx 12))
+         (fd-reg (at ctx 13))
+         (mode (at ctx 14))
+         (fd-bad (if (and (fx= mode 2) (fx> cur i-tc) (a64-writes-reg-p ins fd-reg)) 2048 0)))
+    (if (not (a64-mem-write-p m))
+      fd-bad
+      (let ((st-bad
+              (cond
+                ((and (fx= mode 2) (fx> cur (fx+ i-tc 1)))
+                 (let ((op1 (insn-op ins 1)))
+                   (not (and (or (equal m "str") (equal m "stur"))
+                             (or (a64-slot-match-p op1 dirp-slot dirp-sp)
+                                 (and (fx> cur i-pre-err) (fx<= cur (fx+ i-pre-err 3))
+                                      (or (equal op1 "[x0]") (equal op1 "[x0,#0]"))))))))
+                ((and (fx= mode 1) (fx> cur (fx+ i-tc 1)))
+                 (or (a64-store-hits-slot-p ins tc-slot tc-sp)
+                     (and (fx> cur i-cbz) (a64-store-hits-slot-p ins dirp-slot dirp-sp))))
+                (t nil))))
+        (if st-bad (fxor fd-bad 128) fd-bad)))))
+
+;; Compute `(vec flags s1 s2)` for AArch64 instruction `cur` inside `a64-cfg-walk`.
+(def- a64-walk-step ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                     (sym-map (map str str)) (ctx (vec any)) (cur i64)) -> (vec i64)
+  (let* ((ins (at insns cur))
+         (m (at ins 1))
+         (i-entry (at ctx 0))
+         (fn-lo (at ctx 2))
+         (fn-hi (at ctx 3))
+         (i-tc (at ctx 4))
+         (f-st (a64-walk-store-flags insns ctx cur)))
+    (cond
+      ((fx= cur (fx+ i-entry 2)) (vec f-st (fx+ cur 1) -1))
+      ((equal m "ret") (vec (fxor f-st 2) -1 -1))
+      ((or (equal m "br") (equal m "blr") (equal m "retaa") (equal m "retab"))
+       (vec (fxor f-st 1) -1 -1))
+      ((equal m "bl")
+       (vec (fxor f-st (a64-walk-bl-flags insns pc-map relocs sym-map ctx cur)) (fx+ cur 1) -1))
+      ((a64-ctrl-p m)
+       (let* ((has-rel (fx> (len (insn-reloc relocs ins)) 0))
+              (t0 (if has-rel -1 (a64-branch-target-idx ins pc-map)))
+              (oob (or has-rel (fx< t0 0) (fx< t0 fn-lo) (and (fx>= fn-hi 0) (fx> t0 fn-hi))))
+              (back-pro (and (not oob) (fx> cur (fx+ i-tc 1)) (fx<= t0 (fx+ i-tc 1))))
+              (jump-cl (and (not oob) (equal (at (at insns t0) 1) "bl")
+                            (equal (insn-reloc relocs (at insns t0)) "_closedir")))
+              (fl (fxor f-st (fxor (if oob 1 0) (fxor (if back-pro 256 0) (if jump-cl 16 0))))))
+         (if (equal m "b")
+           (vec fl (if oob -1 t0) -1)
+           (vec fl (fx+ cur 1) (if oob -1 t0)))))
+      (t (vec f-st (fx+ cur 1) -1)))))
+
+;; Strictly O(N) tail-recursive worklist DFS over AArch64 CFG using O(1) FBIP `!u8-vec` visited array (zero `map-keys`).
+(def- a64-cfg-walk-loop ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                         (sym-map (map str str)) (ctx (vec any)) (work (list i64))
+                         (vis !u8-vec) (b1 i64) (b2 i64) (flags i64) (max-idx i64)) -> (pair (pair i64 i64) u8-vec)
+  (if (null work)
+    (cons (cons flags max-idx) vis)
+    (let ((cur (car work))
+          (rest (cdr work)))
+      (cond
+        ((fx= cur b1)
+         (a64-cfg-walk-loop insns pc-map relocs sym-map ctx rest vis b1 b2 (fxor flags 512) max-idx))
+        ((fx= cur b2)
+         (a64-cfg-walk-loop insns pc-map relocs sym-map ctx rest vis b1 b2 (fxor flags 1024) max-idx))
+        ((or (fx< cur 0) (fx>= cur (vec-len insns)))
+         (cons (cons (fxor flags 1) max-idx) vis))
+        ((fx= (u8-vec-ref vis cur) 1)
+         (a64-cfg-walk-loop insns pc-map relocs sym-map ctx rest vis b1 b2 flags max-idx))
+        (t (let* ((st (a64-walk-step insns pc-map relocs sym-map ctx cur))
+                  (fl2 (fxor flags (at st 0)))
+                  (mx2 (if (fx> cur max-idx) cur max-idx)))
+             (a64-cfg-walk-loop insns pc-map relocs sym-map ctx
+               (push-succs2 rest (at st 1) (at st 2))
+               (u8-vec-set vis cur 1) b1 b2 fl2 mx2)))))))
+
+;; Entry helper for strictly O(N) AArch64 CFG walk from `start` with up to two blocked indices `b1`/`b2`.
+(def- a64-cfg-walk ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                    (sym-map (map str str)) (ctx (vec any)) (start i64) (b1 i64) (b2 i64)) -> (pair (pair i64 i64) u8-vec)
+  (a64-cfg-walk-loop insns pc-map relocs sym-map ctx (list start)
+    (u8-vec-make (vec-len insns) 0) b1 b2 0 start))
+
+;; O(N) region-entry-closure scan: reject any outside instruction falling or branching into `vis` except `i-entry`.
+(def- a64-region-closure-ok-p ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                               (vis u8-vec) (i-entry i64) (k i64)) -> bool
+  (let ((n (vec-len insns)))
+    (cond
+      ((fx>= k n) t)
+      ((fx= (u8-vec-ref vis k) 1)
+       (a64-region-closure-ok-p insns pc-map relocs vis i-entry (fx+ k 1)))
+      (t
+       (let* ((ins (at insns k))
+              (m (at ins 1))
+              (bad-fall (and (fx< (fx+ k 1) n)
+                             (fx= (u8-vec-ref vis (fx+ k 1)) 1)
+                             (not (fx= (fx+ k 1) i-entry))
+                             (a64-falls-through-p m)))
+              (t0 (if (and (a64-ctrl-p m) (fx= (len (insn-reloc relocs ins)) 0))
+                    (a64-branch-target-idx ins pc-map)
+                    -1))
+              (bad-br (and (fx>= t0 0) (fx< t0 n) (fx= (u8-vec-ref vis t0) 1) (not (fx= t0 i-entry)))))
+         (if (or bad-fall bad-br)
+           nil
+           (a64-region-closure-ok-p insns pc-map relocs vis i-entry (fx+ k 1))))))))
+
+;; Verify straight-line AArch64 errno-zero store immediately after `bl ___error` at `i-err` and strictly before `i-call`.
+(def- a64-errno-zero-after-p ((insns (vec any)) (pc-map (map str i64)) (i-err i64) (i-call i64)) -> bool
+  (let ((n (vec-len insns)))
+    (if (or (fx< i-err 0) (fx<= i-call i-err) (fx>= (fx+ i-err 2) n))
+      nil
+      (let* ((a1 (at insns (fx+ i-err 1)))
+             (m1 (at a1 1)))
+        (cond
+          ((and (or (equal m1 "stur") (equal m1 "str")) (equal (insn-op a1 0) "wzr")
+                (or (equal (insn-op a1 1) "[x0]") (equal (insn-op a1 1) "[x0,#0]")))
+           (a64-no-ctrl-range-p insns (fx+ i-err 2) i-call))
+          ((and (equal m1 "cbz") (equal (insn-op a1 0) "x0") (fx< (fx+ i-err 3) n))
+           (let* ((i-skip (pc-idx pc-map (op-branch-pc (insn-op a1 1))))
+                  (a2 (at insns (fx+ i-err 2)))
+                  (m2 (at a2 1)))
+             (cond
+               ((and (or (equal m2 "stur") (equal m2 "str")) (equal (insn-op a2 0) "wzr")
+                     (or (equal (insn-op a2 1) "[x0]") (equal (insn-op a2 1) "[x0,#0]"))
+                     (fx= i-skip (fx+ i-err 3)) (fx<= i-skip i-call))
+                (a64-no-ctrl-range-p insns i-skip i-call))
+               ((and (equal m2 "mov") (equal (insn-op a2 1) "#0") (fx< (fx+ i-err 4) n)
+                     (fx= i-skip (fx+ i-err 4)) (fx<= i-skip i-call))
+                (let* ((wreg (a64-x-to-w (insn-op a2 0)))
+                       (a3 (at insns (fx+ i-err 3)))
+                       (m3 (at a3 1)))
+                  (and (fx> (len wreg) 0) (not (equal wreg "w0"))
+                       (or (equal m3 "stur") (equal m3 "str")) (equal (insn-op a3 0) wreg)
+                       (or (equal (insn-op a3 1) "[x0]") (equal (insn-op a3 1) "[x0,#0]"))
+                       (a64-no-ctrl-range-p insns i-skip i-call))))
+               (t nil))))
+          (t nil))))))
+
+;; Return true iff `insns[lo..hi)` contains zero AArch64 control-transfer instructions.
+(def- a64-no-ctrl-range-p ((insns (vec any)) (lo i64) (hi i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((a64-ctrl-p (at (at insns lo) 1)) nil)
+    (t (a64-no-ctrl-range-p insns (fx+ lo 1) hi))))
+
+;; Strict allowlisted AArch64 epilogue preserving `x0` through `ret`.
+(def- a64-epilogue-ret-p ((insns (vec any)) (i i64) (steps i64)) -> bool
+  (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx<= steps 0))
+    nil
+    (let* ((ins (at insns i))
+           (m (at ins 1))
+           (op0 (insn-op ins 0))
+           (op1 (insn-op ins 1)))
+      (cond
+        ((equal m "ret") t)
+        ((or (equal m "nop")
+             (and (equal m "mov") (equal op0 "sp") (equal op1 "x29"))
+             (and (equal m "add") (equal op0 "sp") (equal op1 "sp"))
+             (and (equal m "ldp") (not (equal op0 "x0")) (not (equal op0 "w0"))
+                  (not (equal op1 "x0")) (not (equal op1 "w0")))
+             (and (or (equal m "ldr") (equal m "ldur")) (not (equal op0 "x0")) (not (equal op0 "w0"))))
+         (a64-epilogue-ret-p insns (fx+ i 1) (fx- steps 1)))
+        (t nil)))))
+
+;; Verify AArch64 error return at `i`: optional `_munmap(buf-reg, post-cap-slot)` call, `lsl x0, err-reg, #3`, then allowlisted `ret`.
+(def- a64-block-tagged-err-ret-p ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                                  (i i64) (err-reg str) (buf-reg str) (cap-slot str) (cap-sp str)
+                                  (need-munmap bool)) -> bool
+  (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx= (len err-reg) 0))
+    nil
+    (let ((i-lsl (if need-munmap
+                   (a64-find-straight-munmap insns pc-map relocs i err-reg buf-reg cap-slot cap-sp 6 nil nil)
+                   i)))
+      (if (or (fx< i-lsl 0) (fx>= (fx+ i-lsl 1) (vec-len insns)))
+        nil
+        (let ((ls (at insns i-lsl))
+              (nx (at insns (fx+ i-lsl 1))))
+          (and (equal (at ls 1) "lsl") (equal (insn-op ls 0) "x0")
+               (equal (insn-op ls 1) err-reg) (equal (insn-op ls 2) "#3")
+               (if (equal (at nx 1) "b")
+                 (a64-epilogue-ret-p insns (pc-idx pc-map (op-branch-pc (insn-op nx 0))) 10)
+                 (a64-epilogue-ret-p insns (fx+ i-lsl 1) 10))))))))
+
+;; Walk straight-line to `_munmap(buf-reg, cap-slot)` wrapper `bl`, proving exact `x0`/`x1` provenance and preserving `err-reg`.
+(def- a64-find-straight-munmap ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                                (i i64) (err-reg str) (buf-reg str) (cap-slot str) (cap-sp str)
+                                (steps i64) (got-x0 bool) (got-x1 bool)) -> i64
+  (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx<= steps 0) (fx= (len buf-reg) 0) (fx= (len cap-slot) 0))
+    -1
+    (let* ((ins (at insns i))
+           (m (at ins 1))
+           (op0 (insn-op ins 0))
+           (op1 (insn-op ins 1)))
+      (cond
+        ((equal m "bl")
+         (if (and got-x0 got-x1 (a64-bl-wraps-reloc-p insns pc-map relocs i "_munmap" t t)) (fx+ i 1) -1))
+        ((or (a64-ctrl-p m) (a64-writes-reg-p ins err-reg)) -1)
+        ((and (equal m "mov") (equal op0 "x0") (equal op1 buf-reg))
+         (a64-find-straight-munmap insns pc-map relocs (fx+ i 1) err-reg buf-reg cap-slot cap-sp (fx- steps 1) t got-x1))
+        ((and (or (equal m "ldur") (equal m "ldr")) (equal op0 "x1") (a64-slot-match-p op1 cap-slot cap-sp))
+         (a64-find-straight-munmap insns pc-map relocs (fx+ i 1) err-reg buf-reg cap-slot cap-sp (fx- steps 1) got-x0 t))
+        ((or (a64-writes-reg-p ins "x0") (a64-writes-reg-p ins "x1") (a64-writes-reg-p ins buf-reg)) -1)
+        (t (a64-find-straight-munmap insns pc-map relocs (fx+ i 1) err-reg buf-reg cap-slot cap-sp
+             (fx- steps 1) got-x0 got-x1))))))
+
+;; Verify straight-line AArch64 clear of `tc + 65520` at exact index `i`:
+;; `ldur <r>, <tc-slot>`, `add <a>, <r>, #15, lsl #12`, `str xzr, [<a>,#4080]`.
+(def- a64-tc65520-clear-at-p ((insns (vec any)) (i i64) (tc-slot str)) -> bool
+  (if (or (fx< i 0) (fx>= (fx+ i 2) (vec-len insns)) (fx= (len tc-slot) 0))
+    nil
+    (let* ((i0 (at insns i))
+           (i1 (at insns (fx+ i 1)))
+           (i2 (at insns (fx+ i 2)))
+           (r0 (insn-op i0 0))
+           (r1 (insn-op i1 0)))
+      (and (equal (at i0 1) "ldur") (equal (insn-op i0 1) tc-slot)
+           (equal (at i1 1) "add") (equal (insn-op i1 1) r0)
+           (equal (insn-op i1 2) "#15") (equal (insn-op i1 3) "lsl #12")
+           (equal (at i2 1) "str") (equal (insn-op i2 0) "xzr")
+           (equal (insn-op i2 1) (cat "[" r1 ",#4080]"))))))
+
+;; Verify straight-line AArch64 instructions from `i` pass through `i-cl - 1` (`ldur x0, dirp`) to `_closedir` without clobbering `err-reg`.
+(def- a64-straight-to-closedir-p ((insns (vec any)) (i i64) (i-cl i64) (err-reg str)) -> bool
+  (cond
+    ((or (fx< i 0) (fx> i (fx- i-cl 1)) (fx> (fx- i-cl i) 4)) nil)
+    (t (a64-straight-to-closedir-loop insns i i-cl err-reg))))
+
+;; Walk `insns[i..i-cl)` checking zero control flow and zero writes to `err-reg` (both `xN` and `wN`).
+(def- a64-straight-to-closedir-loop ((insns (vec any)) (i i64) (i-cl i64) (err-reg str)) -> bool
+  (if (fx= i i-cl)
+    t
+    (let ((ins (at insns i)))
+      (if (or (a64-ctrl-p (at ins 1))
+              (equal (insn-op ins 0) err-reg)
+              (equal (insn-op ins 0) (a64-x-to-w err-reg)))
+        nil
+        (a64-straight-to-closedir-loop insns (fx+ i 1) i-cl err-reg)))))
+
+;; Walk straight-line AArch64 exit merge block at `i`, verifying `buf-reg` reload from `loop-buf-slot`,
+;; `cap` copy from `loop-cap-slot` to `post-cap-slot`, optional `mov err-reg, want-err`, and `b` to `i-cl - 1`.
+(def- a64-exit-merge-walk ((insns (vec any)) (pc-map (map str i64)) (i i64) (steps i64)
+                           (err-reg str) (i-cl i64) (want-err str) (mp (vec str))
+                           (saw-err bool) (saw-buf bool) (cap-tmp str) (saw-cap bool)) -> bool
+  (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx<= steps 0))
+    nil
+    (let* ((ins (at insns i))
+           (m (at ins 1))
+           (op0 (insn-op ins 0))
+           (op1 (insn-op ins 1))
+           (buf-reg (at mp 0))
+           (p-cap (at mp 1))
+           (p-cap-sp (at mp 2))
+           (l-buf (at mp 3))
+           (l-buf-sp (at mp 4))
+           (l-cap (at mp 5))
+           (l-cap-sp (at mp 6)))
+      (cond
+        ((equal m "b")
+         (let ((it (pc-idx pc-map (op-branch-pc op0))))
+           (and saw-buf saw-cap (or (fx= (len want-err) 0) saw-err)
+                (a64-straight-to-closedir-p insns it i-cl err-reg))))
+        ((a64-ctrl-p m) nil)
+        ((and (fx> (len want-err) 0) (equal m "mov") (equal op0 err-reg) (equal op1 want-err))
+         (a64-exit-merge-walk insns pc-map (fx+ i 1) (fx- steps 1) err-reg i-cl want-err mp
+           t saw-buf (if (equal op0 cap-tmp) "" cap-tmp) saw-cap))
+        ((a64-writes-reg-p ins err-reg) nil)
+        ((and (or (equal m "ldr") (equal m "ldur")) (equal op0 buf-reg) (a64-slot-match-p op1 l-buf l-buf-sp))
+         (a64-exit-merge-walk insns pc-map (fx+ i 1) (fx- steps 1) err-reg i-cl want-err mp
+           saw-err t (if (equal op0 cap-tmp) "" cap-tmp) saw-cap))
+        ((a64-writes-reg-p ins buf-reg) nil)
+        ((and (equal m "mov") (fx> (len cap-tmp) 0) (equal op1 cap-tmp))
+         (a64-exit-merge-walk insns pc-map (fx+ i 1) (fx- steps 1) err-reg i-cl want-err mp
+           saw-err saw-buf op0 saw-cap))
+        ((and (fx> (len l-cap) 0) (or (equal m "ldr") (equal m "ldur")) (a64-slot-match-p op1 l-cap l-cap-sp))
+         (a64-exit-merge-walk insns pc-map (fx+ i 1) (fx- steps 1) err-reg i-cl want-err mp
+           saw-err saw-buf op0 saw-cap))
+        ((and (or (equal m "str") (equal m "stur")) (fx> (len cap-tmp) 0) (equal op0 cap-tmp)
+              (a64-slot-match-p op1 p-cap p-cap-sp))
+         (a64-exit-merge-walk insns pc-map (fx+ i 1) (fx- steps 1) err-reg i-cl want-err mp
+           saw-err saw-buf cap-tmp t))
+        ((and saw-cap (a64-store-hits-slot-p ins p-cap p-cap-sp)) nil)
+        (t (a64-exit-merge-walk insns pc-map (fx+ i 1) (fx- steps 1) err-reg i-cl want-err mp
+             saw-err saw-buf (if (and (fx> (len cap-tmp) 0) (a64-writes-reg-p ins cap-tmp)) "" cap-tmp) saw-cap))))))
+
+;; Verify AArch64 block at `pc` reloads staging buffer/cap, sets `<err-reg> = #-5`, and branches to `_closedir`.
+(def- a64-block-sets-eio-p ((insns (vec any)) (pc-map (map str i64)) (pc str)
+                            (err-reg str) (i-cl i64) (mp (vec str))) -> bool
+  (a64-exit-merge-walk insns pc-map (pc-idx pc-map pc) 14 err-reg i-cl "#-5" mp nil nil (at mp 7) nil))
+
+;; Verify AArch64 block at `pc` reloads staging buffer/cap, preserves `<err-reg>`, and branches to `_closedir`.
+(def- a64-block-jumps-closedir-p ((insns (vec any)) (pc-map (map str i64)) (pc str)
+                                  (err-reg str) (i-cl i64) (mp (vec str))) -> bool
+  (a64-exit-merge-walk insns pc-map (pc-idx pc-map pc) 14 err-reg i-cl "" mp nil nil (at mp 7) nil))
+
+;; Scan backwards from `i` (stopping at `ret`) for saved TC slot (`ldur <r>, [x28]; stur <r>, <slot>`).
+(def- a64-find-tc-slot-back ((insns (vec any)) (i i64)) -> (pair i64 str)
+  (if (fx< i 0)
+    (cons -1 "")
+    (let* ((ins (at insns i))
+           (m (at ins 1)))
+      (cond
+        ((equal m "ret") (cons -1 ""))
+        ((and (equal m "ldur") (equal (insn-op ins 1) "[x28]") (fx< (fx+ i 1) (vec-len insns)))
+         (let* ((r (insn-op ins 0))
+                (nxt (at insns (fx+ i 1))))
+           (if (and (equal (at nxt 1) "stur") (equal (insn-op nxt 0) r))
+             (cons i (insn-op nxt 1))
+             (a64-find-tc-slot-back insns (fx- i 1)))))
+        (t (a64-find-tc-slot-back insns (fx- i 1)))))))
+
+;; Verify straight-line prologue `insns[i..i-tc)` has zero control flow, saves `x0` -> `fd-reg`, and captures `frame-sz`.
+(def- a64-w2-verify-prologue ((insns (vec any)) (i i64) (i-tc i64) (fd-reg str)
+                           (frame-sz i64) (saw-fd bool) (clob-x0 bool)) -> i64
+  (if (fx>= i i-tc)
+    (if (and saw-fd (fx> frame-sz 0)) frame-sz -1)
+    (let* ((ins (at insns i))
+           (m (at ins 1))
+           (op0 (insn-op ins 0))
+           (op1 (insn-op ins 1))
+           (op2 (insn-op ins 2)))
+      (cond
+        ((a64-ctrl-p m) -1)
+        ((and (equal m "sub") (equal op0 "sp") (equal op1 "sp") (s/starts-with op2 "#"))
+         (let ((sz (if-some (v (s/parse-int-strict (sub op2 1 (len op2)))) v -1)))
+           (a64-w2-verify-prologue insns (fx+ i 1) i-tc fd-reg sz saw-fd clob-x0)))
+        ((and (equal m "mov") (equal op0 fd-reg) (equal op1 "x0"))
+         (if clob-x0 -1 (a64-w2-verify-prologue insns (fx+ i 1) i-tc fd-reg frame-sz t clob-x0)))
+        ((and saw-fd (a64-writes-reg-p ins fd-reg)) -1)
+        ((and (not saw-fd) (a64-writes-reg-p ins "x0"))
+         (a64-w2-verify-prologue insns (fx+ i 1) i-tc fd-reg frame-sz saw-fd t))
+        (t (a64-w2-verify-prologue insns (fx+ i 1) i-tc fd-reg frame-sz saw-fd clob-x0))))))
+
+;; Locate function entry (`ldr x16, [x28,#504]; cmp sp, x16; b.ls <trap>`) before `i-tc`; returns `#(i-entry i-trap frame-sz)`.
+(def- a64-find-fn-entry-loop ((insns (vec any)) (pc-map (map str i64)) (i i64) (lo i64)
+                              (i-tc i64) (fd-reg str)) -> (vec i64)
+  (if (fx< i lo)
+    (vec -1 -1 -1)
+    (let* ((a0 (at insns i))
+           (a1 (at insns (fx+ i 1)))
+           (a2 (at insns (fx+ i 2))))
+      (cond
+        ((equal (at a0 1) "ret") (vec -1 -1 -1))
+        ((and (equal (at a0 1) "ldr") (equal (insn-op a0 0) "x16") (equal (insn-op a0 1) "[x28,#504]")
+              (equal (at a1 1) "cmp") (equal (insn-op a1 0) "sp") (equal (insn-op a1 1) "x16")
+              (equal (at a2 1) "b.ls"))
+         (let ((i-trap (pc-idx pc-map (op-branch-pc (insn-op a2 0))))
+               (fsz (a64-w2-verify-prologue insns (fx+ i 3) i-tc fd-reg -1 nil nil)))
+           (if (and (fx>= i-trap 0) (fx> fsz 0)) (vec i i-trap fsz) (vec -1 -1 -1))))
+        (t (a64-find-fn-entry-loop insns pc-map (fx- i 1) lo i-tc fd-reg))))))
+
+;; Entry wrapper locating Darwin function entry, stack-guard trap target, and stack frame size.
+(def- a64-find-fn-entry ((insns (vec any)) (pc-map (map str i64)) (i-tc i64) (fd-reg str)) -> (vec i64)
+  (if (or (fx< i-tc 3) (not (a64-callee-saved-x-p fd-reg)))
+    (vec -1 -1 -1)
+    (a64-find-fn-entry-loop insns pc-map (fx- i-tc 3) (if (fx> i-tc 32) (fx- i-tc 32) 0) i-tc fd-reg)))
+
+;; Verify strictly O(N) entry-rooted CFG dominance, out-of-line stack trap, region-entry closure,
+;; verified external/helper `bl` discipline, and pre-clear saved-TC slot integrity; returns updated `cfg-ctx` or nil.
+(def- check-darwin-clear-dominance ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                                    (sym-map (map str str)) (ctx0 (vec any)) (i-fdop i64)
+                                    (i-succ i64) (i-ffail i64) (i-rd i64) (i-cl i64)) -> any
+  (let* ((i-entry (at ctx0 0))
+         (i-trap (at ctx0 1))
+         (i-tc (at ctx0 4))
+         (i-emap (at ctx0 7))
+         (i-close (fx+ i-ffail 4))
+         (r0 (a64-cfg-walk insns pc-map relocs sym-map ctx0 i-entry -1 -1))
+         (f0 (car (car r0)))
+         (fn-hi (cdr (car r0)))
+         (vis-all (cdr r0))
+         (ctx1 (vec-set (vec-set ctx0 3 fn-hi) 14 1))
+         (ctx2 (vec-set ctx1 14 2))
+         (ctx3 (vec-set ctx1 14 3))
+         (ok-span (and (fx= (fxand f0 1) 0) (fx>= fn-hi i-entry)
+                       (vis-has-p vis-all i-tc) (vis-has-p vis-all i-fdop) (vis-has-p vis-all i-succ)
+                       (vis-has-p vis-all i-ffail) (vis-has-p vis-all i-rd) (vis-has-p vis-all i-cl)
+                       (a64-stack-trap-stub-p insns pc-map sym-map i-trap i-entry fn-hi)
+                       (a64-errno-mapper-leaf-p insns pc-map relocs sym-map i-emap i-entry fn-hi)
+                       (a64-region-closure-ok-p insns pc-map relocs vis-all i-entry 0))))
+    (if (not ok-span)
+      nil
+      (let* ((rb (a64-cfg-walk insns pc-map relocs sym-map ctx1 i-entry -1 -1))
+             (fb (car (car rb)))
+             (r-ns (a64-cfg-walk insns pc-map relocs sym-map ctx3 i-entry i-succ -1))
+             (f-ns (car (car r-ns)))
+             (v-ns (cdr r-ns))
+             (r-nf (a64-cfg-walk insns pc-map relocs sym-map ctx1 i-entry i-ffail -1))
+             (f-nf (car (car r-nf)))
+             (v-nf (cdr r-nf))
+             (r-nb (a64-cfg-walk insns pc-map relocs sym-map ctx2 i-entry i-succ i-ffail))
+             (f-nb (car (car r-nb)))
+             (v-nb (cdr r-nb)))
+        (if (and (fx= (fxand fb (fxor 1 (fxor 16 (fxor 64 (fxor 128 256))))) 0)
+                 (fx= (fxand f-ns (fxor 1 (fxor 4 (fxor 8 (fxor 16 64))))) 0)
+                 (not (fx= (fxand f-ns 512) 0))
+                 (not (vis-has-p v-ns i-rd)) (not (vis-has-p v-ns i-cl))
+                 (vis-has-p v-ns i-ffail) (vis-has-p v-ns i-close)
+                 (fx= (fxand f-nf (fxor 1 (fxor 16 (fxor 32 64)))) 0)
+                 (not (fx= (fxand f-nf 512) 0))
+                 (not (vis-has-p v-nf i-close))
+                 (vis-has-p v-nf i-succ) (vis-has-p v-nf i-rd) (vis-has-p v-nf i-cl)
+                 (fx= (fxand f-nb (fxor 1 (fxor 2 (fxor 4 (fxor 8 (fxor 16 (fxor 32 (fxor 64 (fxor 128 (fxor 256 2048)))))))))) 0)
+                 (not (fx= (fxand f-nb 512) 0)) (not (fx= (fxand f-nb 1024) 0))
+                 (vis-has-p v-nb i-tc) (vis-has-p v-nb i-fdop))
+          ctx1
+          nil)))))
+
+;; Verify Darwin `fdopendir` EINTR backedge, pre-call errno zeroing, BOTH `tc + 65520` clears + full-function
+;; entry-rooted CFG dominance, failure `_close` target, and tagged failure return; returns `#(dirp-slot dirp-sp tc-slot frame-sz ctx i-succ)` or nil.
+(def- check-darwin-fdopendir-and-clears ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                                         (sym-map (map str str)) (i-fdop i64) (i-rd i64) (i-cl i64)) -> any
+  (let* ((n (vec-len insns))
+         (tc-pair (a64-find-tc-slot-back insns (fx- i-fdop 1)))
+         (i-tc (car tc-pair))
+         (tc-slot (cdr tc-pair))
+         (fd-reg (if (and (fx> i-fdop 0) (equal (at (at insns (fx- i-fdop 1)) 1) "mov")
+                          (equal (insn-op (at insns (fx- i-fdop 1)) 0) "x0"))
+                   (insn-op (at insns (fx- i-fdop 1)) 1)
+                   ""))
+         (ent (a64-find-fn-entry insns pc-map i-tc fd-reg))
+         (i-entry (at ent 0))
+         (i-trap (at ent 1))
+         (frame-sz (at ent 2))
+         (i-pre-err (find-a64-bl-reloc insns relocs (fx- i-fdop 10) i-fdop "___error"))
+         (ok-pre-z (a64-errno-zero-after-p insns pc-map i-pre-err i-fdop))
+         (dirp-reg (if (and (fx< (fx+ i-fdop 1) n) (equal (at (at insns (fx+ i-fdop 1)) 1) "mov")
+                            (equal (insn-op (at insns (fx+ i-fdop 1)) 1) "x0"))
+                     (insn-op (at insns (fx+ i-fdop 1)) 0)
+                     ""))
+         (i-fe (find-a64-bl-reloc insns relocs (fx+ i-fdop 1) (fx+ i-fdop 10) "___error"))
+         (i-fc (if (fx>= i-fe 0) (find-insn-range insns i-fe (fx+ i-fe 6) "cmp" "x0" "#4") -1))
+         (i-fb (fx+ i-fc 1))
+         (i-ft (if (and (fx>= i-fc 0) (fx< i-fb n) (equal (at (at insns i-fb) 1) "b.eq"))
+                 (pc-idx pc-map (op-branch-pc (insn-op (at insns i-fb) 0)))
+                 -1))
+         (ok-fdop-eintr (and (fx>= i-entry 0) (fx>= i-pre-err 0) ok-pre-z (fx>= i-ft 0)
+                             (or (fx= i-ft i-pre-err)
+                                 (and (fx< i-ft i-pre-err)
+                                      (equal (at (at insns i-ft) 1) "cbz")
+                                      (equal (insn-op (at insns i-ft) 0) dirp-reg)
+                                      (fx= (pc-idx pc-map (op-branch-pc (insn-op (at insns i-ft) 1))) i-pre-err)))))
+         (i-cbz (if (and (fx>= i-fb 0) (fx> (len dirp-reg) 0))
+                  (find-insn-range insns (fx+ i-fb 1) (fx+ i-fb 10) "cbz" dirp-reg "")
+                  -1))
+         (i-fneg (if (fx> i-cbz i-fb) (find-insn-range insns (fx+ i-fb 1) i-cbz "neg" "" "x0") -1))
+         (i-emap (if (and (fx> i-fneg 0) (equal (at (at insns (fx- i-fneg 1)) 1) "bl")
+                          (fx= (len (insn-reloc relocs (at insns (fx- i-fneg 1)))) 0))
+                   (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx- i-fneg 1)) 0)))
+                   -1))
+         (fdop-err-reg (if (fx>= i-fneg 0) (insn-op (at insns i-fneg) 0) ""))
+         (dirp-slot (if (and (fx> i-cbz 0)
+                             (equal (at (at insns (fx- i-cbz 1)) 1) "stur")
+                             (equal (insn-op (at insns (fx- i-cbz 1)) 0) dirp-reg))
+                      (insn-op (at insns (fx- i-cbz 1)) 1)
+                      ""))
+         (tc-sp (a64-fp-sp-alias tc-slot frame-sz))
+         (dirp-sp (a64-fp-sp-alias dirp-slot frame-sz))
+         (i-succ (fx+ i-cbz 1))
+         (i-ffail (if (fx>= i-cbz 0) (pc-idx pc-map (op-branch-pc (insn-op (at insns i-cbz) 1))) -1))
+         (i-clw (if (and (fx>= i-ffail 0) (fx< (fx+ i-ffail 4) n)
+                         (equal (at (at insns (fx+ i-ffail 4)) 1) "bl")
+                         (fx= (len (insn-reloc relocs (at insns (fx+ i-ffail 4)))) 0))
+                  (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx+ i-ffail 4)) 0)))
+                  -1))
+         (ok-disjoint (and (fx>= i-entry 0) (fx>= i-tc 0) (fx>= i-cbz 0) (fx< i-succ i-rd) (fx>= i-ffail 0)
+                           (fx> (len dirp-slot) 0) (not (equal dirp-slot tc-slot))
+                           (or (fx<= (fx+ i-succ 3) i-ffail) (fx<= (fx+ i-ffail 3) i-succ))))
+         (ok-ffail-close (and (fx>= i-ffail 0) (fx< (fx+ i-ffail 5) n) (fx> (len fd-reg) 0)
+                              (equal (at (at insns (fx+ i-ffail 3)) 1) "mov")
+                              (equal (insn-op (at insns (fx+ i-ffail 3)) 0) "x0")
+                              (equal (insn-op (at insns (fx+ i-ffail 3)) 1) fd-reg)
+                              (a64-bl-wraps-reloc-p insns pc-map relocs (fx+ i-ffail 4) "_close" t nil)
+                              (a64-block-tagged-err-ret-p insns pc-map relocs (fx+ i-ffail 5) fdop-err-reg "" "" "" nil)))
+         (ctx0 (vec i-entry i-trap i-entry -1 i-tc i-cbz i-pre-err i-emap i-clw
+                 tc-slot tc-sp dirp-slot dirp-sp fd-reg 0))
+         (ctx (if (and ok-fdop-eintr ok-disjoint ok-ffail-close
+                       (a64-tc65520-clear-at-p insns i-succ tc-slot)
+                       (a64-tc65520-clear-at-p insns i-ffail tc-slot))
+                (check-darwin-clear-dominance insns pc-map relocs sym-map ctx0 i-fdop i-succ i-ffail i-rd i-cl)
+                nil)))
+    (if (null ctx) nil (vec dirp-slot dirp-sp tc-slot frame-sz ctx i-succ))))
+
+;; Find first `bl` in `insns[lo..hi)` wrapping `_mmap`, or -1.
+(def- find-a64-mmap-wrap ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                          (i i64) (hi i64)) -> i64
+  (cond
+    ((fx>= i hi) -1)
+    ((and (equal (at (at insns i) 1) "bl") (a64-bl-wraps-mmap-p insns pc-map relocs i)) i)
+    (t (find-a64-mmap-wrap insns pc-map relocs (fx+ i 1) hi))))
+
+;; Find first `bl` in `insns[lo..hi)` wrapping `_munmap` (preserving `x0` and `x1`), or -1.
+(def- find-a64-munmap-wrap ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                            (i i64) (hi i64)) -> i64
+  (cond
+    ((fx>= i hi) -1)
+    ((and (equal (at (at insns i) 1) "bl") (a64-bl-wraps-reloc-p insns pc-map relocs i "_munmap" t t)) i)
+    (t (find-a64-munmap-wrap insns pc-map relocs (fx+ i 1) hi))))
+
+;; Return true iff `xreg` is not written in straight-line range `insns[lo..hi)`.
+(def- a64-w2-reg-unwritten-p ((insns (vec any)) (lo i64) (hi i64) (xreg str)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((a64-writes-reg-p (at insns lo) xreg) nil)
+    (t (a64-w2-reg-unwritten-p insns (fx+ lo 1) hi xreg))))
+
+;; Verify initial staging `mmap` allocation, OOM `_closedir(dirp-slot)` + tagged `-12` return, and capture
+;; `#(loop-cap-slot loop-cap-sp loop-buf-slot loop-buf-sp i-oom loop-cap-reg)` or nil.
+(def- check-darwin-init-mmap-oom ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                                  (i-succ i64) (i-rd-err i64) (dirp-slot str) (dirp-sp str)
+                                  (frame-sz i64)) -> any
+  (let* ((n (vec-len insns))
+         (i-mm (find-a64-mmap-wrap insns pc-map relocs (fx+ i-succ 3) i-rd-err))
+         (i-ble (if (fx>= i-mm 0) (find-insn-range insns (fx+ i-mm 1) i-rd-err "b.le" "" "") -1))
+         (i-bhi (if (fx>= i-ble 0) (find-insn-range insns (fx+ i-ble 1) i-rd-err "b.hi" "" "") -1))
+         (i-oom1 (if (fx>= i-ble 0) (pc-idx pc-map (op-branch-pc (insn-op (at insns i-ble) 0))) -1))
+         (i-oom2 (if (fx>= i-bhi 0) (pc-idx pc-map (op-branch-pc (insn-op (at insns i-bhi) 0))) -1))
+         (i-capm (if (fx>= i-bhi 0) (find-insn-range insns (fx+ i-bhi 1) i-rd-err "mov" "" "#65536") -1))
+         (cap-ir (if (fx>= i-capm 0) (insn-op (at insns i-capm) 0) ""))
+         (i-stp (if (fx>= i-bhi 0) (find-insn-range insns (fx+ i-bhi 1) i-rd-err "stp" "" "x0") -1))
+         (stp-op0 (if (fx>= i-stp 0) (insn-op (at insns i-stp) 0) ""))
+         (cap-slot (if (fx>= i-stp 0) (insn-op (at insns i-stp) 2) ""))
+         (cap-off (a64-parse-slot-off cap-slot "x29"))
+         (ok-oom (and (fx>= i-oom1 0) (fx= i-oom1 i-oom2) (fx< (fx+ i-oom1 4) n)
+                      (let ((o0 (at insns i-oom1))
+                            (o1 (at insns (fx+ i-oom1 1)))
+                            (o2 (at insns (fx+ i-oom1 2)))
+                            (o3 (at insns (fx+ i-oom1 3)))
+                            (o4 (at insns (fx+ i-oom1 4))))
+                        (and (or (equal (at o0 1) "ldur") (equal (at o0 1) "ldr"))
+                             (equal (insn-op o0 0) "x0")
+                             (a64-slot-match-p (insn-op o0 1) dirp-slot dirp-sp)
+                             (equal (at o1 1) "bl") (equal (insn-reloc relocs o1) "_closedir")
+                             (equal (at o2 1) "mov") (equal (insn-op o2 0) "x0") (equal (insn-op o2 1) "#-12")
+                             (equal (at o3 1) "lsl") (equal (insn-op o3 0) "x0")
+                             (equal (insn-op o3 1) "x0") (equal (insn-op o3 2) "#3")
+                             (if (equal (at o4 1) "b")
+                               (a64-epilogue-ret-p insns (pc-idx pc-map (op-branch-pc (insn-op o4 0))) 10)
+                               (a64-epilogue-ret-p insns (fx+ i-oom1 4) 10)))))))
+    (if (and ok-oom (fx> (len cap-ir) 0) (not (null cap-off)))
+      (let* ((l-buf (a64-fmt-slot "x29" (fx+ cap-off 8)))
+             (l-buf-sp (a64-fp-sp-alias l-buf frame-sz)))
+        (cond
+          ((equal stp-op0 cap-ir)
+           (let ((l-cap (a64-fmt-slot "x29" cap-off)))
+             (vec l-cap (a64-fp-sp-alias l-cap frame-sz) l-buf l-buf-sp i-oom1 "")))
+          ((and (equal stp-op0 "xzr") (a64-callee-saved-x-p cap-ir)
+                (a64-w2-reg-unwritten-p insns (fx+ i-capm 1) i-rd-err cap-ir))
+           (vec "" "" l-buf l-buf-sp i-oom1 cap-ir))
+          (t nil)))
+      nil)))
+
+;; Walk straight-line EOF merge/reload block `insns[lo..hi)` and extract `#(buf-reg post-cap-slot)`.
+(def- a64-eof-merge-extract ((insns (vec any)) (lo i64) (hi i64) (err-reg str)
+                             (l-buf str) (l-buf-sp str) (l-cap str) (l-cap-sp str)
+                             (l-cap-reg str) (tc-slot str) (dirp-slot str) (loads i64) (stores i64)
+                             (buf-reg str) (cap-tmp str) (p-cap str)) -> any
+  (if (fx>= lo hi)
+    (let ((ok-cnt (if (fx> (len l-cap-reg) 0) (and (fx>= loads 1) (fx>= stores 1)) (and (fx>= loads 3) (fx>= stores 2)))))
+      (if (and ok-cnt (a64-callee-saved-x-p buf-reg) (not (equal buf-reg err-reg))
+               (fx> (len p-cap) 0) (not (equal p-cap tc-slot)) (not (equal p-cap dirp-slot)))
+        (vec buf-reg p-cap)
+        nil))
+    (let* ((ins (at insns lo))
+           (m (at ins 1))
+           (op0 (insn-op ins 0))
+           (op1 (insn-op ins 1)))
+      (cond
+        ((or (a64-ctrl-p m) (equal m "neg") (a64-writes-reg-p ins err-reg)) nil)
+        ((and (equal m "mov") (fx> (len cap-tmp) 0) (equal op1 cap-tmp))
+         (a64-eof-merge-extract insns (fx+ lo 1) hi err-reg l-buf l-buf-sp l-cap l-cap-sp l-cap-reg
+           tc-slot dirp-slot loads stores (if (equal op0 buf-reg) "" buf-reg) op0 p-cap))
+        ((and (or (equal m "ldr") (equal m "ldur")) (a64-slot-match-p op1 l-buf l-buf-sp))
+         (a64-eof-merge-extract insns (fx+ lo 1) hi err-reg l-buf l-buf-sp l-cap l-cap-sp l-cap-reg
+           tc-slot dirp-slot (fx+ loads 1) stores op0 (if (equal op0 cap-tmp) "" cap-tmp) p-cap))
+        ((and (fx> (len l-cap) 0) (or (equal m "ldr") (equal m "ldur")) (a64-slot-match-p op1 l-cap l-cap-sp))
+         (a64-eof-merge-extract insns (fx+ lo 1) hi err-reg l-buf l-buf-sp l-cap l-cap-sp l-cap-reg
+           tc-slot dirp-slot (fx+ loads 1) stores (if (equal op0 buf-reg) "" buf-reg) op0 p-cap))
+        ((or (equal m "ldr") (equal m "ldur"))
+         (a64-eof-merge-extract insns (fx+ lo 1) hi err-reg l-buf l-buf-sp l-cap l-cap-sp l-cap-reg
+           tc-slot dirp-slot (fx+ loads 1) stores (if (equal op0 buf-reg) "" buf-reg)
+           (if (equal op0 cap-tmp) "" cap-tmp) p-cap))
+        ((and (or (equal m "str") (equal m "stur")) (fx> (len cap-tmp) 0) (equal op0 cap-tmp))
+         (a64-eof-merge-extract insns (fx+ lo 1) hi err-reg l-buf l-buf-sp l-cap l-cap-sp l-cap-reg
+           tc-slot dirp-slot loads (fx+ stores 1) buf-reg cap-tmp op1))
+        ((or (equal m "str") (equal m "stur"))
+         (a64-eof-merge-extract insns (fx+ lo 1) hi err-reg l-buf l-buf-sp l-cap l-cap-sp l-cap-reg
+           tc-slot dirp-slot loads (fx+ stores 1) buf-reg cap-tmp (if (equal op1 p-cap) "" p-cap)))
+        (t (a64-eof-merge-extract insns (fx+ lo 1) hi err-reg l-buf l-buf-sp l-cap l-cap-sp l-cap-reg
+             tc-slot dirp-slot loads stores (if (and (fx> (len buf-reg) 0) (a64-writes-reg-p ins buf-reg)) "" buf-reg)
+             (if (and (fx> (len cap-tmp) 0) (a64-writes-reg-p ins cap-tmp)) "" cap-tmp) p-cap))))))
+
+;; Return true iff `insns[i-gunm - 2..i-gunm)` passes `x0 = l-buf` and `x1 = l-cap` (slot `ldp` or reg `mov`).
+(def- a64-grow-munmap-args-ok-p ((insns (vec any)) (i-gunm i64) (l-buf str) (l-buf-sp str)
+                                 (l-cap str) (l-cap-sp str) (l-cap-reg str)) -> bool
+  (cond
+    ((fx<= i-gunm 0) nil)
+    ((fx= (len l-cap-reg) 0)
+     (let ((ld (at insns (fx- i-gunm 1))))
+       (and (equal (at ld 1) "ldp") (equal (insn-op ld 0) "x1")
+            (equal (insn-op ld 1) "x0") (a64-slot-match-p (insn-op ld 2) l-cap l-cap-sp))))
+    ((fx< i-gunm 2) nil)
+    (t
+     (let* ((a (at insns (fx- i-gunm 2)))
+            (b (at insns (fx- i-gunm 1)))
+            (buf-p (lambda ((in (vec any)))
+                     (and (or (equal (at in 1) "ldur") (equal (at in 1) "ldr"))
+                          (equal (insn-op in 0) "x0") (a64-slot-match-p (insn-op in 1) l-buf l-buf-sp))))
+            (cap-p (lambda ((in (vec any)))
+                     (and (equal (at in 1) "mov") (equal (insn-op in 0) "x1") (equal (insn-op in 1) l-cap-reg)))))
+       (or (and (buf-p a) (cap-p b)) (and (cap-p a) (buf-p b)))))))
+
+;; Verify grow-mmap OOM merge block + old-buffer `_munmap` and success-path `_munmap` provenance.
+(def- check-darwin-grow-and-succ-unmap ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                                        (i-rd i64) (i-eof i64) (i-cl i64) (fn-hi i64)
+                                        (err-reg str) (mp (vec str))) -> bool
+  (let* ((buf-reg (at mp 0))
+         (p-cap (at mp 1))
+         (p-cap-sp (at mp 2))
+         (l-buf (at mp 3))
+         (l-buf-sp (at mp 4))
+         (l-cap (at mp 5))
+         (l-cap-sp (at mp 6))
+         (l-cap-reg (at mp 7))
+         (i-gm (find-a64-mmap-wrap insns pc-map relocs (fx+ i-rd 1) i-eof))
+         (i-gble (if (fx>= i-gm 0) (find-insn-range insns (fx+ i-gm 1) (fx+ i-gm 8) "b.le" "" "") -1))
+         (i-gbhi (if (fx>= i-gble 0) (find-insn-range insns (fx+ i-gble 1) (fx+ i-gble 6) "b.hi" "" "") -1))
+         (i-goom1 (if (fx>= i-gble 0) (pc-idx pc-map (op-branch-pc (insn-op (at insns i-gble) 0))) -1))
+         (i-goom2 (if (fx>= i-gbhi 0) (pc-idx pc-map (op-branch-pc (insn-op (at insns i-gbhi) 0))) -1))
+         (ok-goom (and (fx>= i-goom1 0) (fx= i-goom1 i-goom2)
+                       (a64-exit-merge-walk insns pc-map i-goom1 14 err-reg i-cl "#-12" mp nil nil l-cap-reg nil)))
+         (i-gunm (if (and (fx>= i-gm 0) (fx> i-goom1 i-gm))
+                   (find-a64-munmap-wrap insns pc-map relocs (fx+ i-gm 1) i-goom1)
+                   -1))
+         (ok-gunm (a64-grow-munmap-args-ok-p insns i-gunm l-buf l-buf-sp l-cap l-cap-sp l-cap-reg))
+         (i-sunm (find-a64-munmap-wrap insns pc-map relocs (fx+ i-cl 2) (fx+ fn-hi 1)))
+         (ok-sunm (and (fx>= i-sunm 2)
+                       (fx= (a64-find-straight-munmap insns pc-map relocs (fx- i-sunm 2) ""
+                              buf-reg p-cap p-cap-sp 3 nil nil)
+                            (fx+ i-sunm 1)))))
+    (and ok-goom ok-gunm ok-sunm)))
+
+;; Verify Darwin `readdir` pre-call errno zeroing on EVERY incoming path (entry, EINTR, and normal loop backedge),
+;; saved `dirp` load into every `_readdir`/`_closedir`, OOM `_closedir`, and `_munmap` provenance; returns `#(err-reg mp)` or nil.
+(def- check-darwin-readdir-eof ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                                (sym-map (map str str)) (i-rd i64) (i-cl i64) (finfo (vec any))) -> any
+  (let* ((n (vec-len insns))
+         (dirp-slot (at finfo 0))
+         (dirp-sp (at finfo 1))
+         (tc-slot (at finfo 2))
+         (frame-sz (at finfo 3))
+         (ctx (at finfo 4))
+         (i-succ (at finfo 5))
+         (i-entry (at ctx 0))
+         (fn-hi (at ctx 3))
+         (i-rd-err (find-a64-bl-reloc insns relocs (fx- i-rd 8) i-rd "___error"))
+         (ok-rd-z (a64-errno-zero-after-p insns pc-map i-rd-err i-rd))
+         (ok-rd-dirp (and (fx> i-rd 0) (equal (at (at insns (fx- i-rd 1)) 1) "ldur")
+                          (equal (insn-op (at insns (fx- i-rd 1)) 0) "x0")
+                          (a64-slot-match-p (insn-op (at insns (fx- i-rd 1)) 1) dirp-slot dirp-sp)))
+         (ok-cl-dirp (a64-closedir-arg-ok-p insns i-cl dirp-slot dirp-sp))
+         (i-eof (if (and (fx< (fx+ i-rd 1) n) (equal (at (at insns (fx+ i-rd 1)) 1) "cbz")
+                         (equal (insn-op (at insns (fx+ i-rd 1)) 0) "x0"))
+                  (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx+ i-rd 1)) 1)))
+                  -1))
+         (i-re (if (fx>= i-eof 0) (find-a64-bl-reloc insns relocs i-eof (fx+ i-eof 4) "___error") -1))
+         (i-rc (if (fx>= i-re 0) (find-insn-range insns i-re (fx+ i-re 6) "cmp" "x0" "#4") -1))
+         (i-rb (fx+ i-rc 1))
+         (i-rt (if (and (fx>= i-rc 0) (fx< i-rb n) (equal (at (at insns i-rb) 1) "b.eq"))
+                 (pc-idx pc-map (op-branch-pc (insn-op (at insns i-rb) 0)))
+                 -1))
+         (r-e-no-rde (if (fx>= i-rd-err 0) (a64-cfg-walk insns pc-map relocs sym-map ctx i-entry i-rd-err -1) nil))
+         (r-l-no-rde (if (fx>= i-rd-err 0) (a64-cfg-walk insns pc-map relocs sym-map ctx (fx+ i-rd 1) i-rd-err -1) nil))
+         (r-n-no-rde (if (and (fx>= i-rd-err 0) (fx>= i-eof 0))
+                       (a64-cfg-walk insns pc-map relocs sym-map ctx (fx+ i-rd 2) i-rd-err i-eof)
+                       nil))
+         (ok-rd-dom (and (not (null r-e-no-rde)) (not (null r-l-no-rde)) (not (null r-n-no-rde))
+                         (fx= (fxand (car (car r-e-no-rde)) (fxor 1 4)) 0)
+                         (not (fx= (fxand (car (car r-e-no-rde)) 512) 0))
+                         (not (vis-has-p (cdr r-e-no-rde) i-rd))
+                         (fx= (fxand (car (car r-l-no-rde)) (fxor 1 4)) 0)
+                         (not (fx= (fxand (car (car r-l-no-rde)) 512) 0))
+                         (not (vis-has-p (cdr r-l-no-rde) i-rd))
+                         (fx= (fxand (car (car r-n-no-rde)) (fxor 1 4)) 0)
+                         (not (fx= (fxand (car (car r-n-no-rde)) 512) 0))
+                         (not (vis-has-p (cdr r-n-no-rde) i-rd))))
+         (ok-rd-eintr (and (fx>= i-rd-err 0) ok-rd-z ok-rd-dirp ok-cl-dirp (fx= i-rt i-rd-err) ok-rd-dom))
+         (mminfo (if ok-rd-eintr
+                   (check-darwin-init-mmap-oom insns pc-map relocs i-succ i-rd-err dirp-slot dirp-sp frame-sz)
+                   nil))
+         (i-cbz-eof (fx+ i-rb 1))
+         (i-eof-skip (if (and (fx>= i-rb 0) (fx< i-cbz-eof n)
+                              (equal (at (at insns i-cbz-eof) 1) "cbz")
+                              (equal (insn-op (at insns i-cbz-eof) 0) "x0"))
+                       (pc-idx pc-map (op-branch-pc (insn-op (at insns i-cbz-eof) 1)))
+                       -1))
+         (i-neg (if (fx>= i-eof-skip 0) (find-insn-range insns (fx+ i-cbz-eof 1) i-eof-skip "neg" "" "x0") -1))
+         (err-reg (if (fx>= i-neg 0) (insn-op (at insns i-neg) 0) ""))
+         (i-post-err (if (and (fx< (fx+ i-cl 1) n)
+                              (equal (at (at insns (fx+ i-cl 1)) 1) "cbnz")
+                              (equal (insn-op (at insns (fx+ i-cl 1)) 0) err-reg))
+                       (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx+ i-cl 1)) 1)))
+                       -1))
+         (l-cap-reg (if (null mminfo) "" (at mminfo 5)))
+         (mres (if (and (not (null mminfo)) (fx> (len err-reg) 0)
+                        (fx= i-eof-skip (fx+ i-neg 1)) (fx< i-eof-skip (fx- i-cl 1)))
+                 (a64-eof-merge-extract insns i-eof-skip (fx- i-cl 1) err-reg
+                   (at mminfo 2) (at mminfo 3) (at mminfo 0) (at mminfo 1)
+                   l-cap-reg tc-slot dirp-slot 0 0 "" l-cap-reg "")
+                 nil)))
+    (if (null mres)
+      nil
+      (let* ((buf-reg (at mres 0))
+             (p-cap (at mres 1))
+             (p-cap-sp (a64-fp-sp-alias p-cap frame-sz))
+             (mp (vec buf-reg p-cap p-cap-sp (at mminfo 2) (at mminfo 3) (at mminfo 0) (at mminfo 1) l-cap-reg)))
+        (if (and (fx>= i-post-err 0)
+                 (a64-block-tagged-err-ret-p insns pc-map relocs i-post-err err-reg buf-reg p-cap p-cap-sp t)
+                 (check-darwin-grow-and-succ-unmap insns pc-map relocs i-rd i-eof i-cl fn-hi err-reg mp))
+          (vec err-reg mp)
+          nil)))))
+
+;; Verify Darwin `dirent` validation operands & branches straight-line after `cbz x0, <eof>`:
+;; reclen>=22, ccmp namlen!=0, namlen<=1023, 22+namlen<=reclen, exact terminator NUL, and embedded-NUL loop
+;; (accepting `name_p` either held in a register or spilled to a distinct frame slot and reloaded per iteration).
+(def- check-darwin-dirent-bounds ((insns (vec any)) (pc-map (map str i64)) (i-rd i64)
+                                  (i-cl i64) (err-reg str) (mp (vec str))) -> bool
+  (if (or (fx= (len err-reg) 0) (fx>= (fx+ i-rd 26) (vec-len insns)))
+    nil
+    (let* ((k0 (fx+ i-rd 2))
+           (ld-rec (at insns k0))
+           (ld-nam (at insns (fx+ k0 1)))
+           (ad-nm (at insns (fx+ k0 2)))
+           (rec-r (if (and (equal (at ld-rec 1) "ldurh") (equal (insn-op ld-rec 1) "[x0,#16]"))
+                    (a64-w-to-x (insn-op ld-rec 0))
+                    ""))
+           (nam-r (if (and (equal (at ld-nam 1) "ldurh") (equal (insn-op ld-nam 1) "[x0,#18]"))
+                    (a64-w-to-x (insn-op ld-nam 0))
+                    ""))
+           (nm-r (if (and (equal (at ad-nm 1) "add") (equal (insn-op ad-nm 1) "x0") (equal (insn-op ad-nm 2) "#21"))
+                   (insn-op ad-nm 0)
+                   ""))
+           (sp-cand (at insns (fx+ k0 3)))
+           (nm-spilled (and (fx> (len nm-r) 0) (or (equal (at sp-cand 1) "stur") (equal (at sp-cand 1) "str"))
+                            (equal (insn-op sp-cand 0) nm-r)
+                            (not (null (a64-parse-slot-off (insn-op sp-cand 1) "x29")))))
+           (nm-slot (if nm-spilled (insn-op sp-cand 1) ""))
+           (k1 (if nm-spilled (fx+ k0 4) (fx+ k0 3)))
+           (c-min (at insns k1))
+           (cc-z (at insns (fx+ k1 1)))
+           (b-min (at insns (fx+ k1 2)))
+           (c-cap (at insns (fx+ k1 3)))
+           (b-cap (at insns (fx+ k1 4)))
+           (a-sum (at insns (fx+ k1 5)))
+           (sum-r (if (and (equal (at a-sum 1) "add") (equal (insn-op a-sum 1) nam-r) (equal (insn-op a-sum 2) "#22"))
+                    (insn-op a-sum 0)
+                    ""))
+           (c-rec (at insns (fx+ k1 6)))
+           (b-rec (at insns (fx+ k1 7)))
+           (ld-tm (at insns (fx+ k1 8)))
+           (tm-r (if (and (equal (at ld-tm 1) "ldrb") (equal (insn-op ld-tm 1) (cat "[" nm-r "," nam-r "]")))
+                   (a64-w-to-x (insn-op ld-tm 0))
+                   ""))
+           (b-tm (at insns (fx+ k1 9)))
+           (c-l0 (at insns (fx+ k1 10)))
+           (b-l0 (at insns (fx+ k1 11)))
+           (i-lp (fx+ k1 12))
+           (lp0 (at insns i-lp))
+           (lp-reload (and nm-spilled (or (equal (at lp0 1) "ldur") (equal (at lp0 1) "ldr"))
+                           (equal (insn-op lp0 1) nm-slot)))
+           (lp-nm-r (if lp-reload (insn-op lp0 0) nm-r))
+           (k-ld (if lp-reload (fx+ i-lp 1) i-lp))
+           (ld-ch (at insns k-ld))
+           (ch-r (if (and (equal (at ld-ch 1) "ldrb") (equal (insn-op ld-ch 1) (cat "[" lp-nm-r "," tm-r "]")))
+                   (a64-w-to-x (insn-op ld-ch 0))
+                   ""))
+           (b-ch (at insns (fx+ k-ld 1)))
+           (a-ix (at insns (fx+ k-ld 2)))
+           (c-ix (at insns (fx+ k-ld 3)))
+           (b-bk (at insns (fx+ k-ld 4)))
+           (i-after (pc-idx pc-map (op-branch-pc (insn-op b-l0 0))))
+           (i-emb (pc-idx pc-map (op-branch-pc (insn-op b-ch 1)))))
+      (and (fx> (len rec-r) 0) (fx> (len nam-r) 0) (fx> (len nm-r) 0)
+           (not (equal rec-r nam-r)) (not (equal nm-r nam-r)) (not (equal nm-r rec-r))
+           (not (equal lp-nm-r tm-r)) (not (equal lp-nm-r nam-r))
+           (equal (at c-min 1) "cmp") (equal (insn-op c-min 0) rec-r) (equal (insn-op c-min 1) "#22")
+           (equal (at cc-z 1) "ccmp") (equal (insn-op cc-z 0) nam-r) (equal (insn-op cc-z 1) "#0")
+           (equal (insn-op cc-z 2) "#4") (equal (insn-op cc-z 3) "ge")
+           (equal (at b-min 1) "b.eq") (a64-block-sets-eio-p insns pc-map (op-branch-pc (insn-op b-min 0)) err-reg i-cl mp)
+           (equal (at c-cap 1) "cmp") (equal (insn-op c-cap 0) nam-r) (equal (insn-op c-cap 1) "#1023")
+           (equal (at b-cap 1) "b.gt") (a64-block-sets-eio-p insns pc-map (op-branch-pc (insn-op b-cap 0)) err-reg i-cl mp)
+           (fx> (len sum-r) 0) (not (equal sum-r rec-r))
+           (equal (at c-rec 1) "cmp") (equal (insn-op c-rec 0) sum-r) (equal (insn-op c-rec 1) rec-r)
+           (equal (at b-rec 1) "b.gt") (a64-block-sets-eio-p insns pc-map (op-branch-pc (insn-op b-rec 0)) err-reg i-cl mp)
+           (fx> (len tm-r) 0) (not (equal tm-r nam-r)) (not (equal tm-r nm-r))
+           (equal (at b-tm 1) "cbnz") (equal (insn-op b-tm 0) tm-r)
+           (a64-block-sets-eio-p insns pc-map (op-branch-pc (insn-op b-tm 1)) err-reg i-cl mp)
+           (equal (at c-l0 1) "cmp") (equal (insn-op c-l0 0) tm-r) (equal (insn-op c-l0 1) nam-r)
+           (equal (at b-l0 1) "b.ge") (fx> (len ch-r) 0)
+           (equal (at b-ch 1) "cbz") (equal (insn-op b-ch 0) ch-r)
+           (equal (at a-ix 1) "add") (equal (insn-op a-ix 0) tm-r) (equal (insn-op a-ix 1) tm-r) (equal (insn-op a-ix 2) "#1")
+           (equal (at c-ix 1) "cmp") (equal (insn-op c-ix 0) tm-r) (equal (insn-op c-ix 1) nam-r)
+           (equal (at b-bk 1) "b.lt") (fx= (pc-idx pc-map (op-branch-pc (insn-op b-bk 0))) i-lp)
+           (let ((b-ok (at insns (fx+ k-ld 5))))
+             (and (equal (at b-ok 1) "b") (fx= (pc-idx pc-map (op-branch-pc (insn-op b-ok 0))) i-after)))
+           (fx>= i-emb 0) (fx= (fx+ i-emb 1) i-after)
+           (let ((em (at insns i-emb)) (ec (at insns i-after)))
+             (and (equal (at em 1) "mov") (equal (insn-op em 0) err-reg) (equal (insn-op em 1) "#-5")
+                  (equal (at ec 1) "cbnz") (equal (insn-op ec 0) err-reg)
+                  (a64-block-jumps-closedir-p insns pc-map (op-branch-pc (insn-op ec 1)) err-reg i-cl mp)))))))
+
+;; Verify Darwin Mach-O disassembly text (normalized for both GNU objdump and LLVM llvm-objdump).
+(def- check-darwin-disasm-text ((dis str)) -> bool
+  (let* ((p (parse-disasm dis t))
+         (insns (at p 0))
+         (pc-map (at p 1))
+         (relocs (at p 2))
+         (sym-map (at p 3))
+         (n (vec-len insns))
+         (i-fdop (find-a64-bl-reloc insns relocs 0 n "_fdopendir"))
+         (i-rd (if (fx>= i-fdop 0) (find-a64-bl-reloc insns relocs i-fdop n "_readdir") -1))
+         (i-cl (if (fx>= i-rd 0) (find-a64-bl-reloc insns relocs i-rd n "_closedir") -1))
+         (finfo (if (and (fx>= i-fdop 0) (fx>= i-rd 0) (fx>= i-cl 0))
+                  (check-darwin-fdopendir-and-clears insns pc-map relocs sym-map i-fdop i-rd i-cl)
+                  nil))
+         (rinfo (if (null finfo) nil (check-darwin-readdir-eof insns pc-map relocs sym-map i-rd i-cl finfo)))
+         (ok-rd (and (not (null rinfo))
+                     (check-darwin-dirent-bounds insns pc-map i-rd i-cl (at rinfo 0) (at rinfo 1))))
+         (i-rnx (find-a64-bl-reloc insns relocs 0 n "_renameatx_np"))
+         (i-rna (find-a64-bl-reloc insns relocs 0 n "_renameat"))
+         (rlo (if (fx>= i-rnx 0) (fx- i-rnx 24) 0))
+         (rhi (if (fx>= i-rna 0) (fx+ i-rna 6) 0))
+         (i-c1 (if (fx>= i-rnx 0) (find-insn-range insns rlo i-rnx "cmp" "x4" "#1") -1))
+         (i-c2 (if (fx>= i-rnx 0) (find-insn-range insns rlo i-rnx "cmp" "x4" "#2") -1))
+         (ok-rn (and (fx>= i-rnx 0) (fx>= i-rna 0) (fx> i-rna i-rnx) (fx<= (fx- i-rna i-rnx) 24)
+                     (fx>= (find-insn-range insns rlo i-rnx "cmn" "x0" "#100") 0)
+                     (fx>= (find-insn-range insns rlo i-rnx "cmn" "x2" "#100") 0)
+                     (let ((iz (find-insn-range insns rlo i-rnx "cbz" "x4" "")))
+                       (and (fx>= iz 0) (fx= (pc-idx pc-map (op-branch-pc (insn-op (at insns iz) 1))) i-rna)))
+                     (fx>= i-c1 0) (equal (at (at insns (fx+ i-c1 1)) 1) "b.eq")
+                     (let ((t1 (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx+ i-c1 1)) 0)))))
+                       (and (fx>= t1 i-rnx) (fx< (fx+ t1 1) rhi)
+                            (equal (at (at insns t1) 1) "mov") (equal (insn-op (at insns t1) 0) "x4")
+                            (equal (insn-op (at insns t1) 1) "#4")
+                            (equal (at (at insns (fx+ t1 1)) 1) "bl")
+                            (equal (insn-reloc relocs (at insns (fx+ t1 1))) "_renameatx_np")))
+                     (fx>= i-c2 0) (equal (at (at insns (fx+ i-c2 1)) 1) "b.eq")
+                     (fx= (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx+ i-c2 1)) 0))) i-rnx)
+                     (fx>= (find-insn-range insns rlo i-rnx "mov" "x0" "#-22") 0))))
+    (and ok-rd ok-rn)))
+
+;; Replace the instruction line matching normalized hex PC `target-pc` in disassembly text `dis` with `new-insn`.
+(def- disasm-mutate-pc-loop ((lines (list str)) (target-pc str) (new-insn str) (out !strbuf)) -> str
+  (if (null lines)
+    (strbuf-to-str out)
+    (let* ((ln (car lines))
+           (cpos (string-find ln ":" 0))
+           (lhs (if (fx> cpos 0) (s/trim (sub ln 0 cpos)) ""))
+           (is-hit (and (fx> cpos 0) (not (s/contains lhs "<"))
+                        (equal (norm-hex-pc lhs) target-pc)
+                        (let* ((rhs (sub ln (fx+ cpos 1) (len ln)))
+                               (rn (len rhs))
+                               (iw (skip-ws-idx rhs 0 rn))
+                               (m0 (skip-enc-words rhs iw rn)))
+                          (and (fx> m0 iw) (fx< m0 rn)))))
+           (line2 (if is-hit (cat "    " target-pc ":\td503201f \t" new-insn) ln)))
+      (disasm-mutate-pc-loop (cdr lines) target-pc new-insn
+        (strbuf-push-byte! (strbuf-push-str! out line2) 10)))))
+
+;; Mutate one instruction at `target-pc` in `dis` and return true iff `check-darwin-disasm-text` rejects it.
+(def- darwin-mutant-rejected-p ((dis str) (target-pc str) (new-insn str)) -> bool
+  (not (check-darwin-disasm-text
+         (disasm-mutate-pc-loop (s/split-lines dis) target-pc new-insn (strbuf-new (fx+ (len dis) 64))))))
+
+;; Verify all Sol R5 M1/M2 and Opus R5 L1/L2 regression classes are rejected on the real disassembly text.
+(def- check-darwin-disasm-negatives ((dis str)) -> bool
+  (let* ((p (parse-disasm dis t))
+         (insns (at p 0))
+         (pc-map (at p 1))
+         (relocs (at p 2))
+         (n (vec-len insns))
+         (i-fdop (find-a64-bl-reloc insns relocs 0 n "_fdopendir"))
+         (i-rd (if (fx>= i-fdop 0) (find-a64-bl-reloc insns relocs i-fdop n "_readdir") -1))
+         (i-cl (if (fx>= i-rd 0) (find-a64-bl-reloc insns relocs i-rd n "_closedir") -1))
+         (tc-pair (if (fx> i-fdop 0) (a64-find-tc-slot-back insns (fx- i-fdop 1)) (cons -1 "")))
+         (i-tc (car tc-pair))
+         (tc-slot (cdr tc-pair))
+         (i-pre-err (if (fx> i-fdop 10) (find-a64-bl-reloc insns relocs (fx- i-fdop 10) i-fdop "___error") -1))
+         (i-fe (if (fx>= i-fdop 0) (find-a64-bl-reloc insns relocs (fx+ i-fdop 1) (fx+ i-fdop 10) "___error") -1))
+         (i-fc (if (fx>= i-fe 0) (find-insn-range insns i-fe (fx+ i-fe 6) "cmp" "x0" "#4") -1))
+         (dirp-reg (if (and (fx>= i-fdop 0) (fx< (fx+ i-fdop 1) n)) (insn-op (at insns (fx+ i-fdop 1)) 0) ""))
+         (i-cbz (if (fx>= i-fc 0) (find-insn-range insns (fx+ i-fc 2) (fx+ i-fc 12) "cbz" dirp-reg "") -1))
+         (i-succ (fx+ i-cbz 1))
+         (i-ffail (if (fx>= i-cbz 0) (pc-idx pc-map (op-branch-pc (insn-op (at insns i-cbz) 1))) -1))
+         (i-rd-err (if (fx> i-rd 8) (find-a64-bl-reloc insns relocs (fx- i-rd 8) i-rd "___error") -1))
+         (i-oom-cl (if (fx> i-cl 0) (find-a64-bl-reloc insns relocs (fx+ i-cl 1) n "_closedir") -1))
+         (i-post-err (if (and (fx> i-cl 0) (fx< (fx+ i-cl 1) n))
+                       (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx+ i-cl 1)) 1)))
+                       -1))
+         (err-reg (if (and (fx> i-cl 0) (fx< (fx+ i-cl 1) n)) (insn-op (at insns (fx+ i-cl 1)) 0) ""))
+         (i-epi (if (and (fx>= i-ffail 0) (fx< (fx+ i-ffail 6) n))
+                  (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx+ i-ffail 6)) 0)))
+                  -1))
+         (i-b-ok (if (and (fx>= i-tc 0) (fx> i-pre-err i-tc))
+                   (find-insn-range insns (fx+ i-tc 2) i-pre-err "b" "" "")
+                   -1))
+         (i-rd-back (if (and (fx>= i-rd-err 0) (fx> i-cl i-rd))
+                      (find-insn-range insns (fx+ i-rd 1) i-cl "b" "" "")
+                      -1))
+         (i-rd-loop-b (a64-find-backedge-to insns pc-map (fx+ i-rd 1) i-cl i-rd-err))
+         (pc-pro (if (fx> i-tc 0) (at (at insns (fx- i-tc 1)) 0) ""))
+         (pc-epi (if (fx>= i-epi 0) (at (at insns i-epi) 0) ""))
+         (pc-close (if (and (fx>= i-ffail 0) (fx< (fx+ i-ffail 4) n)) (at (at insns (fx+ i-ffail 4)) 0) ""))
+         (pc-b-ok (if (fx>= i-b-ok 0) (at (at insns i-b-ok) 0) ""))
+         (pc-post-succ (if (and (fx>= i-succ 0) (fx< (fx+ i-succ 3) n)) (at (at insns (fx+ i-succ 3)) 0) ""))
+         (pc-tc-clob (if (and (fx>= i-tc 0) (fx< (fx+ i-tc 3) n)) (at (at insns (fx+ i-tc 3)) 0) ""))
+         (pc-rd-loop (if (fx>= i-rd-loop-b 0) (at (at insns i-rd-loop-b) 0) ""))
+         (pc-rd-dirp (if (fx> i-rd 0) (at (at insns (fx- i-rd 1)) 0) ""))
+         (pc-oom-ld (if (fx> i-oom-cl 0) (at (at insns (fx- i-oom-cl 1)) 0) ""))
+         (pc-err-unm (if (fx>= i-post-err 0) (at (at insns i-post-err) 0) ""))
+         (pc-out (if (fx> i-tc 30) (at (at insns (fx- i-tc 25)) 0) "")))
+    (and (fx>= i-rd-back 0) (fx> (len pc-pro) 0) (fx> (len pc-epi) 0) (fx> (len pc-close) 0)
+         (fx> (len pc-b-ok) 0) (fx> (len pc-post-succ) 0) (fx> (len pc-tc-clob) 0)
+         (fx> (len pc-rd-loop) 0) (fx> (len pc-rd-dirp) 0) (fx> (len pc-oom-ld) 0)
+         (fx> (len pc-err-unm) 0) (fx> (len pc-out) 0) (fx> (len err-reg) 0)
+         ;; Sol R5 M1a: prologue redirect to epilogue bypassing both clears
+         (darwin-mutant-rejected-p dis pc-pro (cat "b\t0x" pc-epi))
+         ;; Opus R5 L2: prologue redirect to failure _close bypassing both clears
+         (darwin-mutant-rejected-p dis pc-pro (cat "b\t0x" pc-close))
+         ;; Sol R5 M1b: in-function `bl` from fdopendir dispatch into post-clear body
+         (darwin-mutant-rejected-p dis pc-b-ok (cat "bl\t0x" pc-post-succ))
+         ;; Opus R5 L1: overwrite saved TC slot before clears read it
+         (darwin-mutant-rejected-p dis pc-tc-clob (cat "stur\tx29, " tc-slot))
+         ;; Sol R5 M2.1: normal readdir loop backedge skipping errno reset
+         (darwin-mutant-rejected-p dis pc-rd-loop (cat "b\t0x" pc-rd-dirp))
+         ;; Sol R5 M2.2: OOM _closedir loading saved TC slot instead of saved DIR*
+         (darwin-mutant-rejected-p dis pc-oom-ld (cat "ldur\tx0, " tc-slot))
+         ;; Sol R5 M2.3: error _munmap passing errno register instead of staging buffer
+         (darwin-mutant-rejected-p dis pc-err-unm (cat "mov\tx0, " err-reg))
+         ;; Opus R5 L2: outside instruction branching into function interior
+         (darwin-mutant-rejected-p dis pc-out (cat "b\t0x" pc-post-succ)))))
+
+;; Find first unconditional `b` in `insns[lo..hi)` targeting exact index `target`, or -1.
+(def- a64-find-backedge-to ((insns (vec any)) (pc-map (map str i64)) (lo i64) (hi i64) (target i64)) -> i64
+  (if (fx>= lo hi)
+    -1
+    (let ((ins (at insns lo)))
+      (if (and (equal (at ins 1) "b") (fx= (pc-idx pc-map (op-branch-pc (insn-op ins 0))) target))
+        lo
+        (a64-find-backedge-to insns pc-map (fx+ lo 1) hi target)))))
+
+;; Run Apple Darwin Mach-O disassembly checks + live negative regressions on BOTH GNU and LLVM objdump.
+(def- check-darwin-w2-disasm ((st (pair i64 i64)) (aobj str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((god (find-gnu-objdump (list "/usr/local/bin/objdump" "aarch64-linux-gnu-objdump" "objdump") "mach-o-arm64"))
+         (lod (find-llvm-objdump)))
+    (if (and (null god) (null lod))
+      (pfd-skip st "Apple Darwin Mach-O disassembly (GNU + LLVM)" "neither mach-o-arm64 GNU objdump nor llvm-objdump found")
+      (let* ((s1 (if (null god)
+                   st
+                   (let* ((r (pfd-run "GNU objdump -d -r apple.o" (list god "-d" "-r" aobj)))
+                          (dis (nth 1 r))
+                          (sa (pfd-chk st "Apple Darwin Mach-O disassembly via GNU objdump (entry CFG + clears + cleanups + renameat2)"
+                                (and (fx= (nth 0 r) 0) (check-darwin-disasm-text dis)))))
+                     (pfd-chk sa "Apple Darwin Mach-O negative regressions via GNU objdump (Sol M1/M2 + Opus L1/L2)"
+                       (and (fx= (nth 0 r) 0) (check-darwin-disasm-negatives dis))))))
+             (s2 (if (null lod)
+                   s1
+                   (let* ((r (pfd-run "LLVM llvm-objdump -d -r apple.o" (list lod "-d" "-r" aobj)))
+                          (dis (nth 1 r))
+                          (sa (pfd-chk s1 "Apple Darwin Mach-O disassembly via LLVM llvm-objdump (entry CFG + clears + cleanups + renameat2)"
+                                (and (fx= (nth 0 r) 0) (check-darwin-disasm-text dis)))))
+                     (pfd-chk sa "Apple Darwin Mach-O negative regressions via LLVM llvm-objdump (Sol M1/M2 + Opus L1/L2)"
+                       (and (fx= (nth 0 r) 0) (check-darwin-disasm-negatives dis)))))))
+        s2))))
+
+;; Built-in self-test verifying GNU + LLVM disassembly normalization, relocation filtering (PAGE21), symbol headers, and exact relocs.
+(def- check-disasm-parser-selftest ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((a64-gnu (cat "000000000000009c <l_xa_21>:\n"
+                       "      9c:\t90000010 \tadrp\tx16, c4 <l_xa_21>\n"
+                       "\t\t\t9c: PAGE21\tl_xa_21\n"
+                       "    5770:\t91403c11 \tadd\tx17, x0, #0xf, lsl #12\n"
+                       "    5774:\tf907fa3f \tstr\txzr, [x17, #4080]\n"
+                       "    59f8:\t92800097 \tmov\tx23, #0xfffffffffffffffb  // #-5\n"
+                       "    5bd4:\t94000000 \tbl\t0 <_renameat>\n"
+                       "\t\t\t5bd4: BRANCH26\t_renameatx_np\n"))
+         (a64-llvm (cat "000000000000009c <l_xa_21>:\n"
+                        "      9c: 90000010 \tadrp\tx16, 0x0 <l_xa_21>\n"
+                        "\t\t000000000000009c:  ARM64_RELOC_PAGE21\tl_xa_21\n"
+                        "    5770: 91403c11 \tadd\tx17, x0, #0xf, lsl #12 ; =0xf000\n"
+                        "    5774: f907fa3f \tstr\txzr, [x17, #0xff0]\n"
+                        "    59f8: 92800097 \tmov\tx23, #-0x5 ; =-5\n"
+                        "    5bd4: 94000000 \tbl\t0x5bd4 <l_xa_221+0x38>\n"
+                        "\t\t0000000000005bd4:  ARM64_RELOC_BRANCH26\t_renameatx_np\n"))
+         (pg (parse-disasm a64-gnu t))
+         (pl (parse-disasm a64-llvm t))
+         (x64-gnu (cat "    aa48:\t48 83 f8 9c \tcmp    $0xffffffffffffff9c,%rax\n"
+                       "    aa74:\t48 c7 c0 da ff ff ff \tmov    $0xffffffffffffffda,%rax\n"
+                       "    aa7f:\t48 8b 5d f0 \tmov    -0x10(%rbp),%rbx\n"
+                       "    aa8a:\t58 \tpop    %rax\n"
+                       "\t\t\taa48: R_X86_64_PC32\tsome_sym\n"))
+         (x64-llvm (cat "    aa48: 48 83 f8 9c \tcmpq\t$-0x64, %rax\n"
+                        "    aa74: 48 c7 c0 da ff ff ff \tmovq\t$-0x26, %rax # imm = -38\n"
+                        "    aa7f: 48 8b 5d f0 \tmovq\t-0x10(%rbp), %rbx\n"
+                        "    aa8a: 58 \tpopq\t%rax\n"
+                        "\t\t000000000000aa48:  IMAGE_REL_AMD64_REL32\tsome_sym\n"))
+         (xg (parse-disasm x64-gnu nil))
+         (xl (parse-disasm x64-llvm nil))
+         (ok-a64 (and (fx= (vec-len (at pg 0)) 5) (fx= (vec-len (at pl 0)) 5)
+                      (fx= (pc-idx (at pg 1) "9c") 0) (fx= (pc-idx (at pl 1) "9c") 0)
+                      (equal (at (at (at pg 0) 0) 1) "adrp") (equal (at (at (at pl 0) 0) 1) "adrp")
+                      (equal (at (at pg 0) 1) (at (at pl 0) 1))
+                      (equal (at (at pg 0) 2) (at (at pl 0) 2))
+                      (equal (at (at pg 0) 3) (at (at pl 0) 3))
+                      (equal (at pg 1) (at pl 1))
+                      (equal (at pg 2) (at pl 2))
+                      (equal (at pg 3) (at pl 3))
+                      (has (at pg 3) "9c") (not (has (at pg 3) "5770"))
+                      (fx< (find-a64-bl-reloc (at pg 0) (at pg 2) 0 5 "_renameat") 0)
+                      (fx= (find-a64-bl-reloc (at pl 0) (at pl 2) 0 5 "_renameatx_np") 4)))
+         (ok-x64 (and (fx= (vec-len (at xg 0)) 4) (fx= (vec-len (at xl 0)) 4)
+                      (equal (at xg 0) (at xl 0))
+                      (equal (insn-op (at (at xg 0) 0) 0) "$-100")
+                      (equal (insn-op (at (at xl 0) 1) 0) "$-38")
+                      (x64-epilogue-safe-insn-p (at (at xg 0) 2) t)
+                      (not (x64-epilogue-safe-insn-p (at (at xg 0) 3) t)))))
+    (pfd-chk st "disassembly normalizer self-test (GNU == LLVM parity, PAGE21/reloc skip, sym headers, exact reloc, epilogue allowlist)"
+      (and ok-a64 ok-x64))))
 
 ;; Find the last index of "\n\n" in `s` before `pos`, or 0 if absent.
 (def- rfind-blank-line ((s str) (pos i64) (cur i64)) -> i64
@@ -2472,7 +4567,7 @@
          (_rm (sys-exec (list "rm" "-rf" mdir) ""))
          (_mk (sys-mkdir mdir))
          (cc (pfd-run "mod-macro compile" (list alien "-O2" "--verify-ir" "--file" msrc "--bin" mbin)))
-         (s1 (pfd-chk st "module-macro shielding compile (all 6 POSIX builtins)" (fx= (nth 0 cc) 0)))
+         (s1 (pfd-chk st "module-macro shielding compile (all 11 POSIX builtins)" (fx= (nth 0 cc) 0)))
          (ok (and (fx= (nth 0 cc) 0) (pfd-run-has "mod-macro run" (list mbin "--" mdir) "POSIX_MOD_MACRO_OK"))))
     (pfd-chk s1 "module-macro shielding live (shadow-proof expansion)" ok)))
 
@@ -2486,7 +4581,7 @@
              (dsrc (cat td "/pfd_eval_direct.aln"))
              (_wd (write-file dsrc (posix-eval-direct-src edir (nth 0 meta) (nth 1 meta) (nth 2 meta) (nth 3 meta))))
              (ok1 (pfd-run-has "alien-eval direct" (list ev "--eval-file" dsrc) "POSIX_EVAL_DIRECT_OK"))
-             (s1 (pfd-chk st "alien-eval live direct (all 6 POSIX builtins + carry + caps)" ok1))
+             (s1 (pfd-chk st "alien-eval live direct (all 11 POSIX builtins + carry + caps)" ok1))
              (mdir (cat td "/fx_eval_macro"))
              (_rm (sys-exec (list "rm" "-rf" mdir) ""))
              (_mk (sys-mkdir mdir))
@@ -2501,7 +4596,7 @@
         (pfd-chk s2 "alien-eval static capability reject (!fs-ro denies fd-openat)" ok3)))))
 
 ;; Run live --jit-aln parity check for fd-fstatat (regular, dir, symlink follow/nofollow, dangling, errnos).
-(def- check-jit-aln ((st (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- check-jit-aln-fstatat ((st (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let ((comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" nil)))
     (if (null comp)
       (pfd-skip st "--jit-aln live fd-fstatat" "build/alien-compiler not found")
@@ -2542,7 +4637,7 @@
              (ok (pfd-run-has "--jit-aln fd-fstatat" (list comp "--jit-aln" jsrc "--call" "run-jit") "POSIX_JIT_FSTATAT_OK")))
         (pfd-chk st "--jit-aln live fd-fstatat (regular, dir, symlink, dangling, errnos)" ok)))))
 
-;; Verify static --caps enforcement for all 6 primitives under none, io, and io,fs-ro.
+;; Verify static --caps enforcement for all 11 primitives under none, io, and io,fs-ro.
 (def- check-caps-gates ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !exec)
   (check-caps-loop st alien td
     (list
@@ -2553,11 +4648,21 @@
       (list "cap-reject-fstat-io" "io" "(def main () !io (fd-fstat 0))\n(main)\n" nil)
       (list "cap-reject-fstatat-none" "none" "(def main () (fd-fstatat -100 \"a\" 0))\n(main)\n" nil)
       (list "cap-reject-fstatat-io" "io" "(def main () !io (fd-fstatat -100 \"a\" 0))\n(main)\n" nil)
+      (list "cap-reject-fsync-io" "io" "(def main () !io (fd-fsync 0))\n(main)\n" nil)
+      (list "cap-reject-readdir-io" "io" "(def main () !io (fd-readdir 0))\n(main)\n" nil)
+      (list "cap-reject-sreaddir-io" "io" "(def main () !io (sys-readdir-result \".\"))\n(main)\n" nil)
+      (list "cap-reject-mkdirat-io" "io" "(def main () !io (fd-mkdirat -100 \"a\" 493))\n(main)\n" nil)
+      (list "cap-reject-renameat2-io" "io" "(def main () !io (fd-renameat2 -100 \"a\" -100 \"b\" 0))\n(main)\n" nil)
       (list "cap-reject-ren-nr-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (sys-rename-noreplace \"a\" \"b\"))\n(main)\n" nil)
       (list "cap-reject-openat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-openat -100 \"a\" 0 0))\n(main)\n" nil)
       (list "cap-reject-unlinkat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-unlinkat -100 \"a\" 0))\n(main)\n" nil)
+      (list "cap-reject-fsync-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fsync 0))\n(main)\n" nil)
+      (list "cap-reject-mkdirat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-mkdirat -100 \"a\" 493))\n(main)\n" nil)
+      (list "cap-reject-renameat2-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-renameat2 -100 \"a\" -100 \"b\" 0))\n(main)\n" nil)
       (list "cap-allow-fstat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fstat -1))\n(main)\n" t)
-      (list "cap-allow-fstatat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fstatat -1 \"a\" 0))\n(main)\n" t))))
+      (list "cap-allow-fstatat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fstatat -1 \"a\" 0))\n(main)\n" t)
+      (list "cap-allow-readdir-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-readdir -1))\n(main)\n" t)
+      (list "cap-allow-sreaddir-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (sys-readdir-result \".\"))\n(main)\n" t))))
 
 ;; Tail-recursive loop verifying each static capability gate case.
 (def- check-caps-loop ((st (pair i64 i64)) (alien str) (td str) (cases (list (list any)))) -> (pair i64 i64) (!io !fs !exec)
@@ -2605,20 +4710,56 @@
                "(def main () !fs-rw (fd-unlinkat -100 \"x\" 0))\n(main)\n" "capability not supported on target: fs-rw"))
          (s7 (check-wasm-reject s6 alien td "wasm32-wasi-reject-fd-fstat"
                "(def main () !fs-ro (fd-fstat 0))\n(main)\n" "capability not supported on target: fs-ro"))
-         (s7b (check-wasm-reject s7 alien td "wasm32-wasi-reject-fd-fstatat"
+         (s7a (check-wasm-reject s7 alien td "wasm32-wasi-reject-fd-fstatat"
                 "(def main () !fs-ro (fd-fstatat -100 \"x\" 0))\n(main)\n" "capability not supported on target: fs-ro"))
+         (s7b (check-wasm-reject s7a alien td "wasm32-wasi-reject-fd-fsync"
+                "(def main () !fs-rw (fd-fsync 0))\n(main)\n" "capability not supported on target: fs-rw"))
+         (s7c (check-wasm-reject s7b alien td "wasm32-wasi-reject-fd-readdir"
+                "(def main () !fs-ro (fd-readdir 0))\n(main)\n" "capability not supported on target: fs-ro"))
+         (s7d (check-wasm-reject s7c alien td "wasm32-wasi-reject-sys-readdir-result"
+                "(def main () !fs-ro (sys-readdir-result \".\"))\n(main)\n" "capability not supported on target: fs-ro"))
+         (s7e (check-wasm-reject s7d alien td "wasm32-wasi-reject-fd-mkdirat"
+                "(def main () !fs-rw (fd-mkdirat -100 \"d\" 493))\n(main)\n" "capability not supported on target: fs-rw"))
+         (s7f (check-wasm-reject s7e alien td "wasm32-wasi-reject-fd-renameat2"
+                "(def main () !fs-rw (fd-renameat2 -100 \"a\" -100 \"b\" 0))\n(main)\n" "capability not supported on target: fs-rw"))
          (psrc (cat td "/pfd_pal.aln"))
          (aobj (cat td "/pfd_apple.o"))
          (wobj (cat td "/pfd_win64.obj"))
          (_wp (write-file psrc (posix-pal-smoke-src)))
          (cap (pfd-run "aarch64-apple-darwin --lib"
                 (list alien "--target" "aarch64-apple-darwin" "--lib" "-O2" "--file" psrc "--out-obj" aobj)))
-         (s8 (pfd-chk s7b "Apple Darwin PAL compile (aarch64-apple-darwin --lib)" (fx= (nth 0 cap) 0)))
-         (s8b (if (fx= (nth 0 cap) 0) (check-darwin-disasm s8 aobj) s8))
+         (s8 (pfd-chk s7f "Apple Darwin PAL compile (aarch64-apple-darwin --lib)" (fx= (nth 0 cap) 0)))
+         (s8a (if (fx= (nth 0 cap) 0) (check-darwin-disasm s8 aobj) s8))
+         (s8b (if (fx= (nth 0 cap) 0) (check-darwin-w2-disasm s8a aobj) s8a))
          (cwin (pfd-run "x86-64-pc-windows-msvc --lib"
                  (list alien "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--file" psrc "--out-obj" wobj)))
          (s9 (pfd-chk s8b "Win64 PAL compile (x86-64-pc-windows-msvc --lib)" (fx= (nth 0 cwin) 0))))
     (if (fx= (nth 0 cwin) 0) (check-win64-disasm s9 wobj) s9)))
+
+;; Run all 10 POSIX fd/dir builtins live under `--jit-aln` against a fresh fixture directory.
+(def- check-jit-aln ((st (pair i64 i64)) (td str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" (sh/which "alien-compiler"))))
+    (if (null comp)
+      (pfd-skip st "--jit-aln live parity (Wave #12 + Wave #2 POSIX builtins)" "alien-compiler not found")
+      (let* ((jdir (cat td "/fx_jit_aln"))
+             (meta (setup-fixture-dir jdir "--jit-aln"))
+             (jsrc (cat td "/pfd_jit.aln"))
+             (_wj (write-file jsrc
+                    (cat (posix-native-src-part1) (posix-native-src-part2)
+                         (posix-native-src-wave2) (posix-native-src-wave2-fdleak)
+                         "(def jit-main () (!io !fs !fs-ro !try)\n"
+                         "  (let* ((av (cli-args)) (root (nth 0 av))\n"
+                         "         (edev (string-to-number (nth 1 av))) (eino (string-to-number (nth 2 av)))\n"
+                         "         (euid (string-to-number (nth 3 av))) (esec (string-to-number (nth 4 av))))\n"
+                         "    (if (and (test-mtime-carry-128) (test-renames root) (test-fd-dir root edev eino euid esec)\n"
+                         "             (test-wave2-fsync-mkdir root) (test-wave2-readdir root) (test-wave2-renameat2 root)\n"
+                         "             (test-wave2-fd-close root) (test-wave2-stack-unwind root))\n"
+                         "      (progn (print \"POSIX_FD_DIR_OK\") 0)\n"
+                         "      (progn (print \"POSIX_FD_DIR_FAIL\") (error \"posix jit check failed\")))))\n")))
+             (cmd (list comp "--jit-aln" jsrc "--call" "jit-main" "--" jdir
+                    (nth 0 meta) (nth 1 meta) (nth 2 meta) (nth 3 meta)))
+             (ok (pfd-run-has "--jit-aln live" cmd "POSIX_FD_DIR_OK")))
+        (pfd-chk st "--jit-aln live parity (Wave #12 + Wave #2 POSIX builtins)" ok)))))
 
 ;; CLI entrypoint driving all multi-target POSIX fd/dir tests in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -2628,13 +4769,16 @@
       (sh/with-temp-dir "posix_fd_dir"
         (lambda ((td str))
           (let* ((src (cat td "/pfd_native.aln"))
-                 (_ws (write-file src (cat (posix-native-src-part1) (posix-native-src-part2))))
-                 (s0 (cons 0 0))
+                 (_ws (write-file src (cat (posix-native-src-part1) (posix-native-src-part2)
+                                           (posix-native-src-wave2) (posix-native-src-wave2-fdleak)
+                                           (posix-native-src-main))))
+                 (s0 (check-disasm-parser-selftest (cons 0 0)))
                  (s1 (check-x64-matrix s0 alien td src))
-                 (s1a (check-jit-aln s1 td))
-                 (s1b (check-rt-fstat-carry-live s1a alien td))
-                 (s1c (check-min-big-fstatat s1b alien td))
-                 (s2 (check-cross-targets s1c alien td src))
+                 (s1a (check-jit-aln-fstatat s1 td))
+                 (s1b (check-jit-aln s1a td))
+                 (s1c (check-rt-fstat-carry-live s1b alien td))
+                 (s1d (check-min-big-fstatat s1c alien td))
+                 (s2 (check-cross-targets s1d alien td src))
                  (s3 (check-caps-gates s2 alien td))
                  (s4 (check-mod-macro-shield s3 alien td))
                  (s5 (check-alien-eval s4 td)))
