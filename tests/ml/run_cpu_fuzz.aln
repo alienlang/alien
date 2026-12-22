@@ -1,0 +1,335 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/run_cpu_fuzz.aln -- Build and run Pure-Alien + Typed Alien-S CPU fuzz harness in up to 6 ISA/sanitizer modes.
+;;; Usage: tests/ml/run_cpu_fuzz.aln [--jobs 1..4] [--mode all|avx512|avx2|nobf16|asan|tsan|valgrind] [repo_root]
+;;; Requires: gcc and build/alien. Optional: clang (set ALIEN_ML_SAN_CC to override), valgrind.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+(import ml.cabi_harness :as ch)
+
+;; Returns true iff tag is a recognized runner mode.
+(def- valid-mode? ((tag str)) -> bool
+  (or (equal tag "all") (equal tag "avx512") (equal tag "avx2")
+      (equal tag "nobf16") (equal tag "asan") (equal tag "tsan") (equal tag "valgrind")))
+
+;; Parses CLI arguments into (help? jobs mode repo err).
+(def- parse-args ((av (list str)) (jobs i64) (mode str) (repo str)) -> (vec any)
+  (if (null av)
+    (vec nil jobs mode repo "")
+    (let ((a (car av))
+          (rest (cdr av)))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (vec t jobs mode repo ""))
+        ((equal a "--jobs")
+         (if (null rest)
+           (vec nil jobs mode repo "--jobs requires an integer in 1..4")
+           (let ((v (s/parse-int-strict (car rest))))
+             (if (and (not (null v)) (fx>= v 1) (fx<= v 4))
+               (parse-args (cdr rest) v mode repo)
+               (vec nil jobs mode repo (cat "invalid --jobs (must be 1..4): " (car rest)))))))
+        ((s/starts-with a "--jobs=")
+         (let* ((raw (sub a 7 (len a)))
+                (v (s/parse-int-strict raw)))
+           (if (and (not (null v)) (fx>= v 1) (fx<= v 4))
+             (parse-args rest v mode repo)
+             (vec nil jobs mode repo (cat "invalid --jobs (must be 1..4): " raw)))))
+        ((equal a "--mode")
+         (cond
+           ((null rest) (vec nil jobs mode repo "--mode requires a mode tag"))
+           ((valid-mode? (car rest))
+            (parse-args (cdr rest) jobs (car rest) repo))
+           (t (vec nil jobs mode repo (cat "invalid --mode: " (car rest))))))
+        ((s/starts-with a "--mode=")
+         (let ((m (sub a 7 (len a))))
+           (if (valid-mode? m)
+             (parse-args rest jobs m repo)
+             (vec nil jobs mode repo (cat "invalid --mode: " m)))))
+        ((s/starts-with a "-") (vec nil jobs mode repo (cat "unknown option: " a)))
+        (t (parse-args rest jobs mode a))))))
+
+;; Returns true iff mode tag should execute under selected filter.
+(def- mode-wanted? ((want str) (tag str)) -> bool
+  (or (equal want "all") (equal want tag)))
+
+;; Builds one lib_<tag>.so compile spec for sequential or bounded-parallel execution.
+(def- lib-build-spec ((tag str) (cc str) (lib-flags (list str)) (repo str) (scratch str)) -> (vec any)
+  (let* ((ml (sh/path-join repo "ext/ml"))
+         (so (sh/path-join scratch (cat "lib_" tag ".so")))
+         (cmd (append (list cc)
+                      (append lib-flags
+                              (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                    "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-fvisibility=hidden"
+                                    (sh/path-join ml "alien_ml_rt_lib.c") "-o" so "-pthread" "-ldl" "-lm")))))
+    (vec tag cmd nil nil 600)))
+
+;; Builds shared library specs sequentially (jobs=1).
+(def- build-libs-seq! ((specs (list (vec any)))) -> bool (!io !exec !try)
+  (if (null specs)
+    t
+    (let* ((sp (car specs))
+           (tag (at sp 0))
+           (cmd (at sp 1)))
+      (print (cat "=== Building lib (" tag ") ==="))
+      (if (ch/run-step! (cat "build lib " tag) cmd)
+        (build-libs-seq! (cdr specs))
+        nil))))
+
+;; Verifies parallel lib build results and prints diagnostics on failure.
+(def- check-lib-results! ((rs (list any))) -> bool !io
+  (if (null rs)
+    t
+    (let* ((r (car rs))
+           (tag (at r 0))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3)))
+      (if (fx= rc 0)
+        (check-lib-results! (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] build lib " tag " (rc=" (str rc) "):"))
+          (if (fx> (len out) 0) (print-err out) nil)
+          (if (fx> (len err) 0) (print-err err) nil)
+          nil)))))
+
+;; Builds lib_<tag>.so list honoring --jobs (sequential when jobs == 1, bounded parallel when 2..4).
+(def- build-libs! ((specs (list (vec any))) (jobs i64)) -> bool (!io !fs-ro !exec !actors !try)
+  (cond
+    ((null specs) t)
+    ((fx<= jobs 1) (build-libs-seq! specs))
+    (t
+     (print (cat "=== Building libalien_ml_rt.so across ISA/sanitizer modes (jobs=" (str jobs) ") ==="))
+     (check-lib-results! (sh/run-parallel jobs specs)))))
+
+;; Compiles the platform-only C11 shim (tests/ml/cpu_fuzz_harness.c) and links Alien C-ABI + Typed Alien-S objects.
+(def- link-mode! ((tag str) (cc str) (shim-flags (list str)) (repo str) (scratch str) (cabi-o str) (leaf-o str))
+    -> bool (!io !fs-ro !exec !try)
+  (let* ((so (sh/path-join scratch (cat "lib_" tag ".so")))
+         (shim-c (sh/path-join repo "tests/ml/cpu_fuzz_harness.c"))
+         (shim-o (sh/path-join scratch (cat "shim_" tag ".o")))
+         (bin (sh/path-join scratch (cat "harness_" tag))))
+    (if (or (not (sh/file-p so)) (not (sh/file-p shim-c)))
+      nil
+      (progn
+        (print (cat "=== Building harness (" tag ") ==="))
+        (let* ((sc-cmd (append (list cc)
+                               (append shim-flags
+                                       (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-c" shim-c "-o" shim-o))))
+               (lk-cmd (append (list cc)
+                               (append shim-flags
+                                       (list cabi-o leaf-o shim-o so (cat "-Wl,-rpath," scratch)
+                                             "-o" bin "-pthread" "-ldl" "-lm")))))
+          (and (ch/run-step! (cat "compile shim " tag) sc-cmd)
+               (ch/run-step! (cat "link harness " tag) lk-cmd)))))))
+
+;; Checks the complete sweep count; sanitizer modes omit only the SIGSEGV control case.
+(def- results-complete? ((out str) (tag str)) -> bool
+  (let* ((count (if (or (equal tag "asan") (equal tag "tsan")) "2746" "2747"))
+         (want (cat "=== RESULTS: " count "/" count " passed, 0 failed ===")))
+    (tk/has-output-line out want)))
+
+;; Extracts the 16-hex digest from harness stdout ("DIGEST: <hex>").
+(def- extract-digest ((lines (list str))) -> str
+  (if (null lines)
+    ""
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "DIGEST:")
+        (let ((parts (s/split-ws ln)))
+          (if (fx>= (len parts) 2) (nth 1 parts) ""))
+        (extract-digest (cdr lines))))))
+
+;; Runs one built harness mode and returns (ok . digest).
+(def- run-mode! ((tag str) (scratch str) (threads str) (expect-skip bool)) -> (pair bool str) (!io !fs-ro !exec !try)
+  (let ((so (sh/path-join scratch (cat "lib_" tag ".so")))
+        (bin (sh/path-join scratch (cat "harness_" tag))))
+    (print "")
+    (print "========================================")
+    (print (cat "  MODE: " tag))
+    (print "========================================")
+    (if (or (not (sh/file-p so)) (not (sh/file-p bin)))
+      (if expect-skip
+        (progn (print (cat "[SKIP] mode " tag ": optional sanitizer compiler not found")) (cons t ""))
+        (progn (print-err (cat "FAIL: build missing for mode " tag)) (cons nil "")))
+      (let* ((r (sh/exec-timeout 600 nil (list bin so threads) ""))
+             (rc (at r 0))
+             (out (at r 1))
+             (err (at r 2))
+             (io-ok (ch/emit-child-io! out err nil))
+             (lines (s/split-lines out)))
+        (if (and io-ok (fx= rc 0) (results-complete? out tag))
+          (let ((dig (extract-digest lines)))
+            (print (cat "PASS: mode " tag))
+            (cons t dig))
+          (progn
+            (print (cat "FAIL: mode " tag " (exit " (str rc) ")"))
+            (cons nil "")))))))
+
+;; Runs the built AVX2 harness under Valgrind Memcheck ([SKIP] only when valgrind is absent).
+(def- run-valgrind-avx2! ((scratch str) (threads str)) -> bool (!io !fs-ro !exec !try)
+  (let ((so (sh/path-join scratch "lib_avx2.so"))
+        (bin (sh/path-join scratch "harness_avx2"))
+        (vg (sh/which "valgrind")))
+    (print "")
+    (print "========================================")
+    (print "  MODE: valgrind (avx2)")
+    (print "========================================")
+    (cond
+      ((null vg)
+       (print "[SKIP] mode valgrind (avx2): valgrind not found")
+       t)
+      ((or (not (sh/file-p so)) (not (sh/file-p bin)))
+       (print-err "FAIL: avx2 build missing for mode valgrind")
+       nil)
+      (t
+       (let* ((cmd (list "sh" "-c" "ulimit -c 0 && exec \"$@\"" "sh"
+                         vg "--error-exitcode=99" "--leak-check=full"
+                         "--errors-for-leak-kinds=definite,indirect,possible" bin so threads))
+              (r (sh/exec-timeout 900 nil cmd ""))
+              (rc (at r 0))
+              (out (at r 1))
+              (err (at r 2))
+              (io-ok (ch/emit-child-io! out err nil)))
+         (if (and io-ok (fx= rc 0) (results-complete? out "avx2"))
+           (progn (print "PASS: mode valgrind (avx2)") t)
+           (progn (print (cat "FAIL: mode valgrind (avx2) (exit " (str rc) ")")) nil)))))))
+
+;; Collects enabled lib build specs for the requested mode filter.
+(def- collect-lib-specs ((want str) (gcc str) (san-cc (? str)) (san-name str) (repo str) (scratch str)) -> (list (vec any)) !io
+  (let* ((s1 (if (mode-wanted? want "avx512")
+               (list (lib-build-spec "avx512" gcc (list "-O3" "-march=native") repo scratch)) nil))
+         (s2 (if (or (mode-wanted? want "avx2") (equal want "valgrind"))
+               (list (lib-build-spec "avx2" gcc (list "-O2" "-mno-avx512f") repo scratch)) nil))
+         (s3 (if (mode-wanted? want "nobf16")
+               (list (lib-build-spec "nobf16" gcc (list "-O2" "-march=native" "-mno-avx512bf16") repo scratch)) nil))
+         (s4
+           (cond
+             ((not (mode-wanted? want "asan")) nil)
+             ((null san-cc)
+              (progn (print (cat "[SKIP] ASan mode: " san-name " not found")) nil))
+             (t
+              (list (lib-build-spec "asan" san-cc
+                                    (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-O1"
+                                          "-fno-omit-frame-pointer" "-march=native")
+                                    repo scratch)))))
+         (s5
+           (cond
+             ((not (mode-wanted? want "tsan")) nil)
+             ((null san-cc)
+              (progn (print (cat "[SKIP] TSan mode: " san-name " not found")) nil))
+             (t
+              (list (lib-build-spec "tsan" san-cc
+                                    (list "-fsanitize=thread" "-O1" "-march=native")
+                                    repo scratch))))))
+    (append s1 (append s2 (append s3 (append s4 s5))))))
+
+;; Compiles the Typed Alien-S leaf object and Pure-Alien C-ABI library object.
+(def- compile-alien-objs! ((alien str) (repo str) (scratch str)) -> bool (!io !exec !try)
+  (let* ((lib-dir (sh/path-join repo "lib"))
+         (leaf-s (sh/path-join repo "tests/ml/cpu_fuzz_leaf_s.aln"))
+         (cabi (sh/path-join repo "tests/ml/cpu_fuzz_cabi_test.aln"))
+         (leaf-o (sh/path-join scratch "cpu_fuzz_leaf_s.o"))
+         (cabi-o (sh/path-join scratch "cpu_fuzz_cabi_test.o")))
+    (and (ch/run-step! "compile cpu_fuzz_leaf_s.aln (--alien-s --verify-ir)"
+                       (list alien "--alien-s" "--hidden" "-O2" "--verify-ir"
+                             "--file" leaf-s "--out-obj" leaf-o))
+         (ch/run-step! "compile cpu_fuzz_cabi_test.aln (--lib)"
+                       (list alien "-O2" "--lib" "--lib-dir" lib-dir
+                             "--file" cabi "--out-obj" cabi-o)))))
+
+;; Links one mode if selected and compiler is present.
+(def- maybe-link! ((want str) (tag str) (cc (? str)) (flags (list str)) (repo str) (scratch str)
+                   (cabi-o str) (leaf-o str)) -> bool (!io !fs-ro !exec !try)
+  (if (or (not (mode-wanted? want tag)) (null cc))
+    t
+    (link-mode! tag cc flags repo scratch cabi-o leaf-o)))
+
+;; Runs one mode if selected and returns (ok . digest).
+(def- maybe-run! ((want str) (tag str) (scratch str) (threads str) (expect-skip bool))
+    -> (pair bool str) (!io !fs-ro !exec !try)
+  (if (mode-wanted? want tag)
+    (run-mode! tag scratch threads expect-skip)
+    (cons t "")))
+
+;; Prints Cross-ISA digest parity comparison for AVX-512, AVX2, and no-BF16 modes.
+(def- report-digest-parity! ((d1 str) (d2 str) (d3 str)) -> any !io
+  (print "")
+  (print "=== Cross-ISA Digest Parity ===")
+  (print (cat "Digests: avx512:" d1 " avx2:" d2 " nobf16:" d3))
+  (if (and (fx> (len d1) 0) (equal d1 d2))
+    (print (cat "PASS: AVX-512 == AVX2 digest (" d1 ")"))
+    (print (cat "INFO: AVX-512 (" d1 ") vs AVX2 (" d2 ") digests differ (expected: FP reduction order may differ)")))
+  (if (and (fx> (len d1) 0) (equal d1 d3))
+    (print (cat "PASS: AVX-512 == no-BF16 digest (" d1 ")"))
+    (print (cat "INFO: AVX-512 (" d1 ") vs no-BF16 (" d3 ") digests differ (expected when BF16 path changes reduction)"))))
+
+;; Builds and runs requested CPU fuzz modes inside scratch, checking cross-ISA digest parity.
+(def- run-all-modes! ((repo str) (gcc str) (san-cc (? str)) (san-name str) (alien str)
+                      (threads str) (jobs i64) (want str) (scratch str))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if (not (compile-alien-objs! alien repo scratch))
+    nil
+    (let* ((leaf-o (sh/path-join scratch "cpu_fuzz_leaf_s.o"))
+           (cabi-o (sh/path-join scratch "cpu_fuzz_cabi_test.o"))
+           (specs (collect-lib-specs want gcc san-cc san-name repo scratch))
+           (lib-ok (build-libs! specs jobs))
+           (b1 (maybe-link! want "avx512" gcc (list "-O2" "-march=native") repo scratch cabi-o leaf-o))
+           (b2 (if (or (mode-wanted? want "avx2") (equal want "valgrind"))
+                 (link-mode! "avx2" gcc (list "-O2" "-mno-avx512f") repo scratch cabi-o leaf-o)
+                 t))
+           (b3 (maybe-link! want "nobf16" gcc (list "-O2" "-march=native" "-mno-avx512bf16") repo scratch cabi-o leaf-o))
+           (b4 (maybe-link! want "asan" san-cc
+                            (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-O1"
+                                  "-fno-omit-frame-pointer" "-march=native")
+                            repo scratch cabi-o leaf-o))
+           (b5 (maybe-link! want "tsan" san-cc (list "-fsanitize=thread" "-O1" "-march=native")
+                            repo scratch cabi-o leaf-o))
+           (r1 (maybe-run! want "avx512" scratch threads nil))
+           (r2 (maybe-run! want "avx2" scratch threads nil))
+           (r3 (maybe-run! want "nobf16" scratch threads nil))
+           (r4 (maybe-run! want "asan" scratch threads (null san-cc)))
+           (r5 (maybe-run! want "tsan" scratch threads (null san-cc)))
+           (r6 (if (mode-wanted? want "valgrind") (run-valgrind-avx2! scratch threads) t))
+           (all-ok (and lib-ok b1 b2 b3 b4 b5 (car r1) (car r2) (car r3) (car r4) (car r5) r6)))
+      (if (equal want "all") (report-digest-parity! (cdr r1) (cdr r2) (cdr r3)) nil)
+      (if all-ok (print "CPU_FUZZ_PASSED") nil)
+      all-ok)))
+
+;; The ISA matrix uses x86-64-only compiler switches and a Linux C ABI.
+(def- supported-host? () -> bool !exec
+  (let ((r (sh/exec-cmd (list "uname" "-sm") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Linux x86_64"))))
+
+;; Entrypoint: runs the 5-mode CPU fuzz harness (default --jobs 1, max 4).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((av (sys-argv))
+         (parsed (parse-args (if (pairp av) (cdr av) nil) 1 "all" "."))
+         (help? (at parsed 0))
+         (jobs (at parsed 1))
+         (want (at parsed 2))
+         (repo (at parsed 3))
+         (perr (at parsed 4)))
+    (cond
+      (help?
+       (print "Usage: tests/ml/run_cpu_fuzz.aln [--jobs 1..4] [--mode all|avx512|avx2|nobf16|asan|tsan|valgrind] [repo_root]")
+       0)
+      ((fx> (len perr) 0) (print-err (cat "FATAL: " perr)) 1)
+      (t
+       (let* ((thr-raw (or (sh/getenv "ALIEN_ML_FUZZ_THREADS") "8"))
+              (thr-v (s/parse-int-strict thr-raw))
+              (san-name (or (sh/getenv "ALIEN_ML_SAN_CC") "clang"))
+              (gcc (ch/resolve-exe-path "gcc"))
+              (san-cc (ch/resolve-exe-path san-name))
+              (alien (ch/find-tool "ALIEN_BIN" (sh/path-join repo "build/alien") "alien")))
+         (cond
+           ((or (null thr-v) (fx< thr-v 1) (fx> thr-v 1024))
+            (print-err (cat "FATAL: invalid ALIEN_ML_FUZZ_THREADS (must be 1..1024): " thr-raw)) 1)
+           ((not (supported-host?)) (tk/skip-suite! "cpu_fuzz" "Linux x86-64 ISA matrix unavailable") 0)
+           ((null gcc) (tk/skip-suite! "cpu_fuzz" "gcc not found") 0)
+           ((null alien) (tk/skip-suite! "cpu_fuzz" "alien not found") 0)
+           ((and (null san-cc) (or (equal want "asan") (equal want "tsan")))
+            (tk/skip-suite! "cpu_fuzz" (cat san-name " not found")) 0)
+           (t
+            (let ((ok (sh/with-temp-dir "alien_cpu_fuzz_"
+                        (lambda (scratch)
+                          (run-all-modes! repo gcc san-cc san-name alien thr-raw jobs want scratch)))))
+              (if ok 0 1)))))))))

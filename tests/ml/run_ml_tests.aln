@@ -2261,11 +2261,18 @@
       (run-modes repo-dir alien "m43_pr1_cpu_ops_test" "tests/ml/m43_pr1_cpu_ops_test.aln" nil
         "M43_PR1_CPU_OPS_PASSED" (list 'o2)))))
 
-;; Dispatches section to run-section plus the M13, M14, and M14 parity suites when selected directly or via all.
+;; Runs the dedicated CPU ISA/sanitizer fuzz matrix separately from the fast ML suites.
+(def- run-cpu-fuzz-section ((repo-dir str) (tally (list i64))) -> (list i64) (!io !exec)
+  (run-marker-check repo-dir "cpu_fuzz"
+    (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/ml/run_cpu_fuzz.aln")
+    nil "CPU_FUZZ_PASSED" tally))
+
+;; Dispatches extended sections when selected directly or via all.
 (def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str))
   -> (list i64) (!io !fs !fs-ro !exec !try)
   (cond
     ((equal section "fp8") (run-fp8 repo-dir alien (tally-init)))
+    ((equal section "cpu_fuzz") (run-cpu-fuzz-section repo-dir (tally-init)))
     ((equal section "m14_parity")
      (let* ((rt-bin (m12-rt-bin repo-dir alien tmp-dir))
             (has-rt (and (stringp rt-bin) (fx> (len rt-bin) 0)))
@@ -2346,9 +2353,12 @@
         "tests/ml/m13_cr8_multigpu_recsys_test.aln" rt-bin env-rt-bin
         "PASS: m13_cr8_multigpu_recsys_test"))))
 
-;; Runs additional M11 CPU-safe suites: fast CPU HSTU plus serving/Llama-3 8B suites (skipping GPU sections on CPU).
+;; Runs additional M11 CPU-safe suites, including the fixture oracles without CUDA or Python.
 (def- run-m11-extra ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !exec)
   (->> tally
+    (run-marker-check repo-dir "m11_ref_math_test"
+      (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/ml/m11_ref_math_test.aln")
+      nil "M11_REF_MATH_PASSED")
     (run-modes repo-dir alien "m11_hstu_fast_test" "tests/ml/m11_hstu_fast_test.aln"
       nil "M11_HSTU_FAST_ALL_PASSED" (list 'o1))
     (run-modes repo-dir alien "m11_serve_runtime_test" "tests/ml/m11_serve_runtime_test.aln"
@@ -2793,7 +2803,7 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|cpu|serve|train|pure_gpu|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|multigpu]")
+  "usage: tests/ml/run_ml_tests.aln [all|cpu|cpu_fuzz|serve|train|pure_gpu|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|multigpu]")
 
 ;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8; full runs m0..m4 + m8 + serve + train + pure_gpu).
 (def- cpu-ml-sections ((fast bool)) -> (list str)
@@ -2824,7 +2834,7 @@
          (fmode (at fl 1))
          (rest0 (at fl 2))
          (ferr (at fl 3))
-         (valid-sections (list "all" "cpu" "serve" "train" "pure_gpu" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
+         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "multigpu")))
     (cond
       ((not (equal ferr "")) (vec 'err "" "" jobs fmode))
       ((null rest0) (vec 'run "all" "" jobs fmode))
@@ -2926,6 +2936,7 @@
          (print "  --fast / --full  Select 2-mode (-O2, GC64K) or full 3-mode (-O1, -O2, GC64K) matrix")
          (print "  --jobs N         Parallel worker count for cpu suite (1..32; default 8)")
          (print "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train in --fast; adds m2a,m8 in --full)")
+         (print "  cpu_fuzz         Run the standalone ISA and sanitizer fuzz matrix")
          (print "  serve            Run AlienServe CPU host test (mock CUDA + k_sample_rows) and real-engine ACR E2E suite")
          (print "  train            Run AlienTrain-GPU host whitebox, Pure-Alien control-plane, and ext/ml pinned async DMA tests")
          (print "  m0..m12          Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")

@@ -1,0 +1,1079 @@
+;;; tests/ml/cpu_fuzz_cabi_test.aln -- Adversarial CPU kernel correctness harness (Pure-Alien + Typed Alien-S C-ABI)
+;;;
+;;; Tests GEMM (f32/f64), QGEMM (q8_0), LayerNorm, Softmax (CPU_SOFTMAX_FWD),
+;;; GEMM_EPI, EW unary/binary, and GEMV across hostile edge shapes with:
+;;;   1. Guard-page OOB detection via direct mmap/mprotect/munmap + fork/waitpid SIGSEGV self-test
+;;;   2. Pure f64 reference comparison for numerical correctness
+;;;   3. Multi-thread stress (1T, 2T, 4T, 8T, 16T) with zero-GC Alien/Typed Alien-S workers and f64 parity
+;;;   4. Zero active_handles leak check
+;;;   5. Deterministic 64-bit FNV-1a output digest via Typed Alien-S for cross-ISA parity checking
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-log "log" ((x f64)) -> f64)
+(extern-c c-tanh "tanh" ((x f64)) -> f64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+(extern-c cf-sys-info "cf_sys_info" ((out c-ptr)) -> void)
+(extern-c cf-errno "cf_errno" () -> i32)
+(extern-c cf-wait-sigsegv "cf_wait_sigsegv" ((st i32)) -> i32)
+(extern-c cf-mt-spawn-join "cf_mt_spawn_join" ((nt i32) (args c-ptr) (stride u64)) -> i32)
+
+(extern-c s-fnv1a-init "cf_s_fnv1a_init" ((st c-ptr) (slen i64)) -> i64)
+(extern-c s-fnv1a-feed "cf_s_fnv1a_feed" ((st c-ptr) (slen i64) (buf c-ptr) (n i64)) -> i64)
+(extern-c s-rng-init "cf_s_rng_init" ((st c-ptr) (slen i64)) -> i64)
+(extern-c s-rng-next "cf_s_rng_next" ((st c-ptr) (slen i64)) -> i64)
+(extern-c s-guard-layout "cf_s_guard_layout" ((sz i64) (ps i64) (out c-ptr) (olen i64)) -> i64)
+(extern-c s-mt-next-rid "cf_s_mt_next_rid" ((ctr c-ptr) (clen i64)) -> i64)
+(extern-c s-fmt-mt-cmd "cf_s_fmt_mt_gemm_cmd" ((dst c-ptr) (dlen i64) (params c-ptr) (plen i64)) -> i64)
+(extern-c s-parse-ok-h "cf_s_parse_ok_handle" ((resp c-ptr) (rlen i64) (oh c-ptr) (olen i64)) -> i64)
+
+(extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-rpc "alien_ml_ffi_rpc" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
+(extern-c ffi-upload-f32 "alien_ml_ffi_upload_f32" ((st c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-download-f32 "alien_ml_ffi_download_f32" ((st c-ptr) (h u64) (dst c-ptr) (n i64) (og c-ptr)) -> i32)
+(extern-c ffi-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (onb c-ptr)) -> i32)
+(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+(extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+(extern-c ffi-last-err "alien_ml_ffi_last_error" () -> c-ptr)
+
+;; State layout inside ctx (16 x i64 = 128 bytes):
+;;   0: pass        8: fail       16: total      24: req_id
+;;  32: digest(u64) 40: mt_rid    48..64: rng(16B)
+;;  64: rpc_buf(1M) 72: scratch   80: sys_info   88: cmd_buf(8K)
+
+;; Checked calloc wrapper failing closed on OOM.
+(def- alloc! ((n i64) (sz i64) (what str)) -> int (!io !ffi)
+  (let ((p (c-calloc (if (fx> n 0) n 1) sz)))
+    (if (= p 0) (error (cat "calloc failed: " what)) p)))
+
+;; Reads alien_ml_ffi_last_error() as an Alien string.
+(def- last-err () -> str !ffi
+  (let ((p (ffi-last-err)))
+    (if (= p 0) "" (or (ffi-read-cstr p 512) ""))))
+
+;; Rounds f64 value x to exact IEEE-754 binary32 and widens back to f64.
+(def- to-f32 ((x f64)) -> f64
+  (f32-bits->f64 (f64->f32-bits x)))
+
+;; Allocates and initializes harness context (PRNG, counters, FNV-1a digest, sys_info, RPC buffers).
+(def- ctx-new! () -> int (!io !ffi)
+  (let ((ctx (alloc! 16 8 "ctx"))
+        (rbuf (alloc! 1048576 1 "rpc_buf"))
+        (sc (alloc! 16 8 "scratch"))
+        (si (alloc! 8 8 "sys_info"))
+        (cbuf (alloc! 8192 1 "cmd_buf")))
+    (ffi-write-i64 ctx 0 0)
+    (ffi-write-i64 ctx 8 0)
+    (ffi-write-i64 ctx 16 0)
+    (ffi-write-i64 ctx 24 1)
+    (ffi-write-u64 ctx 40 10000)
+    (ffi-write-ptr ctx 64 rbuf)
+    (ffi-write-ptr ctx 72 sc)
+    (ffi-write-ptr ctx 80 si)
+    (ffi-write-ptr ctx 88 cbuf)
+    (cf-sys-info si)
+    (if (not (fx= (s-fnv1a-init (+ ctx 32) 8) 0)) (error "fnv1a init failed") nil)
+    (if (not (fx= (s-rng-init (+ ctx 48) 16) 0)) (error "rng init failed") nil)
+    ctx))
+
+;; Frees harness context and all owned buffers.
+(def- ctx-free! ((ctx int)) -> any !ffi
+  (c-free (ffi-read-ptr ctx 64))
+  (c-free (ffi-read-ptr ctx 72))
+  (c-free (ffi-read-ptr ctx 80))
+  (c-free (ffi-read-ptr ctx 88))
+  (c-free ctx))
+
+;; Records one test pass or failure.
+(def- check! ((ctx int) (label str) (ok bool)) -> bool (!io !ffi)
+  (ffi-write-i64 ctx 16 (fx+ (ffi-read-i64-fx ctx 16) 1))
+  (if ok
+    (progn (ffi-write-i64 ctx 0 (fx+ (ffi-read-i64-fx ctx 0) 1)) t)
+    (progn
+      (ffi-write-i64 ctx 8 (fx+ (ffi-read-i64-fx ctx 8) 1))
+      (print-err (cat "  FAIL: " label))
+      nil)))
+
+;; Folds n bytes at p into the running 64-bit FNV-1a digest via Typed Alien-S.
+(def- digest-bytes! ((ctx int) (p int) (n i64)) -> any !ffi
+  (s-fnv1a-feed (+ ctx 32) 8 p n)
+  nil)
+
+;; Formats a 32-bit unsigned integer as 8 lowercase hex digits.
+(def- hex8 ((v i64) (shift i64) (acc str)) -> str
+  (if (fx< shift 0)
+    acc
+    (let* ((nib (fxand (fxshr v shift) 15))
+           (ch (sub "0123456789abcdef" nib (fx+ nib 1))))
+      (hex8 v (fx- shift 4) (cat acc ch)))))
+
+;; Returns a deterministic f32 value in [-1, 1) from Typed Alien-S xoshiro128+.
+(def- rand-f32! ((ctx int)) -> f64 !ffi
+  (f64/ (f64 (fx- (fxand (s-rng-next (+ ctx 48) 16) 65535) 32768)) 32768.0))
+
+;; Reads float32 at element index i from ptr as f64.
+(def- read-f32 ((p int) (i i64)) -> f64 !ffi
+  (f32-bits->f64 (ffi-read-u32 p (fx* i 4))))
+
+;; Writes f64 rounded to binary32 at element index i of ptr.
+(def- write-f32! ((p int) (i i64) (v f64)) -> any !ffi
+  (ffi-write-f32 p (fx* i 4) v))
+
+;; Fills n float32 slots at p with deterministic PRNG values.
+(def- fill-rand-f32! ((ctx int) (p int) (i i64) (n i64)) -> any !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (write-f32! p i (rand-f32! ctx))
+      (fill-rand-f32! ctx p (fx+ i 1) n))))
+
+;; Fills n float64 slots at p with deterministic PRNG values.
+(def- fill-rand-f64! ((ctx int) (p int) (i i64) (n i64)) -> any !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-f64 p (fx* i 8) (rand-f32! ctx))
+      (fill-rand-f64! ctx p (fx+ i 1) n))))
+
+;; Copies n float32 values from src into f64 buffer dst.
+(def- f32->f64-buf! ((src int) (dst int) (i i64) (n i64)) -> any !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-f64 dst (fx* i 8) (read-f32 src i))
+      (f32->f64-buf! src dst (fx+ i 1) n))))
+
+;; Allocates a guard-paged buffer of sz bytes via Typed Alien-S layout + mmap/mprotect, returning (user base len).
+(def- guard-alloc! ((ctx int) (sz i64)) -> (list int) (!io !ffi)
+  (let* ((si (ffi-read-ptr ctx 80))
+         (sc (ffi-read-ptr ctx 72))
+         (ps (ffi-read-i64-fx si 0))
+         (prot-rw (ffi-read-i64-fx si 8))
+         (map-fl (ffi-read-i64-fx si 16))
+         (map-fail (ffi-read-u64 si 24))
+         (prot-none (ffi-read-i64-fx si 40)))
+    (if (not (fx= (s-guard-layout sz ps sc 32) 0))
+      (error "guard-alloc layout failed")
+      (let* ((tot (ffi-read-i64-fx sc 8))
+             (goff (ffi-read-i64-fx sc 16))
+             (uoff (ffi-read-i64-fx sc 24))
+             (p (c-mmap 0 tot prot-rw map-fl -1 0)))
+        (cond
+          ((or (= p 0) (u64= p map-fail)) (error "guard-alloc mmap failed"))
+          ((not (fx= (c-mprotect (+ p goff) ps prot-none) 0))
+           (progn (c-munmap p tot) (error "guard-alloc mprotect failed")))
+          (t (list (+ p uoff) p tot)))))))
+
+;; Releases a guard-paged buffer triple (user_ptr base map_len) via munmap.
+(def- guard-free! ((g (list int))) -> any !ffi
+  (let ((base (nth 1 g))
+        (mlen (nth 2 g)))
+    (if (and (not (= base 0)) (> mlen 0)) (c-munmap base mlen) 0)
+    nil))
+
+;; Loops waitpid on pid while interrupted by EINTR.
+(def- waitpid-eintr! ((pid i64) (st-p int) (eintr i64)) -> i64 !ffi
+  (let ((wr (c-waitpid pid st-p 0)))
+    (if (and (fx< wr 0) (fx= (cf-errno) eintr))
+      (waitpid-eintr! pid st-p eintr)
+      wr)))
+
+;; Forks a child that reads 1 byte past a guard-paged buffer and verifies SIGSEGV termination.
+(def- run-guard-sigsegv-test! ((ctx int)) -> any (!io !ffi)
+  (let* ((si (ffi-read-ptr ctx 80))
+         (has-san (ffi-read-i64-fx si 32))
+         (eintr (ffi-read-i64-fx si 48)))
+    (if (not (fx= has-san 0))
+      (print "  [SKIP] guard_alloc SIGSEGV test: sanitizer active")
+      (let* ((g (guard-alloc! ctx 16))
+             (u (nth 0 g))
+             (_w (ffi-write-u8 u 15 88))
+             (pid (c-fork)))
+        (cond
+          ((fx< pid 0) (guard-free! g) (check! ctx "guard_alloc OOB triggers SIGSEGV" nil) nil)
+          ((fx= pid 0) (let ((b (ffi-read-u8 u 16))) (c-exit (fxand b 127)) nil))
+          (t
+           (let* ((st-p (+ (ffi-read-ptr ctx 72) 64))
+                  (_z (ffi-write-i32 st-p 0 0))
+                  (wr (waitpid-eintr! pid st-p eintr))
+                  (st (ffi-read-i32 st-p 0))
+                  (ok (and (fx= wr pid) (fx= (cf-wait-sigsegv st) 1))))
+             (guard-free! g)
+             (check! ctx "guard_alloc OOB triggers SIGSEGV" ok)
+             nil)))))))
+
+;; Sends one V1 RPC command and parses the non-zero OK handle via Typed Alien-S (0 on error).
+(def- rpc-ok-handle! ((ctx int) (st int) (cmd str)) -> int (!io !ffi)
+  (let* ((rid (ffi-read-i64-fx ctx 24))
+         (_inc (ffi-write-i64 ctx 24 (fx+ rid 1)))
+         (full (cat "V1 " (str rid) " " cmd))
+         (n (len full))
+         (cbuf (ffi-read-ptr ctx 88)))
+    (if (or (fx<= n 0) (fx> n 8192))
+      (progn (print-err (cat "  RPC cmd length out of range: " (str n))) 0)
+      (let* ((_wb (ffi-write-bytes cbuf n full))
+             (rbuf (ffi-read-ptr ctx 64))
+             (sc (ffi-read-ptr ctx 72))
+             (_zl (ffi-write-u64 sc 16 0))
+             (rc (ffi-rpc st cbuf n rbuf 1048576 (+ sc 16))))
+        (if (and (fx< rc 0) (not (fx= rc -5)))
+          (progn (print-err (cat "  RPC FAIL rc=" (str rc) " cmd='" cmd "' err='" (last-err) "'")) 0)
+          (let* ((olen (ffi-read-i64-fx sc 16))
+                 (cap (if (fx< olen 1048576) olen 1048576))
+                 (_zh (ffi-write-u64 sc 56 0)))
+            (if (and (fx> cap 0) (fx= (s-parse-ok-h rbuf cap (+ sc 56) 8) 1))
+              (ffi-read-u64 sc 56)
+              0)))))))
+
+;; Uploads n float32 values and returns handle (or 0 on failure).
+(def- upload-f32! ((ctx int) (st int) (p int) (n i64)) -> int (!io !ffi)
+  (let* ((sc (ffi-read-ptr ctx 72))
+         (_z (ffi-write-u64 sc 24 0))
+         (rc (ffi-upload-f32 st p n (+ sc 24))))
+    (if (fx= rc 0)
+      (ffi-read-u64 sc 24)
+      (progn (print-err (cat "  upload_f32 fail rc=" (str rc) " err='" (last-err) "'")) 0))))
+
+;; Uploads n typed elements (dt=1 for f64) and returns handle (or 0 on failure).
+(def- upload-raw! ((ctx int) (st int) (dt i64) (p int) (n i64)) -> int (!io !ffi)
+  (let* ((sc (ffi-read-ptr ctx 72))
+         (_z (ffi-write-u64 sc 24 0))
+         (rc (ffi-upload st dt p n (+ sc 24))))
+    (if (fx= rc 0)
+      (ffi-read-u64 sc 24)
+      (progn (print-err (cat "  upload fail rc=" (str rc) " err='" (last-err) "'")) 0))))
+
+;; Downloads n float32 elements from handle h into out and verifies exact count.
+(def- download-f32! ((ctx int) (st int) (h int) (out int) (n i64)) -> bool (!io !ffi)
+  (let* ((sc (ffi-read-ptr ctx 72))
+         (_z (ffi-write-i64 sc 32 -1))
+         (rc (ffi-download-f32 st h out n (+ sc 32)))
+         (got (ffi-read-i64-fx sc 32)))
+    (if (and (fx= rc 0) (fx= got n))
+      t
+      (progn
+        (print-err (cat "  download_f32 fail rc=" (str rc) " got=" (str got) " want=" (str n) " err='" (last-err) "'"))
+        nil))))
+
+;; Frees a non-zero tensor handle.
+(def- free-h! ((st int) (h int)) -> any !ffi
+  (if (= h 0) nil (progn (ffi-free st h) nil)))
+
+;; Returns current active_handles count for session st.
+(def- active-handles! ((ctx int) (st int)) -> i64 !ffi
+  (let ((sc (ffi-read-ptr ctx 72)))
+    (ffi-write-i64 sc 40 0)
+    (ffi-stats st (+ sc 40) 0 0)
+    (ffi-read-i64-fx sc 40)))
+
+;; Absolute value of f64.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True iff x is finite (neither NaN nor +/-Inf).
+(def- finite-f64? ((x f64)) -> bool
+  (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+;; Compares f32 value a against expected f32 b with relative/absolute tolerance tol.
+(def- f32-close? ((a f64) (b f64) (tol f64)) -> bool
+  (cond
+    ((not (f64= b b)) (not (f64= a a)))
+    ((not (finite-f64? b)) (f64= a b))
+    ((not (finite-f64? a)) nil)
+    (t (let* ((ab (fabs b))
+              (sc (if (f64> ab 1.0) ab 1.0))
+              (delta (fabs (to-f32 (f64- a b))))
+              (limit (to-f32 (f64* (to-f32 tol) sc))))
+         (not (f64> delta limit))))))
+
+;; Checks n float32 values at got against f64 ref buffer with tolerance tol.
+(def- arr-close-loop! ((got int) (ref int) (i i64) (n i64) (tol f64) (label str)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (let ((g (read-f32 got i))
+          (r (to-f32 (ffi-read-f64 ref (fx* i 8)))))
+      (if (f32-close? g r tol)
+        (arr-close-loop! got ref (fx+ i 1) n tol label)
+        (progn
+          (print-err (cat "  " label " mismatch at [" (str i) "]: got " (str g) " expected " (str r)))
+          nil)))))
+
+;; Inner dot product for f64 GEMM (transB=0: B[k*N+j], transB=1: B[j*K+k]).
+(def- gemm-dot ((a int) (b int) (row-a i64) (col-b i64) (k i64) (n i64) (kdim i64) (tb bool) (acc f64)) -> f64 !ffi
+  (if (fx>= k kdim)
+    acc
+    (let ((av (ffi-read-f64 a (fx* (fx+ row-a k) 8)))
+          (bv (ffi-read-f64 b (fx* (if tb (fx+ (fx* col-b kdim) k) (fx+ (fx* k n) col-b)) 8))))
+      (gemm-dot a b row-a col-b (fx+ k 1) n kdim tb (f64+ acc (f64* av bv))))))
+
+;; Computes f64 reference GEMM row i of C[M,N] = A * B (or A * B^T when tb is true).
+(def- ref-gemm-cols! ((a int) (b int) (c int) (i i64) (j i64) (n i64) (k i64) (tb bool)) -> any !ffi
+  (if (fx>= j n)
+    nil
+    (progn
+      (ffi-write-f64 c (fx* (fx+ (fx* i n) j) 8) (gemm-dot a b (fx* i k) j 0 n k tb 0.0))
+      (ref-gemm-cols! a b c i (fx+ j 1) n k tb))))
+
+;; Outer row loop for f64 reference GEMM.
+(def- ref-gemm-f64! ((a int) (b int) (c int) (i i64) (m i64) (n i64) (k i64) (tb bool)) -> any !ffi
+  (if (fx>= i m)
+    nil
+    (progn
+      (ref-gemm-cols! a b c i 0 n k tb)
+      (ref-gemm-f64! a b c (fx+ i 1) m n k tb))))
+
+;; Runs one GEMM f32 test (transB=0 or transB=1) with guard-paged uploads and f64 parity.
+(def- test-gemm-f32! ((ctx int) (st int) (m i64) (n i64) (k i64) (tb bool)) -> any (!io !ffi)
+  (let ((label (cat "GEMM f32" (if tb " transB" "") " M=" (str m) " N=" (str n) " K=" (str k))))
+    (if (or (fx= m 0) (fx= n 0) (fx= k 0))
+      (let* ((z (alloc! 1 4 "z"))
+             (ha (upload-f32! ctx st z (if (fx> (fx* m k) 0) (fx* m k) 0)))
+             (hb (upload-f32! ctx st z (if (fx> (fx* k n) 0) (fx* k n) 0)))
+             (hc (rpc-ok-handle! ctx st (cat "GEMM " (str ha) " " (str hb) " "
+                                             (str m) " " (str n) " " (str k) " 0 0"))))
+        (check! ctx label (or (not (= hc 0)) (fx= (fx* m n) 0)))
+        (free-h! st ha) (free-h! st hb) (free-h! st hc) (c-free z))
+      (let* ((bn (if tb (fx* n k) (fx* k n)))
+             (ga (guard-alloc! ctx (fx* (fx* m k) 4)))
+             (gb (guard-alloc! ctx (fx* bn 4)))
+             (ap (nth 0 ga)) (bp (nth 0 gb))
+             (_fa (fill-rand-f32! ctx ap 0 (fx* m k)))
+             (_fb (fill-rand-f32! ctx bp 0 bn))
+             (ha (upload-f32! ctx st ap (fx* m k)))
+             (hb (upload-f32! ctx st bp bn)))
+        (if (or (= ha 0) (= hb 0))
+          (progn (free-h! st ha) (free-h! st hb) (guard-free! ga) (guard-free! gb) (check! ctx label nil) nil)
+          (let ((hc (rpc-ok-handle! ctx st (cat "GEMM " (str ha) " " (str hb) " "
+                                                (str m) " " (str n) " " (str k)
+                                                (if tb " 0 1" " 0 0")))))
+            (if (= hc 0)
+              (progn (free-h! st ha) (free-h! st hb) (guard-free! ga) (guard-free! gb) (check! ctx label nil) nil)
+              (let ((c (alloc! (fx* m n) 4 "C")))
+                (if (not (download-f32! ctx st hc c (fx* m n)))
+                  (progn (c-free c) (free-h! st ha) (free-h! st hb) (free-h! st hc)
+                         (guard-free! ga) (guard-free! gb) (check! ctx label nil) nil)
+                  (let ((ad (alloc! (fx* m k) 8 "Ad"))
+                        (bd (alloc! bn 8 "Bd"))
+                        (cd (alloc! (fx* m n) 8 "Cd")))
+                    (f32->f64-buf! ap ad 0 (fx* m k))
+                    (f32->f64-buf! bp bd 0 bn)
+                    (ref-gemm-f64! ad bd cd 0 m n k tb)
+                    (let ((ok (arr-close-loop! c cd 0 (fx* m n) 0.0001 label)))
+                      (if ok (digest-bytes! ctx c (fx* (fx* m n) 4)) nil)
+                      (check! ctx label ok))
+                    (c-free c) (c-free ad) (c-free bd) (c-free cd)
+                    (free-h! st ha) (free-h! st hb) (free-h! st hc)
+                    (guard-free! ga) (guard-free! gb)))))))))))
+
+;; Checks f64 GEMM result buffer against f64 reference with 1e-10 tolerance.
+(def- f64-close-loop! ((got int) (ref int) (i i64) (n i64) (label str)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (let* ((g (ffi-read-f64 got (fx* i 8)))
+           (r (ffi-read-f64 ref (fx* i 8)))
+           (ar (fabs r))
+           (sc (if (f64> ar 1.0) ar 1.0)))
+      (if (and (finite-f64? g) (not (f64> (fabs (f64- g r)) (f64* 1.0e-10 sc))))
+        (f64-close-loop! got ref (fx+ i 1) n label)
+        (progn (print-err (cat "  " label " mismatch at [" (str i) "]: got " (str g) " expected " (str r))) nil)))))
+
+;; Runs one GEMM f64 test with guard-paged uploads and 1e-10 f64 parity.
+(def- test-gemm-f64! ((ctx int) (st int) (m i64) (n i64) (k i64)) -> any (!io !ffi)
+  (let* ((label (cat "GEMM f64 M=" (str m) " N=" (str n) " K=" (str k)))
+         (ga (guard-alloc! ctx (fx* (fx* m k) 8)))
+         (gb (guard-alloc! ctx (fx* (fx* k n) 8)))
+         (ap (nth 0 ga)) (bp (nth 0 gb))
+         (_fa (fill-rand-f64! ctx ap 0 (fx* m k)))
+         (_fb (fill-rand-f64! ctx bp 0 (fx* k n)))
+         (ha (upload-raw! ctx st 1 ap (fx* m k)))
+         (hb (upload-raw! ctx st 1 bp (fx* k n))))
+    (if (or (= ha 0) (= hb 0))
+      (progn (free-h! st ha) (free-h! st hb) (guard-free! ga) (guard-free! gb) (check! ctx label nil) nil)
+      (let ((hc (rpc-ok-handle! ctx st (cat "GEMM " (str ha) " " (str hb) " "
+                                            (str m) " " (str n) " " (str k) " 0 0"))))
+        (if (= hc 0)
+          (progn (free-h! st ha) (free-h! st hb) (guard-free! ga) (guard-free! gb) (check! ctx label nil) nil)
+          (let* ((nb (fx* (fx* m n) 8))
+                 (c (alloc! (fx* m n) 8 "Cf64"))
+                 (sc (ffi-read-ptr ctx 72))
+                 (_z (ffi-write-u64 sc 48 0))
+                 (dlrc (ffi-download st hc c nb (+ sc 48)))
+                 (gotb (ffi-read-i64-fx sc 48)))
+            (if (or (not (fx= dlrc 0)) (not (fx= gotb nb)))
+              (progn (c-free c) (free-h! st ha) (free-h! st hb) (free-h! st hc)
+                     (guard-free! ga) (guard-free! gb) (check! ctx label nil) nil)
+              (let ((cd (alloc! (fx* m n) 8 "Cdf64")))
+                (ref-gemm-f64! ap bp cd 0 m n k nil)
+                (let ((ok (f64-close-loop! c cd 0 (fx* m n) label)))
+                  (if ok (digest-bytes! ctx c nb) nil)
+                  (check! ctx label ok))
+                (c-free c) (c-free cd)
+                (free-h! st ha) (free-h! st hb) (free-h! st hc)
+                (guard-free! ga) (guard-free! gb)))))))))
+
+;; Inner dot product for QGEMM q8_0 reference: sum_k A[i,k] * signed_i8(qw[j,k]).
+(def- q8-dot ((ap int) (qw int) (row-a i64) (row-w i64) (k i64) (kdim i64) (acc f64)) -> f64 !ffi
+  (if (fx>= k kdim)
+    acc
+    (let* ((av (read-f32 ap (fx+ row-a k)))
+           (ub (ffi-read-u8 qw (fx+ row-w k)))
+           (sb (if (fx>= ub 128) (fx- ub 256) ub)))
+      (q8-dot ap qw row-a row-w (fx+ k 1) kdim (f64+ acc (f64* av (f64 sb)))))))
+
+;; Computes f64 QGEMM reference C[i,j] = q8_dot(A[i], qw[j]) * scales[j].
+(def- ref-q8-cols! ((ap int) (qw int) (scl int) (cd int) (i i64) (j i64) (n i64) (k i64)) -> any !ffi
+  (if (fx>= j n)
+    nil
+    (let ((v (f64* (q8-dot ap qw (fx* i k) (fx* j k) 0 k 0.0) (read-f32 scl j))))
+      (ffi-write-f64 cd (fx* (fx+ (fx* i n) j) 8) v)
+      (ref-q8-cols! ap qw scl cd i (fx+ j 1) n k))))
+
+;; Outer row loop for f64 QGEMM q8_0 reference.
+(def- ref-q8-rows! ((ap int) (qw int) (scl int) (cd int) (i i64) (m i64) (n i64) (k i64)) -> any !ffi
+  (if (fx>= i m)
+    nil
+    (progn
+      (ref-q8-cols! ap qw scl cd i 0 n k)
+      (ref-q8-rows! ap qw scl cd (fx+ i 1) m n k))))
+
+;; Runs one QGEMM q8_0 test with QUANT_PACK_W/S and exact dequantized f64 reference.
+(def- test-qgemm-q8! ((ctx int) (st int) (m i64) (n i64) (k i64)) -> any (!io !ffi)
+  (let* ((label (cat "QGEMM q8_0 M=" (str m) " N=" (str n) " K=" (str k)))
+         (ga (guard-alloc! ctx (fx* (fx* m k) 4)))
+         (gw (guard-alloc! ctx (fx* (fx* n k) 4)))
+         (ap (nth 0 ga)) (wp (nth 0 gw))
+         (_fa (fill-rand-f32! ctx ap 0 (fx* m k)))
+         (_fw (fill-rand-f32! ctx wp 0 (fx* n k)))
+         (ha (upload-f32! ctx st ap (fx* m k)))
+         (hwf (upload-f32! ctx st wp (fx* n k)))
+         (hqw (if (and (not (= ha 0)) (not (= hwf 0)))
+                (rpc-ok-handle! ctx st (cat "QUANT_PACK_W q8_0 " (str hwf) " " (str n) " " (str k) " 0")) 0))
+         (hqs (if (not (= hqw 0))
+                (rpc-ok-handle! ctx st (cat "QUANT_PACK_S q8_0 " (str hwf) " " (str n) " " (str k) " 0")) 0))
+         (hc (if (not (= hqs 0))
+               (rpc-ok-handle! ctx st (cat "QGEMM q8_0 " (str ha) " " (str hqw) " " (str hqs) " "
+                                           (str m) " " (str n) " " (str k))) 0)))
+    (if (= hc 0)
+      (check! ctx label nil)
+      (let* ((c (alloc! (fx* m n) 4 "Cq8"))
+             (scl (alloc! n 4 "Sq8"))
+             (qw (alloc! (fx* n k) 1 "QW8"))
+             (cd (alloc! (fx* m n) 8 "Cdq8"))
+             (sc (ffi-read-ptr ctx 72))
+             (_z (ffi-write-u64 sc 48 0))
+             (ok-dl (and (download-f32! ctx st hc c (fx* m n))
+                         (download-f32! ctx st hqs scl n)
+                         (fx= (ffi-download st hqw qw (fx* n k) (+ sc 48)) 0)
+                         (fx= (ffi-read-i64-fx sc 48) (fx* n k)))))
+        (if ok-dl
+          (progn
+            (ref-q8-rows! ap qw scl cd 0 m n k)
+            (let ((ok (arr-close-loop! c cd 0 (fx* m n) 0.0001 label)))
+              (if ok (digest-bytes! ctx c (fx* (fx* m n) 4)) nil)
+              (check! ctx label ok)))
+          (check! ctx label nil))
+        (c-free c) (c-free scl) (c-free qw) (c-free cd)))
+    (free-h! st ha) (free-h! st hwf) (free-h! st hqw) (free-h! st hqs) (free-h! st hc)
+    (guard-free! ga) (guard-free! gw)))
+
+;; Computes sum of row r of f64 buffer x[M,D].
+(def- row-sum ((x int) (base i64) (j i64) (d i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d) acc (row-sum x base (fx+ j 1) d (f64+ acc (ffi-read-f64 x (fx* (fx+ base j) 8))))))
+
+;; Computes variance sum of row r around mean.
+(def- row-var ((x int) (base i64) (j i64) (d i64) (mean f64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d)
+    acc
+    (let ((diff (f64- (ffi-read-f64 x (fx* (fx+ base j) 8)) mean)))
+      (row-var x base (fx+ j 1) d mean (f64+ acc (f64* diff diff))))))
+
+;; Writes normalized LayerNorm row r into out.
+(def- ln-write-row! ((x int) (w int) (b int) (out int) (base i64) (j i64) (d i64) (mean f64) (inv f64)) -> any !ffi
+  (if (fx>= j d)
+    nil
+    (let* ((xh (f64* (f64- (ffi-read-f64 x (fx* (fx+ base j) 8)) mean) inv))
+           (v (f64+ (f64* xh (ffi-read-f64 w (fx* j 8))) (ffi-read-f64 b (fx* j 8)))))
+      (ffi-write-f64 out (fx* (fx+ base j) 8) v)
+      (ln-write-row! x w b out base (fx+ j 1) d mean inv))))
+
+;; Computes f64 reference LayerNorm across M rows of width D.
+(def- ref-ln-rows! ((x int) (w int) (b int) (out int) (r i64) (m i64) (d i64)) -> any !ffi
+  (if (fx>= r m)
+    nil
+    (let* ((base (fx* r d))
+           (mean (f64/ (row-sum x base 0 d 0.0) (f64 d)))
+           (var (f64/ (row-var x base 0 d mean 0.0) (f64 d)))
+           (inv (f64/ 1.0 (c-sqrt (f64+ var 1.0e-5)))))
+      (ln-write-row! x w b out base 0 d mean inv)
+      (ref-ln-rows! x w b out (fx+ r 1) m d))))
+
+;; Fills LayerNorm weights (0.5f + rand_f32()*0.5f) and biases (rand_f32()*0.1f) in exact binary32.
+(def- fill-ln-wb! ((ctx int) (wp int) (bp int) (j i64) (d i64)) -> any !ffi
+  (if (fx>= j d)
+    nil
+    (let ((w0 (to-f32 (f64+ 0.5 (to-f32 (f64* (rand-f32! ctx) 0.5)))))
+          (b0 (to-f32 (f64* (rand-f32! ctx) (to-f32 0.1)))))
+      (write-f32! wp j w0)
+      (write-f32! bp j b0)
+      (fill-ln-wb! ctx wp bp (fx+ j 1) d))))
+
+;; Runs one LayerNorm test with guard-paged uploads and f64 parity.
+(def- test-layernorm! ((ctx int) (st int) (m i64) (d i64)) -> any (!io !ffi)
+  (let* ((label (cat "LayerNorm M=" (str m) " D=" (str d)))
+         (gx (guard-alloc! ctx (fx* (fx* m d) 4)))
+         (gw (guard-alloc! ctx (fx* d 4)))
+         (gb (guard-alloc! ctx (fx* d 4)))
+         (xp (nth 0 gx)) (wp (nth 0 gw)) (bp (nth 0 gb))
+         (_fx (fill-rand-f32! ctx xp 0 (fx* m d)))
+         (_fw (fill-ln-wb! ctx wp bp 0 d))
+         (hx (upload-f32! ctx st xp (fx* m d)))
+         (hw (upload-f32! ctx st wp d))
+         (hb (upload-f32! ctx st bp d))
+         (ho (if (and (not (= hx 0)) (not (= hw 0)) (not (= hb 0)))
+               (rpc-ok-handle! ctx st (cat "LAYERNORM_FWD " (str hx) " " (str hw) " " (str hb)
+                                           " " (str m) " " (str d) " 1e-5")) 0)))
+    (if (= ho 0)
+      (check! ctx label nil)
+      (let ((out (alloc! (fx* m d) 4 "LN")))
+        (if (not (download-f32! ctx st ho out (fx* m d)))
+          (check! ctx label nil)
+          (let ((xd (alloc! (fx* m d) 8 "Xd"))
+                (wd (alloc! d 8 "Wd"))
+                (bd (alloc! d 8 "Bd"))
+                (rd (alloc! (fx* m d) 8 "Rd")))
+            (f32->f64-buf! xp xd 0 (fx* m d))
+            (f32->f64-buf! wp wd 0 d)
+            (f32->f64-buf! bp bd 0 d)
+            (ref-ln-rows! xd wd bd rd 0 m d)
+            (let ((ok (arr-close-loop! out rd 0 (fx* m d) 0.0001 label)))
+              (if ok (digest-bytes! ctx out (fx* (fx* m d) 4)) nil)
+              (check! ctx label ok))
+            (c-free xd) (c-free wd) (c-free bd) (c-free rd)))
+        (c-free out)))
+    (free-h! st hx) (free-h! st hw) (free-h! st hb) (free-h! st ho)
+    (guard-free! gx) (guard-free! gw) (guard-free! gb)))
+
+;; Finds max element of row r in f64 buffer x[M,D].
+(def- row-max ((x int) (base i64) (j i64) (d i64) (mx f64)) -> f64 !ffi
+  (if (fx>= j d)
+    mx
+    (let ((v (ffi-read-f64 x (fx* (fx+ base j) 8))))
+      (row-max x base (fx+ j 1) d (if (f64> v mx) v mx)))))
+
+;; Writes exp(x - mx) for row r and returns row sum.
+(def- row-exp! ((x int) (out int) (base i64) (j i64) (d i64) (mx f64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d)
+    acc
+    (let ((e (c-exp (f64- (ffi-read-f64 x (fx* (fx+ base j) 8)) mx))))
+      (ffi-write-f64 out (fx* (fx+ base j) 8) e)
+      (row-exp! x out base (fx+ j 1) d mx (f64+ acc e)))))
+
+;; Divides row r of out by sum.
+(def- row-div! ((out int) (base i64) (j i64) (d i64) (sm f64)) -> any !ffi
+  (if (fx>= j d)
+    nil
+    (progn
+      (ffi-write-f64 out (fx* (fx+ base j) 8) (f64/ (ffi-read-f64 out (fx* (fx+ base j) 8)) sm))
+      (row-div! out base (fx+ j 1) d sm))))
+
+;; Computes f64 reference Softmax across M rows of width D.
+(def- ref-sm-rows! ((x int) (out int) (r i64) (m i64) (d i64)) -> any !ffi
+  (if (fx>= r m)
+    nil
+    (let* ((base (fx* r d))
+           (mx (row-max x base 0 d -1.0e308))
+           (sm (row-exp! x out base 0 d mx 0.0)))
+      (row-div! out base 0 d sm)
+      (ref-sm-rows! x out (fx+ r 1) m d))))
+
+;; Runs one Softmax test via BATCH_INLINE CPU_SOFTMAX_FWD with f64 parity.
+(def- test-softmax! ((ctx int) (st int) (m i64) (d i64)) -> any (!io !ffi)
+  (let* ((label (cat "Softmax M=" (str m) " D=" (str d)))
+         (gx (guard-alloc! ctx (fx* (fx* m d) 4)))
+         (xp (nth 0 gx))
+         (_fx (fill-rand-f32! ctx xp 0 (fx* m d)))
+         (hx (upload-f32! ctx st xp (fx* m d)))
+         (ho (if (not (= hx 0))
+               (rpc-ok-handle! ctx st (cat "BATCH_INLINE DONATE 0;OUTPUTS 1 0;NOPS 1;CPU_SOFTMAX_FWD h:"
+                                           (str hx) " " (str m) " " (str d))) 0)))
+    (if (= ho 0)
+      (check! ctx label nil)
+      (let ((out (alloc! (fx* m d) 4 "SM")))
+        (if (not (download-f32! ctx st ho out (fx* m d)))
+          (check! ctx label nil)
+          (let ((xd (alloc! (fx* m d) 8 "SMx"))
+                (rd (alloc! (fx* m d) 8 "SMr")))
+            (f32->f64-buf! xp xd 0 (fx* m d))
+            (ref-sm-rows! xd rd 0 m d)
+            (let ((ok (arr-close-loop! out rd 0 (fx* m d) 1.0e-5 label)))
+              (if ok (digest-bytes! ctx out (fx* (fx* m d) 4)) nil)
+              (check! ctx label ok))
+            (c-free xd) (c-free rd)))
+        (c-free out)))
+    (free-h! st hx) (free-h! st ho) (guard-free! gx)))
+
+;; Makes all n float32 values at p strictly positive (|x| + 0.01f) for sqrt/log.
+(def- make-pos! ((p int) (i i64) (n i64)) -> any !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (write-f32! p i (to-f32 (f64+ (fabs (read-f32 p i)) (to-f32 0.01))))
+      (make-pos! p (fx+ i 1) n))))
+
+;; Evaluates f64 reference for one unary elementwise op.
+(def- eval-unary ((op str) (v f64)) -> f64 !ffi
+  (cond
+    ((equal op "neg") (f64- 0.0 v))
+    ((equal op "abs") (fabs v))
+    ((equal op "sqrt") (c-sqrt v))
+    ((equal op "exp") (c-exp v))
+    ((equal op "log") (c-log v))
+    ((equal op "tanh") (c-tanh v))
+    ((equal op "relu") (if (f64> v 0.0) v 0.0))
+    ((equal op "sigmoid") (f64/ 1.0 (f64+ 1.0 (c-exp (f64- 0.0 v)))))
+    ((equal op "silu") (f64/ v (f64+ 1.0 (c-exp (f64- 0.0 v)))))
+    (t v)))
+
+;; Computes f64 reference buffer for EW_UNARY.
+(def- ref-unary! ((xp int) (ref int) (op str) (i i64) (n i64)) -> any !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (ffi-write-f64 ref (fx* i 8) (eval-unary op (read-f32 xp i)))
+      (ref-unary! xp ref op (fx+ i 1) n))))
+
+;; Runs one EW_UNARY test with guard-paged uploads and f64 parity.
+(def- test-ew-unary! ((ctx int) (st int) (n i64) (op str)) -> any (!io !ffi)
+  (let* ((label (cat "EW_UNARY " op " N=" (str n)))
+         (gx (guard-alloc! ctx (fx* n 4)))
+         (xp (nth 0 gx))
+         (_fx (fill-rand-f32! ctx xp 0 n))
+         (_pos (if (or (equal op "sqrt") (equal op "log")) (make-pos! xp 0 n) nil))
+         (hx (upload-f32! ctx st xp n))
+         (ho (if (not (= hx 0)) (rpc-ok-handle! ctx st (cat "EW_UNARY " op " " (str hx))) 0)))
+    (if (= ho 0)
+      (check! ctx label nil)
+      (let ((out (alloc! n 4 "EU"))
+            (ref (alloc! n 8 "EUr")))
+        (ref-unary! xp ref op 0 n)
+        (if (not (download-f32! ctx st ho out n))
+          (check! ctx label nil)
+          (let ((ok (arr-close-loop! out ref 0 n 1.0e-5 label)))
+            (if ok (digest-bytes! ctx out (fx* n 4)) nil)
+            (check! ctx label ok)))
+        (c-free out) (c-free ref)))
+    (free-h! st hx) (free-h! st ho) (guard-free! gx)))
+
+;; Replaces exact zeros in float32 buffer with 1.0 for safe division.
+(def- fix-nonzero! ((p int) (i i64) (n i64)) -> any !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (if (f64= (read-f32 p i) 0.0) (write-f32! p i 1.0) nil)
+      (fix-nonzero! p (fx+ i 1) n))))
+
+;; Computes f64 reference buffer for EW_BINARY.
+(def- ref-binary! ((ap int) (bp int) (ref int) (op str) (i i64) (n i64)) -> any !ffi
+  (if (fx>= i n)
+    nil
+    (let* ((a (read-f32 ap i))
+           (b (read-f32 bp i))
+           (v (cond
+                ((equal op "add") (f64+ a b))
+                ((equal op "sub") (f64- a b))
+                ((equal op "mul") (f64* a b))
+                ((equal op "div") (f64/ a b))
+                ((equal op "max") (if (f64> a b) a b))
+                ((equal op "min") (if (f64< a b) a b))
+                (t a))))
+      (ffi-write-f64 ref (fx* i 8) v)
+      (ref-binary! ap bp ref op (fx+ i 1) n))))
+
+;; Runs one EW_BINARY test with guard-paged uploads and f64 parity.
+(def- test-ew-binary! ((ctx int) (st int) (n i64) (op str)) -> any (!io !ffi)
+  (let* ((label (cat "EW_BINARY " op " N=" (str n)))
+         (ga (guard-alloc! ctx (fx* n 4)))
+         (gb (guard-alloc! ctx (fx* n 4)))
+         (ap (nth 0 ga)) (bp (nth 0 gb))
+         (_fa (fill-rand-f32! ctx ap 0 n))
+         (_fb (fill-rand-f32! ctx bp 0 n))
+         (_nz (if (equal op "div") (fix-nonzero! bp 0 n) nil))
+         (ha (upload-f32! ctx st ap n))
+         (hb (upload-f32! ctx st bp n))
+         (ho (if (and (not (= ha 0)) (not (= hb 0)))
+               (rpc-ok-handle! ctx st (cat "EW_BINARY " op " " (str ha) " " (str hb))) 0)))
+    (if (= ho 0)
+      (check! ctx label nil)
+      (let ((out (alloc! n 4 "EB"))
+            (ref (alloc! n 8 "EBr")))
+        (ref-binary! ap bp ref op 0 n)
+        (if (not (download-f32! ctx st ho out n))
+          (check! ctx label nil)
+          (let ((ok (arr-close-loop! out ref 0 n 1.0e-5 label)))
+            (if ok (digest-bytes! ctx out (fx* n 4)) nil)
+            (check! ctx label ok)))
+        (c-free out) (c-free ref)))
+    (free-h! st ha) (free-h! st hb) (free-h! st ho)
+    (guard-free! ga) (guard-free! gb)))
+
+;; Applies bias + epilogue activation in-place to f64 GEMM result Cd[M,N].
+(def- apply-epi! ((cd int) (bias int) (act str) (i i64) (j i64) (m i64) (n i64)) -> any !ffi
+  (cond
+    ((fx>= i m) nil)
+    ((fx>= j n) (apply-epi! cd bias act (fx+ i 1) 0 m n))
+    (t (let* ((idx (fx+ (fx* i n) j))
+              (v (f64+ (ffi-read-f64 cd (fx* idx 8)) (read-f32 bias j)))
+              (o (cond
+                   ((and (equal act "relu") (f64< v 0.0)) 0.0)
+                   ((equal act "silu") (f64/ v (f64+ 1.0 (c-exp (f64- 0.0 v)))))
+                   ((equal act "gelu")
+                    (f64* (f64* 0.5 v)
+                          (f64+ 1.0 (c-tanh (f64* (c-sqrt (f64/ 2.0 3.14159265358979323846))
+                                                  (f64+ v (f64* 0.044715 (f64* v (f64* v v)))))))))
+                   (t v))))
+         (ffi-write-f64 cd (fx* idx 8) o)
+         (apply-epi! cd bias act i (fx+ j 1) m n)))))
+
+;; Runs one GEMM_EPI (fused GEMM + bias + activation) test with f64 parity.
+(def- test-gemm-epi! ((ctx int) (st int) (m i64) (n i64) (k i64) (act str)) -> any (!io !ffi)
+  (let* ((label (cat "GEMM_EPI " act " M=" (str m) " N=" (str n) " K=" (str k)))
+         (ga (guard-alloc! ctx (fx* (fx* m k) 4)))
+         (gb (guard-alloc! ctx (fx* (fx* k n) 4)))
+         (gbi (guard-alloc! ctx (fx* n 4)))
+         (ap (nth 0 ga)) (bp (nth 0 gb)) (bip (nth 0 gbi))
+         (_fa (fill-rand-f32! ctx ap 0 (fx* m k)))
+         (_fb (fill-rand-f32! ctx bp 0 (fx* k n)))
+         (_fbi (fill-rand-f32! ctx bip 0 n))
+         (ha (upload-f32! ctx st ap (fx* m k)))
+         (hb (upload-f32! ctx st bp (fx* k n)))
+         (hbi (upload-f32! ctx st bip n))
+         (ho (if (and (not (= ha 0)) (not (= hb 0)) (not (= hbi 0)))
+               (rpc-ok-handle! ctx st (cat "GEMM_EPI " act " " (str ha) " " (str hb) " " (str hbi)
+                                           " none " (str m) " " (str n) " " (str k) " 0 0")) 0)))
+    (if (= ho 0)
+      (check! ctx label nil)
+      (let ((out (alloc! (fx* m n) 4 "GE")))
+        (if (not (download-f32! ctx st ho out (fx* m n)))
+          (check! ctx label nil)
+          (let ((ad (alloc! (fx* m k) 8 "GEa"))
+                (bd (alloc! (fx* k n) 8 "GEb"))
+                (cd (alloc! (fx* m n) 8 "GEc")))
+            (f32->f64-buf! ap ad 0 (fx* m k))
+            (f32->f64-buf! bp bd 0 (fx* k n))
+            (ref-gemm-f64! ad bd cd 0 m n k nil)
+            (apply-epi! cd bip act 0 0 m n)
+            (let ((ok (arr-close-loop! out cd 0 (fx* m n) 0.001 label)))
+              (if ok (digest-bytes! ctx out (fx* (fx* m n) 4)) nil)
+              (check! ctx label ok))
+            (c-free ad) (c-free bd) (c-free cd)))
+        (c-free out)))
+    (free-h! st ha) (free-h! st hb) (free-h! st hbi) (free-h! st ho)
+    (guard-free! ga) (guard-free! gb) (guard-free! gbi)))
+
+;; Runs one GEMV f32 (M=1) test with guard-paged uploads and f64 parity.
+(def- test-gemv-f32! ((ctx int) (st int) (n i64) (k i64)) -> any (!io !ffi)
+  (let* ((label (cat "GEMV f32 N=" (str n) " K=" (str k)))
+         (ga (guard-alloc! ctx (fx* k 4)))
+         (gb (guard-alloc! ctx (fx* (fx* k n) 4)))
+         (ap (nth 0 ga)) (bp (nth 0 gb))
+         (_fa (fill-rand-f32! ctx ap 0 k))
+         (_fb (fill-rand-f32! ctx bp 0 (fx* k n)))
+         (ha (upload-f32! ctx st ap k))
+         (hb (upload-f32! ctx st bp (fx* k n)))
+         (hc (if (and (not (= ha 0)) (not (= hb 0)))
+               (rpc-ok-handle! ctx st (cat "GEMM " (str ha) " " (str hb) " 1 " (str n) " " (str k) " 0 0")) 0)))
+    (if (= hc 0)
+      (check! ctx label nil)
+      (let ((c (alloc! n 4 "GV")))
+        (if (not (download-f32! ctx st hc c n))
+          (check! ctx label nil)
+          (let ((ad (alloc! k 8 "GVa"))
+                (bd (alloc! (fx* k n) 8 "GVb"))
+                (cd (alloc! n 8 "GVc")))
+            (f32->f64-buf! ap ad 0 k)
+            (f32->f64-buf! bp bd 0 (fx* k n))
+            (ref-gemm-f64! ad bd cd 0 1 n k nil)
+            (let ((ok (arr-close-loop! c cd 0 n 0.0001 label)))
+              (if ok (digest-bytes! ctx c (fx* n 4)) nil)
+              (check! ctx label ok))
+            (c-free ad) (c-free bd) (c-free cd)))
+        (c-free c)))
+    (free-h! st ha) (free-h! st hb) (free-h! st hc)
+    (guard-free! ga) (guard-free! gb)))
+
+;; Per-thread MT-GEMM argument layout (96 bytes):
+;;   0: st  8: M  16: N  24: K  32: A  40: B  48: C
+;;  56: cmd_buf(256B)  64: resp_buf(4096B)  72: sc(128B)  80: rid_ctr(8B)  88: ok(i32)
+
+;; Zero-GC concurrent worker exported to pthreads: uploads A/B, runs GEMM RPC via Typed Alien-S, downloads C.
+(def mt-gemm-worker ((arg int)) -> i64 !ffi
+  (let* ((st (ffi-read-ptr arg 0))
+         (m (ffi-read-i64-fx arg 8))
+         (n (ffi-read-i64-fx arg 16))
+         (k (ffi-read-i64-fx arg 24))
+         (ap (ffi-read-ptr arg 32))
+         (bp (ffi-read-ptr arg 40))
+         (cp (ffi-read-ptr arg 48))
+         (cbuf (ffi-read-ptr arg 56))
+         (rbuf (ffi-read-ptr arg 64))
+         (sc (ffi-read-ptr arg 72))
+         (rctr (ffi-read-ptr arg 80))
+         (_z0 (ffi-write-i32 arg 88 0))
+         (_z1 (ffi-write-u64 sc 0 0))
+         (_z2 (ffi-write-u64 sc 8 0))
+         (_z3 (ffi-write-u64 sc 16 0))
+         (ra (ffi-upload-f32 st ap (fx* m k) (+ sc 0)))
+         (rb (if (fx= ra 0) (ffi-upload-f32 st bp (fx* k n) (+ sc 8)) -1))
+         (ha (ffi-read-u64 sc 0))
+         (hb (ffi-read-u64 sc 8)))
+    (if (and (fx= ra 0) (fx= rb 0))
+      (let* ((rid (s-mt-next-rid rctr 8))
+             (_p0 (ffi-write-u64 sc 48 rid))
+             (_p1 (ffi-write-u64 sc 56 ha))
+             (_p2 (ffi-write-u64 sc 64 hb))
+             (_p3 (ffi-write-i64 sc 72 m))
+             (_p4 (ffi-write-i64 sc 80 n))
+             (_p5 (ffi-write-i64 sc 88 k))
+             (clen (s-fmt-mt-cmd cbuf 256 (+ sc 48) 48)))
+        (if (fx> clen 0)
+          (let* ((_zl (ffi-write-u64 sc 24 0))
+                 (rrc (ffi-rpc st cbuf clen rbuf 4095 (+ sc 24)))
+                 (olen (ffi-read-i64-fx sc 24))
+                 (rcap (if (fx< olen 4095) olen 4095)))
+            (if (and (fx>= rrc 0) (fx> rcap 0) (fx= (s-parse-ok-h rbuf rcap (+ sc 16) 8) 1))
+              (let* ((hc (ffi-read-u64 sc 16))
+                     (_zg (ffi-write-i64 sc 32 -1))
+                     (drc (ffi-download-f32 st hc cp (fx* m n) (+ sc 32)))
+                     (got (ffi-read-i64-fx sc 32)))
+                (if (and (fx= drc 0) (fx= got (fx* m n))) (ffi-write-i32 arg 88 1) nil))
+              nil))
+          nil))
+      nil)
+    (free-h! st (ffi-read-u64 sc 16))
+    (free-h! st ha)
+    (free-h! st hb)
+    0))
+
+;; C-ABI export for OS pthread worker trampoline.
+(export-c "al_mt_gemm_worker" mt-gemm-worker ((arg c-ptr)) -> i32)
+
+;; Fills deterministic MT-GEMM inputs A[i]=i*0.001+tid*0.1, B[i]=i*0.0007-tid*0.05.
+(def- fill-mt-ab! ((ap int) (bp int) (tid i64) (i i64) (mk i64) (kn i64)) -> any !ffi
+  (if (and (fx>= i mk) (fx>= i kn))
+    nil
+    (progn
+      (if (fx< i mk) (write-f32! ap i (f64+ (f64* (f64 i) 0.001) (f64* (f64 tid) 0.1))) nil)
+      (if (fx< i kn) (write-f32! bp i (f64- (f64* (f64 i) 0.0007) (f64* (f64 tid) 0.05))) nil)
+      (fill-mt-ab! ap bp tid (fx+ i 1) mk kn))))
+
+;; Initializes per-thread CfMtArg structs and pre-allocated worker buffers.
+(def- prep-mt-args! ((ctx int) (st int) (args int) (t0 i64) (nt i64) (m i64) (n i64) (k i64)) -> any (!io !ffi)
+  (if (fx>= t0 nt)
+    nil
+    (let ((slot (+ args (fx* t0 96)))
+          (ap (alloc! (fx* m k) 4 "mtA"))
+          (bp (alloc! (fx* k n) 4 "mtB"))
+          (cp (alloc! (fx* m n) 4 "mtC"))
+          (cbuf (alloc! 256 1 "mtCmd"))
+          (rbuf (alloc! 4096 1 "mtResp"))
+          (sc (alloc! 16 8 "mtSc")))
+      (fill-mt-ab! ap bp t0 0 (fx* m k) (fx* k n))
+      (ffi-write-ptr slot 0 st)
+      (ffi-write-i64 slot 8 m)
+      (ffi-write-i64 slot 16 n)
+      (ffi-write-i64 slot 24 k)
+      (ffi-write-ptr slot 32 ap)
+      (ffi-write-ptr slot 40 bp)
+      (ffi-write-ptr slot 48 cp)
+      (ffi-write-ptr slot 56 cbuf)
+      (ffi-write-ptr slot 64 rbuf)
+      (ffi-write-ptr slot 72 sc)
+      (ffi-write-ptr slot 80 (+ ctx 40))
+      (ffi-write-i32 slot 88 0)
+      (prep-mt-args! ctx st args (fx+ t0 1) nt m n k))))
+
+;; Verifies per-thread MT-GEMM outputs against f64 reference and frees all thread buffers.
+(def- verify-mt-args! ((args int) (t0 i64) (nt i64) (m i64) (n i64) (k i64) (label str) (all-ok bool))
+    -> bool (!io !ffi)
+  (if (fx>= t0 nt)
+    all-ok
+    (let* ((slot (+ args (fx* t0 96)))
+           (ap (ffi-read-ptr slot 32))
+           (bp (ffi-read-ptr slot 40))
+           (cp (ffi-read-ptr slot 48))
+           (cbuf (ffi-read-ptr slot 56))
+           (rbuf (ffi-read-ptr slot 64))
+           (sc (ffi-read-ptr slot 72))
+           (rpc-ok (fx= (ffi-read-i32 slot 88) 1))
+           (tok
+             (if (not rpc-ok)
+               nil
+               (let ((ad (alloc! (fx* m k) 8 "mtAd"))
+                     (bd (alloc! (fx* k n) 8 "mtBd"))
+                     (cd (alloc! (fx* m n) 8 "mtCd")))
+                 (f32->f64-buf! ap ad 0 (fx* m k))
+                 (f32->f64-buf! bp bd 0 (fx* k n))
+                 (ref-gemm-f64! ad bd cd 0 m n k nil)
+                 (let ((eq-ok (arr-close-loop! cp cd 0 (fx* m n) 0.0001 label)))
+                   (c-free ad) (c-free bd) (c-free cd) eq-ok)))))
+      (c-free ap) (c-free bp) (c-free cp) (c-free cbuf) (c-free rbuf) (c-free sc)
+      (verify-mt-args! args (fx+ t0 1) nt m n k label (and all-ok tok)))))
+
+;; Runs concurrent multi-thread GEMM stress with Pure-Alien + Typed Alien-S workers and f64 parity.
+(def- test-mt-gemm! ((ctx int) (st int) (nt i64) (m i64) (n i64) (k i64)) -> any (!io !ffi)
+  (let ((label (cat "MT-GEMM " (str nt) "T M=" (str m) " N=" (str n) " K=" (str k)))
+        (args (alloc! nt 96 "mtArgs")))
+    (prep-mt-args! ctx st args 0 nt m n k)
+    (let* ((disp-ok (fx= (cf-mt-spawn-join nt args 96) 0))
+           (all-ok (verify-mt-args! args 0 nt m n k label disp-ok)))
+      (c-free args)
+      (check! ctx label all-ok)
+      nil)))
+
+;; Dispatches one 3D (m, n, k) kernel sweep by kind (0=gemm32, 1=transb, 2=gemm64, 3=q8, 4=epi).
+(def- sweep-k! ((ctx int) (st int) (kind i64) (act str) (m i64) (n i64) (ks (list i64))) -> any (!io !ffi)
+  (if (null ks)
+    nil
+    (let ((k (car ks)))
+      (cond
+        ((fx= kind 0) (test-gemm-f32! ctx st m n k nil))
+        ((fx= kind 1) (test-gemm-f32! ctx st m n k t))
+        ((fx= kind 2) (test-gemm-f64! ctx st m n k))
+        ((fx= kind 3) (test-qgemm-q8! ctx st m n k))
+        (t (test-gemm-epi! ctx st m n k act)))
+      (sweep-k! ctx st kind act m n (cdr ks)))))
+
+;; Sweeps (n, k) grid for fixed m.
+(def- sweep-nk! ((ctx int) (st int) (kind i64) (act str) (m i64) (ns (list i64)) (ks (list i64))) -> any (!io !ffi)
+  (if (null ns)
+    nil
+    (progn (sweep-k! ctx st kind act m (car ns) ks) (sweep-nk! ctx st kind act m (cdr ns) ks))))
+
+;; Sweeps 3D (m, n, k) grid for kind.
+(def- sweep-mnk! ((ctx int) (st int) (kind i64) (act str) (ms (list i64)) (ns (list i64)) (ks (list i64))) -> any (!io !ffi)
+  (if (null ms)
+    nil
+    (progn (sweep-nk! ctx st kind act (car ms) ns ks) (sweep-mnk! ctx st kind act (cdr ms) ns ks))))
+
+;; Sweeps 2D integer grid by kind (0=gemv, 1=layernorm, 2=softmax).
+(def- sweep-2i-inner! ((ctx int) (st int) (kind i64) (a i64) (bs (list i64))) -> any (!io !ffi)
+  (if (null bs)
+    nil
+    (let ((b (car bs)))
+      (cond
+        ((fx= kind 0) (test-gemv-f32! ctx st a b))
+        ((fx= kind 1) (test-layernorm! ctx st a b))
+        (t (test-softmax! ctx st a b)))
+      (sweep-2i-inner! ctx st kind a (cdr bs)))))
+
+;; Outer loop for 2D integer grid sweep.
+(def- sweep-2i! ((ctx int) (st int) (kind i64) (as (list i64)) (bs (list i64))) -> any (!io !ffi)
+  (if (null as)
+    nil
+    (progn (sweep-2i-inner! ctx st kind (car as) bs) (sweep-2i! ctx st kind (cdr as) bs))))
+
+;; Inner loop for elementwise unary/binary sweeps over sizes ns.
+(def- sweep-ew-ns! ((ctx int) (st int) (is-bin bool) (op str) (ns (list i64))) -> any (!io !ffi)
+  (if (null ns)
+    nil
+    (progn
+      (if is-bin (test-ew-binary! ctx st (car ns) op) (test-ew-unary! ctx st (car ns) op))
+      (sweep-ew-ns! ctx st is-bin op (cdr ns)))))
+
+;; Outer loop for elementwise ops over sizes ns.
+(def- sweep-ew! ((ctx int) (st int) (is-bin bool) (ops (list str)) (ns (list i64))) -> any (!io !ffi)
+  (if (null ops)
+    nil
+    (progn (sweep-ew-ns! ctx st is-bin (car ops) ns) (sweep-ew! ctx st is-bin (cdr ops) ns))))
+
+;; Sweeps GEMM_EPI across activations.
+(def- sweep-epi-acts! ((ctx int) (st int) (acts (list str)) (ms (list i64)) (ns (list i64)) (ks (list i64))) -> any (!io !ffi)
+  (if (null acts)
+    nil
+    (progn (sweep-mnk! ctx st 4 (car acts) ms ns ks) (sweep-epi-acts! ctx st (cdr acts) ms ns ks))))
+
+;; Sweeps multi-thread GEMM stress across thread counts.
+(def- sweep-mt! ((ctx int) (st int) (tcs (list i64))) -> any (!io !ffi)
+  (if (null tcs)
+    nil
+    (progn (test-mt-gemm! ctx st (car tcs) 33 65 96) (sweep-mt! ctx st (cdr tcs)))))
+
+;; Runs GEMM f32, transB, GEMM f64, GEMV, and QGEMM sweeps.
+(def- run-gemm-suites! ((ctx int) (st int)) -> any (!io !ffi)
+  (let ((ms (list 1 2 3 5 6 7 13 33))
+        (ns (list 1 3 4 7 15 16 17 31 33 65))
+        (ks (list 1 3 15 16 31 32 33 64 96 256 288)))
+    (print "\n--- GEMM f32 (no transpose) ---")
+    (test-gemm-f32! ctx st 0 0 0 nil)
+    (test-gemm-f32! ctx st 0 1 1 nil)
+    (test-gemm-f32! ctx st 1 0 1 nil)
+    (sweep-mnk! ctx st 0 "" ms ns ks)
+    (print "\n--- GEMM f32 (transB) ---")
+    (sweep-mnk! ctx st 1 "" (list 1 2 3 5 6) (list 1 3 4 7 15) (list 1 3 15 16 31 32))
+    (print "\n--- GEMM f64 ---")
+    (sweep-mnk! ctx st 2 "" (list 1 2 5 7 13) (list 1 3 7 16 33) (list 1 3 16 32 64))
+    (print "\n--- GEMV f32 (M=1) ---")
+    (sweep-2i! ctx st 0 ns ks)
+    (print "\n--- QGEMM q8_0 ---")
+    (sweep-mnk! ctx st 3 "" ms ns ks)))
+
+;; Runs LayerNorm, EW_UNARY, Softmax, EW_BINARY, GEMM_EPI, and MT-GEMM sweeps.
+(def- run-elem-and-mt-suites! ((ctx int) (st int)) -> any (!io !ffi)
+  (let ((ln-ms (list 1 2 3 7 13 33))
+        (ln-ds (list 1 3 7 15 16 17 31 33 64 128 256))
+        (ew-ns (list 1 3 7 15 16 17 31 33 65 256)))
+    (print "\n--- LayerNorm ---")
+    (sweep-2i! ctx st 1 ln-ms ln-ds)
+    (print "\n--- EW_UNARY ---")
+    (sweep-ew! ctx st nil (list "neg" "abs" "sqrt" "exp" "tanh" "relu" "sigmoid" "silu") ew-ns)
+    (print "\n--- Softmax ---")
+    (sweep-2i! ctx st 2 ln-ms ln-ds)
+    (print "\n--- EW_BINARY ---")
+    (sweep-ew! ctx st t (list "add" "sub" "mul" "div" "max" "min") ew-ns)
+    (print "\n--- GEMM_EPI (fused GEMM + activation) ---")
+    (sweep-epi-acts! ctx st (list "none" "relu" "silu" "gelu")
+                     (list 1 2 3 5) (list 1 3 4 7 15) (list 1 3 15 16))
+    (print "\n--- Multi-thread stress (f64 parity) ---")
+    (sweep-mt! ctx st (list 1 2 4 8 16))))
+
+;; Main C-ABI entrypoint: runs all CPU fuzz suites and returns 0 iff 0 failed.
+(def cpu-fuzz-main ((threads-in i64)) -> i64 (!io !ffi)
+  (let ((threads (if (fx>= threads-in 1) threads-in 4))
+        (ctx (ctx-new!)))
+    (print "=== W11-L6 CPU Fuzz Harness ===")
+    (print (cat "Threads: " (str threads)))
+    (print "\n--- Guard-page SIGSEGV self-test ---")
+    (run-guard-sigsegv-test! ctx)
+    (let ((st (ffi-create "cpu" threads)))
+      (if (= st 0)
+        (progn (print-err (cat "alien_ml_ffi_create failed: " (last-err))) (ctx-free! ctx) 1)
+        (let ((h0 (active-handles! ctx st)))
+          (print "Runtime created")
+          (run-gemm-suites! ctx st)
+          (run-elem-and-mt-suites! ctx st)
+          (print "\n--- Handle leak check ---")
+          (let ((h1 (active-handles! ctx st)))
+            (check! ctx (cat "active_handles " (str h0) " -> " (str h1) " (zero leaked)") (fx= h0 h1)))
+          (ffi-destroy st)
+          (let* ((pass (ffi-read-i64-fx ctx 0))
+                 (fail (ffi-read-i64-fx ctx 8))
+                 (tot (ffi-read-i64-fx ctx 16))
+                 (dlo (ffi-read-u32 ctx 32))
+                 (dhi (ffi-read-u32 ctx 36))
+                 (dig (cat (hex8 dhi 28 "") (hex8 dlo 28 ""))))
+            (print (cat "\n=== RESULTS: " (str pass) "/" (str tot) " passed, " (str fail) " failed ==="))
+            (print (cat "DIGEST: " dig))
+            (ctx-free! ctx)
+            (if (fx> fail 0) 1 0)))))))
+
+;; C-ABI export invoked by the thin C11 launcher shim.
+(export-c "al_cpu_fuzz_main" cpu-fuzz-main ((threads i32)) -> i32)
