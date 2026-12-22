@@ -88,9 +88,13 @@
 
 ;; Builds the runtime library under lib-dir and links the harness against it with extra flags.
 (def- build-pair! ((cc str) (tag str) (extra (list str)) (lib-dir str) (h-bin str)) -> bool (!io !exec)
-  (and (run-step! (cat tag " libalien_ml_rt.so")
+  (and (run-step! (cat tag " freestanding rt_lib leaves")
+                  (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" lib-dir)
+                  nil nil)
+       (run-step! (cat tag " libalien_ml_rt.so")
                   (append (cons cc extra) (append (c-flags) (append (lib-srcs)
-                          (list "-o" (cat lib-dir "/libalien_ml_rt.so") "-pthread" "-ldl" "-lm"))))
+                          (list (cat lib-dir "/rt_dlpack_leaves.o") (cat lib-dir "/rt_dw_stream_leaves.o")
+                                "-o" (cat lib-dir "/libalien_ml_rt.so") "-pthread" "-ldl" "-lm"))))
                   nil nil)
        (run-step! (cat tag " m11_etbe_adversarial_harness")
                   (append (cons cc extra) (append (c-flags)

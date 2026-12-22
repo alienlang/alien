@@ -30,7 +30,7 @@
 (extern-c c-exit "_exit" ((code i32)) -> void)
 (extern-c c-fflush "fflush" ((stream c-ptr)) -> i32)
 
-(extern-c c-dw-hash-ref "dw_shim_hash_ref" ((id i64) (seed i64) (rows i64)) -> i64)
+(extern-c c-dw-hash-ref "dw_shim_hash_ref" ((id u64) (seed u64) (rows u64)) -> u64)
 (extern-c c-dw-uhm-ref "dw_shim_uhm_ref" ((out c-ptr) (max-len u64) (ids c-ptr) (len u64)) -> void)
 (extern-c c-dw-start "dw_shim_start" ((st c-ptr)) -> i32)
 (extern-c c-dw-acquire "dw_shim_acquire"
@@ -438,8 +438,8 @@
     t
     (let ((got (ffi-read-i64 p (fx* i 8)))
           (exp (at gold i))
-          (ref (c-dw-hash-ref (at sp i) (dw-seed) rows)))
-      (check! "hash gold & ref" (and (= got exp) (= got ref)))
+          (ref (c-dw-hash-ref (u64 (at sp i)) (u64 (dw-seed)) (u64 rows))))
+      (check! "hash gold & ref" (and (= got exp) (u64= (u64 got) ref)))
       (check-hash-range! p sp gold rows (fx+ i 1) hi))))
 
 ;; Verifies hashed sparse IDs across all T=3 tables.
@@ -527,9 +527,11 @@
   (check! "dense tie-even 1" (fx= (c-shim-dense-ref (fbits 0.0) 3212869632 (fbits 1.0)) 16256))
   (check! "dense tie-even 2" (fx= (c-shim-dense-ref (fbits 0.0) 3212935168 (fbits 1.0)) 16258))
   (check! "dense log1p(1)" (fx= (c-shim-dense-ref (fbits 1.0) (fbits 0.0) (fbits 1.0)) 16177))
-  (check! "hash 1/100" (= (c-dw-hash-ref 1 0 100) 4))
-  (check! "hash u64max/100" (= (c-dw-hash-ref -1 0 100) 89))
-  (check! "hash rows==0 no SIGFPE" (and (= (c-dw-hash-ref 1 0 0) 0) (= (c-dw-hash-ref -1 (dw-seed) 0) 0)))
+  (check! "hash 1/100" (u64= (c-dw-hash-ref (u64 1) (u64 0) (u64 100)) (u64 4)))
+  (check! "hash u64max/100" (u64= (c-dw-hash-ref (u64- (u64 0) (u64 1)) (u64 0) (u64 100)) (u64 89)))
+  (check! "hash rows==0 no SIGFPE"
+          (and (u64= (c-dw-hash-ref (u64 1) (u64 0) (u64 0)) (u64 0))
+               (u64= (c-dw-hash-ref (u64- (u64 0) (u64 1)) (u64 (dw-seed)) (u64 0)) (u64 0))))
   (let ((out (c-calloc 4 8))
         (ev (c-calloc 16 8)))
     (write-i64-list! ev (uhm-events) 0)
@@ -1111,13 +1113,94 @@
 ;; Entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; Writes HI_N+1 sequential i64 offsets into buf at off.
+(def- write-hi-offs! ((buf i64) (off i64) (i i64) (n i64)) -> bool !ffi
+  (if (fx> i n)
+    t
+    (progn
+      (ffi-write-u64 buf (fx+ off (fx* i 8)) (u64 i))
+      (write-hi-offs! buf off (fx+ i 1) n))))
+
+;; Writes n 1-element RLE runs with >= 2^60 u64 values (0xE000000000000000 + i*7919) into buf at off.
+(def- write-hi-rle-runs! ((buf i64) (off i64) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((base (u64-shl (u64 14) (u64 60)))
+           (val (u64+ base (u64 (fx* i 7919))))
+           (ro (fx+ off (fx* i 12))))
+      (put-u32-le! buf ro 1)
+      (ffi-write-u64 buf (fx+ ro 4) val)
+      (write-hi-rle-runs! buf off (fx+ i 1) n))))
+
+;; Verifies n hashed >= 2^60 sparse IDs in slab bk against rt_dw_hash_ref (full 64-bit u64 parity).
+(def- check-hi-hashed! ((bk i64) (seed int) (rows int) (i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (let* ((base (u64-shl (u64 14) (u64 60)))
+           (id (u64+ base (u64 (fx* i 7919))))
+           (got (ffi-read-u64 bk (fx* i 8)))
+           (want (c-dw-hash-ref id seed rows)))
+      (check! "hi-u64 RLE+hash parity" (u64= got want))
+      (check-hi-hashed! bk seed rows (fx+ i 1) n))))
+
+;; Pure-Alien regression: >= 128 RLE runs & >= 128 >= 2^60 sparse IDs + rows > 2^61 through public rt_dw_stream
+;; (guards against freestanding scratch-arena exhaustion on high-bit u64 values in loops).
+(def- test-hi-u64-rle-and-hash! () -> bool (!io !ffi)
+  (let* ((hi-n 128)
+         (o1 (dw-hdr-bytes))
+         (o2 (fx+ o1 (fx* (fx+ hi-n 1) 8)))
+         (rle-bytes (fx+ 4 (fx* hi-n 12)))
+         (fsz (fx+ o2 rle-bytes))
+         (hf (c-calloc 1 fsz))
+         (cfg (c-calloc 1 96))
+         (tr (c-calloc 1 8))
+         (src (c-calloc 1 32))
+         (v (c-calloc 1 280))
+         (rows (u64+ (u64-shl (u64 1) (u64 61)) (u64 7)))
+         (seed (u64-or (u64-shl (u64 3405691582) (u64 32)) (u64 305419896))))
+    (ffi-write-u64 tr 0 rows)
+    (put-u32-le! cfg 0 hi-n)
+    (put-u32-le! cfg 8 1)
+    (put-u32-le! cfg 24 0)
+    (put-u32-le! cfg 32 (dt-i64))
+    (ffi-write-i64 cfg 40 hi-n)
+    (ffi-write-i64 cfg 56 1048576)
+    (ffi-write-i64 cfg 64 tr)
+    (ffi-write-u64 cfg 72 seed)
+    ;; flags: col 2 (sparse_ids) encoded with RT_DW_CODEC(2, RT_DW_RLE=1) = 1 << 6 = 64.
+    (write-frame-hdr! hf cfg 64 hi-n 0)
+    (ffi-write-i64 hf 56 fsz)
+    (mark-col! hf 0 o1)
+    (mark-col! hf 1 o1)
+    (mark-col! hf 2 o2)
+    (mark-col! hf 3 fsz)
+    (mark-col! hf 4 fsz)
+    (mark-col! hf 5 fsz)
+    (mark-col! hf 6 fsz)
+    (write-hi-offs! hf o1 0 hi-n)
+    (put-u32-le! hf o2 hi-n)
+    (write-hi-rle-runs! hf (fx+ o2 4) 0 hi-n)
+    (check! "hi-u64 mem open" (fx= (c-shim-open-mem hf fsz src) 0))
+    (let ((st (open-stream! src cfg)))
+      (check! "hi-u64 acquire ok" (fx= (next-batch! st 0 v) (dw-ok)))
+      (check-hi-hashed! (ffi-read-i64 v 40) seed rows 0 hi-n)
+      (check! "hi-u64 release ok" (fx= (c-dw-release st v) (dw-ok)))
+      (check! "hi-u64 destroy ok" (fx= (c-dw-destroy st) (dw-ok))))
+    (c-free v)
+    (c-free src)
+    (c-free tr)
+    (c-free cfg)
+    (c-free hf)
+    t))
+
 ;; Main entrypoint: runs CPU + live CUDA (honoring RT_DW_REQUIRE_CUDA=1) verification suites.
 (def main () -> i64 (!io !ffi)
   (test-refs!)
   (test-sources!)
+  (test-hi-u64-rle-and-hash!)
   (test-invalid!)
   (test-custom-loop! 0)
-  (print "[PASS] CPU: references, file/pipe/mem/socket/custom sources, invalid frames, limits")
+  (print "[PASS] CPU: references, file/pipe/mem/socket/custom sources, hi-u64 RLE+hash, invalid frames, limits")
   (let ((ran-cuda (test-gpu!))
         (req (getenv-str "RT_DW_REQUIRE_CUDA")))
     (if (and (not ran-cuda) (equal req "1"))

@@ -921,6 +921,7 @@ ML_RT_DIR := ext/ml
 ML_RT_BUILD := $(ML_RT_DIR)/build
 ML_VULKAN_SRCS := $(ML_RT_DIR)/rt_vulkan_dispatch.c $(ML_RT_DIR)/rt_vulkan_ops.c
 ML_HOPPER_SOC_SRCS := $(ML_RT_DIR)/rt_cuda_hopper_soc.c
+ML_HSOC_LEAVES_O := $(ML_RT_BUILD)/rt_hopper_soc_leaves.o
 ML_HSOC_ALN_SRCS := lib/common_util.aln lib/ml/cuda_ptx_util.aln lib/sh.aln lib/ml/cuda_hopper_sm90a_isa.aln $(wildcard $(ML_RT_DIR)/hopper/hopper_*.aln) $(ML_RT_DIR)/hopper/emit_hopper_soc_ptx.aln
 ML_HSOC_PTX_C := $(ML_RT_BUILD)/rt_cuda_hopper_soc_ptx.c
 ML_KERNEL_ALN_SRCS := lib/common_util.aln lib/crypto.aln lib/crypto_ecc_vm.aln lib/crypto_field25519.aln lib/crypto_hash.aln lib/crypto_scalar25519.aln lib/ml/bin_codec.aln lib/ml/math_pure.aln lib/ml/num.aln lib/ml/cuda_gemm_sym.aln lib/ml/cuda_ptx_util.aln lib/ml/gpu_ir.aln lib/ml/gpu_verify_v2.aln lib/ml/ptx_emit.aln lib/ml/ptx_emit_sm80.aln lib/ml/ptx_opt.aln lib/ml/ptx_parse.aln lib/ml/ptx_verify_isa.aln lib/ml/ptx_verify_o2.aln lib/ml/gpu_math.aln lib/ptx_emit_cabi.aln lib/ptx_emit_cabi_sm100.aln lib/ptx_emit_cabi_verify.aln lib/result.aln lib/sh.aln lib/str.aln $(wildcard $(ML_RT_DIR)/kernels/*.aln)
@@ -942,6 +943,8 @@ ML_GEN_PTX_STAMP := $(ML_RT_BUILD)/.gen_ptx_stamp
 ML_SPIRV_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv_core.aln $(ML_RT_DIR)/kernels/emit_vulkan_spirv.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
 ML_GEN_SPIRV_HEADER := $(ML_RT_BUILD)/rt_vulkan_spirv_gen.h
 ML_SPV_LEAVES_O := $(ML_RT_BUILD)/vulkan_spirv_leaves.o
+ML_DLPACK_LEAVES_O := $(ML_RT_BUILD)/rt_dlpack_leaves.o
+ML_DW_LEAVES_O := $(ML_RT_BUILD)/rt_dw_stream_leaves.o
 ML_MSL_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_metal_msl.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
 ML_GEN_MSL_HEADER := $(ML_RT_BUILD)/rt_metal_msl_gen.h
 ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
@@ -953,8 +956,9 @@ ML_RT_SHARED := -shared
 # generated overlay of ext/ml in which every large embedded PTX literal is an LZMA blob, decoded per module at load
 # time by ext/ml/rt_ptx_codec.h (shrinks alien-ml-rt / libalien_ml_rt.so about 4.6x). ML_RT_PACK_PTX=0 builds the
 # unpacked sources directly while keeping Pure-.aln PTX overlays enabled (ML_GEN_PTX ?= 1). Pass ML_GEN_PTX=0
-# (and ML_HSOC_GEN_PTX=0) to explicitly opt out of Alien-generated PTX overlays for a minimal plain-C build
-# (sym-GEMM, FP8 cuBLASLt, Swish-LN, jagged BMM/attn, sm_90a WGMMA, NCCL P2P, SHM DMA, one-shot multimem,
+# (and ML_HSOC_GEN_PTX=0) to explicitly opt out of Alien-generated PTX overlays for a minimal unpacked build without
+# generated overlays (still requires build/alien for the freestanding Typed Alien-S runtime leaf objects;
+# sym-GEMM, FP8 cuBLASLt, Swish-LN, jagged BMM/attn, sm_90a WGMMA, NCCL P2P, SHM DMA, one-shot multimem,
 # 8-GPU scale, vec/half kernels, RecSys v1/v2, LoRA, paged-attn, serve-ext, TTS, pretrain, ViT fused/vision,
 # xform-ops, video-DiT, Qwen3-MoE, Flux, Flash-B128/det, ANN, and plan-ops/RecSys CUDA paths fail closed
 # with ERR_NO_CUDA, and cuBLASLt SiLU falls back to standard cuBLASLt).
@@ -1028,29 +1032,62 @@ endif
 .PHONY: ml-runtime test-ml-vulkan test-dw-stream ptx-check alien-serve
 ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
 
-# Optional C ABI gate, built against the same shared library used by callers.
+define ML_NL
+
+
+endef
+ML_SQ := '
+ML_SQ_ESC := '\''
+ML_HASH := \#
+ML_CC_Q = $(if $(filter err,$(ML_CAN_BUILD_ML_RT_LIB)),'',$(ML_SQ)$(subst $(ML_SQ),$(ML_SQ_ESC),$(CC))$(ML_SQ))
+ML_CC_ENC = $(subst $(ML_NL),%0A,$(subst %,%25,$(CC)))
+ML_CC_ENC_Q = '$(subst $(ML_SQ),$(ML_SQ_ESC),$(ML_CC_ENC))'
+# Parse argv[0] of single-line CC using the exact 3-state POSIX quote/escape rules of lib/ml/cabi_harness.aln (no eval).
+# Multiline CC values (literal LF or CR) fail closed because Make recipe commands cannot invoke multiline $(CC) safely.
+ML_CC_PARSE := $(shell CC_ENC=$(ML_CC_ENC_Q) awk 'BEGIN{r=ENVIRON["CC_ENC"];if(index(r,"%0A")>0||index(r,"\r")>0){print "ERR:multiline CC is not supported";exit 0;}s="";n=length(r);i=1;while(i<=n){if(substr(r,i,3)=="%25"){s=s "%";i+=3;}else{s=s substr(r,i,1);i++;}}n=length(s);i=1;m=0;w="";ht=0;gf=0;sq=sprintf("%c",39);dl=sprintf("%c",36);bt=sprintf("%c",96);while(i<=n){c=substr(s,i,1);if(m==1){if(c==sq){m=0;i++;}else{if(!gf)w=w c;i++;}}else if(m==2){if(c=="\""){m=0;i++;}else if(c=="\\"){if(i<n){nx=substr(s,i+1,1);if(nx=="\""||nx=="\\"||nx==dl||nx==bt){if(!gf)w=w nx;i+=2;}else{if(!gf)w=w "\\" nx;i+=2;}}else{print "ERR:unterminated escape in double quote";exit 0;}}else{if(!gf)w=w c;i++;}}else{if(c==" "||c=="\t"){if(ht){gf=1;ht=0;}i++;}else if(c==sq){m=1;ht=1;i++;}else if(c=="\""){m=2;ht=1;i++;}else if(c=="\\"){if(i<n){nx=substr(s,i+1,1);if(!gf)w=w nx;ht=1;i+=2;}else{print "ERR:trailing unescaped backslash";exit 0;}}else{if(!gf)w=w c;ht=1;i++;}}}if(m==1){print "ERR:unterminated single quote";}else if(m==2){print "ERR:unterminated double quote";}else if((!gf&&!ht)||w==""){print "ERR:empty compiler command";}else{print "OK:" w;}}')
+ML_CC_PARSE_Q = '$(subst $(ML_SQ),$(ML_SQ_ESC),$(value ML_CC_PARSE))'
+ML_CAN_BUILD_ML_RT_LIB := $(shell P=$(ML_CC_PARSE_Q); if [ "$${P$(ML_HASH)ERR:}" != "$$P" ]; then echo err; else EXE="$${P$(ML_HASH)OK:}"; if [ -z "$$EXE" ]; then echo err; elif [ -z "$(DARWIN_HOST)" ] && ! command -v ar >/dev/null 2>&1; then echo 0; elif [ "$${EXE$(ML_HASH)*/}" != "$$EXE" ]; then if [ -x "$$EXE" ] && [ -f "$$EXE" ]; then echo 1; else echo 0; fi; else p=$$(command -v -- "$$EXE" 2>/dev/null || true); if [ -n "$$p" ] && [ -x "$$p" ] && [ -f "$$p" ]; then echo 1; else echo 0; fi; fi; fi)
+ML_DLPACK_LIVE_DEP := $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),$(ML_RT_BUILD)/libalien_ml_rt.so)
+
+ifdef DARWIN_HOST
+ML_LEAF_TARGET ?= aarch64-apple-darwin
+else ifneq ($(filter aarch64 arm64,$(HOST_ARCH)),)
+ML_LEAF_TARGET ?= aarch64-linux
+else
+ML_LEAF_TARGET ?= x86-64-linux
+endif
+
+# Optional C ABI gate, built against the same shared library used by callers (shares top-level Make DAG).
 ALIEN_DW_TEST_COMPILER ?= $(CURDIR)/build/alien
-test-dw-stream:
-	@set -eu; \
-	if ! command -v $(firstword $(CC)) >/dev/null 2>&1 || ! test -x "$(ALIEN_DW_TEST_COMPILER)" || ! test -x build/alien-run; then \
+ML_DW_COMPILER_DEP := $(if $(filter $(CURDIR)/build/alien build/alien,$(ALIEN_DW_TEST_COMPILER)),build/alien)
+ML_DW_COMPILER_OK := $(if $(ML_DW_COMPILER_DEP),1,$(shell test -f '$(subst $(ML_SQ),$(ML_SQ_ESC),$(ALIEN_DW_TEST_COMPILER))' && test -x '$(subst $(ML_SQ),$(ML_SQ_ESC),$(ALIEN_DW_TEST_COMPILER))' && echo 1 || echo 0))
+ML_DW_STREAM_DEPS := $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),$(if $(filter 1,$(ML_DW_COMPILER_OK)),$(ML_DW_COMPILER_DEP) build/alien-run $(ML_RT_BUILD)/libalien_ml_rt.so $(ML_RT_BUILD)/test_rt_dw_ffi_fork))
+
+test-dw-stream: $(ML_DW_STREAM_DEPS)
+	@set -eu; P=$(ML_CC_PARSE_Q); \
+	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
+		printf '[FAIL] test-dw-stream: invalid CC: %s\n' "$${P#ERR:}" >&2; \
+		exit 1; \
+	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" != "1" ] || ! test -f "$(ALIEN_DW_TEST_COMPILER)" || ! test -x "$(ALIEN_DW_TEST_COMPILER)" || ! test -f build/alien-run || ! test -x build/alien-run; then \
 		if [ "$${RT_DW_REQUIRE_CUDA:-}" = "1" ]; then \
-			printf '[FAIL] test-dw-stream: RT_DW_REQUIRE_CUDA=1 requires %s, %s, and build/alien-run\n' '$(firstword $(CC))' '$(ALIEN_DW_TEST_COMPILER)' >&2; \
+			printf '[FAIL] test-dw-stream: RT_DW_REQUIRE_CUDA=1 requires %s%s, %s, and build/alien-run\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, and ar)' '$(ALIEN_DW_TEST_COMPILER)' >&2; \
 			exit 1; \
 		fi; \
-		printf '[SKIP] test-dw-stream: requires %s, build/alien, and build/alien-run\n' '$(firstword $(CC))'; \
+		printf '[SKIP] test-dw-stream: requires %s%s, build/alien, and build/alien-run\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, and ar)'; \
 	else \
-		$(MAKE) $(ML_RT_BUILD)/libalien_ml_rt.so; \
-		CC="$(CC)" ALIEN_BIN="$(ALIEN_DW_TEST_COMPILER)" ALIEN_ML_RT_LIBDIR="$(abspath $(ML_RT_BUILD))" \
+		CC=$(ML_CC_Q) ALIEN_BIN="$(ALIEN_DW_TEST_COMPILER)" ALIEN_ML_RT_LIBDIR="$(abspath $(ML_RT_BUILD))" \
 			build/alien-run --lib-dir lib tests/ml/m15_dw_stream_ffi_test.aln; \
 	fi
-	@set -eu; \
-	if ! command -v $(firstword $(CC)) >/dev/null 2>&1 || ! test -x "$(ALIEN_DW_TEST_COMPILER)"; then \
-		printf '[SKIP] test-dw-stream wrappers: requires CC and a prebuilt Alien compiler\n'; \
+	@set -eu; P=$(ML_CC_PARSE_Q); \
+	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
+		printf '[FAIL] test-dw-stream wrappers: invalid CC: %s\n' "$${P#ERR:}" >&2; \
+		exit 1; \
+	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" != "1" ] || ! test -f "$(ALIEN_DW_TEST_COMPILER)" || ! test -x "$(ALIEN_DW_TEST_COMPILER)"; then \
+		printf '[SKIP] test-dw-stream wrappers: requires %s%s and a prebuilt Alien compiler\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, and ar)'; \
 	else \
-		$(MAKE) $(ML_RT_BUILD)/test_rt_dw_ffi_fork; \
 		tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-		"$(ALIEN_DW_TEST_COMPILER)" --lib-dir lib --file tests/ml/dw_stream_ffi_test.aln \
-			--link-exe "$$tmp/aldw-ffi" --link-lib alien_ml_rt --link-dir "$(abspath $(ML_RT_BUILD))"; \
+		"$(ALIEN_DW_TEST_COMPILER)" --target "$(ML_LEAF_TARGET)" --lib-dir lib --file tests/ml/dw_stream_ffi_test.aln --out-obj "$$tmp/aldw-ffi.o"; \
+		$(CC) "$$tmp/aldw-ffi.o" "$(abspath $(ML_RT_BUILD))/libalien_ml_rt.so" -Wl,-rpath,"$(abspath $(ML_RT_BUILD))" -o "$$tmp/aldw-ffi" -pthread -ldl -lm; \
 		printf '%s\n' "$$tmp/fixture.aldw" | \
 			LD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" DYLD_LIBRARY_PATH="$(abspath $(ML_RT_BUILD))" "$$tmp/aldw-ffi"; \
 		$(ML_RT_BUILD)/test_rt_dw_ffi_fork "$$tmp/fixture.aldw"; \
@@ -1063,11 +1100,21 @@ alien-serve: build/alien-serve
 build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
 	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
-test-ml-serve: build/alien build/alien-run build/alien-ir-verify
+test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
 	@set -eu; bdir=$$(mktemp -d build/.ml-serve-test.XXXXXX); \
 	trap 'rm -rf -- "$$bdir"' EXIT; \
 	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m15_wave3_fs_leaves_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
+	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
+		printf '[FAIL] test-ml-serve: invalid CC: %s\n' "$${P#ERR:}" >&2; \
+		exit 1; \
+	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "1" ]; then \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m18_wave5_dlpack_fs_test.aln; \
+	else \
+		printf '[SKIP] test-ml-serve: %s%s not found; skipping live libalien_ml_rt.so DLPack integration\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, or ar)'; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m18_wave5_dlpack_fs_test.aln; \
+	fi
 	build/alien --acr -O2 --lib-dir lib --file tests/ml/alien_serve_e2e_test.aln --run main
 
 test-ml-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
@@ -1084,8 +1131,18 @@ ptx-check: build/alien-run
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/audit-all-ptx-sass.aln --fail-on-spill || status=1; \
 	exit $$status
 
-test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify
+test-ml-vulkan: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m15_wave3_fs_leaves_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
+	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
+		printf '[FAIL] test-ml-vulkan: invalid CC: %s\n' "$${P#ERR:}" >&2; \
+		exit 1; \
+	elif [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "1" ]; then \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=0 ALIEN_ML_RT_LIBDIR="$(ML_RT_BUILD)" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m18_wave5_dlpack_fs_test.aln; \
+	else \
+		printf '[SKIP] test-ml-vulkan: %s%s not found; skipping live libalien_ml_rt.so DLPack integration\n' "$${P#OK:}" '$(if $(DARWIN_HOST),, or ar)'; \
+		CC=$(ML_CC_Q) ALIEN_ML_RT_SKIP_LIVE=1 PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m18_wave5_dlpack_fs_test.aln; \
+	fi
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/m13_vulkan_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/p8_vulkan_rt_test.aln
 
@@ -1095,7 +1152,7 @@ ML_RT_BUILD_ABS := $(abspath $(ML_RT_BUILD))
 ML_CHECK_NO_SYMLINK_BUILD_SH = for p in ext ext/ml; do if [ -L "$$p" ]; then echo "ERROR: symlinked source path refused: $$p" >&2; exit 1; fi; done; for _b in "$(ML_RT_BUILD)" "$(ML_PTXZ_DIR)"; do if [ "$${_b\#/}" != "$$_b" ]; then _acc=""; _rest="$${_b\#/}"; else _acc="."; _rest="$$_b"; fi; while [ -n "$$_rest" ]; do _seg="$${_rest%%/*}"; if [ "$$_seg" = "$$_rest" ]; then _rest=""; else _rest="$${_rest\#*/}"; fi; [ -z "$$_seg" ] && continue; if [ "$$_acc" = "." ]; then _acc="$$_seg"; else _acc="$$_acc/$$_seg"; fi; if [ -L "$$_acc" ]; then echo "ERROR: symlinked build path refused: $$_acc" >&2; exit 1; fi; done; done
 ML_CHECK_GEN_PTX_HEADERS_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); if [ "$(ML_GEN_PTX)" = 1 ]; then for _h in $(ML_GEN_PTX_HEADERS); do if [ -L "$$_h" ] || [ ! -f "$$_h" ]; then echo "ERROR: generated PTX header missing or symlinked: $$_h" >&2; exit 1; fi; done; fi; if [ "$(ML_GEN_SPIRV)" = 1 ]; then if [ -L "$(ML_GEN_SPIRV_HEADER)" ] || [ ! -f "$(ML_GEN_SPIRV_HEADER)" ]; then echo "ERROR: generated SPIR-V header missing or symlinked: $(ML_GEN_SPIRV_HEADER)" >&2; exit 1; fi; fi; if [ "$(ML_GEN_MSL)" = 1 ]; then if [ -L "$(ML_GEN_MSL_HEADER)" ] || [ ! -f "$(ML_GEN_MSL_HEADER)" ]; then echo "ERROR: generated MSL header missing or symlinked: $(ML_GEN_MSL_HEADER)" >&2; exit 1; fi; fi
 ML_CHECK_STAGE_INPUTS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _f in $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: runtime source input symlinked or non-regular: $$_f" >&2; exit 1; fi; done; if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then if [ -L "$(ML_HSOC_PTX_C)" ] || [ ! -f "$(ML_HSOC_PTX_C)" ]; then echo "ERROR: Hopper SoC PTX source missing or symlinked: $(ML_HSOC_PTX_C)" >&2; exit 1; fi; fi
-ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _o in $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed object symlinked or missing: $$_o" >&2; exit 1; fi; done; if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
+ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _o in $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed object symlinked or missing: $$_o" >&2; exit 1; fi; done; if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
 
 # Emits Hopper sm_90a PTX from Pure-Alien emitters (zero checked-in PTX dumps, zero nvcc).
 $(ML_HSOC_PTX_C): $(ML_HSOC_ALN_SRCS) Makefile | build/alien build/alien-run
@@ -1198,29 +1255,68 @@ $(ML_RT_BUILD)/rt_ptx_codec_leaves.o: $(ML_RT_DIR)/rt_ptx_codec_leaves.aln $(ML_
 		--src $(ML_RT_DIR)/rt_ptx_codec_leaves.aln --quoted-def xa-ptx-codec-leaves-src \
 		--out $@ --alien build/alien --verifier build/alien-ir-verify
 
-$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+# Freestanding Typed Alien-S DLPack validators & interval/pool leaves for ext/ml/alien_ml_dlpack.c.
+$(ML_DLPACK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_dlpack_leaves.aln build/alien Makefile
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
+	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
+	mkdir -p $(ML_RT_BUILD); \
+	tmp=$$(mktemp "$(ML_RT_BUILD)/.rt_dlpack_leaves.XXXXXX"); trap 'rm -f -- "$$tmp"' EXIT; \
+	build/alien --target "$(ML_LEAF_TARGET)" --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+		--out-obj "$$tmp" --file "$<"; \
+	if command -v nm >/dev/null 2>&1; then und=$$(nm -u "$$tmp"); if [ -n "$$und" ]; then echo "ERROR: undefined symbols in $@: $$und" >&2; exit 1; fi; else echo "[SKIP] nm not found; skipping UND symbol check for $@"; fi; \
+	mv -f -- "$$tmp" "$@"; trap - EXIT
+
+# Freestanding zero-UND Alien leaves for ext/ml/rt_dw_stream.c.
+$(ML_DW_LEAVES_O): $(ML_RT_DIR)/kernels/rt_dw_stream_leaves.aln build/alien Makefile
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
+	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
+	mkdir -p $(ML_RT_BUILD); \
+	tmp=$$(mktemp "$(ML_RT_BUILD)/.rt_dw_stream_leaves.XXXXXX"); trap 'rm -f -- "$$tmp"' EXIT; \
+	build/alien --target "$(ML_LEAF_TARGET)" --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+		--out-obj "$$tmp" --file "$<"; \
+	if command -v nm >/dev/null 2>&1; then und=$$(nm -u "$$tmp"); if [ -n "$$und" ]; then echo "ERROR: undefined symbols in $@: $$und" >&2; exit 1; fi; else echo "[SKIP] nm not found; skipping UND symbol check for $@"; fi; \
+	mv -f -- "$$tmp" "$@"; trap - EXIT
+
+# Freestanding zero-UND Hopper SoC validation & TMA dispatch planning leaves for ext/ml/rt_cuda_hopper_soc.c.
+$(ML_HSOC_LEAVES_O): $(ML_RT_DIR)/kernels/rt_hopper_soc_leaves.aln build/alien Makefile
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
+	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
+	mkdir -p $(ML_RT_BUILD); \
+	tmp=$$(mktemp "$(ML_RT_BUILD)/.rt_hopper_soc_leaves.XXXXXX"); trap 'rm -f -- "$$tmp"' EXIT; \
+	build/alien --target "$(ML_LEAF_TARGET)" --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+		--out-obj "$$tmp" --file "$<"; \
+	if command -v nm >/dev/null 2>&1; then und=$$(nm -u "$$tmp"); if [ -n "$$und" ]; then echo "ERROR: undefined symbols in $@: $$und" >&2; exit 1; fi; else echo "[SKIP] nm not found; skipping UND symbol check for $@"; fi; \
+	mv -f -- "$$tmp" "$@"; trap - EXIT
+
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	rm -f $(ML_RT_BUILD)/.rt_src.sha256
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
-	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) -o $@ $(ML_RT_LIBS)
+	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) -o $@ $(ML_RT_LIBS)
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH); \
-	leaf_objs="$(strip $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ))"; \
+	for _o in $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed leaf object symlinked or missing: $$_o" >&2; exit 1; fi; done; \
+	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory target refused: $@" >&2; exit 1; fi; \
+	tmp_dir=$$(mktemp -d "$(ML_RT_BUILD)/.ml-rt-lib.XXXXXX"); trap 'rm -rf -- "$$tmp_dir"' EXIT; \
+	so_tmp="$$tmp_dir/libalien_ml_rt.so"; \
+	leaf_objs="$(strip $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_HSOC_LEAVES_O) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ))"; \
 	if [ -n "$$leaf_objs" ]; then \
 		if [ "$(DARWIN_HOST)" != "" ]; then \
-			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $$leaf_objs -Wl,-unexported_symbol,_ptxz_* -Wl,-unexported_symbol,_spv_as_* -o $@ $(ML_RT_LIBS); \
+			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $$leaf_objs -Wl,-unexported_symbol,_dlp_as_* -Wl,-unexported_symbol,_dw_fs_* -Wl,-unexported_symbol,_hsoc_fs_* -Wl,-unexported_symbol,_ptxz_* -Wl,-unexported_symbol,_spv_as_* -o "$$so_tmp" $(ML_RT_LIBS); \
 		else \
-			leaf_a="$(ML_RT_BUILD)/libml_fs_leaves.a"; \
-			if [ -L "$$leaf_a" ]; then echo "ERROR: symlinked leaf archive refused: $$leaf_a" >&2; exit 1; fi; \
-			rm -f "$$leaf_a"; \
+			leaf_a="$$tmp_dir/libml_fs_leaves.a"; \
 			ar rcs "$$leaf_a" $$leaf_objs; \
-			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) "$$leaf_a" -Wl,--exclude-libs,libml_fs_leaves.a -o $@ $(ML_RT_LIBS); \
+			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) "$$leaf_a" -Wl,--exclude-libs,libml_fs_leaves.a -o "$$so_tmp" $(ML_RT_LIBS); \
 		fi; \
 	else \
-		$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS); \
-	fi
+		$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) -o "$$so_tmp" $(ML_RT_LIBS); \
+	fi; \
+	mv -f -- "$$so_tmp" "$@"; rm -rf -- "$$tmp_dir"; trap - EXIT
 
 # Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
 # str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of path
@@ -3021,10 +3117,24 @@ $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o: $(ML_RT_DIR)/rt_recsys_e2e_leaves.aln $(M
 	  --src "$<" --quoted-def xa-rs-e2e-leaves-src --out "$@" \
 	  --alien "$(ML_LEAF_ALIEN_DEP)" --verifier "$(ML_LEAF_VERIFIER_DEP)"
 
-$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_HEADERS)
+$(ML_RT_BUILD)/rt_recsys_math_leaves.o: $(ML_RT_DIR)/kernels/rt_recsys_math_leaves.aln $(ML_LEAF_ALIEN_DEP) $(ML_RECSYS_LEAF_TOOL_STAMP) Makefile
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	if [ -L "$(ML_RT_DIR)/kernels" ] || [ -L "$<" ] || [ ! -f "$<" ]; then echo "ERROR: symlinked or missing leaf source refused: $<" >&2; exit 1; fi; \
+	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory leaf object refused: $@" >&2; exit 1; fi; \
+	mkdir -p $(ML_RT_BUILD); \
+	tmp=$$(mktemp "$(ML_RT_BUILD)/.rt_recsys_math_leaves.XXXXXX"); trap 'rm -f -- "$$tmp"' EXIT; \
+	"$(ML_LEAF_ALIEN_DEP)" --target "$(ML_LEAF_TARGET)" --lib --freestanding --hidden -O2 --caps ffi --verify-ir --lib-dir lib \
+		--out-obj "$$tmp" --file "$<"; \
+	if command -v nm >/dev/null 2>&1; then und=$$(nm -u "$$tmp"); if [ -n "$$und" ]; then echo "ERROR: undefined symbols in $@: $$und" >&2; exit 1; fi; else echo "[SKIP] nm not found; skipping UND symbol check for $@"; fi; \
+	mv -f -- "$$tmp" "$@"; trap - EXIT
+
+$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_RT_HEADERS)
 	@command -v "$(firstword $(CC))" >/dev/null 2>&1 || { printf '[SKIP] test-aln-tools: %s not found\n' '$(firstword $(CC))'; exit 1; }
-	@mkdir -p $(ML_RT_BUILD)
-	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -pthread "$<" $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o -lm -ldl -o "$@"
+	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
+	for _o in $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o; do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed RecSys leaf object symlinked or missing: $$_o" >&2; exit 1; fi; done; \
+	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory output refused: $@" >&2; exit 1; fi; \
+	mkdir -p $(ML_RT_BUILD)
+	$(CC) -O3 -std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -pthread "$<" $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o -lm -ldl -o "$@"
 
 test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/aln/test_aln_tools.aln build/aln "$(ALN_TOOLS_RECSYS)" "$(abspath $(ML_RT_BUILD))" "$(ALN_TOOLS_COMPILER)"
