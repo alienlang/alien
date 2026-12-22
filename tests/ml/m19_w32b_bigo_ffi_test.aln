@@ -414,7 +414,7 @@
       "uint32_t w32b_lk_watch_seen_bits(void) { uint32_t b = 0u; memcpy(&b, &g_w32b_watch_v, 4u); return b; }"
       "int32_t w32b_slot_dev_range(void *vp, uint64_t h, uint64_t *out_ptr, uint64_t *out_nb) {"
       "  RtState *st = (RtState *)vp; int32_t ok = 0; ffi_lock();"
-      "  const RtSlot *ss = rt_lookup_handle(st, h);"
+      "  const RtSlot *ss = rt_lookup_handle_peek(st, h);"
       "  if (ss && ss->is_cuda && ss->dev_ptr != 0u) { *out_ptr = (uint64_t)ss->dev_ptr; *out_nb = (uint64_t)ss->nbytes; ok = 1; }"
       "  ffi_unlock(); return ok;"
       "}"

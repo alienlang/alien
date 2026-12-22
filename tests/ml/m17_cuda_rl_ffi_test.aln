@@ -55,28 +55,45 @@
       "  if (code_out && csz) { snprintf(code_out, csz, \"%s\", ec); } return rc; }")
     "\n"))
 
-;; Compiles and executes m17_cuda_rl_cabi_test inside tmp.
-(def- run-suite! ((cc-cmd (list str)) (alien str)
-                  (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (tmp str))
+;; Emits the build-time Pure-Alien RL PTX overlay (rt_cuda_rl_ptx.h) into ptx-dir.
+(def- emit-rl-ptx! ((arun str) (ptx-dir str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                              "--out-dir" ptx-dir "--only" "rl") "")))
+    (if (fx= (at r 0) 0)
+      t
+      (progn (print-err (cat "[FAIL] emit rl PTX: " (at r 2))) nil))))
+
+;; Compiles and runs m17_cuda_rl_cabi_test inside raw-tmp against the generated RL PTX overlay.
+(def- run-suite! ((cc-cmd (list str)) (alien str) (arun str) (cppf (list str)) (cf (list str))
+                  (ldf (list str)) (ldlibs (list str)) (raw-tmp str))
     -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((shim-c (sh/path-join tmp "rl_abi.c"))
-         (shim-o (sh/path-join tmp "rl_abi.o"))
-         (test-o (sh/path-join tmp "m17_cuda_rl_cabi_test.o"))
-         (test-bin (sh/path-join tmp "m17_cuda_rl_cabi_test"))
-         (_w (write-file shim-c (rl-abi-shim-src)))
-         (w2r (rb/emit-ptx-overlays-into "." tmp "common"))
-         (ok-build (and (eq (car w2r) 'ok)
-                        (ch/compile-and-link-cabi!
-                          cc-cmd alien "lib" shim-c shim-o
-                          "tests/ml/m17_cuda_rl_cabi_test.aln" test-o test-bin
-                          cppf cf ldf ldlibs (list "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES")
-                          (filter (lambda (x) (not (fx= (byte x 0) 45))) (cdr w2r))
-                          (list "-pthread" "-ldl" "-lm")))))
-    (if (not ok-build)
-      nil
-      (let* ((run (sh/exec-cmd (list test-bin) ""))
-             (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
-        (and (fx= (at run 0) 0) io-ok)))))
+  (let ((tmp (ch/canonical-temp-dir raw-tmp)))
+    (if (null tmp)
+      (progn (print-err (cat "[FAIL] m17_cuda_rl_ffi_test: cannot canonicalize temp dir: "
+                             raw-tmp))
+             nil)
+      (let* ((ptx-dir (sh/path-join tmp "ptx"))
+             (shim-c (sh/path-join tmp "rl_abi.c"))
+             (shim-o (sh/path-join tmp "rl_abi.o"))
+             (test-o (sh/path-join tmp "m17_cuda_rl_cabi_test.o"))
+             (test-bin (sh/path-join tmp "m17_cuda_rl_cabi_test"))
+             (_w (write-file shim-c (rl-abi-shim-src)))
+             (w2r (rb/emit-ptx-overlays-into "." tmp "common"))
+             (ok-build (and (eq (car w2r) 'ok)
+                            (emit-rl-ptx! arun ptx-dir)
+                            (ch/compile-and-link-cabi!
+                              cc-cmd alien "lib" shim-c shim-o
+                              "tests/ml/m17_cuda_rl_cabi_test.aln" test-o test-bin
+                              cppf cf ldf ldlibs
+                              (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
+                                    "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES")
+                              (filter (lambda (x) (not (fx= (byte x 0) 45))) (cdr w2r))
+                              (list "-pthread" "-ldl" "-lm")))))
+        (if (not ok-build)
+          nil
+          (let* ((run (sh/exec-cmd (list test-bin) ""))
+                 (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
+            (and (fx= (at run 0) 0) io-ok)))))))
 
 ;; Entrypoint: runs the rt_cuda_rl host dispatch suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -87,9 +104,12 @@
      (match (ch/resolve-flag-quad "RL")
        ((ch/FlagsErr msg) (print-err (cat "[FAIL] m17_cuda_rl_ffi_test: " msg)) 1)
        ((ch/FlagsOk cppf cf ldf ldlibs)
-        (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien")))
-          (if (null alien)
-            (progn (print "[SKIP] m17_cuda_rl_ffi_test: alien binary not found") 0)
+        (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
+              (arun (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
+          (if (or (null alien) (null arun))
+            (progn (print "[SKIP] m17_cuda_rl_ffi_test: alien/alien-run not found") 0)
             (let ((ok (sh/with-temp-dir "alien_m17_rl_"
-                                        (lambda (tmp) (run-suite! cc-cmd alien cppf cf ldf ldlibs tmp)))))
+                                        (lambda (tmp)
+                                          (run-suite! cc-cmd alien arun
+                                                      cppf cf ldf ldlibs tmp)))))
               (if ok 0 1)))))))))
