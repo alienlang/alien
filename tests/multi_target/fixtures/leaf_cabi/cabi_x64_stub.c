@@ -1,6 +1,6 @@
 /* tests/multi_target/fixtures/leaf_cabi/cabi_x64_stub.c
  * Minimal x86-64 glibc helper for Pure-Alien dual-arch leaf_cabi hosts:
- * TLS-read no-op, atomic MT tick counter, and 8-thread OS pthread spawner. */
+ * TLS-read no-op, atomic MT tick counter, 8-thread OS pthread spawner, and the Test #14 busy-shutdown OS thread. */
 #include <pthread.h>
 #include <stdint.h>
 
@@ -54,6 +54,39 @@ int32_t cabi_run_mt_wk(int32_t n, int64_t exp_ticks) {
   }
   if (__atomic_load_n(&g_mt_ticks, __ATOMIC_ACQUIRE) != exp_ticks) bad = 1;
   return bad;
+}
+
+/* Test #14 busy arm: an OS thread attaches to the library through fn(3) (a declined export returning its argument),
+ * parks until cabi_busy_stop, then returns detach(). Function pointers arrive as raw addresses from the host. */
+static int64_t (*g_busy_fn)(uint64_t);
+static int (*g_busy_detach)(void);
+static volatile int g_busy_go, g_busy_stop;
+static pthread_t g_busy_th;
+
+static void *busy_thr(void *p) {
+  (void)p;
+  if (g_busy_fn(3) != 3) { __atomic_store_n(&g_busy_go, 2, __ATOMIC_RELEASE); return (void *)1; }
+  __atomic_store_n(&g_busy_go, 1, __ATOMIC_RELEASE);
+  while (!__atomic_load_n(&g_busy_stop, __ATOMIC_ACQUIRE)) { }
+  return (void *)(intptr_t)g_busy_detach();
+}
+
+int32_t cabi_busy_start(uint64_t fn, uint64_t detach) {
+  int go;
+  if (!fn || !detach) return -1;
+  g_busy_fn = (int64_t (*)(uint64_t))(uintptr_t)fn;
+  g_busy_detach = (int (*)(void))(uintptr_t)detach;
+  if (pthread_create(&g_busy_th, NULL, busy_thr, NULL) != 0) return -1;
+  while ((go = __atomic_load_n(&g_busy_go, __ATOMIC_ACQUIRE)) == 0) { }
+  if (go != 1) { pthread_join(g_busy_th, NULL); return -2; }
+  return 0;
+}
+
+int32_t cabi_busy_stop(void) {
+  void *r = (void *)1;
+  __atomic_store_n(&g_busy_stop, 1, __ATOMIC_RELEASE);
+  if (pthread_join(g_busy_th, &r) != 0) return -1;
+  return r == NULL ? 0 : 1;
 }
 
 #ifdef CABI_MT_LIB_HOST
