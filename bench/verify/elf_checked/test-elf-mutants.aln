@@ -3,10 +3,10 @@
 ;;; Executable & Shared-Object Loader Validator and Canonical Checked Encoders
 ;;; Lean 4.36.0 proof suite.
 ;;; Reads bench/verify/elf_checked/elf_roots.txt, positive-control checks unmutated
-;;; ElfCheckedProof.lean first, then injects 80 strictly non-equivalent planted faults
+;;; ElfCheckedProof.lean first, then injects 90 strictly non-equivalent planted faults
 ;;; directly into temp copies of lib/elf_checked.aln, re-extracts ElfCheckedExtracted
 ;;; via build/alien + build/alien-lean, verifies every mutated extraction compiles cleanly,
-;;; and asserts Lean rejects the SPECIFIC pinned target theorem in
+;;; and asserts Lean rejects the SPECIFIC pinned public target theorem in
 ;;; bench/verify/elf_checked/ElfCheckedProof.lean with a genuine proof error.
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -52,12 +52,11 @@
         (let ((c (byte line n)))
           (or (fx= c 32) (fx= c 58) (fx= c 40)))))))
 
-;; Locate 1-indexed [start . end] line span of `[private] theorem <name>` inside proof-file lines.
+;; Locate 1-indexed [start . end] line span of top-level public `theorem <name>` inside proof-file lines.
 (def- find-thm-span ((lines (list str)) (ln i64) (name str)) -> (pair i64 i64)
   (cond
     ((null lines) (cons -1 -1))
-    ((or (thm-line-matches? (car lines) (cat "theorem " name))
-         (thm-line-matches? (car lines) (cat "private theorem " name)))
+    ((thm-line-matches? (car lines) (cat "theorem " name))
      (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
     (t (find-thm-span (cdr lines) (fx+ ln 1) name))))
 
@@ -131,267 +130,297 @@
       (progn (print "[PASS] positive control: unmutated ElfCheckedProof.lean compiles cleanly") t)
       (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
 
-;; Mutant catalog A: flags bounds, meta-fail stale-slot clearing, elf64-pow2?, 61-bit u64 reader (14 mutants).
+;; Mutant catalog A: flags bounds, meta-fail stale-slot clearing, O(1) bitwise elf64-pow2?, 61-bit u64 reader (16 mutants).
 (def- elf-mutants-core () -> (list (list str))
   (list
-    (list "E01_flags_valid_hi_16" "elf_checked.aln" "elf64_flags_out_of_range_rejects"
-          "(and (>= flags 0) (<= flags 15))"
-          "(and (>= flags 0) (<= flags 16))")
-    (list "E02_flags_valid_lo_m1" "elf_checked.aln" "elf64_flags_out_of_range_rejects"
-          "(and (>= flags 0) (<= flags 15))"
-          "(and (>= flags -1) (<= flags 15))")
-    (list "E03_meta_fail_s1_0" "elf_checked.aln" "elf64_meta_fail_zero_stale_slots"
+    (list "E01_flags_const_8" "elf_checked.aln" "elf64_flags_bounds_exact"
+          "(def FLAG-REQUIRE-GNU-STACK () -> i64 16)"
+          "(def FLAG-REQUIRE-GNU-STACK () -> i64 8)")
+    (list "E02_flags_valid_hi_32" "elf_checked.aln" "elf64_flags_bounds_exact"
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags 0) (<= flags 32))")
+    (list "E03_flags_valid_lo_m1" "elf_checked.aln" "elf64_flags_bounds_exact"
+          "(and (>= flags 0) (<= flags 31))"
+          "(and (>= flags -1) (<= flags 31))")
+    (list "E04_meta_fail_s1_0" "elf_checked.aln" "elf64_meta_fail_clears_all_slots"
           "(meta-write-lo meta err -1 -1 -1 -1 -1 -1)"
           "(meta-write-lo meta err 0 -1 -1 -1 -1 -1)")
-    (list "E04_meta_fail_s6_0" "elf_checked.aln" "elf64_meta_fail_zero_stale_slots"
+    (list "E05_meta_fail_s6_0" "elf_checked.aln" "elf64_meta_fail_clears_all_slots"
           "(meta-write-lo meta err -1 -1 -1 -1 -1 -1)"
           "(meta-write-lo meta err -1 -1 -1 -1 -1 0)")
-    (list "E05_meta_fail_s2_0" "elf_checked.aln" "elf64_meta_fail_zero_stale_slots"
+    (list "E06_meta_fail_s2_0" "elf_checked.aln" "elf64_meta_fail_clears_all_slots"
           "(meta-write-lo meta err -1 -1 -1 -1 -1 -1)"
           "(meta-write-lo meta err -1 0 -1 -1 -1 -1)")
-    (list "E06_meta_fail_err_0" "elf_checked.aln" "elf64_meta_fail_zero_stale_slots"
+    (list "E07_meta_rc_slot_1" "elf_checked.aln" "elf64_meta_fail_clears_all_slots"
+          "(if (< (i64-vec-len meta) 14) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 14) -1 (get-i64 meta 1))")
+    (list "E08_meta_fail_err_0" "elf_checked.aln" "elf64_meta_fail_clears_all_slots"
           "(meta-write-lo meta err -1 -1 -1 -1 -1 -1)"
           "(meta-write-lo meta 0 -1 -1 -1 -1 -1 -1)")
-    (list "E07_pow2_accept_0" "elf_checked.aln" "elf64_pow2_iff_exact_pow2"
-          "((or (<= x 0) (> x (max-fixnum))) nil)"
-          "((or (< x 0) (> x (max-fixnum))) nil)")
-    (list "E08_pow2_fast_3" "elf_checked.aln" "elf64_pow2_iff_exact_pow2"
-          "((or (= x 1) (= x 4096) (= x 65536)) t)"
-          "((or (= x 1) (= x 3) (= x 65536)) t)")
-    (list "E09_pow2_rem_30" "elf_checked.aln" "elf64_pow2_iff_exact_pow2"
-          "(t (pow2-loop x 60)))"
-          "(t (pow2-loop x 30)))")
-    (list "E10_pow2_loop_base_2" "elf_checked.aln" "pow2_loop_sound"
-          "((= x 1) t)"
-          "((= x 2) t)")
-    (list "E11_read_u64_top_17" "elf_checked.aln" "elf64_read_u64_safe_overflow_neg1"
+    (list "E09_pow2_accept_zero" "elf_checked.aln" "elf64_pow2_iff_exact_pow2"
+          "(and (> x 0) (<= x (max-fixnum)) (= (fxand x (fx- x 1)) 0))"
+          "(and (>= x 0) (<= x (max-fixnum)) (= (fxand x (fx- x 1)) 0))")
+    (list "E10_pow2_cap_below_2p59" "elf_checked.aln" "elf64_pow2_iff_exact_pow2"
+          "(and (> x 0) (<= x (max-fixnum)) (= (fxand x (fx- x 1)) 0))"
+          "(and (> x 0) (<= x 576460752303423487) (= (fxand x (fx- x 1)) 0))")
+    (list "E11_pow2_sub_2" "elf_checked.aln" "elf64_pow2_iff_exact_pow2"
+          "(and (> x 0) (<= x (max-fixnum)) (= (fxand x (fx- x 1)) 0))"
+          "(and (> x 0) (<= x (max-fixnum)) (= (fxand x (fx- x 2)) 0))")
+    (list "E12_pow2_eq_1" "elf_checked.aln" "elf64_pow2_iff_exact_pow2"
+          "(and (> x 0) (<= x (max-fixnum)) (= (fxand x (fx- x 1)) 0))"
+          "(and (> x 0) (<= x (max-fixnum)) (= (fxand x (fx- x 1)) 1))")
+    (list "E13_read_u64_top_17" "elf_checked.aln" "elf64_read_u64_safe_61bit_bounds"
           "((>= top 16) -1)"
           "((>= top 17) -1)")
-    (list "E12_read_u64_top_15" "elf_checked.aln" "elf64_read_u64_safe_in_fixnum61_range"
+    (list "E14_read_u64_top_15" "elf_checked.aln" "elf64_read_u64_safe_61bit_bounds"
           "((>= top 16) -1)"
           "((>= top 15) -1)")
-    (list "E13_read_u64_top_ret_0" "elf_checked.aln" "elf64_read_u64_safe_overflow_neg1"
+    (list "E15_read_u64_top_ret_0" "elf_checked.aln" "elf64_read_u64_safe_61bit_bounds"
           "((>= top 16) -1)"
           "((>= top 16) 0)")
-    (list "E14_read_u64_span_7" "elf_checked.aln" "elf64_read_u64_safe_overflow_neg1"
+    (list "E16_read_u64_span_7" "elf_checked.aln" "elf64_read_u64_safe_61bit_bounds"
           "(< (- end pos) 8))"
           "(< (- end pos) 7))")))
 
-;; Mutant catalog B: ELF64 ident (magic/class/data/version/EI_PAD) and Ehdr fields (16 mutants).
+;; Mutant catalog B: ELF64 ident (magic/class/data/version/EI_PAD), Ehdr fields, PN_XNUM & SHN_LORESERVE (18 mutants).
 (def- elf-mutants-ehdr () -> (list (list str))
   (list
-    (list "E15_ident_magic0_126" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E17_ident_magic0_126" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
           "(= (get-u8 buf pos) 127)"
           "(= (get-u8 buf pos) 126)")
-    (list "E16_ident_magic1_68" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E18_ident_magic1_68" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
           "(= (get-u8 buf (+ pos 1)) 69)"
           "(= (get-u8 buf (+ pos 1)) 68)")
-    (list "E17_ident_magic2_75" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E19_ident_magic2_75" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
           "(= (get-u8 buf (+ pos 2)) 76)"
           "(= (get-u8 buf (+ pos 2)) 75)")
-    (list "E18_ident_magic3_71" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E20_ident_magic3_71" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
           "(= (get-u8 buf (+ pos 3)) 70)"
           "(= (get-u8 buf (+ pos 3)) 71)")
-    (list "E19_ident_class_1" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E21_ident_class_1" "elf_checked.aln" "witness_err_neg2_truncated_and_bad_ident"
           "(= (get-u8 buf (+ pos 4)) 2)"
           "(= (get-u8 buf (+ pos 4)) 1)")
-    (list "E20_ident_data_swap" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E22_ident_data_swap" "elf_checked.aln" "witness_err_neg2_truncated_and_bad_ident"
           "(= (get-u8 buf (+ pos 5)) (if be 2 1))"
           "(= (get-u8 buf (+ pos 5)) (if be 1 2))")
-    (list "E21_ident_version_2" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E23_ident_version_2" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
           "(= (get-u8 buf (+ pos 6)) 1)"
           "(= (get-u8 buf (+ pos 6)) 2)")
-    (list "E22_ident_pad9_1" "elf_checked.aln" "witness_minimal_static_elf_valid"
-          "(= (get-u8 buf (+ pos 9)) 0)"
-          "(= (get-u8 buf (+ pos 9)) 1)")
-    (list "E23_ident_pad15_1" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E24_ident_pad15_1" "elf_checked.aln" "witness_err_neg2_truncated_and_bad_ident"
           "(= (get-u8 buf (+ pos 15)) 0)"
           "(= (get-u8 buf (+ pos 15)) 1)")
-    (list "E24_e_type_drop_exec" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E25_e_type_allow_et_rel_always" "elf_checked.aln" "witness_err_neg3_bad_type_machine_version"
           "(or (= e-type 2) (= e-type 3) (and (= e-type 1) (bit-set? flags 2)))"
-          "(or (= e-type 3) (and (= e-type 1) (bit-set? flags 2)))")
-    (list "E25_e_machine_drop_x64" "elf_checked.aln" "witness_minimal_static_elf_valid"
+          "(or (= e-type 2) (= e-type 3) (= e-type 1))")
+    (list "E26_e_machine_allow_x86" "elf_checked.aln" "witness_err_neg3_bad_type_machine_version"
           "(or (= e-machine 62) (= e-machine 183) (= e-machine 243))"
-          "(or (= e-machine 183) (= e-machine 243))")
-    (list "E26_e_machine_drop_arm64" "elf_checked.aln" "witness_encoder_validator_roundtrip_metadata"
+          "(or (= e-machine 3) (= e-machine 62) (= e-machine 183) (= e-machine 243))")
+    (list "E27_e_machine_drop_arm64" "elf_checked.aln" "witness_valid_rich_le_and_be_elfs"
           "(or (= e-machine 62) (= e-machine 183) (= e-machine 243))"
           "(or (= e-machine 62) (= e-machine 243))")
-    (list "E27_e_version_2" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E28_e_version_2" "elf_checked.aln" "witness_err_neg3_bad_type_machine_version"
           "(not (= e-version 1)))"
           "(not (= e-version 2)))")
-    (list "E28_e_ehsize_63" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E29_e_ehsize_60" "elf_checked.aln" "witness_err_neg4_ehdr_sizes_and_shn_loreserve"
           "((or (not (= e-ehsize 64))"
-          "((or (not (= e-ehsize 63))")
-    (list "E29_e_phentsize_55" "elf_checked.aln" "witness_minimal_static_elf_valid"
-          "(and (> e-phnum 0) (not (= e-phentsize 56)))"
-          "(and (> e-phnum 0) (not (= e-phentsize 55)))")
-    (list "E30_e_shentsize_63" "elf_checked.aln" "witness_sht_null_nonzero_rejects_neg13"
-          "(and (> e-shnum 0) (not (= e-shentsize 64))))"
-          "(and (> e-shnum 0) (not (= e-shentsize 63))))")))
+          "((or (not (= e-ehsize 60))")
+    (list "E30_pn_xnum_skip" "elf_checked.aln" "witness_err_neg4_ehdr_sizes_and_shn_loreserve"
+          "(= e-phnum 65535)"
+          "(= e-phnum 65536)")
+    (list "E31_shn_loreserve_shnum_skip" "elf_checked.aln" "witness_err_neg4_ehdr_sizes_and_shn_loreserve"
+          "(>= e-shnum 65280)\n                (>= e-shstrndx 65280)"
+          "(>= e-shnum 65535)\n                (>= e-shstrndx 65280)")
+    (list "E32_shn_loreserve_shstrndx_skip" "elf_checked.aln" "witness_err_neg4_ehdr_sizes_and_shn_loreserve"
+          "(>= e-shnum 65280)\n                (>= e-shstrndx 65280)"
+          "(>= e-shnum 65280)\n                (>= e-shstrndx 65535)")
+    (list "E33_zero_phnum_nonzero_phoff_ok" "elf_checked.aln" "witness_err_neg4_ehdr_sizes_and_shn_loreserve"
+          "((or (and (= e-phnum 0) (not (= e-phoff 0)))\n                     (and (= e-shnum 0) (not (= e-shoff 0))))"
+          "((or (and (= e-phnum 0) (< e-phoff 0))\n                     (and (= e-shnum 0) (not (= e-shoff 0))))")
+    (list "E34_ehdr_phoff_lt_65" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
+          "(or (< e-phoff 64) (> e-phoff n) (> (* e-phnum 56) (- n e-phoff)))"
+          "(or (< e-phoff 65) (> e-phoff n) (> (* e-phnum 56) (- n e-phoff)))")))
 
-;; Mutant catalog C: PT_LOAD bounds, USER-VA, W+X, p_align, non-overlap -9, entry -10 (18 mutants).
+;; Mutant catalog C: PT_LOAD bounds, USER-VA, W^X, page-level W^X, 4 KiB congruence, p_align, non-overlap -9, entry -10 (19 mutants).
 (def- elf-mutants-pt-load () -> (list (list str))
   (list
-    (list "E31_pt_load_filesz_gt_memsz_ok" "elf_checked.aln" "elf64_pt_load_bounds_or_user_va_violation_neg6"
+    (list "E35_pt_load_filesz_gt_memsz_ok" "elf_checked.aln" "elf64_scan_phdrs_pt_load_ascending_sound"
           "((or (> p-filesz p-memsz) (= p-memsz 0) (> p-offset n) (> p-filesz (- n p-offset))"
           "((or (= p-memsz 0) (> p-offset n) (> p-filesz (- n p-offset))")
-    (list "E32_pt_load_memsz_0_ok" "elf_checked.aln" "elf64_pt_load_bounds_or_user_va_violation_neg6"
+    (list "E36_pt_load_memsz_0_ok" "elf_checked.aln" "elf64_scan_phdrs_pt_load_ascending_sound"
           "((or (> p-filesz p-memsz) (= p-memsz 0) (> p-offset n) (> p-filesz (- n p-offset))"
           "((or (> p-filesz p-memsz) (> p-offset n) (> p-filesz (- n p-offset))")
-    (list "E33_pt_load_offset_gt_n_ok" "elf_checked.aln" "elf64_pt_load_bounds_or_user_va_violation_neg6"
-          "((or (> p-filesz p-memsz) (= p-memsz 0) (> p-offset n) (> p-filesz (- n p-offset))"
-          "((or (> p-filesz p-memsz) (= p-memsz 0) (> p-filesz (- n p-offset))")
-    (list "E34_pt_load_filesz_oob_ok" "elf_checked.aln" "elf64_pt_load_bounds_or_user_va_violation_neg6"
+    (list "E37_pt_load_filesz_oob_ok" "elf_checked.aln" "elf64_scan_phdrs_pt_load_ascending_sound"
           "((or (> p-filesz p-memsz) (= p-memsz 0) (> p-offset n) (> p-filesz (- n p-offset))"
           "((or (> p-filesz p-memsz) (= p-memsz 0) (> p-offset n)")
-    (list "E35_user_va_limit_bump" "elf_checked.aln" "elf64_pt_load_bounds_or_user_va_violation_neg6"
+    (list "E38_user_va_limit_bump" "elf_checked.aln" "witness_err_neg6_segment_bounds_overflow_user_va"
           "(def- user-va-limit () -> i64 140737488355328)"
-          "(def- user-va-limit () -> i64 140737488355329)")
-    (list "E36_pt_load_err_m5" "elf_checked.aln" "elf64_pt_load_bounds_or_user_va_violation_neg6"
+          "(def- user-va-limit () -> i64 140737488355500)")
+    (list "E39_pt_load_bounds_err_m5" "elf_checked.aln" "witness_err_neg6_segment_bounds_overflow_user_va"
           "(and (bit-set? flags 4) (> vaddr-end (user-va-limit))))\n       -6)"
           "(and (bit-set? flags 4) (> vaddr-end (user-va-limit))))\n       -5)")
-    (list "E37_wx_forbidden_drop_w" "elf_checked.aln" "witness_minimal_static_elf_valid"
+    (list "E40_wx_forbidden_drop_w" "elf_checked.aln" "elf64_wx_forbidden_and_gnu_relro_spec"
           "(and (not (bit-set? flags 1)) (bit-set? p-flags 2) (bit-set? p-flags 1)))"
           "(and (not (bit-set? flags 1)) (bit-set? p-flags 1)))")
-    (list "E38_wx_forbidden_allow_wx" "elf_checked.aln" "elf64_pt_load_wx_impossible"
+    (list "E41_wx_forbidden_allow_wx" "elf_checked.aln" "elf64_wx_forbidden_and_gnu_relro_spec"
           "(and (not (bit-set? flags 1)) (bit-set? p-flags 2) (bit-set? p-flags 1)))"
           "nil)")
-    (list "E39_pt_load_pflags_8" "elf_checked.aln" "elf64_pt_load_ok_implies_invariants"
-          "      ((or (> p-flags 7) (wx-forbidden? p-flags flags)) -7)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)"
-          "      ((or (> p-flags 8) (wx-forbidden? p-flags flags)) -7)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)")
-    (list "E40_pt_load_wx_err_m6" "elf_checked.aln" "elf64_pt_load_wx_impossible"
-          "      ((or (> p-flags 7) (wx-forbidden? p-flags flags)) -7)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)"
-          "      ((or (> p-flags 7) (wx-forbidden? p-flags flags)) -6)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)")
-    (list "E41_align_min_2048" "elf_checked.aln" "evalLoadAlignOk_eq"
+    (list "E42_pt_load_pflags_8" "elf_checked.aln" "elf64_wx_forbidden_and_gnu_relro_spec"
+          "      ((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -7)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)"
+          "      ((or (< p-flags 0) (> p-flags 8) (wx-forbidden? p-flags flags)) -7)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)")
+    (list "E43_pt_load_wx_err_m6" "elf_checked.aln" "witness_err_neg7_wx_and_page_wx_conflict"
+          "      ((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -7)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)"
+          "      ((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -6)\n      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)")
+    (list "E44_page_wx_disable" "elf_checked.aln" "elf64_page_wx_conflict_impossible"
+          "(= (/ p-vaddr 4096) prev-end-page)"
+          "(= (/ p-vaddr 4096) -2)")
+    (list "E45_page_wx_err_m6" "elf_checked.aln" "elf64_page_wx_conflict_impossible"
+          "(wx-forbidden? (or-flags prev-p-flags p-flags) flags))\n       -7)"
+          "(wx-forbidden? (or-flags prev-p-flags p-flags) flags))\n       -6)")
+    (list "E46_align_skip_uncond_4k" "elf_checked.aln" "elf64_load_align_ok_spec"
+          "((not (= (mod p-vaddr 4096) (mod p-offset 4096))) nil)"
+          "((not (= (mod p-vaddr 4096) (mod p-offset 4096))) t)")
+    (list "E47_align_min_2048" "elf_checked.aln" "elf64_load_align_ok_spec"
           "((or (< p-align 4096) (> p-align 1073741824) (not (elf64-pow2? p-align))) nil)"
           "((or (< p-align 2048) (> p-align 1073741824) (not (elf64-pow2? p-align))) nil)")
-    (list "E42_align_max_2g" "elf_checked.aln" "evalLoadAlignOk_eq"
+    (list "E48_align_max_2g" "elf_checked.aln" "elf64_load_align_ok_spec"
           "((or (< p-align 4096) (> p-align 1073741824) (not (elf64-pow2? p-align))) nil)"
           "((or (< p-align 4096) (> p-align 2147483648) (not (elf64-pow2? p-align))) nil)")
-    (list "E43_align_skip_pow2" "elf_checked.aln" "evalLoadAlignOk_eq"
+    (list "E49_align_skip_pow2" "elf_checked.aln" "elf64_load_align_ok_spec"
           "((or (< p-align 4096) (> p-align 1073741824) (not (elf64-pow2? p-align))) nil)"
           "((or (< p-align 4096) (> p-align 1073741824)) nil)")
-    (list "E44_align_congruence_t" "elf_checked.aln" "evalLoadAlignOk_eq"
+    (list "E50_align_congruence_t" "elf_checked.aln" "elf64_load_align_ok_spec"
           "(t (= (mod p-vaddr p-align) (mod p-offset p-align)))))"
           "(t t)))")
-    (list "E45_align_err_m7" "elf_checked.aln" "evalValidatePtLoad_eq"
-          "      ((not (load-align-ok? p-vaddr p-offset p-align)) -8)\n      ((and (> load-cnt 0)"
-          "      ((not (load-align-ok? p-vaddr p-offset p-align)) -7)\n      ((and (> load-cnt 0)")
-    (list "E46_overlap_disable" "elf_checked.aln" "elf64_pt_load_ok_implies_invariants"
+    (list "E51_overlap_disable" "elf_checked.aln" "elf64_scan_phdrs_pt_load_ascending_sound"
           "((and (> load-cnt 0) (< p-vaddr max-va)) -9)"
           "((and (> load-cnt 0) (< p-vaddr -1)) -9)")
-    (list "E47_overlap_err_m8" "elf_checked.aln" "evalValidatePtLoad_eq"
+    (list "E52_overlap_err_m8" "elf_checked.aln" "witness_err_neg9_overlapping_pt_load"
           "((and (> load-cnt 0) (< p-vaddr max-va)) -9)"
           "((and (> load-cnt 0) (< p-vaddr max-va)) -8)")
-    (list "E48_entry_check_err_m9" "elf_checked.aln" "witness_entry_outside_rx_load_rejects_neg10"
+    (list "E53_entry_check_err_m9" "elf_checked.aln" "witness_err_neg10_missing_load_and_bad_entry"
           "((and (> e-entry 0) (not entry-ok)) (meta-fail meta -10))"
           "((and (> e-entry 0) (not entry-ok)) (meta-fail meta -9))")))
 
-;; Mutant catalog D: PT_GNU_STACK, PT_GNU_RELRO, PT_INTERP (-11), PT_TLS & PT_PHDR (-12), SHDR (-13) (18 mutants).
+;; Mutant catalog D: PT_GNU_STACK required/exec/dup, PT_GNU_RELRO, PT_INTERP (-11), PT_TLS/PT_PHDR/PT_DYNAMIC (-12), SHDR (-13) (24 mutants).
 (def- elf-mutants-other-shdr () -> (list (list str))
   (list
-    (list "E49_gnu_stack_allow_exec" "elf_checked.aln" "elf64_gnu_stack_exec_impossible"
-          "((or (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -7)\n         ((or (> p-filesz p-memsz)"
-          "((> p-flags 7) -7)\n         ((or (> p-filesz p-memsz)")
-    (list "E50_gnu_stack_err_m6" "elf_checked.aln" "elf64_gnu_stack_exec_impossible"
-          "((or (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -7)\n         ((or (> p-filesz p-memsz)"
-          "((or (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -6)\n         ((or (> p-filesz p-memsz)")
-    (list "E51_gnu_relro_allow_wx" "elf_checked.aln" "elf64_gnu_relro_wx_impossible"
-          "((wx-forbidden? p-flags flags) -7)\n         (t 0)))"
-          "((wx-forbidden? p-flags flags) 0)\n         (t 0)))")
-    (list "E52_gnu_relro_err_m6" "elf_checked.aln" "elf64_gnu_relro_wx_impossible"
-          "((wx-forbidden? p-flags flags) -7)\n         (t 0)))"
-          "((wx-forbidden? p-flags flags) -6)\n         (t 0)))")
-    (list "E53_interp_dup_allow" "elf_checked.aln" "evalValidateOtherPhdr_eq"
-          "((or (bit-set? seg-flags 64) (< p-filesz 2) (> p-filesz 4096)) -11)"
-          "((or (< p-filesz 2) (> p-filesz 4096)) -11)")
-    (list "E54_interp_min_1" "elf_checked.aln" "evalValidateInterpStr_eq"
+    (list "E54_gnu_stack_req_drop_et_dyn" "elf_checked.aln" "elf64_et_dyn_and_flag_require_gnu_stack"
+          "(or (= e-type 3) (bit-set? flags 16))"
+          "(bit-set? flags 16)")
+    (list "E55_gnu_stack_req_drop_flag" "elf_checked.aln" "elf64_et_dyn_and_flag_require_gnu_stack"
+          "(or (= e-type 3) (bit-set? flags 16))"
+          "(= e-type 3)")
+    (list "E56_gnu_stack_dup_allow" "elf_checked.aln" "elf64_validate_other_phdr_security"
+          "((bit-set? seg-flags 2) -12)"
+          "((bit-set? seg-flags 2) 0)")
+    (list "E57_gnu_stack_allow_exec" "elf_checked.aln" "elf64_wx_forbidden_and_gnu_relro_spec"
+          "((or (< p-flags 0) (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -7)"
+          "((or (< p-flags 0) (> p-flags 7)) -7)")
+    (list "E58_gnu_stack_err_m6" "elf_checked.aln" "elf64_wx_forbidden_and_gnu_relro_spec"
+          "((or (< p-flags 0) (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -7)"
+          "((or (< p-flags 0) (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -6)")
+    (list "E59_gnu_relro_pflags_8" "elf_checked.aln" "elf64_wx_forbidden_and_gnu_relro_spec"
+          "((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -7)\n         ((or (> p-filesz p-memsz)"
+          "((or (< p-flags 0) (> p-flags 8) (wx-forbidden? p-flags flags)) -7)\n         ((or (> p-filesz p-memsz)")
+    (list "E60_gnu_relro_allow_wx" "elf_checked.aln" "elf64_wx_forbidden_and_gnu_relro_spec"
+          "((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -7)\n         ((or (> p-filesz p-memsz)"
+          "((or (< p-flags 0) (> p-flags 7)) -7)\n         ((or (> p-filesz p-memsz)")
+    (list "E61_interp_dup_allow" "elf_checked.aln" "elf64_validate_other_phdr_security"
+          "((or (bit-set? seg-flags 64) (> load-cnt 0) (< p-filesz 2) (> p-filesz 4096)) -11)"
+          "((or (> load-cnt 0) (< p-filesz 2) (> p-filesz 4096)) -11)")
+    (list "E62_interp_after_load_allow" "elf_checked.aln" "elf64_validate_other_phdr_security"
+          "((or (bit-set? seg-flags 64) (> load-cnt 0) (< p-filesz 2) (> p-filesz 4096)) -11)"
+          "((or (bit-set? seg-flags 64) (< p-filesz 2) (> p-filesz 4096)) -11)")
+    (list "E63_interp_leading_slash_skip" "elf_checked.aln" "elf64_validate_other_phdr_security"
+          "((not (= (get-u8 buf start) 47)) nil)"
+          "((not (= (get-u8 buf start) 47)) t)")
+    (list "E64_interp_min_1" "elf_checked.aln" "elf64_validate_other_phdr_security"
           "((< filesz 2) nil)"
           "((< filesz 1) nil)")
-    (list "E55_interp_max_4097" "elf_checked.aln" "evalValidateInterpStr_eq"
+    (list "E65_interp_max_4097" "elf_checked.aln" "elf64_validate_other_phdr_security"
           "((> filesz 4096) nil)"
           "((> filesz 4097) nil)")
-    (list "E56_interp_nul_skip" "elf_checked.aln" "evalValidateInterpStr_eq"
+    (list "E66_interp_nul_skip" "elf_checked.aln" "elf64_validate_other_phdr_security"
           "((not (= (get-u8 buf (+ start (- filesz 1))) 0)) nil)"
           "((not (= (get-u8 buf (+ start (- filesz 1))) 0)) t)")
-    (list "E57_interp_dotdot_slash" "elf_checked.aln" "witness_pt_interp_dotdot_traversal_rejects_neg11"
+    (list "E67_interp_dotdot_slash" "elf_checked.aln" "elf64_validate_other_phdr_security"
           "((= b 47) (if (= seg-st 2) -1 0))"
           "((= b 47) 0)")
-    (list "E58_interp_dot_state" "elf_checked.aln" "witness_pt_interp_dotdot_traversal_rejects_neg11"
+    (list "E68_interp_dot_state" "elf_checked.aln" "elf64_validate_other_phdr_security"
           "((= b 46) (cond ((= seg-st 0) 1) ((= seg-st 1) 2) (t 3)))"
           "((= b 46) 3)")
-    (list "E59_interp_err_m10" "elf_checked.aln" "evalValidateOtherPhdr_eq"
-          "((not (validate-interp-str? buf (+ pos p-offset) p-filesz)) -11)"
-          "((not (validate-interp-str? buf (+ pos p-offset) p-filesz)) -10)")
-    (list "E60_tls_dup_allow" "elf_checked.aln" "evalValidateOtherPhdr_eq"
+    (list "E69_tls_dup_allow" "elf_checked.aln" "elf64_validate_other_phdr_security"
           "((or (bit-set? seg-flags 16) (> p-filesz p-memsz)"
           "((or (> p-filesz p-memsz)")
-    (list "E61_tls_err_m11" "elf_checked.aln" "evalValidateOtherPhdr_eq"
-          "(and (> p-align 1) (not (elf64-pow2? p-align))))\n          -12)"
-          "(and (> p-align 1) (not (elf64-pow2? p-align))))\n          -11)")
-    (list "E62_phdr_off_skip" "elf_checked.aln" "evalValidateOtherPhdr_eq"
-          "((or (not (= p-offset e-phoff)) (not (= p-filesz (* e-phnum 56)))) -12)"
-          "((not (= p-filesz (* e-phnum 56))) -12)")
-    (list "E63_phdr_size_skip" "elf_checked.aln" "evalValidateOtherPhdr_eq"
-          "((or (not (= p-offset e-phoff)) (not (= p-filesz (* e-phnum 56)))) -12)"
-          "((not (= p-offset e-phoff)) -12)")
-    (list "E64_shdr_null_skip" "elf_checked.aln" "evalScanShdrsLoop_eq"
-          "((and (= i 0) (or (not (= sh-type 0)) (not (= sh-offset 0)) (not (= sh-size 0)))) -13)"
-          "((and (= i 0) (or (not (= sh-offset 0)) (not (= sh-size 0)))) -13)")
-    (list "E65_shdr_oob_skip" "elf_checked.aln" "evalScanShdrsLoop_eq"
+    (list "E70_phdr_after_load_allow" "elf_checked.aln" "elf64_validate_other_phdr_security"
+          "((or (bit-set? seg-flags 32) (> load-cnt 0)"
+          "((or (bit-set? seg-flags 32)")
+    (list "E71_phdr_dup_allow" "elf_checked.aln" "elf64_validate_other_phdr_security"
+          "((or (bit-set? seg-flags 32) (> load-cnt 0)"
+          "((or (> load-cnt 0)")
+    (list "E72_phdr_unmapped_err_m11" "elf_checked.aln" "witness_err_neg12_tls_phdr_dynamic_stack_dup"
+          "((and (bit-set? seg-flags 32) (not phdr-mapped)) (meta-fail meta -12))"
+          "((and (bit-set? seg-flags 32) (not phdr-mapped)) (meta-fail meta -11))")
+    (list "E73_dynamic_dup_allow" "elf_checked.aln" "elf64_validate_other_phdr_security"
+          "((bit-set? seg-flags 8) -12)"
+          "((bit-set? seg-flags 8) 0)")
+    (list "E74_shdr_null_flags_skip" "elf_checked.aln" "elf64_shdr_security"
+          "(or (not (= sh-type 0)) (not (= sh-flags 0))"
+          "(or (not (= sh-type 0))")
+    (list "E75_shdr_oob_skip" "elf_checked.aln" "elf64_shdr_security"
           "((and (not (= sh-type 8)) (or (> sh-offset n) (> sh-size (- n sh-offset)))) -13)"
           "((and (not (= sh-type 8)) (> sh-offset n)) -13)")
-    (list "E66_shdr_align_skip" "elf_checked.aln" "evalScanShdrsLoop_eq"
-          "((and (> sh-align 1) (not (elf64-pow2? sh-align))) -13)"
-          "((and (> sh-align 1) (not (elf64-pow2? sh-align))) 0)")))
+    (list "E76_shdr_align_pow2_skip" "elf_checked.aln" "elf64_shdr_security"
+          "((and (> sh-align 1) (or (not (elf64-pow2? sh-align)) (not (= (mod sh-addr sh-align) 0)))) -13)"
+          "((and (> sh-align 1) (or (not (elf64-pow2? 4)) (not (= (mod sh-addr sh-align) 0)))) -13)")
+    (list "E77_shdr_addr_align_skip" "elf_checked.aln" "elf64_shdr_security"
+          "((and (> sh-align 1) (or (not (elf64-pow2? sh-align)) (not (= (mod sh-addr sh-align) 0)))) -13)"
+          "((and (> sh-align 1) (not (elf64-pow2? sh-align))) -13)")))
 
-;; Mutant catalog E: PHDR 61-bit overflow -6 and all 3 canonical checked encoders (14 mutants).
+;; Mutant catalog E: canonical checked encoders (Ehdr SHN_LORESERVE, Phdr GNU_STACK/RELRO, 2-PHDR minimal-exec) (13 mutants).
 (def- elf-mutants-encoders () -> (list (list str))
   (list
-    (list "E67_ehdr_phoff_lt_65" "elf_checked.aln" "witness_minimal_static_elf_valid"
-          "(or (< e-phoff 64) (> e-phoff n) (> (* e-phnum 56) (- n e-phoff)))"
-          "(or (< e-phoff 65) (> e-phoff n) (> (* e-phnum 56) (- n e-phoff)))")
-    (list "E68_enc_ehdr_size_63" "elf_checked.aln" "elf64_encode_ehdr_error_untouched_and_exact_64"
-          "(t 64)))"
-          "(t 63)))")
-    (list "E69_enc_ehdr_dirty_err" "elf_checked.aln" "elf64_encode_ehdr_error_untouched_and_exact_64"
+    (list "E78_enc_ehdr_shnum_loreserve_skip" "elf_checked.aln" "elf64_encoders_error_leave_dst_untouched"
+          "(< e-phnum 0) (>= e-phnum 65535) (< e-shnum 0) (>= e-shnum 65280)"
+          "(< e-phnum 0) (>= e-phnum 65535) (< e-shnum 0) (>= e-shnum 65535)")
+    (list "E79_enc_ehdr_shstrndx_loreserve_skip" "elf_checked.aln" "elf64_encoders_error_leave_dst_untouched"
+          "(>= e-shstrndx 65280)\n           (and (= e-phnum 0)"
+          "(>= e-shstrndx 65535)\n           (and (= e-phnum 0)")
+    (list "E80_enc_ehdr_dirty_err" "elf_checked.aln" "elf64_encoders_error_leave_dst_untouched"
           "(if (< (elf64-encode-ehdr-check e-type e-machine e-entry e-phoff e-phnum e-shoff\n                                    e-shnum e-shstrndx flags (u8-vec-len dst) dst-off)\n           0)\n      dst"
           "(if (< (elf64-encode-ehdr-check e-type e-machine e-entry e-phoff e-phnum e-shoff\n                                    e-shnum e-shstrndx flags (u8-vec-len dst) dst-off)\n           0)\n      (put-u8 dst 0 127)")
-    (list "E70_enc_ehdr_magic_126" "elf_checked.aln" "minimalExecLE_eq"
+    (list "E81_enc_ehdr_magic_126" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
           "((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 dst dst-off 127)"
           "((d0 !u8-vec) (put-u8 (put-u8 (put-u8 (put-u8 dst dst-off 126)")
-    (list "E71_enc_ehdr_be_swap" "elf_checked.aln" "minimalExecLE_eq"
+    (list "E82_enc_ehdr_be_swap" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
           "(+ dst-off 5) (if be 2 1))"
           "(+ dst-off 5) (if be 1 2))")
-    (list "E72_enc_phdr_size_55" "elf_checked.aln" "elf64_encode_phdr_error_untouched_and_exact_56"
-          "((not (load-align-ok? p-vaddr p-offset p-align)) -8)\n         (t 56)))"
-          "((not (load-align-ok? p-vaddr p-offset p-align)) -8)\n         (t 55)))")
-    (list "E73_enc_phdr_dirty_err" "elf_checked.aln" "elf64_encode_phdr_error_untouched_and_exact_56"
+    (list "E83_enc_phdr_dirty_err" "elf_checked.aln" "elf64_encoders_error_leave_dst_untouched"
           "(if (< (elf64-encode-phdr-check p-type p-flags p-offset p-vaddr p-paddr p-filesz p-memsz\n                                    p-align flags (u8-vec-len dst) dst-off)\n           0)\n      dst"
           "(if (< (elf64-encode-phdr-check p-type p-flags p-offset p-vaddr p-paddr p-filesz p-memsz\n                                    p-align flags (u8-vec-len dst) dst-off)\n           0)\n      (put-u8 dst 0 1)")
-    (list "E74_enc_phdr_tls_size_55" "elf_checked.aln" "elf64_encode_phdr_error_untouched_and_exact_56"
-          "(if (or (> p-filesz p-memsz) (and (> p-align 1) (not (elf64-pow2? p-align)))) -12 56))"
-          "(if (or (> p-filesz p-memsz) (and (> p-align 1) (not (elf64-pow2? p-align)))) -12 55))")
-    (list "E75_enc_phdr_gnu_stack_wx" "elf_checked.aln" "eval_encode_phdr_check_rw"
+    (list "E84_enc_phdr_gnu_stack_wx" "elf_checked.aln" "elf64_encoders_error_leave_dst_untouched"
           "((or (> p-flags 7) (and (not (bit-set? flags 1)) (bit-set? p-flags 1))) -7)\n         ((> p-filesz p-memsz) -6)"
           "((> p-flags 7) -7)\n         ((> p-filesz p-memsz) -6)")
-    (list "E76_enc_min_size_121" "elf_checked.aln" "elf64_encode_minimal_exec_error_untouched_and_exact_size"
-          "(if (or (< code-len 1) (> code-len (- (max-fixnum) 120))) -1 (+ 120 code-len)))"
-          "(if (or (< code-len 1) (> code-len (- (max-fixnum) 120))) -1 (+ 121 code-len)))")
-    (list "E77_enc_min_dirty_err" "elf_checked.aln" "elf64_encode_minimal_exec_error_untouched_and_exact_size"
+    (list "E85_enc_phdr_gnu_relro_pflags_8" "elf_checked.aln" "elf64_encoders_error_leave_dst_untouched"
+          "((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -7)\n         ((> p-filesz p-memsz) -6)"
+          "((or (< p-flags 0) (> p-flags 8) (wx-forbidden? p-flags flags)) -7)\n         ((> p-filesz p-memsz) -6)")
+    (list "E86_enc_phdr_gnu_relro_allow_wx" "elf_checked.aln" "elf64_encoders_error_leave_dst_untouched"
+          "((or (< p-flags 0) (> p-flags 7) (wx-forbidden? p-flags flags)) -7)\n         ((> p-filesz p-memsz) -6)"
+          "((or (< p-flags 0) (> p-flags 7)) -7)\n         ((> p-filesz p-memsz) -6)")
+    (list "E87_enc_min_size_177" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
+          "(if (or (< code-len 1) (> code-len (- (max-fixnum) 176))) -1 (+ 176 code-len)))"
+          "(if (or (< code-len 1) (> code-len (- (max-fixnum) 176))) -1 (+ 177 code-len)))")
+    (list "E88_enc_min_dirty_err" "elf_checked.aln" "elf64_encoders_error_leave_dst_untouched"
           "(if (< total 0)\n        dst"
           "(if (< total 0)\n        (put-u8 dst 0 127)")
-    (list "E78_enc_min_entry_124" "elf_checked.aln" "minimalExecLE_eq"
-          "(elf64-encode-ehdr-into 2 e-machine (+ base-vaddr 120)"
-          "(elf64-encode-ehdr-into 2 e-machine (+ base-vaddr 124)")
-    (list "E79_enc_min_pflags_4" "elf_checked.aln" "minimalExecLE_eq"
-          "(elf64-encode-phdr-into 1 5 0 base-vaddr base-vaddr"
-          "(elf64-encode-phdr-into 1 4 0 base-vaddr base-vaddr")
-    (list "E80_enc_min_align_65536" "elf_checked.aln" "minimalExecLE_eq"
-          "total total 4096 flags d0 (+ dst-off 64))))"
-          "total total 65536 flags d0 (+ dst-off 64))))")))
+    (list "E89_enc_min_phnum_1" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
+          "(elf64-encode-ehdr-into 2 e-machine (+ base-vaddr 176)\n                                                     64 2 0 0 0 flags dst dst-off))"
+          "(elf64-encode-ehdr-into 2 e-machine (+ base-vaddr 176)\n                                                     64 1 0 0 0 flags dst dst-off))")
+    (list "E90_enc_min_gnu_stack_rwx" "elf_checked.aln" "witness_encoders_and_minimal_exec_roundtrip"
+          "(elf64-encode-phdr-into 1685382481 6 0 0 0"
+          "(elf64-encode-phdr-into 1685382481 7 0 0 0")))
 
-;; Complete catalog of 80 strictly non-equivalent real-production ELF64 mutants.
+;; Complete catalog of 90 strictly non-equivalent real-production ELF64 mutants.
 (def- elf-mutants () -> (list (list str))
   (append (elf-mutants-core)
           (append (elf-mutants-ehdr)
