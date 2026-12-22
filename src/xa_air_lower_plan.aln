@@ -979,8 +979,8 @@
 
 ;; Inline an accessor call on an unproven `obj`: the accessor's struct shape test, a constant-offset load and its
 ;; return-guard test; any failing test calls the accessor itself on a cold path, which raises exactly its own error.
-;; Returns `(result . st)`.
-(def- xa-air-l-emit-sacc-checked (fname k nf tag rg0 obj st)
+;; Preserves the proven return-guard fact on the join param under `-O2` (gated off under `-Os` via `sz-p`).
+(def- xa-air-l-emit-sacc-checked (fname k nf tag rg0 obj sz-p st)
   (let* ((bfld (xa-air-l-fresh-blk "sash_" st))
          (bok (xa-air-l-fresh-blk "saok_" (cdr bfld)))
          (bslow (xa-air-l-fresh-blk "sasl_" (cdr bok)))
@@ -996,20 +996,26 @@
          (cr (xa-air-l-emit-call1 fname (list (xa-air-vop obj)) rg0 (xa-air-l-open-blk (car bslow) nil (list "cold") st1)))
          (st2 (xa-air-l-close-blk (xa-air-mkt1 "jump" (list 'blk-ref (car bj) (list (list 'var (car cr)))) nil nil) (cdr cr)))
          (resr (xa-air-l-fresh-val "sav_" st2))
-         (st3 (xa-air-l-open-blk (car bj) (list (list (car resr) "val" nil)) nil (cdr resr))))
+         (rf0 (if sz-p nil (xa-air-l-retguard-fact rg0)))
+         (rf (if (or (equal rf0 "fix")
+                     (and (pairp rf0) (equal (car rf0) "kind")
+                          (xa-set-has (cadr rf0) " string u8-vec i32-vec i64-vec f64-vec f32-vec ")))
+               rf0 nil))
+         (st3 (xa-air-l-open-blk (car bj) (list (list (car resr) "val" (if (null rf) nil (list rf)))) nil (cdr resr))))
     (cons (car resr) (xa-air-l-sacc-note (car resr) rg0 st3))))
 
-;; Inline an -O2 call to the boxed struct field accessor `fname` described by `sacc` `(k nf tag rguards)` on `obj`,
+;; Inline an -O2 call to the boxed struct field accessor `fname` described by `sacc` `(k nf tag rguards sz-p)` on `obj`,
 ;; skipping the struct shape test when `obj` is proven to be that struct. Returns `(result . st)`.
 (def xa-air-l-emit-sacc-inline (fname sacc obj st)
   (let* ((k (nth 0 sacc))
          (nf (nth 1 sacc))
          (tag (nth 2 sacc))
          (rgs (nth 3 sacc))
+         (sz-p (xa-air-l-nth-or-nil sacc 4))
          (rg0 (if (pairp rgs) (car rgs) nil)))
     (if (xa-air-l-sacc-proven-p obj nf tag st)
       (xa-air-l-emit-sacc-proven k rg0 obj st)
-      (xa-air-l-emit-sacc-checked fname k nf tag rg0 obj st))))
+      (xa-air-l-emit-sacc-checked fname k nf tag rg0 obj sz-p st))))
 
 ;; Closure call completion for finished call arguments, choosing tail, multi-value, and plain closure call emission.
 (def- xa-air-l-finish-args-call-clo (data vnames kstk st)

@@ -760,6 +760,135 @@
        (fail (cat "urf_2u lost l.gt on multi-use c2: " (cdr r2))))
       (t 0))))
 
+;; Pass-level AIR-L regression pins for R1 equivalence guards:
+;; (a) `r5` exhausted-budget check `(not (cdr inv0))`: 8 invariant loop-header params (>6 round budget) where
+;;     `f3` stays `eq` to `fn0` MUST still run the second invariant pass and hoist all 8 invariants.
+;; (b) `r3` join-val check `xa-air-opt-sf-has-join-val-p`: multi-latch `i64`-only loop exiting via a two-exit
+;;     `val (fix)` join MUST still run `uiv2` and unbox the join param + eliminate the fixnum tag check.
+(def- check-r3-r5-equiv-guards-airl () -> i64 (!fs !fs-ro !exec !io)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (ir-r5 (cat "(air-module m (func r5_inv8 ((n i64) (a0 val) (a1 val) (a2 val) (a3 val) (a4 val) (a5 val) (a6 val) (a7 val)) -> (i64)"
+                     " (attrs (effects div) loop-opt)"
+                     " (block entry ((n i64) (a0 val) (a1 val) (a2 val) (a3 val) (a4 val) (a5 val) (a6 val) (a7 val))"
+                     "   (jump lh (i 0) (i 0) a0 a1 a2 a3 a4 a5 a6 a7))"
+                     " (block lh ((iv i64) (acc i64) (k0 val) (k1 val) (k2 val) (k3 val) (k4 val) (k5 val) (k6 val) (k7 val))"
+                     "   (attrs loop-header) (= (c b1) (l.lt iv n)) (br c body exit))"
+                     " (block body ()"
+                     "   (= (b0 i64) (l.val.bits k0)) (= (b1 i64) (l.val.bits k1)) (= (b2 i64) (l.val.bits k2)) (= (b3 i64) (l.val.bits k3))"
+                     "   (= (b4 i64) (l.val.bits k4)) (= (b5 i64) (l.val.bits k5)) (= (b6 i64) (l.val.bits k6)) (= (b7 i64) (l.val.bits k7))"
+                     "   (= (s0 i64) (l.add acc b0)) (= (s1 i64) (l.add s0 b1)) (= (s2 i64) (l.add s1 b2)) (= (s3 i64) (l.add s2 b3))"
+                     "   (= (s4 i64) (l.add s3 b4)) (= (s5 i64) (l.add s4 b5)) (= (s6 i64) (l.add s5 b6)) (= (s7 i64) (l.add s6 b7))"
+                     "   (= (iv1 i64) (l.add iv (i 1))) (jump lh iv1 s7 k0 k1 k2 k3 k4 k5 k6 k7))"
+                     " (block exit () (ret acc))))"))
+         (ir-r3 (cat "(air-module m (func r3_join_val ((c b1) (n i64) (a i64) (b i64)) -> (i64)"
+                     " (attrs (effects div) loop-opt)"
+                     " (block entry ((c b1) (n i64) (a i64) (b i64)) (jump lh (i 0)))"
+                     " (block lh ((i i64)) (attrs loop-header) (= (done b1) (l.ge i n)) (br done pick step))"
+                     " (block step () (= (i1 i64) (l.add i (i 1))) (= (ev i64) (l.and i (i 1))) (= (is0 b1) (l.eq ev (i 0))) (br is0 l1 l2))"
+                     " (block l1 () (jump lh i1)) (block l2 () (jump lh i1))"
+                     " (block pick () (br c ex1 ex2))"
+                     " (block ex1 () (= (as i64) (l.shl a (i 3))) (= (av val) (l.fix.word as) (attr tag0 t)) (jump jn av))"
+                     " (block ex2 () (= (bs i64) (l.shl b (i 3))) (= (bv val) (l.fix.word bs) (attr tag0 t)) (jump jn bv))"
+                     " (block jn ((jv val (fix))) (= (jb i64) (l.val.bits jv)) (= (tag i64) (l.and jb (i 7)))"
+                     "   (= (is_fix b1) (l.eq tag (i 0))) (= (res i64) (l.sar jb (i 3))) (= (out i64) (l.select is_fix res (i 0))) (ret out))))"))
+         (o5 (run-out (list st "--call" "xa-air-opt-r5-post-text" "--args" (cat "(\"" ir-r5 "\")")) "r5_inv8 AIR-L"))
+         (o3 (if (car o5) (run-out (list st "--call" "xa-air-opt-r3-ml-loop-text" "--args" (cat "(\"" ir-r3 "\")")) "r3_join_val AIR-L") o5)))
+    (cond
+      ((not (car o3)) (fail (cdr o3)))
+      ((or (fx< (string-find (cdr o5) "(block lh ((iv i64) (acc i64))" 0) 0)
+           (fx>= (string-find (cdr o5) "(k6 val)" 0) 0) (fx>= (string-find (cdr o5) "(k7 val)" 0) 0))
+       (fail (cat "r5_inv8 failed to hoist invariants beyond 6-round budget: " (cdr o5))))
+      ((or (fx< (string-find (cdr o3) "(block jn ((uiv2_jv i64))" 0) 0)
+           (fx>= (string-find (cdr o3) "(l.val.bits " 0) 0) (fx>= (string-find (cdr o3) "(l.fix.word " 0) 0)
+           (fx>= (string-find (cdr o3) "(l.and jb " 0) 0))
+       (fail (cat "r3_join_val failed to unbox val (fix) join param or eliminate fixnum tag check: " (cdr o3))))
+      (t 0))))
+
+;; Extract `(func <name> ...)` slice from emitted AIR-L text `air`, or `""` when absent.
+(def- air-fn-slice ((air str) (name str)) -> str
+  (let ((i (string-find air (cat "(func " name " ") 0)))
+    (if (fx< i 0) ""
+      (let ((j (string-find air "\n  (func " (fx+ i 10))))
+        (sub air i (if (fx< j 0) (len air) j))))))
+
+;; Count non-overlapping occurrences of `needle` inside `haystack` starting at `pos`.
+(def- count-sub ((hay str) (nd str) (pos i64) (acc i64)) -> i64
+  (let ((p (string-find hay nd pos)))
+    (if (fx< p 0) acc (count-sub hay nd (fx+ p (len nd)) (fx+ acc 1)))))
+
+;; Targeted mutation-verified regression pinning: (1) header-prefix immutable pvec-len hoisting + guard peeling across
+;; a non-inlined allocating call (`slow-step`) with `-O1`/`-O2`/`-Os` & OOB trap parity, (2) checked struct-accessor
+;; `saj_` join `(kind string)` preservation + tag-shift elimination (SSA-name-independent), and (3) `-O2` `rt_err_i32_rng`
+;; trap dedup (`4 -> 1` on `r16_slp_op261_wrslow_soundness.aln`).
+(def- check-licm-sacc-trap-dedup ((alien str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((p (cat dir "/licm_sacc_dt.aln"))
+         (b1 (cat dir "/lsd_o1")) (b2 (cat dir "/lsd_o2")) (bs (cat dir "/lsd_os"))
+         (al (cat dir "/lsd_o2.airl")) (al-r16 (cat dir "/r16_o2.airl"))
+         (src (cat
+                "(module lsd\n"
+                "  (export main trap-hdr)\n"
+                "  (struct Box ((nm str) (v i64)))\n"
+                "  (def- mix ((x i64) (k i64)) -> i64 (fxxor (fx* x 31) (fxshr x k)))\n"
+                "  (def- slow-step ((x i64) (s str)) -> i64 (fx+ (mix x 9) (len (cat s \"x\"))))\n"
+                "  (def hdr-guard-call ((lut i32-vec) (s str) (i i64) (n i64) (acc i64)) -> i64\n"
+                "    (let ((_g (i32-vec-ref lut 64)))\n"
+                "      (if (fx>= i n) acc\n"
+                "        (let ((v (i32-vec-ref lut (fxand i 63))))\n"
+                "          (if (fx= (fxand i 7) 0)\n"
+                "            (hdr-guard-call lut s (fx+ i 1) n (fx+ acc (slow-step v s)))\n"
+                "            (hdr-guard-call lut s (fx+ i 1) n (fx+ acc v)))))))\n"
+                "  (def sacc-str-first ((xs list) (acc i64)) -> i64\n"
+                "    (if (null xs) acc\n"
+                "      (let* ((nm (box-nm (car xs))) (k (len nm)))\n"
+                "        (sacc-str-first (cdr xs) (fx+ acc (if (fx= k 0) 0 (byte nm 0)))))))\n"
+                "  (def main () -> i64\n"
+                "    (let* ((lut (i32-vec-make 65 3))\n"
+                "           (r1 (hdr-guard-call lut \"hi\" 0 16 0))\n"
+                "           (r2 (sacc-str-first (list (make-box \"ab\" 1) (make-box \"\" 2) (make-box \"xy\" 3)) 0)))\n"
+                "      (fx+ r1 r2)))\n"
+                "  (def trap-hdr () -> i64 (hdr-guard-call (i32-vec-make 64 1) \"hi\" 0 4 0)))\n"))
+         (_ (write-file p src))
+         (c1 (run-out (list alien "-O1" "--file" p "--bin" b1) "lsd -O1"))
+         (c2 (if (car c1) (run-out (list alien "-O2" "--verify-ir" "--file" p "--bin" b2) "lsd -O2") c1))
+         (cs (if (car c2) (run-out (list alien "-Os" "--verify-ir" "--file" p "--bin" bs) "lsd -Os") c2))
+         (ca (if (car cs) (run-out (list alien "-O2" "--emit-air-l" "--file" p "--out" al) "lsd airl") cs))
+         (cr (if (car ca) (run-out (list alien "-O2" "--emit-air-l" "--file" "tests/regress/r16_slp_op261_wrslow_soundness.aln" "--out" al-r16) "r16 airl") ca))
+         (r1 (if (car cr) (run-out (list b1 "--call" "lsd/main") "lsd run -O1") cr))
+         (r2 (if (car r1) (run-out (list b2 "--call" "lsd/main") "lsd run -O2") r1))
+         (rs (if (car r2) (run-out (list bs "--call" "lsd/main") "lsd run -Os") r2)))
+    (if (not (car rs)) (fail (cdr rs))
+      (let* ((air (read-file al))
+             (f-hdr (air-fn-slice air "lsd/hdr-guard-call"))
+             (f-sac (air-fn-slice air "lsd/sacc-str-first"))
+             (i-saj (string-find f-sac "(block saj_" 0))
+             (j-saj (if (fx< i-saj 0) -1 (string-find f-sac "\n    (block " (fx+ i-saj 10))))
+             (b-saj (if (fx< i-saj 0) "" (sub f-sac i-saj (if (fx< j-saj 0) (len f-sac) j-saj))))
+             (p-call (string-find f-hdr "(call (sym lsd/slow-step)" 0))
+             (p-ld (string-find f-hdr "(l.load (type i64) lut (i 3))" 0))
+             (p-ult (string-find f-hdr "(l.ult (i 64) " 0))
+             (p-lh (string-find f-hdr "(attrs loop-header)" 0))
+             (r16-air (read-file al-r16))
+             (n-r16 (count-sub (air-fn-slice r16-air "test-i32-rw") "rt_err_i32_rng" 0 0))
+             (n-pwf (count-sub (air-fn-slice r16-air "test-i32-rw__pwf") "rt_err_i32_rng" 0 0)))
+        (cond
+          ((or (not (equal (cdr r1) (cdr r2))) (not (equal (cdr r1) (cdr rs))))
+           (fail (cat "lsd O1/O2/Os mismatch: " (cdr r1) " vs " (cdr r2) " vs " (cdr rs))))
+          ((fx< p-call 0) (fail "hdr-guard-call inlined slow-step; allocating call must stay out-of-line"))
+          ((or (fx< p-ld 0) (fx< p-lh 0) (fx>= p-ld p-lh))
+           (fail "hdr-guard-call failed to hoist (l.load (type i64) lut (i 3)) before loop-header"))
+          ((or (fx< p-ult 0) (fx>= p-ult p-lh))
+           (fail "hdr-guard-call failed to hoist+peel header pvec-len guard before loop-header"))
+          ((fx< (string-find b-saj "val ((kind string))))" 0) 0)
+           (fail "sacc-str-first lost (kind string) fact on checked struct accessor saj_ join param"))
+          ((or (fx>= (string-find b-saj "(l.shl " 0) 0) (fx>= (string-find b-saj "(attr k1 \"fix\")" 0) 0)
+               (fx< (string-find b-saj "(l.eq " 0) 0) (fx< (string-find b-saj "(i 0))" 0) 0))
+           (fail (cat "sacc-str-first failed to untag string-length zero check in saj_: " b-saj)))
+          ((or (not (fx= n-r16 1)) (not (fx= n-pwf 1)))
+           (fail (cat "r16_slp rt_err_i32_rng dedup expected 1/1 (down from 4/4), got " (str n-r16) "/" (str n-pwf))))
+          ((not (fx= (expect-trap (list b2 "--call" "lsd/trap-hdr") "lsd trap-hdr -O2" "out of bounds") 0)) 1)
+          ((not (fx= (expect-trap (list bs "--call" "lsd/trap-hdr") "lsd trap-hdr -Os" "out of bounds") 0)) 1)
+          (t 0))))))
+
 ;; Runs all x86-64, AIR-L, trap, AArch64, and Wasm32 checks inside isolated temp directory `dir`.
 (def- run-in-dir ((dir str)) -> i64 (!fs !fs-ro !exec !io)
   (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
@@ -791,6 +920,8 @@
           ((not (fx= (check-airl alien src-path dir) 0)) 1)
           ((not (fx= (check-airl-o2-only alien src-path dir b-os b-o2) 0)) 1)
           ((not (fx= (check-urf-multiuse-airl) 0)) 1)
+          ((not (fx= (check-r3-r5-equiv-guards-airl) 0)) 1)
+          ((not (fx= (check-licm-sacc-trap-dedup alien dir) 0)) 1)
           ((not (fx= (check-traps b-o1 b-o2 b-os) 0)) 1)
           ((not (fx= (check-aarch64 alien src-path dir (cdr r-o1)) 0)) 1)
           ((not (fx= (check-wasm32 alien dir (cdr r-o1)) 0)) 1)
