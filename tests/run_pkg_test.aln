@@ -357,6 +357,12 @@
 ;;;         unpadded Base64URL, RFC 3629 UTF-8, RFC 8259 streaming JSON object + alg:none/algorithm-confusion
 ;;;         rejection, and checked compact encoders (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
+;;;   ssh_checked  ssh_checked RFC 4251/4253/4252/5656/8332/8709 SSHv2 anti-CVE wire/banner/packet/Terrapin
+;;;         strict-KEX/KEXINIT/pubkey/sig/mpint validator and checked encoders (--strict-types --caps none,
+;;;         -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
+;;;   elf_checked  elf_checked System V gABI ELF64 anti-CVE loader validator and checked encoders
+;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
+;;;         and Wasm32 compact).
 ;;;   peg      peg, peg_syntax and peg_vm pure Packrat PEG parser generator and left-recursive bytecode VM:
 ;;;         zero-caps strict compile checks of all 3 modules, pure unit/self-hosting/JSON-oracle/LR/5k-parens suite
 ;;;         (tests/peg_test.aln, deterministic digest parity across -O1/-O2/GC64K/AArch64), and crafted hostile +
@@ -6302,6 +6308,30 @@
     (run-pure-a64 repo-dir alien tmp-dir "jwt_checked" "tests/jwt_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "jwt_checked" "tests/jwt_checked_test.aln")))
 
+;; Section ssh_checked: checked RFC 4251/4253/4252/5656/8332/8709 SSHv2 anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
+(def run-ssh-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "ssh_checked --strict-types --caps none" "tests/ssh_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "SSH_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "ssh_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/ssh_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "ssh_checked" "tests/ssh_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "ssh_checked" "tests/ssh_checked_test.aln")))
+
+;; Section elf_checked: checked System V gABI ELF64 anti-CVE loader codec conformance on x86-64, AArch64, and Wasm32 compact.
+(def run-elf-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "elf_checked --strict-types --caps none" "tests/elf_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "ELF_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "elf_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/elf_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "elf_checked" "tests/elf_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "elf_checked" "tests/elf_checked_test.aln")))
+
 ;; Section peg: zero-caps strict compiles of peg_syntax/peg_vm/peg, deterministic self-hosting/JSON-oracle/LR suite,
 ;; and crafted hostile + 80,000-mutant grammar/input fuzz suite across all modes and AArch64.
 (def run-peg ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -9047,7 +9077,9 @@
          (t73t (if (or all-p (equal section "tls13")) (run-tls13 repo-dir alien tmp-dir t73) t73))
          (t74 (if (or all-p (equal section "http2")) (run-http2 repo-dir alien tmp-dir t73t) t73t))
          (t74j (if (or all-p (equal section "jwt")) (run-jwt repo-dir alien tmp-dir t74) t74))
-         (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74j) t74j))
+         (t74s (if (or all-p (equal section "ssh_checked")) (run-ssh-checked repo-dir alien tmp-dir t74j) t74j))
+         (t74e (if (or all-p (equal section "elf_checked")) (run-elf-checked repo-dir alien tmp-dir t74s) t74s))
+         (t75 (if (or all-p (equal section "peg")) (run-peg repo-dir alien tmp-dir t74e) t74e))
          (t76a (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75))
          (t76 (if (or all-p (equal section "physics3d")) (run-physics3d repo-dir alien tmp-dir t76a) t76a))
          (t76b (if (or all-p (equal section "robo")) (run-robo repo-dir alien tmp-dir t76) t76))
@@ -9450,7 +9482,7 @@
         "png" "jpeg" "image" "gif" "media" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "fmm_levelset" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "ann" "ddg" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "md_thermo" "chem_kinetics" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
-        "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "physics3d" "robo" "mplan" "mvg" "timeseries"
+        "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "peg" "physics2d" "physics3d" "robo" "mplan" "mvg" "timeseries"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "timeseries"
@@ -9492,7 +9524,7 @@
 
 ;; Deduplicated ordered list of every individual library suite section for parallel `all` dispatch.
 (def- all-individual-sections () -> (list str)
-  (list "combust_cea" "semi_tcad" "flight_dyn" "vib_rotor" "turbo_cycle" "cosmo_star" "gnss_nav" "geotech" "ocean_wave" "atmo_met" "gopt" "prox_opt" "nurbs" "control" "gp_bo" "sparse_direct" "multigrid" "stiff_dae" "nlp_opt" "bvp_colloc" "spice" "bio" "cp" "smt" "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "spatial" "orbital" "astro_ephem" "plasma_mhd" "pgm" "pcloud" "mvg" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "proc_eng" "hydro_pipe" "physio_pk" "heat_transfer" "cone" "sdp" "ntheory" "color_cie" "stats" "dist_copula" "econ" "geodesy" "ssm" "sysid" "nfilt" "tsa" "sig_stats" "manifold" "sharm_optics" "optics_ray" "rf_network" "power_grid" "echem_battery" "pelec_motor" "cryst_xrd" "mat_constit" "specfn" "epi_pop" "survival" "interp_rbf" "cheb" "spectral_pde" "fmm_levelset" "combopt" "milp" "netflow" "textidx" "trees" "binfmt" "bpe" "audio" "tsdb" "ot" "search" "geo" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto" "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries" "scicomp" "raytrace" "vision" "pathfind" "cas" "cas_groebner" "dsp" "fem" "fem2d" "seis_ray" "sonar_ray" "struct_frame" "bem_hmatrix" "prob" "bayes_nuts" "quant" "html5" "jsonschema" "datalog" "vector" "cfd" "tomo_radon" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "sph_xpbd" "slam" "wavelet" "stoch" "ecc" "quad_nd" "quantum" "comp_lam" "pv_solar" "queue_rely" "rheo_poly" "audio_rt" "cose_checked" "multipart_checked"))
+  (list "combust_cea" "semi_tcad" "flight_dyn" "vib_rotor" "turbo_cycle" "cosmo_star" "gnss_nav" "geotech" "ocean_wave" "atmo_met" "gopt" "prox_opt" "nurbs" "control" "gp_bo" "sparse_direct" "multigrid" "stiff_dae" "nlp_opt" "bvp_colloc" "spice" "bio" "cp" "smt" "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "crypto" "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime" "zstd" "lz4" "bzip2xz" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "png" "jpeg" "image" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "spatial" "orbital" "astro_ephem" "plasma_mhd" "pgm" "pcloud" "mvg" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "proc_eng" "hydro_pipe" "physio_pk" "heat_transfer" "cone" "sdp" "ntheory" "color_cie" "stats" "dist_copula" "econ" "geodesy" "ssm" "sysid" "nfilt" "tsa" "sig_stats" "manifold" "sharm_optics" "optics_ray" "rf_network" "power_grid" "echem_battery" "pelec_motor" "cryst_xrd" "mat_constit" "specfn" "epi_pop" "survival" "interp_rbf" "cheb" "spectral_pde" "fmm_levelset" "combopt" "milp" "netflow" "textidx" "trees" "binfmt" "bpe" "audio" "tsdb" "ot" "search" "geo" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto" "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries" "scicomp" "raytrace" "vision" "pathfind" "cas" "cas_groebner" "dsp" "fem" "fem2d" "seis_ray" "sonar_ray" "struct_frame" "bem_hmatrix" "prob" "bayes_nuts" "quant" "html5" "jsonschema" "datalog" "vector" "cfd" "tomo_radon" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "sph_xpbd" "slam" "wavelet" "stoch" "ecc" "quad_nd" "quantum" "comp_lam" "pv_solar" "queue_rely" "rheo_poly" "audio_rt" "cose_checked" "multipart_checked"))
 
 ;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)

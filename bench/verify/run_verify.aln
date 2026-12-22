@@ -3687,6 +3687,12 @@
     (vec "MultipartCheckedExtracted" 'extracted "bench/verify/multipart_checked/MultipartCheckedExtracted.lean"
          "lib/multipart_checked.aln"
          "@manifest:bench/verify/multipart_checked/multipart_roots.txt")
+    (vec "SshCheckedExtracted" 'extracted "bench/verify/ssh_checked/SshCheckedExtracted.lean"
+         "lib/ssh_checked.aln"
+         "@manifest:bench/verify/ssh_checked/ssh_roots.txt")
+    (vec "ElfCheckedExtracted" 'extracted "bench/verify/elf_checked/ElfCheckedExtracted.lean"
+         "lib/elf_checked.aln"
+         "@manifest:bench/verify/elf_checked/elf_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -11079,6 +11085,24 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict multipart_checked Init-only allowlist")))
          ((null (member "MultipartCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import MultipartCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "SshCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "SshCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict ssh_checked Init-only allowlist")))
+         ((null (member "SshCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import SshCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "ElfCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "ElfCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict elf_checked Init-only allowlist")))
+         ((null (member "ElfCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import ElfCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "AlienDbSafety.lean")
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
