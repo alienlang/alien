@@ -91,7 +91,7 @@ export function stepOsState(session, state, cmd) {
   return runStep(session, TE.encode(JSON.stringify(req)), state, (e) => e.os_step_json);
 }
 export function serialQueue(onError) { let tail = Promise.resolve(); return (task) => (tail = tail.then(task).catch(onError)); }
-const isObj = (x) => x !== null && typeof x === "object", txt = (v) => (v == null ? "" : String(v)), vals = (o) => (isObj(o) ? Object.values(o) : []);
+const isObj = (x) => x !== null && typeof x === "object", txt = (v) => (v == null ? "" : String(v));
 const unsafeText = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
 export const visibleText = (v) => txt(v).replace(unsafeText, (c) => `[U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}]`);
 export function el(doc, tag, cls, ...kids) {
@@ -102,17 +102,10 @@ export function el(doc, tag, cls, ...kids) {
 const callUi = (fn, payload) => JSON.parse(callWasm(activeExp, activeExp[fn], TE.encode(payload)));
 export const completeCommand = (partial) => (activeExp?.os_complete_json ? callUi("os_complete_json", txt(partial)) : txt(partial));
 export const evaluateAoswAudit = (st) => (activeExp?.os_audit_json && isObj(st) ? callUi("os_audit_json", JSON.stringify(st)) : { status: "NOT_BOOTED", findings: ["Capstone not booted"] });
-export const demoPresets = Object.freeze(Object.fromEntries([
-  ["vtpm-boot", "cap vtpm-boot", "cap ks-mint", "cap ks-seal export.log", "cap ks-commit export.log", "cap status"],
-  ["vtpm-lab", "cap vtpm-boot", "cap ks-mint", "cap ks-commit export.log", "cap vtpm-lab", "cap status"],
-  ["pq-lab", "cap vtpm-boot", "cap pq-lab", "cap pq-status"], ["status", "cap vtpm-boot", "cap status"],
-  ["aosw-audit", "cap vtpm-boot", "cap ks-recover", "cap ks-mint", "cap ks-commit export.log", "cap aosw-audit"],
-  ["aosw-neg", "cap vtpm-boot", "cap aosw-neg", "cap status"], ["consent", "cap boot", "cap consent sunset 450", "cap status"],
-  ["export", "cap boot", "cap consent sunset 450", "cap export h1 10.42.0.1 alien-pic", "cap status"],
-].map(([k, ...c]) => [k, Object.freeze({ tab: "capstone", cmds: Object.freeze(c) })])));
-export const resolveDemoPreset = (s) => { if (typeof s !== "string" || !s) return null; const n = new URLSearchParams(s).get("demo"); return typeof n === "string" && Object.hasOwn(demoPresets, n) ? demoPresets[n] : null; };
-export const statsNodes = (doc, st, ws) => [["tick", st.tick], ["domains", vals(st.domains).length], ["caps", vals(st.caps).length], ["frames", vals(st.frames).length], ["ipc_moves", Array.isArray(st.ipc) ? st.ipc.length : 0], ["wasm",
-  `${Math.round(ws / 1024)} KiB`]].map(([k, v]) => el(doc, "span", "", `${k}=`, el(doc, "strong", "", txt(v))));
+export const resolveDemoPreset = (s) => { if (typeof s !== "string" || !s || !activeExp?.os_inspect_json) return null; const name = new URLSearchParams(s).get("demo");
+  return typeof name === "string" && name ? callUi("os_inspect_json", JSON.stringify({ tab: "preset", name })) : null; };
+export const statsNodes = (doc, st, ws) => (!isObj(st) || !activeExp?.os_inspect_json ? [] : callUi("os_inspect_json", JSON.stringify({ tab: "stats", state: st, wasm_bytes: Math.floor(ws || 0) })).map(([k, v]) => el(doc, "span", "",
+  `${k}=`, el(doc, "strong", "", txt(v)))));
 const mkBtn = (d, onRun, [cls, lbl, cmds]) => { const b = el(d, "button", cls, lbl); b.type = "button"; if (typeof onRun === "function" && typeof b.addEventListener === "function") b.addEventListener("click", () => onRun(cmds));
   return b; };
 const mkCell = (d, c) => (!Array.isArray(c) ? txt(c) : c[0] === "b" ? el(d, "strong", "", c[1]) : c[0] === "p" ? el(d, "span", `pill ${c[1]}`, c[2]) : el(d, "span", "empty-note", c[1]));

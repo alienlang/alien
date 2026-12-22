@@ -58,14 +58,10 @@ export class DesktopV2Shell {
   }
   snapWindow(sid, side = 'left', ev = null) {
     if (this._isFenced()) return null;
-    const m = typeof side === 'number' ? side : ({ right: WM_SNAP_RIGHT, max: WM_SNAP_MAX, maximize: WM_SNAP_MAX, none: WM_SNAP_NONE, restore: WM_SNAP_NONE }[side] ?? WM_SNAP_LEFT), req = (m === WM_SNAP_MAX &&
-      (this.lastSnapModes.get(sid) || WM_SNAP_NONE) === WM_SNAP_MAX) ? WM_SNAP_NONE : m;
-    let hx = null, hy = null, us = null;
-    if (ev && Number.isFinite(ev.x) && Number.isFinite(ev.y) && Number.isFinite(ev.evUs)) { hx = Math.floor(ev.x); hy = Math.floor(ev.y); us = Math.max(1, Math.floor(ev.evUs)); }
-    else if (typeof this.shim.getWindows === 'function') { const w = this.shim.getWindows()?.windows?.find((x) => x.sid === sid && x.kind === 0);
-      if (w) { hx = Math.floor(w.x + 8); hy = Math.floor((w.title_y ?? w.y - 28) + 12); us = Math.floor(Math.max(1, this.shim.kernel?._lastNowMs || this.shim._lastHostNowMs || 1000) * 1000); } }
-    if (hx === null) return { ok: false, code: 'ERR_ARG', detail: 'snap requires presented target hit coordinates' };
-    const r = this._execCtrl('ui_wm_snap', [sid, req, hx, hy, us]); if (r?.ok) { this.lastSnapModes.set(sid, req); this.shim._presentKernelFrame?.(r); } return r;
+    const hasEv = Boolean(ev && Number.isFinite(ev.x) && Number.isFinite(ev.y) && Number.isFinite(ev.evUs));
+    const r = this._execCtrl('host_ui_wm_snap', [], { sid, side, last_mode: this.lastSnapModes.get(sid) || WM_SNAP_NONE, has_ev: hasEv,
+      ...(hasEv ? { x: Math.floor(ev.x), y: Math.floor(ev.y), ev_us: Math.max(1, Math.floor(ev.evUs)) } : {}) });
+    if (r?.ok) { this.lastSnapModes.set(sid, r.snap_mode); this.shim._presentKernelFrame?.(r); } return r;
   }
   onLockFence() {
     for (const w of this.storeWorkers.values()) try { w?.terminate?.(); } catch (_) {} this.storeWorkers.clear();

@@ -9,7 +9,6 @@ const numOr = (v, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : 
 const writable = (s) => !s.halted && !s.framedRo && !s.locked, findWin = (s, sid) => s.getWindows()?.windows?.find((w) => w.sid === sid && w.kind === 0) || null;
 const saveGeom = (s, sid, w) => { if (!s.savedWindowGeoms.has(sid)) s.savedWindowGeoms.set(sid, { x: w.x, y: w.y, w: w.w, h: w.h, mode: 'normal' }); };
 const clampLim = (vw, vh) => [Math.max(MIN_WIN_W, Math.min(MAX_DESKTOP_W, Math.floor(vw || MAX_DESKTOP_W))), Math.max(MIN_WIN_Y + MIN_WIN_H, Math.min(MAX_DESKTOP_H, Math.floor(vh || MAX_DESKTOP_H)))];
-const inRect = (x, y, rx, ry, rw, rh) => x >= rx && x < rx + rw && y >= ry && y < ry + rh;
 
 export const isSafeInt = (v) => typeof v === 'number' && Number.isSafeInteger(v);
 export function detectFramedRo(win) { if (!win) return false; try { return win.self !== win.top || (win.opener !== null && win.opener !== undefined); } catch (_) { return true; } }
@@ -24,18 +23,20 @@ export function validateBrowserUrl(rawUrl) {
 
 export function navigateBrowserForShim(shim, rawUrl) {
   if (!writable(shim)) return { ok: false, code: 'ERR_STATE' };
-  shim.tickHost(); const c = shim.kernel ? shim.kernel.execHostCtrl({ op: 'host_ui_validate_url', url: String(rawUrl || '') }) : validateBrowserUrl(rawUrl); shim.browserUrlEditing = shim.browserUrlSelectAll = false;
-  if (!c.ok) { shim.browserError = c.reason; shim._commitBrowserFrames(); shim._notifyStatus(c.reason); return { ok: false, code: c.code, error: c.reason, url: shim.browserUrl }; }
-  shim.browserUrl = shim.browserUrlDraft = c.url; shim.browserError = ''; shim.browserNavCount++;
-  if (shim.browserHistory[shim.browserHistIdx] !== c.url) { shim.browserHistory = shim.browserHistory.slice(0, shim.browserHistIdx + 1); shim.browserHistory.push(c.url); if (shim.browserHistory.length > 64) shim.browserHistory.shift();
-    shim.browserHistIdx = shim.browserHistory.length - 1; }
-  shim._commitBrowserFrames(); shim._notifyStatus(`Browser -> ${c.url}`); return { ok: true, url: c.url, navCount: shim.browserNavCount };
+  shim.tickHost(); shim.browserUrlEditing = shim.browserUrlSelectAll = false;
+  const r = shim.kernel.execHostCtrl({ op: 'host_ui_browser_nav', mode: 'nav', url: String(rawUrl || ''), history: shim.browserHistory, hist_idx: shim.browserHistIdx, nav_count: shim.browserNavCount });
+  if (!r?.ok) { shim.browserError = r?.reason || 'ERR_POLICY'; shim._commitBrowserFrames(); shim._notifyStatus(shim.browserError);
+    return { ok: false, code: r?.code || 'ERR_POLICY', error: shim.browserError, url: shim.browserUrl }; }
+  Object.assign(shim, { browserUrl: r.url, browserUrlDraft: r.url, browserError: '', browserHistory: r.history, browserHistIdx: r.hist_idx, browserNavCount: r.nav_count });
+  shim._commitBrowserFrames(); shim._notifyStatus(`Browser -> ${r.url}`); return { ok: true, url: r.url, navCount: r.nav_count };
 }
 
 export function stepBrowserHistoryForShim(shim, delta) {
-  const n = shim.browserHistIdx + delta; if (!writable(shim) || n < 0 || n >= shim.browserHistory.length) return { ok: false, code: 'ERR_STATE' };
-  shim.tickHost(); shim.browserHistIdx = n; shim.browserUrl = shim.browserUrlDraft = shim.browserHistory[n]; shim.browserError = ''; shim.browserUrlEditing = false; shim.browserNavCount++; shim._commitBrowserFrames();
-  return { ok: true, ...shim.getBrowserState() };
+  if (!writable(shim)) return { ok: false, code: 'ERR_STATE' };
+  const r = shim.kernel.execHostCtrl({ op: 'host_ui_browser_nav', mode: 'step', delta, history: shim.browserHistory, hist_idx: shim.browserHistIdx, nav_count: shim.browserNavCount });
+  if (!r?.ok) return { ok: false, code: 'ERR_STATE' };
+  shim.tickHost(); Object.assign(shim, { browserHistIdx: r.hist_idx, browserUrl: r.url, browserUrlDraft: r.url, browserError: '', browserUrlEditing: false, browserNavCount: r.nav_count });
+  shim._commitBrowserFrames(); return { ok: true, ...shim.getBrowserState() };
 }
 
 export function qualifyView(v) {
@@ -50,14 +51,7 @@ export function clampWindowBounds(x, y, w, h, vw = MAX_DESKTOP_W, vh = MAX_DESKT
   return { x: Math.max(0, Math.min(Math.max(0, lw - cw), Math.round(x))), y: cy, w: cw, h: ch, title_y: cy - TITLE_BAR_H };
 }
 export function computeMaximizeGeom(vw, vh) { const [lw, lh] = clampLim(vw, vh); return clampWindowBounds(0, MIN_WIN_Y, lw, lh - MIN_WIN_Y, lw, lh); }
-export function defaultWinGeom(ep, curW, curH, kernel = null) {
-  if (kernel) { const g = kernel.execHostCtrl({ op: 'host_ui_wm_geom', kind: 'default', ep, w: Math.round(curW), h: Math.round(curH) }); if (g?.ok) return g; }
-  const wide = curW >= 960, w = wide ? 400 : Math.min(356, Math.max(MIN_WIN_W, curW - 32)), h = wide ? 256 : Math.min(240, Math.max(MIN_WIN_H, Math.floor((curH - 96) / 2))), rx = Math.max(20, curW - w - 20),
-    y2 = Math.min(Math.max(84, curH - h - 12), 84 + h + 44);
-  const [x, y, ww] = wide ? ({ 'alien-files': [24, 84, w], 'alien-pic': [448, 84, w], 'alien-browser': [64, 380, 420] }[ep] || [516, 380, 420]) : ({ 'alien-files': [20, 84, w], 'alien-pic': [rx, 84, w],
-    'alien-browser': [20, y2, w] }[ep] || [rx, y2, w]);
-  return { x, y, w: ww, h };
-}
+export function defaultWinGeom(ep, curW, curH, kernel) { return kernel.execHostCtrl({ op: 'host_ui_wm_geom', kind: 'default', ep, w: Math.round(curW), h: Math.round(curH) }); }
 
 export function applyWindowGeometryForShim(shim, sid, tx, ty, tw, th, maximize = false) {
   if (!writable(shim)) return { ok: false, code: 'ERR_STATE' };
@@ -82,7 +76,8 @@ export class InputNormalizer {
   constructor() { Object.assign(this, { viewEpoch: 1, lastViewSig: '', lastButtons: 0, heldKeys: new Set(), activeContacts: new Set(), composing: false, droppedUntrusted: 0, events: [] }); }
   _push(rec) { this.events.push(rec); if (this.events.length > MAX_EVENT_RING) this.events.splice(0, this.events.length - MAX_EVENT_RING); return rec; }
   measureView(v) { const bw = v.backingW ?? v.w, bh = v.backingH ?? v.h,
-    sig = `${+Boolean(v.visible)}|${v.w}x${v.h}|${bw}x${bh}|${v.cssW ?? bw}x${v.cssH ?? bh}|${v.dpr}|${v.ox},${v.oy}|${+Boolean(v.top)}|${+Boolean(v.opener)}|${+Boolean(v.inViewport)}|${+(v.inStage !== false)}|${+Boolean(v.identityTransform)}|${+Boolean(v.panelOccluded)}`;
+    sig = `${+Boolean(v.visible)}|${v.w}x${v.h}|${bw}x${bh}|${v.cssW ?? bw}x${v.cssH ?? bh}|${v.dpr}|${v.ox},${v.oy}|` +
+      `${+Boolean(v.top)}|${+Boolean(v.opener)}|${+Boolean(v.inViewport)}|${+(v.inStage !== false)}|${+Boolean(v.identityTransform)}|${+Boolean(v.panelOccluded)}`;
     if (this.lastViewSig && sig !== this.lastViewSig) this.viewEpoch++; this.lastViewSig = sig; return { viewEpoch: this.viewEpoch, sig, qualified: qualifyView(v) }; }
   onPointerEvent(ev, view, allow = false) {
     if (!allow && ev.isTrusted !== true) { this.droppedUntrusted++; return []; }
@@ -109,13 +104,6 @@ export class InputNormalizer {
   }
   onBlur(v) { const vm = this.measureView(v); this.heldKeys.clear(); this.activeContacts.clear(); this.lastButtons = 0; this.composing = false; return this._push({ kind: 'PTR-RETIRE', reason: 'blur', viewEpoch: vm.viewEpoch }); }
   onFocusRegain(v, buttons = 0) { const vm = this.measureView(v); this.lastButtons = buttons & 0x1f; return this._push({ kind: 'REGAIN', heldButtons: this.lastButtons, viewEpoch: vm.viewEpoch }); }
-}
-
-export function hitTestOverlay(ws, x, y) {
-  if (ws.overlay_mode === 'launcher' && Array.isArray(ws.launcher_tiles)) { for (const t of ws.launcher_tiles) if (inRect(x, y, t.x, t.y, t.w, t.h)) return { kind: 'launcher_tile', id: t.id, positive: true };
-    return { kind: 'cancel', id: 'backdrop', positive: false }; }
-  const r = ws.overlay_rect;
-  return r && inRect(x, y, r.ok_x, r.ok_y, r.ok_w, r.ok_h) ? { kind: 'allow', id: 'ok', positive: true } : r && inRect(x, y, r.cancel_x, r.cancel_y, r.cancel_w, r.cancel_h) ? { kind: 'cancel', id: 'cancel', positive: false } : null;
 }
 
 export function handleCanvasPointerForShim(shim, rec) {
@@ -165,20 +153,21 @@ export function handleCanvasPointerForShim(shim, rec) {
   })[h.act]?.();
 }
 
-const lineKey = (k, cur, max, sel, onEn, onEsc, onUp) => k === 'Enter' ? (onEn(), true) : k === 'Escape' ? (onEsc(), true) : k === 'Backspace' ? (onUp(sel ? '' : cur.slice(0, -1)), true) : (k.length === 1 && k.charCodeAt(0) >= 32 &&
-  k.charCodeAt(0) <= 126 && (sel || cur.length < max)) ? (onUp(sel ? k : cur + k), true) : false;
-
 export function handleRoutedKeyForShim(shim, rec, fwdRes) {
   if (!rec || rec.kind !== 'KEY-DOWN' || rec.ime === 'ime_owned' || shim.destroyed || !writable(shim)) return false;
-  const key = String(rec.key || ''), code = String(rec.code || '');
-  if (rec.altKey && !rec.ctrlKey && !rec.repeat) { const ws = shim.getWindows(), sid = ws?.ok && ws.overlay_mode === 'none' ? ws.focused_sid : 0;
-    if (sid > 0 && { ArrowUp: () => shim.toggleMaximizeWindow(sid), ArrowLeft: () => shim.snapWindow(sid, 'left'), ArrowRight: () => shim.snapWindow(sid, 'right') }[code || key]?.()) return true; }
-  const res = fwdRes?.status === 'OK' ? fwdRes.result : null; if (!res?.routed) return false;
-  if (res.focused_dom === 5) return lineKey(key, shim.browserUrlDraft, 44, shim.browserUrlSelectAll, () => shim.navigateBrowser(shim.browserUrlDraft), () => { shim.browserUrlEditing = shim.browserUrlSelectAll = false;
-    shim.browserUrlDraft = shim.browserUrl; shim._refreshAppFrame('alien-browser'); }, (v) => { shim.browserUrlEditing = true; shim.browserUrlSelectAll = false; shim.browserUrlDraft = v; shim._refreshAppFrame('alien-browser'); });
-  if (res.focused_dom === 3 && shim.filesInputActive) return lineKey(key, shim.filesNewName, 20, false, () => shim.createFilesEntry(shim.filesNewName), () => { shim.filesInputActive = false; shim.filesNewName = '';
-    shim._refreshAppFrame('alien-files'); }, (v) => { shim.filesNewName = v; shim._refreshAppFrame('alien-files'); });
-  if (res.focused_dom === 3 && shim.filesEditActive) return lineKey(key, shim.filesEditDraft, 40, false, () => shim.saveSelectedFileEdit(shim.filesEditDraft), () => { shim.filesEditActive = false; shim.filesEditDraft = '';
-    shim._refreshAppFrame('alien-files'); }, (v) => { shim.filesEditDraft = v; shim._refreshAppFrame('alien-files'); });
-  return false;
+  const res = fwdRes?.status === 'OK' ? fwdRes.result : null;
+  const r = shim.kernel.execHostCtrl({ op: 'host_ui_route_key', key: String(rec.key || ''), code: String(rec.code || ''), alt: Boolean(rec.altKey), ctrl: Boolean(rec.ctrlKey), repeat: Boolean(rec.repeat),
+    routed: Boolean(res?.routed), focused_dom: Number(res?.focused_dom || 0), browser_draft: shim.browserUrlDraft, browser_sel: shim.browserUrlSelectAll, files_in_act: shim.filesInputActive,
+    files_new: shim.filesNewName, files_ed_act: shim.filesEditActive, files_ed_draft: shim.filesEditDraft });
+  if (!r?.handled) return false;
+  ({
+    wm_max: () => shim.toggleMaximizeWindow(r.sid), wm_snap_left: () => shim.snapWindow(r.sid, 'left'), wm_snap_right: () => shim.snapWindow(r.sid, 'right'),
+    nav: () => shim.navigateBrowser(r.val), cancel_browser: () => { shim.browserUrlEditing = shim.browserUrlSelectAll = false; shim.browserUrlDraft = shim.browserUrl; shim._refreshAppFrame('alien-browser'); },
+    edit_browser: () => { shim.browserUrlEditing = true; shim.browserUrlSelectAll = false; shim.browserUrlDraft = r.val; shim._refreshAppFrame('alien-browser'); },
+    create_file: () => shim.createFilesEntry(r.val), cancel_files_in: () => { shim.filesInputActive = false; shim.filesNewName = ''; shim._refreshAppFrame('alien-files'); },
+    edit_files_in: () => { shim.filesNewName = r.val; shim._refreshAppFrame('alien-files'); }, save_edit: () => shim.saveSelectedFileEdit(r.val),
+    cancel_files_ed: () => { shim.filesEditActive = false; shim.filesEditDraft = ''; shim._refreshAppFrame('alien-files'); },
+    edit_files_ed: () => { shim.filesEditDraft = r.val; shim._refreshAppFrame('alien-files'); },
+  })[r.act]?.();
+  return true;
 }

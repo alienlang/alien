@@ -1,11 +1,12 @@
 // examples/alien_os/desktop/web/desktop_vault_bridge.mjs -- Lazy-loaded Stateful AlienKey Vault Bridge.
 import { fetchVerifiedWasm, HEX64_RE, sha256HexBrowser } from './desktop_core.mjs';
-import { ARM_DELAY_MS, STORAGE_KEY_ANCHOR, STORAGE_KEY_SLOT0, STORAGE_KEY_SLOT1, createInProcVaultExec, hexToBytes, monoNowMs, randomHex, runInProcLiveExport, runInProcLiveImport, runInProcV2Lab } from './desktop_vault_runtime.mjs';
+import { ARM_DELAY_MS, STORAGE_KEY_ANCHOR, STORAGE_KEY_SLOT0, STORAGE_KEY_SLOT1, createInProcVaultExec, hexToBytes, isValidLabKind, monoNowMs, randomHex,
+  runInProcLiveExport, runInProcLiveImport, runInProcV2Lab } from './desktop_vault_runtime.mjs';
 export { mountAlienKeyPanel } from './desktop_vault_ui.mjs';
 
 const EMPTY_V2 = () => ({ rk1: null, hw_uv1: null, sync_relay: null, webauthn_ssh: null, pq_hybrid: null, import_user: null, backup_export: null });
 const SEED_OPS = new Set('INIT_DEMO,UNLOCK_LIST,BLIND_EXEC,ADD_ENTRY,EDIT_ENTRY,IMPORT_ENTRY,DELETE_ENTRY,GEN_PASSWORD,ROTATE_PASS'.split(',')),
-  V2_KINDS = new Set('rk1,hw_uv1,sync_relay,webauthn_ssh,pq_hybrid,import_user,backup_export'.split(',')), IMP_FMTS = new Set('csv,bitwarden,1pux,keepass,otpauth,aosvltbk1'.split(','));
+  IMP_FMTS = new Set('csv,bitwarden,1pux,keepass,otpauth,aosvltbk1'.split(','));
 const OPFS_SLOTS = ['alienkey_slot0_v2.hex', 'alienkey_slot1_v2.hex'], LS_SLOTS = [STORAGE_KEY_SLOT0, STORAGE_KEY_SLOT1], wOpfs = async (opfs, f, t) => { const w = await (await opfs.getFileHandle(f, { create: true })).createWritable();
   try { await w.write(t); await w.close(); } catch (e) { try { await w.abort(); } catch (_) {} throw e; } };
 
@@ -49,7 +50,10 @@ export class AlienVaultBridge {
       const st = await this._store(); if (st.mode === 'PIN_ERR') return { ok: false, error: 'ERR_STATE: STORE-UNCERTAIN (OPFS unavailable after pin; refusing localStorage split-brain)' };
       if (st.mode === 'MEM') return { ok: true, empty: true };
       let rawAnc = '';
-      if (st.mode === 'OPFS') { try { rawAnc = await (await (await st.opfs.getFileHandle('alienkey_anchor_v2.json')).getFile()).text(); } catch (e) { if (e?.name !== 'NotFoundError') return { ok: false, error: `ERR_IO: OPFS anchor read failed (${String(e?.message || e)})` }; } } else rawAnc = globalThis.localStorage.getItem(STORAGE_KEY_ANCHOR) || '';
+      if (st.mode === 'OPFS') {
+        try { rawAnc = await (await (await st.opfs.getFileHandle('alienkey_anchor_v2.json')).getFile()).text(); }
+        catch (e) { if (e?.name !== 'NotFoundError') return { ok: false, error: `ERR_IO: OPFS anchor read failed (${String(e?.message || e)})` }; }
+      } else rawAnc = globalThis.localStorage.getItem(STORAGE_KEY_ANCHOR) || '';
       if (!rawAnc) return this.vaultGen > 0 ? { ok: false, error: 'ERR_ROLLBACK: persisted A/B anchor missing after prior unlock' } : { ok: true, empty: true };
       if (rawAnc.length > 4096) return { ok: false, error: 'ERR_CORRUPT: persisted A/B anchor exceeds 4 KiB cap' };
       const anc = JSON.parse(rawAnc);
@@ -171,8 +175,7 @@ export class AlienVaultBridge {
     return { ok: true, deletedId: entryId, vaultGen: this.vaultGen, auditHead: this.auditHead, entries: this.entries }; }); }
   generatePassword(length = 24) { return this._unlockedOp((ep, aep) => this._callWorker('GEN_PASSWORD', { length }, ep, aep, false)); }
   runHealthAudit() { return this._unlockedOp(async (ep, aep) => { const r = await this._callWorker('HEALTH_AUDIT', {}, ep, aep, false); if (this._epochBad(ep, aep)) return { ok: false, error: 'ERR_REVOKED: health audit cancelled' };
-    if (r.ok) { this.healthReport = { total: r.total, weak: r.weak, reused: r.reused, legacyTotp: r.legacy_totp, summary: r.summary ||
-      `RAM-only Health: total=${r.total} | weak=${r.weak} | reused=${r.reused} | legacy_totp=${r.legacy_totp}` };
+    if (r.ok) { this.healthReport = { total: r.total, weak: r.weak, reused: r.reused, legacyTotp: r.legacy_totp, summary: r.summary };
       this._log('HEALTH', `Health audit: ${r.total} entries, ${r.weak} weak, ${r.reused} reused`); } return r; }); }
   rotatePassphrase(oldPass, newPass, opts = {}) {
     return this._unlockedOp(async (ep, aep) => {
@@ -284,7 +287,7 @@ export class AlienVaultBridge {
   }
   runV2Lab(demoKind, extra = {}) {
     return this._unlockedOp(async (ep, aep) => {
-      if (!V2_KINDS.has(demoKind)) { this.lastStatus = `ERR_NOSYS: unknown v2 demo ${String(demoKind)}`; this._emitChange(); return { ok: false, error: this.lastStatus }; }
+      if (!isValidLabKind(demoKind, false)) { this.lastStatus = `ERR_NOSYS: unknown v2 demo ${String(demoKind)}`; this._emitChange(); return { ok: false, error: this.lastStatus }; }
       const isPq = demoKind === 'pq_hybrid', r = await this._dispatchLab(isPq, isPq ? 'RUN_PQ_LAB' : 'RUN_V2_LAB',
         { demoKind, importFormat: extra.importFormat || '', importText: extra.importText || '', backupPass: extra.backupPass || '', sealMode: extra.sealMode || 'passphrase' },
         (m) => { try { return runInProcV2Lab(m.wasmModule, demoKind, randomHex(32), extra, false); } catch (e) { return { ok: false, error: String(e?.message || e) }; } }, ep, aep, 'lab cancelled by lock fence');
@@ -312,8 +315,9 @@ export class AlienVaultBridge {
         `Exported ${r.exported_count} live entries (${r.kdf}, ${r.backup_bytes} B)`); } else { this.lastStatus = String(r?.error || 'ERR_STATE: live backup export failed');
       this._emitChange(); } return r; }, 'ERR_STATE: unlock AlienKey first'); }
   async probeBrowserWebAuthn() { try { const p = globalThis.PublicKeyCredential;
-    this.webAuthnStatus = !p ? 'PublicKeyCredential unavailable' : (typeof p.isUserVerifyingPlatformAuthenticatorAvailable === 'function' ? ((await p.isUserVerifyingPlatformAuthenticatorAvailable()) ? 'Platform Authenticator READY (Touch ID / Face ID)' : 'WebAuthn API available (no platform UV)') : 'WebAuthn API present'); } catch (_) { this.webAuthnStatus = 'WebAuthn API restricted'; } this._emitChange();
-    return this.webAuthnStatus; }
+    const uv = p && typeof p.isUserVerifyingPlatformAuthenticatorAvailable === 'function' ? await p.isUserVerifyingPlatformAuthenticatorAvailable() : null;
+    this.webAuthnStatus = !p ? 'PublicKeyCredential unavailable' : (uv === null ? 'WebAuthn API present' : uv ? 'Platform Authenticator READY (Touch ID / Face ID)' : 'WebAuthn API available (no platform UV)');
+  } catch (_) { this.webAuthnStatus = 'WebAuthn API restricted'; } this._emitChange(); return this.webAuthnStatus; }
   async runVaultProbe(probeId) {
     if (this.locked) return { ok: false, blocked: false, error: 'Unlock AlienKey first' };
     const ep = this.lockEpoch, aep = this.authEpoch, call = (op, f) => this._enqueue(() => this._callWorker(op, f, ep, aep, false)), probes = { 'agent-reveal': () => this.revealOrTotp(3, 13),
