@@ -19,6 +19,9 @@
   ;; Bundles k-means++ seed centers with the nearest seed index recorded during seeding.
   (struct Seeded (centers f64-vec) (ids i32-vec))
 
+  ;; Carries loop-invariant post-init continuation arguments for hamerly-init-loop.
+  (struct InitTail (xt f64-vec) (left i64) (early bool))
+
   (type Assignment (pair i32-vec f64))
 
   ;; Park-Miller step using exact fixnum multiplication before reduction.
@@ -223,21 +226,30 @@
              (closest x xo cs sep dim (fx+ j 1) k j (fx* j (fx+ k 1)) ds (f64* ds 4.001))
              (closest x xo cs sep dim (fx+ j 1) k id row-off best lim))))))
 
-  ;; Finds exact closest center and second-closest squared lower bound using exact Euclidean distances.
-  (def- closest-two ((x f64-vec) (xo i64) (cs f64-vec) (sep f64-vec) (dim i64)
-                     (j i64) (k i64) (id i64) (row-off i64) (best f64) (lim f64)
-                     (sec f64) (smin f64)) -> (values i64 f64 f64)
-    (cond ((fx= j k) (let ((lb (f64* 0.2499 smin))) (values id best (if (f64< lb sec) lb sec))))
-      ((fx= j id) (closest-two x xo cs sep dim (fx+ j 1) k id row-off best lim sec smin))
-      (t (let ((s (f64-vec-ref sep (fx+ row-off j))))
-           (if (f64< lim s)
-             (closest-two x xo cs sep dim (fx+ j 1) k id row-off best lim sec (if (f64< s smin) s smin))
-             (let ((ds (dist2-flat x xo cs (fx* j dim) 0 dim 0.0)))
-               (if (or (f64< ds best) (and (f64= ds best) (fx< j id)))
-                 (closest-two x xo cs sep dim (fx+ j 1) k j (fx* j (fx+ k 1)) ds (f64* ds 4.001)
-                   (if (f64< best sec) best sec) smin)
-                 (closest-two x xo cs sep dim (fx+ j 1) k id row-off best lim
-                   (if (f64< ds sec) ds sec) smin))))))))
+  ;; Zero-alloc exact closest + second-closest search writing (u, l) into bl[off..off+1] and (f64 nid) into bl[id-slot].
+  (def- closest-two-into! ((bl !f64-vec) (x f64-vec) (xo i64) (cs f64-vec) (sep f64-vec) (dim i64)
+                           (j i64) (k i64) (id i64) (row-off i64) (off i64) (id-slot i64)
+                           (best f64) (lim f64) (sec f64) (smin f64)) -> !f64-vec
+    (cond
+      ((fx= j k)
+       (let* ((lb (f64* 0.2499 smin))
+              (b2 (if (f64< lb sec) lb sec))
+              (u (f64sqrt best))
+              (l (f64* 0.9999 (f64sqrt b2))))
+         (f64-vec-set (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l) id-slot (f64 id))))
+      ((fx= j id)
+       (closest-two-into! bl x xo cs sep dim (fx+ j 1) k id row-off off id-slot best lim sec smin))
+      (t
+       (let ((s (f64-vec-ref sep (fx+ row-off j))))
+         (if (f64< lim s)
+           (closest-two-into! bl x xo cs sep dim (fx+ j 1) k id row-off off id-slot best lim sec
+             (if (f64< s smin) s smin))
+           (let ((ds (dist2-flat x xo cs (fx* j dim) 0 dim 0.0)))
+             (if (or (f64< ds best) (and (f64= ds best) (fx< j id)))
+               (closest-two-into! bl x xo cs sep dim (fx+ j 1) k j (fx* j (fx+ k 1)) off id-slot ds (f64* ds 4.001)
+                 (if (f64< best sec) best sec) smin)
+               (closest-two-into! bl x xo cs sep dim (fx+ j 1) k id row-off off id-slot best lim
+                 (if (f64< ds sec) ds sec) smin))))))))
 
   ;; Assigns a contiguous tile with Elkan pruning over flat x and cs (param 0 ids enables __pwf).
   (def- assign-tile ((ids !i32-vec) (x f64-vec) (cs f64-vec) (sep f64-vec) (dim i64) (k i64) (prev i32-vec)
@@ -251,25 +263,54 @@
           (bind ((bid i64) (bd f64)) (closest x xo cs sep dim 0 k id ro d lim)
             (assign-tile (i32-vec-set ids (fx- i lo) bid) x cs sep dim k prev (fx+ i 1) lo hi (f64+ loss bd)))))))
 
-  ;; Initializes exact labels and interleaved [u, l] Hamerly bounds (param 0 bl enables __pwf).
+  ;; @opt-hot Zero-alloc fused Hamerly initializer filling exact labels ids[0..size) and interleaved [u, l] bounds bl[0..2*size).
+  ;; State j < 0 starts row i; j >= 0 scans centers j..k-1 inline without boxing floats or killing bl/ids PWF proofs.
+  (def- hamerly-init-loop ((bl !f64-vec) (ids !i32-vec) (x f64-vec) (cs f64-vec) (sep f64-vec)
+                           (shalf f64-vec) (hint i32-vec) (dim i64) (k i64) (i i64) (size i64) (tail InitTail)
+                           (j i64) (id i64) (ro i64) (best f64) (lim f64) (sec f64) (smin f64)) -> KMeans
+    (cond
+      ((fx< j 0)
+       (if (fx= i size)
+         (lloyd-post x (inittail-xt tail) cs ids bl (f64-vec-make 0 0.0) (i32-vec-make 0 0)
+           dim k size (inittail-left tail) 0 (inittail-early tail) t)
+         (let* ((xo (fx* i dim)) (a (i32-vec-ref hint i))
+                (d0 (dist2-flat x xo cs (fx* a dim) 0 dim 0.0)) (u0 (f64sqrt d0))
+                (sh (f64-vec-ref shalf a)))
+           (if (f64< (f64+ (f64* u0 1.0001) 1e-12) sh)
+             (let* ((off (fxshl i 1))
+                    (l0 (f64- (f64* 2.0 sh) (f64* u0 1.0001)))
+                    ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off u0) (fx+ off 1) l0)))
+               (hamerly-init-loop bl1 (i32-vec-set ids i a) x cs sep shalf hint dim k (fx+ i 1) size tail
+                 -1 0 0 0.0 0.0 0.0 0.0))
+             (let ((inf (f64/ 1.0 0.0)))
+               (hamerly-init-loop bl ids x cs sep shalf hint dim k i size tail
+                 0 a (fx* a (fx+ k 1)) d0 (f64* d0 4.001) inf inf))))))
+      ((fx= j k)
+       (let* ((lb (f64* 0.2499 smin)) (b2 (if (f64< lb sec) lb sec))
+              (u (f64sqrt best)) (l (f64* 0.9999 (f64sqrt b2))) (off (fxshl i 1))
+              ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l)))
+         (hamerly-init-loop bl1 (i32-vec-set ids i id) x cs sep shalf hint dim k (fx+ i 1) size tail
+           -1 0 0 0.0 0.0 0.0 0.0)))
+      ((fx= j id)
+       (hamerly-init-loop bl ids x cs sep shalf hint dim k i size tail (fx+ j 1) id ro best lim sec smin))
+      (t
+       (let ((s (f64-vec-ref sep (fx+ ro j))))
+         (if (f64< lim s)
+           (hamerly-init-loop bl ids x cs sep shalf hint dim k i size tail (fx+ j 1) id ro best lim sec
+             (if (f64< s smin) s smin))
+           (let ((ds (dist2-flat x (fx* i dim) cs (fx* j dim) 0 dim 0.0)))
+             (if (or (f64< ds best) (and (f64= ds best) (fx< j id)))
+               (hamerly-init-loop bl ids x cs sep shalf hint dim k i size tail (fx+ j 1) j (fx* j (fx+ k 1))
+                 ds (f64* ds 4.001) (if (f64< best sec) best sec) smin)
+               (hamerly-init-loop bl ids x cs sep shalf hint dim k i size tail (fx+ j 1) id ro best lim
+                 (if (f64< ds sec) ds sec) smin))))))))
+
+  ;; Initializes exact labels and interleaved [u, l] Hamerly bounds, then enters serial Lloyd.
   (def- hamerly-init ((bl !f64-vec) (ids !i32-vec) (x f64-vec) (xt f64-vec) (cs f64-vec)
                       (sep f64-vec) (shalf f64-vec) (hint i32-vec) (dim i64) (k i64)
-                      (i i64) (size i64) (left i64) (early bool)) -> KMeans
-    (if (fx= i size)
-      (lloyd-post x xt cs ids bl (f64-vec-make 0 0.0) (i32-vec-make 0 0) dim k size left 0 early t)
-      (let* ((xo (fx* i dim)) (a (i32-vec-ref hint i))
-             (d0 (dist2-flat x xo cs (fx* a dim) 0 dim 0.0)) (u0 (f64sqrt d0))
-             (sh (f64-vec-ref shalf a)) (off (fxshl i 1)))
-        (if (f64< (f64+ (f64* u0 1.0001) 1e-12) sh)
-          (let* ((l0 (f64- (f64* 2.0 sh) (f64* u0 1.0001)))
-                 ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off u0) (fx+ off 1) l0)))
-            (hamerly-init bl1 (i32-vec-set ids i a) x xt cs sep shalf hint dim k (fx+ i 1) size left early))
-          (let ((inf (f64/ 1.0 0.0)))
-            (bind ((nid i64) (b1 f64) (b2 f64))
-              (closest-two x xo cs sep dim 0 k a (fx* a (fx+ k 1)) d0 (f64* d0 4.001) inf inf)
-              (let* ((u (f64sqrt b1)) (l (f64* 0.9999 (f64sqrt b2)))
-                     ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l)))
-                (hamerly-init bl1 (i32-vec-set ids i nid) x xt cs sep shalf hint dim k (fx+ i 1) size left early))))))))
+                      (size i64) (left i64) (early bool)) -> KMeans
+    (hamerly-init-loop bl ids x cs sep shalf hint dim k 0 size (make-inittail xt left early)
+      -1 0 0 0.0 0.0 0.0 0.0))
 
   ;; Zero-TLS-spill 5-GPR leaf scan for zero-drift Hamerly pass (returns first row failing bound or size).
   (def- hamerly-zero-scan ((bl &f64-vec) (ids i32-vec) (shalf f64-vec) (i i64) (size i64)) -> i64
@@ -322,19 +363,20 @@
                (let* ((lb-s (f64- (f64* 2.0 sh) (f64* u 1.0001))) (l2 (if (f64> l1 lb-s) l1 lb-s)))
                  (hamerly-lloyd (f64-vec-set (f64-vec-set bl off u) (fx+ off 1) l2)
                    mids mode x xt cs hs dim k (fx+ i 1) size ids cxt starts left done early rw))
-               (let ((inf (f64/ 1.0 0.0)))
-                 (bind ((nid i64) (b1 f64) (b2 f64))
-                   (closest-two x xo cs (hstate-sep hs) dim 0 k a (fx* a (fx+ k 1)) d (f64* d 4.001) inf inf)
-                   (let* ((nu (f64sqrt b1)) (nl (f64* 0.9999 (f64sqrt b2)))
-                          ((bl1 !f64-vec) (f64-vec-set (f64-vec-set bl off nu) (fx+ off 1) nl)))
-                     (cond
-                       ((fx= nid a)
-                        (hamerly-lloyd bl1 mids mode x xt cs hs dim k (fx+ i 1) size ids cxt starts left done early rw))
-                       (rw
-                        (hamerly-lloyd bl1 (i32-vec-set mids i nid) 3 x xt cs hs dim k (fx+ i 1) size ids cxt starts left done early t))
-                       (t (let (((nmids !i32-vec) (clone-i32 (i32-vec-make size 0) ids 0 size)))
-                            (hamerly-lloyd bl1 (i32-vec-set nmids i nid) 3 x xt cs hs dim k (fx+ i 1) size
-                              ids cxt starts left done early t))))))))))))))
+               (let* ((inf (f64/ 1.0 0.0))
+                      (id-slot (fxshl size 1))
+                      ((bl1 !f64-vec)
+                       (closest-two-into! bl x xo cs (hstate-sep hs) dim 0 k a (fx* a (fx+ k 1))
+                         off id-slot d (f64* d 4.001) inf inf))
+                      (nid (f64->int (f64-vec-ref bl1 id-slot))))
+                 (cond
+                   ((fx= nid a)
+                    (hamerly-lloyd bl1 mids mode x xt cs hs dim k (fx+ i 1) size ids cxt starts left done early rw))
+                   (rw
+                    (hamerly-lloyd bl1 (i32-vec-set mids i nid) 3 x xt cs hs dim k (fx+ i 1) size ids cxt starts left done early t))
+                   (t (let (((nmids !i32-vec) (clone-i32 (i32-vec-make size 0) ids 0 size)))
+                        (hamerly-lloyd bl1 (i32-vec-set nmids i nid) 3 x xt cs hs dim k (fx+ i 1) size
+                          ids cxt starts left done early t))))))))))))
 
   ;; Builds bounded tiles for optional stock pure fork-join assignment.
   (def- tiles ((lo i64) (size i64) (rev (list (pair i64 i64)))) -> (vec (pair i64 i64))
@@ -449,15 +491,26 @@
              ((w !f64-vec) (if (fx= n0 0) (copy-slice sums old-cs off off 0 dim) (div-slice sums off 0 dim (f64 n0)))))
         (norm-centers w cnt old-cs dim k (fx+ c 1)))))
 
-  ;; Computes per-center drifts and top-2 drifts (d1, d2, arg1) between new and old flat centers.
-  (def- finish-drifts ((ncs f64-vec) (old-cs f64-vec) (dim i64) (k i64) (c i64)
-                       (drift !f64-vec) (d1 f64) (d2 f64) (arg1 i64)
-                       (cxt f64-vec) (starts i32-vec)) -> Update
+  ;; @opt-hot Fills per-center drift[0..k) in place with zero float boxing (param 0 drift enables __pwf).
+  (def- fill-drifts ((drift !f64-vec) (ncs f64-vec) (old-cs f64-vec) (dim i64) (k i64) (c i64)) -> f64-vec
+    (if (fx>= c k) drift
+      (let* ((off (fx* c dim)) (dr (f64sqrt (dist2-flat ncs off old-cs off 0 dim 0.0))))
+        (fill-drifts (f64-vec-set drift c dr) ncs old-cs dim k (fx+ c 1)))))
+
+  ;; Scans drift[0..k) for top-2 drifts (d1, d2, arg1) and constructs Update without killing drift PWF proofs.
+  (def- top2-drifts ((ncs f64-vec) (drift f64-vec) (k i64) (c i64) (d1 f64) (d2 f64) (arg1 i64)
+                     (cxt f64-vec) (starts i32-vec)) -> Update
     (if (fx>= c k) (make-update ncs drift d1 d2 arg1 cxt starts)
-      (let* ((off (fx* c dim)) (dr (f64sqrt (dist2-flat ncs off old-cs off 0 dim 0.0)))
+      (let* ((dr (f64-vec-ref drift c))
              (gt1 (f64> dr d1)) (nd1 (if gt1 dr d1)) (narg (if gt1 c arg1))
              (nd2 (cond (gt1 d1) ((f64> dr d2) dr) (t d2))))
-        (finish-drifts ncs old-cs dim k (fx+ c 1) (f64-vec-set drift c dr) nd1 nd2 narg cxt starts))))
+        (top2-drifts ncs drift k (fx+ c 1) nd1 nd2 narg cxt starts))))
+
+  ;; Computes per-center drifts and top-2 drifts (d1, d2, arg1) between new and old flat centers.
+  (def- finish-drifts ((ncs f64-vec) (old-cs f64-vec) (dim i64) (k i64)
+                       (drift !f64-vec) (cxt f64-vec) (starts i32-vec)) -> Update
+    (let ((dvec (fill-drifts drift ncs old-cs dim k 0)))
+      (top2-drifts ncs dvec k 0 0.0 0.0 -1 cxt starts)))
 
   ;; Reorders one L2-hot SoA column xt[base..base+rows) by cluster permutation ord into cxt[base..base+rows).
   (def- reorder-col ((cxt !f64-vec) (xt f64-vec) (ord i32-vec) (base i64) (i i64) (rows i64)) -> !f64-vec
@@ -481,10 +534,10 @@
                     (let ((ord (scatter-rows (i32-vec-make rows 0) (clone-i32 (i32-vec-make k 0) starts 0 k) ids 0 rows)))
                       (build-cxt (f64-vec-make (f64-vec-len xt) 0.0) xt ord rows dim 0))))
              (ncs (centers-from-cxt (f64-vec-make (fx* k dim) 0.0) cxt starts old-cs rows dim k 0)))
-        (finish-drifts ncs old-cs dim k 0 (f64-vec-make k 0.0) 0.0 0.0 -1 cxt starts))
+        (finish-drifts ncs old-cs dim k (f64-vec-make k 0.0) cxt starts))
       (let* ((cnt (count-clusters (i32-vec-make k 0) ids 0 rows))
              (ncs (norm-centers (sum-all-flat (f64-vec-make (fx* k dim) 0.0) x ids rows dim 0) cnt old-cs dim k 0)))
-        (finish-drifts ncs old-cs dim k 0 (f64-vec-make k 0.0) 0.0 0.0 -1 (f64-vec-make 0 0.0) (i32-vec-make 0 0)))))
+        (finish-drifts ncs old-cs dim k (f64-vec-make k 0.0) (f64-vec-make 0 0.0) (i32-vec-make 0 0)))))
 
   ;; Continues serial Lloyd after an assignment pass via the O(1)-stack hamerly-lloyd driver.
   (def- lloyd-post ((x f64-vec) (xt f64-vec) (cs f64-vec) (ids i32-vec) (bl !f64-vec)
@@ -525,8 +578,8 @@
         (res/Ok (if (and parallel (fx> rows 4096))
                   (lloyd-par x xt cs hint rows dim k iters 0 early)
                   (let ((sp (fill-sep (n/fresh-f64 (fx* k (fx+ k 1))) (n/fresh-f64 k) cs dim k 0 0 (f64/ 1.0 0.0))))
-                    (hamerly-init (f64-vec-make (fxshl rows 1) 0.0) (i32-vec-make rows 0)
-                      x xt cs (car sp) (cdr sp) hint dim k 0 rows iters early)))))))
+                    (hamerly-init (f64-vec-make (fx+ (fxshl rows 1) 1) 0.0) (i32-vec-make rows 0)
+                      x xt cs (car sp) (cdr sp) hint dim k rows iters early)))))))
 
   ;; Fits a reproducible k-means++ model, stopping when labels stabilize.
   (def kmeans-fit ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64) (parallel bool)) -> (res/Result KMeans str)
