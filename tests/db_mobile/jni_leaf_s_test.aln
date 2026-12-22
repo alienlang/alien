@@ -38,24 +38,24 @@
       (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
            (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
 
-;; Compile and verify each ELF64 target spec `(tgt extra e_machine)`; returns -1 on fail, else skip count.
-(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str))
+;; Compile and verify module `stem` for each ELF64 target spec `(tgt extra e_machine)`; returns -1 on fail, else skips.
+(def- run-target-specs ((alien str) (src str) (stem str) (wd str) (hdr str) (nm (? str))
                         (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     skips
     (let* ((sp (car xs))
            (tgt (at sp 0)) (extra (at sp 1)) (mach (at sp 2))
-           (obj (sh/path-join wd (cat "adm_jni_leaf_s_" tgt ".o")))
+           (obj (sh/path-join wd (cat stem "_" tgt ".o")))
            (hargs (if emit-h (list "--emit-header" hdr) nil))
            (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
                         (append extra (append hargs (list "--file" src "--out-obj" obj)))))
            (rc (sh/exec-cmd cmd ""))
            (vr (if (fx= (at rc 0) 0) (verify-elf-obj obj mach nm) -1)))
       (if (fx< vr 0)
-        (progn (print-err (cat "[FAIL] jni_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
+        (progn (print-err (cat "[FAIL] jni_leaf_s_test " stem " target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
-          (print (cat "[OK] jni_leaf_s_test target " tgt " (" (str (len (read-file obj))) " B)"))
-          (run-target-specs alien src wd hdr nm (cdr xs) nil (fx+ skips vr)))))))
+          (print (cat "[OK] jni_leaf_s_test " stem " target " tgt " (" (str (len (read-file obj))) " B)"))
+          (run-target-specs alien src stem wd hdr nm (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
 (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
@@ -95,7 +95,9 @@
                                (not (has-reg-token-p oa "x18" 0)) (not (has-reg-token-p oa "w18" 0))
                                (not (has-reg-token-p oa "x28" 0)) (not (has-reg-token-p oa "w28" 0))))))
            (ok (and (check-one (sh/path-join wd "adm_jni_leaf_s_aarch64-linux.o"))
-                    (check-one (sh/path-join wd "adm_jni_leaf_s_aarch64-linux-android.o")))))
+                    (check-one (sh/path-join wd "adm_jni_leaf_s_aarch64-linux-android.o"))
+                    (check-one (sh/path-join wd "adm_jni_shell_leaf_s_aarch64-linux.o"))
+                    (check-one (sh/path-join wd "adm_jni_shell_leaf_s_aarch64-linux-android.o")))))
       (if ok
         (progn (print "[OK] jni_leaf_s_test (AArch64 disasm: 0 x18/x28 on linux + android)") 0)
         (progn (print-err "[FAIL] jni_leaf_s_test: AArch64 disassembly touches x18/x28") -1)))
@@ -315,7 +317,8 @@
       (progn (print (s/trim (at jr 1))) 0))))
 
 ;; Build real libaliendb_mobile.so without --version-script, audit 0 JUMP_SLOT & 0 dynsym, and run -Xcheck:jni JVM when JDK is present.
-(def- run-real-so-and-jvm ((root str) (wd str) (cc str) (htgt str) (jleaf-o str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-real-so-and-jvm ((root str) (wd str) (cc str) (htgt str) (jleaf-o str) (shleaf-o str)) -> i64
+  (!io !fs !fs-ro !exec)
   (let* ((jdk (find-jdk))
          (sinc (sh/path-join wd "scratch_jni"))
          (_ (if (null jdk) (progn (sh/mkdir-p sinc) (write-file (sh/path-join sinc "jni.h") (scratch-jni-header))) 0))
@@ -355,9 +358,10 @@
                (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_core.c") "-o" co-o)) "") r5))
          (r7 (if (fx= (at r6 0) 0)
                (sh/exec-cmd (append cf (list "-c" (sh/path-join root "ext/db_mobile/android/adm_jni.c") "-o" jn-o)) "") r6))
-         ;; Link WITHOUT --version-script to prove __attribute__((visibility("hidden"))) + .hidden asm hide all adm_jni_s_*!
+         ;; Link WITHOUT --version-script to prove header visibility("hidden") + --hidden objects hide all adm_jni_s_*!
          (r8 (if (fx= (at r7 0) 0)
-               (sh/exec-cmd (list cc "-shared" "-fPIC" "-o" so eng-o hc-o cl-o sl-o jleaf-o sp-o co-o jn-o "-lm" "-pthread") "")
+               (sh/exec-cmd (list cc "-shared" "-fPIC" "-o" so eng-o hc-o cl-o sl-o jleaf-o shleaf-o sp-o co-o jn-o
+                                 "-lm" "-pthread") "")
                r7)))
     (if (not (fx= (at r8 0) 0))
       (progn (print-err (cat "[FAIL] real libaliendb_mobile.so build:\n" (at r8 1) (at r8 2))) -1)
@@ -375,10 +379,10 @@
                (if (fx< jrc 0) -1 (fx+ vrc jrc)))))))))
 
 ;; Unit test C source part 1: header parity, generation wrap, handle pack/unpack, UTF-8 & bridge ident.
-(def- unit-c-part1 ((emit-hdr str)) -> str
+(def- unit-c-part1 ((emit-hdr str) (emit-hdr2 str)) -> str
   (cat
     "#include <limits.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-    "#include \"adm_types.h\"\n#include \"adm_jni_leaf_s.h\"\n#include \"" emit-hdr "\"\n\n"
+    "#include \"adm_types.h\"\n#include \"adm_jni_leaf_s.h\"\n#include \"" emit-hdr "\"\n#include \"" emit-hdr2 "\"\n\n"
     "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
     "static int test_handles_utf8_bridge(void) {\n"
     "  int64_t g = 0x7FFFFFFE;\n"
@@ -478,11 +482,73 @@
     "int main(void) {\n"
     "  int r = test_handles_utf8_bridge(); if (r) return r;\n"
     "  r = test_dur_slots_and_args(); if (r) return r;\n"
+    "  r = test_shell_plans(); if (r) return r;\n"
     "  printf(\"[OK] jni_leaf_s_test (unit + boundary + overflow + unsigned u64 + slots + header parity)\\n\");\n"
     "  return 0;\n}\n"))
 
+;; Unit test C source part 3: shell planning leaves (owner claim, byte-op plans, open plans, seal config).
+(def- unit-c-part3 () -> str
+  (cat
+    "#include \"adm_core.h\"\n"
+    "static int test_shell_plans(void) {\n"
+    "  uint64_t tl = 0, tl2 = 0, last = 0; int64_t io[3] = {0, 0, 0};\n"
+    "  CHK(adm_jni_s_claim_owner(&tl, &last) == 1 && tl == 1 && last == 1, 80);\n"
+    "  CHK(adm_jni_s_claim_owner(&tl, &last) == 1 && last == 1, 81);\n"
+    "  CHK(adm_jni_s_claim_owner(&tl2, &last) == 2 && tl2 == 2 && last == 2, 82);\n"
+    "  tl2 = 0; last = UINT64_MAX; CHK(adm_jni_s_claim_owner(&tl2, &last) == 0 && tl2 == 0, 83);\n"
+    "  CHK(adm_jni_s_claim_owner(NULL, &last) == 0 && adm_jni_s_claim_owner(&tl, NULL) == 0, 84);\n"
+    "  static const int64_t fl[8] = {1, 1, 0, 1, 25, 9, 6, 39};\n"
+    "  static const int64_t oom[8] = {-11, -14, -11, -14, -11, -11, -11, -11};\n"
+    "  static const int64_t ovs[8] = {-2, -2, -2, -2, -11, -11, -11, -11};\n"
+    "  for (int k = 0; k < 8; k++) {\n"
+    "    CHK(adm_jni_s_bytes_plan(k, io) == 0 && io[0] == fl[k] && io[1] == oom[k] && io[2] == ovs[k], 85);\n"
+    "  }\n"
+    "  CHK(adm_jni_s_bytes_plan(-1, io) == -1 && adm_jni_s_bytes_plan(8, io) == -1, 86);\n"
+    "  CHK(adm_jni_s_bytes_plan(0, NULL) == -1, 87);\n"
+    "  union { AdmOpenOpts o1; AdmOpenOptsV2 o2; } u; uint8_t *ub = (uint8_t *)&u; int64_t us = (int64_t)sizeof(u);\n"
+    "  uint8_t defs[3] = {1, 2, 3}; int64_t da = (int64_t)(uintptr_t)defs;\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 1, 0, 1, 0, 0, 0, 0, 0) == 1, 88);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 4, 4, 1, 0, 0, 0, 0, 0) == 4, 89);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 4, 3, 1, 0, 0, 0, 0, 0) == ADM_ERR_UNSUPPORTED_PROFILE, 90);\n"
+    "  memset(&u, 0xA5, sizeof(u));\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 3, 2, 1, 2, 1, 2, da, 3) == 3, 91);\n"
+    "  CHK(u.o2.struct_size == sizeof(AdmOpenOptsV2) && u.o2.abi_version == ADM_OPEN_OPTS_V2_VERSION, 92);\n"
+    "  CHK(u.o2.require_writable == 1 && u.o2.mmap_override == 2 && u.o2.open_defs_mv == defs, 93);\n"
+    "  CHK(u.o2.open_defs_mv_len == 3 && u.o2.open_verify == 1 && u.o2.seg_format_override == 2, 94);\n"
+    "  memset(&u, 0xA5, sizeof(u));\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 3, 1, 0, 1, 0, 0, da, 3) == 2, 95);\n"
+    "  CHK(u.o1.require_writable == 0 && u.o1.mmap_override == 1 && u.o1.open_defs_mv == defs, 96);\n"
+    "  CHK(u.o1.open_defs_mv_len == 3, 97);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 3, 1, 1, 0, 1, 0, 0, 0) == ADM_ERR_UNSUPPORTED_PLATFORM, 98);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 2, 2, 1, 0, 0, 0, 0, 0) == ADM_ERR_UNSUPPORTED_PLATFORM, 99);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 2, 1, 1, 0, 0, 0, 0, 0) == 2 && u.o1.open_defs_mv == NULL, 100);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 0, 7, 1, 0, 0, 0, 0, 0) == -1, 101);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 5, 7, 1, 0, 0, 0, 0, 0) == -1, 101);\n"
+    "  CHK(adm_jni_s_open_plan(ub, 39, 1, 7, 1, 0, 0, 0, 0, 0) == -1, 102);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 2, 7, 1, 3, 0, 0, 0, 0) == -1, 102);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 2, 7, 1, 0, 0, 0, 0, 5) == -1, 103);\n"
+    "  CHK(adm_jni_s_open_plan(ub, us, 3, 7, 2, 0, 0, 0, 0, 0) == -1, 103);\n"
+    "  /* C-ABI NULL-slice fail-closed regressions (NULL, 40) for both slice-writing leaves */\n"
+    "  CHK(adm_jni_s_open_plan(NULL, 40, 1, 7, 1, 0, 0, 0, 0, 0) == -1, 112);\n"
+    "  CHK(adm_jni_s_open_plan(NULL, 40, 3, 7, 1, 0, 0, 0, 0, 0) == -1, 112);\n"
+    "  CHK(adm_jni_s_put_opts2(NULL, 40, 1, 0, 0, 0, 0, 0) == -1, 113);\n"
+    "  CHK(adm_jni_s_put_opts2(ub, 39, 1, 0, 0, 0, 0, 0) == -1, 113);\n"
+    "  CHK(adm_jni_s_put_opts2(ub, us, 1, 2, 1, 2, da, 3) == 0 && u.o2.struct_size == 40, 114);\n"
+    "  CHK(u.o2.open_defs_mv == defs && u.o2.open_defs_mv_len == 3 && u.o2.seg_format_override == 2, 114);\n"
+    "  struct { uint8_t did[32], ar[32], sy[32]; AdmSealKeyConfig cfg; } k; memset(&k, 0, sizeof(k));\n"
+    "  CHK(sizeof(k) == 160, 104);\n"
+    "  uint64_t *kw = (uint64_t *)&k;\n"
+    "  CHK(adm_jni_s_seal_cfg(kw, 160, 7, 9, 1) == 0 && k.cfg.db_id == k.did && k.cfg.db_id_len == 32, 105);\n"
+    "  CHK(k.cfg.dek_atrest == k.ar && k.cfg.dek_atrest_len == 32 && k.cfg.group_id == 7, 106);\n"
+    "  CHK(k.cfg.dek_sync == k.sy && k.cfg.dek_sync_len == 32 && k.cfg.min_generation == 9, 107);\n"
+    "  CHK(adm_jni_s_seal_cfg(kw, 160, 0, 0, 0) == 0 && k.cfg.dek_sync == NULL && k.cfg.dek_sync_len == 0, 108);\n"
+    "  CHK(adm_jni_s_seal_cfg(kw, 159, 0, 0, 0) == -1 && adm_jni_s_seal_cfg(NULL, 160, 0, 0, 0) == -1, 109);\n"
+    "  CHK(adm_jni_s_seal_cfg(kw, 160, (int64_t)ADM_U60_MAX + 1, 0, 0) == -1, 110);\n"
+    "  CHK(adm_jni_s_seal_cfg(kw, 160, 0, -1, 0) == -1 && adm_jni_s_seal_cfg(kw, 160, -1, 0, 0) == -1, 111);\n"
+    "  return 0;\n}\n\n"))
+
 ;; Run C99/C11 header parity, real .so + JVM -Xcheck:jni, and O2 + ASan/UBSan + Valgrind unit runs.
-(def- run-host-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-host-checks ((root str) (wd str) (hdr str) (hdr2 str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((htgt (host-target)))
     (if (equal htgt "")
       (progn (print "[SKIP] jni_leaf_s_test (host C11 checks): unsupported host target") 1)
@@ -490,14 +556,20 @@
         (let* ((inc-core (sh/path-join root "ext/db_mobile/core"))
                (inc-and (sh/path-join root "ext/db_mobile/android"))
                (obj (sh/path-join wd (cat "adm_jni_leaf_s_" htgt ".o")))
-               (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr) ""))
-               (r-jvm (if (fx= (at c99 0) 0) (run-real-so-and-jvm root wd cc htgt obj) -1))
+               (obj2 (sh/path-join wd (cat "adm_jni_shell_leaf_s_" htgt ".o")))
+               (c99-1 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c"
+                                         hdr) ""))
+               (c99 (if (fx= (at c99-1 0) 0)
+                      (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c"
+                                         hdr2) "")
+                      c99-1))
+               (r-jvm (if (fx= (at c99 0) 0) (run-real-so-and-jvm root wd cc htgt obj obj2) -1))
                (src (sh/path-join wd "adm_jni_leaf_unit.c"))
-               (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2))))
+               (_ (write-file src (cat (unit-c-part1 hdr hdr2) (unit-c-part3) (unit-c-part2))))
                (b-o2 (sh/path-join wd "adm_jni_leaf_unit_o2"))
                (c-o2 (if (fx>= r-jvm 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                          (cat "-I" inc-core) (cat "-I" inc-and) src obj "-o" b-o2) "")
+                                          (cat "-I" inc-core) (cat "-I" inc-and) src obj obj2 "-o" b-o2) "")
                        (list 1 "" "")))
                (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
@@ -506,7 +578,7 @@
                           (let* ((b-s (sh/path-join wd "adm_jni_leaf_unit_asan"))
                                  (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                                                 (cat "-I" inc-core) (cat "-I" inc-and))
-                                                          (append san-fl (list src obj "-o" b-s))) "")))
+                                                          (append san-fl (list src obj obj2 "-o" b-s))) "")))
                             (if (fx= (at cs 0) 0)
                               (let ((es (sh/exec-cmd (list b-s) "")))
                                 (if (fx= (at es 0) 0)
@@ -540,6 +612,7 @@
       (let* ((alien (sh/path-join root "build/alien"))
              (ir-verify (sh/path-join root "build/alien-ir-verify"))
              (src (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln"))
+             (src2 (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
              (nm (find-tool "nm"))
              (specs (list (vec "x86-64-linux" nil 62)
                           (vec "aarch64-linux" nil 183)
@@ -556,9 +629,13 @@
              (lambda ((tmp str)) -> i64
                (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                       (hdr (sh/path-join wd "adm_jni_leaf_s_emit.h"))
-                      (s1 (run-target-specs alien src wd hdr nm specs t 0))
+                      (hdr2 (sh/path-join wd "adm_jni_shell_leaf_s_emit.h"))
+                      (s1a (run-target-specs alien src "adm_jni_leaf_s" wd hdr nm specs t 0))
+                      (s1 (if (fx>= s1a 0)
+                            (run-target-specs alien src2 "adm_jni_shell_leaf_s" wd hdr2 nm specs t s1a)
+                            -1))
                       (s2 (if (fx>= s1 0) (audit-a64-disasm wd) -1))
-                      (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1)))
+                      (s3 (if (fx>= s2 0) (run-host-checks root wd hdr hdr2) -1)))
                  (cond
                    ((or (fx< s1 0) (fx< s2 0) (fx< s3 0)) (progn (print 1) 1))
                    ((fx= (fx+ s1 (fx+ s2 s3)) 0)
