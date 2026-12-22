@@ -1317,17 +1317,20 @@
     nil))
 
 ;; Bind dump `(a64-target <dt> <dm>)` against caller `--target`/`--minos` in `rt-tbls`, returning `(values ok msg static-crc32)`.
-;; Static Apple ARMv8.1 CRC32 exemption is enabled ONLY when BOTH dump metadata AND caller target/minos match and guarantee CRC32.
+;; Static CRC32 exemption is enabled ONLY when target/minos guarantees Apple ARMv8.1+ CRC32 or `--allow-crc32` is active on `a64-alien-s`.
 (def xav-a64-bind-target-crc32 (form (rt-tbls list)) -> (values bool str bool)
-  (let ((dt (xav-a64-dump-target-of form)) (ct (xav-rt-a64-target rt-tbls)))
+  (let* ((dt (xav-a64-dump-target-of form)) (ct (xav-rt-a64-target rt-tbls))
+         (fs-s-p (and (pairp form) (equal (nth 1 form) "a64-alien-s")
+                      (or (xav-rt-allow-crc32-p rt-tbls)
+                          (and (pairp ct) (xav-target-static-a64-crc32-p (car ct) (cdr ct)))))))
     (cond
-      ((or (null dt) (null ct)) (values t "OK" nil))
+      ((or (null dt) (null ct)) (values t "OK" fs-s-p))
       ((not (equal (car dt) (car ct)))
        (values nil (cat "AArch64 dump target " (car dt) " does not match requested --target " (car ct)) nil))
       ((and (fx> (len (cdr ct)) 0) (not (equal (cdr dt) (cdr ct))))
        (values nil (cat "AArch64 dump minos " (if (fx= (len (cdr dt)) 0) "(default)" (cdr dt))
                         " does not match requested --minos " (cdr ct)) nil))
-      (t (values t "OK" (and (xav-target-static-a64-crc32-p (car dt) (cdr dt)) (xav-target-static-a64-crc32-p (car ct) (cdr ct))))))))
+      (t (values t "OK" (or fs-s-p (and (xav-target-static-a64-crc32-p (car dt) (cdr dt)) (xav-target-static-a64-crc32-p (car ct) (cdr ct)))))))))
 
 ;; True when signed displacement `disp` fits safely inside the 58-bit biased Patricia-trie key space (`[-2^57+72, 2^57-72]`).
 (def- xav-pt-disp-ok-p ((disp i64)) -> bool (and (fx>= disp -144115188075855800) (fx<= disp 144115188075855800)))
@@ -1716,37 +1719,46 @@
       (xav-amir-fpx-wl iv n ntot l2i jt-idxs s1))))
 
 ;; Single linear verification pass over `iv[0..n)` checking every guarded SIMD/CRC opcode against converged block-header states.
-(def- xav-amir-fpx-check-sites ((iv vec) (states vec) (i i64) (n i64) st (hdr-p bool) (fn-name str)) -> (? str)
+(def- xav-amir-fpx-check-sites ((iv vec) (states vec) (i i64) (n i64) st (hdr-p bool) (fn-name str) (init-gm i64)) -> (? str)
   (if (fx>= i n) nil
-    (let* ((ins (at iv i)) (op (car ins)) (st0 (if (or hdr-p (fx= op 0)) (at states i) st)) (need (xav-amir-fpx-need ins)))
-      (if (and (not (fx= need 0)) (or (null st0) (fx= (fxand (at st0 0) need) 0)))
+    (let* ((ins (at iv i)) (op (car ins)) (st0 (if (or hdr-p (fx= op 0)) (at states i) st)) (need (xav-amir-fpx-need ins))
+           (eff-gm (if (null st0) init-gm (at st0 0))))
+      (if (and (not (fx= need 0)) (fx= (fxand eff-gm need) 0))
         (cat fn-name "@" (str i) ": numeric SIMD opcode " (str op) " requires proven "
              (cond ((fx= need 1) "rt_has_avx2_fma") ((fx= need 2) "rt_has_f16c") ((fx= need 4) "rt_has_sse41")
                    ((fx= need 8) "rt_has_avx512vl_dq") ((fx= need 32) "rt_has_sse42") (t "rt_has_bmi2"))
              " guard or byte-grounded CPU feature evidence")
         (let ((is-term (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)
                            (and (fx= op 9) (xav-trap-label-p (xav-i1 ins))))))
-          (xav-amir-fpx-check-sites iv states (fx+ i 1) n (if is-term nil st0) is-term fn-name))))))
+          (xav-amir-fpx-check-sites iv states (fx+ i 1) n (if is-term nil st0) is-term fn-name init-gm))))))
 
 ;; Fill vector `v` from list `xs` starting at index `i`.
 (def xav-amir-fpx-l2v ((xs list) (v (!vec any)) (i i64)) -> vec
   (if (null xs) v (xav-amir-fpx-l2v (cdr xs) (put v i (car xs)) (fx+ i 1))))
 
-;; Run MIR-level CPU feature guard verification and return `(values err pops ntot)` via three-step Patricia widening + min-heap worklist.
-(def xav-amir-fpx-guard-run ((insts list) (fn-name str) jtbls) -> (values (? str) i64 i64)
+;; Run MIR-level CPU feature guard verification with initial proven mask `init-gm`, returning `(values err pops ntot)`.
+(def xav-amir-fpx-guard-run-ex ((insts list) (fn-name str) jtbls (init-gm i64)) -> (values (? str) i64 i64)
   (if (not (xav-amir-has-fpx-op-p insts)) (values nil 0 0)
     (let* ((n (xav-list-len insts)) (ntot (fx+ n 1)) (iv (xav-amir-fpx-l2v insts (vec-make n nil) 0))
            (l2i (xav-amir-fpx-index-lbls iv 0 n (map))) (jt-idxs (xav-amir-fpx-jtbl-idxs jtbls l2i (map) nil))
            (seeds (cons 0 (xav-amir-fpx-extra-entries iv 0 n l2i nil))))
       (bind (mw hc0) (xav-amir-fpx-multi-wr iv 0 n (map) nil 'init)
         (let* (((sts0 (!vec any)) (xav-fpx-init-states ntot mw hc0))
-               ((sts1 (!vec any)) (xav-amir-fpx-prop-list seeds (vec 0 0 nil 0 nil) sts0 ntot))
+               ((sts1 (!vec any)) (xav-amir-fpx-prop-list seeds (vec init-gm 0 nil 0 nil) sts0 ntot))
                (states (xav-amir-fpx-wl iv n ntot l2i jt-idxs sts1)))
-          (values (xav-amir-fpx-check-sites iv states 0 n nil t fn-name) (at states (fx+ (fx* ntot 4) 3)) ntot))))))
+          (values (xav-amir-fpx-check-sites iv states 0 n nil t fn-name init-gm) (at states (fx+ (fx* ntot 4) 3)) ntot))))))
+
+;; Run MIR-level CPU feature guard verification and return `(values err pops ntot)` via three-step Patricia widening + min-heap worklist.
+(def xav-amir-fpx-guard-run ((insts list) (fn-name str) jtbls) -> (values (? str) i64 i64)
+  (xav-amir-fpx-guard-run-ex insts fn-name jtbls 0))
+
+;; Verify MIR-level CPU feature guards with optional initial proven feature mask `init-gm`.
+(def xav-amir-fpx-guard-err-ex ((insts list) (fn-name str) jtbls (init-gm i64)) -> (? str)
+  (bind (err _pops _ntot) (xav-amir-fpx-guard-run-ex insts fn-name jtbls init-gm) err))
 
 ;; Verify MIR-level CPU feature guards for FMA3/AVX2/F16C/SSE4.1/AVX-512/BMI2/SSE4.2 ops via hash-consed Patricia spill maps + min-heap worklist.
 (def xav-amir-fpx-guard-err ((insts list) (fn-name str) jtbls) -> (? str)
-  (bind (err _pops _ntot) (xav-amir-fpx-guard-run insts fn-name jtbls) err))
+  (xav-amir-fpx-guard-err-ex insts fn-name jtbls 0))
 
 ;; Extended `xav-a64-sa-call-ret-sh` also propagating caller shifted inputs (`sp-off[395]`), `sv[0]` bit 53/54/55/56
 ;; (`x0-gpr-in-sh`, `tc-in-sh`, `x0-tc-in-sh`, `tc-to-tc-sh`) across indirect calls (`not dir-p`), gating ONLY the GPR

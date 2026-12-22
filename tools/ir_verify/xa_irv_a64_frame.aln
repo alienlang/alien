@@ -461,23 +461,23 @@
          (pm8 (fxand pm 255)))
     (cond
       ((not (xav-str-starts-with-p tgt "rt_"))
-       (let ((pe (if (fx= pm8 0)
-                   ""
-                   (let* ((am (at ctx 0))
-                          (rmv-m (at ctx 1))
-                          (cfgm (at ctx 2))
-                          (t2-pm (at ctx 5))
-                          (has-t2 (and (not (null t2-pm)) (has t2-pm tgt)))
-                          (pm-cap (if has-t2 (get t2-pm tgt) 255))
-                          (need (cond
-                                  ((and has-t2 (not (null rmv-m)) (has rmv-m tgt)) pm-cap)
-                                  ((and (not (null am)) (has am tgt)) (fxand (get am tgt) pm-cap))
-                                  ((and (null am) (not (null cfgm)) (has cfgm tgt))
-                                   (if (fx= (fxand pm8 pm-cap) 0) 0 (fxand (xav-a64-arg-mask-for tgt cfgm) pm-cap)))
-                                  (t pm-cap)))
-                          (bad (fxand pm8 need)))
-                     (if (fx= bad 0) "" (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx))))))
-         (if (equal pe "") (xav-a64-sa-param-store-err tgt st ctx fn-name idx) pe)))
+       (let* ((sm (if (and (fx> (vec-len ctx) 14) (vecp (at ctx 14))) (at ctx 14) nil))
+              (pe (if (fx= pm8 0)
+                    ""
+                    (let* ((am (at ctx 0)) (rmv-m (at ctx 1)) (cfgm (at ctx 2)) (t2-pm (at ctx 5))
+                           (has-t2 (and (not (null t2-pm)) (has t2-pm tgt))) (pm-cap (if has-t2 (get t2-pm tgt) 255))
+                           (need (cond ((and has-t2 (not (null rmv-m)) (has rmv-m tgt)) pm-cap)
+                                       ((and (not (null am)) (has am tgt)) (fxand (get am tgt) pm-cap))
+                                       ((and (null am) (not (null cfgm)) (has cfgm tgt))
+                                        (if (fx= (fxand pm8 pm-cap) 0) 0 (fxand (xav-a64-arg-mask-for tgt cfgm) pm-cap)))
+                                       (t pm-cap)))
+                           (bad0 (fxand pm8 need))
+                           (is-bl (and (vecp (at ctx 3)) (fx>= idx 0) (fx< idx (vec-len (at ctx 3))) (eq (car (at (at ctx 3) idx)) 'bl)))
+                           (bad (if (and (vecp sm) is-bl (not (fx= bad0 0)))
+                                  (xav-a64-s-alloca-arg-filter bad0 0 st tgt sm ctx fn-name 0) bad0)))
+                      (if (fx= bad 0) "" (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx)))))
+              (pe2 (if (and (equal pe "") (vecp sm)) (xav-a64-s-cs-call-err st tgt sm fn-name idx) pe)))
+         (if (equal pe2 "") (xav-a64-sa-param-store-err tgt st ctx fn-name idx) pe2)))
       ((equal tgt "rt_call_clo")
        (let ((we (xav-a64-staged-window-err st 1 2 tgt fn-name idx)))
          (cond
@@ -691,7 +691,7 @@
 
 ;; Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, `unk-m`, `sa-m`, or `cd-m`
 ;; for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, non-x28 MV stores, and pointer escape.
-(def xav-a64-check-store ((ins list) (st vec) (strict-p bool) (fn-name str) (idx i64) (in-pat bool) (raw-mv-p bool)) -> str
+(def xav-a64-check-store ((ins list) (st vec) (strict-p bool) (fn-name str) (idx i64) (in-pat bool) (raw-mv-p bool) (ctx vec)) -> str
   (let ((op (car ins)))
     (case op
       ((movz mov-rr add-i sub-i cmp-i cmp-r ldur-x ldr-x ldp-off lbl bl blr tst-bm and-bm cset movk ubfm sbfm) "")
@@ -717,7 +717,8 @@
                 (cat fn-name "@" (str idx) ": forbidden store through static code/data label address x" (str dbase)))
                ((and (fx< dbase 31) (not (fx= (fxand (at st 33) (xav-bit dbase)) 0)))
                 (cat fn-name "@" (str idx) ": forbidden store through call-clobbered dead register x" (str dbase)))
-               ((or (fx= dbase 31) (xav-a64-frame-ptr-reg-p dbase st))
+               ((or (fx= dbase 31)
+                    (and (xav-a64-frame-ptr-reg-p dbase st) (not (xav-a64-alloca-dyn-ok-p ins st ctx fn-name))))
                 (cat fn-name "@" (str idx) ": forbidden indexed/atomic store through frame/stack/TC base x" (str dbase)))
                (t (xav-a64-check-ptr-escape ins st dbase 0 fn-name idx))))
             (t
@@ -914,34 +915,32 @@
          (cat fn-name "@" (str idx) ": " (xav-a64-unwind-deliver-err (xav-i1 ins) st))
          (xav-a64-check-inst-policy ins st fn-entries local-lbls strict-p fn-name idx ctx)))
       ((ldur-x ldr-x ldur-w ldr-w ldursw-x ldrsw-x ldur-h ldr-h ldursh-x ldrsh-x ldur-b ldr-b ldursb-x ldrsb-x
-               ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b)
+               ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldp-off ldp-post)
        (let ((ue (if (null (at st 32)) "" (xav-a64-unwritten-read-err ins st fn-name idx)))
-             (b (xav-i2 ins)))
+             (b (if (or (eq op 'ldp-off) (eq op 'ldp-post)) (xav-i3 ins) (xav-i2 ins))))
          (cond
            ((not (equal ue "")) ue)
-           ((and (fx>= b 0) (fx< b 31) (not (fx= (fxand (at st 33) (xav-bit b)) 0)))
-            (cat fn-name "@" (str idx) ": memory load through call-clobbered dead register x" (str b)))
-           (t ""))))
-      ((ldp-off ldp-post)
-       (let ((ue (if (null (at st 32)) "" (xav-a64-unwritten-read-err ins st fn-name idx)))
-             (b (xav-i3 ins)))
-         (cond
-           ((not (equal ue "")) ue)
+           ((xav-a64-isr-x9-read-bad-p ins st ctx fn-name idx)
+            (cat fn-name "@" (str idx) ": ISR body reads saved x9 slot outside epilogue reload"))
            ((and (fx>= b 0) (fx< b 31) (not (fx= (fxand (at st 33) (xav-bit b)) 0)))
             (cat fn-name "@" (str idx) ": memory load through call-clobbered dead register x" (str b)))
            (t ""))))
       ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx)
-       (if (fx= (at st 33) 0) "" (xav-a64-cd-load-err ins st fn-name idx)))
+       (let ((b (xav-i2 ins)) (di (xav-i3 ins)))
+         (cond
+           ((and (fx> (vec-len ctx) 14) (vecp (at ctx 14))
+                 (or (fx= b 31) (fx= b 29) (has (at st 15) b) (fx= di 29) (has (at st 15) di))
+                 (not (xav-a64-alloca-dyn-ok-p ins st ctx fn-name)))
+            (cat fn-name "@" (str idx) ": forbidden indexed load through frame/stack pointer x" (str b)))
+           ((fx= (at st 33) 0) "") (t (xav-a64-cd-load-err ins st fn-name idx)))))
       ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off)
        (let ((ue (if (null (at st 32)) "" (xav-a64-unwritten-read-err ins st fn-name idx)))
              (ce (if (fx= (at st 33) 0) "" (xav-a64-cd-load-err ins st fn-name idx)))
              (k (xav-a64-link-load-kind ins st t2-in-b)))
-         (cond
-           ((not (equal ue "")) ue)
+         (cond ((not (equal ue "")) ue)
            ((fx= k 1) (cat fn-name "@" (str idx) ": saved frame link escapes into an FP/SIMD register"))
            ((fx= k 2) (cat fn-name "@" (str idx) ": private thread-context word escapes into an FP/SIMD register"))
-           ((not (equal ce "")) ce)
-           (t ""))))
+           ((not (equal ce "")) ce) (t ""))))
       ((mrs-sysreg msr-sysreg hvc smc wfi dc-cvac dc-civac dc-ivac ic-ivau
         tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr)
        (let ((allow-priv (and (fx> (vec-len ctx) 11) (not (null (at ctx 11))))))

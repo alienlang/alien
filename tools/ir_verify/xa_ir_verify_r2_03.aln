@@ -321,16 +321,21 @@
            ((and (fx>= roff -8) (fx< roff 16))
             (fxor (fxand cd (fxxor clr -1)) (fxshl db 21)))
            ((not (fx= (fxand roff 7) 0))
-            (let ((w (case op (38 1) ((143 245) 2) ((135 261 391) 4) (else 8))))
+            (let* ((w (case op (38 1) ((143 245) 2) ((135 261 391) 4) (else 8)))
+                   (ea (fx+ be (xav-i3 ins))))
               (cond
-                ((xav-amir-adr-span-bad-p (xav-align-down-8 roff) (fx+ roff w) rslots)
+                ((and (xav-amir-adr-span-bad-p (xav-align-down-8 roff) (fx+ roff w) rslots)
+                      (not (xav-amir-zinit-hit-p fpm ea (fx+ ea w))))
                  (fxor (fxand cd (fxxor clr -1)) (fxshl db 21)))
                 ((fx= (fxand cd clr) 0) cd)
                 (t (fxand cd (fxxor clr -1))))))
            (t
-            (let* ((rt (xav-rs-get rslots roff))
+            (let* ((w (case op (38 1) ((143 245) 2) ((135 261 391) 4) (else 8)))
+                   (ea (fx+ be (xav-i3 ins)))
+                   (rt (xav-rs-get rslots roff))
                    (bad-ld (or (eq rt 'adr) (eq rt 'clob)
-                               (and (eq rt 'uninit) (or (not rc-frame) (xav-cd-k57-p cd)))))
+                               (and (eq rt 'uninit) (or (not rc-frame) (xav-cd-k57-p cd))
+                                    (not (xav-amir-zinit-hit-p fpm ea (fx+ ea w))))))
                    (is-nfx (and (fx= op 2) (xav-cd-np60-p cd) (fx<= roff -16) (eq rt 'nfx))))
               (cond
                 (bad-ld (fxor (fxand cd (fxxor clr -1)) (fxshl db 21)))
@@ -472,10 +477,22 @@
           base-cd
           (fxor base-cd (fxshl (fxand wmask 65487) 21)))))))
 
+;; Advance R2-03 `cd` across a GPR SIB load (`mkind == 6`): clear dest `adr`/`ptr60`, setting `adr` unless `sib-ok` proves
+;; a bounds-verified `l.alloca` read or neither base nor index is frame-derived.
+(def- xav-amir-adr-cd-sib-load ((ins list) (st xai-amir-st) (cd i64) (sib-ok bool)) -> i64
+  (let* ((rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1)) (fpm (at st 10))
+         (db (fxand (xav-bitm (xav-i1 ins)) 65487))
+         (clr (fxor (fxshl db 21) (fxshl db 37)))
+         (set-a (if (and (not sib-ok)
+                         (or (not (null (xav-fp-base-ea (xav-i2 ins) rsp framed fpm)))
+                             (not (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm)))))
+                  (fxshl db 21) 0)))
+    (fxor (if (fx= (fxand cd clr) 0) cd (fxand cd (fxxor clr -1))) set-a)))
+
 ;; Inline fast-path macro for `xav-amir-adr-cd-step`: bypasses all function-call overhead on ~82% of MIR instructions
 ;; (zero-write non-taint ops, calls, pushes, `mov-ri`, heap `mov-rm`, and empty-`fpm` `mov-rr`), falling back to the
 ;; 6-register-argument `xav-amir-adr-cd-step` with zero `gs:[512..]` extra-args on the remaining instructions.
-(defmacro xav-amir-adr-cd-fast (ins prev-ins op mkind base st cd0 fpm amask aux rmask wmask code-lbls)
+(defmacro xav-amir-adr-cd-fast (ins prev-ins op mkind base st cd0 fpm amask aux rmask wmask code-lbls sib-ok)
   `(cond
      ((and (fx= ,wmask 0) (fx= (map-len ,fpm) 0) (not (fx= ,mkind 2))
            (not (or (fx= ,op 17) (fx= ,op 71) (fx= ,op 79) (fx= ,op 92) (fx= ,op 259) (fx= ,op 343) (fx= ,op 372))))
@@ -495,6 +512,8 @@
                  (_sp (not (fx= (fxand (xav-cd-ptr60 ,cd0) _sb) 0))))
             (fxor (if (fx= (fxand ,cd0 _clr) 0) ,cd0 (fxand ,cd0 (fxxor _clr -1)))
                   (fxor (if _sa (fxshl _db 21) 0) (if _sp (fxshl _db 37) 0)))))))
+     ((and (fx= ,mkind 6) (not (or (fx= ,op 196) (fx= ,op 197) (fx= ,op 210))))
+      (xav-amir-adr-cd-sib-load ,ins ,st ,cd0 ,sib-ok))
      (t (xav-amir-adr-cd-step ,ins ,prev-ins ,st ,cd0 (fxor ,rmask (fxshl ,wmask 16)) ,code-lbls))))
 
 ;; Advance packed R2-03 fields in slot-13 `cd` (`adr` 21..36, `ptr60` 37..52, sticky `k57..k59` 53..55) across one
@@ -586,14 +605,7 @@
                        (fxshl db 21) 0))
               (set-p (if (fx= (fxand (xav-cd-ptr60 cd) (fxor a0b sb)) 0) 0 (fxshl db 37))))
          (fxor (if (fx= (fxand cd clr) 0) cd (fxand cd (fxxor clr -1))) (fxor set-a set-p))))
-      ((40 42 44 120 187 246 247)
-       (let* ((rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1)) (fpm (at st 10))
-              (db (fxand (xav-bitm (xav-i1 ins)) 65487))
-              (clr (fxor (fxshl db 21) (fxshl db 37)))
-              (set-a (if (or (not (null (xav-fp-base-ea (xav-i2 ins) rsp framed fpm)))
-                             (not (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm))))
-                       (fxshl db 21) 0)))
-         (fxor (if (fx= (fxand cd clr) 0) cd (fxand cd (fxxor clr -1))) set-a)))
+      ((40 42 44 120 187 246 247) (xav-amir-adr-cd-sib-load ins st cd nil))
       ((80 84 93 132 260 271 272 383 396 397)
        (let* ((db (fxand (xav-bitm (xav-i1 ins)) 65487))
               (clr (fxor (fxshl db 21) (fxshl db 37))))
@@ -2162,7 +2174,7 @@
                 (xav-amir-raw-s-insts-p (cdr insts) ll fn-entries code-lbls))))
         ((fx= op 15)
          (let ((k (xav-lbl-key (xav-i2 ins))))
-           (and (or (has ll k) (has fn-entries k) (xav-amir-user-ns-p k "xjtbl_"))
+           (and (or (has ll k) (has fn-entries k) (xav-amir-user-ns-p k "xjtbl_") (xav-amir-user-ns-p k "xbx_dr_"))
                 (xav-amir-raw-s-insts-p (cdr insts) ll fn-entries code-lbls))))
         ((fx= op 16)
          (and (xav-amir-rrip-raw-lbl-p (xav-i2 ins) code-lbls)
