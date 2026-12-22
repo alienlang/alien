@@ -10,7 +10,7 @@
   (import zstd_fse :as f)
 
   ;; Packed i32 lookup table maps each 11-bit prefix to ((symbol << 8) | width), with optional cached fused
-  ;; 2-symbol tab2 (i32-vec 2048: nbBits | nbBytes<<6 | sym1<<8 | sym2<<16; legacy meta2 slot stays nil for Lean ABI).
+  ;; 3-symbol tab2 (i32-vec 2048: nbBits | s1<<6 | s2<<14 | s3<<22 | nbBytes<<30; legacy meta2 slot stays nil for Lean ABI).
   (struct Huff (depth i64) (tab (? (i32-vec 2048))) (tab2 (? (i32-vec 2048))) (meta2 (? (u8-vec 2048))))
 
   ;; An empty Huffman table prohibits treeless literals until initialized (zero heap allocation).
@@ -133,136 +133,89 @@
     (let ((tot (fx+ w1 w2)))
       (if (fx<= tot 11) (fxor tot 128) (fxor w1 64))))
 
-  ;; Packs fused 24-bit tab2 entry: nbBits(0..3) | (nbBytes<<6) | (s1<<8) | (s2<<16) via Lean-verified pack-tab2-meta.
-  (def- pack-tab2-entry ((s1 i64) (s2 i64) (w1 i64) (w2 i64)) -> i64
-    (fxor (pack-tab2-meta w1 w2) (fxor (fxshl s1 8) (fxshl s2 16))))
-
-  ;; 6-GPR-arg (`0` TLS, `0` calls, `0` spills), canonical two-pointer 16x-unrolled PWF leaf building fused `tab2`.
-  (def- build-tab2-loop ((src (&i32-vec 2048)) (ic i64) (jsw i64) (pl i64) (val i64) (dst (!i32-vec 2048))) -> (!i32-vec 2048)
-    (if (fx>= pl 4096)
-      (cond
-        ((fx>= pl 65536)
-         (let* ((k (fxand pl 2032))
-                ((d1 (!i32-vec 2048)) (i32-vec-set (i32-vec-set dst k val) (fx+ k 1) val))
-                ((d2 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d1 (fx+ k 2) val) (fx+ k 3) val))
-                ((d3 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d2 (fx+ k 4) val) (fx+ k 5) val))
-                ((d4 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d3 (fx+ k 6) val) (fx+ k 7) val))
-                ((d5 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d4 (fx+ k 8) val) (fx+ k 9) val))
-                ((d6 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d5 (fx+ k 10) val) (fx+ k 11) val))
-                ((d7 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d6 (fx+ k 12) val) (fx+ k 13) val))
-                ((d8 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d7 (fx+ k 14) val) (fx+ k 15) val)))
-           (build-tab2-loop src ic jsw (fx- pl 65520) val d8)))
-        ((fx>= pl 32768)
-         (let* ((k (fxand pl 2040))
-                ((d1 (!i32-vec 2048)) (i32-vec-set (i32-vec-set dst k val) (fx+ k 1) val))
-                ((d2 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d1 (fx+ k 2) val) (fx+ k 3) val))
-                ((d3 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d2 (fx+ k 4) val) (fx+ k 5) val))
-                ((d4 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d3 (fx+ k 6) val) (fx+ k 7) val)))
-           (build-tab2-loop src ic jsw (fx- pl 32760) val d4)))
-        ((fx>= pl 16384)
-         (let* ((k (fxand pl 2044))
-                ((d1 (!i32-vec 2048)) (i32-vec-set (i32-vec-set dst k val) (fx+ k 1) val))
-                ((d2 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d1 (fx+ k 2) val) (fx+ k 3) val)))
-           (build-tab2-loop src ic jsw (fx- pl 16380) val d2)))
-        ((fx>= pl 8192)
-         (let ((k (fxand pl 2046)))
-           (build-tab2-loop src ic jsw (fx- pl 8190) val (i32-vec-set (i32-vec-set dst k val) (fx+ k 1) val))))
-        (t
-         (build-tab2-loop src ic jsw (fx- pl 4095) val (i32-vec-set dst (fxand pl 2047) val))))
-      (let ((j (fxand jsw 4095))
-            (span1 (fxand (fxshr jsw 12) 4095)))
-        (if (fx< j span1)
-          (let* ((base (fxand ic 4095))
-                 (w1 (fxand (fxshr jsw 24) 15))
-                 (s1 (fxand (fxshr jsw 28) 255))
-                 (e2 (i32-vec-ref src (fxand (fxshl j w1) 2047)))
-                 (w2 (fxand e2 15))
-                 (ns2 (fxand (fxshr e2 8) 255))
-                 (e (pack-tab2-entry s1 ns2 w1 w2))
-                 (tot (fx+ w1 w2))
-                 (pos (fx+ base j)))
-            (cond
-              ((fx>= tot 11)
-               (build-tab2-loop src ic (fx+ jsw 1) 0 0 (i32-vec-set dst (fxand pos 2047) e)))
-              ((fx= tot 10)
-               (let ((k (fxand pos 2046)))
-                 (build-tab2-loop src ic (fx+ jsw 2) 0 0 (i32-vec-set (i32-vec-set dst k e) (fx+ k 1) e))))
-              ((fx= tot 9)
-               (let* ((k (fxand pos 2044))
-                      ((d1 (!i32-vec 2048)) (i32-vec-set (i32-vec-set dst k e) (fx+ k 1) e)))
-                 (build-tab2-loop src ic (fx+ jsw 4) 0 0 (i32-vec-set (i32-vec-set d1 (fx+ k 2) e) (fx+ k 3) e))))
-              (t
-               (let ((span2 (fxshl 1 (fx- 11 tot))))
-                 (build-tab2-loop src ic (fx+ jsw span2) (fxor pos (fxshl span2 12)) e dst)))))
-          (let ((i (fx+ (fxand ic 4095) span1)))
-            (if (fx>= i 2048)
-              dst
-              (let* ((e1 (i32-vec-ref src (fxand i 2047)))
-                     (nw1 (fxand e1 15))
-                     (ns1 (fxand (fxshr e1 8) 255))
-                     (e1only (fxor 64 (fxor (fxshl ns1 8) nw1))))
-                (if (or (fx<= nw1 0) (fx>= nw1 11))
-                  (build-tab2-loop src (fxor (fx+ i 1) (fxand ic -4096)) 0 0 0 (i32-vec-set dst (fxand i 2047) e1only))
-                  (let* ((cut (fxshr ic 12))
-                         (cw (if (fx> cut 0) (fxand (i32-vec-ref src (fxand (fx- cut 1) 2047)) 15) 0)))
-                    (if (and (fx> cw 0) (fx<= cw (fx- 11 nw1)))
-                      (let ((nc (fx- cut (fxshl 1 (fx- 11 cw)))))
-                        (build-tab2-loop src (fxor i (fxshl (if (fx< nc 0) 0 nc) 12)) 0 0 0 dst))
-                      (let* ((nspan1 (fxshl 1 (fx- 11 nw1)))
-                             (jcut (fxshr cut nw1))
-                             (nic (fxor i (fxshl cut 12)))
-                             (njsw (fxor jcut (fxor (fxshl nspan1 12) (fxor (fxshl nw1 24) (fxshl ns1 28))))))
-                        (cond
-                          ((fx= jcut 0) (build-tab2-loop src nic njsw 0 0 dst))
-                          ((fx= jcut 1) (build-tab2-loop src nic njsw 0 0 (i32-vec-set dst (fxand i 2047) e1only)))
-                          ((fx= jcut 2)
-                           (let ((k (fxand i 2046)))
-                             (build-tab2-loop src nic njsw 0 0 (i32-vec-set (i32-vec-set dst k e1only) (fx+ k 1) e1only))))
-                          ((fx= jcut 4)
-                           (let* ((k (fxand i 2044))
-                                  ((d1 (!i32-vec 2048)) (i32-vec-set (i32-vec-set dst k e1only) (fx+ k 1) e1only)))
-                             (build-tab2-loop src nic njsw 0 0 (i32-vec-set (i32-vec-set d1 (fx+ k 2) e1only) (fx+ k 3) e1only))))
-                          (t (build-tab2-loop src nic njsw (fxor i (fxshl jcut 12)) e1only dst))))))))))))))
-
-  ;; Compact tab2 builder for one-shot Huff/dictionary warmup (keeps standalone z/decompress -Os minimal).
-  (def- build-tab2-compact ((src (&i32-vec 2048)) (i i64) (base i64) (j i64) (span1 i64)
-                            (s1 i64) (w1 i64) (val i64) (left i64) (dst (!i32-vec 2048))) -> (!i32-vec 2048)
+  ;; 5-GPR-arg (`0` TLS, `0` calls), 16x-unrolled PWF leaf building fused 32-bit 3-symbol `tab2` from 11-bit `src`:
+  ;; layout: nbBits(0..3) | 0(4..5) | s1(6..13) | s2(14..21) | s3(22..29) | nbBytes(30..31, signed i32: 1..3).
+  (def- build-tab3-loop ((src (&i32-vec 2048)) (pos i64) (val i64) (left i64) (dst (!i32-vec 2048))) -> (!i32-vec 2048)
     (cond
+      ((fx>= left 16)
+       (let* ((k (fxand pos 2032))
+              ((d1 (!i32-vec 2048)) (i32-vec-set (i32-vec-set dst k val) (fx+ k 1) val))
+              ((d2 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d1 (fx+ k 2) val) (fx+ k 3) val))
+              ((d3 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d2 (fx+ k 4) val) (fx+ k 5) val))
+              ((d4 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d3 (fx+ k 6) val) (fx+ k 7) val))
+              ((d5 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d4 (fx+ k 8) val) (fx+ k 9) val))
+              ((d6 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d5 (fx+ k 10) val) (fx+ k 11) val))
+              ((d7 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d6 (fx+ k 12) val) (fx+ k 13) val))
+              ((d8 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d7 (fx+ k 14) val) (fx+ k 15) val)))
+         (build-tab3-loop src (fx+ pos 16) val (fx- left 16) d8)))
       ((fx> left 0)
-       (build-tab2-compact src (fx+ i 1) base j span1 s1 w1 val (fx- left 1) (i32-vec-set dst (fxand i 2047) val)))
-      ((fx< j span1)
-       (let* ((e2 (i32-vec-ref src (fxand (fxshl j w1) 2047)))
-              (w2 (fxand e2 15)) (ns2 (fxand (fxshr e2 8) 255))
-              (e (pack-tab2-entry s1 ns2 w1 w2)) (tot (fx+ w1 w2))
-              (span2 (if (fx< tot 11) (fxshl 1 (fx- 11 tot)) 1)))
-         (build-tab2-compact src (fx+ base j) base (fx+ j span2) span1 s1 w1 e span2 dst)))
-      ((fx>= i 2048) dst)
-      (t (let* ((e1 (i32-vec-ref src (fxand i 2047)))
-                (nw1 (fxand e1 15)) (ns1 (fxand (fxshr e1 8) 255)))
-           (if (fx>= nw1 11)
-             (build-tab2-compact src (fx+ i 1) (fx+ i 1) 0 0 0 0 0 0
-                                 (i32-vec-set dst (fxand i 2047) (fxor 64 (fxor (fxshl ns1 8) nw1))))
-             (build-tab2-compact src i i 0 (fxshl 1 (fx- 11 nw1)) ns1 nw1 0 0 dst))))))
+       (build-tab3-loop src (fx+ pos 1) val (fx- left 1) (i32-vec-set dst (fxand pos 2047) val)))
+      ((fx>= pos 2048) dst)
+      (t
+       (let* ((e1 (i32-vec-ref src (fxand pos 2047)))
+              (w1 (fxand e1 15))
+              (s1 (fxand (fxshr e1 8) 255))
+              (v1 (fxor 1073741824 (fxor (fxshl s1 6) w1))))
+         (if (or (fx<= w1 0) (fx>= w1 11))
+           (build-tab3-loop src (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v1))
+           (let* ((e2 (i32-vec-ref src (fxand (fxshl pos w1) 2047)))
+                  (w2 (fxand e2 15))
+                  (s2 (fxand (fxshr e2 8) 255))
+                  (tot2 (fx+ w1 w2)))
+             (cond
+               ((or (fx<= w2 0) (fx> tot2 11))
+                (build-tab3-loop src (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v1)))
+               ((fx= tot2 11)
+                (let ((v2 (fxor -2147483648 (fxor (fxshl s2 14) (fxor (fxshl s1 6) 11)))))
+                  (build-tab3-loop src (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v2))))
+               (t
+                (let* ((e3 (i32-vec-ref src (fxand (fxshl pos tot2) 2047)))
+                       (w3 (fxand e3 15))
+                       (s3 (fxand (fxshr e3 8) 255))
+                       (tot3 (fx+ tot2 w3)))
+                  (if (or (fx<= w3 0) (fx> tot3 11))
+                    (let ((v2 (fxor -2147483648 (fxor (fxshl s2 14) (fxor (fxshl s1 6) tot2)))))
+                      (build-tab3-loop src (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v2)))
+                    (let ((v3 (fxor -1073741824 (fxor (fxshl s3 22) (fxor (fxshl s2 14) (fxor (fxshl s1 6) tot3)))))
+                          (sh3 (fx- 11 tot3)))
+                      (cond
+                        ((fx= sh3 0)
+                         (build-tab3-loop src (fx+ pos 1) 0 0 (i32-vec-set dst (fxand pos 2047) v3)))
+                        ((fx= sh3 1)
+                         (let ((k (fxand pos 2046)))
+                           (build-tab3-loop src (fx+ pos 2) 0 0 (i32-vec-set (i32-vec-set dst k v3) (fx+ k 1) v3))))
+                        ((fx= sh3 2)
+                         (let* ((k (fxand pos 2044))
+                                ((d1 (!i32-vec 2048)) (i32-vec-set (i32-vec-set dst k v3) (fx+ k 1) v3)))
+                           (build-tab3-loop src (fx+ pos 4) 0 0 (i32-vec-set (i32-vec-set d1 (fx+ k 2) v3) (fx+ k 3) v3))))
+                        ((fx= sh3 3)
+                         (let* ((k (fxand pos 2040))
+                                ((d1 (!i32-vec 2048)) (i32-vec-set (i32-vec-set dst k v3) (fx+ k 1) v3))
+                                ((d2 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d1 (fx+ k 2) v3) (fx+ k 3) v3))
+                                ((d3 (!i32-vec 2048)) (i32-vec-set (i32-vec-set d2 (fx+ k 4) v3) (fx+ k 5) v3)))
+                           (build-tab3-loop src (fx+ pos 8) 0 0 (i32-vec-set (i32-vec-set d3 (fx+ k 6) v3) (fx+ k 7) v3))))
+                        (t
+                         (build-tab3-loop src pos v3 (fxshl 1 sh3) dst))))))))))))))
 
-  ;; Builds fused 24-bit (!i32-vec 2048) 2-symbol lookup table for one-shot Huff/dictionary callers.
+  ;; Builds fused 32-bit (!i32-vec 2048) 3-symbol lookup table for one-shot Huff/dictionary callers.
   (def- build-tab2 ((src (&i32-vec 2048)) (i i64) (dst (!i32-vec 2048))) -> (!i32-vec 2048)
-    (build-tab2-compact src i i 0 0 0 0 0 0 dst))
+    (build-tab3-loop src i 0 0 dst))
 
   ;; Masked u64-to-fixnum narrowing helper (mask <= 2^60 - 1 proves fixnump at compile time).
   (defmacro u64-fx (e mask)
     `(let ((u# (u64-and ,e ,mask))) (if (fixnump u#) u# 0)))
 
-  ;; One single-stream X2 lookup/store step on fused 24-bit tab2 using u64-rotr (0 and-3, 1 scratch GPR).
+  ;; One single-stream X3 lookup/store step on fused 32-bit 3-symbol tab2 (zero-extended u32 load, 0 and-3).
   (defmacro decode-lane-x2-step (table out b op nb nop nout body)
     `(let* ((k# (fxand (u64-fx (u64-shr ,b 53) 2047) 2047))
             (e# (u64-and (u64 (i32-vec-ref ,table k#)) 4294967295))
             (,nb (u64-shl ,b (u64-and e# 63)))
-            (r# (u64-rotr e# 8))
-            ((,nout !u8-vec) (u8-vec-set-u16 ,out ,op (u64-fx r# 65535)))
-            (,nop (fx+ ,op (u64-fx (u64-shr r# 62) 3))))
+            (s# (u64-shr e# 6))
+            ((,nout !u8-vec) (u8-vec-set-u32 ,out ,op (u64-fx s# 67108863)))
+            (,nop (fx+ ,op (u64-fx (u64-shr s# 24) 3))))
        ,body))
 
-  ;; 5-lookup/refill (5-10 symbols, max 55 bits) single-stream X2 on fused tab2 with monotone bit-cursor refill.
+  ;; 5-lookup/refill (5-15 symbols, max 55 bits) single-stream X3 on fused tab2 with monotone bit-cursor refill.
   (defmacro decode-lane-x2-5 (source table out cur op ncur nop nout body)
     `(let ((b0# (u64-or (u64-shl (bytes-u64-at ,source (fxshr ,cur 3)) (u64-and (u64-xor (u64 ,cur) 7) 7)) 1)))
        (decode-lane-x2-step ,table ,out b0# ,op b1# op1# o1#
@@ -273,28 +226,28 @@
                  (let ((,ncur (fx- ,cur (i64-ctz b5#))))
                    ,body))))))))
 
-  ;; One 4-stream X2 step on fused 24-bit tab2: 3-pipe parallel L1D loads, u64-rotr, 0 and-3, 0 BCE, 0 spills.
+  ;; One 4-stream X3 step on fused 32-bit 3-symbol tab2: 2+2 paired L1D loads, u32 store, 12 live GPRs (0 BCE, 0 step spills).
   (defmacro decode-quad-step (table out bA bC bD bE oa oc od oe nbA nbC nbD nbE noa noc nod noe nout body)
     `(let* ((kA# (fxand (u64-fx (u64-shr ,bA 53) 2047) 2047))
             (kC# (fxand (u64-fx (u64-shr ,bC 53) 2047) 2047))
-            (kD# (fxand (u64-fx (u64-shr ,bD 53) 2047) 2047))
             (eA# (u64-and (u64 (i32-vec-ref ,table kA#)) 4294967295))
             (eC# (u64-and (u64 (i32-vec-ref ,table kC#)) 4294967295))
-            (eD# (u64-and (u64 (i32-vec-ref ,table kD#)) 4294967295))
-            (,nbA (u64-shl ,bA (u64-and eA# 63))) (rA# (u64-rotr eA# 8))
-            ((o1# !u8-vec) (u8-vec-set-u16 ,out ,oa (u64-fx rA# 65535)))
-            (,noa (fx+ ,oa (u64-fx (u64-shr rA# 62) 3)))
+            (,nbA (u64-shl ,bA (u64-and eA# 63))) (sA# (u64-shr eA# 6))
+            ((o1# !u8-vec) (u8-vec-set-u32 ,out ,oa (u64-fx sA# 67108863)))
+            (,noa (fx+ ,oa (u64-fx (u64-shr sA# 24) 3)))
+            (,nbC (u64-shl ,bC (u64-and eC# 63))) (sC# (u64-shr eC# 6))
+            ((o2# !u8-vec) (u8-vec-set-u32 o1# ,oc (u64-fx sC# 67108863)))
+            (,noc (fx+ ,oc (u64-fx (u64-shr sC# 24) 3)))
+            (kD# (fxand (u64-fx (u64-shr ,bD 53) 2047) 2047))
             (kE# (fxand (u64-fx (u64-shr ,bE 53) 2047) 2047))
+            (eD# (u64-and (u64 (i32-vec-ref ,table kD#)) 4294967295))
             (eE# (u64-and (u64 (i32-vec-ref ,table kE#)) 4294967295))
-            (,nbC (u64-shl ,bC (u64-and eC# 63))) (rC# (u64-rotr eC# 8))
-            ((o2# !u8-vec) (u8-vec-set-u16 o1# ,oc (u64-fx rC# 65535)))
-            (,noc (fx+ ,oc (u64-fx (u64-shr rC# 62) 3)))
-            (,nbD (u64-shl ,bD (u64-and eD# 63))) (rD# (u64-rotr eD# 8))
-            ((o3# !u8-vec) (u8-vec-set-u16 o2# ,od (u64-fx rD# 65535)))
-            (,nod (fx+ ,od (u64-fx (u64-shr rD# 62) 3)))
-            (,nbE (u64-shl ,bE (u64-and eE# 63))) (rE# (u64-rotr eE# 8))
-            ((,nout !u8-vec) (u8-vec-set-u16 o3# ,oe (u64-fx rE# 65535)))
-            (,noe (fx+ ,oe (u64-fx (u64-shr rE# 62) 3))))
+            (,nbD (u64-shl ,bD (u64-and eD# 63))) (sD# (u64-shr eD# 6))
+            ((o3# !u8-vec) (u8-vec-set-u32 o2# ,od (u64-fx sD# 67108863)))
+            (,nod (fx+ ,od (u64-fx (u64-shr sD# 24) 3)))
+            (,nbE (u64-shl ,bE (u64-and eE# 63))) (sE# (u64-shr eE# 6))
+            ((,nout !u8-vec) (u8-vec-set-u32 o3# ,oe (u64-fx sE# 67108863)))
+            (,noe (fx+ ,oe (u64-fx (u64-shr sE# 24) 3))))
        ,body))
 
   ;; 4-way interleaved 5-lookup/refill on fused tab2 with monotone bit-cursor refill (0 bounds checks, 0 or-7).
@@ -314,36 +267,51 @@
                         (,nep (fx- ,ep (i64-ctz bE5#))))
                    ,body))))))))
 
-  ;; Single-lane 5-symbol/refill zero-BCE X1 helper on normalized 11-bit ((sym << 8) | width) htab;
-  ;; packs 4 symbols into one u32 store + 1 u8 store with monotone bit-cursor refill (0 BCE, 0 spills).
-  (defmacro decode-x1-lane5 (source table out cur op ncur nout body)
-    `(let* ((b0# (u64-or (u64-shl (bytes-u64-at ,source (fxshr ,cur 3)) (u64-and (u64-xor (u64 ,cur) 7) 7)) 1))
-            (k0# (fxand (u64-fx (u64-shr b0# 53) 2047) 2047))
-            (e0# (i32-vec-ref ,table k0#)) (b1# (u64-shl b0# (u64 (fxand e0# 63))))
-            (w0# (u64-shr (u64-and (u64 e0#) 4294967295) 8))
-            (k1# (fxand (u64-fx (u64-shr b1# 53) 2047) 2047))
-            (e1# (i32-vec-ref ,table k1#)) (b2# (u64-shl b1# (u64 (fxand e1# 63))))
-            (w1# (u64-or w0# (u64-and (u64 e1#) 65280)))
-            (k2# (fxand (u64-fx (u64-shr b2# 53) 2047) 2047))
-            (e2# (i32-vec-ref ,table k2#)) (b3# (u64-shl b2# (u64 (fxand e2# 63))))
-            (w2# (u64-or w1# (u64-shl (u64-and (u64 e2#) 65280) 8)))
-            (k3# (fxand (u64-fx (u64-shr b3# 53) 2047) 2047))
-            (e3# (i32-vec-ref ,table k3#)) (b4# (u64-shl b3# (u64 (fxand e3# 63))))
-            (v# (u64-fx (u64-or w2# (u64-shl (u64-and (u64 e3#) 65280) 16)) 4294967295))
-            ((o4# !u8-vec) (u8-vec-set-u32 ,out ,op v#))
-            (k4# (fxand (u64-fx (u64-shr b4# 53) 2047) 2047))
-            (e4# (i32-vec-ref ,table k4#)) (b5# (u64-shl b4# (u64 (fxand e4# 63))))
-            ((,nout !u8-vec) (u8-vec-set o4# (fx+ ,op 4) (fxand (fxshr e4# 8) 255)))
-            (,ncur (fx- ,cur (i64-ctz b5#))))
+  ;; 2-lane 5-symbol/refill zero-BCE X1 helper on normalized 11-bit ((sym << 8) | width) htab:
+  ;; 2-way parallel tab preloads, packs 4 symbols/lane into u32 + 1 u8 store (0 BCE, 0 step spills).
+  (defmacro decode-x1-pair5 (source table out curA curC opA opC ncurA ncurC nout body)
+    `(let* ((bA0# (u64-or (u64-shl (bytes-u64-at ,source (fxshr ,curA 3)) (u64-and (u64-xor (u64 ,curA) 7) 7)) 1))
+            (bC0# (u64-or (u64-shl (bytes-u64-at ,source (fxshr ,curC 3)) (u64-and (u64-xor (u64 ,curC) 7) 7)) 1))
+            (kA0# (fxand (u64-fx (u64-shr bA0# 53) 2047) 2047))
+            (kC0# (fxand (u64-fx (u64-shr bC0# 53) 2047) 2047))
+            (eA0# (i32-vec-ref ,table kA0#)) (eC0# (i32-vec-ref ,table kC0#))
+            (bA1# (u64-shl bA0# (u64 (fxand eA0# 63)))) (wA0# (u64-shr (u64-and (u64 eA0#) 4294967295) 8))
+            (bC1# (u64-shl bC0# (u64 (fxand eC0# 63)))) (wC0# (u64-shr (u64-and (u64 eC0#) 4294967295) 8))
+            (kA1# (fxand (u64-fx (u64-shr bA1# 53) 2047) 2047))
+            (kC1# (fxand (u64-fx (u64-shr bC1# 53) 2047) 2047))
+            (eA1# (i32-vec-ref ,table kA1#)) (eC1# (i32-vec-ref ,table kC1#))
+            (bA2# (u64-shl bA1# (u64 (fxand eA1# 63)))) (wA1# (u64-or wA0# (u64-and (u64 eA1#) 65280)))
+            (bC2# (u64-shl bC1# (u64 (fxand eC1# 63)))) (wC1# (u64-or wC0# (u64-and (u64 eC1#) 65280)))
+            (kA2# (fxand (u64-fx (u64-shr bA2# 53) 2047) 2047))
+            (kC2# (fxand (u64-fx (u64-shr bC2# 53) 2047) 2047))
+            (eA2# (i32-vec-ref ,table kA2#)) (eC2# (i32-vec-ref ,table kC2#))
+            (bA3# (u64-shl bA2# (u64 (fxand eA2# 63)))) (wA2# (u64-or wA1# (u64-shl (u64-and (u64 eA2#) 65280) 8)))
+            (bC3# (u64-shl bC2# (u64 (fxand eC2# 63)))) (wC2# (u64-or wC1# (u64-shl (u64-and (u64 eC2#) 65280) 8)))
+            (kA3# (fxand (u64-fx (u64-shr bA3# 53) 2047) 2047))
+            (kC3# (fxand (u64-fx (u64-shr bC3# 53) 2047) 2047))
+            (eA3# (i32-vec-ref ,table kA3#)) (eC3# (i32-vec-ref ,table kC3#))
+            (bA4# (u64-shl bA3# (u64 (fxand eA3# 63))))
+            (vA# (u64-fx (u64-or wA2# (u64-shl (u64-and (u64 eA3#) 65280) 16)) 4294967295))
+            ((o1# !u8-vec) (u8-vec-set-u32 ,out ,opA vA#))
+            (bC4# (u64-shl bC3# (u64 (fxand eC3# 63))))
+            (vC# (u64-fx (u64-or wC2# (u64-shl (u64-and (u64 eC3#) 65280) 16)) 4294967295))
+            ((o2# !u8-vec) (u8-vec-set-u32 o1# ,opC vC#))
+            (kA4# (fxand (u64-fx (u64-shr bA4# 53) 2047) 2047))
+            (kC4# (fxand (u64-fx (u64-shr bC4# 53) 2047) 2047))
+            (eA4# (i32-vec-ref ,table kA4#)) (eC4# (i32-vec-ref ,table kC4#))
+            (bA5# (u64-shl bA4# (u64 (fxand eA4# 63))))
+            ((o3# !u8-vec) (u8-vec-set o2# (fx+ ,opA 4) (fxand (fxshr eA4# 8) 255)))
+            (bC5# (u64-shl bC4# (u64 (fxand eC4# 63))))
+            ((,nout !u8-vec) (u8-vec-set o3# (fx+ ,opC 4) (fxand (fxshr eC4# 8) 255)))
+            (,ncurA (fx- ,curA (i64-ctz bA5#)))
+            (,ncurC (fx- ,curC (i64-ctz bC5#))))
        ,body))
 
-  ;; Spill-free 4-stream X1 20B/iter decoder: retires each lane's (b, w) scratch registers before starting the next lane.
+  ;; Paired 2+2 4-stream X1 20B/iter decoder: 2-way parallel L1D preloads with <= 10 live GPRs (0 step spills).
   (defmacro decode-quad-x1-5 (source table out oa oc od oe ap cp dp ep nap ncp ndp nep nout body)
-    `(decode-x1-lane5 ,source ,table ,out ,ap ,oa ,nap o1#
-       (decode-x1-lane5 ,source ,table o1# ,cp ,oc ,ncp o2#
-         (decode-x1-lane5 ,source ,table o2# ,dp ,od ,ndp o3#
-           (decode-x1-lane5 ,source ,table o3# ,ep ,oe ,nep ,nout
-             ,body)))))
+    `(decode-x1-pair5 ,source ,table ,out ,ap ,cp ,oa ,oc ,nap ,ncp o2#
+       (decode-x1-pair5 ,source ,table o2# ,dp ,ep ,od ,oe ,ndp ,nep ,nout
+         ,body)))
 
   ;; Register-lean 1-lane X1 decoder on normalized 11-bit ((sym << 8) | width) table.
   (defmacro decode-lane-x1 (source table out cur op ncur nout body)
@@ -416,14 +384,14 @@
            ((o1 !u8-vec) (u8-vec-set-u32 out (fx- u 8) (fx+ cur 57))))
       (u8-vec-set-u32 o1 (fx- u 4) pos)))
 
-  ;; 7-param single-stream X2 inner loop on fused 8 KiB tab2 (hoisted cap16 proves all 5 u16 stores 0-BCE in m4b).
-  (def- u8-x2-one-loop ((s str) (floor7 i64) (cur i64) (tab2 (&i32-vec 2048))
-                        (pos i64) (lim10 i64) (out !u8-vec)) -> !u8-vec
+  ;; 6-GPR-arg single-stream X3 inner loop on fused 8 KiB tab2 (lf = lim16 | floor7<<28; cap20 proves all 5 u32 stores 0-BCE).
+  (def- u8-x2-one-loop ((s str) (lf i64) (cur i64) (tab2 (&i32-vec 2048))
+                        (pos i64) (out !u8-vec)) -> !u8-vec
     (let* ((p0 (fxand pos 134217727))
-           (cap16 (fx- (u8-vec-len out) 16)))
-      (if (and (fx<= p0 lim10) (fx<= p0 cap16) (fx>= cur (fxand floor7 1073741823)))
+           (cap20 (fx- (u8-vec-len out) 20)))
+      (if (and (fx<= p0 (fxand lf 134217727)) (fx<= p0 cap20) (fx>= cur (fxand (fxshr lf 28) 1073741823)))
         (decode-lane-x2-5 s tab2 out cur p0 c1 pos1 o1
-          (u8-x2-one-loop s floor7 c1 tab2 pos1 lim10 o1))
+          (u8-x2-one-loop s lf c1 tab2 pos1 o1))
         (u8-x2-one-exit out (fxand cur 1073741823) p0))))
 
   ;; Single-stream u64 1-symbol loop writing 4 bytes per reload directly into out !u8-vec down to < 4 bytes left.
@@ -440,19 +408,19 @@
           (t
            (u8-res-refill s end (fx- floor64 64) cur depth tab (fx- limit pos) pos out))))))
 
-  ;; Single-stream u64 2-symbol loop writing 5-10 bytes per reload, handing off its < 10B tail to u8-x1-one.
+  ;; Single-stream u64 3-symbol loop writing 5-15 bytes per reload, handing off its < 16B tail to u8-x1-one.
   (def- u8-x2-one ((s str) (end i64) (floor64 i64) (cur i64) (tab2 (&i32-vec 2048))
                    (depth i64) (orig (&i32-vec 2048)) (pos i64) (limit i64) (out !u8-vec)) -> !u8-vec
-    (let* ((lim10 (fx- limit 10))
-           (floor7 (let ((f0 (fx- floor64 111))) (if (fx< f0 55) 55 f0)))
+    (let* ((lim16 (fx- limit 16))
+           (floor7 (let ((f0 (fx- floor64 105))) (if (fx< f0 55) 55 f0)))
            (cur57 (fx- cur 57))
            (slim64 (fx- (fxshl (len s) 3) 57)))
-      (if (or (fx> lim10 (fx- (u8-vec-len out) 74))
-              (fx< pos 0) (fx< lim10 0) (fx> pos lim10) (fx> lim10 134217717)
+      (if (or (fx> lim16 (fx- (u8-vec-len out) 74))
+              (fx< pos 0) (fx< lim16 0) (fx> pos lim16) (fx> lim16 134217711)
               (fx> floor7 1073741823) (fx< cur 112) (fx< cur57 floor7)
               (fx> cur57 slim64) (fx>= cur 1073741824))
         (u8-x1-one s end floor64 cur orig depth pos limit out)
-        (let* (((o1 !u8-vec) (u8-x2-one-loop s (fxand floor7 1073741823) cur57 tab2 pos lim10 out))
+        (let* (((o1 !u8-vec) (u8-x2-one-loop s (fxor lim16 (fxshl (fxand floor7 1073741823) 28)) cur57 tab2 pos out))
                (u (u8-vec-len o1))
                (c1 (u8-vec-u32-at o1 (fx- u 8)))
                (p1 (u8-vec-u32-at o1 (fx- u 4))))
@@ -503,13 +471,14 @@
            ((o7 !u8-vec) (u8-vec-set-u32 o6 (fx- u 8) (fxand ode 134217727))))
       (u8-vec-set-u32 o7 (fx- u 4) (fxshr ode 27))))
 
-  ;; Tail-recursive, zero-BCE, 12-param 4-stream X1 Huffman decoder (20 bytes/iter, 0 spills).
+  ;; Tail-recursive, zero-BCE, 12-param paired-2x2 4-stream X1 Huffman decoder (20 bytes/iter, 0 step spills).
   (def- quad4-x1 ((s str) (tab (&i32-vec 2048)) (left i64) (se i64) (ac64 i64) (de64 i64)
                   (ap i64) (cp i64) (dp i64) (ep i64) (oa i64) (out !u8-vec)) -> !u8-vec
-    (let* ((sa (fx- se (fx* left 3)))
+    (let* ((cap8 (fx- (u8-vec-len out) 8))
+           (sa (fx- se (fx* left 3)))
            (oa0 (fxand oa 134217727)) (oc (fxand (fx+ oa0 left) 134217727))
            (od (fxand (fx+ oc left) 134217727)) (oe (fxand (fx+ od left) 134217727)))
-      (if (and (fx<= oa0 sa) (fx<= oa0 se) (fx<= oc se) (fx<= od se) (fx<= oe se)
+      (if (and (fx<= oa0 sa) (fx<= oa0 cap8) (fx<= oc cap8) (fx<= od cap8) (fx<= oe cap8)
                (fx>= ap (fxand ac64 1073741823)) (fx>= cp (fxand (fxshr ac64 30) 1073741823))
                (fx>= dp (fxand de64 1073741823)) (fx>= ep (fxand (fxshr de64 30) 1073741823)))
         (decode-quad-x1-5 s tab out oa0 oc od oe ap cp dp ep ap1 cp1 dp1 ep1 o5
@@ -520,19 +489,20 @@
 
   ;; Pre-biased (-57) stream floor stop ensuring >= 0 post-step cursor and in-bounds bytes-u64-at across floor.
   (def- stop57 ((pos i64) (has-x2 bool)) -> i64
-    (let ((v (fx- (fxshl pos 3) (if has-x2 37 52)))
+    (let ((v (fx- (fxshl pos 3) (if has-x2 26 52)))
           (m (if has-x2 110 55)))
       (if (fx< v m) m v)))
 
-  ;; Tail-recursive, zero-BCE, double-refill (10-step, up to 20B/stream/iter) 4-stream X2 Huffman decoder.
+  ;; Tail-recursive, zero-BCE, double-refill (10-step, up to 30B/stream/iter) 4-stream X3 Huffman decoder (0 step spills).
   (def- quad4-x2 ((s str) (tab2 (&i32-vec 2048)) (left i64) (se i64) (ac64 i64) (de64 i64)
                   (ap i64) (cp i64) (dp i64) (ep i64)
                   (oa i64) (oc i64) (od i64) (oe i64) (out !u8-vec)) -> !u8-vec
     (let* ((sd (fx- se left)) (sc (fx- sd left)) (sa (fx- sc left))
+           (cap32 (fx- (u8-vec-len out) 32))
            (cap20 (fx- (u8-vec-len out) 20))
            (oa0 (fxand oa 134217727)) (oc0 (fxand oc 134217727))
            (od0 (fxand od 134217727)) (oe0 (fxand oe 134217727)))
-      (if (and (fx<= oa0 sa) (fx<= oc0 sc) (fx<= od0 sd) (fx<= oe0 se)
+      (if (and (fx<= oa0 sa) (fx<= oa0 cap32) (fx<= oc0 sc) (fx<= od0 sd) (fx<= oe0 se)
                (fx>= ap (fxand ac64 1073741823)) (fx>= cp (fxand (fxshr ac64 30) 1073741823))
                (fx>= dp (fxand de64 1073741823)) (fx>= ep (fxand (fxshr de64 30) 1073741823)))
         (decode-quad-x2-4p s tab2 out ap cp dp ep oa0 oc0 od0 oe0 ap1 cp1 dp1 ep1 oa1r oc1r od1r oe1r omid
@@ -540,7 +510,7 @@
                 (od1 (fxand od1r 134217727)) (oe1 (fxand oe1r 134217727)))
             (if (and (fx<= oa1 cap20) (fx<= oc1 cap20) (fx<= od1 cap20) (fx<= oe1 cap20))
               (decode-quad-x2-4p s tab2 omid ap1 cp1 dp1 ep1 oa1 oc1 od1 oe1 ap2 cp2 dp2 ep2 oa2 oc2 od2 oe2 o8
-                (quad4-x2 s tab2 left se ac64 de64 ap2 cp2 dp2 ep2 oa2 oc2 od2 oe2 o8))
+                (quad4-x2 s tab2 left se ac64 de64 ap2 cp2 dp2 ep2 (fxand oa2 134217727) oc2 od2 oe2 o8))
               (quad4-exit omid (fxand ap1 1073741823) (fxand cp1 1073741823)
                           (fxand dp1 1073741823) (fxand ep1 1073741823)
                           (fxor oa1 (fxshl oc1 27)) (fxor od1 (fxshl oe1 27))))))
@@ -606,7 +576,7 @@
                (small-four-u8 s a c d e end ap cp dp ep depth tab left last n lbase buf0))
               (t
                (let* ((end-off (fx+ lbase n))
-                      (min-k (if has-x2 20 5))
+                      (min-k (if has-x2 31 5))
                       (se (fx- end-off min-k))
                       (ac (fxor a (fxshl c 28))) (de (fxor d (fxshl e 28)))
                       (ed (fxor end (fxshl depth 28))) (ll (fxor left (fxshl last 25)))
@@ -620,11 +590,11 @@
                       ((buf !u8-vec) (ensure-lit-buf buf0 (fx+ end-off 128))))
                  (if (or (fx< a 7) (fx< c 7) (fx< d 7) (fx< e 7)
                          (fx< left min-k) (fx> left 16777216) (fx< last min-k) (fx> last left)
-                         (fx< se 0) (fx> se 134217707) (fx> end-off 134217727) (fx>= e 134217720)
+                         (fx< se 0) (fx> se 134217695) (fx> end-off 134217727) (fx>= e 134217720)
                          (fx< ap57 a57) (fx< cp57 c57) (fx< dp57 d57) (fx< ep57 e57)
                          (fx> ap57 slim64) (fx> cp57 slim64) (fx> dp57 slim64) (fx> ep57 slim64)
                          (fx> (fx* left 3) n)
-                         (fx> se (fx- (u8-vec-len buf) 84)))
+                         (fx> se (fx- (u8-vec-len buf) 96)))
                    (quad4-tails-u8 s has-x2 tab2 tab ac de ed ll lbase ap cp dp ep
                                    (fxor oa0 (fxshl oc0 27)) (fxor od0 (fxshl oe0 27)) buf)
                    (let* (((o0 !u8-vec) (if has-x2
@@ -680,7 +650,7 @@
                            (let* ((cached (huff-tab2 tree))
                                   (w5-ok (fx<= (fxand (i32-vec-ref tab 1536) 15) 5))
                                   (want-x2 (and (null cached) w5-ok
-                                                (or (fx>= n 4096) (and (fx= kind 3) (fx>= n 768)))
+                                                (or (fx>= n 4096) (and (fx= kind 3) (fx>= n 2048)))
                                                 (or (fx= fmt 0) (fx< r 134217720))))
                                   (tree2 (if want-x2
                                            (let (((t2 (i32-vec 2048)) (build-tab2 tab 0 (i32-vec-make 2048 0))))
@@ -874,9 +844,9 @@
                            (floor (fxshl wq 3))
                            (first (fx- cur lg))
                            (second (fx- first lg)))
-                      (if (or (fx< lg 0) (fx< dq 0) (fx< r 4) (fx< cur 0) (fx< second floor))
+                      (if (or (fx< lg 0) (fx< dq 0) (fx< (len s) 4) (fx< cur 0) (fx< second floor))
                         (i32-vec-set fs0 255 -1)
-                        (weight-loop-wksp s (fx- r 4) floor second
+                        (weight-loop-wksp s (fx- (len s) 4) floor second
                                           (fxor (f/bits-at s r first lg) (fxshl (f/bits-at s r second lg) 8)) fs0)))
                     (direct-wksp s q 0 dn fscr)))
                  (cnt (i32-vec-ref fs1 255)))
@@ -940,7 +910,7 @@
                    (if (fx<= depth 0)
                      (stamp-hdr-wksp fscr 21 0 0 0 0 0 hs-clean)
                      (let* ((w5-ok (fx= (i32-vec-ref fscr 276) depth))
-                            (want-x2 (and (not has-x2) w5-ok (fx>= n 768) (or (fx= fmt 0) (fx< r 134217720))))
+                            (want-x2 (and (not has-x2) w5-ok (fx>= n 2048) (or (fx= fmt 0) (fx< r 134217720))))
                             (nhs (if want-x2 (fxor depth 80) hs-clean)))
                        (stamp-hdr-wksp fscr 0 kind fmt hs (fx+ hs k) n nhs))))))))))))
 
@@ -951,11 +921,11 @@
         htab
         (fill-htab-loop fscr (fxshl (fxand (i32-vec-ref fscr 278) 255) 9) 0 0 htab))))
 
-  ;; Materializes fused 24-bit htab2 (!i32-vec 2048) in-place when parse-literals-hdr-wksp set need_htab2 (bit 6), 0 allocs.
+  ;; Materializes fused 32-bit 3-symbol htab2 (!i32-vec 2048) in-place when parse-literals-hdr-wksp set need_htab2 (bit 6), 0 allocs.
   (def build-huff-tab2-wksp ((hstate i64) (htab (&i32-vec 2048)) (htab2 (!i32-vec 2048))) -> (!i32-vec 2048)
     (if (fx= (fxand hstate 64) 0)
       htab2
-      (build-tab2-loop htab 8388608 0 0 0 htab2)))
+      (build-tab3-loop htab 0 0 0 htab2)))
 
   ;; Copies 2048 i32 entries from src into dst in-place (4x-unrolled PWF leaf, 0 allocs) for dictionary seeding.
   (def- copy-i32-2048 ((src (&i32-vec 2048)) (i i64) (dst (!i32-vec 2048))) -> (!i32-vec 2048)
