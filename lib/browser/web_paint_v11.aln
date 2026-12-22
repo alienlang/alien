@@ -4,7 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.web_paint_v11
-  (export PaintFonts make-paintfonts paintfonts-asans paintfonts-abold paintfonts-amono make-paintfonts-adv font-of measure-slice measure PaintFixed make-paintfixed make-paintfixed-d paintfixed-p paintfixed-b0 paintfixed-b1 paintfixed-orig-y paintfixed-top-px paintfixed-own-depth sort-fixed-by-z in-fixed? box-fixed-idx fixed-box-y fixed-sy fixed-with-yb shift-fixed-top fill-rect! fill-rect-clip! fill-rrect! with-op warm-slot draw-text! surface! shadow-clip! paint-text-decoration-clip! paint-focus-ring-clip! paint-textarea-box! paint-box-fields! paint-box-pk! paint-img-styled! paint-scrollbars! clip-fixed-owner-idx fixed-owner-range-idx paint-one-scrollbar! img-fit-dims mask-pwd predecode-inline-imgs merge-imgs bm-hs bm-gs bm-ps extract-base-origin extract-base-nofrag resolve-href-raw chunk-text format-ctl-info-json format-focus-ctl-json focus-empty-json list-split-rev list-rev-prepend wrap-pseudo-kids-v13 at-f pjks pjki ctl-kind-s on-val? ctl-resolve-lv ctl-build-meta run-visible? push-fxs push-clps push-abs has-tr? own-op? pin-dy pack-sp ac-offset tr-hdep? tr-defer? tag-dord-seq bg-or-grad find-done find-match-push! any-sb? sbm-g build-sb-map plan-fx-grad-step plan-fx-sh-step)
+  (export PaintFonts make-paintfonts paintfonts-asans paintfonts-abold paintfonts-amono make-paintfonts-adv font-of measure-slice measure PaintFixed make-paintfixed make-paintfixed-d paintfixed-p paintfixed-b0 paintfixed-b1 paintfixed-orig-y paintfixed-top-px paintfixed-own-depth sort-fixed-by-z in-fixed? box-fixed-idx fixed-box-y fixed-sy fixed-with-yb shift-fixed-top fill-rect! fill-rect-clip! fill-rrect! with-op warm-slot draw-text! surface! shadow-clip! paint-text-decoration-clip! paint-focus-ring-clip! paint-textarea-box! paint-box-fields! paint-box-pk! paint-img-styled! paint-scrollbars! clip-fixed-owner-idx fixed-owner-range-idx paint-one-scrollbar! img-fit-dims mask-pwd predecode-inline-imgs merge-imgs bm-hs bm-gs bm-ps extract-base-origin extract-base-nofrag resolve-href-raw chunk-text format-ctl-info-json format-focus-ctl-json focus-empty-json list-split-rev list-rev-prepend wrap-pseudo-kids-v13 at-f pjks pjki ctl-kind-s on-val? ctl-build-meta run-visible? push-fxs push-clps push-abs has-tr? own-op? pin-dy pack-sp ac-offset tr-hdep? tr-defer? tag-dord-seq bg-or-grad find-done find-match-push! any-sb? sbm-g build-sb-map plan-fx-grad-step plan-fx-sh-step)
 
   (import result :as res)
   (import ttf0 :as ttf)
@@ -874,18 +874,63 @@
 
   ;; Format empty focus-navigation JSON payload when no focusable control matches.
   (def focus-empty-json ((ok bool) (act str) (n i64)) -> str
-    (let ((pre (if ok "{\"ok\":true,\"action\":\"" "{\"ok\":false,\"action\":\"")))
-      (strbuf-to-str (strbuf-push-byte! (pjki (pjks (strbuf-new 80) pre act nil) "\",\"ctl\":\"\",\"kind\":\"\",\"count\":" n) 125))))
+    (strbuf-to-str (strbuf-push-byte! (pjki (pjks (pjks (strbuf-new 80) "{\"ok\":" (if ok "true" "false") nil) ",\"action\":\"" act nil) "\",\"ctl\":\"\",\"kind\":\"\",\"count\":" n) 125)))
 
-  ;; Inject synthetic `#text` children for matching `::before` and `::after` pseudo-elements via canonical `w16/h5-matches-selector?`.
+  ;; Construct a synthetic `#text` LegacyNode for pseudo-element / `:first-letter` wrapping.
+  (def- mk-tn ((s str)) -> lh/LegacyNode (lh/make-legacynode "#text" (map) s nil -1))
+
+  ;; Wrap `#text` slice `[a..b)` in a synthetic `<span style=decls>` node, preserving leading `[0..a)` and trailing `[b..n)` `#text` siblings.
+  (def- fl-wrap-text ((txt str) (a i64) (b i64) (decls str) (acc (list lh/LegacyNode))) -> (list lh/LegacyNode)
+    (let* ((n (len txt))
+           (a1 (if (fx> a 0) (cons (mk-tn (sub txt 0 a)) acc) acc))
+           (sp (lh/make-legacynode "span" (map "style" decls) "" (list (mk-tn (sub txt a b))) -1))
+           (a2 (cons sp a1)))
+      (if (fx< b n) (cons (mk-tn (sub txt b n)) a2) a2)))
+
+  ;; Walk child list `cs` applying `:first-letter` style `decls` to the first formatted letter (recursing up to depth 12), returning `(next-st . new-kids)`.
+  (def- fl-walk-kids ((br (list (pair str str))) (hdoc h5/HtmlDoc) (cs (list lh/LegacyNode)) (decls str) (st i64) (dep i64) (acc (list lh/LegacyNode))) -> (pair i64 (list lh/LegacyNode))
+    (if (or (null cs) (fx>= st 2))
+      (cons st (list-rev-prepend acc cs))
+      (let* ((c (car cs)) (tg (lh/legacynode-tag c)) (rest (cdr cs)))
+        (if (lim/lim-se? tg "#text")
+          (let* ((tx (lh/legacynode-text c)) (sr (w13/v13-fl-split-range tx st)) (nst (car sr)) (rg (cdr sr)))
+            (fl-walk-kids br hdoc rest decls nst dep
+              (if (or (fx= nst 1) (fx= nst 2)) (fl-wrap-text tx (car rg) (cdr rg) decls acc) (cons c acc))))
+          (let ((cm (if (or (ws/skip-tag? tg) (fx>= dep 12)) 1
+                      (fxand (fxshr (w13/v13-fl-elem-kind br hdoc (lh/legacynode-dom-id c) tg (ws/gs (lh/legacynode-attrs c) "style")) 1) 3))))
+            (cond
+              ((fx= cm 2) (cons 3 (list-rev-prepend acc cs)))
+              ((fx= cm 1) (fl-walk-kids br hdoc rest decls st dep (cons c acc)))
+              (t (let* ((kr (fl-walk-kids br hdoc (lh/legacynode-children c) decls st (fx+ dep 1) nil))
+                        (c1 (lh/make-legacynode tg (lh/legacynode-attrs c) (lh/legacynode-text c) (cdr kr) (lh/legacynode-dom-id c))))
+                   (fl-walk-kids br hdoc rest decls (car kr) dep (cons c1 acc))))))))))
+
+  ;; Build synthetic `#text` or styled `<span style=sty>` node for evaluated pseudo-element `(has? . (txt . sty))`.
+  (def- mk-pseudo-node ((pr (pair bool (pair str str)))) -> (? lh/LegacyNode)
+    (if (not (car pr)) nil
+      (let ((txt (car (cdr pr))) (sty (cdr (cdr pr))))
+        (cond
+          ((fx> (len sty) 0)
+           (lh/make-legacynode "span" (map "style" sty) "" (if (fx> (len txt) 0) (list (mk-tn txt)) nil) -1))
+          ((fx> (len txt) 0) (mk-tn txt))
+          (t nil)))))
+
+  ;; Inject synthetic children for matching `::before`, `::after`, and `:first-letter` pseudo-elements via canonical `w16/h5-matches-selector?`.
   (def wrap-pseudo-kids-v13 ((hdoc (? h5/HtmlDoc)) (br (list (pair str str))) (ar (list (pair str str)))
-                             (nd lh/LegacyNode)) -> (list lh/LegacyNode)
+                             (ctrs (map i64 str)) (nd lh/LegacyNode)) -> (list lh/LegacyNode)
     (let ((kids (lh/legacynode-children nd)) (nid (lh/legacynode-dom-id nd)))
       (if (or (and (null br) (null ar)) (null hdoc) (fx< nid 0)) kids
-        (let* ((bt (if (null br) "" (w13/v13-match-pseudo-h5 br hdoc nid "")))
-               (atxt (if (null ar) "" (w13/v13-match-pseudo-h5 ar hdoc nid "")))
-               (k1 (if (fx> (len atxt) 0) (lim/lim-app kids (list (lh/make-legacynode "#text" (map) atxt nil -1))) kids)))
-          (if (fx> (len bt) 0) (cons (lh/make-legacynode "#text" (map) bt nil -1) k1) k1)))))
+        (let* ((bn (if (null br) nil (mk-pseudo-node (w13/v13-eval-pseudo br br ctrs hdoc nid nil))))
+               (an (if (null ar) nil (mk-pseudo-node (w13/v13-eval-pseudo ar br ctrs hdoc nid t))))
+               (k1 (if (null an) kids (lim/lim-app kids (list an))))
+               (k2 (if (null bn) k1 (cons bn k1))))
+          (if (or (null br) (not (w13/v13-has-fl? br))) k2
+            (let ((ek (w13/v13-fl-elem-kind br hdoc nid (lh/legacynode-tag nd) (ws/gs (lh/legacynode-attrs nd) "style"))))
+              (if (fx= (fxand ek 1) 0) k2
+                (let ((fld (w13/v13-fl-match-decls br hdoc nid)))
+                  (if (fx= (len fld) 0) k2
+                    (let ((fr (fl-walk-kids br hdoc k2 fld 0 0 nil)))
+                      (if (fx= (car fr) 2) (cdr fr) k2)))))))))))
 
   ;; --- Pure layout, control, find, and paint-budget helpers (extracted from browser.web_engine_core) ---
   ;; Map compact control kind code `0..7` to canonical `WebControl.kind` string.
@@ -893,21 +938,6 @@
     (cond ((fx= ck 1) "textarea") ((fx= ck 2) "select") ((fx= ck 3) "radio") ((fx= ck 4) "checkbox") ((fx= ck 5) "password") ((fx= ck 6) "submit") ((fx= ck 7) "button") (t "input")))
   ;; True when checkbox/radio value `s` represents a checked state (`"1"`, `"true"`, or `"on"`).
   (def on-val? ((s str)) -> bool (or (lim/lim-se? s "1") (lim/lim-se? s "true") (lim/lim-se? s "on")))
-  ;; Resolve current form-control value `lv` across `<select>`, `form-vals`, overrides, and DOM defaults.
-  (def ctl-resolve-lv ((nd lh/LegacyNode) (attrs (map str str)) (tk i64) (k i64) (ty str) (av str)
-                       (fvs (map str str)) (ov (map str str)) (sr-v str) (chk-k str) (rad-k str) (rad-v str) (vk str)) -> str
-    (let* ((sel? (fx= k 2)) (rad? (fx= k 3)) (chk1? (fx= k 4))
-           (oc (and chk1? (ws/hs ov chk-k))) (orad (and rad? (ws/hs ov rad-k))) (fh (ws/hs fvs vk)))
-      (cond
-        (sel? sr-v)
-        (oc (ws/gs ov chk-k))
-        (orad (if (lim/lim-se? (ws/gs ov rad-k) rad-v) "1" "0"))
-        (fh (ws/gs fvs vk))
-        ((fx= tk 6) (ws/text-of nd))
-        ((fx= k 1) (let ((tx (ws/text-of nd))) (if (and (fx> (len tx) 0) (not (ws/has-sub? (bytes-ascii-downcase tx) "<script"))) tx av)))
-        ((fx>= k 6) (if (ws/hs attrs "value") av ty))
-        ((or rad? chk1?) (if (ws/hs attrs "checked") "1" "0"))
-        (t av))))
   ;; Resolve form-control `(ctl-id, lv, disp, clk)` metadata for `widget-ctl-atom`.
   (def ctl-build-meta ((nd lh/LegacyNode) (attrs (map str str)) (st ws/Sty) (tk i64) (k i64) (ty str)
                        (pgen i64) (fvs (map str str)) (ov (map str str))) -> (tuple str str str str)
@@ -917,7 +947,16 @@
            (sr (if sel? (w12/select-resolve-full nd ctl-id "" fvs ov) (cons "" (cons "" ""))))
            (chk-k (cat "chk:" ctl-id)) (rad-k (cat "rad:" (if (fx> (len name) 0) name ctl-id)))
            (rad-v (if (fx> (len av) 0) av ctl-id)) (vk (if pwd? (cat "p:" gstr) ctl-id))
-           (lv (ctl-resolve-lv nd attrs tk k ty av fvs ov (car sr) chk-k rad-k rad-v vk))
+           (lv (cond
+                 (sel? (car sr))
+                 ((and chk1? (ws/hs ov chk-k)) (ws/gs ov chk-k))
+                 ((and rad? (ws/hs ov rad-k)) (if (lim/lim-se? (ws/gs ov rad-k) rad-v) "1" "0"))
+                 ((ws/hs fvs vk) (ws/gs fvs vk))
+                 ((fx= tk 6) (ws/text-of nd))
+                 ((fx= k 1) (let ((tx (ws/text-of nd))) (if (and (fx> (len tx) 0) (not (ws/has-sub? (bytes-ascii-downcase tx) "<script"))) tx av)))
+                 ((fx>= k 6) (ws/gs-or attrs "value" ty))
+                 ((or rad? chk1?) (if (ws/hs attrs "checked") "1" "0"))
+                 (t av)))
            (on? (on-val? lv)) (snxt (cdr (cdr sr))) (sep (bytes-byte 1))
            (disp (cond (rad? (if on? "o" "")) (chk1? (if on? "x" "")) (sel? (cat (car (cdr sr)) " v"))
                        ((and pwd? (fx> (len lv) 0)) (mask-pwd (ws/imin (len lv) 24) (strbuf-new 24)))
@@ -979,12 +1018,12 @@
                          (fxor (pd-ch c b 24 wa wb den) (fxor (pd-ch c b 16 wa wb den) (fxor (pd-ch c b 8 wa wb den) (w15/v15-div255-exact den)))))))))))))
   ;; Format V12 Find-in-Page JSON response from `(q0, cnt, trunc, sb)`.
   (def find-done ((q0 str) (cnt i64) (trunc bool) (sb !strbuf)) -> str
-    (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"query\":\"" (wm/web-json-escape q0)) "\",\"count\":") (lim/lim-i64->str cnt)) ",\"truncated\":") (if trunc "true" "false")) ",\"matches\":[") (strbuf-to-str sb)) "]}"))
+    (strbuf-to-str (pjks (pjks (pjks (pjki (pjks (strbuf-new 128) "{\"ok\":true,\"query\":\"" q0 t) "\",\"count\":" cnt) ",\"truncated\":" (if trunc "true" "false") nil) ",\"matches\":[" (strbuf-to-str sb) nil) "]}" "" nil)))
   ;; Append one Find-in-Page JSON match entry onto `!strbuf`.
   (def find-match-push! ((sb !strbuf) (cnt i64) (bx i64) (py i64) (bw i64) (bh i64) (fxd? bool) (snip str)) -> !strbuf
     (let* (((s0 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
            ((s1 !strbuf) (pjki (pjki (pjki (pjki (pjki s0 "{\"idx\":" cnt) ",\"x\":" bx) ",\"y\":" py) ",\"w\":" bw) ",\"h\":" bh)))
-      (strbuf-push-str! (strbuf-push-str! s1 (if fxd? ",\"fixed\":true,\"snippet\":\"" ",\"fixed\":false,\"snippet\":\"")) (cat (wm/web-json-escape snip) "\"}"))))
+      (pjks (pjks (pjks s1 ",\"fixed\":" (if fxd? "true" "false") nil) ",\"snippet\":\"" snip t) "\"}" "" nil)))
   ;; True when any `PaintClip` in `cs[k..nc)` requires a rendered scrollbar.
   (def any-sb? ((cs (vec w12/PaintClip)) (k i64) (nc i64)) -> bool (cond ((fx>= k nc) nil) ((w12/clip-needs-scrollbar? (w12/at-c cs k)) t) (t (any-sb? cs (fx+ k 1) nc))))
   ;; Out-of-line `(get-or (map i64 (list i64)) k nil)` lookup for scrollbar ownership maps.
@@ -994,8 +1033,8 @@
     (if (fx< k 0) mp (let ((c (w12/at-c cs k))) (build-sb-map cs (fx- k 1) lm (if (not (w12/clip-needs-scrollbar? c)) mp (let* ((lid (w12/paintclip-owner-lid c)) (ow (if (fx< lid 0) -1 (get-or lm lid -1)))) (put mp ow (cons k (sbm-g mp ow)))))))))
   ;; Charge one V15 gradient box against `FrameBudget` `bd`, returning `(drop? . bd1)`.
   (def plan-fx-grad-step ((bd w15/FrameBudget) (bx0 i64) (by0 i64) (bw0 i64) (bh0 i64) (q i64) (w i64) (h i64)) -> (pair bool w15/FrameBudget)
-    (let* ((x0 (ws/clampi (lim/lim-fxd (fx* bx0 q) 16) 0 w)) (y0 (ws/clampi (lim/lim-fxd (fx* by0 q) 16) 0 h))
-           (x1 (ws/clampi (lim/lim-fxd (fx* (fx+ bx0 bw0) q) 16) x0 w)) (y1 (ws/clampi (lim/lim-fxd (fx* (fx+ by0 bh0) q) 16) y0 h))
+    (let* ((x0 (ws/clampi (scq bx0 q) 0 w)) (y0 (ws/clampi (scq by0 q) 0 h))
+           (x1 (ws/clampi (scq (fx+ bx0 bw0) q) x0 w)) (y1 (ws/clampi (scq (fx+ by0 bh0) q) y0 h))
            (px (fx* (fx- x1 x0) (fx- y1 y0))) (r1 (w15/v15-budget-charge-raster bd px)) (r2 (w15/v15-budget-charge-fx (cdr r1) px)))
       (cons (or (not (car r1)) (not (car r2))) (cdr r2))))
   ;; Charge one V15 box-shadow box against `FrameBudget` `bd`, returning `(drop? . bd1)`.
@@ -1003,7 +1042,7 @@
     (if (fx>= sh-cnt 64) (cons t bd)
       (let ((sv (w15/v15-parse-box-shadow txt)))
         (if (null sv) (cons t bd)
-          (let* ((px (w15/v15-shadow-work-px (lim/lim-fxd (fx* bx0 q) 16) (lim/lim-fxd (fx* by0 q) 16) (lim/lim-fxd (fx* bw0 q) 16) (lim/lim-fxd (fx* bh0 q) 16) sv 0 0 w h))
+          (let* ((px (w15/v15-shadow-work-px (scq bx0 q) (scq by0 q) (scq bw0 q) (scq bh0 q) sv 0 0 w h))
                  (ox (w15/cssshadow-ox sv)) (oy (w15/cssshadow-oy sv))
                  (oa (ws/imax (if (fx< ox 0) (fx- 0 ox) ox) (if (fx< oy 0) (fx- 0 oy) oy)))
                  (sh-ok (fx= (vs/sec-css-shadow-ok 1 (w15/cssshadow-blur sv) (w15/cssshadow-spread sv) oa (fx+ sh-cnt 1)) 1))
