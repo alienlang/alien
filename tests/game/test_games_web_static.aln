@@ -108,10 +108,10 @@
       (chk (not (s/contains html "m.type === 'ready'")) (cat page " must not wait on legacy ready reply"))
       (check-sibling-pages (cdr pages)))))
 
-;; Audit saucer_breaker.html, live_remote.html, rollback-lab, studio, PWA manifest, sw.js, and worklet.
+;; Audit generated saucer_breaker, live-remote, rollback-lab, studio, PWA manifest, sw.js, and worklet.
 (def- check-site-and-html-guards () -> bool !fs-ro
-  (let* ((saucer (read-file "ext/game/web/saucer_breaker.html"))
-         (remote (read-file "ext/game/web/live_remote.html"))
+  (let* ((saucer (read-file "build/games-site/saucer_breaker/index.html"))
+         (remote (read-file "build/games-site/live-remote/index.html"))
          (sb-site (read-file "build/games-site/saucer_breaker/index.html"))
          (rb-site (read-file "build/games-site/rollback-lab/index.html"))
          (studio-site (read-file "build/games-site/studio/index.html"))
@@ -122,14 +122,14 @@
          (sw (read-file "build/games-site/sw.js"))
          (man-dec (j/decode (read-file "build/games-site/manifest.webmanifest"))))
     (chk (and (s/contains saucer "m.type === 'init_ok'") (s/contains saucer "livecBytes"))
-         "saucer_breaker.html handshake")
+         "generated saucer_breaker page handshake")
     (chk (and (not (s/contains saucer "m.type === 'ready'")) (s/contains saucer "curWorker.onerror"))
-         "saucer_breaker.html no legacy ready + onerror")
+         "generated saucer_breaker page no legacy ready + onerror")
     (chk (and (s/contains remote "connect-src 'self' https: wss:;")
               (s/contains remote "mutWatchdog") (s/contains remote "mutRunTimer")
               (s/contains remote "killWorker") (s/contains remote "curWorker.onerror")
               (s/contains remote "m.type === 'init_ok'") (s/contains remote "livecBytes: bytes.buffer"))
-         "live_remote.html isolated CSP + watchdogs + handshake")
+         "generated live-remote page isolated CSP + watchdogs + handshake")
     (chk (and (s/contains sb-site "Content-Security-Policy")
               (s/contains sb-site "tag === 'TEXTAREA'")
               (not (s/contains sb-site "hdr.innerHTML")))
@@ -368,9 +368,9 @@
   (check-size-budgets)
   (check-worker-zero-net)
   (check-sibling-pages
-    (list "ext/game/web/nebula_drop.html" "ext/game/web/swarm_gliese.html"
-          "ext/game/web/kepler_dash.html" "ext/game/web/titan_defense.html"
-          "ext/game/web/plasma_rift.html" "ext/game/web/hyperion_3d.html"))
+    (list "build/games-site/nebula_drop/index.html" "build/games-site/swarm_gliese/index.html"
+          "build/games-site/kepler_dash/index.html" "build/games-site/titan_defense/index.html"
+          "build/games-site/plasma_rift/index.html" "build/games-site/hyperion_3d/index.html"))
   (check-site-and-html-guards)
   (check-android-jni)
   (check-mobile-cross-objs)
