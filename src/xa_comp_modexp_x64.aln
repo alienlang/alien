@@ -1044,11 +1044,11 @@
     (let* ((it (car items)) (f0 (cdr it)) (nf (xa-air-m4b-opt-l-fn-post-ro-lp-on f0 ro-fns nil nil)))
       (xa-air-m4b-lpost-inline (cdr items) ro-fns (if (eq nf f0) acc (cons (cons (car it) nf) acc))))))
 
-;; Single unified bucket wave loop for `h2l`/`hl1`/`lpre`/`lpost`/`r2post` (with optional opt-notes `on-p`).
+;; Single unified bucket wave loop for `h2l`/`hl1`/`lpre`/`lpost`/`r2post` (ordinal-tagged opt-notes when `on-p`).
 (def xa-air-m4b-par-wave-loop (kind items ctx acc ev on-p)
   (if (null items)
     (cond
-      (on-p (cons (reverse acc) ev))
+      (on-p (cons (reverse acc) (reverse ev)))
       ((null acc) nil)
       (t (cons t (reverse acc))))
     (let* ((it (car items)) (f0 (cdr it))
@@ -1061,9 +1061,10 @@
                  ((eq kind 'lpre) (let ((rl (xa-air-m4b-opt-l-fn-pre-on (xa-air-opt-kd-apply-one f0 ctx) on-p))) (cons (xa-on-v rl on-p) (xa-on-e rl on-p))))
                  ((eq kind 'lpost) (let ((rl (xa-air-m4b-opt-l-fn-post-ro-lp-on f0 ctx nil on-p))) (cons (xa-on-v rl on-p) (xa-on-e rl on-p))))
                  (t (let ((rl (xa-air-opt-r2-post-fn-on f0 on-p))) (cons (xa-on-v rl on-p) (xa-on-e rl on-p))))))
-           (nf (car pr))
-           (nacc (if (and (or (eq kind 'lpre) (eq kind 'lpost) (eq kind 'r2post)) (eq nf f0)) acc (cons (cons (car it) nf) acc))))
-      (xa-air-m4b-par-wave-loop kind (cdr items) ctx nacc (xa-on-cat ev (cdr pr)) on-p))))
+           (nf (car pr)) (fev (cdr pr))
+           (nacc (if (and (or (eq kind 'lpre) (eq kind 'lpost) (eq kind 'r2post)) (eq nf f0)) acc (cons (cons (car it) nf) acc)))
+           (nev (if (and on-p (not (null fev))) (cons (cons (car it) fev) ev) ev)))
+      (xa-air-m4b-par-wave-loop kind (cdr items) ctx nacc nev on-p))))
 
 ;; Fast notes-off `lpost` wave: runs tiny functions (`weight < 40`) inline on the main thread (zero `pmap-vec` transfer)
 ;; and dispatches only heavy functions to `pmap-vec` when at least 2 heavy functions exist.

@@ -1696,7 +1696,7 @@
      (xa-air-ptw-cw-args-in-ps-p (cdr args) ps))
     (t nil)))
 ;; True when `fn` carries any export/ABI/instrumentation attribute incompatible with private wrapper collapse.
-(def- xa-air-ptw-cw-fn-exported-p (fn exp-m top-fn)
+(def xa-air-ptw-cw-fn-exported-p (fn exp-m top-fn)
   (let ((nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)))
     (or (equal nm "main") (equal nm "xa-cli-main") (equal nm top-fn)
         (not (null (get exp-m nm)))
@@ -1762,7 +1762,7 @@
       (xa-air-ptw-cw-collect-cands (cdr fns) fn-m exp-m top-fn
         (if (null c) acc (put acc (xa-air-fn-name fn) c))))))
 ;; Collect all string/symbol atoms appearing anywhere in an arbitrary S-expr/vector worklist `stk` into `acc` (100% tail-recursive).
-(def- xa-air-ptw-cw-scan-atoms (stk acc)
+(def xa-air-ptw-cw-scan-atoms (stk acc)
   (if (null stk) acc
     (let ((x (car stk)) (rem (cdr stk)))
       (cond
@@ -2123,7 +2123,7 @@
         (xa-air-ptw-cw-cand-subs (cdr ks) cand-m seen acc)
         (xa-air-ptw-cw-cand-subs (cdr ks) cand-m (put seen s t) (cons s acc))))))
 ;; Convert an optional list or map of exported names `exps` into a fast O(1) lookup map.
-(def- xa-air-ptw-cw-to-map (exps acc)
+(def xa-air-ptw-cw-to-map (exps acc)
   (cond
     ((mapp exps) exps)
     ((null exps) acc)

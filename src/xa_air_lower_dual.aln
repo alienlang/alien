@@ -2606,7 +2606,10 @@
         (xa-air-r2u-part-preds (cdr ps) hbid idom nb exts (cons p lats))
         (xa-air-r2u-part-preds (cdr ps) hbid idom nb (cons p exts) lats)))))
 
-(def xa-air-r2u-match-iv (fn blocks (hbid i64) (pre-bid i64) lbids lset defset (max-t i64) def-m vt)
+;; Match constant-trip loop IV and emit unrolled loop, optionally pre-gating raw clone work against `bud = (vec nb ni max-nb max-ni rem-gb rem-gi)`.
+;; Budgeted hits return `(list f1 est-b est-i ex-b ex-i pk)`: net live growth, the separately charged cloned exit block work
+;; and the `(pk-blks . pk-insts)` peak over the raw emission and every nested cleanup intermediate (`xa-air-twin-r2u-clean`).
+(def xa-air-r2u-match-iv-bud (fn blocks (hbid i64) (pre-bid i64) lbids lset defset (max-t i64) def-m vt (nins i64) bud)
   (let* ((hblk (vec-ref blocks hbid)) (hname (str (xa-air-blk-name hblk)))
          (htm (xa-air-blk-term hblk)) (htas (if (null htm) nil (xa-air-term-args htm)))
          (blkidx (xa-air-fn-blkidx fn)))
@@ -2637,8 +2640,29 @@
                      (ic (if (null p-op) nil (xa-air-r2u-init-const p-op is-val def-m vt)))
                      (stp (if (null ic) nil (xa-air-r2u-all-steps eds pre-bid is-val iv-bits def-m nil)))
                      (trip (if (null stp) -1 (xa-air-r2u-sim-trip (cdr ic) stp cop lim exit-on-true 0 max-t))))
-                (if (fx< trip 1) nil
-                  (xa-air-r2u-emit fn blocks hbid pre-bid lbids lset defset trip pos ic stp iv-bits exit-on-true (if exit-on-true tbid fbid) vt))))))))))
+                (cond
+                  ((fx< trip 1) nil)
+                  ((null bud)
+                   (xa-air-r2u-emit fn blocks hbid pre-bid lbids lset defset trip pos ic stp iv-bits exit-on-true (if exit-on-true tbid fbid) vt nil))
+                  (t
+                   (let* ((est-b (fx+ (fx* (fx- trip 1) (xa-list-len lbids)) 1))
+                          (h-nins (vec-len (xa-air-blk-insts hblk)))
+                          (hc-n (if (eq (car ic) 'range) 1 0))
+                          (est-i0 (fx+ (fx* (fx- trip 1) nins) (fx+ h-nins hc-n)))
+                          (est-i (if (fx> est-i0 0) est-i0 1))
+                          (he-blk (xa-air-r2u-he-clone-blk blocks (if exit-on-true tbid fbid) lset defset))
+                          (ex-b (if (null he-blk) 0 1))
+                          (ex-i (if (null he-blk) 0 (vec-len (xa-air-blk-insts he-blk)))))
+                     (if (and (fx<= (fx+ est-b ex-b) (vec-ref bud 4)) (fx<= (fx+ est-i ex-i) (vec-ref bud 5))
+                              (fx<= (fx+ (vec-ref bud 0) est-b) (vec-ref bud 2))
+                              (fx<= (fx+ (vec-ref bud 1) est-i) (vec-ref bud 3)))
+                       (let ((em (xa-air-r2u-emit fn blocks hbid pre-bid lbids lset defset trip pos ic stp iv-bits exit-on-true (if exit-on-true tbid fbid) vt t)))
+                         (list (car em) est-b est-i ex-b ex-i (cdr em)))
+                       nil))))))))))))
+
+;; Unbudgeted wrapper over `xa-air-r2u-match-iv-bud`.
+(def xa-air-r2u-match-iv (fn blocks (hbid i64) (pre-bid i64) lbids lset defset (max-t i64) def-m vt)
+  (xa-air-r2u-match-iv-bud fn blocks hbid pre-bid lbids lset defset max-t def-m vt 0 nil))
 
 (def- xa-air-r2u-edge-for (eds (bid i64))
   (cond ((null eds) nil) ((fx= (car (car eds)) bid) (cdr (car eds))) (t (xa-air-r2u-edge-for (cdr eds) bid))))
@@ -2651,11 +2675,27 @@
         ((and (equal pt "val") (equal (xa-air-uiv-find-vbits hinsts 0 (vec-len hinsts) pn) iv-bits)) (cons i t))
         (t (xa-air-r2u-find-iv-param (cdr ps) (fx+ i 1) iv-bits hinsts))))))
 
-(def- xa-air-r2u-scan-fn (fn (b i64) (nb i64) preds-m idom inst-tgts def-m vt)
+;; Scan headers `b..nb-1` for the first unrollable loop fitting optional budget vector `bud`.
+(def- xa-air-r2u-scan-fn-bud (fn (b i64) (nb i64) preds-m idom inst-tgts def-m vt bud)
   (if (fx>= b nb) nil
-    (let ((r (xa-air-r2u-try-header fn (xa-air-fn-blocks fn) b preds-m idom inst-tgts def-m vt)))
-      (if (null r) (xa-air-r2u-scan-fn fn (fx+ b 1) nb preds-m idom inst-tgts def-m vt) r))))
+    (let ((r (xa-air-r2u-try-header-bud fn (xa-air-fn-blocks fn) b preds-m idom inst-tgts def-m vt bud)))
+      (if (null r) (xa-air-r2u-scan-fn-bud fn (fx+ b 1) nb preds-m idom inst-tgts def-m vt bud) r))))
 
+;; Perform one pre-budgeted constant-trip unroll step returning `(list f1 est-b est-i ex-b ex-i pk)` (`ex-*` = cloned
+;; exit-block cost charged separately from the `est-*` clone estimate, `pk` = emission + cleanup peak) or nil when none fits.
+(def xa-air-r2u-step-bud (fn (nb i64) (ni i64) (max-nb i64) (max-ni i64) (rem-gb i64) (rem-gi i64))
+  (let ((at (xa-air-fn-attrs fn)))
+    (if (or (fx< nb 3) (fx<= rem-gb 0) (fx<= rem-gi 0)
+            (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact"))
+      nil
+      (let* ((blocks (xa-air-fn-blocks fn)) (blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
+             (idom (cdr (xa-air-opt-blks-rpo-idom blocks blkidx)))
+             (preds-m (xa-air-r2u-preds blocks 0 nb blkidx (map)))
+             (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
+             (def-m (xa-air-r4d3-all-defs blocks 0 nb (map))))
+        (xa-air-r2u-scan-fn-bud fn 1 nb preds-m idom inst-tgts def-m vt (vec nb ni max-nb max-ni rem-gb rem-gi))))))
+
+;; Run up to `rem` unbudgeted constant-trip R2 loop unroll rounds on `fn`.
 (def xa-air-r2u-rounds (fn (rem i64))
   (let ((at (xa-air-fn-attrs fn)))
     (if (or (fx<= rem 0) (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")) fn
@@ -2666,7 +2706,7 @@
                  (preds-m (xa-air-r2u-preds blocks 0 nb blkidx (map)))
                  (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
                  (def-m (xa-air-r4d3-all-defs blocks 0 nb (map)))
-                 (r (xa-air-r2u-scan-fn fn 1 nb preds-m idom inst-tgts def-m vt)))
+                 (r (xa-air-r2u-scan-fn-bud fn 1 nb preds-m idom inst-tgts def-m vt nil)))
             (if (null r) fn (xa-air-r2u-rounds r (fx- rem 1)))))))))
 ;; Specialize a 1-arg string `trap "user"` directly to `call.rt rt_b_error_str` + `unreachable`,
 ;; avoiding argv stack staging, GC-slot scrubbing, and pulling `rt_b_error` / `rt_b_format_sexp`.

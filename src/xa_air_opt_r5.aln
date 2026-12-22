@@ -981,8 +981,8 @@
         (xa-air-r5sb-rw-blks blks (fx+ b 1) nb idom pc it sh-m ul-m eq-m
           (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (car r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc) t)
         (xa-air-r5sb-rw-blks blks (fx+ b 1) nb idom pc it sh-m ul-m eq-m (cons blk acc) chg)))))
-;; Eliminate strided bounds checks in loop-enabled functions.
-(def xa-air-opt-r5-stride-bce-fn (fn)
+;; Eliminate strided bounds checks in loop-enabled functions; non-nil `tk` makes a rewrite return `(list out pk-blks pk-insts)`.
+(def xa-air-opt-r5-stride-bce-fn-tk (fn tk)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 3) (not (xa-air-r5sb-has-ult-add-p blks 0 nb (vec) 0 0 (xa-air-fn-valtbl fn) 0 nil)) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
@@ -993,7 +993,8 @@
                    (sc (xa-air-r5sb-scan-rpo rpo blks fix-m (map) (map) (map) (map))))
               (if (and (fx= (map-len (nth 2 sc)) 0) (fx= (map-len (nth 3 sc)) 0)) fn
                 (let ((r (xa-air-r5sb-rw-blks blks 0 nb idom pc (map) (nth 0 sc) (nth 2 sc) (nth 3 sc) nil nil)))
-                  (if (cdr r) (xa-air-opt-l-fn-core (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (car r)))) fn))))))))))
+                  (if (cdr r) (xa-air-twin-dce-core-tk (xa-air-opt-rebuild-fn fn (car r)) tk) fn))))))))))
+(def xa-air-opt-r5-stride-bce-fn (fn) (xa-air-opt-r5-stride-bce-fn-tk fn nil))
 ;; ============================================================================
 ;; R5-8A: Bits-only loop-header `val` param unboxing (`(p val) -> (vb i64)` directly)
 ;; ============================================================================
@@ -2015,8 +2016,8 @@
                                 (t (xa-air-r6vl-has-cand-u blks b nb iv (fx+ i 1) ni vt seen))))
                         (xa-air-r6vl-has-cand-u blks b nb iv (fx+ i 1) ni vt seen))))
         ((fx>= b nb) nil) (t (let ((is (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r6vl-has-cand-u blks (fx+ b 1) nb is 0 (vec-len is) vt seen)))))
-;; Eliminate redundant typed-vector length loads in `fn` using optional module length-prop map `lp-m`.
-(def xa-air-opt-r6-vec-len-opt-fn-ex (fn lp-m)
+;; Eliminate redundant typed-vector length loads in `fn` (module length-prop map `lp-m`); non-nil `tk` as in R5 stride BCE.
+(def xa-air-opt-r6-vec-len-opt-fn-ex-tk (fn lp-m tk)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (vt (xa-air-fn-valtbl fn)))
       ;; Formally require `xa-air-r3lp-fn-hdr-safe-p` (proving EVERY store in `fn` writes strictly within element
@@ -2029,10 +2030,9 @@
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let ((r (xa-air-r6vl-scan-rpo rpo blks nb vt (xa-air-uiv-fact-refs fn blks 0 nb (xa-air-dbp-mark-pfacts (xa-air-fn-params fn) (map))) idom (map) (map) (map))))
               (if (fx= (map-len (cdr r)) 0) fn
-                (xa-air-r2j-loop (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn
-                  (xa-air-r6vl-rw-blks blks 0 nb (car r) (cdr r) nil))) 16)))))))))
-(def xa-air-opt-r6-vec-len-opt-fn (fn)
-  (xa-air-opt-r6-vec-len-opt-fn-ex fn (map)))
+                (xa-air-twin-core-r2j-tk (xa-air-opt-rebuild-fn fn (xa-air-r6vl-rw-blks blks 0 nb (car r) (cdr r) nil)) tk)))))))))
+(def xa-air-opt-r6-vec-len-opt-fn-ex (fn lp-m) (xa-air-opt-r6-vec-len-opt-fn-ex-tk fn lp-m nil))
+(def xa-air-opt-r6-vec-len-opt-fn (fn) (xa-air-opt-r6-vec-len-opt-fn-ex-tk fn (map) nil))
 ;; ============================================================================
 ;; R6-2B: Exact i32-range shifted-affine untagging (`shl 6 + K8`, `shl 3 +/- shl 3`, `(x<<3 - K8) == 0`)
 ;;   For `x, a, b` proven `sext/zext(i32)` (`[-2^31, 2^32-1]`) and `|K| <= 1048576`:

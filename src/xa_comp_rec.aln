@@ -1271,11 +1271,12 @@
         (if hit (put acc (car (car (vec-ref (vec-ref insv 0) 1))) t) acc)))))
 
 ;; Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
-;; Tail-recursive `br` -> `l.select` if-conversion loop (up to `rem` rounds), returning `(changed-p . fn)`.
-(def- xa-air-opt-br-select-loop (fn0 (blocks vec) bidx taken (rem i64) any-chg)
+;; Tail-recursive `br` -> `l.select` if-conversion loop (up to `rem` rounds), returning `(changed-p . fn)`; a peak pair `pk`
+;; folds every round's rewritten blocks before and after its `cfg-dce` and returns `(list changed-p fn pk')`.
+(def- xa-air-opt-br-select-loop (fn0 (blocks vec) bidx taken (rem i64) any-chg pk)
   (let ((nb (vec-len blocks)))
     (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks bidx 0 nb)))
-      (cons any-chg (if any-chg (xa-air-opt-rebuild-fn-bi fn0 blocks bidx) fn0))
+      (xa-air-brs-done fn0 blocks bidx any-chg pk)
       (let* (((wm0 !map) (map))
              (want-m (xa-air-brs-const-dsts blocks 0 nb wm0))
              ((um0 !map) (map))
@@ -1285,16 +1286,22 @@
                     (list (map) (map) (map) (list 0 (map) (map)) (map)) 0 tk nil nil)))
         (if (vec-ref res 0)
           (let ((cd (xa-air-opt-l-cfg-dce-blks (vec-ref res 1) bidx (if (xa-air-opt-no-eq-p fn0) 'hcase-no-eq t))))
-            (xa-air-opt-br-select-loop fn0 (nth 0 cd) (nth 1 cd) (vec-ref res 2) (fx- rem 1) t))
-          (cons any-chg (if any-chg (xa-air-opt-rebuild-fn-bi fn0 blocks bidx) fn0)))))))
+            (xa-air-opt-br-select-loop fn0 (nth 0 cd) (nth 1 cd) (vec-ref res 2) (fx- rem 1) t
+              (if pk (xa-air-twin-pk-fold (list (vec-ref res 1) (nth 0 cd)) pk) nil)))
+          (xa-air-brs-done fn0 blocks bidx any-chg pk))))))
+
+;; Final `xa-air-opt-br-select-loop` result over `blocks`: `(changed-p . fn)`, or `(list changed-p fn pk)` with a peak pair.
+(def- xa-air-brs-done (fn0 (blocks vec) bidx any-chg pk)
+  (let ((f (if any-chg (xa-air-opt-rebuild-fn-bi fn0 blocks bidx) fn0))) (if pk (list any-chg f pk) (cons any-chg f))))
 
 ;; Pre-GVN `-O1` `br -> l.select` pass (post-`simp-cfg` so agreeing join params are already pruned) returning
-;; `(list changed-p blks blkidx valtbl)`.
-(def xa-air-opt-l-pre-brs (fn (blks vec) bidx valtbl)
-  (let ((brs (xa-air-opt-br-select-loop fn blks bidx (cons (xa-air-fn-params fn) valtbl) 8 nil)))
+;; `(list changed-p blks blkidx valtbl pk')`; a peak pair `pk` folds every rewrite round (see the loop), else `pk'` is nil.
+(def xa-air-opt-l-pre-brs (fn (blks vec) bidx valtbl pk)
+  (let* ((brs (xa-air-opt-br-select-loop fn blks bidx (cons (xa-air-fn-params fn) valtbl) 8 nil pk))
+         (f1 (if pk (nth 1 brs) (cdr brs))) (pk1 (if pk (nth 2 brs) nil)))
     (if (not (car brs))
-      (list nil blks bidx valtbl)
-      (let ((f1 (cdr brs))) (list t (xa-air-fn-blocks f1) (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1))))))
+      (list nil blks bidx valtbl pk1)
+      (list t (xa-air-fn-blocks f1) (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1) pk1))))
 
 ;; Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to
 ;; `cmovcc`/`csel`/`select`.
@@ -1302,7 +1309,7 @@
   (let* ((fn0 (if (and (mapp (xa-air-fn-blkidx fn)) (mapp (xa-air-fn-valtbl fn)))
                 fn
                 (xa-air-opt-rebuild-fn fn (xa-air-fn-blocks fn))))
-         (r1 (xa-air-opt-br-select-loop fn0 (xa-air-fn-blocks fn0) (xa-air-fn-blkidx fn0) nil 8 nil)))
+         (r1 (xa-air-opt-br-select-loop fn0 (xa-air-fn-blocks fn0) (xa-air-fn-blkidx fn0) nil 8 nil nil)))
     (if (not (car r1)) (cdr r1)
       (let* ((f1 (cdr r1)) (f2 (xa-air-opt-r12-unbox-fix-sel-fn f1))
              (o2-or-w (or (xa-air-opt-loop-enabled-p f2) (xa-air-opt-wasm-div-p f2)))
@@ -1312,7 +1319,7 @@
                    (t (xa-air-opt-l-gvn-tidy f2)))))
         (if (eq f3 f1)
           f3
-          (let ((r2 (xa-air-opt-br-select-loop f3 (xa-air-fn-blocks f3) (xa-air-fn-blkidx f3) nil 2 nil)))
+          (let ((r2 (xa-air-opt-br-select-loop f3 (xa-air-fn-blocks f3) (xa-air-fn-blkidx f3) nil 2 nil nil)))
             (if (car r2) (xa-air-opt-r12-unbox-fix-sel-fn (cdr r2)) (cdr r2))))))))
 
 ;;; ============================================================================

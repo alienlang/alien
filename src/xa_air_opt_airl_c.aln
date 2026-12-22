@@ -1394,16 +1394,16 @@
                 (cons nblk bacc) (xa-append-fast app-acc cloned) (cons callee cfns) (or has-mut (not (eq mut-tgt 'none)))))
             (xa-air-opt-l-sl-tl-scan caller-fn blks (fx+ b 1) nb lcands self-nm caller-vt caller-fm upred cret pfx0 next-id cnt (cons blk bacc) app-acc cfns has-mut)))))))
 
-;; Post-PTW/loop-versioning/splice algebraic fold + unbox-tag-iv pass over `fns`.
-(def- xa-air-opt-l-sl-post-alg (fns acc)
-  (if (null fns) (reverse acc)
+;; Post-PTW/loop-versioning/splice algebraic fold + unbox-tag-iv pass over `fns` (preserves `eq` on zero changes).
+(def xa-air-opt-l-sl-post-alg (fns0 fns acc chg)
+  (if (null fns) (if chg (reverse acc) fns0)
     (let* ((f0 (car fns)) (f1 (xa-air-opt-l-alg-fold-fn f0)) (f2 (xa-air-opt-unbox-tag-iv-fn f1))
            (f3 (if (eq f2 f1) f2 (xa-air-opt-l-alg-fold-fn f2))))
-      (xa-air-opt-l-sl-post-alg (cdr fns) (cons f3 acc)))))
+      (xa-air-opt-l-sl-post-alg fns0 (cdr fns) (cons f3 acc) (or chg (not (eq f3 f0)))))))
 
-;; Pre-splice tagged-IV unboxing pass over `fns` so loop callees unbox while retaining IPA `(range ...)` facts.
-(def- xa-air-opt-l-sl-pre-uiv (fns acc)
-  (if (null fns) (reverse acc) (xa-air-opt-l-sl-pre-uiv (cdr fns) (cons (xa-air-opt-unbox-tag-iv-fn (car fns)) acc))))
+;; Pre-splice tagged-IV unboxing pass over `fns` preserving `eq` on zero changes.
+(def xa-air-opt-l-sl-pre-uiv (fns0 fns acc chg)
+  (if (null fns) (if chg (reverse acc) fns0) (let* ((f0 (car fns)) (f1 (xa-air-opt-unbox-tag-iv-fn f0))) (xa-air-opt-l-sl-pre-uiv fns0 (cdr fns) (cons f1 acc) (or chg (not (eq f1 f0)))))))
 
 ;; Module pass: inline pure-ALU straight-line helpers, pre-unbox tagged IVs, splice loops, and run post-LV/PTW algebraic folds (single implementation in `xa_opt_notes.aln`).
 (def xa-air-opt-l-inline-straight-mod (fns) (xa-air-opt-l-inline-straight-mod-on fns nil nil))
@@ -2562,18 +2562,18 @@
            (xa-air-opt-l-af-btbr-scan blks (fx+ b 1) nb blkidx ic ublk fdef valtbl
              (put dead (nth 1 r) t) (put mod-m b (nth 0 r)) (nth 2 r) (nth 3 r) t))))))
 
-;; Iterate 4A.3 bit-test/range branch fusion, reusing `(cons vt blks)` and gating `ic`/`ub` on `has-br-chain-p`.
-(def- xa-air-opt-l-af-btbr-iter (fn left fdef0)
+;; Iterate 4A.3 bit-test/range branch fusion, reusing `(cons vt blks)` and gating `ic`/`ub` on `has-br-chain-p`; peak pair `pk` folds pre-prune blocks (5th).
+(def- xa-air-opt-l-af-btbr-iter (fn left fdef0 pk)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (bi (xa-air-fn-blkidx fn)))
     (if (or (fx<= left 0) (fx< nb 3) (not (xa-air-opt-l-af-has-br-chain-p blks 0 nb bi)))
-      (list fn fdef0 'no-chain nil)
+      (list fn fdef0 'no-chain nil pk)
       (let* ((vt (xa-air-fn-valtbl fn)) (ic (xa-air-opt-l-dp-pred-counts-v blks nb bi nil)) (ub (xa-air-opt-l-af-var-ublk blks 0 nb (map)))
              (fdef (if (null fdef0) (list vt blks nil) fdef0))
              (r (xa-air-opt-l-af-btbr-scan blks 0 nb bi ic ub fdef vt (map) (map) 0 (map) nil)))
-        (if (null (cdr r)) (list fn fdef ic ub)
+        (if (null (cdr r)) (list fn fdef ic ub pk)
           (let* ((nblks (xa-air-opt-h-merge-blks blks 0 nb (car r) nil)) (pr (xa-air-opt-prune-unreachable-with-rpo nblks bi nil))
                  (dr (xa-air-opt-dce-after-prune pr nil)))
-            (xa-air-opt-l-af-btbr-iter (xa-air-opt-rebuild-fn-bi fn (car dr) (nth 1 pr)) (fx- left 1) nil)))))))
+            (xa-air-opt-l-af-btbr-iter (xa-air-opt-rebuild-fn-bi fn (car dr) (nth 1 pr)) (fx- left 1) nil (if pk (xa-air-twin-pk-fold (list nblks) pk) nil))))))))
 
 ;; Match a block's final `br` as `(list scrut-var key-imm arm-ref next-ref cond-name)` for 4A.5, or nil.
 (def- xa-air-opt-l-af-eq-br (blk b fdef valtbl ublk single-inst-p)
@@ -2709,18 +2709,18 @@
                 ((and safe (fx>= na 5)) (list b (nth 0 eb) (xa-air-opt-l-af-msort-arms arms) dref nil))
                 (t (xa-air-opt-l-af-bsearch-scan blks (fx+ b 1) nb blkidx ic fdef vt ublk))))))))))
 
-;; Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function, reusing cached `fdef0`/`ic0`/`ub0`.
-(def- xa-air-opt-l-af-bsearch-iter (fn (left i64) fdef0 ic0 ub0)
+;; Iterate 4A.5 bitmask / binary-tree chain lowering up to `left` hits per function, reusing cached `fdef0`/`ic0`/`ub0`; peak pair `pk` folds expansions into `(cons fn pk')`.
+(def- xa-air-opt-l-af-bsearch-iter (fn (left i64) fdef0 ic0 ub0 pk)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (bi (xa-air-fn-blkidx fn)))
     (if (or (fx<= left 0) (fx< nb 4) (eq ic0 'no-chain) (and (null ic0) (not (xa-air-opt-l-af-has-br-chain-p blks 0 nb bi))))
-      fn
+      (if pk (cons fn pk) fn)
       (let* ((vt (xa-air-fn-valtbl fn))
              (ic (if (null ic0) (xa-air-opt-l-dp-pred-counts-v blks nb bi nil) ic0))
              (fdef (if (null fdef0) (list vt blks nil) fdef0))
              (ub (if (null ub0) (xa-air-opt-l-af-var-ublk blks 0 nb (map)) ub0))
              (hit (xa-air-opt-l-af-bsearch-scan blks 0 nb bi ic fdef vt ub)))
         (if (null hit)
-          fn
+          (if pk (cons fn pk) fn)
           (let* ((b0 (nth 0 hit)) (blk (vec-ref blks b0)) (src (xa-air-term-src (xa-air-blk-term blk)))
                  (bm (nth 4 hit))
                  (fa (xa-air-fn-attrs fn))
@@ -2742,7 +2742,7 @@
                  (pr (xa-air-opt-prune-unreachable-with-rpo (car rb) (cdr rb) nil))
                  (dr (xa-air-opt-dce-after-prune pr nil))
                  (fn1 (xa-air-opt-rebuild-fn-bi fn (car dr) (nth 1 pr))))
-            (xa-air-opt-l-af-bsearch-iter fn1 (fx- left 1) nil nil nil)))))))
+            (xa-air-opt-l-af-bsearch-iter fn1 (fx- left 1) nil nil nil (if pk (xa-air-twin-pk-fold (list all-b) pk) nil))))))))
 
 ;; Sink single-use `br` comparison `cn` to the end of `blk` past pure intervening instructions (restores cmp+jcc fusion).
 (def- xa-air-opt-l-af-sink-brcmp-blk (blk)
@@ -2784,27 +2784,30 @@
     (let* ((blk (vec-ref blks b)) (nb1 (xa-air-opt-l-af-sink-brcmp-blk blk)))
       (xa-air-opt-l-af-sink-blks blks (fx+ b 1) nb (cons (if (null nb1) blk nb1) acc) (or chg (not (null nb1)))))))
 
-;; Public AIR-L pass: algebraic folds (OR-mask merge, shifted bit-test, bool select + sign-bit OR,
-;; two-const `l.*.ovf`, `sext i32` + `l.shl 3` cancellation, disjoint bit-test & signed-range branch fusion,
-;; balanced binary search for dense `l.eq` chains, and branch-compare sinking).
-(def xa-air-opt-l-alg-fold-fn (fn)
+;; Public AIR-L pass body: algebraic folds (OR-mask merge, shifted bit-test, bool select + sign-bit OR,
+;; two-const `l.*.ovf`, `sext i32` + `l.shl 3` cancellation, disjoint bit-test & signed-range branch fusion, balanced binary
+;; search for dense `l.eq` chains, branch-compare sinking); non-nil `tk` returns `(list out pk-blks pk-insts)` (see twin).
+(def xa-air-opt-l-alg-fold-fn-tk (fn tk)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "loop-opt"))
             (fx<= nb 0) (xa-air-opt-has-handler-p blks 0 nb) (xa-air-opt-l-ic-has-hcase-p blks 0 nb))
-      fn
+      (xa-air-twin-tk-ret tk nil fn)
       (let* ((vt (xa-air-fn-valtbl fn)) (fdef (list vt blks nil))
              (r1 (xa-air-opt-l-af-inst-blks blks 0 nb fdef vt 0 (map) nil nil))
              (fn1 (if (nth 1 r1)
                     (let ((dr (xa-air-opt-dce-with-rpo (nth 0 r1) (xa-air-fn-blkidx fn) nil)))
                       (xa-air-opt-rebuild-fn-bi fn (car dr) (xa-air-fn-blkidx fn)))
                     fn))
-             (br (xa-air-opt-l-af-btbr-iter fn1 4 (if (eq fn1 fn) fdef nil)))
+             (br (xa-air-opt-l-af-btbr-iter fn1 4 (if (eq fn1 fn) fdef nil) (if tk (xa-air-twin-pk-fold (list fn (nth 0 r1) fn1) nil) nil)))
              (fn2 (nth 0 br))
-             (fn3 (xa-air-opt-l-af-bsearch-iter fn2 8 (nth 1 br) (nth 2 br) (nth 3 br)))
-             (fn4 (if (and (eq fn1 fn) (eq fn2 fn1) (eq fn3 fn2)) fn (xa-air-opt-l-fn-core fn3)))
+             (bs (xa-air-opt-l-af-bsearch-iter fn2 8 (nth 1 br) (nth 2 br) (nth 3 br) (nth 4 br)))
+             (fn3 (if tk (car bs) bs))
+             (c4 (if (and (eq fn1 fn) (eq fn2 fn1) (eq fn3 fn2)) nil (xa-air-opt-l-fn-core-tk fn3 tk)))
+             (fn4 (cond ((null c4) fn) (tk (car c4)) (t c4)))
              (b4 (xa-air-fn-blocks fn4))
              (sr (xa-air-opt-l-af-sink-blks b4 0 (vec-len b4) nil nil)))
-        (if (cdr sr) (xa-air-opt-rebuild-fn-bi fn4 (car sr) (xa-air-fn-blkidx fn4)) fn4)))))
+        (xa-air-twin-tk-ret tk (if tk (xa-air-twin-pk-fold (list fn3 (if c4 (cons (nth 1 c4) (nth 2 c4)) nil)) (cdr bs)) nil)
+          (if (cdr sr) (xa-air-opt-rebuild-fn-bi fn4 (car sr) (xa-air-fn-blkidx fn4)) fn4))))))
 
 ;; Rewrite the cloned `l.eq`/`l.ne` loop guard instruction `cn` to `l.uge`/`l.ult` with IV `xn` on the left.
 (def- xa-air-opt-loop-eq2u-insts (insts (i i64) (n i64) cn xn eop nop acc)
