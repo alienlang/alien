@@ -7,86 +7,52 @@
 
 (module browser.js_dom_v16
   (export MAX-MONO-ID v16-tag-id v16-scheme-id v16-sanitize-attr v16-sanitize-dataset-key v16-sanitize-style-val DomNodeV16 domnodev16-attached DomTreeV16 make-domtreev16 domtreev16-nodes v16-dom-new v16-dom-create-element v16-dom-set-dataset v16-dom-append-child v16-dom-remove-child PromiseSlotV16 promiseslotv16-state PromiseTableV16 make-promisetablev16 promisetablev16-raf-q v16-ptab-new v16-ptab-create v16-ptab-fulfill v16-ptab-add-dep v16-ptab-deref v16-ptab-terminal-cancel v16-ptab-sweep v16-ptab-all-check v16-ptab-race-check v16-ptab-raf-enqueue v16-ptab-raf-tick-admit v16-validate-async-await v16-json-validate-parse v16-json-stringify-check v16-obj-from-entries-safe v16-array-flat-cap)
-
   (import result :as res)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
-  (import browser.sec_url :as u) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
-
+  (import browser.sec_url :as u)
   ;; Maximum monotonic ID (2^52) -- prevents signed i64 overflow and IEEE-754 integer loss.
   (def MAX-MONO-ID () -> i64 4503599627370496)
-
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (skip-ws s (fx+ i 1) n) i))
-
+    (if (and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
   (def- trim-r ((s str) (i i64) (lo i64)) -> i64
-    (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
-
+    (if (and (fx> i lo) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1)))) (trim-r s (fx- i 1) lo) i))
   (def- trim ((s str)) -> str
     (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n a)))
       (if (fx>= a b) "" (sub s a b))))
-
   (def- str-has? ((hay str) (nd str) (i i64) (hn i64) (nn i64)) -> bool
     (cond ((fx> (fx+ i nn) hn) nil)
           ((string-eq-at hay i nd) t)
           (t (str-has? hay nd (fx+ i 1) hn nn))))
-
   ;; --- 1. Canonical Pinned 41-Tag Allowlist (`#72 sec-dom-mutate-v16-ok`: tag-id in 1..41, 0 = rejected) ---
-
-  ;; Return canonical pinned tag ID (1..41) via O(1) first-byte jump table, or 0 when disallowed.
+  ;; Return canonical pinned tag ID (1..41) via `lim/tbl-u8`, or 0 when disallowed.
   (def v16-tag-id ((raw str)) -> i64
     (let* ((t0 (bytes-ascii-downcase (trim raw)))
-           (n (len t0)))
-      (if (or (fx< n 1) (fx> n 8)) 0
-        (case (byte t0 0)
-          (97 (cond ((se? t0 "article") 5) ((se? t0 "aside") 10) ((se? t0 "a") 20) (t 0)))
-          (98 (cond ((se? t0 "button") 21) ((se? t0 "br") 38) (t 0)))
-          (99 (cond ((se? t0 "code") 31) ((se? t0 "canvas") 37) (t 0)))
-          (100 (if (se? t0 "div") 1 0))
-          (101 (if (se? t0 "em") 34 0))
-          (102 (cond ((se? t0 "footer") 7) ((se? t0 "form") 24) (t 0)))
-          (104 (cond ((se? t0 "header") 6) ((se? t0 "h1") 14) ((se? t0 "h2") 15) ((se? t0 "h3") 16)
-                     ((se? t0 "h4") 17) ((se? t0 "h5") 18) ((se? t0 "h6") 19) ((se? t0 "hr") 39) (t 0)))
-          (105 (cond ((se? t0 "input") 22) ((se? t0 "img") 36) (t 0)))
-          (108 (cond ((se? t0 "li") 13) ((se? t0 "label") 23) (t 0)))
-          (109 (cond ((se? t0 "main") 9) ((se? t0 "meter") 41) (t 0)))
-          (110 (if (se? t0 "nav") 8 0))
-          (111 (if (se? t0 "ol") 12 0))
-          (112 (cond ((se? t0 "p") 3) ((se? t0 "pre") 32) ((se? t0 "progress") 40) (t 0)))
-          (115 (cond ((se? t0 "span") 2) ((se? t0 "section") 4) ((se? t0 "strong") 33) ((se? t0 "small") 35) (t 0)))
-          (116 (cond ((se? t0 "table") 25) ((se? t0 "thead") 26) ((se? t0 "tbody") 27)
-                     ((se? t0 "tr") 28) ((se? t0 "td") 29) ((se? t0 "th") 30) (t 0)))
-          (117 (if (se? t0 "ul") 11 0))
-          (else 0)))))
-
+           (r (lim/tbl-u8 ";div=01;span=02;p=03;section=04;article=05;header=06;footer=07;nav=08;main=09;aside=10;ul=11;ol=12;li=13;h1=14;h2=15;h3=16;h4=17;h5=18;h6=19;a=20;button=21;input=22;label=23;form=24;table=25;thead=26;tbody=27;tr=28;td=29;th=30;code=31;pre=32;strong=33;em=34;small=35;img=36;canvas=37;br=38;hr=39;progress=40;meter=41;" t0)))
+      (if (fx< r 0) 0 r)))
   ;; --- 2. Positive Per-Tag Attribute Allowlist & Canonical sec_url Scheme Sanitizer ---
-
   ;; Strip leading/trailing C0/whitespace and internal ASCII tab/LF/CR per WHATWG URL preprocessing.
   (def- clean-url-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (if (or (fx= b 9) (fx= b 10) (fx= b 13))
           (clean-url-go s (fx+ i 1) n sb)
           (clean-url-go s (fx+ i 1) n (strbuf-push-byte! sb b))))))
-
   (def- trim-c0-l ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx<= (byte s i) 32)) (trim-c0-l s (fx+ i 1) n) i))
-
+    (if (and (fx< i n) (fx<= (lim/lim-b-at s i) 32)) (trim-c0-l s (fx+ i 1) n) i))
   (def- trim-c0-r ((s str) (i i64) (lo i64)) -> i64
-    (if (and (fx> i lo) (fx<= (byte s (fx- i 1)) 32)) (trim-c0-r s (fx- i 1) lo) i))
-
+    (if (and (fx> i lo) (fx<= (lim/lim-b-at s (fx- i 1)) 32)) (trim-c0-r s (fx- i 1) lo) i))
   (def- strip-url-c0 ((raw str)) -> str
     (let* ((n (len raw)) (a (trim-c0-l raw 0 n)) (b (trim-c0-r raw n a)))
       (if (fx>= a b) "" (clean-url-go raw a b (strbuf-new (fx- b a))))))
-
   (def- find-colon-before-slash ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) -1
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 58) i)
           ((or (fx= b 47) (fx= b 63) (fx= b 35) (fx= b 92)) -1)
           (t (find-colon-before-slash s (fx+ i 1) n))))))
-
   ;; Classify and canonicalize URL attribute value against base-url.
   ;; Returns (cons scheme-id canonical-url): 1=http, 2=https, 3=mailto (href only!), 4=safe-relative, 0=REJECTED.
   ;; Unconditionally rejects javascript:, vbscript:, data:, blob:, file:, canvas:, and SSRF hosts!
@@ -100,19 +66,19 @@
             ((fx> cp 0)
              (let ((sch (bytes-ascii-downcase (sub cl 0 cp))))
                (cond
-                 ((se? sch "mailto")
+                 ((lim/lim-se? sch "mailto")
                   (if (and allow-mailto (fx> n (fx+ cp 1)) (not (_cu/has-ctrl-byte? cl 0 n))) (cons 3 cl) (cons 0 "")))
-                 ((or (se? sch "http") (se? sch "https"))
+                 ((or (lim/lim-se? sch "http") (lim/lim-se? sch "https"))
                   (match (u/sec-url-parse cl (u/url-default-policy))
                     ((res/Err _) (cons 0 ""))
                     ((res/Ok su)
-                     (cons (if (se? sch "https") 2 1) (u/safeurl-canonical su)))))
+                     (cons (if (lim/lim-se? sch "https") 2 1) (u/safeurl-canonical su)))))
                  (t (cons 0 "")))) ;; blocks javascript:, vbscript:, data:, blob:, file:, canvas: etc.
              )
             ;; Relative path (reject protocol-relative //evil, /\evil, backslash \, leading `:`, and fail closed on invalid base!)
             ((or (fx= cp 0)
-                 (and (fx>= n 2) (fx= (byte cl 0) 47) (or (fx= (byte cl 1) 47) (fx= (byte cl 1) 92)))
-                 (fx= (byte cl 0) 92))
+                 (and (fx>= n 2) (fx= (lim/lim-b-at cl 0) 47) (or (fx= (lim/lim-b-at cl 1) 47) (fx= (lim/lim-b-at cl 1) 92)))
+                 (fx= (lim/lim-b-at cl 0) 92))
              (cons 0 ""))
             (t
              (match (u/sec-url-parse base-url (u/url-default-policy))
@@ -121,7 +87,6 @@
                 (match (u/sec-url-resolve bsu cl (u/url-default-policy))
                   ((res/Err _) (cons 0 ""))
                   ((res/Ok su) (cons 4 (u/safeurl-canonical su))))))))))))
-
   ;; Sanitize style="..." attribute value (rejects url(), image-set(), src(), @import, expression(), javascript:, comments, escapes).
   (def v16-sanitize-style-val ((raw str)) -> (res/Result str str)
     (let* ((lo (bytes-ascii-downcase (trim raw))) (n (len lo)))
@@ -133,19 +98,17 @@
              (str-has? lo "javascript:" 0 n 11) (str-has? lo "\\" 0 n 1))
          (res/Err "ERR_SECURITY: disallowed construct in style attribute"))
         (t (res/Ok (trim raw))))))
-
   ;; Validate dataset key `[a-zA-Z0-9_-]{1,64}` and convert camelCase to `data-<kebab>`.
   (def- ds-key-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (? str)
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((and (fx>= b 65) (fx<= b 90))
            (ds-key-go s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 45) (fx+ b 32))))
           ((or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95))
            (ds-key-go s (fx+ i 1) n (strbuf-push-byte! sb b)))
           (t nil)))))
-
   (def v16-sanitize-dataset-key ((key str)) -> (res/Result str str)
     (let ((n (len key)))
       (if (or (fx= n 0) (fx> n 64))
@@ -155,78 +118,50 @@
             ((null dk) (res/Err "ERR_SECURITY: invalid dataset key char"))
             ((fx> (len dk) 69) (res/Err "ERR_SECURITY: dataset key exceeds 69 B after kebab expansion"))
             (t (res/Ok dk)))))))
-
   (def- data-attr-ok? ((a str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t)
-          ((let ((b (byte a i)))
+          ((let ((b (lim/lim-b-at a i)))
              (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95)))
            (data-attr-ok? a (fx+ i 1) n))
           (t nil)))
-
   (def- safe-input-type? ((v str)) -> bool
-    (let ((lo (bytes-ascii-downcase (trim v))))
-      (or (se? lo "text") (se? lo "search") (se? lo "email") (se? lo "url") (se? lo "number")
-          (se? lo "checkbox") (se? lo "radio") (se? lo "submit") (se? lo "button")
-          (se? lo "range") (se? lo "hidden"))))
-
+    (lim/tbl-has? ";text;search;email;url;number;checkbox;radio;submit;button;range;hidden;" (bytes-ascii-downcase (trim v))))
   ;; Positive per-tag attribute allowlist (ZERO denylist gaps!).
   ;; Returns Ok(cons scheme-id sanitized-val) where scheme-id is 0 for non-URL attrs or 1..4 for URL attrs.
   (def v16-sanitize-attr ((tag str) (attr-raw str) (val-raw str) (base-url str)) -> (res/Result (pair i64 str) str)
-    (let* ((tg (bytes-ascii-downcase (trim tag)))
-           (a (bytes-ascii-downcase (trim attr-raw)))
-           (an (len a)) (vn (len val-raw))
-           (is-data (and (fx> an 5) (se? (sub a 0 5) "data-"))))
+    (let* ((tg (bytes-ascii-downcase (trim tag))) (a (bytes-ascii-downcase (trim attr-raw))) (an (len a)) (vn (len val-raw))
+           (is-data (and (fx> an 5) (string-eq-at a 0 "data-"))))
       (cond
-        ((or (fx= (v16-tag-id tg) 0) (fx= an 0) (fx> an (if is-data 69 64)) (fx> vn 2048))
+        ((or (fx= (v16-tag-id tg) 0) (fx= an 0) (fx> an (if is-data 69 64)) (fx> vn 2048) (fx>= (bytes-find-byte a 0 58) 0))
          (res/Err "ERR_SECURITY: disallowed tag or attribute size"))
-        ;; Global allowlisted attributes
-        ((or (se? a "id") (se? a "class") (se? a "title") (se? a "role")
-             (se? a "aria-label") (se? a "aria-hidden") (se? a "aria-expanded")
-             (se? a "aria-selected") (se? a "dir") (se? a "lang"))
-         (res/Ok (cons 0 val-raw)))
-        ((se? a "tabindex")
+        ((lim/tbl-has? ";id;class;title;role;aria-label;aria-hidden;aria-expanded;aria-selected;dir;lang;" a) (res/Ok (cons 0 val-raw)))
+        ((lim/lim-se? a "tabindex")
          (let ((tv (trim val-raw)))
-           (if (or (se? tv "0") (se? tv "-1")) (res/Ok (cons 0 tv)) (res/Err "ERR_SECURITY: tabindex must be 0 or -1"))))
-        ((se? a "style")
+           (if (or (lim/lim-se? tv "0") (lim/lim-se? tv "-1")) (res/Ok (cons 0 tv)) (res/Err "ERR_SECURITY: tabindex must be 0 or -1"))))
+        ((lim/lim-se? a "style")
          (match (v16-sanitize-style-val val-raw) ((res/Err e) (res/Err e)) ((res/Ok sv) (res/Ok (cons 0 sv)))))
-        ((and (fx> an 5) (se? (sub a 0 5) "data-") (fx<= an 69) (data-attr-ok? a 5 an))
-         (res/Ok (cons 0 val-raw)))
-        ;; Per-tag URL attributes routed through canonical sec_url
-        ((and (se? tg "a") (se? a "href"))
+        ((and is-data (fx<= an 69) (data-attr-ok? a 5 an)) (res/Ok (cons 0 val-raw)))
+        ((and (lim/lim-se? tg "a") (lim/lim-se? a "href"))
          (let ((pr (v16-scheme-id val-raw base-url t)))
            (if (fx= (car pr) 0) (res/Err "ERR_SECURITY: blocked href URL") (res/Ok pr))))
-        ((and (se? tg "img") (se? a "src"))
+        ((and (lim/lim-se? tg "img") (lim/lim-se? a "src"))
          (let ((pr (v16-scheme-id val-raw base-url nil)))
            (if (fx= (car pr) 0) (res/Err "ERR_SECURITY: blocked img src URL") (res/Ok pr))))
-        ((and (se? tg "form") (se? a "action"))
+        ((and (lim/lim-se? tg "form") (lim/lim-se? a "action"))
          (let ((pr (v16-scheme-id val-raw base-url nil)))
            (if (fx= (car pr) 0) (res/Err "ERR_SECURITY: blocked form action URL") (res/Ok pr))))
-        ;; Per-tag non-URL attributes
-        ((and (se? tg "img") (or (se? a "alt") (se? a "width") (se? a "height"))) (res/Ok (cons 0 val-raw)))
-        ((and (se? tg "canvas") (or (se? a "width") (se? a "height"))) (res/Ok (cons 0 val-raw)))
-        ((and (se? tg "form") (se? a "method"))
+        ((and (lim/lim-se? tg "form") (lim/lim-se? a "method"))
          (let ((mv (bytes-ascii-downcase (trim val-raw))))
-           (if (or (se? mv "get") (se? mv "post")) (res/Ok (cons 0 mv)) (res/Err "ERR_SECURITY: invalid form method"))))
-        ((and (se? tg "input") (se? a "type"))
+           (if (or (lim/lim-se? mv "get") (lim/lim-se? mv "post")) (res/Ok (cons 0 mv)) (res/Err "ERR_SECURITY: invalid form method"))))
+        ((and (lim/lim-se? tg "input") (lim/lim-se? a "type"))
          (if (safe-input-type? val-raw) (res/Ok (cons 0 (bytes-ascii-downcase (trim val-raw)))) (res/Err "ERR_SECURITY: invalid input type")))
-        ((and (se? tg "input") (or (se? a "name") (se? a "value") (se? a "placeholder") (se? a "checked")
-                                     (se? a "disabled") (se? a "readonly") (se? a "min") (se? a "max")
-                                     (se? a "step") (se? a "maxlength")))
-         (res/Ok (cons 0 val-raw)))
-        ((and (se? tg "button") (se? a "type"))
+        ((and (lim/lim-se? tg "button") (lim/lim-se? a "type"))
          (let ((tv (bytes-ascii-downcase (trim val-raw))))
-           (if (or (se? tv "button") (se? tv "submit") (se? tv "reset")) (res/Ok (cons 0 tv)) (res/Err "ERR_SECURITY: invalid button type"))))
-        ((and (se? tg "button") (or (se? a "name") (se? a "value") (se? a "disabled"))) (res/Ok (cons 0 val-raw)))
-        ((and (se? tg "label") (se? a "for")) (res/Ok (cons 0 val-raw)))
-        ((and (or (se? tg "td") (se? tg "th")) (or (se? a "colspan") (se? a "rowspan"))) (res/Ok (cons 0 val-raw)))
-        ((and (or (se? tg "progress") (se? tg "meter"))
-              (or (se? a "value") (se? a "min") (se? a "max") (se? a "low") (se? a "high") (se? a "optimum")))
+           (if (lim/tbl-has? ";button;submit;reset;" tv) (res/Ok (cons 0 tv)) (res/Err "ERR_SECURITY: invalid button type"))))
+        ((lim/tbl-has? ";img:alt;img:width;img:height;canvas:width;canvas:height;input:name;input:value;input:placeholder;input:checked;input:disabled;input:readonly;input:min;input:max;input:step;input:maxlength;button:name;button:value;button:disabled;label:for;td:colspan;td:rowspan;th:colspan;th:rowspan;progress:value;progress:min;progress:max;progress:low;progress:high;progress:optimum;meter:value;meter:min;meter:max;meter:low;meter:high;meter:optimum;" (cat (cat tg ":") a))
          (res/Ok (cons 0 val-raw)))
-        ;; EVERYTHING ELSE (on*, background, poster, ping, cite, form, formaction, target, srcdoc, srcset...) REJECTED!
         (t (res/Err (cat "ERR_SECURITY: attribute not on positive allowlist: " a))))))
-
   ;; --- 3. Safe Atomic DOM Tree Mutation (`#72 sec-dom-mutate-v16-ok`, depth + 1 + subtree_height <= 64) ---
-
   ;; DOM element node with O(1) indexed child maps preserving exact append order.
   (data DomNodeV16
     (DomNode16
@@ -239,7 +174,6 @@
       (attrs (map str str))
       (text str)
       (attached bool)))
-
   ;; Build (child-seq, child-ord, next-cseq) maps from a child UID list (-1 marks forged duplicate UIDs).
   (def- build-child-idx ((ks (list i64)) (seq i64) (cseq (map i64 i64)) (cord (map i64 i64)))
       -> (tuple (map i64 i64) (map i64 i64) i64)
@@ -247,7 +181,6 @@
       (vec cseq cord seq)
       (let ((k (car ks)))
         (build-child-idx (cdr ks) (fx+ seq 1) (put cseq k (if (has cseq k) -1 seq)) (put cord seq k)))))
-
   ;; Remove all occurrences of `cid` from `cord` (O(1) via `sq` for unique children; fallback scan for forged duplicates).
   (def- cord-drop-cid ((cord (map i64 i64)) (cid i64) (sq i64)) -> (map i64 i64)
     (if (fx>= sq 0)
@@ -255,11 +188,9 @@
       (map-fold (lambda ((acc (map i64 i64)) (s i64) (v i64)) -> (map i64 i64)
                   (if (fx= v cid) (del acc s) acc))
                 cord cord)))
-
   ;; Collect ordered child UIDs in ascending sequence order.
   (def- collect-child-ord ((cord (map i64 i64)) (ks (list i64)) (acc (list i64))) -> (list i64)
     (if (null ks) (reverse acc) (collect-child-ord cord (cdr ks) (cons (get cord (car ks)) acc))))
-
   ;; Construct a DomNodeV16 with O(1) indexed child storage.
   (def- make-domnodev16 ((uid i64) (tag str) (parent i64) (children (list i64))
                         (attrs (map str str)) (text str) (attached bool)) -> DomNodeV16
@@ -267,7 +198,6 @@
       (DomNode16 uid tag parent (map) (map) 0 attrs text attached)
       (let ((ci (build-child-idx children 0 (map) (map))))
         (DomNode16 uid tag parent (at ci 0) (at ci 1) (at ci 2) attrs text attached))))
-
   ;; Accessors for DomNodeV16 fields.
   (def- domnodev16-uid ((nd DomNodeV16)) -> i64 (match nd ((DomNode16 uid _ _ _ _ _ _ _ _) uid)))
   ;; Tag name of a DomNodeV16.
@@ -284,18 +214,15 @@
   (def- domnodev16-text ((nd DomNodeV16)) -> str (match nd ((DomNode16 _ _ _ _ _ _ _ text _) text)))
   ;; Whether a DomNodeV16 is attached to the document root.
   (def domnodev16-attached ((nd DomNodeV16)) -> bool (match nd ((DomNode16 _ _ _ _ _ _ _ _ att) att)))
-
   ;; True when a DomNodeV16 has zero children in O(1).
   (def- domnode-no-kids? ((nd DomNodeV16)) -> bool
     (match nd ((DomNode16 _ _ _ _ cord _ _ _ _) (fx= (len cord) 0))))
-
   ;; Append child UID `cid` to `nd` in O(1), preserving child insertion order.
   (def- domnode-add-child ((nd DomNodeV16) (cid i64)) -> DomNodeV16
     (match nd
       ((DomNode16 uid tag par cseq cord nseq attrs text att)
        (let ((cord0 (if (has cseq cid) (cord-drop-cid cord cid (get cseq cid)) cord)))
          (DomNode16 uid tag par (put cseq cid nseq) (put cord0 nseq cid) (fx+ nseq 1) attrs text att)))))
-
   ;; Remove child UID `cid` from `nd` in O(1) (falling back to full sweep on forged duplicate child lists).
   (def- domnode-del-child ((nd DomNodeV16) (cid i64)) -> DomNodeV16
     (match nd
@@ -303,36 +230,28 @@
        (if (not (has cseq cid))
          nd
          (DomNode16 uid tag par (del cseq cid) (cord-drop-cid cord cid (get cseq cid)) nseq attrs text att)))))
-
   ;; Update parent and attached flags of `nd` in O(1) without touching its child maps.
   (def- domnode-with-par-att ((nd DomNodeV16) (par i64) (att bool)) -> DomNodeV16
     (match nd ((DomNode16 uid tag _ cseq cord nseq attrs text _) (DomNode16 uid tag par cseq cord nseq attrs text att))))
-
   ;; Update attrs map of `nd` in O(1) without touching its child maps.
   (def- domnode-with-attrs ((nd DomNodeV16) (attrs (map str str))) -> DomNodeV16
     (match nd ((DomNode16 uid tag par cseq cord nseq _ text att) (DomNode16 uid tag par cseq cord nseq attrs text att))))
-
   ;; Update textContent of `nd` in O(1) without touching its child maps.
   (def- domnode-with-text ((nd DomNodeV16) (text str)) -> DomNodeV16
     (match nd ((DomNode16 uid tag par cseq cord nseq attrs _ att) (DomNode16 uid tag par cseq cord nseq attrs text att))))
-
   (struct DomTreeV16
     (nodes (map i64 DomNodeV16)) (root-uid i64) (next-uid i64) (total-alloc i64) (turn-muts i64) (base-url str))
-
   (def v16-dom-new ((base-url str)) -> DomTreeV16
     (let ((root (make-domnodev16 1 "div" -1 nil (map) "" t)))
       (make-domtreev16 (put (map) 1 root) 1 2 1 0 base-url)))
-
   ;; Root depth == 0; walk parent pointers up to 65 hops.
   (def- node-depth-go ((ns (map i64 DomNodeV16)) (uid i64) (acc i64)) -> i64
     (if (or (fx> acc 65) (not (has ns uid)))
       acc
       (let ((par (domnodev16-parent (get ns uid))))
         (if (fx< par 0) acc (node-depth-go ns par (fx+ acc 1))))))
-
   (def- v16-dom-node-depth ((dt DomTreeV16) (uid i64)) -> i64
     (node-depth-go (domtreev16-nodes dt) uid 0))
-
   ;; Leaf subtree_height == 0; parent of leaf has subtree_height == 1.
   ;; Decrements `depth-rem` ONLY on downward tree descent (NEVER across siblings!) and fails closed (65) on exhaustion!
   (def- max-kid-ht ((ns (map i64 DomNodeV16)) (ks (list i64)) (depth-rem i64) (best i64)) -> i64
@@ -340,7 +259,6 @@
       best
       (let ((h (subtree-ht-go ns (car ks) (fx- depth-rem 1))))
         (if (fx>= h 65) 65 (max-kid-ht ns (cdr ks) depth-rem (_cu/imax best h))))))
-
   (def- subtree-ht-go ((ns (map i64 DomNodeV16)) (uid i64) (depth-rem i64)) -> i64
     (cond
       ((fx<= depth-rem 0) 65)
@@ -348,23 +266,19 @@
       (t
        (let ((nd (get ns uid)))
          (if (domnode-no-kids? nd) 0 (fx+ 1 (max-kid-ht ns (domnodev16-children nd) depth-rem 0)))))))
-
   (def- v16-dom-subtree-height ((dt DomTreeV16) (uid i64)) -> i64
     (subtree-ht-go (domtreev16-nodes dt) uid 66))
-
   (def- is-ancestor? ((ns (map i64 DomNodeV16)) (cand-anc i64) (cur i64) (hops i64)) -> bool
     (cond
       ((or (fx< cur 0) (fx> hops 66) (not (has ns cur))) nil)
       ((fx= cur cand-anc) t)
       (t (is-ancestor? ns cand-anc (domnodev16-parent (get ns cur)) (fx+ hops 1)))))
-
   ;; Pre-guarded wrapper over Lean #72 `sec-dom-mutate-v16-ok` so forged DomTreeV16 counters fail closed without trapping requires.
   (def- dom-mut-ok? ((tot i64) (pd i64) (sh i64) (muts i64) (tid i64) (attrs i64) (is-url i64) (sch i64) (is-anc i64)) -> bool
     (and (fx>= tot 0) (fx<= tot 4096) (fx>= pd 0) (fx<= pd 64) (fx>= sh 0) (fx<= sh 64)
          (fx>= muts 0) (fx<= muts 256) (fx>= tid 1) (fx<= tid 41) (fx>= attrs 0) (fx<= attrs 32)
          (fx>= is-url 0) (fx<= is-url 1) (fx>= sch 0) (fx<= sch 4) (fx>= is-anc 0) (fx<= is-anc 1)
          (fx= (vs/sec-dom-mutate-v16-ok tot pd sh muts tid attrs is-url sch is-anc) 1)))
-
   ;; Create a new detached element strictly gated by 41-tag allowlist & total_nodes <= 4096 (#72).
   (def v16-dom-create-element ((dt DomTreeV16) (tag str)) -> (res/Result (pair DomTreeV16 i64) str)
     (let* ((tid (v16-tag-id tag))
@@ -380,7 +294,6 @@
            (res/Ok (cons (make-domtreev16 (put (domtreev16-nodes dt) uid nd) (domtreev16-root-uid dt)
                            (fx+ uid 1) tot1 muts1 (domtreev16-base-url dt))
                          uid)))))))
-
   (def- v16-dom-set-attr ((dt DomTreeV16) (uid i64) (attr str) (val str)) -> (res/Result DomTreeV16 str)
     (if (not (has (domtreev16-nodes dt) uid))
       (res/Err "ERR_DOM: stale node handle")
@@ -400,12 +313,10 @@
                (res/Ok (make-domtreev16 (put (domtreev16-nodes dt) uid (domnode-with-attrs nd as1))
                          (domtreev16-root-uid dt) (domtreev16-next-uid dt) (domtreev16-total-alloc dt)
                          muts1 (domtreev16-base-url dt))))))))))
-
   (def v16-dom-set-dataset ((dt DomTreeV16) (uid i64) (key str) (val str)) -> (res/Result DomTreeV16 str)
     (match (v16-sanitize-dataset-key key)
       ((res/Err e) (res/Err e))
       ((res/Ok dk) (v16-dom-set-attr dt uid dk val))))
-
   ;; Text-only setter (NEVER parses HTML!).
   (def- v16-dom-set-text ((dt DomTreeV16) (uid i64) (txt str)) -> (res/Result DomTreeV16 str)
     (cond
@@ -420,13 +331,11 @@
            (res/Ok (make-domtreev16 (put (domtreev16-nodes dt) uid (domnode-with-text nd txt))
                      (domtreev16-root-uid dt) (domtreev16-next-uid dt) (domtreev16-total-alloc dt)
                      muts1 (domtreev16-base-url dt))))))))
-
   ;; Propagate `attached` state down a bounded subtree (depth-rem <= 66) so descendants match their root.
   (def- set-kids-attached ((ns (map i64 DomNodeV16)) (ks (list i64)) (att bool) (depth-rem i64)) -> (map i64 DomNodeV16)
     (if (or (null ks) (fx<= depth-rem 0))
       ns
       (set-kids-attached (set-subtree-attached ns (car ks) att depth-rem) (cdr ks) att depth-rem)))
-
   (def- set-subtree-attached ((ns (map i64 DomNodeV16)) (uid i64) (att bool) (depth-rem i64)) -> (map i64 DomNodeV16)
     (if (or (fx<= depth-rem 0) (not (has ns uid)))
       ns
@@ -435,7 +344,6 @@
                     ns
                     (put ns uid (domnode-with-par-att nd (domnodev16-parent nd) att)))))
         (if (domnode-no-kids? nd) ns1 (set-kids-attached ns1 (domnodev16-children nd) att (fx- depth-rem 1))))))
-
   ;; Detach child from any prior parent (preserving strict tree, never DAG) and append under parent in O(1).
   ;; Enforces exact `parent_depth + 1 + subtree_height(child) <= 64`, `is_anc == 0` via `#72`, and non-root reparenting!
   (def v16-dom-append-child ((dt DomTreeV16) (par-uid i64) (ch-uid i64)) -> (res/Result DomTreeV16 str)
@@ -467,7 +375,6 @@
                            (set-kids-attached ns2 (domnodev16-children ch) patt 66))))
                (res/Ok (make-domtreev16 ns3 (domtreev16-root-uid dt) (domtreev16-next-uid dt)
                          (domtreev16-total-alloc dt) muts1 (domtreev16-base-url dt))))))))))
-
   (def v16-dom-remove-child ((dt DomTreeV16) (par-uid i64) (ch-uid i64)) -> (res/Result DomTreeV16 str)
     (let ((ns0 (domtreev16-nodes dt)))
       (if (or (not (has ns0 par-uid)) (not (has ns0 ch-uid)))
@@ -488,19 +395,16 @@
                            ns1)))
                (res/Ok (make-domtreev16 ns2 (domtreev16-root-uid dt) (domtreev16-next-uid dt)
                          (domtreev16-total-alloc dt) muts1 (domtreev16-base-url dt))))))))))
-
   (def- detach-all-kids ((dt DomTreeV16) (par-uid i64) (ks (list i64))) -> (res/Result DomTreeV16 str)
     (if (null ks) (res/Ok dt)
       (match (v16-dom-remove-child dt par-uid (car ks))
         ((res/Err e) (res/Err e))
         ((res/Ok d1) (detach-all-kids d1 par-uid (cdr ks))))))
-
   (def- append-list-go ((dt DomTreeV16) (par-uid i64) (ks (list i64))) -> (res/Result DomTreeV16 str)
     (if (null ks) (res/Ok dt)
       (match (v16-dom-append-child dt par-uid (car ks))
         ((res/Err e) (res/Err e))
         ((res/Ok d1) (append-list-go d1 par-uid (cdr ks))))))
-
   (def- v16-dom-replace-children ((dt DomTreeV16) (par-uid i64) (new-kids (list i64))) -> (res/Result DomTreeV16 str)
     (if (not (has (domtreev16-nodes dt) par-uid))
       (res/Err "ERR_DOM: stale parent handle")
@@ -508,13 +412,10 @@
         (match (detach-all-kids dt par-uid old-ks)
           ((res/Err e) (res/Err e))
           ((res/Ok d1) (append-list-go d1 par-uid new-kids))))))
-
   ;; --- 4. Live PromiseTableV16, Transitive Tracing Sweep & Non-Guest BFS Terminal Cancel (`#70`) ---
-
   ;; state: 0=Pending, 1=Fulfilled, 2=Rejected; val carries outcome string + nested child PIDs encoded in val-pids.
   (struct PromiseSlotV16
     (pid i64) (state i64) (val str) (val-pids (list i64)) (deps (list i64)) (fetch-req i64))
-
   ;; Live promise table with O(1) pending counter and O(1) reversed rAF queue.
   (data PromiseTableV16
     (PTab16
@@ -525,18 +426,15 @@
       (raf-rev (list str))
       (raf-len i64)
       (pend-cnt i64)))
-
   ;; Count pending promises in `m` via zero-sort map-fold.
   (def- count-pending-map ((m (map i64 PromiseSlotV16))) -> i64
     (map-fold (lambda ((acc i64) (_k i64) (sl PromiseSlotV16)) -> i64
                 (if (fx= (promiseslotv16-state sl) 0) (fx+ acc 1) acc))
               0 m))
-
   ;; Construct a PromiseTableV16 with O(1) cached pending count and rAF queue length.
   (def make-promisetablev16 ((slots (map i64 PromiseSlotV16)) (next-pid i64) (turn-created i64)
                              (waves i64) (raf-q (list str))) -> PromiseTableV16
     (PTab16 slots next-pid turn-created waves (reverse raf-q) (len raf-q) (count-pending-map slots)))
-
   ;; Return the promise slot map of `pt`.
   (def- promisetablev16-slots ((pt PromiseTableV16)) -> (map i64 PromiseSlotV16)
     (match pt ((PTab16 slots _ _ _ _ _ _) slots)))
@@ -552,18 +450,15 @@
   ;; Return queued rAF callback sources in FIFO order.
   (def promisetablev16-raf-q ((pt PromiseTableV16)) -> (list str)
     (match pt ((PTab16 _ _ _ _ raf-rev _ _) (reverse raf-rev))))
-
   ;; Construct an empty PromiseTableV16.
   (def v16-ptab-new () -> PromiseTableV16
     (PTab16 (map) 1 0 0 nil 0 0))
-
   ;; Pre-guarded wrapper over Lean #70 `sec-js-promise-v16-ok` so forged PromiseTableV16 counters fail closed without trapping requires.
   (def- ptab-ok? ((live i64) (pend i64) (tc i64) (reacts i64) (waves i64) (qlen i64) (arity i64) (raf i64)) -> bool
     (and (fx>= live 0) (fx<= live 128) (fx>= pend 0) (fx<= pend 64) (fx>= tc 0) (fx<= tc 64)
          (fx>= reacts 0) (fx<= reacts 16) (fx>= waves 0) (fx<= waves 16) (fx>= qlen 0) (fx<= qlen 64)
          (fx>= arity 0) (fx<= arity 32) (fx>= raf 0) (fx<= raf 8)
          (fx= (vs/sec-js-promise-v16-ok live pend tc reacts waves qlen arity raf) 1)))
-
   ;; Allocate a new pending promise slot in O(1) while enforcing #70 live/pending/turn/rAF budgets.
   (def v16-ptab-create ((pt PromiseTableV16) (fetch-req i64)) -> (res/Result (pair PromiseTableV16 i64) str)
     (match pt
@@ -578,11 +473,9 @@
            (t
             (let ((sl (make-promiseslotv16 pid 0 "" nil nil fetch-req)))
               (res/Ok (cons (PTab16 (put m pid sl) (fx+ pid 1) tc1 waves raf-rev rafn pend1) pid)))))))))
-
   (def v16-ptab-deref ((pt PromiseTableV16) (pid i64)) -> (res/Result PromiseSlotV16 str)
     (let ((m (promisetablev16-slots pt)))
       (if (has m pid) (res/Ok (get m pid)) (res/Err "TypeError: expired promise"))))
-
   (def v16-ptab-fulfill ((pt PromiseTableV16) (pid i64) (val str) (val-pids (list i64))) -> (res/Result PromiseTableV16 str)
     (match pt
       ((PTab16 m npid tc waves raf-rev rafn pend0)
@@ -596,7 +489,6 @@
               (let ((sl1 (make-promiseslotv16 pid 1 val val-pids (promiseslotv16-deps sl) (promiseslotv16-fetch-req sl)))
                     (pend1 (if (fx> pend0 0) (fx- pend0 1) 0)))
                 (res/Ok (PTab16 (put m pid sl1) npid tc waves raf-rev rafn pend1))))))))))
-
   (def- v16-ptab-reject ((pt PromiseTableV16) (pid i64) (reason str)) -> (res/Result PromiseTableV16 str)
     (match pt
       ((PTab16 m npid tc waves raf-rev rafn pend0)
@@ -608,7 +500,6 @@
              (let ((sl1 (make-promiseslotv16 pid 2 reason nil (promiseslotv16-deps sl) (promiseslotv16-fetch-req sl)))
                    (pend1 (if (fx> pend0 0) (fx- pend0 1) 0)))
                (res/Ok (PTab16 (put m pid sl1) npid tc waves raf-rev rafn pend1)))))))))
-
   (def v16-ptab-add-dep ((pt PromiseTableV16) (src-pid i64) (dep-pid i64)) -> (res/Result PromiseTableV16 str)
     (match pt
       ((PTab16 m npid tc waves raf-rev rafn pend0)
@@ -622,11 +513,9 @@
              (let ((sl1 (make-promiseslotv16 src-pid (promiseslotv16-state sl) (promiseslotv16-val sl)
                           (promiseslotv16-val-pids sl) (cons dep-pid ds) (promiseslotv16-fetch-req sl))))
                (res/Ok (PTab16 (put m src-pid sl1) npid tc waves raf-rev rafn pend0)))))))))
-
   ;; Push all IDs of `xs` onto the back of an Okasaki queue in O(|xs|).
   (def- rev-onto-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
     (if (null xs) acc (rev-onto-i64 (cdr xs) (cons (car xs) acc))))
-
   ;; Non-guest BFS terminal failure cascade (<= 128 promises, ZERO JS execution, O(1) amortized Okasaki queue):
   ;; Transitions `pid` and every reachable dependent `.then`/combinator/`async` promise to Rejected(ERR_LIMIT)
   ;; with reaction lists cleared so zero dependent promises remain orphaned!
@@ -649,14 +538,12 @@
                          nil (promiseslotv16-fetch-req sl))))
              (bfs-cancel-go qf1 (rev-onto-i64 ds qb) (put vis cur t) (put m cur sl1)
                (fx+ steps 1) (if was-pend (fx+ settled 1) settled))))))))
-
   (def v16-ptab-terminal-cancel ((pt PromiseTableV16) (pid i64)) -> PromiseTableV16
     (match pt
       ((PTab16 m npid tc waves raf-rev rafn pend0)
        (let* ((r (bfs-cancel-go (list pid) nil (map) m 0 0))
               (pend1 (fx- pend0 (cdr r))))
          (PTab16 (car r) npid tc waves raf-rev rafn (if (fx< pend1 0) 0 pend1))))))
-
   ;; Transitive graph-tracing reclamation sweep using an O(1) amortized Okasaki BFS queue:
   ;; Explicitly traces ALL roots AND `JPromise(pid) -> PromiseSlot(pid) -> stored outcome val-pids` AND `deps`,
   ;; preserving pending promises & reachable settled promises, reclaiming only unreachable settled promises with empty deps!
@@ -673,7 +560,6 @@
            (let* ((sl (get m cur))
                   (qb1 (rev-onto-i64 (promiseslotv16-deps sl) (rev-onto-i64 (promiseslotv16-val-pids sl) qb))))
              (trace-pids-go qf1 qb1 m (put vis cur t) (fx+ steps 1))))))))
-
   ;; Reclaim unreachable settled promises with empty dependency lists via zero-sort map-fold passes.
   (def v16-ptab-sweep ((pt PromiseTableV16) (extra-roots (list i64))) -> PromiseTableV16
     (match pt
@@ -691,13 +577,10 @@
                                  acc))
                              (cons (map) 0) m)))
          (PTab16 (car out) npid 0 0 raf-rev rafn (cdr out))))))
-
   (def v16-ptab-all-check ((arity i64)) -> bool
     (and (fx>= arity 0) (fx<= arity 32) (fx= (vs/sec-js-promise-v16-ok 1 0 0 0 0 0 arity 0) 1)))
-
   (def v16-ptab-race-check ((arity i64)) -> bool
     (and (fx>= arity 0) (fx<= arity 32) (fx= (vs/sec-js-promise-v16-ok 1 0 0 0 0 0 arity 0) 1)))
-
   ;; Double-buffered rAF queue (<= 8 callbacks) with O(1) enqueue + headroom check (in_flight_fetches + 1 <= rem_ids)!
   (def v16-ptab-raf-enqueue ((pt PromiseTableV16) (cb-src str)) -> (res/Result PromiseTableV16 str)
     (match pt
@@ -706,7 +589,6 @@
          (if (not (ptab-ok? 0 0 0 0 0 0 0 rn1))
            (res/Err "ERR_LIMIT: requestAnimationFrame queue cap (8) exceeded")
            (res/Ok (PTab16 m npid tc waves (cons cb-src raf-rev) rn1 pend0)))))))
-
   ;; Snapshot-before-run rAF tick admission:
   ;; - Empty queue -> returns Ok(cons nil pt) with ZERO turn_id mint!
   ;; - Non-empty -> requires `in_flight + 1 <= rem_ids` BEFORE minting turn_id, clearing raf_q immediately!
@@ -718,70 +600,63 @@
          ((fx= rafn 0) (res/Ok (cons nil pt)))
          ((fx> (fx+ in-flight 1) rem-ids) (res/Err "ERR_LIMIT: rAF refused to preserve fetch settlement headroom"))
          (t (res/Ok (cons (reverse raf-rev) (PTab16 m npid tc waves nil 0 pend0))))))))
-
   ;; --- 5. Strict 4-Form Whitelist `async`/`await` Validator ---
   ;; Accepts `await <sync_expr>` ONLY at top-level statement position of an `async` body or `try { ... } catch (e) { ... }`
   ;; (with NO `finally`!) in: (1) `await e;`, (2) `const|let x = await e;`, (3) `x = await e;`, (4) `return await e;`.
   ;; Rejects ALL other occurrences (if/else/switch/loops/catch/try-finally/nested sub-expressions) with SyntaxError!
-
   (def- ident-ch? ((b i64)) -> bool
     (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
         (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36)))
-
   (def- has-await-kw? ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx> (fx+ i 5) n) nil)
       ((and (string-eq-at s i "await")
-            (or (fx= i 0) (not (ident-ch? (byte s (fx- i 1)))))
-            (or (fx= (fx+ i 5) n) (not (ident-ch? (byte s (fx+ i 5))))))
+            (or (fx= i 0) (not (ident-ch? (lim/lim-b-at s (fx- i 1)))))
+            (or (fx= (fx+ i 5) n) (not (ident-ch? (lim/lim-b-at s (fx+ i 5))))))
        t)
       (t (has-await-kw? s (fx+ i 1) n))))
-
   (def- valid-await-stmt? ((st0 str)) -> bool
     (let* ((s (trim st0)) (n (len s)))
       (cond
         ((not (has-await-kw? s 0 n)) t)
         ;; (1) `await <sync_expr>`
-        ((and (fx> n 6) (string-eq-at s 0 "await") (_cu/ws?-2 (byte s 5)))
+        ((and (fx> n 6) (string-eq-at s 0 "await") (_cu/ws?-2 (lim/lim-b-at s 5)))
          (not (has-await-kw? s 6 n)))
         ;; (4) `return await <sync_expr>`
-        ((and (fx> n 13) (string-eq-at s 0 "return") (_cu/ws?-2 (byte s 6)))
+        ((and (fx> n 13) (string-eq-at s 0 "return") (_cu/ws?-2 (lim/lim-b-at s 6)))
          (let ((r (trim (sub s 7 n))))
-           (and (fx> (len r) 6) (string-eq-at r 0 "await") (_cu/ws?-2 (byte r 5)) (not (has-await-kw? r 6 (len r))))))
+           (and (fx> (len r) 6) (string-eq-at r 0 "await") (_cu/ws?-2 (lim/lim-b-at r 5)) (not (has-await-kw? r 6 (len r))))))
         ;; (2) `const|let <id> = await <sync_expr>` or (3) `<id> = await <sync_expr>`
         (t
-         (let* ((s1 (cond ((and (fx> n 6) (string-eq-at s 0 "const") (_cu/ws?-2 (byte s 5))) (trim (sub s 6 n)))
-                          ((and (fx> n 4) (string-eq-at s 0 "let") (_cu/ws?-2 (byte s 3))) (trim (sub s 4 n)))
+         (let* ((s1 (cond ((and (fx> n 6) (string-eq-at s 0 "const") (_cu/ws?-2 (lim/lim-b-at s 5))) (trim (sub s 6 n)))
+                          ((and (fx> n 4) (string-eq-at s 0 "let") (_cu/ws?-2 (lim/lim-b-at s 3))) (trim (sub s 4 n)))
                           (t s)))
                 (eqp (string-find s1 "=" 0)))
-           (if (or (fx<= eqp 0) (and (fx< (fx+ eqp 1) (len s1)) (fx= (byte s1 (fx+ eqp 1)) 61)))
+           (if (or (fx<= eqp 0) (and (fx< (fx+ eqp 1) (len s1)) (fx= (lim/lim-b-at s1 (fx+ eqp 1)) 61)))
              nil
              (let ((lhs (trim (sub s1 0 eqp)))
                    (rhs (trim (sub s1 (fx+ eqp 1) (len s1)))))
                (and (fx> (len lhs) 0) (all-ident-ch? lhs 0 (len lhs))
-                    (fx> (len rhs) 6) (string-eq-at rhs 0 "await") (_cu/ws?-2 (byte rhs 5))
+                    (fx> (len rhs) 6) (string-eq-at rhs 0 "await") (_cu/ws?-2 (lim/lim-b-at rhs 5))
                     (not (has-await-kw? rhs 6 (len rhs)))))))))))
-
   (def- all-ident-ch? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((ident-ch? (byte s i)) (all-ident-ch? s (fx+ i 1) n)) (t nil)))
-
+    (cond ((fx>= i n) t) ((ident-ch? (lim/lim-b-at s i)) (all-ident-ch? s (fx+ i 1) n)) (t nil)))
   (def- find-matching-brace ((s str) (i i64) (n i64) (d i64)) -> i64
     (if (fx>= i n) -1
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond ((fx= b 123) (find-matching-brace s (fx+ i 1) n (fx+ d 1)))
               ((fx= b 125) (if (fx= d 1) i (find-matching-brace s (fx+ i 1) n (fx- d 1))))
               (t (find-matching-brace s (fx+ i 1) n d))))))
-
   (def- check-async-stmts ((s str) (i0 i64) (n i64) (in-try bool)) -> (res/Result bool str)
     (let ((i (skip-ws s i0 n)))
       (if (fx>= i n)
         (res/Ok t)
-        (let ((b (byte s i)))
+        (let ((b (lim/lim-b-at s i)))
           (cond
             ((fx= b 59) (check-async-stmts s (fx+ i 1) n in-try))
             ;; Check `try { ... } catch (...) { ... }` (NO nested try, NO finally when await present!)
             ((and (fx<= (fx+ i 3) n) (string-eq-at s i "try")
-                  (let ((lb (skip-ws s (fx+ i 3) n))) (and (fx< lb n) (fx= (byte s lb) 123))))
+                  (let ((lb (skip-ws s (fx+ i 3) n))) (and (fx< lb n) (fx= (lim/lim-b-at s lb) 123))))
              (if in-try
                (let* ((lb (skip-ws s (fx+ i 3) n))
                       (rb (find-matching-brace s (fx+ lb 1) n 1)))
@@ -803,7 +678,7 @@
                          ((res/Err e) (res/Err e))
                          ((res/Ok _)
                           (if (and (fx<= (fx+ after 5) n) (string-eq-at s after "catch")
-                                   (or (fx= (fx+ after 5) n) (not (ident-ch? (byte s (fx+ after 5))))))
+                                   (or (fx= (fx+ after 5) n) (not (ident-ch? (lim/lim-b-at s (fx+ after 5))))))
                             (let* ((clb (string-find s "{" (fx+ after 5)))
                                    (crb (if (fx< clb 0) -1 (find-matching-brace s (fx+ clb 1) n 1))))
                               (if (fx< crb 0) (res/Err "SyntaxError: unclosed catch")
@@ -811,12 +686,12 @@
                                        (cb (sub s (fx+ clb 1) crb))
                                        (aft2 (skip-ws s (fx+ crb 1) n))
                                        (has-fin2 (and (fx<= (fx+ aft2 7) n) (string-eq-at s aft2 "finally")
-                                                      (or (fx= (fx+ aft2 7) n) (not (ident-ch? (byte s (fx+ aft2 7))))))))
+                                                      (or (fx= (fx+ aft2 7) n) (not (ident-ch? (lim/lim-b-at s (fx+ aft2 7))))))))
                                   (cond
                                     ((has-await-kw? chead 0 (len chead)) (res/Err "SyntaxError: unsupported await position"))
                                     ((and (fx> (len chead) 0)
-                                          (not (and (fx>= (len chead) 3) (fx= (byte chead 0) 40)
-                                                    (fx= (byte chead (fx- (len chead) 1)) 41)
+                                          (not (and (fx>= (len chead) 3) (fx= (lim/lim-b-at chead 0) 40)
+                                                    (fx= (lim/lim-b-at chead (fx- (len chead) 1)) 41)
                                                     (let ((cid (trim (sub chead 1 (fx- (len chead) 1)))))
                                                       (and (fx> (len cid) 0) (all-ident-ch? cid 0 (len cid)))))))
                                      (res/Err "SyntaxError: malformed catch binding"))
@@ -833,34 +708,31 @@
                  ((and (has-await-kw? st 0 (len st))
                        (or (fx>= (string-find st "{" 0) 0) (not (valid-await-stmt? st))))
                   (res/Err "SyntaxError: unsupported await position"))
-                 (t (check-async-stmts s (if (and (fx< e n) (or (fx= (byte s e) 59) (fx= (byte s e) 125))) (fx+ e 1) e) n in-try))))))))))
-
+                 (t (check-async-stmts s (if (and (fx< e n) (or (fx= (lim/lim-b-at s e) 59) (fx= (lim/lim-b-at s e) 125))) (fx+ e 1) e) n in-try))))))))))
   (def- scan-stmt-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= b 59) i)
           ((fx= b 123) (let ((rb (find-matching-brace s (fx+ i 1) n 1))) (if (fx< rb 0) n (fx+ rb 1))))
           (t (scan-stmt-end s (fx+ i 1) n))))))
-
   ;; True when a `/` following `last-b` can start a JS RegExp literal (start-of-input or after operator/delimiter).
   (def- re-prefix-b? ((b i64)) -> bool
     (or (fx= b 0) (fx= b 40) (fx= b 44) (fx= b 61) (fx= b 58) (fx= b 91) (fx= b 33)
         (fx= b 38) (fx= b 124) (fx= b 63) (fx= b 123) (fx= b 125) (fx= b 59) (fx= b 10) (fx= b 13)))
-
   ;; Strip JS line/block comments, blank `'...'` / `"..."` / static `` `...` `` strings & `/regex/` literals BEFORE scanning.
   ;; Fails closed (returns nil -> SyntaxError) on unescaped `${` inside template literals (no hidden `${await ...}`) or unterminated literals!
   (def- strip-js-lex-go ((s str) (i i64) (n i64) (mode i64) (esc bool) (in-cls bool) (last-b i64) (sb !strbuf)) -> (? str)
     ;; mode: 0=code, 1='str, 2="str, 3=`tpl, 4=//line-comment, 5=/*block-comment*/, 6=/regex/
     (if (fx>= i n)
       (if (or (fx= mode 0) (fx= mode 4)) (strbuf-to-str sb) nil)
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((fx= mode 0)
            (cond
-             ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+             ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 47))
               (strip-js-lex-go s (fx+ i 2) n 4 nil nil last-b (strbuf-push-byte! sb 32)))
-             ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+             ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 42))
               (strip-js-lex-go s (fx+ i 2) n 5 nil nil last-b (strbuf-push-byte! sb 32)))
              ((and (fx= b 47) (re-prefix-b? last-b))
               (strip-js-lex-go s (fx+ i 1) n 6 nil nil 47 (strbuf-push-byte! sb 47)))
@@ -873,7 +745,7 @@
              (strip-js-lex-go s (fx+ i 1) n 0 nil nil 10 (strbuf-push-byte! sb 32))
              (strip-js-lex-go s (fx+ i 1) n 4 nil nil last-b sb)))
           ((fx= mode 5)
-           (if (and (fx= b 42) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+           (if (and (fx= b 42) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 47))
              (strip-js-lex-go s (fx+ i 2) n 0 nil nil last-b (strbuf-push-byte! sb 32))
              (strip-js-lex-go s (fx+ i 1) n 5 nil nil last-b sb)))
           ((fx= mode 6)
@@ -888,20 +760,18 @@
           (esc (strip-js-lex-go s (fx+ i 1) n mode nil nil last-b (strbuf-push-byte! sb 32)))
           ((fx= b 92) (strip-js-lex-go s (fx+ i 1) n mode t nil last-b (strbuf-push-byte! sb 32)))
           ;; Fail closed on template interpolation `${...}` inside async bodies (prevents hidden `${await ...}` bypass!)
-          ((and (fx= mode 3) (fx= b 36) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 123)) nil)
+          ((and (fx= mode 3) (fx= b 36) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 123)) nil)
           ((or (and (fx= mode 1) (fx= b 39)) (and (fx= mode 2) (fx= b 34)) (and (fx= mode 3) (fx= b 96)))
            (strip-js-lex-go s (fx+ i 1) n 0 nil nil b (strbuf-push-byte! sb b)))
           (t (strip-js-lex-go s (fx+ i 1) n mode nil nil last-b (strbuf-push-byte! sb 32)))))))
-
   (def- count-await-kw ((s str) (i i64) (n i64) (acc i64)) -> i64
     (cond
       ((fx> (fx+ i 5) n) acc)
       ((and (string-eq-at s i "await")
-            (or (fx= i 0) (not (ident-ch? (byte s (fx- i 1)))))
-            (or (fx= (fx+ i 5) n) (not (ident-ch? (byte s (fx+ i 5))))))
+            (or (fx= i 0) (not (ident-ch? (lim/lim-b-at s (fx- i 1)))))
+            (or (fx= (fx+ i 5) n) (not (ident-ch? (lim/lim-b-at s (fx+ i 5))))))
        (count-await-kw s (fx+ i 5) n (fx+ acc 1)))
       (t (count-await-kw s (fx+ i 1) n acc))))
-
   (def v16-validate-async-await ((body str)) -> (res/Result bool str)
     (let ((clean (strip-js-lex-go body 0 (len body) 0 nil nil 0 (strbuf-new (len body)))))
       (cond
@@ -911,22 +781,20 @@
         ((not (fx= (count-await-kw body 0 (len body) 0) (count-await-kw clean 0 (len clean) 0)))
          (res/Err "SyntaxError: ambiguous await token inside literal, comment, or regex"))
         (t (check-async-stmts clean 0 (len clean) nil)))))
-
   ;; --- 6. Hardened JSON Bounds (`#71 sec-js-json-ok`) & VM-Wide __proto__ Stripping ---
-
   ;; Validate JSON input depth <= 32, bytes <= 262144, nodes <= 8192 before parsing.
   (def- jval-scan ((s str) (i i64) (n i64) (d i64) (max-d i64) (nodes i64) (in-s bool) (esc bool)) -> (pair i64 i64)
     (cond
       ((fx>= i n) (cons (if (or in-s (not (fx= d 0))) 99 max-d) nodes))
       ((or (fx> max-d 32) (fx> nodes 8192)) (cons 99 9999))
       (in-s
-       (let ((b (byte s i)))
+       (let ((b (lim/lim-b-at s i)))
          (cond (esc (jval-scan s (fx+ i 1) n d max-d nodes t nil))
                ((fx= b 92) (jval-scan s (fx+ i 1) n d max-d nodes t t))
                ((fx= b 34) (jval-scan s (fx+ i 1) n d max-d nodes nil nil))
                (t (jval-scan s (fx+ i 1) n d max-d nodes t nil)))))
       (t
-       (let ((b (byte s i)))
+       (let ((b (lim/lim-b-at s i)))
          (cond
            ((fx= b 34) (jval-scan s (fx+ i 1) n d max-d (fx+ nodes 1) t nil))
            ((or (fx= b 123) (fx= b 91))
@@ -935,7 +803,6 @@
             (if (fx<= d 0) (cons 99 9999) (jval-scan s (fx+ i 1) n (fx- d 1) max-d nodes nil nil)))
            ((fx= b 44) (jval-scan s (fx+ i 1) n d max-d (fx+ nodes 1) nil nil))
            (t (jval-scan s (fx+ i 1) n d max-d nodes nil nil)))))))
-
   (def v16-json-validate-parse ((raw str)) -> (res/Result bool str)
     (let ((n (len raw)))
       (if (fx> n 262144)
@@ -944,37 +811,30 @@
           (if (fx= (vs/sec-js-json-ok (car pr) n 0 (cdr pr)) 1)
             (res/Ok t)
             (res/Err "ERR_LIMIT: JSON depth > 32 or nodes > 8192"))))))
-
   (def v16-json-stringify-check ((depth i64) (out-bytes i64) (nodes i64)) -> (res/Result bool str)
     (if (and (fx>= depth 0) (fx<= depth 32) (fx>= out-bytes 0) (fx<= out-bytes 262144)
              (fx>= nodes 0) (fx<= nodes 8192)
              (fx= (vs/sec-js-json-ok depth 0 out-bytes nodes) 1))
       (res/Ok t)
       (res/Err "ERR_LIMIT: JSON.stringify limit exceeded")))
-
   ;; Strip reserved "__proto__" while preserving ordinary inert data keys like "constructor" and "prototype".
   (def- v16-json-strip-proto ((m (map str str))) -> (map str str)
     (if (has m "__proto__") (del m "__proto__") m))
-
   (def- from-ent-go ((ps (list (pair str str))) (cnt i64) (acc (map str str))) -> (res/Result (map str str) str)
     (cond
       ((null ps) (res/Ok acc))
       ((fx>= cnt 256) (res/Err "ERR_LIMIT: Object.fromEntries > 256 entries"))
       (t
        (let ((k (car (car ps))) (v (cdr (car ps))))
-         (from-ent-go (cdr ps) (fx+ cnt 1) (if (se? k "__proto__") acc (put acc k v)))))))
-
+         (from-ent-go (cdr ps) (fx+ cnt 1) (if (lim/lim-se? k "__proto__") acc (put acc k v)))))))
   (def v16-obj-from-entries-safe ((ps (list (pair str str)))) -> (res/Result (map str str) str)
     (from-ent-go ps 0 (map)))
-
   (def- merge-keys-go ((ks (list str)) (src (map str str)) (dst (map str str))) -> (map str str)
     (if (null ks) dst
       (let ((k (car ks)))
-        (merge-keys-go (cdr ks) src (if (se? k "__proto__") dst (put dst k (get src k)))))))
-
+        (merge-keys-go (cdr ks) src (if (lim/lim-se? k "__proto__") dst (put dst k (get src k)))))))
   (def- v16-obj-merge-safe ((dst (map str str)) (src (map str str))) -> (map str str)
     (merge-keys-go (map-keys src) src (v16-json-strip-proto dst)))
-
   ;; Bounded Array.prototype.flat depth clamp (0..4) & output length cap (<= 4096).
   (def v16-array-flat-cap ((depth i64) (out-len i64)) -> (res/Result i64 str)
     (if (fx> out-len 4096)

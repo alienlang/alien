@@ -4,10 +4,11 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §5.2.
 
 (module browser.paint
-  (export DisplayCmd DFillRect DFillRoundedRect DStrokeRect DDrawText DDrawBitmap DPushClip DPopClip DHitRegion HIT-ACTION HIT-LINK HIT-INPUT HIT-SCROLL HitEntry hitentry-rect hitentry-node-id hitentry-kind hitentry-target-idx ValidatedFrame make-validatedframe validatedframe-owner-dom validatedframe-owner-gen validatedframe-nav-token validatedframe-viewport validatedframe-cmds validatedframe-hits BitmapAsset make-bitmapasset bitmapasset-p bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba GlyphCache glyph-cache-new glyph-cache-lookup glyph-cache-insert TileGrid tilegrid-nx tilegrid-ny tilegrid-buckets compositor-build-tile-grid compositor-paint-dirty-tiles-indexed! build-display-list build-display-list-with-bitmaps build-display-list-visible compositor-validate-display-list compositor-hit-test compositor-register-bitmap compositor-tile-hashes compositor-count-dirty-tiles compositor-paint-into-buf! compositor-paint-into-buf-ref! compositor-paint-into-buf-atlas! compositor-paint-overlay-buf! compositor-paint-rgba compositor-paint-rgba-with-bitmaps compositor-paint-dirty-tiles! compositor-paint-png compositor-paint-png-with-bitmaps paint-alpha-rect! paint-linear-gradient! paint-box-shadow! paint-rounded-rect-aa!)
+  (export DisplayCmd DFillRect DFillRoundedRect DStrokeRect DDrawText DDrawBitmap DPushClip DPopClip DHitRegion HIT-ACTION HIT-LINK HIT-INPUT HIT-SCROLL HitEntry hitentry-rect hitentry-node-id hitentry-kind hitentry-target-idx ValidatedFrame make-validatedframe validatedframe-owner-dom validatedframe-owner-gen validatedframe-nav-token validatedframe-viewport validatedframe-cmds validatedframe-hits BitmapAsset make-bitmapasset bitmapasset-p bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba GlyphCache glyph-cache-new glyph-cache-lookup glyph-cache-insert TileGrid tilegrid-nx tilegrid-ny tilegrid-buckets compositor-build-tile-grid compositor-paint-dirty-tiles-indexed! build-display-list build-display-list-with-bitmaps build-display-list-visible compositor-validate-display-list compositor-hit-test compositor-register-bitmap compositor-tile-hashes compositor-count-dirty-tiles compositor-paint-into-buf! compositor-paint-into-buf-ref! compositor-paint-into-buf-atlas! compositor-paint-overlay-buf! compositor-paint-rgba compositor-paint-rgba-with-bitmaps compositor-paint-dirty-tiles! compositor-paint-png compositor-paint-png-with-bitmaps canvas-to-png-adaptive paint-alpha-rect! paint-linear-gradient! paint-box-shadow! paint-rounded-rect-aa!)
 
   (import result :as res)
   (import raster :as r)
+  (import png_enc :as penc)
   (import ttf :as ttf)
   (import browser.verify_sec :as vs)
   (import browser.bitmap_types :as bt)
@@ -1391,13 +1392,17 @@
     (compositor-paint-dirty-tiles-indexed! buf frame (make-tilegrid 0 0 (vec) (i64-vec-make 0 0) 0 "" (vec) -1 (vec) -1 -1 (vec) -1 "" "" "" nil)
       prev-hashes next-hashes w-px h-px bg-rgba font bitmaps limits))
 
+  ;; Encode an RGBA Canvas to PNG bytes via adaptive row filtering + Z_FILTERED level 6 (bit-identical to `r/canvas-to-png`, avoids pulling in non-filtered deflate encoders).
+  (def canvas-to-png-adaptive ((cv r/Canvas)) -> (res/Result str str)
+    (penc/png-encode-adaptive-raw (r/canvas-width cv) (r/canvas-height cv) 4 8 'rgba (r/canvas-pixels cv) (vec-make 0 (u8-vec-make 0 0)) 0 6))
+
   ;; Rasterize a ValidatedFrame with registered bitmaps directly to PNG bytes.
   (def compositor-paint-png-with-bitmaps ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)
                                           (font (? ttf/TtfFont)) (bitmaps (map i64 BitmapAsset))
                                           (limits lim/BrowserLimits)) -> (res/Result str str)
     (match (compositor-paint-rgba-with-bitmaps frame w-px h-px bg-rgba font bitmaps limits)
       ((res/Err e) (res/Err e))
-      ((res/Ok cv) (r/canvas-to-png cv))))
+      ((res/Ok cv) (canvas-to-png-adaptive cv))))
 
   ;; Rasterize a ValidatedFrame directly to PNG bytes via raster/canvas-to-png.
   (def compositor-paint-png ((frame ValidatedFrame) (w-px i64) (h-px i64) (bg-rgba i64)

@@ -170,7 +170,7 @@
              (v (cond ((fx= k 3) (if (not (f64> a 0.04045)) (f64/ a 12.92) (f64-pow (f64/ (f64+ a 0.055) 1.055) 2.4)))
                       ((fx= k 4) (f64-pow a 2.19921875))
                       ((fx= k 5) (if (f64< a 0.03125) (f64/ a 16.0) (f64-pow a 1.8)))
-                      (t (if (f64< a 0.08145) (f64/ a 4.5) (f64-pow (f64/ (f64+ a 0.09929682680944) 1.09929682680944) 2.2222222222222223)))))
+                      (t (f64-pow a 2.4))))
              (m (f2r v 1000000.0)))
         (if neg? (fx- 0 m) m))))
 
@@ -225,21 +225,22 @@
     (let ((M 1000000))
       (cond
         ((and (fx= k 1) (fx<= sp 2)) (pack-rgb (fx= sp 2) c0 c1 c2 a))
-        ((fx= k 1) (mat-apply (cond ((fx= sp 7) 2) ((fx= sp 8) 0) (t sp)) (xfer-c4 sp c0) (xfer-c4 sp c1) (xfer-c4 sp c2) a))
+        ((fx= k 1) (mat-apply (cond ((fx= sp 7) 2) ((fx= sp 8) 0) ((fx= sp 9) 3) (t sp)) (xfer-c4 sp c0) (xfer-c4 sp c1) (xfer-c4 sp c2) a))
         ((fx= k 4)
          (let* ((w0 (_cu/clampi c1 0 M)) (b1 (_cu/clampi c2 0 M)) (wb (fx+ w0 b1)))
            (if (fx>= wb M) (let ((g (lim/lim-fxd (fx* w0 M) wb))) (pack-rgb nil g g g a))
              (let ((sc (fx- M wb))) (pack-rgb nil (hwb-c 0 c0 sc w0) (hwb-c 8 c0 sc w0) (hwb-c 4 c0 sc w0) a)))))
-        (t (let* ((lch? (or (fx= k 3) (fx= k 6))) (ok? (fx<= k 3)) (lim (if ok? 10000000 10000000000))
-                  (cm (if lch? (_cu/clampi c1 0 lim) c1))
-                  (a1 (_cu/clampi (if lch? (mmul cm (sin-udeg (fx+ c2 90000000))) cm) (fx- 0 lim) lim))
-                  (b1 (_cu/clampi (if lch? (mmul cm (sin-udeg c2)) c2) (fx- 0 lim) lim))
-                  (l0 (_cu/clampi c0 0 (if ok? M 100000000)))
-                  (fy (lim/lim-fxd (fx+ l0 16000000) 116)))
-             (mat-apply (if ok? 1 0)
-               (if ok? (ok-c l0 a1 b1 396338 215804) (mmul (lab-f-inv (fx+ fy (lim/lim-fxd a1 500))) 964296))
-               (if ok? (ok-c l0 a1 b1 -105561 -63854) (if (fx> l0 7999625) (cube-m fy) (lim/lim-fxd l0 903)))
-               (if ok? (ok-c l0 a1 b1 -89484 -1291486) (mmul (lab-f-inv (fx- fy (lim/lim-fxd b1 200))) 825105)) a))))))
+        (t (let* ((lch? (or (fx= k 3) (fx= k 6))) (ok? (fx<= k 3)) (lmax (if ok? M 100000000)) (l0 (_cu/clampi c0 0 lmax)) (eps (if ok? 10 1000)))
+             (cond ((fx<= l0 eps) (pack-rgb nil 0 0 0 a))
+                   ((fx>= l0 (fx- lmax eps)) (pack-rgb nil M M M a))
+                   (t (let* ((lim (if ok? 10000000 10000000000)) (cm (if lch? (_cu/clampi c1 0 lim) c1))
+                             (a1 (_cu/clampi (if lch? (mmul cm (sin-udeg (fx+ c2 90000000))) cm) (fx- 0 lim) lim))
+                             (b1 (_cu/clampi (if lch? (mmul cm (sin-udeg c2)) c2) (fx- 0 lim) lim))
+                             (fy (lim/lim-fxd (fx+ l0 16000000) 116)))
+                        (mat-apply (if ok? 1 0)
+                          (if ok? (ok-c l0 a1 b1 396338 215804) (mmul (lab-f-inv (fx+ fy (lim/lim-fxd a1 500))) 964296))
+                          (if ok? (ok-c l0 a1 b1 -105561 -63854) (if (fx> l0 7999625) (cube-m fy) (lim/lim-fxd l0 903)))
+                          (if ok? (ok-c l0 a1 b1 -89484 -1291486) (mmul (lab-f-inv (fx- fy (lim/lim-fxd b1 200))) 825105)) a)))))))))
 
   ;; Parse channel `ch` (`0..2`) of CSS Color 4 function `k` (`1..6`) via compact 18-byte spec table.
   (def- parse-c4-ch ((tok str) (k i64) (ch i64)) -> i64
@@ -264,7 +265,7 @@
         (t
          (let* ((j (c4-skip s i e t)) (tok (sub s i j)))
            (if (fx< idx 0)
-             (let ((sp1 (c4-tab-k "|srgb=1|srgb-linear=2|display-p3=3|a98-rgb=4|prophoto-rgb=5|rec2020=6|xyz=7|xyz-d65=7|xyz-d50=8|" tok 0)))
+             (let ((sp1 (c4-tab-k "|srgb=1|srgb-linear=2|display-p3=3|display-p3-linear=9|a98-rgb=4|prophoto-rgb=5|rec2020=6|xyz=7|xyz-d65=7|xyz-d50=8|" tok 0)))
                (if (fx= sp1 0) -1 (scan-c4-fn s j e k 0 sp1 c0 c1 c2 a)))
              (let ((v (parse-c4-ch tok k idx)))
                (if (fx< v -100000000000) -1
