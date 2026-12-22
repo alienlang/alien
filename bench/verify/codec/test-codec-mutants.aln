@@ -12,9 +12,9 @@
 (import str :as s)
 (import verify_mutants :as vm)
 
-;; Execute command, failing closed on non-zero exit.
-(def- must-exec ((cmd (list str)) (label str)) -> str (!io !exec !try)
-  (let ((r (sh/exec-cmd cmd "")))
+;; Execute command with a bounded 120 s timeout, failing closed on timeout or non-zero exit (Sol M4).
+(def- must-exec ((cmd (list str)) (label str)) -> str (!io !fs-ro !exec !try)
+  (let ((r (sh/exec-timeout 120 nil cmd "")))
     (if (fx= (at r 0) 0)
       (at r 1)
       (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "): " (at r 2) (at r 1))))))
@@ -202,7 +202,7 @@
              (_ (must-exec (list alien "-O1" "--strict-types" "--lib-dir" "lib" "--file" hf "--bin" b1) "compile -O1"))
              (_ (must-exec (list alien "-O2" "--strict-types" "--lib-dir" "lib" "--file" hf "--bin" b2) "compile -O2"))
              (o1 (must-exec (list b1) "run -O1 harness"))
-             (r2 (sh/exec-cmd (list "/usr/bin/env" "ALIEN_GC_STATS=1" b2) ""))
+             (r2 (sh/exec-timeout 120 (list (cons "ALIEN_GC_STATS" "1")) (list b2) ""))
              (o2 (if (fx= (at r2 0) 0) (at r2 1) (error (cat "[FAIL] run -O2: " (at r2 2) (at r2 1)))))
              (gc-err (s/trim (at r2 2)))
              (ai (s/index-of gc-err "ALLOC_BYTES="))

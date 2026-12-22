@@ -24,9 +24,10 @@
           parse-cli-opts replace-unique apply-edits exact-lean-version? valid-lean-version?
           valid-lean-mod? normalize-rel-path validate-lean-args validate-expand-args
           validate-extract-args find-manifest-roots parse-uint parse-uint-token
-          find-thm-span index-thm-spans extract-lean-defs missing-extracted-defs
+          find-thm-span index-thm-spans ThmSpan make-ThmSpan ThmSpan-lo ThmSpan-lo-col ThmSpan-hi ThmSpan-hi-col
+          index-thm-col-spans find-thm-col-span extract-lean-defs missing-extracted-defs
           extract-lean-def-sigs diff-extracted-sigs extract-refute-thms parse-axioms-output
-          check-refute-axioms-ok? diag-hits-target-error? diag-hit-snippet sanitize-json-str
+          check-refute-axioms-ok? diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet sanitize-json-str
           parse-manifest filter-mutants suite-passed? suite-exit-code report->json
           format-summary print-report discover-lean run-mutant-suite)
 
@@ -48,12 +49,15 @@
   ;; Internal execution context bundling resolved binaries, Lean path, and control signature index.
   (struct RunCtx (suite MutantSuite) (opts RunOpts) (alien str) (alen str) (lean str) (lver str)
                  (roots str) (base str) (oracle-p bool) (ctrl-sigs (map str (map str str))))
+  ;; Column-aware 1-indexed line / 0-indexed column theorem span (`hi-col = -1` means full end of line `hi`) (Sol H1).
+  (struct ThmSpan (lo i64) (lo-col i64) (hi i64) (hi-col i64))
   ;; Prepared per-mutant workspace metadata shared across parallel execution stages.
   (struct PrepItem (spec MutantSpec) (mdir str) (mlib str) (moln str) (entry str) (roots str)
-                   (proof-path str) (lo i64) (hi i64) (ref-thms (list str)))
-  ;; Internal state for single-pass comment/string-aware theorem span indexing.
+                   (proof-path str) (span ThmSpan) (ref-thms (list str)))
+  ;; Internal state for single-pass comment/string/column-aware theorem span indexing (Sol H1).
   (struct SpanAcc (scopes (list (pair sym str))) (open-name str) (open-qname str) (open-start i64)
-                  (open-indent i64) (pending-start i64) (pending-indent i64) (spans (map str (pair i64 i64))))
+                  (open-col i64) (open-indent i64) (pending-start i64) (pending-col i64) (pending-indent i64)
+                  (spans (map str ThmSpan)))
 
   ;; Construct a single-edit mutant targeting the suite's default source file.
   (def make-mutant ((id str) (thm str) (needle str) (repl str)) -> MutantSpec (make-MutantSpec id thm (list (make-MutantEdit "" needle repl)) "" "" ""))
@@ -149,10 +153,10 @@
           ((member (car args) (list "--no-macro-cache" "--strict-types")) (validate-expand-args (cdr args)))
           (t (cat "disallowed expand-arg (not in allowlist): " (car args)))))
 
-  ;; Strict allowlist for alien-lean extraction flags matching `./build/alien-lean --help` (Sol H4/M7).
+  ;; Strict allowlist for alien-lean extraction flags (Sol H4/M3/M7).
   (def validate-extract-args ((args (list str))) -> str
     (cond ((null args) "")
-          ((member (car args) (list "--import-prelude" "--aval-partial-vecs" "--model-unchecked-as-checked"))
+          ((member (car args) (list "--import-prelude" "--aval-partial-vecs"))
            (validate-extract-args (cdr args)))
           (t (cat "disallowed extract-arg (not in allowlist): " (car args)))))
 
@@ -254,14 +258,6 @@
   ;; Convert ASCII uppercase letters to lowercase.
   (def- ascii-lower ((text str)) -> str (ascii-lower-loop text 0 (len text) (strbuf-new (len text))))
 
-  ;; Collapse ASCII whitespace runs to single spaces for normalized signature comparison.
-  (def- norm-ws-loop ((text str) (i i64) (n i64) (in-ws bool) (sb !strbuf)) -> str
-    (if (fx>= i n) (s/trim (strbuf-to-str sb))
-      (let* ((b (byte text i)) (ws (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
-        (cond ((and ws in-ws) (norm-ws-loop text (fx+ i 1) n t sb))
-              (ws (norm-ws-loop text (fx+ i 1) n t (strbuf-push-byte! sb 32)))
-              (t (norm-ws-loop text (fx+ i 1) n nil (strbuf-push-byte! sb b)))))))
-
   ;; Sanitize arbitrary byte strings (including non-UTF-8 subprocess output) into safe ASCII for RFC 8259 JSON.
   (def- sanitize-json-loop ((text str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
@@ -307,44 +303,68 @@
   (def- match-hashes? ((ln str) (i i64) (n i64) (k i64)) -> bool
     (cond ((fx<= k 0) t) ((or (fx>= i n) (not (fx= (byte ln i) 35))) nil) (t (match-hashes? ln (fx+ i 1) n (fx- k 1)))))
 
-  ;; Strip Lean `--` line comments, nested `/- ... -/` comments, char literals (`'"'`), raw strings (`r#"..."#`), and `"..."`.
-  (def- strip-lean-line-loop ((ln str) (i i64) (n i64) (depth i64) (in-str bool) (raw-h i64) (sb !strbuf))
+  ;; Push k space bytes (32) into sb to preserve 1-to-1 column offsets when blanking comments/literals (Sol H1/M2).
+  (def- push-spaces ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-spaces (strbuf-push-byte! sb 32) (fx- k 1))))
+
+  ;; Copy slice ln[i..end) verbatim into sb (used when keep-lits=t preserves literal bytes in signature diff) (Sol M2).
+  (def- push-slice ((sb !strbuf) (ln str) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end) sb (push-slice (strbuf-push-byte! sb (byte ln i)) ln (fx+ i 1) end)))
+
+  ;; Strip Lean `--` line comments and nested `/- ... -/` comments; blank (keep-lits=nil) or keep (keep-lits=t) char/raw/string literals with exact column offsets (Sol H1/M2).
+  (def- strip-lean-line-loop ((ln str) (i i64) (n i64) (depth i64) (in-str bool) (raw-h i64) (keep-lits bool) (sb !strbuf))
       -> (values str i64 bool i64)
     (if (fx>= i n) (values (strbuf-to-str sb) depth in-str raw-h)
       (let ((c (byte ln i)) (c2 (if (fx< (fx+ i 1) n) (byte ln (fx+ i 1)) -1)))
         (cond
           ((fx>= raw-h 0)
            (if (and (fx= c 34) (match-hashes? ln (fx+ i 1) n raw-h))
-             (strip-lean-line-loop ln (fx+ (fx+ i 1) raw-h) n depth nil -1 (strbuf-push-byte! sb 34))
-             (strip-lean-line-loop ln (fx+ i 1) n depth nil raw-h sb)))
+             (let ((end (fx+ (fx+ i 1) raw-h)))
+               (strip-lean-line-loop ln end n depth nil -1 keep-lits
+                 (if keep-lits (push-slice sb ln i end) (push-spaces sb (fx- end i)))))
+             (strip-lean-line-loop ln (fx+ i 1) n depth nil raw-h keep-lits
+               (strbuf-push-byte! sb (if keep-lits c 32)))))
           (in-str
-           (cond ((and (fx= c 92) (fx< (fx+ i 1) n)) (strip-lean-line-loop ln (fx+ i 2) n depth t -1 sb))
-                 ((fx= c 34) (strip-lean-line-loop ln (fx+ i 1) n depth nil -1 (strbuf-push-byte! sb 34)))
-                 (t (strip-lean-line-loop ln (fx+ i 1) n depth t -1 sb))))
+           (cond ((and (fx= c 92) (fx< (fx+ i 1) n))
+                  (strip-lean-line-loop ln (fx+ i 2) n depth t -1 keep-lits
+                    (if keep-lits (push-slice sb ln i (fx+ i 2)) (push-spaces sb 2))))
+                 ((fx= c 34) (strip-lean-line-loop ln (fx+ i 1) n depth nil -1 keep-lits (strbuf-push-byte! sb (if keep-lits 34 32))))
+                 (t (strip-lean-line-loop ln (fx+ i 1) n depth t -1 keep-lits (strbuf-push-byte! sb (if keep-lits c 32))))))
           ((fx> depth 0)
-           (cond ((and (fx= c 47) (fx= c2 45)) (strip-lean-line-loop ln (fx+ i 2) n (fx+ depth 1) nil -1 sb))
-                 ((and (fx= c 45) (fx= c2 47)) (strip-lean-line-loop ln (fx+ i 2) n (fx- depth 1) nil -1 (strbuf-push-byte! sb 32)))
-                 (t (strip-lean-line-loop ln (fx+ i 1) n depth nil -1 sb))))
+           (cond ((and (fx= c 47) (fx= c2 45)) (strip-lean-line-loop ln (fx+ i 2) n (fx+ depth 1) nil -1 keep-lits (push-spaces sb 2)))
+                 ((and (fx= c 45) (fx= c2 47)) (strip-lean-line-loop ln (fx+ i 2) n (fx- depth 1) nil -1 keep-lits (push-spaces sb 2)))
+                 (t (strip-lean-line-loop ln (fx+ i 1) n depth nil -1 keep-lits (strbuf-push-byte! sb 32)))))
           ((and (fx= c 45) (fx= c2 45)) (values (strbuf-to-str sb) 0 nil -1))
-          ((and (fx= c 47) (fx= c2 45)) (strip-lean-line-loop ln (fx+ i 2) n 1 nil -1 (strbuf-push-byte! sb 32)))
+          ((and (fx= c 47) (fx= c2 45)) (strip-lean-line-loop ln (fx+ i 2) n 1 nil -1 keep-lits (push-spaces sb 2)))
           ((fx= c 39)
            (let ((ce (scan-char-lit-end ln i n)))
-             (if (fx> ce 0) (strip-lean-line-loop ln ce n 0 nil -1 (strbuf-push-byte! sb 32))
-               (strip-lean-line-loop ln (fx+ i 1) n 0 nil -1 (strbuf-push-byte! sb 39)))))
+             (if (fx> ce 0)
+               (strip-lean-line-loop ln ce n 0 nil -1 keep-lits
+                 (if keep-lits (push-slice sb ln i ce) (push-spaces sb (fx- ce i))))
+               (strip-lean-line-loop ln (fx+ i 1) n 0 nil -1 keep-lits (strbuf-push-byte! sb 39)))))
           ((and (fx= c 114) (not (prev-ident-byte? ln i)))
            (let* ((kh (count-hashes ln (fx+ i 1) n 0)) (qi (fx+ (fx+ i 1) kh)))
              (if (and (fx< qi n) (fx= (byte ln qi) 34))
-               (strip-lean-line-loop ln (fx+ qi 1) n 0 nil kh (strbuf-push-byte! sb 34))
-               (strip-lean-line-loop ln (fx+ i 1) n 0 nil -1 (strbuf-push-byte! sb c)))))
-          ((fx= c 34) (strip-lean-line-loop ln (fx+ i 1) n 0 t -1 (strbuf-push-byte! sb 34)))
-          (t (strip-lean-line-loop ln (fx+ i 1) n 0 nil -1 (strbuf-push-byte! sb c)))))))
+               (strip-lean-line-loop ln (fx+ qi 1) n 0 nil kh keep-lits
+                 (if keep-lits (push-slice sb ln i (fx+ qi 1)) (push-spaces sb (fx- (fx+ qi 1) i))))
+               (strip-lean-line-loop ln (fx+ i 1) n 0 nil -1 keep-lits (strbuf-push-byte! sb c)))))
+          ((fx= c 34) (strip-lean-line-loop ln (fx+ i 1) n 0 t -1 keep-lits (strbuf-push-byte! sb (if keep-lits 34 32))))
+          (t (strip-lean-line-loop ln (fx+ i 1) n 0 nil -1 keep-lits (strbuf-push-byte! sb c)))))))
 
-  ;; Scan end offset of a Lean identifier token, stopping before `.{` universe parameters (Opus L1).
+  ;; True iff byte c belongs to a Lean identifier token (includes apostrophe `'` so `sorry'` != `sorry`) (Opus L4).
+  (def- lean-word-byte? ((c i64)) -> bool (or (ident-byte? c nil) (fx= c 39)))
+
+  ;; Scan end offset of an ASCII keyword/word token consisting of `lean-word-byte?` bytes.
+  (def- scan-kw-end ((text str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (lean-word-byte? (byte text i))) (scan-kw-end text (fx+ i 1) n) i))
+
+  ;; Scan end offset of a Lean identifier token, stopping before `.{` universe parameters and `#;@]}` (Opus L1/Sol H1).
   (def- scan-ident-end ((text str) (i i64) (n i64)) -> i64
     (if (fx>= i n) i
       (let ((c (byte text i)))
         (if (or (fx= c 32) (fx= c 9) (fx= c 58) (fx= c 40) (fx= c 41) (fx= c 123) (fx= c 91)
                 (fx= c 44) (fx= c 61) (fx= c 13) (fx= c 10)
+                (and (fx> i 0) (or (fx= c 35) (fx= c 59) (fx= c 93) (fx= c 125) (fx= c 64)))
                 (and (fx= c 46) (fx< (fx+ i 1) n) (fx= (byte text (fx+ i 1)) 123)))
           i (scan-ident-end text (fx+ i 1) n)))))
 
@@ -358,13 +378,17 @@
       (if (and (s/starts-with text kw) (or (fx= tl kl) (let ((c (byte text kl))) (or (fx= c 32) (fx= c 9)))))
         (values t (s/trim-left (sub text kl tl))) (values nil text))))
 
+  ;; Lean declaration visibility/modifier keywords allowed before a command.
+  (def- lean-mod-keywords () -> (list str)
+    (list "private" "protected" "noncomputable" "partial" "unsafe" "nonrec" "local" "scoped"))
+
   ;; Strip leading `@[...]` attribute blocks and Lean visibility/definition modifiers.
   (def- strip-lean-mods ((text str)) -> str
     (let* ((t0 (s/trim-left text)) (tok (first-token t0)))
       (cond
         ((s/starts-with t0 "@[")
          (let ((rb (string-find t0 "]" 2))) (if (fx>= rb 0) (strip-lean-mods (sub t0 (fx+ rb 1) (len t0))) t0)))
-        ((member tok (list "private" "protected" "noncomputable" "partial" "unsafe" "nonrec" "local" "scoped"))
+        ((member tok (lean-mod-keywords))
          (bind ((m bool) (r str)) (drop-kw t0 tok) (if m (strip-lean-mods r) t0)))
         (t t0))))
 
@@ -373,59 +397,102 @@
     (or (member (first-token t0) (list "termination_by" "decreasing_by" "where" "by" "in"))
         (match-any? t0 (list "|" ":" "," ")" "]" "}" "." ":=" "=>" "->" "<-" "(" "{" "[") nil)))
 
-  ;; True iff trimmed line starts a Lean command/declaration terminating an open span even when indented (Sol H1).
+  ;; True iff s starts with a Lean `#command` (`#<alpha|_>`, NOT `#[` array literal) (Opus L3).
+  (def- hash-cmd-start? ((s str)) -> bool
+    (and (fx>= (len s) 2) (fx= (byte s 0) 35) (ident-byte? (byte s 1) t)))
+
+  ;; Lean declaration/command keywords that start a command (excluding `open`/`set_option` which check trailing ` in`).
+  (def- lean-cmd-keywords () -> (list str)
+    (list "theorem" "lemma" "example" "def" "abbrev" "opaque" "instance" "inductive" "coinductive"
+          "structure" "class" "axiom" "namespace" "section" "end" "attribute" "universe" "universes"
+          "variable" "variables" "run_cmd" "run_meta" "run_elab" "macro" "macro_rules" "syntax" "elab" "elab_rules"
+          "notation" "infix" "infixl" "infixr" "prefix" "postfix" "declare_syntax_cat"
+          "initialize" "builtin_initialize" "export" "import" "mutual"))
+
+  ;; Same-line trailing Lean command keywords that unambiguously terminate a preceding theorem on the same line (Sol H1).
+  (def- same-line-cmd-keywords () -> (list str)
+    (list "theorem" "lemma" "example" "def" "abbrev" "opaque" "instance" "inductive" "coinductive"
+          "structure" "class" "axiom" "namespace" "section" "end" "run_cmd" "run_meta" "run_elab"
+          "macro" "macro_rules" "syntax" "elab" "elab_rules" "notation" "attribute" "initialize" "builtin_initialize"))
+
+  ;; True iff trimmed line starts a Lean command/declaration terminating an open span even when indented (Sol H1/Opus L3).
   (def- lean-cmd-boundary? ((t0 str)) -> bool
     (let* ((m0 (strip-lean-mods t0)) (tok (first-token m0)) (tr (s/trim-right t0)))
       (cond
-        ((and (fx> (len t0) 0) (fx= (byte t0 0) 35)) t)
-        ((member tok (list "theorem" "lemma" "example" "def" "abbrev" "opaque" "instance" "inductive" "coinductive"
-                           "structure" "class" "axiom" "namespace" "section" "end" "attribute" "universe" "universes"
-                           "variable" "variables" "run_cmd" "macro" "macro_rules" "syntax" "elab" "elab_rules"
-                           "notation" "infix" "infixl" "infixr" "prefix" "postfix" "declare_syntax_cat"
-                           "initialize" "builtin_initialize" "export" "import" "mutual")) t)
+        ((hash-cmd-start? t0) t)
+        ((member tok (lean-cmd-keywords)) t)
         ((member tok (list "open" "set_option")) (not (s/ends-with tr " in")))
         (t nil))))
+
+  ;; Skip spaces/tabs starting at i, returning first non-space byte offset.
+  (def- skip-ws-col ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte s i))) (or (fx= c 32) (fx= c 9)))) (skip-ws-col s (fx+ i 1) n) i))
+
+  ;; True iff byte c cannot join an identifier or dotted field projection around a command keyword.
+  (def- cmd-sep-byte? ((c i64)) -> bool (and (not (lean-word-byte? c)) (not (fx= c 46))))
+
+  ;; Find 0-indexed column of first same-line trailing Lean command at bracket depth 0 after i, or -1 (Sol H1).
+  (def- find-trailing-cmd-loop ((code str) (i i64) (n i64) (dp i64) (db i64) (dc i64) (kws (list str))) -> i64
+    (if (fx>= i n) -1
+      (let ((c (byte code i)))
+        (cond
+          ((fx= c 40) (find-trailing-cmd-loop code (fx+ i 1) n (fx+ dp 1) db dc kws))
+          ((fx= c 41) (find-trailing-cmd-loop code (fx+ i 1) n (if (fx> dp 0) (fx- dp 1) 0) db dc kws))
+          ((fx= c 91) (find-trailing-cmd-loop code (fx+ i 1) n dp (fx+ db 1) dc kws))
+          ((fx= c 93) (find-trailing-cmd-loop code (fx+ i 1) n dp (if (fx> db 0) (fx- db 1) 0) dc kws))
+          ((fx= c 123) (find-trailing-cmd-loop code (fx+ i 1) n dp db (fx+ dc 1) kws))
+          ((fx= c 125) (find-trailing-cmd-loop code (fx+ i 1) n dp db (if (fx> dc 0) (fx- dc 1) 0) kws))
+          ((and (fx= dp 0) (fx= db 0) (fx= dc 0))
+           (cond
+             ((and (fx= c 35) (fx< (fx+ i 1) n) (ident-byte? (byte code (fx+ i 1)) t)) i)
+             ((and (fx= c 64) (fx< (fx+ i 1) n) (fx= (byte code (fx+ i 1)) 91)
+                   (or (fx= i 0) (cmd-sep-byte? (byte code (fx- i 1))))
+                   (lean-cmd-boundary? (sub code i n))) i)
+             ((ident-byte? c t)
+              (let* ((e (scan-kw-end code i n)) (tok (sub code i e))
+                     (prev-ok (or (fx= i 0) (cmd-sep-byte? (byte code (fx- i 1)))))
+                     (after-ok (or (fx>= e n) (cmd-sep-byte? (byte code e)))))
+                (cond
+                  ((and prev-ok after-ok (member tok kws)) i)
+                  ((and prev-ok after-ok (member tok (lean-mod-keywords)) (lean-cmd-boundary? (sub code i n))) i)
+                  (t (find-trailing-cmd-loop code e n dp db dc kws)))))
+             (t (find-trailing-cmd-loop code (fx+ i 1) n dp db dc kws))))
+          (t (find-trailing-cmd-loop code (fx+ i 1) n dp db dc kws))))))
 
   ;; Push tagged scope segments onto scope stack in order (`'ns` or `'sec`).
   (def- push-scope-segs ((scopes (list (pair sym str))) (kind sym) (segs (list str))) -> (list (pair sym str))
     (if (null segs) scopes
       (push-scope-segs (if (fx> (len (car segs)) 0) (cons (cons kind (car segs)) scopes) scopes) kind (cdr segs))))
 
-  ;; Check whether scopes prefix matches rev-segs completely with uniform kind before popping (Opus M3).
-  (def- pop-named-exact ((scopes (list (pair sym str))) (rev-segs (list str)) (kind (? sym)))
-      -> (values bool (list (pair sym str)))
+  ;; Match named `end A.B` right-to-left across ANY named `'ns` or `'sec` without skipping unnamed sections (Sol M1).
+  (def- pop-named-exact ((scopes (list (pair sym str))) (rev-segs (list str))) -> (values bool (list (pair sym str)))
     (cond ((null rev-segs) (values t scopes))
           ((null scopes) (values nil nil))
           (t (let ((tk (car (car scopes))) (tn (cdr (car scopes))))
-               (if (and (equal tn (car rev-segs)) (or (null kind) (eq tk kind)))
-                 (pop-named-exact (cdr scopes) (cdr rev-segs) tk)
+               (if (and (or (eq tk 'ns) (eq tk 'sec)) (fx> (len tn) 0) (equal tn (car rev-segs)))
+                 (pop-named-exact (cdr scopes) (cdr rev-segs))
                  (values nil nil))))))
 
-  ;; Pop named scope rev-segs, unwinding intervening `'sec` scopes when `end Outer` closes enclosing sections (Opus L1).
-  (def- pop-named-unwind ((scopes (list (pair sym str))) (rev-segs (list str))) -> (values bool (list (pair sym str)))
-    (bind ((ok bool) (sc2 (list (pair sym str)))) (pop-named-exact scopes rev-segs nil)
-      (cond (ok (values t sc2))
-            ((and (pairp scopes) (eq (car (car scopes)) 'sec)) (pop-named-unwind (cdr scopes) rev-segs))
-            (t (values nil nil)))))
-
-  ;; Update Lean scope stack for `namespace`, `noncomputable section`, dotted `section`, `mutual`, and `end`.
+  ;; Update Lean scope stack for `namespace`, `noncomputable section`, dotted `section`, `mutual`, and exact Lean 4 `end` (Sol M1).
   (def- step-scopes ((t0 str) (scopes (list (pair sym str)))) -> (list (pair sym str))
     (let* ((m0 (strip-lean-mods t0)) (tok (first-token m0)))
       (cond
         ((equal tok "namespace")
          (bind ((_m bool) (rest str)) (drop-kw m0 "namespace")
-           (let ((nm (first-token rest))) (if (fx> (len nm) 0) (push-scope-segs scopes 'ns (s/split-str nm ".")) scopes))))
+           (let ((nm (if (lean-cmd-boundary? rest) "" (first-token rest))))
+             (if (fx> (len nm) 0) (push-scope-segs scopes 'ns (s/split-str nm ".")) scopes))))
         ((equal tok "section")
          (bind ((_m bool) (rest str)) (drop-kw m0 "section")
-           (let ((nm (first-token rest)))
+           (let ((nm (if (lean-cmd-boundary? rest) "" (first-token rest))))
              (if (fx> (len nm) 0) (push-scope-segs scopes 'sec (s/split-str nm ".")) (cons (cons 'sec "") scopes)))))
         ((equal tok "mutual") (cons (cons 'mutual "") scopes))
         ((equal tok "end")
          (bind ((_m bool) (rest str)) (drop-kw m0 "end")
-           (let ((nm (first-token rest)))
-             (cond ((null scopes) nil) ((fx= (len nm) 0) (cdr scopes))
+           (let ((nm (if (lean-cmd-boundary? rest) "" (first-token rest))))
+             (cond ((null scopes) nil)
+                   ((fx= (len nm) 0) (if (fx= (len (cdr (car scopes))) 0) (cdr scopes) scopes))
                    (t (bind ((ok bool) (sc2 (list (pair sym str))))
-                        (pop-named-unwind scopes (reverse (collect-nonempty (s/split-str nm ".") nil)))
+                        (pop-named-exact scopes (reverse (collect-nonempty (s/split-str nm ".") nil)))
                         (if ok sc2 scopes)))))))
         (t scopes))))
 
@@ -433,67 +500,97 @@
   (def- active-ns ((scopes (list (pair sym str))) (acc (list str))) -> (list str)
     (if (null scopes) acc (active-ns (cdr scopes) (if (eq (car (car scopes)) 'ns) (cons (cdr (car scopes)) acc) acc))))
 
-  ;; Record a completed theorem span into spans map; duplicates are marked (-2 . -2) for ambiguity rejection.
-  (def- record-span-key ((spans (map str (pair i64 i64))) (k str) (sp (pair i64 i64))) -> (map str (pair i64 i64))
-    (if (fx= (len k) 0) spans (put spans k (if (has spans k) (cons -2 -2) sp))))
+  ;; Record a completed ThmSpan into spans map; duplicates are marked (-2, -1, -2, -1) for ambiguity rejection.
+  (def- record-span-key ((spans (map str ThmSpan)) (k str) (sp ThmSpan)) -> (map str ThmSpan)
+    (if (fx= (len k) 0) spans (put spans k (if (has spans k) (make-ThmSpan -2 -1 -2 -1) sp))))
 
-  ;; Close the currently open theorem span at end-ln if one is active.
-  (def- close-open-span ((acc SpanAcc) (end-ln i64)) -> SpanAcc
+  ;; Close the currently open theorem span at (end-ln, end-col) if one is active (`end-col = -1` means end of line).
+  (def- close-open-span ((acc SpanAcc) (end-ln i64) (end-col i64)) -> SpanAcc
     (if (fx<= (SpanAcc-open-start acc) 0) acc
-      (let* ((sp (cons (SpanAcc-open-start acc) end-ln)) (nm (SpanAcc-open-name acc)) (qn (SpanAcc-open-qname acc))
+      (let* ((sp (make-ThmSpan (SpanAcc-open-start acc) (SpanAcc-open-col acc) end-ln end-col))
+             (nm (SpanAcc-open-name acc)) (qn (SpanAcc-open-qname acc))
              (s1 (record-span-key (SpanAcc-spans acc) qn sp))
              (s2 (if (equal nm qn) s1 (record-span-key s1 nm sp))))
-        (make-SpanAcc (SpanAcc-scopes acc) "" "" 0 0 (SpanAcc-pending-start acc) (SpanAcc-pending-indent acc) s2))))
+        (make-SpanAcc (SpanAcc-scopes acc) "" "" 0 0 0 (SpanAcc-pending-start acc) (SpanAcc-pending-col acc) (SpanAcc-pending-indent acc) s2))))
 
-  ;; Open a theorem span for decl-name with active namespaces from scopes.
-  (def- open-thm-span ((acc SpanAcc) (decl str) (start-ln i64) (ind i64)) -> SpanAcc
+  ;; Open a theorem span for decl-name at (start-ln, start-col, ind) with active namespaces from scopes.
+  (def- open-thm-span ((acc SpanAcc) (decl str) (start-ln i64) (start-col i64) (ind i64)) -> SpanAcc
     (let* ((ns (active-ns (SpanAcc-scopes acc) nil)) (qn (if (null ns) decl (cat (string-join ns ".") "." decl))))
-      (make-SpanAcc (SpanAcc-scopes acc) decl qn start-ln ind 0 0 (SpanAcc-spans acc))))
+      (make-SpanAcc (SpanAcc-scopes acc) decl qn start-ln start-col ind 0 0 0 (SpanAcc-spans acc))))
 
-  ;; Single-pass comment/char/raw-string/string-aware theorem span indexer across all proof lines (Sol H1/Opus M1/L1).
+  ;; Process one command segment of comment/literal-stripped line `code` starting at byte column `col`, recursing if another command follows on the same line (Sol H1).
+  (def- process-line-seg ((code str) (col i64) (ln i64) (ind i64) (first-seg bool) (in-lit bool) (acc SpanAcc)) -> SpanAcc
+    (let* ((n (len code)) (c0 (skip-ws-col code col n)))
+      (if (fx>= c0 n) acc
+        (let* ((seg (sub code c0 n)) (has-open (fx> (SpanAcc-open-start acc) 0))
+               (cont-line (or in-lit (not first-seg)))
+               (is-bnd (and has-open (or (not first-seg)
+                                         (and (not in-lit) (fx<= ind (SpanAcc-open-indent acc)) (not (thm-continuation? seg)))
+                                         (lean-cmd-boundary? seg))))
+               (acc1 (if is-bnd (close-open-span acc (if cont-line ln (fx- ln 1)) (if cont-line c0 -1)) acc)))
+          (cond
+            ((fx> (SpanAcc-pending-start acc1) 0)
+             (let* ((nm (first-token seg))
+                    (acc2 (if (fx> (len nm) 0)
+                            (open-thm-span acc1 nm (SpanAcc-pending-start acc1) (SpanAcc-pending-col acc1) (SpanAcc-pending-indent acc1))
+                            (make-SpanAcc (SpanAcc-scopes acc1) "" "" 0 0 0 0 0 0 (SpanAcc-spans acc1))))
+                    (tcol (if (fx> (len nm) 0) (find-trailing-cmd-loop code (fx+ c0 (len nm)) n 0 0 0 (same-line-cmd-keywords)) -1)))
+               (if (fx> tcol c0) (process-line-seg code tcol ln ind nil nil (close-open-span acc2 ln tcol)) acc2)))
+            (t (let* ((m0 (strip-lean-mods seg)) (tok (first-token m0)))
+                 (if (or (equal tok "theorem") (equal tok "lemma"))
+                   (bind ((_m bool) (rest str)) (drop-kw m0 tok)
+                     (let* ((nm (first-token rest)) (acc-c (close-open-span acc1 (if cont-line ln (fx- ln 1)) (if cont-line c0 -1)))
+                            (acc2 (if (fx> (len nm) 0) (open-thm-span acc-c nm ln c0 ind)
+                                    (make-SpanAcc (SpanAcc-scopes acc-c) "" "" 0 0 0 ln c0 ind (SpanAcc-spans acc-c))))
+                            (after-hdr (fx- n (fx- (len rest) (len nm))))
+                            (tcol (if (fx> (len nm) 0) (find-trailing-cmd-loop code after-hdr n 0 0 0 (same-line-cmd-keywords)) -1)))
+                       (if (fx> tcol c0) (process-line-seg code tcol ln ind nil nil (close-open-span acc2 ln tcol)) acc2)))
+                   (let* ((sc2 (step-scopes seg (SpanAcc-scopes acc1)))
+                          (acc2 (make-SpanAcc sc2 (SpanAcc-open-name acc1) (SpanAcc-open-qname acc1)
+                                              (SpanAcc-open-start acc1) (SpanAcc-open-col acc1) (SpanAcc-open-indent acc1)
+                                              0 0 0 (SpanAcc-spans acc1)))
+                          (adv (fx+ (fx- (len seg) (len m0)) (len tok)))
+                          (scan-from (if (fx> adv 0) (fx+ c0 adv) c0))
+                          (tcol (find-trailing-cmd-loop code scan-from n 0 0 0 (same-line-cmd-keywords))))
+                     (if (fx> tcol c0) (process-line-seg code tcol ln ind nil nil (close-open-span acc2 ln tcol)) acc2))))))))))
+
+  ;; Single-pass comment/char/raw-string/string/column-aware theorem span indexer across all proof lines (Sol H1/M1/Opus M1/L3).
   (def- index-spans-loop ((lines (list str)) (ln i64) (depth i64) (in-str bool) (raw-h i64) (acc SpanAcc))
-      -> (map str (pair i64 i64))
-    (if (null lines) (SpanAcc-spans (close-open-span acc (fx- ln 1)))
+      -> (map str ThmSpan)
+    (if (null lines) (SpanAcc-spans (close-open-span acc (fx- ln 1) -1))
       (let* ((raw (car lines)) (raw-t (s/trim-left raw)) (raw-ind (leading-indent raw 0 (len raw) 0))
              (in-lit (or in-str (fx>= raw-h 0)))
              (doc-start (and (fx= depth 0) (not in-lit) (or (s/starts-with raw-t "/--") (s/starts-with raw-t "/-!")))))
         (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
-          (strip-lean-line-loop raw 0 (len raw) depth in-str raw-h (strbuf-new (len raw)))
-          (let* ((t0 (if in-lit "" (s/trim-left code))) (ind (leading-indent code 0 (len code) 0))
-                 (has-open (fx> (SpanAcc-open-start acc) 0))
-                 (is-bnd (and has-open (or (and doc-start (fx<= raw-ind (SpanAcc-open-indent acc)))
-                                           (and (fx> (len t0) 0)
-                                                (or (and (fx<= ind (SpanAcc-open-indent acc)) (not (thm-continuation? t0)))
-                                                    (lean-cmd-boundary? t0))))))
-                 (acc1 (if is-bnd (close-open-span acc (fx- ln 1)) acc)))
-            (cond
-              ((fx= (len t0) 0) (index-spans-loop (cdr lines) (fx+ ln 1) depth2 in-str2 raw-h2 acc1))
-              ((fx> (SpanAcc-pending-start acc1) 0)
-               (let* ((nm (first-token t0))
-                      (acc2 (if (fx> (len nm) 0)
-                              (open-thm-span acc1 nm (SpanAcc-pending-start acc1) (SpanAcc-pending-indent acc1))
-                              (make-SpanAcc (SpanAcc-scopes acc1) "" "" 0 0 0 0 (SpanAcc-spans acc1)))))
-                 (index-spans-loop (cdr lines) (fx+ ln 1) depth2 in-str2 raw-h2 acc2)))
-              (t (let* ((m0 (strip-lean-mods t0)) (tok (first-token m0)))
-                   (if (or (equal tok "theorem") (equal tok "lemma"))
-                     (bind ((_m bool) (rest str)) (drop-kw m0 tok)
-                       (let* ((nm (first-token rest)) (acc-c (close-open-span acc1 (fx- ln 1)))
-                              (acc2 (if (fx> (len nm) 0) (open-thm-span acc-c nm ln ind)
-                                      (make-SpanAcc (SpanAcc-scopes acc-c) "" "" 0 0 ln ind (SpanAcc-spans acc-c)))))
-                         (index-spans-loop (cdr lines) (fx+ ln 1) depth2 in-str2 raw-h2 acc2)))
-                     (let* ((sc2 (step-scopes t0 (SpanAcc-scopes acc1)))
-                            (acc2 (make-SpanAcc sc2 (SpanAcc-open-name acc1) (SpanAcc-open-qname acc1)
-                                                (SpanAcc-open-start acc1) (SpanAcc-open-indent acc1) 0 0 (SpanAcc-spans acc1))))
-                       (index-spans-loop (cdr lines) (fx+ ln 1) depth2 in-str2 raw-h2 acc2)))))))))))
+          (strip-lean-line-loop raw 0 (len raw) depth in-str raw-h nil (strbuf-new (len raw)))
+          (let* ((acc0 (if (and (fx> (SpanAcc-open-start acc) 0) doc-start (fx<= raw-ind (SpanAcc-open-indent acc)))
+                         (close-open-span acc (fx- ln 1) -1) acc))
+                 (acc1 (process-line-seg code 0 ln raw-ind t in-lit acc0)))
+            (index-spans-loop (cdr lines) (fx+ ln 1) depth2 in-str2 raw-h2 acc1))))))
 
-  ;; Pre-index all unique theorem/lemma spans in lines once (ambiguous names map to (-2 . -2)).
+  ;; Pre-index all unique column-aware ThmSpans in lines once (ambiguous names map to lo = -2) (Sol H1).
+  (def index-thm-col-spans ((lines (list str))) -> (map str ThmSpan)
+    (index-spans-loop lines 1 0 nil -1 (make-SpanAcc nil "" "" 0 0 0 0 0 0 (make-map))))
+
+  ;; Locate unique column-aware ThmSpan of target-thm; fails closed (lo = -1) on missing or ambiguous.
+  (def find-thm-col-span ((lines (list str)) (target-thm str)) -> ThmSpan
+    (if (fx= (len target-thm) 0) (make-ThmSpan -1 -1 -1 -1)
+      (let ((sp (get-or (index-thm-col-spans lines) target-thm (make-ThmSpan -1 -1 -1 -1))))
+        (if (fx<= (ThmSpan-lo sp) 0) (make-ThmSpan -1 -1 -1 -1) sp))))
+
+  ;; Project ThmSpan map to line-only (start . end) map for backward-compatible callers.
+  (def- col-spans->pairs ((ks (list str)) (m (map str ThmSpan)) (out (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (if (null ks) out
+      (let* ((k (car ks)) (sp (get-or m k (make-ThmSpan -1 -1 -1 -1))))
+        (col-spans->pairs (cdr ks) m (put out k (cons (ThmSpan-lo sp) (ThmSpan-hi sp)))))))
+
+  ;; Pre-index all unique theorem/lemma line spans in lines once (ambiguous names map to (-2 . -2)).
   (def index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-    (index-spans-loop lines 1 0 nil -1 (make-SpanAcc nil "" "" 0 0 0 0 (make-map))))
+    (let ((cm (index-thm-col-spans lines))) (col-spans->pairs (map-keys cm) cm (make-map))))
 
-  ;; Locate unique 1-indexed (start . end) span of target-thm; fails closed (-1 . -1) on missing or ambiguous.
+  ;; Locate unique 1-indexed (start . end) line span of target-thm; fails closed (-1 . -1) on missing or ambiguous.
   (def find-thm-span ((lines (list str)) (target-thm str)) -> (pair i64 i64)
-    (if (fx= (len target-thm) 0) (cons -1 -1)
-      (let ((sp (get-or (index-thm-spans lines) target-thm (cons -1 -1)))) (if (fx<= (car sp) 0) (cons -1 -1) sp))))
+    (let ((sp (find-thm-col-span lines target-thm))) (cons (ThmSpan-lo sp) (ThmSpan-hi sp))))
 
   ;; Find top-level `:=` at bracket depth 0 (`()`/`[]`/`{}`) so default binders `(x : Int := 0)` do not truncate def headers (Sol L1).
   (def- find-top-assign ((s str) (i i64) (n i64) (dp i64) (db i64) (dc i64)) -> (values i64 i64 i64 i64)
@@ -510,62 +607,102 @@
            (values i 0 0 0))
           (t (find-top-assign s (fx+ i 1) n dp db dc))))))
 
-  ;; Normalize accumulated signature text and insert under key k into sigs map.
-  (def- put-norm-sig ((sigs (map str str)) (k str) (parts-rev (list str))) -> (map str str)
-    (let ((joined (string-join (reverse parts-rev) " ")))
-      (put sigs k (norm-ws-loop joined 0 (len joined) nil (strbuf-new (len joined))))))
+  ;; Collapse whitespace outside Lean string/raw-string/char literals while preserving literal bytes verbatim (Sol M2).
+  (def- norm-sig-ws-loop ((text str) (i i64) (n i64) (in-ws bool) (in-str bool) (raw-h i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (s/trim (strbuf-to-str sb))
+      (let ((c (byte text i)))
+        (cond
+          ((fx>= raw-h 0)
+           (if (and (fx= c 34) (match-hashes? text (fx+ i 1) n raw-h))
+             (let ((end (fx+ (fx+ i 1) raw-h)))
+               (norm-sig-ws-loop text end n nil nil -1 (push-slice sb text i end)))
+             (norm-sig-ws-loop text (fx+ i 1) n nil nil raw-h (strbuf-push-byte! sb c))))
+          (in-str
+           (cond ((and (fx= c 92) (fx< (fx+ i 1) n))
+                  (norm-sig-ws-loop text (fx+ i 2) n nil t -1 (push-slice sb text i (fx+ i 2))))
+                 ((fx= c 34) (norm-sig-ws-loop text (fx+ i 1) n nil nil -1 (strbuf-push-byte! sb 34)))
+                 (t (norm-sig-ws-loop text (fx+ i 1) n nil t -1 (strbuf-push-byte! sb c)))))
+          ((fx= c 39)
+           (let ((ce (scan-char-lit-end text i n)))
+             (if (fx> ce 0) (norm-sig-ws-loop text ce n nil nil -1 (push-slice sb text i ce))
+               (norm-sig-ws-loop text (fx+ i 1) n nil nil -1 (strbuf-push-byte! sb 39)))))
+          ((and (fx= c 114) (not (prev-ident-byte? text i)))
+           (let* ((kh (count-hashes text (fx+ i 1) n 0)) (qi (fx+ (fx+ i 1) kh)))
+             (if (and (fx< qi n) (fx= (byte text qi) 34))
+               (norm-sig-ws-loop text (fx+ qi 1) n nil nil kh (push-slice sb text i (fx+ qi 1)))
+               (norm-sig-ws-loop text (fx+ i 1) n nil nil -1 (strbuf-push-byte! sb c)))))
+          ((fx= c 34) (norm-sig-ws-loop text (fx+ i 1) n nil t -1 (strbuf-push-byte! sb 34)))
+          ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+           (if in-ws (norm-sig-ws-loop text (fx+ i 1) n t nil -1 sb)
+             (norm-sig-ws-loop text (fx+ i 1) n t nil -1 (strbuf-push-byte! sb 32))))
+          (t (norm-sig-ws-loop text (fx+ i 1) n nil nil -1 (strbuf-push-byte! sb c)))))))
 
-  ;; Collect full paren-balanced `def` headers AND complete `inductive`/`structure` blocks from extracted Lean (Opus M2/Sol L1).
+  ;; Normalize accumulated signature text preserving literal contents verbatim and insert under key k into sigs map (Sol M2).
+  (def- put-norm-sig ((sigs (map str str)) (k str) (parts-rev (list str))) -> (map str str)
+    (let ((joined (string-join (reverse parts-rev) "\n")))
+      (put sigs k (norm-sig-ws-loop joined 0 (len joined) nil nil -1 (strbuf-new (len joined))))))
+
+  ;; Collect full paren-balanced `def` headers AND complete `inductive`/`structure` blocks preserving string/char literal contents (Opus M2/Sol M2/L1).
   (def- extract-sigs-loop ((lines (list str)) (depth i64) (in-str bool) (raw-h i64) (kind sym) (cur-k str) (cur-ind i64)
                            (dp i64) (db i64) (dc i64) (parts (list str)) (sigs (map str str)) (order (list str)))
       -> (values (map str str) (list str))
     (if (null lines)
       (values (if (eq kind 'none) sigs (put-norm-sig sigs cur-k parts)) (reverse order))
-      (let ((in-lit (or in-str (fx>= raw-h 0))))
+      (let ((raw (car lines)) (in-lit (or in-str (fx>= raw-h 0))))
         (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
-          (strip-lean-line-loop (car lines) 0 (len (car lines)) depth in-str raw-h (strbuf-new (len (car lines))))
-          (let ((t0 (if in-lit "" (s/trim-left code))) (ind (leading-indent code 0 (len code) 0)))
-            (cond
-              ((eq kind 'def)
-               (cond
-                 ((fx= (len t0) 0) (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def cur-k cur-ind dp db dc parts sigs order))
-                 ((and (fx= dp 0) (fx= db 0) (fx= dc 0) (or (s/starts-with t0 "|") (lean-cmd-boundary? t0)))
-                  (extract-sigs-loop lines depth in-str raw-h 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
-                 (t (bind ((eqi i64) (dp2 i64) (db2 i64) (dc2 i64)) (find-top-assign t0 0 (len t0) dp db dc)
-                      (if (fx>= eqi 0)
-                        (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil
-                          (put-norm-sig sigs cur-k (cons (sub t0 0 eqi) parts)) order)
-                        (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def cur-k cur-ind dp2 db2 dc2
-                          (cons t0 parts) sigs order))))))
-              ((or (eq kind 'ind) (eq kind 'struct))
-               (cond
-                 ((fx= (len t0) 0) (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 kind cur-k cur-ind 0 0 0 parts sigs order))
-                 ((or (lean-cmd-boundary? t0)
-                      (and (fx<= ind cur-ind) (not (or (s/starts-with t0 "|") (member (first-token t0) (list "where" "deriving"))))))
-                  (extract-sigs-loop lines depth in-str raw-h 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
-                 (t (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 kind cur-k cur-ind 0 0 0 (cons t0 parts) sigs order))))
-              ((fx= (len t0) 0) (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order))
-              (t (let* ((m0 (strip-lean-mods t0)) (tok (first-token m0)))
-                   (cond
-                     ((equal tok "def")
-                      (bind ((_m bool) (rest str)) (drop-kw m0 "def")
-                        (let ((nm (first-token rest)))
-                          (if (fx= (len nm) 0)
-                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
-                            (bind ((eqi i64) (dp2 i64) (db2 i64) (dc2 i64)) (find-top-assign rest 0 (len rest) 0 0 0)
-                              (if (fx>= eqi 0)
-                                (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil
-                                  (put-norm-sig sigs nm (list (sub rest 0 eqi))) (cons nm order))
-                                (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def nm ind dp2 db2 dc2
-                                  (list rest) sigs (cons nm order))))))))
-                     ((or (equal tok "inductive") (equal tok "structure"))
-                      (bind ((_m bool) (rest str)) (drop-kw m0 tok)
-                        (let ((nm (first-token rest)) (knd (if (equal tok "inductive") 'ind 'struct)))
-                          (if (fx= (len nm) 0)
-                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
-                            (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 knd (cat tok ":" nm) ind 0 0 0
-                              (list (cat tok " " rest)) sigs order)))))
-                     (t (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)))))))))))
+          (strip-lean-line-loop raw 0 (len raw) depth in-str raw-h nil (strbuf-new (len raw)))
+          (bind ((keep str) (_d2 i64) (_s2 bool) (_r2 i64))
+            (strip-lean-line-loop raw 0 (len raw) depth in-str raw-h t (strbuf-new (len raw)))
+            (let* ((c0 (if in-lit 0 (skip-ws-col code 0 (len code))))
+                   (t0 (sub code c0 (len code))) (kt0 (sub keep c0 (len keep)))
+                   (ind (leading-indent raw 0 (len raw) 0)))
+              (cond
+                ((eq kind 'def)
+                 (cond
+                   ((and (not in-lit) (fx= (len t0) 0))
+                    (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def cur-k cur-ind dp db dc parts sigs order))
+                   ((and (not in-lit) (fx= dp 0) (fx= db 0) (fx= dc 0) (or (s/starts-with t0 "|") (lean-cmd-boundary? t0)))
+                    (extract-sigs-loop lines depth in-str raw-h 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
+                   (t (bind ((eqi i64) (dp2 i64) (db2 i64) (dc2 i64)) (find-top-assign t0 0 (len t0) dp db dc)
+                        (if (fx>= eqi 0)
+                          (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil
+                            (put-norm-sig sigs cur-k (cons (sub kt0 0 eqi) parts)) order)
+                          (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def cur-k cur-ind dp2 db2 dc2
+                            (cons kt0 parts) sigs order))))))
+                ((or (eq kind 'ind) (eq kind 'struct))
+                 (cond
+                   ((and (not in-lit) (fx= (len t0) 0))
+                    (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 kind cur-k cur-ind 0 0 0 parts sigs order))
+                   ((and (not in-lit)
+                         (or (lean-cmd-boundary? t0)
+                             (and (fx<= ind cur-ind) (not (or (s/starts-with t0 "|") (member (first-token t0) (list "where" "deriving")))))))
+                    (extract-sigs-loop lines depth in-str raw-h 'none "" 0 0 0 0 nil (put-norm-sig sigs cur-k parts) order))
+                   (t (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 kind cur-k cur-ind 0 0 0 (cons kt0 parts) sigs order))))
+                ((or in-lit (fx= (len t0) 0))
+                 (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order))
+                (t (let* ((m0 (strip-lean-mods t0)) (tok (first-token m0)))
+                     (cond
+                       ((equal tok "def")
+                        (bind ((_m bool) (rest str)) (drop-kw m0 "def")
+                          (let* ((nm (first-token rest)) (off (fx- (len t0) (len rest)))
+                                 (krest (sub kt0 off (len kt0))))
+                            (if (fx= (len nm) 0)
+                              (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
+                              (bind ((eqi i64) (dp2 i64) (db2 i64) (dc2 i64)) (find-top-assign rest 0 (len rest) 0 0 0)
+                                (if (fx>= eqi 0)
+                                  (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil
+                                    (put-norm-sig sigs nm (list (sub krest 0 eqi))) (cons nm order))
+                                  (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'def nm ind dp2 db2 dc2
+                                    (list krest) sigs (cons nm order))))))))
+                       ((or (equal tok "inductive") (equal tok "structure"))
+                        (bind ((_m bool) (rest str)) (drop-kw m0 tok)
+                          (let* ((nm (first-token rest)) (off (fx- (len t0) (len rest)))
+                                 (krest (sub kt0 off (len kt0))) (knd (if (equal tok "inductive") 'ind 'struct)))
+                            (if (fx= (len nm) 0)
+                              (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order)
+                              (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 knd (cat tok ":" nm) ind 0 0 0
+                                (list (cat tok " " krest)) sigs order)))))
+                       (t (extract-sigs-loop (cdr lines) depth2 in-str2 raw-h2 'none "" 0 0 0 0 nil sigs order))))))))))))
 
   ;; Extract map of `def` headers + `inductive:<Name>`/`structure:<Name>` blocks from extracted Lean source.
   (def extract-lean-def-sigs ((text str)) -> (map str str)
@@ -599,45 +736,64 @@
   (def missing-extracted-defs ((ctrl-defs (list str)) (mut-defs (list str))) -> (list str)
     (missing-defs-loop ctrl-defs (list->set mut-defs (make-map)) nil))
 
-  ;; True iff identifier token tok appears as a standalone word inside code line.
+  ;; True iff identifier token tok appears as a standalone Lean word inside code line (Opus L4).
   (def- has-word-tok? ((code str) (tok str) (pos i64)) -> bool
     (let ((idx (string-find code tok pos)))
       (if (fx< idx 0) nil
         (let* ((end (fx+ idx (len tok)))
-               (lb (or (fx= idx 0) (not (ident-byte? (byte code (fx- idx 1)) nil))))
-               (rb (or (fx>= end (len code)) (not (ident-byte? (byte code end) nil)))))
+               (lb (or (fx= idx 0) (not (lean-word-byte? (byte code (fx- idx 1))))))
+               (rb (or (fx>= end (len code)) (not (lean-word-byte? (byte code end))))))
           (if (and lb rb) t (has-word-tok? code tok (fx+ idx 1)))))))
 
-  ;; Scan comment/char/raw-string/string-stripped refutation source for named theorems (including multiline `private theorem\n name'`) (Sol M2).
+  ;; Scan one command segment of comment/literal-stripped refutation line, recursing across same-line commands (Sol H1/M2).
+  (def- scan-refute-seg ((code str) (col i64) (pend bool) (scopes (list (pair sym str))) (thms (list str)))
+      -> (values bool bool (list (pair sym str)) (list str) str)
+    (let* ((n (len code)) (c0 (skip-ws-col code col n)))
+      (if (fx>= c0 n) (values t pend scopes thms "")
+        (let ((seg (sub code c0 n)))
+          (cond
+            (pend
+             (let* ((nm (first-token seg)) (ns (active-ns scopes nil))
+                    (qn (if (null ns) nm (cat (string-join ns ".") "." nm))))
+               (if (fx= (len nm) 0) (values nil nil scopes nil "unnamed theorem/lemma in refutation")
+                 (let ((tcol (find-trailing-cmd-loop code (fx+ c0 (len nm)) n 0 0 0 (same-line-cmd-keywords))))
+                   (if (fx> tcol c0) (scan-refute-seg code tcol nil scopes (cons qn thms))
+                     (values t nil scopes (cons qn thms) ""))))))
+            (t (let* ((m0 (strip-lean-mods seg)) (tok (first-token m0)))
+                 (if (or (equal tok "theorem") (equal tok "lemma"))
+                   (bind ((_m bool) (rest str)) (drop-kw m0 tok)
+                     (let* ((nm (first-token rest)) (ns (active-ns scopes nil))
+                            (qn (if (null ns) nm (cat (string-join ns ".") "." nm))))
+                       (if (fx= (len nm) 0) (values t t scopes thms "")
+                         (let* ((after-hdr (fx- n (fx- (len rest) (len nm))))
+                                (tcol (find-trailing-cmd-loop code after-hdr n 0 0 0 (same-line-cmd-keywords))))
+                           (if (fx> tcol c0) (scan-refute-seg code tcol nil scopes (cons qn thms))
+                             (values t nil scopes (cons qn thms) ""))))))
+                   (let* ((sc2 (step-scopes seg scopes))
+                          (adv (fx+ (fx- (len seg) (len m0)) (len tok)))
+                          (scan-from (if (fx> adv 0) (fx+ c0 adv) c0))
+                          (tcol (find-trailing-cmd-loop code scan-from n 0 0 0 (same-line-cmd-keywords))))
+                     (if (fx> tcol c0) (scan-refute-seg code tcol nil sc2 thms)
+                       (values t nil sc2 thms "")))))))))))
+
+  ;; Scan comment/char/raw-string/string-stripped refutation source for named theorems (including multiline & same-line multi-cmd) (Sol H1/M2).
   (def- scan-refute-loop ((lines (list str)) (depth i64) (in-str bool) (raw-h i64) (pend bool)
                           (scopes (list (pair sym str))) (thms (list str))) -> (values bool (list str) str)
     (if (null lines)
       (cond (pend (values nil nil "unnamed theorem/lemma in refutation"))
             ((null thms) (values nil nil "refutation must declare at least one named theorem or lemma"))
             (t (values t (reverse thms) "")))
-      (let ((in-lit (or in-str (fx>= raw-h 0))))
-        (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
-          (strip-lean-line-loop (car lines) 0 (len (car lines)) depth in-str raw-h (strbuf-new (len (car lines))))
-          (let ((t0 (if in-lit "" (s/trim-left code))))
-            (cond
-              ((fx= (len t0) 0) (scan-refute-loop (cdr lines) depth2 in-str2 raw-h2 pend scopes thms))
-              ((or (has-word-tok? t0 "sorry" 0) (has-word-tok? t0 "admit" 0))
-               (values nil nil "refutation contains forbidden sorry/admit"))
-              ((equal (first-token (strip-lean-mods t0)) "axiom")
-               (values nil nil "refutation contains forbidden axiom declaration"))
-              (pend
-               (let* ((nm (first-token t0)) (ns (active-ns scopes nil))
-                      (qn (if (null ns) nm (cat (string-join ns ".") "." nm))))
-                 (if (fx> (len nm) 0) (scan-refute-loop (cdr lines) depth2 in-str2 raw-h2 nil scopes (cons qn thms))
-                   (values nil nil "unnamed theorem/lemma in refutation"))))
-              (t (let* ((m0 (strip-lean-mods t0)) (tok (first-token m0)))
-                   (if (or (equal tok "theorem") (equal tok "lemma"))
-                     (bind ((_m bool) (rest str)) (drop-kw m0 tok)
-                       (let* ((nm (first-token rest)) (ns (active-ns scopes nil))
-                              (qn (if (null ns) nm (cat (string-join ns ".") "." nm))))
-                         (if (fx> (len nm) 0) (scan-refute-loop (cdr lines) depth2 in-str2 raw-h2 nil scopes (cons qn thms))
-                           (scan-refute-loop (cdr lines) depth2 in-str2 raw-h2 t scopes thms))))
-                     (scan-refute-loop (cdr lines) depth2 in-str2 raw-h2 nil (step-scopes t0 scopes) thms))))))))))
+      (bind ((code str) (depth2 i64) (in-str2 bool) (raw-h2 i64))
+        (strip-lean-line-loop (car lines) 0 (len (car lines)) depth in-str raw-h nil (strbuf-new (len (car lines))))
+        (cond
+          ((or (has-word-tok? code "sorry" 0) (has-word-tok? code "admit" 0))
+           (values nil nil "refutation contains forbidden sorry/admit"))
+          ((has-word-tok? code "axiom" 0)
+           (values nil nil "refutation contains forbidden axiom declaration"))
+          (t (bind ((ok bool) (pend2 bool) (sc2 (list (pair sym str))) (thms2 (list str)) (err str))
+               (scan-refute-seg code 0 pend scopes thms)
+               (if ok (scan-refute-loop (cdr lines) depth2 in-str2 raw-h2 pend2 sc2 thms2)
+                 (values nil nil err))))))))
 
   ;; Extract named theorem/lemma declarations from refutation code, rejecting sorry/admit/axiom/vacuous text.
   (def extract-refute-thms ((ref-code str)) -> (values bool (list str) str)
@@ -734,30 +890,58 @@
         (if (match-any? lo gpats t) (values nil nil nil)
           (scan-err-block-cont (cdr lines) gpats epats (and clean (not (match-any? lo epats t))))))))
 
-  ;; Scan ALL diagnostic lines for global poison and return first clean target-span error snippet.
-  (def- diag-scan-full ((lines (list str)) (pfx str) (lo i64) (hi i64)
-                        (gpats (list str)) (epats (list str)) (hit str)) -> str
-    (if (null lines)
-      hit
-      (let* ((ln (car lines))
-             (lo-ln (ascii-lower ln)))
+  ;; True iff (lno, col) falls inside column-aware ThmSpan sp (Sol H1).
+  (def- in-col-span? ((lno i64) (col i64) (sp ThmSpan)) -> bool
+    (let ((lo (ThmSpan-lo sp)) (lo-c (ThmSpan-lo-col sp)) (hi (ThmSpan-hi sp)) (hi-c (ThmSpan-hi-col sp)))
+      (and (fx> lo 0) (fx>= lno lo) (fx<= lno hi)
+           (or (not (fx= lno lo)) (fx< lo-c 0) (fx>= col lo-c))
+           (or (not (fx= lno hi)) (fx< hi-c 0) (fx< col hi-c)))))
+
+  ;; True iff (lno, col) falls inside any candidate ThmSpan in spans (Sol H1/M5).
+  (def- in-any-col-span? ((lno i64) (col i64) (spans (list ThmSpan))) -> bool
+    (cond ((null spans) nil) ((in-col-span? lno col (car spans)) t) (t (in-any-col-span? lno col (cdr spans)))))
+
+  ;; Parse strict `<line>:<col>:` from ln starting right after `<proof-file>:`, returning (values lno col) or (-1, -1).
+  (def- parse-diag-loc ((ln str) (off i64)) -> (values i64 i64)
+    (let ((n (len ln)))
+      (bind ((lno i64) (k1 i64)) (parse-uint-scan ln off n 0 0)
+        (if (or (fx< lno 0) (fx>= k1 n) (not (fx= (byte ln k1) 58)))
+          (values -1 -1)
+          (bind ((col i64) (k2 i64)) (parse-uint-scan ln (fx+ k1 1) n 0 0)
+            (if (or (fx< col 0) (fx>= k2 n) (not (fx= (byte ln k2) 58)))
+              (values -1 -1)
+              (values lno col)))))))
+
+  ;; Single-pass O(N) scan across ALL diagnostic lines for global poison and first clean error inside any candidate ThmSpan (Sol H1/M5).
+  (def- diag-scan-spans ((lines (list str)) (pfx str) (spans (list ThmSpan))
+                         (gpats (list str)) (epats (list str)) (hit str)) -> str
+    (if (null lines) hit
+      (let* ((ln (car lines)) (lo-ln (ascii-lower ln)))
         (cond
           ((match-any? lo-ln gpats t) "")
           ((and (fx= (len hit) 0) (eq (diag-hdr-kind ln 0) 'error) (s/starts-with ln pfx))
-           (let ((lno (parse-uint ln (len pfx))))
-             (if (and (fx>= lno lo) (fx<= lno hi) (not (match-any? lo-ln epats t)))
+           (bind ((lno i64) (col i64)) (parse-diag-loc ln (len pfx))
+             (if (and (fx>= col 0) (in-any-col-span? lno col spans) (not (match-any? lo-ln epats t)))
                (bind ((gok bool) (clean bool) (rest (list str))) (scan-err-block-cont (cdr lines) gpats epats t)
                  (if (not gok) ""
                    (let* ((tr (s/trim ln)) (sn (if clean (if (fx> (len tr) 160) (sub tr 0 160) tr) "")))
-                     (diag-scan-full rest pfx lo hi gpats epats sn))))
-               (diag-scan-full (cdr lines) pfx lo hi gpats epats ""))))
-          (t (diag-scan-full (cdr lines) pfx lo hi gpats epats hit))))))
+                     (diag-scan-spans rest pfx spans gpats epats sn))))
+               (diag-scan-spans (cdr lines) pfx spans gpats epats ""))))
+          (t (diag-scan-spans (cdr lines) pfx spans gpats epats hit))))))
 
-  ;; Return the triggering diagnostic line snippet when diag is a clean target-span kill, else "".
-  (def diag-hit-snippet ((diag str) (proof-file str) (lo i64) (hi i64)) -> str
-    (if (or (fx= (len proof-file) 0) (fx<= lo 0) (fx< hi lo)) ""
-      (diag-scan-full (s/split-lines diag) (cat proof-file ":") lo hi
+  ;; Single-pass O(N) check returning triggering diagnostic snippet when diag hits any span in spans, else "" (Sol H1/M5).
+  (def- diag-hit-spans-snippet ((diag str) (proof-file str) (spans (list ThmSpan))) -> str
+    (if (or (fx= (len proof-file) 0) (null spans)) ""
+      (diag-scan-spans (s/split-lines diag) (cat proof-file ":") spans
         (global-poison-patterns) (err-block-poison-patterns) "")))
+
+  ;; Return the triggering diagnostic snippet when diag is a clean kill inside column-aware ThmSpan sp, else "" (Sol H1).
+  (def diag-hit-col-snippet ((diag str) (proof-file str) (sp ThmSpan)) -> str
+    (if (fx<= (ThmSpan-lo sp) 0) "" (diag-hit-spans-snippet diag proof-file (list sp))))
+
+  ;; Return the triggering diagnostic line snippet when diag is a clean target-span kill inside [lo, hi], else "".
+  (def diag-hit-snippet ((diag str) (proof-file str) (lo i64) (hi i64)) -> str
+    (if (or (fx<= lo 0) (fx< hi lo)) "" (diag-hit-col-snippet diag proof-file (make-ThmSpan lo -1 hi -1))))
 
   ;; True iff Lean diagnostic text reports a genuine proof error inside [lo, hi] with zero poison anywhere.
   (def diag-hits-target-error? ((diag str) (proof-file str) (lo i64) (hi i64)) -> bool
@@ -1223,23 +1407,20 @@
           (check-ctrl-proofs ctx (cdr rlist) rdirs)
           (values nil (cat "positive control proof failed or emitted sorry/warning: " out))))))
 
-  ;; Collect valid line spans for every theorem in thms from span index idx; fails closed if any missing/ambiguous.
-  (def- lookup-thm-spans ((thms (list str)) (idx (map str (pair i64 i64))) (acc (list (pair i64 i64))))
-      -> (values bool (list (pair i64 i64)))
+  ;; Collect valid column-aware ThmSpans for every theorem in thms from span index idx; fails closed if any missing/ambiguous.
+  (def- lookup-thm-spans ((thms (list str)) (idx (map str ThmSpan)) (acc (list ThmSpan))) -> (values bool (list ThmSpan))
     (if (null thms) (values (pairp acc) (reverse acc))
-      (let ((sp (get-or idx (car thms) (cons -1 -1))))
-        (if (fx<= (car sp) 0) (values nil nil) (lookup-thm-spans (cdr thms) idx (cons sp acc))))))
+      (let ((sp (get-or idx (car thms) (make-ThmSpan -1 -1 -1 -1))))
+        (if (fx<= (ThmSpan-lo sp) 0) (values nil nil) (lookup-thm-spans (cdr thms) idx (cons sp acc))))))
 
-  ;; True iff diag reports a clean proof-rejection error inside at least one target span of file-path (Sol M1).
-  (def- diag-hits-any-span? ((diag str) (file-path str) (spans (list (pair i64 i64)))) -> bool
-    (cond ((null spans) nil)
-          ((diag-hits-target-error? diag file-path (car (car spans)) (cdr (car spans))) t)
-          (t (diag-hits-any-span? diag file-path (cdr spans)))))
+  ;; Single-pass O(N) check that diag reports a clean proof-rejection error inside at least one target ThmSpan (Sol H1/M5).
+  (def- diag-hits-any-span? ((diag str) (file-path str) (spans (list ThmSpan))) -> bool
+    (fx> (len (diag-hit-spans-snippet diag file-path spans)) 0))
 
-  ;; Build isolated parallel JobSpecs for control oracles (`Oracle.lean`) and refutation relevance (`Refute.lean` + spans) (Sol H2/M1).
+  ;; Build isolated parallel JobSpecs for control oracles (`Oracle.lean`) and refutation relevance (`Refute.lean` + ThmSpans) (Sol H1/H2/M1/M5).
   (def- build-ctrl-oracle-jobs ((ctx RunCtx) (odir str) (rdirs (map str str)) (ms (list MutantSpec)) (idx i64)
-                                (ojobs (list any)) (rjobs (list any)) (rids (list str)) (rmeta (list (pair str (list (pair i64 i64))))))
-      -> (values bool (list any) (list any) (list str) (list (pair str (list (pair i64 i64)))) str) (!fs !try)
+                                (ojobs (list any)) (rjobs (list any)) (rids (list str)) (rmeta (list (pair str (list ThmSpan)))))
+      -> (values bool (list any) (list any) (list str) (list (pair str (list ThmSpan))) str) (!fs !try)
     (if (null ms) (values t (reverse ojobs) (reverse rjobs) (reverse rids) (reverse rmeta) "")
       (let* ((suite (RunCtx-suite ctx)) (sp (car ms)) (id (MutantSpec-id sp))
              (r0 (MutantSpec-roots sp)) (r (if (fx> (len r0) 0) r0 (RunCtx-roots ctx)))
@@ -1257,8 +1438,8 @@
               (build-ctrl-oracle-jobs ctx odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs) rjobs rids rmeta)
               (bind ((rok bool) (rthms (list str)) (rerr str)) (extract-refute-thms (MutantSpec-refute sp))
                 (if (not rok) (values nil nil nil nil nil (cat "invalid refutation for " id ": " rerr))
-                  (bind ((sok bool) (rspans (list (pair i64 i64))))
-                    (lookup-thm-spans rthms (index-thm-spans (s/split-lines rbody)) nil)
+                  (bind ((sok bool) (rspans (list ThmSpan)))
+                    (lookup-thm-spans rthms (index-thm-col-spans (s/split-lines rbody)) nil)
                     (cond
                       ((not sok) (values nil nil nil nil nil (cat "refutation theorem span not found for " id)))
                       ((not (and (sh/mkdir-p sub-r) (sh/write-atomic rpath rbody 420)))
@@ -1286,8 +1467,8 @@
           (verify-ctrl-oracle-loop (cdr ids) (cdr res))
           (values nil (cat "positive control oracle failed or emitted sorry/warning for " id " (rc=" (str (at r 1)) "): " (s/trim out)))))))
 
-  ;; Check control refutation relevance requiring rc == 1 AND clean proof error inside designated Refute.lean span (Sol M1).
-  (def- verify-ctrl-refute-loop ((ids (list str)) (res (list any)) (rmeta (list (pair str (list (pair i64 i64)))))) -> (values bool str)
+  ;; Check control refutation relevance requiring rc == 1 AND clean proof error inside designated Refute.lean ThmSpan (Sol H1/M1/M5).
+  (def- verify-ctrl-refute-loop ((ids (list str)) (res (list any)) (rmeta (list (pair str (list ThmSpan))))) -> (values bool str)
     (if (null ids) (values t "")
       (let* ((id (car ids)) (r (car res)) (m (car rmeta)) (out (cat (str (at r 2)) (str (at r 3)))))
         (if (and (fx= (at r 1) 1) (diag-hits-any-span? out (car m) (cdr m)))
@@ -1300,8 +1481,8 @@
     (bind ((ok bool) (err str)) (check-par-ids-loop ids res)
       (if (not ok) (values nil (cat "positive control oracle " err)) (verify-ctrl-oracle-loop ids res))))
 
-  ;; Verify control refutation relevance after exact ID/count validation (Sol M1/M3).
-  (def- verify-ctrl-refutes ((ids (list str)) (res (list any)) (rmeta (list (pair str (list (pair i64 i64)))))) -> (values bool str)
+  ;; Verify control refutation relevance after exact ID/count validation (Sol M1/M3/M5).
+  (def- verify-ctrl-refutes ((ids (list str)) (res (list any)) (rmeta (list (pair str (list ThmSpan))))) -> (values bool str)
     (bind ((ok bool) (err str)) (check-par-ids-loop ids res)
       (if (not ok) (values nil (cat "refutation relevance " err)) (verify-ctrl-refute-loop ids res rmeta))))
 
@@ -1349,7 +1530,7 @@
                            (if (not (sh/mkdir-p odir))
                              (values nil csigs "mkdir ctrl_oracles failed")
                              (bind ((jok bool) (ojobs (list any)) (rjobs (list any)) (rids (list str))
-                                    (rmeta (list (pair str (list (pair i64 i64))))) (jerr str))
+                                    (rmeta (list (pair str (list ThmSpan)))) (jerr str))
                                (build-ctrl-oracle-jobs ctx odir rdirs ms 0 nil nil nil nil)
                                (if (not jok)
                                  (values nil csigs jerr)
@@ -1366,8 +1547,8 @@
                                           (verify-ctrl-refutes rids (sh/run-parallel jw rjobs) rmeta)
                                           (if rok (values t csigs "") (values nil csigs rerr)))))))))))))))))))))))
 
-  ;; Prepare isolated scratch workspace for every mutant with transitive regular-file import staging (Sol M1).
-  (def- prep-workspaces ((dir str) (ctx RunCtx) (pidx (map str (pair i64 i64))) (ms (list MutantSpec)) (idx i64)
+  ;; Prepare isolated scratch workspace for every mutant with transitive regular-file import staging & column-aware ThmSpans (Sol H1/M1).
+  (def- prep-workspaces ((dir str) (ctx RunCtx) (pidx (map str ThmSpan)) (ms (list MutantSpec)) (idx i64)
                          (preps (list PrepItem)) (outs (map str MutantOutcome)))
       -> (values (list PrepItem) (map str MutantOutcome)) (!fs !try)
     (if (null ms) (values (reverse preps) outs)
@@ -1378,11 +1559,11 @@
              (ora-p (RunCtx-oracle-p ctx))
              (ora-path (if ora-p (sh/path-join mdir "Oracle.lean") (MutantSuite-proof-file suite)))
              (ora-body (if ora-p (cat (MutantSuite-oracle-prefix suite) "\n" (MutantSpec-oracle sp) "\n") ""))
-             (span (if ora-p (find-thm-span (s/split-lines ora-body) thm) (get-or pidx thm (cons -1 -1))))
+             (span (if ora-p (find-thm-col-span (s/split-lines ora-body) thm) (get-or pidx thm (make-ThmSpan -1 -1 -1 -1))))
              (err-o (lambda ((msg str)) (put outs id (make-MutantOutcome id thm "infra_error" 0 msg)))))
         (cond
-          ((fx= (car span) -2) (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o (cat "ambiguous target theorem: " thm))))
-          ((fx<= (car span) 0) (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o (cat "target theorem not found: " thm))))
+          ((fx= (ThmSpan-lo span) -2) (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o (cat "ambiguous target theorem: " thm))))
+          ((fx<= (ThmSpan-lo span) 0) (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o (cat "target theorem not found: " thm))))
           ((or (fx= (len mroots) 0) (null (MutantSpec-edits sp)))
            (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o "missing roots or empty edits")))
           (t (bind ((dok bool) (def-rel str) (derr str)) (canonical-mlib-dest (MutantSuite-source suite) t)
@@ -1404,7 +1585,7 @@
                                (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o "stage imported libs failed")))
                               (t (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1)
                                    (cons (make-PrepItem sp mdir mlib moln (sh/path-join mlib def-rel)
-                                           mroots ora-path (car span) (cdr span) rthms) preps) outs)))))))))))))))
+                                           mroots ora-path span rthms) preps) outs)))))))))))))))
 
   ;; Build `#print axioms <thm>` lines for all refutation theorems.
   (def- print-axioms-lines ((thms (list str)) (acc (list str))) -> str
@@ -1478,7 +1659,8 @@
              (thm (MutantSpec-target-thm sp)) (rc (at r 1))
              (tot (fx+ (get-or ms-map id 0) (at r 4))) (ms2 (put ms-map id tot))
              (diag (cat (str (at r 2)) (str (at r 3))))
-             (snip (diag-hit-snippet diag (PrepItem-proof-path p) (PrepItem-lo p) (PrepItem-hi p))))
+             (spn (PrepItem-span p))
+             (snip (diag-hit-col-snippet diag (PrepItem-proof-path p) spn)))
         (cond
           ((fx= rc 0) (collect-proof-loop ctx (cdr preps) (cdr res) ms2
             (put outs id (make-MutantOutcome id thm "survived" tot "mutant survived Lean proof gate")) refs snips))
@@ -1487,7 +1669,7 @@
               (cat "Lean exited with non-proof-rejection status rc=" (str rc) ": " (s/trim diag)))) refs snips))
           ((fx= (len snip) 0) (collect-proof-loop ctx (cdr preps) (cdr res) ms2
             (put outs id (make-MutantOutcome id thm "infra_error" tot
-              (cat "error outside " thm " (" (str (PrepItem-lo p)) ".." (str (PrepItem-hi p)) ") or filtered false-kill: " (s/trim diag)))) refs snips))
+              (cat "error outside " thm " (" (str (ThmSpan-lo spn)) ".." (str (ThmSpan-hi spn)) ") or filtered false-kill: " (s/trim diag)))) refs snips))
           ((fx> (len (MutantSpec-refute sp)) 0)
            (let* ((rbody (cat (MutantSuite-oracle-prefix (RunCtx-suite ctx)) "\n" (MutantSpec-refute sp) "\n"
                               (print-axioms-lines (PrepItem-ref-thms p) nil) "\n"))
@@ -1548,7 +1730,7 @@
     (make-SuiteReport (MutantSuite-name suite) lver tot 0 0 1 (fx/ (fx- (sys-time-ns) t0) 1000000) nil nil msg))
 
   ;; Execute all parallel stages inside isolated temp directory dir.
-  (def- run-stages-in-dir ((dir str) (ctx RunCtx) (pidx (map str (pair i64 i64))) (ms (list MutantSpec)) (t0 i64))
+  (def- run-stages-in-dir ((dir str) (ctx RunCtx) (pidx (map str ThmSpan)) (ms (list MutantSpec)) (t0 i64))
       -> SuiteReport (!io !fs !exec !actors !try)
     (let ((suite (RunCtx-suite ctx)) (tot (len ms)))
       (if (not (sh/mkdir-p (RunCtx-base ctx))) (mk-fail-rep suite (RunCtx-lver ctx) tot t0 "mkdir base failed")
@@ -1593,7 +1775,7 @@
                                                                (MutantSuite-roots-module suite))) (t "")))
                             (ora-p (fx> (len (MutantSpec-oracle (car ms))) 0))
                             (pbody (if ora-p "" (sh/read-file-or (MutantSuite-proof-file suite) "")))
-                            (pidx (if (fx> (len pbody) 0) (index-thm-spans (s/split-lines pbody)) (make-map))))
+                            (pidx (if (fx> (len pbody) 0) (index-thm-col-spans (s/split-lines pbody)) (make-map))))
                        (cond ((and (not ora-p) (fx= (len pbody) 0))
                               (mk-fail-rep suite lver tot t0 (cat "missing proof file: " (MutantSuite-proof-file suite))))
                              ((and (fx= (len roots) 0) (null (collect-distinct-roots ms "" (make-map) nil)))

@@ -23,8 +23,8 @@
 (def- has-json-flag? ((args (list str))) -> bool
   (cond ((null args) nil) ((equal (car args) "--json") t) (t (has-json-flag? (cdr args)))))
 
-;; Parse top-level CLI mode args, rejecting --help combined with extra args and conflicting/duplicate modes (Sol M4).
-(def- split-cli-args ((args (list str)) (mode sym) (mpath str) (rest (list str)))
+;; Parse top-level CLI mode args, rejecting --help combined with extra args and conflicting/duplicate modes (Sol M4/L2).
+(def- split-cli-args ((args (list str)) (mode sym) (has-m bool) (mpath str) (rest (list str)))
     -> (values bool sym str (list str) str)
   (if (null args)
     (values t mode mpath (reverse rest) "")
@@ -35,17 +35,17 @@
            (values nil mode "" nil "--help cannot be combined with other flags")
            (values t 'help "" nil "")))
         ((equal a "--self-test")
-         (if (or (eq mode 'self-test) (fx> (len mpath) 0))
+         (if (or (eq mode 'self-test) has-m)
            (values nil mode "" nil "conflicting or duplicate --self-test / --manifest flags")
-           (split-cli-args (cdr args) 'self-test mpath rest)))
+           (split-cli-args (cdr args) 'self-test nil mpath rest)))
         ((equal a "--manifest")
          (cond
            ((or (not (pairp (cdr args))) (s/starts-with (cadr args) "-"))
             (values nil mode "" nil "missing argument after --manifest"))
-           ((or (eq mode 'self-test) (fx> (len mpath) 0))
+           ((or (eq mode 'self-test) has-m)
             (values nil mode "" nil "conflicting or duplicate --manifest / --self-test flags"))
-           (t (split-cli-args (cddr args) 'run (cadr args) rest))))
-        (t (split-cli-args (cdr args) mode mpath (cons a rest)))))))
+           (t (split-cli-args (cddr args) 'run t (cadr args) rest))))
+        (t (split-cli-args (cdr args) mode has-m mpath (cons a rest)))))))
 
 ;; Assert boolean predicate during --self-test, printing failure detail and incrementing failure count.
 (def- st-check ((label str) (ok bool)) -> i64 !io
@@ -157,7 +157,7 @@
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((argv (cdr (sys-argv))) (jp (has-json-flag? argv)))
     (bind ((ok0 bool) (mode sym) (mpath str) (rest (list str)) (err0 str))
-      (split-cli-args argv 'none "" nil)
+      (split-cli-args argv 'none nil "" nil)
       (cond
         ((not ok0) (emit-cli-err 2 err0 jp))
         ((eq mode 'help) (emit-cli-err 0 "" nil))

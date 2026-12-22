@@ -20,7 +20,7 @@
          ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb1 254) 255)))
     (strbuf-to-str (strbuf-push-byte! sb2 66))))
 
-;; Pure tests for replace-unique, apply-edits, versions, Sol H1/M5 paths, Sol M2/M6 mods, Sol H4/M7 allowlists, and ints.
+;; Pure tests for replace-unique, apply-edits, versions, Sol H1/M5 paths, Sol M2/M6 mods, Sol H4/M3/M7 allowlists, and ints.
 (def- test-core-helpers ((st (pair (list str) i64))) -> (pair (list str) i64)
   (let* ((st (bind ((ok bool) (out str)) (vm/replace-unique "hello world" "xyz" "!")
                (chk "replace-unique 0 matches fails closed" (and (not ok) (equal out "hello world")) st)))
@@ -65,7 +65,7 @@
                     (not (vm/valid-lean-mod? "Std")) (not (vm/valid-lean-mod? "Lean"))
                     (not (vm/valid-lean-mod? "Lake")) (not (vm/valid-lean-mod? "Batteries"))
                     (not (vm/valid-lean-mod? "Mathlib"))) st))
-         (st (chk "strict allowlists for lean-args, expand-args, extract-args match real CLIs (Sol H4/M7)"
+         (st (chk "strict allowlists for lean-args, expand-args, extract-args (Sol H4/M3/M7)"
                (and (equal (vm/validate-lean-args (list "-DwarningAsError=true" "-DmaxHeartbeats=400000" "-DmaxRecDepth=2000" "-Dprofiler=false")) "")
                     (fx> (len (vm/validate-lean-args (list "-Ddebug.skipKernelTC=true"))) 0)
                     (fx> (len (vm/validate-lean-args (list "-DwarningAsError=false"))) 0)
@@ -75,7 +75,8 @@
                     (fx> (len (vm/validate-expand-args (list "--compiler" "/tmp/evil"))) 0)
                     (fx> (len (vm/validate-expand-args (list "--emit-lib-rt"))) 0)
                     (fx> (len (vm/validate-expand-args (list "--lib-dir" "/tmp"))) 0)
-                    (equal (vm/validate-extract-args (list "--import-prelude" "--aval-partial-vecs" "--model-unchecked-as-checked")) "")
+                    (equal (vm/validate-extract-args (list "--import-prelude" "--aval-partial-vecs")) "")
+                    (fx> (len (vm/validate-extract-args (list "--model-unchecked-as-checked"))) 0)
                     (fx> (len (vm/validate-extract-args (list "--typed"))) 0)
                     (fx> (len (vm/validate-extract-args (list "--strict-types"))) 0)
                     (fx> (len (vm/validate-extract-args (list "--no-macro-cache"))) 0)
@@ -92,7 +93,7 @@
                     (fx= (vm/parse-uint-token "2 extra" 0) 2)) st)))
     st))
 
-;; Pure tests for Sol H1 + Opus M1/L1 char literals, raw strings, indented commands, and scope unwinding.
+;; Pure tests for Sol H1 same-line commands/columns, Sol M1 exact Lean 4 `end`, and Opus M1/L3 char/raw/`#[` array literals.
 (def- test-thm-spans ((st (pair (list str) i64))) -> (pair (list str) i64)
   (let* ((lines (list
                   "import AlienPrelude"
@@ -100,6 +101,8 @@
                   "/- outer /- theorem nested_cmt : True := by -/ end Alpha -/"
                   "def scanChar (c : Char) : Bool := c == '\"' || c == '\\\\'"
                   "private theorem after_char_lit : True := by"
+                  "  have arr :="
+                  "    #[1, 2, 3]"
                   "  trivial"
                   "def multilineStr := \""
                   "theorem fake_in_str : True := by"
@@ -112,30 +115,37 @@
                   "  rfl"
                   "termination_by x"
                   "decreasing_by simp"
-                  "  run_cmd pure ()"
+                  "  run_meta pure ()"
+                  "  run_elab pure ()"
                   "  #guard 1 == 1"
                   "local notation \"MYX\" => 1"
                   "/-- doc comment before foo -/"
                   "theorem"
                   "  foo' : True := by"
                   "  trivial"
+                  "namespace A"
+                  "  section B"
+                  "    theorem in_ab : True := by"
+                  "      trivial"
+                  "  end A.B"
+                  "theorem outside_ab : True := by"
+                  "  trivial"
                   "namespace Alpha"
                   "  section"
                   "    private theorem dup : True := by"
                   "      trivial"
                   "  end Alpha"
-                  "theorem outside_after_unwind : True := by"
-                  "  trivial"
-                  "namespace Beta"
-                  "  noncomputable section Sub.Sec"
-                  "    protected lemma dup : True := by"
-                  "      trivial"
-                  "    def indented_def : Nat := 0"
-                  "  end Sub.Sec"
-                  "  lemma after_sec : True := by"
+                  "  theorem still_in_alpha : True := by"
                   "    trivial"
-                  "    example : True := trivial"
-                  "end Beta"))
+                  "  end"
+                  "end Alpha"
+                  "namespace Beta"
+                  "  protected lemma dup : True := by"
+                  "    trivial"
+                  "  def indented_def : Nat := 0"
+                  "end Beta"
+                  "theorem unrelated : True := by trivial #guard false"
+                  "theorem sl1 : True := by trivial theorem sl2 : 1 = 2 := by rfl"))
          (s-cmt (vm/find-thm-span lines "commented_out"))
          (s-ncmt (vm/find-thm-span lines "nested_cmt"))
          (s-chr (vm/find-thm-span lines "after_char_lit"))
@@ -143,25 +153,95 @@
          (s-raw (vm/find-thm-span lines "fake_in_raw"))
          (s-poly (vm/find-thm-span lines "poly"))
          (s-foo (vm/find-thm-span lines "foo'"))
+         (s-inab (vm/find-thm-span lines "A.in_ab"))
+         (s-outab (vm/find-thm-span lines "outside_ab"))
+         (s-outab-bad (vm/find-thm-span lines "A.outside_ab"))
          (s-adup (vm/find-thm-span lines "Alpha.dup"))
-         (s-out (vm/find-thm-span lines "outside_after_unwind"))
+         (s-still (vm/find-thm-span lines "Alpha.still_in_alpha"))
          (s-bdup (vm/find-thm-span lines "Beta.dup"))
          (s-amb (vm/find-thm-span lines "dup"))
-         (s-asec (vm/find-thm-span lines "Beta.after_sec"))
-         (st (chk "find-thm-span handles char literal '\"'/'\\\\' (Opus M1) & ignores raw/normal multiline strings (Sol H1)"
+         (c-unrel (vm/find-thm-col-span lines "unrelated"))
+         (c-sl1 (vm/find-thm-col-span lines "sl1"))
+         (c-sl2 (vm/find-thm-col-span lines "sl2"))
+         (st (chk "find-thm-span handles char literal '\"'/'\\\\', line-leading `#[` array literal (Opus M1/L3), & ignores raw/normal multiline strings"
                (and (fx= (car s-cmt) -1) (fx= (car s-ncmt) -1) (fx= (car s-str) -1) (fx= (car s-raw) -1)
-                    (fx= (car s-chr) 5) (fx= (cdr s-chr) 6)) st))
-         (st (chk "find-thm-span terminates on indented run_cmd/#guard/def/example & handles .{u,v} + prime foo' (Sol H1/M2)"
-               (and (fx= (car s-poly) 13) (fx= (cdr s-poly) 17)
-                    (fx= (car s-foo) 22) (fx= (cdr s-foo) 24)
-                    (fx= (car s-bdup) 34) (fx= (cdr s-bdup) 35)) st))
-         (st (chk "find-thm-span unwinds unnamed section on `end Alpha` & resolves qualified vs ambiguous names (Opus L1)"
-               (and (fx= (car s-amb) -1) (fx= (car s-adup) 27) (fx= (cdr s-adup) 28)
-                    (fx= (car s-out) 30) (fx= (cdr s-out) 31)
-                    (fx= (car s-asec) 38) (fx= (cdr s-asec) 39)) st)))
+                    (fx= (car s-chr) 5) (fx= (cdr s-chr) 8)) st))
+         (st (chk "find-thm-span terminates on indented run_meta/run_elab/#guard/def & handles .{u,v} + prime foo'"
+               (and (fx= (car s-poly) 15) (fx= (cdr s-poly) 19)
+                    (fx= (car s-foo) 25) (fx= (cdr s-foo) 27)
+                    (fx= (car s-bdup) 45) (fx= (cdr s-bdup) 46)) st))
+         (st (chk "exact Lean 4 `end`: `end A.B` pops namespace A + section B, while `end Alpha` never skips unnamed section (Sol M1)"
+               (and (fx= (car s-inab) 30) (fx= (cdr s-inab) 31)
+                    (fx= (car s-outab) 33) (fx= (cdr s-outab) 34) (fx= (car s-outab-bad) -1)
+                    (fx= (car s-amb) -1) (fx= (car s-adup) 37) (fx= (cdr s-adup) 38)
+                    (fx= (car s-still) 40) (fx= (cdr s-still) 41)) st))
+         (st (chk "Sol H1 column-aware same-line `theorem ... #guard` & `theorem sl1 ... theorem sl2` attribution"
+               (and (fx= (vm/ThmSpan-lo c-unrel) 49) (fx= (vm/ThmSpan-lo-col c-unrel) 0)
+                    (fx= (vm/ThmSpan-hi c-unrel) 49) (fx= (vm/ThmSpan-hi-col c-unrel) 39)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:49:39: error: Expression false" "P.lean" c-unrel)) 0)
+                    (fx> (len (vm/diag-hit-col-snippet "P.lean:49:10: error: tactic failed" "P.lean" c-unrel)) 0)
+                    (fx= (vm/ThmSpan-hi-col c-sl1) 33) (fx= (vm/ThmSpan-lo-col c-sl2) 33)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:50:45: error: Tactic rfl failed" "P.lean" c-sl1)) 0)
+                    (fx> (len (vm/diag-hit-col-snippet "P.lean:50:45: error: Tactic rfl failed" "P.lean" c-sl2)) 0)) st)))
     st))
 
-;; Pure tests for Opus M1 backtick sorry, Opus M2 inductive/structure + Sol L1 default binder, and Sol M2 O(N) axioms.
+;; Pure edge-case tests for Sol H1 no-space `#guard`, `@[attr]`/`private` same-line cmds, multiline string + `#guard`, and Sol M1 mixed scopes.
+(def- test-same-line-and-scopes ((st (pair (list str) i64))) -> (pair (list str) i64)
+  (let* ((lines (list
+                  "theorem tight_guard : True := (trivial)#guard false"
+                  "theorem adj_guard : True := by exact trivial#guard false"
+                  "theorem sl3 : True := by trivial private theorem sl4 : 1 = 2 := by rfl"
+                  "theorem sl5 : True := by trivial @[simp] theorem sl6 : 1 = 2 := by rfl"
+                  "namespace N theorem nt1 : True := by trivial end N theorem nt2 : True := by trivial"
+                  "theorem ml_guard : String := \""
+                  "hello\" #guard false"
+                  "/- lead -/ theorem after_lead_cmt : True := by"
+                  "  trivial"
+                  "section SA"
+                  "  namespace SB"
+                  "    theorem in_sasb : True := by trivial"
+                  "  end SA.SB"
+                  "theorem out_sasb : True := by trivial"
+                  "namespace P.Q"
+                  "  theorem in_pq : True := by trivial"
+                  "end Q"
+                  "theorem in_p : True := by trivial"
+                  "end"
+                  "theorem still_in_p : True := by trivial"
+                  "end P"))
+         (c-tg (vm/find-thm-col-span lines "tight_guard"))
+         (c-ag (vm/find-thm-col-span lines "adj_guard"))
+         (c-sl3 (vm/find-thm-col-span lines "sl3"))
+         (c-sl4 (vm/find-thm-col-span lines "sl4"))
+         (c-sl5 (vm/find-thm-col-span lines "sl5"))
+         (c-sl6 (vm/find-thm-col-span lines "sl6"))
+         (c-nt1 (vm/find-thm-col-span lines "N.nt1"))
+         (c-nt2 (vm/find-thm-col-span lines "nt2"))
+         (c-mlg (vm/find-thm-col-span lines "ml_guard"))
+         (s-lc (vm/find-thm-span lines "after_lead_cmt"))
+         (s-sasb (vm/find-thm-span lines "SB.in_sasb"))
+         (s-outsasb (vm/find-thm-span lines "out_sasb"))
+         (s-pq (vm/find-thm-span lines "P.Q.in_pq"))
+         (s-p (vm/find-thm-span lines "P.in_p"))
+         (s-sp (vm/find-thm-span lines "P.still_in_p"))
+         (st (chk "Sol H1 no-space `(trivial)#guard`, `trivial#guard`, `private`/`@[simp]` same-line, multiline-str `#guard`, & leading comment"
+               (and (fx= (vm/ThmSpan-hi-col c-tg) 39)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:1:39: error: Expression false" "P.lean" c-tg)) 0)
+                    (fx= (vm/ThmSpan-hi-col c-ag) 44)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:2:44: error: Expression false" "P.lean" c-ag)) 0)
+                    (fx= (vm/ThmSpan-hi-col c-sl3) 33) (fx= (vm/ThmSpan-lo-col c-sl4) 33)
+                    (fx= (vm/ThmSpan-hi-col c-sl5) 33) (fx= (vm/ThmSpan-lo-col c-sl6) 33)
+                    (fx= (vm/ThmSpan-lo c-nt1) 5) (fx= (vm/ThmSpan-lo-col c-nt1) 12) (fx= (vm/ThmSpan-hi-col c-nt1) 45)
+                    (fx= (vm/ThmSpan-lo c-nt2) 5) (fx= (vm/ThmSpan-lo-col c-nt2) 51)
+                    (fx= (vm/ThmSpan-lo c-mlg) 6) (fx= (vm/ThmSpan-hi c-mlg) 7) (fx= (vm/ThmSpan-hi-col c-mlg) 7)
+                    (fx= (len (vm/diag-hit-col-snippet "P.lean:7:7: error: Expression false" "P.lean" c-mlg)) 0)
+                    (fx= (car s-lc) 8) (fx= (cdr s-lc) 9)) st))
+         (st (chk "Sol M1 mixed `section SA; namespace SB; end SA.SB`, partial `end Q`, & unnamed `end` refusing to pop named `P`"
+               (and (fx= (car s-sasb) 12) (fx= (car s-outsasb) 14)
+                    (fx= (car s-pq) 16) (fx= (car s-p) 18) (fx= (car s-sp) 20)) st)))
+    st))
+
+;; Pure tests for Opus M1 backtick sorry, Opus M2 + Sol M2 literal-preserving inductive/structure/def sigs, Opus L4 `sorry'`, and Sol M2 O(N) axioms.
 (def- test-diagnostics-and-soundness ((st (pair (list str) i64))) -> (pair (list str) i64)
   (let* ((pf "bench/verify/Proof.lean")
          (st (chk "diag accepts genuine error + returns snippet, and allows separate unused-simp warning block"
@@ -190,40 +270,42 @@
                     (not (vm/diag-hits-target-error? (cat pf ":1:0: error: unknown module Foo\n" pf ":10:2: error: rfl failed") pf 9 12))
                     (not (vm/diag-hits-target-error? (cat pf ":8:2: error: rfl failed") pf 9 12))) st))
          (ctrl-lean
-           (cat "inductive Color where\n  | red : Color\n  | blue : Color\n"
-                "structure Box where\n  val : Int\n  tag : Nat\n"
-                "def f_typed (x : Int := 0) (y : Int) : Int :=\n  x + y\n"))
+           (cat "inductive Tag : Char -> Type where\n  | a : Tag 'a'\n  | b : Tag 'b'\n"
+                "structure Box where\n  val : Int\n  msg : String := \"a  b\"\n"
+                "def f_typed (s : String := \"hello\nworld := 1\") (y : Int) : Int :=\n  y\n"))
          (mut-ok
-           (cat "inductive Color where\n  | red : Color\n  | blue : Color\n"
-                "structure Box where\n  val : Int\n  tag : Nat\n"
-                "def f_typed (x : Int := 0)\n  (y : Int) : Int := x - y\n"))
-         (mut-ind
-           (cat "inductive Color where\n  | red : Color\n  | green : Color\n"
-                "structure Box where\n  val : Int\n  tag : Nat\n"
-                "def f_typed (x : Int := 0) (y : Int) : Int := x + y\n"))
-         (mut-str
-           (cat "inductive Color where\n  | red : Color\n  | blue : Color\n"
-                "structure Box where\n  val : Nat\n  tag : Nat\n"
-                "def f_typed (x : Int := 0) (y : Int) : Int := x + y\n"))
-         (mut-def
-           (cat "inductive Color where\n  | red : Color\n  | blue : Color\n"
-                "structure Box where\n  val : Int\n  tag : Nat\n"
-                "def f_typed (x : Int := 0) (y : Nat) : Int := x\n"))
+           (cat "inductive Tag : Char -> Type where\n  | a : Tag 'a'\n  | b : Tag 'b'\n"
+                "structure Box where\n  val : Int\n  msg : String := \"a  b\"\n"
+                "def f_typed (s : String := \"hello\nworld := 1\")\n  (y : Int) : Int := y + 1\n"))
+         (mut-ind-lit
+           (cat "inductive Tag : Char -> Type where\n  | a : Tag 'z'\n  | b : Tag 'b'\n"
+                "structure Box where\n  val : Int\n  msg : String := \"a  b\"\n"
+                "def f_typed (s : String := \"hello\nworld := 1\") (y : Int) : Int := y\n"))
+         (mut-str-lit
+           (cat "inductive Tag : Char -> Type where\n  | a : Tag 'a'\n  | b : Tag 'b'\n"
+                "structure Box where\n  val : Int\n  msg : String := \"a b\"\n"
+                "def f_typed (s : String := \"hello\nworld := 1\") (y : Int) : Int := y\n"))
+         (mut-def-lit
+           (cat "inductive Tag : Char -> Type where\n  | a : Tag 'a'\n  | b : Tag 'b'\n"
+                "structure Box where\n  val : Int\n  msg : String := \"a  b\"\n"
+                "def f_typed (s : String := \"hello\nWORLD := 1\") (y : Int) : Int := y\n"))
          (cs (vm/extract-lean-def-sigs ctrl-lean))
-         (st (chk "extract-lean-def-sigs detects inductive/structure mutations & paren-balanced default binders (Opus M2/Sol L1)"
+         (st (chk "Sol M2/Opus M2/Sol L1 literal-preserving signature diff catches multiline def string default, inner whitespace `\"a  b\"` vs `\"a b\"`, & Char index"
                (and (null (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-ok)))
-                    (fx= (len (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-ind))) 1)
-                    (s/contains (car (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-ind))) "inductive:Color")
-                    (fx= (len (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-str))) 1)
-                    (s/contains (car (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-str))) "structure:Box")
-                    (fx= (len (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-def))) 1)
-                    (s/contains (car (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-def))) "f_typed")) st))
-         (st (chk "extract-refute-thms supports multiline `private theorem\\n name'` & rejects sorry/admit/axiom (Sol M2)"
+                    (fx= (len (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-ind-lit))) 1)
+                    (s/contains (car (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-ind-lit))) "inductive:Tag")
+                    (fx= (len (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-str-lit))) 1)
+                    (s/contains (car (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-str-lit))) "structure:Box")
+                    (fx= (len (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-def-lit))) 1)
+                    (s/contains (car (vm/diff-extracted-sigs cs (vm/extract-lean-def-sigs mut-def-lit))) "f_typed")) st))
+         (st (chk "extract-refute-thms accepts `sorry'` ident (Opus L4), multiline & same-line multi-thm, rejects sorry/admit/same-line axiom"
                (and (bind ((ok bool) (_ts (list str)) (_e str)) (vm/extract-refute-thms "-- no witness") (not ok))
                     (bind ((ok bool) (_ts (list str)) (_e str)) (vm/extract-refute-thms "theorem r : False := by sorry") (not ok))
-                    (bind ((ok bool) (_ts (list str)) (_e str)) (vm/extract-refute-thms "axiom bogus : False\ntheorem r : False := bogus") (not ok))
-                    (bind ((ok bool) (ts (list str)) (_e str)) (vm/extract-refute-thms "private theorem\n  refute_1' : 1 = 1 := by rfl")
-                      (and ok (fx= (len ts) 1) (equal (car ts) "refute_1'")))) st))
+                    (bind ((ok bool) (_ts (list str)) (_e str)) (vm/extract-refute-thms "theorem r : 1 = 1 := by rfl axiom bogus : False") (not ok))
+                    (bind ((ok bool) (ts (list str)) (_e str)) (vm/extract-refute-thms "theorem r1 : 1 = 1 := by rfl theorem r2 : 2 = 2 := by rfl")
+                      (and ok (equal ts (list "r1" "r2"))))
+                    (bind ((ok bool) (ts (list str)) (_e str)) (vm/extract-refute-thms "private theorem\n  sorry' : 1 = 1 := by rfl")
+                      (and ok (fx= (len ts) 1) (equal (car ts) "sorry'")))) st))
          (ml-ax "'_private.Refute.0.refute_1'' depends on axioms: [\n  propext,\n  Classical.choice,\n  Quot.sound\n]\n")
          (dup-ax "'refute_1'' does not depend on any axioms\n'refute_1'' depends on axioms: [customAx]\n")
          (st (chk "check-refute-axioms-ok? supports multiline, private, and prime `'` names, rejects sorry/dup/custom (Sol M2)"
@@ -235,7 +317,7 @@
                     (not (vm/check-refute-axioms-ok? "'refute_1'' depends on axioms: [customAxiom]\n" (list "refute_1'")))) st)))
     st))
 
-;; Pure tests for strict manifest parser (Sol H1/H4/M2/M5/M6/M7, Opus L4), filtering, CLI parsing, and non-UTF-8 JSON.
+;; Pure tests for strict manifest parser (Sol H1/H4/M2/M3/M5/M6/M7, Opus L4), filtering, CLI parsing, and non-UTF-8 JSON.
 (def- test-manifest-and-report ((st (pair (list str) i64))) -> (pair (list str) i64)
   (let* ((good-m
            (cat "(suite\n"
@@ -256,7 +338,7 @@
                         (fx= (len ms) 4) (fx= (len m3-edits) 2)
                         (equal (vm/MutantEdit-file (nth 1 m3-edits)) "helper.aln")
                         (equal (vm/MutantSpec-roots (nth 3 ms)) "demo/f")) st))))
-         (st (chk "parse-manifest rejects colon ID M:part, // & /./ abs paths, Init mod, bad flags, & dead extracted-file (Sol M5-M7)"
+         (st (chk "parse-manifest rejects colon ID M:part, // & /./ abs paths, Init mod, bad flags, & dead extracted-file (Sol M3/M5-M7)"
                (and (bind ((ok bool) (_s (? vm/MutantSuite)) (_e str)) (vm/parse-manifest "(suite . 42)") (not ok))
                     (bind ((ok bool) (_s (? vm/MutantSuite)) (_e str)) (vm/parse-manifest "(suite (name \"x\") (source \"lib/a.aln\") (extracted-mod \"ExtMod\") (proof-file \"P\") (mutants ((\"M:part\" \"t\" \"a\" \"b\"))))") (not ok))
                     (bind ((ok bool) (_s (? vm/MutantSuite)) (_e str)) (vm/parse-manifest "(suite (name \"x\") (source \"/tmp//a.aln\") (extracted-mod \"ExtMod\") (proof-file \"P\") (mutants ((\"M1\" \"t\" \"a\" \"b\"))))") (not ok))
@@ -265,7 +347,7 @@
                     (bind ((ok bool) (_s (? vm/MutantSuite)) (_e str)) (vm/parse-manifest "(suite (name \"x\") (source \"lib/a.aln\") (extracted-mod \"Init\") (proof-file \"P\") (mutants ((\"M1\" \"t\" \"a\" \"b\"))))") (not ok))
                     (bind ((ok bool) (_s (? vm/MutantSuite)) (_e str)) (vm/parse-manifest "(suite (name \"x\") (source \"lib/a.aln\") (extracted-mod \"ExtMod\") (extracted-file \"Stale.lean\") (proof-file \"P\") (mutants ((\"M1\" \"t\" \"a\" \"b\"))))") (not ok))
                     (bind ((ok bool) (_s (? vm/MutantSuite)) (_e str)) (vm/parse-manifest "(suite (name \"x\") (source \"lib/a.aln\") (extracted-mod \"ExtMod\") (proof-file \"P\") (lean-args (\"-Ddebug.skipKernelTC=true\")) (mutants ((\"M1\" \"t\" \"a\" \"b\"))))") (not ok))
-                    (bind ((ok bool) (_s (? vm/MutantSuite)) (_e str)) (vm/parse-manifest "(suite (name \"x\") (source \"lib/a.aln\") (extracted-mod \"ExtMod\") (proof-file \"P\") (extract-args (\"--typed\")) (mutants ((\"M1\" \"t\" \"a\" \"b\"))))") (not ok))) st))
+                    (bind ((ok bool) (_s (? vm/MutantSuite)) (_e str)) (vm/parse-manifest "(suite (name \"x\") (source \"lib/a.aln\") (extracted-mod \"ExtMod\") (proof-file \"P\") (extract-args (\"--model-unchecked-as-checked\")) (mutants ((\"M1\" \"t\" \"a\" \"b\"))))") (not ok))) st))
          (ms2 (list (vm/make-mutant "A" "t1" "x" "y") (vm/make-mutant "B" "t2" "x" "y") (vm/make-mutant "C" "t3" "x" "y")))
          (st (bind ((ok bool) (kept (list vm/MutantSpec)) (_e str)) (vm/filter-mutants ms2 (list "C" "A"))
                (chk "filter-mutants preserves suite order & rejects unknown id"
@@ -292,11 +374,12 @@
 
 ;; Run pure unit suite returning (fails . count).
 (def- run-pure-suite () -> (pair (list str) i64)
-  (->> (cons nil 0) (test-core-helpers) (test-thm-spans) (test-diagnostics-and-soundness) (test-manifest-and-report)))
+  (->> (cons nil 0) (test-core-helpers) (test-thm-spans) (test-same-line-and-scopes)
+       (test-diagnostics-and-soundness) (test-manifest-and-report)))
 
-;; Execute live Lean 4 soundness tests: --self-test, multiline `(import\n dep)` multi-file mutation (Sol M1/M3),
+;; Execute live Lean 4 soundness tests: --self-test, multiline `(import\n dep)` multi-file mutation, same-line `#guard` block (Sol H1),
 ;; positive-control `sorry` rejection (Sol H2), dropped `_typed` (H1), cross-oracle isolation (H2),
-;; vacuous & syntax-broken refutation relevance rejection in Refute.lean (Sol H3/M1), and kill snippet preservation (Sol L1).
+;; vacuous & syntax-broken Refute.lean relevance rejection (Sol H3/M1), and kill snippet preservation (Sol L1).
 (def- run-lean-live-tests ((dir str) (arun str) (cli str) (st (pair (list str) i64)))
     -> (pair (list str) i64) (!io !fs !exec !actors !try)
   (let* ((r-st (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--self-test") ""))
@@ -335,6 +418,17 @@
                (and (fx= (at r-all 0) 1) (eq (car j-all) 'ok)
                     (fx= (j/jget-int (cdr j-all) "killed" -1) 1) (fx= (j/jget-int (cdr j-all) "survived" -1) 1)
                     (fx= (j/jget-int (cdr j-all) "infra_errors" -1) 1)) st))
+         (sl-suite (vm/make-MutantSuite "same-line-guard" "4.36.0" "bench/verify/AlienPrelude.lean" msrc (list "dep.aln") "" "" "main_dep/run"
+                     "MainDepExtracted" "" "import AlienPrelude\nimport MainDepExtracted\nopen MainDepExtracted\n"
+                     (list "--no-macro-cache") (list "--import-prelude") nil
+                     (list (vm/make-oracle-mutant "SL1" "unrelated" "main_dep/run" "+ x 1" "+ x 9"
+                             "theorem unrelated : True := by trivial #guard main_dep_run_typed 5 == 16" "")
+                           (vm/make-oracle-mutant "SL2" "unrelated2" "main_dep/run" "+ x 1" "+ x 8"
+                             "theorem unrelated2 : True := (trivial)#guard main_dep_run_typed 5 == 16" ""))))
+         (sl-rep (vm/run-mutant-suite sl-suite (vm/default-run-opts)))
+         (st (chk "Sol H1 live Lean 4 same-line `theorem ... #guard` & `(trivial)#guard` NOT credited to theorem (infra_error)"
+               (and (vm/SuiteReport-positive-ok sl-rep) (fx= (vm/SuiteReport-killed sl-rep) 0)
+                    (fx= (vm/SuiteReport-infra-errors sl-rep) 2)) st))
          (sorry-suite (vm/make-MutantSuite "ctrl-sorry" "4.36.0" "bench/verify/AlienPrelude.lean" msrc (list "dep.aln") "" "" "main_dep/run"
                         "MainDepExtracted" sprf "" (list "--no-macro-cache") (list "--import-prelude") nil
                         (list (vm/make-mutant "S1" "main_dep_5" "(+ x 1)" "(+ x 9)"))))
@@ -376,15 +470,15 @@
                            (list "--no-macro-cache") (list "--import-prelude") nil
                            (list (vm/make-oracle-mutant "G1" "o1" "main_dep/run" "+ x 1" "+ x 9"
                                    "theorem o1 : main_dep_run_typed 5 = 16 := by rfl"
-                                   "private theorem\n  refute_g1' : main_dep_run_typed 5 = 24 := by rfl"))))
+                                   "theorem r_helper : 1 = 1 := by rfl\nprivate theorem\n  refute_g1' : main_dep_run_typed 5 = 24 := by rfl"))))
          (good-rep (vm/run-mutant-suite good-ref-suite (vm/default-run-opts)))
          (g1-det (if (pairp (vm/SuiteReport-outcomes good-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes good-rep))) ""))
-         (st (chk "Sol H3/M1/M2/L1 genuine multiline private prime refutation passes & preserves kill snippet"
+         (st (chk "Sol H3/M1/M2/M5/L1 multi-thm single-pass Refute.lean (multiline private prime) passes & preserves kill snippet"
                (and (vm/suite-passed? good-rep) (s/contains g1-det "+ refutation proved:") (s/contains g1-det "error:")) st)))
     st))
 
-;; Execute CLI validation (Sol M4), Lean live tests (reporting explicit skip status if Lean absent, Opus L2), and O1/O2/GC64K parity.
-(def- run-cli-and-parity ((st (pair (list str) i64))) -> (values (pair (list str) i64) bool) (!io !fs !exec !actors !try)
+;; Execute CLI validation (Sol M4/L2), Lean live tests (returning (st . skipped) pair through with-temp-dir, Opus L2), and O1/O2/GC64K parity.
+(def- run-cli-and-parity ((st (pair (list str) i64))) -> (pair (pair (list str) i64) bool) (!io !fs !exec !actors !try)
   (let* ((alien (sh/abs-path "build/alien"))
          (arun (sh/abs-path "build/alien-run"))
          (cli "tools/scripts/check_mutations.aln"))
@@ -394,6 +488,8 @@
                (r-hb (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--help" "--bogus") ""))
                (r-mj (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "--json") ""))
                (r-oj (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "a.sexp" "--only" "--json") ""))
+               (r-dup0 (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "" "--manifest" "x.sexp" "--json") ""))
+               (r-dup1 (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "" "--self-test" "--json") ""))
                (r-hbj (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--bogus" "--json") ""))
                (r-c1 (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "a.sexp" "--self-test" "--json") ""))
                (r-c2 (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" "a.sexp" "--manifest" "b.sexp") ""))
@@ -402,13 +498,16 @@
                (r-jerr (sh/exec-cmd (list arun "--lib-dir" "lib" cli "--manifest" bad-m "--json") ""))
                (j-mj (j/decode (s/trim (at r-mj 1))))
                (j-oj (j/decode (s/trim (at r-oj 1))))
+               (j-dup0 (j/decode (s/trim (at r-dup0 1))))
+               (j-dup1 (j/decode (s/trim (at r-dup1 1))))
                (j-hbj (j/decode (s/trim (at r-hbj 1))))
                (j-c1 (j/decode (s/trim (at r-c1 1))))
                (j-err (j/decode (s/trim (at r-jerr 1))))
-               (st (chk "Sol M4 CLI --help rc=0, --manifest/--only --json & all CLI errors emit valid JSON rc=2"
+               (st (chk "Sol M4/L2 CLI --help rc=0, --manifest '' duplicate/conflict, & all CLI errors emit valid JSON rc=2"
                      (and (fx= (at r-h 0) 0) (fx= (at r-hb 0) 2) (fx= (at r-mj 0) 2) (fx= (at r-oj 0) 2)
-                          (fx= (at r-hbj 0) 2) (fx= (at r-c1 0) 2) (fx= (at r-c2 0) 2) (fx= (at r-jerr 0) 2)
-                          (eq (car j-mj) 'ok) (eq (car j-oj) 'ok) (eq (car j-hbj) 'ok)
+                          (fx= (at r-dup0 0) 2) (fx= (at r-dup1 0) 2) (fx= (at r-hbj 0) 2) (fx= (at r-c1 0) 2)
+                          (fx= (at r-c2 0) 2) (fx= (at r-jerr 0) 2) (eq (car j-mj) 'ok) (eq (car j-oj) 'ok)
+                          (eq (car j-dup0) 'ok) (eq (car j-dup1) 'ok) (eq (car j-hbj) 'ok)
                           (eq (car j-c1) 'ok) (eq (car j-err) 'ok)) st)))
           (bind ((lok bool) (_lp str) (_lv str)) (vm/discover-lean "" "4.36.0")
             (let* ((skipped (not lok))
@@ -429,7 +528,7 @@
                          (and (fx= (at ro1 0) 0) (fx= (at ro2 0) 0) (fx= (at rgc1 0) 0) (fx= (at rgc2 0) 0)
                               (equal (at ro1 1) (at ro2 1)) (equal (at ro2 1) (at rgc1 1)) (equal (at rgc1 1) (at rgc2 1))
                               (s/contains (at ro1 1) "CHECK_MUTATIONS_PURE_PASSED")) st)))
-              (values st skipped))))))))
+              (cons st skipped))))))))
 
 ;; Format pass/fail summary line from (fails . count).
 (def- format-res ((tag str) (st (pair (list str) i64))) -> str
@@ -443,5 +542,5 @@
 
 ;; Entry point for `build/alien --run main`: executes pure + CLI + Lean 4 (or explicit skip status) + O1/O2/GC64K parity checks.
 (def main () -> str (!io !fs !exec !actors !try)
-  (bind ((st (pair (list str) i64)) (skipped bool)) (run-cli-and-parity (run-pure-suite))
-    (format-res (if skipped "CHECK_MUTATIONS_TESTS_PASSED_WITH_SKIPS" "CHECK_MUTATIONS_TESTS_PASSED") st)))
+  (let ((res (run-cli-and-parity (run-pure-suite))))
+    (format-res (if (cdr res) "CHECK_MUTATIONS_TESTS_PASSED_WITH_SKIPS" "CHECK_MUTATIONS_TESTS_PASSED") (car res))))
