@@ -884,7 +884,7 @@
                                            "VERIF_TABLE" "TOKEN_TABLE" "CODE_TABLE"))
                                (cons (sh/path-join root "docs/concurrency-guide.md")
                                      (list "CONCURRENCY_TABLE"))
-                               (cons (sh/path-join root "docs/ML-GUIDE.md")
+                               (cons (sh/path-join root "docs/ml.md")
                                      (list "ML_BENCH_SUMMARY" "ML_INFER_SUMMARY"
                                            "ML_BENCH_TABLE"))))
                            (md-r (build-md-outputs md-targets blocks nil)))

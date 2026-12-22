@@ -22,13 +22,13 @@ licensing remain licensed under the MIT License ([`LICENSE-MIT`](LICENSE-MIT))
 pending explicit contributor confirmation to also license them under
 Apache-2.0:
 
-- Reuben Dunn (`@Reubend`): PR `#1` (commit `54ee4d09de`; files: `docs/ML.md`,
+- Reuben Dunn (`@Reubend`): PR `#1` (commit `54ee4d09de`; files: `docs/designs/ml/ml-architecture-design.md`,
   `ext/ml/{alien_ml_rt.c,alien_ml_rt_lib.c,rt_ann_ops.h,rt_common.h,rt_cublaslt.h,rt_cuda_async_ckpt.h,rt_cuda_deepseek_mla.h,rt_cuda_graph.h,rt_cuda_plan_ops.h,rt_cuda_streams.h,rt_hybrid_tbe.h,rt_path_guard.h,rt_plan.h,rt_qdecode.h,rt_safetensors.h,rt_tbe_ops.h}`,
   `lib/fft.aln`, `lib/ml/{cuda_cublaslt.aln,exec_wire.aln,ops.aln}`,
   `tests/fft_test.aln`, `tests/ml/{m15_bmm_ex_ffi_test.aln,m19_lt_acc_and_ffi_safetensors_test.aln,m2b_tensor_ops_test.aln,run_ml_tests.aln}`)
 - Mouhamadou Tidiane El Bachir Diop (`@diopisemou`):
   - PR `#6` (commit `5c087c4193`; file: `tests/run_alienfs_extensions_test.aln`)
-  - PR `#8` (commit `31d0b79545`; files: `docs/ALIEN-MOBILE-MEDIA-W6-ADDENDUM.md`,
+  - PR `#8` (commit `31d0b79545`; files: `docs/designs/media/alien-mobile-media-w6-addendum.md`,
     `src/{xa_be_a64_prog_b.aln,xa_be_x64_api_b.aln,xa_comp_mod_b.aln,xa_compiler_all.aln}`,
     `tools/self_test/xa_st_phases18plus.aln`)
   - PR `#9` (commit `f61364a0af`; files: `lib/csv.aln`, `tests/csv_test.aln`)
@@ -67,7 +67,7 @@ proprietary, confidential, or employer-internal code, paths, or identifiers.
 - **Keep PRs small and focused:** Open an issue first to discuss large
   compiler, language, or standard library additions before writing a big patch.
   Major subsystems start with a design document (see
-  [`docs/DESIGN-REVIEW.md`](docs/DESIGN-REVIEW.md)).
+  [`docs/design-review.md`](docs/design-review.md)).
 - **Pure Alien by default:** Prefer `.aln` for compiler, library, test, and
   tooling changes, keeping zero external runtime dependencies.
 - **Format & verify locally:**
@@ -80,5 +80,5 @@ proprietary, confidential, or employer-internal code, paths, or identifiers.
   - Run `make check-pre-push` to verify formatting, link hygiene, and repo
     guardrails.
 - **Engineering standards:** See [`AGENTS.md`](AGENTS.md) for full repository
-  invariants and [`docs/HOW-ALIEN-IS-BUILT.md`](docs/HOW-ALIEN-IS-BUILT.md) for
+  invariants and [`docs/how-alien-is-built.md`](docs/how-alien-is-built.md) for
   an overview of the review and verification workflow.

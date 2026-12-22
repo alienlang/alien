@@ -1,6 +1,6 @@
 # AlienOS Embedded Modularity Targets (T0 and T1)
 
-Standalone pure `--caps none` embedded targets and automated modularity verification for AlienFS and Proven Access, implementing Section 2, Section 6.2, and Section 7.1 item 4 of [`docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md`](../../../docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md).
+Standalone pure `--caps none` embedded targets and automated modularity verification for AlienFS and Proven Access, implementing Section 2, Section 6.2, and Section 7.1 item 4 of [`docs/designs/os/alien-fs-proven-access-design.md`](../../../docs/designs/os/alien-fs-proven-access-design.md).
 
 ## 6 Deployable Profiles and Strict Import Boundaries
 

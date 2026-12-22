@@ -956,7 +956,7 @@ Immutable, read-only 48-byte byte-view descriptors (heap kind `64`) backed eithe
 
 ### Foreign Memory 64-Bit & Pointer Loads/Stores (`!ffi`, `6`)
 
-Null-checked (`ptr != 0` and `ptr + off != 0`) and wrap-checked little-endian foreign memory scalar builtins (see [Multi-Target & FFI](MULTI-TARGET.md#foreign-memory-builtins-ffi-) for the full `ffi-*` family). Every `ptr` argument unboxes via `rt_ffi_val_to_u64` on the slow path so unsigned 64-bit addresses including ARM64/Android TBI bit-63-set heap pointers (`0xb4...`) are accepted without sign-extension or truncation. Reads that return values `>= 2^60` allocate an exact non-negative `BigInt` on the GC heap and are GC-safepointed.
+Null-checked (`ptr != 0` and `ptr + off != 0`) and wrap-checked little-endian foreign memory scalar builtins (see [Multi-Target & FFI](multi-target.md#foreign-memory-builtins-ffi-) for the full `ffi-*` family). Every `ptr` argument unboxes via `rt_ffi_val_to_u64` on the slow path so unsigned 64-bit addresses including ARM64/Android TBI bit-63-set heap pointers (`0xb4...`) are accepted without sign-extension or truncation. Reads that return values `>= 2^60` allocate an exact non-negative `BigInt` on the GC heap and are GC-safepointed.
 
 - **[`ffi-read-i64`](../src/xa_air_rt_pal_ffi.aln):**
   - **Signature:** `(ffi-read-i64 ptr off)` (`int int -> int`)
@@ -1687,7 +1687,7 @@ An immutable/affine byte-string builder with a `2^28`-byte cap. On a shared `str
 
 String builders (`strbuf-new`, `strbuf-to-str`) have value semantics (shared builders copy on append; affine `!strbuf` extends in place):
 - **Integer appends:** Equal `strbuf-push-str!` of `(bytes-u64 n)` truncated to width (BigInts use low 64 bits; non-integers raise `Expected integer` before checking the builder).
-- **Inline fast path:** On writable affine builders with room (8 spare bytes for `strbuf-push-u56!`), `-O1`/`-O2` emit one store + length bump, hoisting sandbox/ownership checks across loops until a growth call or safepoint ([AIR passes](AIR.md#10-passes)).
+- **Inline fast path:** On writable affine builders with room (8 spare bytes for `strbuf-push-u56!`), `-O1`/`-O2` emit one store + length bump, hoisting sandbox/ownership checks across loops until a growth call or safepoint ([AIR passes](air.md#10-passes)).
 - **Zero-copy `strbuf-to-str`:** Retags a uniquely owned, dead builder's storage in place with zero copy/allocation; shared, live, sandboxed, frozen, or foreign builders copy to an identical result.
 
 - **`strbuf-push-u16!`:**
@@ -2174,7 +2174,7 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
 
 ### Unboxed 64-Bit Wrapping Arithmetic (`25`)
 
-Pure (`--caps none`) unsigned 64-bit wrapping ALU builtins operating over exact integers (`int`, where `i64 <: int`) modulo `2^64` (see [Native Unboxed `u64` ALU Design](ALIEN-U64-DESIGN.md)). Inside straight-line code, joins, and loops, AIR-H to AIR-L keeps `u64` values in raw untraced `i64` registers and materializes exact integers (`[0, 2^64 - 1]`) only on escape. Non-integer arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when `(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
+Pure (`--caps none`) unsigned 64-bit wrapping ALU builtins operating over exact integers (`int`, where `i64 <: int`) modulo `2^64` (see [Native Unboxed `u64` ALU Design](designs/compiler/alien-u64-design.md)). Inside straight-line code, joins, and loops, AIR-H to AIR-L keeps `u64` values in raw untraced `i64` registers and materializes exact integers (`[0, 2^64 - 1]`) only on escape. Non-integer arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when `(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
 
 - **`u64`** ([`rt_b_u64`](../src/xa_air_rt_w1_data.aln#L696)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
 - **`u64->i64`** ([`rt_b_u64_to_i64`](../src/xa_air_rt_w1_data.aln#L697)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
@@ -2196,7 +2196,7 @@ See [Language Guide: Pure Concurrency & Actors](language-guide.md#pure-concurren
 
 ### Zero-Capability Pure Concurrency
 
-Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structured-parallelism-on-green-actors). Purity and the order of results do not change.
+Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structured-parallelism-on-green-actors). Purity and the order of results do not change.
 
 - **`par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_mac_match.aln#L2012)):**
   - **Signature:** `(par-let ((x e1) (y e2) ...) body...)`
@@ -2248,7 +2248,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 - **[`send`](../src/xa_air_rt_w2_par.aln#L935):**
   - **Signature:** `(send p msg)`
   - **Cap:** `!actors`
-  - **Description:** Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).)
+  - **Description:** Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).)
 - **[`recv`](../src/xa_air_rt_w2_par.aln#L973):**
   - **Signature:** `(recv)`
   - **Cap:** `!actors`
@@ -2304,11 +2304,11 @@ Compile with `--acr --lib-dir lib`. These are imports, not additional builtins:
   - `cluster-start(node-id, port)`, `cluster-reg-pid`, `cluster-connect(cluster, peer-node-id, host, peer-port, peer-reg-pid)`, `cluster-register`, `cluster-whereis`, `cluster-unregister`, `cluster-nodes`, and `cluster-stop` (uses authenticated actor transport, not TLS).
   - Separate pinned TLS API: `cluster-tls-listen`, `cluster-tls-connect-pinned` (32-byte Ed25519 pin), `cluster-tls-send` (pass updated connection to next call), `cluster-tls-close`.
 
-Under ACR, `monitor` of a remote PID returns a reference and delivers `(:DOWN ref pid reason)`; `acr_cluster/demonitor` cancels an active remote monitor by reference. Local monitors retain the `(down pid reason)` format. See the [ACR reference](ACR.md) and the runnable [WebSocket/HTTPS](../tests/acr/t29_acr_ws_https.aln) and [distributed registry](../tests/acr/t30_acr_dist_v2.aln) fixtures.
+Under ACR, `monitor` of a remote PID returns a reference and delivers `(:DOWN ref pid reason)`; `acr_cluster/demonitor` cancels an active remote monitor by reference. Local monitors retain the `(down pid reason)` format. See the [ACR reference](acr.md) and the runnable [WebSocket/HTTPS](../tests/acr/t29_acr_ws_https.aln) and [distributed registry](../tests/acr/t30_acr_dist_v2.aln) fixtures.
 
 ### AlienMVC admin console modules
 
-Compile with `--lib-dir lib` (`mvc.admin` also needs `--acr`). These are imports, not additional builtins; the user guide is [AlienMVC §12.7](ALIEN-MVC-GUIDE.md#127-auto-generated-admin-console-mvcadmin).
+Compile with `--lib-dir lib` (`mvc.admin` also needs `--acr`). These are imports, not additional builtins; the user guide is [AlienMVC §12.7](mvc.md#127-auto-generated-admin-console-mvcadmin).
 
 - [`mvc.admin_core`](../lib/mvc/admin_core.aln) (pure, `--caps none --strict-types`, `--target wasm32`):
   - Types: `TenantScope` (`TenantOnly id`, `TenantGlobal`, `TenantNone`), `AdminTableSpec`, `AdminTable`, `AdminRegistry`, `AdminAuditEntry`, `AdminPin`, `AdminOp` (`AdmAssert`, `AdmPut`, `AdmDel`), `AdminWritePlan`, `AdminActor`, `AdminStepUp` (`StepUpNone`, `StepUpRefused`, `StepUpPins`), `AdminEdit`, `AdminMutReq`, `AdminCheck`, `AdminPlanOut`, `AdminRead` and `AdminPage`.
@@ -3289,7 +3289,7 @@ Bounded-chunk streaming gzip/zlib compression (`web.compress_stream`, `--caps no
 
 ### AlienLive (`mvc.live_core`, `mvc.live_diff`, `mvc.live_registry`, `mvc.live`)
 
-Server-driven reactive views over `defview` `SafeHtml` and the live-ns `mvc.stream` broker; usage in the [AlienMVC guide](ALIEN-MVC-GUIDE.md#alienlive-server-driven-reactive-views-deflive-mvclive) and [`examples/mvc/alienmvc_live.aln`](../examples/mvc/alienmvc_live.aln).
+Server-driven reactive views over `defview` `SafeHtml` and the live-ns `mvc.stream` broker; usage in the [AlienMVC guide](mvc.md#alienlive-server-driven-reactive-views-deflive-mvclive) and [`examples/mvc/alienmvc_live.aln`](../examples/mvc/alienmvc_live.aln).
 
 - **[`mvc.live_core`](../lib/mvc/live_core.aln)** (`pure`, `--caps none --strict-types`, wasm32):
   - Types: `LiveAttr` (`LAttr`, `LUrl`, `LData`, `LAria`, `LFlag`, `LOn`, `LField`), `LiveFragment`, `LiveRegion`, `LiveTree`, `LiveBinding`, `LiveSnap`, `LiveState`, `LiveOp` (`PatchReplace`, `PatchAppend`, `PatchPrepend`, `PatchRemove`, `PatchSetAttr`, `PatchRegion`; alias `LivePatchOp`), `LivePatch` (`LivePatchOps`, `LivePatchResync`), `LiveEvent`, `LiveReqCtx`, `LiveFieldTy` (`LStr`, `LInt`, `LBool`, `LEnum`), `LiveSchema`, `LiveErr`, `LiveAdmit`.
@@ -3302,7 +3302,7 @@ Server-driven reactive views over `defview` `SafeHtml` and the live-ns `mvc.stre
 - **[`mvc.live`](../lib/mvc/live.aln)** (`!io !actors !try !fs-ro !fs`): the `deflive` macro; `(live-serve-routes app-cfg routes live-cfg dispatch)` returning `LiveApp` and `live-app-stop`; `live-stream-cfg`, `live-assets`, `live-client-js`, `live-client-ev-js`; the `BootCell` helpers `boot-cell-start`, `boot-cell-get`, `boot-cell-ready!`, `boot-cell-stop` (`BootMsg`, `BootReply`); the generated-action bodies `live-mount`, `live-event`, `live-render`, `live-grant`, `live-guard-halt`, `live-fence`.
 ### `mvc.auth_*` Turnkey Auth Flows ([`lib/mvc/auth_flows.aln`](../lib/mvc/auth_flows.aln))
 
-Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for AlienMVC apps ([AlienWeb auth design](ALIEN-WEB-WAVE8-DESIGN.md), §5; usage in [AlienMVC Guide](ALIEN-MVC-GUIDE.md#126-turnkey-saas-auth-flows-mvcauth_)).
+Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for AlienMVC apps ([AlienWeb auth design](designs/web/alien-web-wave8-design.md), §5; usage in [AlienMVC Guide](mvc.md#126-turnkey-saas-auth-flows-mvcauth_)).
 
 - The four pure cores compile under `--caps none --strict-types` and `--target wasm32`; `mvc.auth_session` and `mvc.auth_flows` require `--acr`.
 - Every cryptographic call goes through the public APIs of the design's §5.8 co-sign table.
@@ -3408,7 +3408,7 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
 
 ## 14. Layer A OpenTelemetry Tracing Surface (`!trace`, `30` Forms + `9` Pure `otel-kv-*`)
 
-First-party zero-cost OpenTelemetry tracing surface validated unconditionally by the compiler frontend (arity/shape, `OtelSyncOpTok` non-escape whitelist, transitive metadata purity, `--caps`, and pre-erasure static types) and erased to zero runtime cost under the default `--no-otel` flag (see [Alien OpenTelemetry Design](ALIEN-OTEL-DESIGN.md)).
+First-party zero-cost OpenTelemetry tracing surface validated unconditionally by the compiler frontend (arity/shape, `OtelSyncOpTok` non-escape whitelist, transitive metadata purity, `--caps`, and pre-erasure static types) and erased to zero runtime cost under the default `--no-otel` flag (see [Alien OpenTelemetry Design](designs/web/alien-otel-design.md)).
 
 - **Compile-time enablement query (`pure`, `1`):**
   - **`otel-enabled-p`:** `(otel-enabled-p) -> bool` (returns `nil` under `--no-otel`, `alien-eval`, and `alien-verify`; forbidden at `defmacro` expansion time).

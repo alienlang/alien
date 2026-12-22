@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_bpk_codec_test.aln -- AlienOS boot-pkg codecs, BlobRef streaming, SIG-HYBRID-1 and boot KDF
 ;;;
-;;; Verifies track bpk-2-codecs-signatures (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 4, 5, 6.3, 8.3 and
+;;; Verifies track bpk-2-codecs-signatures (docs/designs/os/alien-os-boot-pkg-keystore-design.md Sections 4, 5, 6.3, 8.3 and
 ;;; Appendices B and C) against lib/os_boot_codec.aln, lib/os_boot_blob.aln, lib/os_boot_sig.aln and
 ;;; lib/os_boot_kdf.aln:
 ;;;   1. Appendix C, parsed from the design document: the demo anchors re-derived from their public seeds, both
@@ -101,7 +101,7 @@
 
 ;; The design document, relative to the repository root.
 (def- design-doc () -> str
-  "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md")
+  "docs/designs/os/alien-os-boot-pkg-keystore-design.md")
 
 ;; The text of the section starting at heading `from` up to heading `to` ("" when absent).
 (def- section ((doc str) (from str) (to str)) -> str
@@ -182,7 +182,7 @@
 (def- load-vec () -> Kat (!io !fs-ro)
   (let* ((doc (read-file (design-doc)))
          (ctext (section doc "\n## Appendix C" "\n## Appendix D"))
-         (fdoc (read-file "docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md")))
+         (fdoc (read-file "docs/designs/os/alien-fs-proven-access-design.md")))
     (make-kat ctext (unhex-all (fenced (s/split-lines ctext) nil "" nil) nil) fdoc)))
 
 ;; Block i of the vectors ("" when absent).

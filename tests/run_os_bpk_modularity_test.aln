@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_bpk_modularity_test.aln -- AlienOS Boot, Packages & Keystore modularity & link-closure gate (bpk-6)
 ;;;
-;;; Enforces docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Sections 2.1, 2.2, 2.3 and 12 item 8:
+;;; Enforces docs/designs/os/alien-os-boot-pkg-keystore-design.md Sections 2.1, 2.2, 2.3 and 12 item 8:
 ;;;   M1: All 21 boot-pkg modules/entries exist, satisfy Wave R0 & Section 2.1 LOC caps, and AST-parsed direct imports
 ;;;       (via canonical try-parse-lisp, One Reader compliant) stay within exact allowlists with zero unresolved imports.
 ;;;   M2: Recursive transitive import closures enforce all Section 2.2/2.3 rules across Stage1, T0, T1-offline, T1-udp,
@@ -1034,7 +1034,7 @@
                      "bench/verify/os/AlienOsBootCert.lean" "bench/verify/os/run_boot_protocol_model_check.aln"
                      "bench/verify/os/boot_protocol_model_evidence.json"
                      "tools/scripts/alien-pkg.aln" "tools/scripts/alien_pkg_m5.aln"
-                     "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md" "docs/ALIEN-OS-BOOT-PKG-POSTV1-DESIGN.md")))
+                     "docs/designs/os/alien-os-boot-pkg-keystore-design.md" "docs/designs/os/alien-os-boot-pkg-postv1-design.md")))
 
 ;; True when at least one path in ps is bpk-owned.
 (def- any-bpk-path-p ((ps (list str))) -> bool

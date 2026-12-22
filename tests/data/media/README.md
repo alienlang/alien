@@ -1,6 +1,6 @@
 # Mobile media golden vectors
 
-Offline golden set for `tests/media/golden_test.aln` and the seed corpus of the presubmit fuzz tiers (`tests/media/png_mutants_test.aln`, `tests/media/vp8l_mutants_test.aln`), as specified in [the mobile media design](../../../docs/ALIEN-MOBILE-MEDIA-DESIGN.md#95-release-matrix-g7).
+Offline golden set for `tests/media/golden_test.aln` and the seed corpus of the presubmit fuzz tiers (`tests/media/png_mutants_test.aln`, `tests/media/vp8l_mutants_test.aln`), as specified in [the mobile media design](../../../docs/designs/media/alien-mobile-media-design.md#95-release-matrix-g7).
 
 - Every file is small and synthetic, and the set stays under the 1 MiB golden budget.
   - The pinned libpng 1.6.59 (zlib 1.3.1) and libwebp 1.6.0 encoders write all of them except one.

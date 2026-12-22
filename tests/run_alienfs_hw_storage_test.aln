@@ -1208,7 +1208,7 @@
 ;; Externally pinned canonical SHA-256 of bench/verify/os/flash_journal_d2_manifest.json
 ;; (derived mechanically from complete transitive import closure + docs normative body + Lean + tools).
 (def- D2-MANIFEST-PINNED-SHA256 () -> str
-  "80d768c22c5ad3bd4cb0c64bf437f98b6f4556dd2f0429f5ac26328fdd1049cf")
+  "4a0585f17026d5102409604514d41b6fd1f478d564dab59f97f3ac327eed443e")
 
 ;; Exercise all Approved v4.13 runtime guards: disjoint SiliconQualAuth vs SimFlashAuth, floor-scoped
 ;; two-phase revocation_update_fence + single nv_revocation_owner + registration inheritance + doorbell
@@ -1494,7 +1494,7 @@
 (def- map-mod-paths ((ms (list str)) (acc (list str))) -> (list str)
   (if (null ms) acc (map-mod-paths (cdr ms) (cons (mod-to-lib-path (car ms)) acc))))
 
-;; Complete normative body of docs/ALIEN-FS-HW-STORAGE-DESIGN.md after the status paragraph (line 3),
+;; Complete normative body of docs/designs/os/alien-fs-hw-storage-design.md after the status paragraph (line 3),
 ;; covering the intro paragraph and all Sections 1..4 while avoiding status-line self-hash circularity.
 (def- normative-design-body ((raw str)) -> str
   (let* ((st (s/index-of raw "**Status:"))
@@ -1520,8 +1520,8 @@
                              "lib/os_hal_sim_flash.aln" "lib/os_fs_wire.aln" "lib/os_fs_log.aln"
                              "lib/os_fs_store.aln" "lib/os_fs_crypto.aln" "lib/os_fs_crypto_aosk.aln"
                              "lib/os_access_profiles.aln") (map)))
-         (extra (list "docs/ALIEN-OS-HW-HAL-FLASH-JOURNAL-DESIGN.md"
-                      "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md"
+         (extra (list "docs/designs/os/alien-os-hw-hal-flash-journal-design.md"
+                      "docs/designs/os/alien-os-boot-pkg-keystore-design.md"
                       "bench/verify/AlienPrelude.lean"
                       "bench/verify/os/OsDevAccessExtracted.lean"
                       "bench/verify/os/OsDevAccessSafety.lean"
@@ -1534,7 +1534,7 @@
          (fmap (put (hash-files-map all-files (map))
                     "tests/run_alienfs_hw_storage_test.aln#normalized"
                     (s/bytes-to-hex (sha256 (normalized-runner-bytes)))))
-         (norm-dig (s/bytes-to-hex (sha256 (normative-design-body (read-file "docs/ALIEN-FS-HW-STORAGE-DESIGN.md")))))
+         (norm-dig (s/bytes-to-hex (sha256 (normative-design-body (read-file "docs/designs/os/alien-fs-hw-storage-design.md")))))
          (doc (map "schema" "aosej2-d2-ratification-manifest-v1"
                    "design_normative_body_sha256" norm-dig
                    "transitive_module_count" (len trans-mods)

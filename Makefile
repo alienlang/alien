@@ -6,7 +6,7 @@
 CC ?= cc
 COMPILER ?= build/alien-compiler
 # Host detection: Linux x86-64 is the default build; a macOS Apple Silicon host (Darwin + arm64) builds native arm64
-# Mach-O executables instead (the `ifdef DARWIN_HOST` recipes below; docs/MULTI-TARGET.md#native-macos-apple-silicon-host-build).
+# Mach-O executables instead (the `ifdef DARWIN_HOST` recipes below; docs/multi-target.md#native-macos-apple-silicon-host-build).
 HOST_OS := $(shell uname -s 2>/dev/null || echo unknown)
 HOST_ARCH := $(shell uname -m 2>/dev/null || echo unknown)
 ifeq ($(HOST_OS)-$(HOST_ARCH),Darwin-arm64)
@@ -1242,7 +1242,7 @@ DB_TEST_JOBS ?= 16
 test-db: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db/run_all_db_tests.aln --jobs $(DB_TEST_JOBS)
 
-# Run the AlienDB Mobile pure-engine suites in tests/db_mobile/ (docs/ALIEN-DB-MOBILE-DESIGN.md). DB_MOBILE_TEST_JOBS must
+# Run the AlienDB Mobile pure-engine suites in tests/db_mobile/ (docs/designs/db/alien-db-mobile-design.md). DB_MOBILE_TEST_JOBS must
 # be one integer in 1..16, so the setting can never carry other runner options (such as --filter) into make check.
 DB_MOBILE_TEST_JOBS ?= 8
 DB_MOBILE_JOB_VALUES := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
@@ -1255,13 +1255,13 @@ test-db-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 	$(DB_MOBILE_JOBS_GUARD)
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln --jobs $(strip $(DB_MOBILE_TEST_JOBS))
 
-# Run the audio_rt suites and Lean gate in tests/audio_rt/ (docs/ALIEN-AUDIO-DSP-DESIGN.md). Without lean the
+# Run the audio_rt suites and Lean gate in tests/audio_rt/ (docs/designs/audio/alien-audio-dsp-design.md). Without lean the
 # Lean proofs are skipped with a [SKIP] line; make verify-audio-rt fails closed instead.
 AUDIO_RT_TEST_JOBS ?= 4
 test-audio-rt: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --jobs $(AUDIO_RT_TEST_JOBS)
 
-# Verify the audio_rt Lean 4 gate (docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.4): the generated
+# Verify the audio_rt Lean 4 gate (docs/designs/audio/alien-audio-dsp-design.md section 6.4): the generated
 # bench/verify/audio_rt/AdspCertificates.lean must equal the audio_rt.cert rendering of
 # bench/verify/audio_rt/AdspModel.lean.in byte for byte, bench/verify/audio_rt/AdspHelpers.lean must match
 # the fresh alien-lean extraction of lib/audio_rt/voice_alloc.aln, and AdspCertificates.lean, AdspHelpers.lean,
@@ -1345,7 +1345,7 @@ test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 check-pure-aln-gpu: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; $(PURE_ALN_GPU_RUN_SH)
 
-# Alien-ML mobile runtime (ml_mobile, docs/ALIEN-ML-MOBILE-DESIGN.md): the AMPK executor's C11 objects for
+# Alien-ML mobile runtime (ml_mobile, docs/designs/ml/alien-ml-mobile-design.md): the AMPK executor's C11 objects for
 # the host. -fno-lto keeps the FP-environment boundary of Section 5.1 a real call boundary, and every unit
 # builds with contraction and fast math off (mandatory: Clang's -ffp-contract=fast
 # overrides the in-file pragmas); the FP-environment unit adds -frounding-math, which wasm32 rejects. AArch64
@@ -1447,7 +1447,7 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_D
 test-ml-mobile: build/alien-compiler build/alien build/alien-ir-verify build/alien-run build/alien-fmt
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/ml_mobile/run_ml_mobile_tests.aln $(MLM_TEST_ARGS) --jobs $(MLM_TEST_JOBS) "$$TD"
 
-# Run the Lean 4 formal-verification gate for ml_mobile (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 & Appendix B):
+# Run the Lean 4 formal-verification gate for ml_mobile (docs/designs/ml/alien-ml-mobile-design.md, Section 10.1 & Appendix B):
 # checks zero-lean byte-exact alien-lean extraction freshness, 3-tier .pins provenance + live differential vectors,
 # pinned Lean 4.36.0 version + commit, run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public
 # theorem count equality), kernel-elaborated SHA-256 obligation closures for all 62 obligations, and 16 self-tests.
@@ -1624,7 +1624,7 @@ verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
 	[ "$$MVC_RC" = 0 ] || { echo "ERROR: proof gate rejected bench/verify/mvc/AlienMvcSafety.lean" >&2; exit 1; }; \
 	echo "[OK] Privacy extracted chain: PrivacyPolicyExtracted.lean (fresh) + PrivacySafety.lean + AlienPicPrivacyCert.lean (fresh), all public theorems axiom-audited, lean exit 0"
 
-# Verify the seven Init-only AlienWeb + AlienMVC Wave 6 safety models (W6-M1..W6-M7, docs/ALIEN-WEB-WAVE6-DESIGN.md
+# Verify the seven Init-only AlienWeb + AlienMVC Wave 6 safety models (W6-M1..W6-M7, docs/designs/web/alien-web-wave6-design.md
 # §6.2) with the same proof gate: static scan, the in-file `#print axioms` audit of every public theorem, the Wave 6
 # headline-obligation manifest in run_verify.aln, then `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
 verify-wave6: build/alien-compiler build/alien build/alien-run
@@ -1633,7 +1633,7 @@ verify-wave6: build/alien-compiler build/alien build/alien-run
 	[ -f bench/verify/web/AlienWebWave6Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave6Safety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave6Safety.lean
 
-# Verify the four Init-only AlienWeb + AlienMVC Wave 7 safety models (W7-M1..W7-M4, docs/ALIEN-WEB-WAVE7-DESIGN.md
+# Verify the four Init-only AlienWeb + AlienMVC Wave 7 safety models (W7-M1..W7-M4, docs/designs/web/alien-web-wave7-design.md
 # §7) with the same proof gate plus whole-prefix SHA-256 pinning (AlienWebWave7Safety.pins), exact regenerated vector
 # bytes against tests/web/w7_vectors.sexp, the Wave 7 headline-obligation manifest, synthetic `#print axioms` audit of
 # every public theorem (including every `vec_<n>`), and `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
@@ -1655,7 +1655,7 @@ verify-wave75: build/alien-compiler build/alien build/alien-run
 	[ -f bench/verify/web/AlienWebWave75Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave75Safety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave75Safety.lean
 
-# Verify the five Init-only AlienWeb + AlienMVC Wave 8 safety models (W8-M1..W8-M5, docs/ALIEN-WEB-WAVE8-DESIGN.md
+# Verify the five Init-only AlienWeb + AlienMVC Wave 8 safety models (W8-M1..W8-M5, docs/designs/web/alien-web-wave8-design.md
 # §8) with whole-prefix SHA-256 pinning (AlienWebWave8Safety.pins), exact regenerated vector bytes against
 # tests/web/w8_vectors.sexp, the Wave 8 headline/witness manifest, explicit `#print axioms` audit of every
 # public theorem (including every `vec_<n>`), and `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
@@ -2727,7 +2727,7 @@ bench-aliennet: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib bench/os_net/run_bench.aln; \
 	build/alien-run --lib-dir lib bench/os_net/run_bench.aln --check
 
-# Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
+# Run the HW-HAL core API suites (docs/designs/os/alien-os-hw-hal-design.md Sections 3 and 11): the strict pure build of
 # lib/os_hal_types.aln, the pure builds of lib/os_hal_leaf.aln and lib/os_hal_core.aln, the os_hal_types/
 # os_hal_core unit and adversarial suite, the layer-1 Typed Alien-S leaf verification and execution suite, the
 # modularity suite (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas,
@@ -3120,7 +3120,7 @@ score-tradeoff: build/alien-compiler build/alien build/alien-run
 bisect-perf-guard: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/bisect_perf_guard.aln $(PERF_GUARD_ARGS)
 
-# Regenerate all 16 managed benchmark outputs (12 SVG charts under docs/assets/bench-*.svg plus README.md, docs/benchmarks.md, docs/concurrency-guide.md, and docs/ML-GUIDE.md; pure Alien, zero python3)
+# Regenerate all 16 managed benchmark outputs (12 SVG charts under docs/assets/bench-*.svg plus README.md, docs/benchmarks.md, docs/concurrency-guide.md, and docs/ml.md; pure Alien, zero python3)
 update-bench-docs: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/update-bench-docs.aln
 

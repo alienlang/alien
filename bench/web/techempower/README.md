@@ -23,7 +23,7 @@ Five HTTP/1.1 workloads, one host, and one shared database per stack. This is no
 
 ## Results from this host
 
-Median **requests/s** [min–max], rounded to the nearest request. Bold marks the fastest median, not statistical significance. [Raw samples and latency percentiles](results.json) include all 125 measurements.
+Median **requests/s** [min-max], rounded to the nearest request. Bold marks the fastest median, not statistical significance. [Raw samples and latency percentiles](results.json) include all 125 measurements.
 
 - **`/json`:**
   - **AlienWeb + AlienDB:** **453,973** [382,027-490,773]
