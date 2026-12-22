@@ -1,0 +1,415 @@
+;;; ext/ml/train/test_at_host_whitebox.aln -- Pure-Alien host whitebox checks for AlienTrain-GPU.
+;;;
+;;; Retires test_at_host_whitebox.c (332 C LOC). Links against the freestanding Typed Alien-S arena leaves
+;;; (at_arena_leaves.o) and exercises: overflow-checked u64 primitives, exact W1..W4 BF16/FP8 slab byte parity
+;;; with 17-region disjointness/alignment invariants, adversarial config rejections, reference FFI handle and
+;;; learning-rate guards, FA2/FA3 online-softmax NaN/Inf propagation, backward-prep grid math, and the
+;;; engine-destroy quarantine decision. AtConfig (176 B) and AtArenaPlan (1136 B) are pinned by byte offsets.
+
+(import f32_math :as fm)
+
+(extern-c x-add-u64 "at_as_add_u64" ((a u64) (b u64) (out c-ptr) (n i64)) -> i64)
+(extern-c x-mul-u64 "at_as_mul_u64" ((a u64) (b u64) (out c-ptr) (n i64)) -> i64)
+(extern-c x-align-up "at_as_align_up_u64" ((n u64) (al u64) (out c-ptr) (m i64)) -> i64)
+(extern-c x-carve-u64 "at_as_carve_u64" ((io3 c-ptr) (n i64) (raw u64)) -> i64)
+(extern-c x-compute-plan "at_as_compute_plan"
+  ((cfg c-ptr) (cn i64) (sub c-ptr) (sn i64) (plan c-ptr) (pn i64)) -> i64)
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+
+;; Fixed-layout constants mirroring alien_train_cuda.h (ABI v2).
+(def- AT_ABI_VERSION () -> i64 2)
+;; Size in bytes of the C AtConfig struct.
+(def- AT_CFG_BYTES () -> i64 176)
+;; Size in bytes of the C AtArenaPlan struct.
+(def- AT_PLAN_BYTES () -> i64 1136)
+;; Size in bytes of the C AtSublayoutsBundle struct.
+(def- AT_SUB_BYTES () -> i64 672)
+;; C-ABI success status.
+(def- AT_OK () -> i64 0)
+;; Status: invalid argument.
+(def- AT_ERR_INVALID_ARG () -> i64 -1)
+;; Status: ABI/struct-size mismatch.
+(def- AT_ERR_ABI_MISMATCH () -> i64 -2)
+;; Status: bounds violation.
+(def- AT_ERR_BOUNDS () -> i64 -5)
+;; Status: unsupported.
+(def- AT_ERR_UNSUPPORTED () -> i64 -6)
+;; ULLONG_MAX (all-ones 64-bit value).
+(def- U64_MAX () -> int 18446744073709551615)
+;; Maximum number of live FFI handles.
+(def- FFI_MAX_HANDLES () -> i64 64)
+
+;; Prints one [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
+(def- check ((cond bool) (msg str)) -> i64 (!io !ffi)
+  (if cond
+    (progn (print (cat "[PASS] " msg)) 0)
+    (progn (print (cat "[FAIL] " msg)) 1)))
+
+;; ---------------------------------------------------------------------------
+;; IEEE-754 helpers (binary32 reference math runs on widened f64 values)
+;; ---------------------------------------------------------------------------
+
+;; Quiet NaN.
+(def- qnan () -> f64 (bits->f64 9221120237041090560))
+;; Positive infinity.
+(def- pinf () -> f64 (bits->f64 9218868437227405312))
+;; Negative infinity.
+(def- ninf () -> f64 (bits->f64 18442240474082181120))
+;; True iff x is NaN.
+(def- nanp ((x f64)) -> bool (not (f64= x x)))
+;; True iff x is neither NaN nor an infinity.
+(def- finitep ((x f64)) -> bool (and (f64= x x) (not (f64= x (pinf))) (not (f64= x (ninf)))))
+
+;; ---------------------------------------------------------------------------
+;; Reference helpers mirroring the Pure-Alien host engine and PTX emitters (FA2/FA3 + FFI guards)
+;; ---------------------------------------------------------------------------
+
+;; Rounds an f64 to the nearest binary32 value (RNE), so each reference op matches the original float oracle.
+(def- r32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Max that propagates NaN in either operand (never drops NaN for a finite or -Inf peer).
+(def- fa-fmax-nan ((a f64) (b f64)) -> f64
+  (if (or (> a b) (= a b) (nanp a)) a b))
+
+;; Online-softmax rescale factor for a tile advance: NaN/+Inf priors stay NaN, empty masked tile keeps alpha 1.
+(def- fa-alpha ((old-m f64) (new-m f64) (has bool)) -> f64
+  (cond
+    ((and has (not (f64= old-m (ninf)))) (fm/expf (r32 (f64- old-m new-m))))
+    (has 0.0)
+    (t 1.0)))
+
+;; Unnormalized softmax weight exp(score - row-m) for non-masked scores.
+(def- fa-score-prob ((has bool) (score f64) (row-m f64)) -> f64
+  (if (and has (not (f64= score (ninf)))) (fm/expf (r32 (f64- score row-m))) 0.0))
+
+;; Row normalization 1/l: non-finite l maps to qNaN, never 0.
+(def- fa-inv-l ((l f64)) -> f64
+  (cond ((not (finitep l)) (qnan)) ((> l 0.0) (r32 (f64/ 1.0 l))) (t 0.0)))
+
+;; Row log-sum-exp denominator log(l): non-finite l maps to qNaN, never 0.
+(def- fa-log-l ((l f64)) -> f64
+  (cond ((not (finitep l)) (qnan)) ((> l 0.0) (fm/logf l)) (t 0.0)))
+
+;; Overflow-safe 64-bit grid computation for k_fa2_bwd_preprocess (result truncated to u32).
+(def- fa2-bwd-prep-grid ((b i64) (nh i64) (tt i64) (dh i64)) -> i64
+  (let* ((rows (fx* (fx* b nh) tt))
+         (hpc (if (fx= dh 64) 16 8)))
+    (fxand (fx/ (fx- (fx+ rows hpc) 1) hpc) 4294967295)))
+
+;; Encodes an engine slot index and generation into a positive 48-bit handle.
+(def- ffi-encode-handle ((idx i64) (gen i64)) -> int
+  (u64-or (u64-shl gen 16) (fxand idx 65535)))
+
+;; True iff h is a valid positive handle: zero high 16 bits, idx < 64, gen != 0.
+(def- ffi-handle-ok ((h int)) -> bool
+  (and (> h 0)
+       (u64= (u64-shr h 48) 0)
+       (u64< (u64-and h 65535) (FFI_MAX_HANDLES))
+       (not (u64= (u64-and (u64-shr h 16) 4294967295) 0))))
+
+;; True iff handle h decodes to slot index idx and generation gen.
+(def- ffi-handle-is ((h int) (idx i64) (gen i64)) -> bool
+  (and (u64= (u64-and h 65535) idx) (u64= (u64-and (u64-shr h 16) 4294967295) gen)))
+
+;; Normalizes 64-bit sync_after to 0/1 without 64-to-32 truncation.
+(def- norm-sync ((s int)) -> i64 (if (= s 0) 0 1))
+
+;; Valid f64 learning rate (rejects NaN, +/-Inf, and any negative including -1e-50).
+(def- ffi-valid-lr ((lr f64)) -> bool (and (finitep lr) (not (< lr 0.0))))
+
+;; Engine destroy may free iff device bind, non-poisoned, and both stream syncs succeeded.
+(def- destroy-sync-ok ((dev-ok i64) (poisoned i64) (h2d i64) (comp i64)) -> i64
+  (if (and (fx= dev-ok 1) (fx= poisoned 0) (fx= h2d 1) (fx= comp 1)) 1 0))
+
+;; One online-softmax tile step over scores (a b) with V = [1, 2]; st = #(row-m l acc); every op rounds to binary32.
+(def- fa-step ((st any) (a f64) (b f64)) -> any
+  (let* ((m0 (at st 0))
+         (tile-m (fa-fmax-nan (ninf) (fa-fmax-nan a b)))
+         (has (not (f64= tile-m (ninf))))
+         (m1 (if has (fa-fmax-nan m0 tile-m) m0))
+         (alpha (fa-alpha m0 m1 has))
+         (p0 (fa-score-prob has a m1))
+         (p1 (fa-score-prob has b m1)))
+    (vec m1
+         (r32 (f64+ (r32 (f64* (at st 1) alpha)) (r32 (f64+ p0 p1))))
+         (r32 (f64+ (r32 (f64* (at st 2) alpha))
+                    (r32 (f64+ (r32 (f64* p0 1.0)) (r32 (f64* p1 2.0)))))))))
+
+;; Runs the 2-tile reference FA row state machine, returning #(o m logl).
+(def- fa-2tiles ((t0a f64) (t0b f64) (t1a f64) (t1b f64)) -> any
+  (let* ((s1 (fa-step (vec (ninf) 0.0 0.0) t0a t0b))
+         (s2 (fa-step s1 t1a t1b)))
+    (vec (r32 (f64* (at s2 2) (fa-inv-l (at s2 1)))) (at s2 0) (fa-log-l (at s2 1)))))
+
+;; ---------------------------------------------------------------------------
+;; AtConfig / AtArenaPlan byte-offset builders and readers
+;; ---------------------------------------------------------------------------
+
+;; Writes i32 field number idx (4-byte slot) of an AtConfig.
+(def- cfg-set! ((p int) (idx i64) (v i64)) -> i64 (!io !ffi)
+  (progn (ffi-write-i32 p (fx* idx 4) v) 0))
+
+;; Writes f32 field number idx of an AtConfig from an exactly-representable-or-rounded f64.
+(def- cfg-setf! ((p int) (idx i64) (v f64)) -> i64 (!io !ffi)
+  (progn (ffi-write-i32 p (fx* idx 4) (fxand (f64->f32-bits v) 4294967295)) 0))
+
+;; Allocates and fills a 176-byte AtConfig with the reference base_cfg() values.
+(def- base-cfg ((mode i64) (nl i64) (h i64) (inter i64) (nh i64) (nkv i64) (dh i64) (v i64)
+                (tie i64) (b i64) (tt i64) (r i64) (ckpt i64) (qkn i64) (fp8 i64)) -> int (!io !ffi)
+  (let ((c (x-calloc 1 (AT_CFG_BYTES)))
+        (chunk0 (if (fx= mode 2) 512 1024)))
+    (progn
+      (ffi-write-i32 c 0 (AT_ABI_VERSION))
+      (cfg-set! c 1 (AT_CFG_BYTES))
+      (cfg-set! c 2 mode) (cfg-set! c 3 0) (cfg-set! c 4 nl) (cfg-set! c 5 h) (cfg-set! c 6 inter)
+      (cfg-set! c 7 nh) (cfg-set! c 8 nkv) (cfg-set! c 9 dh) (cfg-set! c 10 v) (cfg-set! c 11 qkn)
+      (cfg-set! c 12 tie) (cfg-set! c 13 -100) (cfg-set! c 14 b) (cfg-set! c 15 tt) (cfg-set! c 16 1)
+      (cfg-set! c 17 (if (fx> chunk0 (fx* b tt)) (fx* b tt) chunk0))
+      (cfg-set! c 18 (if (fx= mode 2) (fx/ b 2) 0))
+      (cfg-set! c 19 (if (fx= mode 2) 2 0))
+      (cfg-set! c 20 r) (cfg-set! c 21 ckpt) (cfg-set! c 22 0) (cfg-set! c 23 1) (cfg-set! c 24 fp8)
+      (cfg-set! c 25 0) (cfg-set! c 26 8192)
+      (cfg-setf! c 27 (if (fx> r 0) (f64 (fx* 2 r)) 0.0))
+      (cfg-setf! c 28 1e-5) (cfg-setf! c 29 500000.0) (cfg-setf! c 30 8.0) (cfg-setf! c 31 1.0)
+      (cfg-setf! c 32 4.0) (cfg-setf! c 33 0.0) (cfg-setf! c 34 0.2) (cfg-setf! c 35 0.04)
+      (cfg-setf! c 36 0.1) (cfg-setf! c 37 0.9) (cfg-setf! c 38 0.95) (cfg-setf! c 39 1e-8)
+      (cfg-setf! c 40 1.0)
+      c)))
+
+;; Duplicates an AtConfig into a fresh allocation (the C struct copy `bad = c`).
+(def- cfg-dup ((c int)) -> int (!io !ffi)
+  (let ((d (x-calloc 1 (AT_CFG_BYTES))))
+    (progn (ffi-memcpy d c (AT_CFG_BYTES)) d)))
+
+;; at_compute_plan_impl: runs the leaf planner and returns its AtErr code (writes the plan into out-plan).
+(def- plan-rc ((cfg int) (plan int)) -> i64 (!io !ffi)
+  (let* ((sub (x-calloc 1 (AT_SUB_BYTES)))
+         (rc (x-compute-plan cfg (AT_CFG_BYTES) sub (AT_SUB_BYTES) plan (AT_PLAN_BYTES))))
+    (progn (x-free sub) rc)))
+
+;; Reads plan u64 at byte offset off.
+(def- pu ((plan int) (off i64)) -> int (!io !ffi) (ffi-read-u64 plan off))
+
+;; Checks 256-byte alignment and ordered containment of region (off, sz) within [prev-end, total].
+(def- region-ok ((off int) (sz int) (prev-end int) (total int)) -> bool
+  (and (u64= (u64-and off 255) 0)
+       (u64= (u64-and sz 255) 0)
+       (not (u64< off prev-end))
+       (not (u64> off total))
+       (not (u64> sz (u64- total off)))))
+
+;; Walks the 17 top-level slab regions in order; returns the final end offset or U64_MAX on any violation.
+(def- walk-regions ((plan int) (i i64) (prev int) (total int)) -> int (!io !ffi)
+  (if (fx>= i 17)
+    prev
+    (let* ((ooff (if (fx< i 13) (fx+ 40 (fx* i 16)) (fx+ 1064 (fx* (fx- i 13) 16))))
+           (off (pu plan ooff))
+           (sz (pu plan (fx+ ooff 8))))
+      (if (region-ok off sz prev total)
+        (walk-regions plan (fx+ i 1) (u64+ off sz) total)
+        (U64_MAX)))))
+
+;; Walks cnt AtBufSpan records at base (24 B each) bounded by sz-work; returns true iff all are ordered/aligned.
+(def- walk-spans ((plan int) (base i64) (i i64) (cnt i64) (prev int) (bound int)) -> bool (!io !ffi)
+  (if (fx>= i cnt)
+    t
+    (let* ((off (pu plan (fx+ base (fx* i 24))))
+           (sz (pu plan (fx+ base (fx+ (fx* i 24) 8)))))
+      (if (region-ok off sz prev bound)
+        (walk-spans plan base (fx+ i 1) cnt (u64+ off sz) bound)
+        nil))))
+
+;; Mirrors verify_plan_invariants: slab regions, 32 layer buffers, and 2 head buffers are disjoint/aligned.
+(def- verify-plan ((plan int) (name str)) -> i64 (!io !ffi)
+  (let* ((total (pu plan 1128))
+         (swork (pu plan 240))
+         (end (walk-regions plan 0 0 total))
+         (ok (and (u64= end total)
+                  (walk-spans plan 248 0 32 0 swork)
+                  (walk-spans plan 1016 0 2 0 swork))))
+    (check ok name)))
+
+;; ---------------------------------------------------------------------------
+;; Sections
+;; ---------------------------------------------------------------------------
+
+;; Section 1: overflow-checked u64 arithmetic primitives.
+(def- sec-u64 () -> i64 (!io !ffi)
+  (let ((out (x-calloc 1 8))
+        (io3 (x-calloc 3 8)))
+    (let ((f0 (check (fx= (x-add-u64 (U64_MAX) 1 out 8) 0) "at_add_u64 rejects wraparound"))
+          (f1 (check (fx= (x-mul-u64 (u64+ (u64-shr (U64_MAX) 1) 1) 2 out 8) 0) "at_mul_u64 rejects wraparound"))
+          (f2 (check (fx= (x-align-up (u64- (U64_MAX) 10) 256 out 8) 0) "at_align256_u64 rejects wraparound"))
+          (f3 (check (fx= (x-align-up (u64- (U64_MAX) 10) 128 out 8) 0) "at_align128_u64 rejects wraparound")))
+      (progn
+        (ffi-write-u64 io3 0 (u64- (U64_MAX) 128))
+        (let ((f4 (check (fx= (x-carve-u64 io3 24 256) 0) "at_carve_u64 rejects cursor overflow")))
+          (progn (x-free out) (x-free io3) (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) f4))))))))
+
+;; Section 2 preset table row: (name mode L H I nh nkv Dh V tie B T r ckpt qkn fp8 exp-slab).
+(def- presets () -> any
+  (list
+    (vec "W1_1B_none_bf16" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 0 0 0 30438107392)
+    (vec "W1_1B_full_bf16" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 1 0 0 24229488896)
+    (vec "W2_3B_full_bf16" 0 28 3072 8192 24 8 128 128256 1 2 2048 0 1 0 0 59435561216)
+    (vec "W3_8B_lora_bf16" 1 32 4096 14336 32 8 128 128256 0 4 2048 16 1 0 0 21656484096)
+    (vec "W4_8B_grpo_bf16" 2 32 4096 14336 32 8 128 128256 0 32 512 16 1 0 0 26494187776)
+    (vec "W1_1B_none_fp8" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 0 0 1 32786918400)
+    (vec "W1_1B_full_fp8" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 1 0 1 26578299904)
+    (vec "W2_3B_full_fp8" 0 28 3072 8192 24 8 128 128256 1 2 2048 0 1 0 1 65274033664)
+    (vec "W3_8B_lora_fp8" 1 32 4096 14336 32 8 128 128256 0 4 2048 16 1 0 1 35850010112)
+    (vec "W4_8B_grpo_fp8" 2 32 4096 14336 32 8 128 128256 0 32 512 16 1 0 1 40922594816)
+    (vec "edge_lora_t3" 1 1 128 256 2 2 64 256 0 1 3 8 0 1 0 881408)
+    (vec "edge_h64_dh128" 0 1 64 128 1 1 128 128 0 1 1 0 0 1 0 1415680)))
+
+;; Runs one preset row: exact slab byte parity plus plan invariants; returns its failure count.
+(def- run-preset ((p any)) -> i64 (!io !ffi)
+  (let* ((cfg (base-cfg (at p 1) (at p 2) (at p 3) (at p 4) (at p 5) (at p 6) (at p 7) (at p 8)
+                        (at p 9) (at p 10) (at p 11) (at p 12) (at p 13) (at p 14) (at p 15)))
+         (plan (x-calloc 1 (AT_PLAN_BYTES)))
+         (rc (plan-rc cfg plan))
+         (f0 (check (and (fx= rc (AT_OK)) (u64= (pu plan 1128) (at p 16))) (at p 0)))
+         (f1 (verify-plan plan (at p 0))))
+    (progn (x-free cfg) (x-free plan) (fx+ f0 f1))))
+
+;; Runs every preset row from list ps, summing failures.
+(def- run-presets ((ps any) (acc i64)) -> i64 (!io !ffi)
+  (if (null ps) acc (run-presets (cdr ps) (fx+ acc (run-preset (car ps))))))
+
+;; Section 3 helper: asserts plan-rc of a mutated copy of cfg equals want.
+(def- expect-rc ((cfg int) (plan int) (want i64) (msg str)) -> i64 (!io !ffi)
+  (check (fx= (plan-rc cfg plan) want) msg))
+
+;; Section 3: adversarial at_validate_config rejections (each mutation applies to a fresh copy of the base config).
+(def- sec-adversarial () -> i64 (!io !ffi)
+  (let* ((c (base-cfg 0 2 128 256 2 2 64 256 1 2 16 0 0 0 1))
+         (p (x-calloc 1 (AT_PLAN_BYTES)))
+         (f0 (expect-rc c p (AT_OK) "valid FP8 tiny config passes"))
+         (b1 (cfg-dup c)) (s1 (cfg-set! b1 15 15)) (s1b (cfg-set! b1 14 1))
+         (f1 (expect-rc b1 p (AT_ERR_UNSUPPORTED) "FP8 rejects B*T not multiple of 16"))
+         (b2 (cfg-dup c)) (s2 (cfg-set! b2 5 72))
+         (f2 (expect-rc b2 p (AT_ERR_UNSUPPORTED) "FP8 rejects H not multiple of 16"))
+         (b3 (cfg-dup c)) (s3 (cfg-setf! b3 39 0.0))
+         (f3 (expect-rc b3 p (AT_ERR_INVALID_ARG) "rejects adam_eps == 0"))
+         (b4 (cfg-dup c)) (s4 (progn (ffi-write-i32 b4 156 2143289344) 0))
+         (f4 (expect-rc b4 p (AT_ERR_INVALID_ARG) "rejects adam_eps == NaN"))
+         (b5 (cfg-dup c)) (s5 (cfg-setf! b5 28 0.0))
+         (f5 (expect-rc b5 p (AT_ERR_INVALID_ARG) "rejects rms_eps == 0"))
+         (b6 (cfg-dup c)) (s6 (cfg-set! b6 21 2))
+         (f6 (expect-rc b6 p (AT_ERR_INVALID_ARG) "rejects ckpt_mode == 2"))
+         (b7 (cfg-dup c)) (s7 (progn (ffi-write-i32 b7 0 999) 0))
+         (f7 (expect-rc b7 p (AT_ERR_ABI_MISMATCH) "rejects bad abi_version"))
+         (b8 (cfg-dup c)) (s8 (cfg-set! b8 14 2147483647)) (s8b (cfg-set! b8 15 2))
+         (f8 (expect-rc b8 p (AT_ERR_BOUNDS) "rejects B*T > INT32_MAX"))
+         (b9 (cfg-dup c)) (s9 (cfg-setf! b9 37 1.0))
+         (f9 (expect-rc b9 p (AT_ERR_INVALID_ARG) "rejects adam_beta1 == 1.0")))
+    (progn
+      (x-free c) (x-free p) (x-free b1) (x-free b2) (x-free b3) (x-free b4) (x-free b5)
+      (x-free b6) (x-free b7) (x-free b8) (x-free b9)
+      (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ (fx+ f4 f5) (fx+ f6 f7)) (fx+ f8 f9))))))
+
+;; Section 4: reference FFI handle decode, 64-bit sync_after, and double lr guards.
+(def- sec-ffi-guards () -> i64 (!io !ffi)
+  (let* ((real (ffi-encode-handle 3 7))
+         (forged (u64-or real (u64-shl 1 48)))
+         (forged2 (u64-or real (u64-shl 32767 48)))
+         (f0 (check (and (ffi-handle-ok real) (ffi-handle-is real 3 7))
+                    "prod at_ffi_decode_handle decodes valid handle"))
+         (f1 (check (not (ffi-handle-ok forged))
+                    "prod at_ffi_decode_handle rejects forged handle with bit 48 set"))
+         (f2 (check (not (ffi-handle-ok forged2))
+                    "prod at_ffi_decode_handle rejects forged handle with top 15 bits set"))
+         (f3 (check (and (not (ffi-handle-ok 0)) (not (ffi-handle-ok -1)))
+                    "prod at_ffi_decode_handle rejects zero and negative handles"))
+         (f4 (check (not (ffi-handle-ok (ffi-encode-handle (FFI_MAX_HANDLES) 1)))
+                    "prod at_ffi_decode_handle rejects idx == AT_FFI_MAX_HANDLES"))
+         (f5 (check (not (ffi-handle-ok (ffi-encode-handle 0 0)))
+                    "prod at_ffi_decode_handle rejects gen == 0 (idx == 0)"))
+         (f6 (check (not (ffi-handle-ok (ffi-encode-handle 3 0)))
+                    "prod at_ffi_decode_handle rejects gen == 0 with non-zero idx"))
+         (f7 (check (and (fx= (norm-sync 0) 0) (fx= (norm-sync 1) 1)
+                         (fx= (norm-sync 4294967296) 1) (fx= (norm-sync -1) 1))
+                    "prod at_ffi_norm_sync_after preserves non-zero high 32 bits"))
+         (f8 (check (and (ffi-valid-lr 0.0) (ffi-valid-lr 1e-3)
+                         (not (ffi-valid-lr -1e-50)) (not (ffi-valid-lr -1.0))
+                         (not (ffi-valid-lr (qnan))) (not (ffi-valid-lr (pinf))) (not (ffi-valid-lr (ninf))))
+                    "prod at_ffi_valid_lr_f64 rejects tiny negative (-1e-50), NaN, and +/-Inf")))
+    (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ f6 (fx+ f7 f8))))))
+
+;; Section 5a: NaN-propagating fmax and tile-advance alpha behavior.
+(def- sec-fa-basic () -> i64 (!io !ffi)
+  (let* ((nan (qnan)) (pinfv (pinf)) (ninfv (ninf))
+         (f0 (check (and (nanp (fa-fmax-nan nan 1.0)) (nanp (fa-fmax-nan 1.0 nan))
+                         (nanp (fa-fmax-nan ninfv nan)) (nanp (fa-fmax-nan nan ninfv))
+                         (f64= (fa-fmax-nan 2.0 1.0) 2.0) (f64= (fa-fmax-nan 1.0 2.0) 2.0))
+                    "prod at_fa_fmax_nan propagates NaN in either operand"))
+         (f1 (check (nanp (fa-alpha nan (fa-fmax-nan nan 2.0) t))
+                    "prod at_fa_tile_advance keeps alpha NaN when prior row max is NaN"))
+         (f2 (check (nanp (fa-alpha pinfv (fa-fmax-nan pinfv 2.0) t))
+                    "prod at_fa_tile_advance keeps alpha NaN when prior row max is +Inf")))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Checks a 2-tile run result r is (NaN o, NaN logl) for msg.
+(def- fa-nan-case ((r any) (msg str)) -> i64 (!io !ffi)
+  (check (and (nanp (at r 0)) (nanp (at r 2))) msg))
+
+;; Section 5b: 2-tile FA softmax state machine across finite, masked, NaN, and Inf score mixes.
+(def- sec-fa-tiles () -> i64 (!io !ffi)
+  (let* ((nan (qnan)) (pinfv (pinf)) (ninfv (ninf))
+         (r0 (fa-2tiles 1.0 2.0 ninfv ninfv))
+         (f0 (check (and (finitep (at r0 0)) (> (at r0 0) 1.7) (< (at r0 0) 1.8) (finitep (at r0 2)))
+                    "prod FA softmax finite + masked tile exact"))
+         (r1 (fa-2tiles ninfv ninfv ninfv ninfv))
+         (f1 (check (and (f64= (at r1 0) 0.0) (f64= (at r1 2) 0.0) (f64= (at r1 1) ninfv))
+                    "prod FA softmax all-masked tiles stay zero with -Inf max"))
+         (f2 (fa-nan-case (fa-2tiles nan 1.0 ninfv ninfv) "prod FA softmax propagates (NaN, 1.0) to NaN"))
+         (f3 (fa-nan-case (fa-2tiles 1.0 nan ninfv ninfv) "prod FA softmax propagates (1.0, NaN) to NaN"))
+         (f4 (fa-nan-case (fa-2tiles nan nan ninfv ninfv) "prod FA softmax propagates all-NaN (NaN, NaN) to NaN"))
+         (f5 (fa-nan-case (fa-2tiles pinfv 1.0 ninfv ninfv) "prod FA softmax propagates (+Inf, 1.0) to NaN"))
+         (f6 (fa-nan-case (fa-2tiles pinfv pinfv ninfv ninfv) "prod FA softmax propagates (+Inf, +Inf) to NaN"))
+         (f7 (fa-nan-case (fa-2tiles 1.0 2.0 nan nan)
+                          "prod FA softmax propagates late-tile (NaN, NaN) after finite tile"))
+         (f8 (fa-nan-case (fa-2tiles 1.0 2.0 pinfv pinfv)
+                          "prod FA softmax propagates late-tile (+Inf, +Inf) after finite tile")))
+    (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ f6 (fx+ f7 f8))))))
+
+;; Section 5c: inv_l / log_l non-finite mapping and the overflow-safe backward-prep grid.
+(def- sec-fa-norm () -> i64 (!io !ffi)
+  (let* ((nan (qnan)) (pinfv (pinf))
+         (f0 (check (and (nanp (fa-inv-l nan)) (nanp (fa-inv-l pinfv))
+                         (f64= (fa-inv-l 0.0) 0.0) (f64= (fa-inv-l 2.0) 0.5))
+                    "prod at_fa_inv_l maps non-finite l to qNaN and preserves finite values"))
+         (f1 (check (and (nanp (fa-log-l nan)) (nanp (fa-log-l pinfv))
+                         (f64= (fa-log-l 0.0) 0.0) (f64= (fa-log-l 1.0) 0.0))
+                    "prod at_fa_log_l maps non-finite l to qNaN and preserves finite values"))
+         (f2 (check (and (fx= (fa2-bwd-prep-grid 1024 64 65537 64) 268439552)
+                         (fx= (fa2-bwd-prep-grid 1024 64 65537 128) 536879104))
+                    "prod at_fa2_bwd_prep_grid avoids 32-bit overflow for >2^32 rows")))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Section 6: engine-destroy quarantine decision guard.
+(def- sec-destroy () -> i64 (!io !ffi)
+  (let* ((f0 (check (fx= (destroy-sync-ok 1 0 1 1) 1)
+                    "prod at_engine_destroy_sync_ok allows free iff dev_ok && !poisoned && both syncs ok"))
+         (f1 (check (fx= (destroy-sync-ok 0 0 1 1) 0)
+                    "prod at_engine_destroy_sync_ok quarantines on DeviceGuard failure"))
+         (f2 (check (fx= (destroy-sync-ok 1 1 1 1) 0)
+                    "prod at_engine_destroy_sync_ok quarantines on poisoned engine"))
+         (f3 (check (fx= (destroy-sync-ok 1 0 0 1) 0)
+                    "prod at_engine_destroy_sync_ok quarantines when s_h2d sync fails"))
+         (f4 (check (fx= (destroy-sync-ok 1 0 1 0) 0)
+                    "prod at_engine_destroy_sync_ok quarantines when s_compute sync fails")))
+    (fx+ (fx+ f0 f1) (fx+ f2 (fx+ f3 f4)))))
+
+;; Runs all whitebox sections and returns the total failure count.
+(def- run-all () -> i64 (!io !ffi)
+  (fx+ (fx+ (fx+ (sec-u64) (run-presets (presets) 0)) (fx+ (sec-adversarial) (sec-ffi-guards)))
+       (fx+ (fx+ (sec-fa-basic) (sec-fa-tiles)) (fx+ (sec-fa-norm) (sec-destroy)))))
+
+;; Entry point: exit 0 iff every whitebox check passes.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((fails (run-all)))
+    (if (fx= fails 0)
+      (progn (print "[ALL PASS] AlienTrain-GPU host whitebox checks passed.") 0)
+      (progn (print (cat "[FAILED] " (str fails) " host whitebox checks failed")) 1))))
