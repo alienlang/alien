@@ -93,42 +93,33 @@
         (ub-loop-fx ts (bits->f64 (u64+ (u64 (fx+ x 0)) 144115188075855872)) lo0 hi0)
         (ub-loop ts x lo0 hi0))))
 
-  ;; Copies v[a..b) into out from index i while the elements are fixnums, then through a list.
-  (def- iv-copy ((v i64-vec) (a i64) (b i64) (i i64) (out !i64-vec)) -> i64-vec
-    (if (fx>= (fx+ a i) b) out
-      (let ((x (i64-vec-ref v (fx+ a i))))
-        (if (fixnump x) (iv-copy v a b (fx+ i 1) (i64-vec-set out i x))
-          (i64-vec-from-list (iv-list v a b nil))))))
+  ;; Single-pass bit-exact i64-vec slice copy out[0..m) <- v[a..a+m) (auto-vectorized on x86-64, zero temp str alloc).
+  (def- iv-copy-fast ((out !i64-vec) (v i64-vec) (a i64) (i i64) (m i64)) -> i64-vec
+    (if (fx>= i m) out
+      (iv-copy-fast (i64-vec-set out i (i64-vec-ref v (fx+ a i))) v a (fx+ i 1) m)))
 
-  ;; v[a..b) as a list.
-  (def- iv-list ((v i64-vec) (a i64) (b i64) (acc (list int))) -> (list int)
-    (if (fx>= a b) (reverse acc) (iv-list v (fx+ a 1) b (cons (i64-vec-ref v a) acc))))
+  ;; Single-pass bit-exact f64-vec slice copy out[0..m) <- v[a..a+m) (auto-vectorized on x86-64, zero temp str alloc).
+  (def- fv-copy-fast ((out !f64-vec) (v f64-vec) (a i64) (i i64) (m i64)) -> f64-vec
+    (if (fx>= i m) out
+      (fv-copy-fast (f64-vec-set out i (f64-vec-ref v (fx+ a i))) v a (fx+ i 1) m)))
 
-  ;; Copies v[a..b) into out (bit-exact lane copies) for slices past the 64 MiB bytes-from-tvec ceiling.
-  (def- fv-copy ((v f64-vec) (a i64) (b i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= (fx+ a i) b) out (fv-copy v a b (fx+ i 1) (f64-vec-set out i (f64-vec-ref v (fx+ a i))))))
-
-  ;; The sub-vector v[a..b) via bulk AVX2 bytes-from-tvec + bytes-to-i64-vec memcpy up to the 64 MiB ceiling,
-  ;; falling back cleanly to element copy for slices > 8,388,608 lanes (empty on invalid/OOB bounds).
+  ;; The sub-vector v[a..b) via single-pass bit-exact copy (zero intermediate str allocation, bit-exact for all i64).
   (def iv-slice ((v i64-vec) (a i64) (b i64)) -> i64-vec
     (let ((n (i64-vec-len v)))
       (cond
         ((or (fx< a 0) (fx< b a) (fx> b n)) (i64-vec-make 0 0))
         ((and (fx= a 0) (fx= b n)) v)
         ((fx= a b) (i64-vec-make 0 0))
-        ((fx> (fx- b a) 8388608) (iv-copy v a b 0 (i64-vec-make (fx- b a) 0)))
-        (t (let ((m (fx- b a))) (bytes-to-i64-vec (bytes-from-tvec v a m) 0 m))))))
+        (t (let ((m (fx- b a))) (iv-copy-fast (i64-vec-make m 0) v a 0 m))))))
 
-  ;; The sub-vector v[a..b) via bulk AVX2 bytes-from-tvec + bytes-to-f64-vec memcpy up to the 64 MiB ceiling,
-  ;; falling back cleanly to element copy for slices > 8,388,608 lanes (empty on invalid/OOB bounds).
+  ;; The sub-vector v[a..b) via single-pass bit-exact copy (zero intermediate str allocation, bit-exact for all f64/NaN).
   (def fv-slice ((v f64-vec) (a i64) (b i64)) -> f64-vec
     (let ((n (f64-vec-len v)))
       (cond
         ((or (fx< a 0) (fx< b a) (fx> b n)) (f64-vec-make 0 0.0))
         ((and (fx= a 0) (fx= b n)) v)
         ((fx= a b) (f64-vec-make 0 0.0))
-        ((fx> (fx- b a) 8388608) (fv-copy v a b 0 (f64-vec-make (fx- b a) 0.0)))
-        (t (let ((m (fx- b a))) (bytes-to-f64-vec (bytes-from-tvec v a m) 0 m))))))
+        (t (let ((m (fx- b a))) (fv-copy-fast (f64-vec-make m 0.0) v a 0 m))))))
 
   ;; The samples of sm with lo <= ts <= hi (empty on forged or mismatched Samples).
   (def slice-range ((sm g/Samples) (lo int) (hi int)) -> g/Samples
