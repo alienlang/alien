@@ -1047,8 +1047,68 @@
       "(routine\"rt_ffi_slab_shutdown\"()->()(attrs noguard no-tc)(let*((c i64 0)(st i64(call\"rt_ffi_slab_state\"))(empties i64(+ st 64))(lp ptr(i64->ptr st)))(while(< c 7)(let((coff i64(shl c 3))(es i64 0))(call-void\"rt_ffi_slab_lock_acq\"st)(set! es(load i64(i64->ptr(+ empties coff))0))(if(!= es 0)(progn(store i64(i64->ptr(+ empties coff))0 0)(store i64(i64->ptr es)0 0)))(store-rel i64 lp 0 0)(if(!= es 0)(call-void\"rt_pal_munmap_raw\"es 4096)))(set! c(+ c 1))))(ret))")))
 
 ;; Raw unexpanded FFI routine bundle (containing both __SB__/__NUL__/__OOB__/__OVF__ and $x* shorthands).
+;; Checked raw C-pointer atomic load-acq, store-rel, seq-cst CAS/XADD (u32 and i64), and seq-cst fence.
+(def- xa-air-rt-pal-ffi-atomics ()
+  '(
+    (routine "rt_ffi_atomic_addr" ((pv val) (offv val) (sz i64)) -> (i64) (attrs noguard)
+      (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
+             (off i64 (call "rt_ffi_val_to_i64" offv))
+             (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+        (if (== addr 0) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret 0)))
+        (if (!= (and addr (- sz 1)) 0)
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_unaligned")) (ret 0)))
+        (call "rt_ffi_ptr_add_raw" addr sz)
+        (impl
+          (wasm32 (if (u< addr 4096) (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret 0))))
+          (portable (progn)))
+        (ret addr)))
+    (routine "rt_ffi_atomic_load_acq_u32" ((pv val) (offv val)) -> (val) (attrs noguard) __SB__
+      (let* ((addr i64 (call "rt_ffi_atomic_addr" pv offv 4))
+             (w i32 (load-acq i32 (i64->ptr addr) 0)))
+        (ret (i64->val (shl (zext i64 w) 3)))))
+    (routine "rt_ffi_atomic_store_rel_u32" ((pv val) (offv val) (v val)) -> (val) (attrs noguard) __SB__
+      (let* ((addr i64 (call "rt_ffi_atomic_addr" pv offv 4))
+             (x i64 (call "rt_ffi_val_to_u32" v)))
+        (store-rel i32 (i64->ptr addr) 0 (trunc i32 x))
+        (ret (nil))))
+    (routine "rt_ffi_atomic_cas_u32" ((pv val) (offv val) (ev val) (dv val)) -> (val) (attrs noguard) __SB__
+      (let* ((addr i64 (call "rt_ffi_atomic_addr" pv offv 4))
+             (ex i64 (call "rt_ffi_val_to_u32" ev))
+             (ds i64 (call "rt_ffi_val_to_u32" dv)))
+        (let-mv ((old i32) (_ok b1)) (cas i32 (i64->ptr addr) 0 (trunc i32 ex) (trunc i32 ds))
+          (ret (i64->val (shl (zext i64 old) 3))))))
+    (routine "rt_ffi_atomic_xadd_u32" ((pv val) (offv val) (dv val)) -> (val) (attrs noguard) __SB__
+      (let* ((addr i64 (call "rt_ffi_atomic_addr" pv offv 4))
+             (d i64 (call "rt_ffi_val_to_i64" dv))
+             (old i32 (xadd i32 (i64->ptr addr) 0 (trunc i32 d))))
+        (ret (i64->val (shl (zext i64 old) 3)))))
+    (routine "rt_ffi_atomic_load_acq_i64" ((pv val) (offv val)) -> (val) (attrs noguard) __SB__
+      (let* ((addr i64 (call "rt_ffi_atomic_addr" pv offv 8))
+             (x i64 (load-acq i64 (i64->ptr addr) 0)))
+        (tailcall "rt_ffi_i64_to_val" x)))
+    (routine "rt_ffi_atomic_store_rel_i64" ((pv val) (offv val) (v val)) -> (val) (attrs noguard) __SB__
+      (let* ((addr i64 (call "rt_ffi_atomic_addr" pv offv 8))
+             (x i64 (call "rt_ffi_val_to_i64" v)))
+        (store-rel i64 (i64->ptr addr) 0 x)
+        (ret (nil))))
+    (routine "rt_ffi_atomic_cas_i64" ((pv val) (offv val) (ev val) (dv val)) -> (val) (attrs noguard) __SB__
+      (let* ((addr i64 (call "rt_ffi_atomic_addr" pv offv 8))
+             (ex i64 (call "rt_ffi_val_to_i64" ev))
+             (ds i64 (call "rt_ffi_val_to_i64" dv)))
+        (let-mv ((old i64) (_ok b1)) (cas i64 (i64->ptr addr) 0 ex ds)
+          (tailcall "rt_ffi_i64_to_val" old))))
+    (routine "rt_ffi_atomic_xadd_i64" ((pv val) (offv val) (dv val)) -> (val) (attrs noguard) __SB__
+      (let* ((addr i64 (call "rt_ffi_atomic_addr" pv offv 8))
+             (d i64 (call "rt_ffi_val_to_i64" dv))
+             (old i64 (xadd i64 (i64->ptr addr) 0 d)))
+        (tailcall "rt_ffi_i64_to_val" old)))
+    (routine "rt_ffi_atomic_fence" () -> (val) (attrs noguard) __SB__
+      (fence sc)
+      (ret (nil)))))
+
 (def- xa-air-rt-pal-ffi-raw-unexp ()
   (->> (xa-air-rt-pal-ffi-fd-buffers)
+    (xa-append-fast (xa-air-rt-pal-ffi-atomics))
     (xa-append-fast (xa-air-rt-pal-ffi-slab-routines))
     (xa-append-fast (xa-air-rt-pal-ffi-state))
     (xa-append-fast (xa-air-rt-pal-ffi-dot-and-allocation))

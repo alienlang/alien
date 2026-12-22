@@ -757,6 +757,7 @@
     "ffi-copy-at" "ffi-crc32" "ffi-crc32c" "ffi-crc32c-update" "ffi-ext-bytes-wrap" "ffi-f64-dot-norm-ptr" "ffi-f64-dot-ptr"
     "ffi-find-byte" "ffi-find-json-special" "ffi-free-buf"
     "ffi-handle-free" "ffi-handle-get" "ffi-handle-new" "ffi-handle-poison" "ffi-handle-put" "ffi-handle-set"
+    "ffi-atomic-cas-i64!" "ffi-atomic-cas-u32!" "ffi-atomic-fence!" "ffi-atomic-load-acq-i64" "ffi-atomic-load-acq-u32" "ffi-atomic-store-rel-i64!" "ffi-atomic-store-rel-u32!" "ffi-atomic-xadd-i64!" "ffi-atomic-xadd-u32!"
     "ffi-handle-take" "ffi-handle-valid-p"
     "ffi-hkdf-sha256-expand" "ffi-hkdf-sha256-expand-label" "ffi-hkdf-sha256-extract"
     "ffi-hmac-sha256" "ffi-hmac-sha256-trunc" "ffi-sha256"
