@@ -5,6 +5,8 @@
  *      -o "$TMPDIR/bh6" -ldl -lm -pthread
  *   "$TMPDIR/bh6" "$TMPDIR/libcuda-bh6.so"
  *   "$TMPDIR/bh6" --gpu  # run numerical witnesses on an SM80+ device
+ * The generated-PTX text oracles (flash/xform/pretrain/det overlays) and their f32 witnesses run in
+ * tests/ml/m12_bh6_cuda_flash_xform_test.aln, which also builds this fixture against the same overlays.
  */
 #define main bh6_daemon_main
 #include "alien_ml_rt.c"
@@ -169,70 +171,8 @@ static void xform_more_aliases(RtState *st, const uint64_t *h) {
     reject(st, "ERR_INVALID_ARG", cmd);
 }
 
-/* One nonzero product per depth chunk avoids any assumption about the
- * Tensor Core's internal product-reduction order. Chunk 0 is 65536*65536;
- * chunk 1 uses Q=4096.25 and K=1023.84375, with exact TF32 splits. */
-static float flash_witness_score(bool qlo_first) {
-    float c = 4294967296.0f;
-    if (qlo_first) {
-        c = fmaf(0.25f, 1024.0f, c);
-        c = fmaf(4096.0f, -0.15625f, c);
-    } else {
-        c = fmaf(4096.0f, -0.15625f, c);
-        c = fmaf(0.25f, 1024.0f, c);
-    }
-    return fmaf(4096.0f, 1024.0f, c);
-}
-
-/* Pull A/B operand tuples from the first score MMA triplet. The last MMA
- * multiplies hi*hi, so its operands identify which term each prior MMA adds. */
-static void flash_tf32_order(const char *name, bool key_owner) {
-    char entry[96];
-    snprintf(entry, sizeof(entry), ".entry %s(", name);
-    const char *p = strstr(RT_CUDA_FLASH_PTX, entry);
-    const char *next = p ? strstr(p + strlen(entry), ".entry ") : NULL;
-    const char *ops[3][2], *ends[3][2];
-    for (int i = 0; i < 3; ++i) {
-        p = p ? strstr(p, "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32") : NULL;
-        if (!p || (next && p >= next)) { CHECK(false); return; }
-        p = strchr(p, '}'); /* skip the destination tuple */
-        for (int j = 0; j < 2; ++j) {
-            p = p ? strchr(p + 1, '{') : NULL;
-            if (!p || !(ends[i][j] = strchr(p + 1, '}'))) { CHECK(false); return; }
-            ops[i][j] = p;
-            p = ends[i][j];
-        }
-    }
-    bool first_a_hi = false;
-    for (int term = 0; term < 2; ++term) {
-        for (int operand = 0; operand < 2; ++operand) {
-            size_t n = (size_t)(ends[term][operand] - ops[term][operand]);
-            bool hi = n == (size_t)(ends[2][operand] - ops[2][operand]) &&
-                      memcmp(ops[term][operand], ops[2][operand], n) == 0;
-            if (term == 0 && operand == 0) first_a_hi = hi;
-            if (hi != ((term != operand) != key_owner)) {
-                fprintf(stderr, "TF32 score term order mismatch: %s\n", name);
-                ++failures;
-            }
-        }
-    }
-    /* For a single key, P and dV must be 1. The old dKV order adds
-     * 512 to the logit difference and overflows the exponential instead. */
-    CHECK(flash_witness_score(false) - flash_witness_score(true) == 512.0f);
-    CHECK(expf(flash_witness_score(first_a_hi == key_owner) - flash_witness_score(true)) == 1.0f);
-}
-
+/* The TF32 hi/lo score-order PTX oracles and their f32 witnesses run in m12_bh6_cuda_flash_xform_test.aln. */
 static void flash_cases(RtState *st) {
-    const unsigned dims[] = {32, 64, 128};
-    char entry[64];
-    for (unsigned i = 0; i < sizeof(dims) / sizeof(dims[0]); ++i) {
-        snprintf(entry, sizeof(entry), "flash_fwd_f32_d%u", dims[i]);
-        flash_tf32_order(entry, false);
-        snprintf(entry, sizeof(entry), "s3_flash_dq_f32_%u", dims[i]);
-        flash_tf32_order(entry, false);
-        snprintf(entry, sizeof(entry), "s3_flash_dkv_f32_%u", dims[i]);
-        flash_tf32_order(entry, true);
-    }
     uint64_t h[] = {allocate(st, DT_F32, 32), allocate(st, DT_F32, 32),
                     allocate(st, DT_F32, 1)};
     char cmd[256];
@@ -403,74 +343,6 @@ static void gemm_restore_case(RtState *st, const uint64_t *h) {
     st->cublas = saved;
 }
 
-/* Model two lanes of the online-softmax reduction with the actual PTX max
- * opcode. A NaN with no finite score in its lane used to look like an empty
- * lane, discarding even the NaN denominator in the empty-state merge. */
-static bool entry_has(const char *ptx, const char *name, const char *op, const char *operand) {
-    char signature[112];
-    int n = snprintf(signature, sizeof(signature), ".entry %s(", name);
-    if (n < 0 || (size_t)n >= sizeof(signature)) return false;
-    const char *begin = strstr(ptx, signature);
-    if (!begin) return false;
-    const char *end = strstr(begin + strlen(signature), ".entry ");
-    size_t n_op = strlen(op);
-    for (const char *hit = strstr(begin, op); hit && (!end || hit < end);
-         hit = strstr(hit + n_op, op)) {
-        if (!operand) return true;
-        const char *arg = strstr(hit + n_op, operand);
-        const char *line_end = strchr(hit, '\n');
-        if (arg && (!line_end || arg < line_end)) return true;
-    }
-    return false;
-}
-
-static void ptx_oracles(void) {
-    const char *xf[] = {"alien_xf_softmax_fwd", "alien_xf_xent_fwd_bwd"};
-    for (size_t i = 0; i < sizeof(xf) / sizeof(xf[0]); ++i) {
-        bool propagates = entry_has(RT_CUDA_XFORM_PTX, xf[i], "max.NaN.f32", NULL);
-        /* For logits [NaN, 1] and target 1, NaN must reach both merged statistics. */
-        float m0 = propagates ? NAN : -INFINITY;
-        float m1 = 1.0f;
-        float m = propagates ? NAN : fmaxf(m0, m1);
-        float s = (m0 == -INFINITY ? 0.0f : NAN * expf(m0 - m)) + expf(m1 - m);
-        CHECK(isnan(m + logf(s) - 1.0f));
-        CHECK(isnan(expf(1.0f - m) / s));
-    }
-    /* Weight zero has two meanings. The exceptional contraction skips a
-     * structural -0, but must not confuse it with a valid exp underflow. */
-    const char *kinds[] = {"fwd", "decode"};
-    const char *types[] = {"f32", "bf16"};
-    const int dims[] = {32, 64, 128};
-    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k) {
-        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
-            for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); ++d) {
-                char name[96];
-                snprintf(name, sizeof(name), "flash_%s_%s_d%d", kinds[k], types[t], dims[d]);
-                float p = entry_has(RT_CUDA_FLASH_PTX, name, "0f80000000", NULL) ? -0.0f : 0.0f;
-                CHECK(entry_has(RT_CUDA_FLASH_PTX, name, "max.NaN.f32", NULL));
-                CHECK((signbit(p) ? 2.0f : fmaf(p, NAN, 2.0f)) == 2.0f);
-                CHECK((signbit(p) ? 3.0f : fmaf(p, INFINITY, 3.0f)) == 3.0f);
-            }
-        }
-    }
-    const char *grad[] = {"dq", "dkv"};
-    for (size_t g = 0; g < sizeof(grad) / sizeof(grad[0]); ++g) {
-        for (size_t t = 0; t < sizeof(types) / sizeof(types[0]); ++t) {
-            for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); ++d) {
-                char name[96];
-                snprintf(name, sizeof(name), "s3_flash_%s_%s_%d", grad[g], types[t], dims[d]);
-                CHECK(entry_has(RT_CUDA_FLASH_PTX, name, "0f80000000", NULL));
-                CHECK(entry_has(RT_CUDA_FLASH_PTX, name, "add.rn.f32", NULL));
-                CHECK(!entry_has(RT_CUDA_FLASH_PTX, name, "fma.rn.f32", ", 0f00000000;"));
-            }
-        }
-    }
-    CHECK(isnan(fmaf(0.0f, NAN, 0.0f)));
-    /* Fusing the two operations would round a negative underflow to the
-     * excluded -0 sentinel. An independently rounded add must yield +0. */
-    volatile float rounded = -0x1p-149f * 0.125f;
-    CHECK(signbit(rounded) && !signbit(rounded + 0.0f));
-}
 
 /* BF16 witnesses use values whose high half is exactly representable. */
 static void put_floats(RtState *st, uint64_t h, const float *x, size_t n) {
@@ -2156,36 +2028,12 @@ static bool pt_opt_acc(RtState *st, const char *cmd, unsigned expect_nl) {
 static void pretrain_optim_safetensors_cases(RtState *st) {
     char cmd[640], pay[128];
 
-    /* 1. PTX whitelist oracles: alien_pt_xent_smem overflow-free (v - M) * l2e & min.NaN.f32 clip */
+    /* 1. Checked-in optimizer PTX oracles: NaN-propagating min clips. The generated-overlay oracles
+     * (alien_pt_xent_smem (v - M) * l2e, alien_pt_emb_lazy_step, RT_CUDA_XFORM_PTX min.NaN.f32) run in
+     * m12_bh6_cuda_flash_xform_test.aln over the same overlay headers this file compiles. */
     {
-        CHECK(!entry_has(RT_CUDA_PRETRAIN_PTX, "alien_pt_xent_smem", "fma.rn.f32", "0f3FB8AA3B"));
-        const char *xs = strstr(RT_CUDA_PRETRAIN_PTX, ".visible .entry alien_pt_xent_smem(");
-        const char *xe = xs ? strstr(xs + 1, ".visible .entry ") : NULL;
-        unsigned sub_mul = 0, total_l2e = 0;
-        for (const char *p = xs; p && xe && (p = strstr(p, "mul.rn.f32 ")) && p < xe; p += 11) {
-            const char *nl = strchr(p, '\n'), *l2e = strstr(p, "0f3FB8AA3B;");
-            if (!nl || !l2e || l2e > nl) continue;
-            total_l2e++;
-            const char *c1 = strchr(p, ','), *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
-            if (!c1 || !c2 || c2 > l2e) continue;
-            const char *src = c1 + 1;
-            while (src < c2 && *src == ' ') src++;
-            size_t slen = (size_t)(c2 - src);
-            const char *prev = p;
-            while (prev > xs && prev[-1] != '\n') prev--;
-            if (prev > xs) {
-                const char *pe = --prev;
-                while (prev > xs && prev[-1] != '\n') prev--;
-                const char *sb = strstr(prev, "sub.rn.f32 ");
-                if (sb && sb < pe && strncmp(sb + 11, src, slen) == 0 && sb[11 + slen] == ',') sub_mul++;
-            }
-        }
-        CHECK(total_l2e >= 2u && sub_mul == total_l2e);
-        CHECK(entry_has(RT_CUDA_PRETRAIN_PTX, "alien_pt_emb_lazy_step", "min.NaN.f32", NULL));
-        CHECK(!entry_has(RT_CUDA_PRETRAIN_PTX, "alien_pt_emb_lazy_step", "min.f32 ", NULL));
         CHECK(strstr(RT_TRAIN_OPT_MODULE, "min.NaN.f32  %f132, %f47, 0f3F800000;") != NULL);
         CHECK(strstr(RT_TRAIN_OPT_MODULE, "min.f32  %f132, %f47, 0f3F800000;") == NULL);
-        CHECK(strstr(RT_CUDA_XFORM_PTX, "min.NaN.f32 ") != NULL && strstr(RT_CUDA_XFORM_PTX, "min.f32 ") == NULL);
         /* Two-stage multi-tensor grad-norm (f32 + bf16) must also propagate NaN in clip_coef. */
         {
             const char *gn_names[2] = {
@@ -2432,9 +2280,7 @@ static void pretrain_optim_safetensors_cases(RtState *st) {
  * 2. Unwarmed deterministic XFORM_EMBED_BWD (or unwarmed xform_mod) inside CGRAPH_BEGIN marks capture failed.
  * 3. Initial launch failure in rt_cuda_flash_train_bwd_det leaves eager state unpoisoned; partial failure poisons. */
 static void det_bwd_guard_cases(RtState *st) {
-    /* PTX oracle: confirm flash_det_dq_f32_d64 performs 16-byte vector stores on dQ. */
-    CHECK(entry_has(RT_CUDA_FLASH_DET_PTX, "flash_det_dq_f32_d64", "st.global.v4.f32", NULL));
-
+    /* The flash_det_dq_f32_d64 st.global.v4.f32 PTX oracle runs in m12_bh6_cuda_flash_xform_test.aln. */
     bool saved_det = st->deterministic;
     uint64_t q = allocate(st, DT_F32, 64), k = allocate(st, DT_F32, 64), v = allocate(st, DT_F32, 64);
     uint64_t o = allocate(st, DT_F32, 64), dout = allocate(st, DT_F32, 64);
@@ -2842,7 +2688,6 @@ static void r709_c11_safety_cases(RtState *st) {
 }
 
 static void mock_cases(RtState *st) {
-    ptx_oracles();
     launch_saved = st->cu.cuLaunchKernel;
     st->cu.cuLaunchKernel = launch_probe;
     uint64_t h[] = {allocate(st, DT_F32, 16), allocate(st, DT_F32, 16), allocate(st, DT_F32, 16),
@@ -2896,6 +2741,6 @@ int main(int argc, char **argv) {
     CHECK(st->active_handles == 0 && st->active_bytes == 0);
     rt_cuda_shutdown(st);
     free(st);
-    if (!failures) printf("PASS: FlashAttention/XForm %s; active_handles=0\n", live ? "live numerics" : "mock and PTX oracles");
+    if (!failures) printf("PASS: FlashAttention/XForm %s; active_handles=0\n", live ? "live numerics" : "mock and optim PTX oracles");
     return failures != 0;
 }
