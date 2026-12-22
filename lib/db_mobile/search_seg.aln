@@ -143,16 +143,6 @@
   ;; True iff exact-int n lies in canonical signed 61-bit range [-2^60, 2^60 - 1].
   (def- i61-ok-p ((n int)) -> bool (su/int-in-range-p n (dbt/DB-I61-MIN) (dbt/DB-I61-MAX)))
 
-  ;; Push unsigned LEB128 varint (v >= 0, u60) into sb (100% tail-recursive).
-  (def- push-uvarint! ((sb !strbuf) (v i64)) -> !strbuf
-    (if (fx< v 128)
-      (strbuf-push-byte! sb v)
-      (push-uvarint! (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
-
-  ;; Push n zero bytes into sb (100% tail-recursive).
-  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
-
   ;; Sum decoded norm lengths across norm-bytes[i..nf) (100% tail-recursive).
   (def- sum-decoded-norms ((norms (vec i64)) (i i64) (nf i64) (acc i64)) -> i64
     (if (fx>= i nf)
@@ -203,10 +193,10 @@
       (let* ((de (vec-ref dvec ord))
              (hr (srch/docentry-has-rank de))
              ((sb1 !strbuf) (cd/push-i61! sb (srch/docentry-pk de)))
-             ((sb2 !strbuf) (push-zeros! (strbuf-push-byte! sb1 (if hr 1 0)) 3))
+             ((sb2 !strbuf) (su/push-zeros! (strbuf-push-byte! sb1 (if hr 1 0)) 3))
              ((sb3 !strbuf) (strbuf-push-u32! sb2 (srch/docentry-decoded-sum de)))
              ((sb4 !strbuf) (cd/push-i61! sb3 (if hr (srch/docentry-rank-val de) 0)))
-             ((sb5 !strbuf) (push-zeros! (push-norms! (srch/docentry-norm-bytes de) 0 nf sb4) pad-n)))
+             ((sb5 !strbuf) (su/push-zeros! (push-norms! (srch/docentry-norm-bytes de) 0 nf sb4) pad-n)))
         (encode-doc-table! dvec (fx+ ord 1) nd nf pad-n sb5))))
 
   ;; Preflight-validate per-set-field TFs matching fmask with exact-int guards (100% tail-recursive).
@@ -261,7 +251,7 @@
       ((fx= (fxand fmask (fxshl 1 f)) 0)
        (encode-posting-tfs! tfs fmask (fx+ f 1) nf sb))
       (t
-       (encode-posting-tfs! tfs fmask (fx+ f 1) nf (push-uvarint! sb (fx- (vec-ref tfs f) 1))))))
+       (encode-posting-tfs! tfs fmask (fx+ f 1) nf (su/push-uvarint! sb (fx- (vec-ref tfs f) 1))))))
 
   ;; Encode one validated term's `(vec Posting)` as delta-varints into sb (100% tail-recursive).
   (def- encode-term-postings! ((pv (vec srch/Posting)) (i i64) (df i64) (nf i64)
@@ -272,7 +262,7 @@
              (ord (srch/posting-ord p))
              (fm (srch/posting-fmask p))
              (delta (if has-prev (fx- (fx- ord prev-ord) 1) ord))
-             ((sb1 !strbuf) (push-uvarint! (push-uvarint! sb delta) fm))
+             ((sb1 !strbuf) (su/push-uvarint! (su/push-uvarint! sb delta) fm))
              ((sb2 !strbuf) (encode-posting-tfs! (srch/posting-tfs p) fm 0 nf sb1)))
         (encode-term-postings! pv (fx+ i 1) df nf t ord sb2))))
 
@@ -295,19 +285,19 @@
                  (rem (fx- nt ti))
                  (ecnt (if (fx< rem (ADMF-BLOCK-SIZE)) rem (ADMF-BLOCK-SIZE)))
                  (hdr-d (sa/uvarint-hdr-len tlen))
-                 ((bi1 !strbuf) (push-zeros!
+                 ((bi1 !strbuf) (su/push-zeros!
                                   (strbuf-push-byte!
                                     (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32! bi-sb blk-off) tlen) hdr-d)
                                     ecnt)
                                   2))
-                 ((tb1 !strbuf) (strbuf-push-str! (push-uvarint! tb-sb tlen) tm))
-                 ((tb2 !strbuf) (push-uvarint! (push-uvarint! (push-uvarint! tb1 df) post-off) post-len)))
+                 ((tb1 !strbuf) (strbuf-push-str! (su/push-uvarint! tb-sb tlen) tm))
+                 ((tb2 !strbuf) (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb1 df) post-off) post-len)))
             (encode-terms-and-postings! tvec pvec (fx+ ti 1) nt nf tm tb2 bi1 po-sb1))
           (let* ((lim (if (fx< (len prev-tm) tlen) (len prev-tm) tlen))
                  (sh (sa/common-prefix-len prev-tm tm 0 lim))
                  (slen (fx- tlen sh))
-                 ((tb1 !strbuf) (strbuf-push-str! (push-uvarint! (push-uvarint! tb-sb sh) slen) (sub tm sh tlen)))
-                 ((tb2 !strbuf) (push-uvarint! (push-uvarint! (push-uvarint! tb1 df) post-off) post-len)))
+                 ((tb1 !strbuf) (strbuf-push-str! (su/push-uvarint! (su/push-uvarint! tb-sb sh) slen) (sub tm sh tlen)))
+                 ((tb2 !strbuf) (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb1 df) post-off) post-len)))
             (encode-terms-and-postings! tvec pvec (fx+ ti 1) nt nf tm tb2 bi-sb po-sb1))))))
 
   ;; Push validated strictly ascending ordinals as delta-varints into sb (100% tail-recursive).
@@ -316,11 +306,11 @@
       sb
       (let* ((o (car ords))
              (delta (if has-prev (fx- (fx- o prev) 1) o)))
-        (push-delta-ords! (cdr ords) t o (push-uvarint! sb delta)))))
+        (push-delta-ords! (cdr ords) t o (su/push-uvarint! sb delta)))))
 
   ;; Push validated raw varint ordinals into sb (100% tail-recursive).
   (def- push-raw-ords! ((ords (list i64)) (sb !strbuf)) -> !strbuf
-    (if (null ords) sb (push-raw-ords! (cdr ords) (push-uvarint! sb (car ords)))))
+    (if (null ords) sb (push-raw-ords! (cdr ords) (su/push-uvarint! sb (car ords)))))
 
   ;; Encode validated sorted 1- and 2-cp prefix index (`s-pi`) and data (`s-pd`) (100% tail-recursive).
   (def- encode-pref12! ((ks (list str)) (pm (map str (list i64))) (tm (map str (list i64)))
@@ -337,8 +327,8 @@
              ((pd1 !strbuf) (push-delta-ords! pords nil 0 pd-sb))
              (toff (strbuf-len pd1))
              ((pd2 !strbuf) (push-raw-ords! tords pd1))
-             ((pi1 !strbuf) (push-zeros! (strbuf-push-byte! pi-sb plen) 3))
-             ((pi2 !strbuf) (push-zeros! (strbuf-push-str! pi1 pref) (fx- 8 plen)))
+             ((pi1 !strbuf) (su/push-zeros! (strbuf-push-byte! pi-sb plen) 3))
+             ((pi2 !strbuf) (su/push-zeros! (strbuf-push-str! pi1 pref) (fx- 8 plen)))
              ((pi3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! pi2 poff) pcnt))
              ((pi4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! pi3 toff) tcnt)))
         (encode-pref12! (cdr ks) pm tm pi4 pd2))))
@@ -346,7 +336,7 @@
   ;; Zero-pad byte string `s` to a 4-byte boundary (returns `s` unchanged if already aligned).
   (def- pad4-str ((s str)) -> str
     (let ((p (sa/pad4-len (len s))))
-      (if (fx= p 0) s (strbuf-to-str (push-zeros! (strbuf-push-str! (strbuf-new (fx+ (len s) p)) s) p)))))
+      (if (fx= p 0) s (strbuf-to-str (su/push-zeros! (strbuf-push-str! (strbuf-new (fx+ (len s) p)) s) p)))))
 
   ;; Assemble `ADMF` v1 88-byte header, incremental Castagnoli CRC32C, and final flat byte buffer.
   (def- finish-admf-bytes ((tid i64) (dver i64) (sid i64) (nf i64) (flags i64) (nd i64) (nt i64) (nb i64)
@@ -614,7 +604,7 @@
     (if (null ks)
       sb
       (let* ((tm (car ks))
-             ((sb1 !strbuf) (push-uvarint! (strbuf-push-str! (push-uvarint! sb (len tm)) tm)
+             ((sb1 !strbuf) (su/push-uvarint! (strbuf-push-str! (su/push-uvarint! sb (len tm)) tm)
                                            (fx+ (get adj-m tm) 0))))
         (encode-del-adjs! (cdr ks) adj-m sb1))))
 
