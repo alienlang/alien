@@ -4,8 +4,10 @@
 
 (module ptx_emit_cabi_sm100
   (import ml.ptx_emit_sm80 :as sm80)
-  (export sm90-target-p sm100-target-p legacy-target-p vec-mem-ok-p check-tcgen05-group-lines
-          tcgen05-ncols-ok-p cvt-round-legal-p
+  (export sm89-target-p sm90-target-p sm100-target-p legacy-target-p vec-mem-ok-p check-tcgen05-group-lines
+          tcgen05-ncols-ok-p cvt-round-legal-p fp8-ptx-ver-ok-p param-ptx-ty-checked raw-param-name-ok-p
+          ld-space-str st-space-str atom-space-str
+          fmt-pack-fp8x2-lines fmt-fp8x2-to-f16x2-lines
           fmt-mma-sp-line fmt-cp-async-l2-line fmt-cvt-round-line fmt-red-v4-line
           fmt-red-scoped-line fmt-membar-line fmt-fence-line
           fmt-mbar-init-line fmt-mbar-arrive-line fmt-mbar-arrive-tx-line
@@ -41,9 +43,161 @@
                   (f32 . "f32") (f64 . "f64") (f16 . "f16") (bf16 . "bf16")
                   (s8 . "s8") (u8 . "u8") (s16 . "s16") (u16 . "u16")) ""))
 
+  ;; Returns t iff target is Ada Lovelace sm_89+ (supporting native FP8 cvt.{e4m3x2,e5m2x2}).
+  (def sm89-target-p ((target sym)) -> bool
+    (or (eq target 'sm_89) (sm90-target-p target)))
+
   ;; Returns t iff target is Hopper sm_90+ (supporting elect.sync, mbarrier.expect_tx/try_wait, TMA, and red.v4).
   (def sm90-target-p ((target sym)) -> bool
     (mem-sym-p target '(sm_90 sm_90a sm_100 sm_100a sm_100f sm_103 sm_103a sm_120)))
+
+  ;; True iff every byte in s[i..end) is an ASCII decimal digit '0'..'9' (no int64 overflow).
+  (def- all-digits-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((c (byte s i)))
+        (and (fx>= c 48) (fx<= c 57) (all-digits-p s (fx+ i 1) end)))))
+
+  ;; Parses a non-empty bounded ASCII unsigned integer in s[i..end), returning -1 on invalid input or > 9 digits.
+  (def- parse-uint-strict ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (or (fx>= i end) (fx> (fx- end i) 9) (not (all-digits-p s i end)))
+      -1
+      (parse-uint-loop s i end acc)))
+
+  ;; Accumulates already-validated <= 9 ASCII decimal digits in s[i..end).
+  (def- parse-uint-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (parse-uint-loop s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Returns t iff strict "M.m" PTX version string ver >= (min-maj, min-min).
+  (def- ptx-ver-ge-p ((ver str) (min-maj i64) (min-min i64)) -> bool
+    (let* ((n (len ver)) (dot (string-find ver "." 0)))
+      (if (or (fx<= dot 0) (fx>= (fx+ dot 1) n))
+        nil
+        (let ((maj (parse-uint-strict ver 0 dot 0))
+              (mn (parse-uint-strict ver (fx+ dot 1) n 0)))
+          (and (fx>= maj 0) (fx>= mn 0)
+               (or (fx> maj min-maj) (and (fx= maj min-maj) (fx>= mn min-min))))))))
+
+  ;; Returns t iff (target, ver) legally supports FP8 e4m3x2/e5m2x2 cvt (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+).
+  (def fp8-ptx-ver-ok-p ((target sym) (ver str)) -> bool
+    (cond
+      ((eq target 'sm_89) (ptx-ver-ge-p ver 8 1))
+      ((sm89-target-p target) (ptx-ver-ge-p ver 7 8))
+      (t nil)))
+
+  ;; Validates scalar GIR parameter type strictly against legal PTX .param types (no silent .u32 fallback).
+  (def param-ptx-ty-checked ((ty sym)) -> (pair sym any)
+    (cond
+      ((mem-sym-p ty '(i32 s32)) (ok "s32"))
+      ((mem-sym-p ty '(u32 bool b32)) (ok "u32"))
+      ((mem-sym-p ty '(i64 s64)) (ok "s64"))
+      ((mem-sym-p ty '(u64 b64)) (ok "u64"))
+      ((eq ty 'f32) (ok "f32"))
+      ((eq ty 'f64) (ok "f64"))
+      ((eq ty 's16) (ok "s16"))
+      ((mem-sym-p ty '(u16 b16 bf16 f16)) (ok "u16"))
+      (t (err (cat "illegal scalar parameter type: " (str ty))))))
+
+  ;; True iff id matches compiler-generated PTX label names L_<digits> (arbitrary digit length, no int64 overflow).
+  (def- gen-label-name-p ((id str)) -> bool
+    (let ((n (len id)))
+      (and (fx>= n 3) (fx= (byte id 0) 76) (fx= (byte id 1) 95)
+           (all-digits-p id 2 n))))
+
+  ;; True iff raw parameter identifier id is a legal non-reserved PTX symbol (matching name verbatim).
+  (def raw-param-name-ok-p ((name str) (id str)) -> bool
+    (and (fx> (len id) 0) (equal name id)
+         (let ((c0 (byte id 0))) (not (and (fx>= c0 48) (fx<= c0 57))))
+         (not (gen-label-name-p id))
+         (not (tbl-get id
+                       '(("_" . t) ("WARP_SZ" . t)
+                         ("add" . t) ("sub" . t) ("mul" . t) ("div" . t) ("rem" . t)
+                         ("mov" . t) ("ret" . t) ("bra" . t) ("brx" . t) ("call" . t)
+                         ("exit" . t) ("trap" . t) ("ld" . t) ("st" . t) ("cvt" . t) ("cvta" . t)
+                         ("setp" . t) ("selp" . t) ("set" . t) ("slct" . t)
+                         ("and" . t) ("or" . t) ("xor" . t) ("not" . t) ("shl" . t) ("shr" . t) ("shf" . t)
+                         ("abs" . t) ("neg" . t) ("min" . t) ("max" . t) ("fma" . t) ("mad" . t)
+                         ("rcp" . t) ("sqrt" . t) ("rsqrt" . t) ("sin" . t) ("cos" . t)
+                         ("ex2" . t) ("lg2" . t) ("tanh" . t) ("copysign" . t)
+                         ("clz" . t) ("popc" . t) ("brev" . t) ("bfind" . t) ("prmt" . t)
+                         ("dp4a" . t) ("dp2a" . t) ("bfe" . t) ("bfi" . t) ("bmsk" . t)
+                         ("szext" . t) ("fns" . t) ("lop3" . t) ("sad" . t)
+                         ("bar" . t) ("barrier" . t) ("shfl" . t) ("vote" . t) ("redux" . t)
+                         ("activemask" . t) ("match" . t) ("atom" . t) ("red" . t) ("multimem" . t)
+                         ("fence" . t) ("membar" . t) ("testp" . t) ("isspacep" . t) ("istypep" . t)
+                         ("cp" . t) ("mma" . t) ("wgmma" . t) ("tcgen05" . t)
+                         ("ldmatrix" . t) ("stmatrix" . t) ("mbarrier" . t) ("elect" . t)
+                         ("setmaxnreg" . t) ("getctarank" . t) ("mapa" . t) ("tensormap" . t)
+                         ("griddepcontrol" . t) ("clusterlaunchcontrol" . t)
+                         ("alloca" . t) ("stacksave" . t) ("stackrestore" . t)
+                         ("prefetch" . t) ("prefetchu" . t) ("applypriority" . t) ("discard" . t)
+                         ("createpolicy" . t) ("nanosleep" . t) ("pmevent" . t)
+                         ("tex" . t) ("tld4" . t) ("txq" . t) ("suld" . t) ("sust" . t) ("sured" . t) ("suq" . t)
+                         ("vadd" . t) ("vadd2" . t) ("vadd4" . t) ("vsub" . t) ("vsub2" . t) ("vsub4" . t)
+                         ("vavrg2" . t) ("vavrg4" . t) ("vmad" . t) ("vmin" . t) ("vmin2" . t) ("vmin4" . t)
+                         ("vmax" . t) ("vmax2" . t) ("vmax4" . t)
+                         ("vabsdiff" . t) ("vabsdiff2" . t) ("vabsdiff4" . t)
+                         ("vset" . t) ("vset2" . t) ("vset4" . t) ("vshl" . t) ("vshr" . t)
+                         ("tid" . t) ("ntid" . t) ("ctaid" . t) ("nctaid" . t) ("laneid" . t)
+                         ("warpid" . t) ("nwarpid" . t) ("smid" . t) ("nsmid" . t) ("gridid" . t)
+                         ("lanemask_eq" . t) ("lanemask_le" . t) ("lanemask_lt" . t)
+                         ("lanemask_ge" . t) ("lanemask_gt" . t)
+                         ("clock" . t) ("clock64" . t) ("globaltimer" . t)
+                         ("pm0" . t) ("pm1" . t) ("pm2" . t) ("pm3" . t)
+                         ("pm4" . t) ("pm5" . t) ("pm6" . t) ("pm7" . t)
+                         ("clusterid" . t) ("nclusterid" . t) ("cluster_ctaid" . t) ("cluster_nctaid" . t)
+                         ("cluster_ctarank" . t) ("cluster_nctarank" . t) ("is_explicit_cluster" . t)
+                         ("current_graph_exec" . t) ("total_smem_size" . t) ("dynamic_smem_size" . t)
+                         ("aggr_smem_size" . t)
+                         ("reserved_smem_offset_begin" . t) ("reserved_smem_offset_end" . t)
+                         ("reserved_smem_offset_cap" . t) ("reserved_smem_offset_0" . t)
+                         ("reserved_smem_offset_1" . t))
+                       nil))))
+
+  ;; Returns the PTX load space modifier string for space symbol.
+  (def ld-space-str ((space sym)) -> str
+    (tbl-get space
+             '((global . "global") (global-nc . "global.nc") (global-cs . "global.cs")
+               (global-cg . "global.cg") (global-volatile . "volatile.global")
+               (global-acquire . "acquire.gpu") (global-acquire-sys . "acquire.sys.global")
+               (global-relaxed-gpu . "relaxed.gpu.global") (global-relaxed-sys . "relaxed.sys.global")
+               (shared . "shared") (param . "param")) ""))
+
+  ;; Returns the PTX store space modifier string for space symbol.
+  (def st-space-str ((space sym)) -> str
+    (tbl-get space
+             '((global . "global") (global-cs . "global.cs")
+               (global-relaxed . "relaxed.gpu") (global-relaxed-gpu . "relaxed.gpu.global")
+               (global-relaxed-sys . "relaxed.sys.global")
+               (global-release-gpu . "release.gpu.global") (global-release-sys . "release.sys.global")
+               (shared . "shared")) ""))
+
+  ;; Returns the PTX atomic space/scope modifier string for space symbol.
+  (def atom-space-str ((space sym)) -> str
+    (tbl-get space
+             '((global . "global") (shared . "shared") (acq-rel-gpu . "acq_rel.gpu")
+               (acq-rel-gpu-global . "acq_rel.gpu.global")
+               (relaxed-gpu-global . "relaxed.gpu.global")
+               (relaxed-sys-global . "relaxed.sys.global")) ""))
+
+  ;; Formats validated sm_89+ cvt.rn.satfinite.{e4m3x2,e5m2x2}.f32 lines (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+).
+  (def fmt-pack-fp8x2-lines ((is-e5 bool) (db str) (d str) (rlo str) (rhi str) (target sym) (ver str)) -> (pair sym any)
+    (let ((fmt (if is-e5 "e5m2x2" "e4m3x2")))
+      (if (not (fp8-ptx-ver-ok-p target ver))
+        (err (cat "cvt.rn.satfinite." fmt ".f32 requires sm_89+ (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+)"))
+        (ok (list (cat "cvt.rn.satfinite." fmt ".f32 " db ", " rhi ", " rlo ";")
+                  (cat "mov.b16 " d ", " db ";"))))))
+
+  ;; Formats validated sm_89+ cvt.rn.f16x2.{e4m3x2,e5m2x2} lines (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+).
+  (def fmt-fp8x2-to-f16x2-lines ((is-e5 bool) (hb str) (db str) (d str) (rh str) (target sym) (ver str)) -> (pair sym any)
+    (let ((fmt (if is-e5 "e5m2x2" "e4m3x2")))
+      (if (not (fp8-ptx-ver-ok-p target ver))
+        (err (cat "cvt.rn.f16x2." fmt " requires sm_89+ (PTX >= 8.1 on sm_89, >= 7.8 on sm_90+)"))
+        (ok (list (cat "mov.b16 " hb ", " rh ";")
+                  (cat "cvt.rn.f16x2." fmt " " db ", " hb ";")
+                  (cat "mov.b32 " d ", " db ";"))))))
 
   ;; Returns t iff target is an arch-/family-specific Blackwell datacenter target supporting tcgen05/TMEM.
   (def sm100-target-p ((target sym)) -> bool

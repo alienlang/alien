@@ -1,447 +1,539 @@
-;;; ext/ml/kernels/emit_lora_sgmv.aln -- Pure-Alien PTX emitter submodule for
+;;; ext/ml/kernels/emit_lora_sgmv.aln -- Pure-Alien GIR PTX emitter submodule for
 ;;; multi-adapter LoRA SGMV shrink and SMEM-transposed SGMV expand kernels, plus
-;;; shared line/FMA helpers reused by emit_lora.aln.
+;;; shared packed BF16/F16 FMA GIR helpers reused by emit_lora.aln.
 ;;;
-;;; 100% pure (--caps none --strict-types, zero effects, zero !dyn). Reproduces
-;;; RT_LORA_SGMV_PTX from ext/ml/rt_cuda_lora.h byte-for-byte.
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local, zero bra.uni).
+;;; Emits RT_LORA_SGMV_PTX targeting PTX 7.0 sm_80 through lib/ptx_emit_cabi.aln.
 
 (module emit_lora_sgmv
-  (export push-ln! push-lines! push-bf16-f32-fma2! push-bf16-bf16-fma2! emit-lora-sgmv-ptx)
+  (import ptx_emit_cabi :as cg)
+  (import emit_flash_attn_common :as c)
+  (export bf16-f32-fma2-stmts bf16-bf16-fma2-stmts emit-lora-sgmv-ptx)
 
-  ;; Appends s followed by an LF byte to sb.
-  (def push-ln! ((sb !strbuf) (s str)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-str! sb s) 10))
+  ;; Accumulates packed BF16x2 u32 var pk-v against f32 vars (a0-v, a1-v) into (acc0-v, acc1-v).
+  (def bf16-f32-fma2-stmts ((pk-v str) (a0-v str) (a1-v str) (acc0-v str) (acc1-v str)
+                            (x-first bool)) -> (list any)
+    (let ((lo (cg/c-bf16x2-lo-f32 (c/vu pk-v)))
+          (hi (cg/c-bf16x2-hi-f32 (c/vu pk-v))))
+      (if x-first
+        (list (cg/c-set acc0-v 'f32 (c/f-fma lo (c/vf a0-v) (c/vf acc0-v)))
+              (cg/c-set acc1-v 'f32 (c/f-fma hi (c/vf a1-v) (c/vf acc1-v))))
+        (list (cg/c-set acc0-v 'f32 (c/f-fma (c/vf a0-v) lo (c/vf acc0-v)))
+              (cg/c-set acc1-v 'f32 (c/f-fma (c/vf a1-v) hi (c/vf acc1-v)))))))
 
-  ;; Appends each string in lines followed by LF to sb in O(N).
-  (def push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
-    (if (null lines)
-      sb
-      (push-lines! (push-ln! sb (car lines)) (cdr lines))))
+  ;; Accumulates packed BF16x2 u32 var xp-v against packed BF16x2 u32 var ap-v into (acc0-v, acc1-v).
+  (def bf16-bf16-fma2-stmts ((xp-v str) (ap-v str) (acc0-v str) (acc1-v str)) -> (list any)
+    (list
+      (cg/c-set acc0-v 'f32
+                (c/f-fma (cg/c-bf16x2-lo-f32 (c/vu xp-v)) (cg/c-bf16x2-lo-f32 (c/vu ap-v)) (c/vf acc0-v)))
+      (cg/c-set acc1-v 'f32
+                (c/f-fma (cg/c-bf16x2-hi-f32 (c/vu xp-v)) (cg/c-bf16x2-hi-f32 (c/vu ap-v)) (c/vf acc1-v)))))
 
-  ;; Appends packed-BF16 x F32-pair FMA2 (used in lora_project bf16*f32 and sgmv expand bf16).
-  (def push-bf16-f32-fma2! ((sb !strbuf) (pack str) (a0 str) (a1 str)
-                            (acc0 str) (acc1 str) (tmp-f str) (x-first bool)) -> !strbuf
-    (let ((p0 (if x-first (cat tmp-f ", " a0) (cat a0 ", " tmp-f)))
-          (p1 (if x-first (cat tmp-f ", " a1) (cat a1 ", " tmp-f))))
-      (push-lines! sb
-        (list (cat "  shl.b32 %t0, " pack ", 16; and.b32 %t1, " pack ", 0xffff0000;")
-              (cat "  mov.b32 " tmp-f ", %t0; fma.rn.f32 " acc0 ", " p0 ", " acc0 ";")
-              (cat "  mov.b32 " tmp-f ", %t1; fma.rn.f32 " acc1 ", " p1 ", " acc1 ";")))))
+  ;; Unpacks packed F16x2 u32 var pk-v and accumulates against f32 vars (h0-v, h1-v) into (acc0-v, acc1-v).
+  (def- f16-sh-fma2-stmts ((pk-v str) (h0-v str) (h1-v str) (acc0-v str) (acc1-v str)) -> (list any)
+    (let ((lo (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (c/vu pk-v))))
+          (hi (cg/c-f16-to-f32 (cg/c-cast 'u16 'u32 (c/u-shr (c/vu pk-v) (c/u32 16))))))
+      (list (cg/c-set acc0-v 'f32 (c/f-fma (c/vf h0-v) lo (c/vf acc0-v)))
+            (cg/c-set acc1-v 'f32 (c/f-fma (c/vf h1-v) hi (c/vf acc1-v))))))
 
-  ;; Appends packed-BF16 x packed-BF16 FMA2 (shared by lora_project and sgmv shrink).
-  (def push-bf16-bf16-fma2! ((sb !strbuf) (xp str) (ap str) (acc0 str) (acc1 str)
-                             (xf str) (af str)) -> !strbuf
-    (push-lines! sb
-      (list (cat "  shl.b32 %t0, " xp ", 16; shl.b32 %t1, " ap ", 16;")
-            (cat "  mov.b32 " xf ", %t0; mov.b32 " af ", %t1; fma.rn.f32 " acc0 ", " xf ", " af ", " acc0 ";")
-            (cat "  and.b32 %t0, " xp ", 0xffff0000; and.b32 %t1, " ap ", 0xffff0000;")
-            (cat "  mov.b32 " xf ", %t0; mov.b32 " af ", %t1; fma.rn.f32 " acc1 ", " xf ", " af ", " acc1 ";"))))
-
-  ;; Appends RT_LORA_SGMV_BF16: predicated bf16-to-f32 shift conversion into dst.
-  (def- push-sgmv-bf16! ((sb !strbuf) (dst str) (src str) (bf16 str)) -> !strbuf
-    (push-lines! sb
-      (list (cat "  @" bf16 " cvt.u32.u16 %bf_bits, " src "; @" bf16 " shl.b32 %bf_bits, %bf_bits, 16;")
-            (cat "  @" bf16 " mov.b32 " dst ", %bf_bits;"))))
-
-  ;; Appends RT_LORA_SGMV_LOAD_4: predicated 4-element f32/f16/bf16 global load.
-  (def- push-sgmv-load4! ((sb !strbuf) (addr str) (f32 str) (f16 str) (bf16 str) (pfx str)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (push-lines! sb
-              (list (cat "  @" f32 " ld.global.v4.f32 {" pfx "0, " pfx "1, " pfx "2, " pfx "3}, [" addr "];")
-                    (cat "  @!" f32 " ld.global.v4.b16 {%q0,%q1,%q2,%q3}, [" addr "];")
-                    (cat "  @" f16 " cvt.f32.f16 " pfx "0, %q0; @" f16 " cvt.f32.f16 " pfx "1, %q1;")
-                    (cat "  @" f16 " cvt.f32.f16 " pfx "2, %q2; @" f16 " cvt.f32.f16 " pfx "3, %q3;"))))
-           ((s2 !strbuf) (push-sgmv-bf16! (push-sgmv-bf16! s1 (cat pfx "0") "%q0" bf16) (cat pfx "1") "%q1" bf16)))
-      (push-sgmv-bf16! (push-sgmv-bf16! s2 (cat pfx "2") "%q2" bf16) (cat pfx "3") "%q3" bf16)))
-
-  ;; Appends RT_LORA_SGMV_LOAD_SCALAR: predicated scalar f32/f16/bf16 global load.
-  (def- push-sgmv-load-scalar! ((sb !strbuf) (addr str) (f32 str) (f16 str) (bf16 str) (dst str)) -> !strbuf
-    (push-sgmv-bf16!
-      (push-lines! sb
-        (list (cat "  @!" f32 " ld.global.b16 %q0, [" addr "];")
-              (cat "  @" f32 " ld.global.f32 " dst ", [" addr "];")
-              (cat "  @" f16 " cvt.f32.f16 " dst ", %q0;")))
-      dst "%q0" bf16))
-
-  ;; Appends RT_LORA_SGMV_SHUFFLE over deltas (2-line shfl + add sequence per delta).
-  (def- push-sgmv-shfls! ((sb !strbuf) (deltas (list str))) -> !strbuf
-    (if (null deltas)
-      sb
-      (push-sgmv-shfls!
-        (push-lines! sb
-          (list (cat "  shfl.sync.bfly.b32 %other, %sum0, " (car deltas) ", 31, -1;")
-                "  add.f32 %sum0, %sum0, %other;"))
-        (cdr deltas))))
-
-  ;; Appends RT_LORA_SGMV_DOT_4: 4-way independent FMA accumulation.
-  (def- push-sgmv-dot4! ((sb !strbuf)) -> !strbuf
-    (push-lines! sb
-      '("  fma.rn.f32 %sum0, %x0, %a0, %sum0; fma.rn.f32 %sum1, %x1, %a1, %sum1;"
-        "  fma.rn.f32 %sum2, %x2, %a2, %sum2; fma.rn.f32 %sum3, %x3, %a3, %sum3;")))
-
-  ;; Appends RT_LORA_SGMV_REDUCE_4: folds %sum0..%sum3 into %sum0.
-  (def- push-sgmv-reduce4! ((sb !strbuf)) -> !strbuf
-    (push-lines! sb
-      '("  add.f32 %sum0, %sum0, %sum1; add.f32 %sum2, %sum2, %sum3;"
-        "  add.f32 %sum0, %sum0, %sum2;")))
-
-  ;; Appends RT_LORA_SGMV_F16_2_SH_FMA: unpacks 2 f16 from bp and accumulates against h0, h1.
-  (def- push-sgmv-f16-sh-fma! ((sb !strbuf) (bp str) (h0 str) (h1 str) (s0 str) (s1 str)) -> !strbuf
-    (push-lines! sb
-      (list (cat "  mov.b32 {%q0,%q1}, " bp "; cvt.f32.f16 %a0, %q0; cvt.f32.f16 %a1, %q1;")
-            (cat "  fma.rn.f32 " s0 ", " h0 ", %a0, " s0 "; fma.rn.f32 " s1 ", " h1 ", %a1, " s1 ";"))))
-
-  ;; Appends 4 unrolled packed-half x smem-f32 FMA steps (f16 or bf16, 2-way or 4-way accum).
-  (def- push-sgmv-sh-quad! ((sb !strbuf) (is-f16 bool) (four-way bool)) -> !strbuf
-    (let* ((a2 (if four-way "%sum2" "%sum0"))
-           (a3 (if four-way "%sum3" "%sum1"))
-           ((s1 !strbuf)
-            (if is-f16
-              (push-sgmv-f16-sh-fma! (push-sgmv-f16-sh-fma! sb "%p0" "%x0" "%x1" "%sum0" "%sum1") "%p1" "%x2" "%x3" a2 a3)
-              (push-bf16-f32-fma2! (push-bf16-f32-fma2! sb "%p0" "%x0" "%x1" "%sum0" "%sum1" "%a0" nil) "%p1" "%x2" "%x3" a2 a3 "%a0" nil))))
+  ;; Emits 4 unrolled packed-half (f16 or bf16) x smem-f32 FMA steps across p0..p3 and lx0..lx7.
+  (def- sgmv-sh-quad-stmts ((is-f16 bool) (four-way bool)) -> (list any)
+    (let ((a2 (if four-way "sum2" "sum0"))
+          (a3 (if four-way "sum3" "sum1")))
       (if is-f16
-        (push-sgmv-f16-sh-fma! (push-sgmv-f16-sh-fma! s1 "%p2" "%x4" "%x5" "%sum0" "%sum1") "%p3" "%x6" "%x7" a2 a3)
-        (push-bf16-f32-fma2! (push-bf16-f32-fma2! s1 "%p2" "%x4" "%x5" "%sum0" "%sum1" "%a0" nil) "%p3" "%x6" "%x7" a2 a3 "%a0" nil))))
+        (c/flat-concat
+          (list (f16-sh-fma2-stmts "p0" "lx0" "lx1" "sum0" "sum1")
+                (f16-sh-fma2-stmts "p1" "lx2" "lx3" a2 a3)
+                (f16-sh-fma2-stmts "p2" "lx4" "lx5" "sum0" "sum1")
+                (f16-sh-fma2-stmts "p3" "lx6" "lx7" a2 a3)))
+        (c/flat-concat
+          (list (bf16-f32-fma2-stmts "p0" "lx0" "lx1" "sum0" "sum1" nil)
+                (bf16-f32-fma2-stmts "p1" "lx2" "lx3" a2 a3 nil)
+                (bf16-f32-fma2-stmts "p2" "lx4" "lx5" "sum0" "sum1" nil)
+                (bf16-f32-fma2-stmts "p3" "lx6" "lx7" a2 a3 nil))))))
 
-  ;; Appends the prologue and generic vec4 loop of lora_sgmv_shrink.
-  (def- push-sgmv-shrink-head! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (push-lines! sb
-              '(".visible .entry lora_sgmv_shrink("
-                "  .param .u64 x, .param .u64 a, .param .u64 ids, .param .u64 h,"
-                "  .param .u32 batch, .param .u32 adapters, .param .u32 k, .param .u32 rank,"
-                "  .param .u32 xdtype, .param .u32 adtype)"
-                ".reqntid 128, 1, 1"
-                "{"
-                "  .reg .pred %end, %invalid, %leader, %tail, %fast, %xf32, %xf16, %xbf16, %af32, %af16, %abf16;"
-                "  .reg .b16 %q0, %q1, %q2, %q3;"
-                "  .reg .u32 %thread, %lane, %warp, %tile, %row, %col, %id, %adapters, %k, %rank, %batch;"
-                "  .reg .u32 %xdtype, %adtype, %xs, %as, %rem, %j, %bf_bits, %t0, %t1;"
-                "  .reg .u32 %p0, %p1, %p2, %p3, %r0, %r1, %r2, %r3;"
-                "  .reg .u64 %x, %a, %ids, %h, %xrow, %arow, %xp, %ap, %hp, %ip, %offset, %stride;"
-                "  .reg .f32 %sum0, %sum1, %sum2, %sum3, %other, %x0, %x1, %x2, %x3, %a0, %a1, %a2, %a3;"
-                "  ld.param.u32 %batch, [batch]; ld.param.u32 %rank, [rank];"
-                "  mov.u32 %row, %ctaid.y; mov.u32 %tile, %ctaid.x; mov.u32 %thread, %tid.x;"
-                "  and.b32 %lane, %thread, 31; shr.u32 %warp, %thread, 5;"
-                "  mad.lo.u32 %col, %tile, 4, %warp;"
-                "  setp.ge.u32 %end, %row, %batch; setp.ge.or.u32 %end, %col, %rank, %end; @%end ret;"
-                "  ld.param.u64 %ids, [ids]; ld.param.u64 %h, [h];"
-                "  ld.param.u32 %adapters, [adapters];"
-                "  mad.wide.u32 %ip, %row, 4, %ids; ld.global.u32 %id, [%ip];"
-                "  mul.wide.u32 %offset, %row, %rank; shl.b64 %offset, %offset, 2;"
-                "  mad.wide.u32 %hp, %col, 4, %h; add.u64 %hp, %hp, %offset;"
-                "  setp.eq.u32 %leader, %lane, 0; mov.f32 %sum0, 0f00000000;"
-                "  setp.ge.u32 %invalid, %id, %adapters; @%invalid bra.uni shrink_store;"
-                "  ld.param.u32 %k, [k]; ld.param.u32 %xdtype, [xdtype]; ld.param.u32 %adtype, [adtype];"
-                "  ld.param.u64 %x, [x]; ld.param.u64 %a, [a];"
-                "  setp.eq.u32 %xf32, %xdtype, 0; setp.eq.u32 %xf16, %xdtype, 7; setp.eq.u32 %xbf16, %xdtype, 8;"
-                "  setp.eq.u32 %af32, %adtype, 0; setp.eq.u32 %af16, %adtype, 7; setp.eq.u32 %abf16, %adtype, 8;"
-                "  selp.u32 %xs, 2, 1, %xf32; selp.u32 %as, 2, 1, %af32;"
-                "  mul.wide.u32 %offset, %row, %k; shl.b64 %offset, %offset, %xs; add.u64 %xrow, %x, %offset;"
-                "  mul.wide.u32 %stride, %k, %rank; cvt.u64.u32 %offset, %id; mul.lo.u64 %offset, %offset, %stride;"
-                "  mad.wide.u32 %stride, %col, %k, %offset; shl.b64 %stride, %stride, %as; add.u64 %arow, %a, %stride;"
-                "  and.b32 %rem, %k, 7; setp.eq.u32 %fast, %rem, 0; @!%fast bra shrink_vec_check;"
-                "  and.pred %tail, %xbf16, %abf16; @%tail bra shrink_bf16_v8;"
-                "  and.pred %tail, %xf32, %af32; @%tail bra shrink_f32_v4;"
-                "shrink_vec_check:"
-                "  and.b32 %rem, %k, 3; setp.ne.u32 %tail, %rem, 0; @%tail bra.uni shrink_scalar_init;"
-                "  shl.b32 %j, %lane, 2;"
-                "  mov.f32 %sum1, 0f00000000; mov.f32 %sum2, 0f00000000; mov.f32 %sum3, 0f00000000;"
-                "shrink_vec:"
-                "  setp.ge.u32 %end, %j, %k; @%end bra shrink_vec_end;"
-                "  cvt.u64.u32 %xp, %j; shl.b64 %ap, %xp, %as; shl.b64 %xp, %xp, %xs;"
-                "  add.u64 %xp, %xrow, %xp; add.u64 %ap, %arow, %ap;")))
-           ((s2 !strbuf)
-            (push-sgmv-dot4!
-              (push-sgmv-load4!
-                (push-sgmv-load4! s1 "%xp" "%xf32" "%xf16" "%xbf16" "%x")
-                "%ap" "%af32" "%af16" "%abf16" "%a"))))
-      (push-ln! s2 "  add.u32 %j, %j, 128; bra shrink_vec;")))
+  ;; Loads 4 typed elements (f32/f16/bf16 selected by f32-p/f16-p predicates) from addr-e into v0..v3.
+  (def- sgmv-load4-stmts ((addr-e any) (f32-p str) (f16-p str) (vs (list str))) -> (list any)
+    (let ((v0 (nth 0 vs)) (v1 (nth 1 vs)) (v2 (nth 2 vs)) (v3 (nth 3 vs)))
+      (list
+        (cg/c-if (c/vp f32-p)
+          (list (cg/c-ldv 'global 'f32 4 vs addr-e))
+          (list
+            (cg/c-ldv 'global 'u16 4 (list "q0" "q1" "q2" "q3") addr-e)
+            (cg/c-if (c/vp f16-p)
+              (list (cg/c-set v0 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q0")))
+                    (cg/c-set v1 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q1")))
+                    (cg/c-set v2 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q2")))
+                    (cg/c-set v3 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q3"))))
+              (list (cg/c-set v0 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q0")))
+                    (cg/c-set v1 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q1")))
+                    (cg/c-set v2 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q2")))
+                    (cg/c-set v3 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q3"))))))))))
 
-  ;; Appends the bf16/f32 fast paths, scalar tail, and warp reduction of lora_sgmv_shrink.
-  (def- push-sgmv-shrink! ((sb !strbuf)) -> !strbuf
-    (let* (((s0 !strbuf) (push-sgmv-shrink-head! sb))
-           ((s1 !strbuf)
-            (push-lines! s0
-              '("shrink_bf16_v8:"
-                "  shl.b32 %j, %lane, 3; mad.wide.u32 %xp, %j, 2, %xrow; mad.wide.u32 %ap, %j, 2, %arow;"
-                "  mov.f32 %sum1, 0f00000000; mov.f32 %sum2, 0f00000000; mov.f32 %sum3, 0f00000000;"
-                "shrink_bf16_loop:"
-                "  setp.ge.u32 %end, %j, %k; @%end bra shrink_vec_end;"
-                "  ld.global.v4.u32 {%p0,%p1,%p2,%p3}, [%xp];"
-                "  ld.global.v4.u32 {%r0,%r1,%r2,%r3}, [%ap];")))
-           ((s2 !strbuf)
-            (push-bf16-bf16-fma2!
-              (push-bf16-bf16-fma2!
-                (push-bf16-bf16-fma2!
-                  (push-bf16-bf16-fma2! s1 "%p0" "%r0" "%sum0" "%sum1" "%x0" "%a0")
-                  "%p1" "%r1" "%sum2" "%sum3" "%x0" "%a0")
-                "%p2" "%r2" "%sum0" "%sum1" "%x0" "%a0")
-              "%p3" "%r3" "%sum2" "%sum3" "%x0" "%a0"))
-           ((s3 !strbuf)
-            (push-lines! s2
-              '("  add.u32 %j, %j, 256; add.u64 %xp, %xp, 512; add.u64 %ap, %ap, 512; bra shrink_bf16_loop;"
-                "shrink_f32_v4:"
-                "  shl.b32 %j, %lane, 2; mad.wide.u32 %xp, %j, 4, %xrow; mad.wide.u32 %ap, %j, 4, %arow;"
-                "  mov.f32 %sum1, 0f00000000; mov.f32 %sum2, 0f00000000; mov.f32 %sum3, 0f00000000;"
-                "shrink_f32_loop:"
-                "  setp.ge.u32 %end, %j, %k; @%end bra shrink_vec_end;"
-                "  ld.global.v4.f32 {%x0,%x1,%x2,%x3}, [%xp];"
-                "  ld.global.v4.f32 {%a0,%a1,%a2,%a3}, [%ap];")))
-           ((s4 !strbuf)
-            (push-sgmv-reduce4!
-              (push-lines! (push-sgmv-dot4! s3)
-                '("  add.u32 %j, %j, 128; add.u64 %xp, %xp, 512; add.u64 %ap, %ap, 512; bra shrink_f32_loop;"
-                  "shrink_vec_end:"))))
-           ((s5 !strbuf)
-            (push-lines! s4
-              '("  bra shrink_reduce;"
-                "shrink_scalar_init:"
-                "  mov.u32 %j, %lane;"
-                "shrink_scalar:"
-                "  setp.ge.u32 %end, %j, %k; @%end bra shrink_reduce;"
-                "  cvt.u64.u32 %xp, %j; shl.b64 %ap, %xp, %as; shl.b64 %xp, %xp, %xs;"
-                "  add.u64 %xp, %xrow, %xp; add.u64 %ap, %arow, %ap;")))
-           ((s6 !strbuf)
-            (push-sgmv-load-scalar!
-              (push-sgmv-load-scalar! s5 "%xp" "%xf32" "%xf16" "%xbf16" "%x0")
-              "%ap" "%af32" "%af16" "%abf16" "%a0"))
-           ((s7 !strbuf)
-            (push-sgmv-shfls!
-              (push-lines! s6
-                '("  fma.rn.f32 %sum0, %x0, %a0, %sum0; add.u32 %j, %j, 32; bra shrink_scalar;"
-                  "shrink_reduce:"))
-              '("16" "8" "4" "2" "1"))))
-      (push-lines! s7 '("shrink_store:" "  @%leader st.global.f32 [%hp], %sum0; ret;" "}"))))
+  ;; Loads 1 typed scalar element (f32/f16/bf16 selected by f32-p/f16-p) from addr-e into dst-v.
+  (def- sgmv-load-scalar-stmts ((addr-e any) (f32-p str) (f16-p str) (dst-v str)) -> (list any)
+    (list
+      (cg/c-if (c/vp f32-p)
+        (list (cg/c-set dst-v 'f32 (cg/c-ld 'f32 'global addr-e)))
+        (list
+          (cg/c-set "q0" 'u16 (cg/c-ld 'u16 'global addr-e))
+          (cg/c-if (c/vp f16-p)
+            (list (cg/c-set dst-v 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "q0"))))
+            (list (cg/c-set dst-v 'f32 (cg/c-bf16-to-f32 (cg/c-var 'u16 "q0")))))))))
 
-  ;; Appends the f16 or bf16 B-pool paths (general rank + rank=8 fast path) of lora_sgmv_expand.
-  (def- push-sgmv-expand-half! ((sb !strbuf) (is-f16 bool)) -> !strbuf
-    (let* ((tag (if is-f16 "f16" "bf16"))
-           ((s0 !strbuf) (if is-f16 sb (push-ln! sb "exp_bf16:")))
-           ((s1 !strbuf)
-            (push-lines! s0
-              (list (cat "  @%r8 bra exp_" tag "_r8;")
-                    "  and.b32 %sub, %lane, 1; shr.u32 %lcol, %lane, 1; add.u32 %col, %wcol0, %lcol;"
-                    (if is-f16 "  setp.lt.u32 %live, %col, %n;"
-                      "  setp.lt.u32 %live, %col, %n; mov.f32 %sum0, 0f00000000; mov.f32 %sum1, 0f00000000;"))))
-           ((s2 !strbuf)
-            (if is-f16
-              (push-ln! s1 "  mov.f32 %sum0, 0f00000000; mov.f32 %sum1, 0f00000000; mov.f32 %sum2, 0f00000000; mov.f32 %sum3, 0f00000000;")
-              s1))
-           ((s3 !strbuf)
-            (push-lines! s2
-              (list (cat "  @!%live bra exp_" tag "_red;")
-                    "  mul.wide.u32 %offset, %col, %rank; shl.b64 %offset, %offset, 1; add.u64 %brow, %b_ad, %offset;"
-                    "  shl.b32 %j, %sub, 3;"
-                    (cat "exp_" tag "_loop:")
-                    (cat "  setp.ge.u32 %end, %j, %rank; @%end bra exp_" tag "_red;")
-                    "  mad.wide.u32 %ip, %j, 2, %brow; ld.global.v4.u32 {%p0,%p1,%p2,%p3}, [%ip];"
-                    "  mad.lo.u32 %saddr, %j, 4, %sh_base;"
-                    "  ld.shared.v4.f32 {%x0,%x1,%x2,%x3}, [%saddr]; ld.shared.v4.f32 {%x4,%x5,%x6,%x7}, [%saddr + 16];")))
-           ((s4 !strbuf) (push-sgmv-sh-quad! s3 is-f16 is-f16))
-           ((s5 !strbuf)
-            (push-lines! s4
-              (list (cat "  add.u32 %j, %j, 16; bra exp_" tag "_loop;")
-                    (cat "exp_" tag "_red:"))))
-           ((s6 !strbuf) (if is-f16 (push-sgmv-reduce4! s5) (push-ln! s5 "  add.f32 %sum0, %sum0, %sum1;")))
-           ((s7 !strbuf)
-            (push-lines! s6
-              (list "  shfl.sync.bfly.b32 %other, %sum0, 1, 31, -1; add.f32 %sum0, %sum0, %other;"
-                    "  setp.eq.u32 %live, %sub, 0; @!%live bra exp_epilogue;"
-                    "  mad.lo.u32 %t0, %warp, 16, %lcol; mad.lo.u32 %saddr, %t0, 4, %sy_base;"
-                    "  st.shared.f32 [%saddr], %sum0; bra exp_epilogue;"
-                    (cat "exp_" tag "_r8:")
-                    "  add.u32 %col, %wcol0, %lane; setp.lt.u32 %live, %lane, 16; setp.lt.and.u32 %live, %col, %n, %live;"
-                    "  @!%live bra exp_epilogue;"
-                    "  mul.wide.u32 %offset, %col, 16; add.u64 %ip, %b_ad, %offset;"
-                    "  ld.global.v4.u32 {%p0,%p1,%p2,%p3}, [%ip];"
-                    "  ld.shared.v4.f32 {%x0,%x1,%x2,%x3}, [%sh_base]; ld.shared.v4.f32 {%x4,%x5,%x6,%x7}, [%sh_base + 16];"
-                    "  mov.f32 %sum0, 0f00000000; mov.f32 %sum1, 0f00000000;")))
-           ((s8 !strbuf) (push-sgmv-sh-quad! s7 is-f16 nil)))
-      (push-lines! s8
-        '("  add.f32 %sum0, %sum0, %sum1;"
-          "  mad.lo.u32 %t0, %warp, 16, %lane; mad.lo.u32 %saddr, %t0, 4, %sy_base;"
-          "  st.shared.f32 [%saddr], %sum0; bra exp_epilogue;"))))
+  ;; 4-way independent FMA accumulation of lx0..lx3 * la0..la3 into sum0..sum3.
+  (def- sgmv-dot4-stmts () -> (list any)
+    (list (cg/c-set "sum0" 'f32 (c/f-fma (c/vf "lx0") (c/vf "la0") (c/vf "sum0")))
+          (cg/c-set "sum1" 'f32 (c/f-fma (c/vf "lx1") (c/vf "la1") (c/vf "sum1")))
+          (cg/c-set "sum2" 'f32 (c/f-fma (c/vf "lx2") (c/vf "la2") (c/vf "sum2")))
+          (cg/c-set "sum3" 'f32 (c/f-fma (c/vf "lx3") (c/vf "la3") (c/vf "sum3")))))
 
-  ;; Appends the f32 B-pool paths (general rank + rank=8) of lora_sgmv_expand.
-  (def- push-sgmv-expand-f32! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (push-lines! sb
-              '("exp_f32:"
-                "  @%r8 bra exp_f32_r8;"
-                "  and.b32 %sub, %lane, 3; shr.u32 %lcol, %lane, 2; mov.u32 %pass, 0;"
-                "exp_f32_pass:"
-                "  mad.lo.u32 %t0, %pass, 8, %lcol; add.u32 %col, %wcol0, %t0;"
-                "  setp.lt.u32 %live, %col, %n;"
-                "  mov.f32 %sum0, 0f00000000; mov.f32 %sum1, 0f00000000; mov.f32 %sum2, 0f00000000; mov.f32 %sum3, 0f00000000;"
-                "  @!%live bra exp_f32_red;"
-                "  mul.wide.u32 %offset, %col, %rank; shl.b64 %offset, %offset, 2; add.u64 %brow, %b_ad, %offset;"
-                "  shl.b32 %j, %sub, 2;"
-                "exp_f32_loop:"
-                "  setp.ge.u32 %end, %j, %rank; @%end bra exp_f32_red;"
-                "  mad.wide.u32 %ip, %j, 4, %brow; ld.global.v4.f32 {%a0,%a1,%a2,%a3}, [%ip];"
-                "  mad.lo.u32 %saddr, %j, 4, %sh_base; ld.shared.v4.f32 {%x0,%x1,%x2,%x3}, [%saddr];")))
-           ((s2 !strbuf) (push-sgmv-reduce4! (push-lines! (push-sgmv-dot4! s1) '("  add.u32 %j, %j, 16; bra exp_f32_loop;" "exp_f32_red:"))))
-           ((s3 !strbuf)
-            (push-lines! s2
-              '("  shfl.sync.bfly.b32 %other, %sum0, 2, 31, -1; add.f32 %sum0, %sum0, %other;"
-                "  shfl.sync.bfly.b32 %other, %sum0, 1, 31, -1; add.f32 %sum0, %sum0, %other;"
-                "  setp.eq.u32 %live, %sub, 0;"
-                "  @%live mad.lo.u32 %t1, %warp, 16, %t0; @%live mad.lo.u32 %saddr, %t1, 4, %sy_base;"
-                "  @%live st.shared.f32 [%saddr], %sum0;"
-                "  add.u32 %pass, %pass, 1; setp.lt.u32 %live, %pass, 2; @%live bra exp_f32_pass;"
-                "  bra exp_epilogue;"
-                "exp_f32_r8:"
-                "  and.b32 %sub, %lane, 1; shr.u32 %lcol, %lane, 1; add.u32 %col, %wcol0, %lcol;"
-                "  setp.lt.u32 %live, %col, %n; mov.f32 %sum0, 0f00000000;"
-                "  @!%live bra exp_f32_r8_red;"
-                "  mul.wide.u32 %offset, %col, 32; add.u64 %ip, %b_ad, %offset; mad.wide.u32 %ip, %sub, 16, %ip;"
-                "  ld.global.v4.f32 {%a0,%a1,%a2,%a3}, [%ip];"
-                "  mad.lo.u32 %saddr, %sub, 16, %sh_base; ld.shared.v4.f32 {%x0,%x1,%x2,%x3}, [%saddr];"
-                "  mov.f32 %sum1, 0f00000000; mov.f32 %sum2, 0f00000000; mov.f32 %sum3, 0f00000000;")))
-           ((s4 !strbuf) (push-sgmv-reduce4! (push-sgmv-dot4! s3))))
-      (push-lines! s4
-        '("exp_f32_r8_red:"
-          "  shfl.sync.bfly.b32 %other, %sum0, 1, 31, -1; add.f32 %sum0, %sum0, %other;"
-          "  setp.eq.u32 %live, %sub, 0; @!%live bra exp_epilogue;"
-          "  mad.lo.u32 %t0, %warp, 16, %lcol; mad.lo.u32 %saddr, %t0, 4, %sy_base;"
-          "  st.shared.f32 [%saddr], %sum0;"))))
+  ;; Folds sum0..sum3 into sum0.
+  (def- sgmv-reduce4-stmts () -> (list any)
+    (list (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/vf "sum1")))
+          (cg/c-set "sum2" 'f32 (c/f-add (c/vf "sum2") (c/vf "sum3")))
+          (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/vf "sum2")))))
 
-  ;; Appends the 4 packed-bf16 base-add FMA pairs inside exp_out_bf16_v8.
-  (def- push-exp-bf16-base4! ((sb !strbuf) (k i64)) -> !strbuf
-    (if (fx>= k 4)
-      sb
-      (let ((pk (cat "%p" (str k)))
-            (x0 (cat "%x" (str (fx* 2 k))))
-            (x1 (cat "%x" (str (fx+ 1 (fx* 2 k))))))
-        (push-exp-bf16-base4!
-          (push-lines! sb
-            (list (cat "  shl.b32 %t0, " pk ", 16; and.b32 %t1, " pk ", 0xffff0000; mov.b32 %a0, %t0; mov.b32 %a1, %t1;")
-                  (cat "  fma.rn.f32 " x0 ", " x0 ", %alpha, %a0; fma.rn.f32 " x1 ", " x1 ", %alpha, %a1;")))
-          (fx+ k 1)))))
+  ;; Builds the inner contraction loops (bf16_v8, f32_v4, generic vec4, scalar) of lora_sgmv_shrink.
+  (def- sgmv-shrink-loops () -> (list any)
+    (let ((bf16-loop
+            (c/flat-concat
+              (list
+                (list
+                  (cg/c-let "j" 'u32 (c/u-shl (c/vu "lane") (c/u32 3)))
+                  (cg/c-let "xp" 'u64 (c/u64-add (c/vu64 "xrow") (c/u64-mulw (c/vu "j") (c/u32 2))))
+                  (cg/c-let "ap" 'u64 (c/u64-add (c/vu64 "arow") (c/u64-mulw (c/vu "j") (c/u32 2))))
+                  (cg/c-while (cg/c-cmp 'lt 'u32 (c/vu "j") (c/vu "k"))
+                    (c/flat-concat
+                      (list
+                        (list (cg/c-ldv 'global 'u32 4 (list "p0" "p1" "p2" "p3") (c/vu64 "xp"))
+                              (cg/c-ldv 'global 'u32 4 (list "r0" "r1" "r2" "r3") (c/vu64 "ap")))
+                        (bf16-bf16-fma2-stmts "p0" "r0" "sum0" "sum1")
+                        (bf16-bf16-fma2-stmts "p1" "r1" "sum2" "sum3")
+                        (bf16-bf16-fma2-stmts "p2" "r2" "sum0" "sum1")
+                        (bf16-bf16-fma2-stmts "p3" "r3" "sum2" "sum3")
+                        (list (cg/c-set "j" 'u32 (c/u-add (c/vu "j") (c/u32 256)))
+                              (cg/c-set "xp" 'u64 (c/u64-add (c/vu64 "xp") (c/u64 512)))
+                              (cg/c-set "ap" 'u64 (c/u64-add (c/vu64 "ap") (c/u64 512))))))))
+                (sgmv-reduce4-stmts))))
+          (f32-loop
+            (c/flat-concat
+              (list
+                (list
+                  (cg/c-let "j" 'u32 (c/u-shl (c/vu "lane") (c/u32 2)))
+                  (cg/c-let "xp" 'u64 (c/u64-add (c/vu64 "xrow") (c/u64-mulw (c/vu "j") (c/u32 4))))
+                  (cg/c-let "ap" 'u64 (c/u64-add (c/vu64 "arow") (c/u64-mulw (c/vu "j") (c/u32 4))))
+                  (cg/c-while (cg/c-cmp 'lt 'u32 (c/vu "j") (c/vu "k"))
+                    (c/flat-concat
+                      (list
+                        (list (cg/c-ldv 'global 'f32 4 (list "lx0" "lx1" "lx2" "lx3") (c/vu64 "xp"))
+                              (cg/c-ldv 'global 'f32 4 (list "la0" "la1" "la2" "la3") (c/vu64 "ap")))
+                        (sgmv-dot4-stmts)
+                        (list (cg/c-set "j" 'u32 (c/u-add (c/vu "j") (c/u32 128)))
+                              (cg/c-set "xp" 'u64 (c/u64-add (c/vu64 "xp") (c/u64 512)))
+                              (cg/c-set "ap" 'u64 (c/u64-add (c/vu64 "ap") (c/u64 512))))))))
+                (sgmv-reduce4-stmts))))
+          (vec-loop
+            (c/flat-concat
+              (list
+                (list
+                  (cg/c-for "j" 'u32 (c/u-shl (c/vu "lane") (c/u32 2)) (c/vu "k") (c/u32 128)
+                    (c/flat-concat
+                      (list
+                        (list (cg/c-let "j64" 'u64 (c/u64-u32 (c/vu "j")))
+                              (cg/c-let "xp" 'u64 (c/u64-add (c/vu64 "xrow") (c/u64-shl (c/vu64 "j64") (c/vu "xs"))))
+                              (cg/c-let "ap" 'u64 (c/u64-add (c/vu64 "arow") (c/u64-shl (c/vu64 "j64") (c/vu "as")))))
+                        (sgmv-load4-stmts (c/vu64 "xp") "xf32" "xf16" (list "lx0" "lx1" "lx2" "lx3"))
+                        (sgmv-load4-stmts (c/vu64 "ap") "af32" "af16" (list "la0" "la1" "la2" "la3"))
+                        (sgmv-dot4-stmts)))))
+                (sgmv-reduce4-stmts))))
+          (scal-loop
+            (list
+              (cg/c-for "j" 'u32 (c/vu "lane") (c/vu "k") (c/u32 32)
+                (c/flat-concat
+                  (list
+                    (list (cg/c-let "j64" 'u64 (c/u64-u32 (c/vu "j")))
+                          (cg/c-let "xp" 'u64 (c/u64-add (c/vu64 "xrow") (c/u64-shl (c/vu64 "j64") (c/vu "xs"))))
+                          (cg/c-let "ap" 'u64 (c/u64-add (c/vu64 "arow") (c/u64-shl (c/vu64 "j64") (c/vu "as")))))
+                    (sgmv-load-scalar-stmts (c/vu64 "xp") "xf32" "xf16" "lx0")
+                    (sgmv-load-scalar-stmts (c/vu64 "ap") "af32" "af16" "la0")
+                    (list (cg/c-set "sum0" 'f32 (c/f-fma (c/vf "lx0") (c/vf "la0") (c/vf "sum0"))))))))))
+      (list
+        (cg/c-let "k8" 'bool (cg/c-cmp 'eq 'u32 (c/u-and (c/vu "k") (c/u32 7)) (c/u32 0)))
+        (cg/c-if (c/p-and (c/vp "k8") (c/p-and (c/vp "xbf16") (c/vp "abf16")))
+          bf16-loop
+          (list
+            (cg/c-if (c/p-and (c/vp "k8") (c/p-and (c/vp "xf32") (c/vp "af32")))
+              f32-loop
+              (list
+                (cg/c-if (cg/c-cmp 'eq 'u32 (c/u-and (c/vu "k") (c/u32 3)) (c/u32 0))
+                  vec-loop
+                  scal-loop))))))))
 
-  ;; Appends the coalesced epilogue and invalid-adapter copy path of lora_sgmv_expand.
-  (def- push-sgmv-expand-epilogue! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (push-lines! sb
-              '("exp_epilogue:"
-                "  bar.sync 0;"
-                "  ld.param.u64 %base, [base]; ld.param.u64 %y, [y]; ld.param.u32 %ydtype, [ydtype]; ld.param.f32 %alpha, [alpha];"
-                "  setp.ne.u64 %hasbase, %base, 0;"
-                "  setp.eq.u32 %yf32, %ydtype, 0; setp.eq.u32 %yf16, %ydtype, 7; setp.eq.u32 %ybf16, %ydtype, 8;"
-                "  add.u32 %t0, %col0, 64; setp.le.u32 %full, %t0, %n;"
-                "  and.b32 %t1, %n, 3; setp.eq.and.u32 %live, %t1, 0, %full; and.pred %live, %live, %yf32; @%live bra exp_out_f32_v4;"
-                "  and.b32 %t1, %n, 7; setp.eq.and.u32 %live, %t1, 0, %full; and.pred %live, %live, %ybf16; @%live bra exp_out_bf16_v8;"
-                "  setp.lt.u32 %live, %thread, 64; add.u32 %col, %col0, %thread; setp.lt.and.u32 %live, %col, %n, %live; @!%live ret;"
-                "  mad.lo.u32 %saddr, %thread, 4, %sy_base; ld.shared.f32 %sum0, [%saddr];"
-                "  selp.u32 %ys, 2, 1, %yf32;"
-                "  mul.wide.u32 %offset, %row, %n; cvt.u64.u32 %yp, %col; add.u64 %offset, %offset, %yp;"
-                "  shl.b64 %offset, %offset, %ys; add.u64 %bp, %base, %offset; add.u64 %yp, %y, %offset;"
-                "  mov.f32 %old, 0f00000000; @!%hasbase bra exp_tail_st;")))
-           ((s2 !strbuf) (push-sgmv-load-scalar! s1 "%bp" "%yf32" "%yf16" "%ybf16" "%old"))
-           ((s3 !strbuf)
-            (push-lines! s2
-              '("exp_tail_st:"
-                "  fma.rn.f32 %sum0, %sum0, %alpha, %old;"
-                "  @%yf32 st.global.f32 [%yp], %sum0;"
-                "  @%yf16 cvt.rn.f16.f32 %q0, %sum0; @%ybf16 cvt.rn.bf16.f32 %q0, %sum0;"
-                "  @!%yf32 st.global.b16 [%yp], %q0; ret;"
-                "exp_out_f32_v4:"
-                "  setp.lt.u32 %live, %thread, 16; @!%live ret;"
-                "  mad.lo.u32 %saddr, %thread, 16, %sy_base; ld.shared.v4.f32 {%x0,%x1,%x2,%x3}, [%saddr];"
-                "  mad.lo.u32 %col, %thread, 4, %col0;"
-                "  mul.wide.u32 %offset, %row, %n; cvt.u64.u32 %yp, %col; add.u64 %offset, %offset, %yp; shl.b64 %offset, %offset, 2;"
-                "  add.u64 %bp, %base, %offset; add.u64 %yp, %y, %offset;"
-                "  mov.f32 %b0, 0f00000000; mov.f32 %b1, 0f00000000; mov.f32 %b2, 0f00000000; mov.f32 %b3, 0f00000000;"
-                "  @%hasbase ld.global.v4.f32 {%b0,%b1,%b2,%b3}, [%bp];"
-                "  fma.rn.f32 %b0, %x0, %alpha, %b0; fma.rn.f32 %b1, %x1, %alpha, %b1;"
-                "  fma.rn.f32 %b2, %x2, %alpha, %b2; fma.rn.f32 %b3, %x3, %alpha, %b3;"
-                "  st.global.v4.f32 [%yp], {%b0,%b1,%b2,%b3}; ret;"
-                "exp_out_bf16_v8:"
-                "  setp.lt.u32 %live, %thread, 8; @!%live ret;"
-                "  mad.lo.u32 %saddr, %thread, 32, %sy_base;"
-                "  ld.shared.v4.f32 {%x0,%x1,%x2,%x3}, [%saddr]; ld.shared.v4.f32 {%x4,%x5,%x6,%x7}, [%saddr + 16];"
-                "  mad.lo.u32 %col, %thread, 8, %col0;"
-                "  mul.wide.u32 %offset, %row, %n; cvt.u64.u32 %yp, %col; add.u64 %offset, %offset, %yp; shl.b64 %offset, %offset, 1;"
-                "  add.u64 %bp, %base, %offset; add.u64 %yp, %y, %offset;"
-                "  @!%hasbase bra exp_out_bf16_nobase;"
-                "  ld.global.v4.u32 {%p0,%p1,%p2,%p3}, [%bp];")))
-           ((s4 !strbuf) (push-exp-bf16-base4! s3 0)))
-      (push-lines! s4
-        '("  bra exp_out_bf16_pack;"
-          "exp_out_bf16_nobase:"
-          "  mul.rn.f32 %x0, %x0, %alpha; mul.rn.f32 %x1, %x1, %alpha; mul.rn.f32 %x2, %x2, %alpha; mul.rn.f32 %x3, %x3, %alpha;"
-          "  mul.rn.f32 %x4, %x4, %alpha; mul.rn.f32 %x5, %x5, %alpha; mul.rn.f32 %x6, %x6, %alpha; mul.rn.f32 %x7, %x7, %alpha;"
-          "exp_out_bf16_pack:"
-          "  cvt.rn.bf16x2.f32 %p0, %x1, %x0; cvt.rn.bf16x2.f32 %p1, %x3, %x2;"
-          "  cvt.rn.bf16x2.f32 %p2, %x5, %x4; cvt.rn.bf16x2.f32 %p3, %x7, %x6;"
-          "  st.global.v4.u32 [%yp], {%p0,%p1,%p2,%p3}; ret;"
-          "expand_copy:"
-          "  setp.lt.u32 %live, %thread, 64; add.u32 %col, %col0, %thread; setp.lt.and.u32 %live, %col, %n, %live; @!%live ret;"
-          "  ld.param.u64 %base, [base]; ld.param.u64 %y, [y]; ld.param.u32 %ydtype, [ydtype];"
-          "  setp.ne.u64 %hasbase, %base, 0; setp.eq.u32 %yf32, %ydtype, 0; selp.u32 %ys, 2, 1, %yf32;"
-          "  mul.wide.u32 %offset, %row, %n; cvt.u64.u32 %yp, %col; add.u64 %offset, %offset, %yp;"
-          "  shl.b64 %offset, %offset, %ys; add.u64 %bp, %base, %offset; add.u64 %yp, %y, %offset;"
-          "  mov.b16 %q0, 0; mov.b32 %j, 0;"
-          "  @!%hasbase bra expand_copy_store;"
-          "  @%yf32 ld.global.b32 %j, [%bp]; @!%yf32 ld.global.b16 %q0, [%bp];"
-          "expand_copy_store:"
-          "  @%yf32 st.global.b32 [%yp], %j; @!%yf32 st.global.b16 [%yp], %q0; ret;"
-          "}"))))
+  ;; Builds lora_sgmv_shrink: multi-adapter shrink H[row, col] = dot(X[row, :], A[id, col, :]).
+  (def- kernel-sgmv-shrink () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "lora_sgmv_shrink"
+      (list (cg/cparam-raw "x" 'u64) (cg/cparam-raw "a" 'u64)
+            (cg/cparam-raw "ids" 'u64) (cg/cparam-raw "h" 'u64)
+            (cg/cparam-raw "batch" 'u32) (cg/cparam-raw "adapters" 'u32)
+            (cg/cparam-raw "k" 'u32) (cg/cparam-raw "rank" 'u32)
+            (cg/cparam-raw "xdtype" 'u32) (cg/cparam-raw "adtype" 'u32))
+      nil 128 nil
+      (c/flat-concat
+        (list
+          (list
+            (cg/c-let "row" 'u32 (cg/c-coord 'bid-y))
+            (cg/c-let "tile" 'u32 (cg/c-coord 'bid-x))
+            (cg/c-let "thread" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "lane" 'u32 (c/u-and (c/vu "thread") (c/u32 31)))
+            (cg/c-let "warp" 'u32 (c/u-shr (c/vu "thread") (c/u32 5)))
+            (cg/c-let "col" 'u32 (c/u-mad (c/vu "tile") (c/u32 4) (c/vu "warp")))
+            (cg/c-if (c/p-or (cg/c-cmp 'ge 'u32 (c/vu "row") (c/vu "batch"))
+                             (cg/c-cmp 'ge 'u32 (c/vu "col") (c/vu "rank")))
+              (list (cg/c-return)) nil)
+            (cg/c-let "id" 'u32
+                      (cg/c-ld 'u32 'global (c/u64-add (c/vu64 "ids") (c/u64-mulw (c/vu "row") (c/u32 4)))))
+            (cg/c-let "hp" 'u64
+                      (c/u64-add (c/u64-add (c/vu64 "h") (c/u64-mulw (c/vu "col") (c/u32 4)))
+                                 (c/u64-shl (c/u64-mulw (c/vu "row") (c/vu "rank")) (c/u32 2))))
+            (cg/c-let "leader" 'bool (cg/c-cmp 'eq 'u32 (c/vu "lane") (c/u32 0)))
+            (cg/c-let "sum0" 'f32 (c/f-zero))
+            (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "id") (c/vu "adapters"))
+              (list (cg/c-pred-st (c/vp "leader") 'global 'f32 (c/vu64 "hp") (c/vf "sum0"))
+                    (cg/c-return))
+              nil)
+            (cg/c-let "xf32" 'bool (cg/c-cmp 'eq 'u32 (c/vu "xdtype") (c/u32 0)))
+            (cg/c-let "xf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "xdtype") (c/u32 7)))
+            (cg/c-let "xbf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "xdtype") (c/u32 8)))
+            (cg/c-let "af32" 'bool (cg/c-cmp 'eq 'u32 (c/vu "adtype") (c/u32 0)))
+            (cg/c-let "af16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "adtype") (c/u32 7)))
+            (cg/c-let "abf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "adtype") (c/u32 8)))
+            (cg/c-let "xs" 'u32 (cg/c-select 'u32 (c/vp "xf32") (c/u32 2) (c/u32 1)))
+            (cg/c-let "as" 'u32 (cg/c-select 'u32 (c/vp "af32") (c/u32 2) (c/u32 1)))
+            (cg/c-let "xrow" 'u64
+                      (c/u64-add (c/vu64 "x") (c/u64-shl (c/u64-mulw (c/vu "row") (c/vu "k")) (c/vu "xs"))))
+            (cg/c-let "arow" 'u64
+                      (c/u64-add (c/vu64 "a")
+                                 (c/u64-shl
+                                   (c/u64-add (c/u64-mul (c/u64-u32 (c/vu "id")) (c/u64-mulw (c/vu "k") (c/vu "rank")))
+                                              (c/u64-mulw (c/vu "col") (c/vu "k")))
+                                   (c/vu "as"))))
+            (cg/c-let "sum1" 'f32 (c/f-zero)) (cg/c-let "sum2" 'f32 (c/f-zero))
+            (cg/c-let "sum3" 'f32 (c/f-zero))
+            (cg/c-let "lx0" 'f32 (c/f-zero)) (cg/c-let "lx1" 'f32 (c/f-zero))
+            (cg/c-let "lx2" 'f32 (c/f-zero)) (cg/c-let "lx3" 'f32 (c/f-zero))
+            (cg/c-let "la0" 'f32 (c/f-zero)) (cg/c-let "la1" 'f32 (c/f-zero))
+            (cg/c-let "la2" 'f32 (c/f-zero)) (cg/c-let "la3" 'f32 (c/f-zero))
+            (cg/c-let "p0" 'u32 (c/u32 0)) (cg/c-let "p1" 'u32 (c/u32 0))
+            (cg/c-let "p2" 'u32 (c/u32 0)) (cg/c-let "p3" 'u32 (c/u32 0))
+            (cg/c-let "r0" 'u32 (c/u32 0)) (cg/c-let "r1" 'u32 (c/u32 0))
+            (cg/c-let "r2" 'u32 (c/u32 0)) (cg/c-let "r3" 'u32 (c/u32 0))
+            (cg/c-let "q0" 'u16 (cg/c-lit 'u16 0)) (cg/c-let "q1" 'u16 (cg/c-lit 'u16 0))
+            (cg/c-let "q2" 'u16 (cg/c-lit 'u16 0)) (cg/c-let "q3" 'u16 (cg/c-lit 'u16 0)))
+          (sgmv-shrink-loops)
+          (c/warp-sum-f32-stmts "sum0")
+          (list (cg/c-pred-st (c/vp "leader") 'global 'f32 (c/vu64 "hp") (c/vf "sum0")))))))
 
-  ;; Appends the full lora_sgmv_expand kernel.
-  (def- push-sgmv-expand! ((sb !strbuf)) -> !strbuf
-    (let* (((s1 !strbuf)
-            (push-lines! sb
-              '(".visible .entry lora_sgmv_expand("
-                "  .param .u64 h, .param .u64 b, .param .u64 ids, .param .u64 base, .param .u64 y,"
-                "  .param .u32 batch, .param .u32 adapters, .param .u32 n, .param .u32 rank,"
-                "  .param .u32 bdtype, .param .u32 ydtype, .param .f32 alpha)"
-                ".reqntid 128, 1, 1"
-                "{"
-                "  .shared .align 16 .b8 sh[256], sy[256];"
-                "  .reg .pred %end, %invalid, %hasbase, %live, %r8, %full, %bf32, %bf16, %bbf16, %yf32, %yf16, %ybf16;"
-                "  .reg .b16 %q0, %q1;"
-                "  .reg .u32 %thread, %lane, %warp, %tile, %row, %col0, %wcol0, %col, %lcol, %sub, %pass;"
-                "  .reg .u32 %id, %adapters, %n, %rank, %batch, %bdtype, %ydtype, %bs, %ys, %j, %t0, %t1, %bf_bits;"
-                "  .reg .u32 %saddr, %sh_base, %sy_base;"
-                "  .reg .b32 %p0, %p1, %p2, %p3;"
-                "  .reg .u64 %h, %b, %ids, %base, %y, %hrow, %b_ad, %brow, %bp, %yp, %ip, %offset, %stride;"
-                "  .reg .f32 %sum0, %sum1, %sum2, %sum3, %other, %alpha, %old;"
-                "  .reg .f32 %x0, %x1, %x2, %x3, %x4, %x5, %x6, %x7, %a0, %a1, %a2, %a3, %b0, %b1, %b2, %b3;"
-                "  ld.param.u32 %batch, [batch]; ld.param.u32 %n, [n];"
-                "  mov.u32 %row, %ctaid.y; mov.u32 %tile, %ctaid.x; mov.u32 %thread, %tid.x;"
-                "  shl.b32 %col0, %tile, 6;"
-                "  setp.ge.u32 %end, %row, %batch; setp.ge.or.u32 %end, %col0, %n, %end; @%end ret;"
-                "  ld.param.u64 %ids, [ids]; ld.param.u32 %adapters, [adapters];"
-                "  mad.wide.u32 %ip, %row, 4, %ids; ld.global.u32 %id, [%ip];"
-                "  setp.ge.u32 %invalid, %id, %adapters; @%invalid bra.uni expand_copy;"
-                "  ld.param.u32 %rank, [rank]; ld.param.u32 %bdtype, [bdtype];"
-                "  ld.param.u64 %h, [h]; ld.param.u64 %b, [b];"
-                "  mov.u32 %sh_base, sh; mov.u32 %sy_base, sy;"
-                "  setp.lt.u32 %live, %thread, %rank;"
-                "  mul.wide.u32 %offset, %row, %rank; shl.b64 %offset, %offset, 2; add.u64 %hrow, %h, %offset;"
-                "  @%live mad.wide.u32 %ip, %thread, 4, %hrow; @%live ld.global.f32 %x0, [%ip];"
-                "  @%live mad.lo.u32 %saddr, %thread, 4, %sh_base; @%live st.shared.f32 [%saddr], %x0;"
-                "  bar.sync 0;"
-                "  and.b32 %lane, %thread, 31; shr.u32 %warp, %thread, 5;"
-                "  mad.lo.u32 %wcol0, %warp, 16, %col0;"
-                "  setp.eq.u32 %bf32, %bdtype, 0; setp.eq.u32 %bf16, %bdtype, 7; setp.eq.u32 %bbf16, %bdtype, 8;"
-                "  selp.u32 %bs, 2, 1, %bf32;"
-                "  mul.wide.u32 %stride, %n, %rank; cvt.u64.u32 %offset, %id; mul.lo.u64 %offset, %offset, %stride;"
-                "  shl.b64 %offset, %offset, %bs; add.u64 %b_ad, %b, %offset;"
-                "  setp.eq.u32 %r8, %rank, 8;"
-                "  @%bf32 bra exp_f32;"
-                "  @%bbf16 bra exp_bf16;")))
-           ((s2 !strbuf) (push-sgmv-expand-half! s1 t))
-           ((s3 !strbuf) (push-sgmv-expand-half! s2 nil))
-           ((s4 !strbuf) (push-sgmv-expand-f32! s3)))
-      (push-sgmv-expand-epilogue! s4)))
+  ;; Builds the f16 or bf16 B-pool contraction paths (general rank + rank=8) of lora_sgmv_expand.
+  (def- sgmv-expand-half-stmts ((is-f16 bool)) -> (list any)
+    (let ((gen-path
+            (c/flat-concat
+              (list
+                (list
+                  (cg/c-let "sub" 'u32 (c/u-and (c/vu "lane") (c/u32 1)))
+                  (cg/c-let "lcol" 'u32 (c/u-shr (c/vu "lane") (c/u32 1)))
+                  (cg/c-let "col" 'u32 (c/u-add (c/vu "wcol0") (c/vu "lcol")))
+                  (cg/c-set "sum0" 'f32 (c/f-zero)) (cg/c-set "sum1" 'f32 (c/f-zero))
+                  (cg/c-set "sum2" 'f32 (c/f-zero)) (cg/c-set "sum3" 'f32 (c/f-zero))
+                  (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "col") (c/vu "n"))
+                    (list
+                      (cg/c-let "brow" 'u64
+                                (c/u64-add (c/vu64 "b_ad") (c/u64-shl (c/u64-mulw (c/vu "col") (c/vu "rank")) (c/u32 1))))
+                      (cg/c-for "j" 'u32 (c/u-shl (c/vu "sub") (c/u32 3)) (c/vu "rank") (c/u32 16)
+                        (c/flat-concat
+                          (list
+                            (list
+                              (cg/c-ldv 'global 'u32 4 (list "p0" "p1" "p2" "p3")
+                                        (c/u64-add (c/vu64 "brow") (c/u64-mulw (c/vu "j") (c/u32 2))))
+                              (cg/c-let "sa" 'u32 (c/u-mad (c/vu "j") (c/u32 4) (c/vu "sh_base")))
+                              (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3") (c/vu "sa"))
+                              (cg/c-ldv 'shared 'f32 4 (list "lx4" "lx5" "lx6" "lx7") (c/u-add (c/vu "sa") (c/u32 16))))
+                            (sgmv-sh-quad-stmts is-f16 is-f16)))))
+                    nil))
+                (if is-f16 (sgmv-reduce4-stmts) (list (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/vf "sum1")))))
+                (list
+                  (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/shfl-bfly-f32 (c/vf "sum0") 1)))
+                  (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "sub") (c/u32 0)) 'shared 'f32
+                                (c/u-mad (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "lcol")) (c/u32 4) (c/vu "sy_base"))
+                                (c/vf "sum0"))))))
+          (r8-path
+            (list
+              (cg/c-let "col" 'u32 (c/u-add (c/vu "wcol0") (c/vu "lane")))
+              (cg/c-if (c/p-and (cg/c-cmp 'lt 'u32 (c/vu "lane") (c/u32 16))
+                                (cg/c-cmp 'lt 'u32 (c/vu "col") (c/vu "n")))
+                (c/flat-concat
+                  (list
+                    (list
+                      (cg/c-ldv 'global 'u32 4 (list "p0" "p1" "p2" "p3")
+                                (c/u64-add (c/vu64 "b_ad") (c/u64-mulw (c/vu "col") (c/u32 16))))
+                      (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3") (c/vu "sh_base"))
+                      (cg/c-ldv 'shared 'f32 4 (list "lx4" "lx5" "lx6" "lx7") (c/u-add (c/vu "sh_base") (c/u32 16)))
+                      (cg/c-set "sum0" 'f32 (c/f-zero)) (cg/c-set "sum1" 'f32 (c/f-zero)))
+                    (sgmv-sh-quad-stmts is-f16 nil)
+                    (list
+                      (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/vf "sum1")))
+                      (cg/c-st 'shared 'f32
+                               (c/u-mad (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "lane")) (c/u32 4) (c/vu "sy_base"))
+                               (c/vf "sum0")))))
+                nil))))
+      (list (cg/c-if (c/vp "r8") r8-path gen-path))))
 
-  ;; Emits the complete RT_LORA_SGMV_PTX module (lora_sgmv_shrink and lora_sgmv_expand).
+  ;; Builds the f32 B-pool contraction paths (general rank + rank=8) of lora_sgmv_expand.
+  (def- sgmv-expand-f32-stmts () -> (list any)
+    (let ((gen-path
+            (list
+              (cg/c-let "sub" 'u32 (c/u-and (c/vu "lane") (c/u32 3)))
+              (cg/c-let "lcol" 'u32 (c/u-shr (c/vu "lane") (c/u32 2)))
+              (cg/c-for "pass" 'u32 (c/u32 0) (c/u32 2) (c/u32 1)
+                (c/flat-concat
+                  (list
+                    (list
+                      (cg/c-let "t0" 'u32 (c/u-mad (c/vu "pass") (c/u32 8) (c/vu "lcol")))
+                      (cg/c-let "col" 'u32 (c/u-add (c/vu "wcol0") (c/vu "t0")))
+                      (cg/c-set "sum0" 'f32 (c/f-zero)) (cg/c-set "sum1" 'f32 (c/f-zero))
+                      (cg/c-set "sum2" 'f32 (c/f-zero)) (cg/c-set "sum3" 'f32 (c/f-zero))
+                      (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "col") (c/vu "n"))
+                        (list
+                          (cg/c-let "brow" 'u64
+                                    (c/u64-add (c/vu64 "b_ad") (c/u64-shl (c/u64-mulw (c/vu "col") (c/vu "rank")) (c/u32 2))))
+                          (cg/c-for "j" 'u32 (c/u-shl (c/vu "sub") (c/u32 2)) (c/vu "rank") (c/u32 16)
+                            (c/flat-concat
+                              (list
+                                (list
+                                  (cg/c-ldv 'global 'f32 4 (list "la0" "la1" "la2" "la3")
+                                            (c/u64-add (c/vu64 "brow") (c/u64-mulw (c/vu "j") (c/u32 4))))
+                                  (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3")
+                                            (c/u-mad (c/vu "j") (c/u32 4) (c/vu "sh_base"))))
+                                (sgmv-dot4-stmts)))))
+                        nil))
+                    (sgmv-reduce4-stmts)
+                    (list
+                      (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/shfl-bfly-f32 (c/vf "sum0") 2)))
+                      (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/shfl-bfly-f32 (c/vf "sum0") 1)))
+                      (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "sub") (c/u32 0)) 'shared 'f32
+                                    (c/u-mad (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "t0")) (c/u32 4) (c/vu "sy_base"))
+                                    (c/vf "sum0"))))))))
+          (r8-path
+            (list
+              (cg/c-let "sub" 'u32 (c/u-and (c/vu "lane") (c/u32 1)))
+              (cg/c-let "lcol" 'u32 (c/u-shr (c/vu "lane") (c/u32 1)))
+              (cg/c-let "col" 'u32 (c/u-add (c/vu "wcol0") (c/vu "lcol")))
+              (cg/c-set "sum0" 'f32 (c/f-zero))
+              (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "col") (c/vu "n"))
+                (c/flat-concat
+                  (list
+                    (list
+                      (cg/c-let "ip" 'u64
+                                (c/u64-add (c/u64-add (c/vu64 "b_ad") (c/u64-mulw (c/vu "col") (c/u32 32)))
+                                           (c/u64-mulw (c/vu "sub") (c/u32 16))))
+                      (cg/c-ldv 'global 'f32 4 (list "la0" "la1" "la2" "la3") (c/vu64 "ip"))
+                      (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3")
+                                (c/u-mad (c/vu "sub") (c/u32 16) (c/vu "sh_base")))
+                      (cg/c-set "sum1" 'f32 (c/f-zero)) (cg/c-set "sum2" 'f32 (c/f-zero))
+                      (cg/c-set "sum3" 'f32 (c/f-zero)))
+                    (sgmv-dot4-stmts)
+                    (sgmv-reduce4-stmts)))
+                nil)
+              (cg/c-set "sum0" 'f32 (c/f-add (c/vf "sum0") (c/shfl-bfly-f32 (c/vf "sum0") 1)))
+              (cg/c-pred-st (cg/c-cmp 'eq 'u32 (c/vu "sub") (c/u32 0)) 'shared 'f32
+                            (c/u-mad (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "lcol")) (c/u32 4) (c/vu "sy_base"))
+                            (c/vf "sum0")))))
+      (list (cg/c-if (c/vp "r8") r8-path gen-path))))
+
+  ;; Builds the coalesced output epilogue (f32_v4, bf16_v8, scalar tail) of lora_sgmv_expand.
+  (def- sgmv-expand-epilogue-stmts () -> (list any)
+    (let ((out-f32-v4
+            (list
+              (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "thread") (c/u32 16)) (list (cg/c-return)) nil)
+              (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3")
+                        (c/u-mad (c/vu "thread") (c/u32 16) (c/vu "sy_base")))
+              (cg/c-let "col" 'u32 (c/u-mad (c/vu "thread") (c/u32 4) (c/vu "col0")))
+              (cg/c-let "off" 'u64
+                        (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "row") (c/vu "n")) (c/u64-u32 (c/vu "col"))) (c/u32 2)))
+              (cg/c-pred-ldv (c/vp "hasbase") 'global 'f32 4 (list "lb0" "lb1" "lb2" "lb3")
+                             (c/u64-add (c/vu64 "base") (c/vu64 "off")))
+              (cg/c-set "lb0" 'f32 (c/f-fma (c/vf "lx0") (c/vf "alpha") (c/vf "lb0")))
+              (cg/c-set "lb1" 'f32 (c/f-fma (c/vf "lx1") (c/vf "alpha") (c/vf "lb1")))
+              (cg/c-set "lb2" 'f32 (c/f-fma (c/vf "lx2") (c/vf "alpha") (c/vf "lb2")))
+              (cg/c-set "lb3" 'f32 (c/f-fma (c/vf "lx3") (c/vf "alpha") (c/vf "lb3")))
+              (cg/c-stv 'global 'f32 4 (c/u64-add (c/vu64 "y") (c/vu64 "off"))
+                        (list (c/vf "lb0") (c/vf "lb1") (c/vf "lb2") (c/vf "lb3")))))
+          (out-bf16-v8
+            (c/flat-concat
+              (list
+                (list
+                  (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "thread") (c/u32 8)) (list (cg/c-return)) nil)
+                  (cg/c-let "sa" 'u32 (c/u-mad (c/vu "thread") (c/u32 32) (c/vu "sy_base")))
+                  (cg/c-ldv 'shared 'f32 4 (list "lx0" "lx1" "lx2" "lx3") (c/vu "sa"))
+                  (cg/c-ldv 'shared 'f32 4 (list "lx4" "lx5" "lx6" "lx7") (c/u-add (c/vu "sa") (c/u32 16)))
+                  (cg/c-let "col" 'u32 (c/u-mad (c/vu "thread") (c/u32 8) (c/vu "col0")))
+                  (cg/c-let "off" 'u64
+                            (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "row") (c/vu "n")) (c/u64-u32 (c/vu "col"))) (c/u32 1)))
+                  (cg/c-if (c/vp "hasbase")
+                    (c/flat-concat
+                      (list
+                        (list (cg/c-ldv 'global 'u32 4 (list "p0" "p1" "p2" "p3")
+                                        (c/u64-add (c/vu64 "base") (c/vu64 "off"))))
+                        (c/unroll-stmts 0 4 1
+                          (lambda ((k i64)) -> (list any)
+                            (let ((pk (cat "p" (str k)))
+                                  (x0 (cat "lx" (str (fx* 2 k))))
+                                  (x1 (cat "lx" (str (fx+ 1 (fx* 2 k))))))
+                              (list (cg/c-set x0 'f32 (c/f-fma (c/vf x0) (c/vf "alpha") (cg/c-bf16x2-lo-f32 (c/vu pk))))
+                                    (cg/c-set x1 'f32 (c/f-fma (c/vf x1) (c/vf "alpha") (cg/c-bf16x2-hi-f32 (c/vu pk))))))))))
+                    (c/unroll-stmts-1 0 8
+                      (lambda ((k i64)) -> any
+                        (let ((xk (cat "lx" (str k))))
+                          (cg/c-set xk 'f32 (c/f-mul (c/vf xk) (c/vf "alpha"))))))))
+                (list
+                  (cg/c-set "p0" 'u32 (cg/c-pack-bf16x2 (c/vf "lx0") (c/vf "lx1")))
+                  (cg/c-set "p1" 'u32 (cg/c-pack-bf16x2 (c/vf "lx2") (c/vf "lx3")))
+                  (cg/c-set "p2" 'u32 (cg/c-pack-bf16x2 (c/vf "lx4") (c/vf "lx5")))
+                  (cg/c-set "p3" 'u32 (cg/c-pack-bf16x2 (c/vf "lx6") (c/vf "lx7")))
+                  (cg/c-stv 'global 'u32 4 (c/u64-add (c/vu64 "y") (c/vu64 "off"))
+                            (list (c/vu "p0") (c/vu "p1") (c/vu "p2") (c/vu "p3")))))))
+          (out-tail
+            (list
+              (cg/c-let "col" 'u32 (c/u-add (c/vu "col0") (c/vu "thread")))
+              (cg/c-if (c/p-or (cg/c-cmp 'ge 'u32 (c/vu "thread") (c/u32 64))
+                               (cg/c-cmp 'ge 'u32 (c/vu "col") (c/vu "n")))
+                (list (cg/c-return)) nil)
+              (cg/c-set "sum0" 'f32 (cg/c-ld 'f32 'shared (c/u-mad (c/vu "thread") (c/u32 4) (c/vu "sy_base"))))
+              (cg/c-let "ys" 'u32 (cg/c-select 'u32 (c/vp "yf32") (c/u32 2) (c/u32 1)))
+              (cg/c-let "off" 'u64
+                        (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "row") (c/vu "n")) (c/u64-u32 (c/vu "col"))) (c/vu "ys")))
+              (cg/c-let "old" 'f32 (c/f-zero))
+              (cg/c-if (c/vp "hasbase")
+                (sgmv-load-scalar-stmts (c/u64-add (c/vu64 "base") (c/vu64 "off")) "yf32" "yf16" "old")
+                nil)
+              (cg/c-set "sum0" 'f32 (c/f-fma (c/vf "sum0") (c/vf "alpha") (c/vf "old")))
+              (cg/c-let "yp" 'u64 (c/u64-add (c/vu64 "y") (c/vu64 "off")))
+              (cg/c-if (c/vp "yf32")
+                (list (cg/c-st 'global 'f32 (c/vu64 "yp") (c/vf "sum0")))
+                (list
+                  (cg/c-set "q0" 'u16
+                            (cg/c-select 'u16 (c/vp "yf16")
+                                         (cg/c-f32-to-f16 (c/vf "sum0"))
+                                         (cg/c-f32-to-bf16 (c/vf "sum0"))))
+                  (cg/c-st 'global 'u16 (c/vu64 "yp") (cg/c-var 'u16 "q0")))))))
+      (list
+        (cg/c-sync 0)
+        (cg/c-let "hasbase" 'bool (cg/c-cmp 'ne 'u64 (c/vu64 "base") (c/u64 0)))
+        (cg/c-let "yf32" 'bool (cg/c-cmp 'eq 'u32 (c/vu "ydtype") (c/u32 0)))
+        (cg/c-let "yf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "ydtype") (c/u32 7)))
+        (cg/c-let "ybf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "ydtype") (c/u32 8)))
+        (cg/c-let "full" 'bool (cg/c-cmp 'le 'u32 (c/u-add (c/vu "col0") (c/u32 64)) (c/vu "n")))
+        (cg/c-if (c/p-and (c/p-and (c/vp "full") (cg/c-cmp 'eq 'u32 (c/u-and (c/vu "n") (c/u32 3)) (c/u32 0)))
+                          (c/vp "yf32"))
+          out-f32-v4
+          (list
+            (cg/c-if (c/p-and (c/p-and (c/vp "full") (cg/c-cmp 'eq 'u32 (c/u-and (c/vu "n") (c/u32 7)) (c/u32 0)))
+                              (c/vp "ybf16"))
+              out-bf16-v8
+              out-tail))))))
+
+  ;; Builds lora_sgmv_expand: SMEM-transposed multi-adapter expand Y[row, col] = base + alpha*(H @ B[id]^T).
+  (def- kernel-sgmv-expand () -> cg/CabiKernel
+    (cg/make-cabikernel
+      "lora_sgmv_expand"
+      (list (cg/cparam-raw "h" 'u64) (cg/cparam-raw "b" 'u64)
+            (cg/cparam-raw "ids" 'u64) (cg/cparam-raw "base" 'u64) (cg/cparam-raw "y" 'u64)
+            (cg/cparam-raw "batch" 'u32) (cg/cparam-raw "adapters" 'u32)
+            (cg/cparam-raw "n" 'u32) (cg/cparam-raw "rank" 'u32)
+            (cg/cparam-raw "bdtype" 'u32) (cg/cparam-raw "ydtype" 'u32) (cg/cparam-raw "alpha" 'f32))
+      nil 128 (list (cg/csmem-static "sh" 16 256) (cg/csmem-static "sy" 16 256))
+      (c/flat-concat
+        (list
+          (list
+            (cg/c-let "row" 'u32 (cg/c-coord 'bid-y))
+            (cg/c-let "tile" 'u32 (cg/c-coord 'bid-x))
+            (cg/c-let "thread" 'u32 (cg/c-coord 'tid-x))
+            (cg/c-let "col0" 'u32 (c/u-shl (c/vu "tile") (c/u32 6)))
+            (cg/c-if (c/p-or (cg/c-cmp 'ge 'u32 (c/vu "row") (c/vu "batch"))
+                             (cg/c-cmp 'ge 'u32 (c/vu "col0") (c/vu "n")))
+              (list (cg/c-return)) nil)
+            (cg/c-let "id" 'u32
+                      (cg/c-ld 'u32 'global (c/u64-add (c/vu64 "ids") (c/u64-mulw (c/vu "row") (c/u32 4)))))
+            (cg/c-if (cg/c-cmp 'ge 'u32 (c/vu "id") (c/vu "adapters"))
+              (list
+                (cg/c-let "col" 'u32 (c/u-add (c/vu "col0") (c/vu "thread")))
+                (cg/c-if (c/p-or (cg/c-cmp 'ge 'u32 (c/vu "thread") (c/u32 64))
+                                 (cg/c-cmp 'ge 'u32 (c/vu "col") (c/vu "n")))
+                  (list (cg/c-return)) nil)
+                (cg/c-let "hb" 'bool (cg/c-cmp 'ne 'u64 (c/vu64 "base") (c/u64 0)))
+                (cg/c-let "yf" 'bool (cg/c-cmp 'eq 'u32 (c/vu "ydtype") (c/u32 0)))
+                (cg/c-let "ys" 'u32 (cg/c-select 'u32 (c/vp "yf") (c/u32 2) (c/u32 1)))
+                (cg/c-let "off" 'u64
+                          (c/u64-shl (c/u64-add (c/u64-mulw (c/vu "row") (c/vu "n")) (c/u64-u32 (c/vu "col"))) (c/vu "ys")))
+                (cg/c-if (c/vp "yf")
+                  (list
+                    (cg/c-let "cp32" 'u32 (c/u32 0))
+                    (cg/c-pred-ld (c/vp "hb") "cp32" 'global 'u32 (c/u64-add (c/vu64 "base") (c/vu64 "off")) (c/u32 0))
+                    (cg/c-st 'global 'u32 (c/u64-add (c/vu64 "y") (c/vu64 "off")) (c/vu "cp32")))
+                  (list
+                    (cg/c-let "cp16" 'u16 (cg/c-lit 'u16 0))
+                    (cg/c-pred-ld (c/vp "hb") "cp16" 'global 'u16 (c/u64-add (c/vu64 "base") (c/vu64 "off")) (cg/c-lit 'u16 0))
+                    (cg/c-st 'global 'u16 (c/u64-add (c/vu64 "y") (c/vu64 "off")) (cg/c-var 'u16 "cp16"))))
+                (cg/c-return))
+              nil)
+            (cg/c-let "sh_base" 'u32 (cg/c-smem-base "sh"))
+            (cg/c-let "sy_base" 'u32 (cg/c-smem-base "sy"))
+            (cg/c-let "hrow" 'u64
+                      (c/u64-add (c/vu64 "h") (c/u64-shl (c/u64-mulw (c/vu "row") (c/vu "rank")) (c/u32 2))))
+            (cg/c-if (cg/c-cmp 'lt 'u32 (c/vu "thread") (c/vu "rank"))
+              (list
+                (cg/c-st 'shared 'f32 (c/u-mad (c/vu "thread") (c/u32 4) (c/vu "sh_base"))
+                         (cg/c-ld 'f32 'global (c/u64-add (c/vu64 "hrow") (c/u64-mulw (c/vu "thread") (c/u32 4))))))
+              nil)
+            (cg/c-sync 0)
+            (cg/c-let "lane" 'u32 (c/u-and (c/vu "thread") (c/u32 31)))
+            (cg/c-let "warp" 'u32 (c/u-shr (c/vu "thread") (c/u32 5)))
+            (cg/c-let "wcol0" 'u32 (c/u-mad (c/vu "warp") (c/u32 16) (c/vu "col0")))
+            (cg/c-let "bf32" 'bool (cg/c-cmp 'eq 'u32 (c/vu "bdtype") (c/u32 0)))
+            (cg/c-let "bbf16" 'bool (cg/c-cmp 'eq 'u32 (c/vu "bdtype") (c/u32 8)))
+            (cg/c-let "bs" 'u32 (cg/c-select 'u32 (c/vp "bf32") (c/u32 2) (c/u32 1)))
+            (cg/c-let "b_ad" 'u64
+                      (c/u64-add (c/vu64 "b")
+                                 (c/u64-shl (c/u64-mul (c/u64-u32 (c/vu "id")) (c/u64-mulw (c/vu "n") (c/vu "rank")))
+                                            (c/vu "bs"))))
+            (cg/c-let "r8" 'bool (cg/c-cmp 'eq 'u32 (c/vu "rank") (c/u32 8)))
+            (cg/c-let "sum0" 'f32 (c/f-zero)) (cg/c-let "sum1" 'f32 (c/f-zero))
+            (cg/c-let "sum2" 'f32 (c/f-zero)) (cg/c-let "sum3" 'f32 (c/f-zero))
+            (cg/c-let "lx0" 'f32 (c/f-zero)) (cg/c-let "lx1" 'f32 (c/f-zero))
+            (cg/c-let "lx2" 'f32 (c/f-zero)) (cg/c-let "lx3" 'f32 (c/f-zero))
+            (cg/c-let "lx4" 'f32 (c/f-zero)) (cg/c-let "lx5" 'f32 (c/f-zero))
+            (cg/c-let "lx6" 'f32 (c/f-zero)) (cg/c-let "lx7" 'f32 (c/f-zero))
+            (cg/c-let "la0" 'f32 (c/f-zero)) (cg/c-let "la1" 'f32 (c/f-zero))
+            (cg/c-let "la2" 'f32 (c/f-zero)) (cg/c-let "la3" 'f32 (c/f-zero))
+            (cg/c-let "lb0" 'f32 (c/f-zero)) (cg/c-let "lb1" 'f32 (c/f-zero))
+            (cg/c-let "lb2" 'f32 (c/f-zero)) (cg/c-let "lb3" 'f32 (c/f-zero))
+            (cg/c-let "p0" 'u32 (c/u32 0)) (cg/c-let "p1" 'u32 (c/u32 0))
+            (cg/c-let "p2" 'u32 (c/u32 0)) (cg/c-let "p3" 'u32 (c/u32 0))
+            (cg/c-let "q0" 'u16 (cg/c-lit 'u16 0))
+            (cg/c-if (c/vp "bf32")
+              (sgmv-expand-f32-stmts)
+              (list (cg/c-if (c/vp "bbf16")
+                      (sgmv-expand-half-stmts nil)
+                      (sgmv-expand-half-stmts t)))))
+          (sgmv-expand-epilogue-stmts)))))
+
+  ;; Emits and verifies the complete RT_LORA_SGMV_PTX module (lora_sgmv_shrink and lora_sgmv_expand).
   (def emit-lora-sgmv-ptx () -> str
-    (let* (((s0 !strbuf) (strbuf-new 28672))
-           ((s1 !strbuf) (push-lines! s0 '(".version 7.0" ".target sm_80" ".address_size 64")))
-           ((s2 !strbuf) (push-sgmv-shrink! s1))
-           ((s3 !strbuf) (push-sgmv-expand! s2)))
-      (strbuf-to-str s3))))
+    (let ((r (cg/emit-cabi-module-ver 'sm_80 "7.0" (list (kernel-sgmv-shrink) (kernel-sgmv-expand)))))
+      (if (not (eq (car r) 'ok))
+        (error (cat "emit-lora-sgmv-ptx failed: " (str (cdr r))))
+        (let ((vr (cg/verify-cabi-ptx (cdr r))))
+          (if (not (equal vr '(ok . 2)))
+            (error (cat "emit-lora-sgmv-ptx verify failed: " (format-sexp vr)))
+            (cdr r)))))))
