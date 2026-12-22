@@ -1,0 +1,64 @@
+;;; AlienTouch Dev-Only Reload Auth Typed Alien-S leaf (`lib/touch/am_core_reload_leaf_s.aln`).
+;;; Freestanding zero-GC C-ABI (`--alien-s --hidden`, 0 UND, STV_HIDDEN / N_PEXT).
+;;; Linked ONLY into non-release builds that compile `ext/touch/core/am_reload.c`;
+;;; omitted completely from `-DALIEN_TOUCH_RELEASE` / `-DALIEN_TOUCH_AOT_ONLY` links.
+
+;; Private little-endian unsigned read (STB_LOCAL; w in {4, 8}).
+(def- rl_rd_le ((b (ptr u8)) (off i64) (w i64)) -> i64
+  (let ((acc i64 0) (i i64 0))
+    (while (< i w)
+      (set! acc (bit-or acc (shl (ptr-load-u8 b (+ off i)) (shl i 3))))
+      (set! i (+ i 1)))
+    (return acc)))
+
+;; Private little-endian unsigned write (STB_LOCAL; w in {4, 8}).
+(def- rl_wr_le ((b (ptr u8 mut)) (off i64) (val i64) (w i64)) -> i64
+  (let ((i i64 0))
+    (while (< i w)
+      (ptr-put-u8! b (+ off i) (bit-and (shr val (shl i 3)) 255))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Reload handshake auth ops: 0=init, 1=challenge, 2=prebody, 3=mac_prefix(buf_len=is_h2c), 4=verify_mac_seq.
+(def am_core_s_reload_auth_op ((auth (ptr u8 mut)) (buf (ptr u8 mut)) (buf_len i64) (extra (ptr u8)) (meta (ptr i64 mut)) (mode i64)) -> i64
+  (let ((ign i64 0))
+    (if (= mode 0)
+      (progn
+        (if (or (ptr-null? auth) (ptr-null? extra)) (return -1))
+        (let ((i i64 0)) (while (< i 64) (ptr-put-u8! auth i 0) (set! i (+ i 1))))
+        (let ((i i64 0)) (while (< i 32) (ptr-put-u8! auth i (ptr-load-u8 extra i)) (set! i (+ i 1))))
+        (return 0)))
+    (if (= mode 1)
+      (progn
+        (if (or (ptr-null? auth) (ptr-null? extra)) (return -1))
+        (let ((i i64 0)) (while (< i 16) (ptr-put-u8! auth (+ 32 i) (ptr-load-u8 extra i)) (set! i (+ i 1))))
+        (ptr-put-u8! auth 56 1) (return 0)))
+    (if (= mode 2)
+      (progn
+        (if (or (ptr-null? extra) (< buf_len 60)) (return -1))
+        (let ((n i64 (call-leaf rl_rd_le extra 24 4)))
+          (if (or (< n 80) (> n 4194304)) (return -1))
+          (if (not (ptr-null? meta)) (ptr-put-i64! meta 0 n)) (return 0))))
+    (if (= mode 3)
+      (progn
+        (if (or (ptr-null? auth) (ptr-null? buf) (ptr-null? extra) (ptr-null? meta)) (return -1))
+        (set! ign (call-leaf rl_wr_le buf 0 4706063996240612673 8))
+        (set! ign (call-leaf rl_wr_le buf 8 (if (= buf_len 0) 3555078743959743812 3555078722485235012) 8))
+        (let ((i i64 0))
+          (while (< i 16)
+            (ptr-put-u8! buf (+ 16 i) (ptr-load-u8 auth i))
+            (ptr-put-u8! buf (+ 32 i) (ptr-load-u8 extra i)) (set! i (+ i 1))))
+        (set! ign (call-leaf rl_wr_le buf 48 (ptr-load-i64 meta 0) 8))
+        (set! ign (call-leaf rl_wr_le buf 56 (ptr-load-i64 meta 1) 4)) (return 0)))
+    (if (= mode 4)
+      (progn
+        (if (or (ptr-null? auth) (ptr-null? buf) (ptr-null? extra) (< buf_len 60)) (return -1))
+        (let ((diff i64 0) (i i64 0))
+          (while (< i 32)
+            (set! diff (bit-or diff (bit-xor (ptr-load-u8 buf i) (ptr-load-u8 extra (+ 28 i))))) (set! i (+ i 1)))
+          (if (!= diff 0) (return -28)))
+        (let ((seq i64 (call-leaf rl_rd_le extra 16 8)) (last i64 (call-leaf rl_rd_le auth 48 8)))
+          (if (u<= seq last) (return -29))
+          (set! ign (call-leaf rl_wr_le auth 48 seq 8))
+          (if (not (ptr-null? meta)) (ptr-put-i64! meta 0 seq)) (return 0))))
+    (return -1)))

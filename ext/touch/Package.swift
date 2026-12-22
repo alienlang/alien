@@ -2,19 +2,24 @@
 import PackageDescription
 
 // Run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS first to produce
-// `ios/build/AlienTouchIosLeafS.xcframework` (aarch64-apple-ios + aarch64-apple-ios-sim,
-// compiled with `--alien-s --hidden -O2 --verify-ir` from `lib/touch/am_ios_leaf_s.aln`).
+// `ios/build/AlienTouchIosLeafS.xcframework` and `ios/build/AlienTouchCoreLeafS.xcframework`
+// (aarch64-apple-ios + aarch64-apple-ios-sim, compiled with `--alien-s --hidden -O2 --verify-ir`).
 let package = Package(
     name: "AlienTouchUIKit",
     platforms: [.iOS(.v17)],
     products: [.library(name: "AlienTouchUIKit", targets: ["AlienTouchUIKit"])],
     targets: [
         .binaryTarget(
+            name: "AlienTouchCoreLeafS",
+            path: "ios/build/AlienTouchCoreLeafS.xcframework"
+        ),
+        .binaryTarget(
             name: "AlienTouchIosLeafS",
             path: "ios/build/AlienTouchIosLeafS.xcframework"
         ),
         .target(
             name: "AlienTouchCore",
+            dependencies: ["AlienTouchCoreLeafS"],
             path: "core",
             sources: ["am_ambp_stream.c", "am_anim.c", "am_codec.c", "am_layout.c", "am_layout_v2.c",
                       "am_primitives.c", "am_reconcile.c",

@@ -103,10 +103,22 @@
 ;; Build the Pure-Alien probe with clang under trapping UBSan and in release mode, then run both.
 (def- run-probe ((clang str) (dir str)) -> i64 (!io !exec)
   (let* ((obj (cat dir "/r79_str_pool.o"))
-         (f0 (run "R79 AOT literal pool Alien .o compile"
-               (list "build/alien" "--target" (host-alien-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
-                     "--file" "tests/touch/test_r79_aot_str_pool_c.aln" "--out-obj" obj)))
-         (srcs (append (list obj "tests/touch/touch_test_abi.c" (cat dir "/pool601.c")
+         (core-o (cat dir "/am_core_leaf_s.o"))
+         (aot-o (cat dir "/am_core_aot_leaf_s.o"))
+         (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+         (f0 (+ (run "R79 AOT literal pool Alien .o compile"
+                  (list "build/alien" "--target" (host-alien-target) "--strict-types" "--caps" "ffi,io,fs-ro,try" "-O2"
+                        "--file" "tests/touch/test_r79_aot_str_pool_c.aln" "--out-obj" obj))
+                (+ (run "am_core_leaf_s compile"
+                     (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
+                           "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o))
+                   (+ (run "am_core_aot_leaf_s compile"
+                        (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
+                              "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
+                      (run "am_core_reload_leaf_s compile"
+                        (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
+                              "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))))))
+         (srcs (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o (cat dir "/pool601.c")
                              (cat dir "/bytes10.c") (cat dir "/big10.c"))
                        (core-srcs)))
          (ubsan (cat dir "/r79-str-pool-ubsan"))
