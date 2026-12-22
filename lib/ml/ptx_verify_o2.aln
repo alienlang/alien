@@ -1031,6 +1031,7 @@
     (or (fx>= (string-find r "." 0) 0)
         (isa/str-in-p r '("%laneid" "%warpid" "%nwarpid" "%smid" "%nsmid" "%gridid" "%clock" "%clock64"
                           "%globaltimer" "%dynamic_smem_size" "%total_smem_size"
+                          "%cluster_ctarank" "%cluster_nctarank"
                           "%lanemask_eq" "%lanemask_le" "%lanemask_lt" "%lanemask_ge" "%lanemask_gt"))))
   ;; Updates O(1) alias map am and generic shared-pointer set shp for one instruction (ZERO scanning of am!).
   (def- alias-step-o1 ((am any) (shp any) (pred bool) (root str) (mods (list str)) (ops (list str))
@@ -1458,6 +1459,9 @@
                  (se (if (equal root "mma") (isa/mma-sp-sel-err mods body oe) nil))
                  (ve (if (equal root "cvt") (isa/cvt-ops-err mods body oe rtypes) nil))
                  (v8e (if (isa/str-in-p root '("ld" "st")) (isa/v8-ops-err root mods body oe rtypes) nil))
+                 (ste (if (and (equal root "st") (isa/str-in-p "async" mods))
+                        (isa/st-async-ops-err mods body oe rtypes) nil))
+                 (csre (isa/cluster-sreg-err body oe sm))
                  (nop (isa/ptx-op-count body oe)))
             (cond ((not (isa/ptx-op-parts-ok-p root mods mset)) (cons 'err (cat "Oracle 2: unknown PTX opcode or modifier: " op)))
                   ((fx< nop (isa/ptx-min-ops root mods op)) (cons 'err (cat "Oracle 2: too few or malformed operands: " body)))
@@ -1468,6 +1472,7 @@
                   ((not (null se)) (cons 'err se))
                   ((not (null ve)) (cons 'err ve))
                   ((not (null v8e)) (cons 'err v8e))
+                  ((not (null ste)) (cons 'err ste))
                   ((and (equal root "bar") (equal mods '("warp" "sync")) (not (fx= nop 1)))
                    (cons 'err (cat "Oracle 2: bar.warp.sync requires exactly 1 operand: " body)))
                   ((and (equal root "bar") (equal mods '("warp" "sync")) (not (isa/warp-mask-ok-p body oe rtypes)))
@@ -1475,6 +1480,7 @@
                   ((and (equal root "dp4a") (not (isa/dp4a-ops-ok-p body oe rtypes)))
                    (cons 'err (cat "Oracle 2: dp4a requires 4 valid 32-bit integer operands: " body)))
                   ((not (null fe)) (cons 'err fe))
+                  ((not (null csre)) (cons 'err csre))
                   ((isa/cp-unmodeled-p root mods) (cons 'err (cat "Oracle 2: unmodeled cp.async.bulk/mbarrier instruction: " op)))
                   (t (let ((cur1 (cons (list ptok body op root mods) cur)))
                        (if (isa/str-in-p root '("bra" "ret" "exit" "trap"))
