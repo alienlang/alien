@@ -2282,36 +2282,9 @@
                   (let ((k (xa-air-v-op-arg1 (car as)))) (if (has s3-m k) s3-m (put s3-m k (xa-air-v-dst-name (car ds)))))
                   s3-m)))
       (xa-air-uiv2-pred-idx iv (fx+ i 1) n vb1 s31))))
-;; Rewrites all incoming edges targeting `hname` to pass untagged `i64` values and records edge pre-insts.
-(def- xa-air-uiv2-rw-edges ((blocks vec) (b i64) (nb i64) hname sel-pos sel-nm valtbl idom (tid i64) add-m tm-m)
-  (if (fx>= b nb) (list add-m tm-m tid)
-    (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk)))
-      (if (null tm) (xa-air-uiv2-rw-edges blocks (fx+ b 1) nb hname sel-pos sel-nm valtbl idom tid add-m tm-m)
-        (let ((r (xa-air-uiv2-rw-tops (xa-air-term-args tm) b hname sel-pos sel-nm valtbl blocks idom tid nil nil nil nil)))
-          (xa-air-uiv2-rw-edges blocks (fx+ b 1) nb hname sel-pos sel-nm valtbl idom (nth 2 r)
-            (if (null (nth 1 r)) add-m (put add-m b (reverse (nth 1 r))))
-            (if (nth 3 r) (put tm-m b (xa-air-mk-term (xa-air-term-op tm) (nth 0 r) (xa-air-term-src tm) (xa-air-term-attrs tm))) tm-m)))))))
-;; Rewrites one `blk-ref` targeting `hname`, emitting edge untag instructions into `adds` and caching predecessor `pidx`.
-(def- xa-air-uiv2-rw-bref (op (b i64) hname sel-pos sel-nm valtbl blocks idom (tid i64) adds pidx)
-  (if (and (eq (xa-air-v-op-tag op) 'blk-ref) (equal (str (xa-air-v-op-arg1 op)) hname))
-    (let ((r (xa-air-uiv2-rw-ea (xa-air-v-op-arg2 op) 0 b sel-pos sel-nm valtbl blocks idom tid pidx nil adds)))
-      (list (xa-air-bref (xa-air-v-op-arg1 op) (nth 0 r)) (nth 1 r) (nth 2 r) t (nth 3 r)))
-    (list op adds tid nil pidx)))
-;; Rewrites all `blk-ref` and `sw-arm` terminator operands targeting `hname` for block `b`.
-(def- xa-air-uiv2-rw-tops (ops (b i64) hname sel-pos sel-nm valtbl blocks idom (tid i64) pidx acc adds chg)
-  (if (null ops) (list (reverse acc) adds tid chg)
-    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
-      (cond ((eq tg 'blk-ref)
-             (let ((r (xa-air-uiv2-rw-bref op b hname sel-pos sel-nm valtbl blocks idom tid adds pidx)))
-               (xa-air-uiv2-rw-tops (cdr ops) b hname sel-pos sel-nm valtbl blocks idom (nth 2 r) (nth 4 r)
-                 (cons (nth 0 r) acc) (nth 1 r) (or chg (nth 3 r)))))
-            ((eq tg 'sw-arm)
-             (let ((r (xa-air-uiv2-rw-bref (nth 2 op) b hname sel-pos sel-nm valtbl blocks idom tid adds pidx)))
-               (xa-air-uiv2-rw-tops (cdr ops) b hname sel-pos sel-nm valtbl blocks idom (nth 2 r) (nth 4 r)
-                 (cons (list 'sw-arm (nth 1 op) (nth 0 r)) acc) (nth 1 r) (or chg (nth 3 r)))))
-            (t (xa-air-uiv2-rw-tops (cdr ops) b hname sel-pos sel-nm valtbl blocks idom tid pidx (cons op acc) adds chg))))))
-;; Rewrites one edge's argument list in O(I_pred + S), lazily indexing predecessor `vbits`/`sar3` at most once per block `b`.
-(def- xa-air-uiv2-rw-ea (ea (j i64) (b i64) sel-pos sel-nm valtbl blocks idom (tid i64) pidx acc adds)
+;; Rewrites one edge's argument list in O(I_pred + S), lazily indexing pre-existing predecessor `vbits`/`sar3` at most
+;; once per block `b` (never mutating `pidx`). Public `def` for cross-module call from `xa_comp_mty.aln` (LOC cap).
+(def xa-air-uiv2-rw-ea (ea (j i64) (b i64) sel-pos sel-nm valtbl blocks idom (tid i64) pidx acc adds)
   (if (null ea) (list (reverse acc) adds tid pidx)
     (let ((a (car ea)) (sp (get sel-pos j)))
       (if (null sp) (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom tid pidx (cons a acc) adds)
@@ -2340,12 +2313,18 @@
                    (xa-air-uiv2-rw-ea (cdr ea) (fx+ j 1) b sel-pos sel-nm valtbl blocks idom (cdr fr2) pidx1
                      (cons (xa-air-vop un) acc) (cons i2 (cons i1 adds)))))))))))))
 ;; Rewrite header params, prepend `l.shl`, drop `(l.val.bits p)` into `subst`, materialize `val` re-tags ONLY inside
-;; exit/cold blocks that actually use `p` directly (never in the hot loop header!), and hoist invariant `l.val.bits(fix)` in `H`.
-(def- xa-air-uiv2-apply-hdr (fn (blocks vec) (hbid i64) hname body-ks sel valtbl idom euler f60-m)
+;; exit/cold blocks that actually use `p` directly (never in the hot loop header!), split critical multi-target entry
+;; edges onto dedicated `uiv2_edg_*` blocks threading monotonic cursor `edg-nid` across rounds for amortized O(1) naming,
+;; and hoist invariant `l.val.bits(fix)` in `H`. Returns `(list fn' f60-1 nid1)`.
+;; Dominance invariant: `hr`/`hc` inspect only original blocks `hbid`/`body-ks` (0..nb-1) where no trampoline-defined
+;; SSA var appears; `pre-b = idom(hbid)` dominates every original predecessor `b` of `hbid` and thus dominates every
+;; entry trampoline; `rw-blks` does not query `idom`/`euler`; `xa-air-opt-rebuild-fn` refreshes `blkidx`/`valtbl` for `new-blks`.
+(def- xa-air-uiv2-apply-hdr (fn (blocks vec) (hbid i64) hname body-set body-ks sel valtbl idom euler f60-m (edg-nid i64))
   (let* ((nb (vec-len blocks)) (sm (xa-air-uiv2-build-sel sel (map) (map) (map) nil f60-m))
          (sel-pos (nth 0 sm)) (sel-nm (nth 1 sm)) (shl-by-p (nth 2 sm)) (prep (nth 3 sm)) (f60-1 (nth 4 sm))
-         (er (xa-air-uiv2-rw-edges blocks 0 nb hname sel-pos sel-nm valtbl euler 0 (map) (map)))
-         (add-m0 (nth 0 er)) (tm-m (nth 1 er)) (tid0 (nth 2 er))
+         (nid0 (if (fx> nb edg-nid) nb edg-nid))
+         (er (xa-air-uiv2-rw-edges-ex blocks 0 nb hname sel-pos sel-nm valtbl euler body-set (xa-air-fn-blkidx fn) 0 (map) (map) nil (map) 0 nid0))
+         (add-m0 (nth 0 er)) (tm-m (nth 1 er)) (tid0 (nth 2 er)) (new-blks (nth 3 er)) (nid1 (nth 4 er))
          (pre-b (xa-air-opt-dp-idom-at idom hbid)) (hblk (vec-ref blocks hbid)) (hiv (xa-air-blk-insts hblk))
          (hr (if (and (not (null body-ks)) (not (null pre-b)) (not (fx= pre-b hbid)))
                (xa-air-uiv2-hoist-inv-fix hiv 0 (vec-len hiv) pre-b hbid valtbl euler shl-by-p
@@ -2359,9 +2338,10 @@
                   (xa-air-r2-apply-edits blocks 0 nb (xa-air-uiv2-sub-blks body-ks blocks hsub (map)) nil)))
          (add-m (if (null (nth 0 hc)) add-m0 (put add-m0 pre-b (xa-append-fast (get add-m0 pre-b) (reverse (nth 0 hc))))))
          (br (xa-air-uiv2-rw-blks blks0 0 nb hbid sel-pos sel-nm shl-by-p prep add-m tm-m valtbl (nth 2 hc) (nth 1 hr) nil))
-         (bv0 (car br)) (sub (cdr br))
-         (bv (if (fx= (map-len sub) 0) bv0 (xa-air-opt-apply-subst-blks bv0 0 nb sub nil))))
-    (cons (xa-air-opt-rebuild-fn-bi fn bv (xa-air-fn-blkidx fn)) f60-1)))
+         (bv0 (xa-air-uiv2-append-blks (car br) new-blks)) (sub (cdr br))
+         (nb1 (vec-len bv0))
+         (bv (if (fx= (map-len sub) 0) bv0 (xa-air-opt-apply-subst-blks bv0 0 nb1 sub nil))))
+    (list (if (null new-blks) (xa-air-opt-rebuild-fn-bi fn bv (xa-air-fn-blkidx fn)) (xa-air-opt-rebuild-fn fn bv)) f60-1 nid1)))
 ;; Hoists loop-invariant `(l.val.bits q)` (`q` a dominating `val (fix)` or `(attr k0/k1 "fix")` operand) from `H` to `pre-b`.
 (def- xa-air-uiv2-hoist-inv-fix ((iv vec) (i i64) (n i64) (pre-b i64) (hbid i64) valtbl idom shl-by-p fix-ops (tid i64) adds sub qseen)
   (if (fx>= i n) (list adds sub qseen tid)
@@ -2547,7 +2527,7 @@
       (if (has seen x) (xa-air-uiv2-loop-bfs (cdr wl) preds-m seen ks)
         (xa-air-uiv2-loop-bfs (xa-append-fast (xa-air-opt-dp-preds-at preds-m x) (cdr wl)) preds-m (put seen x t) (cons x ks))))))
 ;; Finds the first eligible loop header or fixnum join block in `rpo` and unboxes its selected params.
-(def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom euler be-m valtbl frefs inst-tgts (only-pos i64) excl-m f60-m inc-m vb-all lh-fed)
+(def- xa-air-uiv2-try-rpo (fn rpo all-ks (blocks vec) preds-m idom euler be-m valtbl frefs inst-tgts (only-pos i64) excl-m f60-m inc-m vb-all lh-fed (edg-nid i64))
   (if (null rpo)
     nil
     (let* ((h (car rpo))
@@ -2568,15 +2548,15 @@
                 (hot-gc (and raw-gc (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "sv-nomv"))))
                 (cm0 (if hot-gc (map) (xa-air-uiv2-cand-pos bps 0 frefs valtbl only-pos excl-m (map))))
                 (sel (xa-air-uiv2-pick-hdr bps h bn body-set all-ks blocks idom valtbl fn cm0 only-pos inc-m raw-gc)))
-           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed)
-             (xa-air-uiv2-apply-hdr fn blocks h bn body-ks sel valtbl idom euler f60-m))))
+           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed edg-nid)
+             (xa-air-uiv2-apply-hdr fn blocks h bn body-set body-ks sel valtbl idom euler f60-m edg-nid))))
         (is-join
          (let ((sel (xa-air-uiv2-pick-join bps 0 h bn all-ks blocks (vec-len blocks) valtbl euler frefs inc-m vb-all lh-fed nil)))
-           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed)
-             (xa-air-uiv2-apply-hdr fn blocks h bn nil sel valtbl idom euler f60-m))))
-        (t (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed))))))
-;; Runs up to `rem` unboxing rounds across eligible loop headers and fixnum joins, excluding slots in `excl-m`.
-(def xa-air-uiv2-rounds-ex (fn (rem i64) (only-pos i64) excl-m f60-m)
+           (if (null sel) (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed edg-nid)
+             (xa-air-uiv2-apply-hdr fn blocks h bn (map) nil sel valtbl idom euler f60-m edg-nid))))
+        (t (xa-air-uiv2-try-rpo fn (cdr rpo) all-ks blocks preds-m idom euler be-m valtbl frefs inst-tgts only-pos excl-m f60-m inc-m vb-all lh-fed edg-nid))))))
+;; Internal round loop threading monotonic edge-trampoline suffix cursor `edg-nid` across rounds for amortized O(1) naming.
+(def- xa-air-uiv2-rounds-loop (fn (rem i64) (only-pos i64) excl-m f60-m (edg-nid i64))
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0))
          (caps (xa-air-fn-caps fn)))
     (if (or (fx<= rem 0) (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-opt-has-handler-p blocks 0 nb)
@@ -2593,8 +2573,11 @@
                  (has-jv (and (fx< only-pos 0) (xa-air-uiv2-has-join-val-p blocks 1 nb be-m)))
                  (vb-all (if has-jv (xa-air-uiv2-vb-all-map rpo blocks (map)) (map)))
                  (lh-fed (if (and has-jv (xa-air-r2-has-lh-p blocks 0 nb)) (xa-air-uiv2-lh-fed-map blocks nb) (map)))
-                 (hit (xa-air-uiv2-try-rpo fn rpo rpo blocks preds-m idom euler be-m (xa-air-fn-valtbl fn) frefs it only-pos excl-m f60-m inc-m vb-all lh-fed)))
-            (if (null hit) (cons fn f60-m) (xa-air-uiv2-rounds-ex (car hit) (fx- rem 1) only-pos excl-m (cdr hit)))))))))
+                 (hit (xa-air-uiv2-try-rpo fn rpo rpo blocks preds-m idom euler be-m (xa-air-fn-valtbl fn) frefs it only-pos excl-m f60-m inc-m vb-all lh-fed edg-nid)))
+            (if (null hit) (cons fn f60-m) (xa-air-uiv2-rounds-loop (nth 0 hit) (fx- rem 1) only-pos excl-m (nth 1 hit) (nth 2 hit)))))))))
+;; Runs up to `rem` unboxing rounds across eligible loop headers and fixnum joins, excluding slots in `excl-m`.
+(def xa-air-uiv2-rounds-ex (fn (rem i64) (only-pos i64) excl-m f60-m)
+  (xa-air-uiv2-rounds-loop fn rem only-pos excl-m f60-m 0))
 (def- xa-air-uiv2-rounds (fn (rem i64) (only-pos i64) f60-m) (xa-air-uiv2-rounds-ex fn rem only-pos (map) f60-m))
 ;; Generalized `-O2` `val (fix)` loop-header + fixnum-join unboxing returning `(new-fn . f60-seed)`.
 (def xa-air-opt-uiv2-fn-ex (fn) (xa-air-uiv2-rounds fn 10 -1 (map)))

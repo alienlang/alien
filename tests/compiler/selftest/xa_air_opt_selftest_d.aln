@@ -440,7 +440,225 @@
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "clo_noattr" "h.clo.new") 1) "sroa-clo-no-attr-untouched")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "clo_esc" "h.clo.new") 1) "sroa-clo-returned-kept")
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "clo_st" "h.clo.new") 1) "sroa-clo-stored-kept"))
-          (reverse (xa-air-sroa-bx-selftest)))))))
+          (append (xa-air-uiv2-split-selftest) (reverse (xa-air-sroa-bx-selftest))))))))
+
+;; Count instructions with opcode `op` inside a single named AIR block `bname` of `fn`, or -1 if absent.
+(def- xa-air-uiv2-st-blk-ops ((blks vec) (i i64) (n i64) (bname str) (op str)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((equal (str (xa-air-blk-name (vec-ref blks i))) bname)
+     (let ((iv (xa-air-blk-insts (vec-ref blks i))))
+       (xa-air-uiv2-st-count-op iv 0 (vec-len iv) op 0)))
+    (t (xa-air-uiv2-st-blk-ops blks (fx+ i 1) n bname op))))
+
+;; Count instructions matching `op` in instruction vector `iv[i..n)`.
+(def- xa-air-uiv2-st-count-op ((iv vec) (i i64) (n i64) (op str) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (xa-air-uiv2-st-count-op iv (fx+ i 1) n op
+      (if (equal (str (xa-air-inst-op (vec-ref iv i))) op) (fx+ acc 1) acc))))
+
+;; Count blocks whose name starts with `pfx` in `blks[i..n)`.
+(def- xa-air-uiv2-st-count-pfx ((blks vec) (i i64) (n i64) (pfx str) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((nm (str (xa-air-blk-name (vec-ref blks i)))))
+      (xa-air-uiv2-st-count-pfx blks (fx+ i 1) n pfx
+        (if (and (fx>= (len nm) (len pfx)) (string-eq-at nm 0 pfx)) (fx+ acc 1) acc)))))
+
+;; True when terminator of named block `bname` in `blks[i..n)` directly targets block `tgt`.
+(def- xa-air-uiv2-st-term-has-p ((blks vec) (i i64) (n i64) (bname str) (tgt str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (str (xa-air-blk-name (vec-ref blks i))) bname)
+     (let ((tm (xa-air-blk-term (vec-ref blks i))))
+       (if (null tm) nil (xa-air-uiv2-st-ops-tgt-p (xa-air-term-args tm) tgt))))
+    (t (xa-air-uiv2-st-term-has-p blks (fx+ i 1) n bname tgt))))
+
+;; True when terminator operand list `ops` contains a `blk-ref` or `sw-arm` targeting `tgt`.
+(def- xa-air-uiv2-st-ops-tgt-p (ops (tgt str)) -> bool
+  (if (null ops)
+    nil
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+      (cond
+        ((and (eq tg 'blk-ref) (equal (str (xa-air-v-op-arg1 op)) tgt)) t)
+        ((and (eq tg 'sw-arm) (equal (str (xa-air-v-op-arg1 (nth 2 op))) tgt)) t)
+        (t (xa-air-uiv2-st-ops-tgt-p (cdr ops) tgt))))))
+
+;; Return the target block name of `sw-arm` matching integer key `key` (or `default` when `key < 0`) in `ops`, or "".
+(def- xa-air-uiv2-st-sw-tgt (ops (key i64)) -> str
+  (if (null ops)
+    ""
+    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+      (cond
+        ((and (fx< key 0) (eq tg 'blk-ref)) (str (xa-air-v-op-arg1 op)))
+        ((and (fx>= key 0) (eq tg 'sw-arm)
+              (let ((k1 (nth 1 op))) (equal (if (pairp k1) (xa-air-v-op-arg1 k1) k1) key)))
+         (str (xa-air-v-op-arg1 (nth 2 op))))
+        (t (xa-air-uiv2-st-sw-tgt (cdr ops) key))))))
+
+;; True when named block `bname` in `blks[i..n)` starts with `(l.val.bits <src-var>)`.
+(def- xa-air-uiv2-st-first-vb-p ((blks vec) (i i64) (n i64) (bname str) (src-var str)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (str (xa-air-blk-name (vec-ref blks i))) bname)
+     (let ((iv (xa-air-blk-insts (vec-ref blks i))))
+       (if (fx<= (vec-len iv) 0)
+         nil
+         (let* ((ins (vec-ref iv 0)) (as (xa-air-inst-args ins)))
+           (and (equal (str (xa-air-inst-op ins)) "l.val.bits")
+                (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)
+                (equal (str (xa-air-v-op-arg1 (car as))) src-var))))))
+    (t (xa-air-uiv2-st-first-vb-p blks (fx+ i 1) n bname src-var))))
+
+;; Self-test: `xa-air-opt-uiv2-fn-ex` splits multi-target `br` and `switch` entry edges onto dedicated `uiv2_edg_*`
+;; trampolines with `nb`-seeded monotonic collision-free naming, 0 `l.sar` in predecessors, exact case-key & value
+;; routing, and unsplit in-loop conditional backedges.
+(def- xa-air-uiv2-split-selftest ()
+  (let* ((src (cat "(air-module st_uiv2_split\n"
+                   "  (func f ((n i64) (lim i64) (acc0 val (fix))) -> (val)\n"
+                   "    (attrs (effects div) loop-opt)\n"
+                   "    (block entry ((n i64) (lim i64) (acc0 val (fix)))\n"
+                   "      (jump hot (i 0) acc0))\n"
+                   "    (block hot ((i i64) (ha val (fix)))\n"
+                   "      (= (c0 b1) (l.lt i lim))\n"
+                   "      (br c0 hbd (tail i ha)))\n"
+                   "    (block hbd ()\n"
+                   "      (= (hb i64) (l.val.bits ha))\n"
+                   "      (= (hb1 i64) (l.add hb (i 32)))\n"
+                   "      (= (ha1 val) (l.fix.word hb1) (attr tag0 t))\n"
+                   "      (= (i1 i64) (l.add i (i 4)))\n"
+                   "      (jump hot i1 ha1))\n"
+                   "    (block tail ((j i64) (ta val (fix)))\n"
+                   "      (attrs loop-header)\n"
+                   "      (= (c1 b1) (l.lt j n))\n"
+                   "      (br c1 tbd ex))\n"
+                   "    (block tbd ()\n"
+                   "      (= (tb i64) (l.val.bits ta))\n"
+                   "      (= (tb1 i64) (l.add tb (i 8)))\n"
+                   "      (= (ta1 val) (l.fix.word tb1) (attr tag0 t))\n"
+                   "      (= (j1 i64) (l.add j (i 1)))\n"
+                   "      (= (c2 b1) (l.lt j1 n))\n"
+                   "      (br c2 (tail j1 ta1) (ex2 ta1)))\n"
+                   "    (block ex ()\n"
+                   "      (ret ta))\n"
+                   "    (block ex2 ((r val (fix)))\n"
+                   "      (ret r)))\n"
+                   "  (func sw_split ((k i64) (n i64) (a0 val (fix)) (a1 val (fix))) -> (val)\n"
+                   "    (attrs (effects div) loop-opt)\n"
+                   "    (block entry ((k i64) (n i64) (a0 val (fix)) (a1 val (fix)))\n"
+                   "      (switch k ((i 0) (tail (i 0) a0)) ((i 1) (tail (i 0) a1)) (default uiv2_edg_5)))\n"
+                   "    (block uiv2_edg_5 ()\n"
+                   "      (ret a0))\n"
+                   "    (block tail ((j i64) (ta val (fix)))\n"
+                   "      (attrs loop-header)\n"
+                   "      (= (c1 b1) (l.lt j n))\n"
+                   "      (br c1 tbd ex))\n"
+                   "    (block tbd ()\n"
+                   "      (= (tb i64) (l.val.bits ta))\n"
+                   "      (= (tb1 i64) (l.add tb (i 8)))\n"
+                   "      (= (ta1 val) (l.fix.word tb1) (attr tag0 t))\n"
+                   "      (= (j1 i64) (l.add j (i 1)))\n"
+                   "      (jump tail j1 ta1))\n"
+                   "    (block ex ()\n"
+                   "      (ret ta)))\n"
+                   "  (func multi_rnd ((c b1) (d b1) (n i64) (a0 val (fix)) (a1 val (fix))) -> (val)\n"
+                   "    (attrs (effects div) loop-opt)\n"
+                   "    (block entry ((c b1) (d b1) (n i64) (a0 val (fix)) (a1 val (fix)))\n"
+                   "      (br c (lp1 (i 0) a0) d1))\n"
+                   "    (block d1 ()\n"
+                   "      (br d (lp2 (i 0) a1) uiv2_edg_11))\n"
+                   "    (block uiv2_edg_11 ()\n"
+                   "      (br c uiv2_edg_12 ex0))\n"
+                   "    (block uiv2_edg_12 ()\n"
+                   "      (ret a1))\n"
+                   "    (block ex0 ()\n"
+                   "      (ret a0))\n"
+                   "    (block lp1 ((j1 i64) (t1 val (fix)))\n"
+                   "      (attrs loop-header)\n"
+                   "      (= (k1 b1) (l.lt j1 n))\n"
+                   "      (br k1 b1 ex1))\n"
+                   "    (block b1 ()\n"
+                   "      (= (v1 i64) (l.val.bits t1))\n"
+                   "      (= (v1n i64) (l.add v1 (i 8)))\n"
+                   "      (= (t1n val) (l.fix.word v1n) (attr tag0 t))\n"
+                   "      (= (j1n i64) (l.add j1 (i 1)))\n"
+                   "      (jump lp1 j1n t1n))\n"
+                   "    (block ex1 ()\n"
+                   "      (ret t1))\n"
+                   "    (block lp2 ((j2 i64) (t2 val (fix)))\n"
+                   "      (attrs loop-header)\n"
+                   "      (= (k2 b1) (l.lt j2 n))\n"
+                   "      (br k2 b2 ex2))\n"
+                   "    (block b2 ()\n"
+                   "      (= (v2 i64) (l.val.bits t2))\n"
+                   "      (= (v2n i64) (l.add v2 (i 16)))\n"
+                   "      (= (t2n val) (l.fix.word v2n) (attr tag0 t))\n"
+                   "      (= (j2n i64) (l.add j2 (i 1)))\n"
+                   "      (jump lp2 j2n t2n))\n"
+                   "    (block ex2 ()\n"
+                   "      (ret t2))))\n"))
+         (pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr)
+      (list (cat "uiv2-split-parse: " (str (cdr pr))))
+      (let* ((m0 (cdr pr))
+             (v0 (xa-air-verify-mod m0))
+             (f0 (nth 0 (xa-air-mod-funcs m0)))
+             (s0 (nth 1 (xa-air-mod-funcs m0)))
+             (r0 (nth 2 (xa-air-mod-funcs m0)))
+             (f1 (car (xa-air-opt-uiv2-fn-ex f0)))
+             (s1 (car (xa-air-opt-uiv2-fn-ex s0)))
+             (r1 (car (xa-air-opt-uiv2-fn-ex r0)))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1 s1 r1) (xa-air-mod-attrs m0)))
+             (v1 (xa-air-verify-mod m1))
+             (bs (xa-air-fn-blocks f1)) (nb (vec-len bs))
+             (ss (xa-air-fn-blocks s1)) (ns (vec-len ss))
+             (rs (xa-air-fn-blocks r1)) (nr (vec-len rs))
+             (sw-ops (xa-air-term-args (xa-air-blk-term (vec-ref ss 0))))
+             (t-c0 (xa-air-uiv2-st-sw-tgt sw-ops 0))
+             (t-c1 (xa-air-uiv2-st-sw-tgt sw-ops 1))
+             (t-df (xa-air-uiv2-st-sw-tgt sw-ops -1)))
+        (xa-air-opt-licm-st-fails
+          (list
+            (xa-air-opt-licm-st-check (not (null (car v0))) "uiv2-split-in-verify")
+            (xa-air-opt-licm-st-check (not (null (car v1))) "uiv2-split-out-verify")
+            (xa-air-opt-licm-st-check (fx= (xa-air-uiv2-st-blk-ops bs 0 nb "hot" "l.sar") 0) "uiv2-split-hot-zero-sar")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-uiv2-st-count-pfx bs 0 nb "uiv2_edg_" 0) 1)
+                                           (fx= (xa-air-uiv2-st-blk-ops bs 0 nb "uiv2_edg_7" "l.sar") 1))
+              "uiv2-split-single-trampoline-with-sar")
+            (xa-air-opt-licm-st-check (and (xa-air-uiv2-st-term-has-p bs 0 nb "hot" "uiv2_edg_7")
+                                           (not (xa-air-uiv2-st-term-has-p bs 0 nb "hot" "tail"))
+                                           (xa-air-uiv2-st-term-has-p bs 0 nb "uiv2_edg_7" "tail")
+                                           (xa-air-uiv2-st-term-has-p bs 0 nb "tbd" "tail"))
+              "uiv2-split-exact-br-and-backedge-routing")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-uiv2-st-blk-ops ss 0 ns "entry" "l.sar") 0)
+                                           (fx= (xa-air-uiv2-st-count-pfx ss 0 ns "uiv2_edg_" 0) 3)
+                                           (fx= (xa-air-uiv2-st-blk-ops ss 0 ns "uiv2_edg_5" "l.sar") 0)
+                                           (equal t-df "uiv2_edg_5")
+                                           (equal t-c0 "uiv2_edg_6")
+                                           (equal t-c1 "uiv2_edg_7")
+                                           (fx= (xa-air-uiv2-st-blk-ops ss 0 ns "uiv2_edg_6" "l.sar") 1)
+                                           (fx= (xa-air-uiv2-st-blk-ops ss 0 ns "uiv2_edg_7" "l.sar") 1)
+                                           (xa-air-uiv2-st-first-vb-p ss 0 ns "uiv2_edg_6" "a0")
+                                           (xa-air-uiv2-st-first-vb-p ss 0 ns "uiv2_edg_7" "a1")
+                                           (xa-air-uiv2-st-term-has-p ss 0 ns "uiv2_edg_6" "tail")
+                                           (xa-air-uiv2-st-term-has-p ss 0 ns "uiv2_edg_7" "tail"))
+              "uiv2-split-switch-collision-and-exact-case-routing")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-uiv2-st-count-pfx rs 0 nr "uiv2_edg_" 0) 4)
+                                           (fx= (xa-air-uiv2-st-blk-ops rs 0 nr "uiv2_edg_11" "l.sar") 0)
+                                           (fx= (xa-air-uiv2-st-blk-ops rs 0 nr "uiv2_edg_12" "l.sar") 0)
+                                           (fx= (xa-air-uiv2-st-blk-ops rs 0 nr "uiv2_edg_13" "l.sar") 1)
+                                           (fx= (xa-air-uiv2-st-blk-ops rs 0 nr "uiv2_edg_14" "l.sar") 1)
+                                           (or (and (xa-air-uiv2-st-term-has-p rs 0 nr "entry" "uiv2_edg_13")
+                                                    (xa-air-uiv2-st-term-has-p rs 0 nr "uiv2_edg_13" "lp1")
+                                                    (xa-air-uiv2-st-term-has-p rs 0 nr "d1" "uiv2_edg_14")
+                                                    (xa-air-uiv2-st-term-has-p rs 0 nr "uiv2_edg_14" "lp2"))
+                                               (and (xa-air-uiv2-st-term-has-p rs 0 nr "entry" "uiv2_edg_14")
+                                                    (xa-air-uiv2-st-term-has-p rs 0 nr "uiv2_edg_14" "lp1")
+                                                    (xa-air-uiv2-st-term-has-p rs 0 nr "d1" "uiv2_edg_13")
+                                                    (xa-air-uiv2-st-term-has-p rs 0 nr "uiv2_edg_13" "lp2"))))
+              "uiv2-split-multi-round-collision-cursor"))
+          nil)))))
 
 ;; Self-test IR fixture part 1: looping HOF called with a capturing lambda (specialized), a zero-capture
 ;; function (specialized), a non-`loop-opt` caller (untouched), and a wrong-arity HOF (untouched).
