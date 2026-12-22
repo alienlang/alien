@@ -42,6 +42,212 @@
                             (and (fx<= (fx+ c (len want0)) (len hdr)) (equal (sub hdr c (fx+ c (len want0))) want0)))))))
         (gelu-clamp-good hdr (fx+ j 1) (if ok (fx+ acc 1) acc))))))
 
+;; Extracts the C-escaped body slice for entry name inside RT_CUDA_SM90A_WGMMA_PTX of hdr.
+(def- slice-sm90a-entry ((hdr str) (name str)) -> str
+  (let* ((m0 (string-find hdr "RT_CUDA_SM90A_WGMMA_PTX[]" 0))
+         (m1 (if (fx>= m0 0) (string-find hdr "RT_CUDA_SM89_WGMMA_FB_PTX[]" m0) -1))
+         (k0 (if (fx>= m0 0) (string-find hdr (cat ".visible .entry " name "(") m0) -1))
+         (k1 (if (fx>= k0 0) (string-find hdr ".visible .entry " (fx+ k0 16)) -1))
+         (lim (cond ((and (fx> k1 k0) (or (fx< m1 0) (fx< k1 m1))) k1) ((fx> m1 k0) m1) (t (len hdr)))))
+    (if (or (fx< k0 0) (and (fx>= m1 0) (fx>= k0 m1))) "" (sub hdr k0 lim))))
+
+;; Counts tightly sequenced 4-line GIR GELU clamp sites inside one C-escaped entry slice in O(N) using a bounded window:
+;;   setp.lt.f32 %tp0, R, 0fC1400000; -> selp.f32 %tf0, 0f00000000, <S>, %tp0;
+;;   -> mul.rn.f32 %tf1, R, %tf0; -> mov.f32 R, %tf1;
+(def- gir-gelu-clamp-strict ((body str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find body "setp.lt.f32 %tp0, " i)))
+    (if (fx< j 0) acc
+      (let* ((wlen (len body))
+             (wend (if (fx< (fx+ j 260) wlen) (fx+ j 260) wlen))
+             (win (sub body j wend))
+             (c (string-find win ", 0fC1400000;" 18))
+             (ok (and (fx> c 18) (fx< (fx- c 18) 20)
+                      (let* ((reg (sub win 18 c))
+                             (s1 (string-find win "selp.f32 %tf0, 0f00000000, " c))
+                             (s1e (if (and (fx> s1 c) (fx< (fx- s1 c) 40)) (string-find win ", %tp0;" s1) -1))
+                             (s2 (if (and (fx> s1e s1) (fx< (fx- s1e s1) 48))
+                                   (string-find win (cat "mul.rn.f32 %tf1, " reg ", %tf0;") s1e) -1))
+                             (s3 (if (and (fx> s2 s1e) (fx< (fx- s2 s1e) 32))
+                                   (string-find win (cat "mov.f32 " reg ", %tf1;") s2) -1)))
+                        (and (fx> s3 s2) (fx< (fx- s3 s2) 56))))))
+        (gir-gelu-clamp-strict body (fx+ j 18) (if ok (fx+ acc 1) acc))))))
+
+;; Counts tightly sequenced 2-line GIR ReLU sites inside one C-escaped entry slice in O(N) using a bounded window:
+;;   max.NaN.f32 %tf0, R, 0f00000000; -> mov.f32 R, %tf0;
+(def- gir-relu-strict ((body str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find body "max.NaN.f32 %tf0, " i)))
+    (if (fx< j 0) acc
+      (let* ((wlen (len body))
+             (wend (if (fx< (fx+ j 120) wlen) (fx+ j 120) wlen))
+             (win (sub body j wend))
+             (c (string-find win ", 0f00000000;" 18))
+             (ok (and (fx> c 18) (fx< (fx- c 18) 20)
+                      (let* ((reg (sub win 18 c))
+                             (m1 (string-find win (cat "mov.f32 " reg ", %tf0;") c)))
+                        (and (fx> m1 c) (fx< (fx- m1 c) 40))))))
+        (gir-relu-strict body (fx+ j 18) (if ok (fx+ acc 1) acc))))))
+
+;; Extracts destination register written by "mov.<ty> DST, <src>;" immediately after needle at or after start in body, or "".
+(def- find-mov-dst-after ((body str) (start i64) (needle str) (mov-pfx str) (src-tok str)) -> str
+  (let ((p (if (fx>= start 0) (string-find body needle start) -1)))
+    (if (fx< p 0) ""
+      (let* ((wend (if (fx< (fx+ p 160) (len body)) (fx+ p 160) (len body)))
+             (win (sub body p wend))
+             (m (string-find win mov-pfx 0))
+             (c (if (fx>= m 0) (string-find win (cat ", " src-tok ";") (fx+ m (len mov-pfx))) -1)))
+        (if (and (fx>= m 0) (fx> c (fx+ m (len mov-pfx))))
+          (sub win (fx+ m (len mov-pfx)) c)
+          "")))))
+
+;; Extracts destination register written by "<pfx>DST<suf>" within one PTX statement in s, or "".
+(def- find-stmt-dst ((s str) (pfx str) (suf str)) -> str
+  (let ((m (string-find s pfx 0)))
+    (if (fx< m 0) ""
+      (let* ((ds (fx+ m (len pfx)))
+             (c (string-find s suf ds))
+             (tok (if (fx> c ds) (sub s ds c) "")))
+        (if (and (fx> (len tok) 0) (not (s/contains tok ";")) (not (s/contains tok "\n")))
+          tok
+          "")))))
+
+;; Verifies 2-stage K double-buffering dataflow (dk0/dk1, mbk0/mbk1, wait->same dkbase!=%trdu0->WGMMA B-desc, prefetch pairing).
+(def- check-attn-k2-dataflow? ((bd str) (k0-off i64) (k1-off i64)) -> bool
+  (let* ((p-mb (string-find bd ", mbar;" 0))
+         (dk0 (find-mov-dst-after bd 0 (cat ", " (str (fxshr k0-off 4)) ";") "mov.u64 " "%trdu0"))
+         (dk1 (find-mov-dst-after bd 0 (cat ", " (str (fxshr k1-off 4)) ";") "mov.u64 " "%trdu0"))
+         (mbk0 (find-mov-dst-after bd p-mb ", 8;" "mov.u32 " "%tru0"))
+         (mbk1 (find-mov-dst-after bd p-mb ", 16;" "mov.u32 " "%tru0"))
+         (w1 (if (fx> (len mbk1) 0) (string-find bd (cat "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [" mbk1 "]") 0) -1))
+         (w0 (if (fx> (len mbk0) 0) (string-find bd (cat "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [" mbk0 "]") 0) -1))
+         (w1-end (let ((cap (if (fx< (fx+ w1 360) (len bd)) (fx+ w1 360) (len bd))))
+                   (if (and (fx> w0 w1) (fx< w0 cap)) w0 cap)))
+         (p-wf (if (fx>= w0 0) (string-find bd "wgmma.fence.sync.aligned;" w0) -1))
+         (w0-end (let ((cap (if (fx< (fx+ w0 360) (len bd)) (fx+ w0 360) (len bd))))
+                   (if (and (fx> p-wf w0) (fx< p-wf cap)) p-wf cap)))
+         (w1-win (if (fx>= w1 0) (sub bd w1 w1-end) ""))
+         (w0-win (if (fx>= w0 0) (sub bd w0 w0-end) ""))
+         (dst1 (if (fx> (len dk1) 0) (find-stmt-dst w1-win "mov.u64 " (cat ", " dk1 ";")) ""))
+         (dst0 (if (fx> (len dk0) 0) (find-stmt-dst w0-win "mov.u64 " (cat ", " dk0 ";")) ""))
+         (wg-win (if (fx>= p-wf 0) (sub bd p-wf (if (fx< (fx+ p-wf 1100) (len bd)) (fx+ p-wf 1100) (len bd))) ""))
+         (p-b (if (fx> (len dst1) 0) (string-find wg-win (cat ", " dst1 ", 0;") 0) -1))
+         (b-lo (if (fx>= p-b 24) (fx- p-b 24) 0))
+         (b-pre (if (fx>= p-b 0) (sub wg-win b-lo p-b) ""))
+         (b-op (string-find b-pre "add.u64 " 0))
+         (bdesc (if (fx>= b-op 0) (sub b-pre (fx+ b-op 8) (len b-pre)) ""))
+         (p-mma (if (fx>= p-b 0) (string-find wg-win "wgmma.mma_async.sync.aligned." p-b) -1))
+         (e-mma (if (fx>= p-mma 0) (string-find wg-win ";" p-mma) -1))
+         (mma-ln (if (fx> e-mma p-mma) (sub wg-win p-mma (fx+ e-mma 1)) ""))
+         (p-ab (string-find mma-ln "}, " 0))
+         (ab-ops (if (fx>= p-ab 0) (s/split-str (sub mma-ln (fx+ p-ab 3) (len mma-ln)) ", ") nil))
+         (adesc (if (fx>= (length ab-ops) 2) (at ab-ops 0) ""))
+         (bop (if (fx>= (length ab-ops) 2) (at ab-ops 1) ""))
+         (p-bs (if (fx>= w0 0) (string-find bd "bar.sync 0;" w0) -1))
+         (pf-win (if (fx>= p-bs 0) (sub bd p-bs (if (fx< (fx+ p-bs 3600) (len bd)) (fx+ p-bs 3600) (len bd))) ""))
+         (pf0 (if (fx> (len mbk0) 0) (string-find pf-win (cat "mbarrier.arrive.expect_tx.shared::cta.b64 _, [" mbk0 "]") 0) -1))
+         (pf1 (if (fx> (len mbk1) 0) (string-find pf-win (cat "mbarrier.arrive.expect_tx.shared::cta.b64 _, [" mbk1 "]") 0) -1))
+         (pf0-sub (if (fx>= pf0 0) (sub pf-win pf0 (if (fx< (fx+ pf0 900) (len pf-win)) (fx+ pf0 900) (len pf-win))) ""))
+         (pf1-sub (if (fx>= pf1 0) (sub pf-win pf1 (if (fx< (fx+ pf1 900) (len pf-win)) (fx+ pf1 900) (len pf-win))) "")))
+    (and (fx>= p-mb 0)
+         (fx> (len dk0) 0) (fx> (len dk1) 0) (not (equal dk0 dk1))
+         (fx> (len mbk0) 0) (fx> (len mbk1) 0) (not (equal mbk0 mbk1))
+         (fx> (len dst1) 0) (equal dst1 dst0) (not (equal dst1 "%trdu0"))
+         (not (s/contains w1-win (cat ", " dk0 ";")))
+         (not (s/contains w0-win (cat ", " dk1 ";")))
+         (fx> (len bdesc) 0) (fx> (len adesc) 0) (not (equal adesc bdesc)) (equal bop bdesc)
+         (s/contains mma-ln (cat "}, " adesc ", " bdesc ", "))
+         (fx>= pf0 0) (fx>= pf1 0)
+         (s/contains pf0-sub (cat ", " (str k0-off) ";"))
+         (s/contains pf0-sub (cat "], [" mbk0 "];"))
+         (s/contains pf1-sub (cat ", " (str k1-off) ";"))
+         (s/contains pf1-sub (cat "], [" mbk1 "];")))))
+
+;; Counts setp.gtu.f32 statements in body whose third operand ends with imm-tok (e.g. "0fFF000000;").
+(def- count-setp-gtu-imm ((body str) (imm-tok str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find body "setp.gtu.f32 " pos)))
+    (if (fx< i 0) acc
+      (let* ((e (string-find body ";" i))
+             (ln (if (fx> e i) (sub body i (fx+ e 1)) "")))
+        (count-setp-gtu-imm body imm-tok (fx+ i 13) (if (s/contains ln imm-tok) (fx+ acc 1) acc))))))
+
+;; Verifies all 9 converted sm_90a 1-WG attention kernels (38 max.NaN.f32, 4 setp.gtu, 0 setp.gt, 2-stage K dataflow).
+(def- check-sm90a-gir-attns! ((hdr str) (specs (list any))) -> bool
+  (if (null specs)
+    t
+    (let* ((sp (car specs))
+           (nm (nth 0 sp))
+           (k0-off (nth 1 sp))
+           (k1-off (fx* 2 k0-off))
+           (bd (slice-sm90a-entry hdr nm))
+           (p-tma0 (string-find bd "cp.async.bulk.tensor.3d." 0))
+           (p-wq (if (fx>= p-tma0 0) (string-find bd "mbarrier.try_wait.parity." p-tma0) -1))
+           (p-wk (if (fx>= p-wq 0) (string-find bd "mbarrier.try_wait.parity." (fx+ p-wq 20)) -1))
+           (p-wg (if (fx>= p-wk 0) (string-find bd "wgmma.mma_async.sync.aligned." p-wk) -1))
+           (p-bs (if (fx>= p-wg 0) (string-find bd "bar.sync 0;" p-wg) -1))
+           (p-pf (if (fx>= p-bs 0) (string-find bd "cp.async.bulk.tensor.3d." p-bs) -1)))
+      (check! (cat nm ": 38 max.NaN, 4 setp.gtu, 0 setp.gt, 4 mbar.init, 2-stage K dataflow")
+              (and (fx= (count-occ bd "max.NaN.f32 " 0 0) 38)
+                   (fx= (count-occ bd "setp.gtu.f32 " 0 0) 4)
+                   (fx= (count-setp-gtu-imm bd ", 0fFF000000;" 0 0) 2)
+                   (fx= (count-setp-gtu-imm bd ", 0f00000000;" 0 0) 2)
+                   (fx= (count-occ bd "setp.gt.f32 " 0 0) 0)
+                   (fx= (count-occ bd "mbarrier.init.shared::cta.b64" 0 0) 4)
+                   (fx>= p-tma0 0) (fx> p-wq p-tma0) (fx> p-wk p-wq) (fx> p-wg p-wk) (fx> p-bs p-wg) (fx> p-pf p-bs)
+                   (check-attn-k2-dataflow? bd k0-off k1-off)))
+      (check-sm90a-gir-attns! hdr (cdr specs)))))
+
+;; Verifies all 5 converted sm_90a grouped GEMM kernels (128 ReLU max.NaN + 128 strict GELU clamp sites each).
+(def- check-sm90a-gir-gemms! ((hdr str) (names (list str))) -> bool
+  (if (null names)
+    t
+    (let* ((nm (car names)) (bd (slice-sm90a-entry hdr nm)))
+      (check! (cat nm ": 128 strict GIR ReLU max.NaN.f32, 0 plain ReLU max.f32, 128 strict GIR GELU 0fC1400000 clamps")
+              (and (fx= (gir-relu-strict bd 0 0) 128)
+                   (fx= (count-occ bd "max.NaN.f32 " 0 0) 128)
+                   (fx= (count-occ bd "max.f32 " 0 0) 256)
+                   (fx= (count-occ bd ", 0fC2FC0000;" 0 0) 256)
+                   (fx= (gir-gelu-clamp-strict bd 0 0) 128)
+                   (fx= (count-occ bd "0fC1400000" 0 0) 128)))
+      (check-sm90a-gir-gemms! hdr (cdr names)))))
+
+;; Verifies negative mutants on gir-gelu-clamp-strict, gir-relu-strict, and check-attn-k2-dataflow? fail closed.
+(def- check-gir-pin-mutants! () -> bool
+  (let* ((good-g "setp.lt.f32 %tp0, %vf5, 0fC1400000;\\n\"\n    \"selp.f32 %tf0, 0f00000000, %vf11, %tp0;\\n\"\n    \"mul.rn.f32 %tf1, %vf5, %tf0;\\n\"\n    \"mov.f32 %vf5, %tf1;\\n\"")
+        (bad-reg "setp.lt.f32 %tp0, %vf5, 0fC1400000;\\n\"\n    \"selp.f32 %tf0, 0f00000000, %vf11, %tp0;\\n\"\n    \"mul.rn.f32 %tf1, %vf6, %tf0;\\n\"\n    \"mov.f32 %vf5, %tf1;\\n\"")
+        (bad-mov "setp.lt.f32 %tp0, %vf5, 0fC1400000;\\n\"\n    \"selp.f32 %tf0, 0f00000000, %vf11, %tp0;\\n\"\n    \"mul.rn.f32 %tf1, %vf5, %tf0;\\n\"\n    \"mov.f32 %vf6, %tf1;\\n\"")
+        (bad-pred "setp.lt.f32 %tp0, %vf5, 0fC1400000;\\n\"\n    \"selp.f32 %tf0, 0f00000000, %vf11, %tp1;\\n\"\n    \"mul.rn.f32 %tf1, %vf5, %tf0;\\n\"\n    \"mov.f32 %vf5, %tf1;\\n\"")
+        (good-r "max.NaN.f32 %tf0, %vf5, 0f00000000;\\n\"\n    \"mov.f32 %vf5, %tf0;\\n\"")
+        (bad-r "max.f32 %tf0, %vf5, 0f00000000;\\n\"\n    \"mov.f32 %vf5, %tf0;\\n\"")
+        (k2-hdr (cat "add.u64 %trdu0, %vrdu33, 512;\nmov.u64 %vrdu34, %trdu0;\n"
+                     "add.u64 %trdu0, %vrdu33, 1024;\nmov.u64 %vrdu35, %trdu0;\n"
+                     "mov.u64 %trdu0, mbar;\n"
+                     "add.u32 %tru0, %vru7, 8;\nmov.u32 %vru8, %tru0;\n"
+                     "add.u32 %tru0, %vru7, 16;\nmov.u32 %vru9, %tru0;\n"))
+        (k2-tail (cat "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [%vru8], %vru15, 10000000;\nmov.u64 %vrdu36, %vrdu34;\n"
+                      "wgmma.fence.sync.aligned;\nadd.u64 %trdu0, %vrdu33, 0;\nadd.u64 %trdu1, %vrdu36, 0;\n"
+                      "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%ra_s_0}, %trdu0, %trdu1, 0, 1, 1, 0, 0;\n"
+                      "bar.sync 0;\nmbarrier.arrive.expect_tx.shared::cta.b64 _, [%vru8], %tru0;\nadd.u32 %tru0, %vru6, 8192;\n], [%vru8];\n"
+                      "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%vru9], %tru0;\nadd.u32 %tru0, %vru6, 16384;\n], [%vru9];\n"))
+        (good-k2 (cat k2-hdr "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [%vru9], %vru16, 10000000;\nmov.u64 %vrdu36, %vrdu35;\n" k2-tail))
+        (bad-k2 (cat k2-hdr "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [%vru9], %vru16, 10000000;\nmov.u64 %vrdu36, %vrdu34;\n" k2-tail))
+        (bad-k2-dst (cat k2-hdr "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [%vru9], %vru16, 10000000;\nmov.u64 %trdu0, %vrdu35;\n" k2-tail))
+        (bad-k2-swap (cat k2-hdr "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [%vru9], %vru16, 10000000;\nmov.u64 %vrdu36, %vrdu35;\n"
+                          "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [%vru8], %vru15, 10000000;\nmov.u64 %vrdu36, %vrdu34;\n"
+                          "wgmma.fence.sync.aligned;\nadd.u64 %trdu0, %vrdu33, 0;\nadd.u64 %trdu1, %vrdu36, 0;\n"
+                          "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%ra_s_0}, %trdu1, %trdu0, 0, 1, 1, 0, 0;\n"
+                          "bar.sync 0;\nmbarrier.arrive.expect_tx.shared::cta.b64 _, [%vru8], %tru0;\nadd.u32 %tru0, %vru6, 8192;\n], [%vru8];\n"
+                          "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%vru9], %tru0;\nadd.u32 %tru0, %vru6, 16384;\n], [%vru9];\n")))
+    (check! "GIR GELU/ReLU/K2 strict scanners accept valid and reject mutants (incl. %tp1, dk1->dk0, %trdu0 dst, swapped A/B)"
+            (and (fx= (gir-gelu-clamp-strict good-g 0 0) 1)
+                 (fx= (gir-gelu-clamp-strict bad-reg 0 0) 0)
+                 (fx= (gir-gelu-clamp-strict bad-mov 0 0) 0)
+                 (fx= (gir-gelu-clamp-strict bad-pred 0 0) 0)
+                 (fx= (gir-relu-strict good-r 0 0) 1)
+                 (fx= (gir-relu-strict bad-r 0 0) 0)
+                 (check-attn-k2-dataflow? good-k2 8192 16384)
+                 (not (check-attn-k2-dataflow? bad-k2 8192 16384))
+                 (not (check-attn-k2-dataflow? bad-k2-dst 8192 16384))
+                 (not (check-attn-k2-dataflow? bad-k2-swap 8192 16384))))))
+
 ;; Counts ReLU statements "@%p0 max.NaN.f32 R, R, 0f00000000;" (same register twice, zero operand) from i.
 (def- relu-good ((hdr str) (i i64) (acc i64)) -> i64
   (let ((j (string-find hdr "@%p0 max.NaN.f32 " i)))
@@ -72,10 +278,27 @@
                   (n-relu (count-occ hdr "@%p0 max.NaN.f32 " 0 0)))
               (and (fx> n-gelu 0) (fx= n-relu (fx/ n-gelu 2)) (fx= (relu-good hdr 0 0) n-relu)
                    (not (s/contains hdr "@%p0 max.f32 ")))))
+    (check-gir-pin-mutants!)
+    (check-sm90a-gir-attns! hdr
+      '(("alien_sm90a_jag_attn_fwd_bf16_bf16_d64"  8192)
+        ("alien_sm90a_jag_attn_fwd_bf16_bf16_d192" 24576)
+        ("alien_sm90a_jag_attn_fwd_bf16_bf16_d256" 32768)
+        ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d64"  4096)
+        ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d192" 12288)
+        ("alien_sm90a_jag_attn_fwd_e4m3_bf16_d256" 16384)
+        ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d64"  4096)
+        ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d192" 12288)
+        ("alien_sm90a_jag_attn_fwd_e4m3_e4m3_d256" 16384)))
+    (check-sm90a-gir-gemms! hdr
+      '("alien_sm90a_grouped_gemm_bf16_bf16" "alien_sm90a_grouped_gemm_bf16_f32"
+        "alien_sm90a_grouped_gemm_e4m3_bf16" "alien_sm90a_grouped_gemm_e4m3_f32"
+        "alien_sm90a_grouped_gemm_e4m3_e4m3"))
     (check! "Grouped GEMM epilogue GELU clamps large negative inputs to 0 (0fC1400000) at every GELU site"
             (let ((n-gelu (count-occ hdr "L_ACT_GELU_" 0 0))
-                  (n-clamp (count-occ hdr ", 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;" 0 0)))
-              (and (fx> n-gelu 0) (fx= n-clamp (fx/ n-gelu 2)) (fx= (count-occ hdr "0fC1400000" 0 0) n-clamp)
+                  (n-clamp (count-occ hdr ", 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;" 0 0))
+                  (n-gir (gir-gelu-clamp-strict hdr 0 0)))
+              (and (fx> (fx+ n-clamp n-gir) 0) (fx= n-gir 640) (fx= n-clamp (fx/ n-gelu 2))
+                   (fx= (count-occ hdr "0fC1400000" 0 0) (fx+ n-clamp n-gir))
                    (fx= (gelu-clamp-good hdr 0 0) n-clamp))))
     (check! "FA3 persistent setup guards B*H and B*H*nqt <= 2^31-1 before u32 truncation"
             (and (s/contains hdr "mul.lo.u64 %rd_t0, %rd_B, %rd_H; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;")
@@ -2426,12 +2649,17 @@
                       (if (not eok) (progn (relay "  [dis] " (str (at r-dis 1))) (relay "  [clr] " (str (at r-clr 1)))) nil)
                       eok)))
          (ok3 (and ok2b
-                   (run-step! "build 2B-aligned odd-N=65 + raw jagged-attn BF16 guard probe"
-                              (append cc-cmd
-                                      (list "-O2" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
-                                            psrc "-o" pbin "-L" lib-dir "-lalien_ml_rt"
-                                            (cat "-Wl,-rpath," lib-dir) "-ldl" "-lm" "-lpthread"))
-                              nil nil)))
+                   (let* ((w2c-r (rt-build/emit-ptx-overlays-into "." ptx-dir "common"))
+                          (w2c-flags (if (eq (car w2c-r) 'ok) (cdr w2c-r)
+                                       (error (cat "w2c leaf build failed: " (str (cdr w2c-r)))))))
+                     (run-step! "build 2B-aligned odd-N=65 + raw jagged-attn BF16 guard probe"
+                                (append cc-cmd
+                                        (append (list "-O2" "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir) "-Iext/ml"
+                                                      psrc)
+                                                (append w2c-flags
+                                                        (list "-o" pbin "-L" lib-dir "-lalien_ml_rt"
+                                                              (cat "-Wl,-rpath," lib-dir) "-ldl" "-lm" "-lpthread"))))
+                                nil nil))))
          (ok4 (and ok3
                    (let* ((mr (sh/exec-env (list (cons "LD_LIBRARY_PATH" ld)
                                                  (cons "ALIEN_ML_ALLOW_MOCK" "1")

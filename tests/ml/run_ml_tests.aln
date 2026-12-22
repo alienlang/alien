@@ -2629,6 +2629,7 @@
              (list "Wave 5B-1 Pure-Alien GIR cuBLASLt FP8 + LoRA + SGMV suite (m18_w5b1_gir_cublaslt_lora_test)" '("tests/ml/m18_w5b1_gir_cublaslt_lora_test.aln") "M18_W5B1_GIR_CUBLASLT_LORA_OK")
              (list "Wave 5B-2 Pure-Alien GIR RecSys v2 + SwishLN suite (m18_w5b2_gir_recsysv2_swish_test)" '("tests/ml/m18_w5b2_gir_recsysv2_swish_test.aln") "M18_W5B2_GIR_RECSYSV2_SWISH_OK")
              (list "Wave 5B-3 Pure-Alien GIR Jagged BMM/Attn suite (m18_w5b3_gir_jagged_bmm_test)" '("tests/ml/m18_w5b3_gir_jagged_bmm_test.aln") "M18_W5B3_GIR_JAGGED_BMM_OK")
+             (list "Pure-Alien GIR Wave 5B-7 Hopper sm_90/sm_90a 19-kernel suite (m18_w5b7_gir_final_test)" '("tests/ml/m18_w5b7_gir_final_test.aln") "M18_W5B7_GIR_FINAL_OK")
              (list "Pure-Alien GIR P2-W3F-1 elastic TBE 25-kernel suite (m18_p2w3f1_elastic_tbe_gir_test)"
                    '("tests/ml/m18_p2w3f1_elastic_tbe_gir_test.aln") "M18_P2W3F1_ELASTIC_TBE_GIR_OK")
              (list "Pure-Alien GIR P2-W3F-2 optim+plan-ops 14-kernel suite (m18_p2w3f2_optim_plan_gir_test)" '("tests/ml/m18_p2w3f2_optim_plan_gir_test.aln") "M18_P2W3F2_OPTIM_PLAN_GIR_OK")

@@ -45,6 +45,110 @@
          (check! "mbar-wait emits try_wait parity loop"
                  (has? (h90/emit-lines (list mb)) "mbarrier.try_wait.parity.shared::cta.b64")))))
 
+;; True when entry body contains the exact register-agnostic s64 my_m0 widening sequence
+;; (shl.b32 T0, WG, 6; -> cvt.s64.u32 T1, T0; -> add.s64 T2, M0, T1;).
+(def- has-ggemm-m0-widen? ((body str) (pos i64)) -> bool
+  (let ((i (string-find body "shl.b32 " pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((nl1 (string-find body "\n" i))
+             (l1 (if (fx>= nl1 0) (sub body i nl1) ""))
+             (c1 (string-find l1 "," 8))
+             (t0 (if (fx> c1 8) (sub l1 8 c1) ""))
+             (ok1 (and (fx> (len t0) 0) (has? l1 ", 6;") (fx>= nl1 0))))
+        (if (not ok1)
+          (if (fx>= nl1 0) (has-ggemm-m0-widen? body (fx+ nl1 1)) nil)
+          (let* ((nl2 (string-find body "\n" (fx+ nl1 1)))
+                 (l2 (if (fx>= nl2 0) (sub body (fx+ nl1 1) nl2) ""))
+                 (nl3 (if (fx>= nl2 0) (string-find body "\n" (fx+ nl2 1)) -1))
+                 (l3 (if (fx>= nl3 0) (sub body (fx+ nl2 1) nl3) ""))
+                 (c2 (string-find l2 "," 12))
+                 (t1 (if (and (has? l2 "cvt.s64.u32 ") (fx> c2 12)) (sub l2 12 c2) "")))
+            (if (and (fx> (len t1) 0)
+                     (has? l2 (cat ", " t0 ";"))
+                     (has? l3 "add.s64 ")
+                     (has? l3 (cat ", " t1 ";")))
+              t
+              (has-ggemm-m0-widen? body (fx+ nl1 1)))))))))
+
+;; Counts tightly ordered TMA 2D store epilogue chunks: shl.b32 ..., 13 -> setp.ge.s32 ..., 2 -> wait_group.read 1 -> bar.sync R, 128 -> st.shared.u32.
+(def- count-ggemm-tma-chunks ((body str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find body "cp.async.bulk.wait_group.read 1;" pos)))
+    (if (fx< i 0) acc
+      (let* ((lo (if (fx>= i 320) (fx- i 320) 0))
+             (hi (if (fx< (fx+ i 1200) (len body)) (fx+ i 1200) (len body)))
+             (pre (sub body lo i))
+             (post (sub body i hi))
+             (p-shl (string-find pre "shl.b32 " 0))
+             (nl-shl (if (fx>= p-shl 0) (string-find pre "\n" p-shl) -1))
+             (shl-ln (if (and (fx>= p-shl 0) (fx> nl-shl p-shl)) (sub pre p-shl nl-shl) ""))
+             (p-ge (if (fx>= nl-shl 0) (string-find pre "setp.ge.s32 " nl-shl) -1))
+             (nl-ge (if (fx>= p-ge 0) (string-find pre "\n" p-ge) -1))
+             (p-2 (if (fx>= p-ge 0) (string-find pre ", 2;" p-ge) -1))
+             (p-bs (string-find post "bar.sync %" 0))
+             (p-128 (if (fx>= p-bs 0) (string-find post ", 128;" p-bs) -1))
+             (p-st (if (fx>= p-128 0) (string-find post "st.shared.u32 " p-128) -1))
+             (ok (and (fx>= p-shl 0) (has? shl-ln ", 13;")
+                      (fx> p-ge nl-shl) (fx> p-2 p-ge) (or (fx< nl-ge 0) (fx< p-2 nl-ge))
+                      (fx>= p-bs 0) (fx> p-128 p-bs) (fx> p-st p-128))))
+        (count-ggemm-tma-chunks body (fx+ i 32) (if ok (fx+ acc 1) acc))))))
+
+;; True when entry body guards min.s32 ..., 1 directly with setp.eq.u64 P, ..., 0; -> @!P bra L; -> min.s32 ..., 1;.
+(def- has-offs-zero-clamp? ((bd str) (pos i64)) -> bool
+  (let ((i (string-find bd "setp.eq.u64 " pos)))
+    (if (fx< i 0)
+      nil
+      (let* ((nl1 (string-find bd "\n" i))
+             (l1 (if (fx>= nl1 0) (sub bd i nl1) ""))
+             (c1 (string-find l1 "," 12))
+             (pred (if (fx> c1 12) (sub l1 12 c1) ""))
+             (nl2 (if (fx>= nl1 0) (string-find bd "\n" (fx+ nl1 1)) -1))
+             (l2 (if (fx>= nl2 0) (sub bd (fx+ nl1 1) nl2) ""))
+             (nl3 (if (fx>= nl2 0) (string-find bd "\n" (fx+ nl2 1)) -1))
+             (l3 (if (fx>= nl3 0) (sub bd (fx+ nl2 1) nl3) "")))
+        (cond
+          ((and (fx> (len pred) 0) (has? l1 ", 0;")
+                (has? l2 (cat "@!" pred " bra ")) (has? l2 ";")
+                (has? l3 "min.s32 ") (has? l3 ", 1;"))
+           t)
+          ((fx>= nl1 0) (has-offs-zero-clamp? bd (fx+ nl1 1)))
+          (t nil))))))
+
+;; Verifies one GGEMM entry for s64 my_m0 widening, 384 div.approx.f32, 4 double-buffered TMA chunks, 0x3FFF mask, offs==0 rg<=1 clamp, s_offs, and final .read 0.
+(def- check-one-ggemm! ((tag str) (bd str)) -> bool
+  (let* ((p-tm (string-find bd "ld.param.u32 " 0))
+         (p-r0 (string-find bd "cp.async.bulk.wait_group.read 0;" 0))
+         (p-st-after (if (fx>= p-r0 0) (string-find bd "st.shared." p-r0) -1)))
+    (and (check! (cat tag " s64 my_m0 widening seq") (has-ggemm-m0-widen? bd 0))
+         (check! (cat tag " 384 div.approx.f32 sites") (fx= (count-occ bd "div.approx.f32 " 0 0) 384))
+         (check! (cat tag " 4 ordered double-buffered TMA chunks (shl.b32 13 -> setp.ge 2 -> read 1 -> bar.sync 128 -> st.shared)")
+                 (and (fx= (count-occ bd "cp.async.bulk.wait_group.read 1;" 0 0) 4)
+                      (fx= (count-ggemm-tma-chunks bd 0 0) 4)))
+         (check! (cat tag " offs==0 predicate directly guards min.s32 ..., 1 via @!P bra")
+                 (has-offs-zero-clamp? bd 0))
+         (check! (cat tag " final wait_group.read 0 at exit with 0 trailing st.shared")
+                 (and (fx= (count-occ bd "cp.async.bulk.wait_group.read 0;" 0 0) 1)
+                      (fx>= p-r0 0) (fx< p-st-after 0)))
+         (check! (cat tag " 4x 0x3FFF (16383) GMMA SMEM descriptor mask")
+                 (fx= (count-occ bd ", 16383;" 0 0) 4))
+         (check! (cat tag " s_offs cvta.shared.u64 + 229444 rtm store")
+                 (and (fx>= p-tm 0)
+                      (fx= (count-occ bd "cvta.shared.u64 " 0 0) 1)
+                      (has? bd ", 229444;\nst.shared.s32 ["))))))
+
+;; Verifies both GGEMM entries for exact s64 my_m0 widening, 384 div.approx.f32 sites, TMA wait_group.read 1/0, and s_offs cvta.shared.
+(def- check-ggemm-entries! ((s90 str)) -> bool
+  (let* ((p0 (string-find s90 ".visible .entry alien_hopper_ggemm_bf16_c1(" 0))
+         (p1 (string-find s90 ".visible .entry alien_hopper_ggemm_fp8_c1(" 0))
+         (p2 (string-find s90 ".visible .entry alien_hopper_fa3_bf16_s2q2(" 0)))
+    (and (check! "offs==0 clamp guard rejects inverted polarity and mismatched pred"
+                 (and (has-offs-zero-clamp? "setp.eq.u64 %tp0, %vrdu0, 0;\n@!%tp0 bra L_0;\nmin.s32 %tr0, %vr0, 1;\n" 0)
+                      (not (has-offs-zero-clamp? "setp.eq.u64 %tp0, %vrdu0, 0;\n@%tp0 bra L_0;\nmin.s32 %tr0, %vr0, 1;\n" 0))
+                      (not (has-offs-zero-clamp? "setp.eq.u64 %tp0, %vrdu0, 0;\n@!%tp1 bra L_0;\nmin.s32 %tr0, %vr0, 1;\n" 0))))
+         (check! "ggemm entries ordered before fa3" (and (fx>= p0 0) (fx> p1 p0) (fx> p2 p1)))
+         (check-one-ggemm! "ggemm bf16" (sub s90 p0 p1))
+         (check-one-ggemm! "ggemm fp8" (sub s90 p1 p2)))))
+
 ;; Verifies emitted PTX modules and C11 overlay invariants.
 (def- check-emitted-ptx ((rms str) (s90 str) (ovl str)) -> bool
   (and (check! "rms entry d8192" (has? rms ".visible .entry alien_hopper_res_rmsnorm_bf16_d8192("))
@@ -63,7 +167,7 @@
        (check! "zero bra.uni in rms module" (fx= (count-occ rms "bra.uni" 0 0) 0))
        (check! "zero bra.uni in sm90a module" (fx= (count-occ s90 "bra.uni" 0 0) 0))
        (check! "FA3 unsigned u32 work cursor (4 loops)" (fx= (count-occ s90 "setp.ge.u32 %p0, %rwidx, %rnwork" 0 0) 4))
-       (check! "GGEMM s64 my_m0 widening (2 entries)" (fx= (count-occ s90 "cvt.s64.s32 %rdmym0, %rm0" 0 0) 2))
+       (check-ggemm-entries! s90)
        (check! "FA3 rescale alpha overflow guard (4 sites)" (fx= (count-occ s90 "_A0:" 0 0) 4))
        (check! "FA3 slow-path testp.infinite before mul.f32 (384/384 sites)"
                (and (fx= (count-occ s90 "testp.infinite.f32" 0 0) 384)
@@ -81,9 +185,9 @@
                (and (has? ovl "static const char RT_HOPPER_SOC_RMS_SM90A_PTX[]")
                     (has? ovl "static const char RT_HOPPER_SOC_SM90A_PTX[]")))))
 
-;; Runs optional ptxas -arch=sm_90a -v 0-spill and 0-stack verification if PTXAS env or ptxas on PATH is present.
+;; Runs optional ptxas -arch=sm_90a -v 0-spill and 0-stack verification honoring PTXAS_BIN/ALIEN_ML_PTXAS/PTXAS/PATH.
 (def- check-ptxas-optional ((dir str)) -> bool (!io !exec !fs !fs-ro !try)
-  (let ((ptxas (or (sh/getenv "PTXAS") (sh/which "ptxas"))))
+  (let ((ptxas (or (sh/getenv "PTXAS_BIN") (sh/getenv "ALIEN_ML_PTXAS") (sh/getenv "PTXAS") (sh/which "ptxas"))))
     (if (not (and (stringp ptxas) (fx> (len ptxas) 0)))
       (progn (print "[SKIP] m30_hopper_sm90a_pure_aln_test: ptxas not found (set PTXAS or install CUDA)") t)
       (let* ((r1 (sh/exec-cmd (list ptxas "-arch=sm_90a" "-v" "-O3"
