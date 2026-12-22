@@ -56,20 +56,18 @@
           obj
           (progn (print-err (cat "[FAIL] compile native_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
 
-;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--verify-ir`.
-(def- compile-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
+(def- compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str)) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
       nil
-      (let* ((obj (sh/path-join tmp "adsp_native_leaf_s.o"))
-             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "-O2" "--verify-ir"
-                                   "--target" tgt
-                                   "--file" (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
-                                   "--out-obj" obj)
+      (let* ((obj (sh/path-join tmp out-name))
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                   "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj)
                              "")))
         (if (fx= (at r 0) 0)
           obj
-          (progn (print-err (cat "[FAIL] compile adsp_native_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
+          (progn (print-err (cat "[FAIL] compile " rel ":\n" (at r 1) (at r 2))) nil))))))
 
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags` (without masking real suite build errors).
 (def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool (!fs !exec)
@@ -79,15 +77,15 @@
          (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
     (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
 
-;; Build and run Pure-Alien `native_shim_driver.o` + Typed Alien-S `adsp_native_leaf_s.o` + thin C bridge.
-(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (tag str)
-                          (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
+;; Build and run Pure-Alien `native_shim_driver.o` + Typed Alien-S leaf objects + thin C bridge.
+(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str)
+                          (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
   (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
            (not (probe-sanitizer clang tmp tag extra-cc)))
     (progn (print (cat "[SKIP] native_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "shim_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
-           (srcs (list drv-obj leaf-obj
+           (srcs (list drv-obj leaf-obj shim-obj
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
@@ -126,7 +124,7 @@
       (progn (print-err (cat "[FAIL] adsp_swap_rack.h C++17:\n" (at r 2))) 1))))
 
 ;; Build and run `native_oboe_test.cc` (C++17 Oboe comparator host parity).
-(def- build-and-run-oboe ((clangxx str) (clang str) (root str) (tmp str) (ksrc str) (leaf-obj str)) -> i64 (!io !fs-ro !exec)
+(def- build-and-run-oboe ((clangxx str) (clang str) (root str) (tmp str) (ksrc str) (leaf-obj str) (shim-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (o-gate (sh/path-join tmp "gate.o"))
          (o-aa (sh/path-join tmp "aa.o"))
@@ -139,7 +137,7 @@
          (r3 (sh/exec-cmd (list clang "-std=c11" "-O2" (cat "-I" inc) "-c" ksrc "-o" o-k) ""))
          (r4 (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
                                 (sh/path-join root "tests/audio_rt/native_oboe_test.cc")
-                                o-gate leaf-obj o-aa o-k "-pthread" "-lm" "-o" bin) "")))
+                                o-gate leaf-obj shim-obj o-aa o-k "-pthread" "-lm" "-o" bin) "")))
     (cond
       ((or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
        (progn (print-err (cat "[FAIL] oboe_test compile:\n" (at r1 2) (at r2 2) (at r3 2) (at r4 2))) 1))
@@ -188,6 +186,173 @@
                  (progn (print "[SKIP] native_shim_test (ADSP_HAS_OBOE): OBOE_INCLUDE_DIR not set") 0))))
     (fx+ r-ndk (fx+ r-apl r-ob))))
 
+;; Expected 24 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
+(def- shim-leaf-expected-syms () -> (list str)
+  (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_duplex_cfg_ok" "adsp_s_sh_fifo_ok" "adsp_s_sh_slab_reusable"
+        "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem"
+        "adsp_s_sh_ca_bufs_check" "adsp_s_sh_val_fill" "adsp_s_sh_val_count" "adsp_s_sh_zero_u32" "adsp_s_sh_copy_u32"
+        "adsp_s_sh_deinterleave" "adsp_s_sh_interleave" "adsp_s_sh_fill_ptrs" "adsp_s_sh_aa_dup_xrun_step"
+        "adsp_s_sh_aa_dup_plan" "adsp_s_sh_aa_dup_val_finish" "adsp_s_sh_fnv1a_f32"
+        "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"))
+
+;; Return first `readelf -sW` line exposing a non-HIDDEN (`DEFAULT`/`PROTECTED`) `adsp_s_*` symbol, or "".
+(def- first-bad-adsp-vis ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((and (s/contains (car lines) "adsp_s_")
+          (or (s/contains (car lines) " DEFAULT ") (s/contains (car lines) " PROTECTED ")
+              (not (s/contains (car lines) " HIDDEN "))))
+     (car lines))
+    (t (first-bad-adsp-vis (cdr lines)))))
+
+;; True when `lines` has a `GLOBAL HIDDEN` `readelf -sW` row ending with exact symbol `sym`.
+(def- has-hidden-sym ((lines (list str)) (sym str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((and (s/contains (car lines) " GLOBAL ") (s/contains (car lines) " HIDDEN ")
+          (s/ends-with (s/trim (car lines)) (cat " " sym)))
+     t)
+    (t (has-hidden-sym (cdr lines) sym))))
+
+;; Return first expected symbol missing as `GLOBAL HIDDEN` in `lines`, or "".
+(def- first-missing-sym ((lines (list str)) (want (list str))) -> str
+  (cond
+    ((null want) "")
+    ((not (has-hidden-sym lines (car want))) (car want))
+    (t (first-missing-sym lines (cdr want)))))
+
+;; Return token `i` of whitespace-split `toks`, or "" when `toks` is shorter.
+(def- tok-at ((toks (list str)) (i i64)) -> str
+  (cond
+    ((null toks) "")
+    ((fx= i 0) (car toks))
+    (t (tok-at (cdr toks) (fx- i 1)))))
+
+;; True when `toks` is a `readelf` symbol row (first token is a decimal index like `12:`).
+(def- dynsym-row-p ((toks (list str))) -> bool
+  (let ((t0 (tok-at toks 0)))
+    (and (fx> (len t0) 1) (s/ends-with t0 ":") (fx>= (byte t0 0) 48) (fx<= (byte t0 0) 57))))
+
+;; Return first `readelf --dyn-syms -W` row whose exact `Ndx` column (token 6) is not `UND`, or "".
+(def- first-defined-dynsym ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((let ((toks (s/split-ws (car lines))))
+       (and (dynsym-row-p toks) (not (equal (tok-at toks 6) "UND"))))
+     (car lines))
+    (t (first-defined-dynsym (cdr lines)))))
+
+;; Audit `adsp_shim_leaf_s.o`: 0 UND, all 24 GLOBAL HIDDEN, leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym exports.
+(def- audit-shim-leaf ((clang str) (tmp str) (obj str)) -> i64 (!io !fs-ro !exec)
+  (let* ((nm (find-tool "nm"))
+         (re (or (find-tool "readelf") (find-tool "llvm-readelf")))
+         (r-nm (if-some (nm-p nm)
+                 (let ((r (sh/exec-cmd (list nm-p "-u" obj) "")))
+                   (cond
+                     ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] nm -u adsp_shim_leaf_s.o:\n" (at r 2))) 1))
+                     ((not (equal (s/trim (at r 1)) "")) (progn (print-err (cat "[FAIL] UND in adsp_shim_leaf_s.o:\n" (at r 1))) 1))
+                     (t 0)))
+                 (progn (print "[SKIP] native_shim_test (shim leaf nm -u): nm not found") 0)))
+         (r-vis (if-some (re-p re)
+                  (let ((r (sh/exec-cmd (list re-p "-sW" obj) "")))
+                    (if (not (fx= (at r 0) 0))
+                      (progn (print-err (cat "[FAIL] readelf -sW adsp_shim_leaf_s.o:\n" (at r 2))) 1)
+                      (let* ((lines (s/split-lines (at r 1)))
+                             (bad (first-bad-adsp-vis lines))
+                             (miss (first-missing-sym lines (shim-leaf-expected-syms))))
+                        (cond
+                          ((not (equal bad "")) (progn (print-err (cat "[FAIL] non-HIDDEN adsp_s_* in adsp_shim_leaf_s.o: " bad)) 1))
+                          ((not (equal miss "")) (progn (print-err (cat "[FAIL] missing GLOBAL HIDDEN symbol in adsp_shim_leaf_s.o: " miss)) 1))
+                          (t 0)))))
+                  (progn (print "[SKIP] native_shim_test (shim leaf hidden vis): readelf not found") 0)))
+         (so (sh/path-join tmp "libadsp_shim_leaf.so"))
+         (r-so (sh/exec-cmd (list clang "-shared" "-nostdlib" "-fPIC" obj "-o" so) ""))
+         (r-dso (if (not (fx= (at r-so 0) 0))
+                  (progn (print-err (cat "[FAIL] link leaf-only DSO:\n" (at r-so 2))) 1)
+                  (let* ((rj (if-some (re-p re)
+                               (let* ((r (sh/exec-cmd (list re-p "-rW" so) ""))
+                                      (rd (sh/exec-cmd (list re-p "--dyn-syms" "-W" so) ""))
+                                      (def-dyn (if (fx= (at rd 0) 0) (first-defined-dynsym (s/split-lines (at rd 1))) "")))
+                                 (cond
+                                   ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW leaf DSO:\n" (at r 2))) 1))
+                                   ((s/contains (at r 1) "JUMP_SLOT") (progn (print-err (cat "[FAIL] JUMP_SLOT in leaf DSO:\n" (at r 1))) 1))
+                                   ((not (fx= (at rd 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms leaf DSO:\n" (at rd 2))) 1))
+                                   ((not (equal def-dyn "")) (progn (print-err (cat "[FAIL] defined .dynsym export in leaf DSO: " def-dyn)) 1))
+                                   (t 0)))
+                               (progn (print "[SKIP] native_shim_test (leaf DSO readelf): readelf not found") 0)))
+                         (rd (if-some (nm-p nm)
+                               (let ((r (sh/exec-cmd (list nm-p "-D" "--defined-only" so) "")))
+                                 (cond
+                                   ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] nm -D leaf DSO:\n" (at r 2))) 1))
+                                   ((not (equal (s/trim (at r 1)) "")) (progn (print-err (cat "[FAIL] nm -D defined export:\n" (at r 1))) 1))
+                                   (t 0)))
+                               (progn (print "[SKIP] native_shim_test (leaf DSO nm -D): nm not found") 0))))
+                    (fx+ rj rd)))))
+    (if (fx= (fx+ r-nm (fx+ r-vis r-dso)) 0)
+      (progn (print "[OK] native_shim_test (adsp_shim_leaf_s.o: 0 UND, 24 GLOBAL HIDDEN, leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym)") 0)
+      1)))
+
+;; Regression test: CoreAudio `ci == 1, has_val == 1` (`audio_in == 0`) with `in_opt == NULL` or `buffers == NULL`
+;; must output `[0,0,0,0]` validity, call `adsp_gate_mark_gap`, and record `gap_frames_marked`.
+(def- run-ca-absent-cap-regression ((clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "ca_absent_cap_reg.c"))
+         (bin (sh/path-join tmp "ca_absent_cap_reg"))
+         (inc (sh/path-join root "ext/audio_rt"))
+         (code (cat
+                 "#include <stdio.h>\n"
+                 "#include <stdint.h>\n"
+                 "#include \"apple/adsp_coreaudio.h\"\n"
+                 "static uint32_t k_abi(void){return ADSP_ABI_VERSION_V1;} static uint64_t k_lh(void){return 1ull;}\n"
+                 "static uint32_t k_ci(void){return 1u;} static uint32_t k_co(void){return 1u;}\n"
+                 "static uint32_t k_mf(void){return 64u;} static uint32_t k_sb(void){return 128u;}\n"
+                 "static uint32_t k_sa(void){return 128u;} static uint32_t k_z(void){return 0u;}\n"
+                 "static int32_t k_init(void *s, uint32_t sr){(void)s;(void)sr;return ADSP_OK;}\n"
+                 "static int32_t k_ps(void *s, uint32_t id, double v){(void)s;(void)id;(void)v;return ADSP_OK;}\n"
+                 "static int32_t k_ts(void *s, uint32_t id, const float *d, uint32_t n){(void)s;(void)id;(void)d;(void)n;return ADSP_OK;}\n"
+                 "static int32_t k_bs(void *s, uint32_t id, const double *c, uint32_t n){(void)s;(void)id;(void)c;(void)n;return ADSP_OK;}\n"
+                 "static int32_t k_pf(const void *s){(void)s;return ADSP_OK;}\n"
+                 "static int32_t k_pos(const void *s, uint32_t *p){(void)s;*p=0u;return ADSP_OK;}\n"
+                 "static int32_t k_rp(void *s, const struct adsp_event *e, uint32_t n){(void)s;(void)e;(void)n;return ADSP_OK;}\n"
+                 "static int32_t k_proc(void *s, const float *const *in, float *const *out, uint32_t n){\n"
+                 "  (void)s; for(uint32_t i=0;i<n;i++) out[0][i]=in[0][i]; return ADSP_OK;\n"
+                 "}\n"
+                 "static int32_t k_pi(void *s, const float *in, float *out, uint32_t n){(void)s;(void)in;(void)out;(void)n;return ADSP_OK;}\n"
+                 "int main(void){\n"
+                 "  struct adsp_kernel_vtable vt={k_abi,k_lh,k_sb,k_sa,k_mf,k_ci,k_co,k_z,k_z,k_init,k_ps,k_ts,k_bs,k_pf,k_pos,k_rp,k_proc,k_pi};\n"
+                 "  _Alignas(128) uint8_t slab[128]={0}; struct adsp_shim_stats st={0};\n"
+                 "  struct adsp_ca_ctx *ctx=adsp_ca_ctx_create(&vt,slab,48000u,64u,1u,1u,&st);\n"
+                 "  if(!ctx) return 2; adsp_gate_publish_ready(&ctx->gate); if(!adsp_gate_open(&ctx->gate)) return 15;\n"
+                 "  float out_f[4]={9.f,9.f,9.f,9.f}; uint32_t fl=0;\n"
+                 "  struct adsp_ca_buffer ob={1u,sizeof(out_f),out_f}; struct adsp_ca_buffer_list ol={1u,&ob};\n"
+                 "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,NULL,&ol)!=ADSP_CA_OK) return 3;\n"
+                 "  for(int i=0;i<4;i++) if(out_f[i]!=0.0f) return 4;\n"
+                 "  if(st.callbacks_admitted!=1u || ctx->last_frame0_gap!=1u || st.gap_frames_marked!=1u) return 5;\n"
+                 "  struct adsp_ca_buffer_list empty_null={0u,NULL};\n"
+                 "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,&empty_null,&ol)!=ADSP_CA_OK) return 6;\n"
+                 "  for(int i=0;i<4;i++) if(out_f[i]!=0.0f) return 7;\n"
+                 "  if(st.callbacks_admitted!=2u || ctx->last_frame0_gap!=1u || st.gap_frames_marked!=2u) return 8;\n"
+                 "  struct adsp_ca_buffer dummy={1u,4u,out_f}; struct adsp_ca_buffer_list present={0u,&dummy};\n"
+                 "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,&present,&ol)!=ADSP_CA_OK) return 9;\n"
+                 "  if(out_f[0]!=0.0f || out_f[1]!=1.0f || out_f[2]!=1.0f || out_f[3]!=1.0f) return 10;\n"
+                 "  if(st.callbacks_admitted!=3u || ctx->last_frame0_gap!=1u || st.gap_frames_marked!=3u) return 11;\n"
+                 "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,&present,&ol)!=ADSP_CA_OK) return 12;\n"
+                 "  for(int i=0;i<4;i++) if(out_f[i]!=1.0f) return 13;\n"
+                 "  if(st.callbacks_admitted!=4u || ctx->last_frame0_gap!=0u || st.gap_frames_marked!=3u) return 14;\n"
+                 "  adsp_ca_ctx_destroy(ctx); return 0;\n"
+                 "}\n"))
+         (_ (write-file src code))
+         (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                src leaf-obj shim-obj
+                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
+                                "-lm" "-pthread" "-o" bin) "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] compile ca_absent_cap_reg:\n" (at rc 2))) 1)
+      (let ((rr (sh/exec-cmd (list bin) "")))
+        (if (fx= (at rr 0) 0)
+          (progn (print "[OK] native_shim_test (CoreAudio absent-capture audio_in==0 regression)") 0)
+          (progn (print-err (cat "[FAIL] run ca_absent_cap_reg rc=" (str (at rr 0)) ":\n" (at rr 2))) 1))))))
+
 ;; Entry point: emit gain_mix C11, build RT interposer, run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((root (find-root (sh/cwd)))
@@ -210,27 +375,30 @@
                (if (not (fx= (at iso 0) 0))
                  (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
                  (let* ((drv-obj (compile-driver-obj root abs-tmp))
-                        (leaf-obj (compile-leaf-s-obj root abs-tmp))
-                        (r-int (if (or (null drv-obj) (null leaf-obj)) 1
-                                 (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj "rt_interpose"
+                        (leaf-obj (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o"))
+                        (shim-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o"))
+                        (r-aud (if (null shim-obj) 1 (audit-shim-leaf clang abs-tmp shim-obj)))
+                        (r-cap (if (or (null leaf-obj) (null shim-obj)) 1 (run-ca-absent-cap-regression clang root abs-tmp leaf-obj shim-obj)))
+                        (r-int (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
+                                 (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj "rt_interpose"
                                                      (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so-path
                                                            (cat "-Wl,-rpath," abs-tmp))
                                                      so-path)))
-                        (r-ub (if (or (null drv-obj) (null leaf-obj)) 1
-                                (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj "ubsan_trap"
+                        (r-ub (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
+                                (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj "ubsan_trap"
                                                     (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
                         (r-vg (if (fx= r-ub 0) (run-valgrind (sh/path-join abs-tmp "shim_ubsan_trap")) 1))
-                        (r-asan (if (or (null drv-obj) (null leaf-obj)) 1
-                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj "asan_ubsan"
+                        (r-asan (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
+                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj "asan_ubsan"
                                                       (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "")))
-                        (r-tsan (if (or (null drv-obj) (null leaf-obj)) 1
-                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj "tsan"
+                        (r-tsan (if (or (null drv-obj) (null leaf-obj) (null shim-obj)) 1
+                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj "tsan"
                                                       (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer") "")))
                         (r-oboe (if-some (cxx (find-tool "clang++"))
-                                  (if (null leaf-obj) 1
-                                    (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath leaf-obj)
+                                  (if (or (null leaf-obj) (null shim-obj)) 1
+                                    (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath leaf-obj shim-obj)
                                          (check-swap-rack-cxx17 cxx root abs-tmp)))
                                   (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
                         (r-sdk (probe-host-sdks root abs-tmp)))
-                   (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-asan (fx+ r-tsan (fx+ r-oboe r-sdk)))))))))))))
+                   (fx+ r-aud (fx+ r-cap (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-asan (fx+ r-tsan (fx+ r-oboe r-sdk)))))))))))))))
       (progn (print "[SKIP] native_shim_test: clang not found") 0)))))

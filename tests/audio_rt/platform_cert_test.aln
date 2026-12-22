@@ -121,19 +121,24 @@
          (e6 (write-res (cat "emit-c11-header(" nm ")") (sh/path-join dir (cat nm ".h")) (c11/emit-c11-header p))))
     (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 e6)))))))
 
-;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
+;; Compile Typed Alien-S native & shim leaf modules for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
 (def- emit-native-leaf-objs ((root str) (dir str)) -> i64 (!io !exec)
   (let* ((ab (sh/path-join root "build/alien"))
-         (src (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
-         (run1 (lambda ((tgt str) (extra (list str)) (out str)) -> i64
-                 (let ((r (sh/exec-cmd (append (list ab "--alien-s" "-O2" "--verify-ir" "--target" tgt)
+         (s1 (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
+         (s2 (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
+         (run1 (lambda ((src str) (tgt str) (extra (list str)) (out str)) -> i64
+                 (let ((r (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
                                                (append extra (list "--file" src "--out-obj" out))) "")))
                    (if (fx= (at r 0) 0) 0
-                     (progn (print-err (cat "[FAIL] adsp_native_leaf_s (" tgt "):\n" (at r 1) (at r 2))) 1)))))
-         (e1 (run1 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_leaf_s_android.o")))
-         (e2 (run1 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_native_leaf_s_macos.o")))
-         (e3 (run1 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_ios.o")))
-         (e4 (run1 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_iossim.o"))))
+                     (progn (print-err (cat "[FAIL] " src " (" tgt "):\n" (at r 1) (at r 2))) 1)))))
+         (e1 (fx+ (run1 s1 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_leaf_s_android.o"))
+                  (run1 s2 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_shim_leaf_s_android.o"))))
+         (e2 (fx+ (run1 s1 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_native_leaf_s_macos.o"))
+                  (run1 s2 "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "adsp_shim_leaf_s_macos.o"))))
+         (e3 (fx+ (run1 s1 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_ios.o"))
+                  (run1 s2 "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_ios.o"))))
+         (e4 (fx+ (run1 s1 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_native_leaf_s_iossim.o"))
+                  (run1 s2 "aarch64-apple-ios-sim" (list "--minos" "17.0") (sh/path-join dir "adsp_shim_leaf_s_iossim.o")))))
     (fx+ e1 (fx+ e2 (fx+ e3 e4)))))
 
 ;; Emit all 5 certification kernels, Typed Alien-S native leaf objects, and write `refs_fused.txt` + `w3_proc_size.txt`.
@@ -153,6 +158,100 @@
 (def- emit-kernel-list ((dir str) (ks (list sc/Program)) (acc i64)) -> i64 (!io !fs)
   (if (null ks) acc
     (emit-kernel-list dir (cdr ks) (fx+ acc (emit-one-kernel dir (car ks))))))
+
+;; Expected 24 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
+(def- shim-leaf-expected-syms () -> (list str)
+  (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_duplex_cfg_ok" "adsp_s_sh_fifo_ok" "adsp_s_sh_slab_reusable"
+        "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem"
+        "adsp_s_sh_ca_bufs_check" "adsp_s_sh_val_fill" "adsp_s_sh_val_count" "adsp_s_sh_zero_u32" "adsp_s_sh_copy_u32"
+        "adsp_s_sh_deinterleave" "adsp_s_sh_interleave" "adsp_s_sh_fill_ptrs" "adsp_s_sh_aa_dup_xrun_step"
+        "adsp_s_sh_aa_dup_plan" "adsp_s_sh_aa_dup_val_finish" "adsp_s_sh_fnv1a_f32"
+        "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"))
+
+;; Return first `readelf -sW` line exposing a non-HIDDEN (`DEFAULT`/`PROTECTED`) `adsp_s_*` symbol, or "".
+(def- first-bad-adsp-vis ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((and (s/contains (car lines) "adsp_s_")
+          (or (s/contains (car lines) " DEFAULT ") (s/contains (car lines) " PROTECTED ")
+              (not (s/contains (car lines) " HIDDEN "))))
+     (car lines))
+    (t (first-bad-adsp-vis (cdr lines)))))
+
+;; Count `GLOBAL HIDDEN` `adsp_s_*` rows in `readelf -sW` output.
+(def- count-hidden-adsp-syms ((lines (list str)) (acc i64)) -> i64
+  (if (null lines) acc
+    (let ((ok (and (s/contains (car lines) "adsp_s_") (s/contains (car lines) " GLOBAL ") (s/contains (car lines) " HIDDEN "))))
+      (count-hidden-adsp-syms (cdr lines) (if ok (fx+ acc 1) acc)))))
+
+;; True when `lines` contains a `GLOBAL HIDDEN` `readelf -sW` row ending with exact symbol `sym`.
+(def- has-hidden-sym ((lines (list str)) (sym str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((and (s/contains (car lines) " GLOBAL ") (s/contains (car lines) " HIDDEN ")
+          (s/ends-with (s/trim (car lines)) (cat " " sym)))
+     t)
+    (t (has-hidden-sym (cdr lines) sym))))
+
+;; Return first expected symbol missing from `lines` (as `GLOBAL HIDDEN` or `<sym>:` disasm header), or "".
+(def- first-missing-sym ((lines (list str)) (want (list str)) (disasm bool)) -> str
+  (cond
+    ((null want) "")
+    ((if disasm (not (s/contains (s/join-nonempty lines "\n") (cat "<" (car want) ">:")))
+       (not (has-hidden-sym lines (car want))))
+     (car want))
+    (t (first-missing-sym lines (cdr want) disasm))))
+
+;; Probe first AArch64-capable `objdump` binary on PATH (`objdump -i` reports `aarch64`), or "".
+(def- find-a64-objdump () -> str !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c"
+                              "for b in llvm-objdump aarch64-linux-gnu-objdump objdump; do p=$(command -v \"$b\" 2>/dev/null) || continue; if \"$p\" -i 2>/dev/null | grep -qi aarch64 || [ \"$b\" = \"llvm-objdump\" ]; then echo \"$p\"; exit 0; fi; done; exit 1")
+                        "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; True when AArch64 disassembly `txt` references forbidden platform registers x18/w18/x28/w28 (ignoring #0x18/#0x28).
+(def- has-a64-bad-reg ((txt str)) -> bool
+  (or (s/contains txt "\tx18") (s/contains txt " x18") (s/contains txt ",x18") (s/contains txt "[x18")
+      (s/contains txt "\tw18") (s/contains txt " w18") (s/contains txt ",w18")
+      (s/contains txt "\tx28") (s/contains txt " x28") (s/contains txt ",x28") (s/contains txt "[x28")
+      (s/contains txt "\tw28") (s/contains txt " w28") (s/contains txt ",w28")))
+
+;; Audit an AArch64 ELF64 Typed Alien-S leaf object: 0 UND, exact GLOBAL HIDDEN symbols, fail-closed A64 objdump 0 x18/x28.
+(def- audit-a64-leaf-elf ((re (? str)) (path str) (want (list str))) -> i64 (!io !exec)
+  (let* ((nm (or (find-tool "llvm-nm") (find-tool "nm")))
+         (r-nm (if-some (nm-p nm)
+                 (let ((r (sh/exec-cmd (list nm-p "-u" path) "")))
+                   (cond
+                     ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] nm -u " path ":\n" (at r 2))) 1))
+                     ((not (equal (s/trim (at r 1)) "")) (progn (print-err (cat "[FAIL] UND symbols in " path ":\n" (at r 1))) 1))
+                     (t 0)))
+                 (progn (print (cat "[SKIP] platform_cert_test (nm -u " path "): nm not found")) 0)))
+         (r-vis (if-some (re-p re)
+                  (let ((r (sh/exec-cmd (list re-p "-sW" path) "")))
+                    (if (not (fx= (at r 0) 0))
+                      (progn (print-err (cat "[FAIL] readelf -sW " path ":\n" (at r 2))) 1)
+                      (let* ((lines (s/split-lines (at r 1)))
+                             (bad (first-bad-adsp-vis lines))
+                             (cnt (count-hidden-adsp-syms lines 0))
+                             (miss (first-missing-sym lines want nil)))
+                        (cond
+                          ((not (equal bad "")) (progn (print-err (cat "[FAIL] non-HIDDEN adsp_s_* in " path ": " bad)) 1))
+                          ((fx<= cnt 0) (progn (print-err (cat "[FAIL] zero GLOBAL HIDDEN adsp_s_* in " path)) 1))
+                          ((not (equal miss "")) (progn (print-err (cat "[FAIL] missing GLOBAL HIDDEN symbol in " path ": " miss)) 1))
+                          (t 0)))))
+                  (progn (print (cat "[SKIP] platform_cert_test (readelf -sW " path "): readelf not found")) 0)))
+         (od (find-a64-objdump))
+         (r-od (if (equal od "")
+                 (progn (print (cat "[SKIP] platform_cert_test (AArch64 objdump x18/x28 on " (sh/basename path) "): no AArch64-capable objdump found")) 0)
+                 (let ((r (sh/exec-cmd (list od "-d" path) "")))
+                   (cond
+                     ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] AArch64 objdump -d " path ":\n" (at r 2))) 1))
+                     ((not (s/contains (at r 1) "<adsp_s_")) (progn (print-err (cat "[FAIL] objdump -d " path " empty or missing <adsp_s_*>")) 1))
+                     ((not (equal (first-missing-sym (list (at r 1)) want t) ""))
+                      (progn (print-err (cat "[FAIL] objdump -d " path " missing function: " (first-missing-sym (list (at r 1)) want t))) 1))
+                     ((has-a64-bad-reg (at r 1)) (progn (print-err (cat "[FAIL] forbidden x18/x28 register in " path)) 1))
+                     (t 0))))))
+    (fx+ r-nm (fx+ r-vis r-od))))
 
 ;; Verify ELF64 `.o` object sections with `readelf` (`.note.GNU-stack`, zero `.eh_frame`, `.text` AX).
 (def- check-elf-obj ((re str) (path str)) -> i64 (!io !exec)
@@ -194,6 +293,7 @@
                                  (sh/path-join root "tests/audio_rt/a64_android_smoke.c")
                                  (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                  (sh/path-join dir "adsp_native_leaf_s_android.o")
+                                 (sh/path-join dir "adsp_shim_leaf_s_android.o")
                                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
                                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host.c")
                                  (sh/path-join dir "adsp_w1_gain_mix_android.o")
@@ -219,6 +319,7 @@
                                (cat "-I" inc) (cat "-I" dir)
                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                (sh/path-join dir "adsp_native_leaf_s_ios.o")
+                               (sh/path-join dir "adsp_shim_leaf_s_ios.o")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                (sh/path-join dir "adsp_w1_gain_mix_ios.o")
@@ -241,6 +342,7 @@
                                (sh/path-join root "tests/audio_rt/a64_mac_smoke.c")
                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                (sh/path-join dir "adsp_native_leaf_s_iossim.o")
+                               (sh/path-join dir "adsp_shim_leaf_s_iossim.o")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                (sh/path-join dir "adsp_w1_gain_mix_iossim.o")
@@ -269,6 +371,7 @@
                                    (sh/path-join root "tests/audio_rt/a64_mac_smoke.c")
                                    (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                    (sh/path-join dir "adsp_native_leaf_s_macos.o")
+                                   (sh/path-join dir "adsp_shim_leaf_s_macos.o")
                                    (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
                                    (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
                                    (sh/path-join dir "adsp_w1_gain_mix_macos.o")
@@ -312,9 +415,11 @@
                                      (fx+ (check-elf-obj re-p (sh/path-join work "adsp_w3_synth64_android.o"))
                                           (check-elf-obj re-p (sh/path-join work "adsp_w6_comp_lim_android.o"))))))
                       (progn (print "[SKIP] platform_cert_test (ELF64 readelf): readelf not found") 0)))
+             (r-leaf (fx+ (audit-a64-leaf-elf re (sh/path-join work "adsp_native_leaf_s_android.o") nil)
+                          (audit-a64-leaf-elf re (sh/path-join work "adsp_shim_leaf_s_android.o") (shim-leaf-expected-syms))))
              (r-ndk (check-android-ndk-link root work re))
              (r-apl (check-apple-sdk root work))
-             (fails (fx+ r-emit (fx+ r-elf (fx+ r-ndk r-apl)))))
+             (fails (fx+ r-emit (fx+ r-elf (fx+ r-leaf (fx+ r-ndk r-apl))))))
         (progn
           (if (not is-export) (sh/rm-rf work) 0)
           (if (fx= fails 0)

@@ -1,0 +1,199 @@
+;;; Freestanding Typed Alien-S wait-free 4-slot SPSC ring and Boehm (2012) fenced seqlock permit gate
+;;; (`ext/audio_rt/native/adsp_os_media_gate_s.aln`; zero GC, zero libc, zero UND, zero __atomic_*).
+
+;; Zero `n_u64` 64-bit words starting at byte offset `base_off` in mutable slice `buf`.
+(def- zero-u64-range ((buf (slice u8 mut)) (base_off i64) (n_u64 i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n_u64)
+      (put-u64! buf (+ base_off (shl i 3)) 0)
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Initialize `struct adsp_permit_shm` (88 B) to even revoked state and release-fence.
+(def adsp_s_omg_permit_init ((shm (slice u8 mut))) -> i64
+  (if (< (len shm) 88) (return -1))
+  (let ((off i64 0))
+    (while (< off 88)
+      (mmio-put-u64! shm off 0)
+      (set! off (+ off 8))))
+  (fence-rel)
+  (return 0))
+
+;; Single-writer Boehm (2012) fenced seqlock publication of 6-tuple + 4 metadata u64s.
+(def adsp_s_omg_permit_pub ((shm (slice u8 mut)) (tup (ptr u64)) (meta (ptr u64))) -> i64
+  (if (or (< (len shm) 88) (ptr-null? tup) (ptr-null? meta)) (return -1))
+  (let ((s i64 (mmio-load-u64 shm 0)))
+    (mmio-put-u64! shm 0 (+ s 1))
+    (fence-rel)
+    (let ((i i64 0))
+      (while (< i 6)
+        (mmio-put-u64! shm (+ 8 (shl i 3)) (ptr-load-u64 tup i))
+        (set! i (+ i 1))))
+    (mmio-put-u64! shm 56 (ptr-load-u64 meta 0))
+    (mmio-put-u64! shm 64 (ptr-load-u64 meta 1))
+    (mmio-put-u64! shm 72 (ptr-load-u64 meta 2))
+    (mmio-put-u64! shm 80 (ptr-load-u64 meta 3))
+    (atomic-store-rel-u64! shm 0 (+ s 2))
+    (return 0)))
+
+;; Bounded (<= 64 retries) Boehm (2012) fenced seqlock snapshot reader; writes 11 u64s to `out`.
+(def adsp_s_omg_permit_snap ((shm (slice u8)) (out (ptr u64 mut))) -> i64
+  (if (or (< (len shm) 88) (ptr-null? out)) (return 0))
+  (let ((tries i64 0))
+    (while (< tries 64)
+      (let ((s1 i64 (atomic-load-acq-u64 shm 0)))
+        (if (= (bit-and s1 1) 0)
+          (let* ((f0 i64 (mmio-load-u64 shm 8))
+                 (f1 i64 (mmio-load-u64 shm 16))
+                 (f2 i64 (mmio-load-u64 shm 24))
+                 (f3 i64 (mmio-load-u64 shm 32))
+                 (f4 i64 (mmio-load-u64 shm 40))
+                 (f5 i64 (mmio-load-u64 shm 48))
+                 (f6 i64 (mmio-load-u64 shm 56))
+                 (f7 i64 (mmio-load-u64 shm 64))
+                 (f8 i64 (mmio-load-u64 shm 72))
+                 (f9 i64 (mmio-load-u64 shm 80)))
+            (fence-acq)
+            (if (= s1 (mmio-load-u64 shm 0))
+              (progn
+                (ptr-put-u64! out 0 s1)
+                (ptr-put-u64! out 1 f0)
+                (ptr-put-u64! out 2 f1)
+                (ptr-put-u64! out 3 f2)
+                (ptr-put-u64! out 4 f3)
+                (ptr-put-u64! out 5 f4)
+                (ptr-put-u64! out 6 f5)
+                (ptr-put-u64! out 7 f6)
+                (ptr-put-u64! out 8 f7)
+                (ptr-put-u64! out 9 f8)
+                (ptr-put-u64! out 10 f9)
+                (return 1))))))
+      (set! tries (+ tries 1))))
+  (return 0))
+
+;; Validate consistent snapshot (11 u64s) against expected 6-tuple and overflow-checked expiry.
+(def adsp_s_omg_permit_check ((snap (ptr u64)) (exp (ptr u64)) (now_ms i64) (block_ms i64)) -> i64
+  (if (or (ptr-null? snap) (ptr-null? exp)) (return 0))
+  (let ((i i64 0))
+    (while (< i 6)
+      (if (!= (ptr-load-u64 snap (+ i 1)) (ptr-load-u64 exp i)) (return 0))
+      (set! i (+ i 1))))
+  (let ((exp_ms i64 (ptr-load-u64 snap 7))
+        (valid i64 (ptr-load-u64 snap 9))
+        (rail i64 (ptr-load-u64 snap 10)))
+    (if (or (!= valid 1) (!= rail 1) (= exp_ms 0) (= block_ms 0)) (return 0))
+    (if (u> block_ms (- -1 now_ms)) (return 0))
+    (if (or (u> (+ now_ms block_ms) exp_ms) (u>= now_ms exp_ms)) (return 0))
+    (return 1)))
+
+;; Initialize 4-slot SPSC ring (15744 B) bound to `shm_addr` and release-fence.
+(def adsp_s_omg_ring_init ((ring (slice u8 mut)) (shm_addr i64)) -> i64
+  (if (or (< (len ring) 15744) (= shm_addr 0)) (return -1))
+  (mmio-put-u64! ring 0 0)
+  (mmio-put-u64! ring 128 0)
+  (mmio-put-u64! ring 256 0)
+  (put-u64! ring 264 shm_addr)
+  (let ((_z i64 (call-leaf zero-u64-range ring 272 1932)))
+    (fence-rel)
+    (return 0)))
+
+;; Return bounded ring occupancy (`min((head - tail) mod 2^64, 4)`), or 0 on bad slice.
+(def adsp_s_omg_ring_occ ((ring (slice u8))) -> i64
+  (if (< (len ring) 15744) (return 0))
+  (let* ((tl i64 (atomic-load-acq-u64 ring 128))
+         (h i64 (atomic-load-acq-u64 ring 0))
+         (occ i64 (- h tl)))
+    (return (if (u> occ 4) 4 occ))))
+
+;; Acquire-load total dropped blocks counter at offset 256.
+(def adsp_s_omg_ring_drop ((ring (slice u8))) -> i64
+  (if (< (len ring) 15744) (return 0))
+  (return (atomic-load-acq-u64 ring 256)))
+
+;; Check producer ring space; on full, increment `dropped_blocks` (release) and return 3, else 0.
+(def adsp_s_omg_prod_begin ((ring (slice u8 mut)) (frames i64)) -> i64
+  (if (or (< (len ring) 15744) (<= frames 0) (> frames 960)) (return -1))
+  (let* ((h i64 (mmio-load-u64 ring 0))
+         (tl i64 (atomic-load-acq-u64 ring 128)))
+    (if (u>= (- h tl) 4)
+      (let ((d i64 (mmio-load-u64 ring 256)))
+        (atomic-store-rel-u64! ring 256 (+ d 1))
+        (return 3)))
+    (return 0)))
+
+;; Copy `src[0..frames)` into active producer slot and zero tail `[frames..960)`.
+(def adsp_s_omg_prod_copy ((ring (slice u8 mut)) (src (ptr u32)) (frames i64)) -> i64
+  (if (or (< (len ring) 15744) (ptr-null? src) (<= frames 0) (> frames 960)) (return -1))
+  (let* ((h i64 (mmio-load-u64 ring 0))
+         (pcm_off i64 (+ (+ 272 (* (bit-and h 3) 3864)) 24))
+         (i i64 0))
+    (while (< i frames)
+      (put-u32! ring (+ pcm_off (shl i 2)) (ptr-load-u32 src i))
+      (set! i (+ i 1)))
+    (while (< i 960)
+      (put-u32! ring (+ pcm_off (shl i 2)) 0)
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Commit producer slot metadata and release `head + 1`; when `ok == 0`, scrub slot PCM and set validity=0.
+(def adsp_s_omg_prod_commit ((ring (slice u8 mut)) (frames i64) (now_ms i64) (rev_gen i64) (ok i64)) -> i64
+  (if (or (< (len ring) 15744) (<= frames 0) (> frames 960)) (return -1))
+  (let* ((h i64 (mmio-load-u64 ring 0))
+         (slot_off i64 (+ 272 (* (bit-and h 3) 3864))))
+    (if (= ok 0)
+      (let ((_z i64 (call-leaf zero-u64-range ring (+ slot_off 24) 480)))
+        (put-u64! ring slot_off 0)
+        (put-u64! ring (+ slot_off 8) now_ms)
+        (put-u32! ring (+ slot_off 16) frames)
+        (put-u32! ring (+ slot_off 20) 0))
+      (progn
+        (put-u64! ring slot_off rev_gen)
+        (put-u64! ring (+ slot_off 8) now_ms)
+        (put-u32! ring (+ slot_off 16) frames)
+        (put-u32! ring (+ slot_off 20) 1)))
+    (atomic-store-rel-u64! ring 0 (+ h 1))
+    (return 0)))
+
+;; Peek active consumer slot metadata (`meta[0]=frames, meta[1]=validity, meta[2]=rev_gen`); returns 1 iff non-empty.
+(def adsp_s_omg_cons_peek ((ring (slice u8)) (meta (ptr u64 mut))) -> i64
+  (if (or (< (len ring) 15744) (ptr-null? meta)) (return -1))
+  (let* ((h i64 (atomic-load-acq-u64 ring 0))
+         (tl i64 (mmio-load-u64 ring 128)))
+    (if (= tl h) (return 0))
+    (let* ((slot_off i64 (+ 272 (* (bit-and tl 3) 3864)))
+           (n0 i64 (load-u32 ring (+ slot_off 16)))
+           (n i64 (if (> n0 960) 960 n0)))
+      (ptr-put-u64! meta 0 n)
+      (ptr-put-u64! meta 1 (load-u32 ring (+ slot_off 20)))
+      (ptr-put-u64! meta 2 (load-u64 ring slot_off))
+      (return 1))))
+
+;; Copy or mute `out_cap[0..n)`, scrub consumed slot PCM + metadata, and release `tail + 1`.
+(def adsp_s_omg_cons_finish ((ring (slice u8 mut)) (out_cap (ptr u32 mut)) (n i64) (auth i64)) -> i64
+  (if (or (< (len ring) 15744) (ptr-null? out_cap) (< n 0) (> n 960)) (return -1))
+  (let* ((tl i64 (mmio-load-u64 ring 128))
+         (slot_off i64 (+ 272 (* (bit-and tl 3) 3864)))
+         (pcm_off i64 (+ slot_off 24))
+         (i i64 0))
+    (if (!= auth 0)
+      (while (< i n)
+        (ptr-put-u32! out_cap i (load-u32 ring (+ pcm_off (shl i 2))))
+        (set! i (+ i 1)))
+      (while (< i n)
+        (ptr-put-u32! out_cap i 0)
+        (set! i (+ i 1))))
+    (let ((_z i64 (call-leaf zero-u64-range ring pcm_off 480)))
+      (put-u32! ring (+ slot_off 20) 0)
+      (put-u64! ring slot_off 0)
+      (put-u32! ring (+ slot_off 16) 0)
+      (atomic-store-rel-u64! ring 128 (+ tl 1))
+      (return 0))))
+
+;; Fill `dst[0..n)` with `val_u32` when `src` is NULL, else copy `src[0..n)` into `dst[0..n)`.
+(def adsp_s_omg_u32_op ((dst (ptr u32 mut)) (src (ptr u32)) (n i64) (val_u32 i64)) -> i64
+  (if (or (ptr-null? dst) (< n 0)) (return -1))
+  (let ((i i64 0) (v i64 (bit-and val_u32 4294967295)))
+    (if (ptr-null? src)
+      (while (< i n) (ptr-put-u32! dst i v) (set! i (+ i 1)))
+      (while (< i n) (ptr-put-u32! dst i (ptr-load-u32 src i)) (set! i (+ i 1)))))
+  (return 0))
