@@ -265,8 +265,12 @@
                     (progn
                       (assert-ok "build alien-ml-rt-asan" b2)
                       t)))
+         (cu-fs-res (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                       "--out-dir" (sh/dirname mock-so) "--leaf" "mock_libcuda_fs") ""))
+         (_cu-fs-ok (assert-true (cat "build mock_libcuda_fs.o failed: " (at cu-fs-res 2)) (fx= (at cu-fs-res 0) 0)))
          (cc-res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                    "-fPIC" "-shared" "-o" mock-so "ext/ml/mock_libcuda.c")
+                                    "-fPIC" "-shared" "-Iext/ml" "-o" mock-so "ext/ml/mock_libcuda.c"
+                                    (sh/path-join (sh/dirname mock-so) "mock_libcuda_fs.o"))
                               "")))
     (assert-true (cat "build mock_libcuda.so failed: " (at cc-res 2)) (fx= (at cc-res 0) 0))
     (assert-true "alien-ml-rt exists" (sh/file-p rt-bin))

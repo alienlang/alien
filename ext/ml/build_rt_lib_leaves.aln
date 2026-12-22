@@ -641,6 +641,7 @@
       (equal name "rt_dw_stream_leaves")
       (equal name "rt_hopper_soc_leaves")
       (equal name "mock_libcublas_fs")
+      (equal name "mock_libcuda_fs")
       (equal name "mock_libnccl_fs")))
 
 ;; Parses CLI flags (--out-dir DIR, --repo DIR, --alien PATH, --verifier PATH, --with-hsoc, --with-w3, --only SEL, --leaf NAME),
