@@ -277,7 +277,8 @@
 ;;;         checked in every mode and on AArch64; [SKIP] without both tools), plus the R57 sync-scan limit regression
 ;;;         (tests/audio_r57_regress_test.aln, every mode and AArch64), its heap bound
 ;;;         (tests/audio_r57_mem_test.aln: 2M minimal frames rejected at the sample limit, PEAK_LIVE <= 96 MiB),
-;;;         and wav_checked RIFF/WAVE PCM/IEEE-Float/Extensible anti-CVE conformance (-O1/-O2/GC64K,
+;;;         and wav_checked RIFF/WAVE PCM/IEEE-Float/Extensible anti-CVE conformance plus flac_checked
+;;;         RFC 9639 FLAC framing/metadata-chain/CRC-8 conformance (-O1/-O2/GC64K,
 ;;;         -O2 --fail-on-opt-fallback, AArch64, Wasm32 compact).
 ;;;   timeseries  strict pure Kalman/RTS/UKF and forecasting numerical oracles, exact PELT optimality,
 ;;;               AArch64 parity, and 50,000 edge trials at -O2 and GC64K.
@@ -5921,8 +5922,22 @@
     (run-pure-a64 repo-dir alien tmp-dir "wav_checked" "tests/wav_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "wav_checked" "tests/wav_checked_test.aln")))
 
+;; Section flac_checked: RFC 9639 FLAC framing, metadata block chain & CRC-8 frame-sync checked codec across
+;; -O1/-O2/GC64K, --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+(def run-flac-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (->> tally
+    (run-modes repo-dir alien "flac_checked --strict-types --caps none" "tests/flac_checked_test.aln"
+      (list "--strict-types" "--caps" "none") "FLAC_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "flac_checked -O2 --fail-on-opt-fallback"
+      (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+            "--file" "tests/flac_checked_test.aln")
+      nil nil)
+    (run-pure-a64 repo-dir alien tmp-dir "flac_checked" "tests/flac_checked_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "flac_checked" "tests/flac_checked_test.aln")))
+
 ;; Section audio: zero-caps strict compile of the codec modules, the pure suite in every mode and on AArch64, the hostile
-;; and mutation gate, the review regressions, the float WAV heap bound, the bit-exact reference oracle, and wav_checked.
+;; and mutation gate, the review regressions, the float WAV heap bound, the bit-exact reference oracle, wav_checked,
+;; and flac_checked.
 (def run-audio ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
     (run-marker-check repo-dir "audio (wav, flac, flac_enc) compiles with --caps none --strict-types -O2"
@@ -5944,7 +5959,8 @@
     (run-peak-live-modes repo-dir alien "audio_r57 2M-frame FLAC rejected at the limit, PEAK_LIVE <= 96 MiB"
       "tests/audio_r57_mem_test.aln" (list "--strict-types" "--caps" "none") "AUDIO_R57_MEM_OK" 100663296 (list 'o1 'o2 'o2gc))
     (run-audio-oracle repo-dir alien tmp-dir)
-    (run-wav-checked repo-dir alien tmp-dir)))
+    (run-wav-checked repo-dir alien tmp-dir)
+    (run-flac-checked repo-dir alien tmp-dir)))
 
 ;; Section vector: the db.vector pure suite and builtin trap checks in every mode, and the R57 regressions in every
 ;; mode and on AArch64.
@@ -9382,7 +9398,8 @@
          (t61 (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60sd) t60sd))
          (t62 (if (or all-p (equal section "audio")) (run-audio repo-dir alien tmp-dir t61) t61))
          (t62c (if (equal section "wav_checked") (run-wav-checked repo-dir alien tmp-dir t62) t62))
-         (t63 (if (or all-p (equal section "tsdb")) (run-tsdb repo-dir alien tmp-dir t62c) t62c))
+         (t62f (if (equal section "flac_checked") (run-flac-checked repo-dir alien tmp-dir t62c) t62c))
+         (t63 (if (or all-p (equal section "tsdb")) (run-tsdb repo-dir alien tmp-dir t62f) t62f))
          (t63ot (if (or all-p (equal section "ot")) (run-ot repo-dir alien tmp-dir t63) t63))
          (t64 (if (or all-p (equal section "search")) (run-search repo-dir alien tmp-dir t63ot) t63ot))
          (t65 (if (or all-p (equal section "geo")) (run-geo repo-dir alien tmp-dir t64) t64))
@@ -9812,7 +9829,7 @@
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "tls13" "http2" "jwt" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "stack_depth"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "comp_lam" "struct_frame" "seis_ray" "sonar_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "queue_rely" "textidx" "pcloud" "sdp" "quad_nd" "geotech" "ocean_wave" "atmo_met" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "stack_depth"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
