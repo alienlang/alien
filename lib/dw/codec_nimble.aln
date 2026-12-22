@@ -165,14 +165,15 @@
            ((not (bounds-ok-p p slen end)) (res/Err (s/DwErrCorrupt "nimble: truncated string bytes")))
            (t (res/Ok (cons (sub bs p (fx+ p slen)) (fx+ p slen)))))))))
 
-  ;; Pack one byte of validity bitmap bits [base..min(base+8, n)).
-  (def- pack-valid-byte ((bm (? i64-vec)) (base i64) (n i64) (k i64) (acc i64)) -> i64
+  ;; Pack one byte of validity bitmap bits [base..min(base+8, n)) directly from 56-bit words (pure ro-fn).
+  (def- pack-valid-byte ((bm i64-vec) (base i64) (n i64) (k i64) (acc i64)) -> i64
     (if (or (fx>= k 8) (fx>= (fx+ base k) n)) acc
-      (pack-valid-byte bm base n (fx+ k 1)
-        (fxor acc (if (c/dw-valid-get bm (fx+ base k)) (fxshl 1 k) 0)))))
+      (let* ((idx (fx+ base k)) (word (fx+ (i64-vec-ref bm (fx/ idx 56)) 0))
+             (bit (fxand (fxshr word (fxmod idx 56)) 1)))
+        (pack-valid-byte bm base n (fx+ k 1) (fxor acc (fxshl bit k))))))
 
-  ;; Encode an optional 56-bit validity bitmap into ceil(n / 8) LSB-first bytes.
-  (def- encode-valid-bm-lp ((bm (? i64-vec)) (bi i64) (nb i64) (n i64) (sb !strbuf)) -> str
+  ;; @opt-hot Encode a 56-bit validity bitmap into ceil(n / 8) LSB-first bytes.
+  (def- encode-valid-bm-lp ((bm i64-vec) (bi i64) (nb i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= bi nb) (strbuf-to-str sb)
       (encode-valid-bm-lp bm (fx+ bi 1) nb n (strbuf-push-byte! sb (pack-valid-byte bm (fxshl bi 3) n 0 0)))))
 
@@ -194,30 +195,29 @@
       (fxshr u 1)
       (fx- -1 (fxshr u 1))))
 
-  ;; Append an unsigned LEB128 varint (u >= 0) into sb.
+  ;; @opt-hot Append an unsigned LEB128 varint (u >= 0) into sb.
   (def- push-uvarint! ((sb !strbuf) (u i64)) -> !strbuf
     (if (fx< u 128)
       (strbuf-push-byte! sb u)
       (push-uvarint! (strbuf-push-byte! sb (fxor (fxand u 127) 128)) (fxshr u 7))))
 
-  ;; Read a canonical unsigned LEB128 varint (at most 9 bytes, < 2^59) from bs[pos..end).
-  (def- read-uvarint-lp ((bs str) (pos i64) (end i64) (shift i64) (acc i64))
-                        -> (res/Result (pair i64 i64) s/DwErr)
+  ;; Validate canonical unsigned LEB128 varint at bs[pos..end), returning byte length 1..9 or negative error code (pure ro-fn).
+  (def- uvarint-scan ((bs str) (pos i64) (end i64) (k i64)) -> i64
     (if (fx>= pos end)
-      (res/Err (s/DwErrCorrupt "nimble: truncated varint"))
+      -1
       (let ((b (byte bs pos)))
         (cond
-          ((and (fx> shift 0) (fx= b 0))
-           (res/Err (s/DwErrCorrupt "nimble: non-canonical varint")))
-          ((fx= shift 56)
-           (if (or (fx>= b 8) (not (fx= (fxand b 128) 0)))
-             (res/Err (s/DwErrCorrupt "nimble: varint exceeds 59-bit safe range"))
-             (res/Ok (cons (fxor acc (fxshl b 56)) (fx+ pos 1)))))
-          ((fx< b 128)
-           (res/Ok (cons (fxor acc (fxshl b shift)) (fx+ pos 1))))
-          (t
-           (read-uvarint-lp bs (fx+ pos 1) end (fx+ shift 7)
-             (fxor acc (fxshl (fxand b 127) shift))))))))
+          ((and (fx> k 0) (fx= b 0)) -2)
+          ((fx= k 8) (if (or (fx>= b 8) (not (fx= (fxand b 128) 0))) -3 9))
+          ((fx< b 128) (fx+ k 1))
+          (t (uvarint-scan bs (fx+ pos 1) end (fx+ k 1)))))))
+
+  ;; Decode validated k-byte canonical unsigned LEB128 varint from bs[pos..pos+k) into an unboxed i64 (pure ro-fn).
+  (def- uvarint-decode ((bs str) (pos i64) (rem i64) (shift i64) (acc i64)) -> i64
+    (if (fx<= rem 1)
+      (fxor acc (fxshl (byte bs pos) shift))
+      (uvarint-decode bs (fx+ pos 1) (fx- rem 1) (fx+ shift 7)
+        (fxor acc (fxshl (fxand (byte bs pos) 127) shift)))))
 
   ;; Minimum bit width in [1..32] required to represent unsigned integer maxv.
   (def- min-bit-width-lp ((v i64) (w i64)) -> i64
@@ -227,7 +227,7 @@
   (def- min-bit-width ((maxv i64)) -> i64
     (if (fx<= maxv 1) 1 (min-bit-width-lp maxv 0)))
 
-  ;; Pack one unsigned value v of width rem bits starting at bit-pos into mutable byte buffer buf.
+  ;; @opt-hot Pack one unsigned value v of width rem bits starting at bit-pos into mutable byte buffer buf.
   (def- bitpack-write-val ((buf !u8-vec) (bit-pos i64) (val i64) (rem i64)) -> !u8-vec
     (if (fx<= rem 0)
       buf
@@ -241,7 +241,7 @@
              ((b1 !u8-vec) (u8-vec-set buf bi (fxor cur (fxshl chunk bo)))))
         (bitpack-write-val b1 (fx+ bit-pos take) (fxshr val take) (fx- rem take)))))
 
-  ;; Pack n unsigned values from i64-vec vals at fixed bit-width w (1..32) into a byte string (incremental bit-pos).
+  ;; @opt-hot Pack n unsigned values from i64-vec vals at fixed bit-width w (1..32) into a byte string (incremental bit-pos).
   (def- bitpack-enc-lp ((vals i64-vec) (i i64) (n i64) (w i64) (bit-pos i64) (lim i64) (nb i64) (buf !u8-vec))
                        -> (res/Result str s/DwErr)
     (if (fx>= i n)
@@ -574,14 +574,13 @@
 
   ;; Encode payload using EncDict ([u32 dict_size][dict values][u8 idx_width][packed indices]).
   (def- encode-dict ((p NimbleStreamData)) -> (res/Result str s/DwErr)
-    (let ((n (payload-len p)))
-      (match p
-        ((NsBool _ _) (res/Err (s/DwErrUnsupported "nimble: EncDict not supported for bool")))
-        ((NsStr d _)
-         (if (not (check-str-vec d 0 n))
-           (res/Err (s/DwErrValueTooLarge "nimble: string exceeds max cell size"))
-           (enc-dict-lp p 0 n (make-map) 0 5 (strbuf-new 64) (i64-vec-make n 0))))
-        (_ (enc-dict-lp p 0 n (make-map) 0 5 (strbuf-new 64) (i64-vec-make n 0))))))
+    (let* ((n (payload-len p))
+           (err (match p
+                  ((NsBool _ _) (s/DwErrUnsupported "nimble: EncDict not supported for bool"))
+                  ((NsStr d _) (if (check-str-vec d 0 n) nil (s/DwErrValueTooLarge "nimble: string exceeds max cell size")))
+                  (_ nil))))
+      (if (not (null err)) (res/Err err)
+        (enc-dict-lp p 0 n (make-map) 0 5 (strbuf-new 64) (i64-vec-make n 0)))))
 
   ;; Return integer element i from NsI32 or NsI64 payload.
   (def- int-elem-at ((p NimbleStreamData) (i i64)) -> i64
@@ -896,32 +895,32 @@
                              ((NsF64 dv _) (res/Ok (NsF64 (gather-f64 dv idxs 0 n (f64-vec-make n 0.0)) bm)))
                              (_ (res/Err (s/DwErrCorrupt "nimble: unsupported dict dtype")))))))))))))))))))
 
-  ;; Decode EncDelta sequence into i64-vec with prefix-sum overflow protection (zero-alloc 1-byte varint fast path).
+  ;; Decode EncDelta sequence into i64-vec with prefix-sum overflow protection (zero-alloc pure varint scan+decode).
   (def- dec-delta-lp ((bs str) (pos i64) (end i64) (i i64) (n i64) (prev i64) (lim i64) (nlim i64) (dst !i64-vec)) -> (res/Result i64-vec s/DwErr)
     (cond
       ((fx>= i n)
        (if (fx= pos end) (res/Ok dst) (res/Err (s/DwErrCorrupt "nimble: trailing bytes in delta stream"))))
       ((fx>= pos end) (res/Err (s/DwErrCorrupt "nimble: truncated uvarint")))
       (t
-       (let ((b0 (byte bs pos)))
-         (if (fx< b0 128)
-           (let* ((d (fxxor (fxshr b0 1) (fx- 0 (fxand b0 1))))
-                  (v (if (fx= i 0) d (fx+ prev d))))
-             (if (or (fx> v lim) (fx< v nlim))
-               (res/Err (s/DwErrCorrupt "nimble: delta accumulator overflow"))
-               (dec-delta-lp bs (fx+ pos 1) end (fx+ i 1) n v lim nlim (i64-vec-set dst i v))))
-           (match (read-uvarint-lp bs pos end 0 0)
-             ((res/Err e) (res/Err e))
-             ((res/Ok pr)
-              (let ((d (dw-nimble-zigzag-decode (car pr))))
-                (if (or (fx> d lim) (fx< d nlim))
-                  (res/Err (s/DwErrCorrupt "nimble: delta step exceeds safe range"))
-                  (let ((v (if (fx= i 0) d (fx+ prev d))))
-                    (if (or (fx> v lim) (fx< v nlim))
-                      (res/Err (s/DwErrCorrupt "nimble: delta accumulator overflow"))
-                      (dec-delta-lp bs (cdr pr) end (fx+ i 1) n v lim nlim (i64-vec-set dst i v)))))))))))))
+       (let* ((b0 (byte bs pos))
+              (vk (if (fx< b0 128) 1 (uvarint-scan bs pos end 0))))
+         (cond
+           ((fx< vk 0)
+            (res/Err (s/DwErrCorrupt
+              (cond ((fx= vk -1) "nimble: truncated varint")
+                    ((fx= vk -2) "nimble: non-canonical varint")
+                    (t "nimble: varint exceeds 59-bit safe range")))))
+           (t
+            (let* ((u (if (fx= vk 1) b0 (uvarint-decode bs pos vk 0 0)))
+                   (d (fxxor (fxshr u 1) (fx- 0 (fxand u 1)))))
+              (if (or (fx> d lim) (fx< d nlim))
+                (res/Err (s/DwErrCorrupt "nimble: delta step exceeds safe range"))
+                (let ((v (if (fx= i 0) d (fx+ prev d))))
+                  (if (or (fx> v lim) (fx< v nlim))
+                    (res/Err (s/DwErrCorrupt "nimble: delta accumulator overflow"))
+                    (dec-delta-lp bs (fx+ pos vk) end (fx+ i 1) n v lim nlim (i64-vec-set dst i v))))))))))))
 
-  ;; Narrow i64-vec into i32-vec while verifying every value is within signed 32-bit range.
+  ;; @opt-hot Narrow i64-vec into i32-vec while verifying every value is within signed 32-bit range.
   (def- narrow-i64->i32 ((src i64-vec) (i i64) (n i64) (dst !i32-vec)) -> (res/Result i32-vec s/DwErr)
     (if (fx>= i n)
       (res/Ok dst)
@@ -1030,7 +1029,7 @@
                      (bm-short (if (null bm) nil (fx< (i64-vec-len bm) (c/dw-valid-words n)))))
                 (if bm-short
                   (res/Err (s/DwErrInvalidArg "nimble: validity bitmap shorter than elem_count"))
-                  (let* ((bm-str (if has-nulls (encode-valid-bm-lp bm 0 (fxshr (fx+ n 7) 3) n (strbuf-new 32)) ""))
+                  (let* ((bm-str (if (null bm) "" (encode-valid-bm-lp bm 0 (fxshr (fx+ n 7) 3) n (strbuf-new 32))))
                          (raw (if has-nulls (cat bm-str (cdr epr)) (cdr epr))))
                     (if (fx> (len raw) (s/DW-MAX-COL-UNCOMP))
                       (res/Err (s/DwErrValueTooLarge "nimble: stream uncompressed size exceeds 16 MiB cap"))
