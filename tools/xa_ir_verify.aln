@@ -39,6 +39,7 @@
     (print "  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy")
     (print "  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)")
     (print "  --allow-priv-isa    With --strict-unpriv: permit only the narrow Typed Alien-S l.isa MIR lowering matrix")
+    (print "  --allow-crc32       With --strict-unpriv: permit static HW CRC32C (SSE4.2 / ARMv8.1 CRC32) on freestanding Alien-S dumps")
     (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     (print "  --ct-check <fn>:<i,j,...>")
     (print "                      Two-level constant-time taint check of <fn> with secret parameters i,j,... over")
@@ -161,6 +162,7 @@
          (m (put m "verbose" nil))
          (m (put m "strict-unpriv" nil))
          (m (put m "allow-priv-isa" nil))
+         (m (put m "allow-crc32" nil))
          (m (put m "arch" "x86-64"))
          (m (put m "arch-explicit" nil))
          (m (put m "arch-val" nil))
@@ -211,11 +213,11 @@
     (t nil)))
 
 ;; Return true when `--target` triple `tv` and `--minos` `mv` statically guarantee Apple ARMv8.1 CRC32
-;; (`aarch64-apple-darwin`, `aarch64-apple-ios-sim`, or `aarch64-apple-ios` with `minos >= 17`).
+;; (`aarch64-apple-darwin`, `aarch64-apple-ios-sim`, `aarch64-apple-none`, or `aarch64-apple-ios` with `minos >= 17`).
 (def xav-target-static-a64-crc32-p ((tv any) (mv any)) -> bool
   (let ((ct (xav-canon-a64-target tv)))
     (cond
-      ((or (equal ct "aarch64-apple-darwin") (equal ct "aarch64-apple-ios-sim")) t)
+      ((or (equal ct "aarch64-apple-darwin") (equal ct "aarch64-apple-ios-sim") (equal ct "aarch64-apple-none")) t)
       ((equal ct "aarch64-apple-ios")
        (and (stringp mv) (fx>= (xav-parse-minos-major mv) 17)))
       (t nil))))
@@ -265,6 +267,8 @@
        (cons nil "--allow-priv-isa requires --strict-unpriv"))
       ((and (get cfg "allow-priv-isa") (not (get cfg "fs-target")))
        (cons nil "--allow-priv-isa requires a freestanding *-none --target (x86-64-none, aarch64-none, or aarch64-apple-none)"))
+      ((and (get cfg "allow-crc32") (not (get cfg "strict-unpriv")))
+       (cons nil "--allow-crc32 requires --strict-unpriv"))
       ((and (get cfg "fs-target") (not (get cfg "strict-unpriv")))
        (cons nil (cat "freestanding --target " (str (get cfg "target-val")) " requires --strict-unpriv")))
       ((and (not (null (get cfg "minos"))) (not (xav-target-apple-a64-p (get cfg "target-val"))))
@@ -287,6 +291,8 @@
          (xav-parse-args-loop rem (put cfg "strict-unpriv" t)))
         ((equal a "--allow-priv-isa")
          (xav-parse-args-loop rem (put cfg "allow-priv-isa" t)))
+        ((equal a "--allow-crc32")
+         (xav-parse-args-loop rem (put cfg "allow-crc32" t)))
         ((equal a "--arch")
          (if (or (null rem) (not (or (equal (car rem) "x86-64") (equal (car rem) "aarch64"))))
            (cons nil "invalid --arch value (expected x86-64 or aarch64)")
@@ -954,7 +960,8 @@
           ((not (null (get cfg "air-file")))
            (let* ((ap (get cfg "air-file"))
                   (rt0 (xav-make-rt-tables-opts (get cfg "strict-unpriv")))
-                  (rt1 (if (get cfg "allow-priv-isa") (xav-rt-with-allow-priv-isa rt0) rt0))
+                  (rt1a (if (get cfg "allow-priv-isa") (xav-rt-with-allow-priv-isa rt0) rt0))
+                  (rt1 (if (get cfg "allow-crc32") (xav-rt-with-allow-crc32 rt1a) rt1a))
                   (rt1b (if (stringp (get cfg "target-val"))
                           (xav-rt-with-a64-target rt1 (get cfg "target-val") (get cfg "minos"))
                           rt1))

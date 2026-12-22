@@ -889,7 +889,7 @@
                             (let ((d (xav-a64-csp-nhr-fn-deps af nogc))) (if (null d) m (put m k d))))
                   (map) fns)))
     (vec 'csp-prep lmod fns (xav-a64-csp-nhr-fix cands) (xav-a64-csp-legacy-p rt-tbls) labels
-         nogc (map) (xav-a64-csp-fix-vecs-safe items fns labels mir-fns t) (map) (map))))
+         nogc (map) (xav-a64-csp-fix-vecs-safe items fns labels mir-fns t) (map) (map) nil)))
 
 ;; Like xav-a64-csp-prep, recording whether `form` uses a historical `-v1` root under `--legacy-dump`.
 (def xav-a64-csp-prep-form (form lmod mir-fns (rt-tbls list)) -> vec
@@ -1213,6 +1213,8 @@
 (def- xav-a64-csp-tjoin (a b (gcs map)) -> any
   (cond
     ((equal a b) a)
+    ((and (pairp a) (eq (car a) 'zinit) (pairp b) (eq (car b) 'zinit)) (let ((zs (xav-a64-csp-zinit-inter (cdr a) (cdr b) nil))) (if (null zs) 'undef (cons 'zinit zs))))
+    ((or (and (pairp a) (eq (car a) 'zinit)) (and (pairp b) (eq (car b) 'zinit))) 'undef)
     ((and (pairp (xav-a64-csp-tnames a)) (pairp (xav-a64-csp-tnames b))
           (pairp (xav-a64-csp-tinter (xav-a64-csp-tnames a) (xav-a64-csp-tnames b))))
      (let* ((inter (xav-a64-csp-tinter (xav-a64-csp-tnames a) (xav-a64-csp-tnames b)))
@@ -1593,7 +1595,9 @@
                (stp-q-off (let ((q1 (xav-a64-csp-qtok (at st (fx+ 32 (xav-i1 ins))) fr (at cx 2) (at cx 6)))
                                 (q2 (xav-a64-csp-qtok (at st (fx+ 32 (xav-i2 ins))) fr (at cx 2) (at cx 6))))
                             (list (cons lo q1) (cons (fx+ lo 8) q1) (cons (fx+ lo 16) q2) (cons (fx+ lo 24) q2))))
-               (else (xav-a64-csp-fresh-words lo hi fr)))))
+               (else (let* ((alw (fxand lo -8)) (fm (at st 64)) (sp (and (fx>= (vec-len cx) 12) (not (null (at cx 11))))))
+                       (if (and sp (fx< alw 0) (fx<= hi (fx+ alw 8)) (or (not (eq (get-or fm alw (at st 65)) 'undef)) (xav-a64-csp-zinit-hit-p fm alw (fx+ alw 8))))
+                         (list (cons alw fr)) (xav-a64-csp-fresh-words lo hi fr)))))))
     (put st 64 (xav-a64-csp-fm-store (at st 64) lo hi ws))))
 
 ;; Fresh tokens for the aligned words of a partial store of [lo, hi) that lie fully inside it (none for a sub-word).
@@ -1602,11 +1606,7 @@
 
 ;; Narrow FP register slots `[r, e)` to their low 64-bit scalar view (AAPCS64 callees preserve `d8..d15`, not `q8..q15`).
 (def- xav-a64-csp-q-narrow ((st vec) (r i64) (e i64)) -> vec
-  (if (fx>= r e)
-    st
-    (let* ((x (at st r))
-           (nx (xav-a64-csp-ftok x)))
-      (xav-a64-csp-q-narrow (if (eq nx x) st (put st r nx)) (fx+ r 1) e))))
+  (if (fx>= r e) st (let* ((x (at st r)) (nx (xav-a64-csp-ftok x))) (xav-a64-csp-q-narrow (if (eq nx x) st (put st r nx)) (fx+ r 1) e))))
 
 ;; State after a call at `j`: the result registers `x0 .. x(g-1)` and `d0 .. d(f-1)` fresh, every other caller-saved
 ;; register (`x0..x18`, `x30`, `d0..d7`, `d16..d31`) clobbered, callee-saved `v8..v15` narrowed to low 64-bit `d8..d15`;

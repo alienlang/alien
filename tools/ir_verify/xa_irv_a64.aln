@@ -607,7 +607,7 @@
                str-w str-h str-b stur-w stur-h stur-b stlr-x stlr-w stlr-h stlr-b
                str-rx str-rw str-rh str-rb)
        (xav-a64-reg-bit (xav-i1 ins) nil))
-      ((stp-pre)
+      ((stp-pre stp-post)
        (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
       ((stlxr-x stlxr-w stlxr-h stlxr-b) (xav-a64-reg-bit (xav-i2 ins) nil))
       ((casal-x casal-w casal-h casal-b)
@@ -775,7 +775,7 @@
   (map-fold (lambda ((acc i64) (k i64) (v i64)) -> i64 (if (or (fx= v 8704) (fx= v 8736)) (fxor acc (xav-bit k)) acc)) 0 tc))
 
 ;; Merge two AArch64 abstract states at a CFG join; fails closed when stack depth or frame status disagrees.
-(def- xav-a64-st-merge ((a vec) (b vec) (fn-name str) (blk i64)) -> (values bool vec str)
+(def- xav-a64-st-merge ((a vec) (b vec) (fn-name str) (blk i64) (s-mode-p bool)) -> (values bool vec str)
   (cond
     ((not (and (fx= (at a 0) (at b 0))
                (eq (at a 1) (at b 1))
@@ -818,9 +818,10 @@
                                ((eq (at a 13) (at b 13)) (at a 13))
                                ((or (fx= (map-len (at a 13)) 0) (fx= (map-len (at b 13)) 0)) (map))
                                (t (xav-a64-map-eq-inter (at a 13) (at b 13)))))
-                    (consts (xav-a64-merge-otel-consts
+                    (consts1 (xav-a64-merge-otel-consts
                               (xav-a64-merge-oc-consts (xav-a64-merge-disc-consts consts0 (at a 13) (at b 13) (at a 23) (at b 23) (at a 25) (at b 25)) (at a 13) (at b 13) (at a 25) (at b 25))
                               a b))
+                    (consts (if (not s-mode-p) consts1 (xav-a64-merge-nn-consts consts1 (at a 13) (at b 13) (at a 7) (at b 7) num)))
                     (hp-rem (if (fx< (at a 10) (at b 10)) (at a 10) (at b 10)))
                     (same-x9s (and (fx< (at a 21) 0) (fx= (at a 21) (at b 21))))
                     (nx9s (if same-x9s (at a 21) 0))
@@ -1414,7 +1415,7 @@
 ;; Advance exact `tc-ptrs`, `stk-ptrs` (unified entry-SP-relative, framed or unframed), `unk-m`, and catch-record
 ;; provenance `(ctop-m, ccand-m, crec-m)` using a strict whitelist: ANY non-whitelisted op reading a pointer value
 ;; taints its written GPRs into `unk-m`, and non-plain TC loads taint their destination into `unk-m`.
-(def- xav-a64-step-ptrs ((ins list) (st vec) (wmask i64) (framed bool) (sp-off i64) (fp-off i64) (t2-in-b i64))
+(def- xav-a64-step-ptrs ((ins list) (st vec) (wmask i64) (framed bool) (sp-off i64) (fp-off i64) (t2-in-b i64) (ctx vec) (fn-name str))
   -> (values xai-int-int-map xai-int-int-map i64 i64 i64 i64)
   (if (fx= (fxand wmask 2147483647) 0)
     (values (at st 14) (at st 15) (at st 16) (at st 17) (at st 18) (at st 19))
@@ -1454,6 +1455,10 @@
             (values tc0 stk0 (fxor unk0 rbit) (fxor ctop0 rbit) ccand0 crec0))
            ((xav-a64-tc-plain-load-p ins toff) (values tc0 stk0 unk0 ctop0 ccand0 crec0))
            (t (values tc0 stk0 (fxor unk0 rbit) ctop0 ccand0 crec0)))))
+      ((and (or (eq op 'ldr-rb) (eq op 'ldrsb-rx) (eq op 'ldr-rh) (eq op 'ldrsh-rx)
+                (eq op 'ldr-rw) (eq op 'ldrsw-rx) (eq op 'ldr-rx))
+            (fx> rbit 0) (xav-a64-alloca-dyn-ok-p ins st ctx fn-name))
+       (values tc0 stk0 unk0 ctop0 ccand0 crec0))
       ((and (or (eq op 'ldp-off) (eq op 'ldp-post))
             (or (fx= (xav-i3 ins) 28) (has tc-in (xav-i3 ins))))
        (values tc0 stk0 (fxor unk0 wmask) ctop0 ccand0 crec0))
@@ -1975,7 +1980,7 @@
                         (case op ((movn and-bm orr-bm eor-bm ubfm sbfm sub-i add-i12 sub-i12
                                         adds-i subs-i neg-r mvn-r mvn-w add-r sub-r orr-r eor-r and-r bic-r mul sdiv udiv) t)
                           (else nil))))
-         (e-st (if nonst-gpr "" (xav-a64-check-store ins st strict-p fn-name idx in-pat (at ctx 10)))))
+         (e-st (if nonst-gpr "" (xav-a64-check-store ins st strict-p fn-name idx in-pat (at ctx 10) ctx))))
         (if (not (equal e-st ""))
           (values nil st e-st)
           (bind (e-res nhp-rem)
@@ -2023,15 +2028,15 @@
                                                                  mul sdiv udiv adr-lbl adr-lbl-add) t)
                                                   (else nil)))))
                                 (values (at st 14) (at st 15) (at st 16) (at st 17) (at st 18) (at st 19))
-                                (xav-a64-step-ptrs ins st wmask nfr nsp nfpo t2-in-b))
+                                (xav-a64-step-ptrs ins st wmask nfr nsp nfpo t2-in-b ctx fn-name))
                               (let* ((nconsts0 (if (or (fx= (fxand wmask 2147483647) 0)
                                                        (and (fx= (map-len (at st 13)) 0)
                                                             (not (or (eq op 'movz) (eq op 'movn) (eq op 'adr-lbl) (eq op 'adr-lbl-add)))))
                                                  (at st 13)
                                                  (xav-a64-step-consts ins (at st 13) wmask fn-entries strict-p fn-name
                                                    (has (at (at ctx 9) 7) fn-name) (at (at ctx 9) 9))))
-                                     (nconsts1 (if (not (or (has nconsts0 101) (has nconsts0 105))) nconsts0
-                                                 (xav-a64-inval-disc-consts nconsts0 ins st wmask nsp)))
+                                     (nconsts1a (if (not (or (has nconsts0 101) (has nconsts0 105))) nconsts0 (xav-a64-inval-disc-consts nconsts0 ins st wmask nsp)))
+                                     (nconsts1 (if (or (and (fx> (vec-len ctx) 14) (vecp (at ctx 14))) (has nconsts1a 15031)) (xav-a64-step-dyn-al ins st nconsts1a wmask ctx) nconsts1a))
                                      (hwm (xav-a64-hp-wmask ins wmask))
                                      (nhp-pre (xav-a64-step-hp-pre ins (at st 8) (at st 13) (at st 6) (at st 7) hwm))
                                      (keep (fxxor wmask 2147483647))
@@ -2206,11 +2211,12 @@
            (let* ((ins1 (at imap (fx- i0 1)))
                   (op1 (car ins1)))
              (cond
-               ((and (eq op1 'cmp-i) (fx< (xav-i1 ins1) 31))
-                (let* ((r (xav-i1 ins1)) (k (xav-i2 ins1))
+               ((and (or (eq op1 'cmp-i) (eq op1 'cmp-i12)) (fx< (xav-i1 ins1) 31))
+                (let* ((r (xav-i1 ins1)) (k (if (eq op1 'cmp-i12) (fxshl (xav-i2 ins1) 12) (xav-i2 ins1)))
+                       (r-nn (not (fx= (fxand (fxor (at st 7) (fxand (get-or (at st 13) 15039 0) 268435455)) (xav-bit r)) 0)))
                        ;; Tag-4 closure guard: (and-bm t s 0 2) (cmp-i t 4) (bcond "ne"/"eq" _); only a closure-eligible
                        ;; s (elig-m, A7) is promoted to clo-m, so a constant, ALU result or data label + 4 never is.
-                       (clo-src (if (and (fx= k 4) (fx>= i0 (fx+ s 2)))
+                       (clo-src (if (and (eq op1 'cmp-i) (fx= k 4) (fx>= i0 (fx+ s 2)))
                                   (let ((ins2 (at imap (fx- i0 2))))
                                     (if (and (eq (car ins2) 'and-bm) (fx= (xav-i1 ins2) r)
                                              (fx< (xav-i2 ins2) 31) (not (fx= (xav-i2 ins2) r))
@@ -2227,6 +2233,10 @@
                      (values (xav-a64-st-with-ubnd-add st imap s i0 r k) st))
                     ((or (equal cc "ls") (equal cc "be"))
                      (values (xav-a64-st-with-ubnd-add st imap s i0 r (fx+ k 1)) st))
+                    ((and r-nn (equal cc "ge") (fx>= k 1)) (values st (xav-a64-st-with-ubnd-add st imap s i0 r k)))
+                    ((and r-nn (equal cc "gt")) (values st (xav-a64-st-with-ubnd-add st imap s i0 r (fx+ k 1))))
+                    ((and r-nn (equal cc "lt") (fx>= k 1)) (values (xav-a64-st-with-ubnd-add st imap s i0 r k) st))
+                    ((and r-nn (equal cc "le")) (values (xav-a64-st-with-ubnd-add st imap s i0 r (fx+ k 1)) st))
                     ((or (equal cc "eq") (equal cc "e"))
                      (let ((st-t1 (if (and (fx>= k 0) (fx< k 4096))
                                     (xav-a64-st-drop-slot-from-ld (xav-a64-st-drop-sa (xav-a64-st-with-ubnd st r (fx+ k 1)) r)
@@ -2258,14 +2268,14 @@
                ((and (eq op1 'cmp-r) (fx< (xav-i1 ins1) 31) (fx< (xav-i2 ins1) 31) (has (at st 13) (xav-i2 ins1)))
                 (let ((r (xav-i1 ins1)) (rc (xav-i2 ins1)) (k (get (at st 13) (xav-i2 ins1))))
                   (cond
-                    ((or (fx<= k 0) (fx> k 1073741824)) (values st st))
+                    ((or (fx<= k 0) (fx> k 1073741824)) (xav-a64-refine-sub-cmp imap s i0 ins1 cc st))
                     ((or (equal cc "hi") (equal cc "a")) (values st (xav-a64-st-with-ubnd-add-k st imap s i0 r rc (fx+ k 1))))
                     ((or (equal cc "ls") (equal cc "be")) (values (xav-a64-st-with-ubnd-add-k st imap s i0 r rc (fx+ k 1)) st))
                     ((or (equal cc "cs") (equal cc "hs") (equal cc "ae")) (values st (xav-a64-st-with-ubnd-add-k st imap s i0 r rc k)))
                     ((or (equal cc "cc") (equal cc "lo") (equal cc "b")) (values (xav-a64-st-with-ubnd-add-k st imap s i0 r rc k) st))
-                    (t (values st st)))))
-               (t (values st st)))))))
-      (t (values st st)))))
+                    (t (xav-a64-refine-sub-cmp imap s i0 ins1 cc st)))))
+               (t (xav-a64-refine-sub-cmp imap s i0 ins1 cc st)))))))
+      (t (xav-a64-refine-tb63 ins0 st)))))
 
 ;; Match a jump-table dispatch ending at `(br dst)` (`adr-lbl base xjtbl_*` -> `ldr-rx dst base idx 1` -> `br dst`),
 ;; returning `(values t jtbl-lbl idx-reg)` or `(values nil nil -1)`.
@@ -2597,22 +2607,18 @@
          (values t (list (cons (fx+ b 1) st)) ""))))))
 
 ;; Push outgoing CFG edges into the worklist, merging states at already-visited blocks.
-(def- xav-a64-push-edges ((edges list) (in-map (map i64 vec)) (wl list) (fn-name str)) -> (values bool (map i64 vec) list str)
+(def- xav-a64-push-edges ((edges list) (in-map (map i64 vec)) (wl list) (fn-name str) (s-mode-p bool)) -> (values bool (map i64 vec) list str)
   (if (null edges)
     (values t in-map wl "")
-    (let* ((ed (car edges))
-           (dst (car ed))
-           (nst (cdr ed)))
+    (let* ((ed (car edges)) (dst (car ed)) (nst (cdr ed)))
       (if (not (has in-map dst))
-        (xav-a64-push-edges (cdr edges) (put in-map dst nst) (cons dst wl) fn-name)
+        (xav-a64-push-edges (cdr edges) (put in-map dst nst) (cons dst wl) fn-name s-mode-p)
         (let ((old (get in-map dst)))
-          (bind (okm mst em) (xav-a64-st-merge old nst fn-name dst)
+          (bind (okm mst em) (xav-a64-st-merge old nst fn-name dst s-mode-p)
             (cond
               ((not okm) (values nil in-map nil em))
-              ((xav-a64-st-eq-p old mst)
-               (xav-a64-push-edges (cdr edges) in-map wl fn-name))
-              (t
-               (xav-a64-push-edges (cdr edges) (put in-map dst mst) (cons dst wl) fn-name)))))))))
+              ((xav-a64-st-eq-p old mst) (xav-a64-push-edges (cdr edges) in-map wl fn-name s-mode-p))
+              (t (xav-a64-push-edges (cdr edges) (put in-map dst mst) (cons dst wl) fn-name s-mode-p)))))))))
 
 ;; The state of the first edge of `edges` that enters block 0 (the function entry) without the unmodified entry closure
 ;; in x9 (EN, xav-a64-env-en-p), or nil.
@@ -2625,7 +2631,7 @@
 ;; xav-a64-push-edges after the entry check of a function that reads x9 on entry (xav-a64-env-fn-p): a branch back to
 ;; its entry block re-enters its body with that environment, so it must still carry its unmodified entry closure in
 ;; x9 (instruction `i` names the branch in the diagnostic).
-(def- xav-a64-push-edges-env ((edges list) (in-map (map i64 vec)) (wl list) (fn-name str) (fn-entries xai-str-set) (i i64))
+(def- xav-a64-push-edges-env ((edges list) (in-map (map i64 vec)) (wl list) (fn-name str) (fn-entries xai-str-set) (i i64) (s-mode-p bool))
   -> (values bool (map i64 vec) list str)
   (let ((bad (xav-a64-entry-edges-bad edges)))
     (if (and (not (null bad)) (xav-a64-env-fn-p fn-name fn-entries))
@@ -2634,7 +2640,7 @@
                                   (if (xav-a64-env-x9-ok-p bad)
                                     "other than its unmodified entry closure"
                                     "that is not a guarded closure (or is a static closure record)")))
-      (xav-a64-push-edges edges in-map wl fn-name))))
+      (xav-a64-push-edges edges in-map wl fn-name s-mode-p))))
 
 ;; Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
 (def- xav-a64-wl-loop ((wl list) (in-map (map i64 vec)) (bmap vec) (imap vec) (l2b xai-str-int-map)
@@ -2645,25 +2651,16 @@
     ((null wl) (values t "OK"))
     ((fx> steps max-steps) (values nil (cat fn-name ": AArch64 CFG dataflow exceeded step budget")))
     (t
-     (let* ((b (car wl))
-            (nb (vec-len bmap))
-            (rng (at bmap b))
-            (s (car rng))
-            (e (cdr rng))
-            (st0 (get in-map b))
-            (tail-n (xav-a64-catch-unwind-len imap s e))
-            (is-catch-tail (fx> tail-n 0))
-            (last-op (car (at imap (fx- e 1))))
-            (body-end (cond
-                        (is-catch-tail (fx- e tail-n))
-                        ((xav-a64-term-op-p last-op) (fx- e 1))
-                        (t e))))
+     (let* ((b (car wl)) (nb (vec-len bmap)) (rng (at bmap b)) (s (car rng)) (e (cdr rng)) (st0 (get in-map b))
+            (tail-n (xav-a64-catch-unwind-len imap s e)) (is-catch-tail (fx> tail-n 0))
+            (last-op (car (at imap (fx- e 1)))) (s-mode-p (and (fx> (vec-len ctx) 14) (vecp (at ctx 14))))
+            (body-end (cond (is-catch-tail (fx- e tail-n)) ((xav-a64-term-op-p last-op) (fx- e 1)) (t e))))
        (bind (okb st1 eb xedges dead) (xav-a64-step-blk-body imap s s body-end st0 fn-entries llbls l2b strict-p fn-name
                                         nil t2-in-b ctx)
          (cond
            ((not okb) (values nil eb))
            (dead
-            (bind (okp nim nwl ep) (xav-a64-push-edges-env xedges in-map (cdr wl) fn-name fn-entries (fx- e 1))
+            (bind (okp nim nwl ep) (xav-a64-push-edges-env xedges in-map (cdr wl) fn-name fn-entries (fx- e 1) s-mode-p)
               (if (not okp)
                 (values nil ep)
                 (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
@@ -2672,14 +2669,15 @@
             (let ((ce (xav-a64-catch-tail-err st1 imap s body-end)))
               (if (not (equal ce ""))
                 (values nil (cat fn-name "@" (str (fx- e tail-n)) ": " ce))
-                (bind (okp nim nwl ep) (xav-a64-push-edges-env xedges in-map (cdr wl) fn-name fn-entries (fx- e 1))
+                (bind (okp nim nwl ep) (xav-a64-push-edges-env xedges in-map (cdr wl) fn-name fn-entries (fx- e 1) s-mode-p)
                   (if (not okp)
                     (values nil ep)
                     (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
                       fn-name (fx+ steps 1) max-steps t2-in-b ctx))))))
            (t
-            (bind (okt edges et)
+            (bind (okt edges0 et)
               (xav-a64-step-term imap b nb s e st1 l2b jtbl-m fn-entries strict-p fn-name ctx)
+              (let ((edges (if okt (xav-a64-cut-zinit-edges edges0 b st1 ctx fn-name) edges0)))
               (bind (okw wedges ew) (if okt (xav-a64-term-throw-edges (at imap (fx- e 1)) st1 fn-name (fx- e 1))
                                       (values t nil ""))
                 (cond
@@ -2687,11 +2685,11 @@
                   ((not okw) (values nil ew))
                   (t
                    (bind (okp nim nwl ep) (xav-a64-push-edges-env (append wedges (append xedges edges)) in-map (cdr wl)
-                                            fn-name fn-entries (fx- e 1))
+                                            fn-name fn-entries (fx- e 1) s-mode-p)
                      (if (not okp)
                        (values nil ep)
                        (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
-                         fn-name (fx+ steps 1) max-steps t2-in-b ctx))))))))))))))
+                         fn-name (fx+ steps 1) max-steps t2-in-b ctx)))))))))))))))
 
 ;;; ---- A6: Module-Level Verification & CLI / File Entrypoints ----
 
@@ -2781,11 +2779,10 @@
                           fn-name 0 (fx+ 256 (fx* nb 32)) (xav-t2-fn-in-bytes fent lmod)
                           (vec (at ctx 0) (at ctx 1) (at ctx 2) imap (at ctx 4) t2-pm (get-or (at ctx 1) fn-name 1) mv-en mv-wr (at ctx 9) (has (at ctx 10) fn-name) allow-priv
                                (and (fx>= (vec-len (at ctx 9)) 18) (has (at (at ctx 9) 17) fn-name))
-                               (if (and (fx>= (vec-len (at ctx 9)) 19) (mapp (at (at ctx 9) 18))) (get-or (at (at ctx 9) 18) fn-name nil) nil)))
+                               (if (and (fx>= (vec-len (at ctx 9)) 19) (mapp (at (at ctx 9) 18))) (get-or (at (at ctx 9) 18) fn-name nil) nil)
+                               (if (fx> (vec-len ctx) 13) (at ctx 13) nil) (if (and (fx> (vec-len ctx) 13) (vecp (at ctx 13))) (xav-a64-precompute-zinit-bmap imap bmap l2b) nil)))
                         (bind (okc msgc)
-                          (if (and ok has-crc (not static-crc32))
-                            (xav-a64-crc32-guard-fn fn-name imap bmap l2b jtbl-m)
-                            (values ok msg))
+                          (if (and ok has-crc (not static-crc32)) (xav-a64-crc32-check-opt fn-name imap bmap l2b jtbl-m ctx) (values ok msg))
                           (bind (ok1 msg1) (if okc (xav-a64-csp-check fent imap cfg lmod) (values okc msgc))
                             (values ok1 msg1 n)))))))))))))))
 
@@ -2804,7 +2801,8 @@
         ((not ok) (values nil msg nf ni))
         ((and (fx> (map-len roots) 0) (stringp (get-or roots (nth 0 (car fents)) nil)))
          (values nil (cat (nth 0 (car fents)) (get roots (nth 0 (car fents)))) nf ni))
-        ((and (fx> (map-len roots) 0) (has roots (nth 0 (car fents))))
+        ((and (fx> (map-len roots) 0) (has roots (nth 0 (car fents)))
+              (not (and (fx> (vec-len ctx) 13) (vecp (at ctx 13)) (has (at (at ctx 13) 1) (nth 0 (car fents))))))
          (let* ((fn (nth 0 (car fents)))
                 (rv (get roots fn)))
            (values nil
@@ -2877,11 +2875,13 @@
                                 (values nil (cat "[" mode " A64-MIR] " tb-msg) (fx+ nf-h nf-l) 0 0)
                                 (bind (rmv-m t2-pm) (xav-t2-a64-air-maps mir-fns lmod)
                                   (let* ((sa-info (xav-a64-build-sa-ret cfgs cfgm mv-sets rmv-m mir-fns lmod))
-                                         (ctx (vec am1 rmv-m cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv static-crc32)))
+                                         (s-sum (if (xav-a64-raw-alien-s-dump-p mode hmod lmod mir-fns entries rt-tbls)
+                                                  (xav-a64-compute-s-esc mir-fns) nil))
+                                         (ctx (vec am1 rmv-m cfgm nil mv-sets t2-pm 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv static-crc32 s-sum)))
                                     (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm (xav-rt-strict-noalloc-set))
                                       (bind (ok-m msg-m mf mi)
                                         (xav-a64-verify-fns-loop mir-fns entries strict-p roots cfgm ctx 0 0
-                                          (xav-a64-csp-prep-form-fix form lmod mir-fns rt-tbls rpfix apfix clofix))
+                                          (put (xav-a64-csp-prep-form-fix form lmod mir-fns rt-tbls rpfix apfix clofix) 11 (not (null s-sum))))
                                         (if (not ok-m)
                                           (values nil (xav-a64-mir-fail-msg mir-fns lmod v2-p mode msg-m) (fx+ nf-h nf-l) mf mi)
                                           (bind (ok-t2 msg-t2) (xav-a64-tier2-verify-mod mir-fns lmod v2-p)

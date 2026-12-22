@@ -104,7 +104,8 @@
       ((fx= (fxand w 4294963231) 3573755935) nil)                 ;; DMB/DSB/ISB
       ((or (fx= (fxand w 2113929216) 872415232)                   ;; CBZ/CBNZ
            (fx= (fxand w 2113929216) 905969664)) (fx= rd r))      ;; TBZ/TBNZ
-      ((fx= (fxand w 2139095040) 1384120320) (fx= rd r))          ;; MOVZ/MOVN/MOVK
+      ((fx= (fxand w 528482304) 310378496) (fx= rd r))            ;; MOVZ/MOVN/MOVK
+      ((fx= (fxand w 520093696) 268435456) (fx= rd r))            ;; ADR/ADRP
       ((or (fx= (fxand op4 14) 8)                                 ;; DP immediate (ADD/SUB/CMP/AND/UBFM/EXTR)
            (fx= (fxand w 2130706432) 285212672))                  ;; ADD/SUB imm
        (or (fx= rd r) (fx= rn r)))

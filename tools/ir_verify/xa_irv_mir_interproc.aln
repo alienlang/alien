@@ -547,7 +547,7 @@
       (if ok (xav-amir-tsv-dead-jtbl imap n lmap rb rret jctx (cdr bids) s2 f2) (values nil s2 f2)))))
 
 ;; True when GPR bit `rb` is dead on every path from `i`: each path fully rewrites it (never cmov, setcc or another
-;; partial write) or ends in `ud2`, a `ret` that returns no register of `rret` (xav-amir-tsv-ret-mask), or a runtime
+;; partial write) or ends in a non-returning trap call, a `ret` that returns no register of `rret` (xav-amir-tsv-ret-mask), or a runtime
 ;; tail transfer whose xav-amir-rt-use-mask omits it, before any read. A store that may write the multi-value count or
 ;; marker (xav-amir-tsv-mv-store-p) reads rdx/rcx/r8, a runtime call its argument mask and leaves `rb` as it was; a user
 ;; call or transfer, an unverified indirect transfer, any transfer to rt_unwind_return (which hands the unwind target
@@ -567,7 +567,7 @@
            (values t seen fuel)
            (xav-amir-tsv-dead-p imap n lmap rb rret jctx (fx+ i 1) (put seen i t) (fx- fuel 1))))
         ((fx= op 21) (values (fx= (fxand (fxand rret 65535) rb) 0) seen fuel))
-        ((fx= op 75) (values t seen fuel))
+        ;; op 75 (pause) is a fallthrough nop handled by the default zero-rw-mask arm, never a terminator.
         ((or (fx= op 5) (fx= op 7) (fx= op 9)) (xav-amir-tsv-dead-xfer imap n lmap rb rret jctx i ins op seen fuel))
         ((fx= op 60)
          (let ((treg (xav-i1 ins)))
@@ -603,7 +603,7 @@
       ((equal tgt "rt_unwind_return") (values nil seen fuel))
       ((not (fx= (fxand (xav-amir-rt-use-mask tgt) rb) 0)) (values nil seen fuel))
       ((and (fx= op 7) (equal tgt "rt_x64_wr_slow")) (values nil seen fuel))
-      ((fx= op 7) (values t seen fuel))
+      ((or (fx= op 7) (and (fx= op 9) (xav-trap-label-p tgt))) (values t seen fuel))
       (t (xav-amir-tsv-dead-p imap n lmap rb rret jctx (fx+ i 1) seen (fx- fuel 1))))))
 
 ;; True when `imap[i..n)` has an exact reload `(2 r 5 off)` (or `seen` one already) and every one leaves `r` dead
