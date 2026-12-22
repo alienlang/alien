@@ -144,11 +144,11 @@
             (if (fx= (len verifier) 0) nil (list verifier)))
     nil))
 
-;; Verify both emitted 28-routine MIR dumps directly with build/alien-ir-verify --strict-unpriv.
+;; Verify both emitted 28-routine MIR dumps directly with build/alien-ir-verify --strict-unpriv under explicit freestanding targets.
 (def- check-direct-mir ((work str)) -> (list sym) (!fs-ro !exec !io)
   (let* ((v "./build/alien-ir-verify")
-         (rx (sh/exec-timeout 120 nil (list v "--strict-unpriv" "--air-file" (cat work "/aos-x64.mir")) ""))
-         (ra (sh/exec-timeout 120 nil (list v "--strict-unpriv" "--air-file" (cat work "/aos-a64.mir")) ""))
+         (rx (sh/exec-timeout 120 nil (list v "--strict-unpriv" "--target" "x86-64-none" "--air-file" (cat work "/aos-x64.mir")) ""))
+         (ra (sh/exec-timeout 120 nil (list v "--strict-unpriv" "--target" "aarch64-none" "--air-file" (cat work "/aos-a64.mir")) ""))
          (ox (s/trim (cat (at rx 1) (at rx 2))))
          (oa (s/trim (cat (at ra 1) (at ra 2)))))
     (list

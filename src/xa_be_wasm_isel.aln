@@ -1664,7 +1664,7 @@
                  (xa-be-wasm-reload-at bi ii xs fx))
                mc)))
       ("h.arena.exit" (xa-be-wasm-emit-arena-exit ins bi ii fx mc acc))
-      (("v.add" "v.sub" "v.mul" "v.div" "v.min" "v.max" "v.umin" "v.umax" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
+      (("v.add" "v.sub" "v.mul" "v.div" "v.min" "v.max" "v.umin" "v.umax" "v.uadd.sat" "v.usub.sat" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
        (xa-be-wasm-emit-vbin ins op fx mc acc))
       ("v.select" (xa-be-wasm-emit-vsel ins fx mc acc))
       ("v.sad" (xa-be-wasm-emit-vsad ins fx mc acc))
