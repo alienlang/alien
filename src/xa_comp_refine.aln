@@ -2656,18 +2656,19 @@
 
 ;; True when `x` is proven `>=_s 0` in `ub-m` or `sub-m` (including via `vb-m`).
 (def- xa-air-ipa-ub-x-ge0-p (x ub-m vb-m sub-m) -> bool
-  (or (has ub-m (cons 'g0 x)) (has ub-m (cat "|ge0|" x)) (has sub-m (cons 'nn x))
-      (let ((vx (get vb-m x))) (and (stringp vx) (or (has ub-m (cons 'g0 vx)) (has ub-m (cat "|ge0|" vx)))))))
+  (or (xa-air-ipa-ub-ge0-p ub-m x) (has sub-m (cons 'nn x))
+      (let ((vx (get vb-m x))) (and (stringp vx) (xa-air-ipa-ub-ge0-p ub-m vx)))))
 
-;; Propagate `ub-m` across `(l.shl x 3/6)` (`|r6|`, wrap-free `sh=0 -> sh=3` tagged bit-offset scaling, and `|i32|` `ge0`).
+;; Propagate `ub-m` across `(l.shl x 3/6)` (`'r6`, `sh=0 -> sh=3` bit-offset, `'i32` `'ge0`).
 (def xa-air-ipa-ub-step-shl (d0 x (sh6 bool) u1 bnd-m vb-m fw-m sub-m)
-  (let ((r6 (get u1 (cat "|r6|" x))))
+  (let ((r6 (get u1 (cons 'r6 x))))
     (cond
       ((pairp r6)
        (let ((u2 (put u1 d0 (list (nth 0 r6) (nth 1 r6) (if sh6 3 0)))))
          (cond
            ((fx= (nth 1 r6) 0)
-            (put (put (put (put u2 (cons 'g0 d0) t) (cat "|ge0|" d0) t) (cons 'gm27 d0) t) (cons 'gm30 d0) t))
+            (put (put (put (put u2 (cons 'g0 d0) t) (cons 'ge0 d0) t)
+                      (cons 'gm27 d0) t) (cons 'gm30 d0) t))
            ((fx<= (nth 1 r6) 65536)
             (put (put u2 (cons 'gm27 d0) t) (cons 'gm30 d0) t))
            (t u2))))
@@ -2679,24 +2680,28 @@
                     ((eq ux 'top) (put u1 d0 'top))
                     ((and (pairp ux) (fx= (nth 2 ux) 0) (or xg (has u1 (cons 'gm30 x))))
                      (let* ((ua (put u1 d0 (list (nth 0 ux) (nth 1 ux) 3)))
-                            (ub (if (or xg (has u1 (cons 'gm27 x))) (put ua (cons 'gm30 d0) t) ua)))
-                       (if xg (put (put (put ub (cons 'g0 d0) t) (cat "|ge0|" d0) t) (cons 'gm27 d0) t) ub)))
+                            (ub (if (or xg (has u1 (cons 'gm27 x)))
+                                  (put ua (cons 'gm30 d0) t) ua)))
+                       (if xg
+                         (put (put (put ub (cons 'g0 d0) t) (cons 'ge0 d0) t)
+                              (cons 'gm27 d0) t) ub)))
                     (t u1))))
-         (if (and xg (has sub-m (cat "|i32|" x)))
-           (put (put (put u2 (cons 'g0 d0) t) (cat "|ge0|" d0) t) (cons 'gm30 d0) t) u2))))))
+         (if (and xg (has sub-m (cons 'i32 x)))
+           (put (put (put u2 (cons 'g0 d0) t) (cons 'ge0 d0) t) (cons 'gm30 d0) t) u2))))))
 
-;; Propagate `ub-m` across `l.sub` and `l.add` (`|r6|`, `sh=0` exact `+/- c/8` tightening, and `-O2` monotone `p - d` bounds).
+;; Propagate `ub-m` across `l.sub`/`l.add` (`'r6`, `sh=0` `+/- c/8`, `-O2` monotone `p - d`).
 (def xa-air-ipa-ub-step-addsub ((op str) d0 as u1 bnd-m vb-m fw-m sub-m)
-  (let ((t0 (xa-air-v-op-tag (car as))) (t1 (xa-air-v-op-tag (cadr as))) (o2-p (has sub-m (cons 'mode 'o2))))
+  (let ((t0 (xa-air-v-op-tag (car as))) (t1 (xa-air-v-op-tag (cadr as)))
+        (o2-p (has sub-m (cons 'mode 'o2))))
     (cond
       ((and (eq t0 'var) (eq t1 'imm-i))
        (let ((x (xa-air-v-op-arg1 (car as))) (c (xa-air-v-op-arg1 (cadr as))))
          (cond
            ((or (and (equal op "l.sub") (xa-air-s3-fixnum-p c) (fx>= c 0))
                 (and (equal op "l.add") (xa-air-s3-fixnum-p c) (fx< c 0) (fx>= c -8589934591)))
-            (let* ((dc (if (equal op "l.sub") c (fx- 0 c))) (r6 (get u1 (cat "|r6|" x))))
+            (let* ((dc (if (equal op "l.sub") c (fx- 0 c))) (r6 (get u1 (cons 'r6 x))))
               (if (and (pairp r6) (fx<= dc 4096))
-                (put u1 (cat "|r6|" d0) (list (nth 0 r6) (fx+ (nth 1 r6) dc) 0))
+                (put u1 (cons 'r6 d0) (list (nth 0 r6) (fx+ (nth 1 r6) dc) 0))
                 (let* ((xg (xa-air-ipa-ub-x-ge0-p x u1 vb-m sub-m))
                        (ux (xa-air-ipa-ub-lookup x u1 bnd-m vb-m fw-m))
                        (ux0 (if (pairp ux) (list (nth 0 ux) (nth 1 ux) (nth 2 ux)) ux)))
