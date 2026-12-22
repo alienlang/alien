@@ -892,7 +892,7 @@
     (if (fx>= p end) dirty
       (mark-dirty-i32 (i32-vec-set dirty (i32-vec-ref adj p) 1) adj (fx+ p 1) end)))
 
-  ;; 5-GP-param zero-spill fused 1-pass candidate selection + count clearing over tc=[cnt(n)|touched(n)|meta(2)] (zero base2!).
+  ;; @opt-hot 5-GP-param zero-spill fused 1-pass candidate selection + count clearing over tc=[cnt(n)|touched(n)|meta(2)] (zero base2!).
   (def- choose-unit-clear ((tc !i32-vec) (vs &f64-vec) (eps f64) (tdu f64) (score-eps f64)
                            (j i64) (nt i64) (best i64)) -> !i32-vec
     (if (fx>= j nt) (i32-vec-set tc (fx- (len tc) 1) best)
@@ -913,12 +913,12 @@
           (choose-unit-scan tc vs eps tdu (f64+ s eps) maxs1 (fx+ j 1) nt c)
           (choose-unit-scan tc vs eps tdu score-eps maxs1 (fx+ j 1) nt best)))))
 
-  ;; Zeroes touched count slots tc[tc[j]] for j in [j..nt) in 3 GP params (0 spills, BCE + PWF, zero base2!).
+  ;; @opt-hot Zeroes touched count slots tc[tc[j]] for j in [j..nt) in 3 GP params (0 spills, BCE + PWF, zero base2!).
   (def- clear-tc-cnt ((tc !i32-vec) (j i64) (nt i64)) -> !i32-vec
     (if (fx>= j nt) tc
       (clear-tc-cnt (i32-vec-set tc (i32-vec-ref tc j) 0) (fx+ j 1) nt)))
 
-  ;; Phase 1 dense unweighted Louvain sweeps (mv-cnt > 3n/8): separate labels(n), tc(2n+2) & compact vs(n).
+  ;; @opt-hot Phase 1 dense unweighted Louvain sweeps (mv-cnt > 3n/8): separate labels(n), tc(2n+2) & compact vs(n).
   (def- sweep-unit-fast ((ctx UnitCtx) (u i64) (sw i64) (max-sw i64) (mv-cnt i64)
                          (labels !i32-vec) (tc !i32-vec) (vs !f64-vec)) -> i32-vec
     (let ((n (unitctx-n ctx)))
@@ -979,6 +979,23 @@
                         ((v2 !f64-vec) (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du))))
                    (sweep-unit-fast ctx (fx+ u 1) sw max-sw (fx+ mv-cnt 1) (i32-vec-set labels u best) tc2 v2))))))))))
 
+  ;; Pure read-only fast-path dispatcher (nt=n+1, n+2, or general scan) returning unboxed (values best maxs).
+  (def- pick-unit-pruned ((tc &i32-vec) (vs &f64-vec) (eps f64) (tdu f64) (base f64) (beps f64)
+                          (n i64) (nt i64) (own i64)) -> (values i64 f64)
+    (cond
+      ((fx= nt (fx+ n 1))
+       (let* ((c (i32-vec-ref tc n)) (s (f64- (f64 (i32-vec-ref tc c)) (f64* tdu (f64-vec-ref vs c)))))
+         (values (if (f64> s beps) c own) s)))
+      ((fx= nt (fx+ n 2))
+       (let* ((c0 (i32-vec-ref tc n)) (c1 (i32-vec-ref tc (fx+ n 1)))
+              (s0 (f64- (f64 (i32-vec-ref tc c0)) (f64* tdu (f64-vec-ref vs c0))))
+              (s1 (f64- (f64 (i32-vec-ref tc c1)) (f64* tdu (f64-vec-ref vs c1))))
+              (b0 (if (f64> s0 beps) c0 own))
+              (sc0 (if (fx= b0 own) base s0))
+              (b1 (if (f64> s1 (f64+ sc0 eps)) c1 b0)))
+         (values b1 (if (f64> s0 s1) s0 s1))))
+      (t (choose-unit-scan tc vs eps tdu beps -1e300 n nt own))))
+
   ;; Phase 2 exact per-sweep max-decrease lower-bound pruned unweighted Louvain sweep (dirty: 0=nt0-skip, 1=dirty, 2=gap).
   (def- sweep-unit-pruned ((ctx UnitCtx) (u0 i64) (sw i64) (max-sw i64) (moved bool) (cur-max f64)
                            (labels !i32-vec) (tc !i32-vec) (dirty !i32-vec) (ep !i32-vec) (vs !f64-vec) (ad !f64-vec)) -> i32-vec
@@ -1012,69 +1029,32 @@
                       (t (scan-unit-row tc adj labels lo hi own n 0 u))))
                    (mval (i32-vec-ref tc1 base2)) (own-cnt (if lf (fx- (fx- hi lo) mval) mval))
                    (nt (i32-vec-ref tc1 (fx+ base2 1))))
-              (cond
-                ((fx= nt n)
-                 (sweep-unit-pruned ctx (fx+ u 1) sw max-sw moved cur-max labels tc1 (i32-vec-set dirty u 0) ep vs ad))
-                ((fx= nt (fx+ n 1))
-                 (let* ((du (f64-vec-ref (unitctx-nd ctx) u)) (tdu (f64* (unitctx-total ctx) du))
-                        (vo (f64-vec-ref vs own)) (out (f64- vo du))
-                        (base (f64- (f64 own-cnt) (f64* tdu out))) (eps (unitctx-eps ctx))
-                        (c (i32-vec-ref tc1 n)) (s (f64- (f64 (i32-vec-ref tc1 c)) (f64* tdu (f64-vec-ref vs c))))
-                        ((tc2 !i32-vec) (i32-vec-set tc1 c 0)))
-                   (if (f64> s (f64+ base eps))
-                     (let* ((dslot (fx+ base3 own)) (ep-slot (fx+ n own))
-                            (ndec (if (fx= (i32-vec-ref ep ep-slot) sw) (f64+ (f64-vec-ref vs dslot) du) du))
-                            (cm1 (if (f64> ndec cur-max) ndec cur-max))
-                            ((v1 !f64-vec) (f64-vec-set (f64-vec-set vs own out) dslot ndec))
-                            ((v2 !f64-vec) (f64-vec-set v1 c (f64+ (f64-vec-ref v1 c) du)))
-                            ((d1 !i32-vec) (mark-dirty-i32 (i32-vec-set dirty u 1) adj lo hi)))
-                       (sweep-unit-pruned ctx (fx+ u 1) sw max-sw t cm1 (i32-vec-set labels u c) tc2 d1 (i32-vec-set ep ep-slot sw) v2 ad))
-                     (sweep-unit-pruned ctx (fx+ u 1) sw max-sw moved cur-max labels tc2
-                       (i32-vec-set dirty u 2) (i32-vec-set ep u sw)
-                       (f64-vec-set (f64-vec-set vs (fx+ n u) (f64- (f64+ base eps) s)) (fx+ base2 u) vo) ad))))
-                ((fx= nt (fx+ n 2))
-                 (let* ((du (f64-vec-ref (unitctx-nd ctx) u)) (tdu (f64* (unitctx-total ctx) du))
-                        (vo (f64-vec-ref vs own)) (out (f64- vo du))
-                        (base (f64- (f64 own-cnt) (f64* tdu out))) (eps (unitctx-eps ctx))
-                        (c0 (i32-vec-ref tc1 n)) (c1 (i32-vec-ref tc1 (fx+ n 1)))
-                        (s0 (f64- (f64 (i32-vec-ref tc1 c0)) (f64* tdu (f64-vec-ref vs c0))))
-                        (s1 (f64- (f64 (i32-vec-ref tc1 c1)) (f64* tdu (f64-vec-ref vs c1))))
-                        ((tc2 !i32-vec) (i32-vec-set (i32-vec-set tc1 c0 0) c1 0))
-                        (b0 (if (f64> s0 (f64+ base eps)) c0 own))
-                        (sc0 (if (fx= b0 own) base s0))
-                        (best (if (f64> s1 (f64+ sc0 eps)) c1 b0)))
-                   (if (fx= best own)
-                     (let ((maxs (if (f64> s0 s1) s0 s1)))
-                       (sweep-unit-pruned ctx (fx+ u 1) sw max-sw moved cur-max labels tc2
-                         (i32-vec-set dirty u 2) (i32-vec-set ep u sw)
-                         (f64-vec-set (f64-vec-set vs (fx+ n u) (f64- (f64+ base eps) maxs)) (fx+ base2 u) vo) ad))
-                     (let* ((dslot (fx+ base3 own)) (ep-slot (fx+ n own))
-                            (ndec (if (fx= (i32-vec-ref ep ep-slot) sw) (f64+ (f64-vec-ref vs dslot) du) du))
-                            (cm1 (if (f64> ndec cur-max) ndec cur-max))
-                            ((v1 !f64-vec) (f64-vec-set (f64-vec-set vs own out) dslot ndec))
-                            ((v2 !f64-vec) (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)))
-                            ((d1 !i32-vec) (mark-dirty-i32 (i32-vec-set dirty u 1) adj lo hi)))
-                       (sweep-unit-pruned ctx (fx+ u 1) sw max-sw t cm1 (i32-vec-set labels u best) tc2 d1
-                         (i32-vec-set ep ep-slot sw) v2 ad)))))
-                (t
-                 (let* ((du (f64-vec-ref (unitctx-nd ctx) u)) (tdu (f64* (unitctx-total ctx) du))
-                        (vo (f64-vec-ref vs own)) (out (f64- vo du))
-                        (base (f64- (f64 own-cnt) (f64* tdu out))) (eps (unitctx-eps ctx)))
-                   (bind ((best i64) (maxs f64))
-                     (choose-unit-scan tc1 vs eps tdu (f64+ base eps) -1e300 n nt own)
-                     (let (((tc2 !i32-vec) (clear-tc-cnt tc1 n nt)))
-                       (if (fx= best own)
-                         (sweep-unit-pruned ctx (fx+ u 1) sw max-sw moved cur-max labels tc2
-                           (i32-vec-set dirty u 2) (i32-vec-set ep u sw)
-                           (f64-vec-set (f64-vec-set vs (fx+ n u) (f64- (f64+ base eps) maxs)) (fx+ base2 u) vo) ad)
-                         (let* ((dslot (fx+ base3 own)) (ep-slot (fx+ n own))
-                                (ndec (if (fx= (i32-vec-ref ep ep-slot) sw) (f64+ (f64-vec-ref vs dslot) du) du))
-                                (cm1 (if (f64> ndec cur-max) ndec cur-max))
-                                ((v1 !f64-vec) (f64-vec-set (f64-vec-set vs own out) dslot ndec))
-                                ((v2 !f64-vec) (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)))
-                                ((d1 !i32-vec) (mark-dirty-i32 (i32-vec-set dirty u 1) adj lo hi)))
-                           (sweep-unit-pruned ctx (fx+ u 1) sw max-sw t cm1 (i32-vec-set labels u best) tc2 d1
-                             (i32-vec-set ep ep-slot sw) v2 ad))))))))))))))
+              (if (fx= nt n)
+                (sweep-unit-pruned ctx (fx+ u 1) sw max-sw moved cur-max labels tc1 (i32-vec-set dirty u 0) ep vs ad)
+                (let* ((du (f64-vec-ref (unitctx-nd ctx) u)) (tdu (f64* (unitctx-total ctx) du))
+                       (vo (f64-vec-ref vs own)) (out (f64- vo du))
+                       (base (f64- (f64 own-cnt) (f64* tdu out))) (eps (unitctx-eps ctx))
+                       (beps (f64+ base eps)))
+                  (bind ((best i64) (maxs f64))
+                    (pick-unit-pruned tc1 vs eps tdu base beps n nt own)
+                    (let (((tc2 !i32-vec)
+                           (cond ((fx= nt (fx+ n 1)) (i32-vec-set tc1 (i32-vec-ref tc1 n) 0))
+                                 ((fx= nt (fx+ n 2))
+                                  (let ((c0 (i32-vec-ref tc1 n)) (c1 (i32-vec-ref tc1 (fx+ n 1))))
+                                    (i32-vec-set (i32-vec-set tc1 c0 0) c1 0)))
+                                 (t (clear-tc-cnt tc1 n nt)))))
+                      (if (fx= best own)
+                        (sweep-unit-pruned ctx (fx+ u 1) sw max-sw moved cur-max labels tc2
+                          (i32-vec-set dirty u 2) (i32-vec-set ep u sw)
+                          (f64-vec-set (f64-vec-set vs (fx+ n u) (f64- beps maxs)) (fx+ base2 u) vo) ad)
+                        (let* ((dslot (fx+ base3 own)) (ep-slot (fx+ n own))
+                               (ndec (if (fx= (i32-vec-ref ep ep-slot) sw) (f64+ (f64-vec-ref vs dslot) du) du))
+                               (cm1 (if (f64> ndec cur-max) ndec cur-max))
+                               ((v1 !f64-vec) (f64-vec-set (f64-vec-set vs own out) dslot ndec))
+                               ((v2 !f64-vec) (f64-vec-set v1 best (f64+ (f64-vec-ref v1 best) du)))
+                               ((d1 !i32-vec) (mark-dirty-i32 (i32-vec-set dirty u 1) adj lo hi)))
+                          (sweep-unit-pruned ctx (fx+ u 1) sw max-sw t cm1 (i32-vec-set labels u best) tc2 d1
+                            (i32-vec-set ep ep-slot sw) v2 ad)))))))))))))
 
   ;; Entrypoint for adaptive two-phase exact unweighted Louvain sweeps over separate labels(n) & tc(2n+2).
   (def- sweep-unit ((off i32-vec) (adj i32-vec) (nd f64-vec) (total f64) (u i64) (n i64) (base2 i64)
@@ -1091,12 +1071,12 @@
              (improves (f64> s (f64+ score 1e-15))))
         (choose-w-best total du (if improves s score) lt vt (fx+ j 1) nt (if improves c best) n))))
 
-  ;; Zeroes touched accumulator slots vt[n + lt[j]] for j in [j..nt) in place.
+  ;; @opt-hot Zeroes touched accumulator slots vt[n + lt[j]] for j in [j..nt) in place.
   (def- clear-vt ((lt &i32-vec) (vt !f64-vec) (j i64) (nt i64) (n i64)) -> !f64-vec
     (if (fx>= j nt) vt
       (clear-vt lt (f64-vec-set vt (fx+ n (i32-vec-ref lt j)) 0.0) (fx+ j 1) nt n)))
 
-  ;; Fused weighted Louvain sweep + incident edge scan (strictly self-tail-recursive, O(1) stack on Wasm32).
+  ;; @opt-hot Fused weighted Louvain sweep + incident edge scan (strictly self-tail-recursive, O(1) stack on Wasm32).
   (def- sweep-w ((own-w f64) (ctx LouvCtx) (off i32-vec) (adj i32-vec) (w f64-vec) (u i64) (n i64) (p i64) (end i64)
                  (sweeps i64) (moved bool) (own i64) (nt i64) (lt !i32-vec) (vt !f64-vec)) -> i32-vec
     (cond
