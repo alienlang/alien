@@ -154,7 +154,7 @@
              (repo-root (if in-ext "../.." "."))
              (w2r (rb/emit-ptx-overlays-into repo-root tmp "common"))
              (w2-ok (eq (car w2r) 'ok))
-             (w2-objs (if w2-ok (filter (lambda (x) (not (fx= (byte x 0) 45))) (cdr w2r)) nil))
+             (w2-objs (if w2-ok (keep-non-flags (cdr w2r) nil) nil))
              (c-defs (list "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
                            "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES"
                            (cat "-I" ptx-dir) inc-ml))
@@ -177,6 +177,12 @@
           (let* ((run (sh/exec-cmd (list test-bin) ""))
                  (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
             (and (fx= (at run 0) 0) io-ok)))))))
+
+;; Keeps non-flag (non-'-'-prefixed) object paths from a flag list in O(N).
+(def- keep-non-flags ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((x (car xs)))
+      (keep-non-flags (cdr xs) (if (and (fx> (len x) 0) (not (fx= (byte x 0) 45))) (cons x acc) acc)))))
 
 ;; Entrypoint: runs the Hopper SoC white-box & dispatch test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
