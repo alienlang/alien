@@ -1204,7 +1204,7 @@
          (n3 (emb-reject "--gc-max-heap rejected on wasm32" "use --wasm-max-pages"
                (list "./build/alien" "--target" "wasm32-web" "--gc-max-heap" "262144"
                      "--file" src "--out-obj" (cat dir "/bad_mh.wasm"))))
-         (n4 (emb-reject "--gc-max-heap rejected with --out-obj" "applies to native ELF"
+         (n4 (emb-reject "--gc-max-heap rejected with --out-obj" "applies to standalone native ELF"
                (list "./build/alien" "--target" "x86-64-linux" "--lib" "--gc-max-heap" "262144"
                      "--file" src "--out-obj" (cat dir "/bad_mh.o"))))
          (n5 (run-c1-max-heap-hardening dir bin-a64 w-cap)))
