@@ -521,6 +521,43 @@
          (fx= (mt/cmp-bytes-at "ab" "ab" 0 10) 0)
          (fx= (mt/cmp-bytes-at "ab" "ac" -1 2) -1))))
 
+;; Builds an n-byte ASCII "x" string without external helpers.
+(def- rep-x-loop ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-x-loop (fx- n 1) (strbuf-push-byte! sb 120))))
+
+;; Adversarial regression check for Lean-verified msgpack_checked/msgpack-ext-hdr-size boundaries and off-by-1 budgets.
+(def- ext-hdr-one? ((n i64) (want-hdr i64)) -> bool
+  (let* ((body (rep-x-loop n (strbuf-new n)))
+         (want-sz (fx+ n want-hdr))
+         (o-exact (mp/mpopts-with-max-bytes (mp/mp-default-opts) want-sz))
+         (o-short (mp/mpopts-with-max-bytes (mp/mp-default-opts) (fx- want-sz 1))))
+    (match (mp/mp-ext 7 body)
+      ((res/Err _) nil)
+      ((res/Ok ev)
+       (and (res/err-p (mp/mp-encode-opts ev o-short))
+            (match (mp/mp-encode-opts ev o-exact)
+              ((res/Err _) nil)
+              ((res/Ok wire)
+               (and (fx= (len wire) want-sz)
+                    (res/err-p (mp/mp-decode-opts wire o-short))
+                    (match (mp/mp-decode-opts wire o-exact)
+                      ((res/Err _) nil)
+                      ((res/Ok dv) (equal (mp/mp-body dv) (res/Some body))))))))))))
+
+(def- ext-hdr-size-checked-regression? () -> bool
+  (and (ext-hdr-one? 0 3)
+       (ext-hdr-one? 1 2)
+       (ext-hdr-one? 2 2)
+       (ext-hdr-one? 3 3)
+       (ext-hdr-one? 4 2)
+       (ext-hdr-one? 5 3)
+       (ext-hdr-one? 8 2)
+       (ext-hdr-one? 9 3)
+       (ext-hdr-one? 16 2)
+       (ext-hdr-one? 17 3)
+       (ext-hdr-one? 255 3)
+       (ext-hdr-one? 256 4)))
+
 ;; Returns the success marker only after every pure conformance section passes.
 (def main () -> str
   (cond
@@ -542,4 +579,5 @@
     ((not (ext-tape-wrap-regression?)) "FAIL ext tape 61-bit wraparound regression")
     ((not (deep-wide-to-json-regression?)) "FAIL deep-wide mp-to-json O(N) regression")
     ((not (forged-tape-bounds-regression?)) "FAIL forged tape bounds regression")
+    ((not (ext-hdr-size-checked-regression?)) "FAIL ext-hdr-size checked regression")
     (t "ALL_TESTS_PASSED")))
