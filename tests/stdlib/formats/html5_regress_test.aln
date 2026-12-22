@@ -491,7 +491,13 @@
                              (bytes-byte 226) (bytes-byte 128) (bytes-byte 166)
                              (bytes-byte 194) (bytes-byte 169) "&"))
                  (equal (ent/html-decode-refs "x=1&copy=2" 0 10 t) "x=1&copy=2")
-                 (equal (ent/html-decode-refs "x=1&copy=2" 0 10 nil) (cat "x=1" (bytes-byte 194) (bytes-byte 169) "=2"))))))
+                 (equal (ent/html-decode-refs "x=1&copy=2" 0 10 nil) (cat "x=1" (bytes-byte 194) (bytes-byte 169) "=2"))
+                 (equal (ent/html-decode-refs "&pi;&Pi;&mu;&Mu;&nu;&Nu;&xi;&Xi;&Tab;&tab;" 0 42 nil)
+                        (cat (bytes-byte 207) (bytes-byte 128) (bytes-byte 206) (bytes-byte 160)
+                             (bytes-byte 206) (bytes-byte 188) (bytes-byte 206) (bytes-byte 156)
+                             (bytes-byte 206) (bytes-byte 189) (bytes-byte 206) (bytes-byte 157)
+                             (bytes-byte 206) (bytes-byte 190) (bytes-byte 206) (bytes-byte 158)
+                             "\t&tab;"))))) )
       (probe "ENT numeric decimal/hex refs including Win-1252, NUL, surrogate, overflow, 4-byte emoji"
         (lambda () -> bool
           (and (equal (ent/html-decode-refs "&#39;&#8217;&#128;&#0;&#55296;&#99999999;&#x27;&#X1F600;&#xD800;" 0 64 nil)
