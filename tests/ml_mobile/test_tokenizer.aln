@@ -253,10 +253,20 @@
                                 (ad/le32 (len sec)) (ad/le32 (len cases)) sec)
                           cases))))
 
-;; Build 512 dense-prefix + duplicate ordinary tokens for Family 1 worst-case sorted-index regression.
+;; Build 40-level skewed prefix chain emitting 2 tokens per depth (q^k+"a", q^k+"b", k=1..40) + q^41
+;; so every depth splits off a non-singleton pair (reversed radix traversal overflows > 32 frames).
+(def- build-skewed-chain ((i i64) (cur str) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (fx>= i 40) (cons (cons (cat cur "q") nil) acc)
+    (let ((nxt (cat cur "q")))
+      (build-skewed-chain (fx+ i 1) nxt
+                          (cons (cons (cat cur "a") nil) (cons (cons (cat cur "b") nil) acc))))))
+
+;; Build 512 dense-prefix + 40 skewed prefix-chain + duplicate ordinary tokens for Family 1 radix index regression.
 (def- build-dense-f1-vocab ((i i64) (acc (list (pair str bool)))) -> (list (pair str bool))
   (if (fx>= i 512)
-    (append (std-vocab) (cons (cons " jeho" nil) (reverse acc))) ;; duplicate " jeho" -> lowest ID (277) must win!
+    (append (std-vocab)
+            (cons (cons " jeho" nil) ;; duplicate " jeho" -> lowest ID (277) must win!
+                  (append (build-skewed-chain 0 "q" nil) (reverse acc))))
     (build-dense-f1-vocab (fx+ i 1)
                           (cons (cons (cat "pppppppppppppppp_" (cat (hex2 (fxmod i 255)) (str i))) nil) acc))))
 
@@ -359,10 +369,11 @@
                    (enc-pos-case rq "<|a|>b<|u|>ca<think>" nil)
                    (enc-pos-case rq "<|a|>b<|u|>ca<think>" t)
                    (enc-pos-case rq (cat "x" (cat utf-chk "<|u|>")) nil)))
-         ;; Model 9: Family 1 dense-prefix + duplicate ordinary token stress (791 tokens -> O(V log V) sort + lowest-ID wins).
+         ;; Model 9: Family 1 dense-prefix + 40-deep skewed chain + duplicate ordinary tokens (MSD radix, lowest ID).
          (dv (build-dense-f1-vocab 0 nil))
          (rd (rt/init-reftok 1 dv sm rv nr))
          (cd (list (enc-pos-case rd " jeho" nil)
+                   (enc-pos-case rd "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq" nil)
                    (enc-pos-case rd "pppppppppppppppp_000" nil)
                    (enc-pos-case rd "pppppppppppppppp_ff511" nil)
                    (enc-pos-case rd "pppppppppppppppp_missing" nil)))

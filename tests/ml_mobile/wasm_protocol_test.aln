@@ -51,6 +51,8 @@
            (t0 (int (at d1 0)))
            (t1 (int (at d1 1))))
       (chk (fx= (int (get r "rcZeroCeil")) 1) (cat lbl " zero ceiling -> ARG"))
+      (chk (jints-eq (get r "badSzRcs") (list 2 2) 0)
+           (cat lbl " <1152 & 4GiB file_size rejected before prefix copy -> FORMAT"))
       (chk (fx= (int (get r "metalNull")) 0) (cat lbl " ampk_metal_active_profile(NULL) == NONE"))
       (chk (jints-eq (get r "polRcs") (list 1 1 1 1 1 1) 0) (cat lbl " metal_profile_policy negatives"))
       (chk (fx> (int (get r "pol1Tot")) 0) (cat lbl " policy=STRICT_ONLY budget > 0"))
