@@ -300,12 +300,18 @@
 (def- test-stale-reply-correlation () -> bool !actors
   (let ((c (raft/raft-cluster-start 5)))
     (assert-ok "corr: put k" (raft/raft-kv-put c "k" "v" 1000))
+    ;; Drop peer RPCs across each timeout-0 call so quorum cannot commit before recv-timeout 0,
+    ;; then lift drops so the late replies actually arrive and must be skipped by ref correlation.
+    (assert-ok "corr: hold peer RPCs for put" (raft/raft-set-chaos c 1 0 0))
     (assert-ok "corr: put with timeout 0 is not acknowledged"
       (not (raft/raft-kv-put c "k2" "v2" 0)))
+    (assert-ok "corr: release peer RPCs after put" (raft/raft-set-chaos c 0 0 0))
     (assert-ok "corr: cas with wrong expected value returns nil (never the stale put reply)"
       (not (raft/raft-kv-cas c "k" "WRONG" "x" 1000)))
+    (assert-ok "corr: hold peer RPCs for get" (raft/raft-set-chaos c 1 0 0))
     (assert-ok "corr: get with timeout 0 returns nil"
       (null (raft/raft-kv-get c "k" 0)))
+    (assert-ok "corr: release peer RPCs after get" (raft/raft-set-chaos c 0 0 0))
     (assert-ok "corr: get of missing key returns nil (never the stale get reply)"
       (null (raft/raft-kv-get c "missing" 1000)))
     (assert-ok "corr: get k still v" (equal (raft/raft-kv-get c "k" 1000) "v"))
