@@ -490,20 +490,42 @@
                    (cat "lib-shake-diet zero dead-rt leaks (x2=" lx2 " xs=" lxs " a2=" la2 " as=" las " copy=" (str cp-sz) " B)")))
          f-live)))
 
+;; Extract symbol name from an objdump/llvm-objdump header line `<addr> <sym>:`, or "" otherwise.
+(def- a64-o2-sym-hdr ((line str)) -> str
+  (if (not (s/ends-with line ">:"))
+    ""
+    (let ((lt (s/index-of line "<")) (n (len line)))
+      (if (and (fx>= lt 0) (fx> (fx- n 2) (fx+ lt 1))) (substring line (fx+ lt 1) (fx- n 2)) ""))))
+
+;; Index a full `-d` disassembly into `sym -> has-__xa_a64_-thunk` in one O(lines) pass (GNU objdump + llvm-objdump).
+(def- a64-o2-index-disasm ((lines (list str)) (cur str) (acc (map str bool))) -> (map str bool)
+  (if (null lines)
+    acc
+    (let* ((tl (s/trim-right (car lines)))
+           (hdr (if (fx= (len tl) 0) "" (a64-o2-sym-hdr tl))))
+      (cond
+        ((fx= (len tl) 0) (a64-o2-index-disasm (cdr lines) "" acc))
+        ((fx> (len hdr) 0)
+         (a64-o2-index-disasm (cdr lines) hdr (if (has acc hdr) acc (put acc hdr nil))))
+        ((and (fx> (len cur) 0) (s/contains tl "__xa_a64_"))
+         (a64-o2-index-disasm (cdr lines) cur (put acc cur t)))
+        (t (a64-o2-index-disasm (cdr lines) cur acc))))))
+
 ;; Check section 11: AArch64 `-O2 --lib --emit-lib-rt` must outline strictly cold init/error routines and never
 ;; outline steady-state GC, arena, eq, fmt, intern, type-name, ext_bytes, PAL I/O/spawn, sandbox, export-return, or print helpers.
-(def- a64-o2-check-syms ((od str) (obj str) (syms (list str)) (want-out bool) (acc str)) -> str (!exec)
+(def- a64-o2-check-syms ((idx (map str bool)) (syms (list str)) (want-out bool) (acc str)) -> str
   (if (null syms)
     acc
     (let* ((sym (car syms))
-           (r (sh/exec-cmd (list od (cat "--disassemble=" sym) obj) ""))
-           (out (at r 1))
-           (has-thk (s/contains out "__xa_a64_"))
-           (bad (or (not (fx= (at r 0) 0)) (not (s/contains out (cat "<" sym ">:")))
-                    (if want-out (not has-thk) has-thk))))
-      (a64-o2-check-syms od obj (cdr syms) want-out
-        (if bad (cat acc sym "(rc=" (str (at r 0)) ") ") acc)))))
+           (present (has idx sym))
+           (has-thk (if present (get idx sym) nil))
+           (tag (cond
+                  ((not present) "(missing) ")
+                  ((if want-out (not has-thk) has-thk) (if has-thk "(thunk) " "(no-thunk) "))
+                  (t ""))))
+      (a64-o2-check-syms idx (cdr syms) want-out (if (equal tag "") acc (cat acc sym tag))))))
 
+;; Probe candidate objdump binaries for AArch64 disassembly support (compatible with GNU objdump and LLVM 14..24 llvm-objdump).
 (def- pick-a64-objdump ((cands (list str)) (obj str)) -> str (!exec)
   (if (null cands)
     ""
@@ -513,15 +535,22 @@
         cand
         (pick-a64-objdump (cdr cands) obj)))))
 
+;; Verify AArch64 `-O2 --lib --emit-lib-rt` outlines strictly cold error/unwind routines in one portable `-d` pass.
 (def- test-a64-o2-cold-only-outlining ((wd str)) -> i64 (!io !fs !exec)
   (let* ((obj (cat wd "/rt_a64_o2.o"))
          (rc (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64" "--lib" "--emit-lib-rt" "--out-obj" obj) ""))
          (od (if (fx= (at rc 0) 0)
-               (pick-a64-objdump (list "/usr/local/bin/objdump" "aarch64-linux-gnu-objdump" "llvm-objdump" "objdump") obj)
+               (pick-a64-objdump
+                 (list "/usr/local/bin/objdump" "aarch64-linux-gnu-objdump" "llvm-objdump" "llvm-objdump-18"
+                       "/opt/llvm/bin/llvm-objdump" "objdump")
+                 obj)
                "")))
     (if (and (fx= (at rc 0) 0) (equal od ""))
       (progn (print "  [SKIP] AArch64 -O2 --lib disasm check: multiarch objdump unavailable") 0)
-      (let* ((forbidden (list "rt_gc_run" "rt_gc_grow_for" "rt_w1s_fut_weak_sweep" "rt_w1s_arena_maybe_shrink"
+      (let* ((dis (if (fx= (at rc 0) 0) (sh/exec-cmd (list od "-d" obj) "") (vec 1 "" "")))
+             (dis-ok (and (fx= (at rc 0) 0) (fx= (at dis 0) 0)))
+             (idx (if dis-ok (a64-o2-index-disasm (s/split-lines (at dis 1)) "" (map)) (map)))
+             (forbidden (list "rt_gc_run" "rt_gc_grow_for" "rt_w1s_fut_weak_sweep" "rt_w1s_arena_maybe_shrink"
                               "rt_w1s_arena_slab_alloc" "rt_w1d_has_nan_visit" "rt_lib_shared_attach_tc"
                               "rt_lib_eb_revoke_slot" "rt_lib_ext_bytes_va_reserve" "rt_lib_eb_ensure_f_cap"
                               "rt_w1d_fmt_inner" "rt_w1n_ryu_ent_cold" "rt_intern_buf_miss" "rt_type_name"
@@ -535,9 +564,9 @@
                               "rt_lib_shutdown" "rt_lib_shared_shutdown" "rt_lib_thread_trim"
                               "rt_lib_do_init" "rt_lib_freeze_mod_range" "rt_lib_leaf_gate_upd"))
              (required (list "rt_fatal_str" "rt_err_val"))
-             (leaks (if (fx= (at rc 0) 0) (a64-o2-check-syms od obj forbidden nil "") "build-err"))
-             (miss (if (fx= (at rc 0) 0) (a64-o2-check-syms od obj required t "") "build-err")))
-        (chk (and (fx= (at rc 0) 0) (equal leaks "") (equal miss ""))
+             (leaks (if dis-ok (a64-o2-check-syms idx forbidden nil "") "disasm-err"))
+             (miss (if dis-ok (a64-o2-check-syms idx required t "") "disasm-err")))
+        (chk (and dis-ok (equal leaks "") (equal miss ""))
              (cat "AArch64 -O2 --lib --emit-lib-rt error/unwind-only outlining verified across 43 non-error + 2 error controls (leaks=" leaks " miss=" miss ")"))))))
 
 ;; Entrypoint executing all Wave S8b `--lib -Os` runtime-floor & dead-literal regression checks.
