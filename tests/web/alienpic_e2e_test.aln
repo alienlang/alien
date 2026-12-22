@@ -309,6 +309,94 @@
     (print "[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!")
     t))
 
+;; True when a fake-core case failed closed with err containing sub, dropped its core, and logged zero frees.
+(def- dropped-p ((r any) (k str) (sub str)) -> bool
+  (and (not (j/jget-bool r (cat k "Ok") t)) (s/contains (j/jget-str r (cat k "Err") "") sub)
+       (not (j/jget-bool r (cat k "Kept") t)) (fx= (len (j/jget-vec r (cat k "Frees") (vec))) 0)))
+
+;; Encode a JSON vector for exact structural comparison.
+(def- jv ((r any) (k str)) -> str (j/encode (j/jget-vec r k (vec))))
+
+;; True when a malformed-result case freed and wiped its disjoint spans (input n bytes, output 64 KiB + 2n), then
+;; dropped the core.
+(def- shape-dropped-p ((r any) (k str) (n i64)) -> bool
+  (and (not (j/jget-bool r (cat k "Ok") t)) (s/contains (j/jget-str r (cat k "Err") "") "malformed")
+       (not (j/jget-bool r (cat k "Kept") t)) (not (j/jget-bool r (cat k "Dirty") t))
+       (equal (jv r (cat k "Frees")) (cat "[[4096," (str (fx+ 65536 (fx* 2 n))) "],[1024," (str n) "]]"))))
+
+;; Assert fake faulty cores: wipe+free, fatal UTF-8, aliasing (incl. OOB over the input), traps, lengths, shapes.
+(def- verify-db-fakes ((f any)) -> bool !io
+  (h/chk (and (j/jget-bool f "aOk" nil) (fx= (j/jget-int f "aStatus" -1) 0) (j/jget-bool f "aKept" nil)
+              (not (j/jget-bool f "aDirty" t)) (equal (jv f "aFrees") "[[4096,65616],[1024,40]]")) "hard: wipe+free")
+  (h/chk (and (dropped-p f "b" "invalid UTF-8") (not (j/jget-bool f "bDirty" t))) "hard: fatal UTF-8")
+  (h/chk (and (dropped-p f "c" "overlap") (j/jget-bool f "cDirty" nil) (fx= (j/jget-int f "cCalls" -1) 0))
+         "hard: alias")
+  (h/chk (and (dropped-p f "o" "overlap") (j/jget-bool f "oDirty" nil) (fx= (j/jget-int f "oCalls" -1) 0))
+         "hard: OOB span overlapping input left untouched")
+  (h/chk (and (dropped-p f "d" "boom") (not (j/jget-bool f "dDirty" t)) (j/jget-bool f "dRecov" nil)) "hard: trap")
+  (h/chk (and (dropped-p f "x" "free boom") (not (j/jget-bool f "xDirty" t))) "hard: free trap rethrown")
+  (h/chk (and (dropped-p f "e" "bad length") (shape-dropped-p f "f" 40) (shape-dropped-p f "g" 40)
+              (shape-dropped-p f "p" 48) (shape-dropped-p f "s" 51) (shape-dropped-p f "t" 40)
+              (shape-dropped-p f "u" 40) (shape-dropped-p f "w" 26) (shape-dropped-p f "y" 26)
+              (shape-dropped-p f "q" 51) (shape-dropped-p f "j" 40))
+         "hard: length + shapes + non-finite + rows + hex/tx/status/event consistency")
+  (h/chk (and (j/jget-bool f "vOk" nil) (j/jget-bool f "vKept" nil) (dropped-p f "k" "alloc")
+              (not (j/jget-bool f "kDirty" t)) (fx= (j/jget-int f "kCalls" -1) 0)) "hard: valid state + fractional ptr")
+  (h/chk (and (shape-dropped-p f "h" 40) (not (j/jget-bool f "mOk" t)) (not (j/jget-bool f "mKept" t))
+              (s/contains (j/jget-str f "mErr" "") "bad length -80001") (fx= (j/jget-int f "mCalls" 0) 2)
+              (not (j/jget-bool f "mDirty" t)) (equal (jv f "mFrees") "[[4096,65616],[1024,40]]"))
+         "hard: reject with state:false + single resize retry")
+  (h/chk (and (j/jget-bool f "rOk" nil) (fx= (j/jget-int f "rStatus" -1) 0) (fx= (j/jget-int f "rCalls" 0) 2)
+              (equal (jv f "rFrees") "[[4096,65616],[1024,40],[12288,70000],[8192,40]]")
+              (not (j/jget-bool f "rDirty" t)))
+         "hard: resize")
+  (print "[PASS] Wasm32 bridge hardening: fatal UTF-8, aliasing, OOB, traps (free too), lengths, shapes, wipe+free")
+  t)
+
+;; True when bridge result r's single BM25 event matches direct search d's count and top hit exactly.
+(def- top-hit-p ((r any) (d any) (id i64) (title str)) -> bool
+  (let ((h0 (at (j/jget-vec d "hits" (vec)) 0)))
+    (and (fx= (j/jget-int h0 "id" -1) id) (equal (j/jget-str h0 "title" "") title)
+         (equal (jv r "ev") (cat "[[7," (str (j/jget-int d "count" -1)) "," (str id) ",\"" title "\"]]")))))
+
+;; Assert alienpic_db.wasm bridge hardening (fake faulty cores + real body routing) failed closed everywhere.
+(def- verify-db-hardening ((res (vec any))) -> bool !io
+  (let* ((r (at res 62))
+         (like (j/jget-map r "like" (map))) (lst (j/jget-map like "state" (map)))
+         (sync (j/jget-map r "sync" (map))) (yst (j/jget-str r "yStored" "")))
+    (verify-db-fakes (at res 61))
+    (h/chk (and (fx= (j/jget-int r "x4" 0) -26) (fx= (j/jget-int r "xInt" 0) -26) (fx= (j/jget-int r "xNul" 0) -26)
+                (fx= (j/jget-int r "xMode" 0) -26) (fx= (j/jget-int r "xEvil" 0) -26))
+           "real: malformed bodies rejected")
+    (h/chk (and (fx= (j/jget-int like "status" -1) 0) (equal (j/jget-str like "detail" "") "db:tx=1")
+                (equal (jv like "ev") "[]") (equal (jv lst "ev") "[[1,1,0,\"\"],[5,1,24,\"\"]]")
+                (s/contains (j/jget-str lst "label" "") "tx #1")
+                (s/contains (j/jget-str lst "label" "") "ADML v1 (68B)")) "real: apply + hydration list")
+    (h/chk (and (top-hit-p (j/jget-map r "srch" (map)) (j/jget-map r "dsr" (map)) 2 "Kepler Vista #2")
+                (top-hit-p (j/jget-map r "s14" (map)) (j/jget-map r "d14" (map)) 14 "Kepler Vista #14"))
+           "real: exact BM25 top hit ids (single + multi-digit)")
+    (h/chk (and (fx= (j/jget-int sync "status" -1) 0) (equal (jv sync "ev") "[[1,3,0,\"\"],[8,1,3,\"\"]]")
+                (equal (jv (j/jget-map sync "state" (map)) "ev")
+                       "[[1,1,0,\"\"],[1,3,0,\"\"],[8,1,0,\"\"],[5,2,24,\"\"]]"))
+           "real: sync_remote + hydration events")
+    (h/chk (and (s/contains (j/jget-str r "loneErr" "") "open: string")
+                (s/contains (j/jget-str r "loneQErr" "") "search: string")
+                (s/contains (j/jget-str r "nullErr" "") "open: string")
+                (s/contains (j/jget-str r "photosErr" "") "non-integer")
+                (s/contains (j/jget-str r "bigErr" "") "input too large")
+                (s/contains (j/jget-str r "lone2Err" "") "search: string") (j/jget-bool r "pairOk" nil))
+           "real: input guards (portable surrogate check without isWellFormed)")
+    (h/chk (and (s/contains (j/jget-str r "pzErr" "") "photos: invalid hex") (j/jget-bool r "pzKept" nil)
+                (not (j/jget-bool (j/jget-map r "abiNone" (map)) "ok" t))
+                (not (j/jget-bool (j/jget-map r "abiInt" (map)) "ok" t))
+                (j/jget-bool (j/jget-map r "abiFresh" (map)) "ok" nil))
+           "real: photos explicit error keeps core + strict wal_hex ABI")
+    (h/chk (and (fx= (j/jget-int (j/jget-map r "zApply" (map)) "status" -1) 0)
+                (equal (j/jget-str r "zStored" "") "41444d4c0100")
+                (s/starts-with yst "41444d4c") (equal yst (j/jget-str r "yWal" ""))) "real: startup WAL preservation")
+    (print "[PASS] Pure-Alien touch.bridge.db.v1 routing: strict bodies, exact top hits + events, WAL preservation")
+    t))
+
 ;; Assert every shim command result returned ok=true.
 (def- check-all-shim-ok ((res (vec any)) (i i64)) -> bool
   (if (fx>= i (len res)) t
@@ -324,12 +412,13 @@
          (fire-txt (utf8-bytes (list 240 159 148 165 32) (strbuf-new 5)))
          (res (b/run-seq (list node-bin) root (aops/build-ap-init vdir (cdr ga))
                 (aops/build-ap-flows (cdr ga) alien-txt fire-txt) "alienpic_e2e")))
-    (h/chk-eq-i (len res) 61 "expected 61 shim results")
+    (h/chk-eq-i (len res) 63 "expected 63 shim results")
     (check-all-shim-ok res 0)
     (verify-flows-1-to-7 res)
     (verify-flows-8-to-15 res)
     (verify-flows-16-to-19 res)
     (verify-flows-20-to-28 res)
+    (verify-db-hardening res)
     0))
 
 ;; Entry point: verifies given dist dir or builds AlienPic web bundle into a temp dir when invoked with 0 args.
