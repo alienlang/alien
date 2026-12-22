@@ -111,8 +111,7 @@ export function mountAlienKeyPanel(container, shim, vault, opts = {}) {
         row(b('violet', showAdd ? 'Cancel Add' : '+ Add Entry', () => { if (showAdd) addD = { label: '', username: '', url: DEMO_SCHEME, secret: '', catId: 3 }; clrEd(); showAdd = !showAdd; showRot = false;
           render(); }, { id: 'ak-btn-toggle-add' }), b('teal', 'Health Audit', () => vault.runHealthAudit(), { id: 'ak-btn-health' }), b('ghost', 'Rotate Key', () => { addD.secret = ''; clrEd(); showRot = !showRot; showAdd = false;
           render(); }, { id: 'ak-btn-toggle-rotate' })),
-        vault.healthReport && txt('ak-muted', vault.healthReport.summary ||
-          `RAM-only Health: total=${vault.healthReport.total} | weak=${vault.healthReport.weak} | reused=${vault.healthReport.reused} | legacy_totp=${vault.healthReport.legacyTotp}`),
+        vault.healthReport && txt('ak-muted', vault.healthReport.summary),
         showAdd && card(`Add Credential (Persists Atomically to ${vault.storageBackend})`, inp('ak-add-label', addD.label, 'Label (e.g. Stripe Prod)', (v) => { addD.label = v; }),
           inp('ak-add-user', addD.username, 'Username / email', (v) => { addD.username = v; }), inp('ak-add-url', addD.url, DEMO_SCHEME + 'example.com', (v) => { addD.url = v; }), iSec,
           row(b('ghost', 'Generate 24-ch', async () => { const cl = vault.lockEpoch, ca = vault.authEpoch, gr = await vault.generatePassword(24);
