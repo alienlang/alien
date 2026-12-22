@@ -902,10 +902,10 @@
                       (call-void "rt_w1s_gc_scan_range_2gen" (+ p 16) (+ p totb) ns ne os oe to_slot is_maj)))))))
           (ret (+ p totb)))))))
 
-;; Part 1b of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: static-quoted rt_w1s_old_map_to.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-01b ()
+;; Routine group xa-air-rt-w1s-gc-b-01b of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-01b ()
   '(
-      ;; Shared Path-C to-space allocator & zero-mmap LOS sweep helper (single i64 return; sz_p holds in/out new_sz):
+    ;; Shared Path-C to-space allocator & zero-mmap LOS sweep helper (single i64 return; sz_p holds in/out new_sz):
       ;;   sz_p == 0, need0 == 0: pure-LOS sweep (roots only, gc-bytes-live = 0, gc-major-cnt += 1), returns 0.
       ;;   sz_p == 0, need0 != 0: emergency LOS sweep + slab-pool drain (roots + nursery/old-gen walk), returns progress_p.
       ;;   sz_p != 0            : mmap(*sz_p) with min_sz fallback, one emergency LOS sweep + slab-pool drain retry on ENOMEM;
@@ -1008,10 +1008,11 @@
                   (break)))
               (if (== freed 0) (break))
               (set! sz (load i64 (i64->ptr sz_p) 0))))
-          (ret res)))))
+          (ret res)))
+  ))
 
-;; Part 2a of the xa-air-rt-w1s-gc-arena-routines-b bundle: static-quoted rt_w1s_gc_copy_nursery and rt_w1s_gc_scan_range_minor (>= 128 cells).
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-02a ()
+;; Routine group xa-air-rt-w1s-gc-b-02 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-02 ()
   '(
     (routine "rt_w1s_gc_copy_nursery" ((obj i64) (tg i64) (to_slot i64)) -> (i64) (attrs noguard)
       (let* ((op ptr (i64->ptr obj)) (hdr i64 (load i64 op 0)))
@@ -1058,11 +1059,7 @@
                         (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8)) (store i64 op 0 (or np 1))
                         (store i64 (i64->ptr cur) 0 (or np tg)) (set! to_p (ptr+ to_p 24)))))))))
           (set! cur (+ cur 8)))
-        (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))))))
-
-;; Part 2b of the xa-air-rt-w1s-gc-arena-routines-b bundle: static-quoted frame-chain minor scanner (inline pairs, delegating other copies to rt_w1s_gc_copy_nursery).
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-02b ()
-  '(
+        (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))))
     (routine "rt_w1s_gc_scan_frames_minor" ((start_fp i64) (ns i64) (nsz i64) (to_slot i64)) -> ()
       (attrs noguard)
       (let
@@ -1090,19 +1087,11 @@
                                 (set! to_p (ptr+ to_p 24)))))))))
                   (set! cur (+ cur 8))))))
           (set! cur_fp (load i64 (i64->ptr cur_fp) 0)))
-        (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))))))
+        (store i64 (i64->ptr to_slot) 0 (ptr->i64 to_p))))
+  ))
 
-;; Part 2 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 4 minor-GC root/remset/copy scanners.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-02 ()
-  (append (xa-air-rt-w1s-gc-arena-routines-b-part-02a)
-          (append (xa-air-rt-w1s-gc-arena-routines-b-part-02b)
-                  (list (xa-air-rt-w1s-gc-scan-remset-minor-form)))))
-
-;; Part 3 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: `rt_w1s_gc_scan_minor_fast_loop` and its `rt_w1s_gc_scan_minor_loop` driver.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-03 () (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-forms))
-
-;; Part 4 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 1 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-04 ()
+;; Routine group xa-air-rt-w1s-gc-b-04 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-04 ()
   '(
     (routine "rt_w1s_gc_scan_obj_minor" ((p i64) (ns i64) (nsz i64) (to_slot i64)) -> (i64) (attrs noguard)
       (let* ((pp ptr (i64->ptr p)) (hdr i64 (load i64 pp 0)) (sub i64 (and hdr 248)) (totb i64 (shr hdr 8)))
@@ -1136,11 +1125,7 @@
                           (store i64 pp 16 (call "rt_w1s_gc_copy_nursery" obj tg to_slot))))))
                   (if (== sub 232)
                     (call-void "rt_w1s_gc_scan_range_minor" (+ p 16) (+ p totb) ns nsz to_slot)))))))
-        (ret (+ p totb))))))
-
-;; Part 5 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 1 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-05 ()
-  '(
+        (ret (+ p totb))))
     (routine "rt_w1s_gc_scan_all_roots_minor" ((tc i64) (ns i64) (nsz i64) (to_slot i64)) -> (i64)
       (attrs noguard)
       (let ((root_s i64 (load i64 (i64->ptr to_slot) 0)))
@@ -1229,10 +1214,10 @@
                   (store i64 (i64->ptr to_slot) 0 (call "rt_w1s_gc_scan_minor_loop" scan2 t2 lpe2 ns nsz))))
               (ret (load i64 (i64->ptr to_slot) 0))))))
       (ret root_s)))
-    ))
+  ))
 
-;; Part 6 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 2 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-06 ()
+;; Routine group xa-air-rt-w1s-gc-b-06 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-06 ()
   '(
     ;; Frameless fast-exit weak-symbol sweep dispatcher: returns immediately when no weak symbols or dirty buckets exist.
     (routine "rt_w1s_gc_sweep_syms_2gen" ((tc i64) (ns i64) (ne i64) (os i64) (oe i64) (is_maj i64)) -> ()
@@ -1294,11 +1279,7 @@
                     (tc-store weak-sym-dirty (if (or (!= any_surv 0) (!= (and dirty 2) 0)) 2 0))))))))))
     (routine "rt_gc_scan_obj" ((p i64) (from_s i64) (from_e i64) (to_ptr_slot i64)) -> (i64)
       (attrs noguard)
-      (tailcall "rt_w1s_gc_scan_obj_2gen" p from_s from_e 0 0 to_ptr_slot 0))))
-
-;; Part 7 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 1 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-07 ()
-  '(
+      (tailcall "rt_w1s_gc_scan_obj_2gen" p from_s from_e 0 0 to_ptr_slot 0))
     (routine "rt_w1s_gc_scan_all_roots"
       ((tc i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64)) -> ()
       (attrs noguard)
@@ -1369,13 +1350,10 @@
             (store i64 (i64->ptr (+ tc 512)) 0 (load i64 (i64->ptr ep) 0))
             (store i64 (i64->ptr (+ tc 520)) 0 (load i64 (i64->ptr ep) 8))
             (tc-store extra-argc eargc)))))
-    ))
+  ))
 
-;; Part 8 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: oversized `rt_gc_run` factored via xa-air-rt-w1s-rt-gc-run-form.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-08 () (list (xa-air-rt-w1s-rt-gc-run-form)))
-
-;; Outlined post-major-GC ring-region dirty-tail release helpers (TC+73944/TC+73952).
-(def- xa-air-rt-w1s-gc-ring-trim-routines ()
+;; Routine group xa-air-rt-w1s-gc-b-09 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-09 ()
   '(
     ;; Record active ring old-gen dirty high-water mark in `TC+73944` before Path C swaps `old-start`/`old-bump`.
     (routine "rt_w1s_gc_ring_mark" ((ring_sz i64)) -> ()
@@ -1434,34 +1412,23 @@
               (progn
                 (store i64 (i64->ptr (+ tc 73944)) 0 (if (!= as0 0) final_to 0))
                 (store i64 (i64->ptr (+ tc 73952)) 0 0)))))))
-   ))
+  ))
 
-;; Part 9 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 6 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-09 ()
+;; Routine group xa-air-rt-w1s-gc-b-09b of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-09b ()
   '(
     ;; Room a major GC leaves for a large pending request of req bytes: 4 * req (the request and three more, so a
     ;; stream of them does not take a major GC each), but inside a sandbox (TC+320 = 2) never more than the request
     ;; plus the remaining budget (TC+336), which is all the sandbox can still allocate. 0 for no request.
     (parse-s "rt_w1s_req_room" ((req i64)) (i64) (attrs noguard)
-      "(routine\"rt_w1s_req_room\"((req i64))->(i64)(attrs noguard)($x14(== req 0)0)(let((r4 i64(shl req 2))
-  )(if(==($x6(+(tc-load base)320)0)2)(let((cap i64(+ req($x6(+(tc-load base)336)0))))(ret(if(u< cap r4)cap
-  r4))))(ret r4)))")
+      "(routine\"rt_w1s_req_room\"((req i64))->(i64)(attrs noguard)($x14(== req 0)0)($x9(r4(shl req 2))(if(==($x6(+(tc-load base)320)0)2)($x9(cap(+ req($x6(+(tc-load base)336)0)))(ret(if(u< cap r4)cap r4))))(ret r4)))")
     ;; Size the old-gen a major GC just compacted live_o bytes into, [new_old, new_old + new_sz), keeps:
     ;; min(new_sz, align_4k(young + max(semi-size, live_k + room + 4096))) with young = max(young space, nursery-size),
     ;; room = rt_w1s_req_room(req), and live_k = live_o in sandbox mode 2 or 2 * live_o outside sandboxes so
     ;; normal multi-MiB heaps keep 2x amortized generational headroom (avoiding O(N^2) major-GC thrash on every
     ;; minor GC) while still releasing oversized mappings back to the OS when live_o shrinks.
     (parse-s "rt_w1s_old_keep" ((new_sz i64) (live_o i64) (req i64) (young i64)) (i64) (attrs noguard)
-      "(routine\"rt_w1s_old_keep\"((new_sz i64)(live_o i64)(req i64)(young i64))->(i64)(attrs noguard)(let*(
-  (mcap i64(call\"rt_w1s_max_heap_cap\"))(req_eff i64(if(and(> mcap 0)(u>(+ live_o req)mcap))0 req))(nsz i64
-  (tc-load nursery-size))(yz i64(if(u> young nsz)young nsz))(live_k i64(if(==(tc-load sandbox)2)live_o(shl
-  live_o 1)))(k0 i64(+(+ live_k(call\"rt_w1s_req_room\"req_eff))4096))(semi i64(tc-load semi-size))(k1 i64(+
-  (if(u> semi k0)semi k0)yz))(keep0 i64(if(==(arch-id)1)(and(+ k1 16383)-16384)(and(+ k1 4095)-4096)))(
-  min_raw i64(+ live_o req_eff))(min_k i64(if(==(arch-id)1)(and(+ min_raw 16383)-16384)(and(+ min_raw 4095)
-  -4096)))(cap_raw i64(if(u> 4294967296(+ yz 16384))(- 4294967296(+ yz 16384))4294967296))(cap0 i64(if(==(
-  arch-id)1)(and cap_raw -16384)(and cap_raw -4096)))(cap1 i64(if(and(> mcap 0)(u< mcap cap0))mcap cap0))(
-  cap i64(if(u> min_k cap1)min_k cap1))(keep1 i64(if(u< keep0 cap)keep0 cap))(keep i64(if(u< keep1 min_k)
-  min_k keep1)))(ret(if(u< keep new_sz)keep new_sz))))")
+      "(routine\"rt_w1s_old_keep\"((new_sz i64)(live_o i64)(req i64)(young i64))->(i64)(attrs noguard)($x8(mcap(call\"rt_w1s_max_heap_cap\")req_eff(if(and(> mcap 0)(u>(+ live_o req)mcap))0 req)nsz(tc-load nursery-size)yz(if(u> young nsz)young nsz)live_k(if(==(tc-load sandbox)2)live_o(shl live_o 1))k0(+(+ live_k(call\"rt_w1s_req_room\"req_eff))4096)semi(tc-load semi-size)k1(+(if(u> semi k0)semi k0)yz)keep0(if(==(arch-id)1)(and(+ k1 16383)-16384)(and(+ k1 4095)-4096))min_raw(+ live_o req_eff)min_k(if(==(arch-id)1)(and(+ min_raw 16383)-16384)(and(+ min_raw 4095)-4096))cap_raw(if(u> 4294967296(+ yz 16384))(- 4294967296(+ yz 16384))4294967296)cap0(if(==(arch-id)1)(and cap_raw -16384)(and cap_raw -4096))cap1(if(and(> mcap 0)(u< mcap cap0))mcap cap0)cap(if(u> min_k cap1)min_k cap1)keep1(if(u< keep0 cap)keep0 cap)keep(if(u< keep1 min_k)min_k keep1))(ret(if(u< keep new_sz)keep new_sz))))")
     ;; Trim a plain (non-ring) old-gen mapping [new_old, new_old + new_sz) to rt_w1s_old_keep, unmapping the tail.
     ;; When bit 63 of young is set (Path-C ENOMEM emergency) under a tight Linux RLIMIT_AS (< 3 * nursery-size),
     ;; trim the idle tail down to page-aligned (live_o + req + 1) so repeated tight-VA bursts retain VA headroom
@@ -1494,11 +1461,11 @@
     ;; (old-alt-end = spare base + ring_sz), so it is never mistaken for a staged nursery.
     ;; A Tier-1 sandbox keeps an existing ring: the ring only changes where a major GC's to-space comes from, never how much
     ;; the sandbox may allocate.
-    (routine "rt_w1s_ring_ok" ((ns i64)) -> (i64)
-      (attrs noguard)
-      (if (or (== ns 0) (!= (tc-load non-main) 0)) (ret 0))
-      (let ((rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0)))
-        (ret (if (and (!= rb 0) (== rb ns)) 1 0))))
+    (routine "rt_w1s_ring_ok" ((ns i64)) -> (i64) (attrs noguard)
+      (impl (alienos (ret (if (!= ns 0) 1 0)))
+        (portable (if (or (== ns 0) (!= (tc-load non-main) 0)) (ret 0))
+          (let ((rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0)))
+            (ret (if (and (!= rb 0) (== rb ns)) 1 0))))))
     ;; Pretenure large pointer-free buffers (file snapshots, large strbufs, large strings >= 64 KiB) directly in
     ;; old-gen on the ordinary main heap before the first major GC so multi-MB allocations never churn the nursery
     ;; or copy live multi-MB objects during minor GCs. Zero remembered-set entries (object has no pointer slots).
@@ -1547,6 +1514,15 @@
              (need i64 (+ live nbytes))
              (cur_sz i64 (if (and (!= cur_s 0) (u> cur_e cur_s)) (- cur_e cur_s) 4194304))
              (mcap i64 (call "rt_w1s_max_heap_cap")) (new_sz i64 (if (u< cur_sz 65536) 65536 cur_sz)))
+        (impl
+          (alienos
+            (if (or (== cur_s 0) (u<= cur_e cur_s))
+              (let* ((ts i64 (tc-load semi-size))
+                     (s0 i64 (if (> ts 0) ts (load-acq i64 (i64->ptr (sym-addr "rt_semi_size")) 0)))
+                     (s1 i64 (if (<= s0 0) 262144 s0)))
+                (set! cur_sz s1)
+                (set! new_sz (if (u< s1 65536) 65536 s1)))))
+          (portable (progn)))
         (if (and (> mcap 0) (u> need mcap)) (progn (call-void "rt_gc_oom") (ret)))
         (while (u< new_sz need)
           (if (u>= new_sz 2147483648) (progn (call-void "rt_gc_oom") (ret)))
@@ -1568,7 +1544,9 @@
             (progn
               (impl (linux-kernel (sys-void madvise m new_sz 15)) (portable (progn)))
               (tc-store nursery-start m) (tc-store nursery-end (+ m new_sz)) (tc-store nursery-size new_sz)
-              (if (== (tc-load semi-size) 0) (tc-store semi-size 4194304))
+              (if (== (tc-load semi-size) 0)
+                (impl (alienos (tc-store semi-size cur_sz))
+                      (portable (tc-store semi-size 4194304))))
               (hp-set m)
               (hl-set (+ m new_sz))
               (if (> (tc-load arena-depth) 0) (call-void "rt_w1s_sync_arenas" (tc-load base) m))
@@ -1580,10 +1558,10 @@
               (call-void "rt_w1s_thp_hint_heap" m new_sz) (tc-store old-alt-start m)
               (tc-store old-alt-end (+ m new_sz))
               (call-void "rt_gc_entry"))))))
-   ))
+  ))
 
-;; Part 10 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 3 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-10 ()
+;; Routine group xa-air-rt-w1s-gc-b-10 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-10 ()
   '(
     (routine "rt_w1s_perm_alloc" ((nbytes i64)) -> (i64)
       (attrs noguard)
@@ -1616,6 +1594,10 @@
              (min_slab i64 8388608))
         (impl
           (static (progn))
+          (alienos
+            (progn
+              (set! hp_i (sym-addr "rt_perm_chunk_head"))
+              (set! min_slab (if (== (load i64 (i64->ptr hp_i) 0) 0) 65536 262144))))
           (portable
             (progn
               (set! hp_i (sym-addr "rt_perm_chunk_head"))
@@ -1650,23 +1632,7 @@
     ;; In portable (--lib) mode, links {next, 16384} onto rt_perm_chunk_head so rt_lib_free_perm_slabs
     ;; unmaps the page on alien_lib_shutdown and clears rt_bss_str_cache.
     (parse-s "rt_str_cache_ensure" nil (i64) (attrs noguard)
-      "(routine\"rt_str_cache_ensure\"()->(i64)(attrs noguard)(impl(wasm32(ret 0))(portable(let((slot ptr(
-  i64->ptr(sym-addr\"rt_bss_str_cache\"))))(let((fast i64(load-acq i64 slot 0)))($x14(!= fast 0)fast))(let((
-  lp ptr(i64->ptr(sym-addr\"rt_perm_lock\"))))(while(== 1 1)(let-mv((old i64)(ok b1))(cas i64 lp 0 0 1)(if
-  ok(break)))(spin-hint))(let((res i64(load i64 slot 0)))(if(== res 0)(let((m i64(sys mmap 0 16384 3 34 -1 0
-  )))(if(and(> m 0)(u<= m -4096))(let((base i64 m))(impl(static(progn))(portable(let((hp ptr(i64->ptr(
-  sym-addr\"rt_perm_chunk_head\"))))($x45 m 0(load i64 hp 0))($x45 m 8 16384)(store i64 hp 0 m)(set! base(+
-  m 16)))))(let((i i64 0)(p i64 base))(while(< i 100)(let((pp ptr(i64->ptr p)))(store i64 pp 0 6160)(if(< i
-  10)(progn(store i64 pp 8 1)(store i64 pp 16(+ i 48)))(let*((q i64(shr(* i 103)10))(r i64(- i(* q 10))))(
-  store i64 pp 8 2)(store i64 pp 16(or(+ q 48)(shl(+ r 48)8))))))($x23 i 1)($x23 p 24)))(let((b i64 0)(p i64
-  (+ base 2400)))(while(< b 256)(let((pp ptr(i64->ptr p)))(store i64 pp 0 6160)(store i64 pp 8 1)(store i64
-  pp 16 b))($x23 b 1)($x23 p 24)))(store-rel i64 slot 0 base)(set! res base)))))(store-rel i64 lp 0 0)(ret
-  res)))))))")
-   ))
-
-;; Part 11 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 2 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-11 ()
-  '(
+      "(routine\"rt_str_cache_ensure\"()->(i64)(attrs noguard)(impl(wasm32(ret 0))(portable(let((slot ptr(i64->ptr(sym-addr\"rt_bss_str_cache\"))))($x9(fast(load-acq i64 slot 0))($x14(!= fast 0)fast))(let((lp ptr(i64->ptr(sym-addr\"rt_perm_lock\"))))(while(== 1 1)(let-mv((old i64)(ok b1))(cas i64 lp 0 0 1)(if ok(break)))(spin-hint))($x9(res(load i64 slot 0))($x13 res($x9(m(sys mmap 0 16384 3 34 -1 0))(if(and(> m 0)(u<= m -4096))($x9(base m)(impl(static(progn))(portable(let((hp ptr(i64->ptr(sym-addr\"rt_perm_chunk_head\"))))($x45 m 0(load i64 hp 0))($x45 m 8 16384)(store i64 hp 0 m)(set! base(+ m 16)))))($x9(i 0 p base)(while(< i 100)(let((pp ptr(i64->ptr p)))(store i64 pp 0 6160)(if(< i 10)(progn(store i64 pp 8 1)(store i64 pp 16(+ i 48)))($x8(q(shr(* i 103)10)r(- i(* q 10)))(store i64 pp 8 2)(store i64 pp 16(or(+ q 48)(shl(+ r 48)8))))))($x23 i 1)($x23 p 24)))($x9(b 0 p(+ base 2400))(while(< b 256)(let((pp ptr(i64->ptr p)))(store i64 pp 0 6160)(store i64 pp 8 1)(store i64 pp 16 b))($x23 b 1)($x23 p 24)))(store-rel i64 slot 0 base)(set! res base)))))(store-rel i64 lp 0 0)(ret res)))))))")
     ;; Permanent roots cannot depend on a TC's slab hold. Memoize the copy under rt_perm_lock,
     ;; without writing a forwarding header into a leaf that other threads may still read.
     (routine "rt_w1s_freeze_xf_leaf" ((v i64) (obj i64) (hdr i64)) -> (i64 i64) (attrs noguard)
@@ -1738,10 +1704,11 @@
              (nbytes i64 (shl ncap 3))
              (m i64 (sys mmap 0 nbytes 3 34 -1 0)))
         (if (<= m 0) (ret 0 0)) (memcpy (i64->ptr m) (i64->ptr wl_ptr) (shl wl_len 3))
-        (if (!= wl_is_mmap 0) (sys-void munmap wl_ptr (shl wl_cap 3))) (ret m ncap)))))
+        (if (!= wl_is_mmap 0) (sys-void munmap wl_ptr (shl wl_cap 3))) (ret m ncap)))
+  ))
 
-;; Part 12 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 1 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-12 ()
+;; Routine group xa-air-rt-w1s-gc-b-12 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-12 ()
   '(
     ;; Unlocked iterative graph freezer into perm heap (caller holds rt_perm_lock and tc+432 bit 0).
     ;; Uses an inline 128-entry stack worklist with mmap growth and tail-continuation along single-child chains
@@ -1808,10 +1775,10 @@
           (ret root_v))
         )
       )
-    ))
+  ))
 
-;; Part 13 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 3 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-13 ()
+;; Routine group xa-air-rt-w1s-gc-b-13 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-13 ()
   '(
     ;; Safe public freezer: returns immediately without locking for immediates, perm objects, or forwarded headers;
     ;; otherwise acquires rt_perm_lock once across the entire reachable graph.
@@ -1920,10 +1887,10 @@
                     (call-void "rt_w1s_fwd_obj" (- slot_addr 1))
                     (call-void "rt_w1s_fwd_range" slot_addr (+ slot_addr 8))))
                 (set! ri (+ ri 1))))))))
-    ))
+  ))
 
-;; Part 14 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 2 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-14 ()
+;; Routine group xa-air-rt-w1s-gc-b-14 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-14 ()
   '(
     ;; Redirect the pointer slots of the old-gen object named by a whole-object remembered-set entry (rt_w2s_rem_push_obj)
     ;; for rt_w1s_fwd_all_roots, using the minor-GC scan layout; an object the freeze itself forwarded is skipped.
@@ -1979,10 +1946,11 @@
       (if (!= (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0) (ret))
       (if (!= (call "rt_w1s_promote_init_prefix") 0)
         (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1))
-      (ret))))
+      (ret))
+  ))
 
-;; Part 15 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 1 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-15 ()
+;; Routine group xa-air-rt-w1s-gc-b-15 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-15 ()
   '(
     ;; Freeze the constant globals once at startup so they can be shared across threads and are never scanned again:
     ;; zero-copy prefix retirement when possible (rt_w1s_promote_init_prefix), else a deep copy into the perm heap with
@@ -2086,10 +2054,10 @@
               (if (== has_heap_sym 0) (call-void "rt_w2p_sym_young_clear")))))
         (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 (if (!= (call "rt_w1s_compile_run_p") 0) 2 1)))
       )
-    ))
+  ))
 
-;; Part 16 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 6 routines.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-16 ()
+;; Routine group xa-air-rt-w1s-gc-b-16 of xa-air-rt-w1s-gc-arena-routines-b.
+(def- xa-air-rt-w1s-gc-b-16 ()
   '(
     (routine "rt_sigaction_ign_pipe" () -> ()
       (attrs noguard)
@@ -2109,17 +2077,7 @@
             (sys-void rt_sigaction 13 (ptr->i64 sa) 0 8)
             (sys-void rt_sigaction 25 (ptr->i64 sa) 0 8)))))
     (parse-s "rt_init_main_stk" nil nil (attrs noguard)
-      "(routine\"rt_init_main_stk\"()->()(attrs noguard)(impl(apple(let((lim i64(call\"rt_pal_stack_limit\")
-  ))($x45(sym-addr\"rt_main_stk_limit\")0 lim)(tc-store stack-limit lim)(ret)))(portable(let*((rlim ptr(
-  alloca 16))(rc i64(sys getrlimit 3(ptr->i64 rlim))))(if(!= rc 0)(ret))(let*((slim0 i64(load i64 rlim 0))(
-  slim i64(if(u> slim0 1073741824)1073741824 slim0))(envp i64($x6(sym-addr\"rt_cli_envp\")0)))(while(!=($x6
-  envp 0)0)($x23 envp 8))($x23 envp 8)(let((execfn i64 0))(while(== 1 1)(let((atype i64($x6 envp 0))(aval
-  i64($x6 envp 8)))($x23 envp 16)(if(== atype 31)(progn(set! execfn aval)(break)))(if(== atype 0)(break))))(
-  let((top i64 0))(if(!= execfn 0)(progn(let((p i64 execfn))(while(!=($x5(i64->ptr p)0)0)($x23 p 1))(set!
-  top(+ p 1))))(set! top(+($x6(sym-addr\"rt_cli_argv\")0)(+(shr slim 2)16384))))(set! top(and(+ top 4103)
-  -4096))(let*((bot i64(- top slim))(rsv i64(if(u< slim 1048576)(shr slim 2)262144))(lim i64(+ bot rsv))(
-  argv0 i64(-($x6(sym-addr\"rt_cli_argv\")0)8)))(if(u< lim argv0)(progn($x45(sym-addr\"rt_main_stk_limit\")0
-  lim)(tc-store stack-limit lim)))))))))))")
+      "(routine\"rt_init_main_stk\"()->()(attrs noguard)(impl(apple($x9(lim(call\"rt_pal_stack_limit\"))($x45(sym-addr\"rt_main_stk_limit\")0 lim)(tc-store stack-limit lim)(ret)))(portable(let*((rlim ptr(alloca 16))(rc i64(sys getrlimit 3(ptr->i64 rlim))))($x12 rc(ret))($x8(slim0(load i64 rlim 0)slim(if(u> slim0 1073741824)1073741824 slim0)envp($x6(sym-addr\"rt_cli_envp\")0))(while(!=($x6 envp 0)0)($x23 envp 8))($x23 envp 8)($x9(execfn 0)(while(== 1 1)($x9(atype($x6 envp 0)aval($x6 envp 8))($x23 envp 16)($x11(== atype 31)(set! execfn aval)(break))($x13 atype(break))))($x9(top 0)($x12 execfn(progn($x9(p execfn)(while(!=($x5(i64->ptr p)0)0)($x23 p 1))(set! top(+ p 1))))(set! top(+($x6(sym-addr\"rt_cli_argv\")0)(+(shr slim 2)16384))))(set! top(and(+ top 4103)-4096))($x8(bot(- top slim)rsv(if(u< slim 1048576)(shr slim 2)262144)lim(+ bot rsv)argv0(-($x6(sym-addr\"rt_cli_argv\")0)8))($x11(u< lim argv0)($x45(sym-addr\"rt_main_stk_limit\")0 lim)(tc-store stack-limit lim))))))))))")
     (routine "rt_b_cli_args" () -> (val)
       (call-void "rt_w1s_chk_cap" 1)
       (ret (load val (i64->ptr (sym-addr "rt_user_cli_list")) 0)))
@@ -2159,139 +2117,68 @@
           (let ((sec i64 (load i64 ts 0)))
             (if (and (>= sec 0) (== (sar (shl sec 3) 3) sec)) (ret (fix-word (shl sec 3))))
             (ret (fix-word -8))))))
-   ))
-
-;; Part 17 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: bounded old-gen VA ring cap helpers.
-(def- xa-air-rt-w1s-gc-arena-routines-b-part-17 ()
-  '(
     ;; Parse ALIEN_OLD_VA_CAP=<bytes> from rt_cli_envp: returns -1 if unset/invalid, 0 to disable the old-gen ring,
     ;; or a page-aligned byte cap clamped to [65536, 1073741824].
     (parse-s "rt_w1s_env_old_va_cap" nil (i64) (attrs noguard)
-      "(routine\"rt_w1s_env_old_va_cap\"()->(i64)(attrs noguard)(let((envp i64($x6(sym-addr\"rt_cli_envp\")0
-  ))(idx i64 0))($x14(== envp 0)-1)(while(== 1 1)(let((ent i64(loadx i64(i64->ptr envp)idx 8 0)))($x14(==
-  ent 0)-1)(let((ep ptr(i64->ptr ent)))(if(and(==($x5 ep 0)65)(==($x5 ep 1)76)(==($x5 ep 2)73)(==($x5 ep 3)
-  69)(==($x5 ep 4)78)(==($x5 ep 5)95)(==($x5 ep 6)79)(==($x5 ep 7)76)(==($x5 ep 8)68)(==($x5 ep 9)95)(==($x5
-  ep 10)86)(==($x5 ep 11)65)(==($x5 ep 12)95)(==($x5 ep 13)67)(==($x5 ep 14)65)(==($x5 ep 15)80)(==($x5 ep
-  16)61))(let((k i64 17)(v i64 0)(ndig i64 0))(while(== 1 1)(let((ch i64($x5 ep k)))(if(== ch 0)(break))(if(
-  or(< ch 48)(> ch 57))(progn(set! ndig 0)(break)))($x23 ndig 1)(if(u< v 1073741824)(let((nv i64(+(+(shl v 3
-  )(shl v 1))(- ch 48))))(set! v(if(u> nv 1073741824)1073741824 nv))))($x23 k 1)))(if(> ndig 0)(if(== v 0)(
-  ret 0)(let*((v0 i64(if(u< v 65536)65536 v))(v1 i64(and(+ v0 4095)-4096)))(impl(aarch64(set! v1(and(+ v0
-  16383)-16384)))(portable(progn)))(ret(if(u> v1 1073741824)1073741824 v1))))))))($x23 idx 1)))(ret -1)))")
+      "(routine\"rt_w1s_env_old_va_cap\"()->(i64)(attrs noguard)($x9(envp($x6(sym-addr\"rt_cli_envp\")0)idx 0)($x14(== envp 0)-1)(while(== 1 1)($x9(ent(loadx i64(i64->ptr envp)idx 8 0))($x14(== ent 0)-1)(let((ep ptr(i64->ptr ent)))(if(and(==($x5 ep 0)65)(==($x5 ep 1)76)(==($x5 ep 2)73)(==($x5 ep 3)69)(==($x5 ep 4)78)(==($x5 ep 5)95)(==($x5 ep 6)79)(==($x5 ep 7)76)(==($x5 ep 8)68)(==($x5 ep 9)95)(==($x5 ep 10)86)(==($x5 ep 11)65)(==($x5 ep 12)95)(==($x5 ep 13)67)(==($x5 ep 14)65)(==($x5 ep 15)80)(==($x5 ep 16)61))($x9(k 17 v 0 ndig 0)(while(== 1 1)($x9(ch($x5 ep k))($x13 ch(break))($x11(or(< ch 48)(> ch 57))(set! ndig 0)(break))($x23 ndig 1)(if(u< v 1073741824)($x9(nv(+(+(shl v 3)(shl v 1))(- ch 48)))(set! v(if(u> nv 1073741824)1073741824 nv))))($x23 k 1)))(if(> ndig 0)($x13 v(ret 0)($x8(v0(if(u< v 65536)65536 v)v1(and(+ v0 4095)-4096))(impl(aarch64(set! v1(and(+ v0 16383)-16384)))(portable(progn)))(ret(if(u> v1 1073741824)1073741824 v1))))))))($x23 idx 1)))(ret -1)))")
     ;; Compute the per-region MAP_NORESERVE virtual reservation size for the 2-region old-gen ring.
     ;; Returns 0 under a finite RLIMIT_AS or RLIMIT_DATA (the 2x 1 GiB ring requires unlimited VA; finite caps still
     ;; allow the much smaller 4x nursery reservation in rt_w1s_map_nursery). Honors ALIEN_OLD_VA_CAP if set; otherwise
     ;; bases scaling on rt_semi_size (0 falls back to 32 MiB): keeps the full 1 GiB ring for default large semi-spaces
     ;; (>= 32 MiB, including AArch64's 4 MiB _start nursery) and scales smaller semi-spaces via clamp(semi * 16, 4 MiB, 1 GiB).
     (parse-s "rt_w1s_ring_cap" nil (i64) (attrs noguard)
-      "(routine\"rt_w1s_ring_cap\"()->(i64)(attrs noguard)($x14(>(call\"rt_w1s_max_heap_cap\")0)0)($x14(==(
-  call\"rt_w1s_rlim_ge2\"-1)0)0)(let((ev i64(call\"rt_w1s_env_old_va_cap\")))($x14(>= ev 0)ev))(let((semi
-  i64(load-acq i64(i64->ptr(sym-addr\"rt_semi_size\"))0)))($x14(or(<= semi 0)(u>= semi 33554432))1073741824)
-  (let*((scaled i64(shl semi 4))(c0 i64(if(u< scaled 4194304)4194304 scaled))(c1 i64(and(+ c0 4095)-4096)))
-  (impl(aarch64(set! c1(and(+ c0 16383)-16384)))(portable(progn)))(ret(if(u> c1 1073741824)1073741824 c1)))))")
-   ))
+      "(routine\"rt_w1s_ring_cap\"()->(i64)(attrs noguard)($x14(>(call\"rt_w1s_max_heap_cap\")0)0)(impl(alienos($x8(semi(tc-load semi-size)s0(if(> semi 0)semi(load-acq i64(i64->ptr(sym-addr\"rt_semi_size\"))0))s1(if(<= s0 0)262144 s0)sc(shl s1 2)c0(if(u< sc 524288)524288 sc))(ret(if(u> c0 16777216)16777216(and(+ c0 4095)-4096)))))(portable($x14(==(call\"rt_w1s_rlim_ge2\"-1)0)0)($x9(ev(call\"rt_w1s_env_old_va_cap\"))($x14(>= ev 0)ev))($x9(semi(load-acq i64(i64->ptr(sym-addr\"rt_semi_size\"))0))($x14(or(<= semi 0)(u>= semi 33554432))1073741824)($x8(scaled(shl semi 4)c0(if(u< scaled 4194304)4194304 scaled)c1(and(+ c0 4095)-4096))(impl(aarch64(set! c1(and(+ c0 16383)-16384)))(portable(progn)))(ret(if(u> c1 1073741824)1073741824 c1)))))))")
+  ))
 
-;; Assembles the gc-arena-routines-b Alien-S v2 routine bundle by appending its 18 decomposed parts.
+;; Assembles the gc-arena-routines-b Alien-S v2 routine bundle.
 (def xa-air-rt-w1s-gc-arena-routines-b ()
   (append
-          (xa-air-rt-w1s-gc-arena-routines-b-part-01)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-01b)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-02)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-03)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-04)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-05)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-06)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-07)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-08)
-          (xa-air-rt-w1s-gc-ring-trim-routines)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-09)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-10)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-11)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-12)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-13)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-14)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-15)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-16)
-          (xa-air-rt-w1s-gc-arena-routines-b-part-17)))
+    (xa-air-rt-w1s-gc-arena-routines-b-part-01)
+    (xa-air-rt-w1s-gc-b-01b)
+    (xa-air-rt-w1s-gc-b-02)
+    (list (xa-air-rt-w1s-gc-scan-remset-minor-form))
+    (xa-air-rt-w1s-rt-w1s-gc-scan-minor-loop-forms)
+    (xa-air-rt-w1s-gc-b-04)
+    (xa-air-rt-w1s-gc-b-06)
+    (list (xa-air-rt-w1s-rt-gc-run-form))
+    (xa-air-rt-w1s-gc-b-09)
+    (xa-air-rt-w1s-gc-b-09b)
+    (xa-air-rt-w1s-gc-b-10)
+    (xa-air-rt-w1s-gc-b-12)
+    (xa-air-rt-w1s-gc-b-13)
+    (xa-air-rt-w1s-gc-b-14)
+    (xa-air-rt-w1s-gc-b-15)
+    (xa-air-rt-w1s-gc-b-16)))
 
 ;;; ============================================================================
 ;;; Group 5: Native S-Expression Parser & 88-Column Program Formatter (Wave 1G-b)
 ;;; ============================================================================
 
-;; Part 1 of the xa-air-rt-w1s-lisp-io-routines Alien-S routine bundle: 5 routines.
-(def- xa-air-rt-w1s-lisp-io-routines-part-01 ()
+;; Lisp parser and formatter helpers (part A).
+(def- xa-air-rt-w1s-lisp-io-a ()
   '(
     (parse-s "rt_w1s_str_join_rev" ((rchunks val)) (val) nil
-      "(routine\"rt_w1s_str_join_rev\"((rchunks val))->(val)($x14(==(val->i64 rchunks)7)(data\"rt_d_empty\")
-  )(let((tot i64 0)(cnt i64 0)(cur val rchunks))(while(==(and(val->i64 cur)7)1)(let((s val(load val(i64->ptr
-  (-(val->i64 cur)1))8)))($x23 tot($x6(-(val->i64 s)2)8))($x23 cnt 1)(set! cur(load val(i64->ptr(-(val->i64
-  cur)1))16))))($x14(== cnt 1)(load val(i64->ptr(-(val->i64 rchunks)1))8))($x14(<= tot 0)(data\"rt_d_empty\"
-  ))(let((out val(call\"rt_str_alloc\"tot))(wp i64 tot)(c2 val rchunks))(while(==(and(val->i64 c2)7)1)(let*(
-  (s val(load val(i64->ptr(-(val->i64 c2)1))8))(so i64(-(val->i64 s)2))(slen i64($x6 so 8)))($x24 wp slen)(
-  if(> slen 0)(memcpy(i64->ptr(+(-(val->i64 out)2)16 wp))(i64->ptr(+ so 16))slen))(set! c2(load val(i64->ptr
-  (-(val->i64 c2)1))16))))(ret out))))")
+      "(routine\"rt_w1s_str_join_rev\"((rchunks val))->(val)($x14(==(val->i64 rchunks)7)(data\"rt_d_empty\"))(let((tot i64 0)(cnt i64 0)(cur val rchunks))(while(==(and(val->i64 cur)7)1)(let((s val(load val(i64->ptr(-(val->i64 cur)1))8)))($x23 tot($x6(-(val->i64 s)2)8))($x23 cnt 1)(set! cur(load val(i64->ptr(-(val->i64 cur)1))16))))($x14(== cnt 1)(load val(i64->ptr(-(val->i64 rchunks)1))8))($x14(<= tot 0)(data\"rt_d_empty\"))(let((out val(call\"rt_str_alloc\"tot))(wp i64 tot)(c2 val rchunks))(while(==(and(val->i64 c2)7)1)(let*((s val(load val(i64->ptr(-(val->i64 c2)1))8))(so i64(-(val->i64 s)2))(slen i64($x6 so 8)))($x24 wp slen)(if(> slen 0)(memcpy(i64->ptr(+(-(val->i64 out)2)16 wp))(i64->ptr(+ so 16))slen))(set! c2(load val(i64->ptr(-(val->i64 c2)1))16))))(ret out))))")
     (parse-s "rt_w1s_pl_unesc" ((src val) (beg i64) (end_i i64)) (val) nil
-      "(routine\"rt_w1s_pl_unesc\"((src val)(beg i64)(end_i i64))->(val)(let*((raw_len i64(- end_i beg))(out
-  val(call\"rt_str_alloc\"raw_len))(si i64(+(-(val->i64 src)2)16))(di i64(+(-(val->i64 out)2)16))(i i64 beg)
-  (wp i64 0))(while(< i end_i)(let((c i64($x5(i64->ptr si)i)))($x23 i 1)(if(and(== c 92)(< i end_i))(let((ec
-  i64($x5(i64->ptr si)i)))($x23 i 1)(if(== ec 110)(set! c 10)(if(== ec 116)(set! c 9)(if(== ec 114)(set! c
-  13)(set! c ec))))))($x4(i64->ptr di)wp c)($x23 wp 1)))(let((oo i64(-(val->i64 out)2)))($x45 oo 8 wp)($x4(
-  i64->ptr(+ oo 16))wp 0))(ret out)))")
+      "(routine\"rt_w1s_pl_unesc\"((src val)(beg i64)(end_i i64))->(val)(let*((raw_len i64(- end_i beg))(out val(call\"rt_str_alloc\"raw_len))(si i64(+(-(val->i64 src)2)16))(di i64(+(-(val->i64 out)2)16))(i i64 beg)(wp i64 0))(while(< i end_i)($x9(c($x5(i64->ptr si)i))($x23 i 1)(if(and(== c 92)(< i end_i))($x9(ec($x5(i64->ptr si)i))($x23 i 1)(if(== ec 110)(set! c 10)(if(== ec 116)(set! c 9)(if(== ec 114)(set! c 13)(set! c ec))))))($x4(i64->ptr di)wp c)($x23 wp 1)))($x9(oo(-(val->i64 out)2))($x45 oo 8 wp)($x4(i64->ptr(+ oo 16))wp 0))(ret out)))")
     (parse-s "rt_w1s_pl_is_fl" ((buf i64) (n i64)) (i64) (attrs noguard)
-      "(routine\"rt_w1s_pl_is_fl\"((buf i64)(n i64))->(i64)(attrs noguard)($x14(<= n 0)0)(let((i i64 0)(c0
-  i64($x5(i64->ptr buf)0))(has_dot_exp i64 0))($x15(or(== c0 45)(== c0 43))i 1)(let((d0 i64 i))(while(< i n)
-  (let((d i64(-($x5(i64->ptr buf)i)48)))(if(or(< d 0)(> d 9))(break))($x23 i 1)))($x14(== i d0)0)(if(and(< i
-  n)(==($x5(i64->ptr buf)i)46))(progn($x23 i 1)(let((d1 i64 i))(while(< i n)(let((d i64(-($x5(i64->ptr buf)i
-  )48)))(if(or(< d 0)(> d 9))(break))($x23 i 1)))($x14(== i d1)0)(set! has_dot_exp 1))))(if(and(< i n)(==(or
-  ($x5(i64->ptr buf)i)32)101))(progn($x23 i 1)($x14(>= i n)0)(let((ec i64($x5(i64->ptr buf)i)))(if(or(== ec
-  45)(== ec 43))($x23 i 1)))(let((d2 i64 i))(while(< i n)(let((d i64(-($x5(i64->ptr buf)i)48)))(if(or(< d 0)
-  (> d 9))(break))($x23 i 1)))($x14(== i d2)0)(set! has_dot_exp 1))))(if(and(== i n)(!= has_dot_exp 0))(ret
-  1)(ret 0)))))")
+      "(routine\"rt_w1s_pl_is_fl\"((buf i64)(n i64))->(i64)(attrs noguard)($x14(<= n 0)0)($x9(i 0 c0($x5(i64->ptr buf)0)has_dot_exp 0)($x15(or(== c0 45)(== c0 43))i 1)($x9(d0 i)(while(< i n)($x9(d(-($x5(i64->ptr buf)i)48))(if(or(< d 0)(> d 9))(break))($x23 i 1)))($x14(== i d0)0)($x11(and(< i n)(==($x5(i64->ptr buf)i)46))($x23 i 1)($x9(d1 i)(while(< i n)($x9(d(-($x5(i64->ptr buf)i)48))(if(or(< d 0)(> d 9))(break))($x23 i 1)))($x14(== i d1)0)(set! has_dot_exp 1)))($x11(and(< i n)(==(or($x5(i64->ptr buf)i)32)101))($x23 i 1)($x14(>= i n)0)($x9(ec($x5(i64->ptr buf)i))(if(or(== ec 45)(== ec 43))($x23 i 1)))($x9(d2 i)(while(< i n)($x9(d(-($x5(i64->ptr buf)i)48))(if(or(< d 0)(> d 9))(break))($x23 i 1)))($x14(== i d2)0)(set! has_dot_exp 1)))(if(and(== i n)(!= has_dot_exp 0))(ret 1)(ret 0)))))")
     (parse-s "rt_w1s_pl_cache_syms" ((tc i64)) () nil
-      "(routine\"rt_w1s_pl_cache_syms\"((tc i64))->()(let*((s0 val(call\"rt_b_string_to_symbol\"(data
-  \"rt_d_w1s_quote\")))(s1 val(call\"rt_b_string_to_symbol\"(data\"rt_d_w1s_qq\")))(s2 val(call
-  \"rt_b_string_to_symbol\"(data\"rt_d_w1s_unq\")))(s3 val(call\"rt_b_string_to_symbol\"(data
-  \"rt_d_w1s_unqs\")))(s4 val(call\"rt_b_string_to_symbol\"(data\"rt_d_w1s_dot\")))(s5 val(call
-  \"rt_b_string_to_symbol\"(data\"rt_d_w1s_veclit\"))))($x50(+ tc 69752)0 s0)($x50(+ tc 69760)0 s1)($x50(+
-  tc 69768)0 s2)($x50(+ tc 69776)0 s3)($x50(+ tc 69784)0 s4)($x50(+ tc 69792)0 s5)))")
+      "(routine\"rt_w1s_pl_cache_syms\"((tc i64))->()(let*((s0 val(call\"rt_b_string_to_symbol\"(data\"rt_d_w1s_quote\")))(s1 val(call\"rt_b_string_to_symbol\"(data\"rt_d_w1s_qq\")))(s2 val(call\"rt_b_string_to_symbol\"(data\"rt_d_w1s_unq\")))(s3 val(call\"rt_b_string_to_symbol\"(data\"rt_d_w1s_unqs\")))(s4 val(call\"rt_b_string_to_symbol\"(data\"rt_d_w1s_dot\")))(s5 val(call\"rt_b_string_to_symbol\"(data\"rt_d_w1s_veclit\"))))($x50(+ tc 69752)0 s0)($x50(+ tc 69760)0 s1)($x50(+ tc 69768)0 s2)($x50(+ tc 69776)0 s3)($x50(+ tc 69784)0 s4)($x50(+ tc 69792)0 s5)))")
     (routine "rt_w1s_pl_err" ((msg val)) -> () (attrs noguard noreturn) (tailcall "rt_b_error_str" msg))
-   ))
-
-;; Part 2 of the xa-air-rt-w1s-lisp-io-routines Alien-S routine bundle: 1 routines.
-(def- xa-air-rt-w1s-lisp-io-routines-part-02 ()
-  '(
     ;; GC-safe bounded string slice copy `[beg, end)` for `parse-lisp` and `--aln-manifest` without pulling `rt_b_substring`
     ;; or the 6 KiB `rt_d_byte_strs` table. Uses `rt_str_alloc_any` (matching `rt_b_substring` for >64 MiB bounded copies)
     ;; and preserves exact sandbox mode 2 fuel accounting (`1 + (n >> 6)`, `1` for empty).
     (parse-s "rt_w1s_str_slice_copy" ((src val) (beg i64) (end i64)) (val) nil
-      "(routine\"rt_w1s_str_slice_copy\"((src val)(beg i64)(end i64))->(val)(let((n i64(- end beg)))(if(==(
-  tc-load sandbox)2)(let*((cost i64(if(<= n 0)1(+ 1(shr n 6))))(tc i64(tc-load base))(cur i64($x6(+ tc 328)0
-  )))(if(< cur cost)(progn($x45(+ tc 328)0 -1)(call-void\"rt_sandbox_fuel_err\"))($x45(+ tc 328)0(- cur cost
-  )))))($x14(<= n 0)(data\"rt_d_empty\"))(let((out val(call\"rt_str_alloc_any\"n)))(memcpy(i64->ptr(+(-(
-  val->i64 out)2)16))(i64->ptr(+(+(-(val->i64 src)2)16)beg))n)(ret out))))")
+      "(routine\"rt_w1s_str_slice_copy\"((src val)(beg i64)(end i64))->(val)($x9(n(- end beg))(if(==(tc-load sandbox)2)($x8(cost(if(<= n 0)1(+ 1(shr n 6)))tc(tc-load base)cur($x6(+ tc 328)0))(if(< cur cost)(progn($x45(+ tc 328)0 -1)(call-void\"rt_sandbox_fuel_err\"))($x45(+ tc 328)0(- cur cost)))))($x14(<= n 0)(data\"rt_d_empty\"))(let((out val(call\"rt_str_alloc_any\"n)))(memcpy(i64->ptr(+(-(val->i64 out)2)16))(i64->ptr(+(+(-(val->i64 src)2)16)beg))n)(ret out))))")
     ;; Scans the suffix after a structural reader error for a higher-precedence lexical error
     ;; (unterminated string or |symbol|), matching xa-std-tok-loop and alien-eval.
     (parse-s "rt_w1s_pl_err_suffix" ((src val) (idx_in i64) (slen i64) (msg val)) () (attrs noguard noreturn)
-      "(routine\"rt_w1s_pl_err_suffix\"((src val)(idx_in i64)(slen i64)(msg val))->()(attrs noguard noreturn
-  )(let((idx i64 idx_in)(delim_p i64(val->i64(data\"rt_d_w1s_pl_delim\")))(is_sb b1(==(tc-load sandbox)2)))(
-  while(< idx slen)(if is_sb(call-void\"rt_w1s_sb_tick\"))(let*((base_p i64(+(-(val->i64 src)2)16))(c i64(
-  $x5(i64->ptr base_p)idx)))(if(== c 59)(let((nl i64 -1))(impl(x86-64(set! nl(sar(val->i64(call
-  \"rt_w1x_find_byte_sse\"(i64->ptr base_p)(+ idx 1)slen 10))3)))(aarch64(set! nl(sar(val->i64(call
-  \"rt_w1x_find_byte_sse\"(i64->ptr base_p)(+ idx 1)slen 10))3)))(portable(set! nl(sar(val->i64(call
-  \"rt_w1d_find_byte_short\"(i64->ptr base_p)(+ idx 1)slen 10))3))))(set! idx(if(< nl 0)slen(+ nl 1)))(
-  continue)))(if(or(== c 34)(== c 124))(let((term i64 c)(j i64(+ idx 1)))(while(< j slen)(let((ch i64($x5(
-  i64->ptr base_p)j)))(if(== ch term)(break))(if(== ch 92)($x23 j 2)($x23 j 1))))(if(>= j slen)(progn(if(==
-  term 34)(call-void\"rt_w1s_pl_err\"(data\"rt_d_w1s_pl_ustr\"))(call-void\"rt_w1s_pl_err\"(data
-  \"rt_d_w1s_pl_ubar\")))(ret)))(set! idx(+ j 1))(continue)))(if(and(== c 44)(<(+ idx 1)slen)(==($x5(
-  i64->ptr base_p)(+ idx 1))64))(progn($x23 idx 2)(continue)))(if(!=($x5(i64->ptr delim_p)c)0)(progn($x23
-  idx 1)(continue)))($x23 idx 1)(while(< idx slen)(let((ch i64($x5(i64->ptr base_p)idx)))(if(!=($x5(i64->ptr
-  delim_p)ch)0)(break))($x23 idx 1)))))(call-void\"rt_w1s_pl_err\"msg)(ret)))")
-   ))
+      "(routine\"rt_w1s_pl_err_suffix\"((src val)(idx_in i64)(slen i64)(msg val))->()(attrs noguard noreturn)(let((idx i64 idx_in)(delim_p i64(val->i64(data\"rt_d_w1s_pl_delim\")))(is_sb b1(==(tc-load sandbox)2)))(while(< idx slen)(if is_sb(call-void\"rt_w1s_sb_tick\"))($x8(base_p(+(-(val->i64 src)2)16)c($x5(i64->ptr base_p)idx))(if(== c 59)($x9(nl -1)(impl(x86-64(set! nl(sar(val->i64(call\"rt_w1x_find_byte_sse\"(i64->ptr base_p)(+ idx 1)slen 10))3)))(aarch64(set! nl(sar(val->i64(call\"rt_w1x_find_byte_sse\"(i64->ptr base_p)(+ idx 1)slen 10))3)))(portable(set! nl(sar(val->i64(call\"rt_w1d_find_byte_short\"(i64->ptr base_p)(+ idx 1)slen 10))3))))(set! idx(if(< nl 0)slen(+ nl 1)))(continue)))(if(or(== c 34)(== c 124))($x9(term c j(+ idx 1))(while(< j slen)($x9(ch($x5(i64->ptr base_p)j))(if(== ch term)(break))(if(== ch 92)($x23 j 2)($x23 j 1))))($x11(>= j slen)(if(== term 34)(call-void\"rt_w1s_pl_err\"(data\"rt_d_w1s_pl_ustr\"))(call-void\"rt_w1s_pl_err\"(data\"rt_d_w1s_pl_ubar\")))(ret))(set! idx(+ j 1))(continue)))($x11(and(== c 44)(<(+ idx 1)slen)(==($x5(i64->ptr base_p)(+ idx 1))64))($x23 idx 2)(continue))($x11(!=($x5(i64->ptr delim_p)c)0)($x23 idx 1)(continue))($x23 idx 1)(while(< idx slen)($x9(ch($x5(i64->ptr base_p)idx))($x12($x5(i64->ptr delim_p)ch)(break))($x23 idx 1)))))(call-void\"rt_w1s_pl_err\"msg)(ret)))")
+  ))
 
-;; Part 3 of the xa-air-rt-w1s-lisp-io-routines Alien-S routine bundle: oversized `rt_w1s_parse_lisp_core` factored via xa-air-rt-w1s-rt-w1s-parse-lisp-core-form.
-(def- xa-air-rt-w1s-lisp-io-routines-part-03 () (list (xa-air-rt-w1s-rt-w1s-parse-lisp-core-form)))
-
-;; Part 4 of the xa-air-rt-w1s-lisp-io-routines Alien-S routine bundle: 8 routines.
-(def- xa-air-rt-w1s-lisp-io-routines-part-04 ()
+;; Lisp parser and formatter helpers (part B).
+(def- xa-air-rt-w1s-lisp-io-b ()
   '(
     (routine "rt_b_parse_lisp" ((s val)) -> (val)
       (attrs (entry "rt_parse_lisp_val"))
@@ -2299,37 +2186,20 @@
     (routine "rt_parse_lisp" ((s val)) -> (val) (tailcall "rt_w1s_parse_lisp_core" s 0))
     ;; ---- Native 88-column pretty printer (rt_b_format_program) ----
     (parse-s "rt_w1s_spaces" ((n i64)) (val) nil
-      "(routine\"rt_w1s_spaces\"((n i64))->(val)($x14(<= n 0)(data\"rt_d_empty\"))(let((s val(call
-  \"rt_str_alloc\"n)))(memset(i64->ptr(+(-(val->i64 s)2)16))32 n)(ret s)))")
+      "(routine\"rt_w1s_spaces\"((n i64))->(val)($x14(<= n 0)(data\"rt_d_empty\"))(let((s val(call\"rt_str_alloc\"n)))(memset(i64->ptr(+(-(val->i64 s)2)16))32 n)(ret s)))")
     (parse-s "rt_w1s_list_len" ((v val)) (i64) nil
-      "(routine\"rt_w1s_list_len\"((v val))->(i64)(let((cur i64(val->i64 v))(n i64 0))(while(==(and cur 7)1)
-  ($x23 n 1)(set! cur(val->i64(load val(i64->ptr(- cur 1))16))))(ret n)))")
+      "(routine\"rt_w1s_list_len\"((v val))->(i64)($x9(cur(val->i64 v)n 0)(while(==(and cur 7)1)($x23 n 1)(set! cur(val->i64(load val(i64->ptr(- cur 1))16))))(ret n)))")
     (routine "rt_w1s_proper_list_p" ((v val)) -> (i64)
       (let ((cur i64 (val->i64 v)))
         (while (== (and cur 7) 1) (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
         (ret (if (== cur 7) 1 0))))
     ;; Returns one complete argument list or fails before CLI dispatch can consume a partial list.
     (parse-s "rt_cli_args_list" ((forms val)) (val) nil
-      "(routine\"rt_cli_args_list\"((forms val))->(val)($x14(==(val->i64 forms)7)(nil))(let((args val(call
-  \"rt_b_car\"forms))(rest val(call\"rt_b_cdr\"forms)))(if(or(!=(val->i64 rest)7)(==(call
-  \"rt_w1s_proper_list_p\"args)0))(progn(call-void\"rt_fatal_str\"(data\"rt_d_w1s_cli_args\"))(ret(nil))))(
-  ret args)))")
+      "(routine\"rt_cli_args_list\"((forms val))->(val)($x14(==(val->i64 forms)7)(nil))(let((args val(call\"rt_b_car\"forms))(rest val(call\"rt_b_cdr\"forms)))($x11(or(!=(val->i64 rest)7)(==(call\"rt_w1s_proper_list_p\"args)0))(call-void\"rt_fatal_str\"(data\"rt_d_w1s_cli_args\"))(ret(nil)))(ret args)))")
     (parse-s "rt_w1s_fmt_prog_push_rev" ((items val) (ind i64) (sep val) (stk val)) (val) nil
-      "(routine\"rt_w1s_fmt_prog_push_rev\"((items val)(ind i64)(sep val)(stk val))->(val)(let((r val(call
-  \"rt_b_reverse\"items))(acc val stk))(while(==(and(val->i64 r)7)1)(let*((itm val(call\"rt_b_car\"r))(
-  job_val val(call\"rt_b_cons\"itm(fix-word(shl ind 3))))(job val(call\"rt_b_cons\"(i64->val 8)job_val))(
-  sep_val val(call\"rt_b_cons\"sep(i64->val 0)))(sep_job val(call\"rt_b_cons\"(i64->val 0)sep_val)))(set!
-  acc(call\"rt_b_cons\"sep_job(call\"rt_b_cons\"job acc)))(set! r(call\"rt_b_cdr\"r))))(ret acc)))")
+      "(routine\"rt_w1s_fmt_prog_push_rev\"((items val)(ind i64)(sep val)(stk val))->(val)(let((r val(call\"rt_b_reverse\"items))(acc val stk))(while(==(and(val->i64 r)7)1)(let*((itm val(call\"rt_b_car\"r))(job_val val(call\"rt_b_cons\"itm(fix-word(shl ind 3))))(job val(call\"rt_b_cons\"(i64->val 8)job_val))(sep_val val(call\"rt_b_cons\"sep(i64->val 0)))(sep_job val(call\"rt_b_cons\"(i64->val 0)sep_val)))(set! acc(call\"rt_b_cons\"sep_job(call\"rt_b_cons\"job acc)))(set! r(call\"rt_b_cdr\"r))))(ret acc)))")
     (parse-s "rt_w1s_fmt_flat_list" ((xs val)) (val) nil
-      "(routine\"rt_w1s_fmt_flat_list\"((xs val))->(val)(let((acc val(nil))(cur val xs))(while(==(and(
-  val->i64 cur)7)1)(let*((el val(call\"rt_b_car\"cur))(s val(call-rt\"rt_b_format_sexp\"el))(nxt val(call
-  \"rt_b_cdr\"cur)))(set! acc(call\"rt_b_cons\"s acc))($x15(==(and(val->i64 nxt)7)1)acc(call\"rt_b_cons\"(
-  data\"rt_d_sp\")acc))(set! cur nxt)))(tailcall\"rt_w1s_str_join_rev\"acc)))")
-   ))
-
-;; Part 5 of the xa-air-rt-w1s-lisp-io-routines Alien-S routine bundle: 4 routines (`rt_w1s_fmt_one_form` + helpers).
-(def- xa-air-rt-w1s-lisp-io-routines-part-05 ()
-  '(
+      "(routine\"rt_w1s_fmt_flat_list\"((xs val))->(val)(let((acc val(nil))(cur val xs))(while(==(and(val->i64 cur)7)1)(let*((el val(call\"rt_b_car\"cur))(s val(call-rt\"rt_b_format_sexp\"el))(nxt val(call\"rt_b_cdr\"cur)))(set! acc(call\"rt_b_cons\"s acc))($x15(==(and(val->i64 nxt)7)1)acc(call\"rt_b_cons\"(data\"rt_d_sp\")acc))(set! cur nxt)))(tailcall\"rt_w1s_str_join_rev\"acc)))")
     ;; Push one `(tag . (v . ind))` job frame onto the pretty-printer work stack `stk`.
     (routine "rt_w1s_fmt_push_job" ((tag i64) (v val) (ind i64) (stk val)) -> (val)
       (let* ((pl val (call "rt_b_cons" v (fix-word (shl ind 3))))
@@ -2434,31 +2304,14 @@
                                 (set! stk (call "rt_w1s_fmt_prog_push_rev" (call "rt_b_cdr" v) nind pad s1))
                                 (set! out (call "rt_w1s_fmt_open" (call "rt_b_symbol_to_string" hd) out)))
                               (set! out (call "rt_b_cons" flat out)))))))))))))
-        (tailcall "rt_w1s_str_join_rev" out)))))
-
-;; Part 6 of the xa-air-rt-w1s-lisp-io-routines Alien-S routine bundle: 1 routines.
-(def- xa-air-rt-w1s-lisp-io-routines-part-06 ()
-  '(
+        (tailcall "rt_w1s_str_join_rev" out)))
     (parse-s "rt_b_format_program" ((forms val)) (val) nil
-      "(routine\"rt_b_format_program\"((forms val))->(val)(if(==(tc-load sandbox)2)(let((slim i64(tc-load
-  stack-limit)))(if(and(!= slim 0)(u<=(fp-get)slim))(call-void\"rt_sb_stack_err\"))))(call-void
-  \"rt_w1s_sb_tick\")($x14(==(val->i64 forms)7)(data\"rt_d_empty\"))(let((cur val forms)(acc val(nil)))(
-  while(==(and(val->i64 cur)7)1)(call-void\"rt_w1s_sb_tick\")(let*((f val(call\"rt_b_car\"cur))(nxt val(call
-  \"rt_b_cdr\"cur))(fstr val(call\"rt_w1s_fmt_one_form\"f)))(set! acc(call\"rt_b_cons\"fstr acc))($x15(==(
-  and(val->i64 nxt)7)1)acc(call\"rt_b_cons\"(data\"rt_d_w1s_fp_nl2\")acc))(set! cur nxt)))(if(!=(val->i64
-  cur)7)(progn(call-void\"rt_err_pair\")(ret(nil))))(set! acc(call\"rt_b_cons\"(data\"rt_d_w1s_fp_nl\")acc))
-  (tailcall\"rt_w1s_str_join_rev\"acc)))")
-   ))
+      "(routine\"rt_b_format_program\"((forms val))->(val)(if(==(tc-load sandbox)2)($x9(slim(tc-load stack-limit))(if(and(!= slim 0)(u<=(fp-get)slim))(call-void\"rt_sb_stack_err\"))))(call-void\"rt_w1s_sb_tick\")($x14(==(val->i64 forms)7)(data\"rt_d_empty\"))(let((cur val forms)(acc val(nil)))(while(==(and(val->i64 cur)7)1)(call-void\"rt_w1s_sb_tick\")(let*((f val(call\"rt_b_car\"cur))(nxt val(call\"rt_b_cdr\"cur))(fstr val(call\"rt_w1s_fmt_one_form\"f)))(set! acc(call\"rt_b_cons\"fstr acc))($x15(==(and(val->i64 nxt)7)1)acc(call\"rt_b_cons\"(data\"rt_d_w1s_fp_nl2\")acc))(set! cur nxt)))($x11(!=(val->i64 cur)7)(call-void\"rt_err_pair\")(ret(nil)))(set! acc(call\"rt_b_cons\"(data\"rt_d_w1s_fp_nl\")acc))(tailcall\"rt_w1s_str_join_rev\"acc)))")
+  ))
 
 ;; Raw Lisp parser & pretty-printer routine bundle.
 (def- xa-air-rt-w1s-lisp-io-raw ()
-  (append
-          (xa-air-rt-w1s-lisp-io-routines-part-01)
-          (xa-air-rt-w1s-lisp-io-routines-part-02)
-          (xa-air-rt-w1s-lisp-io-routines-part-03)
-          (xa-air-rt-w1s-lisp-io-routines-part-04)
-          (xa-air-rt-w1s-lisp-io-routines-part-05)
-          (xa-air-rt-w1s-lisp-io-routines-part-06)))
+  (append (xa-air-rt-w1s-lisp-io-a) (cons (xa-air-rt-w1s-rt-w1s-parse-lisp-core-form) (xa-air-rt-w1s-lisp-io-b))))
 
 ;; Lisp parser & pretty-printer routines (eagerly expanded).
 (def xa-air-rt-w1s-lisp-io-routines ()

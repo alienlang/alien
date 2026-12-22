@@ -1,0 +1,522 @@
+;;; Decoupled AlienOS Ring-0 kernel C-ABI leaves (`aos_*`) bridging Typed Alien-S VirtIO-Net + AlienNet TCP
+;;; to ordinary GC-managed Alien applications (`uk_alienweb.o`). Zero HTTP/KV/W4 coupling; supports 1..8
+;;; contiguous multi-queue devices per vCPU (`--cpus V --queues M`).
+
+;; OS boot, barrier, calibration, and ready/fatal lifecycle leaves.
+(def uk-os-boot-src () -> list
+  '(;; Initializes per-device TCP/driver state words, free connection stack, hash table, and ready bitmap.
+    (def uk_state_init_os ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (if (or (!= (load-u64 q K-BP-MAGIC) K-MAGIC) (<= (load-u64 q K-BP-TSCKHZ) 0)) (return -1))
+      (put-u64! q K-H-TICK (load-u64 q K-BP-TSCKHZ))
+      (put-u64! q K-H-SPIN (load-u64 q K-BP-SPIN))
+      (put-u64! q K-H-TXBLK 0)
+      (let ((w i64 0))
+        (while (< w 32)
+          (put-u64! q (+ K-H-LIVE w) 0)
+          (put-u64! q (+ K-H-RDY w) 0)
+          (set! w (+ w 8))))
+      (put-u64! q K-H-ISN (load-u64 q K-BP-SEED))
+      (put-u64! q K-H-PORTBE (call-leaf bswap16 (bit-and (load-u64 q K-BP-PORT) 65535)))
+      (let ((i i64 0))
+        (while (< i K-NCONN)
+          (put-u16! q (+ K-CFREES (shl i 1)) (- (- K-NCONN 1) i))
+          (set! i (+ i 1))))
+      (put-u64! q K-H-CFREE K-NCONN)
+      (let ((j i64 0))
+        (while (< j 2048)
+          (put-u64! q (+ K-HASH j) 0)
+          (set! j (+ j 8))))
+      (put-u64! q K-H-TMR (x64-rdtsc))
+      (return 0))
+
+    ;; Optional exit-cost calibration (64 ioeventfd-absorbed + 64 VMM-trapped QueueNotify writes).
+    (def aos_calibrate ((q (slice u8 mut)) (mmio (slice u8 mut))) -> i64
+      (if (or (< (len q) K-QLEN) (< (len mmio) 512)) (return (at q -1)))
+      (let ((i i64 0)
+            (t0 i64 (x64-rdtsc)))
+        (while (< i 64)
+          (mmio-put-u32! mmio K-M-NOTIFY 127)
+          (set! i (+ i 1)))
+        (let ((t1 i64 (x64-rdtsc)))
+          (set! i 0)
+          (while (< i 64)
+            (mmio-put-u32! mmio K-M-NOTIFY 126)
+            (set! i (+ i 1)))
+          (put-u64! q K-CAL-K (shr (- t1 t0) 6))
+          (put-u64! q K-CAL-U (shr (- (x64-rdtsc) t1) 6))
+          (return 0))))
+
+    ;; Stamps K-T-ENTRY at the start of vCPU execution (before AlienWeb router/KV setup).
+    (def aos_boot_t0 ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return -1))
+      (put-u64! q K-T-ENTRY (x64-rdtsc))
+      (return 0))
+
+    ;; Stamps K-T-KV right after AlienWeb router/KV initialization and before VirtIO bring-up.
+    (def aos_boot_tkv ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return -1))
+      (if (= (load-u64 q K-T-ENTRY) 0) (put-u64! q K-T-ENTRY (x64-rdtsc)))
+      (put-u64! q K-T-KV (x64-rdtsc))
+      (return 0))
+
+    ;; Brings up one per-device region `q` and its virtio-mmio v2 device; returns 0 on success or negative errno.
+    (def aos_boot_dev ((q (slice u8 mut)) (mmio (slice u8 mut))) -> i64
+      (if (or (< (len q) K-QLEN) (< (len mmio) 512)) (return -1))
+      (if (= (load-u64 q K-T-ENTRY) 0) (put-u64! q K-T-ENTRY (x64-rdtsc)))
+      (if (= (load-u64 q K-T-KV) 0) (put-u64! q K-T-KV (x64-rdtsc)))
+      (let ((r0 i64 (call-leaf uk_state_init_os q)))
+        (if (!= r0 0) (return r0)))
+      (let ((r1 i64 (call-leaf vnet_init mmio q)))
+        (if (!= r1 0) (return r1)))
+      (put-u64! q K-T-VNET (x64-rdtsc))
+      (return 0))
+
+    ;; Cross-vCPU boot barrier: waits until all M devices are live, emits gratuitous ARP on vCPU 0, and calibrates.
+    (def aos_boot_barrier ((q (slice u8 mut)) (s (slice u8 mut)) (mmio (slice u8 mut))) -> i64
+      (if (or (< (len q) K-QLEN) (< (len s) K-SLEN) (< (len mmio) 512)) (return -1))
+      (let* ((vcpu i64 (bit-and (load-u64 q K-BP-VCPU) 255))
+             (nd0 i64 (load-u64 q K-BP-NDEV))
+             (ndev i64 (if (> nd0 0) nd0 1))
+             (md0 i64 (load-u64 q K-BP-MDEV))
+             (mdev i64 (if (> md0 0) md0 (load-u64 q K-BP-NCPU))))
+        (atomic-xadd-u64! s K-SH-UP ndev)
+        (while (< (atomic-load-acq-u64 s K-SH-UP) mdev)
+          (fence-acq))
+        (if (= vcpu 0) (progn (call-leaf arp_announce q) (call-leaf ring_flush q mmio)))
+        (if (= (load-u64 q K-BP-CAL) 1) (call-leaf aos_calibrate q mmio))
+        (put-u64! q K-T-READY (x64-rdtsc))
+        (return 0)))
+
+    ;; Reports vCPU ready to the VMM via event port 0xea.
+    (def aos_ready ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return -1))
+      (let ((vcpu i64 (bit-and (load-u64 q K-BP-VCPU) 255)))
+        (put-u64! q K-T-READY (x64-rdtsc))
+        (x64-out32! K-EVPORT (+ K-EV-READY vcpu))
+        (return 0)))
+
+    ;; Reports fatal error to the VMM via event port 0xea and halts forever.
+    (def aos_fatal ((q (slice u8 mut)) (code i64)) -> i64
+      (let ((vcpu i64 (if (>= (len q) K-QLEN) (bit-and (load-u64 q K-BP-VCPU) 255) 0)))
+        (x64-out32! K-EVPORT (+ K-EV-FATAL vcpu))
+        (while (= 1 1)
+          (x64-hlt))
+        (return code)))))
+
+;; Decoupled RX polling, multi-device idle halt, and ready-bitmap pop.
+(def uk-os-poll-src () -> list
+  '(;; Dispatches one received Ethernet frame at q[rb+12..rb+12+n) to ARP or decoupled AlienOS TCP.
+    (def frame_rx_os ((q (slice u8 mut)) (rb i64) (n i64)) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (win! q rb 2048)
+      (cnt! q K-S-RX)
+      (if (!= (at q (+ rb 1)) 0) (progn (cnt! q K-S-GSODROP) (return 0)))
+      (put-u64! q K-P-FLEN n)
+      (put-u64! q K-P-RXOK (if (= (bit-and (load-u64 q K-H-FEAT) K-F-GCSUM) 0) 0
+                             (if (!= (bit-and (at q rb) 1) 0) 2 (if (!= (bit-and (at q rb) 2) 0) 1 0))))
+      (if (< n 14) (progn (cnt! q K-S-DETH) (return 0)))
+      (let ((dst i64 (bit-or (load-u32 q (+ rb 12)) (shl (load-u16 q (+ rb 16)) 32)))
+            (ty i64 (load-u16 q (+ rb 24))))
+        (if (and (!= dst (load-u64 q K-H-MAC)) (!= dst 281474976710655))
+          (progn (cnt! q K-S-DETH) (return 0)))
+        (if (= ty 1544) (return (call-leaf arp_rx q rb n)))
+        (if (and (= ty 8) (!= dst 281474976710655))
+          (let ((x i64 (call-leaf ip_rx q rb n)))
+            (if (> x 0) (return (call-leaf tcp_rx_os q rb x)))
+            (return 0)))
+        (cnt! q K-S-DETH)
+        (return 0)))
+
+    ;; Drains one device's RX used-ring snapshot, reposts buffers, flushes rings, and returns frames processed.
+    (def rx_poll_os ((q (slice u8 mut)) (mmio (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return (at q -1)))
+      (let* ((used i64 (load-u16 q (+ K-RXU 2)))
+             (last i64 (load-u64 q K-H-RXLAST))
+             (avail i64 (call-leaf used_delta q used last))
+             (n i64 0)
+             (t0 i64 (x64-rdtsc)))
+        (fence-acq)
+        (if (and (> avail 0) (!= (load-u16 q (+ K-TXU 2)) (load-u64 q K-H-TXLAST))) (call-leaf tx_reclaim q))
+        (while (< n avail)
+          (let* ((e i64 (+ (+ K-RXU 4) (shl (bit-and last K-QM) 3)))
+                 (id i64 (load-u32 q e))
+                 (ln i64 (load-u32 q (+ e 4))))
+            (if (>= id K-Q) (return (at q -1)))
+            (call-leaf own_flip q K-RXPOST id 1)
+            (if (and (>= ln 26) (<= ln K-BUF))
+              (call-leaf frame_rx_os q (+ K-RXB (shl id K-BUFSH)) (- ln 12))
+              (cnt! q K-S-DETH))
+            (put-u16! q (+ K-RXSTAGE (shl n 1)) id)
+            (set! last (bit-and (+ last 1) 65535))
+            (set! n (+ n 1))))
+        (put-u64! q K-H-RXLAST last)
+        (let ((k i64 0)
+              (av i64 (load-u64 q K-H-RXAV)))
+          (while (< k n)
+            (let ((id i64 (load-u16 q (+ K-RXSTAGE (shl k 1)))))
+              (call-leaf own_flip q K-RXPOST id 0)
+              (put-u16! q (+ (+ K-RXA 4) (shl (bit-and av K-QM) 1)) id)
+              (set! av (bit-and (+ av 1) 65535)))
+            (set! k (+ k 1)))
+          (put-u64! q K-H-RXAV av)
+          (put-u64! q K-H-RXPUB (+ (load-u64 q K-H-RXPUB) n)))
+        (if (> n 0)
+          (progn
+            (let ((rdy i64 (bit-or (bit-or (load-u64 q K-H-RDY) (load-u64 q (+ K-H-RDY 8)))
+                                   (bit-or (load-u64 q (+ K-H-RDY 16)) (load-u64 q (+ K-H-RDY 24))))))
+              (if (= rdy 0) (call-leaf ring_flush q mmio)))
+            (cnt! q K-S-BATCH)
+            (cnt+! q K-S-CYCBUSY (- (x64-rdtsc) t0))))
+        (return n)))
+
+    ;; Polls one device: updates TSC/timers, resumes TX if blocked, and drains RX frames; returns work count.
+    (def aos_net_poll_dev ((q (slice u8 mut)) (mmio (slice u8 mut))) -> i64
+      (if (or (< (len q) K-QLEN) (< (len mmio) 512)) (return (at q -1)))
+      (let* ((now i64 (x64-rdtsc))
+             (t0 i64 (load-u64 q K-T-READY))
+             (fired i64 0)
+             (resumed i64 0))
+        (put-u64! q K-H-NOW now)
+        (if (> t0 0) (put-u64! q K-S-CYCTOT (- now t0)))
+        (if (> (- now (load-u64 q K-H-TMR)) (* 10 (load-u64 q K-H-TICK)))
+          (progn
+            (put-u64! q K-H-TMR now)
+            (set! fired (call-leaf tcp_timers q))
+            (if (> fired 0) (call-leaf ring_flush q mmio))))
+        (if (!= (load-u64 q K-H-TXBLK) 0)
+          (progn
+            (set! resumed (call-leaf tcp_resume q))
+            (if (> resumed 0) (call-leaf ring_flush q mmio))))
+        (let ((rx i64 (call-leaf rx_poll_os q mmio)))
+          (if (= rx 0) (cnt! q K-S-POLL))
+          (return (+ rx (+ fired resumed))))))
+
+    ;; Multi-device halt-mode idle across `ndev` (1..8) contiguous K-QLEN devices with adaptive halt polling.
+    (def aos_idle_halt ((q (slice u8 mut)) (ndev i64)) -> i64
+      (if (or (< ndev 1) (> ndev 8) (< (len q) (* ndev K-QLEN))) (return (at q -1)))
+      (let ((cap i64 (load-u64 q K-BP-SPIN))
+            (spin i64 (load-u64 q K-H-SPIN)))
+        (if (> spin 0)
+          (let ((t0 i64 (x64-rdtsc)))
+            (while (< (- (x64-rdtsc) t0) spin)
+              (if (= (call-leaf vnet_rings_pending q ndev) 1) (progn (cnt! q K-S-SPINHIT) (return 0))))
+            (cnt! q K-S-SPINMISS)))
+        (call-leaf vnet_irq_set q ndev 0)
+        (fence-seq)
+        (if (= (call-leaf vnet_rings_pending q ndev) 0)
+          (if (= cap 0)
+            (progn (cnt! q K-S-HALT) (x64-hlt))
+            (let ((t1 i64 (x64-rdtsc)))
+              (cnt! q K-S-HALT)
+              (x64-hlt)
+              (let ((d i64 (- (x64-rdtsc) t1)))
+                (if (< d cap)
+                  (put-u64! q K-H-SPIN (if (< (shl spin 1) (shr cap 2)) (shr cap 2) (if (> (shl spin 1) cap) cap (shl spin 1))))
+                  (put-u64! q K-H-SPIN (shr spin 1)))))))
+        (call-leaf vnet_irq_set q ndev 1)
+        (return 0)))
+
+    ;; Pops and clears the lowest set bit from the 256-bit K-H-RDY bitmap; returns cid in 0..255 or -1 if empty.
+    (def aos_rdy_pop ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return -1))
+      (let ((wi i64 0))
+        (while (< wi 4)
+          (let* ((o i64 (+ K-H-RDY (shl wi 3)))
+                 (m i64 (load-u64 q o)))
+            (if (!= m 0)
+              (let ((b i64 (ctz m)))
+                (put-u64! q o (bit-and m (- m 1)))
+                (return (+ (shl wi 6) b)))))
+          (set! wi (+ wi 1))))
+      (return -1))))
+
+;; Connection stream C-ABI leaves (RX/TX, window updates, close, metadata, flushing, and boot-param queries).
+(def uk-os-tcp-api-src () -> list
+  '(;; Physical/virtual pointer to connection `cid`'s readable circular RX span, or 0 if invalid.
+    (def aos_tcp_rx_ptr ((q (slice u8)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return 0))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (rxoff i64 (load-u64 q (+ c K-CF-RXOFF))))
+        (if (or (< rxoff 0) (>= rxoff K-CF-RXCAP)) (return 0))
+        (return (+ (load-u64 q K-BP-QGPA) (+ (+ c K-CF-RXB) rxoff)))))
+
+    ;; Number of contiguous readable in-order bytes at `aos_tcp_rx_ptr` (0 when freed or invalid).
+    (def aos_tcp_rx_len ((q (slice u8)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return 0))
+      (let ((c i64 (+ K-CONN (* cid K-CS))))
+        (if (= (load-u64 q (+ c K-CF-ST)) K-ST-FREE) (return 0))
+        (let* ((rxlen i64 (load-u64 q (+ c K-CF-RXLEN)))
+               (rxoff i64 (load-u64 q (+ c K-CF-RXOFF)))
+               (contig i64 (- K-CF-RXCAP rxoff)))
+          (if (or (< rxlen 0) (< rxoff 0) (>= rxoff K-CF-RXCAP)) (return 0))
+          (return (if (< rxlen contig) rxlen contig)))))
+
+    ;; Consumes `n` bytes from connection `cid`'s circular RX ring (O(1) head bump, zero memmove); sets K-FL-NEEDACK on SWS reopen.
+    (def aos_tcp_rx_consume ((q (slice u8 mut)) (cid i64) (n i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return -1))
+      (if (<= n 0) (return 0))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (rxlen i64 (load-u64 q (+ c K-CF-RXLEN)))
+             (rxoff i64 (load-u64 q (+ c K-CF-RXOFF)))
+             (take i64 (if (> n rxlen) rxlen n))
+             (oldw i64 (call-leaf rcv_wnd q c))
+             (mss i64 (load-u64 q (+ c K-CF-MSS)))
+             (rem i64 (- rxlen take))
+             (t0 i64 (+ rxoff take))
+             (noff i64 (if (= rem 0) 0 (if (>= t0 K-CF-RXCAP) (- t0 K-CF-RXCAP) t0))))
+        (put-u64! q (+ c K-CF-RXLEN) rem)
+        (put-u64! q (+ c K-CF-RXOFF) noff)
+        (let ((neww i64 (call-leaf rcv_wnd q c)))
+          (if (and (< oldw mss) (>= neww mss))
+            (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-NEEDACK))))
+        (return take)))
+
+    ;; Appends up to `n` bytes from caller `src` into connection `cid`'s circular TX ring (zero memmove); returns bytes accepted (0..n) or -1.
+    (def aos_tcp_tx_write ((q (slice u8 mut)) (cid i64) (src (ptr u8)) (n i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return -1))
+      (if (<= n 0) (return 0))
+      (if (ptr-null? src) (return -1))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (st i64 (load-u64 q (+ c K-CF-ST)))
+             (fl i64 (load-u64 q (+ c K-CF-FLAGS)))
+             (txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
+             (txoff i64 (load-u64 q (+ c K-CF-TXOFF))))
+        (if (or (!= st K-ST-ESTAB) (!= (bit-and fl K-FL-CLOSEREQ) 0)
+                (< txlen 0) (> txlen K-CF-TXCAP) (< txoff 0) (>= txoff K-CF-TXCAP)) (return -1))
+        (let ((room i64 (- K-CF-TXCAP txlen)))
+          (if (<= room 0) (return 0))
+          (let* ((take i64 (if (> n room) room n))
+                 (tail i64 (bit-and (+ txoff txlen) 16383))
+                 (troom i64 (- K-CF-TXCAP tail))
+                 (p1 i64 (if (< take troom) take troom)))
+            (call-leaf copy_p2q q (+ (+ c K-CF-TXB) tail) src p1)
+            (if (> take p1)
+              (let ((i i64 p1)
+                    (dst i64 (+ c K-CF-TXB)))
+                (while (< i take)
+                  (put! q (+ dst (- i p1)) (ptr-load-u8 src i))
+                  (set! i (+ i 1)))))
+            (put-u64! q (+ c K-CF-TXLEN) (+ txlen take))
+            (return take)))))
+
+    ;; Reserves `n` contiguous bytes in connection `cid`'s circular TX ring; returns physical destination pointer (`> 0`), 0 if full, or -1 if closed.
+    (def aos_tcp_tx_reserve_ptr ((q (slice u8 mut)) (cid i64) (n i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN) (<= n 0)) (return -1))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (st i64 (load-u64 q (+ c K-CF-ST)))
+             (fl i64 (load-u64 q (+ c K-CF-FLAGS)))
+             (txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
+             (txoff i64 (load-u64 q (+ c K-CF-TXOFF))))
+        (if (or (!= st K-ST-ESTAB) (!= (bit-and fl K-FL-CLOSEREQ) 0)
+                (< txlen 0) (> txlen K-CF-TXCAP) (< txoff 0) (>= txoff K-CF-TXCAP)) (return -1))
+        (let* ((room i64 (- K-CF-TXCAP txlen))
+               (tail i64 (bit-and (+ txoff txlen) 16383))
+               (troom i64 (- K-CF-TXCAP tail))
+               (contig i64 (if (< room troom) room troom)))
+          (if (< contig n) (return 0))
+          (return (+ (load-u64 q K-BP-QGPA) (+ (+ c K-CF-TXB) tail))))))
+
+    ;; Commits `n` bytes previously written at the circular TX tail returned by `aos_tcp_tx_res_avail` / `aos_tcp_tx_reserve_ptr`.
+    (def aos_tcp_tx_commit ((q (slice u8 mut)) (cid i64) (n i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN) (<= n 0)) (return -1))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (st i64 (load-u64 q (+ c K-CF-ST)))
+             (fl i64 (load-u64 q (+ c K-CF-FLAGS)))
+             (txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
+             (txoff i64 (load-u64 q (+ c K-CF-TXOFF))))
+        (if (or (!= st K-ST-ESTAB) (!= (bit-and fl K-FL-CLOSEREQ) 0)
+                (< txlen 0) (> txlen K-CF-TXCAP) (< txoff 0) (>= txoff K-CF-TXCAP)) (return -1))
+        (let* ((room i64 (- K-CF-TXCAP txlen))
+               (tail i64 (bit-and (+ txoff txlen) 16383))
+               (troom i64 (- K-CF-TXCAP tail))
+               (contig i64 (if (< room troom) room troom)))
+          (if (> n contig) (return -1))
+          (put-u64! q (+ c K-CF-TXLEN) (+ txlen n))
+          (return n))))
+
+    ;; Fused RX state query for `cid`: returns `contig_rx_len | (pfin << 30) | (active << 31)` in one C-ABI crossing.
+    (def aos_tcp_rx_info ((q (slice u8)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return 0))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (st i64 (load-u64 q (+ c K-CF-ST))))
+        (if (= st K-ST-FREE) (return 0))
+        (let* ((rxl i64 (load-u64 q (+ c K-CF-RXLEN)))
+               (rxoff i64 (load-u64 q (+ c K-CF-RXOFF)))
+               (troom i64 (if (and (>= rxoff 0) (< rxoff K-CF-RXCAP)) (- K-CF-RXCAP rxoff) 0))
+               (contig i64 (if (< rxl troom) rxl troom))
+               (pf i64 (if (and (= contig rxl) (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-PEERFIN) 0)) 1 0)))
+          (return (bit-or (bit-and contig 1073741823) (bit-or (shl pf 30) (shl 1 31)))))))
+
+    ;; Fused circular TX room + contiguous reserve for up to `want` bytes: returns `(dst_ptr | (take << 36))`, 0 if full, or -1 if closed.
+    (def aos_tcp_tx_res_avail ((q (slice u8 mut)) (cid i64) (want i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN) (<= want 0)) (return -1))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (st i64 (load-u64 q (+ c K-CF-ST)))
+             (fl i64 (load-u64 q (+ c K-CF-FLAGS)))
+             (txlen i64 (load-u64 q (+ c K-CF-TXLEN)))
+             (txoff i64 (load-u64 q (+ c K-CF-TXOFF))))
+        (if (or (!= st K-ST-ESTAB) (!= (bit-and fl K-FL-CLOSEREQ) 0)
+                (< txlen 0) (> txlen K-CF-TXCAP) (< txoff 0) (>= txoff K-CF-TXCAP)) (return -1))
+        (let* ((room i64 (- K-CF-TXCAP txlen))
+               (tail i64 (bit-and (+ txoff txlen) 16383))
+               (troom i64 (- K-CF-TXCAP tail))
+               (contig i64 (if (< room troom) room troom)))
+          (if (<= contig 0) (return 0))
+          (let ((take i64 (if (< want contig) want contig)))
+            (return (bit-or (+ (load-u64 q K-BP-QGPA) (+ (+ c K-CF-TXB) tail)) (shl take 36)))))))
+
+    ;; Fused post-step completion: consumes `consumed` RX bytes in O(1) circular ring (with SWS-safe NEEDACK), bumps K-S-HTTP by `hcalls`,
+    ;; re-schedules ready bit if wrapped RX bytes remain after progress, sets TXWAIT/CLOSEREQ, and flushes TCP segments/ACKs.
+    (def aos_tcp_step_done ((q (slice u8 mut)) (cid i64) (consumed i64) (hcalls i64) (flags i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return -1))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (st i64 (load-u64 q (+ c K-CF-ST))))
+        (if (> hcalls 0) (cnt+! q K-S-HTTP hcalls))
+        (if (= st K-ST-FREE) (return 0))
+        (if (> consumed 0)
+          (let* ((rxlen i64 (load-u64 q (+ c K-CF-RXLEN)))
+                 (rxoff i64 (load-u64 q (+ c K-CF-RXOFF)))
+                 (take i64 (if (> consumed rxlen) rxlen consumed))
+                 (oldw i64 (call-leaf rcv_wnd q c))
+                 (mss i64 (load-u64 q (+ c K-CF-MSS)))
+                 (rem i64 (- rxlen take))
+                 (t0 i64 (+ rxoff take))
+                 (noff i64 (if (= rem 0) 0 (if (>= t0 K-CF-RXCAP) (- t0 K-CF-RXCAP) t0))))
+            (put-u64! q (+ c K-CF-RXLEN) rem)
+            (put-u64! q (+ c K-CF-RXOFF) noff)
+            (let ((neww i64 (call-leaf rcv_wnd q c)))
+              (if (and (< oldw mss) (>= neww mss))
+                (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-NEEDACK))))
+            (if (and (> rem 0) (= (bit-and flags 3) 0) (= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ) 0))
+              (call-leaf rdy_set q cid))))
+        (if (!= (bit-and flags 1) 0)
+          (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-TXWAIT)))
+        (if (!= (bit-and flags 2) 0)
+          (progn
+            (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ))
+            (put-u64! q (+ c K-CF-RXLEN) 0)
+            (put-u64! q (+ c K-CF-RXOFF) 0)))
+        (return (call-leaf aos_tcp_flush_conn q cid))))
+
+    ;; Free TX buffer room (bytes) for connection `cid` (0 if full, closing, or closed).
+    (def aos_tcp_tx_room ((q (slice u8)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return 0))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (st i64 (load-u64 q (+ c K-CF-ST)))
+             (fl i64 (load-u64 q (+ c K-CF-FLAGS))))
+        (if (or (!= st K-ST-ESTAB) (!= (bit-and fl K-FL-CLOSEREQ) 0)) (return 0))
+        (let ((r i64 (- K-CF-TXCAP (load-u64 q (+ c K-CF-TXLEN)))))
+          (return (if (< r 0) 0 r)))))
+
+    ;; Arms K-FL-TXWAIT so ACK / TX-ring reclamation wakes connection `cid` via K-H-RDY.
+    (def aos_tcp_set_txwait ((q (slice u8 mut)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return -1))
+      (let ((c i64 (+ K-CONN (* cid K-CS))))
+        (if (= (load-u64 q (+ c K-CF-ST)) K-ST-FREE) (return -1))
+        (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-TXWAIT))
+        (return 0)))
+
+    ;; Requests graceful TCP close (FIN after pending TX bytes) on connection `cid`.
+    (def aos_tcp_close ((q (slice u8 mut)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return -1))
+      (let ((c i64 (+ K-CONN (* cid K-CS))))
+        (if (= (load-u64 q (+ c K-CF-ST)) K-ST-FREE) (return 0))
+        (put-u64! q (+ c K-CF-FLAGS) (bit-or (load-u64 q (+ c K-CF-FLAGS)) K-FL-CLOSEREQ))
+        (put-u64! q (+ c K-CF-RXLEN) 0)
+        (put-u64! q (+ c K-CF-RXOFF) 0)
+        (return 0)))))
+
+;; Connection queries, flush, stats, and boot-parameter accessors.
+(def uk-os-query-src () -> list
+  '(;; 1 when peer has sent FIN and no unread wrapped RX bytes remain past the contiguous span (or slot is freed), else 0.
+    (def aos_tcp_peer_fin ((q (slice u8)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return 1))
+      (let ((c i64 (+ K-CONN (* cid K-CS))))
+        (if (= (load-u64 q (+ c K-CF-ST)) K-ST-FREE) (return 1))
+        (let* ((rxl i64 (load-u64 q (+ c K-CF-RXLEN)))
+               (rxoff i64 (load-u64 q (+ c K-CF-RXOFF)))
+               (troom i64 (if (and (>= rxoff 0) (< rxoff K-CF-RXCAP)) (- K-CF-RXCAP rxoff) 0))
+               (contig i64 (if (< rxl troom) rxl troom)))
+          (return (if (and (= contig rxl) (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-PEERFIN) 0)) 1 0)))))
+
+    ;; Raw 32-bit network-order peer IPv4 address of connection `cid`, or 0 if invalid.
+    (def aos_tcp_peer_ip ((q (slice u8)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return 0))
+      (return (load-u64 q (+ (+ K-CONN (* cid K-CS)) K-CF-PIP))))
+
+    ;; Monotonic 64-bit generation counter of connection slot `cid` (odd=active, even=freed).
+    (def aos_tcp_conn_gen ((q (slice u8)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return 0))
+      (return (load-u64 q (+ (+ K-CONN (* cid K-CS)) K-CF-GEN))))
+
+    ;; Emits queued TX segments / FIN (or pure ACK if K-FL-NEEDACK is pending) for connection `cid`.
+    (def aos_tcp_flush_conn ((q (slice u8 mut)) (cid i64)) -> i64
+      (if (or (< (len q) K-QLEN) (< cid 0) (>= cid K-NCONN)) (return 0))
+      (let* ((c i64 (+ K-CONN (* cid K-CS)))
+             (st i64 (load-u64 q (+ c K-CF-ST))))
+        (if (= st K-ST-FREE) (return 0))
+        (let ((segs i64 (call-leaf tcp_output q c)))
+          (if (> segs 0)
+            (progn
+              (put-u64! q (+ c K-CF-FLAGS) (bit-and (load-u64 q (+ c K-CF-FLAGS)) (bit-not K-FL-NEEDACK)))
+              (return segs)))
+          (if (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-NEEDACK) 0)
+            (if (= (call-leaf tcp_ack_now q c) 0)
+              (progn
+                (put-u64! q (+ c K-CF-FLAGS) (bit-and (load-u64 q (+ c K-CF-FLAGS)) (bit-not K-FL-NEEDACK)))
+                (return 1))
+              (put-u64! q K-H-TXBLK 1)))
+          (return 0))))
+
+    ;; Publishes staged RX/TX virtqueue entries and notifies host vhost-net.
+    (def aos_ring_flush ((q (slice u8 mut)) (mmio (slice u8 mut))) -> i64
+      (return (call-leaf ring_flush q mmio)))
+
+    ;; Increments the per-device K-S-HTTP request counter and returns its new value.
+    (def aos_stats_inc_http ((q (slice u8 mut))) -> i64
+      (if (< (len q) K-QLEN) (return 0))
+      (cnt! q K-S-HTTP)
+      (return (load-u64 q K-S-HTTP)))
+
+    ;; Boot parameter: app mode (0 = http, 1 = kv) from K-BP-APPMODE.
+    (def aos_boot_appmode ((q (slice u8))) -> i64
+      (if (< (len q) K-QLEN) (return 0))
+      (return (load-u64 q K-BP-APPMODE)))
+
+    ;; Boot parameter: vCPU index (0..7) from K-BP-VCPU.
+    (def aos_boot_vcpu ((q (slice u8))) -> i64
+      (if (< (len q) K-QLEN) (return 0))
+      (return (bit-and (load-u64 q K-BP-VCPU) 255)))
+
+    ;; Boot parameter: number of contiguous devices owned by this vCPU (default 1).
+    (def aos_boot_ndev ((q (slice u8))) -> i64
+      (if (< (len q) K-QLEN) (return 1))
+      (let ((d i64 (load-u64 q K-BP-NDEV)))
+        (return (if (> d 0) d 1))))
+
+    ;; Boot parameter: wake mode (0 = poll, 1 = halt) from K-BP-MODE.
+    (def aos_boot_mode ((q (slice u8))) -> i64
+      (if (< (len q) K-QLEN) (return 0))
+      (return (load-u64 q K-BP-MODE)))
+
+    ;; Sum two-span circular TX wrap events across contiguous devices `0..ndev-1` owned by this vCPU.
+    (def aos_tx_wraps ((q (slice u8)) (ndev i64)) -> i64
+      (let ((i i64 0) (tot i64 0))
+        (while (< i ndev)
+          (let ((base i64 (* i K-QLEN)))
+            (if (> (+ base K-QLEN) (len q)) (return tot))
+            (set! tot (+ tot (load-u64 q (+ base K-S-TXWRAP)))))
+          (set! i (+ i 1)))
+        (return tot)))
+
+    ;; Record per-vCPU HTTP/1.1 credit high-water mark, live credit, credit-wait transitions, and TX ring wraps into PAL_META.
+    (def aos_credit_report ((pm (ptr u64 mut)) (v i64) (peak i64) (cur i64) (waits i64) (wraps i64)) -> i64
+      (if (or (ptr-null? pm) (< v 0) (>= v 8)) (return -1))
+      (if (= (ptr-load-u64 pm K-PMW-MAGIC) K-PM-MAGIC-VAL)
+        (let ((b i64 (+ K-PMW-CRED-META (shl v 2))))
+          (ptr-put-u64! pm b peak)
+          (ptr-put-u64! pm (+ b 1) cur)
+          (ptr-put-u64! pm (+ b 2) waits)
+          (ptr-put-u64! pm (+ b 3) wraps)))
+      (return 0))))
