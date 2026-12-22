@@ -1023,7 +1023,7 @@
       c
       (gemm-store-cb cb (gemm-copy-lanes cb (fx* r 260) c (fx+ (fx* (fx+ ri r) n) j0) 0 jw) (fx+ r 1) h ri n j0 jw)))
 
-  ;; Packs kw rows of B[k0..k0+kw, j0..j0+jw) into flat stride-260 bp[boff..boff+kw*260).
+  ;; Packs kw rows of B[k0..k0+kw, j0..j0+jw) into flat stride-260 bp[boff..boff+kw*260) (<= 249.6 KiB nursery, zero LOS).
   (def- gemm-pack-bpanel ((bd &f64-vec) (bp !f64-vec) (r i64) (k0 i64) (kw i64) (n i64) (j0 i64) (jw i64) (boff i64)) -> !f64-vec
     (if (fx>= r kw)
       bp
@@ -1059,7 +1059,7 @@
         (gemm-k1x1 cb (fx* (fx- i i0) 260) bp bo (f64-vec-ref a (fx+ (fx* i kk) k)) 0 jw)
         (fx+ i 1) i0 i1 kk k bo jw)))
 
-  ;; Steps k across [k..k1) by 4 (then 1) so 4 B rows (8.3 KiB) + MC C-tile rows (20.8 KiB) stay 100% L1D-resident.
+  ;; Steps k across [k..k1) by 4 (then 1) so 4 B rows (8.3 KiB) + MC=8 C-tile rows (16.6 KiB) stay 100% L1D-resident.
   (def- gemm-l1-k ((a &f64-vec) (bp &f64-vec) (cb !f64-vec)
                    (i0 i64) (i1 i64) (kk i64) (bbase i64) (kbase i64) (k i64) (k1 i64) (jw i64)) -> !f64-vec
     (cond
@@ -1073,32 +1073,30 @@
          i0 i1 kk bbase kbase (fx+ k 1) k1 jw))
       (t cb)))
 
-  ;; Iterates MC=8 row blocks across [i0..r1) accumulating one L2-resident B panel [k0..k1, j0..j0+jw) into strip c.
-  (def- gemm-l2-ib ((a &f64-vec) (bp &f64-vec) (c !f64-vec) (cb !f64-vec) (i0 i64) (r0 i64) (r1 i64)
-                    (kk i64) (n i64) (j0 i64) (jw i64) (k0 i64) (k1 i64)) -> !f64-vec
-    (if (fx>= i0 r1)
-      c
-      (let* ((rem (fx- r1 i0))
-             (h (if (fx< rem 8) rem 8))
-             (ri (fx- i0 r0))
-             ((cb0 !f64-vec) (if (fx= k0 0) (gemm-zero-cb cb 0 h jw) (gemm-load-cb c cb 0 h ri n j0 jw)))
-             ((cb1 !f64-vec) (gemm-l1-k a bp cb0 i0 (fx+ i0 h) kk 0 k0 k0 k1 jw))
-             ((c1 !f64-vec) (gemm-store-cb cb1 c 0 h ri n j0 jw)))
-        (gemm-l2-ib a bp c1 cb1 (fx+ i0 h) r0 r1 kk n j0 jw k0 k1))))
-
-  ;; Unified self-tail-recursive L2-blocked GEMM driver reusing ONE bounded panel buffer bp across all (j0, k0) blocks.
+  ;; Unified self-tail-recursive L2-blocked GEMM driver reusing ONE nursery bp (<= 249.6 KiB) and ONE L1d cb (16.6 KiB).
   ;; Identical blocking for single-core mat-mul and pmap-vec mat-mul-par guarantees bit-for-bit parity on every shape.
-  (def- gemm-l2-otf ((a &f64-vec) (bd &f64-vec) (bp !f64-vec) (c !f64-vec)
-                     (r0 i64) (r1 i64) (kk i64) (n i64) (j0 i64) (k0 i64) (kc i64)) -> f64-vec
+  (def- gemm-l2-otf ((a &f64-vec) (bd &f64-vec) (bp !f64-vec) (cb !f64-vec) (c !f64-vec)
+                     (i0 i64) (r0 i64) (r1 i64) (kk i64) (n i64) (j0 i64) (jw i64) (k0 i64) (k1 i64) (kc i64)) -> f64-vec
     (cond
-      ((fx>= j0 n) c)
-      ((fx>= k0 kk) (gemm-l2-otf a bd bp c r0 r1 kk n (fx+ j0 256) 0 kc))
-      (t
-       (let* ((jw (let ((r (fx- n j0))) (if (fx< r 256) r 256)))
-              (kw (let ((r (fx- kk k0))) (if (fx< r kc) r kc)))
-              ((bp1 !f64-vec) (gemm-pack-bpanel bd bp 0 k0 kw n j0 jw 0))
-              ((c1 !f64-vec) (gemm-l2-ib a bp1 c (f64-vec-make 2080 0.0) r0 r0 r1 kk n j0 jw k0 (fx+ k0 kw))))
-         (gemm-l2-otf a bd bp1 c1 r0 r1 kk n j0 (fx+ k0 kw) kc)))))
+      ((fx< i0 r1)
+       (let* ((rem (fx- r1 i0))
+              (h (if (fx< rem 8) rem 8))
+              (ri (fx- i0 r0))
+              ((cb0 !f64-vec) (if (fx= k0 0) (gemm-zero-cb cb 0 h jw) (gemm-load-cb c cb 0 h ri n j0 jw)))
+              ((cb1 !f64-vec) (gemm-l1-k a bp cb0 i0 (fx+ i0 h) kk 0 k0 k0 k1 jw))
+              ((c1 !f64-vec) (gemm-store-cb cb1 c 0 h ri n j0 jw)))
+         (gemm-l2-otf a bd bp cb1 c1 (fx+ i0 h) r0 r1 kk n j0 jw k0 k1 kc)))
+      ((fx< k1 kk)
+       (let* ((kw (let ((r (fx- kk k1))) (if (fx< r kc) r kc)))
+              ((bp1 !f64-vec) (gemm-pack-bpanel bd bp 0 k1 kw n j0 jw 0)))
+         (gemm-l2-otf a bd bp1 cb c r0 r0 r1 kk n j0 jw k1 (fx+ k1 kw) kc)))
+      ((fx< (fx+ j0 jw) n)
+       (let* ((nj0 (fx+ j0 jw))
+              (njw (let ((r (fx- n nj0))) (if (fx< r 256) r 256)))
+              (kw (if (fx< kk kc) kk kc))
+              ((bp1 !f64-vec) (gemm-pack-bpanel bd bp 0 0 kw n nj0 njw 0)))
+         (gemm-l2-otf a bd bp1 cb c r0 r0 r1 kk n nj0 njw 0 kw kc)))
+      (t c)))
 
   ;; Zero-scratch direct inner K-loop for tiny or skinny matrices (guards extreme 1 x 16M x 1 shapes against OOM).
   (def- gemm-small-k ((a &f64-vec) (bd &f64-vec) (c !f64-vec) (coff i64) (ao i64) (k i64) (kk i64) (n i64)) -> !f64-vec
@@ -1159,7 +1157,7 @@
                    (res/Ok (make-matrix m n out))
                    (res/Err (if par-p "linalg: overflow in mat-mul-par" "linalg: overflow in mat-mul")))))
               ((and par-p (fx>= m 16) (fx>= (fx* out-tot k) 262144))
-               (let* ((kc (if (fx<= k 256) k 128))
+               (let* ((kc (if (fx<= k 120) k 120))
                       (bp-len (fx* kc 260))
                       (ranges (gemm-even-ranges 0 8 m (vec-make 8 (cons 0 0))))
                       (strips (pmap-vec
@@ -1169,17 +1167,17 @@
                                          (h (fx- r1 r0)))
                                     (if (fx<= h 0)
                                       (f64-vec-make 0 0.0)
-                                      (gemm-l2-otf ad bd (f64-vec-make bp-len 0.0) (f64-vec-make (fx* h n) 0.0)
-                                        r0 r1 k n 0 0 kc))))
+                                      (gemm-l2-otf ad bd (f64-vec-make bp-len 0.0) (f64-vec-make 2080 0.0)
+                                        (f64-vec-make (fx* h n) 0.0) r1 r0 r1 k n 0 0 0 k kc))))
                                 ranges))
                       (out (merge-flat-strips strips ranges 0 8 n (f64-vec-make out-tot 0.0))))
                  (if (f64-vec-all-finite-p out)
                    (res/Ok (make-matrix m n out))
                    (res/Err "linalg: overflow in mat-mul-par"))))
               (t
-               (let* ((kc (if (fx<= k 256) k 128))
-                      (out (gemm-l2-otf ad bd (f64-vec-make (fx* kc 260) 0.0) (f64-vec-make out-tot 0.0)
-                             0 m k n 0 0 kc)))
+               (let* ((kc (if (fx<= k 120) k 120))
+                      (out (gemm-l2-otf ad bd (f64-vec-make (fx* kc 260) 0.0) (f64-vec-make 2080 0.0)
+                             (f64-vec-make out-tot 0.0) m 0 m k n 0 0 0 k kc)))
                  (if (f64-vec-all-finite-p out)
                    (res/Ok (make-matrix m n out))
                    (res/Err "linalg: overflow in mat-mul")))))))))))
