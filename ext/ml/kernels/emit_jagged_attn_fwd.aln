@@ -449,7 +449,8 @@
             (cond
               (pipe48 (list (cg/c-if (cg/c-cmp 'lt 'i32 (u/v-i32 "nkb") (u/v-i32 "kend")) (list (cg/c-cp-wait 0) (cg/c-sync 0)) nil)))
               ((fx= nbuf 2) (list (cg/c-cp-wait 0) (cg/c-sync 0) (cg/c-set "buf" 'i32 (u/v-i32 "nbuf_i"))))
-              (t (list (cg/c-sync 0)))))))))
+              (t (list (cg/c-sync 0))))))
+        (cg/c-cp-wait 0))))
 
   ;; Builds one forward attention kernel: jag_{fa,hstu}_fwd_{f32,bf16}_d{64,128}.
   (def mk-fwd-kernel ((bf bool) (d i64) (hstu bool)) -> cg/CabiKernel

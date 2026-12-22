@@ -1,0 +1,197 @@
+;;; ext/ml/kernels/emit_mla_fp8_util.aln -- Shared GIR helpers and software E4M3 / W4T
+;;; building blocks for the 10 MLA FP8, prefill, tensor-core decode, and MoE kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local).
+
+(module emit_mla_fp8_util
+  (export v-u32 v-i32 v-u64 v-f32 v-bool v-u16
+          u32-lit i32-lit u64-lit f32-lit f32-ninf f32-pow2-120
+          u32-add u32-sub u32-mul u32-div u32-rem u32-and u32-or u32-shl u32-shr
+          i32-add i32-sub i32-neg i32-min i32-max
+          u64-add u64-mul u64-shl u32->u64 i32->u32 i32->u64
+          f32-add f32-sub f32-mul f32-div f32-max f32-abs f32-round-bf
+          ptr-off smem-off unroll-stmts
+          mx-shfl-bfly mx-warp-sum-sub mx-warp-max-sub mx-inv-rms mx-silu
+          mla8-raw mla8-pow2 mla8-scale-exp-into mla8-encode-into
+          mx-w4-decode)
+
+  (import ptx_emit_cabi :as cg)
+
+  ;; Typed variable and literal constructors.
+  (def v-u32 ((n str)) -> any (cg/c-var 'u32 n))
+  (def v-i32 ((n str)) -> any (cg/c-var 'i32 n))
+  (def v-u64 ((n str)) -> any (cg/c-var 'u64 n))
+  (def v-f32 ((n str)) -> any (cg/c-var 'f32 n))
+  (def v-bool ((n str)) -> any (cg/c-var 'bool n))
+  (def v-u16 ((n str)) -> any (cg/c-var 'u16 n))
+  (def u32-lit ((v i64)) -> any (cg/c-lit 'u32 v))
+  (def i32-lit ((v i64)) -> any (cg/c-lit 'i32 v))
+  (def u64-lit ((v i64)) -> any (cg/c-lit 'u64 v))
+  (def f32-lit ((v f64)) -> any (cg/c-lit 'f32 v))
+
+  ;; IEEE -infinity (0xff800000) and exact 2^120 (0x7b800000) as f32 bitcasts.
+  (def f32-ninf () -> any (cg/c-bitcast 'f32 'u32 (u32-lit 4286578688)))
+  (def f32-pow2-120 () -> any (cg/c-bitcast 'f32 'u32 (u32-lit 2071986176)))
+
+  ;; Unsigned 32-bit arithmetic and bit ops.
+  (def u32-add ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  (def u32-sub ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  (def u32-mul ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  (def u32-div ((a any) (b any)) -> any (cg/c-binop 'u32 'div a b))
+  (def u32-rem ((a any) (b any)) -> any (cg/c-binop 'u32 'rem a b))
+  (def u32-and ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  (def u32-or ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  (def u32-shl ((a any) (b any)) -> any (cg/c-binop 'u32 'shl a b))
+  (def u32-shr ((a any) (b any)) -> any (cg/c-binop 'u32 'shr a b))
+
+  ;; Signed 32-bit arithmetic helpers.
+  (def i32-add ((a any) (b any)) -> any (cg/c-binop 'i32 'add a b))
+  (def i32-sub ((a any) (b any)) -> any (cg/c-binop 'i32 'sub a b))
+  (def i32-neg ((a any)) -> any (cg/c-unop 'i32 'neg a))
+  (def i32-min ((a any) (b any)) -> any (cg/c-binop 'i32 'min a b))
+  (def i32-max ((a any) (b any)) -> any (cg/c-binop 'i32 'max a b))
+
+  ;; 64-bit address arithmetic and widening casts.
+  (def u64-add ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  (def u64-mul ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  (def u64-shl ((a any) (b any)) -> any (cg/c-binop 'u64 'shl a b))
+  (def u32->u64 ((a any)) -> any (cg/c-cast 'u64 'u32 a))
+  (def i32->u32 ((a any)) -> any (cg/c-cast 'u32 'i32 a))
+  (def i32->u64 ((a any)) -> any (u32->u64 (i32->u32 a)))
+
+  ;; Floating-point arithmetic and bf16 rounding helpers.
+  (def f32-add ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  (def f32-sub ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  (def f32-mul ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  (def f32-div ((a any) (b any)) -> any (cg/c-binop 'f32 'div a b))
+  (def f32-max ((a any) (b any)) -> any (cg/c-binop 'f32 'max a b))
+  (def f32-abs ((a any)) -> any (cg/c-bitcast 'f32 'u32 (u32-and (cg/c-bitcast 'u32 'f32 a) (u32-lit 2147483647))))
+  (def f32-round-bf ((a any)) -> any (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 a)))
+
+  ;; Computes global byte pointer base + elem-idx * elem-bytes.
+  (def ptr-off ((base any) (idx-u64 any) (elem-bytes i64)) -> any
+    (cond
+      ((fx= elem-bytes 1) (cg/c-ptr-add base idx-u64))
+      ((fx= elem-bytes 2) (cg/c-ptr-add base (u64-shl idx-u64 (u32-lit 1))))
+      ((fx= elem-bytes 4) (cg/c-ptr-add base (u64-shl idx-u64 (u32-lit 2))))
+      ((fx= elem-bytes 8) (cg/c-ptr-add base (u64-shl idx-u64 (u32-lit 3))))
+      ((fx= elem-bytes 16) (cg/c-ptr-add base (u64-shl idx-u64 (u32-lit 4))))
+      (t (cg/c-ptr-add base (u64-mul idx-u64 (u64-lit elem-bytes))))))
+
+  ;; Computes shared-space u32 byte offset base + elem-idx * elem-bytes.
+  (def smem-off ((base any) (idx-u32 any) (elem-bytes i64)) -> any
+    (cond
+      ((fx= elem-bytes 1) (u32-add base idx-u32))
+      ((fx= elem-bytes 2) (u32-add base (u32-shl idx-u32 (u32-lit 1))))
+      ((fx= elem-bytes 4) (u32-add base (u32-shl idx-u32 (u32-lit 2))))
+      ((fx= elem-bytes 8) (u32-add base (u32-shl idx-u32 (u32-lit 3))))
+      ((fx= elem-bytes 16) (u32-add base (u32-shl idx-u32 (u32-lit 4))))
+      (t (u32-add base (u32-mul idx-u32 (u32-lit elem-bytes))))))
+
+  ;; Unrolls f(i) for i = lo .. hi - 1 into a statement list.
+  (def unroll-stmts ((lo i64) (hi i64) (f any)) -> (list any)
+    (if (fx>= lo hi) nil (cons (f lo) (unroll-stmts (fx+ lo 1) hi f))))
+
+  ;; Butterfly warp shuffle of an f32 value with XOR lane mask m.
+  (def mx-shfl-bfly ((val-e any) (m i64)) -> any
+    (cg/c-shfl 'f32 'bfly val-e (u32-lit m) (u32-lit 31) (u32-lit 4294967295)))
+
+  ;; Helper building butterfly reduction statements for sum/max from m down to 1.
+  (def- warp-red-loop ((var str) (op sym) (m i64) (acc (list any))) -> (list any)
+    (if (fx< m 1)
+      (reverse acc)
+      (warp-red-loop var op (fx/ m 2)
+                     (cons (cg/c-set var 'f32
+                                     (cg/c-binop 'f32 op (v-f32 var) (mx-shfl-bfly (v-f32 var) m)))
+                           acc))))
+
+  ;; Reduces f32 var across power-of-two sub-warp of width w (start mask w/2 down to 1) via sum.
+  (def mx-warp-sum-sub ((var str) (half i64)) -> any
+    (cg/c-seq (warp-red-loop var 'add half nil)))
+
+  ;; Reduces f32 var across power-of-two sub-warp of width w (start mask w/2 down to 1) via max.
+  (def mx-warp-max-sub ((var str) (half i64)) -> any
+    (cg/c-seq (warp-red-loop var 'max half nil)))
+
+  ;; Computes 1 / sqrt(sumsq / n + eps) using IEEE sqrt.rn and div.rn.
+  (def mx-inv-rms ((sumsq-e any) (n-u32-e any) (eps-e any)) -> any
+    (f32-div (f32-lit 1.0)
+             (cg/c-math 'sqrt-rn (f32-add (f32-div sumsq-e (cg/c-cast 'f32 'u32 n-u32-e)) eps-e))))
+
+  ;; Computes x / (1 + ex2.approx.f32(-x * log2(e))) matching mla_kernels.cu mx_silu.
+  (def mx-silu ((x-e any)) -> any
+    (f32-div x-e (f32-add (f32-lit 1.0)
+                          (cg/c-math 'ex2-approx
+                                     (f32-mul (cg/c-unop 'f32 'neg x-e) (f32-lit 1.4426950408889634))))))
+
+  ;; Decodes an 8-bit E4M3 code (in low byte of u32) to f32 value * 2^-120.
+  (def mla8-raw ((code-e any)) -> any
+    (cg/c-bitcast 'f32 'u32
+                  (u32-or (u32-shl (u32-and code-e (u32-lit 127)) (u32-lit 20))
+                          (u32-shl (u32-and code-e (u32-lit 128)) (u32-lit 24)))))
+
+  ;; Returns exact power of two 2^e as f32 for i32 e in [-126, 127].
+  (def mla8-pow2 ((e-i32 any)) -> any
+    (cg/c-bitcast 'f32 'u32 (u32-shl (i32->u32 (i32-add e-i32 (i32-lit 127))) (u32-lit 23))))
+
+  ;; Computes OCP E4M3 power-of-two scale exponent e in [-100, 7] for row amax into dst-i32.
+  (def mla8-scale-exp-into ((dst-i32 str) (amax-e any)) -> any
+    (cg/c-seq
+      (list
+        (cg/c-let "__se_b" 'u32 (u32-and (cg/c-bitcast 'u32 'f32 amax-e) (u32-lit 2147483647)))
+        (cg/c-if (cg/c-cmp 'lt 'u32 (v-u32 "__se_b") (u32-lit 8388608))
+          (list (cg/c-set dst-i32 'i32 (i32-lit -100)))
+          (list
+            (cg/c-let "__se_E" 'i32
+                      (i32-sub (cg/c-cast 'i32 'u32 (u32-shr (v-u32 "__se_b") (u32-lit 23))) (i32-lit 127)))
+            (cg/c-let "__se_inc" 'i32
+                      (cg/c-select 'i32
+                                   (cg/c-cmp 'gt 'u32 (u32-and (v-u32 "__se_b") (u32-lit 8388607)) (u32-lit 6291456))
+                                   (i32-lit 1) (i32-lit 0)))
+            (cg/c-let "__se_e" 'i32 (i32-add (i32-sub (v-i32 "__se_E") (i32-lit 8)) (v-i32 "__se_inc")))
+            (cg/c-set dst-i32 'i32 (i32-min (i32-max (v-i32 "__se_e") (i32-lit -100)) (i32-lit 7))))))))
+
+  ;; Software round-to-nearest-even OCP E4M3 encode of scaled f32 x-e into u32 dst-u32.
+  (def mla8-encode-into ((dst-u32 str) (x-e any)) -> any
+    (cg/c-seq
+      (list
+        (cg/c-let "__e8_b" 'u32 (cg/c-bitcast 'u32 'f32 x-e))
+        (cg/c-let "__e8_sgn" 'u32 (u32-and (u32-shr (v-u32 "__e8_b") (u32-lit 24)) (u32-lit 128)))
+        (cg/c-let "__e8_a" 'f32 (cg/c-bitcast 'f32 'u32 (u32-and (v-u32 "__e8_b") (u32-lit 2147483647))))
+        (cg/c-if (cg/c-cmp-u 'nan 'f32 (v-f32 "__e8_a") (v-f32 "__e8_a"))
+          (list (cg/c-set dst-u32 'u32 (u32-lit 0)))
+          (list
+            (cg/c-if (cg/c-cmp 'ge 'f32 (v-f32 "__e8_a") (f32-lit 448.0))
+              (list (cg/c-set dst-u32 'u32 (u32-or (v-u32 "__e8_sgn") (u32-lit 126))))
+              (list
+                (cg/c-let "__e8_c" 'u32 (u32-lit 0))
+                (cg/c-if (cg/c-cmp 'lt 'f32 (v-f32 "__e8_a") (f32-lit 0.015625))
+                  (list
+                    (cg/c-set "__e8_c" 'u32
+                              (cg/c-cast 'u32 'f32
+                                         (cg/c-cvt-round 'rni 'f32 'f32 (f32-mul (v-f32 "__e8_a") (f32-lit 512.0))))))
+                  (list
+                    (cg/c-let "__e8_ab" 'u32 (cg/c-bitcast 'u32 'f32 (v-f32 "__e8_a")))
+                    (cg/c-let "__e8_r" 'u32
+                              (u32-shr (u32-add (u32-add (v-u32 "__e8_ab") (u32-lit 524287))
+                                                (u32-and (u32-shr (v-u32 "__e8_ab") (u32-lit 20)) (u32-lit 1)))
+                                       (u32-lit 20)))
+                    (cg/c-set "__e8_c" 'u32 (u32-sub (v-u32 "__e8_r") (u32-lit 960)))))
+                (cg/c-let "__e8_cl" 'u32
+                          (cg/c-select 'u32 (cg/c-cmp 'gt 'u32 (v-u32 "__e8_c") (u32-lit 126))
+                                       (u32-lit 126) (v-u32 "__e8_c")))
+                (cg/c-set dst-u32 'u32 (u32-or (v-u32 "__e8_sgn") (v-u32 "__e8_cl"))))))))))
+
+  ;; Decodes two nibble pairs of a W4T word into packed bf16x2 (q - 8) words b0 and b1.
+  (def mx-w4-decode ((word-e any) (b0 str) (b1 str)) -> any
+    (let ((msk (u32-lit 983055))
+          (expb (u32-lit 1124090624))
+          (one2 (u32-lit 1065369472))
+          (sub2 (u32-lit 3272131336)))
+      (cg/c-seq
+        (list
+          (cg/c-let "__dw" 'u32 word-e)
+          (cg/c-let "__t0" 'u32 (u32-or (u32-and (v-u32 "__dw") msk) expb))
+          (cg/c-let "__t1" 'u32 (u32-or (u32-and (u32-shr (v-u32 "__dw") (u32-lit 4)) msk) expb))
+          (cg/c-set b0 'u32 (cg/c-bf16x2-fma (v-u32 "__t0") one2 sub2))
+          (cg/c-set b1 'u32 (cg/c-bf16x2-fma (v-u32 "__t1") one2 sub2)))))))

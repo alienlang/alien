@@ -720,6 +720,7 @@
               (cg/c-let "base" 'u32 (c/u32 0))
               (cg/c-while (cg/c-cmp 'lt 'u32 (c/vu "base") (c/vu "lim"))
                 (fwd-f32-loop-body d threads split-keys outputs))
+              (cg/c-cp-wait 0)
               (cg/c-if (cg/c-cmp 'eq 'u32 (c/vu "sub_v") (c/u32 0)) (list (cg/c-return)) nil)
               (cg/c-let "roff" 'u64 (c/u64-mulw (c/vu "bh") (c/vu "sq")))
               (cg/c-let "op" 'u64 (c/u64-add (c/vu64 "out")
@@ -934,7 +935,8 @@
               (cg/c-let "kb0" 'u32 (c/u32 0)) (cg/c-let "kb1" 'u32 (c/u32 0))
               (cg/c-let "kb2" 'u32 (c/u32 0)) (cg/c-let "kb3" 'u32 (c/u32 0))
               (cg/c-for "ti" 'u32 (c/u32 0) (c/vu "ntiles") (c/u32 1)
-                (train-fwd-tile-body d)))
+                (train-fwd-tile-body d))
+              (cg/c-cp-wait 0))
             (c/sum4-f32-stmts "lr0")
             (c/sum4-f32-stmts "lr1")
             (list

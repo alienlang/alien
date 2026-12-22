@@ -1,0 +1,271 @@
+;;; ext/ml/kernels/emit_skinny_gemm_util.aln -- Shared Pure-Alien GIR helpers for skinny GEMM,
+;;; two-pass argmax, strict IEEE FP32 skinny-M GEMM, and fused BF16 GEMM+SwiGLU / RoPE kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local storage).
+
+(module emit_skinny_gemm_util
+  (import ptx_emit_cabi :as cg)
+  (export i32-lit u32-lit i64-lit u64-lit f32-lit
+          v-i32 v-u32 v-i64 v-u64 v-f32 v-bool
+          i32-add i32-sub i32-mul i32-div i32-rem i32-and i32-or i32-xor i32-shl i32-shr
+          u32-add u32-sub u32-mul u32-and u32-or u32-xor u32-shl u32-shr
+          i64-add i64-mul i64-div i64-shl u64-add u64-mul u64-shl
+          f32-add f32-sub f32-mul f32-div f32-fma
+          neg-inf-f32 elem-addr smem-off ra-slots ra-gets flat-stmts unroll-n
+          sk-am-update-stmts sk-am-warp-stmts sk-fold-stmts
+          sk-f32-epilogue-stmts sk-silu-f32 sk-mma-16816)
+
+  ;; Creates an i32 literal expression.
+  (def i32-lit ((n i64)) -> any (cg/c-lit 'i32 n))
+  ;; Creates a u32 literal expression.
+  (def u32-lit ((n i64)) -> any (cg/c-lit 'u32 n))
+  ;; Creates an i64 literal expression.
+  (def i64-lit ((n i64)) -> any (cg/c-lit 'i64 n))
+  ;; Creates a u64 literal expression.
+  (def u64-lit ((n i64)) -> any (cg/c-lit 'u64 n))
+  ;; Creates an f32 literal expression.
+  (def f32-lit ((x f64)) -> any (cg/c-lit 'f32 x))
+
+  ;; References a named i32 variable.
+  (def v-i32 ((nm str)) -> any (cg/c-var 'i32 nm))
+  ;; References a named u32 variable.
+  (def v-u32 ((nm str)) -> any (cg/c-var 'u32 nm))
+  ;; References a named i64 variable.
+  (def v-i64 ((nm str)) -> any (cg/c-var 'i64 nm))
+  ;; References a named u64 variable.
+  (def v-u64 ((nm str)) -> any (cg/c-var 'u64 nm))
+  ;; References a named f32 variable.
+  (def v-f32 ((nm str)) -> any (cg/c-var 'f32 nm))
+  ;; References a named bool predicate variable.
+  (def v-bool ((nm str)) -> any (cg/c-var 'bool nm))
+
+  ;; Emits i32 addition.
+  (def i32-add ((a any) (b any)) -> any (cg/c-binop 'i32 'add a b))
+  ;; Emits i32 subtraction.
+  (def i32-sub ((a any) (b any)) -> any (cg/c-binop 'i32 'sub a b))
+  ;; Emits i32 multiplication.
+  (def i32-mul ((a any) (b any)) -> any (cg/c-binop 'i32 'mul a b))
+  ;; Emits i32 signed division.
+  (def i32-div ((a any) (b any)) -> any (cg/c-binop 'i32 'div a b))
+  ;; Emits i32 signed remainder.
+  (def i32-rem ((a any) (b any)) -> any (cg/c-binop 'i32 'rem a b))
+  ;; Emits i32 bitwise AND.
+  (def i32-and ((a any) (b any)) -> any (cg/c-binop 'i32 'bit-and a b))
+  ;; Emits i32 bitwise OR.
+  (def i32-or ((a any) (b any)) -> any (cg/c-binop 'i32 'bit-or a b))
+  ;; Emits i32 bitwise XOR.
+  (def i32-xor ((a any) (b any)) -> any (cg/c-binop 'i32 'bit-xor a b))
+  ;; Emits i32 left shift.
+  (def i32-shl ((a any) (sh i64)) -> any (cg/c-binop 'i32 'shl a (u32-lit sh)))
+  ;; Emits i32 arithmetic right shift.
+  (def i32-shr ((a any) (sh i64)) -> any (cg/c-binop 'i32 'shr a (u32-lit sh)))
+
+  ;; Emits u32 addition.
+  (def u32-add ((a any) (b any)) -> any (cg/c-binop 'u32 'add a b))
+  ;; Emits u32 subtraction.
+  (def u32-sub ((a any) (b any)) -> any (cg/c-binop 'u32 'sub a b))
+  ;; Emits u32 multiplication.
+  (def u32-mul ((a any) (b any)) -> any (cg/c-binop 'u32 'mul a b))
+  ;; Emits u32 bitwise AND.
+  (def u32-and ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-and a b))
+  ;; Emits u32 bitwise OR.
+  (def u32-or ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-or a b))
+  ;; Emits u32 bitwise XOR.
+  (def u32-xor ((a any) (b any)) -> any (cg/c-binop 'u32 'bit-xor a b))
+  ;; Emits u32 left shift.
+  (def u32-shl ((a any) (sh i64)) -> any (cg/c-binop 'u32 'shl a (u32-lit sh)))
+  ;; Emits u32 logical right shift.
+  (def u32-shr ((a any) (sh i64)) -> any (cg/c-binop 'u32 'shr a (u32-lit sh)))
+
+  ;; Emits i64 addition.
+  (def i64-add ((a any) (b any)) -> any (cg/c-binop 'i64 'add a b))
+  ;; Emits i64 multiplication.
+  (def i64-mul ((a any) (b any)) -> any (cg/c-binop 'i64 'mul a b))
+  ;; Emits i64 signed division.
+  (def i64-div ((a any) (b any)) -> any (cg/c-binop 'i64 'div a b))
+  ;; Emits i64 left shift.
+  (def i64-shl ((a any) (sh i64)) -> any (cg/c-binop 'i64 'shl a (u32-lit sh)))
+
+  ;; Emits u64 addition.
+  (def u64-add ((a any) (b any)) -> any (cg/c-binop 'u64 'add a b))
+  ;; Emits u64 multiplication.
+  (def u64-mul ((a any) (b any)) -> any (cg/c-binop 'u64 'mul a b))
+  ;; Emits u64 left shift.
+  (def u64-shl ((a any) (sh i64)) -> any (cg/c-binop 'u64 'shl a (u32-lit sh)))
+
+  ;; Emits strict rounded f32 addition.
+  (def f32-add ((a any) (b any)) -> any (cg/c-binop 'f32 'add a b))
+  ;; Emits strict rounded f32 subtraction.
+  (def f32-sub ((a any) (b any)) -> any (cg/c-binop 'f32 'sub a b))
+  ;; Emits strict rounded f32 multiplication.
+  (def f32-mul ((a any) (b any)) -> any (cg/c-binop 'f32 'mul a b))
+  ;; Emits strict rounded f32 division.
+  (def f32-div ((a any) (b any)) -> any (cg/c-binop 'f32 'div a b))
+  ;; Emits strict IEEE f32 fused multiply-add (fma.rn.f32).
+  (def f32-fma ((a any) (b any) (c any)) -> any (cg/c-fma 'f32 a b c))
+
+  ;; Returns -Inf f32 literal (0xff800000).
+  (def neg-inf-f32 () -> any (cg/c-bitcast 'f32 'u32 (u32-lit 4286578688)))
+
+  ;; Computes u64 global address ptr + idx_i64 * elem_bytes (elem_bytes in 2, 4, 8, 16).
+  (def elem-addr ((ptr any) (idx-i64 any) (elem-bytes i64)) -> any
+    (let ((sh (cond ((fx= elem-bytes 2) 1) ((fx= elem-bytes 4) 2) ((fx= elem-bytes 8) 3) (t 4))))
+      (cg/c-ptr-add ptr (cg/c-cast 'u64 'i64 (i64-shl idx-i64 sh)))))
+
+  ;; Computes shared-memory byte address base + elem_idx * elem_bytes.
+  (def smem-off ((base-u32 any) (idx-u32 any) (elem-bytes i64)) -> any
+    (let ((sh (cond ((fx= elem-bytes 4) 2) ((fx= elem-bytes 8) 3) ((fx= elem-bytes 16) 4) (t 0))))
+      (if (fx= sh 0) (u32-add base-u32 idx-u32) (u32-add base-u32 (u32-shl idx-u32 sh)))))
+
+  ;; Builds reg-array destination slot list name[start .. start+count-1].
+  (def- ra-slots-go ((nm str) (i i64) (end i64) (acc (list any))) -> (list any)
+    (if (fx>= i end) (reverse acc) (ra-slots-go nm (fx+ i 1) end (cons (cg/c-ra-slot nm i) acc))))
+
+  ;; Returns reg-array destination slot list name[start .. start+count-1].
+  (def ra-slots ((nm str) (start i64) (count i64)) -> (list any)
+    (ra-slots-go nm start (fx+ start count) nil))
+
+  ;; Builds reg-array read expression list name[start .. start+count-1].
+  (def- ra-gets-go ((ty sym) (nm str) (i i64) (end i64) (acc (list any))) -> (list any)
+    (if (fx>= i end) (reverse acc) (ra-gets-go ty nm (fx+ i 1) end (cons (cg/c-ra-get ty nm i) acc))))
+
+  ;; Returns reg-array read expression list name[start .. start+count-1].
+  (def ra-gets ((ty sym) (nm str) (start i64) (count i64)) -> (list any)
+    (ra-gets-go ty nm start (fx+ start count) nil))
+
+  ;; Flattens a list of statement lists in O(N).
+  (def- flat-go ((groups (list any)) (acc (list any))) -> (list any)
+    (if (null groups)
+      (reverse acc)
+      (let ((push-all (lambda (self xs a)
+                        (if (null xs) a (self self (cdr xs) (cons (car xs) a))))))
+        (flat-go (cdr groups) (push-all push-all (car groups) acc)))))
+
+  ;; Concatenates a list of statement lists into one flat statement list.
+  (def flat-stmts ((groups (list any))) -> (list any) (flat-go groups nil))
+
+  ;; Unrolls fn(k) for k = 0..n-1 and flattens the resulting statement lists.
+  (def- unroll-go ((i i64) (n i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i n) (flat-stmts (reverse acc)) (unroll-go (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; Generates unrolled statements by invoking f on each index 0..n-1.
+  (def unroll-n ((n i64) (f any)) -> (list any) (unroll-go 0 n f nil))
+
+  ;; Updates (bv-nm, bi-nm) with candidate (v-e, i-e) under strict torch.argmax total order
+  ;; (NaN first, then larger value, ties -> lower index).
+  (def sk-am-update-stmts ((bv-nm str) (bi-nm str) (v-e any) (i-e any)) -> (list any)
+    (let ((bv (v-f32 bv-nm)) (bi (v-i32 bi-nm))
+          (cv (v-f32 "__am_v")) (ci (v-i32 "__am_i"))
+          (vn (v-bool "__am_vn")) (bn (v-bool "__am_bn")) (lt (v-bool "__am_lt")))
+      (list
+        (cg/c-let "__am_v" 'f32 v-e)
+        (cg/c-let "__am_i" 'i32 i-e)
+        (cg/c-let "__am_vn" 'bool (cg/c-cmp-u 'nan 'f32 cv cv))
+        (cg/c-let "__am_bn" 'bool (cg/c-cmp-u 'nan 'f32 bv bv))
+        (cg/c-let "__am_lt" 'bool (cg/c-cmp 'lt 'i32 ci bi))
+        (cg/c-let "__am_nbn" 'bool (cg/c-unop 'bool 'not bn))
+        (cg/c-let "__am_c1" 'bool (cg/c-binop 'bool 'bit-and vn (cg/c-binop 'bool 'bit-or (v-bool "__am_nbn") lt)))
+        (cg/c-let "__am_gt" 'bool (cg/c-cmp 'gt 'f32 cv bv))
+        (cg/c-let "__am_eq" 'bool (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'f32 cv bv) lt))
+        (cg/c-let "__am_c2" 'bool
+                  (cg/c-binop 'bool 'bit-and
+                              (cg/c-binop 'bool 'bit-and (cg/c-unop 'bool 'not vn) (v-bool "__am_nbn"))
+                              (cg/c-binop 'bool 'bit-or (v-bool "__am_gt") (v-bool "__am_eq"))))
+        (cg/c-let "__am_ok" 'bool (cg/c-binop 'bool 'bit-or (v-bool "__am_c1") (v-bool "__am_c2")))
+        (cg/c-set bv-nm 'f32 (cg/c-select 'f32 (v-bool "__am_ok") cv bv))
+        (cg/c-set bi-nm 'i32 (cg/c-select 'i32 (v-bool "__am_ok") ci bi)))))
+
+  ;; Emits one butterfly argmax warp reduction step at XOR offset off.
+  (def- sk-am-warp-step ((bv-nm str) (bi-nm str) (off i64)) -> (list any)
+    (let ((v2 (cg/c-shfl 'f32 'bfly (v-f32 bv-nm) (u32-lit off) (u32-lit 31) (u32-lit 4294967295)))
+          (i2 (cg/c-shfl 'i32 'bfly (v-i32 bi-nm) (u32-lit off) (u32-lit 31) (u32-lit 4294967295))))
+      (sk-am-update-stmts bv-nm bi-nm v2 i2)))
+
+  ;; Full 5-step warp butterfly argmax reduction on (bv-nm, bi-nm).
+  (def sk-am-warp-stmts ((bv-nm str) (bi-nm str)) -> (list any)
+    (flat-stmts
+      (list
+        (sk-am-warp-step bv-nm bi-nm 16)
+        (sk-am-warp-step bv-nm bi-nm 8)
+        (sk-am-warp-step bv-nm bi-nm 4)
+        (sk-am-warp-step bv-nm bi-nm 2)
+        (sk-am-warp-step bv-nm bi-nm 1))))
+
+  ;; Deterministic last-arriver split-K fold of nv (2 or 4) floats in reg-array acc-ra[0..nv-1].
+  ;; Early-returns for non-last CTAs; last CTA sums all S slices in s order and resets cnt[tile].
+  (def sk-fold-stmts ((nv i64) (acc-ra str) (ws any) (cnt any) (s-cnt any) (s-idx any)
+                      (tile any) (tiles any) (lane any)) -> (list any)
+    (let* ((stride-bytes (fx* nv 4))
+           (s64 (cg/c-cast 'u64 'i32 s-idx))
+           (t64 (cg/c-cast 'u64 'i32 tile))
+           (ts64 (cg/c-cast 'u64 'i32 tiles))
+           (l64 (cg/c-cast 'u64 'i32 lane))
+           (wp-off (u64-mul (u64-add (u64-shl (u64-add (u64-mul s64 ts64) t64) 5) l64) (u64-lit stride-bytes)))
+           (wp (cg/c-ptr-add ws wp-off))
+           (caddr (cg/c-ptr-add cnt (cg/c-idx-u64 (cg/c-cast 'u32 'i32 tile) 4))))
+      (flat-stmts
+        (list
+          (list
+            (cg/c-stv 'global 'f32 nv wp (ra-gets 'f32 acc-ra 0 nv))
+            (cg/c-membar 'gl)
+            (cg/c-sync-warp (u32-lit 4294967295))
+            (cg/c-let "__fl_old" 'u32 (u32-lit 0))
+            (cg/c-if (cg/c-cmp 'eq 'i32 lane (i32-lit 0))
+              (list (cg/c-atom "__fl_old" 'global 'add 'u32 caddr (u32-lit 1)))
+              nil)
+            (cg/c-set "__fl_old" 'u32
+                      (cg/c-shfl 'u32 'idx (v-u32 "__fl_old") (u32-lit 0) (u32-lit 31) (u32-lit 4294967295)))
+            (cg/c-if (cg/c-cmp 'ne 'u32 (v-u32 "__fl_old") (u32-sub (cg/c-cast 'u32 'i32 s-cnt) (u32-lit 1)))
+              (list (cg/c-return))
+              nil)
+            (cg/c-sync-warp (u32-lit 4294967295))
+            (cg/c-membar 'gl))
+          (unroll-n nv (lambda (q) (list (cg/c-ra-set acc-ra 'f32 q (f32-lit 0.0)))))
+          (list
+            (cg/c-for "__fl_t" 'i32 (i32-lit 0) s-cnt (i32-lit 1)
+              (cons
+                (cg/c-let "__fl_rp" 'u64
+                          (cg/c-ptr-add ws
+                                        (u64-mul
+                                          (u64-add (u64-shl (u64-add (u64-mul (cg/c-cast 'u64 'i32 (v-i32 "__fl_t")) ts64) t64) 5) l64)
+                                          (u64-lit stride-bytes))))
+                (unroll-n nv
+                          (lambda (q)
+                            (list (cg/c-ra-set acc-ra 'f32 q
+                                               (f32-add (cg/c-ra-get 'f32 acc-ra q)
+                                                        (cg/c-ld 'f32 'global-acquire
+                                                                 (cg/c-ptr-add (v-u64 "__fl_rp") (u64-lit (fx* q 4)))))))))))
+            (cg/c-if (cg/c-cmp 'eq 'i32 lane (i32-lit 0))
+              (list (cg/c-st 'global 'u32 caddr (u32-lit 0)))
+              nil))))))
+
+  ;; Exact BLAS FP32 epilogue: writes alpha*acc + beta*(*cptr) to cptr without reading *cptr when beta==0.
+  (def sk-f32-epilogue-stmts ((acc-e any) (cptr-e any) (alpha-e any) (beta-e any)) -> (list any)
+    (list
+      (cg/c-let "__ep_p" 'u64 cptr-e)
+      (cg/c-let "__ep_r" 'f32 (f32-lit 0.0))
+      (cg/c-if (cg/c-cmp 'eq 'f32 alpha-e (f32-lit 0.0))
+        (list
+          (cg/c-if (cg/c-cmp 'ne 'f32 beta-e (f32-lit 0.0))
+            (list (cg/c-set "__ep_r" 'f32 (f32-mul beta-e (cg/c-ld 'f32 'global (v-u64 "__ep_p")))))
+            nil))
+        (list
+          (cg/c-if (cg/c-cmp 'eq 'f32 beta-e (f32-lit 0.0))
+            (list (cg/c-set "__ep_r" 'f32 (f32-mul alpha-e acc-e)))
+            (list (cg/c-set "__ep_r" 'f32
+                            (f32-fma alpha-e acc-e
+                                     (f32-mul beta-e (cg/c-ld 'f32 'global (v-u64 "__ep_p")))))))))
+      (cg/c-st 'global 'f32 (v-u64 "__ep_p") (v-f32 "__ep_r"))))
+
+  ;; Fast SiLU(x) = x / (1 + exp2(-x * log2(e))) matching sk_silu_f32 in rt_cuda_skinny_gemm.h.
+  (def sk-silu-f32 ((x any)) -> any
+    (f32-div x (f32-add (f32-lit 1.0)
+                        (cg/c-math 'ex2-approx (f32-mul x (f32-lit -1.4426950408889634))))))
+
+  ;; Emits mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 accumulating into acc-ra[base..base+3].
+  (def sk-mma-16816 ((acc-ra str) (base i64) (a0 any) (a1 any) (a2 any) (a3 any) (b0 any) (b1 any)) -> (list any)
+    (cg/c-mma 'm16n8k16 'bf16 'bf16 'f32 'f32
+              (list a0 a1 a2 a3)
+              (list b0 b1)
+              (ra-gets 'f32 acc-ra base 4)
+              (ra-slots acc-ra base 4))))
