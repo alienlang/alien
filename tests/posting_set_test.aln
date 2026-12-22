@@ -645,6 +645,17 @@
            (_ (check-eq (ps/posting-set-count c) 34 "Sol-M2 sparse complement count == 34")))
       (retain-complements! s u (fx+ i 1) k (vec-set dst i c)))))
 
+;; Build vector of n identical Query leaves for O(1) EfFoldRest rolling-suffix regression testing.
+(def- fill-same-leaves! ((v (!vec pq/Query)) (i i64) (n i64) (q pq/Query)) -> (vec pq/Query)
+  (if (fx>= i n) v (fill-same-leaves! (vec-set v i q) (fx+ i 1) n q)))
+
+;; Build vector of 2*pairs alternating (NOT a) and (NOT b) leaves plus one positive leaf pos at the end.
+(def- fill-alt-neg-or! ((v (!vec pq/Query)) (i i64) (n i64) (na pq/Query) (nb pq/Query) (pos pq/Query)) -> (vec pq/Query)
+  (cond
+    ((fx>= i n) (vec-set v n pos))
+    ((fx= (fxand i 1) 0) (fill-alt-neg-or! (vec-set v i na) (fx+ i 1) n na nb pos))
+    (t (fill-alt-neg-or! (vec-set v i nb) (fx+ i 1) n na nb pos))))
+
 ;; Dedicated Round 3 regression tests sealing Opus M1 (400K+ chunks), Sol M1 (zero-word equal?),
 ;; Sol M2 (split topk heap up to 33.5M), Sol M3 (direct complement + bounded sparse AND), and Sol L2 (-0.0).
 (def- test-round3-regressions () -> i64
@@ -721,12 +732,27 @@
          (ret32 (retain-complements! s-wp30 30000000 0 32 (vec-make 32 (ps/posting-set-empty))))
          (_ (check (ps/posting-set-contains? (vec-ref ret32 31) 0) "R4-SolM2 retained wp60 complement has 0"))
          (_ (check (ps/posting-set-contains? (vec-ref ret32 31) 29999999) "R4-SolM2 retained wp60 complement has 29999999"))
-         ;; Opus L1: 64 docs AND (OR of 4,000 tiny 1-doc lists) exercises cost guard (fast merge, exact result).
-         (q-guard (pq/q-and2 (pq/q-leaf (ps/posting-set-range 0 64))
+         ;; Opus L1: high-ID 64-doc seed [100M, 100M+64) AND (OR of 4,000 tiny 1-doc lists) exercises sparse cost guard (peak=0).
+         (q-guard (pq/q-and2 (pq/q-leaf (ps/posting-set-range 100000000 100000064))
                              (pq/q-or (make-sparse-or-leaves (vec-make 4000 (pq/q-empty)) 0 4000 100000))))
-         (r-guard (pq/eval-query q-guard 500000000))
-         (_ (check-eq (ps/posting-set-count r-guard) 1 "R4-OpusL1 64-doc AND 4000-leaf OR == {0}"))
-         (_ (check (ps/posting-set-contains? r-guard 0) "R4-OpusL1 contains 0"))
+         (_ (bind ((r-guard ps/PostingSet) (pk-g i64)) (pq/eval-query-with-stats q-guard 500000000)
+              (let* ((_ (check-eq pk-g 0 "R5-OpusL1 high-ID 64-doc AND 4000-leaf OR uses sparse path (peak=0)"))
+                     (_ (check-eq (ps/posting-set-count r-guard) 1 "R5-OpusL1 result count == 1"))
+                     (_ (check (ps/posting-set-contains? r-guard 100000000) "R5-OpusL1 contains 100000000")))
+                0)))
+         ;; R5 O(1) polish: 16,000-leaf conjunction of identical 64-doc high-ID leaves (rolling EfFoldRest suffix).
+         (leaf64 (pq/q-leaf (ps/posting-set-range 100000000 100000064)))
+         (q-and16k (pq/q-and (fill-same-leaves! (vec-make 16000 (pq/q-empty)) 0 16000 leaf64)))
+         (r-and16k (pq/eval-query q-and16k 200000000))
+         (_ (check-eq (ps/posting-set-count r-and16k) 64 "R5-O1 16,000-leaf AND count == 64"))
+         ;; R5 O(1) polish: 512 alternating NOT {8,000,001} / NOT [8M, 24M) + {1} (O(1) ss-all? fast path).
+         (q-alt512 (pq/q-or (fill-alt-neg-or! (vec-make 513 (pq/q-empty)) 0 512
+                                              (pq/q-not (pq/q-leaf (ps/posting-set-singleton 8000001)))
+                                              (pq/q-not (pq/q-leaf (ps/posting-set-range 8000000 24000000)))
+                                              (pq/q-leaf (ps/posting-set-singleton 1)))))
+         (r-alt512 (pq/eval-query q-alt512 30000000))
+         (_ (check-eq (ps/posting-set-count r-alt512) 29999999 "R5-O1 512 alt NOT OR count == 29999999"))
+         (_ (check (not (ps/posting-set-contains? r-alt512 8000001)) "R5-O1 512 alt NOT OR excludes 8000001"))
          ;; Opus M1: ScoreAccum touching 400,000 distinct 64-doc chunks (> 337,042 old 256 MiB u8-vec limit!).
          ((m400 pq/ScoreAccum) (pq/score-accum-new 30000000))
          ((m401 pq/ScoreAccum) (feed-many-chunks m400 0 400000))
@@ -771,6 +797,39 @@
          (pt-ms (f64/ (f64 (fx- t5 t4)) 1000000.0)))
     (cat "PASS 100M(M1+M2): comp_2x_ms=" (str comp-ms) " all_ms=" (str all-ms)
          " pt_ms=" (str pt-ms) " VmHWM_KiB=" (str hwm))))
+
+;; Standalone reporting benchmark for O(1) polish timings (16K AND + aligned & non-aligned 512 alt NOT OR).
+(def test-o1-polish () -> str (!io)
+  (let* ((leaf64 (pq/q-leaf (ps/posting-set-range 100000000 100000064)))
+         (q-and16k (pq/q-and (fill-same-leaves! (vec-make 16000 (pq/q-empty)) 0 16000 leaf64)))
+         (t0 (sys-time-ns))
+         (r1 (pq/eval-query q-and16k 200000000))
+         (t1 (sys-time-ns))
+         (_ (check-eq (ps/posting-set-count r1) 64 "o1-16k-and count == 64"))
+         (q-alt512 (pq/q-or (fill-alt-neg-or! (vec-make 513 (pq/q-empty)) 0 512
+                                              (pq/q-not (pq/q-leaf (ps/posting-set-singleton 8000001)))
+                                              (pq/q-not (pq/q-leaf (ps/posting-set-range 8000000 24000000)))
+                                              (pq/q-leaf (ps/posting-set-singleton 1)))))
+         (t2 (sys-time-ns))
+         (r2 (pq/eval-query (pq/q-not q-alt512) 30000000))
+         (t3 (sys-time-ns))
+         (_ (check-eq (ps/posting-set-count r2) 1 "o1-512-not-or count == 1"))
+         (_ (check (ps/posting-set-contains? r2 8000001) "o1-512-not-or == {8000001}"))
+         (q-alt512-na (pq/q-or (fill-alt-neg-or! (vec-make 513 (pq/q-empty)) 0 512
+                                                 (pq/q-not (pq/q-leaf (ps/posting-set-singleton 8000001)))
+                                                 (pq/q-not (pq/q-leaf (ps/posting-set-range 8000000 23999999)))
+                                                 (pq/q-leaf (ps/posting-set-singleton 1)))))
+         (t4 (sys-time-ns))
+         (r3 (pq/eval-query (pq/q-not q-alt512-na) 23999999))
+         (t5 (sys-time-ns))
+         (_ (check-eq (ps/posting-set-count r3) 1 "o1-512-not-or-na count == 1"))
+         (_ (check (ps/posting-set-contains? r3 8000001) "o1-512-not-or-na == {8000001}"))
+         (and16k-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (alt512-ms (f64/ (f64 (fx- t3 t2)) 1000000.0))
+         (alt512-na-ms (f64/ (f64 (fx- t5 t4)) 1000000.0)))
+    (cat "BENCH o1_polish: and16k_ms=" (str and16k-ms)
+         " qnot_alt512_ms=" (str alt512-ms)
+         " qnot_alt512_na_ms=" (str alt512-na-ms))))
 
 ;; Dedicated standalone entrypoint verifying Sol R4-M2 (32 retained sparse complements of [33,30M-1)U{1.8B}) under 100 MiB cap.
 (def test-retain-32-wp60 () -> str (!io !fs-ro)
