@@ -401,3 +401,25 @@
       (ptr-put-u64! out_sum 4 max_jit)
       (ptr-put-u64! out_sum 5 tot_cpu)
       (return 0))))
+
+;; Return 1 iff swap-rack slot slab can be reused without reallocation (`cap_b >= need_b`, aligned to `need_a`).
+(def adsp_s_sh_swap_slot_reusable ((slab_addr i64) (cap_b i64) (cur_a i64) (need_b i64) (need_a i64)) -> i64
+  (if (or (= slab_addr 0) (< cap_b need_b) (< cur_a need_a) (<= need_a 0)) (return 0))
+  (return (if (= (bit-and slab_addr (- need_a 1)) 0) 1 0)))
+
+;; Restore `standby_ready` from quiescent standby slot `initialized` bit after winning abort CAS.
+(def adsp_s_sh_swap_abort_finish ((r (slice u8 mut))) -> i64
+  (if (< (len r) 496) (return -2))
+  (let* ((cact i64 (bit-and (load-u32 r 432) 1))
+         (sb i64 (- 1 cact))
+         (init i64 (load-u32 r (+ (* sb 192) 184))))
+    (put-u32! r 436 (if (!= init 0) 1 0))
+    (return 0)))
+
+;; Return standby slot index (0 or 1) if `push_events` must fan out during PENDING/CROSSFADING, else -1.
+(def adsp_s_sh_swap_push_fanout ((r (slice u8)) (st i64) (act i64)) -> i64
+  (if (< (len r) 496) (return -1))
+  (if (and (!= st 1) (!= st 2)) (return -1))
+  (let* ((sb i64 (- 1 (bit-and act 1)))
+         (init i64 (load-u32 r (+ (* sb 192) 184))))
+    (return (if (!= init 0) sb -1))))

@@ -17,35 +17,184 @@
 (extern-c c-shim-stats-init "adsp_shim_stats_init" ((s c-ptr)) -> void)
 (extern-c c-ca-destroy "adsp_ca_duplex_ctx_destroy" ((ctx c-ptr)) -> void)
 (extern-c c-aa-destroy "adsp_aa_duplex_ctx_destroy" ((ctx c-ptr)) -> void)
+(extern-c c-ca-render "adsp_ca_duplex_render_callback"
+          ((ctx c-ptr) (fl c-ptr) (ts c-ptr) (nf u32) (list c-ptr)) -> i32)
+(extern-c c-aa-cb "adsp_aa_duplex_data_callback" ((ctx c-ptr) (spk c-ptr) (nf i32)) -> i32)
+(extern-c c-aa-stop-pair "adsp_aa_duplex_manager_stop_pair" ((mgr c-ptr) (tmo u64)) -> i32)
+(extern-c c-slab-alloc "adsp_slab_alloc" ((bytes u32) (align u32) (ml c-ptr)) -> c-ptr)
+(extern-c c-slab-free "adsp_slab_free" ((s c-ptr) (bytes u32) (ml i32)) -> void)
+(extern-c c-w9-sbytes "adsp_w9_aec_16k_slab_bytes" () -> u32)
+(extern-c c-w9-salign "adsp_w9_aec_16k_slab_align" () -> u32)
+(extern-c c-w9-init "adsp_w9_aec_16k_init" ((s c-ptr) (sr u32)) -> i32)
 
-(extern-c b-sizeof "dup_sizeof" ((which i32)) -> u64)
-(extern-c b-slab-alloc "dup_slab_alloc" ((is-w9 i32) (sr u32) (ml-out c-ptr)) -> c-ptr)
-(extern-c b-slab-free "dup_slab_free" ((is-w9 i32) (s c-ptr) (ml i32)) -> void)
-(extern-c b-spy-val-len "dup_spy_val_len" ((s c-ptr)) -> u32)
-(extern-c b-spy-val-check "dup_spy_val_check" ((s c-ptr) (lo u32) (hi u32) (expect u32)) -> i32)
+(extern-c b-rt-scope "dup_rt_scope" ((enter i32)) -> void)
+(extern-c b-pair-close-fn "dup_pair_close_fn" () -> c-ptr)
+(extern-c b-prod-try "dup_prod_try" ((pg c-ptr)) -> i32)
 (extern-c b-fifo-start-prod "dup_fifo_start_prod" ((f c-ptr) (total u32)) -> c-ptr)
 (extern-c b-fifo-join-prod "dup_fifo_join_prod" ((h c-ptr) (abort-it i32)) -> void)
-(extern-c b-make-bad-fifo "dup_make_bad_fifo" ((f c-ptr) (kind i32) (bk c-ptr)) -> void)
 (extern-c b-ca-init "dup_ca_init"
           ((ctx c-ptr) (is-w9 i32) (slab c-ptr) (sr u32) (hmax u32) (cc u32) (fc u32) (sc u32) (nc u32)
            (cap c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (dst c-ptr)) -> i32)
-(extern-c b-ca-render-rt "dup_ca_render_rt"
-          ((ctx c-ptr) (ts f64) (ts-fl u32) (nf u32) (spk c-ptr) (bytes u32)) -> i32)
-(extern-c b-ca-dstats "dup_ca_read_dstats" ((d c-ptr) (out5 c-ptr)) -> void)
-(extern-c b-shim-stats "dup_read_shim_stats" ((s c-ptr) (out3 c-ptr)) -> void)
-(extern-c b-aa-mock-new "dup_aa_mock_new" ((mode i32)) -> c-ptr)
-(extern-c b-aa-mock-set "dup_aa_mock_set" ((m c-ptr) (field i32) (val i32)) -> void)
-(extern-c b-aa-mock-get "dup_aa_mock_get" ((m c-ptr) (field i32)) -> i64)
 (extern-c b-aa-init "dup_aa_init"
           ((ctx c-ptr) (slab c-ptr) (sr u32) (hmax u32) (sc u32) (nc u32) (mi c-ptr) (icap u32) (lo u32) (hi u32)
            (cf c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (acct c-ptr) (open-g i32)) -> i32)
-(extern-c b-aa-cb-rt "dup_aa_cb_rt" ((ctx c-ptr) (spk c-ptr) (nf i32)) -> i32)
-(extern-c b-aa-td-req "dup_aa_teardown_req" ((ctx c-ptr)) -> u32)
-(extern-c b-aa-acct "dup_aa_read_acct" ((a c-ptr) (out13 c-ptr)) -> void)
-(extern-c b-aa-stop-pair "dup_aa_stop_pair_check"
-          ((ctx c-ptr) (owned i32) (has-cl i32) (cc-out c-ptr) (rc2-out c-ptr) (pe-out c-ptr)) -> i32)
 (extern-c b-acct-start "dup_acct_reader_start" ((a c-ptr) (nf i32)) -> c-ptr)
 (extern-c b-acct-stop "dup_acct_reader_stop" ((h c-ptr)) -> void)
+(extern-c b-aa-td-req "dup_aa_teardown_req" ((ctx c-ptr)) -> u32)
+(extern-c b-aa-acct-raw "dup_aa_read_acct" ((a c-ptr) (out13 c-ptr)) -> void)
+(extern-c c-ca-dstats "dup_ca_dstats" ((d c-ptr) (out5 c-ptr)) -> void)
+(extern-c c-shim-stats "dup_shim_stats" ((s c-ptr) (out3 c-ptr)) -> void)
+
+;; Pure-Alien paired AAudio duplex teardown check (`adsp_aa_duplex_manager` 336 B).
+(def- b-aa-stop-pair ((ctx int) (owned i64) (has-cl i64) (cc-out int) (rc2-out int) (pe-out int)) -> i64 !ffi
+  (let ((mgr (c-calloc 1 336))
+        (cc (c-calloc 1 4)))
+    (if (or (= mgr 0) (= cc 0))
+      (progn (c-free mgr) (c-free cc) -1)
+      (progn
+        (if (not (fx= has-cl 0))
+          (progn (ffi-write-ptr mgr 0 cc) (ffi-write-ptr mgr 24 (b-pair-close-fn)))
+          nil)
+        (ffi-write-ptr mgr 280 ctx)
+        (ffi-write-i32 mgr 288 owned)
+        (ffi-write-ptr mgr 296 (if (not (fx= has-cl 0)) 4369 (ffi-null-ptr)))
+        (ffi-write-ptr mgr 304 8738)
+        (let* ((rc1 (c-aa-stop-pair mgr 100000000))
+               (act (ffi-read-ptr mgr 280))
+               (fat (ffi-read-i32 mgr 328))
+               (rc2
+                 (cond
+                   ((not (fx= has-cl 0)) (if (= act 0) 0 1))
+                   ((and (= act ctx) (fx= fat 1))
+                    (c-aa-stop-pair mgr 100000000))
+                   (t -99))))
+          (if (not (= rc2-out 0)) (ffi-write-i32 rc2-out 0 rc2) nil)
+          (if (not (= cc-out 0)) (ffi-write-i32 cc-out 0 (ffi-read-i32 cc 0)) nil)
+          (if (not (= pe-out 0)) (ffi-write-i32 pe-out 0 (b-prod-try (+ mgr 64))) nil)
+          (c-free cc)
+          (c-free mgr)
+          rc1)))))
+
+;; Pure-Alien slab alloc/free for spy_slab (16400 B, align 128) and W9 AEC kernel.
+(def- b-slab-alloc ((is-w9 i64) (sr i64) (ml-out int)) -> int !ffi
+  (let* ((sb (if (fx= is-w9 0) 16400 (c-w9-sbytes)))
+         (sa (if (fx= is-w9 0) 128 (c-w9-salign)))
+         (s (c-slab-alloc sb sa ml-out)))
+    (cond
+      ((= s 0) 0)
+      ((fx= is-w9 0) (progn (ffi-memset s 0 16400) s))
+      ((fx= (c-w9-init s sr) 0) s)
+      (t (progn (c-slab-free s sb (ffi-read-i32 ml-out 0)) 0)))))
+(def- b-slab-free ((is-w9 i64) (s int) (ml i64)) -> i64 !ffi
+  (progn (c-slab-free s (if (fx= is-w9 0) 16400 (c-w9-sbytes)) ml) 0))
+
+;; Pure-Alien ABI-locked struct sizes (verified by _Static_assert in duplex_shim_test.c).
+(def- b-sizeof ((w i64)) -> i64
+  (cond ((fx= w 0) 384) ((fx= w 1) 96) ((fx= w 2) 48) ((fx= w 3) 320)
+        ((fx= w 4) 112) ((fx= w 5) 400) ((fx= w 6) 336) (t 0)))
+
+;; Read `spy_slab.val_len` at offset 16384.
+(def- b-spy-val-len ((s int)) -> i64 !ffi
+  (if (= s 0) 0 (ffi-read-u32 s 16384)))
+
+;; Check `spy_slab.last_val[lo..hi)` bit-exactly equals `expect` u32 bits.
+(def- b-spy-val-check ((s int) (lo i64) (hi i64) (expect i64)) -> i64 !ffi
+  (cond
+    ((or (= s 0) (fx> lo hi) (fx> hi 2048)) 0)
+    ((fx= lo hi) 1)
+    ((fx= (ffi-read-u32 s (fx* lo 4)) expect) (b-spy-val-check s (fx+ lo 1) hi expect))
+    (t 0)))
+
+;; Construct malformed SPSC FIFO variant `kind` directly in Pure Alien.
+(def- b-make-bad-fifo ((f int) (kind i64) (bk int)) -> i64 !ffi
+  (if (= f 0)
+    0
+    (progn
+      (ffi-memset f 0 384)
+      (cond
+        ((fx= kind 0) (ffi-write-i32 f 12 1))
+        ((fx= kind 1)
+         (ffi-write-i32 f 8 1024) (ffi-write-i32 f 12 1) (ffi-write-i32 f 16 1023)
+         (ffi-write-i32 f 128 600) (ffi-write-i32 f 256 596))
+        ((fx= kind 2) (ffi-write-ptr f 0 bk) (ffi-write-i32 f 8 1) (ffi-write-i32 f 12 1) (ffi-write-i32 f 16 0))
+        ((fx= kind 3) (ffi-write-ptr f 0 bk) (ffi-write-i32 f 8 1000) (ffi-write-i32 f 12 1) (ffi-write-i32 f 16 999))
+        ((fx= kind 4) (ffi-write-ptr f 0 bk) (ffi-write-i32 f 8 512) (ffi-write-i32 f 12 1) (ffi-write-i32 f 16 1023))
+        (t (ffi-write-ptr f 0 bk) (ffi-write-i32 f 8 512) (ffi-write-i32 f 12 0) (ffi-write-i32 f 16 511)))
+      0)))
+
+;; Invoke CoreAudio duplex render callback inside RT-interposer scope directly from Pure Alien.
+(def- b-ca-render-rt ((ctx int) (ts-v f64) (ts-fl i64) (nf i64) (spk int) (bytes i64)) -> i64 !ffi
+  (let ((buf (c-calloc 1 64)))
+    (if (= buf 0)
+      -1
+      (progn
+        ;; [0..16): adsp_ca_buffer, [16..32): adsp_ca_buffer_list, [32..48): adsp_ca_timestamp, [48..52): flags
+        (ffi-write-i32 buf 0 1) (ffi-write-i32 buf 4 bytes) (ffi-write-ptr buf 8 spk)
+        (ffi-write-i32 buf 16 1) (ffi-write-ptr buf 24 buf)
+        (ffi-write-f64 buf 32 ts-v) (ffi-write-i32 buf 40 ts-fl)
+        (b-rt-scope 1)
+        (let ((rc (c-ca-render ctx (+ buf 48) (+ buf 32) nf (+ buf 16))))
+          (b-rt-scope 0)
+          (c-free buf)
+          rc)))))
+
+;; Read 5 CoreAudio duplex stats fields atomically into out5[0..4].
+(def- b-ca-dstats ((d int) (out5 int)) -> i64 !ffi
+  (c-ca-dstats d out5)
+  0)
+
+;; Read 3 shim stats fields (frames_rendered, min_cb, max_cb) atomically into out3[0..2].
+(def- b-shim-stats ((s int) (out3 int)) -> i64 !ffi
+  (c-shim-stats s out3)
+  0)
+
+;; Populate mock_aa_in.src[0..4096) with `(i + 1) * 0.0001f`.
+(def- init-mock-src ((m int) (i i64)) -> i64 !ffi
+  (if (fx>= i 4096)
+    0
+    (progn
+      (ffi-write-f32 m (fx+ 40 (fx* i 4)) (f64* (f64 (fx+ i 1)) 0.0001))
+      (init-mock-src m (fx+ i 1)))))
+
+;; Allocate and initialize `struct mock_aa_in` (16424 B) in Pure Alien.
+(def- b-aa-mock-new ((mode i64)) -> int !ffi
+  (let ((m (c-calloc 1 16424)))
+    (if (= m 0) 0 (progn (ffi-write-i32 m 0 mode) (init-mock-src m 0) m))))
+
+;; Mutate one field of `struct mock_aa_in` in Pure Alien.
+(def- b-aa-mock-set ((m int) (fld i64) (val i64)) -> i64 !ffi
+  (if (= m 0)
+    0
+    (progn
+      (cond
+        ((fx= fld 0) (ffi-write-i32 m 0 val))
+        ((fx= fld 1) (ffi-write-i32 m 8 val))
+        ((fx= fld 2) (ffi-write-i32 m 8 (fx+ (ffi-read-u32 m 8) val)))
+        ((fx= fld 3) (ffi-write-i32 m 16 val))
+        ((fx= fld 4) (ffi-write-i32 m 16 (fx+ (ffi-read-i32 m 16) val)))
+        ((fx= fld 5) (ffi-write-i32 m 20 val))
+        ((fx= fld 6) (ffi-write-i32 m 24 val))
+        ((fx= fld 7) (ffi-write-i32 m 28 val))
+        (t nil))
+      0)))
+
+;; Read `frames_read_R` (fld=0) or `calls` (fld=1) from `struct mock_aa_in`.
+(def- b-aa-mock-get ((m int) (fld i64)) -> i64 !ffi
+  (cond
+    ((= m 0) 0)
+    ((fx= fld 0) (ffi-read-i64 m 32))
+    (t (ffi-read-u32 m 12))))
+
+;; Invoke AAudio duplex data callback inside RT-interposer scope directly from Pure Alien.
+(def- b-aa-cb-rt ((ctx int) (spk int) (nf i64)) -> i64 !ffi
+  (b-rt-scope 1)
+  (let ((rc (c-aa-cb ctx spk nf)))
+    (b-rt-scope 0)
+    rc))
+
+;; Read all 13 fields of `adsp_aa_duplex_account` into `out13` via C relaxed atomic loads.
+(def- b-aa-acct ((a int) (out13 int)) -> i64 !ffi
+  (if (or (= a 0) (= out13 0)) 0 (progn (b-aa-acct-raw a out13) 0)))
 
 ;; Allocate zeroed 128-byte-aligned native memory (satisfies _Alignas(128) on adsp_spsc_fifo / adsp_gate).
 (def- zalloc128 ((sz int)) -> int !ffi
