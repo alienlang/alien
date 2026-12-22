@@ -1043,16 +1043,14 @@
            (ev 1 (tier2-v1 (sig (params val) (rets val val) (raw-mv))
                    (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
       "xfn_mv@6: raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263) through gs:[0]"))
-    (append (xav-pol-neg-bsx-fpx-cases)
-      (append (xav-pol-neg-t2-wrs-zgrd-cases)
-        (append (xav-pol-neg-zgrd-alu-cases)
-          (append (xav-t2-neg-r1074-loop-phi-cases)
-            (append (xav-pol-neg-bsx-nz-prespill-cases)
-              (append (xav-pol-neg-fx-flag-slot-cases)
-                      (append (xav-pol-neg-fxret-adr-cases)
-                        (append (xav-pol-neg-cs-jtbl-nilm-cases)
-                                (append (xav-pol-neg-t2-rsp-cases)
-                                  (append (xav-pol-neg-pflags-cases) (xav-pol-neg-fxpar-cases)))))))))))))
+    (xav-amir-cat-segs
+      (list (xav-pol-neg-bsx-fpx-cases) (xav-pol-neg-t2-wrs-zgrd-cases)
+            (xav-pol-neg-zgrd-alu-cases) (xav-t2-neg-r1074-loop-phi-cases)
+            (xav-pol-neg-bsx-nz-prespill-cases) (xav-pol-neg-fx-flag-slot-cases)
+            (xav-pol-neg-fxret-adr-cases) (xav-pol-neg-cs-jtbl-nilm-cases)
+            (xav-pol-neg-t2-rsp-cases) (xav-pol-neg-pflags-cases)
+            (xav-pol-neg-fxpar-cases) (xav-pol-neg-str6-cases))
+      nil)))
 
 ;; Negative controls for x86-64 Tier-2 `raw-mv` must-def `[rsp+disp]` and `push`/`pop` offset/slot tracking.
 (def- xav-pol-neg-t2-rsp-cases () -> list
@@ -1599,17 +1597,15 @@
               (list "xfn_r387p2_leaf" 0 80 t
                 '((0 "xfn_r387p2_leaf") (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
                   (18 12) (4 12 16) (1 0 12) (19 12) (21)))))))
-    (append (xav-pol-pos-bsx-fpx-cases)
-      (append (xav-pol-pos-t2-wrs-zgrd-cases)
-        (append (xav-pol-pos-zgrd-alu-cases)
-          (append (xav-t2-pos-r1074-loop-phi-cases)
-            (append (xav-pol-pos-bsx-nz-prespill-cases)
-              (append (xav-pol-pos-fx-flag-slot-cases)
-                      (append (xav-pol-pos-fxret-adr-cases)
-                        (append (xav-pol-pos-cs-jtbl-nilm-cases)
-                                (append (xav-pol-pos-t2-rmv-ctrl-cases)
-                                  (append (xav-pol-pos-t2-rsp-cases)
-                                    (append (xav-pol-pos-pflags-cases) (xav-pol-pos-fxpar-cases))))))))))))))
+    (xav-amir-cat-segs
+      (list (xav-pol-pos-bsx-fpx-cases) (xav-pol-pos-t2-wrs-zgrd-cases)
+            (xav-pol-pos-zgrd-alu-cases) (xav-t2-pos-r1074-loop-phi-cases)
+            (xav-pol-pos-bsx-nz-prespill-cases) (xav-pol-pos-fx-flag-slot-cases)
+            (xav-pol-pos-fxret-adr-cases) (xav-pol-pos-cs-jtbl-nilm-cases)
+            (xav-pol-pos-t2-rmv-ctrl-cases) (xav-pol-pos-t2-rsp-cases)
+            (xav-pol-pos-pflags-cases) (xav-pol-pos-fxpar-cases)
+            (xav-pol-pos-str6-cases))
+      nil)))
 
 ;; Positive control for x86-64 Tier-2 `raw-mv` must-def `push`/`pop` of defined registers and `[rsp+disp]` slot round-trip.
 (def- xav-pol-pos-t2-rsp-cases () -> list

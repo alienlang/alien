@@ -1626,8 +1626,10 @@
          (fp0 (if (and (not (null fxp)) (has fxp fn-name)) (get fxp fn-name) 0))
          (gp0 (fxand fp0 966))
          (ep0 (fxand (fxshr fp0 16) 4294967295))
-         (strp (xav-rt-tbl ftbls 28 nil))
-         (sp0 (if (and (not (null strp)) (has strp fn-name)) (fxand (get strp fn-name) 63308742) 0))
+         (strp0 (xav-rt-tbl ftbls 28 nil))
+         (strp (if (pairp strp0) (car strp0) strp0))
+         (sp0 (if (and (not (null strp)) (has strp fn-name))
+                (fxand (get strp fn-name) 63308742) 0))
          (vk0 (if (fx= gp0 0) 1515543125 (xav-vk-fx-mask-loop 1515543125 gp0 0)))
          (ax0 (if (fx= gp0 0) 0 (xav-amir-pack-aux 0 gp0 0)))
          (fm0a (if (fx= ep0 0) (map) (put (map) 43 ep0)))
@@ -2184,74 +2186,6 @@
        (not (xav-rt-image-fpx-p rt-tbls))
        (xav-amir-raw-s-fns-p mir-fns llmaps fn-entries code-lbls)))
 
-;; Tier-A negative pins for effectful/parallel/ACR/JIT/cross-unit forwarding-closure arity widening branches.
-(def- xav-a64-neg-sa-ind-pub-v ((s64 str)) -> list
-  (let* ((g0 '((lbl "xfn_g0") (adr-lbl-add 0 "xstr_0" 2) (ret)))
-         (g2 '((lbl "xfn_g2") (adr-lbl-add 0 "xstr_0" 2) (ret)))
-         (err "forbidden store through static code/data label address x0")
-         (sp-w '((lbl "xfn_sp_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-                 (movz 3 7 0) (stp-off 1 3 29 -4) (movz 1 1 0) (sub-i 2 29 32) (bl "rt_call_clo")
-                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-         (sp-w4 '((lbl "xfn_sp_w4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
-                  (movz 3 7 0) (stp-off 3 1 29 -6) (stp-off 3 3 29 -4) (movz 1 4 0) (sub-i 2 29 48)
-                  (bl "rt_call_clo") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-         (mk-bclo4 (lambda ((nm str) (clbl str)) -> list
-                     (list nm nil
-                       (xav-a64-v2-sa-multi-dump s64
-                         (list (list "xfn_g2" g2) (list "xfn_sp_w4" sp-w4)
-                           (list "xfn_d"
-                             (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
-                               '(adr-lbl 0 "xfn_g2") '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
-                               '(mov-rr 1 0) (list 'adr-lbl-add 0 clbl 4) '(bl "xfn_sp_w4") '(movz 5 7 0) '(str-x 5 0 0)
-                               '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err)))
-         (mk-rt4 (lambda ((nm str) (rlbl str)) -> list
-                   (list nm nil
-                     (xav-a64-v2-sa-multi-dump-gc s64 (put (map) "xfn_d" (cons 2 7))
-                       (list (list "xfn_g2" g2) (list "xfn_sp_w4" sp-w4)
-                         (list "xfn_d"
-                           (list '(lbl "xfn_d") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
-                             '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
-                             '(adr-lbl 0 "xfn_g2") '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
-                             '(stur-x 0 29 -24) (list 'adr-lbl 0 rlbl) '(movz 1 4 0) '(movz 2 0 0) '(movz 3 7 0)
-                             '(bl "rt_alloc_clo") '(ldur-x 1 29 -24) '(bl "xfn_sp_w4") '(movz 5 7 0) '(str-x 5 0 0)
-                             '(movz 0 7 0) '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))) err))))
-    (list
-      (funcall mk-bclo4 "a64-neg-sa-pin-bclo-pfold-callclo-argc" "rt_clo_pfold")
-      (funcall mk-bclo4 "a64-neg-sa-pin-bclo-acr-pfold-callclo-argc" "rt_acr_clo_pfold")
-      (funcall mk-rt4 "a64-neg-sa-pin-rtb-pfold-alloc-clo" "rt_b_pfold")
-      (funcall mk-rt4 "a64-neg-sa-pin-rtacr-pfold-alloc-clo" "rt_acr_pfold")
-      ;; Tier-A `bl "rt_b_xa_jit_call"` returning a JIT forwarding closure called with arity-0 `xfn_g0`.
-      (list "a64-neg-sa-pin-jit-call-fwd-argc" nil
-        (xav-a64-v2-sa-mv-dump
-          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
-            (list "xfn_d"
-              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
-                (stur-x 0 29 -24) (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (bl "rt_b_xa_jit_call")
-                (ldur-x 1 29 -24) (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
-                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err)
-      ;; Tier-A AIR-free `adr-lbl 0 "xfn:ext_fwd"` wrapped in `rt_alloc_clo` forwarding to arity-0 `xfn_g0`.
-      (list "a64-neg-sa-pin-ext-adr-fwd-argc" nil
-        (xav-a64-v2-sa-mv-dump
-          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
-            (list "xfn_d"
-              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
-                (stur-x 0 29 -24) (adr-lbl 0 "xfn:ext_fwd") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
-                (ldur-x 1 29 -24) (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
-                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err)
-      ;; Tier-A AIR-free cross-unit `bl "xfn:ext_get_fwd"` returning a foreign forwarder called with arity-0 `xfn_g0`.
-      (list "a64-neg-sa-pin-ext-call-fwd-argc" nil
-        (xav-a64-v2-sa-mv-dump
-          (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w)
-            (list "xfn_d"
-              '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
-                (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
-                (stur-x 0 29 -24) (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
-                (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (bl "xfn:ext_get_fwd")
-                (ldur-x 1 29 -24) (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
-                (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
-
 ;; Tier-A negative pins for conditional tail calls (`cbz`, `cbnz`, `bcond`, `tbz`, `tbnz`) to JIT/cross-unit/channel
 ;; targets and for every runtime value channel (`rt_b_recv*`, `rt_acr_recv`, `rt_ffi_handle_{get,take}`,
 ;; `rt_ffi_state_get`, their builtin closures and `adr-lbl` code entries, and `clo-aoc` return widening).
@@ -2456,137 +2390,157 @@
                 (adr-lbl-add 1 "xstr_0" 2) (bl "xfn_w") (movz 5 7 0) (str-x 5 0 0)
                 (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
 
-;; Helper building a framed AArch64 dump that clobbers x1..x17 via `rt_w1d_u64_to_val`, populates `x0..x(k-1)` with
-;; valid fixnums (0), then calls `tgt` (leaving `xk..x7` call-clobbered dead).
-(def- xav-a64-rt-arity-dump ((tgt str) (k i64)) -> list
-  (let ((fill (lambda ((r i64) (acc list) (self any)) -> list
-                (if (fx< r 0) acc (funcall self (fx- r 1) (cons (list 'movz r 0 0) acc) self)))))
-    (->> (funcall fill (fx- k 1) (list (list 'bl tgt) '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)) fill)
-      (append
-        '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 0 0) (bl "rt_w1d_u64_to_val")))
-      (list "xfn_d")
-      list
-      xav-a64-v2-sa-mv-dump)))
+;; Scan backward in `imap[lim..j]` for `(movz areg k 0)` (`0 <= k <= 64`) or `-1`.
+(def- xav-a64-fv-find-argc ((imap vec) (j i64) (lim i64) (areg i64)) -> i64
+  (if (fx< j lim) -1
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((and (eq op 'movz) (equal (xav-i1 ins) areg) (equal (xav-i3 ins) 0)
+              (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx<= (xav-i2 ins) 64))
+         (xav-i2 ins))
+        ((member op '(lbl bl blr b b-far bcond bcond-far cbz cbnz tbz tbnz br ret brk)) -1)
+        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit areg)) 0)) -1)
+        (t (xav-a64-fv-find-argc imap (fx- j 1) lim areg))))))
 
-;; Build a `-v2` AArch64 dump testing `xav-a64-csp-fv-call-arity` delegation to `xav-amir-rt-arity`:
-;; loads immutable `vec_fv` into `xq-reg` (`x4` for dead scratch, `x1` for live arg1), indexes `vec_fv` via
-;; guarded `l.loadx` into `ev` (spilled raw across `bl tgt`), and calls `tgt` (`rt_b_i32_vec_make` arity 2 vs
-;; unknown `rt_b_unknown_future_helper` fail-closed arity 8).
-(def- xav-a64-csp-fv-rt-arity-dump ((fname str) (tgt str) (xq-reg i64)) -> list
-  (let* ((setup (if (fx= xq-reg 1)
-                  (list '(movz 0 8 0) '(mov-rr 2 1) '(movz 5 0 0) '(movz 6 0 0) '(movz 7 0 0))
-                  (list '(movz 0 8 0) '(movz 1 0 0) '(movz 2 0 0) '(movz 5 0 0) '(movz 6 0 0) '(movz 7 0 0))))
-         (sh (if (fx= xq-reg 1) 3 4))
-         (cidx (fx+ 19 sh))
-         (tidx (fx+ 26 sh))
-         (minss (append
-                  (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
-                        '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
-                        '(mov-rr 19 0) '(movz 0 0 0) (list 'adr-ldr-x xq-reg "xq_fv") (list 'ldur-x 3 xq-reg 3)
-                        '(cmp-r-lsl 0 3 3) '(bcond "cs" ".Loob")
-                        (list 'add-i 16 xq-reg 11) '(ldr-rx 0 16 0 0)
-                        '(stur-x 0 29 -32))
-                  setup
-                  (list (list 'bl tgt)
-                        '(ldur-x 0 29 -32) '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
-                        '(lbl ".Loob") '(bl "rt_prim_oob") '(brk 0))))
-         (t2 '(tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
-    (list 'xa-air-a64-mir-dump-v2 "a64-fv-rt-arity" nil
-      (list 'air-module 'm (list 'data 'vec_fv 'vec (vec 1 2 3 4))
-        (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs)
-          '(block entry ((a val))
-             (= (z val) (h.const (i 0))) (= (l0 i64) (l.val.bits z))
-             (= (fv val) (h.const (data vec_fv)) (facts (kind vec)))
-             (= (ln i64) (l.load (type i64) fv (i 3))) (= (l8 i64) (l.shl ln (i 3)))
-             (= (ok b1) (l.ult l0 l8)) (br ok bin boob))
-          '(block bin () (= (ev val) (l.loadx (type val) fv l0 (i 1) (i 11))) (jump bcold))
-          (list 'block 'bcold '() '(attrs cold)
-                (list '= '(r val) (list 'call.rt (list 'sym (string-to-symbol tgt)) 'a 'a)) '(ret ev))
-          '(block boob () (attrs cold) (trap (sym bounds)))))
-      (list
-        (list fname 2 48 t minss nil
-          (list 'ev 1
-            (list 'csp-v1 2 7
-              (list 'imap (list 'fn fname) '(-1 -1 (pro) 1 9) '(0 0 main 9 10) '(0 1 main 10 10) '(0 2 main 10 11)
-                    '(0 3 main 11 12) '(0 4 main 12 12) '(0 5 main 12 12) '(0 6 main 12 14)
-                    '(1 0 main 14 16) '(1 1 main 16 16) (list 2 0 'main 16 (fx+ cidx 1))
-                    (list 2 1 'main (fx+ cidx 1) (fx+ cidx 6)) (list 3 0 'main (fx+ cidx 6) (fx+ cidx 9)))
-              (list 'def '("a" ((main -2 0)) "x19") '("z" ((main 9 0)) "x0")
-                    (list "fv" '((main 10 0)) (cat "x" (str xq-reg)))
-                    '("ev" ((main 15 0)) "x0") (list "r" (list (list 'main cidx 0)) "x0"))
-              '(use) (list 'calls (list cidx '(air 2 0 main) 1) (list tidx '(rt trap) 0))
-              (list 'site cidx '(plan ("x0" raw -32))))
-            (list 'air-fn fname) t2))))))
+;; Mark `xq_*` in `sm` reachable through `fa[0..ar)` or callee-saved `fa[19..29)`.
+(def- xav-a64-fv-mark-fa-loop ((imap vec) (i i64) (r i64) (ar i64) (argc-r i64) (argv-r i64)
+                               (sm map) (fa map) (bm map)) -> map
+  (cond
+    ((fx>= r ar)
+     (if (fx< ar 19) (xav-a64-fv-mark-fa-loop imap i 19 29 -1 -1 sm fa bm) bm))
+    ((not (has fa r))
+     (xav-a64-fv-mark-fa-loop imap i (fx+ r 1) ar argc-r argv-r sm fa bm))
+    (t
+     (let ((fo (get fa r)))
+       (cond
+         ((fx= fo 99999900) (xav-a64-csp-fv-set-u bm (xav-a64-fv-sm-get sm 1 0)))
+         ((and (fx= r argv-r) (fx>= argc-r 0))
+          (let ((k (xav-a64-fv-find-argc imap (fx- i 1) (if (fx> i 32) (fx- i 32) 0) argc-r)))
+            (cond
+              ((fx< k 0) (xav-a64-csp-fv-set-u bm (xav-a64-fv-sm-get sm 1 0)))
+              ((fx= k 0) (xav-a64-fv-mark-fa-loop imap i (fx+ r 1) ar argc-r argv-r sm fa bm))
+              (t (let ((hi (fx+ fo (fx* k 8))))
+                   (xav-a64-fv-mark-fa-loop imap i (fx+ r 1) ar argc-r argv-r sm fa
+                     (xav-a64-csp-fv-set-u bm (xav-a64-fv-sm-get sm fo hi))))))))
+         (t (xav-a64-csp-fv-set-u bm (xav-a64-fv-sm-get sm 1 0))))))))
 
-;; Positive AArch64 MIR tests pinning exact `xav-amir-rt-arity` for 3-arg `rt_fbip_u8_vec_set_u64` (repro of
-;; `lib/deflate_huff.aln` at `-O1`, dead `x3` allowed), 7-arg `rt_fbip_u8_vec_deinterleave` (dead `x7` allowed),
-;; and fix-vec immutability across 2-arg `rt_b_i32_vec_make` with dead `x4` holding `xq_fv`.
-(def xav-a64-pos-rt-arity-cases () -> list
-  (list
-    (list "a64-pos-rt-arity-u8-set-u64-dead-x3" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 3))
-    (list "a64-pos-rt-arity-deinterleave-dead-x7" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 7))
-    (list "a64-csp-pos-fv-rt-arity-dead-x4" nil (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_p1" "rt_b_i32_vec_make" 4))))
-
-;; Negative AArch64 MIR tests pinning exact `xav-amir-rt-arity` across 3-arg `rt_fbip_u8_vec_set_u64`,
-;; multi-arg `rt_b_i32_vec_*` helpers (no unsound `-> 2` wildcard), 7/8/9-arg AAPCS64 helpers (`x6`/`x7`),
-;; fail-closed 8-GPR checking for unknown `rt_*` targets, and fix-vec leak rejection on live arg1 / unknown `rt_*`.
-(def- xav-a64-neg-rt-arity-cases () -> list
-  (list
-    (list "a64-neg-rt-arity-u8-set-u64-dead-x2" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_set_u64" 2)
-      "call-clobbered dead register passed in x2 to rt_fbip_u8_vec_set_u64")
-    (list "a64-neg-rt-arity-cms3-sum-dead-x3" t (xav-a64-rt-arity-dump "rt_b_i32_vec_cms3_sum" 3)
-      "call-clobbered dead register passed in x3 to rt_b_i32_vec_cms3_sum")
-    (list "a64-neg-rt-arity-cms3-add-dead-x4" t (xav-a64-rt-arity-dump "rt_fbip_i32_vec_cms3_add" 4)
-      "call-clobbered dead register passed in x4 to rt_fbip_i32_vec_cms3_add")
-    (list "a64-neg-rt-arity-vp8l-xform-dead-x5" t (xav-a64-rt-arity-dump "rt_b_i32_vec_vp8l_xform" 5)
-      "call-clobbered dead register passed in x5 to rt_b_i32_vec_vp8l_xform")
-    (list "a64-neg-rt-arity-deinterleave-dead-x6" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_deinterleave" 6)
-      "call-clobbered dead register passed in x6 to rt_fbip_u8_vec_deinterleave")
-    (list "a64-neg-rt-arity-byte-op-dead-x7" t (xav-a64-rt-arity-dump "rt_fbip_u8_vec_byte_op" 7)
-      "call-clobbered dead register passed in x7 to rt_fbip_u8_vec_byte_op")
-    (list "a64-neg-rt-arity-r5-png-dead-x7" t (xav-a64-rt-arity-dump "rt_b_r5_png_core" 7)
-      "call-clobbered dead register passed in x7 to rt_b_r5_png_core")
-    (list "a64-neg-rt-arity-unknown-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_unknown_future_helper" 7)
-      "call-clobbered dead register passed in x7 to rt_b_unknown_future_helper")
-    (list "a64-neg-rt-arity-unknown-i32v-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_i32_vec_unknown_future_helper" 7)
-      "call-clobbered dead register passed in x7 to rt_b_i32_vec_unknown_future_helper")
-    (list "a64-neg-rt-arity-unknown-f64-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_f64_unknown_future_helper" 7)
-      "call-clobbered dead register passed in x7 to rt_b_f64_unknown_future_helper")
-    (list "a64-neg-rt-arity-unknown-sb-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_strbuf_push_unknown_future" 7)
-      "call-clobbered dead register passed in x7 to rt_b_strbuf_push_unknown_future")
-    (list "a64-neg-rt-arity-unknown-err-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_err_unknown_future_helper" 7)
-      "call-clobbered dead register passed in x7 to rt_err_unknown_future_helper")
-    (list "a64-neg-rt-arity-space-forged-fail-closed-x7" t (xav-a64-rt-arity-dump "rt_b_f64_add rt_b_f64_beam_pop" 7)
-      "call-clobbered dead register passed in x7 to rt_b_f64_add rt_b_f64_beam_pop")
-    (list "a64-csp-neg-fv-rt-arity-arg1-leak" nil (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n1" "rt_b_i32_vec_make" 1)
-      "val ev live across a cold safepoint is in no root register or GC slot")
-    (list "a64-csp-neg-fv-rt-arity-unknown-x4-leak" nil (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n2" "rt_b_unknown_future_helper" 4)
-      "val ev live across a cold safepoint is in no root register or GC slot")
-    (list "a64-csp-neg-fv-rt-arity-bogus-fbip-leak" nil (xav-a64-csp-fv-rt-arity-dump "xfn_fvar_n3" "rt_fbip_make_map" 4)
-      "val ev live across a cold safepoint is in no root register or GC slot")))
-
-;; Verifies `tests/regress/a64_o1_u8_vec_set_u64_irv_test.aln` and `tests/regress/a64_o2_acsp_fixvec_rt_arity_test.aln`
-;; on real AArch64 `-O1` and `-O2` compiler dumps during `--self-test`.
-(def xav-a64-verify-u8-u64-real ((comp str) (td str) (rt-a list)) -> (values bool i64 i64 (? str)) (!fs !exec !try)
-  (let ((p1 "tests/regress/a64_o1_u8_vec_set_u64_irv_test.aln")
-        (p2 "tests/regress/a64_o2_acsp_fixvec_rt_arity_test.aln"))
+;; Mark `xq_*` leaks across calls, tail branches, and returns (GPR, FP, and `fa` frame args).
+(def xav-a64-fv-call-bm ((imap vec) (i i64) (ins list) (rm map) (fm map) (sm map) (fa map)
+                         (bm map) (par map) (nr i64) (l2b map) (chk-ret bool)) -> map
+  (let ((op (car ins)))
     (cond
-      ((not (xav-file-exists-p p1)) (values nil 0 0 (cat "missing real AArch64 self-test source file: " p1)))
-      ((not (xav-file-exists-p p2)) (values nil 0 0 (cat "missing real AArch64 self-test source file: " p2)))
-      (t
-       (bind (ok1 m1 _a1 f1 i1) (xav-a64-verify-lisp-rt comp p1 td "st_a64_u64_o1" nil rt-a)
-         (if (null ok1)
-           (values nil 0 0 (cat "A64 real dump a64_o1_u8_vec_set_u64_irv_test -O1 failed: " m1))
-           (bind (ok2 m2 _a2 f2 i2) (xav-a64-verify-lisp-rt comp p1 td "st_a64_u64_o2" t rt-a)
-             (if (null ok2)
-               (values nil 0 0 (cat "A64 real dump a64_o1_u8_vec_set_u64_irv_test -O2 failed: " m2))
-               (bind (ok3 m3 _a3 f3 i3) (xav-a64-verify-lisp-rt comp p2 td "st_a64_fv_o1" nil rt-a)
-                 (if (null ok3)
-                   (values nil 0 0 (cat "A64 real dump a64_o2_acsp_fixvec_rt_arity_test -O1 failed: " m3))
-                   (bind (ok4 m4 _a4 f4 i4) (xav-a64-verify-lisp-rt comp p2 td "st_a64_fv_o2" t rt-a)
-                     (if (null ok4)
-                       (values nil 0 0 (cat "A64 real dump a64_o2_acsp_fixvec_rt_arity_test -O2 failed: " m4))
-                       (values t (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ i1 i2) (fx+ i3 i4)) nil)))))))))))))
+      ((or (eq op 'bl)
+           (and (or (eq op 'b) (eq op 'b-far)) (not (has l2b (xav-lbl-key (xav-i1 ins))))))
+       (let ((tgt (if (stringp (xav-i1 ins)) (xav-i1 ins) "")))
+         (cond
+           ((and (eq op 'bl) (equal tgt "rt_b_vec_ref"))
+            (xav-a64-csp-fv-mark-regs fm 0 8 (xav-a64-csp-fv-mark-regs rm 1 2 bm)))
+           ((xav-a64-trap-lbl-p tgt) bm)
+           (t
+            (let* ((ar (xav-a64-csp-fv-call-arity tgt par))
+                   (b1 (xav-a64-csp-fv-mark-regs rm 19 29
+                         (xav-a64-csp-fv-mark-regs fm 0 32
+                           (xav-a64-csp-fv-mark-regs rm 0 ar bm))))
+                   (ar-c (cond ((equal tgt "rt_call_clo") 1)
+                               ((xav-rt-variadic-name-p tgt) 0) (t -1)))
+                   (ar-v (if (fx>= ar-c 0) (fx+ ar-c 1) -1)))
+              (if (or (fx= (map-len sm) 0) (fx= (map-len fa) 0)) b1
+                (xav-a64-fv-mark-fa-loop imap i 0 ar ar-c ar-v sm fa b1)))))))
+      ((eq op 'blr)
+       (let ((b1 (xav-a64-csp-fv-mark-regs rm 19 29
+                   (xav-a64-csp-fv-mark-regs fm 0 32 (xav-a64-csp-fv-mark-regs rm 0 8 bm)))))
+         (if (or (fx= (map-len sm) 0) (fx= (map-len fa) 0)) b1
+           (xav-a64-fv-mark-fa-loop imap i 0 8 -1 -1 sm fa b1))))
+      ((and chk-ret (eq op 'ret))
+       (xav-a64-csp-fv-mark-regs fm 0 8 (xav-a64-csp-fv-mark-regs rm 0 nr bm)))
+      (t bm))))
+
+;; Required caller `utv` mask for `tgt` to return an unshifted tag-2 string in `rax`, or `-1`.
+(def xav-amir-rt-t2-req (tgt) -> i64
+  (if (not (and (stringp tgt) (fx>= (len tgt) 8) (fx= (at tgt 0) 114)))
+    -1
+    (case (at tgt 3)
+      (98 (cond
+            ((equal tgt "rt_b_strbuf_to_str") 0)
+            ((or (equal tgt "rt_b_str") (equal tgt "rt_b_substring")) 128)
+            (t -1)))
+      (102 (if (equal tgt "rt_fbip_strbuf_to_str") 128 -1))
+      (115 (if (equal tgt "rt_str_append2") 192 -1))
+      (else -1))))
+
+;; True when `imap[lim..j]` proves constant `rdi` (`argc`) `<= 0` or `>= 2` before call.
+(def- xav-amir-str-append-argc2-p ((imap xai-inst-vec) (j i64) (lim i64)) -> bool
+  (if (fx< j lim) nil
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((and (fx= op 4) (equal (xav-i1 ins) 7) (fixnump (xav-i2 ins)))
+         (or (fx<= (xav-i2 ins) 0) (fx>= (xav-i2 ins) 2)))
+        ((or (member op '(0 5 6 7 8 9 21 59 60 75))
+             (not (fx= (fxand (xav-gpr-write-superset ins) 128) 0))) nil)
+        (t (xav-amir-str-append-argc2-p imap (fx- j 1) lim))))))
+
+;; Single-pass check for <=16-inst straight-line wrappers around a verified `t2`-return `rt_*`.
+(def- xav-amir-strret-fn-req ((insts list) (wmask i64) (seen i64) (fuel i64)) -> i64
+  (if (or (null insts) (fx<= fuel 0)) -1
+    (let* ((ins (car insts)) (op (car ins)))
+      (cond
+        ((fx< seen 0)
+         (cond
+           ((fx= op 9)
+            (let ((req (xav-amir-rt-t2-req (xav-i1 ins))))
+              (if (and (fx>= req 0) (fx= (fxand wmask req) 0))
+                (xav-amir-strret-fn-req (cdr insts) wmask req (fx- fuel 1)) -1)))
+           ((and (or (fx= op 5) (fx= op 6)) (xav-trap-label-p (xav-i2 ins)))
+            (xav-amir-strret-fn-req (cdr insts) wmask -1 (fx- fuel 1)))
+           ((member op '(0 5 6 7 8 21 59 60 75)) -1)
+           (t (xav-amir-strret-fn-req (cdr insts)
+                (fxor wmask (xav-gpr-write-superset ins)) -1 (fx- fuel 1)))))
+        ((fx= op 21) seen)
+        ((or (member op '(0 5 6 7 8 9 59 60 75))
+             (not (fx= (fxand (xav-gpr-write-superset ins) 1) 0))) -1)
+        (t (xav-amir-strret-fn-req (cdr insts) wmask seen (fx- fuel 1)))))))
+
+;; Fast pre-check: true when `insts` has a `t2`-return `(9 "rt_...")` within `fuel` ops.
+(def- xav-amir-strret-has-rt-p ((insts list) (fuel i64)) -> bool
+  (cond
+    ((or (null insts) (fx<= fuel 0)) nil)
+    ((fx= (car (car insts)) 9) (fx>= (xav-amir-rt-t2-req (xav-i1 (car insts))) 0))
+    ((member (car (car insts)) '(0 7 8 21 59 60 75)) nil)
+    (t (xav-amir-strret-has-rt-p (cdr insts) (fx- fuel 1)))))
+
+;; Attach non-empty straight-line `t2`-return map `(cons strp sr)`, or return `strp` untouched.
+(def xav-amir-merge-strret ((fents list) (strp xai-str-int-map)) -> any
+  (let ((sr (xav-list-fold
+              (lambda ((m xai-str-int-map) fe) -> xai-str-int-map
+                (let ((nm (if (and (pairp fe) (stringp (nth 0 fe))) (nth 0 fe) nil))
+                      (ins (if (and (pairp fe) (fx>= (xav-list-len fe) 5)) (nth 4 fe) nil)))
+                  (if (or (null nm) (null ins) (not (fx= (car (car ins)) 0))
+                          (not (xav-amir-strret-has-rt-p (cdr ins) 16))) m
+                    (let ((req (xav-amir-strret-fn-req (cdr ins) 0 -1 16)))
+                      (if (fx< req 0) m (put m nm req))))))
+              (map) fents)))
+    (if (fx= (map-len sr) 0) strp (cons strp sr))))
+
+;; True when calling `tgt` at `idx` in `fn-name` guarantees an unshifted tag-2 string in `rax`.
+(def xav-amir-call-t2-ret-p (tgt (fpm xai-fp-map) (fn-name str) (idx i64) rt-tbls) -> bool
+  (cond
+    ((not (and (stringp tgt) (fx> (len tgt) 3))) nil)
+    ((fx= (at tgt 0) 114)
+     (let ((rreq (xav-amir-rt-t2-req tgt)))
+       (cond
+         ((fx>= rreq 0)
+          (fx= (fxand (fxand (fxshr (xav-fpm-t2-raw fpm) 16) 65535) rreq) rreq))
+         ((equal tgt "rt_b_string_append")
+          (let* ((ic (xav-rt-tbl rt-tbls 9 nil))
+                 (ir (if (and (not (null ic)) (has ic fn-name)) (get ic fn-name) nil)))
+            (and (pairp ir) (fx> idx 0)
+                 (xav-amir-str-append-argc2-p (nth 1 ir) (fx- idx 1)
+                   (if (fx> idx 8) (fx- idx 8) 0)))))
+         (t nil))))
+    (t (let ((sp (xav-rt-tbl rt-tbls 28 nil)))
+         (and (pairp sp) (has (cdr sp) tgt)
+              (let ((req (get (cdr sp) tgt)))
+                (fx= (fxand (fxand (fxshr (xav-fpm-t2-raw fpm) 16) 65535) req) req)))))))
 
 ;; Raw 60-bit `fpm[45]` word: bits `0..15` = tag-2 string GPRs (`t2`), bits `16..31` = unshifted tagged-val GPRs (`utv`),
 ;; bits `32..59` = unshifted tagged-val aligned frame slots `[rbp - 16 - 8*k]` (`k = 0..27`).

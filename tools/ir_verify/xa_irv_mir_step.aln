@@ -1029,9 +1029,10 @@
                        fpm1 ubnds um cd1) nil)))))))
 
 ;; Build the post-call MIR state for a verified returning call (`is-gc-call` / optional verifier IPRA summary).
-(def- xav-amir-call-post-st ((ins list) prev-ins (st xai-amir-st) (fn-name str) tgt (is-gc-call bool) meta-ngc rt-tbls
-                             (l2b xai-str-int-map) (code-lbls xai-str-set) (sw i64) (f4 i64) soffs1 (am1 i64) (b1 i64) (aux1 i64))
-  -> xai-amir-st
+(def- xav-amir-call-post-st ((ins list) prev-ins (st xai-amir-st) (fn-name str) (idx i64) tgt
+                             (is-gc-call bool) meta-ngc rt-tbls (l2b xai-str-int-map)
+                             (code-lbls xai-str-set) (sw i64) (f4 i64) soffs1 (am1 i64)
+                             (b1 i64) (aux1 i64)) -> xai-amir-st
   (let* ((rsp (at st 0)) (nslots (at st 1)) (vk (at st 5)) (rslots (at st 6))
          (nfx (at st 9)) (fpm (at st 10)) (ubnds (at st 11)) (um (at st 12))
          (framed (xav-flag-pm (at st 2) 1))
@@ -1119,10 +1120,8 @@
                           ((and is-user-call (not ipra-call-p) (not (equal tgt "rt_b_funcall"))) 262)
                           ((and is-user-call ipra-call-p) (fxand ipra-clr 262))
                           (t 0)))))
-             (nfpm1 (xav-amir-t2-step-call (if is-wrs keep 49160) tgt ret-u fpm
-                      (xav-amir-nz-step-call (if is-wrs keep 49160) fpm (xav-amir-hp-step-call tgt fpm nfpm0))))
-             (nfpm (let ((n43 (if (has nfpm1 43) (del nfpm1 43) nfpm1)))
-                     (if (has n43 44) (del n43 44) n43)))
+             (nfpm (xav-amir-t2-step-call (if is-wrs keep 49160) tgt
+                     (xav-amir-call-t2-ret-p tgt fpm fn-name idx rt-tbls) ret-u fpm nfpm0))
              (ncd (xav-amir-call-dead-cd (at st 13) tgt gset gclr))
              (nfl-call (let ((fc (xav-flag-clr f4 31232)))
                          (if (and is-user-call (not ipra-call-p)) (xav-flag-set fc 16384) fc))))
@@ -1259,7 +1258,8 @@
        (values nil st (cat fn-name "@" (str idx) ": "
                            (xav-amir-fpm-uncounted-gc-err fpm 0 nslots meta-ngc gc-lo))))
       ((not (equal perr "")) (values nil st perr))
-      (t (values t (xav-amir-call-post-st ins prev-ins st fn-name tgt is-gc-call meta-ngc rt-tbls l2b code-lbls sw f4 soffs1 am1 b1 aux1) nil)))))
+      (t (values t (xav-amir-call-post-st ins prev-ins st fn-name idx tgt is-gc-call meta-ngc
+                     rt-tbls l2b code-lbls sw f4 soffs1 am1 b1 aux1) nil)))))
 
 ;; Post-call slot-13 word: a user call marks every caller-saved GPR it may leave behind (`gset`) dead and any other
 ;; call keeps the dead marks of registers it does not return (`gclr`); a multi-value count set or published before
