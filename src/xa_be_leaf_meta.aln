@@ -1494,7 +1494,7 @@
       (cond ((or (equal df "avx2-fma") (equal df "avx512vl-dq")) 1)
             ((equal df "f16c") 2) ((equal df "sse41") 4) (t 0)))))
 
-;; Return `(cons fbit arm)` (`arm` in `1..2`) when `blk` ends strictly in `l.cpu.has` [+ single-use `l.ne/l.eq 0`] + zero-arg `br`.
+;; Return `(cons fbit arm)` (`arm` in `1..2`) when `blk` ends strictly in `l.cpu.has` [+ single-use `l.ne/l.eq 0`] + `br` (with or without `blk-ref` args).
 (def- xa-be-x64-fpx-h-guard-fact (blk uses)
   (let* ((tm (xa-air-blk-term blk))
          (as (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "br")) (xa-air-term-args tm) nil))
@@ -1502,8 +1502,8 @@
          (ni (vec-len iv)))
     (if (or (not (fx= (xa-list-len as) 3)) (fx< ni 1)
             (not (eq (xa-air-v-op-tag (nth 0 as)) 'var))
-            (not (eq (xa-air-v-op-tag (nth 1 as)) 'blk-ref)) (not (null (nth 2 (nth 1 as))))
-            (not (eq (xa-air-v-op-tag (nth 2 as)) 'blk-ref)) (not (null (nth 2 (nth 2 as)))))
+            (not (eq (xa-air-v-op-tag (nth 1 as)) 'blk-ref))
+            (not (eq (xa-air-v-op-tag (nth 2 as)) 'blk-ref)))
       nil
       (let* ((cv (xa-air-v-op-arg1 (nth 0 as)))
              (last (vec-ref iv (fx- ni 1)))

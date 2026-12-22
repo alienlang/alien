@@ -2567,13 +2567,14 @@
 (def- xa-be-a64-w256-mem-p ((x i64) ys)
   (cond ((null ys) nil) ((fx= x (car ys)) t) (t (xa-be-a64-w256-mem-p x (cdr ys)))))
 
-;; True when `insts[i..n)` contains at least one `v.zeroupper` and no other `v.*` ops (allows scalar `_r5ub_*` unbox).
+;; True when `insts[i..n)` contains at least one `v.zeroupper` and no other `v.*` ops except narrow `v.extract`.
 (def xa-be-a64-w256-vz-ovl-insts-p (insts (i i64) (n i64) seen)
   (if (fx>= i n)
     seen
     (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i)))))
       (cond
         ((equal op "v.zeroupper") (xa-be-a64-w256-vz-ovl-insts-p insts (fx+ i 1) n t))
+        ((equal op "v.extract") (xa-be-a64-w256-vz-ovl-insts-p insts (fx+ i 1) n seen))
         ((and (fx>= (len op) 2) (string-eq-at op 0 "v.")) nil)
         (t (xa-be-a64-w256-vz-ovl-insts-p insts (fx+ i 1) n seen))))))
 
@@ -2753,10 +2754,69 @@
                  (t vqm))))
       (xa-be-a64-fq-scan-insts insts (fx+ i 1) n s1 v1))))
 
-;; Scan all blocks `blocks[b..nb)` in order to build `(sqm . vqm)` of guaranteed-quiet `f32`/`(vec f32 4)` defs.
+;; Mark `(vec f32 4)` block params whose every incoming edge arg is quiet in `vqm` (or self) as quiet.
+(def- xa-be-a64-fq-param-edges (ops bmap vqm bad)
+  (if (null ops) bad
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let ((ps (get bmap (str (xa-air-v-op-arg1 o)))))
+           (xa-be-a64-fq-param-edges (cdr ops) bmap vqm
+             (if (null ps) bad (xa-be-a64-fq-check-pargs ps (nth 2 o) vqm bad)))))
+        ((eq tg 'sw-arm) (xa-be-a64-fq-param-edges (cons (nth 2 o) (cdr ops)) bmap vqm bad))
+        (t (xa-be-a64-fq-param-edges (cdr ops) bmap vqm bad))))))
+
+;; Record any `(vec f32 4)` param receiving a non-quiet non-self edge argument into `bad`.
+(def- xa-be-a64-fq-check-pargs (ps as vqm bad)
+  (if (or (null ps) (null as)) bad
+    (let* ((p (car ps)) (pn (xa-air-v-param-name p)) (a (car as))
+           (ok (or (not (xa-be-a64-fq-vf32-p (xa-air-v-param-type p)))
+                   (and (pairp a) (eq (xa-air-v-op-tag a) 'var)
+                        (let ((vn (xa-air-v-op-arg1 a))) (or (equal vn pn) (has vqm vn)))))))
+      (xa-be-a64-fq-check-pargs (cdr ps) (cdr as) vqm (if ok bad (put bad pn t))))))
+
+;; Add all non-bad `(vec f32 4)` params across `blocks[b..nb)` into `vqm`.
+(def- xa-be-a64-fq-mark-qps ((blocks vec) (b i64) (nb i64) bad vqm)
+  (if (fx>= b nb) vqm
+    (xa-be-a64-fq-mark-qps blocks (fx+ b 1) nb bad
+      (xa-be-a64-fq-mark-ps1 (xa-air-blk-params (vec-ref blocks b)) bad vqm))))
+
+;; Add non-bad `(vec f32 4)` params from `ps` into `vqm`.
+(def- xa-be-a64-fq-mark-ps1 (ps bad vqm)
+  (if (null ps) vqm
+    (let* ((p (car ps)) (pn (xa-air-v-param-name p)))
+      (xa-be-a64-fq-mark-ps1 (cdr ps) bad
+        (if (and (xa-be-a64-fq-vf32-p (xa-air-v-param-type p)) (not (has bad pn))) (put vqm pn t) vqm)))))
+
+;; Collect `blk-name -> params` and scan terminator edges against `vqm` to mark quiet `(vec f32 4)` block params.
+(def- xa-be-a64-fq-quiet-params ((blocks vec) (nb i64) vqm)
+  (let* ((bm (xa-be-a64-fq-bmap blocks 1 nb (map))))
+    (if (fx= (map-len bm) 0) vqm
+      (let ((bad (xa-be-a64-fq-scan-edges blocks 0 nb bm vqm (map))))
+        (xa-be-a64-fq-mark-qps blocks 1 nb bad vqm)))))
+
+;; Build `blk-name -> params` only for non-entry blocks carrying at least one `(vec f32 4)` param.
+(def- xa-be-a64-fq-bmap ((blocks vec) (b i64) (nb i64) m)
+  (if (fx>= b nb) m
+    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)))
+      (xa-be-a64-fq-bmap blocks (fx+ b 1) nb
+        (if (xa-be-a64-fq-has-vf32-p ps) (put m (str (xa-air-blk-name blk)) ps) m)))))
+
+;; True when `ps` contains any `(vec f32 4)` parameter.
+(def- xa-be-a64-fq-has-vf32-p (ps) -> bool
+  (cond ((null ps) nil) ((xa-be-a64-fq-vf32-p (xa-air-v-param-type (car ps))) t) (t (xa-be-a64-fq-has-vf32-p (cdr ps)))))
+
+;; Scan all terminators of `blocks[b..nb)` recording non-quiet `(vec f32 4)` param args into `bad`.
+(def- xa-be-a64-fq-scan-edges ((blocks vec) (b i64) (nb i64) bm vqm bad)
+  (if (fx>= b nb) bad
+    (let ((tm (xa-air-blk-term (vec-ref blocks b))))
+      (xa-be-a64-fq-scan-edges blocks (fx+ b 1) nb bm vqm
+        (if (null tm) bad (xa-be-a64-fq-param-edges (xa-air-term-args tm) bm vqm bad))))))
+
+;; Scan all blocks `blocks[b..nb)` in order to build `vqm` of guaranteed-quiet `(vec f32 4)` defs and params.
 (def- xa-be-a64-fq-scan-blks (blocks (b i64) (nb i64) sqm vqm)
   (if (fx>= b nb)
-    vqm
+    (xa-be-a64-fq-quiet-params blocks nb vqm)
     (let* ((insts (xa-air-blk-insts (vec-ref blocks b)))
            (r (xa-be-a64-fq-scan-insts insts 0 (vec-len insts) sqm vqm)))
       (xa-be-a64-fq-scan-blks blocks (fx+ b 1) nb (car r) (cdr r)))))
