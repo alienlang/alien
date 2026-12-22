@@ -9,6 +9,7 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import ml.cabi_harness :as ch)
 
 ;; Reports a failed check and aborts.
 (def- check! ((label str) (ok bool)) -> bool
@@ -140,6 +141,7 @@
          (_mk (sh/exec-cmd (list "mkdir" "-p" lib-dir) ""))
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
          (mock-cu (sh/path-join lib-dir "libmock_cuda.so"))
+         (mock-nc-o (sh/path-join tmp "mock_libnccl_fs.o"))
          (mock-nc (sh/path-join tmp "mock_libnccl.so"))
          (hlp-c (sh/path-join tmp "qd_test_helper.c"))
          (hlp-so (sh/path-join lib-dir "libqd_test_helper.so"))
@@ -151,36 +153,49 @@
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (ok0 (if (fx= (at ov 0) 0) t (progn (print (cat "[FAIL] emit PTX overlays: " (at ov 2))) nil)))
-         (ok1 (and ok0
+         (dlp-o (sh/path-join pdir "rt_dlpack_leaves.o"))
+         (dw-o (sh/path-join pdir "rt_dw_stream_leaves.o"))
+         (ok-lf (and ok0
+                     (run-step! "compile freestanding rt_lib leaves"
+                                (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                      "--alien" alien-bin "--out-dir" pdir)
+                                nil nil)))
+         (ok1 (and ok-lf
                    (run-step! "build libalien_ml_rt.so"
                               (append (list cc "-O2")
                                       (append (c-flags)
                                               (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir)
                                                             "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                            "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
+                                                            "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
                                                       (c-libs))))
                               nil nil)))
          (ok2 (run-step! "build libmock_cuda.so"
                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
                          nil nil))
-         (ok3 (run-step! "build mock_libnccl.so"
-                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libnccl.c" "-o" mock-nc "-lm")
-                         nil nil))
+         (target (ch/host-target))
+         (ok3a (run-step! "build mock_libnccl_fs.o"
+                          (list alien-bin "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                                "--lib-dir" "lib" "--out-obj" mock-nc-o "--file" "ext/ml/kernels/mock_libnccl_fs.aln")
+                          nil nil))
+         (ok3 (and ok3a
+                   (run-step! "build mock_libnccl.so"
+                              (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                    "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libnccl.c" mock-nc-o "-o" mock-nc "-lm")
+                              nil nil)))
          (ok3b (run-step! "build libqd_test_helper.so"
                           (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                 "-fPIC" "-shared" hlp-c "-o" hlp-so "-ldl")
                           nil nil))
          (ok4a (run-step! "compile Pure-Alien m15_quant_dist_cabi_test.aln"
-                          (list alien-bin "-O2" "--lib-dir" "lib"
+                          (list alien-bin "--target" target "-O2" "--lib-dir" "lib"
                                 "--file" "tests/ml/m15_quant_dist_cabi_test.aln"
                                 "--out-obj" test-obj)
                           nil nil))
          (ok4 (and ok4a
                    (run-step! "link Pure-Alien m15_quant_dist_cabi_test"
                               (append (list cc test-obj
-                                            "-L" lib-dir "-lalien_ml_rt" "-lqd_test_helper"
+                                            (sh/path-join lib-dir "libalien_ml_rt.so") hlp-so
                                             (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
                                       (c-libs))
                               nil nil))))
@@ -290,19 +305,27 @@
       "  0)")
     "\n"))
 
-;; Compiles and executes the Alien --link-exe driver testing rtf-quant-matmul and ml.cuda_dist_ffi.
-(def- run-alien-driver! ((alien-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+;; Compiles and executes the Alien driver testing rtf-quant-matmul and ml.cuda_dist_ffi.
+(def- run-alien-driver! ((cc str) (alien-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src (sh/path-join tmp "m15_quant_dist_ffi_driver.aln"))
+         (obj (sh/path-join tmp "m15_quant_dist_ffi_driver.o"))
          (bin (sh/path-join tmp "m15_quant_dist_ffi_driver"))
          (_w (write-file src (alien-driver-source)))
-         (ok1 (run-step! "compile Alien --link-exe driver (rtf-quant-matmul + ml.cuda_dist_ffi)"
-                         (list alien-bin "--lib-dir" "lib" "--file" src
-                               "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir)
-                         nil nil))
+         (ok1a (run-step! "compile Alien driver obj (rtf-quant-matmul + ml.cuda_dist_ffi)"
+                          (list alien-bin "--target" (ch/host-target) "--lib-dir" "lib" "--file" src
+                                "--out-obj" obj)
+                          nil nil))
+         (ok1 (and ok1a
+                   (run-step! "link Alien driver (rtf-quant-matmul + ml.cuda_dist_ffi)"
+                              (append (list cc obj (sh/path-join lib-dir "libalien_ml_rt.so")
+                                            (cat "-Wl,-rpath," lib-dir) "-o" bin)
+                                      (c-libs))
+                              nil nil)))
          (ok2 (and ok1
                    (run-step! "run Alien rtf-quant-matmul + ml.cuda_dist_ffi end-to-end driver"
                               (list bin)
-                              (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                              (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir))
+                                    (cons "DYLD_LIBRARY_PATH" (prepend-ld lib-dir)))
                               t))))
     ok2))
 
@@ -579,12 +602,15 @@
 (def- run-fp4-b128-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !exec !try)
   (let* ((cpath (sh/path-join tmp "fp4_b128_guards.c"))
          (bpath (sh/path-join tmp "fp4_b128_guards"))
+         (pdir (sh/realpath tmp))
+         (dlp-o (sh/path-join pdir "rt_dlpack_leaves.o"))
+         (dw-o (sh/path-join pdir "rt_dw_stream_leaves.o"))
          (_w (write-file cpath (cat (fp4-b128-c-src-p1) (fp4-b128-c-src-p2))))
          (ok1 (run-step! "compile FP4/Br=128/wide-RMSNorm C11 guard probe"
                          (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
                                "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                               (cat "-I" (sh/realpath tmp)) "-Iext/ml"
-                               cpath "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c"
+                               (cat "-I" pdir) "-Iext/ml"
+                               cpath "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c" dlp-o dw-o
                                "-o" bpath "-lpthread" "-ldl" "-lm")
                          nil nil)))
     (and ok1 (run-step! "run FP4/Br=128/wide-RMSNorm C11 guard probe" (list bpath) nil nil))))
@@ -616,7 +642,7 @@
                                         (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir))
                                               (cons "QD_TEST_TMPDIR" tmp))
                                         t)))
-                  (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp)))
+                  (ok-aln (and ok-c (run-alien-driver! cc alien-bin lib-dir tmp)))
                   (ok-fp4 (and ok-aln (run-nvfp4-mxfp4-c-guards! cc tmp)))
                   (ok-dma (and ok-fp4 (run-shm-dma-flux-pt-c-guards! cc tmp)))
                   (ok-b128 (and ok-dma (run-fp4-b128-c-guards! cc tmp))))

@@ -133,7 +133,7 @@ static inline bool rs_config(int argc, char **argv, RsConfig *cfg) {
         else if (opt == 9) c.ckpt_save = value;
         else c.out_json = value;
     }
-    if (c.warmup > UINT32_MAX - c.steps) return false;
+    if (c.steps >= (1u << 30) || c.warmup > UINT32_MAX - c.steps) return false;
     *cfg = c;
     return true;
 }

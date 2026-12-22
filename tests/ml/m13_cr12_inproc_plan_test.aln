@@ -489,14 +489,18 @@
              (ov (rb/emit-ptx-overlays-into repo tmp "all"))
              (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
              (ov-flags (cdr ov))
+             (lr (sh/exec-cmd (list (sh/path-join repo "build/alien-run") "--lib-dir" (sh/path-join repo "lib")
+                                    (sh/path-join repo "ext/ml/build_rt_lib_leaves.aln") "--repo" repo "--out-dir" tmp) ""))
+             (_lr (check (cat "compile freestanding rt_lib leaves: " (at lr 2)) (fx= (at lr 0) 0)))
+             (leaves (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o")))
              (jobs0 (list
                       (vec "libalien_ml_rt.so"
                            (append (list cc "-O3" "-march=native")
                                    (append (strict-flags)
                                            (append ov-flags
                                                    (append (list "-fPIC" "-shared" "-fvisibility=hidden"
-                                                                 (sh/path-join repo "ext/ml/alien_ml_rt_lib.c") "-o" so-path)
-                                                           (link-flags)))))
+                                                                 (sh/path-join repo "ext/ml/alien_ml_rt_lib.c"))
+                                                           (append leaves (append (list "-o" so-path) (link-flags)))))))
                            nil repo 300)
                       (vec "native_daemon"
                            (append (list cc "-O3" "-march=native")
@@ -530,9 +534,8 @@
                                                 (append (strict-flags)
                                                         (append ov-flags
                                                                 (append (list "-I" repo c-src
-                                                                              (sh/path-join repo "ext/ml/alien_ml_rt_lib.c")
-                                                                              "-o" asan-bin)
-                                                                        (link-flags)))))
+                                                                              (sh/path-join repo "ext/ml/alien_ml_rt_lib.c"))
+                                                                        (append leaves (append (list "-o" asan-bin) (link-flags)))))))
                                         nil repo 300)))))
              (res (sh/run-parallel 4 jobs)))
         (verify-jobs res)

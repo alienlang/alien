@@ -109,13 +109,19 @@
                                                       (append (list "-DALIEN_ML_WITH_VULKAN" "ext/ml/alien_ml_rt.c")
                                                               (append (vk-srcs) (append (list "-o" rt-bin) (c-libs)))))))
                               nil "" nil)))
-         (ok2 (and ov-ok
+         (dlp-o (sh/path-join tmp "rt_dlpack_leaves.o"))
+         (dw-o (sh/path-join tmp "rt_dw_stream_leaves.o"))
+         (lf-ok (run-step! "compile freestanding rt_lib leaves"
+                           (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp)
+                           nil "" nil))
+         (ok2 (and ov-ok lf-ok
                    (run-step! "gcc -Wshadow libalien_ml_rt.so"
                               (append (list cc "-O2")
                                       (append (c-flags)
                                               (append ov-flags
                                                       (append (list "-DALIEN_ML_WITH_VULKAN" "-fPIC" "-shared"
-                                                                    "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c")
+                                                                    "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
+                                                                    dlp-o dw-o)
                                                               (append (vk-srcs) (append (list "-o" so-path) (c-libs)))))))
                               nil "" nil)))
          (ok3 (run-step! "gcc -Wshadow m11_inproc_gpu_ffi_harness"
@@ -142,13 +148,19 @@
            (ov-ok (eq (car ov) 'ok))
            (ov-flags (if ov-ok (cdr ov) nil))
            (_oe (if ov-ok t (print (cat "[FAIL] emit PTX overlays (san): " (str (cdr ov))))))
-           (b1 (and ov-ok
+           (dlp-o (sh/path-join tmp "rt_dlpack_leaves.o"))
+           (dw-o (sh/path-join tmp "rt_dw_stream_leaves.o"))
+           (lf-ok (run-step! "compile freestanding rt_lib leaves (san)"
+                             (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp)
+                             nil "" nil))
+           (b1 (and ov-ok lf-ok
                     (run-step! "san build libalien_ml_rt_asan.so"
                                (append (cons san-cc af)
                                        (append (c-flags)
                                                (append ov-flags
                                                        (append (list "-DALIEN_ML_WITH_VULKAN" "-fPIC" "-shared"
-                                                                     "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c")
+                                                                     "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
+                                                                     dlp-o dw-o)
                                                                (append (vk-srcs) (append (list "-o" asan-so) (c-libs)))))))
                                nil "" nil)))
            (b2 (run-step! "san build harness_asan"
@@ -159,13 +171,14 @@
                                                         "-l:libalien_ml_rt_asan.so" "-o" asan-bin)
                                                   (c-libs))))
                           nil "" nil))
-           (b3 (and ov-ok
+           (b3 (and ov-ok lf-ok
                     (run-step! "san build libalien_ml_rt_tsan.so"
                                (append (cons san-cc tf)
                                        (append (c-flags)
                                                (append ov-flags
                                                        (append (list "-DALIEN_ML_WITH_VULKAN" "-fPIC" "-shared"
-                                                                     "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c")
+                                                                     "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c"
+                                                                     dlp-o dw-o)
                                                                (append (vk-srcs) (append (list "-o" tsan-so) (c-libs)))))))
                                nil "" nil)))
            (b4 (run-step! "san build harness_tsan"

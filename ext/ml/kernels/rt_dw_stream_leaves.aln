@@ -1,0 +1,780 @@
+;;; ext/ml/kernels/rt_dw_stream_leaves.aln -- Zero-UND --lib --freestanding
+;;; C-ABI core leaves for ext/ml/rt_dw_stream.c (zero GC, zero libc, zero TC).
+;;; Safe on dw_produce / dw_upload pthreads across x86-64 and AArch64.
+;;; Every loop operates exclusively on unboxed fixnums / raw 32-bit loads so
+;;; zero scratch-arena slots are consumed even for millions of >= 2^60 IDs.
+;;;
+;;; Struct layouts pinned by _Static_assert in ext/ml/rt_dw_stream.c:
+;;;   rt_dw_stream_config_t (96B):
+;;;     +0:batch_size(u32) +4:d_dense(u32) +8:n_tables(u32) +12:n_uhm_seqs(u32)
+;;;     +16:uhm_max_len(u32) +20:n_task_labels(u32) +24:backend(u32) +28:repeat(u32)
+;;;     +32:sparse_offset_dtype(i32) +40:max_sparse_ids(u64) +48:max_uhm_ids(u64)
+;;;     +56:max_frame_bytes(u64) +64:table_rows(ptr) +72:hash_seed(u64)
+;;;     +80:mean(ptr) +88:inv_std(ptr)
+;;;   Plan block inside rt_dw_stream (240B starting at input_layout):
+;;;     +0..+63:input_layout(at[7],bytes) +64..+127:output_layout(at[7],bytes)
+;;;     +128..+191:stage_layout(at[7],bytes) +192:dense +200:sparse_rows
+;;;     +208:uhm_rows +216:uhm_cells +224:labels +232:offset_width(u32)
+;;;   DwHost (24B): +0:data(ptr) +8:sparse_ids(u64) +16:uhm_ids(u64)
+;;;   rt_dw_gpu_slab_t (272B):
+;;;     +0:base +8:bytes +16:sequence +24..+64:d_dense_bf16..d_weights
+;;;     +72..+119:offsets[6] +120..+263:args[6](24B each) +264:backend(u32)
+
+;; ---------------------------------------------------------------------------
+;; 64-bit integer & chunked raw memory primitives
+;; ---------------------------------------------------------------------------
+
+;; Combines unsigned 32-bit high and low halves into a full 64-bit u64 value.
+(def- u64-hi-lo ((hi i64) (lo i64)) -> int
+  (u64-or (u64-shl hi 32) lo))
+
+;; Reinterprets unsigned 32-bit high/low IEEE-754 bit halves as an f64 value.
+(def- f64-from-hi-lo ((hi i64) (lo i64)) -> f64
+  (bits->f64 (u64-hi-lo hi lo)))
+
+;; Returns UINT64_MAX / SIZE_MAX (0xffffffffffffffff).
+(def- u64-size-max () -> int
+  (u64- 0 1))
+
+;; Returns INT64_MAX / PTRDIFF_MAX (0x7fffffffffffffff).
+(def- u64-ptrdiff-max () -> int
+  (u64-hi-lo 2147483647 4294967295))
+
+;; Returns DW_MAX_TENSOR_BYTES (64 GiB = 64 << 30).
+(def- u64-max-tensor-bytes () -> int
+  (u64-shl 64 30))
+
+;; Returns DW_MAX_TENSOR_BYTES / 8 (8 Gi elements).
+(def- u64-max-tensor-words () -> int
+  (u64-shl 8 30))
+
+;; Narrows a guaranteed bounded u64 (< 2^59) to i64 without arena allocation.
+(def- u64->fx ((v int)) -> i64
+  (let ((x (u64->i64 v)))
+    (if (fixnump x) x 0)))
+
+;; Reads an unboxed bounded (< 2^59) little-endian u64 from p + off via two u32 loads (0 arena boxing).
+(def- read-bounded-u64 ((p int) (off i64)) -> i64 !ffi
+  (let ((lo (ffi-read-u32 p off))
+        (hi (ffi-read-u32 p (fx+ off 4))))
+    (fxor (fxshl hi 32) lo)))
+
+;; Writes a non-negative fixnum (< 2^59) as a little-endian u64 via two i32 stores (0 arena boxing).
+(def- write-bounded-u64! ((p int) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-i32 p off (fxand v 4294967295))
+  (ffi-write-i32 p (fx+ off 4) (fxshr v 32))
+  0)
+
+;; Chunked memcpy supporting arbitrary u64 spans (up to 64 GiB) via 128 MiB freestanding slices.
+(def- memcpy-chunked! ((dst int) (src int) (n int)) -> i64 !ffi
+  (if (u64= n 0)
+    0
+    (let ((chunk (if (u64> n 134217728) 134217728 n)))
+      (ffi-memcpy dst src chunk)
+      (memcpy-chunked! (u64+ dst chunk) (u64+ src chunk) (u64- n chunk)))))
+
+;; Chunked memset supporting arbitrary u64 spans (up to 64 GiB) via 128 MiB freestanding slices.
+(def- memset-chunked! ((dst int) (b i64) (n int)) -> i64 !ffi
+  (if (u64= n 0)
+    0
+    (let ((chunk (if (u64> n 134217728) 134217728 n)))
+      (ffi-memset dst b chunk)
+      (memset-chunked! (u64+ dst chunk) b (u64- n chunk)))))
+
+;; True iff IEEE-754 binary32 bit pattern is finite (exponent bits != 0xff).
+(def- f32-finite-p ((bits i64)) -> bool
+  (not (fx= (fxand bits 2139095040) 2139095040)))
+
+;; ---------------------------------------------------------------------------
+;; Exact IEEE-754 soft-FMA, dw_log1p, and dense BF16 reference
+;; ---------------------------------------------------------------------------
+
+;; Boldo-Melquiond round-to-odd for an exact TwoSum pair (r_hi, r_lo).
+(def- rto-sum ((r-hi f64) (r-lo f64)) -> f64
+  (if (f64= r-lo 0.0)
+    r-hi
+    (let ((rb (f64->bits r-hi)))
+      (if (u64= (u64-and rb 1) 1)
+        r-hi
+        (let ((same (u64= (u64-shr (u64-xor rb (f64->bits r-lo)) 63) 0)))
+          (bits->f64 (if same (u64+ rb 1) (u64- rb 1))))))))
+
+;; Correctly-rounded IEEE-754 fma(a, b, c) for bounded normal operands (zero overflow/underflow).
+(def- soft-fma ((a f64) (b f64) (c f64)) -> f64
+  (let* ((split 134217729.0)
+         (ca (f64* split a))
+         (ahi (f64- ca (f64- ca a)))
+         (alo (f64- a ahi))
+         (cb (f64* split b))
+         (bhi (f64- cb (f64- cb b)))
+         (blo (f64- b bhi))
+         (p (f64* a b))
+         (pe (f64+ (f64+ (f64+ (f64- (f64* ahi bhi) p) (f64* ahi blo))
+                         (f64* alo bhi))
+                   (f64* alo blo)))
+         (s (f64+ p c))
+         (v (f64- s p))
+         (se (f64+ (f64- p (f64- s v)) (f64- c v)))
+         (rhi (f64+ se pe))
+         (rv (f64- rhi se))
+         (rlo (f64+ (f64- se (f64- rhi rv)) (f64- pe rv))))
+    (f64+ s (rto-sum rhi rlo))))
+
+;; Evaluates the 10-term atanh Horner polynomial and adds exponent * ln(2) matching PTX dw_stream_dense_preproc_bf16.
+(def- dw-log1p-poly ((t-val f64) (exp i64)) -> f64
+  (let* ((t2 (f64* t-val t-val))
+         (s0 (f64-from-hi-lo 1068167814 3164712744))
+         (s1 (soft-fma s0 t2 (f64-from-hi-lo 1068375582 505290270)))
+         (s2 (soft-fma s1 t2 (f64-from-hi-lo 1068568849 286331153)))
+         (s3 (soft-fma s2 t2 (f64-from-hi-lo 1068740923 330382100)))
+         (s4 (soft-fma s3 t2 (f64-from-hi-lo 1068975569 1952257862)))
+         (s5 (soft-fma s4 t2 (f64-from-hi-lo 1069314503 477218588)))
+         (s6 (soft-fma s5 t2 (f64-from-hi-lo 1069697316 2454267026)))
+         (s7 (soft-fma s6 t2 (f64-from-hi-lo 1070176665 2576980378)))
+         (s8 (soft-fma s7 t2 (f64-from-hi-lo 1070945621 1431655765)))
+         (s9 (soft-fma s8 t2 1.0))
+         (ln2 (f64-from-hi-lo 1072049730 4277811695)))
+    (soft-fma (f64 exp) ln2 (f64* (f64* 2.0 t-val) s9))))
+
+;; Computes log1p(x) for x in [0.0, 1000000.0] using exact PTX range reduction and atanh Horner series.
+(def- dw-log1p ((x f64)) -> f64
+  (if (f64< x 0.5)
+    (dw-log1p-poly (f64/ x (f64+ 2.0 x)) 0)
+    (let* ((y (f64+ 1.0 x))
+           (yb (f64->bits y))
+           (e0 (fx- (u64->fx (u64-shr yb 52)) 1023))
+           (mb (u64-or (u64-and yb 4503599627370495) (u64-shl 1072693248 32)))
+           (m0 (bits->f64 mb))
+           (sqrt2 (f64-from-hi-lo 1073127582 1719614413))
+           (hi (f64> m0 sqrt2))
+           (m (if hi (f64* m0 0.5) m0))
+           (exp (if hi (fx+ e0 1) e0)))
+      (dw-log1p-poly (f64/ (f64- m 1.0) (f64+ m 1.0)) exp))))
+
+;; Scalar dense preprocessor: impute non-finite, clamp [0, 1e6], log1p, normalize, clamp [-10, 10], BF16 RNE.
+(def dw-fs-dense-bits ((xb i64) (mb i64) (ib i64)) -> i64
+  (let* ((x0 (if (f32-finite-p xb) (f32-bits->f64 xb) 0.0))
+         (x1 (cond ((f64< x0 0.0) 0.0) ((f64> x0 1000000.0) 1000000.0) (t x0)))
+         (logged (f32-bits->f64 (f64->f32-bits (dw-log1p x1))))
+         (diff (f32-bits->f64 (f64->f32-bits (f64- logged (f32-bits->f64 mb)))))
+         (scaled (f32-bits->f64 (f64->f32-bits (f64* diff (f32-bits->f64 ib)))))
+         (clipped (cond
+                    ((not (f64= scaled scaled)) -10.0)
+                    ((f64< scaled -10.0) -10.0)
+                    ((f64> scaled 10.0) 10.0)
+                    (t scaled)))
+         (bits (f64->f32-bits clipped)))
+    (fxand (fxshr (fx+ (fx+ bits 32767) (fxand (fxshr bits 16) 1)) 16) 65535)))
+
+;; C-ABI export: dw_fs_dense_bits.
+(export-c "dw_fs_dense_bits" dw-fs-dense-bits ((xb u32) (mb u32) (ib u32)) -> u32)
+
+;; ---------------------------------------------------------------------------
+;; Scalar hash (unboxed 64-bit) and UHM truncation/padding references
+;; ---------------------------------------------------------------------------
+
+;; MurmurHash3 fmix64 modulo rows (returning 0 when rows == 0 to prevent division-by-zero traps).
+(def dw-fs-hash-ref ((id int) (seed int) (rows int)) -> int
+  (if (u64= rows 0)
+    0
+    (let* ((c1 (u64-hi-lo 4283543511 3981806797))
+           (c2 (u64-hi-lo 3301882366 444984403))
+           (x0 (u64-xor id seed))
+           (x1 (u64* (u64-xor x0 (u64-shr x0 33)) c1))
+           (x2 (u64* (u64-xor x1 (u64-shr x1 33)) c2))
+           (x3 (u64-xor x2 (u64-shr x2 33))))
+      (u64-rem x3 rows))))
+
+;; C-ABI export: dw_fs_hash_ref.
+(export-c "dw_fs_hash_ref" dw-fs-hash-ref ((id u64) (seed u64) (rows u64)) -> u64)
+
+;; Unboxed 32-bit-limb helper: computes MurmurHash3 fmix64((id-hi<<32)|id-lo ^ (s-hi<<32)|s-lo) % ((r-hi<<32)|r-lo)
+;; and writes the 64-bit result into bkt-p + off without allocating any freestanding stack-arena slot.
+(def- hash-one-to-mem! ((bkt-p int) (off i64)
+                        (id-hi i64) (id-lo i64)
+                        (s-hi i64) (s-lo i64)
+                        (r-hi i64) (r-lo i64)) -> i64 !ffi
+  (let* ((id (u64-or (u64-shl id-hi 32) id-lo))
+         (seed (u64-or (u64-shl s-hi 32) s-lo))
+         (rows (u64-or (u64-shl r-hi 32) r-lo))
+         (h (if (and (fx= r-hi 0) (fx= r-lo 0))
+              (u64 0)
+              (let* ((c1 (u64-hi-lo 4283543511 3981806797))
+                     (c2 (u64-hi-lo 3301882366 444984403))
+                     (x0 (u64-xor id seed))
+                     (x1 (u64* (u64-xor x0 (u64-shr x0 33)) c1))
+                     (x2 (u64* (u64-xor x1 (u64-shr x1 33)) c2))
+                     (x3 (u64-xor x2 (u64-shr x2 33))))
+                (u64-rem x3 rows)))))
+    (ffi-write-i32 bkt-p off (u64->fx (u64-and h 4294967295)))
+    (ffi-write-i32 bkt-p (fx+ off 4) (u64->fx (u64-shr h 32)))
+    0))
+
+;; Copies the trailing min(ilen, max_len) int64 IDs into out and zero-pads remaining slots (chunked for > 256 MiB).
+(def dw-fs-uhm-ref ((out int) (max-len int) (ids int) (ilen int)) -> i64 !ffi
+  (let ((take (if (u64< ilen max-len) ilen max-len)))
+    (if (u64> take 0)
+      (memcpy-chunked! out (u64+ ids (u64-shl (u64- ilen take) 3)) (u64-shl take 3))
+      0)
+    (if (u64< take max-len)
+      (memset-chunked! (u64+ out (u64-shl take 3)) 0 (u64-shl (u64- max-len take) 3))
+      0)
+    0))
+
+;; C-ABI export: dw_fs_uhm_ref.
+(export-c "dw_fs_uhm_ref" dw-fs-uhm-ref
+  ((out c-ptr) (max_len u64) (ids c-ptr) (ilen u64)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Layout planning, options packing, and slot initialization
+;; ---------------------------------------------------------------------------
+
+;; Computes the packed options buffer size in bytes: (d_dense + n_tables) * 8.
+(def dw-fs-options-bytes ((d-dense i64) (n-tables i64)) -> int
+  (u64* (u64+ d-dense n-tables) 8))
+
+;; C-ABI export: dw_fs_options_bytes.
+(export-c "dw_fs_options_bytes" dw-fs-options-bytes ((d_dense u32) (n_tables u32)) -> u64)
+
+;; Packs mean[d_dense], inv_std[d_dense], and table_rows[n_tables] into the contiguous options buffer.
+(def dw-fs-pack-options ((options int) (cfg int)) -> i64 !ffi
+  (let* ((d-dense (ffi-read-u32 cfg 4))
+         (n-tables (ffi-read-u32 cfg 8))
+         (d-bytes (u64* d-dense 4)))
+    (if (fx> d-dense 0)
+      (progn
+        (memcpy-chunked! options (ffi-read-ptr cfg 80) d-bytes)
+        (memcpy-chunked! (u64+ options d-bytes) (ffi-read-ptr cfg 88) d-bytes))
+      0)
+    (if (fx> n-tables 0)
+      (memcpy-chunked! (u64+ options (u64* d-bytes 2)) (ffi-read-ptr cfg 64) (u64* n-tables 8))
+      0)
+    0))
+
+;; C-ABI export: dw_fs_pack_options.
+(export-c "dw_fs_pack_options" dw-fs-pack-options ((options c-ptr) (cfg c-ptr)) -> i32)
+
+;; Reserves a 256-byte-aligned slice for column col inside a 64-byte DwLayout, failing on overflow or > 64 GiB.
+(def- dw-layout-add! ((layout int) (col i64) (count int) (width i64)) -> bool !ffi
+  (let ((w-u64 (u64+ width 0)))
+    (if (not (u64= (u64-mulhi count w-u64) 0))
+      nil
+      (let* ((n (u64* count w-u64))
+             (bytes (ffi-read-u64 layout 56))
+             (lim (u64- (u64-ptrdiff-max) 256)))
+        (if (or (u64> n (u64-max-tensor-bytes)) (u64> bytes lim) (u64> n (u64- lim bytes)))
+          nil
+          (let ((aligned (u64-and (u64+ n 255) (u64-not 255))))
+            (ffi-write-u64 layout (fx* col 8) bytes)
+            (ffi-write-u64 layout 56 (u64+ bytes aligned))
+            t))))))
+
+;; Validates every table_rows[i] entry lies in [1, INT64_MAX] using raw u32 halves (0 arena boxing).
+(def- check-tables-loop ((rows-ptr int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((off (fx* i 8))
+           (lo (ffi-read-u32 rows-ptr off))
+           (hi (ffi-read-u32 rows-ptr (fx+ off 4))))
+      (if (or (fx>= hi 2147483648) (and (fx= hi 0) (fx= lo 0)))
+        nil
+        (check-tables-loop rows-ptr (fx+ i 1) n)))))
+
+;; Validates every mean[i] and inv_std[i] float entry is finite.
+(def- check-dense-loop ((mean-ptr int) (inv-ptr int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((and (f32-finite-p (ffi-read-u32 mean-ptr (fx* i 4)))
+          (f32-finite-p (ffi-read-u32 inv-ptr (fx* i 4))))
+     (check-dense-loop mean-ptr inv-ptr (fx+ i 1) n))
+    (t nil)))
+
+;; Populates input_layout, stage_layout, and output_layout inside plan; returns t if all fit.
+(def- dw-plan-layouts! ((plan int) (max-sparse int) (max-uhm int)) -> bool !ffi
+  (let* ((in-l plan)
+         (out-l (u64+ plan 64))
+         (st-l (u64+ plan 128))
+         (dense (ffi-read-u64 plan 192))
+         (srows1 (u64+ (ffi-read-u64 plan 200) 1))
+         (urows1 (u64+ (ffi-read-u64 plan 208) 1))
+         (ucells (ffi-read-u64 plan 216))
+         (labels (ffi-read-u64 plan 224))
+         (w (ffi-read-u32 plan 232)))
+    (and (dw-layout-add! in-l 0 dense 4)
+         (dw-layout-add! st-l 0 dense 4)
+         (dw-layout-add! in-l 1 srows1 w)
+         (dw-layout-add! in-l 2 max-sparse 8)
+         (dw-layout-add! st-l 2 max-sparse 8)
+         (dw-layout-add! in-l 3 urows1 8)
+         (dw-layout-add! st-l 3 urows1 8)
+         (dw-layout-add! in-l 4 max-uhm 8)
+         (dw-layout-add! st-l 4 max-uhm 8)
+         (dw-layout-add! in-l 5 labels 4)
+         (dw-layout-add! in-l 6 labels 4)
+         (dw-layout-add! out-l 0 dense 2)
+         (dw-layout-add! out-l 1 srows1 w)
+         (dw-layout-add! out-l 2 max-sparse 8)
+         (dw-layout-add! out-l 3 ucells 8)
+         (dw-layout-add! out-l 4 labels 4)
+         (dw-layout-add! out-l 5 labels 4))))
+
+;; Computes dimension products, layouts, and ring limits for dw-fs-plan after basic config checks pass.
+(def- dw-plan-dims ((plan int) (cfg int) (w i64)) -> i64 !ffi
+  (let* ((batch (u64+ (ffi-read-u32 cfg 0) 0))
+         (d-dense (ffi-read-u32 cfg 4))
+         (n-tables (ffi-read-u32 cfg 8))
+         (n-uhm (ffi-read-u32 cfg 12))
+         (uhm-len (u64+ (ffi-read-u32 cfg 16) 0))
+         (n-lbl (u64+ (ffi-read-u32 cfg 20) 0))
+         (max-sp (ffi-read-u64 cfg 40))
+         (max-uhm (ffi-read-u64 cfg 48))
+         (max-fr (ffi-read-u64 cfg 56))
+         (pmax (u64-ptrdiff-max))
+         (smax (u64-size-max))
+         (wlim (u64-max-tensor-words)))
+    (if (or (u64> max-fr pmax) (u64> max-uhm wlim) (u64> max-sp wlim)
+            (u64> (u64+ d-dense n-tables) wlim)
+            (and (fx= w 4) (u64> max-sp 2147483647))
+            (not (u64= (u64-mulhi batch d-dense) 0))
+            (not (u64= (u64-mulhi batch n-tables) 0))
+            (not (u64= (u64-mulhi batch n-uhm) 0))
+            (not (u64= (u64-mulhi batch n-lbl) 0)))
+      -4
+      (let* ((dense (u64* batch d-dense))
+             (srows (u64* batch n-tables))
+             (urows (u64* batch n-uhm))
+             (labels (u64* batch n-lbl)))
+        (if (or (u64= srows smax) (u64= urows smax)
+                (not (u64= (u64-mulhi urows uhm-len) 0)))
+          -4
+          (progn
+            (ffi-write-u64 plan 192 dense)
+            (ffi-write-u64 plan 200 srows)
+            (ffi-write-u64 plan 208 urows)
+            (ffi-write-u64 plan 216 (u64* urows uhm-len))
+            (ffi-write-u64 plan 224 labels)
+            (ffi-write-i32 plan 232 w)
+            (cond
+              ((or (not (dw-plan-layouts! plan max-sp max-uhm))
+                   (u64> (ffi-read-u64 plan 56) (u64-div pmax 3))
+                   (u64> (ffi-read-u64 plan 120) (u64-div pmax 2)))
+               -4)
+              ((and (check-tables-loop (ffi-read-ptr cfg 64) 0 n-tables)
+                    (check-dense-loop (ffi-read-ptr cfg 80) (ffi-read-ptr cfg 88) 0 d-dense))
+               0)
+              (t -1))))))))
+
+;; Validates rt_dw_stream_config_t and populates the 240-byte stream plan block.
+(def dw-fs-plan ((plan int) (cfg int)) -> i64 !ffi
+  (ffi-memset plan 0 240)
+  (let* ((batch (ffi-read-u32 cfg 0))
+         (d-dense (ffi-read-u32 cfg 4))
+         (n-tables (ffi-read-u32 cfg 8))
+         (n-uhm (ffi-read-u32 cfg 12))
+         (backend (ffi-read-u32 cfg 24))
+         (repeat (ffi-read-u32 cfg 28))
+         (sdtype (ffi-read-i32 cfg 32))
+         (max-sp (ffi-read-u64 cfg 40))
+         (max-uhm (ffi-read-u64 cfg 48))
+         (max-fr (ffi-read-u64 cfg 56))
+         (trows (ffi-read-ptr cfg 64))
+         (mean (ffi-read-ptr cfg 80))
+         (inv (ffi-read-ptr cfg 88)))
+    (if (or (fx= batch 0) (fx> backend 2) (fx> repeat 1)
+            (and (not (fx= sdtype 2)) (not (fx= sdtype 4)))
+            (and (fx> d-dense 0) (or (u64= mean 0) (u64= inv 0)))
+            (and (fx> n-tables 0) (u64= trows 0))
+            (and (fx= n-tables 0) (not (u64= max-sp 0)))
+            (and (fx= n-uhm 0) (not (u64= max-uhm 0)))
+            (u64< max-fr 120))
+      -1
+      (dw-plan-dims plan cfg (if (fx= sdtype 2) 4 8)))))
+
+;; C-ABI export: dw_fs_plan.
+(export-c "dw_fs_plan" dw-fs-plan ((plan c-ptr) (cfg c-ptr)) -> i32)
+
+;; Initializes host[0..2].data and output[0..1].view.{base,bytes,backend} pointers after ring allocation.
+(def dw-fs-init-slots ((plan int) (host-ring int) (slab-base int) (backend i64)
+                       (hosts int) (outputs int) (out-stride int)) -> i64 !ffi
+  (let* ((in-b (ffi-read-u64 plan 56))
+         (out-b (ffi-read-u64 plan 120)))
+    (ffi-write-ptr hosts 0 host-ring)
+    (ffi-write-ptr hosts 24 (u64+ host-ring in-b))
+    (ffi-write-ptr hosts 48 (u64+ host-ring (u64* in-b 2)))
+    (ffi-write-u64 outputs 0 slab-base)
+    (ffi-write-u64 outputs 8 out-b)
+    (ffi-write-i32 outputs 264 backend)
+    (let ((o1 (u64+ outputs out-stride)))
+      (ffi-write-u64 o1 0 (u64+ slab-base out-b))
+      (ffi-write-u64 o1 8 out-b)
+      (ffi-write-i32 o1 264 backend))
+    0))
+
+;; C-ABI export: dw_fs_init_slots.
+(export-c "dw_fs_init_slots" dw-fs-init-slots
+  ((plan c-ptr) (host_ring c-ptr) (slab_base u64) (backend u32)
+   (hosts c-ptr) (outputs c-ptr) (out_stride u64)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; ALDW v1 wire column decoding and index validation (zero loop arena boxing)
+;; ---------------------------------------------------------------------------
+
+;; Pulls bytes from src at pos into fixnum bit accumulator acc (< 2^40) until have >= bits; returns next pos.
+(def- bp-refill-pos ((bits i64) (have i64) (pos i64)) -> i64
+  (if (fx< have bits) (bp-refill-pos bits (fx+ have 8) (fx+ pos 1)) pos))
+
+;; Pulls bytes from src at pos into fixnum bit accumulator acc (< 2^40) until have >= bits; returns updated acc.
+(def- bp-refill-acc ((src int) (bits i64) (acc i64) (have i64) (pos i64)) -> i64 !ffi
+  (if (fx< have bits)
+    (bp-refill-acc src bits (fxor acc (fxshl (ffi-read-u8 src pos) have)) (fx+ have 8) (fx+ pos 1))
+    acc))
+
+;; Decodes count LSB-first bitpacked lanes of bit-width bits (1..32) into dst using pure unboxed fixnums.
+(def- bp-loop ((dst int) (count i64) (w i64) (bits i64) (mask i64)
+               (src int) (i i64) (pos i64) (acc i64) (have i64)) -> bool !ffi
+  (if (fx>= i count)
+    t
+    (let* ((acc1 (bp-refill-acc src bits acc have pos))
+           (pos1 (bp-refill-pos bits have pos))
+           (have1 (fx+ have (fx* (fx- pos1 pos) 8)))
+           (off (fx* i w))
+           (v (fxand acc1 mask)))
+      (ffi-write-i32 dst off v)
+      (if (fx= w 8) (ffi-write-i32 dst (fx+ off 4) 0) 0)
+      (bp-loop dst count w bits mask src (fx+ i 1) pos1
+               (fxshr acc1 bits) (fx- have1 bits)))))
+
+;; Validates header, exact byte length, and zero high padding bits, then unpacks a bitpacked column.
+(def- dw-decode-bits ((dst int) (count int) (w i64) (src int) (n int)) -> bool !ffi
+  (if (u64= n 0)
+    nil
+    (let ((bits (ffi-read-u8 src 0)))
+      (if (or (fx= bits 0) (fx> bits 32)
+              (u64> count (u64-div (u64- (u64-size-max) 7) bits)))
+        nil
+        (let* ((used (u64* count bits))
+               (plen (u64- n 1))
+               (need (u64-shr (u64+ used 7) 3))
+               (rem (fxand (u64->fx (u64-and used 7)) 7)))
+          (if (or (not (u64= plen need))
+                  (u64> count (u64-max-tensor-bytes))
+                  (and (not (fx= rem 0))
+                       (not (fx= (fxshr (ffi-read-u8 src (u64->fx plen)) rem) 0))))
+            nil
+            (bp-loop dst (u64->fx count) w bits (fx- (fxshl 1 bits) 1)
+                     (u64+ src 1) 0 0 0 0)))))))
+
+;; Writes rem copies of a 32-bit or 64-bit lane value (v-lo, v-hi) into dst starting at doff (0 arena boxing).
+(def- rle-fill-loop ((dst int) (doff i64) (w i64) (v-lo i64) (v-hi i64) (rem i64)) -> i64 !ffi
+  (if (fx<= rem 0)
+    0
+    (progn
+      (ffi-write-i32 dst doff v-lo)
+      (if (fx= w 8) (ffi-write-i32 dst (fx+ doff 4) v-hi) 0)
+      (rle-fill-loop dst (fx+ doff w) w v-lo v-hi (fx- rem 1)))))
+
+;; Decodes runs RLE (u32 count, lane) records from src starting at soff using raw u32 halves (0 arena boxing).
+(def- rle-runs-loop ((dst int) (doff i64) (rem-cnt i64) (w i64) (rec-sz i64)
+                     (src int) (soff i64) (runs i64)) -> bool !ffi
+  (if (fx<= runs 0)
+    (fx= rem-cnt 0)
+    (let ((run (ffi-read-u32 src soff)))
+      (if (or (fx= run 0) (fx> run rem-cnt))
+        nil
+        (let ((v-lo (ffi-read-u32 src (fx+ soff 4)))
+              (v-hi (if (fx= w 8) (ffi-read-u32 src (fx+ soff 8)) 0)))
+          (rle-fill-loop dst doff w v-lo v-hi run)
+          (rle-runs-loop dst (fx+ doff (fx* run w)) (fx- rem-cnt run) w rec-sz
+                         src (fx+ soff rec-sz) (fx- runs 1)))))))
+
+;; Validates and decodes an RLE-encoded column (u32 run_count + (u32 count, lane) records).
+(def- dw-decode-rle ((dst int) (count int) (w i64) (src int) (n int)) -> bool !ffi
+  (if (or (u64< n 4) (and (not (fx= w 4)) (not (fx= w 8))))
+    nil
+    (let* ((rec-sz (fx+ 4 w))
+           (body (u64- n 4)))
+      (if (not (u64= (u64-rem body rec-sz) 0))
+        nil
+        (let ((runs (u64-div body rec-sz)))
+          (if (or (not (u64= (u64+ (ffi-read-u32 src 0) 0) runs))
+                  (u64> runs count)
+                  (u64> count (u64-max-tensor-bytes)))
+            nil
+            (rle-runs-loop dst 0 (u64->fx count) w rec-sz src 4 (u64->fx runs))))))))
+
+;; Decodes one ALDW column (RAW=0, RLE=1, BITPACK=4) into dst with exact length, chunking, and pointer guards.
+(def dw-fs-decode-column ((dst int) (count int) (w i64) (tag i64) (is-float i64)
+                          (src int) (n int)) -> i64 !ffi
+  (cond
+    ((fx= tag 0)
+     (cond
+       ((or (fx= w 0) (not (u64= (u64-mulhi count w) 0)) (not (u64= n (u64* count w))))
+        0)
+       ((u64= n 0) 1)
+       ((or (u64= dst 0) (u64= src 0)) 0)
+       (t (progn (memcpy-chunked! dst src n) 1))))
+    ((fx= tag 4)
+     (cond
+       ((or (not (fx= is-float 0)) (u64= src 0) (and (u64> count 0) (u64= dst 0)))
+        0)
+       ((dw-decode-bits dst count w src n) 1)
+       (t 0)))
+    ((fx= tag 1)
+     (cond
+       ((or (u64= src 0) (and (u64> count 0) (u64= dst 0))) 0)
+       ((dw-decode-rle dst count w src n) 1)
+       (t 0)))
+    (t 0)))
+
+;; C-ABI export: dw_fs_decode_column.
+(export-c "dw_fs_decode_column" dw-fs-decode-column
+  ((dst c-ptr) (count u64) (width u32) (tag u32) (is_float i32) (src c-ptr) (n u64)) -> i32)
+
+;; Verifies monotonic CSR sparse offsets in indices[0..rows] ending at sentinel sparse (0 arena boxing).
+(def- check-sparse-offs-loop ((indices int) (w i64) (i i64) (rows i64)
+                              (prev i64) (sparse i64)) -> bool !ffi
+  (if (fx> i rows)
+    (fx= prev sparse)
+    (let* ((off (fx* i w))
+           (lo (ffi-read-u32 indices off))
+           (hi (if (fx= w 8) (ffi-read-u32 indices (fx+ off 4)) 0)))
+      (if (fx>= hi 16777216)
+        nil
+        (let ((next (fxor (fxshl hi 32) lo)))
+          (if (or (fx< next prev) (fx> next sparse))
+            nil
+            (check-sparse-offs-loop indices w (fx+ i 1) rows next sparse)))))))
+
+;; Expands u32 UHM lengths in lens backwards into a u64 prefix-sum array ending at uhm (0 arena boxing).
+(def- expand-uhm-lens-loop ((lens int) (i i64) (left i64)) -> bool !ffi
+  (if (fx= i 0)
+    (if (fx= left 0) (progn (write-bounded-u64! lens 0 0) t) nil)
+    (let ((l (ffi-read-u32 lens (fx* (fx- i 1) 4))))
+      (if (or (fx> l 2147483647) (fx> l left))
+        nil
+        (progn
+          (write-bounded-u64! lens (fx* i 8) left)
+          (expand-uhm-lens-loop lens (fx- i 1) (fx- left l)))))))
+
+;; Validates CSR sparse offsets and UHM lengths in cached scratch, then copies them to host staging.
+(def- dw-indices! ((plan int) (indices int) (hdata int) (sparse i64) (uhm i64)) -> bool !ffi
+  (let* ((w (ffi-read-u32 plan 232))
+         (srows (read-bounded-u64 plan 200))
+         (urows (read-bounded-u64 plan 208))
+         (z-lo (ffi-read-u32 indices 0))
+         (z-hi (if (fx= w 8) (ffi-read-u32 indices 4) 0)))
+    (cond
+      ((or (not (fx= z-lo 0)) (not (fx= z-hi 0))) nil)
+      ((not (check-sparse-offs-loop indices w 1 srows 0 sparse)) nil)
+      (t
+       (let* ((sp-bytes (fx* (fx+ srows 1) w))
+              (lens (u64+ indices sp-bytes)))
+         (if (not (expand-uhm-lens-loop lens urows uhm))
+           nil
+           (progn
+             (memcpy-chunked! (u64+ hdata (ffi-read-u64 plan 8)) indices (u64+ sp-bytes 0))
+             (memcpy-chunked! (u64+ hdata (ffi-read-u64 plan 24)) lens (u64* (fx+ urows 1) 8))
+             t)))))))
+
+;; Decodes column col (0..6) of frame p[off..end) into its destination buffer.
+(def- dw-decode-col-at ((plan int) (indices int) (hdata int) (sparse int) (uhm int)
+                        (flags i64) (p int) (n int) (col i64) (off int)) -> bool !ffi
+  (if (fx>= col 7)
+    t
+    (let ((end (if (fx= col 6) n (ffi-read-u64 p (fx+ 64 (fx* (fx+ col 1) 8))))))
+      (if (or (u64< end off) (u64> end n))
+        nil
+        (let* ((w-off (ffi-read-u32 plan 232))
+               (srows1 (u64+ (ffi-read-u64 plan 200) 1))
+               (count (cond
+                        ((fx= col 0) (ffi-read-u64 plan 192))
+                        ((fx= col 1) srows1)
+                        ((fx= col 2) sparse)
+                        ((fx= col 3) (ffi-read-u64 plan 208))
+                        ((fx= col 4) uhm)
+                        (t (ffi-read-u64 plan 224))))
+               (width (cond ((fx= col 1) w-off) ((or (fx= col 2) (fx= col 4)) 8) (t 4)))
+               (dst (cond
+                      ((fx= col 1) indices)
+                      ((fx= col 3) (u64+ indices (u64* srows1 w-off)))
+                      (t (u64+ hdata (ffi-read-u64 plan (fx* col 8))))))
+               (is-flt (if (or (fx= col 0) (fx= col 5) (fx= col 6)) 1 0))
+               (tag (fxand (fxshr flags (fx* col 3)) 7)))
+          (if (fx= (dw-fs-decode-column dst count width tag is-flt
+                                        (u64+ p off) (u64- end off))
+                   0)
+            nil
+            (dw-decode-col-at plan indices hdata sparse uhm flags p n (fx+ col 1) end)))))))
+
+;; Validates the 6 u32 shape words at frame p+16..p+39 against cfg+0..cfg+23.
+(def- check-shape-loop ((p int) (cfg int) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i 6) t)
+    ((fx= (ffi-read-u32 p (fx+ 16 (fx* i 4))) (ffi-read-u32 cfg (fx* i 4)))
+     (check-shape-loop p cfg (fx+ i 1)))
+    (t nil)))
+
+;; Validates and decodes one complete ALDW v1 frame p[0..n) into host slot h.
+(def dw-fs-decode ((plan int) (cfg int) (indices int) (host int) (p int) (n int)) -> i64 !ffi
+  (cond
+    ((or (u64= p 0) (u64< n 120)) -3)
+    ((u64> n (ffi-read-u64 cfg 56)) -4)
+    ((or (not (fx= (ffi-read-u32 p 0) 1464093761))
+         (not (fx= (ffi-read-u32 p 4) 1))
+         (not (fx= (ffi-read-u32 p 8) 120))
+         (not (u64= (ffi-read-u64 p 56) n)))
+     -3)
+    (t
+     (let* ((flags (ffi-read-u32 p 12))
+            (w-off (ffi-read-u32 plan 232))
+            (i32-flag (not (fx= (fxand flags 16777216) 0))))
+       (if (or (not (fx= (fxand flags 18874367) flags))
+               (not (eq i32-flag (fx= w-off 4)))
+               (not (check-shape-loop p cfg 0)))
+         -3
+         (let ((sparse (ffi-read-u64 p 40))
+               (uhm (ffi-read-u64 p 48)))
+           (if (or (u64> sparse (ffi-read-u64 cfg 40))
+                   (u64> uhm (ffi-read-u64 cfg 48)))
+             -4
+             (let ((hdata (ffi-read-ptr host 0)))
+               (if (or (not (u64= (ffi-read-u64 p 64) 120))
+                       (not (dw-decode-col-at plan indices hdata sparse uhm flags p n 0 120))
+                       (not (dw-indices! plan indices hdata (u64->fx sparse) (u64->fx uhm))))
+                 -3
+                 (progn
+                   (ffi-write-u64 host 8 sparse)
+                   (ffi-write-u64 host 16 uhm)
+                   0))))))))))
+
+;; C-ABI export: dw_fs_decode.
+(export-c "dw_fs_decode" dw-fs-decode
+  ((plan c-ptr) (cfg c-ptr) (indices c-ptr) (host c-ptr) (p c-ptr) (n u64)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; Slab view binding and CPU batch transform (zero loop arena boxing)
+;; ---------------------------------------------------------------------------
+
+;; Writes one argument slot i (0..5) into rt_dw_gpu_slab_t view (offsets[i], args[i], d_*).
+(def- bind-view-slot! ((plan int) (view int) (base int) (i i64) (cnt int) (dtype i64)) -> i64 !ffi
+  (let* ((off (ffi-read-u64 plan (fx+ 64 (fx* i 8))))
+         (ptr (u64+ base off))
+         (aoff (fx+ 120 (fx* i 24))))
+    (ffi-write-u64 view (fx+ 72 (fx* i 8)) off)
+    (ffi-write-u64 view aoff ptr)
+    (ffi-write-u64 view (fx+ aoff 8) cnt)
+    (ffi-write-i32 view (fx+ aoff 16) dtype)
+    (ffi-write-i32 view (fx+ aoff 20) 0)
+    (ffi-write-u64 view (fx+ 24 (fx* i 8)) ptr)
+    0))
+
+;; Populates rt_dw_gpu_slab_t view offsets, DLPack pointer descriptors, convenience pointers, and sequence.
+(def dw-fs-bind-view ((plan int) (sparse-dtype i64) (host int) (view int) (seq int)) -> i64 !ffi
+  (let ((base (ffi-read-u64 view 0))
+        (labels (ffi-read-u64 plan 224)))
+    (bind-view-slot! plan view base 0 (ffi-read-u64 plan 192) 8)
+    (bind-view-slot! plan view base 1 (u64+ (ffi-read-u64 plan 200) 1) sparse-dtype)
+    (bind-view-slot! plan view base 2 (ffi-read-u64 host 8) 4)
+    (bind-view-slot! plan view base 3 (ffi-read-u64 plan 216) 4)
+    (bind-view-slot! plan view base 4 labels 0)
+    (bind-view-slot! plan view base 5 labels 0)
+    (ffi-write-u64 view 16 seq)
+    0))
+
+;; C-ABI export: dw_fs_bind_view.
+(export-c "dw_fs_bind_view" dw-fs-bind-view
+  ((plan c-ptr) (sparse_dtype i32) (host c-ptr) (view c-ptr) (seq u64)) -> i32)
+
+;; Transforms dense f32 inputs into BF16 outputs with wrapping column index (zero division per element).
+(def- cpu-dense-loop ((dense-p int) (opt-p int) (bf16-p int) (d i64)
+                       (i i64) (col i64) (total i64)) -> i64 !ffi
+  (if (fx>= i total)
+    0
+    (let* ((xb (ffi-read-u32 dense-p (fx* i 4)))
+           (mb (ffi-read-u32 opt-p (fx* col 4)))
+           (ib (ffi-read-u32 opt-p (fx* (fx+ d col) 4)))
+           (nc (fx+ col 1)))
+      (ffi-write-u16 bf16-p (fx* i 2) (dw-fs-dense-bits xb mb ib))
+      (cpu-dense-loop dense-p opt-p bf16-p d (fx+ i 1) (if (fx= nc d) 0 nc) total))))
+
+;; Hashes sparse IDs in [j, end) with seed (s-hi, s-lo) and rows (r-hi, r-lo) into buckets (0 arena boxing).
+(def- cpu-hash-inner ((ids-p int) (bkt-p int) (s-hi i64) (s-lo i64)
+                      (r-hi i64) (r-lo i64) (j i64) (end i64)) -> i64 !ffi
+  (if (fx>= j end)
+    0
+    (let* ((off (fx* j 8))
+           (id-lo (ffi-read-u32 ids-p off))
+           (id-hi (ffi-read-u32 ids-p (fx+ off 4))))
+      (hash-one-to-mem! bkt-p off id-hi id-lo s-hi s-lo r-hi r-lo)
+      (cpu-hash-inner ids-p bkt-p s-hi s-lo r-hi r-lo (fx+ j 1) end))))
+
+;; Iterates over sparse tables t = 0..n_tables-1, hashing each table's CSR ID slice (0 arena boxing).
+(def- cpu-hash-tables ((offs-p int) (ids-p int) (bkt-p int) (opt-p int) (w i64)
+                        (batch i64) (d i64) (s-hi i64) (s-lo i64)
+                        (t-idx i64) (n-tables i64) (j i64)) -> i64 !ffi
+  (if (fx>= t-idx n-tables)
+    0
+    (let* ((end-off (fx* (fx* (fx+ t-idx 1) batch) w))
+           (end (if (fx= w 4) (ffi-read-u32 offs-p end-off) (read-bounded-u64 offs-p end-off)))
+           (r-off (fx* (fx+ d t-idx) 8))
+           (r-lo (ffi-read-u32 opt-p r-off))
+           (r-hi (ffi-read-u32 opt-p (fx+ r-off 4))))
+      (cpu-hash-inner ids-p bkt-p s-hi s-lo r-hi r-lo j end)
+      (cpu-hash-tables offs-p ids-p bkt-p opt-p w batch d s-hi s-lo (fx+ t-idx 1) n-tables end))))
+
+;; Truncates and zero-pads each UHM sequence row i = 0..rows-1 into output slab memory (0 arena boxing).
+(def- cpu-uhm-loop ((pref-p int) (ev-p int) (out-p int) (max-len i64)
+                    (i i64) (rows i64)) -> i64 !ffi
+  (if (fx>= i rows)
+    0
+    (let* ((st-idx (read-bounded-u64 pref-p (fx* i 8)))
+           (en-idx (read-bounded-u64 pref-p (fx* (fx+ i 1) 8)))
+           (ilen (fx- en-idx st-idx))
+           (take (if (fx< ilen max-len) ilen max-len))
+           (dst-row (u64+ out-p (u64* (fx* i max-len) 8))))
+      (if (fx> take 0)
+        (memcpy-chunked! dst-row (u64+ ev-p (u64* (fx+ st-idx (fx- ilen take)) 8)) (u64* take 8))
+        0)
+      (if (fx< take max-len)
+        (memset-chunked! (u64+ dst-row (u64* take 8)) 0 (u64* (fx- max-len take) 8))
+        0)
+      (cpu-uhm-loop pref-p ev-p out-p max-len (fx+ i 1) rows))))
+
+;; Executes the complete CPU-backend batch transform from host staging h into CPU slab view v.
+(def dw-fs-cpu-transform ((plan int) (cfg int) (options int) (host int) (view int)) -> i64 !ffi
+  (let* ((hdata (ffi-read-ptr host 0))
+         (dense (read-bounded-u64 plan 192))
+         (srows (read-bounded-u64 plan 200))
+         (urows (read-bounded-u64 plan 208))
+         (ucells (read-bounded-u64 plan 216))
+         (labels (read-bounded-u64 plan 224))
+         (w (ffi-read-u32 plan 232))
+         (batch (ffi-read-u32 cfg 0))
+         (d (ffi-read-u32 cfg 4))
+         (n-tables (ffi-read-u32 cfg 8))
+         (offs-src (u64+ hdata (ffi-read-u64 plan 8))))
+    (if (fx> dense 0)
+      (cpu-dense-loop (u64+ hdata (ffi-read-u64 plan 0))
+                      options (ffi-read-ptr view 24) d 0 0 dense)
+      0)
+    (memcpy-chunked! (ffi-read-ptr view 32) offs-src (u64* (fx+ srows 1) w))
+    (if (fx> n-tables 0)
+      (cpu-hash-tables offs-src (u64+ hdata (ffi-read-u64 plan 16))
+                       (ffi-read-ptr view 40) options w batch d
+                       (ffi-read-u32 cfg 76) (ffi-read-u32 cfg 72) 0 n-tables 0)
+      0)
+    (if (fx> ucells 0)
+      (cpu-uhm-loop (u64+ hdata (ffi-read-u64 plan 24))
+                    (u64+ hdata (ffi-read-u64 plan 32))
+                    (ffi-read-ptr view 48) (ffi-read-u32 cfg 16) 0 urows)
+      0)
+    (if (fx> labels 0)
+      (let ((lbytes (u64* labels 4)))
+        (memcpy-chunked! (ffi-read-ptr view 56) (u64+ hdata (ffi-read-u64 plan 40)) lbytes)
+        (memcpy-chunked! (ffi-read-ptr view 64) (u64+ hdata (ffi-read-u64 plan 48)) lbytes))
+      0)
+    0))
+
+;; C-ABI export: dw_fs_cpu_transform.
+(export-c "dw_fs_cpu_transform" dw-fs-cpu-transform
+  ((plan c-ptr) (cfg c-ptr) (options c-ptr) (host c-ptr) (view c-ptr)) -> i32)
