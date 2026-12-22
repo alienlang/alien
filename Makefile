@@ -1023,11 +1023,19 @@ ML_W3_DARWIN_HIDE := \
 	-Wl,-unexported_symbol,_cb_as_* -Wl,-unexported_symbol,_lt_as_* -Wl,-unexported_symbol,_fp8_as_* -Wl,-unexported_symbol,_fp4_as_* \
 	-Wl,-unexported_symbol,_hr_as_* -Wl,-unexported_symbol,_s8_as_* -Wl,-unexported_symbol,_os_as_* -Wl,-unexported_symbol,_p2p_as_* \
 	-Wl,-unexported_symbol,_stm_as_* -Wl,-unexported_symbol,_l3tp_as_* -Wl,-unexported_symbol,_ep8_as_* -Wl,-unexported_symbol,_sk_as_*
+ML_W4D_VLM_LEAVES_O := $(ML_RT_BUILD)/rt_w4d_vlm_vit_rl_leaves.o
+ML_W4D_QFP8_LEAVES_O := $(ML_RT_BUILD)/rt_w4d_quant_fp8_leaves.o
+ML_W4D_FA4_LEAVES_O := $(ML_RT_BUILD)/rt_w4d_fa4_shm_rq_leaves.o
+ML_W4D_LEAVES_OBJS := $(ML_W4D_VLM_LEAVES_O) $(ML_W4D_QFP8_LEAVES_O) $(ML_W4D_FA4_LEAVES_O)
+ML_W4E_MTL_LEAVES_O := $(ML_RT_BUILD)/rt_w4e_metal_ffi_leaves.o
+ML_W4E_CUDA_LEAVES_O := $(ML_RT_BUILD)/rt_w4e_cuda_ops_leaves.o
+ML_W4E_LEAVES_OBJS := $(ML_W4E_MTL_LEAVES_O) $(ML_W4E_CUDA_LEAVES_O)
+ML_W4_LEAVES_OBJS := $(ML_W4D_LEAVES_OBJS) $(ML_W4E_LEAVES_OBJS)
 ML_MSL_ALN_SRCS := lib/common_util.aln lib/sh.aln $(ML_RT_DIR)/kernels/emit_metal_msl.aln $(ML_RT_DIR)/kernels/emit_ml_ptx.aln
 ML_GEN_MSL_HEADER := $(ML_RT_BUILD)/rt_metal_msl_gen.h
 ML_RT_HEADERS := $(wildcard $(ML_RT_DIR)/*.h)
 ML_RT_CFLAGS ?= -O2
-ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_W2D_LEAVES -DALIEN_ML_HAVE_W2G_LEAVES -DALIEN_ML_HAVE_W2E_LEAVES -DALIEN_ML_HAVE_W2F_LEAVES -DALIEN_ML_HAVE_W2H_LEAVES -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_W3A_LEAVES -DALIEN_ML_HAVE_W3B_LEAVES -DALIEN_ML_HAVE_W3C_LEAVES -DALIEN_ML_HAVE_W3D_LEAVES
+ML_RT_FLAGS := -std=c11 $(ML_RT_CFLAGS) -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_WITH_VULKAN -DALIEN_ML_WITH_HOPPER_SOC -DALIEN_ML_HAVE_W2D_LEAVES -DALIEN_ML_HAVE_W2G_LEAVES -DALIEN_ML_HAVE_W2E_LEAVES -DALIEN_ML_HAVE_W2F_LEAVES -DALIEN_ML_HAVE_W2H_LEAVES -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_W3A_LEAVES -DALIEN_ML_HAVE_W3B_LEAVES -DALIEN_ML_HAVE_W3C_LEAVES -DALIEN_ML_HAVE_W3D_LEAVES -DALIEN_ML_HAVE_W4D_LEAVES -DALIEN_ML_HAVE_W4E_LEAVES
 ML_RT_LIBS := -pthread -ldl -lm
 ML_RT_SHARED := -shared
 # Build-time PTX packing (tools/scripts/pack-ptx.aln, docs/cli-and-tooling.md): the runtime is compiled from a
@@ -1250,7 +1258,7 @@ ML_RT_BUILD_ABS := $(abspath $(ML_RT_BUILD))
 ML_CHECK_NO_SYMLINK_BUILD_SH = for p in ext ext/ml; do if [ -L "$$p" ]; then echo "ERROR: symlinked source path refused: $$p" >&2; exit 1; fi; done; for _b in "$(ML_RT_BUILD)" "$(ML_PTXZ_DIR)"; do if [ "$${_b\#/}" != "$$_b" ]; then _acc=""; _rest="$${_b\#/}"; else _acc="."; _rest="$$_b"; fi; while [ -n "$$_rest" ]; do _seg="$${_rest%%/*}"; if [ "$$_seg" = "$$_rest" ]; then _rest=""; else _rest="$${_rest\#*/}"; fi; [ -z "$$_seg" ] && continue; if [ "$$_acc" = "." ]; then _acc="$$_seg"; else _acc="$$_acc/$$_seg"; fi; if [ -L "$$_acc" ]; then echo "ERROR: symlinked build path refused: $$_acc" >&2; exit 1; fi; done; done
 ML_CHECK_GEN_PTX_HEADERS_SH = $(ML_CHECK_NO_SYMLINK_BUILD_SH); if [ "$(ML_GEN_PTX)" = 1 ]; then for _h in $(ML_GEN_PTX_HEADERS); do if [ -L "$$_h" ] || [ ! -f "$$_h" ]; then echo "ERROR: generated PTX header missing or symlinked: $$_h" >&2; exit 1; fi; done; fi; if [ "$(ML_GEN_SPIRV)" = 1 ]; then if [ -L "$(ML_GEN_SPIRV_HEADER)" ] || [ ! -f "$(ML_GEN_SPIRV_HEADER)" ]; then echo "ERROR: generated SPIR-V header missing or symlinked: $(ML_GEN_SPIRV_HEADER)" >&2; exit 1; fi; fi; if [ "$(ML_GEN_MSL)" = 1 ]; then if [ -L "$(ML_GEN_MSL_HEADER)" ] || [ ! -f "$(ML_GEN_MSL_HEADER)" ]; then echo "ERROR: generated MSL header missing or symlinked: $(ML_GEN_MSL_HEADER)" >&2; exit 1; fi; fi
 ML_CHECK_STAGE_INPUTS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _f in $(ML_RT_DIR)/*.h $(ML_RT_DIR)/*.c $(ML_RT_DIR)/*.m; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: runtime source input symlinked or non-regular: $$_f" >&2; exit 1; fi; done; if [ "$(ML_HSOC_GEN_PTX)" = 1 ]; then if [ -L "$(ML_HSOC_PTX_C)" ] || [ ! -f "$(ML_HSOC_PTX_C)" ]; then echo "ERROR: Hopper SoC PTX source missing or symlinked: $(ML_HSOC_PTX_C)" >&2; exit 1; fi; fi
-ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _o in $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed object symlinked or missing: $$_o" >&2; exit 1; fi; done; if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
+ML_CHECK_CONSUMED_SRCS_SH = $(ML_CHECK_GEN_PTX_HEADERS_SH); for _o in $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed object symlinked or missing: $$_o" >&2; exit 1; fi; done; if [ -L "$(ML_RT_SRC_DIR)" ] || [ ! -d "$(ML_RT_SRC_DIR)" ]; then echo "ERROR: consumed source dir missing or symlinked: $(ML_RT_SRC_DIR)" >&2; exit 1; fi; for _f in "$(ML_RT_SRC_DIR)"/*.c "$(ML_RT_SRC_DIR)"/*.h; do [ -e "$$_f" ] || [ -L "$$_f" ] || continue; if [ -L "$$_f" ] || [ ! -f "$$_f" ]; then echo "ERROR: consumed runtime source symlinked or non-regular: $$_f" >&2; exit 1; fi; done
 
 # Emits Hopper sm_90a PTX from Pure-Alien emitters (zero checked-in PTX dumps, zero nvcc).
 $(ML_HSOC_PTX_C): $(ML_HSOC_ALN_SRCS) Makefile | build/alien build/alien-run
@@ -1463,7 +1471,7 @@ ml-w2-force:
 ML_W2_TAMPERED_OBJS := $(strip $(shell for o in $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS); do \
 	[ -e "$$o" ] || continue; \
 	if [ -L "$$o" ] || [ ! -f "$$o" ] || [ -L "$$o.sha256" ] || [ ! -f "$$o.sha256" ]; then printf '%s ' "$$o"; continue; fi; \
-	want=$$(sed -n '1s/^[^:]*://p' "$$o.sha256" 2>/dev/null); \
+	want=$$(awk -F: 'NR==1 {print $$2}' "$$o.sha256" 2>/dev/null); \
 	got=$$( (sha256sum "$$o" 2>/dev/null || shasum -a 256 "$$o" 2>/dev/null) | awk '{print $$1}' ); \
 	[ -n "$$want" ] && [ "$$want" = "$$got" ] || printf '%s ' "$$o"; \
 done))
@@ -1507,6 +1515,8 @@ endif
 
 ML_SPACE := $(empty) $(empty)
 ML_COMMA := ,
+ML_W4_LEAF_MINOS_ARGS := $(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
+ML_W4_LEAF_COMP_DEPS := $(wildcard build/alien-compiler build/xa_stage2)
 ML_FS_LEAF_DEPS = $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln build/alien-compiler build/alien build/alien-run build/alien-ir-verify Makefile
 define ML_BUILD_FS_LEAF_CMD
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
@@ -1608,23 +1618,60 @@ $(ML_SK_LEAVES_O): $(ML_RT_DIR)/kernels/rt_skinny_gemm_leaves.aln $(ML_W3_LEAF_D
 
 ml-w3-leaves: $(ML_W3_LEAVES_OBJS)
 
-$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+# Content-verified Wave 4D + 4E + RecSys leaf .o integrity (rebuilds tampered .o even with restored mtime or changed MACOS_MINOS).
+.PHONY: ml-w4-leaf-force
+ml-w4-leaf-force:
+
+ML_W4_LEAF_STALE := $(if $(wildcard $(ML_W4_LEAVES_OBJS) $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o),$(strip $(shell \
+	for o in $(ML_W4_LEAVES_OBJS) $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o; do \
+		[ -e "$$o" ] || [ -L "$$o" ] || continue; \
+		if [ -L "$$o" ] || [ ! -f "$$o" ] || [ -L "$$o.sha256" ] || [ ! -f "$$o.sha256" ]; then printf '%s ' "$$o"; continue; fi; \
+		want=$$(awk -F: 'NR==1 {print $$2}' "$$o.sha256" 2>/dev/null || true); \
+		got=$$( (sha256sum "$$o" 2>/dev/null || shasum -a 256 "$$o" 2>/dev/null) | awk '{print $$1}' ); \
+		if [ -z "$$want" ] || [ "$$want" != "$$got" ]; then printf '%s ' "$$o"; continue; fi; \
+		if [ -n "$(DARWIN_HOST)" ]; then \
+			_m=$$(awk -F: 'NR==1 {print $$3}' "$$o.sha256" 2>/dev/null || true); \
+			if [ "$$_m" != "$(MACOS_MINOS)" ]; then printf '%s ' "$$o"; fi; \
+		fi; \
+	done)))
+ifneq ($(ML_W4_LEAF_STALE),)
+$(ML_W4D_VLM_LEAVES_O): $(if $(filter $(ML_W4D_VLM_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W4D_QFP8_LEAVES_O): $(if $(filter $(ML_W4D_QFP8_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W4D_FA4_LEAVES_O): $(if $(filter $(ML_W4D_FA4_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W4E_MTL_LEAVES_O): $(if $(filter $(ML_W4E_MTL_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_W4E_CUDA_LEAVES_O): $(if $(filter $(ML_W4E_CUDA_LEAVES_O),$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+$(ML_RT_BUILD)/rt_recsys_e2e_leaves.o: $(if $(filter $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o,$(ML_W4_LEAF_STALE)),ml-w4-leaf-force)
+endif
+
+# Freestanding Typed Alien-S Wave 4D + Wave 4E leaves (VLM/ViT/RL, Quant/FP8, FA4/SHM/RQ, Metal/FFI, CUDA ops).
+$(ML_W4D_VLM_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4d_vlm_vit_rl_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-vlm-vit-rl-leaves-src)
+$(ML_W4D_QFP8_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4d_quant_fp8_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-quant-fp8-leaves-src)
+$(ML_W4D_FA4_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4d_fa4_shm_rq_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w4d-fa4-shm-rq-leaves-src)
+$(ML_W4E_MTL_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4e_metal_ffi_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w4e-metal-ffi-leaves-src)
+$(ML_W4E_CUDA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w4e_cuda_ops_leaves.aln $(ML_FS_LEAF_DEPS)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-w4e-cuda-ops-leaves-src)
+
+$(ML_RT_BUILD)/alien-ml-rt: $(ML_RT_DIR)/alien_ml_rt.c $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	rm -f $(ML_RT_BUILD)/.rt_src.sha256
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH)
-	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_RT_OBJS) $(ML_W3_LEAVES_OBJS) -o $@ $(ML_RT_LIBS)
+	$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) $(ML_RT_SRC_DIR)/alien_ml_rt.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_HSOC_LEAVES_O) $(ML_W2_RT_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) -o $@ $(ML_RT_LIBS)
 
-$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
+$(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/alien_ml_dlpack.c $(ML_RT_DIR)/alien_ml_rt.c $(ML_RT_DIR)/rt_dw_stream.c $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_VULKAN_SRCS) $(ML_HOPPER_SOC_SRCS) $(ML_HSOC_LEAVES_O) $(ML_HSOC_PTX_DEP) $(ML_GEN_PTX_DEP) $(ML_GEN_SPIRV_DEP) $(ML_GEN_MSL_DEP) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS) $(ML_RT_HEADERS) $(ML_RT_METAL) $(ML_RT_PACK_DEP) $(ML_RT_PACK_MODE) Makefile
 	mkdir -p $(ML_RT_BUILD)
 	@set -eu; $(ML_CHECK_CONSUMED_SRCS_SH); \
 	for _o in $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed leaf object symlinked or missing: $$_o" >&2; exit 1; fi; done; \
 	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory target refused: $@" >&2; exit 1; fi; \
 	tmp_dir=$$(mktemp -d "$(ML_RT_BUILD)/.ml-rt-lib.XXXXXX"); trap 'rm -rf -- "$$tmp_dir"' EXIT; \
 	so_tmp="$$tmp_dir/libalien_ml_rt.so"; \
-	leaf_objs="$(strip $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_HSOC_LEAVES_O) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS))"; \
+	leaf_objs="$(strip $(ML_DLPACK_LEAVES_O) $(ML_DW_LEAVES_O) $(ML_HSOC_LEAVES_O) $(ML_GEN_SPIRV_OBJ) $(ML_RT_PACK_OBJ) $(ML_W2_LEAVES_OBJS) $(ML_W3_LEAVES_OBJS) $(ML_W4_LEAVES_OBJS))"; \
 	if [ -n "$$leaf_objs" ]; then \
 		if [ "$(DARWIN_HOST)" != "" ]; then \
-			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $$leaf_objs -Wl,-unexported_symbol,_dlp_as_* -Wl,-unexported_symbol,_dw_fs_* -Wl,-unexported_symbol,_hsoc_fs_* -Wl,-unexported_symbol,_ptxz_* -Wl,-unexported_symbol,_spv_as_* -Wl,-unexported_symbol,_ck_* -Wl,-unexported_symbol,_xf_* -Wl,-unexported_symbol,_w2gf_* -Wl,-unexported_symbol,_w2gm_* -Wl,-unexported_symbol,_w2gp_* -Wl,-unexported_symbol,_w2ga_* -Wl,-unexported_symbol,_vd_as_* -Wl,-unexported_symbol,_jag_as_* -Wl,-unexported_symbol,_dn_as_* -Wl,-unexported_symbol,_nv_as_* -Wl,-unexported_symbol,_tts_as_* -Wl,-unexported_symbol,_flx_as_* -Wl,-unexported_symbol,_vit_as_* -Wl,-unexported_symbol,_qs_as_* -Wl,-unexported_symbol,_cmn_as_* -Wl,-unexported_symbol,_dist_as_* -Wl,-unexported_symbol,_dma_as_* -Wl,-unexported_symbol,_dg_as_* -Wl,-unexported_symbol,_w5a_cp_* -Wl,-unexported_symbol,_w5a_ld_* -Wl,-unexported_symbol,_w5a_md_* $(ML_W3_DARWIN_HIDE) -o "$$so_tmp" $(ML_RT_LIBS); \
+			$(CC) $(ML_RT_FLAGS) -I$(ML_RT_BUILD) $(ML_RT_PACK_INC) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $(ML_RT_SRC_DIR)/alien_ml_rt_lib.c $(ML_RT_VULKAN_BUILD_SRCS) $(ML_RT_HOPPER_SOC_BUILD_SRCS) $(ML_RT_METAL) $$leaf_objs -Wl,-unexported_symbol,_dlp_as_* -Wl,-unexported_symbol,_dw_fs_* -Wl,-unexported_symbol,_hsoc_fs_* -Wl,-unexported_symbol,_ptxz_* -Wl,-unexported_symbol,_spv_as_* -Wl,-unexported_symbol,_ck_* -Wl,-unexported_symbol,_xf_* -Wl,-unexported_symbol,_w2gf_* -Wl,-unexported_symbol,_w2gm_* -Wl,-unexported_symbol,_w2gp_* -Wl,-unexported_symbol,_w2ga_* -Wl,-unexported_symbol,_vd_as_* -Wl,-unexported_symbol,_jag_as_* -Wl,-unexported_symbol,_dn_as_* -Wl,-unexported_symbol,_nv_as_* -Wl,-unexported_symbol,_tts_as_* -Wl,-unexported_symbol,_flx_as_* -Wl,-unexported_symbol,_vit_as_* -Wl,-unexported_symbol,_qs_as_* -Wl,-unexported_symbol,_cmn_as_* -Wl,-unexported_symbol,_dist_as_* -Wl,-unexported_symbol,_dma_as_* -Wl,-unexported_symbol,_dg_as_* -Wl,-unexported_symbol,_w5a_cp_* -Wl,-unexported_symbol,_w5a_ld_* -Wl,-unexported_symbol,_w5a_md_* $(ML_W3_DARWIN_HIDE) -Wl,-unexported_symbol,_w4d_* -Wl,-unexported_symbol,_w4e_* -o "$$so_tmp" $(ML_RT_LIBS); \
 		else \
 			leaf_a="$$tmp_dir/libml_fs_leaves.a"; \
 			ar rcs "$$leaf_a" $$leaf_objs; \
@@ -3620,7 +3667,7 @@ ML_LEAF_ALIEN ?= build/alien
 ML_LEAF_VERIFIER ?= build/alien-ir-verify
 ML_LEAF_ALIEN_DEP := $(if $(findstring /,$(ML_LEAF_ALIEN)),$(ML_LEAF_ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ML_LEAF_ALIEN)" ] && [ -x "$$d/$(ML_LEAF_ALIEN)" ]; then printf '%s' "$$d/$(ML_LEAF_ALIEN)"; break; fi; done),$(ML_LEAF_ALIEN)))
 ML_LEAF_VERIFIER_DEP := $(if $(findstring /,$(ML_LEAF_VERIFIER)),$(ML_LEAF_VERIFIER),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ML_LEAF_VERIFIER)" ] && [ -x "$$d/$(ML_LEAF_VERIFIER)" ]; then printf '%s' "$$d/$(ML_LEAF_VERIFIER)"; break; fi; done),$(ML_LEAF_VERIFIER)))
-ML_RECSYS_LEAF_TOOL_KEY := $(ML_LEAF_ALIEN_DEP)|$(ML_LEAF_VERIFIER_DEP)
+ML_RECSYS_LEAF_TOOL_KEY := $(ML_LEAF_ALIEN_DEP)|$(ML_LEAF_VERIFIER_DEP)|$(MACOS_MINOS)
 ML_RECSYS_LEAF_TOOL_STAMP := $(ML_RT_BUILD)/.rt_recsys_e2e_leaves.tools
 
 .PHONY: ml-recsys-leaf-tools-force
@@ -3631,11 +3678,12 @@ $(ML_RECSYS_LEAF_TOOL_STAMP): ml-recsys-leaf-tools-force
 	cur=$$(cat "$@" 2>/dev/null || true); \
 	if [ "$$cur" != "$(ML_RECSYS_LEAF_TOOL_KEY)" ]; then printf '%s' "$(ML_RECSYS_LEAF_TOOL_KEY)" > "$@"; fi
 
-$(ML_RT_BUILD)/rt_recsys_e2e_leaves.o: $(ML_RT_DIR)/rt_recsys_e2e_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln $(ML_LEAF_ALIEN_DEP) $(ML_LEAF_VERIFIER_DEP) $(ML_RECSYS_LEAF_TOOL_STAMP) | build/alien-run
+$(ML_RT_BUILD)/rt_recsys_e2e_leaves.o: $(ML_RT_DIR)/rt_recsys_e2e_leaves.aln $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln $(ML_LEAF_ALIEN_DEP) $(ML_LEAF_VERIFIER_DEP) $(ML_W4_LEAF_COMP_DEPS) $(ML_RECSYS_LEAF_TOOL_STAMP) | build/alien-run
 	@set -eu; mkdir -p $(ML_RT_BUILD); \
 	$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./build/alien-run --lib-dir lib $(ML_RT_DIR)/kernels/build_fs_leaf_obj.aln \
-	  --src "$<" --quoted-def xa-rs-e2e-leaves-src --out "$@" \
-	  --alien "$(ML_LEAF_ALIEN_DEP)" --verifier "$(ML_LEAF_VERIFIER_DEP)"
+	  --src "$<" --quoted-def xa-rs-e2e-leaves-src --visibility hidden $(ML_W4_LEAF_MINOS_ARGS) --out "$@" \
+	  --alien "$(ML_LEAF_ALIEN_DEP)" --verifier "$(ML_LEAF_VERIFIER_DEP)"; \
+	touch -c -- "$@"
 
 $(ML_RT_BUILD)/rt_recsys_math_leaves.o: $(ML_RT_DIR)/kernels/rt_recsys_math_leaves.aln $(ML_LEAF_ALIEN_DEP) $(ML_RECSYS_LEAF_TOOL_STAMP) Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \

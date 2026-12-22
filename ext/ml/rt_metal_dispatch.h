@@ -37,6 +37,7 @@
  * ------------------------------------------------------------------------- */
 
 #include <stdarg.h>
+#include <stddef.h>
 
 #include "rt_metal_ops.h"
 
@@ -51,6 +52,42 @@ static bool resolve_ref(RtState *st, const char *tok, bool in_batch, const uint6
 static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h, char *errbuf, size_t errsz);
 static void rt_free_slot_idx(RtState *st, int slot);
 
+#ifdef ALIEN_ML_HAVE_W4E_LEAVES
+typedef struct {
+    uint64_t op;
+    uint64_t dt;
+    uint64_t sid[4];
+    uint64_t sdt[4];
+    uint64_t sn[4];
+    uint64_t p[10];
+} RtMtlW4eReq;
+
+typedef struct {
+    uint64_t n_a;
+    uint64_t n_b;
+    uint64_t n_c;
+    uint64_t n_o;
+    uint64_t aux0;
+    uint64_t aux1;
+} RtMtlW4ePlan;
+
+_Static_assert(sizeof(RtMetalCopy3D) == 64u && offsetof(RtMetalCopy3D, src_off) == 16u &&
+               offsetof(RtMetalCopy3D, dst_off) == 40u, "MtlCopy3D ABI pin");
+_Static_assert(sizeof(RtMtlW4eReq) == 192u && offsetof(RtMtlW4eReq, sid) == 16u &&
+               offsetof(RtMtlW4eReq, sn) == 80u && offsetof(RtMtlW4eReq, p) == 112u, "MtlPlanReq ABI pin");
+_Static_assert(sizeof(RtMtlW4ePlan) == 48u && offsetof(RtMtlW4ePlan, aux1) == 40u, "MtlPlanOut ABI pin");
+
+extern int64_t w4e_as_mtl_parse_dev(const uint8_t *s, int64_t n, uint8_t *out_ord, int64_t olen);
+extern int64_t w4e_as_mtl_sanitize_name(uint8_t *buf, int64_t n);
+extern int64_t w4e_as_mtl_verb_id(const uint8_t *s, int64_t n);
+extern int64_t w4e_as_mtl_embed_ids_ok(const uint8_t *ids, int64_t ibytes, int64_t t_cnt, int64_t vocab, int64_t kind);
+extern int64_t w4e_as_mtl_copy3d_check(const uint8_t *c, int64_t clen, int64_t src_elems, int64_t dst_elems);
+extern int64_t w4e_as_mtl_plan_op(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
+extern int64_t w4e_as_mtl_cpu_cast(const uint8_t *src, int64_t slen, uint8_t *dst, int64_t dlen, int64_t n, int64_t to16);
+extern int64_t w4e_as_mtl_cpu_embed4(const uint8_t *tbl, int64_t tlen, const uint8_t *ids, int64_t ilen, uint8_t *out, int64_t olen);
+extern int64_t w4e_as_mtl_cpu_embed8(const uint8_t *tbl, int64_t tlen, const uint8_t *ids, int64_t ilen, uint8_t *out, int64_t olen);
+#endif
+
 /* -------------------------------------------------------------------------
  * 1. Session lifecycle and slot storage
  * ------------------------------------------------------------------------- */
@@ -58,6 +95,14 @@ static void rt_free_slot_idx(RtState *st, int slot);
 /* Parses named --device values; false for plain CUDA ordinals. */
 static bool rt_parse_device_name(const char *v, const char **backend, uint64_t *ordinal) {
     static const char *const names[] = { "cpu", "auto", "cuda", "metal", "vulkan" };
+#ifdef ALIEN_ML_HAVE_W4E_LEAVES
+    uint64_t ord = 0;
+    int64_t id = w4e_as_mtl_parse_dev((const uint8_t *)v, (int64_t)strlen(v), (uint8_t *)&ord, 8);
+    if (id < 0 || id >= 5) return false;
+    *backend = names[id];
+    *ordinal = ord;
+    return true;
+#else
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         size_t n = strlen(names[i]);
         if (strncmp(v, names[i], n) != 0) continue;
@@ -74,10 +119,17 @@ static bool rt_parse_device_name(const char *v, const char **backend, uint64_t *
         }
     }
     return false;
+#endif
 }
 
 /* Opens the Metal context; only the system default GPU (ordinal 0) exists. */
 static bool rt_mtl_init(RtState *st, int device_id, char *errbuf, size_t errsz) {
+#ifndef ALIEN_ML_HAVE_W4E_LEAVES
+    (void)st;
+    (void)device_id;
+    snprintf(errbuf, errsz, "Metal backend requires -DALIEN_ML_HAVE_W4E_LEAVES");
+    return false;
+#else
     if (device_id != 0) {
         snprintf(errbuf, errsz, "only metal:0 (the system default GPU) is supported");
         return false;
@@ -95,10 +147,9 @@ static bool rt_mtl_init(RtState *st, int device_id, char *errbuf, size_t errsz) 
     st->is_metal = true;
     st->device_id = 0;
     snprintf(st->device_name, sizeof(st->device_name), "%s", info.device_name);
-    for (char *p = st->device_name; *p; ++p) {
-        if (*p <= ' ' || *p > '~' || *p == '=') *p = '_';
-    }
+    (void)w4e_as_mtl_sanitize_name((uint8_t *)st->device_name, (int64_t)sizeof(st->device_name));
     return true;
+#endif
 }
 
 /* Reports a failed --device metal open deterministically and returns the daemon exit code. */
@@ -165,6 +216,7 @@ static bool rt_mtl_sync(RtState *st) {
  * 2. Argument parsing and validation shared by both backends
  * ------------------------------------------------------------------------- */
 
+#ifdef ALIEN_ML_HAVE_W4E_LEAVES
 typedef struct {
     char *code;
     char *buf;
@@ -250,26 +302,36 @@ static bool rt_mtl_f32(const char *tok, float *out, RtMtlErr *e) {
     return true;
 }
 
-/* Requires a slot to hold at least x * y elements (an overflowing product is rejected, never wrapped). */
-static bool rt_mtl_need(const RtMtlArg *a, uint64_t x, uint64_t y, const char *what, RtMtlErr *e) {
-    uint64_t need = 0;
-    if (__builtin_mul_overflow(x, y, &need)) {
-        return rt_mtl_fail(e, "ERR_INVALID_ARG", "%s extent %" PRIu64 " x %" PRIu64 " overflows", what, x, y);
+/* Validates shapes, extents, dtypes, and aliasing via the freestanding W4E planner leaf. */
+static int rt_mtl_plan(uint64_t op, RtDtype dt, const RtMtlArg *s0, const RtMtlArg *s1, const RtMtlArg *s2,
+                       const RtMtlArg *s3, const uint64_t p[10], RtMtlW4ePlan *po, RtMtlErr *e) {
+    static const char *const op_names[15] = {
+        "MTL_GEMM", "MTL_GEMV", "MTL_Q8_0_GEMV", "MTL_Q4_G32_GEMV", "MTL_RMSNORM",
+        "MTL_ROPE", "MTL_SOFTMAX", "MTL_SWIGLU", "MTL_SDPA", "MTL_ADD",
+        "MTL_EMBED", "MTL_CAST", "MTL_COPY", "MTL_SIMDGROUP", "GEMM"
+    };
+    const RtMtlArg *sa[4] = { s0, s1, s2, s3 };
+    RtMtlW4eReq req;
+    memset(&req, 0, sizeof(req));
+    req.op = op;
+    req.dt = (uint64_t)dt;
+    for (int i = 0; i < 4; ++i) {
+        if (sa[i] && sa[i]->s) {
+            req.sid[i] = (uint64_t)(uintptr_t)sa[i]->s;
+            req.sdt[i] = (uint64_t)sa[i]->s->dtype;
+            req.sn[i] = (uint64_t)sa[i]->s->numel;
+        }
     }
-    if (a->s->numel < 0 || (uint64_t)a->s->numel < need) {
-        return rt_mtl_fail(e, "ERR_INVALID_ARG", "%s needs %" PRIu64 " elements, handle has %" PRId64,
-                           what, need, a->s->numel);
+    if (p) memcpy(req.p, p, 10u * sizeof(uint64_t));
+    memset(po, 0, sizeof(*po));
+    int64_t rc = w4e_as_mtl_plan_op((const uint8_t *)&req, (int64_t)sizeof(req),
+                                    (uint8_t *)po, (int64_t)sizeof(*po));
+    if (rc < 0) {
+        const char *nm = (op < 15u) ? op_names[op] : "MTL";
+        rt_mtl_fail(e, "ERR_INVALID_ARG", "%s rejected (invalid extent, aliasing, shape, or dtype)", nm);
+        return -1;
     }
-    return true;
-}
-
-/* Requires a destination that aliases none of the listed inputs. */
-static bool rt_mtl_distinct(const RtMtlArg *dst, const RtMtlArg *a, const RtMtlArg *b, const RtMtlArg *c,
-                            RtMtlErr *e) {
-    if ((a && a->s == dst->s) || (b && b->s == dst->s) || (c && c->s == dst->s)) {
-        return rt_mtl_fail(e, "ERR_INVALID_ARG", "destination must not alias an input");
-    }
-    return true;
+    return (int)rc;
 }
 
 /* Parses the f32|f16 dtype token used by MTL_GEMM / MTL_GEMV. */
@@ -508,493 +570,497 @@ static bool rt_vk_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlot *c,
 }
 #endif
 
-/* MTL_GEMM dt A B C M N K ta tb */
-static bool rt_mtl_v_gemm(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
+/* MTL_* verb execution (ops 0..6): GEMM, GEMV, Q8_0_GEMV, Q4_G32_GEMV, RMSNORM, ROPE, SOFTMAX. */
+static bool rt_mtl_exec_op_a(RtState *st, int op, char **a, uint64_t *out, RtMtlErr *e) {
+    RtMtlArg A = { NULL, 0 };
+    RtMtlArg B = { NULL, 0 };
+    RtMtlArg C = { NULL, 0 };
+    RtMtlArg D = { NULL, 0 };
     RtDtype dt = DT_F32;
-    RtMtlArg A = { NULL, 0 }, B = { NULL, 0 }, C = { NULL, 0 };
-    uint32_t M = 0, N = 0, K = 0;
-    bool ta = false, tb = false;
-    if (!rt_mtl_dt(a[0], &dt, e) || !rt_mtl_arg(st, a[1], dt, &A, e) || !rt_mtl_arg(st, a[2], dt, &B, e) ||
-        !rt_mtl_arg(st, a[3], dt, &C, e) || !rt_mtl_u32(a[4], &M, e) || !rt_mtl_u32(a[5], &N, e) ||
-        !rt_mtl_u32(a[6], &K, e) || !rt_mtl_flag(a[7], &ta, e) || !rt_mtl_flag(a[8], &tb, e) ||
-        !rt_mtl_need(&A, M, K, "MTL_GEMM A", e) || !rt_mtl_need(&B, K, N, "MTL_GEMM B", e) ||
-        !rt_mtl_need(&C, M, N, "MTL_GEMM C", e) || !rt_mtl_distinct(&C, &A, &B, NULL, e)) {
-        return false;
-    }
-    *out = C.h;
-    if (st->is_metal) {
-        RtMetalStatus ms = dt == DT_F16 ? rt_metal_gemm_f16(st->metal, A.s->metal_handle, B.s->metal_handle,
-                                                            C.s->metal_handle, M, N, K, ta, tb)
-                                        : rt_metal_gemm_f32(st->metal, A.s->metal_handle, B.s->metal_handle,
-                                                            C.s->metal_handle, M, N, K, ta, tb);
-        return rt_mtl_status(st, ms, "MTL_GEMM", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan && dt == DT_F32) return rt_vk_gemm(st, A.s, B.s, C.s, M, N, K, ta, tb, e);
-#endif
-    rt_mtl_cpu_gemm(A.s->host_ptr, B.s->host_ptr, C.s->host_ptr, dt == DT_F16, M, N, K, ta, tb);
-    return true;
-}
+    uint32_t u[4] = { 0, 0, 0, 0 };
+    bool f0 = false;
+    bool f1 = false;
+    float sc = 0.0f;
+    RtMtlW4ePlan po;
+    int prc = 0;
 
-/* MTL_GEMV dt A B Y N K tb */
-static bool rt_mtl_v_gemv(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtDtype dt = DT_F32;
-    RtMtlArg A = { NULL, 0 }, B = { NULL, 0 }, Y = { NULL, 0 };
-    uint32_t N = 0, K = 0;
-    bool tb = false;
-    if (!rt_mtl_dt(a[0], &dt, e) || !rt_mtl_arg(st, a[1], dt, &A, e) || !rt_mtl_arg(st, a[2], dt, &B, e) ||
-        !rt_mtl_arg(st, a[3], dt, &Y, e) || !rt_mtl_u32(a[4], &N, e) || !rt_mtl_u32(a[5], &K, e) ||
-        !rt_mtl_flag(a[6], &tb, e) || !rt_mtl_need(&A, 1, K, "MTL_GEMV a", e) ||
-        !rt_mtl_need(&B, N, K, "MTL_GEMV B", e) || !rt_mtl_need(&Y, 1, N, "MTL_GEMV y", e) ||
-        !rt_mtl_distinct(&Y, &A, &B, NULL, e)) {
-        return false;
-    }
-    *out = Y.h;
-    if (st->is_metal) {
-        RtMetalStatus ms = dt == DT_F16
-            ? rt_metal_gemv_f16(st->metal, A.s->metal_handle, B.s->metal_handle, Y.s->metal_handle, N, K, tb)
-            : rt_metal_gemv_f32(st->metal, A.s->metal_handle, B.s->metal_handle, Y.s->metal_handle, N, K, tb);
-        return rt_mtl_status(st, ms, "MTL_GEMV", e);
-    }
+    switch (op) {
+        case 0: {
+            /* MTL_GEMM dt A B C M N K ta tb */
+            if (!rt_mtl_dt(a[0], &dt, e) || !rt_mtl_arg(st, a[1], dt, &A, e) || !rt_mtl_arg(st, a[2], dt, &B, e) ||
+                !rt_mtl_arg(st, a[3], dt, &C, e) || !rt_mtl_u32(a[4], &u[0], e) || !rt_mtl_u32(a[5], &u[1], e) ||
+                !rt_mtl_u32(a[6], &u[2], e) || !rt_mtl_flag(a[7], &f0, e) || !rt_mtl_flag(a[8], &f1, e)) {
+                return false;
+            }
+            uint64_t p[10] = { u[0], u[1], u[2] };
+            if (rt_mtl_plan(0, dt, &A, &B, &C, NULL, p, &po, e) < 0) return false;
+            *out = C.h;
+            if (st->is_metal) {
+                RtMetalStatus ms = dt == DT_F16
+                    ? rt_metal_gemm_f16(st->metal, A.s->metal_handle, B.s->metal_handle, C.s->metal_handle, u[0], u[1], u[2], f0, f1)
+                    : rt_metal_gemm_f32(st->metal, A.s->metal_handle, B.s->metal_handle, C.s->metal_handle, u[0], u[1], u[2], f0, f1);
+                return rt_mtl_status(st, ms, "MTL_GEMM", e);
+            }
 #ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan && dt == DT_F32) {
-        RtVulkanJob job = { .op = RT_VK_GEMV, .in = {rt_vk_input(A.s, 0, K), rt_vk_input(B.s, 0, (size_t)N*K)},
-            .out = Y.s->host_ptr, .out_bytes = (size_t)N*sizeof(float), .n = N, .k = K, .tb = tb };
-        return rt_vk_execute(st, &job, e);
-    }
+            if (st->vulkan && dt == DT_F32) {
+                return rt_vk_gemm(st, A.s, B.s, C.s, u[0], u[1], u[2], f0, f1, e);
+            }
 #endif
-    /* y[1,N] = a[1,K] op(B): a GEMM with M = 1 (B is [N,K] when tb). */
-    rt_mtl_cpu_gemm(A.s->host_ptr, B.s->host_ptr, Y.s->host_ptr, dt == DT_F16, 1u, N, K, false, tb);
-    return true;
-}
-
-/* MTL_Q8_0_GEMV A W S Y N K */
-static bool rt_mtl_v_q8(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg A = { NULL, 0 }, W = { NULL, 0 }, S = { NULL, 0 }, Y = { NULL, 0 };
-    uint32_t N = 0, K = 0;
-    if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], DT_U8, &W, e) ||
-        !rt_mtl_arg(st, a[2], DT_F32, &S, e) || !rt_mtl_arg(st, a[3], DT_F32, &Y, e) ||
-        !rt_mtl_u32(a[4], &N, e) || !rt_mtl_u32(a[5], &K, e) || !rt_mtl_need(&A, 1, K, "MTL_Q8_0_GEMV a", e) ||
-        !rt_mtl_need(&W, N, K, "MTL_Q8_0_GEMV W", e) || !rt_mtl_need(&S, 1, N, "MTL_Q8_0_GEMV scales", e) ||
-        !rt_mtl_need(&Y, 1, N, "MTL_Q8_0_GEMV y", e) || !rt_mtl_distinct(&Y, &A, &W, &S, e)) {
-        return false;
-    }
-    *out = Y.h;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_q8_0_gemv(st->metal, A.s->metal_handle, W.s->metal_handle,
-                                                    S.s->metal_handle, Y.s->metal_handle, N, K),
-                             "MTL_Q8_0_GEMV", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        RtVulkanJob job = { .op = RT_VK_Q8_GEMV,
-            .in = {rt_vk_input(A.s, 0, K), rt_vk_input(W.s, 0, (size_t)N*K), rt_vk_input(S.s, 0, N)},
-            .out = Y.s->host_ptr, .out_bytes = (size_t)N*sizeof(float), .n = N, .k = K };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
-    rt_mtl_cpu_q8((const float *)A.s->host_ptr, (const int8_t *)W.s->host_ptr, (const float *)S.s->host_ptr,
-                  (float *)Y.s->host_ptr, N, K);
-    return true;
-}
-
-/* MTL_Q4_G32_GEMV A W S Y N K gs */
-static bool rt_mtl_v_q4(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg A = { NULL, 0 }, W = { NULL, 0 }, S = { NULL, 0 }, Y = { NULL, 0 };
-    uint32_t N = 0, K = 0, gs = 0;
-    if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], DT_U8, &W, e) ||
-        !rt_mtl_arg(st, a[2], DT_F32, &S, e) || !rt_mtl_arg(st, a[3], DT_F32, &Y, e) ||
-        !rt_mtl_u32(a[4], &N, e) || !rt_mtl_u32(a[5], &K, e) || !rt_mtl_u32(a[6], &gs, e)) {
-        return false;
-    }
-    if (gs == 0 || (gs & 1u) != 0u || K % gs != 0u) {
-        return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_Q4_G32_GEMV needs an even group size dividing K");
-    }
-    if (!rt_mtl_need(&A, 1, K, "MTL_Q4_G32_GEMV a", e) || !rt_mtl_need(&W, N, K / 2u, "MTL_Q4_G32_GEMV W", e) ||
-        !rt_mtl_need(&S, N, K / gs, "MTL_Q4_G32_GEMV scales", e) ||
-        !rt_mtl_need(&Y, 1, N, "MTL_Q4_G32_GEMV y", e) || !rt_mtl_distinct(&Y, &A, &W, &S, e)) {
-        return false;
-    }
-    *out = Y.h;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_q4_g32_gemv(st->metal, A.s->metal_handle, W.s->metal_handle,
-                                                      S.s->metal_handle, Y.s->metal_handle, N, K, gs),
-                             "MTL_Q4_G32_GEMV", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        RtVulkanJob job = { .op = RT_VK_Q4_GEMV,
-            .in = {rt_vk_input(A.s, 0, K), rt_vk_input(W.s, 0, (size_t)N*(K/2u)), rt_vk_input(S.s, 0, (size_t)N*(K/gs))},
-            .out = Y.s->host_ptr, .out_bytes = (size_t)N*sizeof(float), .n = N, .k = K, .g = gs };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
-    rt_mtl_cpu_q4((const float *)A.s->host_ptr, (const uint8_t *)W.s->host_ptr, (const float *)S.s->host_ptr,
-                  (float *)Y.s->host_ptr, N, K, gs);
-    return true;
-}
-
-/* MTL_RMSNORM X W|0 Y rows D eps */
-static bool rt_mtl_v_rmsnorm(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg X = { NULL, 0 }, W = { NULL, 0 }, Y = { NULL, 0 };
-    uint32_t rows = 0, D = 0;
-    float eps = 0.0f;
-    bool has_w = strcmp(a[1], "0") != 0;
-    if (!rt_mtl_arg(st, a[0], DT_F32, &X, e) || (has_w && !rt_mtl_arg(st, a[1], DT_F32, &W, e)) ||
-        !rt_mtl_arg(st, a[2], DT_F32, &Y, e) || !rt_mtl_u32(a[3], &rows, e) || !rt_mtl_u32(a[4], &D, e) ||
-        !rt_mtl_f32(a[5], &eps, e) || !rt_mtl_need(&X, rows, D, "MTL_RMSNORM x", e) ||
-        !rt_mtl_need(&Y, rows, D, "MTL_RMSNORM y", e) || (has_w && !rt_mtl_need(&W, 1, D, "MTL_RMSNORM w", e)) ||
-        (has_w && !rt_mtl_distinct(&Y, &W, NULL, NULL, e))) {
-        return false;
-    }
-    *out = Y.h;
-    if (rows == 0 || D == 0) return true;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_rmsnorm_f32(st->metal, X.s->metal_handle, has_w ? W.s->metal_handle : 0,
-                                                      Y.s->metal_handle, rows, D, eps),
-                             "MTL_RMSNORM", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        size_t count = (size_t)rows*D;
-        RtVulkanJob job = { .op = RT_VK_RMSNORM, .in = {rt_vk_input(X.s, 0, count), rt_vk_input(W.s, 0, D)},
-            .out = Y.s->host_ptr, .out_bytes = count*sizeof(float), .m = rows, .n = D, .eps = eps };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
-    rt_mtl_cpu_rmsnorm((const float *)X.s->host_ptr, has_w ? (const float *)W.s->host_ptr : NULL,
-                       (float *)Y.s->host_ptr, rows, D, eps);
-    return true;
-}
-
-/* MTL_ROPE X COS SIN Y rows S D pos_off bwd */
-static bool rt_mtl_v_rope(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg X = { NULL, 0 }, C = { NULL, 0 }, S = { NULL, 0 }, Y = { NULL, 0 };
-    uint32_t rows = 0, Sn = 0, D = 0, pos = 0;
-    bool bwd = false;
-    if (!rt_mtl_arg(st, a[0], DT_F32, &X, e) || !rt_mtl_arg(st, a[1], DT_F32, &C, e) ||
-        !rt_mtl_arg(st, a[2], DT_F32, &S, e) || !rt_mtl_arg(st, a[3], DT_F32, &Y, e) ||
-        !rt_mtl_u32(a[4], &rows, e) || !rt_mtl_u32(a[5], &Sn, e) || !rt_mtl_u32(a[6], &D, e) ||
-        !rt_mtl_u32(a[7], &pos, e) || !rt_mtl_flag(a[8], &bwd, e)) {
-        return false;
-    }
-    if (Sn == 0 || (D & 1u) != 0u || (uint64_t)pos + Sn > RT_METAL_MAX_DIM) {
-        return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_ROPE needs S > 0, even D and pos_off + S in range");
-    }
-    if (!rt_mtl_need(&X, rows, D, "MTL_ROPE x", e) || !rt_mtl_need(&Y, rows, D, "MTL_ROPE y", e) ||
-        !rt_mtl_need(&C, (uint64_t)pos + Sn, D / 2u, "MTL_ROPE cos", e) ||
-        !rt_mtl_need(&S, (uint64_t)pos + Sn, D / 2u, "MTL_ROPE sin", e) || !rt_mtl_distinct(&Y, &C, &S, NULL, e)) {
-        return false;
-    }
-    *out = Y.h;
-    if (rows == 0 || D == 0) return true;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_rope_ex_f32(st->metal, X.s->metal_handle, C.s->metal_handle,
-                                                      S.s->metal_handle, Y.s->metal_handle, rows, Sn, D, pos, bwd),
-                             "MTL_ROPE", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        size_t count = (size_t)rows*D, offset = (size_t)pos*(D/2), table = (size_t)Sn*(D/2);
-        RtVulkanJob job = { .op = RT_VK_ROPE,
-            .in = {rt_vk_input(X.s, 0, count), rt_vk_input(C.s, offset, table), rt_vk_input(S.s, offset, table)},
-            .out = Y.s->host_ptr, .out_bytes = count*sizeof(float), .m = rows, .n = D, .k = Sn, .tb = bwd };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
-    rt_mtl_cpu_rope((const float *)X.s->host_ptr, (const float *)C.s->host_ptr, (const float *)S.s->host_ptr,
-                    (float *)Y.s->host_ptr, rows, Sn, D, pos, bwd);
-    return true;
-}
-
-/* MTL_SOFTMAX X Y rows D */
-static bool rt_mtl_v_softmax(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg X = { NULL, 0 }, Y = { NULL, 0 };
-    uint32_t rows = 0, D = 0;
-    if (!rt_mtl_arg(st, a[0], DT_F32, &X, e) || !rt_mtl_arg(st, a[1], DT_F32, &Y, e) ||
-        !rt_mtl_u32(a[2], &rows, e) || !rt_mtl_u32(a[3], &D, e) || !rt_mtl_need(&X, rows, D, "MTL_SOFTMAX x", e) ||
-        !rt_mtl_need(&Y, rows, D, "MTL_SOFTMAX y", e)) {
-        return false;
-    }
-    *out = Y.h;
-    if (rows == 0 || D == 0) return true;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_softmax_f32(st->metal, X.s->metal_handle, Y.s->metal_handle, rows, D),
-                             "MTL_SOFTMAX", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        size_t count = (size_t)rows*D;
-        RtVulkanJob job = { .op = RT_VK_SOFTMAX, .in = {rt_vk_input(X.s, 0, count)},
-            .out = Y.s->host_ptr, .out_bytes = count*sizeof(float), .m = rows, .n = D };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
-    rt_mtl_cpu_softmax((const float *)X.s->host_ptr, (float *)Y.s->host_ptr, rows, D);
-    return true;
-}
-
-/* MTL_SWIGLU G U O n */
-static bool rt_mtl_v_swiglu(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg G = { NULL, 0 }, U = { NULL, 0 }, O = { NULL, 0 };
-    uint32_t n = 0;
-    if (!rt_mtl_arg(st, a[0], DT_F32, &G, e) || !rt_mtl_arg(st, a[1], DT_F32, &U, e) ||
-        !rt_mtl_arg(st, a[2], DT_F32, &O, e) || !rt_mtl_u32(a[3], &n, e) || !rt_mtl_need(&G, 1, n, "MTL_SWIGLU g", e) ||
-        !rt_mtl_need(&U, 1, n, "MTL_SWIGLU u", e) || !rt_mtl_need(&O, 1, n, "MTL_SWIGLU out", e)) {
-        return false;
-    }
-    *out = O.h;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_swiglu_f32(st->metal, G.s->metal_handle, U.s->metal_handle,
-                                                     O.s->metal_handle, n),
-                             "MTL_SWIGLU", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        RtVulkanJob job = { .op = RT_VK_SWIGLU, .in = {rt_vk_input(G.s, 0, n), rt_vk_input(U.s, 0, n)},
-            .out = O.s->host_ptr, .out_bytes = (size_t)n*sizeof(float), .n = n };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
-    rt_mtl_cpu_swiglu((const float *)G.s->host_ptr, (const float *)U.s->host_ptr, (float *)O.s->host_ptr, n);
-    return true;
-}
-
-/* MTL_SDPA Q K V O B H Hkv Sq Sk Skcap D scale causal */
-static bool rt_mtl_v_sdpa(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg Q = { NULL, 0 }, K = { NULL, 0 }, V = { NULL, 0 }, O = { NULL, 0 };
-    RtMtlSdpa p;
-    memset(&p, 0, sizeof(p));
-    if (!rt_mtl_arg(st, a[0], DT_F32, &Q, e) || !rt_mtl_arg(st, a[1], DT_F32, &K, e) ||
-        !rt_mtl_arg(st, a[2], DT_F32, &V, e) || !rt_mtl_arg(st, a[3], DT_F32, &O, e) ||
-        !rt_mtl_u32(a[4], &p.B, e) || !rt_mtl_u32(a[5], &p.H, e) || !rt_mtl_u32(a[6], &p.Hkv, e) ||
-        !rt_mtl_u32(a[7], &p.Sq, e) || !rt_mtl_u32(a[8], &p.Sk, e) || !rt_mtl_u32(a[9], &p.Skcap, e) ||
-        !rt_mtl_u32(a[10], &p.D, e) || !rt_mtl_f32(a[11], &p.scale, e) || !rt_mtl_flag(a[12], &p.causal, e)) {
-        return false;
-    }
-    uint64_t bh = 0, bhq = 0, bhkv = 0;
-    if (p.Hkv == 0 || p.H % p.Hkv != 0u || p.Sk > p.Skcap || __builtin_mul_overflow((uint64_t)p.B, p.H, &bh) ||
-        bh > RT_METAL_MAX_DIM || __builtin_mul_overflow(bh, (uint64_t)p.Sq, &bhq) ||
-        __builtin_mul_overflow((uint64_t)p.B * p.Hkv, (uint64_t)p.Skcap, &bhkv) || bhq > UINT32_MAX ||
-        bhkv > UINT32_MAX) {
-        return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_SDPA needs Hkv | H, Sk <= Skcap and in-range extents");
-    }
-    if (!rt_mtl_need(&Q, bhq, p.D, "MTL_SDPA q", e) || !rt_mtl_need(&O, bhq, p.D, "MTL_SDPA o", e) ||
-        !rt_mtl_need(&K, bhkv, p.D, "MTL_SDPA k", e) || !rt_mtl_need(&V, bhkv, p.D, "MTL_SDPA v", e) ||
-        !rt_mtl_distinct(&O, &Q, &K, &V, e)) {
-        return false;
-    }
-    *out = O.h;
-    if (p.B == 0 || p.H == 0 || p.Sq == 0 || p.D == 0) return true;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_sdpa_strided_f32(st->metal, Q.s->metal_handle, K.s->metal_handle,
-                                                           V.s->metal_handle, O.s->metal_handle, p.B, p.H, p.Hkv,
-                                                           p.Sq, p.Sk, p.Skcap, p.D, p.scale, p.causal),
-                             "MTL_SDPA", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        size_t qn = (size_t)bhq*p.D, kvn = (size_t)bhkv*p.D;
-        RtVulkanJob job = { .op = RT_VK_SDPA,
-            .in = {rt_vk_input(Q.s, 0, qn), rt_vk_input(K.s, 0, kvn), rt_vk_input(V.s, 0, kvn)},
-            .out = O.s->host_ptr, .out_bytes = qn*sizeof(float), .m = p.Sq, .n = p.Sk, .k = p.D, .tb = p.causal,
-            .b = p.B, .h = p.H, .h_kv = p.Hkv, .kv_cap = p.Skcap, .scale = p.scale };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
-    return rt_mtl_cpu_sdpa(&p, (const float *)Q.s->host_ptr, (const float *)K.s->host_ptr,
-                           (const float *)V.s->host_ptr, (float *)O.s->host_ptr, e);
-}
-
-/* MTL_ADD A B O n */
-static bool rt_mtl_v_add(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg A = { NULL, 0 }, B = { NULL, 0 }, O = { NULL, 0 };
-    uint32_t n = 0;
-    if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], DT_F32, &B, e) ||
-        !rt_mtl_arg(st, a[2], DT_F32, &O, e) || !rt_mtl_u32(a[3], &n, e) || !rt_mtl_need(&A, 1, n, "MTL_ADD a", e) ||
-        !rt_mtl_need(&B, 1, n, "MTL_ADD b", e) || !rt_mtl_need(&O, 1, n, "MTL_ADD out", e)) {
-        return false;
-    }
-    *out = O.h;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_add_f32(st->metal, A.s->metal_handle, B.s->metal_handle,
-                                                  O.s->metal_handle, n),
-                             "MTL_ADD", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        RtVulkanJob job = { .op = RT_VK_ADD, .in = {rt_vk_input(A.s, 0, n), rt_vk_input(B.s, 0, n)},
-            .out = O.s->host_ptr, .out_bytes = (size_t)n*sizeof(float), .n = n };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
-    const float *pa = (const float *)A.s->host_ptr, *pb = (const float *)B.s->host_ptr;
-    float *po = (float *)O.s->host_ptr;
-    for (uint64_t i = 0; i < n; ++i) po[i] = pa[i] + pb[i];
-    return true;
-}
-
-/* MTL_EMBED TABLE IDS O T D V */
-static bool rt_mtl_v_embed(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg Tb = { NULL, 0 }, I = { NULL, 0 }, O = { NULL, 0 };
-    uint32_t T = 0, D = 0, V = 0;
-    if (!rt_mtl_arg(st, a[0], DT_F32, &Tb, e) || !rt_mtl_arg(st, a[1], -1, &I, e) ||
-        !rt_mtl_arg(st, a[2], DT_F32, &O, e) || !rt_mtl_u32(a[3], &T, e) || !rt_mtl_u32(a[4], &D, e) ||
-        !rt_mtl_u32(a[5], &V, e)) {
-        return false;
-    }
-    RtMetalIdKind kind;
-    if (I.s->dtype == DT_U32) kind = RT_METAL_ID_U32;
-    else if (I.s->dtype == DT_I32) kind = RT_METAL_ID_I32;
-    else if (I.s->dtype == DT_I64) kind = RT_METAL_ID_I64;
-    else return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_EMBED ids must be u32, i32 or i64");
-    if (!rt_mtl_need(&Tb, V, D, "MTL_EMBED table", e) || !rt_mtl_need(&I, 1, T, "MTL_EMBED ids", e) ||
-        !rt_mtl_need(&O, T, D, "MTL_EMBED out", e) || !rt_mtl_distinct(&O, &Tb, &I, NULL, e)) {
-        return false;
-    }
-    if ((uint64_t)T * D > RT_METAL_MAX_DIM) return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_EMBED T * D too large");
-    if (!rt_metal_embed_ids_ok(I.s->host_ptr, T, V, kind)) {
-        return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_EMBED token id out of range [0, %u)", V);
-    }
-    *out = O.h;
-    if (T == 0 || D == 0) return true;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_embed_f32(st->metal, Tb.s->metal_handle, I.s->metal_handle,
-                                                    O.s->metal_handle, T, D, V, kind),
-                             "MTL_EMBED", e);
-    }
-#ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        RtVulkanJob job = { .op = RT_VK_EMBED, .in = {rt_vk_input(Tb.s, 0, (size_t)V*D), rt_vk_input(I.s, 0, T)},
-            .out = O.s->host_ptr, .out_bytes = (size_t)T*D*sizeof(float), .m = T, .n = D, .k = V, .g = (uint32_t)kind };
-        return rt_vk_execute(st, &job, e);
-    }
-#endif
-    const uint8_t *ids = (const uint8_t *)I.s->host_ptr;
-    for (uint64_t t = 0; t < T; ++t) {
-        uint64_t id;
-        if (kind == RT_METAL_ID_I64) {
-            int64_t v;
-            memcpy(&v, ids + t * 8u, sizeof(v));
-            id = (uint64_t)v;
-        } else {
-            uint32_t v;
-            memcpy(&v, ids + t * 4u, sizeof(v));
-            id = v;
+            rt_mtl_cpu_gemm(A.s->host_ptr, B.s->host_ptr, C.s->host_ptr, dt == DT_F16, u[0], u[1], u[2], f0, f1);
+            return true;
         }
-        memcpy((float *)O.s->host_ptr + t * D, (const float *)Tb.s->host_ptr + id * D, (size_t)D * sizeof(float));
-    }
-    return true;
-}
-
-/* MTL_CAST X Y n (f32 -> f16 or f16 -> f32, chosen by the slot dtypes) */
-static bool rt_mtl_v_cast(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg X = { NULL, 0 }, Y = { NULL, 0 };
-    uint32_t n = 0;
-    if (!rt_mtl_arg(st, a[0], -1, &X, e) || !rt_mtl_arg(st, a[1], -1, &Y, e) || !rt_mtl_u32(a[2], &n, e) ||
-        !rt_mtl_need(&X, 1, n, "MTL_CAST x", e) || !rt_mtl_need(&Y, 1, n, "MTL_CAST y", e) ||
-        !rt_mtl_distinct(&Y, &X, NULL, NULL, e)) {
-        return false;
-    }
-    bool to16 = X.s->dtype == DT_F32 && Y.s->dtype == DT_F16;
-    if (!to16 && !(X.s->dtype == DT_F16 && Y.s->dtype == DT_F32)) {
-        return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_CAST supports f32 -> f16 and f16 -> f32");
-    }
-    *out = Y.h;
-    if (st->is_metal) {
-        RtMetalStatus ms = to16 ? rt_metal_cast_f32_to_f16(st->metal, X.s->metal_handle, Y.s->metal_handle, n)
-                                : rt_metal_cast_f16_to_f32(st->metal, X.s->metal_handle, Y.s->metal_handle, n);
-        return rt_mtl_status(st, ms, "MTL_CAST", e);
-    }
+        case 1: {
+            /* MTL_GEMV dt A B Y N K tb */
+            if (!rt_mtl_dt(a[0], &dt, e) || !rt_mtl_arg(st, a[1], dt, &A, e) || !rt_mtl_arg(st, a[2], dt, &B, e) ||
+                !rt_mtl_arg(st, a[3], dt, &C, e) || !rt_mtl_u32(a[4], &u[0], e) || !rt_mtl_u32(a[5], &u[1], e) ||
+                !rt_mtl_flag(a[6], &f1, e)) {
+                return false;
+            }
+            uint64_t p[10] = { u[0], u[1] };
+            if (rt_mtl_plan(1, dt, &A, &B, &C, NULL, p, &po, e) < 0) return false;
+            *out = C.h;
+            if (st->is_metal) {
+                RtMetalStatus ms = dt == DT_F16
+                    ? rt_metal_gemv_f16(st->metal, A.s->metal_handle, B.s->metal_handle, C.s->metal_handle, u[0], u[1], f1)
+                    : rt_metal_gemv_f32(st->metal, A.s->metal_handle, B.s->metal_handle, C.s->metal_handle, u[0], u[1], f1);
+                return rt_mtl_status(st, ms, "MTL_GEMV", e);
+            }
 #ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        if (n == 0u) return true;
-        RtVulkanJob job = {
-            .op = to16 ? RT_VK_CAST_F32_F16 : RT_VK_CAST_F16_F32,
-            .in = { rt_vk_input(X.s, 0, n) },
-            .out = Y.s->host_ptr,
-            .out_bytes = (size_t)n * (to16 ? sizeof(uint16_t) : sizeof(float)),
-            .n = n
-        };
-        return rt_vk_execute(st, &job, e);
-    }
+            if (st->vulkan && dt == DT_F32) {
+                RtVulkanJob j = {
+                    .op = RT_VK_GEMV,
+                    .in = { rt_vk_input(A.s, 0, (size_t)po.n_a), rt_vk_input(B.s, 0, (size_t)po.n_b) },
+                    .out = C.s->host_ptr,
+                    .out_bytes = (size_t)po.n_o * sizeof(float),
+                    .n = u[0],
+                    .k = u[1],
+                    .tb = f1
+                };
+                return rt_vk_execute(st, &j, e);
+            }
 #endif
-    for (uint64_t i = 0; i < n; ++i) {
-        if (to16) ((uint16_t *)Y.s->host_ptr)[i] = rt_f32_to_f16(((const float *)X.s->host_ptr)[i]);
-        else ((float *)Y.s->host_ptr)[i] = rt_f16_to_f32(((const uint16_t *)X.s->host_ptr)[i]);
-    }
-    return true;
-}
-
-/* MTL_COPY SRC DST n0 n1 n2 src_off src_s0 src_s1 dst_off dst_s0 dst_s1 */
-static bool rt_mtl_v_copy(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    RtMtlArg S = { NULL, 0 }, D = { NULL, 0 };
-    RtMetalCopy3D c;
-    memset(&c, 0, sizeof(c));
-    uint64_t v[6];
-    if (!rt_mtl_arg(st, a[0], DT_F32, &S, e) || !rt_mtl_arg(st, a[1], DT_F32, &D, e) ||
-        !rt_mtl_u32(a[2], &c.n0, e) || !rt_mtl_u32(a[3], &c.n1, e) || !rt_mtl_u32(a[4], &c.n2, e) ||
-        !rt_mtl_distinct(&D, &S, NULL, NULL, e)) {
-        return false;
-    }
-    for (int i = 0; i < 6; ++i) {
-        if (!rt_parse_u64(a[5 + i], &v[i])) return rt_mtl_fail(e, "ERR_PARSE", "MTL_COPY bad offset/stride");
-    }
-    c.src_off = v[0]; c.src_s0 = v[1]; c.src_s1 = v[2];
-    c.dst_off = v[3]; c.dst_s0 = v[4]; c.dst_s1 = v[5];
-    RtMetalStatus ck = rt_metal_copy3d_check(&c, (uint64_t)S.s->numel, (uint64_t)D.s->numel);
-    if (ck != RT_METAL_OK) {
-        return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_COPY out of bounds or overlapping destination (%d)", (int)ck);
-    }
-    *out = D.h;
-    if (c.n0 == 0u || c.n1 == 0u || c.n2 == 0u) return true;
-    if (st->is_metal) {
-        return rt_mtl_status(st, rt_metal_copy_strided_f32(st->metal, S.s->metal_handle, D.s->metal_handle, &c),
-                             "MTL_COPY", e);
-    }
+            rt_mtl_cpu_gemm(A.s->host_ptr, B.s->host_ptr, C.s->host_ptr, dt == DT_F16, 1u, u[0], u[1], false, f1);
+            return true;
+        }
+        case 2:
+        case 3: {
+            /* MTL_Q8_0_GEMV A W S Y N K (op=2) / MTL_Q4_G32_GEMV A W S Y N K gs (op=3) */
+            if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], DT_U8, &B, e) ||
+                !rt_mtl_arg(st, a[2], DT_F32, &C, e) || !rt_mtl_arg(st, a[3], DT_F32, &D, e) ||
+                !rt_mtl_u32(a[4], &u[0], e) || !rt_mtl_u32(a[5], &u[1], e) ||
+                (op == 3 && !rt_mtl_u32(a[6], &u[2], e))) {
+                return false;
+            }
+            uint64_t p[10] = { u[0], u[1], u[2] };
+            if (rt_mtl_plan((uint64_t)op, DT_F32, &A, &B, &C, &D, p, &po, e) < 0) return false;
+            *out = D.h;
+            if (st->is_metal) {
+                RtMetalStatus ms = (op == 2)
+                    ? rt_metal_q8_0_gemv(st->metal, A.s->metal_handle, B.s->metal_handle, C.s->metal_handle, D.s->metal_handle, u[0], u[1])
+                    : rt_metal_q4_g32_gemv(st->metal, A.s->metal_handle, B.s->metal_handle, C.s->metal_handle, D.s->metal_handle, u[0], u[1], u[2]);
+                return rt_mtl_status(st, ms, (op == 2) ? "MTL_Q8_0_GEMV" : "MTL_Q4_G32_GEMV", e);
+            }
 #ifdef ALIEN_ML_WITH_VULKAN
-    if (st->vulkan) {
-        uint64_t src_end = c.src_off + (uint64_t)(c.n0 - 1u) * c.src_s0 + (uint64_t)(c.n1 - 1u) * c.src_s1 + (uint64_t)c.n2;
-        uint64_t dst_end = c.dst_off + (uint64_t)(c.n0 - 1u) * c.dst_s0 + (uint64_t)(c.n1 - 1u) * c.dst_s1 + (uint64_t)c.n2;
-        RtVulkanCopy3D vc = {
-            c.n0, c.n1, c.n2,
-            c.src_off, c.src_s0, c.src_s1,
-            c.dst_off, c.dst_s0, c.dst_s1
-        };
-        RtVulkanJob job = {
-            .op = RT_VK_COPY_STRIDED,
-            .in = { rt_vk_input(S.s, 0, (size_t)src_end) },
-            .out = D.s->host_ptr,
-            .out_bytes = (size_t)dst_end * sizeof(float),
-            .copy = vc
-        };
-        return rt_vk_execute(st, &job, e);
-    }
+            if (st->vulkan) {
+                RtVulkanJob j = {
+                    .op = (op == 2) ? RT_VK_Q8_GEMV : RT_VK_Q4_GEMV,
+                    .in = { rt_vk_input(A.s, 0, (size_t)po.n_a), rt_vk_input(B.s, 0, (size_t)po.n_b), rt_vk_input(C.s, 0, (size_t)po.n_c) },
+                    .out = D.s->host_ptr,
+                    .out_bytes = (size_t)po.n_o * sizeof(float),
+                    .n = u[0],
+                    .k = u[1],
+                    .g = u[2]
+                };
+                return rt_vk_execute(st, &j, e);
+            }
 #endif
-    const float *src = (const float *)S.s->host_ptr;
-    float *dst = (float *)D.s->host_ptr;
-    for (uint64_t i0 = 0; i0 < c.n0; ++i0) {
-        for (uint64_t i1 = 0; i1 < c.n1; ++i1) {
-            memcpy(dst + c.dst_off + i0 * c.dst_s0 + i1 * c.dst_s1, src + c.src_off + i0 * c.src_s0 + i1 * c.src_s1,
-                   (size_t)c.n2 * sizeof(float));
+            if (op == 2) {
+                rt_mtl_cpu_q8((const float *)A.s->host_ptr, (const int8_t *)B.s->host_ptr,
+                              (const float *)C.s->host_ptr, (float *)D.s->host_ptr, u[0], u[1]);
+            } else {
+                rt_mtl_cpu_q4((const float *)A.s->host_ptr, (const uint8_t *)B.s->host_ptr,
+                              (const float *)C.s->host_ptr, (float *)D.s->host_ptr, u[0], u[1], u[2]);
+            }
+            return true;
+        }
+        case 4: {
+            /* MTL_RMSNORM X W|0 Y rows D eps */
+            bool hw = strcmp(a[1], "0") != 0;
+            if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || (hw && !rt_mtl_arg(st, a[1], DT_F32, &B, e)) ||
+                !rt_mtl_arg(st, a[2], DT_F32, &C, e) || !rt_mtl_u32(a[3], &u[0], e) || !rt_mtl_u32(a[4], &u[1], e) ||
+                !rt_mtl_f32(a[5], &sc, e)) {
+                return false;
+            }
+            uint64_t p[10] = { u[0], u[1] };
+            prc = rt_mtl_plan(4, DT_F32, &A, hw ? &B : NULL, &C, NULL, p, &po, e);
+            if (prc < 0) return false;
+            *out = C.h;
+            if (prc > 0) return true;
+            if (st->is_metal) {
+                return rt_mtl_status(st, rt_metal_rmsnorm_f32(st->metal, A.s->metal_handle, hw ? B.s->metal_handle : 0,
+                                                              C.s->metal_handle, u[0], u[1], sc), "MTL_RMSNORM", e);
+            }
+#ifdef ALIEN_ML_WITH_VULKAN
+            if (st->vulkan) {
+                RtVulkanJob j = {
+                    .op = RT_VK_RMSNORM,
+                    .in = { rt_vk_input(A.s, 0, (size_t)po.n_a), rt_vk_input(B.s, 0, (size_t)po.n_b) },
+                    .out = C.s->host_ptr,
+                    .out_bytes = (size_t)po.n_o * sizeof(float),
+                    .m = u[0],
+                    .n = u[1],
+                    .eps = sc
+                };
+                return rt_vk_execute(st, &j, e);
+            }
+#endif
+            rt_mtl_cpu_rmsnorm((const float *)A.s->host_ptr, hw ? (const float *)B.s->host_ptr : NULL,
+                               (float *)C.s->host_ptr, u[0], u[1], sc);
+            return true;
+        }
+        case 5: {
+            /* MTL_ROPE X COS SIN Y rows S D pos_off bwd */
+            if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], DT_F32, &B, e) ||
+                !rt_mtl_arg(st, a[2], DT_F32, &C, e) || !rt_mtl_arg(st, a[3], DT_F32, &D, e) ||
+                !rt_mtl_u32(a[4], &u[0], e) || !rt_mtl_u32(a[5], &u[1], e) || !rt_mtl_u32(a[6], &u[2], e) ||
+                !rt_mtl_u32(a[7], &u[3], e) || !rt_mtl_flag(a[8], &f0, e)) {
+                return false;
+            }
+            uint64_t p[10] = { u[0], u[1], u[2], u[3] };
+            prc = rt_mtl_plan(5, DT_F32, &A, &B, &C, &D, p, &po, e);
+            if (prc < 0) return false;
+            *out = D.h;
+            if (prc > 0) return true;
+            if (st->is_metal) {
+                return rt_mtl_status(st, rt_metal_rope_ex_f32(st->metal, A.s->metal_handle, B.s->metal_handle,
+                                                              C.s->metal_handle, D.s->metal_handle, u[0], u[1], u[2], u[3], f0),
+                                     "MTL_ROPE", e);
+            }
+#ifdef ALIEN_ML_WITH_VULKAN
+            if (st->vulkan) {
+                RtVulkanJob j = {
+                    .op = RT_VK_ROPE,
+                    .in = { rt_vk_input(A.s, 0, (size_t)po.n_a),
+                            rt_vk_input(B.s, (size_t)po.aux0, (size_t)po.n_b),
+                            rt_vk_input(C.s, (size_t)po.aux0, (size_t)po.n_b) },
+                    .out = D.s->host_ptr,
+                    .out_bytes = (size_t)po.n_o * sizeof(float),
+                    .m = u[0],
+                    .n = u[2],
+                    .k = u[1],
+                    .tb = f0
+                };
+                return rt_vk_execute(st, &j, e);
+            }
+#endif
+            rt_mtl_cpu_rope((const float *)A.s->host_ptr, (const float *)B.s->host_ptr,
+                            (const float *)C.s->host_ptr, (float *)D.s->host_ptr, u[0], u[1], u[2], u[3], f0);
+            return true;
+        }
+        default: {
+            /* MTL_SOFTMAX X Y rows D (op=6) */
+            if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], DT_F32, &B, e) ||
+                !rt_mtl_u32(a[2], &u[0], e) || !rt_mtl_u32(a[3], &u[1], e)) {
+                return false;
+            }
+            uint64_t p[10] = { u[0], u[1] };
+            prc = rt_mtl_plan(6, DT_F32, &A, &B, NULL, NULL, p, &po, e);
+            if (prc < 0) return false;
+            *out = B.h;
+            if (prc > 0) return true;
+            if (st->is_metal) {
+                return rt_mtl_status(st, rt_metal_softmax_f32(st->metal, A.s->metal_handle, B.s->metal_handle, u[0], u[1]),
+                                     "MTL_SOFTMAX", e);
+            }
+#ifdef ALIEN_ML_WITH_VULKAN
+            if (st->vulkan) {
+                RtVulkanJob j = {
+                    .op = RT_VK_SOFTMAX,
+                    .in = { rt_vk_input(A.s, 0, (size_t)po.n_a) },
+                    .out = B.s->host_ptr,
+                    .out_bytes = (size_t)po.n_o * sizeof(float),
+                    .m = u[0],
+                    .n = u[1]
+                };
+                return rt_vk_execute(st, &j, e);
+            }
+#endif
+            rt_mtl_cpu_softmax((const float *)A.s->host_ptr, (float *)B.s->host_ptr, u[0], u[1]);
+            return true;
         }
     }
-    return true;
 }
 
-/* MTL_SIMDGROUP 0|1: toggles the simdgroup_matrix GEMM path; replies with the resulting state. */
-static bool rt_mtl_v_simdgroup(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
-    bool on = false;
-    if (!rt_mtl_flag(a[0], &on, e)) return false;
-    if (st->is_metal) {
-        RtMetalStatus ms = rt_metal_set_simdgroup(st->metal, on);
-        if (ms != RT_METAL_OK && !(ms == RT_METAL_ERR_UNAVAILABLE && on)) return rt_mtl_status(st, ms, "MTL_SIMDGROUP", e);
-        *out = rt_metal_simdgroup_active(st->metal) ? 1u : 0u;
-        return true;
+/* MTL_* verb execution (ops 7..13): SWIGLU, SDPA, ADD, EMBED, CAST, COPY, SIMDGROUP. */
+static bool rt_mtl_exec_op_b(RtState *st, int op, char **a, uint64_t *out, RtMtlErr *e) {
+    RtMtlArg A = { NULL, 0 };
+    RtMtlArg B = { NULL, 0 };
+    RtMtlArg C = { NULL, 0 };
+    RtMtlArg D = { NULL, 0 };
+    uint32_t u[3] = { 0, 0, 0 };
+    bool f0 = false;
+    RtMtlW4ePlan po;
+    int prc = 0;
+
+    switch (op) {
+        case 7:
+        case 9: {
+            /* MTL_SWIGLU G U O n (op=7) / MTL_ADD A B O n (op=9) */
+            if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], DT_F32, &B, e) ||
+                !rt_mtl_arg(st, a[2], DT_F32, &C, e) || !rt_mtl_u32(a[3], &u[0], e)) {
+                return false;
+            }
+            uint64_t p[10] = { u[0] };
+            if (rt_mtl_plan((uint64_t)op, DT_F32, &A, &B, &C, NULL, p, &po, e) < 0) return false;
+            *out = C.h;
+            if (st->is_metal) {
+                RtMetalStatus ms = (op == 7)
+                    ? rt_metal_swiglu_f32(st->metal, A.s->metal_handle, B.s->metal_handle, C.s->metal_handle, u[0])
+                    : rt_metal_add_f32(st->metal, A.s->metal_handle, B.s->metal_handle, C.s->metal_handle, u[0]);
+                return rt_mtl_status(st, ms, (op == 7) ? "MTL_SWIGLU" : "MTL_ADD", e);
+            }
+#ifdef ALIEN_ML_WITH_VULKAN
+            if (st->vulkan) {
+                RtVulkanJob j = {
+                    .op = (op == 7) ? RT_VK_SWIGLU : RT_VK_ADD,
+                    .in = { rt_vk_input(A.s, 0, u[0]), rt_vk_input(B.s, 0, u[0]) },
+                    .out = C.s->host_ptr,
+                    .out_bytes = (size_t)u[0] * sizeof(float),
+                    .n = u[0]
+                };
+                return rt_vk_execute(st, &j, e);
+            }
+#endif
+            if (op == 7) {
+                rt_mtl_cpu_swiglu((const float *)A.s->host_ptr, (const float *)B.s->host_ptr, (float *)C.s->host_ptr, u[0]);
+            } else {
+                const float *pa = (const float *)A.s->host_ptr;
+                const float *pb = (const float *)B.s->host_ptr;
+                float *pc = (float *)C.s->host_ptr;
+                for (uint64_t i = 0; i < u[0]; ++i) {
+                    pc[i] = pa[i] + pb[i];
+                }
+            }
+            return true;
+        }
+        case 8: {
+            /* MTL_SDPA Q K V O B H Hkv Sq Sk Skcap D scale causal */
+            RtMtlSdpa sdp;
+            memset(&sdp, 0, sizeof(sdp));
+            if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], DT_F32, &B, e) ||
+                !rt_mtl_arg(st, a[2], DT_F32, &C, e) || !rt_mtl_arg(st, a[3], DT_F32, &D, e) ||
+                !rt_mtl_u32(a[4], &sdp.B, e) || !rt_mtl_u32(a[5], &sdp.H, e) || !rt_mtl_u32(a[6], &sdp.Hkv, e) ||
+                !rt_mtl_u32(a[7], &sdp.Sq, e) || !rt_mtl_u32(a[8], &sdp.Sk, e) || !rt_mtl_u32(a[9], &sdp.Skcap, e) ||
+                !rt_mtl_u32(a[10], &sdp.D, e) || !rt_mtl_f32(a[11], &sdp.scale, e) || !rt_mtl_flag(a[12], &sdp.causal, e)) {
+                return false;
+            }
+            uint64_t p[10] = { sdp.B, sdp.H, sdp.Hkv, sdp.Sq, sdp.Sk, sdp.Skcap, sdp.D };
+            prc = rt_mtl_plan(8, DT_F32, &A, &B, &C, &D, p, &po, e);
+            if (prc < 0) return false;
+            *out = D.h;
+            if (prc > 0) return true;
+            if (st->is_metal) {
+                return rt_mtl_status(st, rt_metal_sdpa_strided_f32(st->metal, A.s->metal_handle, B.s->metal_handle,
+                                                                   C.s->metal_handle, D.s->metal_handle,
+                                                                   sdp.B, sdp.H, sdp.Hkv, sdp.Sq, sdp.Sk, sdp.Skcap,
+                                                                   sdp.D, sdp.scale, sdp.causal), "MTL_SDPA", e);
+            }
+#ifdef ALIEN_ML_WITH_VULKAN
+            if (st->vulkan) {
+                RtVulkanJob j = {
+                    .op = RT_VK_SDPA,
+                    .in = { rt_vk_input(A.s, 0, (size_t)po.n_a),
+                            rt_vk_input(B.s, 0, (size_t)po.n_b),
+                            rt_vk_input(C.s, 0, (size_t)po.n_b) },
+                    .out = D.s->host_ptr,
+                    .out_bytes = (size_t)po.n_o * sizeof(float),
+                    .m = sdp.Sq,
+                    .n = sdp.Sk,
+                    .k = sdp.D,
+                    .tb = sdp.causal,
+                    .b = sdp.B,
+                    .h = sdp.H,
+                    .h_kv = sdp.Hkv,
+                    .kv_cap = sdp.Skcap,
+                    .scale = sdp.scale
+                };
+                return rt_vk_execute(st, &j, e);
+            }
+#endif
+            return rt_mtl_cpu_sdpa(&sdp, (const float *)A.s->host_ptr, (const float *)B.s->host_ptr,
+                                   (const float *)C.s->host_ptr, (float *)D.s->host_ptr, e);
+        }
+        case 10: {
+            /* MTL_EMBED TABLE IDS O T D V */
+            if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], -1, &B, e) ||
+                !rt_mtl_arg(st, a[2], DT_F32, &C, e) || !rt_mtl_u32(a[3], &u[0], e) ||
+                !rt_mtl_u32(a[4], &u[1], e) || !rt_mtl_u32(a[5], &u[2], e)) {
+                return false;
+            }
+            uint64_t p[10] = { u[0], u[1], u[2] };
+            prc = rt_mtl_plan(10, DT_F32, &A, &B, &C, NULL, p, &po, e);
+            if (prc < 0) return false;
+            RtMetalIdKind kind = (RtMetalIdKind)po.aux0;
+            size_t ib = (size_t)u[0] * (kind == RT_METAL_ID_I64 ? 8u : 4u);
+            static const uint8_t z0 = 0;
+            if (!w4e_as_mtl_embed_ids_ok(u[0] ? (const uint8_t *)B.s->host_ptr : &z0, (int64_t)ib,
+                                         (int64_t)u[0], (int64_t)u[2], (int64_t)kind)) {
+                return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_EMBED token id out of range [0, %u)", u[2]);
+            }
+            *out = C.h;
+            if (prc > 0 || u[1] == 0) return true;
+            if (st->is_metal) {
+                return rt_mtl_status(st, rt_metal_embed_f32(st->metal, A.s->metal_handle, B.s->metal_handle,
+                                                            C.s->metal_handle, u[0], u[1], u[2], kind), "MTL_EMBED", e);
+            }
+#ifdef ALIEN_ML_WITH_VULKAN
+            if (st->vulkan) {
+                RtVulkanJob j = {
+                    .op = RT_VK_EMBED,
+                    .in = { rt_vk_input(A.s, 0, (size_t)po.n_a), rt_vk_input(B.s, 0, (size_t)po.n_b) },
+                    .out = C.s->host_ptr,
+                    .out_bytes = (size_t)po.n_o * sizeof(float),
+                    .m = u[0],
+                    .n = u[1],
+                    .k = u[2],
+                    .g = (uint32_t)kind
+                };
+                return rt_vk_execute(st, &j, e);
+            }
+#endif
+            int64_t cr = (kind == RT_METAL_ID_I64)
+                ? w4e_as_mtl_cpu_embed8((const uint8_t *)A.s->host_ptr, (int64_t)(po.n_a * 4u),
+                                        (const uint8_t *)B.s->host_ptr, (int64_t)ib,
+                                        (uint8_t *)C.s->host_ptr, (int64_t)(po.n_o * 4u))
+                : w4e_as_mtl_cpu_embed4((const uint8_t *)A.s->host_ptr, (int64_t)(po.n_a * 4u),
+                                        (const uint8_t *)B.s->host_ptr, (int64_t)ib,
+                                        (uint8_t *)C.s->host_ptr, (int64_t)(po.n_o * 4u));
+            return cr != 0 || rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_EMBED copy failed");
+        }
+        case 11: {
+            /* MTL_CAST X Y n */
+            if (!rt_mtl_arg(st, a[0], -1, &A, e) || !rt_mtl_arg(st, a[1], -1, &B, e) || !rt_mtl_u32(a[2], &u[0], e)) {
+                return false;
+            }
+            uint64_t p[10] = { u[0] };
+            if (rt_mtl_plan(11, DT_F32, &A, &B, NULL, NULL, p, &po, e) < 0) return false;
+            bool to16 = po.aux0 != 0;
+            *out = B.h;
+            if (st->is_metal) {
+                RtMetalStatus ms = to16
+                    ? rt_metal_cast_f32_to_f16(st->metal, A.s->metal_handle, B.s->metal_handle, u[0])
+                    : rt_metal_cast_f16_to_f32(st->metal, A.s->metal_handle, B.s->metal_handle, u[0]);
+                return rt_mtl_status(st, ms, "MTL_CAST", e);
+            }
+#ifdef ALIEN_ML_WITH_VULKAN
+            if (st->vulkan) {
+                if (u[0] == 0u) return true;
+                RtVulkanJob j = {
+                    .op = to16 ? RT_VK_CAST_F32_F16 : RT_VK_CAST_F16_F32,
+                    .in = { rt_vk_input(A.s, 0, u[0]) },
+                    .out = B.s->host_ptr,
+                    .out_bytes = (size_t)u[0] * (to16 ? 2u : 4u),
+                    .n = u[0]
+                };
+                return rt_vk_execute(st, &j, e);
+            }
+#endif
+            if (u[0] == 0u) return true;
+            return w4e_as_mtl_cpu_cast((const uint8_t *)A.s->host_ptr, (int64_t)((size_t)u[0] * (to16 ? 4u : 2u)),
+                                       (uint8_t *)B.s->host_ptr, (int64_t)((size_t)u[0] * (to16 ? 2u : 4u)),
+                                       (int64_t)u[0], to16 ? 1 : 0) != 0;
+        }
+        case 12: {
+            /* MTL_COPY SRC DST n0 n1 n2 soff ss0 ss1 doff ds0 ds1 */
+            RtMetalCopy3D c;
+            memset(&c, 0, sizeof(c));
+            uint64_t v[6];
+            if (!rt_mtl_arg(st, a[0], DT_F32, &A, e) || !rt_mtl_arg(st, a[1], DT_F32, &B, e) ||
+                !rt_mtl_u32(a[2], &c.n0, e) || !rt_mtl_u32(a[3], &c.n1, e) || !rt_mtl_u32(a[4], &c.n2, e)) {
+                return false;
+            }
+            if (B.s == A.s) {
+                return rt_mtl_fail(e, "ERR_INVALID_ARG", "destination must not alias an input");
+            }
+            for (int i = 0; i < 6; ++i) {
+                if (!rt_parse_u64(a[5 + i], &v[i])) {
+                    return rt_mtl_fail(e, "ERR_PARSE", "MTL_COPY bad offset/stride");
+                }
+            }
+            c.src_off = v[0];
+            c.src_s0 = v[1];
+            c.src_s1 = v[2];
+            c.dst_off = v[3];
+            c.dst_s0 = v[4];
+            c.dst_s1 = v[5];
+            int64_t ck = w4e_as_mtl_copy3d_check((const uint8_t *)&c, (int64_t)sizeof(c), A.s->numel, B.s->numel);
+            if (ck != 0) {
+                return rt_mtl_fail(e, "ERR_INVALID_ARG", "MTL_COPY out of bounds or overlapping (%d)", (int)ck);
+            }
+            *out = B.h;
+            if (c.n0 == 0u || c.n1 == 0u || c.n2 == 0u) return true;
+            if (st->is_metal) {
+                return rt_mtl_status(st, rt_metal_copy_strided_f32(st->metal, A.s->metal_handle, B.s->metal_handle, &c),
+                                     "MTL_COPY", e);
+            }
+#ifdef ALIEN_ML_WITH_VULKAN
+            if (st->vulkan) {
+                uint64_t se = c.src_off + (uint64_t)(c.n0 - 1u) * c.src_s0 + (uint64_t)(c.n1 - 1u) * c.src_s1 + c.n2;
+                uint64_t de = c.dst_off + (uint64_t)(c.n0 - 1u) * c.dst_s0 + (uint64_t)(c.n1 - 1u) * c.dst_s1 + c.n2;
+                RtVulkanCopy3D vc = { c.n0, c.n1, c.n2, c.src_off, c.src_s0, c.src_s1, c.dst_off, c.dst_s0, c.dst_s1 };
+                RtVulkanJob j = {
+                    .op = RT_VK_COPY_STRIDED,
+                    .in = { rt_vk_input(A.s, 0, (size_t)se) },
+                    .out = B.s->host_ptr,
+                    .out_bytes = (size_t)de * sizeof(float),
+                    .copy = vc
+                };
+                return rt_vk_execute(st, &j, e);
+            }
+#endif
+            const float *src = (const float *)A.s->host_ptr;
+            float *dst = (float *)B.s->host_ptr;
+            for (uint64_t i0 = 0; i0 < c.n0; ++i0) {
+                for (uint64_t i1 = 0; i1 < c.n1; ++i1) {
+                    memcpy(dst + c.dst_off + i0 * c.dst_s0 + i1 * c.dst_s1,
+                           src + c.src_off + i0 * c.src_s0 + i1 * c.src_s1,
+                           (size_t)c.n2 * sizeof(float));
+                }
+            }
+            return true;
+        }
+        case 13: {
+            /* MTL_SIMDGROUP 0|1 */
+            if (!rt_mtl_flag(a[0], &f0, e)) return false;
+            if (st->is_metal) {
+                RtMetalStatus ms = rt_metal_set_simdgroup(st->metal, f0);
+                if (ms != RT_METAL_OK && !(ms == RT_METAL_ERR_UNAVAILABLE && f0)) {
+                    return rt_mtl_status(st, ms, "MTL_SIMDGROUP", e);
+                }
+                *out = rt_metal_simdgroup_active(st->metal) ? 1u : 0u;
+                return true;
+            }
+            *out = 0;
+            return true;
+        }
+        default:
+            return rt_mtl_fail(e, "ERR_UNKNOWN_VERB", "unknown Metal verb");
     }
-    *out = 0;
-    return true;
 }
+
+/* Runs one MTL_* verb (name without the prefix); false with e filled on any error. */
+static bool rt_mtl_exec_verb(RtState *st, const char *name, char **args, int nargs, uint64_t *out, RtMtlErr *e) {
+    if (st->is_cuda) return rt_mtl_fail(e, "ERR_NO_METAL", "MTL_* verbs need a --device metal or cpu session");
+    int64_t vid = w4e_as_mtl_verb_id((const uint8_t *)name, (int64_t)strlen(name));
+    if (vid < 0) return rt_mtl_fail(e, "ERR_UNKNOWN_VERB", "unknown Metal verb MTL_%.48s", name);
+    int want_n = (int)(vid >> 8);
+    int op = (int)(vid & 255);
+    if (nargs != want_n) {
+        return rt_mtl_fail(e, "ERR_PARSE", "MTL_%s expects %d args, got %d", name, want_n, nargs);
+    }
+    return (op <= 6) ? rt_mtl_exec_op_a(st, op, args, out, e) : rt_mtl_exec_op_b(st, op, args, out, e);
+}
+#endif
 
 /* -------------------------------------------------------------------------
  * 5. Verb routing (handle_line and exec_compute_op hooks)
@@ -1041,32 +1107,6 @@ static void rt_mtl_send_info(RtState *st, int fd, uint64_t req_id) {
     send_ok(fd, req_id, payload);
 }
 
-/* Runs one MTL_* verb (name without the prefix); false with e filled on any error. */
-static bool rt_mtl_exec_verb(RtState *st, const char *name, char **args, int nargs, uint64_t *out, RtMtlErr *e) {
-    static const struct {
-        const char *name;
-        int nargs;
-        RtMtlVerbFn fn;
-    } verbs[] = {
-        { "GEMM", 9, rt_mtl_v_gemm },       { "GEMV", 7, rt_mtl_v_gemv },
-        { "Q8_0_GEMV", 6, rt_mtl_v_q8 },    { "Q4_G32_GEMV", 7, rt_mtl_v_q4 },
-        { "RMSNORM", 6, rt_mtl_v_rmsnorm }, { "ROPE", 9, rt_mtl_v_rope },
-        { "SOFTMAX", 4, rt_mtl_v_softmax }, { "SWIGLU", 4, rt_mtl_v_swiglu },
-        { "SDPA", 13, rt_mtl_v_sdpa },      { "ADD", 4, rt_mtl_v_add },
-        { "EMBED", 6, rt_mtl_v_embed },     { "CAST", 3, rt_mtl_v_cast },
-        { "COPY", 11, rt_mtl_v_copy },      { "SIMDGROUP", 1, rt_mtl_v_simdgroup },
-    };
-    if (st->is_cuda) return rt_mtl_fail(e, "ERR_NO_METAL", "MTL_* verbs need a --device metal or cpu session");
-    for (size_t i = 0; i < sizeof(verbs) / sizeof(verbs[0]); ++i) {
-        if (strcmp(name, verbs[i].name) != 0) continue;
-        if (nargs != verbs[i].nargs) {
-            return rt_mtl_fail(e, "ERR_PARSE", "MTL_%s expects %d args, got %d", name, verbs[i].nargs, nargs);
-        }
-        return verbs[i].fn(st, args, out, e);
-    }
-    return rt_mtl_fail(e, "ERR_UNKNOWN_VERB", "unknown Metal verb MTL_%.48s", name);
-}
-
 /* handle_line hook: serves MTL_* verbs and the Metal INFO payload; false lets the daemon continue. */
 RT_NOINLINE static bool rt_mtl_handle_line(RtState *st, int fd, uint64_t req_id, const char *verb, char **toks, int ntoks) {
     if (st->is_metal && strcmp(verb, "INFO") == 0) {
@@ -1078,7 +1118,14 @@ RT_NOINLINE static bool rt_mtl_handle_line(RtState *st, int fd, uint64_t req_id,
         rt_mtl_send_info(st, fd, req_id);
         return true;
     }
-    char code[32] = "ERR_INVALID_ARG", msg[256] = "";
+#ifndef ALIEN_ML_HAVE_W4E_LEAVES
+    (void)toks;
+    (void)ntoks;
+    send_err(fd, req_id, 0, "ERR_UNSUPPORTED", "MTL_* verbs require ALIEN_ML_HAVE_W4E_LEAVES");
+    return true;
+#else
+    char code[32] = "ERR_INVALID_ARG";
+    char msg[256] = "";
     RtMtlErr e = { code, msg, sizeof(msg) };
     uint64_t out = 0;
     if (!rt_mtl_exec_verb(st, verb + 4, toks + 3, ntoks - 3, &out, &e)) {
@@ -1087,6 +1134,7 @@ RT_NOINLINE static bool rt_mtl_handle_line(RtState *st, int fd, uint64_t req_id,
     }
     send_ok_u64(fd, req_id, out);
     return true;
+#endif
 }
 
 /* exec_compute_op hook: generic GEMM / CAST over f32|f16 Metal slots run on the GPU.
@@ -1094,25 +1142,51 @@ RT_NOINLINE static bool rt_mtl_handle_line(RtState *st, int fd, uint64_t req_id,
 static int rt_mtl_exec_compute(RtState *st, char **toks, int ntoks, bool in_batch, const uint64_t *reg_h,
                                int cur_op, uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (!st->is_metal) return 0;
+#ifndef ALIEN_ML_HAVE_W4E_LEAVES
+    (void)toks;
+    (void)ntoks;
+    (void)in_batch;
+    (void)reg_h;
+    (void)cur_op;
+    (void)out_h;
+    strcpy(errcode, "ERR_UNSUPPORTED");
+    snprintf(errbuf, errsz, "Metal compute requires ALIEN_ML_HAVE_W4E_LEAVES");
+    return -1;
+#else
     bool gemm = strcmp(toks[0], "GEMM") == 0 && ntoks == 8;
     bool cast = strcmp(toks[0], "CAST") == 0 && ntoks == 3;
     if (!gemm && !cast) return 0;
-    uint64_t ha = 0, hb = 0;
+    uint64_t ha = 0;
+    uint64_t hb = 0;
     if (!resolve_ref(st, toks[gemm ? 1 : 2], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return -1;
     if (gemm && !resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return -1;
-    RtSlot *sa = rt_lookup_handle(st, ha), *sb = gemm ? rt_lookup_handle(st, hb) : NULL;
+    RtSlot *sa = rt_lookup_handle(st, ha);
+    RtSlot *sb = gemm ? rt_lookup_handle(st, hb) : NULL;
     if (!sa || !sa->is_metal || (sa->dtype != DT_F32 && sa->dtype != DT_F16)) return 0;
-    int64_t M = 0, N = 0, K = 0, ta = 0, tb = 0, mn = 0, mk = 0, kn = 0;
+    int64_t M = 0;
+    int64_t N = 0;
+    int64_t K = 0;
+    int64_t ta = 0;
+    int64_t tb = 0;
+    int64_t mn = 0;
     RtDtype dt = sa->dtype;
     if (gemm) {
         if (!sb || !sb->is_metal || sb->dtype != sa->dtype || !rt_parse_i64(toks[3], &M) ||
             !rt_parse_i64(toks[4], &N) || !rt_parse_i64(toks[5], &K) || !rt_parse_i64(toks[6], &ta) ||
-            !rt_parse_i64(toks[7], &tb) || M < 0 || N < 0 || K < 0 || M > RT_METAL_MAX_DIM ||
-            N > RT_METAL_MAX_DIM || K > RT_METAL_MAX_DIM || __builtin_mul_overflow(M, K, &mk) ||
-            __builtin_mul_overflow(K, N, &kn) || __builtin_mul_overflow(M, N, &mn) || sa->numel < mk ||
-            sb->numel < kn) {
+            !rt_parse_i64(toks[7], &tb)) {
             return 0;
         }
+        RtMtlArg ma = { sa, ha };
+        RtMtlArg mb = { sb, hb };
+        RtMtlW4ePlan po;
+        char c0[32] = "";
+        char m0[128] = "";
+        RtMtlErr e0 = { c0, m0, sizeof(m0) };
+        uint64_t p[10] = { (uint64_t)M, (uint64_t)N, (uint64_t)K };
+        if (rt_mtl_plan(14, dt, &ma, &mb, NULL, NULL, p, &po, &e0) < 0) {
+            return 0;
+        }
+        mn = (int64_t)po.n_o;
     } else {
         if (!rt_parse_dtype(toks[1], &dt) || !((dt == DT_F16) ^ (sa->dtype == DT_F16)) ||
             (dt != DT_F32 && dt != DT_F16) || sa->numel > RT_METAL_MAX_DIM) {
@@ -1146,6 +1220,7 @@ static int rt_mtl_exec_compute(RtState *st, char **toks, int ntoks, bool in_batc
         return -1;
     }
     return 1;
+#endif
 }
 
 #endif /* ALIEN_ML_RT_METAL_DISPATCH_H */
