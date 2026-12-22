@@ -386,9 +386,19 @@
   (let ((res (sh/exec-cmd (append (mock-build-flags) (append (list "-fPIC" "-shared" "-o" out src) extra)) "")))
     (assert-true (cat "build " src " failed: " (at res 2)) (fx= (at res 0) 0))))
 
-;; Compiles one mock shared library from src into out without extra objects.
-(def- build-mock-so! ((out str) (src str)) -> bool !exec
-  (build-mock-so-extra! out src nil))
+;; Compiles mock_libcublas_fs.o into (sh/dirname out) when src is mock_libcublas.c; returns extra linker args.
+(def- cublas-extra-objs! ((src str) (out str)) -> (list str) (!fs-ro !exec)
+  (if (equal src "ext/ml/mock_libcublas.c")
+    (let* ((dir (sh/dirname out))
+           (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                  "--out-dir" dir "--leaf" "mock_libcublas_fs") "")))
+      (assert-true (cat "build mock_libcublas_fs.o failed: " (at rf 2)) (fx= (at rf 0) 0))
+      (list (sh/path-join dir "mock_libcublas_fs.o")))
+    nil))
+
+;; Compiles one mock shared library from src into out (auto-linking mock_libcublas_fs.o when needed).
+(def- build-mock-so! ((out str) (src str)) -> bool (!fs-ro !exec)
+  (build-mock-so-extra! out src (cublas-extra-objs! src out)))
 
 ;; Runs Gate M7-2: mock CUDA + cublasGemmEx/cublasGemmStridedBatchedEx for bf16 & f16.
 (def test-gate-m7-2-mock-cublas-gemm-ex! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -478,8 +488,8 @@
     (assert-true (cat "sanitizer build of " src " failed: " (at res 2)) (fx= (at res 0) 0))))
 
 ;; Compiles one ext/ml source with ASan and non-recovering UBSan, failing the gate on any warning.
-(def build-ubsan-artifact! ((clang str) (src str) (out str) (shared-p bool)) -> bool (!exec)
-  (build-ubsan-artifact-extra! clang src nil out shared-p))
+(def build-ubsan-artifact! ((clang str) (src str) (out str) (shared-p bool)) -> bool (!fs-ro !exec)
+  (build-ubsan-artifact-extra! clang src (if shared-p (cublas-extra-objs! src out) nil) out shared-p))
 
 ;; Compiles a zero-shell launcher running rt-bin on the sanitized mocks with halting sanitizer options.
 (def build-ubsan-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (nccl-so str)) -> str (!fs !fs-ro !exec !try)

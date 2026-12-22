@@ -202,8 +202,14 @@
 (def- build-so! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((cc (let ((c (sh/sys-which "cc"))) (if (stringp c) c "cc")))
          (so (sh/path-join dir name))
-         (res (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                 "-o" so src "-lm") "")))
+         (extra (if (equal src "ext/ml/mock_libcublas.c")
+                  (let ((rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                               "--out-dir" dir "--leaf" "mock_libcublas_fs") "")))
+                    (check (fx= 0 (at rf 0)) (cat "build mock_libcublas_fs.o: " (at rf 2)))
+                    (list (sh/path-join dir "mock_libcublas_fs.o")))
+                  nil))
+         (res (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                         "-o" so src) (append extra (list "-lm"))) "")))
     (check (fx= 0 (at res 0)) (cat "build " name ": " (at res 2)))
     so))
 

@@ -264,11 +264,16 @@
   (list "L3_ARGMAX_PREPARE" "GRAMMAR_PREPARE" "PT_PREPARE" "SCALE8_PREPARE"))
 
 ;; Builds an execv launcher that points rt-bin at the mock CUDA / cuBLAS libraries.
-(def- mock-launcher! ((cc str) (tmp str) (rt-bin str)) -> str (!io !fs !exec)
+(def- mock-launcher! ((cc str) (tmp str) (rt-bin str)) -> str (!io !fs !fs-ro !exec)
   (let* ((cu (sh/path-join tmp "mock_libcuda.so")) (bl (sh/path-join tmp "mock_libcublas.so"))
          (log (sh/path-join tmp "mock_cuda.log")) (src (sh/path-join tmp "mock_launcher.c")) (bin (sh/path-join tmp "mock_launcher"))
          (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-o" cu "ext/ml/mock_libcuda.c") ""))
-         (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-o" bl "ext/ml/mock_libcublas.c") "")))
+         (r2f (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--out-dir" tmp "--leaf" "mock_libcublas_fs") ""))
+         (r2 (if (fx= (at r2f 0) 0)
+               (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" bl
+                                  "ext/ml/mock_libcublas.c" (sh/path-join tmp "mock_libcublas_fs.o")) "")
+               r2f)))
     (check! "build mock CUDA / cuBLAS libraries" (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)))
     (write-file src (cat "#define _GNU_SOURCE\n#include <stdlib.h>\n#include <unistd.h>\n"
                          "int main(int argc, char **argv) {\n    (void)argc;\n"
