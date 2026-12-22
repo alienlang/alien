@@ -2036,107 +2036,68 @@
     (xrt-mk-job 'temp-cmd "f16c-licm-bce-ipa-f64" ""
       (vec repo need-cd "f16cbce" (xrt-aln-script repo "tests/multi_target/f16c_licm_bce_ipa_f64_test.aln" nil) env-s)))))
 
+;; Build `'temp-cmd` runner jobs from `#(label prefix script-path)` specs in deterministic order.
+(def- xrt-temp-aln-jobs ((specs (list (tuple str str str))) (repo str) (need-cd bool) (env-s any) (acc (list xrt-job))) -> (list xrt-job)
+  (if (null specs) (reverse acc)
+    (let ((sp (car specs)))
+      (xrt-temp-aln-jobs (cdr specs) repo need-cd env-s
+        (cons (xrt-mk-job 'temp-cmd (at sp 0) "" (vec repo need-cd (at sp 1) (xrt-aln-script repo (at sp 2) nil) env-s)) acc)))))
+
 ;; Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
-(def- xrt-wave1-core-tail-jobs (repo need-cd env-s)
-  (list
-    (xrt-mk-job 'temp-cmd "w13-rodata-mask-bce-nhr" ""
-      (vec repo need-cd "w13bce" (xrt-aln-script repo "tests/compiler/w13_rodata_mask_bce_nhr_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w14-bmi2-bzhi-dsb-sub" ""
-      (vec repo need-cd "w14bzhi" (xrt-aln-script repo "tests/compiler/w14_bmi2_bzhi_dsb_sub_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "bytes-find-html-special" ""
-      (vec repo need-cd "htmlspc" (xrt-aln-script repo "tests/compiler/bytes_find_html_special_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p3-par-o2-a64-xao" ""
-      (vec repo need-cd "p3t4" (xrt-aln-script repo "tests/compiler/p3_par_o2_a64_xao_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p4-modcache-macho" ""
-      (vec repo need-cd "p4t3" (xrt-aln-script repo "tests/compiler/p4_modcache_macho_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p5-diag-macro-link" ""
-      (vec repo need-cd "p5t4" (xrt-aln-script repo "tests/compiler/p5_diag_macro_link_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p6-warn-zero-waiver-xao-dbg" ""
-      (vec repo need-cd "p6t4" (xrt-aln-script repo "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p7-alien-link-dbg-parity" ""
-      (vec repo need-cd "p7t3" (xrt-aln-script repo "tests/multi_target/p7_alien_link_dbg_parity_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p7-headroom-warn-unreach" ""
-      (vec repo need-cd "p7t4" (xrt-aln-script repo "tests/compiler/p7_headroom_warn_unreach_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "m8-opt-diff-fuzz" ""
-      (vec repo need-cd "m8t2" (xrt-aln-script repo "tests/compiler/m8_opt_diff_fuzz_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "m8-irv-parity-wasm" ""
-      (vec repo need-cd "m8t1" (xrt-aln-script repo "tests/compiler/m8_irv_parity_wasm_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "m8-xao-wasm-stack-warn" ""
-      (vec repo need-cd "m8t3" (xrt-aln-script repo "tests/multi_target/m8_xao_wasm_stack_warn_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "cache-conc-elf-parity" ""
-      (vec repo need-cd "ccelf" (xrt-aln-script repo "tests/multi_target/cache_concurrency_elf_parity_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p9-a64-lib-simd-ffi" ""
-      (vec repo need-cd "p9a64lib" (xrt-aln-script repo "tests/multi_target/p9_a64_lib_simd_ffi_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p9-wasm-frame-f64-acr-obj" ""
-      (vec repo need-cd "p9t1" (xrt-aln-script repo "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "m8-simd-copy-bce-a64" ""
-      (vec repo need-cd "m8t4" (xrt-aln-script repo "tests/compiler/m8_simd_copy_bce_a64_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o2-licm-loopsroa-soundness" ""
-      (vec repo need-cd "o2licmsroa" (xrt-aln-script repo "tests/multi_target/o2_licm_loopsroa_soundness_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o2-gvn-shl3-gcd-opt" ""
-      (vec repo need-cd "o2gvnshl3" (xrt-aln-script repo "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o2-air-midlevel-opt" ""
-      (vec repo need-cd "o2airmid" (xrt-aln-script repo "tests/multi_target/o2_air_midlevel_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "h4-vec-tails-alias" ""
-      (vec repo need-cd "h4-vta" (xrt-aln-script repo "tests/compiler/h4_vec_tails_alias_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o2-air-rel-bce-uiv" ""
-      (vec repo need-cd "o2airrelbce" (xrt-aln-script repo "tests/multi_target/o2_air_rel_bce_uiv_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o2-raw-i64vec-unbox" ""
-      (vec repo need-cd "o2rawi64u" (xrt-aln-script repo "tests/multi_target/o2_raw_i64vec_unbox_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o2-multi-latch-iv-bce" ""
-      (vec repo need-cd "o2mlivbce" (xrt-aln-script repo "tests/multi_target/o2_multi_latch_iv_bce_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o2-simd-slab-bce-parity" ""
-      (vec repo need-cd "o2sbcepar" (xrt-aln-script repo "tests/multi_target/o2_simd_slab_bce_parity_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "x64-uarch-codegen" ""
-      (vec repo need-cd "x64uarch" (xrt-aln-script repo "tests/multi_target/x64_uarch_codegen_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "zero-gap-codegen" ""
-      (vec repo need-cd "zerogapcg" (xrt-aln-script repo "tests/multi_target/zero_gap_codegen_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "x64-avx2-u64-loop-vec" ""
-      (vec repo need-cd "x64avx2u64" (xrt-aln-script repo "tests/multi_target/x64_avx2_u64_loop_vec_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o2-loop-vec-fma-mv" ""
-      (vec repo need-cd "o2lvfmamv" (xrt-aln-script repo "tests/multi_target/o2_loop_vec_fma_mv_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w4f-outer-hoist-dot3" ""
-      (vec repo need-cd "w4fdot3" (xrt-aln-script repo "tests/multi_target/w4f_outer_hoist_dot3_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o2-a64-w256-u64peel-r1w" ""
-      (vec repo need-cd "o2w256u64r1" (xrt-aln-script repo "tests/multi_target/o2_a64_w256_u64peel_r1w_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "r434-frontend-soundness-hygiene" ""
-      (vec repo need-cd "r434fe" (xrt-aln-script repo "tests/compiler/r434_frontend_soundness_hygiene_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "frontend-strict-refine-bigo" ""
-      (vec repo need-cd "fesrb" (xrt-aln-script repo "tests/compiler/frontend_strict_refine_bigo_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o0-target-gating" ""
-      (vec repo need-cd "o0tgt" (xrt-aln-script repo "tests/compiler/o0_target_gating_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "o1-mv-leaf-abi-r4" ""
-      (vec repo need-cd "o1mvleaf" (xrt-aln-script repo "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "ra-coalesce-loop-spills" ""
-      (vec repo need-cd "racoal" (xrt-aln-script repo "tests/multi_target/ra_coalesce_loop_spills_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "soundness-r2h-ra-media-lbl" ""
-      (vec repo need-cd "sndr2h" (xrt-aln-script repo "tests/multi_target/soundness_r2h_ra_media_lbl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "wasm32-f64x2-untagged-iv" ""
-      (vec repo need-cd "wuiv" (xrt-aln-script repo "tests/compiler/wasm32_f64x2_untagged_iv_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "stage2-compile-speed-parity" ""
-      (vec repo need-cd "s2csp" (xrt-aln-script repo "tests/compiler/stage2_compile_speed_parity_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "jit-export-a64-storex-lean" ""
-      (vec repo need-cd "jitxsl" (xrt-aln-script repo "tests/compiler/jit_export_a64_storex_lean_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "live-codegen-demand-shake" ""
-      (vec repo need-cd "lcds" (xrt-aln-script repo "tests/compiler/live_codegen_demand_shake_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "par-fused-qs-gc64k" ""
-      (vec repo need-cd "pfqsgc" (xrt-aln-script repo "tests/compiler/par_fused_qs_gc64k_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "adler32-vnni-u8-set-u64" ""
-      (vec repo need-cd "adlu64" (xrt-aln-script repo "tests/compiler/adler32_vnni_u8_set_u64_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "uiv2-lut-bce-i32-rng" ""
-      (vec repo need-cd "uiv2lut" (xrt-aln-script repo "tests/compiler/uiv2_lut_bce_i32_rng_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "opt-notes" ""
-      (vec repo need-cd "optnotes" (xrt-aln-script repo "tests/opt_notes_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "opt-notes-hot-kernels" ""
-      (vec repo need-cd "optnoteshk" (xrt-aln-script repo "tests/opt_notes_hot_kernels_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "lean-provenance" ""
-      (vec repo need-cd "leanprov" (xrt-aln-script repo "tests/lean_provenance_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "lean-typed-prelude-simp" ""
-      (vec repo need-cd "leantyp" (xrt-aln-script repo "tests/lean_typed/prelude_simp_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "lean-typed-native" ""
-      (vec repo need-cd "leantnat" (xrt-aln-script repo "tests/lean_typed/typed_native_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "lean-typed-loop-wf" ""
-      (vec repo need-cd "leantlwf" (xrt-aln-script repo "tests/lean_typed/loop_wf_test.aln" nil) env-s))))
+(def- xrt-wave1-core-tail-jobs ((repo str) (need-cd bool) (env-s any)) -> (list xrt-job)
+  (xrt-temp-aln-jobs
+    (list
+      #("w13-rodata-mask-bce-nhr" "w13bce" "tests/compiler/w13_rodata_mask_bce_nhr_test.aln")
+      #("w14-bmi2-bzhi-dsb-sub" "w14bzhi" "tests/compiler/w14_bmi2_bzhi_dsb_sub_test.aln")
+      #("w16-cnt-bce-uiv2" "w16bce" "tests/compiler/w16_cnt_bce_uiv2_test.aln")
+      #("bytes-find-html-special" "htmlspc" "tests/compiler/bytes_find_html_special_test.aln")
+      #("p3-par-o2-a64-xao" "p3t4" "tests/compiler/p3_par_o2_a64_xao_test.aln")
+      #("p4-modcache-macho" "p4t3" "tests/compiler/p4_modcache_macho_test.aln")
+      #("p5-diag-macro-link" "p5t4" "tests/compiler/p5_diag_macro_link_test.aln")
+      #("p6-warn-zero-waiver-xao-dbg" "p6t4" "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln")
+      #("p7-alien-link-dbg-parity" "p7t3" "tests/multi_target/p7_alien_link_dbg_parity_test.aln")
+      #("p7-headroom-warn-unreach" "p7t4" "tests/compiler/p7_headroom_warn_unreach_test.aln")
+      #("m8-opt-diff-fuzz" "m8t2" "tests/compiler/m8_opt_diff_fuzz_test.aln")
+      #("m8-irv-parity-wasm" "m8t1" "tests/compiler/m8_irv_parity_wasm_test.aln")
+      #("m8-xao-wasm-stack-warn" "m8t3" "tests/multi_target/m8_xao_wasm_stack_warn_test.aln")
+      #("cache-conc-elf-parity" "ccelf" "tests/multi_target/cache_concurrency_elf_parity_test.aln")
+      #("p9-a64-lib-simd-ffi" "p9a64lib" "tests/multi_target/p9_a64_lib_simd_ffi_test.aln")
+      #("p9-wasm-frame-f64-acr-obj" "p9t1" "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln")
+      #("m8-simd-copy-bce-a64" "m8t4" "tests/compiler/m8_simd_copy_bce_a64_test.aln")
+      #("o2-licm-loopsroa-soundness" "o2licmsroa" "tests/multi_target/o2_licm_loopsroa_soundness_test.aln")
+      #("o2-gvn-shl3-gcd-opt" "o2gvnshl3" "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln")
+      #("o2-air-midlevel-opt" "o2airmid" "tests/multi_target/o2_air_midlevel_opt_test.aln")
+      #("h4-vec-tails-alias" "h4-vta" "tests/compiler/h4_vec_tails_alias_test.aln")
+      #("o2-air-rel-bce-uiv" "o2airrelbce" "tests/multi_target/o2_air_rel_bce_uiv_test.aln")
+      #("o2-raw-i64vec-unbox" "o2rawi64u" "tests/multi_target/o2_raw_i64vec_unbox_test.aln")
+      #("o2-multi-latch-iv-bce" "o2mlivbce" "tests/multi_target/o2_multi_latch_iv_bce_test.aln")
+      #("o2-simd-slab-bce-parity" "o2sbcepar" "tests/multi_target/o2_simd_slab_bce_parity_test.aln")
+      #("x64-uarch-codegen" "x64uarch" "tests/multi_target/x64_uarch_codegen_test.aln")
+      #("zero-gap-codegen" "zerogapcg" "tests/multi_target/zero_gap_codegen_test.aln")
+      #("x64-avx2-u64-loop-vec" "x64avx2u64" "tests/multi_target/x64_avx2_u64_loop_vec_test.aln")
+      #("o2-loop-vec-fma-mv" "o2lvfmamv" "tests/multi_target/o2_loop_vec_fma_mv_test.aln")
+      #("w4f-outer-hoist-dot3" "w4fdot3" "tests/multi_target/w4f_outer_hoist_dot3_test.aln")
+      #("o2-a64-w256-u64peel-r1w" "o2w256u64r1" "tests/multi_target/o2_a64_w256_u64peel_r1w_test.aln")
+      #("r434-frontend-soundness-hygiene" "r434fe" "tests/compiler/r434_frontend_soundness_hygiene_test.aln")
+      #("frontend-strict-refine-bigo" "fesrb" "tests/compiler/frontend_strict_refine_bigo_test.aln")
+      #("o0-target-gating" "o0tgt" "tests/compiler/o0_target_gating_test.aln")
+      #("o1-mv-leaf-abi-r4" "o1mvleaf" "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln")
+      #("ra-coalesce-loop-spills" "racoal" "tests/multi_target/ra_coalesce_loop_spills_test.aln")
+      #("soundness-r2h-ra-media-lbl" "sndr2h" "tests/multi_target/soundness_r2h_ra_media_lbl_test.aln")
+      #("wasm32-f64x2-untagged-iv" "wuiv" "tests/compiler/wasm32_f64x2_untagged_iv_test.aln")
+      #("stage2-compile-speed-parity" "s2csp" "tests/compiler/stage2_compile_speed_parity_test.aln")
+      #("jit-export-a64-storex-lean" "jitxsl" "tests/compiler/jit_export_a64_storex_lean_test.aln")
+      #("live-codegen-demand-shake" "lcds" "tests/compiler/live_codegen_demand_shake_test.aln")
+      #("par-fused-qs-gc64k" "pfqsgc" "tests/compiler/par_fused_qs_gc64k_test.aln")
+      #("adler32-vnni-u8-set-u64" "adlu64" "tests/compiler/adler32_vnni_u8_set_u64_test.aln")
+      #("uiv2-lut-bce-i32-rng" "uiv2lut" "tests/compiler/uiv2_lut_bce_i32_rng_test.aln")
+      #("opt-notes" "optnotes" "tests/opt_notes_test.aln")
+      #("opt-notes-hot-kernels" "optnoteshk" "tests/opt_notes_hot_kernels_test.aln")
+      #("lean-provenance" "leanprov" "tests/lean_provenance_test.aln")
+      #("lean-typed-prelude-simp" "leantyp" "tests/lean_typed/prelude_simp_test.aln")
+      #("lean-typed-native" "leantnat" "tests/lean_typed/typed_native_test.aln")
+      #("lean-typed-loop-wf" "leantlwf" "tests/lean_typed/loop_wf_test.aln"))
+    repo need-cd env-s nil))
 
 ;; True iff `sys-lstat` of `p` succeeds with exact file-type mode bits `want` (16384 dir, 32768 regular file).
 (def- xrt-lstat-kind-p (p want) (!fs-ro !try)
