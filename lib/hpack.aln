@@ -36,6 +36,7 @@
 
   (import result :as res)
   (import hpack_huff :as hf)
+  (import hpack_checked :as hc)
 
   ;; ---------------------------------------------------------------------------
   ;; Public data model
@@ -760,7 +761,7 @@
           (smax (hpacklimits-max-string-bytes lim)))
       (if (fx< left smax) left smax)))
 
-  ;; Section 6.3 dynamic table size update step: returns (values next-tb next-pos err-or-nil).
+  ;; Section 6.3 dynamic table size update step (fail-closed via Lean-verified hpack_checked/hpack-step-dyn-update).
   (def- dec-size-update-step ((max-cap i64) (tb HTable) (s str) (p i64) (end i64) (first bool) (nupd i64))
     -> (values HTable i64 (? HpackError))
     (bind ((v i64) (q i64)) (read-int s p end 5)
@@ -768,7 +769,7 @@
         ((fx< v 0) (values tb q (int-bad-err v)))
         ((not first) (values tb q (bad-err "dynamic table size update after the first field of a header block")))
         ((fx>= nupd 2) (values tb q (bad-err "more than two dynamic table size updates in one header block")))
-        ((fx> v max-cap)
+        ((fx< (hc/hpack-step-dyn-update (not first) max-cap v) 0)
          (values tb q (bad-err "dynamic table size update exceeds SETTINGS_HEADER_TABLE_SIZE")))
         (t (values (tb-set-capacity tb v) q nil)))))
 

@@ -1499,6 +1499,32 @@
     ((null (cdr xs)) (car xs))
     (t (cat (car xs) "\n" (join-fails (cdr xs))))))
 
+;; Adversarial scalar regression checks for Lean-verified cbor_checked canonical AI and simple-value boundaries.
+(def- t-checked-scalar-regressions ((tl Tally)) -> Tally
+  (let* ((hx-dec (lambda ((h str) (det bool)) -> bool
+                   (match (c/cbor-unhex h)
+                     ((res/Err _) nil)
+                     ((res/Ok wire)
+                      (res/ok-p (if det (c/cbor-decode-deterministic wire) (c/cbor-decode wire)))))))
+         (t1 (->> tl
+               (ck "det rejects non-canonical ai24 0x1817" (not (hx-dec "1817" t)))
+               (ck "det accepts boundary ai24 0x1818" (hx-dec "1818" t))
+               (ck "det rejects non-canonical ai25 0x1900ff" (not (hx-dec "1900ff" t)))
+               (ck "det accepts boundary ai25 0x190100" (hx-dec "190100" t))
+               (ck "det rejects non-canonical ai26 0x1a0000ffff" (not (hx-dec "1a0000ffff" t)))
+               (ck "det accepts boundary ai26 0x1a00010000" (hx-dec "1a00010000" t))
+               (ck "det rejects non-canonical ai27 hi=0" (not (hx-dec "1b00000000ffffffff" t)))
+               (ck "det accepts boundary ai27 hi=1" (hx-dec "1b0000000100000000" t)))))
+    (->> t1
+      (ck "det rejects 2-byte simple 0xf800" (not (hx-dec "f800" t)))
+      (ck "det rejects 2-byte simple 0xf818" (not (hx-dec "f818" t)))
+      (ck "det rejects 2-byte simple 0xf81f" (not (hx-dec "f81f" t)))
+      (ck "det accepts 2-byte simple 0xf820" (hx-dec "f820" t))
+      (ck "det accepts 2-byte simple 0xf8ff" (hx-dec "f8ff" t))
+      (ck "std rejects 2-byte simple 0xf800" (not (hx-dec "f800" nil)))
+      (ck "std rejects 2-byte simple 0xf81f" (not (hx-dec "f81f" nil)))
+      (ck "std accepts 2-byte simple 0xf820" (hx-dec "f820" nil)))))
+
 ;; Runs the complete cbor suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1523,7 +1549,8 @@
               (t-wasm-o1-stack)
               (t-tape-regressions)
               (t-tape-redteam)
-              (t-tape-skip-bounds))))
+              (t-tape-skip-bounds)
+              (t-checked-scalar-regressions))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "cbor_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
