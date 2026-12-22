@@ -547,11 +547,28 @@
 (def- run-vm-tests ((dir str) (pairs (list str)) (cc str)) -> i64 (!io !fs !exec)
   (let* ((driver (cat dir "/parity.c"))
          (bin (cat dir "/parity"))
+         (core-o (cat dir "/am_core_leaf_s.o"))
+         (aot-o (cat dir "/am_core_aot_leaf_s.o"))
+         (rl-o (cat dir "/am_core_reload_leaf_s.o"))
+         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (htgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
+                     ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
+                     (t "x86-64-linux")))
+         (lf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
+         (_ (require (at lf 2) (= (at lf 0) 0)))
+         (af (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
+         (_ (require (at af 2) (= (at af 0) 0)))
+         (rf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
+                                "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
+         (_ (require (at rf 2) (= (at rf 0) 0)))
          (_ (write-file driver (vm-driver)))
          (compile (sh/exec-cmd
                     (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" driver
                       "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "-o" bin) "")))
+                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" core-o aot-o rl-o "-o" bin) "")))
     (progn
       (require (at compile 2) (= (at compile 0) 0))
       (let ((run (sh/exec-cmd (cons bin pairs) "")))

@@ -1443,6 +1443,15 @@ uint32_t am_app_committed_frame_seq(const AmApp *app)  { return app ? app->commi
 /* Direct Native AOT Runtime Helpers (exact I_MOB 59-bit & struct semantics) */
 /* ========================================================================= */
 
+#ifndef __wasm__
+_Static_assert(sizeof(AmVal) == 8U && _Generic((AmVal)0, uint64_t: 1, default: 0) &&
+               AM_TAG_MASK == 7U && AM_TAG_FIXNUM == 0 &&
+               AM_I_MOB_MIN == -INT64_C(288230376151711744) &&
+               AM_I_MOB_MAX == INT64_C(288230376151711743) &&
+               AM_FALSE == 9U && AM_TRUE == 17U && AM_ERR_INVALID == -1 &&
+               AM_ERR_OVERFLOW == -2 && AM_ERR_DIV_ZERO == -3 && AM_ERR_SHIFT == -4,
+               "am_core_aot_leaf_s i59 constants");
+
 static AmVal aot_rt_fail(AmExecCtx *ctx, int *err, int code) {
     if (err != NULL) *err = code;
     am_ctx_fail(ctx, code);
@@ -1450,46 +1459,20 @@ static AmVal aot_rt_fail(AmExecCtx *ctx, int *err, int code) {
 }
 
 /* op_id: 0=+ 1=- 2=* 3=/ 4=% 5=shl 6=shr-a 7=shr-l 8=and 9=or 10=xor
- *        11=< 12=<= 13=> 14=>= 15=min 16=max 17=abs */
+ *        11=< 12=<= 13=> 14=>= 15=min 16=max 17=abs (18 is internal clamp) */
 AmVal am_rt_i59_op(AmExecCtx *ctx, uint32_t op_id, AmVal av, AmVal bv, int *err) {
-    int64_t a = 0, b = 0, r = 0;
-    int rc = AM_OK;
-    if (!am_val_get_i64(av, &a)) return aot_rt_fail(ctx, err, AM_ERR_INVALID);
-    if (op_id == 17U) {
-        if (a < 0) { if (!am_mob_sub(0, a, &r)) return aot_rt_fail(ctx, err, AM_ERR_OVERFLOW); }
-        else r = a;
-        return am_val_from_i59(r);
-    }
-    if (!am_val_get_i64(bv, &b)) return aot_rt_fail(ctx, err, AM_ERR_INVALID);
-    switch (op_id) {
-        case 0U:  if (!am_mob_add(a, b, &r)) rc = AM_ERR_OVERFLOW; break;
-        case 1U:  if (!am_mob_sub(a, b, &r)) rc = AM_ERR_OVERFLOW; break;
-        case 2U:  if (!am_mob_mul(a, b, &r)) rc = AM_ERR_OVERFLOW; break;
-        case 3U:  rc = am_mob_div_trunc(a, b, &r); break;
-        case 4U:  rc = am_mob_mod_trunc(a, b, &r); break;
-        case 5U:  rc = am_mob_shl(a, b, &r); break;
-        case 6U:  rc = am_mob_shr_arith(a, b, &r); break;
-        case 7U:  rc = am_mob_shr_log(a, b, &r); break;
-        case 8U:  r = a & b; break;
-        case 9U:  r = a | b; break;
-        case 10U: r = a ^ b; break;
-        case 11U: return am_val_from_bool(a < b);
-        case 12U: return am_val_from_bool(a <= b);
-        case 13U: return am_val_from_bool(a > b);
-        case 14U: return am_val_from_bool(a >= b);
-        case 15U: r = (a < b) ? a : b; break;
-        case 16U: r = (a > b) ? a : b; break;
-        default:  return aot_rt_fail(ctx, err, AM_ERR_INVALID);
-    }
-    return rc != AM_OK ? aot_rt_fail(ctx, err, rc) : am_val_from_i59(r);
+    if (op_id >= 18U) return aot_rt_fail(ctx, err, AM_ERR_INVALID);
+    int64_t out = 0;
+    int rc = (int)am_core_s_i59_op((int64_t)op_id, (int64_t)av, (int64_t)bv, 0, &out);
+    return rc != AM_OK ? aot_rt_fail(ctx, err, rc) : (AmVal)out;
 }
 
 AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal xv, AmVal lov, AmVal hiv, int *err) {
-    int64_t x = 0, lo = 0, hi = 0;
-    if (!am_val_get_i64(xv, &x) || !am_val_get_i64(lov, &lo) || !am_val_get_i64(hiv, &hi) || lo > hi)
-        return aot_rt_fail(ctx, err, AM_ERR_INVALID);
-    return am_val_from_i59((x < lo) ? lo : ((x > hi) ? hi : x));
+    int64_t out = 0;
+    int rc = (int)am_core_s_i59_op(18, (int64_t)xv, (int64_t)lov, (int64_t)hiv, &out);
+    return rc != AM_OK ? aot_rt_fail(ctx, err, rc) : (AmVal)out;
 }
+#endif
 
 AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t expected_tag, int *err) {
     (void)err;

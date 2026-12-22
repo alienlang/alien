@@ -15,22 +15,32 @@ option(ALIEN_TOUCH_EMBED_AOT "Link a compile-time generated AOT C11 module" OFF)
 option(ALIEN_TOUCH_WAVE3_SHELL "Exclude mutable AOT vtable registry in Wave 3 shell builds" OFF)
 option(ALIEN_TOUCH_AOT_ONLY "Exclude bytecode loading and mutable AOT registry" OFF)
 set(ALIEN_TOUCH_AOT_SRC "" CACHE FILEPATH "Optional generated AOT C11 source file")
-set(ALIEN_TOUCH_JNI_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt Typed Alien-S am_jni_leaf_s.o object")
+set(ALIEN_TOUCH_JNI_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_jni_leaf_s.o")
+set(ALIEN_TOUCH_CORE_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_leaf_s.o")
+set(ALIEN_TOUCH_CORE_AOT_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_aot_leaf_s.o")
+set(ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ "" CACHE FILEPATH "Optional prebuilt am_core_reload_leaf_s.o (dev only)")
 
 set(AM_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 set(ALIEN_REPO_ROOT "${AM_ROOT}/../..")
 set(ALIEN_COMPILER "${ALIEN_REPO_ROOT}/build/alien" CACHE FILEPATH "Path to Alien compiler binary")
 
-if(NOT "${ALIEN_TOUCH_JNI_LEAF_OBJ}" STREQUAL "")
-    set(AM_JNI_LEAF_OBJ "${ALIEN_TOUCH_JNI_LEAF_OBJ}")
-else()
+set(AM_NEED_RELOAD OFF)
+if(NOT ALIEN_TOUCH_RELEASE AND NOT ALIEN_TOUCH_AOT_ONLY)
+    set(AM_NEED_RELOAD ON)
+endif()
+
+set(AM_LEAF_OBJS "")
+set(AM_LEAF_TGTS "")
+set(AM_NEED_BUILD OFF)
+if("${ALIEN_TOUCH_JNI_LEAF_OBJ}" STREQUAL "" OR "${ALIEN_TOUCH_CORE_LEAF_OBJ}" STREQUAL "" OR
+   "${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" STREQUAL "" OR (AM_NEED_RELOAD AND "${ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ}" STREQUAL ""))
+    set(AM_NEED_BUILD ON)
+endif()
+
+if(AM_NEED_BUILD)
     if(NOT EXISTS "${ALIEN_COMPILER}")
-        message(FATAL_ERROR
-            "ALIEN_COMPILER not found at '${ALIEN_COMPILER}'. Build Alien ('make') or pass "
-            "-DALIEN_TOUCH_JNI_LEAF_OBJ=/path/to/am_jni_leaf_s.o for prebuilt Android SDK builds.")
+        message(FATAL_ERROR "ALIEN_COMPILER not found at '${ALIEN_COMPILER}'; build Alien ('make') or pass prebuilt -DALIEN_TOUCH_*_LEAF_OBJ paths.")
     endif()
-    set(AM_JNI_LEAF_SRC "${ALIEN_REPO_ROOT}/lib/touch/am_jni_leaf_s.aln")
-    set(AM_JNI_LEAF_OBJ "${CMAKE_CURRENT_BINARY_DIR}/am_jni_leaf_s.o")
     set(AM_JNI_LEAF_EXTRA_FLAGS "")
     if(ANDROID)
         set(AM_ANDROID_API "28")
@@ -54,15 +64,31 @@ else()
             message(FATAL_ERROR "Unsupported 64-bit host processor for am_jni_leaf_s: ${CMAKE_SYSTEM_PROCESSOR}")
         endif()
     endif()
-    add_custom_command(
-        OUTPUT "${AM_JNI_LEAF_OBJ}"
-        COMMAND "${ALIEN_COMPILER}" --alien-s --hidden --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
-                ${AM_JNI_LEAF_EXTRA_FLAGS} --file "${AM_JNI_LEAF_SRC}" --out-obj "${AM_JNI_LEAF_OBJ}"
-        DEPENDS "${AM_JNI_LEAF_SRC}" "${ALIEN_COMPILER}"
-        COMMENT "Compiling Typed Alien-S JNI leaf (${AM_JNI_LEAF_TARGET})"
-        VERBATIM
-    )
-    add_custom_target(am_jni_leaf_s_obj DEPENDS "${AM_JNI_LEAF_OBJ}")
+endif()
+function(am_configure_leaf prebuilt stem)
+    if(NOT "${prebuilt}" STREQUAL "")
+        set(AM_LEAF_OBJS ${AM_LEAF_OBJS} "${prebuilt}" PARENT_SCOPE)
+    else()
+        set(_src "${ALIEN_REPO_ROOT}/lib/touch/${stem}.aln")
+        set(_obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
+        add_custom_command(
+            OUTPUT "${_obj}"
+            COMMAND "${ALIEN_COMPILER}" --alien-s --hidden --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
+                    ${AM_JNI_LEAF_EXTRA_FLAGS} --file "${_src}" --out-obj "${_obj}"
+            DEPENDS "${_src}" "${ALIEN_COMPILER}"
+            COMMENT "Compiling Typed Alien-S ${stem} (${AM_JNI_LEAF_TARGET})"
+            VERBATIM
+        )
+        add_custom_target(${stem}_obj DEPENDS "${_obj}")
+        set(AM_LEAF_OBJS ${AM_LEAF_OBJS} "${_obj}" PARENT_SCOPE)
+        set(AM_LEAF_TGTS ${AM_LEAF_TGTS} ${stem}_obj PARENT_SCOPE)
+    endif()
+endfunction()
+am_configure_leaf("${ALIEN_TOUCH_JNI_LEAF_OBJ}" am_jni_leaf_s)
+am_configure_leaf("${ALIEN_TOUCH_CORE_LEAF_OBJ}" am_core_leaf_s)
+am_configure_leaf("${ALIEN_TOUCH_CORE_AOT_LEAF_OBJ}" am_core_aot_leaf_s)
+if(AM_NEED_RELOAD)
+    am_configure_leaf("${ALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ}" am_core_reload_leaf_s)
 endif()
 
 set(AM_SOURCES
@@ -78,7 +104,7 @@ set(AM_SOURCES
     "${AM_ROOT}/core/am_vm.c"
 )
 
-if(NOT ALIEN_TOUCH_RELEASE AND NOT ALIEN_TOUCH_AOT_ONLY)
+if(AM_NEED_RELOAD)
     list(APPEND AM_SOURCES "${AM_ROOT}/core/am_reload.c")
 endif()
 
@@ -86,10 +112,10 @@ if(ALIEN_TOUCH_EMBED_AOT AND NOT "${ALIEN_TOUCH_AOT_SRC}" STREQUAL "")
     list(APPEND AM_SOURCES "${ALIEN_TOUCH_AOT_SRC}")
 endif()
 
-add_library(alien_touch_jni SHARED ${AM_SOURCES} "${AM_JNI_LEAF_OBJ}")
-if(TARGET am_jni_leaf_s_obj)
-    add_dependencies(alien_touch_jni am_jni_leaf_s_obj)
-endif()
+add_library(alien_touch_jni SHARED ${AM_SOURCES} ${AM_LEAF_OBJS})
+foreach(_leaf_t IN LISTS AM_LEAF_TGTS)
+    add_dependencies(alien_touch_jni ${_leaf_t})
+endforeach()
 
 target_include_directories(alien_touch_jni PRIVATE
     "${AM_ROOT}/core"

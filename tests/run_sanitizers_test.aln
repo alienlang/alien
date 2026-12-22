@@ -469,6 +469,18 @@
                (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "dotprod") (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
                                                                                           "-o" (art wd t0 "ampk_tier_dotprod.o")))))
                nil nil 300)
+          (vec (cat (tier-name t0) " touch am_core_leaf_s.o")
+               (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
+                     "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" (art wd t0 "am_core_leaf_s.o"))
+               nil nil 300)
+          (vec (cat (tier-name t0) " touch am_core_aot_leaf_s.o")
+               (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
+                     "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" (art wd t0 "am_core_aot_leaf_s.o"))
+               nil nil 300)
+          (vec (cat (tier-name t0) " touch am_core_reload_leaf_s.o")
+               (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
+                     "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" (art wd t0 "am_core_reload_leaf_s.o"))
+               nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_tier_i8mm.o")
                (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "i8mm") (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
                                                                                           "-o" (art wd t0 "ampk_tier_i8mm.o")))))
@@ -518,7 +530,9 @@
                                "tests/touch/touch_test_abi.c"
                                (cat sdir "/pool601.c") (cat sdir "/bytes10.c") (cat sdir "/big10.c"))
                          (append (core-objs wd t0 (touch-core) nil)
-                                 (list "-lm" "-o" (art wd t0 "test_r79_aot_str_pool_c")))))
+                                 (list (art wd t0 "am_core_leaf_s.o") (art wd t0 "am_core_aot_leaf_s.o")
+                                       (art wd t0 "am_core_reload_leaf_s.o")
+                                       "-lm" "-o" (art wd t0 "test_r79_aot_str_pool_c")))))
          nil nil 300)))
 
 ;; Link jobs of one tier: each Pure-Alien Touch harness against the tier's prebuilt core objects.
@@ -534,7 +548,9 @@
                            (append (cons "-Iext/touch/core" (cons "-pthread" extra))
                                    (append srcs
                                            (append (core-objs wd t0 (touch-core) nil)
-                                                   (list "-lm" "-o" (art wd t0 h))))))
+                                                   (list (art wd t0 "am_core_leaf_s.o") (art wd t0 "am_core_aot_leaf_s.o")
+                                                         (art wd t0 "am_core_reload_leaf_s.o")
+                                                         "-lm" "-o" (art wd t0 h))))))
                    nil nil 300)
               acc)))))
 

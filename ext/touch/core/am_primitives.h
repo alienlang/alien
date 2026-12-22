@@ -9,7 +9,9 @@
 
 typedef struct { int64_t id, top, height; } AmPrimSection;
 typedef struct { int64_t id, y; } AmPrimPinned;
+#ifndef __wasm__
 bool am_prim_sticky_header(const AmPrimSection *sections, size_t count, int64_t y, AmPrimPinned *out);
+#endif
 
 typedef enum {
     AM_PRIM_DRAG, AM_PRIM_RELEASE, AM_PRIM_CANCEL, AM_PRIM_FINISH, AM_PRIM_SETTLED,
