@@ -54,10 +54,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef MAP_ANONYMOUS
-#define MAP_ANONYMOUS MAP_ANON
-#endif
-
 /* Slab slots are allocations from ASan's perspective too. Keep free payloads
    and padding poisoned while leaving the intrusive free-list link readable. */
 #ifndef __has_feature
@@ -7513,7 +7509,7 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
         memcpy(pctx.pf_slabs, vm->pair_slabs, pctx.n_pf_slabs * sizeof(PairSlab *));
         qsort(pctx.pf_slabs, pctx.n_pf_slabs, sizeof(PairSlab *), s0_cmp_ptr);
     }
-    S0PmapShared *sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    S0PmapShared *sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (sh == MAP_FAILED) { s0_pctx_free(&pctx); return false; }
     sh->next_idx = 0; sh->err_idx = UINT32_MAX;
     for (int i = 0; i < S0_MAX_JOBS; i++) sh->active[i] = UINT32_MAX;
