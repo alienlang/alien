@@ -1,0 +1,721 @@
+;;; Pure, zero-alloc, bounded multi-pass O(n) RFC 1952 Gzip + RFC 1950 Zlib Container
+;;; Framing Anti-CVE Validator, IEEE CRC-32, RFC 1950 Adler-32 & Stored-DEFLATE
+;;; Canonical Encoders
+;;; (`--caps none --strict-types`, ZERO imports, Wasm32 `--wasm-no-tail-call` safe).
+;;; Complexity: bounded multi-pass O(n) (`FHCRC` rereads header bytes; stored-stream
+;;; validation and encoders scan payload bytes for checksum + copy).
+;;; Framing scope:
+;;;   - Stored-only DEFLATE (`BTYPE == 0` chain): verifies full block chain (`LEN + NLEN == 65535`),
+;;;     exact end-of-stream boundaries, trailing-byte policy, exact `next_pos`, exact IEEE CRC-32
+;;;     + `total_uncomp % 2^32 == ISIZE` (Gzip), and exact RFC 1950 Adler-32 (Zlib).
+;;;   - Compressed Huffman DEFLATE (`BTYPE in {1, 2}`): container-framing precheck only (does not
+;;;     Huffman-inflate); `ISIZE` is an advisory attacker-controlled modulo-2^32 trailer field, and
+;;;     exact compressed stream termination, trailing-data detection, trailer CRC-32/Adler-32
+;;;     verification, and true decompressed output caps MUST be enforced by `lib/deflate.aln`.
+;;; Error codes:
+;;;   -1  invalid args, bounds, flags, negative caps, or undersized meta/dst,
+;;;   -2  truncated (< 18 B gzip / < 10 B gzip header / < 8 B zlib / < 12 B zlib+FDICT) or bad gzip magic `1F 8B`,
+;;;   -3  bad compression method (`CM != 8`) or zlib `CINFO > 7`,
+;;;   -4  gzip reserved `FLG` bits `(flg & 0xE0) != 0` / strict `XFL` not in `{0,2,4}`, or zlib FCHECK mod-31 mismatch,
+;;;   -5  gzip `FEXTRA` truncated, `XLEN > max-extra`, or under `FLAG-CHECK-FEXTRA-SUBFIELDS` reserved `SI2 == 0` or dangling/truncated RFC 1952 subfield TLV,
+;;;   -6  gzip `FNAME` control char (`< 0x20` / `0x7F`), missing NUL, length `> max-str`, or under `FLAG-SAFE-FNAME` C1 (`0x80..0x9F`), `:`, `/`, `\`, `..`,
+;;;   -7  gzip `FCOMMENT` missing NUL or length `> max-str`,
+;;;   -8  gzip `FHCRC` truncated/mismatch, stored-DEFLATE gzip CRC-32/ISIZE mismatch, or stored-DEFLATE zlib Adler-32 mismatch,
+;;;   -9  empty/missing/malformed DEFLATE stream (`deflate_len < 2`, bad BTYPE=3, bad stored LEN/~LEN, or trailing garbage),
+;;;   -10 decompression-bomb anti-CVE guard (`ISIZE > max-isize` or `ISIZE > deflate_len * max-ratio`),
+;;;   -11 zlib `FDICT` (`flg & 32 != 0`) rejected without `FLAG-ALLOW-FDICT`.
+;;; Flags (`0..31`):
+;;;   1=FLAG-ALLOW-TRAILING, 2=FLAG-STRICT-XFL, 4=FLAG-CHECK-FEXTRA-SUBFIELDS,
+;;;   8=FLAG-SAFE-FNAME, 16=FLAG-ALLOW-FDICT.
+;;; Meta `!i64-vec` layout (length 10; all 10 slots overwritten on both success and error):
+;;;   Gzip: [0]=rc/next_pos, [1]=flg, [2]=mtime, [3]=xfl, [4]=os,
+;;;         [5]=hdr_end, [6]=deflate_len, [7]=crc32, [8]=isize, [9]=fname_len.
+;;;   Zlib: [0]=rc/next_pos, [1]=cm, [2]=cinfo, [3]=flevel, [4]=fdict,
+;;;         [5]=hdr_end, [6]=deflate_len, [7]=adler32, [8]=dictid, [9]=0.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module gzip_checked
+  (export gzip-flags-valid? gzip-meta-new gzip-meta-rc
+          gzip-crc32 zlib-adler32
+          gzip-parse-header-into gzip-validate-single-into gzip-validate-single gzip-valid?
+          zlib-validate-into zlib-validate zlib-valid?
+          gzip-encode-stored-size gzip-encode-stored-check gzip-encode-stored-into
+          zlib-encode-stored-size zlib-encode-stored-check zlib-encode-stored-into)
+
+  ;; 1. Overflow-Free Bounds, Buffer Access, Flags & Metadata Helpers
+  ;; True iff `0 <= pos <= end <= n` for non-negative buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; True iff span `[pos, pos + k)` fits within `[0, n)` without overflow.
+  (def- check-span ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Total bounds-checked byte load returning `0` if `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total bounds-checked byte store leaving `out` unchanged if out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total bounds-checked `i64-vec` load returning `-1` if `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounds-checked `i64-vec` store leaving `m` unchanged if out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Safe integer division by a positive divisor (`0` when `den <= 0`, enabling typed Lean extraction).
+  (def- div-pos ((num i64) (den i64)) -> i64
+    (if (<= den 0) 0 (/ num den)))
+
+  ;; Read little-endian unsigned 16-bit integer at `buf[p..p+2)`.
+  (def- get-le16 ((buf &u8-vec) (p i64)) -> i64
+    (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256)))
+
+  ;; Read little-endian unsigned 32-bit integer at `buf[p..p+4)`.
+  (def- get-le32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (get-u8 buf p) (* (get-u8 buf (+ p 1)) 256))
+       (+ (* (get-u8 buf (+ p 2)) 65536) (* (get-u8 buf (+ p 3)) 16777216))))
+
+  ;; Read big-endian unsigned 32-bit integer at `buf[p..p+4)`.
+  (def- get-be32 ((buf &u8-vec) (p i64)) -> i64
+    (+ (+ (* (get-u8 buf p) 16777216) (* (get-u8 buf (+ p 1)) 65536))
+       (+ (* (get-u8 buf (+ p 2)) 256) (get-u8 buf (+ p 3)))))
+
+  ;; Write little-endian unsigned 16-bit integer `v` into `dst[p..p+2)`.
+  (def- put-le16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 dst p (fxand v 255)) (+ p 1) (fxand (fxshr v 8) 255)))
+
+  ;; Write little-endian unsigned 32-bit integer `v` into `dst[p..p+4)`.
+  (def- put-le32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand v 255))
+          (+ p 1) (fxand (fxshr v 8) 255))
+        (+ p 2) (fxand (fxshr v 16) 255))
+      (+ p 3) (fxand (fxshr v 24) 255)))
+
+  ;; Write big-endian unsigned 32-bit integer `v` into `dst[p..p+4)`.
+  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8 dst p (fxand (fxshr v 24) 255))
+          (+ p 1) (fxand (fxshr v 16) 255))
+        (+ p 2) (fxand (fxshr v 8) 255))
+      (+ p 3) (fxand v 255)))
+
+  ;; True when `flags` only sets known bits `0..4` (`0 <= flags <= 31`).
+  (def gzip-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31)))
+
+  ;; True iff single flag bit `bit` in `{1, 2, 4, 8, 16}` is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (case bit
+      (1 (= (mod flags 2) 1))
+      (2 (= (mod (/ flags 2) 2) 1))
+      (4 (= (mod (/ flags 4) 2) 1))
+      (8 (= (mod (/ flags 8) 2) 1))
+      (16 (= (mod (/ flags 16) 2) 1))
+      (else nil)))
+
+  ;; Allocate a fresh reusable 10-slot `!i64-vec` metadata buffer.
+  (def gzip-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read status / `next_pos` from `meta[0]` without consuming `meta` (`-1` if `< 10` slots).
+  (def gzip-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 10 metadata slots cleanly in-place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      meta
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                  4 s4)
+                5 s5)
+              6 s6)
+            7 s7)
+          8 s8)
+        9 s9)))
+
+  ;; Record negative error code `err` in `meta[0]` and clear stale slots `meta[1..9]` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; 2. Pure Zero-Alloc Branchless IEEE CRC-32 & RFC 1950 Adler-32
+  ;; Branchless 1-byte IEEE CRC-32 step using the exact 8-bit GF(2) reflected basis for `0xEDB88320`.
+  (def- crc32-step-byte ((c i64) (b i64)) -> i64
+    (let* ((x (fxand (fxxor c b) 255))
+           (m0 (fxand (fx- 0 (fxand x 1)) 1996959894))
+           (m1 (fxand (fx- 0 (fxand (fxshr x 1) 1)) 3993919788))
+           (m2 (fxand (fx- 0 (fxand (fxshr x 2) 1)) 124634137))
+           (m3 (fxand (fx- 0 (fxand (fxshr x 3) 1)) 249268274))
+           (m4 (fxand (fx- 0 (fxand (fxshr x 4) 1)) 498536548))
+           (m5 (fxand (fx- 0 (fxand (fxshr x 5) 1)) 997073096))
+           (m6 (fxand (fx- 0 (fxand (fxshr x 6) 1)) 1994146192))
+           (m7 (fxand (fx- 0 (fxshr x 7)) 3988292384))
+           (t0 (fxxor (fxxor m0 m1) (fxxor m2 m3)))
+           (t1 (fxxor (fxxor m4 m5) (fxxor m6 m7))))
+      (fxxor (fxshr c 8) (fxxor t0 t1))))
+
+  ;; Tail-recursive zero-alloc branchless IEEE CRC-32 loop over `buf[i..end)`.
+  (def- crc32-loop ((buf &u8-vec) (i i64) (end i64) (c i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (fxxor c 4294967295))
+      ((<= rem 0) (fxxor c 4294967295))
+      (t (crc32-loop buf (+ i 1) end (crc32-step-byte c (get-u8 buf i)) (- rem 1)))))
+
+  ;; Compute IEEE 802.3 / RFC 1952 CRC-32 over `buf[pos..pos+clen)`, or `-1` on invalid span.
+  (def gzip-crc32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) pos clen))
+      -1
+      (crc32-loop buf pos (+ pos clen) 4294967295 clen)))
+
+  ;; Tail-recursive zero-alloc RFC 1950 Adler-32 loop over `buf[i..end)` (base 65521).
+  (def- adler32-loop ((buf &u8-vec) (i i64) (end i64) (s1 i64) (s2 i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (+ (* s2 65536) s1))
+      ((<= rem 0) (+ (* s2 65536) s1))
+      (t
+       (let* ((a1 (+ s1 (get-u8 buf i)))
+              (ns1 (if (>= a1 65521) (- a1 65521) a1))
+              (a2 (+ s2 ns1))
+              (ns2 (if (>= a2 65521) (- a2 65521) a2)))
+         (adler32-loop buf (+ i 1) end ns1 ns2 (- rem 1))))))
+
+  ;; Compute RFC 1950 Adler-32 over `buf[pos..pos+clen)`, or `-1` on invalid span.
+  (def zlib-adler32 ((buf &u8-vec) (pos i64) (clen i64)) -> i64
+    (if (not (check-span (u8-vec-len buf) pos clen))
+      -1
+      (adler32-loop buf pos (+ pos clen) 1 0 clen)))
+
+  ;; 3. RFC 1952 Gzip Header Optional Field Scanners (`FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`)
+  ;; Walk RFC 1952 FEXTRA subfield `(SI1, SI2, LEN)` TLVs in `buf[cur..extra-end)`.
+  ;; Returns `extra-end` on exact fit, or `-5` on reserved `SI2 == 0` (RFC 1952 s2.3.1.1) or truncated/dangling subfield.
+  (def- scan-fextra-subfields ((buf &u8-vec) (cur i64) (extra-end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= cur extra-end) extra-end)
+      ((<= rem 0) -5)
+      ((< (- extra-end cur) 4) -5)
+      ((= (get-u8 buf (+ cur 1)) 0) -5)
+      (t
+       (let ((slen (get-le16 buf (+ cur 2))))
+         (if (> slen (- (- extra-end cur) 4))
+           -5
+           (scan-fextra-subfields buf (+ (+ cur 4) slen) extra-end (- rem 1)))))))
+
+  ;; Parse optional `FEXTRA` field at `buf[p..end)` when `(flg & 4) != 0`.
+  ;; Returns next cursor offset `>= p` or `-5` on truncation, `XLEN > max-extra`, or bad subfield.
+  (def- parse-fextra ((buf &u8-vec) (p i64) (end i64) (flg i64) (flags i64) (max-extra i64)) -> i64
+    (cond
+      ((= (fxand flg 4) 0) p)
+      ((< (- end p) 2) -5)
+      (t
+       (let ((xlen (get-le16 buf p))
+             (body (+ p 2)))
+         (cond
+           ((> xlen max-extra) -5)
+           ((> xlen (- end body)) -5)
+           ((flag-set? flags 4) (scan-fextra-subfields buf body (+ body xlen) (+ xlen 1)))
+           (t (+ body xlen)))))))
+
+  ;; Scan NUL-terminated RFC 1952 `FNAME` at `buf[cur..end)`, rejecting control chars (`< 0x20`, `0x7F`),
+  ;; missing NUL, length `> max-str`, and under `safe` C1 controls (`0x80..0x9F`), `:`, `/`, `\`, `..`.
+  ;; Returns cursor right after NUL on success, or `-6` on error.
+  (def- scan-fname-loop ((buf &u8-vec) (cur i64) (end i64) (flen i64) (max-str i64)
+                         (safe bool) (prev i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) -6)
+      ((<= rem 0) -6)
+      (t
+       (let ((b (get-u8 buf cur)))
+         (cond
+           ((= b 0) (+ cur 1))
+           ((>= flen max-str) -6)
+           ((or (< b 32) (= b 127)) -6)
+           ((and safe
+                 (or (= b 47) (= b 92) (= b 58)
+                     (and (= b 46) (= prev 46))
+                     (and (>= b 128) (<= b 159))))
+            -6)
+           (t (scan-fname-loop buf (+ cur 1) end (+ flen 1) max-str safe b (- rem 1))))))))
+
+  ;; Parse optional `FNAME` field at `buf[p..end)` when `(flg & 8) != 0`.
+  (def- parse-fname ((buf &u8-vec) (p i64) (end i64) (flg i64) (flags i64) (max-str i64)) -> i64
+    (cond
+      ((= (fxand flg 8) 0) p)
+      ((>= p end) -6)
+      (t
+       (scan-fname-loop buf p end 0 max-str (flag-set? flags 8) 0 (+ (- end p) 1)))))
+
+  ;; Scan NUL-terminated RFC 1952 `FCOMMENT` at `buf[cur..end)`, rejecting missing NUL or length `> max-str`.
+  ;; Returns cursor right after NUL on success, or `-7` on error.
+  (def- scan-fcomment-loop ((buf &u8-vec) (cur i64) (end i64) (clen i64) (max-str i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) -7)
+      ((<= rem 0) -7)
+      (t
+       (let ((b (get-u8 buf cur)))
+         (cond
+           ((= b 0) (+ cur 1))
+           ((>= clen max-str) -7)
+           (t (scan-fcomment-loop buf (+ cur 1) end (+ clen 1) max-str (- rem 1))))))))
+
+  ;; Parse optional `FCOMMENT` field at `buf[p..end)` when `(flg & 16) != 0`.
+  (def- parse-fcomment ((buf &u8-vec) (p i64) (end i64) (flg i64) (max-str i64)) -> i64
+    (cond
+      ((= (fxand flg 16) 0) p)
+      ((>= p end) -7)
+      (t (scan-fcomment-loop buf p end 0 max-str (+ (- end p) 1)))))
+
+  ;; Verify optional 16-bit `FHCRC` at `buf[p..p+2)` against low 16 bits of CRC-32 of `buf[pos..p)`.
+  ;; Returns `p + 2` on match (or `p` if unset), or `-8` on truncation/mismatch.
+  (def- parse-fhcrc ((buf &u8-vec) (pos i64) (p i64) (end i64) (flg i64)) -> i64
+    (cond
+      ((= (fxand flg 2) 0) p)
+      ((< (- end p) 2) -8)
+      (t
+       (let ((want (fxand (gzip-crc32 buf pos (- p pos)) 65535))
+             (got (get-le16 buf p)))
+         (if (= want got) (+ p 2) -8)))))
+
+  ;; Parse the fixed 10-byte RFC 1952 header + optional fields at `buf[pos..end)` into `meta`.
+  ;; Populates `meta[0..9]` with `meta[0] = hdr_end` on success, or `-2..-8` on failure.
+  (def- parse-gzip-header-core ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                                (max-extra i64) (max-str i64) (meta !i64-vec)) -> !i64-vec
+    (let ((id1 (get-u8 buf pos))
+          (id2 (get-u8 buf (+ pos 1)))
+          (cm (get-u8 buf (+ pos 2)))
+          (flg (get-u8 buf (+ pos 3)))
+          (mtime (get-le32 buf (+ pos 4)))
+          (xfl (get-u8 buf (+ pos 8)))
+          (os (get-u8 buf (+ pos 9))))
+      (cond
+        ((or (not (= id1 31)) (not (= id2 139))) (meta-fail meta -2))
+        ((not (= cm 8)) (meta-fail meta -3))
+        ((not (= (fxand flg 224) 0)) (meta-fail meta -4))
+        ((and (flag-set? flags 2) (not (or (= xfl 0) (= xfl 2) (= xfl 4)))) (meta-fail meta -4))
+        (t
+         (let ((p1 (parse-fextra buf (+ pos 10) end flg flags max-extra)))
+           (if (< p1 0)
+             (meta-fail meta p1)
+             (let ((p2 (parse-fname buf p1 end flg flags max-str)))
+               (if (< p2 0)
+                 (meta-fail meta p2)
+                 (let ((fname-len (if (= (fxand flg 8) 0) 0 (- (- p2 p1) 1)))
+                       (p3 (parse-fcomment buf p2 end flg max-str)))
+                   (if (< p3 0)
+                     (meta-fail meta p3)
+                     (let ((p4 (parse-fhcrc buf pos p3 end flg)))
+                       (if (< p4 0)
+                         (meta-fail meta p4)
+                         (meta-write meta p4 flg mtime xfl os p4 0 0 0 fname-len)))))))))))))
+
+  ;; Zero-alloc RFC 1952 Gzip header-only validator populating caller's 10-slot `meta`.
+  ;; Sets `meta[0] = hdr_end` on success, or `-1..-8` with `meta[1..9] = -1` on error.
+  (def gzip-parse-header-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                               (max-extra i64) (max-str i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) meta)
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (gzip-flags-valid? flags))
+           (< max-extra 0) (< max-str 0))
+       (meta-fail meta -1))
+      ((< (- end pos) 10) (meta-fail meta -2))
+      (t (parse-gzip-header-core buf pos end flags max-extra max-str meta))))
+
+  ;; 4. Shared DEFLATE Framing & 61-Bit Overflow-Safe Decompression-Bomb Guard
+  ;; True iff `isize > deflate_len * max_ratio` without 61-bit multiplication overflow
+  ;; (assumes `deflate_len >= 1`, `isize >= 0`, `max_ratio >= 0`).
+  (def- ratio-exceeded? ((isize i64) (deflate-len i64) (max-ratio i64)) -> bool
+    (let* ((q (div-pos isize deflate-len))
+           (r (- isize (* q deflate-len))))
+      (or (> q max-ratio) (and (= q max-ratio) (> r 0)))))
+
+  ;; Inspect one DEFLATE block header at `buf[cur..limit)`.
+  ;; Returns `next_cur >= cur + 5` for a valid stored (`BTYPE=0`) block, `-1` for a compressed
+  ;; (`BTYPE in {1,2}`) block, or `-9` on truncation, `BTYPE=3`, or bad stored `LEN + NLEN != 65535`.
+  (def- deflate-block-next ((buf &u8-vec) (cur i64) (limit i64)) -> i64
+    (if (< (- limit cur) 2)
+      -9
+      (let* ((b0 (get-u8 buf cur))
+             (btype (fxand b0 6)))
+        (cond
+          ((= btype 6) -9)
+          ((not (= btype 0)) -1)
+          ((< (- limit cur) 5) -9)
+          (t
+           (let* ((slen (get-le16 buf (+ cur 1)))
+                  (snlen (get-le16 buf (+ cur 3)))
+                  (next-cur (+ (+ cur 5) slen)))
+             (if (or (not (= (+ slen snlen) 65535)) (> next-cur limit))
+               -9
+               next-cur)))))))
+
+  ;; Walk DEFLATE block headers starting at `buf[cur..limit)` from `hdr-end`.
+  ;; Returns exact `dlen >= 5` if the entire stream is a valid stored-only (`BTYPE=0`) chain
+  ;; ending in `BFINAL=1` (enforcing `allow-trail`), `0` if a compressed (`BTYPE in {1,2}`)
+  ;; block is reached (container-framing precheck uses `avail`), or `-9` on any framing violation.
+  (def- scan-deflate-chain ((buf &u8-vec) (hdr-end i64) (cur i64) (limit i64) (allow-trail bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      -9
+      (let ((nxt (deflate-block-next buf cur limit)))
+        (cond
+          ((= nxt -9) -9)
+          ((= nxt -1) 0)
+          ((= (fxand (get-u8 buf cur) 1) 1)
+           (if (and (< nxt limit) (not allow-trail)) -9 (- nxt hdr-end)))
+          ((>= nxt limit) -9)
+          (t (scan-deflate-chain buf hdr-end nxt limit allow-trail (- rem 1)))))))
+
+  ;; Validate DEFLATE stream framing starting at `buf[hdr-end .. hdr-end + avail)`.
+  ;; Returns `dlen >= 5` for a valid stored-only chain, `0` for compressed (`BTYPE in {1,2}`)
+  ;; container-framing precheck, or `-9` on empty/bad BTYPE=3/bad stored LEN/~LEN/trailing.
+  (def- check-deflate-framing ((buf &u8-vec) (hdr-end i64) (avail i64) (flags i64)) -> i64
+    (if (< avail 2)
+      -9
+      (scan-deflate-chain buf hdr-end hdr-end (+ hdr-end avail) (flag-set? flags 1) avail)))
+
+  ;; Accumulate exact uncompressed byte length across a validated stored-DEFLATE chain in `buf[cur..end)`.
+  (def- stored-chain-uncomp-len ((buf &u8-vec) (cur i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) acc)
+      ((<= rem 0) acc)
+      ((< (- end cur) 5) acc)
+      (t
+       (let* ((slen (get-le16 buf (+ cur 1)))
+              (next-cur (+ (+ cur 5) slen)))
+         (if (> next-cur end)
+           acc
+           (stored-chain-uncomp-len buf next-cur end (+ acc slen) (- rem 1)))))))
+
+  ;; Compute exact IEEE CRC-32 across all payloads of a validated stored-DEFLATE chain in `buf[cur..end)`.
+  (def- stored-chain-crc32 ((buf &u8-vec) (cur i64) (end i64) (crc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) crc)
+      ((<= rem 0) crc)
+      ((< (- end cur) 5) crc)
+      (t
+       (let* ((slen (get-le16 buf (+ cur 1)))
+              (body (+ cur 5))
+              (next-cur (+ body slen)))
+         (if (or (< slen 0) (> next-cur end))
+           crc
+           (let ((ncrc (crc32-loop buf body next-cur (fxxor crc 4294967295) slen)))
+             (stored-chain-crc32 buf next-cur end ncrc (- rem 1))))))))
+
+  ;; Compute exact RFC 1950 Adler-32 across all payloads of a validated stored-DEFLATE chain in `buf[cur..end)`.
+  (def- stored-chain-adler32 ((buf &u8-vec) (cur i64) (end i64) (s1 i64) (s2 i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end) (+ (* s2 65536) s1))
+      ((<= rem 0) (+ (* s2 65536) s1))
+      ((< (- end cur) 5) (+ (* s2 65536) s1))
+      (t
+       (let* ((slen (get-le16 buf (+ cur 1)))
+              (body (+ cur 5))
+              (next-cur (+ body slen)))
+         (if (or (< slen 0) (> next-cur end))
+           (+ (* s2 65536) s1)
+           (let ((a (adler32-loop buf body next-cur s1 s2 slen)))
+             (stored-chain-adler32 buf next-cur end (fxand a 65535) (fxshr a 16) (- rem 1))))))))
+
+  ;; Verify exact stored-DEFLATE Gzip trailer CRC-32 and `total_uncomp % 2^32 == isize`.
+  (def- verify-stored-gzip-trailer ((buf &u8-vec) (hdr-end i64) (dlen i64) (crc i64) (isize i64)) -> bool
+    (if (< dlen 0)
+      nil
+      (let ((trailer-pos (+ hdr-end dlen)))
+        (and (= crc (stored-chain-crc32 buf hdr-end trailer-pos 0 dlen))
+             (= isize (fxand (stored-chain-uncomp-len buf hdr-end trailer-pos 0 dlen) 4294967295))))))
+
+  ;; Verify exact stored-DEFLATE Zlib trailer Adler-32.
+  (def- verify-stored-zlib-trailer ((buf &u8-vec) (hdr-end i64) (dlen i64) (adler i64)) -> bool
+    (if (< dlen 0)
+      nil
+      (= adler (stored-chain-adler32 buf hdr-end (+ hdr-end dlen) 1 0 dlen))))
+
+  ;; 5. RFC 1952 Single-Member Gzip Validator & RFC 1950 Zlib Container Validator
+  ;; Zero-alloc RFC 1952 Gzip single-member validator writing all 10 slots into `meta`.
+  ;; Enforces magic, CM=8, FLG/XFL, FEXTRA/FNAME/FCOMMENT/FHCRC, DEFLATE framing, trailer
+  ;; extraction, and decompression-bomb caps. For stored-only (`BTYPE == 0`) chains, returns
+  ;; exact member end with verified IEEE CRC-32 and `total_uncomp % 2^32 == ISIZE` (`-8` on
+  ;; mismatch); for compressed Huffman streams (`BTYPE in {1, 2}`), a positive return means
+  ;; the container-framing precheck passed (`rc = end`, not a discovered member boundary;
+  ;; `ISIZE` is advisory modulo 2^32 and trailer checksum verification + true decompressed
+  ;; caps are delegated to `lib/deflate.aln`).
+  (def gzip-validate-single-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                                  (max-extra i64) (max-str i64)
+                                  (max-isize i64) (max-ratio i64)
+                                  (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) meta)
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (gzip-flags-valid? flags))
+           (< max-extra 0) (< max-str 0) (< max-isize 0) (< max-ratio 0))
+       (meta-fail meta -1))
+      ((< (- end pos) 18) (meta-fail meta -2))
+      (t
+       (let* (((m1 !i64-vec) (parse-gzip-header-core buf pos end flags max-extra max-str meta))
+              (hdr-end (gzip-meta-rc m1)))
+         (if (< hdr-end 0)
+           m1
+           (let ((avail (- (- end 8) hdr-end)))
+             (if (< avail 2)
+               (meta-fail m1 -9)
+               (let ((res (check-deflate-framing buf hdr-end avail flags)))
+                 (if (< res 0)
+                   (meta-fail m1 res)
+                   (let* ((dlen (if (> res 0) res avail))
+                          (trailer-pos (+ hdr-end dlen))
+                          (member-end (+ trailer-pos 8))
+                          (crc (get-le32 buf trailer-pos))
+                          (isize (get-le32 buf (+ trailer-pos 4))))
+                     (cond
+                       ((and (> res 0) (not (verify-stored-gzip-trailer buf hdr-end dlen crc isize)))
+                        (meta-fail m1 -8))
+                       ((or (> isize max-isize) (ratio-exceeded? isize dlen max-ratio))
+                        (meta-fail m1 -10))
+                       (t
+                        (put-i64
+                          (put-i64
+                            (put-i64
+                              (put-i64 m1 0 member-end)
+                              6 dlen)
+                            7 crc)
+                          8 isize)))))))))))))
+
+  ;; Convenience RFC 1952 Gzip single-member validator returning `rc > 0` or `-1..-10`.
+  ;; Stored-only (`BTYPE == 0`) chains return exact member end with verified trailer checksums;
+  ;; compressed Huffman streams (`BTYPE in {1, 2}`) return `rc = end` (container-framing
+  ;; precheck only, not a discovered member boundary; trailer checksum verification and true
+  ;; decompressed caps are delegated to `lib/deflate.aln`).
+  (def gzip-validate-single ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                             (max-extra i64) (max-str i64)
+                             (max-isize i64) (max-ratio i64)) -> i64
+    (gzip-meta-rc
+      (gzip-validate-single-into buf pos end flags max-extra max-str max-isize max-ratio
+                                 (gzip-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `gzip-validate-single` returns `> 0`.
+  ;; For stored-only (`BTYPE == 0`) chains this confirms exact member end and verified trailer
+  ;; checksums; for compressed Huffman streams (`BTYPE in {1, 2}`) it means the container-framing
+  ;; precheck passed (`rc = end`, not a discovered member boundary; trailer checksum verification
+  ;; and true decompressed caps are delegated to `lib/deflate.aln`).
+  (def gzip-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)
+                    (max-extra i64) (max-str i64)
+                    (max-isize i64) (max-ratio i64)) -> bool
+    (> (gzip-validate-single buf pos end flags max-extra max-str max-isize max-ratio) 0))
+
+  ;; Zero-alloc RFC 1950 Zlib container framing validator writing all 10 slots into `meta`.
+  ;; Enforces min length, CM=8, CINFO<=7, FCHECK mod-31, FDICT policy, and DEFLATE framing.
+  ;; For stored-only (`BTYPE == 0`) chains, returns exact member end with verified RFC 1950
+  ;; Adler-32 (`-8` on mismatch); for compressed Huffman streams (`BTYPE in {1, 2}`), a positive
+  ;; return means the container-framing precheck passed (`rc = end`, not a discovered member
+  ;; boundary; trailer Adler-32 verification + true decompressed caps are delegated to
+  ;; `lib/deflate.aln`).
+  (def zlib-validate-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 10) meta)
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (gzip-flags-valid? flags)))
+       (meta-fail meta -1))
+      ((< (- end pos) 8) (meta-fail meta -2))
+      (t
+       (let* ((cmf (get-u8 buf pos))
+              (flg (get-u8 buf (+ pos 1)))
+              (cm (fxand cmf 15))
+              (cinfo (fxshr cmf 4))
+              (fdict (if (= (fxand flg 32) 0) 0 1))
+              (flevel (fxand (fxshr flg 6) 3)))
+         (cond
+           ((or (not (= cm 8)) (> cinfo 7)) (meta-fail meta -3))
+           ((not (= (mod (+ (* cmf 256) flg) 31) 0)) (meta-fail meta -4))
+           ((and (= fdict 1) (not (flag-set? flags 16))) (meta-fail meta -11))
+           ((and (= fdict 1) (< (- end pos) 12)) (meta-fail meta -2))
+           (t
+            (let* ((hdr-end (+ pos (if (= fdict 1) 6 2)))
+                   (dictid (if (= fdict 1) (get-be32 buf (+ pos 2)) 0))
+                   (avail (- (- end 4) hdr-end))
+                   (res (check-deflate-framing buf hdr-end avail flags)))
+              (if (< res 0)
+                (meta-fail meta res)
+                (let* ((dlen (if (> res 0) res avail))
+                       (trailer-pos (+ hdr-end dlen))
+                       (member-end (+ trailer-pos 4))
+                       (adler (get-be32 buf trailer-pos)))
+                  (if (and (> res 0) (not (verify-stored-zlib-trailer buf hdr-end dlen adler)))
+                    (meta-fail meta -8)
+                    (meta-write meta member-end cm cinfo flevel fdict
+                                hdr-end dlen adler dictid 0)))))))))))
+
+  ;; Convenience RFC 1950 Zlib container validator returning `rc > 0` or `-1..-11`.
+  ;; Stored-only (`BTYPE == 0`) chains return exact member end with verified Adler-32 trailer;
+  ;; compressed Huffman streams (`BTYPE in {1, 2}`) return `rc = end` (container-framing
+  ;; precheck only, not a discovered member boundary; trailer Adler-32 verification and true
+  ;; decompressed caps are delegated to `lib/deflate.aln`).
+  (def zlib-validate ((buf &u8-vec) (pos i64) (end i64) (flags i64)) -> i64
+    (gzip-meta-rc (zlib-validate-into buf pos end flags (gzip-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `zlib-validate` returns `> 0`.
+  ;; For stored-only (`BTYPE == 0`) chains this confirms exact member end and verified Adler-32
+  ;; trailer; for compressed Huffman streams (`BTYPE in {1, 2}`) it means the container-framing
+  ;; precheck passed (`rc = end`, not a discovered member boundary; trailer Adler-32 verification
+  ;; and true decompressed caps are delegated to `lib/deflate.aln`).
+  (def zlib-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)) -> bool
+    (> (zlib-validate buf pos end flags) 0))
+
+  ;; 6. Zero-Alloc Checked Stored-DEFLATE Canonical Encoders (Gzip & Zlib, 0..65535 B)
+  ;; Copy `n` bytes from `src[so..so+n)` into `dst[do..do+n)` (tail-recursive, zero-alloc).
+  (def- copy-u8-loop ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) dst)
+      ((<= rem 0) dst)
+      (t (copy-u8-loop (put-u8 dst (+ doff i) (get-u8 src (+ soff i)))
+                       doff src soff (+ i 1) n (- rem 1)))))
+
+  ;; Verify all `n` bytes of `fname[off..off+n)` are valid non-control ISO-8859-1 (`>= 0x20`, `!= 0x7F`).
+  (def- fname-bytes-ok? ((fname &u8-vec) (off i64) (i i64) (n i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i n) t)
+      ((<= rem 0) nil)
+      (t
+       (let ((b (get-u8 fname (+ off i))))
+         (if (or (< b 32) (= b 127))
+           nil
+           (fname-bytes-ok? fname off (+ i 1) n (- rem 1)))))))
+
+  ;; Exact encoded byte length of canonical stored-DEFLATE Gzip member (`-1` on invalid lengths).
+  (def gzip-encode-stored-size ((src-len i64) (fname-len i64) (with-hcrc bool)) -> i64
+    (if (or (< src-len 0) (> src-len 65535) (< fname-len 0) (> fname-len 65535))
+      -1
+      (+ (+ (+ 23 src-len) (if (> fname-len 0) (+ fname-len 1) 0))
+         (if with-hcrc 2 0))))
+
+  ;; Pre-validate stored-DEFLATE Gzip encoder arguments and `dst[wp..dst-len)` capacity.
+  ;; Returns exact encoded size on success, `-6` on control char in `fname`, or `-1` on invalid bounds/capacity.
+  (def gzip-encode-stored-check ((src-len i64) (fname &u8-vec) (fname-off i64) (fname-len i64)
+                                 (with-hcrc bool) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (gzip-encode-stored-size src-len fname-len with-hcrc)))
+      (cond
+        ((< sz 0) -1)
+        ((or (< dst-len 0) (< wp 0) (> wp dst-len) (< (- dst-len wp) sz)) -1)
+        ((not (check-span (u8-vec-len fname) fname-off fname-len)) -1)
+        ((and (> fname-len 0) (not (fname-bytes-ok? fname fname-off 0 fname-len fname-len))) -6)
+        (t sz))))
+
+  ;; Write the 10-byte fixed RFC 1952 Gzip header (`1F 8B 08 flg 00 00 00 00 00 FF`) at `dst[wp..)`.
+  (def- write-gzip-fixed-hdr ((dst !u8-vec) (wp i64) (flg i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-le32
+          (put-u8
+            (put-u8
+              (put-u8
+                (put-u8 dst wp 31)
+                (+ wp 1) 139)
+              (+ wp 2) 8)
+            (+ wp 3) flg)
+          (+ wp 4) 0)
+        (+ wp 8) 0)
+      (+ wp 9) 255))
+
+  ;; Write canonical BFINAL=1 stored DEFLATE block (`01 len ~len payload`) at `dst[p..)`.
+  (def- write-stored-deflate ((dst !u8-vec) (p i64) (src &u8-vec) (src-off i64) (src-len i64)) -> !u8-vec
+    (if (< src-len 0)
+      dst
+      (let* (((d0 !u8-vec) (put-u8 dst p 1))
+             ((d1 !u8-vec) (put-le16 d0 (+ p 1) src-len))
+             ((d2 !u8-vec) (put-le16 d1 (+ p 3) (fxxor src-len 65535))))
+        (copy-u8-loop d2 (+ p 5) src src-off 0 src-len src-len))))
+
+  ;; Compute low 16 bits of IEEE CRC-32 over the canonical RFC 1952 header + optional NUL-terminated `fname`.
+  (def- crc32-gzip-hdr ((flg i64) (fname &u8-vec) (fname-off i64) (fname-len i64)) -> i64
+    (let* ((c0 (crc32-step-byte (crc32-step-byte (crc32-step-byte (crc32-step-byte 4294967295 31) 139) 8) flg))
+           (c1 (crc32-step-byte (crc32-step-byte (crc32-step-byte (crc32-step-byte c0 0) 0) 0) 0))
+           (c2 (crc32-step-byte (crc32-step-byte c1 0) 255))
+           (c3 (if (> fname-len 0)
+                 (crc32-step-byte (fxxor (crc32-loop fname fname-off (+ fname-off fname-len) c2 fname-len) 4294967295) 0)
+                 c2)))
+      (fxand (fxxor c3 4294967295) 65535)))
+
+  ;; Zero-alloc canonical RFC 1952 Gzip stored-DEFLATE encoder into caller-owned `dst[wp..)`.
+  ;; Supports payloads `0..65535 B`, optional `FNAME` (`fname-len > 0`), and optional `FHCRC`.
+  ;; Leaves `dst` completely untouched on any invalid argument, bad `fname`, or undersized `dst`.
+  (def gzip-encode-stored-into ((src &u8-vec) (src-off i64) (src-len i64)
+                                (fname &u8-vec) (fname-off i64) (fname-len i64)
+                                (with-hcrc bool) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len src) src-off src-len))
+            (< (gzip-encode-stored-check src-len fname fname-off fname-len with-hcrc (u8-vec-len dst) wp) 0))
+      dst
+      (let* ((flg (+ (if (> fname-len 0) 8 0) (if with-hcrc 2 0)))
+             (hcrc (if with-hcrc (crc32-gzip-hdr flg fname fname-off fname-len) 0))
+             (crc (gzip-crc32 src src-off src-len))
+             ((d0 !u8-vec) (write-gzip-fixed-hdr dst wp flg))
+             (p1 (+ wp 10))
+             ((d1 !u8-vec)
+              (if (> fname-len 0)
+                (put-u8 (copy-u8-loop d0 p1 fname fname-off 0 fname-len fname-len) (+ p1 fname-len) 0)
+                d0))
+             (p2 (if (> fname-len 0) (+ (+ p1 fname-len) 1) p1))
+             ((d2 !u8-vec) (if with-hcrc (put-le16 d1 p2 hcrc) d1))
+             (p3 (if with-hcrc (+ p2 2) p2))
+             ((d3 !u8-vec) (write-stored-deflate d2 p3 src src-off src-len))
+             (p4 (+ (+ p3 5) src-len)))
+        (put-le32 (put-le32 d3 p4 crc) (+ p4 4) src-len))))
+
+  ;; Exact encoded byte length of canonical stored-DEFLATE Zlib container (`-1` on invalid length).
+  (def zlib-encode-stored-size ((src-len i64)) -> i64
+    (if (or (< src-len 0) (> src-len 65535)) -1 (+ 11 src-len)))
+
+  ;; Pre-validate stored-DEFLATE Zlib encoder arguments and `dst[wp..dst-len)` capacity.
+  (def zlib-encode-stored-check ((src-len i64) (dst-len i64) (wp i64)) -> i64
+    (let ((sz (zlib-encode-stored-size src-len)))
+      (if (or (< sz 0) (< dst-len 0) (< wp 0) (> wp dst-len) (< (- dst-len wp) sz)) -1 sz)))
+
+  ;; Zero-alloc canonical RFC 1950 Zlib stored-DEFLATE encoder into caller-owned `dst[wp..)`.
+  ;; Writes `CMF=0x78`, `FLG=0x01`, stored DEFLATE block, and big-endian RFC 1950 Adler-32.
+  ;; Leaves `dst` completely untouched on any invalid argument or undersized `dst`.
+  (def zlib-encode-stored-into ((src &u8-vec) (src-off i64) (src-len i64)
+                                (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (not (check-span (u8-vec-len src) src-off src-len))
+            (< (zlib-encode-stored-check src-len (u8-vec-len dst) wp) 0))
+      dst
+      (let* ((adler (zlib-adler32 src src-off src-len))
+             ((d0 !u8-vec) (put-u8 (put-u8 dst wp 120) (+ wp 1) 1))
+             ((d1 !u8-vec) (write-stored-deflate d0 (+ wp 2) src src-off src-len)))
+        (put-be32 d1 (+ (+ wp 7) src-len) adler)))))
