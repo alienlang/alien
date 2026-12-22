@@ -1,0 +1,135 @@
+;;; tests/bench_order_test.aln -- Exact balance checks for the lib/bench Williams run order (run by tests/run_pkg_test.aln)
+;;;
+;;; For every arm count N in 1..12 (plus 31 and 48) over one full cycle (N rows for even N, 2N for odd N):
+;;;   - every row is a permutation of 0..N-1 and the order is periodic in the round index (negative rounds included);
+;;;   - every arm fills every slot exactly cycle/N times;
+;;;   - every ordered within-round pair (a -> b), a != b, is adjacent exactly cycle/N times;
+;;;   - with one untimed lead-in run of each round's first arm, every timed sample follows each arm, itself
+;;;     included, exactly cycle/N times (the old rotate-by-one order ran arm 0 right after arm N-1 in 10 of its 11
+;;     preceded samples over 12 rounds of 6 arms).
+;;; Also pins golden N=3/N=4 rows and the balanced-rounds / balanced-order-cycle bounds.
+;;; Run with: build/alien --caps none --verify-ir --lib-dir lib --file tests/bench_order_test.aln --run main
+
+(import bench :as b)
+
+;; Pass count and failure diagnostics, newest first.
+(type Tally (pair i64 (list str)))
+
+;; Folds one named equality check into the tally, recording a diagnostic on failure.
+(def- check ((label str) got want (acc Tally)) -> Tally
+  (if (equal got want)
+    (cons (fx+ (car acc) 1) (cdr acc))
+    (cons (car acc) (cons (cat label ": got " (format-sexp got) ", want " (format-sexp want)) (cdr acc)))))
+
+;; Adds 1 to counter slot i.
+(def- bump ((cnt !i64-vec) (i i64)) -> !i64-vec
+  (let ((v (i64-vec-ref cnt i))) (i64-vec-set cnt i (fx+ v 1))))
+
+;; Tallies one row into cnt: slot occupancy at slot*n+arm, within-row adjacency at n*n+prev*n+arm, and the timed
+;; sample's predecessor under the untimed lead-in at 2*n*n+pred*n+arm (slot 0 follows its own lead-in run).
+;; Cell 3*n*n counts rows that are not permutations of 0..n-1.
+(def- tally-row ((cnt !i64-vec) (n i64) (row (list i64)) (slot i64) (prev i64) (seen i64)) -> !i64-vec
+  (if (null row)
+    (if (and (fx= slot n) (fx= seen (fx- (fxshl 1 n) 1))) cnt (bump cnt (fx* 3 (fx* n n))))
+    (let ((a (car row)) (nn (fx* n n)))
+      (if (or (fx< a 0) (fx>= a n) (fx>= slot n) (not (fx= (fxand seen (fxshl 1 a)) 0)))
+        (bump cnt (fx* 3 nn))
+        (let* (((c1 !i64-vec) (bump cnt (fx+ (fx* slot n) a)))
+               ((c2 !i64-vec) (if (fx< prev 0) c1 (bump c1 (fx+ nn (fx+ (fx* prev n) a)))))
+               ((c3 !i64-vec) (bump c2 (fx+ (fx* 2 nn) (fx+ (fx* (if (fx< prev 0) a prev) n) a)))))
+          (tally-row c3 n (cdr row) (fx+ slot 1) a (fxor seen (fxshl 1 a))))))))
+
+;; Tallies rounds r..stop-1 of the balanced order for n arms.
+(def- tally-rounds ((cnt !i64-vec) (n i64) (r i64) (stop i64)) -> !i64-vec
+  (if (fx>= r stop) cnt (tally-rounds (tally-row cnt n (b/balanced-order n r) 0 -1 0) n (fx+ r 1) stop)))
+
+;; Counts cells in [lo, hi) of cnt whose value differs from want; diagonal cells (i = j) of a pair block expect zero.
+(def- off-cells ((cnt &i64-vec) (n i64) (lo i64) (i i64) (hi i64) (want i64) (zero-diag bool) (bad i64)) -> i64
+  (if (fx>= i hi) bad
+    (let* ((k (fx- i lo)) (diag (fx= (fx/ k n) (fxmod k n)))
+           (w (if (and zero-diag diag) 0 want)))
+      (off-cells cnt n lo (fx+ i 1) hi want zero-diag (if (fx= (i64-vec-ref cnt i) w) bad (fx+ bad 1))))))
+
+;; Rows r and r + cycle (and r - cycle) agree for r in 0..stop-1.
+(def- periodic-p ((n i64) (c i64) (r i64) (stop i64)) -> bool
+  (cond
+    ((fx>= r stop) t)
+    ((not (equal (b/balanced-order n r) (b/balanced-order n (fx+ r c)))) nil)
+    ((not (equal (b/balanced-order n r) (b/balanced-order n (fx- r c)))) nil)
+    (t (periodic-p n c (fx+ r 1) stop))))
+
+;; Checks one arm count over one full cycle.
+(def- check-n ((n i64) (acc Tally)) -> Tally
+  (let* ((c (b/balanced-order-cycle n)) (k (if (fx= (fxand n 1) 0) 1 2)) (nn (fx* n n))
+         ((cnt !i64-vec) (tally-rounds (i64-vec-make (fx+ (fx* 3 nn) 1) 0) n 0 c))
+         (tag (cat "n=" (str n))))
+    (->> acc
+      (check (cat tag " cycle") c (fx* k n))
+      (check (cat tag " rows are permutations") (i64-vec-ref cnt (fx* 3 nn)) 0)
+      (check (cat tag " slot uniformity") (off-cells cnt n 0 0 nn k nil 0) 0)
+      (check (cat tag " within-round pair uniformity") (off-cells cnt n nn nn (fx* 2 nn) k t 0) 0)
+      (check (cat tag " lead-in predecessor uniformity") (off-cells cnt n (fx* 2 nn) (fx* 2 nn) (fx* 3 nn) k nil 0) 0)
+      (check (cat tag " periodic") (periodic-p n c 0 c) t))))
+
+;; Checks every arm count in ns.
+(def- check-ns ((ns (list i64)) (acc Tally)) -> Tally
+  (if (null ns) acc (check-ns (cdr ns) (check-n (car ns) acc))))
+
+;; Row r of the old rotate-by-one order (arm j + r mod n at slot j), prepended onto acc in slot order.
+(def- rotation-row ((n i64) (r i64) (j i64) (acc (list i64))) -> (list i64)
+  (if (fx< j 0) acc (rotation-row n r (fx- j 1) (cons (fxmod (fx+ j r) n) acc))))
+
+;; Back-to-back sample stream of rounds 0..r of the old rotate-by-one order, prepended onto acc.
+(def- rotation-stream ((n i64) (r i64) (acc (list i64))) -> (list i64)
+  (if (fx< r 0) acc (rotation-stream n (fx- r 1) (append (rotation-row n r (fx- n 1) nil) acc))))
+
+;; Counts samples of arm 0 whose immediate predecessor in the stream is arm n-1.
+(def- pred-hits ((xs (list i64)) (n i64) (prev i64) (hits i64)) -> i64
+  (if (null xs) hits
+    (pred-hits (cdr xs) n (car xs) (if (and (fx= (car xs) 0) (fx= prev (fx- n 1))) (fx+ hits 1) hits))))
+
+;; The old rotate-by-one order kept one cyclic order, so arm 0 ran right after arm n-1 in every round where it was not
+;; first; at each wrap-around round it followed arm n-2 instead.
+(def- rotation-pred0 ((n i64) (rounds i64)) -> i64
+  (pred-hits (rotation-stream n (fx- rounds 1) nil) n -1 0))
+
+;; Minimality of balanced-rounds: a positive multiple of the cycle, >= m, and the previous multiple is < m.
+(def- rounds-ok-p ((n i64) (m i64) (stop i64)) -> bool
+  (if (fx> m stop) t
+    (let ((c (b/balanced-order-cycle n)) (r (b/balanced-rounds n m)))
+      (and (fx> r 0) (fx= (fxmod r c) 0) (fx>= r m) (or (fx= r c) (fx< (fx- r c) m)) (rounds-ok-p n (fx+ m 1) stop)))))
+
+;; Runs every check and returns the pass marker, or every failure diagnostic.
+(def main () -> str
+  (let ((res (->> (cons 0 nil)
+               (check-ns (list 1 2 3 4 5 6 7 8 9 10 11 12 31 48))
+               (check "golden n=4 rows" (list (b/balanced-order 4 0) (b/balanced-order 4 1) (b/balanced-order 4 2) (b/balanced-order 4 3))
+                 (list (list 0 1 3 2) (list 1 2 0 3) (list 2 3 1 0) (list 3 0 2 1)))
+               (check "golden n=3 rows" (list (b/balanced-order 3 0) (b/balanced-order 3 1) (b/balanced-order 3 2)
+                                          (b/balanced-order 3 3) (b/balanced-order 3 4) (b/balanced-order 3 5))
+                 (list (list 0 1 2) (list 1 2 0) (list 2 0 1) (list 2 1 0) (list 0 2 1) (list 1 0 2)))
+               (check "golden n=6 row 0" (b/balanced-order 6 0) (list 0 1 5 2 4 3))
+               (check "n=1 order" (b/balanced-order 1 41) (list 0))
+               (check "n=0 cycle" (b/balanced-order-cycle 0) 0)
+               (check "n=-3 cycle" (b/balanced-order-cycle -3) 0)
+               (check "n=65536 cycle" (b/balanced-order-cycle 65536) 65536)
+               (check "n=65537 cycle" (b/balanced-order-cycle 65537) 0)
+               (check "n=0 order" (b/balanced-order 0 0) nil)
+               (check "n=65537 order" (b/balanced-order 65537 0) nil)
+               (check "rounds six arms min 7" (b/balanced-rounds 6 7) 12)
+               (check "rounds six arms min 6" (b/balanced-rounds 6 6) 6)
+               (check "rounds six arms min 0" (b/balanced-rounds 6 0) 6)
+               (check "rounds five arms min 7" (b/balanced-rounds 5 7) 10)
+               (check "rounds three arms min 7" (b/balanced-rounds 3 7) 12)
+               (check "rounds negative min" (b/balanced-rounds 6 -1) 0)
+               (check "rounds min above 2^40" (b/balanced-rounds 6 1099511627777) 0)
+               (check "rounds min at 2^40" (b/balanced-rounds 6 1099511627776) 1099511627778)
+               (check "rounds zero arms" (b/balanced-rounds 0 7) 0)
+               (check "rounds minimal for n=1..12, m=0..40"
+                 (and (rounds-ok-p 1 0 40) (rounds-ok-p 2 0 40) (rounds-ok-p 3 0 40) (rounds-ok-p 4 0 40)
+                      (rounds-ok-p 5 0 40) (rounds-ok-p 6 0 40) (rounds-ok-p 7 0 40) (rounds-ok-p 8 0 40)
+                      (rounds-ok-p 9 0 40) (rounds-ok-p 10 0 40) (rounds-ok-p 11 0 40) (rounds-ok-p 12 0 40)) t)
+               (check "old rotate-by-one order: arm 0 follows arm 5 in 10 of 11 preceded samples" (rotation-pred0 6 12) 10))))
+    (if (null (cdr res))
+      (cat "BENCH_ORDER_OK n=1..12,31,48 checks=" (str (car res)))
+      (cat "BENCH_ORDER_FAIL " (str (len (cdr res))) ": " (format-sexp (reverse (cdr res)))))))
