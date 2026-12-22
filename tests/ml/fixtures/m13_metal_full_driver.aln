@@ -1,0 +1,1335 @@
+;;; tests/ml/fixtures/m13_metal_full_driver.aln -- Pure-Alien full live Apple Silicon Metal GPU verification driver
+;;; for the 18 kernels of ext/ml/rt_metal_ops.{h,m} (including the simdgroup_matrix GEMM fast path and the add /
+;;; embed / cast / strided-copy decode kernels), cross-checked against exact FP64 scalar references and the AArch64
+;;; NEON/SDOT CPU kernels of ext/ml/rt_neon_ops.h. Links with the thin boundary tests/ml/fixtures/m13_metal_full_driver.m.
+;;;
+;;; Usage: m13_metal_full_driver [--bench] [--dump-msl PATH]
+;;;   - Every CPU-side reference and NEON parity check runs on every host.
+;;;   - Without a Metal device (non-Apple host or headless VM) the GPU checks are skipped, METAL_SKIP_NO_DEVICE is
+;;;     printed, and the exit code is 0.
+;;;   - --bench prints Metal vs NEON timings (simdgroup_matrix vs 16x16 GEMM 512/1024/2048, Q8_0/Q4_G32 GEMV at the
+;;;     Llama-3-8B decode shapes N=4096/14336 K=4096, SDPA H=32 Hkv=8 D=128 decode Sq=1 Sk=2048 and prefill
+;;;     Sq=128 Sk=1024).
+;;;   - --dump-msl PATH writes rt_metal_msl_source() for offline `metal -c` checks.
+;;; Prints M13_METAL_FULL_DRIVER_PASSED on success; exits 1 on any failure.
+
+(import m13_ffi_kit)
+
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-sin "sin" ((x f64)) -> f64)
+(extern-c c-cos "cos" ((x f64)) -> f64)
+(extern-c c-pow "pow" ((x f64) (y f64)) -> f64)
+(extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+(extern-c mt-available "m13mt_available" () -> i32)
+(extern-c mt-init "m13mt_init" ((out c-ptr) (err c-ptr) (n u64)) -> i32)
+(extern-c mt-destroy "m13mt_destroy" ((c c-ptr)) -> void)
+(extern-c mt-lasterr "m13mt_last_error" ((c c-ptr)) -> c-ptr)
+(extern-c mt-active "m13mt_active" ((c c-ptr)) -> u64)
+(extern-c mt-kcount "m13mt_kernel_count" () -> i32)
+(extern-c mt-msl "m13mt_msl" () -> c-ptr)
+(extern-c mt-info "m13mt_info" ((c c-ptr) (out c-ptr) (name c-ptr) (cap u64)) -> i32)
+(extern-c mt-alloc "m13mt_alloc" ((c c-ptr) (n u64) (h c-ptr)) -> i32)
+(extern-c mt-free "m13mt_free" ((c c-ptr) (h u64)) -> i32)
+(extern-c mt-upload "m13mt_upload" ((c c-ptr) (h u64) (s c-ptr) (n u64)) -> i32)
+(extern-c mt-download "m13mt_download" ((c c-ptr) (h u64) (d c-ptr) (n u64)) -> i32)
+(extern-c mt-pool-trim "m13mt_pool_trim" ((c c-ptr)) -> i32)
+(extern-c mt-set-sg "m13mt_set_simdgroup" ((c c-ptr) (on bool)) -> i32)
+(extern-c mt-sg-active "m13mt_simdgroup_active" ((c c-ptr)) -> i32)
+(extern-c mt-set-split "m13mt_set_sdpa_split" ((c c-ptr) (s u32)) -> i32)
+(extern-c mt-gemm "m13mt_gemm"
+  ((c c-ptr) (f16 i32) (a u64) (b u64) (o u64) (m u32) (n u32) (k u32) (ta bool) (tb bool)) -> i32)
+(extern-c mt-gemv "m13mt_gemv" ((c c-ptr) (f16 i32) (a u64) (b u64) (y u64) (n u32) (k u32) (tb bool)) -> i32)
+(extern-c mt-q8 "m13mt_q8" ((c c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32)) -> i32)
+(extern-c mt-q4 "m13mt_q4" ((c c-ptr) (a u64) (w u64) (s u64) (y u64) (n u32) (k u32) (g u32)) -> i32)
+(extern-c mt-rmsnorm "m13mt_rmsnorm" ((c c-ptr) (x u64) (w u64) (y u64) (r u32) (d u32) (eps f32)) -> i32)
+(extern-c mt-rope "m13mt_rope"
+  ((c c-ptr) (x u64) (cs u64) (sn u64) (y u64) (r u32) (s u32) (d u32) (pos u32) (bwd bool)) -> i32)
+(extern-c mt-rope-plain "m13mt_rope_plain"
+  ((c c-ptr) (x u64) (cs u64) (sn u64) (y u64) (r u32) (s u32) (d u32) (bwd bool)) -> i32)
+(extern-c mt-softmax "m13mt_softmax" ((c c-ptr) (x u64) (y u64) (r u32) (d u32)) -> i32)
+(extern-c mt-sdpa "m13mt_sdpa"
+  ((c c-ptr) (q u64) (k u64) (v u64) (o u64) (b u32) (h u32) (hkv u32) (sq u32) (sk u32) (skcap u32) (d u32)
+   (scale f32) (causal bool)) -> i32)
+(extern-c mt-swiglu "m13mt_swiglu" ((c c-ptr) (g u64) (u u64) (o u64) (n u32)) -> i32)
+(extern-c mt-add "m13mt_add" ((c c-ptr) (a u64) (b u64) (o u64) (n u32)) -> i32)
+(extern-c mt-embed "m13mt_embed" ((c c-ptr) (t u64) (ids u64) (o u64) (tn u32) (d u32) (v u32) (kind i32)) -> i32)
+(extern-c mt-cast "m13mt_cast" ((c c-ptr) (to-f16 i32) (x u64) (y u64) (n u32)) -> i32)
+(extern-c mt-copy3d-check "m13mt_copy3d_check"
+  ((null-desc i32) (n0 u32) (n1 u32) (n2 u32) (so u64) (s0 u64) (s1 u64) (dof u64) (d0 u64) (d1 u64)
+   (src-elems u64) (dst-elems u64)) -> i32)
+(extern-c mt-copy-strided "m13mt_copy_strided"
+  ((c c-ptr) (hs u64) (hd u64) (n0 u32) (n1 u32) (n2 u32) (so u64) (s0 u64) (s1 u64) (dof u64) (d0 u64) (d1 u64)) -> i32)
+(extern-c mt-ids-ok "m13mt_embed_ids_ok" ((ids c-ptr) (t u32) (v u32) (kind i32)) -> i32)
+(extern-c nn-dotprod "m13mt_neon_dotprod" () -> i32)
+(extern-c nn-gemm "m13mt_neon_gemm" ((a c-ptr) (b c-ptr) (c c-ptr) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> void)
+(extern-c nn-gemv "m13mt_neon_gemv" ((a c-ptr) (b c-ptr) (y c-ptr) (n i64) (k i64) (tb bool)) -> void)
+(extern-c nn-q8 "m13mt_neon_q8" ((a c-ptr) (w c-ptr) (s c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
+(extern-c nn-q4 "m13mt_neon_q4" ((a c-ptr) (w c-ptr) (s c-ptr) (y c-ptr) (n i64) (k i64) (g i64)) -> void)
+(extern-c nn-rmsnorm "m13mt_neon_rmsnorm" ((x c-ptr) (w c-ptr) (y c-ptr) (r i64) (d i64) (eps f32)) -> void)
+(extern-c nn-rope "m13mt_neon_rope" ((x c-ptr) (c c-ptr) (s c-ptr) (y c-ptr) (r i64) (sl i64) (d i64) (bwd bool)) -> void)
+(extern-c nn-softmax "m13mt_neon_softmax" ((x c-ptr) (y c-ptr) (r i64) (d i64)) -> void)
+(extern-c nn-silu-mul "m13mt_neon_silu_mul" ((g c-ptr) (u c-ptr) (y c-ptr) (n i64)) -> void)
+(extern-c nn-attn-head "m13mt_neon_attn_head"
+  ((q c-ptr) (k c-ptr) (v c-ptr) (bt c-ptr) (nkv i64) (kvh i64) (block i64) (d i64) (kl i64) (scale f32) (o c-ptr)) -> void)
+
+;; -------------------------------------------------------------------------------------------------
+;; 0. Bookkeeping (state block: [0] checks [8] failures [16] xorshift64 rng [24] Metal ctx), RNG, FP16
+;; -------------------------------------------------------------------------------------------------
+
+;; Live Metal context (0 when skipped).
+(def- ctx ((st int)) -> int !ffi (ffi-read-u64 st 24))
+
+;; Failures so far.
+(def- fails ((st int)) -> i64 !ffi (ffi-read-i64 st 8))
+
+;; Counts one check.
+(def- tick ((st int)) -> bool !ffi (ffi-write-i64 st 0 (fx+ (ffi-read-i64 st 0) 1)) t)
+
+;; Records one failure with its message on stderr.
+(def- fail-msg ((st int) (tag str) (msg str)) -> bool (!io !ffi)
+  (print-err (cat "[FAIL] " tag ": " msg))
+  (ffi-write-i64 st 8 (fx+ (ffi-read-i64 st 8) 1))
+  nil)
+
+;; Aborts on an infrastructure failure (host or device allocation, transfer).
+(def- die ((tag str) (msg str)) -> bool (error (cat "[FATAL] " tag ": " msg)))
+
+;; Next xorshift64 output.
+(def- rng-next ((st int)) -> int !ffi
+  (let ((x (xorshift64 (ffi-read-u64 st 16)))) (ffi-write-u64 st 16 x) x))
+
+;; Uniform binary32 in [-1, 1) (C: (float)((double)(rng >> 40) / 2^23 - 1.0)).
+(def- frand ((st int)) -> f64 !ffi
+  (f32r (f64- (f64/ (f64 (u64-shr (rng-next st) 40)) 8388608.0) 1.0)))
+
+;; Fills n f32 slots with frand() * scale.
+(def- fill-rand ((st int) (x int) (n i64) (scale f64)) -> bool (!io !ffi)
+  (each 0 n (lambda ((i i64)) -> any (wf x i (f32r (f64* (frand st) scale))))))
+
+;; IEEE-754 binary32 bits -> binary16 bits with round-to-nearest-even (subnormals, Inf, NaN).
+(def- f32-to-f16 ((x i64)) -> i64
+  (let ((sign (fxand (fxshr x 16) 32768)) (ax (fxand x 2147483647)))
+    (cond
+      ((fx> ax 2139095040) (fxor sign (fxor 32256 (fxand (fxshr ax 13) 1023))))
+      ((fx>= ax 1199566848) (fxor sign 31744))
+      ((fx< ax 947912704)
+       (if (fx< ax 855638016)
+         sign
+         (let* ((m (fxor (fxand ax 8388607) 8388608)) (shift (fx- 126 (fxshr ax 23))) (q (fxshr m shift))
+                (rem (fxand m (fx- (fxshl 1 shift) 1))) (halfv (fxshl 1 (fx- shift 1))))
+           (fxor sign (if (or (fx> rem halfv) (and (fx= rem halfv) (fx= (fxand q 1) 1))) (fx+ q 1) q)))))
+      (t (let ((h (fxshr (fx- ax 939524096) 13)) (rem (fxand ax 8191)))
+           (fxor sign (if (or (fx> rem 4096) (and (fx= rem 4096) (fx= (fxand h 1) 1))) (fx+ h 1) h)))))))
+
+;; Binary32 value -> binary16 bits.
+(def- f16-of ((f f64)) -> i64 (f32-to-f16 (f64->f32-bits f)))
+
+;; Binary16 bits -> binary32 value (widened).
+(def- f16-to-f32 ((h i64)) -> f64
+  (let ((sign (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+    (cond
+      ((fx= e 0) (let ((v (f32r (f64* (f64 m) 5.9604644775390625e-8)))) (if (fx= sign 0) v (f64* v -1.0))))
+      ((fx= e 31) (f32-bits->f64 (fxor sign (fxor 2139095040 (fxshl m 13)))))
+      (t (f32-bits->f64 (fxor sign (fxor (fxshl (fx+ e 112) 23) (fxshl m 13))))))))
+
+;; Random binary16 input kept out of the subnormal range so GPU denormal flushing cannot matter.
+(def- f16-rand ((st int) (scale f64)) -> i64 !ffi
+  (let ((v (f32r (f64* (frand st) scale))))
+    (f16-of (if (f64< (fabs v) (f32r 1e-3)) (if (f64< v 0.0) (f32r -1e-3) (f32r 1e-3)) v))))
+
+;; Worst-case relative error factor for an n-term FP32 fma accumulation (2x safety).
+(def- gam ((n i64)) -> f64 (f64* 2.0 (f64* (f64 (fx+ n 2)) 5.9604644775390625e-8)))
+
+;; Compares got against an FP64 reference: NaN must match NaN, Inf the same Inf, otherwise
+;; |got - ref| <= atol + rtol * |ref| + bound[i] (bound 0 = none). One check per call.
+(def- check-arr ((st int) (tag str) (got int) (ref int) (bnd int) (n i64) (atol f64) (rtol f64)) -> bool (!io !ffi)
+  (let ((r (check-loop got ref bnd 0 n atol rtol 0 0 0.0)))
+    (tick st)
+    (if (fx= (at r 0) 0)
+      t
+      (let ((i (at r 1)))
+        (fail-msg st tag (cat (str (at r 0)) "/" (str n) " mismatches (first idx=" (str i) " got=" (str (rf got i))
+                              " ref=" (str (rd ref i)) ") max_err=" (str (at r 2))))))))
+
+;; check-arr scan; returns #(bad first max-err).
+(def- check-loop ((got int) (ref int) (bnd int) (i i64) (n i64) (atol f64) (rtol f64) (bad i64) (first i64) (mx f64))
+  -> any !ffi
+  (if (fx>= i n)
+    (vec bad first mx)
+    (let* ((g (rf got i)) (r (rd ref i)) (err (fabs (f64- g r)))
+           (finite (not (or (nan-p g) (inf-p g))))
+           (ok (cond ((nan-p r) (nan-p g))
+                     ((inf-p r) (f64= g r))
+                     ((not finite) nil)
+                     (t (fle err (f64+ (f64+ atol (f64* rtol (fabs r))) (if (= bnd 0) 0.0 (rd bnd i)))))))
+           (mx2 (if (and (not (nan-p r)) (not (inf-p r)) finite (f64> err mx)) err mx)))
+      (check-loop got ref bnd (fx+ i 1) n atol rtol (if ok bad (fx+ bad 1)) (if (or ok (fx> bad 0)) first i) mx2))))
+
+;; Status check against the expected RtMetalStatus.
+(def- expect-status ((st int) (tag str) (got i64) (want i64)) -> bool (!io !ffi)
+  (tick st)
+  (if (fx= got want)
+    t
+    (fail-msg st tag (cat "status " (str got) ", expected " (str want) " ("
+                          (if (= (ctx st) 0) "no ctx" (rstr (mt-lasterr (ctx st)))) ")"))))
+
+;; Prints a section verdict: [PASS] only when no failure was recorded since mark.
+(def- section ((st int) (mark i64) (msg str)) -> bool (!io !ffi)
+  (print (cat (if (fx= (fails st) mark) "[PASS] " "[FAIL] ") msg
+              (if (= (ctx st) 0) " [CPU ref + NEON only; Metal skipped]" ""))))
+
+;; -------------------------------------------------------------------------------------------------
+;; 1. Metal buffer helpers (all fatal on infrastructure failure)
+;; -------------------------------------------------------------------------------------------------
+
+;; Allocates a device buffer of bytes (uploading src when non-NULL).
+(def- gnew ((st int) (src int) (bytes i64)) -> int (!io !ffi)
+  (let* ((hp (buf 1 8)) (s (mt-alloc (ctx st) bytes hp)) (h (ffi-read-u64 hp 0)))
+    (unbuf hp 1 8)
+    (if (or (not (fx= s 0)) (= h 0)) (die "rt_metal_alloc" (rstr (mt-lasterr (ctx st)))) nil)
+    (if (and (not (= src 0)) (fx> bytes 0) (not (fx= (mt-upload (ctx st) h src bytes) 0)))
+      (die "rt_metal_upload" (rstr (mt-lasterr (ctx st))))
+      nil)
+    h))
+
+;; Downloads bytes of handle h into dst.
+(def- gget ((st int) (h int) (dst int) (bytes i64)) -> bool (!io !ffi)
+  (if (fx= (mt-download (ctx st) h dst bytes) 0) t (die "rt_metal_download" (rstr (mt-lasterr (ctx st))))))
+
+;; Frees handle h.
+(def- gfree ((st int) (h int)) -> bool (!io !ffi)
+  (if (fx= (mt-free (ctx st) h) 0) t (die "rt_metal_free" "free failed")))
+
+;; -------------------------------------------------------------------------------------------------
+;; 2. FP64 scalar references
+;; -------------------------------------------------------------------------------------------------
+
+;; C[M,N] = op(A) op(B) with A [M,K] ([K,M] if ta), B [K,N] ([N,K] if tb); bound = gamma_K * sum|ab|.
+(def- ref-gemm ((a int) (b int) (mm i64) (nn i64) (kk i64) (ta bool) (tb bool) (ref int) (bnd int)) -> bool (!io !ffi)
+  (each 0 mm
+    (lambda ((m i64)) -> any
+      (each 0 nn
+        (lambda ((n i64)) -> any
+          (let ((r (gemm-dot a b m n mm nn kk ta tb 0 0.0 0.0)))
+            (wd ref (fx+ (fx* m nn) n) (at r 0))
+            (wd bnd (fx+ (fx* m nn) n) (f64* (gam kk) (at r 1)))))))))
+
+;; Exact FP64 dot of one output element of ref-gemm; returns #(sum sum-abs).
+(def- gemm-dot ((a int) (b int) (m i64) (n i64) (mm i64) (nn i64) (kk i64) (ta bool) (tb bool) (k i64) (s f64) (as f64))
+  -> any !ffi
+  (if (fx>= k kk)
+    (vec s as)
+    (let ((p (f64* (rf a (if ta (fx+ (fx* k mm) m) (fx+ (fx* m kk) k)))
+                   (rf b (if tb (fx+ (fx* n kk) k) (fx+ (fx* k nn) n))))))
+      (gemm-dot a b m n mm nn kk ta tb (fx+ k 1) (f64+ s p) (f64+ as (fabs p))))))
+
+;; FP64 SiLU with the NaN / Inf contract (stable for both signs).
+(def- ref-silu ((x f64)) -> f64 !ffi
+  (cond
+    ((nan-p x) x)
+    ((inf-p x) (if (f64< x 0.0) 0.0 x))
+    ((not (f64< x 0.0)) (f64/ x (f64+ 1.0 (c-exp (f64- 0.0 x)))))
+    (t (let ((e (c-exp x))) (f64/ (f64* x e) (f64+ 1.0 e))))))
+
+;; Row max ignoring NaN of f32 slots base .. base+d-1; returns #(max any-nan).
+(def- row-max ((x int) (base i64) (j i64) (d i64) (m f64) (bad bool)) -> any !ffi
+  (if (fx>= j d)
+    (vec m bad)
+    (let ((v (rf x (fx+ base j))))
+      (cond ((nan-p v) (row-max x base (fx+ j 1) d m t))
+            ((f64> v m) (row-max x base (fx+ j 1) d v bad))
+            (t (row-max x base (fx+ j 1) d m bad))))))
+
+;; FP64 softmax with the NaN / +Inf / all -Inf -> NaN row contract.
+(def- ref-softmax ((x int) (y int) (rows i64) (d i64)) -> bool (!io !ffi)
+  (each 0 rows
+    (lambda ((r i64)) -> any
+      (let* ((base (fx* r d)) (mb (row-max x base 0 d (f64- 0.0 (inf)) nil)) (m (at mb 0)))
+        (if (or (at mb 1) (inf-p m) (nan-p m))
+          (each 0 d (lambda ((j i64)) -> any (wd y (fx+ base j) (qnan))))
+          (let ((s (exp-sum x base 0 d m 0.0)))
+            (each 0 d (lambda ((j i64)) -> any (wd y (fx+ base j) (f64/ (c-exp (f64- (rf x (fx+ base j)) m)) s))))))))))
+
+;; Sum of exp(x - m) over one row.
+(def- exp-sum ((x int) (base i64) (j i64) (d i64) (m f64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d) acc (exp-sum x base (fx+ j 1) d m (f64+ acc (c-exp (f64- (rf x (fx+ base j)) m))))))
+
+;; Sum of squares of f32 slots base .. base+n-1 in f64.
+(def- sum-sq ((x int) (base i64) (j i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j n) acc (let ((v (rf x (fx+ base j)))) (sum-sq x base (fx+ j 1) n (f64+ acc (f64* v v))))))
+
+;; FP64 RMSNorm: y = x / sqrt(mean(x^2) + eps) [* w] (w = 0: no weight).
+(def- ref-rmsnorm ((x int) (w int) (y int) (rows i64) (d i64) (eps f64)) -> bool (!io !ffi)
+  (each 0 rows
+    (lambda ((r i64)) -> any
+      (let ((inv (f64/ 1.0 (f64sqrt (f64+ (f64/ (sum-sq x (fx* r d) 0 d 0.0) (f64 d)) eps)))))
+        (each 0 d (lambda ((j i64)) -> any
+                    (let ((v (f64* (rf x (fx+ (fx* r d) j)) inv)))
+                      (wd y (fx+ (fx* r d) j) (if (= w 0) v (f64* v (rf w j)))))))))))
+
+;; FP64 NeoX half-split RoPE, position = row % S.
+(def- ref-rope ((x int) (c int) (s int) (y int) (rows i64) (sl i64) (d i64) (bwd bool)) -> bool (!io !ffi)
+  (let ((h (fx/ d 2)))
+    (each 0 rows
+      (lambda ((r i64)) -> any
+        (each 0 h
+          (lambda ((k i64)) -> any
+            (let* ((p (fxmod r sl)) (x1 (rf x (fx+ (fx* r d) k))) (x2 (rf x (fx+ (fx* r d) (fx+ h k))))
+                   (cc (rf c (fx+ (fx* p h) k))) (sn (rf s (fx+ (fx* p h) k))))
+              (wd y (fx+ (fx* r d) k) (if bwd (f64+ (f64* x1 cc) (f64* x2 sn)) (f64- (f64* x1 cc) (f64* x2 sn))))
+              (wd y (fx+ (fx* r d) (fx+ h k)) (if bwd (f64- (f64* x2 cc) (f64* x1 sn)) (f64+ (f64* x1 sn) (f64* x2 cc)))))))))))
+
+;; SDPA shape #(B H Hkv Sq Sk D scale causal) (scale is a binary32 value).
+(def- sdpa-shape ((b i64) (h i64) (hkv i64) (sq i64) (sk i64) (d i64) (scale f64) (causal bool)) -> any
+  (vec b h hkv sq sk d (f32r scale) causal))
+
+;; Number of keys query qi sees (bottom-right causal mask).
+(def- sdpa-k-limit ((sh any) (qi i64)) -> i64
+  (let ((sq (at sh 3)) (sk (at sh 4)))
+    (if (not (at sh 7))
+      sk
+      (let ((lim (fx+ (fx+ qi sk) 1)))
+        (cond ((fx<= lim sq) 0) ((fx> (fx- lim sq) sk) sk) (t (fx- lim sq)))))))
+
+;; FP64 q . k for D elements.
+(def- dot-qk ((q int) (qo i64) (k int) (ko i64) (d i64) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i d) acc (dot-qk q qo k ko d (fx+ i 1) (f64+ acc (f64* (rf q (fx+ qo i)) (rf k (fx+ ko i)))))))
+
+;; Scores of one query row into sc (f64 buffer); returns #(max any-nan).
+(def- sdpa-scores ((sh any) (q int) (qo i64) (k int) (kb i64) (sc int) (j i64) (kl i64) (m f64) (bad bool)) -> any !ffi
+  (if (fx>= j kl)
+    (vec m bad)
+    (let ((s (f64* (dot-qk q qo k (fx* (fx+ kb j) (at sh 5)) (at sh 5) 0 0.0) (at sh 6))))
+      (wd sc j s)
+      (cond ((nan-p s) (sdpa-scores sh q qo k kb sc (fx+ j 1) kl m t))
+            ((f64> s m) (sdpa-scores sh q qo k kb sc (fx+ j 1) kl s bad))
+            (t (sdpa-scores sh q qo k kb sc (fx+ j 1) kl m bad))))))
+
+;; Exact softmax-weighted V sum of one query row into o (f64 buffer at offset oo).
+(def- sdpa-row ((sh any) (q int) (k int) (v int) (o int) (sc int) (bh i64) (bkv i64) (qi i64)) -> bool (!io !ffi)
+  (let* ((d (at sh 5)) (qo (fx* (fx+ (fx* bh (at sh 3)) qi) d)) (kl (sdpa-k-limit sh qi)) (kb (fx* bkv (at sh 4)))
+         (mb (sdpa-scores sh q qo k kb sc 0 kl (f64- 0.0 (inf)) nil)) (m (at mb 0)))
+    (cond
+      ((fx= kl 0) (each 0 d (lambda ((i i64)) -> any (wd o (fx+ qo i) 0.0))))
+      ((or (at mb 1) (inf-p m) (nan-p m)) (each 0 d (lambda ((i i64)) -> any (wd o (fx+ qo i) (qnan)))))
+      (t (each 0 d (lambda ((i i64)) -> any (wd o (fx+ qo i) 0.0)))
+         (let ((l (sdpa-accum v o sc qo kb d 0 kl m 0.0)))
+           (each 0 d (lambda ((i i64)) -> any (wd o (fx+ qo i) (f64/ (rd o (fx+ qo i)) l)))))))))
+
+;; Accumulates p_j * V_j into o and returns sum p_j.
+(def- sdpa-accum ((v int) (o int) (sc int) (qo i64) (kb i64) (d i64) (j i64) (kl i64) (m f64) (l f64)) -> f64 (!io !ffi)
+  (if (fx>= j kl)
+    l
+    (let ((p (c-exp (f64- (rd sc j) m))) (vo (fx* (fx+ kb j) d)))
+      (each 0 d (lambda ((i i64)) -> any (wd o (fx+ qo i) (f64+ (rd o (fx+ qo i)) (f64* p (rf v (fx+ vo i)))))))
+      (sdpa-accum v o sc qo kb d (fx+ j 1) kl m (f64+ l p)))))
+
+;; Exact row-softmax attention in FP64 (bottom-right causal, GQA h -> h / (H / Hkv)).
+(def- ref-sdpa ((sh any) (q int) (k int) (v int) (o int)) -> bool (!io !ffi)
+  (let ((sc (buf (at sh 4) 8)) (gqa (fx/ (at sh 1) (at sh 2))))
+    (each 0 (at sh 0)
+      (lambda ((b i64)) -> any
+        (each 0 (at sh 1)
+          (lambda ((h i64)) -> any
+            (each 0 (at sh 3)
+              (lambda ((qi i64)) -> any
+                (sdpa-row sh q k v o sc (fx+ (fx* b (at sh 1)) h) (fx+ (fx* b (at sh 2)) (fx/ h gqa)) qi)))))))
+    (unbuf sc (at sh 4) 8)))
+
+;; NEON CPU SDPA via the single-head PagedAttention kernel with one block of Sk keys per batch.
+(def- neon-sdpa ((sh any) (q int) (k int) (v int) (o int)) -> bool (!io !ffi)
+  (let ((phys (buf 1 4)) (d (at sh 5)) (gqa (fx/ (at sh 1) (at sh 2))))
+    (each 0 (at sh 0)
+      (lambda ((b i64)) -> any
+        (wu phys 0 b)
+        (each 0 (at sh 1)
+          (lambda ((h i64)) -> any
+            (each 0 (at sh 3)
+              (lambda ((qi i64)) -> any
+                (let ((off (fx* 4 (fx* (fx+ (fx* (fx+ (fx* b (at sh 1)) h) (at sh 3)) qi) d))))
+                  (nn-attn-head (ffi-ptr-add q off) k v phys (at sh 2) (fx/ h gqa) (if (fx> (at sh 4) 0) (at sh 4) 1) d
+                                (sdpa-k-limit sh qi) (at sh 6) (ffi-ptr-add o off)))))))))
+    (unbuf phys 1 4)))
+
+;; -------------------------------------------------------------------------------------------------
+;; 3. Host self-tests (FP16 conversion)
+;; -------------------------------------------------------------------------------------------------
+
+;; First binary16 pattern h >= h0 whose non-NaN value does not round-trip, or -1.
+(def- f16-roundtrip-bad ((h i64)) -> i64
+  (cond
+    ((fx>= h 65536) -1)
+    ((and (not (nan-p (f16-to-f32 h))) (not (fx= (f16-of (f16-to-f32 h)) h))) h)
+    (t (f16-roundtrip-bad (fx+ h 1)))))
+
+;; Exact binary32 -> binary16 cases (#(value bits) pairs).
+(def- f16-cases () -> (list any)
+  (list (vec 1.0 15360) (vec -2.0 49152) (vec 65504.0 31743) (vec 65520.0 31744) (vec (f32r 65519.996) 31743)
+        (vec (f32r 5.9604644775390625e-8) 1) (vec (f32r 2.98023223876953125e-8) 0) (vec (f32r 2.98023259e-8) 1)
+        (vec 1.0009765625 15361) (vec 1.00048828125 15360) (vec 1.00146484375 15362) (vec 6.103515625e-5 1024)
+        (vec -0.0 32768)))
+
+;; IEEE binary16 host conversion: 65536 exhaustive round-trips plus RNE ties and specials.
+(def- test-f16-host ((st int)) -> bool (!io !ffi)
+  (if (fx>= (f16-roundtrip-bad 0) 0) (fail-msg st "f16_roundtrip" "binary16 -> binary32 -> binary16 not exact") nil)
+  (each 0 13
+    (lambda ((i i64)) -> any
+      (let* ((c (nth i (f16-cases))) (got (f16-of (at c 0))))
+        (if (fx= got (at c 1))
+          nil
+          (progn (print-err (cat "[FAIL] f16_cases: " (str (at c 0)) " -> " (str got) " expected " (str (at c 1))))
+                 (ffi-write-i64 st 8 (fx+ (fails st) 1)))))))
+  (if (or (not (fx= (f16-of (inf)) 31744)) (not (f64= (f16-to-f32 64512) (f64- 0.0 (inf))))
+          (not (nan-p (f16-to-f32 (f16-of (qnan))))))
+    (fail-msg st "f16_special" "Inf/NaN conversion mismatch")
+    nil)
+  (tick st)
+  (print (cat (if (fx= (fails st) 0) "[PASS]" "[FAIL]") " IEEE binary16 host conversion (65536 exhaustive round-trips + RNE ties)")))
+
+;; -------------------------------------------------------------------------------------------------
+;; 4. GEMM / GEMV (FP32 + FP16)
+;; -------------------------------------------------------------------------------------------------
+
+;; "ta=%d tb=%d" suffix.
+(def- tt-tag ((ta bool) (tb bool)) -> str (cat " ta=" (if ta "1" "0") " tb=" (if tb "1" "0")))
+
+;; FP32 GEMM vs the FP64 reference: NEON always, Metal when live.
+(def- test-gemm-f32 ((st int) (mm i64) (nn i64) (kk i64) (ta bool) (tb bool)) -> bool (!io !ffi)
+  (let* ((na (fx* mm kk)) (nb (fx* kk nn)) (nc (fx* mm nn)) (a (buf na 4)) (b (buf nb 4)) (c (buf nc 4))
+         (ref (buf nc 8)) (bnd (buf nc 8)) (shape (cat (str mm) "x" (str nn) "x" (str kk) (tt-tag ta tb))))
+    (fill-rand st a na 1.0)
+    (fill-rand st b nb 1.0)
+    (ref-gemm a b mm nn kk ta tb ref bnd)
+    (nn-gemm a b c mm nn kk ta tb)
+    (check-arr st (cat "neon_gemm_f32 " shape) c ref bnd nc 1e-6 0.0)
+    (if (= (ctx st) 0)
+      nil
+      (let ((ha (gnew st a (fx* 4 na))) (hb (gnew st b (fx* 4 nb))) (hc (gnew st 0 (fx* 4 nc))))
+        (expect-status st (cat "metal_gemm_f32 " shape) (mt-gemm (ctx st) 0 ha hb hc mm nn kk ta tb) 0)
+        (ffi-memset c 255 (fx* 4 nc))
+        (gget st hc c (fx* 4 nc))
+        (check-arr st (cat "metal_gemm_f32 " shape) c ref bnd nc 1e-6 0.0)
+        (gfree st ha) (gfree st hb) (gfree st hc)))
+    (unbuf a na 4) (unbuf b nb 4) (unbuf c nc 4) (unbuf ref nc 8) (unbuf bnd nc 8)))
+
+;; Fills n binary16 slots of h (and their f32 widenings in f) with f16-rand(scale).
+(def- fill-f16 ((st int) (h int) (f int) (n i64) (scale f64)) -> bool (!io !ffi)
+  (each 0 n (lambda ((i i64)) -> any
+              (let ((v (f16-rand st scale))) (ffi-write-u16 h (fx* 2 i) v) (wf f i (f16-to-f32 v))))))
+
+;; Widens n binary16 slots of h into f32 slots of f.
+(def- widen-f16 ((h int) (f int) (n i64)) -> bool (!io !ffi)
+  (each 0 n (lambda ((i i64)) -> any (wf f i (f16-to-f32 (ffi-read-u16 h (fx* 2 i)))))))
+
+;; FP32 accumulation then one RNE rounding to binary16 (<= 2^-11 relative) plus the binary16 min-normal slack.
+(def- f16-slack ((ref int) (bnd int) (n i64)) -> bool (!io !ffi)
+  (each 0 n (lambda ((i i64)) -> any
+              (wd bnd i (f64+ (rd bnd i) (f64+ (f64* (fabs (rd ref i)) 4.8828125e-4) 6.103515625e-5))))))
+
+;; FP16 GEMM: host RNE rounding of the reference always, Metal when live.
+(def- test-gemm-f16 ((st int) (mm i64) (nn i64) (kk i64) (ta bool) (tb bool)) -> bool (!io !ffi)
+  (let* ((na (fx* mm kk)) (nb (fx* kk nn)) (nc (fx* mm nn)) (ah (buf na 2)) (bh (buf nb 2)) (ch (buf nc 2))
+         (a (buf na 4)) (b (buf nb 4)) (c (buf nc 4)) (ref (buf nc 8)) (bnd (buf nc 8)))
+    (fill-f16 st ah a na 2.0)
+    (fill-f16 st bh b nb 2.0)
+    (ref-gemm a b mm nn kk ta tb ref bnd)
+    (f16-slack ref bnd nc)
+    (each 0 nc (lambda ((i i64)) -> any (wf c i (f16-to-f32 (f16-of (rd ref i))))))
+    (check-arr st (cat "host_f16_round " (str mm) "x" (str nn) "x" (str kk)) c ref bnd nc 0.0 0.0)
+    (if (= (ctx st) 0)
+      nil
+      (let ((ha (gnew st ah (fx* 2 na))) (hb (gnew st bh (fx* 2 nb))) (hc (gnew st 0 (fx* 2 nc)))
+            (tag (cat "metal_gemm_f16 " (str mm) "x" (str nn) "x" (str kk) (tt-tag ta tb))))
+        (expect-status st tag (mt-gemm (ctx st) 1 ha hb hc mm nn kk ta tb) 0)
+        (gget st hc ch (fx* 2 nc))
+        (widen-f16 ch c nc)
+        (check-arr st tag c ref bnd nc 0.0 0.0)
+        (gfree st ha) (gfree st hb) (gfree st hc)))
+    (unbuf ah na 2) (unbuf bh nb 2) (unbuf ch nc 2) (unbuf a na 4) (unbuf b nb 4) (unbuf c nc 4) (unbuf ref nc 8)
+    (unbuf bnd nc 8)))
+
+;; GEMV (FP32 vs NEON + Metal, FP16 Metal only) against the FP64 reference.
+(def- test-gemv ((st int) (nn i64) (kk i64) (tb bool) (f16 bool)) -> bool (!io !ffi)
+  (let* ((nw (fx* nn kk)) (a (buf kk 4)) (b (buf nw 4)) (y (buf nn 4)) (ah (buf kk 2)) (bh (buf nw 2)) (yh (buf nn 2))
+         (ref (buf nn 8)) (bnd (buf nn 8)) (shape (cat " N=" (str nn) " K=" (str kk) " tb=" (if tb "1" "0"))))
+    (fill-rand st a kk 1.0)
+    (fill-rand st b nw 1.0)
+    (if f16 (progn (fill-f16 st ah a kk 1.0) (fill-f16 st bh b nw 1.0)) nil)
+    (ref-gemm a b 1 nn kk nil tb ref bnd)
+    (if f16
+      (f16-slack ref bnd nn)
+      (progn (nn-gemv a b y nn kk tb) (check-arr st (cat "neon_gemv_f32" shape) y ref bnd nn 1e-6 0.0)))
+    (if (= (ctx st) 0)
+      nil
+      (let* ((es (if f16 2 4)) (ha (gnew st (if f16 ah a) (fx* kk es))) (hb (gnew st (if f16 bh b) (fx* nw es)))
+             (hy (gnew st 0 (fx* nn es))) (tag (cat "metal_gemv_" (if f16 "f16" "f32") shape)))
+        (expect-status st tag (mt-gemv (ctx st) (if f16 1 0) ha hb hy nn kk tb) 0)
+        (if f16 (progn (gget st hy yh (fx* 2 nn)) (widen-f16 yh y nn)) (gget st hy y (fx* 4 nn)))
+        (check-arr st tag y ref bnd nn 1e-6 0.0)
+        (gfree st ha) (gfree st hb) (gfree st hy)))
+    (unbuf a kk 4) (unbuf b nw 4) (unbuf y nn 4) (unbuf ah kk 2) (unbuf bh nw 2) (unbuf yh nn 2) (unbuf ref nn 8)
+    (unbuf bnd nn 8)))
+
+;; Runs f on every (shape, transpose) pair: shapes are (M N K) lists, transposes NN/NT/TN/TT.
+(def- each-gemm ((shapes (list any)) (f (fn (i64 i64 i64 bool bool) any (!io !ffi)))) -> bool (!io !ffi)
+  (if (null shapes)
+    t
+    (let ((s (car shapes)))
+      (each 0 4 (lambda ((t0 i64)) -> any (f (nth 0 s) (nth 1 s) (nth 2 s) (fx= (fxand t0 1) 1) (fx= (fxand t0 2) 2))))
+      (each-gemm (cdr shapes) f))))
+
+;; GEMM FP32 / FP16 and GEMV sections.
+(def- test-gemm-gemv-all ((st int)) -> bool (!io !ffi)
+  (let ((mark (fails st)))
+    (each-gemm (list (list 64 64 64) (list 17 33 65) (list 1 1 1) (list 5 70 3) (list 33 16 17))
+               (lambda ((m i64) (n i64) (k i64) (ta bool) (tb bool)) -> any (test-gemm-f32 st m n k ta tb)))
+    (section st mark "gemm_f32 NN/NT/TN/TT (64^3, 17x33x65, 1x1x1, 5x70x3, 33x16x17)"))
+  (let ((mark (fails st)))
+    (each-gemm (list (list 19 29 47) (list 64 64 64) (list 3 1 33))
+               (lambda ((m i64) (n i64) (k i64) (ta bool) (tb bool)) -> any (test-gemm-f16 st m n k ta tb)))
+    (section st mark "gemm_f16 NN/NT/TN/TT (19x29x47, 64^3, 3x1x33; FP32 acc + RNE binary16)"))
+  (let ((mark (fails st)))
+    (each 0 4 (lambda ((s i64)) -> any
+                (let ((g (nth s (list (list 37 131) (list 1 1) (list 130 33) (list 4 1000)))))
+                  (each 0 2 (lambda ((t0 i64)) -> any
+                              (test-gemv st (nth 0 g) (nth 1 g) (fx= t0 1) nil)
+                              (test-gemv st (nth 0 g) (nth 1 g) (fx= t0 1) t))))))
+    (section st mark "gemv_f32 / gemv_f16 trans_b=false/true (N=37 K=131, 1x1, 130x33, 4x1000)")))
+
+;; -------------------------------------------------------------------------------------------------
+;; 5. Q8_0 and Q4_G32 dequant-GEMV
+;; -------------------------------------------------------------------------------------------------
+
+;; Signed int8 at byte i of p.
+(def- s8 ((p int) (i i64)) -> i64 !ffi (let ((u (ffi-read-u8 p i))) (if (fx>= u 128) (fx- u 256) u)))
+
+;; Exact int8-weighted dot of a with row n of w over k in [k0, k1); returns #(sum sum-abs).
+(def- q-dot ((a int) (w int) (base i64) (k i64) (k1 i64) (s f64) (as f64)) -> any !ffi
+  (if (fx>= k k1)
+    (vec s as)
+    (let ((p (f64* (rf a k) (f64 (s8 w (fx+ base k))))))
+      (q-dot a w base (fx+ k 1) k1 (f64+ s p) (f64+ as (fabs p))))))
+
+;; Q8_0 GEMV (full int8 range) vs FP64: NEON always, Metal when live.
+(def- test-q8 ((st int) (nn i64) (kk i64)) -> bool (!io !ffi)
+  (let* ((a (buf kk 4)) (s (buf nn 4)) (y (buf nn 4)) (w (buf (fx* nn kk) 1)) (ref (buf nn 8)) (bnd (buf nn 8))
+         (shape (cat " N=" (str nn) " K=" (str kk))))
+    (fill-rand st a kk 1.0)
+    (each 0 (fx* nn kk) (lambda ((i i64)) -> any
+                          (ffi-write-u8 w i (fxand (fx- (to-i64 (u64-rem (u64-shr (rng-next st) 32) 256)) 128) 255))))
+    (each 0 nn (lambda ((n i64)) -> any
+                 (wf s n (f32r (f64+ (f32r 0.001) (f32r (f64* (f32r 0.02) (f32r (f64+ (frand st) 1.0)))))))))
+    (each 0 nn (lambda ((n i64)) -> any
+                 (let ((r (q-dot a w (fx* n kk) 0 kk 0.0 0.0)))
+                   (wd ref n (f64* (at r 0) (rf s n)))
+                   (wd bnd n (f64* (f64* (gam (fx+ kk 1)) (at r 1)) (rf s n))))))
+    (nn-q8 a w s y nn kk)
+    (check-arr st (cat "neon_q8_0_gemv" shape) y ref bnd nn 1e-6 0.0)
+    (if (= (ctx st) 0)
+      nil
+      (let ((ha (gnew st a (fx* 4 kk))) (hw (gnew st w (fx* nn kk))) (hs (gnew st s (fx* 4 nn))) (hy (gnew st 0 (fx* 4 nn))))
+        (expect-status st (cat "metal_q8_0_gemv" shape) (mt-q8 (ctx st) ha hw hs hy nn kk) 0)
+        (gget st hy y (fx* 4 nn))
+        (check-arr st (cat "metal_q8_0_gemv" shape) y ref bnd nn 1e-6 0.0)
+        (gfree st ha) (gfree st hw) (gfree st hs) (gfree st hy)))
+    (unbuf a kk 4) (unbuf s nn 4) (unbuf y nn 4) (unbuf w (fx* nn kk) 1) (unbuf ref nn 8) (unbuf bnd nn 8)))
+
+;; FP64 Q4 reference of row n: per-group dots scaled by s; returns #(total sum-abs).
+(def- q4-ref ((a int) (q int) (s int) (n i64) (kk i64) (gs i64) (g i64) (tot f64) (as f64)) -> any !ffi
+  (if (fx>= g (fx/ kk gs))
+    (vec tot as)
+    (let ((r (q-dot a q (fx* n kk) (fx* g gs) (fx* (fx+ g 1) gs) 0.0 0.0)) (sv (rf s (fx+ (fx* n (fx/ kk gs)) g))))
+      (q4-ref a q s n kk gs (fx+ g 1) (f64+ tot (f64* (at r 0) sv)) (f64+ as (f64* (at r 1) sv))))))
+
+;; Metal-only Q4 group-size contract checks (gs = 0, odd, not dividing K).
+(def- q4-bad-gs ((st int) (ha int) (hw int) (hs int) (hy int) (nn i64) (kk i64)) -> bool (!io !ffi)
+  (expect-status st "metal_q4 gs=0" (mt-q4 (ctx st) ha hw hs hy nn kk 0) -2)
+  (expect-status st "metal_q4 gs odd" (mt-q4 (ctx st) ha hw hs hy nn kk 31) -2)
+  (expect-status st "metal_q4 K%gs" (mt-q4 (ctx st) ha hw hs hy nn kk (fx+ kk 2)) -2))
+
+;; Q4_G32 GEMV (low nibble even k, bias -8) vs FP64: NEON always, Metal when live.
+(def- test-q4 ((st int) (nn i64) (kk i64) (gs i64)) -> bool (!io !ffi)
+  (let* ((ng (fx/ kk gs)) (a (buf kk 4)) (s (buf (fx* nn ng) 4)) (y (buf nn 4)) (q (buf (fx* nn kk) 1))
+         (wb (fx/ (fx* nn kk) 2)) (w (buf wb 1)) (ref (buf nn 8)) (bnd (buf nn 8))
+         (shape (cat " N=" (str nn) " K=" (str kk) " gs=" (str gs))))
+    (fill-rand st a kk 1.0)
+    (each 0 (fx* nn kk) (lambda ((i i64)) -> any
+                          (ffi-write-u8 q i (fxand (fx- (to-i64 (u64-rem (u64-shr (rng-next st) 32) 16)) 8) 255))))
+    (each 0 (fx* nn ng) (lambda ((i i64)) -> any
+                          (wf s i (f32r (f64+ (f32r 0.01) (f32r (f64* (f32r 0.05) (f32r (f64+ (frand st) 1.0)))))))))
+    (each 0 wb (lambda ((i i64)) -> any
+                 (ffi-write-u8 w i (fxor (fx+ (s8 q (fx* 2 i)) 8) (fxshl (fx+ (s8 q (fx+ (fx* 2 i) 1)) 8) 4)))))
+    (each 0 nn (lambda ((n i64)) -> any
+                 (let ((r (q4-ref a q s n kk gs 0 0.0 0.0)))
+                   (wd ref n (at r 0)) (wd bnd n (f64* (gam (fx+ kk ng)) (at r 1))))))
+    (nn-q4 a w s y nn kk gs)
+    (check-arr st (cat "neon_q4_gemv" shape) y ref bnd nn 1e-6 0.0)
+    (if (= (ctx st) 0)
+      nil
+      (let ((ha (gnew st a (fx* 4 kk))) (hw (gnew st w wb)) (hs (gnew st s (fx* 4 (fx* nn ng)))) (hy (gnew st 0 (fx* 4 nn))))
+        (expect-status st (cat "metal_q4_g32_gemv" shape) (mt-q4 (ctx st) ha hw hs hy nn kk gs) 0)
+        (gget st hy y (fx* 4 nn))
+        (check-arr st (cat "metal_q4_g32_gemv" shape) y ref bnd nn 1e-6 0.0)
+        (q4-bad-gs st ha hw hs hy nn kk)
+        (gfree st ha) (gfree st hw) (gfree st hs) (gfree st hy)))
+    (unbuf a kk 4) (unbuf s (fx* nn ng) 4) (unbuf y nn 4) (unbuf q (fx* nn kk) 1) (unbuf w wb 1) (unbuf ref nn 8)
+    (unbuf bnd nn 8)))
+
+;; Q8_0 and Q4_G32 sections (cooperative 2-rows-per-simdgroup edges, chunk / word tails, per-byte gs = 6).
+(def- test-quant-all ((st int)) -> bool (!io !ffi)
+  (let ((mark (fails st)))
+    (each 0 12 (lambda ((i i64)) -> any
+                 (let ((s (nth i (list (list 33 160) (list 33 96) (list 7 224) (list 5 33) (list 64 4096) (list 1 1)
+                                       (list 1 4) (list 2 4) (list 7 20) (list 3 515) (list 17 1028) (list 9 4096)))))
+                   (test-q8 st (nth 0 s) (nth 1 s)))))
+    (section st mark (cat "q8_0_gemv (N=33 K=160/96, 7x224, 5x33, 64x4096, 1x1, 1x4, 2x4, 7x20, 3x515, 17x1028, 9x4096; "
+                          "full int8 range)")))
+  (let ((mark (fails st)))
+    (each 0 14 (lambda ((i i64)) -> any
+                 (let ((s (nth i (list (list 33 160 32) (list 33 96 32) (list 9 4096 32) (list 17 192 64) (list 3 64 2)
+                                       (list 5 40 8) (list 7 104 8) (list 3 48 16) (list 11 96 24) (list 4 6 6)
+                                       (list 6 36 6) (list 1 2 2) (list 3 1056 32) (list 2 128 128)))))
+                   (test-q4 st (nth 0 s) (nth 1 s) (nth 2 s)))))
+    (section st mark (cat "q4_g32_gemv (N=33 K=160/96, 9x4096, gs=2/6/8/16/24/32/64/128, word tails; low nibble even, "
+                          "bias -8)"))))
+
+;; -------------------------------------------------------------------------------------------------
+;; 6. RMSNorm, RoPE, Softmax, SwiGLU
+;; -------------------------------------------------------------------------------------------------
+
+;; RMSNorm (NaN / Inf rows when |x| <= 1 and rows >= 7) vs FP64: NEON always, Metal when live.
+(def- test-rmsnorm ((st int) (rows i64) (d i64) (weighted bool) (mag f64) (eps f64)) -> bool (!io !ffi)
+  (let* ((n (fx* rows d)) (x (buf n 4)) (w (buf d 4)) (y (buf n 4)) (ref (buf n 8))
+         (shape (cat " rows=" (str rows) " D=" (str d) " w=" (if weighted "1" "0") " mag=" (str mag) " eps=" (str eps))))
+    (fill-rand st x n mag)
+    (each 0 d (lambda ((j i64)) -> any (wf w j (f32r (f64+ 1.0 (f32r (f64* 0.5 (frand st))))))))
+    (if (and (fle mag 1.0) (fx>= rows 7))
+      (progn (wf x (fx+ (fx* 5 d) 3) (qnan)) (wf x (fx+ (fx* 6 d) 1) (inf)))
+      nil)
+    (ref-rmsnorm x (if weighted w 0) ref rows d eps)
+    (nn-rmsnorm x (if weighted w 0) y rows d eps)
+    (check-arr st (cat "neon_rmsnorm" shape) y ref 0 n 1e-6 2e-6)
+    (if (= (ctx st) 0)
+      nil
+      (let ((hx (gnew st x (fx* 4 n))) (hw (if weighted (gnew st w (fx* 4 d)) 0)) (hy (gnew st 0 (fx* 4 n))))
+        (expect-status st (cat "metal_rmsnorm" shape) (mt-rmsnorm (ctx st) hx hw hy rows d eps) 0)
+        (gget st hy y (fx* 4 n))
+        (check-arr st (cat "metal_rmsnorm" shape) y ref 0 n 1e-6 1e-5)
+        (gfree st hx) (gfree st hy)
+        (if (= hw 0) nil (gfree st hw))))
+    (unbuf x n 4) (unbuf w d 4) (unbuf y n 4) (unbuf ref n 8)))
+
+;; Metal-only RoPE checks of one direction: forward, in-place inverse roundtrip, odd D and S = 0 contracts.
+(def- rope-metal ((st int) (x int) (c int) (sn int) (y int) (z int) (ref int) (xd int) (rows i64) (sl i64) (d i64)
+                  (bwd bool)) -> bool (!io !ffi)
+  (let* ((n (fx* rows d)) (nh (fx* sl (fx/ d 2))) (cx (ctx st))
+         (hx (gnew st x (fx* 4 n))) (hc (gnew st c (fx* 4 nh))) (hs (gnew st sn (fx* 4 nh))) (hy (gnew st 0 (fx* 4 n)))
+         (shape (cat " rows=" (str rows) " S=" (str sl) " D=" (str d) " bwd=" (if bwd "1" "0"))))
+    (expect-status st (cat "metal_rope" shape) (mt-rope-plain cx hx hc hs hy rows sl d bwd) 0)
+    (gget st hy y (fx* 4 n))
+    (check-arr st (cat "metal_rope" shape) y ref 0 n 1e-6 1e-6)
+    (expect-status st "metal_rope inverse" (mt-rope-plain cx hy hc hs hy rows sl d (not bwd)) 0)
+    (gget st hy z (fx* 4 n))
+    (check-arr st (cat "metal_rope roundtrip" shape) z xd 0 n 1e-5 1e-5)
+    (expect-status st "metal_rope odd D" (mt-rope-plain cx hx hc hs hy rows sl (fx- d 1) nil) (if (fx<= (fx- d 1) 1) 0 -2))
+    (expect-status st "metal_rope S=0" (mt-rope-plain cx hx hc hs hy rows 0 d nil) -2)
+    (gfree st hx) (gfree st hc) (gfree st hs) (gfree st hy)))
+
+;; Fills the cos / sin tables [S, D/2] with theta = p * 10000^(-2k/D).
+(def- rope-tables ((c int) (sn int) (sl i64) (d i64)) -> bool (!io !ffi)
+  (let ((h (fx/ d 2)))
+    (each 0 sl (lambda ((p i64)) -> any
+                 (each 0 h (lambda ((k i64)) -> any
+                             (let ((th (f64* (f64 p) (c-pow 10000.0 (f64/ (f64* -2.0 (f64 k)) (f64 d))))))
+                               (wf c (fx+ (fx* p h) k) (c-cos th)) (wf sn (fx+ (fx* p h) k) (c-sin th)))))))))
+
+;; RoPE forward + backward vs FP64 (NEON), plus the Metal roundtrip and contracts when live.
+(def- test-rope ((st int) (rows i64) (sl i64) (d i64)) -> bool (!io !ffi)
+  (let* ((n (fx* rows d)) (nh (fx* sl (fx/ d 2))) (x (buf n 4)) (y (buf n 4)) (z (buf n 4)) (c (buf nh 4)) (sn (buf nh 4))
+         (ref (buf n 8)) (xd (buf n 8)))
+    (fill-rand st x n 1.0)
+    (rope-tables c sn sl d)
+    (each 0 n (lambda ((i i64)) -> any (wd xd i (rf x i))))
+    (each 0 2 (lambda ((b i64)) -> any
+                (ref-rope x c sn ref rows sl d (fx= b 1))
+                (nn-rope x c sn y rows sl d (fx= b 1))
+                (check-arr st (cat "neon_rope rows=" (str rows) " S=" (str sl) " D=" (str d) " bwd=" (str b)) y ref 0 n 1e-6 1e-6)
+                (if (= (ctx st) 0) nil (rope-metal st x c sn y z ref xd rows sl d (fx= b 1)))))
+    (unbuf x n 4) (unbuf y n 4) (unbuf z n 4) (unbuf c nh 4) (unbuf sn nh 4) (unbuf ref n 8) (unbuf xd n 8)))
+
+;; Softmax rows shifted by row % 7: plain, +1000, -1000, *80, -Inf masks, *1e-3, +88.
+(def- fill-softmax-rows ((st int) (x int) (rows i64) (d i64)) -> bool (!io !ffi)
+  (each 0 rows
+    (lambda ((r i64)) -> any
+      (each 0 d
+        (lambda ((j i64)) -> any
+          (let* ((v (frand st)) (k (fxmod r 7)))
+            (wf x (fx+ (fx* r d) j)
+                (case k
+                  (0 v)
+                  (1 (f32r (f64+ v 1000.0)))
+                  (2 (f32r (f64- v 1000.0)))
+                  (3 (f32r (f64* v 80.0)))
+                  (4 (if (fx= (fxmod j 3) 1) (f64- 0.0 (inf)) (f32r (f64* v 4.0))))
+                  (5 (f32r (f64* v (f32r 1e-3))))
+                  (else (f32r (f64+ v 88.0)))))))))))
+
+;; Softmax of the given rows vs FP64: NEON always, Metal when live.
+(def- test-softmax ((st int) (x int) (rows i64) (d i64) (what str)) -> bool (!io !ffi)
+  (let* ((n (fx* rows d)) (y (buf n 4)) (ref (buf n 8)) (shape (cat " " what " rows=" (str rows) " D=" (str d))))
+    (ref-softmax x ref rows d)
+    (nn-softmax x y rows d)
+    (check-arr st (cat "neon_softmax" shape) y ref 0 n 1e-7 2e-5)
+    (if (= (ctx st) 0)
+      nil
+      (let ((hx (gnew st x (fx* 4 n))) (hy (gnew st 0 (fx* 4 n))))
+        (expect-status st (cat "metal_softmax" shape) (mt-softmax (ctx st) hx hy rows d) 0)
+        (gget st hy y (fx* 4 n))
+        (check-arr st (cat "metal_softmax" shape) y ref 0 n 1e-7 2e-5)
+        (gfree st hx) (gfree st hy)))
+    (unbuf y n 4) (unbuf ref n 8)))
+
+;; SwiGLU specials (+-Inf, NaN, +-3e38, +-100, denormal-range tails).
+(def- swiglu-specials () -> (list f64)
+  (list 0.0 -0.0 100.0 -100.0 (f32r 1e30) (f32r -1e30) (inf) (f64- 0.0 (inf)) (qnan) (f32r 88.7) (f32r -88.7)
+        (f32r 3e38) (f32r -3e38) (f32r 1e-30) (f32r -1e-30) 15.5 -15.5))
+
+;; SwiGLU vs FP64: NEON always, Metal when live.
+(def- test-swiglu ((st int) (n i64)) -> bool (!io !ffi)
+  (let ((g (buf n 4)) (u (buf n 4)) (y (buf n 4)) (ref (buf n 8)) (sp (swiglu-specials)))
+    (fill-rand st g n 20.0)
+    (each 0 n (lambda ((i i64)) -> any
+                (wf u i (f32r (f64+ 0.25 (f64* (f32r (f64* 0.75 (f32r (f64+ (frand st) 1.0))))
+                                               (if (fx= (fxand i 1) 1) -1.0 1.0)))))))
+    (each 0 (if (fx< n 17) n 17) (lambda ((i i64)) -> any
+                                    (wf g i (nth i sp)) (wf u i (if (fx= (fxand i 1) 1) -0.5 0.75))))
+    (each 0 n (lambda ((i i64)) -> any (wd ref i (f64* (ref-silu (rf g i)) (rf u i)))))
+    (nn-silu-mul g u y n)
+    (check-arr st (cat "neon_swiglu n=" (str n)) y ref 0 n 1e-6 1e-5)
+    (if (= (ctx st) 0)
+      nil
+      (let ((hg (gnew st g (fx* 4 n))) (hu (gnew st u (fx* 4 n))) (ho (gnew st 0 (fx* 4 n))))
+        (expect-status st (cat "metal_swiglu n=" (str n)) (mt-swiglu (ctx st) hg hu ho n) 0)
+        (gget st ho y (fx* 4 n))
+        (check-arr st (cat "metal_swiglu n=" (str n)) y ref 0 n 1e-6 1e-5)
+        (gfree st hg) (gfree st hu) (gfree st ho)))
+    (unbuf g n 4) (unbuf u n 4) (unbuf y n 4) (unbuf ref n 8)))
+
+;; Softmax section: shifted rows at five widths plus NaN / +Inf / all -Inf rows.
+(def- softmax-section ((st int)) -> bool (!io !ffi)
+  (each 0 5 (lambda ((i i64)) -> any
+              (let* ((d (nth i (list 255 513 1 31 4097))) (x (buf (fx* 7 d) 4)))
+                (fill-softmax-rows st x 7 d)
+                (test-softmax st x 7 d "shifted")
+                (unbuf x (fx* 7 d) 4))))
+  (let ((x (buf 99 4)))
+    (fill-rand st x 99 1.0)
+    (wf x 5 (qnan))
+    (wf x 40 (inf))
+    (each 0 33 (lambda ((j i64)) -> any (wf x (fx+ 66 j) (f64- 0.0 (inf)))))
+    (test-softmax st x 3 33 "nan/inf/-inf rows")
+    (unbuf x 99 4)))
+
+;; RMSNorm, RoPE, Softmax and SwiGLU sections.
+(def- test-elementwise-all ((st int)) -> bool (!io !ffi)
+  (let ((mark (fails st)) (e5 (f32r 1e-5)))
+    (test-rmsnorm st 7 255 t 1.0 e5)
+    (test-rmsnorm st 7 513 t 1.0 e5)
+    (test-rmsnorm st 7 255 nil 1.0 e5)
+    (test-rmsnorm st 3 1 t 1.0 e5)
+    (test-rmsnorm st 4 300 t (f32r 3e20) e5)
+    (test-rmsnorm st 4 300 t (f32r 3e38) e5)
+    (test-rmsnorm st 3 300 t (f32r 1e-25) 0.0)
+    (section st mark "rmsnorm_f32 (rows=7 D=255/513, no-weight, D=1, NaN/Inf rows, |x|~3e20/3e38, eps=0 |x|~1e-25)"))
+  (let ((mark (fails st)))
+    (test-rope st 15 5 34)
+    (test-rope st 7 3 130)
+    (test-rope st 3 1 2)
+    (test-rope st 9 4 1026)
+    (section st mark "rope_f32 fwd + bwd + bwd(fwd(x)) == x (rows=15 S=5 D=34, 7x3x130, D=2, D=1026)"))
+  (let ((mark (fails st)))
+    (softmax-section st)
+    (section st mark "softmax_f32 (D=255/513/1/31/4097, +/-1000 shifts, -Inf masks, NaN/Inf rows)"))
+  (let ((mark (fails st)))
+    (test-swiglu st 1027)
+    (test-swiglu st 1)
+    (test-swiglu st 256)
+    (section st mark "swiglu_f32 (n=1027/1/256, +/-Inf, NaN, +/-3e38, +/-100, denormal-range tails)")))
+
+;; -------------------------------------------------------------------------------------------------
+;; 7. Causal / non-causal GQA SDPA
+;; -------------------------------------------------------------------------------------------------
+
+;; Metal SDPA on (hq hk hv ho): automatic split then forced 1 / 2 / 4, plus the split / head contracts.
+(def- sdpa-metal ((st int) (sh any) (hq int) (hk int) (hv int) (ho int) (o int) (ref int) (nq i64) (what str)) -> bool (!io !ffi)
+  (let ((cx (ctx st)) (b (at sh 0)) (h (at sh 1)) (hkv (at sh 2)) (sq (at sh 3)) (sk (at sh 4)) (d (at sh 5))
+        (sc (at sh 6)) (cz (at sh 7)))
+    (each 0 4 (lambda ((si i64)) -> any
+                (let* ((split (nth si (list 0 1 2 4))) (tag (cat "metal_sdpa " what " split=" (str split))))
+                  (expect-status st tag (mt-set-split cx split) 0)
+                  (expect-status st tag (mt-sdpa cx hq hk hv ho b h hkv sq sk 0 d sc cz) 0)
+                  (gget st ho o (fx* 4 nq))
+                  (check-arr st tag o ref 0 nq 2e-5 1e-4))))
+    (expect-status st "metal_sdpa split=3" (mt-set-split cx 3) -2)
+    (expect-status st "metal_sdpa split=auto" (mt-set-split cx 0) 0)
+    (expect-status st "metal_sdpa H%Hkv" (mt-sdpa cx hq hk hv ho b h (fx+ h 1) sq sk 0 d sc cz) -2)
+    (expect-status st "metal_sdpa Hkv=0" (mt-sdpa cx hq hk hv ho b h 0 sq sk 0 d sc cz) -2)))
+
+;; One SDPA case: V constant vmag when > 1, optional NaN query; NEON (not for NaN queries) and Metal vs FP64.
+(def- test-sdpa-case ((st int) (sh any) (vmag f64) (nan-q bool) (what str)) -> bool (!io !ffi)
+  (let* ((nq (fx* (fx* (at sh 0) (at sh 1)) (fx* (at sh 3) (at sh 5)))) (nkv (fx* (fx* (at sh 0) (at sh 2)) (fx* (at sh 4) (at sh 5))))
+         (q (buf nq 4)) (k (buf nkv 4)) (v (buf nkv 4)) (o (buf nq 4)) (ref (buf nq 8)))
+    (fill-rand st q nq 1.0)
+    (fill-rand st k nkv 1.0)
+    (if (f64> vmag 1.0) (each 0 nkv (lambda ((i i64)) -> any (wf v i vmag))) (fill-rand st v nkv 1.0))
+    (if nan-q (wf q 3 (qnan)) nil)
+    (ref-sdpa sh q k v ref)
+    (if nan-q nil (progn (neon-sdpa sh q k v o) (check-arr st (cat "neon_sdpa " what) o ref 0 nq 2e-5 1e-4)))
+    (if (= (ctx st) 0)
+      nil
+      (let ((hq (gnew st q (fx* 4 nq))) (hk (gnew st k (fx* 4 nkv))) (hv (gnew st v (fx* 4 nkv))) (ho (gnew st 0 (fx* 4 nq))))
+        (sdpa-metal st sh hq hk hv ho o ref nq what)
+        (gfree st hq) (gfree st hk) (gfree st hv) (gfree st ho)))
+    (unbuf q nq 4) (unbuf k nkv 4) (unbuf v nkv 4) (unbuf o nq 4) (unbuf ref nq 8)))
+
+;; The SDPA case matrix of one mask mode (c = causal).
+(def- sdpa-cases ((st int) (c bool)) -> bool (!io !ffi)
+  (test-sdpa-case st (sdpa-shape 2 4 2 13 19 64 0.125 c) 0.0 nil
+                  (if c "GQA H=4 Hkv=2 Sq=13 Sk=19 D=64 causal" "GQA H=4 Hkv=2 Sq=13 Sk=19 D=64 full"))
+  (test-sdpa-case st (sdpa-shape 1 4 4 19 13 33 0.17 c) 0.0 nil
+                  (if c "MHA Sq=19>Sk=13 D=33 causal (empty rows)" "MHA Sq=19 Sk=13 D=33 full"))
+  (test-sdpa-case st (sdpa-shape 1 6 1 5 7 300 0.05 c) 0.0 nil
+                  (if c "MQA H=6 Hkv=1 D=300 causal (2 chunks)" "MQA H=6 Hkv=1 D=300 full"))
+  (let ((e (sdpa-shape 1 2 1 4 9 16 0.25 c)))
+    (test-sdpa-case st e (f32r 3e38) nil (if c "V=3e38 causal (normalized accumulation)" "V=3e38 full"))
+    (test-sdpa-case st e 0.0 t (if c "nan query causal" "nan query full")))
+  (test-sdpa-case st (sdpa-shape 1 2 1 6 33 40 2.0 c) 3.4028234663852886e38 nil
+                  (if c "V=FLT_MAX causal (halved accumulation)" "V=FLT_MAX full"))
+  (test-sdpa-case st (sdpa-shape 1 8 2 1 133 128 0.0883883 c) 0.0 nil
+                  (if c "decode GQA 8/2 Sq=1 Sk=133 D=128 causal (5 key tiles)" "decode GQA 8/2 Sq=1 Sk=133 D=128 full"))
+  (test-sdpa-case st (sdpa-shape 2 8 2 40 70 32 0.17 c) 0.0 nil
+                  (if c "prefill B=2 GQA 8/2 Sq=40 Sk=70 D=32 causal" "prefill Sq=40 Sk=70 D=32 full"))
+  (test-sdpa-case st (sdpa-shape 1 3 3 9 65 7 0.4 c) 0.0 nil (if c "MHA D=7 Sk=65 causal (scalar dot)" "MHA D=7 Sk=65 full")))
+
+;; SDPA section (full then causal).
+(def- test-sdpa-all ((st int)) -> bool (!io !ffi)
+  (let ((mark (fails st)))
+    (sdpa-cases st nil)
+    (sdpa-cases st t)
+    (section st mark (cat "causal_sdpa_f32 (GQA 4/2 Sq=13 Sk=19 D=64, Sq>Sk, MQA D=300, V=3e38/FLT_MAX, NaN, decode Sk=133, "
+                          "prefill Sq=40, D=7; causal + full; split auto/1/2/4)"))))
+
+;; -------------------------------------------------------------------------------------------------
+;; 7b. Transformer decode kernels: add, embed, casts, strided copy, RoPE pos_off, strided-KV SDPA
+;; -------------------------------------------------------------------------------------------------
+
+;; add_f32 (Metal only): out-of-place, in-place and the short-buffer contract.
+(def- test-add ((st int) (n i64)) -> bool (!io !ffi)
+  (let ((a (buf n 4)) (b (buf n 4)) (y (buf n 4)) (ref (buf n 8)))
+    (fill-rand st a n 10.0)
+    (fill-rand st b n 10.0)
+    (if (fx> n 3) (progn (wf a 0 (inf)) (wf b 1 (qnan)) (wf a 2 (f32r 3e38)) (wf b 2 (f32r 3e38))) nil)
+    (each 0 n (lambda ((i i64)) -> any (wd ref i (f32r (f64+ (rf a i) (rf b i))))))
+    (if (= (ctx st) 0)
+      nil
+      (let ((ha (gnew st a (fx* 4 n))) (hb (gnew st b (fx* 4 n))) (hy (gnew st 0 (fx* 4 n))) (cx (ctx st)))
+        (expect-status st (cat "metal_add n=" (str n)) (mt-add cx ha hb hy n) 0)
+        (gget st hy y (fx* 4 n))
+        (check-arr st (cat "metal_add n=" (str n)) y ref 0 n 0.0 0.0)
+        (expect-status st (cat "metal_add in-place n=" (str n)) (mt-add cx ha hb ha n) 0)
+        (gget st ha y (fx* 4 n))
+        (check-arr st (cat "metal_add in-place n=" (str n)) y ref 0 n 0.0 0.0)
+        (expect-status st "metal_add short" (mt-add cx ha hb hy (fx+ n 1)) -2)
+        (gfree st ha) (gfree st hb) (gfree st hy)))
+    (unbuf a n 4) (unbuf b n 4) (unbuf y n 4) (unbuf ref n 8)))
+
+;; Packs ids (list of ints) of kind (0 u32, 1 i32, 2 i64) little-endian into raw; returns the byte size.
+(def- pack-ids ((kind i64) (ids (list i64)) (raw int) (t0 i64)) -> i64 !ffi
+  (cond
+    ((null ids) (fx* t0 (if (fx= kind 2) 8 4)))
+    ((fx= kind 2) (ffi-write-i64 raw (fx* 8 t0) (car ids)) (pack-ids kind (cdr ids) raw (fx+ t0 1)))
+    (t (wu raw t0 (fxand (car ids) 4294967295)) (pack-ids kind (cdr ids) raw (fx+ t0 1)))))
+
+;; Metal embed of valid ids plus OOB / negative single-id rejection.
+(def- embed-metal ((st int) (kind i64) (tn i64) (d i64) (v i64) (table int) (raw int) (nb i64) (y int) (ref int)) -> bool (!io !ffi)
+  (let* ((cx (ctx st)) (ht (gnew st table (fx* 4 (fx* v d)))) (hi (gnew st raw nb)) (hy (gnew st 0 (fx* 4 (fx* tn d))))
+         (tag (cat "metal_embed kind=" (str kind) " T=" (str tn) " D=" (str d) " V=" (str v))))
+    (expect-status st tag (mt-embed cx ht hi hy tn d v kind) 0)
+    (gget st hy y (fx* 4 (fx* tn d)))
+    (check-arr st tag y ref 0 (fx* tn d) 0.0 0.0)
+    (each 0 (if (fx= kind 0) 1 2)
+      (lambda ((b i64)) -> any
+        (let* ((bn (pack-ids kind (list (if (fx= b 0) v -1)) raw 0)) (hb (gnew st raw bn)))
+          (expect-status st "metal_embed OOB id" (mt-embed cx ht hb hy 1 d v kind) -2)
+          (gfree st hb))))
+    (gfree st ht) (gfree st hi) (gfree st hy)))
+
+;; embed_f32 for one id kind: host id guard on every platform, Metal gather when live.
+(def- test-embed ((st int) (kind i64) (tn i64) (d i64) (v i64)) -> bool (!io !ffi)
+  (let* ((table (buf (fx* v d) 4)) (y (buf (fx* tn d) 4)) (raw (buf tn 8)) (ref (buf (fx* tn d) 8)))
+    (fill-rand st table (fx* v d) 1.0)
+    (let* ((ids0 (embed-ids st 0 tn v nil)) (ids (cons (fx- v 1) (cdr ids0))))
+      (each 0 tn (lambda ((t0 i64)) -> any
+                   (each 0 d (lambda ((j i64)) -> any (wd ref (fx+ (fx* t0 d) j) (rf table (fx+ (fx* (nth t0 ids) d) j)))))))
+      (let ((nb (pack-ids kind ids raw 0)))
+        (tick st)
+        (if (fx= (mt-ids-ok raw tn v kind) 1) nil (fail-msg st "embed_ids_ok" "valid ids rejected"))
+        (if (= (ctx st) 0) nil (embed-metal st kind tn d v table raw nb y ref))))
+    (tick st)
+    (pack-ids kind (list v) raw 0)
+    (if (fx= (mt-ids-ok raw 1 v kind) 1) (fail-msg st "embed_ids_ok" "id == V accepted") nil)
+    (pack-ids kind (list -1) raw 0)
+    (if (and (not (fx= kind 0)) (fx= (mt-ids-ok raw 1 v kind) 1)) (fail-msg st "embed_ids_ok" "negative id accepted") nil)
+    (unbuf table (fx* v d) 4) (unbuf y (fx* tn d) 4) (unbuf raw tn 8) (unbuf ref (fx* tn d) 8)))
+
+;; tn random token ids in [0, V) ((rng >> 33) % V).
+(def- embed-ids ((st int) (t0 i64) (tn i64) (v i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= t0 tn) (reverse acc) (embed-ids st (fx+ t0 1) tn v (cons (to-i64 (u64-rem (u64-shr (rng-next st) 33) v)) acc))))
+
+;; Cast edge values (RNE ties, f16 max / overflow, Inf, large, pi).
+(def- cast-specials () -> (list f64)
+  (list 1.0 -2.0 65504.0 65520.0 (f32r 65519.996) 1.0009765625 1.00048828125 1.00146484375 6.103515625e-5 -0.0 (inf)
+        (f64- 0.0 (inf)) 1e9 -1e9 0.5 (f32r 3.14159265)))
+
+;; Metal casts: f32 -> f16 bit-exact vs host RNE, f16 -> f32 exact, alias rejected.
+(def- cast-metal ((st int) (x int) (h int) (hg int) (y int) (ref int) (n i64)) -> bool (!io !ffi)
+  (let ((cx (ctx st)) (hx (gnew st x (fx* 4 n))) (h16 (gnew st 0 (fx* 2 n))) (hy (gnew st 0 (fx* 4 n))))
+    (expect-status st (cat "metal_cast_f32_to_f16 n=" (str n)) (mt-cast cx 1 hx h16 n) 0)
+    (gget st h16 hg (fx* 2 n))
+    (let ((bad (count-bad 0 n 0 (lambda ((i i64)) -> any
+                                  (if (fx= (ffi-read-u16 hg (fx* 2 i)) (ffi-read-u16 h (fx* 2 i))) nil "")))))
+      (tick st)
+      (if (fx= bad 0) nil
+        (progn (print-err (cat "[FAIL] metal_cast_f32_to_f16 n=" (str n) ": " (str bad) " binary16 bit mismatches vs host RNE"))
+               (ffi-write-i64 st 8 (fx+ (fails st) 1)))))
+    (expect-status st (cat "metal_cast_f16_to_f32 n=" (str n)) (mt-cast cx 0 h16 hy n) 0)
+    (gget st hy y (fx* 4 n))
+    (each 0 n (lambda ((i i64)) -> any (wd ref i (f16-to-f32 (ffi-read-u16 h (fx* 2 i))))))
+    (check-arr st (cat "metal_cast_f16_to_f32 n=" (str n)) y ref 0 n 0.0 0.0)
+    (expect-status st "metal_cast alias" (mt-cast cx 1 hx hx n) -2)
+    (gfree st hx) (gfree st h16) (gfree st hy)))
+
+;; Casts (Metal only): random inputs kept out of the binary16 subnormal range plus the specials.
+(def- test-cast ((st int) (n i64)) -> bool (!io !ffi)
+  (let ((x (buf n 4)) (y (buf n 4)) (h (buf n 2)) (hg (buf n 2)) (ref (buf n 8)) (sp (cast-specials)))
+    (fill-rand st x n 100.0)
+    (each 0 n (lambda ((i i64)) -> any
+                (if (f64< (fabs (rf x i)) (f32r 1e-3)) (wf x i (if (f64< (rf x i) 0.0) (f32r -1e-3) (f32r 1e-3))) nil)))
+    (each 0 (if (fx< n 16) n 16) (lambda ((i i64)) -> any (wf x i (nth i sp))))
+    (each 0 n (lambda ((i i64)) -> any (ffi-write-u16 h (fx* 2 i) (f16-of (rf x i)))))
+    (if (= (ctx st) 0) nil (cast-metal st x h hg y ref n))
+    (unbuf x n 4) (unbuf y n 4) (unbuf h n 2) (unbuf hg n 2) (unbuf ref n 8)))
+
+;; rt_metal_copy3d_check on copy descriptor c = #(n0 n1 n2 src_off src_s0 src_s1 dst_off dst_s0 dst_s1) (nil -> NULL).
+(def- c3-check ((c any) (se i64) (de i64)) -> i64 !ffi
+  (if (null c)
+    (mt-copy3d-check 1 0 0 0 0 0 0 0 0 0 se de)
+    (mt-copy3d-check 0 (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) (at c 7) (at c 8) se de)))
+
+;; rt_metal_copy_strided_f32 with descriptor c.
+(def- c3-copy ((cx int) (hs int) (hd int) (c any)) -> i64 !ffi
+  (mt-copy-strided cx hs hd (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) (at c 7) (at c 8)))
+
+;; [S, H, D] -> [H, S, D] permute plus a KV-cache append into [Hkv, Smax, D] at position p0.
+(def- test-copy3d ((st int)) -> bool (!io !ffi)
+  (let* ((s 5) (h 3) (d 7) (smax 9) (p0 2) (src (buf 105 4)) (dst (buf 189 4)) (got (buf 189 4)) (ref (buf 189 8))
+         (c (vec h s d 0 d (fx* h d) (fx* p0 d) (fx* smax d) d)))
+    (fill-rand st src 105 1.0)
+    (each 0 189 (lambda ((i i64)) -> any (wf dst i -7.0) (wd ref i -7.0)))
+    (each 0 h (lambda ((hh i64)) -> any
+                (each 0 s (lambda ((ss i64)) -> any
+                            (each 0 d (lambda ((dd i64)) -> any
+                                        (wd ref (fx+ (fx* (fx+ (fx* hh smax) (fx+ p0 ss)) d) dd)
+                                            (rf src (fx+ (fx* (fx+ (fx* ss h) hh) d) dd)))))))))
+    (tick st)
+    (if (fx= (c3-check c 105 189) 0) nil (fail-msg st "copy3d_check" "valid copy"))
+    (let ((bad (put c 6 (fx* (fx+ (fx- smax s) 1) d))) (ovl (put c 8 (fx- d 1))) (wrap (put c 4 9223372036854775807)))
+      (if (or (not (fx= (c3-check bad 105 189) -2)) (not (fx= (c3-check ovl 105 189) -2))
+              (not (fx= (c3-check wrap 105 189) -7)) (not (fx= (c3-check nil 1 1) -2)))
+        (fail-msg st "copy3d_check" "OOB / overlapping / overflowing copies must be rejected")
+        nil)
+      (if (= (ctx st) 0)
+        nil
+        (let ((hs (gnew st src 420)) (hd (gnew st dst 756)) (cx (ctx st)))
+          (expect-status st "metal_copy_strided" (c3-copy cx hs hd c) 0)
+          (gget st hd got 756)
+          (check-arr st "metal_copy_strided permute+append" got ref 0 189 0.0 0.0)
+          (expect-status st "metal_copy OOB" (c3-copy cx hs hd bad) -2)
+          (expect-status st "metal_copy alias" (c3-copy cx hs hs c) -2)
+          (gfree st hs) (gfree st hd))))
+    (unbuf src 105 4) (unbuf dst 189 4) (unbuf got 189 4) (unbuf ref 189 8)))
+
+;; RoPE with pos_off reads cos/sin rows pos_off + row % S (decode at absolute positions).
+(def- test-rope-pos-off ((st int)) -> bool (!io !ffi)
+  (let ((x (buf 60 4)) (y (buf 60 4)) (c (buf 40 4)) (sn (buf 40 4)) (ref (buf 60 8)))
+    (fill-rand st x 60 1.0)
+    (fill-rand st c 40 1.0)
+    (fill-rand st sn 40 1.0)
+    (ref-rope x (ffi-ptr-add c 80) (ffi-ptr-add sn 80) ref 6 2 10 nil)
+    (if (= (ctx st) 0)
+      nil
+      (let ((hx (gnew st x 240)) (hc (gnew st c 160)) (hs (gnew st sn 160)) (hy (gnew st 0 240)) (cx (ctx st)))
+        (expect-status st "metal_rope_ex pos_off=4" (mt-rope cx hx hc hs hy 6 2 10 4 nil) 0)
+        (gget st hy y 240)
+        (check-arr st "metal_rope_ex pos_off=4" y ref 0 60 1e-6 1e-6)
+        (expect-status st "metal_rope_ex table OOB" (mt-rope cx hx hc hs hy 6 2 10 7 nil) -2)
+        (gfree st hx) (gfree st hc) (gfree st hs) (gfree st hy)))
+    (unbuf x 60 4) (unbuf y 60 4) (unbuf c 40 4) (unbuf sn 40 4) (unbuf ref 60 8)))
+
+;; Metal strided-KV SDPA sweep (splits auto / 1 / 2 / 4) and the Sk > Skcap contract.
+(def- sdpa-strided-metal ((st int) (q int) (kc int) (vc int) (o int) (ref int)) -> bool (!io !ffi)
+  (let ((cx (ctx st)) (hq (gnew st q 768)) (hk (gnew st kc 1408)) (hv (gnew st vc 1408)) (ho (gnew st 0 768)))
+    (each 0 4 (lambda ((si i64)) -> any
+                (let* ((split (nth si (list 0 1 2 4))) (tag (cat "metal_sdpa_strided Skcap=11 Sk=6 split=" (str split))))
+                  (expect-status st tag (mt-set-split cx split) 0)
+                  (expect-status st tag (mt-sdpa cx hq hk hv ho 1 4 2 3 6 11 16 0.25 t) 0)
+                  (gget st ho o 768)
+                  (check-arr st tag o ref 0 192 2e-5 1e-4))))
+    (mt-set-split cx 0)
+    (expect-status st "metal_sdpa Sk>Skcap" (mt-sdpa cx hq hk hv ho 1 4 2 3 12 11 16 0.25 t) -2)
+    (gfree st hq) (gfree st hk) (gfree st hv) (gfree st ho)))
+
+;; SDPA reading the first Sk rows of a [Hkv, Skcap, D] cache equals SDPA on a packed copy.
+(def- test-sdpa-strided ((st int)) -> bool (!io !ffi)
+  (let ((sh (sdpa-shape 1 4 2 3 6 16 0.25 t)) (q (buf 192 4)) (k (buf 192 4)) (v (buf 192 4)) (kc (buf 352 4))
+        (vc (buf 352 4)) (o (buf 192 4)) (ref (buf 192 8)))
+    (fill-rand st q 192 1.0)
+    (fill-rand st k 192 1.0)
+    (fill-rand st v 192 1.0)
+    (each 0 352 (lambda ((i i64)) -> any (wf kc i (f32r 1e30)) (wf vc i (qnan))))
+    (each 0 2 (lambda ((h i64)) -> any
+                (ffi-copy-at kc (fx* 4 (fx* h 176)) k (fx* 4 (fx* h 96)) 384)
+                (ffi-copy-at vc (fx* 4 (fx* h 176)) v (fx* 4 (fx* h 96)) 384)))
+    (ref-sdpa sh q k v ref)
+    (if (= (ctx st) 0) nil (sdpa-strided-metal st q kc vc o ref))
+    (unbuf q 192 4) (unbuf k 192 4) (unbuf v 192 4) (unbuf kc 352 4) (unbuf vc 352 4) (unbuf o 192 4) (unbuf ref 192 8)))
+
+;; Decode-kernel sections.
+(def- test-decode-ops-all ((st int)) -> bool (!io !ffi)
+  (let ((mark (fails st)))
+    (test-add st 1027)
+    (test-add st 1)
+    (test-cast st 4099)
+    (test-cast st 3)
+    (section st mark "add_f32 (in-place, Inf/NaN/overflow) + cast_f32_to_f16 bit-exact RNE + cast_f16_to_f32"))
+  (let ((mark (fails st)))
+    (test-embed st 0 37 65 101)
+    (test-embed st 1 5 1 3)
+    (test-embed st 2 17 300 1000)
+    (section st mark "embed_f32 u32/i32/i64 ids (T=37 D=65 V=101, D=1, D=300 V=1000) + OOB/negative id rejection"))
+  (let ((mark (fails st)))
+    (test-copy3d st)
+    (test-rope-pos-off st)
+    (test-sdpa-strided st)
+    (section st mark "copy_strided_f32 permute+KV append, rope pos_off, SDPA over a strided [Hkv, Skcap, D] cache")))
+
+;; -------------------------------------------------------------------------------------------------
+;; 7c. simdgroup_matrix GEMM, buffer pool and error contracts
+;; -------------------------------------------------------------------------------------------------
+
+;; rt_metal_info flattened: #(status sg-matrix sg-enabled pool-hits active live cached-bufs cached-bytes unified
+;; max-buffer name).
+(def- info ((cx int)) -> any !ffi
+  (let* ((o (buf 9 8)) (nm (buf 128 1)) (s (mt-info cx o nm 128))
+         (r (vec s (ffi-read-u64 o 0) (ffi-read-u64 o 8) (ffi-read-u64 o 16) (ffi-read-u64 o 24) (ffi-read-u64 o 32)
+                 (ffi-read-u64 o 40) (ffi-read-u64 o 48) (ffi-read-u64 o 56) (ffi-read-u64 o 64) (rstr nm))))
+    (unbuf o 9 8) (unbuf nm 128 1)
+    r))
+
+;; One simdgroup on / off pass over the GEMM shapes (FP16 on the first five).
+(def- sg-pass ((st int) (sg bool)) -> bool (!io !ffi)
+  (let ((mark (fails st)))
+    (if (= (ctx st) 0) nil (expect-status st "set_simdgroup" (mt-set-sg (ctx st) sg) 0))
+    (each-gemm (list (list 16 16 16) (list 65 63 17) (list 128 96 200) (list 257 129 70) (list 16 300 33))
+               (lambda ((m i64) (n i64) (k i64) (ta bool) (tb bool)) -> any
+                 (test-gemm-f32 st m n k ta tb) (test-gemm-f16 st m n k ta tb)))
+    (each-gemm (list (list 300 16 129) (list 15 64 64) (list 64 64 15))
+               (lambda ((m i64) (n i64) (k i64) (ta bool) (tb bool)) -> any (test-gemm-f32 st m n k ta tb)))
+    (section st mark (if sg (cat "simdgroup_matrix gemm_f32/f16 NN/NT/TN/TT (16^3, 65x63x17, 128x96x200, 257x129x70, "
+                                 "16x300x33, 300x16x129, 15/64 edge fallbacks)")
+                       "16x16 scalar gemm_f32/f16 on the same shapes (simdgroup path disabled)"))))
+
+;; simdgroup_matrix GEMM parity with the path forced on and off.
+(def- test-sg-gemm-all ((st int)) -> bool (!io !ffi)
+  (let ((cx (ctx st)))
+    (if (and (not (= cx 0)) (= (at (info cx) 1) 0))
+      (progn (print "[SKIP] simdgroup_matrix GEMM: pipelines unavailable on this GPU (16x16 fallback in use)")
+             (expect-status st "sg enable unavailable" (mt-set-sg cx t) -1))
+      (progn
+        (sg-pass st t)
+        (if (= cx 0) nil (sg-pass st nil))
+        (if (= cx 0)
+          nil
+          (progn (expect-status st "set_simdgroup restore" (mt-set-sg cx t) 0)
+                 (tick st)
+                 (if (fx= (mt-sg-active cx) 1) nil (fail-msg st "set_simdgroup" "simdgroup path not re-enabled"))))))))
+
+;; Allocates one handle of n bytes; returns #(status handle).
+(def- alloc-h ((cx int) (n i64)) -> any !ffi
+  (let* ((hp (buf 1 8)) (s (mt-alloc cx n hp)) (r (vec s (ffi-read-u64 hp 0)))) (unbuf hp 1 8) r))
+
+;; Pool reuse with a new generation, then stale / forged / OOB / NULL / undersized handle contracts.
+(def- pool-handles ((st int) (cx int) (b int)) -> bool (!io !ffi)
+  (expect-status st "pool_trim (baseline)" (mt-pool-trim cx) 0)
+  (let* ((i0 (info cx)) (a1 (alloc-h cx 4096)) (h (at a1 1)))
+    (expect-status st "info" (at i0 0) 0)
+    (expect-status st "alloc 4096" (at a1 0) 0)
+    (expect-status st "free 4096" (mt-free cx h) 0)
+    (let* ((a2 (alloc-h cx 4000)) (h2 (at a2 1)) (i1 (info cx)))
+      (expect-status st "alloc 4000 (same class)" (at a2 0) 0)
+      (expect-status st "info" (at i1 0) 0)
+      (tick st)
+      (if (= (at i1 3) (+ (at i0 3) 1)) nil (fail-msg st "pool_reuse" "expected one pool hit on reuse"))
+      (if (= h2 h) (fail-msg st "pool_reuse" "reused slot must carry a new generation") nil)
+      (expect-status st "stale handle upload" (mt-upload cx h b 1) -6)
+      (expect-status st "stale handle download" (mt-download cx h b 1) -6)
+      (expect-status st "stale handle free" (mt-free cx h) -6)
+      (expect-status st "stale handle op" (mt-swiglu cx h h2 h2 1) -6)
+      (expect-status st "handle 0" (mt-upload cx 0 b 1) -6)
+      (expect-status st "forged high bits" (mt-upload cx (u64-or h2 4611686018427387904) b 1) -6)
+      (expect-status st "OOB upload" (mt-upload cx h2 b 4001) -2)
+      (expect-status st "OOB download" (mt-download cx h2 b 4001) -2)
+      (expect-status st "NULL src" (mt-upload cx h2 0 4) -2)
+      (expect-status st "undersized gemm C" (mt-gemm cx 0 h2 h2 h2 32 32 1 nil nil) -2)
+      (expect-status st "free reused" (mt-free cx h2) 0)
+      (expect-status st "double free" (mt-free cx h2) -6))))
+
+;; Zero-size buffers, NULL out / ctx contracts, K == 0 GEMM zero fill and overflow guards.
+(def- pool-zero-and-overflow ((st int) (cx int) (b int)) -> bool (!io !ffi)
+  (let* ((az (alloc-h cx 0)) (hz (at az 1)) (hp (buf 1 8)) (nfo (buf 9 8)) (nm (buf 128 1)))
+    (expect-status st "alloc 0" (at az 0) 0)
+    (expect-status st "zero upload" (mt-upload cx hz 0 0) 0)
+    (expect-status st "zero-size OOB" (mt-upload cx hz b 1) -2)
+    (expect-status st "zero-dim op" (mt-gemm cx 0 hz hz hz 0 0 0 nil nil) 0)
+    (expect-status st "free zero" (mt-free cx hz) 0)
+    (expect-status st "alloc NULL out" (mt-alloc cx 16 0) -2)
+    (expect-status st "alloc NULL ctx" (mt-alloc 0 16 hp) -2)
+    (expect-status st "info NULL" (mt-info 0 nfo nm 128) -2)
+    (unbuf hp 1 8) (unbuf nfo 9 8) (unbuf nm 128 1))
+  (let* ((c (buf 6 4)) (zref (buf 6 8)) (_f (each 0 6 (lambda ((i i64)) -> any (wf c i 7.0)))) (hc (gnew st c 24)))
+    (expect-status st "gemm K=0" (mt-gemm cx 0 hc hc hc 2 3 0 nil nil) 0)
+    (gget st hc c 24)
+    (check-arr st "gemm K=0 zero fill" c zref 0 6 0.0 0.0)
+    (expect-status st "swiglu n=UINT32_MAX" (mt-swiglu cx hc hc hc 4294967295) -7)
+    (let ((he (gnew st c 24)) (hid (gnew st 0 8)))
+      (expect-status st "embed V=D=2^31 T=1 byte-size overflow" (mt-embed cx he hid hc 1 2147483648 2147483648 0) -7)
+      (expect-status st "embed V=D=2^31 T=1 i64 ids byte-size overflow"
+                     (mt-embed cx he hid hc 1 2147483648 2147483648 2) -7)
+      (gfree st he) (gfree st hid))
+    (gfree st hc)
+    (unbuf c 6 4) (unbuf zref 6 8)))
+
+;; 512 alloc / free cycles over 8 size classes stay bounded and leak nothing; pool_trim empties the pool.
+(def- pool-churn ((st int) (cx int)) -> bool (!io !ffi)
+  (each 0 64 (lambda ((it i64)) -> any
+               (let ((hs (pool-alloc8 st 0 nil)))
+                 (each 0 8 (lambda ((i i64)) -> any (gfree st (nth i hs)))))))
+  (let ((i1 (info cx)))
+    (expect-status st "info" (at i1 0) 0)
+    (tick st)
+    (if (and (= (at i1 4) 0) (= (at i1 5) 0)) nil (fail-msg st "pool_churn" "leaked live handles/bytes"))
+    (if (= (at i1 6) 0) (fail-msg st "pool_churn" "expected cached buffers before trim") nil))
+  (expect-status st "pool_trim" (mt-pool-trim cx) 0)
+  (let ((i2 (info cx)))
+    (expect-status st "info" (at i2 0) 0)
+    (tick st)
+    (if (and (= (at i2 6) 0) (= (at i2 7) 0)) nil (fail-msg st "pool_trim" "pool not empty")))
+  (expect-status st "pool_trim NULL" (mt-pool-trim 0) -2))
+
+;; Allocates the 8 size classes 64 << i.
+(def- pool-alloc8 ((st int) (i i64) (acc (list int))) -> (list int) (!io !ffi)
+  (if (fx>= i 8) (reverse acc) (pool-alloc8 st (fx+ i 1) (cons (gnew st 0 (fxshl 64 i)) acc))))
+
+;; Buffer pool, handle accounting and error contracts (Metal only).
+(def- test-pool-and-errors ((st int)) -> bool (!io !ffi)
+  (let ((cx (ctx st)))
+    (if (= cx 0)
+      nil
+      (let ((mark (fails st)) (b (buf 64 1)))
+        (pool-handles st cx b)
+        (pool-zero-and-overflow st cx b)
+        (pool-churn st cx)
+        (unbuf b 64 1)
+        (section st mark "buffer pool reuse/generations, pool_trim, stale/forged/OOB/zero-size handle contracts")))))
+
+;; -------------------------------------------------------------------------------------------------
+;; 9. Benchmarks (--bench)
+;; -------------------------------------------------------------------------------------------------
+
+;; Seconds since an arbitrary monotonic origin.
+(def- now-s () -> f64 !io (f64/ (f64 (sys-time-ns)) 1e9))
+
+;; One benchmark line: Metal vs NEON time, throughput and speedup.
+(def- bench-line ((what str) (tm f64) (tn f64) (work f64) (unit str)) -> bool !io
+  (print (cat "[BENCH] " what " metal " (str (f64* tm 1e3)) " ms " (str (f64* (f64/ work tm) 1e-9)) " " unit
+              " | neon " (str (f64* tn 1e3)) " ms " (str (f64* (f64/ work tn) 1e-9)) " " unit
+              " | speedup " (str (f64/ tn tm)) "x")))
+
+;; Mean seconds of iters runs of f.
+(def- timed ((iters i64) (f (fn () any (!io !ffi)))) -> f64 (!io !ffi)
+  (let ((t0 (now-s))) (each 0 iters (lambda ((i i64)) -> any (f))) (f64/ (f64- (now-s) t0) (f64 iters))))
+
+;; Times Metal gemm_f32 and gemm_f16 (simdgroup path when sg) at n^3; returns #(f32-seconds f16-seconds).
+(def- bench-gemm-metal ((st int) (sg bool) (n i64) (hs any)) -> any (!io !ffi)
+  (let ((cx (ctx st)))
+    (if sg nil (mt-set-sg cx nil))
+    (expect-status st "bench gemm_f32" (mt-gemm cx 0 (at hs 0) (at hs 1) (at hs 2) n n n nil nil) 0)
+    (let ((t32 (timed 10 (lambda () -> any (mt-gemm cx 0 (at hs 0) (at hs 1) (at hs 2) n n n nil nil)))))
+      (expect-status st "bench gemm_f16" (mt-gemm cx 1 (at hs 3) (at hs 4) (at hs 5) n n n nil nil) 0)
+      (vec t32 (timed 10 (lambda () -> any (mt-gemm cx 1 (at hs 3) (at hs 4) (at hs 5) n n n nil nil)))))))
+
+;; GEMM benchmark at n^3: simdgroup_matrix and 16x16 tiles (f32 + f16) vs NEON f32.
+(def- bench-gemm ((st int) (n i64)) -> bool (!io !ffi)
+  (let* ((nn (fx* n n)) (a (buf nn 4)) (b (buf nn 4)) (c (buf nn 4)) (ah (buf nn 2)) (bh (buf nn 2)) (cx (ctx st)))
+    (fill-rand st a nn 1.0)
+    (fill-rand st b nn 1.0)
+    (each 0 nn (lambda ((i i64)) -> any (ffi-write-u16 ah (fx* 2 i) (f16-of (rf a i))) (ffi-write-u16 bh (fx* 2 i) (f16-of (rf b i)))))
+    (let* ((hs (vec (gnew st a (fx* 4 nn)) (gnew st b (fx* 4 nn)) (gnew st 0 (fx* 4 nn)) (gnew st ah (fx* 2 nn))
+                    (gnew st bh (fx* 2 nn)) (gnew st 0 (fx* 2 nn))))
+           (have-sg (fx= (mt-set-sg cx t) 0))
+           (sgt (if have-sg (bench-gemm-metal st t n hs) (vec 0.0 0.0)))
+           (sct (bench-gemm-metal st nil n hs))
+           (_r (if have-sg (mt-set-sg cx t) 0))
+           (tn (timed (if (fx>= n 1024) 2 5) (lambda () -> any (nn-gemm a b c n n n nil nil))))
+           (fl (f64* 2.0 (f64* (f64 n) (f64* (f64 n) (f64 n))))) (shape (cat (str n) "x" (str n) "x" (str n))))
+      (if have-sg
+        (progn
+          (bench-line (cat "gemm_f32 " shape " simdgroup_matrix") (at sgt 0) tn fl "GFLOPS")
+          (bench-line (cat "gemm_f16 " shape " simdgroup_matrix") (at sgt 1) tn fl "GFLOPS")
+          (print (cat "[BENCH] simdgroup_matrix speedup over 16x16 tiles at " (str n) "^3: f32 " (str (f64/ (at sct 0) (at sgt 0)))
+                      "x, f16 " (str (f64/ (at sct 1) (at sgt 1))) "x")))
+        nil)
+      (bench-line (cat "gemm_f32 " shape " 16x16 tiles") (at sct 0) tn fl "GFLOPS")
+      (bench-line (cat "gemm_f16 " shape " 16x16 (vs neon f32)") (at sct 1) tn fl "GFLOPS")
+      (each 0 6 (lambda ((i i64)) -> any (gfree st (at hs i)))))
+    (unbuf a nn 4) (unbuf b nn 4) (unbuf c nn 4) (unbuf ah nn 2) (unbuf bh nn 2)))
+
+;; Q8_0 / Q4_G32 GEMV benchmark at the Llama-3-8B decode shapes (bandwidth in GB/s).
+(def- bench-quant ((st int) (nn i64) (kk i64)) -> bool (!io !ffi)
+  (let* ((gs 32) (ng (fx/ kk gs)) (nk (fx* nn kk)) (a (buf kk 4)) (s8 (buf nn 4)) (s4 (buf (fx* nn ng) 4)) (y (buf nn 4))
+         (w8 (buf nk 1)) (w4 (buf (fx/ nk 2) 1)) (cx (ctx st)))
+    (fill-rand st a kk 1.0)
+    (fill-rand st s8 nn 0.01)
+    (fill-rand st s4 (fx* nn ng) 0.01)
+    (each 0 nk (lambda ((i i64)) -> any (ffi-write-u8 w8 i (fxand (fx- (to-i64 (u64-rem (u64-shr (rng-next st) 32) 255)) 127) 255))))
+    (each 0 (fx/ nk 2) (lambda ((i i64)) -> any (ffi-write-u8 w4 i (u64-shr (rng-next st) 56))))
+    (let* ((ha (gnew st a (fx* 4 kk))) (hw8 (gnew st w8 nk)) (hs8 (gnew st s8 (fx* 4 nn))) (hy (gnew st 0 (fx* 4 nn)))
+           (hw4 (gnew st w4 (fx/ nk 2))) (hs4 (gnew st s4 (fx* 4 (fx* nn ng))))
+           (_w8 (expect-status st "bench q8_0" (mt-q8 cx ha hw8 hs8 hy nn kk) 0))
+           (tm8 (timed 20 (lambda () -> any (mt-q8 cx ha hw8 hs8 hy nn kk))))
+           (tn8 (timed 20 (lambda () -> any (nn-q8 a w8 s8 y nn kk))))
+           (_w4 (expect-status st "bench q4_g32" (mt-q4 cx ha hw4 hs4 hy nn kk gs) 0))
+           (tm4 (timed 20 (lambda () -> any (mt-q4 cx ha hw4 hs4 hy nn kk gs))))
+           (tn4 (timed 20 (lambda () -> any (nn-q4 a w4 s4 y nn kk gs)))))
+      (bench-line (cat "q8_0_gemv N=" (str nn) " K=" (str kk)) tm8 tn8 (f64 (fx+ nk (fx+ (fx* kk 4) (fx* nn 8)))) "GB/s")
+      (bench-line (cat "q4_g32_gemv N=" (str nn) " K=" (str kk)) tm4 tn4
+                  (f64 (fx+ (fx/ nk 2) (fx+ (fx* kk 4) (fx+ (fx* 4 (fx* nn ng)) (fx* nn 4))))) "GB/s")
+      (gfree st ha) (gfree st hw8) (gfree st hs8) (gfree st hy) (gfree st hw4) (gfree st hs4))
+    (unbuf a kk 4) (unbuf s8 nn 4) (unbuf s4 (fx* nn ng) 4) (unbuf y nn 4) (unbuf w8 nk 1) (unbuf w4 (fx/ nk 2) 1)))
+
+;; Visible (query, key) pairs of a causal shape.
+(def- visible-keys ((sh any) (qi i64) (acc i64)) -> i64
+  (if (fx>= qi (at sh 3)) acc (visible-keys sh (fx+ qi 1) (fx+ acc (sdpa-k-limit sh qi)))))
+
+;; Llama-3-8B attention benchmark: H=32, Hkv=8, D=128, causal, at the given Sq / Sk.
+(def- bench-sdpa ((st int) (sq i64) (sk i64)) -> bool (!io !ffi)
+  (let* ((sh (sdpa-shape 1 32 8 sq sk 128 0.08838834764831845 t)) (nq (fx* 32 (fx* sq 128))) (nkv (fx* 8 (fx* sk 128)))
+         (q (buf nq 4)) (k (buf nkv 4)) (v (buf nkv 4)) (o (buf nq 4)) (cx (ctx st)))
+    (fill-rand st q nq 1.0)
+    (fill-rand st k nkv 1.0)
+    (fill-rand st v nkv 1.0)
+    (let* ((hq (gnew st q (fx* 4 nq))) (hk (gnew st k (fx* 4 nkv))) (hv (gnew st v (fx* 4 nkv))) (ho (gnew st 0 (fx* 4 nq)))
+           (_w (expect-status st "bench sdpa" (mt-sdpa cx hq hk hv ho 1 32 8 sq sk 0 128 (at sh 6) t) 0))
+           (tm (timed (if (fx= sq 1) 50 5) (lambda () -> any (mt-sdpa cx hq hk hv ho 1 32 8 sq sk 0 128 (at sh 6) t))))
+           (tn (timed 1 (lambda () -> any (neon-sdpa sh q k v o)))))
+      (bench-line (cat "sdpa H=32 Hkv=8 Sq=" (str sq) " Sk=" (str sk) " D=128") tm tn
+                  (f64* 4.0 (f64* 32.0 (f64* (f64 (visible-keys sh 0 0)) 128.0))) "GFLOPS")
+      (if (fx= sq 1)
+        (bench-line (cat "sdpa decode Sq=1 Sk=" (str sk) " K/V stream") tm tn (f64* 2.0 (f64* 8.0 (f64* (f64 sk) 512.0))) "GB/s")
+        nil)
+      (gfree st hq) (gfree st hk) (gfree st hv) (gfree st ho))
+    (unbuf q nq 4) (unbuf k nkv 4) (unbuf v nkv 4) (unbuf o nq 4)))
+
+;; All benchmarks (device line, GEMM 512 / 1024 / 2048, quant decode projections, decode + prefill attention).
+(def- run-bench ((st int)) -> bool (!io !ffi)
+  (let ((i (info (ctx st))))
+    (if (fx= (at i 0) 0)
+      (print (cat "[BENCH] device: " (at i 10) " (unified=" (str (at i 8)) ", maxBuffer=" (str (u64-shr (at i 9) 20))
+                  " MiB, neon_dotprod=" (str (nn-dotprod)) ", simdgroup_matrix=" (str (at i 1)) ")"))
+      nil))
+  (bench-gemm st 512)
+  (bench-gemm st 1024)
+  (bench-gemm st 2048)
+  (bench-quant st 4096 4096)
+  (bench-quant st 14336 4096)
+  (bench-sdpa st 1 2048)
+  (bench-sdpa st 128 1024))
+
+;; -------------------------------------------------------------------------------------------------
+;; 10. Entrypoint
+;; -------------------------------------------------------------------------------------------------
+
+;; Writes rt_metal_msl_source() to path; returns the exit code.
+(def- dump-msl ((path str)) -> i64 (!io !fs !ffi)
+  (let* ((p (mt-msl)) (src (if (= p 0) "" (ffi-read-str p (c-strlen p)))))
+    (write-file path src)
+    (print (cat "MSL_DUMPED " (str (len src)) " bytes, " (str (mt-kcount)) " kernels -> " path))
+    0))
+
+;; Initialises the Metal device when available (fatal on a failed init of an available device).
+(def- init-metal ((st int)) -> bool (!io !ffi)
+  (if (fx= (mt-available) 1)
+    (let* ((cp (buf 1 8)) (e (buf 512 1)) (s (mt-init cp e 512)) (c (ffi-read-u64 cp 0)) (msg (rstr e)))
+      (unbuf cp 1 8) (unbuf e 512 1)
+      (if (or (not (fx= s 0)) (= c 0)) (die "rt_metal_init" msg) nil)
+      (ffi-write-u64 st 24 c)
+      (let ((i (info c)))
+        (if (fx= (at i 0) 0)
+          (print (cat "[INFO] Metal device: " (at i 10) " (simdgroup_matrix=" (str (at i 1)) " enabled=" (str (at i 2)) ", "
+                      (str (mt-kcount)) " kernels)"))
+          nil))
+      t)
+    (progn (print "[INFO] No Metal device: running CPU reference + NEON parity checks only") nil)))
+
+;; Runs every section, the optional benchmarks and the exit handle audit; returns the exit code.
+(def- run-all ((st int) (bench bool)) -> i64 (!io !ffi)
+  (let ((have (init-metal st)))
+    (test-f16-host st)
+    (test-gemm-gemv-all st)
+    (test-quant-all st)
+    (test-elementwise-all st)
+    (test-sdpa-all st)
+    (test-decode-ops-all st)
+    (test-sg-gemm-all st)
+    (test-pool-and-errors st)
+    (if (and (not (= (ctx st) 0)) bench (fx= (fails st) 0)) (run-bench st) nil)
+    (if (= (ctx st) 0)
+      nil
+      (let ((live (mt-active (ctx st))))
+        (tick st)
+        (if (= live 0) nil (fail-msg st "rt_metal_active_handles" (cat (str live) " at exit")))
+        (mt-destroy (ctx st))
+        (ffi-write-u64 st 24 0)))
+    (print (cat "[SUMMARY] checks=" (str (ffi-read-i64 st 0)) " failures=" (str (fails st)) " metal=" (if have "live" "skipped")))
+    (cond
+      ((not (fx= (fails st) 0)) 1)
+      ((not have) (print "METAL_SKIP_NO_DEVICE: rt_metal_is_available() == false; GPU kernel checks skipped") 0)
+      (t (print "M13_METAL_FULL_DRIVER_PASSED") 0))))
+
+;; Parses [--bench] [--dump-msl PATH]: #(mode arg) with mode 'run / 'dump / 'usage.
+(def- parse-args ((args (list str)) (bench bool)) -> any
+  (cond
+    ((null args) (vec 'run bench))
+    ((equal (car args) "--bench") (parse-args (cdr args) t))
+    ((and (equal (car args) "--dump-msl") (not (null (cdr args)))) (vec 'dump (car (cdr args))))
+    (t (vec 'usage nil))))
+
+;; Entry: seed the xorshift64 state (0x9E3779B97F4A7C15) and dispatch.
+(def main () -> i64 (!io !fs !ffi)
+  (let ((pa (parse-args (cdr (sys-argv)) nil)))
+    (cond
+      ((eq (at pa 0) 'dump) (dump-msl (at pa 1)))
+      ((eq (at pa 0) 'usage) (print-err "usage: m13_metal_full_driver [--bench] [--dump-msl PATH]") 2)
+      (t (let ((st (buf 8 8)))
+           (ffi-write-u64 st 16 11400714819323198485)
+           (let ((rc (run-all st (at pa 1)))) (unbuf st 8 8) rc))))))
