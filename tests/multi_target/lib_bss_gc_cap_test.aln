@@ -601,6 +601,9 @@
                 (t (vec (at r 0) (put st0 nm (at r 0)))))))
            ((eq op 'let) (eval-as-let (car as) (cdr as) st))
            ((eq op 'let*) (eval-as-let (car as) (cdr as) st))
+           ((eq op '$x8)
+            (let ((bs (x8-pairs-to-let (car as) nil)))
+              (if (eq bs 'odd) (vec -1 (put st "__err" "odd-x8-binds")) (eval-as-let bs (cdr as) st))))
            ((eq op 'progn) (eval-as-seq as st))
            ((eq op 'if)
             (let* ((rc (eval-as-expr (car as) st))
@@ -650,6 +653,13 @@
          (cond ((has st1 "__err") (vec -1 st1))
                ((at r 0) (eval-as-land (cdr es) st1))
                (t (vec nil st1)))))))
+
+;; Expand Alien-S `$x8` flat binding list `(k1 v1 k2 v2 ...)` into `((k1 i64 v1) ...)`, or `'odd` on odd length.
+(def- x8-pairs-to-let ((xs any) (acc any)) -> any
+  (cond
+    ((null xs) (reverse acc))
+    ((not (and (pairp xs) (pairp (cdr xs)))) 'odd)
+    (t (x8-pairs-to-let (cdr (cdr xs)) (cons (list (car xs) 'i64 (car (cdr xs))) acc)))))
 
 ;; Evaluate an Alien-S `let`/`let*` binding list, rejecting lexical shadowing (so inner bindings cannot mask outer reads)
 ;; and restoring inner-only bindings after the body finishes.
