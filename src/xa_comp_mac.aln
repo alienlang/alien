@@ -632,7 +632,7 @@
 
 ;; Builtin table partition for `fd-*` file descriptor I/O builtins.
 (def- xa-builtin-info-fd (name)
-  (xa-bi-tbl name " fd-open:3 fd-close:1 fd-size:1 fd-pread:3 fd-pwrite:3 fd-write-append:2 fd-pread-u8:3 fd-pwrite-u8:5 fd-pwrite-u8-slice:5:rt_b_fd_pwrite_u8:rt_clo_fd_pwrite_u8_slice fd-fdatasync:1 fd-ftruncate:2 fd-fallocate:3 fd-fallocate-keep-size:3 fd-fsync-dir:1 fd-flock:2 fd-mmap-ro:3 fd-munmap:1 fd-mmap-len:1 fd-mmap-read-u8:3 fd-mmap-read-i64:2 fd-mmap-read-i64-vec:3 fd-mmap-read-f64-vec:3 fd-mmap-read-i32-vec:3 fd-mmap-read-f32-vec:3 "))
+  (xa-bi-tbl name " fd-open:3 fd-openat:4 fd-unlinkat:3 fd-fstat:1 fd-close:1 fd-size:1 fd-pread:3 fd-pwrite:3 fd-write-append:2 fd-pread-u8:3 fd-pwrite-u8:5 fd-pwrite-u8-slice:5:rt_b_fd_pwrite_u8:rt_clo_fd_pwrite_u8_slice fd-fdatasync:1 fd-ftruncate:2 fd-fallocate:3 fd-fallocate-keep-size:3 fd-fsync-dir:1 fd-flock:2 fd-mmap-ro:3 fd-munmap:1 fd-mmap-len:1 fd-mmap-read-u8:3 fd-mmap-read-i64:2 fd-mmap-read-i64-vec:3 fd-mmap-read-f64-vec:3 fd-mmap-read-i32-vec:3 fd-mmap-read-f32-vec:3 "))
 
 ;; Builtin table partition (`m*`): HAMT map, actor monitor, mmap, and list member ops.
 (def- xa-builtin-info-m (name)
@@ -656,7 +656,7 @@
 
 ;; Builtin table partition (`sy*`): symbol conversions and Linux filesystem/process syscalls.
 (def- xa-builtin-info-sy (name)
-  (xa-bi-tbl name " sym:1 symbolp:1 symbol-to-string:1 sys-argv:0 sys-stat:1 sys-random-bytes:1 sys-lstat:1 sys-eaccess-x:1 sys-eaccess-x-status:1 sys-readlink:1 sys-getcwd:0 sys-mkdir:1 sys-rename:2 sys-unlink:1 sys-time-ns:0 sys-wall-seconds:0 sys-readdir:1 sys-exec:2 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 sys-fd-read-bytes:2 sys-fd-write-bytes:4 "))
+  (xa-bi-tbl name " sym:1 symbolp:1 symbol-to-string:1 sys-argv:0 sys-stat:1 sys-random-bytes:1 sys-lstat:1 sys-eaccess-x:1 sys-eaccess-x-status:1 sys-readlink:1 sys-getcwd:0 sys-mkdir:1 sys-rename:2 sys-rename-noreplace:2 sys-rename-exchange:2 sys-unlink:1 sys-time-ns:0 sys-wall-seconds:0 sys-readdir:1 sys-exec:2 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 sys-fd-read-bytes:2 sys-fd-write-bytes:4 "))
 
 ;; Builtin table partition (`sl*`): zero-copy string slice primitives.
 (def- xa-builtin-info-sl (name)
