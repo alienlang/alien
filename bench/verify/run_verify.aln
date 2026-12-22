@@ -12835,7 +12835,11 @@
              "extracted_huff_gap_valid_kraft_complete" "canonical_ranks_disjoint" "disjoint_slots_implies_prefix_free"
              "extracted_pack_tab3_word_sound" "pack_tab3_slot_exact"
              "huff_shifted_cursor_and_sentinel_exact" "huff_split_tab2_meta2_pack_exact"
-             "quad4_u32_pair_exact" "extracted_bits_at_zero_returns_zero")))
+             "quad4_u32_pair_exact" "extracted_bits_at_zero_returns_zero"
+             "extracted_quad4_x1_nb_floor_safe" "extracted_quad4_x1_nb_neg_zero"
+             "extracted_wbt_rodata_bijection_and_bounds" "wbt_rodata_entry_pack_exact"
+             "extracted_fse_hi_sentinel_and_mask_disjoint" "extracted_tab3_burst_lane_disjoint"
+             "extracted_normalized_fast_sc_zero_run_bit_budget")))
     ((equal label "ZstdSeqFrameProof.lean")
      (rv-prefix-names "ZstdSeqFrameProof."
        (list "window_size_exact_and_bounds" "window_size_monotone" "window_size_aval_bridge"
