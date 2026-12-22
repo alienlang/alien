@@ -50,9 +50,7 @@
   ;; Maximum simultaneous handles held inside one FfiSlotTable (4 on Web per storage design section 8; 64 native).
   (def- ADM-MAX-HANDLES () -> i64 64)
 
-  ;; Slot lifecycle states.
-  (def- ADM-SLOT-FREE () -> i64 0)
-  ;; Handle ready for adm_exec.
+  ;; Slot lifecycle states: handle ready for adm_exec.
   (def ADM-SLOT-IDLE () -> i64 1)
   ;; Handle holding an encoded ADMR response awaiting adm_read_response.
   (def ADM-SLOT-PENDING () -> i64 2)

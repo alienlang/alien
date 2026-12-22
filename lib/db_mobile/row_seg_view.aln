@@ -111,9 +111,6 @@
   ;; True iff view uses lazy 64 KiB block-CRC verification.
   (def rowsegview-is-lazy-p ((view RowSegView)) -> bool (vv/vv-is-lazy-p (rowsegview-vv view)))
 
-  ;; Segment key bound to a lazy RowSegView, or "" for eager views.
-  (def- rowsegview-seg-key ((view RowSegView)) -> str (vv/vv-seg-key (rowsegview-vv view)))
-
   ;; Opaque VerifiedSegId bound to a lazy RowSegView, or nil for eager views.
   (def rowsegview-id ((view RowSegView)) -> (? vv/VerifiedSegId) (vv/vv-id (rowsegview-vv view)))
 
@@ -143,12 +140,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Canonical Row-Value Payload Sizing & ADRS v2 Sniff
   ;; ---------------------------------------------------------------------------
-
-  ;; True iff ext-bytes raw starts with the ADRS v2 header magic and version=2 (O(1) sniff).
-  (def- adrs-v2-payload-ext-p ((raw ext-bytes)) -> bool
-    (and (fx>= (ext-bytes-len raw) (ADRS-V2-HEADER-BYTES))
-         (ext-bytes-eq-str-at raw 0 "ADRS")
-         (fx= (ext-bytes-u32-at raw 4) (ADRS-V2-VERSION))))
 
   ;; True iff raw starts with the ADRS v2 header magic and version=2 (O(1) sniff).
   (def adrs-v2-payload-p ((raw str)) -> bool
@@ -871,11 +862,6 @@
            (let* ((m1 (apply-tombs-loop (map-keys tombs) base))
                   (m2 (apply-delta-loop (map-keys delta) delta m1)))
              (vv/make-vblkresult (vv/vblkresult-vcache rm) (vv/vblkresult-dirty rm) nil (res/Ok m2))))))))
-
-  ;; Compatibility wrapper for eager views: materialize overlay.
-  (def- row-seg-materialize-overlay ((view (? RowSegView)) (tid i64) (delta (map i64 dbt/DbRow))
-                                    (tombs (map i64 bool))) -> (res/Result (map i64 dbt/DbRow) cd/CodecErr)
-    (vv/vblkresult-val (row-seg-materialize-overlay-vcache view tid delta tombs (empty-eager-vc))))
 
   ;; Collect ascending keys in [lo-pk, hi-pk] from ascending ks, preserving ascending order in O(n) (100% tail-recursive).
   (def- filter-keys-in-range ((ks (list i64)) (lo-pk i64) (hi-pk i64) (acc (list i64))) -> (list i64)

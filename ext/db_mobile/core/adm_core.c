@@ -11,6 +11,15 @@
 #include "adm_apple_hooks.h"
 #include "adm_leaf_s.h"
 
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__ELF__)
+__asm__(".hidden adm_s_stk_get\n.hidden adm_s_pack32\n.hidden adm_s_copy_at\n"
+        ".hidden adm_s_put_mv_int\n.hidden adm_s_put_mv_span\n.hidden adm_s_skip_cstr64_list\n"
+        ".hidden adm_s_cstr_eq\n.hidden adm_s_fnv1a\n.hidden adm_s_rd_i64_into\n"
+        ".hidden adm_s_rd_bool_into\n.hidden adm_s_rd_list_cnt\n.hidden adm_s_mv_skip_one\n"
+        ".hidden adm_s_parse_open_select_seg\n.hidden adm_s_parse_open_select_logs\n"
+        ".hidden adm_s_p32\n.hidden adm_s_p64\n.hidden adm_s_mv_skip_ptr");
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -40,33 +49,12 @@ extern int64_t adm_range_r1(int64_t h, int64_t tid, int64_t lo, int64_t hi, int6
 extern int64_t adm_load_ext_r1(int64_t h, const void *name_ptr, int64_t name_len, int64_t slot_tok, void *dst_ptr, int64_t cap);
 extern int64_t adm_ckpt_attach_ext_r1(int64_t h, const void *name_ptr, int64_t name_len, int64_t slot_tok, void *dst_ptr, int64_t cap);
 extern int64_t adm_close_r1(int64_t h);
-__attribute__((weak)) int64_t adm_vec_bind_incarnation_r1(int64_t h, int64_t inc_id) {
-    (void)h; (void)inc_id;
-    return ADM_ABI_ERR_VEC_STUB;
-}
-__attribute__((weak)) int64_t adm_vec_reopen_ext_r1(int64_t h, const void *meta_ptr, int64_t meta_len,
-                                                    int64_t slot_tok, void *dst_ptr, int64_t cap) {
-    (void)h; (void)meta_ptr; (void)meta_len; (void)slot_tok; (void)dst_ptr; (void)cap;
-    return ADM_ABI_ERR_VEC_STUB;
-}
-__attribute__((weak)) int64_t adm_vec_reopen_heap_r1(int64_t h, const void *meta_ptr, int64_t meta_len,
-                                                     const void *raw_ptr, int64_t raw_len,
-                                                     void *dst_ptr, int64_t cap) {
-    (void)h; (void)meta_ptr; (void)meta_len; (void)raw_ptr; (void)raw_len; (void)dst_ptr; (void)cap;
-    return ADM_ABI_ERR_VEC_STUB;
-}
-__attribute__((weak)) int64_t adm_vec_rebuild_r1(int64_t h, int64_t sid, void *dst_ptr, int64_t cap) {
-    (void)h; (void)sid; (void)dst_ptr; (void)cap;
-    return ADM_ABI_ERR_VEC_STUB;
-}
-__attribute__((weak)) int64_t adm_vec_drop_r1(int64_t h, int64_t sid, void *dst_ptr, int64_t cap) {
-    (void)h; (void)sid; (void)dst_ptr; (void)cap;
-    return ADM_ABI_ERR_VEC_STUB;
-}
-__attribute__((weak)) int64_t adm_vec_export_r1(int64_t h, int64_t sid, void *dst_ptr, int64_t cap) {
-    (void)h; (void)sid; (void)dst_ptr; (void)cap;
-    return ADM_ABI_ERR_VEC_STUB;
-}
+__attribute__((weak)) int64_t adm_vec_bind_incarnation_r1(int64_t h, int64_t inc_id) { (void)h; (void)inc_id; return ADM_ABI_ERR_VEC_STUB; }
+__attribute__((weak)) int64_t adm_vec_reopen_ext_r1(int64_t h, const void *m, int64_t ml, int64_t t, void *d, int64_t c) { (void)h; (void)m; (void)ml; (void)t; (void)d; (void)c; return ADM_ABI_ERR_VEC_STUB; }
+__attribute__((weak)) int64_t adm_vec_reopen_heap_r1(int64_t h, const void *m, int64_t ml, const void *r, int64_t rl, void *d, int64_t c) { (void)h; (void)m; (void)ml; (void)r; (void)rl; (void)d; (void)c; return ADM_ABI_ERR_VEC_STUB; }
+__attribute__((weak)) int64_t adm_vec_rebuild_r1(int64_t h, int64_t sid, void *d, int64_t c) { (void)h; (void)sid; (void)d; (void)c; return ADM_ABI_ERR_VEC_STUB; }
+__attribute__((weak)) int64_t adm_vec_drop_r1(int64_t h, int64_t sid, void *d, int64_t c) { (void)h; (void)sid; (void)d; (void)c; return ADM_ABI_ERR_VEC_STUB; }
+__attribute__((weak)) int64_t adm_vec_export_r1(int64_t h, int64_t sid, void *d, int64_t c) { (void)h; (void)sid; (void)d; (void)c; return ADM_ABI_ERR_VEC_STUB; }
 extern int32_t alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);
 extern int32_t alien_ext_bytes_va_release(uint64_t res_id);
 extern int32_t alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);
@@ -191,41 +179,11 @@ static inline void adm_cpu_pause(void) {
 #define ADM_ADMR_STATUS_BUSY          913u
 #define ADM_ADMR_STATUS_CORRUPT       914u
 
-typedef enum AdmDbState {
-    ADM_DB_LIVE = 0,
-    ADM_DB_CLOSING = 1,
-    ADM_DB_DRAINING = 2,
-    ADM_DB_DRAINED = 3,
-    ADM_DB_CLOSED = 4,
-    ADM_DB_POISONED = 5
-} AdmDbState;
-
-typedef struct AdmObsSet {
-    char (*items)[64];
-    uint32_t cnt, cap;
-    uint32_t *ht;    /* open-addressed 1-based indices into items (0 = empty) */
-    uint32_t ht_cap; /* power of 2 */
-} AdmObsSet;
-
-typedef struct AdmSealSegEntry {
-    char name[64];
-    int64_t kind;
-    uint64_t expected_len;
-} AdmSealSegEntry;
-
-typedef struct AdmMappedSegEntry {
-    uint8_t map_kind; /* 0 = manifest seg, 1 = vec import copy, 2 = vec import external */
-    char name[96];
-    char stage_name[96];
-    int64_t sid;
-    size_t byte_len;
-    int64_t slot_tok;
-} AdmMappedSegEntry;
-
-typedef struct AdmVecHeapEntry {
-    int64_t sid;
-    uint64_t retained_bytes;
-} AdmVecHeapEntry;
+typedef enum AdmDbState { ADM_DB_LIVE = 0, ADM_DB_CLOSING = 1, ADM_DB_DRAINING = 2, ADM_DB_DRAINED = 3, ADM_DB_CLOSED = 4, ADM_DB_POISONED = 5 } AdmDbState;
+typedef struct AdmObsSet { char (*items)[64]; uint32_t cnt, cap, *ht, ht_cap; } AdmObsSet;
+typedef struct AdmSealSegEntry { char name[64]; int64_t kind; uint64_t expected_len; } AdmSealSegEntry;
+typedef struct AdmMappedSegEntry { uint8_t map_kind; char name[96], stage_name[96]; int64_t sid; size_t byte_len; int64_t slot_tok; } AdmMappedSegEntry;
+typedef struct AdmVecHeapEntry { int64_t sid; uint64_t retained_bytes; } AdmVecHeapEntry;
 
 struct AdmDbHandle {
     AdmShell *shell;
@@ -238,75 +196,36 @@ struct AdmDbHandle {
     void *dur_lost_ctx;
     uint32_t dur_cb_inflight;
     pthread_t dur_cb_tid;
-
-    /* Per-handle serialization mutex (recursive so trap drain on the trapping
-     * host thread never self-deadlocks; strict order: op_mu -> adm_mu / call_mu -> q_mu). */
     pthread_mutex_t op_mu;
-
-    /* Storage-command pump state populated during adm_db_open. */
     int32_t dur_mode;
-    uint64_t active_log_seq;
+    uint64_t active_log_seq, appended_lsn, flushed_lsn, next_ckpt_id;
     char active_log_name[64];
-    uint64_t appended_lsn;
-    uint64_t flushed_lsn;
-    uint64_t next_ckpt_id;
     bool has_more_obsolete;
     AdmObsSet retry_obs;
-
-    /* Reusable response scratch buffer to avoid per-call malloc churn. */
-    uint8_t *scratch_buf;
-    size_t scratch_cap;
-
-    /* Committed pump response preserved when caller supplied undersized resp_cap. */
-    uint8_t *pending_pump_resp;
-    size_t pending_pump_len;
-
-    /* Opt-in ADME v1 sealing state (active only when opened via adm_db_open_sealed). */
-    bool sealed;
-    bool scratch_sensitive;
+    uint8_t *scratch_buf, *pending_pump_resp;
+    size_t scratch_cap, pending_pump_len;
+    bool sealed, scratch_sensitive;
     int64_t seal_kr;
-    uint64_t manifest_gen;
-    uint64_t active_log_offset;
+    uint64_t manifest_gen, active_log_offset;
     uint8_t active_log_salt[ADM_SEAL_SALT_BYTES];
-    struct AdmSealLogEntry {
-        uint64_t seq;
-        uint8_t salt[ADM_SEAL_SALT_BYTES];
-        uint64_t first_lsn;
-        uint64_t replay_end_lsn;
-    } seal_logs[ADM_MAX_LOGS];
-    uint32_t seal_log_count;
+    struct AdmSealLogEntry { uint64_t seq; uint8_t salt[ADM_SEAL_SALT_BYTES]; uint64_t first_lsn, replay_end_lsn; } seal_logs[ADM_MAX_LOGS];
+    uint32_t seal_log_count, seal_seg_count, seal_seg_cap;
     AdmSealSegEntry *seal_segs;
-    uint32_t seal_seg_count;
-    uint32_t seal_seg_cap;
-
-    /* R2 POSIX mmap ext-bytes host state (active only in R1 direct mode when mmap_enabled). */
-    bool mmap_active;
-    bool vec_api_supported;
+    bool mmap_active, vec_api_supported;
     int32_t mmap_override;
-    uint64_t db_incarnation_tag;
-    uint64_t vec_import_seq;
+    uint64_t db_incarnation_tag, vec_import_seq;
     AdmMappedSegEntry *mapped_segs;
     uint32_t mapped_seg_cap;
     _Atomic uint32_t mapped_seg_count;
-    /* Per-SID heap-fallback vector memory accounting (Sol #4). */
     AdmVecHeapEntry *vec_heap_sids;
-    uint32_t vec_heap_count;
-    uint32_t vec_heap_cap;
-    uint64_t vec_heap_retained_bytes;
-    uint64_t vec_heap_extra_reserved;
-    _Atomic uint64_t ckpt_state; /* bit0=cancel, bit1=publishing, bits2..63=generation */
-    _Atomic bool ckpt_in_flight; /* true while adm_db_maintain_checkpoint holds active checkpoint */
-    int32_t open_verify;         /* 0=default(full), 1=full, 2=lazy-block */
-    int32_t seg_format;          /* 1=ADMS v1, 2=ADMS v2 (non-authoritative cache under op_mu) */
+    uint32_t vec_heap_count, vec_heap_cap;
+    uint64_t vec_heap_retained_bytes, vec_heap_extra_reserved;
+    _Atomic uint64_t ckpt_state;
+    _Atomic bool ckpt_in_flight;
+    int32_t open_verify, seg_format;
     uint16_t manifest_feat_flags;
-    uint64_t next_log_seq;       /* monotonic next log seq (> engine-last-log-seq across ckpt/rot) */
-
-    /* Deferred clean writable open-end state (materialized atomically via OP-OPEN-END before first mutation). */
+    uint64_t next_log_seq, def_next_log_seq;
     bool open_end_deferred;
-    uint64_t def_next_log_seq;
-
-    /* Adaptive readahead for large (>= 256 KiB) lazy-v2 mappings: starts MADV_RANDOM for fast cold open+q1,
-     * promotes once to MADV_NORMAL on multi-query/range/checkpoint bursts so sequential/scan workloads fly. */
     void *lazy_adapt_base;
     size_t lazy_adapt_len;
     uint32_t lazy_adapt_reads;
@@ -324,19 +243,10 @@ typedef int64_t (*AdmExtCallFn)(AdmShell *sh, void *arg);
 struct AdmShell {
     AdmStore store;
     AdmEngineOps ops;
-    bool lib_inited;
-
-    /* Opt-in ADME v1 seal ops (populated via -DADM_HAS_SEAL or adm_shell_set_seal_ops). */
+    bool lib_inited, has_seal_ops, seal_lib_inited, seal_trapped, use_r1_direct, direct_caller_mode;
     AdmSealOps seal_ops;
-    bool has_seal_ops;
-    bool seal_lib_inited;
-    bool seal_trapped;
     AdmSealCallFn q_seal_fn;
     void *q_seal_arg;
-
-    /* R1 direct per-thread handle ops (used when native engine is linked instead of serve_loop). */
-    bool use_r1_direct;
-    bool direct_caller_mode;
     int32_t cached_profile_level;
     _Atomic bool mmap_enabled;
     pthread_t owner_tid;
@@ -357,56 +267,16 @@ struct AdmShell {
     int64_t (*r1_close)(int64_t h);
     AdmExtCallFn q_ext_fn;
     void *q_ext_arg;
-
-    /* Section 8 memory/slot admission & live DB lifecycle state (protected by adm_mu). */
-    pthread_mutex_t adm_mu;
-    pthread_cond_t adm_cv;
-    uint64_t process_mem_budget;
-    uint32_t max_open_slots;
-    uint64_t runtime_overhead_bytes;
-    uint64_t bootstrap_allowance_bytes;
-    uint64_t destroy_allowance_bytes;
-    uint64_t default_heap_budget;
-    uint64_t reserved_bytes;
-    uint32_t reserved_slots;
-
-    /* Live open databases tracked for section 9 trap drain (protected by adm_mu). */
+    pthread_mutex_t adm_mu, call_mu, q_mu;
+    pthread_cond_t adm_cv, q_cv_req, q_cv_rep;
+    uint64_t process_mem_budget, runtime_overhead_bytes, bootstrap_allowance_bytes, destroy_allowance_bytes, default_heap_budget, reserved_bytes;
+    uint32_t max_open_slots, reserved_slots;
     AdmDbHandle *live_dbs[ADM_MAX_LIVE_DBS];
-
-    /* Producer serialization mutex across the entire send-and-wait command transaction (C1 / H7). */
-    pthread_mutex_t call_mu;
-
-    /* Serve-loop / R1 worker host command queue (protected by q_mu; R1 uses atomic spin-wait fast path). */
-    pthread_mutex_t q_mu;
-    pthread_cond_t q_cv_req;
-    pthread_cond_t q_cv_rep;
     pthread_t db_thread;
-    bool thread_started;
-    bool thread_running;
-    bool shutdown_requested;
-    bool trapped;
-
-    _Atomic uint32_t r1_req;   /* 0=idle, 1=req-ready, 2=worker-sleeping */
-    _Atomic uint32_t r1_rep;   /* 0=idle, 1=rep-ready, 2=caller-sleeping */
-    _Atomic uint32_t r1_dead;  /* 0=alive, 1=stopped-or-trapped */
-
-    bool q_has_req;
-    bool q_has_rep;
-    bool q_shutdown;
-    int64_t q_op;
-    int64_t q_h;
-    void *q_ptr;
-    int64_t q_len;
-    void *q_dst;
-    int64_t q_cap;
-    int64_t q_arg0;
-    int64_t q_arg1;
-    int64_t q_arg2;
-    int64_t q_arg3;
-    int64_t q_rc;
-
-    /* Worker-private command pointer snapshotted under q_mu inside adm_host_wait_cmd (C1). */
-    void *worker_cmd_ptr;
+    bool thread_started, thread_running, shutdown_requested, trapped, q_has_req, q_has_rep, q_shutdown;
+    _Atomic uint32_t r1_req, r1_rep, r1_dead;
+    int64_t q_op, q_h, q_len, q_cap, q_arg0, q_arg1, q_arg2, q_arg3, q_rc;
+    void *q_ptr, *q_dst, *worker_cmd_ptr;
     uint8_t q_scratch[384];
 };
 
@@ -472,35 +342,22 @@ static void worker_cleanup_all_seal_keyrings(AdmShell *sh) {
 
 int32_t adm_host_wait_cmd(void *vctx, void *out_cmd_24b) {
     AdmShell *sh = (AdmShell *)vctx;
-    if (sh == NULL || out_cmd_24b == NULL) {
-        return 0;
-    }
+    if (sh == NULL || out_cmd_24b == NULL) return 0;
     pthread_mutex_lock(&sh->q_mu);
     for (;;) {
-        while (!sh->q_has_req) {
-            pthread_cond_wait(&sh->q_cv_req, &sh->q_mu);
-        }
+        while (!sh->q_has_req) pthread_cond_wait(&sh->q_cv_req, &sh->q_mu);
         if (sh->q_shutdown) {
-            sh->worker_cmd_ptr = NULL;
-            sh->q_has_req = false;
-            pthread_mutex_unlock(&sh->q_mu);
-            return 0;
+            sh->worker_cmd_ptr = NULL; sh->q_has_req = false; pthread_mutex_unlock(&sh->q_mu); return 0;
         }
         if (sh->q_op == ADM_CMD_SEAL_CALL) {
-            AdmSealCallFn sfn = sh->q_seal_fn;
-            void *sarg = sh->q_seal_arg;
+            AdmSealCallFn sfn = sh->q_seal_fn; void *sarg = sh->q_seal_arg;
             sh->q_has_req = false;
             pthread_mutex_unlock(&sh->q_mu);
             int64_t src = (sfn != NULL) ? sfn(sh, sarg) : ADM_ABI_ERR_RANGE;
-            bool strap = (src == 0 && sh->seal_ops.last_error != NULL &&
-                          sh->seal_ops.last_error() != NULL);
+            bool strap = (src == 0 && sh->seal_ops.last_error != NULL && sh->seal_ops.last_error() != NULL);
             pthread_mutex_lock(&sh->q_mu);
-            if (strap) {
-                sh->seal_trapped = true;
-                src = ADM_ABI_ERR_POISONED;
-            }
-            sh->q_rc = src;
-            sh->q_has_rep = true;
+            if (strap) { sh->seal_trapped = true; src = ADM_ABI_ERR_POISONED; }
+            sh->q_rc = src; sh->q_has_rep = true;
             pthread_cond_signal(&sh->q_cv_rep);
             continue;
         }
@@ -509,31 +366,20 @@ int32_t adm_host_wait_cmd(void *vctx, void *out_cmd_24b) {
     int64_t cv[5] = { sh->q_op, sh->q_h, sh->q_len, sh->q_cap, sh->q_arg0 };
     (void)adm_s_serve_pack_cmd((uint8_t *)out_cmd_24b, 24, sh->q_scratch, (int64_t)sizeof(sh->q_scratch),
                                cv, (const uint8_t *)sh->q_dst);
-    /* Snapshot q_ptr under q_mu into worker-private storage (C1). */
     sh->worker_cmd_ptr = sh->q_ptr;
     sh->q_has_req = false;
     pthread_mutex_unlock(&sh->q_mu);
     return 1;
 }
 
-void *adm_host_cmd_ptr(void *vctx) {
-    AdmShell *sh = (AdmShell *)vctx;
-    return (sh != NULL) ? sh->worker_cmd_ptr : NULL;
-}
-
-void *adm_host_cmd_scratch(void *vctx) {
-    AdmShell *sh = (AdmShell *)vctx;
-    return (sh != NULL) ? (void *)sh->q_scratch : NULL;
-}
+void *adm_host_cmd_ptr(void *vctx) { return vctx ? ((AdmShell *)vctx)->worker_cmd_ptr : NULL; }
+void *adm_host_cmd_scratch(void *vctx) { return vctx ? (void *)((AdmShell *)vctx)->q_scratch : NULL; }
 
 int32_t adm_host_post_reply(void *vctx, int64_t rc) {
     AdmShell *sh = (AdmShell *)vctx;
-    if (sh == NULL) {
-        return -1;
-    }
+    if (sh == NULL) return -1;
     pthread_mutex_lock(&sh->q_mu);
-    sh->q_rc = rc;
-    sh->q_has_rep = true;
+    sh->q_rc = rc; sh->q_has_rep = true;
     pthread_cond_signal(&sh->q_cv_rep);
     pthread_mutex_unlock(&sh->q_mu);
     return 0;
@@ -544,17 +390,10 @@ static void *db_thread_main(void *arg) {
     int64_t ret = sh->ops.serve_loop(sh);
     const char *err = (sh->ops.last_error != NULL) ? sh->ops.last_error() : NULL;
     worker_cleanup_all_seal_keyrings(sh);
-    if (sh->seal_lib_inited && sh->seal_ops.thread_detach != NULL) {
-        (void)sh->seal_ops.thread_detach();
-    }
-    if (sh->ops.thread_detach != NULL) {
-        (void)sh->ops.thread_detach();
-    }
+    if (sh->seal_lib_inited && sh->seal_ops.thread_detach != NULL) (void)sh->seal_ops.thread_detach();
+    if (sh->ops.thread_detach != NULL) (void)sh->ops.thread_detach();
     pthread_mutex_lock(&sh->q_mu);
-    /* Require unexpected exit OR (ret == 0 && err != NULL && no shutdown reply) to mark trapped. */
-    if (!sh->shutdown_requested || (ret == 0 && err != NULL && !sh->q_has_rep)) {
-        sh->trapped = true;
-    }
+    if (!sh->shutdown_requested || (ret == 0 && err != NULL && !sh->q_has_rep)) sh->trapped = true;
     sh->thread_running = false;
     pthread_cond_broadcast(&sh->q_cv_rep);
     pthread_mutex_unlock(&sh->q_mu);
@@ -688,30 +527,17 @@ static bool unmap_quarantine_is_edition_blocked(const char *enc_name, const char
     return blocked;
 }
 
-/* Trusted one-use per-TC pending vector mapping binding verified BEFORE ffi-handle-take / wrap (Sol #1, Opus M1). */
-typedef struct AdmVecPendingBind {
-    bool active;
-    int64_t slot_tok;
-    uint64_t db_inc_id;
-    char imp_id[96];
-} AdmVecPendingBind;
-
+typedef struct { bool active; int64_t slot_tok; uint64_t db_inc_id; char imp_id[96]; } AdmVecPendingBind;
 static _Thread_local AdmVecPendingBind g_vec_pending_bind;
-
 #ifndef ADM_NO_NATIVE_ENGINE
 static void vec_pending_bind_set(int64_t slot_tok, uint64_t inc_id, const char *imp_id) {
     memset(&g_vec_pending_bind, 0, sizeof(g_vec_pending_bind));
     if (slot_tok > 0 && inc_id > 0u && imp_id != NULL && imp_id[0] != '\0') {
-        g_vec_pending_bind.active = true;
-        g_vec_pending_bind.slot_tok = slot_tok;
-        g_vec_pending_bind.db_inc_id = inc_id;
+        g_vec_pending_bind.active = true; g_vec_pending_bind.slot_tok = slot_tok; g_vec_pending_bind.db_inc_id = inc_id;
         snprintf(g_vec_pending_bind.imp_id, sizeof(g_vec_pending_bind.imp_id), "%s", imp_id);
     }
 }
-
-static void vec_pending_bind_clear(void) {
-    memset(&g_vec_pending_bind, 0, sizeof(g_vec_pending_bind));
-}
+static void vec_pending_bind_clear(void) { memset(&g_vec_pending_bind, 0, sizeof(g_vec_pending_bind)); }
 #endif
 
 int32_t adm_host_vec_consume_pending_bind(int64_t slot_tok, int64_t inc_id,
@@ -800,10 +626,9 @@ static int32_t shell_call_ext(AdmShell *sh, AdmExtCallFn fn, void *arg, int64_t 
     return shell_r1_finish_rpc_locked(sh, false, NULL, out_rc);
 }
 
-typedef struct ExtForceRevokeArg {
-    uint64_t tag;
-    uint32_t flags;
-} ExtForceRevokeArg;
+typedef struct { uint64_t tag; uint32_t flags; } ExtForceRevokeArg;
+typedef struct { int64_t slot_tok; } ExtRevokeOneArg;
+typedef struct { int64_t engine_handle, inc_id; } ExtVecBindArg;
 
 static int64_t ext_cb_force_revoke_tag(AdmShell *sh, void *varg) {
     (void)sh;
@@ -811,14 +636,9 @@ static int64_t ext_cb_force_revoke_tag(AdmShell *sh, void *varg) {
     ExtForceRevokeArg *a = (ExtForceRevokeArg *)varg;
     return (int64_t)alien_ext_bytes_force_revoke_tag(a->tag, a->flags);
 #else
-    (void)varg;
-    return 0;
+    (void)varg; return 0;
 #endif
 }
-
-typedef struct ExtRevokeOneArg {
-    int64_t slot_tok;
-} ExtRevokeOneArg;
 
 static int64_t ext_cb_unpin_and_revoke(AdmShell *sh, void *varg) {
     (void)sh;
@@ -827,33 +647,18 @@ static int64_t ext_cb_unpin_and_revoke(AdmShell *sh, void *varg) {
     (void)alien_ext_bytes_unpin(a->slot_tok);
     return (int64_t)alien_ext_bytes_revoke(a->slot_tok);
 #else
-    (void)varg;
-    return 0;
+    (void)varg; return 0;
 #endif
 }
 
-typedef struct ExtVecBindArg {
-    int64_t engine_handle;
-    int64_t inc_id;
-} ExtVecBindArg;
-
 static int64_t ext_cb_vec_bind_inc(AdmShell *sh, void *varg) {
     ExtVecBindArg *a = (ExtVecBindArg *)varg;
-    if (sh == NULL || sh->r1_vec_bind_inc == NULL) {
-        return ADM_ABI_ERR_BAD_HANDLE;
-    }
-    return sh->r1_vec_bind_inc(a->engine_handle, a->inc_id);
+    return (sh && sh->r1_vec_bind_inc) ? sh->r1_vec_bind_inc(a->engine_handle, a->inc_id) : ADM_ABI_ERR_BAD_HANDLE;
 }
 
-/* Unified unpin + revoke + quarantine + conditional COPY unlink helper (Opus M2; Sol #3).
- * Quarantines the edition on UNMAP_FAIL or failed worker dispatch, and unlinks stage_name
- * ONLY when is_copy && confirmed revoke == 0. */
 static int32_t vec_revoke_token_and_cleanup(AdmDbHandle *db, int64_t slot_tok,
-                                            bool is_copy, const char *stage_name,
-                                            bool on_worker) {
-    if (db == NULL || slot_tok <= 0) {
-        return ADM_OK;
-    }
+                                            bool is_copy, const char *stage_name, bool on_worker) {
+    if (db == NULL || slot_tok <= 0) return ADM_OK;
     int64_t rrc = -1;
     int32_t cst = ADM_OK;
     if (on_worker) {
@@ -864,19 +669,16 @@ static int32_t vec_revoke_token_and_cleanup(AdmDbHandle *db, int64_t slot_tok,
         rrc = 0;
 #endif
     } else {
-        ExtRevokeOneArg rarg;
-        rarg.slot_tok = slot_tok;
+        ExtRevokeOneArg rarg = { slot_tok };
         cst = shell_call_ext(db->shell, ext_cb_unpin_and_revoke, &rarg, &rrc);
     }
     if (cst != ADM_OK || rrc != 0) {
         if (cst != ADM_OK || rrc == ADM_EXT_BYTES_ERR_UNMAP_FAIL) {
-            db_mark_unmap_quar(&db->store_h, (db->shell != NULL) ? &db->shell->store : NULL);
+            db_mark_unmap_quar(&db->store_h, db->shell ? &db->shell->store : NULL);
         }
         return ADM_ERR_UNMAP_FAILED;
     }
-    if (is_copy && stage_name != NULL && stage_name[0] != '\0') {
-        adm_store_vec_unlink_staged(&db->store_h, stage_name);
-    }
+    if (is_copy && stage_name != NULL && stage_name[0] != '\0') adm_store_vec_unlink_staged(&db->store_h, stage_name);
     return ADM_OK;
 }
 
@@ -1050,18 +852,10 @@ static int32_t ext_db_force_revoke_all(AdmDbHandle *db) {
     return ADM_OK;
 }
 
-typedef struct ExtMapAttachArg {
-    AdmStoreHandle *store_h;
-    int64_t engine_handle;
-    const char *seg_name;
-    uint64_t expected_len;
-    int seg_kind;
-    uint64_t owner_tag;
-    bool is_ckpt_attach;
-    int64_t out_slot_tok;
-    int32_t out_status; /* ADM_OK, ADM_ERR_CAPACITY_EXCEEDED (fallback), ADM_ERR_CORRUPT, ADM_ERR_UNMAP_FAILED */
-    void *out_adapt_base;
-    size_t out_adapt_len;
+typedef struct {
+    AdmStoreHandle *store_h; int64_t engine_handle, out_slot_tok; const char *seg_name;
+    uint64_t expected_len, owner_tag; int seg_kind; bool is_ckpt_attach; int32_t out_status;
+    void *out_adapt_base; size_t out_adapt_len;
 } ExtMapAttachArg;
 
 #ifndef ADM_NO_NATIVE_ENGINE
@@ -1659,47 +1453,23 @@ int32_t adm_shell_create_direct(const AdmConfig *cfg, AdmShell **out_shell) {
     return shell_create_internal(cfg, NULL, true, out_shell);
 }
 
-int32_t adm_shell_set_seal_ops(AdmShell *shell, const AdmSealOps *seal_ops) {
-    if (shell == NULL || seal_ops == NULL || seal_ops->keyring_open == NULL ||
-        seal_ops->keyring_close == NULL || seal_ops->manifest_seal == NULL ||
-        seal_ops->manifest_select_open == NULL || seal_ops->segment_seal == NULL ||
-        seal_ops->segment_open == NULL || seal_ops->log_header_seal == NULL ||
-        seal_ops->log_header_open == NULL || seal_ops->log_frame_seal == NULL ||
-        seal_ops->log_unseal == NULL || seal_ops->sync_seal == NULL ||
-        seal_ops->sync_open == NULL) {
-        return ADM_ERR_BAD_ARG;
-    }
-    if (!shell_check_direct_owner(shell)) {
-        return ADM_ERR_LOCKED;
-    }
+int32_t adm_shell_set_seal_ops(AdmShell *shell, const AdmSealOps *s) {
+    if (shell == NULL || s == NULL || !s->keyring_open || !s->keyring_close || !s->manifest_seal ||
+        !s->manifest_select_open || !s->segment_seal || !s->segment_open || !s->log_header_seal ||
+        !s->log_header_open || !s->log_frame_seal || !s->log_unseal || !s->sync_seal || !s->sync_open) return ADM_ERR_BAD_ARG;
+    if (!shell_check_direct_owner(shell)) return ADM_ERR_LOCKED;
     pthread_mutex_lock(&shell->adm_mu);
     if (adm_s_ptr_table_op((uint8_t *)shell->live_dbs, (int64_t)sizeof(shell->live_dbs), 0, 0) != 0) {
-        pthread_mutex_unlock(&shell->adm_mu);
-        return ADM_ERR_BUSY;
+        pthread_mutex_unlock(&shell->adm_mu); return ADM_ERR_BUSY;
     }
     AdmSealOps prev_ops = shell->seal_ops;
-    bool prev_has = shell->has_seal_ops;
-    bool prev_inited = shell->seal_lib_inited;
-
-    bool new_inited = false;
-    if (seal_ops->lib_init != NULL) {
-        if (seal_ops->lib_init() != 0) {
-            shell->seal_ops = prev_ops;
-            shell->has_seal_ops = prev_has;
-            shell->seal_lib_inited = prev_inited;
-            pthread_mutex_unlock(&shell->adm_mu);
-            return ADM_ERR_IO;
-        }
+    bool prev_inited = shell->seal_lib_inited, new_inited = false;
+    if (s->lib_init != NULL) {
+        if (s->lib_init() != 0) { pthread_mutex_unlock(&shell->adm_mu); return ADM_ERR_IO; }
         new_inited = true;
     }
-    if (prev_inited && prev_ops.lib_shutdown != NULL &&
-        prev_ops.lib_shutdown != seal_ops->lib_shutdown) {
-        (void)prev_ops.lib_shutdown();
-    }
-    shell->seal_ops = *seal_ops;
-    shell->has_seal_ops = true;
-    shell->seal_lib_inited = new_inited;
-    shell->seal_trapped = false;
+    if (prev_inited && prev_ops.lib_shutdown != NULL && prev_ops.lib_shutdown != s->lib_shutdown) (void)prev_ops.lib_shutdown();
+    shell->seal_ops = *s; shell->has_seal_ops = true; shell->seal_lib_inited = new_inited; shell->seal_trapped = false;
     pthread_mutex_unlock(&shell->adm_mu);
     return ADM_OK;
 }
@@ -1792,11 +1562,23 @@ uint32_t adm_shell_reserved_slots(const AdmShell *shell) {
  * -------------------------------------------------------------------------- */
 
 static int64_t seal_seg_kind_from_adms(const uint8_t *raw, size_t len) {
-    int64_t k = adm_hc_seal_inspect(1, raw, (uint64_t)len);
-    return (k > 0) ? k : 0;
+    return (raw != NULL) ? adm_s_admn_seg_meta_and_seal(2, raw, (int64_t)len, NULL, 0, NULL) : 0;
 }
 
-_Static_assert(sizeof(AdmSealSegEntry) == 80u && offsetof(AdmSealSegEntry, kind) == 64u && offsetof(AdmSealSegEntry, expected_len) == 72u, "AdmSealSegEntry layout");
+_Static_assert(sizeof(AdmSealSegEntry) == 80u && offsetof(AdmSealSegEntry, name) == 0u &&
+               offsetof(AdmSealSegEntry, kind) == 64u && offsetof(AdmSealSegEntry, expected_len) == 72u &&
+               sizeof(void *) == 8u && sizeof(long) == 8u &&
+               _Generic(((AdmSealSegEntry *)0)->kind, int64_t: 1, default: 0) == 1 &&
+               _Generic(((AdmSealSegEntry *)0)->expected_len, uint64_t: 1, default: 0) == 1 &&
+               _Generic(((AdmMappedSegEntry *)0)->sid, int64_t: 1, default: 0) == 1 &&
+               _Generic(((AdmMappedSegEntry *)0)->byte_len, size_t: 1, default: 0) == 1 &&
+               _Generic(((AdmMappedSegEntry *)0)->slot_tok, int64_t: 1, default: 0) == 1 &&
+               _Generic(((AdmVecHeapEntry *)0)->sid, int64_t: 1, default: 0) == 1 &&
+               _Generic(((AdmVecHeapEntry *)0)->retained_bytes, uint64_t: 1, default: 0) == 1 &&
+               ADM_SEG_KIND_REGISTERS == 3 && ADM_SEG_KIND_SEARCH == 4 && ADM_SEG_KIND_VECTOR == 6 &&
+               ADM_SEAL_KEY_BYTES == 32u && ADM_DB_POISONED == 5 &&
+               ADM_ADMR_STATUS_OK == 0u && ADM_ADMR_STATUS_CORRUPT == 914u,
+               "AdmSealSegEntry/Wave 4A layout, LP64 & signedness");
 _Static_assert(sizeof(off_t) >= 8u, "64-bit off_t required");
 _Static_assert(ADM_QUAR_CAP == 64u && ADM_EARLY_FLUSH_CAP == 448u && ADM_MAX_LOGS == 16u &&
                ADM_MAX_SEG_META == 448u && ADM_ADMN_SLOT_BYTES == 65536u &&
@@ -1826,12 +1608,16 @@ _Static_assert(ADM_DEFAULT_MEM_BUDGET == 67108864u && ADM_DEFAULT_MAX_SLOTS == 8
                ADM_ADME_MAX_SYNC_CT_BYTES == 3670016u && ADM_ADMS_MIN_BYTES == 84u &&
                ADM_ERR_BAD_ARG == -1 && ADM_ERR_UNSUPPORTED_PROFILE == -17 &&
                ADM_ADMQ_MAX_BYTES == 16777216u && ADM_SEAL_SALT_BYTES == 24u &&
-               ADM_OP_OPEN_SELECT == 2u && ADM_OP_INSPECT == 4u && ADM_OP_LOAD == 5u &&
-               ADM_OP_LOAD_CHUNK == 9u && ADM_OPEN_VERIFY_LAZY_BLOCK == 2 &&
-               ADM_OP_WRITE == 16u && ADM_OP_SYNC_CREATE_GROUP == 48u && ADM_OP_SYNC_PASS == 50u &&
-               ADM_OP_SYNC_STEP == 51u && ADM_OP_SYNC_ABORT == 52u &&
+               ADM_OP_CREATE == 1u && ADM_OP_OPEN_SELECT == 2u && ADM_OP_OPEN_BEGIN == 3u &&
+               ADM_OP_INSPECT == 4u && ADM_OP_LOAD == 5u && ADM_OP_OPEN_END == 6u &&
+               ADM_OP_LOAD_CHUNK == 9u && ADM_OP_OPEN_DEFS == 10u && ADM_OPEN_VERIFY_LAZY_BLOCK == 2 &&
+               ADM_OP_WRITE == 16u && ADM_OP_SYNC_CREATE_GROUP == 48u && ADM_OP_SYNC_JOIN == 49u &&
+               ADM_OP_SYNC_PASS == 50u && ADM_OP_SYNC_STEP == 51u && ADM_OP_SYNC_ABORT == 52u &&
+               ADM_OP_PERSISTED == 64u && ADM_OP_FLUSHED == 65u && ADM_OP_PERSIST_FAILED == 66u &&
+               ADM_OP_WRITTEN == 67u && ADM_OP_MANIFEST_PUBLISHED == 68u &&
+               ADM_OP_MANIFEST_FAILED == 69u && ADM_OP_MAINTAIN == 70u &&
                ADM_VEC_IMPORT_INPLACE_IMMUTABLE == 1u && ADM_VEC_IMPORT_CERTIFY_LANES == 2u,
-               "adm_core_leaf_s Wave 2C constants");
+               "adm_core_leaf_s Wave 2C & 4A constants");
 _Static_assert(sizeof(((AdmDbHandle *)0)->ckpt_state) == 8u &&
                _Alignof(_Atomic uint64_t) >= 8u && ATOMIC_LLONG_LOCK_FREE == 2 &&
                (offsetof(AdmDbHandle, ckpt_state) & 7u) == 0u &&
@@ -1877,10 +1663,9 @@ static int32_t map_seal_err(int64_t rc) { return (int32_t)adm_s_map_status(3, rc
 
 static int32_t seal_validate_key_cfg(const AdmSealKeyConfig *cfg) {
     if (cfg == NULL) return ADM_ERR_BAD_ARG;
-    return adm_hc_seal_validate_key_cfg(cfg->db_id != NULL, (uint64_t)cfg->db_id_len,
-                                        cfg->dek_atrest != NULL, (uint64_t)cfg->dek_atrest_len,
-                                        cfg->group_id, cfg->dek_sync != NULL,
-                                        (uint64_t)cfg->dek_sync_len, cfg->min_generation);
+    int64_t kv[8] = { cfg->db_id != NULL, (int64_t)cfg->db_id_len, cfg->dek_atrest != NULL, (int64_t)cfg->dek_atrest_len,
+                      (int64_t)cfg->group_id, cfg->dek_sync != NULL, (int64_t)cfg->dek_sync_len, (int64_t)cfg->min_generation };
+    return (int32_t)adm_s_seal_key_cfg_check(kv);
 }
 
 /* Single-thread routed seal operation wrappers (H1 / M2 / Sol #11 / #15). */
@@ -2450,6 +2235,13 @@ static int32_t open_select_sealed(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_c
     return st;
 }
 
+static bool admn_slot_hdr_looks_sealed(const uint8_t *s, size_t n) {
+    if (s == NULL || n != ADM_ADMN_SLOT_BYTES || memcmp(s, "ADMN", 4u) != 0 || adm_get_le32(s + 4u) != 1u) return false;
+    uint64_t g = adm_get_le64(s + 8u); uint8_t dm = s[16], dc = s[17]; uint16_t fl = adm_get_le16(s + 18u);
+    return g >= 1u && g <= ADM_U60_MAX && ((dm == 0u && dc == 0u) || ((dm == 1u || dm == 2u) && (dc == 1u || dc == 2u))) &&
+           (fl & 1u) != 0u && (fl & 14u) != 0u;
+}
+
 static int32_t open_phase_select(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_cfg) {
     AdmStoreHandle *h = oc->h;
     uint8_t *s0a = h->cached_m0, *s1a = h->cached_m1;
@@ -2457,9 +2249,8 @@ static int32_t open_phase_select(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_cf
     h->cached_m0 = h->cached_m1 = NULL; h->cached_m0_len = h->cached_m1_len = 0u;
     if (s0a != NULL && n0 > ADM_ADMN_SLOT_BYTES) { adm_store_release_slot_buf(&oc->shell->store, s0a); s0a = NULL; n0 = 0u; }
     if (s1a != NULL && n1 > ADM_ADMN_SLOT_BYTES) { adm_store_release_slot_buf(&oc->shell->store, s1a); s1a = NULL; n1 = 0u; }
-    bool fast_single = (seal_cfg == NULL) &&
-        ((s0a != NULL && n0 == ADM_ADMN_SLOT_BYTES && s1a == NULL) ||
-         (s1a != NULL && n1 == ADM_ADMN_SLOT_BYTES && s0a == NULL));
+    int64_t sp0[7] = { s0a != NULL, (int64_t)n0, s1a != NULL, (int64_t)n1, seal_cfg != NULL, 0, 0 };
+    bool fast_single = (adm_s_core_op_guard(1, sp0, NULL) == 1);
     int32_t st = ADM_OK;
     if (!fast_single) {
         st = open_load_slot_if_missing(h, "manifest.0", &s0a, &n0, NULL);
@@ -2471,12 +2262,23 @@ static int32_t open_phase_select(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_cf
         }
     }
     uint8_t *s0 = s0a ? (s0a + ADM_SLOT_FRAME_HEAD) : NULL, *s1 = s1a ? (s1a + ADM_SLOT_FRAME_HEAD) : NULL;
-    int64_t sr0 = s0 ? adm_hc_seal_inspect(0, s0, (uint64_t)n0) : 0;
-    int64_t sr1 = (sr0 == 0 && s1) ? adm_hc_seal_inspect(0, s1, (uint64_t)n1) : 0;
-    if (sr0 < 0 || sr1 < 0 || (seal_cfg == NULL && (sr0 > 0 || sr1 > 0))) {
+    int64_t sr0 = 0, sr1 = 0;
+    if (seal_cfg == NULL) {
+        if (admn_slot_hdr_looks_sealed(s0, n0)) {
+            int64_t c0 = (int64_t)adm_crc32c(s0, ADM_ADMN_SLOT_BYTES - 4u);
+            sr0 = adm_s_admn_seg_meta_and_seal(1, s0, (int64_t)n0, NULL, 0, &c0);
+        }
+        if (sr0 == 0 && admn_slot_hdr_looks_sealed(s1, n1)) {
+            int64_t c1 = (int64_t)adm_crc32c(s1, ADM_ADMN_SLOT_BYTES - 4u);
+            sr1 = adm_s_admn_seg_meta_and_seal(1, s1, (int64_t)n1, NULL, 0, &c1);
+        }
+    }
+    int64_t sp1[7] = { s0 != NULL, (int64_t)n0, s1 != NULL, (int64_t)n1, seal_cfg != NULL, sr0, sr1 };
+    int64_t pre_st = adm_s_core_op_guard(1, sp1, NULL);
+    if (pre_st < 0) {
         adm_store_release_slot_buf(&oc->shell->store, s0a);
         adm_store_release_slot_buf(&oc->shell->store, s1a);
-        return (sr0 < 0 || sr1 < 0) ? ADM_ERR_CORRUPT : ADM_ERR_UNSUPPORTED_PROFILE;
+        return (int32_t)pre_st;
     }
 
     uint16_t r0 = 0u, r1 = 0u;
@@ -2494,22 +2296,18 @@ static int32_t open_phase_select(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_cf
     if (spos < 0) { free(resp); return ADM_ERR_BAD_RECORD; }
     oc->sel_mode = hv[2]; oc->sel_cls = hv[3]; oc->sel_budget = hv[4]; oc->sel_sv = hv[5];
     oc->sel_cut_lsn = hv[6]; oc->sel_df_lsn = hv[7]; oc->active_log_seq = hv[8];
-    uint32_t scnt = (uint32_t)hv[9];
+    uint32_t scnt = (uint32_t)hv[9], want_seg = (scnt > ADM_MAX_SEG_META) ? ADM_MAX_SEG_META : scnt;
     if (hv[1] >= 1) oc->db->manifest_gen = (uint64_t)hv[1];
     if (!oc->db->sealed) oc->db->manifest_feat_flags = (hv[0] == 0) ? r0 : r1;
-    oc->db->seal_seg_count = 0u;
-    for (uint32_t si = 0u; si < scnt; si++) {
-        int64_t sv[4] = {0};
-        spos = adm_s_parse_open_select_seg(cur.p, (int64_t)cur.len, spos, sv);
-        if (spos < 0) { free(resp); return ADM_ERR_BAD_RECORD; }
-        if (oc->db->seal_seg_count < ADM_MAX_SEG_META) {
-            if (!db_ensure_seal_seg_cap(oc->db, oc->db->seal_seg_count + 1u)) { free(resp); return ADM_ERR_CAPACITY_EXCEEDED; }
-            uint32_t idx = oc->db->seal_seg_count++;
-            memcpy(oc->db->seal_segs[idx].name, cur.p + (size_t)sv[1], (size_t)sv[2]);
-            oc->db->seal_segs[idx].name[(size_t)sv[2]] = '\0';
-            oc->db->seal_segs[idx].kind = sv[0]; oc->db->seal_segs[idx].expected_len = (uint64_t)sv[3];
-        }
+    if (want_seg > 0u && !db_ensure_seal_seg_cap(oc->db, want_seg)) { free(resp); return ADM_ERR_CAPACITY_EXCEEDED; }
+    int64_t sv_in[3] = { spos, (int64_t)scnt, (int64_t)want_seg }, sv_out[4] = {0};
+    if (adm_s_open_select_parse_segs(cur.p, (int64_t)cur.len, (uint8_t *)oc->db->seal_segs,
+                                     (int64_t)((size_t)want_seg * sizeof(AdmSealSegEntry)), sv_in, sv_out) == 0) {
+        free(resp); return ADM_ERR_BAD_RECORD;
     }
+    oc->db->seal_seg_count = (uint32_t)sv_out[0];
+    oc->sel_logs_cnt = (uint32_t)sv_out[1];
+    if (sv_out[2] >= 0) oc->sel_log0_first_lsn = sv_out[2];
     if (oc->db->seal_seg_count > 0u) {
         int64_t hcap = adm_s_next_pow2_cap(0, (int64_t)oc->db->seal_seg_count * 2, 16, 4096);
         uint32_t *sht = (hcap > 0) ? (uint32_t *)malloc((size_t)hcap * sizeof(uint32_t)) : NULL;
@@ -2518,11 +2316,6 @@ static int32_t open_phase_select(AdmOpenCtx *oc, const AdmSealKeyConfig *seal_cf
         (void)adm_s_cstr64_ht_reindex((const uint8_t *)oc->db->seal_segs,
                                       (int64_t)((size_t)oc->db->seal_seg_count * 80u),
                                       (int64_t)oc->db->seal_seg_count, 80, oc->seal_ht, hcap);
-    }
-    int64_t lv[2] = {0, -1};
-    if (adm_s_parse_open_select_logs(cur.p, (int64_t)cur.len, spos, lv) != 0) {
-        oc->sel_logs_cnt = (uint32_t)lv[0];
-        if (lv[1] >= 0) oc->sel_log0_first_lsn = lv[1];
     }
     free(resp);
     int64_t pv[7] = { oc->sel_budget, oc->sel_mode, oc->sel_cls, (int64_t)h->dur_mode,
@@ -2796,9 +2589,9 @@ static int32_t open_phase_load_one(AdmOpenCtx *oc, const char *fname, bool do_fi
     uint64_t fsz = 0u;
     bool have_fsz = false;
     int32_t st = ADM_OK;
-    if (fk == 0 && db->mmap_active && !db->sealed &&
-        atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed) < ADM_MAX_SEG_META &&
-        (skind == ADM_SEG_KIND_ROWS || skind == ADM_SEG_KIND_SEARCH)) {
+    int64_t om[5] = { fk, db->mmap_active, db->sealed,
+                      (int64_t)atomic_load_explicit(&db->mapped_seg_count, memory_order_relaxed), skind };
+    if (adm_s_core_op_guard(3, om, NULL) != 0) {
         bool did_mmap = false;
         st = open_try_mmap_seg(oc, fname, skind, v2_rows, exp_len, max_raw, &fsz, &have_fsz, &did_mmap);
         if (st != ADM_OK) return st;
@@ -3212,10 +3005,19 @@ static int32_t db_read_response_locked(AdmDbHandle *h, uint8_t *resp_buf, size_t
     return (st != ADM_OK) ? st : decode_r1_read_rc(got, 0, -(int64_t)ADM_ADMP_MIN_BYTES + 1, eff_cap, 16u, out_resp_len);
 }
 
+static int32_t db_req_precheck(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, bool need_req,
+                               uint8_t *resp_buf, size_t resp_cap, size_t *out_len) {
+    int64_t v[8] = { (h != NULL && h->shell != NULL), need_req ? (req_buf != NULL) : 0, (int64_t)req_len,
+                     (int64_t)ADM_ADMP_MIN_BYTES, (int64_t)ADM_ADMQ_MAX_BYTES, out_len != NULL,
+                     resp_buf != NULL, (int64_t)resp_cap };
+    if ((need_req && req_buf == NULL) || adm_s_core_op_guard(4, v, NULL) != 0) return ADM_ERR_BAD_ARG;
+    *out_len = 0u;
+    return shell_check_direct_owner(h->shell) ? ADM_OK : ADM_ERR_LOCKED;
+}
+
 int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
-    if (h == NULL || h->shell == NULL || out_resp_len == NULL || (resp_buf == NULL && resp_cap > 0u)) return ADM_ERR_BAD_ARG;
-    *out_resp_len = 0u;
-    if (!shell_check_direct_owner(h->shell)) return ADM_ERR_LOCKED;
+    int32_t pst = db_req_precheck(h, NULL, 0u, false, resp_buf, resp_cap, out_resp_len);
+    if (pst != ADM_OK) return pst;
     pthread_mutex_lock(&h->op_mu);
     int32_t st = db_read_response_locked(h, resp_buf, resp_cap, out_resp_len);
     pthread_mutex_unlock(&h->op_mu);
@@ -3224,7 +3026,9 @@ int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap,
 
 static bool adm_admq_v1_valid(const uint8_t *buf, size_t len, uint32_t *out_op) {
     if (buf == NULL || len < ADM_ADMP_MIN_BYTES || len > ADM_ADMQ_MAX_BYTES) { if (out_op != NULL) *out_op = 0u; return false; }
-    int32_t m = adm_hc_admq_policy(0, buf, (uint32_t)len, adm_crc32c(buf, len - 4u), out_op);
+    int64_t op64 = 0;
+    int64_t m = adm_s_admq_policy(0, buf, (int64_t)len, (int64_t)adm_crc32c(buf, len - 4u), &op64);
+    if (out_op != NULL) *out_op = (uint32_t)op64;
     return m >= 0 && (m & 8) != 0;
 }
 
@@ -3238,14 +3042,14 @@ static inline void db_maybe_promote_lazy_readahead(AdmDbHandle *h, bool immediat
 
 int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
                         size_t resp_cap, size_t *out_resp_len) {
-    if (h == NULL || h->shell == NULL || req_buf == NULL || req_len < ADM_ADMP_MIN_BYTES ||
-        req_len > ADM_ADMQ_MAX_BYTES || out_resp_len == NULL || (resp_buf == NULL && resp_cap > 0u)) return ADM_ERR_BAD_ARG;
-    *out_resp_len = 0u;
-    if (!shell_check_direct_owner(h->shell)) return ADM_ERR_LOCKED;
+    int32_t pst = db_req_precheck(h, req_buf, req_len, true, resp_buf, resp_cap, out_resp_len);
+    if (pst != ADM_OK) return pst;
     AdmShell *sh = h->shell;
-    uint32_t req_op = 0u;
-    int32_t pol = adm_hc_admq_policy(sh->cached_profile_level, req_buf, (uint32_t)req_len, adm_crc32c(req_buf, req_len - 4u), &req_op);
+    int64_t req_op64 = 0;
+    int64_t pol = adm_s_admq_policy(sh->cached_profile_level, req_buf, (int64_t)req_len,
+                                    (int64_t)adm_crc32c(req_buf, req_len - 4u), &req_op64);
     if (pol < 0 || (pol & 1) != 0) return ADM_ERR_BAD_ARG;
+    uint32_t req_op = (uint32_t)req_op64;
 
     pthread_mutex_lock(&h->op_mu);
     int32_t st = db_check_live(h);
@@ -3778,11 +3582,8 @@ static bool rotate_err_is_fatal(int32_t rot_st) { return adm_s_rotate_err_is_fat
 int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t write_req_len,
                          int32_t explicit_flush, uint8_t *resp_buf, size_t resp_cap,
                          size_t *out_resp_len) {
-    if (h == NULL || h->shell == NULL || write_req_buf == NULL ||
-        write_req_len < ADM_ADMP_MIN_BYTES || write_req_len > ADM_ADMQ_MAX_BYTES ||
-        out_resp_len == NULL || (resp_buf == NULL && resp_cap > 0u)) return ADM_ERR_BAD_ARG;
-    *out_resp_len = 0u;
-    if (!shell_check_direct_owner(h->shell)) return ADM_ERR_LOCKED;
+    int32_t pst = db_req_precheck(h, write_req_buf, write_req_len, true, resp_buf, resp_cap, out_resp_len);
+    if (pst != ADM_OK) return pst;
     if (adm_s_admq_check_op(write_req_buf, (int64_t)write_req_len, 0, 0, 0) != 0) return ADM_ERR_BAD_ARG;
 
     pthread_mutex_lock(&h->op_mu);
@@ -3965,72 +3766,59 @@ void adm_test_set_ckpt_post_flush_hook(AdmCkptTestHookFn fn, void *ctx) {
 
 static bool find_manifest_seg_meta(const uint8_t *slot, size_t slot_len, const char *seg_name,
                                    uint64_t *out_len, uint32_t *out_crc) {
-    return adm_hc_find_manifest_seg_meta(slot, (uint64_t)slot_len, seg_name, out_len, out_crc) == 1;
+    int64_t out[2] = {0};
+    if (slot == NULL || seg_name == NULL || out_len == NULL || out_crc == NULL ||
+        adm_s_admn_seg_meta_and_seal(0, slot, (int64_t)slot_len, (const uint8_t *)seg_name,
+                                     (int64_t)strlen(seg_name), out) == 0) return false;
+    *out_len = (uint64_t)out[0]; *out_crc = (uint32_t)out[1];
+    return true;
 }
 
 /* Read exact count bytes at file offset via pread loop; returns true iff exact n bytes were read. */
 static bool pread_exact_fd(int fd, uint8_t *buf, size_t n, uint64_t off) {
-    size_t done = 0u;
-    while (done < n) {
+    for (size_t done = 0u; done < n; ) {
         ssize_t r = pread(fd, buf + done, n - done, (off_t)(off + done));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
+        if (r < 0) { if (errno == EINTR) continue; return false; }
         if (r == 0) return false;
         done += (size_t)r;
     }
     return true;
 }
 
-/* Bounded full ADRS v2 structural validator over an open segment fd (delegates structural checks to pure Alien). */
+/* Bounded full ADRS v2 structural validator over an open segment fd (Typed Alien-S zero-GC verifier). */
 static bool verify_adrs_full_struct_fd(int fd, uint64_t pay_len, uint8_t *chunk) {
     uint8_t hdr[24], sc_hdr[8];
-    uint64_t hst[3] = {0u, 0u, 0u};
+    int64_t hst[3] = { (int64_t)pay_len, 0, 0 };
     if (!pread_exact_fd(fd, hdr, 24u, 80u) || !pread_exact_fd(fd, sc_hdr, 8u, 104u) ||
-        adm_hc_verify_adrs_step(0, hdr, 24u, sc_hdr, pay_len, 8u, 0u, 0u, hst) != 1) {
-        return false;
-    }
-    uint32_t nt = (uint32_t)hst[0], dir_off = (uint32_t)hst[1];
-    uint64_t dst[6] = {0u, hst[2], 0u, 0u, 0u, 0u};
-    for (uint32_t i = 0u; i < nt; i++) {
+        adm_s_adrs_verify_step(0, hdr, 24, sc_hdr, 8, hst) != 1) return false;
+    int64_t nt = hst[0], dir_off = hst[1], dst[6] = { 0, hst[2], (int64_t)pay_len, 0, 0, 0 };
+    for (int64_t i = 0; i < nt; i++) {
         uint8_t de[24];
+        dst[2] = (int64_t)pay_len;
         if (!pread_exact_fd(fd, de, 24u, 80u + (uint64_t)dir_off + (uint64_t)i * 24u) ||
-            adm_hc_verify_adrs_step(1, de, 24u, NULL, pay_len, 0u, 0u, 0u, dst) != 1) {
-            return false;
-        }
-        uint32_t end_off = (uint32_t)dst[1], nrows = (uint32_t)dst[2];
-        uint32_t pk_off = (uint32_t)dst[3], offs_off = (uint32_t)dst[4];
-        uint64_t data_start = dst[5];
-        bool has_prev = false;
-        int64_t prev_pk = 0;
-        for (uint32_t rem = nrows, cur = pk_off; rem > 0u; ) {
-            uint32_t batch = (rem > 8192u) ? 8192u : rem;
+            adm_s_adrs_verify_step(1, de, 24, NULL, 0, dst) != 1) return false;
+        int64_t end_off = dst[1], nrows = dst[2], pk_off = dst[3], offs_off = dst[4], data_start = dst[5];
+        int64_t pk_io[3] = { 0, 0, 0 };
+        for (int64_t rem = nrows, cur = pk_off; rem > 0; ) {
+            int64_t batch = (rem > 8192) ? 8192 : rem;
             size_t bbytes = (size_t)batch * 8u;
+            pk_io[1] = batch;
             if (!pread_exact_fd(fd, chunk, bbytes, 80u + (uint64_t)cur) ||
-                adm_hc_verify_adrs_step(2, chunk, (uint64_t)bbytes, NULL, 0u, batch, has_prev ? 1u : 0u, 0u, &prev_pk) != 1) {
-                return false;
-            }
-            has_prev = true;
-            cur += batch * 8u;
-            rem -= batch;
+                adm_s_adrs_verify_step(2, chunk, (int64_t)bbytes, NULL, 0, pk_io) != 1) return false;
+            pk_io[2] = 1; cur += batch * 8; rem -= batch;
         }
-        uint32_t prev_o = (uint32_t)data_start;
-        bool first_o = true;
-        for (uint32_t rem = nrows + 1u, cur = offs_off; rem > 0u; ) {
-            uint32_t batch = (rem > 16384u) ? 16384u : rem;
+        int64_t of_io[5] = { data_start, data_start, 0, end_off, 1 };
+        for (int64_t rem = nrows + 1, cur = offs_off; rem > 0; ) {
+            int64_t batch = (rem > 16384) ? 16384 : rem;
             size_t bbytes = (size_t)batch * 4u;
+            of_io[2] = batch;
             if (!pread_exact_fd(fd, chunk, bbytes, 80u + (uint64_t)cur) ||
-                adm_hc_verify_adrs_step(3, chunk, (uint64_t)bbytes, NULL, data_start, batch, end_off, first_o ? 1u : 0u, &prev_o) != 1) {
-                return false;
-            }
-            first_o = false;
-            cur += batch * 4u;
-            rem -= batch;
+                adm_s_adrs_verify_step(3, chunk, (int64_t)bbytes, NULL, 0, of_io) != 1) return false;
+            of_io[4] = 0; cur += batch * 4; rem -= batch;
         }
-        if (prev_o != end_off) return false;
+        if (of_io[0] != end_off) return false;
     }
-    return dst[1] == pay_len;
+    return dst[1] == (int64_t)pay_len;
 }
 
 static int32_t verify_unsealed_ckpt_readback(AdmStoreHandle *sh, const char *seg_name,
@@ -4095,7 +3883,16 @@ done:
 
 static bool verify_sealed_inner_v1(const uint8_t *pt, size_t pt_len, int32_t exp_kind,
                                    uint64_t exp_len, uint32_t exp_crc) {
-    return adm_hc_verify_sealed_inner_v1(pt, (uint64_t)pt_len, exp_kind, exp_len, exp_crc) == 1;
+    if (pt == NULL || pt_len < ADM_ADMS_MIN_BYTES || pt_len > ADM_ADMS_MAX_FILE_BYTES ||
+        (uint64_t)pt_len != exp_len || memcmp(pt, "ADMS", 4u) != 0 ||
+        pt[4] != 1u || pt[5] != 0u || pt[6] != 0u || pt[7] != 0u ||
+        pt[8] != (uint8_t)exp_kind || pt[9] != 0u || pt[10] != 0u || pt[11] != 0u ||
+        adm_get_le64(pt + 64u) != exp_len - ADM_ADMS_MIN_BYTES) return false;
+    uint32_t stored_crc = 0u;
+    memcpy(&stored_crc, pt + pt_len - 4u, 4u);
+    if (stored_crc != exp_crc) return false;
+    int64_t v[4] = { (int64_t)exp_kind, (int64_t)exp_len, (int64_t)exp_crc, (int64_t)adm_crc32c(pt, pt_len - 4u) };
+    return adm_s_verify_sealed_inner_v1(pt, (int64_t)pt_len, v) == 1;
 }
 
 /* Atomic runtime seg-format setter (spec §3.3): checks atomic ckpt_in_flight BEFORE direct-owner & op_mu (-> BUSY),
@@ -4156,9 +3953,8 @@ static int32_t ckpt_write_verify_sealed_seg(AdmDbHandle *h, const char *name,
     if (st == ADM_OK) {
         uint64_t disk_sz = 0u;
         st = (int32_t)adm_store_handle_file_size(&h->store_h, name, &disk_sz);
-        if (st == ADM_OK && (disk_sz != disk_expected || disk_sz == 0u || disk_sz > ADM_ADME_MAX_SEG_BYTES)) {
-            st = ADM_ERR_CORRUPT;
-        }
+        int64_t sv[3] = { 1, (int64_t)disk_sz, (int64_t)disk_expected };
+        if (st == ADM_OK) st = (int32_t)adm_s_core_op_guard(6, sv, NULL);
         if (st == ADM_OK) {
             uint8_t *pt_rb = NULL;
             size_t pt_rb_len = 0u;
@@ -4227,9 +4023,9 @@ static int32_t ckpt_persist_unsealed_locked(AdmDbHandle *h, const char *seg_name
     }
     if (st == ADM_OK && db_ckpt_cancel_requested(h)) return ADM_ERR_BUSY;
     if (st == ADM_OK && h->mmap_active) {
-        if (written_len < ADM_ADMS_MIN_BYTES || written_len > ADM_ADMS_V2_MAX_FILE_BYTES) st = ADM_ERR_CORRUPT;
-        else if (atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed) >= ADM_MAX_SEG_META) st = ADM_ERR_CAPACITY_EXCEEDED;
-        else {
+        int64_t mv[3] = { 0, (int64_t)written_len, (int64_t)atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed) };
+        st = (int32_t)adm_s_core_op_guard(6, mv, NULL);
+        if (st == ADM_OK) {
             int sk = ADM_SEG_KIND_ROWS | (((pending_feat & ADM_ADMN_FEAT_ADMS_V2) != 0u) ? ADM_MMAP_FLAG_V2_CAP : 0);
             st = db_attach_mapped_seg_locked(h->shell, h, &h->store_h, h->engine_handle, seg_name, written_len, sk, true, NULL);
         }
@@ -4369,18 +4165,9 @@ static int32_t db_maintain_checkpoint_locked(AdmDbHandle *h, uint8_t *resp_buf, 
 
 int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap,
                                    size_t *out_resp_len) {
-    if (h == NULL || h->shell == NULL || out_resp_len == NULL ||
-        (resp_buf == NULL && resp_cap > 0u)) {
-        return ADM_ERR_BAD_ARG;
-    }
-    *out_resp_len = 0u;
-    if (!shell_check_direct_owner(h->shell)) {
-        return ADM_ERR_LOCKED;
-    }
-    /* Check cancel flag before taking op_mu so queued cancellations are never lost (Opus L19; Sol #15). */
-    if (db_ckpt_consume_cancel(h)) {
-        return ADM_ERR_BUSY;
-    }
+    int32_t pst = db_req_precheck(h, NULL, 0u, false, resp_buf, resp_cap, out_resp_len);
+    if (pst != ADM_OK) return pst;
+    if (db_ckpt_consume_cancel(h)) return ADM_ERR_BUSY;
     pthread_mutex_lock(&h->op_mu);
     atomic_store_explicit(&h->ckpt_in_flight, true, memory_order_release);
     int32_t st = db_maintain_checkpoint_locked(h, resp_buf, resp_cap, out_resp_len);
@@ -4392,12 +4179,8 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
 static int32_t sync_step_durable_internal(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len,
                                           bool allow_sealed_wire, uint8_t *resp_buf, size_t resp_cap,
                                           size_t *out_resp_len) {
-    if (h == NULL || h->shell == NULL || req_buf == NULL || req_len < ADM_ADMP_MIN_BYTES ||
-        req_len > ADM_ADMQ_MAX_BYTES || out_resp_len == NULL || (resp_buf == NULL && resp_cap > 0u)) {
-        return ADM_ERR_BAD_ARG;
-    }
-    *out_resp_len = 0u;
-    if (!shell_check_direct_owner(h->shell)) return ADM_ERR_LOCKED;
+    int32_t pst = db_req_precheck(h, req_buf, req_len, true, resp_buf, resp_cap, out_resp_len);
+    if (pst != ADM_OK) return pst;
     int64_t opr = adm_s_admq_check_op(req_buf, (int64_t)req_len, 1, h->sealed ? 1 : 0, allow_sealed_wire ? 1 : 0);
     if (opr < 0) return (int32_t)opr;
     uint32_t op = (uint32_t)opr;
@@ -4660,19 +4443,12 @@ int32_t adm_db_sync_pass_sealed(AdmDbHandle *h, const char *peer_id, int64_t pas
 }
 
 int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx) {
-    if (h == NULL || h->shell == NULL) {
-        return ADM_ERR_BAD_ARG;
-    }
+    if (h == NULL || h->shell == NULL) return ADM_ERR_BAD_ARG;
     AdmShell *sh = h->shell;
-    if (!shell_check_direct_owner(sh)) {
-        return ADM_ERR_LOCKED;
-    }
+    if (!shell_check_direct_owner(sh)) return ADM_ERR_LOCKED;
     pthread_mutex_lock(&sh->adm_mu);
-    h->dur_lost_cb = cb;
-    h->dur_lost_ctx = user_ctx;
-    while (h->dur_cb_inflight > 0u && !pthread_equal(h->dur_cb_tid, pthread_self())) {
-        pthread_cond_wait(&sh->adm_cv, &sh->adm_mu);
-    }
+    h->dur_lost_cb = cb; h->dur_lost_ctx = user_ctx;
+    while (h->dur_cb_inflight > 0u && !pthread_equal(h->dur_cb_tid, pthread_self())) pthread_cond_wait(&sh->adm_cv, &sh->adm_mu);
     pthread_mutex_unlock(&sh->adm_mu);
     return ADM_OK;
 }
@@ -4801,7 +4577,9 @@ int32_t adm_bridge_emit_hint(const char *store_id, const char *query_tag, uint64
 
 static size_t encode_vec_meta(uint8_t *out, size_t cap, uint64_t inc_id, int64_t sid,
                               int64_t tid, uint64_t max_bytes, uint32_t flags, const char *imp_id) {
-    return (size_t)adm_hc_encode_vec_meta(out, (uint64_t)cap, inc_id, sid, tid, max_bytes, flags, imp_id);
+    if (out == NULL || imp_id == NULL) return 0u;
+    int64_t v[5] = { (int64_t)inc_id, sid, tid, (int64_t)max_bytes, (int64_t)flags };
+    return (size_t)adm_s_vec_meta_encode(out, (int64_t)cap, v, (const uint8_t *)imp_id, (int64_t)strlen(imp_id));
 }
 
 /* Poison handle on malformed/undecodable post-commit receipt so committed backings are never
@@ -4813,23 +4591,9 @@ static void db_poison_handle_locked(AdmDbHandle *h) {
 }
 
 typedef struct ExtVecReopenArg {
-    AdmDbHandle *db;
-    int fd;
-    uint64_t file_size;
-    const uint8_t *meta;
-    size_t meta_len;
-    const char *imp_id;
-    bool copy_mode;
-    const char *stage_name;
-    bool use_mmap;
-    const uint8_t *heap_buf;
-    int64_t out_slot_tok;
-    int32_t out_status;
-    bool out_va_fallback;
-    bool out_poison;
-    bool out_revoked_clean;
-    uint8_t rbuf[512];
-    size_t rlen;
+    AdmDbHandle *db; int fd; uint64_t file_size; const uint8_t *meta, *heap_buf; size_t meta_len, rlen;
+    const char *imp_id, *stage_name; bool copy_mode, use_mmap, out_va_fallback, out_poison, out_revoked_clean;
+    int64_t out_slot_tok; int32_t out_status; uint8_t rbuf[512];
 } ExtVecReopenArg;
 
 /* Classify a vector R1 C-ABI reply: returns 0 on OK ADMR, 1 on trap (must not revoke), -1 on abort/malformed. */
@@ -4848,37 +4612,21 @@ static int vec_classify_admr_reply(AdmShell *sh, int64_t arc, const uint8_t *rbu
 
 static int64_t ext_cb_vec_reopen(AdmShell *sh, void *varg) {
     ExtVecReopenArg *a = (ExtVecReopenArg *)varg;
-    a->out_slot_tok = 0;
-    a->out_status = ADM_ERR_IO;
-    a->out_va_fallback = false;
-    a->out_poison = false;
-    a->out_revoked_clean = false;
-    a->rlen = 0u;
+    a->out_slot_tok = 0; a->out_status = ADM_ERR_IO;
+    a->out_va_fallback = a->out_poison = a->out_revoked_clean = false; a->rlen = 0u;
 #ifndef ADM_NO_NATIVE_ENGINE
     if (!a->use_mmap) {
-        if (sh->r1_vec_reopen_heap == NULL) {
-            a->out_status = ADM_ERR_UNSUPPORTED_PROFILE;
-            return -1;
-        }
+        if (sh->r1_vec_reopen_heap == NULL) { a->out_status = ADM_ERR_UNSUPPORTED_PROFILE; return -1; }
         int64_t arc = sh->r1_vec_reopen_heap(a->db->engine_handle, a->meta, (int64_t)a->meta_len,
-                                             a->heap_buf, (int64_t)a->file_size,
-                                             a->rbuf, (int64_t)sizeof(a->rbuf));
+                                             a->heap_buf, (int64_t)a->file_size, a->rbuf, (int64_t)sizeof(a->rbuf));
         bool abort_ev = false;
-        int cls = vec_classify_admr_reply(sh, arc, a->rbuf, sizeof(a->rbuf), &a->rlen,
-                                          &a->out_status, &a->out_poison, &abort_ev);
+        int cls = vec_classify_admr_reply(sh, arc, a->rbuf, sizeof(a->rbuf), &a->rlen, &a->out_status, &a->out_poison, &abort_ev);
         return (cls >= 0) ? 0 : (arc < 0 ? arc : -1);
     }
-    if (sh->r1_vec_reopen_ext == NULL) {
-        a->out_status = ADM_ERR_UNSUPPORTED_PROFILE;
-        return -1;
-    }
+    if (sh->r1_vec_reopen_ext == NULL) { a->out_status = ADM_ERR_UNSUPPORTED_PROFILE; return -1; }
     uint64_t res_id = 0u;
     int32_t vrc = alien_ext_bytes_va_reserve(a->file_size, &res_id);
-    if (vrc != 0) {
-        a->out_va_fallback = true;
-        a->out_status = ADM_ERR_CAPACITY_EXCEEDED;
-        return (int64_t)vrc;
-    }
+    if (vrc != 0) { a->out_va_fallback = true; a->out_status = ADM_ERR_CAPACITY_EXCEEDED; return (int64_t)vrc; }
     size_t mlen = (size_t)a->file_size;
     int mflags = MAP_PRIVATE;
 #if defined(MAP_POPULATE)
@@ -4895,124 +4643,69 @@ static int64_t ext_cb_vec_reopen(AdmShell *sh, void *varg) {
 #if defined(MADV_NORMAL)
     (void)madvise(base, mlen, MADV_NORMAL);
 #endif
-    int64_t tok = alien_ext_bytes_register(base, mlen, a->db->db_incarnation_tag,
-                                           ADM_EXT_BYTES_UNMAP_MUNMAP, res_id);
+    int64_t tok = alien_ext_bytes_register(base, mlen, a->db->db_incarnation_tag, ADM_EXT_BYTES_UNMAP_MUNMAP, res_id);
     if (tok <= 0) {
         a->out_status = ext_unmap_or_quarantine_raw(base, mlen, res_id, &a->db->store_h, &sh->store);
         a->out_va_fallback = (a->out_status == ADM_ERR_CAPACITY_EXCEEDED);
         return tok;
     }
-    /* Record trusted one-use (TC, slot_tok, db_incarnation_id, pending_import_id) binding before call. */
     vec_pending_bind_set(tok, a->db->db_incarnation_tag, a->imp_id);
-    int64_t arc = sh->r1_vec_reopen_ext(a->db->engine_handle, a->meta, (int64_t)a->meta_len,
-                                        tok, a->rbuf, (int64_t)sizeof(a->rbuf));
+    int64_t arc = sh->r1_vec_reopen_ext(a->db->engine_handle, a->meta, (int64_t)a->meta_len, tok, a->rbuf, (int64_t)sizeof(a->rbuf));
     vec_pending_bind_clear();
 
     bool abort_ev = false;
-    int cls = vec_classify_admr_reply(sh, arc, a->rbuf, sizeof(a->rbuf), &a->rlen,
-                                      &a->out_status, &a->out_poison, &abort_ev);
-    if (cls == 0 || cls == 1 || !abort_ev) {
-        a->out_slot_tok = tok;
-        return (cls >= 0) ? 0 : -1;
-    }
-    /* Clean pre-commit abort: safe to unpin+revoke via unified helper. */
-    int32_t ust = vec_revoke_token_and_cleanup(a->db, tok, a->copy_mode, a->stage_name, true);
-    if (ust == ADM_OK) {
-        a->out_revoked_clean = true;
-    } else {
-        a->out_slot_tok = tok;
-        a->out_status = ADM_ERR_UNMAP_FAILED;
-    }
+    int cls = vec_classify_admr_reply(sh, arc, a->rbuf, sizeof(a->rbuf), &a->rlen, &a->out_status, &a->out_poison, &abort_ev);
+    if (cls == 0 || cls == 1 || !abort_ev) { a->out_slot_tok = tok; return (cls >= 0) ? 0 : -1; }
+    if (vec_revoke_token_and_cleanup(a->db, tok, a->copy_mode, a->stage_name, true) == ADM_OK) a->out_revoked_clean = true;
+    else { a->out_slot_tok = tok; a->out_status = ADM_ERR_UNMAP_FAILED; }
     return (arc < 0) ? arc : -1;
 #else
-    (void)sh;
-    a->out_status = ADM_ERR_UNSUPPORTED_PLATFORM;
-    return -1;
+    (void)sh; a->out_status = ADM_ERR_UNSUPPORTED_PLATFORM; return -1;
 #endif
 }
 
-typedef struct ExtVecOpArg {
-    int64_t engine_handle;
-    int64_t sid;
-    bool is_rebuild;
-    int32_t out_status;
-    bool out_poison;
-    uint8_t rbuf[512];
-    size_t rlen;
-} ExtVecOpArg;
+typedef struct { int64_t engine_handle, sid; bool is_rebuild, out_poison; int32_t out_status; uint8_t rbuf[512]; size_t rlen; } ExtVecOpArg;
 
 static int64_t ext_cb_vec_op(AdmShell *sh, void *varg) {
     ExtVecOpArg *a = (ExtVecOpArg *)varg;
-    a->out_status = ADM_ERR_IO;
-    a->out_poison = false;
-    a->rlen = 0u;
+    a->out_status = ADM_ERR_IO; a->out_poison = false; a->rlen = 0u;
     int64_t (*fn)(int64_t, int64_t, void *, int64_t) = a->is_rebuild ? sh->r1_vec_rebuild : sh->r1_vec_drop;
-    if (fn == NULL) {
-        a->out_status = ADM_ERR_UNSUPPORTED_PROFILE;
-        return -1;
-    }
+    if (fn == NULL) { a->out_status = ADM_ERR_UNSUPPORTED_PROFILE; return -1; }
     int64_t arc = fn(a->engine_handle, a->sid, a->rbuf, (int64_t)sizeof(a->rbuf));
     bool abort_ev = false;
-    int cls = vec_classify_admr_reply(sh, arc, a->rbuf, sizeof(a->rbuf), &a->rlen,
-                                      &a->out_status, &a->out_poison, &abort_ev);
+    int cls = vec_classify_admr_reply(sh, arc, a->rbuf, sizeof(a->rbuf), &a->rlen, &a->out_status, &a->out_poison, &abort_ev);
     return (cls >= 0) ? 0 : (arc < 0 ? arc : -1);
 }
 
-typedef struct ExtVecExportArg {
-    int64_t engine_handle;
-    int64_t sid;
-    uint8_t *dst;
-    size_t cap;
-    int64_t out_rc;
-} ExtVecExportArg;
+typedef struct { int64_t engine_handle, sid; uint8_t *dst; size_t cap; int64_t out_rc; } ExtVecExportArg;
 
 static int64_t ext_cb_vec_export(AdmShell *sh, void *varg) {
     ExtVecExportArg *a = (ExtVecExportArg *)varg;
-    if (sh == NULL || sh->r1_vec_export == NULL) {
-        a->out_rc = ADM_ABI_ERR_VEC_STUB;
-        return -1;
-    }
+    if (sh == NULL || sh->r1_vec_export == NULL) { a->out_rc = ADM_ABI_ERR_VEC_STUB; return -1; }
     a->out_rc = sh->r1_vec_export(a->engine_handle, a->sid, a->dst, (int64_t)a->cap);
-    if (sh->ops.last_error != NULL && sh->ops.last_error() != NULL) {
-        a->out_rc = ADM_ABI_ERR_POISONED;
-    }
+    if (sh->ops.last_error != NULL && sh->ops.last_error() != NULL) a->out_rc = ADM_ABI_ERR_POISONED;
     return a->out_rc;
 }
 
 static bool read_all_fd_exact(int fd, uint8_t *buf, size_t len) {
-    size_t off = 0u;
-    while (off < len) {
+    for (size_t off = 0u; off < len; ) {
         ssize_t r = read(fd, buf + off, len - off);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
+        if (r < 0) { if (errno == EINTR) continue; return false; }
         if (r == 0) return false;
         off += (size_t)r;
     }
-    uint8_t extra = 0u;
-    ssize_t er;
-    do {
-        er = read(fd, &extra, 1u);
-    } while (er < 0 && errno == EINTR);
+    uint8_t extra = 0u; ssize_t er;
+    do { er = read(fd, &extra, 1u); } while (er < 0 && errno == EINTR);
     return (er == 0);
 }
 
-/* Serve-loop readback of a bounded <= 512 B vector receipt committed into slot `pending`. */
-static int32_t serve_vec_read_receipt(AdmShell *sh, int64_t eh, int64_t rlen_hint,
-                                      uint8_t *rbuf, size_t rcap, size_t *out_rlen,
-                                      uint32_t *out_admr_st, AdmMvCur *out_cur) {
-    if (rlen_hint < (int64_t)ADM_ADMP_MIN_BYTES || rlen_hint > (int64_t)rcap) {
-        return ADM_ERR_UNKNOWN_OUTCOME;
-    }
+static int32_t serve_vec_read_receipt(AdmShell *sh, int64_t eh, int64_t rlen_hint, uint8_t *rbuf, size_t rcap,
+                                      size_t *out_rlen, uint32_t *out_admr_st, AdmMvCur *out_cur) {
+    if (rlen_hint < (int64_t)ADM_ADMP_MIN_BYTES || rlen_hint > (int64_t)rcap) return ADM_ERR_UNKNOWN_OUTCOME;
     int64_t got = 0;
     int32_t rst = shell_call_cmd(sh, ADM_CMD_READ, eh, rbuf, (int64_t)rcap, false, &got);
-    if (rst != ADM_OK) {
-        return rst;
-    }
-    if (got != rlen_hint || !parse_admr_header(rbuf, (size_t)got, out_admr_st, out_cur)) {
-        return ADM_ERR_UNKNOWN_OUTCOME;
-    }
+    if (rst != ADM_OK) return rst;
+    if (got != rlen_hint || !parse_admr_header(rbuf, (size_t)got, out_admr_st, out_cur)) return ADM_ERR_UNKNOWN_OUTCOME;
     *out_rlen = (size_t)got;
     return ADM_OK;
 }
@@ -5050,30 +4743,18 @@ static bool vec_check_retired_id(const AdmDbHandle *h, const uint8_t *ret_ptr, s
 static int32_t vec_reopen_try_mmap_locked(AdmDbHandle *h, ExtVecReopenArg *rarg, int *mfd, uint8_t mk,
                                           int64_t sid, uint64_t fsz, bool copy_mode, const char *imp_id,
                                           const char *stage_name, bool *want_mmap) {
-    int64_t cb_rc = 0;
+    int64_t cb_rc = 0, out_st = 0;
     int32_t cst = shell_call_ext(h->shell, ext_cb_vec_reopen, rarg, &cb_rc);
-    if (cst != ADM_OK) {
-        close(*mfd); *mfd = -1;
-        if (rarg->out_slot_tok > 0) (void)db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok);
-        return cst;
-    }
-    if (rarg->out_va_fallback) { *want_mmap = false; return ADM_OK; }
-    close(*mfd); *mfd = -1;
-    if (rarg->out_poison) {
-        if (rarg->out_slot_tok > 0) (void)db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok);
-        db_poison_handle_locked(h);
-        return ADM_ERR_UNKNOWN_OUTCOME;
-    }
-    if (rarg->out_status != ADM_OK) {
-        if (!rarg->out_revoked_clean && rarg->out_slot_tok > 0) {
-            (void)db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok);
-        } else if (rarg->out_slot_tok == 0 && !rarg->out_revoked_clean &&
-                   rarg->out_status != ADM_ERR_UNMAP_FAILED && stage_name[0] != '\0') {
-            adm_store_vec_unlink_staged(&h->store_h, stage_name);
-        }
-        return rarg->out_status;
-    }
-    return ADM_OK;
+    int64_t v[7] = { cst, rarg->out_va_fallback, rarg->out_poison, rarg->out_status,
+                     rarg->out_revoked_clean, rarg->out_slot_tok, stage_name[0] != '\0' };
+    int64_t act = adm_s_core_op_guard(5, v, &out_st);
+    if (act < 0) { close(*mfd); *mfd = -1; db_poison_handle_locked(h); return ADM_ERR_UNKNOWN_OUTCOME; }
+    if ((act & 16) != 0) { *want_mmap = false; return ADM_OK; }
+    if ((act & 1) != 0) { close(*mfd); *mfd = -1; }
+    if ((act & 2) != 0) (void)db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok);
+    if ((act & 4) != 0) db_poison_handle_locked(h);
+    if ((act & 8) != 0) adm_store_vec_unlink_staged(&h->store_h, stage_name);
+    return (int32_t)out_st;
 }
 
 static int32_t vec_reopen_try_heap_locked(AdmDbHandle *h, ExtVecReopenArg *rarg, int *mfd, uint64_t fsz,
@@ -5135,39 +4816,32 @@ static int32_t vec_reopen_commit_receipt_locked(AdmDbHandle *h, const ExtVecReop
                    vec_check_retired_id(h, cur.p + (size_t)rv[2], (size_t)rv[3], had_old_map, expected_old_map, retired_id);
     int64_t live_cnt = rv[0], shard_cnt = rv[1];
     size_t ret_len = (size_t)rv[3];
-    if (!body_ok) {
-        if (rarg->out_slot_tok > 0) (void)db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok);
-        if (did_heap && heap_res > 0u) admit_release(h->shell, 0u, heap_res);
+    int64_t cm_v[5] = { body_ok, rarg->out_slot_tok, shard_cnt, did_heap, ret_len > 0u };
+    int64_t act = adm_s_core_op_guard(2, cm_v, NULL);
+    if (act < 0) { db_poison_handle_locked(h); return ADM_ERR_UNKNOWN_OUTCOME; }
+    if ((act & 1) != 0) {
+        if ((act & 2) != 0) (void)db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok);
+        if ((act & 32) != 0 && heap_res > 0u) admit_release(h->shell, 0u, heap_res);
         db_poison_handle_locked(h);
         return ADM_ERR_UNKNOWN_OUTCOME;
     }
-
     int32_t rc = ADM_OK;
-    if (rarg->out_slot_tok > 0) {
-        if (shard_cnt > 0) {
-            if (!db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok)) {
-                db_poison_handle_locked(h); return ADM_ERR_UNKNOWN_OUTCOME;
-            }
-            vec_heap_drop_sid(h, sid);
-        } else {
-            int32_t ust = vec_revoke_token_and_cleanup(h, rarg->out_slot_tok, copy_mode, stage_name, false);
-            if (ust != ADM_OK) {
-                (void)db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok);
-                rc = ust;
-            }
-            vec_heap_drop_sid(h, sid);
-        }
-    } else if (did_heap) {
-        if (shard_cnt > 0) {
-            if (!vec_heap_record_sid(h, sid, heap_retain)) {
-                admit_release(h->shell, 0u, heap_res); db_poison_handle_locked(h); return ADM_ERR_UNKNOWN_OUTCOME;
-            }
-        } else {
-            admit_release(h->shell, 0u, heap_res);
-            vec_heap_drop_sid(h, sid);
+    if ((act & 2) != 0 && !db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok)) {
+        db_poison_handle_locked(h); return ADM_ERR_UNKNOWN_OUTCOME;
+    }
+    if ((act & 4) != 0) {
+        int32_t ust = vec_revoke_token_and_cleanup(h, rarg->out_slot_tok, copy_mode, stage_name, false);
+        if (ust != ADM_OK) {
+            (void)db_record_mapped_entry(h, mk, imp_id, copy_mode ? stage_name : NULL, sid, (size_t)fsz, rarg->out_slot_tok);
+            rc = ust;
         }
     }
-    if (ret_len > 0u) {
+    if ((act & 16) != 0 && !vec_heap_record_sid(h, sid, heap_retain)) {
+        admit_release(h->shell, 0u, heap_res); db_poison_handle_locked(h); return ADM_ERR_UNKNOWN_OUTCOME;
+    }
+    if ((act & 32) != 0) admit_release(h->shell, 0u, heap_res);
+    if ((act & 8) != 0) vec_heap_drop_sid(h, sid);
+    if ((act & 64) != 0) {
         int32_t rst = db_revoke_mapped_seg_by_name(h, retired_id);
         if (rst != ADM_OK && rc == ADM_OK) rc = rst;
     }
@@ -5266,7 +4940,6 @@ static int32_t vec_dispatch_export(AdmShell *sh, int64_t sid, ExtVecExportArg *e
                                 earg->dst, (int64_t)earg->cap, NULL, 0, sid, &earg->out_rc);
 }
 
-/* Shared host wrapper for adm_db_vec_rebuild (is_rebuild=true) and adm_db_vec_drop (is_rebuild=false). */
 static int32_t db_vec_rebuild_or_drop(AdmDbHandle *h, int64_t sid, bool is_rebuild,
                                       uint32_t *out_shards, uint64_t *out_live) {
     if (h == NULL || h->shell == NULL || sid < 1 || sid > ADM_I61_MAX) return ADM_ERR_BAD_ARG;
@@ -5275,101 +4948,61 @@ static int32_t db_vec_rebuild_or_drop(AdmDbHandle *h, int64_t sid, bool is_rebui
     int32_t pst = db_vec_lock_preflight(h, true, false);
     if (pst != ADM_OK) return pst;
     AdmShell *sh = h->shell;
-
-    char expected_old_map[96];
+    char expected_old_map[96], retired_id[96];
     bool had_old_map = db_find_mapped_name_for_sid_locked(h, sid, expected_old_map, sizeof(expected_old_map));
-    ExtVecOpArg arg;
-    memset(&arg, 0, sizeof(arg));
-    arg.engine_handle = h->engine_handle;
-    arg.sid = sid;
-    arg.is_rebuild = is_rebuild;
+    ExtVecOpArg arg = { .engine_handle = h->engine_handle, .sid = sid, .is_rebuild = is_rebuild };
+    int32_t est = ADM_OK;
     if (sh->use_r1_direct) {
         int64_t cb_rc = 0;
-        int32_t cst = shell_call_ext(sh, ext_cb_vec_op, &arg, &cb_rc);
-        if (cst != ADM_OK) { pthread_mutex_unlock(&h->op_mu); return cst; }
-        if (arg.out_poison) {
-            db_poison_handle_locked(h);
-            pthread_mutex_unlock(&h->op_mu);
-            return ADM_ERR_UNKNOWN_OUTCOME;
-        }
-        if (arg.out_status != ADM_OK) { pthread_mutex_unlock(&h->op_mu); return arg.out_status; }
+        est = shell_call_ext(sh, ext_cb_vec_op, &arg, &cb_rc);
+        if (est == ADM_OK && arg.out_poison) { db_poison_handle_locked(h); est = ADM_ERR_UNKNOWN_OUTCOME; }
+        else if (est == ADM_OK) est = arg.out_status;
     } else {
-        int32_t est = serve_vec_exec_and_read(h, is_rebuild ? ADM_CMD_VEC_REBUILD : ADM_CMD_VEC_DROP,
-                                              NULL, sid, NULL, 0, arg.rbuf, sizeof(arg.rbuf), &arg.rlen);
-        if (est != ADM_OK) { pthread_mutex_unlock(&h->op_mu); return est; }
+        est = serve_vec_exec_and_read(h, is_rebuild ? ADM_CMD_VEC_REBUILD : ADM_CMD_VEC_DROP,
+                                      NULL, sid, NULL, 0, arg.rbuf, sizeof(arg.rbuf), &arg.rlen);
     }
-
-    uint32_t admr_st = 999u;
-    AdmMvCur cur;
-    int64_t rv[4] = {0};
+    if (est != ADM_OK) { pthread_mutex_unlock(&h->op_mu); return est; }
+    uint32_t admr_st = 999u; AdmMvCur cur; int64_t rv[4] = {0};
     bool body_ok = parse_admr_header(arg.rbuf, arg.rlen, &admr_st, &cur) && admr_st == ADM_ADMR_STATUS_OK &&
                    adm_s_parse_vec_receipt(cur.p, (int64_t)cur.len, is_rebuild ? 1 : 2, rv) != 0;
-    int64_t scnt = rv[0], lcnt = rv[1];
     const uint8_t *ret_ptr = body_ok ? (cur.p + (size_t)rv[2]) : NULL;
     size_t ret_len = body_ok ? (size_t)rv[3] : 0u;
-    char retired_id[96];
     if (!body_ok || !vec_check_retired_id(h, ret_ptr, ret_len, had_old_map, expected_old_map, retired_id)) {
-        db_poison_handle_locked(h);
-        pthread_mutex_unlock(&h->op_mu);
-        return ADM_ERR_UNKNOWN_OUTCOME;
+        db_poison_handle_locked(h); pthread_mutex_unlock(&h->op_mu); return ADM_ERR_UNKNOWN_OUTCOME;
     }
-
     vec_heap_drop_sid(h, sid);
     int32_t rc = (ret_len > 0u) ? db_revoke_mapped_seg_by_name(h, retired_id) : ADM_OK;
-    if (is_rebuild) {
-        if (out_shards != NULL) *out_shards = (uint32_t)scnt;
-        if (out_live != NULL) *out_live = (uint64_t)lcnt;
-    }
+    if (is_rebuild) { if (out_shards != NULL) *out_shards = (uint32_t)rv[0]; if (out_live != NULL) *out_live = (uint64_t)rv[1]; }
     pthread_mutex_unlock(&h->op_mu);
     return rc;
 }
 
-int32_t adm_db_vec_rebuild(AdmDbHandle *h, int64_t sid, uint32_t *out_shards, uint64_t *out_live) {
-    return db_vec_rebuild_or_drop(h, sid, true, out_shards, out_live);
-}
-
-int32_t adm_db_vec_drop(AdmDbHandle *h, int64_t sid) {
-    return db_vec_rebuild_or_drop(h, sid, false, NULL, NULL);
-}
+int32_t adm_db_vec_rebuild(AdmDbHandle *h, int64_t sid, uint32_t *out_shards, uint64_t *out_live) { return db_vec_rebuild_or_drop(h, sid, true, out_shards, out_live); }
+int32_t adm_db_vec_drop(AdmDbHandle *h, int64_t sid) { return db_vec_rebuild_or_drop(h, sid, false, NULL, NULL); }
 
 int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path) {
-    if (h == NULL || h->shell == NULL || out_path == NULL || out_path[0] == '\0' ||
-        sid < 1 || sid > (int64_t)UINT32_MAX) {
-        return ADM_ERR_BAD_ARG;
-    }
-    /* Unconditionally reject plaintext file export on sealed handles (Addendum section 2.5). */
+    if (h == NULL || h->shell == NULL || out_path == NULL || out_path[0] == '\0' || sid < 1 || sid > (int64_t)UINT32_MAX) return ADM_ERR_BAD_ARG;
     int32_t st = db_vec_lock_preflight(h, false, true);
     if (st != ADM_OK) return st;
     AdmShell *sh = h->shell;
-
-    int pfd = -1;
-    char leaf[256];
+    int pfd = -1; char leaf[256];
     AdmStatus pst = adm_store_vec_export_preflight(&h->store_h, out_path, &pfd, leaf, sizeof(leaf));
-    if (pst != ADM_OK) {
-        pthread_mutex_unlock(&h->op_mu);
-        return (int32_t)pst;
-    }
-
+    if (pst != ADM_OK) { pthread_mutex_unlock(&h->op_mu); return (int32_t)pst; }
     uint32_t cur_n = atomic_load_explicit(&h->mapped_seg_count, memory_order_relaxed);
     int64_t midx = (cur_n > 0u) ? adm_s_mapped_find_sid((const uint8_t *)h->mapped_segs, (int64_t)((size_t)cur_n * 224u), (int64_t)cur_n, sid, 2) : -1;
-    int64_t ec_in[3] = { midx >= 0 ? 1 : 0, (midx >= 0) ? (int64_t)h->mapped_segs[(uint32_t)midx].byte_len : (int64_t)vec_heap_find_bytes(h, sid), (int64_t)ADM_ADMH_MAX_FILE_BYTES };
+    int64_t ec_in[3] = { midx >= 0, (midx >= 0) ? (int64_t)h->mapped_segs[(uint32_t)midx].byte_len : (int64_t)vec_heap_find_bytes(h, sid), (int64_t)ADM_ADMH_MAX_FILE_BYTES };
     size_t cap = (size_t)adm_s_core_op_plan(3, NULL, 0, ec_in, NULL);
-    if (admit_reserve(sh, 0u, (uint64_t)cap, (uint64_t)cap, true) != ADM_OK) {
-        close(pfd);
-        pthread_mutex_unlock(&h->op_mu);
-        return ADM_ERR_CAPACITY_EXCEEDED;
-    }
+    if (admit_reserve(sh, 0u, (uint64_t)cap, (uint64_t)cap, true) != ADM_OK) { close(pfd); pthread_mutex_unlock(&h->op_mu); return ADM_ERR_CAPACITY_EXCEEDED; }
     uint64_t res_cap = (uint64_t)cap;
     uint8_t *buf = (uint8_t *)malloc(cap);
     int32_t ret = ADM_ERR_CAPACITY_EXCEEDED;
     if (buf != NULL) {
-        ExtVecExportArg earg = { .engine_handle = h->engine_handle, .sid = sid, .dst = buf, .cap = cap, .out_rc = 0 };
+        ExtVecExportArg earg = { .engine_handle = h->engine_handle, .sid = sid, .dst = buf, .cap = cap };
         int32_t cst = vec_dispatch_export(sh, sid, &earg);
         int64_t er_v[2] = { earg.out_rc, (int64_t)earg.cap }, need64 = 0;
         int64_t er_c = (cst == ADM_OK) ? adm_s_classify_abi_reply(3, er_v, &need64) : (int64_t)cst;
         if (cst == ADM_OK && er_c == 1) {
-            if (need64 <= 0 || ((uint64_t)need64 > res_cap &&
-                                admit_reserve(sh, 0u, (uint64_t)need64 - res_cap, (uint64_t)need64 - res_cap, true) != ADM_OK)) {
+            if (need64 <= 0 || ((uint64_t)need64 > res_cap && admit_reserve(sh, 0u, (uint64_t)need64 - res_cap, (uint64_t)need64 - res_cap, true) != ADM_OK)) {
                 cst = ADM_ERR_CAPACITY_EXCEEDED;
             } else {
                 if ((uint64_t)need64 > res_cap) res_cap = (uint64_t)need64;

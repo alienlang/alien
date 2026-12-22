@@ -239,15 +239,6 @@
   (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
 
-  ;; Read u60 from an 8-byte LE lane; returns -1 if top 4 bits are non-zero.
-  (def- u60-at ((s str) (off i64)) -> i64
-    (let ((lo (bytes-u32-at s off)) (hi (bytes-u32-at s (fx+ off 4))))
-      (if (fx> hi 268435455) -1 (fxor lo (fxshl hi 32)))))
-
-  ;; True iff bytes[off..end) are all 0.
-  (def- zero-range-p ((s str) (off i64) (end i64)) -> bool
-    (cond ((fx>= off end) t) ((not (fx= (char-code-at s off) 0)) nil) (t (zero-range-p s (fx+ off 1) end))))
-
   ;; Encode a creation/stability record with magic ("ADMK" or "ADMT"):
   ;; magic(4) ver(4) mode(1) cls(1) pad(2) heap-budget(8) name-len(2) ed-id(16) enc-name(name-len) crc32c(4).
   (def- enc-creation-rec ((magic str) (rec CreationRec)) -> (res/Result str StoreErr)
@@ -284,7 +275,7 @@
             ((not (fx= (u16-at b 10) 0)) (res/Err (StoreBadRecord)))
             (t (let ((m (char-code-at b 8))
                      (c (char-code-at b 9))
-                     (hb (u60-at b 12))
+                     (hb (sg/read-u60 b 12))
                      (ed (sub b 22 38))
                      (nm (sub b 38 (fx+ 38 nl))))
                  (if (or (not (sg/durability-valid-p m c)) (fx< hb 1) (not (edition-id-valid-p ed))
@@ -376,7 +367,7 @@
             ((not (string-eq-at b 0 "ADMF")) (res/Err (StoreBadRecord)))
             ((not (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))) (res/Err (StoreBadRecord)))
             ((not (fx= (bytes-u32-at b (fx- n 4)) (bytes-crc32c b 0 (fx- n 4)))) (res/Err (StoreBadRecord)))
-            ((not (zero-range-p b 9 12)) (res/Err (StoreBadRecord)))
+            ((not (sg/all-zero-p b 9 12)) (res/Err (StoreBadRecord)))
             (t (let ((bkb (char-code-at b 8))
                      (ed (sub b 16 32))
                      (nm (sub b 32 (fx+ 32 nl)))
