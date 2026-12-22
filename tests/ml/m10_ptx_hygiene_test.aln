@@ -964,7 +964,9 @@
         (list "recsys_e2e" "tests/ml/m18_recsys_e2e_ffi_test.aln"
               "[PASS] m18_recsys_e2e_cabi_test:" "[SKIP] m18_recsys_e2e_ffi_test:" "")
         (list "rt_cpu_selftest" "tests/ml/m18_ffi_rt_cpu_selftest_ffi_test.aln"
-              "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:" "")))
+              "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:" "")
+        (list "w32b_bigo" "tests/ml/m19_w32b_bigo_ffi_test.aln"
+              "[PASS] m19_w32b_bigo:" "[SKIP] m19_w32b_bigo_ffi_test:" "")))
 
 ;; Report whether either captured child stream emitted a [SKIP] diagnostic.
 (def- output-has-skip? ((out str) (err str)) -> bool
@@ -989,6 +991,10 @@
                    ((equal label "rt_cpu_selftest")
                     (cons (cons "RT_CPU_ST_VALGRIND" "")
                           (cons (cons "RT_CPU_ST_TIMEOUT_SEC" "120") env0)))
+                   ((equal label "w32b_bigo")
+                    (cons (cons "W32B_PTX_DIR" "")
+                          (cons (cons "W32B_VALGRIND" "")
+                                (cons (cons "W32B_TIMEOUT_SEC" "180") env0))))
                    (t env0)))
            (env (if (fx> (len m10-cc) 0) (cons (cons "CC" m10-cc) env1) env1)))
       (cons (vec label (list "./build/alien-run" "--lib-dir" "lib" script) env nil 300)

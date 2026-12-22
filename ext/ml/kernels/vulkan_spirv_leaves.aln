@@ -1,6 +1,8 @@
 ;;; ext/ml/kernels/vulkan_spirv_leaves.aln -- Freestanding Typed Alien-S SPIR-V 1.0 structural
-;;; and semantic verifier leaves plus Vulkan runtime host-validation leaves
-;;; (spv_as_vk_{elems,type_rank,embed_ids_ok,divides_p,sdpa_shape,last3d,copy3d_check})
+;;; and semantic verifier leaves plus Vulkan runtime host/slot/device leaves
+;;; (spv_as_vk_{elems,type_rank,embed_ids_ok,divides_p,last3d,udiv,groups,fits,plan_*,
+;;;  dev_score,has_ext,compute_family,pick_memory,check_limits,buf_size,resolve,
+;;;  alloc_slot_find,alloc_commit,free_slot,pop_occupied,validate_xfer,resolve_bufs,pack_info})
 ;;; for ext/ml/rt_vulkan_spirv.h and ext/ml/rt_vulkan_ops.c.
 ;;;
 ;;; Compiled ahead of time to an ELF64 / Mach-O 64 object via ext/ml/kernels/build_fs_leaf_obj.aln
@@ -280,6 +282,12 @@
       (if (= dt 3) (return 3))
       (if (= dt 4) (return 2))
       (return 1))
+
+    ;; Scores a candidate Vulkan physical device: returns spv_as_vk_type_rank(dt) in [1..5] iff
+    ;; api_ver >= VK_API_VERSION_1_1 (4198400), qf != UINT32_MAX, and mt != UINT32_MAX; else 0.
+    (def spv_as_vk_dev_score ((api_ver i64) (dt i64) (qf i64) (mt i64)) -> i64
+      (if (or (< api_ver 4198400) (or (= qf 4294967295) (= mt 4294967295))) (return 0))
+      (return (call-leaf spv_as_vk_type_rank dt)))
 
     ;; Validates T little-endian token IDs (kind: 0=U32, 1=I32, 2=I64) are all in [0, vocab).
     ;; Returns 1 if valid, 0 otherwise.
@@ -627,4 +635,248 @@
         (if (= rc 0)
           (put-u32! out 40 (call-leaf spv_as_vk_groups (load-u32 out 40) (load-u64 req 104))))
         (return rc)))
+
+    ;; Scans n VkExtensionProperties entries (260 B each, extensionName[256] at +0) for C string name.
+    ;; Matches strncmp(ext[i].extensionName, name, 256) == 0 without overflow; returns 1 if found, else 0.
+    (def spv_as_vk_has_ext ((exts (slice u8)) (n i64) (name (slice u8))) -> i64
+      (let ((elen i64 (len exts)) (nlen i64 (len name)) (i i64 0) (base i64 0))
+        (if (or (<= n 0) (< elen 260)) (return 0))
+        (while (and (< i n) (<= (+ base 260) elen))
+          (let ((j i64 0) (eq i64 1))
+            (while (and (< j 256) (!= eq 0))
+              (let ((ec i64 (at exts (+ base j)))
+                    (nc i64 (if (< j nlen) (at name j) 0)))
+                (if (!= ec nc)
+                  (set! eq 0)
+                  (if (= ec 0)
+                    (set! j 256)
+                    (set! j (+ j 1))))))
+            (if (!= eq 0) (return 1)))
+          (set! base (+ base 260))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Scans nq VkQueueFamilyProperties entries (24 B each: queueFlags u32 at +0, queueCount u32 at +4).
+    ;; Returns the first compute-capable queue family index (flag bit 1 set, count > 0), or UINT32_MAX.
+    (def spv_as_vk_compute_family ((qprops (slice u8)) (nq i64)) -> i64
+      (let ((qlen i64 (len qprops)) (i i64 0) (base i64 0))
+        (while (and (< i nq) (<= (+ base 24) qlen))
+          (if (and (!= (bit-and (load-u32 qprops base) 2) 0)
+                   (> (load-u32 qprops (+ base 4)) 0))
+            (return i))
+          (set! base (+ base 24))
+          (set! i (+ i 1)))
+        (return 4294967295)))
+
+    ;; Scans VkPhysicalDeviceMemoryProperties (count u32 at +0, 32 x 8B VkMemoryType at +4) for a
+    ;; host-visible + host-coherent (bits 1|2 = 6) type, preferring host-cached (bit 3 = 8); else UINT32_MAX.
+    (def spv_as_vk_pick_memory ((mp (slice u8))) -> i64
+      (if (< (len mp) 260) (return 4294967295))
+      (let ((n i64 (load-u32 mp 0)) (best i64 4294967295) (i i64 0))
+        (if (> n 32) (set! n 32))
+        (while (< i n)
+          (let ((f i64 (load-u32 mp (+ 4 (shl i 3)))))
+            (if (= (bit-and f 6) 6)
+              (let ()
+                (if (!= (bit-and f 8) 0) (return i))
+                (if (= best 4294967295) (set! best i)))))
+          (set! i (+ i 1)))
+        (return best)))
+
+    ;; Checks VkPhysicalDeviceLimits (pinned offsets: maxPC=32, maxAllocs=36, shmem=216, wgCnt=220,
+    ;; wgInv=232, wgSz=236) and writes [max_allocs, group_cap0, group_cap1] u32s into out_caps[12].
+    ;; Returns 1 iff compute minimums (40B PC, 256 inv, [64,16] wg, 2048B shmem) hold, else 0.
+    (def spv_as_vk_check_limits ((lim (slice u8)) (out_caps (slice u8 mut))) -> i64
+      (if (or (< (len lim) 244) (< (len out_caps) 12)) (return 0))
+      (let* ((max_pc i64 (load-u32 lim 32))
+             (max_allocs i64 (load-u32 lim 36))
+             (max_shmem i64 (load-u32 lim 216))
+             (c0 i64 (load-u32 lim 220))
+             (c1 i64 (load-u32 lim 224))
+             (wg_inv i64 (load-u32 lim 232))
+             (wg_sz0 i64 (load-u32 lim 236))
+             (wg_sz1 i64 (load-u32 lim 240))
+             (g0 i64 (if (or (= c0 0) (> c0 65535)) 65535 c0))
+             (g1 i64 (if (or (= c1 0) (> c1 65535)) 65535 c1)))
+        (put-u32! out_caps 0 max_allocs)
+        (put-u32! out_caps 4 g0)
+        (put-u32! out_caps 8 g1)
+        (if (or (< max_pc 40) (or (< wg_inv 256) (or (< wg_sz0 64) (or (< wg_sz1 16) (< max_shmem 2048)))))
+          (return 0))
+        (return 1)))
+
+    ;; Aligns requested buffer byte size up to max(16, align16(nbytes)) with unsigned 64-bit overflow
+    ;; (-7 = OVERFLOW) and maxStorageBufferRange (-3 = OOM) checks; returns aligned byte size >= 16.
+    (def spv_as_vk_buf_size ((nbytes i64) (max_range i64)) -> i64
+      (if (< max_range 0) (return -3))
+      (if (< nbytes 0)
+        (return (if (>= nbytes -15) -7 -3)))
+      (if (> nbytes max_range) (return -3))
+      (let ((sz i64 (if (< nbytes 16) 16 (bit-and (+ nbytes 15) -16))))
+        (if (or (< sz 0) (> sz max_range)) (return -3))
+        (return sz)))
+
+    ;; Resolves a 60-bit generation-tagged handle against the 4096 x 64B RtVkSlot table.
+    ;; Layout per slot (pinned): +0 buf u64, +16 logical_bytes u64, +24 alloc_bytes u64, +32 gen u64, +40 flags u32.
+    ;; Returns slot index [0..4095] if active (flags==1, gen matches, buf!=0), else -1.
+    (def spv_as_vk_resolve ((slots (slice u8)) (handle i64)) -> i64
+      (if (or (< (len slots) 262144) (or (<= handle 0) (>= handle 1152921504606846976)))
+        (return -1))
+      (let* ((idx i64 (bit-and handle 4095))
+             (gen i64 (shr handle 12))
+             (off i64 (shl idx 6)))
+        (if (or (!= (load-u32 slots (+ off 40)) 1)
+                (or (!= (load-u64 slots (+ off 32)) gen)
+                    (= (load-u64 slots off) 0)))
+          (return -1))
+        (return idx)))
+
+    ;; O(1) lowest-index free slot lookup via 66 x u64 two-level occupancy bitmap (528 B, 0-initialized:
+    ;; words 0..63 = per-slot used/retired bits, word 64 = full-word summary, word 65 = nonempty-word summary)
+    ;; using native full-width ctz. Checks maxMemoryAllocationCount (active+2 > max_allocs -> -1).
+    (def spv_as_vk_alloc_slot_find ((bmp (slice u8)) (active i64) (max_allocs i64)) -> i64
+      (if (< (len bmp) 528) (return -2))
+      (if (and (!= max_allocs 0) (or (< active 0) (> active (- max_allocs 2))))
+        (return -1))
+      (let ((sum i64 (load-u64 bmp 512)))
+        (if (= sum -1) (return -2))
+        (let* ((w i64 (ctz (bit-xor sum -1)))
+               (word i64 (load-u64 bmp (shl w 3))))
+          (if (= word -1) (return -2))
+          (let ((b i64 (ctz (bit-xor word -1))))
+            (return (bit-or (shl w 6) b))))))
+
+    ;; Increments slot idx's 48-bit non-zero generation, sets flags=1 (in_use), marks bit idx in the
+    ;; 66 x u64 occupancy bitmap (updating word-65 nonempty and word-64 full summaries), and returns the handle.
+    (def spv_as_vk_alloc_commit ((slots (slice u8 mut)) (bmp (slice u8 mut)) (idx i64)) -> i64
+      (if (or (< (len slots) 262144) (or (< (len bmp) 528) (or (< idx 0) (>= idx 4096)))) (return 0))
+      (let* ((off i64 (shl idx 6))
+             (ng i64 (bit-and (+ (load-u64 slots (+ off 32)) 1) 281474976710655))
+             (w i64 (shr idx 6))
+             (b i64 (bit-and idx 63))
+             (woff i64 (shl w 3))
+             (wbit i64 (shl 1 w))
+             (nw i64 (bit-or (load-u64 bmp woff) (shl 1 b))))
+        (if (= ng 0) (set! ng 1))
+        (put-u64! slots (+ off 32) ng)
+        (put-u32! slots (+ off 40) 1)
+        (put-u64! bmp woff nw)
+        (put-u64! bmp 520 (bit-or (load-u64 bmp 520) wbit))
+        (if (= nw -1)
+          (put-u64! bmp 512 (bit-or (load-u64 bmp 512) wbit)))
+        (return (bit-or (shl ng 12) idx))))
+
+    ;; Validates handle for rt_vulkan_free: returns -6 (BAD_HANDLE), 4096 (marked retired because
+    ;; wait_failed!=0; occupancy and nonempty bits stay set for O(k) teardown), or slot index
+    ;; [0..4095] with occupancy, full-summary, and nonempty-summary bits updated for O(1) reuse.
+    (def spv_as_vk_free_slot ((slots (slice u8 mut)) (bmp (slice u8 mut)) (handle i64) (wait_failed i64)) -> i64
+      (if (or (< (len slots) 262144) (or (< (len bmp) 528) (or (<= handle 0) (>= handle 1152921504606846976))))
+        (return -6))
+      (let* ((idx i64 (bit-and handle 4095))
+             (gen i64 (shr handle 12))
+             (off i64 (shl idx 6)))
+        (if (or (!= (load-u32 slots (+ off 40)) 1)
+                (or (!= (load-u64 slots (+ off 32)) gen)
+                    (= (load-u64 slots off) 0)))
+          (return -6))
+        (if (!= wait_failed 0)
+          (let ()
+            (put-u32! slots (+ off 40) 3)
+            (return 4096)))
+        (let* ((w i64 (shr idx 6))
+               (b i64 (bit-and idx 63))
+               (woff i64 (shl w 3))
+               (wmask i64 (bit-xor (shl 1 w) -1))
+               (nw i64 (bit-and (load-u64 bmp woff) (bit-xor (shl 1 b) -1))))
+          (put-u64! bmp woff nw)
+          (put-u64! bmp 512 (bit-and (load-u64 bmp 512) wmask))
+          (if (= nw 0)
+            (put-u64! bmp 520 (bit-and (load-u64 bmp 520) wmask)))
+          (return idx))))
+
+    ;; O(1) pops and returns the lowest occupied/retired slot index [0..4095] via word-65 nonempty summary
+    ;; and native full-width ctz, updating both summary words; returns -1 when empty (O(k) teardown).
+    (def spv_as_vk_pop_occupied ((bmp (slice u8 mut))) -> i64
+      (if (< (len bmp) 528) (return -1))
+      (let ((ne i64 (load-u64 bmp 520)))
+        (if (= ne 0) (return -1))
+        (let* ((w i64 (ctz ne))
+               (woff i64 (shl w 3))
+               (word i64 (load-u64 bmp woff)))
+          (if (= word 0) (return -1))
+          (let* ((b i64 (ctz word))
+                 (wmask i64 (bit-xor (shl 1 w) -1))
+                 (nw i64 (bit-and word (bit-xor (shl 1 b) -1))))
+            (put-u64! bmp woff nw)
+            (put-u64! bmp 512 (bit-and (load-u64 bmp 512) wmask))
+            (if (= nw 0)
+              (put-u64! bmp 520 (bit-and ne wmask)))
+            (return (bit-or (shl w 6) b))))))
+
+    ;; Validates rt_vulkan_upload / rt_vulkan_download: resolves handle (-6), checks unsigned nbytes <= logical_bytes
+    ;; (-2), returns 4096 for nbytes==0 no-op, rejects NULL host pointer (-2), else returns slot index [0..4095].
+    (def spv_as_vk_validate_xfer ((slots (slice u8)) (handle i64) (nbytes i64) (has_ptr i64)) -> i64
+      (let ((idx i64 (call-leaf spv_as_vk_resolve slots handle)))
+        (if (< idx 0) (return -6))
+        (let ((lb i64 (load-u64 slots (+ (shl idx 6) 16))))
+          (if (< nbytes 0)
+            (if (or (>= lb 0) (> nbytes lb)) (return -2))
+            (if (and (>= lb 0) (> nbytes lb)) (return -2)))
+          (if (= nbytes 0) (return 4096))
+          (if (= has_ptr 0) (return -2))
+          (return idx))))
+
+    ;; Resolves nbufs handles stored at req[8..40] (nbufs_opt = nbufs | ((opt_dummy + 1) << 8)) and fills
+    ;; req[40..72] (logical_bytes) and req[72..104] (alloc_bytes). Returns packed 4x13-bit slot indices
+    ;; (idx_i in [0..4095], 4096=dummy at bit offset i*13, always >= 0), -6 (BAD_HANDLE), or -2 (INVALID_ARG).
+    (def spv_as_vk_resolve_bufs ((slots (slice u8)) (req (slice u8 mut)) (nbufs_opt i64)) -> i64
+      (let ((nbufs i64 (bit-and nbufs_opt 7))
+            (opt_p1 i64 (bit-and (shr nbufs_opt 8) 7)))
+        (if (or (< (len slots) 262144) (or (< (len req) 192) (> nbufs 4)))
+          (return -2))
+        (let ((i i64 0) (packed i64 0))
+          (while (< i nbufs)
+            (let ((h i64 (load-u64 req (+ 8 (shl i 3))))
+                  (sidx i64 4096))
+              (if (or (= opt_p1 0) (or (!= (+ i 1) opt_p1) (!= h 0)))
+                (let ((idx i64 (call-leaf spv_as_vk_resolve slots h)))
+                  (if (< idx 0) (return -6))
+                  (let ((off i64 (shl idx 6)))
+                    (put-u64! req (+ 40 (shl i 3)) (load-u64 slots (+ off 16)))
+                    (put-u64! req (+ 72 (shl i 3)) (load-u64 slots (+ off 24)))
+                    (set! sidx idx))))
+              (set! packed (bit-or packed (shl sidx (* i 13)))))
+            (set! i (+ i 1)))
+          (return packed))))
+
+    ;; Packs RtVulkanInfo (440 B, pinned offsets) from VkPhysicalDeviceProperties (props >= 328B) and
+    ;; RtVkMeta (160 B: +0 loader_path[128], +128 active_handles, +136 live_bytes, +144 dispatches, +152 lost u32).
+    (def spv_as_vk_pack_info ((out (slice u8 mut)) (props (slice u8)) (meta (slice u8))) -> i64
+      (if (or (< (len out) 440) (or (< (len props) 328) (< (len meta) 160))) (return -2))
+      (let ((z i64 0))
+        (while (< z 440)
+          (put-u64! out z 0)
+          (set! z (+ z 8))))
+      (let ((i i64 0))
+        (while (< i 255)
+          (let ((c i64 (at props (+ 20 i))))
+            (if (= c 0)
+              (set! i 255)
+              (let () (put! out i c) (set! i (+ i 1)))))))
+      (let ((i i64 0))
+        (while (< i 127)
+          (let ((c i64 (at meta i)))
+            (if (= c 0)
+              (set! i 127)
+              (let () (put! out (+ 256 i) c) (set! i (+ i 1)))))))
+      (put-u32! out 384 (load-u32 props 0))
+      (put-u32! out 388 (load-u32 props 8))
+      (put-u32! out 392 (load-u32 props 12))
+      (put-u32! out 396 (load-u32 props 16))
+      (put-u64! out 400 (load-u32 props 324))
+      (put! out 408 (if (= (load-u32 meta 152) 0) 1 0))
+      (put-u64! out 416 (load-u64 meta 128))
+      (put-u64! out 424 (load-u64 meta 136))
+      (put-u64! out 432 (load-u64 meta 144))
+      (return 0))
   ))
