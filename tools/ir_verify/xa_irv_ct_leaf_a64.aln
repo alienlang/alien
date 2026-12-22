@@ -2741,3 +2741,168 @@
   (let ((np (if is-x64 6 8)) (nf (xav-list-len mir-fns)))
     (bind (cfg-m callers z wl in-wl) (xav-s-pw-preindex mir-fns np is-x64 (map) (map) (map) nil (map))
       (bind (pwm prm) (xav-s-pw-mod-wl mir-fns cfg-m callers (xav-s-pw-init-ws is-x64) z z wl in-wl (map) np is-x64 (fx+ 32 (fx* 16 nf))) (values pwm prm callers)))))
+
+;;; ============================================================================
+;;; Typed Alien-S Wave B3 (--allow-fp-simd) Shared & AArch64 FP/SIMD + ISR Audits
+;;; ============================================================================
+
+;; True when `lbl` targets a compiler FP/SIMD constant-pool prefix (bare, Mach-O `_`-prefixed, or XAO-prefixed).
+(def xav-fs-fp-pool-lbl-p (lbl) -> bool
+  (if (not (stringp lbl)) nil
+    (let* ((o (xav-amir-objpfx-len lbl))
+           (s (if (and (fx= o 0) (fx> (len lbl) 0) (fx= (at lbl 0) 95)) 1 o)))
+      (or (string-eq-at lbl s "xba_dfk_") (string-eq-at lbl s "xba_fk_") (string-eq-at lbl s "xba_df64_")
+          (string-eq-at lbl s "xba_vb16_") (string-eq-at lbl s "xbx_dfk_") (string-eq-at lbl s "xbx_fk_")
+          (string-eq-at lbl s "xbx_df64_") (string-eq-at lbl s "xbx_vb16_") (string-eq-at lbl s "xf64_")
+          (string-eq-at lbl s "xf32_")))))
+
+;; True when every slot target in jump-table manifest `jtbls` is a defined local label in `llbls` (non-empty).
+(def- xav-fs-jtbl-slots-local-p (slots (llbls xai-str-set)) -> bool
+  (cond ((null slots) t) ((not (pairp slots)) nil)
+        ((and (or (stringp (car slots)) (fixnump (car slots))) (has llbls (xav-lbl-key (car slots))))
+         (xav-fs-jtbl-slots-local-p (cdr slots) llbls))
+        (t nil)))
+
+;; Collect uniquely-named local jump tables (`1`=valid, `0`=invalid/dup) in O(T); improper tails fail closed.
+(def xav-fs-collect-local-jtbls (jtbls (llbls xai-str-set) (acc xai-str-int-map)) -> xai-str-int-map
+  (cond ((null jtbls) acc) ((not (pairp jtbls)) (map))
+        (t (let ((jt (car jtbls)))
+             (if (and (pairp jt) (stringp (car jt)))
+               (let* ((tlbl (car jt))
+                      (ok (and (not (has acc tlbl)) (pairp (cdr jt)) (xav-fs-jtbl-slots-local-p (cdr jt) llbls))))
+                 (xav-fs-collect-local-jtbls (cdr jtbls) llbls (put acc tlbl (if ok 1 0))))
+               (xav-fs-collect-local-jtbls (cdr jtbls) llbls acc))))))
+
+;; True when AArch64 FP/NEON opcode `op` is in the strict positive ARMv8 baseline `--allow-fp-simd` allowlist.
+(def- xav-a64-fs-neon-ok-p (op) -> bool
+  (case op
+    ((fmov-dx fmov-xd fmov-sx fmov-xs fmov-dd fmov-ss fmov-di fadd-d fsub-d fmul-d fdiv-d fsqrt-d fcmp-d fcsel-d
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fcmp-s fcvt-ds fcvt-sd scvtf-dx fcvtzs-xd
+      ldr-d str-d ldur-d stur-d ldr-rd str-rd stp-d-off ldp-d-off ldr-s str-s ldur-s stur-s ldr-rs str-rs
+      ldr-q str-q ldur-q stur-q ldr-rq str-rq stp-q-off ldp-q-off cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub
+      v-fmul v-fdiv v-fsqrt v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-orr v-and v-eor v-bsl v-mov
+      v-cmeq v-cmgt v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d v-addp-d v-addv v-sminv v-smaxv v-dup-elt v-dup-gpr
+      v-dup-s v-dup-d v-movi0 v-movi-b16 v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-zip1-d) t)
+    (else nil)))
+
+;; True when AArch64 MIR opcode `op` is any floating-point, SIMD/NEON, or crypto/FP16 vector instruction.
+(def- xav-a64-fp-op-p (op) -> bool
+  (or (xav-a64-fs-neon-ok-p op)
+      (case op
+        ((frintm-d frintp-d frintz-d fmadd-d fmsub-d fmadd-s fmsub-s fcvt-sh fcvt-hs v-mla v-uabd v-fmla v-fmls
+          v-sxtl v-ushr v-usra v-sshr v-shl v-zip2-d v-zip1-s4 v-zip2-s4 v-uzp1-s4 v-rev32 v-rev64 v-rev32-h v-rev64-s4
+          v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
+          v-aese v-aesd v-aesmc v-aesimc v-pmull v-pmull2 v-ext v-rbit v-sha512h v-sha512h2 v-sha512su1 v-sha512su0
+          v-eor3 v-bcax v-rax1 v-xar v-shl-s4 v-sri-s4 v-addp-s4 v-sdot-s4 v-umull-s2 v-smull-s2 v-smull-s4 v-smull2-s4
+          v-smull-h8 v-smull2-h8 v-saddlp-s4 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-shll-s2 v-uaddlp-h8
+          v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-ins-s v-shl-d2 v-shl-s2 v-tbl1-16b) t)
+        (else nil))))
+
+;; Scan one AArch64 MIR instruction list enforcing freestanding `--allow-fp-simd`, `(attrs isr)`, and no FP pools.
+(def- xav-a64-check-fs-fp-insts ((insts list) (fn-name str) (idx i64) (allow-fp bool) (isr-p bool)) -> (? str)
+  (if (not (pairp insts)) nil
+    (let* ((ins (car insts)) (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((and (or (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
+              (pairp (cdr ins)) (pairp (cddr ins)) (xav-fs-fp-pool-lbl-p (nth 2 ins)))
+         (cat fn-name "@" (str idx) ": forbidden FP constant-pool label reference in freestanding/Alien-S MIR: " (str (nth 2 ins))))
+        ((not (xav-a64-fp-op-p op)) (xav-a64-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p))
+        (isr-p (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in (attrs isr) function: " (str op)))
+        ((not allow-fp) (cat fn-name "@" (str idx) ": forbidden FP/SIMD instruction in freestanding/Alien-S MIR without --allow-fp-simd: " (str op)))
+        ((not (xav-a64-fs-neon-ok-p op)) (cat fn-name "@" (str idx) ": disallowed non-baseline FP/SIMD instruction under --allow-fp-simd: " (str op)))
+        (t (xav-a64-check-fs-fp-insts (cdr insts) fn-name (fx+ idx 1) allow-fp isr-p))))))
+
+;; True when any aligned 8-byte frame word `< 0` overlapped by `[o, hi)` is `'undef` in A-CSP frame map `fm`.
+(def xav-a64-csp-load-undef-p ((fm map) defv (o i64) (hi i64)) -> bool
+  (cond ((or (fx>= o hi) (fx>= o 0)) nil)
+        ((eq (get-or fm o defv) 'undef) t)
+        (t (xav-a64-csp-load-undef-p fm defv (fx+ o 8) hi))))
+
+;; Collect local `(lbl L)` keys of one AArch64 MIR function in O(I).
+(def- xav-a64-collect-local-lbls ((insts list) (acc xai-str-set)) -> xai-str-set
+  (if (not (pairp insts)) acc
+    (let ((ins (car insts)))
+      (xav-a64-collect-local-lbls (cdr insts)
+        (if (and (pairp ins) (eq (car ins) 'lbl) (pairp (cdr ins)) (or (stringp (nth 1 ins)) (fixnump (nth 1 ins))))
+          (put acc (xav-lbl-key (nth 1 ins)) t) acc)))))
+
+;; True when AArch64 `(br dst)` at `idx` in `imap` is a canonical jump-table dispatch to `local-jtbls` in O(1).
+(def- xav-a64-isr-jtbl-br-ok-p (imap (blk-start i64) (idx i64) (ins list) (local-jtbls xai-str-int-map)) -> bool
+  (if (not (and (not (null imap)) (pairp (cdr ins)) (fixnump (xav-i1 ins)) (fx>= idx (fx+ blk-start 2)))) nil
+    (let ((ld (at imap (fx- idx 1))) (ad (at imap (fx- idx 2))))
+      (if (and (pairp ld) (fx>= (xav-list-len ld) 5) (fixnump (xav-i1 ld)) (fixnump (xav-i2 ld)) (fixnump (xav-i3 ld))
+               (fixnump (xav-i4 ld)) (pairp ad) (fx>= (xav-list-len ad) 3) (fixnump (xav-i1 ad)))
+        (bind (is-jt tlbl _ir) (xav-a64-match-jtbl-br imap blk-start idx (xav-i1 ins))
+          (and is-jt (fx= (get-or local-jtbls tlbl 0) 1)))
+        nil))))
+
+;; Enforce closed ISR call/tail-transfer boundary on one AArch64 `(attrs isr)` function in O(I).
+(def- xav-a64-check-isr-edges ((insts list) (fn-name str) (idx i64) (blk-start i64) imap
+                               (llbls xai-str-set) (isr-set xai-str-set) (local-jtbls xai-str-int-map)) -> (? str)
+  (cond
+    ((null insts) nil)
+    ((not (pairp insts)) (cat fn-name "@" (str idx) ": malformed AArch64 instruction list in (attrs isr) function"))
+    (t
+     (let* ((ins (car insts)) (op (if (pairp ins) (car ins) nil))
+            (next-bs (if (or (eq op 'lbl) (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)
+                             (eq op 'tbz) (eq op 'tbnz) (eq op 'ret) (eq op 'br) (eq op 'brk)) (fx+ idx 1) blk-start)))
+       (cond
+         ((eq op 'bl)
+          (let ((tgt (if (pairp (cdr ins)) (nth 1 ins) nil)))
+            (if (or (xav-a64-trap-lbl-p tgt) (and (stringp tgt) (has isr-set tgt)))
+              (xav-a64-check-isr-edges (cdr insts) fn-name (fx+ idx 1) next-bs imap llbls isr-set local-jtbls)
+              (cat fn-name "@" (str idx) ": forbidden call from (attrs isr) function to non-ISR/external target: " (str tgt)))))
+         ((eq op 'blr) (cat fn-name "@" (str idx) ": forbidden indirect call (blr) in (attrs isr) function"))
+         ((eq op 'br)
+          (if (xav-a64-isr-jtbl-br-ok-p imap blk-start idx ins local-jtbls)
+            (xav-a64-check-isr-edges (cdr insts) fn-name (fx+ idx 1) next-bs imap llbls isr-set local-jtbls)
+            (cat fn-name "@" (str idx) ": forbidden indirect branch (br) in (attrs isr) function")))
+         ((or (eq op 'b) (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz))
+          (let* ((tgt (cond ((eq op 'b) (xav-i1 ins)) ((or (eq op 'tbz) (eq op 'tbnz)) (xav-i3 ins)) (t (xav-i2 ins))))
+                 (loc-p (and (or (stringp tgt) (fixnump tgt)) (has llbls (xav-lbl-key tgt)))))
+            (if (or loc-p (xav-a64-trap-lbl-p tgt) (and (stringp tgt) (has isr-set tgt)))
+              (xav-a64-check-isr-edges (cdr insts) fn-name (fx+ idx 1) next-bs imap llbls isr-set local-jtbls)
+              (cat fn-name "@" (str idx) ": forbidden tail transfer from (attrs isr) function to non-ISR/external target: " (str tgt)))))
+         (t (xav-a64-check-isr-edges (cdr insts) fn-name (fx+ idx 1) next-bs imap llbls isr-set local-jtbls)))))))
+
+;; Pass 1 of AArch64 freestanding FP/SIMD audit: validate direct ops/pools and collect `'isr` function set in O(V+I).
+(def- xav-a64-check-fs-fp-pass1 ((mir-fns list) (allow-fp bool) (isr-set xai-str-set)) -> (values (? str) xai-str-set)
+  (if (not (pairp mir-fns)) (values nil isr-set)
+    (let* ((f (car mir-fns)) (ok-f (and (pairp f) (fx>= (xav-list-len f) 5) (pairp (nth 4 f))))
+           (e (if ok-f
+                (cond
+                  ((not (or (stringp (car f)) (symbolp (car f)))) (cat (str (car f)) ": malformed AArch64 MIR function name"))
+                  ((not (or (null (nth 3 f)) (eq (nth 3 f) t) (eq (nth 3 f) 'isr)))
+                   (cat (str (car f)) ": invalid AArch64 MIR function mode tag (expected t, nil, or isr): " (str (nth 3 f))))
+                  (t (xav-a64-check-fs-fp-insts (nth 4 f) (str (car f)) 0 allow-fp (eq (nth 3 f) 'isr))))
+                nil)))
+      (if (not (null e)) (values e isr-set)
+        (xav-a64-check-fs-fp-pass1 (cdr mir-fns) allow-fp (if (and ok-f (eq (nth 3 f) 'isr)) (put isr-set (str (car f)) t) isr-set))))))
+
+;; Pass 2 of AArch64 freestanding FP/SIMD audit: prove every `'isr` function only transfers to verified `'isr` targets in O(V+I+T).
+(def- xav-a64-check-isr-graph ((mir-fns list) (isr-set xai-str-set)) -> (? str)
+  (if (not (pairp mir-fns)) nil
+    (let ((f (car mir-fns)))
+      (if (and (pairp f) (fx>= (xav-list-len f) 5) (pairp (nth 4 f)) (eq (nth 3 f) 'isr))
+        (let* ((insts (nth 4 f)) (jtbls (if (fx>= (xav-list-len f) 6) (nth 5 f) nil))
+               (llbls (xav-a64-collect-local-lbls insts (map)))
+               (local-jtbls (xav-fs-collect-local-jtbls jtbls llbls (map)))
+               (imap (if (and (fx> (map-len local-jtbls) 0) (fx>= (xav-list-len insts) 0)) (apply vec insts) nil))
+               (e (xav-a64-check-isr-edges insts (str (car f)) 0 0 imap llbls isr-set local-jtbls)))
+          (if (not (null e)) e (xav-a64-check-isr-graph (cdr mir-fns) isr-set)))
+        (xav-a64-check-isr-graph (cdr mir-fns) isr-set)))))
+
+;; Enforce module-wide jump-table symbol uniqueness across all AArch64 MIR functions (ISR and non-ISR) in O(V+T).
+(def xav-a64-dup-jtbl-fns ((mir-fns list) (owners xai-str-str-map)) -> (? str)
+  (if (not (pairp mir-fns)) nil
+    (let ((f (car mir-fns)))
+      (if (and (pairp f) (fx>= (xav-list-len f) 6))
+        (bind (o1 err) (xav-amir-dup-jtbl-names (nth 5 f) (str (car f)) owners)
+          (if (not (null err)) err (xav-a64-dup-jtbl-fns (cdr mir-fns) o1)))
+        (xav-a64-dup-jtbl-fns (cdr mir-fns) owners)))))
+
+;; Scan all AArch64 MIR functions enforcing `--allow-fp-simd`, no FP pools, and closed ISR reachability
+;; (module-wide jtbl uniqueness is enforced once upfront by `xav-a64-dup-jtbl-fns` in `xav-a64-verify-air-form-rt`).
+(def xav-a64-check-fs-fp-fns ((mir-fns list) (allow-fp bool)) -> (? str)
+  (bind (e isr-set) (xav-a64-check-fs-fp-pass1 mir-fns allow-fp (map))
+    (cond ((not (null e)) e) ((fx= (map-len isr-set) 0) nil) (t (xav-a64-check-isr-graph mir-fns isr-set)))))

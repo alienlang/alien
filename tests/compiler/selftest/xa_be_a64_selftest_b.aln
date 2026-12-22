@@ -2868,3 +2868,51 @@
                      (cons 'exports (list (list "zext_multi" 0 0) (list "memory" 2 0)))))))
     (xa-obj-write-file out-path bs)
     "OK"))
+
+;; Emit a standalone Wasm32 `.wasm` at `out-path` from all AIR-L functions in module `md`, exporting each function
+;; by its AIR name plus `"memory"` (providing trap/check stubs for standalone SIMD/scalar execution).
+(def- xa-be-wasm-emit-air-mod-file (md out-path) !fs-rw
+  (let* ((vr (xa-air-verify-mod-opts md t))
+         (_vk (if (car vr) t (error (cat "xa-be-wasm-emit-air-mod-file verify: " (str (nth 1 vr))))))
+         (fns (xa-air-mod-funcs md))
+         (n (xa-list-len fns))
+         (i0 (put (put (put (put (map) "rt_wasm_oob_trap" (list n)) "__wasm_chk16" (list (fx+ n 1)))
+                    "__wasm_chk8" (list (fx+ n 2))) "__wasm_chk4" (list (fx+ n 3))))
+         (infos (put (put (put i0 "__wasm_chk1" (list (fx+ n 4))) "rt_trap_bounds" (list n)) "rt_wasm_stack_trap" (list n)))
+         (mc (put (put (map) "nogc" (map)) "fns" infos))
+         (recs (reverse (car (xa-be-wasm-compile-fns fns nil nil nil mc nil))))
+         (fmap (put (put (put (put (put (map) n n) (fx+ n 1) (fx+ n 1)) (fx+ n 2) (fx+ n 2)) (fx+ n 3) (fx+ n 3)) (fx+ n 4) (fx+ n 4)))
+         (built (xa-be-wasm-emit-air-mod-fns recs 0 fmap nil nil nil))
+         (types (append (nth 2 built) (list (list nil nil) (list (list 126) (list 127)))))
+         (f-trap (list n nil (list 0)))
+         (f-chk (list (fx+ n 1) nil (list 32 0 167)))
+         (funcs (append (nth 0 built) (list f-trap f-chk f-chk f-chk f-chk)))
+         (exps (append (nth 1 built) (list (list "memory" 2 0))))
+         (bs (xa-obj-wasm-emit
+               (list (cons 'types types) (cons 'funcs funcs) (cons 'memory (list 20 20))
+                     (cons 'globals (xa-be-wasm-globals 1310720 0 0 (map))) (cons 'exports exps)))))
+    (xa-obj-write-file out-path bs)
+    "OK"))
+
+;; Helper packing compiled Wasm32 function records into `(list funcs exports types)` with 1:1 type indices `0..n-1`.
+(def- xa-be-wasm-emit-air-mod-fns (recs idx fmap f-acc e-acc t-acc)
+  (if (null recs)
+    (list (reverse f-acc) (reverse e-acc) (reverse t-acc))
+    (let* ((r (car recs))
+           (pp (xa-obj-wasm-pp-body (reverse (nth 4 r)) (xa-list-len (nth 1 r)) (nth 3 r) (nth 2 r) 0))
+           (fent (list idx (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) fmap (nth 3 pp) nil))))
+      (xa-be-wasm-emit-air-mod-fns (cdr recs) (fx+ idx 1) fmap
+        (cons fent f-acc) (cons (list (nth 0 r) 0 idx) e-acc) (cons (list (nth 1 r) (nth 2 r)) t-acc)))))
+
+;; Compile an AIR-L module string `air-src` into a standalone Wasm32 `.wasm` at `out-path`.
+(def xa-be-wasm-emit-air-file (air-src out-path) !fs-rw
+  (let* ((pr (xa-air-parse-str air-src))
+         (md (if (car pr) (cdr pr) (error (cat "xa-be-wasm-emit-air-file parse: " (str (cdr pr)))))))
+    (xa-be-wasm-emit-air-mod-file md out-path)))
+
+;; Expand and lower a Typed Alien-S source string `s-src` to AIR-L and emit a standalone Wasm32 `.wasm` at `out-path`.
+(def xa-be-wasm-emit-s-file (s-src out-path) !fs-rw
+  (let* ((forms (xa-std-parse-lisp s-src))
+         (routines (xa-air-rt-s-expand-mod forms))
+         (md (xa-air-rt-lower-mod "freestanding" routines "x86-64")))
+    (xa-be-wasm-emit-air-mod-file md out-path)))

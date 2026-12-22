@@ -811,7 +811,7 @@
   (case op
     (v-fmls (or (eq arr 's4) (eq arr 'd2)))
     ((v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt) (or (eq arr 's2) (eq arr 's4) (eq arr 'd2)))
-    ((v-mul v-mla v-smin v-smax v-umin v-umax v-uabd) (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4)))
+    ((v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd) (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4)))
     ((v-addv v-sminv v-smaxv) (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's4)))
     ((v-orr v-and v-eor v-bsl) (or (eq arr 'b8) (eq arr 'b16)))
     (else (or (eq arr 'b8) (eq arr 'b16) (eq arr 'h4) (eq arr 'h8) (eq arr 's2) (eq arr 's4) (eq arr 'd2)))))
@@ -848,7 +848,7 @@
                (v-eor
                 (or (and (fx= al 4) (xca-reg-ok-p a1) (xca-reg-ok-p a2) (xca-reg-ok-p a3))
                     (and (fx= al 5) (xca-v-arr-p op a1) (xca-reg-ok-p a2) (xca-reg-ok-p a3) (xca-reg-ok-p a4))))
-               ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-orr v-and v-bsl
+               ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-orr v-and v-bsl
                  v-fadd v-fsub v-fmul v-fdiv v-fmla v-fmls v-fcmeq v-fcmgt)
                 (and (fx= al 5) (xca-v-arr-p op a1) (xca-reg-ok-p a2) (xca-reg-ok-p a3) (xca-reg-ok-p a4)))
                ((v-addv v-sminv v-smaxv v-dup-gpr v-fsqrt)
@@ -871,7 +871,7 @@
   (let ((op (car ins)))
     (case op
       (v-eor (if (fx= (xav-list-len ins) 4) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins))) (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins)))))
-      ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-orr v-and v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt)
+      ((v-add v-sub v-mul v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-orr v-and v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt)
        (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((v-mla v-fmla v-fmls v-bsl) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((v-ushr v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt v-fsqrt) (list (xca-v (nth 3 ins))))
@@ -894,7 +894,7 @@
       (v-eor (xca-v (nth (if (fx= (xav-list-len ins) 4) 1 2) ins)))
       ((fcmp-d fcmp-s) -1)
       ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s) (nth 1 ins))
-      ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-orr v-and v-bsl v-fadd v-fsub v-fmul v-fmla v-fmls v-fcmeq v-fcmgt v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv
+      ((v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-orr v-and v-bsl v-fadd v-fsub v-fmul v-fmla v-fmls v-fcmeq v-fcmgt v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv
         v-dup-gpr v-dup-elt v-fdiv v-fsqrt) (xca-v (nth 2 ins)))
       (else (xca-v (nth 1 ins))))))
 
@@ -1220,7 +1220,7 @@
 (def xca-simd-op-p (op) -> bool
   (or (xca-float-op-p op)
       (case op
-        ((fmov-dd fmov-dx fmov-xd fmov-ss fmov-sx fmov-xs cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-orr v-and v-eor v-bsl v-mov
+        ((fmov-dd fmov-dx fmov-xd fmov-ss fmov-sx fmov-xs cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-orr v-and v-eor v-bsl v-mov
           v-sxtl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-ins-b1-8
           v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1
           v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-sdot-s4
@@ -2642,13 +2642,20 @@
 
 ;;; ============================================================================
 
-;; Count all-`i64` parameter reps in `ps` (up to 16), returning `-1` on any non-`i64` rep or count > 16.
-(def- xav-raw-s-all-i64-count (ps (n i64)) -> i64
+;; Count raw Alien-S parameter reps `(ngpr, nfp)` (`i64`, plus `f32`/`f64` when `allow-fp` is true);
+;; returns `(-1, -1)` on any disallowed rep, `ngpr > 16`, or `nfp > 8`.
+(def- xav-raw-s-param-counts (ps (allow-fp bool) (ngpr i64) (nfp i64)) -> (values i64 i64)
   (cond
-    ((fx> n 16) -1)
-    ((null ps) n)
-    ((and (pairp ps) (equal (xav-air-id (car ps)) "i64")) (xav-raw-s-all-i64-count (cdr ps) (fx+ n 1)))
-    (t -1)))
+    ((or (fx> ngpr 16) (fx> nfp 8)) (values -1 -1))
+    ((null ps) (values ngpr nfp))
+    ((pairp ps)
+     (let ((id (xav-air-id (car ps))))
+       (cond
+         ((equal id "i64") (xav-raw-s-param-counts (cdr ps) allow-fp (fx+ ngpr 1) nfp))
+         ((and allow-fp (or (equal id "f32") (equal id "f64")))
+          (xav-raw-s-param-counts (cdr ps) allow-fp ngpr (fx+ nfp 1)))
+         (t (values -1 -1)))))
+    (t (values -1 -1))))
 
 ;; Strict raw AArch64 Alien-S load provenance check (called from `xav-a64-inst-policy-err` when `raw-s-p` is true):
 ;; reject any saved frame-link / out-of-window caller-frame / unknown-offset-frame / dynamic-frame load (`kind == 1`),
@@ -2699,8 +2706,8 @@
     "raw Alien-S incoming Tier-2 load must be canonical direct rbp mov64"))
 
 ;; Parse and validate `(tier2-v1 ...)` on one raw Alien-S MIR entry; returns `(values ok err m-in out-b ec cs cls)`
-;; where `cls` is `0`=absent/unclassified, `1`=verified `legacy` (`<=6` i64 params), `2`=`(fs-stack)` (`7..16` params).
-(def xav-raw-s-parse-t2 ((arch str) (fent list)) -> (values bool str i64 i64 list list i64)
+;; where `cls` is `0`=absent/unclassified, `1`=verified `legacy` (`<=6` i64 params), `2`=`(fs-stack)` (`7..16` i64 params).
+(def xav-raw-s-parse-t2 ((arch str) (fent list) (allow-fp bool)) -> (values bool str i64 i64 list list i64)
   (let ((fn-name (if (and (pairp fent) (stringp (nth 0 fent))) (nth 0 fent) "?"))
         (t2 (if (and (pairp fent) (fx= (xav-list-len fent) 7)) (xav-t2-find-section (nth 6 fent)) nil)))
     (cond
@@ -2718,37 +2725,41 @@
          (if (not (and sig-ok lay-ok))
            (values nil (cat fn-name ": malformed raw Alien-S tier2-v1 header") 0 0 nil nil 0)
            (let* ((preps (cdr (nth 1 sig))) (rreps (cdr (nth 2 sig))) (conv (nth 3 sig))
-                  (np (xav-raw-s-all-i64-count preps 0))
-                  (ret-ok (and (pairp rreps) (null (cdr rreps)) (equal (xav-air-id (car rreps)) "i64")))
-                  (fs-stk (fx> np 6))
-                  (conv-ok (if (not fs-stk)
-                             (equal (xav-air-id conv) "legacy")
-                             (and (pairp conv) (null (cdr conv)) (equal (xav-air-id (car conv)) "fs-stack"))))
-                  (recomp (if (and (fx>= np 0) ret-ok conv-ok) (xav-t2-recompute-layout arch conv preps) nil)))
-             (cond
-               ((or (fx< np 0) (not ret-ok) (not conv-ok))
-                (values nil (cat fn-name ": raw Alien-S tier2-v1 signature must be <=16 i64 params -> i64") 0 0 nil nil 0))
-               ((not (xav-t2-layout-eq-p (cdr lay-cl) (car recomp)))
-                (values nil (cat fn-name ": raw Alien-S tier2-v1 layout disagrees with signature") 0 0 nil nil 0))
-               ((not (fx= m-in (cdr recomp)))
-                (values nil (cat fn-name ": raw Alien-S tier2-v1 M-IN disagrees with layout") 0 0 nil nil 0))
-               ((or (fx< out-b 0) (fx> out-b 80) (not (fx= (fxand out-b 15) 0)))
-                (values nil (cat fn-name ": raw Alien-S tier2-v1 OUT-BYTES out of bounds") 0 0 nil nil 0))
-               (t (values t "" m-in out-b ec cs (if fs-stk 2 1)))))))))))
+                  (fp-ok (and allow-fp (not (eq (nth 3 fent) 'isr)))))
+             (bind (ngpr _nfp) (xav-raw-s-param-counts preps fp-ok 0 0)
+               (let* ((ret-ok (and (pairp rreps) (null (cdr rreps))
+                                   (let ((rid (xav-air-id (car rreps))))
+                                     (or (equal rid "i64") (and fp-ok (or (equal rid "f32") (equal rid "f64")))))))
+                      (fs-stk (fx> ngpr 6))
+                      (conv-ok (if (not fs-stk)
+                                 (equal (xav-air-id conv) "legacy")
+                                 (and (pairp conv) (null (cdr conv)) (equal (xav-air-id (car conv)) "fs-stack"))))
+                      (recomp (if (and (fx>= ngpr 0) ret-ok conv-ok) (xav-t2-recompute-layout arch conv preps) nil)))
+                 (cond
+                   ((or (fx< ngpr 0) (not ret-ok) (not conv-ok))
+                    (values nil (cat fn-name ": raw Alien-S tier2-v1 signature must be <=16 i64"
+                                     (if fp-ok " (+ <=8 f32/f64) params -> i64|f32|f64" " params -> i64")) 0 0 nil nil 0))
+                   ((not (xav-t2-layout-eq-p (cdr lay-cl) (car recomp)))
+                    (values nil (cat fn-name ": raw Alien-S tier2-v1 layout disagrees with signature") 0 0 nil nil 0))
+                   ((not (fx= m-in (cdr recomp)))
+                    (values nil (cat fn-name ": raw Alien-S tier2-v1 M-IN disagrees with layout") 0 0 nil nil 0))
+                   ((or (fx< out-b 0) (fx> out-b 80) (not (fx= (fxand out-b 15) 0)))
+                    (values nil (cat fn-name ": raw Alien-S tier2-v1 OUT-BYTES out of bounds") 0 0 nil nil 0))
+                   (t (values t "" m-in out-b ec cs (if fs-stk 2 1)))))))))))))
 
 ;; Return verified incoming Tier-2 stack-argument byte count `8 * M-IN` for a closed raw Alien-S entry, or `0`.
-(def xav-raw-s-t2-fn-in-bytes ((arch str) fent (raw-s-p bool)) -> i64
+(def xav-raw-s-t2-fn-in-bytes ((arch str) fent (raw-s-p bool) (allow-fp bool)) -> i64
   (if (not (and raw-s-p (pairp fent)))
     0
-    (bind (ok _err m-in _ob _ec _cs _cls) (xav-raw-s-parse-t2 arch fent)
+    (bind (ok _err m-in _ob _ec _cs _cls) (xav-raw-s-parse-t2 arch fent allow-fp)
       (if (and ok (fx> m-in 0)) (fx* 8 m-in) 0))))
 
 ;; Build `fn-name -> 8 * M-IN` incoming stack-argument byte map for a verified closed raw Alien-S dump.
-(def xav-raw-s-t2-in-bytes-map ((arch str) fents acc)
+(def xav-raw-s-t2-in-bytes-map ((arch str) fents (allow-fp bool) acc)
   (if (not (pairp fents))
     acc
-    (let* ((fe (car fents)) (nb (xav-raw-s-t2-fn-in-bytes arch fe t)))
-      (xav-raw-s-t2-in-bytes-map arch (cdr fents)
+    (let* ((fe (car fents)) (nb (xav-raw-s-t2-fn-in-bytes arch fe t allow-fp)))
+      (xav-raw-s-t2-in-bytes-map arch (cdr fents) allow-fp
         (if (and (fx> nb 0) (stringp (nth 0 fe))) (put acc (nth 0 fe) nb) acc)))))
 
 ;; Reject any read or write of reserved Apple platform register `x18` (bit 18 = 262144) in raw AArch64 Alien-S MIR.
