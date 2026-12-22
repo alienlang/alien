@@ -1249,6 +1249,62 @@
         ((let ((k (nth 1 (car ps)))) (and (pairp k) (eq (car k) 'ptr))) t)
         (t (xa-fs-params-have-ptr-p (cdr ps)))))
 
+;; True when any parameter in `ps` is a Typed Alien-S slice (`slice-ro`, `slice-mut`, or `(slice elem mut)`).
+(def- xa-fs-params-have-slice-p (ps)
+  (cond ((null ps) nil)
+        ((let ((k (nth 1 (car ps))))
+           (or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))) t)
+        (t (xa-fs-params-have-slice-p (cdr ps)))))
+
+;; True when any leaf in `leaves` declares a Typed Alien-S slice parameter.
+(def- xa-fs-leaves-have-slice-p (leaves)
+  (cond ((null leaves) nil)
+        ((xa-fs-params-have-slice-p (nth 2 (car leaves))) t)
+        (t (xa-fs-leaves-have-slice-p (cdr leaves)))))
+
+;; Return a portable C11/C++11+ `sizeof(size_t) == sizeof(int64_t)` static assertion when `--header-size-t` emits slices.
+(def xa-fs-slice-szt-hdr-assert (leaves size-t-p)
+  (if (and size-t-p (xa-fs-leaves-have-slice-p leaves))
+    (cat "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n"
+         "_Static_assert(sizeof(size_t) == sizeof(int64_t), \"Alien-S --header-size-t requires 64-bit size_t\");\n"
+         "#elif defined(__cplusplus) && __cplusplus >= 201103L\n"
+         "static_assert(sizeof(size_t) == sizeof(int64_t), \"Alien-S --header-size-t requires 64-bit size_t\");\n"
+         "#endif\n\n")
+    ""))
+
+;; Return a concise ABI comment when `--header-size-t` emits `size_t` slice lengths on any exported leaf, else `""`.
+(def xa-fs-slice-szt-hdr-note (leaves size-t-p)
+  (if (and size-t-p (xa-fs-leaves-have-slice-p leaves))
+    (cat "/* Typed Alien-S slice length parameters use size_t (--header-size-t, +0 B object parity):\n"
+         " * - Callers must pass lengths in 0..INT64_MAX; the 64-bit register ABI matches int64_t.\n"
+         " * - Values > INT64_MAX are reinterpreted as negative int64_t: checked element/subslice/wipe/crc\n"
+         " *   accesses trap fail-closed with zero OOB reads/writes, while (len s) observes the negative\n"
+         " *   value and (< i (len s)) loops run 0 times and return normally without trapping. */\n\n")
+    ""))
+
+;; Recognize ISO C99/C11/C23/GNU `<math.h>` and `<complex.h>` function families including `f` (float) and `l` (long double) variants.
+(def- xa-ffi-c-math-fn-p (s)
+  (let* ((bases " acos acosh asin asinh atan atan2 atanh canonicalize cbrt ceil copysign cos cosh drem erf erfc exp exp10 exp2 expm1 fabs fdim finite floor fma fmax fmaxmag fmin fminmag fmod frexp gamma hypot ilogb isinf isnan ldexp lgamma llogb llrint llround log log10 log1p log2 logb lrint lround modf nan nearbyint nextafter nextdown nexttoward nextup pow remainder remquo rint round roundeven scalb scalbln scalbn significand sin sincos sinh sqrt tan tanh tgamma trunc cabs cacos cacosh carg casin casinh catan catanh ccos ccosh cexp cimag clog conj cpow cproj creal csin csinh csqrt ctan ctanh ")
+         (n (len s)))
+    (or (xa-set-has s bases)
+        (and (fx> n 1)
+             (let ((last (at s (fx- n 1))))
+               (and (or (fx= last 102) (fx= last 108))
+                    (xa-set-has (sub s 0 (fx- n 1)) bases)))))))
+
+;; Recognize common C/C++ standard-header macro and typedef names (`<assert.h>`, `<stdio.h>`, `<limits.h>`, `<stdlib.h>`, `<stdarg.h>`, `<math.h>`, `<signal.h>`, `<errno.h>`, `<time.h>`) that collide with generated header declarations.
+(def xa-ffi-c-std-macro-p (s)
+  (xa-set-has s " assert EOF FILE fpos_t BUFSIZ FOPEN_MAX FILENAME_MAX TMP_MAX L_tmpnam SEEK_SET SEEK_CUR SEEK_END INT_MAX INT_MIN UINT_MAX LONG_MAX LONG_MIN ULONG_MAX LLONG_MAX LLONG_MIN ULLONG_MAX SHRT_MAX SHRT_MIN USHRT_MAX CHAR_BIT CHAR_MIN CHAR_MAX SCHAR_MIN SCHAR_MAX UCHAR_MAX MB_LEN_MAX EXIT_SUCCESS EXIT_FAILURE RAND_MAX MB_CUR_MAX div_t ldiv_t lldiv_t imaxdiv_t va_list va_start va_end va_arg va_copy alloca INFINITY NAN HUGE_VAL HUGE_VALF HUGE_VALL float_t double_t fpclassify isfinite isinf isnan isnormal signbit isgreater isgreaterequal isless islessequal islessgreater isunordered math_errhandling FP_INFINITE FP_NAN FP_NORMAL FP_SUBNORMAL FP_ZERO MATH_ERRNO MATH_ERREXCEPT CLOCKS_PER_SEC clock_t time_t jmp_buf mbstate_t fenv_t fexcept_t SIGINT SIGTERM SIGABRT SIGFPE SIGILL SIGSEGV SIG_DFL SIG_IGN SIG_ERR EDOM ERANGE EILSEQ EINVAL ENOMEM ENOENT EAGAIN EACCES EEXIST EBADF EINTR EIO EPERM EPIPE "))
+
+;; Recognize built-in denylist of C99/C11/C23/POSIX standard-library symbol names that collide with compiler library
+;; redeclaration checks (`-Wincompatible-library-redeclaration`) or standard C/C++ library headers (`<cmath>`, `<cstdlib>`, `<cstring>`, `<cstdio>`, `<cassert>`).
+;; Note: no finite denylist covers every platform or third-party header; portable consumers should use a module prefix.
+(def xa-ffi-c-stdlib-export-p (s)
+  (or (xa-ffi-libc-reserved-p s)
+      (xa-ffi-c-math-fn-p s)
+      (xa-ffi-c-std-macro-p s)
+      (xa-set-has s " main abs labs llabs div ldiv lldiv imaxabs imaxdiv atof atoi atol atoll strtol strtoll strtoul strtoull strtof strtod strtold strtoimax strtoumax rand srand qsort bsearch getenv mblen mbtowc wctomb mbstowcs wcstombs strncat strcoll strxfrm strcspn strpbrk strspn strtok strerror stpcpy stpncpy strcasecmp strncasecmp bcopy bzero bcmp index rindex ffs ffsl ffsll mempcpy memccpy memrchr rawmemchr vprintf vfprintf vsprintf vsnprintf scanf fscanf sscanf vscanf vfscanf vsscanf putchar getchar fputc fgetc putc getc ungetc gets fgets fseek ftell rewind fgetpos fsetpos clearerr feof ferror perror remove rename tmpfile tmpnam freopen setbuf setvbuf fileno dprintf vdprintf isalnum isalpha isblank iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit tolower toupper isascii toascii clock difftime mktime time timespec_get asctime ctime gmtime localtime strftime setlocale localeconv feclearexcept fegetexceptflag feraiseexcept fesetexceptflag fetestexcept fegetround fesetround fegetenv feholdexcept fesetenv feupdateenv btowc wctob mbsinit mbrlen mbrtowc wcrtomb mbsrtowcs wcsrtombs wcslen wcscmp wcsncmp wcscpy wcsncpy wcscat wcsncat wcschr wcsrchr wcsstr wcscoll wcsxfrm wcscspn wcspbrk wcsspn wcstok wcsftime wcstol wcstoll wcstoul wcstoull wcstof wcstod wcstold wcstoimax wcstoumax wmemchr wmemcmp wmemcpy wmemmove wmemset fgetwc fgetws fputwc fputws fwide fwprintf fwscanf getwc getwchar putwc putwchar swprintf swscanf ungetwc vfwprintf vfwscanf vswprintf vswscanf vwprintf vwscanf wprintf wscanf iswalnum iswalpha iswblank iswcntrl iswdigit iswgraph iswlower iswprint iswpunct iswspace iswupper iswxdigit iswctype wctype towlower towupper towctrans wctrans read write open close lseek pread pwrite mmap munmap mprotect brk sbrk sleep usleep nanosleep access unlink dup dup2 pipe wait waitpid kill ")))
+
 ;; True when any parameter spec in `ps` is a typed `(slice f32|f64 [mut])` parameter.
 (def- xa-fs-params-have-fp-slice-p (ps)
   (cond
@@ -1977,7 +2033,9 @@
 (def xa-fs-parse-params-meta (ps acc words)
   (if (null ps)
     (cons (reverse acc) words)
-    (let* ((p (car ps)) (pnm (xa-air-rt-s-name (car p))) (ty (nth 1 p))
+    (let* ((p (car ps))
+           (_ok (if (xa-air-rt-s-form-p p 2) t (error "freestanding: expected (name type) parameter")))
+           (pnm (xa-air-rt-s-name (car p))) (ty (nth 1 p))
            (si (xa-air-rt-s-slice-ty-info ty))
            (pi (xa-air-rt-s-ptr-ty-info ty)))
       (cond
