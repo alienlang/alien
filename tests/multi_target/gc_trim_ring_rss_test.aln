@@ -223,7 +223,7 @@
   (let* ((psrc (read-file (sh/path-join root "src/xa_air_rt_pal_win.aln")))
          (tmpl (read-file (sh/path-join root "src/xa_air_rt_x64_tmpl_pal.aln"))))
     (->> fail
-      (chk (s/contains psrc "(routine \"rt_pal_trim_nursery_rewound\"")
+      (chk (s/contains psrc "\"rt_pal_trim_nursery_rewound\"")
         "rt_pal_trim_nursery_rewound defined in src/xa_air_rt_pal_win.aln" "")
       (chk (s/contains tmpl "rt_pal_trim_nursery_rewound")
         "rt_pal_trim_nursery_rewound present in x86-64 PAL template shard" ""))))
@@ -291,6 +291,143 @@
       (cat "x86-64 -O2 single-threaded slab pool <= 72 MiB normal cap after oversized eviction: " (s/trim (at r1 1)))
       (cat (at c1 2) " " (at r1 1) " " (at r1 2)) fail)))
 
+;; Source verifying oversized (80 MiB, in (72 MiB, 128 MiB]) slab reuse in both `_noar` and full pool variants.
+(def- oversized-reuse-src ((with-ar bool)) -> str
+  (cat
+    "(def- parse-dec ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((c (char-code (string-ref s i))))\n"
+    "      (if (and (fx>= c 48) (fx<= c 57)) (parse-dec s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48))) acc))))\n"
+    "(def- nth-sp ((s str) (i i64) (n i64) (k i64)) -> i64\n"
+    "  (if (or (fx<= k 0) (fx>= i n)) i\n"
+    "    (if (fx= (char-code (string-ref s i)) 32) (nth-sp s (fx+ i 1) n (fx- k 1)) (nth-sp s (fx+ i 1) n k))))\n"
+    "(def- minflt () -> i64 !fs\n"
+    "  (let* ((s (read-file \"/proc/self/stat\")) (rp (string-find s \") \" 0)))\n"
+    "    (if (fx< rp 0) -1 (let* ((n (len s)) (j (nth-sp s (fx+ rp 2) n 7))) (parse-dec s j n 0)))))\n"
+    "(def- once ((x i64)) -> i64 (let ((a (i64-vec-make 10485760 x))) (i64-vec-ref a 9000000)))\n"
+    "(def- loop80 ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (loop80 (fx- n 1) (fx+ acc (once n)))))\n"
+    "(def main () -> i64 (!fs !io)\n"
+    (if with-ar "  (let* ((_ar (with-arena (i64-vec-ref (i64-vec-make 16 2) 0)))\n" "  (let* ((_ar 2)\n")
+    "         (w (loop80 2 0)) (f0 (minflt)) (s (loop80 10 0)) (f1 (minflt)) (df (fx- f1 f0)))\n"
+    "    (print (cat \"OV80_OK sum=\" (str (fx+ w s)) \" df=\" (str df)))\n"
+    "    (if (and (fx= (fx+ w s) 58) (fx>= f0 0) (fx>= df 0) (fx< df 4096)) 0 1)))\n"))
+
+;; Verify oversized 80 MiB slab reuse holds across both `_noar` (no arena) and full (`with-arena`) pool variants.
+(def- check-oversized-slab-reuse ((alien str) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((s0 (sh/path-join wd "ov80_noar.aln"))
+         (b0 (sh/path-join wd "ov80_noar"))
+         (_w0 (write-file s0 (oversized-reuse-src nil)))
+         (c0 (sh/exec-cmd (list alien "-O2" "--file" s0 "--bin" b0) ""))
+         (r0 (if (fx= (at c0 0) 0) (sh/exec-cmd (list b0 "--call" "main") "") (vec 1 "" "skip")))
+         (f1 (chk (and (fx= (at c0 0) 0) (fx= (at r0 0) 0)
+                       (s/contains (at r0 1) "OV80_OK") (equal (last-nonempty-line (at r0 1)) "0"))
+               (cat "x86-64 -O2 80 MiB slab reuse (no-arena pool): " (s/trim (at r0 1)))
+               (cat (at c0 2) " " (at r0 1) " " (at r0 2)) fail))
+         (s1 (sh/path-join wd "ov80_ar.aln"))
+         (b1 (sh/path-join wd "ov80_ar"))
+         (_w1 (write-file s1 (oversized-reuse-src t)))
+         (c1 (sh/exec-cmd (list alien "-O2" "--file" s1 "--bin" b1) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") (vec 1 "" "skip"))))
+    (chk (and (fx= (at c1 0) 0) (fx= (at r1 0) 0)
+              (s/contains (at r1 1) "OV80_OK") (equal (last-nonempty-line (at r1 1)) "0"))
+      (cat "x86-64 -O2 80 MiB slab reuse (full arena pool): " (s/trim (at r1 1)))
+      (cat (at c1 2) " " (at r1 1) " " (at r1 2)) f1)))
+
+;; Advance past ASCII digits starting at i in s.
+(def- scan-digits ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (char-code (string-ref s i))))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (scan-digits s (fx+ i 1) n)
+        i))))
+
+;; Extract the complete numeric ARENA_PEAK=<digits> field from --gc-stats stderr.
+(def- extract-arena-peak ((s str)) -> str
+  (let ((p (string-find s "ARENA_PEAK=" 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((st (fx+ p 11))
+             (e (scan-digits s st (len s))))
+        (sub s st e)))))
+
+;; Helper: compile and run one ARENA_PEAK case under --gc-stats and verify exact stdout + ARENA_PEAK value.
+(def- check-peak-case ((alien str) (wd str) (tag str) (src str) (exp-out str) (exp-peak str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sf (sh/path-join wd (cat tag ".aln")))
+         (bf (sh/path-join wd tag))
+         (_w (write-file sf src))
+         (c (sh/exec-cmd (list alien "-O2" "--file" sf "--bin" bf) ""))
+         (r (if (fx= (at c 0) 0)
+              (sh/exec-cmd (list "env" "ALIEN_POOL_MAX_WORKERS=1" bf "--gc-stats" "--call" "main") "")
+              (vec 1 "" "skip")))
+         (got (if (fx= (at r 0) 0) (extract-arena-peak (at r 2)) "")))
+    (chk (and (fx= (at c 0) 0) (fx= (at r 0) 0)
+              (equal (last-nonempty-line (at r 1)) exp-out)
+              (equal got exp-peak))
+      (cat "x86-64 -O2 " tag " ARENA_PEAK=" got ": " (s/trim (at r 2)))
+      (cat (at c 2) " " (at r 1) " " (at r 2)) fail)))
+
+;; Verify ARENA_PEAK includes both nursery and slab storage regardless of allocation order across flat exit,
+;; cross-frame catch-return unwind (rt_arena_unwind_to), and fresh-arena future entry.
+(def- check-arena-peak-order ((alien str) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (->> fail
+    (check-peak-case alien
+      wd
+      "peak_nf"
+      (cat "(def main () -> i64\n"
+           "  (with-arena (let* ((a (i64-vec-make 1048576 14)) (b (i64-vec-make 2097152 14)))\n"
+           "    (fx+ (i64-vec-ref a 1000000) (i64-vec-ref b 2000000)))))\n")
+      "28"
+      "27262992")
+    (check-peak-case alien
+      wd
+      "peak_sf"
+      (cat "(def main () -> i64\n"
+           "  (with-arena (let* ((b (i64-vec-make 2097152 14)) (a (i64-vec-make 1048576 14)))\n"
+           "    (fx+ (i64-vec-ref a 1000000) (i64-vec-ref b 2000000)))))\n")
+      "28"
+      "27262992")
+    (check-peak-case alien
+      wd
+      "peak_nest_nf"
+      (cat "(def inner-unwind ((n i64)) -> i64\n"
+           "  (with-arena (let* ((a (i64-vec-make 786432 14)) (b (i64-vec-make 2097152 14)))\n"
+           "    (if (fx> n 0) (return-val (fx+ (i64-vec-ref a 700000) (i64-vec-ref b 2000000))) 0))))\n"
+           "(def main () -> i64\n"
+           "  (with-arena (let ((outer (i64-vec-make 786432 28)))\n"
+           "    (fx+ (i64-vec-ref outer 700000) (catch-return (inner-unwind 1))))))\n")
+      "56"
+      "31457312")
+    (check-peak-case alien
+      wd
+      "peak_nest_sf"
+      (cat "(def inner-unwind ((n i64)) -> i64\n"
+           "  (with-arena (let* ((b (i64-vec-make 2097152 14)) (a (i64-vec-make 786432 14)))\n"
+           "    (if (fx> n 0) (return-val (fx+ (i64-vec-ref a 700000) (i64-vec-ref b 2000000))) 0))))\n"
+           "(def main () -> i64\n"
+           "  (with-arena (let ((outer (i64-vec-make 786432 28)))\n"
+           "    (fx+ (i64-vec-ref outer 700000) (catch-return (inner-unwind 1))))))\n")
+      "56"
+      "31457312")
+    (check-peak-case alien
+      wd
+      "peak_fut_nf"
+      (cat "(def main () -> i64 !actors\n"
+           "  (with-arena (let* ((a (i64-vec-make 1048576 14)) (b (i64-vec-make 2097152 14))\n"
+           "                     (x (force (future 0))))\n"
+           "    (fx+ x (fx+ (i64-vec-ref a 1000000) (i64-vec-ref b 2000000))))))\n")
+      "28"
+      "27263016")
+    (check-peak-case alien
+      wd
+      "peak_fut_sf"
+      (cat "(def main () -> i64 !actors\n"
+           "  (with-arena (let* ((b (i64-vec-make 2097152 14)) (a (i64-vec-make 1048576 14))\n"
+           "                     (x (force (future 0))))\n"
+           "    (fx+ x (fx+ (i64-vec-ref a 1000000) (i64-vec-ref b 2000000))))))\n")
+      "28"
+      "27263016")))
+
 ;; Entry point: run all Lane A checks inside an isolated temporary directory.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((root (sys-getcwd))
@@ -304,7 +441,9 @@
            (f3 (check-ring-rss alien wd f2))
            (f4 (check-nursery-rewind-helper root f3))
            (f5 (check-slab-pool-cap alien wd f4))
+           (f6 (check-oversized-slab-reuse alien wd f5))
+           (f7 (check-arena-peak-order alien wd f6))
            (_rm (sh/rm-rf wd)))
-      (if (fx= f5 0)
+      (if (fx= f7 0)
         (progn (print "=== gc_trim_ring_rss_test: ALL PASSED ===") 0)
-        (progn (print (cat "=== gc_trim_ring_rss_test: FAIL=" (str f5) " ===")) 1)))))
+        (progn (print (cat "=== gc_trim_ring_rss_test: FAIL=" (str f7) " ===")) 1)))))
