@@ -1675,7 +1675,24 @@
       (list "w4c-a64-pre-sdiv-verified-accepted"
         (xa-be-leaf-prefix-ok-ex2-p (xa-air-list-to-vec '((lbl ".L0") (sdiv 0 0 1) (b ".Lb"))) "aarch64" ".Lb" nil -256 0 nil t) t)
       (list "w4c-a64-pre-sdiv-unverified-rejected"
-        (xa-be-leaf-prefix-ok-ex2-p (xa-air-list-to-vec '((lbl ".L0") (sdiv 0 0 1) (b ".Lb"))) "aarch64" ".Lb" nil -256 0 nil nil) nil))))
+        (xa-be-leaf-prefix-ok-ex2-p (xa-air-list-to-vec '((lbl ".L0") (sdiv 0 0 1) (b ".Lb"))) "aarch64" ".Lb" nil -256 0 nil nil) nil)
+      ;; Fused unsigned range W2 witnesses (`u(cur - lo) <= span`, `lo >= 1`): positive & fail-closed negative controls.
+      (list "w4c-x64-w2-urange-lea-ja-accepted"
+        (xa-be-x64-leaf-div-ok-p '((0 ".L0") (14 0 6 -1) (10 0 8388607) (5 "a" ".Lb") (1 11 6) (163 2 2) (65 11 (xa-div "q" (gpr . 0) (gpr . 6))) (21)) '(("q" w2)) '(6)) t)
+      (list "w4c-x64-w2-urange-lo0-rejected"
+        (xa-be-x64-leaf-div-ok-p '((0 ".L0") (14 0 6 0) (10 0 8388607) (5 "a" ".Lb") (1 11 6) (163 2 2) (65 11 (xa-div "q" (gpr . 0) (gpr . 6))) (21)) '(("q" w2)) '(6)) nil)
+      (list "w4c-x64-w2-urange-negspan-rejected"
+        (xa-be-x64-leaf-div-ok-p '((0 ".L0") (14 0 6 -1) (10 0 -1) (5 "a" ".Lb") (1 11 6) (163 2 2) (65 11 (xa-div "q" (gpr . 0) (gpr . 6))) (21)) '(("q" w2)) '(6)) nil)
+      (list "w4c-x64-w2-urange-clobber-src-rejected"
+        (xa-be-x64-leaf-div-ok-p '((0 ".L0") (14 0 6 -1) (11 6 8) (10 0 8388607) (5 "a" ".Lb") (1 11 6) (163 2 2) (65 11 (xa-div "q" (gpr . 0) (gpr . 6))) (21)) '(("q" w2)) '(6)) nil)
+      (list "w4c-a64-w2-urange-sub-cmpr-bhi-accepted"
+        (xa-be-a64-leaf-div-ok-p '((lbl ".L0") (sub-i 5 1 1) (movz 16 65535 0) (cmp-r 5 16) (bcond "hi" ".Lb") (udiv 0 0 1 (xa-div "q" (gpr . 0) (gpr . 1))) (ret)) '(("q" w2)) '(1)) t)
+      (list "w4c-a64-w2-urange-lo0-rejected"
+        (xa-be-a64-leaf-div-ok-p '((lbl ".L0") (sub-i 5 1 0) (movz 16 65535 0) (cmp-r 5 16) (bcond "hi" ".Lb") (udiv 0 0 1 (xa-div "q" (gpr . 0) (gpr . 1))) (ret)) '(("q" w2)) '(1)) nil)
+      (list "w4c-a64-w2-urange-wrong-cc-rejected"
+        (xa-be-a64-leaf-div-ok-p '((lbl ".L0") (sub-i 5 1 1) (movz 16 65535 0) (cmp-r 5 16) (bcond "ls" ".Lb") (udiv 0 0 1 (xa-div "q" (gpr . 0) (gpr . 1))) (ret)) '(("q" w2)) '(1)) nil)
+      (list "w4c-a64-w2-urange-inplace-clobber-rejected"
+        (xa-be-a64-leaf-div-ok-p '((lbl ".L0") (sub-i 1 1 1) (movz 16 65535 0) (cmp-r 1 16) (bcond "hi" ".Lb") (udiv 0 0 1 (xa-div "q" (gpr . 0) (gpr . 1))) (ret)) '(("q" w2)) '(1)) nil))))
 
 ;; Wave 4D AIR-L unit & adversarial negatives: multi-value exact-arity splicing (+ arity mismatch / root-mv / mutated
 ;; return rejection), R5u immediate bounds (0, 2^60-1 vs 2^60, -1), R5u64 closed-network u64 box/unbox + <0 + mod

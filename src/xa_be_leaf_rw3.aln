@@ -2126,7 +2126,7 @@
         (t (xa-be-leaf-rw-attrs-rm-acc (cdr as) ks (cons (car as) acc)))))
 
 ;; Flip an integer compare opcode when swapping operands `(imm op x) -> (x op' imm)`.
-(def- xa-be-leaf-rw-swap-cmp (op)
+(def xa-be-leaf-rw-swap-cmp (op)
   (cond
     ((equal op "l.eq") "l.eq") ((equal op "l.ne") "l.ne")
     ((equal op "l.lt") "l.gt") ((equal op "l.le") "l.ge")
@@ -2176,10 +2176,10 @@
          (if sl (cons (xa-be-leaf-rw-vname a1) sl) nil)))
       (t nil))))
 
-;; W2 witness of divisor dv at block dbn: a surviving nonzero compare (`l.ne`/`l.eq` 0, or ordered nonzero compare
-;; `l.gt`/`l.le`/`l.ge`/`l.lt`/`l.ugt`/`l.ule`/`l.uge`/`l.ult` against a signed 32-bit immediate) on a word congruent
-;; to dv itself, or on a word w with `Z(w)` and `dv = (l.sar w' 3)` (w, w' congruent), whose nonzero-edge target has
-;; that single incoming reference and dominates dbn. Returns `('w2 . sar-p)` or nil.
+;; W2 witness of divisor dv at block dbn: a surviving nonzero compare (`l.ne`/`l.eq` 0, ordered nonzero compare
+;; `l.gt`/`l.le`/`l.ge`/`l.lt`/`l.ugt`/`l.ule`/`l.uge`/`l.ult`, or fused unsigned range `(l.sub x lo) <=u/>u span`
+;; with `lo >= 1`) on a word congruent to dv itself, or on a word w with `Z(w)` and `dv = (l.sar w' 3)`, whose
+;; nonzero-edge target has that single incoming reference and dominates dbn. Returns `('w2 . sar-p)` or nil.
 (def- xa-be-leaf-rw-w2 (ref an dbn dv)
   (xa-be-leaf-rw-w2-ns ref an dbn dv (get ref "order")))
 (def- xa-be-leaf-rw-w2-ns (ref an dbn dv ns)
@@ -2190,23 +2190,24 @@
 (def- xa-be-leaf-rw-w2-at (ref an dbn dv tn)
   (let* ((b (xa-be-leaf-rw-blk ref tn))
          (ta (if (equal (xa-be-leaf-rw-top b) "br") (xa-air-term-args (xa-be-leaf-rb-term b)) nil))
-         (ci (if ta (xa-be-leaf-rw-dinst ref (xa-be-leaf-rw-vname (car ta))) nil))
-         (cm (xa-be-leaf-rw-w2-cmp ci))
-         (x (if cm (car cm) nil))
-         (sl (if cm (cdr cm) nil))
-         (nz (if sl (nth 1 (nth sl ta)) nil))
-         (cfg (if (eq an 'fail) nil (get an "cfg")))
-         (dir-p (and x cfg (or (equal x dv) (equal (xa-be-leaf-iv-ckey cfg x) (xa-be-leaf-iv-ckey cfg dv)))))
-         (si (if dir-p nil (xa-be-leaf-rw-dop ref dv "l.sar")))
-         (sar-p (and x cfg si (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg si 1) 3) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg si 0))
-                     (equal (xa-be-leaf-iv-ckey cfg x) (xa-be-leaf-iv-ckey cfg (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg si 0))))
-                     (xa-be-leaf-iv-z (xa-be-leaf-rw-av an tn (xa-air-vop x))))))
-    (if (and nz cfg (or dir-p sar-p)
-             (xa-be-leaf-rw-single-entry-p ref nz tn sl)
-             (xa-be-leaf-iv-bidx an nz) (xa-be-leaf-iv-bidx an dbn)
-             (xa-be-leaf-iv-dom-st-p an (xa-be-leaf-iv-bidx an nz) (xa-be-leaf-iv-bidx an dbn)))
-      (cons 'w2 sar-p)
-      nil)))
+         (ci (if ta (xa-be-leaf-rw-dinst ref (xa-be-leaf-rw-vname (car ta))) nil)))
+    (xa-be-leaf-rw-w2-cms ref an dbn dv tn ta (xa-be-leaf-rw-w2-cmp-all ref ci))))
+;; Try each candidate `(x . nz-slot)` witness in `cms` for divisor `dv` at `dbn`.
+(def- xa-be-leaf-rw-w2-cms (ref an dbn dv tn ta cms)
+  (if (null cms) nil
+    (let* ((cm (car cms)) (x (car cm)) (sl (cdr cm)) (nz (nth 1 (nth sl ta)))
+           (cfg (if (eq an 'fail) nil (get an "cfg")))
+           (dir-p (and x cfg (or (equal x dv) (equal (xa-be-leaf-iv-ckey cfg x) (xa-be-leaf-iv-ckey cfg dv)))))
+           (si (if dir-p nil (xa-be-leaf-rw-dop ref dv "l.sar")))
+           (sar-p (and x cfg si (xa-be-leaf-rw-imm-p (xa-be-leaf-rw-arg si 1) 3) (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg si 0))
+                       (equal (xa-be-leaf-iv-ckey cfg x) (xa-be-leaf-iv-ckey cfg (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg si 0))))
+                       (xa-be-leaf-iv-z (xa-be-leaf-rw-av an tn (xa-air-vop x))))))
+      (if (and nz cfg (or dir-p sar-p)
+               (xa-be-leaf-rw-single-entry-p ref nz tn sl)
+               (xa-be-leaf-iv-bidx an nz) (xa-be-leaf-iv-bidx an dbn)
+               (xa-be-leaf-iv-dom-st-p an (xa-be-leaf-iv-bidx an nz) (xa-be-leaf-iv-bidx an dbn)))
+        (cons 'w2 sar-p)
+        (xa-be-leaf-rw-w2-cms ref an dbn dv tn ta (cdr cms))))))
 
 ;; Indexed W1/W2 divisor witness derivation using precomputed `wm` (when non-nil) or `w2` fallback.
 (def xa-be-leaf-rw-div-wit-wm (ref an wm dbn i)
