@@ -344,9 +344,9 @@
          ;; Build 2 chained PNGs (146 bytes)
          ((chain0 !u8-vec) (copy-bytes (u8-vec-make 146 0) 0 ok 0 73))
          (chain (copy-bytes chain0 73 ok 0 73))
-         ;; -13: dst too small leaves dst sentinel bytes untouched
-         (small-dst (png/png-encode-1x1-rgba-into 1 2 3 4 (u8-vec-make 72 88) 0))
-         (off-dst (png/png-encode-1x1-rgba-into 1 2 3 4 (u8-vec-make 80 77) 8)))
+         ;; -13: dst too small leaves 0xAA-filled dst sentinel bytes untouched
+         (small-dst (png/png-encode-1x1-rgba-into 1 2 3 4 (u8-vec-make 72 170) 0))
+         (off-dst (png/png-encode-1x1-rgba-into 1 2 3 4 (u8-vec-make 80 170) 8)))
     (and
       ;; -9 unknown critical chunk vs unknown ancillary chunk allowed
       (fx= (val-def (build-png (list ih unk-crit idat4 iend)) 0) -9)
@@ -381,8 +381,51 @@
       (fx= (png/png-encode-1x1-rgba-check 1 2 3 4 80 7) 73)
       (fx= (png/png-encode-1x1-rgba-check -1 2 3 4 73 0) -1)
       (fx= (png/png-encode-1x1-rgba-check 1 256 3 4 73 0) -1)
-      (u8-eq? small-dst (u8-vec-make 72 88))
-      (u8-eq? off-dst (u8-vec-make 80 77)))))
+      (u8-eq? small-dst (u8-vec-make 72 170))
+      (u8-eq? off-dst (u8-vec-make 80 170)))))
+
+;; Test exact boundary accepts (max-dim, max-pixels, max-decoded-bytes, max-idat, PLTE max entries)
+;; and 0xAA-filled encoder buffers across all-0x00 and all-0xFF pixel channels.
+(def- test-boundary-accepts-and-0xaa-encoder () -> bool
+  (let* ((ih-16x8 (cons 1229472850 (make-ihdr-data 16 8 8 6 0 0 0)))
+         (ih-idx2 (cons 1229472850 (make-ihdr-data 2 2 2 3 0 0 0)))
+         (ih-idx8 (cons 1229472850 (make-ihdr-data 2 2 8 3 0 0 0)))
+         (idat4 (cons 1229209940 (u8-fill 4 5)))
+         (iend (cons 1229278788 (u8-zeros 0)))
+         (p-16x8 (build-png (list ih-16x8 idat4 iend)))
+         (p-idx2-ok (build-png (list ih-idx2 (cons 1347179589 (u8-zeros 12)) (cons 1951551059 (u8-zeros 4)) idat4 iend)))
+         (p-idx2-over (build-png (list ih-idx2 (cons 1347179589 (u8-zeros 15)) idat4 iend)))
+         (p-idx2-trns-over (build-png (list ih-idx2 (cons 1347179589 (u8-zeros 12)) (cons 1951551059 (u8-zeros 5)) idat4 iend)))
+         (p-idx8-ok (build-png (list ih-idx8 (cons 1347179589 (u8-zeros 768)) (cons 1951551059 (u8-zeros 256)) idat4 iend)))
+         (p-idx8-over (build-png (list ih-idx8 (cons 1347179589 (u8-zeros 771)) idat4 iend)))
+         (p-idx8-trns-over (build-png (list ih-idx8 (cons 1347179589 (u8-zeros 768)) (cons 1951551059 (u8-zeros 257)) idat4 iend)))
+         ;; 0xAA-filled encoder buffers with 0x00 and 0xFF channels plus prefix+suffix 0xAA canaries
+         (enc-00 (png/png-encode-1x1-rgba-into 0 0 0 0 (u8-vec-make 73 170) 0))
+         (enc-ff (png/png-encode-1x1-rgba-into 255 255 255 255 (u8-vec-make 85 170) 5)))
+    (and
+      ;; Exact boundary accepts vs +1/-1 rejects on max-dim, max-pixels, max-decoded-bytes, max-idat
+      (fx= (png/png-validate p-16x8 0 (u8-vec-len p-16x8) 0 16 128 520 3 4 0) (u8-vec-len p-16x8))
+      (fx= (png/png-validate p-16x8 0 (u8-vec-len p-16x8) 0 15 128 520 3 4 0) -7)
+      (fx= (png/png-validate p-16x8 0 (u8-vec-len p-16x8) 0 16 127 520 3 4 0) -7)
+      (fx= (png/png-validate p-16x8 0 (u8-vec-len p-16x8) 0 16 128 519 3 4 0) -7)
+      (fx= (png/png-validate p-16x8 0 (u8-vec-len p-16x8) 0 16 128 520 2 4 0) -10)
+      (fx= (png/png-validate p-16x8 0 (u8-vec-len p-16x8) 0 16 128 520 3 3 0) -10)
+      ;; PLTE & tRNS exact max entries for bd=2 (4 entries = 12B) and bd=8 (256 entries = 768B)
+      (fx= (val-def p-idx2-ok 0) (u8-vec-len p-idx2-ok))
+      (fx= (val-def p-idx2-over 0) -8)
+      (fx= (val-def p-idx2-trns-over 0) -8)
+      (fx= (val-def p-idx8-ok 0) (u8-vec-len p-idx8-ok))
+      (fx= (val-def p-idx8-over 0) -8)
+      (fx= (val-def p-idx8-trns-over 0) -8)
+      ;; 0xAA-filled encoder tests kill any dropped 0x00 or 0xFF writes
+      (fx= (val-def enc-00 0) 73)
+      (fx= (u8-vec-ref enc-00 26) 0) (fx= (u8-vec-ref enc-00 27) 0) (fx= (u8-vec-ref enc-00 28) 0)
+      (fx= (u8-vec-ref enc-00 48) 0) (fx= (u8-vec-ref enc-00 49) 0) (fx= (u8-vec-ref enc-00 52) 0)
+      (fx= (u8-vec-ref enc-00 61) 0) (fx= (u8-vec-ref enc-00 64) 0)
+      (fx= (png/png-validate enc-ff 5 78 0 16 256 1024 16 1024 1024) 78)
+      (fx= (u8-vec-ref enc-ff 0) 170) (fx= (u8-vec-ref enc-ff 4) 170)
+      (fx= (u8-vec-ref enc-ff 78) 170) (fx= (u8-vec-ref enc-ff 84) 170)
+      (fx= (u8-vec-ref enc-ff 54) 255) (fx= (u8-vec-ref enc-ff 57) 255))))
 
 ;; Spin zero-alloc validate-into + encode-into for `n` iterations reusing `buf` and `meta`.
 (def- spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
@@ -394,7 +437,7 @@
 
 ;; Test encode-validate roundtrip at zero and non-zero offsets, meta reuse/clear, and Result API.
 (def- test-roundtrip-and-meta-reuse () -> bool
-  (let* ((dst (png/png-encode-1x1-rgba-into 255 128 64 200 (u8-vec-make 80 55) 7))
+  (let* ((dst (png/png-encode-1x1-rgba-into 255 128 64 200 (u8-vec-make 80 170) 7))
          ((m0 !i64-vec) (png/png-validate-into dst 7 80 0 16 256 1024 16 1024 1024 (png/png-meta-new)))
          (rc0 (png/png-meta-rc m0))
          (w0 (i64-vec-ref m0 1)) (h0 (i64-vec-ref m0 2)) (bd0 (i64-vec-ref m0 3))
@@ -411,11 +454,11 @@
                                    (cons 1229278788 (u8-zeros 0)))))
          ((m2 !i64-vec) (png/png-validate-into idx-png 0 (u8-vec-len idx-png) 0 16 256 1024 16 1024 1024 m1))
          (rc2 (png/png-meta-rc m2)) (ch2 (i64-vec-ref m2 7)) (id2 (i64-vec-ref m2 8)) (pt2 (i64-vec-ref m2 9))
-         ;; 500-iteration zero-alloc encode+validate spin
-         ((m3 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 73 0) m2))
+         ;; 500-iteration zero-alloc encode+validate spin into 0xAA-filled buffer
+         ((m3 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 73 170) m2))
          (rc3 (png/png-meta-rc m3)))
     (and
-      (fx= (u8-vec-ref dst 0) 55) (fx= (u8-vec-ref dst 6) 55)
+      (fx= (u8-vec-ref dst 0) 170) (fx= (u8-vec-ref dst 6) 170)
       (fx= rc0 80) (fx= w0 1) (fx= h0 1) (fx= bd0 8) (fx= ct0 6) (fx= im0 0)
       (fx= dec0 5) (fx= ch0 3) (fx= id0 16) (fx= pt0 0)
       (fx= rc1 -2) (fx= s1 -1) (fx= s6 -1) (fx= s9 -1)
@@ -428,7 +471,7 @@
 
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of encode + validate reuse).
 (def gc-probe ((n i64)) -> i64
-  (let* (((buf !u8-vec) (u8-vec-make 73 0))
+  (let* (((buf !u8-vec) (u8-vec-make 73 170))
          ((meta !i64-vec) (png/png-meta-new))
          ((m1 !i64-vec) (spin-zero-alloc 0 n buf meta)))
     (png/png-meta-rc m1)))
@@ -440,5 +483,6 @@
     ((not (test-errors-1-to-7)) (error "png_checked_test: errors -1..-7 failed"))
     ((not (test-chunk-ordering-and-plte-trns)) (error "png_checked_test: chunk ordering / PLTE / tRNS failed"))
     ((not (test-errors-9-to-13)) (error "png_checked_test: errors -9..-13 failed"))
+    ((not (test-boundary-accepts-and-0xaa-encoder)) (error "png_checked_test: boundary accepts / 0xAA encoder failed"))
     ((not (test-roundtrip-and-meta-reuse)) (error "png_checked_test: roundtrip / meta reuse failed"))
     (t "PNG_CHECKED_OK ALL_TESTS_PASSED")))

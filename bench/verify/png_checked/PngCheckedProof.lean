@@ -382,9 +382,8 @@ private theorem aval_meta_fail [AValModel] (mt : List Int) (err : Int)
   unfold png_checked_meta_fail png_checked_meta_fail_typed
   simp only [aIsI64Vec, aGuardTy_true, herr, aGuard_true]
   apply aGuardTy_i64vec
-  exact aval_meta_write mt err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
-    herr (by decide) (by decide) (by decide) (by decide) (by decide)
-    (by decide) (by decide) (by decide) (by decide)
+  rw [aval_meta_write _ _ _ _ _ _ _ _ _ _ _ herr (by decide) (by decide) (by decide)
+        (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)]
 
 private theorem aval_has_sig [AValModel] (buf : List Int) (pos end_ : Int)
     (hbuf : aIn61 (AVal.int (buf.length : Int)) = true)
@@ -495,8 +494,8 @@ theorem png_meta_undersized_and_reuse_hygiene [AValModel]
       (∀ mt2 : List Int, 10 ≤ aI64VecLenTyped mt2 → ∀ j : Int, 0 ≤ j → j < 10 →
         aI64VecRefTyped (png_checked_meta_write_typed mt s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) j =
         aI64VecRefTyped (png_checked_meta_write_typed mt2 s0 s1 s2 s3 s4 s5 s6 s7 s8 s9) j)) := by
-  have hflen : aI64VecLenTyped (png_checked_meta_fail_typed mt err) = aI64VecLenTyped mt :=
-    meta_write_len mt err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1)
+  have hflen : aI64VecLenTyped (png_checked_meta_fail_typed mt err) = aI64VecLenTyped mt := by
+    unfold png_checked_meta_fail_typed; exact meta_write_len mt _ _ _ _ _ _ _ _ _ _
   refine ⟨?_, ?_, hflen, ?_⟩
   · intro hlt
     refine ⟨?_, ?_, ?_⟩
@@ -515,7 +514,7 @@ theorem png_meta_undersized_and_reuse_hygiene [AValModel]
         aI64VecRefTyped (png_checked_meta_fail_typed mt err) j = if j = 0 then err else -1 := by
       intro j hj0 hj1
       unfold png_checked_meta_fail_typed
-      rw [meta_write_ref mt hge err (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) j hj0 hj1]
+      rw [meta_write_ref mt hge _ _ _ _ _ _ _ _ _ _ j hj0 hj1]
       split
       · rfl
       · repeat (first | rfl | split)
@@ -1496,77 +1495,6 @@ private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 ≤ aI64Ve
   have h0 := meta_write_ref mt hm e (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) (-1) 0 (by omega) (by omega)
   exact h0
 
-private theorem scan_chunks_mono_nat (k : Nat) :
-    ∀ (buf mt : List Int) (cur end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 chunks is_ ib pe : Int)
-      (ht : Bool),
-      10 ≤ aI64VecLenTyped mt → mc1 ≤ mc2 → mi1 ≤ mi2 → ma1 ≤ ma2 →
-      0 ≤ png_checked_png_meta_rc_typed
-            (png_checked_scan_chunks_loop_typed buf cur end_ flags ct bd mc1 mi1 ma1
-              chunks is_ ib pe ht mt (↑k) (by omega)) →
-      png_checked_scan_chunks_loop_typed buf cur end_ flags ct bd mc2 mi2 ma2
-        chunks is_ ib pe ht mt (↑k) (by omega) =
-      png_checked_scan_chunks_loop_typed buf cur end_ flags ct bd mc1 mi1 ma1
-        chunks is_ ib pe ht mt (↑k) (by omega) := by
-  have hrc_fail := meta_fail_rc_typed
-  induction k with
-  | zero =>
-    intro buf mt cur end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 chunks is_ ib pe ht hm _ _ _ hok
-    unfold png_checked_scan_chunks_loop_typed at hok ⊢
-    by_cases hc : cur ≥ end_
-    · simp only [hc, ↓reduceDIte]
-    · simp only [hc, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
-  | succ m ih =>
-    intro buf mt cur end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 chunks is_ ib pe ht hm hmc hmi hma hok
-    conv at hok => arg 2; arg 1; unfold png_checked_scan_chunks_loop_typed
-    conv => lhs; unfold png_checked_scan_chunks_loop_typed
-    conv => rhs; unfold png_checked_scan_chunks_loop_typed
-    simp only [show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega,
-               ↓reduceDIte] at hok ⊢
-    by_cases h1 : cur ≥ end_
-    · simp only [h1, ↓reduceDIte]
-    · simp only [h1, ↓reduceDIte] at hok ⊢
-      by_cases h2 : end_ - cur < 12
-      · simp only [h2, ↓reduceDIte]
-      · simp only [h2, ↓reduceDIte] at hok ⊢
-        by_cases h3 : chunks ≥ mc1
-        · simp only [h3, ↓reduceDIte, hrc_fail mt (-10) hm] at hok; omega
-        · simp only [h3, ↓reduceDIte] at hok
-          simp only [h3, show ¬ (chunks ≥ mc2) by omega, ↓reduceDIte]
-          by_cases h4 : png_checked_check_chunk_frame_typed buf cur end_ flags < 0
-          · simp only [h4, ↓reduceDIte]
-          · simp only [h4, ↓reduceDIte] at hok ⊢
-            by_cases h5 : png_checked_get_be32_typed buf (cur + 4) = 1229278788
-            · simp only [h5, ↓reduceDIte]
-            · simp only [h5, ↓reduceDIte] at hok ⊢
-              by_cases h6 : png_checked_get_be32_typed buf (cur + 4) = 1229209940
-              · simp only [h6, ↓reduceDIte] at hok ⊢
-                by_cases h7 : ((decide (is_ = 2)) || ((decide (ct = 3)) && (decide (pe = 0)))) = true
-                · simp only [h7, ↓reduceDIte]
-                · simp only [h7, Bool.false_eq_true, ↓reduceDIte] at hok ⊢
-                  by_cases h8 : png_checked_check_chunk_frame_typed buf cur end_ flags > mi1 - ib
-                  · simp only [h8, ↓reduceDIte, hrc_fail mt (-10) hm] at hok; omega
-                  · simp only [h8, ↓reduceDIte] at hok
-                    simp only [h8, show ¬ (png_checked_check_chunk_frame_typed buf cur end_ flags > mi2 - ib) by omega,
-                               ↓reduceDIte]
-                    exact ih buf mt _ end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 (chunks + 1) 1 _ pe ht
-                      hm hmc hmi hma hok
-              · simp only [h6, ↓reduceDIte] at hok ⊢
-                by_cases h9 : png_checked_check_other_chunk_typed
-                    (png_checked_get_be32_typed buf (cur + 4))
-                    (png_checked_get_u8_typed buf (cur + 4))
-                    (png_checked_check_chunk_frame_typed buf cur end_ flags)
-                    flags ct bd ma1 (if _h : is_ = 1 then 2 else is_) pe ht < 0
-                · simp only [h9, ↓reduceDIte, hrc_fail mt _ hm] at hok; omega
-                · have hmono := check_other_chunk_mono
-                    (png_checked_get_be32_typed buf (cur + 4))
-                    (png_checked_get_u8_typed buf (cur + 4))
-                    (png_checked_check_chunk_frame_typed buf cur end_ flags)
-                    flags ct bd ma1 ma2 (if _h : is_ = 1 then 2 else is_) pe ht hma (by omega)
-                  rw [hmono]
-                  simp only [h9, ↓reduceDIte] at hok ⊢
-                  exact ih buf mt _ end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 (chunks + 1)
-                    (if _h : is_ = 1 then 2 else is_) ib _ _ hm hmc hmi hma hok
-
 /-- Universal Theorem 13: full chunk-scanner DoS cap monotonicity across `max-chunks`,
     `max-idat-bytes`, and `max-ancillary-bytes`: if `scan-chunks-start` succeeds (`rc >= 0`)
     under tighter caps `(mc1, mi1, ma1)`, it produces the EXACT same metadata vector under
@@ -1578,6 +1506,77 @@ theorem png_scan_chunks_dos_cap_monotonicity
       (png_checked_scan_chunks_start_typed buf p1 end_ flags ct bd mc1 mi1 ma1 mt)) :
     png_checked_scan_chunks_start_typed buf p1 end_ flags ct bd mc2 mi2 ma2 mt =
       png_checked_scan_chunks_start_typed buf p1 end_ flags ct bd mc1 mi1 ma1 mt := by
+  have scan_chunks_mono_nat : ∀ (k : Nat)
+      (buf mt : List Int) (cur end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 chunks is_ ib pe : Int)
+      (ht : Bool),
+      10 ≤ aI64VecLenTyped mt → mc1 ≤ mc2 → mi1 ≤ mi2 → ma1 ≤ ma2 →
+      0 ≤ png_checked_png_meta_rc_typed
+            (png_checked_scan_chunks_loop_typed buf cur end_ flags ct bd mc1 mi1 ma1
+              chunks is_ ib pe ht mt (↑k) (by omega)) →
+      png_checked_scan_chunks_loop_typed buf cur end_ flags ct bd mc2 mi2 ma2
+        chunks is_ ib pe ht mt (↑k) (by omega) =
+      png_checked_scan_chunks_loop_typed buf cur end_ flags ct bd mc1 mi1 ma1
+        chunks is_ ib pe ht mt (↑k) (by omega) := by
+    intro k
+    have hrc_fail := meta_fail_rc_typed
+    induction k with
+    | zero =>
+      intro buf mt cur end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 chunks is_ ib pe ht hm _ _ _ hok
+      unfold png_checked_scan_chunks_loop_typed at hok ⊢
+      by_cases hc : cur ≥ end_
+      · simp only [hc, ↓reduceDIte]
+      · simp only [hc, show ((0 : Nat) : Int) ≤ 0 by omega, ↓reduceDIte]
+    | succ m ih =>
+      intro buf mt cur end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 chunks is_ ib pe ht hm hmc hmi hma hok
+      conv at hok => arg 2; arg 1; unfold png_checked_scan_chunks_loop_typed
+      conv => lhs; unfold png_checked_scan_chunks_loop_typed
+      conv => rhs; unfold png_checked_scan_chunks_loop_typed
+      simp only [show ¬ ((↑(m + 1) : Int) ≤ 0) by omega, show (↑(m + 1) : Int) - 1 = (↑m : Int) by omega,
+                 ↓reduceDIte] at hok ⊢
+      by_cases h1 : cur ≥ end_
+      · simp only [h1, ↓reduceDIte]
+      · simp only [h1, ↓reduceDIte] at hok ⊢
+        by_cases h2 : end_ - cur < 12
+        · simp only [h2, ↓reduceDIte]
+        · simp only [h2, ↓reduceDIte] at hok ⊢
+          by_cases h3 : chunks ≥ mc1
+          · simp only [h3, ↓reduceDIte, hrc_fail mt (-10) hm] at hok; omega
+          · simp only [h3, ↓reduceDIte] at hok
+            simp only [h3, show ¬ (chunks ≥ mc2) by omega, ↓reduceDIte]
+            by_cases h4 : png_checked_check_chunk_frame_typed buf cur end_ flags < 0
+            · simp only [h4, ↓reduceDIte]
+            · simp only [h4, ↓reduceDIte] at hok ⊢
+              by_cases h5 : png_checked_get_be32_typed buf (cur + 4) = 1229278788
+              · simp only [h5, ↓reduceDIte]
+              · simp only [h5, ↓reduceDIte] at hok ⊢
+                by_cases h6 : png_checked_get_be32_typed buf (cur + 4) = 1229209940
+                · simp only [h6, ↓reduceDIte] at hok ⊢
+                  by_cases h7 : ((decide (is_ = 2)) || ((decide (ct = 3)) && (decide (pe = 0)))) = true
+                  · simp only [h7, ↓reduceDIte]
+                  · simp only [h7, Bool.false_eq_true, ↓reduceDIte] at hok ⊢
+                    by_cases h8 : png_checked_check_chunk_frame_typed buf cur end_ flags > mi1 - ib
+                    · simp only [h8, ↓reduceDIte, hrc_fail mt (-10) hm] at hok; omega
+                    · simp only [h8, ↓reduceDIte] at hok
+                      simp only [h8, show ¬ (png_checked_check_chunk_frame_typed buf cur end_ flags > mi2 - ib) by omega,
+                                 ↓reduceDIte]
+                      exact ih buf mt _ end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 (chunks + 1) 1 _ pe ht
+                        hm hmc hmi hma hok
+                · simp only [h6, ↓reduceDIte] at hok ⊢
+                  by_cases h9 : png_checked_check_other_chunk_typed
+                      (png_checked_get_be32_typed buf (cur + 4))
+                      (png_checked_get_u8_typed buf (cur + 4))
+                      (png_checked_check_chunk_frame_typed buf cur end_ flags)
+                      flags ct bd ma1 (if _h : is_ = 1 then 2 else is_) pe ht < 0
+                  · simp only [h9, ↓reduceDIte, hrc_fail mt _ hm] at hok; omega
+                  · have hmono := check_other_chunk_mono
+                      (png_checked_get_be32_typed buf (cur + 4))
+                      (png_checked_get_u8_typed buf (cur + 4))
+                      (png_checked_check_chunk_frame_typed buf cur end_ flags)
+                      flags ct bd ma1 ma2 (if _h : is_ = 1 then 2 else is_) pe ht hma (by omega)
+                    rw [hmono]
+                    simp only [h9, ↓reduceDIte] at hok ⊢
+                    exact ih buf mt _ end_ flags ct bd mc1 mc2 mi1 mi2 ma1 ma2 (chunks + 1)
+                      (if _h : is_ = 1 then 2 else is_) ib _ _ hm hmc hmi hma hok
   unfold png_checked_scan_chunks_start_typed at hok ⊢
   by_cases hbad : ((decide (p1 < 0)) || (decide (p1 > end_))) = true
   · simp only [hbad, ↓reduceDIte]
@@ -1755,574 +1754,130 @@ private theorem aval_meta_finish [AValModel] (mt : List Int)
         aval_put_i64 _ 8 ib (by decide) hib, aval_put_i64 _ 9 _ (by decide) hp9]
     cases ht <;> rfl
 
-private theorem aval_indexed_max_plte [AValModel] (bd : Int) (hbd : aIn61 (AVal.int bd) = true) :
-    png_checked_indexed_max_plte (AVal.int bd) = AVal.int (png_checked_indexed_max_plte_typed bd) := by
-  unfold png_checked_indexed_max_plte png_checked_indexed_max_plte_typed
-  simp only [hbd, aGuard_true, aCaseHit_int, aTruth_aBool]
-  by_cases h1 : bd = 1
-  · subst h1; rfl
-  · by_cases h2 : bd = 2
-    · subst h2; rfl
-    · by_cases h4 : bd = 4
-      · subst h4; rfl
-      · by_cases h8 : bd = 8
-        · subst h8; rfl
-        · simp only [h1, h2, h4, h8, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]; rfl
-
-private theorem aval_check_plte [AValModel] (ct bd clen is_ pe : Int) (ht : Bool)
-    (hct : aIn61 (AVal.int ct) = true) (hbd : aIn61 (AVal.int bd) = true)
-    (hclen : aIn61 (AVal.int clen) = true) (his : aIn61 (AVal.int is_) = true)
-    (hpe : aIn61 (AVal.int pe) = true) :
-    png_checked_check_plte (AVal.int ct) (AVal.int bd) (AVal.int clen)
-      (AVal.int is_) (AVal.int pe) (aBool ht) =
-      AVal.int (png_checked_check_plte_typed ct bd clen is_ pe ht) := by
-  unfold png_checked_check_plte png_checked_check_plte_typed
-  simp only [hct, hbd, hclen, his, hpe, aGuard_true, aNumEq, aGt, aLt, aNot, aMod, aDiv,
-             show ((3 : Int) == 0) = false by decide, Bool.false_eq_true, ↓reduceIte,
-             aTruth_aBool, aBool_or_step, aval_indexed_max_plte bd hbd]
-  by_cases h1 : (((((decide (ct = 0)) || (decide (ct = 4))) || (decide (pe > 0))) || (decide (is_ > 0))) || ht) = true
-  · have h1' : (decide (ct = 0) || (decide (ct = 4) || (decide (pe > 0) || (decide (is_ > 0) || ht)))) = true := by
-      simpa only [Bool.or_assoc] using h1
-    simp only [h1, h1', ↓reduceIte, ↓reduceDIte]; rfl
-  · have h1f : (((((decide (ct = 0)) || (decide (ct = 4))) || (decide (pe > 0))) || (decide (is_ > 0))) || ht) = false :=
-      Bool.eq_false_iff.mpr h1
-    have h1f' : (decide (ct = 0) || (decide (ct = 4) || (decide (pe > 0) || (decide (is_ > 0) || ht)))) = false := by
-      simpa only [Bool.or_assoc] using h1f
-    simp only [h1f, h1f', Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-    by_cases h2 : (((decide (clen < 3)) || (decide (clen > 768))) || (!(decide (Int.fmod clen 3 = 0)))) = true
-    · have h2' : (decide (clen < 3) || (decide (clen > 768) || !decide (Int.fmod clen 3 = 0))) = true := by
-        simpa only [Bool.or_assoc] using h2
-      simp only [h2, h2', ↓reduceIte, ↓reduceDIte]; rfl
-    · have h2f : (((decide (clen < 3)) || (decide (clen > 768))) || (!(decide (Int.fmod clen 3 = 0)))) = false :=
-        Bool.eq_false_iff.mpr h2
-      have h2f' : (decide (clen < 3) || (decide (clen > 768) || !decide (Int.fmod clen 3 = 0))) = false := by
-        simpa only [Bool.or_assoc] using h2f
-      simp only [h2f, h2f', Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-      have hclb : 3 ≤ clen ∧ clen ≤ 768 := by
-        simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at h2f; omega
-      have hdiv : Int.fdiv clen 3 = clen / 3 := by
-        rw [Int.fdiv_eq_ediv]; simp [show (0 : Int) ≤ 3 by omega]
-      by_cases hct3 : ct = 3
-      · simp only [hct3, decide_true, ↓reduceIte, ↓reduceDIte, aTruth_aBool]
-        by_cases hgt : Int.fdiv clen 3 > png_checked_indexed_max_plte_typed bd
-        · simp only [hgt, decide_true, ↓reduceIte, ↓reduceDIte]; rfl
-        · simp only [hgt, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-          exact aRet61_int (Int.fdiv clen 3) (by rw [hdiv]; omega) (by rw [hdiv]; omega)
-      · simp only [hct3, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, aTruth]
-        exact aRet61_int (Int.fdiv clen 3) (by rw [hdiv]; omega) (by rw [hdiv]; omega)
-
-private theorem aval_check_trns [AValModel] (ct clen is_ pe : Int) (ht : Bool)
-    (hct : aIn61 (AVal.int ct) = true) (hclen : aIn61 (AVal.int clen) = true)
-    (his : aIn61 (AVal.int is_) = true) (hpe : aIn61 (AVal.int pe) = true) :
-    png_checked_check_trns (AVal.int ct) (AVal.int clen) (AVal.int is_) (AVal.int pe) (aBool ht) =
-      AVal.int (png_checked_check_trns_typed ct clen is_ pe ht) := by
-  unfold png_checked_check_trns png_checked_check_trns_typed
-  simp only [hct, hclen, his, hpe, aGuard_true, aNumEq, aGt, aGe, aLe, aTruth_aBool, aBool_or_step]
-  by_cases h1 : (((ht || (decide (is_ > 0))) || (decide (ct = 4))) || (decide (ct = 6))) = true
-  · have h1' : (ht || (decide (is_ > 0) || (decide (ct = 4) || decide (ct = 6)))) = true := by
-      simpa only [Bool.or_assoc] using h1
-    simp only [h1, h1', ↓reduceIte, ↓reduceDIte]; rfl
-  · have h1f : (((ht || (decide (is_ > 0))) || (decide (ct = 4))) || (decide (ct = 6))) = false :=
-      Bool.eq_false_iff.mpr h1
-    have h1f' : (ht || (decide (is_ > 0) || (decide (ct = 4) || decide (ct = 6)))) = false := by
-      simpa only [Bool.or_assoc] using h1f
-    simp only [h1f, h1f', Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-    by_cases h0 : ct = 0
-    · simp only [h0, decide_true, ↓reduceIte, ↓reduceDIte]
-      by_cases hc2 : clen = 2 <;> simp only [hc2, decide_true, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte] <;> rfl
-    · simp only [h0, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-      by_cases h2 : ct = 2
-      · simp only [h2, decide_true, ↓reduceIte, ↓reduceDIte]
-        by_cases hc6 : clen = 6 <;> simp only [hc6, decide_true, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte] <;> rfl
-      · simp only [h2, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-        by_cases h3 : ct = 3
-        · simp only [h3, decide_true, ↓reduceIte, ↓reduceDIte]
-          by_cases hp : pe > 0 <;> by_cases hc1 : clen ≥ 1 <;> by_cases hcp : clen ≤ pe <;>
-            simp only [hp, hc1, hcp, decide_true, decide_false, Bool.true_and, Bool.false_and,
-                       Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, aTruth_aBool, aTruth] <;> rfl
-        · simp only [h3, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]; rfl
-
-private theorem aval_check_other_chunk [AValModel] (tag t0 clen flags ct bd ma is_ pe : Int) (ht : Bool)
-    (htag : aIn61 (AVal.int tag) = true) (ht0 : aIn61 (AVal.int t0) = true)
-    (hclen : aIn61 (AVal.int clen) = true) (hf : aIn61 (AVal.int flags) = true)
-    (hct : aIn61 (AVal.int ct) = true) (hbd : aIn61 (AVal.int bd) = true)
-    (hma : aIn61 (AVal.int ma) = true) (his : aIn61 (AVal.int is_) = true)
-    (hpe : aIn61 (AVal.int pe) = true) :
-    png_checked_check_other_chunk (AVal.int tag) (AVal.int t0) (AVal.int clen) (AVal.int flags)
-      (AVal.int ct) (AVal.int bd) (AVal.int ma) (AVal.int is_) (AVal.int pe) (aBool ht) =
-      AVal.int (png_checked_check_other_chunk_typed tag t0 clen flags ct bd ma is_ pe ht) := by
-  have hb_aval : png_checked_ancillary_bomb_tag_p (AVal.int tag) =
-      aBool (png_checked_ancillary_bomb_tag_p_typed tag) := by
-    unfold png_checked_ancillary_bomb_tag_p png_checked_ancillary_bomb_tag_p_typed
-    simp only [htag, aGuard_true, aNumEq, aTruth_aBool, aBool_or_step, Bool.or_assoc]
-  have ht0_fix : aIsFix t0 = true := by
-    have hb := bounds_of_in61 ht0; unfold aIsFix aFxHalf; simp only [decide_eq_true_eq]; omega
-  unfold png_checked_check_other_chunk png_checked_check_other_chunk_typed
-  simp only [htag, ht0, hclen, hf, hct, hbd, hma, his, hpe, aGuard_true, aNumEq, aLt, aGt,
-             aTruth_aBool, hb_aval, aval_flag_set flags 4 hf (by decide), aBool_or_step,
-             aval_check_plte ct bd clen is_ pe ht hct hbd hclen his hpe,
-             aval_check_trns ct clen is_ pe ht hct hclen his hpe]
-  by_cases h1 : tag = 1229472850
-  · simp only [h1, decide_true, ↓reduceIte, ↓reduceDIte]; rfl
-  · simp only [h1, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-    by_cases h2 : tag = 1347179589
-    · simp only [h2, decide_true, ↓reduceIte, ↓reduceDIte]
-      have hpr : -8 ≤ png_checked_check_plte_typed ct bd clen is_ pe ht ∧
-          png_checked_check_plte_typed ct bd clen is_ pe ht ≤ 256 := by
-        unfold png_checked_check_plte_typed
-        split
-        · omega
-        · rename_i h'
+/-- Universal Theorem 16: IEEE 802.3 CRC-32 out-of-bounds `-1`, exact 8-bit GF(2) reflected
+    basis constants for `0xEDB88320`, exact `"IEND"` and `""` CRC-32 vectors, and universal
+    `check-chunk-frame` CRC-32 mismatch (`-5`) vs match / `FLAG-SKIP-CRC` acceptance. -/
+theorem png_crc32_and_frame_mismatch_exact (buf : List Int) (pos clen cur end_ flags : Int) :
+    (png_checked_check_span_typed (aU8VecLenTyped buf) pos clen = false →
+      png_checked_png_crc32_typed buf pos clen = -1) ∧
+    (png_checked_crc32_step_byte_typed 0 1 = 1996959894 ∧
+     png_checked_crc32_step_byte_typed 0 2 = 3993919788 ∧
+     png_checked_crc32_step_byte_typed 0 4 = 124634137 ∧
+     png_checked_crc32_step_byte_typed 0 8 = 249268274 ∧
+     png_checked_crc32_step_byte_typed 0 16 = 498536548 ∧
+     png_checked_crc32_step_byte_typed 0 32 = 997073096 ∧
+     png_checked_crc32_step_byte_typed 0 64 = 1994146192 ∧
+     png_checked_crc32_step_byte_typed 0 128 = 3988292384) ∧
+    png_checked_png_crc32_typed [] 0 0 = 0 ∧
+    png_checked_png_crc32_typed [73, 69, 78, 68] 0 4 = 2923585666 ∧
+    png_checked_crc32_iend_typed = 2923585666 ∧
+    (12 ≤ end_ - cur →
+     let flen := png_checked_get_be32_typed buf cur
+     flen ≤ 2147483647 →
+     png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 4)) = true →
+     png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 5)) = true →
+     png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 6)) = true →
+     png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 7)) = true →
+     flen ≤ (end_ - cur) - 12 →
+     (png_checked_png_crc_enabled_p_typed flags = true →
+      png_checked_png_crc32_typed buf (cur + 4) (4 + flen) ≠
+        png_checked_get_be32_typed buf (cur + 8 + flen) →
+      png_checked_check_chunk_frame_typed buf cur end_ flags = -5) ∧
+     ((png_checked_png_crc_enabled_p_typed flags = false ∨
+       png_checked_png_crc32_typed buf (cur + 4) (4 + flen) =
+         png_checked_get_be32_typed buf (cur + 8 + flen)) →
+      png_checked_check_chunk_frame_typed buf cur end_ flags = flen)) := by
+  have hs0 : png_checked_crc32_step_byte_typed 4294967295 73 = 587065670 := by decide
+  have hs1 : png_checked_crc32_step_byte_typed 587065670 69 = 2569776211 := by decide
+  have hs2 : png_checked_crc32_step_byte_typed 2569776211 78 = 1671382901 := by decide
+  have hs3 : png_checked_crc32_step_byte_typed 1671382901 68 = 1371381629 := by decide
+  have hfin : aFxXorInt 1371381629 4294967295 = 2923585666 := by decide
+  have hfin0 : aFxXorInt 4294967295 4294967295 = 0 := by decide
+  refine ⟨?_, ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩,
+          ?_, ?_, ?_, ?_⟩
+  · intro hsp
+    unfold png_checked_png_crc32_typed
+    simp only [hsp, Bool.not_false, ↓reduceDIte]
+  · unfold png_checked_png_crc32_typed
+    simp only [show png_checked_check_span_typed (aU8VecLenTyped []) 0 0 = true by decide,
+               Bool.not_true, Bool.false_eq_true, ↓reduceDIte, Int.add_zero]
+    unfold png_checked_crc32_loop_typed
+    simp only [show (0 : Int) ≥ 0 by omega, ↓reduceDIte, hfin0]
+  · unfold png_checked_png_crc32_typed
+    simp only [show png_checked_check_span_typed (aU8VecLenTyped [73, 69, 78, 68]) 0 4 = true by decide,
+               Bool.not_true, Bool.false_eq_true, ↓reduceDIte, Int.zero_add]
+    unfold png_checked_crc32_loop_typed; simp only [show ¬ ((0 : Int) ≥ 4) by omega, show ¬ ((4 : Int) ≤ 0) by omega, ↓reduceDIte]
+    simp only [show png_checked_get_u8_typed [73, 69, 78, 68] 0 = 73 by decide, hs0,
+               show (0 : Int) + 1 = 1 by rfl, show (4 : Int) - 1 = 3 by rfl]
+    unfold png_checked_crc32_loop_typed; simp only [show ¬ ((1 : Int) ≥ 4) by omega, show ¬ ((3 : Int) ≤ 0) by omega, ↓reduceDIte]
+    simp only [show png_checked_get_u8_typed [73, 69, 78, 68] 1 = 69 by decide, hs1,
+               show (1 : Int) + 1 = 2 by rfl, show (3 : Int) - 1 = 2 by rfl]
+    unfold png_checked_crc32_loop_typed; simp only [show ¬ ((2 : Int) ≥ 4) by omega, show ¬ ((2 : Int) ≤ 0) by omega, ↓reduceDIte]
+    simp only [show png_checked_get_u8_typed [73, 69, 78, 68] 2 = 78 by decide, hs2,
+               show (2 : Int) + 1 = 3 by rfl, show (2 : Int) - 1 = 1 by rfl]
+    unfold png_checked_crc32_loop_typed; simp only [show ¬ ((3 : Int) ≥ 4) by omega, show ¬ ((1 : Int) ≤ 0) by omega, ↓reduceDIte]
+    simp only [show png_checked_get_u8_typed [73, 69, 78, 68] 3 = 68 by decide, hs3,
+               show (3 : Int) + 1 = 4 by rfl, show (1 : Int) - 1 = 0 by rfl]
+    unfold png_checked_crc32_loop_typed; simp only [show (4 : Int) ≥ 4 by omega, ↓reduceDIte, hfin]
+  · unfold png_checked_crc32_iend_typed png_checked_crc32_be32_typed
+    rw [show aFxAndInt (aFxShrInt 1229278788 24) 255 = 73 by decide,
+        show aFxAndInt (aFxShrInt 1229278788 16) 255 = 69 by decide,
+        show aFxAndInt (aFxShrInt 1229278788 8) 255 = 78 by decide,
+        show aFxAndInt 1229278788 255 = 68 by decide, hs0, hs1, hs2, hs3, hfin]
+  · intro h12 flen hhi ha0 ha1 ha2 ha3 hfit
+    have hbase : png_checked_check_chunk_frame_typed buf cur end_ flags =
+        if png_checked_png_crc_enabled_p_typed flags = true ∧
+           png_checked_png_crc32_typed buf (cur + 4) (4 + flen) ≠
+             png_checked_get_be32_typed buf (cur + 8 + flen) then -5 else flen := by
+      unfold png_checked_check_chunk_frame_typed
+      have h12f : ¬ (end_ - cur < 12) := by omega
+      have hhif : ¬ (flen > 2147483647) := by omega
+      have hfitf : ¬ (flen > (end_ - cur) - 12) := by omega
+      simp only [h12f, ↓reduceDIte]
+      change (if _h : flen > 2147483647 then -3
+              else if _h : (!(if _h : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 4)) = true then
+                                if _h : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 5)) = true then
+                                  if _h : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 6)) = true then
+                                    png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 7))
+                                  else false else false else false)) = true then -3
+              else if _h : flen > (end_ - cur) - 12 then -4
+              else if _h : (if _h : png_checked_png_crc_enabled_p_typed flags = true then
+                              !(decide (png_checked_png_crc32_typed buf (cur + 4) (4 + flen) =
+                                        png_checked_get_be32_typed buf (cur + 8 + flen)))
+                            else false) = true then -5
+              else flen) = _
+      simp only [hhif, ha0, ha1, ha2, ha3, Bool.not_true, Bool.false_eq_true, hfitf, ↓reduceDIte]
+      by_cases he : png_checked_png_crc_enabled_p_typed flags = true
+      · by_cases hne : png_checked_png_crc32_typed buf (cur + 4) (4 + flen) =
+            png_checked_get_be32_typed buf (cur + 8 + flen)
+        · simp only [he, hne, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
           split
-          · omega
-          · rename_i h''
-            have hclb : 3 ≤ clen ∧ clen ≤ 768 := by
-              have hbf := Bool.eq_false_iff.mpr h''
-              simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hbf; omega
-            have hdiv : Int.fdiv clen 3 = clen / 3 := by
-              rw [Int.fdiv_eq_ediv]; simp [show (0 : Int) ≤ 3 by omega]
-            dsimp only
-            split
-            · split <;> omega
-            · simp only [Bool.false_eq_true, ↓reduceDIte]; omega
-      exact aRet61_int _ (by omega) (by omega)
-    · simp only [h2, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-      by_cases h3 : tag = 1951551059
-      · simp only [h3, decide_true, ↓reduceIte, ↓reduceDIte]
-        by_cases htr : png_checked_check_trns_typed ct clen is_ pe ht < 0
-        · simp only [htr, decide_true, ↓reduceIte, ↓reduceDIte]
-          have htr8 : png_checked_check_trns_typed ct clen is_ pe ht = -8 := by
-            unfold png_checked_check_trns_typed at htr ⊢
-            split
-            · rfl
-            · split
-              · split <;> (simp_all; try omega)
-              · split
-                · split <;> (simp_all; try omega)
-                · split
-                  · split <;> (simp_all; try omega)
-                  · rfl
-          rw [htr8]; rfl
-        · simp only [htr, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]; rfl
-      · simp only [h3, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-        by_cases h4 : png_checked_ancillary_bomb_tag_p_typed tag = true
-        · simp only [h4, ↓reduceIte, ↓reduceDIte]
-          by_cases h5 : (png_checked_flag_set_p_typed flags 4 || decide (clen > ma)) = true <;>
-            simp only [h5, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte] <;> rfl
-        · simp only [h4, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, aFxAnd, ht0_fix,
-                     show aIsFix 32 = true by decide, Bool.true_and, aNumEq, aTruth_aBool]
-          by_cases h6 : aFxAndInt t0 32 = 0 <;>
-            simp only [h6, decide_true, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte] <;> rfl
+          · rename_i h; exact absurd rfl h.2
+          · rfl
+        · simp only [he, hne, decide_false, Bool.not_false, ↓reduceDIte]
+          split
+          · rfl
+          · rename_i h; exact absurd ⟨trivial, hne⟩ h
+      · simp only [he, false_and, Bool.false_eq_true, ↓reduceDIte, ↓reduceIte]
+    constructor
+    · intro he hne; rw [hbase]
+      split
+      · rfl
+      · rename_i h; exact absurd ⟨he, hne⟩ h
+    · intro hok; rw [hbase]
+      split
+      · rename_i h
+        rcases hok with hdis | heq
+        · rw [hdis] at h; exact absurd h.1 (by decide)
+        · exact absurd heq h.2
+      · rfl
 
-private theorem aval_crc32_loop_done [AValModel] (fuel : Nat) (buf : List Int) (i end_ c rem : Int)
-    (hi : aIn61 (AVal.int i) = true) (he : aIn61 (AVal.int end_) = true)
-    (hc : aIn61 (AVal.int c) = true) (hr : aIn61 (AVal.int rem) = true)
-    (hdone : i ≥ end_) (out : Int) (hout : aFxXorInt c 4294967295 = out)
-    (hout61 : aIn61 (AVal.int out) = true) :
-    png_checked_crc32_loop (fuel + 1) (AVal.u8vec buf) (AVal.int i) (AVal.int end_)
-      (AVal.int c) (AVal.int rem) = AVal.int out := by
-  have hcfix : aIsFix c = true := by
-    have hb := bounds_of_in61 hc; unfold aIsFix aFxHalf; simp only [decide_eq_true_eq]; omega
-  unfold png_checked_crc32_loop
-  simp only [aIsU8Vec, aGuardTy_true, hi, he, hc, hr, aGuard_true, aGe, hdone, decide_true,
-             aTruth_aBool, ↓reduceIte, aFxXor, hcfix, show aIsFix 4294967295 = true by decide,
-             Bool.true_and, hout, aRet61, hout61]
-
-private theorem aval_crc32_loop_step [AValModel] (fuel : Nat) (buf : List Int) (i end_ c rem : Int)
-    (hi : aIn61 (AVal.int i) = true) (he : aIn61 (AVal.int end_) = true)
-    (hc : aIn61 (AVal.int c) = true) (hr : aIn61 (AVal.int rem) = true)
-    (hlt : i < end_) (hrem : 0 < rem)
-    (b c' res : Int)
-    (hb : png_checked_get_u8_typed buf i = b)
-    (hc' : png_checked_crc32_step_byte (AVal.int c) (AVal.int b) = AVal.int c')
-    (hres61 : aIn61 (AVal.int res) = true)
-    (hnext : png_checked_crc32_loop fuel (AVal.u8vec buf) (AVal.int (i + 1)) (AVal.int end_)
-      (AVal.int c') (AVal.int (rem - 1)) = AVal.int res) :
-    png_checked_crc32_loop (fuel + 1) (AVal.u8vec buf) (AVal.int i) (AVal.int end_)
-      (AVal.int c) (AVal.int rem) = AVal.int res := by
-  unfold png_checked_crc32_loop
-  simp only [aIsU8Vec, aGuardTy_true, hi, he, hc, hr, aGuard_true, aGe, aLe,
-             show ¬ (i ≥ end_) by omega, show ¬ (rem ≤ 0) by omega,
-             decide_false, aTruth_aBool, Bool.false_eq_true, ↓reduceIte,
-             aAdd, aSub, aval_get_u8 buf i hi, hb, hc', hnext, aRet61, hres61]
-
-private theorem aval_check_chunk_frame_nocrc [AValModel] (fuel : Nat) (buf : List Int)
-    (cur end_ flags : Int)
-    (hcur : aIn61 (AVal.int cur) = true) (hend : aIn61 (AVal.int end_) = true)
-    (hf : aIn61 (AVal.int flags) = true)
-    (hcur7 : cur + 7 ≤ 1152921504606846975)
-    (hnocrc : png_checked_png_crc_enabled_p_typed flags = false) :
-    png_checked_check_chunk_frame (fuel + 1) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_) (AVal.int flags) =
-      AVal.int (png_checked_check_chunk_frame_typed buf cur end_ flags) := by
-  have hcb := bounds_of_in61 hcur
-  have hc4 : aIn61 (AVal.int (cur + 4)) = true := in61_of_bounds (by omega) (by omega)
-  have hc5 : aIn61 (AVal.int (cur + 5)) = true := in61_of_bounds (by omega) (by omega)
-  have hc6 : aIn61 (AVal.int (cur + 6)) = true := in61_of_bounds (by omega) (by omega)
-  have hc7 : aIn61 (AVal.int (cur + 7)) = true := in61_of_bounds (by omega) (by omega)
-  have hbe := get_be32_bounds buf cur
-  have ht0b := get_u8_bounds buf (cur + 4)
-  have ht1b := get_u8_bounds buf (cur + 5)
-  have ht2b := get_u8_bounds buf (cur + 6)
-  have ht3b := get_u8_bounds buf (cur + 7)
-  have ht0_61 : aIn61 (AVal.int (png_checked_get_u8_typed buf (cur + 4))) = true := in61_of_bounds (by omega) (by omega)
-  have ht1_61 : aIn61 (AVal.int (png_checked_get_u8_typed buf (cur + 5))) = true := in61_of_bounds (by omega) (by omega)
-  have ht2_61 : aIn61 (AVal.int (png_checked_get_u8_typed buf (cur + 6))) = true := in61_of_bounds (by omega) (by omega)
-  have ht3_61 : aIn61 (AVal.int (png_checked_get_u8_typed buf (cur + 7))) = true := in61_of_bounds (by omega) (by omega)
-  unfold png_checked_check_chunk_frame png_checked_check_chunk_frame_typed
-  simp only [aIsU8Vec, aGuardTy_true, hcur, hend, hf, aGuard_true, aSub, aLt, aGt, aAdd, aNot, aTruth_aBool,
-             aval_get_be32 buf cur hcur (by omega),
-             aval_get_u8 buf (cur + 4) hc4, aval_get_u8 buf (cur + 5) hc5,
-             aval_get_u8 buf (cur + 6) hc6, aval_get_u8 buf (cur + 7) hc7,
-             aval_ascii_alpha _ ht0_61, aval_ascii_alpha _ ht1_61,
-             aval_ascii_alpha _ ht2_61, aval_ascii_alpha _ ht3_61,
-             aval_crc_enabled flags hf, hnocrc, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-  by_cases h12 : end_ - cur < 12
-  · simp only [h12, decide_true, ↓reduceIte, ↓reduceDIte]; rfl
-  · simp only [h12, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-    by_cases hlen : png_checked_get_be32_typed buf cur > 2147483647
-    · simp only [hlen, decide_true, ↓reduceIte, ↓reduceDIte]; rfl
-    · simp only [hlen, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-      have ha_eq :
-          aTruth (if png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 4)) = true then
-                    if png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 5)) = true then
-                      if png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 6)) = true then
-                        aBool (png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 7)))
-                      else AVal.nil else AVal.nil else AVal.nil) =
-          (if _h : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 4)) = true then
-             if _h : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 5)) = true then
-               if _h : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 6)) = true then
-                 png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 7))
-               else false else false else false) := by
-        cases png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 4)) <;>
-          cases png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 5)) <;>
-          cases png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 6)) <;>
-          cases png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 7)) <;> rfl
-      rw [ha_eq]
-      by_cases ha : (if _h : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 4)) = true then
-                       if _h : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 5)) = true then
-                         if _h : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 6)) = true then
-                           png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 7))
-                         else false else false else false) = true
-      · simp only [ha, Bool.not_true, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte]
-        by_cases htr : png_checked_get_be32_typed buf cur > end_ - cur - 12
-        · simp only [htr, decide_true, ↓reduceIte, ↓reduceDIte]; rfl
-        · simp only [htr, decide_false, Bool.false_eq_true, ↓reduceIte, ↓reduceDIte, aTruth]
-          exact aRet61_int _ (by omega) (by omega)
-      · have haf := Bool.eq_false_iff.mpr ha
-        simp only [haf, Bool.not_false, ↓reduceIte, ↓reduceDIte]; rfl
-
-private theorem aval_check_chunk_frame_crc [AValModel] (fuel : Nat) (buf : List Int)
-    (cur end_ flags clen crc : Int)
-    (hcur : aIn61 (AVal.int cur) = true) (hend : aIn61 (AVal.int end_) = true)
-    (hf : aIn61 (AVal.int flags) = true)
-    (hcur8 : cur + 8 + clen + 3 ≤ 1152921504606846975)
-    (h12 : 12 ≤ end_ - cur)
-    (hclen_eq : png_checked_get_be32_typed buf cur = clen)
-    (hclen_lo : 0 ≤ clen) (hclen_hi : clen ≤ 2147483647) (hfit : clen ≤ end_ - cur - 12)
-    (ha0 : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 4)) = true)
-    (ha1 : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 5)) = true)
-    (ha2 : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 6)) = true)
-    (ha3 : png_checked_ascii_alpha_p_typed (png_checked_get_u8_typed buf (cur + 7)) = true)
-    (hcrc_en : png_checked_png_crc_enabled_p_typed flags = true)
-    (hcrc_val : png_checked_png_crc32 fuel (AVal.u8vec buf) (AVal.int (cur + 4)) (AVal.int (4 + clen)) = AVal.int crc) :
-    png_checked_check_chunk_frame (fuel + 1) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_) (AVal.int flags) =
-      AVal.int (if crc = png_checked_get_be32_typed buf (cur + 8 + clen) then clen else -5) := by
-  have hcb := bounds_of_in61 hcur
-  have hc4 : aIn61 (AVal.int (cur + 4)) = true := in61_of_bounds (by omega) (by omega)
-  have hc5 : aIn61 (AVal.int (cur + 5)) = true := in61_of_bounds (by omega) (by omega)
-  have hc6 : aIn61 (AVal.int (cur + 6)) = true := in61_of_bounds (by omega) (by omega)
-  have hc7 : aIn61 (AVal.int (cur + 7)) = true := in61_of_bounds (by omega) (by omega)
-  have hc8c : aIn61 (AVal.int (cur + 8 + clen)) = true := in61_of_bounds (by omega) (by omega)
-  have ht0b := get_u8_bounds buf (cur + 4)
-  have ht1b := get_u8_bounds buf (cur + 5)
-  have ht2b := get_u8_bounds buf (cur + 6)
-  have ht3b := get_u8_bounds buf (cur + 7)
-  have ht0_61 : aIn61 (AVal.int (png_checked_get_u8_typed buf (cur + 4))) = true := in61_of_bounds (by omega) (by omega)
-  have ht1_61 : aIn61 (AVal.int (png_checked_get_u8_typed buf (cur + 5))) = true := in61_of_bounds (by omega) (by omega)
-  have ht2_61 : aIn61 (AVal.int (png_checked_get_u8_typed buf (cur + 6))) = true := in61_of_bounds (by omega) (by omega)
-  have ht3_61 : aIn61 (AVal.int (png_checked_get_u8_typed buf (cur + 7))) = true := in61_of_bounds (by omega) (by omega)
-  unfold png_checked_check_chunk_frame
-  simp only [aIsU8Vec, aGuardTy_true, hcur, hend, hf, aGuard_true, aSub, aLt, aGt, aAdd, aNot, aNumEq, aTruth_aBool,
-             show ¬ (end_ - cur < 12) by omega, decide_false, Bool.false_eq_true, ↓reduceIte,
-             aval_get_be32 buf cur hcur (by omega), hclen_eq,
-             show ¬ (clen > 2147483647) by omega, show ¬ (clen > end_ - cur - 12) by omega,
-             aval_get_u8 buf (cur + 4) hc4, aval_get_u8 buf (cur + 5) hc5,
-             aval_get_u8 buf (cur + 6) hc6, aval_get_u8 buf (cur + 7) hc7,
-             aval_ascii_alpha _ ht0_61, aval_ascii_alpha _ ht1_61,
-             aval_ascii_alpha _ ht2_61, aval_ascii_alpha _ ht3_61, ha0, ha1, ha2, ha3,
-             Bool.not_true, aval_crc_enabled flags hf, hcrc_en, hcrc_val,
-             aval_get_be32 buf (cur + 8 + clen) hc8c (by omega)]
-  by_cases heq : crc = png_checked_get_be32_typed buf (cur + 8 + clen)
-  · simp only [heq, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    exact aRet61_int clen (by omega) (by omega)
-  · simp only [heq, decide_false, Bool.not_false, ↓reduceIte]; rfl
-
-private theorem aval_parse_ihdr_core_ok [AValModel] (buf mt : List Int) (off flags md mp mdb : Int)
-    (hoff : aIn61 (AVal.int off) = true) (hoff13 : off + 13 ≤ 1152921504606846975)
-    (hf : aIn61 (AVal.int flags) = true) (hmd : aIn61 (AVal.int md) = true)
-    (hmp : aIn61 (AVal.int mp) = true) (hmdb : aIn61 (AVal.int mdb) = true)
-    (w h bd ct im dec : Int)
-    (hw : png_checked_get_be32_typed buf off = w) (hh : png_checked_get_be32_typed buf (off + 4) = h)
-    (hbd : png_checked_get_u8_typed buf (off + 8) = bd) (hct : png_checked_get_u8_typed buf (off + 9) = ct)
-    (hcm : png_checked_get_u8_typed buf (off + 10) = 0) (hfm : png_checked_get_u8_typed buf (off + 11) = 0)
-    (him : png_checked_get_u8_typed buf (off + 12) = im)
-    (hw1 : 1 ≤ w) (hw2 : w ≤ 2147483647) (hh1 : 1 ≤ h) (hh2 : h ≤ 2147483647)
-    (hwd : w ≤ md) (hhd : h ≤ md) (hpx : h ≤ Int.fdiv mp w)
-    (hcv : png_checked_png_ct_bd_valid_p_typed ct bd = true)
-    (him_ok : im = 0 ∨ (im = 1 ∧ png_checked_flag_set_p_typed flags 2 = false))
-    (hdec_eq : h * (1 + Int.fdiv (w * png_checked_png_bpp_typed ct bd + 7) 8) = dec)
-    (hdec_ov : h ≤ Int.fdiv 1152921504606846975 (1 + Int.fdiv (w * png_checked_png_bpp_typed ct bd + 7) 8))
-    (hdec_cap : dec ≤ mdb) :
-    png_checked_parse_ihdr_core (AVal.u8vec buf) (AVal.int off) (AVal.int flags)
-      (AVal.int md) (AVal.int mp) (AVal.int mdb) (AVal.i64vec mt) =
-      AVal.i64vec (png_checked_meta_write_typed mt (off + 13) w h bd ct im dec 1 0 0) := by
-  have hbo := bounds_of_in61 hoff
-  have hoff4 : aIn61 (AVal.int (off + 4)) = true := in61_of_bounds (by omega) (by omega)
-  have hoff8 : aIn61 (AVal.int (off + 8)) = true := in61_of_bounds (by omega) (by omega)
-  have hoff9 : aIn61 (AVal.int (off + 9)) = true := in61_of_bounds (by omega) (by omega)
-  have hoff10 : aIn61 (AVal.int (off + 10)) = true := in61_of_bounds (by omega) (by omega)
-  have hoff11 : aIn61 (AVal.int (off + 11)) = true := in61_of_bounds (by omega) (by omega)
-  have hoff12 : aIn61 (AVal.int (off + 12)) = true := in61_of_bounds (by omega) (by omega)
-  have hbdb := get_u8_bounds buf (off + 8); rw [hbd] at hbdb
-  have hctb := get_u8_bounds buf (off + 9); rw [hct] at hctb
-  have hw61 : aIn61 (AVal.int w) = true := in61_of_bounds (by omega) (by omega)
-  have hh61 : aIn61 (AVal.int h) = true := in61_of_bounds (by omega) (by omega)
-  have hbd61 : aIn61 (AVal.int bd) = true := in61_of_bounds (by omega) (by omega)
-  have hct61 : aIn61 (AVal.int ct) = true := in61_of_bounds (by omega) (by omega)
-  have hdb := ((png_decoded_bytes_overflow_free_safe w h ct bd hw61 hh61 hct61 hbd61).2
-    hw1 hw2 hh1 hh2 hcv).2 hdec_ov
-  rw [hdec_eq] at hdb
-  have hwnz : (w == 0) = false := by simp only [beq_eq_false_iff_ne]; omega
-  unfold png_checked_parse_ihdr_core
-  simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hoff, hf, hmd, hmp, hmdb, aGuard_true]
-  apply aGuardTy_i64vec
-  simp only [aAdd, aval_get_be32 buf off hoff (by omega), hw,
-             aval_get_be32 buf (off + 4) hoff4 (by omega), hh,
-             aval_get_u8 buf (off + 8) hoff8, hbd,
-             aval_get_u8 buf (off + 9) hoff9, hct,
-             aval_get_u8 buf (off + 10) hoff10, hcm,
-             aval_get_u8 buf (off + 11) hoff11, hfm,
-             aval_get_u8 buf (off + 12) hoff12, him,
-             aLt, aGt, aDiv, hwnz, aNot, aNumEq, aTruth_aBool,
-             show ¬ (w < 1) by omega, show ¬ (w > 2147483647) by omega,
-             show ¬ (h < 1) by omega, show ¬ (h > 2147483647) by omega,
-             show ¬ (w > md) by omega, show ¬ (h > md) by omega, show ¬ (h > Int.fdiv mp w) by omega,
-             aval_ct_bd_valid ct bd hct61 hbd61, hcv, aval_flag_set flags 2 hf (by decide),
-             decide_true, decide_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-  have him_f : aTruth (if aTruth (if (!decide (im = 0)) = true then aBool (!decide (im = 1)) else AVal.nil) = true
-      then if (!decide (im = 0)) = true then aBool (!decide (im = 1)) else AVal.nil
-      else if decide (im = 1) = true then aBool (png_checked_flag_set_p_typed flags 2) else AVal.nil) = false := by
-    rcases him_ok with rfl | ⟨rfl, hf2⟩
-    · rfl
-    · simp only [hf2, decide_true, show ¬ ((1 : Int) = 0) by omega, decide_false,
-                 Bool.not_false, Bool.not_true, aTruth_aBool, Bool.false_eq_true, ↓reduceIte]
-  rw [him_f]; simp only [Bool.false_eq_true, ↓reduceIte, hdb.1, aLt, aGt,
-                         show ¬ (dec < 1) by omega, show ¬ (dec > mdb) by omega,
-                         decide_false, aTruth_aBool]
-  have him61 : aIn61 (AVal.int im) = true := by rcases him_ok with rfl | ⟨rfl, _⟩ <;> decide
-  exact aval_meta_write mt (off + 13) w h bd ct im dec 1 0 0
-    (in61_of_bounds (by omega) (by omega)) hw61 hh61 hbd61 hct61 him61
-    (in61_of_bounds (by omega) hdb.2.2) (by decide) (by decide) (by decide)
-
-private theorem aval_validate_into_prefix [AValModel]
-    (fuel : Nat) (buf mt : List Int) (pos end_ flags md mp mdb mc mi ma : Int)
-    (hmt : 10 ≤ (mt.length : Int))
-    (hbuf : aIn61 (AVal.int (buf.length : Int)) = true)
-    (hp : aIn61 (AVal.int pos) = true) (he : aIn61 (AVal.int end_) = true)
-    (hf : aIn61 (AVal.int flags) = true)
-    (hmd : aIn61 (AVal.int md) = true) (hmp : aIn61 (AVal.int mp) = true)
-    (hmdb : aIn61 (AVal.int mdb) = true) (hmc : aIn61 (AVal.int mc) = true)
-    (hmi : aIn61 (AVal.int mi) = true) (hma : aIn61 (AVal.int ma) = true)
-    (hp0 : 0 ≤ pos) (hpe : pos ≤ end_) (he1 : end_ ≤ (buf.length : Int))
-    (hf0 : 0 ≤ flags) (hf1 : flags ≤ 31)
-    (hmd0 : 0 ≤ md) (hmp0 : 0 ≤ mp) (hmdb0 : 0 ≤ mdb) (hmc0 : 0 ≤ mc) (hmi0 : 0 ≤ mi) (hma0 : 0 ≤ ma)
-    (hp25 : pos + 25 ≤ 1152921504606846975)
-    (hsig : png_checked_png_has_sig_p_typed buf pos end_ = true) :
-    (end_ - (pos + 8) < 12 →
-      png_checked_png_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
-        (AVal.int flags) (AVal.int md) (AVal.int mp) (AVal.int mdb)
-        (AVal.int mc) (AVal.int mi) (AVal.int ma) (AVal.i64vec mt) =
-        AVal.i64vec (png_checked_meta_fail_typed mt (-4))) ∧
-    (∀ clen : Int, 12 ≤ end_ - (pos + 8) → 1 ≤ mc → clen < 0 → aIn61 (AVal.int clen) = true →
-      png_checked_check_chunk_frame fuel (AVal.u8vec buf) (AVal.int (pos + 8)) (AVal.int end_) (AVal.int flags) = AVal.int clen →
-      png_checked_png_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
-        (AVal.int flags) (AVal.int md) (AVal.int mp) (AVal.int mdb)
-        (AVal.int mc) (AVal.int mi) (AVal.int ma) (AVal.i64vec mt) =
-        AVal.i64vec (png_checked_meta_fail_typed mt clen)) ∧
-    (∀ clen : Int, 12 ≤ end_ - (pos + 8) → 1 ≤ mc → 0 ≤ clen →
-      png_checked_check_chunk_frame fuel (AVal.u8vec buf) (AVal.int (pos + 8)) (AVal.int end_) (AVal.int flags) = AVal.int clen →
-      (png_checked_get_be32_typed buf (pos + 12) ≠ 1229472850 ∨ clen ≠ 13) →
-      png_checked_png_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
-        (AVal.int flags) (AVal.int md) (AVal.int mp) (AVal.int mdb)
-        (AVal.int mc) (AVal.int mi) (AVal.int ma) (AVal.i64vec mt) =
-        AVal.i64vec (png_checked_meta_fail_typed mt (-6))) ∧
-    (∀ (m1 : List Int) (rc : Int), 12 ≤ end_ - (pos + 8) → 1 ≤ mc →
-      png_checked_check_chunk_frame fuel (AVal.u8vec buf) (AVal.int (pos + 8)) (AVal.int end_) (AVal.int flags) = AVal.int 13 →
-      png_checked_get_be32_typed buf (pos + 12) = 1229472850 →
-      png_checked_parse_ihdr_core (AVal.u8vec buf) (AVal.int (pos + 16)) (AVal.int flags)
-        (AVal.int md) (AVal.int mp) (AVal.int mdb) (AVal.i64vec mt) = AVal.i64vec m1 →
-      png_checked_png_meta_rc (AVal.i64vec m1) = AVal.int rc → rc < 0 →
-      png_checked_png_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
-        (AVal.int flags) (AVal.int md) (AVal.int mp) (AVal.int mdb)
-        (AVal.int mc) (AVal.int mi) (AVal.int ma) (AVal.i64vec mt) = AVal.i64vec m1) ∧
-    (∀ (m1 res : List Int) (rc bd ct : Int), 12 ≤ end_ - (pos + 8) → 1 ≤ mc →
-      png_checked_check_chunk_frame fuel (AVal.u8vec buf) (AVal.int (pos + 8)) (AVal.int end_) (AVal.int flags) = AVal.int 13 →
-      png_checked_get_be32_typed buf (pos + 12) = 1229472850 →
-      png_checked_parse_ihdr_core (AVal.u8vec buf) (AVal.int (pos + 16)) (AVal.int flags)
-        (AVal.int md) (AVal.int mp) (AVal.int mdb) (AVal.i64vec mt) = AVal.i64vec m1 →
-      png_checked_png_meta_rc (AVal.i64vec m1) = AVal.int rc → 0 ≤ rc →
-      png_checked_get_i64 (AVal.i64vec m1) (AVal.int 3) = AVal.int bd →
-      png_checked_get_i64 (AVal.i64vec m1) (AVal.int 4) = AVal.int ct →
-      png_checked_scan_chunks_start fuel (AVal.u8vec buf) (AVal.int (pos + 33)) (AVal.int end_)
-        (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-        (AVal.i64vec m1) = AVal.i64vec res →
-      png_checked_png_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
-        (AVal.int flags) (AVal.int md) (AVal.int mp) (AVal.int mdb)
-        (AVal.int mc) (AVal.int mi) (AVal.int ma) (AVal.i64vec mt) = AVal.i64vec res) := by
-  have hcb : png_checked_check_bounds_typed (buf.length : Int) pos end_ = true := by
-    unfold png_checked_check_bounds_typed
-    have : 0 ≤ (buf.length : Int) := Int.natCast_nonneg _
-    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-  have hfv : png_checked_png_flags_valid_p_typed flags = true := by
-    unfold png_checked_png_flags_valid_p_typed; simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-  have hmt_lt_f : aTruth (aLt (aI64VecLen (AVal.i64vec mt)) (AVal.int 10)) = false := by
-    simp only [aI64VecLen, aLt, show ¬ ((mt.length : Int) < 10) by omega, decide_false, aTruth_aBool]
-  have hcond_f :
-      aTruth
-        (let __xal_or := aNot (png_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_))
-         if aTruth __xal_or then __xal_or
-         else let __xal_or := aNot (png_checked_png_flags_valid_p (AVal.int flags))
-              if aTruth __xal_or then __xal_or
-              else let __xal_or := aLt (AVal.int md) (AVal.int 0)
-                   if aTruth __xal_or then __xal_or
-                   else let __xal_or := aLt (AVal.int mp) (AVal.int 0)
-                        if aTruth __xal_or then __xal_or
-                        else let __xal_or := aLt (AVal.int mdb) (AVal.int 0)
-                             if aTruth __xal_or then __xal_or
-                             else let __xal_or := aLt (AVal.int mc) (AVal.int 0)
-                                  if aTruth __xal_or then __xal_or
-                                  else let __xal_or := aLt (AVal.int mi) (AVal.int 0)
-                                       if aTruth __xal_or then __xal_or
-                                       else aLt (AVal.int ma) (AVal.int 0)) = false := by
-    simp only [aU8VecLen, aval_check_bounds (buf.length : Int) pos end_ hbuf hp he,
-               aval_flags_valid flags hf, hcb, hfv, aNot, aLt, Bool.not_true,
-               show ¬ (md < 0) by omega, show ¬ (mp < 0) by omega, show ¬ (mdb < 0) by omega,
-               show ¬ (mc < 0) by omega, show ¬ (mi < 0) by omega, show ¬ (ma < 0) by omega,
-               decide_false, aTruth_aBool, Bool.false_eq_true, ↓reduceIte]
-  have hsig_f : aTruth (aNot (png_checked_png_has_sig_p (AVal.u8vec buf) (AVal.int pos) (AVal.int end_))) = false := by
-    rw [aval_has_sig buf pos end_ hbuf hp he (by omega), hsig]; rfl
-  have hp12 : aIn61 (AVal.int (pos + 8 + 4)) = true := in61_of_bounds (by omega) (by omega)
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · intro hlt12
-    unfold png_checked_png_validate_into
-    simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hp, he, hf, hmd, hmp, hmdb, hmc, hmi, hma, aGuard_true]
-    apply aGuardTy_i64vec
-    rw [hmt_lt_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hcond_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hsig_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    have h12t : aTruth (aLt (aSub (AVal.int end_) (aAdd (AVal.int pos) (AVal.int 8))) (AVal.int 12)) = true := by
-      simp only [aAdd, aSub, aLt, hlt12, decide_true, aTruth_aBool]
-    rw [h12t]; simp only [↓reduceIte]; exact aval_meta_fail mt (-4) (by decide)
-  · intro clen h12 hmc1 hcn hc61 hframe
-    unfold png_checked_png_validate_into
-    simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hp, he, hf, hmd, hmp, hmdb, hmc, hmi, hma, aGuard_true]
-    apply aGuardTy_i64vec
-    rw [hmt_lt_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hcond_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hsig_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    have h12f : aTruth (aLt (aSub (AVal.int end_) (aAdd (AVal.int pos) (AVal.int 8))) (AVal.int 12)) = false := by
-      simp only [aAdd, aSub, aLt, show ¬ (end_ - (pos + 8) < 12) by omega, decide_false, aTruth_aBool]
-    have hmcf : aTruth (aLe (AVal.int mc) (AVal.int 0)) = false := by
-      simp only [aLe, show ¬ (mc ≤ 0) by omega, decide_false, aTruth_aBool]
-    rw [h12f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hmcf]; simp only [Bool.false_eq_true, ↓reduceIte, aAdd, hframe, aLt, hcn, decide_true, aTruth_aBool]
-    exact aval_meta_fail mt clen hc61
-  · intro clen h12 hmc1 hc0 hframe hbad6
-    unfold png_checked_png_validate_into
-    simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hp, he, hf, hmd, hmp, hmdb, hmc, hmi, hma, aGuard_true]
-    apply aGuardTy_i64vec
-    rw [hmt_lt_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hcond_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hsig_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    have h12f : aTruth (aLt (aSub (AVal.int end_) (aAdd (AVal.int pos) (AVal.int 8))) (AVal.int 12)) = false := by
-      simp only [aAdd, aSub, aLt, show ¬ (end_ - (pos + 8) < 12) by omega, decide_false, aTruth_aBool]
-    have hmcf : aTruth (aLe (AVal.int mc) (AVal.int 0)) = false := by
-      simp only [aLe, show ¬ (mc ≤ 0) by omega, decide_false, aTruth_aBool]
-    rw [h12f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hmcf]; simp only [Bool.false_eq_true, ↓reduceIte, aAdd, hframe, aLt, show ¬ (clen < 0) by omega,
-                          decide_false, aTruth_aBool]
-    have htag_eq : png_checked_get_be32 (AVal.u8vec buf) (AVal.int (pos + 8 + 4)) =
-        AVal.int (png_checked_get_be32_typed buf (pos + 12)) := by
-      rw [aval_get_be32 buf (pos + 8 + 4) hp12 (by omega), show pos + 8 + 4 = pos + 12 by omega]
-    rw [htag_eq]
-    have h6t : aTruth (let __xal_or := aNot (aNumEq (AVal.int (png_checked_get_be32_typed buf (pos + 12))) (AVal.int 1229472850));
-        if aTruth __xal_or then __xal_or else aNot (aNumEq (AVal.int clen) (AVal.int 13))) = true := by
-      dsimp only; simp only [aNot, aNumEq, aTruth_aBool, aBool_or_step]
-      have hb : (!decide (png_checked_get_be32_typed buf (pos + 12) = 1229472850) || !decide (clen = 13)) = true := by
-        simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]; exact hbad6
-      rw [hb]
-    rw [h6t]; simp only [↓reduceIte]; exact aval_meta_fail mt (-6) (by decide)
-  · intro m1 rc h12 hmc1 hframe htag hihdr hrc hrc_neg
-    unfold png_checked_png_validate_into
-    simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hp, he, hf, hmd, hmp, hmdb, hmc, hmi, hma, aGuard_true]
-    apply aGuardTy_i64vec
-    rw [hmt_lt_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hcond_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hsig_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    have h12f : aTruth (aLt (aSub (AVal.int end_) (aAdd (AVal.int pos) (AVal.int 8))) (AVal.int 12)) = false := by
-      simp only [aAdd, aSub, aLt, show ¬ (end_ - (pos + 8) < 12) by omega, decide_false, aTruth_aBool]
-    have hmcf : aTruth (aLe (AVal.int mc) (AVal.int 0)) = false := by
-      simp only [aLe, show ¬ (mc ≤ 0) by omega, decide_false, aTruth_aBool]
-    rw [h12f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hmcf]; simp only [Bool.false_eq_true, ↓reduceIte, aAdd, hframe, aLt, show ¬ ((13 : Int) < 0) by omega,
-                          decide_false, aTruth_aBool]
-    have htag_eq : png_checked_get_be32 (AVal.u8vec buf) (AVal.int (pos + 8 + 4)) = AVal.int 1229472850 := by
-      rw [aval_get_be32 buf (pos + 8 + 4) hp12 (by omega), show pos + 8 + 4 = pos + 12 by omega, htag]
-    rw [htag_eq]
-    simp only [aNumEq, aNot, decide_true, Bool.not_true, aTruth_aBool, Bool.false_eq_true, ↓reduceIte,
-               show pos + 8 + 8 = pos + 16 by omega, hihdr, hrc, aLt, hrc_neg]
-  · intro m1 res rc bd ct h12 hmc1 hframe htag hihdr hrc hrc_nn hbd hct hscan
-    unfold png_checked_png_validate_into
-    simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hp, he, hf, hmd, hmp, hmdb, hmc, hmi, hma, aGuard_true]
-    apply aGuardTy_i64vec
-    rw [hmt_lt_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hcond_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hsig_f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    have h12f : aTruth (aLt (aSub (AVal.int end_) (aAdd (AVal.int pos) (AVal.int 8))) (AVal.int 12)) = false := by
-      simp only [aAdd, aSub, aLt, show ¬ (end_ - (pos + 8) < 12) by omega, decide_false, aTruth_aBool]
-    have hmcf : aTruth (aLe (AVal.int mc) (AVal.int 0)) = false := by
-      simp only [aLe, show ¬ (mc ≤ 0) by omega, decide_false, aTruth_aBool]
-    rw [h12f]; simp only [Bool.false_eq_true, ↓reduceIte]
-    rw [hmcf]; simp only [Bool.false_eq_true, ↓reduceIte, aAdd, hframe, aLt, show ¬ ((13 : Int) < 0) by omega,
-                          decide_false, aTruth_aBool]
-    have htag_eq : png_checked_get_be32 (AVal.u8vec buf) (AVal.int (pos + 8 + 4)) = AVal.int 1229472850 := by
-      rw [aval_get_be32 buf (pos + 8 + 4) hp12 (by omega), show pos + 8 + 4 = pos + 12 by omega, htag]
-    rw [htag_eq]
-    simp only [aNumEq, aNot, decide_true, Bool.not_true, aTruth_aBool, Bool.false_eq_true, ↓reduceIte,
-               show pos + 8 + 8 = pos + 16 by omega, show pos + 8 + 25 = pos + 33 by omega,
-               hihdr, hrc, aLt, show ¬ (rc < 0) by omega, decide_false, hbd, hct, hscan]
-
-private theorem aval_scan_start_eq [AValModel]
-    (fuel : Nat) (buf mt res : List Int) (p1 end_ flags ct bd mc mi ma : Int)
-    (hp1 : aIn61 (AVal.int p1) = true) (hend : aIn61 (AVal.int end_) = true)
-    (hf : aIn61 (AVal.int flags) = true) (hct : aIn61 (AVal.int ct) = true)
-    (hbd : aIn61 (AVal.int bd) = true) (hmc : aIn61 (AVal.int mc) = true)
-    (hmi : aIn61 (AVal.int mi) = true) (hma : aIn61 (AVal.int ma) = true)
-    (hp0 : 0 ≤ p1) (hpe : p1 ≤ end_)
-    (hloop : png_checked_scan_chunks_loop fuel (AVal.u8vec buf) (AVal.int p1) (AVal.int end_)
-      (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-      (AVal.int 1) (AVal.int 0) (AVal.int 0) (AVal.int 0) AVal.nil (AVal.i64vec mt)
-      (AVal.int (end_ - p1 + 1)) = AVal.i64vec res) :
-    png_checked_scan_chunks_start fuel (AVal.u8vec buf) (AVal.int p1) (AVal.int end_)
-      (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-      (AVal.i64vec mt) = AVal.i64vec res := by
-  unfold png_checked_scan_chunks_start
-  simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hp1, hend, hf, hct, hbd, hmc, hmi, hma, aGuard_true]
-  apply aGuardTy_i64vec
-  simp only [aLt, aGt, aSub, aAdd, show ¬ (p1 < 0) by omega, show ¬ (p1 > end_) by omega,
-             decide_false, aTruth_aBool, Bool.false_eq_true, ↓reduceIte, hloop]
-
-private theorem aval_scan_step [AValModel]
+/-- Universal Theorem 17: post-IHDR chunk scanner rules (`scan-chunks-loop`) and first-chunk
+    IHDR placement/length enforcement (`png-validate-into`): missing IEND at EOF (`-4`),
+    non-empty IEND or missing IDAT (`-8`), trailing bytes after IEND (`-12` vs `FLAG-ALLOW-TRAILING`),
+    non-consecutive IDAT or indexed `ct = 3` without PLTE (`-8`), cumulative `max-idat-bytes`
+    DoS cap (`-10`), and first chunk not `IHDR` or `len != 13` (`-6`). -/
+theorem png_scan_chunks_iend_idat_and_trailing_rules [AValModel]
     (fuel : Nat) (buf mt : List Int) (cur end_ flags ct bd mc mi ma chunks is_ ib pe rem : Int)
     (ht : Bool)
     (hcur : aIn61 (AVal.int cur) = true) (hend : aIn61 (AVal.int end_) = true)
@@ -2337,18 +1892,6 @@ private theorem aval_scan_step [AValModel]
         (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
         (AVal.int chunks) (AVal.int is_) (AVal.int ib) (AVal.int pe) (aBool ht) (AVal.i64vec mt)
         (AVal.int rem) = AVal.i64vec (png_checked_meta_fail_typed mt (-4))) ∧
-    (cur < end_ → rem > 0 → end_ - cur ≥ 12 → chunks ≥ mc →
-      png_checked_scan_chunks_loop (fuel + 1) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_)
-        (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-        (AVal.int chunks) (AVal.int is_) (AVal.int ib) (AVal.int pe) (aBool ht) (AVal.i64vec mt)
-        (AVal.int rem) = AVal.i64vec (png_checked_meta_fail_typed mt (-10))) ∧
-    (∀ clen : Int, cur < end_ → rem > 0 → end_ - cur ≥ 12 → chunks < mc →
-      clen < 0 → aIn61 (AVal.int clen) = true →
-      png_checked_check_chunk_frame fuel (AVal.u8vec buf) (AVal.int cur) (AVal.int end_) (AVal.int flags) = AVal.int clen →
-      png_checked_scan_chunks_loop (fuel + 1) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_)
-        (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-        (AVal.int chunks) (AVal.int is_) (AVal.int ib) (AVal.int pe) (aBool ht) (AVal.i64vec mt)
-        (AVal.int rem) = AVal.i64vec (png_checked_meta_fail_typed mt clen)) ∧
     (∀ clen : Int, cur < end_ → rem > 0 → end_ - cur ≥ 12 → chunks < mc →
       cur + 7 ≤ 1152921504606846975 → 0 ≤ clen →
       png_checked_check_chunk_frame fuel (AVal.u8vec buf) (AVal.int cur) (AVal.int end_) (AVal.int flags) = AVal.int clen →
@@ -2383,42 +1926,24 @@ private theorem aval_scan_step [AValModel]
         png_checked_scan_chunks_loop (fuel + 1) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_)
           (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
           (AVal.int chunks) (AVal.int is_) (AVal.int ib) (AVal.int pe) (aBool ht) (AVal.i64vec mt)
-          (AVal.int rem) = AVal.i64vec (png_checked_meta_fail_typed mt (-10))) ∧
-      (∀ res : List Int, is_ ≠ 2 → ¬(ct = 3 ∧ pe = 0) → clen ≤ mi - ib →
-        png_checked_scan_chunks_loop fuel (AVal.u8vec buf) (AVal.int (cur + 12 + clen)) (AVal.int end_)
-          (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-          (AVal.int (chunks + 1)) (AVal.int 1) (AVal.int (ib + clen)) (AVal.int pe) (aBool ht)
-          (AVal.i64vec mt) (AVal.int (rem - 1)) = AVal.i64vec res →
-        png_checked_scan_chunks_loop (fuel + 1) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_)
-          (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-          (AVal.int chunks) (AVal.int is_) (AVal.int ib) (AVal.int pe) (aBool ht) (AVal.i64vec mt)
-          (AVal.int rem) = AVal.i64vec res)) ∧
-    (∀ clen tag t0 ores : Int, cur < end_ → rem > 0 → end_ - cur ≥ 12 → chunks < mc →
-      cur + 7 ≤ 1152921504606846975 → 0 ≤ clen → aIn61 (AVal.int clen) = true →
-      png_checked_check_chunk_frame fuel (AVal.u8vec buf) (AVal.int cur) (AVal.int end_) (AVal.int flags) = AVal.int clen →
-      png_checked_get_be32_typed buf (cur + 4) = tag →
-      png_checked_get_u8_typed buf (cur + 4) = t0 →
-      tag ≠ 1229278788 → tag ≠ 1229209940 →
-      let nis := if is_ = 1 then 2 else is_
-      png_checked_check_other_chunk_typed tag t0 clen flags ct bd ma nis pe ht = ores →
-      (ores < 0 → aIn61 (AVal.int ores) = true →
-        png_checked_scan_chunks_loop (fuel + 1) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_)
-          (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-          (AVal.int chunks) (AVal.int is_) (AVal.int ib) (AVal.int pe) (aBool ht) (AVal.i64vec mt)
-          (AVal.int rem) = AVal.i64vec (png_checked_meta_fail_typed mt ores)) ∧
-      (∀ res : List Int, 0 ≤ ores →
-        let nplte := if 1 ≤ ores ∧ ores ≤ 256 then ores else pe
-        let ntrns := decide (ores = 1024) || ht
-        png_checked_scan_chunks_loop fuel (AVal.u8vec buf) (AVal.int (cur + 12 + clen)) (AVal.int end_)
-          (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-          (AVal.int (chunks + 1)) (AVal.int nis) (AVal.int ib) (AVal.int nplte) (aBool ntrns)
-          (AVal.i64vec mt) (AVal.int (rem - 1)) = AVal.i64vec res →
-        png_checked_scan_chunks_loop (fuel + 1) (AVal.u8vec buf) (AVal.int cur) (AVal.int end_)
-          (AVal.int flags) (AVal.int ct) (AVal.int bd) (AVal.int mc) (AVal.int mi) (AVal.int ma)
-          (AVal.int chunks) (AVal.int is_) (AVal.int ib) (AVal.int pe) (aBool ht) (AVal.i64vec mt)
-          (AVal.int rem) = AVal.i64vec res)) := by
+          (AVal.int rem) = AVal.i64vec (png_checked_meta_fail_typed mt (-10)))) ∧
+    (∀ (pos md mp mdb clen : Int),
+      10 ≤ (mt.length : Int) → aIn61 (AVal.int (buf.length : Int)) = true →
+      aIn61 (AVal.int pos) = true → aIn61 (AVal.int md) = true →
+      aIn61 (AVal.int mp) = true → aIn61 (AVal.int mdb) = true →
+      0 ≤ pos → pos ≤ end_ → end_ ≤ (buf.length : Int) → 0 ≤ flags → flags ≤ 31 →
+      0 ≤ md → 0 ≤ mp → 0 ≤ mdb → 1 ≤ mc → 0 ≤ mi → 0 ≤ ma →
+      pos + 25 ≤ 1152921504606846975 →
+      png_checked_png_has_sig_p_typed buf pos end_ = true →
+      12 ≤ end_ - (pos + 8) → 0 ≤ clen →
+      png_checked_check_chunk_frame fuel (AVal.u8vec buf) (AVal.int (pos + 8)) (AVal.int end_) (AVal.int flags) = AVal.int clen →
+      (png_checked_get_be32_typed buf (pos + 12) ≠ 1229472850 ∨ clen ≠ 13) →
+      png_checked_png_validate_into fuel (AVal.u8vec buf) (AVal.int pos) (AVal.int end_)
+        (AVal.int flags) (AVal.int md) (AVal.int mp) (AVal.int mdb)
+        (AVal.int mc) (AVal.int mi) (AVal.int ma) (AVal.i64vec mt) =
+        AVal.i64vec (png_checked_meta_fail_typed mt (-6))) := by
   have hcb := bounds_of_in61 hcur
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · intro hge
     unfold png_checked_scan_chunks_loop
     simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hcur, hend, hf, hct, hbd, hmc, hmi, hma,
@@ -2426,24 +1951,6 @@ private theorem aval_scan_step [AValModel]
     apply aGuardTy_i64vec
     simp only [aGe, hge, decide_true, aTruth_aBool, ↓reduceIte]
     exact aval_meta_fail mt (-4) (by decide)
-  · intro hlt hrp h12 hcm
-    unfold png_checked_scan_chunks_loop
-    simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hcur, hend, hf, hct, hbd, hmc, hmi, hma,
-               hch, his, hib, hpe, hrem, aGuard_true]
-    apply aGuardTy_i64vec
-    simp only [aGe, aLe, aSub, aLt, show ¬ (cur ≥ end_) by omega, show ¬ (rem ≤ 0) by omega,
-               show ¬ (end_ - cur < 12) by omega, hcm, decide_true, decide_false,
-               aTruth_aBool, Bool.false_eq_true, ↓reduceIte]
-    exact aval_meta_fail mt (-10) (by decide)
-  · intro clen hlt hrp h12 hcm hcn hc61 hframe
-    unfold png_checked_scan_chunks_loop
-    simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hcur, hend, hf, hct, hbd, hmc, hmi, hma,
-               hch, his, hib, hpe, hrem, aGuard_true]
-    apply aGuardTy_i64vec
-    simp only [aGe, aLe, aSub, aLt, show ¬ (cur ≥ end_) by omega, show ¬ (rem ≤ 0) by omega,
-               show ¬ (end_ - cur < 12) by omega, show ¬ (chunks ≥ mc) by omega,
-               decide_false, aTruth_aBool, Bool.false_eq_true, ↓reduceIte, hframe, hcn, decide_true]
-    exact aval_meta_fail mt clen hc61
   · intro clen hlt hrp h12 hcm hc7 hc0 hframe htag
     have hc4 : aIn61 (AVal.int (cur + 4)) = true := in61_of_bounds (by omega) (by omega)
     refine ⟨?_, ?_, ?_⟩
@@ -2495,7 +2002,7 @@ private theorem aval_scan_step [AValModel]
       exact aval_meta_finish mt (cur + 12) (chunks + 1) ib pe ht hnp61 hnc61 hib hpe hp9
   · intro clen hlt hrp h12 hcm hc7 hc0 hframe htag
     have hc4 : aIn61 (AVal.int (cur + 4)) = true := in61_of_bounds (by omega) (by omega)
-    refine ⟨?_, ?_, ?_⟩
+    refine ⟨?_, ?_⟩
     · intro hbad
       unfold png_checked_scan_chunks_loop
       simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hcur, hend, hf, hct, hbd, hmc, hmi, hma,
@@ -2531,72 +2038,203 @@ private theorem aval_scan_step [AValModel]
         · simp only [hct3, decide_false, Bool.false_eq_true, ↓reduceIte, aTruth]
       rw [h8f]; simp only [Bool.false_eq_true, ↓reduceIte, hgt, decide_true]
       exact aval_meta_fail mt (-10) (by decide)
-    · intro res hne2 hnot3 hle hnext
-      unfold png_checked_scan_chunks_loop
-      simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hcur, hend, hf, hct, hbd, hmc, hmi, hma,
-                 hch, his, hib, hpe, hrem, aGuard_true]
-      apply aGuardTy_i64vec
-      simp only [aGe, aLe, aSub, aLt, aAdd, aGt, show ¬ (cur ≥ end_) by omega, show ¬ (rem ≤ 0) by omega,
-                 show ¬ (end_ - cur < 12) by omega, show ¬ (chunks ≥ mc) by omega,
-                 hframe, show ¬ (clen < 0) by omega, decide_false, aTruth_aBool, Bool.false_eq_true, ↓reduceIte,
-                 aval_get_u8 buf (cur + 4) hc4, aval_get_be32 buf (cur + 4) hc4 (by omega), htag,
-                 aNumEq, show ¬ ((1229209940 : Int) = 1229278788) by omega, decide_true, hne2]
-      have h8f : aTruth (if decide (ct = 3) = true then aBool (decide (pe = 0)) else AVal.nil) = false := by
-        by_cases hct3 : ct = 3
-        · have hpe0 : pe ≠ 0 := fun h => hnot3 ⟨hct3, h⟩
-          simp only [hct3, hpe0, decide_true, decide_false, ↓reduceIte, aTruth_aBool]
-        · simp only [hct3, decide_false, Bool.false_eq_true, ↓reduceIte, aTruth]
-      rw [h8f]; simp only [Bool.false_eq_true, ↓reduceIte, show ¬ (clen > mi - ib) by omega, decide_false, hnext]
-  · intro clen tag t0 ores hlt hrp h12 hcm hc7 hc0 hc61 hframe htag ht0 hne1 hne2
-    dsimp only; intro hores
-    have hc4 : aIn61 (AVal.int (cur + 4)) = true := in61_of_bounds (by omega) (by omega)
-    have htag_b := get_be32_bounds buf (cur + 4); rw [htag] at htag_b
-    have ht0_b := get_u8_bounds buf (cur + 4); rw [ht0] at ht0_b
-    have htag61 : aIn61 (AVal.int tag) = true := in61_of_bounds (by omega) (by omega)
-    have ht061 : aIn61 (AVal.int t0) = true := in61_of_bounds (by omega) (by omega)
-    have hnis61 : aIn61 (AVal.int (if is_ = 1 then 2 else is_)) = true := by
-      by_cases h : is_ = 1
-      · simp only [h, ↓reduceIte]; decide
-      · simp only [h, ↓reduceIte]; exact his
-    have hnis_aval : (if decide (is_ = 1) = true then AVal.int 2 else AVal.int is_) =
-        AVal.int (if is_ = 1 then 2 else is_) := by
-      by_cases h : is_ = 1 <;> simp only [h, decide_true, decide_false, Bool.false_eq_true, ↓reduceIte]
-    refine ⟨?_, ?_⟩
-    · intro hneg hores61
-      unfold png_checked_scan_chunks_loop
-      simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hcur, hend, hf, hct, hbd, hmc, hmi, hma,
-                 hch, his, hib, hpe, hrem, aGuard_true]
-      apply aGuardTy_i64vec
-      simp only [aGe, aLe, aSub, aLt, aAdd, show ¬ (cur ≥ end_) by omega, show ¬ (rem ≤ 0) by omega,
-                 show ¬ (end_ - cur < 12) by omega, show ¬ (chunks ≥ mc) by omega,
-                 hframe, show ¬ (clen < 0) by omega, decide_false, aTruth_aBool, Bool.false_eq_true, ↓reduceIte,
-                 aval_get_u8 buf (cur + 4) hc4, ht0, aval_get_be32 buf (cur + 4) hc4 (by omega), htag,
-                 aNumEq, hne1, hne2, hnis_aval,
-                 aval_check_other_chunk tag t0 clen flags ct bd ma (if is_ = 1 then 2 else is_) pe ht
-                   htag61 ht061 hc61 hf hct hbd hma hnis61 hpe, hores, hneg, decide_true]
-      exact aval_meta_fail mt ores hores61
-    · intro res hnn hnext
-      unfold png_checked_scan_chunks_loop
-      simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hcur, hend, hf, hct, hbd, hmc, hmi, hma,
-                 hch, his, hib, hpe, hrem, aGuard_true]
-      apply aGuardTy_i64vec
-      simp only [aGe, aLe, aSub, aLt, aAdd, show ¬ (cur ≥ end_) by omega, show ¬ (rem ≤ 0) by omega,
-                 show ¬ (end_ - cur < 12) by omega, show ¬ (chunks ≥ mc) by omega,
-                 hframe, show ¬ (clen < 0) by omega, decide_false, aTruth_aBool, Bool.false_eq_true, ↓reduceIte,
-                 aval_get_u8 buf (cur + 4) hc4, ht0, aval_get_be32 buf (cur + 4) hc4 (by omega), htag,
-                 aNumEq, hne1, hne2, hnis_aval,
-                 aval_check_other_chunk tag t0 clen flags ct bd ma (if is_ = 1 then 2 else is_) pe ht
-                   htag61 ht061 hc61 hf hct hbd hma hnis61 hpe, hores, show ¬ (ores < 0) by omega]
-      have hnplte_eq : (if aTruth (if decide (ores ≥ 1) = true then aBool (decide (ores ≤ 256)) else AVal.nil) = true
-          then AVal.int ores else AVal.int pe) =
-          AVal.int (if 1 ≤ ores ∧ ores ≤ 256 then ores else pe) := by
-        by_cases h1 : 1 ≤ ores
-        · by_cases h2 : ores ≤ 256
-          · simp only [show ores ≥ 1 by omega, h1, h2, and_self, decide_true, aTruth_aBool, ↓reduceIte]
-          · simp only [show ores ≥ 1 by omega, h1, h2, and_false, decide_true, decide_false, aTruth_aBool, Bool.false_eq_true, ↓reduceIte]
-        · simp only [show ¬ (ores ≥ 1) by omega, h1, false_and, decide_false, Bool.false_eq_true, ↓reduceIte, aTruth]
-      have hntrns_eq : (if decide (ores = 1024) = true then aBool (decide (ores = 1024)) else aBool ht) =
-          aBool (decide (ores = 1024) || ht) := aBool_or_step (decide (ores = 1024)) ht
-      simp only [aGe, aLe, aNumEq, aTruth_aBool, hnplte_eq, hntrns_eq, hnext]
+  · intro pos md mp mdb clen hmt hbuf hp hmd hmp hmdb hp0 hpe he1 hf0 hf1 hmd0 hmp0 hmdb0 hmc1 hmi0 hma0
+      hp25 hsig h12 hcl0 hframe hbad6
+    have hcb : png_checked_check_bounds_typed (buf.length : Int) pos end_ = true := by
+      unfold png_checked_check_bounds_typed
+      have : 0 ≤ (buf.length : Int) := Int.natCast_nonneg _
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+    have hfv : png_checked_png_flags_valid_p_typed flags = true := by
+      unfold png_checked_png_flags_valid_p_typed; simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+    have hmt_lt_f : aTruth (aLt (aI64VecLen (AVal.i64vec mt)) (AVal.int 10)) = false := by
+      simp only [aI64VecLen, aLt, show ¬ ((mt.length : Int) < 10) by omega, decide_false, aTruth_aBool]
+    have hcond_f :
+        aTruth
+          (let __xal_or := aNot (png_checked_check_bounds (aU8VecLen (AVal.u8vec buf)) (AVal.int pos) (AVal.int end_))
+           if aTruth __xal_or then __xal_or
+           else let __xal_or := aNot (png_checked_png_flags_valid_p (AVal.int flags))
+                if aTruth __xal_or then __xal_or
+                else let __xal_or := aLt (AVal.int md) (AVal.int 0)
+                     if aTruth __xal_or then __xal_or
+                     else let __xal_or := aLt (AVal.int mp) (AVal.int 0)
+                          if aTruth __xal_or then __xal_or
+                          else let __xal_or := aLt (AVal.int mdb) (AVal.int 0)
+                               if aTruth __xal_or then __xal_or
+                               else let __xal_or := aLt (AVal.int mc) (AVal.int 0)
+                                    if aTruth __xal_or then __xal_or
+                                    else let __xal_or := aLt (AVal.int mi) (AVal.int 0)
+                                         if aTruth __xal_or then __xal_or
+                                         else aLt (AVal.int ma) (AVal.int 0)) = false := by
+      simp only [aU8VecLen, aval_check_bounds (buf.length : Int) pos end_ hbuf hp hend,
+                 aval_flags_valid flags hf, hcb, hfv, aNot, aLt, Bool.not_true,
+                 show ¬ (md < 0) by omega, show ¬ (mp < 0) by omega, show ¬ (mdb < 0) by omega,
+                 show ¬ (mc < 0) by omega, show ¬ (mi < 0) by omega, show ¬ (ma < 0) by omega,
+                 decide_false, aTruth_aBool, Bool.false_eq_true, ↓reduceIte]
+    have hsig_f : aTruth (aNot (png_checked_png_has_sig_p (AVal.u8vec buf) (AVal.int pos) (AVal.int end_))) = false := by
+      rw [aval_has_sig buf pos end_ hbuf hp hend (by omega), hsig]; rfl
+    have hp12 : aIn61 (AVal.int (pos + 8 + 4)) = true := in61_of_bounds (by omega) (by omega)
+    unfold png_checked_png_validate_into
+    simp only [aIsU8Vec, aIsI64Vec, aGuardTy_true, hp, hend, hf, hmd, hmp, hmdb, hmc, hmi, hma, aGuard_true]
+    apply aGuardTy_i64vec
+    rw [hmt_lt_f]; simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hcond_f]; simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hsig_f]; simp only [Bool.false_eq_true, ↓reduceIte]
+    have h12f : aTruth (aLt (aSub (AVal.int end_) (aAdd (AVal.int pos) (AVal.int 8))) (AVal.int 12)) = false := by
+      simp only [aAdd, aSub, aLt, show ¬ (end_ - (pos + 8) < 12) by omega, decide_false, aTruth_aBool]
+    have hmcf : aTruth (aLe (AVal.int mc) (AVal.int 0)) = false := by
+      simp only [aLe, show ¬ (mc ≤ 0) by omega, decide_false, aTruth_aBool]
+    rw [h12f]; simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hmcf]; simp only [Bool.false_eq_true, ↓reduceIte, aAdd, hframe, aLt, show ¬ (clen < 0) by omega,
+                          decide_false, aTruth_aBool]
+    have htag_eq : png_checked_get_be32 (AVal.u8vec buf) (AVal.int (pos + 8 + 4)) =
+        AVal.int (png_checked_get_be32_typed buf (pos + 12)) := by
+      rw [aval_get_be32 buf (pos + 8 + 4) hp12 (by omega), show pos + 8 + 4 = pos + 12 by omega]
+    rw [htag_eq]
+    have h6t : aTruth (let __xal_or := aNot (aNumEq (AVal.int (png_checked_get_be32_typed buf (pos + 12))) (AVal.int 1229472850));
+        if aTruth __xal_or then __xal_or else aNot (aNumEq (AVal.int clen) (AVal.int 13))) = true := by
+      dsimp only; simp only [aNot, aNumEq, aTruth_aBool, aBool_or_step]
+      have hb : (!decide (png_checked_get_be32_typed buf (pos + 12) = 1229472850) || !decide (clen = 13)) = true := by
+        simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not]; exact hbad6
+      rw [hb]
+    rw [h6t]; simp only [↓reduceIte]; exact aval_meta_fail mt (-6) (by decide)
+
+set_option maxRecDepth 4096 in
+/-- Concrete Witness Theorem 18: minimal 1x1 RGBA8 encoder writes all 73 bytes cleanly over a
+    `0xAA`-filled (`170`) buffer (including every `0x00`/`0xFF` byte, exact PNG signature, IHDR,
+    IDAT zlib/DEFLATE/pixel/Adler-32, IEND, and IEEE CRC-32 values) and preserves `0xAA` prefix
+    canary bytes when encoding at non-zero `dst_off = 7`. -/
+theorem png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene :
+    let enc := png_checked_png_encode_1x1_rgba_into_typed 255 128 64 200 (List.replicate 73 170) 0
+    let enc_off := png_checked_png_encode_1x1_rgba_into_typed 255 128 64 200 (List.replicate 80 170) 7
+    enc.length = 73 ∧
+    png_checked_png_has_sig_p_typed enc 0 73 = true ∧
+    png_checked_get_be32_typed enc 8 = 13 ∧
+    png_checked_get_be32_typed enc 12 = 1229472850 ∧
+    png_checked_get_be32_typed enc 16 = 1 ∧
+    png_checked_get_be32_typed enc 20 = 1 ∧
+    png_checked_get_u8_typed enc 24 = 8 ∧
+    png_checked_get_u8_typed enc 25 = 6 ∧
+    png_checked_get_u8_typed enc 26 = 0 ∧
+    png_checked_get_u8_typed enc 27 = 0 ∧
+    png_checked_get_u8_typed enc 28 = 0 ∧
+    png_checked_get_be32_typed enc 29 = 521520265 ∧
+    png_checked_get_be32_typed enc 33 = 16 ∧
+    png_checked_get_be32_typed enc 37 = 1229209940 ∧
+    png_checked_get_u8_typed enc 41 = 120 ∧
+    png_checked_get_u8_typed enc 42 = 1 ∧
+    png_checked_get_u8_typed enc 45 = 0 ∧
+    png_checked_get_u8_typed enc 46 = 250 ∧
+    png_checked_get_u8_typed enc 47 = 255 ∧
+    png_checked_get_u8_typed enc 48 = 0 ∧
+    png_checked_get_u8_typed enc 49 = 255 ∧
+    png_checked_get_u8_typed enc 50 = 128 ∧
+    png_checked_get_u8_typed enc 51 = 64 ∧
+    png_checked_get_u8_typed enc 52 = 200 ∧
+    png_checked_get_be32_typed enc 53 = 113836680 ∧
+    png_checked_get_be32_typed enc 57 = 127187364 ∧
+    png_checked_get_be32_typed enc 61 = 0 ∧
+    png_checked_get_be32_typed enc 65 = 1229278788 ∧
+    png_checked_get_be32_typed enc 69 = 2923585666 ∧
+    png_checked_get_u8_typed enc_off 0 = 170 ∧
+    png_checked_get_u8_typed enc_off 6 = 170 ∧
+    png_checked_png_has_sig_p_typed enc_off 7 80 = true := by
+  have hihdr : png_checked_crc32_ihdr_1x1_rgba_typed = 521520265 := by
+    unfold png_checked_crc32_ihdr_1x1_rgba_typed png_checked_crc32_be32_typed
+    simp only [show aFxAndInt (aFxShrInt 1229472850 24) 255 = 73 by decide,
+               show aFxAndInt (aFxShrInt 1229472850 16) 255 = 72 by decide,
+               show aFxAndInt (aFxShrInt 1229472850 8) 255 = 68 by decide,
+               show aFxAndInt 1229472850 255 = 82 by decide,
+               show aFxAndInt (aFxShrInt 1 24) 255 = 0 by decide,
+               show aFxAndInt (aFxShrInt 1 16) 255 = 0 by decide,
+               show aFxAndInt (aFxShrInt 1 8) 255 = 0 by decide,
+               show aFxAndInt 1 255 = 1 by decide]
+    rw [show png_checked_crc32_step_byte_typed 4294967295 73 = 587065670 by decide,
+        show png_checked_crc32_step_byte_typed 587065670 72 = 3885682926 by decide,
+        show png_checked_crc32_step_byte_typed 3885682926 68 = 920965158 by decide,
+        show png_checked_crc32_step_byte_typed 920965158 82 = 1465799157 by decide,
+        show png_checked_crc32_step_byte_typed 1465799157 0 = 3447740610 by decide,
+        show png_checked_crc32_step_byte_typed 3447740610 0 = 1973887940 by decide,
+        show png_checked_crc32_step_byte_typed 1973887940 0 = 2625413514 by decide,
+        show png_checked_crc32_step_byte_typed 2625413514 1 = 2062951945 by decide,
+        show png_checked_crc32_step_byte_typed 2062951945 0 = 2040942210 by decide,
+        show png_checked_crc32_step_byte_typed 2040942210 0 = 63915074 by decide,
+        show png_checked_crc32_step_byte_typed 63915074 0 = 2563895288 by decide,
+        show png_checked_crc32_step_byte_typed 2563895288 1 = 3304692567 by decide,
+        show png_checked_crc32_step_byte_typed 3304692567 8 = 4212176382 by decide,
+        show png_checked_crc32_step_byte_typed 4212176382 6 = 3013438107 by decide,
+        show png_checked_crc32_step_byte_typed 3013438107 0 = 1735317414 by decide,
+        show png_checked_crc32_step_byte_typed 1735317414 0 = 1070753802 by decide,
+        show png_checked_crc32_step_byte_typed 1070753802 0 = 3773447030 by decide]
+    decide
+  have hidat : png_checked_crc32_idat_1x1_rgba_typed 255 128 64 200 113836680 = 127187364 := by
+    unfold png_checked_crc32_idat_1x1_rgba_typed png_checked_crc32_be32_typed
+    simp only [show aFxAndInt (aFxShrInt 1229209940 24) 255 = 73 by decide,
+               show aFxAndInt (aFxShrInt 1229209940 16) 255 = 68 by decide,
+               show aFxAndInt (aFxShrInt 1229209940 8) 255 = 65 by decide,
+               show aFxAndInt 1229209940 255 = 84 by decide,
+               show aFxAndInt (aFxShrInt 113836680 24) 255 = 6 by decide,
+               show aFxAndInt (aFxShrInt 113836680 16) 255 = 201 by decide,
+               show aFxAndInt (aFxShrInt 113836680 8) 255 = 2 by decide,
+               show aFxAndInt 113836680 255 = 136 by decide]
+    rw [show png_checked_crc32_step_byte_typed 4294967295 73 = 587065670 by decide,
+        show png_checked_crc32_step_byte_typed 587065670 68 = 3995901125 by decide,
+        show png_checked_crc32_step_byte_typed 3995901125 65 = 3929762725 by decide,
+        show png_checked_crc32_step_byte_typed 3929762725 84 = 3394304481 by decide,
+        show png_checked_crc32_step_byte_typed 3394304481 120 = 2300148505 by decide,
+        show png_checked_crc32_step_byte_typed 2300148505 1 = 333807917 by decide,
+        show png_checked_crc32_step_byte_typed 333807917 1 = 852199778 by decide,
+        show png_checked_crc32_step_byte_typed 852199778 5 = 3554951026 by decide,
+        show png_checked_crc32_step_byte_typed 3554951026 0 = 3201889327 by decide,
+        show png_checked_crc32_step_byte_typed 3201889327 250 = 4127719087 by decide,
+        show png_checked_crc32_step_byte_typed 4127719087 255 = 1805473290 by decide,
+        show png_checked_crc32_step_byte_typed 1805473290 0 = 3770577992 by decide,
+        show png_checked_crc32_step_byte_typed 3770577992 255 = 1441110107 by decide,
+        show png_checked_crc32_step_byte_typed 1441110107 128 = 290778820 by decide,
+        show png_checked_crc32_step_byte_typed 290778820 64 = 3938718679 by decide,
+        show png_checked_crc32_step_byte_typed 3938718679 200 = 2380450278 by decide,
+        show png_checked_crc32_step_byte_typed 2380450278 6 = 2693202097 by decide,
+        show png_checked_crc32_step_byte_typed 2693202097 201 = 1585348110 by decide,
+        show png_checked_crc32_step_byte_typed 1585348110 2 = 166212181 by decide,
+        show png_checked_crc32_step_byte_typed 166212181 136 = 4167779931 by decide]
+    decide
+  have hiend : png_checked_crc32_iend_typed = 2923585666 :=
+    (png_crc32_and_frame_mismatch_exact [] 0 0 0 0 0).2.2.2.2.1
+  have hd0 : png_checked_write_sig_and_ihdr_typed (List.replicate 73 170) 0 =
+      [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+       8, 6, 0, 0, 0, 31, 21, 196, 137] ++ List.replicate 40 170 := by
+    unfold png_checked_write_sig_and_ihdr_typed; rw [hihdr]; rfl
+  have henc : png_checked_png_encode_1x1_rgba_into_typed 255 128 64 200 (List.replicate 73 170) 0 =
+      [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+       8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 16, 73, 68, 65, 84, 120, 1, 1, 5, 0, 250, 255,
+       0, 255, 128, 64, 200, 6, 201, 2, 136, 7, 148, 185, 164, 0, 0, 0, 0, 73, 69, 78, 68,
+       174, 66, 96, 130] := by
+    unfold png_checked_png_encode_1x1_rgba_into_typed
+    simp only [show png_checked_png_encode_1x1_rgba_check_typed 255 128 64 200
+                 (aU8VecLenTyped (List.replicate 73 170)) 0 = 73 by decide,
+               show ¬ ((73 : Int) < 0) by omega, ↓reduceDIte, hd0]
+    unfold png_checked_write_idat_and_iend_typed
+    simp only [hiend, show 1 + 255 + 128 + 64 + 200 = (648 : Int) by decide,
+               show 5 + 4 * 255 + 3 * 128 + 2 * 64 + 200 = (1737 : Int) by decide,
+               show 1737 * 65536 + 648 = (113836680 : Int) by decide, hidat]
+    rfl
+  have hd0_off : png_checked_write_sig_and_ihdr_typed (List.replicate 80 170) 7 =
+      List.replicate 7 170 ++ [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+       0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137] ++ List.replicate 40 170 := by
+    unfold png_checked_write_sig_and_ihdr_typed; rw [hihdr]; rfl
+  have henc_off : png_checked_png_encode_1x1_rgba_into_typed 255 128 64 200 (List.replicate 80 170) 7 =
+      List.replicate 7 170 ++ [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+       0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 16, 73, 68, 65, 84,
+       120, 1, 1, 5, 0, 250, 255, 0, 255, 128, 64, 200, 6, 201, 2, 136, 7, 148, 185, 164,
+       0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130] := by
+    unfold png_checked_png_encode_1x1_rgba_into_typed
+    simp only [show png_checked_png_encode_1x1_rgba_check_typed 255 128 64 200
+                 (aU8VecLenTyped (List.replicate 80 170)) 7 = 73 by decide,
+               show ¬ ((73 : Int) < 0) by omega, ↓reduceDIte, hd0_off]
+    unfold png_checked_write_idat_and_iend_typed
+    simp only [hiend, show 1 + 255 + 128 + 64 + 200 = (648 : Int) by decide,
+               show 5 + 4 * 255 + 3 * 128 + 2 * 64 + 200 = (1737 : Int) by decide,
+               show 1737 * 65536 + 648 = (113836680 : Int) by decide, hidat]
+    rfl
+  dsimp only; rw [henc, henc_off]; decide
 
 end PngCheckedProof
