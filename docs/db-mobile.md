@@ -20,12 +20,12 @@ Every engine component is written in pure, statically typed Alien (`--caps none 
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-search-dark.svg">
-    <img src="assets/bench/db-mobile-search-light.svg" alt="AlienDB Mobile vs SQLite3 FTS5 100k matched keystroke search latency" width="390">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-mobile-search-dark.svg">
+    <img src="assets/bench/db/db-mobile-search-light.svg" alt="AlienDB Mobile vs SQLite3 FTS5 100k matched keystroke search latency" width="390">
   </picture>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-open-dark.svg">
-    <img src="assets/bench/db-mobile-open-light.svg" alt="AlienDB Mobile vs SQLite3 100k load, open-view, and durable WAL OLTP" width="390">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-mobile-open-dark.svg">
+    <img src="assets/bench/db/db-mobile-open-light.svg" alt="AlienDB Mobile vs SQLite3 100k load, open-view, and durable WAL OLTP" width="390">
   </picture>
 </p>
 
@@ -126,8 +126,8 @@ AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_{local
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-sizes-dark.svg">
-    <img src="assets/bench/db-mobile-sizes-light.svg" alt="AlienDB Mobile profile binary sizes (Wasm32 vs AArch64 gzip-9 KiB)" width="390">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-mobile-sizes-dark.svg">
+    <img src="assets/bench/db/db-mobile-sizes-light.svg" alt="AlienDB Mobile profile binary sizes (Wasm32 vs AArch64 gzip-9 KiB)" width="390">
   </picture>
 </p>
 

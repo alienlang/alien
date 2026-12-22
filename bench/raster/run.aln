@@ -3,7 +3,7 @@
 ;;; Workload 1: 1024x1024 complex vector scene (500 4-cubic-Bezier shapes, solid/linear/radial gradients,
 ;;;             anti-aliased strokes, Porter-Duff compositing) across Alien -O2, C -O3, Go, Node.js,
 ;;;             Python/NumPy, and Python Pillow (ImageDraw, [SKIP] if PIL is absent), verifying exact SHA-256.
-;;; Workload 2: Real-world SVG-to-PNG rendering of docs/assets/bench-steady-state.svg (820x507) with
+;;; Workload 2: Real-world SVG-to-PNG rendering of docs/assets/charts/bench-steady-state.svg (820x507) with
 ;;;             and without system TrueType font (/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf).
 ;;; Usage: ./bench/raster/run.aln [--reps N] [--cpu K] [--gc-size BYTES]
 
@@ -315,16 +315,16 @@
              (ttf-path "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf")
              (has-ttf (sh/file-p ttf-path))
              (_h3 (print ""))
-             (_h4 (print "=== Workload 2: docs/assets/bench-steady-state.svg (820x507) -> PNG ==="))
+             (_h4 (print "=== Workload 2: docs/assets/charts/bench-steady-state.svg (820x507) -> PNG ==="))
              (s-nofont (run-sample (list aln-bin "--gc-size" gc-sz "--call" "svg-png"
-                                         "--args" "(\"docs/assets/bench-steady-state.svg\" \"\")") cpu))
+                                         "--args" "(\"docs/assets/charts/bench-steady-state.svg\" \"\")") cpu))
              (_p1 (print (cat "  Alien -O2 (shapes only):  kernel=" (cat (fmt1 (sample-inner s-nofont))
                          (cat " ms, wall=" (cat (fmt1 (sample-wall s-nofont))
                          (cat " ms, rss=" (cat (fmt1 (f64/ (f64 (sample-rss s-nofont)) 1024.0))
                          (cat " MiB, sha256=" (sample-sha s-nofont))))))))))
              (s-font (if has-ttf
                        (let ((sf (run-sample (list aln-bin "--gc-size" gc-sz "--call" "svg-png"
-                                                   "--args" (cat "(\"docs/assets/bench-steady-state.svg\" \"" (cat ttf-path "\")")))
+                                                   "--args" (cat "(\"docs/assets/charts/bench-steady-state.svg\" \"" (cat ttf-path "\")")))
                                              cpu)))
                          (print (cat "  Alien -O2 (+DejaVu TTF):  kernel=" (cat (fmt1 (sample-inner sf))
                                 (cat " ms, wall=" (cat (fmt1 (sample-wall sf))

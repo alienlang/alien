@@ -1,7 +1,7 @@
 ;;; bench/raster/scene.aln -- Deterministic 1024x1024 500-cubic-Bezier anti-aliased vector scene & SVG-to-PNG benchmark arm
 ;;; Renders 500 closed cubic Bezier shapes (4 cubics each = 2,000 cubics) with linear/radial gradients,
 ;;; anti-aliased strokes, and Porter-Duff alpha compositing onto a 1024x1024 RGBA canvas, verifying
-;;; deterministic RGBA SHA-256. Also provides svg-png to render docs/assets/bench-steady-state.svg to PNG.
+;;; deterministic RGBA SHA-256. Also provides svg-png to render docs/assets/charts/bench-steady-state.svg to PNG.
 
 (import result :as res)
 (import raster_math :as m)
@@ -143,7 +143,7 @@
     (print (cat "SCENE_OK ms=" (cat (f64->str ms) (cat " sha256=" h))))
     0))
 
-;; Renders docs/assets/bench-steady-state.svg (with optional TTF font path) to PNG and reports time, size, and SHA-256.
+;; Renders docs/assets/charts/bench-steady-state.svg (with optional TTF font path) to PNG and reports time, size, and SHA-256.
 (def svg-png ((svg-path str) (ttf-path str)) -> i64 (!io !fs-ro)
   (let* ((svg-bytes (read-file svg-path))
          (font (if (fx> (len ttf-path) 0)

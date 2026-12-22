@@ -3,7 +3,7 @@
 `audio_rt` is Alien's zero-allocation, zero-GC, formally certified real-time audio DSP compiler and runtime library. Audio graphs compile from pure Alien ([`lib/audio_rt/`](../lib/audio_rt/)) into deterministic, bounded-work ADSP IR and emit freestanding native artifacts directly across five backends with zero runtime dependencies:
 
 <p align="center">
-  <img src="assets/alien-audio-dsp-showcase.gif" alt="AlienAudio Real-Time DSP Studio Showcase GIF" width="640"><br>
+  <img src="assets/showcases/alien-audio-dsp-showcase.gif" alt="AlienAudio Real-Time DSP Studio Showcase GIF" width="640"><br>
   <em><a href="https://alienlang.github.io/alien/audio/">Live AudioWorklet DSP Studio</a> showcase (19 audited direct <code>wasm32</code> SIMD128 AudioWorklet modules + 2 pure-Alien Web Worker Wasm utilities: 64-voice synth, 4-op FM synth, 2D wavetable synth, 16-grain granular engine, 4-pole ZDF ladder, 2x oversampled tape saturator, shimmer delay, 8-band EQ, 13.3 KB 1s dynamic convolver, 5.5 KB Freeverb, 17.5 KB 3D Binaural HRTF, 23.4 KB STFT Phase-Vocoder, 11.6 KB 3-band LR4 Multiband Comp, 29.7 KB Neural RNN-VAD, 98.9 KB gz Neural RNNoise Denoiser, W8 NS, Dual-Filter W9 AEC, Opus audition, and WAV/FLAC export; built via <code>examples/audio_rt/studio/publish_pages.aln</code>).</em>
 </p>
 
@@ -18,18 +18,18 @@
 ## Benchmarks
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-mac-dark.svg">
-  <img alt="Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6" src="assets/bench/audio-rt-mac-light.svg" width="390">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio/audio-rt-mac-dark.svg">
+  <img alt="Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6" src="assets/bench/audio/audio-rt-mac-light.svg" width="390">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-voice-dark.svg">
-  <img alt="Alien Audio DSP Spectral and Voice Performance" src="assets/bench/audio-rt-voice-light.svg" width="390">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio/audio-rt-voice-dark.svg">
+  <img alt="Alien Audio DSP Spectral and Voice Performance" src="assets/bench/audio/audio-rt-voice-light.svg" width="390">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-phase3-dark.svg">
-  <img alt="Alien Audio DSP Neural RNNoise and Opus SIMD Performance" src="assets/bench/audio-rt-phase3-light.svg" width="390">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio/audio-rt-phase3-dark.svg">
+  <img alt="Alien Audio DSP Neural RNNoise and Opus SIMD Performance" src="assets/bench/audio/audio-rt-phase3-light.svg" width="390">
 </picture>
 
 - **Live Apple M4 Pro `[MAC]` & Physical Android 16/17 highlights ([`bench/audio_rt/results_mac_a64.json`](../bench/audio_rt/results_mac_a64.json), 48 kHz / 128 frames, 0-ULP vs reference; 5/5 direct NEON sweep vs JUCE 8.0.6 + 20/20 bit-exact 0-ULP FNV-1a parity across Apple M4 Pro, physical Samsung Galaxy S25 `SM-S931U1` Snapdragon 8 Elite Android 17, physical Samsung Galaxy S23 `SM-S911U1` Snapdragon 8 Gen 2 Android 16, and Linux x86-64)**:

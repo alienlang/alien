@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/db_mobile/gen_svgs.aln -- Generate mobile-readable Light/Dark SVG charts for AlienDB Mobile.
 ;;; Reads bench/db_mobile/{results.json,results_w3w4.json,results_sizes.json} and emits 6 responsive
-;;; Light/Dark panels under docs/assets/bench/db-mobile-{search,open,sizes}-{light,dark}.svg
+;;; Light/Dark panels under docs/assets/bench/db/db-mobile-{search,open,sizes}-{light,dark}.svg
 ;;; (386px viewBox, width="390", >=13.5px notes/badges, 14.5px labels, 16.5px headings).
 ;;; Run with `-- --check` to verify committed SVGs are up to date without rewriting.
 
@@ -240,7 +240,7 @@
                           (cat "local profile: " (fmt-num (f64/ (jnum (get profs "local") "wasm32_gzip9_bytes") 1024.0)) " KiB Wasm (vs sql.js 328.5 KiB)")
                           "Zero external runtime deps · 33 Lean 4.36 proofs"
                           336))
-         (out-dir (sh/path-join root "docs/assets/bench"))
+         (out-dir (sh/path-join root "docs/assets/bench/db"))
          (_mk (if check-p nil (sh/mkdir-p out-dir)))
          (ok1 (emit-pair out-dir "db-mobile-search" svg1 check-p))
          (ok2 (emit-pair out-dir "db-mobile-open" svg2 check-p))

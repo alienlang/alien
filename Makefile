@@ -4085,7 +4085,7 @@ score-tradeoff: build/alien-compiler build/alien build/alien-run
 bisect-perf-guard: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/bisect_perf_guard.aln $(PERF_GUARD_ARGS)
 
-# Regenerate all 16 managed benchmark outputs (12 SVG charts under docs/assets/bench-*.svg plus README.md, docs/benchmarks.md, docs/concurrency-guide.md, and docs/ml.md; pure Alien, zero python3)
+# Regenerate all 16 managed benchmark outputs (12 SVG charts under docs/assets/charts/bench-*.svg plus README.md, docs/benchmarks.md, docs/concurrency-guide.md, and docs/ml.md; pure Alien, zero python3)
 update-bench-docs: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/update-bench-docs.aln
 

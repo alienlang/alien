@@ -313,7 +313,7 @@
   (let* ((play-dir (cat root "/examples/alienpic/playground"))
          (packs-src (cat play-dir "/packs"))
          (web-core (cat root "/ext/touch/web"))
-         (pic-assets (cat root "/examples/alienpic/assets"))
+         (pic-assets (cat root "/examples/alienpic/assets/photos"))
          (brand-src (cat root "/docs/assets"))
          (out-assets (cat out-dir "/assets"))
          (out-brand (cat out-dir "/assets/brand"))

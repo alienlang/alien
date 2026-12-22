@@ -192,9 +192,9 @@
                    (print "==> Packaging AlienPic photo_0..239.jpg, avatar_0..11.jpg & 1024x1024 AppIcon")
                    (sh/mkdir-p icon-set)
                    (write-file (sh/path-join xc-dir "Contents.json") (root-contents-json))
-                   (let ((rc3 (stage-imageset-range assets-src xc-dir "photo" 0 239)))
+                   (let ((rc3 (stage-imageset-range (sh/path-join assets-src "photos") xc-dir "photo" 0 239)))
                      (if (not (fx= rc3 0)) rc3
-                       (let ((rc4 (stage-imageset-range assets-src xc-dir "avatar" 0 11)))
+                       (let ((rc4 (stage-imageset-range (sh/path-join assets-src "avatars") xc-dir "avatar" 0 11)))
                          (if (not (fx= rc4 0)) rc4
                            (let ((rc5 (stage-appicon root icon-set)))
                              (if (not (fx= rc5 0)) rc5

@@ -5,8 +5,8 @@ Self-contained, reproducible implementation of **11 of the 14** canonical **Are 
 All 8 runtimes implement matched algorithms (including matched switch-dispatched `Richards` and `DeltaBlue`, unboxed local float refs in OCaml `Mandelbrot`, closure-free recursive backtracking in OCaml `Queens`, and functional pile lists in OCaml `Towers`, so no competing baseline is handicapped by extra virtual-dispatch indirection ) and verify exact AWFY checksums on every warmup and measured iteration.
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/awfy-geomean-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/awfy-geomean-light.svg"><img src="../../docs/assets/bench/awfy-geomean-light.svg" alt="Are We Fast Yet 11-Benchmark 8-Language Geomean" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/awfy-kernels-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/awfy-kernels-light.svg"><img src="../../docs/assets/bench/awfy-kernels-light.svg" alt="Are We Fast Yet Highlight Kernels" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/lang/awfy-geomean-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/lang/awfy-geomean-light.svg"><img src="../../docs/assets/bench/lang/awfy-geomean-light.svg" alt="Are We Fast Yet 11-Benchmark 8-Language Geomean" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench/lang/awfy-kernels-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../docs/assets/bench/lang/awfy-kernels-light.svg"><img src="../../docs/assets/bench/lang/awfy-kernels-light.svg" alt="Are We Fast Yet Highlight Kernels" width="390"></picture>
 </p>
 
 ## Overall 11-Benchmark Geometric Mean (`bench/awfy/results.json`)

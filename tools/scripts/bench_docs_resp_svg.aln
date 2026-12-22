@@ -1,7 +1,7 @@
 ;;; tools/scripts/bench_docs_resp_svg.aln -- Mobile-first responsive Light/Dark SVG builders for update-bench-docs
 
 (module bench_docs_resp_svg
-  (export build-responsive-svgs svg-to-dark wrap-panel-svg emit-pair stack-panel-pair
+  (export build-responsive-svgs svg-to-dark wrap-panel-svg emit-pair panel-dir stack-panel-pair
           resp-est-w resp-wrap-lines resp-wrap-card resp-emit-header resp-emit-badge
           resp-emit-bar-row resp-emit-verbal-row resp-equalize-group equalize-svg-panels)
   (import str :as s)
@@ -71,11 +71,35 @@
   (def svg-to-dark (svg)
     (svg-dark-loop svg 0 (len svg) 0 (dark-hex-map) nil))
 
-  ;; Emits a (light . dark) pair of (path . svg-text) outputs under bench-dir for stem.
+  ;; Panel stems still linked from README.md: they stay flat under bench-dir until the README.md owner
+  ;; repoints them (see the Wave 2B docs/assets reorganization); every other stem lives in a domain subdir.
+  (def- readme-pinned-stem-p (stem)
+    (or (s/starts-with stem "db-") (s/starts-with stem "dw-") (s/starts-with stem "ml-a100-")
+        (equal stem "lang-compile") (equal stem "lang-parse") (equal stem "conc-2")
+        (equal stem "mvc-1") (equal stem "mvc-3") (equal stem "te-1") (equal stem "te-5")
+        (equal stem "web-2") (equal stem "web-3")
+        (equal stem "os-den-1") (equal stem "os-den-3") (equal stem "os-kvm-1") (equal stem "os-kvm-3")))
+
+  ;; Maps a responsive panel stem to its docs/assets/bench/<domain> subdir name.
+  (def- panel-domain (stem)
+    (cond
+      ((s/starts-with stem "conc-") "conc")
+      ((s/starts-with stem "crypto-") "crypto")
+      ((s/starts-with stem "ml-") "ml")
+      ((s/starts-with stem "os-") "os")
+      ((or (s/starts-with stem "web-") (s/starts-with stem "te-") (s/starts-with stem "mvc-")) "web")
+      (t "lang")))
+
+  ;; Resolves the output directory for a responsive panel stem under bench-dir (shared by every panel writer and guard).
+  (def panel-dir (bench-dir stem)
+    (if (readme-pinned-stem-p stem) bench-dir (sh/path-join bench-dir (panel-domain stem))))
+
+  ;; Emits a (light . dark) pair of (path . svg-text) outputs under bench-dir (or its domain subdir) for stem.
   (def emit-pair (bench-dir stem light-svg)
-    (list
-      (cons (sh/path-join bench-dir (cat stem "-light.svg")) light-svg)
-      (cons (sh/path-join bench-dir (cat stem "-dark.svg")) (svg-to-dark light-svg))))
+    (let ((dir (panel-dir bench-dir stem)))
+      (list
+        (cons (sh/path-join dir (cat stem "-light.svg")) light-svg)
+        (cons (sh/path-join dir (cat stem "-dark.svg")) (svg-to-dark light-svg)))))
 
   ;; Wraps one fixed-height 382px panel emitter in a standalone 386px SVG card.
   (def wrap-panel-svg (panel-h aria-title desc body-fn)
