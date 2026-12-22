@@ -75,12 +75,23 @@ static u64 g_space_mut_owner_gen[4];
 static struct cap_snapshot g_snaps[CAP_MAX_SNAPS];
 struct reply_ticket g_tickets[REPLY_TICKET_CAP];
 u64 g_ticket_slot_ep[REPLY_TICKET_CAP];
-static struct reaper_item g_reaper_q[CAP_REAPER_Q_CAP];
-static volatile u32 g_reaper_lock;
-static _Alignas(8) struct s1_ws s1;
-static u8 cap_scratch[8192], g_reap_buf[536] __attribute__((aligned(8)));
+struct reaper_item g_reaper_q[CAP_REAPER_Q_CAP];
+volatile u32 g_reaper_lock;
+_Alignas(8) struct s1_ws s1;
+u8 cap_scratch[8192];
+static u8 g_reap_buf[536] __attribute__((aligned(8)));
 #if CAP_PQ_STAGE1_ACTIVE
-static u64 g_pq_verify_cycles, g_pq_verify_count;
+_Static_assert(CAP_MLDSA65_PK_BYTES == 1952u, "ML-DSA-65 PK size mismatch with x64_kcap2_emit.aln");
+#define CAP_PQ_FN ((const void *)cap_mldsa65_verify)
+#define CAP_PQ_PK ((const void *)CAP_AOST1_ML_PK)
+#else
+#define CAP_PQ_FN ((const void *)0)
+#define CAP_PQ_PK ((const void *)0)
+#endif
+#if defined(CAPSTONE_V21_REQUIRE_TPM) && CAPSTONE_V21_REQUIRE_TPM
+#define CAP_REQ_TPM 1ull
+#else
+#define CAP_REQ_TPM 0ull
 #endif
 
 #ifdef CAPSTONE_W1_TESTS
@@ -127,7 +138,11 @@ extern i64 k4_test(void *a, i64 alen, void *b, i64 blen, u64 x, u64 y, u64 op),
     v21_drv(u64 op, u64 act, u64 x0, u64 x1);
 extern void v21_cut1_fault(unsigned slot), rebind_files_blk_cap_locked(unsigned blk_slot);
 extern int ipc_wait_transition_sched_locked(unsigned d);
+extern i64 cap_test_apply_sys_hook(unsigned d, u64 *f, i64 kind);
+extern void kcap_s1_test_cb(u64 phase, u64 a0, u64 a1, u64 a2);
+#define CAP_S1_TEST_CB ((const void *)kcap_s1_test_cb)
 #else
+#define CAP_S1_TEST_CB ((const void *)0)
 static inline void cap_lc_lock(void) { spin_lock(&lifecycle_lock); }
 static inline void cap_lc_unlock(void) { spin_unlock(&lifecycle_lock); }
 #endif
@@ -168,36 +183,7 @@ void cap_merge_prov_locked(unsigned slot, u32 hwm, u32 fhwm, u32 sinks) {
   u64 c[4] = {slot, hwm | ((u64)fhwm << 32), sinks, 31};
   (void)kcap5_misc_op((u8 *)doms, sizeof doms, 0, 0, (u8 *)c, sizeof c);
 }
-struct aosb1_par_ctx {
-  const u8 *buf;
-  u64 len, nchunks;
-  u8 (*cids)[32];
-  volatile u64 next_idx;
-  volatile int err;
-};
-static u8 cap_merkle_scratch[MAX_CPUS][512];
-static void aosb1_merkle_worker(unsigned cpu, void *arg) {
-  struct aosb1_par_ctx *ctx = (struct aosb1_par_ctx *)arg;
-  u8 *sc = cap_merkle_scratch[cpu < MAX_CPUS ? cpu : 0];
-  for (u64 i; (i = __atomic_fetch_add(&ctx->next_idx, 1, __ATOMIC_RELAXED)) < ctx->nchunks;) {
-    u64 off = i * 4096ull, clen = ctx->len - off < 4096ull ? ctx->len - off : 4096ull;
-    if (cap_aosb1_leaf(ctx->buf + off, (i64)clen, ctx->cids[i], 32, sc, 512) != 0)
-      __atomic_store_n(&ctx->err, 1, __ATOMIC_RELAXED);
-  }
-}
-static int aosb1_merkle_cid(const u8 *buf, u64 len, u8 out[32]) {
-  static u8 cids[64][32];
-  if (len == 0)
-    return cap_aosb1_leaf(buf, 0, out, 32, cap_scratch, 512) == 0;
-  u64 nc = (len + 4095ull) / 4096ull;
-  if (nc > 64)
-    return 0;
-  struct aosb1_par_ctx ctx = {buf, len, nc, cids, 0, 0};
-  nc >= 16 && ncpu > 1 ? stage1_par_run(aosb1_merkle_worker, &ctx) : aosb1_merkle_worker(0, &ctx);
-  return ctx.err   ? 0
-         : nc == 1 ? (memcpy(out, cids[0], 32), 1)
-                   : (cap_aosb1_node(cids, (i64)(nc * 32ull), out, 32, cap_scratch, 512) == 0);
-}
+extern int aosb1_merkle_cid(const u8 *buf, u64 len, u8 out[32]);
 
 i64 cap_run_fsm(u64 fid, u64 d, const u64 args[6], u64 *f, const u8 *ext_buf, u64 *out20);
 #define spawn_from_snapshot(id, ps) cap_fsm(14u, (id), (u64)(i64)(ps), 0, 0, 0)
@@ -215,7 +201,6 @@ void capstone_cut1_fault(u64 *f, unsigned c, u64 vec) {
 
 #ifdef CAPSTONE_W1_TESTS
 #define cut1_end_locked(d, w, c) ((void)cap_fsm(11u, (d), (u64)(i64)(w), (u64)(i64)(c), 0, 0))
-static i64 cap_test_apply_sys_hook(unsigned d, u64 *f, i64 kind);
 #endif
 
 _Static_assert(sizeof doms == 20096 && sizeof caps_all == 16384 && sizeof objs == 1024 &&
@@ -616,25 +601,6 @@ i64 cap_run_fsm(u64 fid, u64 d, const u64 args[6], u64 *f, const u8 *ext_buf, u6
   ((int)cap_sys_call(3u | (3u << 8), (d), (f), (f)[F_RDI], (f)[F_RSI], (f)[F_RDX], (c), 0, 0))
 
 u64 g_v21_fc[576] __attribute__((aligned(8)));
-static i64 cap_test_apply_sys_hook(unsigned d, u64 *f, i64 kind) {
-  i64 ha = k4_test(g_test_hst, sizeof g_test_hst, f, CTX_BYTES, doms[d].dom_id, (u64)kind, 4);
-  if (kind == 0 && ha == 1 && g_test_files_cut_mask) {
-    __asm__ volatile("outw %0, %1" ::"a"((u16)g_test_files_cut_mask), "d"((u16)0x5f0));
-    g_test_files_cut_mask = 0;
-  } else if (kind == 0 && ha == 3) {
-    g_test_afs_picker_reqs++;
-    if (g_test_afs_picker_bump == 1 && dom_copy_from_user(d, g_v21_fc, f[F_RDX] + 72, 24)) {
-      u64 prf = spin_lock_irqsave(&permit_lock);
-      if (v21_drv(5, 0, 0, 0) == 1)
-        g_test_afs_picker_bump = 2;
-      spin_unlock_irqrestore(&permit_lock, prf);
-    }
-  }
-  return (ha == 1 || ha == 2) ? ha : 0;
-}
-#endif
-
-#ifdef CAPSTONE_W1_TESTS
 /* clang-format off */
 #include "kcapstone_w1_tests.inc"
 #include "kcapstone_w2_tests.inc"
@@ -642,273 +608,35 @@ static i64 cap_test_apply_sys_hook(unsigned d, u64 *f, i64 kind) {
 #include "kcapstone_fs_tests.inc"
 /* clang-format on */
 
-static void v21_run_post_tests(void) {
-  u64 *fc = g_v21_fc, rf7 = 0;
-  (void)v21_drv(6, 0, g_tpm_effective_svn, 0);
-  fc[30] = fc[570] = 0;
-  for (i64 op; (op = kcap_test_v21_loop2((u8 *)&kcs, sizeof kcs, (u8 *)doms, sizeof doms, (u8 *)fc,
-                                         sizeof g_v21_fc)) != 0;) {
-    if (op == 99)
-      continue;
-    u64 a0 = fc[22], a1 = fc[23], a2 = fc[24], a3 = fc[25], a4 = fc[26];
-    if (op == 1)
-      fc[28] = a0 >= 20 ? kkeystore_test_q((i64)a0 - 20, (i64)a1)
-                        : (u64)kkeystore_op(a0, a1, a2, a3 ? (const u8 *)(fc + 64) : 0);
-    else if (op == 2)
-      fc[28] = (u64)kcap_test_all_op((u8 *)doms, sizeof doms, st, ST_LEN, (u8 *)fc, 21 * 8);
-    else if (op == 3)
-      do {
-      } while (capstone_reaper_step() && a0);
-    else if (op == 4)
-      v21_cut1_fault((unsigned)a0);
-    else if (op == 5) {
-      u64 fgen = doms[a0].dom_gen, fcap = kkeystore_test_mint_files_cap(fgen), rdx = 99u;
-      fc[28] = fcap ? (u64)kkeystore_syscall((unsigned)a1, DOM_FILES, fgen, fcap, a2, 0, 0,
-                                             a3 ? a3 : (u64)(fc + 32), a4, &rdx)
-                    : (u64)(i64)-1;
-      fc[29] = rdx;
-    } else if (op == 6) {
-      fc[28] = (u64)spawn_from_snapshot(DOM_FILES, -1);
-      fc[29] = (u64)(i64)find_live_slot_by_dom_id(DOM_FILES);
-    } else if (op == 11)
-      fc[25] = (u64)sys_mem_cap((unsigned)a0, SYS_MEM_ALLOC_PAGES, U_HEAP + 120ull * PG, 1);
-    else if (op == 7 || op == 18)
-      op == 7 ? (void)(rf7 = spin_lock_irqsave(&frame_lock))
-              : spin_unlock_irqrestore(&frame_lock, rf7);
-    else if (op == 16 || op == 19)
-      op == 16 ? cap_lc_lock() : cap_lc_unlock();
-    else if (op == 8) {
-      __atomic_store_n(&g_test_force_tlb_fail, 1, __ATOMIC_RELEASE);
-      u64 rf = spin_lock_irqsave(&g_reaper_lock);
-      (void)k4_misc2(&kcs, sizeof kcs, g_reaper_q, sizeof g_reaper_q, a0 << 8, a1, 14);
-      spin_unlock_irqrestore(&g_reaper_lock, rf);
-      (void)capstone_reaper_step();
-    } else if (op == 9) {
-      fc[28] = (u64)cap_fsm(13u, 0, 0, 0, 0, 0);
-      fc[25] = g_reaper_q[a0 & 31u].slot;
-      fc[26] = g_reaper_q[a0 & 31u].dom_gen;
-    } else if (op == 10) {
-      i64 ph = upt_lookup(dom_pt((unsigned)a1), PG, (i64)U_HEAP, 1);
-      if (ph >= 0)
-        (void)k4_test(doms, sizeof doms, pa_ptr((u64)ph), PG, 4, a2, 6);
-      fc[28] = ph >= 0;
-    }
-  }
-  if ((i64)fc[28] > 0)
-    uart_write((const char *)fc, (size_t)fc[28]);
-}
+const void *const g_kcap_test_env[10] = {g_test_hst,
+                                         &g_test_afs_picker_reqs,
+                                         (const void *)&g_test_force_tlb_fail,
+                                         (const void *)&g_v21_init_saw_files_ready,
+                                         &g_v21_reg_id,
+                                         (const void *)capstone_run_w1_test,
+                                         (const void *)capstone_run_w2_test,
+                                         (const void *)capstone_run_w3_test,
+                                         0,
+                                         (const void *)capstone_run_afs_test};
 #endif
 
-_Noreturn void capstone_boot_stage1(void) {
-  kcs.b1_boot_ns = clock_ns();
-  const struct boot_info_cap *bi = (const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO;
-#ifdef CAPSTONE_W1_TESTS
-  u8 tag[48] = {0}, ch;
-  g_v21_reg_id = 0;
-  if ((uk_in8(0x3fd) & 1) && (tag[0] = (u8)uk_in8(0x3f8)) == 'v') {
-    for (u32 n = 1; n < 47 && (uk_in8(0x3fd) & 1) && (ch = (u8)uk_in8(0x3f8)) >= 32;)
-      tag[n++] = ch;
-    g_v21_reg_id = k4_test(tag, sizeof tag, 0, 0, 0, 0, 0);
-  }
-  u64 *vt = g_v21_fc + 32;
-  memset(vt, 0, 13 * 8);
-  vt[0] = (bi->flags & G_BOOT_INFO_FLAG_TPM) ? (u64)g_v21_reg_id : 0ull;
-#endif
-#if defined(CAPSTONE_V21_REQUIRE_TPM) && CAPSTONE_V21_REQUIRE_TPM
-  i64 req_tpm = 1;
-#else
-  i64 req_tpm = 0;
-#endif
-  i64 bi_rc = k4_misc2((void *)bi, sizeof *bi, 0, 0, (u64)(i64)-99, (u64)req_tpm, 50);
-  if (bi_rc < 0)
-    boot_err_id(bi_rc == -1 ? 1 : 2);
-#ifdef CAPSTONE_W1_TESTS
-  if ((bi->flags & G_BOOT_INFO_FLAG_TPM) &&
-      (bi->test_mode == 201 || bi->test_mode == 202 || bi->test_mode == 206)) {
-    u8 dummy_h[32] = {0};
-    ktpm_run_w1_test(bi->test_mode, dummy_h, 1);
-  }
-#endif
-  memset(&s1, 0, sizeof s1);
-  fs_copy_ptrs15_32(s1.aost_k, CAP_AOST1_ED_PK, CAP_AOST1_KEY_ID, CAP_AOST1_PLAT_KEY_ID,
-                    bi->kernel_sha256, CAP_DIGEST_AOSP1, CAP_DIGEST_AOSBS1, CAP_DIGEST_AOSD1,
-                    CAP_DIGEST_AOSH1, CAP_DIGEST_AOSN1, CAP_DIGEST_AOSN1_NEG, CAP_DIGEST_AOSI1,
-                    CAP_DIGEST_AOSI1_NEG, CAP_DIGEST_AOSI1_W1, CAP_DIGEST_AOSI1_MC,
-                    CAP_DIGEST_AOSI1_W2);
-  s1.ctx[1] = bi->flags;
-  s1.ctx[2] = bi->test_mode;
-  s1.ctx[3] = (u64)req_tpm;
-  s1.ctx[4] = CAP_PQ_STAGE1_ACTIVE;
-  s1.ext[7] = (u64)(uintptr_t)cap_pq_scratch;
-  u32 all_cpus = (1u << ncpu) - 1;
-  for (;;) {
-    s1.ext[6] = rdtsc();
-    i64 act = kcap8_s1_boot_fsm((u8 *)&kcs, sizeof kcs, (u8 *)&s1, sizeof s1, (u8 *)s1.ctx,
-                                sizeof s1.ctx);
-    if (act == 99)
-      continue;
-    if (act == 1)
-      boot_err_id((i64)s1.ctx[6]);
-    else if (act == 2) {
-      u64 fc[25] = {[22] = 2, [24] = 40};
-      s1.ctx[5] = (u64)kcap5_misc_op(FLOOR_MMIO, G_FLOOR_MMIO_SIZE, (u8 *)&kcs, sizeof kcs,
-                                     (u8 *)fc, sizeof fc);
-    } else if (act == 3) {
-      int ok = blk_kernel_read_timeout(s1.ctx[6], s1.ctx[7], 500) == 0;
-      s1.ctx[5] = (u64)ok;
-      if (ok && s1.ext[2] > 0)
-        memcpy((u8 *)&s1 + s1.ext[0], pa_ptr(G_DMA_STAGE) + s1.ext[1], s1.ext[2]);
-    } else if (act == 4)
-      s1.ctx[5] = s1.ext[0] ? (u64)cap_aosc_check(s1.aosc_buf + s1.ctx[6], 128)
-                            : ((u64)(cap_aosc_valid(s1.aosc_buf, 128) != 0) |
-                               ((u64)(cap_aosc_valid(s1.aosc_buf + 4096, 128) != 0) << 8));
-    else if (act == 5)
-      s1.ctx[5] =
-          (u64)(kcap_boot_s1_slot_all(s1.sec0, 512, s1.verify_buf, sizeof s1.verify_buf - 4,
-                                      s1.aosu1_buf, sizeof s1.aosu1_buf) != 0 ||
-                cap_aosslot1_frame_check(s1.aosu1_buf + 65544, 20, (i64)CAP_SLOT_A_CAP) < 0);
-    else if (act == 7) {
-      s1.ctx[5] = (u64)cap_aosslot1_frame_check(s1.aosu1_buf + 65544, 20, (i64)CAP_SLOT_A_CAP);
-#if CAP_PQ_STAGE1_ACTIVE
-      g_pq_verify_cycles = g_pq_verify_count = 0;
-#endif
-    } else if (act == 13)
-      s1.ctx[5] = (u64)cap_sha256((u8 *)&s1 + s1.ext[0], (i64)s1.ext[1], (u8 *)&s1 + s1.ext[2], 32,
-                                  cap_scratch, 512);
-    else if (act == 8) {
-      u64 ed = s1.ctx[6] == 1 && cap_ed25519_verify(s1.s1w + 232, 96, s1.s1w + 48, 40, cap_scratch,
-                                                    sizeof cap_scratch) == 1,
-          pq = 0;
-#if CAP_PQ_STAGE1_ACTIVE
-      if (ed) {
-        u64 t0 = cap_rdtsc_ser();
-        i64 prc = cap_mldsa65_verify(CAP_AOST1_ML_PK, CAP_MLDSA65_PK_BYTES, s1.verify_buf, 3353,
-                                     cap_pq_scratch, sizeof cap_pq_scratch);
-        g_pq_verify_cycles += cap_rdtsc_ser() - t0;
-        ++g_pq_verify_count;
-        memset(s1.verify_buf, 0, 3353);
-        pq = prc == 0;
-      }
-#endif
-      s1.ctx[5] = ed | (pq << 1);
-    } else if (act == 9) {
-      s1.ctx[5] = (u64)kkeystore_stage1_verify_sigs(
-          1, s1.ctx[22], CAP_THR_RELEASE, (const u64 *)(s1.s1w + 328), CAP_PQ_STAGE1_ACTIVE);
-      (void)cap_rdtsc_ser;
-    } else if (act == 10 && (bi->flags & G_BOOT_INFO_FLAG_TPM)) {
-#ifdef CAPSTONE_W1_TESTS
-      if (bi->test_mode == 2106ull)
-        boot_err_id(53);
-#endif
-      const char *te = "ERR_TPM_FAULT", *tr = "tpm_init";
-      if (ktpm_stage1_init(s1.aosu1_hash, (u32)s1.ctx[20], (u8)CAP_PQ_STAGE1_ACTIVE, &te, &tr) != 0)
-        boot_err(te, tr);
-      s1.ba_out[10] = kcs.floor_svn = g_tpm_effective_svn;
-      (void)kkeystore_op(3, (u32)s1.ctx[20], 0, 0);
-#ifdef CAPSTONE_W1_TESTS
-      i64 t10 = v21_drv(8, 0, bi->test_mode, (u64)g_v21_reg_id);
-      if (t10 == 1)
-        ktpm_run_w1_test(g_v21_fc[25], s1.aosu1_hash, (u32)s1.ctx[20]);
-      else if (t10 == 2)
-        kkeystore_run_v21_test(g_v21_fc[25], (u32)s1.ctx[20]);
-#endif
-    } else if (act == 11) {
-      if ((s1.ctx[5] = (u64)cap_ba_release_admit(s1.ba_out, 144)) == 1)
-        afs_boot_verify_policy(s1.aosu1_buf + 131, s1.aosu1_buf + 163);
-    } else if (act == 12)
-      s1.ctx[5] = (u64)aosb1_merkle_cid((u8 *)&s1 + s1.ext[0], s1.ext[1], s1.s1w + 872);
-    else if (act == 18) {
-      const u8 *buf = (u8 *)&s1 + s1.ext[0];
-      u64 nload = 0, len = s1.ext[1];
-      s1.ctx[5] = (dom_elf_plan(buf, len, &nload) != 0 ||
-                   k4_misc2((void *)buf, (i64)len, s1.s1w + 872, 32, 2,
-                            (u64)elf_hdr_check(buf, (i64)len), 57) != 1)
-                      ? 1
-                      : (!cap_fsm(12u, s1.ext[3], len, 0, 0, buf) ? 2 : 0);
-    } else if (act == 14) {
-      i64 e14 = cap_fsm(16u, bi->flags, 0, 0, 0, 0);
-      if (e14 < 0)
-        panic("capstone obj");
-      s1.ctx[5] = (u64)e14;
-      if (e14 == 0 && g_wave3_mode)
-        (void)netbroker_ctl(0, 0, 0, 0);
-#if CAP_PQ_STAGE1_ACTIVE
-      s1.ext[4] = g_pq_verify_cycles;
-      s1.ext[5] = g_pq_verify_count;
-#endif
-    } else if (act == 21) {
-#ifdef CAPSTONE_W1_TESTS
-      static void (*const wt[5])(u64) = {capstone_run_w1_test, capstone_run_w2_test,
-                                         capstone_run_w3_test, 0, capstone_run_afs_test};
-      i64 tk = k4_test(0, 0, 0, 0, bi->test_mode, 0, 1);
-      if (tk == 4)
-        g_test_afs_picker_bump = 1;
-      else if (tk >= 1 && tk <= 5)
-        wt[tk - 1](bi->test_mode);
-#else
-      if (s1.ext[0])
-        boot_err_id(40);
-#endif
-    } else if (act == 19) {
-      if ((i64)s1.ext[0] > 0)
-        uart_write((const char *)&s1, (size_t)s1.ext[0]);
-    } else if (act == 20)
-      poweroff(kcs.init_exit_code != 0);
-    else if (act == 15) {
-      kcs.b1_stage1_done_ns = clock_ns();
-      i64 ih = spawn_from_snapshot(DOM_INIT, -1);
-      if (ih < 0)
-        boot_err_id(41);
-      kcs.init_slot = (i64)((u64)ih >> 52);
-      p64(st, ST_STOP, 0);
-      if (ncpu > 1)
-        sched_start_aps(all_cpus & ~1u, lapic_khz);
-      (void)kc3_kern_lapic_op(LAPIC, LAPIC_LEN, (u8 *)percpu, sizeof percpu, 2, (i64)lapic_khz);
-      s1.ext[4] = rdtsc();
-      s1.ext[5] = 30000ull * tsc_khz;
-      __asm__ volatile("cli" ::: "memory");
-      (void)ipi_send(LAPIC, LAPIC_LEN, 0, 0x4000 | VEC_KICK);
-    } else if (act == 16) {
-      while (capstone_reaper_step() || (g_wave3_mode && netbroker_step())) {
-      }
-#ifdef CAPSTONE_W1_TESTS
-      if (vt[0] >= 4 && vt[0] <= 6) {
-        (void)v21_drv(7, 0, (u64)__atomic_load_n(&g_v21_init_saw_files_ready, __ATOMIC_ACQUIRE), 0);
-        i64 va = kcap_test_all_op((u8 *)doms, sizeof doms, st, ST_LEN, (u8 *)vt, 13 * 8);
-        u64 fake_f[24], r = vt[10];
-        if (va == 1 || va == 2)
-          v21_cut1_fault((unsigned)vt[10]);
-        if (va == 2)
-          capstone_reaper_step();
-        else if (va == 3) {
-          (void)k4_test(doms, sizeof doms, fake_f, sizeof fake_f, 1, 0, 6);
-          r = (u64)sys_blk_io_cap((unsigned)vt[10], fake_f);
-        }
-        if (va == 2 || va == 3)
-          (void)v21_drv(7, (u64)va, r, kkeystore_r3_inflight_count());
-      }
-#endif
-      if (!__atomic_load_n(&kcs.init_done, __ATOMIC_ACQUIRE))
-        __asm__ volatile("sti; hlt; cli" ::: "memory");
-    } else if (act == 17) {
-#ifdef CAPSTONE_W1_TESTS
-      if (vt[0] >= 4 && vt[0] <= 6)
-        v21_run_post_tests();
-#endif
-      __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
-      if (ncpu > 1)
-        (void)sched_stop_aps(all_cpus & ~1u);
-      while (capstone_reaper_step()) {
-      }
-#ifdef CAPSTONE_W1_TESTS
-      if (bi->test_mode == 207) {
-        i64 tn = v21_drv(4, 0, g_test_afs_picker_reqs, (u64)g_test_afs_picker_bump);
-        if (tn > 0)
-          uart_write((const char *)g_v21_fc, (size_t)tn);
-      }
-#endif
-      s1.ext[4] = g_max_vcpu_tsc_skew_us;
-      s1.ext[5] = g_max_vcpu_tsc_rtt_us;
-    }
-  }
-}
+const void *const g_kcap_s1_cfg[20] = {CAP_AOST1_ED_PK,
+                                       CAP_AOST1_KEY_ID,
+                                       CAP_AOST1_PLAT_KEY_ID,
+                                       CAP_DIGEST_AOSP1,
+                                       CAP_DIGEST_AOSBS1,
+                                       CAP_DIGEST_AOSD1,
+                                       CAP_DIGEST_AOSH1,
+                                       CAP_DIGEST_AOSN1,
+                                       CAP_DIGEST_AOSN1_NEG,
+                                       CAP_DIGEST_AOSI1,
+                                       CAP_DIGEST_AOSI1_NEG,
+                                       CAP_DIGEST_AOSI1_W1,
+                                       CAP_DIGEST_AOSI1_MC,
+                                       CAP_DIGEST_AOSI1_W2,
+                                       (const void *)(uintptr_t)CAP_REQ_TPM,
+                                       (const void *)(uintptr_t)CAP_PQ_STAGE1_ACTIVE,
+                                       CAP_PQ_FN,
+                                       CAP_PQ_PK,
+                                       (const void *)afs_boot_verify_policy,
+                                       CAP_S1_TEST_CB};
