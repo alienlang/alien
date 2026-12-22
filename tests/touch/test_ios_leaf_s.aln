@@ -41,22 +41,23 @@
 (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
   (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-;; Return the canonical list of all 18 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
+;; Return the canonical list of all 23 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
 (def- expected-leaf-names () -> (list str)
   (list "am_ios_s_index_get" "am_ios_s_index_op" "am_ios_s_index_rehash" "am_ios_s_grow_cap"
         "am_ios_s_pending_rm" "am_ios_s_pending_op" "am_ios_s_node_find" "am_ios_s_tree_walk"
         "am_ios_s_node_life" "am_ios_s_children_op" "am_ios_s_node_op" "am_ios_s_sat_add"
         "am_ios_s_validate_lazy" "am_ios_s_pass1_prop" "am_ios_s_pass1_scroll" "am_ios_s_check_present"
-        "am_ios_s_validate_misc" "am_ios_s_ammq_op"))
+        "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
+        "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op"))
 
-;; Map `nm` to its index 0..17 in `names`, or -1 if unexpected.
+;; Map `nm` to its index 0..22 in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
   (cond
     ((null names) -1)
     ((equal nm (car names)) idx)
     (t (leaf-bit nm (cdr names) (fx+ idx 1)))))
 
-;; Mark `nm` in 18-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
+;; Mark `nm` in 23-bit `seen` mask; returns -1 on unexpected or duplicate leaf symbol.
 (def- mark-leaf-sym ((nm str) (seen i64)) -> i64
   (let ((b (leaf-bit nm (expected-leaf-names) 0)))
     (if (fx< b 0)
@@ -64,7 +65,7 @@
       (let ((bit (fxshl 1 b)))
         (if (not (fx= (fxand seen bit) 0)) -1 (fxor seen bit))))))
 
-;; Walk Mach-O64 LC_SYMTAB nlist_64 entries: verify 0 N_UNDF and exact 18 N_PEXT|N_EXT|N_SECT `_am_ios_s_*` leaves.
+;; Walk Mach-O64 LC_SYMTAB nlist_64 entries: verify 0 N_UNDF and exact 23 N_PEXT|N_EXT|N_SECT `_am_ios_s_*` leaves.
 (def- scan-macho-syms ((bs str) (symoff i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
   (if (fx>= i nsyms)
     seen
@@ -107,12 +108,12 @@
                      (fx> symoff blen) (fx> (fx* nsyms 16) (fx- blen symoff))
                      (fx> stroff blen) (fx> strsz (fx- blen stroff)))
                  -1)
-                ((fx= (scan-macho-syms bs symoff nsyms stroff (fx+ stroff strsz) 0 0) 262143)
+                ((fx= (scan-macho-syms bs symoff nsyms stroff (fx+ stroff strsz) 0 0) 8388607)
                  0)
                 (t -1)))))
          (t (audit-macho-cmds bs (fx+ pos csz) cmd-end (fx- left 1))))))))
 
-;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 18 STB_GLOBAL+STV_HIDDEN `am_ios_s_*` leaves.
+;; Walk ELF64 SHT_SYMTAB entries: verify 0 SHN_UNDEF and exact 23 STB_GLOBAL+STV_HIDDEN `am_ios_s_*` leaves.
 (def- scan-elf-syms ((bs str) (symoff i64) (entsz i64) (nsyms i64) (stroff i64) (strend i64) (i i64) (seen i64)) -> i64
   (if (fx>= i nsyms)
     seen
@@ -131,7 +132,7 @@
               (if (fx< nseen 0) -1 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen)))
             (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 18 STB_GLOBAL+STV_HIDDEN leaves.
+;; Locate ELF64 SHT_SYMTAB (type=2) section header and verify 0 UND + exact 23 STB_GLOBAL+STV_HIDDEN leaves.
 (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
   (if (fx>= i shnum)
     -1
@@ -152,11 +153,11 @@
                    (strsz (rd-u64 bs (fx+ str-sh 32))))
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
-                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0) 262143)
+                ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz) stroff (fx+ stroff strsz) 1 0) 8388607)
                  0)
                 (t -1)))))))))
 
-;; Verify ELF64 (fmt=0) or Mach-O64 (fmt=1) magic, arch, 0 UND, and exact 18 hidden (`STV_HIDDEN`/`N_PEXT`) leaves.
+;; Verify ELF64 (fmt=0) or Mach-O64 (fmt=1) magic, arch, 0 UND, and exact 23 hidden (`STV_HIDDEN`/`N_PEXT`) leaves.
 (def- verify-obj ((obj str) (fmt i64) (want-mach i64)) -> i64 (!fs-ro)
   (let* ((bs (read-file obj)) (blen (len bs)))
     (cond
@@ -191,7 +192,7 @@
       (if (fx< vr 0)
         (progn (print-err (cat "[FAIL] test_ios_leaf_s target " tgt " (rc=" (str (at rc 0)) "):\n" (at rc 1) (at rc 2))) -1)
         (progn
-          (print (cat "[OK] test_ios_leaf_s target " tgt " (" (str (len (read-file obj))) " B, 0 UND, 18 hidden)"))
+          (print (cat "[OK] test_ios_leaf_s target " tgt " (" (str (len (read-file obj))) " B, 0 UND, 23 hidden)"))
           (run-target-specs alien src wd hdr (cdr xs) nil))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
@@ -442,6 +443,42 @@
     "  mr[1] = 120; CHK(am_ios_s_ammq_op(r, sizeof(r), NULL, 0, INT64_MIN, mr) == -1, 74);\n"
     "  CHK(am_ios_s_ammq_op(r, sizeof(r), NULL, 0, -513, mr) == -1, 75);\n"
     "  CHK(am_ios_s_ammq_op(NULL, 0, q, sizeof(q), INT64_MAX, mf) == -1, 76);\n"
+    "  int64_t rhdr[4] = {2, 777, 3, 1}; CHK(am_ios_s_ammq_op(r, sizeof(r), NULL, 0, -1000, rhdr) == 0 && am_rd_u32(r) == AM_MAGIC_AMMR && am_rd_u16(r + 6) == 2, 77);\n"
+    "  /* validate_misc mode 4 (empty noop patch) + NULL-slice guards + utf8_ok + valid_uri + dl_op + amev_write + event_op */\n"
+    "  uint8_t np[20]; memset(np, 0, sizeof(np)); am_wr_u32(np, AM_MAGIC_AMBP); am_wr_u16(np + 4, 1); am_wr_u32(np + 8, 5); am_wr_u32(np + 12, 9);\n"
+    "  CHK(am_ios_s_validate_misc(np, 20, 5, 9, 1, 4) == 1 && am_ios_s_validate_misc(np, 20, 5, 9, 0, 4) == 0, 78);\n"
+    "  CHK(am_ios_s_validate_misc(NULL, 20, 5, 9, 1, 4) == 0 && am_ios_s_validate_misc(NULL, 96, 0, 0, 0, 0) == 0, 92);\n"
+    "  CHK(am_ios_s_validate_misc(NULL, 24, 777, 3, 0, 2) == -15 && am_ios_s_validate_misc(NULL, 24, 1, 150, 0, 3) == -1, 93);\n"
+    "  const uint8_t u_ok[] = {0x61, 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80};\n"
+    "  const uint8_t u_nul[] = {'a', 0, 'b'}, u_sur[] = {0xED, 0xA0, 0x80}, u_ovl[] = {0xE0, 0x80, 0xAF};\n"
+    "  CHK(am_ios_s_utf8_ok(u_ok, sizeof(u_ok), 1) == 1 && am_ios_s_utf8_ok(u_nul, 3, 0) == 1 && am_ios_s_utf8_ok(u_nul, 3, 1) == 0, 79);\n"
+    "  CHK(am_ios_s_utf8_ok(u_sur, 3, 0) == 0 && am_ios_s_utf8_ok(u_ovl, 3, 0) == 0, 80);\n"
+    "  CHK(am_ios_s_utf8_ok(NULL, 1, 0) == 0 && am_ios_s_utf8_ok(NULL, 0, 1) == 1, 94);\n"
+    "  CHK(am_ios_s_valid_uri((const uint8_t *)\"bundle://logo_1\", 15, 0) == 1 && am_ios_s_valid_uri((const uint8_t *)\"bundle://BAD\", 12, 0) == 0, 81);\n"
+    "  CHK(am_ios_s_valid_uri((const uint8_t *)\"https://cdn.example.com/a/b.png\", 31, 0) == 1, 82);\n"
+    "  CHK(am_ios_s_valid_uri((const uint8_t *)\"https://cdn.example.com/../x\", 28, 0) == 0 && am_ios_s_valid_uri((const uint8_t *)\"https://bad.1/a\", 15, 0) == 0, 83);\n"
+    "  CHK(am_ios_s_valid_uri((const uint8_t *)\"/feed/post-1\", 12, 1) == 1 && am_ios_s_valid_uri((const uint8_t *)\"/feed/\", 6, 1) == 0, 84);\n"
+    "  CHK(am_ios_s_valid_uri(NULL, 1, 1) == 0 && am_ios_s_valid_uri(NULL, 0, 1) == 0 && am_ios_s_valid_uri(NULL, 1, 0) == 0, 95);\n"
+    "  uint8_t *fifo = (uint8_t *)calloc(16, 2056); CHK(fifo != NULL, 85);\n"
+    "  int64_t dm[4] = {0, 0, 7, 1};\n"
+    "  CHK(am_ios_s_dl_op(NULL, 16 * 2056, (const uint8_t *)\"/a/1\", 4, dm, 0) == -1 && am_ios_s_dl_op(NULL, 16 * 2056, NULL, 0, dm, 1) == -1, 98);\n"
+    "  CHK(am_ios_s_dl_op(fifo, 16 * 2056, NULL, 4, dm, 0) == -1, 96);\n"
+    "  CHK(am_ios_s_dl_op(fifo, 16 * 2056, (const uint8_t *)\"/a/1\", 4, dm, 0) == 0 && dm[1] == 1, 86);\n"
+    "  dm[2] = 8; CHK(am_ios_s_dl_op(fifo, 16 * 2056, NULL, 0, dm, 1) == 0 && dm[1] == 0, 87);\n"
+    "  CHK(am_ios_s_dl_op(fifo, 16 * 2056, (const uint8_t *)\"/b/2\", 4, dm, 0) == 0 && am_ios_s_dl_op(fifo, 16 * 2056, NULL, 0, dm, 1) == 1 && dm[3] == 4, 88);\n"
+    "  CHK(am_ios_s_dl_op(fifo, 16 * 2056, NULL, 0, dm, 2) == 0 && dm[1] == 0, 89);\n"
+    "  free(fifo);\n"
+    "  uint8_t evb[128]; int64_t eh[4] = {1, 3, 4, 2}, eh1[4] = {1, 3, 4, 1}, er[20] = {1, 0, 0, 99, 32, 640, 1280, 0, 0, 7, 13, 0, 0, 99, 0, 1, 2, 3, 0, 7};\n"
+    "  CHK(am_ios_s_amev_write(NULL, 128, NULL, 0, eh, er) == -1 && am_ios_s_amev_write(evb, sizeof(evb), NULL, 4, eh1, er) == -1, 97);\n"
+    "  CHK(am_ios_s_amev_write(evb, sizeof(evb), NULL, 0, eh, er) == 108 && am_rd_u32(evb) == AM_MAGIC_AMEV && evb[20] == 1 && evb[64] == 13, 90);\n"
+    "  int32_t env7[7] = {640, 1280, 0, 0, 0, 0, 0}, w3e[7] = {640, 1280, 0, 0, 0, 0, 0};\n"
+    "  int64_t vm[10] = {3, 32, 1, 0, 16, 1, 5, (int64_t)AM_ROLLOVER_LIMIT - 1, 1, 0};\n"
+    "  CHK(am_ios_s_event_op((uint32_t *)w3e, NULL, (uint32_t *)env7, NULL, 0, vm) == 0 && vm[0] == 1 && vm[1] == 1, 91);\n"
+    "  uint32_t ev_nodes[160]; memset(ev_nodes, 0, sizeof(ev_nodes)); uint32_t ev_ids[16]; memset(ev_ids, 0, sizeof(ev_ids));\n"
+    "  ev_nodes[4] = 6U; ev_nodes[48] = 77U; ev_nodes[84] = 12U; ev_nodes[142] = 88U;\n"
+    "  CHK(am_ios_s_index_op(ev_ids, 8 | (1LL << 32), 10, 1) >= 0 && am_ios_s_index_op(ev_ids, 8 | (1LL << 32), 20, 2) >= 0, 99);\n"
+    "  int64_t em4[10] = {0, 10, 4, 77, 1, 1, 8, 1, 2, 0}, em18[10] = {0, 20, 18, 88, 1, 1, 8, 1, 0, 0};\n"
+    "  CHK(am_ios_s_event_op(ev_nodes, ev_ids, NULL, NULL, 4, em4) == -102 && am_ios_s_event_op(ev_nodes, ev_ids, NULL, NULL, 4, em18) == -1, 100);\n"
     "  return 0;\n}\n\n"
     "int main(void) {\n"
     "  int r = test_index_grow_pending(); if (r) return r;\n"
@@ -464,6 +501,34 @@
     "static int apply_buf(AmIosHost *h, const uint8_t *buf, uint32_t len) {\n"
     "  AmPatchEnvelope env = {0}; env.patch_bytes = buf; env.patch_len = len;\n"
     "  bool need_reset = false; return am_ios_host_apply_patch(h, &env, &need_reset);\n}\n"
+    "static const uint8_t DL_SCHEMA[3] = {0, 0, 2};\n"
+    "static AmIosHost *g_dl_h = NULL; static int g_dl_cnt = 0, g_dl_reent = 0; static char g_dl_route[32];\n"
+    "static int (*g_orig_str)(void *, uint32_t, uint16_t, const uint8_t *, uint16_t) = NULL;\n"
+    "static int dl_init(AmExecCtx *c, AmVal *o) { (void)c; *o = am_val_from_i59(0); return AM_OK; }\n"
+    "static int dl_upd(AmExecCtx *ctx, AmVal st, AmVal ev, AmVal *out) {\n"
+    "  int err = 0; int64_t s = 0; am_val_get_i64(st, &s);\n"
+    "  if ((am_rt_struct_tag_of(ctx, ev, &err) & 0xFFFFU) == AM_EV_DEEP_LINK) {\n"
+    "    const uint8_t *sp = NULL; uint32_t sl = 0;\n"
+    "    if (am_val_get_str(ctx, am_rt_struct_get(ctx, ev, 7, &err), &sp, &sl)) {\n"
+    "      size_t cp = sl < 31U ? sl : 31U; memcpy(g_dl_route, sp, cp); g_dl_route[cp] = 0;\n"
+    "    }\n"
+    "    g_dl_cnt++;\n"
+    "  }\n"
+    "  *out = am_rt_mk_pair(ctx, am_val_from_i59(s + 1), AM_NIL, &err); return err;\n}\n"
+    "static int dl_view(AmExecCtx *ctx, AmVal st, AmVal *out) {\n"
+    "  int err = 0; int64_t s = 0; am_val_get_i64(st, &s); AmVal sv[17];\n"
+    "  for (int i = 0; i < 17; ++i) sv[i] = am_val_from_i59(0);\n"
+    "  sv[0] = sv[1] = sv[13] = am_val_from_i59(-1); sv[3] = sv[5] = am_val_from_i59(AM_Q4_COORD_MAX);\n"
+    "  sv[12] = am_val_from_i59(1); sv[14] = am_val_from_i59(3); sv[16] = am_val_from_i59(255);\n"
+    "  uint8_t ch = (uint8_t)('0' + (s & 7));\n"
+    "  AmVal tp = am_rt_mk_pair(ctx, am_val_from_i59(AM_PROP_TEXT), am_rt_mk_str(ctx, &ch, 1, &err), &err);\n"
+    "  AmVal a[7] = {am_val_from_i59(AM_VIEW_TEXT), am_val_from_i59(1), am_rt_mk_vec(ctx, &tp, 1, &err), AM_NIL, AM_NIL, am_rt_mk_vec(ctx, sv, 17, &err), AM_NIL};\n"
+    "  *out = am_rt_mk_vnode(ctx, a, 7, &err); return err;\n}\n"
+    "static int reent_set_prop_str(void *ctx, uint32_t nid, uint16_t pid, const uint8_t *u, uint16_t n) {\n"
+    "  if (g_dl_cnt == 1 && !g_dl_reent && g_dl_h) {\n"
+    "    g_dl_reent = 1; (void)am_ios_host_enqueue_deep_link(g_dl_h, (const uint8_t *)\"/second\", 7);\n"
+    "  }\n"
+    "  return g_orig_str(ctx, nid, pid, u, n);\n}\n"
     "int main(void) {\n"
     "  AmMockUIKit mock; am_mock_uikit_init(&mock);\n"
     "  AMUIKitOps ops = am_mock_uikit_ops();\n"
@@ -507,7 +572,25 @@
     "  OCHK(r9 != AM_ERR_OOM, 11);\n"
     "  OCHK(am_ios_host_get_scroll_state(h, 19, &inc[9], &gen, &jseq, &py, &hp) == AM_OK && hp && py == 1440, 12);\n"
     "  am_ios_host_destroy(h);\n"
-    "  printf(\"[OK] test_ios_leaf_s (realloc OOM injection + retry: decoded_ops & pending_scrolls)\\n\");\n"
+    "  /* 3) M1 regression: synchronous deep-link enqueue inside UIKit callback during drain must survive pop */\n"
+    "  AmMockUIKit *m2 = (AmMockUIKit *)calloc(1, sizeof(*m2)); OCHK(m2 != NULL, 13); am_mock_uikit_init(m2);\n"
+    "  AMUIKitOps o2 = am_mock_uikit_ops(); g_orig_str = o2.set_prop_str; o2.set_prop_str = reent_set_prop_str;\n"
+    "  AmIosHost *h2 = am_ios_host_create_with_config_profile(AM_PROFILE_WAVE3_V1, 0U, &o2, m2, &AM_SLAB_COMPACT);\n"
+    "  OCHK(h2 != NULL, 14); g_dl_h = h2; g_dl_cnt = 0; g_dl_reent = 0; g_dl_route[0] = 0;\n"
+    "  AmAotVTable vt = {0}; vt.abi_version = 1U; vt.schema_desc = DL_SCHEMA; vt.schema_desc_len = 3U;\n"
+    "  vt.schema_hash = am_schema_hash(DL_SCHEMA, 3U); vt.fn_init = dl_init; vt.fn_update = dl_upd; vt.fn_view = dl_view;\n"
+    "  OCHK(am_app_register_aot(am_ios_host_app(h2), &vt) == AM_OK, 15);\n"
+    "  OCHK(am_ios_host_send_viewport_insets(h2, 6240, 12800, 0, 0, 0, 0, 0, 32, false, 10) == AM_OK, 16);\n"
+    "  OCHK(am_ios_host_enqueue_deep_link(h2, (const uint8_t *)\"/first\", 6) == AM_OK, 17);\n"
+    "  OCHK(am_ios_host_drain_deep_link(h2, 20) == AM_OK && g_dl_cnt == 1 && g_dl_reent == 1 && strcmp(g_dl_route, \"/first\") == 0 && am_ios_host_pending_deep_links(h2) == 1U, 18);\n"
+    "  OCHK(am_ios_host_drain_deep_link(h2, 30) == AM_OK && g_dl_cnt == 2 && strcmp(g_dl_route, \"/second\") == 0 && am_ios_host_pending_deep_links(h2) == 0U, 19);\n"
+    "  /* Easy Low: rejected live reload leaves caller AmLiveReloadReport untouched; accepted call zeroes it */\n"
+    "  AmLiveReloadReport rep, want; memset(&rep, 0x5A, sizeof(rep)); want = rep;\n"
+    "  OCHK(am_ios_host_hot_reload_live(h2, NULL, 0, 0, &rep) == AM_ERR_INVALID && memcmp(&rep, &want, sizeof(rep)) == 0, 20);\n"
+    "  const uint8_t bad_bc[4] = {0, 0, 0, 0};\n"
+    "  OCHK(am_ios_host_hot_reload_live(h2, bad_bc, sizeof(bad_bc), 0, &rep) != AM_OK && rep.mode == 0U && rep.fields_preserved == 0U && rep.fields_defaulted == 0U && rep.was_full_reset == 0U, 21);\n"
+    "  am_ios_host_destroy(h2); free(m2);\n"
+    "  printf(\"[OK] test_ios_leaf_s (realloc OOM + re-entrant deep-link drain + rejected live-reload report)\\n\");\n"
     "  return 0;\n}\n"))
 
 ;; Prefix every relative path in `ps` with `root`.
@@ -634,7 +717,7 @@
           (cond
             ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0)) 1)
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 s3))) 0)
-             (progn (print "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 18 hidden, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM)")
+             (progn (print "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM)")
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (5 targets verified; see [SKIP] lines above)")
                       (print "TOUCH_IOS_LEAF_S_OK") 0))))))))

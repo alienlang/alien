@@ -31,16 +31,18 @@ extern void free(void *);
 
 enum { AM_IOS_IDX_GET = 0, AM_IOS_IDX_PUT = 1, AM_IOS_IDX_ERASE = 2,
        AM_IOS_PEND_SLOT = 0, AM_IOS_PEND_RM = 1, AM_IOS_PEND_ACKS = 2, AM_IOS_PEND_JUMPS = 3,
-       AM_IOS_WALK_ANC = 0, AM_IOS_WALK_DEPTH = 1, AM_IOS_WALK_PUBCNT = 2,
+       AM_IOS_WALK_ANC = 0, AM_IOS_WALK_DEPTH = 1, AM_IOS_WALK_PUBCNT = 2, AM_IOS_WALK_INS = 3, AM_IOS_WALK_ROOT = 4,
        AM_IOS_LIFE_INIT = 0, AM_IOS_LIFE_COPY = 1, AM_IOS_LIFE_PUB1 = 2, AM_IOS_LIFE_RM = 3, AM_IOS_LIFE_PUBFULL = 4,
        AM_IOS_CH_FIND = 0, AM_IOS_CH_INS = 1, AM_IOS_CH_RM = 2, AM_IOS_CH_MV = 3,
        AM_IOS_NODE_FRAME = 0, AM_IOS_NODE_PROJY = 1, AM_IOS_NODE_SCROLL = 2, AM_IOS_NODE_LROW = 3,
+       AM_IOS_NODE_P2DEF = 4, AM_IOS_NODE_P1MUT = 5, AM_IOS_NODE_LREV = 6,
        AM_IOS_PRES_HAS = 0, AM_IOS_PRES_DUPS = 1,
-       AM_IOS_MISC_OPS = 0, AM_IOS_MISC_PHDR = 1, AM_IOS_MISC_AMMQ = 2, AM_IOS_MISC_STICKY = 3 };
+       AM_IOS_MISC_OPS = 0, AM_IOS_MISC_PHDR = 1, AM_IOS_MISC_AMMQ = 2, AM_IOS_MISC_STICKY = 3, AM_IOS_MISC_NOOP = 4 };
 typedef enum { AM_ROLE_MAIN_ROOT = 1, AM_ROLE_CHILD = 2, AM_ROLE_PRES_ROOT = 3, AM_ROLE_DETACHED_NEW = 4 } IosNodeRole;
 
 typedef struct { uint8_t *bytes; uint16_t len; } IosString;
 typedef struct { int32_t w, h, st, sb, sl, sr, kb; } IosViewportEnv;
+typedef struct { uint32_t code_epoch; uint16_t len; uint8_t route[2049]; } IosDlSlot;
 typedef struct { uint32_t screen_id, root_id; uint8_t kind; IosString title; } ShadowPresentation;
 typedef struct { uint32_t list_id; int64_t logical_scroll_y_q4; uint32_t sent_scroll_gen, sent_sample_seq, sent_jump_seq; } PendingScroll;
 typedef struct { AmIosIndexEntry *entries; uint32_t cap, count; } IosIndex;
@@ -67,7 +69,7 @@ struct AmIosHost {
   AmApp *app; uint32_t profile; AMUIKitOps ops; void *ops_ctx; ShadowTree live, stage;
   uint32_t committed_view_epoch, committed_frame_seq, measure_env_gen; int32_t display_scale_q4, prev_scale_q4;
   IosViewportEnv w3_env, pend_w3_env; bool w3_has_env, pending_w3_env, pending_scale_rollback;
-  struct { uint32_t code_epoch; uint16_t len; uint8_t route[2049]; } dl_fifo[16];
+  IosDlSlot dl_fifo[16];
   uint32_t dl_head, dl_count; uint64_t next_bind_incarnation; AmBpOp *decoded_ops; uint32_t decoded_ops_cap;
   PendingScroll *pending_scrolls; IosIndex pending_idx; uint32_t pending_scroll_count, pending_scroll_cap;
   bool apply_in_progress, bulk_update_in_progress, full_reset_in_progress, deferred_destroy, needs_full_reset;
@@ -94,12 +96,21 @@ _Static_assert(sizeof(void *) == 8U && sizeof(size_t) == 8U && sizeof(bool) == 1
                sizeof(IosViewportEnv) == 7U * sizeof(int32_t) && AM_NATIVE_KIND_MAX_BYTES == 64U &&
                AM_IOS_IDX_GET == 0 && AM_IOS_IDX_PUT == 1 && AM_IOS_IDX_ERASE == 2 &&
                AM_IOS_PEND_SLOT == 0 && AM_IOS_PEND_RM == 1 && AM_IOS_PEND_ACKS == 2 && AM_IOS_PEND_JUMPS == 3 &&
-               AM_IOS_WALK_ANC == 0 && AM_IOS_WALK_DEPTH == 1 && AM_IOS_WALK_PUBCNT == 2 &&
+               AM_IOS_WALK_ANC == 0 && AM_IOS_WALK_DEPTH == 1 && AM_IOS_WALK_PUBCNT == 2 && AM_IOS_WALK_INS == 3 && AM_IOS_WALK_ROOT == 4 &&
                AM_IOS_LIFE_INIT == 0 && AM_IOS_LIFE_COPY == 1 && AM_IOS_LIFE_PUB1 == 2 && AM_IOS_LIFE_RM == 3 && AM_IOS_LIFE_PUBFULL == 4 &&
                AM_IOS_CH_FIND == 0 && AM_IOS_CH_INS == 1 && AM_IOS_CH_RM == 2 && AM_IOS_CH_MV == 3 &&
                AM_IOS_NODE_FRAME == 0 && AM_IOS_NODE_PROJY == 1 && AM_IOS_NODE_SCROLL == 2 && AM_IOS_NODE_LROW == 3 &&
+               AM_IOS_NODE_P2DEF == 4 && AM_IOS_NODE_P1MUT == 5 && AM_IOS_NODE_LREV == 6 &&
                AM_IOS_PRES_HAS == 0 && AM_IOS_PRES_DUPS == 1 && AM_IOS_MISC_OPS == 0 && AM_IOS_MISC_PHDR == 1 &&
-               AM_IOS_MISC_AMMQ == 2 && AM_IOS_MISC_STICKY == 3, "LP64/selector ABI drift");
+               AM_IOS_MISC_AMMQ == 2 && AM_IOS_MISC_STICKY == 3 && AM_IOS_MISC_NOOP == 4 &&
+               sizeof(IosDlSlot) == 2056U && IOS_OFF(IosDlSlot, code_epoch, 0U) && IOS_U32(IosDlSlot, code_epoch) &&
+               IOS_OFF(IosDlSlot, len, 4U) && IOS_U16(IosDlSlot, len) && IOS_OFF(IosDlSlot, route, 6U) &&
+               IOS_U8(IosDlSlot, route[0]) && sizeof(((const IosDlSlot *)0)->route) == 2049U &&
+               IOS_OFF(IosViewportEnv, w, 0U) && IOS_I32(IosViewportEnv, w) && IOS_OFF(IosViewportEnv, h, 4U) && IOS_I32(IosViewportEnv, h) &&
+               IOS_OFF(IosViewportEnv, st, 8U) && IOS_I32(IosViewportEnv, st) && IOS_OFF(IosViewportEnv, sb, 12U) && IOS_I32(IosViewportEnv, sb) &&
+               IOS_OFF(IosViewportEnv, sl, 16U) && IOS_I32(IosViewportEnv, sl) && IOS_OFF(IosViewportEnv, sr, 20U) && IOS_I32(IosViewportEnv, sr) &&
+               IOS_OFF(IosViewportEnv, kb, 24U) && IOS_I32(IosViewportEnv, kb),
+               "LP64/selector ABI drift");
 _Static_assert(sizeof(AmIosIndexEntry) == 8U && IOS_OFF(AmIosIndexEntry, key, 0U) && IOS_U32(AmIosIndexEntry, key) &&
                IOS_OFF(AmIosIndexEntry, value, 4U) && IOS_U32(AmIosIndexEntry, value) && sizeof(PendingScroll) == 32U &&
                IOS_OFF(PendingScroll, list_id, 0U) && IOS_U32(PendingScroll, list_id) && IOS_OFF(PendingScroll, logical_scroll_y_q4, 8U) &&
@@ -131,7 +142,8 @@ _Static_assert(sizeof(ShadowNode) == 320U && sizeof(AmIosListWindow) == 72U && I
                IOS_I32(ShadowNode, y) && IOS_OFF(ShadowNode, w, 36U) && IOS_I32(ShadowNode, w) && IOS_OFF(ShadowNode, h, 40U) && IOS_I32(ShadowNode, h) &&
                IOS_OFF(ShadowNode, last_create, 44U) && IOS_U32(ShadowNode, last_create) && IOS_OFF(ShadowNode, last_frame, 48U) && IOS_U32(ShadowNode, last_frame) &&
                IOS_OFF(ShadowNode, scroll_jump_seq, 52U) && IOS_U32(ShadowNode, scroll_jump_seq) && IOS_OFF(ShadowNode, committed_text_rev, 56U) &&
-               IOS_U32(ShadowNode, committed_text_rev) && IOS_OFF(ShadowNode, last_scroll_sample_seq, 64U) && IOS_U32(ShadowNode, last_scroll_sample_seq) &&
+               IOS_U32(ShadowNode, committed_text_rev) && IOS_OFF(ShadowNode, local_text_rev, 60U) && IOS_U32(ShadowNode, local_text_rev) &&
+               IOS_OFF(ShadowNode, last_scroll_sample_seq, 64U) && IOS_U32(ShadowNode, last_scroll_sample_seq) &&
                IOS_OFF(ShadowNode, text_len, 68U) && IOS_U16(ShadowNode, text_len) && IOS_OFF(ShadowNode, native_kind_len, 70U) &&
                IOS_U8(ShadowNode, native_kind_len) && IOS_OFF(ShadowNode, has_frame, 72U) && IOS_BOOL(ShadowNode, has_frame) &&
                IOS_OFF(ShadowNode, owns_children, 73U) && IOS_BOOL(ShadowNode, owns_children) && IOS_OFF(ShadowNode, reparented, 74U) &&
@@ -152,8 +164,12 @@ _Static_assert(sizeof(ShadowNode) == 320U && sizeof(AmIosListWindow) == 72U && I
                IOS_U32(AmIosListWindow, jump_seq) && IOS_OFF(AmIosListWindow, bind_incarnation, 64U) && IOS_U64(AmIosListWindow, bind_incarnation),
                "ShadowNode/ListWindow ABI drift");
 _Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_MEASURE_ENV == -15 &&
-               AM_ERR_EPOCH_EXHAUSTED == -18 && AM_IOS_ERR_UNSUPPORTED == -100 && AM_EV_TAP == 2 && AM_EV_SCROLL == 6 &&
-               AM_EV_KIND_MAX_UI == 18 && AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 &&
+               AM_ERR_EPOCH_EXHAUSTED == -18 && AM_ERR_BUSY == -21 && AM_IOS_ERR_UNSUPPORTED == -100 && AM_IOS_ERR_STALE_EVENT == -102 &&
+               AM_EV_TAP == 2 && AM_EV_TEXT_CHANGE == 4 && AM_EV_TOGGLE == 5 && AM_EV_SCROLL == 6 && AM_EV_REFRESH == 12 &&
+               AM_EV_PAN == 16 && AM_EV_NATIVE_EVENT == 18 && AM_EV_KIND_MAX_UI == 18 && AM_EV_FLAG_REQUEST_RESET == 1U &&
+               AM_GEST_PHASE_BEGIN == 0 && AM_GEST_PHASE_CANCEL == 3 && AM_NATIVE_EVENT_STR_MAX == 4096U &&
+               AM_SCALE_Q4_MIN == 16 && AM_SCALE_Q4_MAX == 128 && AM_ROLLOVER_LIMIT == 0xFFFFFF00U &&
+               AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 && AM_VIEW_TOGGLE == 10 &&
                AM_VIEW_NATIVE == 12 && IOS_NODE_EMPTY == 13 && AM_BP_SET_PROP_I32 == 8 && AM_BP_SET_PROP_STR == 9 &&
                AM_BP_UNSET_PROP == 10 && AM_BP_BIND_EVENT == 11 && AM_BP_LIST_WINDOW == 13 && AM_BP_SCROLL_TO == 14 &&
                AM_BP_SCROLL_RESTORE == 15 && AM_PROP_TEXT_REV == 13 && AM_PROP_FIELD_ID == 16 && AM_PROP_SCROLL_CONTENT_H == 17 &&
@@ -161,14 +177,16 @@ _Static_assert(AM_OK == 0 && AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM
                AM_IOS_MAX_PRESENT_DEPTH == 8U && AM_MAX_TREE_DEPTH == 256U && AM_MAX_CHILDREN == 65536U && AM_MAX_LAZY_TOTAL == 16777216U &&
                AM_LAZY_ITEM_H_MIN == 16 && AM_LAZY_ITEM_H_MAX == 65536 && AM_MAX_LAZY_ROWS == 256U &&
                AM_WINDOW_SPAN_MAX_PX * INT64_C(256) == INT64_C(536870912) && AM_PHYS_SCROLL_MAX_PX * INT64_C(256) == INT64_C(1073741824) &&
-               AM_Q4_COORD_MIN == -536870912 && AM_Q4_COORD_MAX == 536870911 && AM_AMMQ_HDR_SIZE == 24U && AM_AMMR_HDR_SIZE == 24U &&
-               AM_MAGIC_AMMQ == 0x514D4D41U && AM_PROTO_VERSION == 1U && AM_MAX_MEASURE_BATCH == 512U &&
+               AM_Q4_COORD_MIN == -536870912 && AM_Q4_COORD_MAX == 536870911 && AM_AMBP_HDR_SIZE == 20U &&
+               AM_AMEV_HDR_SIZE == 20U && AM_AMEV_REC_HDR_SIZE == 44U && AM_AMMQ_HDR_SIZE == 24U && AM_AMMR_HDR_SIZE == 24U &&
+               AM_MAGIC_AMBP == 0x50424D41U && AM_MAGIC_AMEV == 0x56454D41U && AM_MAGIC_AMMQ == 0x514D4D41U && AM_MAGIC_AMMR == 0x524D4D41U &&
+               AM_PROTO_VERSION == 1U && AM_MAX_MEASURE_BATCH == 512U &&
                AM_VARLIST_COORD_MAX == INT64_C(70368744177664) && AM_PRIM_MAX_EXTENT_Q4 == INT64_C(1000000000) &&
                AM_ROLE_CHILD == 2 && AM_ROLE_DETACHED_NEW == 4, "Protocol constant ABI drift");
 
 /* Zero-code ELF .hidden directives keep internal call-leaf helpers out of .dynsym with 0 stubs. */
 #if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
-__asm__(".hidden am_ios_s_index_get\n.hidden am_ios_s_pending_rm\n.hidden am_ios_s_sat_add\n");
+__asm__(".hidden am_ios_s_index_get\n.hidden am_ios_s_pending_rm\n.hidden am_ios_s_sat_add\n.hidden am_ios_s_utf8_ok\n");
 #endif
 
 static bool on_owner_thread(const AmIosHost *h) {
@@ -346,15 +364,14 @@ static bool children_write(ShadowNode *n, uint32_t count) {
 }
 
 static int insert_child(ShadowTree *t, uint32_t pid, uint32_t cid, uint32_t at) {
+  int64_t m[6] = {AM_IOS_WALK_INS, pid, cid, at, t->root_id, is_present_root(t, cid)};
+  int64_t chk = am_ios_s_tree_walk(CU32P(t->nodes), CU32P(t->ids.entries), t->base ? CU32P(t->base->nodes) : NULL,
+                                   t->base ? CU32P(t->base->ids.entries) : NULL, tree_caps(t), m);
   ShadowNode *p, *c;
-  if (!stage_pair(t, pid, cid, &p, &c) || c->parent_id || cid == t->root_id || is_present_root(t, cid) ||
-      (c->frame_role != AM_ROLE_CHILD && c->frame_role != AM_ROLE_DETACHED_NEW) ||
-      at > p->child_count || p->child_count >= AM_MAX_CHILDREN || tree_walk(t, AM_IOS_WALK_ANC, cid, pid))
-    return AM_ERR_INVALID;
-  uint32_t ud = (uint32_t)tree_walk(t, AM_IOS_WALK_DEPTH, pid, 0);
-  if (ud + (uint32_t)c->subtree_h > AM_MAX_TREE_DEPTH) {
+  if (chk < 0 || !stage_pair(t, pid, cid, &p, &c)) return t->oom ? AM_ERR_OOM : AM_ERR_INVALID;
+  if (chk > 0) {
     uint32_t eh = height(t, cid, 0U);
-    if (eh > AM_MAX_TREE_DEPTH || ud + eh > AM_MAX_TREE_DEPTH) return AM_ERR_INVALID;
+    if (eh > AM_MAX_TREE_DEPTH || (uint32_t)m[1] + eh > AM_MAX_TREE_DEPTH) return AM_ERR_INVALID;
     c->subtree_h = (uint16_t)eh;
   }
   if (!children_write(p, p->child_count + 1U)) return AM_ERR_OOM;
@@ -408,10 +425,10 @@ static int validate_identity(ShadowTree *t, IosIndex *m, const IosIndex *base, u
 }
 static int64_t projected_y(const ShadowNode *p, int32_t y) { return am_ios_s_node_op(NULL, CU32P(p), y, AM_IOS_NODE_PROJY); }
 static int validate_final(const AmIosHost *host, ShadowTree *t) {
-  const ShadowNode *root = t->root_id ? node_find_c(t, t->root_id) : NULL;
-  if (t->root_id && (!root || root->parent_id)) return AM_ERR_INVALID;
-  if (am_ios_s_check_present(CU32P(t->present), t->present_count, t->root_id, AM_IOS_PRES_DUPS) != 0) return AM_ERR_INVALID;
-  for (uint32_t i = 0; i < t->present_count; ++i) { const ShadowNode *n = node_find_c(t, t->present[i].root_id); if (!n || n->parent_id) return AM_ERR_INVALID; }
+  if (tree_walk(t, AM_IOS_WALK_ROOT, t->root_id, 0) != 0 ||
+      am_ios_s_check_present(CU32P(t->present), t->present_count, t->root_id, AM_IOS_PRES_DUPS) != 0) return AM_ERR_INVALID;
+  for (uint32_t i = 0; i < t->present_count; ++i)
+    if (!t->present[i].root_id || tree_walk(t, AM_IOS_WALK_ROOT, t->present[i].root_id, 0) != 0) return AM_ERR_INVALID;
   int64_t s_phys = am_lazy_phys_surface_q4(host->display_scale_q4);
   for (uint32_t i = 0; i < t->count; ++i) {
     ShadowNode *n = &t->nodes[i]; int rc = AM_OK;
@@ -446,16 +463,13 @@ static int flush_frame_run(ShadowTree *cand, const AmBpOp *ops, uint32_t first, 
 static int pass1_prop(ShadowTree *cand, AmBpOp *decoded) {
   const AmBpOp op = *decoded; const ShadowNode *v = node_find_c(cand, op.node_id);
   if (!v) return AM_ERR_INVALID;
-  bool mut = (v->kind == AM_VIEW_SCROLL_VIEW && op.prop_id == AM_PROP_SCROLL_CONTENT_H && op.op != AM_BP_SET_PROP_STR) ||
-             (v->kind == AM_VIEW_TEXT_FIELD && ((op.op == AM_BP_SET_PROP_I32 && (op.prop_id == AM_PROP_FIELD_ID || op.prop_id == AM_PROP_TEXT_REV)) ||
-                                                (op.op == AM_BP_SET_PROP_STR && op.prop_id == AM_PROP_TEXT))) ||
-             (v->kind == AM_VIEW_NATIVE && op.op == AM_BP_SET_PROP_STR && op.prop_id == AM_PROP_NATIVE_KIND && !v->native_kind_len);
+  uint32_t op_pid = (uint32_t)op.op | ((uint32_t)op.prop_id << 16);
+  bool mut = am_ios_s_node_op(U32P((uintptr_t)v), NULL, op_pid, AM_IOS_NODE_P1MUT) != 0;
   ShadowNode *n = mut ? node_stage(cand, op.node_id) : NULL;
   if (mut && !n) return AM_ERR_OOM;
   uint32_t def_sch = (op.op == AM_BP_UNSET_PROP && op.prop_id == AM_PROP_SCROLL_CONTENT_H) ? (uint32_t)am_prop_i32_default(op.prop_id) : 0U;
   int64_t r = am_ios_s_pass1_prop(mut ? U32P(n) : U32P((uintptr_t)v), op.op == AM_BP_SET_PROP_STR ? op.str : NULL,
-                                  op.op == AM_BP_SET_PROP_STR ? (int64_t)op.str_len : 0,
-                                  U64P((uint32_t)op.op | ((uint32_t)op.prop_id << 16), def_sch), op.i32);
+                                  op.op == AM_BP_SET_PROP_STR ? (int64_t)op.str_len : 0, U64P(op_pid, def_sch), op.i32);
   if (r < 0) return (int)r;
   if (r > 0) { decoded->a = (uint32_t)(n - cand->nodes) + 1U; if (op.op == AM_BP_SET_PROP_STR) n->text = op.str; }
   return AM_OK;
@@ -538,23 +552,20 @@ static int pass2_deferred(AmIosHost *host, const ShadowTree *cand, bool may_have
   for (uint32_t i = 0; i < cand->count && rc == AM_OK; ++i) {
     const ShadowNode *n = &cand->nodes[i];
     if (n->kind == IOS_NODE_EMPTY) continue;
-    if (n->saw_text) {
+    const ShadowNode *parent = may_have_lazy ? node_find_c(cand, n->parent_id) : NULL;
+    const ShadowNode *old = (may_have_lazy && !n->last_frame && cand->base) ? node_find_c(cand->base, n->node_id) : NULL;
+    const ShadowNode *op = old ? node_find_c(cand->base, old->parent_id) : NULL;
+    int64_t dm = am_ios_s_node_op(U32P((uintptr_t)n), CU32P(parent), (may_have_lazy ? 1 : 0) | ((op && op->kind == AM_VIEW_LAZY_LIST) ? 2 : 0), AM_IOS_NODE_P2DEF);
+    if (dm & 1) {
       rc = callback_result(host, host->ops.set_prop_str(host->ops_ctx, n->node_id, AM_PROP_TEXT, n->text, n->text_len));
       if (rc == AM_OK) rc = callback_result(host, host->ops.set_prop_i32(host->ops_ctx, n->node_id, AM_PROP_TEXT_REV, am_u32_to_i32(n->committed_text_rev)));
     }
-    if (rc == AM_OK && n->saw_list_window) {
+    if (rc == AM_OK && (dm & 2)) {
       rc = callback_result(host, host->ops.list_window(host->ops_ctx, n->node_id, &n->list));
       for (uint32_t c = 0; c < n->child_count && rc == AM_OK; ++c) rc = project_frame(host, node_find_c(cand, n->children[c]), n);
     }
-    if (rc == AM_OK && n->saw_scroll_to)
-      rc = callback_result(host, host->ops.scroll_to(host->ops_ctx, n->node_id, n->scroll_target_y_q4, n->scroll_jump_seq, n->list.bind_incarnation, n->scroll_restore));
-    if (rc != AM_OK || !may_have_lazy || !n->has_frame || (!n->last_frame && !n->reparented)) continue;
-    const ShadowNode *parent = node_find_c(cand, n->parent_id);
-    if (parent && parent->kind == AM_VIEW_LAZY_LIST) { if (!parent->saw_list_window) rc = project_frame(host, n, parent); }
-    else if (!n->last_frame && cand->base) {
-      const ShadowNode *old = node_find_c(cand->base, n->node_id), *op = old ? node_find_c(cand->base, old->parent_id) : NULL;
-      if (op && op->kind == AM_VIEW_LAZY_LIST) rc = project_frame(host, n, NULL);
-    }
+    if (rc == AM_OK && (dm & 4)) rc = callback_result(host, host->ops.scroll_to(host->ops_ctx, n->node_id, n->scroll_target_y_q4, n->scroll_jump_seq, n->list.bind_incarnation, n->scroll_restore));
+    if (rc == AM_OK && (dm & 24)) rc = project_frame(host, n, (dm & 8) ? parent : NULL);
   }
   return rc;
 }
@@ -604,7 +615,8 @@ static int measure_once(AmIosHost *host, const AmMeasureEnvelope *m, AmPatchEnve
   if (cnt64 < 0) return (int)cnt64;
   uint32_t count = (uint32_t)cnt64; size_t qp = AM_AMMQ_HDR_SIZE, bytes = AM_AMMR_HDR_SIZE + (size_t)count * 12U;
   uint8_t *r = (uint8_t *)ios_calloc(bytes, 1U); if (!r) return AM_ERR_OOM;
-  am_ammr_write_header(r, bytes, am_rd_u16(q + 6), m->pending_token, host->measure_env_gen, count);
+  int64_t rhdr[4] = {am_rd_u16(q + 6), (int64_t)m->pending_token, host->measure_env_gen, count};
+  (void)am_ios_s_ammq_op(r, (int64_t)bytes, NULL, 0, -1000, rhdr);
   int rc = AM_OK;
   for (uint32_t i = 0; i < count && rc == AM_OK; ++i) {
     int64_t mf[7] = {0}, nqp = am_ios_s_ammq_op(NULL, 0, q, (int64_t)m->ammq_len, (int64_t)qp, mf);
@@ -717,33 +729,28 @@ static int ensure_ambs_gate(AmIosHost *h, bool need_buf) {
   }
   return AM_OK;
 }
-static int direct_apply_guard(AmIosHost *h, bool *nr, bool ok) {
+static int ios_apply_patch_entry(AmIosHost *h, const AmPatchEnvelope *e, const uint8_t *ch, size_t len, bool *nr, int kind) {
   int rc = owner_status(h); if (rc != AM_OK) return rc;
+  if (kind == 0 && h->ambs_gate_active) kind = 1;
   if (nr) *nr = false;
-  return !ok ? AM_ERR_INVALID : (h->apply_in_progress ? AM_ERR_BUSY : AM_OK);
-}
-static int run_apply_window(AmIosHost *h, const AmPatchEnvelope *e, bool *nr, int gm, uint32_t ep, uint32_t seq) {
-  h->apply_in_progress = true; int rc = apply_patch_locked(h, e, nr, false);
-  if (gm == 1 && rc == AM_OK) rc = am_ambs_gate_commit_direct(&h->ambs_gate, ep, seq);
-  else if (gm == 2) { if (rc == AM_OK) rc = am_ambs_gate_commit_ambs(&h->ambs_gate, ep, seq); else am_ambs_gate_abort_inflight(&h->ambs_gate); }
+  bool ok = kind == 0 ? true : (kind == 1 ? (e && e->patch_bytes) : (ch && len && len <= 65536U + AM_AMBS_HDR_SIZE));
+  if (!ok) return AM_ERR_INVALID;
+  if (h->apply_in_progress) return AM_ERR_BUSY;
+  uint32_t ep = 0U, seq = 0U, bl = 0U; const uint8_t *bp = NULL; AmPatchEnvelope aenv = {0};
+  if (kind > 0 && (rc = ensure_ambs_gate(h, kind == 2)) != AM_OK) return rc;
+  if (kind == 1 && (rc = am_ambs_gate_admit_direct(&h->ambs_gate, e->patch_bytes, e->patch_len, &ep, &seq)) != AM_OK) return rc;
+  if (kind == 2) {
+    if ((rc = am_ambs_gate_feed_chunk(&h->ambs_gate, ch, (uint32_t)len, &bp, &bl, &ep, &seq)) != AM_OK) return rc;
+    aenv.patch_bytes = bp; aenv.patch_len = bl; e = &aenv;
+  }
+  h->apply_in_progress = true; rc = apply_patch_locked(h, e, nr, false);
+  if (kind == 1 && rc == AM_OK) rc = am_ambs_gate_commit_direct(&h->ambs_gate, ep, seq);
+  else if (kind == 2) { if (rc == AM_OK) rc = am_ambs_gate_commit_ambs(&h->ambs_gate, ep, seq); else am_ambs_gate_abort_inflight(&h->ambs_gate); }
   h->apply_in_progress = false; if (h->deferred_destroy) destroy_now(h); return rc;
 }
-int am_ios_host_apply_patch_gated(AmIosHost *h, const AmPatchEnvelope *e, bool *nr) {
-  int rc = direct_apply_guard(h, nr, e && e->patch_bytes); uint32_t ep = 0U, seq = 0U;
-  if (rc != AM_OK || (rc = ensure_ambs_gate(h, false)) != AM_OK || (rc = am_ambs_gate_admit_direct(&h->ambs_gate, e->patch_bytes, e->patch_len, &ep, &seq)) != AM_OK) return rc;
-  return run_apply_window(h, e, nr, 1, ep, seq);
-}
-int am_ios_host_apply_ambs_chunk(AmIosHost *h, const uint8_t *ch, size_t len, bool *nr) {
-  int rc = direct_apply_guard(h, nr, ch && len && len <= 65536U + AM_AMBS_HDR_SIZE);
-  const uint8_t *bp = NULL; uint32_t bl = 0U, ep = 0U, seq = 0U;
-  if (rc != AM_OK || (rc = ensure_ambs_gate(h, true)) != AM_OK || (rc = am_ambs_gate_feed_chunk(&h->ambs_gate, ch, (uint32_t)len, &bp, &bl, &ep, &seq)) != AM_OK) return rc;
-  AmPatchEnvelope env = {.patch_bytes = bp, .patch_len = bl}; return run_apply_window(h, &env, nr, 2, ep, seq);
-}
-int am_ios_host_apply_patch(AmIosHost *h, const AmPatchEnvelope *e, bool *nr) {
-  int rc = owner_status(h); if (rc != AM_OK) return rc;
-  if (h->ambs_gate_active) return am_ios_host_apply_patch_gated(h, e, nr);
-  return (rc = direct_apply_guard(h, nr, true)) != AM_OK ? rc : run_apply_window(h, e, nr, 0, 0U, 0U);
-}
+int am_ios_host_apply_patch(AmIosHost *h, const AmPatchEnvelope *e, bool *nr) { return ios_apply_patch_entry(h, e, NULL, 0U, nr, 0); }
+int am_ios_host_apply_patch_gated(AmIosHost *h, const AmPatchEnvelope *e, bool *nr) { return ios_apply_patch_entry(h, e, NULL, 0U, nr, 1); }
+int am_ios_host_apply_ambs_chunk(AmIosHost *h, const uint8_t *ch, size_t len, bool *nr) { return ios_apply_patch_entry(h, NULL, ch, len, nr, 2); }
 static int varlist_ready(const AmIosHost *h) { int rc = owner_status(h); return rc != AM_OK ? rc : (h->varlist_inited ? AM_OK : AM_ERR_INVALID); }
 int am_ios_host_varlist_init(AmIosHost *h, uint32_t count, int32_t default_h_q4) {
   int rc = owner_status(h); if (rc != AM_OK) return rc;
@@ -776,12 +783,9 @@ static int finish_turn_locked(AmIosHost *h, int rc, AmPatchEnvelope *p, AmMeasur
     if ((rc = measure_once(h, m, p, m)) < 0) { am_app_abort(h->app, tok, AM_ABORT_VALIDATION); return rc; }
   }
   if (rc != AM_STATUS_PATCH_PENDING) return rc;
-  if (p->patch_len == AM_AMBP_HDR_SIZE && p->consumed_count) {
-    PatchHeader ph;
-    if (am_ambp_parse_header(p->patch_bytes, p->patch_len, &ph.flags, &ph.epoch, &ph.seq, &ph.count) == AM_OK &&
-        !ph.flags && !ph.count && ph.epoch == am_app_committed_view_epoch(h->app) && ph.seq == am_app_committed_frame_seq(h->app))
-      return am_app_commit(h->app, p->pending_token);
-  }
+  if (am_ios_s_validate_misc(p->patch_bytes, p->patch_bytes ? (int64_t)p->patch_len : 0, am_app_committed_view_epoch(h->app),
+                             am_app_committed_frame_seq(h->app), p->consumed_count, AM_IOS_MISC_NOOP) != 0)
+    return am_app_commit(h->app, p->pending_token);
   bool reset = false; int ar = apply_patch_locked(h, p, &reset, true);
   if (ar != AM_OK) am_app_abort(h->app, p->pending_token, reset ? AM_ABORT_HOST_RESET : AM_ABORT_VALIDATION);
   else pending_retire(h, p->committed_scroll_acks, p->committed_scroll_ack_count, AM_IOS_PEND_ACKS);
@@ -802,8 +806,8 @@ static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p, AmMeasureEnvelo
   tape_note_turn(h, rc, out);
 #endif
   if (out == AM_OK && origin && origin->kind == AM_EV_TEXT_CHANGE && h->committed_view_epoch == (uint32_t)origin->arg3) {
-    ShadowNode *n = node_local(&h->live, origin->target_node_id); uint32_t rev = (uint32_t)origin->arg1;
-    if (n && n->kind == AM_VIEW_TEXT_FIELD && rev > n->local_text_rev) n->local_text_rev = rev;
+    ShadowNode *n = node_local(&h->live, origin->target_node_id);
+    if (n) (void)am_ios_s_node_op(U32P(n), NULL, (uint32_t)origin->arg1, AM_IOS_NODE_LREV);
   }
   if (h->pending_w3_env) { h->pending_w3_env = false; if (out == AM_OK) { h->w3_env = h->pend_w3_env; h->w3_has_env = true; } else h->display_scale_q4 = h->prev_scale_q4; }
   if (h->pending_scale_rollback) { h->pending_scale_rollback = false; if (out != AM_OK) h->display_scale_q4 = h->prev_scale_q4; }
@@ -822,24 +826,28 @@ static int step_raw(AmIosHost *h, const uint8_t *b, size_t n, const AmEvRec *ori
 int am_ios_host_step_raw(AmIosHost *h, const uint8_t *b, size_t n) { return step_raw(h, b, n, NULL); }
 
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
-static int hot_reload_simple(AmIosHost *h, const uint8_t *b, size_t n, const uint8_t *vp, size_t vn, bool diff) {
-  int rc = host_ready_guard(h, b != NULL); if (rc != AM_OK) return rc;
+/* Unified dev hot-reload & tape-replay turn runner: kind 0=reload, 1=diff, 2=auth, 3=live, 4=tape_replay. */
+static int run_dev_reload(AmIosHost *h, int kind, const uint8_t *b, size_t n, const uint8_t *vp, size_t vn,
+                          AmReloadAuth *a, uint8_t mac[32], uint32_t fl, void *rep) {
+  if (kind == 2 && mac) am_memset(mac, 0, 32);
+  if (kind == 4 && rep) { am_memset(rep, 0, sizeof(AmTapeReplayReport)); ((AmTapeReplayReport *)rep)->failed_turn_idx = -1; }
+  int rc = host_ready_guard(h, kind == 2 ? (a && b) : (kind == 4 ? (b && n) : (b != NULL)));
+  if (rc != AM_OK) return rc;
+  if (kind == 3 && rep) am_memset(rep, 0, sizeof(AmLiveReloadReport));
+  if (kind == 4 && (!h->dev_tape || !h->dev_tape->has_ckpt)) return AM_ERR_INVALID;
   AmPatchEnvelope p = {0}; AmMeasureEnvelope m = {0};
-  return finish_turn(h, diff ? am_app_hot_reload_diff(h->app, b, n, vp, vn, &p, &m) : am_app_hot_reload(h->app, b, n, vp, vn, &p, &m), &p, &m, NULL, true);
+  int sr = kind == 0 ? am_app_hot_reload(h->app, b, n, vp, vn, &p, &m)
+         : kind == 1 ? am_app_hot_reload_diff(h->app, b, n, vp, vn, &p, &m)
+         : kind == 2 ? am_app_hot_reload_authenticated(h->app, a, b, n, vp, vn, &p, &m, mac)
+         : kind == 3 ? am_app_hot_reload_live(h->app, b, n, NULL, 0, fl, &p, &m, (AmLiveReloadReport *)rep)
+                     : am_dev_tape_replay_reload(h->app, h->dev_tape, b, n, fl, &p, &m, (AmTapeReplayReport *)rep);
+  return finish_turn(h, sr, &p, &m, NULL, true);
 }
-int am_ios_host_hot_reload(AmIosHost *h, const uint8_t *b, size_t n, const uint8_t *vp, size_t vn) { return hot_reload_simple(h, b, n, vp, vn, false); }
-int am_ios_host_hot_reload_diff(AmIosHost *h, const uint8_t *b, size_t n, const uint8_t *vp, size_t vn) { return hot_reload_simple(h, b, n, vp, vn, true); }
-int am_ios_host_hot_reload_authenticated(AmIosHost *h, AmReloadAuth *a, const uint8_t *r, size_t rn, const uint8_t *vp, size_t vn, uint8_t mac[32]) {
-  if (mac) am_memset(mac, 0, 32);
-  int rc = host_ready_guard(h, a && r); if (rc != AM_OK) return rc;
-  AmPatchEnvelope p = {0}; AmMeasureEnvelope m = {0};
-  return finish_turn(h, am_app_hot_reload_authenticated(h->app, a, r, rn, vp, vn, &p, &m, mac), &p, &m, NULL, true);
-}
-int am_ios_host_hot_reload_live(AmIosHost *h, const uint8_t *b, size_t n, uint32_t flags, AmLiveReloadReport *rep) {
-  int rc = host_ready_guard(h, b != NULL); if (rc != AM_OK) return rc;
-  AmPatchEnvelope p = {0}; AmMeasureEnvelope m = {0}; if (rep) am_memset(rep, 0, sizeof(*rep));
-  return finish_turn(h, am_app_hot_reload_live(h->app, b, n, NULL, 0, flags, &p, &m, rep), &p, &m, NULL, true);
-}
+int am_ios_host_hot_reload(AmIosHost *h, const uint8_t *b, size_t n, const uint8_t *vp, size_t vn) { return run_dev_reload(h, 0, b, n, vp, vn, NULL, NULL, 0, NULL); }
+int am_ios_host_hot_reload_diff(AmIosHost *h, const uint8_t *b, size_t n, const uint8_t *vp, size_t vn) { return run_dev_reload(h, 1, b, n, vp, vn, NULL, NULL, 0, NULL); }
+int am_ios_host_hot_reload_authenticated(AmIosHost *h, AmReloadAuth *a, const uint8_t *r, size_t rn, const uint8_t *vp, size_t vn, uint8_t mac[32]) { return run_dev_reload(h, 2, r, rn, vp, vn, a, mac, 0, NULL); }
+int am_ios_host_hot_reload_live(AmIosHost *h, const uint8_t *b, size_t n, uint32_t fl, AmLiveReloadReport *rep) { return run_dev_reload(h, 3, b, n, NULL, 0, NULL, NULL, fl, rep); }
+int am_ios_host_tape_replay_reload(AmIosHost *h, const uint8_t *b, size_t n, uint32_t fl, AmTapeReplayReport *rep) { return run_dev_reload(h, 4, b, n, NULL, 0, NULL, NULL, fl, rep); }
 int am_ios_host_tape_start(AmIosHost *h) {
   int rc = host_ready_guard(h, true); if (rc != AM_OK) return rc;
   h->dev_tape_recording = false;
@@ -848,20 +856,9 @@ int am_ios_host_tape_start(AmIosHost *h) {
   if ((rc = am_dev_tape_checkpoint(h->dev_tape, h->app)) != AM_OK) { am_dev_tape_init(h->dev_tape); return rc; }
   h->dev_tape_recording = true; return AM_OK;
 }
-int am_ios_host_tape_stop(AmIosHost *h) {
-  int rc = owner_status(h); if (rc != AM_OK) return rc;
-  if (h->apply_in_progress) return AM_ERR_BUSY;
-  h->dev_tape_recording = false; return AM_OK;
-}
+int am_ios_host_tape_stop(AmIosHost *h) { int rc = owner_status(h); return rc != AM_OK ? rc : (h->apply_in_progress ? AM_ERR_BUSY : (h->dev_tape_recording = false, AM_OK)); }
 uint32_t am_ios_host_tape_count(const AmIosHost *h) { return on_owner_thread(h) && h->dev_tape ? h->dev_tape->turn_count : 0U; }
 bool am_ios_host_tape_recording(const AmIosHost *h) { return on_owner_thread(h) && h->dev_tape_recording; }
-int am_ios_host_tape_replay_reload(AmIosHost *h, const uint8_t *b, size_t n, uint32_t flags, AmTapeReplayReport *rep) {
-  if (rep) { am_memset(rep, 0, sizeof(*rep)); rep->failed_turn_idx = -1; }
-  int rc = host_ready_guard(h, b && n); if (rc != AM_OK) return rc;
-  if (!h->dev_tape || !h->dev_tape->has_ckpt) return AM_ERR_INVALID;
-  AmPatchEnvelope p = {0}; AmMeasureEnvelope m = {0};
-  return finish_turn(h, am_dev_tape_replay_reload(h->app, h->dev_tape, b, n, flags, &p, &m, rep), &p, &m, NULL, true);
-}
 #endif
 bool am_ios_host_is_bulk_update(const AmIosHost *h) { return on_owner_thread(h) && h->bulk_update_in_progress; }
 bool am_ios_host_is_full_reset(const AmIosHost *h) { return on_owner_thread(h) && h->full_reset_in_progress; }
