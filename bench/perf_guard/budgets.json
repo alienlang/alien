@@ -520,15 +520,15 @@
     "size.deltablue_o2_x64.rodata": 0,
     "size.deltablue_o2_x64.text": 152545,
     "size.deltablue_os_a64.bytes": 64680,
-    "size.examples_non_aln.loc": 36395,
-    "size.ext_db_mobile.loc": 19275,
-    "size.ext_ml.tu_bytes": 10364571,
-    "size.ext_ml_c.loc": 29394,
-    "size.ext_ml_cu.loc": 28267,
-    "size.ext_ml_h.loc": 211738,
+    "size.examples_non_aln.loc": 36326,
+    "size.ext_db_mobile.loc": 17961,
+    "size.ext_ml.tu_bytes": 10013897,
+    "size.ext_ml_c.loc": 29388,
+    "size.ext_ml_cu.loc": 22248,
+    "size.ext_ml_h.loc": 203171,
     "size.ext_ml_mobile.loc": 13464,
-    "size.ext_other.loc": 16585,
-    "size.ext_touch.loc": 39470,
+    "size.ext_other.loc": 14719,
+    "size.ext_touch.loc": 38351,
     "size.hello_darwin_a64.bytes": 105136,
     "size.hello_darwin_a64.const": 4786,
     "size.hello_darwin_a64.data": 1920,
@@ -670,7 +670,7 @@
     "size.tests.loc": 1618374,
     "size.tests_non_aln.loc": 28470,
     "size.tools.loc": 520280,
-    "size.tools_non_aln.loc": 18780
+    "size.tools_non_aln.loc": 18775
   },
   "profiles": [
     {
