@@ -1,0 +1,207 @@
+;;; tests/db_mobile/playground_core_suite.aln -- Pure-Alien native suite for the AlienDB Mobile playground core
+;;; modules (examples/db_mobile/playground/pg_fmt, pg_data, pg_layout, pg_view): JS-parity formatters and
+;;; toFixed(3), BigInt-wrapped ({"$bi": ...}) catalog/seed/schema JSON, PK lanes, sync policy, the O(N) BFPRT
+;;; median (including the anti-median-of-3 killer), the layout and action-id contract, every live UI patch
+;;; (results, chips, modes, notes, busy, boot, seal, SVG footprint bars, tamper, scale), and manifest validation.
+;;; Pure (--caps none --strict-types); run by playground_pages_test.aln from a temp dir beside verbatim copies of
+;;; those modules (sibling import resolution), even when DB_MOBILE_NO_WASM=1. Prints 0 when every group passes,
+;;; else the 1-based failing group index.
+
+(import json :as json)
+(import pg_fmt)
+(import pg_data)
+(import pg_view)
+
+;; Render the UI patch for view kind from state JSON text st (raw JSON, "" on malformed state or refusal).
+(def- vraw ((kind i64) (st str)) -> str
+  (let ((pr (json/parse st)))
+    (if (car pr) (view-str kind (cdr pr)) "")))
+
+;; Count non-overlapping occurrences of needle in s from index i.
+(def- count-sub ((s str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find s needle i)))
+    (if (fx< j 0) acc (count-sub s needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+;; True when every needle occurs in s.
+(def- has-all ((s str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((fx< (string-find s (car needles) 0) 0) nil)
+    (t (has-all s (cdr needles)))))
+
+;; True when no needle occurs in s.
+(def- has-none ((s str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((fx>= (string-find s (car needles) 0) 0) nil)
+    (t (has-none s (cdr needles)))))
+
+;; Number formatters keep JS edge-for-edge parity (formatBytes, latency, toFixed(3), toLocaleString).
+(def- g-format () -> bool
+  (and (equal (format-bytes-str 1536.0) "1.5 KiB") (equal (format-bytes-str 1.0e15) "953674316.41 MiB")
+       (equal (format-latency-str 0.456) "456 us") (equal (format-latency-str 2.675) "2.67 ms")
+       (equal (format-latency-str 1.0e12) "1000000000000.0 ms") (equal (format-latency-str (f64-nan)) "--")
+       (equal (fixed3-str 1.0005) "1.000") (equal (fixed3-str 0.0005) "0.001") (equal (fixed3-str 2.0625) "2.063")
+       (equal (fixed3-str 1.2345) "1.234") (equal (fixed3-str 123.4565) "123.457")
+       (equal (fixed3-str -0.0001) "-0.000") (equal (fixed3-str (f64+ 0.1 0.2)) "0.300")
+       (equal (group3 12345) "12,345") (equal (group3 -1234) "-1,234")
+       (equal (group3 -1152921504606846976) "-1,152,921,504,606,846,976")))
+
+;; Catalog, seed, and schema JSON carry exact {"$bi": "<n>"} BigInt wrappers; PK lanes and sync policy fail closed.
+(def- g-data () -> bool
+  (let ((ops (catalog-ops-json 0 30))
+        (tail (catalog-ops-json 9990 10)))
+    (and (fx= (count-sub ops "{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":" 0 0) 30)
+         (has-all ops (list (cat "[{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":{\"$bi\":\"1\"},\"values\":[{\"$bi\":\"1\"},"
+                                 "\"AlienDB Mobile OPFS Storage Engine\"")
+                            "{\"pk\":{\"$bi\":\"25\"},\"values\":[{\"$bi\":\"25\"}," "\"}]}}]"))
+         (fx= (count-sub tail "\"kind\"" 0 0) 10) (has-all tail (list "[{\"kind\"" "\"pk\":{\"$bi\":\"10000\"}"))
+         (fx< (string-find tail "\"pk\":{\"$bi\":\"9990\"}" 0) 0) (equal (catalog-ops-json 0 10001) "")
+         (equal (catalog-ops-json -1 1) "") (equal (catalog-ops-json 5 0) "[]")
+         (has-all (schema-json 0)
+                  (list "\"name\":\"catalog\"" "\"name\":\"title\",\"type\":\"str\",\"nullable\":false,\"maxBytes\":{\"$bi\":\"256\"}"))
+         (has-all (schema-json 1) (list "[{\"id\":{\"$bi\":\"1\"},\"name\":\"notes\",\"version\":{\"$bi\":\"1\"}" "\"syncGranularity\":\"cell\""))
+         (equal (schema-json 3) "") (equal (replica-seeds-json 2) "")
+         (has-all (replica-seeds-json 1) (list "\"pk\":{\"$bi\":\"1\"}" "\"pk\":{\"$bi\":\"3\"},\"values\":[{\"$bi\":\"3\"},\"Bench Targets (Offline B)\""))
+         (equal (pg-recover-pk-lane-a 1152921504606846973) 1152921504606846974)
+         (equal (pg-recover-pk-lane-a 1152921504606846974) -1) (equal (pg-recover-pk-lane-a 5) 100)
+         (equal (pg-recover-pk-lane-a 101) 102) (fx= (pg-sync-next-budget 16 128 120) 8)
+         (fx= (pg-sync-next-budget 16 4 9) 1) (fx= (pg-sync-status-code 1 2 1) 2)
+         (fx= (pg-sync-status-code 0 2 1) 1) (fx= (pg-sync-status-code 0 1 1) 0))))
+
+;; Fill v[i..] from list xs.
+(def- fvec ((xs (list f64)) (v !f64-vec) (i i64)) -> !f64-vec
+  (if (null xs) v (fvec (cdr xs) (f64-vec-set v i (car xs)) (fx+ i 1))))
+
+;; Fill the 4,096-lane anti-median-of-3 killer sequence (pairs 2i / 2i+1 swapped across halves at odd i).
+(def- killer! ((v !f64-vec) (i i64)) -> !f64-vec
+  (if (fx>= i 2048)
+    v
+    (let* ((odd (fx= (fxmod i 2) 1))
+           (a (f64 (if odd (fx+ (fx* i 2) 1) (fx* i 2))))
+           (b (f64 (if odd (fx* i 2) (fx+ (fx* i 2) 1))))
+           ((v1 !f64-vec) (f64-vec-set v i a)))
+      (killer! (f64-vec-set v1 (fx+ 2048 i) b) (fx+ i 1)))))
+
+;; BFPRT upper median: even counts, all-equal lanes, count bounds, and the 4,096-lane killer sequence.
+(def- g-median () -> bool
+  (and (f64= (median-f64-vec (fvec (list 9.0 1.0 5.0 3.0) (f64-vec-make 4 0.0) 0) 4) 5.0)
+       (f64= (median-f64-vec (fvec (list 7.0 7.0 7.0 7.0 7.0) (f64-vec-make 5 0.0) 0) 5) 7.0)
+       (not (f64= (median-f64-vec (f64-vec-make 4 1.0) 0) (median-f64-vec (f64-vec-make 4 1.0) 0)))
+       (not (f64= (median-f64-vec (f64-vec-make 4 1.0) 5) 1.0))
+       (f64= (median-f64-vec (killer! (f64-vec-make 4096 0.0) 0) 4096) 2048.0)))
+
+;; Layout contract: mount slots, ids, labels, disabled-until-boot controls, and core-owned action ids.
+(def- g-layout () -> bool
+  (let ((s (vraw 12 "{}")))
+    (and (has-all s (list "\"pg-top\":[" "\"pg-main\":[" "\"id\":\"boot-status\"" "\"id\":\"search-input\""
+                          "\"id\":\"p1-results\"" "\"id\":\"p2-results\"" "\"id\":\"rep-a-list\"" "\"id\":\"form-rep-b\""
+                          "\"id\":\"seal-form\"" "\"id\":\"p4-hex-preview\"" "\"id\":\"footprint-bars\""
+                          "\"id\":\"m-seal\"" "\"id\":\"offline-toggle\"" "\"id\":\"btn-run-bench\"" "\"t\":\"Top-k: \""
+                          "\"id\":\"btn-seal-write\",\"disabled\":\"\"" "\"id\":\"btn-tamper-test\",\"disabled\":\"\""
+                          "\"id\":\"chip-al\",\"disabled\":\"\"},\"t\":\"al\",\"a\":\"p1:al\""
+                          "\"c\":\"btn mode-btn active\"" "\"a\":\"mode:vector\"" "\"a\":\"p2:fast semantic vector index\""
+                          "\"a\":\"p1\",\"on\":\"input\"" "\"a\":\"p2\",\"on\":\"input\"" "\"a\":\"add:A\",\"on\":\"submit\""
+                          "\"a\":\"write\",\"on\":\"submit\"" "\"a\":\"seal\",\"on\":\"change\"" "\"a\":\"sync\""
+                          "\"a\":\"reset\"" "\"a\":\"scale\"" "\"a\":\"tamper\"" "\"a\":\"bench\""))
+         (fx< (string-find s "data-" 0) 0) (equal (vraw 13 "{}") ""))))
+
+;; Panel 1/2 result patches: echo, latency, toFixed(3) scores, empty state, chip/mode classes, and no value writes.
+(def- g-results () -> bool
+  (let ((p1 (vraw 2 (cat "{\"query\":\"al\",\"totalReturned\":1,\"latencyMs\":0.5,\"set\":true,\"hits\":[{\"pk\":\"7\","
+                         "\"score\":1.0005,\"title\":\"T\",\"category\":\"C\",\"summary\":\"S\"}]}")))
+        (empty (vraw 2 "{\"query\":\"\",\"totalReturned\":0,\"latencyMs\":0,\"hits\":[]}"))
+        (p2 (vraw 3 "{\"mode\":\"vector\",\"query\":\"q\",\"set\":true,\"latencyMs\":1,\"hits\":[{\"score\":2.0625}]}")))
+    (and (has-all p1 (list "\"p1-query-echo\":\"\\\"al\\\"\"" "\"p1-latency\":\"500 us\"" "\"t\":\"BM25 1.000\""
+                           "\"t\":\"[C] #7 -- S\"" "\"chip-al\":\"chip active\"" "\"chip-wasm\":\"chip\""))
+         (has-all empty (list "\"p1-query-echo\":\"(empty)\"" "\"c\":\"result-empty\""))
+         (has-none (cat p1 empty) (list "\"v\":" "\"value\":"))
+         (has-none empty (list "chip active"))
+         (has-all p2 (list "\"p2-mode-label\":\"Vector ANN (HNSW)\""
+                           "\"mode-vector\":\"btn mode-btn active\"" "\"mode-hybrid\":\"btn mode-btn\""
+                           "\"t\":\"HNSW 2.063\""))
+         (equal (vraw 3 "{\"mode\":\"nope\",\"hits\":[]}") ""))))
+
+;; Replica note chunks, busy labels, scale progress, boot enablement, and tamper verdicts.
+(def- g-state () -> bool
+  (let ((notes (vraw 4 (cat "{\"w\":\"A\",\"offset\":100,\"total\":101,\"notes\":[{\"pk\":\"5\",\"title\":\"t\","
+                            "\"body\":\"b\",\"author\":\"Replica A\"}]}")))
+        (boot (vraw 6 (cat "{\"storageMode\":\"In-Memory Fallback\",\"isOpfs\":false,\"fallbackReason\":\"timeout\","
+                           "\"docCount\":12345,\"vecCount\":9}"))))
+    (and (has-all notes (list "\"na\":{\"rep-a-list\":[" "\"rep-a-count\":\"101 notes\"" "\"a\":\"edit:A:100\""))
+         (equal (vraw 7 "{\"id\":\"btn-sync-replicas\",\"on\":true}")
+                "{\"t\":{\"btn-sync-replicas\":\"Syncing...\"},\"d\":{\"btn-sync-replicas\":true}}")
+         (equal (vraw 7 "{\"id\":\"btn-sync-replicas\",\"on\":false,\"paused\":true}")
+                "{\"t\":{\"btn-sync-replicas\":\"Resume Sync (ADMC v1)\"},\"d\":{\"btn-sync-replicas\":false}}")
+         (equal (vraw 7 "{\"id\":\"btn-scale-10k\",\"on\":false,\"keep\":true}") "{}")
+         (has-all boot (list "\"storage-badge\":\"In-Memory Fallback (timeout)\"" "\"t-doc-count\":\"12,345\""
+                             "\"btn-scale-10k\":true" "\"search-input\":false" "\"chip-vector\":false"
+                             "\"hchip-3\":false" "\"storage-badge\":\"pill pill-warn\""))
+         (has-all (vraw 9 "{\"done\":-1152921504606846976,\"total\":-1234}")
+                  (list "\"t-doc-count\":\"-1,152,921,504,606,846,976 / -1,234\""))
+         (has-all (vraw 10 "{\"rejected\":true,\"code\":\"auth-failed\"}") (list "PASS: Rejected (auth-failed)"))
+         (has-all (vraw 10 "{\"rejected\":false,\"code\":\"unexpected-accept\",\"message\":\"\"}")
+                  (list "\"p4-tamper-status\":\"FAIL: unexpected-accept\"")))))
+
+;; Return a minimal valid playground manifest JSON (fake digests) with a 4-entry gzip -9 scorecard (sql.js = sqljs).
+(def- manifest-json ((sqljs str)) -> str
+  (let ((sha "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    (cat "{\"schema\":\"alien.db_mobile.playground.v1\",\"assets\":{},\"modules\":{"
+         "\"profile_full\":{\"file\":\"profile_full.wasm\",\"bytes\":10,\"gzip9_bytes\":300,\"sha256\":\"" sha "\"},"
+         "\"profile_seal\":{\"file\":\"profile_seal.wasm\",\"bytes\":10,\"gzip9_bytes\":50,\"sha256\":\"" sha "\"},"
+         "\"playground_core\":{\"file\":\"playground_core.wasm\",\"bytes\":10,\"sha256\":\"" sha "\"}},"
+         "\"scorecard\":{\"local_gzip9_bytes\":100,\"core_gzip9_bytes\":120,\"search_gzip9_bytes\":150,"
+         "\"sqljs_gzip9_bytes\":" sqljs "}}")))
+
+;; Seal patches: badge and controls, single tamper member, overflow-safe SVG footprint bars (2^51 B sql.js still
+;; scales to width 1000), and no fabricated sizes.
+(def- g-seal () -> bool
+  (let ((seal (vraw 1 (cat "{\"on\":false,\"loaded\":2048,\"gz\":0,\"m\":" (manifest-json "400") "}")))
+        (huge (vraw 1 (cat "{\"on\":false,\"m\":" (manifest-json "2251799813685248") "}")))
+        (bare (vraw 1 "{\"on\":false,\"tamper\":\"X\"}")))
+    (and (has-all seal (list "\"p4-module-badge\":\"Paused (2.0 KiB cached)\"" "\"seal-controls\":true"
+                             "\"t\":\"AlienDB local (75% smaller vs sql.js)\""
+                             (cat "{\"g\":\"svg\",\"ns\":\"svg\",\"c\":\"bar-svg\",\"at\":{\"viewBox\":\"0 0 1000 12\","
+                                  "\"preserveAspectRatio\":\"none\",\"aria-hidden\":\"true\"},\"k\":[{\"g\":\"rect\","
+                                  "\"c\":\"bar-track\",\"at\":{\"width\":\"1000\",\"height\":\"12\",\"rx\":\"6\"}},"
+                                  "{\"g\":\"rect\",\"c\":\"bar-fill\",\"at\":{\"width\":\"250\"")
+                             "\"c\":\"bar-fill bar-fill-sqljs\",\"at\":{\"width\":\"1000\""
+                             "\"c\":\"bar-fill bar-fill-seal\",\"at\":{\"width\":\"0\""))
+         (has-all huge (list "\"c\":\"bar-fill bar-fill-sqljs\",\"at\":{\"width\":\"1000\""
+                             "\"c\":\"bar-fill\",\"at\":{\"width\":\"1\""))
+         (fx= (count-sub seal "\"c\":\"bar-row\"" 0 0) 6) (fx= (count-sub bare "\"p4-tamper-status\"" 0 0) 1)
+         (has-all bare (list "Verified Wasm footprint manifest unavailable."))
+         (has-none bare (list "500942" "336384" "235220" "322851" "434980" "90000")))))
+
+;; True when JSON text s parses into a valid playground manifest document.
+(def- manifest-ok ((s str)) -> bool
+  (let ((pr (json/parse s)))
+    (and (car pr) (valid-manifest-doc-p (cdr pr)))))
+
+;; Manifest validation accepts the fixture and rejects a wrong schema, a missing core module, and a bad digest.
+(def- g-manifest () -> bool
+  (let ((ok (manifest-json "400")))
+    (and (manifest-ok ok)
+         (not (manifest-ok (s-replace ok "alien.db_mobile.playground.v1" "wrong")))
+         (not (manifest-ok (s-replace ok "\"playground_core\":" "\"other_core\":")))
+         (not (manifest-ok (s-replace ok "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"profile_seal"
+                                      "AAAA\"},\"profile_seal")))
+         (not (manifest-ok "[]")))))
+
+;; Replace the first occurrence of old in s with rep (s unchanged when absent).
+(def- s-replace ((s str) (old str) (rep str)) -> str
+  (let ((i (string-find s old 0)))
+    (if (fx< i 0) s (cat (sub s 0 i) rep (sub s (fx+ i (len old)) (len s))))))
+
+;; Run every group, returning 0 or the 1-based index of the first failing group.
+(def main () -> i64
+  (cond
+    ((not (g-format)) 1)
+    ((not (g-data)) 2)
+    ((not (g-median)) 3)
+    ((not (g-layout)) 4)
+    ((not (g-results)) 5)
+    ((not (g-state)) 6)
+    ((not (g-seal)) 7)
+    ((not (g-manifest)) 8)
+    (t 0)))

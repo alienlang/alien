@@ -1,0 +1,261 @@
+;;; examples/db_mobile/playground/pg_data.aln -- Pure-Alien deterministic data and policy for the AlienDB Mobile
+;;; playground core: catalog corpus write ops, replica seed ops, and table schemas as JSON whose BigInt fields are
+;;; exact {"$bi": "<digits>"} objects revived by the JS bridge, parity-lane PK recovery, sync round budgets and
+;;; outcome codes, and the guaranteed worst-case O(N) BFPRT upper median.
+
+(module pg_data
+  (export catalog-ops-json replica-seeds-json schema-json pg-recover-pk-lane-a pg-sync-next-budget
+          pg-sync-status-code median-f64-vec)
+  (import pg_fmt)
+
+  ;; One catalog document entry (flagship or synthetic).
+  (struct FlagshipDoc
+    (title str)
+    (category str)
+    (summary str)
+    (pop i64))
+
+  ;; Return the 24 flagship catalog entries as FlagshipDoc records.
+  (def- flagship-docs () -> (vec FlagshipDoc)
+    (vec
+      (make-flagshipdoc "AlienDB Mobile OPFS Storage Engine" "Storage"
+           "Local-first mobile database with OPFS SyncAccessHandle, dual manifest slots, and CRC32C crash recovery." 995)
+      (make-flagshipdoc "Wasm32 Zero-Import Runtime Core" "Wasm"
+           "Freestanding wasm32 library compiled without Emscripten or host imports for compact browser cold boot." 988)
+      (make-flagshipdoc "ADMC v1 Merkle-Tree CRDT Sync" "Sync"
+           "Cell-level Last-Write-Wins CRDT reconciliation using compact Merkle prefix trees and bounded wire round trips." 984)
+      (make-flagshipdoc "ADME v1 Authenticated Encryption Seal" "Security"
+           "Pay-as-you-go XChaCha20-Poly1305 encryption for offline encrypted sync envelopes via lazy profile_seal.wasm." 980)
+      (make-flagshipdoc "HNSW 32-Dim Cosine Vector Sidecar" "Vector"
+           "Fast semantic vector index using Hierarchical Navigable Small World ANN graph and ADMV snapshots." 976)
+      (make-flagshipdoc "Instant Keystroke BM25 Prefix Index" "Search"
+           "Sub-millisecond pref12 prefix index fused with BM25 term scoring and popularity tie-breaking." 972)
+      (make-flagshipdoc "Hybrid BM25 + Vector Reciprocal Rank Fusion" "Vector"
+           "Combines exact lexical BM25 hits and fast semantic vector index neighbors via RRF in one Wasm call." 968)
+      (make-flagshipdoc "Offline-First Local Sync Group Replicas" "Sync"
+           "Multi-replica mobile notes support offline encrypted sync and converge deterministically after edits." 964)
+      (make-flagshipdoc "AlienDB Local Profile Size Diet" "Wasm"
+           "Compact wasm opfs storage profile ships dramatically smaller than sql.js while keeping WAL durability." 960)
+      (make-flagshipdoc "Tamper-Evident Manifest Generation Fence" "Security"
+           "Monotonic manifestGeneration anti-rollback guard rejects stale or tampered encrypted manifests fail-closed." 956)
+      (make-flagshipdoc "AlienDB Web Worker Slot Admission" "Runtime"
+           "Strict 4-slot per-worker admission controller with 256 MiB memory cap and trap drain isolation." 952)
+      (make-flagshipdoc "Zero-Copy ADMQ/ADMR Exchange Buffers" "Wasm"
+           "Two fixed linear-memory exchange buffers prevent heap fragmentation across thousands of queries." 948)
+      (make-flagshipdoc "Encrypted Sync Keyring Rotation Guide" "Security"
+           "Separate DEK at rest and sync group key ensure domain-separated authenticated encryption." 944)
+      (make-flagshipdoc "Vector Quantization and Recall Tuning" "Vector"
+           "Configure efSearch and shard promotion thresholds for high-recall mobile semantic search." 940)
+      (make-flagshipdoc "Mobile Safari iOS OPFS Persistence" "Mobile"
+           "Adaptive storage negotiation runs OPFS SyncAccessHandle in Dedicated Workers with safe fallback." 936)
+      (make-flagshipdoc "Streaming Live Query Subscriptions" "Query"
+           "AsyncIterable live queries emit incremental updates automatically when matching tables commit." 932)
+      (make-flagshipdoc "Write-Ahead Log Torn-Tail Repair" "Storage"
+           "Power-safe log replay detects partial frames with CRC32C and rolls back cleanly without corruption." 928)
+      (make-flagshipdoc "Deterministic Sync Conflict Resolution" "Sync"
+           "Hybrid Logical Clock timestamps and replica IDs break concurrent cell edit ties deterministically." 924)
+      (make-flagshipdoc "Fast Prefix Autocomplete for 10k Docs" "Search"
+           "Incremental search delta flushes compact immutable segments for instant mobile typeahead." 920)
+      (make-flagshipdoc "Lean Wasm32 Strip & Compact Flags" "Wasm"
+           "Native compiler --wasm-strip --wasm-compact --wasm-no-eh flags eliminate debug section bloat." 916)
+      (make-flagshipdoc "Vector Filtered ANN with Allowed PKs" "Vector"
+           "Pre-filter HNSW candidate sets using relational predicates or BM25 document subsets." 912)
+      (make-flagshipdoc "Authenticated ADME Log Frame Encryption" "Security"
+           "Per-log 24-byte CSPRNG salt and frame LSN nonces protect every appended WAL record." 908)
+      (make-flagshipdoc "Cross-Platform Mobile Schema Validation" "Storage"
+           "Strict i61 integer range checks, maxBytes bounds, and nullable constraints enforced at write time." 904)
+      (make-flagshipdoc "Adaptive Durability Modes: Full, Normal, None" "Storage"
+           "Choose power-safe flush semantics or ultra-fast ephemeral scratch databases per workload." 900)))
+
+  ;; Return the 16 deterministic corpus title prefixes.
+  (def- corpus-prefixes () -> (vec str)
+    (vec "AlienDB" "Wasm32" "OPFS" "Merkle" "HNSW" "BM25" "ADME" "ADMC"
+         "Local-First" "Edge" "Mobile" "Zero-Copy" "Offline" "Encrypted" "Hybrid" "Vector"))
+
+  ;; Return the 16 deterministic corpus topic suffixes.
+  (def- corpus-topics () -> (vec str)
+    (vec "Sync Engine" "Prefix Search" "Vector Index" "Sealed Vault" "WAL Recovery"
+         "CRDT Replica" "Wasm Kernel" "Query Planner" "Storage Segment" "Keyring Manager"
+         "Embedding Store" "Manifest Guard" "Worker Pool" "Compact Codec" "Cache Layer" "Schema Engine"))
+
+  ;; Return the 8 deterministic corpus categories.
+  (def- corpus-categories () -> (vec str)
+    (vec "Storage" "Wasm" "Sync" "Security" "Vector" "Search" "Query" "Mobile"))
+
+  ;; Return the 6 deterministic corpus summary blurbs.
+  (def- corpus-blurbs () -> (vec str)
+    (vec "Optimized for low-latency mobile keystrokes with bounded heap usage and zero external dependencies."
+         "Supports deterministic offline writes, compact binary wire framing, and fast Merkle tree convergence."
+         "Combines 32-dim cosine vector embeddings with BM25 lexical scoring for accurate hybrid search."
+         "Protected by XChaCha20-Poly1305 authenticated encryption and monotonic manifest anti-rollback checks."
+         "Runs inside a freestanding Wasm32 Web Worker backed by OPFS SyncAccessHandle or in-memory fallback."
+         "Built for 10k-document mobile catalogs with instant prefix matching and predictable tail latency."))
+
+  ;; Serialize integer n as an exact {"$bi": "<n>"} object that the JS bridge revives into a BigInt (plain strings
+  ;; such as "42n" stay strings).
+  (def- jbig ((n i64)) -> str
+    (cat "{\"$bi\":\"" (str n) "\"}"))
+
+  ;; Build catalog document idx: one of the 24 flagship entries, else a deterministic synthetic document.
+  (def- catalog-doc ((idx i64) (fl (vec FlagshipDoc)) (pf (vec str)) (tp (vec str)) (ct (vec str)) (bl (vec str)))
+    -> FlagshipDoc
+    (if (fx< idx 24)
+      (at fl idx)
+      (let* ((p (at pf (fxmod (fx* idx 7) 16)))
+             (t0 (at tp (fxmod (fx+ (fx* idx 11) (fx/ idx 16)) 16)))
+             (c0 (at ct (fxmod (fx* idx 5) 8)))
+             (b0 (at bl (fxmod (fx* idx 3) 6)))
+             (id1 (str (fx+ idx 1))))
+        (make-flagshipdoc (cat p " " t0 " #" id1 " (v" (str (fx+ (fxmod idx 97) 1)) ")") c0
+                          (cat b0 " Profile tag: " (bytes-ascii-downcase p) " " (bytes-ascii-downcase c0) " note-" id1 ".")
+                          (fx- 900 (fxmod idx 850))))))
+
+  ;; Serialize one catalog insert op {kind, tableId, row: {pk, values: [pk, title, category, summary, popularity]}}.
+  (def- catalog-op-json ((idx i64) (d FlagshipDoc)) -> str
+    (let ((pk (jbig (fx+ idx 1))))
+      (cat "{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":" pk ",\"values\":["
+           (join-c (list pk (jq (flagshipdoc-title d)) (jq (flagshipdoc-category d)) (jq (flagshipdoc-summary d))
+                         (jbig (flagshipdoc-pop d))))
+           "]}}")))
+
+  ;; Append comma-separated catalog insert ops for documents idx..end-1 (first = start) into sb in O(total) time.
+  (def- catalog-ops-loop! ((sb !strbuf) (idx i64) (start i64) (end i64) (fl (vec FlagshipDoc)) (pf (vec str))
+                           (tp (vec str)) (ct (vec str)) (bl (vec str))) -> !strbuf
+    (if (fx>= idx end)
+      sb
+      (let (((s1 !strbuf) (strbuf-push-str! (if (fx> idx start) (strbuf-push-byte! sb 44) sb)
+                                            (catalog-op-json idx (catalog-doc idx fl pf tp ct bl)))))
+        (catalog-ops-loop! s1 (fx+ idx 1) start end fl pf tp ct bl))))
+
+  ;; Serialize the write ops for count deterministic catalog documents from start (pk = index + 1) as a JSON
+  ;; array, or "" for a negative start or a count outside [0, 10000].
+  (def catalog-ops-json ((start i64) (count i64)) -> str
+    (if (or (fx< start 0) (fx< count 0) (fx> count 10000))
+      ""
+      (let* (((s0 !strbuf) (strbuf-push-byte! (strbuf-new (fx+ (fx* count 320) 2)) 91))
+             ((s1 !strbuf) (catalog-ops-loop! s0 start start (fx+ start count) (flagship-docs) (corpus-prefixes)
+                                              (corpus-topics) (corpus-categories) (corpus-blurbs))))
+        (strbuf-to-str (strbuf-push-byte! s1 93)))))
+
+  ;; Serialize one replica note insert op with columns [pk, title, body, author].
+  (def- seed-op ((pk i64) (title str) (body str) (author str)) -> str
+    (cat "{\"kind\":\"insert\",\"tableId\":{\"$bi\":\"1\"},\"row\":{\"pk\":" (jbig pk) ",\"values\":["
+         (join-c (list (jbig pk) (jq title) (jq body) (jq author))) "]}}"))
+
+  ;; Serialize the deterministic initial seed note ops for Replica A (which=0) or Replica B (which=1), else "".
+  (def replica-seeds-json ((which i64)) -> str
+    (let ((shared (seed-op 1 "Architecture Checklist" "OPFS + Wasm32 + Merkle CRDT" "Shared")))
+      (cond
+        ((fx= which 0)
+         (cat "[" shared "," (seed-op 2 "Flight Note (Offline A)" "Drafted on iPhone in airplane mode" "Replica A") "]"))
+        ((fx= which 1)
+         (cat "[" shared "," (seed-op 3 "Bench Targets (Offline B)" "Sub-ms BM25 + 32-dim HNSW RRF" "Replica B") "]"))
+        (t ""))))
+
+  ;; Serialize one non-nullable schema column (maxBytes omitted when max-b is 0).
+  (def- col-json ((id i64) (name str) (ty str) (max-b i64)) -> str
+    (cat "{\"id\":" (jbig id) ",\"name\":" (jq name) ",\"type\":" (jq ty) ",\"nullable\":false"
+         (if (fx> max-b 0) (cat ",\"maxBytes\":" (jbig max-b)) "") "}"))
+
+  ;; Serialize a one-table schema array (table id 1, version 1, pk column "id") with sync granularity gran.
+  (def- table-json ((name str) (gran str) (cols (list str))) -> str
+    (cat "[{\"id\":{\"$bi\":\"1\"},\"name\":" (jq name) ",\"version\":{\"$bi\":\"1\"},\"pkColumn\":\"id\",\"syncGranularity\":" (jq gran)
+         ",\"columns\":[" (join-c cols) "]}]"))
+
+  ;; Serialize the table schema for catalog (0), notes sync (1), or sealed secrets (2), else "".
+  (def schema-json ((which i64)) -> str
+    (let ((id (col-json 1 "id" "i64" 0)))
+      (cond
+        ((fx= which 0)
+         (table-json "catalog" "local" (list id (col-json 2 "title" "str" 256) (col-json 3 "category" "str" 64)
+                                             (col-json 4 "summary" "str" 512) (col-json 5 "popularity" "i64" 0))))
+        ((fx= which 1)
+         (table-json "notes" "cell" (list id (col-json 2 "title" "str" 256) (col-json 3 "body" "str" 512)
+                                          (col-json 4 "author" "str" 64))))
+        ((fx= which 2)
+         (table-json "secrets" "local" (list id (col-json 2 "secret" "str" 512) (col-json 3 "revision" "i64" 0))))
+        (t ""))))
+
+  ;; Compute next even parity-lane PK for Replica A >= 100, failing closed (-1) if i61 lanes would overflow.
+  (def pg-recover-pk-lane-a ((max-pk int)) -> int
+    (cond
+      ((not (fixnump max-pk)) -1)
+      ((fx>= max-pk 1152921504606846974) -1)
+      (t (let ((m (if (fx> max-pk 98) max-pk 98)))
+           (if (fx= (fxmod m 2) 0) (fx+ m 2) (fx+ m 1))))))
+
+  ;; Compute the bounded per-pass sync round budget in [1, min(round-budget, max-rounds - rounds)].
+  (def pg-sync-next-budget ((round-budget i64) (max-rounds i64) (rounds i64)) -> i64
+    (let* ((rem (fx- max-rounds rounds))
+           (m (if (fx< round-budget rem) round-budget rem)))
+      (if (fx< m 1) 1 m)))
+
+  ;; Classify the sync outcome code (0=diverged, 1=converged, 2=paused) from paused, step-kind, and rows-equal.
+  (def pg-sync-status-code ((paused i64) (step-kind i64) (rows-equal i64)) -> i64
+    (cond
+      ((not (fx= paused 0)) 2)
+      ((and (fx= step-kind 2) (not (fx= rows-equal 0))) 1)
+      (t 0)))
+
+  ;; Swap elements i and j in !f64-vec v.
+  (def- f64-swap! ((v !f64-vec) (i i64) (j i64)) -> !f64-vec
+    (let* ((a (f64-vec-ref v i))
+           (b (f64-vec-ref v j))
+           ((v1 !f64-vec) (f64-vec-set v i b)))
+      (f64-vec-set v1 j a)))
+
+  ;; Shift element key left in insertion sort over v[lo..j].
+  (def- ins-shift! ((v !f64-vec) (lo i64) (j i64) (key f64)) -> !f64-vec
+    (if (and (fx>= j lo) (f64> (f64-vec-ref v j) key))
+      (ins-shift! (f64-vec-set v (fx+ j 1) (f64-vec-ref v j)) lo (fx- j 1) key)
+      (f64-vec-set v (fx+ j 1) key)))
+
+  ;; Insertion-sort small subrange v[lo..hi] in ascending order in-place.
+  (def- ins-sort-loop! ((v !f64-vec) (lo i64) (i i64) (hi i64)) -> !f64-vec
+    (if (fx> i hi)
+      v
+      (let* ((key (f64-vec-ref v i))
+             ((v1 !f64-vec) (ins-shift! v lo (fx- i 1) key)))
+        (ins-sort-loop! v1 lo (fx+ i 1) hi))))
+
+  ;; Sort each 5-element group in v[s..hi] and move its median into v[dest..].
+  (def- bfprt-groups! ((v !f64-vec) (s i64) (hi i64) (dest i64)) -> !f64-vec
+    (if (fx> s hi)
+      v
+      (let* ((e (if (fx< (fx+ s 4) hi) (fx+ s 4) hi))
+             ((v1 !f64-vec) (ins-sort-loop! v s (fx+ s 1) e))
+             (m (fx+ s (fx/ (fx- e s) 2)))
+             ((v2 !f64-vec) (f64-swap! v1 dest m)))
+        (bfprt-groups! v2 (fx+ s 5) hi (fx+ dest 1)))))
+
+  ;; 3-way Dutch National Flag partition around BFPRT pivot piv and tail-recurse on order statistic k.
+  (def- bfprt-part! ((v !f64-vec) (lo i64) (hi i64) (lt i64) (i i64) (gt i64) (piv f64) (k i64)) -> !f64-vec
+    (if (fx> i gt)
+      (cond
+        ((fx< k lt) (bfprt-select! v lo (fx- lt 1) k))
+        ((fx> k gt) (bfprt-select! v (fx+ gt 1) hi k))
+        (t v))
+      (let ((x (f64-vec-ref v i)))
+        (cond
+          ((f64< x piv) (bfprt-part! (f64-swap! v lt i) lo hi (fx+ lt 1) (fx+ i 1) gt piv k))
+          ((f64> x piv) (bfprt-part! (f64-swap! v i gt) lo hi lt i (fx- gt 1) piv k))
+          (t (bfprt-part! v lo hi lt (fx+ i 1) gt piv k))))))
+
+  ;; Guaranteed worst-case O(N) BFPRT median-of-medians selection placing the k-th order statistic at v[k].
+  (def- bfprt-select! ((v !f64-vec) (lo i64) (hi i64) (k i64)) -> !f64-vec
+    (if (fx<= (fx- hi lo) 16)
+      (ins-sort-loop! v lo (fx+ lo 1) hi)
+      (let* ((num-g (fx+ (fx/ (fx- hi lo) 5) 1))
+             ((v1 !f64-vec) (bfprt-groups! v lo hi lo))
+             (m-hi (fx- (fx+ lo num-g) 1))
+             (m-idx (fx+ lo (fx/ num-g 2)))
+             ((v2 !f64-vec) (bfprt-select! v1 lo m-hi m-idx))
+             (piv (f64-vec-ref v2 m-idx)))
+        (bfprt-part! v2 lo hi lo lo hi piv k))))
+
+  ;; Upper median of the first n NaN-free lanes of v in guaranteed worst-case O(N) via BFPRT (v is permuted in
+  ;; place); NaN when n is outside [1, min(4096, len v)].
+  (def median-f64-vec ((v !f64-vec) (n i64)) -> f64
+    (if (or (fx<= n 0) (fx> n 4096) (fx> n (f64-vec-len v)))
+      (f64/ 0.0 0.0)
+      (f64-vec-ref (bfprt-select! v 0 (fx- n 1) (fx/ n 2)) (fx/ n 2)))))
