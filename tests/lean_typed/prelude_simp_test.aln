@@ -1,0 +1,123 @@
+;;; tests/lean_typed/prelude_simp_test.aln
+;;; Tests for Wave 1 shared Lean 4.36.0 proof library (AlienTypedPrelude.lean)
+;;; and proof-only static tactic pack (AlienSimp.lean), including negative
+;;; security gates. Prints [SKIP] when lean is unavailable.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Assert boolean predicate `cond-p`, printing diagnostic `msg` on failure.
+(def- check (cond-p msg) (!io)
+  (if cond-p
+    t
+    (progn
+      (print-err (cat "[FAIL] prelude_simp_test: " msg))
+      nil)))
+
+;; Run `run_verify.aln` inside working directory `dir` with a 120s timeout.
+(def- run-rv-in (repo dir args) (!fs !exec)
+  (sh/exec-timeout 120 nil
+    (cons "/usr/bin/env" (cons "-C" (cons dir
+      (cons (sh/path-join repo "build/alien-run")
+            (cons "--lib-dir" (cons (sh/path-join repo "lib")
+              (cons (sh/path-join repo "bench/verify/run_verify.aln") args)))))))
+    ""))
+
+;; Run `run_verify.aln` inside the main repository root `repo`.
+(def- run-rv (repo args) (!fs !exec)
+  (run-rv-in repo repo args))
+
+;; CLI entry point verifying AlienTypedPrelude, AlienSimp, and canonical symlink/macro security gates.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((repo (sh/cwd))
+         (lean-bin (sh/find-lean))
+         (ok t))
+    (cond
+      ((null lean-bin)
+       (progn
+         (print "[SKIP] prelude_simp_test: lean not found")
+         0))
+      (t
+       (let* ((tdir (sh/mktemp-dir "lean_typed_w1_test"))
+              ;; 1. Positive: verify AlienTypedPrelude.lean and AlienSimp.lean through --verify-acr-file.
+              (r-pre (run-rv repo (list "--verify-acr-file" (sh/path-join repo "bench/verify/AlienTypedPrelude.lean"))))
+              (ok (and ok (check (fx= (at r-pre 0) 0) (cat "AlienTypedPrelude.lean failed --verify-acr-file: " (at r-pre 1) (at r-pre 2)))))
+              (r-smp (run-rv repo (list "--verify-acr-file" (sh/path-join repo "bench/verify/AlienSimp.lean"))))
+              (ok (and ok (check (fx= (at r-smp 0) 0) (cat "AlienSimp.lean failed --verify-acr-file: " (at r-smp 1) (at r-smp 2)))))
+              ;; 2. Positive: downstream proof importing AlienTypedPrelude + AlienSimp exercising all 6 families + 4 macros.
+              (demo-path (sh/path-join tdir "TypedPreludeDemo.lean"))
+              (_w1 (write-file demo-path
+                     (cat "import Init\n"
+                          "import AlienPrelude\n"
+                          "import AlienTypedPrelude\n"
+                          "import AlienSimp\n"
+                          "open AlienPrelude AlienTypedPrelude AlienSimp\n"
+                          "theorem t1 (b : Bool) : aTruth (aOfBool b) = b := by alien_simp\n"
+                          "theorem t2 (a b : UInt64) : aU64Add (aOfU64 a) (aOfU64 b) = aOfU64 (a + b) := by alien_simp\n"
+                          "theorem t3 (x : Int64) (h : x.toInt = 7) : aIn64 (aOfI64 x) = true /\\ x.toInt = 7 := by alien_simp_all\n"
+                          "theorem t4 (n : Nat) (h : n < 10) : n + 1 <= 10 := by alien_omega\n"
+                          "theorem t5 (a : Array UInt8) (i : Nat) (v : UInt8) (h : i < a.size) : i < (aU8ArrSet a i v).size := by alien_bounds\n"
+                          "theorem t6 (x : Int64) (h : alienInFix61I64 x) : -1152921504606846976 <= x.toInt /\\ x.toInt < 1152921504606846976 := by alien_bounds\n"
+                          "theorem t7 (s : Array UInt8) (o : Nat) (hf : alienInFix61 (Int.ofNat o)) (ho : o + 8 <= s.size) : aBytesU64At (aOfStr s) (AVal.int (Int.ofNat o)) = aOfU64 (aStrU64At s o) := aBytesU64At_aOfStr s o hf ho\n"
+                          "theorem t8 (x : Int64) : aIsTuple 1 (aOfTuple1 aOfI64 x) = true := by alien_simp\n"
+                          "theorem t9 (a b : Int64) (ha : alienInFix61I64 a) (hb : alienInFix61I64 b) : aFxAdd (aOfI64 a) (aOfI64 b) = aOfI64 (aFx61Add a b) := aFxAdd_aOfI64 a b ha hb\n"
+                          "theorem t10 (i lo step : Int) (hs : 0 < step) (hg : lo < i) (hfx : alienInFix61 (i - step)) : (aFxWrap (i - step) - lo).toNat < (i - lo).toNat := wf_fx61_countdown i lo step hs hg hfx\n")))
+              (r-demo (run-rv repo (list "--verify-acr-file" demo-path)))
+              (ok (and ok (check (fx= (at r-demo 0) 0) (cat "TypedPreludeDemo.lean failed --verify-acr-file: " (at r-demo 1) (at r-demo 2)))))
+              ;; 3. Negative: renamed copy, non-normalized `..`, and canonical-path leaf/parent/grandparent symlinks MUST be rejected.
+              (fake-simp (sh/path-join tdir "AlienSimp.lean"))
+              (_w2 (write-file fake-simp (read-file (sh/path-join repo "bench/verify/AlienSimp.lean"))))
+              (r-fake (run-rv repo (list "--verify-acr-file" fake-simp)))
+              (ok (and ok (check (and (not (fx= (at r-fake 0) 0)) (s/contains (cat (at r-fake 1) (at r-fake 2)) "macro"))
+                                 "non-canonical copy of AlienSimp.lean must be rejected with macro diagnostic")))
+              ;; Canonical fixture roots exercising leaf (`AlienSimp.lean`), parent (`bench/verify`), and grandparent (`bench`) symlinks!
+              (real-v (sh/path-join tdir "real_verify"))
+              (_mkrv (sh/mkdir-p real-v))
+              (_wrv1 (write-file (sh/path-join real-v "verif_targets.aln") ";; fixture\n"))
+              (_wrv2 (write-file (sh/path-join real-v "AlienSimp.lean") (read-file (sh/path-join repo "bench/verify/AlienSimp.lean"))))
+              ;; 3a. Leaf symlink at exact canonical `<fx_leaf>/bench/verify/AlienSimp.lean`
+              (fx-leaf (sh/path-join tdir "fx_leaf"))
+              (_mkl (sh/mkdir-p (sh/path-join fx-leaf "bench/verify")))
+              (_wlv (write-file (sh/path-join fx-leaf "bench/verify/verif_targets.aln") ";; fixture\n"))
+              (ln-leaf (sh/exec-cmd (list "ln" "-s" (sh/path-join real-v "AlienSimp.lean") (sh/path-join fx-leaf "bench/verify/AlienSimp.lean")) ""))
+              (ok (and ok (check (fx= (at ln-leaf 0) 0) "ln -s setup failed for leaf symlink fixture")))
+              (r-sleaf (run-rv-in repo fx-leaf (list "--verify-acr-file" (sh/path-join fx-leaf "bench/verify/AlienSimp.lean"))))
+              (ok (and ok (check (and (not (fx= (at r-sleaf 0) 0)) (s/contains (cat (at r-sleaf 1) (at r-sleaf 2)) "symlink"))
+                                 (cat "canonical leaf-symlink AlienSimp.lean must be rejected: " (at r-sleaf 1) (at r-sleaf 2)))))
+              ;; 3b. Parent symlink (`bench/verify` -> real_verify) at exact canonical `<fx_par>/bench/verify/AlienSimp.lean`
+              (fx-par (sh/path-join tdir "fx_par"))
+              (_mkp (sh/mkdir-p (sh/path-join fx-par "bench")))
+              (ln-par (sh/exec-cmd (list "ln" "-s" real-v (sh/path-join fx-par "bench/verify")) ""))
+              (ok (and ok (check (fx= (at ln-par 0) 0) "ln -s setup failed for parent symlink fixture")))
+              (r-spar (run-rv-in repo fx-par (list "--verify-acr-file" (sh/path-join fx-par "bench/verify/AlienSimp.lean"))))
+              (ok (and ok (check (and (not (fx= (at r-spar 0) 0)) (s/contains (cat (at r-spar 1) (at r-spar 2)) "macro"))
+                                 (cat "canonical parent-symlink bench/verify must be rejected: " (at r-spar 1) (at r-spar 2)))))
+              ;; 3c. Grandparent symlink (`bench` -> real_bench) at exact canonical `<fx_gp>/bench/verify/AlienSimp.lean`
+              (real-b (sh/path-join tdir "real_bench"))
+              (_mkrb (sh/mkdir-p (sh/path-join real-b "verify")))
+              (_wrb1 (write-file (sh/path-join real-b "verify/verif_targets.aln") ";; fixture\n"))
+              (_wrb2 (write-file (sh/path-join real-b "verify/AlienSimp.lean") (read-file (sh/path-join repo "bench/verify/AlienSimp.lean"))))
+              (fx-gp (sh/path-join tdir "fx_gp"))
+              (_mkgp (sh/mkdir-p fx-gp))
+              (ln-gp (sh/exec-cmd (list "ln" "-s" real-b (sh/path-join fx-gp "bench")) ""))
+              (ok (and ok (check (fx= (at ln-gp 0) 0) "ln -s setup failed for grandparent symlink fixture")))
+              (r-sgp (run-rv-in repo fx-gp (list "--verify-acr-file" (sh/path-join fx-gp "bench/verify/AlienSimp.lean"))))
+              (ok (and ok (check (and (not (fx= (at r-sgp 0) 0)) (s/contains (cat (at r-sgp 1) (at r-sgp 2)) "macro"))
+                                 (cat "canonical grandparent-symlink bench must be rejected: " (at r-sgp 1) (at r-sgp 2)))))
+              (dotdot-p (cat (sh/path-join repo "bench/verify/../verify/AlienSimp.lean")))
+              (r-dd (run-rv repo (list "--verify-acr-file" dotdot-p)))
+              (ok (and ok (check (and (not (fx= (at r-dd 0) 0)) (s/contains (cat (at r-dd 1) (at r-dd 2)) "macro"))
+                                 "non-normalized '..' path to AlienSimp.lean must be rejected")))
+              ;; 4. Negative: --scan-lean-file MUST still reject AlienSimp.lean (no-macro = t preserved).
+              (r-scan (run-rv repo (list "--scan-lean-file" (sh/path-join repo "bench/verify/AlienSimp.lean"))))
+              (ok (and ok (check (not (fx= (at r-scan 0) 0)) "--scan-lean-file must still reject tactic macros in AlienSimp.lean")))
+              ;; 5. Negative: a proof file declaring its own macro MUST be rejected by --verify-acr-file.
+              (bad-macro (sh/path-join tdir "BadMacroProof.lean"))
+              (_w3 (write-file bad-macro
+                     "import Init\nmacro \"alien_simp\" : tactic => `(tactic| trivial)\ntheorem ok : True := by alien_simp\n"))
+              (r-badm (run-rv repo (list "--verify-acr-file" bad-macro)))
+              (ok (and ok (check (not (fx= (at r-badm 0) 0)) "non-AlienSimp proof file with macro must be rejected by --verify-acr-file")))
+              (_rm (sh/rm-rf tdir)))
+         (if ok
+           (progn (print "[PASS] prelude_simp_test (AlienTypedPrelude + AlienSimp + negative security gates)") 0)
+           1))))))

@@ -50,7 +50,7 @@
     (list src marker ext-file) (list ext-file) (list src) proofs regen))
 
 ;; ===========================================================================
-;; Canonical Extraction Manifest (84 deterministic checks)
+;; Canonical Extraction Manifest (97 deterministic checks)
 ;; ===========================================================================
 
 ;; Core prelude, verif targets, contracts demo, u64 ALU, and cryptography extraction checks.
@@ -136,6 +136,30 @@
       (list "lib/f32_math.aln" "bench/verify/f32_math/f32_math_roots.txt")
       (list "bench/verify/f32_math/F32MathProof.lean")
       "./bench/verify/f32_math/check-f32-math-extraction.aln --update")
+    (rv-entry "typed-pilot-f32" "F32MathTypedExtracted"
+      "bench/verify/typed_pilot/F32MathTypedExtracted.lean"
+      (list "bench/verify/typed_pilot/check-typed-pilot-extraction.aln"
+            "lib/f32_math.aln" "bench/verify/f32_math/f32_math_roots.txt")
+      (list "bench/verify/typed_pilot/F32MathTypedPilot.lean")
+      "./bench/verify/run_verify.aln --typed-pilot-extract")
+    (rv-entry "typed-pilot-zstd" "ZstdFseTypedExtracted"
+      "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean"
+      (list "bench/verify/typed_pilot/check-typed-pilot-extraction.aln"
+            "lib/zstd_fse.aln" "lib/zstd_huff.aln" "lib/zstd.aln" "lib/zstd_seq.aln"
+            "lib/compress_bytes.aln" "lib/compress_output.aln" "lib/compress_xxh.aln"
+            "bench/verify/zstd/zstd_roots.txt" "bench/verify/zstd/ZstdFseHuffContract.txt")
+      (list "bench/verify/typed_pilot/ZstdFseTypedPilot.lean")
+      "./bench/verify/run_verify.aln --typed-pilot-extract")
+    (rv-entry "typed-pilot-db" "AlienDbTypedExtracted"
+      "bench/verify/typed_pilot/AlienDbTypedExtracted.lean"
+      (list "bench/verify/typed_pilot/check-typed-pilot-extraction.aln"
+            "bench/verify/db/AlienDbExtractedContract.txt"
+            "lib/db/backup_enc.aln" "lib/db/embed_wasm_wal.aln" "lib/db/types.aln"
+            "lib/db/pager_wb.aln" "lib/db/pager_vacuum.aln" "lib/db/dw_dist_htap.aln"
+            "lib/db/embed_reactive_core.aln" "lib/db/embed_wasm_accounts.aln"
+            "lib/db/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
+      (list "bench/verify/typed_pilot/AlienDbTypedPilot.lean")
+      "./bench/verify/run_verify.aln --typed-pilot-extract")
     (script-entry "swiss-map" "bench/verify/swiss_map/check-swiss-extraction.aln" (list "--check")
       (list "bench/verify/swiss_map/SwissMapExtracted.lean")
       (list "lib/swiss_map.aln" "bench/verify/swiss_map/swiss_roots.txt")
@@ -1379,6 +1403,7 @@
     errs
     (let* ((ln (car lines))
            (is-gen (or (s/contains ln " 'extracted \"")
+                       (s/contains ln " 'extracted-typed \"")
                        (s/contains ln " 'prelude \"")
                        (s/contains ln " 'alien-s-extracted \"")
                        (s/contains ln " 'alien-s-prelude \"")))

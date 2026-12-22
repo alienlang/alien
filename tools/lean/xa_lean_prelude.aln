@@ -900,41 +900,88 @@
         nil
         (xal-deps-ready-p (cdr deps) allowed emitted)))))
 
-;; Selects the first remaining function whose in-subset callees are already emitted, preserving source order.
-(def xal-topo-pick (rem allowed emitted cg skipped)
-  (if (null rem)
-    (cons nil (reverse skipped))
-    (let* ((d (car rem))
-           (nm (at d 0)))
-      (if (xal-deps-ready-p (get cg nm) allowed emitted)
-        (cons d (xal-append-fast (reverse skipped) (cdr rem)))
-        (xal-topo-pick (cdr rem) allowed emitted cg (cons d skipped))))))
+;; Pure functional leftist min-heap keyed by source index `i64` for O((V + E) log V) order-preserving Kahn sort.
+(def- xal-lh-merge (h1 h2)
+  (cond ((null h1) h2) ((null h2) h1)
+    ((fx<= (at h1 1) (at h2 1))
+     (let* ((a (at h1 2)) (b (xal-lh-merge (at h1 3) h2))
+            (ra (if (null a) 0 (at a 0))) (rb (if (null b) 0 (at b 0))))
+       (if (fx>= ra rb) (vec (fx+ rb 1) (at h1 1) a b) (vec (fx+ ra 1) (at h1 1) b a))))
+    (t (xal-lh-merge h2 h1))))
 
-;; Repeatedly picks ready definitions to topologically sort an acyclic subset of functions.
-(def xal-topo-sort-loop (rem allowed emitted cg acc)
-  (if (null rem)
-    (reverse acc)
-    (let* ((d0 (car rem))
-           (nm0 (at d0 0)))
-      (if (xal-deps-ready-p (get cg nm0) allowed emitted)
-        (xal-topo-sort-loop (cdr rem) allowed (put emitted nm0 t) cg (cons d0 acc))
-        (let ((pick (xal-topo-pick (cdr rem) allowed emitted cg (list d0))))
-          (if (null (car pick))
-            ;; Fallback (should not happen on acyclic subset): emit remaining in source order
-            (xal-append-fast (reverse acc) rem)
-            (let* ((d (car pick))
-                   (nm (at d 0)))
-              (xal-topo-sort-loop (cdr pick) allowed (put emitted nm t) cg (cons d acc)))))))))
+;; Index defuns into `(vec arr idx-map n)` where `arr` maps source index -> defun and `idx-map` maps name -> index.
+(def- xal-topo-index (defuns i idx-m arr)
+  (if (null defuns) (vec arr idx-m i)
+    (let ((d (car defuns)))
+      (xal-topo-index (cdr defuns) (fx+ i 1) (put idx-m (at d 0) i) (put arr i d)))))
 
-;; Indexes the names of a defun subset into a fast membership map for topological sorting.
-(def xal-build-allowed-map ((defuns (list any)) (m xal-SymUSet)) -> xal-SymUSet
-  (if (null defuns)
-    m
-    (xal-build-allowed-map (cdr defuns) (put m (at (car defuns) 0) t))))
+;; O(V + E) fast check: true iff every in-subset callee already has a strictly smaller source index than its caller.
+(def- xal-topo-ordered-deps-p (deps idx-m i)
+  (cond ((null deps) t)
+    ((and (has idx-m (car deps)) (fx>= (get idx-m (car deps)) i)) nil)
+    (t (xal-topo-ordered-deps-p (cdr deps) idx-m i))))
 
-;; Emits an acyclic list of functions in callee-before-caller order required by Lean 4.
+;; Fast-path scan checking every defun in `arr` already follows all of its in-subset callees.
+(def- xal-topo-ordered-p (arr n i idx-m cg)
+  (cond ((fx>= i n) t)
+    ((xal-topo-ordered-deps-p (get cg (at (get arr i) 0)) idx-m i)
+     (xal-topo-ordered-p arr n (fx+ i 1) idx-m cg))
+    (t nil)))
+
+;; Deduplicate in-subset edges for caller index `i`, accumulating `(cons indeg-count rev-adj-map)`.
+(def- xal-topo-add-edges (deps i idx-m seen cnt rev)
+  (if (null deps) (cons cnt rev)
+    (let ((d (car deps)))
+      (if (or (not (has idx-m d)) (has seen d))
+        (xal-topo-add-edges (cdr deps) i idx-m seen cnt rev)
+        (let ((u (get idx-m d)))
+          (xal-topo-add-edges (cdr deps) i idx-m (put seen d t) (fx+ cnt 1)
+            (put rev u (cons i (get-or rev u nil)))))))))
+
+;; Build in-degree table, reverse adjacency map, and initial zero-indegree min-heap over `arr`.
+(def- xal-topo-build-graph (arr n i idx-m cg indeg rev hp)
+  (if (fx>= i n) (vec indeg rev hp)
+    (let* ((er (xal-topo-add-edges (get cg (at (get arr i) 0)) i idx-m (map) 0 rev))
+           (c (car er))
+           (hp2 (if (fx= c 0) (xal-lh-merge (vec 1 i nil nil) hp) hp)))
+      (xal-topo-build-graph arr n (fx+ i 1) idx-m cg (put indeg i c) (cdr er) hp2))))
+
+;; Decrement caller in-degrees after emitting callee `u` and push newly ready callers onto `hp`.
+(def- xal-topo-dec-callers (callers indeg hp)
+  (if (null callers) (cons indeg hp)
+    (let* ((v (car callers))
+           (c (fx- (get indeg v) 1))
+           (hp2 (if (fx= c 0) (xal-lh-merge (vec 1 v nil nil) hp) hp)))
+      (xal-topo-dec-callers (cdr callers) (put indeg v c) hp2))))
+
+;; Append any cyclic defuns not emitted by Kahn in ascending original source order.
+(def- xal-topo-append-rem (arr n i emitted acc)
+  (cond ((fx>= i n) (reverse acc))
+    ((has emitted i) (xal-topo-append-rem arr n (fx+ i 1) emitted acc))
+    (t (xal-topo-append-rem arr n (fx+ i 1) emitted (cons (get arr i) acc)))))
+
+;; Pop minimum source-index ready defuns from `hp` until empty, then append cyclic remainders.
+(def- xal-topo-kahn-loop (arr n indeg rev hp emitted acc)
+  (if (null hp)
+    (xal-topo-append-rem arr n 0 emitted acc)
+    (let* ((u (at hp 1))
+           (hp1 (xal-lh-merge (at hp 2) (at hp 3)))
+           (dr (xal-topo-dec-callers (get-or rev u nil) indeg hp1)))
+      (xal-topo-kahn-loop arr n (car dr) rev (cdr dr) (put emitted u t) (cons (get arr u) acc)))))
+
+;; Two-stage order-preserving topological sort: O(V + E) fast path on already-ordered inputs,
+;; O((V + E) log V) source-index min-heap Kahn with ascending source-order cyclic remainder fallback.
 (def xal-topo-sort (defuns cg)
-  (xal-topo-sort-loop defuns (xal-build-allowed-map defuns (map)) (map) cg nil))
+  (if (or (null defuns) (null (cdr defuns)))
+    defuns
+    (let* ((ix (xal-topo-index defuns 0 (map) (map)))
+           (arr (at ix 0))
+           (idx-m (at ix 1))
+           (n (at ix 2)))
+      (if (xal-topo-ordered-p arr n 0 idx-m cg)
+        defuns
+        (let ((g (xal-topo-build-graph arr n 0 idx-m cg (map) (map) nil)))
+          (xal-topo-kahn-loop arr n (at g 0) (at g 1) (at g 2) (map) nil))))))
 
 ;; Type Declaration Validation (duplicate variant / type names) & Dependency Topo-Sort
 ;; Rejects duplicate constructor names across `data` declarations to prevent ambiguous tag/pattern lowering.
@@ -2530,6 +2577,20 @@
       "namespace " mod-name "\n\n"
       "set_option linter.unusedVariables false\n"
       "set_option linter.unusedSectionVars false\n\n"
+      "open AlienPrelude\n"
+      "variable [AValModel]\n\n")))
+
+;; Emits the `--typed --import-prelude` header adding `import AlienTypedPrelude` without opening it unqualified.
+(def xal-emit-prelude-open-typed (mod-name) -> str
+  (bytes-concat
+    (list
+      "-- Mechanically extracted from pure Alien by alien-lean --typed (Lean 4 Init only)\n"
+      "import AlienPrelude\n"
+      "import AlienTypedPrelude\n\n"
+      "namespace " mod-name "\n\n"
+      "set_option linter.unusedVariables false\n"
+      "set_option linter.unusedSectionVars false\n"
+      "set_option linter.unusedSimpArgs false\n\n"
       "open AlienPrelude\n"
       "variable [AValModel]\n\n")))
 

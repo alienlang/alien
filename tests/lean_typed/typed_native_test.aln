@@ -1,0 +1,225 @@
+;;; tests/lean_typed/typed_native_test.aln
+;;; Tests for Wave 2 Lane B: `--typed --import-prelude` additive M.AlienNative
+;;; extraction, CLI conflict matrix, exact Kahn topo-sort order, shadowing/collision
+;;; guards (incl. generated sibling names & laws), parallel-`let` non-capture,
+;;; negative-index normalization, bridged-callee fix61 soundness (incl. int->i64 literal),
+;;; 0-arg calls, `_root_.decide` immunity to user `decide`, forward & imported module
+;;; refinement aliases, tuples, and live Lean 4.36.0 semantic proofs.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Assert boolean predicate `cond-p`, printing diagnostic `msg` on failure.
+(def- check (cond-p msg) (!io)
+  (if cond-p t (progn (print-err (cat "[FAIL] typed_native_test: " msg)) nil)))
+
+;; Execute `build/alien-lean` with CLI argument list `args`.
+(def- run-lean-cli (repo args) (!fs !exec)
+  (sh/exec-cmd (cons (sh/path-join repo "build/alien-lean") args) ""))
+
+;; Execute `bench/verify/run_verify.aln` with CLI argument list `args`.
+(def- run-rv (repo args) (!fs !exec)
+  (sh/exec-cmd (cons (sh/path-join repo "build/alien-run")
+                     (cons "--lib-dir" (cons (sh/path-join repo "lib")
+                       (cons (sh/path-join repo "bench/verify/run_verify.aln") args))))
+               ""))
+
+;; O(n) chunked chain builder (avoids quadratic string concat).
+(def- build-rev-chain (n acc)
+  (if (fx<= n 0)
+    (bytes-concat (cons "(def f0 ((x i64)) -> i64 x)\n" (reverse acc)))
+    (build-rev-chain (fx- n 1)
+      (cons (cat "(def f" (str n) " ((x i64)) -> i64 (f" (str (fx- n 1)) " x))\n") acc))))
+
+;; Build a `depth`-deep nested `(if (and (= x k) (> x -1)) k <inner>)` expression for O(n) rope-scaling regression.
+(def- mk-deep-nested ((depth i64) (acc str)) -> str
+  (if (fx<= depth 0) acc (mk-deep-nested (fx- depth 1) (cat "(if (and (= x " (str depth) ") (> x -1)) " (str depth) " " acc ")"))))
+
+;; Build a `depth`-deep nested `(cons k <inner>)` chain returning `(car ...)` for O(n) composite-carrier regression.
+(def- mk-deep-cons ((depth i64) (acc str)) -> str
+  (if (fx<= depth 0) (cat "(car " acc ")") (mk-deep-cons (fx- depth 1) (cat "(cons " (str depth) " " acc ")"))))
+
+;; Return the byte offset of `needle` inside `hay`, or a large sentinel when absent.
+(def- pos-of (hay needle)
+  (let ((i (string-find hay needle 0))) (if (fx< i 0) 999999999 i)))
+
+;; Extract ordered list of top-level `def <name>` names from Lean output for exact order verification.
+(def- extract-def-order (lines acc)
+  (if (null lines) (reverse acc)
+    (let ((ln (car lines)))
+      (if (s/starts-with ln "def ")
+        (let* ((rest (sub ln 4 (len ln))) (sp (string-find rest " " 0))
+               (nm (if (fx< sp 0) rest (sub rest 0 sp))))
+          (extract-def-order (cdr lines) (cons nm acc)))
+        (extract-def-order (cdr lines) acc)))))
+
+;; CLI entry point exercising `--typed` CLI conflicts, Kahn topo-sort, collisions, refinements, bridges, and live Lean 4.36.0 proofs.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((repo (sh/cwd)) (tdir (sh/mktemp-dir "lean_typed_w2b")) (lean-bin (sh/find-lean)) (ok t)
+         ;; 1. CLI conflict matrix
+         (tiny (sh/path-join tdir "tiny.aln"))
+         (_w0 (write-file tiny "(def id1 ((x int)) -> int x)\n"))
+         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed")) 0) 0)) "--typed without --import-prelude must fail")))
+         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed" "--import-prelude" "--alien-s")) 0) 0)) "--typed + --alien-s must fail")))
+         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--typed" "--import-prelude" "--emit-prelude")) 0) 0)) "--typed + --emit-prelude must fail")))
+         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed" "--import-prelude" "--aval-partial-vecs")) 0) 0)) "--typed + --aval-partial-vecs must fail")))
+         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed" "--import-prelude" "--check")) 0) 0)) "--typed + --check must fail")))
+         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" tiny "--typed" "--import-prelude" "--verify-lean")) 0) 0)) "--typed + --verify-lean must fail")))
+         ;; 2. Exact byte-order Kahn topo-sort golden
+         (ord-aln (sh/path-join tdir "ord.aln"))
+         (_w1 (write-file ord-aln "(def use_dep ((x int)) -> int (+ (dep x) 1))\n(def dep ((x int)) -> int (+ x 2))\n(def independent ((x int)) -> int (+ x 3))\n"))
+         (r-ord (run-lean-cli repo (list "--file" ord-aln "--import-prelude" "--module" "OrdTest")))
+         (ok (and ok (check (fx= (at r-ord 0) 0) (cat "ord.aln failed: " (at r-ord 2)))))
+         (ok (and ok (check (equal (extract-def-order (s/split-lines (at r-ord 1)) nil)
+                                   (list "dep" "dep_int" "use_dep" "independent" "independent_int"))
+                            "Kahn topo-sort must emit exact order dep, dep_int, use_dep, independent, independent_int")))
+         ;; 3. Exact mutual cycle fallback golden
+         (cyc-aln (sh/path-join tdir "cyc.aln"))
+         (_w2 (write-file cyc-aln "(def cyc_a ((x int)) -> int (if (<= x 0) 0 (cyc_b (- x 1))))\n(def cyc_b ((x int)) -> int (if (<= x 0) 1 (cyc_a (- x 1))))\n(def indep ((x int)) -> int (+ x 1))\n"))
+         (r-cyc (run-lean-cli repo (list "--file" cyc-aln "--import-prelude" "--module" "CycTest")))
+         (ok (and ok (check (fx= (at r-cyc 0) 0) (cat "cyc.aln failed: " (at r-cyc 2)))))
+         (ok (and ok (check (fx< (pos-of (at r-cyc 1) "def cyc_a ") (pos-of (at r-cyc 1) "def cyc_b ")) "cyclic fallback must preserve source order")))
+         ;; 4. Reverse chain scaling (120 functions, O((V+E) log V))
+         (rev-aln (sh/path-join tdir "rev.aln"))
+         (_w3 (write-file rev-aln (build-rev-chain 120 nil)))
+         (r-rev (run-lean-cli repo (list "--file" rev-aln "--import-prelude" "--module" "RevTest")))
+         (ok (and ok (check (fx= (at r-rev 0) 0) (cat "reverse chain failed: " (at r-rev 2)))))
+         (ok (and ok (check (fx< (pos-of (at r-rev 1) "def f0 ") (pos-of (at r-rev 1) "def f120 ")) "reverse chain must emit f0 before f120")))
+         ;; 5. Collision & sibling-reservation matrix (struct, defun sibling, law)
+         (bad-an (sh/path-join tdir "bad_an.aln"))
+         (_w4 (write-file bad-an "(struct alien-native (x i64))\n(def f ((s alien-native)) -> i64 (alien-native-x s))\n"))
+         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" bad-an "--typed" "--import-prelude" "--module" "BadAn")) 0) 0)) "(struct alien-native ...) must be rejected")))
+         (bad-sib (sh/path-join tdir "bad_sib.aln"))
+         (_w4b (write-file bad-sib "(def foo ((x int)) -> int x)\n(def foo_aval_bridge ((x int)) -> int x)\n"))
+         (ok (and ok (check (not (fx= (at (run-lean-cli repo (list "--file" bad-sib "--typed" "--import-prelude" "--module" "BadSib")) 0) 0)) "collision with generated foo_aval_bridge must be rejected")))
+         (bad-law (sh/path-join tdir "bad_law.aln"))
+         (_w4c (write-file bad-law "(def law-foo ((x int)) -> int x)\n(law foo-aval-bridge (x) (law-foo x) x)\n"))
+         (r-blaw (run-lean-cli repo (list "--file" bad-law "--typed" "--import-prelude" "--module" "BadLaw")))
+         (ok (and ok (check (and (not (fx= (at r-blaw 0) 0)) (s/contains (cat (at r-blaw 1) (at r-blaw 2)) "law_foo_aval_bridge"))
+                            "well-formed colliding (law foo-aval-bridge ...) must fail on law_foo_aval_bridge collision")))
+         (bad-law2 (sh/path-join tdir "bad_law2.aln"))
+         (_w4c2 (write-file bad-law2 "(def id1 ((x int)) -> int x)\n(law alien-native (x) (id1 x) x)\n"))
+         (r-blaw2 (run-lean-cli repo (list "--file" bad-law2 "--typed" "--import-prelude" "--module" "BadLaw2")))
+         (ok (and ok (check (and (not (fx= (at r-blaw2 0) 0)) (s/contains (cat (at r-blaw2 1) (at r-blaw2 2)) "AlienNative"))
+                            "well-formed (law alien-native ...) must fail on AlienNative collision")))
+         ;; 5b. Positive mixed law + --typed auto-bridge fixture (must emit #print axioms for native bridges too & pass ACR!)
+         (mix-law (sh/path-join tdir "mix_law.aln"))
+         (mix-lean (sh/path-join tdir "MixLawTyped.lean"))
+         (_w4d (write-file mix-law "(def id1 ((x int)) -> int x)\n(law add0-law (x) (+ x 0) x)\n"))
+         (r-mlaw (run-lean-cli repo (list "--file" mix-law "--typed" "--import-prelude" "--module" "MixLawTyped" "--out" mix-lean)))
+         (ok (and ok (check (fx= (at r-mlaw 0) 0) (cat "mix_law.aln failed: " (at r-mlaw 2)))))
+         (mix-txt (if (fx= (at r-mlaw 0) 0) (read-file mix-lean) ""))
+         (ok (and ok (check (s/contains mix-txt "#print axioms AlienNative.id1_aval_bridge") "mixed law + --typed must emit #print axioms for native bridges")))
+         ;; 5c. Raw byte-offset slice comparator selftest (CRLF, EOF newline, legacy #print axioms, module name)
+         (r-sl (sh/exec-cmd (list (sh/path-join repo "build/alien-run") "--lib-dir" (sh/path-join repo "lib")
+                                  (sh/path-join repo "bench/verify/typed_pilot/check-typed-pilot-extraction.aln") "--selftest") ""))
+         (ok (and ok (check (fx= (at r-sl 0) 0) (cat "extraction raw-slice selftest failed: " (at r-sl 1) (at r-sl 2)))))
+         ;; 6. Positive comprehensive fixture covering ALL R1 + R2 invariants
+         (pos-aln (sh/path-join tdir "pos_typed.aln"))
+         (pos-lean (sh/path-join tdir "PosTyped.lean"))
+         (_w5 (write-file pos-aln
+                (cat "(struct native (x i64))\n"
+                     "(struct alien-typed-prelude (a-of-i64 i64))\n"
+                     "(def narrow-fwd ((b FwdByte)) -> int (+ b 1))\n"
+                     "(type FwdByte (i64 x (and (>= x 0) (<= x 255))))\n"
+                     "(def onesided-stays-i64 ((b (i64 x (<= x 255)))) -> int (+ b 1))\n"
+                     "(module m0 (export Base) (type Base (i64 x (and (>= x 0) (< x 4294967296)))))\n"
+                     "(module m1 (import m0 :as b) (export U32R f) (type U32R b/Base) (def f ((x (i64 x (and (>= x 0) (<= x 255))))) -> int (+ x 1)))\n"
+                     "(module m2 (import m1 :as a) (type Base (i64 x (and (>= x 0) (<= x 255)))) (def f ((x a/U32R)) -> int (+ x 1)))\n"
+                     "(def par-shadow ((x int)) -> int (let ((x 1) (y x)) y))\n"
+                     "(def neg1 ((x int)) -> int (- x))\n"
+                     "(def zero-arg () -> int 7)\n"
+                     "(def use-zero () -> int (+ (zero-arg) 1))\n"
+                     "(def id64 ((x i64)) -> i64 x)\n"
+                     "(def wrap-exact-to-i64 ((a i64) (b i64)) -> int (id64 (+ a b)))\n"
+                     "(def call-id64-lit ((y int)) -> int (+ y (id64 42)))\n"
+                     "(def mk-t1 ((x int)) -> (tuple int) (vec x))\n"
+                     "(def mk-t3 ((a int) (b int) (c int)) -> (tuple int int int) (vec a b c))\n"
+                     "(def mk-t4 ((a int) (b int) (c int) (d int)) -> (tuple int int int int) (vec a b c d))\n"
+                     "(def opt-t3-some () -> (? (tuple int int int)) (vec 1 2 3))\n"
+                     "(def opt-p3-some () -> (? (pair int (pair int int))) (cons 1 (cons 2 3)))\n"
+                     "(def opt-t3-if ((f bool)) -> (? (tuple int int int)) (if f (vec 1 2 3) nil))\n"
+                     "(def opt-p3-if ((f bool)) -> (? (pair int (pair int int))) (if f (cons 1 (cons 2 3)) nil))\n"
+                     "(def add-u64-int ((a int) (b int)) -> int (u64+ a b))\n"
+                     "(def neg-byte ((s str)) -> int (char-code-at s -1))\n"
+                     "(def neg-u16 ((s str)) -> int (bytes-u16-at s -1))\n"
+                     "(def get-nat ((s native)) -> i64 (native-x s))\n"
+                     "(def get-atp ((s alien-typed-prelude)) -> i64 (alien-typed-prelude-a-of-i64 s))\n")))
+         (r-pos (run-lean-cli repo (list "--file" pos-aln "--typed" "--import-prelude" "--module" "PosTyped" "--out" pos-lean)))
+         (ok (and ok (check (fx= (at r-pos 0) 0) (cat "pos_typed.aln failed: " (at r-pos 2)))))
+         (pos-txt (if (fx= (at r-pos 0) 0) (read-file pos-lean) ""))
+         (ok (and ok (check (s/contains pos-txt "def narrow_fwd (__xal_var_b : _root_.UInt8)") "forward alias FwdByte must narrow to UInt8")))
+         (ok (and ok (check (s/contains pos-txt "def m1_f (__xal_var_x : _root_.UInt8)") "module m1/f must narrow to UInt8")))
+         (ok (and ok (check (s/contains pos-txt "def m2_f (__xal_var_x : _root_.UInt32)") "imported alias a/U32R must narrow to UInt32")))
+         (ok (and ok (check (s/contains pos-txt "def onesided_stays_i64 (__xal_var_b : _root_.Int64)") "one-sided refinement must retain Int64")))
+         (ok (and ok (check (s/contains pos-txt "((fun __xal_var_x __xal_var_y => __xal_var_y)") "parallel let must avoid binder capture")))
+         ;; 6b. Dedicated user-`decide` shadowing fixture: verify M.AlienNative uses `_root_.Decidable.decide`
+         ;; (note: legacy top-level `cmp_lt_bool` uses bare `decide`, so put `decide` inside a separate module `mdec` or test `_root_.Decidable.decide` directly).
+         (dec-aln (sh/path-join tdir "user_decide.aln"))
+         (dec-lean (sh/path-join tdir "UserDecide.lean"))
+         (_w5b (write-file dec-aln "(def decide ((x int)) -> int (+ x 1))\n(def cmp-u64 ((a int) (b int)) -> bool (u64< a b))\n"))
+         (r-dec (run-lean-cli repo (list "--file" dec-aln "--typed" "--import-prelude" "--module" "UserDecide" "--out" dec-lean)))
+         (ok (and ok (check (fx= (at r-dec 0) 0) (cat "user_decide.aln failed: " (at r-dec 2)))))
+         (dec-txt (if (fx= (at r-dec 0) 0) (read-file dec-lean) ""))
+         (ok (and ok (check (s/contains dec-txt "(_root_.Decidable.decide (") "comparisons must emit _root_.Decidable.decide")))
+         (ok (and ok (check (not (s/contains pos-txt "theorem wrap_exact_to_i64_aval_bridge")) "unproved exact Int sum to i64 callee must NOT auto-bridge")))
+         (ok (and ok (check (not (s/contains pos-txt "theorem call_id64_lit_aval_bridge")) "int-mode literal passed to i64 callee must NOT emit broken bridge")))
+         (ok (and ok (check (s/contains pos-txt "aStrByteAtI") "char-code-at must normalize negative indices")))
+         (ok (and ok (check (s/contains pos-txt "aStrU16AtI") "bytes-u16-at must reject negative offsets")))
+         (ok (and ok (check (s/contains pos-txt "theorem mk_t1_aval_bridge") "mk_t1 must auto-bridge")))
+         (ok (and ok (check (s/contains pos-txt "theorem mk_t3_aval_bridge") "mk_t3 must auto-bridge")))
+         (ok (and ok (check (s/contains pos-txt "theorem mk_t4_aval_bridge") "mk_t4 must auto-bridge")))
+         (ok (and ok (check (s/contains pos-txt "def opt_t3_some ") "opt_t3_some must coerce tuple3 to Option via canonical Prod rope")))
+         (ok (and ok (check (s/contains pos-txt "def opt_p3_some ") "opt_p3_some must coerce nested pair to Option via canonical Prod rope")))
+         (ok (and ok (check (s/contains pos-txt "def opt_t3_if ") "opt_t3_if must unify tuple3 and nil into Option")))
+         (ok (and ok (check (s/contains pos-txt "def opt_p3_if ") "opt_p3_if must unify nested pair and nil into Option")))
+         ;; 6c. Cross-shape canonical rope parity: tuple3 and right-nested pair share identical Lean Prod type & rope.
+         (ok (and ok (check (and (s/contains pos-txt "def opt_t3_some : (_root_.Option (_root_.Prod _root_.Int (_root_.Prod _root_.Int _root_.Int)))")
+                                 (s/contains pos-txt "def opt_p3_some : (_root_.Option (_root_.Prod _root_.Int (_root_.Prod _root_.Int _root_.Int)))"))
+                            "tuple3 and right-nested pair must emit identical canonical Prod Lean types")))
+         (ok (and ok (check (s/contains pos-txt "theorem add_u64_int_aval_bridge") "add_u64_int must auto-bridge")))
+         (ok (and ok (check (s/contains pos-txt "theorem neg1_aval_bridge") "unary negation neg1 must auto-bridge")))
+         ;; 7. Deep nesting O(n) expression-rope AND composite-carrier-descriptor regression (250 levels each).
+         (deep-aln (sh/path-join tdir "deep_nested.aln"))
+         (_wd (write-file deep-aln
+                (cat "(def deep-ite ((x int)) -> int " (mk-deep-nested 250 "0") ")\n"
+                     "(def deep-cons () -> int " (mk-deep-cons 250 "0") ")\n")))
+         (r-deep (run-lean-cli repo (list "--file" deep-aln "--typed" "--import-prelude" "--module" "DeepNested")))
+         (deep-out (if (fx= (at r-deep 0) 0) (at r-deep 1) ""))
+         (ns-pos (string-find deep-out "namespace AlienNative" 0))
+         (deep-ns (if (fx>= ns-pos 0) (sub deep-out ns-pos (len deep-out)) ""))
+         (ok (and ok (check (and (fx= (at r-deep 0) 0)
+                                 (s/contains deep-ns "def deep_ite ")
+                                 (s/contains deep-ns "def deep_cons ")
+                                 (fx< (len deep-ns) 131072))
+                            "250-deep nested if+and and nested cons must extract inside AlienNative in O(n) size"))))
+    (cond
+      ((not ok) (progn (sh/rm-rf tdir) 1))
+      ((null lean-bin)
+       (progn (sh/rm-rf tdir) (print "[SKIP] typed_native_test: lean not found (AST & CLI checks passed; Lean kernel checks skipped)") 0))
+      (t
+       (let* ((r-l1 (run-rv repo (list "--verify-acr-file" pos-lean)))
+              (ok (and ok (check (fx= (at r-l1 0) 0) (cat "PosTyped.lean failed --verify-acr-file: " (at r-l1 1) (at r-l1 2)))))
+              (r-lmix (run-rv repo (list "--verify-acr-file" mix-lean)))
+              (ok (and ok (check (fx= (at r-lmix 0) 0) (cat "MixLawTyped.lean failed --verify-acr-file: " (at r-lmix 1) (at r-lmix 2)))))
+              ;; Live semantic proof check: parallel-let, 0-arg call, user `decide`, negative indices
+              (sem-lean (sh/path-join tdir "SemCheck.lean"))
+              (_ws (write-file sem-lean
+                     (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport PosTyped\nimport UserDecide\n"
+                          "theorem t_par : PosTyped.AlienNative.par_shadow 42 = 42 := rfl\n"
+                          "theorem t_zero : PosTyped.AlienNative.use_zero = 8 := rfl\n"
+                          "theorem t_dec : UserDecide.AlienNative.cmp_u64 1 2 = true := rfl\n"
+                          "theorem t_neg_b : PosTyped.AlienNative.neg_byte #[10, 20, 30] = 30 := rfl\n"
+                          "theorem t_neg_u16 : PosTyped.AlienNative.neg_u16 #[10, 20, 30] = 0 := rfl\n"
+                          "theorem t_opt_t3 : PosTyped.AlienNative.opt_t3_some = PosTyped.AlienNative.opt_p3_some := rfl\n"
+                          "theorem t_opt_if : PosTyped.AlienNative.opt_t3_if true = PosTyped.AlienNative.opt_p3_if true := rfl\n")))
+              (r-s0 (sh/exec-cmd (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienPrelude.olean") (sh/path-join repo "bench/verify/AlienPrelude.lean")) ""))
+              (r-s1 (if (fx= (at r-s0 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" (sh/path-join repo "bench/verify") "-o" (sh/path-join tdir "AlienTypedPrelude.olean") (sh/path-join repo "bench/verify/AlienTypedPrelude.lean")) "") r-s0))
+              (r-s2 (if (fx= (at r-s1 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir "-o" (sh/path-join tdir "PosTyped.olean") pos-lean) "") r-s1))
+              (r-s2b (if (fx= (at r-s2 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-DwarningAsError=true" "-R" tdir "-o" (sh/path-join tdir "UserDecide.olean") dec-lean) "") r-s2))
+              (r-s3 (if (fx= (at r-s2b 0) 0) (sh/exec-timeout 120 (list (cons "LEAN_PATH" tdir)) (list lean-bin "-R" tdir sem-lean) "") r-s2b))
+              (ok (and ok (check (fx= (at r-s3 0) 0) (cat "SemCheck.lean failed: " (at r-s3 1) (at r-s3 2)))))
+              (_rm (sh/rm-rf tdir)))
+         (if ok
+           (progn (print "[PASS] typed_native_test (CLI, Kahn order, collisions+laws, fwd/imported aliases, _root_.decide, 0-arg, parallel-let, signed idx, live Lean 4.36.0)") 0)
+           1))))))

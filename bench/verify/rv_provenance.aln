@@ -231,6 +231,15 @@
           "bench/verify/vault/OsVaultSmExtracted.lean"
           "bench/verify/vault/OsVaultV2SmExtracted.lean"))
 
+  ;; Explicit repo-relative manifest of static shared support libraries and proof-only tactic packs.
+  (def- support-lib-manifest () -> (list str)
+    (list "bench/verify/AlienTypedPrelude.lean"
+          "bench/verify/AlienSimp.lean"))
+
+  ;; True iff rel is one of the explicit shared support-lib / tactic-pack modules.
+  (def- support-lib-p ((rel str)) -> bool
+    (not (null (member rel (support-lib-manifest)))))
+
   ;; True iff rel is one of the 14 explicit negative-test / mutant-refutation fixtures.
   (def- negative-fixture-p ((rel str)) -> bool
     (not (null (member rel (negative-fixture-manifest)))))
@@ -504,6 +513,7 @@
           'rv-tls-sansio-extraction
           'rv-noise-extraction
           'rv-db-extraction
+          'rv-db-typed-extraction
           'rv-db-mobile-extraction
           'rv-media-extraction
           'rv-touch-extraction
@@ -538,7 +548,7 @@
                     (let ((kf (car (cdr (cdr node)))))
                       (and (pairp kf) (eq (car kf) 'quote) (pairp (cdr kf))
                            (symbolp (car (cdr kf)))
-                           (not (null (member (car (cdr kf)) '(extracted alien-s-extracted prelude alien-s-prelude))))))
+                           (not (null (member (car (cdr kf)) '(extracted extracted-typed alien-s-extracted prelude alien-s-prelude))))))
                     (pairp (cdr (cdr (cdr node))))
                     (stringp (car (cdr (cdr (cdr node))))))
              (put m (car (cdr (cdr (cdr node)))) t)
@@ -927,6 +937,7 @@
           (cond
             ((eq (car tag-r) 'err) tag-r)
             ((negative-fixture-p rel) (cons 'ok "exempt:negative-fixture"))
+            ((support-lib-p rel) (cons 'ok "exempt:support-lib"))
             ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4)) (cons 'ok "exempt:generated"))
             ((eq (car tag-r) 'none)
              (cons 'err (cat rel ": missing '-- @alien-proof: extracted | pinned-model | design-spec' header in lines 1..30")))
@@ -1016,6 +1027,8 @@
            (audit-files-loop root (cdr files) ctx (bump-count cnts "invalid-tag") (cons (cdr tag-r) errs)))
           ((negative-fixture-p rel)
            (audit-files-loop root (cdr files) ctx (bump-count cnts "negative-fixture") errs))
+          ((support-lib-p rel)
+           (audit-files-loop root (cdr files) ctx (bump-count cnts "support-lib") errs))
           ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4))
            (audit-files-loop root (cdr files) ctx (bump-count cnts "generated") errs))
           ((eq (car tag-r) 'none)
@@ -1042,6 +1055,7 @@
            (errs (cdr res))
            (tot (length files))
            (gen (map-count cnts "generated"))
+           (sup (map-count cnts "support-lib"))
            (neg (map-count cnts "negative-fixture"))
            (t-ext (map-count cnts "extracted"))
            (t-pin (map-count cnts "pinned-model"))
@@ -1051,11 +1065,12 @@
            (ul-pin (map-count cnts "legacy-pinned-model"))
            (ul-unp (map-count cnts "legacy-unpinned"))
            (inv (map-count cnts "invalid-tag"))
-           (proofs (fx- (fx- tot gen) neg)))
+           (proofs (fx- (fx- (fx- tot gen) sup) neg)))
       (progn
         (print "=== Alien Lean 4 Proof Provenance Audit ===")
         (print (cat "  total .lean files:       " (str tot)))
         (print (cat "  generated / preludes:    " (str gen)))
+        (print (cat "  support libs / tactics:  " (str sup)))
         (print (cat "  negative test fixtures:  " (str neg)))
         (print (cat "  proof files audited:     " (str proofs)))
         (print (cat "  tagged extracted:        " (str t-ext)))
@@ -1066,6 +1081,7 @@
         (print (cat "  invalid / broken tags:   " (str inv)))
         (print (cat "PROVENANCE_AUDIT_JSON={\"total\":" (str tot)
                     ",\"generated\":" (str gen)
+                    ",\"support_libs\":" (str sup)
                     ",\"negative_fixtures\":" (str neg)
                     ",\"proof_files\":" (str proofs)
                     ",\"extracted\":" (str t-ext)
