@@ -1,0 +1,1937 @@
+;;; lib/stack_depth_cfg.aln -- Pure graph, FIFO worklist, Tarjan SCC & byte-safe escaping helpers for stack_depth.
+;;; Zero external dependencies, `--caps none --strict-types`, worst-case O(V + E) iterative Tarjan SCC.
+
+(module stack_depth_cfg
+  (export
+    FifoQ make-fifoq fifoq-hd fifoq-tl fq-empty fq-pop fq-enq-list fq-enq-one
+    TFrame make-tframe tframe-u tframe-edges
+    TarjSt make-tarjst tarjst-idx-cnt tarjst-scc-cnt tarjst-disc tarjst-low
+    tarjst-onstk tarjst-stk tarjst-comp-of tarjst-sccs
+    run-tarjan mark-cyclic-verts mark-list-true any-in-pvec?
+    pv-i64 pv-bool pv-lists imax imin mem-i64? mem-str? starts-with? push-num-ids
+    list-to-map filter-in-map prepend-pairs
+    sec-key checked-sec-off ext-noreturn? ext-ffi-tramp-helper? ext-rt-rbp-helper?
+    rt-unwind-sym?
+    TcAlias make-tcalias run-tc-alias-flow
+    eval-term-unw mark-unw-reach
+    TrampFn make-trampfn TrampInfo make-trampinfo trampinfo-entry trampinfo-r10-rel
+    trampinfo-gs-leaf trampinfo-wrap trampinfo-safe-exit trampinfo-rt-ent compute-tramp-info tramp-wrap-restores-r15?
+    collect-leaders add-preds rev-push mark-ldr-list add-pad-blks blk-has-syscall?
+    CALLEE-MASK CALLEE-FULL CALLEE-FULL-INIT
+    CsSt make-csst csst-d csst-rbp-d csst-orig csst-s3 csst-s5 csst-s12 csst-s13 csst-s14 csst-s15
+    csst-rl-m csst-rl-o csst-rl-sp cs-mk cs-upd cs-with-dro cs-rl-may-write-caller? cs-rl-may-read-caller? cs-rl-inval cs-step-rl
+    pv-csst cs-get-s cs-set-s cs-prune-below cs-prune-ge cs-keep-s join-cs
+    RspState make-rspstate rspstate-delta rspstate-slack rspstate-ep rspstate-bp-fp
+    rspstate-rbp-d rspstate-rbp-s rspstate-rbp-ep rspstate-sav-r rspstate-sav-d rspstate-sav-s rspstate-sav-ep
+    rspstate-sp-base rspstate-sp-off rspstate-sp-at-d rspstate-sp-at-s rspstate-sp-at-ep
+    rspstate-sp-d rspstate-sp-s rspstate-sp-ep
+    pv-rsps rsp-entry rsp-with-dse rsp-with-sav join-rsp may-overwrite-retaddr? red-zone-depth rsp-escape-err?
+    BlkGuard make-blkguard blkguard-slim-r blkguard-slim-add blkguard-rsp-r blkguard-rsp-sub
+    blkguard-flags-k blkguard-cmp-allow blkguard-used-srcs blkguard-has-alloc blkguard-has-prior-call
+    slim-src-bit slim-src-ok? scan-blk-guard)
+
+  (import result :as res)
+  (import binfmt_wire :as w)
+  (import stack_depth_x64 :as x64)
+
+  ;; --- Shared pvec & small utilities ---
+
+  ;; Build a `pvec` of `n` copies of `i64` `v`.
+  (def pv-i64 ((n i64) (v i64)) -> (pvec i64) (pv-i64-lp n v (pvec-empty)))
+  ;; Tail-recursive fill helper for `pv-i64`.
+  (def- pv-i64-lp ((n i64) (v i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx<= n 0) acc (pv-i64-lp (fx- n 1) v (pvec-push acc v))))
+
+  ;; Build a `pvec` of `n` copies of `bool` `v`.
+  (def pv-bool ((n i64) (v bool)) -> (pvec bool) (pv-bool-lp n v (pvec-empty)))
+  ;; Tail-recursive fill helper for `pv-bool`.
+  (def- pv-bool-lp ((n i64) (v bool) (acc (pvec bool))) -> (pvec bool)
+    (if (fx<= n 0) acc (pv-bool-lp (fx- n 1) v (pvec-push acc v))))
+
+  ;; Build a `pvec` of `n` empty `(list i64)` entries.
+  (def pv-lists ((n i64)) -> (pvec (list i64)) (pv-lists-lp n (pvec-empty)))
+  ;; Tail-recursive fill helper for `pv-lists`.
+  (def- pv-lists-lp ((n i64) (acc (pvec (list i64)))) -> (pvec (list i64))
+    (if (fx<= n 0) acc (pv-lists-lp (fx- n 1) (pvec-push acc nil))))
+
+  ;; Integer max.
+  (def imax ((a i64) (b i64)) -> i64 (if (fx>= a b) a b))
+
+  ;; Integer min.
+  (def imin ((a i64) (b i64)) -> i64 (if (fx<= a b) a b))
+
+  ;; True iff `x` appears in `(list i64)` `xs`.
+  (def mem-i64? ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= (car xs) x) t) (t (mem-i64? x (cdr xs)))))
+
+  ;; True iff `s` appears in `(list str)` `xs`.
+  (def mem-str? ((s str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal (car xs) s) t) (t (mem-str? s (cdr xs)))))
+
+  ;; True iff `s` starts with prefix `pre`.
+  (def starts-with? ((s str) (pre str)) -> bool
+    (and (fx>= (len s) (len pre)) (equal (sub s 0 (len pre)) pre)))
+
+  ;; Push numeric IDs `ids` onto list `q`.
+  (def push-num-ids ((ids (list i64)) (q (list i64))) -> (list i64)
+    (if (null ids) q (push-num-ids (cdr ids) (cons (car ids) q))))
+
+  ;; Build membership map `m[u] = t` for list of integer IDs `ms`.
+  (def list-to-map ((ms (list i64)) (m (map i64 bool))) -> (map i64 bool)
+    (if (null ms) m (list-to-map (cdr ms) (put m (car ms) t))))
+
+  ;; Filter integer list `xs` to members present in map `in-c`.
+  (def filter-in-map ((xs (list i64)) (in-c (map i64 bool)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc
+      (let ((x (car xs)))
+        (filter-in-map (cdr xs) in-c (if (has in-c x) (cons x acc) acc)))))
+
+  ;; Tail-recursively prepend `(list (pair i64 i64))` `xs` onto `acc`.
+  (def prepend-pairs ((xs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null xs) acc (prepend-pairs (cdr xs) (cons (car xs) acc))))
+
+  ;; --- Policy & ELF target allowlist predicates ---
+
+  ;; Key string encoding `(sec-idx, off)` matching `stack_depth_x64`.
+  (def sec-key ((sec i64) (off i64)) -> str (cat (str sec) ":" (str off)))
+
+  ;; Checked non-wrapping integer sum `a + b + c` verified inside `[0, hi]` (Sol H5!).
+  (def checked-sec-off ((a i64) (b i64) (c i64) (hi i64)) -> i64
+    (let ((s (+ (+ a b) c)))
+      (if (and (fixnump s) (>= s 0) (<= s hi)) (let (((x i64) (if (eq 0 1) 0 s))) x) -1)))
+
+  ;; External noreturn allowlist used STRICTLY for control-flow reachability (NEVER stack depth -- Sol H1!).
+  ;; Excludes `rt_err_i64_msg` which returns an error message string.
+  (def ext-noreturn? ((nm str)) -> bool
+    (and (not (equal nm "rt_err_i64_msg"))
+      (or (equal nm "rt_sb_stack_err") (equal nm "rt_abort") (equal nm "abort")
+          (equal nm "exit") (equal nm "_exit") (equal nm "__assert_fail")
+          (equal nm "__stack_chk_fail") (equal nm "rt_div_zero")
+          (equal nm "rt_fatal_str") (equal nm "rt_fatal_nl") (equal nm "rt_fatal_str_plain")
+          (equal nm "rt_gc_oom") (equal nm "rt_sb_cap_err") (equal nm "rt_sandbox_fuel_err")
+          (equal nm "rt_b_error") (equal nm "rt_b_error_str") (equal nm "rt_panic")
+          (starts-with? nm "rt_err_") (starts-with? nm "rt_prim_oob"))))
+
+  ;; Exact allowlist of Alien shared-rt C-ABI FFI trampoline helpers preserving SysV `%rbp` & caller outer-sp slot.
+  (def ext-ffi-tramp-helper? ((nm str)) -> bool
+    (or (equal nm "rt_ffi_val_to_i64") (equal nm "rt_ffi_i64_to_val")
+        (equal nm "rt_ffi_val_to_u64") (equal nm "rt_ffi_u64_to_val")
+        (equal nm "rt_ffi_val_to_i32") (equal nm "rt_ffi_val_to_u32")
+        (equal nm "rt_ffi_val_to_f64") (equal nm "rt_ffi_f64_to_val")
+        (equal nm "rt_ffi_box_f64") (equal nm "rt_ffi_unbox_f64")
+        (equal nm "rt_ffi_cstr_to_val") (equal nm "rt_ffi_cbytes_to_val")
+        (equal nm "rt_ffi_cmutbytes_to_val") (equal nm "rt_ffi_cbytes_view_to_val")
+        (equal nm "rt_ffi_val_to_str") (equal nm "rt_ffi_str_to_val")
+        (equal nm "rt_ffi_val_to_bytes") (equal nm "rt_ffi_bytes_to_val")
+        (equal nm "rt_ffi_clear_last_err") (equal nm "rt_ffi_peek_lasterr")
+        (equal nm "rt_ffi_cleanup_unwind") (equal nm "rt_ffi_set_last_err_val")
+        (equal nm "rt_arena_unwind_to_depth") (equal nm "rt_lib_exit_maybe_trim")
+        (equal nm "rt_otel_unwind_to_depth") (equal nm "rt_lib_cstr_len")))
+
+  ;; Narrow allowlist of Alien shared-rt allocator helpers preserving SysV `%rbp` only (NEVER waives external/depth/guard).
+  (def ext-rt-rbp-helper? ((nm str)) -> bool
+    (or (equal nm "rt_alloc") (equal nm "rt_alloc_clo")))
+
+  ;; Exact minimal Alien low-level runtime unwind symbols eligible for narrow `--allow-runtime-unwind`.
+  (def rt-unwind-sym? ((nm str)) -> bool
+    (or (equal nm "rt_sb_longjmp") (equal nm "rt_unwind_return") (equal nm "rt_call_clo")))
+
+  ;; --- Flow-sensitive CFG register-alias dataflow for `%gs:0`, `%r14`, and `%r15` (Opus H3/L3, Sol H2/H4!) ---
+
+  ;; Register-alias bitmasks + exact stack-spill slots (`-1`=none, `>=0`=single slot depth, `-2`=unknown/multi;
+  ;; `pro15`: `0`=pre-prologue, `1`=exact single prologue `push %r15` slot live, `2`=ineligible/popped/extra-spill).
+  (struct TcAlias
+    (gs-ex i64) (gs-of i64) (r14-ex i64) (r14-of i64) (r15-ex i64) (r15-of i64)
+    (d i64) (rbp-d i64) (sp-gs i64) (sp-14 i64) (sp-15 i64) (pro15 i64))
+
+  ;; Build a `pvec` of `n` empty `(? TcAlias)` entries.
+  (def- pv-al ((n i64)) -> (pvec (? TcAlias)) (pv-al-lp n (pvec-empty)))
+  ;; Tail-recursive fill helper for `pv-al`.
+  (def- pv-al-lp ((n i64) (acc (pvec (? TcAlias)))) -> (pvec (? TcAlias))
+    (if (fx<= n 0) acc (pv-al-lp (fx- n 1) (pvec-push acc nil))))
+
+  ;; Monotone 3-level spill-slot lattice join (`-1` < `k >= 0` < `-2`).
+  (def- join-sp ((a i64) (b i64)) -> i64
+    (cond ((fx= a b) a) ((fx= a -1) b) ((fx= b -1) a) (t -2)))
+
+  ;; Join two TcAlias states via monotone lattice join; returns `(merged . changed?)`.
+  (def- join-al ((a TcAlias) (b TcAlias)) -> (pair TcAlias bool)
+    (let* ((ge (fxor (tcalias-gs-ex a) (tcalias-gs-ex b))) (go (fxor (tcalias-gs-of a) (tcalias-gs-of b)))
+           (e14 (fxor (tcalias-r14-ex a) (tcalias-r14-ex b))) (o14 (fxor (tcalias-r14-of a) (tcalias-r14-of b)))
+           (e15 (fxor (tcalias-r15-ex a) (tcalias-r15-ex b))) (o15 (fxor (tcalias-r15-of a) (tcalias-r15-of b)))
+           (d2 (if (fx= (tcalias-d a) (tcalias-d b)) (tcalias-d a) -1))
+           (rd2 (if (fx= (tcalias-rbp-d a) (tcalias-rbp-d b)) (tcalias-rbp-d a) -1))
+           (sg (join-sp (tcalias-sp-gs a) (tcalias-sp-gs b)))
+           (s14 (join-sp (tcalias-sp-14 a) (tcalias-sp-14 b)))
+           (s15 (join-sp (tcalias-sp-15 a) (tcalias-sp-15 b)))
+           (p15 (imax (tcalias-pro15 a) (tcalias-pro15 b)))
+           (chg (or (not (fx= ge (tcalias-gs-ex a))) (not (fx= go (tcalias-gs-of a)))
+                    (not (fx= e14 (tcalias-r14-ex a))) (not (fx= o14 (tcalias-r14-of a)))
+                    (not (fx= e15 (tcalias-r15-ex a))) (not (fx= o15 (tcalias-r15-of a)))
+                    (not (fx= d2 (tcalias-d a))) (not (fx= rd2 (tcalias-rbp-d a)))
+                    (not (fx= sg (tcalias-sp-gs a))) (not (fx= s14 (tcalias-sp-14 a)))
+                    (not (fx= s15 (tcalias-sp-15 a))) (not (fx= p15 (tcalias-pro15 a))))))
+      (cons (make-tcalias ge go e14 o14 e15 o15 d2 rd2 sg s14 s15 p15) chg)))
+
+  ;; True iff memory store `ins` may hit guard-limit `[504, 512)` or TC+0x12050 `[73808, 73816)` via direct/aliased `(ex, of)` bases!
+  (def- store-hits-alias? ((ins x64/X64Insn) (has-r bool) (ex i64) (of i64)) -> bool
+    (let* ((mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins))
+           (b-mb (if (fx>= mb 0) (fxshl 1 mb) 0)) (b-ix (if (fx>= ix 0) (fxshl 1 ix) 0))
+           (disj (and (x64/x64insn-exact-store ins) (not has-r) (fx= ix -1) (fx> msz 0)
+                      (or (fx<= (fx+ dp msz) 504) (fx>= dp 512))
+                      (or (fx<= (fx+ dp msz) 73808) (fx>= dp 73816)))))
+      (and (x64/x64insn-writes-mem ins) (fx= (x64/x64insn-seg-pfx ins) 0)
+           (or (not (fx= (fxand of (fxor b-mb b-ix)) 0))
+               (not (fx= (fxand ex b-ix) 0))
+               (and (not (fx= (fxand ex b-mb) 0)) (not disj))))))
+
+  ;; True iff `ins` is a clean reload (`pop reg` or unrelocated 64-bit `0x8B` `SK-RELOAD-REG`).
+  (def- clean-sp-reload? ((ins x64/X64Insn) (has-r bool)) -> bool
+    (let ((sk (x64/x64insn-sk ins)))
+      (or (fx= sk (x64/SK-POP-REG)) (and (fx= sk (x64/SK-RELOAD-REG)) (not has-r)))))
+
+  ;; True iff ANY stack memory operation (load, RMW, or store) at `(ins, d, rd)` may overlap spilled alias slot `sp`!
+  (def- mem-touches-sp? ((ins x64/X64Insn) (d i64) (rd i64) (sp i64)) -> bool
+    (if (fx= sp -1) nil
+      (let ((sk (x64/x64insn-sk ins)) (cf (x64/x64insn-cf ins)) (mb (x64/x64insn-base ins))
+            (ix (x64/x64insn-mem-ix ins)) (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins)))
+        (cond
+          ((fx= sk (x64/SK-POP-REG)) (or (fx= sp -2) (fx< d 0) (fx= d sp)))
+          ((or (fx= sk (x64/SK-PUSH-REG)) (fx= sk (x64/SK-LOAD-SLIM)) (fx<= msz 0)
+               (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-SYSCALL)) (fx= cf (x64/CF-RET))) nil)
+          ((fx= sp -2) t)
+          ((and (fx= (x64/x64insn-seg-pfx ins) 0) (or (fx= mb 4) (fx= mb 5)))
+           (let ((bd (if (fx= mb 4) d rd)))
+             (if (or (fx< bd 0) (not (fx= ix -1))) t
+               (let ((lhi (fx- bd dp)) (llo (fx- bd (fx+ dp msz))))
+                 (and (fx> lhi (fx- sp 8)) (fx< llo sp))))))
+          (t nil)))))
+
+  ;; True iff `ins` escapes a TC alias `(ex, of, sp)` via non-GPR write, non-plain spill, mem-to-mem, or RMW/non-0x8B read!
+  (def- tc-op-escapes? ((ins x64/X64Insn) (has-r bool) (ex i64) (of i64) (d i64) (rd i64) (sp i64)) -> bool
+    (let* ((sk (x64/x64insn-sk ins)) (cf (x64/x64insn-cf ins)) (wmem (x64/x64insn-writes-mem ins))
+           (rmk (x64/x64insn-rmask ins)) (rg (x64/x64insn-reg ins)) (al (fxor ex of))
+           (b-rg (if (fx>= rg 0) (fxshl 1 rg) 0)) (st-rmk (fxor b-rg rmk))
+           (ok-spill (or (fx= sk (x64/SK-PUSH-REG)) (and (fx= sk (x64/SK-SPILL-REG)) (not has-r))))
+           (bad-st (and wmem (fx= cf (x64/CF-FALL)) (not (fx= (fxand al st-rmk) 0)) (not ok-spill)))
+           (bad-ngw (and (x64/x64insn-non-gpr-wr ins) (not (fx= (fxand al rmk) 0))))
+           (bad-mx (and (x64/x64insn-mem-xfer ins) (not (fx= sp -1))))
+           (pure-ow (and wmem (x64/x64insn-exact-store ins) (not has-r)))
+           (bad-sp (and (mem-touches-sp? ins d rd sp) (not (clean-sp-reload? ins has-r)) (not pure-ow))))
+      (or bad-st bad-ngw bad-mx bad-sp)))
+
+  ;; Update spilled stack slot `sp` ONLY on plain `push reg` or unrelocated `0x89` `SK-SPILL-REG`.
+  (def- step-one-sp ((ins x64/X64Insn) (has-r bool) (ex i64) (of i64) (d i64) (rd i64) (sp i64) (own-r i64)) -> i64
+    (let* ((sk (x64/x64insn-sk ins)) (rg (x64/x64insn-reg ins))
+           (mb (x64/x64insn-base ins)) (dp (x64/x64insn-disp ins))
+           (al (fxor ex of)) (b-rg (if (fx>= rg 0) (fxshl 1 rg) 0)))
+      (cond
+        ((and (fx= sk (x64/SK-PUSH-REG)) (not (fx= (fxand al b-rg) 0)))
+         (join-sp sp (if (fx>= d 0) (fx+ d 8) -2)))
+        ((and (fx= sk (x64/SK-POP-REG)) (fx= rg own-r) (fx>= sp 0) (fx= d sp)) -1)
+        ((and (fx= sk (x64/SK-SPILL-REG)) (not has-r) (fx>= rg 0) (not (fx= (fxand al b-rg) 0)))
+         (let* ((bd (if (fx= mb 4) d rd))
+                (slot (if (fx>= bd 0) (fx- bd dp) -2)))
+           (join-sp sp (if (fx>= slot 0) slot -2))))
+        (t sp))))
+
+  ;; Fail-closed flow-sensitive update of one `(ex, of)` pair across `ins`.
+  ;; Does NOT gate propagation on `wfl`: ANY non-stack GPR write with `(rmask & (ex|of)) != 0` taints ALL bits
+  ;; in `wmask`; ONLY clears bits in `wmask` when `(rmask & (ex|of)) == 0`.
+  (def- step-one-al ((ins x64/X64Insn) (has-r bool) (ex i64) (of i64) (seed-b i64) (d i64) (rd i64)
+                     (sp i64) (own-r i64)) -> (pair i64 i64)
+    (let* ((sk (x64/x64insn-sk ins)) (cf (x64/x64insn-cf ins)) (rg (x64/x64insn-reg ins))
+           (rg2 (x64/x64insn-reg2 ins)) (mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (dp (x64/x64insn-disp ins)) (wmem (x64/x64insn-writes-mem ins)) (wm (x64/x64insn-wmask ins))
+           (rmk (x64/x64insn-rmask ins)) (wfl (x64/x64insn-writes-flags ins))
+           (al (fxor ex of))
+           (keep (fxxor 65535 wm)) (ex1 (fxand ex keep)) (of1 (fxand of keep))
+           (b-rg (if (fx>= rg 0) (fxshl 1 rg) 0)) (b-r2 (if (fx>= rg2 0) (fxshl 1 rg2) 0))
+           (b-mb (if (fx>= mb 0) (fxshl 1 mb) 0))
+           (is-mov (and (fx= sk (x64/SK-NONE)) (not wmem) (not wfl) (fx>= rg 0) (fx>= rg2 0)
+                        (fx= wm b-rg) (fx= rmk b-r2)))
+           (is-lea (and (fx= sk (x64/SK-LEA64)) (not wmem) (fx= (x64/x64insn-mem-sz ins) 0)
+                        (fx>= rg 0) (fx>= mb 0) (fx= wm b-rg)))
+           (from-sp (and (clean-sp-reload? ins has-r) (fx>= rg 0) (not (fx= rg own-r)) (mem-touches-sp? ins d rd sp)))
+           (is-stk-op (or (fx= sk (x64/SK-PUSH-REG)) (fx= sk (x64/SK-POP-REG))
+                          (fx= sk (x64/SK-LEAVE)) (fx= sk (x64/SK-ENTER))
+                          (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-ICALL))
+                          (fx= cf (x64/CF-SYSCALL)) (fx= cf (x64/CF-RET)))))
+      (cond
+        ((fx> seed-b 0) (cons (fxor ex1 seed-b) of1))
+        (from-sp (cons ex1 (fxor of1 b-rg)))
+        (is-stk-op (cons ex1 of1))
+        (is-mov
+         (cons (if (not (fx= (fxand ex b-r2) 0)) (fxor ex1 b-rg) ex1)
+               (if (not (fx= (fxand of b-r2) 0)) (fxor of1 b-rg) of1)))
+        (is-lea
+         (let ((from-ex (not (fx= (fxand ex b-mb) 0)))
+               (from-any (not (fx= (fxand al rmk) 0))))
+           (if (and from-ex (fx= ix -1) (fx= dp 0) (fx= rmk b-mb))
+             (cons (fxor ex1 b-rg) of1)
+             (cons ex1 (if from-any (fxor of1 b-rg) of1)))))
+        ((and (not (fx= wm 0)) (not (fx= (fxand rmk al) 0)))
+         (cons ex1 (fxor of1 wm)))
+        (t (cons ex1 of1)))))
+
+  ;; Track approximate `(d . rbp-d)` across one instruction for exact stack-slot alias matching.
+  (def- step-al-sp ((ins x64/X64Insn) (d i64) (rd i64)) -> (pair i64 i64)
+    (let ((sk (x64/x64insn-sk ins)) (imm (x64/x64insn-imm ins)) (wm (x64/x64insn-wmask ins)))
+      (cond
+        ((fx= sk (x64/SK-PUSH-REG)) (cons (if (fx>= d 0) (fx+ d 8) -1) rd))
+        ((fx= sk (x64/SK-POP-REG))
+         (cons (if (fx>= d 8) (fx- d 8) -1) (if (fx= (x64/x64insn-reg ins) 5) -1 rd)))
+        ((fx= sk (x64/SK-RSP-DELTA))
+         (cons (if (and (fx>= d 0) (fx>= (fx+ d imm) 0)) (fx+ d imm) -1)
+               (if (fx= (fxand wm 32) 0) rd -1)))
+        ((fx= sk (x64/SK-MOV-RBP-RSP)) (cons d d))
+        ((fx= sk (x64/SK-MOV-RSP-RBP))
+         (let ((d2 (if (fx>= rd 0) (fx- rd (x64/x64insn-disp ins)) -1)))
+           (cons (if (fx>= d2 0) d2 -1) rd)))
+        ((fx= sk (x64/SK-LEAVE)) (cons (if (fx>= rd 8) (fx- rd 8) -1) -1))
+        ((or (fx= sk (x64/SK-RSP-ALIGN)) (fx= sk (x64/SK-ENTER))
+             (fx= sk (x64/SK-RESTORE-RSP-REG)) (fx= sk (x64/SK-RSP-DYN)))
+         (cons -1 (if (fx= (fxand wm 32) 0) rd -1)))
+        (t (cons d (if (fx= (fxand wm 32) 0) rd -1))))))
+
+  ;; Step flow-sensitive TcAlias across `[i, ei)`, returning `(out-al . (3-bit-hits . pro-sp15-at-call?))`.
+  (def- step-al-blk ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (i i64) (ei i64)
+                     (call-ret bool) (al TcAlias) (hits i64) (sp15c bool)) -> (pair TcAlias (pair i64 bool))
+    (if (fx>= i ei) (cons al (cons hits sp15c))
+      (let* ((ins (at v i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (rg (x64/x64insn-reg ins)) (wmem (x64/x64insn-writes-mem ins)) (wm (x64/x64insn-wmask ins))
+             (has-r (has rm i)) (d (tcalias-d al)) (rd (tcalias-rbp-d al))
+             (ge (tcalias-gs-ex al)) (go (tcalias-gs-of al))
+             (e14 (tcalias-r14-ex al)) (o14 (tcalias-r14-of al))
+             (e15 (tcalias-r15-ex al)) (o15 (tcalias-r15-of al))
+             (sp15-old (tcalias-sp-15 al)) (pro15 (tcalias-pro15 al))
+             (h1 (if (or (store-hits-alias? ins has-r ge go) (tc-op-escapes? ins has-r ge go d rd (tcalias-sp-gs al))) (fxor hits 1) hits))
+             (h2 (if (or (store-hits-alias? ins has-r e14 o14) (tc-op-escapes? ins has-r e14 o14 d rd (tcalias-sp-14 al))) (fxor h1 2) h1))
+             (h4 (if (or (store-hits-alias? ins has-r e15 o15) (tc-op-escapes? ins has-r e15 o15 d rd sp15-old)) (fxor h2 4) h2))
+             ;; Returning call/tail-call with a non-canonical alias live in another GPR OR non-prologue spilled
+             ;; TC-alias slot escapes TC to callee; ONLY exact single prologue `push %r15` (`pro15 == 1`) is deferred
+             ;; per-call-site to `sp15c` for certified `tramp-wrap` safe-callee verification (Sol H3!).
+             (is-last (fx= (fx+ i 1) ei))
+             (bad-sp15 (or (fx= sp15-old -2) (and (fx>= sp15-old 0) (not (fx= pro15 1)))))
+             (h5 (if (and is-last call-ret)
+                   (fxor h4
+                     (fxor (if (or (not (fx= (fxand (fxor ge go) 65535) 0)) (not (fx= (tcalias-sp-gs al) -1))) 1 0)
+                       (fxor (if (or (not (fx= (fxand (fxor e14 o14) 49151) 0)) (not (fx= (tcalias-sp-14 al) -1))) 2 0)
+                             (if (or (not (fx= (fxand (fxor e15 o15) 32767) 0)) bad-sp15) 4 0))))
+                   h4))
+             (sp15c2 (or sp15c (and is-last call-ret (fx>= sp15-old 0) (fx= pro15 1))))
+             (is-gs0 (and (not wmem) (fx>= rg 0)
+                          (or (and (fx= (x64/x64insn-seg-pfx ins) 2) (fx= (x64/x64insn-base ins) -1)
+                                   (fx= (x64/x64insn-mem-ix ins) -1) (fx= (x64/x64insn-disp ins) 0))
+                              (and (fx= sk (x64/SK-NONE)) (fx= (x64/x64insn-slim-src ins) 1)))))
+             (g-seed (if is-gs0 (fxshl 1 rg) 0))
+             (p-gs (step-one-al ins has-r ge go g-seed d rd (tcalias-sp-gs al) -1))
+             (p-14 (step-one-al ins has-r e14 o14 0 d rd (tcalias-sp-14 al) 14))
+             (p-15 (step-one-al ins has-r e15 o15 0 d rd sp15-old 15))
+             (spg (step-one-sp ins has-r ge go d rd (tcalias-sp-gs al) -1))
+             (sp14 (step-one-sp ins has-r e14 o14 d rd (tcalias-sp-14 al) 14))
+             (sp15-raw (step-one-sp ins has-r e15 o15 d rd sp15-old 15))
+             (is-pro-push15 (and (fx= pro15 0) (fx= sk (x64/SK-PUSH-REG)) (fx= rg 15) (fx>= d 0)
+                                 (not (fx= (fxand (fxor e15 o15) 32768) 0)) (fx= sp15-old -1)))
+             (is-pro-keep0 (and (fx= pro15 0)
+                                (or (and (fx= sk (x64/SK-PUSH-REG)) (not (fx= rg 15)))
+                                    (and (fx= cf (x64/CF-FALL)) (not wmem) (fx= (fxand wm 32816) 0)))))
+             (is-pro-pop15 (and (fx= pro15 1) (fx= sk (x64/SK-POP-REG)) (fx= rg 15) (fx>= sp15-old 0) (fx= d sp15-old)))
+             (sp15-extra (and (fx= pro15 1) (or (fx= sk (x64/SK-PUSH-REG)) (fx= sk (x64/SK-SPILL-REG)))
+                              (fx>= rg 0) (or (fx= rg 15) (not (fx= (fxand (fxor e15 o15) (fxshl 1 rg)) 0)))))
+             (sp15 (if sp15-extra -2 sp15-raw))
+             (pro15-2 (cond (is-pro-push15 1) (is-pro-keep0 0)
+                            ((and (fx= pro15 1) (not is-pro-pop15) (not sp15-extra) (fx= sp15 sp15-old)) 1) (t 2)))
+             (dp2 (step-al-sp ins d rd)))
+        (step-al-blk v rm (fx+ i 1) ei call-ret
+          (make-tcalias (car p-gs) (cdr p-gs) (car p-14) (cdr p-14) (car p-15) (cdr p-15)
+            (car dp2) (cdr dp2) spg sp14 sp15 pro15-2) h5 sp15c2))))
+
+  ;; Run flow-sensitive CFG register-alias worklist across blocks `(si, ei, succs, call-ret)`,
+  ;; returning `(3-bit-hits . prologue-sp15-call-blks)`.
+  (def run-tc-alias-flow ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (nb i64)
+                          (starts (pvec i64)) (ends (pvec i64)) (succs (pvec (list i64)))
+                          (call-ret (pvec bool))) -> (pair i64 (list i64))
+    (if (fx<= nb 0) (cons 0 nil)
+      (let* ((al0 (make-tcalias 0 0 16384 0 32768 0 0 -1 -1 -1 -1 0))
+             (in0 (pvec-set (pv-al nb) 0 al0)))
+        (al-wl v rm starts ends succs call-ret in0 (make-fifoq (list 0) nil)
+          (pvec-set (pv-bool nb nil) 0 t) 0 (pv-bool nb nil) nil))))
+
+  ;; FIFO worklist for flow-sensitive CFG alias analysis.
+  (def- al-wl ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (starts (pvec i64)) (ends (pvec i64))
+               (succs (pvec (list i64))) (call-ret (pvec bool)) (in-al (pvec (? TcAlias)))
+               (q FifoQ) (inq (pvec bool)) (hits i64) (sp15m (pvec bool)) (sp15b (list i64))) -> (pair i64 (list i64))
+    (let* ((pp (fq-pop q)) (b (car pp)) (q1 (cdr pp)))
+      (if (fx< b 0) (cons hits sp15b)
+        (let* ((inq1 (pvec-set inq b nil)) (al0 (pvec-ref in-al b)))
+          (if (null al0) (al-wl v rm starts ends succs call-ret in-al q1 inq1 hits sp15m sp15b)
+            (let* ((sp (step-al-blk v rm (pvec-ref starts b) (pvec-ref ends b) (pvec-ref call-ret b) al0 hits nil))
+                   (pr (al-prop (pvec-ref succs b) (car sp) in-al q1 inq1))
+                   (add-b (and (cdr (cdr sp)) (not (pvec-ref sp15m b)))))
+              (al-wl v rm starts ends succs call-ret (car pr) (car (cdr pr)) (cdr (cdr pr))
+                (car (cdr sp)) (if add-b (pvec-set sp15m b t) sp15m) (if add-b (cons b sp15b) sp15b))))))))
+
+  ;; Propagate out-alias state to successor blocks.
+  (def- al-prop ((ss (list i64)) (al TcAlias) (in-al (pvec (? TcAlias))) (q FifoQ) (inq (pvec bool)))
+    -> (pair (pvec (? TcAlias)) (pair FifoQ (pvec bool)))
+    (if (null ss) (cons in-al (cons q inq))
+      (let* ((s (car ss)) (prev (pvec-ref in-al s)))
+        (if (null prev)
+          (let ((ep (fq-enq-one s q inq)))
+            (al-prop (cdr ss) al (pvec-set in-al s al) (car ep) (cdr ep)))
+          (let ((pr (join-al prev al)))
+            (if (cdr pr)
+              (let ((ep (fq-enq-one s q inq)))
+                (al-prop (cdr ss) al (pvec-set in-al s (car pr)) (car ep) (cdr ep)))
+              (al-prop (cdr ss) al in-al q inq)))))))
+
+  ;; --- Memoized O(B + E) terminal-unwind suffix verifier (Sol M1 & M2!) ---
+
+  ;; Memoized O(B + E) query checking whether EVERY suffix path from `start-b` is acyclic, syscall-free,
+  ;; has no uncovered fallthrough, and terminates strictly at `CF-IJMP` or genuine hardware `CF-TRAP` (`imm == 0`,
+  ;; rejecting promoted exit syscalls 60/231!). `col`: `0`=unvisited, `1`=visiting, `2`=valid, `3`=invalid.
+  (def eval-term-unw ((cfs (pvec i64)) (imms (pvec i64)) (tbs (pvec i64)) (fbs (pvec i64))
+                      (ffns (pvec i64)) (syss (pvec bool)) (col (pvec i64)) (start-b i64)) -> (pair bool (pvec i64))
+    (let ((c0 (pvec-ref col start-b)))
+      (cond
+        ((fx= c0 2) (cons t col))
+        ((fx= c0 3) (cons nil col))
+        (t
+         (let ((col2 (unw-dfs cfs imms tbs fbs ffns syss (list (cons start-b 0)) col)))
+           (cons (fx= (pvec-ref col2 start-b) 2) col2))))))
+
+  ;; Iterative 4-color memoizing DFS over CFG blocks (every block transitions `0 -> 1 -> {2,3}` at most ONCE!).
+  (def- unw-dfs ((cfs (pvec i64)) (imms (pvec i64)) (tbs (pvec i64)) (fbs (pvec i64))
+                 (ffns (pvec i64)) (syss (pvec bool)) (stk (list (pair i64 i64))) (col (pvec i64))) -> (pvec i64)
+    (if (null stk) col
+      (let* ((top (car stk)) (b (car top)) (ph (cdr top)) (rest (cdr stk)))
+        (if (fx= ph 1)
+          (let* ((cf (pvec-ref cfs b)) (tb (pvec-ref tbs b)) (fb (pvec-ref fbs b))
+                 (ok (cond
+                       ((fx= cf (x64/CF-FALL)) (and (fx>= fb 0) (fx= (pvec-ref col fb) 2)))
+                       ((fx= cf (x64/CF-JMP)) (and (fx>= tb 0) (fx= (pvec-ref col tb) 2)))
+                       ((fx= cf (x64/CF-JCC)) (and (fx>= tb 0) (fx>= fb 0)
+                                                (fx= (pvec-ref col tb) 2) (fx= (pvec-ref col fb) 2)))
+                       (t nil))))
+            (unw-dfs cfs imms tbs fbs ffns syss rest (pvec-set col b (if ok 2 3))))
+          (let ((c (pvec-ref col b)))
+            (if (not (fx= c 0))
+              (unw-dfs cfs imms tbs fbs ffns syss rest col)
+              (let ((cf (pvec-ref cfs b)) (tb (pvec-ref tbs b)) (fb (pvec-ref fbs b)))
+                (cond
+                  ((or (pvec-ref syss b) (fx>= (pvec-ref ffns b) 0))
+                   (unw-dfs cfs imms tbs fbs ffns syss rest (pvec-set col b 3)))
+                  ((or (fx= cf (x64/CF-IJMP))
+                       (and (fx= cf (x64/CF-TRAP)) (fx= (pvec-ref imms b) 0)))
+                   (unw-dfs cfs imms tbs fbs ffns syss rest (pvec-set col b 2)))
+                  ((fx= cf (x64/CF-FALL))
+                   (if (fx< fb 0)
+                     (unw-dfs cfs imms tbs fbs ffns syss rest (pvec-set col b 3))
+                     (let ((s1 (cons (cons b 1) rest)))
+                       (unw-dfs cfs imms tbs fbs ffns syss
+                         (if (fx= (pvec-ref col fb) 0) (cons (cons fb 0) s1) s1) (pvec-set col b 1)))))
+                  ((fx= cf (x64/CF-JMP))
+                   (if (fx< tb 0)
+                     (unw-dfs cfs imms tbs fbs ffns syss rest (pvec-set col b 3))
+                     (let ((s1 (cons (cons b 1) rest)))
+                       (unw-dfs cfs imms tbs fbs ffns syss
+                         (if (fx= (pvec-ref col tb) 0) (cons (cons tb 0) s1) s1) (pvec-set col b 1)))))
+                  ((fx= cf (x64/CF-JCC))
+                   (if (or (fx< tb 0) (fx< fb 0))
+                     (unw-dfs cfs imms tbs fbs ffns syss rest (pvec-set col b 3))
+                     (let* ((s1 (cons (cons b 1) rest))
+                            (s2 (if (fx= (pvec-ref col fb) 0) (cons (cons fb 0) s1) s1))
+                            (s3 (if (and (fx= (pvec-ref col tb) 0) (not (fx= tb fb))) (cons (cons tb 0) s2) s2)))
+                       (unw-dfs cfs imms tbs fbs ffns syss s3 (pvec-set col b 1)))))
+                  (t (unw-dfs cfs imms tbs fbs ffns syss rest (pvec-set col b 3)))))))))))
+
+  ;; Mark every block reachable in the verified terminal-unwind suffix from `start-b` in amortized O(newly-reached).
+  (def mark-unw-reach ((cfs (pvec i64)) (tbs (pvec i64)) (fbs (pvec i64)) (reach (pvec bool)) (start-b i64)) -> (pvec bool)
+    (if (pvec-ref reach start-b) reach (unw-reach-bfs cfs tbs fbs (list start-b) reach)))
+
+  ;; BFS helper for `mark-unw-reach`.
+  (def- unw-reach-bfs ((cfs (pvec i64)) (tbs (pvec i64)) (fbs (pvec i64)) (q (list i64)) (reach (pvec bool))) -> (pvec bool)
+    (if (null q) reach
+      (let ((b (car q)) (rest (cdr q)))
+        (if (pvec-ref reach b) (unw-reach-bfs cfs tbs fbs rest reach)
+          (let* ((cf (pvec-ref cfs b)) (tb (pvec-ref tbs b)) (fb (pvec-ref fbs b))
+                 (q1 (cond
+                       ((fx= cf (x64/CF-FALL)) (if (fx>= fb 0) (cons fb rest) rest))
+                       ((fx= cf (x64/CF-JMP)) (if (fx>= tb 0) (cons tb rest) rest))
+                       ((fx= cf (x64/CF-JCC))
+                        (let ((qa (if (fx>= fb 0) (cons fb rest) rest)))
+                          (if (fx>= tb 0) (cons tb qa) qa)))
+                       (t rest))))
+            (unw-reach-bfs cfs tbs fbs q1 (pvec-set reach b t)))))))
+
+  ;; --- Structural verification of Alien `export-c` SysV trampoline helpers (Opus H1/M2 & Sol #1/#6) ---
+
+  ;; Compact per-function CFG + metadata view passed from `stack_depth` into trampoline certification.
+  (struct TrampFn
+    (f x64/ObjFunc) (insns (vec x64/X64Insn)) (rel-ins (map i64 x64/ObjReloc))
+    (nb i64) (starts (pvec i64)) (ends (pvec i64)) (succs (pvec (list i64)))
+    (cfs (pvec i64)) (tkinds (pvec i64)) (tvals (pvec i64)) (tnames (pvec str)) (tweaks (pvec bool))
+    (ffns (pvec i64)) (has-err bool) (has-icall bool) (has-ijmp bool)
+    (gs-bad bool) (r14-mem bool) (r15-mem bool) (has-wrgs bool))
+
+  ;; Structurally verified Alien `export-c` SysV trampoline helper classification.
+  (struct TrampInfo
+    (entry (pvec bool)) (r10-rel (pvec bool)) (gs-leaf (pvec bool))
+    (wrap (pvec bool)) (safe-exit (pvec bool)) (rt-ent (pvec bool)))
+
+  ;; True iff `ins` is exact unconditional `0x8B` `mov -0x78(%rdi), %r10` with zero relocation (Sol H1!).
+  (def- is-mov-r10-outer? ((ins x64/X64Insn) (has-r bool)) -> bool
+    (and (not has-r) (fx= (x64/x64insn-sk ins) (x64/SK-LOAD)) (not (x64/x64insn-writes-mem ins))
+         (fx= (x64/x64insn-seg-pfx ins) 0) (fx= (x64/x64insn-reg ins) 10)
+         (fx= (x64/x64insn-base ins) 7) (fx= (x64/x64insn-mem-ix ins) -1)
+         (fx= (x64/x64insn-disp ins) -120) (fx= (x64/x64insn-mem-sz ins) 8)))
+
+  ;; True iff `ins` is exact unconditional `0x8B` `mov 0x70(%r10), %rsi` with zero relocation (Sol H1!).
+  (def- is-mov-rsi-gs? ((ins x64/X64Insn) (has-r bool)) -> bool
+    (and (not has-r) (fx= (x64/x64insn-sk ins) (x64/SK-LOAD)) (not (x64/x64insn-writes-mem ins))
+         (fx= (x64/x64insn-seg-pfx ins) 0) (fx= (x64/x64insn-reg ins) 6)
+         (fx= (x64/x64insn-base ins) 10) (fx= (x64/x64insn-mem-ix ins) -1)
+         (fx= (x64/x64insn-disp ins) 112) (fx= (x64/x64insn-mem-sz ins) 8)))
+
+  ;; True iff `ins` is `mov (%rsp), %rdi` reloading the intact saved `%rdi` slot at `d == 8`.
+  (def- is-reload-rsp-rdi? ((ins x64/X64Insn) (has-r bool)) -> bool
+    (and (not has-r) (fx= (x64/x64insn-sk ins) (x64/SK-RELOAD-REG)) (not (x64/x64insn-writes-mem ins))
+         (fx= (x64/x64insn-seg-pfx ins) 0) (fx= (x64/x64insn-reg ins) 7)
+         (fx= (x64/x64insn-base ins) 4) (fx= (x64/x64insn-mem-ix ins) -1)
+         (fx= (x64/x64insn-disp ins) 0) (fx= (x64/x64insn-mem-sz ins) 8)))
+
+  ;; Fail-closed check: true iff `ins` loads `%gs:0`/`rdgsbase` or reads/aliases `%r14`/`%r15` as a value
+  ;; (outside exact `lea [8704..69632](%r15), %reg` when `allow-hi-r15-lea == t`), or indexes off `%r14`/`%r15`.
+  (def- has-tc-alias-op? ((ins x64/X64Insn) (allow-hi-r15-lea bool)) -> bool
+    (let* ((sk (x64/x64insn-sk ins)) (wmem (x64/x64insn-writes-mem ins))
+           (rg (x64/x64insn-reg ins)) (rg2 (x64/x64insn-reg2 ins))
+           (mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins))
+           (spfx (x64/x64insn-seg-pfx ins)) (rmk (x64/x64insn-rmask ins))
+           (ngw (x64/x64insn-non-gpr-wr ins))
+           (is-gs0 (or (and (not wmem) (fx>= rg 0) (fx= spfx 2) (fx= mb -1) (fx= ix -1) (fx= dp 0))
+                       (and (fx= sk (x64/SK-NONE)) (fx= (x64/x64insn-slim-src ins) 1))))
+           (is-lea (and (or (fx= sk (x64/SK-NONE)) (fx= sk (x64/SK-LEA64))) (not wmem) (fx= msz 0) (fx>= rg 0) (fx>= mb 0)))
+           (ok-lea (and allow-hi-r15-lea (fx= sk (x64/SK-LEA64)) (not wmem) (fx= msz 0) (fx>= rg 0)
+                        (fx= spfx 0) (fx= mb 15) (fx= ix -1)
+                        (fx>= dp 8704) (fx<= dp 69632) (not (fx= rg 4)) (not (fx= rg 5))
+                        (not ngw) (fx= rmk 32768)))
+           (bad-rmk (and (not (fx= (fxand rmk 49152) 0)) (not ok-lea)))
+           (bad-addr (or (fx= mb 14) (fx= ix 14) (fx= ix 15)))
+           (bad-lea (and is-lea (or (fx= mb 14) (fx= mb 15) (fx= ix 14) (fx= ix 15)) (not ok-lea)))
+           (bad-r2 (or (fx= rg2 14) (fx= rg2 15)))
+           (bad-st (and (or wmem (fx= sk (x64/SK-PUSH-REG))) (or (fx= rg 14) (fx= rg 15)))))
+      (or is-gs0 bad-rmk bad-addr bad-lea bad-r2 bad-st)))
+
+  ;; True iff every element of `xs` is strictly `> b`.
+  (def- all-gt? ((xs (list i64)) (b i64)) -> bool
+    (cond ((null xs) t) ((fx<= (car xs) b) nil) (t (all-gt? (cdr xs) b))))
+
+  ;; Verify `succs` form a strictly forward DAG (`s > b` for every edge `b -> s`).
+  (def- dag-forward-succs? ((succs (pvec (list i64))) (b i64) (nb i64)) -> bool
+    (cond
+      ((fx>= b nb) t)
+      ((all-gt? (pvec-ref succs b) b) (dag-forward-succs? succs (fx+ b 1) nb))
+      (t nil)))
+
+  ;; True iff `tf` has zero inter-function fallthrough across all blocks.
+  (def- no-fall-fn? ((ffns (pvec i64)) (b i64) (nb i64)) -> bool
+    (cond ((fx>= b nb) t) ((fx>= (pvec-ref ffns b) 0) nil) (t (no-fall-fn? ffns (fx+ b 1) nb))))
+
+  ;; Structurally verify local `__xa_x64_tramp_tc_save`: single straight-line pure leaf, ZERO calls/branches/fallthrough,
+  ;; ZERO guard hazards, ZERO `%rsp`/`%rbp` writes, ZERO TC alias ops, ending in `CF-RET`.
+  (def- verify-tramp-tc-save? ((tf TrampFn)) -> bool
+    (and (fx= (trampfn-nb tf) 1) (fx= (pvec-ref (trampfn-cfs tf) 0) (x64/CF-RET))
+         (fx< (pvec-ref (trampfn-ffns tf) 0) 0)
+         (not (trampfn-has-wrgs tf)) (not (trampfn-gs-bad tf))
+         (not (trampfn-r14-mem tf)) (not (trampfn-r15-mem tf))
+         (scan-tc-save (trampfn-insns tf) 0)))
+
+  ;; Helper scanning `__xa_x64_tramp_tc_save` instructions.
+  (def- scan-tc-save ((v (vec x64/X64Insn)) (i i64)) -> bool
+    (if (fx>= i (len v)) (fx> (len v) 0)
+      (let* ((ins (at v i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (wm (x64/x64insn-wmask ins))
+             (bad (or (not (or (fx= cf (x64/CF-FALL)) (fx= cf (x64/CF-RET))))
+                      (fx= sk (x64/SK-WRGSBASE))
+                      (not (fx= (fxand wm 48) 0))
+                      (and (x64/x64insn-writes-mem ins) (fx> (x64/x64insn-slim-src ins) 0))
+                      (has-tc-alias-op? ins nil))))
+        (if bad nil (scan-tc-save v (fx+ i 1))))))
+
+  ;; Structurally verify local `__xa_x64_tramp_tc_rest`: single straight-line pure leaf restoring TC slots from `[rdi-k]`,
+  ;; ONLY writing `0x1f8` (`disp == 504, msz == 8`, NEVER `0x12050`) directly from `mov -0x18(%rdi), %r11`.
+  (def- verify-tramp-tc-rest? ((tf TrampFn)) -> bool
+    (and (fx= (trampfn-nb tf) 1) (fx= (pvec-ref (trampfn-cfs tf) 0) (x64/CF-RET))
+         (fx< (pvec-ref (trampfn-ffns tf) 0) 0)
+         (scan-tc-rest (trampfn-insns tf) (trampfn-rel-ins tf) 0)))
+
+  ;; Helper scanning `__xa_x64_tramp_tc_rest` instructions.
+  (def- scan-tc-rest ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (i i64)) -> bool
+    (if (fx>= i (len v)) (fx> (len v) 0)
+      (let* ((ins (at v i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (wm (x64/x64insn-wmask ins))
+             (bad-cf (or (not (or (fx= cf (x64/CF-FALL)) (fx= cf (x64/CF-RET))))
+                         (fx= sk (x64/SK-WRGSBASE))
+                         (not (fx= (fxand wm 48) 0))))
+             (wr-sl (and (x64/x64insn-writes-mem ins) (fx> (x64/x64insn-slim-src ins) 0)))
+             (ok-sl (or (not wr-sl)
+                        (and (fx> i 0) (not (has rm i))
+                             (fx= (x64/x64insn-reg ins) 11) (fx= (x64/x64insn-disp ins) 504)
+                             (fx= (x64/x64insn-mem-sz ins) 8) (fx= (x64/x64insn-mem-ix ins) -1)
+                             (or (and (fx= (x64/x64insn-seg-pfx ins) 2) (fx= (x64/x64insn-base ins) -1))
+                                 (and (fx= (x64/x64insn-seg-pfx ins) 0) (fx= (x64/x64insn-base ins) 15)
+                                      (x64/x64insn-exact-store ins)))
+                             (let ((pr (at v (fx- i 1))))
+                               (and (not (has rm (fx- i 1))) (fx= (x64/x64insn-sk pr) (x64/SK-LOAD))
+                                    (not (x64/x64insn-writes-mem pr))
+                                    (fx= (x64/x64insn-reg pr) 11) (fx= (x64/x64insn-base pr) 7)
+                                    (fx= (x64/x64insn-mem-ix pr) -1) (fx= (x64/x64insn-disp pr) -24)
+                                    (fx= (x64/x64insn-mem-sz pr) 8)))))))
+        (if (or bad-cf (not ok-sl) (has-tc-alias-op? ins nil)) nil (scan-tc-rest v rm (fx+ i 1))))))
+
+  ;; Join two states in the 8-state `r10`/`rsi`-reloader automaton (`-1`=unreached, `-2`=invalid).
+  ;; Phase-1 states `{1,2,6,7}` encode `(rdi-ok, r10-ok)` as `1=(0,0), 2=(1,0), 6=(0,1), 7=(1,1)`.
+  (def- join-r10-st ((a i64) (b i64)) -> i64
+    (let ((p1a (or (fx= a 1) (fx= a 2) (fx= a 6) (fx= a 7)))
+          (p1b (or (fx= b 1) (fx= b 2) (fx= b 6) (fx= b 7))))
+      (cond
+        ((fx= a -1) b)
+        ((fx= b -1) a)
+        ((fx= a b) a)
+        ((and p1a p1b)
+         (let ((rd (and (or (fx= a 2) (fx= a 7)) (or (fx= b 2) (fx= b 7))))
+               (r1 (and (or (fx= a 6) (fx= a 7)) (or (fx= b 6) (fx= b 7)))))
+           (cond ((and rd r1) 7) (r1 6) (rd 2) (t 1))))
+        ((or (and (fx= a 4) (fx= b 5)) (and (fx= a 5) (fx= b 4))) 4)
+        (t -2))))
+
+  ;; Step the 8-state `r10`/`rsi`-reloader & `%rdi`/`%r10` provenance automaton across one block `b` (Opus H1!).
+  ;; States: `0`=entry(`d=0`), Phase-1(`d=8`): `1`=(rdi=0,r10=0), `2`=(rdi=1,r10=0), `6`=(rdi=0,r10=1), `7`=(rdi=1,r10=1),
+  ;; `3`=popped `%rdi`(`d=0`), `4`=`%r10` loaded via `0x8B` from `-0x78(%rdi)`, `5`=`4`+`%rsi` loaded via `0x8B` from `0x70(%r10)`.
+  (def- step-r10-blk ((tf TrampFn) (b i64) (i i64) (ei i64) (st i64) (allow-tcr bool) (tcrest (pvec bool))
+                      (trust-rt bool)) -> i64
+    (if (or (fx>= i ei) (fx= st -2)) st
+      (let* ((ins (at (trampfn-insns tf) i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (wm (x64/x64insn-wmask ins)) (rmk (x64/x64insn-rmask ins))
+             (wmem (x64/x64insn-writes-mem ins)) (rg (x64/x64insn-reg ins))
+             (mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+             (dp (x64/x64insn-disp ins)) (has-r (has (trampfn-rel-ins tf) i))
+             (is-last (fx= (fx+ i 1) ei))
+             (is-call (and is-last (fx= cf (x64/CF-CALL))))
+             (in-p1 (or (fx= st 1) (fx= st 2) (fx= st 6) (fx= st 7)))
+             (r10-ok (or (fx= st 6) (fx= st 7) (fx= st 4) (fx= st 5)))
+             (wr-r10 (not (fx= (fxand wm 1024) 0)))
+             (wr-rdi (not (fx= (fxand wm 128) 0)))
+             (is-xadd10 (and wmem wr-r10 (not (fx= mb 10)) (not (fx= ix 10))))
+             (ok-p1-r10 (or is-xadd10 (and (fx= rmk 0) (not wmem) (fx= mb -1))))
+             (uses-r10 (or (fx= mb 10) (fx= ix 10) (and (not (fx= (fxand rmk 1024) 0)) (not is-xadd10))))
+             (bad-cf (or (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-IJMP))
+                         (and (or (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC)))
+                              (not (fx= (pvec-ref (trampfn-tkinds tf) b) 1)))))
+             (wr-rbp (and (not is-call) (not (fx= (fxand wm 32) 0))))
+             (wr-out (and wmem (fx= mb 7) (fx= dp -120)))
+             (wr-stk (and wmem (not is-call) (not (fx= sk (x64/SK-PUSH-REG)))
+                          (not (fx= cf (x64/CF-SYSCALL))) (or (fx= mb 4) (fx= ix 4))))
+             (st2 (cond
+                    ((or bad-cf wr-rbp wr-out wr-stk (has-tc-alias-op? ins nil)) -2)
+                    ((and uses-r10 (not r10-ok)) -2)
+                    ((or (fx= sk (x64/SK-WRGSBASE)) (fx= cf (x64/CF-SYSCALL))) (if (fx= st 5) 5 -2))
+                    (is-call
+                     (let ((tk (pvec-ref (trampfn-tkinds tf) b)) (tv (pvec-ref (trampfn-tvals tf) b))
+                           (tn (pvec-ref (trampfn-tnames tf) b)) (tw (pvec-ref (trampfn-tweaks tf) b)))
+                       (cond
+                         (tw -2)
+                         ((and trust-rt in-p1 (fx= tk 3) (ext-ffi-tramp-helper? tn)) 1)
+                         ((and allow-tcr (or (fx= st 2) (fx= st 7)) (fx= tk 2) (pvec-ref tcrest tv)) 1)
+                         (t -2))))
+                    ((fx= sk (x64/SK-PUSH-REG)) (if (and (fx= st 0) (fx= rg 7)) 2 -2))
+                    ((fx= sk (x64/SK-POP-REG)) (if (and in-p1 (fx= rg 7)) 3 -2))
+                    ((not (fx= (fxand wm 16) 0)) -2)
+                    ((is-reload-rsp-rdi? ins has-r) (if in-p1 (if r10-ok 7 2) -2))
+                    ((is-mov-r10-outer? ins has-r)
+                     (cond ((fx= st 3) 4) ((or (fx= st 2) (fx= st 7)) 7) (t -2)))
+                    ((and (or (fx= st 4) (fx= st 5)) (is-mov-rsi-gs? ins has-r)) 5)
+                    ((and (fx= st 0) (or wr-rdi wr-r10)) -2)
+                    ((and (fx= st 3) (or wr-rdi wr-r10)) -2)
+                    ((and (or (fx= st 4) (fx= st 5)) wr-r10) -2)
+                    ((and (fx= st 5) (not (fx= (fxand wm 64) 0))) 4)
+                    ((and in-p1 wr-r10) (if ok-p1-r10 (if (and (not wr-rdi) (or (fx= st 2) (fx= st 7))) 2 1) -2))
+                    ((and in-p1 wr-rdi) (if r10-ok 6 1))
+                    (t st))))
+        (step-r10-blk tf b (fx+ i 1) ei st2 allow-tcr tcrest trust-rt))))
+
+  ;; Structurally verify local `__xa_x64_tramp_sysv_{exit,catch_f,catch_r}`: balanced `push %rdi`/`pop %rdi`,
+  ;; strict `%rdi`/`%r10`/`%rsi` `0x8B` reload provenance, allowlisted calls only, `%r10 == *(entry_rdi - 0x78)` on EVERY `CF-RET`.
+  (def- verify-tramp-r10-reloader? ((tf TrampFn) (allow-tcr bool) (tcrest (pvec bool)) (trust-rt bool)) -> bool
+    (let ((nb (trampfn-nb tf)))
+      (if (or (fx<= nb 0) (not (no-fall-fn? (trampfn-ffns tf) 0 nb))) nil
+        (let* ((in0 (pvec-set (pv-i64 nb -1) 0 0))
+               (out (r10-wl tf allow-tcr tcrest trust-rt in0 (pv-i64 nb -1) (make-fifoq (list 0) nil)
+                      (pvec-set (pv-bool nb nil) 0 t))))
+          (r10-check-all (trampfn-cfs tf) out 0 nb nil)))))
+
+  ;; Forward must-hold FIFO worklist for `verify-tramp-r10-reloader?`.
+  (def- r10-wl ((tf TrampFn) (allow-tcr bool) (tcrest (pvec bool)) (trust-rt bool)
+                (in-st (pvec i64)) (out-st (pvec i64)) (q FifoQ) (inq (pvec bool))) -> (pvec i64)
+    (let* ((pp (fq-pop q)) (b (car pp)) (q1 (cdr pp)))
+      (if (fx< b 0) out-st
+        (let* ((inq1 (pvec-set inq b nil)) (s0 (pvec-ref in-st b)))
+          (if (fx= s0 -1) (r10-wl tf allow-tcr tcrest trust-rt in-st out-st q1 inq1)
+            (let* ((s1 (step-r10-blk tf b (pvec-ref (trampfn-starts tf) b)
+                         (pvec-ref (trampfn-ends tf) b) s0 allow-tcr tcrest trust-rt))
+                   (pr (r10-prop (pvec-ref (trampfn-succs tf) b) s1 in-st q1 inq1)))
+              (r10-wl tf allow-tcr tcrest trust-rt (car pr) (pvec-set out-st b s1) (car (cdr pr)) (cdr (cdr pr)))))))))
+
+  ;; Propagate `r10` reload state to successors via `join-r10-st`.
+  (def- r10-prop ((ss (list i64)) (s1 i64) (in-st (pvec i64)) (q FifoQ) (inq (pvec bool)))
+    -> (pair (pvec i64) (pair FifoQ (pvec bool)))
+    (if (null ss) (cons in-st (cons q inq))
+      (let* ((v (car ss)) (cur (pvec-ref in-st v)) (nw (join-r10-st cur s1)))
+        (if (not (fx= nw cur))
+          (let ((ep (fq-enq-one v q inq)))
+            (r10-prop (cdr ss) s1 (pvec-set in-st v nw) (car ep) (cdr ep)))
+          (r10-prop (cdr ss) s1 in-st q inq)))))
+
+  ;; Verify ZERO reachable blocks failed (`out != -2`), at least one reachable `CF-RET`, and EVERY `CF-RET` ends at `4`/`5`.
+  (def- r10-check-all ((cfs (pvec i64)) (out (pvec i64)) (b i64) (nb i64) (saw bool)) -> bool
+    (if (fx>= b nb) saw
+      (let ((st (pvec-ref out b)))
+        (cond
+          ((fx= st -2) nil)
+          ((and (fx>= st 0) (fx= (pvec-ref cfs b) (x64/CF-RET)))
+           (if (or (fx= st 4) (fx= st 5)) (r10-check-all cfs out (fx+ b 1) nb t) nil))
+          (t (r10-check-all cfs out (fx+ b 1) nb saw))))))
+
+  ;; Verify `wrgsbase %rsi` and `arch_prctl(158)` syscalls are strictly terminal (`; ret`), with zero direct `slim-src` writes.
+  (def- scan-wrgs-tail ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (i i64) (leaf-only bool)) -> bool
+    (if (fx>= i (len v)) t
+      (let* ((ins (at v i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (wm (x64/x64insn-wmask ins)) (wmem (x64/x64insn-writes-mem ins))
+             (is-wg (fx= sk (x64/SK-WRGSBASE)))
+             (is-sy (fx= cf (x64/CF-SYSCALL)))
+             (bad-wg (and is-wg (or (not (fx= (x64/x64insn-reg ins) 6)) (fx>= (fx+ i 1) (len v))
+                                    (not (fx= (x64/x64insn-cf (at v (fx+ i 1))) (x64/CF-RET))))))
+             (bad-sy (and is-sy (or (not (fx= (x64/x64insn-imm ins) 158)) (fx>= (fx+ i 1) (len v))
+                                    (not (fx= (x64/x64insn-cf (at v (fx+ i 1))) (x64/CF-RET))))))
+             (bad-sl (and wmem (fx> (x64/x64insn-slim-src ins) 0)))
+             (ok-lf-wr (or (not wmem) is-sy
+                           (and (x64/x64insn-exact-store ins) (not (has rm i))
+                                (fx= (x64/x64insn-seg-pfx ins) 0) (fx= (x64/x64insn-base ins) 11)
+                                (fx= (x64/x64insn-mem-ix ins) -1) (fx= (x64/x64insn-disp ins) 70032)
+                                (fx= (x64/x64insn-mem-sz ins) 8))))
+             (bad-lf (and leaf-only
+                          (or (not (or (fx= cf (x64/CF-FALL)) (fx= cf (x64/CF-JCC))
+                                       (fx= cf (x64/CF-RET)) is-sy))
+                              (not (fx= (fxand wm 1072) 0))
+                              (not ok-lf-wr)))))
+        (if (or bad-wg bad-sy bad-sl bad-lf (has-tc-alias-op? ins nil)) nil (scan-wrgs-tail v rm (fx+ i 1) leaf-only)))))
+
+  ;; Verify forward-DAG `%rsi == *(r10 + 0x70)` provenance across `__xa_x64_tramp_gs_rest` blocks `b..nb-1`.
+  (def- gs-rest-rsi-dag ((tf TrampFn) (b i64) (nb i64) (rsi-in (pvec i64))) -> bool
+    (if (fx>= b nb) t
+      (let* ((cf (pvec-ref (trampfn-cfs tf) b))
+             (bad-jcc (and (fx= cf (x64/CF-JCC)) (not (fx= (pvec-ref (trampfn-tkinds tf) b) 1))))
+             (r0 (pvec-ref rsi-in b))
+             (r1 (if bad-jcc -2
+                   (gs-rest-step-rsi (trampfn-insns tf) (trampfn-rel-ins tf)
+                     (pvec-ref (trampfn-starts tf) b) (pvec-ref (trampfn-ends tf) b) (if (fx< r0 0) 0 r0)))))
+        (if (fx= r1 -2) nil
+          (gs-rest-rsi-dag tf (fx+ b 1) nb (dag-join-min (pvec-ref (trampfn-succs tf) b) r1 rsi-in))))))
+
+  ;; Step `%rsi == *(r10 + 0x70)` provenance (`0`=unloaded, `1`=proven via `0x8B`, `-2`=failed) across one `gs_rest` block.
+  (def- gs-rest-step-rsi ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (i i64) (ei i64) (st i64)) -> i64
+    (if (or (fx>= i ei) (fx= st -2)) st
+      (let* ((ins (at v i)) (sk (x64/x64insn-sk ins)) (cf (x64/x64insn-cf ins))
+             (wm (x64/x64insn-wmask ins))
+             (st2 (cond
+                    ((or (fx= sk (x64/SK-WRGSBASE)) (fx= cf (x64/CF-SYSCALL))) (if (fx= st 1) 1 -2))
+                    ((is-mov-rsi-gs? ins (has rm i)) 1)
+                    ((not (fx= (fxand wm 64) 0)) 0)
+                    (t st))))
+        (gs-rest-step-rsi v rm (fx+ i 1) ei st2))))
+
+  ;; Propagate must-hold `val` (`0`/`1`) across forward DAG successors (`-1` = unset, else `imin`).
+  (def- dag-join-min ((ss (list i64)) (v i64) (arr (pvec i64))) -> (pvec i64)
+    (if (null ss) arr
+      (let* ((s (car ss)) (cur (pvec-ref arr s)) (nw (if (fx< cur 0) v (imin cur v))))
+        (dag-join-min (cdr ss) v (pvec-set arr s nw)))))
+
+  ;; Structurally verify local `__xa_x64_tramp_gs_rest`: forward DAG leaf, intra-fn `CF-JCC` only (zero `CF-JMP`/calls/fallthrough),
+  ;; preserves `%rsp`/`%rbp`/`%r10`, writes ONLY `0x11190(%r11)`, and `%rsi` proven from `0x70(%r10)` at terminal `wrgsbase`/`syscall(158)`.
+  (def- verify-tramp-gs-rest? ((tf TrampFn)) -> bool
+    (let ((nb (trampfn-nb tf)))
+      (and (fx> nb 0) (dag-forward-succs? (trampfn-succs tf) 0 nb) (no-fall-fn? (trampfn-ffns tf) 0 nb)
+           (scan-wrgs-tail (trampfn-insns tf) (trampfn-rel-ins tf) 0 t)
+           (gs-rest-rsi-dag tf 0 nb (pvec-set (pv-i64 nb -1) 0 0)))))
+
+  ;; Structurally verify local `__xa_x64_tramp_sysv_exit` (terminal `wrgsbase; ret` + verified 6-state `r10`/`rsi` reloader).
+  (def- verify-tramp-wrgs-exit? ((tf TrampFn) (tcrest (pvec bool)) (trust-rt bool)) -> bool
+    (and (scan-wrgs-tail (trampfn-insns tf) (trampfn-rel-ins tf) 0 nil)
+         (verify-tramp-r10-reloader? tf t tcrest trust-rt)))
+
+  ;; Structurally verify local `__xa_x64_tramp_sysv_catch_f`: branch-free verified `r10` reloader (no `tc_rest`),
+  ;; ONLY writing `0x1f8` (`disp == 504`, NEVER `0x12050`) directly from `0x8B` `mov TC:0x12050, %r11`.
+  (def- verify-tramp-catch-f? ((tf TrampFn) (tcrest (pvec bool)) (trust-rt bool)) -> bool
+    (and (scan-catch-f (trampfn-insns tf) (trampfn-rel-ins tf) 0)
+         (verify-tramp-r10-reloader? tf nil tcrest trust-rt)))
+
+  ;; Helper scanning `__xa_x64_tramp_sysv_catch_f` instructions (strictly branch-free!).
+  (def- scan-catch-f ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (i i64)) -> bool
+    (if (fx>= i (len v)) (fx> (len v) 0)
+      (let* ((ins (at v i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (bad-op (or (fx= sk (x64/SK-WRGSBASE)) (fx= cf (x64/CF-SYSCALL))
+                         (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC))))
+             (wr-sl (and (x64/x64insn-writes-mem ins) (fx> (x64/x64insn-slim-src ins) 0)))
+             (ok-sl (or (not wr-sl)
+                        (and (fx> i 0) (not (has rm i))
+                             (fx= (x64/x64insn-reg ins) 11) (fx= (x64/x64insn-disp ins) 504)
+                             (fx= (x64/x64insn-mem-sz ins) 8) (fx= (x64/x64insn-mem-ix ins) -1)
+                             (or (and (fx= (x64/x64insn-seg-pfx ins) 2) (fx= (x64/x64insn-base ins) -1))
+                                 (and (fx= (x64/x64insn-seg-pfx ins) 0) (fx= (x64/x64insn-base ins) 15)
+                                      (x64/x64insn-exact-store ins)))
+                             (let ((pr (at v (fx- i 1))))
+                               (and (not (has rm (fx- i 1))) (fx= (x64/x64insn-sk pr) (x64/SK-LOAD))
+                                    (not (x64/x64insn-writes-mem pr))
+                                    (fx= (x64/x64insn-reg pr) 11) (fx= (x64/x64insn-mem-ix pr) -1)
+                                    (fx= (x64/x64insn-disp pr) 73808) (fx= (x64/x64insn-mem-sz pr) 8)
+                                    (or (and (fx= (x64/x64insn-seg-pfx pr) 2) (fx= (x64/x64insn-base pr) -1))
+                                        (and (fx= (x64/x64insn-seg-pfx pr) 0) (fx= (x64/x64insn-base pr) 15)))))))))
+        (if (or bad-op (not ok-sl) (has-tc-alias-op? ins nil)) nil (scan-catch-f v rm (fx+ i 1))))))
+
+  ;; Structurally verify local `__xa_x64_tramp_sysv_catch_r`: branch-free verified 6-state `r10` reloader with
+  ;; strict `(%rsp)` `%rdi` provenance for `tc_rest` and ZERO direct `wrgsbase`/syscall/`slim-src` writes.
+  (def- verify-tramp-catch-r? ((tf TrampFn) (tcrest (pvec bool)) (trust-rt bool)) -> bool
+    (and (not (trampfn-has-wrgs tf)) (not (trampfn-gs-bad tf)) (not (trampfn-r15-mem tf))
+         (scan-catch-r (trampfn-insns tf) 0)
+         (verify-tramp-r10-reloader? tf t tcrest trust-rt)))
+
+  ;; Helper scanning `__xa_x64_tramp_sysv_catch_r` (branch-free, no wrgsbase/syscall/direct slim-src write).
+  (def- scan-catch-r ((v (vec x64/X64Insn)) (i i64)) -> bool
+    (if (fx>= i (len v)) (fx> (len v) 0)
+      (let* ((ins (at v i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (bad (or (fx= sk (x64/SK-WRGSBASE)) (fx= cf (x64/CF-SYSCALL))
+                      (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC))
+                      (and (x64/x64insn-writes-mem ins) (fx> (x64/x64insn-slim-src ins) 0))
+                      (has-tc-alias-op? ins nil))))
+        (if bad nil (scan-catch-r v (fx+ i 1))))))
+
+  ;; Propagate bitwise-OR `val` across forward DAG successors.
+  (def- dag-join-or ((ss (list i64)) (v i64) (arr (pvec i64))) -> (pvec i64)
+    (if (null ss) arr
+      (let ((s (car ss))) (dag-join-or (cdr ss) v (pvec-set arr s (fxor (pvec-ref arr s) v))))))
+
+  ;; Verify every direct call/branch in `__xa_x64_tramp_sysv_entry` targets ONLY intra-fn, certified `tc_save`,
+  ;; or non-weak external `ext-noreturn?` (prevents hiding guard tamper in callees!).
+  (def- entry-calls-ok? ((tf TrampFn) (tcsave (pvec bool)) (b i64) (nb i64)) -> bool
+    (if (fx>= b nb) t
+      (let* ((cf (pvec-ref (trampfn-cfs tf) b)) (tk (pvec-ref (trampfn-tkinds tf) b))
+             (tv (pvec-ref (trampfn-tvals tf) b)) (tn (pvec-ref (trampfn-tnames tf) b))
+             (tw (pvec-ref (trampfn-tweaks tf) b))
+             (is-br (or (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC))))
+             (ok (cond
+                   ((not is-br) t)
+                   ((fx= tk 1) t)
+                   ((and (fx= cf (x64/CF-CALL)) (fx= tk 2) (not tw) (pvec-ref tcsave tv)) t)
+                   ((and (fx= tk 3) (not tw) (ext-noreturn? tn)) t)
+                   (t nil))))
+        (if ok (entry-calls-ok? tf tcsave (fx+ b 1) nb) nil))))
+
+  ;; Structurally verify local `__xa_x64_tramp_sysv_entry` via fail-closed forward-DAG `hi` tracking (`rmask`+`non-gpr-wr`):
+  ;; forbids `push`/`pop`/stack-spill/`imul`/`cmov`/non-GPR escape on TC regs; allows ONLY verified Alien catch-barrier ops.
+  (def- verify-tramp-entry? ((tf TrampFn) (tcsave (pvec bool))) -> bool
+    (let ((nb (trampfn-nb tf)))
+      (and (fx> nb 0) (dag-forward-succs? (trampfn-succs tf) 0 nb) (no-fall-fn? (trampfn-ffns tf) 0 nb)
+           (entry-calls-ok? tf tcsave 0 nb)
+           (entry-dag-loop tf 0 nb (pv-i64 nb 0)))))
+
+  ;; Forward-DAG block loop for `verify-tramp-entry?`.
+  (def- entry-dag-loop ((tf TrampFn) (b i64) (nb i64) (hi-in (pvec i64))) -> bool
+    (if (fx>= b nb) t
+      (let ((hi-out (scan-tramp-entry-blk (trampfn-insns tf) (trampfn-rel-ins tf)
+                      (pvec-ref (trampfn-starts tf) b) (pvec-ref (trampfn-ends tf) b) (pvec-ref hi-in b))))
+        (if (fx< hi-out 0) nil
+          (entry-dag-loop tf (fx+ b 1) nb (dag-join-or (pvec-ref (trampfn-succs tf) b) hi-out hi-in))))))
+
+  ;; Scan one block `[i, ei)` of `__xa_x64_tramp_sysv_entry`; returns updated `hi` mask or `-1` on violation.
+  (def- scan-tramp-entry-blk ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (i i64) (ei i64) (hi i64)) -> i64
+    (if (fx>= i ei) hi
+      (let* ((ins (at v i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (wm (x64/x64insn-wmask ins)) (wmem (x64/x64insn-writes-mem ins))
+             (rg (x64/x64insn-reg ins)) (mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+             (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins))
+             (spfx (x64/x64insn-seg-pfx ins)) (rmk (x64/x64insn-rmask ins))
+             (ngw (x64/x64insn-non-gpr-wr ins)) (has-r (has rm i))
+             (is-call (fx= cf (x64/CF-CALL)))
+             (b-rg (if (fx>= rg 0) (fxshl 1 rg) 0)) (b-mb (if (fx>= mb 0) (fxshl 1 mb) 0))
+             (b-ix (if (fx>= ix 0) (fxshl 1 ix) 0))
+             (is-gs0 (and (not has-r) (fx= sk (x64/SK-LOAD)) (not wmem) (fx>= rg 0)
+                          (fx= spfx 2) (fx= mb -1) (fx= ix -1) (fx= dp 0)))
+             (is-hi-lea (and (not has-r) (fx= sk (x64/SK-LEA64)) (not wmem) (fx= msz 0) (fx= spfx 0)
+                             (fx= mb 15) (fx= ix -1) (fx>= dp 8704) (fx<= dp 69632)
+                             (fx>= rg 0) (not (fx= rg 4)) (not (fx= rg 5)) (not ngw))))
+        (cond
+          (is-gs0
+           (if (fx>= (fx+ i 1) ei) -1
+             (let ((nx (at v (fx+ i 1))))
+               (if (and (not (has rm (fx+ i 1))) (fx= (x64/x64insn-sk nx) (x64/SK-ADD-IMM-REG))
+                        (fx= (x64/x64insn-reg nx) rg) (fx>= (x64/x64insn-imm nx) 8704)
+                        (fx<= (x64/x64insn-imm nx) 69632))
+                 (scan-tramp-entry-blk v rm (fx+ i 2) ei (fxor hi b-rg)) -1))))
+          (is-hi-lea (scan-tramp-entry-blk v rm (fx+ i 1) ei (fxor hi b-rg)))
+          (t
+           (let* ((uses-hi-val (not (fx= (fxand hi rmk) 0)))
+                  (uses-hi-mem (and wmem (not (fx= (fxand hi (fxor b-mb b-ix)) 0))))
+                  (uses-hi-ld (and (not wmem) (fx> msz 0) (not (fx= (fxand hi (fxor b-mb b-ix)) 0))))
+                  (ok-hi-cmp (and (fx= wm 0) (not wmem) (not ngw)))
+                  (ok-hi-d0 (and wmem (not has-r) (fx= ix -1) (not ngw)
+                                 (fx= wm 0) (fx= dp 208) (fx= msz 8) (fx>= rg 0)
+                                 (not (fx= (fxand hi b-rg) 0))
+                                 (or (and (fx= spfx 2) (fx= mb -1))
+                                     (and (fx= spfx 0) (fx= mb 15) (x64/x64insn-exact-store ins)))))
+                  (ok-hi-st (and (x64/x64insn-exact-store ins) (not has-r) (fx= spfx 0) (fx= ix -1)
+                                 (not ngw) (fx= wm 0) (fx>= mb 0) (not (fx= (fxand hi b-mb) 0))
+                                 (fx>= dp -32) (fx<= dp 64) (fx> msz 0) (fx<= msz 8) (not uses-hi-val)))
+                  (bad-hi (or uses-hi-ld
+                              (and uses-hi-val (not ok-hi-cmp) (not ok-hi-d0))
+                              (and uses-hi-mem (not ok-hi-st))
+                              (and wmem (fx>= rg 0) (not (fx= (fxand hi b-rg) 0)) (not ok-hi-d0))))
+                  (bad (or (fx= sk (x64/SK-WRGSBASE)) (fx= cf (x64/CF-SYSCALL))
+                           (fx= sk (x64/SK-PUSH-REG)) (fx= sk (x64/SK-POP-REG))
+                           (fx= sk (x64/SK-LEAVE)) (fx= sk (x64/SK-ENTER))
+                           (not (fx= (fxand wm 16) 0))
+                           (and (not is-call) (not (fx= (fxand wm 32) 0)))
+                           (and wmem (fx> (x64/x64insn-slim-src ins) 0))
+                           (and wmem (fx= mb 7) (fx= dp -120))
+                           (has-tc-alias-op? ins t)
+                           bad-hi)))
+             (if bad -1 (scan-tramp-entry-blk v rm (fx+ i 1) ei (fxand hi (fxxor 65535 wm))))))))))
+
+  ;; True iff `tf` has any `CF-CALL` to an internal non-weak callee in `mask`.
+  (def- tf-calls-mask? ((tf TrampFn) (mask (pvec bool)) (b i64)) -> bool
+    (cond
+      ((fx>= b (trampfn-nb tf)) nil)
+      ((and (fx= (pvec-ref (trampfn-cfs tf) b) (x64/CF-CALL))
+            (fx= (pvec-ref (trampfn-tkinds tf) b) 2) (not (pvec-ref (trampfn-tweaks tf) b))
+            (pvec-ref mask (pvec-ref (trampfn-tvals tf) b)))
+       t)
+      (t (tf-calls-mask? tf mask (fx+ b 1)))))
+
+  ;; Collect ALL successors of ALL `CF-CALL`s to `cand` in `tf` for ONE single O(B + E) multi-source BFS!
+  (def- collect-exit-seeds ((tf TrampFn) (cand (pvec bool)) (b i64) (seeds (list i64))) -> (list i64)
+    (if (fx>= b (trampfn-nb tf)) seeds
+      (let ((is-ec (and (fx= (pvec-ref (trampfn-cfs tf) b) (x64/CF-CALL))
+                        (fx= (pvec-ref (trampfn-tkinds tf) b) 2) (not (pvec-ref (trampfn-tweaks tf) b))
+                        (pvec-ref cand (pvec-ref (trampfn-tvals tf) b)))))
+        (collect-exit-seeds tf cand (fx+ b 1)
+          (if is-ec (push-num-ids (pvec-ref (trampfn-succs tf) b) seeds) seeds)))))
+
+  ;; Single O(B + E) multi-source BFS sharing ONE `vis` vector: returns `t` iff ZERO non-cand calls/fallthroughs follow!
+  (def- post-exit-only-bfs ((tf TrampFn) (cand (pvec bool)) (q (list i64)) (vis (pvec bool))) -> bool
+    (if (null q) t
+      (let ((b (car q)) (rest (cdr q)))
+        (if (pvec-ref vis b) (post-exit-only-bfs tf cand rest vis)
+          (let* ((cf (pvec-ref (trampfn-cfs tf) b)) (tk (pvec-ref (trampfn-tkinds tf) b))
+                 (tv (pvec-ref (trampfn-tvals tf) b)) (tw (pvec-ref (trampfn-tweaks tf) b))
+                 (ffn (pvec-ref (trampfn-ffns tf) b))
+                 (is-bad
+                   (cond
+                     ((or (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-IJMP)) (fx= tk 5) (fx>= ffn 0)) t)
+                     ((or (fx= cf (x64/CF-CALL))
+                          (and (or (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC))) (or (fx= tk 2) (fx= tk 3))))
+                      (not (and (fx= cf (x64/CF-CALL)) (fx= tk 2) (not tw) (pvec-ref cand tv))))
+                     (t nil))))
+            (if is-bad nil
+              (post-exit-only-bfs tf cand (push-num-ids (pvec-ref (trampfn-succs tf) b) rest) (pvec-set vis b t))))))))
+
+  ;; Verify call-order dominance across `tf` in strictly O(B + E) via ONE multi-source BFS!
+  (def- check-exit-tail-blks ((tf TrampFn) (cand (pvec bool))) -> bool
+    (let ((seeds (collect-exit-seeds tf cand 0 nil)))
+      (if (null seeds) t (post-exit-only-bfs tf cand seeds (pv-bool (trampfn-nb tf) nil)))))
+
+  ;; Audit ALL incoming edges (`CF-CALL`, `CF-JMP`, `CF-JCC`, AND inter-fn fallthrough `ffns`) from `u` into
+  ;; trampoline helpers: reject ANY uncertified caller OR ANY non-`CF-CALL` transfer into a trampoline helper!
+  (def- audit-tramp-edges-fn ((tf TrampFn) (u i64) (tcsave (pvec bool)) (tcrest (pvec bool))
+                              (ent (pvec bool)) (wcand (pvec bool)) (r10 (pvec bool))
+                              (wrap (pvec bool)) (b i64)) -> bool
+    (if (fx>= b (trampfn-nb tf))
+      t
+      (let* ((cf (pvec-ref (trampfn-cfs tf) b))
+             (tk (pvec-ref (trampfn-tkinds tf) b))
+             (tv (pvec-ref (trampfn-tvals tf) b))
+             (tw (pvec-ref (trampfn-tweaks tf) b))
+             (ffn (pvec-ref (trampfn-ffns tf) b))
+             (is-dir (and (or (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-JMP)) (fx= cf (x64/CF-JCC)))
+                          (fx= tk 2) (fx>= tv 0)))
+             (is-call (fx= cf (x64/CF-CALL)))
+             (ok-dir
+               (cond
+                 ((not is-dir) t)
+                 ((pvec-ref tcsave tv) (and is-call (not tw) (pvec-ref ent u)))
+                 ((pvec-ref tcrest tv) (and is-call (not tw) (pvec-ref r10 u)))
+                 ((pvec-ref ent tv) (and is-call (not tw) (pvec-ref wrap u)))
+                 ((pvec-ref wcand tv) (and is-call (not tw) (pvec-ref wrap u)))
+                 (t t)))
+             (ok-ff (or (fx< ffn 0)
+                        (and (not (pvec-ref tcsave ffn)) (not (pvec-ref tcrest ffn))
+                             (not (pvec-ref ent ffn)) (not (pvec-ref wcand ffn))))))
+        (if (and ok-dir ok-ff)
+          (audit-tramp-edges-fn tf u tcsave tcrest ent wcand r10 wrap (fx+ b 1)) nil))))
+
+  ;; Find unique `sp-off <= -136` from unrelocated `mov %r10, disp(%rbp)` in wrapper `tf` (`0` = missing/conflicting).
+  (def- find-wrap-sp-off ((v (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (i i64) (found i64)) -> i64
+    (if (fx>= i (len v)) found
+      (let* ((ins (at v i))
+             (is-sp (and (not (has rm i)) (fx= (x64/x64insn-sk ins) (x64/SK-SPILL-REG))
+                         (fx= (x64/x64insn-reg ins) 10) (fx= (x64/x64insn-base ins) 5)
+                         (fx= (x64/x64insn-mem-ix ins) -1) (fx<= (x64/x64insn-disp ins) -136))))
+        (if (not is-sp) (find-wrap-sp-off v rm (fx+ i 1) found)
+          (let ((dp (x64/x64insn-disp ins)))
+            (cond ((fx= found 0) (find-wrap-sp-off v rm (fx+ i 1) dp))
+                  ((fx= found dp) (find-wrap-sp-off v rm (fx+ i 1) found))
+                  (t 0)))))))
+
+  ;; Join packed wrapper seal state (`-1`=unreached, `-2`=violated; OR bits `1|32|128|256|512=929`, AND bits `2|4|8|16|64=94`).
+  ;; Bits: 0=`ph`(1=sealed), 1=`r10-ok`, 2=`e-rax`, 3=`e-rdx`, 4=`e-r11`, 5=`in-inner`, 6=`sp-saved`, 7=`sub-done`, 8=`rbp-in`, 9=`arg-wr`.
+  (def- join-wph ((a i64) (b i64)) -> i64
+    (cond ((fx= a -1) b) ((fx= b -1) a) ((or (fx= a -2) (fx= b -2)) -2)
+          (t (fxor (fxand (fxor a b) 929) (fxand (fxand a b) 94)))))
+
+  ;; True iff `ins` is an allowlisted Phase-0 (pre-`sysv_entry`) memory write in trampoline wrapper `tf` (Opus H1!).
+  (def- ok-wrap-ph0-write? ((ins x64/X64Insn) (has-r bool) (is-call bool) (is-ent bool) (is-rt-ent bool)
+                            (sp-off i64) (st i64)) -> bool
+    (let* ((sk (x64/x64insn-sk ins)) (wmem (x64/x64insn-writes-mem ins))
+           (exst (x64/x64insn-exact-store ins)) (spfx (x64/x64insn-seg-pfx ins))
+           (rg (x64/x64insn-reg ins)) (mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins))
+           (r10-ok (not (fx= (fxand st 2) 0))) (e-rax (not (fx= (fxand st 4) 0)))
+           (e-rdx (not (fx= (fxand st 8) 0))) (e-r11 (not (fx= (fxand st 16) 0)))
+           (in-in (not (fx= (fxand st 32) 0))) (sub-dn (not (fx= (fxand st 128) 0)))
+           (arg-wr (not (fx= (fxand st 512) 0)))
+           (is-push-i (and (fx= sk (x64/SK-RSP-DELTA)) (fx= (x64/x64insn-imm ins) 8)
+                           (fx= mb -1) (not (x64/x64insn-mem-xfer ins)))))
+      (or (not wmem)
+          (and is-call (if in-in is-ent (or (not arg-wr) is-rt-ent)))
+          (and (not in-in) (not arg-wr) (fx= sk (x64/SK-PUSH-REG)))
+          (and (not sub-dn) (or in-in (not arg-wr)) is-push-i)
+          (and (not in-in) exst (not has-r) (fx= spfx 0) (fx= ix -1) (fx= mb 4)
+               (or (and (fx>= dp 0) (fx<= (fx+ dp msz) 112))
+                   (and e-rdx (fx= sk (x64/SK-SPILL-REG)) (fx= rg 2) (fx= dp 112) (fx= msz 8))
+                   (and e-rax (fx= sk (x64/SK-SPILL-REG)) (fx= rg 0) (fx= dp 120) (fx= msz 8))
+                   (and e-r11 (fx= sk (x64/SK-SPILL-REG)) (fx= rg 11) (fx= dp 128) (fx= msz 8))))
+          (and (not in-in) e-rax e-rdx exst (not has-r) (fx= spfx 0) (fx= ix -1)
+               (fx= mb 0) (fx= rg 2) (fx= dp 70032) (fx= msz 8))
+          (and in-in exst (not has-r) (fx= spfx 0) (fx= ix -1) (fx= mb 5)
+               (or (and r10-ok (fx= sk (x64/SK-SPILL-REG)) (fx= rg 10) (fx= dp sp-off) (fx= msz 8))
+                   (and (fx>= dp (fx+ sp-off 128)) (fx<= (fx+ dp msz) 0)))))))
+
+  ;; Structurally verify local non-weak `rt_lib_enter` stub: `lea sym(%rip), %rdi; jmp rt_lib_shared_enter_*` (Sol H1 + Opus L1!).
+  (def- verify-rt-lib-enter? ((tf TrampFn)) -> bool
+    (let ((f (trampfn-f tf)))
+      (if (or (x64/objfunc-is-global f) (x64/objfunc-is-weak f) (trampfn-has-err tf)
+              (trampfn-has-icall tf) (trampfn-has-ijmp tf) (fx<= (trampfn-nb tf) 0))
+        nil
+        (let ((s0 (pvec-ref (trampfn-starts tf) 0)) (e0 (pvec-ref (trampfn-ends tf) 0)))
+          (if (or (not (fx= s0 0)) (not (fx= e0 2)) (fx>= (pvec-ref (trampfn-ffns tf) 0) 0))
+            nil
+            (let ((i0 (at (trampfn-insns tf) 0)) (i1 (at (trampfn-insns tf) 1)))
+              (and (fx= (x64/x64insn-sk i0) (x64/SK-LEA64)) (not (x64/x64insn-writes-mem i0))
+                   (fx= (x64/x64insn-seg-pfx i0) 0) (fx= (x64/x64insn-reg i0) 7)
+                   (fx= (x64/x64insn-base i0) -2) (fx= (x64/x64insn-mem-ix i0) -1)
+                   (fx= (x64/x64insn-cf i1) (x64/CF-JMP)) (fx= (pvec-ref (trampfn-tkinds tf) 0) 3)
+                   (not (pvec-ref (trampfn-tweaks tf) 0))
+                   (starts-with? (pvec-ref (trampfn-tnames tf) 0) "rt_lib_shared_enter_"))))))))
+
+  ;; Scan `tfs` for structurally verified local `rt_lib_enter` stubs (ONLY when `trust-rt == t`!).
+  (def- scan-rt-enter ((tfs (vec TrampFn)) (i i64) (rt-ent (pvec bool)) (trust-rt bool)) -> (pvec bool)
+    (if (or (not trust-rt) (fx>= i (len tfs))) rt-ent
+      (let ((tf (at tfs i)))
+        (scan-rt-enter tfs (fx+ i 1)
+          (if (and (equal (x64/objfunc-name (trampfn-f tf)) "rt_lib_enter") (verify-rt-lib-enter? tf))
+            (pvec-set rt-ent i t) rt-ent) trust-rt))))
+
+  ;; Step wrapper Phase-0 + Phase-1 seal on `[sp-off, sp-off+128)` & `outer[0x70, 0x98)` + `%r10`/`%rdi` provenance (Opus H1 + Sol H1/H2!).
+  (def- step-wrap-seal ((tf TrampFn) (ent (pvec bool)) (r10 (pvec bool)) (rt-ent (pvec bool)) (trust-rt bool)
+                        (sp-off i64) (b i64) (i i64) (ei i64) (st i64) (rdi-ok bool)) -> i64
+    (if (or (fx>= i ei) (fx= st -2)) st
+      (let* ((ins (at (trampfn-insns tf) i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (wm (x64/x64insn-wmask ins)) (wmem (x64/x64insn-writes-mem ins))
+             (rg (x64/x64insn-reg ins)) (mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+             (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins)) (spfx (x64/x64insn-seg-pfx ins))
+             (exst (x64/x64insn-exact-store ins)) (has-r (has (trampfn-rel-ins tf) i))
+             (is-last (fx= (fx+ i 1) ei)) (is-call (and is-last (fx= cf (x64/CF-CALL))))
+             (tk (pvec-ref (trampfn-tkinds tf) b)) (tv (pvec-ref (trampfn-tvals tf) b))
+             (tw (pvec-ref (trampfn-tweaks tf) b)) (tn (pvec-ref (trampfn-tnames tf) b))
+             (is-ent (and is-call (fx= tk 2) (not tw) (pvec-ref ent tv)))
+             (is-ex (and is-call (fx= tk 2) (not tw) (pvec-ref r10 tv)))
+             (is-rt-ent (and trust-rt is-call (not tw)
+                             (or (and (fx= tk 3) (equal tn "rt_lib_enter"))
+                                 (and (fx= tk 2) (fx>= tv 0) (pvec-ref rt-ent tv)))))
+             (ph (fxand st 1)) (r10-ok (not (fx= (fxand st 2) 0)))
+             (e-rax (not (fx= (fxand st 4) 0))) (in-in (not (fx= (fxand st 32) 0)))
+             (sp-sv (not (fx= (fxand st 64) 0))) (rbp-in (not (fx= (fxand st 256) 0)))
+             (is-lea (and (not wmem) (fx= msz 0) (fx= spfx 0) (fx>= mb 0)))
+             (is-rdi-lea (and is-lea (fx= sk (x64/SK-LEA64)) (not has-r) (fx= rg 7) (fx= mb 5)
+                              (fx= ix -1) (fx= dp (fx+ sp-off 120))))
+             (ok-r10-st (and exst (not has-r) (fx= spfx 0) (fx= mb 10) (fx= ix -1)
+                             (fx>= dp 0) (fx<= (fx+ dp msz) 112)))
+             (ok-st-ph1 (or (not wmem) is-call (fx= spfx 2)
+                            (and exst (not has-r) (fx= spfx 0) (fx= mb 15) (fx= ix -1))
+                            (and exst (not has-r) (fx= spfx 0) (fx= mb 5) (fx= ix -1)
+                                 (fx>= dp (fx+ sp-off 128)) (fx<= (fx+ dp msz) 0))
+                            ok-r10-st))
+             (bad-ptr-ph1 (and (fx= ph 1)
+                               (or (and is-lea (fx= mb 5) (not is-rdi-lea))
+                                   (and is-lea (or (fx= mb 4) (fx= mb 10) (fx= ix 4) (fx= ix 5) (fx= ix 10)))
+                                   (and (not wmem) (fx= mb -1) (fx= (x64/x64insn-reg2 ins) 10)
+                                        (not (fx= sk (x64/SK-RESTORE-RSP-REG))))
+                                   (and (not wmem) (fx= mb -1) (fx= (x64/x64insn-reg2 ins) 5)))))
+             (st2
+               (cond
+                 (is-ent (if (and (fx= ph 0) rdi-ok r10-ok sp-sv) 1 -2))
+                 (is-ex (if (and (fx= ph 1) rdi-ok) 1 -2))
+                 ((and (fx= ph 1) (or (not ok-st-ph1) bad-ptr-ph1)) -2)
+                 ((fx= ph 1) 1)
+                 ((not (ok-wrap-ph0-write? ins has-r is-call is-ent is-rt-ent sp-off st)) -2)
+                 ((and (not in-in) (not (fx= (fxand st 512) 0))
+                       (fx= sk (x64/SK-RSP-DELTA)) (fx> (x64/x64insn-imm ins) 0)) -2)
+                 (is-rt-ent (fxor (fxand st 992) 12))
+                 (t
+                  (let* ((rsp-w (not (fx= (fxand wm 16) 0)))
+                         (s1 (fxand st (fxxor 1023
+                                         (fxor (if (or is-call (not (fx= (fxand wm 1024) 0))) 2 0)
+                                           (fxor (if (or is-call rsp-w (not (fx= (fxand wm 1) 0))) 4 0)
+                                             (fxor (if (or is-call rsp-w (not (fx= (fxand wm 4) 0))) 8 0)
+                                               (fxor (if (or is-call rsp-w (not (fx= (fxand wm 2048) 0))) 16 0)
+                                                     (if (not (fx= (fxand wm 32) 0)) 64 0))))))))
+                         (is-ld11 (and e-rax (not has-r) (fx= sk (x64/SK-LOAD)) (not wmem) (fx= spfx 0)
+                                       (fx= rg 11) (fx= mb 0) (fx= ix -1) (fx= dp 70032) (fx= msz 8)))
+                         (is-save10 (and (not in-in) (fx= sk (x64/SK-SAVE-RSP)) (fx= rg 10)))
+                         (is-spsv (and in-in r10-ok (not has-r) (fx= sk (x64/SK-SPILL-REG)) (fx= spfx 0)
+                                       (fx= rg 10) (fx= mb 5) (fx= ix -1) (fx= dp sp-off) (fx= msz 8)))
+                         (set-sub (and in-in (fx= sk (x64/SK-RSP-DELTA))
+                                       (or (not (fx= (x64/x64insn-imm ins) 8)) rbp-in)))
+                         (set-rbp (and in-in (fx= sk (x64/SK-MOV-RBP-RSP))))
+                         (set-aw (and (not in-in) wmem (fx= mb 4))))
+                    (fxor s1 (fxor (if is-ld11 16 0)
+                               (fxor (if is-save10 34 0)
+                                 (fxor (if is-spsv 64 0)
+                                   (fxor (if set-sub 128 0)
+                                     (fxor (if set-rbp 256 0) (if set-aw 512 0)))))))))))
+             (rdi2 (cond (is-rdi-lea t)
+                         ((or is-call (not (fx= (fxand wm 160) 0))) nil)
+                         (t rdi-ok))))
+        (step-wrap-seal tf ent r10 rt-ent trust-rt sp-off b (fx+ i 1) ei st2 rdi2))))
+
+  ;; FIFO worklist verifying wrapper save-buffer sealing & matching `%rdi` at entry and exit/catch!
+  (def- wrap-seal-wl ((tf TrampFn) (ent (pvec bool)) (r10 (pvec bool)) (rt-ent (pvec bool)) (trust-rt bool)
+                      (sp-off i64) (in-ph (pvec i64)) (q FifoQ) (inq (pvec bool))) -> bool
+    (let* ((pp (fq-pop q)) (b (car pp)) (q1 (cdr pp)))
+      (if (fx< b 0) t
+        (let* ((inq1 (pvec-set inq b nil)) (p0 (pvec-ref in-ph b)))
+          (if (fx= p0 -1) (wrap-seal-wl tf ent r10 rt-ent trust-rt sp-off in-ph q1 inq1)
+            (let ((p1 (step-wrap-seal tf ent r10 rt-ent trust-rt sp-off b (pvec-ref (trampfn-starts tf) b)
+                        (pvec-ref (trampfn-ends tf) b) p0 nil)))
+              (if (fx= p1 -2) nil
+                (let ((pr (wrap-seal-prop (pvec-ref (trampfn-succs tf) b) p1 in-ph q1 inq1)))
+                  (wrap-seal-wl tf ent r10 rt-ent trust-rt sp-off (car pr) (car (cdr pr)) (cdr (cdr pr)))))))))))
+
+  ;; Propagate wrapper seal phase to successor blocks.
+  (def- wrap-seal-prop ((ss (list i64)) (p1 i64) (in-ph (pvec i64)) (q FifoQ) (inq (pvec bool)))
+    -> (pair (pvec i64) (pair FifoQ (pvec bool)))
+    (if (null ss) (cons in-ph (cons q inq))
+      (let* ((v (car ss)) (cur (pvec-ref in-ph v)) (nw (join-wph cur p1)))
+        (if (not (fx= nw cur))
+          (let ((ep (fq-enq-one v q inq)))
+            (wrap-seal-prop (cdr ss) p1 (pvec-set in-ph v nw) (car ep) (cdr ep)))
+          (wrap-seal-prop (cdr ss) p1 in-ph q inq)))))
+
+  ;; Verify wrapper `tf` seals `[sp-off, sp-off+128)` & `0x70..0x98(%r10)` and passes identical `%rdi` to entry & exit!
+  (def- verify-tramp-wrap? ((tf TrampFn) (ent (pvec bool)) (r10 (pvec bool)) (rt-ent (pvec bool)) (trust-rt bool)) -> bool
+    (let ((sp-off (find-wrap-sp-off (trampfn-insns tf) (trampfn-rel-ins tf) 0 0))
+          (nb (trampfn-nb tf)))
+      (if (or (fx>= sp-off 0) (fx<= nb 0)) nil
+        (wrap-seal-wl tf ent r10 rt-ent trust-rt sp-off (pvec-set (pv-i64 nb -1) 0 0)
+          (make-fifoq (list 0) nil) (pvec-set (pv-bool nb nil) 0 t)))))
+
+  ;; Audit ALL incoming trampoline edges + O(B + E) exit-tail dominance + wrapper save-buffer sealing across `tfs`.
+  (def- certify-tramp-all ((tfs (vec TrampFn)) (tcsave (pvec bool)) (tcrest (pvec bool))
+                           (ent (pvec bool)) (wcand (pvec bool)) (r10 (pvec bool))
+                           (wrap (pvec bool)) (rt-ent (pvec bool)) (trust-rt bool) (u i64)) -> bool
+    (if (fx>= u (len tfs)) t
+      (let* ((tf (at tfs u))
+             (ok-e (audit-tramp-edges-fn tf u tcsave tcrest ent wcand r10 wrap 0))
+             (ok-t (or (not (pvec-ref wrap u))
+                       (and (check-exit-tail-blks tf wcand) (verify-tramp-wrap? tf ent r10 rt-ent trust-rt)))))
+        (if (and ok-e ok-t)
+          (certify-tramp-all tfs tcsave tcrest ent wcand r10 wrap rt-ent trust-rt (fx+ u 1)) nil))))
+
+  ;; Pass 1 of trampoline scan: certify local non-weak leaf helpers (`tc_save`, `tc_rest`, `gs_rest`).
+  (def- scan-tramp-leaves ((tfs (vec TrampFn)) (i i64) (tcsave (pvec bool)) (tcrest (pvec bool))
+                           (gsl (pvec bool))) -> (pair (pvec bool) (pair (pvec bool) (pvec bool)))
+    (if (fx>= i (len tfs)) (cons tcsave (cons tcrest gsl))
+      (let* ((tf (at tfs i)) (f (trampfn-f tf)) (nm (x64/objfunc-name f))
+             (loc-ok (and (not (x64/objfunc-is-global f)) (not (x64/objfunc-is-weak f))
+                          (not (trampfn-has-err tf)) (not (trampfn-has-icall tf))
+                          (not (trampfn-has-ijmp tf)) (fx> (trampfn-nb tf) 0))))
+        (cond
+          ((not loc-ok) (scan-tramp-leaves tfs (fx+ i 1) tcsave tcrest gsl))
+          ((and (equal nm "__xa_x64_tramp_tc_save") (verify-tramp-tc-save? tf))
+           (scan-tramp-leaves tfs (fx+ i 1) (pvec-set tcsave i t) tcrest gsl))
+          ((and (equal nm "__xa_x64_tramp_tc_rest") (verify-tramp-tc-rest? tf))
+           (scan-tramp-leaves tfs (fx+ i 1) tcsave (pvec-set tcrest i t) gsl))
+          ((and (equal nm "__xa_x64_tramp_gs_rest") (verify-tramp-gs-rest? tf))
+           (scan-tramp-leaves tfs (fx+ i 1) tcsave tcrest (pvec-set gsl i t)))
+          (t (scan-tramp-leaves tfs (fx+ i 1) tcsave tcrest gsl))))))
+
+  ;; Pass 2 of trampoline scan: certify `sysv_entry`, `sysv_exit`, `sysv_catch_f`, `sysv_catch_r` using leaf certificates.
+  (def- scan-tramp-mid ((tfs (vec TrampFn)) (i i64) (tcsave (pvec bool)) (tcrest (pvec bool))
+                        (ent (pvec bool)) (r10 (pvec bool)) (wcand (pvec bool)) (trust-rt bool))
+    -> (pair (pvec bool) (pair (pvec bool) (pvec bool)))
+    (if (fx>= i (len tfs)) (cons ent (cons r10 wcand))
+      (let* ((tf (at tfs i)) (f (trampfn-f tf)) (nm (x64/objfunc-name f))
+             (loc-ok (and (not (x64/objfunc-is-global f)) (not (x64/objfunc-is-weak f))
+                          (not (trampfn-has-err tf)) (not (trampfn-has-icall tf))
+                          (not (trampfn-has-ijmp tf)) (fx> (trampfn-nb tf) 0))))
+        (cond
+          ((not loc-ok) (scan-tramp-mid tfs (fx+ i 1) tcsave tcrest ent r10 wcand trust-rt))
+          ((and (equal nm "__xa_x64_tramp_sysv_entry") (verify-tramp-entry? tf tcsave))
+           (scan-tramp-mid tfs (fx+ i 1) tcsave tcrest (pvec-set ent i t) r10 wcand trust-rt))
+          ((and (equal nm "__xa_x64_tramp_sysv_exit") (verify-tramp-wrgs-exit? tf tcrest trust-rt))
+           (scan-tramp-mid tfs (fx+ i 1) tcsave tcrest ent (pvec-set r10 i t) (pvec-set wcand i t) trust-rt))
+          ((and (equal nm "__xa_x64_tramp_sysv_catch_f") (verify-tramp-catch-f? tf tcrest trust-rt))
+           (scan-tramp-mid tfs (fx+ i 1) tcsave tcrest ent (pvec-set r10 i t) (pvec-set wcand i t) trust-rt))
+          ((and (equal nm "__xa_x64_tramp_sysv_catch_r") (verify-tramp-catch-r? tf tcrest trust-rt))
+           (scan-tramp-mid tfs (fx+ i 1) tcsave tcrest ent (pvec-set r10 i t) (pvec-set wcand i t) trust-rt))
+          (t (scan-tramp-mid tfs (fx+ i 1) tcsave tcrest ent r10 wcand trust-rt))))))
+
+  ;; Mark verified `export-c` wrappers calling both `ent` and `r10` (and not themselves a trampoline helper).
+  (def- mark-tramp-wraps ((tfs (vec TrampFn)) (tcsave (pvec bool)) (tcrest (pvec bool)) (ent (pvec bool))
+                          (wcand (pvec bool)) (r10 (pvec bool)) (i i64) (wrap (pvec bool))) -> (pvec bool)
+    (if (fx>= i (len tfs)) wrap
+      (let* ((tf (at tfs i))
+             (is-hlp (or (pvec-ref tcsave i) (pvec-ref tcrest i) (pvec-ref ent i) (pvec-ref wcand i)))
+             (ok (and (not is-hlp) (tf-calls-mask? tf ent 0) (tf-calls-mask? tf r10 0))))
+        (mark-tramp-wraps tfs tcsave tcrest ent wcand r10 (fx+ i 1) (if ok (pvec-set wrap i t) wrap)))))
+
+  ;; Compute bitwise OR of two equal-length `(pvec bool)` masks.
+  (def- pvec-bool-or ((a (pvec bool)) (b (pvec bool)) (i i64) (acc (pvec bool))) -> (pvec bool)
+    (if (fx>= i (pvec-len a)) acc
+      (pvec-bool-or a b (fx+ i 1) (pvec-push acc (or (pvec-ref a i) (pvec-ref b i))))))
+
+  ;; Compute structurally verified TrampInfo across all functions in `tfs` (fail-closed zeroes ALL masks on failure!).
+  (def compute-tramp-info ((tfs (vec TrampFn)) (trust-rt bool)) -> TrampInfo
+    (let* ((n (len tfs)) (z (pv-bool n nil))
+           (lp (scan-tramp-leaves tfs 0 z z z))
+           (tcsave (car lp)) (tcrest (car (cdr lp))) (gsl (cdr (cdr lp)))
+           (mp (scan-tramp-mid tfs 0 tcsave tcrest z z gsl trust-rt))
+           (ent (car mp)) (r10 (car (cdr mp))) (wcand (cdr (cdr mp)))
+           (wrap (mark-tramp-wraps tfs tcsave tcrest ent wcand r10 0 z))
+           (rt-ent (scan-rt-enter tfs 0 z trust-rt))
+           (ok (certify-tramp-all tfs tcsave tcrest ent wcand r10 wrap rt-ent trust-rt 0))
+           (safe-ex (if ok (pvec-bool-or wcand tcrest 0 (pvec-empty)) z)))
+      (if ok (make-trampinfo ent r10 gsl wrap safe-ex rt-ent) (make-trampinfo z z z z z z))))
+
+  ;; True iff `push %r15` appears before any write to `%r15` (bit 15).
+  (def- has-push-r15-first? ((v (vec x64/X64Insn)) (i i64)) -> bool
+    (if (fx>= i (len v)) nil
+      (let ((ins (at v i)))
+        (cond
+          ((and (fx= (x64/x64insn-sk ins) (x64/SK-PUSH-REG)) (fx= (x64/x64insn-reg ins) 15)) t)
+          ((not (fx= (fxand (x64/x64insn-wmask ins) 32768) 0)) nil)
+          (t (has-push-r15-first? v (fx+ i 1)))))))
+
+  ;; True iff `[i, ei)` contains `pop %r15` with no later write to `%r15`.
+  (def- blk-pops-r15? ((v (vec x64/X64Insn)) (i i64) (ei i64) (popped bool)) -> bool
+    (if (fx>= i ei) popped
+      (let ((ins (at v i)))
+        (cond
+          ((and (fx= (x64/x64insn-sk ins) (x64/SK-POP-REG)) (fx= (x64/x64insn-reg ins) 15))
+           (blk-pops-r15? v (fx+ i 1) ei t))
+          ((and popped (not (fx= (fxand (x64/x64insn-wmask ins) 32768) 0))) nil)
+          (t (blk-pops-r15? v (fx+ i 1) ei popped))))))
+
+  ;; Verify a `tramp-wrap` function pushes `%r15` before any write to `%r15` and pops `%r15` in every `CF-RET` block.
+  (def tramp-wrap-restores-r15? ((r15-mem bool) (v (vec x64/X64Insn)) (starts (pvec i64))
+                                 (ends (pvec i64)) (cfs (pvec i64))) -> bool
+    (and (not r15-mem) (has-push-r15-first? v 0) (all-rets-pop-r15? v starts ends cfs 0 (pvec-len cfs) nil)))
+
+  ;; True iff every `CF-RET` block pops `%r15` cleanly before returning (with no later `%r15` write).
+  (def- all-rets-pop-r15? ((v (vec x64/X64Insn)) (starts (pvec i64)) (ends (pvec i64))
+                           (cfs (pvec i64)) (b i64) (nb i64) (saw bool)) -> bool
+    (cond
+      ((fx>= b nb) saw)
+      ((not (fx= (pvec-ref cfs b) (x64/CF-RET))) (all-rets-pop-r15? v starts ends cfs (fx+ b 1) nb saw))
+      ((blk-pops-r15? v (pvec-ref starts b) (pvec-ref ends b) nil)
+       (all-rets-pop-r15? v starts ends cfs (fx+ b 1) nb t))
+      (t nil)))
+
+  ;; --- CFG, CsSt, RspState & BlkGuard pure dataflow helpers ---
+
+  ;; Mark list of instruction indices `xs` as leaders in map `ldrs`.
+  (def mark-ldr-list ((xs (list i64)) (ldrs (map i64 bool))) -> (map i64 bool)
+    (if (null xs) ldrs (mark-ldr-list (cdr xs) (put ldrs (car xs) t))))
+
+  ;; Collect sorted leader indices in O(N) by linear scan over `[0, n)`.
+  (def collect-leaders ((ldrs (map i64 bool)) (i i64) (n i64) (acc (list i64)) (idx-b (map i64 i64)) (b i64))
+    -> (pair (vec i64) (map i64 i64))
+    (cond
+      ((fx>= i n) (cons (w/list-to-vec (reverse acc)) idx-b))
+      ((has ldrs i) (collect-leaders ldrs (fx+ i 1) n (cons i acc) (put idx-b i b) (fx+ b 1)))
+      (t (collect-leaders ldrs (fx+ i 1) n acc idx-b b))))
+
+  ;; O(1) predecessor insertion (`b` increases monotonically `0..nb-1`).
+  (def add-preds ((preds (pvec (list i64))) (b i64) (succs (list i64))) -> (pvec (list i64))
+    (if (null succs) preds
+      (let* ((s (car succs)) (cur (pvec-ref preds s)))
+        (add-preds (if (and (pairp cur) (fx= (car cur) b)) preds (pvec-set preds s (cons b cur))) b (cdr succs)))))
+
+  ;; Map landing-pad instruction indices onto unique block IDs appended onto `succs`.
+  (def add-pad-blks ((ps (list i64)) (idx-b (map i64 i64)) (succs (list i64))) -> (list i64)
+    (if (null ps) succs
+      (let ((pb (get idx-b (car ps))))
+        (add-pad-blks (cdr ps) idx-b (if (mem-i64? pb succs) succs (cons pb succs))))))
+
+  ;; O(1) push of `u` onto `rev[v]` avoiding consecutive duplicates.
+  (def rev-push ((rev (pvec (list i64))) (v i64) (u i64)) -> (pvec (list i64))
+    (let ((cur (pvec-ref rev v)))
+      (if (and (pairp cur) (fx= (car cur) u)) rev (pvec-set rev v (cons u cur)))))
+
+  ;; True iff block `[i, ei)` contains any `CF-SYSCALL` instruction.
+  (def blk-has-syscall? ((insns (vec x64/X64Insn)) (i i64) (ei i64)) -> bool
+    (cond ((fx>= i ei) nil) ((fx= (x64/x64insn-cf (at insns i)) (x64/CF-SYSCALL)) t)
+          (t (blk-has-syscall? insns (fx+ i 1) ei))))
+
+  ;; Callee-saved SysV GPR masks: rbx/rbp/r12..r15 (`61480`), +bit16 `no-caller-write`, +bit17 `not-escaped`, +bit18 `no-caller-read`.
+  (def CALLEE-MASK () -> i64 61480)
+  (def CALLEE-FULL () -> i64 389160)
+  (def CALLEE-FULL-INIT () -> i64 520232)
+
+  ;; Unknown-offset sentinel for intra-function `%rbp - k` local-pointer tracking (`>= RL-UNK`).
+  (def- RL-UNK () -> i64 1073741823)
+
+  ;; Per-block abstract callee-saved state (`orig` = entry mask + bit16 + bit17; `s3..s15` = saved stack delta;
+  ;; `rl-m`/`rl-o`/`rl-sp` = intra-function `%rbp - k` local-pointer regs, signed offsets & spilled slots).
+  (struct CsSt
+    (d i64) (rbp-d i64) (orig i64) (s3 i64) (s5 i64) (s12 i64) (s13 i64) (s14 i64) (s15 i64)
+    (rl-m i64) (rl-o (? (pvec i64))) (rl-sp (list (pair i64 i64))))
+
+  ;; Construct a fresh `CsSt` with empty local-pointer mask & spill table.
+  (def cs-mk ((d i64) (rd i64) (orig i64) (s3 i64) (s5 i64) (s12 i64) (s13 i64) (s14 i64) (s15 i64)) -> CsSt
+    (make-csst d rd orig s3 s5 s12 s13 s14 s15 0 nil nil))
+
+  ;; Update scalar/saved-slot fields of `st` while preserving its local-frame pointer tracker `(rl-m, rl-o, rl-sp)`.
+  (def cs-upd ((st CsSt) (d i64) (rd i64) (orig i64) (s3 i64) (s5 i64) (s12 i64) (s13 i64) (s14 i64) (s15 i64)) -> CsSt
+    (make-csst d rd orig s3 s5 s12 s13 s14 s15 (csst-rl-m st) (csst-rl-o st) (csst-rl-sp st)))
+
+  ;; Update only `(d, rbp-d, orig)` of `st` while preserving all saved slots and local-pointer tracker.
+  (def cs-with-dro ((st CsSt) (d i64) (rd i64) (orig i64)) -> CsSt
+    (make-csst d rd orig (csst-s3 st) (csst-s5 st) (csst-s12 st) (csst-s13 st) (csst-s14 st) (csst-s15 st)
+      (csst-rl-m st) (csst-rl-o st) (csst-rl-sp st)))
+
+  ;; Lookup `s` in `rl-sp` assoc list; returns offset or `(+ (RL-UNK) 1)` when absent.
+  (def- rlsp-find ((sp (list (pair i64 i64))) (s i64)) -> i64
+    (cond ((null sp) (fx+ (RL-UNK) 1))
+          ((fx= (car (car sp)) s) (cdr (car sp)))
+          (t (rlsp-find (cdr sp) s))))
+
+  ;; Insert/replace `(s . k)` into `rl-sp`.
+  (def- rlsp-put ((sp (list (pair i64 i64))) (s i64) (k i64)) -> (list (pair i64 i64))
+    (cons (cons s k) (rlsp-del sp s nil)))
+
+  ;; Remove slot `s` from `rl-sp`.
+  (def- rlsp-del ((sp (list (pair i64 i64))) (s i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null sp) (reverse acc)
+      (rlsp-del (cdr sp) s (if (fx= (car (car sp)) s) acc (cons (car sp) acc)))))
+
+  ;; True iff `[lo, hi)` overlaps any 8B spilled slot `[s, s+8)` in `sp`.
+  (def- rlsp-ov? ((sp (list (pair i64 i64))) (lo i64) (hi i64)) -> bool
+    (if (null sp) nil
+      (let ((s (car (car sp))))
+        (if (and (fx< lo (fx+ s 8)) (fx> hi s)) t (rlsp-ov? (cdr sp) lo hi)))))
+
+  ;; Update `rl-sp` after exact write `[lo, hi)`: drop fully covered slots, return `(new-sp . partial-hit?)`.
+  (def- rlsp-write ((sp (list (pair i64 i64))) (lo i64) (hi i64) (acc (list (pair i64 i64))))
+    -> (pair (list (pair i64 i64)) bool)
+    (if (null sp) (cons (reverse acc) nil)
+      (let* ((e (car sp)) (s (car e)))
+        (cond
+          ((or (fx<= hi s) (fx>= lo (fx+ s 8))) (rlsp-write (cdr sp) lo hi (cons e acc)))
+          ((and (fx<= lo s) (fx>= hi (fx+ s 8))) (rlsp-write (cdr sp) lo hi acc))
+          (t (cons nil t))))))
+
+  ;; Join two `rl-sp` assoc lists pointwise (`<= 8` slots); returns `(merged . (changed? . overflow?))`.
+  (def- rlsp-join ((a (list (pair i64 i64))) (b (list (pair i64 i64))) (acc (list (pair i64 i64))) (chg bool)) -> (pair (list (pair i64 i64)) (pair bool bool))
+    (cond
+      ((pairp a)
+       (let* ((e (car a)) (s (car e)) (ka (cdr e)) (kb (rlsp-find b s))
+              (has-b (not (fx= kb (fx+ (RL-UNK) 1))))
+              (k2 (if (and has-b (not (fx= ka kb))) (RL-UNK) ka)))
+         (rlsp-join (cdr a) b (cons (cons s k2) acc) (or chg (not (fx= k2 ka))))))
+      ((pairp b)
+       (let* ((e (car b))
+              (s (car e))
+              (ka (rlsp-find acc s)))
+         (cond
+           ((not (fx= ka (fx+ (RL-UNK) 1))) (rlsp-join nil (cdr b) acc chg))
+           ((fx>= (len acc) 8) (cons nil (cons t t)))
+           (t (rlsp-join nil (cdr b) (cons e acc) t)))))
+      (t (cons (reverse acc) (cons chg nil)))))
+
+  ;; Fail-closed invalidation of ALL saved callee-save slots, `no-caller-write` (bit 16) & `not-escaped` (bit 17).
+  (def- cs-inval-all ((st CsSt)) -> CsSt
+    (make-csst (csst-d st) (csst-rbp-d st) (fxand (csst-orig st) 65535) 0 0 0 0 0 0
+      (csst-rl-m st) (csst-rl-o st) (csst-rl-sp st)))
+
+  ;; Read signed `%rbp`-relative offset of register `r` from lazy offset vector `o`.
+  (def- rl-get ((o (? (pvec i64))) (r i64)) -> i64 (if (null o) (RL-UNK) (pvec-ref o r)))
+
+  ;; Set signed `%rbp`-relative offset of register `r` in lazy offset vector `o`.
+  (def- rl-set ((o (? (pvec i64))) (r i64) (v i64)) -> (pvec i64)
+    (pvec-set (if (null o) (pv-i64 16 (RL-UNK)) o) r v))
+
+  ;; Mark every register bit in `wm` as unknown offset `(RL-UNK)` inside `o`.
+  (def- rl-set-unk-mask ((o (? (pvec i64))) (wm i64) (r i64)) -> (pvec i64)
+    (let ((o0 (if (null o) (pv-i64 16 (RL-UNK)) o)))
+      (cond
+        ((fx>= r 16) o0)
+        ((not (fx= (fxand wm (fxshl 1 r)) 0)) (rl-set-unk-mask (pvec-set o0 r (RL-UNK)) wm (fx+ r 1)))
+        (t (rl-set-unk-mask o0 wm (fx+ r 1))))))
+
+  ;; Clamp signed `%rbp`-relative offset to `RL-UNK` if outside `(-RL-UNK, RL-UNK)`.
+  (def- rl-clamp ((v i64)) -> i64 (if (or (fx>= v (RL-UNK)) (fx<= v (fx- 0 (RL-UNK)))) (RL-UNK) v))
+
+  ;; Join two `(rl-m, rl-o)` local-pointer trackers across registers `r..15`; returns `(o2 . changed?)`.
+  (def- join-rl-lp ((ma i64) (oa (? (pvec i64))) (mb i64) (ob (? (pvec i64)))
+                    (r i64) (o2 (pvec i64)) (chg bool)) -> (pair (pvec i64) bool)
+    (if (fx>= r 16) (cons o2 chg)
+      (let* ((bit (fxshl 1 r)) (ina (not (fx= (fxand ma bit) 0))) (inb (not (fx= (fxand mb bit) 0))))
+        (cond
+          ((and ina inb)
+           (let* ((va (rl-get oa r)) (vb (rl-get ob r)) (v2 (if (fx= va vb) va (RL-UNK))))
+             (join-rl-lp ma oa mb ob (fx+ r 1) (pvec-set o2 r v2) (or chg (not (fx= v2 va))))))
+          (ina (join-rl-lp ma oa mb ob (fx+ r 1) (pvec-set o2 r (rl-get oa r)) chg))
+          (inb (join-rl-lp ma oa mb ob (fx+ r 1) (pvec-set o2 r (rl-get ob r)) t))
+          (t (join-rl-lp ma oa mb ob (fx+ r 1) o2 chg))))))
+
+  ;; True iff a store through an intra-function `%rbp - k` derived pointer may write at/above `entry_rsp` (caller frame).
+  (def cs-rl-may-write-caller? ((st CsSt) (ins x64/X64Insn) (has-r bool)) -> bool
+    (let ((m (csst-rl-m st)))
+      (if (or (fx= m 0) (not (x64/x64insn-writes-mem ins)) (not (fx= (x64/x64insn-seg-pfx ins) 0))) nil
+        (let* ((mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+               (b-mb (if (fx>= mb 0) (fxshl 1 mb) 0)) (b-ix (if (fx>= ix 0) (fxshl 1 ix) 0)))
+          (cond
+            ((not (fx= (fxand m b-ix) 0)) t)
+            ((not (fx= (fxand m b-mb) 0))
+             (let ((off (rl-get (csst-rl-o st) mb)) (rd (csst-rbp-d st))
+                   (msz (if (fx> (x64/x64insn-mem-sz ins) 0) (x64/x64insn-mem-sz ins) 8)))
+               (or (fx< rd 0) (fx= off (RL-UNK)) (not (x64/x64insn-exact-store ins)) has-r (not (fx= ix -1))
+                   (fx> (fx+ (fx+ off (x64/x64insn-disp ins)) msz) rd))))
+            (t nil))))))
+
+  ;; True iff a memory read through an intra-function `%rbp - k` derived pointer may read at/above `entry_rsp`.
+  (def cs-rl-may-read-caller? ((st CsSt) (ins x64/X64Insn) (has-r bool)) -> bool
+    (let ((m (csst-rl-m st)) (msz (x64/x64insn-mem-sz ins)))
+      (if (or (fx= m 0) (fx<= msz 0) (not (fx= (x64/x64insn-seg-pfx ins) 0))) nil
+        (let* ((mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+               (b-mb (if (fx>= mb 0) (fxshl 1 mb) 0)) (b-ix (if (fx>= ix 0) (fxshl 1 ix) 0)))
+          (cond
+            ((not (fx= (fxand m b-ix) 0)) t)
+            ((not (fx= (fxand m b-mb) 0))
+             (let ((off (rl-get (csst-rl-o st) mb)) (rd (csst-rbp-d st)))
+               (or (fx< rd 0) (fx= off (RL-UNK)) has-r (not (fx= ix -1))
+                   (fx> (fx+ (fx+ off (x64/x64insn-disp ins)) msz) rd))))
+            (t nil))))))
+
+  ;; Prune any saved callee-save slot (including saved `%rbp`!) overlapped by an intra-function store through
+  ;; a register derived from `lea -k(%rbp)` (`disp + msz > k` or unknown/indexed offset invalidates `s5`!).
+  (def cs-rl-inval ((st CsSt) (ins x64/X64Insn) (has-r bool)) -> CsSt
+    (let ((m (csst-rl-m st)))
+      (if (fx= m 0) st
+        (let* ((mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+               (b-mb (if (fx>= mb 0) (fxshl 1 mb) 0)) (b-ix (if (fx>= ix 0) (fxshl 1 ix) 0)))
+          (cond
+            ((not (fx= (fxand m b-ix) 0))
+             (cs-upd st (csst-d st) (csst-rbp-d st) (csst-orig st) 0 0 0 0 0 0))
+            ((not (fx= (fxand m b-mb) 0))
+             (let ((off (rl-get (csst-rl-o st) mb)) (rd (csst-rbp-d st))
+                   (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins)))
+               (if (or (fx< rd 0) (fx= off (RL-UNK)) (not (x64/x64insn-exact-store ins)) has-r (not (fx= ix -1)))
+                 (cs-upd st (csst-d st) rd (csst-orig st) 0 0 0 0 0 0)
+                 (let* ((ehi (fx+ (fx+ off dp) msz)) (elo (fx+ off dp))
+                        (lo (fx- rd ehi)) (hi (fx- rd elo)))
+                   (cs-upd st (csst-d st) rd (csst-orig st)
+                     (cs-keep-s (csst-s3 st) lo hi) (cs-keep-s (csst-s5 st) lo hi)
+                     (cs-keep-s (csst-s12 st) lo hi) (cs-keep-s (csst-s13 st) lo hi)
+                     (cs-keep-s (csst-s14 st) lo hi) (cs-keep-s (csst-s15 st) lo hi))))))
+            (t st))))))
+
+  ;; Propagate intra-function `%rbp - k` local-pointer tracker `(rl-m, rl-o, rl-sp)` across `ins` (Sol H4 + Opus L1!).
+  (def cs-step-rl ((st CsSt) (ins x64/X64Insn) (has-r bool) (wm i64) (is-loc-rbp bool) (rd-pre i64)) -> CsSt
+    (let* ((m (csst-rl-m st)) (o (csst-rl-o st)) (sp (csst-rl-sp st))
+           (sk (x64/x64insn-sk ins)) (cf (x64/x64insn-cf ins)) (rg (x64/x64insn-reg ins))
+           (rg2 (x64/x64insn-reg2 ins)) (mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins)) (spfx (x64/x64insn-seg-pfx ins))
+           (rmk (x64/x64insn-rmask ins)) (wmem (x64/x64insn-writes-mem ins))
+           (exst (x64/x64insn-exact-store ins)) (wfl (x64/x64insn-writes-flags ins))
+           (b-rg (if (fx>= rg 0) (fxshl 1 rg) 0)) (b-r2 (if (fx>= rg2 0) (fxshl 1 rg2) 0))
+           (b-mb (if (fx>= mb 0) (fxshl 1 mb) 0)) (st-rmk (fxor b-rg rmk))
+           (bad-ngw (and (x64/x64insn-non-gpr-wr ins) (not (fx= (fxand rmk m) 0))))
+           (st-rl (and wmem (fx= cf (x64/CF-FALL)) (not (fx= (fxand st-rmk m) 0))))
+           (ok-sp (and st-rl (fx= sk (x64/SK-SPILL-REG)) (not has-r) (fx= mb 5) (fx< dp 0)
+                       (fx>= rd-pre 0) (not (fx= (fxand m b-rg) 0))
+                       (or (fx< (len sp) 8) (not (fx= (rlsp-find sp dp) (fx+ (RL-UNK) 1))))))
+           (sp-ld-k (if (and (pairp sp) (fx= sk (x64/SK-RELOAD-REG)) (not has-r) (fx= mb 5) (fx= spfx 0))
+                      (rlsp-find sp dp) (fx+ (RL-UNK) 1)))
+           (is-sp-ld (not (fx= sp-ld-k (fx+ (RL-UNK) 1))))
+           (bad-sp-rd (and (pairp sp) (not wmem) (fx> msz 0) (fx= spfx 0) (not is-sp-ld)
+                           (or (and (fx= mb 5) (or (not (fx= ix -1)) (rlsp-ov? sp dp (fx+ dp msz))))
+                               (fx= ix 5)
+                               (and (fx= mb 4) (or (not (fx= ix -1)) (fx< (csst-d st) 0) (fx< (csst-rbp-d st) 0)
+                                                   (rlsp-ov? sp (fx- dp (fx- (csst-d st) (csst-rbp-d st)))
+                                                     (fx- (fx+ dp msz) (fx- (csst-d st) (csst-rbp-d st)))))))))
+           (bad-mx (and (pairp sp) (x64/x64insn-mem-xfer ins)))
+           (sp-wpr (cond
+                     ((or (not (pairp sp)) (not wmem) ok-sp (fx= cf (x64/CF-CALL))
+                          (fx= sk (x64/SK-PUSH-REG)) (fx> spfx 0))
+                      (cons sp nil))
+                     ((and exst (not has-r) (fx= spfx 0) (fx= ix -1) (fx= mb 5))
+                      (rlsp-write sp dp (fx+ dp msz) nil))
+                     ((and exst (not has-r) (fx= spfx 0) (fx= ix -1) (fx>= mb 0)
+                           (not (fx= (fxand m b-mb) 0)) (not (fx= (rl-get o mb) (RL-UNK))))
+                      (let ((lo (fx+ (rl-get o mb) dp))) (rlsp-write sp lo (fx+ lo msz) nil)))
+                     (t (cons sp t))))
+           (sp1 (if ok-sp (rlsp-put sp dp (rl-get o rg)) (car sp-wpr)))
+           (bad-all (or bad-ngw (and st-rl (not ok-sp)) bad-mx bad-sp-rd (cdr sp-wpr)))
+           (st0 (if bad-all (cs-inval-all st) st)))
+      (cond
+        ((and is-loc-rbp (fx>= rd-pre 0) (not has-r))
+         (make-csst (csst-d st0) (csst-rbp-d st0) (csst-orig st0) (csst-s3 st0) (csst-s5 st0)
+           (csst-s12 st0) (csst-s13 st0) (csst-s14 st0) (csst-s15 st0)
+           (fxor m b-rg) (rl-set o rg (rl-clamp dp)) sp1))
+        (is-sp-ld
+         (make-csst (csst-d st0) (csst-rbp-d st0) (csst-orig st0) (csst-s3 st0) (csst-s5 st0)
+           (csst-s12 st0) (csst-s13 st0) (csst-s14 st0) (csst-s15 st0)
+           (fxor m b-rg) (rl-set o rg sp-ld-k) sp1))
+        ((and (fx= m 0) (null sp1)) st0)
+        ((fx= wm 0)
+         (make-csst (csst-d st0) (csst-rbp-d st0) (csst-orig st0) (csst-s3 st0) (csst-s5 st0)
+           (csst-s12 st0) (csst-s13 st0) (csst-s14 st0) (csst-s15 st0) m o sp1))
+        (t
+         (let* ((m1 (fxand m (fxxor 65535 wm)))
+                (is-stk (or (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-SYSCALL))
+                            (fx= sk (x64/SK-PUSH-REG)) (fx= sk (x64/SK-POP-REG))
+                            (fx= sk (x64/SK-LEAVE)) (fx= sk (x64/SK-ENTER))))
+                (pr (cond
+                      ((or is-stk (fx= (fxand rmk m) 0)) (cons m1 (if (fx= m1 0) nil o)))
+                      ((and (fx= sk (x64/SK-NONE)) (not wmem) (not wfl) (fx>= rg 0) (fx>= rg2 0)
+                            (fx= wm b-rg) (fx= rmk b-r2))
+                       (cons (fxor m1 b-rg) (rl-set o rg (rl-get o rg2))))
+                      ((and (fx= sk (x64/SK-LEA64)) (not wmem) (fx= msz 0)
+                            (fx>= rg 0) (fx>= mb 0) (fx= ix -1) (not has-r) (fx= wm b-rg) (fx= rmk b-mb))
+                       (let* ((ov (rl-get o mb)) (nv (if (fx= ov (RL-UNK)) (RL-UNK) (rl-clamp (fx+ ov dp)))))
+                         (cons (fxor m1 b-rg) (rl-set o rg nv))))
+                      ((and (or (fx= sk (x64/SK-ADD-IMM-REG)) (fx= sk (x64/SK-SUB-IMM-REG)))
+                            (not has-r) (fx>= rg 0) (fx= wm b-rg) (not (fx= (fxand m b-rg) 0)))
+                       (let* ((ov (rl-get o rg)) (imm (x64/x64insn-imm ins))
+                              (nv (if (fx= ov (RL-UNK)) (RL-UNK)
+                                    (rl-clamp (if (fx= sk (x64/SK-ADD-IMM-REG)) (fx+ ov imm) (fx- ov imm))))))
+                         (cons (fxor m1 b-rg) (rl-set o rg nv))))
+                      (t (cons (fxor m1 wm) (rl-set-unk-mask o wm 0))))))
+           (make-csst (csst-d st0) (csst-rbp-d st0) (csst-orig st0) (csst-s3 st0) (csst-s5 st0)
+             (csst-s12 st0) (csst-s13 st0) (csst-s14 st0) (csst-s15 st0) (car pr) (cdr pr) sp1))))))
+
+  ;; Build a `pvec` of `n` empty `(? CsSt)` entries.
+  (def pv-csst ((n i64)) -> (pvec (? CsSt)) (pv-csst-lp n (pvec-empty)))
+  ;; Tail-recursive fill helper for `pv-csst`.
+  (def- pv-csst-lp ((n i64) (acc (pvec (? CsSt)))) -> (pvec (? CsSt))
+    (if (fx<= n 0) acc (pv-csst-lp (fx- n 1) (pvec-push acc nil))))
+
+  ;; Read saved stack depth of callee-saved reg `r` from `st`.
+  (def cs-get-s ((st CsSt) (r i64)) -> i64
+    (cond ((fx= r 3) (csst-s3 st)) ((fx= r 5) (csst-s5 st)) ((fx= r 12) (csst-s12 st))
+          ((fx= r 13) (csst-s13 st)) ((fx= r 14) (csst-s14 st)) ((fx= r 15) (csst-s15 st)) (t 0)))
+
+  ;; Update saved stack depth of callee-saved reg `r` in `st`.
+  (def cs-set-s ((st CsSt) (r i64) (v i64)) -> CsSt
+    (cs-upd st (csst-d st) (csst-rbp-d st) (csst-orig st)
+      (if (fx= r 3) v (csst-s3 st)) (if (fx= r 5) v (csst-s5 st)) (if (fx= r 12) v (csst-s12 st))
+      (if (fx= r 13) v (csst-s13 st)) (if (fx= r 14) v (csst-s14 st)) (if (fx= r 15) v (csst-s15 st))))
+
+  ;; Prune every saved slot `s_k` whenever `%rsp` rises above it (`d < s_k`, or `d < 0` clears all).
+  (def cs-prune-below ((st CsSt) (d i64)) -> CsSt
+    (if (fx< d 0) (cs-upd st -1 (csst-rbp-d st) (csst-orig st) 0 0 0 0 0 0)
+      (cs-upd st d (csst-rbp-d st) (csst-orig st)
+        (if (fx<= (csst-s3 st) d) (csst-s3 st) 0) (if (fx<= (csst-s5 st) d) (csst-s5 st) 0)
+        (if (fx<= (csst-s12 st) d) (csst-s12 st) 0) (if (fx<= (csst-s13 st) d) (csst-s13 st) 0)
+        (if (fx<= (csst-s14 st) d) (csst-s14 st) 0) (if (fx<= (csst-s15 st) d) (csst-s15 st) 0))))
+
+  ;; Prune any saved slot `s_k >= depth` when taking local address `lea -k(%rbp)` strictly below saved `%rbp`.
+  (def cs-prune-ge ((st CsSt) (depth i64)) -> CsSt
+    (cs-upd st (csst-d st) (csst-rbp-d st) (csst-orig st)
+      (if (fx< (csst-s3 st) depth) (csst-s3 st) 0) (if (fx< (csst-s5 st) depth) (csst-s5 st) 0)
+      (if (fx< (csst-s12 st) depth) (csst-s12 st) 0) (if (fx< (csst-s13 st) depth) (csst-s13 st) 0)
+      (if (fx< (csst-s14 st) depth) (csst-s14 st) 0) (if (fx< (csst-s15 st) depth) (csst-s15 st) 0)))
+
+  ;; Keep saved slot at depth `sd` (occupying stack depths `(sd-8, sd]`) iff disjoint from `(lo, hi]`.
+  (def cs-keep-s ((sd i64) (lo i64) (hi i64)) -> i64
+    (if (and (fx> sd 0) (or (fx<= hi (fx- sd 8)) (fx>= lo sd))) sd 0))
+
+  ;; Join two CsSt values at a CFG merge (monotone finite-height lattice for both callee-saves and `rl-m`/`rl-o`).
+  (def join-cs ((a CsSt) (b CsSt)) -> (pair CsSt bool)
+    (let* ((d2 (if (fx= (csst-d a) (csst-d b)) (csst-d a) -1))
+           (rd2 (if (fx= (csst-rbp-d a) (csst-rbp-d b)) (csst-rbp-d a) -1))
+           (o2 (fxand (csst-orig a) (csst-orig b)))
+           (s3 (if (fx= (csst-s3 a) (csst-s3 b)) (csst-s3 a) 0))
+           (s5 (if (fx= (csst-s5 a) (csst-s5 b)) (csst-s5 a) 0))
+           (s12 (if (fx= (csst-s12 a) (csst-s12 b)) (csst-s12 a) 0))
+           (s13 (if (fx= (csst-s13 a) (csst-s13 b)) (csst-s13 a) 0))
+           (s14 (if (fx= (csst-s14 a) (csst-s14 b)) (csst-s14 a) 0))
+           (s15 (if (fx= (csst-s15 a) (csst-s15 b)) (csst-s15 a) 0))
+           (ma (csst-rl-m a)) (mb (csst-rl-m b)) (rm2 (fxor ma mb))
+           (rlp (cond
+                  ((and (fx= ma 0) (fx= mb 0)) (cons nil nil))
+                  ((fx= mb 0) (cons (csst-rl-o a) nil))
+                  (t (join-rl-lp ma (csst-rl-o a) mb (csst-rl-o b) 0 (pv-i64 16 (RL-UNK)) (not (fx= rm2 ma))))))
+           (spj (if (and (null (csst-rl-sp a)) (null (csst-rl-sp b))) (cons nil (cons nil nil))
+                  (rlsp-join (csst-rl-sp a) (csst-rl-sp b) nil nil)))
+           (sp-ov (cdr (cdr spj)))
+           (o3 (if sp-ov (fxand o2 65535) o2))
+           (chg (or (not (fx= d2 (csst-d a))) (not (fx= rd2 (csst-rbp-d a))) (not (fx= o3 (csst-orig a)))
+                    (not (fx= s3 (csst-s3 a))) (not (fx= s5 (csst-s5 a))) (not (fx= s12 (csst-s12 a)))
+                    (not (fx= s13 (csst-s13 a))) (not (fx= s14 (csst-s14 a))) (not (fx= s15 (csst-s15 a)))
+                    (cdr rlp) (car (cdr spj)))))
+      (cons (make-csst d2 rd2 o3 (if sp-ov 0 s3) (if sp-ov 0 s5) (if sp-ov 0 s12)
+              (if sp-ov 0 s13) (if sp-ov 0 s14) (if sp-ov 0 s15) rm2 (car rlp) (car spj)) chg)))
+
+  ;; Symbolic `%rsp` / `%rbp` / saved-sp / spill-slot abstract state with exact `align-epoch` tags + OR-joined `bp-fp`!
+  (struct RspState
+    (delta i64) (slack i64) (ep i64) (bp-fp bool) (rbp-d i64) (rbp-s i64) (rbp-ep i64)
+    (sav-r i64) (sav-d i64) (sav-s i64) (sav-ep i64)
+    (sp-base i64) (sp-off i64) (sp-at-d i64) (sp-at-s i64) (sp-at-ep i64) (sp-d i64) (sp-s i64) (sp-ep i64))
+
+  ;; Build a `pvec` of `n` empty `(? RspState)` entries.
+  (def pv-rsps ((n i64)) -> (pvec (? RspState)) (pv-rsps-lp n (pvec-empty)))
+  ;; Tail-recursive fill helper for `pv-rsps`.
+  (def- pv-rsps-lp ((n i64) (acc (pvec (? RspState)))) -> (pvec (? RspState))
+    (if (fx<= n 0) acc (pv-rsps-lp (fx- n 1) (pvec-push acc nil))))
+
+  ;; Entry `%rsp` state (`delta=0, slack=0, ep=0, bp-fp=nil`, all saved registers/spills unknown).
+  (def rsp-entry () -> RspState (make-rspstate 0 0 0 nil -1 0 0 -1 0 0 0 -1 0 0 0 0 0 0 0))
+
+  ;; Return updated RspState with new `(sav-r, sav-d, sav-s, sav-ep)` preserving all other fields.
+  (def rsp-with-sav ((s RspState) (sr i64) (sd i64) (ss i64) (sep i64)) -> RspState
+    (make-rspstate (rspstate-delta s) (rspstate-slack s) (rspstate-ep s) (rspstate-bp-fp s)
+      (rspstate-rbp-d s) (rspstate-rbp-s s) (rspstate-rbp-ep s) sr sd ss sep
+      (rspstate-sp-base s) (rspstate-sp-off s) (rspstate-sp-at-d s) (rspstate-sp-at-s s) (rspstate-sp-at-ep s)
+      (rspstate-sp-d s) (rspstate-sp-s s) (rspstate-sp-ep s)))
+
+  ;; Return updated RspState with new `(delta, slack, ep)` and drop spill if `%rsp` rose above spill slot.
+  (def rsp-with-dse ((s RspState) (d i64) (sl i64) (ep i64) (drop-sp bool)) -> RspState
+    (let ((sp-ok (and (not drop-sp) (fx>= (rspstate-sp-base s) 0)
+                      (fx>= d (fx- (rspstate-sp-at-d s) (rspstate-sp-off s))))))
+      (make-rspstate d sl ep (rspstate-bp-fp s) (rspstate-rbp-d s) (rspstate-rbp-s s) (rspstate-rbp-ep s)
+        (rspstate-sav-r s) (rspstate-sav-d s) (rspstate-sav-s s) (rspstate-sav-ep s)
+        (if sp-ok (rspstate-sp-base s) -1) (if sp-ok (rspstate-sp-off s) 0)
+        (if sp-ok (rspstate-sp-at-d s) 0) (if sp-ok (rspstate-sp-at-s s) 0) (if sp-ok (rspstate-sp-at-ep s) 0)
+        (if sp-ok (rspstate-sp-d s) 0) (if sp-ok (rspstate-sp-s s) 0) (if sp-ok (rspstate-sp-ep s) 0))))
+
+  ;; Join two RspState values at a CFG merge: delta, slack & align-epoch MUST match; `bp-fp` OR-joined; saved metadata intersected.
+  (def join-rsp ((a RspState) (b RspState)) -> (res/Result (pair RspState bool) str)
+    (if (or (not (fx= (rspstate-delta a) (rspstate-delta b)))
+            (not (fx= (rspstate-slack a) (rspstate-slack b)))
+            (not (fx= (rspstate-ep a) (rspstate-ep b))))
+      (res/Err (cat "inconsistent %rsp delta/alignment at CFG join ("
+                 (str (fx+ (rspstate-delta a) (rspstate-slack a))) " vs "
+                 (str (fx+ (rspstate-delta b) (rspstate-slack b))) ")"))
+      (let* ((bf2 (or (rspstate-bp-fp a) (rspstate-bp-fp b)))
+             (rbp-eq (and (fx>= (rspstate-rbp-d a) 0) (fx= (rspstate-rbp-d a) (rspstate-rbp-d b))
+                          (fx= (rspstate-rbp-s a) (rspstate-rbp-s b)) (fx= (rspstate-rbp-ep a) (rspstate-rbp-ep b))))
+             (sav-eq (and (fx>= (rspstate-sav-r a) 0) (fx= (rspstate-sav-r a) (rspstate-sav-r b))
+                          (fx= (rspstate-sav-d a) (rspstate-sav-d b)) (fx= (rspstate-sav-s a) (rspstate-sav-s b))
+                          (fx= (rspstate-sav-ep a) (rspstate-sav-ep b))))
+             (sp-eq (and (fx>= (rspstate-sp-base a) 0) (fx= (rspstate-sp-base a) (rspstate-sp-base b))
+                         (fx= (rspstate-sp-off a) (rspstate-sp-off b)) (fx= (rspstate-sp-at-d a) (rspstate-sp-at-d b))
+                         (fx= (rspstate-sp-at-s a) (rspstate-sp-at-s b)) (fx= (rspstate-sp-at-ep a) (rspstate-sp-at-ep b))
+                         (fx= (rspstate-sp-d a) (rspstate-sp-d b)) (fx= (rspstate-sp-s a) (rspstate-sp-s b))
+                         (fx= (rspstate-sp-ep a) (rspstate-sp-ep b))))
+             (chg (or (and (not (rspstate-bp-fp a)) bf2)
+                      (and (fx>= (rspstate-rbp-d a) 0) (not rbp-eq))
+                      (and (fx>= (rspstate-sav-r a) 0) (not sav-eq))
+                      (and (fx>= (rspstate-sp-base a) 0) (not sp-eq))))
+             (ns (make-rspstate (rspstate-delta a) (rspstate-slack a) (rspstate-ep a) bf2
+                   (if rbp-eq (rspstate-rbp-d a) -1) (if rbp-eq (rspstate-rbp-s a) 0) (if rbp-eq (rspstate-rbp-ep a) 0)
+                   (if sav-eq (rspstate-sav-r a) -1) (if sav-eq (rspstate-sav-d a) 0) (if sav-eq (rspstate-sav-s a) 0)
+                   (if sav-eq (rspstate-sav-ep a) 0)
+                   (if sp-eq (rspstate-sp-base a) -1) (if sp-eq (rspstate-sp-off a) 0)
+                   (if sp-eq (rspstate-sp-at-d a) 0) (if sp-eq (rspstate-sp-at-s a) 0) (if sp-eq (rspstate-sp-at-ep a) 0)
+                   (if sp-eq (rspstate-sp-d a) 0) (if sp-eq (rspstate-sp-s a) 0) (if sp-eq (rspstate-sp-ep a) 0))))
+        (res/Ok (cons ns chg)))))
+
+  ;; True iff a stack/saved-sp store may overlap the saved return address `[entry_rsp, entry_rsp + 8)` (Opus H4!).
+  (def may-overwrite-retaddr? ((st RspState) (ins x64/X64Insn) (ii i64) (rm (map i64 x64/ObjReloc))) -> bool
+    (let* ((sk (x64/x64insn-sk ins)) (cf (x64/x64insn-cf ins))
+           (is-push (or (fx= sk (x64/SK-PUSH-REG)) (fx= sk (x64/SK-ENTER))
+                        (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-ICALL)) (fx= cf (x64/CF-SYSCALL))
+                        (and (fx= sk (x64/SK-RSP-DELTA)) (fx> (x64/x64insn-imm ins) 0)))))
+      (if (or (not (x64/x64insn-writes-mem ins)) is-push (not (fx= (x64/x64insn-seg-pfx ins) 0))) nil
+        (let* ((mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+               (dp (x64/x64insn-disp ins)) (sr (rspstate-sav-r st))
+               (msz (if (fx> (x64/x64insn-mem-sz ins) 0) (x64/x64insn-mem-sz ins) 8))
+               (d-eff (if (and (fx= sk (x64/SK-RSP-DELTA)) (fx< (x64/x64insn-imm ins) 0))
+                        (fx+ (rspstate-delta st) (x64/x64insn-imm ins)) (rspstate-delta st))))
+          (cond
+            ((and (or (fx= mb 4) (fx= mb 5)) (has rm ii)) t)
+            ((not (fx= ix -1)) nil)
+            ((fx= mb 4) (and (fx> (fx+ dp msz) d-eff) (fx< dp (fx+ d-eff (fx+ (rspstate-slack st) 8)))))
+            ((and (fx= mb 5) (fx>= (rspstate-rbp-d st) 0))
+             (and (fx> (fx+ dp msz) (rspstate-rbp-d st))
+                  (fx< dp (fx+ (rspstate-rbp-d st) (fx+ (rspstate-rbp-s st) 8)))))
+            ((and (fx>= sr 0) (fx= mb sr))
+             (and (fx> (fx+ dp msz) (rspstate-sav-d st))
+                  (fx< dp (fx+ (rspstate-sav-d st) (fx+ (rspstate-sav-s st) 8)))))
+            (t nil))))))
+
+  ;; Account for direct unindexed System V AMD64 red-zone accesses below `%rsp` / `%rbp` (exact depth;
+  ;; any `%rsp` or live-FP `%rbp` escape/copy is rejected fail-closed by `rsp-escape-err?`!).
+  (def red-zone-depth ((st RspState) (ins x64/X64Insn)) -> i64
+    (let* ((mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins)) (rg (x64/x64insn-reg ins))
+           (cur (fx+ (rspstate-delta st) (rspstate-slack st)))
+           (rbp-live (fx>= (rspstate-rbp-d st) 0))
+           (rbp-off (if rbp-live (fx+ (rspstate-rbp-d st) (rspstate-rbp-s st)) 0))
+           (is-lea (and (not (x64/x64insn-writes-mem ins)) (fx= msz 0) (fx= (x64/x64insn-seg-pfx ins) 0)
+                        (fx>= rg 0) (not (fx= rg 4)) (not (fx= rg 5)))))
+      (cond
+        ((not (fx= (x64/x64insn-seg-pfx ins) 0)) 0)
+        ((and is-lea rbp-live (fx= mb 5))
+         (let ((below (fx- (fx- rbp-off dp) cur)))
+           (if (or (not (fx= ix -1)) (fx> below 0) (and (fx= below 0) (fx<= dp 0)))
+             (fx+ cur (imax 128 (imax 0 below))) 0)))
+        ((fx<= msz 0) 0)
+        ((and (fx= mb 4) (fx= ix -1)) (if (fx< dp 0) (fx+ cur (fx- 0 dp)) 0))
+        ((and rbp-live (or (fx= mb 5) (fx= ix 5)))
+         (let ((abs-d (fx- rbp-off dp)))
+           (cond ((not (fx= ix -1)) (imax (fx+ cur 128) abs-d))
+                 ((fx< dp 0) abs-d)
+                 (t 0))))
+        (t 0))))
+
+  ;; Fail-closed check: true iff `ins` copies/escapes `%rsp` or live-FP `%rbp`, uses indexed `(%rsp,%idx,s)`,
+  ;; or uses non-negative indexed `disp(%rbp,%idx,s)` (`disp >= 0`) / `(%base,%rbp,s)` (Opus H1 + Sol H2!).
+  (def rsp-escape-err? ((st RspState) (insns (vec x64/X64Insn)) (i i64) (ei i64) (has-r bool)
+                        (is-wrap bool) (is-ent bool)) -> bool
+    (let* ((ins (at insns i)) (sk (x64/x64insn-sk ins)) (cf (x64/x64insn-cf ins))
+           (mb (x64/x64insn-base ins)) (ix (x64/x64insn-mem-ix ins))
+           (dp (x64/x64insn-disp ins)) (msz (x64/x64insn-mem-sz ins))
+           (rg (x64/x64insn-reg ins)) (rmk (x64/x64insn-rmask ins))
+           (spfx (x64/x64insn-seg-pfx ins)) (wmem (x64/x64insn-writes-mem ins))
+           (idx-rsp (and (or (fx= mb 4) (fx= ix 4)) (not (fx= ix -1))))
+           (ok-std (or (fx= cf (x64/CF-RET)) (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-ICALL))
+                       (fx= cf (x64/CF-SYSCALL)) (fx= sk (x64/SK-RSP-DELTA)) (fx= sk (x64/SK-RSP-ALIGN))
+                       (and (fx= sk (x64/SK-PUSH-REG)) (not (fx= rg 4))) (fx= sk (x64/SK-POP-REG))
+                       (fx= sk (x64/SK-LEAVE)) (fx= sk (x64/SK-ENTER)) (fx= sk (x64/SK-MOV-RBP-RSP))
+                       (fx= sk (x64/SK-MOV-RSP-RBP)) (fx= sk (x64/SK-CMP-SLIM-RSP))
+                       (fx= sk (x64/SK-CMP-RSP-REG)) (fx= sk (x64/SK-CMP-REG-RSP))))
+           (ok-wrap (and is-wrap (fx= sk (x64/SK-SAVE-RSP)) (fx= rg 10)))
+           (ok-ent (and is-ent (not has-r) (fx= sk (x64/SK-LEA64)) (not wmem) (fx= msz 0) (fx= spfx 0)
+                        (fx= rg 8) (fx= mb 4) (fx= ix -1) (fx= dp 8)))
+           (ok-arg-lea (and (not has-r) (fx= sk (x64/SK-LEA64)) (not wmem) (fx= msz 0) (fx= spfx 0)
+                            (fx= mb 4) (fx= ix -1) (fx> dp 0) (fx< dp (rspstate-delta st))
+                            (or (fx= rg 7) (fx= rg 6) (fx= rg 2) (fx= rg 1) (fx= rg 8) (fx= rg 9))
+                            (fx< (fx+ i 1) ei) (fx= (x64/x64insn-cf (at insns (fx+ i 1))) (x64/CF-CALL))))
+           (bad-sp-rd (and (not (fx= (fxand rmk 16) 0)) (not ok-std) (not ok-wrap) (not ok-ent) (not ok-arg-lea)))
+           (ok-bp-std (or (fx= sk (x64/SK-MOV-RBP-RSP)) (fx= sk (x64/SK-MOV-RSP-RBP)) (fx= sk (x64/SK-LEAVE))))
+           (ok-bp-lea (and (not has-r) (fx= sk (x64/SK-LEA64)) (not wmem) (fx= msz 0) (fx= spfx 0)
+                           (fx= mb 5) (fx= ix -1) (fx< dp 0) (fx>= (rspstate-rbp-d st) 0)
+                           (not (fx= rg 4)) (not (fx= rg 5))))
+           (bad-bp-push (or (and (fx= sk (x64/SK-PUSH-REG)) (fx= rg 5)) (fx= sk (x64/SK-ENTER))))
+           (bad-bp-rd (and (not (fx= (fxand rmk 32) 0)) (not ok-bp-std) (not ok-bp-lea)))
+           (bad-bp-idx (and (fx> msz 0)
+                            (or (fx= ix 5)
+                                (and (fx= mb 5) (not (fx= ix -1))
+                                     (or (fx>= dp 0) has-r (not (fx= spfx 0)) (fx< (rspstate-rbp-d st) 0))))))
+           (bad-bp-mem (and (fx> msz 0) (fx= mb 5) (fx< (rspstate-rbp-d st) 0)))
+           (bad-bp (and (rspstate-bp-fp st) (or bad-bp-push bad-bp-rd bad-bp-idx bad-bp-mem))))
+      (or idx-rsp bad-sp-rd bad-bp)))
+
+  ;; Intra-block guard recognition summary (strict operand provenance + `used-srcs` bitmask + alloc/call flags).
+  (struct BlkGuard
+    (slim-r i64) (slim-add i64) (rsp-r i64) (rsp-sub i64) (flags-k i64) (cmp-allow i64)
+    (used-srcs i64) (has-alloc bool) (has-prior-call bool))
+
+  ;; Map decoder `slim-src` (`1`=%gs, `14`=r14, `15`=r15) to 3-bit source mask (`1`, `2`, `4`).
+  (def slim-src-bit ((ss i64)) -> i64
+    (cond ((fx= ss 1) 1) ((fx= ss 14) 2) ((fx= ss 15) 4) (t 0)))
+
+  ;; True iff TC `stack_limit` source `ss` (`1`=%gs, `14`=r14, `15`=r15) is unmodified locally AND transitively!
+  (def slim-src-ok? ((ss i64) (tmask i64)) -> bool
+    (let ((b (slim-src-bit ss))) (and (fx> b 0) (fx= (fxand tmask b) 0))))
+
+  ;; Compute intra-block symbolic guard values & flag state with strict operand provenance.
+  (def scan-blk-guard ((insns (vec x64/X64Insn)) (rm (map i64 x64/ObjReloc)) (tmask i64) (allow-sl-add bool)
+                       (i i64) (ei i64) (sl-r i64) (sl-add i64) (rsp-r i64) (rsp-sub i64)
+                       (fk i64) (ca i64) (usrc i64) (hal bool) (hpc bool)) -> BlkGuard
+    (if (fx>= i ei) (make-blkguard sl-r sl-add rsp-r rsp-sub fk ca usrc hal hpc)
+      (let* ((ins (at insns i)) (cf (x64/x64insn-cf ins)) (sk (x64/x64insn-sk ins))
+             (wm (x64/x64insn-wmask ins)) (rg (x64/x64insn-reg ins)) (rg2 (x64/x64insn-reg2 ins))
+             (imm (x64/x64insn-imm ins)) (has-r (has rm i)) (is-last (fx= (fx+ i 1) ei))
+             (alloc-p (or (and (fx= sk (x64/SK-RSP-DELTA)) (fx> imm 0))
+                          (fx= sk (x64/SK-RSP-ALIGN)) (fx= sk (x64/SK-PUSH-REG)) (fx= sk (x64/SK-ENTER))))
+             (hal2 (or hal alloc-p))
+             (hpc2 (or hpc (and (not is-last) (or (fx= cf (x64/CF-CALL)) (fx= cf (x64/CF-ICALL))))))
+             (rsp-chg (not (fx= (fxand wm 16) 0)))
+             (sl-clob (and (fx>= sl-r 0) (not (fx= (fxand wm (fxshl 1 sl-r)) 0))))
+             (rr-clob (or rsp-chg (and (fx>= rsp-r 0) (not (fx= (fxand wm (fxshl 1 rsp-r)) 0)))))
+             (nsl-r (if sl-clob -1 sl-r)) (nsl-a (if sl-clob 0 sl-add))
+             (nrr (if rr-clob -1 rsp-r)) (nrs (if rr-clob 0 rsp-sub)))
+        (cond
+          ((and (fx= sk (x64/SK-LOAD-SLIM)) (not has-r) (slim-src-ok? (x64/x64insn-slim-src ins) tmask))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei rg 0 nrr nrs 0 0
+             (fxor usrc (slim-src-bit (x64/x64insn-slim-src ins))) hal2 hpc2))
+          ((and (fx= sk (x64/SK-LEA-RSP-OFF)) (not has-r) (fx>= imm 0) (fx<= imm 4096))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei nsl-r nsl-a rg imm 0 0 usrc hal2 hpc2))
+          ((fx= sk (x64/SK-SAVE-RSP))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei nsl-r nsl-a rg 0 0 0 usrc hal2 hpc2))
+          ((and (fx= sk (x64/SK-SUB-IMM-REG)) (not has-r) (fx>= rsp-r 0) (fx= rg rsp-r)
+                (fx> imm 0) (fx<= (fx+ rsp-sub imm) 4096))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei sl-r sl-add rsp-r (fx+ rsp-sub imm) 0 0 usrc hal2 hpc2))
+          ((and (fx= sk (x64/SK-ADD-IMM-REG)) (not has-r) (fx>= sl-r 0) (fx= rg sl-r)
+                (fx> imm 0) (fx<= imm 1073741824) (fx<= (fx+ sl-add imm) 1073741824))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei sl-r (fx+ sl-add imm) nrr nrs 4 0 usrc hal2 hpc2))
+          ((and (fx= sk (x64/SK-TEST-SELF)) (fx>= sl-r 0) (fx= rg sl-r))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei sl-r sl-add rsp-r rsp-sub 3 0 usrc hal2 hpc2))
+          ((and (fx= sk (x64/SK-CMP-SLIM-RSP)) (not has-r) (slim-src-ok? (x64/x64insn-slim-src ins) tmask))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei sl-r sl-add rsp-r rsp-sub 1 0
+             (fxor usrc (slim-src-bit (x64/x64insn-slim-src ins))) hal2 hpc2))
+          ((and (fx= sk (x64/SK-CMP-RSP-REG)) (fx>= sl-r 0) (fx= rg sl-r))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei sl-r sl-add rsp-r rsp-sub 1
+             (if allow-sl-add sl-add 0) usrc hal2 hpc2))
+          ((and (fx= sk (x64/SK-CMP-REG-RSP)) (fx>= sl-r 0) (fx= rg sl-r))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei sl-r sl-add rsp-r rsp-sub 2
+             (if allow-sl-add sl-add 0) usrc hal2 hpc2))
+          ((and (fx= sk (x64/SK-CMP-REG-REG)) (fx>= rsp-r 0) (fx>= sl-r 0) (fx= rg rsp-r) (fx= rg2 sl-r))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei sl-r sl-add rsp-r rsp-sub 1
+             (if allow-sl-add (fx+ sl-add rsp-sub) rsp-sub) usrc hal2 hpc2))
+          ((and (fx= sk (x64/SK-CMP-REG-REG)) (fx>= rsp-r 0) (fx>= sl-r 0) (fx= rg sl-r) (fx= rg2 rsp-r))
+           (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei sl-r sl-add rsp-r rsp-sub 2
+             (if allow-sl-add (fx+ sl-add rsp-sub) rsp-sub) usrc hal2 hpc2))
+          (t
+           (let ((fk2 (if (x64/x64insn-writes-flags ins) 0 fk)))
+             (scan-blk-guard insns rm tmask allow-sl-add (fx+ i 1) ei nsl-r nsl-a nrr nrs fk2
+               (if (fx= fk2 0) 0 ca) usrc hal2 hpc2)))))))
+
+  ;; --- Amortized O(1) FIFO queue ---
+
+  ;; Two-list FIFO queue for O(V + E) monotone worklists.
+  (struct FifoQ (hd (list i64)) (tl (list i64)))
+
+  ;; Empty FIFO queue.
+  (def fq-empty () -> FifoQ (make-fifoq nil nil))
+
+  ;; Amortized O(1) FIFO pop returning `(elem . rest-queue)` (`-1` when empty).
+  (def fq-pop ((q FifoQ)) -> (pair i64 FifoQ)
+    (let ((h (fifoq-hd q)) (tl (fifoq-tl q)))
+      (cond
+        ((pairp h) (cons (car h) (make-fifoq (cdr h) tl)))
+        ((null tl) (cons -1 q))
+        (t (let ((h2 (reverse tl))) (cons (car h2) (make-fifoq (cdr h2) nil)))))))
+
+  ;; O(1) enqueue of one element `x` into `q` skipping items already in `inq`.
+  (def fq-enq-one ((x i64) (q FifoQ) (inq (pvec bool))) -> (pair FifoQ (pvec bool))
+    (if (pvec-ref inq x) (cons q inq)
+      (cons (make-fifoq (fifoq-hd q) (cons x (fifoq-tl q))) (pvec-set inq x t))))
+
+  ;; O(deg) FIFO enqueue of `xs` into `q` skipping items already in `inq`.
+  (def fq-enq-list ((xs (list i64)) (q FifoQ) (inq (pvec bool))) -> (pair FifoQ (pvec bool))
+    (if (null xs) (cons q inq)
+      (let ((x (car xs)))
+        (if (pvec-ref inq x) (fq-enq-list (cdr xs) q inq)
+          (fq-enq-list (cdr xs) (make-fifoq (fifoq-hd q) (cons x (fifoq-tl q))) (pvec-set inq x t))))))
+
+  ;; --- Iterative O(V + E) Tarjan SCC ---
+
+  ;; Iterative Tarjan SCC stack frame.
+  (struct TFrame (u i64) (edges (list i64)))
+
+  ;; Iterative Tarjan SCC state (`sccs` pushed in reverse-topological / callees-first order, reversed at head).
+  (struct TarjSt
+    (idx-cnt i64) (scc-cnt i64) (disc (pvec i64)) (low (pvec i64)) (onstk (pvec bool))
+    (stk (list i64)) (comp-of (pvec i64)) (sccs (list (list i64))))
+
+  ;; Run iterative O(V + E) Tarjan SCC on adjacency vector `adj`.
+  (def run-tarjan ((adj (pvec (list i64)))) -> TarjSt
+    (let* ((n (pvec-len adj))
+           (st0 (make-tarjst 0 0 (pv-i64 n -1) (pv-i64 n 0) (pv-bool n nil) nil (pv-i64 n -1) nil)))
+      (tarjan-all adj 0 n st0)))
+
+  ;; Outer Tarjan driver over all unvisited vertices `[u, n)`.
+  (def- tarjan-all ((adj (pvec (list i64))) (u i64) (n i64) (st TarjSt)) -> TarjSt
+    (cond
+      ((fx>= u n) st)
+      ((fx>= (pvec-ref (tarjst-disc st) u) 0) (tarjan-all adj (fx+ u 1) n st))
+      (t
+       (let* ((d (tarjst-idx-cnt st))
+              (st1 (make-tarjst (fx+ d 1) (tarjst-scc-cnt st) (pvec-set (tarjst-disc st) u d)
+                     (pvec-set (tarjst-low st) u d) (pvec-set (tarjst-onstk st) u t)
+                     (cons u (tarjst-stk st)) (tarjst-comp-of st) (tarjst-sccs st))))
+         (tarjan-all adj (fx+ u 1) n (tarjan-dfs adj (list (make-tframe u (pvec-ref adj u))) st1))))))
+
+  ;; Iterative Tarjan DFS stack loop (O(1) `scc-cnt`).
+  (def- tarjan-dfs ((adj (pvec (list i64))) (fstack (list TFrame)) (st TarjSt)) -> TarjSt
+    (if (null fstack) st
+      (let* ((fr (car fstack)) (u (tframe-u fr)) (es (tframe-edges fr)))
+        (if (pairp es)
+          (let* ((v (car es)) (f2 (cons (make-tframe u (cdr es)) (cdr fstack)))
+                 (dv (pvec-ref (tarjst-disc st) v)))
+            (cond
+              ((fx< dv 0)
+               (let* ((d (tarjst-idx-cnt st))
+                      (st1 (make-tarjst (fx+ d 1) (tarjst-scc-cnt st) (pvec-set (tarjst-disc st) v d)
+                             (pvec-set (tarjst-low st) v d) (pvec-set (tarjst-onstk st) v t)
+                             (cons v (tarjst-stk st)) (tarjst-comp-of st) (tarjst-sccs st))))
+                 (tarjan-dfs adj (cons (make-tframe v (pvec-ref adj v)) f2) st1)))
+              ((pvec-ref (tarjst-onstk st) v)
+               (let ((lu (imin (pvec-ref (tarjst-low st) u) dv)))
+                 (tarjan-dfs adj f2 (make-tarjst (tarjst-idx-cnt st) (tarjst-scc-cnt st) (tarjst-disc st)
+                                      (pvec-set (tarjst-low st) u lu) (tarjst-onstk st)
+                                      (tarjst-stk st) (tarjst-comp-of st) (tarjst-sccs st)))))
+              (t (tarjan-dfs adj f2 st))))
+          (let* ((lu (pvec-ref (tarjst-low st) u)) (du (pvec-ref (tarjst-disc st) u))
+                 (st1 (if (fx= lu du) (tarjan-pop u (tarjst-scc-cnt st) st nil) st))
+                 (rest (cdr fstack)))
+            (if (null rest) st1
+              (let* ((p (tframe-u (car rest)))
+                     (lp (imin (pvec-ref (tarjst-low st1) p) (pvec-ref (tarjst-low st1) u))))
+                (tarjan-dfs adj rest (make-tarjst (tarjst-idx-cnt st1) (tarjst-scc-cnt st1) (tarjst-disc st1)
+                                       (pvec-set (tarjst-low st1) p lp) (tarjst-onstk st1)
+                                       (tarjst-stk st1) (tarjst-comp-of st1) (tarjst-sccs st1))))))))))
+
+  ;; Pop vertices until `u` to form one strongly connected component `cid`.
+  (def- tarjan-pop ((u i64) (cid i64) (st TarjSt) (mem (list i64))) -> TarjSt
+    (let* ((w (car (tarjst-stk st)))
+           (st1 (make-tarjst (tarjst-idx-cnt st) (tarjst-scc-cnt st) (tarjst-disc st) (tarjst-low st)
+                  (pvec-set (tarjst-onstk st) w nil) (cdr (tarjst-stk st))
+                  (pvec-set (tarjst-comp-of st) w cid) (tarjst-sccs st)))
+           (m2 (cons w mem)))
+      (if (fx= w u)
+        (make-tarjst (tarjst-idx-cnt st1) (fx+ cid 1) (tarjst-disc st1) (tarjst-low st1)
+          (tarjst-onstk st1) (tarjst-stk st1) (tarjst-comp-of st1) (cons m2 (tarjst-sccs st1)))
+        (tarjan-pop u cid st1 m2))))
+
+  ;; Mark every vertex belonging to a non-trivial cycle (SCC size >= 2 OR self-loop) in `adj`.
+  (def mark-cyclic-verts ((adj (pvec (list i64))) (sccs (list (list i64))) (cyc (pvec bool))) -> (pvec bool)
+    (if (null sccs) cyc
+      (let* ((ms (car sccs))
+             (is-c (or (fx> (len ms) 1) (and (pairp ms) (mem-i64? (car ms) (pvec-ref adj (car ms)))))))
+        (mark-cyclic-verts adj (cdr sccs) (if is-c (mark-list-true ms cyc) cyc)))))
+
+  ;; Set `v[m] = t` for every `m` in `ms`.
+  (def mark-list-true ((ms (list i64)) (v (pvec bool))) -> (pvec bool)
+    (if (null ms) v (mark-list-true (cdr ms) (pvec-set v (car ms) t))))
+
+  ;; True iff `v[m]` is true for any `m` in `ms`.
+  (def any-in-pvec? ((ms (list i64)) (v (pvec bool))) -> bool
+    (cond ((null ms) nil) ((pvec-ref v (car ms)) t) (t (any-in-pvec? (cdr ms) v)))))
