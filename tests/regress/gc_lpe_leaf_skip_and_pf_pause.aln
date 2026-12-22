@@ -1,0 +1,114 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Exercises lpe leaf-skip high-water mark, 2 MiB virgin old-gen write-populate pause/resume, and LOS major pause across:
+;; - rt_w1s_gc_scan_minor_fast_loop (mid-vector sb0 resume on > 3 MiB nursery vector promotion),
+;; - rt_w1s_gc_scan_remset_minor (leaf-only remset, mixed remset > 3 MiB, and bit-0 whole-object entry after pf_end advance),
+;; - rt_w1s_gc_scan_major_fast (explicit major GC with > 256 KiB LOS u8-vec pause/resume).
+
+;; Builds a unique 256-byte string tagged with index `i` at bytes 0 and 255.
+(def- mk-leaf ((pad str) (i i64)) -> str
+  (let ((c0 (bytes-byte (fx+ 65 (fxand i 31))))
+        (c1 (bytes-byte (fx+ 97 (fxand (fxshr i 5) 31)))))
+    (cat c0 pad c1)))
+
+;; Allocates `n` transient 4 KiB byte vectors to force minor GC and overwrite recycled nursery memory.
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((b (u8-vec-make 4096 (fxand n 255))))
+      (churn (fx- n 1) (fx+ acc (u8-vec-ref b 4095))))))
+
+;; Fills vector `v` with `n` ~256 B strings (> 3 MiB), interleaving pointer-bearing (cons (vec s) s) at every 2048th slot
+;; plus the last slot when `mixed` is true.
+(def- fill-vec ((v (!vec any)) (pad str) (i i64) (n i64) (mixed bool)) -> (!vec any)
+  (if (fx>= i n)
+    v
+    (let* ((s (mk-leaf pad i))
+           (el (if (and mixed (or (fx= (fxand i 2047) 0) (fx= i (fx- n 1))))
+                 (cons (vec s (f64-vec-make 4 (f64 i))) s)
+                 s)))
+      (fill-vec (put v i el) pad (fx+ i 1) n mixed))))
+
+;; Verifies every string, pair, nested vector, and f64-vec in `v` survived minor/major GC intact.
+(def- check-vec ((v (vec any)) (i i64) (n i64) (mixed bool)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((e0 (fx+ 65 (fxand i 31)))
+           (e1 (fx+ 97 (fxand (fxshr i 5) 31)))
+           (el (at v i))
+           (ok (if (and mixed (or (fx= (fxand i 2047) 0) (fx= i (fx- n 1))))
+                 (let* ((bv (car el)) (s (cdr el)) (s2 (at bv 0)) (fv (at bv 1)))
+                   (and (eq s s2) (fx= (len s) 256) (fx= (byte s 0) e0) (fx= (byte s 255) e1)
+                        (f64= (f64-vec-ref fv 3) (f64 i))))
+                 (and (fx= (len el) 256) (fx= (byte el 0) e0) (fx= (byte el 255) e1)))))
+      (if ok (check-vec v (fx+ i 1) n mixed) nil))))
+
+;; Builds a 254-byte constant filler string without using external modules.
+(def- mk-pad ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (mk-pad (cat s s) n)))
+
+;; Allocates a 320 KiB u8-vec (> 256 KiB LOS threshold) with sentinel bytes at head, mid, and tail.
+(def- mk-los () -> u8-vec
+  (let* (((b !u8-vec) (u8-vec-make 327680 77))
+         (b (u8-vec-set b 0 11))
+         (b (u8-vec-set b 163840 33))
+         (b (u8-vec-set b 327679 99)))
+    b))
+
+;; Promotes `rounds` transient 4 MiB old-gen buffers (each held across a full nursery churn) so old-gen triggers major GC.
+(def- trigger-major ((rounds i64) (acc i64)) -> i64
+  (if (fx<= rounds 0)
+    acc
+    (let* ((buf (u8-vec-make 4194304 (fxand rounds 255)))
+           (c (churn 8500 0)))
+      (trigger-major (fx- rounds 1) (fx+ acc (fx+ c (u8-vec-ref buf 4194303)))))))
+
+;; Verifies the 320 KiB LOS u8-vec sentinel bytes intact after major GC.
+(def- check-los ((b any)) -> bool
+  (and (fx= (u8-vec-ref b 0) 11)
+       (fx= (u8-vec-ref b 163840) 33)
+       (fx= (u8-vec-ref b 327679) 99)))
+
+;; Runs all leaf-skip, 2 MiB write-populate pause/resume, whole-object remset, and major-GC LOS checks.
+(def main () -> bool
+  (let* ((pad (mk-pad "0123456789abcdef" 254))
+         (n 12288)
+         ;; Case 1: nursery vector > 3 MiB with interleaved pointer-bearing pairs/vecs (mid-vector pf_end pause + lpe).
+         (v-nur (fill-vec (vec-make n "") pad 0 n t))
+         ;; Pre-allocate vectors for Cases 2 & 3, then force minor GC so both live in old-gen for remset scanning.
+         ((v-rem-leaf (!vec any)) (vec-make n ""))
+         ((v-rem-mix (!vec any)) (vec-make n ""))
+         (c1 (churn 600 0))
+         ;; Case 2: leaf-only remset promotion (> 3 MiB of pure strings; lpe skips minor Cheney loop completely).
+         (v-rl (fill-vec v-rem-leaf pad 0 n nil))
+         (c2 (churn 600 0))
+         ;; Case 3: mixed remset promotion (> 3 MiB strings + interleaved pairs/vecs), storing a 320 KiB LOS leaf
+         ;; ONLY in old-gen slot `v-rm[1]` (no stack root, immune to -O2 pair scalar replacement) so major GC reaches
+         ;; it inside `rt_w1s_gc_scan_major_fast` and triggers the >= 256 KiB LOS pause/resume.
+         ((v-rm (!vec any)) (fill-vec v-rem-mix pad 0 n t))
+         ((v-rm (!vec any)) (put v-rm 1 (mk-los)))
+         (c3 (churn 1800 0))
+         ;; Case 4 (under `--gc-size 2097152`): populate `3000` old-gen slots (~768 KiB > 512 KiB `pf0` watermark,
+         ;; fitting inside a single 2 MiB nursery), then allocate `v-wob` (`280000` slots = 2.24 MiB > 2 MiB nursery)
+         ;; filled with a fresh nursery `(cons ...)` via `rt_w2s_alloc_old_large`. `rt_w1d_vec_make_slow` calls
+         ;; `rt_rem_slot` only on slot 0, so slots `1..279999` (checked via `w1` and `w2` below) have zero per-slot
+         ;; remset entries and depend on the bit-0 whole-object remset entry pushed by `rt_w2s_alloc_old_large`.
+         ((v-rm (!vec any)) (fill-vec v-rm pad 2 3002 nil))
+         (v-wob (vec-make 280000 (cons (mk-leaf pad 7) (mk-leaf pad 9))))
+         (c3b (churn 1800 0))
+         ;; Organic major GC exercises rt_w1s_gc_scan_major_fast (including >= 256 KiB LOS pause/resume).
+         (c4 (trigger-major 10 0))
+         (los-ok (check-los (at v-rm 1)))
+         ((v-rm (!vec any)) (put v-rm 1 (mk-leaf pad 1)))
+         (s2048 (mk-leaf pad 2048))
+         (v-rm (put v-rm 2048 (cons (vec s2048 (f64-vec-make 4 (f64 2048))) s2048)))
+         (w0 (at v-wob 0))
+         (w1 (at v-wob 1))
+         (w2 (at v-wob 279999)))
+    (and (fx> c1 0) (fx> c2 0) (fx> c3 0) (fx> c3b 0) (fx> c4 0)
+         los-ok
+         (eq w0 w1) (eq w0 w2)
+         (fx= (len (car w2)) 256) (fx= (byte (car w2) 0) (fx+ 65 7))
+         (fx= (len (cdr w2)) 256) (fx= (byte (cdr w2) 0) (fx+ 65 9))
+         (check-vec v-nur 0 n t)
+         (check-vec v-rl 0 n nil)
+         (check-vec v-rm 0 n t))))
