@@ -275,11 +275,86 @@
       ((res/Err e) (chk (cat "fixture attestationObject: " e) nil)))
     (chk "OKP COSE key labels" (match (dec "okp" okp) ((cb/CbMap kvs) (cb/cbor-sub-int-keys-p kvs (list 1 3 -1 -2))) (_ nil)))))
 
+;; Build a 64-element CBOR array exercising inline, 1B, 2B, 4B, and 8B scalar argument heads.
+(def- mk-64-int-arr ((i i64) (acc (list str))) -> str
+  (if (fx>= i 64)
+    (cat (bs (list 152 64)) (bytes-concat (reverse acc)))
+    (let ((item (cond
+                  ((fx= i 60) (bs (list 24 200)))
+                  ((fx= i 61) (bs (list 25 1 2)))
+                  ((fx= i 62) (bs (list 26 0 1 0 0)))
+                  ((fx= i 63) (bs (list 27 0 31 255 255 255 255 255 255)))
+                  (t (bytes-byte (fxmod i 24))))))
+      (mk-64-int-arr (fx+ i 1) (cons item acc)))))
+
+;; Anti-CVE regressions for Lean-verified cbor_checked wiring in mvc.auth_cbor (including strict canonical mode).
+(def- test-cbor-checked-strict () -> bool
+  (let* ((unsorted-map (bs (list 162 2 1 1 2)))
+         (sorted-map (bs (list 162 1 2 2 1)))
+         (nonmin-int (bs (list 24 1)))
+         (resv-ai (bs (list 28)))
+         (indef-map (bs (list 191 255)))
+         (bad-utf8 (bs (list 98 195 40)))
+         (pref-buf (cat (bs (list 1 2 3)) sorted-map (bs (list 255 255 255 255))))
+         (arr64 (mk-64-int-arr 0 nil))
+         (arr64-pref (cat (bs (list 9 9)) arr64 (bs (list 255 255))))
+         (hi8-nonzero (bs (list 27 1 0 0 0 0 0 0 0)))
+         (over-i53 (bs (list 27 0 32 0 0 0 0 0 0)))
+         (trunc-head (bs (list 25 1)))
+         (deep5 (bs (list 129 129 129 129 129 0)))
+         (over256 (cat (bs (list 133)) arr64 arr64 arr64 arr64 (bs (list 129 0)))))
+    (chk "cbor_checked allows unsorted map keys in non-strict cbor-sub-decode"
+      (match (cb/cbor-sub-decode unsorted-map 128) ((res/Ok _) t) (_ nil)))
+    (chk "cbor_checked rejects unsorted map keys in cbor-sub-decode-strict"
+      (match (cb/cbor-sub-decode-strict unsorted-map 128) ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked accepts canonical sorted map in cbor-sub-decode-strict"
+      (match (cb/cbor-sub-decode-strict sorted-map 128) ((res/Ok _) t) (_ nil)))
+    (chk "cbor_checked prefix decodes exact item at off=3 without touching invalid suffix"
+      (match (cb/cbor-sub-decode-prefix pref-buf 3 65536)
+        ((res/Ok st) (fx= (cb/cborstep-off st) 8)) (_ nil)))
+    (chk "cbor_checked prefix scans 64-int array with 1/2/4/8B heads cleanly via read-arg-mv"
+      (match (cb/cbor-sub-decode-prefix arr64-pref 2 65536)
+        ((res/Ok st)
+         (and (fx= (cb/cborstep-off st) (fx+ 2 (len arr64)))
+              (match (cb/cborstep-val st) ((cb/CbArr xs) (fx= (len xs) 64)) (_ nil))))
+        (_ nil)))
+    (chk "cbor_checked prefix rejects 8-byte arg with high byte != 0"
+      (match (cb/cbor-sub-decode-prefix (cat hi8-nonzero (bs (list 0))) 0 65536)
+        ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked prefix rejects 8-byte arg > 2^53-1"
+      (match (cb/cbor-sub-decode-prefix (cat over-i53 (bs (list 0))) 0 65536)
+        ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked prefix rejects non-shortest head"
+      (match (cb/cbor-sub-decode-prefix (cat nonmin-int (bs (list 0))) 0 65536)
+        ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked prefix rejects truncated argument head"
+      (match (cb/cbor-sub-decode-prefix trunc-head 0 65536)
+        ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked prefix rejects nesting deeper than 4"
+      (match (cb/cbor-sub-decode-prefix (cat deep5 (bs (list 0))) 0 65536)
+        ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked prefix rejects >256 document items"
+      (match (cb/cbor-sub-decode-prefix (cat over256 (bs (list 0))) 0 65536)
+        ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked prefix rejects invalid UTF-8 item with trailing suffix"
+      (match (cb/cbor-sub-decode-prefix (cat bad-utf8 (bs (list 1 2 3))) 0 65536)
+        ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked rejects non-minimal int in cbor-sub-decode-strict"
+      (match (cb/cbor-sub-decode-strict nonmin-int 128) ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked rejects reserved AI 28"
+      (match (cb/cbor-sub-decode resv-ai 128) ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked rejects indefinite-length map"
+      (match (cb/cbor-sub-decode indef-map 128) ((res/Err _) t) (_ nil)))
+    (chk "cbor_checked rejects invalid UTF-8 text"
+      (match (cb/cbor-sub-decode bad-utf8 128) ((res/Err _) t) (_ nil)))
+    t))
+
 ;; Run every section; 42 on success.
 (def main () -> i64
   (test-accept)
   (test-reject)
   (test-fixtures)
+  (test-cbor-checked-strict)
   (chk "differential vs lib/cbor on 400 canonical subset inputs" (fx= (diff-loop 20261208 400 0) 400))
   (chk "outside-subset inputs classified, not counted" (fx= (outside-subset) 6))
   42)

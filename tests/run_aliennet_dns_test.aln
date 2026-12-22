@@ -202,13 +202,12 @@
            ((s1 !strbuf) (strbuf-push-str! sb ptr)))
       (build-adj-chain cur-pos (fx+ cur-pos 2) (fx- n 1) s1))))
 
-;; Builds a raw DNS response whose answer owner uses a chain of exactly hop-count compression pointers.
-(def- mk-ptr-hops-resp ((id i64) (hops i64)) -> str
+;; Builds a legacy non-label-boundary pointer chain smuggled inside TXT RDATA (RFC 1035 4.1.4 violation).
+(def- mk-txt-rdata-ptr-resp ((id i64) (hops i64)) -> str
   (let* ((hdr (cat (u16be id) (from-hex "81800001000200000000")))
          (qname (from-hex "0161076578616d706c6500"))
          (q (cat qname (from-hex "00010001")))
          (prefix (cat hdr q))
-         ;; Unrelated owner b.example TXT RR holds (hops - 1) backward pointers; answer 2 points into it.
          (b-hdr (cat (from-hex "0162076578616d706c6500") (from-hex "001000010000003c")))
          (rdata-start (fx+ (len prefix) (fx+ (len b-hdr) 2)))
          (adj-chain (build-adj-chain 12 (fx+ rdata-start 1) (fx- hops 1) (strbuf-new (fx* hops 2))))
@@ -216,6 +215,25 @@
          (b-rr (cat b-hdr (u16be (fx+ 1 (len adj-chain))) (bytes-byte (len adj-chain)) adj-chain))
          (a-rr (cat (u16be (fxor 49152 adj-entry)) (from-hex "000100010000003c00045db8d822"))))
     (cat prefix b-rr a-rr)))
+
+;; Appends k unrelated TXT RRs whose owner names ("b." + ptr(target)) chain real RFC 1035 label boundaries.
+(def- build-label-chain ((target i64) (cur-pos i64) (k i64) (acc (list str))) -> (pair str i64)
+  (if (fx<= k 0)
+    (cons (bytes-concat (reverse acc)) target)
+    (let* ((rr (cat (from-hex "0162") (u16be (fxor 49152 target)) (from-hex "001000010000003c000100")))
+           (ptr-off (fx+ cur-pos 2)))
+      (build-label-chain ptr-off (fx+ cur-pos (len rr)) (fx- k 1) (cons rr acc)))))
+
+;; Builds a raw DNS response whose answer owner uses a chain of exactly hop-count valid label-boundary pointers.
+(def- mk-ptr-hops-resp ((id i64) (hops i64)) -> str
+  (let* ((n-pad (if (fx> hops 1) (fx- hops 1) 0))
+         (hdr (cat (u16be id) (from-hex "81800001") (u16be (fx+ n-pad 1)) (from-hex "00000000")))
+         (qname (from-hex "0161076578616d706c6500"))
+         (q (cat qname (from-hex "00010001")))
+         (prefix (cat hdr q))
+         (chain (build-label-chain 12 (len prefix) n-pad nil))
+         (a-rr (cat (u16be (fxor 49152 (cdr chain))) (from-hex "000100010000003c00045db8d822"))))
+    (cat prefix (car chain) a-rr)))
 
 ;; Builds a list of count dummy NS records for authority-section RR-count boundary tests.
 (def- mk-ns-list ((count i64) (acc (list dns/DnsRR))) -> (list dns/DnsRR)
@@ -269,9 +287,12 @@
          (fwd-ptr-wire (cat (from-hex "123481800001000100000000c01200010001")
                             (from-hex "0161076578616d706c6500000100010000003c00045db8d822")))
          (fwd-allow-opts (dns/dns-opts 4096 1 64 16 8192 t nil t))
-         ;; 16-hop pointer chain (allowed) vs 17-hop pointer chain (rejected)
+         ;; 16-hop pointer chain (allowed) vs 17-hop pointer chain (rejected) + anti-CVE checks
          (hops16-wire (mk-ptr-hops-resp 4660 16))
          (hops17-wire (mk-ptr-hops-resp 4660 17))
+         (txt-ptr-smuggle (mk-txt-rdata-ptr-resp 4660 4))
+         (resv-label-wire (from-hex "12348180000100000000000040610000010001"))
+         (rdlen-overread-wire (from-hex "1234818000010001000000000161076578616d706c650000010001c00c000100010000003c00ff5db8d822"))
          ;; Trailing byte after valid response
          (trailing-wire (cat good-wire (bytes-byte 0)))
          ;; Header Z bit set
@@ -326,6 +347,15 @@
          (ok (chk (is-err? (ndns/os-net-dns-validate-udp hops17-wire "a.example" 4660 1500)
                            (abi/net-err-proto))
                   "17-hop compression pointer abuse rejected" ok))
+         (ok (chk (is-err? (ndns/os-net-dns-validate-udp txt-ptr-smuggle "a.example" 4660 1500)
+                           (abi/net-err-proto))
+                  "dns_checked anti-CVE: non-label-boundary pointer into TXT RDATA rejected" ok))
+         (ok (chk (is-err? (ndns/os-net-dns-validate-udp resv-label-wire "a.example" 4660 1500)
+                           (abi/net-err-proto))
+                  "dns_checked anti-CVE: reserved 0x40 label tag rejected" ok))
+         (ok (chk (is-err? (ndns/os-net-dns-validate-udp rdlen-overread-wire "a.example" 4660 1500)
+                           (abi/net-err-proto))
+                  "dns_checked anti-CVE: RDLENGTH overread truncated packet rejected" ok))
          (ok (chk (is-err? (ndns/os-net-dns-validate-udp trailing-wire "upload.alienos.example" 4660 1500)
                            (abi/net-err-proto))
                   "trailing bytes rejected" ok))

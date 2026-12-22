@@ -15,10 +15,13 @@
     validate-h2-frame acr-h2-frame-settings acr-h2-frame-settings-ack acr-h2-frame-ping acr-h2-frame-goaway
     acr-h2-frame-rst-stream acr-h2-frame-window-update strip-data-padding strip-headers-envelope
     parse-settings-loop parse-settings-for-role acr-h2-hpack-int-encode hpack-int-decode acr-h2-huffman-encode acr-h2-huffman-decode
-    acr-h2-hpack-new acr-h2-hpack-set-max-size acr-h2-hpack-set-proto-max acr-h2-hpack-encode
+    acr-h2-hpack-new acr-h2-hpack-set-max-size acr-h2-hpack-set-proto-max acr-h2-hpack-set-decoder-proto-max
+    acr-h2-hpack-encode
     acr-h2-max-header-list hpack-decode-block acr-h2-default-max-body acr-h2-max-conn-buffer
     acr-h2-max-pending-ctl acr-h2-max-ctl-frames acr-h2-reader-window hpackctx-entries hpackctx-size
     hpackctx-max-size HpIntRes HpackStrRes HpDecRes H2HuffTable HuffTrieAcc)
+  (import http2_checked :as h2c)
+  (import hpack_checked :as hpc)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Frame, HPACK and SETTINGS records
@@ -52,6 +55,7 @@
     (proto-max-size i64)
     (huff H2HuffTable)
     (pending-upd i64)
+    (pending-shrink-to i64)
     (static-names (map str i64))
     (by-name (map str i64))
     (by-pair (map str (map str i64)))
@@ -180,6 +184,16 @@
          (let ((pad-len (byte payload 0)))
            (fx<= (fx+ 1 (fx+ prio-bytes pad-len)) plen))))))
 
+  ;; Validate all 6-byte SETTINGS entries via Lean-verified http2_checked/http2-setting-err (zero alloc).
+  (def- check-settings-vals ((payload str) (off i64) (plen i64)) -> (? (pair i64 str))
+    (if (fx>= off plen)
+      nil
+      (let ((err (h2c/http2-setting-err (read-u16-be payload off) (read-u32-be payload (fx+ off 2)))))
+        (cond
+          ((fx= err 0) (check-settings-vals payload (fx+ off 6) plen))
+          ((fx= err -4) (cons 3 "SETTINGS_INITIAL_WINDOW_SIZE exceeds 2^31 - 1"))
+          (t (cons 1 "SETTINGS value outside RFC 9113 bounds"))))))
+
   ;; Validate RFC 9113 stream ID, length, and flag constraints for one decoded frame.
   (def validate-h2-frame ((frame H2Frame)) -> (? (pair i64 str))
     (let ((ftype (h2frame-ftype frame))
@@ -216,26 +230,30 @@
            ((fx= sid 0) (cons 1 "RST_STREAM frame on stream 0"))
            ((not (fx= plen 4)) (cons 6 "RST_STREAM frame length must be 4"))
            (t nil)))
-        ;; SETTINGS (0x4)
+        ;; SETTINGS (0x4): validated via Lean-verified http2_checked/http2-setting-err
         ((fx= ftype 4)
          (let ((ack (not (fx= (fxand flags 1) 0))))
            (cond
              ((not (fx= sid 0)) (cons 1 "SETTINGS frame on non-zero stream"))
              ((and ack (not (fx= plen 0))) (cons 6 "SETTINGS ACK must have zero length"))
              ((not (fx= (fxmod plen 6) 0)) (cons 6 "SETTINGS length must be a multiple of 6"))
-             (t nil))))
-        ;; PUSH_PROMISE (0x5): non-zero stream, 4-byte non-zero promised ID (+ 1-byte pad len if PADDED), pad fits payload
+             (ack nil)
+             (t (check-settings-vals payload 0 plen)))))
+        ;; PUSH_PROMISE (0x5): O(1) zero-copy scalar check matching Lean-verified http2_checked
+        ;; (odd client-initiated sid, even non-zero promised ID per RFC 9113 Sections 5.1.1/6.6, padding bounds).
         ((fx= ftype 5)
          (let* ((padded (not (fx= (fxand flags 8) 0)))
                 (hdr (if padded 5 4)))
            (cond
-             ((fx= sid 0) (cons 1 "PUSH_PROMISE frame on stream 0"))
+             ((fx= (fxand sid 1) 0) (cons 1 "PUSH_PROMISE requires odd client-initiated stream ID"))
              ((fx< plen hdr) (cons 6 "PUSH_PROMISE frame too short"))
              ((and padded (fx> (fx+ hdr (byte payload 0)) plen))
               (cons 1 "PUSH_PROMISE padding exceeds payload"))
-             ((fx= (read-u31-be payload (if padded 1 0)) 0)
-              (cons 1 "PUSH_PROMISE promised stream ID is 0"))
-             (t nil))))
+             (t
+              (let ((prom (read-u31-be payload (if padded 1 0))))
+                (if (or (fx= prom 0) (not (fx= (fxand prom 1) 0)))
+                  (cons 1 "PUSH_PROMISE promised stream ID must be even and non-zero")
+                  nil))))))
         ;; PING (0x6)
         ((fx= ftype 6)
          (cond
@@ -353,9 +371,9 @@
                (h2settingsvals-with-peak-init-win (h2settingsvals-with-init-win st val)
                  (fx-max (h2settingsvals-peak-init-win st) val))
                from-server)))
-          ;; SETTINGS_MAX_FRAME_SIZE (0x5): must be in [16384, 16777215]
+          ;; SETTINGS_MAX_FRAME_SIZE (0x5): must be in [16384, 16777215] (Lean-verified http2_checked)
           ((fx= id 5)
-           (if (or (fx< val 16384) (fx> val 16777215))
+           (if (not (h2c/http2-valid-max-frame-size? val))
              (make-h2settingsvals nil 1 0 0 0 0 0 0)
              (parse-settings-for-role-loop payload next plen (h2settingsvals-with-max-frame st val) from-server)))
           ;; Unknown or informational settings are ignored per RFC 9113 Section 6.5.2.
@@ -641,7 +659,7 @@
   ;; Construct a fresh HPACK context with the given initial and protocol max dynamic table size (clamped >= 0).
   (def acr-h2-hpack-new ((max-table-size i64)) -> HpackCtx
     (let ((msz (if (fx< max-table-size 0) 0 max-table-size)))
-      (make-hpackctx (map) 0 0 0 msz msz (build-huff-table) -1 (hpack-index-names 61 (map)) (map) (map) nil)))
+      (make-hpackctx (map) 0 0 0 msz msz (build-huff-table) -1 -1 (hpack-index-names 61 (map)) (map) (map) nil)))
 
   ;; Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
   (def- hpack-unindex-pair ((bp (map str (map str i64))) (name str) (val str) (seq i64)) -> (map str (map str i64))
@@ -673,15 +691,18 @@
                  (bp1 (hpack-unindex-pair bp on ov tail)))
              (hpack-evict (del tbl tail) bn1 bp1 ntail head (fx- sz esz) target-max)))))))
 
-  ;; Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed.
+  ;; Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed
+  ;; and clearing pending-shrink-to once a wire size update satisfies the acknowledged shrink ceiling.
   (def acr-h2-hpack-set-max-size ((ctx HpackCtx) (new-max i64)) -> HpackCtx
-    (let ((nm (if (fx< new-max 0) 0 new-max)))
+    (let* ((nm (if (fx< new-max 0) 0 new-max))
+           (ps (hpackctx-pending-shrink-to ctx))
+           (nps (if (and (fx>= ps 0) (fx<= nm ps)) -1 ps)))
       (bind ((tbl (map i64 (pair str str))) (bn (map str i64)) (bp (map str (map str i64)))
              (tail i64) (head i64) (sz i64))
             (hpack-evict (hpackctx-table ctx) (hpackctx-by-name ctx) (hpackctx-by-pair ctx)
               (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx) nm)
         (make-hpackctx tbl tail head sz nm (hpackctx-proto-max-size ctx) (hpackctx-huff ctx)
-          (hpackctx-pending-upd ctx) (hpackctx-static-names ctx) bn bp (hpackctx-indexed ctx)))))
+          (hpackctx-pending-upd ctx) nps (hpackctx-static-names ctx) bn bp (hpackctx-indexed ctx)))))
 
   ;; Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context (clamped >= 0); a shrink evicts entries and
   ;; queues the RFC 7541 Section 4.2 dynamic table size update for the next header block.
@@ -694,8 +715,21 @@
              (tail i64) (head i64) (sz i64))
             (hpack-evict (hpackctx-table ctx) (hpackctx-by-name ctx) (hpackctx-by-pair ctx)
               (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx) eff-max)
-        (make-hpackctx tbl tail head sz eff-max pm (hpackctx-huff ctx) pend (hpackctx-static-names ctx) bn bp
+        (make-hpackctx tbl tail head sz eff-max pm (hpackctx-huff ctx) pend -1 (hpackctx-static-names ctx) bn bp
           (hpackctx-indexed ctx)))))
+
+  ;; Apply an acknowledged local SETTINGS_HEADER_TABLE_SIZE change to a decoder context (RFC 7541 Section 4.2).
+  ;; Preserves active max-size and arms pending-shrink-to whenever proto-max falls below max-size so the next
+  ;; header block MUST begin with a wire dynamic-table size update <= pending-shrink-to before any header field.
+  (def acr-h2-hpack-set-decoder-proto-max ((ctx HpackCtx) (proto-max i64)) -> HpackCtx
+    (let* ((pm (if (fx< proto-max 0) 0 proto-max))
+           (prev-ps (hpackctx-pending-shrink-to ctx))
+           (nps (cond
+                  ((fx< pm (hpackctx-max-size ctx)) (if (fx>= prev-ps 0) (fx-min prev-ps pm) pm))
+                  (t prev-ps))))
+      (make-hpackctx (hpackctx-table ctx) (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx)
+        (hpackctx-max-size ctx) pm (hpackctx-huff ctx) (hpackctx-pending-upd ctx) nps
+        (hpackctx-static-names ctx) (hpackctx-by-name ctx) (hpackctx-by-pair ctx) (hpackctx-indexed ctx))))
 
   ;; Rebuild reverse lookup maps across live sequence range [seq..head) in ascending order (cold transition path).
   (def- hpack-reindex ((tbl (map i64 (pair str str))) (seq i64) (head i64)
@@ -720,7 +754,8 @@
            (was-idx (hpackctx-indexed ctx))
            (maint (or idx was-idx)))
       (if (fx> esz msz)
-        (make-hpackctx (map) 0 0 0 msz pmsz ht (hpackctx-pending-upd ctx) (hpackctx-static-names ctx) (map) (map) was-idx)
+        (make-hpackctx (map) 0 0 0 msz pmsz ht (hpackctx-pending-upd ctx) (hpackctx-pending-shrink-to ctx)
+          (hpackctx-static-names ctx) (map) (map) was-idx)
         (bind ((tbl (map i64 (pair str str))) (bn (map str i64)) (bp (map str (map str i64)))
                (tail i64) (head i64) (sz i64))
               (hpack-evict (hpackctx-table ctx)
@@ -735,7 +770,7 @@
                  (bn1 (if maint (put bn0 name head) (map)))
                  (bp1 (if maint (put bp0 name (put (if (has bp0 name) (get bp0 name) (map)) val head)) (map))))
             (make-hpackctx (put tbl head (cons name val)) tail (fx+ head 1) (fx+ sz esz) msz pmsz ht
-              (hpackctx-pending-upd ctx) (hpackctx-static-names ctx) bn1 bp1 maint))))))
+              (hpackctx-pending-upd ctx) (hpackctx-pending-shrink-to ctx) (hpackctx-static-names ctx) bn1 bp1 maint))))))
 
   ;; Look up 1-based HPACK index across static (1..61) and dynamic (62..) tables in O(1).
   (def- hpack-table-get ((ctx HpackCtx) (idx i64)) -> (? (pair str str))
@@ -771,7 +806,7 @@
                         (cons (map) (map)))))
         (make-hpackctx (hpackctx-table ctx) tail head (hpackctx-size ctx)
           (hpackctx-max-size ctx) (hpackctx-proto-max-size ctx) (hpackctx-huff ctx)
-          (hpackctx-pending-upd ctx) (hpackctx-static-names ctx)
+          (hpackctx-pending-upd ctx) (hpackctx-pending-shrink-to ctx) (hpackctx-static-names ctx)
           (car rebuilt) (cdr rebuilt) t))))
 
   ;; Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first;
@@ -834,7 +869,7 @@
         (hpack-encode-loop ctx headers use-huffman nil)
         (let ((ctx1 (make-hpackctx (hpackctx-table ctx) (hpackctx-tail ctx) (hpackctx-head ctx)
                       (hpackctx-size ctx) (hpackctx-max-size ctx) (hpackctx-proto-max-size ctx)
-                      (hpackctx-huff ctx) -1 (hpackctx-static-names ctx)
+                      (hpackctx-huff ctx) -1 (hpackctx-pending-shrink-to ctx) (hpackctx-static-names ctx)
                       (hpackctx-by-name ctx) (hpackctx-by-pair ctx) (hpackctx-indexed ctx))))
           (hpack-encode-loop ctx1 headers use-huffman
             (list (acr-h2-hpack-int-encode pend 32 5)))))))
@@ -897,28 +932,40 @@
   (def acr-h2-max-header-list () -> i64
     65536)
 
+  ;; True iff no decoder-side acknowledged shrink (pending-shrink-to) remains unsignaled by the peer,
+  ;; backed by Lean-verified hpack_checked/hpack-dyn-can-emit-header?.
+  (def- hpack-can-emit-hdr? ((ctx HpackCtx)) -> bool
+    (let ((ps (hpackctx-pending-shrink-to ctx)))
+      (hpc/hpack-dyn-can-emit-header? (hpackctx-max-size ctx)
+        (if (fx>= ps 0) ps (hpackctx-proto-max-size ctx)))))
+
   ;; Decode an HPACK header block byte-by-byte in a single self-tail-recursive loop (O(1) Wasm32 stack), enforcing
-  ;; RFC 7541 rules, size update placement, a bound on consecutive leading dynamic table size updates (upds-left: -1
-  ;; after any field), and the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+  ;; RFC 7541 rules, size update placement, acknowledged decoder shrink signaling (pending-shrink-to), a bound on
+  ;; consecutive leading dynamic table size updates (upds-left: -1 after any field), and the acr-h2-max-header-list
+  ;; budget (used) that bounds dynamic-table bombs before they allocate.
   (def- hpack-decode-loop ((ctx HpackCtx) (block str) (pos i64) (blen i64) (upds-left i64)
                            (acc (list (pair str str))) (used i64)) -> HpDecRes
     (if (fx>= pos blen)
-      (HpDecOk (reverse acc) ctx)
+      (if (fx>= (hpackctx-pending-shrink-to ctx) 0)
+        (HpDecErr "hpack: pending dynamic table size update required")
+        (HpDecOk (reverse acc) ctx))
       (let ((b (byte block pos)))
         (cond
           ;; Indexed Header Field (1xxxxxxx)
           ((not (fx= (fxand b 128) 0))
-           (match (hpack-int-decode block pos 7)
-             ((HpIntErr detail) (HpDecErr detail))
-             ((HpIntOk idx p1)
-              (let ((entry (hpack-table-get ctx idx)))
-                (if (null entry)
-                  (HpDecErr "HPACK indexed field out of bounds")
-                  (let ((used1 (fx+ used (hpack-entry-size (car entry) (cdr entry)))))
-                    (if (fx> used1 (acr-h2-max-header-list))
-                      (HpDecErr (hpack-list-err))
-                      (hpack-decode-loop ctx block p1 blen -1 (cons entry acc) used1))))))))
-          ;; Dynamic Table Size Update (001xxxxx)
+           (if (not (hpack-can-emit-hdr? ctx))
+             (HpDecErr "HPACK dynamic table size exceeds acknowledged protocol max")
+             (match (hpack-int-decode block pos 7)
+               ((HpIntErr detail) (HpDecErr detail))
+               ((HpIntOk idx p1)
+                (let ((entry (hpack-table-get ctx idx)))
+                  (if (null entry)
+                    (HpDecErr "HPACK indexed field out of bounds")
+                    (let ((used1 (fx+ used (hpack-entry-size (car entry) (cdr entry)))))
+                      (if (fx> used1 (acr-h2-max-header-list))
+                        (HpDecErr (hpack-list-err))
+                        (hpack-decode-loop ctx block p1 blen -1 (cons entry acc) used1)))))))))
+          ;; Dynamic Table Size Update (001xxxxx): validated via Lean-verified hpack_checked/hpack-step-dyn-update
           ((and (fx= (fxand b 64) 0) (not (fx= (fxand b 32) 0)))
            (cond
              ((fx< upds-left 0) (HpDecErr "HPACK dynamic table size update after header field"))
@@ -927,21 +974,29 @@
               (match (hpack-int-decode block pos 5)
                 ((HpIntErr detail) (HpDecErr detail))
                 ((HpIntOk nsz p1)
-                 (if (fx> nsz (hpackctx-proto-max-size ctx))
-                   (HpDecErr "HPACK dynamic table size update exceeds protocol max")
-                   (hpack-decode-loop (acr-h2-hpack-set-max-size ctx nsz) block p1 blen (fx- upds-left 1) acc used)))))))
+                 (let* ((ps (hpackctx-pending-shrink-to ctx))
+                        (pmax (hpackctx-proto-max-size ctx))
+                        (cap (if (fx>= ps 0) (fx-min ps pmax) pmax))
+                        (checked (hpc/hpack-step-dyn-update nil cap nsz)))
+                   (if (fx< checked 0)
+                     (HpDecErr (if (and (fx>= ps 0) (fx<= nsz pmax))
+                                 "hpack: pending dynamic table size update required"
+                                 "HPACK dynamic table size update exceeds protocol max"))
+                     (hpack-decode-loop (acr-h2-hpack-set-max-size ctx checked) block p1 blen (fx- upds-left 1) acc used))))))))
           ;; Literal Header Field (01xxxxxx incremental indexing, 0001xxxx never indexed, 0000xxxx without indexing)
           (t
-           (let ((do-index (not (fx= (fxand b 64) 0)))
-                 (pbits (if (not (fx= (fxand b 64) 0)) 6 4)))
-             (bind ((err (? str)) (name str) (val str) (p2 i64)) (hpack-decode-literal-step ctx block pos pbits used)
-               (if (not (null err))
-                 (HpDecErr err)
-                 (let ((used1 (fx+ used (hpack-entry-size name val))))
-                   (if (fx> used1 (acr-h2-max-header-list))
-                     (HpDecErr (hpack-list-err))
-                     (hpack-decode-loop (if do-index (hpack-insert ctx name val nil) ctx)
-                       block p2 blen -1 (cons (cons name val) acc) used1)))))))))))
+           (if (not (hpack-can-emit-hdr? ctx))
+             (HpDecErr "HPACK dynamic table size exceeds acknowledged protocol max")
+             (let ((do-index (not (fx= (fxand b 64) 0)))
+                   (pbits (if (not (fx= (fxand b 64) 0)) 6 4)))
+               (bind ((err (? str)) (name str) (val str) (p2 i64)) (hpack-decode-literal-step ctx block pos pbits used)
+                 (if (not (null err))
+                   (HpDecErr err)
+                   (let ((used1 (fx+ used (hpack-entry-size name val))))
+                     (if (fx> used1 (acr-h2-max-header-list))
+                       (HpDecErr (hpack-list-err))
+                       (hpack-decode-loop (if do-index (hpack-insert ctx name val nil) ctx)
+                         block p2 blen -1 (cons (cons name val) acc) used1))))))))))))
 
   ;; Decode an HPACK header block with the internal result type used by the decoder loop.
   (def hpack-decode-block ((ctx HpackCtx) (block str)) -> HpDecRes

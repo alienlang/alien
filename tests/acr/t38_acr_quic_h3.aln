@@ -1680,10 +1680,55 @@
             (h3/acr-h3-stop srv)
             t))))))
 
+;; Anti-CVE tests proving acr_quic_wire wired to Lean-verified quic_checked rejects zero-length
+;; Long Header packets, bad fixed bits, >20 B CIDs, 0-byte Short Headers (strict), 62-bit STREAM
+;; offset+length overflow, invalid UTF-8 in CONNECTION_CLOSE, and frame-count floods.
+(def- test-quic-checked-anticve () -> i64 !io
+  (let* (;; Initial packet with Length = 0 (invalid numbered packet per RFC 9000 17.2)
+         (zero-len-init (cat (bytes-byte 192) (qw/be32 1) (bytes-byte 8) (qw/zeros 8) (bytes-byte 8) (qw/zeros 8)
+                             (bytes-byte 0) (bytes-byte 0)))
+         ;; Initial packet with fixed bit = 0 (0x80)
+         (bad-fixed-init (cat (bytes-byte 128) (qw/be32 1) (bytes-byte 8) (qw/zeros 8) (bytes-byte 8) (qw/zeros 8)
+                              (bytes-byte 0) (bytes-byte 4) (qw/zeros 4)))
+         ;; Initial packet with DCID length 21 (> 20 B RFC 9000 limit)
+         (oversize-dcid (cat (bytes-byte 192) (qw/be32 1) (bytes-byte 21) (qw/zeros 21) (bytes-byte 0)
+                             (bytes-byte 0) (bytes-byte 4) (qw/zeros 4)))
+         ;; Valid Initial packet + coalesced datagram + Short Header with 0 payload bytes vs large payload
+         (ok-init (cat (bytes-byte 192) (qw/be32 1) (bytes-byte 8) (qw/zeros 8) (bytes-byte 8) (qw/zeros 8)
+                       (bytes-byte 0) (bytes-byte 8) (qw/zeros 8)))
+         (coalesced-init (cat ok-init (qw/zeros 4096)))
+         (empty-short (cat (bytes-byte 64) (qw/zeros 8)))
+         (ok-short (cat (bytes-byte 64) (qw/zeros 9)))
+         (big-short (cat (bytes-byte 64) (qw/zeros 8) (qw/zeros 4096)))
+         ;; Valid frame stream (PADDING + PING) vs hostile STREAM 62-bit offset+length overflow vs invalid UTF-8 CLOSE
+         (ok-frames (cat (bytes-byte 0) (bytes-byte 1)))
+         (ovf-stream (cat (bytes-byte 14) (bytes-byte 0)
+                          (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                          (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                          (bytes-byte 1) (bytes-byte 65)))
+         (bad-utf8-close (cat (bytes-byte 28) (bytes-byte 0) (bytes-byte 0) (bytes-byte 2) (bytes-byte 195) (bytes-byte 40))))
+    (check "quic_checked rejects Initial Long Header with Length=0" (null (qw/parse-hdr-raw zero-len-init 8)))
+    (check "quic_checked rejects Long Header with fixed bit 0" (null (qw/parse-hdr-raw bad-fixed-init 8)))
+    (check "quic_checked rejects Long Header with DCID len > 20" (null (qw/parse-hdr-raw oversize-dcid 8)))
+    (check "quic_checked accepts valid Initial Long Header" (not (null (qw/parse-hdr-raw ok-init 8))))
+    (check "quic_checked parses first packet of coalesced datagram with exact end"
+      (let ((h (qw/parse-hdr-raw coalesced-init 8)))
+        (and (not (null h)) (fx= (qw/hdrraw-end h) (len ok-init)))))
+    (check "quic_checked strict rejects 0-payload Short Header" (null (qw/parse-hdr-raw-strict empty-short 8)))
+    (check "quic_checked strict accepts valid Short Header" (not (null (qw/parse-hdr-raw-strict ok-short 8))))
+    (check "quic_checked strict accepts 4 KiB Short Header in O(1) prefix"
+      (let ((h (qw/parse-hdr-raw-strict big-short 8)))
+        (and (not (null h)) (fx= (qw/hdrraw-pnoff h) 9) (fx= (qw/hdrraw-end h) (len big-short)))))
+    (check "quic_checked validates PING+PADDING frame stream" (qw/validate-frames-checked ok-frames 0 2 16))
+    (check "quic_checked rejects STREAM 62-bit offset+len overflow" (not (qw/validate-frames-checked ovf-stream 0 (len ovf-stream) 16)))
+    (check "quic_checked rejects CONNECTION_CLOSE invalid UTF-8" (not (qw/validate-frames-checked bad-utf8-close 0 (len bad-utf8-close) 16)))
+    (check "quic_checked rejects frame-count flood > max-frames" (not (qw/validate-frames-checked ok-frames 0 2 1)))
+    12))
+
 ;; Entry point running all phases and printing the PASS summary.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !dyn)
   (let* ((t0 (sys-time-ns))
-         (units (fx+ (test-n1-port) (fx+ (test-vlq) (fx+ (test-pn) (fx+ (test-frames) (fx+ (test-rfc9001) (fx+ (test-protection) (fx+ (test-conn-rules) (test-r15-quic)))))))))
+         (units (fx+ (test-quic-checked-anticve) (fx+ (test-n1-port) (fx+ (test-vlq) (fx+ (test-pn) (fx+ (test-frames) (fx+ (test-rfc9001) (fx+ (test-protection) (fx+ (test-conn-rules) (test-r15-quic))))))))))
          (h3units (fx+ (test-qpack) (fx+ (test-h3-frames) (fx+ (test-h3-messages) (fx+ (test-h3-control) (fx+ (test-r15-h3) (test-r666-quic-h3-hardening)))))))
          (live (run-quic-live))
          (r15 (run-r15-live))

@@ -292,7 +292,7 @@
     ("os_net_core_ifc" ("os_net_abi" "os_access" "os_net_access" "os_net_profiles" "os_net_core_state" "os_net_core" "result"))
     ("os_net_core_t1" ("os_net_abi" "os_net_access" "os_net_url" "os_net_profiles" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_ifc" "result"))
     ("os_net_core_pipe" ("os_net_abi" "os_net_access" "os_net_url" "os_net_profiles" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_route" "result"))
-    ("os_net_dns" ("os_net_abi" "dns" "os_net_access" "os_net_core_state" "os_net_core_route" "result"))
+    ("os_net_dns" ("os_net_abi" "dns" "dns_checked" "os_net_access" "os_net_core_state" "os_net_core_route" "result"))
     ("os_net_dns_sec" ("os_net_abi" "os_net_access" "os_net_dns" "os_net_http1_codec" "os_net_h2" "os_net_core_route" "result"))
     ("os_net_h2_huff" ())
     ("os_net_h2" ("os_net_abi" "os_net_access" "os_net_h2_huff" "os_net_url" "result"))

@@ -5,6 +5,7 @@ acr_tls_sansio_core
 asn1
 base64
 cidr
+codec_emit
 crypto
 crypto_ecc_vm
 crypto_field25519
@@ -18,6 +19,7 @@ crypto_scalar25519
 crypto_sha3
 datetime
 dns
+dns_checked
 dns_fast
 http1
 http1_lex
@@ -78,6 +80,7 @@ result
 str
 uri
 x509
+x509_checked
 x509_crypto
 x509_ext
 x509_pqc

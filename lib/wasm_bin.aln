@@ -7,9 +7,12 @@
 (module wasm_bin
   (import wasm_num)
   (import common_util :as _cu)
+  (import result :as res)
+  (import wasm_checked :as wc)
   (export rd-err rd-u32 rd-s32 rd-s33 rd-s64 rd-u32le utf8-ok rd-name rd-valtype rd-valtypes
           rd-limits-raw rd-tabletype-raw rd-globaltype gt-err cx-err
-          sec-rank sec-count first-err has-v128)
+          sec-rank sec-count first-err has-v128
+          wasm-envelope-valid? wasm-validate-envelope)
 
   ;; ---------------------------------------------------------------------------
   ;; Binary reader (results pair a value with the next offset; a negative offset is an error code:
@@ -208,11 +211,33 @@
   (def cx-err ((q i64) (p i64)) -> str
     (if (fx= q -8) (cat "wasm: invalid: constant expression required (offset " (str p) ")") (rd-err q "constant expression" p)))
 
-  ;; Order rank of a section id (0 custom, -1 unknown); the tag (13) and data count (12) sections need extensions.
+  ;; Order rank of a section id (0 custom, -1 unknown), backed by Lean-verified wasm_checked/wasm-sec-rank.
   (def sec-rank ((id i64) (mvp bool)) -> i64
-    (case id
-      (0 0) (1 1) (2 2) (3 3) (4 4) (5 5) (13 (if mvp -1 6)) (6 7) (7 8) (8 9) (9 10) (12 (if mvp -1 11)) (10 12) (11 13)
-      (else -1)))
+    (wc/wasm-sec-rank id mvp))
+
+  ;; True iff bytes is a well-formed Wasm32 binary module envelope (strict magic/version, 5-byte LEB128
+  ;; section lengths, custom-section UTF-8 names, monotonic section ranks, exact end) via wasm_checked.
+  (def wasm-envelope-valid? ((bytes str) (mvp bool)) -> bool
+    (let ((n (len bytes)))
+      (if (fx< n 8)
+        nil
+        (let ((ub (u8-vec-copy-str (u8-vec-make n 0) 0 bytes)))
+          (wc/wasm-module-envelope-valid? ub mvp)))))
+
+  ;; Result-returning Lean-verified Wasm32 module envelope validator (seals magic/version, overlong LEB128,
+  ;; malformed custom-section UTF-8 names, out-of-order/duplicate sections, and truncated/trailing payloads).
+  (def wasm-validate-envelope ((bytes str) (mvp bool)) -> (res/Result i64 str)
+    (let ((n (len bytes)))
+      (cond
+        ((fx< n 8) (res/Err "wasm-strict: truncated header (< 8 bytes)"))
+        (t
+         (let ((ub (u8-vec-copy-str (u8-vec-make n 0) 0 bytes)))
+           (cond
+             ((not (wc/wasm-header-valid? ub))
+              (res/Err "wasm-strict: invalid magic or binary version"))
+             ((not (fx= (wc/wasm-validate-sections ub 8 n 0 mvp) n))
+              (res/Err "wasm-strict: malformed section envelope"))
+             (t (res/Ok n))))))))
 
   ;; Reads the entry count of a vector section and checks it against limit.
   (def sec-count ((s str) (p i64) (end i64) (limit i64)) -> (values i64 i64)
