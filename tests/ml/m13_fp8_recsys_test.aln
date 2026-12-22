@@ -56,6 +56,10 @@
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
                                 "--out-dir" pdir "--only" "plan-ops") ""))
          (_ov (check (fx= (at ov 0) 0) (cat "emit plan-ops PTX overlay: " (at ov 2))))
+         (ov2 (sh/exec-env (list (cons "TMPDIR" pdir))
+                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                 "--out-dir" pdir "--only" "fp8-qgemm") ""))
+         (_ov2 (check (fx= (at ov2 0) 0) (cat "emit fp8-qgemm PTX overlay: " (at ov2 2))))
          (bin (sh/path-join pdir "codec"))
          (build (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wno-unused-function"
                                    "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"

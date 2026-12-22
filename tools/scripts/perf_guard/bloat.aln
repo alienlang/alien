@@ -251,6 +251,9 @@
         (equal norm "rt_cuda_mla_fp8_ptx.h") (equal norm "rt_cuda_omni_talker_ptx.h") (equal norm "rt_cuda_hstu_prefix_ptx.h")
         (equal norm "rt_cuda_flash_fa4_sm100_ptx.h") (equal norm "rt_cuda_awq_gptq_ptx.h") (equal norm "rt_cuda_moe_ptx.h")
         (equal norm "rt_cuda_quant_suite_ptx.h") (equal norm "rt_cuda_sparse24_ptx.h")
+        (equal norm "rt_cuda_fp8_qgemm_ptx.h") (equal norm "rt_cuda_quant_matmul_ptx.h") (equal norm "rt_cuda_kv_xfer_ptx.h")
+        (equal norm "rt_cuda_quant_ptx.h") (equal norm "rt_cuda_quant_w4_turbo_ptx.h") (equal norm "rt_cuda_kimi_fp8_ptx.h")
+        (equal norm "rt_cuda_kv_quant_ptx.h")
         (equal norm "rt_vulkan_spirv_gen.h") (equal norm "rt_metal_msl_gen.h")))
   ;; Pre-validates the entire ml-dir tree in one O(N) openat/fstatat kernel walk (`find -P`): fails closed immediately on any unreadable subdir (EACCES) or any symlink (dir/file/broken/loop) or special file (FIFO/socket/device).
   (def- verify-ml-tree-clean ((ml-dir str)) -> (vec any) (!io !fs-ro !exec !try) (let* ((darg (pgf/find-dir-arg ml-dir))

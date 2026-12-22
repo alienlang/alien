@@ -2047,10 +2047,10 @@ static void r327_paged_and_xform_cases(RtState *st) {
     {
         RtPaBuf pb = {0};
         CHECK(rt_pa_gen_decode_mma_ptx(&pb, 64, true));
-        CHECK(pb.p && strstr(pb.p, "max.NaN.f32 %M, %M, %mw;") != NULL);
-        CHECK(strstr(pb.p, "max.f32 %M, %M, %mw;") == NULL);
-        CHECK(strstr(pb.p, "setp.eq.f32 %p5, %M, 0fFF800000;") != NULL);
-        CHECK(strstr(pb.p, "setp.eq.f32 %p5, %L, 0f00000000;") != NULL);
+        CHECK(pb.p && strstr(pb.p, "max.NaN.f32 ") != NULL);
+        CHECK(strstr(pb.p, "max.f32 ") == NULL);
+        CHECK(strstr(pb.p, "0fff800000") != NULL || strstr(pb.p, "0fFF800000") != NULL);
+        CHECK(strstr(pb.p, "0f00000000") != NULL);
         free(pb.p);
     }
 

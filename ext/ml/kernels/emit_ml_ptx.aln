@@ -12,7 +12,8 @@
 ;;;            vision-vit, qwen3-moe, flux, flash-b128, flash-det, ann,
 ;;;            w8a8, rl, llama3, deltanet, dcn-prod, skinny-gemm, mla-fp8,
 ;;;            omni-talker, hstu-prefix, flash-fa4-sm100, awq-gptq, moe,
-;;;            quant-suite, sparse24
+;;;            quant-suite, sparse24, fp8-qgemm, quant-matmul, kv-xfer,
+;;;            quant, quant-w4-turbo, kimi-fp8, kv-quant
 
 (import ml.cuda_gemm_sym :as sym)
 (import emit_cublaslt_fp8_ptx :as fp8)
@@ -60,6 +61,13 @@
 (import emit_moe :as moe)
 (import emit_quant_suite :as qs)
 (import emit_sparse24 :as sp24)
+(import emit_fp8_qgemm :as fp8q)
+(import emit_quant_matmul :as qmm)
+(import emit_kv_xfer :as kvx)
+(import emit_quant :as qnt)
+(import emit_quant_w4_turbo :as w4t)
+(import emit_kimi_fp8 :as km)
+(import emit_kv_quant :as kvq)
 (import emit_vulkan_spirv :as vkspv)
 (import emit_metal_msl :as msl)
 (import sh :as sh)
@@ -263,6 +271,13 @@
         (list "moe" "rt_cuda_moe_ptx.h" (lambda () -> str (moe/emit-moe-ptx-header)))
         (list "quant-suite" "rt_cuda_quant_suite_ptx.h" (lambda () -> str (qs/emit-quant-suite-ptx-header)))
         (list "sparse24" "rt_cuda_sparse24_ptx.h" (lambda () -> str (sp24/emit-sparse24-ptx-header)))
+        (list "fp8-qgemm" "rt_cuda_fp8_qgemm_ptx.h" (lambda () -> str (fp8q/emit-fp8-qgemm-ptx-header)))
+        (list "quant-matmul" "rt_cuda_quant_matmul_ptx.h" (lambda () -> str (qmm/emit-quant-matmul-ptx-header)))
+        (list "kv-xfer" "rt_cuda_kv_xfer_ptx.h" (lambda () -> str (kvx/emit-kv-xfer-ptx-header)))
+        (list "quant" "rt_cuda_quant_ptx.h" (lambda () -> str (qnt/emit-quant-ptx-header)))
+        (list "quant-w4-turbo" "rt_cuda_quant_w4_turbo_ptx.h" (lambda () -> str (w4t/emit-w4-turbo-ptx-header)))
+        (list "kimi-fp8" "rt_cuda_kimi_fp8_ptx.h" (lambda () -> str (km/emit-kimi-fp8-ptx-header)))
+        (list "kv-quant" "rt_cuda_kv_quant_ptx.h" (lambda () -> str (kvq/emit-kv-quant-ptx-header)))
         (list "vulkan-spirv" "rt_vulkan_spirv_gen.h" (lambda () -> str (vkspv/emit-vulkan-spirv-header)))
         (list "metal-msl" "rt_metal_msl_gen.h" (lambda () -> str (msl/emit-metal-msl-header)))))
 

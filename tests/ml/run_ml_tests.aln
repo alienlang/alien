@@ -2720,6 +2720,11 @@
       nil
       "PTX_EMIT_CABI_TEST_ALL_PASSED")
     (run-marker-check repo-dir
+      "Pure-Alien P1A Quant & KV PTX overlay verification suite (m18_p1a_ptx_emit_test)"
+      (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_p1a_ptx_emit_test.aln")
+      nil
+      "M18_P1A_PTX_EMIT_TEST_ALL_PASSED")
+    (run-marker-check repo-dir
       "Pure-Alien GPU P2-W1 Lean+Alien verify-ml bridge & compiler suite (pure_aln_gpu_bridge_test)"
       (list "build/alien-run" "--lib-dir" "lib" "tests/ml/pure_aln_gpu_bridge_test.aln")
       nil

@@ -1,0 +1,144 @@
+;;; ext/ml/kernels/emit_kv_quant_base.aln -- Pure-Alien GIR base kernels for
+;;; ext/ml/rt_cuda_kv_quant.h (4 quantized paged KV write + 2 reduce kernels).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local).
+
+(module emit_kv_quant_base
+  (import ptx_emit_cabi :as cg)
+  (import emit_awq_gptq_util :as au)
+  (import emit_paged_attn_base :as pab)
+  (export kv-quant-base-kernels)
+
+  ;; Quantizes one f32 value x-e by f32 scale sc-e into low byte of u32 dst-var as signed INT8 in [-127, 127].
+  (def- pack-int8-one ((dst-var str) (x-e any) (sc-e any)) -> (list any)
+    (let ((vf (cg/c-var 'f32 "__i8_vf")))
+      (cg/c-seq
+        (list
+          (cg/c-let "__i8_vf" 'f32
+                    (cg/c-select 'f32 (cg/c-cmp 'gt 'f32 sc-e (cg/c-lit 'f32 0.0))
+                                 (cg/c-binop 'f32 'div x-e sc-e) (cg/c-lit 'f32 0.0)))
+          (cg/c-set "__i8_vf" 'f32 (cg/c-select 'f32 (cg/c-cmp-u 'nan 'f32 vf vf) (cg/c-lit 'f32 0.0) vf))
+          (cg/c-set "__i8_vf" 'f32 (cg/c-binop 'f32 'min (cg/c-binop 'f32 'max vf (cg/c-lit 'f32 -127.0)) (cg/c-lit 'f32 127.0)))
+          (cg/c-set dst-var 'u32 (cg/c-binop 'u32 'bit-and (cg/c-cast 'u32 'i32 (cg/c-cvt-round 'rni 'i32 'f32 vf)) (cg/c-lit 'u32 255)))))))
+
+  ;; Emits warp-wide load + absmax + scale store + quantize + store for one K or V row (D=64 or 128).
+  (def- kvq-write-half ((is-fp8 bool) (d-val i64) (src-e any) (dst-e any) (sc-e any)) -> (list any)
+    (let* ((d128 (fx= d-val 128))
+           (maxf (if is-fp8 448.0 127.0))
+           (lane (cg/c-var 'u32 "lane"))
+           (inbf (cg/c-var 'bool "inbf")) (scf16 (cg/c-var 'bool "scf16"))
+           (am (cg/c-var 'f32 "am")) (sc (cg/c-var 'f32 "sc"))
+           (pack1 (lambda ((dv str) (xv any)) -> (list any)
+                    (if is-fp8 (au/awq-pack-fp8-e4m3fn dv xv sc) (pack-int8-one dv xv sc)))))
+      (cg/c-seq
+        (append
+          (if d128
+            (list
+              (cg/c-if inbf
+                (list
+                  (cg/c-let "b0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "b1" 'u32 (cg/c-lit 'u32 0))
+                  (cg/c-ldv 'global-nc 'u32 2 (list "b0" "b1") (cg/c-ptr-add src-e (cg/c-idx-u64 lane 8)))
+                  (cg/c-set "x0" 'f32 (cg/c-bf16x2-lo-f32 (cg/c-var 'u32 "b0")))
+                  (cg/c-set "x1" 'f32 (cg/c-bf16x2-hi-f32 (cg/c-var 'u32 "b0")))
+                  (cg/c-set "x2" 'f32 (cg/c-bf16x2-lo-f32 (cg/c-var 'u32 "b1")))
+                  (cg/c-set "x3" 'f32 (cg/c-bf16x2-hi-f32 (cg/c-var 'u32 "b1"))))
+                (list
+                  (cg/c-ldv 'global-nc 'f32 4 (list "x0" "x1" "x2" "x3") (cg/c-ptr-add src-e (cg/c-idx-u64 lane 16)))))
+              (cg/c-set "am" 'f32
+                        (cg/c-binop 'f32 'max-nan
+                                    (cg/c-binop 'f32 'max-nan (cg/c-unop 'f32 'abs (cg/c-var 'f32 "x0")) (cg/c-unop 'f32 'abs (cg/c-var 'f32 "x1")))
+                                    (cg/c-binop 'f32 'max-nan (cg/c-unop 'f32 'abs (cg/c-var 'f32 "x2")) (cg/c-unop 'f32 'abs (cg/c-var 'f32 "x3"))))))
+            (list
+              (cg/c-if inbf
+                (list
+                  (cg/c-let "b0" 'u32 (cg/c-ld 'u32 'global-nc (cg/c-ptr-add src-e (cg/c-idx-u64 lane 4))))
+                  (cg/c-set "x0" 'f32 (cg/c-bf16x2-lo-f32 (cg/c-var 'u32 "b0")))
+                  (cg/c-set "x1" 'f32 (cg/c-bf16x2-hi-f32 (cg/c-var 'u32 "b0"))))
+                (list
+                  (cg/c-ldv 'global-nc 'f32 2 (list "x0" "x1") (cg/c-ptr-add src-e (cg/c-idx-u64 lane 8)))))
+              (cg/c-set "am" 'f32 (cg/c-binop 'f32 'max-nan (cg/c-unop 'f32 'abs (cg/c-var 'f32 "x0")) (cg/c-unop 'f32 'abs (cg/c-var 'f32 "x1"))))))
+          (list
+            (au/awq-warp-max-nan "am")
+            (cg/c-set "sc" 'f32 (cg/c-binop 'f32 'div am (cg/c-lit 'f32 maxf)))
+            (cg/c-if scf16
+              (list
+                (cg/c-set "sc" 'f32 (cg/c-select 'f32 (cg/c-testp-finite sc) (cg/c-binop 'f32 'min-nan sc (cg/c-lit 'f32 65504.0)) sc))
+                (cg/c-let "hsc" 'u16 (cg/c-f32-to-f16 sc))
+                (cg/c-set "sc" 'f32 (cg/c-f16-to-f32 (cg/c-var 'u16 "hsc")))
+                (cg/c-pred-st (cg/c-cmp 'eq 'u32 lane (cg/c-lit 'u32 0)) 'global 'u16 sc-e (cg/c-var 'u16 "hsc")))
+              (list
+                (cg/c-pred-st (cg/c-cmp 'eq 'u32 lane (cg/c-lit 'u32 0)) 'global 'f32 sc-e sc)))
+            (pack1 "q0" (cg/c-var 'f32 "x0"))
+            (pack1 "q1" (cg/c-var 'f32 "x1")))
+          (if d128
+            (list
+              (pack1 "q2" (cg/c-var 'f32 "x2"))
+              (pack1 "q3" (cg/c-var 'f32 "x3"))
+              (cg/c-let "pk" 'u32
+                        (cg/c-binop 'u32 'bit-or
+                                    (cg/c-binop 'u32 'bit-or (cg/c-var 'u32 "q0") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "q1") (cg/c-lit 'u32 8)))
+                                    (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'shl (cg/c-var 'u32 "q2") (cg/c-lit 'u32 16))
+                                                (cg/c-binop 'u32 'shl (cg/c-var 'u32 "q3") (cg/c-lit 'u32 24)))))
+              (cg/c-st 'global 'u32 (cg/c-ptr-add dst-e (cg/c-idx-u64 lane 4)) (cg/c-var 'u32 "pk")))
+            (list
+              (cg/c-let "pk16" 'u16 (cg/c-cast 'u16 'u32 (cg/c-binop 'u32 'bit-or (cg/c-var 'u32 "q0") (cg/c-binop 'u32 'shl (cg/c-var 'u32 "q1") (cg/c-lit 'u32 8)))))
+              (cg/c-st 'global 'u16 (cg/c-ptr-add dst-e (cg/c-idx-u64 lane 2)) (cg/c-var 'u16 "pk16"))))))))
+
+  ;; Builds alien_paged_kv_write_{int8,fp8}_d{64,128}.
+  (def- k-kvq-write ((is-fp8 bool) (d-val i64)) -> cg/CabiKernel
+    (let ((kn (cg/c-var 'u64 "kn")) (vn (cg/c-var 'u64 "vn"))
+          (kc (cg/c-var 'u64 "kc")) (vc (cg/c-var 'u64 "vc"))
+          (ks (cg/c-var 'u64 "ks")) (vs (cg/c-var 'u64 "vs")) (slotp (cg/c-var 'u64 "slot"))
+          (ntok (cg/c-var 'u32 "ntok")) (hkv (cg/c-var 'u32 "hkv")) (bs (cg/c-var 'u32 "bs"))
+          (nslots (cg/c-var 'u32 "nslots")) (inbf-p (cg/c-var 'u32 "in_bf16")) (scf16-p (cg/c-var 'u32 "sc_f16")))
+      (cg/make-cabikernel
+        (cat "alien_paged_kv_write_" (if is-fp8 "fp8" "int8") "_d" (str d-val))
+        (list (cg/cparam-ptr "kn") (cg/cparam-ptr "vn") (cg/cparam-ptr "kc") (cg/cparam-ptr "vc")
+              (cg/cparam-ptr "ks") (cg/cparam-ptr "vs") (cg/cparam-ptr "slot")
+              (cg/cparam-scalar "ntok" 'u32) (cg/cparam-scalar "hkv" 'u32) (cg/cparam-scalar "bs" 'u32)
+              (cg/cparam-scalar "nslots" 'u32) (cg/cparam-scalar "in_bf16" 'u32) (cg/cparam-scalar "sc_f16" 'u32))
+        (list 128 1 1) nil nil
+        (list
+          (cg/c-let "inbf" 'bool (cg/c-cmp 'ne 'u32 inbf-p (cg/c-lit 'u32 0)))
+          (cg/c-let "scf16" 'bool (cg/c-cmp 'ne 'u32 scf16-p (cg/c-lit 'u32 0)))
+          (cg/c-let "srces" 'u32 (cg/c-select 'u32 (cg/c-var 'bool "inbf") (cg/c-lit 'u32 (fx* d-val 2)) (cg/c-lit 'u32 (fx* d-val 4))))
+          (cg/c-let "sces" 'u64 (cg/c-select 'u64 (cg/c-var 'bool "scf16") (cg/c-lit 'u64 2) (cg/c-lit 'u64 4)))
+          (cg/c-let "total" 'u32 (cg/c-binop 'u32 'mul ntok hkv))
+          (cg/c-let "tx" 'u32 (cg/c-coord 'tid-x))
+          (cg/c-let "w" 'u32 (cg/c-binop 'u32 'shr (cg/c-var 'u32 "tx") (cg/c-lit 'u32 5)))
+          (cg/c-let "lane" 'u32 (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "tx") (cg/c-lit 'u32 31)))
+          (cg/c-let "stride" 'u32 (cg/c-binop 'u32 'shl (cg/c-coord 'gdim-x) (cg/c-lit 'u32 2)))
+          (cg/c-let "x0" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "x1" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "x2" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "x3" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "am" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "sc" 'f32 (cg/c-lit 'f32 0.0))
+          (cg/c-let "q0" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "q1" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-let "q2" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "q3" 'u32 (cg/c-lit 'u32 0))
+          (cg/c-for "ridx" 'u32 (cg/c-mad 'u32 (cg/c-coord 'bid-x) (cg/c-lit 'u32 4) (cg/c-var 'u32 "w"))
+                    (cg/c-var 'u32 "total") (cg/c-var 'u32 "stride")
+            (list
+              (cg/c-let "tok" 'u32 (cg/c-binop 'u32 'div (cg/c-var 'u32 "ridx") hkv))
+              (cg/c-let "hd" 'u32 (cg/c-binop 'u32 'sub (cg/c-var 'u32 "ridx") (cg/c-binop 'u32 'mul (cg/c-var 'u32 "tok") hkv)))
+              (cg/c-let "sl" 'i32 (cg/c-ld 'i32 'global-nc (cg/c-ptr-add slotp (cg/c-idx-u64 (cg/c-var 'u32 "tok") 4))))
+              (cg/c-if (cg/c-binop 'bool 'bit-and (cg/c-cmp 'ge 'i32 (cg/c-var 'i32 "sl") (cg/c-lit 'i32 0))
+                                   (cg/c-cmp 'lt 'i32 (cg/c-var 'i32 "sl") (cg/c-cast 'i32 'u32 nslots)))
+                (list
+                  (cg/c-let "slu" 'u32 (cg/c-cast 'u32 'i32 (cg/c-var 'i32 "sl")))
+                  (cg/c-let "blk" 'u32 (cg/c-binop 'u32 'div (cg/c-var 'u32 "slu") bs))
+                  (cg/c-let "bof" 'u32 (cg/c-binop 'u32 'sub (cg/c-var 'u32 "slu") (cg/c-binop 'u32 'mul (cg/c-var 'u32 "blk") bs)))
+                  (cg/c-let "rdsi" 'u64 (cg/c-binop 'u64 'add (cg/c-mul-wide 'u64 'u32 (cg/c-mad 'u32 (cg/c-var 'u32 "blk") hkv (cg/c-var 'u32 "hd")) bs) (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "bof"))))
+                  (cg/c-let "rdsrc" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-var 'u32 "ridx") (cg/c-var 'u32 "srces")))
+                  (cg/c-let "sco" 'u64 (cg/c-binop 'u64 'mul (cg/c-var 'u64 "rdsi") (cg/c-var 'u64 "sces")))
+                  (cg/c-let "dko" 'u64 (cg/c-binop 'u64 'mul (cg/c-var 'u64 "rdsi") (cg/c-lit 'u64 d-val)))
+                  (kvq-write-half is-fp8 d-val (cg/c-ptr-add kn (cg/c-var 'u64 "rdsrc")) (cg/c-ptr-add kc (cg/c-var 'u64 "dko")) (cg/c-ptr-add ks (cg/c-var 'u64 "sco")))
+                  (kvq-write-half is-fp8 d-val (cg/c-ptr-add vn (cg/c-var 'u64 "rdsrc")) (cg/c-ptr-add vc (cg/c-var 'u64 "dko")) (cg/c-ptr-add vs (cg/c-var 'u64 "sco"))))
+                nil)))))))
+
+  ;; Returns all 6 base KV-Quant CabiKernel definitions.
+  (def kv-quant-base-kernels () -> (list any)
+    (list
+      (k-kvq-write nil 64)
+      (k-kvq-write nil 128)
+      (k-kvq-write t 64)
+      (k-kvq-write t 128)
+      (pab/k-paged-attn-reduce "alien_kvq_reduce_f32" nil t)
+      (pab/k-paged-attn-reduce "alien_kvq_reduce_bf16" t t))))
