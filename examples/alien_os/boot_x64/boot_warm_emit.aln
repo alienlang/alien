@@ -1,0 +1,772 @@
+;;; examples/alien_os/boot_x64/boot_warm_emit.aln -- Pure-Alien 0-SIMD EM_X86_64 PIC entry-table
+;;; and Linux syscall/CPUID/RDTSC bridge linked with boot-warm-leaves.o into boot-warm-vmm.bin.
+
+(module boot_warm_emit
+  (import boot_x64_asm :as a)
+  (export emit-boot-warm-entry-obj)
+
+  ;; Build name -> symtab-index map starting at idx.
+  (def- build-sym-map ((names (list str)) (idx i64) (m (map str i64))) -> (map str i64)
+    (if (null names) m
+      (build-sym-map (cdr names) (fx+ idx 1) (put m (car names) idx))))
+
+  ;; Append undefined external symbol tuples onto acc.
+  (def- push-ext-syms ((names (list str)) (acc (list (vec any)))) -> (list (vec any))
+    (if (null names) acc
+      (push-ext-syms (cdr names) (cons (vec (car names) 1 0 0 0 0) acc))))
+
+  ;; Emit one 8-byte jump-table slot (jmp rel32 + 3 NOPs).
+  (def- jslot ((dst str)) -> (list any)
+    (list (a/x-jmp dst) (a/bs (list 144 144 144))))
+
+  ;; Emit internal near call (0xe8 rel32) and unsigned <= branch (0x0f 0x86 rel32).
+  (def- x-call ((dst str)) -> any (a/rel32 (list 232) dst))
+  (def- x-jbe ((dst str)) -> any (a/rel32 (list 15 134) dst))
+
+  ;; Pad string s with trailing NUL bytes to exactly 64 bytes.
+  (def- pad64 ((s str)) -> str
+    (cat s (a/zero-bytes (fx- 64 (len s)))))
+
+  ;; Emit RIP-relative LEA into reg (rex=72, modrm: rax=5, rcx=13, rdx=21, rsi=53, rdi=61, r8/r9.. with rex=76).
+  (def- lea-lbl ((rex i64) (modrm i64) (dst str)) -> any (a/rel32 (list rex 141 modrm) dst))
+
+  ;; Emit 8-byte magic header + 17 fixed 8-byte jump slots (total 144 bytes).
+  (def- hdr-insns () -> (list any)
+    (append (list (a/lbl "_start") (cat "BVMM" (a/u32le 1)))
+      (append (jslot "bw_pread_exact")
+        (append (jslot "bw_vblk_open_disk")
+          (append (jslot "bw_vblk_init")
+            (append (jslot "bw_vblk_window_access")
+              (append (jslot "bw_msr_discover")
+                (append (jslot "bw_cpu_valid")
+                  (append (jslot "bw_cpu_capture")
+                    (append (jslot "bw_cpu_restore")
+                      (append (jslot "bw_cpu_dirty_witness")
+                        (append (jslot "bw_cpu_verify")
+                          (append (jslot "bw_elf_prep_hdr")
+                            (append (jslot "bw_elf_stage_segs")
+                              (append (jslot "bw_dirty_bitmap_valid")
+                                (append (jslot "bw_elf_destroy")
+                                  (append (jslot "bw_elf_copy_to_ram")
+                                    (append (jslot "bw_snapshot_ram_valid")
+                                      (jslot "bw_path_arg_valid")))))))))))))))))))
+
+  ;; Emit Linux pread64 retry helper, vblk_open_disk, vblk_init, and mark_dirty helper.
+  (def- vblk-sys-insns ((sm (map str i64))) -> (list any)
+    (list ;; sys_ioctl(fd=rdi, req=rsi, arg=rdx) -> rax (Linux syscall 16)
+          (a/lbl "sys_ioctl")
+          (a/x-mov-imm32 184 16) (a/bs (list 15 5 195))
+          ;; bw_pread_exact(fd=edi, buf=rsi, len=rdx, off=rcx) -> 0 ok, -1 err
+          (a/lbl "bw_pread_exact")
+          (a/bs (list 83 85 65 84 65 85 65 86                 ;; 5 pushes -> rsp%16==0
+                      137 251 72 137 245 73 137 212 73 137 205 69 49 246)) ;; ebx=fd, rbp=buf, r12=len, r13=off, r14=done
+          (a/lbl "pe_lp")
+          (a/bs (list 77 57 230)) (a/x-jae "pe_ok")           ;; done >= len -> ok
+          (a/bs (list 137 223 72 137 238 76 1 246             ;; rdi=fd, rsi=buf+done
+                      76 137 226 76 41 242                    ;; rdx=len-done
+                      77 137 234 77 1 242))                   ;; r10=off+done
+          (a/x-mov-imm32 184 17) (a/bs (list 15 5))           ;; SYS_pread64
+          (a/bs (list 72 131 248 252)) (a/x-je "pe_lp")       ;; -EINTR (-4) -> retry
+          (a/bs (list 72 133 192)) (a/x-jle "pe_err")         ;; <= 0 -> err
+          (a/bs (list 73 1 198)) (a/x-jmp "pe_lp")            ;; done += n
+          (a/lbl "pe_ok") (a/bs (list 49 192 65 94 65 93 65 92 93 91 195))
+          (a/lbl "pe_err")
+          (a/bs (list 72 199 192 255 255 255 255 65 94 65 93 65 92 93 91 195))
+          ;; bw_vblk_open_disk(path=rdi, ro=esi, out_fd=rdx, out_sz=rcx) -> 0 ok, -1 invalid, >0 open errno
+          ;; 5 pushes -> rsp%16==0; sub 160 for struct stat (144 B)
+          (a/lbl "bw_vblk_open_disk")
+          (a/bs (list 83 85 65 84 65 85 65 86 72 129 236 160 0 0 0
+                      73 137 212 73 137 205 133 246))         ;; r12=out_fd, r13=out_sz; if (!ro) -> EPERM/EINVAL
+          (a/x-je "vod_bad")
+          (a/bs (list 72 137 254 72 199 199 156 255 255 255)) ;; rsi=path, rdi=AT_FDCWD(-100)
+          (a/x-mov-imm32 186 526336) (a/bs (list 69 49 210))  ;; rdx=O_RDONLY|O_CLOEXEC|O_NONBLOCK, r10=0
+          (a/x-mov-imm32 184 257) (a/bs (list 15 5))          ;; SYS_openat
+          (a/bs (list 72 133 192)) (a/x-jge "vod_stat")
+          (a/bs (list 72 247 216)) (a/x-jmp "vod_ret")        ;; return +errno
+          (a/lbl "vod_stat")
+          (a/bs (list 137 195 137 199 72 137 230))            ;; ebx=fd, rdi=fd, rsi=rsp(&st)
+          (a/x-mov-imm32 184 5) (a/bs (list 15 5))            ;; SYS_fstat
+          (a/bs (list 72 133 192)) (a/x-jne "vod_cl")
+          (a/bs (list 139 68 36 24 37 0 240 0 0 61 0 128 0 0)) ;; (st_mode & 0xf000) == 0x8000 (S_ISREG)
+          (a/x-jne "vod_cl")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 3)         ;; fcntl(fd, F_GETFL=3, 0)
+          (a/bs (list 49 210)) (a/x-mov-imm32 184 72) (a/bs (list 15 5))
+          (a/bs (list 72 133 192)) (a/x-jl "vod_cl")
+          (a/bs (list 72 137 194 72 129 226 255 247 255 255   ;; rdx = fl & ~2048 (O_NONBLOCK)
+                      137 223))
+          (a/x-mov-imm32 190 4) (a/x-mov-imm32 184 72) (a/bs (list 15 5)) ;; fcntl(fd, F_SETFL=4, rdx)
+          (a/bs (list 72 133 192)) (a/x-jne "vod_cl")
+          (a/bs (list 72 139 68 36 48 72 61 0 2 0 0))         ;; rax = st_size; cmp 512
+          (a/x-jl "vod_cl")
+          (a/bs (list 72 169 255 1 0 0)) (a/x-jne "vod_cl")   ;; (st_size & 511) != 0
+          (a/bs (list 65 137 28 36 73 137 69 0 49 192))       ;; *out_fd=ebx; *out_sz=rax; return 0
+          (a/x-jmp "vod_ret")
+          (a/lbl "vod_cl")
+          (a/bs (list 137 223)) (a/x-mov-imm32 184 3) (a/bs (list 15 5)) ;; SYS_close(fd)
+          (a/lbl "vod_bad") (a/bs (list 72 199 192 255 255 255 255))
+          (a/lbl "vod_ret")
+          (a/bs (list 72 129 196 160 0 0 0 65 94 65 93 65 92 93 91 195))
+          ;; bw_vblk_init(vb=rdi, fd=esi, dsz=rdx, ram=rcx, rsz=r8) -> call bw_vblk_init_s(vb, 128, fd, dsz, ram, rsz)
+          (a/lbl "bw_vblk_init")
+          (a/bs (list 77 137 193 73 137 200 72 137 209 72 99 214 190 128 0 0 0))
+          (a/x-jmp-sym (get sm "bw_vblk_init_s"))))
+
+  ;; Emit vblk mark_host_dirty helper and bw_vblk_window_access (including process_queue + pread loop).
+  (def- vblk-mmio-insns ((sm (map str i64))) -> (list any)
+    (list ;; bw_mark_dirty(vb=rdi, addr=rsi, len=rdx)
+          (a/lbl "bw_mark_dirty")
+          (a/bs (list 72 139 71 40 72 133 192)) (a/x-je "bmd_r") ;; rax = vb->mark_host_dirty
+          (a/bs (list 72 139 127 48 255 224))                 ;; rdi = vb->dirty_ctx; jmp *rax
+          (a/lbl "bmd_r") (a/bs (list 195))
+          ;; bw_vblk_window_access(vb=rdi, off=rsi, is_wr=edx, data=rcx, len=r8d)
+          ;; 6 pushes (48 B) + sub 312 -> rsp%16==0; [rsp+0..288)=plan, [rsp+288]=aidx, [rsp+296]=head, [rsp+304]=cur
+          (a/lbl "bw_vblk_window_access")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 129 236 56 1 0 0 ;; sub $312, %rsp
+                      72 137 251 133 210))                    ;; rbx=vb; test is_wr
+          (a/x-jne "bwa_wr")
+          ;; Read path: bw_vblk_mmio_rd(vb, 128, data, 8, off, len)
+          (a/bs (list 77 137 193 73 137 240 72 137 202        ;; r9=len, r8=off, rdx=data
+                      190 128 0 0 0 185 8 0 0 0))             ;; rsi=128, rcx=8
+          (a/x-call-sym (get sm "bw_vblk_mmio_rd")) (a/x-jmp "bwa_ret")
+          (a/lbl "bwa_wr")
+          ;; Write path: bw_vblk_mmio_wr(vb, 128, data, 8, off, len)
+          (a/bs (list 77 137 193 73 137 240 72 137 202
+                      190 128 0 0 0 185 8 0 0 0))
+          (a/x-call-sym (get sm "bw_vblk_mmio_wr"))
+          (a/bs (list 72 131 248 1)) (a/x-jne "bwa_ret")      ;; != 1 -> return rc (0 or -1)
+          ;; Process queue: check qready && validate_queue && (status & 4)
+          (a/bs (list 131 123 88 0)) (a/x-je "bwa_ok")        ;; !qready
+          (a/bs (list 246 67 72 4)) (a/x-je "bwa_ok")         ;; !(status & DRIVER_OK)
+          (a/bs (list 72 137 223 190 128 0 0 0))
+          (a/x-call-sym (get sm "bw_vblk_validate_queue"))
+          (a/bs (list 72 133 192)) (a/x-je "bwa_ok")
+          (a/bs (list 15 174 232                              ;; lfence (acquire)
+                      72 139 107 24 72 139 67 104             ;; rbp=ram, rax=qaddr[1](avail)
+                      15 183 68 5 2                           ;; eax = aidx = *(u16*)(ram+avail+2)
+                      15 183 83 120                           ;; edx = last_avail_idx
+                      137 132 36 32 1 0 0 41 208 15 183 192)) ;; [rsp+288]=aidx; pend=(u16)(aidx-last)
+          (a/bs (list 133 192)) (a/x-je "bwa_ok")             ;; !pend
+          (a/bs (list 59 67 84)) (a/x-ja "bwa_bad")           ;; pend > qnum -> NEEDS_RESET
+          (a/lbl "bwa_qlp")
+          (a/bs (list 15 183 83 120 59 148 36 32 1 0 0)) (a/x-je "bwa_ok") ;; last_avail == aidx
+          (a/bs (list 137 208 255 192 102 137 67 120          ;; last_avail_idx++
+                      139 75 84 255 201 33 202                ;; edx = old_last & (qnum-1)
+                      72 139 67 104                           ;; rax = qaddr[1]
+                      72 141 68 5 4 15 183 4 80               ;; rax=ram+avail+4; eax=*(u16*)(rax+rdx*2)
+                      72 137 4 36 72 137 132 36 40 1 0 0))    ;; plan[0]=head, [rsp+296]=head
+          ;; Call bw_vblk_parse_chain(vb, 128, ram, ram_size, plan, 288)
+          (a/bs (list 72 137 223 190 128 0 0 0 72 137 234 72 139 75 32
+                      73 137 224 65 185 32 1 0 0))
+          (a/x-call-sym (get sm "bw_vblk_parse_chain"))
+          (a/bs (list 72 133 192)) (a/x-jl "bwa_bad")         ;; < 0 -> NEEDS_RESET
+          (a/bs (list 73 137 196                              ;; r12 = parse_rc (0 or 1)
+                      72 137 223 72 139 52 36 186 1 0 0 0))   ;; mark_dirty(vb, sa=plan[0], 1)
+          (x-call "bw_mark_dirty")
+          (a/bs (list 77 133 228)) (a/x-je "bwa_pub")         ;; parse_rc == 0 -> skip pread
+          ;; pread loop: r13=0..ndata(plan[16]), r14=cur(plan[8])
+          (a/bs (list 69 49 237 76 139 116 36 8))             ;; r13=0, r14=plan[8](cur)
+          (a/lbl "bwa_rdlp")
+          (a/bs (list 76 59 108 36 16)) (a/x-jae "bwa_pub")   ;; r13 >= ndata
+          (a/bs (list 76 137 232 72 193 224 4                 ;; rax = r13 * 16
+                      76 139 124 4 40 72 139 84 4 48          ;; r15=addr, rdx=len
+                      72 137 223 76 137 254))                 ;; mark_dirty(vb, addr, len)
+          (x-call "bw_mark_dirty")
+          (a/bs (list 76 137 232 72 193 224 4 72 139 84 4 48  ;; rdx=len
+                      139 59 73 141 52 47 76 137 241))        ;; edi=disk_fd, rsi=ram+addr, rcx=cur
+          (x-call "bw_pread_exact")
+          (a/bs (list 72 133 192)) (a/x-je "bwa_rdnx")
+          (a/bs (list 72 199 68 36 24 1 0 0 0 72 199 68 36 32 1 0 0 0)) ;; st=IOERR(1), ulen=1
+          (a/x-jmp "bwa_pub")
+          (a/lbl "bwa_rdnx")
+          (a/bs (list 76 137 232 72 193 224 4 76 3 116 4 48   ;; cur += len
+                      73 255 197))                            ;; r13++
+          (a/x-jmp "bwa_rdlp")
+          (a/lbl "bwa_pub")
+          ;; Mark used slot (8B) and used->idx (2B) dirty, store head into plan[8], call bw_vblk_pub_used.
+          (a/bs (list 15 183 67 122 139 83 84 255 202 33 208  ;; eax = used_idx & (qnum-1)
+                      72 139 115 112 72 141 116 198 4         ;; rsi = qaddr[2] + 4 + eax*8
+                      72 137 223 186 8 0 0 0))
+          (x-call "bw_mark_dirty")
+          (a/bs (list 72 139 115 112 72 131 198 2 72 137 223 186 2 0 0 0))
+          (x-call "bw_mark_dirty")
+          (a/bs (list 72 139 132 36 40 1 0 0 72 137 68 36 8   ;; plan[8] = head ([rsp+296]=256+40)
+                      72 137 223 190 128 0 0 0 72 137 234 72 139 75 32
+                      73 137 224 65 185 40 0 0 0))
+          (a/x-call-sym (get sm "bw_vblk_pub_used"))
+          (a/x-jmp "bwa_qlp")
+          (a/lbl "bwa_bad") (a/bs (list 128 75 72 64))        ;; vb->status |= NEEDS_RESET(64)
+          (a/lbl "bwa_ok") (a/bs (list 49 192))
+          (a/lbl "bwa_ret")
+          (a/bs (list 72 129 196 56 1 0 0 65 95 65 94 65 93 65 92 93 91 195))))
+
+  ;; Emit WarmCpu helpers: warm_msr1, warm_tsc_offset, warm_rdtsc, warm_tsc_probe, warm_state_io,
+  ;; warm_msr_probe, bw_msr_discover, bw_cpu_valid.
+  (def- warm-msr-insns ((sm (map str i64))) -> (list any)
+    (list ;; warm_msr1(fd=edi, req=rsi, idx=edx, val=rcx) -> 0 ok, -1 err
+          ;; sub 40 -> rsp%16==0; [rsp+0..24)=m{nmsrs=1,pad=0,index=idx,res=0,data}
+          (a/lbl "warm_msr1")
+          (a/bs (list 72 131 236 40 199 4 36 1 0 0 0 199 68 36 4 0 0 0 0
+                      137 84 36 8 199 68 36 12 0 0 0 0 72 199 68 36 16 0 0 0 0
+                      72 133 201))
+          (a/x-je "wm1_io")
+          (a/bs (list 72 139 1 72 137 68 36 16))
+          (a/lbl "wm1_io")
+          (a/bs (list 72 137 76 36 24 72 137 226))            ;; save val; rdx = &m
+          (x-call "sys_ioctl")
+          (a/bs (list 72 131 248 1)) (a/x-jne "wm1_e")
+          (a/bs (list 72 139 76 36 24 72 133 201)) (a/x-je "wm1_ok")
+          (a/bs (list 72 139 68 36 16 72 137 1))
+          (a/lbl "wm1_ok") (a/bs (list 49 192 72 131 196 40 195))
+          (a/lbl "wm1_e") (a/bs (list 72 199 192 255 255 255 255 72 131 196 40 195))
+          ;; warm_tsc_offset(fd=edi, req=rsi, off_ptr=rdx) -> 0 ok, <0 err
+          (a/lbl "warm_tsc_offset")
+          (a/bs (list 72 131 236 40 72 199 4 36 0 0 0 0 72 199 68 36 8 0 0 0 0
+                      72 137 84 36 16 72 137 226))            ;; flags=0,group=0,attr=0,addr=off_ptr
+          (x-call "sys_ioctl")
+          (a/bs (list 72 131 196 40 195))
+          ;; warm_rdtsc() -> rax
+          (a/lbl "warm_rdtsc")
+          (a/bs (list 15 174 232 15 49 72 193 226 32 72 9 208 195))
+          ;; warm_tsc_probe(fd=edi, offset=rsi, direct=edx, out_tsc=rcx) -> 1 direct, 0 non-direct, -1 err
+          (a/lbl "warm_tsc_probe")
+          (a/bs (list 83 85 65 84 65 85 72 131 236 24         ;; 4 pushes + sub 24 -> rsp%16==0
+                      137 251 72 137 245 65 137 212 73 137 205)) ;; ebx=fd, rbp=off, r12d=direct, r13=out
+          (x-call "warm_rdtsc") (a/bs (list 72 137 68 36 8))  ;; [rsp+8] = h0
+          (a/bs (list 72 199 4 36 0 0 0 0 137 223))           ;; [rsp+0] = g = 0; edi = fd
+          (a/x-mov-imm32 190 3221794440)                      ;; KVM_GET_MSRS
+          (a/bs (list 186 16 0 0 0 72 137 225))               ;; edx=0x10(TSC), rcx=&g
+          (x-call "warm_msr1")
+          (a/bs (list 72 133 192)) (a/x-jne "wtp_e")
+          (a/bs (list 72 139 4 36 77 133 237)) (a/x-je "wtp_nd")
+          (a/bs (list 73 137 69 0))                           ;; *out_tsc = g
+          (a/lbl "wtp_nd")
+          (a/bs (list 69 133 228)) (a/x-je "wtp_0")
+          (x-call "warm_rdtsc")                               ;; rax = h1
+          (a/bs (list 72 139 84 36 8 72 57 208)) (a/x-jb "wtp_0") ;; h1 < h0
+          (a/bs (list 72 41 208 72 61 64 66 15 0)) (a/x-jae "wtp_0") ;; (h1-h0) >= 1000000
+          (a/bs (list 72 139 12 36 72 41 233 72 41 209 72 57 193)) (a/x-ja "wtp_0") ;; ((g-off)-h0) > (h1-h0)
+          (a/bs (list 184 1 0 0 0 72 131 196 24 65 93 65 92 93 91 195))
+          (a/lbl "wtp_0") (a/bs (list 49 192 72 131 196 24 65 93 65 92 93 91 195))
+          (a/lbl "wtp_e") (a/bs (list 72 199 192 255 255 255 255 72 131 196 24 65 93 65 92 93 91 195))
+          ;; warm_state_io(fd=edi, cpu=rsi, lo=edx, hi=ecx, is_set=r8d, skip_dr0=r9d) -> 0 ok, -1 err
+          (a/lbl "warm_state_io")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 131 236 8 ;; 6 pushes + sub 8 -> rsp%16==0
+                      137 251 72 137 245 65 137 212 65 137 205
+                      69 137 198 69 137 207))                 ;; ebx=fd, rbp=cpu, r12=i, r13=hi, r14=is_set, r15=skip
+          (a/lbl "wsio_lp")
+          (a/bs (list 69 57 236)) (a/x-jge "wsio_ok")
+          (a/bs (list 69 133 255)) (a/x-je "wsio_do")
+          (a/bs (list 65 131 252 3)) (a/x-je "wsio_nx")
+          (a/lbl "wsio_do")
+          (lea-lbl 72 5 "state_tbl")                          ;; 24 bytes/entry: get(8), set(8), off(4), sz(4)
+          (a/bs (list 76 137 225 72 107 201 24 72 1 200       ;; rax = &state_tbl[i]
+                      72 139 48 69 133 246))                  ;; rsi = get
+          (a/x-je "wsio_g")
+          (a/bs (list 72 139 112 8))                          ;; rsi = set
+          (a/lbl "wsio_g")
+          (a/bs (list 139 80 16 72 1 234 137 223))            ;; rdx = cpu + off; edi = fd
+          (x-call "sys_ioctl")
+          (a/bs (list 72 133 192)) (a/x-jne "wsio_e")
+          (a/lbl "wsio_nx")
+          (a/bs (list 65 255 196)) (a/x-jmp "wsio_lp")
+          (a/lbl "wsio_ok") (a/bs (list 49 192 72 131 196 8 65 95 65 94 65 93 65 92 93 91 195))
+          (a/lbl "wsio_e") (a/bs (list 72 199 192 255 255 255 255 72 131 196 8 65 95 65 94 65 93 65 92 93 91 195))
+          ;; warm_msr_probe(vcpu_fd=edi, plan=rsi, idx=edx, req=ecx) -> 0 ok, -1 err
+          (a/lbl "warm_msr_probe")
+          (a/bs (list 83 85 65 84 65 85 72 131 236 24         ;; 4 pushes + sub 24 -> rsp%16==0
+                      137 251 72 137 245 65 137 212 65 137 205)) ;; ebx=fd, rbp=plan, r12d=idx, r13d=req
+          ;; bw_cpu_msr_op(plan, 16392, plan, 16392, 0, idx)
+          (a/bs (list 72 137 239 190 8 64 0 0 72 137 234 185 8 64 0 0 69 49 192 69 137 225))
+          (a/x-call-sym (get sm "bw_cpu_msr_op"))
+          (a/bs (list 72 133 192)) (a/x-jne "wmp_ok")         ;; duplicate in first 13 -> ok
+          (a/bs (list 72 199 4 36 0 0 0 0 137 223))           ;; [rsp]=v=0; edi=fd
+          (a/x-mov-imm32 190 3221794440) (a/bs (list 68 137 226 72 137 225))
+          (x-call "warm_msr1") (a/bs (list 72 133 192)) (a/x-jne "wmp_nf")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 1074310793) ;; KVM_SET_MSRS
+          (a/bs (list 68 137 226 72 137 225))
+          (x-call "warm_msr1") (a/bs (list 72 133 192)) (a/x-jne "wmp_nf")
+          (a/bs (list 139 69 0 61 0 4 0 0)) (a/x-jae "wmp_e") ;; plan->nmsrs >= 1024
+          (a/bs (list 137 194 255 194 137 85 0 72 193 224 4   ;; plan->nmsrs++; rax = old*16
+                      68 137 100 5 8))                        ;; plan->entries[old].index = idx
+          (a/lbl "wmp_ok") (a/bs (list 49 192 72 131 196 24 65 93 65 92 93 91 195))
+          (a/lbl "wmp_nf") (a/bs (list 69 133 237)) (a/x-je "wmp_ok")
+          (a/lbl "wmp_e") (a/bs (list 72 199 192 255 255 255 255 72 131 196 24 65 93 65 92 93 91 195))
+          ;; bw_msr_discover(kvm_fd=edi, vcpu_fd=esi, plan=rdx, calloc_fn=rcx, free_fn=r8)
+          (a/lbl "bw_msr_discover")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 131 236 40 ;; 6 pushes + sub 40 -> rsp%16==0
+                      137 251 137 245 73 137 212 73 137 205 77 137 198)) ;; ebx=kvm, ebp=vcpu, r12=plan, r13=calloc, r14=free
+          ;; Zero plan (16392 B = 2049 qwords)
+          (a/bs (list 76 137 231 49 192 185 1 8 0 0 243 72 171 69 49 255)) ;; r15 = 0
+          (a/lbl "bmd_rlp")
+          (a/bs (list 65 131 255 13)) (a/x-jae "bmd_lst")
+          (lea-lbl 72 5 "req_msrs_tbl")
+          (a/bs (list 66 139 20 184 137 239 76 137 230 185 1 0 0 0)) ;; edx=req[r15], rdi=vcpu, rsi=plan, rcx=1
+          (x-call "warm_msr_probe")
+          (a/bs (list 72 133 192)) (a/x-jne "bmd_err")
+          (a/bs (list 65 255 199)) (a/x-jmp "bmd_rlp")
+          (a/lbl "bmd_lst")
+          (a/bs (list 199 4 36 0 0 0 0 137 223))              ;; hdr.nmsrs=0; edi=kvm_fd
+          (a/x-mov-imm32 190 3221532162) (a/bs (list 72 137 226)) ;; KVM_GET_MSR_INDEX_LIST
+          (x-call "sys_ioctl")
+          (a/bs (list 72 133 192)) (a/x-jge "bmd_nck")
+          (a/bs (list 72 131 248 249)) (a/x-jne "bmd_err")    ;; != -E2BIG (-7)
+          (a/lbl "bmd_nck")
+          (a/bs (list 139 4 36 133 192)) (a/x-je "bmd_err")
+          (a/bs (list 61 0 4 0 0)) (a/x-ja "bmd_err")         ;; hdr.nmsrs > 1024
+          (a/bs (list 137 68 36 8                             ;; save hdr.nmsrs
+                      72 141 52 133 4 0 0 0 191 1 0 0 0 65 255 213)) ;; rdi=1, rsi=4+4*rax; call *r13(calloc)
+          (a/bs (list 72 133 192)) (a/x-je "bmd_err")
+          (a/bs (list 73 137 199 139 84 36 8 65 137 23        ;; r15=list; list->nmsrs=hdr.nmsrs
+                      137 223))
+          (a/x-mov-imm32 190 3221532162) (a/bs (list 76 137 250))
+          (x-call "sys_ioctl")
+          (a/bs (list 72 133 192)) (a/x-jne "bmd_fr_e")
+          (a/bs (list 65 139 7 59 68 36 8)) (a/x-ja "bmd_fr_e") ;; list->nmsrs > hdr.nmsrs
+          (a/bs (list 137 68 36 12 199 68 36 16 0 0 0 0))     ;; [rsp+12]=cnt, [rsp+16]=i=0
+          (a/lbl "bmd_ilp")
+          (a/bs (list 139 68 36 16 59 68 36 12)) (a/x-jae "bmd_fr_ok")
+          (a/bs (list 65 139 84 135 4 131 250 16)) (a/x-je "bmd_inx") ;; idx == TSC(0x10)
+          (a/bs (list 137 208 45 0 0 0 64 61 255 255 255 15)) (x-jbe "bmd_inx") ;; 0x40000000..0x4fffffff
+          (a/bs (list 137 239 76 137 230 49 201))             ;; rdi=vcpu, rsi=plan, rdx=idx, rcx=0
+          (x-call "warm_msr_probe")
+          (a/bs (list 72 133 192)) (a/x-jne "bmd_fr_e")
+          (a/lbl "bmd_inx")
+          (a/bs (list 255 68 36 16)) (a/x-jmp "bmd_ilp")
+          (a/lbl "bmd_fr_ok")
+          (a/bs (list 76 137 255 65 255 214 49 192 72 131 196 40 65 95 65 94 65 93 65 92 93 91 195))
+          (a/lbl "bmd_fr_e")
+          (a/bs (list 76 137 255 65 255 214))
+          (a/lbl "bmd_err")
+          (a/bs (list 72 199 192 255 255 255 255 72 131 196 40 65 95 65 94 65 93 65 92 93 91 195))
+          ;; bw_cpu_valid(cpu=rdi) -> bw_cpu_valid_s(cpu, 17488)
+          (a/lbl "bw_cpu_valid")
+          (a/x-mov-imm32 190 17488) (a/x-jmp-sym (get sm "bw_cpu_valid_s"))))
+
+  ;; Emit bw_cpu_capture, bw_cpu_restore, bw_cpu_dirty_witness, and bw_cpu_verify.
+  (def- warm-cpu-insns ((sm (map str i64))) -> (list any)
+    (list ;; bw_cpu_capture(kvm_fd=edi, vm_fd=esi, vcpu_fd=edx, cpu=rcx, plan=r8, allow_dir=r9d, calloc=[rsp+8])
+          ;; 6 pushes (48B) -> [rsp+56]=calloc; sub 488 -> rsp%16==0; [rsp+544]=calloc
+          ;; Stack: [0..416)=fpu, [416]=offset(8), [424]=vm_fd(4), [428]=allow_dir(4), [432]=pdir(4),
+          ;;        [436]=tda(4), [440]=xsz(4), [448]=xreq(8), [456]=khz(4), [464]=kvm_fd(4)
+          (a/lbl "bw_cpu_capture")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 129 236 232 1 0 0 ;; sub $488, %rsp
+                      137 188 36 208 1 0 0 137 180 36 168 1 0 0          ;; [464]=kvm, [424]=vm
+                      137 211 72 137 205 77 137 196                      ;; ebx=vcpu, rbp=cpu, r12=plan
+                      68 137 140 36 172 1 0 0))                          ;; [428]=allow_dir
+          ;; Check 13 <= plan->nmsrs <= 1024
+          (a/bs (list 65 139 4 36 131 248 13)) (a/x-jb "bcc_e")
+          (a/bs (list 61 0 4 0 0)) (a/x-ja "bcc_e")
+          ;; Check 4 KVM_CHECK_EXTENSION caps (41, 50, 56, 14)
+          (a/bs (list 69 49 237))                             ;; r13 = 0
+          (a/lbl "bcc_clp")
+          (a/bs (list 65 131 253 4)) (a/x-jae "bcc_khz")
+          (lea-lbl 72 5 "caps_tbl")
+          (a/bs (list 66 139 20 168 139 188 36 208 1 0 0))    ;; edx=caps[r13], edi=kvm_fd
+          (a/x-mov-imm32 190 44547)                           ;; KVM_CHECK_EXTENSION
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jle "bcc_e")
+          (a/bs (list 65 255 197)) (a/x-jmp "bcc_clp")
+          (a/lbl "bcc_khz")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 44707) (a/bs (list 49 210)) ;; KVM_GET_TSC_KHZ
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jle "bcc_e")
+          (a/bs (list 137 132 36 200 1 0 0                    ;; [456] = khz
+                      137 223))
+          (a/x-mov-imm32 190 1075359458)                      ;; KVM_GET_DEVICE_ATTR
+          (a/bs (list 72 141 148 36 160 1 0 0))               ;; rdx = &offset ([rsp+416])
+          (x-call "warm_tsc_offset") (a/bs (list 72 133 192)) (a/x-jne "bcc_e")
+          ;; CPUID invariant TSC check (preserve rbx in r14!)
+          (a/bs (list 73 137 222))                            ;; r14 = rbx
+          (a/x-mov-imm32 184 2147483648) (a/bs (list 15 162)) ;; cpuid(0x80000000)
+          (cat (bytes-byte 61) (a/u32le 2147483655)) (a/x-jb "bcc_noinv")
+          (a/x-mov-imm32 184 2147483655) (a/bs (list 15 162)) ;; cpuid(0x80000007)
+          (a/bs (list 193 234 8 131 226 1 35 148 36 172 1 0 0)) ;; edx = allow_dir & ((edx>>8)&1)
+          (a/x-jmp "bcc_invd")
+          (a/lbl "bcc_noinv") (a/bs (list 49 210))
+          (a/lbl "bcc_invd")
+          (a/bs (list 76 137 243 137 148 36 176 1 0 0         ;; restore rbx; [432]=pdir
+                      199 132 36 180 1 0 0 0 0 0 0 133 210))  ;; [436]=tda=0; if (!pdir) skip
+          (a/x-je "bcc_xsv")
+          (a/bs (list 137 223 72 139 180 36 160 1 0 0 186 1 0 0 0 49 201))
+          (x-call "warm_tsc_probe") (a/bs (list 137 132 36 180 1 0 0 133 192)) (a/x-jl "bcc_e")
+          (a/lbl "bcc_xsv")
+          ;; Check KVM_CAP_XSAVE2(208) on vm_fd, fallback to KVM_CAP_XSAVE(55) on kvm_fd
+          (a/bs (list 139 188 36 168 1 0 0)) (a/x-mov-imm32 190 44547) (a/bs (list 186 208 0 0 0))
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jl "bcc_e")
+          (a/bs (list 137 132 36 184 1 0 0))                  ;; [440]=xsz
+          (a/x-mov-imm32 185 2415963812)                      ;; KVM_GET_XSAVE
+          (a/bs (list 133 192)) (a/x-je "bcc_x1")
+          (a/x-mov-imm32 185 2415963855) (a/x-jmp "bcc_xok")  ;; KVM_GET_XSAVE2
+          (a/lbl "bcc_x1")
+          (a/bs (list 139 188 36 208 1 0 0)) (a/x-mov-imm32 190 44547) (a/bs (list 186 55 0 0 0))
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jle "bcc_e")
+          (a/x-mov-imm32 185 2415963812)
+          (a/lbl "bcc_xok")
+          (a/bs (list 72 137 140 36 192 1 0 0                 ;; [448] = xreq
+                      139 132 36 200 1 0 0 137 133 64 4 0 0   ;; cpu->tsc_khz(1088) = khz
+                      72 141 189 72 4 0 0 76 137 230 185 8 64 0 0 243 164 ;; memcpy(cpu->msrs, plan, 16392)
+                      139 132 36 184 1 0 0 186 0 16 0 0 57 208 15 76 194 ;; eax = max(xsz, 4096)
+                      72 137 133 32 4 0 0                     ;; cpu->xsave_size(1056) = rax
+                      72 139 140 36 192 1 0 0 72 137 141 40 4 0 0 ;; cpu->xsave_get(1064) = xreq
+                      72 137 198 191 1 0 0 0 255 148 36 32 2 0 0)) ;; calloc(1, xsave_size) ([rsp+544])
+          (a/bs (list 72 133 192)) (a/x-je "bcc_e")
+          (a/bs (list 72 137 133 24 4 0 0                     ;; cpu->xsave(1048) = rax
+                      137 223 72 137 238 49 210 185 6 0 0 0 69 49 192 69 49 201))
+          (x-call "warm_state_io") (a/bs (list 72 133 192)) (a/x-jne "bcc_e")
+          (a/bs (list 137 223 72 139 180 36 192 1 0 0 72 139 149 24 4 0 0)) ;; ioctl(vcpu, xreq, cpu->xsave)
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jne "bcc_e")
+          ;; Zero fpu (416 B = 52 qwords) and KVM_GET_FPU
+          (a/bs (list 72 137 231 49 192 185 52 0 0 0 243 72 171 137 223))
+          (a/x-mov-imm32 190 2174791308) (a/bs (list 72 137 226))
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jne "bcc_e")
+          ;; Second TSC probe storing cpu->tsc(1080)
+          (a/bs (list 137 223 72 139 180 36 160 1 0 0 139 148 36 176 1 0 0
+                      72 141 141 56 4 0 0))
+          (x-call "warm_tsc_probe") (a/bs (list 133 192)) (a/x-jl "bcc_e")
+          ;; clean_xmm0(1072) = fpu[152]; tsc_direct(1073) = (pdir && tda==1 && tdb==1)
+          (a/bs (list 15 182 148 36 152 0 0 0 136 149 48 4 0 0
+                      131 248 1 15 148 192 131 188 36 180 1 0 0 1 15 148 194
+                      33 208 131 188 36 176 1 0 0 0 15 149 194 33 208
+                      136 133 49 4 0 0
+                      137 223))
+          (a/x-mov-imm32 190 3221794440) (a/bs (list 72 141 149 72 4 0 0)) ;; KVM_GET_MSRS(&cpu->msrs)
+          (x-call "sys_ioctl")
+          (a/bs (list 65 59 4 36)) (a/x-jne "bcc_e")
+          (a/bs (list 72 137 239)) (x-call "bw_cpu_valid")
+          (a/bs (list 72 133 192)) (a/x-je "bcc_e")
+          (a/bs (list 49 192 72 129 196 232 1 0 0 65 95 65 94 65 93 65 92 93 91 195))
+          (a/lbl "bcc_e")
+          (a/bs (list 72 199 192 255 255 255 255 72 129 196 232 1 0 0 65 95 65 94 65 93 65 92 93 91 195))
+          ;; bw_cpu_restore(vcpu_fd=edi, cpu=rsi, tsc_ns=rdx, mono_fn=rcx, fmask=r8d)
+          (a/lbl "bw_cpu_restore")
+          (a/bs (list 83 85 65 84 65 85 65 86 72 131 236 32   ;; 5 pushes + sub 32 -> rsp%16==0
+                      137 251 72 137 245 73 137 212 73 137 205 69 137 198)) ;; ebx=fd, rbp=cpu, r12=tsc_ns, r13=mono, r14=fm
+          (a/bs (list 137 223 72 137 238 49 210 185 2 0 0 0 65 184 1 0 0 0 69 49 201))
+          (x-call "warm_state_io") (a/bs (list 72 133 192)) (a/x-jne "bcr_e")
+          (a/bs (list 65 255 213 73 137 4 36                  ;; *tsc_start_ns = mono_fn()
+                      65 246 198 1)) (a/x-jne "bcr_msrs")     ;; FAULT_TSC?
+          (a/bs (list 128 189 49 4 0 0 0)) (a/x-je "bcr_tind") ;; cpu->tsc_direct == 0
+          (x-call "warm_rdtsc")
+          (a/bs (list 72 139 149 56 4 0 0 72 41 194 72 137 20 36)) ;; off = cpu->tsc - rdtsc
+          (a/x-jmp "bcr_tset")
+          (a/lbl "bcr_tind")
+          (a/bs (list 72 199 4 36 0 0 0 0 72 199 68 36 8 0 0 0 0 137 223))
+          (a/x-mov-imm32 190 1075359458) (a/bs (list 72 137 226))
+          (x-call "warm_tsc_offset") (a/bs (list 72 133 192)) (a/x-jne "bcr_e")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 3221794440)
+          (a/bs (list 186 16 0 0 0 72 141 76 36 8))
+          (x-call "warm_msr1") (a/bs (list 72 133 192)) (a/x-jne "bcr_e")
+          (a/bs (list 72 139 133 56 4 0 0 72 43 68 36 8 72 1 4 36)) ;; off += cpu->tsc - now
+          (a/lbl "bcr_tset")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 1075359457) (a/bs (list 72 137 226))
+          (x-call "warm_tsc_offset") (a/bs (list 72 133 192)) (a/x-jne "bcr_e")
+          (a/lbl "bcr_msrs")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 1074310793) (a/bs (list 72 141 149 72 4 0 0))
+          (x-call "sys_ioctl") (a/bs (list 59 133 72 4 0 0)) (a/x-jne "bcr_e")
+          (a/bs (list 68 137 240 131 224 2 65 137 193         ;; r9d = fmask & 2 (FAULT_DR0)
+                      137 223 72 137 238 186 2 0 0 0 185 5 0 0 0 65 184 1 0 0 0))
+          (x-call "warm_state_io") (a/bs (list 72 133 192)) (a/x-jne "bcr_e")
+          (a/bs (list 65 246 198 4)) (a/x-jne "bcr_mp")       ;; FAULT_XSAVE?
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 1342221989) (a/bs (list 72 139 149 24 4 0 0))
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jne "bcr_e")
+          (a/lbl "bcr_mp")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 1074048665) (a/bs (list 72 141 149 16 4 0 0))
+          (x-call "sys_ioctl")
+          (a/bs (list 72 131 196 32 65 94 65 93 65 92 93 91 195))
+          (a/lbl "bcr_e")
+          (a/bs (list 72 199 192 255 255 255 255 72 131 196 32 65 94 65 93 65 92 93 91 195))))
+
+  ;; Emit bw_cpu_dirty_witness and bw_cpu_verify.
+  (def- warm-verify-insns ((sm (map str i64))) -> (list any)
+    (list ;; bw_cpu_dirty_witness(vcpu_fd=edi, cpu=rsi)
+          ;; 2 pushes + sub 568 -> rsp%16==0; [0..416)=fpu, [416..544)=dbg, [544]=off, [552]=val
+          (a/lbl "bw_cpu_dirty_witness")
+          (a/bs (list 83 85 72 129 236 56 2 0 0 137 251 72 137 245 ;; sub $568; ebx=fd, rbp=cpu
+                      72 137 231 49 192 185 68 0 0 0 243 72 171    ;; zero 544 B (fpu+dbg)
+                      137 223))
+          (a/x-mov-imm32 190 2174791308) (a/bs (list 72 137 226))
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jne "bcd_e")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 2155916961) (a/bs (list 72 141 148 36 160 1 0 0))
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jne "bcd_e")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 1075359458) (a/bs (list 72 141 148 36 32 2 0 0))
+          (x-call "warm_tsc_offset") (a/bs (list 72 133 192)) (a/x-jne "bcd_e")
+          ;; Dirty xmm[0][0], dbg.db[0], offset += 2000 * tsc_khz
+          (a/bs (list 15 182 133 48 4 0 0 52 90 136 132 36 152 0 0 0
+                      72 139 133 8 2 0 0 72 53 96 69 3 0 72 137 132 36 160 1 0 0
+                      139 133 64 4 0 0 72 105 192 208 7 0 0 72 1 132 36 32 2 0 0
+                      137 223))
+          (a/x-mov-imm32 190 1101049485) (a/bs (list 72 137 226))
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jne "bcd_e")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 1082175138) (a/bs (list 72 141 148 36 160 1 0 0))
+          (x-call "sys_ioctl") (a/bs (list 72 133 192)) (a/x-jne "bcd_e")
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 1075359457) (a/bs (list 72 141 148 36 32 2 0 0))
+          (x-call "warm_tsc_offset") (a/bs (list 72 133 192)) (a/x-jne "bcd_e")
+          ;; Find TSC_AUX via bw_cpu_msr_op(&cpu->msrs, 16392, &cpu->msrs, 16392, 3, 0)
+          (a/bs (list 72 141 189 72 4 0 0 190 8 64 0 0 72 137 250 185 8 64 0 0
+                      65 184 3 0 0 0 69 49 201))
+          (a/x-call-sym (get sm "bw_cpu_msr_op"))
+          (a/bs (list 72 133 192)) (a/x-jl "bcd_e")
+          (a/bs (list 72 193 224 4 72 139 140 5 88 4 0 0      ;; rcx = cpu->msrs.entries[i].data (1096+16=1112=0x458)
+                      72 129 241 96 69 3 0 72 137 140 36 40 2 0 0 137 223))
+          (a/x-mov-imm32 190 1074310793) (a/x-mov-imm32 186 3221225731)
+          (a/bs (list 72 141 140 36 40 2 0 0))
+          (x-call "warm_msr1")
+          (a/bs (list 72 129 196 56 2 0 0 93 91 195))
+          (a/lbl "bcd_e")
+          (a/bs (list 72 199 192 255 255 255 255 72 129 196 56 2 0 0 93 91 195))
+          ;; bw_cpu_verify(vcpu_fd=edi, cpu=rsi, tsc_start=rdx, mono=rcx, calloc=r8, free=r9)
+          ;; 6 pushes + sub 16440 (0x4038) -> rsp%16==0; [0..16392)=now, [16392]=tsc, [16400]=calloc, [16408]=free, [16416]=tmp
+          (a/lbl "bw_cpu_verify")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 129 236 56 64 0 0
+                      137 251 72 137 245 73 137 212 73 137 205
+                      76 137 132 36 16 64 0 0 76 137 140 36 24 64 0 0 ;; [16400]=calloc, [16408]=free
+                      72 199 132 36 8 64 0 0 0 0 0 0 137 223))        ;; [16392]=tsc=0
+          (a/x-mov-imm32 190 3221794440) (a/bs (list 186 16 0 0 0 72 141 140 36 8 64 0 0))
+          (x-call "warm_msr1") (a/bs (list 72 133 192)) (a/x-jne "bcv_e")
+          (a/bs (list 65 255 213 76 41 224 49 210             ;; rax = mono() - tsc_start; rdx=0
+                      185 232 3 0 0 72 247 241                ;; rax = elapsed_us = rax / 1000
+                      72 61 64 66 15 0)) (a/x-ja "bcv_e")     ;; > 1000000
+          (a/bs (list 72 131 192 100 139 141 64 4 0 0         ;; (elapsed_us + 100) * tsc_khz / 1000
+                      72 247 225 49 210 185 232 3 0 0 72 247 241
+                      72 139 140 36 8 64 0 0 72 43 141 56 4 0 0 ;; rcx = tsc - cpu->tsc
+                      72 57 193)) (a/x-ja "bcv_e")
+          ;; Invert-copy cpu->msrs -> now, KVM_GET_MSRS(now), compare
+          (a/bs (list 72 141 189 72 4 0 0 190 8 64 0 0 72 137 226 185 8 64 0 0
+                      65 184 1 0 0 0 69 49 201))
+          (a/x-call-sym (get sm "bw_cpu_msr_op"))
+          (a/bs (list 137 223)) (a/x-mov-imm32 190 3221794440) (a/bs (list 72 137 226))
+          (x-call "sys_ioctl") (a/bs (list 59 4 36)) (a/x-jne "bcv_e")
+          (a/bs (list 72 141 189 72 4 0 0 190 8 64 0 0 72 137 226 185 8 64 0 0
+                      65 184 2 0 0 0 69 49 201))
+          (a/x-call-sym (get sm "bw_cpu_msr_op"))
+          (a/bs (list 72 133 192)) (a/x-jne "bcv_e")
+          ;; Loop i=0..6: allocate tmp, ioctl(req, tmp), repe cmpsb, free(tmp)
+          (a/bs (list 69 49 246))                             ;; r14 = i = 0
+          (a/lbl "bcv_lp")
+          (a/bs (list 65 131 254 7)) (a/x-jae "bcv_ok")
+          (a/bs (list 65 131 254 6)) (a/x-je "bcv_x")
+          (lea-lbl 72 5 "state_tbl")
+          (a/bs (list 76 137 241 72 107 201 24 72 1 200       ;; rax = &state_tbl[i]
+                      76 139 32 139 80 16 72 1 234 73 137 213 ;; r12=req, r13=cpu+off
+                      139 112 20))                            ;; rsi=sz
+          (a/x-jmp "bcv_go")
+          (a/lbl "bcv_x")
+          (a/bs (list 76 139 165 40 4 0 0 76 139 173 24 4 0 0 ;; r12=xsave_get, r13=cpu->xsave
+                      72 139 181 32 4 0 0))                   ;; rsi=xsave_size
+          (a/lbl "bcv_go")
+          (a/bs (list 73 137 247 191 1 0 0 0 255 148 36 16 64 0 0)) ;; r15=sz; calloc(1, sz)
+          (a/bs (list 72 133 192)) (a/x-je "bcv_e")
+          (a/bs (list 72 137 132 36 32 64 0 0                 ;; [16416]=tmp
+                      137 223 76 137 230 72 137 194))         ;; ioctl(vcpu, req, tmp)
+          (x-call "sys_ioctl")
+          (a/bs (list 72 133 192)) (a/x-jne "bcv_fe")
+          (a/bs (list 72 139 188 36 32 64 0 0 76 137 238 76 137 249 ;; rdi=tmp, rsi=ref, rcx=sz
+                      49 192 243 166))                        ;; xor eax,eax; repe cmpsb
+          (a/x-jne "bcv_fe")
+          (a/bs (list 72 139 188 36 32 64 0 0 255 148 36 24 64 0 0 ;; free(tmp)
+                      65 255 198)) (a/x-jmp "bcv_lp")
+          (a/lbl "bcv_fe")
+          (a/bs (list 72 139 188 36 32 64 0 0 255 148 36 24 64 0 0))
+          (a/lbl "bcv_e")
+          (a/bs (list 72 199 192 255 255 255 255 72 129 196 56 64 0 0 65 95 65 94 65 93 65 92 93 91 195))
+          (a/lbl "bcv_ok")
+          (a/bs (list 49 192 72 129 196 56 64 0 0 65 95 65 94 65 93 65 92 93 91 195))))
+
+  ;; Emit bw_eputs and bw_elf_prep_hdr (openat/fstat/ehdr/phdrs/PVH-note/non-anchored checks + stderr).
+  (def- elf-prep-insns ((sm (map str i64))) -> (list any)
+    (list ;; bw_eputs(msg=rdi, len=rsi): write message to stderr (fd 2)
+          (a/lbl "bw_eputs")
+          (a/bs (list 72 137 242 72 137 254 191 2 0 0 0 184 1 0 0 0 15 5 195))
+          ;; bw_elf_prep_hdr(path=rdi, eh=rsi, phdrs=rdx, out_entry=rcx, out_fd=r8, out_fsz=r9)
+          ;; 6 pushes + sub 4328 (0x10e8) -> rsp%16==0
+          (a/lbl "bw_elf_prep_hdr")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 129 236 232 16 0 0
+                      73 137 244 73 137 213 73 137 206
+                      76 137 132 36 32 16 0 0 76 137 140 36 40 16 0 0
+                      72 137 254 72 199 199 156 255 255 255))
+          (a/x-mov-imm32 186 526336) (a/bs (list 69 49 210))
+          (a/x-mov-imm32 184 257) (a/bs (list 15 5))
+          (a/bs (list 72 133 192)) (a/x-jge "beh_st")
+          (a/bs (list 72 247 216)) (a/x-jmp "beh_ret")
+          (a/lbl "beh_st")
+          (a/bs (list 137 195 137 199 72 141 180 36 48 16 0 0))
+          (a/x-mov-imm32 184 5) (a/bs (list 15 5))
+          (a/bs (list 72 133 192)) (a/x-jne "beh_e6")
+          (a/bs (list 139 132 36 72 16 0 0 37 0 240 0 0 61 0 128 0 0)) (a/x-jne "beh_e6")
+          (a/bs (list 72 139 172 36 96 16 0 0 72 131 253 64)) (a/x-jl "beh_e6")
+          (a/bs (list 137 223 76 137 230 186 64 0 0 0 49 201))
+          (x-call "bw_pread_exact") (a/bs (list 72 133 192)) (a/x-je "beh_chk")
+          (a/bs (list 184 0 0 0 0)) (a/x-jmp "beh_msg")
+          (a/lbl "beh_chk")
+          (a/bs (list 76 137 231 190 64 0 0 0 72 137 234))
+          (a/x-call-sym (get sm "bw_elf_check_ehdr"))
+          (a/bs (list 72 133 192)) (a/x-je "beh_ph")
+          (a/bs (list 72 131 248 255)) (a/x-je "beh_e2")
+          (a/bs (list 184 2 0 0 0)) (a/x-jmp "beh_msg")
+          (a/lbl "beh_e2") (a/bs (list 184 1 0 0 0)) (a/x-jmp "beh_msg")
+          (a/lbl "beh_ph")
+          (a/bs (list 65 15 183 68 36 56 137 132 36 24 16 0 0
+                      72 107 208 56 137 223 76 137 238 73 139 76 36 32))
+          (x-call "bw_pread_exact") (a/bs (list 72 133 192)) (a/x-je "beh_nt")
+          (a/bs (list 184 3 0 0 0)) (a/x-jmp "beh_msg")
+          (a/lbl "beh_nt")
+          (a/bs (list 72 199 132 36 0 16 0 0 0 0 0 0 72 199 132 36 8 16 0 0 0 0 0 0
+                      69 49 255))
+          (a/lbl "beh_nlp")
+          (a/bs (list 68 59 188 36 24 16 0 0)) (a/x-jae "beh_nd")
+          (a/bs (list 76 137 248 72 107 192 56 76 1 232 131 56 4)) (a/x-jne "beh_nnx")
+          (a/bs (list 72 139 72 8 72 139 80 32 72 57 233)) (a/x-ja "beh_e5")
+          (a/bs (list 72 137 238 72 41 206 72 57 242)) (a/x-ja "beh_e5")
+          (a/bs (list 72 129 250 0 16 0 0)) (a/x-ja "beh_e5")
+          (a/bs (list 72 137 148 36 16 16 0 0
+                      72 139 64 48 72 131 248 8 184 4 0 0 0 186 8 0 0 0 15 68 194
+                      137 132 36 28 16 0 0
+                      137 223 72 137 230 72 139 148 36 16 16 0 0))
+          (x-call "bw_pread_exact") (a/bs (list 72 133 192)) (a/x-jne "beh_e5")
+          (a/bs (list 72 137 231 72 139 180 36 16 16 0 0
+                      72 141 148 36 0 16 0 0 185 16 0 0 0 68 139 132 36 28 16 0 0))
+          (a/x-call-sym (get sm "bw_elf_scan_pvh_note"))
+          (a/bs (list 72 133 192)) (a/x-jne "beh_e5")
+          (a/lbl "beh_nnx") (a/bs (list 65 255 199)) (a/x-jmp "beh_nlp")
+          (a/lbl "beh_nd")
+          (a/bs (list 131 188 36 8 16 0 0 0)) (a/x-je "beh_e5")
+          (a/bs (list 72 139 132 36 0 16 0 0 73 137 6
+                      76 137 239 190 0 14 0 0
+                      139 148 36 24 16 0 0 72 137 233))
+          (a/x-call-sym (get sm "bw_elf_check_phdrs"))
+          (a/bs (list 72 133 192)) (a/x-je "beh_ok")
+          (a/bs (list 72 247 216 72 255 200)) (a/x-jmp "beh_msg")
+          (a/lbl "beh_ok")
+          (a/bs (list 72 139 132 36 32 16 0 0 137 24
+                      72 139 132 36 40 16 0 0 72 137 40
+                      49 192)) (a/x-jmp "beh_ret")
+          (a/lbl "beh_e5") (a/bs (list 184 4 0 0 0)) (a/x-jmp "beh_msg")
+          (a/lbl "beh_e6") (a/bs (list 184 5 0 0 0))
+          (a/lbl "beh_msg")
+          (a/bs (list 72 193 224 6))
+          (lea-lbl 72 61 "elf_msgs_tbl") (a/bs (list 72 1 199 49 246))
+          (a/lbl "beh_sl")
+          (a/bs (list 128 60 55 0)) (a/x-je "beh_sw")
+          (a/bs (list 72 255 198)) (a/x-jmp "beh_sl")
+          (a/lbl "beh_sw")
+          (x-call "bw_eputs")
+          (a/bs (list 137 223)) (a/x-mov-imm32 184 3) (a/bs (list 15 5))
+          (a/bs (list 72 199 192 255 255 255 255))
+          (a/lbl "beh_ret")
+          (a/bs (list 72 129 196 232 16 0 0 65 95 65 94 65 93 65 92 93 91 195))))
+
+  ;; Emit bw_elf_destroy, bw_elf_copy_to_ram, bw_elf_stage_segs, bw_dirty_bitmap_valid, and const tables.
+  (def- elf-pol-insns ((sm (map str i64))) -> (list any)
+    (list ;; bw_elf_destroy(img=rdi, free_fn=rsi): free segs[0..nsegs).data and zero ElfImage(1576 B).
+          (a/lbl "bw_elf_destroy")
+          (a/bs (list 83 85 65 84 72 137 251 72 137 245 69 49 228)) ;; 3 pushes -> rsp%16==0; rbx=img, rbp=free, r12=0
+          (a/lbl "bed_lp")
+          (a/bs (list 76 59 163 8 6 0 0)) (a/x-jae "bed_z")   ;; r12 >= img->nsegs(1544)
+          (a/bs (list 76 137 224 72 107 192 24 72 139 124 3 24 255 213 ;; free(img->segs[r12].data) (8+16=24)
+                      73 255 196)) (a/x-jmp "bed_lp")
+          (a/lbl "bed_z")
+          (a/bs (list 72 137 223 49 192 185 197 0 0 0 243 72 171 ;; zero 1576 B = 197 qwords
+                      65 92 93 91 195))
+          ;; bw_elf_copy_to_ram(img=rdi, ram=rsi): memcpy each non-empty seg into ram + seg.addr.
+          (a/lbl "bw_elf_copy_to_ram")
+          (a/bs (list 83 85 72 137 251 72 137 245 49 210))    ;; rbx=img, rbp=ram, rdx=i=0
+          (a/lbl "bec_lp")
+          (a/bs (list 72 59 147 8 6 0 0)) (a/x-jae "bec_dn")  ;; i >= img->nsegs
+          (a/bs (list 72 137 208 72 107 192 24 72 139 76 3 16 ;; rcx = segs[i].filesz (8+8=16)
+                      72 133 201)) (a/x-je "bec_nx")
+          (a/bs (list 72 139 124 3 8 72 1 239                 ;; rdi = ram + segs[i].addr
+                      72 139 116 3 24 243 164))               ;; rsi = segs[i].data; rep movsb
+          (a/lbl "bec_nx") (a/bs (list 72 255 194)) (a/x-jmp "bec_lp")
+          (a/lbl "bec_dn") (a/bs (list 93 91 195))
+          ;; bw_elf_stage_segs(fd=edi, phdrs=rsi, nph=edx, img=rcx, malloc_fn=r8) -> 0 ok, -1 err
+          ;; 6 pushes + sub 24 -> rsp%16==0; [rsp+0]=ph, [rsp+8]=buf
+          (a/lbl "bw_elf_stage_segs")
+          (a/bs (list 83 85 65 84 65 85 65 86 65 87 72 131 236 24
+                      137 251 72 137 245 65 137 212 73 137 205 77 137 198 69 49 255)) ;; ebx=fd, rbp=phdrs, r12=nph, r13=img, r14=malloc, r15=i
+          (a/lbl "bes_lp")
+          (a/bs (list 69 57 231)) (a/x-jae "bes_ok")
+          (a/bs (list 76 137 248 72 107 192 56 72 1 232       ;; rax = &phdrs[i]
+                      131 56 1)) (a/x-jne "bes_nx")           ;; p_type != PT_LOAD(1)
+          (a/bs (list 72 139 120 32 72 133 255)) (a/x-je "bes_nx") ;; p_filesz == 0
+          (a/bs (list 72 137 4 36 65 255 214                  ;; [rsp]=ph; rax = malloc(p_filesz)
+                      72 137 68 36 8                          ;; [rsp+8]=buf
+                      73 139 141 8 6 0 0                      ;; rcx = img->nsegs (1544 = 0x608)
+                      72 137 202 72 255 194 73 137 149 8 6 0 0 ;; img->nsegs = rcx + 1
+                      72 107 201 24 73 141 84 13 8            ;; rdx = &img->segs[rcx] (img+8+rcx*24)
+                      72 139 52 36                            ;; rsi = ph
+                      72 139 126 24 72 137 58                 ;; seg->addr = ph->p_paddr
+                      72 139 126 32 72 137 122 8              ;; seg->filesz = ph->p_filesz
+                      72 137 66 16                            ;; seg->data = buf
+                      72 133 192)) (a/x-je "bes_e")           ;; !buf -> err
+          (a/bs (list 137 223 72 139 70 32 72 137 194         ;; edi=fd, rdx=ph->p_filesz
+                      72 139 78 8 72 139 116 36 8))           ;; rcx=ph->p_offset, rsi=buf
+          (x-call "bw_pread_exact")
+          (a/bs (list 72 133 192)) (a/x-jne "bes_e")
+          (a/lbl "bes_nx") (a/bs (list 65 255 199)) (a/x-jmp "bes_lp")
+          (a/lbl "bes_ok") (a/bs (list 49 192 72 131 196 24 65 95 65 94 65 93 65 92 93 91 195))
+          (a/lbl "bes_e") (a/bs (list 72 199 192 255 255 255 255 72 131 196 24 65 95 65 94 65 93 65 92 93 91 195))
+          ;; bw_dirty_bitmap_valid(base=rdi, pages=rsi, bits=rdx, words=rcx)
+          (a/lbl "bw_dirty_bitmap_valid")
+          (a/bs (list 72 133 210)) (a/x-jne "bdv_go")
+          (a/bs (list 49 192 195))
+          (a/lbl "bdv_go")
+          ;; Call bw_dirty_bitmap_valid_s(bits=rdi, words*8=rsi, base=rdx, pages=rcx, words=r8)
+          (a/bs (list 73 137 200 72 137 241 72 137 208 72 137 250 ;; r8=words, rcx=pages, rax=bits, rdx=base
+                      72 137 199 76 137 198 72 193 230 3))        ;; rdi=bits, rsi=words*8
+          (a/x-jmp-sym (get sm "bw_dirty_bitmap_valid_s"))
+          ;; bw_snapshot_ram_valid(guest=rdi, clean=rsi, cbytes=rdx)
+          (a/lbl "bw_snapshot_ram_valid")
+          (a/x-jmp-sym (get sm "bw_snapshot_ram_valid_s"))
+          ;; bw_path_arg_valid(path=rdi): pass (path, 2) if non-empty else 0 (safe: NUL is at [0] or [1]).
+          (a/lbl "bw_path_arg_valid")
+          (a/bs (list 72 133 255)) (a/x-je "bpv_0")
+          (a/bs (list 128 63 0)) (a/x-je "bpv_0")
+          (a/bs (list 190 2 0 0 0)) (a/x-jmp-sym (get sm "bw_path_arg_valid_s"))
+          (a/lbl "bpv_0") (a/bs (list 49 192 195))
+          ;; Constant tables inside .text (100% PIC via RIP-relative LEA)
+          (a/lbl "req_msrs_tbl")
+          (bytes-concat (list (a/u32le 27) (a/u32le 372) (a/u32le 373) (a/u32le 374)
+                              (a/u32le 416) (a/u32le 631) (a/u32le 3221225600)
+                              (a/u32le 3221225601) (a/u32le 3221225602) (a/u32le 3221225603)
+                              (a/u32le 3221225604) (a/u32le 3221225730) (a/u32le 3221225731)))
+          (a/lbl "caps_tbl")
+          (bytes-concat (list (a/u32le 41) (a/u32le 50) (a/u32le 56) (a/u32le 14)))
+          (a/lbl "state_tbl")
+          ;; 6 entries x 24 B: get(8), set(8), off(4), sz(4)
+          (bytes-concat (list (a/u64le 2167975555) (a/u64le 1094233732) (a/u32le 144) (a/u32le 312)
+                              (a/u64le 2156965505) (a/u64le 1083223682) (a/u32le 0) (a/u32le 144)
+                              (a/u64le 2151722655) (a/u64le 1077980832) (a/u32le 456) (a/u32le 64)
+                              (a/u64le 2155916961) (a/u64le 1082175138) (a/u32le 520) (a/u32le 128)
+                              (a/u64le 2173218470) (a/u64le 1099476647) (a/u32le 648) (a/u32le 392)
+                              (a/u64le 2147790488) (a/u64le 1074048665) (a/u32le 1040) (a/u32le 4)))
+          (a/lbl "elf_msgs_tbl")
+          (bytes-concat
+            (list (pad64 "kvm_boot: failed to read ELF64 header\n")
+                  (pad64 "kvm_boot: unsupported or invalid ELF64 header\n")
+                  (pad64 "kvm_boot: ELF64 program headers out of bounds\n")
+                  (pad64 "kvm_boot: failed to read ELF64 program headers\n")
+                  (pad64 "kvm_boot: no valid Xen PVH XEN_ELFNOTE_PHYS32_ENTRY note\n")
+                  (pad64 "kvm_boot: invalid kernel file\n")
+                  (pad64 "kvm_boot: ELF64 PT_INTERP/PT_DYNAMIC/PT_TLS not supported\n")
+                  (pad64 "kvm_boot: ELF64 executable PT_GNU_STACK not supported\n")
+                  (pad64 "kvm_boot: ELF64 PT_LOAD filesz > memsz\n")
+                  (pad64 "kvm_boot: ELF64 PT_LOAD has unsupported flags\n")))))
+
+  ;; Emit boot-warm-entry.o for linking with boot-warm-leaves.o into boot-warm-vmm.bin.
+  (def emit-boot-warm-entry-obj ((out-path str)) -> bool !fs
+    (let* ((ext (list "bw_vblk_validate_queue" "bw_vblk_init_s" "bw_vblk_mmio_rd" "bw_vblk_mmio_wr"
+                      "bw_vblk_parse_chain" "bw_vblk_pub_used" "bw_cpu_valid_s" "bw_cpu_msr_op"
+                      "bw_elf_scan_pvh_note" "bw_elf_check_ehdr" "bw_elf_check_phdrs"
+                      "bw_snapshot_ram_valid_s" "bw_path_arg_valid_s" "bw_dirty_bitmap_valid_s"))
+           (sm (build-sym-map ext 2 (map)))
+           (insns (append (hdr-insns)
+                    (append (vblk-sys-insns sm)
+                      (append (vblk-mmio-insns sm)
+                        (append (warm-msr-insns sm)
+                          (append (warm-cpu-insns sm)
+                            (append (warm-verify-insns sm)
+                              (append (elf-prep-insns sm) (elf-pol-insns sm)))))))))
+           (lnk (a/asm-link insns))
+           (tx (str (at lnk 0)))
+           (rt (str (at lnk 1)))
+           (s0 (list (vec "" 0 3 1 0 0) (vec "" 0 0 0 0 0)))
+           (syms (reverse (cons (vec "_start" 1 2 1 0 (len tx)) (push-ext-syms ext s0)))))
+      (a/write-elf-obj out-path tx "" 0 1 ".bss.cold" 0 1 rt syms 2))))
