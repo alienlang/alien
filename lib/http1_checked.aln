@@ -253,26 +253,29 @@
            ((>= (- i start) max-target) -5)
            (t (scan-target-loop buf start (+ i 1) cr max-target (- rem 1))))))))
 
-  ;; Validate `HTTP/1.x SP 3DIGIT SP reason-phrase`; returns `ver * 1000 + status`, `-4`, or `-5`.
+  ;; Validate RFC 9112 Sec. 4 `HTTP-version SP status-code SP [ reason-phrase ]` (recipient
+  ;; leniency allows 12-byte no-SP; encoder emits SP); returns `ver*1000+code`, `-4`, or `-5`.
   (def- validate-status-line ((buf &u8-vec) (pos i64) (cr i64) (flags i64)) -> i64
     (if (< (- cr pos) 8)
       -4
       (let ((ver (validate-http-version buf pos (+ pos 8) flags)))
         (cond
           ((< ver 0) -4)
-          ((< (- cr pos) 13) -5)
-          ((or (not (= (get-u8 buf (+ pos 8)) 32)) (not (= (get-u8 buf (+ pos 12)) 32))) -5)
+          ((< (- cr pos) 12) -5)
+          ((not (= (get-u8 buf (+ pos 8)) 32)) -5)
           (t
            (let ((d0 (get-u8 buf (+ pos 9)))
                  (d1 (get-u8 buf (+ pos 10)))
                  (d2 (get-u8 buf (+ pos 11))))
              (if (or (< d0 49) (> d0 53) (< d1 48) (> d1 57) (< d2 48) (> d2 57))
                -5
-               (let ((code (+ (+ (* (- d0 48) 100) (* (- d1 48) 10)) (- d2 48)))
-                     (rstart (+ pos 13)))
-                 (if (all-fval? buf rstart cr (flag-obs-text? flags))
-                   (+ (* ver 1000) code)
-                   -5)))))))))
+               (let ((code (+ (+ (* (- d0 48) 100) (* (- d1 48) 10)) (- d2 48))))
+                 (cond
+                   ((= (- cr pos) 12) (+ (* ver 1000) code))
+                   ((not (= (get-u8 buf (+ pos 12)) 32)) -5)
+                   ((all-fval? buf (+ pos 13) cr (flag-obs-text? flags))
+                    (+ (* ver 1000) code))
+                   (t -5))))))))))
 
   ;; ==========================================================================
   ;; 4. Zero-Alloc Header Classification, OWS Trimming & Anti-Smuggling Rules

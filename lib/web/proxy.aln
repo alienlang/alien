@@ -1090,9 +1090,9 @@
                    (let* ((plen (len probe)) (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
                      (upstream-read-head fd chunks1 ntail tot1 max-bytes dl-ns)))))))))))
 
-  ;; Status code of an HTTP/1.x status line raw[0..eol) ("HTTP/1.1 " or "HTTP/1.0 ", 3 digits, mandatory SP
-  ;; per RFC 9112 section 4 enforced by http1_checked: empty reason "HTTP/1.1 200 \r\n" is allowed while bare
-  ;; "HTTP/1.1 200\r\n" is rejected with 502; optional CTL-free reason phrase), or -1 when malformed.
+  ;; Status code of an HTTP/1.x status line raw[0..eol) ("HTTP/1.1 " or "HTTP/1.0 ", 3 digits,
+  ;; optional SP + CTL-free reason phrase; bare 12-byte "HTTP/1.x 200\r\n" is accepted per RFC
+  ;; 9112 Sec. 4 recipient leniency and re-serialized with canonical SP), or -1 if malformed.
   (def- resp-status-code ((raw str) (eol i64)) -> i64
     (if (or (fx< eol 12)
             (not (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 ")))
@@ -1109,10 +1109,10 @@
   (def- copy-prefix-u8 ((s str) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i n) dst (copy-prefix-u8 s (fx+ i 1) n (u8-vec-set dst i (byte s i)))))
 
-  ;; Read upstream response heads from pre and fd until a final one, skipping at most left interim 1xx responses
-  ;; (RFC 9110 15.2: 100/103, never 101) inside one header byte budget shared by every head; pre-validates every
-  ;; head fail-closed via Lean-verified http1_checked (allowing HTTP/1.0 + RFC 9110 obs-text while sealing CL+TE
-  ;; smuggling, dup CL/TE, obs-fold, bare CR/LF/CTL, HTTP/1.0 TE, and forbidden 1xx/204 CL/TE).
+  ;; Read upstream heads from pre/fd until a final one, skipping at most left interim 1xx
+  ;; (RFC 9110 15.2: 100/103, never 101) within one shared byte budget; pre-validates each head
+  ;; via http1_checked (allowing HTTP/1.0, obs-text, and RFC 9112 Sec. 4 bare 12-byte status
+  ;; lines while sealing CL+TE, dup CL/TE, obs-fold, bare CR/LF/CTL, H1.0 TE, 1xx/204 CL/TE).
   (def- upstream-read-final-head ((fd i64) (pre str) (budget i64) (left i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
     (let* ((n (len pre)) (hit (string-find pre "\r\n\r\n" 0))
            (hr (cond

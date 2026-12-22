@@ -1646,8 +1646,20 @@
     (chk "ci-multiline-fwd-wire-order" (equal (proxy/clientinfo-client-ip ci-fl) "203.0.113.5"))
     9))
 
-;; Wave 8C http1_checked regressions: CL+TE smuggling, dup CL, obs-fold, HTTP/1.0 TE fail closed (502); HTTP/1.0 OK,
-;; RFC 9110 obs-text in final + 103 interim headers, and empty-reason SP ("200 ") pass while bare "200\r\n" fails (502).
+;; True iff r is Ok with status st, body bytes body, and canonical H1 status-line prefix pfx.
+(def- fwd-ok-h1-p ((r (res/Result wt/WebResp i64)) (st i64) (body str) (pfx str)) -> bool
+  (match r
+    ((res/Ok resp)
+     (and (fx= (wt/webresp-status resp) st)
+          (equal (fwd-body r) body)
+          (match (srv/web-serialize-h1-response resp nil nil)
+            ((res/Ok wire) (string-eq-at wire 0 pfx))
+            (_ nil))))
+    (_ nil)))
+
+;; http1_checked proxy regressions: CL+TE, dup CL, obs-fold, HTTP/1.0 TE, and malformed status
+;; lines fail closed (502); HTTP/1.0, RFC 9110 obs-text, empty-reason SP, and RFC 9112 Sec. 4
+;; bare 12-byte status lines (HTTP/1.0 200, HTTP/1.1 200, 204, 1xx interim) forward cleanly.
 (def- test-http1-checked-cve-regress () -> i64 (!io !actors)
   (let* ((cl-te (fwd-body (fwd-raw "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n" 4096 4096)))
          (dup-cl (fwd-body (fwd-raw "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
@@ -1665,7 +1677,29 @@
                                   "HTTP/1.1 200 OK\r\nX-Title: " want-103-title "\r\nContent-Length: 2\r\n\r\nok")
                              4096 4096))
          (empty-sp (fwd-body (fwd-raw "HTTP/1.1 200 \r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
-         (bare-200 (fwd-body (fwd-raw "HTTP/1.0 200\r\nContent-Length: 2\r\n\r\nok" 4096 4096))))
+         (bare-h10 (fwd-raw "HTTP/1.0 200\r\nContent-Length: 2\r\n\r\nok" 4096 4096))
+         (bare-h11 (fwd-raw "HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nok" 4096 4096))
+         (bare-204 (fwd-raw "HTTP/1.1 204\r\n\r\n" 4096 4096))
+         (bare-100 (fwd-raw
+                     "HTTP/1.1 100\r\n\r\nHTTP/1.1 200\r\nContent-Length: 2\r\n\r\nok"
+                     4096 4096))
+         (bare-103 (fwd-raw
+                     (cat "HTTP/1.1 103\r\nLink: </a.css>; rel=preload\r\n\r\n"
+                          "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                     4096 4096))
+         (bad-nosp (fwd-body
+                     (fwd-raw "HTTP/1.1 200OK\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (bad-tab (fwd-body
+                    (fwd-raw "HTTP/1.1 200\tOK\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (bad-short (fwd-body
+                      (fwd-raw "HTTP/1.1 20\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (bad-100-cl (fwd-body
+                       (fwd-raw (cat "HTTP/1.1 100\r\nContent-Length: 5\r\n\r\n"
+                                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                4096 4096)))
+         (bad-204-cl (fwd-body
+                       (fwd-raw "HTTP/1.1 204\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (bad-101 (fwd-body (fwd-raw "HTTP/1.1 101\r\n\r\n" 4096 4096))))
     (chk "w8c-h1-cl-te-smuggle-502" (equal cl-te "<err 502>"))
     (chk "w8c-h1-dup-cl-502" (equal dup-cl "<err 502>"))
     (chk "w8c-h1-obs-fold-502" (equal obs-f "<err 502>"))
@@ -1684,8 +1718,19 @@
              ((res/Ok resp) (equal (hdr-val (wt/webresp-headers resp) "x-title") want-103-title))
              (_ nil))))
     (chk "w8c-h1-empty-reason-sp-200" (equal empty-sp "ok"))
-    (chk "w8c-h1-bare-status-no-sp-502" (equal bare-200 "<err 502>"))
-    9))
+    (chk "w8c-h1-bare-http10-200" (fwd-ok-h1-p bare-h10 200 "ok" "HTTP/1.1 200 OK\r\n"))
+    (chk "w8c-h1-bare-http11-200" (fwd-ok-h1-p bare-h11 200 "ok" "HTTP/1.1 200 OK\r\n"))
+    (chk "w8c-h1-bare-http11-204"
+      (fwd-ok-h1-p bare-204 204 "" "HTTP/1.1 204 No Content\r\n"))
+    (chk "w8c-h1-bare-100-interim-200" (fwd-ok-h1-p bare-100 200 "ok" "HTTP/1.1 200 OK\r\n"))
+    (chk "w8c-h1-bare-103-interim-200" (fwd-ok-h1-p bare-103 200 "ok" "HTTP/1.1 200 OK\r\n"))
+    (chk "w8c-h1-status-no-sp-reason-502" (equal bad-nosp "<err 502>"))
+    (chk "w8c-h1-status-tab-reason-502" (equal bad-tab "<err 502>"))
+    (chk "w8c-h1-status-short-code-502" (equal bad-short "<err 502>"))
+    (chk "w8c-h1-bare-100-cl-502" (equal bad-100-cl "<err 502>"))
+    (chk "w8c-h1-bare-204-cl-502" (equal bad-204-cl "<err 502>"))
+    (chk "w8c-h1-bare-101-502" (equal bad-101 "<err 502>"))
+    19))
 
 ;; Run all pure unit tests and live ACR loopback tests for web.proxy and web.unified.
 (def main () -> i64 (!io !fs-ro !actors !try)
