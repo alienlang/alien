@@ -1,7 +1,8 @@
 ;;; examples/alienpic/playground/pg_core_selftest.aln -- Pure-Alien (--caps none) unit and
-;;; deterministic parity self-test covering all 10 playground_core.wasm modules: pg_share_codec,
+;;; deterministic parity self-test covering all 14 playground_core.wasm modules: pg_share_codec,
 ;;; pg_editor_core, pg_surface_core, pg_view_tree, pg_engine_core, pg_live_core, pg_os_core, pg_os_ui_core,
-;;; pg_packs_core, and pg_wh_app_core. Returns 42 on pass; raises descriptive error on any mismatch.
+;;; pg_packs_core, pg_wh_app_core, pg_step_kit, pg_os_script, pg_app_script, and pg_ml_worker_core.
+;;; Returns 42 on pass; raises descriptive error on any mismatch.
 
 (import sjson :as j)
 (import str :as s)
@@ -14,6 +15,9 @@
 (import pg_wh_app_core :as wac)
 (import pg_packs_core :as pkc)
 (import pg_surface_core :as suc)
+(import pg_os_script :as oss)
+(import pg_app_script :as aps)
+(import pg_ml_worker_core :as mlw)
 
 ;; Assert predicate ok or fail with message msg.
 (def- ok ((cond-v bool) (msg str)) -> bool
@@ -370,7 +374,60 @@
     (ok (and (fx= (len ops) (fx+ 15 (fx* 3 45))) (equal (str (at (at ops 0) 0)) "gradient")
              (equal (str (at (at ops (fx- (len ops) 1)) 1)) "Mars Live Capture")) "nebula canvas ops")))
 
-;; Pure entrypoint returning 42 when all 10 Pure-Alien Playground core module suites pass.
+;; Run one request through the OS host script machine ("os") or the Workbench flow machine ("app").
+(def- step-m ((which str) (q (map str any))) -> (map str any)
+  (if (equal which "os") (oss/os-script-step q) (aps/app-script-step q)))
+
+;; Resume step machine which with continuation k, host result res, and live view.
+(def- resume ((which str) (k any) (res any) (live (map str any))) -> (map str any)
+  (step-m which (put (put (put (map) "k" k) "res" res) "live" live)))
+
+;; Start script name with args and live view on step machine which.
+(def- start ((which str) (name str) (args (map str any)) (live (map str any))) -> (map str any)
+  (step-m which (put (put (put (map) "name" name) "args" args) "live" live)))
+
+;; Host step vector of step-machine response r as a printable string.
+(def- step-of ((r (map str any))) -> str (j/encode (j/jget-vec r "step" (vec))))
+
+;; Test the resumable OS host scripts, Workbench flows, and the ML worker state machine (Wave 8E).
+(def- test-step-machines () -> bool
+  (let* ((os "os")
+         (ap "app")
+         (live (put (map) "bootId" 1))
+         (g0 (start os "gate_read" (put (put (put (put (map) "dom" "") "raw" "nope") "obj" "o_db") "path" "/dev/db/status") live))
+         (_ (ok (equal (j/jget-str (j/jget-map g0 "result" (map)) "error" "") "ERR_UNKNOWN_DOMAIN: nope") "gate unknown domain"))
+         (g1 (start os "gate_read" (put (put (put (map) "dom" "workbench") "obj" "o_db") "path" "/dev/db/status") live))
+         (_ (ok (equal (step-of g1) "[\"slot\",\"workbench\",\"o_db\",1]") "gate slot step"))
+         (g2 (resume os (get g1 "k") "" live))
+         (_ (ok (equal (j/jget-str (j/jget-map g2 "result" (map)) "error" "") "ERR_REVOKED: workbench has no valid R slot on o_db")
+                "gate revoked fail-closed"))
+         (sh0 (start os "shell" (put (map) "line" "help") live))
+         (sh1 (resume os (get sh0 "k") (map) live))
+         (_ (ok (and (equal (step-of sh0) "[\"snap\"]")
+                     (s/starts-with (j/jget-str (j/jget-map sh1 "result" (map)) "output" "") "AlienOS Playground Shell")) "shell help"))
+         (cr (start os "crash_dom" (put (map) "dom" "kernel") live))
+         (_ (ok (equal (j/jget-str (j/jget-map cr "result" (map)) "error" "") "ERR_NOT_CRASHABLE: kernel is a protected core domain")
+                "protected domain crash refused"))
+         (_ (ok (not (j/jget-bool (start os "nope" (map) live) "ok" t)) "unknown os script fails closed"))
+         (st0 (put (put (put (map) "bootId" 3) "workerGen" 2) "modelGen" 5))
+         (m0 (mlw/mlw-step (put (put (map) "S" st0) "msg" (put (map) "type" "NOPE"))))
+         (_ (ok (and (equal (j/jget-str (j/jget-map m0 "reply" (map)) "error" "") "Unknown ML message: NOPE")
+                     (fx= (j/jget-int (j/jget-map m0 "reply" (map)) "ms" 1) 0)) "ml worker unknown message"))
+         (m1 (mlw/mlw-step (put (put (map) "S" st0) "msg" (put (put (map) "type" "EVAL_SPLIT") "expectBootId" 9))))
+         (_ (ok (equal (j/jget-str (j/jget-map m1 "reply" (map)) "error" "") "Eval aborted: stale OS boot ID.") "ml worker boot fence"))
+         (m2 (mlw/mlw-step (put (put (map) "S" st0) "msg" (put (put (map) "type" "PREPARE_STAGED") "expectWorkerGen" 2))))
+         (_ (ok (equal (j/jget-str (j/jget-map m2 "reply" (map)) "error" "") "Prepare rejected: staged checkpoint was superseded or discarded.")
+                "ml worker staged fence"))
+         (e0 (start ap "ml_eval" (put (put (map) "prefix" "P") "rows" 0) (put (map) "same" (j/json-true))))
+         (e1 (resume ap (get e0 "k") (put (map) "ok" (j/json-true)) (put (map) "same" (j/json-true))))
+         (_ (ok (equal (step-of e1) "[\"metrics\",\"P (click Eval to score validation split)\",false]") "ml eval empty split"))
+         (wl (put (map) "whReady" (j/json-true)))
+         (w0 (start ap "apply_tab" (put (put (map) "tab" "wh") "framed" (j/json-false)) wl))
+         (w3 (resume ap (get (resume ap (get (resume ap (get w0 "k") nil wl) "k") nil wl) "k") nil wl))
+         (w4 (resume ap (get w3 "k") (put (map) "res" (put (put (map) "ok" (j/json-true)) "ms" 5.55)) wl)))
+    (ok (equal (j/encode (at (j/jget-vec w4 "step" (vec)) 3)) "\"5.5 ms\"") "exact toFixed(1) ms metrics")))
+
+;; Pure entrypoint returning 42 when all 14 Pure-Alien Playground core module suites pass.
 (def main () -> i64
   (test-share)
   (test-editor)
@@ -380,4 +437,5 @@
   (test-round2)
   (test-surface)
   (test-view-trees)
+  (test-step-machines)
   42)

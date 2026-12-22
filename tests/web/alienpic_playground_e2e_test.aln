@@ -1589,20 +1589,19 @@
              "  const hostCopy = path.join(tmpDir, 'os_host_copy.mjs');\n"
              "  const rtUrl = pathToFileURL(d + '/playground_wasm_rt.mjs').href;\n"
              "  const brUrl = pathToFileURL(d + '/playground_core_bridge.mjs').href;\n"
-             "  fs.writeFileSync(stubPath, `import { pgCoreCall as real } from '${brUrl}'; export let failOps = new Set(); export function pgCoreCall(op, p, c) { if (failOps.has(op)) return { ok: false, error: 'injected_fail:' + op }; return real(op, p, c); }`);\n"
+             "  fs.writeFileSync(stubPath, `import { pgCoreCall as real } from '${brUrl}'; export * from '${brUrl}'; export let failOps = new Set(); export function pgCoreCall(op, p, c) { if (failOps.has(op)) return { ok: false, error: 'injected_fail:' + op }; return real(op, p, c); }`);\n"
              "  const src = fs.readFileSync(d + '/playground_os_host.mjs', 'utf8')\n"
              "    .replace('./playground_wasm_rt.mjs', rtUrl).replace('./playground_core_bridge.mjs', './stub_bridge.mjs');\n"
              "  fs.writeFileSync(hostCopy, src);\n"
              "  const stub = await import(pathToFileURL(stubPath).href);\n"
              "  const osh2 = await import(pathToFileURL(hostCopy).href);\n"
              "  const h2 = await osh2.createAlienOsHost({ osWasmBytes: osBytes });\n"
-             "  stub.failOps.add('os_plan_restore');\n"
+             "  stub.failOps.add('os_script');\n"
              "  const badRst = h2.restoreDefaults();\n"
-             "  assert.equal(badRst.ok, false); assert.match(badRst.error, /injected_fail:os_plan_restore/);\n"
+             "  assert.equal(badRst.ok, false); assert.match(badRst.error, /injected_fail:os_script/);\n"
              "  stub.failOps.clear();\n"
              "  const sDb = h2.findSlot('workbench', 'o_db', osh2.OS_W);\n"
              "  assert.equal(h2.revokeSlot(sDb).ok, true);\n"
-             "  stub.failOps.add('os_plan_re_revokes');\n"
              "  const origInst = WebAssembly.Instance; let trapNext = false;\n"
              "  WebAssembly.Instance = function(...a) { const inst = new origInst(...a); const e = inst.exports; const w = { ...e, os_k_exec: (...x) => { if (trapNext) { trapNext = false; throw new WebAssembly.RuntimeError('trap'); } return e.os_k_exec(...x); } }; return { exports: w }; };\n"
              "  try {\n"
@@ -1610,7 +1609,7 @@
              "    stub.failOps.clear();\n"
              "    const s3 = h3.findSlot('workbench', 'o_db', osh2.OS_W);\n"
              "    assert.equal(h3.revokeSlot(s3).ok, true);\n"
-             "    stub.failOps.add('os_plan_re_revokes');\n"
+             "    stub.failOps.add('os_script');\n"
              "    trapNext = true;\n"
              "    const tr = h3.execAs('shell', 'clock_ns', []);\n"
              "    assert.equal(tr.ok, false); assert.equal(tr.faulted, true); assert.equal(h3.getWasmStats().kernelFaulted, true);\n"
@@ -1650,7 +1649,7 @@
              "try {\n"
              "  const st2 = path.join(tmpDir2, 'stub_eng_br.mjs'), engCopy = path.join(tmpDir2, 'eng_copy.mjs');\n"
              "  const rtU = pathToFileURL(d + '/playground_wasm_rt.mjs').href, brU = pathToFileURL(d + '/playground_core_bridge.mjs').href;\n"
-             "  fs.writeFileSync(st2, `import { pgCoreCall as real } from '${brU}'; export function pgCoreCall(op, p, c) { if (op === 'engine_postcheck') throw new Error('postcheck_boom'); return real(op, p, c); }`);\n"
+             "  fs.writeFileSync(st2, `import { pgCoreCall as real } from '${brU}'; export * from '${brU}'; export function pgCoreCall(op, p, c) { if (op === 'engine_postcheck') throw new Error('postcheck_boom'); return real(op, p, c); }`);\n"
              "  fs.writeFileSync(engCopy, fs.readFileSync(d + '/playground_engine.mjs', 'utf8').replace('./playground_wasm_rt.mjs', rtU).replace('./playground_core_bridge.mjs', './stub_eng_br.mjs'));\n"
              "  const eng2 = await import(pathToFileURL(engCopy).href);\n"
              "  const e5 = await eng2.createPlaygroundEngine({ compilerWasmBytes: cWasm, backendWasmBytes: bWasm });\n"
@@ -1949,6 +1948,7 @@
          (_ (verify-pg-core-wasm-regressions js-bin dist))
          (_ (verify-wave6b-r2-regressions js-bin dist))
          (_ (verify-alien-h-toggle js-bin dist))
+         (_ (run-ah-js js-bin dist (pgb/w8e-regress-script) "W8E_STEP_MACHINES_OK"))
          (par-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_ml_feature_parity.json")) "alienpic_ml_feature_parity.json parse failed"))
          (ood-v (decode-json (read-file (sh/path-join root "tests/web/alienpic_llm_ood_prompts.json")) "alienpic_llm_ood_prompts.json parse failed"))
          (ood-tcs (j/jget-vec ood-v "prompts" (vec)))
