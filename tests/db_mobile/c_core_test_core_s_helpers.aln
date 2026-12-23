@@ -6,7 +6,7 @@
 ;;; generated C shim (walker bridge, plus the independent legacy C oracle for load and persist; the rotate-walk and
 ;;; open-scan oracles are Pure Alien in their drivers), then its mutant check. Section 11 adds the durable reply
 ;;; transition matrix (c_core_durable_suite.aln) and rotation retry injections in the real-engine driver.
-;;; Section 12 checks vector heap admission and export reservations (c_core_vec_reserve_suite.aln).
+;;; Section 12 checks vector heap admission, export reservations and receipt commits (c_core_vec_reserve_suite.aln).
 
 (module c_core_test_core_s_helpers
   (import sh :as sh)
@@ -652,27 +652,101 @@
          "  (adm_store_vec_unlink_staged)(h, name);\n}\n"
          "static bool check_reopen_oom(AdmDbHandle *h, const char *path) {\n"
          "  AdmShell *sh = h->shell;\n"
-         "  uint64_t base = adm_shell_reserved_bytes(sh), keep = 0, res = 0;\n"
+         "  uint64_t base = adm_shell_reserved_bytes(sh);\n"
          "  int64_t bres[2];\n"
          "  if (!adm_s_vec_heap_budget_check(256, 1048576, (int64_t)h->reserved_bytes,\n"
          "                                   (int64_t)h->vec_heap_retained_bytes, bres)) return false;\n"
-         "  ExtVecReopenArg rarg = {0};\n"
-         "  int mfd = open(path, O_RDONLY);\n"
-         "  if (mfd < 0) return false;\n"
          "  char stage[96] = \"oom-stage\";\n"
-         "  uint8_t meta[8] = {0};\n"
+         "  ExtVecArg a = { .db=h, .sid=1, .file_size=256, .stage_name=stage, .fd=open(path, O_RDONLY) };\n"
+         "  if (a.fd < 0) return false;\n"
          "  sh->process_mem_budget = base + (uint64_t)bres[1];\n"
          "  oom_room = (uint64_t)bres[1];\n"
          "  oom_sh = sh;\n"
-         "  int rc = vec_reopen_try_heap_locked(h, &rarg, &mfd, 1, 256, 1048576, meta, 8, stage, &keep, &res);\n"
+         "  int rc = vec_reopen_try_heap_locked(&a, 1048576);\n"
          "  oom_sh = NULL;\n"
-         "  return rc == ADM_ERR_CAPACITY_EXCEEDED && oom_cleanups == 2 && !oom_denied && mfd == -1 && !stage[0] &&\n"
+         "  return rc == ADM_ERR_CAPACITY_EXCEEDED && oom_cleanups == 2 && !oom_denied && a.fd == -1 && !stage[0] &&\n"
          "         adm_shell_reserved_bytes(sh) == base;\n}\n"))
+
+  ;; Drive the real direct R1 callback and parser with distinct rebuild counters, an explicit abort,
+  ;; a zero-shard heap receipt, and a malformed body carrying a valid CRC.
+  (def- vec-commit-probe () -> str
+    (cat "static bool check_heap_full(AdmDbHandle *h) {\n"
+         "  char stage[96] = {0};\n"
+         "  ExtVecArg a = { .db=h, .sid=449, .file_size=256, .stage_name=stage, .fd=-1 };\n"
+         "  return vec_reopen_try_heap_locked(&a, 1048576) == ADM_ERR_CAPACITY_EXCEEDED && !a.held;\n}\n"
+         "static int64_t rebuild_reply(int64_t eh, int64_t sid, void *dst, int64_t cap) {\n"
+         "  if (eh != 1 || sid != 2) return -1;\n"
+         "  return mock_r1_reopen_ok(eh, NULL, 0, NULL, 0, dst, cap);\n}\n"
+         "static bool check_vec_commit(AdmDbHandle *h) {\n"
+         "  AdmShell *sh = h->shell;\n"
+         "  uint32_t shards = 9;\n"
+         "  uint64_t live = 9;\n"
+         "  sh->r1_vec_rebuild = rebuild_reply;\n"
+         "  if (adm_db_vec_rebuild(h, 3, &shards, &live) != ADM_ERR_BAD_ARG || shards || live ||\n"
+         "      atomic_load(&h->state) != ADM_DB_LIVE || h->vec_heap_count != 448) return false;\n"
+         "  if (adm_db_vec_rebuild(h, 2, &shards, &live) != ADM_OK || shards != 42 || live != 1 ||\n"
+         "      h->vec_heap_count != 447) return false;\n"
+         "  uint64_t base = adm_shell_reserved_bytes(sh);\n"
+         "  ExtVecArg a = { .db=h, .sid=3, .held=99 };\n"
+         "  if (admit_reserve(sh, 0, 99, 0, false) != ADM_OK) return false;\n"
+         "  if (mock_r1_reopen_ok(1, NULL, 0, NULL, 0, a.rbuf, sizeof(a.rbuf)) != 48) return false;\n"
+         "  wr_i64le(a.rbuf + 22, 0);\n"
+         "  wr_i64le(a.rbuf + 31, 0);\n"
+         "  wr_u32le(a.rbuf + 44, adm_crc32c(a.rbuf, 44));\n"
+         "  if (vec_classify_admr_reply(sh, &a, 48) || vec_commit_locked(&a, NULL, NULL) != ADM_OK ||\n"
+         "      h->vec_heap_count != 446 || adm_shell_reserved_bytes(sh) != base - 64) return false;\n"
+         "  base = adm_shell_reserved_bytes(sh);\n"
+         "  if (admit_reserve(sh, 0, 99, 0, false) != ADM_OK) return false;\n"
+         "  a.sid = 4;\n"
+         "  a.rbuf[39] = 0;\n"
+         "  wr_u32le(a.rbuf + 44, adm_crc32c(a.rbuf, 44));\n"
+         "  if (vec_classify_admr_reply(sh, &a, 48) ||\n"
+         "      vec_commit_locked(&a, NULL, NULL) != ADM_ERR_UNKNOWN_OUTCOME ||\n"
+         "      !h->store_h.poisoned || atomic_load(&h->state) != ADM_DB_POISONED ||\n"
+         "      h->vec_heap_count != 446 || adm_shell_reserved_bytes(sh) != base) return false;\n"
+         "  return check_bad_retirement(sh, 0) && check_bad_retirement(sh, 1) &&\n"
+         "         check_bad_retirement(sh, 2) && check_bad_retirement(sh, 3);\n}\n"))
+
+  ;; Missing or cross-SID retirement and impossible zero-shard counts must preserve the old token.
+  ;; For a malformed reopen, keep the new token for teardown or refund precisely the new heap hold.
+  (def- vec-retire-probe () -> str
+    (cat "static bool check_bad_retirement(AdmShell *sh, int fault) {\n"
+         "  AdmMappedSegEntry rows[2] = {0};\n"
+         "  AdmDbHandle db = { .shell=sh, .mapped_segs=rows, .mapped_seg_cap=2 };\n"
+         "  atomic_init(&db.state, ADM_DB_LIVE);\n"
+         "  atomic_init(&db.mapped_seg_count, 0);\n"
+         "  uint8_t kind = ADM_MAP_KIND_VEC_IMPORT_EXTERNAL;\n"
+         "  if (!db_record_mapped_entry(&db, kind, \"imp-1\", NULL, 7, 256, 17)) return false;\n"
+         "  ExtVecArg a = { .db=&db, .sid=fault ? 8 : 7, .out_slot_tok=18, .map_kind=kind,\n"
+         "                  .imp_id=\"imp-2\", .file_size=256 };\n"
+         "  if (mock_r1_reopen_ok(1, NULL, 0, NULL, 0, a.rbuf, sizeof(a.rbuf)) != 48) return false;\n"
+         "  uint64_t base = adm_shell_reserved_bytes(sh);\n"
+         "  size_t n = 48;\n"
+         "  if (fault == 1) {\n"
+         "    n += 5;\n"
+         "    wr_u32le(a.rbuf + 8, (uint32_t)n);\n"
+         "    wr_u32le(a.rbuf + 40, 5);\n"
+         "    memcpy(a.rbuf + 44, \"imp-1\", 5);\n"
+         "  }\n"
+         "  if (fault >= 2) wr_i64le(a.rbuf + 31, 0);\n"
+         "  if (fault == 3) {\n"
+         "    if (admit_reserve(sh, 0, 99, 0, false) != ADM_OK) return false;\n"
+         "    a.out_slot_tok = 0;\n"
+         "    a.held = 99;\n"
+         "  }\n"
+         "  wr_u32le(a.rbuf + n - 4, adm_crc32c(a.rbuf, n - 4));\n"
+         "  int64_t live = -1, shards = -1;\n"
+         "  return !vec_classify_admr_reply(sh, &a, (int64_t)n) &&\n"
+         "         vec_commit_locked(&a, &live, &shards) == ADM_ERR_UNKNOWN_OUTCOME &&\n"
+         "         atomic_load(&db.state) == ADM_DB_POISONED && db.store_h.poisoned &&\n"
+         "         live == -1 && shards == -1 && adm_shell_reserved_bytes(sh) == base &&\n"
+         "         atomic_load(&db.mapped_seg_count) == (fault == 3 ? 1u : 2u) &&\n"
+         "         rows[0].slot_tok == 17 && rows[1].slot_tok == a.out_slot_tok;\n}\n"))
 
   ;; Inject short R1 replies into the 448-SID C-ABI fixture. Verify the actual cap and reservation
   ;; on each dispatch, the one-retry limit, no commit on error and an exact refund after every outcome.
   (def vec-export-probe () -> str
-    (cat (vec-oom-probe)
+    (cat (vec-oom-probe) (vec-retire-probe) (vec-commit-probe)
          "static int exports, repeat_short;\n"
          "static int64_t export_probe(int64_t h, int64_t sid, void *dst, int64_t cap) {\n"
          "  if (h != 1 || sid != 2 || ++exports > 2 || cap != (exports == 1 ? 64 : 128)) return -1;\n"
@@ -702,6 +776,42 @@
   ;; Name the precise first failed oracle edge, including the matrix it belongs to.
   (def- vec-mut ((kind str) (before str) (after str) (id i64)) -> (vec str)
     (vec before after (cat "[FAIL] core_s vector " kind " edge " (str id))))
+
+  ;; Pin every resource action and guard to its first failing receipt, including both output lanes.
+  (def- commit-mutants () -> (list (vec str))
+    (list (vec-mut "commit" "(if (> tok 0) 3 1)" "1" 1)
+          (vec-mut "commit" "(if (> held 0) 32 0)" "0" 2)
+          (vec-mut "commit" "(if (> tok 0) 3 1)" "(if (> tok 0) 2 1)" 1)
+          (vec-mut "commit" "(if (= b 0) 12 10)" "(if (= b 0) 12 8)" 5)
+          (vec-mut "commit" "(if (= b 0) 12 10)" "(if (= b 0) 8 10)" 6)
+          (vec-mut "commit" "(if (= b 0) 40 16)" "(if (= b 0) 40 8)" 7)
+          (vec-mut "commit" "(if (= b 0) 40 16)" "(if (= b 0) 8 16)" 8)
+          (vec-mut "commit" "(if (> n 0) 64 0)" "(if (> n 1) 64 0)" 6)
+          (vec-mut "commit" "(if (> n 0) 64 0)" "64" 5)
+          (vec-mut "commit" "(bit-or retire 8)" "retire" 9)
+          (vec-mut "commit" "(ptr-put-i64! rv 0 b)" "(ptr-put-i64! rv 0 a)" 9)
+          (vec-mut "commit" "(ptr-put-i64! rv 1 a)" "(ptr-put-i64! rv 1 b)" 9)
+          (vec-mut "commit" "(ptr-put-i64! rv 1 a)" "(ptr-put-i64! rv 2 a)" 9)
+          (vec-mut "commit" "(> b 1) (and (= b 0)" "(> b 2) (and (= b 0)" 11)
+          (vec-mut "commit" "(and (= b 0) (!= a 0))" "(and (= b 0) (< a 0))" 27)
+          (vec-mut "commit" "(and (= b 0) (!= a 0))" "(and (= b 0) (!= a 0) (> tok 0))" 28)
+          (vec-mut "commit" "(and (= tok 0) (= held 0))" "(< tok 0)" 12)
+          (vec-mut "commit" "(and (> tok 0) (> held 0))" "(< held 0)" 13)
+          (vec-mut "commit" "(> a 4294967295)" "(>= a 4294967295)" 9)
+          (vec-mut "commit" "(> a 4294967295)" "(> a 4294967296)" 14)
+          (vec-mut "commit" "(or (!= a 1) (!= b 0))" "(!= b 0)" 15)
+          (vec-mut "commit" "(or (!= a 1) (!= b 0))" "(!= a 1)" 16)
+          (vec-mut "commit" "(or (!= tok 0) (!= held 0))" "(!= held 0)" 17)
+          (vec-mut "commit" "(or (!= tok 0) (!= held 0))" "(!= tok 0)" 18)
+          (vec-mut "commit" "(u> mode 2)" "(u> mode 3)" 19)
+          (vec-mut "commit" "(u> mode 2)" "(> mode 2)" 20)
+          (vec-mut "commit" "(< tok 0) (< held 0)" "(< held 0)" 21)
+          (vec-mut "commit" "(< tok 0) (< held 0)" "(< tok 0)" 22)
+          (vec-mut "commit" "(< a 0) (< b 0) (u>= n 96)" "(< b 0) (u>= n 96)" 23)
+          (vec-mut "commit" "(< a 0) (< b 0) (u>= n 96)" "(< a 0) (u>= n 96)" 24)
+          (vec-mut "commit" "(u>= n 96)" "(>= n 96)" 25)
+          (vec-mut "commit" "(u>= n 96)" "(u> n 96)" 26)
+          (vec-mut "commit" "(u>= n 96)" "(u>= n 95)" 7)))
 
   ;; Exercise full-table fallback, replacement, stride and guards, then retry precedence and exact refunds.
   (def- vec-mutants () -> (list (vec str))
@@ -1004,7 +1114,8 @@
                  (run-core-s-walk-check root wd cc tgt
                                         (vec "vector" "core_s_vector" "tests/db_mobile/c_core_vec_reserve_suite.aln"
                                              "#include \"adm_leaf_s.h\"\n#include \"adm_core_s.h\"\n" nil
-                                             "[PASS] adm_core_s vector differential" "Section 12" (vec-mutants)))
+                                             "[PASS] adm_core_s vector differential" "Section 12"
+                                             (append (commit-mutants) (vec-mutants))))
                  r5)))
       (if (fx= r6 0) (run-core-s-persist-wipe-check root wd cc) r6)))
 
