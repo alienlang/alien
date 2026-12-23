@@ -187,32 +187,20 @@
           (cons nil (cons (car (cdr r)) (cdr (cdr (cdr r)))))
           (stream-wh-weights-loop in-fd out-fd sl (car (cdr (cdr r))) (cdr ts) (cdr (cdr (cdr r))))))))
 
-  ;; Publish validated Whisper streaming layout to an exclusive sibling temp file, patch XXH64 at offset 56,
-  ;; verify exact file size, close, and atomically rename to `out-path`.
+  ;; Publish validated Whisper streaming layout to sibling temp file, patch XXH64, verify size, and rename.
   (def- write-stream-whisper-ampk ((in-fd i64) (out-path str) (sl ps/WhStreamLayout)) -> (pair bool str) (!fs !fs-ro)
     (let* ((op (io/open-sibling-tmp out-path 0)) (out-fd (car op)) (tmp (cdr op)))
       (if (fx< out-fd 0)
         (cons nil (cat "failed to create sibling temp file for: " out-path))
-        (let* ((pref (ps/whstreamlayout-prefix sl))
-               (w0 (io/pwrite-exact out-fd 0 pref)))
-          (if (not (fx= w0 0))
+        (let ((pref (ps/whstreamlayout-prefix sl)))
+          (if (not (fx= (io/pwrite-exact out-fd 0 pref) 0))
             (io/abort-tmp out-fd tmp "fd-pwrite failed on Whisper AMPK prefix")
             (let* ((st0 (io/xxh-update (io/xxh-init) pref))
                    (wr (stream-wh-weights-loop in-fd out-fd sl 0 (ps/whstreamlayout-tasks sl) st0)))
               (if (not (car wr))
                 (io/abort-tmp out-fd tmp (car (cdr wr)))
-                (let* ((dig (io/xxh-final (cdr (cdr wr))))
-                       (wp (io/pwrite-exact out-fd 56 dig))
-                       (fsz (fd-size out-fd)))
-                  (cond
-                    ((not (fx= wp 0)) (io/abort-tmp out-fd tmp "fd-pwrite failed patching Whisper XXH64"))
-                    ((not (fx= fsz (ps/whstreamlayout-file-size sl)))
-                     (io/abort-tmp out-fd tmp "output Whisper AMPK file size mismatch before publish"))
-                    ((not (fx= (fd-close out-fd) 0))
-                     (progn (sys-unlink tmp) (cons nil "fd-close failed on output Whisper AMPK")))
-                    ((not (sys-rename tmp out-path))
-                     (progn (sys-unlink tmp) (cons nil "atomic rename failed publishing Whisper AMPK")))
-                    (t (cons t "")))))))))))
+                (io/finish-stream-ampk out-fd tmp out-path (cdr (cdr wr))
+                                       (ps/whstreamlayout-file-size sl) "Whisper "))))))))
 
   ;; Inner streaming Whisper driver with open `in-fd`.
   (def- pack-whisper-from-fd ((in-fd i64) (out-path str) (wmode i64) (kv-fmt i64)
@@ -230,25 +218,11 @@
                 (cons nil (car (cdr lr)))
                 (write-stream-whisper-ampk in-fd out-path sl))))))))
 
-  ;; Stream-pack an on-disk Whisper ggml checkpoint (F32, F16, or Q8_0; English-only or multilingual; tiny through
-  ;; large-v3-turbo with emb <= 2048, including > 64 MiB individual tensors and multi-span > 1 GiB models) directly
-  ;; to `out-path` via bounded <= 8 MiB chunk/tile `fd-pread`/`fd-pwrite`, streaming XXH64, and atomic `sys-rename`.
+  ;; Stream-pack an on-disk Whisper ggml checkpoint to out-path via bounded <= 8 MiB I/O, XXH64, and atomic rename.
   (def pack-ggml-whisper-file ((in-path str) (out-path str) (wmode i64) (kv-fmt i64)
                                (p-cap i64) (max-threads i64) (audio-window i64)) -> (pair bool str) (!fs !fs-ro)
-    (let ((in-lst (sys-lstat in-path)) (out-lst (sys-lstat out-path)))
-      (cond
-        ((equal out-path "")
-         (cons nil "output AMPK path is empty"))
-        ((not (io/regular-stat-p in-lst))
-         (cons nil (cat "input Whisper ggml is not a regular file: " in-path)))
-        ((io/dir-stat-p out-lst)
-         (cons nil (cat "output AMPK path is a directory: " out-path)))
-        ((and (not (null out-lst)) (not (io/regular-stat-p out-lst)))
-         (cons nil (cat "output AMPK path is not a regular file (symlink or special file refused): " out-path)))
-        ((io/same-canon-path-p in-path out-path)
-         (cons nil "input and output paths refer to the same file"))
-        (t (let ((in-fd (fd-open in-path 64 0)))
-             (if (fx< in-fd 0)
-               (cons nil (cat "failed to open input Whisper ggml (symlink or permission refused): " in-path))
-               (let ((res (pack-whisper-from-fd in-fd out-path wmode kv-fmt p-cap max-threads audio-window)))
-                 (progn (fd-close in-fd) res)))))))))
+    (let ((op (io/open-pack-input in-path out-path "Whisper ggml" " (symlink or permission refused)")))
+      (if (fx< (car op) 0)
+        (cons nil (cdr op))
+        (let ((res (pack-whisper-from-fd (car op) out-path wmode kv-fmt p-cap max-threads audio-window)))
+          (progn (fd-close (car op)) res))))))
