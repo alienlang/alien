@@ -14,9 +14,10 @@
     FfiSlot make-ffislot ffislot-handle ffislot-state ffislot-pending ffislot-poison-after ffislot-payload
     ffi-table-empty ffi-int-to-i61-or ffi-check-exec-len ffi-check-read-cap
     ffi-table-open ffi-table-get-for-exec ffi-table-commit-exec
-    ffi-table-check-read ffi-table-consume-read ffi-table-close)
+    ffi-table-check-read ffi-table-consume-read ffi-table-close ffi-read-i61 ffi-decode-vec-meta)
 
   (import db_mobile.proto :as pr)
+  (import db.types :as dbt)
 
   ;; ABI error codes (-1..-15), strictly disjoint from negative short-read lengths (<= -21).
   (def ADM-ABI-ERR-BAD-HANDLE () -> i64 -1)
@@ -90,6 +91,34 @@
   ;; Narrow a full 64-bit C-ABI int to signed 61-bit i64, returning fallback when out of range (section 5.4).
   (def ffi-int-to-i61-or ((x int) (fallback i64)) -> i64
     (if (fixnump x) x fallback))
+
+  ;; Decode an 8-byte LE signed 64-bit integer from raw[off..off+8); returns (values val ok-i61?).
+  ;; Rejects any value outside [-2^60, 2^60 - 1] cleanly without BigInt promotion or trapping.
+  (def ffi-read-i61 ((raw str) (off i64)) -> (values i64 bool)
+    (let* ((lo (bytes-u32-at raw off))
+           (hi (bytes-u32-at raw (fx+ off 4)))
+           (top4 (fxand hi 4026531840)))
+      (cond
+        ((fx= top4 0) (values (fxor lo (fxshl hi 32)) t))
+        ((fx= top4 4026531840) (values (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))) t))
+        (t (values 0 nil)))))
+
+  ;; Decode the fixed 36-byte native vector heap attach header + `imp-id` (serve-loop opcode 23, R1 reopen).
+  ;; Layout: inc_id(8) sid(8) tid(8) max_bytes(8) flags(4) imp_id(1..256, prefix "vec-import-").
+  (def ffi-decode-vec-meta ((raw str)) -> (values bool i64 i64 i64 i64 i64 str)
+    (let ((n (len raw)))
+      (if (or (fx< n 47) (fx> n 292))
+        (values nil 0 0 0 0 0 "")
+        (bind (inc ok0) (ffi-read-i61 raw 0)
+          (bind (sid ok1) (ffi-read-i61 raw 8)
+            (bind (tid ok2) (ffi-read-i61 raw 16)
+              (bind (mb ok3) (ffi-read-i61 raw 24)
+                (let ((fl (bytes-u32-at raw 32))
+                      (imp (sub raw 36 n)))
+                  (if (and ok0 ok1 ok2 ok3 (fx> inc 0) (fx>= (len imp) 11)
+                           (equal (sub imp 0 11) "vec-import-"))
+                    (values t inc sid tid mb fl imp)
+                    (values nil 0 0 0 0 0 ""))))))))))
 
   ;; Validate adm_exec byte length against [ADMP-MIN-BYTES, ADMQ-MAX-BYTES] and optional wasm total cap.
   (def ffi-check-exec-len ((n int) (wasm-mode bool)) -> i64

@@ -5,6 +5,7 @@
 (module touch.codec
   (import touch.proto_ids :as p)
   (import result :as res)
+  (import macros :only (let-result))
   (import json_scan :as scan)
   (export utf8-valid? utf8-codepoints u32-bits
           U64 make-u64 u64-p u64-hi u64-lo u64-of u64-eq? u64-from-le-bytes
@@ -678,9 +679,8 @@
       (if (= pos blen)
         (res/Ok (reverse acc))
         (res/Err (p/AM-ERR-INVALID)))
-      (match (dec-bp-op profile buf pos blen)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr) (dec-bp-ops-loop profile buf (cdr pr) blen (fx- rem 1) (cons (car pr) acc))))))
+      (let-result ((pr (dec-bp-op profile buf pos blen)))
+        (dec-bp-ops-loop profile buf (cdr pr) blen (fx- rem 1) (cons (car pr) acc)))))
 
   ;; Decode and strictly validate an AMBP v1 wire buffer under profile admission.
   (def decode-ambp-profile ((profile i64) (buf str)) -> (res/Result AmbpPacket i64)
@@ -702,9 +702,8 @@
             ;; op, is INVALID before any op is read.
             ((or (> cnt (p/AM-MAX-PATCH-OPS)) (> cnt (fx/ (fx- blen (p/AM-AMBP-HDR-SIZE)) 2))) (res/Err (p/AM-ERR-INVALID)))
             (t
-             (match (dec-bp-ops-loop profile buf (p/AM-AMBP-HDR-SIZE) blen cnt nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok ops) (res/Ok (make-ambppacket flags vep fseq ops))))))))))
+             (let-result ((ops (dec-bp-ops-loop profile buf (p/AM-AMBP-HDR-SIZE) blen cnt nil)))
+               (res/Ok (make-ambppacket flags vep fseq ops)))))))))
 
   ;; Decode and strictly validate an AMBP v1 wire buffer under AM_PROFILE_LEGACY_V1.
   (def decode-ambp ((buf str)) -> (res/Result AmbpPacket i64)
@@ -1010,9 +1009,8 @@
                                         (wr-u32 (amevpacket-view-epoch pkt))
                                         (wr-u32 (amevpacket-last-applied-frame-seq pkt))
                                         (wr-u32 n)))))
-           (match (enc-amev-recs-profile profile evs nil (p/AM-AMEV-HDR-SIZE))
-             ((res/Err e) (res/Err e))
-             ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts))))))))))
+           (let-result ((parts (enc-amev-recs-profile profile evs nil (p/AM-AMEV-HDR-SIZE))))
+             (res/Ok (bytes-concat (cons hdr parts)))))))))
 
   ;; Encode an AmevPacket under AM_PROFILE_LEGACY_V1 into a byte-exact AMEV v1 buffer.
   (def encode-amev ((pkt AmevPacket)) -> (res/Result str i64)
@@ -1073,9 +1071,8 @@
             ;; truncated batch is INVALID even when its first record would fail UTF-8 validation).
             ((> cnt (fx/ (fx- blen (p/AM-AMEV-HDR-SIZE)) (p/AM-AMEV-REC-HDR-SIZE))) (res/Err (p/AM-ERR-INVALID)))
             (t
-             (match (dec-amev-recs-profile profile buf (p/AM-AMEV-HDR-SIZE) blen cnt nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok evs) (res/Ok (make-amevpacket flags vep fseq evs))))))))))
+             (let-result ((evs (dec-amev-recs-profile profile buf (p/AM-AMEV-HDR-SIZE) blen cnt nil)))
+               (res/Ok (make-amevpacket flags vep fseq evs)))))))))
 
   ;; Decode and strictly validate an AMEV v1 wire buffer under AM_PROFILE_LEGACY_V1.
   (def decode-amev ((buf str)) -> (res/Result AmevPacket i64)
@@ -1131,9 +1128,8 @@
                                         (wr-u16 0)
                                         (wr-u32 (amefpacket-code-epoch pkt))
                                         (wr-u32 n)))))
-           (match (enc-amef-recs profile es nil (p/AM-AMEF-HDR-SIZE))
-             ((res/Err e) (res/Err e))
-             ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts))))))))))
+           (let-result ((parts (enc-amef-recs profile es nil (p/AM-AMEF-HDR-SIZE))))
+             (res/Ok (bytes-concat (cons hdr parts)))))))))
 
   ;; Encode an AmefPacket under AM_PROFILE_LEGACY_V1 into a byte-exact AMEF v1 buffer.
   (def encode-amef ((pkt AmefPacket)) -> (res/Result str i64)
@@ -1176,9 +1172,8 @@
             ((not (= flags 0)) (res/Err (p/AM-ERR-INVALID)))
             ((> cnt (p/AM-MAX-EFFECTS-LIVE)) (res/Err (p/AM-ERR-EFFECT-CAP)))
             (t
-             (match (dec-amef-recs profile buf (p/AM-AMEF-HDR-SIZE) blen cnt nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok es) (res/Ok (make-amefpacket cep es))))))))))
+             (let-result ((es (dec-amef-recs profile buf (p/AM-AMEF-HDR-SIZE) blen cnt nil)))
+               (res/Ok (make-amefpacket cep es)))))))))
 
   ;; Decode and strictly validate an AMEF v1 wire buffer under AM_PROFILE_LEGACY_V1.
   (def decode-amef ((buf str)) -> (res/Result AmefPacket i64)
@@ -1239,21 +1234,20 @@
                                             txt))))
              (enc-ammq-reqs (cdr rs) (cons chunk acc))))))))
 
+  ;; Encode the shared 24-byte AMMQ/AMMR v1 header (magic, version, round, pending token, env gen, count).
+  (def- amm-hdr ((magic i64) (round i64) (token U64) (gen i64) (n i64)) -> str
+    (bytes-concat (list (wr-u32 magic) (wr-u16 (p/AM-PROTO-VERSION)) (wr-u16 round) (wr-u64 token)
+                        (wr-u32 gen) (wr-u32 n))))
+
   ;; Encode an AmmqPacket into a byte-exact AMMQ v1 buffer (24-byte aligned header).
   (def encode-ammq ((pkt AmmqPacket)) -> (res/Result str i64)
     (let* ((rs (ammqpacket-reqs pkt))
            (n (len rs)))
       (if (> n (p/AM-MAX-MEASURE-BATCH))
         (res/Err (p/AM-ERR-MEASURE-LIMIT))
-        (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMMQ))
-                                       (wr-u16 (p/AM-PROTO-VERSION))
-                                       (wr-u16 (ammqpacket-round pkt))
-                                       (wr-u64 (ammqpacket-pending-token pkt))
-                                       (wr-u32 (ammqpacket-measure-env-gen pkt))
-                                       (wr-u32 n)))))
-          (match (enc-ammq-reqs rs nil)
-            ((res/Err e) (res/Err e))
-            ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts)))))))))
+        (let-result ((parts (enc-ammq-reqs rs nil)))
+          (res/Ok (bytes-concat (cons (amm-hdr (p/AM-MAGIC-AMMQ) (ammqpacket-round pkt) (ammqpacket-pending-token pkt)
+                                                (ammqpacket-measure-env-gen pkt) n) parts)))))))
 
   ;; Decode rem AMMQ records from buf and enforce exact consumption.
   (def- dec-ammq-reqs ((buf str) (pos i64) (blen i64) (rem i64)
@@ -1295,9 +1289,8 @@
             ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
             ((> cnt (p/AM-MAX-MEASURE-BATCH)) (res/Err (p/AM-ERR-MEASURE-LIMIT)))
             (t
-             (match (dec-ammq-reqs buf (p/AM-AMMQ-HDR-SIZE) blen cnt nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok rs) (res/Ok (make-ammqpacket rnd tok gen rs))))))))))
+             (let-result ((rs (dec-ammq-reqs buf (p/AM-AMMQ-HDR-SIZE) blen cnt nil)))
+               (res/Ok (make-ammqpacket rnd tok gen rs)))))))))
 
   ;; Encode AMMR result records.
   (def- enc-ammr-res ((rs (list AmmrRes)) (acc (list str))) -> (res/Result (list str) i64)
@@ -1319,15 +1312,9 @@
            (n (len rs)))
       (if (> n (p/AM-MAX-MEASURE-BATCH))
         (res/Err (p/AM-ERR-MEASURE-LIMIT))
-        (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMMR))
-                                       (wr-u16 (p/AM-PROTO-VERSION))
-                                       (wr-u16 (ammrpacket-round pkt))
-                                       (wr-u64 (ammrpacket-pending-token pkt))
-                                       (wr-u32 (ammrpacket-measure-env-gen pkt))
-                                       (wr-u32 n)))))
-          (match (enc-ammr-res rs nil)
-            ((res/Err e) (res/Err e))
-            ((res/Ok parts) (res/Ok (bytes-concat (cons hdr parts)))))))))
+        (let-result ((parts (enc-ammr-res rs nil)))
+          (res/Ok (bytes-concat (cons (amm-hdr (p/AM-MAGIC-AMMR) (ammrpacket-round pkt) (ammrpacket-pending-token pkt)
+                                                (ammrpacket-measure-env-gen pkt) n) parts)))))))
 
   ;; Decode rem AMMR records from buf and enforce exact consumption.
   (def- dec-ammr-res ((buf str) (pos i64) (blen i64) (rem i64)
@@ -1362,9 +1349,8 @@
             ;; am_ammr_parse_header and measures_validate reject an oversized batch and an out-of-range size as INVALID.
             ((> cnt (p/AM-MAX-MEASURE-BATCH)) (res/Err (p/AM-ERR-INVALID)))
             (t
-             (match (dec-ammr-res buf (p/AM-AMMR-HDR-SIZE) blen cnt nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok rs) (res/Ok (make-ammrpacket rnd tok gen rs))))))))))
+             (let-result ((rs (dec-ammr-res buf (p/AM-AMMR-HDR-SIZE) blen cnt nil)))
+               (res/Ok (make-ammrpacket rnd tok gen rs)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; AMSD v1 schema descriptor grammar check (mirrors am_codec.c am_schema_check)
@@ -1603,16 +1589,14 @@
         ((not (u64-eq? (amsd-hash desc) (amstpacket-schema-hash pkt))) (res/Err (p/AM-ERR-INVALID)))
         ((> base 4194304) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
         (t
-         (match (enc-amst-loop (list (EncVal (amstpacket-val pkt) 1)) 0 base nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok payload)
-            (res/Ok (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMST))
-                                        (wr-u16 (p/AM-PROTO-VERSION))
-                                        (wr-u16 0)
-                                        (wr-u64 (amstpacket-schema-hash pkt))
-                                        (wr-u32 dlen)
-                                        desc
-                                        payload)))))))))
+         (let-result ((payload (enc-amst-loop (list (EncVal (amstpacket-val pkt) 1)) 0 base nil)))
+           (res/Ok (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMST))
+                                       (wr-u16 (p/AM-PROTO-VERSION))
+                                       (wr-u16 0)
+                                       (wr-u64 (amstpacket-schema-hash pkt))
+                                       (wr-u32 dlen)
+                                       desc
+                                       payload))))))))
 
   ;; Continuation frame for O(1)-stack iterative AMST decoding.
   (data DecAmstFrame
@@ -1659,11 +1643,9 @@
                (let ((acc1 (cons (cons cur-fname v) acc)))
                  (if (<= rem 0)
                    (dec-amst-loop buf pos blen fdepth nodes (AmstStruct tname (reverse acc1)) rest)
-                   (match (dec-amst-fname buf pos blen)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok pr)
-                      (dec-amst-loop buf (cdr pr) blen fdepth nodes nil
-                                     (cons (DecStructF tname (car pr) (fx- rem 1) fdepth acc1) rest)))))))))))
+                   (let-result ((pr (dec-amst-fname buf pos blen)))
+                     (dec-amst-loop buf (cdr pr) blen fdepth nodes nil
+                                    (cons (DecStructF tname (car pr) (fx- rem 1) fdepth acc1) rest))))))))))
       (let ((n1 (fx+ nodes 1)))
         (cond
           ((> depth 64) (res/Err (p/AM-ERR-STATE-TOO-LARGE)))
@@ -1747,9 +1729,7 @@
              (let ((desc (sub buf 20 dend)))
                (if (or (not (amsd-valid? desc)) (not (u64-eq? (amsd-hash desc) shash)))
                  (res/Err (p/AM-ERR-INVALID))
-                 (match (dec-amst-loop buf dend blen 1 0 nil nil)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok tup)
-                    (if (= (at tup 1) blen)
-                      (res/Ok (make-amstpacket shash desc (at tup 0)))
-                      (res/Err (p/AM-ERR-INVALID))))))))))))))
+                 (let-result ((tup (dec-amst-loop buf dend blen 1 0 nil nil)))
+                   (if (= (at tup 1) blen)
+                     (res/Ok (make-amstpacket shash desc (at tup 0)))
+                     (res/Err (p/AM-ERR-INVALID)))))))))))))

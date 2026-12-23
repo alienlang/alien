@@ -11,6 +11,7 @@
   (import touch.aot_arm64_stubs :as stubs)
   (import touch.aot_arm64_emit :as em)
   (import result :as res)
+  (import macros :only (let-result))
   (export compiledmodule-text mir-is-trivial? compile-mir-to-arm64)
 
   (def compiledmodule-text ((cm em/CompiledModule)) -> str
@@ -1524,9 +1525,8 @@
   ;; Resolve which leaf definitions still need callable bodies after first-pass lowering.
   (def- compile-all-fns ((fns (list fe/MirFn)) (mp em/ModPool)) -> (res/Result AllFnsOut (pair i64 str))
     (let ((leaves (em/modpool-inline-leaves mp)))
-      (match (compile-fn-pass fns leaves nil (map) (make-allfnsout nil 0 (map) nil nil mp))
-        ((res/Err e) (res/Err e))
-        ((res/Ok out) (compile-fn-pass fns leaves t (call-targets (allfnsout-fcalls out) (map)) out)))))
+      (let-result ((out (compile-fn-pass fns leaves nil (map) (make-allfnsout nil 0 (map) nil nil mp))))
+        (compile-fn-pass fns leaves t (call-targets (allfnsout-fcalls out) (map)) out))))
 
   ;; Build the text, fixups and pooled data consumed by both object writers.
   (def compile-mir-to-arm64 ((m fe/MirMod)) -> (res/Result em/CompiledModule (pair i64 str))
