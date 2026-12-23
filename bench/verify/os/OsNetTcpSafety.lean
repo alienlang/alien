@@ -64,32 +64,14 @@ private theorem dite_true_true {P : Prop} [Decidable P] {b : Bool} :
     ((if _ : P then true else b) = true) <-> (P \/ b = true) := by
   by_cases h : P <;> simp [h]
 
-private theorem w0 : aFxWrap 0 = 0 := rfl
-private theorem w1 : aFxWrap 1 = 1 := rfl
-private theorem w2 : aFxWrap 2 = 2 := rfl
-private theorem w3 : aFxWrap 3 = 3 := rfl
-private theorem w4 : aFxWrap 4 = 4 := rfl
-private theorem w5 : aFxWrap 5 = 5 := rfl
-private theorem w6 : aFxWrap 6 = 6 := rfl
-private theorem w7 : aFxWrap 7 = 7 := rfl
-private theorem w8 : aFxWrap 8 = 8 := rfl
-private theorem w40 : aFxWrap 40 = 40 := rfl
-private theorem w60 : aFxWrap 60 = 60 := rfl
-private theorem w200 : aFxWrap 200 = 200 := rfl
-private theorem w256 : aFxWrap 256 = 256 := rfl
-private theorem w536 : aFxWrap 536 = 536 := rfl
-private theorem w576 : aFxWrap 576 = 576 := rfl
-private theorem w1220 : aFxWrap 1220 = 1220 := rfl
-private theorem w1280 : aFxWrap 1280 = 1280 := rfl
-private theorem w1440 : aFxWrap 1440 = 1440 := rfl
-private theorem w1460 : aFxWrap 1460 = 1460 := rfl
-private theorem w1500 : aFxWrap 1500 = 1500 := rfl
-private theorem w30000 : aFxWrap 30000 = 30000 := rfl
-private theorem w32768 : aFxWrap 32768 = 32768 := rfl
-private theorem w60000 : aFxWrap 60000 = 60000 := rfl
-private theorem w65535 : aFxWrap 65535 = 65535 := rfl
-private theorem w65536 : aFxWrap 65536 = 65536 := rfl
-private theorem wmaxid : aFxWrap 4503599627370495 = 4503599627370495 := rfl
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
 
 private theorem nat_and_u32_eq_mod (k : Nat) : k &&& 4294967295 = k % 4294967296 := by
   have h : (4294967295 : Nat) = 2 ^ 32 - 1 := rfl
@@ -117,46 +99,45 @@ private theorem aFxAndInt_u32_eq_emod (a : Int) :
   exact Int.emod_emod_of_dvd a hdvd
 
 private theorem u32_eq_emod (a : Int) :
-    os_net_tcp_access_os_net_tcp_u32_typed a = Int.emod a 4294967296 :=
+    os_net_tcp_access_os_net_tcp_u32_typed a = a % 4294967296 :=
   aFxAndInt_u32_eq_emod a
 
 private theorem u32_inFix61 (a : Int) : inFix61 (os_net_tcp_access_os_net_tcp_u32_typed a) := by
   rw [u32_eq_emod]
-  have ha : 0 <= Int.emod a 4294967296 := Int.emod_nonneg a (by omega)
-  have hb : Int.emod a 4294967296 < 4294967296 := Int.emod_lt_of_pos a (by omega)
   unfold inFix61; omega
 
 private theorem seq_diff_eq_emod {a b : Int} (ha : inFix61 a) (hb : inFix61 b)
     (hsub : inFix61 (b - a)) :
-    os_net_tcp_access_os_net_tcp_seq_diff_typed a b = Int.emod (b - a) 4294967296 := by
+    os_net_tcp_access_os_net_tcp_seq_diff_typed a b = (b - a) % 4294967296 := by
   simp only [os_net_tcp_access_os_net_tcp_seq_diff_typed]
   rw [aFxSubInt_of_inFix61 hb ha hsub, aFxAndInt_u32_eq_emod]
+  rfl
 
 private theorem seq_diff_range (a b : Int) :
     0 <= os_net_tcp_access_os_net_tcp_seq_diff_typed a b /\
     os_net_tcp_access_os_net_tcp_seq_diff_typed a b <= 4294967295 := by
   simp only [os_net_tcp_access_os_net_tcp_seq_diff_typed]
   rw [aFxAndInt_u32_eq_emod]
-  have h1 : 0 <= Int.emod (aFxSubInt b a) 4294967296 := Int.emod_nonneg _ (by omega)
-  have h2 : Int.emod (aFxSubInt b a) 4294967296 < 4294967296 := Int.emod_lt_of_pos _ (by omega)
+  change 0 <= aFxSubInt b a % 4294967296 /\ aFxSubInt b a % 4294967296 <= 4294967295
   omega
 
 private theorem seq_le_refl (a : Int) (ha : inFix61 a) :
     os_net_tcp_access_os_net_tcp_seq_le_typed a a = true := by
   simp only [os_net_tcp_access_os_net_tcp_seq_le_typed]
-  rw [seq_diff_eq_emod ha ha (by unfold inFix61; omega)]
-  have h0 : a - a = 0 := by omega
-  rw [h0]
+  rw [seq_diff_eq_emod ha ha (by unfold inFix61; omega), Int.sub_self]
   decide
 
 private theorem seq_lt_imp_le (a b : Int) :
     os_net_tcp_access_os_net_tcp_seq_lt_typed a b = true ->
     os_net_tcp_access_os_net_tcp_seq_le_typed a b = true := by
-  intro h
-  simp only [os_net_tcp_access_os_net_tcp_seq_lt_typed,
-             os_net_tcp_access_os_net_tcp_seq_le_typed,
-             Bool.and_eq_true, decide_eq_true_eq] at h ⊢
-  exact h.2
+  simp only [os_net_tcp_access_os_net_tcp_seq_lt_typed, os_net_tcp_access_os_net_tcp_seq_le_typed,
+    Bool.and_eq_true, decide_eq_true_eq]
+  exact And.right
+
+private theorem wadd {a b : Int} (h : inFix61 (aFxWrap a + aFxWrap b)) :
+    aFxWrap (aFxAddInt a b) = aFxWrap a + aFxWrap b := by
+  unfold aFxAddInt
+  rw [aFxWrap_of_inFix61 h, aFxWrap_of_inFix61 h]
 
 private theorem dite_bounds {P : Prop} [Decidable P] {a b lo hi : Int}
     (ha : lo <= a /\ a <= hi) (hb : lo <= b /\ b <= hi) :
@@ -186,64 +167,31 @@ theorem NT1_valid_client_transitions_and_gen_bump (state ev sub : Int)
       (1 <= g /\ g < 4503599627370495 ->
         os_net_tcp_access_os_net_tcp_gen_saturated_p_typed g = false /\
         os_net_tcp_access_os_net_tcp_gen_next_typed g = g + 1)) := by
-  have hs_in : inFix61 state := by unfold inFix61; omega
-  have hs_w : aFxWrap state = state := aFxWrap_of_inFix61 hs_in
-  have hrange := state_step_bounds state ev sub
-  have hclosed : state = 0 ->
-      os_net_tcp_access_os_net_tcp_state_step_typed state ev sub = 0 \/
-      (os_net_tcp_access_os_net_tcp_state_step_typed state ev sub = 1 /\ aFxWrap ev = 0 /\ aFxWrap sub = 1) := by
-    intro h0
+  have hs_w : aFxWrap state = state := aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  have hb := state_step_bounds state ev sub
+  refine And.intro hb (And.intro ?_ (And.intro ?_ ?_))
+  . intro h0
     subst h0
     unfold os_net_tcp_access_os_net_tcp_state_step_typed
     rw [dite_eq_left (rfl : aFxWrap 0 = aFxWrap 0)]
     split
     . rename_i hc
-      right
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
-      rw [w0, w1] at hc
-      exact ⟨rfl, hc.1, hc.2⟩
-    . left; rfl
-  have hbump : (1 <= state /\ state <= 7 /\
-      (os_net_tcp_access_os_net_tcp_state_step_typed state ev sub = 0 \/
-       os_net_tcp_access_os_net_tcp_state_step_typed state ev sub = 8)) ->
-      os_net_tcp_access_os_net_tcp_release_bump_gen_p_typed state
-        (os_net_tcp_access_os_net_tcp_state_step_typed state ev sub) = true := by
-    intro ⟨hlo, hhi, hnext⟩
-    rcases hnext with hn0 | hn8
-    . rw [hn0]
-      simp only [os_net_tcp_access_os_net_tcp_release_bump_gen_p_typed, hs_w, w0, w1, w7, w8,
-        Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
-      left
-      exact ⟨⟨hlo, hhi⟩, Or.inl trivial⟩
-    . rw [hn8]
-      simp only [os_net_tcp_access_os_net_tcp_release_bump_gen_p_typed, hs_w, w0, w1, w7, w8,
-        Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
-      left
-      exact ⟨⟨hlo, hhi⟩, Or.inr trivial⟩
-  have hgen : forall g : Int, inFix61 g ->
-      (g >= 4503599627370495 -> os_net_tcp_access_os_net_tcp_gen_saturated_p_typed g = true /\
-                                os_net_tcp_access_os_net_tcp_gen_next_typed g = 4503599627370495) /\
-      (1 <= g /\ g < 4503599627370495 ->
-        os_net_tcp_access_os_net_tcp_gen_saturated_p_typed g = false /\
-        os_net_tcp_access_os_net_tcp_gen_next_typed g = g + 1) := by
-    intro g hg
+      simp +decide only [Bool.and_eq_true, decide_eq_true_eq, wl] at hc
+      exact Or.inr (And.intro rfl hc)
+    . exact Or.inl rfl
+  . intro h
+    simp +decide only [os_net_tcp_access_os_net_tcp_release_bump_gen_p_typed, hs_w, wl,
+      aFxWrap_of_inFix61 (show inFix61 (os_net_tcp_access_os_net_tcp_state_step_typed state ev sub) by
+        unfold inFix61; omega), Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+    omega
+  . intro g hg
     have hgw : aFxWrap g = g := aFxWrap_of_inFix61 hg
-    constructor
-    . intro hsat
-      constructor
-      . simp only [os_net_tcp_access_os_net_tcp_gen_saturated_p_typed, hgw, wmaxid, decide_eq_true_eq]
-        exact hsat
-      . unfold os_net_tcp_access_os_net_tcp_gen_next_typed
-        rw [dite_eq_right (by rw [hgw, w1]; omega), dite_eq_left (by rw [hgw, wmaxid]; exact hsat)]
-    . intro ⟨hg1, hglt⟩
-      have hgp : inFix61 (g + 1) := by unfold inFix61; omega
-      constructor
-      . simp only [os_net_tcp_access_os_net_tcp_gen_saturated_p_typed, hgw, wmaxid, decide_eq_false_iff_not]
-        omega
-      . unfold os_net_tcp_access_os_net_tcp_gen_next_typed
-        rw [dite_eq_right (by rw [hgw, w1]; omega), dite_eq_right (by rw [hgw, wmaxid]; omega)]
-        exact aFxAddInt_of_inFix61 hg (by unfold inFix61; omega) hgp
-  exact ⟨hrange, hclosed, hbump, hgen⟩
+    simp +decide only [os_net_tcp_access_os_net_tcp_gen_saturated_p_typed,
+      os_net_tcp_access_os_net_tcp_gen_next_typed, hgw, wl, decide_eq_true_eq, decide_eq_false_iff_not]
+    refine And.intro (fun h => And.intro h ?_) (fun h => And.intro (by omega) ?_)
+    . rw [dite_eq_right (by omega), dite_eq_left h]
+    . rw [dite_eq_right (by omega), dite_eq_right (by omega)]
+      exact aFxAddInt_of_inFix61 hg (by unfold inFix61; omega) (by unfold inFix61; omega)
 
 -- ---------------------------------------------------------------------------
 -- NT2: ISN Entropy & Atomic Tombstone Reservation Prerequisite
@@ -258,20 +206,9 @@ theorem NT2_isn_entropy_and_tombstone_reservation
     aFxWrap quar = 0 /\ aFxWrap retired = 0 := by
   intro h
   unfold os_net_tcp_access_os_net_tcp_open_admit_typed at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-  rw [w0, w1, wmaxid] at h
-  have htwr_lo : 0 <= aFxWrap tw_res := h.1.1.1.1.1.1.1.1.2
-  have htwa_lo : 0 <= aFxWrap tw_act := h.1.1.1.1.1.1.1.2
-  have hmax_lo : 1 <= aFxWrap max_tw := h.1.1.1.1.1.1.2
-  have hmax_hi : aFxWrap max_tw <= 4503599627370495 := h.1.1.1.1.1.2
-  have htwr_hi : aFxWrap tw_res <= aFxWrap max_tw := h.1.1.1.1.2
-  have htwa_hi : aFxWrap tw_act <= aFxWrap max_tw := h.1.1.1.2
-  have hsum_in : inFix61 (aFxWrap tw_res + aFxWrap tw_act) := by unfold inFix61; omega
-  have hlt := h.1.1.2
-  unfold aFxAddInt at hlt
-  rw [aFxWrap_of_inFix61 hsum_in, aFxWrap_of_inFix61 hsum_in] at hlt
-  exact ⟨h.1.1.1.1.1.1.1.1.1.1.1, h.1.1.1.1.1.1.1.1.1.1.2, h.1.1.1.1.1.1.1.1.1.2,
-         htwr_lo, htwa_lo, by omega, h.1.2, h.2⟩
+  simp +decide only [Bool.and_eq_true, decide_eq_true_eq, wl] at h
+  rw [wadd (by unfold inFix61; omega)] at h
+  omega
 
 -- ---------------------------------------------------------------------------
 -- NT3: Conserved Byte-Credit Ledger & Single Authoritative Wire Window
@@ -296,114 +233,50 @@ theorem NT3_conserved_ledger_and_single_window
   have htxc_in : inFix61 tx_cap := by unfold inFix61; omega
   have hrxu_in : inFix61 rx_used := by unfold inFix61; omega
   have hrxc_in : inFix61 rx_cap := by unfold inFix61; omega
-  have he_in : inFix61 rcv_edge := by unfold inFix61; omega
   have hn_in : inFix61 rcv_nxt := by unfold inFix61; omega
-  constructor
-  . intro htx
-    unfold os_net_tcp_access_os_net_tcp_tx_admit_typed at htx
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at htx
-    rw [aFxWrap_of_inFix61 htxu_in, aFxWrap_of_inFix61 htxc_in, w0, w1, w65536] at htx
-    have hadd_lo : 1 <= aFxWrap tx_add := htx.1.1.2
-    have hadd_hi : aFxWrap tx_add <= tx_cap := htx.1.2
-    have hsum_in : inFix61 (tx_used + aFxWrap tx_add) := by unfold inFix61; omega
-    have hle := htx.2
-    unfold aFxAddInt at hle
-    rw [aFxWrap_of_inFix61 htxu_in, aFxWrap_of_inFix61 hsum_in, aFxWrap_of_inFix61 hsum_in] at hle
-    exact ⟨hadd_lo, hle, htxu.2.2⟩
-  . constructor
-    . intro hrx
-      unfold os_net_tcp_access_os_net_tcp_rx_admit_typed at hrx
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hrx
-      rw [aFxWrap_of_inFix61 hrxu_in, aFxWrap_of_inFix61 hrxc_in, w0, w65536] at hrx
-      have hadd_lo : 0 <= aFxWrap rx_add := hrx.1.1.2
-      have hadd_hi : aFxWrap rx_add <= rx_cap := hrx.1.2
-      have hsum_in : inFix61 (rx_used + aFxWrap rx_add) := by unfold inFix61; omega
-      have hle := hrx.2
-      unfold aFxAddInt at hle
-      rw [aFxWrap_of_inFix61 hrxu_in, aFxWrap_of_inFix61 hsum_in, aFxWrap_of_inFix61 hsum_in] at hle
-      exact ⟨hadd_lo, hle, hrxu.2.2⟩
-    . dsimp only
-      let next_edge := os_net_tcp_access_os_net_tcp_rcv_right_edge_next_typed rcv_edge rcv_nxt rx_used rx_cap
-      let free := rx_cap - rx_used
-      let win := if free > 65535 then (65535 : Int) else free
-      have hwin_range : 0 <= win /\ win <= 65535 := by
-        dsimp only [win, free]; split <;> omega
-      have hwin_in : inFix61 win := by unfold inFix61; omega
-      have hcand_sum_in : inFix61 (rcv_nxt + win) := by unfold inFix61; omega
-      let cand := os_net_tcp_access_os_net_tcp_u32_typed (rcv_nxt + win)
-      have hcand_eq : cand = Int.emod (rcv_nxt + win) 4294967296 := u32_eq_emod (rcv_nxt + win)
-      have hcand_in : inFix61 cand := u32_inFix61 (rcv_nxt + win)
-      have hne_eq : next_edge =
-          (if os_net_tcp_access_os_net_tcp_seq_lt_typed rcv_edge cand = true
-           then cand else os_net_tcp_access_os_net_tcp_u32_typed rcv_edge) := by
-        dsimp only [next_edge]
-        unfold os_net_tcp_access_os_net_tcp_rcv_right_edge_next_typed
-        dsimp only
-        have hfr_cond : ((decide ((aFxWrap rx_used) >= (aFxWrap 0))) &&
-                         (decide ((aFxWrap rx_used) <= (aFxWrap rx_cap)))) = true := by
-          rw [aFxWrap_of_inFix61 hrxu_in, aFxWrap_of_inFix61 hrxc_in, w0]
-          simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-        rw [dite_eq_left hfr_cond]
-        have hsub_eq : aFxSubInt rx_cap rx_used = free :=
-          aFxSubInt_of_inFix61 hrxc_in hrxu_in (by unfold inFix61; omega)
-        rw [hsub_eq]
-        have hfree_w : aFxWrap free = free := aFxWrap_of_inFix61 (by unfold inFix61; omega)
-        have hwin_eq : (if _h : (aFxWrap free) > (aFxWrap 65535) then 65535 else free) = win := by
-          dsimp only [win]
-          by_cases hgt : free > 65535
-          . rw [dite_eq_left (by rw [hfree_w, w65535]; exact hgt), ite_eq_left hgt]
-          . rw [dite_eq_right (by rw [hfree_w, w65535]; exact hgt), ite_eq_right hgt]
-        rw [hwin_eq, aFxAddInt_of_inFix61 hn_in hwin_in hcand_sum_in]
-        by_cases hlt : os_net_tcp_access_os_net_tcp_seq_lt_typed rcv_edge cand = true
-        . rw [dite_eq_left hlt, ite_eq_left hlt]
-        . rw [dite_eq_right hlt, ite_eq_right hlt]
-      have hedge_u32 : os_net_tcp_access_os_net_tcp_u32_typed rcv_edge = rcv_edge := by
-        rw [u32_eq_emod]
-        exact Int.emod_eq_of_lt (by omega) (by omega)
-      have hcand_range : 0 <= cand /\ cand <= 4294967295 := by
-        rw [hcand_eq]
-        have h1 : 0 <= Int.emod (rcv_nxt + win) 4294967296 := Int.emod_nonneg _ (by omega)
-        have h2 : Int.emod (rcv_nxt + win) 4294967296 < 4294967296 := Int.emod_lt_of_pos _ (by omega)
-        omega
-      change os_net_tcp_access_os_net_tcp_seq_le_typed rcv_edge next_edge = true /\
-        0 <= os_net_tcp_access_os_net_tcp_rcv_wnd_typed next_edge rcv_nxt /\
-        os_net_tcp_access_os_net_tcp_rcv_wnd_typed next_edge rcv_nxt <= 65535
-      rw [hne_eq, hedge_u32]
-      by_cases hlt : os_net_tcp_access_os_net_tcp_seq_lt_typed rcv_edge cand = true
-      . rw [ite_eq_left hlt]
-        refine ⟨seq_lt_imp_le rcv_edge cand hlt, ?_, ?_⟩
-        . exact (seq_diff_range rcv_nxt cand).1
-        . simp only [os_net_tcp_access_os_net_tcp_rcv_wnd_typed]
-          rw [seq_diff_eq_emod hn_in hcand_in (by unfold inFix61; omega)]
-          rw [hcand_eq]
-          have hsub : Int.emod (Int.emod (rcv_nxt + win) 4294967296 - rcv_nxt) 4294967296 = win := by
-            by_cases hwrap : rcv_nxt + win < 4294967296
-            . have h1 : Int.emod (rcv_nxt + win) 4294967296 = rcv_nxt + win :=
-                Int.emod_eq_of_lt (by omega) hwrap
-              rw [h1]
-              have h2 : rcv_nxt + win - rcv_nxt = win := by omega
-              rw [h2]
-              exact Int.emod_eq_of_lt (by omega) (by omega)
-            . have h1 : Int.emod (rcv_nxt + win) 4294967296 = rcv_nxt + win - 4294967296 := by
-                have hadd : Int.emod ((rcv_nxt + win - 4294967296) + 4294967296) 4294967296 =
-                    Int.emod (rcv_nxt + win - 4294967296) 4294967296 :=
-                  Int.add_emod_right (rcv_nxt + win - 4294967296) 4294967296
-                have ha : (rcv_nxt + win - 4294967296) + 4294967296 = rcv_nxt + win := by omega
-                rw [ha] at hadd
-                exact hadd.trans (Int.emod_eq_of_lt (by omega) (by omega))
-              rw [h1]
-              have h2 : rcv_nxt + win - 4294967296 - rcv_nxt = win - 4294967296 := by omega
-              rw [h2]
-              have hadd2 : Int.emod ((win - 4294967296) + 4294967296) 4294967296 =
-                  Int.emod (win - 4294967296) 4294967296 :=
-                Int.add_emod_right (win - 4294967296) 4294967296
-              have h3 : (win - 4294967296) + 4294967296 = win := by omega
-              rw [h3] at hadd2
-              exact hadd2.symm.trans (Int.emod_eq_of_lt (by omega) (by omega))
-          rw [hsub]
-          exact hwin_range.2
-      . rw [ite_eq_right hlt]
-        exact ⟨seq_le_refl rcv_edge he_in, (seq_diff_range rcv_nxt rcv_edge).1, hwnd_pre⟩
+  refine And.intro (fun htx => ?_) (And.intro (fun hrx => ?_) ?_)
+  . simp +decide only [os_net_tcp_access_os_net_tcp_tx_admit_typed, Bool.and_eq_true, decide_eq_true_eq,
+      aFxWrap_of_inFix61 htxu_in, aFxWrap_of_inFix61 htxc_in, wl] at htx
+    rw [wadd (by rw [aFxWrap_of_inFix61 htxu_in]; unfold inFix61; omega), aFxWrap_of_inFix61 htxu_in] at htx
+    omega
+  . simp +decide only [os_net_tcp_access_os_net_tcp_rx_admit_typed, Bool.and_eq_true, decide_eq_true_eq,
+      aFxWrap_of_inFix61 hrxu_in, aFxWrap_of_inFix61 hrxc_in, wl] at hrx
+    rw [wadd (by rw [aFxWrap_of_inFix61 hrxu_in]; unfold inFix61; omega), aFxWrap_of_inFix61 hrxu_in] at hrx
+    omega
+  . dsimp only
+    let free := rx_cap - rx_used
+    let win := if free > 65535 then (65535 : Int) else free
+    have hwin_range : 0 <= win /\ win <= 65535 := by
+      dsimp only [win, free]; split <;> omega
+    have hwin_in : inFix61 win := by unfold inFix61; omega
+    let cand := os_net_tcp_access_os_net_tcp_u32_typed (rcv_nxt + win)
+    have hne_eq : os_net_tcp_access_os_net_tcp_rcv_right_edge_next_typed rcv_edge rcv_nxt rx_used rx_cap =
+        (if os_net_tcp_access_os_net_tcp_seq_lt_typed rcv_edge cand = true
+         then cand else os_net_tcp_access_os_net_tcp_u32_typed rcv_edge) := by
+      unfold os_net_tcp_access_os_net_tcp_rcv_right_edge_next_typed
+      dsimp only
+      have hfree_w : aFxWrap free = free := aFxWrap_of_inFix61 (by unfold inFix61; omega)
+      have hfr : ((decide ((aFxWrap rx_used) >= (aFxWrap 0))) &&
+          (decide ((aFxWrap rx_used) <= (aFxWrap rx_cap)))) = true := by
+        simp +decide only [aFxWrap_of_inFix61 hrxu_in, aFxWrap_of_inFix61 hrxc_in, wl,
+          Bool.and_eq_true, decide_eq_true_eq]; omega
+      rw [dite_eq_left hfr, aFxSubInt_of_inFix61 hrxc_in hrxu_in (by unfold inFix61; omega)]
+      have hwin_eq : (if _h : (aFxWrap free) > (aFxWrap 65535) then 65535 else free) = win := by
+        simp +decide only [hfree_w, wl, dite_eq_ite]
+        rfl
+      rw [hwin_eq, aFxAddInt_of_inFix61 hn_in hwin_in (by unfold inFix61; omega), dite_eq_ite]
+    have hedge_u32 : os_net_tcp_access_os_net_tcp_u32_typed rcv_edge = rcv_edge := by
+      rw [u32_eq_emod]; omega
+    rw [hne_eq, hedge_u32]
+    by_cases hlt : os_net_tcp_access_os_net_tcp_seq_lt_typed rcv_edge cand = true
+    . rw [ite_eq_left hlt]
+      refine And.intro (seq_lt_imp_le rcv_edge cand hlt) (And.intro (seq_diff_range rcv_nxt cand).1 ?_)
+      simp only [os_net_tcp_access_os_net_tcp_rcv_wnd_typed]
+      rw [seq_diff_eq_emod hn_in (u32_inFix61 _) (by rw [u32_eq_emod]; unfold inFix61; omega), u32_eq_emod]
+      omega
+    . rw [ite_eq_right hlt]
+      exact And.intro (seq_le_refl rcv_edge (by unfold inFix61; omega))
+        (And.intro (seq_diff_range rcv_nxt rcv_edge).1 hwnd_pre)
 
 -- ---------------------------------------------------------------------------
 -- NT4-Active: Disjoint Active-Record Permits 1..4 & Shared Live-Authority Cut
@@ -453,85 +326,54 @@ theorem NT4_Active_disjoint_permits
       aFxWrap ogen = 1 /\ aFxWrap quar = 0 /\ aFxWrap sne = aFxWrap lne /\
       aFxWrap sie = aFxWrap lie /\ aFxWrap iup = 1 /\ aFxWrap tgm = 1 /\
       os_net_tcp_access_os_net_tcp_lease_ok_typed now lexp = true) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  . intro ⟨h1, h4⟩
-    unfold os_net_tcp_access_os_net_tcp_setup_ctrl_ok_typed at h1
-    unfold os_net_tcp_access_os_net_tcp_ctrl_emit_ok_typed at h4
-    simp only [dite_false_true, dite_true_true, Bool.or_eq_true, decide_eq_true_eq] at h1 h4
-    simp only [w0, w1, w2, w3, w4, w5, w6, w7] at h1 h4
-    rcases h1 with ⟨hco0, hs12, _, _, _⟩
-    rcases h4 with ⟨_, _, harm⟩
-    rcases harm with ⟨hco1, _, _⟩ | ⟨hclos, _⟩
-    . omega
-    . rcases hs12 with hs1 | hs2 <;> rcases hclos with ((hs3 | hs4) | hs6) | hs7 <;> omega
-  . intro h1
-    unfold os_net_tcp_access_os_net_tcp_setup_ctrl_ok_typed at h1
-    unfold os_net_tcp_access_os_net_tcp_normal_cut_ok_typed at h1
-    simp only [dite_false_true, Bool.or_eq_true, decide_eq_true_eq] at h1
-    simp only [w0, w1, w2] at h1
-    rcases h1 with ⟨hco0, hs12, hpl, hcb, _, _, hlive⟩
-    exact ⟨hco0, hs12, hpl, hcb, hlive⟩
-  . intro h2
-    unfold os_net_tcp_access_os_net_tcp_tls_hs_ok_typed at h2
-    unfold os_net_tcp_access_os_net_tcp_normal_cut_ok_typed at h2
-    simp only [dite_false_true] at h2
-    simp only [w0, w1, w2, w32768] at h2
-    rcases h2 with ⟨hco0, hs2, hcl_lo, hcl_hi, hhs_lo, hhs_hi, hsum, _, _, hlive⟩
-    have hsum_in : inFix61 (aFxWrap hs_used + aFxWrap chunk_len) := by unfold inFix61; omega
-    unfold aFxAddInt at hsum
-    rw [aFxWrap_of_inFix61 hsum_in, aFxWrap_of_inFix61 hsum_in] at hsum
-    exact ⟨hco0, hs2, hcl_lo, hsum, hlive⟩
-  . intro h3
-    unfold os_net_tcp_access_os_net_tcp_claimed_tx_ok_typed at h3
-    unfold os_net_tcp_access_os_net_tcp_normal_cut_ok_typed at h3
-    unfold os_net_tcp_access_os_net_tcp_orderly_close_ok_typed at h3
-    dsimp only at h3
-    simp only [dite_false_true, Bool.or_eq_true, decide_eq_true_eq] at h3
-    rcases h3 with ⟨hst, hcls_lo, hcls_hi, _, _, _, hsid_eq, _, _, hrlo, hrhi, hrep, hhok, hauth, hretx⟩
-    simp only [w0, w1, w2, w3, w5, w6, w7] at hst hcls_lo hcls_hi hhok
+  and_intros
+  . intro h
+    simp +decide only [os_net_tcp_access_os_net_tcp_setup_ctrl_ok_typed,
+      os_net_tcp_access_os_net_tcp_ctrl_emit_ok_typed, dite_false_true, dite_true_true, Bool.or_eq_true,
+      decide_eq_true_eq, wl] at h
+    omega
+  . intro h
+    simp +decide only [os_net_tcp_access_os_net_tcp_setup_ctrl_ok_typed,
+      os_net_tcp_access_os_net_tcp_normal_cut_ok_typed, dite_false_true, Bool.or_eq_true, decide_eq_true_eq,
+      wl] at h
+    simp only [h, and_self]
+  . intro h
+    simp +decide only [os_net_tcp_access_os_net_tcp_tls_hs_ok_typed,
+      os_net_tcp_access_os_net_tcp_normal_cut_ok_typed, dite_false_true, wl] at h
+    rw [wadd (by unfold inFix61; omega)] at h
+    simp only [h, and_self]
+  . intro h
+    simp +decide only [os_net_tcp_access_os_net_tcp_claimed_tx_ok_typed,
+      os_net_tcp_access_os_net_tcp_normal_cut_ok_typed, os_net_tcp_access_os_net_tcp_orderly_close_ok_typed,
+      dite_false_true, Bool.or_eq_true, decide_eq_true_eq, wl] at h
     have hlive : os_net_tcp_access_os_net_tcp_live_auth_ok_typed
         k14 anc sse lse ogen quar sne lne sie lie iup tgm now lexp = true := by
-      split at hauth
-      . simp only [dite_false_true] at hauth; exact hauth.2.2
-      . simp only [dite_false_true] at hauth; exact hauth.2
-    have hrx : aFxWrap is_retx ≠ 0 ->
-        aFxWrap is_retx = 1 /\ aFxWrap seg_len <= aFxWrap dif /\
-        0 <= aFxWrap retx_cnt /\ aFxWrap retx_cnt <= 8 := by
-      intro hne
-      rw [dite_eq_right (by rw [w0]; exact hne)] at hretx
-      simp only [Bool.and_eq_true, dite_false_true, decide_eq_true_eq] at hretx
-      rw [w0, w1, w8] at hretx
-      exact ⟨hretx.1.1.1.1, hretx.1.1.2, hretx.1.2, hretx.2⟩
-    refine ⟨?_, ?_, hcls_lo, hcls_hi, hsid_eq, hrlo, hrhi, hrep, hhok, hrx, hlive⟩
-    . rcases hst with (h | h) | ((h | h) | h) <;> omega
-    . rcases hst with (h | h) | ((h | h) | h) <;> omega
-  . intro h4
-    unfold os_net_tcp_access_os_net_tcp_ctrl_emit_ok_typed at h4
-    unfold os_net_tcp_access_os_net_tcp_normal_cut_ok_typed at h4
-    unfold os_net_tcp_access_os_net_tcp_orderly_close_ok_typed at h4
-    simp only [dite_false_true, dite_true_true, Bool.or_eq_true, decide_eq_true_eq] at h4
-    simp only [w0, w1, w2, w3, w4, w5, w6, w7] at h4
-    rcases h4 with ⟨hpl, hcb, harm⟩
-    rcases harm with ⟨_, hs, _, _, hlive⟩ | ⟨hs, _, hlive⟩
-    . refine ⟨hpl, hcb, ?_, ?_, ?_, hlive⟩ <;> (rcases hs with h | h <;> omega)
-    . refine ⟨hpl, hcb, ?_, ?_, ?_, hlive⟩ <;> (rcases hs with ((h | h) | h) | h <;> omega)
-  . intro h4b
-    unfold os_net_tcp_access_os_net_tcp_session_ctl_ok_typed at h4b
-    unfold os_net_tcp_access_os_net_tcp_normal_cut_ok_typed at h4b
-    unfold os_net_tcp_access_os_net_tcp_orderly_close_ok_typed at h4b
-    simp only [dite_false_true, dite_true_true, Bool.or_eq_true, decide_eq_true_eq] at h4b
-    simp only [w0, w1, w2, w3, w5, w6, w7, w256] at h4b
-    rcases h4b with ⟨hpl_lo, hpl_hi, hinv, harm⟩
+      have h2 := h.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+      split at h2 <;> simp only [dite_false_true] at h2 <;> simp only [h2]
+    have hrx := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    simp only [h, hlive, and_self, and_true, true_and]
+    refine And.intro (by omega) (And.intro (by omega) (fun hne => ?_))
+    rw [dite_eq_right hne] at hrx
+    simp +decide only [Bool.and_eq_true, dite_false_true, decide_eq_true_eq, wl] at hrx
+    omega
+  . intro h
+    simp +decide only [os_net_tcp_access_os_net_tcp_ctrl_emit_ok_typed,
+      os_net_tcp_access_os_net_tcp_normal_cut_ok_typed, os_net_tcp_access_os_net_tcp_orderly_close_ok_typed,
+      dite_false_true, dite_true_true, Bool.or_eq_true, decide_eq_true_eq, wl] at h
     have hlive : os_net_tcp_access_os_net_tcp_live_auth_ok_typed
         k14 anc sse lse ogen quar sne lne sie lie iup tgm now lexp = true := by
-      rcases harm with ⟨_, _, _, _, hl⟩ | ⟨_, _, hl⟩ <;> exact hl
-    exact ⟨hpl_lo, hpl_hi, hinv, hlive⟩
-  . intro hl
-    unfold os_net_tcp_access_os_net_tcp_live_auth_ok_typed at hl
-    simp only [dite_false_true] at hl
-    simp only [w0, w1, wmaxid] at hl
-    rcases hl with ⟨hk14, hanc, _, hsse_lt, hsse_eq, hogen, hquar, _, hsne_eq, _, hsie_eq, hiup, htgm, hlease⟩
-    exact ⟨hk14, hanc, hsse_lt, hsse_eq, hogen, hquar, hsne_eq, hsie_eq, hiup, htgm, hlease⟩
+      rcases h.2.2 with h | h <;> simp only [h]
+    simp only [h, hlive, and_self, and_true, true_and]
+    rcases h.2.2 with h' | h' <;> omega
+  . intro h
+    simp +decide only [os_net_tcp_access_os_net_tcp_session_ctl_ok_typed,
+      os_net_tcp_access_os_net_tcp_normal_cut_ok_typed, os_net_tcp_access_os_net_tcp_orderly_close_ok_typed,
+      dite_false_true, dite_true_true, Bool.or_eq_true, decide_eq_true_eq, wl] at h
+    refine And.intro h.1 (And.intro h.2.1 (And.intro h.2.2.1 ?_))
+    rcases h.2.2.2 with h | h <;> simp only [h]
+  . intro h
+    simp +decide only [os_net_tcp_access_os_net_tcp_live_auth_ok_typed, dite_false_true, wl] at h
+    simp only [h, and_self, true_and, and_true] <;> omega
 
 -- ---------------------------------------------------------------------------
 -- NT4-Tombstone: Permit 5 (TW-TOMBSTONE-ACK) With Live Lease Deadline
@@ -546,24 +388,14 @@ theorem NT4_Tombstone_tw_ack
     (aFxWrap eff_lease = 0 \/ (1 <= aFxWrap now_ms /\ aFxWrap now_ms <= aFxWrap eff_lease)) /\
     aFxWrap ctrl_b >= 1 := by
   intro h
-  unfold os_net_tcp_access_os_net_tcp_tw_ack_ok_typed at h
-  simp only [dite_false_true, decide_eq_true_eq] at h
-  simp only [w0, w1] at h
-  rcases h with ⟨hq, hiup, _, hiep, _, _, hlt, hsrev, hanc, hlease, hcb⟩
-  unfold os_net_tcp_access_os_net_tcp_lease_ok_typed at hlease
-  simp only [dite_false_true, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hlease
-  simp only [w0, w1] at hlease
-  exact ⟨hq, hiup, hiep, hlt, hsrev, hanc, hlease.2.2, hcb⟩
+  simp +decide only [os_net_tcp_access_os_net_tcp_tw_ack_ok_typed,
+    os_net_tcp_access_os_net_tcp_lease_ok_typed, dite_false_true, Bool.or_eq_true, Bool.and_eq_true,
+    decide_eq_true_eq, wl] at h
+  simp only [h, and_self]
 
 -- ---------------------------------------------------------------------------
 -- NT4-Total: Total Reachable-State Permit Coverage & Exhausted-Budget no-output
 -- ---------------------------------------------------------------------------
-
-private theorem classify_permit_bounds (state conn_open is_tls out_kind ctrl_b : Int) :
-    0 <= os_net_tcp_access_os_net_tcp_classify_permit_typed state conn_open is_tls out_kind ctrl_b /\
-    os_net_tcp_access_os_net_tcp_classify_permit_typed state conn_open is_tls out_kind ctrl_b <= 7 := by
-  unfold os_net_tcp_access_os_net_tcp_classify_permit_typed
-  repeat (first | apply dite_bounds | exact ⟨by omega, by omega⟩)
 
 theorem NT4_Total_reachable_permit_coverage
     (state conn_open is_tls out_kind ctrl_b : Int)
@@ -577,111 +409,12 @@ theorem NT4_Total_reachable_permit_coverage
     ((1 <= aFxWrap state /\ aFxWrap state <= 7 /\ aFxWrap out_kind = 1 /\ aFxWrap ctrl_b >= 1) ->
       p = 1 \/ p = 5) /\
     ((aFxWrap state = 8 /\ aFxWrap out_kind = 6 /\ aFxWrap ctrl_b >= 1) -> p = 7) := by
-  have hr := hreach
-  unfold os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed at hr
-  simp only [os_net_tcp_access_os_net_tcp_flag_p_typed, dite_false_true,
-             Bool.or_eq_true, decide_eq_true_eq] at hr
-  rcases hr with ⟨hs_lo, hs_hi, hco, htl, hcond⟩
-  simp only [w0, w1, w8] at hs_lo hs_hi hco htl
-  have hplain : aFxWrap state = 2 /\ aFxWrap is_tls = 0 -> aFxWrap conn_open = 1 := by
-    intro ⟨hs2, ht0⟩
-    rw [dite_eq_right (by simp only [w0, w1, w3, w4, w6, w7, w8]; omega),
-        dite_eq_left (by rw [w2]; exact hs2)] at hcond
-    simp only [Bool.or_eq_true, decide_eq_true_eq] at hcond
-    rw [w1, ht0] at hcond
-    omega
-  have hcw : aFxWrap state = 5 -> aFxWrap conn_open = 1 := by
-    intro hs5
-    rw [dite_eq_right (by simp only [w0, w1, w3, w4, w6, w7, w8]; omega),
-        dite_eq_right (by rw [w2]; omega),
-        dite_eq_left (by rw [w5]; exact hs5)] at hcond
-    simp only [decide_eq_true_eq] at hcond
-    rw [w1] at hcond
-    exact hcond
-  refine ⟨classify_permit_bounds state conn_open is_tls out_kind ctrl_b, hplain, hcw, ?_, ?_, ?_, ?_⟩
-  . intro h0
-    unfold os_net_tcp_access_os_net_tcp_classify_permit_typed
-    rw [dite_eq_left (by
-      simp only [Bool.or_eq_true, decide_eq_true_eq]
-      rw [w0]
-      rcases h0 with hs0 | ho0
-      . left; right; exact hs0
-      . right; exact ho0)]
-  . intro ⟨hok, hcb⟩
-    unfold os_net_tcp_access_os_net_tcp_classify_permit_typed
-    split
-    . rfl
-    . rcases hok with h1 | h6
-      . rw [dite_eq_left (by rw [w1]; exact h1), dite_eq_left (by rw [w0]; exact hcb)]
-      . rw [dite_eq_right (by rw [w1]; omega), dite_eq_right (by rw [w2]; omega),
-            dite_eq_right (by rw [w3]; omega), dite_eq_right (by rw [w4]; omega),
-            dite_eq_right (by rw [w5]; omega), dite_eq_left (by rw [w6]; exact h6),
-            dite_eq_right (by simp only [Bool.and_eq_true, decide_eq_true_eq]; rw [w1, w8]; omega)]
-  . intro ⟨h1, h7, hok1, hcb1⟩
-    unfold os_net_tcp_access_os_net_tcp_classify_permit_typed
-    have hnot_guard : ¬ (((!os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed state conn_open is_tls) ||
-                          decide (aFxWrap state = aFxWrap 0) ||
-                          decide (aFxWrap out_kind = aFxWrap 0)) = true) := by
-      rw [hreach]
-      simp only [Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq]
-      rw [w0]
-      omega
-    rw [dite_eq_right hnot_guard, dite_eq_left (by rw [w1]; exact hok1), dite_eq_right (by rw [w0]; omega)]
-    rcases hco with hc0 | hc1
-    . by_cases hs12 : aFxWrap state = 1 \/ aFxWrap state = 2
-      . left
-        rw [dite_eq_left (by
-          simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
-          rw [w0, w1, w2]
-          exact ⟨hc0, hs12⟩)]
-      . have h3467 : aFxWrap state = 3 \/ aFxWrap state = 4 \/ aFxWrap state = 6 \/ aFxWrap state = 7 := by
-          by_cases hs5 : aFxWrap state = 5
-          . have := hcw hs5; omega
-          . omega
-        right
-        rw [dite_eq_right (by
-          simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]; rw [w0, w1, w2]; omega)]
-        rw [dite_eq_left (by
-          simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
-          rw [w1, w2, w3, w4, w5, w6, w7]
-          omega)]
-    . have hs25 : aFxWrap state = 2 \/ aFxWrap state = 5 := by
-        by_cases h2 : aFxWrap state = 2
-        . exact Or.inl h2
-        . by_cases h5 : aFxWrap state = 5
-          . exact Or.inr h5
-          . exfalso
-            have hcond_other :
-                (((((aFxWrap state = aFxWrap 0 \/ aFxWrap state = aFxWrap 1) \/
-                    aFxWrap state = aFxWrap 3) \/ aFxWrap state = aFxWrap 4) \/
-                    aFxWrap state = aFxWrap 6) \/ aFxWrap state = aFxWrap 7) \/
-                    aFxWrap state = aFxWrap 8 := by
-              rw [w0, w1, w3, w4, w6, w7, w8]; omega
-            rw [dite_eq_left hcond_other] at hcond
-            simp only [decide_eq_true_eq] at hcond
-            rw [w0] at hcond
-            omega
-      right
-      rw [dite_eq_right (by
-        simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]; rw [w0, w1, w2]; omega)]
-      rw [dite_eq_left (by
-        simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
-        rw [w1, w2, w3, w4, w5, w6, w7]
-        omega)]
-  . intro ⟨hs8, hok6, hcb1⟩
-    unfold os_net_tcp_access_os_net_tcp_classify_permit_typed
-    have hnot_guard : ¬ (((!os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed state conn_open is_tls) ||
-                          decide (aFxWrap state = aFxWrap 0) ||
-                          decide (aFxWrap out_kind = aFxWrap 0)) = true) := by
-      rw [hreach]
-      simp only [Bool.not_true, Bool.false_or, Bool.or_eq_true, decide_eq_true_eq]
-      rw [w0]
-      omega
-    rw [dite_eq_right hnot_guard,
-        dite_eq_right (by rw [w1]; omega), dite_eq_right (by rw [w2]; omega),
-        dite_eq_right (by rw [w3]; omega), dite_eq_right (by rw [w4]; omega),
-        dite_eq_right (by rw [w5]; omega), dite_eq_left (by rw [w6]; exact hok6),
-        dite_eq_left (by simp only [Bool.and_eq_true, decide_eq_true_eq]; rw [w1, w8]; exact ⟨hs8, hcb1⟩)]
+  dsimp only
+  simp only [os_net_tcp_access_os_net_tcp_classify_permit_typed, hreach]
+  unfold os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed at hreach
+  simp +decide only [os_net_tcp_access_os_net_tcp_flag_p_typed, wl, dite_eq_ite, Bool.or_eq_true, Bool.and_eq_true,
+    decide_eq_true_eq, Bool.not_true, Bool.false_or] at hreach |-
+  grind (splits := 40)
 
 -- NT4-Total Preservation: state_step + conn_open_step preserve reachable_tuple_p across ALL transitions.
 theorem NT4_Total_step_preserves_reachable
@@ -691,85 +424,13 @@ theorem NT4_Total_step_preserves_reachable
       (os_net_tcp_access_os_net_tcp_state_step_typed state ev sub)
       (os_net_tcp_access_os_net_tcp_conn_open_step_typed state conn_open is_tls ev sub)
       is_tls = true := by
-  have hr := hreach
-  unfold os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed at hr
-  simp only [os_net_tcp_access_os_net_tcp_flag_p_typed, dite_false_true,
-             Bool.or_eq_true, decide_eq_true_eq] at hr
-  rcases hr with ⟨_, _, hco, htl, _⟩
-  rw [w0, w1] at hco htl
   have hsb := state_step_bounds state ev sub
-  let nxt := os_net_tcp_access_os_net_tcp_state_step_typed state ev sub
-  have hnw : aFxWrap nxt = nxt := aFxWrap_of_inFix61 (by unfold inFix61; omega)
-  have hstep_eq : os_net_tcp_access_os_net_tcp_conn_open_step_typed state conn_open is_tls ev sub =
-      (if nxt = 2 then
-         (if aFxWrap state = 1 then (if aFxWrap is_tls = 0 then 1 else 0)
-          else (if aFxWrap is_tls = 0 then 1 else conn_open))
-       else if nxt = 5 then 1 else 0) := by
-    unfold os_net_tcp_access_os_net_tcp_conn_open_step_typed
-    change (if _h : aFxWrap nxt = aFxWrap 2 then
-              if _h : aFxWrap state = aFxWrap 1 then
-                if _h : aFxWrap is_tls = aFxWrap 0 then 1 else 0
-              else if _h : aFxWrap is_tls = aFxWrap 0 then 1 else conn_open
-            else if _h : aFxWrap nxt = aFxWrap 5 then 1 else 0) = _
-    rw [hnw, w0, w1, w2, w5]
-    by_cases h2 : nxt = 2
-    . rw [dite_eq_left h2, ite_eq_left h2]
-      by_cases hs1 : aFxWrap state = 1
-      . rw [dite_eq_left hs1, ite_eq_left hs1]
-        by_cases ht0 : aFxWrap is_tls = 0
-        . rw [dite_eq_left ht0, ite_eq_left ht0]
-        . rw [dite_eq_right ht0, ite_eq_right ht0]
-      . rw [dite_eq_right hs1, ite_eq_right hs1]
-        by_cases ht0 : aFxWrap is_tls = 0
-        . rw [dite_eq_left ht0, ite_eq_left ht0]
-        . rw [dite_eq_right ht0, ite_eq_right ht0]
-    . rw [dite_eq_right h2, ite_eq_right h2]
-      by_cases h5 : nxt = 5
-      . rw [dite_eq_left h5, ite_eq_left h5]
-      . rw [dite_eq_right h5, ite_eq_right h5]
-  change os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed nxt
-    (os_net_tcp_access_os_net_tcp_conn_open_step_typed state conn_open is_tls ev sub) is_tls = true
-  rw [hstep_eq]
-  unfold os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed
-  simp only [os_net_tcp_access_os_net_tcp_flag_p_typed, dite_false_true,
-             Bool.or_eq_true, decide_eq_true_eq]
-  rw [hnw, w0, w1, w8]
-  refine ⟨hsb.1, hsb.2, ?_, htl, ?_⟩
-  . by_cases h2 : nxt = 2
-    . rw [ite_eq_left h2]
-      by_cases hs1 : aFxWrap state = 1
-      . rw [ite_eq_left hs1]
-        by_cases ht0 : aFxWrap is_tls = 0
-        . rw [ite_eq_left ht0, w1]; exact Or.inr rfl
-        . rw [ite_eq_right ht0, w0]; exact Or.inl rfl
-      . rw [ite_eq_right hs1]
-        by_cases ht0 : aFxWrap is_tls = 0
-        . rw [ite_eq_left ht0, w1]; exact Or.inr rfl
-        . rw [ite_eq_right ht0]; exact hco
-    . rw [ite_eq_right h2]
-      by_cases h5 : nxt = 5
-      . rw [ite_eq_left h5, w1]; exact Or.inr rfl
-      . rw [ite_eq_right h5, w0]; exact Or.inl rfl
-  . by_cases h2 : nxt = 2
-    . rw [ite_eq_left h2,
-          dite_eq_right (by simp only [w0, w1, w3, w4, w6, w7, w8]; omega),
-          dite_eq_left (by rw [w2]; exact h2)]
-      simp only [Bool.or_eq_true, decide_eq_true_eq]
-      by_cases ht0 : aFxWrap is_tls = 0
-      . by_cases hs1 : aFxWrap state = 1
-        . rw [ite_eq_left hs1, ite_eq_left ht0, w1]; exact Or.inl rfl
-        . rw [ite_eq_right hs1, ite_eq_left ht0, w1]; exact Or.inl rfl
-      . exact Or.inr (by omega)
-    . rw [ite_eq_right h2]
-      by_cases h5 : nxt = 5
-      . rw [ite_eq_left h5,
-            dite_eq_right (by simp only [w0, w1, w3, w4, w6, w7, w8]; omega),
-            dite_eq_right (by rw [w2]; omega),
-            dite_eq_left (by rw [w5]; exact h5)]
-        simp only [decide_eq_true_eq, w1]
-      . rw [ite_eq_right h5,
-            dite_eq_left (by simp only [w0, w1, w3, w4, w6, w7, w8]; omega)]
-        simp only [decide_eq_true_eq, w0]
+  have hnw := aFxWrap_of_inFix61 (show inFix61 (os_net_tcp_access_os_net_tcp_state_step_typed state ev sub) by
+    unfold inFix61; omega)
+  unfold os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed at hreach |-
+  simp +decide only [os_net_tcp_access_os_net_tcp_conn_open_step_typed, os_net_tcp_access_os_net_tcp_flag_p_typed,
+    hnw, wl, dite_eq_ite, Bool.or_eq_true, decide_eq_true_eq, apply_ite aFxWrap] at hreach |-
+  grind (splits := 40)
 
 -- NT4-Total Bridge: classify_permit = k + authority/bounds implies the real permit predicate k holds.
 theorem NT4_Total_classify_implies_permit
@@ -796,153 +457,17 @@ theorem NT4_Total_classify_implies_permit
       p = 6 -> 1 <= aFxWrap pay_len -> aFxWrap pay_len <= 256 ->
       os_net_tcp_access_os_net_tcp_session_ctl_ok_typed state conn_open pay_len 0
         k14 anc sse lse ogen quar sne lne sie lie iup tgm now lexp opnc cnc ccw = true) := by
-  have h15 : forall k : Int, (k = 1 \/ k = 5) ->
-      os_net_tcp_access_os_net_tcp_classify_permit_typed state conn_open is_tls out_kind ctrl_b = k ->
-      aFxWrap out_kind = 1 /\ aFxWrap ctrl_b >= 1 := by
-    intro k hk hp
-    unfold os_net_tcp_access_os_net_tcp_classify_permit_typed at hp
-    by_cases hg : ((!os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed state conn_open is_tls) ||
-                   decide (aFxWrap state = aFxWrap 0) || decide (aFxWrap out_kind = aFxWrap 0)) = true
-    . rw [dite_eq_left hg] at hp; omega
-    . rw [dite_eq_right hg] at hp
-      by_cases ho1 : aFxWrap out_kind = aFxWrap 1
-      . rw [dite_eq_left ho1] at hp
-        by_cases hcb : aFxWrap ctrl_b <= aFxWrap 0
-        . rw [dite_eq_left hcb] at hp; omega
-        . rw [w0] at hcb; rw [w1] at ho1; exact ⟨ho1, by omega⟩
-      . rw [dite_eq_right ho1] at hp
-        by_cases ho2 : aFxWrap out_kind = aFxWrap 2
-        . rw [dite_eq_left ho2] at hp; split at hp <;> omega
-        . rw [dite_eq_right ho2] at hp
-          by_cases ho3 : aFxWrap out_kind = aFxWrap 3
-          . rw [dite_eq_left ho3] at hp; split at hp <;> omega
-          . rw [dite_eq_right ho3] at hp
-            by_cases ho4 : aFxWrap out_kind = aFxWrap 4
-            . rw [dite_eq_left ho4] at hp; split at hp <;> omega
-            . rw [dite_eq_right ho4] at hp
-              by_cases ho5 : aFxWrap out_kind = aFxWrap 5
-              . rw [dite_eq_left ho5] at hp; split at hp <;> omega
-              . rw [dite_eq_right ho5] at hp
-                by_cases ho6 : aFxWrap out_kind = aFxWrap 6
-                . rw [dite_eq_left ho6] at hp; split at hp <;> omega
-                . rw [dite_eq_right ho6] at hp; omega
-  refine ⟨?_, ?_, ?_, ?_⟩
-  . intro hp1
-    have ⟨ho1, hcb1⟩ := h15 1 (Or.inl rfl) hp1
-    unfold os_net_tcp_access_os_net_tcp_classify_permit_typed at hp1
-    by_cases hg : ((!os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed state conn_open is_tls) ||
-                   decide (aFxWrap state = aFxWrap 0) || decide (aFxWrap out_kind = aFxWrap 0)) = true
-    . rw [dite_eq_left hg] at hp1; omega
-    . rw [dite_eq_right hg, dite_eq_left (by rw [w1]; exact ho1), dite_eq_right (by rw [w0]; omega)] at hp1
-      by_cases hc1 : (decide (aFxWrap conn_open = aFxWrap 0) &&
-                      (decide (aFxWrap state = aFxWrap 1) || decide (aFxWrap state = aFxWrap 2))) = true
-      . unfold os_net_tcp_access_os_net_tcp_setup_ctrl_ok_typed
-        simp only [dite_false_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hc1 ⊢
-        simp only [w0, w1, w2] at hc1 ⊢
-        exact ⟨hc1.1, hc1.2, trivial, hcb1, hnorm⟩
-      . rw [dite_eq_right hc1] at hp1; split at hp1 <;> omega
-  . intro hp5
-    have ⟨ho1, hcb1⟩ := h15 5 (Or.inr rfl) hp5
-    unfold os_net_tcp_access_os_net_tcp_classify_permit_typed at hp5
-    by_cases hg : ((!os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed state conn_open is_tls) ||
-                   decide (aFxWrap state = aFxWrap 0) || decide (aFxWrap out_kind = aFxWrap 0)) = true
-    . rw [dite_eq_left hg] at hp5; omega
-    . rw [dite_eq_right hg, dite_eq_left (by rw [w1]; exact ho1), dite_eq_right (by rw [w0]; omega)] at hp5
-      by_cases hc1 : (decide (aFxWrap conn_open = aFxWrap 0) &&
-                      (decide (aFxWrap state = aFxWrap 1) || decide (aFxWrap state = aFxWrap 2))) = true
-      . rw [dite_eq_left hc1] at hp5; omega
-      . rw [dite_eq_right hc1] at hp5
-        by_cases hc5 : (((((decide (aFxWrap conn_open = aFxWrap 1) &&
-                            (decide (aFxWrap state = aFxWrap 2) || decide (aFxWrap state = aFxWrap 5))) ||
-                           decide (aFxWrap state = aFxWrap 3)) ||
-                          decide (aFxWrap state = aFxWrap 4)) ||
-                         decide (aFxWrap state = aFxWrap 6)) ||
-                        decide (aFxWrap state = aFxWrap 7)) = true
-        . unfold os_net_tcp_access_os_net_tcp_ctrl_emit_ok_typed
-          simp only [dite_false_true, dite_true_true, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hc5 ⊢
-          simp only [w1, w2, w3, w4, w5, w6, w7] at hc5 ⊢
-          refine ⟨trivial, hcb1, ?_⟩
-          rcases hc5 with (((⟨hco1, hs25⟩ | hs3) | hs4) | hs6) | hs7
-          . exact Or.inl ⟨hco1, hs25, hnorm⟩
-          . exact Or.inr ⟨Or.inl (Or.inl (Or.inl hs3)), hord⟩
-          . exact Or.inr ⟨Or.inl (Or.inl (Or.inr hs4)), hord⟩
-          . exact Or.inr ⟨Or.inl (Or.inr hs6), hord⟩
-          . exact Or.inr ⟨Or.inr hs7, hord⟩
-        . rw [dite_eq_right hc5] at hp5; omega
-  . intro chunk_len hs_used hp2 hcl_lo hcl_hi hhs_lo hhs_hi hsum
-    unfold os_net_tcp_access_os_net_tcp_classify_permit_typed at hp2
-    by_cases hg : ((!os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed state conn_open is_tls) ||
-                   decide (aFxWrap state = aFxWrap 0) || decide (aFxWrap out_kind = aFxWrap 0)) = true
-    . rw [dite_eq_left hg] at hp2; omega
-    . rw [dite_eq_right hg] at hp2
-      by_cases ho1 : aFxWrap out_kind = aFxWrap 1
-      . rw [dite_eq_left ho1] at hp2; split at hp2; omega; split at hp2; omega; split at hp2 <;> omega
-      . rw [dite_eq_right ho1] at hp2
-        by_cases ho2 : aFxWrap out_kind = aFxWrap 2
-        . rw [dite_eq_left ho2] at hp2
-          by_cases hc2 : ((decide (aFxWrap state = aFxWrap 2) && decide (aFxWrap conn_open = aFxWrap 0)) &&
-                          decide (aFxWrap is_tls = aFxWrap 1)) = true
-          . unfold os_net_tcp_access_os_net_tcp_tls_hs_ok_typed
-            simp only [dite_false_true, Bool.and_eq_true, decide_eq_true_eq] at hc2 ⊢
-            simp only [w0, w1, w2, w32768] at hc2 ⊢
-            have hsin : inFix61 (aFxWrap hs_used + aFxWrap chunk_len) := by unfold inFix61; omega
-            have hadd : aFxWrap (aFxAddInt hs_used chunk_len) = aFxWrap hs_used + aFxWrap chunk_len := by
-              unfold aFxAddInt; rw [aFxWrap_of_inFix61 hsin, aFxWrap_of_inFix61 hsin]
-            exact ⟨hc2.1.2, hc2.1.1, hcl_lo, hcl_hi, hhs_lo, hhs_hi, by rw [hadd]; exact hsum, hnorm⟩
-          . rw [dite_eq_right hc2] at hp2; omega
-        . rw [dite_eq_right ho2] at hp2
-          by_cases ho3 : aFxWrap out_kind = aFxWrap 3
-          . rw [dite_eq_left ho3] at hp2; split at hp2 <;> omega
-          . rw [dite_eq_right ho3] at hp2
-            by_cases ho4 : aFxWrap out_kind = aFxWrap 4
-            . rw [dite_eq_left ho4] at hp2; split at hp2 <;> omega
-            . rw [dite_eq_right ho4] at hp2
-              by_cases ho5 : aFxWrap out_kind = aFxWrap 5
-              . rw [dite_eq_left ho5] at hp2; split at hp2 <;> omega
-              . rw [dite_eq_right ho5] at hp2
-                by_cases ho6 : aFxWrap out_kind = aFxWrap 6
-                . rw [dite_eq_left ho6] at hp2; split at hp2 <;> omega
-                . rw [dite_eq_right ho6] at hp2; omega
-  . intro pay_len hp6 hpl_lo hpl_hi
-    unfold os_net_tcp_access_os_net_tcp_classify_permit_typed at hp6
-    by_cases hg : ((!os_net_tcp_access_os_net_tcp_reachable_tuple_p_typed state conn_open is_tls) ||
-                   decide (aFxWrap state = aFxWrap 0) || decide (aFxWrap out_kind = aFxWrap 0)) = true
-    . rw [dite_eq_left hg] at hp6; omega
-    . rw [dite_eq_right hg] at hp6
-      by_cases ho1 : aFxWrap out_kind = aFxWrap 1
-      . rw [dite_eq_left ho1] at hp6; split at hp6; omega; split at hp6; omega; split at hp6 <;> omega
-      . rw [dite_eq_right ho1] at hp6
-        by_cases ho2 : aFxWrap out_kind = aFxWrap 2
-        . rw [dite_eq_left ho2] at hp6; split at hp6 <;> omega
-        . rw [dite_eq_right ho2] at hp6
-          by_cases ho3 : aFxWrap out_kind = aFxWrap 3
-          . rw [dite_eq_left ho3] at hp6; split at hp6 <;> omega
-          . rw [dite_eq_right ho3] at hp6
-            by_cases ho4 : aFxWrap out_kind = aFxWrap 4
-            . rw [dite_eq_left ho4] at hp6; split at hp6 <;> omega
-            . rw [dite_eq_right ho4] at hp6
-              by_cases ho5 : aFxWrap out_kind = aFxWrap 5
-              . rw [dite_eq_left ho5] at hp6
-                by_cases hc6 : (decide (aFxWrap is_tls = aFxWrap 1) &&
-                                ((((decide (aFxWrap conn_open = aFxWrap 1) &&
-                                    (decide (aFxWrap state = aFxWrap 2) || decide (aFxWrap state = aFxWrap 5))) ||
-                                   decide (aFxWrap state = aFxWrap 3)) ||
-                                  decide (aFxWrap state = aFxWrap 6)) ||
-                                 decide (aFxWrap state = aFxWrap 7))) = true
-                . unfold os_net_tcp_access_os_net_tcp_session_ctl_ok_typed
-                  simp only [dite_false_true, dite_true_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hc6 ⊢
-                  simp only [w1, w2, w3, w5, w6, w7, w256] at hc6 ⊢
-                  refine ⟨hpl_lo, hpl_hi, trivial, ?_⟩
-                  rcases hc6.2 with ((⟨hco1, hs25⟩ | hs3) | hs6) | hs7
-                  . exact Or.inl ⟨hco1, hs25, hnorm⟩
-                  . exact Or.inr ⟨Or.inl (Or.inl hs3), hord⟩
-                  . exact Or.inr ⟨Or.inl (Or.inr hs6), hord⟩
-                  . exact Or.inr ⟨Or.inr hs7, hord⟩
-                . rw [dite_eq_right hc6] at hp6; omega
-              . rw [dite_eq_right ho5] at hp6
-                by_cases ho6 : aFxWrap out_kind = aFxWrap 6
-                . rw [dite_eq_left ho6] at hp6; split at hp6 <;> omega
-                . rw [dite_eq_right ho6] at hp6; omega
+  dsimp only
+  simp only [os_net_tcp_access_os_net_tcp_classify_permit_typed, os_net_tcp_access_os_net_tcp_setup_ctrl_ok_typed,
+    os_net_tcp_access_os_net_tcp_ctrl_emit_ok_typed, os_net_tcp_access_os_net_tcp_tls_hs_ok_typed,
+    os_net_tcp_access_os_net_tcp_session_ctl_ok_typed, aFxAddInt]
+  simp +decide only [wl, dite_eq_ite, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, hnorm, hord]
+  refine And.intro ?_ (And.intro ?_ (And.intro (fun c u _ h1 h2 h3 h4 h5 => ?_) ?_))
+  . grind
+  . grind
+  . have := aFxWrap_of_inFix61 (show inFix61 (aFxWrap u + aFxWrap c) by unfold inFix61; omega)
+    grind
+  . grind
 
 -- ---------------------------------------------------------------------------
 -- NT5: RFC 5961 Exact-Match RST Safety Across Synchronized States & RFC 1337 TW
@@ -966,87 +491,10 @@ theorem NT5_rfc5961_exact_match_rst (state seg_seq rcv_nxt rcv_wnd : Int) :
           os_net_tcp_access_os_net_tcp_seq_lt_typed seg_seq
             (os_net_tcp_access_os_net_tcp_u32_typed (aFxAddInt rcv_nxt rcv_wnd)) = true))) ->
       os_net_tcp_access_os_net_tcp_rst_action_typed state seg_seq rcv_nxt rcv_wnd = 0) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  . intro h8
-    unfold os_net_tcp_access_os_net_tcp_rst_action_typed
-    rw [dite_eq_left (by rw [w8]; exact h8)]
-  . intro h2
-    unfold os_net_tcp_access_os_net_tcp_rst_action_typed at h2
-    by_cases h8 : aFxWrap state = aFxWrap 8
-    . rw [dite_eq_left h8] at h2; omega
-    . rw [dite_eq_right h8] at h2
-      by_cases hbad : ((decide (aFxWrap state < aFxWrap 2) || decide (aFxWrap state > aFxWrap 7)) ||
-                       decide (aFxWrap rcv_wnd < aFxWrap 0) || decide (aFxWrap rcv_wnd > aFxWrap 65535)) = true
-      . rw [dite_eq_left hbad] at h2; omega
-      . rw [dite_eq_right hbad] at h2
-        simp only [Bool.or_eq_true, decide_eq_true_eq] at hbad
-        rw [w0, w2, w7, w65535] at hbad
-        by_cases heq : aFxWrap (os_net_tcp_access_os_net_tcp_u32_typed seg_seq) =
-                       aFxWrap (os_net_tcp_access_os_net_tcp_u32_typed rcv_nxt)
-        . rw [aFxWrap_of_inFix61 (u32_inFix61 seg_seq), aFxWrap_of_inFix61 (u32_inFix61 rcv_nxt)] at heq
-          exact ⟨by omega, by omega, heq⟩
-        . rw [dite_eq_right heq] at h2
-          by_cases hchal : (if _h : aFxWrap rcv_wnd > aFxWrap 0 then
-                              if _h : os_net_tcp_access_os_net_tcp_seq_lt_typed rcv_nxt seg_seq = true then
-                                os_net_tcp_access_os_net_tcp_seq_lt_typed seg_seq
-                                  (os_net_tcp_access_os_net_tcp_u32_typed (aFxAddInt rcv_nxt rcv_wnd))
-                              else false
-                            else false) = true
-          . rw [dite_eq_left hchal] at h2; omega
-          . rw [dite_eq_right hchal] at h2; omega
-  . intro h1
-    unfold os_net_tcp_access_os_net_tcp_rst_action_typed at h1
-    by_cases h8 : aFxWrap state = aFxWrap 8
-    . rw [dite_eq_left h8] at h1; omega
-    . rw [dite_eq_right h8] at h1
-      by_cases hbad : ((decide (aFxWrap state < aFxWrap 2) || decide (aFxWrap state > aFxWrap 7)) ||
-                       decide (aFxWrap rcv_wnd < aFxWrap 0) || decide (aFxWrap rcv_wnd > aFxWrap 65535)) = true
-      . rw [dite_eq_left hbad] at h1; omega
-      . rw [dite_eq_right hbad] at h1
-        simp only [Bool.or_eq_true, decide_eq_true_eq] at hbad
-        rw [w0, w2, w7, w65535] at hbad
-        by_cases heq : aFxWrap (os_net_tcp_access_os_net_tcp_u32_typed seg_seq) =
-                       aFxWrap (os_net_tcp_access_os_net_tcp_u32_typed rcv_nxt)
-        . rw [dite_eq_left heq] at h1; omega
-        . rw [dite_eq_right heq] at h1
-          by_cases hchal : (if _h : aFxWrap rcv_wnd > aFxWrap 0 then
-                              if _h : os_net_tcp_access_os_net_tcp_seq_lt_typed rcv_nxt seg_seq = true then
-                                os_net_tcp_access_os_net_tcp_seq_lt_typed seg_seq
-                                  (os_net_tcp_access_os_net_tcp_u32_typed (aFxAddInt rcv_nxt rcv_wnd))
-                              else false
-                            else false) = true
-          . simp only [dite_false_true] at hchal
-            rw [w0] at hchal
-            exact ⟨by omega, by omega, hchal.1, hchal.2.1, hchal.2.2⟩
-          . rw [dite_eq_right hchal] at h1; omega
-  . intro hnot
-    unfold os_net_tcp_access_os_net_tcp_rst_action_typed
-    by_cases h8 : aFxWrap state = aFxWrap 8
-    . rw [dite_eq_left h8]
-    . rw [dite_eq_right h8]
-      by_cases hbad : ((decide (aFxWrap state < aFxWrap 2) || decide (aFxWrap state > aFxWrap 7)) ||
-                       decide (aFxWrap rcv_wnd < aFxWrap 0) || decide (aFxWrap rcv_wnd > aFxWrap 65535)) = true
-      . rw [dite_eq_left hbad]
-      . rw [dite_eq_right hbad]
-        simp only [Bool.or_eq_true, decide_eq_true_eq] at hbad
-        rw [w0, w2, w7, w65535] at hbad
-        by_cases heq : aFxWrap (os_net_tcp_access_os_net_tcp_u32_typed seg_seq) =
-                       aFxWrap (os_net_tcp_access_os_net_tcp_u32_typed rcv_nxt)
-        . exfalso
-          rw [aFxWrap_of_inFix61 (u32_inFix61 seg_seq), aFxWrap_of_inFix61 (u32_inFix61 rcv_nxt)] at heq
-          exact hnot ⟨by omega, by omega, by omega, by omega, Or.inl heq⟩
-        . rw [dite_eq_right heq]
-          by_cases hchal : (if _h : aFxWrap rcv_wnd > aFxWrap 0 then
-                              if _h : os_net_tcp_access_os_net_tcp_seq_lt_typed rcv_nxt seg_seq = true then
-                                os_net_tcp_access_os_net_tcp_seq_lt_typed seg_seq
-                                  (os_net_tcp_access_os_net_tcp_u32_typed (aFxAddInt rcv_nxt rcv_wnd))
-                              else false
-                            else false) = true
-          . exfalso
-            simp only [dite_false_true] at hchal
-            rw [w0] at hchal
-            exact hnot ⟨by omega, by omega, by omega, by omega, Or.inr hchal⟩
-          . rw [dite_eq_right hchal]
+  have hu := fun x => aFxWrap_of_inFix61 (u32_inFix61 x)
+  unfold os_net_tcp_access_os_net_tcp_rst_action_typed
+  simp +decide only [wl, dite_eq_ite, Bool.or_eq_true, decide_eq_true_eq, hu, dite_false_true]
+  grind
 
 -- ---------------------------------------------------------------------------
 -- NT6: Extracted OOO Reassembly Cap (<= 4 Segments & <= rx_cap - rx_credit_used)
@@ -1059,20 +507,11 @@ theorem NT6_ooo_reassembly_cap (ooo_count seg_len rx_used rx_cap overlaps : Int)
     1 <= aFxWrap seg_len /\ rx_used + aFxWrap seg_len <= rx_cap := by
   intro h
   have hrxu_in : inFix61 rx_used := by unfold inFix61; omega
-  have hrxc_in : inFix61 rx_cap := by unfold inFix61; omega
-  unfold os_net_tcp_access_os_net_tcp_ooo_admit_typed at h
-  simp only [dite_false_true] at h
-  rcases h with ⟨hc_lo, hc_hi, hov, hseg_lo, hrx⟩
-  simp only [w0, w1, w4] at hc_lo hc_hi hov hseg_lo
-  unfold os_net_tcp_access_os_net_tcp_rx_admit_typed at hrx
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hrx
-  rw [aFxWrap_of_inFix61 hrxu_in, aFxWrap_of_inFix61 hrxc_in, w0, w65536] at hrx
-  have hseg_hi : aFxWrap seg_len <= rx_cap := hrx.1.2
-  have hsum_in : inFix61 (rx_used + aFxWrap seg_len) := by unfold inFix61; omega
-  have hle := hrx.2
-  unfold aFxAddInt at hle
-  rw [aFxWrap_of_inFix61 hrxu_in, aFxWrap_of_inFix61 hsum_in, aFxWrap_of_inFix61 hsum_in] at hle
-  exact ⟨hc_lo, by omega, hov, hseg_lo, hle⟩
+  simp +decide only [os_net_tcp_access_os_net_tcp_ooo_admit_typed, os_net_tcp_access_os_net_tcp_rx_admit_typed,
+    dite_false_true, Bool.and_eq_true, decide_eq_true_eq, wl, aFxWrap_of_inFix61 hrxu_in,
+    aFxWrap_of_inFix61 (show inFix61 rx_cap by unfold inFix61; omega)] at h
+  rw [wadd (by rw [aFxWrap_of_inFix61 hrxu_in]; unfold inFix61; omega), aFxWrap_of_inFix61 hrxu_in] at h
+  omega
 
 -- ---------------------------------------------------------------------------
 -- NT7: RTO Monotonic Bounded Backoff (200 <= rto' <= 60000 and rto' >= rto)
@@ -1083,14 +522,10 @@ theorem NT7_rto_monotonic_bounded_backoff (rto_ms : Int)
     let next := os_net_tcp_access_os_net_tcp_rto_backoff_typed rto_ms
     200 <= next /\ next <= 60000 /\ next >= rto_ms := by
   have hin : inFix61 rto_ms := by unfold inFix61; omega
-  have hw : aFxWrap rto_ms = rto_ms := aFxWrap_of_inFix61 hin
-  unfold os_net_tcp_access_os_net_tcp_rto_backoff_typed
-  rw [dite_eq_right (by rw [hw, w200]; omega)]
-  by_cases hge : rto_ms >= 30000
-  . rw [dite_eq_left (by rw [hw, w30000]; exact hge)]; omega
-  . rw [dite_eq_right (by rw [hw, w30000]; exact hge)]
-    rw [aFxMulInt_of_inFix61 hin (by unfold inFix61; omega) (by unfold inFix61; omega)]
-    omega
+  simp +decide only [os_net_tcp_access_os_net_tcp_rto_backoff_typed, aFxWrap_of_inFix61 hin, wl,
+    aFxMulInt_of_inFix61 hin (show inFix61 2 by unfold inFix61; omega)
+      (show inFix61 (rto_ms * 2) by unfold inFix61; omega)]
+  split <;> (try split) <;> omega
 
 -- ---------------------------------------------------------------------------
 -- NT8: MSS Clamping & Small-MSS Rejection Soundness (Incl. Off-Link IPv6)
@@ -1113,81 +548,20 @@ theorem NT8_mss_clamping_and_small_mss_rejection (family peer_mss eff_mtu : Int)
       (peer_mss >= 1220 -> os_net_tcp_access_os_net_tcp_mss_clamp_typed 6 peer_mss 1280 = 1220)) := by
   have hpw := aFxWrap_of_inFix61 hpm
   have hmw := aFxWrap_of_inFix61 hmtu
-  refine ⟨?_, ?_, ?_⟩
-  . intro ⟨_, hlo, hhi⟩
-    constructor
-    . intro hlt
-      unfold os_net_tcp_access_os_net_tcp_mss_clamp_typed
-      rw [dite_eq_left (rfl : aFxWrap 4 = aFxWrap 4),
-          dite_eq_left (by simp only [Bool.or_eq_true, decide_eq_true_eq, hmw, hpw, w576, w536]; right; exact hlt)]
-    . intro hge
-      unfold os_net_tcp_access_os_net_tcp_mss_clamp_typed
-      rw [dite_eq_left (rfl : aFxWrap 4 = aFxWrap 4),
-          dite_eq_right (by simp only [Bool.or_eq_true, decide_eq_true_eq, hmw, hpw, w576, w536]; omega)]
-      dsimp only
-      have hsub_in : inFix61 (eff_mtu - 40) := by unfold inFix61; omega
-      have hsub_eq : aFxSubInt eff_mtu 40 = eff_mtu - 40 :=
-        aFxSubInt_of_inFix61 hmtu (by unfold inFix61; omega) hsub_in
-      rw [hsub_eq]
-      have hsub_w : aFxWrap (eff_mtu - 40) = eff_mtu - 40 := aFxWrap_of_inFix61 hsub_in
-      by_cases hgt : eff_mtu - 40 > 1460
-      . have hcap : (if _h : aFxWrap (eff_mtu - 40) > aFxWrap 1460 then (1460 : Int) else eff_mtu - 40) = 1460 :=
-          dite_eq_left (by rw [hsub_w, w1460]; exact hgt)
-        rw [hcap]
-        by_cases hlt : peer_mss < 1460
-        . rw [dite_eq_left (by rw [hpw, w1460]; exact hlt)]; omega
-        . rw [dite_eq_right (by rw [hpw, w1460]; exact hlt)]; omega
-      . have hcap : (if _h : aFxWrap (eff_mtu - 40) > aFxWrap 1460 then (1460 : Int) else eff_mtu - 40) = eff_mtu - 40 :=
-          dite_eq_right (by rw [hsub_w, w1460]; exact hgt)
-        rw [hcap]
-        by_cases hlt : peer_mss < eff_mtu - 40
-        . rw [dite_eq_left (by rw [hpw, hsub_w]; exact hlt)]; omega
-        . rw [dite_eq_right (by rw [hpw, hsub_w]; exact hlt)]; omega
-  . intro ⟨_, hlo, hhi⟩
-    constructor
-    . intro hlt
-      unfold os_net_tcp_access_os_net_tcp_mss_clamp_typed
-      rw [dite_eq_right (by rw [w6, w4]; omega), dite_eq_left (rfl : aFxWrap 6 = aFxWrap 6),
-          dite_eq_left (by simp only [Bool.or_eq_true, decide_eq_true_eq]; rw [hmw, hpw, w1280, w1220]; right; exact hlt)]
-    . intro hge
-      unfold os_net_tcp_access_os_net_tcp_mss_clamp_typed
-      rw [dite_eq_right (by rw [w6, w4]; omega), dite_eq_left (rfl : aFxWrap 6 = aFxWrap 6),
-          dite_eq_right (by simp only [Bool.or_eq_true, decide_eq_true_eq]; rw [hmw, hpw, w1280, w1220]; omega)]
-      dsimp only
-      have hsub_in : inFix61 (eff_mtu - 60) := by unfold inFix61; omega
-      have hsub_eq : aFxSubInt eff_mtu 60 = eff_mtu - 60 :=
-        aFxSubInt_of_inFix61 hmtu (by unfold inFix61; omega) hsub_in
-      rw [hsub_eq]
-      have hsub_w : aFxWrap (eff_mtu - 60) = eff_mtu - 60 := aFxWrap_of_inFix61 hsub_in
-      by_cases hgt : eff_mtu - 60 > 1440
-      . have hcap : (if _h : aFxWrap (eff_mtu - 60) > aFxWrap 1440 then (1440 : Int) else eff_mtu - 60) = 1440 :=
-          dite_eq_left (by rw [hsub_w, w1440]; exact hgt)
-        rw [hcap]
-        by_cases hlt : peer_mss < 1440
-        . rw [dite_eq_left (by rw [hpw, w1440]; exact hlt)]; omega
-        . rw [dite_eq_right (by rw [hpw, w1440]; exact hlt)]; omega
-      . have hcap : (if _h : aFxWrap (eff_mtu - 60) > aFxWrap 1440 then (1440 : Int) else eff_mtu - 60) = eff_mtu - 60 :=
-          dite_eq_right (by rw [hsub_w, w1440]; exact hgt)
-        rw [hcap]
-        by_cases hlt : peer_mss < eff_mtu - 60
-        . rw [dite_eq_left (by rw [hpw, hsub_w]; exact hlt)]; omega
-        . rw [dite_eq_right (by rw [hpw, hsub_w]; exact hlt)]; omega
-  . intro ifc_mtu him h1280
-    have hiw := aFxWrap_of_inFix61 him
-    constructor
-    . unfold os_net_tcp_access_os_net_tcp_eff_mtu_typed
-      rw [dite_eq_right (by rw [w6, w4]; omega), dite_eq_left (rfl : aFxWrap 6 = aFxWrap 6),
-          dite_eq_right (by rw [hiw, w1280]; omega), dite_eq_left (rfl : aFxWrap 1 = aFxWrap 1)]
-    . intro hge
-      unfold os_net_tcp_access_os_net_tcp_mss_clamp_typed
-      rw [dite_eq_right (by rw [w6, w4]; omega), dite_eq_left (rfl : aFxWrap 6 = aFxWrap 6),
-          dite_eq_right (by simp only [Bool.or_eq_true, decide_eq_true_eq]; rw [hpw, w1280, w1220]; omega)]
-      dsimp only
-      have h1220 : aFxSubInt 1280 60 = 1220 := rfl
-      rw [h1220]
-      have hcap : (if _h : aFxWrap 1220 > aFxWrap 1440 then (1440 : Int) else 1220) = 1220 :=
-        dite_eq_right (by rw [w1220, w1440]; omega)
-      rw [hcap, dite_eq_right (by rw [hpw, w1220]; omega)]
+  unfold os_net_tcp_access_os_net_tcp_mss_clamp_typed os_net_tcp_access_os_net_tcp_eff_mtu_typed
+  simp +decide only [wl, dite_eq_ite, Bool.or_eq_true, decide_eq_true_eq, hpw, hmw, apply_ite aFxWrap]
+  refine And.intro (fun h => ?_) (And.intro (fun h => ?_) (fun i hi h => ?_))
+  . have h1 := aFxSubInt_of_inFix61 (b := 40) hmtu (by unfold inFix61; omega) (by unfold inFix61; omega)
+    have h2 := aFxWrap_of_inFix61 (show inFix61 (eff_mtu - 40) by unfold inFix61; omega)
+    grind
+  . have h1 := aFxSubInt_of_inFix61 (b := 60) hmtu (by unfold inFix61; omega) (by unfold inFix61; omega)
+    have h2 := aFxWrap_of_inFix61 (show inFix61 (eff_mtu - 60) by unfold inFix61; omega)
+    have h3 : aFxWrap 1440 = 1440 := rfl
+    grind
+  . have := aFxWrap_of_inFix61 hi
+    have h1 : aFxSubInt 1280 60 = 1220 := rfl
+    have h2 : aFxWrap 1220 = 1220 := rfl
+    grind
 
 -- ---------------------------------------------------------------------------
 -- RFC 5681 Piecewise IW & Congestion Control Step Safety Witness

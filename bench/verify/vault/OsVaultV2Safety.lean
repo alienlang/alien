@@ -40,6 +40,15 @@ set_option linter.unusedVariables false
 def inFix61 (n : Int) : Prop :=
   -1152921504606846976 <= n /\ n <= 1152921504606846975
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem W {n : Int} (h : inFix61 n) : aFxWrap n = n := by
   unfold inFix61 at h
   unfold aFxWrap aFxModVal aFxHalf
@@ -70,18 +79,7 @@ private theorem valid_id_imp {x : Int} (hx : inFix61 x)
     1 <= x /\ x <= 4503599627370495 := by
   unfold os_vault_v2_access_valid_id_p_typed at h
   simp only [Bool.and_eq_true, decide_eq_true_eq, W hx] at h
-  have w1 : aFxWrap 1 = 1 := rfl
-  have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  rw [w1, wm] at h; omega
-
-private theorem valid_ts_imp {x : Int} (hx : inFix61 x)
-    (h : os_vault_v2_access_valid_ts_p_typed x = true) :
-    0 <= x /\ x <= 4503599627370495 := by
-  unfold os_vault_v2_access_valid_ts_p_typed at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq, W hx] at h
-  have w0 : aFxWrap 0 = 0 := rfl
-  have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  rw [w0, wm] at h; omega
+  simp +decide only [wl] at h; omega
 
 private theorem rcpt_imp {rv ru rcd rtk ro eo ram rdm rbe rle rde rdec nm rexp : Int}
     (h1 : inFix61 rv) (h2 : inFix61 ru) (h3 : inFix61 rcd) (h4 : inFix61 rtk)
@@ -94,10 +92,7 @@ private theorem rcpt_imp {rv ru rcd rtk ro eo ram rdm rbe rle rde rdec nm rexp :
   unfold os_vault_v2_access_action_rcpt_ok_typed at h
   simp only [dite_true_iff, Bool.and_eq_true, decide_eq_true_eq, W h1, W h2, W h3, W h4,
              W h5, W h6, W h7, W h8, W h9, W h10, W h11, W h12, W h13, W h14] at h
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w7 : aFxWrap 7 = 7 := rfl
-  have w18 : aFxWrap 18 = 18 := rfl
-  rw [w1, w7, w18] at h
+  simp +decide only [wl] at h
   have hn := valid_id_imp h13 h.2.2.2.2.2.2.2.2.2.2.2.1
   have he := valid_id_imp h14 h.2.2.2.2.2.2.2.2.2.2.2.2.1
   omega
@@ -119,13 +114,7 @@ theorem V2_1_import_safety
   unfold os_vault_v2_access_os_vlt_v2_import_ok_typed at hok
   simp only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
              W hcd, W hcu, W hunl, W hib, W hrc, W hlc, W hores, W hoq, W hac, W hse, W hke, W hadz] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w19 : aFxWrap 19 = 19 := rfl
-  have w64 : aFxWrap 64 = 64 := rfl
-  have w192 : aFxWrap 192 = 192 := rfl
-  have w4m : aFxWrap 4194304 = 4194304 := rfl
-  rw [w0, w1, w19, w64, w192, w4m] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨r_cd, r_cu, r_u, _, _, r_rc0, r_rc1, _, _, r_or0, r_or1, r_oq0, r_oq1, r_ac0, r_ac1, r_cap, _, r_q, r_ke, r_adz, r_rcpt⟩
   have h192 : inFix61 192 := by unfold inFix61; omega
   have hsub1 := W_sub h192 hrc (by unfold inFix61; omega)
@@ -152,10 +141,7 @@ theorem V2_2_export_encrypted_only
     rv = 1 /\ ru = 1 /\ ro = 256 /\ rdec = 1 := by
   unfold os_vault_v2_access_os_vlt_v2_export_ok_typed at hok
   simp only [dite_true_iff, decide_eq_true_eq, W hcd, W hcu, W hunl, W heo, W hko, W hne, W hkt, W hkc] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w19 : aFxWrap 19 = 19 := rfl
-  rw [w0, w1, w19] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨r1, _, r2, r3, r4, r5, r6, r7, r8⟩
   have hrcpt := rcpt_imp h1 h2 h3 h4 h5 (by unfold inFix61; omega) h6 h7 h8 h9 h10 h11 h12 h13 r8
   exact ⟨r1, r2, r3, r4, r5, r6, r7, hrcpt.1, hrcpt.2.1, hrcpt.2.2.2.2.1, hrcpt.2.2.2.2.2.2.2.2.2.2.1⟩
@@ -180,15 +166,7 @@ theorem V2_3_restore_safety
   simp only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
              W hcd, W hcu, W hrm, W hvs, W hsa, W hnpl, W hib, W hae, W hko, W hkt,
              W hrc, W hlc, W hores, W hoq, W hac, W hse, W hke, W hadz] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w19 : aFxWrap 19 = 19 := rfl
-  have w64 : aFxWrap 64 = 64 := rfl
-  have w128 : aFxWrap 128 = 128 := rfl
-  have w192 : aFxWrap 192 = 192 := rfl
-  have w4m : aFxWrap 4194304 = 4194304 := rfl
-  rw [w0, w1, w2, w19, w64, w128, w192, w4m] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨r_cd, _, r_mode, _, _, r_ae, r_ko, r_kt, r_rc0, r_rc1, _, _, _, _, _, _, r_ac0, r_ac1, r_cap, _, _, r_ke, r_adz, r_rcpt⟩
   have h192 : inFix61 192 := by unfold inFix61; omega
   have hsub1 := W_sub h192 hrc (by unfold inFix61; omega)
@@ -221,15 +199,7 @@ theorem V2_4_hw_unlock_safety
              W hnm, W hbo, W hfs, W hpl, W hko, W haid, W hlaid, W hast, W hau,
              W hbeq, W hleq, W hdeq, W hieq, W hbgeq, W hvgeq, W hdgeq, W hds, W hvs, W hqs, W hfro,
              W hfa, W hsig, W hup, W huv, W hch, W hrp, W hprf, W hcs, W hscp, W hscn] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w32 : aFxWrap 32 = 32 := rfl
-  have w128 : aFxWrap 128 = 128 := rfl
-  have w1000 : aFxWrap 1000 = 1000 := rfl
-  have wu32 : aFxWrap 4294967295 = 4294967295 := rfl
-  have wmax : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  rw [w0, w1, w2, w32, w128, w1000, wu32, wmax] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨_, _, _, r_bo, _, _, _, _, _, _, r_aid, r_ast, r_au, _, _, _, _, _, _, _, _, _, _, _,
                    r_fa, r_sig, r_up, r_uv, r_ch, r_rp, r_prf, _, _, _, _, _, r_cnt⟩
   refine ⟨r_bo, r_aid, r_ast, r_au, r_fa, r_sig, r_up, r_uv, r_ch, r_rp, r_prf, ?_, ?_⟩
@@ -243,8 +213,7 @@ theorem V2_4_hw_unlock_safety
 theorem V2_5_hw_required_blocks_pass_only (hr : Int) (hhr : inFix61 hr) :
     os_vault_v2_access_os_vlt_v2_pass_only_allowed_p_typed hr = true <-> hr = 0 := by
   unfold os_vault_v2_access_os_vlt_v2_pass_only_allowed_p_typed
-  have w0 : aFxWrap 0 = 0 := rfl
-  rw [W hhr, w0]; simp
+  simp +decide only [W hhr, wl]; simp
 
 /-- V2_6: Pre-CAS Passkey UV=1 admit forbids agents, enforces dom=19, kind=9, chrome CDJ, single-use <= 300s UV & op=2048 receipt. -/
 theorem V2_6_passkey_uv1_admit_safety
@@ -265,13 +234,7 @@ theorem V2_6_passkey_uv1_admit_safety
   unfold os_vault_v2_access_os_vlt_v2_passkey_uv1_admit_ok_typed at hok
   simp only [dite_true_iff, decide_eq_true_eq, W hcd, W hcu, W hisa, W hunl, W hck, W hcdj, W hrpm,
              W huvv, W huvu, W huvbe, W huvcd, W huvl, W hll, W huvrp, W huvts, W hnm0, W hst, W hmu, W hsc] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w9 : aFxWrap 9 = 9 := rfl
-  have w19 : aFxWrap 19 = 19 := rfl
-  have w300k : aFxWrap 300000 = 300000 := rfl
-  have wu32 : aFxWrap 4294967295 = 4294967295 := rfl
-  rw [w0, w1, w9, w19, w300k, wu32] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨r_cd, _, r_isa, _, r_ck, r_cdj, r_rpm, r_uvv, r_uvu, _, _, _, r_lep, r_rp,
                    r_uvts_v, r_nm0_v, r_le, r_age, r_st, r_mu, _, _, r_rcpt⟩
   have hts := valid_id_imp huvts r_uvts_v
@@ -290,11 +253,7 @@ theorem V2_7_passkey_uv1_sign_safety
     unl = 1 /\ uvl = ll /\ nm0 - uvts <= 300000 /\ cok = 1 /\ cce = 1 /\ nsc = osc + 1 := by
   unfold os_vault_v2_access_os_vlt_v2_passkey_uv1_sign_ok_typed at hok
   simp only [dite_true_iff, decide_eq_true_eq, W hunl, W huvl, W hll, W huvts, W hnm0, W hcok, W hcce, W hosc, W hnsc] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w300k : aFxWrap 300000 = 300000 := rfl
-  have wu32 : aFxWrap 4294967295 = 4294967295 := rfl
-  rw [w0, w1, w300k, wu32] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨r_u, _, r_l, r_ts, r_nm, r_le, r_age, r_c, r_ce, r_s0, r_s1, r_nsc⟩
   have hts := valid_id_imp huvts r_ts
   have hnmv := valid_id_imp hnm0 r_nm
@@ -322,19 +281,12 @@ theorem V2_8_sync_wire_admit_safety
   simp only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq,
              W hunl, W hsig, W hig, W hiself, W hae, W hueq, W hekeq, W hpheq, W hdb, W hsep,
              W hmep, W hsf, W hpls, W hdseq, W hsop, W hhms, W hwms, W hhcnt, W hhgt, W hadel, W hcq] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w8k : aFxWrap 8192 = 8192 := rfl
-  have w65k : aFxWrap 65535 = 65535 := rfl
-  have w1m : aFxWrap 1048576 = 1048576 := rfl
-  have wmax : aFxWrap 4503599627370495 = 4503599627370495 := rfl
   have h1k : inFix61 1 := by unfold inFix61; omega
   have h600k : inFix61 600000 := by unfold inFix61; omega
   have hmaxk : inFix61 4503599627370495 := by unfold inFix61; omega
   have wsubm : aFxWrap (aFxSubInt 4503599627370495 600000) = 4503599627370495 - 600000 :=
     W_sub hmaxk h600k (by unfold inFix61; omega)
-  rw [w0, w1, w2, w8k, w65k, w1m, wmax, wsubm] at hok
+  simp +decide only [wsubm, wl] at hok
   rcases hok with ⟨_, r_sig, r_ig, r_is, r_ae, _, _, _, _, _, _, _, r_ep, _, _, r_p0, r_p1, r_dq, _,
                    _, r_wv, r_wcap, r_sk, _, _, _, r_ad, r_cq⟩
   have hadd1 := W_add hpls h1k (by unfold inFix61; omega)
@@ -360,13 +312,7 @@ theorem V2_9_group_op_initiator_safety
   unfold os_vault_v2_access_os_vlt_v2_group_op_ok_typed at hok
   simp only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq,
              W hcd, W hcu, W hunl, W hpf, W hoob, W hpep, W hnep, W hmc, W hsq, W hxnz, W hpm, W hip] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w16 : aFxWrap 16 = 16 := rfl
-  have w19 : aFxWrap 19 = 19 := rfl
-  have wmax : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  rw [w0, w1, w2, w16, w19, wmax] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨r_cd, _, _, r_pf, r_oob, r_p0, r_p1, r_nep, _, _, r_sq, r_x, _, _, r_pr, r_rcpt⟩
   have h1k : inFix61 1 := by unfold inFix61; omega
   have hadd := W_add hpep h1k (by unfold inFix61; omega)
@@ -389,12 +335,7 @@ theorem V2_10_group_ctrl_recv_auth
   simp only [dite_true_iff, Bool.or_eq_true, decide_eq_true_eq,
              W hunl, W hsig, W hsap, W hsrw, W hpcd, W hmc, W hxnz, W hsn,
              W hcep, W hpep, W hnep, W hpm, W hspr, W hcf, W hack, W hsb, W hwc] at hok
-  have w0 : aFxWrap 0 = 0 := rfl
-  have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  have w16 : aFxWrap 16 = 16 := rfl
-  have wmax : aFxWrap 4503599627370495 = 4503599627370495 := rfl
-  rw [w0, w1, w2, w16, wmax] at hok
+  simp +decide only [wl] at hok
   rcases hok with ⟨_, r_sig, r_sap, r_srw, r_pcd, _, _, r_x, r_sn, _, _, _, _, _, _, _, r_pr, _⟩
   refine ⟨r_sig, r_sap, r_srw, r_pcd, r_x, r_sn, ?_⟩
   intro hle; rcases r_pr with hgt | hs1 <;> omega
@@ -416,9 +357,7 @@ theorem V2_11_group_ctrl_binding_ack_and_finality_barrier
     simp only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
                W hunl, W hsig, W hsap, W hsrw, W hpcd, W hmc, W hxnz, W hsn,
                W hcep, W hpep, W hnep, W hpm, W hspr, W hcf, W hack, W hsb, W hwc] at hres
-    have w0 : aFxWrap 0 = 0 := rfl
-    have w1 : aFxWrap 1 = 1 := rfl
-    rw [w0, w1] at hres
+    simp +decide only [wl] at hres
     rcases hres with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, r_br⟩
     rcases r_br with (⟨⟨hcf1, _⟩, _⟩ | ⟨⟨⟨⟨⟨_, _⟩, hack0⟩, hnepc⟩, _⟩, _⟩) | ⟨⟨⟨⟨_, _⟩, hnepc⟩, _⟩, hwc1⟩ <;> omega
 

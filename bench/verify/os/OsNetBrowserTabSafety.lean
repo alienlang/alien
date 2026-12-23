@@ -38,28 +38,22 @@ private theorem aFxWrap_of_inFix61 {n : Int} (h : inFix61 n) : aFxWrap n = n := 
     rw [hmod]
     split <;> omega
 
+private theorem wl (n : Nat) (h : n < 1152921504606846976) :
+    aFxWrap (no_index (OfNat.ofNat n : Int)) = OfNat.ofNat n := by
+  show aFxWrap (n : Int) = (n : Int)
+  have h1 : Int.emod (n : Int) aFxModVal = n :=
+    Int.emod_eq_of_lt (Int.natCast_nonneg n) (Int.ofNat_lt.mpr (Nat.lt_trans h (by decide)))
+  unfold aFxWrap
+  rw [h1]
+  exact ite_eq_right_iff.mpr (fun hc => absurd (Int.ofNat_le.mp hc) (Nat.not_le.mpr h))
+
 private theorem wneg1 : aFxWrap (-1) = -1 := rfl
 private theorem w0 : aFxWrap 0 = 0 := rfl
 private theorem w1 : aFxWrap 1 = 1 := rfl
 private theorem w2 : aFxWrap 2 = 2 := rfl
 private theorem w3 : aFxWrap 3 = 3 := rfl
-private theorem w4 : aFxWrap 4 = 4 := rfl
-private theorem w16 : aFxWrap 16 = 16 := rfl
-private theorem w100 : aFxWrap 100 = 100 := rfl
 private theorem w128 : aFxWrap 128 = 128 := rfl
-private theorem w256 : aFxWrap 256 = 256 := rfl
-private theorem w300 : aFxWrap 300 = 300 := rfl
-private theorem w301 : aFxWrap 301 = 301 := rfl
-private theorem w302 : aFxWrap 302 = 302 := rfl
-private theorem w303 : aFxWrap 303 = 303 := rfl
-private theorem w307 : aFxWrap 307 = 307 := rfl
-private theorem w308 : aFxWrap 308 = 308 := rfl
-private theorem w399 : aFxWrap 399 = 399 := rfl
-private theorem w511 : aFxWrap 511 = 511 := rfl
-private theorem w599 : aFxWrap 599 = 599 := rfl
 private theorem w1024 : aFxWrap 1024 = 1024 := rfl
-private theorem wlimb28 : aFxWrap 268435455 = 268435455 := rfl
-private theorem wmaxid : aFxWrap 4503599627370495 = 4503599627370495 := rfl
 
 private theorem dite_false_true {P : Prop} [Decidable P] {b : Bool} :
     ((if _ : P then b else false) = true) <-> (P /\ b = true) := by
@@ -67,67 +61,18 @@ private theorem dite_false_true {P : Prop} [Decidable P] {b : Bool} :
 
 private theorem flag_iff {x : Int} (hx : inFix61 x) :
     browser_net_tab_access_tab_acc_flag_p_typed x = true <-> (x = 0 \/ x = 1) := by
-  simp only [browser_net_tab_access_tab_acc_flag_p_typed, aFxWrap_of_inFix61 hx, w0, w1,
-             Bool.or_eq_true, decide_eq_true_eq]
+  simp +decide only [browser_net_tab_access_tab_acc_flag_p_typed, aFxWrap_of_inFix61 hx,
+             Bool.or_eq_true, decide_eq_true_eq, wl]
 
 private theorem limb28_iff {x : Int} (hx : inFix61 x) :
     browser_net_tab_access_tab_acc_limb28_p_typed x = true <-> (0 <= x /\ x <= 268435455) := by
-  simp only [browser_net_tab_access_tab_acc_limb28_p_typed, aFxWrap_of_inFix61 hx, w0, wlimb28,
-             Bool.and_eq_true, decide_eq_true_eq, ge_iff_le]
+  simp +decide only [browser_net_tab_access_tab_acc_limb28_p_typed, aFxWrap_of_inFix61 hx,
+             Bool.and_eq_true, decide_eq_true_eq, ge_iff_le, wl]
 
 private theorem id_iff {x : Int} (hx : inFix61 x) :
     browser_net_tab_access_tab_acc_id_p_typed x = true <-> (1 <= x /\ x <= 4503599627370495) := by
-  simp only [browser_net_tab_access_tab_acc_id_p_typed, aFxWrap_of_inFix61 hx, w1, wmaxid,
-             Bool.and_eq_true, decide_eq_true_eq, ge_iff_le]
-
-private theorem kind_cap_iff {kind cap_mask tab_initiated : Int}
-    (hk : inFix61 kind) (hc : inFix61 cap_mask) (ht : inFix61 tab_initiated) :
-    browser_net_tab_access_tab_acc_kind_cap_ok_typed kind cap_mask tab_initiated = true <->
-      (0 <= cap_mask /\ cap_mask <= 511 /\
-       (tab_initiated = 0 \/ tab_initiated = 1) /\
-       ((kind = 0 /\ (tab_initiated = 0 \/ aFxWrap (aFxAndInt cap_mask 256) = 256)) \/
-        kind = 1 \/
-        kind = 2 \/
-        (kind = 3 /\ aFxWrap (aFxAndInt cap_mask 16) = 16))) := by
-  unfold browser_net_tab_access_tab_acc_kind_cap_ok_typed
-  simp only [dite_false_true, flag_iff ht,
-             aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 ht,
-             w0, w511, ge_iff_le]
-  constructor
-  . rintro ⟨hc0, hc1, htf, hbody⟩
-    refine ⟨hc0, hc1, htf, ?_⟩
-    by_cases hk0 : kind = 0
-    . left
-      simp only [aFxWrap_of_inFix61 hk, hk0, w0, w256, ↓reduceDIte, Bool.or_eq_true, decide_eq_true_eq] at hbody
-      by_cases h256 : aFxWrap (aFxAndInt cap_mask 256) = 256
-      . exact ⟨hk0, Or.inr h256⟩
-      . rcases hbody with ht0 | hdec
-        . exact ⟨hk0, Or.inl ht0⟩
-        . exfalso; exact h256 (of_decide_eq_true hdec)
-    . simp only [aFxWrap_of_inFix61 hk, hk0, w0, ↓reduceDIte] at hbody
-      by_cases hk1 : kind = 1
-      . exact Or.inr (Or.inl hk1)
-      . simp only [aFxWrap_of_inFix61 hk, hk1, w1, ↓reduceDIte] at hbody
-        by_cases hk2 : kind = 2
-        . exact Or.inr (Or.inr (Or.inl hk2))
-        . simp only [aFxWrap_of_inFix61 hk, hk2, w2, ↓reduceDIte] at hbody
-          by_cases hk3 : kind = 3
-          . simp only [aFxWrap_of_inFix61 hk, hk3, w3, w16, ↓reduceDIte] at hbody
-            exact Or.inr (Or.inr (Or.inr ⟨hk3, of_decide_eq_true hbody⟩))
-          . simp only [aFxWrap_of_inFix61 hk, hk3, w3, ↓reduceDIte] at hbody
-            exact absurd hbody (by decide)
-  . rintro ⟨hc0, hc1, htf, hcases⟩
-    refine ⟨hc0, hc1, htf, ?_⟩
-    rcases hcases with ⟨rfl, hnav⟩ | rfl | rfl | ⟨rfl, hemb⟩
-    . simp only [w0, w256, ↓reduceDIte, Bool.or_eq_true]
-      rcases hnav with ht0 | h256
-      . left; exact decide_eq_true ht0
-      . right; exact decide_eq_true h256
-    . simp only [w1, show (1 : Int) ≠ 0 by decide, ↓reduceDIte]
-    . simp only [w1, w2, show (2 : Int) ≠ 0 by decide, show (2 : Int) ≠ 1 by decide, ↓reduceDIte]
-    . simp only [w1, w2, w3, w16, show (3 : Int) ≠ 0 by decide, show (3 : Int) ≠ 1 by decide,
-                 show (3 : Int) ≠ 2 by decide, ↓reduceDIte]
-      exact decide_eq_true hemb
+  simp +decide only [browser_net_tab_access_tab_acc_id_p_typed, aFxWrap_of_inFix61 hx,
+             Bool.and_eq_true, decide_eq_true_eq, ge_iff_le, wl]
 
 private theorem cors_expose_iff {tab_eq_host acao_exposed acao_matches cred_include is_star : Int}
     (ht : inFix61 tab_eq_host) (he : inFix61 acao_exposed) (hm : inFix61 acao_matches)
@@ -142,11 +87,11 @@ private theorem cors_expose_iff {tab_eq_host acao_exposed acao_matches cred_incl
        ¬(cred_include = 1 /\ is_star = 1) /\
        (tab_eq_host = 1 \/ (acao_exposed = 1 /\ acao_matches = 1))) := by
   unfold browser_net_tab_access_tab_acc_cors_expose_ok_typed
-  simp only [dite_false_true, flag_iff ht, flag_iff he, flag_iff hm, flag_iff hc, flag_iff hs,
+  simp +decide only [dite_false_true, flag_iff ht, flag_iff he, flag_iff hm, flag_iff hc, flag_iff hs,
              aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 he, aFxWrap_of_inFix61 hm,
-             aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 hs, w1,
+             aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 hs,
              Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_true, Bool.and_eq_true,
-             decide_eq_true_eq, decide_eq_false_iff_not]
+             decide_eq_true_eq, decide_eq_false_iff_not, wl]
   constructor
   . rintro ⟨htf, hef, hmf, hcf, hsf, hnostar, hexp⟩
     refine ⟨htf, hef, hmf, hcf, hsf, ?_, hexp⟩
@@ -197,11 +142,11 @@ theorem BT1_tab_admission_and_host_origin_default_deny
        browser_net_tab_access_tab_acc_kind_cap_ok_typed kind cap_mask tab_initiated = true /\
        hdr_class = 0) := by
     unfold browser_net_tab_access_browser_tab_admit_ok_typed
-    simp only [dite_false_true, flag_iff ht, flag_iff hg,
+    simp +decide only [dite_false_true, flag_iff ht, flag_iff hg,
                browser_net_tab_access_tab_acc_hdr_allowed_ok_typed,
                aFxWrap_of_inFix61 hl, aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 ht,
-               aFxWrap_of_inFix61 hg, aFxWrap_of_inFix61 hm, aFxWrap_of_inFix61 hh,
-               w0, w1, w3, Bool.or_eq_true, decide_eq_true_eq, ge_iff_le]
+               aFxWrap_of_inFix61 hg, aFxWrap_of_inFix61 hm, aFxWrap_of_inFix61 hh, Bool.or_eq_true,
+                 decide_eq_true_eq, ge_iff_le, wl]
   refine ⟨hiff, ?_, ?_⟩
   . intro hth hhg
     apply Bool.eq_false_iff.mpr
@@ -223,31 +168,11 @@ theorem BT1b_kind_cap_and_restricted_header_confinement
     (kind = 0 -> tab_initiated = 1 -> aFxWrap (aFxAndInt cap_mask 256) != 256 ->
       browser_net_tab_access_tab_acc_kind_cap_ok_typed kind cap_mask tab_initiated = false) /\
     (browser_net_tab_access_tab_acc_hdr_allowed_ok_typed hdr_class = true <-> hdr_class = 0) := by
-  refine ⟨?_, ?_, ?_⟩
-  . intro hk3 hbit
-    apply Bool.eq_false_iff.mpr
-    intro htrue
-    have h := (kind_cap_iff hk hc hti).mp htrue
-    simp only [bne_iff_ne] at hbit
-    rcases h.2.2.2 with ⟨h0, _⟩ | h1 | h2 | ⟨_, hemb⟩
-    . omega
-    . omega
-    . omega
-    . exact hbit hemb
-  . intro hk0 hti1 hbit
-    apply Bool.eq_false_iff.mpr
-    intro htrue
-    have h := (kind_cap_iff hk hc hti).mp htrue
-    simp only [bne_iff_ne] at hbit
-    rcases h.2.2.2 with ⟨_, hnav⟩ | h1 | h2 | ⟨h3, _⟩
-    . rcases hnav with h0 | h256
-      . omega
-      . exact hbit h256
-    . omega
-    . omega
-    . omega
-  . simp only [browser_net_tab_access_tab_acc_hdr_allowed_ok_typed,
-               aFxWrap_of_inFix61 hh, w0, decide_eq_true_eq]
+  simp +decide only [browser_net_tab_access_tab_acc_kind_cap_ok_typed,
+    browser_net_tab_access_tab_acc_hdr_allowed_ok_typed, wl, wneg1, aFxWrap_of_inFix61 hk, aFxWrap_of_inFix61 hc,
+    aFxWrap_of_inFix61 hti, aFxWrap_of_inFix61 hh, aFxAddInt, aFxSubInt, dite_eq_ite, Bool.and_eq_true,
+    Bool.or_eq_true, decide_eq_true_eq, Bool.not_eq_true', decide_eq_false_iff_not] at *
+  grind (splits := 40)
 
 -- ---------------------------------------------------------------------------
 -- BT2: Fail-Closed ACAO Readability & 302 Redirect vs 304 Non-Redirect Distinction
@@ -286,44 +211,9 @@ theorem BT2_status_3xx_distinction_and_cors_read_fail_closed
   have h3xx_zero :
       aFxWrap (browser_net_tab_access_browser_tab_status_3xx_class_typed status) = 0 <->
         (status < 300 \/ status > 399) := by
-    unfold browser_net_tab_access_browser_tab_status_3xx_class_typed
-    simp only [aFxWrap_of_inFix61 hst, w300, w301, w302, w303, w307, w308, w399]
-    by_cases hred : status = 301 \/ status = 302 \/ status = 303 \/ status = 307 \/ status = 308
-    . have hb : (((((decide (status = 301) || decide (status = 302)) || decide (status = 303)) ||
-                    decide (status = 307)) || decide (status = 308)) = true) := by
-        simp only [Bool.or_eq_true, decide_eq_true_eq]
-        rcases hred with h | h | h | h | h <;> simp [h]
-      simp only [hb, ↓reduceDIte, w1]
-      constructor
-      . intro h; exact absurd h (by decide)
-      . intro h; rcases hred with rfl | rfl | rfl | rfl | rfl <;> rcases h with hlt | hgt <;> omega
-    . have hb : (((((decide (status = 301) || decide (status = 302)) || decide (status = 303)) ||
-                    decide (status = 307)) || decide (status = 308)) = false) := by
-        apply Bool.eq_false_iff.mpr; intro ht'
-        simp only [Bool.or_eq_true, decide_eq_true_eq] at ht'
-        rcases ht' with (((h1 | h2) | h3) | h7) | h8
-        . exact hred (Or.inl h1)
-        . exact hred (Or.inr (Or.inl h2))
-        . exact hred (Or.inr (Or.inr (Or.inl h3)))
-        . exact hred (Or.inr (Or.inr (Or.inr (Or.inl h7))))
-        . exact hred (Or.inr (Or.inr (Or.inr (Or.inr h8))))
-      simp only [hb, Bool.false_eq_true, ↓reduceDIte]
-      by_cases h3 : status >= 300 /\ status <= 399
-      . have hb2 : (decide (status >= 300) && decide (status <= 399)) = true := by
-          simp only [Bool.and_eq_true, decide_eq_true_eq]; exact h3
-        simp only [hb2, ↓reduceDIte, w2]
-        constructor
-        . intro h; exact absurd h (by decide)
-        . intro h; rcases h with hlt | hgt <;> omega
-      . have hb2 : (decide (status >= 300) && decide (status <= 399)) = false := by
-          apply Bool.eq_false_iff.mpr; intro ht'
-          simp only [Bool.and_eq_true, decide_eq_true_eq] at ht'; exact h3 ht'
-        simp only [hb2, Bool.false_eq_true, ↓reduceDIte, w0]
-        constructor
-        . intro _; by_cases hlt : status < 300
-          . exact Or.inl hlt
-          . exact Or.inr (by omega)
-        . intro _; trivial
+    simp +decide only [browser_net_tab_access_browser_tab_status_3xx_class_typed, aFxWrap_of_inFix61 hst, wl,
+      apply_ite aFxWrap, dite_eq_ite, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+    grind
   have hiff :
       browser_net_tab_access_browser_tab_cors_read_ok_typed
         status is_redirect tab_eq_host acao_exposed acao_matches cred_include is_star set_cookie_stripped = true <->
@@ -340,7 +230,7 @@ theorem BT2_status_3xx_distinction_and_cors_read_fail_closed
        (tab_eq_host = 1 \/ (acao_exposed = 1 /\ acao_matches = 1))) := by
     unfold browser_net_tab_access_browser_tab_cors_read_ok_typed
     rw [dite_false_true, dite_false_true, dite_false_true, dite_false_true, dite_false_true]
-    rw [aFxWrap_of_inFix61 hst, aFxWrap_of_inFix61 hir, aFxWrap_of_inFix61 hsc, w0, w1, w100, w599]
+    simp +decide only [aFxWrap_of_inFix61 hst, aFxWrap_of_inFix61 hir, aFxWrap_of_inFix61 hsc, wl]
     rw [h3xx_zero, cors_expose_iff ht he hm hc hs]
   refine ⟨⟨by decide, by decide, by decide⟩, hiff, ?_, ?_, ?_⟩
   . intro h3
@@ -548,21 +438,9 @@ theorem BT4_actual_host_origin_nopreflight_guard
           rcases hok with ht1 | ⟨hmok, _, _, _⟩
           . exact ht1
           . exact absurd hmok hms
-  refine ⟨hiff, ?_, ?_, ?_⟩
-  . intro ht0 hm4
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h.2.2.2 with ht1 | ⟨hmok, _, _, _⟩
-    . omega
-    . rcases hmok with h1 | h2 | h3 <;> omega
-  . intro ht0 hsgt
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h.2.2.2 with ht1 | ⟨_, _, hsle, _⟩ <;> omega
-  . intro ht0 hagt
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h.2.2.2 with ht1 | ⟨_, _, _, hale⟩ <;> omega
+  refine And.intro hiff (And.intro ?_ (And.intro ?_ ?_))
+  all_goals intros
+  all_goals exact Bool.eq_false_iff.mpr (fun ht => by have h := hiff.mp ht; omega)
 
 -- ---------------------------------------------------------------------------
 -- BT5: Split-Limb (hi28, lo28) 56-Bit nav_token Bounds & Non-Zero Invariant
@@ -590,10 +468,9 @@ theorem BT5_nav_token_split_limb56_bounds_and_nonzero
        lo28 = exp_lo28) := by
     unfold browser_net_tab_access_browser_tab_nav_token_limbs_ok_typed
     unfold browser_net_tab_access_tab_acc_token_ok_typed
-    simp only [dite_false_true, limb28_iff h1, limb28_iff h2, limb28_iff h3, limb28_iff h4,
+    simp +decide only [dite_false_true, limb28_iff h1, limb28_iff h2, limb28_iff h3, limb28_iff h4,
                aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
-               aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4,
-               w0, Bool.or_eq_true, decide_eq_true_eq]
+               aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, Bool.or_eq_true, decide_eq_true_eq, wl]
     constructor
     . rintro ⟨⟨a1, a2⟩, ⟨b1, b2⟩, _, _, hnz, _, heq1, heq2⟩
       exact ⟨a1, a2, b1, b2, hnz, heq1, heq2⟩
@@ -650,11 +527,10 @@ theorem BT6_owner_qualified_receipt_custody_and_nonconsuming_timeout
           (exit_kind ≠ 3 /\ next_receipt_state = 2))) \/
         (receipt_state = 2 /\ next_receipt_state = 3))) := by
     unfold browser_net_tab_access_browser_tab_ticket_custody_ok_typed
-    simp only [dite_false_true, id_iff hd,
+    simp +decide only [dite_false_true, id_iff hd,
                aFxWrap_of_inFix61 has, aFxWrap_of_inFix61 hag,
                aFxWrap_of_inFix61 hts, aFxWrap_of_inFix61 htg,
-               aFxWrap_of_inFix61 he, aFxWrap_of_inFix61 hr, aFxWrap_of_inFix61 hn,
-               w0, w1, w2, w3, w4]
+               aFxWrap_of_inFix61 he, aFxWrap_of_inFix61 hr, aFxWrap_of_inFix61 hn, wl]
     constructor
     . rintro ⟨h1, h2, h3, h4, ⟨hd1, hd2⟩, he1, he2, hr1, hr2, hn1, hn2, hbody⟩
       refine ⟨h1, h2, h3, h4, hd1, hd2, by omega, by omega, ?_⟩
@@ -691,24 +567,9 @@ theorem BT6_owner_qualified_receipt_custody_and_nonconsuming_timeout
       . refine ⟨h1, h2, h3, h4, ⟨hd1, hd2⟩, by omega, by omega, by omega, by omega, by omega, by omega, ?_⟩
         rw [dite_eq_right (fun h => absurd h (by decide))]
         simp
-  refine ⟨hiff, ?_, ?_, ?_⟩
-  . intro hr1 hn3
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h.2.2.2.2.2.2.2.2 with ⟨_, hex⟩ | ⟨hr2, _⟩
-    . rcases hex with ⟨_, h1 | h2⟩ | ⟨_, h2⟩ <;> omega
-    . omega
-  . intro hr3
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h.2.2.2.2.2.2.2.2 with ⟨hr0 | hr1, _⟩ | ⟨hr2, _⟩ <;> omega
-  . intro hex hn1
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h.2.2.2.2.2.2.2.2 with ⟨_, ⟨he3, _⟩ | ⟨_, hn2⟩⟩ | ⟨_, hn3⟩
-    . rcases hex with h1 | h2 | h4 <;> omega
-    . omega
-    . omega
+  refine And.intro hiff (And.intro ?_ (And.intro ?_ ?_))
+  all_goals intros
+  all_goals exact Bool.eq_false_iff.mpr (fun ht => by have h := hiff.mp ht; omega)
 
 -- ---------------------------------------------------------------------------
 -- BT7: SINK-IPC-LOCAL = 4 Provenance Gate (Rejecting Legacy 1, Negative -1 & >= 16384)
@@ -735,9 +596,7 @@ theorem BT7_ipc_provenance_sink_ipc_local_gate
        (cause_origin = 1 /\ sink_bit = 4 /\ egress_cap_ok = 1 /\ 0 <= hwm_recv_res /\ hwm_recv_res < 16384)) := by
     unfold browser_net_tab_access_browser_tab_ipc_prov_ok_typed
     unfold browser_net_tab_access_tab_acc_prov_ipc_ok_typed
-    have w16384 : aFxWrap 16384 = 16384 := rfl
-    rw [aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 he, aFxWrap_of_inFix61 hh,
-        w0, w1, w4, w16384]
+    simp +decide only [aFxWrap_of_inFix61 hc, aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 he, aFxWrap_of_inFix61 hh, wl]
     by_cases hc0 : cause_origin = 0
     . subst hc0; simp
     . by_cases hc1 : cause_origin = 1
@@ -754,23 +613,9 @@ theorem BT7_ipc_provenance_sink_ipc_local_gate
         . rintro (h0 | ⟨h1, _, _, _, _⟩)
           . exact False.elim h0
           . exact False.elim h1
-  refine ⟨hiff, ?_, ?_, ?_, ?_⟩
-  . intro hc1 hs1
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h with hc0 | ⟨_, hs4, _, _, _⟩ <;> omega
-  . intro hc1 hhneg
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h with hc0 | ⟨_, _, _, hh0, _⟩ <;> omega
-  . intro hc1 hhhi
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h with hc0 | ⟨_, _, _, _, hhlt⟩ <;> omega
-  . intro hc1 he0
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases h with hc0 | ⟨_, _, he1, _, _⟩ <;> omega
+  refine And.intro hiff (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)))
+  all_goals intros
+  all_goals exact Bool.eq_false_iff.mpr (fun ht => by have h := hiff.mp ht; omega)
 
 -- ---------------------------------------------------------------------------
 -- BT8: Publication Cut Requiring Live Generation, Owner Ticket, Provenance & IPC Budget
@@ -809,24 +654,18 @@ theorem BT8_publication_cut_and_ipc_frame_budget
        frames_used <= max_frames) := by
     unfold browser_net_tab_access_browser_tab_publish_cut_ok_typed
     unfold browser_net_tab_access_tab_acc_ipc_budget_ok_typed
-    simp only [dite_false_true,
+    simp +decide only [dite_false_true,
                aFxWrap_of_inFix61 hl, aFxWrap_of_inFix61 ho, aFxWrap_of_inFix61 ht,
-               aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 hf, aFxWrap_of_inFix61 hm,
-               w0, w1, w128, Bool.and_eq_true, decide_eq_true_eq]
+               aFxWrap_of_inFix61 hp, aFxWrap_of_inFix61 hf, aFxWrap_of_inFix61 hm, Bool.and_eq_true,
+                 decide_eq_true_eq, wl]
     constructor
     . rintro ⟨h1, h2, h3, h4, ⟨⟨⟨hf0, hm1⟩, hm128⟩, hle⟩⟩
       exact ⟨h1, h2, h3, h4, by omega, by omega, hm128, hle⟩
     . rintro ⟨h1, h2, h3, h4, hf0, hm1, hm128, hle⟩
       exact ⟨h1, h2, h3, h4, ⟨⟨⟨by omega, by omega⟩, hm128⟩, hle⟩⟩
-  refine ⟨hiff, ?_, ?_⟩
-  . intro hbad
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    rcases hbad with h0 | h0 | h0 | h0 <;> omega
-  . intro hgt
-    apply Bool.eq_false_iff.mpr; intro htrue
-    have h := hiff.mp htrue
-    omega
+  refine And.intro hiff (And.intro ?_ ?_)
+  all_goals intros
+  all_goals exact Bool.eq_false_iff.mpr (fun ht => by have h := hiff.mp ht; omega)
 
 -- ---------------------------------------------------------------------------
 -- Atomic Root Soundness Summary (BT_atomic_roots)
@@ -843,13 +682,12 @@ theorem BT_atomic_prov_and_budget_iff
   constructor
   . unfold browser_net_tab_access_tab_acc_prov_ipc_ok_typed
     have w16384 : aFxWrap 16384 = 16384 := rfl
-    simp only [aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 he, aFxWrap_of_inFix61 hh,
-               w0, w1, w4, w16384, Bool.and_eq_true, decide_eq_true_eq]
+    simp +decide only [aFxWrap_of_inFix61 hs, aFxWrap_of_inFix61 he, aFxWrap_of_inFix61 hh, w16384, Bool.and_eq_true,
+      decide_eq_true_eq, wl]
     exact ⟨fun ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ => ⟨h1, h2, by omega, h4⟩,
            fun ⟨h1, h2, h3, h4⟩ => ⟨⟨⟨h1, h2⟩, by omega⟩, h4⟩⟩
   . unfold browser_net_tab_access_tab_acc_ipc_budget_ok_typed
-    simp only [aFxWrap_of_inFix61 hf, aFxWrap_of_inFix61 hm,
-               w0, w1, w128, Bool.and_eq_true, decide_eq_true_eq]
+    simp +decide only [aFxWrap_of_inFix61 hf, aFxWrap_of_inFix61 hm, Bool.and_eq_true, decide_eq_true_eq, wl]
     exact ⟨fun ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ => ⟨by omega, by omega, h3, h4⟩,
            fun ⟨h1, h2, h3, h4⟩ => ⟨⟨⟨by omega, by omega⟩, h3⟩, h4⟩⟩
 
