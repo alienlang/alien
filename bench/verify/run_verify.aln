@@ -3980,6 +3980,160 @@
                                  "range-end-blk" "ej-key-op4-ok-p"
                                  "ej-step4-below-floor-code" "ej-quiesce-fence-latch" "ej-quiesce-can-attach-p")))))
     (vec "OsFsFlashJournalTypedProofs" 'proof "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean" nil nil)
+    (vec "OsFsWireTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsFsWireTypedExtracted.lean"
+         "lib/os/fs_wire.aln"
+         (cat "fs-tier-t1,fs-tier-t2,fs-tier-t3,"
+              "fs-outcome-ok,fs-outcome-err-clean,fs-outcome-committed-repair,fs-outcome-indeterminate,"
+              "fs-sb-blank,fs-sb-invalid-header,fs-sb-valid,fs-sb-torn,"
+              "fs-row-corrupt,fs-row-clean,fs-row-repair,fs-row-fallback-quarantine,"
+              "os-fs-profile-max-chunk,os-fs-profile-max-ckpt,os-fs-profile-max-snapshots,"
+              "os-fs-profile-max-blobs,os-fs-profile-max-rec-payload,os-fs-profile-max-spaces,"
+              "os-fs-security-reserve-min,os-fs-pow2-p,os-fs-slot-stride,os-fs-slots-per-block,"
+              "split-pad-loop,os-fs-plan-pad-sizes,os-fs-planned-aligned-size,"
+              "os-fs-emergency-sec-reserve,os-fs-plan-wrap-pad-sizes")
+         (cons 'parsed
+               (list (list "lib/os/fs_wire.aln" "os.fs_wire"
+                           (list "fs-tier-t1" "fs-tier-t2" "fs-tier-t3"
+                                 "fs-outcome-ok" "fs-outcome-err-clean" "fs-outcome-committed-repair"
+                                 "fs-outcome-indeterminate" "fs-sb-blank" "fs-sb-invalid-header"
+                                 "fs-sb-valid" "fs-sb-torn" "fs-row-corrupt" "fs-row-clean"
+                                 "fs-row-repair" "fs-row-fallback-quarantine"
+                                 "os-fs-profile-max-chunk" "os-fs-profile-max-ckpt"
+                                 "os-fs-profile-max-snapshots" "os-fs-profile-max-blobs"
+                                 "os-fs-profile-max-rec-payload" "os-fs-profile-max-spaces"
+                                 "os-fs-security-reserve-min" "os-fs-pow2-p" "os-fs-slot-stride"
+                                 "os-fs-slots-per-block" "split-pad-loop" "os-fs-plan-pad-sizes"
+                                 "os-fs-planned-aligned-size" "os-fs-emergency-sec-reserve"
+                                 "os-fs-plan-wrap-pad-sizes")))))
+    (vec "OsFsWireTypedProofs" 'proof "bench/verify/os/typed_extract/OsFsWireTypedProofs.lean" nil nil)
+    (vec "OsBootKeystoreTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean"
+         "lib/os/keystore.aln,lib/os/boot_commit.aln,lib/os/vault_sm.aln"
+         (cat "ks-class-device,ks-class-afu,ks-class-unlocked,"
+              "ks-op-seal,ks-op-unseal,ks-op-aead,ks-op-counter,ks-op-admin-pkg,ks-op-admin-reset,"
+              "ks-cap-flag-oneshot,"
+              "ks-gen-verdict-blank,ks-gen-verdict-matched,ks-gen-verdict-unmatched,ks-gen-verdict-io-unknown,"
+              "boot-ok,boot-err-clean,boot-err-indet,boot-committed-repair,"
+              "ks-empty-flags,ks-classify-outcome,ks-combine-flags,"
+              "bpk-store-ver-max,bpk-mount-gen-max,bpk-claim-ring-size,"
+              "fmt-img-blank,fmt-img-verified,fmt-img-unmatched,fmt-img-ioerr,"
+              "fmt-act-keep,fmt-act-commit-pend,fmt-act-new-genesis,"
+              "bpk-store-status-init,bpk-store-publish-mount,bpk-store-invalidate,slot-occupied-p,bpk-format-next-step,"
+              "os-vlt-sm-receipt-consume-allow,os-vlt-sm-receipt-consume-next-used,"
+              "os-vlt-sm-pub-allow,os-vlt-sm-pub-next-state,"
+              "os-vlt-sm-lease-debit-used,"
+              "os-vlt-sm-unlock-next-state,os-vlt-sm-unlock-install-allow,"
+              "os-vlt-sm-store-mut-allow,os-vlt-sm-store-next-status,"
+              "os-vlt-sm-passkey-next-sc,os-vlt-sm-lock-next-state,os-vlt-sm-lock-next-ep")
+         (cons 'parsed
+               (list (list "lib/os/keystore.aln" "os.keystore"
+                           (list "ks-class-device" "ks-class-afu" "ks-class-unlocked"
+                                 "ks-op-seal" "ks-op-unseal" "ks-op-aead" "ks-op-counter"
+                                 "ks-op-admin-pkg" "ks-op-admin-reset" "ks-cap-flag-oneshot"
+                                 "ks-gen-verdict-blank" "ks-gen-verdict-matched"
+                                 "ks-gen-verdict-unmatched" "ks-gen-verdict-io-unknown"
+                                 "boot-ok" "boot-err-clean" "boot-err-indet" "boot-committed-repair"
+                                 "outcomeflags" "ks-empty-flags" "ks-classify-outcome" "ks-combine-flags"))
+                     (list "lib/os/boot_commit.aln" "os.boot_commit"
+                           (list "bpk-store-ver-max" "bpk-mount-gen-max" "bpk-claim-ring-size"
+                                 "fmt-img-blank" "fmt-img-verified" "fmt-img-unmatched" "fmt-img-ioerr"
+                                 "fmt-act-keep" "fmt-act-commit-pend" "fmt-act-new-genesis"
+                                 "storestatusword" "bpk-store-status-init" "bpk-store-publish-mount"
+                                 "bpk-store-invalidate" "slot-occupied-p" "bpk-format-next-step"))
+                     (list "lib/os/vault_sm.aln" "os.vault_sm"
+                           (list "os-vlt-sm-receipt-consume-allow" "os-vlt-sm-receipt-consume-next-used"
+                                 "os-vlt-sm-pub-allow" "os-vlt-sm-pub-next-state"
+                                 "os-vlt-sm-lease-debit-used"
+                                 "os-vlt-sm-unlock-next-state" "os-vlt-sm-unlock-install-allow"
+                                 "os-vlt-sm-store-mut-allow" "os-vlt-sm-store-next-status"
+                                 "os-vlt-sm-passkey-next-sc"
+                                 "os-vlt-sm-lock-next-state" "os-vlt-sm-lock-next-ep")))))
+    (vec "OsBootKeystoreTypedProofs" 'proof "bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean" nil nil)
+    (vec "OsIpcCapTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsIpcCapTypedExtracted.lean"
+         "lib/os/access.aln,lib/os/ref_ipc.aln"
+         (cat "acc-max-id,acc-max-derive-depth,acc-max-dom-slots,"
+              "cls-public,cls-shared,cls-space-private,cls-sensitive,cls-deny,"
+              "op-read,op-write,op-create,op-delete,op-snapshot,op-query,op-mutate-mask,"
+              "sink-local,sink-ui-render,sink-ipc-local,sink-net-loopback,sink-net-external,sink-ai-agent,"
+              "meta-grant,meta-revoke,meta-fork,"
+              "cap-flag-oneshot,cap-flag-scoped-obj,cap-flag-untrusted,"
+              "cap-kind-space,cap-kind-view,cap-kind-object,"
+              "os-acc-valid-id-p,os-acc-valid-ts-p,os-acc-single-bit6-p,os-acc-single-type-p,"
+              "os-acc-valid-masks-p,os-acc-lease-ok,os-acc-hop-ok,os-acc-chain-alive,"
+              "os-acc-lifecycle-ok,os-acc-stream-chunk-ok,os-acc-obj-target-ok,"
+              "os-acc-derive-confine-ok,b01,os-acc-hop-word,space-admin-principal-p,"
+              "os-acc-hwm-unpack,os-acc-untrusted-grant-ok,"
+              "rev-onto,evq-ins,evq-merge")
+         (cons 'parsed
+               (list (list "lib/os/access.aln" "os.access"
+                           (list "acc-max-id" "acc-max-derive-depth" "acc-max-dom-slots"
+                                 "cls-public" "cls-shared" "cls-space-private" "cls-sensitive" "cls-deny"
+                                 "op-read" "op-write" "op-create" "op-delete" "op-snapshot" "op-query"
+                                 "op-mutate-mask"
+                                 "sink-local" "sink-ui-render" "sink-ipc-local" "sink-net-loopback"
+                                 "sink-net-external" "sink-ai-agent"
+                                 "meta-grant" "meta-revoke" "meta-fork"
+                                 "cap-flag-oneshot" "cap-flag-scoped-obj" "cap-flag-untrusted"
+                                 "cap-kind-space" "cap-kind-view" "cap-kind-object"
+                                 "os-acc-valid-id-p" "os-acc-valid-ts-p" "os-acc-single-bit6-p"
+                                 "os-acc-single-type-p" "os-acc-valid-masks-p" "os-acc-lease-ok"
+                                 "os-acc-hop-ok" "os-acc-chain-alive" "os-acc-lifecycle-ok"
+                                 "os-acc-stream-chunk-ok" "os-acc-obj-target-ok"
+                                 "os-acc-derive-confine-ok" "b01" "os-acc-hop-word"
+                                 "space-admin-principal-p" "os-acc-hwm-unpack"
+                                 "os-acc-untrusted-grant-ok"))
+                     (list "lib/os/ref_ipc.aln" "os.ref_ipc"
+                           (list "rev-onto" "evq-ins" "evq-merge")))))
+    (vec "OsIpcCapTypedProofs" 'proof "bench/verify/os/typed_extract/OsIpcCapTypedProofs.lean" nil nil)
+    (vec "OsNetHardeningTypedExtracted" 'extracted-typed "bench/verify/os/typed_extract/OsNetHardeningTypedExtracted.lean"
+         "lib/os/net_quic_reasm.aln,lib/os/net_h2.aln,lib/os/net_wl_abi.aln,lib/os/net_wpan.aln,lib/os/net_wl_failover.aln"
+         (cat "quic-reasm-max-segs,quic-max-alloc-bytes,os-net-quic-compute-pto-from-rtt,"
+              "os-net-quic-replay-mark-fields,os-net-quic-record-tx-pkt,sum-pkts-loop,"
+              "os-net-quic-sum-pkts,ack-credit-loop,os-net-quic-ack-credit-pkts,"
+              "ct-eq-bytes,os-net-quic-ct-eq-str,"
+              "h2-max-header-table-size,h2-max-header-list-size,h2-max-headers,"
+              "h2-err-compression-error,hpack-entry-size,os-net-h2-hpack-dyn-new,"
+              "dyn-evict-rev,dyn-evict,os-net-h2-hpack-dyn-insert,"
+              "wl-radio-active,wl-radio-rfkill-reserved,wl-radio-requalifying,wl-radio-dead,"
+              "wl-pub-seq-max,wl-gate-epoch-max,wl-pending-closes-max,wl-handle-epoch-max,"
+              "wl-att-seq-max,wl-tx-gate-epoch-max,wl-pub-word-exhausted-p,"
+              "wl-radio-state-project,wl-ble-handle-encrypted-p,wl-ble-live-sec-gen,"
+              "wpan-tx-fc-max,wpan-rx-fc-max,wpan-tx-block-stride,"
+              "wpan-op-trx-off-set,wpan-op-phy-config-read,wpan-op-rx-fifo-flush,"
+              "wpan-op-key-ram-init,wpan-op-tx-enable,wpan-op-rx-enable,"
+              "wpan-requal-init-op-allowed-p,wpan-tag-len-for-sec-level,"
+              "fo-ifc-up,fo-ifc-fencing,fo-ifc-down,fo-ifc-starting,fo-ifc-dead,"
+              "valid-transition-p,compute-active-id,ctx-is-unauth-p")
+         (cons 'parsed
+               (list (list "lib/os/net_quic_reasm.aln" "os.net_quic_reasm"
+                           (list "quic-reasm-max-segs" "quic-max-alloc-bytes"
+                                 "os-net-quic-compute-pto-from-rtt" "os-net-quic-replay-mark-fields"
+                                 "os-net-quic-record-tx-pkt" "sum-pkts-loop" "os-net-quic-sum-pkts"
+                                 "ack-credit-loop" "os-net-quic-ack-credit-pkts"
+                                 "ct-eq-bytes" "os-net-quic-ct-eq-str"))
+                     (list "lib/os/net_h2.aln" "os.net_h2"
+                           (list "h2-max-header-table-size" "h2-max-header-list-size"
+                                 "h2-max-headers" "h2-err-compression-error"
+                                 "h2dyntable" "hpack-entry-size" "os-net-h2-hpack-dyn-new"
+                                 "dyn-evict-rev" "dyn-evict" "os-net-h2-hpack-dyn-insert"))
+                     (list "lib/os/net_wl_abi.aln" "os.net_wl_abi"
+                           (list "wl-radio-active" "wl-radio-rfkill-reserved"
+                                 "wl-radio-requalifying" "wl-radio-dead"
+                                 "wl-pub-seq-max" "wl-gate-epoch-max" "wl-pending-closes-max"
+                                 "wl-handle-epoch-max" "wl-att-seq-max" "wl-tx-gate-epoch-max"
+                                 "scanpubcommit" "radiogateword" "blehandleword" "bletxgateword"
+                                 "wl-pub-word-exhausted-p" "wl-radio-state-project"
+                                 "wl-ble-handle-encrypted-p" "wl-ble-live-sec-gen"))
+                     (list "lib/os/net_wpan.aln" "os.net_wpan"
+                           (list "wpan-tx-fc-max" "wpan-rx-fc-max" "wpan-tx-block-stride"
+                                 "wpan-op-trx-off-set" "wpan-op-phy-config-read"
+                                 "wpan-op-rx-fifo-flush" "wpan-op-key-ram-init"
+                                 "wpan-op-tx-enable" "wpan-op-rx-enable"
+                                 "wpan-requal-init-op-allowed-p" "wpan-tag-len-for-sec-level"))
+                     (list "lib/os/net_wl_failover.aln" "os.net_wl_failover"
+                           (list "fo-ifc-up" "fo-ifc-fencing" "fo-ifc-down"
+                                 "fo-ifc-starting" "fo-ifc-dead" "dualstackifcctx"
+                                 "valid-transition-p" "compute-active-id" "ctx-is-unauth-p")))))
+    (vec "OsNetHardeningTypedProofs" 'proof "bench/verify/os/typed_extract/OsNetHardeningTypedProofs.lean" nil nil)
     (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
     (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)
     (vec "InterlockFsm" 'proof "bench/verify/interlock/InterlockFsm.lean" nil nil)
@@ -4709,10 +4863,11 @@
                      (and active (or (equal line "") (s/starts-with line "    "))))))
       (rv-crypto-slice (cdr lines) heads keep (if keep (cons (cat line "\n") acc) acc)))))
 
-;; True when name is in the list of requested parsed declaration names.
-(def- rv-parsed-name-wanted-p (name wanted)
-  (and (not (null wanted))
-       (or (equal name (car wanted)) (rv-parsed-name-wanted-p name (cdr wanted)))))
+;; Build an O(1)-lookup membership map from a list of declaration names.
+(def- rv-parsed-wanted-set (wanted acc)
+  (if (null wanted)
+    acc
+    (rv-parsed-wanted-set (cdr wanted) (put acc (car wanted) t))))
 
 ;; Return the declared top-level/module symbol name if form is a real declaration, else nil.
 (def- rv-parsed-decl-name (f)
@@ -4744,7 +4899,7 @@
 
 ;; Collect requested declarations from forms strictly matching cur-mod == expected-mod, tracking seen declarations
 ;; and whether expected-mod was entered. Fails closed on duplicate modules or duplicate/ambiguous declarations.
-(def- rv-collect-parsed-scoped (mod rel-path forms cur-mod expected-mod wanted seen-file seen-all mod-seen acc)
+(def- rv-collect-parsed-scoped (mod rel-path forms cur-mod expected-mod wanted-set seen-file seen-all mod-seen acc)
   (if (null forms)
     (cons 'ok (vec seen-file seen-all mod-seen acc))
     (let ((f (car forms)))
@@ -4755,28 +4910,28 @@
              (if mod-seen
                (cons 'err (cat mod ": duplicate module '" expected-mod "' in " rel-path))
                (let ((sub (rv-collect-parsed-scoped mod rel-path (cdr (cdr f)) mname expected-mod
-                                                    wanted seen-file seen-all t acc)))
+                                                    wanted-set seen-file seen-all t acc)))
                  (if (eq (car sub) 'ok)
                    (let ((sv (cdr sub)))
                      (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
-                                               wanted (at sv 0) (at sv 1) (at sv 2) (at sv 3)))
+                                               wanted-set (at sv 0) (at sv 1) (at sv 2) (at sv 3)))
                    sub)))
              (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
-                                       wanted seen-file seen-all mod-seen acc))))
+                                       wanted-set seen-file seen-all mod-seen acc))))
         ((equal cur-mod expected-mod)
          (let ((dname (rv-parsed-decl-name f)))
-           (if (and (not (null dname)) (rv-parsed-name-wanted-p dname wanted))
+           (if (and (not (null dname)) (has wanted-set dname))
              (if (or (has seen-file dname) (has seen-all dname))
                (cons 'err (cat mod ": duplicate/ambiguous declaration '" dname "' in "
                                (rv-parsed-owner-label rel-path expected-mod)))
                (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
-                                         wanted (put seen-file dname t) (put seen-all dname t)
+                                         wanted-set (put seen-file dname t) (put seen-all dname t)
                                          mod-seen (cons (cat (format-sexp f) "\n") acc)))
              (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
-                                       wanted seen-file seen-all mod-seen acc))))
+                                       wanted-set seen-file seen-all mod-seen acc))))
         (t
          (rv-collect-parsed-scoped mod rel-path (cdr forms) cur-mod expected-mod
-                                   wanted seen-file seen-all mod-seen acc))))))
+                                   wanted-set seen-file seen-all mod-seen acc))))))
 
 ;; Check that every requested declaration name in wanted was found in its bound `(rel-path, expected-mod)`.
 (def- rv-check-parsed-missing (mod rel-path expected-mod wanted seen-file)
@@ -4816,8 +4971,9 @@
                 (cons 'err (cat mod ": parse error in " rel ": " (str (at pr 1))))
                 (let* ((expected-mod (car (cdr b)))
                        (wanted (car (cdr (cdr b))))
+                       (wanted-set (rv-parsed-wanted-set wanted (map)))
                        (c (rv-collect-parsed-scoped mod rel (at pr 1) nil expected-mod
-                                                    wanted (map) seen-all nil acc)))
+                                                    wanted-set (map) seen-all nil acc)))
                   (if (not (eq (car c) 'ok))
                     c
                     (let* ((sv (cdr c))
@@ -11159,6 +11315,24 @@
      (list "Init" "AlienPrelude" "AlienTypedPrelude"))
     ((equal label "OsFsFlashJournalTypedProofs.lean")
      (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "OsFsFlashJournalSafety" "OsFsFlashJournalTypedExtracted"))
+    ((equal label "OsFsWireTypedExtracted.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "OsFsWireTypedProofs.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "OsFsWireTypedExtracted"))
+    ((equal label "OsBootKeystoreTypedExtracted.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "OsBootKeystoreTypedProofs.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "OsBootKeystoreTypedExtracted"))
+    ((equal label "OsIpcCapTypedExtracted.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "OsIpcCapTypedProofs.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp" "AlienOSModel" "OsIpcCapTypedExtracted"))
+    ((equal label "OsNetHardeningTypedExtracted.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude"))
+    ((equal label "OsNetHardeningTypedProofs.lean")
+     (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp"
+           "OsNetHardeningSafety" "OsNetWlSmSafety" "OsNetWlV4SmSafety"
+           "OsNetHardeningTypedExtracted"))
     ((equal label "OsWholeSystemObligations.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
            "OsDevAccessExtracted" "OsBootAccessExtracted" "OsAccessSafety" "OsNetAccessSafety" "OsNetAccessBridge"
@@ -11804,13 +11978,21 @@
          (t (cons 'ok nil)))))
     ((or (equal label "OsRefKernelTypedProofs.lean")
          (equal label "OsSpecTypedProofs.lean")
-         (equal label "OsFsFlashJournalTypedProofs.lean"))
+         (equal label "OsFsFlashJournalTypedProofs.lean")
+         (equal label "OsFsWireTypedProofs.lean")
+         (equal label "OsBootKeystoreTypedProofs.lean")
+         (equal label "OsIpcCapTypedProofs.lean")
+         (equal label "OsNetHardeningTypedProofs.lean"))
      (let* ((imps (rv-lean-file-imports raw))
             (allowed (rv-alienfs-allowed-imports label))
             (req-ext (cond
                        ((equal label "OsRefKernelTypedProofs.lean") "OsRefKernelTypedExtracted")
                        ((equal label "OsSpecTypedProofs.lean") "OsSpecTypedExtracted")
-                       (t "OsFsFlashJournalTypedExtracted")))
+                       ((equal label "OsFsFlashJournalTypedProofs.lean") "OsFsFlashJournalTypedExtracted")
+                       ((equal label "OsFsWireTypedProofs.lean") "OsFsWireTypedExtracted")
+                       ((equal label "OsBootKeystoreTypedProofs.lean") "OsBootKeystoreTypedExtracted")
+                       ((equal label "OsIpcCapTypedProofs.lean") "OsIpcCapTypedExtracted")
+                       (t "OsNetHardeningTypedExtracted")))
             (bad (rv-first-disallowed-import imps allowed)))
        (cond
          ((not (null bad))
@@ -13406,6 +13588,158 @@
              "FJE13_ej_used_len_bounds_and_non_ff_stop"
              "FJE14_geometry_admits_safe_pool_restart_closure"
              "FJE15_constructive_geometry_non_vacuity")))
+    ((equal label "OsFsWireTypedExtracted.lean")
+     (rv-prefix-names "OsFsWireTypedExtracted.AlienNative."
+       (list "fs_tier_t1_aval_bridge" "fs_tier_t2_aval_bridge" "fs_tier_t3_aval_bridge"
+             "fs_outcome_ok_aval_bridge" "fs_outcome_err_clean_aval_bridge"
+             "fs_outcome_committed_repair_aval_bridge" "fs_outcome_indeterminate_aval_bridge"
+             "fs_sb_blank_aval_bridge" "fs_sb_invalid_header_aval_bridge"
+             "fs_sb_valid_aval_bridge" "fs_sb_torn_aval_bridge"
+             "fs_row_corrupt_aval_bridge" "fs_row_clean_aval_bridge"
+             "fs_row_repair_aval_bridge" "fs_row_fallback_quarantine_aval_bridge"
+             "os_fs_profile_max_chunk_aval_bridge" "os_fs_profile_max_ckpt_aval_bridge"
+             "os_fs_profile_max_snapshots_aval_bridge" "os_fs_profile_max_blobs_aval_bridge"
+             "os_fs_profile_max_rec_payload_aval_bridge" "os_fs_profile_max_spaces_aval_bridge"
+             "os_fs_security_reserve_min_aval_bridge" "os_fs_pow2_p_aval_bridge")))
+    ((equal label "OsFsWireTypedProofs.lean")
+     (rv-prefix-names "OsFsWireTypedProofs."
+       (list "FSW1_constants_and_enums_disjoint"
+             "FSW2_profile_caps_tier1_vs_tier23_ordered"
+             "FSW3_security_reserve_min_exact_and_within_ckpt"
+             "FSW4_pow2_p_exact_nat_bit_characterization"
+             "FSW5_pow2_p_accepts_all_valid_2pow"
+             "FSW6_slot_stride_bitmask_equals_div_for_all_valid_pow2"
+             "FSW7_slot_stride_non_pow2_exact"
+             "FSW8_slots_per_block_fast_path_parity_and_ge2"
+             "FSW9_planned_aligned_size_pow2_sound"
+             "FSW10_planned_aligned_size_general_sound"
+             "FSW11_emergency_sec_reserve_lower_bounds"
+             "FSW12_split_pad_loop_conserves_bytes_and_frame_bounds"
+             "FSW13_plan_wrap_pad_sizes_exact_conservation"
+             "FSW14_plan_pad_sizes_aligned_zero_and_concrete_witnesses")))
+    ((equal label "OsBootKeystoreTypedExtracted.lean")
+     (rv-prefix-names "OsBootKeystoreTypedExtracted.AlienNative."
+       (list "ks_class_device_aval_bridge" "ks_class_afu_aval_bridge" "ks_class_unlocked_aval_bridge"
+             "ks_op_seal_aval_bridge" "ks_op_unseal_aval_bridge" "ks_op_aead_aval_bridge"
+             "ks_op_counter_aval_bridge" "ks_op_admin_pkg_aval_bridge" "ks_op_admin_reset_aval_bridge"
+             "ks_cap_flag_oneshot_aval_bridge" "ks_gen_verdict_blank_aval_bridge"
+             "ks_gen_verdict_matched_aval_bridge" "ks_gen_verdict_unmatched_aval_bridge"
+             "ks_gen_verdict_io_unknown_aval_bridge" "boot_ok_aval_bridge" "boot_err_clean_aval_bridge"
+             "boot_err_indet_aval_bridge" "boot_committed_repair_aval_bridge"
+             "bpk_store_ver_max_aval_bridge" "bpk_mount_gen_max_aval_bridge"
+             "bpk_claim_ring_size_aval_bridge" "fmt_img_blank_aval_bridge" "fmt_img_verified_aval_bridge"
+             "fmt_img_unmatched_aval_bridge" "fmt_img_ioerr_aval_bridge" "fmt_act_keep_aval_bridge"
+             "fmt_act_commit_pend_aval_bridge" "fmt_act_new_genesis_aval_bridge"
+             "os_vlt_sm_receipt_consume_allow_aval_bridge" "os_vlt_sm_receipt_consume_next_used_aval_bridge"
+             "os_vlt_sm_pub_allow_aval_bridge" "os_vlt_sm_pub_next_state_aval_bridge"
+             "os_vlt_sm_lease_debit_used_aval_bridge"
+             "os_vlt_sm_unlock_next_state_aval_bridge" "os_vlt_sm_unlock_install_allow_aval_bridge"
+             "os_vlt_sm_store_mut_allow_aval_bridge" "os_vlt_sm_store_next_status_aval_bridge"
+             "os_vlt_sm_passkey_next_sc_aval_bridge" "os_vlt_sm_lock_next_state_aval_bridge"
+             "os_vlt_sm_lock_next_ep_aval_bridge")))
+    ((equal label "OsBootKeystoreTypedProofs.lean")
+     (rv-prefix-names "OsBootKeystoreTypedProofs."
+       (list "BK1_extracted_keystore_and_boot_constants_exact"
+             "BK2_ks_classify_outcome_total_precedence_and_aval_bridge"
+             "BK3_ks_combine_flags_monotonic_and_fail_closed"
+             "BK4_store_status_init_and_publish_mount_saturation"
+             "BK5_store_invalidate_and_terminal_saturation_trace"
+             "BK6_bpk_format_next_step_rewind_and_aval_bridge"
+             "BK7_vault_receipt_consume_allow_and_burn_latch_trace"
+             "BK8_vault_pub_allow_and_terminal_state_trace"
+             "BK9_vault_lease_debit_quota_bounded_trace"
+             "BK10_vault_unlock_fence_transitions_and_install_gate"
+             "BK11_vault_store_mut_allow_and_corrupt_absorbing_trace"
+             "BK12_vault_passkey_sign_count_monotonic_and_ceiling_fail_closed"
+             "BK13_vault_lock_fence_epoch_and_terminal_saturation_trace"
+             "BK14_boot_keystore_vault_fail_closed_invariants"
+             "BK15_constructive_non_vacuity_witnesses")))
+    ((equal label "OsIpcCapTypedExtracted.lean")
+     (rv-prefix-names "OsIpcCapTypedExtracted.AlienNative."
+       (list "acc_max_id_aval_bridge" "acc_max_derive_depth_aval_bridge" "acc_max_dom_slots_aval_bridge"
+             "cls_public_aval_bridge" "cls_shared_aval_bridge" "cls_space_private_aval_bridge"
+             "cls_sensitive_aval_bridge" "cls_deny_aval_bridge"
+             "op_read_aval_bridge" "op_write_aval_bridge" "op_create_aval_bridge"
+             "op_delete_aval_bridge" "op_snapshot_aval_bridge" "op_query_aval_bridge"
+             "op_mutate_mask_aval_bridge"
+             "sink_local_aval_bridge" "sink_ui_render_aval_bridge" "sink_ipc_local_aval_bridge"
+             "sink_net_loopback_aval_bridge" "sink_net_external_aval_bridge" "sink_ai_agent_aval_bridge"
+             "meta_grant_aval_bridge" "meta_revoke_aval_bridge" "meta_fork_aval_bridge"
+             "cap_flag_oneshot_aval_bridge" "cap_flag_scoped_obj_aval_bridge" "cap_flag_untrusted_aval_bridge"
+             "cap_kind_space_aval_bridge" "cap_kind_view_aval_bridge" "cap_kind_object_aval_bridge"
+             "os_acc_valid_id_p_aval_bridge" "os_acc_valid_ts_p_aval_bridge"
+             "os_acc_single_bit6_p_aval_bridge" "os_acc_single_type_p_aval_bridge"
+             "os_acc_valid_masks_p_aval_bridge" "os_acc_lease_ok_aval_bridge"
+             "os_acc_hop_ok_aval_bridge" "os_acc_lifecycle_ok_aval_bridge"
+             "os_acc_obj_target_ok_aval_bridge" "os_acc_derive_confine_ok_aval_bridge"
+             "space_admin_principal_p_aval_bridge")))
+    ((equal label "OsIpcCapTypedProofs.lean")
+     (rv-prefix-names "OsIpcCapTypedProofs."
+       (list "IC1_extracted_bounds_and_lattice_constants_exact"
+             "IC2_extracted_op_sink_meta_flag_bitmasks_disjoint_and_cover"
+             "IC3_extracted_valid_id_ts_single_bit_exact"
+             "IC4_extracted_valid_masks_p_exact"
+             "IC5_extracted_lease_ok_exact_and_fail_closed"
+             "IC6_extracted_hop_word_and_chain_alive_exact"
+             "IC7_extracted_lifecycle_ok_strict_binding"
+             "IC8_extracted_stream_chunk_oneshot_survival_and_kill"
+             "IC9_extracted_obj_target_and_space_admin_exact"
+             "IC10_extracted_derive_confine_ok_untrusted_isolation"
+             "IC11_extracted_untrusted_grant_ok_boot_confinement"
+             "IC12_extracted_hwm_unpack_roundtrip_and_fail_closed"
+             "IC13_extracted_rev_onto_reverse_append_and_bridge"
+             "IC14_extracted_evq_ins_preserves_strict_asc_mem_and_idempotent"
+             "IC15_extracted_evq_merge_union_and_model_bridge")))
+    ((equal label "OsNetHardeningTypedExtracted.lean")
+     (rv-prefix-names "OsNetHardeningTypedExtracted.AlienNative."
+       (list "quic_reasm_max_segs_aval_bridge"
+             "quic_max_alloc_bytes_aval_bridge"
+             "h2_err_compression_error_aval_bridge"
+             "h2_max_header_table_size_aval_bridge"
+             "h2_max_header_list_size_aval_bridge"
+             "h2_max_headers_aval_bridge"
+             "wl_radio_active_aval_bridge"
+             "wl_radio_rfkill_reserved_aval_bridge"
+             "wl_radio_requalifying_aval_bridge"
+             "wl_radio_dead_aval_bridge"
+             "wl_pub_seq_max_aval_bridge"
+             "wl_gate_epoch_max_aval_bridge"
+             "wl_pending_closes_max_aval_bridge"
+             "wl_handle_epoch_max_aval_bridge"
+             "wl_att_seq_max_aval_bridge"
+             "wl_tx_gate_epoch_max_aval_bridge"
+             "wl_ble_handle_encrypted_p_aval_bridge"
+             "wpan_tx_fc_max_aval_bridge"
+             "wpan_rx_fc_max_aval_bridge"
+             "wpan_tx_block_stride_aval_bridge"
+             "wpan_op_trx_off_set_aval_bridge"
+             "wpan_op_phy_config_read_aval_bridge"
+             "wpan_op_rx_fifo_flush_aval_bridge"
+             "wpan_op_key_ram_init_aval_bridge"
+             "wpan_op_tx_enable_aval_bridge"
+             "wpan_op_rx_enable_aval_bridge"
+             "wpan_tag_len_for_sec_level_aval_bridge"
+             "fo_ifc_up_aval_bridge"
+             "fo_ifc_fencing_aval_bridge"
+             "fo_ifc_down_aval_bridge"
+             "fo_ifc_starting_aval_bridge"
+             "fo_ifc_dead_aval_bridge")))
+    ((equal label "OsNetHardeningTypedProofs.lean")
+     (rv-prefix-names "OsNetHardeningTypedProofs."
+       (list "NHT1_extracted_quic_h2_constants_match_model"
+             "NHT2_extracted_wl_wpan_failover_constants_match_model"
+             "NHT3_extracted_quic_compute_pto_clamped_and_nh6_bridge"
+             "NHT4_extracted_quic_ct_eq_str_exact"
+             "NHT5_extracted_quic_tx_pkt_sum_and_ack_credit_conservation"
+             "NHT6_extracted_quic_replay_mark_monotonic_and_bit0"
+             "NHT7_extracted_h2_hpack_dyn_new_clamped"
+             "NHT8_extracted_h2_hpack_dyn_insert_bounded_and_nh12_insert_bridge"
+             "NHT9_extracted_wl_pub_exhausted_and_radio_state_project_bridge"
+             "NHT10_extracted_wl_ble_handle_encrypted_and_live_sec_gen_bridge"
+             "NHT11_extracted_wpan_requal_allowlist_and_tag_len"
+             "NHT12_extracted_failover_valid_transition_fsm"
+             "NHT13_extracted_failover_compute_active_id_and_unauth_bridge"
+             "NHT14_extracted_concrete_non_vacuity_witnesses")))
     ((equal label "TvSemantics.lean")
      (rv-prefix-names "AlienTV."
        (list "NatMap.find?_insert" "evalAirFn_mono" "airBehav_det" "obsRel_excludes_ub"

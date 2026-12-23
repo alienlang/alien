@@ -3672,11 +3672,11 @@ verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-
 	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean --extracted-only --lean "$$LEAN_BIN"; \
 	printf '%s\n' $(VERIFY_DOMAIN_FILES) | LEAN_BIN="$$LEAN_BIN" xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 
-OS_TYPED_EXTRACT_LEAN_FILES := bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean bench/verify/os/typed_extract/OsSpecTypedExtracted.lean bench/verify/os/typed_extract/OsSpecTypedProofs.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedExtracted.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean
+OS_TYPED_EXTRACT_LEAN_FILES := bench/verify/os/typed_extract/OsRefKernelTypedExtracted.lean bench/verify/os/typed_extract/OsRefKernelTypedProofs.lean bench/verify/os/typed_extract/OsSpecTypedExtracted.lean bench/verify/os/typed_extract/OsSpecTypedProofs.lean bench/verify/os/typed_extract/OsIpcCapTypedExtracted.lean bench/verify/os/typed_extract/OsIpcCapTypedProofs.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedExtracted.lean bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean bench/verify/os/typed_extract/OsFsWireTypedExtracted.lean bench/verify/os/typed_extract/OsFsWireTypedProofs.lean bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean bench/verify/os/typed_extract/OsNetHardeningTypedExtracted.lean bench/verify/os/typed_extract/OsNetHardeningTypedProofs.lean
 
 # Verify the AlienOS Layer-0 microkernel Lean 4 formal proofs in bench/verify/os/ (Init-only, 0 sorry,
 # 0 custom axioms, 100% #print axioms audited), the pure-Alien --verify extraction of os_spec_extract.aln,
-# and the --typed extracted OsRefKernelTyped / OsSpecTyped refinement proof suites in parallel.
+# and the --typed extracted OsRefKernelTyped / OsSpecTyped / OsIpcCapTyped refinement proof suites in parallel.
 # FAILS, exit 1, if lean is missing from PATH.
 verify-os: build/alien-compiler build/alien build/alien-lean build/alien-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3684,10 +3684,10 @@ verify-os: build/alien-compiler build/alien build/alien-lean build/alien-verify 
 	build/alien-run --lib-dir lib tests/run_os_formal_test.aln --require-lean; \
 	build/alien-run --lib-dir lib bench/verify/os/typed_extract/run_os_typed_verify.aln --only os --jobs "$(VERIFY_JOBS)"
 
-# Verify all 3 AlienOS --typed extracted Lean 4 proof suites in parallel (OsRefKernelTyped, OsSpecTyped,
-# OsFsFlashJournalTyped: 0-drift re-extraction from lib/os/sys.aln, lib/os/vfs.aln,
-# bench/verify/os/os_spec_extract.aln, and lib/os/hal_flash_ej.aln; pinned Lean 4.36.0;
-# Init-only lean -DwarningAsError=true; 100% #print axioms audited + missing-import negative self-test).
+# Verify all 7 AlienOS --typed extracted Lean 4 proof suites in parallel (OsRefKernelTyped, OsSpecTyped,
+# OsIpcCapTyped, OsFsFlashJournalTyped, OsFsWireTyped, OsBootKeystoreTyped, OsNetHardeningTyped:
+# 0-drift re-extraction from canonical lib/os/*.aln + os_spec_extract.aln; pinned Lean 4.36.0;
+# Init-only lean -DwarningAsError=true; 100% #print axioms audited + negative fail-closed self-tests).
 verify-os-typed-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -3903,6 +3903,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib tests/os/run_os_boot_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/os/run_os_boot_sm_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/os/run_os_boot_m5_sm_test.aln --require-lean; \
+	build/alien-run --lib-dir lib bench/verify/os/typed_extract/run_os_typed_verify.aln --only boot --jobs "$(VERIFY_JOBS)"; \
 	build/alien-run --lib-dir lib bench/verify/os/run_boot_protocol_model_check.aln --check; \
 	build/alien-run --lib-dir lib tests/os/run_os_bpk_codec_test.aln; \
 	build/alien-run --lib-dir lib tests/os/run_os_bpk_fuzz_test.aln; \
@@ -4018,6 +4019,7 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlSmExtractionProofs.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlV4SmExtracted.lean; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os_net_extract/OsNetWlV4SmExtractionProofs.lean; \
+	build/alien-run --lib-dir lib bench/verify/os/typed_extract/run_os_typed_verify.aln --only net --jobs "$(VERIFY_JOBS)"; \
 	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_v4_composition_test.aln --require-lean; \
