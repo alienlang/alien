@@ -2672,12 +2672,14 @@
 (def- xa-be-x64-dtlj-jmp-p (ins) -> bool
   (let ((op (car ins))) (and (or (fx= op 7) (fx= op 8)) (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))
 
-;; Record earliest occurrence index `k` of every clean `1..6`-inst suffix ending at `iv[j]` (`jmp`).
-(def- xa-be-x64-dtlj-rec-suf ((iv vec) (j i64) (k i64) seen)
+;; Record earliest occurrence index `k` of every clean `1..6`-inst suffix ending at `iv[j]` (`jmp`) incrementally (O(L), not O(L^2)).
+(def- xa-be-x64-dtlj-rec-suf ((iv vec) (j i64) (k i64) (suf str) (seen !map)) -> !map
   (if (or (fx< k 0) (fx< k (fx- j 5))) seen
-    (let ((key (xa-be-x64-dtlj-key iv k j nil nil)))
-      (if (null key) seen
-        (xa-be-x64-dtlj-rec-suf iv j (fx- k 1) (if (has seen key) seen (put seen key k)))))))
+    (let* ((ins (vec-ref iv k)) (op (car ins)))
+      (if (or (not (xa-be-x64-dtlj-safe-op-p ins)) (and (fx< k j) (or (fx= op 7) (fx= op 8))))
+        seen
+        (let ((key (cat (str (xa-be-x64-dtlj-norm ins)) ";" suf)))
+          (xa-be-x64-dtlj-rec-suf iv j (fx- k 1) key (if (has seen key) seen (put seen key k))))))))
 
 ;; Return index of first local `jmp` in `iv[i..lim)` if all preceding ops are safe, else `-1`.
 (def- xa-be-x64-dtlj-find-jmp ((iv vec) (i i64) (lim i64)) -> i64
@@ -2687,34 +2689,35 @@
             ((not (xa-be-x64-dtlj-safe-op-p ins)) -1)
             (t (xa-be-x64-dtlj-find-jmp iv (fx+ i 1) lim))))))
 
-;; Mark inclusive index range `[s..e]` for deletion in `m`.
-(def- xa-be-x64-dtlj-mark-drop ((s i64) (e i64) m)
+;; Mark inclusive index range `[s..e]` for deletion in linear `!map` `m`.
+(def- xa-be-x64-dtlj-mark-drop ((s i64) (e i64) (m !map)) -> !map
   (if (fx> s e) m (xa-be-x64-dtlj-mark-drop (fx+ s 1) e (put m s t))))
 
-;; Walk `iv[0..n)` matching duplicate short local tail blocks (including local `jcc` suffixes) to earliest identical suffixes.
-(def- xa-be-x64-dtlj-scan ((iv vec) (i i64) (n i64) prev-nf addr-m pfx seen redir ins-lbl drop-m (nk i64))
+;; Walk `iv[0..n)` matching duplicate short local tail blocks (including local `jcc` suffixes) using linear `!map`s.
+(def- xa-be-x64-dtlj-scan ((iv vec) (i i64) (n i64) prev-nf addr-m pfx (seen !map) (redir !map) (ins-lbl !map) (drop-m !map) (nk i64))
   (if (fx>= i n) (list redir ins-lbl drop-m)
     (let* ((ins (vec-ref iv i)) (op (car ins)))
       (cond
-        ((and (fx= op 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has addr-m (nth 1 ins))))
-         (let* ((clbl (nth 1 ins))
+        ((and (fx= op 0) (xa-be-x64-peep-local-lbl-p (cadr ins)) (not (has addr-m (cadr ins))))
+         (let* ((clbl (cadr ins))
                 (ej (xa-be-x64-dtlj-find-jmp iv (fx+ i 1) (let ((m (fx+ i 7))) (if (fx< m n) m n))))
                 (key (if (fx> ej i) (xa-be-x64-dtlj-key iv (fx+ i 1) ej clbl nil) nil))
                 (k0 (if (stringp key) (get seen key) nil)))
            (if (and (numberp k0) (fx< k0 i) (not (has drop-m k0)))
              (let* ((has-ex (and (fx> k0 0) (fx= (car (vec-ref iv (fx- k0 1))) 0)
-                                 (xa-be-x64-peep-local-lbl-p (nth 1 (vec-ref iv (fx- k0 1))))))
-                    (tlbl (cond (has-ex (nth 1 (vec-ref iv (fx- k0 1))))
-                                ((has ins-lbl k0) (get ins-lbl k0))
+                                 (xa-be-x64-peep-local-lbl-p (cadr (vec-ref iv (fx- k0 1))))))
+                    (has-il (has ins-lbl k0))
+                    (tlbl (cond (has-ex (cadr (vec-ref iv (fx- k0 1))))
+                                (has-il (get ins-lbl k0))
                                 (prev-nf clbl)
                                 (t (cat pfx (str nk)))))
-                    (il1 (if (or has-ex (has ins-lbl k0)) ins-lbl (put ins-lbl k0 tlbl)))
-                    (nk1 (if (or has-ex (has ins-lbl k0) prev-nf) nk (fx+ nk 1)))
-                    (dm1 (if prev-nf (xa-be-x64-dtlj-mark-drop i ej drop-m) drop-m)))
+                    ((il1 !map) (if (or has-ex has-il) ins-lbl (put ins-lbl k0 tlbl)))
+                    (nk1 (if (or has-ex has-il prev-nf) nk (fx+ nk 1)))
+                    ((dm1 !map) (if prev-nf (xa-be-x64-dtlj-mark-drop i ej drop-m) drop-m)))
                (xa-be-x64-dtlj-scan iv (if prev-nf (fx+ ej 1) (fx+ i 1)) n prev-nf addr-m pfx seen (put redir clbl tlbl) il1 dm1 nk1))
              (xa-be-x64-dtlj-scan iv (fx+ i 1) n nil addr-m pfx seen redir ins-lbl drop-m nk))))
         ((xa-be-x64-dtlj-jmp-p ins)
-         (xa-be-x64-dtlj-scan iv (fx+ i 1) n t addr-m pfx (xa-be-x64-dtlj-rec-suf iv i i seen) redir ins-lbl drop-m nk))
+         (xa-be-x64-dtlj-scan iv (fx+ i 1) n t addr-m pfx (xa-be-x64-dtlj-rec-suf iv i i "" seen) redir ins-lbl drop-m nk))
         (t
          (let ((nf (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))))
            (xa-be-x64-dtlj-scan iv (fx+ i 1) n nf addr-m pfx seen redir ins-lbl drop-m nk)))))))

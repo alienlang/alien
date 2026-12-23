@@ -2353,73 +2353,80 @@
             (cons (fxshl 1 (fx+ 16 (nth 1 ins))) rest)))
       (else (cons (xa-stream-reg-rw-pk ins lbl-m rk) rest)))))
 
-;; Split `xs` into compositional basic blocks `(list bid lbls use def t-kind t-tgt)` (capped at 2048 blocks).
-(def- xa-stream-cfg-build (xs lbl-m rk ret-rd bid cur-lbls use def has-op blks)
+;; Split `xs` into compositional basic blocks `(list bid lbls use def t-kind t-tgt)` and inline `!map` `l2b` (capped at 2048 blocks).
+(def- xa-stream-cfg-build (xs lbl-m rk ret-rd bid cur-lbls use def has-op blks (l2b !map))
   (cond
     ((fx>= bid 2048) nil)
     ((null xs)
      (if (or has-op (pairp cur-lbls))
        (let ((u1 (fxor use (fxand 65535 (fxxor def 65535)))))
-         (cons (fx+ bid 1) (cons (list bid cur-lbls u1 def 3 nil) blks)))
-       (cons bid blks)))
+         (vec (fx+ bid 1) (cons (list bid cur-lbls u1 def 3 nil) blks) l2b))
+       (vec bid blks l2b)))
     (t
      (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
        (case op
          (0 (cond
               ((xa-stream-xdbg-ins-p ins)
-               (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls use def has-op blks))
+               (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls use def has-op blks l2b))
               ((not has-op)
-               (xa-stream-cfg-build rest lbl-m rk ret-rd bid (cons (nth 1 ins) cur-lbls) use def nil blks))
-              (t (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) (list (nth 1 ins)) 0 0 nil
-                   (cons (list bid cur-lbls use def 0 nil) blks)))))
+               (let ((l (nth 1 ins)))
+                 (xa-stream-cfg-build rest lbl-m rk ret-rd bid (cons l cur-lbls) use def nil blks (put l2b l bid))))
+              (t (let ((l (nth 1 ins)) (nbid (fx+ bid 1)))
+                   (xa-stream-cfg-build rest lbl-m rk ret-rd nbid (list l) 0 0 nil
+                     (cons (list bid cur-lbls use def 0 nil) blks) (put l2b l nbid))))))
          (21 (let ((u1 (fxor use (fxand ret-rd (fxxor def 65535)))))
                (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) nil 0 0 nil
-                 (cons (list bid cur-lbls u1 def 3 nil) blks))))
+                 (cons (list bid cur-lbls u1 def 3 nil) blks) l2b)))
          (60 (let ((u1 (fxor use (fxand 65535 (fxxor def 65535)))))
                (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) nil 0 0 nil
-                 (cons (list bid cur-lbls u1 def 3 nil) blks))))
+                 (cons (list bid cur-lbls u1 def 3 nil) blks) l2b)))
          ((7 8)
           (let ((tgt (nth 1 ins)))
             (if (has lbl-m tgt)
               (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) nil 0 0 nil
-                (cons (list bid cur-lbls use def 1 tgt) blks))
+                (cons (list bid cur-lbls use def 1 tgt) blks) l2b)
               (let* ((rd (cond ((xa-stream-zero-arg-trap-p tgt) 0) ((xa-stream-ext-kills-r11-p tgt lbl-m) 63487) (t 65535)))
                      (u1 (fxor use (fxand rd (fxxor def 65535)))))
                 (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) nil 0 0 nil
-                  (cons (list bid cur-lbls u1 def 3 nil) blks))))))
+                  (cons (list bid cur-lbls u1 def 3 nil) blks) l2b)))))
          ((5 6)
           (let ((tgt (nth 2 ins)))
             (if (has lbl-m tgt)
               (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) nil 0 0 nil
-                (cons (list bid cur-lbls use def 2 tgt) blks))
+                (cons (list bid cur-lbls use def 2 tgt) blks) l2b)
               (let* ((rd (cond ((xa-stream-zero-arg-trap-p tgt) 0) ((xa-stream-ext-kills-r11-p tgt lbl-m) 63487) (t 65535)))
                      (u1 (fxor use (fxand rd (fxxor def 65535)))))
-                (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls u1 def t blks)))))
+                (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls u1 def t blks l2b)))))
          (9
           (let ((tgt (nth 1 ins)))
             (if (and rk (equal tgt rk) (xa-stream-abi-callee-p tgt))
               (let ((u1 (fxor use (fxand 61496 (fxxor def 65535)))))
                 (xa-stream-cfg-build rest lbl-m rk ret-rd (fx+ bid 1) nil 0 0 nil
-                  (cons (list bid cur-lbls u1 def 4 nil) blks)))
+                  (cons (list bid cur-lbls u1 def 4 nil) blks) l2b))
               (let* ((pk (xa-stream-reg-rw-pk ins lbl-m rk))
                      (rd (fxand pk 65535)) (wr (fxand (fxshr pk 16) 65535))
                      (u1 (fxor use (fxand rd (fxxor def 65535)))))
-                (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls u1 (fxor def wr) t blks)))))
-         (else
+                (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls u1 (fxor def wr) t blks l2b)))))
+         ((4 15 16 70)
           (let* ((st (xa-stream-cfg-step ins rest lbl-m rk))
                  (pk (car st))
-                 (rd (fxand pk 65535))
-                 (wr (fxand (fxshr pk 16) 65535))
-                 (u1 (fxor use (fxand rd (fxxor def 65535))))
-                 (d1 (fxor def wr)))
-            (xa-stream-cfg-build (cdr st) lbl-m rk ret-rd bid cur-lbls u1 d1 t blks))))))))
+                 (rd (fxand pk 65535)) (wr (fxand (fxshr pk 16) 65535))
+                 (u1 (fxor use (fxand rd (fxxor def 65535)))))
+            (xa-stream-cfg-build (cdr st) lbl-m rk ret-rd bid cur-lbls u1 (fxor def wr) t blks l2b)))
+         ((2 38 135 245 261 42 44 120 247)
+          (let* ((rd (xa-stream-ld-rd-mask ins))
+                 (wr (fxshl 1 (nth 1 ins)))
+                 (u1 (fxor use (fxand rd (fxxor def 65535)))))
+            (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls u1 (fxor def wr) t blks l2b)))
+         (else
+          (let* ((pk (xa-stream-reg-rw-pk ins lbl-m rk))
+                 (rd (fxand pk 65535)) (wr (fxand (fxshr pk 16) 65535))
+                 (u1 (fxor use (fxand rd (fxxor def 65535)))))
+            (xa-stream-cfg-build rest lbl-m rk ret-rd bid cur-lbls u1 (fxor def wr) t blks l2b))))))))
 
-;; Index block labels into `l2b` (`lbl -> bid`) across reversed block list `blks`.
-(def- xa-stream-cfg-l2b-put (lbls bid m)
+;; Index block labels into `!map` `m` (`lbl -> val`).
+(def- xa-stream-cfg-l2b-put (lbls bid (m !map)) -> !map
   (if (null lbls) m (xa-stream-cfg-l2b-put (cdr lbls) bid (put m (car lbls) bid))))
-(def- xa-stream-cfg-l2b (blks m)
-  (if (null blks) m
-    (let ((b (car blks))) (xa-stream-cfg-l2b (cdr blks) (xa-stream-cfg-l2b-put (nth 1 b) (nth 0 b) m)))))
 
 ;; CFG entry `#(id use def succ1 succ2)` of stream block `b` for the `!map` twin in `src/obj/xa_obj_macho.aln` (the same
 ;; fields the dense `xa-stream-cfg-fill` computes inline; `succ2 = -2` marks a return edge into block 0).
@@ -2471,10 +2478,10 @@
          (xa-stream-cfg-sweep (fx- i 1) nb vu vd vs1 vs2 vin iters ch)
          (xa-stream-cfg-sweep (fx- i 1) nb vu vd vs1 vs2 (i64-vec-set vin i nin) iters t))))))
 
-;; Materialize `lbl -> dead-mask` map from converged `v-in` for all labels in `blks`.
-(def- xa-stream-cfg-dead-put (lbls dm m)
+;; Materialize `lbl -> dead-mask` `!map` from converged `v-in` for all labels in `blks`.
+(def- xa-stream-cfg-dead-put (lbls dm (m !map)) -> !map
   (if (or (null lbls) (fx= dm 0)) m (xa-stream-cfg-dead-put (cdr lbls) dm (put m (car lbls) dm))))
-(def- xa-stream-cfg-dead-fill (blks vin m)
+(def- xa-stream-cfg-dead-fill (blks vin (m !map)) -> !map
   (if (null blks) m
     (let* ((b (car blks)) (dm (fxand (fxxor (i64-vec-ref vin (nth 0 b)) 65535) 65535)))
       (xa-stream-cfg-dead-fill (cdr blks) vin (xa-stream-cfg-dead-put (nth 1 b) dm m)))))
@@ -2482,16 +2489,16 @@
 ;; Compute exact compositional per-label dead-GPR bitmask map via bounded 16-bit backward CFG liveness
 ;; (falls back cleanly to 1-block `fallback-km` when `nb > 2048` or non-convergent within 32 sweeps).
 (def xa-stream-cfg-dead-map (xs lbl-m rk ret-rd fallback-km)
-  (let ((built (xa-stream-cfg-build xs lbl-m rk ret-rd 0 nil 0 0 nil nil)))
-    (if (or (null built) (fx<= (car built) 0))
+  (let ((built (xa-stream-cfg-build xs lbl-m rk ret-rd 0 nil 0 0 nil nil (map))))
+    (if (or (null built) (fx<= (vec-ref built 0) 0))
       fallback-km
-      (let* ((nb (car built)) (blks (cdr built)) (l2b (xa-stream-cfg-l2b blks (map)))
+      (let* ((nb (vec-ref built 0)) (blks (vec-ref built 1)) (l2b (vec-ref built 2))
              (vin (if (xa-dense-alloc-ok-p nb)
                     (xa-stream-cfg-fill blks nb l2b (i64-vec-make nb 0) (i64-vec-make nb 0) (i64-vec-make nb -1) (i64-vec-make nb -1) (i64-vec-make nb 0))
                     (xa-stream-cfg-fill-m blks nb l2b (map) (map) (map) (map) (map)))))
         (if (null vin)
           fallback-km
-          (let ((m0 (xa-stream-cfg-dead-fill blks vin (map))))
+          (let (((m0 !map) (xa-stream-cfg-dead-fill blks vin (map))))
             (if (stringp rk) (put m0 rk (fxand (fxxor (i64-vec-ref vin 0) 65535) 65535)) m0)))))))
 
 ;;; ============================================================================
@@ -2746,7 +2753,7 @@
               (and ex-vzu (or (not exits) (fx= (i64-vec-ref vvzu i) 1))))))))))
 
 ;; Build AVX-128 promotion maps `(avx-lbl-m xlive-m vzu-elide-m)` from validated CFG blocks.
-(def- xa-avx-build-maps (blks no-avx from-avx vs1 vs2 vret xvin ex-vzu am xm vm)
+(def- xa-avx-build-maps (blks no-avx from-avx vs1 vs2 vret xvin ex-vzu (am !map) (xm !map) (vm !map))
   (if (null blks)
     (vec am xm vm)
     (let* ((b (car blks)) (id (at b 0)) (lbls (at b 1)) (hsse (at b 9))
@@ -2757,9 +2764,9 @@
                (s1-in (and (fx>= s1 0) (fx= (i64-vec-ref no-avx s1) 0) (fx= (i64-vec-ref from-avx s1) 1)))
                (s2-in (or (fx< s2 0) (and (fx= (i64-vec-ref no-avx s2) 0) (fx= (i64-vec-ref from-avx s2) 1))))
                (interior (and ex-vzu (fx= (i64-vec-ref vret id) 0) s1-in s2-in))
-               (am1 (if (and (pairp lbls) hsse) (xa-stream-cfg-l2b-put lbls t am) am))
-               (xm1 (if (pairp lbls) (xa-stream-cfg-l2b-put lbls (i64-vec-ref xvin id) xm) xm))
-               (vm1 (if (and (pairp lbls) hsse interior) (xa-stream-cfg-l2b-put lbls t vm) vm)))
+               ((am1 !map) (if (and (pairp lbls) hsse) (xa-stream-cfg-l2b-put lbls t am) am))
+               ((xm1 !map) (if (pairp lbls) (xa-stream-cfg-l2b-put lbls (i64-vec-ref xvin id) xm) xm))
+               ((vm1 !map) (if (and (pairp lbls) hsse interior) (xa-stream-cfg-l2b-put lbls t vm) vm)))
           (xa-avx-build-maps (cdr blks) no-avx from-avx vs1 vs2 vret xvin ex-vzu am1 xm1 vm1))))))
 
 ;; Initialize XMM backward liveness `!i64-vec` `vin` in-place (`65535` outside `avx-dom`, `vu[i]` inside `avx-dom`).
@@ -2768,8 +2775,8 @@
     (let ((in-d (and (fx= (i64-vec-ref no-avx i) 0) (fx= (i64-vec-ref from-avx i) 1))))
       (xa-avx-xvin-init (fx+ i 1) nb no-avx from-avx vu (i64-vec-set vin i (if in-d (i64-vec-ref vu i) 65535))))))
 
-;; Index labels of `xa-avx-cfg-build` vector blocks into `lbl -> bid` map.
-(def- xa-avx-l2b (blks m)
+;; Index labels of `xa-avx-cfg-build` vector blocks into `lbl -> bid` `!map`.
+(def- xa-avx-l2b (blks (m !map)) -> !map
   (if (null blks) m
     (let ((b (car blks))) (xa-avx-l2b (cdr blks) (xa-stream-cfg-l2b-put (at b 1) (at b 0) m)))))
 

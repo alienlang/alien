@@ -2664,7 +2664,7 @@
                  (succs-m (nth 1 cfg)) (preds-m (nth 2 cfg)) (ht-m (nth 4 cfg))
                  (rpo (xa-air-v-dfs-rpo-loop (list (cons 0 (xa-sb-get-val 0 succs-m))) (xa-sb-put 0 t (map)) nil succs-m))
                  (rpo-num (xa-air-v-build-rpo-num rpo 0 (map)))
-                 (idom (xa-air-v-compute-idom-loop rpo preds-m (xa-sb-put 0 0 (map)) rpo-num))
+                 (idom (xa-air-opt-idom-s-run rpo preds-m rpo-num))
                  (derrs (xa-air-v-check-dom-blks blks 0 nb rpo-num vt idom ht-m (xa-air-fn-name fn) nil)))
             (null derrs)))))))
 ;; Collect `(key-map lo hi narms)` from integer `(sw-arm key bref)` list `arms`, or nil if any arm key is non-integer.

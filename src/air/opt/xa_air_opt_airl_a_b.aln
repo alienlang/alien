@@ -156,26 +156,25 @@
          (xa-air-dbp-inst-tgts-ops (xa-append-fast (nth 2 op) (cdr ops)) (put m (str (xa-air-v-op-arg1 op)) t)))
         ((eq tg 'sw-arm) (xa-air-dbp-inst-tgts-ops (cons (nth 2 op) (cdr ops)) m))
         (t (xa-air-dbp-inst-tgts-ops (cdr ops) m))))))
-;; Private inner block scan for `xa-air-dbp-inst-tgts-blks` (zero per-block `vec`/`i64` guards).
+;; Private inner block scan for `xa-air-dbp-inst-tgts-blks` (zero per-block `vec`/`i64` guards; skips empty blocks).
 (def- xa-air-dbp-inst-tgts-lp ((blks vec) (b i64) (nb i64) m)
   (if (fx>= b nb) m
     (let* ((blk (vec-ref blks b))
            (insts (if (vecp blk) (vec-ref blk 4) (xa-air-blk-insts blk)))
-           (m1 (xa-air-dbp-inst-tgts-is insts 0 (vec-len insts) m)))
-      (xa-air-dbp-inst-tgts-lp blks (fx+ b 1) nb m1))))
+           (ni (vec-len insts)))
+      (xa-air-dbp-inst-tgts-lp blks (fx+ b 1) nb (if (fx= ni 0) m (xa-air-dbp-inst-tgts-is insts 0 ni m))))))
 ;; Scan all instructions of `blks` collecting instruction-referenced block names into `m`.
 (def xa-air-dbp-inst-tgts-blks ((blks vec) (b i64) (nb i64) m) (xa-air-dbp-inst-tgts-lp blks b nb m))
 ;; Scan instructions `i..n-1` for instruction-level `blk-ref` targets (only `h.case`/`h.catch.enter` carry them).
 (def- xa-air-dbp-inst-tgts-is ((insts vec) (i i64) (n i64) m)
   (if (fx>= i n) m
     (let* ((ins (vec-ref insts i))
-           (ivp (vecp ins))
-           (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
-           (hit (if (stringp op0)
-                  (and (fx>= (len op0) 6) (fx= (byte op0 0) 104) (or (equal op0 "h.case") (equal op0 "h.catch.enter")))
-                  (or (eq op0 'h.case) (eq op0 'h.catch.enter)))))
-      (xa-air-dbp-inst-tgts-is insts (fx+ i 1) n
-        (if hit (xa-air-dbp-inst-tgts-ops (if ivp (vec-ref ins 3) (xa-air-inst-args ins)) m) m)))))
+           (op0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins))))
+      (if (if (stringp op0)
+            (and (fx>= (string-length op0) 6) (fx= (char-code-at op0 0) 104) (or (equal op0 "h.case") (equal op0 "h.catch.enter")))
+            (or (eq op0 'h.case) (eq op0 'h.catch.enter)))
+        (xa-air-dbp-inst-tgts-is insts (fx+ i 1) n (xa-air-dbp-inst-tgts-ops (if (vecp ins) (vec-ref ins 3) (xa-air-inst-args ins)) m))
+        (xa-air-dbp-inst-tgts-is insts (fx+ i 1) n m)))))
 ;; Mark every string/symbol name referenced inside relational `facts` (e.g. `len-of`, `len-lin`) as used.
 (def xa-air-dbp-mark-facts (stk used-m)
   (if (null stk) used-m

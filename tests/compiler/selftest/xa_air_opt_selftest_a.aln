@@ -3064,6 +3064,172 @@
              (xa-air-opt-st-w6-sched-eq-p m-lo)
              (xa-air-opt-st-w6-sched-eq-p m-hi))))))
 
+;; W7 Regression 1: 0-parameter `-> f64` functions must be marked called in `xa-air-l-cw-record` and emit raw `_f64` workers.
+(def- xa-air-opt-st-w7-zero-f64-p () -> bool
+  (let* ((src "(def g ((x f64)) -> f64 (f64* x 2.5)) (def zero-f () -> f64 (g 1.5)) (def zero-h () -> f64 (f64+ (zero-f) 0.25)) (def main () (list (zero-h) (zero-f)))")
+         (cmod (xa-check-fn-caps-mod (xa-scan-top-loop (xa-std-parse-lisp src) (xa-cmod-upd (xa-cmod-new) :pure t :o2 '(t))) nil))
+         (r (xa-air-l-lower-mod-cmod-opts cmod "main" (list "w7_zero_f64" t nil)))
+         (txt (if (car r) (xa-air-print-mod (cdr r)) "")))
+    (and (car r)
+         (fx>= (string-find txt "__air_lam_zero-f_f64" 0) 0)
+         (fx>= (string-find txt "__air_lam_zero-h_f64" 0) 0))))
+
+;; W7 Regression 2: `xa-air-opt-l-shl-factor-fn` counts `imm-fact` (`len-of`/`len-lin`) uses so `sar-and` gate sees 2 uses.
+(def- xa-air-opt-st-w7-sf-immfact-p () -> bool
+  (let* ((mk-fn (lambda (fact-form)
+                  (cat "(air-module w7_sf_fact (func f ((v val) (x i64)) -> (i64) (attrs loop-opt)\n"
+                       "  (block e ((v val) (x i64))\n"
+                       "    (= (n i64) (l.and x (i 255)))\n"
+                       "    (= (m i64) (l.and n (i 15)))\n"
+                       "    (= (r val) (h.refine v (fact " fact-form ")))\n"
+                       "    (ret m))))\n")))
+         (p1 (xa-air-parse-str (funcall mk-fn "(len-of n)")))
+         (p2 (xa-air-parse-str (funcall mk-fn "(len-lin 0 (1 n))")))
+         (u1 (if (xa-air-err-p p1) (map) (let ((blks (xa-air-fn-blocks (car (xa-air-mod-funcs (cdr p1)))))) (xa-air-opt-count-uses-blks-u blks 0 (vec-len blks) (vec) 0 0 (map)))))
+         (u2 (if (xa-air-err-p p2) (map) (let ((blks (xa-air-fn-blocks (car (xa-air-mod-funcs (cdr p2)))))) (xa-air-opt-count-uses-blks-u blks 0 (vec-len blks) (vec) 0 0 (map)))))
+         (b1 (if (xa-air-err-p p1) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks (car (xa-air-mod-funcs (cdr p1)))) 0))))
+         (b2 (if (xa-air-err-p p2) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks (car (xa-air-mod-funcs (cdr p2)))) 0)))))
+    (and (equal (get u1 "n") 2) (equal (get u2 "n") 2)
+         (not (xa-air-opt-sf-sar-and-safe-p "n" 1 b1 1 (vec-len b1) u1))
+         (not (xa-air-opt-sf-sar-and-safe-p "n" 1 b2 1 (vec-len b2) u2)))))
+
+;; Build a synthetic reducible CFG with `k` consecutive loop headers `1..k` (plus entry `0` and exit `k+1`) for `idom` tests.
+(def- xa-air-opt-st-w7-mk-loops ((i i64) (k i64) pv rpo rnv)
+  (if (fx> i k)
+    (let ((ex (fx+ k 1)))
+      (list (vec-set pv ex (list k)) (reverse (cons ex rpo)) (i64-vec-set rnv ex ex) (fx+ k 2)))
+    (xa-air-opt-st-w7-mk-loops (fx+ i 1) k
+      (vec-set pv i (list (fx- i 1) i)) (cons i rpo) (i64-vec-set rnv i i))))
+
+;; Build an acyclic 2-chain-to-N-sinks DAG: when `distinct-p` is true, sink `i` merges `(L[i], R[i])` (all distinct pairs),
+;; else all sinks merge `(L[k], R[k])`.
+(def- xa-air-opt-st-w7-mk-fanout ((i i64) (k i64) distinct-p pv rpo rnv)
+  (let ((nb (fx+ 1 (fx* 3 k))))
+    (cond
+      ((fx< i k)
+       (let ((a (fx+ 1 i)) (b (fx+ (fx+ 1 k) i)))
+         (xa-air-opt-st-w7-mk-fanout (fx+ i 1) k distinct-p
+           (vec-set (vec-set pv a (list (if (fx= i 0) 0 (fx- a 1)))) b (list (if (fx= i 0) 0 (fx- b 1))))
+           (cons b (cons a rpo))
+           (i64-vec-set (i64-vec-set rnv a (fx+ 1 (fx* 2 i))) b (fx+ 2 (fx* 2 i))))))
+      ((fx< i (fx* 2 k))
+       (let* ((j (fx- i k)) (s (fx+ (fx+ 1 k) i))
+              (ea (if distinct-p (fx+ 1 j) k)) (eb (if distinct-p (fx+ (fx+ 1 k) j) (fx* 2 k))))
+         (xa-air-opt-st-w7-mk-fanout (fx+ i 1) k distinct-p
+           (vec-set pv s (list ea eb)) (cons s rpo) (i64-vec-set rnv s s))))
+      (t (list pv (reverse rpo) rnv nb)))))
+
+;; W7 Regression 3: dense & sparse O(E log V) CHK `idom` exactness on DAG, 3-loop, 10-loop (`k > 8`), irreducible fixpoint, 2-chain fanouts, and `nb+10` cap.
+(def- xa-air-opt-st-w7-idom-p () -> bool
+  (let* ((chk (lambda (rpo pv nb rnv)
+                (let ((got-d (xa-air-opt-idom-dense-pv rpo pv nb rnv))
+                      (got-s (xa-air-opt-idom-s-run rpo pv rnv))
+                      (ref (xa-air-v-compute-idom-loop rpo (xa-air-opt-pv-to-map pv 0 nb (map)) (put (map) 0 0) (xa-air-opt-build-rpo-num rpo 0 (map)))))
+                  (and (equal got-d ref) (equal got-s ref)))))
+         ;; (a) DAG diamond: 0 -> {1, 2} -> 3
+         (pv-dag (vec nil (list 0) (list 0) (list 1 2)))
+         (rnv4 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 0) 1 1) 2 2) 3 3))
+         (ok-dag (funcall chk '(0 1 2 3) pv-dag 4 rnv4))
+         ;; (b) 3-loop (`k <= 8`) & (c) 10-loop (`k > 8` overflow sweep)
+         (l3 (xa-air-opt-st-w7-mk-loops 1 3 (vec-make 5 nil) (list 0) (i64-vec-make 5 0)))
+         (l10 (xa-air-opt-st-w7-mk-loops 1 10 (vec-make 12 nil) (list 0) (i64-vec-make 12 0)))
+         (ok-l3 (funcall chk (nth 1 l3) (nth 0 l3) (nth 3 l3) (nth 2 l3)))
+         (ok-l10 (funcall chk (nth 1 l10) (nth 0 l10) (nth 3 l10) (nth 2 l10)))
+         ;; (d) True irreducible 2-entry loop forcing sweep-2 -> fixpoint: 0 -> {1, 3}, 1 -> 2, 2 -> 3, 3 -> 2 (sweep-1 gives idom(2)=1, backedge 3->2 must lower idom(2) to 0)
+         (pv-irr (vec nil (list 0) (list 1 3) (list 0 2)))
+         (ok-irr (and (funcall chk '(0 1 2 3) pv-irr 4 rnv4)
+                      (fx= (get (xa-air-opt-idom-dense-pv '(0 1 2 3) pv-irr 4 rnv4) 2) 0)
+                      (fx= (get (xa-air-opt-idom-s-run '(0 1 2 3) pv-irr rnv4) 2) 0)))
+         ;; (e) Acyclic 2-chain-to-N-sinks fanouts: repeated terminal pair + all-distinct `(L[i], R[i])` pairs (exercises dense & sparse O(log V) skew-binary LCA)
+         (fo (xa-air-opt-st-w7-mk-fanout 0 20 nil (vec-make 61 nil) (list 0) (i64-vec-make 61 0)))
+         (ok-fo (funcall chk (nth 1 fo) (nth 0 fo) (nth 3 fo) (nth 2 fo)))
+         (fod (xa-air-opt-st-w7-mk-fanout 0 20 t (vec-make 61 nil) (list 0) (i64-vec-make 61 0)))
+         (ok-fod (funcall chk (nth 1 fod) (nth 0 fod) (nth 3 fod) (nth 2 fod)))
+         ;; (f) Exact `nb + 10` cap guard: `xa-dense-idom-ok-p(nb) == xa-dense-alloc-ok-p(nb + 10)` across cap boundary.
+         (cap (xa-dense-mut-cap))
+         (ok-cap (and (xa-dense-idom-ok-p (fx- cap 10)) (not (xa-dense-idom-ok-p (fx- cap 9))))))
+    (and ok-dag ok-l3 ok-l10 ok-irr ok-fo ok-fod ok-cap)))
+
+;; Build `n` chained non-threading `(l.eq x K)/br` join diamonds for O(N) `r2jt` scaling regression.
+(def- xa-air-opt-st-w7-mk-jt-blks ((i i64) (n i64) acc)
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let ((s (str i)) (nx (if (fx= (fx+ i 1) n) "exit" (cat "d" (str (fx+ i 1))))))
+      (xa-air-opt-st-w7-mk-jt-blks (fx+ i 1) n
+        (cons (cat "  (block d" s " () (jump j" s "))\n"
+                   "  (block j" s " () (= (c" s " b1) (l.eq x (i " s "))) (br c" s " " nx " " nx "))\n")
+              acc)))))
+
+;; W7 Regression 4: O(N) `r2jt` across 32 & 64 distinct joins + escape/fact guards block unsafe threading.
+(def- xa-air-opt-st-w7-r2jt-p () -> bool
+  (let* ((mk (lambda (n)
+               (cat "(air-module w7_r2jt (func f ((x i64)) -> (i64) (attrs loop-opt)\n"
+                    "  (block e ((x i64)) (jump d0))\n" (xa-air-opt-st-w7-mk-jt-blks 0 n nil)
+                    "  (block exit () (ret x))))\n")))
+         (f32 (car (xa-air-mod-funcs (cdr (xa-air-parse-str (funcall mk 32))))))
+         (f64 (car (xa-air-mod-funcs (cdr (xa-air-parse-str (funcall mk 64))))))
+         (r32 (xa-air-opt-r2-jthread-fn f32)) (r64 (xa-air-opt-r2-jthread-fn f64))
+         ;; Escaping `cd` used in successor `t1` must prevent threading `b1 -> j0`.
+         (esc-s (cat "(air-module w7_r2jt_esc (func f ((x i64)) -> (i64) (attrs loop-opt)\n"
+                     "  (block e ((x i64)) (= (c0 b1) (l.eq x (i 7))) (br c0 b1 b2))\n"
+                     "  (block b1 () (jump j0))\n  (block b2 () (jump j0))\n"
+                     "  (block j0 () (= (cd b1) (l.eq x (i 7))) (br cd t1 f1))\n"
+                     "  (block t1 () (= (r i64) (l.zext cd)) (ret r))\n  (block f1 () (ret x))))\n"))
+         (fesc (car (xa-air-mod-funcs (cdr (xa-air-parse-str esc-s)))))
+         (resc (xa-air-opt-r2-jthread-fn fesc)))
+    (and (eq r32 f32) (eq r64 f64) (eq resc fesc))))
+
+;; Build `n` non-matching `b1` comparisons after 1 `l.shl` (`sar3` M5) or `n` no-pay `(l.shl x 2)/(l.add _ 4)/(l.mul ...)` triples (`sf` M6).
+(def- xa-air-opt-st-w7-mk-s3-cmps ((i i64) (n i64) acc)
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (xa-air-opt-st-w7-mk-s3-cmps (fx+ i 1) n (cons (cat "    (= (c" (str i) " b1) (l.lt a b))\n") acc))))
+;; Build `n` no-pay `(l.shl x 2)/(l.add _ 4)/(l.mul ...)` AIR triples for Wave 7 `sf` regression testing.
+(def- xa-air-opt-st-w7-mk-sf-nopay ((i i64) (n i64) acc)
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let ((s (str i)))
+      (xa-air-opt-st-w7-mk-sf-nopay (fx+ i 1) n
+        (cons (cat "    (= (s" s " i64) (l.shl x (i 2)))\n    (= (a" s " i64) (l.add s" s " (i 4)))\n    (= (m" s " i64) (l.mul a" s " y))\n") acc)))))
+
+;; W7 Regressions 5 & 6: O(N) `sar3` no-rewrite comparison block + O(N) `sf` no-pay block & exact paying/barrier rules.
+(def- xa-air-opt-st-w7-s3-sf-p () -> bool
+  (let* ((mk-s3 (lambda (n)
+                  (cat "(air-module w7_s3 (func f ((a i64) (b i64)) -> (i64) (attrs loop-opt)\n"
+                       "  (block e ((a i64) (b i64)) (= (sh i64) (l.shl a (i 3)))\n"
+                       (xa-air-opt-st-w7-mk-s3-cmps 0 n nil) "    (ret sh))))\n")))
+         (s3-64 (car (xa-air-mod-funcs (cdr (xa-air-parse-str (funcall mk-s3 64))))))
+         (s3-128 (car (xa-air-mod-funcs (cdr (xa-air-parse-str (funcall mk-s3 128))))))
+         (mk-sf (lambda (n)
+                  (cat "(air-module w7_sf_np (func f ((x i64) (y i64)) -> (i64) (attrs loop-opt)\n"
+                       "  (block e ((x i64) (y i64))\n"
+                       (xa-air-opt-st-w7-mk-sf-nopay 0 n nil) "    (ret m0))))\n")))
+         (sf-64 (car (xa-air-mod-funcs (cdr (xa-air-parse-str (funcall mk-sf 64))))))
+         (sf-128 (car (xa-air-mod-funcs (cdr (xa-air-parse-str (funcall mk-sf 128))))))
+         ;; Paying `l.loadx` for k=2 must rewrite; inserting a `call` barrier between `l.add` and `l.loadx` must block rewrite.
+         (pay-ok-s (cat "(air-module w7_sf_pay (func f ((p ptr) (x i64)) -> (i64) (attrs (effects read) loop-opt)\n"
+                        "  (block e ((p ptr) (x i64)) (= (s i64) (l.shl x (i 2))) (= (a i64) (l.add s (i 4)))\n"
+                        "    (= (v i64) (l.loadx (type i64) p a (i 1) (i 0))) (ret v))))\n"))
+         (pay-bar-s (cat "(air-module w7_sf_bar (func g () -> (i64) (block e () (ret (i 0))))\n"
+                         "  (func f ((p ptr) (x i64)) -> (i64) (attrs (effects read) loop-opt)\n"
+                         "    (block e ((p ptr) (x i64)) (= (s i64) (l.shl x (i 2))) (= (a i64) (l.add s (i 4)))\n"
+                         "      (= (z i64) (call g)) (= (v i64) (l.loadx (type i64) p a (i 1) (i 0))) (ret v))))\n"))
+         (s3-hit-s (cat "(air-module w7_s3_hit (func f ((a i64) (b i64)) -> (b1) (attrs loop-opt)\n"
+                        "  (block e ((a i64) (b i64)) (= (a0 i64) (l.and a (i 255))) (= (b0 i64) (l.and b (i 255)))\n"
+                        "    (= (sa i64) (l.shl a0 (i 3))) (= (sb i64) (l.shl b0 (i 3)))\n"
+                        (xa-air-opt-st-w7-mk-s3-cmps 0 16 nil)
+                        "    (= (cm b1) (l.lt sa sb)) (ret cm))))\n"))
+         (s3-hit (car (xa-air-mod-funcs (cdr (xa-air-parse-str s3-hit-s)))))
+         (r-s3-hit (xa-air-opt-sar3-cancel-fn s3-hit))
+         (fp-ok (car (xa-air-mod-funcs (cdr (xa-air-parse-str pay-ok-s)))))
+         (fp-bar (nth 1 (xa-air-mod-funcs (cdr (xa-air-parse-str pay-bar-s)))))
+         (rp-ok (xa-air-opt-l-shl-factor-fn fp-ok))
+         (rp-bar (xa-air-opt-l-shl-factor-fn fp-bar)))
+    (and (eq (xa-air-opt-sar3-cancel-fn s3-64) s3-64)
+         (eq (xa-air-opt-sar3-cancel-fn s3-128) s3-128)
+         (not (eq r-s3-hit s3-hit))
+         (eq (xa-air-opt-l-shl-factor-fn sf-64) sf-64)
+         (eq (xa-air-opt-l-shl-factor-fn sf-128) sf-128)
+         (not (eq rp-ok fp-ok))
+         (eq rp-bar fp-bar))))
+
 ;; Regressions for 05712de25 AIR passes: (1) dom-prop must not alias raw-struct `vec` across `rt_b_vec_set` into `s104:`/`vl:`,
 ;; and (2) PWF straight-line store-chain fusion must rewrite `(len-of vj1)` facts on cloned instructions to `v0`.
 (def xa-air-opt-r496-selftest ()
@@ -3130,6 +3296,11 @@
               (xa-air-opt-licm-st-check (xa-air-opt-p0-audit-st-p) "p0-kv-gvn-listform-audit-guards")
               (xa-air-opt-licm-st-check (xa-air-opt-st-w6-par-small-sched-on-p) "w6-par-small-sched-on-opt-notes-parity")
               (xa-air-opt-licm-st-check (xa-air-opt-st-w6-dp-lshr-cse-p) "w6-dp-lshr-cse")
-              (xa-air-opt-licm-st-check (xa-air-opt-st-w6-r2p-weave-p) "w6-r2p-weave-ord-parity"))
+              (xa-air-opt-licm-st-check (xa-air-opt-st-w6-r2p-weave-p) "w6-r2p-weave-ord-parity")
+              (xa-air-opt-licm-st-check (xa-air-opt-st-w7-zero-f64-p) "w7-zero-param-f64-dual")
+              (xa-air-opt-licm-st-check (xa-air-opt-st-w7-sf-immfact-p) "w7-sf-immfact-use-count")
+              (xa-air-opt-licm-st-check (xa-air-opt-st-w7-idom-p) "w7-dense-idom-k8-irr-cap")
+              (xa-air-opt-licm-st-check (xa-air-opt-st-w7-r2jt-p) "w7-r2jt-linear-and-guards")
+              (xa-air-opt-licm-st-check (xa-air-opt-st-w7-s3-sf-p) "w7-s3-and-sf-pay-linear"))
         nil)
       (xa-air-opt-l-c3-selftest))))

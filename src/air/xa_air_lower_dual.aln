@@ -2399,7 +2399,26 @@
 ;;       + Same-Block Constant-Offset `l.load`/`l.store` Forwarding & DSE.
 ;; ============================================================================
 
-;; Collect reverse CFG adjacency `preds-m` (`tid -> list of pred bids`).
+;; Collect reverse CFG adjacency into dense `!vec` `pv` (`tid -> list of pred bids`).
+(def- xa-air-r2u-add-preds-v (ops (b i64) blkidx (pv !vec)) -> !vec
+  (if (null ops) pv
+    (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+      (cond
+        ((eq tg 'blk-ref)
+         (let ((tid (get blkidx (xa-air-v-op-arg1 a))))
+           (xa-air-r2u-add-preds-v (cdr ops) b blkidx (if (null tid) pv (vec-set pv tid (cons b (vec-ref pv tid)))))))
+        ((eq tg 'sw-arm)
+         (let* ((br (xa-air-v-op-arg2 a)) (tid (if (eq (xa-air-v-op-tag br) 'blk-ref) (get blkidx (xa-air-v-op-arg1 br)) nil)))
+           (xa-air-r2u-add-preds-v (cdr ops) b blkidx (if (null tid) pv (vec-set pv tid (cons b (vec-ref pv tid)))))))
+        (t (xa-air-r2u-add-preds-v (cdr ops) b blkidx pv))))))
+
+;; Populate dense `!vec` reverse CFG adjacency across `blocks[b..nb)`.
+(def- xa-air-r2u-preds-v ((blocks vec) (b i64) (nb i64) blkidx (pv !vec)) -> !vec
+  (if (fx>= b nb) pv
+    (let ((tm (xa-air-blk-term (vec-ref blocks b))))
+      (xa-air-r2u-preds-v blocks (fx+ b 1) nb blkidx (if (null tm) pv (xa-air-r2u-add-preds-v (xa-air-term-args tm) b blkidx pv))))))
+
+;; Collect reverse CFG adjacency into map `pm` (`tid -> list of pred bids`) when `nb > dense-cap`.
 (def- xa-air-r2u-add-preds (ops (b i64) blkidx pm)
   (if (null ops) pm
     (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
@@ -2412,10 +2431,14 @@
            (xa-air-r2u-add-preds (cdr ops) b blkidx (if (null tid) pm (put pm tid (cons b (get pm tid)))))))
         (t (xa-air-r2u-add-preds (cdr ops) b blkidx pm))))))
 
+;; Collect reverse CFG adjacency map `tid -> list of pred bids` (dense `!vec` + single `!map` pass up to `dense-cap`).
 (def xa-air-r2u-preds ((blocks vec) (b i64) (nb i64) blkidx pm)
-  (if (fx>= b nb) pm
-    (let ((tm (xa-air-blk-term (vec-ref blocks b))))
-      (xa-air-r2u-preds blocks (fx+ b 1) nb blkidx (if (null tm) pm (xa-air-r2u-add-preds (xa-air-term-args tm) b blkidx pm))))))
+  (cond
+    ((and (fx= b 0) (fx= (map-len pm) 0) (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb))
+     (xa-air-opt-pv-to-map (xa-air-r2u-preds-v blocks 0 nb blkidx (xa-air-mk-vec-fill nb nil)) 0 nb (map)))
+    ((fx>= b nb) pm)
+    (t (let ((tm (xa-air-blk-term (vec-ref blocks b))))
+         (xa-air-r2u-preds blocks (fx+ b 1) nb blkidx (if (null tm) pm (xa-air-r2u-add-preds (xa-air-term-args tm) b blkidx pm)))))))
 ;; Backward BFS from `wl` (latches) stopping at `hbid` to collect natural loop body `lset`; returns `(lset . lbody)` where
 ;; `lbody` is the unordered visitation list of `lset` members (nil when a body block escapes `hbid`'s dominance).
 (def xa-air-r2u-bfs (wl (hbid i64) preds-m idom (nb i64) lset lbody)
