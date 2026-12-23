@@ -50,7 +50,7 @@
   ;; Local raw-f64 absolute value avoiding cross-module boxed stats.num/abs calls.
   (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
-  ;; Fills division-free standard recurrence coefficients c1=(2l-1)/de, c2=de_{l-1}/de when no ultra-polar nodes exist.
+  ;; Fills division-free standard recurrence coefficients c1=(2l-1)/de, c2=de_{l-1}/de when no polar nodes exist.
   (def- rec-fill-std ((n i64) (m i64) (l i64) (oo i64) (c1 !f64-vec) (c2 !f64-vec)) -> RecTab
     (cond
       ((fx>= m n) (make-rectab c1 c2 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (rec-nh n 0 (f64-vec-make (fx* 2 n) 0.0))))
@@ -61,7 +61,7 @@
                 (v-c2 (if (fx= a 1) 0.0 (f64* (f64sqrt (f64 (fx* (fx- a 1) (fx- b 1)))) id))))
            (rec-fill-std n m (fx+ l 1) oo (f64-vec-set c1 idx v-c1) (f64-vec-set c2 idx v-c2))))))
 
-  ;; Fills division-free recurrence coefficients c1=(2l-1)/de, c2=de_{l-1}/de, p1=(l-m-1)/de, gv=(l+m)/de for one order m.
+  ;; Fills division-free recurrence coefficients c1=(2l-1)/de, c2=de_{l-1}/de, p1=(l-m-1)/de, gv=(l+m)/de for polar Reinsch.
   (def- rec-fill-col ((n i64) (m i64) (l i64) (oo i64)
                       (c1 !f64-vec) (c2 !f64-vec) (p1 !f64-vec) (gv !f64-vec)) -> RecTab
     (cond
@@ -84,7 +84,7 @@
         (rec-nh n k (f64-vec-set (f64-vec-set nh l (f64sqrt (f64 (fx+ (fx* 2 l) 1))))
                       (fx+ n l) (f64sqrt (f64/ (f64 (fx- (fx* 2 k) 1)) (f64 (fx* 2 k)))))))))
 
-  ;; Builds shared division-free Legendre recurrence tables (allocates polar p1/gv only when jp > 0).
+  ;; Builds shared division-free Legendre recurrence tables (allocates polar p1/gv when jp > 0).
   (def- make-rec-tab ((n i64) (need-pol bool)) -> RecTab
     (let ((tt (fx/ (fx* n (fx+ n 1)) 2)))
       (if need-pol
@@ -95,7 +95,9 @@
   ;; Extracts north-hemisphere |x_j|, s_j, dx_j = -s_j^2/(1+|x_j|) and finds Reinsch polar prefix (x > 0.75).
   (def- fill-north ((nodes f64-vec) (j i64) (h i64) (jp i64) (jc i64)
                     (xv !f64-vec) (sv !f64-vec) (dxv !f64-vec)) -> NorthTab
-    (if (fx>= j h) (make-northtab xv sv dxv h jp jc)
+    (if (fx>= j h)
+      (let ((jp8 (fxand (fx+ jp 7) -8)))
+        (make-northtab xv sv dxv h (if (fx< jp8 h) jp8 h) jc))
       (let* ((x (fabs (f64-vec-ref nodes (fx* 3 j)))) (s (f64-vec-ref nodes (fx+ (fx* 3 j) 1)))
              (dx (f64/ (f64* -1.0 (f64* s s)) (f64+ 1.0 x)))
              (jp1 (if (and (fx= jp j) (f64> x 0.75)) (fx+ j 1) jp))
@@ -164,7 +166,7 @@
                 (f64* c2 (f64-vec-ref ws (fx+ qo j)))))
         po qo no (fx+ j 1) h c1 c2)))
 
-  ;; Fused 8-wide %zmm polar Reinsch update inside ws: updates ws[dpo+j] and ws[no+j] in one pass (2 stores -> 100% ZMM!).
+  ;; Fused 8-wide %zmm polar Reinsch update inside ws for x > 0.75: updates ws[dpo+j] and ws[no+j] in one pass.
   (def- leg-zmm-pol! ((dxv &f64-vec) (ws !f64-vec) (po i64) (dpo i64) (no i64)
                       (j i64) (jp i64) (p1 f64) (c1 f64) (gv f64)) -> !f64-vec
     (if (fx>= j jp) ws
@@ -190,6 +192,15 @@
     (if (fx>= j h) ws
       (axpy-ws! (f64-vec-set ws (fx+ ao j) (f64+ (f64-vec-ref ws (fx+ ao j)) (f64* s (f64-vec-ref ws (fx+ so j)))))
         ao so (fx+ j 1) h s)))
+
+  ;; Fused 2-store 8-wide %zmm AXPY inside L1 workspace ws: updates both cos/sin accumulators reading ws[so+j] ONCE!
+  (def- axpy2-ws! ((ws !f64-vec) (a0 i64) (a1 i64) (so i64) (j i64) (h i64) (s0 f64) (s1 f64)) -> !f64-vec
+    (if (fx>= j h) ws
+      (let* ((p (f64-vec-ref ws (fx+ so j)))
+             (v0 (f64+ (f64-vec-ref ws (fx+ a0 j)) (f64* s0 p)))
+             (v1 (f64+ (f64-vec-ref ws (fx+ a1 j)) (f64* s1 p))))
+        (axpy2-ws! (f64-vec-set (f64-vec-set ws (fx+ a0 j) v0) (fx+ a1 j) v1)
+          a0 a1 so (fx+ j 1) h s0 s1))))
 
   ;; Copies h lanes from src[0..h) to ws[do..do+h) in 8-wide %zmm.
   (def- copy-to-ws! ((src &f64-vec) (ws !f64-vec) (do i64) (j i64) (h i64)) -> !f64-vec
@@ -217,7 +228,7 @@
             ws n h m (fx+ j 1))))))
 
   ;; Degree loop k=m+1..n-1 for one order m inside single 9*h L1 workspace ws (0..3h=p/q/n ring, 3h=dp, 4h=cmp, 5h..9h=acc).
-  ;; Uses 8-wide %zmm Reinsch polar kernel on x > 0.75 and 8-wide %zmm standard 3-term kernel on x <= 0.75.
+  ;; Uses 8-wide %zmm Reinsch polar kernel on x > 0.75 (j < jp), 8-wide %zmm standard on x <= 0.75, and fused 2-store axpy2-ws!.
   (def- synth-deg-loop! ((nt NorthTab) (tb RecTab) (ab &f64-vec) (ws !f64-vec)
                          (po i64) (qo i64) (no i64) (n i64) (m i64) (oo i64) (tt i64) (k i64)) -> !f64-vec
     (if (fx>= k n) ws
@@ -231,11 +242,12 @@
                        ((w2 !f64-vec) (leg-zmm-pol! (northtab-dxv nt) w1 po dpo no jc jp p1 c1 gv)))
                   (if (fx> jc 0) (leg-cmp-step! (northtab-dxv nt) w2 po dpo cmpo no 0 jc p1 c1) w2))))
              (rk (f64-vec-ref (rectab-nh tb) k))
-             (fp (f64* rk (f64-vec-ref ab ok))) (fm (f64* rk (f64-vec-ref ab (fx+ tt ok))))
-             (ao (if (fx= (fxand (fx- k m) 1) 0) (fx* 5 h) (fx* 7 h)))
-             ((w5 !f64-vec) (axpy-ws! w4 ao no 0 h fp))
-             ((w6 !f64-vec) (if (fx= m 0) w5 (axpy-ws! w5 (fx+ ao h) no 0 h fm))))
-        (synth-deg-loop! nt tb ab w6 no po qo n m oo tt (fx+ k 1)))))
+             (fp (f64* rk (f64-vec-ref ab ok)))
+             (ao (if (fx= (fxand (fx- k m) 1) 0) (fx* 5 h) (fx* 7 h))))
+        (if (fx> m 0)
+          (synth-deg-loop! nt tb ab (axpy2-ws! w4 ao (fx+ ao h) no 0 h fp (f64* rk (f64-vec-ref ab (fx+ tt ok))))
+            no po qo n m oo tt (fx+ k 1))
+          (synth-deg-loop! nt tb ab (axpy-ws! w4 ao no 0 h fp) no po qo n m oo tt (fx+ k 1))))))
 
   ;; Streams all orders m=0..mc-1 through transposed 8-wide %zmm synthesis reusing one single 9*h L1 buffer ws.
   (def- synth-orders! ((nt NorthTab) (tb RecTab) (ab &f64-vec) (pd !f64-vec) (ws !f64-vec)
@@ -334,9 +346,51 @@
     (if (fx>= half p) buf
       (fft-r2-stages (fft-stage buf tws p 0 half) tws p (fxshl half 1))))
 
-  ;; Runs complete in-place radix-2 FFT on buf[0..2p) with unit-stride pre-signed stage twiddles.
+  ;; Compact 4-lane butterfly store helper preventing Wasm32 FBIP bloat inside fft-r8-pass (inlines on x86-64!).
+  (def- fft-put4 ((buf !f64-vec) (k i64) (p i64) (r0 f64) (r1 f64) (i0 f64) (i1 f64)) -> !f64-vec
+    (let ((pk (fx+ p k)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf k r0) (fx+ k 4) r1) pk i0) (fx+ pk 4) i1)))
+
+  ;; Fused radix-8 pass executing stages half=1, 2, 4 in one flat loop (eliminates 88% of fft-bfly calls for p=128!).
+  ;; sgn = +1.0 for inverse FFT (exp(+i*2pi*k/8)), -1.0 for forward FFT (exp(-i*2pi*k/8)).
+  (def- fft-r8-pass ((buf !f64-vec) (s i64) (p i64) (sgn f64)) -> !f64-vec
+    (if (fx>= s p) buf
+      (let* ((ps (fx+ p s))
+             (r0 (f64-vec-ref buf s)) (i0 (f64-vec-ref buf ps))
+             (r1 (f64-vec-ref buf (fx+ s 1))) (i1 (f64-vec-ref buf (fx+ ps 1)))
+             (r2 (f64-vec-ref buf (fx+ s 2))) (i2 (f64-vec-ref buf (fx+ ps 2)))
+             (r3 (f64-vec-ref buf (fx+ s 3))) (i3 (f64-vec-ref buf (fx+ ps 3)))
+             (r4 (f64-vec-ref buf (fx+ s 4))) (i4 (f64-vec-ref buf (fx+ ps 4)))
+             (r5 (f64-vec-ref buf (fx+ s 5))) (i5 (f64-vec-ref buf (fx+ ps 5)))
+             (r6 (f64-vec-ref buf (fx+ s 6))) (i6 (f64-vec-ref buf (fx+ ps 6)))
+             (r7 (f64-vec-ref buf (fx+ s 7))) (i7 (f64-vec-ref buf (fx+ ps 7)))
+             (a0r (f64+ r0 r1)) (a0i (f64+ i0 i1)) (a1r (f64- r0 r1)) (a1i (f64- i0 i1))
+             (a2r (f64+ r2 r3)) (a2i (f64+ i2 i3)) (a3r (f64- r2 r3)) (a3i (f64- i2 i3))
+             (a4r (f64+ r4 r5)) (a4i (f64+ i4 i5)) (a5r (f64- r4 r5)) (a5i (f64- i4 i5))
+             (a6r (f64+ r6 r7)) (a6i (f64+ i6 i7)) (a7r (f64- r6 r7)) (a7i (f64- i6 i7))
+             (t3r (f64- 0.0 (f64* sgn a3i))) (t3i (f64* sgn a3r))
+             (t7r (f64- 0.0 (f64* sgn a7i))) (t7i (f64* sgn a7r))
+             (b0r (f64+ a0r a2r)) (b0i (f64+ a0i a2i)) (b2r (f64- a0r a2r)) (b2i (f64- a0i a2i))
+             (b1r (f64+ a1r t3r)) (b1i (f64+ a1i t3i)) (b3r (f64- a1r t3r)) (b3i (f64- a1i t3i))
+             (b4r (f64+ a4r a6r)) (b4i (f64+ a4i a6i)) (b6r (f64- a4r a6r)) (b6i (f64- a4i a6i))
+             (b5r (f64+ a5r t7r)) (b5i (f64+ a5i t7i)) (b7r (f64- a5r t7r)) (b7i (f64- a5i t7i))
+             (c8 0.7071067811865476)
+             (u5r (f64* c8 (f64- b5r (f64* sgn b5i)))) (u5i (f64* c8 (f64+ b5i (f64* sgn b5r))))
+             (u6r (f64- 0.0 (f64* sgn b6i))) (u6i (f64* sgn b6r))
+             (u7r (f64* c8 (f64- (f64- 0.0 b7r) (f64* sgn b7i)))) (u7i (f64* c8 (f64- (f64* sgn b7r) b7i)))
+             ((o0 !f64-vec) (fft-put4 buf s p (f64+ b0r b4r) (f64- b0r b4r) (f64+ b0i b4i) (f64- b0i b4i)))
+             ((o1 !f64-vec) (fft-put4 o0 (fx+ s 1) p (f64+ b1r u5r) (f64- b1r u5r) (f64+ b1i u5i) (f64- b1i u5i)))
+             ((o2 !f64-vec) (fft-put4 o1 (fx+ s 2) p (f64+ b2r u6r) (f64- b2r u6r) (f64+ b2i u6i) (f64- b2i u6i)))
+             ((o3 !f64-vec) (fft-put4 o2 (fx+ s 3) p (f64+ b3r u7r) (f64- b3r u7r) (f64+ b3i u7i) (f64- b3i u7i))))
+        (fft-r8-pass o3 (fx+ s 8) p sgn))))
+
+  ;; Runs complete in-place radix-2/8 FFT on buf[0..2p) with fused radix-8 first pass and 8-wide %zmm upper stages!
   (def- fft-r2 ((buf !f64-vec) (tws &f64-vec) (p i64)) -> !f64-vec
-    (fft-r2-stages (fft-perm buf 0 0 p) tws p 1))
+    (let* (((b0 !f64-vec) (fft-perm buf 0 0 p))
+           (sgn (f64-vec-ref tws (fx+ p 3))))
+      (if (fx>= p 8)
+        (fft-r2-stages (fft-r8-pass b0 0 p sgn) tws p 8)
+        (fft-r2-stages b0 tws p 1))))
 
   ;; Loads two real latitudes j0 and j1 (or zero for j1 < 0) into buf[0..p) and buf[p..2p) for packed 2-row FFT.
   (def- fft-load-2rows ((buf !f64-vec) (v &f64-vec) (b0 i64) (b1 i64) (k i64) (p i64)) -> !f64-vec
@@ -476,8 +530,26 @@
       (let ((p (fx+ csb (fxshl (fx- k m) 1))))
         (analyze-emit-order! (put-lm out k m (f64-vec-ref ws p) (f64-vec-ref ws (fx+ p 1))) ws csb m (fx+ k 1) n))))
 
-  ;; Degree loop k=m+1..n-1 inside single ws buffer (0..5h=p/q/n/dp/cmp, 5h..9h=fs, 9h..9h+2n=cs) for 0-alloc 8-wide %zmm analysis.
-  ;; Skips polar branches completely when jp=0 (all L<=128 GL nodes), running pure contiguous 8-wide %zmm loops!
+  ;; Fused zero-boxing 2x-unrolled Re/Im dot product writing (rk*c, rk*s) into ws[dst..dst+1] reading ws[no+j] ONCE!
+  (def- analyze-dot2! ((ws !f64-vec) (no i64) (r0 i64) (r1 i64) (j i64) (h i64)
+                       (dst i64) (rk f64) (c0 f64) (c1 f64) (s0 f64) (s1 f64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 2) h)
+       (let* ((p0 (f64-vec-ref ws (fx+ no j))) (p1 (f64-vec-ref ws (fx+ no (fx+ j 1))))
+              (nc0 (f64+ c0 (f64* p0 (f64-vec-ref ws (fx+ r0 j)))))
+              (nc1 (f64+ c1 (f64* p1 (f64-vec-ref ws (fx+ r0 (fx+ j 1))))))
+              (ns0 (f64+ s0 (f64* p0 (f64-vec-ref ws (fx+ r1 j)))))
+              (ns1 (f64+ s1 (f64* p1 (f64-vec-ref ws (fx+ r1 (fx+ j 1)))))))
+         (analyze-dot2! ws no r0 r1 (fx+ j 2) h dst rk nc0 nc1 ns0 ns1)))
+      ((fx< j h)
+       (let* ((p0 (f64-vec-ref ws (fx+ no j)))
+              (vc (f64* rk (f64+ (f64+ c0 c1) (f64* p0 (f64-vec-ref ws (fx+ r0 j))))))
+              (vs (f64* rk (f64+ (f64+ s0 s1) (f64* p0 (f64-vec-ref ws (fx+ r1 j)))))))
+         (f64-vec-set (f64-vec-set ws dst vc) (fx+ dst 1) vs)))
+      (t (f64-vec-set (f64-vec-set ws dst (f64* rk (f64+ c0 c1))) (fx+ dst 1) (f64* rk (f64+ s0 s1))))))
+
+  ;; Degree loop k=m+1..n-1 inside single ws buffer (0..5h=p/q/n/dp/cmp, 5h..9h=fs, 9h..9h+2n=cs) for 0-alloc analysis.
+  ;; Uses 8-wide %zmm Reinsch polar kernel on x > 0.75 (j < jp), 8-wide %zmm standard on x <= 0.75, and dual-acc analyze-dot2!.
   (def- analyze-deg-loop! ((nt NorthTab) (tb RecTab) (ws !f64-vec)
                            (po i64) (qo i64) (no i64) (n i64) (m i64) (oo i64) (k i64)) -> !f64-vec
     (if (fx>= k n) ws
@@ -493,11 +565,13 @@
                   (if (fx> jc 0) (leg-cmp-step! (northtab-dxv nt) w2 po dpo cmpo no 0 jc p1 c1) w2))))
              (rk (f64-vec-ref (rectab-nh tb) k))
              (ro (fx+ fso (if (fx= (fxand (fx- k m) 1) 0) 0 (fxshl h 1))))
-             (c (f64* rk (spin-dot-zmm w4 w4 no ro 0 h 0.0)))
-             (s (if (fx= m 0) 0.0 (f64* rk (spin-dot-zmm w4 w4 no (fx+ ro h) 0 h 0.0))))
              (dst (fx+ csb (fxshl (fx- k m) 1))))
-        (analyze-deg-loop! nt tb (f64-vec-set (f64-vec-set w4 dst c) (fx+ dst 1) s)
-          no po qo n m oo (fx+ k 1)))))
+        (if (fx> m 0)
+          (analyze-deg-loop! nt tb (analyze-dot2! w4 no ro (fx+ ro h) 0 h dst rk 0.0 0.0 0.0 0.0)
+            no po qo n m oo (fx+ k 1))
+          (let ((c (f64* rk (spin-dot-zmm w4 w4 no ro 0 h 0.0))))
+            (analyze-deg-loop! nt tb (f64-vec-set (f64-vec-set w4 dst c) (fx+ dst 1) 0.0)
+              no po qo n m oo (fx+ k 1)))))))
 
   ;; Folds north+south frequency rows of order m into ws[fso..fso+4h) (even_re, even_im, odd_re, odd_im).
   (def- fold-freq-ws! ((fq &f64-vec) (f i64) (z i64) (n i64) (h i64) (fso i64) (j i64) (ws !f64-vec)) -> !f64-vec
@@ -561,71 +635,65 @@
   ;; Zero-per-step-alloc Wigner-d and active ZYZ rotations.
   ;; ---------------------------------------------------------------------------
 
-  ;; Precomputes sqrt(0..n-1) once per rotation so every cg step reduces to a single 8-wide %zmm multiply.
+  ;; Precomputes sqrt(0..n-1) at sq[0..n) and reversed sqrt(n-1..0) at sq[n..2n) once per rotation (kills cg-vec & reversed!).
   (def- fill-sq ((i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out (fill-sq (fx+ i 1) n (f64-vec-set out i (f64sqrt (f64 i))))))
-
-  ;; Fills Clebsch-Gordan embedding weights w[i] = sqrt(i) * inv_sqrt_k in 8-wide %zmm (0 divisions, 0 loop sqrts!).
-  (def- cg-vec ((sq &f64-vec) (i i64) (n i64) (invsk f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i n) out
-      (cg-vec sq (fx+ i 1) n invsk (f64-vec-set out i (f64* (f64-vec-ref sq i) invsk)))))
+      (let ((v (f64sqrt (f64 i))))
+        (fill-sq (fx+ i 1) n (f64-vec-set (f64-vec-set out i v) (fx- (fx- (fxshl n 1) 1) i) v)))))
 
-  ;; Reverses weights r[j] = w[k-j] into reusable buffer r with #505 BCE.
-  (def- reversed ((w &f64-vec) (k i64) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j n) out (reversed w k (fx+ j 1) n (f64-vec-set out j (f64-vec-ref w (fx- k j))))))
-
-  ;; One reduced Wigner-d cell from four terms of the maximum-spin tensor product.
-  (def- spin-cell ((old &f64-vec) (w &f64-vec) (k i64) (i i64) (j i64) (c f64) (s f64)) -> f64
-    (let* ((x (f64-vec-ref w (fx- k i))) (y (f64-vec-ref w i))
-           (u (f64-vec-ref w (fx- k j))) (v (f64-vec-ref w j))
+  ;; One reduced Wigner-d cell from four terms using direct sq[0..n) and ci = c/k, si = s/k (0 cg-vec/reversed!).
+  (def- spin-cell ((old &f64-vec) (sq &f64-vec) (k i64) (i i64) (j i64) (ci f64) (si f64)) -> f64
+    (let* ((x (f64-vec-ref sq (fx- k i))) (y (f64-vec-ref sq i))
+           (u (f64-vec-ref sq (fx- k j))) (v (f64-vec-ref sq j))
            (p (if (and (fx< i k) (fx< j k))
-                (f64* (f64* (f64* x u) c) (f64-vec-ref old (fx+ (fx* i k) j))) 0.0))
+                (f64* (f64* (f64* x u) ci) (f64-vec-ref old (fx+ (fx* i k) j))) 0.0))
            (q (if (and (fx< i k) (fx> j 0))
-                (f64* (f64* (f64* x v) s) (f64-vec-ref old (fx- (fx+ (fx* i k) j) 1))) 0.0))
+                (f64* (f64* (f64* x v) si) (f64-vec-ref old (fx- (fx+ (fx* i k) j) 1))) 0.0))
            (a (if (and (fx> i 0) (fx< j k))
-                (f64* (f64* (f64* y u) s) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) j))) 0.0))
+                (f64* (f64* (f64* y u) si) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) j))) 0.0))
            (b (if (and (fx> i 0) (fx> j 0))
-                (f64* (f64* (f64* y v) c) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) (fx- j 1)))) 0.0)))
+                (f64* (f64* (f64* y v) ci) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) (fx- j 1)))) 0.0)))
       (f64+ (f64+ p q) (f64- b a))))
 
-  ;; Interior cells 0<j<k of the first row (i = 0) with pre-multiplied xc = x*c, xs = x*s (+0.0 signed-zero fold).
-  (def- spin-top ((old &f64-vec) (w &f64-vec) (r &f64-vec) (j i64) (k i64) (xc f64) (xs f64) (out !f64-vec)) -> !f64-vec
+  ;; Interior cells 0<j<k of first row (i = 0) reading unit-stride sq[roff+j] = sqrt(k-j) and sq[j] = sqrt(j) in 8-wide %zmm!
+  (def- spin-top ((old &f64-vec) (sq &f64-vec) (roff i64) (j i64) (k i64) (xc f64) (xs f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j k) out
-      (spin-top old w r (fx+ j 1) k xc xs
-        (f64-vec-set out j (f64+ (f64+ (f64* (f64* xc (f64-vec-ref r j)) (f64-vec-ref old j))
-                                       (f64* (f64* xs (f64-vec-ref w j)) (f64-vec-ref old (fx- j 1))))
+      (spin-top old sq roff (fx+ j 1) k xc xs
+        (f64-vec-set out j (f64+ (f64+ (f64* (f64* xc (f64-vec-ref sq (fx+ roff j))) (f64-vec-ref old j))
+                                       (f64* (f64* xs (f64-vec-ref sq j)) (f64-vec-ref old (fx- j 1))))
                                  0.0)))))
 
-  ;; Column 0 of a row 0<i<k: v = w[0] removes both left-shifted terms, as in spin-cell.
-  (def- spin-left ((old &f64-vec) (w &f64-vec) (k i64) (i i64) (c f64) (s f64)) -> f64
-    (let ((x (f64-vec-ref w (fx- k i))) (y (f64-vec-ref w i)) (u (f64-vec-ref w k)))
-      (f64+ (f64+ (f64* (f64* (f64* x u) c) (f64-vec-ref old (fx* i k))) 0.0)
-            (f64- 0.0 (f64* (f64* (f64* y u) s) (f64-vec-ref old (fx* (fx- i 1) k)))))))
+  ;; Column 0 of a row 0<i<k using pre-scaled xck = x*sqrt(k)*ci, ysk = y*sqrt(k)*si.
+  (def- spin-left ((old &f64-vec) (sq &f64-vec) (k i64) (i i64) (ci f64) (si f64)) -> f64
+    (let ((x (f64-vec-ref sq (fx- k i))) (y (f64-vec-ref sq i)) (u (f64-vec-ref sq k)))
+      (f64+ (f64+ (f64* (f64* (f64* x u) ci) (f64-vec-ref old (fx* i k))) 0.0)
+            (f64- 0.0 (f64* (f64* (f64* y u) si) (f64-vec-ref old (fx* (fx- i 1) k)))))))
 
-  ;; Column k of a row 0<i<k: u = w[0] removes both unshifted terms, as in spin-cell.
-  (def- spin-right ((old &f64-vec) (w &f64-vec) (k i64) (i i64) (c f64) (s f64)) -> f64
-    (let ((x (f64-vec-ref w (fx- k i))) (y (f64-vec-ref w i)) (v (f64-vec-ref w k)))
-      (f64+ (f64+ 0.0 (f64* (f64* (f64* x v) s) (f64-vec-ref old (fx- (fx+ (fx* i k) k) 1))))
-            (f64- (f64* (f64* (f64* y v) c) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) (fx- k 1)))) 0.0))))
+  ;; Column k of a row 0<i<k using sq directly.
+  (def- spin-right ((old &f64-vec) (sq &f64-vec) (k i64) (i i64) (ci f64) (si f64)) -> f64
+    (let ((x (f64-vec-ref sq (fx- k i))) (y (f64-vec-ref sq i)) (v (f64-vec-ref sq k)))
+      (f64+ (f64+ 0.0 (f64* (f64* (f64* x v) si) (f64-vec-ref old (fx- (fx+ (fx* i k) k) 1))))
+            (f64- (f64* (f64* (f64* y v) ci) (f64-vec-ref old (fx+ (fx* (fx- i 1) k) (fx- k 1)))) 0.0))))
 
-  ;; Interior cells 0<j<k of row 0<i<k with hoisted xc=x*c, xs=x*s, yc=y*c, ys=y*s (33% fewer multiplies, 8-wide %zmm!).
-  (def- spin-row ((old &f64-vec) (w &f64-vec) (r &f64-vec) (i1 i64) (i0 i64) (o i64) (j i64) (stop i64)
+  ;; Factored 6-vmulpd 8-wide %zmm interior Wigner-d row: (xc*old[t1] - ys*old[t0])*u + (xs*old[t1-1] + yc*old[t0-1])*v!
+  ;; Reads u = sq[roff+j] = sqrt(k-j) and v = sq[j] = sqrt(j) directly (0 cg-vec, 0 reversed, -25% vmulpd!).
+  (def- spin-row ((old &f64-vec) (sq &f64-vec) (roff i64) (i1 i64) (i0 i64) (o i64) (j i64) (stop i64)
                   (xc f64) (xs f64) (yc f64) (ys f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j stop) out
-      (let ((u (f64-vec-ref r j)) (v (f64-vec-ref w j)) (t1 (fx+ i1 j)) (t0 (fx+ i0 j)))
-        (spin-row old w r i1 i0 o (fx+ j 1) stop xc xs yc ys
+      (let ((u (f64-vec-ref sq (fx+ roff j))) (v (f64-vec-ref sq j)) (t1 (fx+ i1 j)) (t0 (fx+ i0 j)))
+        (spin-row old sq roff i1 i0 o (fx+ j 1) stop xc xs yc ys
           (f64-vec-set out (fx+ o j)
-            (f64+ (f64+ (f64* (f64* xc u) (f64-vec-ref old t1)) (f64* (f64* xs v) (f64-vec-ref old (fx- t1 1))))
-                  (f64- (f64* (f64* yc v) (f64-vec-ref old (fx- t0 1))) (f64* (f64* ys u) (f64-vec-ref old t0)))))))))
+            (f64+ (f64* (f64- (f64* xc (f64-vec-ref old t1)) (f64* ys (f64-vec-ref old t0))) u)
+                  (f64* (f64+ (f64* xs (f64-vec-ref old (fx- t1 1))) (f64* yc (f64-vec-ref old (fx- t0 1)))) v)))))))
 
   ;; Cold fallback filling one full row i via spin-cell when near axis (|c| or |s| < 1e-2).
-  (def- spin-row-cold ((old &f64-vec) (w &f64-vec) (k i64) (i i64) (j i64) (n i64) (c f64) (s f64) (out !f64-vec)) -> !f64-vec
+  (def- spin-row-cold ((old &f64-vec) (sq &f64-vec) (k i64) (i i64) (j i64) (n i64) (ci f64) (si f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= j n) out
-      (spin-row-cold old w k i (fx+ j 1) n c s (f64-vec-set out (fx+ (fx* i n) j) (spin-cell old w k i j c s)))))
+      (spin-row-cold old sq k i (fx+ j 1) n ci si (f64-vec-set out (fx+ (fx* i n) j) (spin-cell old sq k i j ci si)))))
 
   ;; Cold fallback filling all rows 0..k via spin-cell when near axis so exact +/-0.0 signs match bit-for-bit.
-  (def- spin-rows-cold ((old &f64-vec) (w &f64-vec) (k i64) (i i64) (n i64) (c f64) (s f64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out (spin-rows-cold old w k (fx+ i 1) n c s (spin-row-cold old w k i 0 n c s out))))
+  (def- spin-rows-cold ((old &f64-vec) (sq &f64-vec) (k i64) (i i64) (n i64) (ci f64) (si f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (spin-rows-cold old sq k (fx+ i 1) n ci si (spin-row-cold old sq k i 0 n ci si out))))
 
   ;; Mirrors computed row i into row k-i via exact Wigner-d centrosymmetry (branchless +0.0 zero fold, 2x unrolled).
   (def- spin-mirror-row ((out !f64-vec) (src i64) (dst-end i64) (j i64) (n i64) (sgn f64)) -> !f64-vec
@@ -639,15 +707,15 @@
        (f64-vec-set out (fx- dst-end j) (f64+ 0.0 (f64* sgn (f64-vec-ref out (fx+ src j))))))
       (t out)))
 
-  ;; Fills ONLY top-half rows 1..end-i without mirroring rows below k/2 (rows i<=k/2 depend only on previous rows <= k/2!).
-  (def- spin-rows-top ((old &f64-vec) (w &f64-vec) (r &f64-vec) (k i64) (i i64) (end-i i64) (c f64) (s f64)
+  ;; Fills ONLY top-half rows 1..end-i using direct sq/sqr (0 cg-vec, 0 reversed, 6-mul 8-wide %zmm spin-row!).
+  (def- spin-rows-top ((old &f64-vec) (sq &f64-vec) (roff i64) (k i64) (i i64) (end-i i64) (ci f64) (si f64)
                        (out !f64-vec)) -> !f64-vec
     (if (fx> i end-i) out
-      (let* ((n (fx+ k 1)) (o (fx* i n)) (x (f64-vec-ref w (fx- k i))) (y (f64-vec-ref w i))
-             ((a !f64-vec) (f64-vec-set out o (spin-left old w k i c s)))
-             ((b !f64-vec) (spin-row old w r (fx* i k) (fx* (fx- i 1) k) o 1 k
-                             (f64* x c) (f64* x s) (f64* y c) (f64* y s) a)))
-        (spin-rows-top old w r k (fx+ i 1) end-i c s (f64-vec-set b (fx+ o k) (spin-right old w k i c s))))))
+      (let* ((n (fx+ k 1)) (o (fx* i n)) (x (f64-vec-ref sq (fx- k i))) (y (f64-vec-ref sq i))
+             ((a !f64-vec) (f64-vec-set out o (spin-left old sq k i ci si)))
+             ((b !f64-vec) (spin-row old sq roff (fx* i k) (fx* (fx- i 1) k) o 1 k
+                             (f64* x ci) (f64* x si) (f64* y ci) (f64* y si) a)))
+        (spin-rows-top old sq roff k (fx+ i 1) end-i ci si (f64-vec-set b (fx+ o k) (spin-right old sq k i ci si))))))
 
   ;; Mirrors all top-half rows 0..(k-1)/2 into bottom-half rows (used once at final step of sharm-wigner-d).
   (def- spin-mirror-all ((out !f64-vec) (i i64) (k i64) (n i64)) -> !f64-vec
@@ -656,32 +724,28 @@
         (spin-mirror-all (spin-mirror-row out (fx* i n) (fx+ (fx* ii n) k) 0 n (if (fx= (fxand i 1) 1) -1.0 1.0))
           (fx+ i 1) k n))))
 
-  ;; Computes top-half rows 0..k/2 (and ONLY 1 boundary row k/2 -> k/2+1 when k is odd!) or full rows when near axis.
-  ;; Eliminates >95% of all spin-mirror-row work across spin recurrences while preserving orthogonality (<= 2e-14).
-  (def- spin-matrix-half ((old &f64-vec) (w &f64-vec) (r &f64-vec) (k i64) (c f64) (s f64)
+  ;; Computes top-half rows 0..k/2 (plus 1 boundary row when k is odd) directly from precomputed sq/sqr (0 cg-vec/reversed!).
+  (def- spin-matrix-half ((old &f64-vec) (sq &f64-vec) (sqn i64) (k i64) (c f64) (s f64)
                           (can-mirror bool) (out !f64-vec)) -> !f64-vec
-    (let ((n (fx+ k 1)))
+    (let* ((n (fx+ k 1)) (invk (f64/ 1.0 (f64 k))) (ci (f64* c invk)) (si (f64* s invk))
+           (roff (fx- (fx- (fxshl sqn 1) 1) k)))
       (if (not can-mirror)
-        (spin-rows-cold old w k 0 n c s out)
-        (let* ((xk (f64-vec-ref w k))
-               ((a !f64-vec) (f64-vec-set (f64-vec-set out 0 (spin-cell old w k 0 0 c s)) k (spin-cell old w k 0 k c s)))
-               ((b !f64-vec) (spin-top old w r 1 k (f64* xk c) (f64* xk s) a))
+        (spin-rows-cold old sq k 0 n ci si out)
+        (let* ((xk (f64-vec-ref sq k))
+               ((a !f64-vec) (f64-vec-set (f64-vec-set out 0 (spin-cell old sq k 0 0 ci si)) k (spin-cell old sq k 0 k ci si)))
+               ((b !f64-vec) (spin-top old sq roff 1 k (f64* xk ci) (f64* xk si) a))
                (half (fxshr k 1))
-               ((d !f64-vec) (spin-rows-top old w r k 1 half c s b)))
+               ((d !f64-vec) (spin-rows-top old sq roff k 1 half ci si b)))
           (if (fx= (fxand k 1) 1)
             (spin-mirror-row d (fx* half n) (fx+ (fx* (fx+ half 1) n) k) 0 n (if (fx= (fxand half 1) 1) -1.0 1.0))
             d)))))
 
-  ;; Advances half-integer spin steps using top-half recurrence + precomputed sqrt table, mirroring full matrix only at k = end.
-  (def- spin-through ((cur !f64-vec) (spare !f64-vec) (w !f64-vec) (r !f64-vec) (sq &f64-vec)
+  ;; Advances half-integer spin steps using top-half recurrence + precomputed sq/sqr (0 cg-vec/reversed!), mirroring only at k=end.
+  (def- spin-through ((cur !f64-vec) (spare !f64-vec) (sq &f64-vec) (sqn i64)
                       (k i64) (end i64) (c f64) (s f64) (can-mirror bool)) -> !f64-vec
     (if (fx> k end)
       (if (and can-mirror (fx> end 0)) (spin-mirror-all cur 0 end (fx+ end 1)) cur)
-      (let* ((n (fx+ k 1)) (invsk (f64/ 1.0 (f64-vec-ref sq k)))
-             ((w1 !f64-vec) (cg-vec sq 0 n invsk w))
-             ((r1 !f64-vec) (reversed w1 k 0 n r))
-             ((nxt !f64-vec) (spin-matrix-half cur w1 r1 k c s can-mirror spare)))
-        (spin-through nxt cur w1 r1 sq (fx+ k 1) end c s can-mirror))))
+      (spin-through (spin-matrix-half cur sq sqn k c s can-mirror spare) cur sq sqn (fx+ k 1) end c s can-mirror)))
 
   ;; Guards both the public spin degree and all internal matrix buffers.
   (def- rotation-fits? ((l i64) (cap i64)) -> bool
@@ -697,10 +761,9 @@
          (let* ((h (f64* 0.5 beta)) (n (fx+ (fx* 2 l) 1))
                 (c (math/cos h)) (s (math/sin h)) (ac (fabs c)) (as (fabs s))
                 (can-mirror (not (f64< (if (f64< ac as) ac as) 1e-2)))
-                (sq (fill-sq 0 n (f64-vec-make n 0.0))))
+                (sq (fill-sq 0 n (f64-vec-make (fxshl n 1) 0.0))))
            (finite-result (spin-through (f64-vec-set (f64-vec-make (fx* n n) 0.0) 0 1.0)
-             (f64-vec-make (fx* n n) 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) sq
-             1 (fx* 2 l) c s can-mirror)))
+             (f64-vec-make (fx* n n) 0.0) sq n 1 (fx* 2 l) c s can-mirror)))
          (r/Err "sharm: invalid Wigner degree, angle or budget")))))
 
   ;; Tabulates cos and sin of m*angle for m = lo..hi via angle-addition recurrence (2 trig calls total, renorm every 32).
@@ -747,54 +810,51 @@
            ((v0 !f64-vec) (f64-vec-set out (coeff l m) (if (fx= m 0) re (f64* 1.4142135623730951 re)))))
       (if (fx= m 0) v0 (f64-vec-set v0 (coeff l (fx- 0 m)) (f64* -1.4142135623730951 im)))))
 
-  ;; Pure read-only 8-wide %zmm dot product over n contiguous lanes (0 boxing!): sum_{j=0..n-1} d[base+j] * v[voff+j].
+  ;; Pure read-only dot product over n contiguous lanes (0 boxing!): sum_{j=0..n-1} d[base+j] * v[voff+j].
   (def- spin-dot-zmm ((d &f64-vec) (v &f64-vec) (base i64) (voff i64) (j i64) (n i64) (acc f64)) -> f64
     (if (fx>= j n) acc
       (spin-dot-zmm d v base voff (fx+ j 1) n
         (f64+ acc (f64* (f64-vec-ref d (fx+ base j)) (f64-vec-ref v (fx+ voff j)))))))
 
-  ;; 2x-unrolled fused Re/Im Wigner row dot product reading d[base+j] ONCE and emitting rotated pair directly (0 boxing!).
+  ;; 2x-unrolled dual-chain Re/Im Wigner row dot product reading d[base+j] ONCE (breaks addsd latency, 0 boxing!).
   (def- spin-dot2-emit! ((d &f64-vec) (v &f64-vec) (base i64) (n i64) (j i64) (l i64) (m i64)
-                         (ta f64-vec) (sgn f64) (xr f64) (yr f64) (out !f64-vec)) -> !f64-vec
+                         (ta f64-vec) (sgn f64) (xr0 f64) (xr1 f64) (yr0 f64) (yr1 f64) (out !f64-vec)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 2) n)
        (let ((d0 (f64-vec-ref d (fx+ base j))) (d1 (f64-vec-ref d (fx+ base (fx+ j 1)))))
          (spin-dot2-emit! d v base n (fx+ j 2) l m ta sgn
-           (f64+ (f64+ xr (f64* d0 (f64-vec-ref v j))) (f64* d1 (f64-vec-ref v (fx+ j 1))))
-           (f64+ (f64+ yr (f64* d0 (f64-vec-ref v (fx+ n j)))) (f64* d1 (f64-vec-ref v (fx+ n (fx+ j 1)))))
+           (f64+ xr0 (f64* d0 (f64-vec-ref v j)))
+           (f64+ xr1 (f64* d1 (f64-vec-ref v (fx+ j 1))))
+           (f64+ yr0 (f64* d0 (f64-vec-ref v (fx+ n j))))
+           (f64+ yr1 (f64* d1 (f64-vec-ref v (fx+ n (fx+ j 1)))))
            out)))
       ((fx< j n)
        (let ((d0 (f64-vec-ref d (fx+ base j))))
-         (spin-emit l m (f64* sgn (f64+ xr (f64* d0 (f64-vec-ref v j))))
-           (f64* sgn (f64+ yr (f64* d0 (f64-vec-ref v (fx+ n j))))) ta out)))
-      (t (spin-emit l m (f64* sgn xr) (f64* sgn yr) ta out))))
+         (spin-emit l m (f64* sgn (f64+ (f64+ xr0 xr1) (f64* d0 (f64-vec-ref v j))))
+           (f64* sgn (f64+ (f64+ yr0 yr1) (f64* d0 (f64-vec-ref v (fx+ n j))))) ta out)))
+      (t (spin-emit l m (f64* sgn (f64+ xr0 xr1)) (f64* sgn (f64+ yr0 yr1)) ta out))))
 
-  ;; Applies Wigner rows for m = 0..l using fused Re/Im dot products on top-half rows (l-m) when rev? is true!
+  ;; Applies Wigner rows for m = 0..l using dual-chain zero-boxing spin-dot2-emit! on top-half rows (l-m) when rev? is true!
   (def- spin-output ((d &f64-vec) (v &f64-vec) (l i64) (m i64) (ta f64-vec) (rev? bool) (out !f64-vec)) -> !f64-vec
     (if (fx> m l) out
       (let* ((n (fx+ (fx* 2 l) 1))
              (row (if rev? (fx- l m) (fx+ l m)))
              (base (fx* row n))
              (sgn (if (and rev? (fx= (fxand (fx- l m) 1) 1)) -1.0 1.0)))
-        (spin-output d v l (fx+ m 1) ta rev? (spin-dot2-emit! d v base n 0 l m ta sgn 0.0 0.0 out)))))
+        (spin-output d v l (fx+ m 1) ta rev? (spin-dot2-emit! d v base n 0 l m ta sgn 0.0 0.0 0.0 0.0 out)))))
 
-  ;; Reuses d, spare, w, r, v, and sq across all degrees l=0..end with top-half centrosymmetric recurrence!
-  (def- rotate-degrees ((a f64-vec) (d !f64-vec) (spare !f64-vec) (w !f64-vec) (r !f64-vec) (v !f64-vec)
-                        (sq &f64-vec) (l i64) (end i64) (c f64) (s f64) (can-mirror bool)
+  ;; Reuses d, spare, v, and precomputed sq/sqr across all degrees l=0..end (zero cg-vec, zero reversed!).
+  (def- rotate-degrees ((a f64-vec) (d !f64-vec) (spare !f64-vec) (v !f64-vec)
+                        (sq &f64-vec) (sqn i64) (l i64) (end i64) (c f64) (s f64) (can-mirror bool)
                         (ta f64-vec) (tg f64-vec) (out !f64-vec)) -> f64-vec
     (let* ((n (fx+ (fx* 2 l) 1))
            ((v1 !f64-vec) (spin-input-soa a l (fx- 0 l) 0 n tg end can-mirror v))
            ((o !f64-vec) (spin-output d v1 l 0 ta can-mirror out)))
       (if (fx>= l end) o
-        (let* ((k1 (fx+ (fx* 2 l) 1)) (n1 (fx+ k1 1))
-               ((w1 !f64-vec) (cg-vec sq 0 n1 (f64/ 1.0 (f64-vec-ref sq k1)) w))
-               ((r1 !f64-vec) (reversed w1 k1 0 n1 r))
-               ((e !f64-vec) (spin-matrix-half d w1 r1 k1 c s can-mirror spare))
-               (k2 (fx+ k1 1)) (n2 (fx+ k2 1))
-               ((w2 !f64-vec) (cg-vec sq 0 n2 (f64/ 1.0 (f64-vec-ref sq k2)) w1))
-               ((r2 !f64-vec) (reversed w2 k2 0 n2 r1))
-               ((d2 !f64-vec) (spin-matrix-half e w2 r2 k2 c s can-mirror d)))
-          (rotate-degrees a d2 e w2 r2 v1 sq (fx+ l 1) end c s can-mirror ta tg o)))))
+        (let* ((k1 (fx+ (fx* 2 l) 1))
+               ((e !f64-vec) (spin-matrix-half d sq sqn k1 c s can-mirror spare))
+               ((d2 !f64-vec) (spin-matrix-half e sq sqn (fx+ k1 1) c s can-mirror d)))
+          (rotate-degrees a d2 e v1 sq sqn (fx+ l 1) end c s can-mirror ta tg o)))))
 
   ;; Applies active R=Rz(alpha) Ry(beta) Rz(gamma), returning coefficients of f(R^T omega).
   (def (sharm-rotate a) ((l int) (a f64-vec) (alpha f64) (beta f64) (gamma f64) (lim a)) -> (r/Result f64-vec str)
@@ -806,9 +866,9 @@
          (let* ((h (f64* 0.5 beta)) (n (fx+ (fx* 2 l) 1))
                 (c (math/cos h)) (s (math/sin h)) (ac (fabs c)) (as (fabs s))
                 (can-mirror (not (f64< (if (f64< ac as) ac as) 1e-2)))
-                (sq (fill-sq 0 n (f64-vec-make n 0.0))))
+                (sq (fill-sq 0 n (f64-vec-make (fxshl n 1) 0.0))))
            (finite-result (rotate-degrees a (f64-vec-set (f64-vec-make (fx* n n) 0.0) 0 1.0)
-             (f64-vec-make (fx* n n) 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make (fxshl n 1) 0.0) sq
+             (f64-vec-make (fx* n n) 0.0) (f64-vec-make (fxshl n 1) 0.0) sq n
              0 l c s can-mirror
              (phases alpha 0 l 0 (f64-vec-make (fx* 2 (fx+ l 1)) 0.0))
              (phases gamma (fx- 0 l) l 0 (f64-vec-make (fx* 2 (fx+ (fx* 2 l) 1)) 0.0)) (f64-vec-make (len a) 0.0))))
