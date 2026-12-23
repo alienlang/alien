@@ -1,10 +1,10 @@
-;;; lib/unify.aln -- Pure First-Order Robinson Unification with DAG-safe exact occurs check,
+;;; lib/query/unify.aln -- Pure First-Order Robinson Unification with DAG-safe exact occurs check,
 ;;; trailing undo-log substitutions, and bounded backtracking SLD resolution engine.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
 ;;; Imports only `result`.
 
-(module unify
+(module query.unify
   (import result :as r)
   (export UnifyLimits make-unifylimits unifylimits-p
           unifylimits-max-depth unifylimits-max-steps unifylimits-max-solutions
