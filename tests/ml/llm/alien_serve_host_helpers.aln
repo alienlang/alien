@@ -68,6 +68,8 @@
   (extern-c r-mock-ctx-ref "as_mock_ctx_ref" ((d i32)) -> i32)
   (extern-c r-mock-live-streams "as_mock_live_streams" () -> i32)
   (extern-c r-mock-live-events "as_mock_live_events" () -> i32)
+  (extern-c r-mock-live-graphs "as_mock_live_graphs" () -> i32)
+  (extern-c r-mock-live-gexecs "as_mock_live_gexecs" () -> i32)
   (extern-c r-mock-set-mem-total "as_mock_set_mem_total" ((v u64)) -> void)
   (extern-c r-mock-inject "as_mock_inject" ((k i32) (n i32)) -> void)
   (extern-c r-mock-launches "as_mock_launches" () -> i32)
@@ -120,10 +122,11 @@
   (def mock-inject ((k i64) (n i64)) -> i64 !ffi (r-mock-inject k n) 0)
   (def mock-launches () -> i64 !ffi (r-mock-launches))
   (def mock-reset-counts () -> i64 !ffi (r-mock-reset-counts) 0)
-  ;; True iff the mock driver holds no device / pinned allocation, stream, event, memory or device-0 context reference.
+  ;; True iff the mock driver holds no device / pinned allocation, stream, event, graph, memory or device-0 context reference.
   (def mock-leak-free? () -> bool !ffi
     (and (fx= (r-mock-live-dev) 0) (fx= (r-mock-live-host) 0) (= (r-mock-mem-used) 0) (fx= (r-mock-ctx-ref 0) 0)
-         (fx= (r-mock-live-streams) 0) (fx= (r-mock-live-events) 0)))
+         (fx= (r-mock-live-streams) 0) (fx= (r-mock-live-events) 0)
+         (fx= (r-mock-live-graphs) 0) (fx= (r-mock-live-gexecs) 0)))
 
   ;; Byte offset of AsStepDesc field fd (the legacy host-bridge field ids): 0 token_pos, 1 decode_kv_len, 2 decode_seq_slot,
   ;; 3 token_seq_slot, 4 prefill_kv_len, 5 prefill_seq_slot, 6 prefill_tok_len, 7 prefill_tok_off, 8 logits_tok_idx,
