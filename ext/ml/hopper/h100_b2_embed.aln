@@ -1,7 +1,7 @@
 ;;; ext/ml/hopper/h100_b2_embed.aln -- Pure-Alien GIR Hopper sm_90a Batch 2 Embed + QKV RoPE D=64 PTX 8.5.
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local, zero bra.uni). Emits ONE PTX 8.5 / sm_90a
-;;; module containing all 7 Hopper Batch 2 Embed + RoPE kernels:
+;;; module containing all 7 Hopper Batch 2 Embed + RoPE kernels via lib/ptx_emit_cabi.aln GIR:
 ;;;   * k_h100_embed_validate_cu
 ;;;   * k_h100_embed_pool_l2norm_bf16
 ;;;   * k_h100_qkv_rope_d64_bf16
@@ -124,6 +124,42 @@
             (cg/c-return))
           nil))))
 
+  ;; Unpacks 8 BF16 elements from v4.u32 reg-array hv[0..3] and adds into f64 reg-array fm[0..7].
+  (def- pool-v4-acc ((i i64) (acc (list any))) -> (list any)
+    (if (fx>= i 4) (reverse acc)
+      (let* ((w (cg/c-ra-get 'u32 "hv" i))
+             (i0 (fx* i 2)) (i1 (fx+ i0 1))
+             (s0 (cg/c-ra-set "fm" 'f64 i0 (cg/c-binop 'f64 'add (cg/c-ra-get 'f64 "fm" i0) (cg/c-cast 'f64 'f32 (cg/c-bf16x2-lo-f32 w)))))
+             (s1 (cg/c-ra-set "fm" 'f64 i1 (cg/c-binop 'f64 'add (cg/c-ra-get 'f64 "fm" i1) (cg/c-cast 'f64 'f32 (cg/c-bf16x2-hi-f32 w))))))
+        (pool-v4-acc (fx+ i 1) (cons s1 (cons s0 acc))))))
+
+  ;; Scales fm[0..7] by invl, stores into sm_mean[8*di+0..7], and accumulates sum-of-squares into fd_sq.
+  (def- pool-v4-fin ((i i64) (acc (list any))) -> (list any)
+    (if (fx>= i 8) (reverse acc)
+      (let ((mv (cg/c-binop 'f64 'mul (cg/c-ra-get 'f64 "fm" i) (cg/c-var 'f64 "invl"))))
+        (pool-v4-fin (fx+ i 1)
+          (cons (cg/c-set "fd_sq" 'f64 (cg/c-fma 'f64 (cg/c-var 'f64 "fd_mv") (cg/c-var 'f64 "fd_mv") (cg/c-var 'f64 "fd_sq")))
+            (cons (cg/c-st 'shared 'f64 (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_off") (cg/c-lit 'u32 (fx* i 8))) (cg/c-var 'f64 "fd_mv"))
+              (cons (cg/c-set "fd_mv" 'f64 mv) acc)))))))
+
+  ;; Loads sm_mean[8*di+0..7], applies zero-row-guarded invn L2 norm, and packs into hv[0..3] for st.v4.u32.
+  (def- pool-v4-norm ((i i64) (acc (list any))) -> (list any)
+    (if (fx>= i 4) (reverse acc)
+      (let* ((pinf (cg/c-lit 'f64 (/ 1.0 0.0)))
+             (i0 (fx* i 2)) (i1 (fx+ i0 1))
+             (m0 (cg/c-ld 'f64 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_off") (cg/c-lit 'u32 (fx* i0 8)))))
+             (m1 (cg/c-ld 'f64 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_off") (cg/c-lit 'u32 (fx* i1 8)))))
+             (nrm-e (lambda ((mv-v any))
+                      (cg/c-cast 'f32 'f64
+                        (cg/c-select 'f64
+                          (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "invz") (cg/c-cmp 'lt 'f64 (cg/c-unop 'f64 'abs mv-v) pinf))
+                          (cg/c-lit 'f64 0.0)
+                          (cg/c-binop 'f64 'mul mv-v (cg/c-var 'f64 "invn")))))))
+        (pool-v4-norm (fx+ i 1)
+          (cons (cg/c-ra-set "hv" 'u32 i (cg/c-pack-bf16x2 (nrm-e (cg/c-var 'f64 "fd_mv")) (nrm-e (cg/c-var 'f64 "fd_mv1"))))
+            (cons (cg/c-set "fd_mv1" 'f64 m1)
+              (cons (cg/c-set "fd_mv" 'f64 m0) acc)))))))
+
   ;; Emits Pass 1 (pooling + FP64 norm reduction) and Pass 2 (normalize + BF16 store) for pool_l2norm.
   (def- pool-passes () -> (list any)
     (let ((tid (cg/c-var 'u32 "tid")) (d64 (cg/c-var 's64 "d64")) (db (cg/c-var 's64 "db"))
@@ -132,11 +168,19 @@
           (mean-p (cg/c-cmp 'eq 's32 (cg/c-var 's32 "pool_mode") (cg/c-lit 's32 1))))
       (append
         (list
+          (cg/c-reg-array "hv" 'u32 4) (cg/c-reg-array "fm" 'f64 8)
           (cg/c-let "fd_sq" 'f64 (cg/c-lit 'f64 0.0)) (cg/c-let "fd_mv" 'f64 (cg/c-lit 'f64 0.0))
+          (cg/c-let "fd_mv1" 'f64 (cg/c-lit 'f64 0.0))
           (cg/c-let "invl" 'f64 (cg/c-lit 'f64 0.0)) (cg/c-let "h0" 'u64 (cg/c-lit 'u64 0))
           (cg/c-let "row" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "hp" 'u64 (cg/c-lit 'u64 0))
+          (cg/c-let "sm_off" 'u32 (cg/c-lit 'u32 0))
           (cg/c-let "u64t" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "slo" 'u32 (cg/c-lit 'u32 0)) (cg/c-let "shi" 'u32 (cg/c-lit 'u32 0))
           (cg/c-let "use_sm" 'bool (cg/c-cmp 'le 's32 (cg/c-var 's32 "D") (cg/c-lit 's32 4096)))
+          (cg/c-let "vec8_ok" 'bool
+            (cg/c-binop 'bool 'bit-and use-sm
+              (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 's32 (cg/c-binop 's32 'bit-and (cg/c-var 's32 "D") (cg/c-lit 's32 7)) (cg/c-lit 's32 0))
+                (cg/c-cmp 'eq 'u64 (cg/c-binop 'u64 'bit-and (cg/c-binop 'u64 'bit-or (cg/c-var 'u64 "H") (cg/c-var 'u64 "Y")) (cg/c-lit 'u64 15)) (cg/c-lit 'u64 0)))))
+          (cg/c-let "d8" 's64 (cg/c-binop 's64 'shr d64 (cg/c-lit 's64 3)))
           (cg/c-let "smm" 'u32 (cg/c-smem-base "sm_mean"))
           (cg/c-let "sms" 'u32 (cg/c-smem-base "sm_sq"))
           (cg/c-let "db" 's64 (cg/c-binop 's64 'shl d64 (cg/c-lit 's64 1)))
@@ -144,16 +188,34 @@
             (list
               (cg/c-set "invl" 'f64 (cg/c-binop 'f64 'div (cg/c-lit 'f64 1.0) (cg/c-cast 'f64 's64 sl)))
               (cg/c-set "h0" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "H") (cg/c-bitcast 'u64 's64 (cg/c-binop 's64 'mul (cg/c-var 's64 "s0") db))))
-              (cg/c-for "di" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) d64 (cg/c-lit 's64 256)
+              (cg/c-if (cg/c-var 'bool "vec8_ok")
                 (list
-                  (cg/c-let "fds" 'f64 (cg/c-lit 'f64 0.0))
-                  (cg/c-set "hp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "h0") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1))))
-                  (cg/c-for "ti" 's64 (cg/c-lit 's64 0) sl (cg/c-lit 's64 1)
-                    (list (cg/c-set "fds" 'f64 (cg/c-binop 'f64 'add (cg/c-var 'f64 "fds") (cg/c-cast 'f64 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global-nc hp)))))
-                          (cg/c-set "hp" 'u64 (cg/c-ptr-add hp (cg/c-bitcast 'u64 's64 db)))))
-                  (cg/c-set "fd_mv" 'f64 (cg/c-binop 'f64 'mul (cg/c-var 'f64 "fds") (cg/c-var 'f64 "invl")))
-                  (cg/c-pred-st use-sm 'shared 'f64 (cg/c-binop 'u32 'add smm (cg/c-binop 'u32 'shl (cg/c-cast 'u32 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u32 3))) (cg/c-var 'f64 "fd_mv"))
-                  (cg/c-set "fd_sq" 'f64 (cg/c-fma 'f64 (cg/c-var 'f64 "fd_mv") (cg/c-var 'f64 "fd_mv") (cg/c-var 'f64 "fd_sq"))))))
+                  (cg/c-for "di" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) (cg/c-var 's64 "d8") (cg/c-lit 's64 256)
+                    (append
+                      (list
+                        (cg/c-ra-set "fm" 'f64 0 (cg/c-lit 'f64 0.0)) (cg/c-ra-set "fm" 'f64 1 (cg/c-lit 'f64 0.0))
+                        (cg/c-ra-set "fm" 'f64 2 (cg/c-lit 'f64 0.0)) (cg/c-ra-set "fm" 'f64 3 (cg/c-lit 'f64 0.0))
+                        (cg/c-ra-set "fm" 'f64 4 (cg/c-lit 'f64 0.0)) (cg/c-ra-set "fm" 'f64 5 (cg/c-lit 'f64 0.0))
+                        (cg/c-ra-set "fm" 'f64 6 (cg/c-lit 'f64 0.0)) (cg/c-ra-set "fm" 'f64 7 (cg/c-lit 'f64 0.0))
+                        (cg/c-set "hp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "h0") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 4))))
+                        (cg/c-for "ti" 's64 (cg/c-lit 's64 0) sl (cg/c-lit 's64 1)
+                          (append
+                            (list (cg/c-ldv 'global-nc 'u32 4 (list (cg/c-ra-slot "hv" 0) (cg/c-ra-slot "hv" 1) (cg/c-ra-slot "hv" 2) (cg/c-ra-slot "hv" 3)) hp))
+                            (pool-v4-acc 0 nil)
+                            (list (cg/c-set "hp" 'u64 (cg/c-ptr-add hp (cg/c-bitcast 'u64 's64 db))))))
+                        (cg/c-set "sm_off" 'u32 (cg/c-binop 'u32 'add smm (cg/c-binop 'u32 'shl (cg/c-cast 'u32 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u32 6)))))
+                      (pool-v4-fin 0 nil))))
+                (list
+                  (cg/c-for "di" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) d64 (cg/c-lit 's64 256)
+                    (list
+                      (cg/c-let "fds" 'f64 (cg/c-lit 'f64 0.0))
+                      (cg/c-set "hp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "h0") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1))))
+                      (cg/c-for "ti" 's64 (cg/c-lit 's64 0) sl (cg/c-lit 's64 1)
+                        (list (cg/c-set "fds" 'f64 (cg/c-binop 'f64 'add (cg/c-var 'f64 "fds") (cg/c-cast 'f64 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global-nc hp)))))
+                              (cg/c-set "hp" 'u64 (cg/c-ptr-add hp (cg/c-bitcast 'u64 's64 db)))))
+                      (cg/c-set "fd_mv" 'f64 (cg/c-binop 'f64 'mul (cg/c-var 'f64 "fds") (cg/c-var 'f64 "invl")))
+                      (cg/c-pred-st use-sm 'shared 'f64 (cg/c-binop 'u32 'add smm (cg/c-binop 'u32 'shl (cg/c-cast 'u32 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u32 3))) (cg/c-var 'f64 "fd_mv"))
+                      (cg/c-set "fd_sq" 'f64 (cg/c-fma 'f64 (cg/c-var 'f64 "fd_mv") (cg/c-var 'f64 "fd_mv") (cg/c-var 'f64 "fd_sq"))))))))
             (list
               (cg/c-let "rtok" 's64 (cg/c-select 's64 (cg/c-cmp 'eq 's32 (cg/c-var 's32 "pool_mode") (cg/c-lit 's32 0))
                                       (cg/c-binop 's64 'sub (cg/c-var 's64 "s1") (cg/c-lit 's64 1)) (cg/c-var 's64 "s0")))
@@ -186,31 +248,40 @@
           (cg/c-sync 0)
           (cg/c-let "invn" 'f64 (cg/c-ld 'f64 'shared sms))
           (cg/c-let "invz" 'bool (cg/c-cmp 'eq 'f64 (cg/c-var 'f64 "invn") (cg/c-lit 'f64 0.0)))
-          (cg/c-if use-sm
+          (cg/c-if (cg/c-var 'bool "vec8_ok")
             (list
-              (cg/c-for "di" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) d64 (cg/c-lit 's64 256)
+              (cg/c-for "di" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) (cg/c-var 's64 "d8") (cg/c-lit 's64 256)
                 (append
-                  (list (cg/c-set "fd_mv" 'f64 (cg/c-ld 'f64 'shared (cg/c-binop 'u32 'add smm (cg/c-binop 'u32 'shl (cg/c-cast 'u32 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u32 3))))))
-                  (pl-store-bf16 (cg/c-ptr-add ob (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1)))))))
+                  (list (cg/c-set "sm_off" 'u32 (cg/c-binop 'u32 'add smm (cg/c-binop 'u32 'shl (cg/c-cast 'u32 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u32 6)))))
+                  (pool-v4-norm 0 nil)
+                  (list (cg/c-stv 'global 'u32 4 (cg/c-ptr-add ob (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 4)))
+                                  (list (cg/c-ra-get 'u32 "hv" 0) (cg/c-ra-get 'u32 "hv" 1) (cg/c-ra-get 'u32 "hv" 2) (cg/c-ra-get 'u32 "hv" 3)))))))
             (list
-              (cg/c-if mean-p
+              (cg/c-if use-sm
                 (list
                   (cg/c-for "di" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) d64 (cg/c-lit 's64 256)
                     (append
-                      (list
-                        (cg/c-let "fds" 'f64 (cg/c-lit 'f64 0.0))
-                        (cg/c-set "hp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "h0") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1))))
-                        (cg/c-for "ti" 's64 (cg/c-lit 's64 0) sl (cg/c-lit 's64 1)
-                          (list (cg/c-set "fds" 'f64 (cg/c-binop 'f64 'add (cg/c-var 'f64 "fds") (cg/c-cast 'f64 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global-nc hp)))))
-                                (cg/c-set "hp" 'u64 (cg/c-ptr-add hp (cg/c-bitcast 'u64 's64 db)))))
-                        (cg/c-set "fd_mv" 'f64 (cg/c-binop 'f64 'mul (cg/c-var 'f64 "fds") (cg/c-var 'f64 "invl"))))
+                      (list (cg/c-set "fd_mv" 'f64 (cg/c-ld 'f64 'shared (cg/c-binop 'u32 'add smm (cg/c-binop 'u32 'shl (cg/c-cast 'u32 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u32 3))))))
                       (pl-store-bf16 (cg/c-ptr-add ob (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1)))))))
                 (list
-                  (cg/c-for "di" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) d64 (cg/c-lit 's64 256)
-                    (append
-                      (list (cg/c-set "fd_mv" 'f64 (cg/c-cast 'f64 'f32 (cg/c-bf16-to-f32
-                              (cg/c-ld 'u16 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "row") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1))))))))
-                      (pl-store-bf16 (cg/c-ptr-add ob (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1))))))))))))))
+                  (cg/c-if mean-p
+                    (list
+                      (cg/c-for "di" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) d64 (cg/c-lit 's64 256)
+                        (append
+                          (list
+                            (cg/c-let "fds" 'f64 (cg/c-lit 'f64 0.0))
+                            (cg/c-set "hp" 'u64 (cg/c-ptr-add (cg/c-var 'u64 "h0") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1))))
+                            (cg/c-for "ti" 's64 (cg/c-lit 's64 0) sl (cg/c-lit 's64 1)
+                              (list (cg/c-set "fds" 'f64 (cg/c-binop 'f64 'add (cg/c-var 'f64 "fds") (cg/c-cast 'f64 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global-nc hp)))))
+                                    (cg/c-set "hp" 'u64 (cg/c-ptr-add hp (cg/c-bitcast 'u64 's64 db)))))
+                            (cg/c-set "fd_mv" 'f64 (cg/c-binop 'f64 'mul (cg/c-var 'f64 "fds") (cg/c-var 'f64 "invl"))))
+                          (pl-store-bf16 (cg/c-ptr-add ob (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1)))))))
+                    (list
+                      (cg/c-for "di" 's64 (cg/c-bitcast 's64 'u64 (cg/c-cast 'u64 'u32 tid)) d64 (cg/c-lit 's64 256)
+                        (append
+                          (list (cg/c-set "fd_mv" 'f64 (cg/c-cast 'f64 'f32 (cg/c-bf16-to-f32
+                                  (cg/c-ld 'u16 'global-nc (cg/c-ptr-add (cg/c-var 'u64 "row") (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1))))))))
+                          (pl-store-bf16 (cg/c-ptr-add ob (cg/c-binop 'u64 'shl (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "di")) (cg/c-lit 'u64 1))))))))))))))))
 
   ;; Builds k_h100_embed_pool_l2norm_bf16 (256T, mincta=4, FP64 mean+L2 norm, zero-row safe).
   (def- build-pool-l2norm () -> any
@@ -224,14 +295,21 @@
           (append (pool-validate) (pool-passes)))
         4)))
 
-  ;; Returns complete PTX 8.5 sm_90a module containing all 7 Batch 2 Embed + QKV RoPE kernels.
+  ;; Returns complete PTX 8.5 sm_90a module containing all 7 Batch 2 Embed + QKV RoPE kernels
+  ;; (100% Pure-Alien typed GIR via lib/ptx_emit_cabi.aln, verified by verify-cabi-ptx).
   (def h100-b2-embed-ptx () -> str
     (let ((r (cg/emit-cabi-module-ver 'sm_90a "8.5"
                (list (build-validate-cu)
                      (build-pool-l2norm)
                      (rope/build-qkv-rope-d64)
-                     (fa/build-varlen-fa-kernel "k_h100_embed_varlen_fa_bf16_d128_c0" 128 32 nil)
-                     (fa/build-varlen-fa-kernel "k_h100_embed_varlen_fa_bf16_d128_c1" 128 32 t)
-                     (fa/build-varlen-fa-kernel "k_h100_embed_varlen_fa_bf16_d64_c0" 64 64 nil)
-                     (fa/build-varlen-fa-kernel "k_h100_embed_varlen_fa_bf16_d64_c1" 64 64 t)))))
-      (if (eq (car r) 'ok) (cdr r) (error (cat "h100_b2_embed GIR failed: " (cdr r)))))))
+                     (fa/k-varlen-fa "k_h100_embed_varlen_fa_bf16_d128_c0" 128 nil)
+                     (fa/k-varlen-fa "k_h100_embed_varlen_fa_bf16_d128_c1" 128 t)
+                     (fa/k-varlen-fa "k_h100_embed_varlen_fa_bf16_d64_c0" 64 nil)
+                     (fa/k-varlen-fa "k_h100_embed_varlen_fa_bf16_d64_c1" 64 t)))))
+      (if (eq (car r) 'ok)
+        (let* ((ptx (cdr r))
+               (vr (cg/verify-cabi-ptx ptx)))
+          (if (eq (car vr) 'ok)
+            ptx
+            (error (cat "h100_b2_embed verify-cabi-ptx failed: " (str (cdr vr))))))
+        (error (cat "h100_b2_embed GIR failed: " (str (cdr r))))))))
