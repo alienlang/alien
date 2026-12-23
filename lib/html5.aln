@@ -939,7 +939,8 @@
   ;; Ultra-compact strictly self-tail-recursive 6-arg packed 3-word attribute scanner: checks lone `>` before u64 load,
   ;; hoists has15 once, passes direct write ptr `p`, and matches 8B u64 literals (`" class=\""`, `" style=\""`, etc.).
   (def- fp-attrs-clean ((m !i64-vec) (s str) (i i64) (p i64) (cls i64) (cfg i64)) -> !i64-vec
-    (let ((n (len s)) (cnt (fxand (fxshr cfg 26) 7)))
+    (let ((n (len s))
+          (cnt (fxand (fxshr cfg 26) 7)))
       (cond
         ((fx> (fx+ i 15) n)
          (cond ((fx>= i n) (fp-attr-fail m))
@@ -951,8 +952,10 @@
          (let* ((w8 (bytes-u64-at s i))
                 (wi (let ((v (u64->i64 (u64-shr (u64-shl w8 8) 8)))) (if (fixnump v) v 0)))
                 (c0 (fxand wi 255)))
-           (if (not (fx= c0 32)) (fp-attr-fail m)
-             (let ((j (fx+ i 1)) (c1 (fxand (fxshr wi 8) 255)))
+           (if (not (fx= c0 32))
+             (fp-attr-fail m)
+             (let ((j (fx+ i 1))
+                   (c1 (fxand (fxshr wi 8) 255)))
                (cond
                  ((fx= c1 62) (d/fp-ret2 m (fxor (fx+ j 1) (fxshl cnt 25)) cls))
                  ((or (fx>= cnt (fxand (fxshr cfg 29) 7)) (fx< c1 97) (fx> c1 122)) (fp-attr-fail m))
@@ -983,7 +986,8 @@
                                           (t -1)))
                              (else -1)))
                          (k-tag (if (fx>= k0 0) k0 (clean-name-end s (fx+ j 1) n)))
-                         (k (fxand k-tag 33554431)) (ak (fxand (fxshr k-tag 25) 3)))
+                         (k (fxand k-tag 33554431))
+                         (ak (fxand (fxshr k-tag 25) 3)))
                     (if (and (fx< k-tag 134217728) (not (and (fx> k 0) (fx< (fx+ k 1) n) (fx= (byte s (fx+ k 1)) 34))))
                       (fp-attr-fail m)
                       (let* ((va (fx+ k 2))
@@ -998,12 +1002,12 @@
                            (if (fx= ak 2) (fp-attr-fail m1)
                              (fp-attr-ent-ret m1 s p (fx- p (fx+ (fxshl cnt 1) cnt)) cnt j k va vr c1 cls cfg)))
                           ((fp-dup?! m1 s (fx- p (fx+ (fxshl cnt 1) cnt)) cnt j (fx- k j) c1 cfg) (fp-attr-fail m1))
-                          (t (let* ((hc (cond ((fx= ak 0) 0)
-                                              ((fx= ak 3) 0)
+                          (t (let* ((hc (cond ((fx= ak 0) 0) ((fx= ak 3) 0)
                                               ((fx= ak 1) (if (fx>= cpr 0) (at m1 (fx+ 65 (fxand cpr 1023))) (d/reg m1 tmp1)))
                                               (t (bloom2 (fxand (fp-id-hash s va vr 84696351) 4294967295)))))
-                                    (nx (fx+ vr 1)) (nc1 (fxor cls hc))
-                                    ((m2 !i64-vec) (put (put m1 (fx+ p 2) (d/attr-pack-span va vr)) (fx+ p 1) (d/attr-pack-span j k))))
+                                    (nl (fx- k j)) (nx (fx+ vr 1)) (nc1 (fxor cls hc))
+                                    (sw-tag (if (fx<= nl 7) (fx- -2 (fxand (if (fx<= nl 5) w6 (bytes-u56-at s j)) (fx- (fxshl 1 (fxshl nl 3)) 1))) -1))
+                                    ((m2 !i64-vec) (put (put (put m1 (fx+ p 2) (d/attr-pack-span va vr)) (fx+ p 1) (d/attr-pack-span j k)) p sw-tag)))
                                (if (and (fx< nx n) (fx= (byte s nx) 62))
                                  (d/fp-ret2 m2 (fxor (fx+ nx 1) (fxshl (fx+ cnt 1) 25)) nc1)
                                  (fp-attrs-clean m2 s nx (fx+ p 3) nc1 (fxor (fx+ cfg 67108864) (fxshl 1 (fx+ 32 (fx- c1 97)))))))))))))))))))))
@@ -1287,7 +1291,7 @@
             (acfg0 (if skip? 0 (fxor (fxshl ,la7 29) (if (fx>= vb0 0) 17246978048 0))))
             ((m0 !i64-vec)
              (if (fx>= vb0 0)
-               (put (put ,m (fx+ ,heap 10) (d/attr-pack-span (fx+ fb 8) vb0)) (fx+ ,heap 9) (d/attr-pack-span (fx+ fb 1) (fx+ fb 6)))
+               (put (put (put ,m (fx+ ,heap 10) (d/attr-pack-span (fx+ fb 8) vb0)) (fx+ ,heap 9) (d/attr-pack-span (fx+ fb 1) (fx+ fb 6))) (fx+ ,heap 8) -495857003621)
                ,m))
             ((ma !i64-vec)
              (if skip? m0
