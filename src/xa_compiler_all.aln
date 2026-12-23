@@ -522991,7 +522991,7 @@ UJ A29 ^ !UJ0 #7A JAPqH8QhxEAAAgUw+PASLekB5JQM2jUOG/QjUEA #xG fDAAAE0uiIiIiYWSP4
                   (list "rt_gc_run" "rt_alloc_slow" "rt_cons_slow" "rt_err_arity_clo"
                         "rt_err_arity" "rt_err_notfn" "rt_err_not_vec" "rt_sb_stack_err"
                         "rt_err_catch_depth" "rt_bad_ret" "rt_arena_unwind_to" "rt_arena_unwind_to_depth"
-                        "rt_freeze_const_globals" "rt_intern_buf" "rt_b_vec" "rt_rem_slot"
+                        "rt_b_defer_pop" "rt_freeze_const_globals" "rt_intern_buf" "rt_b_vec" "rt_rem_slot"
                         "rt_pal_init_fsgsbase" "rt_pal_mmap_anon_raw" "rt_pal_munmap_raw"
                         "rt_pal_stack_limit_raw" "rt_pal_futex_table_init"
                         "rt_pal_futex_table_destroy" "rt_pal_exit")))
