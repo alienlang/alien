@@ -1376,6 +1376,75 @@
       (and (fx> ab1 0) (fx> ab4 0) (fx<= ab4 ab4-cap)))
     t))
 
+;; `x86-64-none -O2 --out-obj` argv compiling `src` into `obj`.
+(def- wb-x64-leaves-argv ((alien str) (src str) (obj str)) -> (list str)
+  (list alien "--target" "x86-64-none" "-O2" "--file" src "--out-obj" obj))
+
+;; Index just after the newline preceding offset `p` in `txt` (or 0).
+(def- wb-line-start ((txt str) (p i64)) -> i64
+  (cond ((fx<= p 0) 0) ((fx= (byte txt (fx- p 1)) 10) p) (t (wb-line-start txt (fx- p 1)))))
+
+;; Leading decimal count on the `perf stat -x,` line naming `instructions` in `txt`, or -1.
+(def- wb-perf-insns ((txt str)) -> i64
+  (let ((p (string-find txt "instructions" 0)))
+    (if (fx< p 0)
+      -1
+      (let* ((l0 (wb-line-start txt p)) (e (wb-parse-digits txt l0 (len txt))))
+        (if (fx> e l0) (int (sub txt l0 e)) -1)))))
+
+;; Retired `instructions:u` of one x86-64-none compile of `src` via `perf stat`, or -1.
+(def- wb-x64-leaves-insns ((perf str) (alien str) (src str) (obj str) (out str)) -> i64
+    (!io !fs !exec)
+  (let ((r (sys-exec (append (list perf "stat" "-x," "-e" "instructions:u" "-o" out)
+                          (wb-x64-leaves-argv alien src obj)) "")))
+    (if (fx= (at r 0) 0) (wb-perf-insns (read-file out)) -1)))
+
+;; Minimum wall-clock ms over `k` x86-64-none compiles of `src`, failing on a non-zero exit.
+(def- wb-x64-leaves-ms ((alien str) (src str) (obj str) (k i64) (best i64)) -> i64 (!io !exec)
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (r (sys-exec (wb-x64-leaves-argv alien src obj) ""))
+           (ms (/ (fx- (sys-time-ns) t0) 1000000))
+           (b1 (if (or (fx< best 0) (fx< ms best)) ms best)))
+      (if (fx= (at r 0) 0)
+        (wb-x64-leaves-ms alien src obj (fx- k 1) b1)
+        (error (cat "[FAIL] B1 x86-64-none leaf-count compile failed (rc=" (str (at r 0))
+                    "): " (at r 2)))))))
+
+;; Build `n` minimal one-statement Typed Alien-S leaves so per-leaf module overhead dominates.
+(def- wb-gen-tiny-leaves ((sb !strbuf) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (wb-gen-tiny-leaves
+      (strbuf-push-str! sb (cat "(def t_" (str i) " ((x i64)) -> i64 (return (+ x "
+                                (str i) ")))\n"))
+      (fx+ i 1) n)))
+
+;; Run Suite 7f: an N-leaf x86-64-none module compiles in O(N): 500 -> 2000 leaves stays
+;; <= 6x instructions (<= 8x wall time without perf), pinning the O(N^2 log N) per-leaf
+;; whole-module no-GC/no-heap-regs union rebuild.
+(def- run-suite-x64-leaf-count-scaling ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let* ((s1 (cat d "/xscale_500.aln")) (s4 (cat d "/xscale_2000.aln"))
+         (obj (cat d "/xscale.o"))
+         (_w1 (write-file s1 (wb-gen-tiny-leaves (strbuf-new 32000) 0 500)))
+         (_w4 (write-file s4 (wb-gen-tiny-leaves (strbuf-new 128000) 0 2000)))
+         (perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (i1 (if (equal perf "") -1
+               (wb-x64-leaves-insns perf alien s1 obj (cat d "/xscale_p1.txt"))))
+         (i4 (if (fx<= i1 0) -1
+               (wb-x64-leaves-insns perf alien s4 obj (cat d "/xscale_p4.txt")))))
+    (if (and (fx> i1 0) (fx> i4 0))
+      (wb-check (cat "B1 x86-64-none leaf-count scaling (500 -> " (str i1) "i, 2000 -> "
+                     (str i4) "i; limit <= 6x & < 2.5G)")
+        (and (fx<= i4 (fx* i1 6)) (fx< i4 2500000000)))
+      (let* ((m1 (wb-x64-leaves-ms alien s1 obj 3 -1))
+             (m4 (wb-x64-leaves-ms alien s4 obj 3 -1))
+             (base (if (fx> m1 25) m1 25)))
+        (wb-check (cat "B1 x86-64-none leaf-count scaling (500 -> " (str m1) " ms, 2000 -> "
+                       (str m4) " ms; limit <= 8x & < 4000 ms)")
+          (and (fx<= m4 (fx* base 8)) (fx< m4 4000)))))))
+
 ;; Scan from opening `(` at `i` to the exclusive end of the balanced S-expression in `src`, honoring strings and `;` comments.
 (def- wb-scan-sexp-end ((src str) (i i64) (n i64) (depth i64) (in-str bool) (esc bool) (in-cmt bool)) -> i64
   (if (fx>= i n)
@@ -1480,6 +1549,7 @@
           (run-suite-completeness-pins alien irv d)
           (run-suite-macho-reloc-forgery alien comp irv d)
           (run-suite-macho-linear-scaling alien comp d)
+          (run-suite-x64-leaf-count-scaling alien d)
           (run-suite-macho-air-l-pin alien d)
           (print "[PASS] ALL Wave B1 Typed Alien-S tests passed across x86-64-none, aarch64-none, and aarch64-apple-none!")
           0)))))
