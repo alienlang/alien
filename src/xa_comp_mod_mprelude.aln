@@ -1581,18 +1581,35 @@
       ((and (fx>= (len sn) 7) (equal (sub sn 0 7) "xa-std-")) (fxor mask 64))
       (t mask))))
 
+;; Zero-alloc list-spine walker for `xa-air-hook-mask-walk`: scans list elements in place without pushing `(cdr x)` cons cells.
+(def- xa-air-hook-mask-spine (xs stk (mask i64) (want i64) (memo !map)) -> i64
+  (cond
+    ((fx= (fxand mask want) want) mask)
+    ((pairp xs)
+     (let ((a (car xs)) (d (cdr xs)))
+       (cond
+         ((or (pairp a) (vecp a)) (xa-air-hook-mask-walk a (if (null d) stk (cons d stk)) mask want memo))
+         ((and (symbolp a) (not (null a)))
+          (let* ((hit (get memo a)) (bits (if (null hit) (xa-air-hook-mask-sym (str a) 0) hit)))
+            (xa-air-hook-mask-spine d stk (fxor mask bits) want (if (null hit) (put memo a bits) memo))))
+         (t (xa-air-hook-mask-spine d stk mask want memo)))))
+    ((vecp xs) (xa-air-hook-mask-walk xs stk mask want memo))
+    ((and (symbolp xs) (not (null xs)))
+     (let* ((hit (get memo xs)) (bits (if (null hit) (xa-air-hook-mask-sym (str xs) 0) hit)) (m1 (fxor mask bits)))
+       (if (or (null stk) (fx= (fxand m1 want) want)) m1
+         (xa-air-hook-mask-walk (car stk) (cdr stk) m1 want (if (null hit) (put memo xs bits) memo)))))
+    ((null stk) mask)
+    (t (xa-air-hook-mask-walk (car stk) (cdr stk) mask want memo))))
+
 ;; Walk expanded forms (including raw `#(...)` vector literals) until all requested hooks are found, caching each symbol's name-only bits in affine `!map` `memo`.
 (def xa-air-hook-mask-walk (x stk (mask i64) (want i64) (memo !map)) -> i64
   (cond
     ((fx= (fxand mask want) want) mask)
-    ((pairp x) (let ((d (cdr x))) (xa-air-hook-mask-walk (car x) (if (null d) stk (cons d stk)) mask want memo)))
-    ((vecp x) (xa-air-hook-mask-walk (xa-qq-vec-to-list x (- (vec-len x) 1) nil) stk mask want memo))
-    (t
-     (let* ((hit (if (and (symbolp x) (not (null x))) (get memo x) 0))
-            (bits (if (null hit) (xa-air-hook-mask-sym (str x) 0) hit)))
-       (if (null stk)
-         (fxor mask bits)
-         (xa-air-hook-mask-walk (car stk) (cdr stk) (fxor mask bits) want (if (null hit) (put memo x bits) memo)))))))
+    ((pairp x) (xa-air-hook-mask-spine x stk mask want memo))
+    ((vecp x) (xa-air-hook-mask-spine (xa-qq-vec-to-list x (fx- (vec-len x) 1) nil) stk mask want memo))
+    (t (let* ((hit (if (and (symbolp x) (not (null x))) (get memo x) 0))
+              (bits (if (null hit) (xa-air-hook-mask-sym (str x) 0) hit)) (m1 (fxor mask bits)))
+         (if (null stk) m1 (xa-air-hook-mask-walk (car stk) (cdr stk) m1 want (if (null hit) (put memo x bits) memo)))))))
 
 ;; Scan just the hooks this backend can use; explicit stdlib definitions make the scan unnecessary.
 (def xa-air-needed-hook-mask (forms no-std-hooks-p has-user-std)
@@ -2049,7 +2066,7 @@
   (let* ((rh (xa-air-opt-h-fn-dk-on fn dk on-p))
          (l0 (xa-air-h2l-fn-with-data (xa-on-v rh on-p) dk))
          (l1 (if no-sb2-p (xa-air-opt-no-sb2-fn l0) l0))
-         (rl (xa-air-opt-l-fn-pre-ex-on (xa-air-opt-kd-apply-one l1 kd-ctx) t on-p)))
+         (rl (xa-air-m4b-opt-l-fn-pre-ex-on (xa-air-opt-kd-apply-one l1 kd-ctx) t on-p)))
     (xa-on-ret (xa-on-v rl on-p) (xa-on-cat (xa-on-e rh on-p) (xa-on-e rl on-p)) on-p)))
 ;; Fused per-function AIR-H -> H2L -> (optional no-sb2) -> KD -> AIR-L pre-opt sequential loop.
 (def- xa-air-opt-hl-fns-loop-sb (fns dk kd-ctx acc ev on-p no-sb2-p)
@@ -2173,7 +2190,7 @@
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
 (def xa-air-opt-hl-fns-opts (fns0 data-kinds0 mod-data (min-n i64) (min-w i64)) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data min-n min-w nil))
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions.
-(def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data 24 200 nil))
+(def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data 24 2000 nil))
 ;; Core implementation of `xa-air-opt-compile-hmod-cw-on-pgo` with `no-ipa-p` and explicit profile `o2-opt`.
 (def- xa-air-opt-compile-hmod-core (fast-p hmod no-inline-p cw-p on-p pgo no-ipa-p o2-opt)
   (cond
@@ -2190,7 +2207,7 @@
               (dk0 (xa-f64v-apply-flag (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)) f64v-fl))
               (data-kinds (if (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "wasm-compact") (put dk0 'wasm-compact t) dk0))
               (no-l-inl-p (and (not (null no-inline-p)) (not (eq no-inline-p 'h-done))))
-              (rhl (xa-air-opt-hl-fns-opts-on-sb-ipa (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 200 on-p
+              (rhl (xa-air-opt-hl-fns-opts-on-sb-ipa (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1) 24 2000 on-p
                      (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "freestanding") no-l-inl-p no-ipa-p o2-opt))
               (lfns (xa-air-l-fix-effects-opts (xa-on-v rhl on-p) (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))))
          (xa-on-ret (xa-air-shake-mod-data (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1)))
@@ -2225,8 +2242,8 @@
 ;; (`xa-air-opt-verify-hmod*` live in `src/air/opt/xa_air_opt_b.aln`.)
 
 ;; Find the last index `<= i` in `s` whose byte equals `ch`, returning `-1` if absent.
-(def- xa-str-last-byte (s ch i)
-  (cond ((< i 0) -1) ((equal (char-code-at s i) ch) i) (t (xa-str-last-byte s ch (- i 1)))))
+(def- xa-str-last-byte ((s str) (ch i64) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (char-code-at s i) ch) i) (t (xa-str-last-byte s ch (fx- i 1)))))
 
 ;; True when every byte of `s` from `i` to `n - 1` is an ASCII decimal digit (`0`..`9`).
 (def- xa-str-digits-from-p (s i n)
@@ -2303,17 +2320,12 @@
 ;; Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions, and for the functions of
 ;; `funs` given a global lambda pair (the dual-entry workers of xa-air-add-def-lbls-loop).
 (def xa-air-emit-lam-clos-loop (funcs fn-lbl-map top-fn funs dacc)
-  (if (null funcs)
-    dacc
-    (let* ((afn (car funcs)) (fname (xa-air-fn-name afn)))
-      (if (and (or (null (xa-sb-get fname funs)) (xa-air-lam-pair-p (xa-sb-get-val fname fn-lbl-map)))
-               (not (equal fname top-fn)))
-        (let ((hit (xa-sb-get fname fn-lbl-map)))
-          (if (null hit)
-            (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs dacc)
-            (let* ((spec (cdr hit)) (flbl (nth 0 spec)) (clbl (nth 1 spec)) (arity (nth 2 spec)))
-              (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs
-                (xa-rt-data-bclo clbl flbl arity dacc)))))
+  (if (null funcs) dacc
+    (let* ((afn (car funcs)) (fname (xa-air-fn-name afn))
+           (hit (if (equal fname top-fn) nil (xa-sb-get fname fn-lbl-map))))
+      (if (and (not (null hit)) (or (null (xa-sb-get fname funs)) (xa-air-lam-pair-p (cdr hit))))
+        (let* ((spec (cdr hit)) (flbl (nth 0 spec)) (clbl (nth 1 spec)) (arity (nth 2 spec)))
+          (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs (xa-rt-data-bclo clbl flbl arity dacc)))
         (xa-air-emit-lam-clos-loop (cdr funcs) fn-lbl-map top-fn funs dacc)))))
 
 ;; True when label entry `e` (`(fn-label clo-label arity ...)`) carries an unprefixed lambda closure label.
