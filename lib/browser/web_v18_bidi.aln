@@ -7,7 +7,7 @@
 
 (module browser.web_v18_bidi
   (export
-          BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN BIDI-CLS-PDF BIDI-CLS-LRI BIDI-CLS-RLI BIDI-CLS-FSI BIDI-CLS-PDI BidiEntry bidientry-level BidiStack make-bidistack bidistack-entries bidistack-scope-floor bidistack-eov bidistack-iov BidiRun make-bidirun bidirun-p bidirun-start bidirun-end v18-bidi-class v18-strip-chrome-bidi v18-bidi-stack-new v18-bidi-enter-scope v18-bidi-push-embed v18-bidi-push-isolate v18-bidi-pop-pdf v18-bidi-pop-pdi v18-bidi-close-scope v18-bidi-resolve-levels v18-bidi-reorder-runs v18-bidi-visual-text v18-has-arabic? v18-shape-arabic)
+          BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN BIDI-CLS-PDF BIDI-CLS-LRI BIDI-CLS-RLI BIDI-CLS-FSI BIDI-CLS-PDI BidiEntry bidientry-level BidiStack make-bidistack bidistack-entries bidistack-scope-floor bidistack-eov bidistack-iov BidiRun make-bidirun bidirun-p bidirun-start bidirun-end v18-bidi-class v18-strip-chrome-bidi v18-bidi-stack-new v18-bidi-enter-scope v18-bidi-push-embed v18-bidi-push-isolate v18-bidi-pop-pdf v18-bidi-pop-pdi v18-bidi-close-scope v18-bidi-resolve-levels v18-bidi-reorder-runs v18-bidi-visual-text v18-has-arabic? v18-shape-arabic v18-flt-pack v18-flt-q v18-col-m v18-bidi-line v18-strip-shy)
 
   (import browser.verify_sec_v18 :as vs18)
   (import browser.limits :as lim)
@@ -67,7 +67,9 @@
       ((inr? cp 1632 1641) 4)
       ((or (fx= cp 1564) (inr? cp 1536 1791) (inr? cp 1872 1919) (inr? cp 64336 65023) (inr? cp 65136 65278)) 2)
       ((or (fx= cp 65279) (inr? cp 8203 8205) (inr? cp 8288 8292)) 9)
-      ((inr? cp 8234 8238) (fx- cp 8222))
+      ((fx= cp 8236) 16)
+      ((inr? cp 8234 8235) (fx- cp 8222))
+      ((inr? cp 8237 8238) (fx- cp 8223))
       ((inr? cp 8294 8297) (fx- cp 8277))
       (t 11)))
 
@@ -278,22 +280,20 @@
         (emit-runs! cps (cdr rs)
           (emit-run! cps (if odd? (fx- en 1) st) (if odd? (fx- st 1) en) (if odd? -1 1) sb)))))
 
+  ;; Shared UAX #9 visual-order runner (`ov?`: force explicit LRO/RLO override; `auto?`: P2/P3 first-strong fallback).
+  (def- bidi-run ((s str) (rtl? bool) (ov? bool) (auto? bool)) -> str
+    (let* ((n (len s)) (dp (decode-cps-pair s 0 n 0 nil)) (cps (car dp)))
+      (if (cdr dp) s
+        (let* ((br (if auto? (or rtl? (first-strong-rtl-go cps 0 (len cps) 0 nil)) rtl?))
+               (st0 (v18-bidi-stack-new br)) (st1 (if ov? (push-lvl st0 rtl? 1 (if rtl? 2 1)) st0)))
+          (emit-runs! cps (v18-bidi-reorder-runs (resolve-go cps 0 (len cps) st1 nil nil)) (strbuf-new n))))))
+
   ;; Visual-order UTF-8 text via bounded UAX #9 BiDi (zero-alloc O(n) fast path for pure ASCII LTR;
   ;; applies isolate-aware P2/P3 first-strong RTL detection when `base-rtl` is nil on non-ASCII strings,
   ;; and returns input unchanged if codepoints exceed `BIDI-MAX-CODEPOINTS` so trailing text is never silently dropped).
   (def v18-bidi-visual-text ((s str) (base-rtl bool)) -> str
     (let ((n (len s)))
-      (if (or (fx= n 0) (and (not base-rtl) (fx< (bytes-find-non-ascii s 0) 0)))
-        s
-        (let* ((dp (decode-cps-pair s 0 n 0 nil))
-               (cps (car dp))
-               (overflow? (cdr dp)))
-          (if overflow?
-            s
-            (let* ((rtl? (or base-rtl (first-strong-rtl-go cps 0 (len cps) 0 nil)))
-                   (lvs (resolve-go cps 0 (len cps) (v18-bidi-stack-new rtl?) nil nil))
-                   (runs (v18-bidi-reorder-runs lvs)))
-              (emit-runs! cps runs (strbuf-new n))))))))
+      (if (or (fx= n 0) (and (not base-rtl) (fx>= (bytes-find-non-ascii s 0) n))) s (bidi-run s base-rtl nil t))))
 
   ;; --- Arabic Contextual Shaping (logical order, before BiDi visual reordering) ---
 
@@ -354,4 +354,86 @@
     (if (not (v18-has-arabic? s))
       s
       (let* ((dp (decode-cps-pair s 0 (len s) 0 nil)) (cps (car dp)))
-        (if (cdr dp) s (shape-go cps 0 (len cps) -1 (strbuf-new (fx+ (len s) 8))))))))
+        (if (cdr dp) s (shape-go cps 0 (len cps) -1 (strbuf-new (fx+ (len s) 8)))))))
+
+  ;; --- Pure `i64` CSS 2.1 Multi-Band Float Exclusion & Margin Collapse Helpers (ZERO `vs18` refs) ---
+
+  ;; Clamp integer `x` to `[lo, hi]`.
+  (def- clp ((x i64) (lo i64) (hi i64)) -> i64 (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+  ;; Pack two signed 28-bit integers `(a, b)` into one `i64`.
+  (def- p2 ((a i64) (b i64)) -> i64 (fxor (fxand (fx+ a 268435456) 536870911) (fxshl (fx+ b 268435456) 29)))
+
+  ;; Collapse two CSS 2.1 §8.3.1 margins `a` and `b` (two positives -> max, two negatives -> min, mixed -> sum).
+  (def v18-col-m ((a i64) (b i64)) -> i64
+    (cond ((and (fx< a 0) (fx< b 0)) (if (fx< a b) a b))
+          ((or (fx< a 0) (fx< b 0)) (fx+ a b))
+          (t (if (fx> a b) a b))))
+
+  ;; Pack one float box `(x0, x1, y0, y1, side)` (`side`: 1=left, 2=right) into a 58-bit `i64`.
+  (def v18-flt-pack ((x0 i64) (x1 i64) (y0 i64) (y1 i64) (side i64)) -> i64
+    (fxor (clp (fx+ x0 2048) 0 8191)
+      (fxor (fxshl (clp (fx+ x1 2048) 0 8191) 13)
+        (fxor (fxshl (clp (fx+ y0 1024) 0 32767) 26)
+          (fxor (fxshl (clp (fx+ y1 1024) 0 32767) 41) (fxshl (fxand side 3) 56))))))
+
+  ;; Single-pass scan at vertical `y`: returns `(pk2(llim, rlim) . next_y1)` across active floats `flts`.
+  (def- flt-scan ((flts (list i64)) (y i64) (ll i64) (rl i64) (ny i64)) -> (pair i64 i64)
+    (if (null flts) (cons (p2 ll rl) ny)
+      (let* ((f (car flts)) (y0 (fx- (fxand (fxshr f 26) 32767) 1024)) (y1 (fx- (fxand (fxshr f 41) 32767) 1024)))
+        (if (or (fx<= y1 y0) (fx< y y0) (fx>= y y1))
+          (flt-scan (cdr flts) y ll rl ny)
+          (let ((sd (fxshr f 56)) (x0 (fx- (fxand f 8191) 2048)) (x1 (fx- (fxand (fxshr f 13) 8191) 2048)))
+            (flt-scan (cdr flts) y (if (and (fx= sd 1) (fx> x1 ll)) x1 ll) (if (and (fx= sd 2) (fx< x0 rl)) x0 rl) (if (fx< y1 ny) y1 ny)))))))
+
+  ;; Scan `flts` for max `y1` matching `clr` mask (`1=left, 2=right, 3=both`; `top?=t`: max `y0` across all floats).
+  (def- flt-my-go ((flts (list i64)) (clr i64) (top? bool) (best i64)) -> i64
+    (if (null flts)
+      best
+      (let* ((f (car flts))
+             (sd (fxshr f 56))
+             (y0 (fx- (fxand (fxshr f 26) 32767) 1024))
+             (y1 (fx- (fxand (fxshr f 41) 32767) 1024))
+             (v
+               (cond
+                 (top? y0)
+                 ((not (fx= (fxand sd clr) 0)) y1)
+                 (t best))))
+        (flt-my-go (cdr flts) clr top? (if (fx> v best) v best)))))
+
+  ;; Search downward from `y` for earliest band fitting width `w` (`side`: 0=BFC, 1=L, 2=R, 3=band-query at `y`), honoring CSS2.1 Rules 3 & 7.
+  (def- flt-place-go ((flts (list i64)) (y i64) (fx i64) (fw i64) (w i64) (side i64) (rem i64)) -> i64
+    (let* ((sc (flt-scan flts y -1000000 1000000 1000000000)) (r (car sc)) (ny (cdr sc))
+           (ll (fx- (fxand r 536870911) 268435456)) (rl (fx- (fxshr r 29) 268435456)) (r0 (fx+ fx fw))
+           (le (if (fx> ll fx) ll fx)) (re (if (fx< rl r0) rl r0)))
+      (if (fx= side 3) (p2 le (if (fx> re le) re le))
+        (let* ((px (if (fx= side 2) (fx- re w) le))
+               (ok? (if (fx= side 2) (and (fx>= px ll) (or (fx>= rl 999999) (fx>= px fx))) (and (fx<= (fx+ px w) rl) (or (fx<= ll -999999) (fx<= (fx+ px w) r0))))))
+          (if (or (fx<= rem 0) ok? (fx>= ny 1000000000)) (p2 px y) (flt-place-go flts ny fx fw w side (fx- rem 1)))))))
+
+  ;; Unified float exclusion query (`mode`: `<0` -> maxy for `clr=-mode`; `3` -> `pk2(le,re)` band at `y0`; `0..2` + `clr<<4` -> place `side=mode&3` of width `w`).
+  (def v18-flt-q ((flts (list i64)) (y0 i64) (fx i64) (fw i64) (w i64) (mode i64)) -> i64
+    (cond ((fx< mode 0) (flt-my-go flts (fx- 0 mode) nil -1000000))
+          ((fx= mode 3) (flt-place-go flts y0 fx fw 0 3 0))
+          (t (let* ((side (fxand mode 3)) (clr (fxshr mode 4)) (cy (if (fx> clr 0) (flt-my-go flts clr nil y0) y0)) (ys (if (fx> side 0) (flt-my-go flts 3 t cy) cy)))
+               (flt-place-go flts (if (fx> ys y0) ys y0) fx fw w side 64)))))
+
+  ;; --- CSS `unicode-bidi` Line Reordering & Soft-Hyphen (`U+00AD`) Helpers ---
+
+  ;; Visual-order line text for `bidi-override`/`isolate-override` (`ubidi` 3/4) or explicit bidi controls (`0xE2` byte); leaves plain Arabic/Hebrew to `web_paint_v11`.
+  (def v18-bidi-line ((s str) (rtl? bool) (ubidi i64)) -> str
+    (let ((ov? (or (fx= ubidi 3) (fx= ubidi 4))))
+      (if (or (fx= (len s) 0) (and (not ov?) (fx< (bytes-find-byte s 0 226) 0))) s (bidi-run s rtl? ov? nil))))
+
+  ;; Strip every UTF-8 U+00AD soft hyphen (`0xC2 0xAD`) from `s` in one pass.
+  (def- strip-shy-go ((s str) (i i64) (n i64) (st i64) (sb !strbuf)) -> str
+    (let ((p (bytes-find-byte s i 194)))
+      (cond
+        ((or (fx< p 0) (fx>= (fx+ p 1) n))
+         (if (fx= st 0) s (strbuf-to-str (if (fx< st n) (strbuf-push-slice! sb s st n) sb))))
+        ((fx= (lim/lim-b-at s (fx+ p 1)) 173)
+         (strip-shy-go s (fx+ p 2) n (fx+ p 2) (if (fx> p st) (strbuf-push-slice! sb s st p) sb)))
+        (t (strip-shy-go s (fx+ p 1) n st sb)))))
+
+  ;; Return `s` with all U+00AD soft hyphens removed (zero-alloc when absent).
+  (def v18-strip-shy ((s str)) -> str
+    (if (fx< (bytes-find-byte s 0 194) 0) s (strip-shy-go s 0 (len s) 0 (strbuf-new (len s))))))
