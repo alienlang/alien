@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; ext/ml/serve/emit_serve_ptx.aln -- Build-time CLI emitting & statically verifying all
-;;; 76 AlienServe PTX kernels across sm_80 (PTX 7.4) and sm_90a (PTX 8.0 + Hopper 8.5),
+;;; 92 AlienServe PTX kernels across sm_80 (PTX 7.4) and sm_90a (PTX 8.0 + Hopper 8.5),
 ;;; plus optional ptxas -O3 --verbose zero-spill/zero-stack/zero-warning gate when ptxas is present.
 
 (import as_ptx_setup :as setup)
@@ -64,6 +64,9 @@
     ((equal mode "gemv") 13)
     ((equal mode "awq") 18)
     ((equal mode "attn") 8)
+    ((equal mode "fq4") 4)
+    ((equal mode "nvfp4") 4)
+    ((equal mode "hybrid_gqa") 8)
     ((equal mode "hopper") 3)
     (t 0)))
 
@@ -78,6 +81,9 @@
                 ((equal mode "gemv") (ap/as-gemv-ptx-str arch))
                 ((equal mode "awq") (ap/as-awq-ptx-str arch))
                 ((equal mode "attn") (ap/as-attn-ptx-str arch))
+                ((equal mode "fq4") (ap/as-fq4-ptx-str arch))
+                ((equal mode "nvfp4") (ap/as-nvfp4-ptx-str arch))
+                ((equal mode "hybrid_gqa") (ap/as-hybrid-gqa-ptx-str arch))
                 (is-hop (ap/as-hopper-ptx-str))
                 (t ""))))
     (if (fx= (len ptx) 0)
@@ -94,13 +100,16 @@
                             (if (fx> (len out) 0) (cat " -> " out) "")))
                 0))))))))
 
-;; Verifies all 5 C-ABI modules for arch-s in sequence, failing closed on first error.
+;; Verifies all 8 C-ABI modules for arch-s in sequence, failing closed on first error.
 (def- verify-arch-mods ((arch-s str) (do-ptxas bool)) -> i64 (!io !fs !exec !try)
   (let* ((r1 (emit-mod "setup_tp" arch-s "" do-ptxas))
          (r2 (if (fx= r1 0) (emit-mod "norms_sample" arch-s "" do-ptxas) r1))
          (r3 (if (fx= r2 0) (emit-mod "gemv" arch-s "" do-ptxas) r2))
-         (r4 (if (fx= r3 0) (emit-mod "awq" arch-s "" do-ptxas) r3)))
-    (if (fx= r4 0) (emit-mod "attn" arch-s "" do-ptxas) r4)))
+         (r4 (if (fx= r3 0) (emit-mod "awq" arch-s "" do-ptxas) r3))
+         (r5 (if (fx= r4 0) (emit-mod "attn" arch-s "" do-ptxas) r4))
+         (r6 (if (fx= r5 0) (emit-mod "fq4" arch-s "" do-ptxas) r5))
+         (r7 (if (fx= r6 0) (emit-mod "nvfp4" arch-s "" do-ptxas) r6)))
+    (if (fx= r7 0) (emit-mod "hybrid_gqa" arch-s "" do-ptxas) r7)))
 
 ;; Legacy 11-kernel setup+signals emission mode for m40_serve_ptx_setup_test.aln.
 (def- emit-legacy-setup ((arch str) (out str)) -> i64 (!io !fs)
@@ -220,7 +229,7 @@
               (r90 (if (fx= r80 0) (verify-arch-mods "sm_90a" has-ptxas) r80))
               (rh (if (fx= r90 0) (emit-mod "hopper" "sm_90a" "" has-ptxas) r90)))
          (if (fx= rh 0)
-           (progn (print "PASS: all 76 AlienServe kernels verified on sm_80 (73) + sm_90a (73 C-ABI + 3 Hopper WGMMA/TMA)") 0)
+           (progn (print "PASS: all 92 AlienServe kernels verified on sm_80 (89) + sm_90a (89 C-ABI + 3 Hopper WGMMA/TMA)") 0)
            rh)))
       ((and (fx= (len args) 4) (equal (at args 1) "--emit-exports-map"))
        (emit-exports-map (at args 2) (at args 3)))
