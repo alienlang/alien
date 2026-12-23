@@ -1022,3 +1022,389 @@
   (let ((a (xa-be-leaf-iv-selftest)) (b (xa-be-leaf-unify-selftest)) (c (xa-be-leaf-replay-selftest)) (d (xa-be-leaf-verify-selftest))
         (e (xa-be-leaf-backend-selftest)) (f (xa-be-leaf-partc-selftest)))
     (cat "OK iv=" a " unify=" b " replay=" c " verify=" d " backend=" e " partc=" f)))
+
+;; Flat verifier part 1: expand-flat verifier gate, header checks, CFG reducibility,
+;; RPO coverage, entry name, and callee eligibility negative controls.
+(def- xa-be-leaf-st-seal-vf-hdr ()
+  (let* ((h0 (xa-be-leaf-st-fn
+               "(air-module m (func h0 ((x val)) -> (val) (block e ((x val)) (ret x))))"
+               "h0"))
+         (w0 (xa-be-leaf-std-w
+               "(block e ((x val)) (= (y val) (call (sym h0) x)) (ret y))"))
+         (f0 (xa-be-leaf-std-w
+               (cat "(block e ((x val)) (jump _li0_e x))"
+                    " (block _li0_e ((_li0_x val)) (jump _lj0_join _li0_x))"
+                    " (block _lj0_join ((y val)) (ret y))")))
+         (rc0 (list (list "_li0_" h0 "e" (list '(var "x")) "_lj0_join")))
+         (wbw (xa-be-leaf-st-fn
+                (cat "(air-module m (func w ((p val) (fl val)) -> (val)"
+                     " (attrs (effects read write trap noreturn) (caps ffi))"
+                     " (block e ((p val) (fl val)) (= (pb i64) (l.val.bits p))"
+                     "  (= (pr i64) (l.shr pb (i 3)))"
+                     "  (= (pp ptr) (l.i64.to.ptr pr) (cap ffi))"
+                     "  (= (fb i64) (l.val.bits fl)) (= (c b1) (l.eq fb (i 0))) (br c ok b))"
+                     " (block ok () (= (v val) (h.const (i 7))) (ret v))"
+                     " (block b () (l.store (type i32) pp (i 0) (i 99))"
+                     "  (tailcall (sym bad) p))))") "w"))
+         (rb-bw (put (put (put (map) 0 'full) 1 'full) 2 'full))
+         (inf-bw (vec 'bdag (map)
+                   (list (put (map) "w" (put (map) (cons "b" -1) t))
+                         (put (map) "w" rb-bw) (put (map) "w" t))))
+         (hr (xa-be-leaf-st-fn
+               (cat "(air-module m (func hr ((x val)) -> (val) (attrs (effects read))"
+                    " (block e ((x val)) (ret x))))") "hr"))
+         (whr (xa-be-leaf-std-w
+                "(block e ((x val)) (= (y val) (call (sym hr) x)) (ret y))"))
+         (rb1 (put (map) 0 'full))
+         (inf-hr (vec 'dag
+                   (put (put (map) "w" (vec 'ok nil t rb1 3 1))
+                     "hr" (vec 'ok nil t rb1 1 0)) nil))
+         (f768 (xa-be-leaf-std-nblks-fn "sz" 768))
+         (f769 (xa-be-leaf-std-nblks-fn "sz" 769))
+         (f-irr (xa-be-leaf-std-w
+                  (cat "(block e ((x val)) (= (v i64) (l.val.bits x))"
+                       " (= (c b1) (l.eq v (i 0))) (br c h1 h2))"
+                       " (block h1 () (br c h2 ex)) (block h2 () (br c h1 ex))"
+                       " (block ex () (ret x))")))
+         (tr (xa-be-leaf-st-fn
+               (cat "(air-module m (func tr ((x val)) -> (val) (attrs (effects trap noreturn))"
+                    " (block e0 ((x val)) (trap (sym type)))))") "tr"))
+         (wtr (xa-be-leaf-std-wt
+                "(block e ((x val)) (= (a val) (call (sym tr) x)) (ret a))"))
+         (ftr (xa-be-leaf-std-wt
+                (cat "(block e ((x val)) (jump _li0_e0 x))"
+                     " (block _li0_e0 ((_li0_x val)) (trap (sym type)))"
+                     " (block _lj0_join ((a val)) (ret a))")))
+         (w-en (xa-be-leaf-st-fn
+                 (cat "(air-module m (func w () -> (val) (block e ()"
+                      " (= (v val) (h.const (i 7))) (= (k i64) (l.val.bits v))"
+                      " (= (c b1) (l.eq k (i 0))) (br c b1 ex))"
+                      " (block b1 () (jump e)) (block ex () (ret v))))") "w"))
+         (f-en (xa-be-leaf-st-fn
+                 (cat "(air-module m (func w () -> (val) (block b1 () (jump e))"
+                      " (block e () (= (v val) (h.const (i 7))) (= (k i64) (l.val.bits v))"
+                      "  (= (c b1) (l.eq k (i 0))) (br c b1 ex))"
+                      " (block ex () (ret v))))") "w"))
+         (ps (xa-air-fn-params f0)) (rs (xa-air-fn-rets f0))
+         (ef (xa-air-fn-effects f0)) (cp (xa-air-fn-caps f0)) (at (xa-air-fn-attrs f0)))
+    (list
+      (list "vf-neg-expand-flat-invokes-verify-flat"
+        (and (null (xa-be-leaf-sp-expand-flat wbw (put (map) "w" wbw) inf-bw))
+             (null (xa-be-leaf-sp-expand-flat whr
+                     (put (put (map) "w" whr) "hr" hr) inf-hr))) t)
+      (list "vf-neg-hdr-checks"
+        (and (xa-be-leaf-sp-verify-flat w0 f0 rc0)
+             (not (xa-be-leaf-sp-verify-flat w0
+                    (xa-be-leaf-std-hdr-mod f0 "w2" ps rs ef cp at) rc0))
+             (not (xa-be-leaf-sp-verify-flat w0
+                    (xa-be-leaf-std-hdr-mod f0 "w" (list (list "x" "val" '(nonnull)))
+                      rs ef cp at) rc0))
+             (not (xa-be-leaf-sp-verify-flat w0
+                    (xa-be-leaf-std-hdr-mod f0 "w" ps (list "i64") ef cp at) rc0))
+             (not (xa-be-leaf-sp-verify-flat w0
+                    (xa-be-leaf-std-hdr-mod f0 "w" ps rs 1 cp at) rc0))
+             (not (xa-be-leaf-sp-verify-flat w0
+                    (xa-be-leaf-std-hdr-mod f0 "w" ps rs ef 1 at) rc0))
+             (not (xa-be-leaf-sp-verify-flat w0
+                    (xa-be-leaf-std-hdr-mod f0 "w" ps rs ef cp '(("cold"))) rc0))
+             (xa-be-leaf-sp-verify-flat f768 f768 nil)
+             (not (xa-be-leaf-sp-verify-flat f769 f769 nil))
+             (not (xa-be-leaf-sp-verify-flat w0 w0 nil))) t)
+      (list "vf-neg-cfg-and-callee-ok"
+        (and (not (xa-be-leaf-sp-verify-flat f-irr f-irr nil))
+             (not (xa-be-leaf-sp-verify-flat wtr ftr
+                    (list (list "_li0_" tr "e" (list '(var "x")) "_lj0_join"))))
+             (not (xa-be-leaf-sp-verify-flat w-en f-en nil))
+             (not (xa-be-leaf-sp-verify-flat whr f0
+                    (list (list "_li0_" hr "e" (list '(var "x")) "_lj0_join"))))) t))))
+
+;; Flat verifier part 2: block bijection, duplicate expansion, block params, and call chain.
+(def- xa-be-leaf-st-seal-vf-biject ()
+  (let* ((fm-h (xa-be-leaf-std-fm
+                 (cat "(func h1 ((x val)) -> (val) (block e1 ((x val)) (ret x)))"
+                      " (func h2 ((x val)) -> (val) (block e1 ((x val)) (ret x)))"
+                      " (func hd ((x val)) -> (val) (block 0_e1 ((x val)) (ret x)))"
+                      " (func hc ((x val)) -> (val) (block e2 ((x val))"
+                      "  (= (a val) (call (sym h1) x)) (ret a)))"
+                      " (func hp ((y val) (u val)) -> (val)"
+                      "  (block e1 ((y val) (u val)) (ret y)))")))
+         (h1 (get fm-h "h1")) (h2 (get fm-h "h2")) (hd (get fm-h "hd"))
+         (hc (get fm-h "hc")) (hp (get fm-h "hp"))
+         (br "(block e ((x val)) (= (v i64) (l.val.bits x)) (= (c b1) (l.eq v (i 0))) ")
+         (w-sj (xa-be-leaf-std-w
+                 (cat br "(br c b1 b2)) (block b1 () (= (_li0_a val) (call (sym h1) x))"
+                      "  (ret _li0_a)) (block b2 () (tailcall (sym hc) x))")))
+         (f-sj (xa-be-leaf-std-w
+                 (cat br "(br c b1 b2)) (block b1 () (jump _li1_e1 x))"
+                      " (block b2 () (jump _li0_e2 x))"
+                      " (block _li0_e2 ((_li0_x val)) (jump _li2_e1 _li0_x))"
+                      " (block _li1_e1 ((_li1_x val)) (jump _lj0_join _li1_x))"
+                      " (block _li2_e1 ((_li2_x val)) (jump _lj0_join _li2_x))"
+                      " (block _lj0_join ((_li0_a val)) (ret _li0_a))")))
+         (w-cv1 (xa-be-leaf-std-w
+                  (cat br "(br c _li0_e1 b1)) (block b1 () (tailcall (sym h1) x))"
+                       " (block _li0_e1 () (ret x))")))
+         (f-cv1 (xa-be-leaf-std-w
+                  (cat br "(br c _li0_e1 b1)) (block b1 () (jump _li0_e1 x))"
+                       " (block _li0_e1 () (ret x))")))
+         (w-cv2 (xa-be-leaf-std-w
+                  (cat br "(br c b1 _li0_e1)) (block b1 () (tailcall (sym h1) x))"
+                       " (block _li0_e1 () (ret x))")))
+         (f-cv2 (xa-be-leaf-std-w
+                  (cat br "(br c b1 _li0_e1)) (block b1 () (jump _li0_e1 x))"
+                       " (block _li0_e1 () (ret x))")))
+         (w-eb (xa-be-leaf-std-w
+                 (cat br "(br c b0 b1)) (block b0 () (jump _lj0_join x))"
+                      " (block b1 () (tailcall (sym hc) x))"
+                      " (block _lj0_join ((_li0_a val)) (ret _li0_a))")))
+         (f-eb (xa-be-leaf-std-w
+                 (cat br "(br c b0 b1)) (block b0 () (jump _lj0_join x))"
+                      " (block b1 () (jump _li0_e2 x))"
+                      " (block _li0_e2 ((_li0_x val)) (jump _li1_e1 _li0_x))"
+                      " (block _li1_e1 ((_li1_x val)) (jump _lj0_join _li1_x))"
+                      " (block _lj0_join ((_li0_a val)) (ret _li0_a))")))
+         (f-nc (xa-be-leaf-std-w
+                 (cat "(block e ((x val)) (jump b2))"
+                      " (block b2 () (attrs cold) (trap (str \"bounds\")))")))
+         (w-rp (xa-be-leaf-std-w
+                 "(block e ((x val)) (jump b x x)) (block b ((y val) (u val)) (ret y))"))
+         (f-rp (xa-be-leaf-std-w
+                 "(block e ((x val)) (jump b x x)) (block b ((y val) (v val)) (ret y))"))
+         (w-cp (xa-be-leaf-std-w
+                 "(block e ((x val)) (= (a val) (call (sym hp) x x)) (ret a))"))
+         (f-cp (xa-be-leaf-std-w
+                 (cat "(block e ((x val)) (jump _li0_e1 x x))"
+                      " (block _li0_e1 ((_li0_y val) (_li0_v val)) (jump _lj0_join _li0_y))"
+                      " (block _lj0_join ((a val)) (ret a))")))
+         (w-pre (xa-be-leaf-std-w
+                  (cat "(block e ((x val)) (= (k i64) (l.val.bits x))"
+                       " (= (a val) (call (sym h1) x)) (ret a))")))
+         (w-pst (xa-be-leaf-std-w
+                  (cat "(block e ((x val)) (= (a val) (call (sym h1) x))"
+                       " (= (k i64) (l.val.bits a)) (ret a))")))
+         (w-c1 (xa-be-leaf-std-w "(block e ((x val)) (= (a val) (call (sym h1) x)) (ret a))"))
+         (f-c1 (xa-be-leaf-std-w
+                 (cat "(block e ((x val)) (jump _li0_e1 x))"
+                      " (block _li0_e1 ((_li0_x val)) (jump _lj0_join _li0_x))"
+                      " (block _lj0_join ((a val)) (ret a))")))
+         (w-ca (xa-be-leaf-st-fn
+                 (cat "(air-module m (func w ((x val) (z val)) -> (val)"
+                      " (block e ((x val) (z val)) (= (a val) (call (sym h1) x)) (ret a))))")
+                 "w"))
+         (f-ca (xa-be-leaf-st-fn
+                 (cat "(air-module m (func w ((x val) (z val)) -> (val)"
+                      " (block e ((x val) (z val)) (jump _li0_e1 z))"
+                      " (block _li0_e1 ((_li0_x val)) (jump _lj0_join _li0_x))"
+                      " (block _lj0_join ((a val)) (ret a))))") "w"))
+         (w-at (xa-be-leaf-std-w
+                 (cat "(block e ((x val)) (= (k i64) (l.val.bits x))"
+                      " (= (a val) (call (sym h1) k)) (ret a))")))
+         (f-at (xa-be-leaf-std-w
+                 (cat "(block e ((x val)) (= (k i64) (l.val.bits x)) (jump _li0_e1 k))"
+                      " (block _li0_e1 ((_li0_x val)) (jump _lj0_join _li0_x))"
+                      " (block _lj0_join ((a val)) (ret a))")))
+         (w-dt (xa-be-leaf-std-w "(block e ((x val)) (= (a i64) (call (sym h1) x)) (ret x))"))
+         (f-dt (xa-be-leaf-std-w
+                 (cat "(block e ((x val)) (jump _li0_e1 x))"
+                      " (block _li0_e1 ((_li0_x val)) (jump _lj0_join _li0_x))"
+                      " (block _lj0_join ((a i64)) (ret x))")))
+         (w-jp (xa-be-leaf-std-w "(block e ((x val)) (= (a val) (call (sym h1) x)) (ret x))"))
+         (f-jp (xa-be-leaf-std-w
+                 (cat "(block e ((x val)) (jump _li0_e1 x))"
+                      " (block _li0_e1 ((_li0_x val)) (jump _lj0_join _li0_x))"
+                      " (block _lj0_join ((b val)) (ret x))")))
+         (f-nc2 (xa-be-leaf-std-w
+                  (cat "(block e ((x val)) (jump _li0_e1 x))"
+                       " (block _li0_e1 ((_li0_x val)) (ret _li0_x))")))
+         (f-cattr (xa-be-leaf-st-set-term f-c1 "e"
+                    (xa-air-mk-term "jump" (list (list 'blk-ref "_li0_e1" (list '(var "x"))))
+                      nil '(("cold")))))
+         (rc1 (list (list "_li0_" h1 "e" (list '(var "x")) "_lj0_join"))))
+    (list
+      (list "vf-neg-dup-expansion-and-rmap"
+        (and (not (xa-be-leaf-sp-verify-flat w-sj f-sj
+                    (list (list "_li1_" h1 "b1" (list '(var "x")) "_lj0_join")
+                          (list "_li0_" hc "b2" (list '(var "x")) nil)
+                          (list "_li2_" h1 "_li0_e2" (list '(var "_li0_x")) "_lj0_join"))))
+             (not (xa-be-leaf-sp-verify-flat w-cv1 f-cv1
+                    (list (list "_li0_" h1 "b1" (list '(var "x")) nil))))
+             (not (xa-be-leaf-sp-verify-flat w-cv2 f-cv2
+                    (list (list "_li0_" h1 "b1" (list '(var "x")) nil))))
+             (not (xa-be-leaf-sp-verify-flat w-eb f-eb
+                    (list (list "_li0_" hc "b1" (list '(var "x")) nil)
+                          (list "_li1_" h1 "_li0_e2" (list '(var "_li0_x")) "_lj0_join"))))
+             (not (xa-be-leaf-sp-verify-flat w-c1 f-c1
+                    (list (list "_li" hd "e" (list '(var "x")) "_lj0_join")
+                          (list "_li0_" h1 "e" (list '(var "x")) "_lj0_join"))))
+             (not (xa-be-leaf-sp-verify-flat f-nc f-nc
+                    (list (list 'bail "b2" "e" "bad"))))) t)
+      (list "vf-neg-blk-params-root-and-callee"
+        (and (not (xa-be-leaf-sp-verify-flat w-rp f-rp nil))
+             (not (xa-be-leaf-sp-verify-flat w-cp f-cp
+                    (list (list "_li0_" hp "e" (list '(var "x") '(var "x")) "_lj0_join"))))) t)
+      (list "vf-neg-call-chain-negatives"
+        (and (xa-be-leaf-sp-verify-flat w-c1 f-c1 rc1)
+             (not (xa-be-leaf-sp-verify-flat w-pre f-c1 rc1))
+             (not (xa-be-leaf-sp-verify-flat w-pst f-c1 rc1))
+             (not (xa-be-leaf-sp-verify-flat w-ca f-ca
+                    (list (list "_li0_" h1 "e" (list '(var "z")) "_lj0_join"))))
+             (not (xa-be-leaf-sp-verify-flat w-ca f-ca
+                    (list (list "_li0_" h1 "e" (list '(var "x")) "_lj0_join"))))
+             (not (xa-be-leaf-sp-verify-flat w-at f-at
+                    (list (list "_li0_" h1 "e" (list '(var "k")) "_lj0_join"))))
+             (not (xa-be-leaf-sp-verify-flat w-dt f-dt rc1))
+             (not (xa-be-leaf-sp-verify-flat w-c1 f-c1
+                    (list (list "_li0_" h2 "e" (list '(var "x")) "_lj0_join"))))
+             (not (xa-be-leaf-sp-verify-flat w-c1 f-nc2
+                    (list (list "_li0_" h1 "e" (list '(var "x")) nil))))
+             (not (xa-be-leaf-sp-verify-flat w-jp f-jp rc1))
+             (not (xa-be-leaf-sp-verify-flat w-c1 f-cattr rc1))) t))))
+
+;; Flat verifier part 3: tailcall (cont, ret-guard, ret-ty, callee, args) & bail (callee,
+;; shape, trap, attrs, dup bbn/exp, has-ret) negative controls.
+(def- xa-be-leaf-st-seal-vf-tb ()
+  (let* ((fm-h (xa-be-leaf-std-fm
+                 (cat "(func h0 () -> (val) (block e1 () (= (v val) (h.const (i 7))) (ret v)))"
+                      " (func h1 ((x val)) -> (val) (block e1 ((x val)) (ret x)))"
+                      " (func h2 ((x val)) -> (val) (block e1 ((x val)) (ret x)))"
+                      " (func tr ((x val)) -> (val) (attrs (effects trap noreturn))"
+                      "  (block e1 ((x val)) (trap (sym type))))"
+                      " (func tri ((x val)) -> (i64) (attrs (effects trap noreturn))"
+                      "  (block e1 ((x val)) (trap (sym type))))")))
+         (h0 (get fm-h "h0")) (h1 (get fm-h "h1")) (h2 (get fm-h "h2"))
+         (tr (get fm-h "tr")) (tri (get fm-h "tri"))
+         (w-tc (xa-be-leaf-std-w "(block e ((x val)) (tailcall (sym h1) x))"))
+         (f-tc (xa-be-leaf-std-w
+                 (cat "(block e ((x val)) (jump _li0_e1 x))"
+                      " (block _li0_e1 ((_li0_x val)) (ret _li0_x))")))
+         (w-tr (xa-be-leaf-std-wt "(block e ((x val)) (tailcall (sym tr) x))"))
+         (f-tr (xa-be-leaf-std-wt
+                 (cat "(block e ((x val)) (jump _li0_e1 x))"
+                      " (block _li0_e1 ((_li0_x val)) (trap (sym type)))")))
+         (w-rg (xa-be-leaf-std-w
+                 "(block e ((x val)) (tailcall (sym h1) x (attr ret-guard \"i64\")))"))
+         (w-ti (xa-be-leaf-std-wt "(block e ((x val)) (tailcall (sym tri) x))"))
+         (w-ta (xa-be-leaf-std-w
+                 "(block e ((x val)) (= (k i64) (l.val.bits x)) (tailcall (sym h1) k))"))
+         (f-ta (xa-be-leaf-std-w
+                 (cat "(block e ((x val)) (= (k i64) (l.val.bits x)) (jump _li0_e1 k))"
+                      " (block _li0_e1 ((_li0_x val)) (ret _li0_x))")))
+         (w-tz (xa-be-leaf-st-fn
+                 (cat "(air-module m (func w ((x val) (z val)) -> (val)"
+                      " (block e ((x val) (z val)) (tailcall (sym h1) x))))") "w"))
+         (f-tz (xa-be-leaf-st-fn
+                 (cat "(air-module m (func w ((x val) (z val)) -> (val)"
+                      " (block e ((x val) (z val)) (jump _li0_e1 z))"
+                      " (block _li0_e1 ((_li0_x val)) (ret _li0_x))))") "w"))
+         (be (cat "(block e ((x val)) (= (v i64) (l.val.bits x))"
+                  " (= (c b1) (l.eq v (i 0))) (br c ok b)) (block ok () (ret x)) "))
+         (w-tb (xa-be-leaf-std-wt (cat be "(block b () (tailcall (sym bad) x))")))
+         (w-cb (xa-be-leaf-std-wt
+                 (cat be "(block b () (= (y val) (call (sym bad) x)) (ret y))")))
+         (jb "(block b () (jump _lb0_bail)) ")
+         (bt "(block _lb0_bail () (attrs cold) (trap (str \"bounds\")))")
+         (f-bok (xa-be-leaf-std-wt (cat be jb bt)))
+         (f-bp (xa-be-leaf-std-wt
+                 (cat be jb "(block _lb0_bail ((u val)) (attrs cold)"
+                      " (trap (str \"bounds\")))")))
+         (f-bi (xa-be-leaf-std-wt
+                 (cat be jb "(block _lb0_bail () (attrs cold)"
+                      " (= (u i64) (l.add (i 1) (i 2))) (trap (str \"bounds\")))")))
+         (f-bnc (xa-be-leaf-std-wt (cat be jb "(block _lb0_bail () (trap (str \"bounds\")))")))
+         (f-bnt (xa-be-leaf-st-set-term f-bok "_lb0_bail"
+                  (xa-air-mk-term "badop" (list (list 'imm-str "bounds")) nil nil)))
+         (f-bta (xa-be-leaf-std-wt
+                  (cat be jb "(block _lb0_bail () (attrs cold) (trap (str \"type\")))")))
+         (f-bop (xa-be-leaf-std-wt (cat be "(block b () (br c _lb0_bail ok)) " bt)))
+         (f-ba (xa-be-leaf-std-wt (cat be "(block b () (jump _lb0_bail x)) " bt)))
+         (w-co (xa-be-leaf-std-w (cat be "(block b () (tailcall (sym h0)))")))
+         (f-co (xa-be-leaf-std-w
+                 (cat be "(block b () (br c _li0_e1 ok))"
+                      " (block _li0_e1 () (= (_li0_v val) (h.const (i 7))) (ret _li0_v))")))
+         (f-bta2 (xa-be-leaf-st-set-term f-bok "_lb0_bail"
+                   (xa-air-mk-term "trap" (list (list 'imm-str "bounds")) nil '(("cold")))))
+         (f-bca2 (xa-be-leaf-st-set-term f-bok "b"
+                   (xa-air-mk-term "jump" (list (list 'blk-ref "_lb0_bail" nil))
+                     nil '(("cold")))))
+         (w-bd (xa-be-leaf-std-wt
+                 (cat be "(block b () (br c b1 b2)) (block b1 () (tailcall (sym bad) x))"
+                      " (block b2 () (tailcall (sym bad) x))")))
+         (f-bd (xa-be-leaf-std-wt
+                 (cat be "(block b () (br c b1 b2)) (block b1 () (jump _lb0_bail))"
+                      " (block b2 () (jump _lb0_bail)) " bt)))
+         (w-be (xa-be-leaf-std-wt
+                 (cat be "(block b () (br c b1 _lb0_bail))"
+                      " (block b1 () (tailcall (sym bad) x)) " bt)))
+         (f-be (xa-be-leaf-std-wt
+                 (cat be "(block b () (br c b1 _lb0_bail))"
+                      " (block b1 () (jump _lb0_bail)) " bt)))
+         (w-be2 (xa-be-leaf-std-wt
+                  (cat be "(block b () (br c _lb0_bail b1))"
+                       " (block b1 () (tailcall (sym bad) x)) " bt)))
+         (f-be2 (xa-be-leaf-std-wt
+                  (cat be "(block b () (br c _lb0_bail b1))"
+                       " (block b1 () (jump _lb0_bail)) " bt)))
+         (w-cbe (xa-be-leaf-std-wt
+                  (cat be "(block b () (br c b1 _lb0_bail))"
+                       " (block b1 () (= (y val) (call (sym bad) x)) (ret y)) " bt)))
+         (w-cbe2 (xa-be-leaf-std-wt
+                   (cat be "(block b () (br c _lb0_bail b1))"
+                        " (block b1 () (= (y val) (call (sym bad) x)) (ret y)) " bt)))
+         (w-nr (xa-be-leaf-std-wt "(block e ((x val)) (tailcall (sym bad) x))"))
+         (f-nr (xa-be-leaf-std-wt (cat "(block e ((x val)) (jump _lb0_bail)) " bt)))
+         (brc (list (list 'bail "_lb0_bail" "b" "bad")))
+         (brc2 (list (list 'bail "_lb0_bail" "b" "other"))))
+    (list
+      (list "vf-neg-tailcall-negatives"
+        (and (xa-be-leaf-sp-verify-flat w-tc f-tc
+               (list (list "_li0_" h1 "e" (list '(var "x")) nil)))
+             (not (xa-be-leaf-sp-verify-flat w-tr f-tr
+                    (list (list "_li0_" tr "e" (list '(var "x")) 'no-ret))))
+             (not (xa-be-leaf-sp-verify-flat w-rg f-tc
+                    (list (list "_li0_" h1 "e" (list '(var "x")) nil))))
+             (not (xa-be-leaf-sp-verify-flat w-ti f-tr
+                    (list (list "_li0_" tri "e" (list '(var "x")) nil))))
+             (not (xa-be-leaf-sp-verify-flat w-tc f-tc
+                    (list (list "_li0_" h2 "e" (list '(var "x")) nil))))
+             (not (xa-be-leaf-sp-verify-flat w-ta f-ta
+                    (list (list "_li0_" h1 "e" (list '(var "k")) nil))))
+             (not (xa-be-leaf-sp-verify-flat w-tz f-tz
+                    (list (list "_li0_" h1 "e" (list '(var "z")) nil))))
+             (not (xa-be-leaf-sp-verify-flat w-tz f-tz
+                    (list (list "_li0_" h1 "e" (list '(var "x")) nil))))
+             (not (xa-be-leaf-sp-verify-flat w-co f-co
+                    (list (list "_li0_" h0 "b" nil nil))))) t)
+      (list "vf-neg-bail-shape-dup-and-ret-negatives"
+        (and (xa-be-leaf-sp-verify-flat w-tb f-bok brc)
+             (xa-be-leaf-sp-verify-flat w-cb f-bok brc)
+             (not (xa-be-leaf-sp-verify-flat w-tb f-bok brc2))
+             (not (xa-be-leaf-sp-verify-flat w-cb f-bok brc2))
+             (not (xa-be-leaf-sp-verify-flat w-tb f-bp brc))
+             (not (xa-be-leaf-sp-verify-flat w-tb f-bi brc))
+             (not (xa-be-leaf-sp-verify-flat w-tb f-bnc brc))
+             (not (xa-be-leaf-sp-verify-flat w-tb f-bnt brc))
+             (not (xa-be-leaf-sp-verify-flat w-tb f-bta brc))
+             (not (xa-be-leaf-sp-verify-flat w-tb f-bop brc))
+             (not (xa-be-leaf-sp-verify-flat w-tb f-ba brc))
+             (not (xa-be-leaf-sp-verify-flat w-cb f-ba brc))
+             (not (xa-be-leaf-sp-verify-flat w-tb f-bta2 brc))
+             (not (xa-be-leaf-sp-verify-flat w-tb f-bca2 brc))
+             (not (xa-be-leaf-sp-verify-flat w-bd f-bd
+                    (list (list 'bail "_lb0_bail" "b1" "bad")
+                          (list 'bail "_lb0_bail" "b2" "bad"))))
+             (not (xa-be-leaf-sp-verify-flat w-be f-be
+                    (list (list 'bail "_lb0_bail" "b1" "bad"))))
+             (not (xa-be-leaf-sp-verify-flat w-be2 f-be2
+                    (list (list 'bail "_lb0_bail" "b1" "bad"))))
+             (not (xa-be-leaf-sp-verify-flat w-cbe f-be
+                    (list (list 'bail "_lb0_bail" "b1" "bad"))))
+             (not (xa-be-leaf-sp-verify-flat w-cbe2 f-be2
+                    (list (list 'bail "_lb0_bail" "b1" "bad"))))
+             (not (xa-be-leaf-sp-verify-flat w-nr f-nr
+                    (list (list 'bail "_lb0_bail" "e" "bad"))))) t))))
+
+;; Combined flat-verifier negative control selftest cases.
+(def xa-be-leaf-st-seal-vf-cases ()
+  (xa-append-fast (xa-be-leaf-st-seal-vf-hdr)
+    (xa-append-fast (xa-be-leaf-st-seal-vf-biject)
+      (xa-be-leaf-st-seal-vf-tb))))

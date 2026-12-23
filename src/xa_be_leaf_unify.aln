@@ -2782,3 +2782,191 @@
 
 ;; MIR return-conversion selector of a unified clone: none (`"raw"`) for the uniform `i64`, `"f64"` for `f64`.
 (def xa-be-leaf-clone-ret-ty (lfn) (if (equal (xa-air-fn-rets lfn) (list "f64")) "f64" "raw"))
+
+;;; ============================================================================
+;;; Direct O(S) Flat Splice Expansion & O((E + S) log S) Metadata Indexing
+;;; ============================================================================
+
+;; Build canonical cold splice-bailout block `(block bail-bn () (attrs cold) (trap "bounds"))`.
+(def- xa-be-leaf-sp-bail-blk (bail-bn)
+  (xa-be-leaf-rb-mk bail-bn nil nil
+    (xa-air-mk-term "trap" (list (list 'imm-str "bounds")) nil nil) (list "cold")))
+
+;; Look up reachability map, bail map, and may-ret for helper `nm` from `#(mode tbl loc)`.
+(def xa-be-leaf-sp-info-rblks (info nm)
+  (let ((m (vec-ref info 0)) (tbl (vec-ref info 1)) (loc (vec-ref info 2)))
+    (cond ((eq m 'dag) (vec-ref (get tbl nm) 3))
+          ((and (pairp loc) (has (nth 1 loc) nm)) (get (nth 1 loc) nm))
+          (t (vec-ref (get tbl nm) 7)))))
+(def xa-be-leaf-sp-info-bails (info nm)
+  (let ((m (vec-ref info 0)) (tbl (vec-ref info 1)) (loc (vec-ref info 2)))
+    (cond ((eq m 'dag) nil)
+          ((and (pairp loc) (has (nth 0 loc) nm)) (get (nth 0 loc) nm))
+          (t (vec-ref (get tbl nm) 6)))))
+(def- xa-be-leaf-sp-info-mr (info nm)
+  (let ((m (vec-ref info 0)) (tbl (vec-ref info 1)) (loc (vec-ref info 2)))
+    (cond ((eq m 'dag) (vec-ref (get tbl nm) 2))
+          ((and (pairp loc) (has (nth 2 loc) nm)) (get (nth 2 loc) nm))
+          (t (vec-ref (get tbl nm) 3)))))
+
+;; Build worklist items `(rb fn-nm obn cord pfx cont)` for reachable blocks of `fn`.
+(def- xa-be-leaf-sp-clone-items (fn fn-nm rblks pfx cont)
+  (let ((blks (xa-air-fn-blocks fn)))
+    (xa-be-leaf-sp-clone-items-loop blks 0 (xa-air-v-nblks blks)
+      fn-nm rblks pfx cont (equal pfx "") nil)))
+(def- xa-be-leaf-sp-clone-items-loop (blks b nb fn-nm rblks pfx cont root-p acc)
+  (cond
+    ((fx>= b nb) (reverse acc))
+    ((not (has rblks b))
+     (xa-be-leaf-sp-clone-items-loop blks (fx+ b 1) nb fn-nm rblks pfx cont root-p acc))
+    (t (let* ((blk (xa-air-v-blk-at blks b)) (obn (xa-air-blk-name blk))
+              (is (xa-air-blk-insts blk)) (st (get rblks b))
+              (lim (if (eq st 'full) (xa-air-v-ninsts is) (fx+ (cdr st) 1)))
+              (rb (if root-p
+                    (xa-be-leaf-rb-mk obn (xa-air-blk-params blk)
+                      (xa-be-leaf-rw-insts-list is 0 lim nil)
+                      (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                    (xa-be-leaf-rb-mk (cat pfx obn)
+                      (xa-be-leaf-sp-ren-params (xa-air-blk-params blk) pfx nil)
+                      (xa-be-leaf-sp-ren-insts is 0 lim pfx nil)
+                      (xa-be-leaf-sp-ren-term (xa-air-blk-term blk) pfx cont)
+                      (xa-air-blk-attrs blk)))))
+         (xa-be-leaf-sp-clone-items-loop blks (fx+ b 1) nb fn-nm rblks pfx cont root-p
+           (cons (list rb fn-nm obn 0 pfx cont) acc))))))
+
+;; Direct O(S) top-down flat worklist expansion emitting 1-level `_li<k>_` prefixes.
+(def- xa-be-leaf-sp-flat-wl (wl fm info bk k out recs)
+  (if (null wl) (list (reverse out) k (reverse recs))
+    (let* ((it (car wl)) (b (nth 0 it)) (fnm (nth 1 it)) (obn (nth 2 it))
+           (cord (nth 3 it)) (cpfx (nth 4 it)) (ccont (nth 5 it)) (rest (cdr wl))
+           (bails (xa-be-leaf-sp-info-bails info fnm))
+           (sp (xa-be-leaf-sp-split-call (xa-be-leaf-rb-insts b) nil)))
+      (cond
+        ((not (null sp))
+         (let* ((ci (nth 1 sp)) (as (xa-air-inst-args ci)) (ds (xa-air-inst-dsts ci))
+                (cn (xa-be-leaf-sp-callee-name as))
+                (pk (xa-be-leaf-sp-next-pfx k bk)) (k1 (nth 2 pk)))
+           (if (and (mapp bails) (has bails (cons obn cord)))
+             (let* ((bbn (nth 3 pk))
+                    (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b)
+                           (nth 0 sp) (xa-air-mkt1 "jump" (list 'blk-ref bbn nil)
+                                        (xa-air-inst-src ci) nil)
+                           (xa-be-leaf-rb-attrs b))))
+               (xa-be-leaf-sp-flat-wl rest fm info bk k1
+                 (cons (xa-be-leaf-sp-bail-blk bbn) (cons top out))
+                 (cons (list 'bail bbn (xa-be-leaf-rb-name b) cn) recs)))
+             (let* ((cfn (get fm cn)) (pfx2 (nth 0 pk))
+                    (e0 (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks cfn) 0)))
+                    (hr (xa-be-leaf-sp-info-mr info cn)) (cont2 (if hr (nth 1 pk) 'no-ret))
+                    (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b)
+                           (nth 0 sp) (xa-air-mkt1 "jump"
+                                        (list 'blk-ref (cat pfx2 e0) (cdr as))
+                                        (xa-air-inst-src ci) nil)
+                           (xa-be-leaf-rb-attrs b)))
+                    (cits (xa-be-leaf-sp-clone-items cfn cn
+                            (xa-be-leaf-sp-info-rblks info cn) pfx2 cont2))
+                    (jb (if hr (xa-be-leaf-rb-mk (nth 1 pk) (xa-be-leaf-sp-dsts-params ds nil)
+                                 (nth 2 sp) (xa-be-leaf-rb-term b)
+                                 (if (xa-be-leaf-rw-cold-p b) (list "cold") nil)) nil))
+                    (wl1 (xa-append-fast cits
+                           (if hr (cons (list jb fnm obn (fx+ cord 1) cpfx ccont) rest)
+                             rest))))
+               (xa-be-leaf-sp-flat-wl wl1 fm info bk k1 (cons top out)
+                 (cons (list pfx2 cfn (xa-be-leaf-rb-name b) (cdr as) cont2) recs))))))
+        ((xa-be-leaf-sp-tcall-op-p (xa-be-leaf-rw-top b))
+         (let* ((tm (xa-be-leaf-rb-term b)) (as (xa-air-term-args tm))
+                (cn (xa-be-leaf-sp-callee-name as))
+                (pk (xa-be-leaf-sp-next-pfx k bk)) (k1 (nth 2 pk)))
+           (if (and (mapp bails) (has bails (cons obn -1)))
+             (let* ((bbn (nth 3 pk))
+                    (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b)
+                           (xa-be-leaf-rb-insts b)
+                           (xa-air-mkt1 "jump" (list 'blk-ref bbn nil)
+                             (xa-air-term-src tm) nil)
+                           (xa-be-leaf-rb-attrs b))))
+               (xa-be-leaf-sp-flat-wl rest fm info bk k1
+                 (cons (xa-be-leaf-sp-bail-blk bbn) (cons top out))
+                 (cons (list 'bail bbn (xa-be-leaf-rb-name b) cn) recs)))
+             (let* ((cfn (get fm cn)) (pfx2 (nth 0 pk))
+                    (e0 (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks cfn) 0)))
+                    (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b)
+                           (xa-be-leaf-rb-insts b)
+                           (xa-air-mkt1 "jump" (list 'blk-ref (cat pfx2 e0) (cdr as))
+                             (xa-air-term-src tm) nil)
+                           (xa-be-leaf-rb-attrs b)))
+                    (cits (xa-be-leaf-sp-clone-items cfn cn
+                            (xa-be-leaf-sp-info-rblks info cn) pfx2 ccont)))
+               (xa-be-leaf-sp-flat-wl (xa-append-fast cits rest) fm info bk k1
+                 (cons top out)
+                 (cons (list pfx2 cfn (xa-be-leaf-rb-name b) (cdr as) ccont) recs))))))
+        (t (xa-be-leaf-sp-flat-wl rest fm info bk k (cons b out) recs))))))
+
+;; Expand `root-fn` top-down under `info`, verify in one O(S) pass, return `fn-pre` or nil.
+(def xa-be-leaf-sp-expand-flat (root-fn fm info)
+  (let* ((rnm (str (xa-air-fn-name root-fn)))
+         (bk (xa-be-leaf-sp-collect-bk (list rnm) (put (map) rnm t) fm info (map)))
+         (wl0 (xa-be-leaf-sp-clone-items root-fn rnm
+                (xa-be-leaf-sp-info-rblks info rnm) "" nil))
+         (res (xa-be-leaf-sp-flat-wl wl0 fm info bk 0 nil nil))
+         (f1 (xa-be-leaf-sp-build-fn root-fn (nth 0 res))))
+    (if (xa-be-leaf-sp-verify-flat root-fn f1 (nth 2 res)) f1 nil)))
+
+;; Build `name -> first text symbol offset` HAMT from ObjBundle symbols `defs` in O(S).
+(def xa-be-leaf-md-off-map (defs m)
+  (if (null defs) m
+    (let ((d (car defs)))
+      (xa-be-leaf-md-off-map (cdr defs)
+        (if (and (eq (xa-obj-sym-sec d) 'text) (not (has m (xa-obj-sym-name d))))
+          (put m (xa-obj-sym-name d) (xa-obj-sym-off d)) m)))))
+
+;; Look up text symbol offset in `m`, or -1 when absent (O(1)).
+(def xa-be-leaf-md-off-get (m nm) (if (has m nm) (get m nm) -1))
+
+;; Collect ascending vector of non-dot text symbol offsets across `locals` and `globals`.
+(def- xa-be-leaf-md-text-offs (defs acc)
+  (if (null defs) acc
+    (let ((d (car defs)))
+      (xa-be-leaf-md-text-offs (cdr defs)
+        (if (and (eq (xa-obj-sym-sec d) 'text) (stringp (xa-obj-sym-name d))
+                 (not (xa-obj-dot-lbl-p (xa-obj-sym-name d))))
+          (cons (xa-obj-sym-off d) acc) acc)))))
+(def xa-be-leaf-md-next-vec (locals globals)
+  (xa-air-list-to-vec
+    (xa-obj-elf-sort-ints
+      (xa-be-leaf-md-text-offs globals (xa-be-leaf-md-text-offs locals nil)))))
+
+;; Smallest value > `off` in ascending vector `v[lo..hi)` strictly < `lim`, else `lim`.
+(def xa-be-leaf-md-next-bs (v lo hi off lim)
+  (if (fx>= lo hi)
+    (if (and (fx< lo (vec-len v)) (fx< (vec-ref v lo) lim)) (vec-ref v lo) lim)
+    (let ((mid (fxshr (fx+ lo hi) 1)))
+      (if (fx<= (vec-ref v mid) off)
+        (xa-be-leaf-md-next-bs v (fx+ mid 1) hi off lim)
+        (xa-be-leaf-md-next-bs v lo mid off lim)))))
+
+;; Build `c-sym -> first fast-insts` HAMT from leaf bodies list in O(E).
+(def xa-be-leaf-gm-bmap (bodies m)
+  (if (null bodies) m
+    (let ((c (car (car bodies))))
+      (xa-be-leaf-gm-bmap (cdr bodies) (if (has m c) m (put m c (cdr (car bodies))))))))
+
+;; Stable O(E log E) bottom-up merge sort of leaf gate records by `c_off` (`vec-ref r 2`).
+(def- xa-be-leaf-gm-mmerge (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((fx<= (vec-ref (car a) 2) (vec-ref (car b) 2))
+     (xa-be-leaf-gm-mmerge (cdr a) b (cons (car a) acc)))
+    (t (xa-be-leaf-gm-mmerge a (cdr b) (cons (car b) acc)))))
+(def- xa-be-leaf-gm-mpass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-be-leaf-gm-mpass (cdr (cdr runs))
+         (cons (xa-be-leaf-gm-mmerge (car runs) (car (cdr runs)) nil) acc)))))
+(def- xa-be-leaf-gm-mruns (runs)
+  (cond ((null runs) nil) ((null (cdr runs)) (car runs))
+        (t (xa-be-leaf-gm-mruns (xa-be-leaf-gm-mpass runs nil)))))
+(def- xa-be-leaf-gm-mseed (xs acc)
+  (if (null xs) (reverse acc) (xa-be-leaf-gm-mseed (cdr xs) (cons (list (car xs)) acc))))
+(def xa-be-leaf-gm-msort (rs) (xa-be-leaf-gm-mruns (xa-be-leaf-gm-mseed rs nil)))
