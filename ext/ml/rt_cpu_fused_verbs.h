@@ -1,6 +1,52 @@
 #ifndef ALIEN_ML_RT_CPU_FUSED_VERBS_H
 #define ALIEN_ML_RT_CPU_FUSED_VERBS_H
 
+#ifndef ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES
+#error "ext/ml/rt_cpu_fused_verbs.h requires -DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES + rt_w7_cpufused_*_leaves.o"
+#endif
+
+/* Pinned flat ABI layouts matching ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln. */
+typedef struct {
+    int64_t verb, flags, pool_nt, ld_sz, wpack_fmt;
+    int64_t dt[5], n[5], i[6], f_bits[2];
+} W7VerbReq;
+typedef struct {
+    int64_t err_id, out_dt, out_n, out_zero, par, nblk, chunk, need_bytes, use_heap;
+    int64_t v[15];
+} W7VerbPlan;
+
+#define W7V_PIN_F(S, f, idx) (offsetof(S, f) == (size_t)(idx) * 8u)
+_Static_assert(sizeof(W7VerbReq) == 184 &&
+               W7V_PIN_F(W7VerbReq, verb, 0) && W7V_PIN_F(W7VerbReq, flags, 1) &&
+               W7V_PIN_F(W7VerbReq, pool_nt, 2) && W7V_PIN_F(W7VerbReq, ld_sz, 3) &&
+               W7V_PIN_F(W7VerbReq, wpack_fmt, 4) && W7V_PIN_F(W7VerbReq, dt[0], 5) &&
+               W7V_PIN_F(W7VerbReq, dt[4], 9) && W7V_PIN_F(W7VerbReq, n[0], 10) &&
+               W7V_PIN_F(W7VerbReq, n[4], 14) && W7V_PIN_F(W7VerbReq, i[0], 15) &&
+               W7V_PIN_F(W7VerbReq, i[5], 20) && W7V_PIN_F(W7VerbReq, f_bits[0], 21) &&
+               W7V_PIN_F(W7VerbReq, f_bits[1], 22), "W7VerbReq layout");
+_Static_assert(sizeof(W7VerbPlan) == 192 &&
+               W7V_PIN_F(W7VerbPlan, err_id, 0) && W7V_PIN_F(W7VerbPlan, out_dt, 1) &&
+               W7V_PIN_F(W7VerbPlan, out_n, 2) && W7V_PIN_F(W7VerbPlan, out_zero, 3) &&
+               W7V_PIN_F(W7VerbPlan, par, 4) && W7V_PIN_F(W7VerbPlan, nblk, 5) &&
+               W7V_PIN_F(W7VerbPlan, chunk, 6) && W7V_PIN_F(W7VerbPlan, need_bytes, 7) &&
+               W7V_PIN_F(W7VerbPlan, use_heap, 8) && W7V_PIN_F(W7VerbPlan, v[0], 9) &&
+               W7V_PIN_F(W7VerbPlan, v[14], 23), "W7VerbPlan layout");
+#undef W7V_PIN_F
+_Static_assert(sizeof(long double) == 8 || sizeof(long double) == 16, "long double ABI width");
+_Static_assert(RT_WPACK_F32 == 1 && RT_WPACK_BF16 == 2 && RT_WPACK_Q8 == 3 &&
+               RT_WPACK_Q4 == 4 && RT_WPACK_Q80 == 5 && RT_WPACK_NR == 32,
+               "RT_WPACK enum & panel ABI values");
+
+extern int64_t w7cf_cfo_par_nt(int64_t n, int64_t align, int64_t parallel, int64_t pool_max_t);
+extern int64_t w7cf_verb_index(const uint8_t *s, int64_t s_len);
+extern int64_t w7cf_verb_is_plan(int64_t idx);
+extern int64_t w7cf_is_opt_none(const uint8_t *s, int64_t s_len);
+extern int64_t w7cf_is_str_idle(const uint8_t *s, int64_t s_len);
+extern int64_t w7cf_verb_sig(int64_t idx, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_cfo_plan_verb(const uint8_t *req, int64_t req_len, uint8_t *out, int64_t out_len);
+extern int64_t w7cf_ce_validate_targets(const uint8_t *tgt, int64_t tgt_len, int64_t tdt, int64_t n, int64_t v, int64_t ign);
+extern int64_t w7cf_sdpa_head_seg(int64_t r, int64_t r1, int64_t sq, int64_t sk, int64_t causal, uint8_t *out, int64_t out_len);
+
 /* -------------------------------------------------------------------------
  * Fused CPU Transformer & optimizer verbs (CPU_*).
  *
@@ -106,6 +152,11 @@
 #define RT_CFO_STACK_D 256
 /* RoPE cos/sin entries (f64 slots) kept on the stack: 60 KiB, so the verb's frame stays < 64 KiB. */
 #define RT_CFO_ROPE_STACK_TAB 7680
+_Static_assert(RT_CFO_ELEM_PAR_MIN == 131072 && (int64_t)RT_CFO_SDPA_PAR_WORK == 524288 &&
+               (int64_t)RT_CFO_SDPA_BWD_PAR_WORK == 131072 && RT_CFO_ROWS_PAR_MIN_ROWS == 16 &&
+               (int64_t)RT_CFO_ROWS_PAR_MIN_ELEMS == 131072 && RT_CFO_STACK_SK == 512 &&
+               RT_CFO_STACK_D == 256 && RT_CFO_ROPE_STACK_TAB == 7680,
+               "RT_CFO_* leaf thresholds & stack caps");
 
 /* Shared operand bundle handed to every range kernel; field roles are per verb. */
 typedef struct {
@@ -143,13 +194,9 @@ typedef struct {
 /* Splits [0, n) into balanced align-sized units, one contiguous span per worker. */
 static void rt_cfo_par_task(void *ctx, int tid, int nt) {
     const RtCfoPar *p = (const RtCfoPar *)ctx;
-    int64_t units = (p->n + p->align - 1) / p->align;
-    int64_t base = units / nt, rem = units % nt;
-    int64_t u0 = (int64_t)tid * base + (tid < rem ? tid : rem);
-    int64_t u1 = u0 + base + (tid < rem ? 1 : 0);
-    int64_t i0 = u0 * p->align, i1 = u1 * p->align;
-    if (i1 > p->n) i1 = p->n;
-    if (i0 < i1) p->fn(p->a, tid, i0, i1);
+    int64_t rng[2];
+    if (w7cf_partition_units(p->n, p->align, tid, nt, (uint8_t *)rng, sizeof(rng)))
+        p->fn(p->a, tid, rng[0], rng[1]);
 }
 
 /* Dispatches an explicit thread limit, which SDPA also uses to size scratch. */
@@ -166,11 +213,9 @@ static void rt_cfo_par_run(RtPool *pool, RtCfoRangeFn fn, const RtCfoArgs *a, in
 /* Runs fn over [0, n) inline or on the host pool; tid always stays < RT_POOL_MAX_THREADS. */
 static void rt_cfo_par(RtState *st, RtCfoRangeFn fn, const RtCfoArgs *a, int64_t n,
                        int64_t align, bool parallel) {
-    if (n <= 0) return;
-    if (align < 1) align = 1;
-    int64_t units = (n + align - 1) / align;
-    int nt = !parallel ? 1 : units < RT_POOL_MAX_THREADS ? (int)units : RT_POOL_MAX_THREADS;
-    rt_cfo_par_run(&st->pool, fn, a, n, align, nt);
+    int64_t nt = w7cf_cfo_par_nt(n, align, parallel ? 1 : 0, RT_POOL_MAX_THREADS);
+    if (nt <= 0) return;
+    rt_cfo_par_run(&st->pool, fn, a, n, align < 1 ? 1 : align, (int)nt);
 }
 
 /* -------------------------------------------------------------------------
@@ -2899,19 +2944,13 @@ static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r
                 const float sc_f = (float)a->f0;
                 int64_t r = r0;
                 while (r < r1) {
-                    int64_t bh = r / Sq, i0 = r - bh * Sq;
-                    int64_t i1 = Sq;
-                    if (bh * Sq + i1 > r1) i1 = r1 - bh * Sq;
+                    int64_t seg[4];
+                    if (!w7cf_sdpa_head_seg(r, r1, Sq, Sk, a->causal, (uint8_t *)seg, sizeof(seg))) break;
+                    int64_t bh = seg[0], i0 = seg[1], i1 = seg[2], nkeys = seg[3];
                     const float *Q = (const float *)a->x + bh * Sq * D;
                     const float *K = (const float *)a->y + bh * Sk * D;
                     const float *V = (const float *)a->z + bh * Sk * D;
                     float *O = (float *)a->out + bh * Sq * D;
-                    int64_t nkeys = Sk;
-                    if (a->causal) {
-                        nkeys = i1 + (Sk - Sq);
-                        if (nkeys < 0) nkeys = 0;
-                        if (nkeys > Sk) nkeys = Sk;
-                    }
                     if (nkeys == 0) {
                         memset(O + i0 * D, 0, (size_t)((i1 - i0) * D) * sizeof(float));
                     } else {
@@ -3640,7 +3679,7 @@ static void rt_cfo_ce_bwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1)
 }
 
 /* -------------------------------------------------------------------------
- * Wire parsing and verb handlers
+ * Wire parsing and verb handlers (table-driven via rt_w7_cpufused_verbs_leaves.aln)
  * ------------------------------------------------------------------------- */
 
 typedef struct {
@@ -3664,7 +3703,26 @@ static bool rt_cfo_fail(RtCfoCtx *c, const char *code, const char *msg) {
     return false;
 }
 
-/* Resolves a required host tensor reference at token i. */
+static bool rt_cfo_fail_id(RtCfoCtx *c, int64_t id) {
+    static const char *const msgs[22] = {
+        "", "requires f32 or f64 tensors", "operand dtypes must match",
+        "operand numel does not match shape", "shape overflow",
+        "head dimension D must be positive and even", "base must be positive and finite",
+        "positions must be exactly representable in f64", "flags must be 0 or 1",
+        "SDPA scratch size overflow", "SDPA stats size overflow",
+        "targets must be i32 or i64", "class dimension must be positive",
+        "scalar operand must be a numel-1 f32/f64 tensor", "max_norm must be non-negative",
+        "scales are required exactly for quantized formats", "f32/bf16 packs need an [n, k] f32 weight",
+        "q8_vnni / q8_0 packs need q8_0 weights [n, k] and scales [n]",
+        "q4_g32 packs need q4_g32 weights [n, k/2] and scales [n, k/32]",
+        "quantized packs need k <= 65536", "pack size overflow",
+        "format must be f32, bf16, q8_vnni, q8_0 or q4_g32"
+    };
+    int64_t k = (id >= 1 && id <= 21) ? id : 1;
+    return rt_cfo_fail(c, k == 21 ? "ERR_PARSE" : "ERR_INVALID_ARG", msgs[k]);
+}
+
+/* Resolves a required host tensor reference at token i (also used by rt_cpu_pr1_ops.h). */
 static bool rt_cfo_ref(RtCfoCtx *c, int i, RtSlot **out) {
     RtSlot *s = NULL;
     if (c->direct_slots && i >= 0 && i < c->ntoks && c->direct_slots[i]) {
@@ -3683,43 +3741,17 @@ static bool rt_cfo_ref(RtCfoCtx *c, int i, RtSlot **out) {
     return true;
 }
 
-/* Resolves an optional reference; `0` and `none` mean absent. */
+/* Resolves an optional reference; `0` and `none` mean absent (also used by rt_cpu_pr1_ops.h). */
 static bool rt_cfo_opt_ref(RtCfoCtx *c, int i, RtSlot **out) {
     const char *t = c->toks[i];
-    if (strcmp(t, "0") == 0 || strcmp(t, "none") == 0) {
-        *out = NULL;
-        return true;
-    }
+    if (w7cf_is_opt_none((const uint8_t *)t, (int64_t)strnlen(t, 8))) { *out = NULL; return true; }
     return rt_cfo_ref(c, i, out);
-}
-
-static bool rt_cfo_i64(RtCfoCtx *c, int i, int64_t lo, int64_t *out) {
-    if (!rt_parse_i64(c->toks[i], out)) return rt_cfo_fail(c, "ERR_PARSE", "bad integer argument");
-    if (*out < lo) return rt_cfo_fail(c, "ERR_INVALID_ARG", "integer argument out of range");
-    return true;
 }
 
 static bool rt_cfo_f64(RtCfoCtx *c, int i, double *out) {
     AlienArg v;
     if (!rt_parse_scalar_val(DT_F64, c->toks[i], &v)) return rt_cfo_fail(c, "ERR_PARSE", "bad float argument");
     *out = v.val.f64;
-    return true;
-}
-
-static bool rt_cfo_float_dt(RtCfoCtx *c, const RtSlot *s, RtDtype want) {
-    if (s->dtype != DT_F32 && s->dtype != DT_F64)
-        return rt_cfo_fail(c, "ERR_INVALID_ARG", "requires f32 or f64 tensors");
-    if (s->dtype != want) return rt_cfo_fail(c, "ERR_INVALID_ARG", "operand dtypes must match");
-    return true;
-}
-
-static bool rt_cfo_numel(RtCfoCtx *c, const RtSlot *s, int64_t want) {
-    if (s->numel != want) return rt_cfo_fail(c, "ERR_INVALID_ARG", "operand numel does not match shape");
-    return true;
-}
-
-static bool rt_cfo_mul(RtCfoCtx *c, int64_t x, int64_t y, int64_t *out) {
-    if (__builtin_mul_overflow(x, y, out)) return rt_cfo_fail(c, "ERR_INVALID_ARG", "shape overflow");
     return true;
 }
 
@@ -3734,181 +3766,21 @@ static bool rt_cfo_alloc(RtCfoCtx *c, RtDtype dt, int64_t n, bool zero, RtSlot *
     return true;
 }
 
-/* Reads element 0 of a numel-1 float scalar tensor. */
-static bool rt_cfo_scalar(RtCfoCtx *c, const RtSlot *s, double *out) {
-    if ((s->dtype != DT_F32 && s->dtype != DT_F64) || s->numel != 1)
-        return rt_cfo_fail(c, "ERR_INVALID_ARG", "scalar operand must be a numel-1 f32/f64 tensor");
-    *out = rt_get_f64(s, 0);
-    return true;
-}
-
-static bool rt_cfo_argc(RtCfoCtx *c, int want) {
-    if (c->ntoks != want) {
-        snprintf(c->errcode, 64, "ERR_PARSE");
-        snprintf(c->errbuf, c->errsz, "%s expects %d args", c->toks[0], want - 1);
-        return false;
-    }
-    return true;
-}
-
-static inline bool rt_cfo_rows_par(int64_t rows, int64_t cols) {
-    return rows >= RT_CFO_ROWS_PAR_MIN_ROWS && (double)rows * (double)cols >= RT_CFO_ROWS_PAR_MIN_ELEMS;
-}
-
-/* Normalization family: RMSNORM_FWD/BWD_DX/BWD_DW, LAYERNORM_FWD/BWD_DX. */
-static bool rt_cfo_norm(RtCfoCtx *c, int kind) {
-    /* kind: 0 rms fwd, 1 rms dx, 2 rms dw, 3 ln fwd, 4 ln dx */
-    static const int argc[5] = { 6, 7, 7, 7, 7 };
-    if (!rt_cfo_argc(c, argc[kind])) return false;
-    RtSlot *x = NULL, *dy = NULL, *w = NULL, *b = NULL;
-    int p = 1;
-    if (kind == 1 || kind == 2 || kind == 4) { if (!rt_cfo_ref(c, p++, &dy)) return false; }
-    if (!rt_cfo_ref(c, p++, &x)) return false;
-    if (kind <= 2) { if (!rt_cfo_ref(c, p++, &w)) return false; }
-    else { if (!rt_cfo_opt_ref(c, p++, &w)) return false; }
-    if (kind == 3) { if (!rt_cfo_opt_ref(c, p++, &b)) return false; }
-    int64_t rows = 0, cols = 0, n = 0;
-    double eps = 0.0;
-    if (!rt_cfo_i64(c, p++, 0, &rows) || !rt_cfo_i64(c, p++, 0, &cols) || !rt_cfo_f64(c, p++, &eps)) return false;
-    RtDtype dt = x->dtype;
-    if (!rt_cfo_float_dt(c, x, dt) || !rt_cfo_mul(c, rows, cols, &n) || !rt_cfo_numel(c, x, n)) return false;
-    if (dy && (!rt_cfo_float_dt(c, dy, dt) || !rt_cfo_numel(c, dy, n))) return false;
-    if (w && (!rt_cfo_float_dt(c, w, dt) || !rt_cfo_numel(c, w, cols))) return false;
-    if (b && (!rt_cfo_float_dt(c, b, dt) || !rt_cfo_numel(c, b, cols))) return false;
-    RtCfoArgs a;
-    memset(&a, 0, sizeof(a));
-    a.dt = dt; a.x = x->host_ptr; a.y = dy ? dy->host_ptr : NULL;
-    a.w = w ? w->host_ptr : NULL; a.b = b ? b->host_ptr : NULL;
-    a.rows = rows; a.cols = cols; a.eps = eps;
-    bool par = rt_cfo_rows_par(rows, cols);
-    if (kind == 2 && n == 0) {
-        /* Empty input: dW is cols zeros (rows == 0), or empty (cols == 0); size nothing else. */
-        RtSlot *o = NULL;
-        return rt_cfo_alloc(c, dt, cols, true, &o);
-    }
-    if (kind == 2) {
-        /* Fixed row blocks (independent of the worker count) keep dW bit-deterministic.
-         * Here rows, cols >= 1 and rows * cols == numel, so the block math cannot overflow. */
-        int64_t nblk = (rows - 1) / 32 + 1;
-        if (nblk > 64) nblk = 64;
-        a.chunk = (rows - 1) / nblk + 1;
-        nblk = (rows - 1) / a.chunk + 1;
-        double stack_part[2048];
-        int64_t need = 0, need_bytes = 0;
-        if (!rt_cfo_mul(c, nblk, cols, &need) || !rt_cfo_mul(c, need, (int64_t)sizeof(double), &need_bytes))
-            return false;
-        double *part = need <= 2048 ? stack_part : (double *)malloc((size_t)need_bytes);
-        if (!part) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating dW partials");
-        RtSlot *o = NULL;
-        if (!rt_cfo_alloc(c, dt, cols, false, &o)) {
-            if (part != stack_part) free(part);
-            return false;
-        }
-        a.part = part;
-        rt_cfo_par(c->st, rt_cfo_rms_bwd_dw_k, &a, nblk, 1, par && nblk >= 2);
-        for (int64_t j = 0; j < cols; ++j) {
-            double s = 0.0;
-            for (int64_t bl = 0; bl < nblk; ++bl) s += part[bl * cols + j];
-            if (dt == DT_F32) ((float *)o->host_ptr)[j] = (float)s;
-            else ((double *)o->host_ptr)[j] = s;
-        }
-        if (part != stack_part) free(part);
-        return true;
-    }
-    RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, n, false, &o)) return false;
-    a.out = o->host_ptr;
-    RtCfoRangeFn fn = kind == 0 ? rt_cfo_rms_fwd_k : kind == 1 ? rt_cfo_rms_bwd_dx_k :
-                      kind == 3 ? rt_cfo_ln_fwd_k : rt_cfo_ln_bwd_k;
-    if (cols > 0) rt_cfo_par(c->st, fn, &a, rows, 1, par);
-    return true;
-}
-
-static bool rt_cfo_softmax(RtCfoCtx *c, bool bwd) {
-    if (!rt_cfo_argc(c, bwd ? 5 : 4)) return false;
-    RtSlot *x = NULL, *dy = NULL;
-    int p = 1;
-    if (bwd && !rt_cfo_ref(c, p++, &dy)) return false;
-    if (!rt_cfo_ref(c, p++, &x)) return false;
-    int64_t rows = 0, cols = 0, n = 0;
-    if (!rt_cfo_i64(c, p++, 0, &rows) || !rt_cfo_i64(c, p++, 0, &cols)) return false;
-    RtDtype dt = x->dtype;
-    if (!rt_cfo_float_dt(c, x, dt) || !rt_cfo_mul(c, rows, cols, &n) || !rt_cfo_numel(c, x, n)) return false;
-    if (dy && (!rt_cfo_float_dt(c, dy, dt) || !rt_cfo_numel(c, dy, n))) return false;
-    RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, n, false, &o)) return false;
-    RtCfoArgs a;
-    memset(&a, 0, sizeof(a));
-    a.dt = dt; a.x = x->host_ptr; a.y = dy ? dy->host_ptr : NULL; a.out = o->host_ptr;
-    a.rows = rows; a.cols = cols;
-    if (cols > 0) rt_cfo_par(c->st, bwd ? rt_cfo_softmax_bwd_k : rt_cfo_softmax_fwd_k, &a, rows, 1,
-                             rt_cfo_rows_par(rows, cols));
-    return true;
-}
-
-/* Elementwise family: GELU_TANH_FWD (0), SWIGLU_FWD (1), SWIGLU_BWD_GATE (2), SWIGLU_BWD_UP (3). */
-static bool rt_cfo_elem(RtCfoCtx *c, int kind) {
-    static const int argc[4] = { 2, 3, 4, 3 };
-    if (!rt_cfo_argc(c, argc[kind])) return false;
-    RtSlot *s1 = NULL, *s2 = NULL, *s3 = NULL;
-    if (!rt_cfo_ref(c, 1, &s1)) return false;
-    if (kind >= 1 && !rt_cfo_ref(c, 2, &s2)) return false;
-    if (kind == 2 && !rt_cfo_ref(c, 3, &s3)) return false;
-    RtDtype dt = s1->dtype;
-    int64_t n = s1->numel;
-    if (!rt_cfo_float_dt(c, s1, dt)) return false;
-    if (s2 && (!rt_cfo_float_dt(c, s2, dt) || !rt_cfo_numel(c, s2, n))) return false;
-    if (s3 && (!rt_cfo_float_dt(c, s3, dt) || !rt_cfo_numel(c, s3, n))) return false;
-    RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, n, false, &o)) return false;
-    RtCfoArgs a;
-    memset(&a, 0, sizeof(a));
-    a.dt = dt; a.out = o->host_ptr;
-    RtCfoRangeFn fn = rt_cfo_swiglu_k;
-    if (kind == 0) { a.x = s1->host_ptr; fn = rt_cfo_gelu_k; }
-    else if (kind == 1) { a.B = 0; a.x = s1->host_ptr; a.w = s2->host_ptr; }
-    else if (kind == 2) { a.B = 1; a.y = s1->host_ptr; a.x = s2->host_ptr; a.w = s3->host_ptr; }
-    else { a.B = 2; a.y = s1->host_ptr; a.x = s2->host_ptr; }
-    rt_cfo_par(c->st, fn, &a, n, 64, n >= RT_CFO_ELEM_PAR_MIN);
-    return true;
-}
-
-static bool rt_cfo_rope(RtCfoCtx *c, bool bwd) {
-    if (!rt_cfo_argc(c, 8)) return false;
-    RtSlot *x = NULL;
-    int64_t B = 0, H = 0, S = 0, D = 0, pos = 0, n = 0, bh = 0, rows = 0;
-    double base = 0.0;
-    if (!rt_cfo_ref(c, 1, &x) || !rt_cfo_i64(c, 2, 0, &B) || !rt_cfo_i64(c, 3, 0, &H) ||
-        !rt_cfo_i64(c, 4, 0, &S) || !rt_cfo_i64(c, 5, 1, &D) || !rt_cfo_i64(c, 6, 0, &pos) ||
-        !rt_cfo_f64(c, 7, &base)) return false;
-    if (D % 2 != 0) return rt_cfo_fail(c, "ERR_INVALID_ARG", "head dimension D must be positive and even");
-    if (!isfinite(base) || !(base > 0.0)) return rt_cfo_fail(c, "ERR_INVALID_ARG", "base must be positive and finite");
-    if (pos > INT64_C(9007199254740991) || S > INT64_C(9007199254740992) - pos)
-        return rt_cfo_fail(c, "ERR_INVALID_ARG", "positions must be exactly representable in f64");
-    RtDtype dt = x->dtype;
-    if (!rt_cfo_float_dt(c, x, dt) || !rt_cfo_mul(c, B, H, &bh) || !rt_cfo_mul(c, bh, S, &rows) ||
-        !rt_cfo_mul(c, rows, D, &n) || !rt_cfo_numel(c, x, n)) return false;
-    int64_t half = D / 2, tab = 0;
-    bool phase64 = !(dt != DT_F64 && pos + S <= INT64_C(16777217) &&
-                     base >= 1.1754943508222875e-38 && base <= 3.4028234663852886e38);
-    if (rows > 0 && !rt_cfo_mul(c, S, half, &tab)) return false;
-    /* Typed table storage: [cos | sin] of (S, half) each, f32 or f64 by phase dtype; the stack
-     * table keeps this frame under 64 KiB, larger tables take the heap. */
+static bool rt_cfo_exec_rope(RtCfoCtx *c, RtSlot *x, const int64_t *ia, double base,
+                             const W7VerbPlan *pl, bool bwd) {
+    int64_t S = ia[2], D = ia[3], pos = ia[4];
+    int64_t rows = pl->v[0], half = pl->v[1], tab = pl->v[3];
+    bool phase64 = pl->v[2] != 0, pow2 = pl->v[4] != 0;
     union { float f[RT_CFO_ROPE_STACK_TAB]; double d[RT_CFO_ROPE_STACK_TAB]; } stack_tab;
+    _Static_assert(sizeof(stack_tab.f) / sizeof(stack_tab.f[0]) == 7680 &&
+                   sizeof(stack_tab.d) / sizeof(stack_tab.d[0]) == 7680, "RoPE stack_tab cap");
     void *tb = NULL;
     float *tf = NULL;
     double *td = NULL;
     if (rows > 0) {
-        int64_t cnt = 0, bytes = 0;
-        if (!rt_cfo_mul(c, tab, 2, &cnt) ||
-            !rt_cfo_mul(c, cnt, phase64 ? (int64_t)sizeof(double) : (int64_t)sizeof(float), &bytes)) return false;
-        tb = cnt <= RT_CFO_ROPE_STACK_TAB ? (void *)&stack_tab : malloc((size_t)bytes);
+        tb = pl->use_heap ? malloc((size_t)pl->need_bytes) : (void *)&stack_tab;
         if (!tb) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating RoPE tables");
-        if (phase64) td = (double *)tb;
-        else tf = (float *)tb;
-        /* Mirrors ops.aln rope-tables: exponent idx * (-2/D) (exact for power-of-two D)
-         * or (idx * -2) / D, inv_freq = base^exp, angle = pos * inv_freq. */
-        bool pow2 = (D & (D - 1)) == 0;
+        if (phase64) td = (double *)tb; else tf = (float *)tb;
         for (int64_t k = 0; k < half; ++k) {
             if (!phase64) {
                 float idx = (float)k, bf = (float)base;
@@ -3932,213 +3804,124 @@ static bool rt_cfo_rope(RtCfoCtx *c, bool bwd) {
         }
     }
     RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, n, false, &o)) {
+    if (!rt_cfo_alloc(c, (RtDtype)pl->out_dt, pl->out_n, false, &o)) {
         if (tb && tb != (void *)&stack_tab) free(tb);
         return false;
     }
     RtCfoArgs a;
     memset(&a, 0, sizeof(a));
-    a.dt = dt; a.x = x->host_ptr; a.out = o->host_ptr;
-    a.S = S; a.D = D; a.half = half; a.phase64 = phase64; a.bwd = bwd;
+    a.dt = (RtDtype)pl->out_dt;
+    a.x = x->host_ptr;
+    a.out = o->host_ptr;
+    a.S = S;
+    a.D = D;
+    a.half = half;
+    a.phase64 = phase64;
+    a.bwd = bwd;
     if (tf) { a.ct = tf; a.stab = tf + tab; }
     if (td) { a.ct = td; a.stab = td + tab; }
-    rt_cfo_par(c->st, rt_cfo_rope_k, &a, rows, 1, n >= RT_CFO_ELEM_PAR_MIN);
+    rt_cfo_par(c->st, rt_cfo_rope_k, &a, rows, 1, pl->par != 0);
     if (tb && tb != (void *)&stack_tab) free(tb);
     return true;
 }
 
-/* Resolve the worker count before sizing per-worker scratch. Keep the pool lazy for serial work. */
-static int rt_cfo_sdpa_threads(RtPool *pool, int64_t rows, bool parallel) {
-    if (!parallel || rows < 2) return 1;
-    rt_pool_init(pool);
-    return rows < pool->nthreads ? (int)rows : pool->nthreads;
-}
-
-/* SDPA family: 0 fwd, 1 bwd dq, 2 bwd dk/dv. */
-static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
-    static const int argc[3] = { 10, 12, 13 };
-    if (!rt_cfo_argc(c, argc[kind])) return false;
-    RtSlot *q = NULL, *k = NULL, *v = NULL, *dout = NULL, *ov = NULL;
-    int p = 1;
-    if (kind >= 1 && !rt_cfo_ref(c, p++, &dout)) return false;
-    if (!rt_cfo_ref(c, p++, &q) || !rt_cfo_ref(c, p++, &k) || !rt_cfo_ref(c, p++, &v)) return false;
-    if (kind >= 1 && !rt_cfo_ref(c, p++, &ov)) return false;
-    int64_t BH = 0, Sq = 0, Sk = 0, D = 0, causal = 0, want_v = 0;
-    double scale = 0.0;
-    if (!rt_cfo_i64(c, p++, 0, &BH) || !rt_cfo_i64(c, p++, 0, &Sq) || !rt_cfo_i64(c, p++, 0, &Sk) ||
-        !rt_cfo_i64(c, p++, 0, &D) || !rt_cfo_i64(c, p++, 0, &causal) || !rt_cfo_f64(c, p++, &scale)) return false;
-    if (kind == 2 && !rt_cfo_i64(c, p++, 0, &want_v)) return false;
-    if (causal > 1 || want_v > 1) return rt_cfo_fail(c, "ERR_INVALID_ARG", "flags must be 0 or 1");
-    RtDtype dt = q->dtype;
-    int64_t nq = 0, nk = 0, rq = 0, rk = 0;
-    if (!rt_cfo_float_dt(c, q, dt) || !rt_cfo_float_dt(c, k, dt) || !rt_cfo_float_dt(c, v, dt) ||
-        !rt_cfo_mul(c, BH, Sq, &rq) || !rt_cfo_mul(c, rq, D, &nq) ||
-        !rt_cfo_mul(c, BH, Sk, &rk) || !rt_cfo_mul(c, rk, D, &nk) ||
-        !rt_cfo_numel(c, q, nq) || !rt_cfo_numel(c, k, nk) || !rt_cfo_numel(c, v, nk)) return false;
-    if (dout && (!rt_cfo_float_dt(c, dout, dt) || !rt_cfo_numel(c, dout, nq))) return false;
-    if (ov && (!rt_cfo_float_dt(c, ov, dt) || !rt_cfo_numel(c, ov, nq))) return false;
+static bool rt_cfo_exec_sdpa(RtCfoCtx *c, int kind, RtSlot *const *s, const int64_t *ia,
+                             double scale, const W7VerbPlan *pl) {
+    RtSlot *q = kind == 0 ? s[0] : s[1], *k = kind == 0 ? s[1] : s[2], *v = kind == 0 ? s[2] : s[3];
+    RtSlot *dout = kind >= 1 ? s[0] : NULL, *ov = kind >= 1 ? s[4] : NULL;
+    if (pl->v[2] != 0) { RtSlot *o = NULL; return rt_cfo_alloc(c, (RtDtype)pl->out_dt, pl->out_n, true, &o); }
     RtCfoArgs a;
     memset(&a, 0, sizeof(a));
-    a.dt = dt; a.x = q->host_ptr; a.y = k->host_ptr; a.z = v->host_ptr;
-    a.w = dout ? dout->host_ptr : NULL; a.b = ov ? ov->host_ptr : NULL;
-    a.Sq = Sq; a.Sk = Sk; a.D = D; a.causal = (int)causal; a.want_v = (int)want_v; a.f0 = scale;
-    int64_t out_n = kind == 2 ? nk : nq;
-    if (out_n == 0) {
-        /* Empty output (BH, D, or the output's sequence length is 0): size no scratch. */
-        RtSlot *o = NULL;
-        return rt_cfo_alloc(c, dt, 0, true, &o);
-    }
-    if (rq == 0) {
-        /* dK/dV with no queries: every gradient is zero. */
-        RtSlot *o = NULL;
-        return rt_cfo_alloc(c, dt, out_n, true, &o);
-    }
-    /* From here BH, Sq, D >= 1 and every extent is bounded by an existing tensor's numel. */
-    double work = (double)BH * (double)Sq * (double)Sk * (double)D;
-    RtPool *pool = &c->st->pool;
-    bool par = work >= (kind == 0 ? RT_CFO_SDPA_PAR_WORK : RT_CFO_SDPA_BWD_PAR_WORK);
-    int q_threads = rt_cfo_sdpa_threads(pool, rq, par);
-    int kv_threads = kind == 2 ? rt_cfo_sdpa_threads(pool, rk, par) : 1;
-    /* The KV backward reuses scratch across its two passes, which can use different worker counts. */
-    int n_threads = q_threads > kv_threads ? q_threads : kv_threads;
+    a.dt = (RtDtype)pl->out_dt;
+    a.x = q->host_ptr;
+    a.y = k->host_ptr;
+    a.z = v->host_ptr;
+    a.w = dout ? dout->host_ptr : NULL;
+    a.b = ov ? ov->host_ptr : NULL;
+    a.Sq = ia[1];
+    a.Sk = ia[2];
+    a.D = ia[3];
+    a.causal = (int)ia[4];
+    a.want_v = (int)ia[5];
+    a.f0 = scale;
     /* Per-thread score/accumulator scratch lives on the worker stack unless Sk or D is large. */
-    void *heap = NULL;
-    long double stack_stats[3 * 512];
-    long double *stats = NULL;
+    void *heap = NULL, *f32_stats_heap = NULL;
+    long double stack_stats[3 * 512], *stats = NULL;
     float stack_m[528], stack_inv[528];
     double stack_di[512];
-    void *f32_stats_heap = NULL;
-#if RT_CFO_CAN_AVX512
-    if (rt_cfo_has_avx512() && kind == 0 && dt == DT_F32 && Sk >= 64 && D <= 128 && Sk <= 4096) {
-        int64_t npan = (Sk + 63) >> 6;
-        size_t spt = ((size_t)(npan * 64) * (size_t)(D + 6) * sizeof(float) + 63u) & ~(size_t)63u;
-        void *scr = rt_qd_scratch(c->st, (size_t)q_threads * spt);
-        if (!scr) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA scratch");
-        a.scratch = scr;
-        a.spt = (int64_t)spt;
-    } else
-#endif
-    if (Sk > RT_CFO_STACK_SK || D > RT_CFO_STACK_D) {
-        /* Per thread: Sk probabilities padded to a multiple of 16 keys (8-byte slots; the
-         * forward's four padded f32 rows take 16 bytes per key), then D accumulators of up to
-         * sizeof(long double), each region rounded to 64 bytes. */
-        int64_t pb = 0, ab = 0;
-        size_t bytes = 0;
-        if (__builtin_add_overflow(Sk, 15, &pb) || __builtin_mul_overflow(pb & ~(int64_t)15, kind == 0 ? 16 : 8, &pb) ||
-            __builtin_add_overflow(pb, 63, &pb) ||
-            __builtin_mul_overflow(D, sizeof(long double), &ab) || __builtin_add_overflow(ab, 63, &ab))
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA scratch size overflow");
-        pb &= ~(int64_t)63;
-        ab &= ~(int64_t)63;
-        if (__builtin_add_overflow(pb, ab, &a.spt) || __builtin_mul_overflow(a.spt, n_threads, &bytes))
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA scratch size overflow");
-        a.acc_off = pb;
-        heap = aligned_alloc(64, bytes);
+    _Static_assert(sizeof(stack_stats) / sizeof(stack_stats[0]) == 1536 &&
+                   sizeof(stack_m) / sizeof(stack_m[0]) == 528 &&
+                   sizeof(stack_inv) / sizeof(stack_inv[0]) == 528 &&
+                   sizeof(stack_di) / sizeof(stack_di[0]) == 512, "SDPA stack scratch caps");
+    if (pl->v[6] == 1) {
+        a.scratch = rt_qd_scratch(c->st, (size_t)pl->v[8]);
+        if (!a.scratch) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA scratch");
+        a.spt = pl->v[7];
+    } else if (pl->v[6] == 2) {
+        heap = aligned_alloc(64, (size_t)pl->v[8]);
         if (!heap) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA scratch");
         a.scratch = heap;
+        a.spt = pl->v[7];
+        a.acc_off = pl->v[9];
     }
-    if (kind == 2) {
-        if (dt == DT_F32) {
-            if (rq <= 512) {
-                a.f32_m = stack_m;
-                a.f32_inv = stack_inv;
-                a.f32_di = stack_di;
-            } else {
-                int64_t rq_pad = 0, mb_bytes = 0, di_bytes = 0, total_b = 0;
-                if (__builtin_add_overflow(rq, 15, &rq_pad) ||
-                    __builtin_mul_overflow((rq_pad & ~(int64_t)15), (int64_t)sizeof(float), &mb_bytes) ||
-                    __builtin_add_overflow(mb_bytes, 63, &mb_bytes) ||
-                    __builtin_mul_overflow(rq, (int64_t)sizeof(double), &di_bytes)) {
-                    free(heap);
-                    return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA stats size overflow");
-                }
-                mb_bytes &= ~(int64_t)63;
-                if (__builtin_mul_overflow(mb_bytes, 2, &total_b) ||
-                    __builtin_add_overflow(total_b, di_bytes, &total_b)) {
-                    free(heap);
-                    return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA stats size overflow");
-                }
-                f32_stats_heap = malloc((size_t)total_b);
-                if (!f32_stats_heap) { free(heap); return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA stats"); }
-                a.f32_m = (float *)f32_stats_heap;
-                a.f32_inv = (float *)((char *)f32_stats_heap + mb_bytes);
-                a.f32_di = (double *)((char *)f32_stats_heap + 2 * mb_bytes);
-            }
-        } else {
-            int64_t cnt = 0;
-            size_t bytes = 0;
-            if (__builtin_mul_overflow(rq, 3, &cnt) || __builtin_mul_overflow(cnt, sizeof(long double), &bytes)) {
-                free(heap);
-                return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA stats size overflow");
-            }
-            if (rq <= 512) stats = stack_stats;
-            else stats = (long double *)malloc(bytes);
-            if (!stats) { free(heap); return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA stats"); }
-            a.stats = stats;
-        }
+    if (pl->v[10] == 1) { a.f32_m = stack_m; a.f32_inv = stack_inv; a.f32_di = stack_di; }
+    else if (pl->v[10] == 2) {
+        f32_stats_heap = malloc((size_t)pl->v[12]);
+        if (!f32_stats_heap) { free(heap); return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA stats"); }
+        a.f32_m = (float *)f32_stats_heap;
+        a.f32_inv = (float *)((char *)f32_stats_heap + pl->v[11]);
+        a.f32_di = (double *)((char *)f32_stats_heap + 2 * pl->v[11]);
+    } else if (pl->v[10] == 3) { a.stats = stats = stack_stats; }
+    else if (pl->v[10] == 4) {
+        stats = (long double *)malloc((size_t)pl->v[12]);
+        if (!stats) { free(heap); return rt_cfo_fail(c, "ERR_OOM", "OOM allocating SDPA stats"); }
+        a.stats = stats;
     }
     RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, out_n, true, &o)) {
-        free(heap);
-        free(f32_stats_heap);
+    if (!rt_cfo_alloc(c, (RtDtype)pl->out_dt, pl->out_n, true, &o)) {
+        free(heap); free(f32_stats_heap);
         if (stats && stats != stack_stats) free(stats);
         rt_qd_scratch_trim(c->st);
         return false;
     }
     a.out = o->host_ptr;
-    if (kind == 0) rt_cfo_par_run(pool, rt_cfo_sdpa_fwd_k, &a, rq, 1, q_threads);
-    else if (kind == 1) rt_cfo_par_run(pool, rt_cfo_sdpa_bwd_q_k, &a, rq, 1, q_threads);
+    RtPool *pool = &c->st->pool;
+    if (kind == 0) rt_cfo_par_run(pool, rt_cfo_sdpa_fwd_k, &a, pl->v[0], 1, (int)pl->v[3]);
+    else if (kind == 1) rt_cfo_par_run(pool, rt_cfo_sdpa_bwd_q_k, &a, pl->v[0], 1, (int)pl->v[3]);
     else {
-        rt_cfo_par_run(pool, rt_cfo_sdpa_stats_k, &a, rq, 1, q_threads);
-        rt_cfo_par_run(pool, rt_cfo_sdpa_bwd_kv_k, &a, rk, 1, kv_threads);
+        rt_cfo_par_run(pool, rt_cfo_sdpa_stats_k, &a, pl->v[0], 1, (int)pl->v[3]);
+        rt_cfo_par_run(pool, rt_cfo_sdpa_bwd_kv_k, &a, pl->v[1], 1, (int)pl->v[4]);
     }
-    free(heap);
-    free(f32_stats_heap);
+    free(heap); free(f32_stats_heap);
     if (stats && stats != stack_stats) free(stats);
     rt_qd_scratch_trim(c->st);
     return true;
 }
 
-static bool rt_cfo_ce(RtCfoCtx *c, bool bwd) {
-    if (!rt_cfo_argc(c, bwd ? 7 : 6)) return false;
-    RtSlot *dl = NULL, *lg = NULL, *tg = NULL;
-    int p = 1;
-    if (bwd && !rt_cfo_ref(c, p++, &dl)) return false;
-    if (!rt_cfo_ref(c, p++, &lg) || !rt_cfo_ref(c, p++, &tg)) return false;
-    int64_t N = 0, V = 0, ign = 0, n = 0;
-    if (!rt_cfo_i64(c, p++, 0, &N) || !rt_cfo_i64(c, p++, 0, &V) || !rt_cfo_i64(c, p++, INT64_MIN, &ign)) return false;
-    RtDtype dt = lg->dtype;
-    if (!rt_cfo_float_dt(c, lg, dt) || !rt_cfo_mul(c, N, V, &n) || !rt_cfo_numel(c, lg, n)) return false;
-    if (tg->dtype != DT_I32 && tg->dtype != DT_I64) return rt_cfo_fail(c, "ERR_INVALID_ARG", "targets must be i32 or i64");
-    if (!rt_cfo_numel(c, tg, N)) return false;
-    if (N > 0 && V == 0) return rt_cfo_fail(c, "ERR_INVALID_ARG", "class dimension must be positive");
-    double dloss = 0.0;
-    if (dl && !rt_cfo_scalar(c, dl, &dloss)) return false;
+static bool rt_cfo_exec_ce(RtCfoCtx *c, bool bwd, RtSlot *const *s, const int64_t *ia, const W7VerbPlan *pl) {
+    RtSlot *dl = bwd ? s[0] : NULL, *lg = bwd ? s[1] : s[0], *tg = bwd ? s[2] : s[1];
+    int64_t N = ia[0], V = ia[1], ign = ia[2];
+    int64_t valid = w7cf_ce_validate_targets((const uint8_t *)tg->host_ptr, (int64_t)tg->nbytes,
+                                             (int64_t)tg->dtype, N, V, ign);
+    if (valid < 0) return rt_cfo_fail(c, "ERR_INVALID_ARG", "target index out of range");
     RtCfoArgs a;
     memset(&a, 0, sizeof(a));
-    a.dt = dt; a.x = lg->host_ptr; a.tgt = tg->host_ptr; a.tdt = tg->dtype; a.ignore = ign;
-    a.rows = N; a.cols = V;
-    int64_t valid = 0;
-    for (int64_t i = 0; i < N; ++i) {
-        int64_t t = rt_cfo_target(&a, i);
-        if (t == ign) continue;
-        if (t < 0 || t >= V) return rt_cfo_fail(c, "ERR_INVALID_ARG", "target index out of range");
-        ++valid;
-    }
-    bool par = rt_cfo_rows_par(N, V);
+    a.dt = (RtDtype)pl->out_dt;
+    a.x = lg->host_ptr;
+    a.tgt = tg->host_ptr;
+    a.tdt = tg->dtype;
+    a.ignore = ign;
+    a.rows = N;
+    a.cols = V;
     if (!bwd) {
         long double stack_part[1024];
-        int64_t pbytes = 0;
-        if (!rt_cfo_mul(c, N, (int64_t)sizeof(long double), &pbytes)) return false;
-        long double *part = N <= 1024 ? stack_part : (long double *)malloc((size_t)pbytes);
+        _Static_assert(sizeof(stack_part) / sizeof(stack_part[0]) == 1024, "CE stack_part cap");
+        long double *part = pl->use_heap ? (long double *)malloc((size_t)pl->need_bytes) : stack_part;
         if (!part) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating CE partials");
         RtSlot *o = NULL;
-        if (!rt_cfo_alloc(c, dt, 1, false, &o)) {
-            if (part != stack_part) free(part);
-            return false;
-        }
+        if (!rt_cfo_alloc(c, a.dt, 1, false, &o)) { if (part != stack_part) free(part); return false; }
         a.lpart = part;
-        rt_cfo_par(c->st, rt_cfo_ce_fwd_k, &a, N, 1, par);
+        rt_cfo_par(c->st, rt_cfo_ce_fwd_k, &a, N, 1, pl->par != 0);
         /* Row losses and their sum stay in long double (range far beyond DBL_MAX), so finite
          * means such as 11 rows of DBL_MAX or (2 * DBL_MAX + 0) / 2 round once, at the end. */
         long double total = 0.0L, lo = INFINITY, hi = -INFINITY;
@@ -4146,280 +3929,267 @@ static bool rt_cfo_ce(RtCfoCtx *c, bool bwd) {
         for (int64_t i = 0; i < N; ++i) {
             total += part[i];
             if (rt_cfo_target(&a, i) == ign) continue;
-            if (!isfinite(part[i])) {
-                all_finite = false;
-            } else {
-                if (part[i] < lo) lo = part[i];
-                if (part[i] > hi) hi = part[i];
-            }
+            if (!isfinite(part[i])) all_finite = false;
+            else { if (part[i] < lo) lo = part[i]; if (part[i] > hi) hi = part[i]; }
         }
         long double loss = valid > 0 ? total / (long double)valid : 0.0L;
         /* A mean of finite rows lies in [min, max]; clamp away the division's rounding. */
-        if (valid > 0 && all_finite && isfinite(loss)) {
-            if (loss < lo) loss = lo;
-            if (loss > hi) loss = hi;
-        }
-        if (dt == DT_F32) ((float *)o->host_ptr)[0] = (float)loss;
+        if (valid > 0 && all_finite && isfinite(loss)) { if (loss < lo) loss = lo; if (loss > hi) loss = hi; }
+        if (a.dt == DT_F32) ((float *)o->host_ptr)[0] = (float)loss;
         else ((double *)o->host_ptr)[0] = (double)loss;
         if (part != stack_part) free(part);
         return true;
     }
     RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, n, valid == 0, &o)) return false;
+    if (!rt_cfo_alloc(c, a.dt, pl->out_n, valid == 0, &o)) return false;
     if (valid == 0) return true;
     a.out = o->host_ptr;
-    a.f0 = dloss / (double)valid;
-    rt_cfo_par(c->st, rt_cfo_ce_bwd_k, &a, N, 1, par);
+    a.f0 = rt_get_f64(dl, 0) / (double)valid;
+    rt_cfo_par(c->st, rt_cfo_ce_bwd_k, &a, N, 1, pl->par != 0);
     return true;
 }
 
-static bool rt_cfo_linear(RtCfoCtx *c) {
-    if (!rt_cfo_argc(c, 7)) return false;
-    RtSlot *x = NULL, *w = NULL, *b = NULL;
-    int64_t M = 0, N = 0, K = 0, mk = 0, nk = 0, mn = 0;
-    if (!rt_cfo_ref(c, 1, &x) || !rt_cfo_ref(c, 2, &w) || !rt_cfo_opt_ref(c, 3, &b) ||
-        !rt_cfo_i64(c, 4, 0, &M) || !rt_cfo_i64(c, 5, 0, &N) || !rt_cfo_i64(c, 6, 0, &K)) return false;
-    RtDtype dt = x->dtype;
-    if (!rt_cfo_float_dt(c, x, dt) || !rt_cfo_float_dt(c, w, dt) ||
-        !rt_cfo_mul(c, M, K, &mk) || !rt_cfo_mul(c, N, K, &nk) || !rt_cfo_mul(c, M, N, &mn) ||
-        !rt_cfo_numel(c, x, mk) || !rt_cfo_numel(c, w, nk)) return false;
-    if (b && (!rt_cfo_float_dt(c, b, dt) || !rt_cfo_numel(c, b, N))) return false;
-    /* The f32 GEMM kernels overwrite C; the f64 kernels accumulate into zeroed C. */
-    bool zero = mn == 0 || K == 0 || dt != DT_F32;
-    RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, mn, zero, &o)) return false;
-    if (mn == 0) return true;
-#if defined(__AVX512F__)
-    if (dt == DT_F32 && K > 0 && rt_gemm2_f32_covers(M, N, K, false, true)) {
-        rt_gemm2_f32_batched(c->st, (const float *)x->host_ptr, (const float *)w->host_ptr,
-                             b ? (const float *)b->host_ptr : NULL, (float *)o->host_ptr,
-                             1, M, N, K, mk, nk, mn, false, true);
+static bool rt_cfo_exec_core(RtCfoCtx *c, int idx) {
+    uint8_t sig[16];
+    if (!w7cf_verb_sig(idx, sig, sizeof(sig))) return false;
+    if (c->ntoks < (int)sig[0] || c->ntoks > (int)sig[1]) {
+        snprintf(c->errcode, 64, "ERR_PARSE");
+        snprintf(c->errbuf, c->errsz, "%s expects %d args", c->toks[0], (int)sig[0] - 1);
+        return false;
+    }
+    RtSlot *s[5] = { NULL, NULL, NULL, NULL, NULL };
+    int64_t ia[6] = { 0, 0, 0, 0, 0, 0 }, wpack_fmt = 0;
+    double fa[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+    int ns = 0, ni = 0, nf = 0;
+    for (int t = 1; t < c->ntoks; ++t) {
+        uint8_t role = sig[4 + (t - 1)];
+        if (role == 1) { if (!rt_cfo_ref(c, t, &s[ns++])) return false; }
+        else if (role == 2) { if (!rt_cfo_opt_ref(c, t, &s[ns++])) return false; }
+        else if (role >= 3 && role <= 5) {
+            int64_t v = 0, lo = role == 3 ? 0 : (role == 4 ? 1 : INT64_MIN);
+            if (!rt_parse_i64(c->toks[t], &v)) return rt_cfo_fail(c, "ERR_PARSE", "bad integer argument");
+            if (v < lo) return rt_cfo_fail(c, "ERR_INVALID_ARG", "integer argument out of range");
+            ia[ni++] = v;
+        } else if (role == 6) {
+            if (!rt_cfo_f64(c, t, &fa[nf++])) return false;
+        } else if (role == 7 && t == 1) {
+            if (idx == 23) {
+                wpack_fmt = w7cf_wpack_parse_fmt((const uint8_t *)c->toks[1], (int64_t)strnlen(c->toks[1], 16));
+                if (wpack_fmt == 0) return rt_cfo_fail_id(c, 21);
+            } else if (idx == 24) {
+                if (!w7cf_is_str_idle((const uint8_t *)c->toks[1], (int64_t)strnlen(c->toks[1], 8)))
+                    return rt_cfo_fail(c, "ERR_PARSE", "mode must be idle");
+            }
+        }
+    }
+    /* CPU_POOL_PIN idle: pins the session pool to its most idle CPUs (rt_cpu_fused_ops.h) and returns
+     * an i64 tensor of the CPU each pool tid runs on (-1 where pinning failed; empty when unavailable). */
+    if (idx == 24) {
+        int64_t cpus[RT_POOL_MAX_THREADS];
+        int nt = rt_pool_pin_idle(c->st, cpus, RT_POOL_MAX_THREADS);
+        RtSlot *o = NULL;
+        if (!rt_cfo_alloc(c, DT_I64, nt, false, &o)) return false;
+        if (nt > 0) memcpy(o->host_ptr, cpus, (size_t)nt * sizeof(int64_t));
         return true;
     }
-#endif
-    if (K > 0) rt_gemm_dispatch(c->st, dt, x->host_ptr, w->host_ptr, o->host_ptr, M, N, K, false, true);
-    if (b) {
-        RtCfoArgs a;
-        memset(&a, 0, sizeof(a));
-        a.dt = dt; a.out = o->host_ptr; a.b = b->host_ptr; a.cols = N;
-        rt_cfo_par(c->st, rt_cfo_bias_k, &a, M, 1, M >= 4 && mn >= RT_CFO_ELEM_PAR_MIN);
+    /* CPU_QD_PACK_FILE fmt path offset n k heads sc_slot: single-pass mmap-backed GGUF tensor pack. */
+    if (idx == 25)
+        return rt_qd_op_pack_file(c->st, c->toks[1], c->toks[2], ia[0], ia[1], ia[2], ia[3], s[0],
+                                  c->out_h, c->errcode, c->errbuf, c->errsz);
+    /* CPU_LLAMA_VERIFY_F32 desc_i64 meta_i32 kv_i64 M [strict]: fused persistent-pool M-token FP32
+     * verification. strict = 1 fails with WPACK_ACTIVE when a projection or lm_head weight has a non-f32
+     * CPU_WPACK, so a caller standing in for the plan decode never reads raw rows the plan would not. */
+    if (idx == 26) {
+        if (ia[1] > 1) return rt_op_err(c->errcode, c->errbuf, c->errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 strict must be 0 or 1");
+        return rt_op_llama_verify_f32(c->st, s[0], s[1], s[2], ia[0], ia[1] == 1, c->out_h, c->errcode, c->errbuf, c->errsz);
     }
-    return true;
-}
+    /* CPU_LLAMA_SPEC_RUN packed_desc meta k_draft max_new: single-RPC speculative decode loop. */
+    if (idx == 27)
+        return rt_op_llama_spec_run(c->st, s[0], s[1], ia[0], ia[1], c->out_h, c->errcode, c->errbuf, c->errsz);
 
-static bool rt_cfo_sum_sq(RtCfoCtx *c) {
-    if (!rt_cfo_argc(c, 2)) return false;
-    RtSlot *x = NULL;
-    if (!rt_cfo_ref(c, 1, &x) || !rt_cfo_float_dt(c, x, x->dtype)) return false;
-    int64_t n = x->numel;
-    int64_t chunk = 8192;
-    if ((n + chunk - 1) / chunk > 4096) chunk = (((n + 4095) / 4096) + 15) & ~(int64_t)15;
-    int64_t nch = (n + chunk - 1) / chunk;
-    double stack_part[512];
-    double *part = nch <= 512 ? stack_part : (double *)malloc((size_t)nch * sizeof(double));
-    if (!part) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating sum partials");
-    RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, DT_F64, 1, false, &o)) {
-        if (part != stack_part) free(part);
-        return false;
+    W7VerbReq req;
+    memset(&req, 0, sizeof(req));
+    req.verb = idx;
+    req.flags = (rt_cfo_has_avx512() ? 1LL : 0);
+    for (int k = 0; k < 5; ++k) {
+        if (s[k]) { req.flags |= (1LL << (1 + k)); req.dt[k] = (int64_t)s[k]->dtype; req.n[k] = s[k]->numel; }
     }
-    RtCfoArgs a;
-    memset(&a, 0, sizeof(a));
-    a.dt = x->dtype; a.x = x->host_ptr; a.rows = n; a.chunk = chunk; a.part = part;
-    rt_cfo_par(c->st, rt_cfo_sumsq_k, &a, nch, 1, n >= 4 * RT_CFO_ELEM_PAR_MIN);
-    double s = 0.0;
-    for (int64_t i = 0; i < nch; ++i) s += part[i];
-    ((double *)o->host_ptr)[0] = s;
-    if (part != stack_part) free(part);
-    return true;
-}
-
-/* ADAMW_M (second = false) / ADAMW_V (second = true). */
-static bool rt_cfo_adam_mv(RtCfoCtx *c, bool second) {
-    if (!rt_cfo_argc(c, 6)) return false;
-    RtSlot *mv = NULL, *g = NULL, *nrm = NULL;
-    double max_norm = 0.0, beta = 0.0, norm = 0.0;
-    if (!rt_cfo_ref(c, 1, &mv) || !rt_cfo_ref(c, 2, &g) || !rt_cfo_opt_ref(c, 3, &nrm) ||
-        !rt_cfo_f64(c, 4, &max_norm) || !rt_cfo_f64(c, 5, &beta)) return false;
-    RtDtype dt = g->dtype;
-    if (!rt_cfo_float_dt(c, g, dt) || !rt_cfo_float_dt(c, mv, dt) || !rt_cfo_numel(c, mv, g->numel)) return false;
-    RtCfoArgs a;
-    memset(&a, 0, sizeof(a));
-    if (nrm) {
-        if (!rt_cfo_scalar(c, nrm, &norm)) return false;
-        if (!(max_norm >= 0.0)) return rt_cfo_fail(c, "ERR_INVALID_ARG", "max_norm must be non-negative");
-        /* optim.aln scale-grad-tree: +Inf max_norm means no clipping (coef=1.0), else min(1, max/(norm+1e-6)). */
-        if (isfinite(max_norm)) {
-            double r = max_norm / (norm + 1e-6);
-            a.f1 = isnan(r) ? r : (r < 1.0 ? r : 1.0);
-        } else {
-            a.f1 = 1.0;
+    req.pool_nt = c->st->pool.initialized ? c->st->pool.nthreads : RT_POOL_MAX_THREADS;
+    req.ld_sz = (int64_t)sizeof(long double);
+    req.wpack_fmt = wpack_fmt;
+    memcpy(req.i, ia, sizeof(req.i));
+    memcpy(&req.f_bits[0], &fa[0], 8);
+    memcpy(&req.f_bits[1], &fa[1], 8);
+    W7VerbPlan pl;
+    int64_t ec = w7cf_cfo_plan_verb((const uint8_t *)&req, sizeof(req), (uint8_t *)&pl, sizeof(pl));
+    if (ec != 0) return rt_cfo_fail_id(c, ec);
+    /* Keep the pool lazy: initialize only after SDPA validates and selects parallel execution. */
+    if (idx >= 13 && idx <= 15 && pl.v[2] == 0 && (pl.v[3] > 1 || pl.v[4] > 1) && !c->st->pool.initialized) {
+        rt_pool_init(&c->st->pool);
+        if (c->st->pool.nthreads != req.pool_nt) {
+            req.pool_nt = c->st->pool.nthreads;
+            ec = w7cf_cfo_plan_verb((const uint8_t *)&req, sizeof(req), (uint8_t *)&pl, sizeof(pl));
+            if (ec != 0) return rt_cfo_fail_id(c, ec);
         }
-        a.f2 = 1.0;
     }
-    RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, g->numel, false, &o)) return false;
-    a.dt = dt; a.x = mv->host_ptr; a.y = g->host_ptr; a.out = o->host_ptr;
-    a.B = second ? 1 : 0; a.f0 = beta;
-    rt_cfo_par(c->st, rt_cfo_adam_mv_k, &a, g->numel, 64, g->numel >= RT_CFO_ELEM_PAR_MIN);
-    return true;
-}
 
-static bool rt_cfo_adam_param(RtCfoCtx *c) {
-    if (!rt_cfo_argc(c, 9)) return false;
-    RtSlot *p = NULL, *m = NULL, *v = NULL;
-    double f[5];
-    if (!rt_cfo_ref(c, 1, &p) || !rt_cfo_ref(c, 2, &m) || !rt_cfo_ref(c, 3, &v)) return false;
-    for (int i = 0; i < 5; ++i) if (!rt_cfo_f64(c, 4 + i, &f[i])) return false;
-    RtDtype dt = p->dtype;
-    int64_t n = p->numel;
-    if (!rt_cfo_float_dt(c, p, dt) || !rt_cfo_float_dt(c, m, dt) || !rt_cfo_float_dt(c, v, dt) ||
-        !rt_cfo_numel(c, m, n) || !rt_cfo_numel(c, v, n)) return false;
-    RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, dt, n, false, &o)) return false;
+    if (idx == 11 || idx == 12) return rt_cfo_exec_rope(c, s[0], ia, fa[0], &pl, idx == 12);
+    if (idx >= 13 && idx <= 15) return rt_cfo_exec_sdpa(c, idx - 13, s, ia, fa[0], &pl);
+    if (idx == 16 || idx == 17) return rt_cfo_exec_ce(c, idx == 17, s, ia, &pl);
+    /* CPU_WPACK fmt w s|0 n k: builds a resident inference repack of weight w ([n, k] f32 for fmt
+     * f32 / bf16; q8_0-packed u8 + f32 scales s for q8_vnni / q8_0; q4_g32-packed u8 + scales for q4_g32),
+     * registers it against w (rt_gemm.h), and returns it as a fresh u8 handle owned by the caller:
+     * freeing that handle unregisters the pack. Fails with ERR_UNSUPPORTED when this build or CPU
+     * lacks the format's kernels, so callers never silently get a different precision. */
+    if (idx == 23) {
+        int fmt = (int)pl.v[0];
+        int64_t n = ia[0], k = ia[1];
+        RtSlot *o = NULL;
+        if (!rt_cfo_alloc(c, DT_U8, pl.out_n, false, &o)) return false;
+        uint8_t *dst = (uint8_t *)o->host_ptr;
+        bool built = fmt == RT_WPACK_F32 ? rt_wpack_build_f32(c->st, (const float *)s[0]->host_ptr, dst, n, k)
+                   : fmt == RT_WPACK_BF16 ? rt_wpack_build_bf16(c->st, (const float *)s[0]->host_ptr, dst, n, k)
+                   : fmt == RT_WPACK_Q80 ? rt_wpack_build_q80(c->st, (const uint8_t *)s[0]->host_ptr, dst, n, k)
+                   : rt_wpack_build_q(c->st, (const uint8_t *)s[0]->host_ptr, (const float *)s[1]->host_ptr,
+                                      dst, n, k, fmt == RT_WPACK_Q4);
+        if (!built) return rt_cfo_fail(c, "ERR_UNSUPPORTED", "this build or CPU lacks the packed kernels for this format");
+        if (!rt_wpack_register(c->st, rt_wpack_slot_handle(c->st, s[0]), s[0]->host_ptr, s[1], *c->out_h, fmt, n, k))
+            return rt_cfo_fail(c, "ERR_OOM", "weight pack registry is full");
+        return true;
+    }
+
     RtCfoArgs a;
     memset(&a, 0, sizeof(a));
-    a.dt = dt; a.x = p->host_ptr; a.y = m->host_ptr; a.z = v->host_ptr; a.out = o->host_ptr;
-    a.f0 = f[0]; a.f1 = f[1]; a.f2 = f[2]; a.f3 = f[3]; a.f4 = f[4];
-    rt_cfo_par(c->st, rt_cfo_adam_p_k, &a, n, 64, n >= RT_CFO_ELEM_PAR_MIN);
-    return true;
-}
-
-/* CPU_WPACK fmt w s|0 n k: builds a resident inference repack of weight w ([n, k] f32 for fmt
- * f32 / bf16; q8_0-packed u8 + f32 scales s for q8_vnni / q8_0; q4_g32-packed u8 + scales for q4_g32),
- * registers it against w (rt_gemm.h), and returns it as a fresh u8 handle owned by the caller:
- * freeing that handle unregisters the pack. Fails with ERR_UNSUPPORTED when this build or CPU
- * lacks the format's kernels, so callers never silently get a different precision. */
-static bool rt_cfo_wpack(RtCfoCtx *c) {
-    if (!rt_cfo_argc(c, 6)) return false;
-    const char *f = c->toks[1];
-    int fmt = strcmp(f, "f32") == 0 ? RT_WPACK_F32 : strcmp(f, "bf16") == 0 ? RT_WPACK_BF16
-            : strcmp(f, "q8_vnni") == 0 ? RT_WPACK_Q8 : strcmp(f, "q4_g32") == 0 ? RT_WPACK_Q4
-            : strcmp(f, "q8_0") == 0 ? RT_WPACK_Q80 : 0;
-    if (fmt == 0) return rt_cfo_fail(c, "ERR_PARSE", "format must be f32, bf16, q8_vnni, q8_0 or q4_g32");
-    RtSlot *w = NULL, *s = NULL;
-    int64_t n = 0, k = 0, nk = 0, bytes = 0;
-    if (!rt_cfo_ref(c, 2, &w) || !rt_cfo_opt_ref(c, 3, &s) || !rt_cfo_i64(c, 4, 1, &n) ||
-        !rt_cfo_i64(c, 5, 1, &k) || !rt_cfo_mul(c, n, k, &nk)) return false;
-    bool quant = fmt == RT_WPACK_Q8 || fmt == RT_WPACK_Q4 || fmt == RT_WPACK_Q80;
-    if (quant != (s != NULL)) return rt_cfo_fail(c, "ERR_INVALID_ARG", "scales are required exactly for quantized formats");
-    if (!quant && (w->dtype != DT_F32 || w->numel != nk))
-        return rt_cfo_fail(c, "ERR_INVALID_ARG", "f32/bf16 packs need an [n, k] f32 weight");
-    if ((fmt == RT_WPACK_Q8 || fmt == RT_WPACK_Q80) && (w->dtype != DT_U8 || w->numel != nk || s->dtype != DT_F32 || s->numel != n))
-        return rt_cfo_fail(c, "ERR_INVALID_ARG", "q8_vnni / q8_0 packs need q8_0 weights [n, k] and scales [n]");
-    if (fmt == RT_WPACK_Q4 && ((k % 32) != 0 || w->dtype != DT_U8 || w->numel != nk / 2 ||
-                               s->dtype != DT_F32 || s->numel != nk / 32))
-        return rt_cfo_fail(c, "ERR_INVALID_ARG", "q4_g32 packs need q4_g32 weights [n, k/2] and scales [n, k/32]");
-    if (quant && k > 65536) return rt_cfo_fail(c, "ERR_INVALID_ARG", "quantized packs need k <= 65536");
-    bool sized = fmt == RT_WPACK_F32 ? rt_wpack_f32_bytes(n, k, &bytes)
-               : fmt == RT_WPACK_BF16 ? rt_wpack_bf16_bytes(n, k, &bytes)
-               : fmt == RT_WPACK_Q8 ? rt_wpack_q8_bytes(n, k, &bytes)
-               : fmt == RT_WPACK_Q80 ? rt_wpack_q80_bytes(n, k, &bytes) : rt_wpack_q4_bytes(n, k, &bytes);
-    if (!sized) return rt_cfo_fail(c, "ERR_INVALID_ARG", "pack size overflow");
+    a.dt = (RtDtype)pl.out_dt;
+    if (idx == 2 && pl.out_zero == 0) {
+        double stack_part[2048];
+        _Static_assert(sizeof(stack_part) / sizeof(stack_part[0]) == 2048, "RMSNorm dW stack_part cap");
+        double *part = pl.use_heap ? (double *)malloc((size_t)pl.need_bytes) : stack_part;
+        if (!part) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating dW partials");
+        RtSlot *o = NULL;
+        if (!rt_cfo_alloc(c, a.dt, pl.out_n, false, &o)) { if (part != stack_part) free(part); return false; }
+        a.y = s[0]->host_ptr;
+        a.x = s[1]->host_ptr;
+        a.w = s[2]->host_ptr;
+        a.rows = ia[0];
+        a.cols = ia[1];
+        a.eps = fa[0];
+        a.chunk = pl.chunk;
+        a.part = part;
+        rt_cfo_par(c->st, rt_cfo_rms_bwd_dw_k, &a, pl.nblk, 1, pl.par && pl.nblk >= 2);
+        for (int64_t j = 0; j < ia[1]; ++j) {
+            double sum = 0.0;
+            for (int64_t bl = 0; bl < pl.nblk; ++bl) sum += part[bl * ia[1] + j];
+            if (a.dt == DT_F32) ((float *)o->host_ptr)[j] = (float)sum; else ((double *)o->host_ptr)[j] = sum;
+        }
+        if (part != stack_part) free(part);
+        return true;
+    }
+    if (idx == 19) {
+        double stack_part[512];
+        _Static_assert(sizeof(stack_part) / sizeof(stack_part[0]) == 512, "SumSq stack_part cap");
+        double *part = pl.use_heap ? (double *)malloc((size_t)pl.need_bytes) : stack_part;
+        if (!part) return rt_cfo_fail(c, "ERR_OOM", "OOM allocating sum partials");
+        RtSlot *o = NULL;
+        if (!rt_cfo_alloc(c, DT_F64, 1, false, &o)) { if (part != stack_part) free(part); return false; }
+        a.dt = s[0]->dtype;
+        a.x = s[0]->host_ptr;
+        a.rows = s[0]->numel;
+        a.chunk = pl.chunk;
+        a.part = part;
+        rt_cfo_par(c->st, rt_cfo_sumsq_k, &a, pl.nblk, 1, pl.par != 0);
+        double sum = 0.0;
+        for (int64_t i = 0; i < pl.nblk; ++i) sum += part[i];
+        ((double *)o->host_ptr)[0] = sum;
+        if (part != stack_part) free(part);
+        return true;
+    }
     RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, DT_U8, bytes, false, &o)) return false;
-    uint8_t *dst = (uint8_t *)o->host_ptr;
-    bool built = fmt == RT_WPACK_F32 ? rt_wpack_build_f32(c->st, (const float *)w->host_ptr, dst, n, k)
-               : fmt == RT_WPACK_BF16 ? rt_wpack_build_bf16(c->st, (const float *)w->host_ptr, dst, n, k)
-               : fmt == RT_WPACK_Q80 ? rt_wpack_build_q80(c->st, (const uint8_t *)w->host_ptr, dst, n, k)
-               : rt_wpack_build_q(c->st, (const uint8_t *)w->host_ptr, (const float *)s->host_ptr, dst, n, k,
-                                  fmt == RT_WPACK_Q4);
-    if (!built) return rt_cfo_fail(c, "ERR_UNSUPPORTED", "this build or CPU lacks the packed kernels for this format");
-    if (!rt_wpack_register(c->st, rt_wpack_slot_handle(c->st, w), w->host_ptr, s,
-                           *c->out_h, fmt, n, k))
-        return rt_cfo_fail(c, "ERR_OOM", "weight pack registry is full");
+    if (!rt_cfo_alloc(c, a.dt, pl.out_n, pl.out_zero != 0, &o)) return false;
+    a.out = o->host_ptr;
+    if (idx == 2) return true;
+    if (idx <= 6) {
+        bool has_dy = (idx == 1 || idx == 4 || idx == 6);
+        a.y = has_dy ? s[0]->host_ptr : NULL;
+        a.x = (has_dy ? s[1] : s[0])->host_ptr;
+        a.w = idx <= 4 ? ((has_dy ? s[2] : s[1]) ? (has_dy ? s[2] : s[1])->host_ptr : NULL) : NULL;
+        a.b = (idx == 3 && s[2]) ? s[2]->host_ptr : NULL;
+        a.rows = ia[0];
+        a.cols = ia[1];
+        a.eps = fa[0];
+        static const RtCfoRangeFn fns[7] = {
+            rt_cfo_rms_fwd_k, rt_cfo_rms_bwd_dx_k, NULL, rt_cfo_ln_fwd_k,
+            rt_cfo_ln_bwd_k, rt_cfo_softmax_fwd_k, rt_cfo_softmax_bwd_k
+        };
+        if (ia[1] > 0) rt_cfo_par(c->st, fns[idx], &a, ia[0], 1, pl.par != 0);
+        return true;
+    }
+    if (idx <= 10) {
+        RtCfoRangeFn fn = idx == 7 ? rt_cfo_gelu_k : rt_cfo_swiglu_k;
+        if (idx == 7) a.x = s[0]->host_ptr;
+        else if (idx == 8) { a.B = 0; a.x = s[0]->host_ptr; a.w = s[1]->host_ptr; }
+        else if (idx == 9) { a.B = 1; a.y = s[0]->host_ptr; a.x = s[1]->host_ptr; a.w = s[2]->host_ptr; }
+        else { a.B = 2; a.y = s[0]->host_ptr; a.x = s[1]->host_ptr; }
+        rt_cfo_par(c->st, fn, &a, pl.out_n, 64, pl.par != 0);
+        return true;
+    }
+    if (idx == 18) {
+        if (pl.out_n == 0) return true;
+        int64_t M = ia[0], N = ia[1], K = ia[2];
+#if defined(__AVX512F__)
+        if (a.dt == DT_F32 && K > 0 && rt_gemm2_f32_covers(M, N, K, false, true)) {
+            rt_gemm2_f32_batched(c->st, (const float *)s[0]->host_ptr, (const float *)s[1]->host_ptr,
+                                 s[2] ? (const float *)s[2]->host_ptr : NULL, (float *)o->host_ptr,
+                                 1, M, N, K, pl.v[0], pl.v[1], pl.out_n, false, true);
+            return true;
+        }
+#endif
+        if (K > 0) rt_gemm_dispatch(c->st, a.dt, s[0]->host_ptr, s[1]->host_ptr, o->host_ptr, M, N, K, false, true);
+        if (s[2]) { a.b = s[2]->host_ptr; a.cols = N; rt_cfo_par(c->st, rt_cfo_bias_k, &a, M, 1, pl.par != 0); }
+        return true;
+    }
+    if (idx == 20 || idx == 21) {
+        a.x = s[0]->host_ptr;
+        a.y = s[1]->host_ptr;
+        a.B = idx == 21 ? 1 : 0;
+        a.f0 = fa[1];
+        /* optim.aln scale-grad-tree: +Inf max_norm means no clipping (coef=1.0), else min(1, max/(norm+1e-6)). */
+        if (pl.v[0] == 1) { a.f1 = 1.0; a.f2 = 1.0; }
+        else if (pl.v[0] == 2) {
+            double r = fa[0] / (rt_get_f64(s[2], 0) + 1e-6);
+            a.f1 = isnan(r) ? r : (r < 1.0 ? r : 1.0);
+            a.f2 = 1.0;
+        }
+        rt_cfo_par(c->st, rt_cfo_adam_mv_k, &a, pl.out_n, 64, pl.par != 0);
+        return true;
+    }
+    a.x = s[0]->host_ptr;
+    a.y = s[1]->host_ptr;
+    a.z = s[2]->host_ptr;
+    a.f0 = fa[0];
+    a.f1 = fa[1];
+    a.f2 = fa[2];
+    a.f3 = fa[3];
+    a.f4 = fa[4];
+    rt_cfo_par(c->st, rt_cfo_adam_p_k, &a, pl.out_n, 64, pl.par != 0);
     return true;
-}
-
-/* CPU_POOL_PIN idle: pins the session pool to its most idle CPUs (rt_cpu_fused_ops.h) and returns
- * an i64 tensor of the CPU each pool tid runs on (-1 where pinning failed; empty when unavailable). */
-static bool rt_cfo_pool_pin(RtCfoCtx *c) {
-    if (!rt_cfo_argc(c, 2)) return false;
-    if (strcmp(c->toks[1], "idle") != 0) return rt_cfo_fail(c, "ERR_PARSE", "mode must be idle");
-    int64_t cpus[RT_POOL_MAX_THREADS];
-    int nt = rt_pool_pin_idle(c->st, cpus, RT_POOL_MAX_THREADS);
-    RtSlot *o = NULL;
-    if (!rt_cfo_alloc(c, DT_I64, nt, false, &o)) return false;
-    if (nt > 0) memcpy(o->host_ptr, cpus, (size_t)nt * sizeof(int64_t));
-    return true;
-}
-
-/* CPU_QD_PACK_FILE fmt path offset n k heads sc_slot: single-pass mmap-backed GGUF tensor pack. */
-static bool rt_cfo_qd_pack_file(RtCfoCtx *c) {
-    if (!rt_cfo_argc(c, 8)) return false;
-    int64_t offset = 0, n = 0, k = 0, heads = 0;
-    RtSlot *sc = NULL;
-    if (!rt_cfo_i64(c, 3, 0, &offset) || !rt_cfo_i64(c, 4, 1, &n) ||
-        !rt_cfo_i64(c, 5, 1, &k) || !rt_cfo_i64(c, 6, 0, &heads) ||
-        !rt_cfo_ref(c, 7, &sc))
-        return false;
-    return rt_qd_op_pack_file(c->st, c->toks[1], c->toks[2], offset, n, k, heads, sc,
-                              c->out_h, c->errcode, c->errbuf, c->errsz);
-}
-
-/* CPU_LLAMA_VERIFY_F32 desc_i64 meta_i32 kv_i64 M [strict]: fused persistent-pool M-token FP32
- * verification. strict = 1 fails with WPACK_ACTIVE when a projection or lm_head weight has a non-f32
- * CPU_WPACK, so a caller standing in for the plan decode never reads raw rows the plan would not. */
-static bool rt_cfo_llama_verify_f32(RtCfoCtx *c) {
-    if (c->ntoks != 6 && !rt_cfo_argc(c, 5)) return false;
-    RtSlot *desc = NULL, *meta = NULL, *kv = NULL;
-    int64_t m = 0, strict = 0;
-    if (!rt_cfo_ref(c, 1, &desc) || !rt_cfo_ref(c, 2, &meta) || !rt_cfo_ref(c, 3, &kv) ||
-        !rt_cfo_i64(c, 4, 1, &m))
-        return false;
-    if (c->ntoks == 6 && !rt_cfo_i64(c, 5, 0, &strict)) return false;
-    if (strict > 1) return rt_op_err(c->errcode, c->errbuf, c->errsz, "BAD_ARGS", "CPU_LLAMA_VERIFY_F32 strict must be 0 or 1");
-    return rt_op_llama_verify_f32(c->st, desc, meta, kv, m, strict == 1, c->out_h, c->errcode, c->errbuf, c->errsz);
-}
-
-/* CPU_LLAMA_SPEC_RUN packed_desc meta k_draft max_new: single-RPC speculative decode loop. */
-static bool rt_cfo_llama_spec_run(RtCfoCtx *c) {
-    if (!rt_cfo_argc(c, 5)) return false;
-    RtSlot *pack = NULL, *meta = NULL;
-    int64_t kd = 0, mn = 0;
-    if (!rt_cfo_ref(c, 1, &pack) || !rt_cfo_ref(c, 2, &meta) ||
-        !rt_cfo_i64(c, 3, 0, &kd) || !rt_cfo_i64(c, 4, 1, &mn))
-        return false;
-    return rt_op_llama_spec_run(c->st, pack, meta, kd, mn,
-                                c->out_h, c->errcode, c->errbuf, c->errsz);
 }
 
 #include "rt_cpu_pr1_ops.h"
 
-/* Verb table shared by the dispatcher and is_compute_verb. */
-static const char *const rt_cfo_verbs[] = {
-    "CPU_RMSNORM_FWD", "CPU_RMSNORM_BWD_DX", "CPU_RMSNORM_BWD_DW",
-    "CPU_LAYERNORM_FWD", "CPU_LAYERNORM_BWD_DX",
-    "CPU_SOFTMAX_FWD", "CPU_SOFTMAX_BWD",
-    "CPU_GELU_TANH_FWD", "CPU_SWIGLU_FWD", "CPU_SWIGLU_BWD_GATE", "CPU_SWIGLU_BWD_UP",
-    "CPU_ROPE_NEOX_FWD", "CPU_ROPE_NEOX_BWD",
-    "CPU_SDPA_FWD", "CPU_SDPA_BWD_Q", "CPU_SDPA_BWD_KV",
-    "CPU_CE_FWD", "CPU_CE_BWD",
-    "CPU_LINEAR_BIAS", "CPU_SUM_SQ_F64",
-    "CPU_ADAMW_M", "CPU_ADAMW_V", "CPU_ADAMW_PARAM",
-    "CPU_WPACK", "CPU_POOL_PIN", "CPU_QD_PACK_FILE", "CPU_LLAMA_VERIFY_F32", "CPU_LLAMA_SPEC_RUN",
-    "CPU_PAD_1D", "CPU_PAD_2D", "CPU_ROPE_INTERLEAVED", "CPU_SDPA_BIAS_FWD",
-    "CPU_CONV1D_FWD", "CPU_CONV2D_FWD", "CPU_CONV_TRANSPOSE2D_FWD", "CPU_ISTFT_F64"
-};
-
-/* Returns the verb index, or -1 for non-fused verbs. */
+/* Returns the verb index 0..35 in O(1), or -1 for non-fused verbs. */
 static int rt_cpu_fused_verb_index(const char *v) {
-    if (!v || strncmp(v, "CPU_", 4) != 0) return -1;
-    for (int i = 0; i < (int)(sizeof(rt_cfo_verbs) / sizeof(rt_cfo_verbs[0])); ++i)
-        if (strcmp(v, rt_cfo_verbs[i]) == 0) return i;
-    return -1;
+    if (!v) return -1;
+    return (int)w7cf_verb_index((const uint8_t *)v, (int64_t)strnlen(v, 32));
 }
 
 static bool rt_cpu_fused_is_verb(const char *v) {
     return rt_cpu_fused_verb_index(v) >= 0;
 }
 
-/* Allowlist of pure/stateless CPU_* verbs safe inside compiled plans (POP_CPU_VERB & dlpack plan_run_ptrs).
- * Excludes stateful/side-effecting verbs (CPU_WPACK, CPU_POOL_PIN, CPU_QD_PACK_FILE, CPU_LLAMA_*). */
+/* Allowlist of pure/stateless CPU_* verbs safe inside compiled plans (POP_CPU_VERB & dlpack plan_run_ptrs). */
 static bool rt_cpu_fused_is_plan_verb(const char *v) {
-    int idx = rt_cpu_fused_verb_index(v);
-    if (idx < 0) return false;
-    return !(idx >= 23 && idx <= 27);
+    return w7cf_verb_is_plan(rt_cpu_fused_verb_index(v)) != 0;
 }
 
 /* Executes a CPU_* fused verb with optional pre-resolved direct_slots[i] (safe for dlpack plan_run_ptrs). */
@@ -4435,44 +4205,15 @@ static int rt_cpu_fused_exec_slots(RtState *st, char **toks, int ntoks, bool in_
         return -1;
     }
     bool ok;
-    switch (idx) {
-        case 0: ok = rt_cfo_norm(&c, 0); break;
-        case 1: ok = rt_cfo_norm(&c, 1); break;
-        case 2: ok = rt_cfo_norm(&c, 2); break;
-        case 3: ok = rt_cfo_norm(&c, 3); break;
-        case 4: ok = rt_cfo_norm(&c, 4); break;
-        case 5: ok = rt_cfo_softmax(&c, false); break;
-        case 6: ok = rt_cfo_softmax(&c, true); break;
-        case 7: ok = rt_cfo_elem(&c, 0); break;
-        case 8: ok = rt_cfo_elem(&c, 1); break;
-        case 9: ok = rt_cfo_elem(&c, 2); break;
-        case 10: ok = rt_cfo_elem(&c, 3); break;
-        case 11: ok = rt_cfo_rope(&c, false); break;
-        case 12: ok = rt_cfo_rope(&c, true); break;
-        case 13: ok = rt_cfo_sdpa(&c, 0); break;
-        case 14: ok = rt_cfo_sdpa(&c, 1); break;
-        case 15: ok = rt_cfo_sdpa(&c, 2); break;
-        case 16: ok = rt_cfo_ce(&c, false); break;
-        case 17: ok = rt_cfo_ce(&c, true); break;
-        case 18: ok = rt_cfo_linear(&c); break;
-        case 19: ok = rt_cfo_sum_sq(&c); break;
-        case 20: ok = rt_cfo_adam_mv(&c, false); break;
-        case 21: ok = rt_cfo_adam_mv(&c, true); break;
-        case 23: ok = rt_cfo_wpack(&c); break;
-        case 24: ok = rt_cfo_pool_pin(&c); break;
-        case 25: ok = rt_cfo_qd_pack_file(&c); break;
-        case 26: ok = rt_cfo_llama_verify_f32(&c); break;
-        case 27: ok = rt_cfo_llama_spec_run(&c); break;
-        case 28: ok = rt_cfo_pad_1d(&c); break;
-        case 29: ok = rt_cfo_pad_2d(&c); break;
-        case 30: ok = rt_cfo_rope_interleaved(&c); break;
-        case 31: ok = rt_cfo_sdpa_bias_fwd(&c); break;
-        case 32: ok = rt_cfo_conv1d_fwd(&c); break;
-        case 33: ok = rt_cfo_conv2d_fwd(&c); break;
-        case 34: ok = rt_cfo_conv_transpose2d_fwd(&c); break;
-        case 35: ok = rt_cfo_istft_f64(&c); break;
-        default: ok = rt_cfo_adam_param(&c); break;
-    }
+    if (idx <= 27) ok = rt_cfo_exec_core(&c, idx);
+    else if (idx == 28) ok = rt_cfo_pad_1d(&c);
+    else if (idx == 29) ok = rt_cfo_pad_2d(&c);
+    else if (idx == 30) ok = rt_cfo_rope_interleaved(&c);
+    else if (idx == 31) ok = rt_cfo_sdpa_bias_fwd(&c);
+    else if (idx == 32) ok = rt_cfo_conv1d_fwd(&c);
+    else if (idx == 33) ok = rt_cfo_conv2d_fwd(&c);
+    else if (idx == 34) ok = rt_cfo_conv_transpose2d_fwd(&c);
+    else ok = rt_cfo_istft_f64(&c);
     if (!ok) {
         if (c.out_slot > 0) rt_free_slot_idx(st, c.out_slot);
         *out_h = 0;
