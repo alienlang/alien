@@ -1073,6 +1073,10 @@
       (let ((f1 (fx- fuel 1)) (op (cref code pc)))
         (case op
           (32 (push-local f1))
+          (20 (hot-op20! code st pc sp fp f1 hot-at (push-local f1)))
+          (21 (hot-op21! code st pc sp fp f1 hot-at (push-local f1)))
+          (22 (hot-op22! code st pc sp fp f1 hot-at (push-local f1)))
+          (199 (hot-op199! code st mem msz pc sp fp f1 hot-at (push-local f1)))
           ((226 227 228 230) (hot-fused-at! code st pc sp fp f1 op hot-at (push-local f1)))
           ((231 232 233 234 235 236) (hot-fused-top! code st pc sp fp f1 op hot-at (push-local f1)))
           ((237 238) (fused-f64-hot! code pc st sp fp f1 op hot-at))
@@ -1090,18 +1094,15 @@
                  (let ((la (cref code (fx+ pc 1))) (lb (cref code (fx+ pc 3))))
                    (hot-at (fx+ pc 5) (sput st sp (fx+ (sref-s st (fx+ fp la)) (sref-s st (fx+ fp lb)))) (fx+ sp 1) (fx- f1 2)))))
           (242 (if (fx< f1 4) (push-local f1)
-                 (let* ((la (cref code (fx+ pc 1))) (c (cref code (fx+ pc 3)))
-                        (ld (cref code (fx+ pc 6))) (tgt (cref code (fx+ pc 8)))
+                 (let* ((la (cref code (fx+ pc 1))) (c (cref code (fx+ pc 3))) (ld (cref code (fx+ pc 6))) (tgt (cref code (fx+ pc 8)))
                         (v (fxshr (fxshl (fx- (sref-s st (fx+ fp la)) c) 29) 29)))
                    (hot-at (if (fx= v 0) (fx+ pc 9) tgt) (sput-s st (fx+ fp ld) v) sp (fx- f1 4)))))
           (243 (if (fx< f1 4) (push-local f1)
-                 (let* ((la (cref code (fx+ pc 1))) (c (cref code (fx+ pc 3)))
-                        (ld (cref code (fx+ pc 6))) (tgt (cref code (fx+ pc 8)))
+                 (let* ((la (cref code (fx+ pc 1))) (c (cref code (fx+ pc 3))) (ld (cref code (fx+ pc 6))) (tgt (cref code (fx+ pc 8)))
                         (v (fxshr (fxshl (fx+ (sref-s st (fx+ fp la)) c) 29) 29)))
                    (hot-at (if (fx= v 0) (fx+ pc 9) tgt) (sput-s st (fx+ fp ld) v) sp (fx- f1 4)))))
           (244 (if (fx< f1 3) (push-local f1)
-                 (let* ((la (cref code (fx+ pc 1))) (c (cu32 code (fx+ pc 3)))
-                        (bop (cref code (fx+ pc 5))) (tgt (cref code (fx+ pc 6)))
+                 (let* ((la (cref code (fx+ pc 1))) (c (cu32 code (fx+ pc 3))) (bop (cref code (fx+ pc 5))) (tgt (cref code (fx+ pc 6)))
                         (lt (fx< (sref st (fx+ fp la)) c)))
                    (hot-at (if (fx= bop 5) (if lt tgt (fx+ pc 7)) (if lt (fx+ pc 7) tgt)) st sp (fx- f1 3)))))
           (245 (if (fx< f1 2) (push-local f1)
@@ -1226,6 +1227,7 @@
          (let* ((depth1 (fx- (px-maxdepth px) dl1)) (f1 (fx- fl1 1))
                 (op0 (cref code pc1)) (op (if (or (fx= op0 254) (fx= op0 204)) 178 op0)))
            (case op
+             (200 (hot-op200! code st1 mem msz pc1 sp1 fp1 f1 store-at continue-at))
              (54 (let ((ea (fx+ (sref st1 (fx- sp1 2)) (cu32 code (fx+ pc1 1)))) (v (sref st1 (fx- sp1 1))))
                    (if (fx> (fx+ ea 4) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
                      (store-at (fx+ pc1 2) (fx- sp1 2) (store-word-fast! mem ea v) f1))))
@@ -1807,9 +1809,14 @@
            (base (len gs))
            (fs32 (px-frames32 px))
            (fi (fxshl f 2))
-           (en (cref fs32 fi)) (nps (cref fs32 (fx+ fi 1))) (nls (cref fs32 (fx+ fi 2)))
-           (cap (if (fx> need 16) need 16))
-           (slots (if (fx> cap (px-maxslots px)) (px-maxslots px) cap))
+           (en (cref fs32 fi))
+           (nps (cref fs32 (fx+ fi 1)))
+           (nls (cref fs32 (fx+ fi 2)))
+           (slots
+             (cond
+               ((fx> need (px-maxslots px)) (px-maxslots px))
+               ((fx> need 4) need)
+               (t 4)))
            ((st0 !i32-vec) (i32-vec-make (fx+ slots 8) 0))
            ((st1 !i32-vec) (push-args (if (fx= base 0) st0 (copy-slots st0 gs 0 base)) base args))
            (m0 (wasminstance-mem inst))
@@ -1822,7 +1829,10 @@
                (fp2 (sref-s st2 (fx+ mt 3))) (fl2 (meta-fuel st2 mt))
                (dl2 (sref-s st2 (fx+ mt 6))) (ec2 (sref-s st2 (fx+ mt 7))))
           (cond
-            ((fx= sk 0) (r/Ok (make-wasmoutcome (read-results st2 pc2 (ftype-results ft) nil) inst fl2)))
+            ((fx= sk 0)
+             (let ((rs (ftype-results ft)))
+               (r/Ok (make-wasmoutcome (if (and (pairp rs) (null (cdr rs)) (fx= (car rs) 127))
+                                         (list (WI32 (s32 (sref st2 pc2)))) (read-results st2 pc2 rs nil)) inst fl2))))
             ((fx= sk 1) (r/Err (trap-code-msg ec2 0)))
             (t (invoke-finish inst px gs base ft (run st2 px (px-code px) pc2 sp2 fp2 (i32-vec-make 0 0)
                                                     (wasminstance-msz inst) fl2 (fx- (px-maxdepth px) dl2))))))
@@ -1934,33 +1944,25 @@
       (t (export-global m name (fx+ i 1)))))
 
   ;; i32 value of an integer (wrapped modulo 2^32).
-  (def wasm-i32 ((n i64)) -> WasmVal
-    (WI32 (s32 (fxand n 4294967295))))
+  (def wasm-i32 ((n i64)) -> WasmVal (WI32 (s32 (fxand n 4294967295))))
 
   ;; i64 value of a 61-bit integer (sign-extended to 64 bits).
-  (def wasm-i64 ((n i64)) -> WasmVal
-    (WI64 (fxand n 4294967295) (fxand (fxshr n 32) 4294967295)))
+  (def wasm-i64 ((n i64)) -> WasmVal (WI64 (fxand n 4294967295) (fxand (fxshr n 32) 4294967295)))
 
   ;; i64 value from its high and low 32-bit halves.
-  (def wasm-i64-hl ((hi i64) (lo i64)) -> WasmVal
-    (WI64 (fxand lo 4294967295) (fxand hi 4294967295)))
+  (def wasm-i64-hl ((hi i64) (lo i64)) -> WasmVal (WI64 (fxand lo 4294967295) (fxand hi 4294967295)))
 
   ;; f32 value from its bit pattern.
-  (def wasm-f32-bits ((b i64)) -> WasmVal
-    (WF32 (fxand b 4294967295)))
+  (def wasm-f32-bits ((b i64)) -> WasmVal (WF32 (fxand b 4294967295)))
 
   ;; f64 value from the high and low halves of its bit pattern.
-  (def wasm-f64-hl ((hi i64) (lo i64)) -> WasmVal
-    (WF64 (fxand lo 4294967295) (fxand hi 4294967295)))
+  (def wasm-f64-hl ((hi i64) (lo i64)) -> WasmVal (WF64 (fxand lo 4294967295) (fxand hi 4294967295)))
 
   ;; f64 value of a native float (lazily materializes pow2-table only for subnormals/extremes).
-  (def wasm-f64 ((x f64)) -> WasmVal
-    (bind ((lo i64) (hi i64)) (f64-bits (f64-vec-make 0 0.0) x)
-      (WF64 lo hi)))
+  (def wasm-f64 ((x f64)) -> WasmVal (bind ((lo i64) (hi i64)) (f64-bits (f64-vec-make 0 0.0) x) (WF64 lo hi)))
 
   ;; f32 value of a native float (rounded to nearest even; avoids pow2-table on normal values).
-  (def wasm-f32 ((x f64)) -> WasmVal
-    (WF32 (f32-bits (f64-vec-make 0 0.0) x)))
+  (def wasm-f32 ((x f64)) -> WasmVal (WF32 (f32-bits (f64-vec-make 0 0.0) x)))
 
   ;; Text form of a value: "i32:-1", "i64:5", "f32:0x7fc00000", "f64:0x3ff0000000000000", "v128:0x" and 32 digits.
   (def wasm-val-str ((v WasmVal)) -> str
