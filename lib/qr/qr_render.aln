@@ -1,8 +1,8 @@
 ;;; Bounded text and raster rendering for complete QR matrices.
-(module qr_render
+(module qr.qr_render
   (export qr-ascii qr-svg qr-png)
   (import result :as res)
-  (import qr_layout :as q)
+  (import qr.qr_layout :as q)
   (import image :as img)
   (import png :as png)
 

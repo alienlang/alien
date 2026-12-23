@@ -341,8 +341,8 @@
 ;;;         output digest across -O1, -O2, -O1/-O2 GC64K and AArch64 -O2, and the live SciPy differential oracle
 ;;;         (tests/stdlib/math/scicomp_oracle_test.aln: scipy.sparse, solve_ivp, scipy.interpolate and quad; [SKIP] without
 ;;;         Python + NumPy + SciPy, selected through ALIEN_PYTHON_BIN or PATH).
-;;;   vision   vision, vision_conv and vision_geom pure computer vision & image processing engine:
-;;;         zero-caps strict compile checks of every lib/vision*.aln module, deterministic conformance & seq==par
+;;;   vision   vision.vision, vision.vision_conv and vision.vision_geom pure computer vision & image processing engine:
+;;;         zero-caps strict compile checks of every lib/vision/*.aln module, deterministic conformance & seq==par
 ;;;         parity suite (--strict-types --caps none, pinned SHA-256 across -O1/-O2/GC64K/AArch64), review regressions
 ;;;         (tests/stdlib/media/vision_regress_test.aln), live NumPy/SciPy differential oracle ([SKIP] when python3/numpy or
 ;;;         scipy is absent), and crafted hostile + 50,000-trial mutation fuzz suite at -O2 and -O2 GC64K (0 raises, 0 hangs).
@@ -4535,7 +4535,7 @@
   (list
     ;; Section vision: zero-caps strict compiles of all 5 modules, deterministic conformance & seq==par parity across
     ;; all modes + AArch64 (pinned SHA-256), live NumPy/SciPy differential oracle, and 50,000-trial hostile fuzz gates.
-    (sec "vision" '((rat run-pdf-compiles ("vision_core" "vision_conv" "vision_geom" "vision_feat" "vision"))
+    (sec "vision" '((rat run-pdf-compiles ("vision.vision_core" "vision.vision_conv" "vision.vision_geom" "vision.vision_feat" "vision.vision"))
       (ra run-modes "vision --strict-types --caps none" "tests/stdlib/media/vision_test.aln" strict
         "VISION_SHA256=c5c05aa9369b5c45548b72a7f3ade8d3233062bbf00f642afcf6a6a8a31e9571 ALL_TESTS_PASSED" all)
       (rat run-a64-cases "vision" "tests/stdlib/media/vision_test.aln" ("main")

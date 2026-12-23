@@ -1,6 +1,6 @@
-;;; lib/vision.aln -- Unified pure zero-dependency Computer Vision & Image Processing facade
+;;; lib/vision/vision.aln -- Unified pure zero-dependency Computer Vision & Image Processing facade
 ;;; Usage:
-;;;   (import vision :as vis)
+;;;   (import vision.vision :as vis)
 ;;;   (vis/vision-gaussian-blur-par img 3.0 'clamp)
 ;;;   (vis/vision-canny-par img 1.4 30.0 90.0)
 ;;;   (vis/vision-resize-par img 1024 1024 'lanczos3)
@@ -9,12 +9,12 @@
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
 ;;;
 ;;; 100% pure (`--caps none --strict-types`) layered cleanly on image / png.
-;;; Re-exports core image types, limits, and image interop (vision_core), convolutions, filtering,
-;;; Sobel/Scharr, Canny, bilateral, and median filters (vision_conv), separable resampling, affine/perspective
-;;; warps, color spaces, and histograms/Otsu (vision_geom), plus morphology, Union-Find connected components,
-;;; Harris & FAST-9 corners, and ZNCC template matching (vision_feat).
+;;; Re-exports core image types, limits, and image interop (vision.vision_core), convolutions, filtering,
+;;; Sobel/Scharr, Canny, bilateral, and median filters (vision.vision_conv), separable resampling, affine/perspective
+;;; warps, color spaces, and histograms/Otsu (vision.vision_geom), plus morphology, Union-Find connected components,
+;;; Harris & FAST-9 corners, and ZNCC template matching (vision.vision_feat).
 
-(module vision
+(module vision.vision
   (export VisionLimits GrayImg RgbaImg BorderMode ResampleMode SobelResult CcResult Corner TemplateMatchResult
           vision-max-vec-elems vision-max-str-bytes vision-max-rgba-pixels
           vision-default-limits vision-limits
@@ -66,10 +66,10 @@
 
   (import result :as res)
   (import image :as img)
-  (import vision_core :as c)
-  (import vision_conv :as vc)
-  (import vision_geom :as vg)
-  (import vision_feat :as vf)
+  (import vision.vision_core :as c)
+  (import vision.vision_conv :as vc)
+  (import vision.vision_geom :as vg)
+  (import vision.vision_feat :as vf)
 
   ;; Re-exported types across the four vision modules.
   (type VisionLimits c/VisionLimits)
