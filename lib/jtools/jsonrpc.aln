@@ -1,4 +1,4 @@
-;;; lib/jsonrpc.aln -- Strict JSON-RPC 2.0 frame parser, validator, dispatcher & encoder
+;;; lib/jtools/jsonrpc.aln -- Strict JSON-RPC 2.0 frame parser, validator, dispatcher & encoder
 ;;;
 ;;; 100% pure, --caps none --strict-types compatible, depends on (import json :as json).
 ;;; Reusable across MSP servers, MCP clients, and LSP servers. Pass only a JSON payload, not transport headers.
@@ -13,7 +13,7 @@
 ;;;     where each item in items-list is (cons t frame-map) or (cons nil err-map) in wire order.
 ;;;   Protocol error -> (cons nil (map "code" -32700|-32600 "message" str "id" safe-id))
 
-(module jsonrpc
+(module jtools.jsonrpc
   (export err-parse
           err-invalid-request
           err-method-not-found

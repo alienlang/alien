@@ -1,13 +1,13 @@
-;;; lib/jsonpath_parse.aln -- Pure RFC 9535 JSONPath query parser for jsonpath (--caps none --strict-types)
-;;; Internal macro-free sub-module imported by lib/jsonpath.aln (not a standalone public API).
+;;; lib/jtools/jsonpath_parse.aln -- Pure RFC 9535 JSONPath query parser for jsonpath (--caps none --strict-types)
+;;; Internal macro-free sub-module imported by lib/jtools/jsonpath.aln (not a standalone public API).
 
-(module jsonpath_parse
+(module jtools.jsonpath_parse
   (export parse-root)
-  (import jsonpath_lex :as lex)
+  (import jtools.jsonpath_lex :as lex)
   (import common_util :as _cu)
-  (import jsonpath_text :as text)
-  (import jsonpath_ast :as ast)
-  (import jsonpath_codec :as jcodec)
+  (import jtools.jsonpath_text :as text)
+  (import jtools.jsonpath_ast :as ast)
+  (import jtools.jsonpath_codec :as jcodec)
 
   ;; Immutable query parse context shared across all tail-recursive continuation steps.
   (struct (PCtx v) (c (jcodec/JCodec v)) (fold (fn ((ast/JpExpr v)) (ast/JpSel v))) (s str) (n i64) (md i64))

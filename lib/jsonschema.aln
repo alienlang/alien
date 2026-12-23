@@ -1,6 +1,6 @@
 ;;; lib/jsonschema.aln -- Pure compiled JSON Schema validator (Draft 2020-12 and Draft-07)
 ;;; Usage:
-;;;   (import jsonpath :as jp)
+;;;   (import jtools.jsonpath :as jp)
 ;;;   (import jsonschema :as js)
 ;;;   (match (js/js-compile-text "{\"type\": \"object\", \"required\": [\"id\"]}")
 ;;;     ((res/Ok s) (js/js-validate s doc))   ; -> (res/Ok nil) or (res/Err (list SchemaError ...))
@@ -27,8 +27,8 @@
           SchemaError schemaerror-p schemaerror-instance-path schemaerror-schema-path schemaerror-keyword
           schemaerror-message js-error-text)
   (import result :as res)
-  (import jsonpath :as jp)
-  (import jsonpatch :as jpt)
+  (import jtools.jsonpath :as jp)
+  (import jtools.jsonpatch :as jpt)
   (import jsonschema_compile :as sc)
   (import jsonschema_dfa :as pd)
   (import jsonschema_format :as fmt)

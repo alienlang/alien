@@ -1,7 +1,7 @@
-;;; lib/jsonpatch.aln -- Pure RFC 6901 JSON Pointer, RFC 6902 JSON Patch and diff, RFC 7396 Merge Patch facade
+;;; lib/jtools/jsonpatch.aln -- Pure RFC 6901 JSON Pointer, RFC 6902 JSON Patch and diff, RFC 7396 Merge Patch facade
 ;;; Usage:
-;;;   (import jsonpath :as jp)    ; the typed JSON value model (JNull, JBool, JInt, JBig, JFloat, JStr, JArr, JObj)
-;;;   (import jsonpatch :as jpt)
+;;;   (import jtools.jsonpath :as jp)    ; the typed JSON value model (JNull, JBool, JInt, JBig, JFloat, JStr, JArr, JObj)
+;;;   (import jtools.jsonpatch :as jpt)
 ;;;   (jpt/jptr-set doc "/a/b" (jp/JInt 1))        ; -> (res/Ok new-doc) or (res/Err "jsonpatch: ...")
 ;;;   (jpt/json-patch-apply doc (jpt/json-diff-unwrap (jpt/json-diff a b)))
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
@@ -14,7 +14,7 @@
 ;;; code point counts and canonical equality keys. Every fallible call returns (res/Ok v) or (res/Err "jsonpatch: ...")
 ;;; and never raises.
 
-(module jsonpatch
+(module jtools.jsonpatch
   (export jptr-get jptr-has? jptr-set jptr-del jptr-parse jptr-format jptr-escape jptr-unescape
           json-patch-apply json-patch-apply-opts json-patch-apply-ops json-patch-test
           json-patch-parse json-patch-format json-diff json-diff-ops json-diff-lcs json-diff-lcs-ops json-diff-unwrap
@@ -23,9 +23,9 @@
           json-equal? json-identical? json-compare json-number? json-valid-number? json-integral? json-codepoints
           json-canonical-key json-type-name json-floor-int)
   (import result :as res)
-  (import jsonpath :as jp)
-  (import jsonpath_text :as jtxt)
-  (import jsonpath_lex :as jlex)
+  (import jtools.jsonpath :as jp)
+  (import jtools.jsonpath_text :as jtxt)
+  (import jtools.jsonpath_lex :as jlex)
 
   ;; ---------------------------------------------------------------------------
   ;; Error prefixes
@@ -545,7 +545,7 @@
       ((jp/JArr _) t)
       (_ nil)))
 
-  ;; Formats the canonical max-steps error string matching lib/jsonpath.aln byte-for-byte (including op index/name)
+  ;; Formats the canonical max-steps error string matching lib/jtools/jsonpath.aln byte-for-byte (including op index/name)
   ;; so over-budget fast-path rejections return immediately without replaying array copies through the reference path.
   (def- fast-steps-err ((opts jp/JPatchOpts) (op-idx i64) (op-name str)) -> (res/Result jp/JVal str)
     (res/Err (cat "jsonpatch: patch op " (str op-idx) " (" op-name "): patch exceeds max-steps ("
