@@ -252,19 +252,21 @@
 ;; Turn the i64 address on the stack into a bounds-checked i32 address for an access of nb bytes. Calls the low-index
 ;; outlined `__wasm_chkN` helper when present (except in hot non-compact `-O2 --wasm-compact` user functions).
 (def xa-be-wasm-chk-addr (nb fx mc acc)
-  (let* ((snm (if (or (xa-be-wasm-try-noeh-p mc) (xa-be-wasm-hot-inline-mem-p fx mc)) nil (xa-be-wasm-chk-stub nb)))
-         (info (if (null snm) nil (xa-be-wasm-fn-info snm mc))))
-    (if (not (null info))
-      (xa-obj-wasm-call (nth 0 info) acc)
-      (let ((ta (get fx "ta")))
-        (->> acc
-          (xa-obj-wasm-local-tee ta)
-          (xa-obj-wasm-i64-const 4096)
-          (xa-obj-wasm-op 125)
-          (xa-be-wasm-chk-limit-fx nb fx)
-          (xa-be-wasm-oob-br)
-          (xa-obj-wasm-local-get ta)
-          (xa-obj-wasm-op 167))))))
+  (if (xa-be-wasm-o mc "reloc")
+    (xa-wr-chk-addr fx acc)
+    (let* ((snm (if (or (xa-be-wasm-try-noeh-p mc) (xa-be-wasm-hot-inline-mem-p fx mc)) nil (xa-be-wasm-chk-stub nb)))
+           (info (if (null snm) nil (xa-be-wasm-fn-info snm mc))))
+      (if (not (null info))
+        (xa-obj-wasm-call (nth 0 info) acc)
+        (let ((ta (get fx "ta")))
+          (->> acc
+            (xa-obj-wasm-local-tee ta)
+            (xa-obj-wasm-i64-const 4096)
+            (xa-obj-wasm-op 125)
+            (xa-be-wasm-chk-limit-fx nb fx)
+            (xa-be-wasm-oob-br)
+            (xa-obj-wasm-local-get ta)
+            (xa-obj-wasm-op 167)))))))
 ;; Biased form of xa-be-wasm-chk-addr: the i64 on the stack is already addr - 4096, and the checked i32 it leaves
 ;; is that biased value, so the access adds 4096 back through its memarg offset (xa-be-wasm-moff).
 (def- xa-be-wasm-chk-addr-b (nb fx mc acc)
@@ -1183,6 +1185,7 @@
               (r2 (xa-be-wasm-op (nth 2 args) 126 nil fx (cdr r1) (car r1)))
               (a2 (xa-obj-wasm-op 167 (car r2))))
          (cons (if copy-p (xa-obj-wasm-memory-copy a2) (xa-obj-wasm-memory-fill a2)) (cdr r2))))
+      ((xa-be-wasm-o mc "reloc") (xa-wr-emit-mem-bulk args copy-p fx mc acc))
       ((not (null sinfo))
        (let* ((r0 (xa-be-wasm-op (nth 0 args) 126 nil fx mc acc))
               (r1 (xa-be-wasm-op (nth 1 args) (if copy-p 126 127) nil fx (cdr r0) (car r0)))
@@ -1706,11 +1709,13 @@
              (xs (xa-be-wasm-across bi ii fx))
              (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
              (r (xa-be-wasm-ext-args cargs pvts fx mc a0))
-             (a1 (->> (car r)
-                   (xa-be-wasm-host-enter fx mc)
-                   (xa-obj-wasm-call (nth 0 imp))
-                   (xa-be-wasm-host-leave fx mc)
-                   (xa-be-wasm-host-leave-tg fx mc)))
+             (a1 (if (and (get mc "mcu-nogc") (xa-be-wasm-o mc "reloc"))
+                   (xa-obj-wasm-call (nth 0 imp) (car r))
+                   (->> (car r)
+                     (xa-be-wasm-host-enter fx mc)
+                     (xa-obj-wasm-call (nth 0 imp))
+                     (xa-be-wasm-host-leave fx mc)
+                     (xa-be-wasm-host-leave-tg fx mc))))
              (rvt (nth 2 imp))
              (dsts (xa-air-inst-dsts ins))
              (a2 (cond
@@ -2498,6 +2503,10 @@
          (let ((tg (car x)))
            (cond
              ((eq tg 'dbg) (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m acc))
+             ((eq tg 'reloc)
+              (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
+                (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb (nth 2 x) nil))
+                  (cons (bytes-byte (if (eq (nth 1 x) 'data) 252 253)) (cons (bytes-byte 255) acc)))))
              ((eq tg 'loc)
               (let* ((v (nth 2 x)) (lv (get lmap v)) (fv (if (null lv) v lv)))
                 (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
@@ -2960,18 +2969,6 @@
       (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
         (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-be-wasm-rw-vshufb16-blks blks 0 nb nil)
         (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn)))))
-;; Outlined 61-bit signed fixnum guard `rt_wasm_leaf_chk_i64(x: i64)`: traps on `((x<<3)>>s3) != x`; updates `$g_leaf_err` unless `--wasm-minimal-abi`.
-(def xa-be-wasm-leaf-chk-i64-body (mc)
-  (if (xa-be-wasm-o mc "minimal-abi")
-    (xa-be-wasm-asm nil (lget 0) (i64 3) (op 134) (i64 3) (op 135) (lget 0) (op 82) (if 64) (unreach) (end))
-    (xa-be-wasm-asm nil (lget 0) (i64 3) (op 134) (i64 3) (op 135) (lget 0) (op 82)
-      (if 64) (i64 -1) (gset (xa-be-wasm-g-leaf-err)) (unreach) (end) (i64 0) (gset (xa-be-wasm-g-leaf-err)))))
-;; Outlined 60-bit unsigned fixnum guard `rt_wasm_leaf_chk_u64(x: i64)`: traps on `(x>>>60) != 0`; updates `$g_leaf_err` unless `--wasm-minimal-abi`.
-(def xa-be-wasm-leaf-chk-u64-body (mc)
-  (if (xa-be-wasm-o mc "minimal-abi")
-    (xa-be-wasm-asm nil (lget 0) (i64 60) (op 136) (op 167) (if 64) (unreach) (end))
-    (xa-be-wasm-asm nil (lget 0) (i64 60) (op 136) (op 167)
-      (if 64) (i64 -1) (gset (xa-be-wasm-g-leaf-err)) (unreach) (end) (i64 0) (gset (xa-be-wasm-g-leaf-err)))))
 ;; Emit per-param calls to `rt_wasm_leaf_chk_i64` / `rt_wasm_leaf_chk_u64` for 64-bit params in `ps`.
 (def xa-be-wasm-leaf-call-chks (ps i fi64 fu64 acc)
   (if (null ps) acc

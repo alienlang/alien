@@ -1,0 +1,1612 @@
+#!/usr/bin/env alien-run
+;; P0 Batch 2 end-to-end test suite for `--lib --freestanding` and `--wasm-reloc`:
+;;   1. Freestanding `f64->bits`, `bits->f64`, `f64->int`, and x86-64 `f64-{trunc,floor,ceil}`
+;;      across all 7 native ELF/Mach-O targets + Wasm32 (all IEEE-754 edge cases + exact traps)
+;;   2. Wasm32 relocatable `.o` (`--wasm-reloc`): byte-level `linking` v2 + `reloc.CODE` validation,
+;;      live `wasm-ld` link with C11 `.o`, and live execution in Node & Bun (bidirectional C <-> Alien)
+;;   3. C struct-by-value params & returns in `export-c` (SysV AMD64 + AAPCS64 HFA/<=16B/sret/spill)
+;;      with `--emit-header` (`gcc -Wall -Wextra -Werror -std=c11`) across `-O1`, `-O2`, `-Os`
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one pass/fail assertion with optional diagnostic detail.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg (if (fx> (len detail) 0) (cat " :: " detail) ""))) (fx+ fail 1))))
+
+;; Locate a rustup/system LLD binary (`ld.lld` or `wasm-ld`) in PATH or common toolchain paths.
+(def- find-lld-tool ((tool str)) -> (? str) (!fs-ro !exec)
+  (or (sh/which tool)
+      (let* ((home (sh/getenv-or "HOME" ""))
+             (r (sh/exec-cmd (list "sh" "-c"
+                  (cat "for p in /usr/bin/" tool " /usr/local/bin/" tool " "
+                       home "/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/" tool "; do "
+                       "[ -x \"$p\" ] && echo \"$p\" && exit 0; done")) "")))
+        (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0)) (s/trim (at r 1)) nil))))
+
+;; Locate `qemu-aarch64` in PATH or `$HOME/bin`.
+(def- find-qemu-a64 () -> (? str) (!fs-ro !exec)
+  (or (sh/find-qemu-aarch64)
+      (let ((p (cat (sh/getenv-or "HOME" "") "/bin/qemu-aarch64")))
+        (if (sh/file-p p) p nil))))
+
+;; Locate `bun` in PATH or `$HOME/bin`.
+(def- find-bun () -> (? str) (!fs-ro !exec)
+  (or (sh/which "bun")
+      (let ((p (cat (sh/getenv-or "HOME" "") "/bin/bun")))
+        (if (sh/file-p p) p nil))))
+
+;; Read little-endian unsigned 32-bit integer from binary string `b` at byte offset `off`.
+(def- rd-u32 ((b str) (off i64)) -> i64
+  (fxor (byte b off)
+    (fxor (fxshl (byte b (fx+ off 1)) 8)
+      (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24)))))
+
+;; Count `N_UNDF` entries in Mach-O64 `nlist_64` table starting at `soff`.
+(def- macho-count-und ((b str) (soff i64) (i i64) (nsyms i64) (u i64)) -> i64
+  (if (fx>= i nsyms) u
+    (let ((nty (fxand (byte b (fx+ soff (fx+ (fx* i 16) 4))) 14)))
+      (macho-count-und b soff (fx+ i 1) nsyms (if (fx= nty 0) (fx+ u 1) u)))))
+
+;; Walk Mach-O64 load commands to `LC_SYMTAB` (`cmd == 2`) and count `N_UNDF`.
+(def- macho-walk-lc ((b str) (off i64) (i i64) (ncmds i64)) -> i64
+  (if (or (fx>= i ncmds) (fx> (fx+ off 8) (len b))) -1
+    (let ((cmd (rd-u32 b off)) (csz (rd-u32 b (fx+ off 4))))
+      (if (fx= cmd 2)
+        (macho-count-und b (rd-u32 b (fx+ off 8)) 0 (rd-u32 b (fx+ off 12)) 0)
+        (macho-walk-lc b (fx+ off csz) (fx+ i 1) ncmds)))))
+
+;; Count undefined (`UND`) symbols in an ELF64 or Mach-O64 `.o` file.
+(def- count-und ((obj str)) -> i64 (!fs-ro !exec)
+  (let ((b (read-file obj)))
+    (if (and (fx>= (len b) 32) (fx= (rd-u32 b 0) 4277009103))
+      (macho-walk-lc b 32 0 (rd-u32 b 16))
+      (let ((r (sh/exec-cmd (list "nm" "-u" obj) "")))
+        (if (not (fx= (at r 0) 0)) -1
+          (let ((t (s/trim (at r 1))))
+            (if (fx= (len t) 0) 0 (len (s/split-lines t)))))))))
+
+;; Check whether `nm` symbol list of `obj` contains substring `needle`.
+(def- obj-has-sym-p ((obj str) (needle str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list "nm" obj) "")))
+    (and (fx= (at r 0) 0) (s/contains (at r 1) needle))))
+
+;; Compile and run an AArch64 `-nostdlib -static` C harness against `obj` under `qemu-aarch64` (`ulimit -c 0`).
+(def- run-a64-nostdlib ((clang str) (lld str) (qa str) (cs str) (obj str) (exe str)) -> (vec any) !exec
+  (let ((lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector"
+              "-nostdlib" "-static" (cat "-fuse-ld=" lld) "-Wl,-e,_start" cs obj "-o" exe) "")))
+    (if (not (fx= (at lr 0) 0)) (vec 1 "" (cat "link: " (at lr 2)))
+      (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "sh" qa exe) ""))))
+
+;; Compile `src` across native freestanding targets in `tgts` and verify exit 0 + `0` UND on every object.
+(def- check-targets-0und ((alien str) (src str) (wd str) (pfx str) (opt str) (caps str) (tgts (list str)) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (if (null tgts) fail
+    (let* ((tgt (car tgts))
+           (obj (cat wd "/" pfx "_" tgt "_" (sub opt 1 (len opt)) ".o"))
+           (cmd (if (fx> (len caps) 0)
+                  (list alien "--target" tgt "--lib" "--freestanding" opt "--caps" caps "--verify-ir" "--file" src "--out-obj" obj)
+                  (list alien "--target" tgt "--lib" "--freestanding" opt "--verify-ir" "--file" src "--out-obj" obj)))
+           (cr (sh/exec-cmd cmd ""))
+           (und (if (fx= (at cr 0) 0) (count-und obj) -1))
+           (f1 (chk (and (fx= (at cr 0) 0) (fx= und 0))
+                 (cat pfx " " tgt " " opt ": compiles (--verify-ir) with 0 UND")
+                 (cat "rc=" (str (at cr 0)) " und=" (str und) " " (at cr 2)) fail)))
+      (check-targets-0und alien src wd pfx opt caps (cdr tgts) f1))))
+
+;; Build C harness for Deliverable 1 (`f64->bits`, `bits->f64`, `f64->int`, `f64-{trunc,floor,ceil}`) across all IEEE-754 edge cases.
+(def- mk-d1-c ((hosted-p bool)) -> str
+  (cat (if hosted-p "#include <stdint.h>\n"
+         "typedef long long int64_t; typedef unsigned long long uint64_t;\nstatic inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n")
+       "extern uint64_t to_bits(double);\nextern int64_t to_bits_s(double);\n"
+       "extern double from_bits(uint64_t);\nextern double from_bits_s(int64_t);\n"
+       "extern int64_t to_i64(double);\nextern double my_trunc(double);\n"
+       "extern double my_floor(double);\nextern double my_ceil(double);\n"
+       "static uint64_t d2u(double d){ union { double d; uint64_t u; } x; x.d = d; return x.u; }\n"
+       "static double u2d(uint64_t u){ union { double d; uint64_t u; } x; x.u = u; return x.d; }\n"
+       (if hosted-p "int main(void){\n" "void _start(void){\n")
+       "  const uint64_t pats[22] = {\n"
+       "    0x0000000000000000ULL, 0x8000000000000000ULL,\n"
+       "    0x3FE0000000000000ULL, 0xBFE0000000000000ULL,\n"
+       "    0x3FF0000000000000ULL, 0xBFF0000000000000ULL,\n"
+       "    0x3FF8000000000000ULL, 0xBFF8000000000000ULL,\n"
+       "    0x4004000000000000ULL, 0xC004000000000000ULL,\n"
+       "    0x000733F20229C2AFULL, 0x800733F20229C2AFULL,\n"
+       "    0x432FFFFFFFFFFFFFULL, 0xC32FFFFFFFFFFFFFULL,\n"
+       "    0x4330000000000000ULL, 0xC330000000000000ULL,\n"
+       "    0x54B249AD2594C37DULL, 0xD4B249AD2594C37DULL,\n"
+       "    0x7FF0000000000000ULL, 0xFFF0000000000000ULL,\n"
+       "    0x7FF8000000000042ULL, 0x7FF0000000000001ULL\n"
+       "  };\n"
+       "  const uint64_t exp_tr[22] = {\n"
+       "    0x0000000000000000ULL, 0x8000000000000000ULL,\n"
+       "    0x0000000000000000ULL, 0x8000000000000000ULL,\n"
+       "    0x3FF0000000000000ULL, 0xBFF0000000000000ULL,\n"
+       "    0x3FF0000000000000ULL, 0xBFF0000000000000ULL,\n"
+       "    0x4000000000000000ULL, 0xC000000000000000ULL,\n"
+       "    0x0000000000000000ULL, 0x8000000000000000ULL,\n"
+       "    0x432FFFFFFFFFFFFEULL, 0xC32FFFFFFFFFFFFEULL,\n"
+       "    0x4330000000000000ULL, 0xC330000000000000ULL,\n"
+       "    0x54B249AD2594C37DULL, 0xD4B249AD2594C37DULL,\n"
+       "    0x7FF0000000000000ULL, 0xFFF0000000000000ULL,\n"
+       "    0x7FF8000000000042ULL, 0x7FF8000000000001ULL\n"
+       "  };\n"
+       "  const uint64_t exp_fl[22] = {\n"
+       "    0x0000000000000000ULL, 0x8000000000000000ULL,\n"
+       "    0x0000000000000000ULL, 0xBFF0000000000000ULL,\n"
+       "    0x3FF0000000000000ULL, 0xBFF0000000000000ULL,\n"
+       "    0x3FF0000000000000ULL, 0xC000000000000000ULL,\n"
+       "    0x4000000000000000ULL, 0xC008000000000000ULL,\n"
+       "    0x0000000000000000ULL, 0xBFF0000000000000ULL,\n"
+       "    0x432FFFFFFFFFFFFEULL, 0xC330000000000000ULL,\n"
+       "    0x4330000000000000ULL, 0xC330000000000000ULL,\n"
+       "    0x54B249AD2594C37DULL, 0xD4B249AD2594C37DULL,\n"
+       "    0x7FF0000000000000ULL, 0xFFF0000000000000ULL,\n"
+       "    0x7FF8000000000042ULL, 0x7FF8000000000001ULL\n"
+       "  };\n"
+       "  const uint64_t exp_cl[22] = {\n"
+       "    0x0000000000000000ULL, 0x8000000000000000ULL,\n"
+       "    0x3FF0000000000000ULL, 0x8000000000000000ULL,\n"
+       "    0x3FF0000000000000ULL, 0xBFF0000000000000ULL,\n"
+       "    0x4000000000000000ULL, 0xBFF0000000000000ULL,\n"
+       "    0x4008000000000000ULL, 0xC000000000000000ULL,\n"
+       "    0x3FF0000000000000ULL, 0x8000000000000000ULL,\n"
+       "    0x4330000000000000ULL, 0xC32FFFFFFFFFFFFEULL,\n"
+       "    0x4330000000000000ULL, 0xC330000000000000ULL,\n"
+       "    0x54B249AD2594C37DULL, 0xD4B249AD2594C37DULL,\n"
+       "    0x7FF0000000000000ULL, 0xFFF0000000000000ULL,\n"
+       "    0x7FF8000000000042ULL, 0x7FF8000000000001ULL\n"
+       "  };\n"
+       "  int rc = 0;\n"
+       "  for (int i = 0; i < 22; i++) {\n"
+       "    double x = u2d(pats[i]);\n"
+       "    if (to_bits(x) != pats[i]) { rc = 10 + i; break; }\n"
+       "    if ((uint64_t)to_bits_s(x) != pats[i]) { rc = 40 + i; break; }\n"
+       "    if (d2u(from_bits(pats[i])) != pats[i]) { rc = 70 + i; break; }\n"
+       "    if (d2u(from_bits_s((int64_t)pats[i])) != pats[i]) { rc = 100 + i; break; }\n"
+       "    if (d2u(my_trunc(x)) != exp_tr[i]) { rc = 130 + i; break; }\n"
+       "    if (d2u(my_floor(x)) != exp_fl[i]) { rc = 160 + i; break; }\n"
+       "    if (d2u(my_ceil(x)) != exp_cl[i]) { rc = 190 + i; break; }\n"
+       "  }\n"
+       "  if (rc == 0) {\n"
+       "    if (to_i64(0.0) != 0) rc = 220;\n"
+       "    else if (to_i64(-0.0) != 0) rc = 221;\n"
+       "    else if (to_i64(1.9) != 1) rc = 222;\n"
+       "    else if (to_i64(-1.9) != -1) rc = 223;\n"
+       "    else if (to_i64(u2d(0x43B0000000000000ULL)) != (1LL << 60)) rc = 224;\n"
+       "    else if (to_i64(u2d(0xC3E0000000000000ULL)) != (int64_t)0x8000000000000000ULL) rc = 225;\n"
+       "    else if (to_i64(u2d(0x43DFFFFFFFFFFFFFULL)) != 9223372036854774784LL) rc = 226;\n"
+       "  }\n"
+       (if hosted-p "  return rc;\n}\n" "  ex(rc);\n}\n")))
+
+;; Build trap test C harness verifying `f64->int` traps on NaN, +Inf, -Inf, +2^63, -(2^63+2048).
+(def- mk-d1-trap-c ((hosted-p bool) (hex-bits str)) -> str
+  (cat (if hosted-p "#include <stdint.h>\n"
+         "typedef long long int64_t; typedef unsigned long long uint64_t;\nstatic inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n")
+       "extern int64_t to_i64(double);\n"
+       "static double u2d(uint64_t u){ union { double d; uint64_t u; } x; x.u = u; return x.d; }\n"
+       (if hosted-p "int main(void){ volatile int64_t v = to_i64(u2d(" "void _start(void){ volatile int64_t v = to_i64(u2d(")
+       hex-bits ")); (void)v; " (if hosted-p "return 0;}\n" "ex(0);}\n")))
+
+;; Verify `f64->int` traps on each out-of-range IEEE-754 bit pattern in `cases` on x86-64.
+(def- check-d1-traps-x64 ((cc str) (obj str) (wd str) (cases (list str)) (i i64) (fail i64)) -> i64 (!io !fs !exec)
+  (if (null cases) fail
+    (let* ((hb (car cases)) (cs (cat wd "/d1_tr_" (str i) ".c")) (ex (cat wd "/d1_tr_" (str i)))
+           (_w (write-file cs (mk-d1-trap-c t hb)))
+           (lr (sh/exec-cmd (list cc "-O2" cs obj "-o" ex) ""))
+           (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\"" "sh" ex) "") (vec 0 "" (at lr 2))))
+           (f1 (chk (and (fx= (at lr 0) 0) (not (fx= (at rr 0) 0)))
+                 (cat "f64->int x86-64 traps cleanly on " hb)
+                 (cat "link=" (str (at lr 0)) " rc=" (str (at rr 0))) fail)))
+      (check-d1-traps-x64 cc obj wd (cdr cases) (fx+ i 1) f1))))
+
+;; Deliverable 1: freestanding `f64->bits`, `bits->f64`, `f64->int`, and x86-64 `f64-{trunc,floor,ceil}`.
+(def- test-d1-f64-ops ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/d1.aln"))
+         (_w (write-file src
+               (cat "(def to-bits ((x f64)) (f64->bits x))\n"
+                    "(def to-bits-s ((x f64)) (u64->i64 (f64->bits x)))\n"
+                    "(def from-bits ((u int)) (bits->f64 u))\n"
+                    "(def from-bits-s ((u int)) (bits->f64 (u64 u)))\n"
+                    "(def to-i64 ((x f64)) (f64->int x))\n"
+                    "(def my-trunc ((x f64)) (f64-trunc x))\n"
+                    "(def my-floor ((x f64)) (f64-floor x))\n"
+                    "(def my-ceil ((x f64)) (f64-ceil x))\n"
+                    "(export-c \"to_bits\" to-bits ((x f64)) -> u64)\n"
+                    "(export-c \"to_bits_s\" to-bits-s ((x f64)) -> i64)\n"
+                    "(export-c \"from_bits\" from-bits ((u u64)) -> f64)\n"
+                    "(export-c \"from_bits_s\" from-bits-s ((u i64)) -> f64)\n"
+                    "(export-c \"to_i64\" to-i64 ((x f64)) -> i64)\n"
+                    "(export-c \"my_trunc\" my-trunc ((x f64)) -> f64)\n"
+                    "(export-c \"my_floor\" my-floor ((x f64)) -> f64)\n"
+                    "(export-c \"my_ceil\" my-ceil ((x f64)) -> f64)\n")))
+         (tgts '("x86-64-linux" "x86-64-linux-android" "aarch64-linux" "aarch64-linux-android"
+                 "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))
+         (f1 (->> fail
+               (check-targets-0und alien src wd "d1" "-O2" "" tgts)
+               (check-targets-0und alien src wd "d1" "-O1" "" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien src wd "d1" "-Os" "" '("x86-64-linux" "aarch64-linux"))))
+         (x64-o2 (cat wd "/d1_x86-64-linux_O2.o"))
+         (f1b (chk (and (not (obj-has-sym-p x64-o2 "rt_b_f64_to_bits"))
+                        (not (obj-has-sym-p x64-o2 "rt_b_bits_to_f64"))
+                        (not (obj-has-sym-p x64-o2 "rt_b_f64_to_int")))
+                "d1 x86-64: zero hosted rt_b_f64_to_bits / rt_b_bits_to_f64 / rt_b_f64_to_int symbols" "" f1))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (stringp cc)
+               (let* ((cs (cat wd "/d1_x64.c")) (_wc (write-file cs (mk-d1-c t)))
+                      (r1 (let ((l (sh/exec-cmd (list cc "-O2" cs (cat wd "/d1_x86-64-linux_O1.o") "-o" (cat wd "/d1_x1")) "")))
+                            (if (fx= (at l 0) 0) (sh/exec-cmd (list (cat wd "/d1_x1")) "") (vec 1 "" (at l 2)))))
+                      (r2 (let ((l (sh/exec-cmd (list cc "-O2" cs x64-o2 "-o" (cat wd "/d1_x2")) "")))
+                            (if (fx= (at l 0) 0) (sh/exec-cmd (list (cat wd "/d1_x2")) "") (vec 1 "" (at l 2)))))
+                      (rs (let ((l (sh/exec-cmd (list cc "-O2" cs (cat wd "/d1_x86-64-linux_Os.o") "-o" (cat wd "/d1_xs")) "")))
+                            (if (fx= (at l 0) 0) (sh/exec-cmd (list (cat wd "/d1_xs")) "") (vec 1 "" (at l 2)))))
+                      (fa (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rs 0) 0))
+                            "d1 x86-64 live exec (-O1/-O2/-Os): all 22 IEEE-754 edge cases + f64->int exact"
+                            (cat "o1=" (str (at r1 0)) " o2=" (str (at r2 0)) " os=" (str (at rs 0))) f1b)))
+                 (check-d1-traps-x64 cc x64-o2 wd
+                   '("0x7FF8000000000000ULL" "0x7FF0000000000000ULL" "0xFFF0000000000000ULL"
+                     "0x43E0000000000000ULL" "0xC3E0000000000001ULL") 0 fa))
+               (progn (print "  [SKIP] d1 x86-64 live exec: gcc/clang not found") f1b)))
+         (clang (sh/which "clang")) (lld (find-lld-tool "ld.lld")) (qa (find-qemu-a64))
+         (f3 (if (and (stringp clang) (stringp lld) (stringp qa))
+               (let* ((cs (cat wd "/d1_a64.c")) (_wc (write-file cs (mk-d1-c nil)))
+                      (r1 (run-a64-nostdlib clang lld qa cs (cat wd "/d1_aarch64-linux_O1.o") (cat wd "/d1_a1")))
+                      (r2 (run-a64-nostdlib clang lld qa cs (cat wd "/d1_aarch64-linux_O2.o") (cat wd "/d1_a2")))
+                      (rs (run-a64-nostdlib clang lld qa cs (cat wd "/d1_aarch64-linux_Os.o") (cat wd "/d1_as")))
+                      (fa (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rs 0) 0))
+                            "d1 AArch64 qemu-aarch64 live exec (-O1/-O2/-Os): all 22 IEEE-754 edge cases + f64->int exact"
+                            (cat "o1=" (str (at r1 0)) " o2=" (str (at r2 0)) " os=" (str (at rs 0)) " " (at r2 2)) f2))
+                      (tcs (cat wd "/d1_a64_tr.c")) (_wt (write-file tcs (mk-d1-trap-c nil "0x7FF8000000000000ULL")))
+                      (tr (run-a64-nostdlib clang lld qa tcs (cat wd "/d1_aarch64-linux_O2.o") (cat wd "/d1_a_tr"))))
+                 (chk (not (fx= (at tr 0) 0)) "f64->int AArch64 qemu-aarch64 traps cleanly on NaN" (cat "rc=" (str (at tr 0))) fa))
+               (progn (print "  [SKIP] d1 AArch64 live exec: clang/ld.lld/qemu-aarch64 not found") f2)))
+         (wsrc (cat wd "/d1_w.aln"))
+         (_ww (write-file wsrc
+                (cat "(def my-trunc ((x f64)) (f64-trunc x))\n(def my-floor ((x f64)) (f64-floor x))\n"
+                     "(def my-ceil ((x f64)) (f64-ceil x))\n(def to-i64 ((x f64)) (f64->int x))\n"
+                     "(export-c \"my_trunc\" my-trunc ((x f64)) -> f64)\n(export-c \"my_floor\" my-floor ((x f64)) -> f64)\n"
+                     "(export-c \"my_ceil\" my-ceil ((x f64)) -> f64)\n(export-c \"to_i64\" to-i64 ((x f64)) -> i64)\n")))
+         (wout (cat wd "/d1_w.wasm"))
+         (wcr (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-minimal-abi" "-O2" "--verify-ir" "--file" wsrc "--out-obj" wout) ""))
+         (node (sh/which "node")))
+    (if (and (fx= (at wcr 0) 0) (stringp node))
+      (let ((nr (sh/exec-cmd (list node "-e"
+                  "const fs=require('fs'),m=new WebAssembly.Module(fs.readFileSync(process.argv[1])),e=new WebAssembly.Instance(m).exports; const f64=new Float64Array(1),u64=new BigUint64Array(f64.buffer); const b=x=>{f64[0]=x;return u64[0];}; if(b(e.my_trunc(-0.5))!==0x8000000000000000n||e.my_floor(-1.5)!==-2||e.my_ceil(1.5)!==2||e.to_i64(-1.9)!==-1n) process.exit(1);"
+                  wout) "")))
+        (chk (fx= (at nr 0) 0) "d1 Wasm32 live exec (node): f64-{trunc,floor,ceil} + f64->int exact" (at nr 2) f3))
+      (chk (fx= (at wcr 0) 0) "d1 Wasm32 compiles (--verify-ir)" (at wcr 2) f3))))
+
+;; Decode one unsigned LEB128 from binary string `b` at `pos`, returning `(cons val next-pos)`.
+(def- rd-uleb ((b str) (pos i64) (v i64) (sh i64)) -> any
+  (let ((x (byte b pos)))
+    (if (fx= (fxand x 128) 0)
+      (cons (+ v (* x sh)) (fx+ pos 1))
+      (rd-uleb b (fx+ pos 1) (+ v (* (fxand x 127) sh)) (* sh 128)))))
+
+;; Decode one signed LEB128 from binary string `b` at `pos`, returning next position.
+(def- skip-sleb ((b str) (pos i64)) -> i64
+  (if (fx= (fxand (byte b pos) 128) 0) (fx+ pos 1) (skip-sleb b (fx+ pos 1))))
+
+;; True when `b[off..off+5)` is a valid 5-byte padded LEB128 immediate.
+(def- leb5-p ((b str) (off i64)) -> bool
+  (and (fx<= (fx+ off 5) (len b))
+       (fx>= (byte b off) 128) (fx>= (byte b (fx+ off 1)) 128)
+       (fx>= (byte b (fx+ off 2)) 128) (fx>= (byte b (fx+ off 3)) 128)
+       (fx< (byte b (fx+ off 4)) 128)))
+
+;; Validate all `rem` entries in `reloc.CODE` against CODE payload `cpay` (`b[cstart..cend)`).
+(def- check-reloc-entries ((b str) (pos i64) (end i64) (rem i64) (cstart i64) (cend i64)) -> bool
+  (cond
+    ((fx<= rem 0) (fx= pos end))
+    ((fx>= pos end) nil)
+    (t
+     (let* ((rt (byte b pos)) (ro (rd-uleb b (fx+ pos 1) 0 1)) (ri (rd-uleb b (cdr ro) 0 1))
+            (p2 (if (or (fx= rt 3) (fx= rt 4) (fx= rt 5)) (skip-sleb b (cdr ri)) (cdr ri)))
+            (abs-off (fx+ cstart (car ro))))
+       (if (and (fx>= abs-off cstart) (fx<= (fx+ abs-off 5) cend) (leb5-p b abs-off))
+         (check-reloc-entries b p2 end (fx- rem 1) cstart cend)
+         nil)))))
+
+;; Scan binary string `b` for little-endian 32-bit word `w` aligned on 4 bytes (for Mach-O64 ARM64 instruction pins).
+(def- has-u32-word ((b str) (w i64) (i i64) (n i64)) -> bool
+  (cond ((fx> (fx+ i 4) n) nil) ((fx= (rd-u32 b i) w) t) (t (has-u32-word b w (fx+ i 4) n))))
+
+;; Verify untyped `f64->int`, `f64->bits`, and `f64-floor` under `--lib --freestanding` across `-O1`, `-O2`, and `-Os`.
+(def- test-d1-untyped-f64 ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((usrc (cat wd "/d1_u.aln"))
+         (_w (write-file usrc
+               (cat "(def to-i64-untyped (x) (f64->int x))\n"
+                    "(def to-bits-untyped (x) (f64->bits x))\n"
+                    "(def floor-untyped (x) (f64->int (f64-floor x)))\n"
+                    "(export-c \"bad_i64_untyped\" to-i64-untyped ((x i64)) -> i64)\n"
+                    "(export-c \"bad_bits_untyped\" to-bits-untyped ((x i64)) -> u64)\n"
+                    "(export-c \"bad_floor_untyped\" floor-untyped ((x i64)) -> i64)\n")))
+         (f1 (->> fail
+               (check-targets-0und alien usrc wd "d1u" "-O1" "" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien usrc wd "d1u" "-O2" "" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien usrc wd "d1u" "-Os" "" '("x86-64-linux" "aarch64-linux"))))
+         (wsrc (cat wd "/d1_uw.aln"))
+         (_w2 (write-file wsrc
+                (cat "(def to-i64-untyped (x) (f64->int x))\n"
+                     "(def to-bits-untyped (x) (f64->bits x))\n"
+                     "(def floor-untyped (x) (f64->int (f64-floor x)))\n"
+                     "(def wrap-i64 ((x f64)) (to-i64-untyped x))\n"
+                     "(def wrap-bits ((x f64)) (to-bits-untyped x))\n"
+                     "(def wrap-floor ((x f64)) (floor-untyped x))\n"
+                     "(export-c \"to_i64_untyped\" wrap-i64 ((x f64)) -> i64)\n"
+                     "(export-c \"to_bits_untyped\" wrap-bits ((x f64)) -> u64)\n"
+                     "(export-c \"floor_untyped\" wrap-floor ((x f64)) -> i64)\n")))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f2 (->> f1
+               (check-targets-0und alien wsrc wd "d1uw" "-O2" "" '("x86-64-linux"))
+               (check-targets-0und alien wsrc wd "d1uw" "-Os" "" '("x86-64-linux")))))
+    (if (not (stringp cc))
+      (progn (print "  [SKIP] d1 untyped f64 live exec: gcc/clang not found") f2)
+      (let* ((cs (cat wd "/d1_uw.c"))
+             (_wc (write-file cs
+                    (cat "#include <stdint.h>\nextern int64_t to_i64_untyped(double);\n"
+                         "extern uint64_t to_bits_untyped(double);\nextern int64_t floor_untyped(double);\n"
+                         "int main(void){ if(to_i64_untyped(-3.75)!=-3||to_bits_untyped(-0.0)!=0x8000000000000000ULL||floor_untyped(-1.25)!=-2) return 1; return 0; }\n")))
+             (l2 (sh/exec-cmd (list cc "-O2" cs (cat wd "/d1uw_x86-64-linux_O2.o") "-o" (cat wd "/d1uw2")) ""))
+             (r2 (if (fx= (at l2 0) 0) (sh/exec-cmd (list (cat wd "/d1uw2")) "") (vec 1 "" (at l2 2))))
+             (ls (sh/exec-cmd (list cc "-O2" cs (cat wd "/d1uw_x86-64-linux_Os.o") "-o" (cat wd "/d1uws")) ""))
+             (rs (if (fx= (at ls 0) 0) (sh/exec-cmd (list (cat wd "/d1uws")) "") (vec 1 "" (at ls 2))))
+             (tcs (cat wd "/d1_utr.c"))
+             (_wt (write-file tcs "#include <stdint.h>\nextern int64_t bad_i64_untyped(int64_t);\nint main(void){ volatile int64_t v=bad_i64_untyped(42); (void)v; return 0; }\n"))
+             (lt (sh/exec-cmd (list cc "-O2" tcs (cat wd "/d1u_x86-64-linux_O1.o") "-o" (cat wd "/d1utr")) ""))
+             (rt (if (fx= (at lt 0) 0) (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\"" "sh" (cat wd "/d1utr")) "") (vec 0 "" (at lt 2)))))
+        (->> f2
+          (chk (and (fx= (at r2 0) 0) (fx= (at rs 0) 0)) "d1 untyped f64->int/f64->bits/f64-floor live exec (-O2/-Os)" (cat (at r2 2) (at rs 2)))
+          (chk (and (fx= (at lt 0) 0) (not (fx= (at rt 0) 0))) "d1 untyped f64->int (-O1) traps cleanly on non-f64 input" (cat "rc=" (str (at rt 0)))))))))
+
+;; Scan all sections of a `--wasm-reloc` `.o` binary; rejects Memory (5), Global (6), and Export (7) sections.
+(def- inspect-wasm-reloc-loop ((b str) (pos i64) (n i64) (sidx i64) (cstart i64) (cend i64) (cord i64) (has-lk bool) (has-rc bool) (rc-ok bool) (no-emg bool)) -> (vec any)
+  (if (fx>= pos n)
+    (vec (and (fx= pos n) has-lk has-rc rc-ok no-emg (fx>= cord 0)) has-lk has-rc cord no-emg)
+    (let* ((sid (byte b pos))
+           (sr (rd-uleb b (fx+ pos 1) 0 1))
+           (p0 (cdr sr))
+           (p1 (fx+ p0 (car sr))))
+      (cond
+        ((fx> p1 n) (vec nil nil nil -1 nil))
+        ((or (fx= sid 5) (fx= sid 6) (fx= sid 7))
+         (inspect-wasm-reloc-loop b p1 n (fx+ sidx 1) cstart cend cord has-lk has-rc rc-ok nil))
+        ((fx= sid 10)
+         (inspect-wasm-reloc-loop b p1 n (fx+ sidx 1) p0 p1 sidx has-lk has-rc rc-ok no-emg))
+        ((fx= sid 0)
+         (let* ((nr (rd-uleb b p0 0 1)) (ns (cdr nr)) (ne (fx+ ns (car nr))) (nm (sub b ns ne)))
+           (cond
+             ((equal nm "linking")
+              (let* ((vr (rd-uleb b ne 0 1)) (v2-ok (and (fx= (car vr) 2) (fx< (cdr vr) p1) (fx= (byte b (cdr vr)) 8))))
+                (inspect-wasm-reloc-loop b p1 n (fx+ sidx 1) cstart cend cord (and has-lk v2-ok) has-rc rc-ok no-emg)))
+             ((equal nm "reloc.CODE")
+              (let* ((sr2 (rd-uleb b ne 0 1)) (cnt (rd-uleb b (cdr sr2) 0 1))
+                     (ok-r (and (fx= (car sr2) cord) (fx> (car cnt) 0)
+                                (check-reloc-entries b (cdr cnt) p1 (car cnt) cstart cend))))
+                (inspect-wasm-reloc-loop b p1 n (fx+ sidx 1) cstart cend cord has-lk t (and rc-ok ok-r) no-emg)))
+             (t (inspect-wasm-reloc-loop b p1 n (fx+ sidx 1) cstart cend cord has-lk has-rc rc-ok no-emg)))))
+        (t (inspect-wasm-reloc-loop b p1 n (fx+ sidx 1) cstart cend cord has-lk has-rc rc-ok no-emg))))))
+
+;; Run JS snippet `js` against `.wasm` file `lw` in both Node and Bun (zero skips when both are installed).
+(def- run-wasm-js-both ((lw str) (js str) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((node (sh/which "node")) (bun (find-bun))
+         (f1 (if (stringp node)
+               (let ((nr (sh/exec-cmd (list node "-e" js lw) "")))
+                 (chk (fx= (at nr 0) 0) (cat lbl " (Node)") (at nr 2) fail))
+               (progn (print (cat "  [SKIP] " lbl " (Node): node not found")) fail))))
+    (if (stringp bun)
+      (let ((br (sh/exec-cmd (list bun "-e" js lw) "")))
+        (chk (fx= (at br 0) 0) (cat lbl " (Bun)") (at br 2) f1))
+      (progn (print (cat "  [SKIP] " lbl " (Bun): bun not found")) f1))))
+
+;; Verify static strings + `reloc.DATA` (`bool`/`rt_val_t`) across `-O1`/`-O2`/`-Os` at two linker bases.
+(def- test-d2-reloc-strings ((alien str) (wld str) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (src (cat wd "/d2_str.aln"))
+           (obj (cat wd "/d2_str_" tag ".o"))
+           (cr (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--verify-ir" "--file" src "--out-obj" obj) ""))
+           (b (if (fx= (at cr 0) 0) (read-file obj) ""))
+           (ir (if (fx>= (len b) 8) (inspect-wasm-reloc-loop b 8 (len b) 0 -1 -1 -1 t nil t t) (vec nil nil nil -1 nil)))
+           (f1 (chk (and (fx= (at cr 0) 0) (at ir 0) (s/contains b "reloc.DATA"))
+                 (cat "d2 --wasm-reloc static strings + reloc.DATA " opt " (0 globals, linking v2, reloc.CODE + reloc.DATA)")
+                 (at cr 2) fail))
+           (lw1 (cat wd "/d2_str_" tag "_1024.wasm")) (lw2 (cat wd "/d2_str_" tag "_131072.wasm"))
+           (l1 (sh/exec-cmd (list wld "--no-entry" "--export=get_b" "--export=get_b2" "--export=is_pos" "--no-stack-first" "--global-base=1024" obj "-o" lw1) ""))
+           (l2 (sh/exec-cmd (list wld "--no-entry" "--export=get_b" "--export=get_b2" "--export=is_pos" "--stack-first" "--global-base=131072" obj "-o" lw2) ""))
+           (js "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.get_b(0)!==65||e.get_b(7)!==72||e.get_b2(0)!==110||e.get_b2(4)!==99||e.is_pos(5)!==1||e.is_pos(-3)!==0) process.exit(1);")
+           (f2 (if (and (fx= (at l1 0) 0) (fx= (at l2 0) 0))
+                 (->> f1
+                   (run-wasm-js-both lw1 js (cat "d2 static strings + reloc.DATA " opt " @ base=1024"))
+                   (run-wasm-js-both lw2 js (cat "d2 static strings + reloc.DATA " opt " @ base=131072")))
+                 (chk nil (cat "d2 wasm-ld static strings " opt) (cat (at l1 2) " " (at l2 2)) f1))))
+      (test-d2-reloc-strings alien wld wd (cdr opts) f2))))
+
+;; Stress-test `--wasm-reloc` with C11 40 KiB stack buffer, base=1024 C static array, NULL trap, and 2 Alien `.o` + C11 `.o`.
+(def- test-d2-reloc-multi-and-mem ((alien str) (clang str) (wld str) (wd str) (obj str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((scs (cat wd "/d2_stk.c")) (sco (cat wd "/d2_stk.o"))
+         (_ws (write-file scs
+                (cat "#include <stdint.h>\n"
+                     "extern int32_t alien_entry(int32_t a, int32_t b);\n"
+                     "extern int32_t alien_sum_buf(void *p, int32_t n);\n"
+                     "extern int32_t alien_write_sum(void *dst, int32_t a, int32_t b);\n"
+                     "int32_t c_mul_add(int32_t a, int32_t b, int32_t c) { return a * b + c; }\n"
+                     "static int32_t low_arr[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};\n"
+                     "static int32_t low_out = 0;\n"
+                     "int32_t c_check_40k_stack(void) {\n"
+                     "  volatile uint32_t buf[10240];\n"
+                     "  for (uint32_t i = 0; i < 10240; i++) buf[i] = 0xA55A0000u ^ i;\n"
+                     "  int32_t r = alien_entry(5, 6);\n"
+                     "  for (uint32_t i = 0; i < 10240; i++) if (buf[i] != (0xA55A0000u ^ i)) return -100 - (int32_t)i;\n"
+                     "  return r;\n"
+                     "}\n"
+                     "int32_t c_check_low_base(void) {\n"
+                     "  if ((uintptr_t)low_arr >= 4096) return -1;\n"
+                     "  int32_t s0 = alien_sum_buf(low_arr, 16);\n"
+                     "  int32_t w = alien_write_sum(&low_out, 5, 6);\n"
+                     "  if (s0 != 136 || low_out != w) return -2;\n"
+                     "  for (int i = 0; i < 16; i++) if (low_arr[i] != i + 1) return -3;\n"
+                     "  return s0 + w;\n"
+                     "}\n")))
+         (ccr (sh/exec-cmd (list clang "--target=wasm32" "-O2" "-c" scs "-o" sco) ""))
+         (lw-stk (cat wd "/d2_stk.wasm")) (lw-low (cat wd "/d2_low.wasm"))
+         (l-stk (if (fx= (at ccr 0) 0)
+                  (sh/exec-cmd (list wld "--no-entry" "--stack-first" "-z" "stack-size=65536"
+                    "--export=c_check_40k_stack" "--export=alien_sum_buf" obj sco "-o" lw-stk) "")
+                  (vec 1 "" (at ccr 2))))
+         (l-low (if (fx= (at ccr 0) 0)
+                  (sh/exec-cmd (list wld "--no-entry" "--no-stack-first" "--global-base=1024"
+                    "--export=c_check_low_base" "--export=alien_sum_buf" obj sco "-o" lw-low) "")
+                  (vec 1 "" (at ccr 2))))
+         (js-stk "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.c_check_40k_stack()!==63) process.exit(1); let trapped=false; try{e.alien_sum_buf(0,1);}catch(_){trapped=true;} if(!trapped) process.exit(2);")
+         (js-low "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.c_check_low_base()!==199) process.exit(1); let trapped=false; try{e.alien_sum_buf(0,1);}catch(_){trapped=true;} if(!trapped) process.exit(2);")
+         (f1 (if (and (fx= (at l-stk 0) 0) (fx= (at l-low 0) 0))
+               (->> fail
+                 (run-wasm-js-both lw-stk js-stk "d2 C11 40 KiB stack buffer (--stack-first, 0 corrupted words) + NULL trap")
+                 (run-wasm-js-both lw-low js-low "d2 C11 static array @ base=1024 (<4KiB c-ptr R/W, 0 corruption) + NULL trap"))
+               (chk nil "d2 wasm-ld 40 KiB stack / base=1024" (cat (at l-stk 2) " " (at l-low 2)) fail)))
+         (sa (cat wd "/d2_ma.aln")) (sb (cat wd "/d2_mb.aln")) (oa (cat wd "/d2_ma.o")) (ob (cat wd "/d2_mb.o"))
+         (_wa (write-file sa "(def helper ((x i64)) (fx+ x 10))\n(def mod-a ((i i64)) (fx+ (helper i) (byte \"ALPHA\" i)))\n(export-c \"mod_a\" mod-a ((i i32)) -> i32)\n"))
+         (_wb (write-file sb "(extern-c call-a \"mod_a\" ((i i32)) -> i32)\n(extern-c c-mul \"c_mul_add\" ((a i32) (b i32) (c i32)) -> i32)\n(def helper ((x i64)) (fx* x 2))\n(def mod-b ((i i64)) !ffi (fx+ (fx+ (helper (byte \"BETA\" i)) (call-a i)) (c-mul i 3 1)))\n(export-c \"mod_b\" mod-b ((i i32)) -> i32)\n"))
+         (ca (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "-O2" "--verify-ir" "--file" sa "--out-obj" oa) ""))
+         (cb (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "-O2" "--caps" "ffi" "--verify-ir" "--file" sb "--out-obj" ob) ""))
+         (lw-m (cat wd "/d2_multi.wasm"))
+         (lm (if (and (fx= (at ca 0) 0) (fx= (at cb 0) 0))
+               (sh/exec-cmd (list wld "--no-entry" "--export=mod_a" "--export=mod_b" oa ob sco "-o" lw-m) "")
+               (vec 1 "" (cat (at ca 2) " " (at cb 2)))))
+         (js-m "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.mod_a(0)!==75||e.mod_b(0)!==208||e.mod_b(1)!==229) process.exit(1);"))
+    (if (fx= (at lm 0) 0)
+      (run-wasm-js-both lw-m js-m "d2 TWO Alien --wasm-reloc .o files + C11 .o linked via wasm-ld (0 symbol/data/global collisions)" f1)
+      (chk nil "d2 wasm-ld 2 Alien .o + C11 .o" (at lm 2) f1))))
+
+;; Pin all 3 string-literal/peephole shapes + large-immediate `ffi-write-i32`/`ffi-write-u16` across `-O1`/`-O2`/`-Os`.
+(def- test-d2-reloc-peep-and-imm ((alien str) (clang str) (wld str) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (src (cat wd "/d2_peep.aln")) (obj (cat wd "/d2_peep_" tag ".o"))
+           (cs (cat wd "/d2_peep.c")) (co (cat wd "/d2_peep_c.o")) (lw (cat wd "/d2_peep_" tag ".wasm"))
+           (cr (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" obj) ""))
+           (ccr (if (fx= (at cr 0) 0) (sh/exec-cmd (list clang "--target=wasm32" "-O2" "-c" cs "-o" co) "") (vec 1 "" (at cr 2))))
+           (ldr (if (fx= (at ccr 0) 0)
+                  (sh/exec-cmd (list wld "--no-entry" "--export=c_peep_driver" "--export=f_alpha" "--export=f_hello" obj co "-o" lw) "")
+                  (vec 1 "" (at ccr 2))))
+           (js "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.f_alpha(0n)!==75n||e.f_alpha(4n)!==79n||e.f_hello(5n,0n)!==505n||e.c_peep_driver()!==105516) process.exit(1);")
+           (f1 (if (fx= (at ldr 0) 0)
+                 (run-wasm-js-both lw js (cat "d2 reloc opaque pseudo-op (3 string shapes) + ffi-write-i32(100000)/u16(5000) " opt) fail)
+                 (chk nil (cat "d2 reloc peep+imm compile/link " opt) (cat (at cr 2) " " (at ldr 2)) fail))))
+      (test-d2-reloc-peep-and-imm alien clang wld wd (cdr opts) f1))))
+
+;; Pin live C11 -> Alien -> C11 `c-ptr` and unboxed `f64` `extern-c` pass-through across `-O1`/`-O2`/`-Os` + fail-closed checks.
+(def- test-d2-reloc-ext-cptr-f64-io ((alien str) (clang str) (wld str) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (src (cat wd "/d2_ext.aln")) (obj (cat wd "/d2_ext_" tag ".o"))
+           (cs (cat wd "/d2_ext.c")) (co (cat wd "/d2_ext_c.o")) (lw (cat wd "/d2_ext_" tag ".wasm"))
+           (cr (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" obj) ""))
+           (ccr (if (fx= (at cr 0) 0) (sh/exec-cmd (list clang "--target=wasm32" "-O2" "-c" cs "-o" co) "") (vec 1 "" (at cr 2))))
+           (ldr (if (fx= (at ccr 0) 0)
+                  (sh/exec-cmd (list wld "--no-entry" "--export=c_ext_driver" obj co "-o" lw) "")
+                  (vec 1 "" (at ccr 2))))
+           (js "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.c_ext_driver()!==0) process.exit(1);")
+           (f1 (if (fx= (at ldr 0) 0)
+                 (run-wasm-js-both lw js (cat "d2 reloc extern-c c-ptr + unboxed f64 C11->Alien->C11 " opt) fail)
+                 (chk nil (cat "d2 reloc extern-c c-ptr/f64 compile/link " opt) (cat (at cr 2) " " (at ldr 2)) fail)))
+           (r-io (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--caps" "io" "--file" (cat wd "/d2_print.aln") "--out-obj" (cat wd "/d2_pr_" tag ".o")) ""))
+           (f2 (chk (and (not (fx= (at r-io 0) 0)) (s/contains (at r-io 2) "print I/O"))
+                 (cat "d2 fail-closed: --wasm-reloc rejects (print \"hello\") " opt) (at r-io 2) f1)))
+      (test-d2-reloc-ext-cptr-f64-io alien clang wld wd (cdr opts) f2))))
+
+;; Pin fail-closed rejection of literal/local/select constant memory addresses under `--wasm-reloc` across `-O1`/`-O2`/`-Os`,
+;; while verifying NULL-guarded dynamic `c-ptr` loads still compile cleanly with `--verify-ir`.
+(def- test-d2-reloc-const-addr ((alien str) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (r1 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--caps" "ffi" "--verify-ir" "--file" (cat wd "/d2_ka_rd.aln") "--out-obj" (cat wd "/d2_ka_rd_" tag ".o")) ""))
+           (r2 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--caps" "ffi" "--verify-ir" "--file" (cat wd "/d2_ka_wr.aln") "--out-obj" (cat wd "/d2_ka_wr_" tag ".o")) ""))
+           (r3 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--caps" "ffi" "--verify-ir" "--file" (cat wd "/d2_ka_loc.aln") "--out-obj" (cat wd "/d2_ka_loc_" tag ".o")) ""))
+           (r4 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--caps" "ffi" "--verify-ir" "--file" (cat wd "/d2_ka_ok.aln") "--out-obj" (cat wd "/d2_ka_ok_" tag ".o")) ""))
+           (r5 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--caps" "ffi" "--verify-ir" "--file" (cat wd "/d2_ka_loop.aln") "--out-obj" (cat wd "/d2_ka_loop_" tag ".o")) ""))
+           (r6 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt "--caps" "ffi" "--verify-ir" "--file" (cat wd "/d2_ka_null_loop.aln") "--out-obj" (cat wd "/d2_ka_nloop_" tag ".o")) ""))
+           (f1 (->> fail
+                 (chk (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "unrelocated constant address"))
+                   (cat "d2 fail-closed: (ffi-read-i32 1024 0) rejected under --wasm-reloc " opt) (at r1 2))
+                 (chk (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "unrelocated constant address"))
+                   (cat "d2 fail-closed: (ffi-write-i32 1024 0 42) rejected under --wasm-reloc " opt) (at r2 2))
+                 (chk (and (not (fx= (at r3 0) 0)) (s/contains (at r3 2) "unrelocated constant address"))
+                   (cat "d2 fail-closed: local/select 1024/2048 addr rejected under --wasm-reloc " opt) (at r3 2))
+                 (chk (and (not (fx= (at r5 0) 0)) (s/contains (at r5 2) "unrelocated constant address"))
+                   (cat "d2 fail-closed: tail-recursive loop back-edge 1024 addr rejected under --wasm-reloc " opt) (at r5 2))
+                 (chk (fx= (at r4 0) 0) (cat "d2 NULL-guarded dynamic c-ptr load accepted under --wasm-reloc " opt) (at r4 2))
+                 (chk (fx= (at r6 0) 0) (cat "d2 NULL-guarded loop-carried c-ptr load accepted under --wasm-reloc " opt) (at r6 2)))))
+      (test-d2-reloc-const-addr alien wd (cdr opts) f1))))
+
+;; Pin inter-procedural constant-address provenance (direct calls, mixed callers, recursive return values,
+;; NULL-guarded recursion) and the 9-local loop rotation chain (`a->b->c->d->e->f->g->h->i`) across `-O1`/`-O2`/`-Os`.
+(def- test-d2-reloc-ip-and-rot9-opt ((alien str) (clang str) (wld str) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (run (lambda ((nm str))
+                  (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                                 "--caps" "ffi" "--verify-ir" "--file" (cat wd "/" nm ".aln")
+                                 "--out-obj" (cat wd "/" nm "_" tag ".o")) "")))
+           (r-a1 (run "d2_ip_rd"))
+           (r-a2 (run "d2_ip_rd_mix"))
+           (r-b  (run "d2_ip_walk"))
+           (r-c1 (run "d2_ip_ret_t"))
+           (r-c2 (run "d2_ip_ret_nt"))
+           (r-d1 (run "d2_ip_nwalk_rec_ok"))
+           (r-d2 (run "d2_ip_nwalk_bad"))
+           (r-d3 (run "d2_ip_nwalk_rec_bad"))
+           (r-r9 (run "d2_rot9_ok"))
+           (r-r9b (run "d2_rot9_bad"))
+           (f1 (->> fail
+                 (chk (and (not (fx= (at r-a1 0) 0)) (s/contains (at r-a1 2) "unrelocated constant address"))
+                   (cat "d2 ip-prov (a1): helper (rd 1024) rejected " opt) (at r-a1 2))
+                 (chk (and (not (fx= (at r-a2 0) 0)) (s/contains (at r-a2 2) "unrelocated constant address"))
+                   (cat "d2 ip-prov (a2): mixed (rd c_ptr)+(rd 1024) rejected " opt) (at r-a2 2))
+                 (chk (and (not (fx= (at r-b 0) 0)) (s/contains (at r-b 2) "unrelocated constant address"))
+                   (cat "d2 ip-prov (b): wrapper (walk 1024 n 0) rejected " opt) (at r-b 2))
+                 (chk (and (not (fx= (at r-c1 0) 0)) (s/contains (at r-c1 2) "unrelocated constant address"))
+                   (cat "d2 ip-prov (c1): tail-recursive helper returning 1024 rejected " opt) (at r-c1 2))
+                 (chk (and (not (fx= (at r-c2 0) 0)) (s/contains (at r-c2 2) "unrelocated constant address"))
+                   (cat "d2 ip-prov (c2): non-tail-recursive helper returning 1024 rejected " opt) (at r-c2 2))
+                 (chk (fx= (at r-d1 0) 0)
+                   (cat "d2 ip-prov (d1): NULL-guarded non-tail recursive (nwalk-rec 0 ptr n) accepted " opt) (at r-d1 2))
+                 (chk (and (not (fx= (at r-d2 0) 0)) (s/contains (at r-d2 2) "unrelocated constant address"))
+                   (cat "d2 ip-prov (d2): (nwalk 1024 ptr n 0) rejected " opt) (at r-d2 2))
+                 (chk (and (not (fx= (at r-d3 0) 0)) (s/contains (at r-d3 2) "unrelocated constant address"))
+                   (cat "d2 ip-prov (d3): (nwalk-rec 1024 ptr n) rejected " opt) (at r-d3 2))
+                 (chk (fx= (at r-r9 0) 0)
+                   (cat "d2 rot9: valid 9-local loop rotation chain compiles under --wasm-reloc " opt) (at r-r9 2))
+                 (chk (and (not (fx= (at r-r9b 0) 0)) (s/contains (at r-r9b 2) "unrelocated constant address"))
+                   (cat "d2 rot9: 9-local loop rotation seeded with 1024 rejected " opt) (at r-r9b 2))))
+           (co (cat wd "/d2_rot9_c.o"))
+           (lw (cat wd "/d2_rot9_" tag ".wasm"))
+           (ccr (if (fx= (at r-r9 0) 0) (sh/exec-cmd (list clang "--target=wasm32" "-O2" "-c" (cat wd "/d2_rot9.c") "-o" co) "") (vec 1 "" "")))
+           (ldr (if (fx= (at ccr 0) 0) (sh/exec-cmd (list wld "--no-entry" "--export=c_rot9_driver" (cat wd "/d2_rot9_ok_" tag ".o") co "-o" lw) "") (vec 1 "" (at ccr 2))))
+           (js "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.c_rot9_driver()!==168) process.exit(1);")
+           (f2 (if (fx= (at ldr 0) 0)
+                 (run-wasm-js-both lw js (cat "d2 rot9 live exec (9-local loop rotation chain) " opt) f1)
+                 (chk nil (cat "d2 rot9 wasm-ld link " opt) (at ldr 2) f1))))
+      (test-d2-reloc-ip-and-rot9-opt alien clang wld wd (cdr opts) f2))))
+
+;; Write source fixtures for inter-procedural provenance + 9-local loop rotation chain and run across `-O1`/`-O2`/`-Os`.
+(def- test-d2-reloc-ip-and-rot9 ((alien str) (clang str) (wld str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((_a1 (write-file (cat wd "/d2_ip_rd.aln")
+                (cat "(def rd (p) !ffi (ffi-read-i32 p 0))\n"
+                     "(def bad () !ffi (rd 1024))\n"
+                     "(export-c \"bad\" bad () -> i32)\n")))
+         (_a2 (write-file (cat wd "/d2_ip_rd_mix.aln")
+                (cat "(def rd (p) !ffi (ffi-read-i32 p 0))\n"
+                     "(def mixed ((p int) (flag i64)) !ffi (if (fx= flag 0) (rd p) (rd 1024)))\n"
+                     "(export-c \"mixed\" mixed ((p c-ptr) (flag i32)) -> i32)\n")))
+         (_b  (write-file (cat wd "/d2_ip_walk.aln")
+                (cat "(def walk ((p int) (n i64) (acc i64)) !ffi (if (fx<= n 0) acc (walk p (fx- n 1) (fx+ acc (ffi-read-i32 p 0)))))\n"
+                     "(def start ((n i64)) !ffi (walk 1024 n 0))\n"
+                     "(export-c \"start\" start ((n i32)) -> i32)\n")))
+         (_c1 (write-file (cat wd "/d2_ip_ret_t.aln")
+                (cat "(def mk-bad ((n i64)) (if (fx<= n 0) 1024 (mk-bad (fx- n 1))))\n"
+                     "(def use-bad ((n i64)) !ffi (ffi-read-i32 (mk-bad n) 0))\n"
+                     "(export-c \"use_bad\" use-bad ((n i32)) -> i32)\n")))
+         (_c2 (write-file (cat wd "/d2_ip_ret_nt.aln")
+                (cat "(def mk-bad-nt ((n i64)) (if (fx<= n 0) 1024 (fx+ (mk-bad-nt (fx- n 1)) 0)))\n"
+                     "(def use-bad-nt ((n i64)) !ffi (ffi-read-i32 (mk-bad-nt n) 0))\n"
+                     "(export-c \"use_bad_nt\" use-bad-nt ((n i32)) -> i32)\n")))
+         (_d1 (write-file (cat wd "/d2_ip_nwalk_rec_ok.aln")
+                (cat "(def nwalk-rec ((q int) (p int) (n i64)) !ffi\n"
+                     "  (if (fx<= n 0) 0 (fx+ (if (ffi-ptr-null? q) 0 (ffi-read-i32 q 0)) (nwalk-rec p p (fx- n 1)))))\n"
+                     "(def nstart-rec ((p int) (n i64)) !ffi (nwalk-rec 0 p n))\n"
+                     "(export-c \"nstart_rec\" nstart-rec ((p c-ptr) (n i32)) -> i32)\n")))
+         (_d2 (write-file (cat wd "/d2_ip_nwalk_bad.aln")
+                (cat "(def nwalk ((q int) (p int) (n i64) (acc i64)) !ffi\n"
+                     "  (if (fx<= n 0) acc (nwalk p p (fx- n 1) (fx+ acc (if (ffi-ptr-null? q) 0 (ffi-read-i32 q 0))))))\n"
+                     "(def nstart-bad ((p int) (n i64)) !ffi (nwalk 1024 p n 0))\n"
+                     "(export-c \"nstart_bad\" nstart-bad ((p c-ptr) (n i32)) -> i32)\n")))
+         (_d3 (write-file (cat wd "/d2_ip_nwalk_rec_bad.aln")
+                (cat "(def nwalk-rec ((q int) (p int) (n i64)) !ffi\n"
+                     "  (if (fx<= n 0) 0 (fx+ (if (ffi-ptr-null? q) 0 (ffi-read-i32 q 0)) (nwalk-rec p p (fx- n 1)))))\n"
+                     "(def nstart-rec-bad ((p int) (n i64)) !ffi (nwalk-rec 1024 p n))\n"
+                     "(export-c \"nstart_rec_bad\" nstart-rec-bad ((p c-ptr) (n i32)) -> i32)\n")))
+         (_r9 (write-file (cat wd "/d2_rot9_ok.aln")
+                (cat "(def rot9 ((p int) (n i64) (a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (i int) (acc i64)) !ffi\n"
+                     "  (if (fx<= n 0) (fx+ acc (if (ffi-ptr-null? i) 0 (ffi-read-i32 i 0)))\n"
+                     "    (rot9 p (fx- n 1) p a b c d e f g h (fx+ acc (if (ffi-ptr-null? i) 0 (ffi-read-i32 i 0))))))\n"
+                     "(def run-rot9 ((p int) (n i64)) !ffi (rot9 p n 0 0 0 0 0 0 0 0 0 0))\n"
+                     "(export-c \"run_rot9\" run-rot9 ((p c-ptr) (n i32)) -> i32)\n")))
+         (_r9b (write-file (cat wd "/d2_rot9_bad.aln")
+                 (cat "(def rot9 ((p int) (n i64) (a int) (b int) (c int) (d int) (e int) (f int) (g int) (h int) (i int) (acc i64)) !ffi\n"
+                      "  (if (fx<= n 0) (fx+ acc (if (ffi-ptr-null? i) 0 (ffi-read-i32 i 0)))\n"
+                      "    (rot9 p (fx- n 1) p a b c d e f g h (fx+ acc (if (ffi-ptr-null? i) 0 (ffi-read-i32 i 0))))))\n"
+                      "(def run-rot9-bad ((n i64)) !ffi (rot9 1024 n 0 0 0 0 0 0 0 0 0 0))\n"
+                      "(export-c \"run_rot9_bad\" run-rot9-bad ((n i32)) -> i32)\n")))
+         (_rc (write-file (cat wd "/d2_rot9.c")
+                (cat "#include <stdint.h>\n"
+                     "extern int32_t run_rot9(void *p, int32_t n);\n"
+                     "int32_t c_rot9_driver(void) { int32_t v = 42; return run_rot9(&v, 12); }\n"))))
+    (test-d2-reloc-ip-and-rot9-opt alien clang wld wd '("-O1" "-O2" "-Os") fail)))
+
+;; Build a `n`-function direct-call chain (`c0 -> c1 -> ... -> c{n-1}`) either passing `p` forward or returning `1024` backward.
+(def- mk-chain-fns ((i i64) (n i64) (ret-p bool) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let ((line (cond
+                  ((and ret-p (fx= i (fx- n 1))) (cat "(def r" (str i) " ((x i64)) (if (fx= x 999999) 2048 1024))\n"))
+                  (ret-p (cat "(def r" (str i) " ((x i64)) (fx+ (r" (str (fx+ i 1)) " x) 0))\n"))
+                  ((fx= i (fx- n 1)) (cat "(def c" (str i) " ((p int) (x i64)) !ffi (ffi-read-i32 p 0))\n"))
+                  (t (cat "(def c" (str i) " ((p int) (x i64)) !ffi (fx+ (c" (str (fx+ i 1)) " p x) 0))\n")))))
+      (mk-chain-fns (fx+ i 1) n ret-p (cons line acc)))))
+
+;; Run zero-absorption, multi-loop lattice-cap, and 64-function worklist-chain pins across `-O1`/`-O2`/`-Os`.
+(def- test-d2-reloc-seal-opt ((alien str) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (run (lambda ((nm str))
+                  (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                                 "--caps" "ffi" "--verify-ir" "--file" (cat wd "/" nm ".aln")
+                                 "--out-obj" (cat wd "/" nm "_" tag ".o")) "")))
+           (rz-bad (run "d2_zabs_bad")) (rz-ok (run "d2_zabs_ok"))
+           (rm-ok (run "d2_mloop_ok")) (rm-bad (run "d2_mloop_bad"))
+           (rc-ok (run "d2_chain64_ok")) (rc-bad (run "d2_chain64_bad")) (rr-bad (run "d2_rchain64_bad"))
+           (rzv-bad (run "d2_zv_bad")) (rdyn-ok (run "d2_dyn_off_ok")) (rnw4-ok (run "d2_nwalk_off4_ok"))
+           (f1 (->> fail
+                 (chk (and (not (fx= (at rz-bad 0) 0)) (s/contains (at rz-bad 2) "unrelocated constant address"))
+                   (cat "d2 zero-absorb: (rd 0 x) reading 1024+a*b rejected " opt) (at rz-bad 2))
+                 (chk (fx= (at rz-ok 0) 0)
+                   (cat "d2 zero-absorb: (rd p 0 x) reading p+a*b accepted " opt) (at rz-ok 2))
+                 (chk (fx= (at rm-ok 0) 0)
+                   (cat "d2 multi-loop: two sequential 6-local loop chains accepted " opt) (at rm-ok 2))
+                 (chk (and (not (fx= (at rm-bad 0) 0)) (s/contains (at rm-bad 2) "unrelocated constant address"))
+                   (cat "d2 multi-loop: two sequential 6-local loop chains seeded with 1024 rejected " opt) (at rm-bad 2))
+                 (chk (fx= (at rc-ok 0) 0)
+                   (cat "d2 chain64: 64-function dynamic c-ptr call chain accepted " opt) (at rc-ok 2))
+                 (chk (and (not (fx= (at rc-bad 0) 0)) (s/contains (at rc-bad 2) "unrelocated constant address"))
+                   (cat "d2 chain64: 64-function forward call chain passing 1024 rejected " opt) (at rc-bad 2))
+                 (chk (and (not (fx= (at rr-bad 0) 0)) (s/contains (at rr-bad 2) "unrelocated constant address"))
+                   (cat "d2 chain64: 64-function backward return chain returning 1024 rejected " opt) (at rr-bad 2))
+                 (chk (and (not (fx= (at rzv-bad 0) 0)) (s/contains (at rzv-bad 2) "unrelocated constant address"))
+                   (cat "d2 powerset: (ffi-read-i32 (fx+ 1024 (if (fx= x 0) 0 p)) 0) rejected " opt) (at rzv-bad 2))
+                 (chk (fx= (at rdyn-ok 0) 0)
+                   (cat "d2 powerset: dynamic-only (ffi-read-i32 (fx+ 1024 p) 0) accepted " opt) (at rdyn-ok 2))
+                 (chk (fx= (at rnw4-ok 0) 0)
+                   (cat "d2 powerset: NULL-guarded (nwalk 0 ptr n 0) with offsets 0 and 4 accepted " opt) (at rnw4-ok 2)))))
+      (test-d2-reloc-seal-opt alien wd (cdr opts) f1))))
+
+;; Write fixtures for zero-absorption, multi-loop cap, 64-function worklist chains, and 3-bit powerset lattice pins.
+(def- test-d2-reloc-seal-pins ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((_z1 (write-file (cat wd "/d2_zabs_bad.aln")
+                (cat "(def rd ((a i64) (b i64)) !ffi (ffi-read-i32 (fx+ 1024 (fx* a b)) 0))\n"
+                     "(def bad ((x i64)) !ffi (rd 0 x))\n"
+                     "(export-c \"bad\" bad ((x i32)) -> i32)\n")))
+         (_z2 (write-file (cat wd "/d2_zabs_ok.aln")
+                (cat "(def rd ((p int) (a i64) (b i64)) !ffi (ffi-read-i32 p (fx* a b)))\n"
+                     "(def ok ((p int) (x i64)) !ffi (rd p 0 x))\n"
+                     "(export-c \"ok\" ok ((p c-ptr) (x i32)) -> i32)\n")))
+         (rot6 (cat "(def- rot6a ((p int) (n i64) (a int) (b int) (c int) (d int) (e int) (f int) (acc i64)) !ffi\n"
+                    "  (if (fx<= n 0) (fx+ acc (if (ffi-ptr-null? f) 0 (ffi-read-i32 f 0)))\n"
+                    "    (rot6a p (fx- n 1) p a b c d e (fx+ acc (if (ffi-ptr-null? f) 0 (ffi-read-i32 f 0))))))\n"
+                    "(def- rot6b ((p int) (n i64) (a int) (b int) (c int) (d int) (e int) (f int) (acc i64)) !ffi\n"
+                    "  (if (fx<= n 0) (fx+ acc (if (ffi-ptr-null? f) 0 (ffi-read-i32 f 0)))\n"
+                    "    (rot6b p (fx- n 1) p a b c d e (fx+ acc (if (ffi-ptr-null? f) 0 (ffi-read-i32 f 0))))))\n"))
+         (_m1 (write-file (cat wd "/d2_mloop_ok.aln")
+                (cat rot6
+                     "(def run-mloop ((p int) (n i64)) !ffi (fx+ (rot6a p n 0 0 0 0 0 0 0) (rot6b p n 0 0 0 0 0 0 0)))\n"
+                     "(export-c \"run_mloop\" run-mloop ((p c-ptr) (n i32)) -> i32)\n")))
+         (_m2 (write-file (cat wd "/d2_mloop_bad.aln")
+                (cat rot6
+                     "(def run-mloop-bad ((n i64)) !ffi (fx+ (rot6a 1024 n 0 0 0 0 0 0 0) (rot6b 1024 n 0 0 0 0 0 0 0)))\n"
+                     "(export-c \"run_mloop_bad\" run-mloop-bad ((n i32)) -> i32)\n")))
+         (cfns (mk-chain-fns 0 64 nil nil))
+         (rfns (mk-chain-fns 0 64 t nil))
+         (_c1 (write-file (cat wd "/d2_chain64_ok.aln")
+                (cat cfns "(def entry ((p int) (x i64)) !ffi (c0 p x))\n(export-c \"entry\" entry ((p c-ptr) (x i32)) -> i32)\n")))
+         (_c2 (write-file (cat wd "/d2_chain64_bad.aln")
+                (cat cfns "(def entry ((x i64)) !ffi (c0 1024 x))\n(export-c \"entry\" entry ((x i32)) -> i32)\n")))
+         (_c3 (write-file (cat wd "/d2_rchain64_bad.aln")
+                (cat rfns "(def entry ((x i64)) !ffi (ffi-read-i32 (r0 x) 0))\n(export-c \"entry\" entry ((x i32)) -> i32)\n")))
+         (_p1 (write-file (cat wd "/d2_zv_bad.aln")
+                (cat "(def zv-bad (p (x i64)) !ffi (ffi-read-i32 (fx+ 1024 (if (fx= x 0) 0 p)) 0))\n"
+                     "(export-c \"zv_bad\" zv-bad ((p c-ptr) (x i32)) -> i32)\n")))
+         (_p2 (write-file (cat wd "/d2_dyn_off_ok.aln")
+                (cat "(def dyn-off (p) !ffi (ffi-read-i32 (fx+ 1024 p) 0))\n"
+                     "(export-c \"dyn_off\" dyn-off ((p c-ptr)) -> i32)\n")))
+         (_p3 (write-file (cat wd "/d2_nwalk_off4_ok.aln")
+                (cat "(def nwalk4 ((q int) (p int) (n i64) (acc i64)) !ffi\n"
+                     "  (if (fx<= n 0) acc\n"
+                     "    (nwalk4 p p (fx- n 1) (fx+ acc (if (ffi-ptr-null? q) 0 (fx+ (ffi-read-i32 q 0) (ffi-read-i32 q 4)))))))\n"
+                     "(def nstart4 ((p int) (n i64)) !ffi (nwalk4 0 p n 0))\n"
+                     "(export-c \"nstart4\" nstart4 ((p c-ptr) (n i32)) -> i32)\n")))
+         (st-r (sh/exec-cmd (list "./build/alien-compiler-selftest" "--call" "xa-wr-prov-selftest") ""))
+         (f0 (chk (and (fx= (at st-r 0) 0) (s/starts-with (at st-r 1) "(t "))
+               "d2 prov selftest: all 7 stale-hint repros + 256-local rot/br_if O(N) + block-type fail-closed + straight-line guard ok"
+               (cat (at st-r 1) " " (at st-r 2)) fail)))
+    (test-d2-reloc-seal-opt alien wd '("-O1" "-O2" "-Os") f0)))
+
+;; Prepare and run the R3 `--wasm-reloc` peephole, large-imm, `c-ptr`/`f64` `extern-c`, const-addr, and print-I/O suites.
+(def- test-d2-reloc-r3-matrix ((alien str) (clang str) (wld str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((_w1 (write-file (cat wd "/d2_peep.aln")
+                (cat "(def h ((x i64)) (fx+ x 10))\n"
+                     "(def f-alpha ((i i64)) (fx+ (h i) (byte \"ALPHA\" i)))\n"
+                     "(def f-hello ((d i64) (acc i64)) (if (fx<= d 0) acc (f-hello (fx- d 1) (fx+ acc (byte \"Hello\" 1)))))\n"
+                     "(def two-lit-loop ((p int) (n i64) (i i64) (acc i64)) !ffi\n"
+                     "  (if (fx>= i n) acc\n"
+                     "    (let ((b (fx+ (byte \"ABCD\" i) (byte \"wxyz\" i))))\n"
+                     "      (ffi-write-i32 p (fx* i 4) b)\n"
+                     "      (two-lit-loop p n (fx+ i 1) (fx+ acc b)))))\n"
+                     "(def write-big-imm ((p int) (q int)) !ffi\n"
+                     "  (ffi-write-i32 p 0 100000)\n"
+                     "  (ffi-write-u16 q 0 5000)\n"
+                     "  (fx+ (ffi-read-i32 p 0) (ffi-read-u16 q 0)))\n"
+                     "(export-c \"f_alpha\" f-alpha ((i i64)) -> i64)\n"
+                     "(export-c \"f_hello\" f-hello ((d i64) (acc i64)) -> i64)\n"
+                     "(export-c \"two_lit_loop\" two-lit-loop ((p c-ptr) (n i32) (i i32) (acc i32)) -> i32)\n"
+                     "(export-c \"write_big_imm\" write-big-imm ((p c-ptr) (q c-ptr)) -> i32)\n")))
+         (_w2 (write-file (cat wd "/d2_peep.c")
+                (cat "#include <stdint.h>\n"
+                     "extern int32_t two_lit_loop(void *p, int32_t n, int32_t i, int32_t acc);\n"
+                     "extern int32_t write_big_imm(void *p, void *q);\n"
+                     "int32_t c_peep_driver(void) {\n"
+                     "  int32_t arr[4] = {0,0,0,0}; int32_t big32 = 0; uint16_t big16 = 0;\n"
+                     "  int32_t s = two_lit_loop(arr, 4, 0, 0);\n"
+                     "  if (arr[0] != 184 || arr[3] != 190 || s != 748) return -1;\n"
+                     "  int32_t w = write_big_imm(&big32, &big16);\n"
+                     "  if (big32 != 100000 || big16 != 5000 || w != 105000) return -2;\n"
+                     "  return w + arr[0] + arr[1] + arr[2] - 42;\n"
+                     "}\n")))
+         (_w3 (write-file (cat wd "/d2_ext.aln")
+                (cat "(extern-c c-off-ptr \"c_off_ptr\" ((p c-ptr) (off i32)) -> c-ptr)\n"
+                     "(extern-c c-scale-f64 \"c_scale_f64\" ((x f64) (k f64)) -> f64)\n"
+                     "(def bounce-ptr ((p int) (off i64)) !ffi\n"
+                     "  (let ((q (c-off-ptr p off))) (ffi-write-i32 q 0 (fx+ (ffi-read-i32 q 0) 7)) q))\n"
+                     "(def bounce-f64 ((x f64)) -> f64 !ffi (f64+ (c-scale-f64 x 2.5) 1.25))\n"
+                     "(export-c \"alien_bounce_ptr\" bounce-ptr ((p c-ptr) (off i32)) -> c-ptr)\n"
+                     "(export-c \"alien_bounce_f64\" bounce-f64 ((x f64)) -> f64)\n")))
+         (_w4 (write-file (cat wd "/d2_ext.c")
+                (cat "#include <stdint.h>\n"
+                     "extern void *alien_bounce_ptr(void *p, int32_t off);\n"
+                     "extern double alien_bounce_f64(double x);\n"
+                     "void *c_off_ptr(void *p, int32_t off) { return (uint8_t *)p + off; }\n"
+                     "double c_scale_f64(double x, double k) { return x * k; }\n"
+                     "int32_t c_ext_driver(void) {\n"
+                     "  int32_t buf[4] = {10, 20, 30, 40};\n"
+                     "  void *q = alien_bounce_ptr(buf, 8);\n"
+                     "  if (q != &buf[2] || buf[2] != 37) return 1;\n"
+                     "  double y = alien_bounce_f64(3.0);\n"
+                     "  if (y != 8.75) return 2;\n"
+                     "  return 0;\n"
+                     "}\n")))
+         (_w5 (write-file (cat wd "/d2_print.aln")
+                "(def say ((x i64)) !io (print \"hello\") x)\n(export-c \"say\" say ((x i32)) -> i32)\n"))
+         (_w6 (write-file (cat wd "/d2_bf64.aln")
+                "(extern-c c-scale-f64 \"c_scale_f64\" ((x f64) (k f64)) -> f64)\n(def boxed-ret ((x f64) (b i64)) !ffi (if (fx= b 0) (c-scale-f64 x 2.0) 42))\n(export-c \"boxed_ret\" boxed-ret ((x f64) (b i32)) -> f64)\n"))
+         (_w7 (write-file (cat wd "/d2_ka_rd.aln")
+                "(def r1 () !ffi (ffi-read-i32 1024 0))\n(export-c \"r1\" r1 () -> i32)\n"))
+         (_w8 (write-file (cat wd "/d2_ka_wr.aln")
+                "(def w1 () !ffi (ffi-write-i32 1024 0 42) 0)\n(export-c \"w1\" w1 () -> i32)\n"))
+         (_w9 (write-file (cat wd "/d2_ka_loc.aln")
+                "(def r2 ((x i64)) !ffi (let ((p (if (fx> x 0) 1024 2048))) (ffi-read-i32 p 0)))\n(export-c \"r2\" r2 ((x i32)) -> i32)\n"))
+         (_w10 (write-file (cat wd "/d2_ka_ok.aln")
+                "(def rok ((p int) (x i64)) !ffi (let ((q (if (fx= x 0) 0 p))) (if (ffi-ptr-null? q) 0 (ffi-read-i32 q 0))))\n(export-c \"rok\" rok ((p c-ptr) (x i32)) -> i32)\n"))
+         (_w11 (write-file (cat wd "/d2_ka_loop.aln")
+                "(def walk ((p int) (n i64) (acc i64)) !ffi (if (fx<= n 0) acc (walk 1024 (fx- n 1) (fx+ acc (ffi-read-i32 p 0)))))\n(export-c \"walk\" walk ((p c-ptr) (n i32) (acc i32)) -> i32)\n"))
+         (_w12 (write-file (cat wd "/d2_ka_null_loop.aln")
+                "(def nwalk ((q int) (p int) (n i64) (acc i64)) !ffi (if (fx<= n 0) acc (nwalk p p (fx- n 1) (fx+ acc (if (ffi-ptr-null? q) 0 (ffi-read-i32 q 0))))))\n(def nstart ((p int) (n i64)) !ffi (nwalk 0 p n 0))\n(export-c \"nstart\" nstart ((p c-ptr) (n i32)) -> i32)\n"))
+         (r-bf64 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "-O2" "--caps" "ffi" "--file" (cat wd "/d2_bf64.aln") "--out-obj" (cat wd "/d2_bf64.o")) "")))
+    (->> fail
+      (test-d2-reloc-peep-and-imm alien clang wld wd '("-O1" "-O2" "-Os"))
+      (test-d2-reloc-ext-cptr-f64-io alien clang wld wd '("-O1" "-O2" "-Os"))
+      (test-d2-reloc-const-addr alien wd '("-O1" "-O2" "-Os"))
+      (test-d2-reloc-ip-and-rot9 alien clang wld wd)
+      (test-d2-reloc-seal-pins alien wd)
+      (chk (not (fx= (at r-bf64 0) 0)) "d2 fail-closed: boxed untyped extern-c f64 return rejected under --wasm-reloc" ""))))
+
+;; Verify post-loop constant-address rejection (`poll_then_bad` and inter-procedural `poll_helper`/`caller_bypass`) across `-O1`/`-O2`/`-Os`.
+(def- test-d2-reloc-loop-exit-opt ((alien str) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (r1 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                              "--caps" "ffi" "--verify-ir" "--file" (cat wd "/d2_poll_bad.aln")
+                              "--out-obj" (cat wd "/d2_poll_bad_" tag ".o")) ""))
+           (r2 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                              "--caps" "ffi" "--verify-ir" "--file" (cat wd "/d2_poll_ip_bad.aln")
+                              "--out-obj" (cat wd "/d2_poll_ip_bad_" tag ".o")) ""))
+           (f1 (->> fail
+                 (chk (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "unrelocated constant address"))
+                   (cat "d2 loop-exit: poll_then_bad rejected after loop fallthrough " opt) (at r1 2))
+                 (chk (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "unrelocated constant address"))
+                   (cat "d2 loop-exit: inter-procedural poll_helper + caller_bypass rejected " opt) (at r2 2)))))
+      (test-d2-reloc-loop-exit-opt alien wd (cdr opts) f1))))
+
+;; Verify `--wasm-reloc --emit-header` omits absent lifecycle decls, links every declared symbol with `wasm-ld`, and rejects non-zero `:on-error`.
+(def- test-d2-reloc-header-and-onerror ((alien str) (clang str) (wld str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((hsrc (cat wd "/d2_hdr_ok.aln")) (hobj (cat wd "/d2_hdr_ok.o")) (hhdr (cat wd "/d2_hdr_ok.h"))
+         (_w1 (write-file hsrc
+                (cat "(def fetch-byte ((p int)) !ffi (ffi-read-u8 p 0))\n"
+                     "(export-c \"fetch_byte\" fetch-byte ((p c-ptr)) -> i32)\n")))
+         (cr (sh/exec-cmd (list alien "--target" "wasm32-unknown-unknown" "--wasm-embedded" "--wasm-reloc" "--lib"
+                            "-O2" "--caps" "ffi" "--verify-ir" "--emit-header" hhdr "--file" hsrc "--out-obj" hobj) ""))
+         (htxt (if (fx= (at cr 0) 0) (read-file hhdr) ""))
+         (f1 (->> fail
+               (chk (and (fx= (at cr 0) 0) (s/contains htxt "fetch_byte")
+                         (not (s/contains htxt "alien_lib_init")) (not (s/contains htxt "alien_last_error"))
+                         (not (s/contains htxt "alien_abi_version")) (not (s/contains htxt "alien_lib_shutdown")))
+                 "d2 --wasm-reloc --emit-header declares fetch_byte and omits absent lifecycle decls" (at cr 2))))
+         (cs (cat wd "/d2_hdr_c.c")) (co (cat wd "/d2_hdr_c.o")) (lw (cat wd "/d2_hdr_linked.wasm"))
+         (_wc (write-file cs
+                (cat "#include \"" hhdr "\"\n"
+                     "int32_t c_hdr_driver(void) { uint8_t b = 73; return fetch_byte(&b); }\n")))
+         (ccr (if (fx= (at cr 0) 0) (sh/exec-cmd (list clang "--target=wasm32" "-Wall" "-Wextra" "-Werror" "-std=c11" "-O2" "-c" cs "-o" co) "") (vec 1 "" "")))
+         (ldr (if (fx= (at ccr 0) 0) (sh/exec-cmd (list wld "--no-entry" "--export=c_hdr_driver" hobj co "-o" lw) "") (vec 1 "" (at ccr 2))))
+         (js "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.c_hdr_driver()!==73) process.exit(1);")
+         (f2 (if (fx= (at ldr 0) 0)
+               (run-wasm-js-both lw js "d2 --wasm-reloc --emit-header strict C11 + wasm-ld link + live exec" f1)
+               (chk nil "d2 --wasm-reloc --emit-header strict C11 compile & wasm-ld link" (cat (at ccr 2) " " (at ldr 2)) f1)))
+         (esrc (cat wd "/d2_hdr_err.aln")) (eobj (cat wd "/d2_hdr_err.o")) (ehdr (cat wd "/d2_hdr_err.h"))
+         (_w2 (write-file esrc
+                (cat "(def fetch-byte ((p int)) !ffi (ffi-read-u8 p 0))\n"
+                     "(export-c \"fetch_byte\" fetch-byte ((p c-ptr)) -> i32 :on-error -17)\n")))
+         (er (sh/exec-cmd (list alien "--target" "wasm32-unknown-unknown" "--wasm-embedded" "--wasm-reloc" "--lib"
+                            "-O2" "--caps" "ffi" "--emit-header" ehdr "--file" esrc "--out-obj" eobj) ""))
+         (f3 (chk (and (not (fx= (at er 0) 0)) (s/contains (at er 2) ":on-error") (not (sh/file-p ehdr)))
+               "d2 fail-closed: --wasm-reloc rejects non-zero :on-error and writes no header" (at er 2) f2))
+         (_wp1 (write-file (cat wd "/d2_poll_bad.aln")
+                 (cat "(def- wait-ready ((p int)) !ffi (if (not (fx= (ffi-read-i32 p 0) 0)) (wait-ready p) 0))\n"
+                      "(def poll-then-bad ((p int)) !ffi (wait-ready p) (ffi-read-i32 65536 0))\n"
+                      "(export-c \"poll_then_bad\" poll-then-bad ((p c-ptr)) -> i32)\n")))
+         (_wp2 (write-file (cat wd "/d2_poll_ip_bad.aln")
+                 (cat "(def poll-helper ((p int)) !ffi (if (not (fx= (ffi-read-i32 p 0) 0)) (poll-helper p) 0))\n"
+                      "(def caller-bypass ((p int)) !ffi (poll-helper p) (ffi-read-i32 65536 0))\n"
+                      "(export-c \"poll_helper\" poll-helper ((p c-ptr)) -> i32)\n"
+                      "(export-c \"caller_bypass\" caller-bypass ((p c-ptr)) -> i32)\n"))))
+    (test-d2-reloc-loop-exit-opt alien wd '("-O1" "-O2" "-Os") f3)))
+
+;; Verify direct `alien-compiler` + `alien` fail-closed `--wasm-reloc` rejections and non-reloc `alien_gc_stats` preservation.
+(def- test-d2-cli-and-nonreloc ((alien str) (wd str) (src str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((comp "./build/alien-compiler")
+         (r-g-cli (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "-g" "-O2" "--file" src "--out-obj" (cat wd "/bad_g1.o")) ""))
+         (r-g-dir (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "--debug-comp-dir" wd "--debug-src" src "--file" src "--out-obj" (cat wd "/bad_g2.o")) ""))
+         (r-im-dir (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "--wasm-import-memory" "--file" src "--out-obj" (cat wd "/bad_im2.o")) ""))
+         (r-wa-dir (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" "wasm32-wasi" "--lib" "--wasm-embedded" "--wasm-reloc" "--file" src "--out-obj" (cat wd "/bad_wa2.o")) ""))
+         (nr-src (cat wd "/d2_nr.aln")) (nr-w (cat wd "/d2_nr.wasm"))
+         (_wn (write-file nr-src "(extern-c c-add \"c_add\" ((a i32) (b i32)) -> i64)\n(def go ((a i64) (b i64)) !ffi (c-add a b))\n(export-c \"go\" go ((a i32) (b i32)) -> i32)\n"))
+         (nr-cr (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "-O2" "--caps" "ffi" "--verify-ir" "--file" nr-src "--out-obj" nr-w) ""))
+         (node (sh/which "node"))
+         (nr-ok (if (and (fx= (at nr-cr 0) 0) (stringp node))
+                  (fx= (at (sh/exec-cmd (list node "-e" "const fs=require('fs'),m=new WebAssembly.Module(fs.readFileSync(process.argv[1])); if(!WebAssembly.Module.exports(m).some(e=>e.name==='alien_gc_stats')) process.exit(1);" nr-w) "") 0) 0)
+                  nil)))
+    (->> fail
+      (chk (not (fx= (at r-g-cli 0) 0)) "d2 fail-closed: alien CLI rejects --wasm-reloc -g" "")
+      (chk (not (fx= (at r-g-dir 0) 0)) "d2 fail-closed: direct alien-compiler rejects --wasm-reloc -g" "")
+      (chk (not (fx= (at r-im-dir 0) 0)) "d2 fail-closed: direct alien-compiler rejects --wasm-reloc --wasm-import-memory" "")
+      (chk (not (fx= (at r-wa-dir 0) 0)) "d2 fail-closed: direct alien-compiler rejects --target wasm32-wasi --wasm-reloc" "")
+      (chk nr-ok "d2 non-reloc wasm32 --lib --wasm-embedded with extern-c retains alien_gc_stats" (at nr-cr 2)))))
+
+;; Deliverable 2: Wasm32 relocatable `.o` (`--wasm-reloc`) byte validation + `wasm-ld` link with C11 + live Node/Bun exec.
+(def- test-d2-wasm-reloc ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/d2.aln"))
+         (_w (write-file src
+               (cat "(extern-c c-mul-add \"c_mul_add\" ((a i32) (b i32) (c i32)) -> i32)\n"
+                    "(def helper ((x i64)) (fx+ (fx* x 3) 7))\n"
+                    "(def alien-entry ((a i64) (b i64)) !ffi (fx+ (helper a) (c-mul-add a b 11)))\n"
+                    "(def sum-loop ((p int) (n i64) (i i64) (acc i64)) !ffi\n"
+                    "  (if (fx>= i n) acc (sum-loop p n (fx+ i 1) (fx+ acc (ffi-read-i32 p (fx* i 4))))))\n"
+                    "(def alien-sum-buf ((p int) (n i64)) !ffi (sum-loop p n 0 0))\n"
+                    "(def alien-write-sum ((dst int) (a i64) (b i64)) !ffi\n"
+                    "  (let ((v (alien-entry a b))) (ffi-write-i32 dst 0 v) v))\n"
+                    "(export-c \"alien_entry\" alien-entry ((a i32) (b i32)) -> i32)\n"
+                    "(export-c \"alien_sum_buf\" alien-sum-buf ((p c-ptr) (n i32)) -> i32)\n"
+                    "(export-c \"alien_write_sum\" alien-write-sum ((dst c-ptr) (a i32) (b i32)) -> i32)\n")))
+         (obj (cat wd "/d2_aln.o"))
+         (cr (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "-O2"
+                           "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" obj) ""))
+         (f1 (chk (fx= (at cr 0) 0) "d2 --wasm-reloc compiles (--verify-ir)" (at cr 2) fail))
+         (b (if (fx= (at cr 0) 0) (read-file obj) ""))
+         (magic-ok (and (fx>= (len b) 8) (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)))
+         (ir (if magic-ok (inspect-wasm-reloc-loop b 8 (len b) 0 -1 -1 -1 t nil t t) (vec nil nil nil -1 nil)))
+         (f2 (chk (and magic-ok (at ir 0) (s/contains b "__linear_memory") (s/contains b "alien_entry") (s/contains b "c_mul_add"))
+               "d2 --wasm-reloc binary valid: linking v2, SYMTAB, reloc.CODE 5-byte padded LEBs, env.__linear_memory, 0 Memory/Export secs"
+               (cat "ok=" (str (at ir 0)) " lk=" (str (at ir 1)) " rc=" (str (at ir 2)) " cord=" (str (at ir 3))) f1))
+         (clang (sh/which "clang")) (wld (find-lld-tool "wasm-ld"))
+         (node (sh/which "node")) (bun (find-bun))
+         (f3 (if (and (fx= (at cr 0) 0) (stringp clang) (stringp wld))
+               (let* ((cs (cat wd "/d2_c.c")) (co (cat wd "/d2_c.o")) (lw (cat wd "/d2_linked.wasm"))
+                      (_wc (write-file cs
+                             (cat "#include <stdint.h>\n"
+                                  "extern int32_t alien_entry(int32_t a, int32_t b);\n"
+                                  "extern int32_t alien_sum_buf(void *p, int32_t n);\n"
+                                  "extern int32_t alien_write_sum(void *dst, int32_t a, int32_t b);\n"
+                                  "int32_t c_mul_add(int32_t a, int32_t b, int32_t c) { return a * b + c; }\n"
+                                  "int32_t c_driver(int32_t a, int32_t b) {\n"
+                                  "  int32_t buf[4] = {10, 20, 30, 40}; int32_t out = 0;\n"
+                                  "  int32_t r1 = alien_write_sum(&out, a, b);\n"
+                                  "  if (out != r1) return -1;\n"
+                                  "  return r1 + alien_sum_buf(buf, 4);\n"
+                                  "}\n")))
+                      (ccr (sh/exec-cmd (list clang "--target=wasm32" "-O2" "-c" cs "-o" co) ""))
+                      (ldr (if (fx= (at ccr 0) 0)
+                             (sh/exec-cmd (list wld "--no-entry" "--export=c_driver" "--export=alien_entry" obj co "-o" lw) "")
+                             (vec 1 "" (at ccr 2))))
+                      (fa (chk (fx= (at ldr 0) 0) "d2 wasm-ld links Alien --wasm-reloc .o with C11 .o cleanly" (at ldr 2) f2))
+                      (js "const fs=require('fs'),e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1]))).exports; if(e.c_driver(5,6)!==163||e.alien_entry(7,8)!==95) process.exit(1);")
+                      (fb (if (and (fx= (at ldr 0) 0) (stringp node))
+                            (let ((nr (sh/exec-cmd (list node "-e" js lw) "")))
+                              (chk (fx= (at nr 0) 0) "d2 linked C11+Alien .wasm live exec in Node (bidirectional C<->Alien + shared memory)" (at nr 2) fa))
+                            (progn (print "  [SKIP] d2 Node live exec: node not found") fa))))
+                 (if (and (fx= (at ldr 0) 0) (stringp bun))
+                   (let ((br (sh/exec-cmd (list bun "-e" js lw) "")))
+                     (chk (fx= (at br 0) 0) "d2 linked C11+Alien .wasm live exec in Bun" (at br 2) fb))
+                   (progn (print "  [SKIP] d2 Bun live exec: bun not found") fb)))
+               (progn (print "  [SKIP] d2 wasm-ld C11 link: clang/wasm-ld not found") f2)))
+         (_ws2 (write-file (cat wd "/d2_str.aln")
+                 (cat "(def get-b ((i i64)) (byte \"ABCDEFGH\" i))\n"
+                      "(def get-b2 ((i i64)) (byte \"not-constant-string\" i))\n"
+                      "(def is-pos ((x i64)) (fx> x 0))\n"
+                      "(export-c \"get_b\" get-b ((i i32)) -> i32)\n"
+                      "(export-c \"get_b2\" get-b2 ((i i32)) -> i32)\n"
+                      "(export-c \"is_pos\" is-pos ((x i32)) -> bool)\n")))
+         (f3b (if (and (fx= (at cr 0) 0) (stringp clang) (stringp wld))
+                (->> f3
+                  (test-d2-reloc-strings alien wld wd '("-O1" "-O2" "-Os"))
+                  (test-d2-reloc-multi-and-mem alien clang wld wd obj)
+                  (test-d2-reloc-r3-matrix alien clang wld wd)
+                  (test-d2-reloc-header-and-onerror alien clang wld wd))
+                f3))
+         (r-nolib (sh/exec-cmd (list alien "--target" "wasm32" "--wasm-embedded" "--wasm-reloc" "-O2" "--file" src "--out-obj" (cat wd "/bad1.o")) ""))
+         (r-noemb (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-reloc" "-O2" "--file" src "--out-obj" (cat wd "/bad2.o")) ""))
+         (r-wasi (sh/exec-cmd (list alien "--target" "wasm32-wasi" "--lib" "--wasm-embedded" "--wasm-reloc" "-O2" "--file" src "--out-obj" (cat wd "/bad3.o")) ""))
+         (r-impm (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "--wasm-import-memory" "-O2" "--file" src "--out-obj" (cat wd "/bad4.o")) ""))
+         (gsrc (cat wd "/d2_gc.aln"))
+         (_wg (write-file gsrc "(def mk ((n i64)) (len (list n 2 3)))\n(export-c \"mk\" mk ((n i32)) -> i32)\n"))
+         (r-gc (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "-O2" "--file" gsrc "--out-obj" (cat wd "/bad5.o")) "")))
+    (->> f3b
+      (chk (not (fx= (at r-nolib 0) 0)) "d2 fail-closed: --wasm-reloc without --lib rejected" "")
+      (chk (not (fx= (at r-noemb 0) 0)) "d2 fail-closed: --wasm-reloc without --wasm-embedded rejected" "")
+      (chk (not (fx= (at r-wasi 0) 0)) "d2 fail-closed: --wasm-reloc on wasm32-wasi rejected" "")
+      (chk (not (fx= (at r-impm 0) 0)) "d2 fail-closed: --wasm-reloc + --wasm-import-memory rejected" "")
+      (chk (not (fx= (at r-gc 0) 0)) "d2 fail-closed: --wasm-reloc on GC-allocating module rejected" "")
+      (test-d2-cli-and-nonreloc alien wd src))))
+
+;; Build C11 harness for Deliverable 3 (8B, 16B i64x2, 16B f64x2, 16B mixed, 24B HFA, 32B sret, atomic spill).
+(def- mk-d3-c ((hosted-p bool) (hdr-inc str)) -> str
+  (cat (if hosted-p (cat "#include \"" hdr-inc "\"\n")
+         (cat "typedef signed char int8_t; typedef unsigned char uint8_t; typedef short int16_t; typedef unsigned short uint16_t; typedef int int32_t; typedef unsigned int uint32_t; typedef long long int64_t; typedef unsigned long long uint64_t; typedef _Bool bool;\n"
+              "typedef struct Pair8 { int32_t a; int32_t b; } Pair8;\n"
+              "typedef struct F32Pair { float a; float b; } F32Pair;\n"
+              "typedef struct Pad8 { int8_t a; int16_t b; int32_t c; } Pad8;\n"
+              "typedef struct Pair16I { int64_t lo; int64_t hi; } Pair16I;\n"
+              "typedef struct Vec2 { double x; double y; } Vec2;\n"
+              "typedef struct Mix16A { int64_t k; double v; } Mix16A;\n"
+              "typedef struct Mix16B { int32_t a; int32_t b; float c; float d; } Mix16B;\n"
+              "typedef struct Vec3 { double x; double y; double z; } Vec3;\n"
+              "typedef struct Big32 { int64_t a; int64_t b; int64_t c; int64_t d; } Big32;\n"
+              "extern Pair8 add_pair8(Pair8 x, Pair8 y);\n"
+              "extern F32Pair add_f32p(F32Pair x, F32Pair y);\n"
+              "extern int64_t sum_pad8(Pad8 p);\n"
+              "extern Pair16I add_p16i(Pair16I x, Pair16I y);\n"
+              "extern Vec2 add_vec2(Vec2 a, Vec2 b);\n"
+              "extern Mix16A tweak_mix16a(Mix16A m, int64_t dk, double dv);\n"
+              "extern Mix16B add_mix16b(Mix16B x, Mix16B y);\n"
+              "extern Vec3 scale_vec3(Vec3 v, double s);\n"
+              "extern Big32 add_big32(Big32 a, Big32 b);\n"
+              "extern int64_t spill_p16i(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, Pair16I p, int64_t f);\n"
+              "extern int64_t use_sret_scalar(int64_t x, Pair8 p);\n"
+              "extern Pair8 use_sret_struct(Pair8 x);\n"
+              "static inline void ex(int c){register int x0 __asm__(\"x0\")=c;register int x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8):\"memory\");__builtin_unreachable();}\n"))
+       (if hosted-p "int main(void){\n" "void _start(void){\n")
+       "  int rc = 0;\n"
+       "  Pair8 p8 = add_pair8((Pair8){10, -3}, (Pair8){5, 9});\n"
+       "  if (p8.a != 15 || p8.b != 6) rc = 1;\n"
+       "  F32Pair fp = add_f32p((F32Pair){1.5f, 2.25f}, (F32Pair){0.5f, 3.75f});\n"
+       "  if (rc == 0 && (fp.a != 2.0f || fp.b != 6.0f)) rc = 2;\n"
+       "  if (rc == 0 && sum_pad8((Pad8){3, 20, 400}) != 423) rc = 3;\n"
+       "  Pair16I p16 = add_p16i((Pair16I){100000000000LL, -50LL}, (Pair16I){234567890123LL, 125LL});\n"
+       "  if (rc == 0 && (p16.lo != 334567890123LL || p16.hi != 75LL)) rc = 4;\n"
+       "  Vec2 v2 = add_vec2((Vec2){1.5, 2.5}, (Vec2){10.0, -0.5});\n"
+       "  if (rc == 0 && (v2.x != 11.5 || v2.y != 2.0)) rc = 5;\n"
+       "  Mix16A ma = tweak_mix16a((Mix16A){7, 3.5}, 13, 1.25);\n"
+       "  if (rc == 0 && (ma.k != 20 || ma.v != 4.75)) rc = 6;\n"
+       "  Mix16B mb = add_mix16b((Mix16B){1, 2, 0.5f, 1.5f}, (Mix16B){10, 20, 2.5f, 3.5f});\n"
+       "  if (rc == 0 && (mb.a != 11 || mb.b != 22 || mb.c != 3.0f || mb.d != 5.0f)) rc = 7;\n"
+       "  Vec3 v3 = scale_vec3((Vec3){1.0, 2.0, 3.0}, 2.5);\n"
+       "  if (rc == 0 && (v3.x != 2.5 || v3.y != 5.0 || v3.z != 7.5)) rc = 8;\n"
+       "  Big32 b32 = add_big32((Big32){1, 2, 3, 4}, (Big32){10, 20, 30, 40});\n"
+       "  if (rc == 0 && (b32.a != 11 || b32.b != 22 || b32.c != 33 || b32.d != 44)) rc = 9;\n"
+       "  if (rc == 0 && spill_p16i(1, 2, 3, 4, 5, (Pair16I){100, 200}, 6) != 321) rc = 10;\n"
+       "  if (rc == 0 && use_sret_scalar(77, (Pair8){10, 20}) != 107) rc = 11;\n"
+       "  Pair8 sr = use_sret_struct((Pair8){31, -12});\n"
+       "  if (rc == 0 && (sr.a != 32 || sr.b != -10)) rc = 12;\n"
+       (if hosted-p "  return rc;\n}\n" "  ex(rc);\n}\n")))
+
+;; Deliverable 3: C struct-by-value params & returns in `export-c` + `--emit-header` across x86-64 & AArch64.
+(def- test-d3-cstruct ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/d3.aln"))
+         (_w (write-file src
+               (cat "(def add-pair8 ((o int) (x int) (y int)) !ffi\n"
+                    "  (ffi-write-i32 o 0 (fx+ (ffi-read-i32 x 0) (ffi-read-i32 y 0)))\n"
+                    "  (ffi-write-i32 o 4 (fx+ (ffi-read-i32 x 4) (ffi-read-i32 y 4))))\n"
+                    "(def add-f32p ((o int) (x int) (y int)) !ffi\n"
+                    "  (ffi-write-f32 o 0 (f64+ (ffi-read-f32 x 0) (ffi-read-f32 y 0)))\n"
+                    "  (ffi-write-f32 o 4 (f64+ (ffi-read-f32 x 4) (ffi-read-f32 y 4))))\n"
+                    "(def sum-pad8 ((p int)) !ffi (fx+ (fx+ (ffi-read-u8 p 0) (ffi-read-u16 p 2)) (ffi-read-i32 p 4)))\n"
+                    "(def add-p16i ((o int) (x int) (y int)) !ffi\n"
+                    "  (ffi-write-i64 o 0 (u64->i64 (u64+ (ffi-read-u64 x 0) (ffi-read-u64 y 0))))\n"
+                    "  (ffi-write-i64 o 8 (u64->i64 (u64+ (ffi-read-u64 x 8) (ffi-read-u64 y 8)))))\n"
+                    "(def add-vec2 ((o int) (a int) (b int)) !ffi\n"
+                    "  (ffi-write-f64 o 0 (f64+ (ffi-read-f64 a 0) (ffi-read-f64 b 0)))\n"
+                    "  (ffi-write-f64 o 8 (f64+ (ffi-read-f64 a 8) (ffi-read-f64 b 8))))\n"
+                    "(def tweak-mix16a ((o int) (m int) (dk i64) (dv f64)) !ffi\n"
+                    "  (ffi-write-i64 o 0 (fx+ (ffi-read-i64-fx m 0) dk))\n"
+                    "  (ffi-write-f64 o 8 (f64+ (ffi-read-f64 m 8) dv)))\n"
+                    "(def add-mix16b ((o int) (x int) (y int)) !ffi\n"
+                    "  (ffi-write-i32 o 0 (fx+ (ffi-read-i32 x 0) (ffi-read-i32 y 0)))\n"
+                    "  (ffi-write-i32 o 4 (fx+ (ffi-read-i32 x 4) (ffi-read-i32 y 4)))\n"
+                    "  (ffi-write-f32 o 8 (f64+ (ffi-read-f32 x 8) (ffi-read-f32 y 8)))\n"
+                    "  (ffi-write-f32 o 12 (f64+ (ffi-read-f32 x 12) (ffi-read-f32 y 12))))\n"
+                    "(def scale-vec3 ((o int) (v int) (s f64)) !ffi\n"
+                    "  (ffi-write-f64 o 0 (f64* (ffi-read-f64 v 0) s))\n"
+                    "  (ffi-write-f64 o 8 (f64* (ffi-read-f64 v 8) s))\n"
+                    "  (ffi-write-f64 o 16 (f64* (ffi-read-f64 v 16) s)))\n"
+                    "(def add-big32 ((o int) (a int) (b int)) !ffi\n"
+                    "  (ffi-write-i64 o 0 (u64->i64 (u64+ (ffi-read-u64 a 0) (ffi-read-u64 b 0))))\n"
+                    "  (ffi-write-i64 o 8 (u64->i64 (u64+ (ffi-read-u64 a 8) (ffi-read-u64 b 8))))\n"
+                    "  (ffi-write-i64 o 16 (u64->i64 (u64+ (ffi-read-u64 a 16) (ffi-read-u64 b 16))))\n"
+                    "  (ffi-write-i64 o 24 (u64->i64 (u64+ (ffi-read-u64 a 24) (ffi-read-u64 b 24)))))\n"
+                    "(def spill-p16i ((a i64) (b i64) (c i64) (d i64) (e i64) (p int) (f i64)) !ffi\n"
+                    "  (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ (ffi-read-i64-fx p 0) (ffi-read-i64-fx p 8)))))\n"
+                    "(def use-sret-scalar ((x i64) (p int)) !ffi (fx+ x (fx+ (ffi-read-i32 p 0) (ffi-read-i32 p 4))))\n"
+                    "(def use-sret-struct ((o int) (x int)) !ffi\n"
+                    "  (ffi-write-i32 o 0 (fx+ (ffi-read-i32 x 0) 1)) (ffi-write-i32 o 4 (fx+ (ffi-read-i32 x 4) 2)))\n"
+                    "(export-c \"add_pair8\" add-pair8 ((x (c-struct \"Pair8\" (a i32) (b i32))) (y (c-struct \"Pair8\" (a i32) (b i32)))) -> (c-struct \"Pair8\" (a i32) (b i32)))\n"
+                    "(export-c \"add_f32p\" add-f32p ((x (c-struct \"F32Pair\" (a f32) (b f32))) (y (c-struct \"F32Pair\" (a f32) (b f32)))) -> (c-struct \"F32Pair\" (a f32) (b f32)))\n"
+                    "(export-c \"sum_pad8\" sum-pad8 ((p (c-struct \"Pad8\" (a i8) (b i16) (c i32)))) -> i64)\n"
+                    "(export-c \"add_p16i\" add-p16i ((x (c-struct \"Pair16I\" (lo i64) (hi i64))) (y (c-struct \"Pair16I\" (lo i64) (hi i64)))) -> (c-struct \"Pair16I\" (lo i64) (hi i64)))\n"
+                    "(export-c \"add_vec2\" add-vec2 ((a (c-struct \"Vec2\" (x f64) (y f64))) (b (c-struct \"Vec2\" (x f64) (y f64)))) -> (c-struct \"Vec2\" (x f64) (y f64)))\n"
+                    "(export-c \"tweak_mix16a\" tweak-mix16a ((m (c-struct \"Mix16A\" (k i64) (v f64))) (dk i64) (dv f64)) -> (c-struct \"Mix16A\" (k i64) (v f64)))\n"
+                    "(export-c \"add_mix16b\" add-mix16b ((x (c-struct \"Mix16B\" (a i32) (b i32) (c f32) (d f32))) (y (c-struct \"Mix16B\" (a i32) (b i32) (c f32) (d f32)))) -> (c-struct \"Mix16B\" (a i32) (b i32) (c f32) (d f32)))\n"
+                    "(export-c \"scale_vec3\" scale-vec3 ((v (c-struct \"Vec3\" (x f64) (y f64) (z f64))) (s f64)) -> (c-struct \"Vec3\" (x f64) (y f64) (z f64)))\n"
+                    "(export-c \"add_big32\" add-big32 ((a (c-struct \"Big32\" (a i64) (b i64) (c i64) (d i64))) (b (c-struct \"Big32\" (a i64) (b i64) (c i64) (d i64)))) -> (c-struct \"Big32\" (a i64) (b i64) (c i64) (d i64)))\n"
+                    "(export-c \"spill_p16i\" spill-p16i ((a i64) (b i64) (c i64) (d i64) (e i64) (p (c-struct \"Pair16I\" (lo i64) (hi i64))) (f i64)) -> i64)\n"
+                    "(export-c \"use_sret_scalar\" use-sret-scalar ((__sret i64) (p (c-struct \"Pair8\" (a i32) (b i32)))) -> i64)\n"
+                    "(export-c \"use_sret_struct\" use-sret-struct ((__sret (c-struct \"Pair8\" (a i32) (b i32)))) -> (c-struct \"Pair8\" (a i32) (b i32)))\n")))
+         (hdr (cat wd "/d3.h"))
+         (hr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi"
+                           "--verify-ir" "--file" src "--out-obj" (cat wd "/d3_hdr.o") "--emit-header" hdr) ""))
+         (f0 (chk (and (fx= (at hr 0) 0) (s/contains (read-file hdr) "typedef struct Vec3"))
+               "d3 --emit-header generates typedef struct declarations cleanly" (at hr 2) fail))
+         (tgts '("x86-64-linux" "x86-64-linux-android" "aarch64-linux" "aarch64-linux-android"
+                 "aarch64-apple-darwin" "aarch64-apple-ios"))
+         (f1 (->> f0
+               (check-targets-0und alien src wd "d3" "-O2" "ffi" tgts)
+               (check-targets-0und alien src wd "d3" "-O1" "ffi" '("x86-64-linux" "aarch64-linux"))
+               (check-targets-0und alien src wd "d3" "-Os" "ffi" '("x86-64-linux" "aarch64-linux"))))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f2 (if (stringp cc)
+               (let* ((cs (cat wd "/d3_x64.c")) (_wc (write-file cs (mk-d3-c t "d3.h")))
+                      (r1 (let ((l (sh/exec-cmd (list cc "-Wall" "-Wextra" "-Werror" "-std=c11" "-O2" (cat "-I" wd) cs (cat wd "/d3_x86-64-linux_O1.o") "-o" (cat wd "/d3_x1")) "")))
+                            (if (fx= (at l 0) 0) (sh/exec-cmd (list (cat wd "/d3_x1")) "") (vec 1 "" (at l 2)))))
+                      (r2 (let ((l (sh/exec-cmd (list cc "-Wall" "-Wextra" "-Werror" "-std=c11" "-O2" (cat "-I" wd) cs (cat wd "/d3_x86-64-linux_O2.o") "-o" (cat wd "/d3_x2")) "")))
+                            (if (fx= (at l 0) 0) (sh/exec-cmd (list (cat wd "/d3_x2")) "") (vec 1 "" (at l 2)))))
+                      (rs (let ((l (sh/exec-cmd (list cc "-Wall" "-Wextra" "-Werror" "-std=c11" "-O2" (cat "-I" wd) cs (cat wd "/d3_x86-64-linux_Os.o") "-o" (cat wd "/d3_xs")) "")))
+                            (if (fx= (at l 0) 0) (sh/exec-cmd (list (cat wd "/d3_xs")) "") (vec 1 "" (at l 2))))))
+                 (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rs 0) 0))
+                   "d3 x86-64 live exec (-O1/-O2/-Os, -Wall -Wextra -Werror -std=c11): all 10 C struct ABI cases exact"
+                   (cat "o1=" (str (at r1 0)) " o2=" (str (at r2 0)) " os=" (str (at rs 0)) " " (at r2 2)) f1))
+               (progn (print "  [SKIP] d3 x86-64 live exec: gcc/clang not found") f1)))
+         (clang (sh/which "clang")) (lld (find-lld-tool "ld.lld")) (qa (find-qemu-a64))
+         (f3 (if (and (stringp clang) (stringp lld) (stringp qa))
+               (let* ((cs (cat wd "/d3_a64.c")) (_wc (write-file cs (mk-d3-c nil "")))
+                      (r1 (run-a64-nostdlib clang lld qa cs (cat wd "/d3_aarch64-linux_O1.o") (cat wd "/d3_a1")))
+                      (r2 (run-a64-nostdlib clang lld qa cs (cat wd "/d3_aarch64-linux_O2.o") (cat wd "/d3_a2")))
+                      (rs (run-a64-nostdlib clang lld qa cs (cat wd "/d3_aarch64-linux_Os.o") (cat wd "/d3_as"))))
+                 (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rs 0) 0))
+                   "d3 AArch64 qemu-aarch64 live exec (-O1/-O2/-Os): HFA 24B/16B/8B + <=16B GPR + 32B sret + spill exact"
+                   (cat "o1=" (str (at r1 0)) " o2=" (str (at r2 0)) " os=" (str (at rs 0)) " " (at r2 2)) f2))
+               (progn (print "  [SKIP] d3 AArch64 live exec: clang/ld.lld/qemu-aarch64 not found") f2)))
+         (r-nofs (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/d3_nofs.o")) ""))
+         (r-wasm (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "-O2" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/d3_w.wasm")) ""))
+         (bsrc (cat wd "/d3_bad.aln"))
+         (_wb (write-file bsrc "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct))) -> i64)\n"))
+         (r-empty (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" bsrc "--out-obj" (cat wd "/d3_emp.o")) ""))
+         (dsrc (cat wd "/d3_dup.aln"))
+         (_wd (write-file dsrc "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct (a i32) (a i64)))) -> i64)\n"))
+         (r-dup (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" dsrc "--out-obj" (cat wd "/d3_dup.o")) ""))
+         (csrc (cat wd "/d3_conf.aln"))
+         (_wc2 (write-file csrc "(def f ((p int)) 0)\n(def g ((p int)) 0)\n(export-c \"f\" f ((p (c-struct \"Same\" (a i32)))) -> i64)\n(export-c \"g\" g ((p (c-struct \"Same\" (a i64)))) -> i64)\n"))
+         (r-conf (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" csrc "--out-obj" (cat wd "/d3_c.o") "--emit-header" (cat wd "/d3_c.h")) ""))
+         (asrc (cat wd "/d3_anon.aln"))
+         (_wa (write-file asrc "(def f ((p int)) !ffi (fx+ (ffi-read-i32 p 0) (ffi-read-i32 p 4)))\n(export-c \"f\" f ((p (c-struct (a i32) (b i32)))) -> i64)\n"))
+         (r-anon (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--verify-ir" "--file" asrc "--out-obj" (cat wd "/d3_an.o") "--emit-header" (cat wd "/d3_an.h")) ""))
+         (r-w64 (sh/exec-cmd (list alien "--target" "x86-64-windows" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/d3_w64.obj")) "")))
+    (->> f3
+      (chk (and (fx= (at r-anon 0) 0) (s/contains (read-file (cat wd "/d3_an.h")) "alien_cstruct_"))
+        "d3 anonymous c-struct emits deterministic layout-canonical alien_cstruct_<hash8> typedef" (at r-anon 2))
+      (chk (not (fx= (at r-nofs 0) 0)) "d3 fail-closed: c-struct without --freestanding rejected" "")
+      (chk (not (fx= (at r-wasm 0) 0)) "d3 fail-closed: c-struct on wasm32 rejected" "")
+      (chk (not (fx= (at r-w64 0) 0)) "d3 fail-closed: c-struct on x86-64-windows rejected" "")
+      (chk (not (fx= (at r-empty 0) 0)) "d3 fail-closed: empty c-struct rejected" "")
+      (chk (not (fx= (at r-dup 0) 0)) "d3 fail-closed: duplicate c-struct field rejected" "")
+      (chk (not (fx= (at r-conf 0) 0)) "d3 fail-closed: conflicting named c-struct typedef rejected" "")
+      (test-d3-darwin-and-validation alien wd csrc))))
+
+;; Extract parameter typedef name from header line `int64_t <fn>(<tdname> p);`.
+(def- hdr-param-td ((hdr str) (fn str)) -> str
+  (let* ((pat (cat "int64_t " fn "("))
+         (p (string-find hdr pat 0)))
+    (if (fx< p 0) ""
+      (let* ((s0 (fx+ p (len pat))) (e0 (string-find hdr " " s0)))
+        (if (fx< e0 0) "" (sub hdr s0 e0))))))
+
+;; Verify reversing two distinct anonymous `c-struct` layouts yields the exact same typedef name per layout,
+;; and colliding explicit names deterministically produce `<name>_2` in both orders.
+(def- test-d3-anon-order ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((o1 (cat wd "/d3_ao1.aln")) (o2 (cat wd "/d3_ao2.aln"))
+         (_w1 (write-file o1
+                (cat "(def f ((p int)) 0)\n(def g ((p int)) 0)\n"
+                     "(export-c \"f\" f ((p (c-struct (a i32) (b i32)))) -> i64)\n"
+                     "(export-c \"g\" g ((p (c-struct (x f64) (y i64)))) -> i64)\n")))
+         (_w2 (write-file o2
+                (cat "(def f ((p int)) 0)\n(def g ((p int)) 0)\n"
+                     "(export-c \"g\" g ((p (c-struct (x f64) (y i64)))) -> i64)\n"
+                     "(export-c \"f\" f ((p (c-struct (a i32) (b i32)))) -> i64)\n")))
+         (r1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" o1 "--out-obj" (cat wd "/ao1.o") "--emit-header" (cat wd "/ao1.h")) ""))
+         (r2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" o2 "--out-obj" (cat wd "/ao2.o") "--emit-header" (cat wd "/ao2.h")) ""))
+         (h1 (if (fx= (at r1 0) 0) (read-file (cat wd "/ao1.h")) ""))
+         (h2 (if (fx= (at r2 0) 0) (read-file (cat wd "/ao2.h")) ""))
+         (f1 (hdr-param-td h1 "f")) (g1 (hdr-param-td h1 "g"))
+         (f2 (hdr-param-td h2 "f")) (g2 (hdr-param-td h2 "g"))
+         (c1 (cat wd "/d3_ac1.aln")) (c2 (cat wd "/d3_ac2.aln"))
+         (_c1 (write-file c1
+                (cat "(def f ((p int)) 0)\n(def h ((p int)) 0)\n"
+                     "(export-c \"f\" f ((p (c-struct (a i32) (b i32)))) -> i64)\n"
+                     "(export-c \"h\" h ((p (c-struct \"" f1 "\" (z i64)))) -> i64)\n")))
+         (_c2 (write-file c2
+                (cat "(def f ((p int)) 0)\n(def h ((p int)) 0)\n"
+                     "(export-c \"h\" h ((p (c-struct \"" f1 "\" (z i64)))) -> i64)\n"
+                     "(export-c \"f\" f ((p (c-struct (a i32) (b i32)))) -> i64)\n")))
+         (rc1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" c1 "--out-obj" (cat wd "/ac1.o") "--emit-header" (cat wd "/ac1.h")) ""))
+         (rc2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" c2 "--out-obj" (cat wd "/ac2.o") "--emit-header" (cat wd "/ac2.h")) ""))
+         (fc1 (if (fx= (at rc1 0) 0) (hdr-param-td (read-file (cat wd "/ac1.h")) "f") ""))
+         (fc2 (if (fx= (at rc2 0) 0) (hdr-param-td (read-file (cat wd "/ac2.h")) "f") ""))
+         (hc1 (cat wd "/d3_ah1.aln")) (hc2 (cat wd "/d3_ah2.aln"))
+         (_h1 (write-file hc1
+                (cat "(def f ((p int)) 0)\n(def g ((p int)) 0)\n"
+                     "(export-c \"f\" f ((p (c-struct (f9f8f71724a0e i32)))) -> i64)\n"
+                     "(export-c \"g\" g ((p (c-struct (f5b3ed87222fb f64)))) -> i64)\n")))
+         (_h2 (write-file hc2
+                (cat "(def f ((p int)) 0)\n(def g ((p int)) 0)\n"
+                     "(export-c \"g\" g ((p (c-struct (f5b3ed87222fb f64)))) -> i64)\n"
+                     "(export-c \"f\" f ((p (c-struct (f9f8f71724a0e i32)))) -> i64)\n")))
+         (rh1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" hc1 "--out-obj" (cat wd "/ah1.o") "--emit-header" (cat wd "/ah1.h")) ""))
+         (rh2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" hc2 "--out-obj" (cat wd "/ah2.o") "--emit-header" (cat wd "/ah2.h")) ""))
+         (hh1 (if (fx= (at rh1 0) 0) (read-file (cat wd "/ah1.h")) ""))
+         (hh2 (if (fx= (at rh2 0) 0) (read-file (cat wd "/ah2.h")) ""))
+         (hf1 (hdr-param-td hh1 "f")) (hg1 (hdr-param-td hh1 "g"))
+         (hf2 (hdr-param-td hh2 "f")) (hg2 (hdr-param-td hh2 "g")))
+    (->> fail
+      (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (s/starts-with f1 "alien_cstruct_")
+                (s/starts-with g1 "alien_cstruct_") (not (equal f1 g1)) (equal f1 f2) (equal g1 g2))
+        "d3 reversing two distinct anonymous c-struct layouts produces identical typedef names"
+        (cat "f=" f1 "/" f2 " g=" g1 "/" g2))
+      (chk (and (fx= (at rc1 0) 0) (fx= (at rc2 0) 0) (equal fc1 (cat f1 "_2")) (equal fc2 (cat f1 "_2")))
+        "d3 explicit collision with anonymous c-struct hash name resolves to <name>_2 in both orders"
+        (cat "fc=" fc1 "/" fc2))
+      (chk (and (fx= (at rh1 0) 0) (fx= (at rh2 0) 0)
+                (equal hg1 "alien_cstruct_b2898199") (equal hg2 "alien_cstruct_b2898199")
+                (equal hf1 "alien_cstruct_b2898199_2") (equal hf2 "alien_cstruct_b2898199_2"))
+        "d3 FNV32-colliding anonymous c-structs receive identical typedef names in both export orders"
+        (cat "f=" hf1 "/" hf2 " g=" hg1 "/" hg2)))))
+
+;; Verify Darwin/iOS ARM64 stack-passed <=16B non-HFA c-struct alignment (`s1@[sp+0], s2@[sp+8], k@[sp+16]`),
+;; C11/C++20 keyword rejection on c-struct names/fields, and unconditional named c-struct conflict rejection.
+(def- test-d3-darwin-and-validation ((alien str) (wd str) (csrc str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dsrc (cat wd "/d3_darw.aln"))
+         (_wd (write-file dsrc
+                (cat "(def darwin-stk ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s1 int) (s2 int) (k i64)) !ffi\n"
+                     "  (fx+ (fx+ (ffi-read-u8 s1 0) (ffi-read-u8 s2 0)) k))\n"
+                     "(export-c \"darwin_stk\" darwin-stk ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+                     "  (s1 (c-struct \"S1\" (a i8))) (s2 (c-struct \"S1\" (a i8))) (k i32)) -> i64)\n")))
+         (do1 (cat wd "/d3_darw_mac.o")) (do2 (cat wd "/d3_darw_ios.o"))
+         (r1 (sh/exec-cmd (list alien "--target" "aarch64-apple-darwin" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--verify-ir" "--file" dsrc "--out-obj" do1) ""))
+         (r2 (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--verify-ir" "--file" dsrc "--out-obj" do2) ""))
+         (b1 (if (fx= (at r1 0) 0) (read-file do1) "")) (b2 (if (fx= (at r2 0) 0) (read-file do2) ""))
+         ;; Exact ARM64 Mach-O64 words: `add x9,x29,#32` (s1@sp+0), `add x9,x29,#40` (s2@sp+8), `ldursw x9,[x29,#48]` (k@sp+16).
+         (ok1 (and (fx= (at r1 0) 0) (fx= (count-und do1) 0)
+                   (has-u32-word b1 2432730025 0 (len b1)) (has-u32-word b1 2432738217 0 (len b1))
+                   (has-u32-word b1 3095593897 0 (len b1))))
+         (ok2 (and (fx= (at r2 0) 0) (fx= (count-und do2) 0)
+                   (has-u32-word b2 2432730025 0 (len b2)) (has-u32-word b2 2432738217 0 (len b2))
+                   (has-u32-word b2 3095593897 0 (len b2))))
+         (r-conf-nohdr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" csrc "--out-obj" (cat wd "/d3_c_nh.o")) ""))
+         (kw1 (cat wd "/d3_kw1.aln")) (kw2 (cat wd "/d3_kw2.aln")) (kw3 (cat wd "/d3_kw3.aln"))
+         (_k1 (write-file kw1 "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct \"class\" (a i32)))) -> i64)\n"))
+         (_k2 (write-file kw2 "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct \"Ok\" (switch i32)))) -> i64)\n"))
+         (_k3 (write-file kw3 "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct \"size_t\" (return i32)))) -> i64)\n"))
+         (rk1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" kw1 "--out-obj" (cat wd "/k1.o")) ""))
+         (rk2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" kw2 "--out-obj" (cat wd "/k2.o")) ""))
+         (rk3 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" kw3 "--out-obj" (cat wd "/k3.o")) ""))
+         (du1 (cat wd "/d3_du1.aln")) (du2 (cat wd "/d3_du2.aln")) (du3 (cat wd "/d3_du3.aln"))
+         (_d1 (write-file du1 "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct \"foo__bar\" (a i32)))) -> i64)\n"))
+         (_d2 (write-file du2 "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct \"Ok\" (bad__f i32)))) -> i64)\n"))
+         (_d3 (write-file du3 "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct \"_Bad\" (_Up i32)))) -> i64)\n"))
+         (rd1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" du1 "--out-obj" (cat wd "/du1.o")) ""))
+         (rd2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" du2 "--out-obj" (cat wd "/du2.o")) ""))
+         (rd3 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" du3 "--out-obj" (cat wd "/du3.o")) ""))
+         (h-d3 (read-file (cat wd "/d3.h")))
+         (clang (sh/which "clang")) (clangxx (sh/which "clang++"))
+         (rc11 (if (stringp clang)
+                 (sh/exec-cmd (list clang "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11" "-x" "c" "-fsyntax-only" (cat wd "/d3.h")) "")
+                 (vec 1 "" "clang not found")))
+         (rcpp (if (stringp clangxx)
+                 (sh/exec-cmd (list clangxx "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20" "-x" "c++" "-fsyntax-only" (cat wd "/d3.h")) "")
+                 (vec 1 "" "clang++ not found"))))
+    (->> fail
+      (chk ok1 "d3 Apple Darwin ARM64 stack-passed <=16B non-HFA c-struct offsets exact (s1@sp+0, s2@sp+8, k@sp+16)" (at r1 2))
+      (chk ok2 "d3 Apple iOS ARM64 stack-passed <=16B non-HFA c-struct offsets exact (s1@sp+0, s2@sp+8, k@sp+16)" (at r2 2))
+      (chk (not (fx= (at r-conf-nohdr 0) 0)) "d3 fail-closed: conflicting named c-struct rejected even without --emit-header" "")
+      (chk (not (fx= (at rk1 0) 0)) "d3 fail-closed: C++20 keyword 'class' as c-struct name rejected" "")
+      (chk (not (fx= (at rk2 0) 0)) "d3 fail-closed: C11 keyword 'switch' as c-struct field rejected" "")
+      (chk (not (fx= (at rk3 0) 0)) "d3 fail-closed: reserved 'size_t'/'return' in c-struct rejected" "")
+      (chk (not (fx= (at rd1 0) 0)) "d3 fail-closed: C++20 reserved '__' in c-struct name rejected" "")
+      (chk (not (fx= (at rd2 0) 0)) "d3 fail-closed: C++20 reserved '__' in c-struct field rejected" "")
+      (chk (not (fx= (at rd3 0) 0)) "d3 fail-closed: C++20 reserved leading '_'+upper in c-struct rejected" "")
+      (chk (and (s/contains h-d3 "p_sret") (not (s/contains h-d3 "p___sret")) (not (s/contains h-d3 "__sret")))
+        "d3 header sanitizes __sret -> p_sret with zero double underscores" "")
+      (chk (fx= (at rc11 0) 0) "d3 header passes clang -Wall -Wextra -Werror -Wreserved-identifier -std=c11" (at rc11 2))
+      (chk (fx= (at rcpp 0) 0) "d3 header passes clang++ -Wall -Wextra -Werror -Wreserved-identifier -std=c++20" (at rcpp 2))
+      (test-d3-param-td-col alien wd clang clangxx)
+      (test-d3-anon-order alien wd))))
+
+;; Verify suffixed colliding parameter names (`x?`, `x!` -> `x_`, `x_2`) skip `c-struct` typedef name `x_1`
+;; and compile cleanly under clang C11 and clang++ C++20 (`-Wall -Wextra -Werror -Wreserved-identifier`) across `-O1`/`-O2`/`-Os`.
+(def- test-d3-param-td-col-opt ((alien str) (wd str) (src str) (clang (? str)) (clangxx (? str)) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (obj (cat wd "/ptd_" tag ".o")) (hdr (cat wd "/ptd_" tag ".h"))
+           (cr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" opt "--caps" "ffi"
+                              "--verify-ir" "--file" src "--out-obj" obj "--emit-header" hdr) ""))
+           (htxt (if (fx= (at cr 0) 0) (read-file hdr) ""))
+           (rc11 (if (and (fx= (at cr 0) 0) (stringp clang))
+                   (sh/exec-cmd (list clang "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c11" "-x" "c" "-fsyntax-only" hdr) "")
+                   (vec 1 "" "clang not found")))
+           (rcpp (if (and (fx= (at cr 0) 0) (stringp clangxx))
+                   (sh/exec-cmd (list clangxx "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20" "-x" "c++" "-fsyntax-only" hdr) "")
+                   (vec 1 "" "clang++ not found")))
+           (f1 (->> fail
+                 (chk (and (fx= (at cr 0) 0) (s/contains htxt "int32_t x_, int32_t x_2, x_1 s"))
+                   (cat "d3 param dedup skips c-struct typedef x_1 -> x_2 (" opt ")") (at cr 2))
+                 (chk (fx= (at rc11 0) 0)
+                   (cat "d3 param/typedef collision header passes clang -std=c11 -Wreserved-identifier (" opt ")") (at rc11 2))
+                 (chk (fx= (at rcpp 0) 0)
+                   (cat "d3 param/typedef collision header passes clang++ -std=c++20 -Wreserved-identifier (" opt ")") (at rcpp 2)))))
+      (test-d3-param-td-col-opt alien wd src clang clangxx (cdr opts) f1))))
+
+;; Write and check the `(x? i32) (x! i32) (s (c-struct "x_1" (a i32)))` param-vs-typedef collision fixture.
+(def- test-d3-param-td-col ((alien str) (wd str) (clang (? str)) (clangxx (? str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/d3_ptd.aln"))
+         (_w (write-file src
+               (cat "(def ptd ((x? i64) (x! i64) (s int)) !ffi (fx+ (fx+ x? x!) (ffi-read-i32 s 0)))\n"
+                    "(export-c \"ptd\" ptd ((x? i32) (x! i32) (s (c-struct \"x_1\" (a i32)))) -> i32)\n"))))
+    (test-d3-param-td-col-opt alien wd src clang clangxx '("-O1" "-O2" "-Os") fail)))
+
+;; Verify `(ffi-read-i32 (f64->f32-bits 1.4349296274686127e-42) 0)` and `(ffi-write-i32 ...)` reject across `-O1`/`-O2`/`-Os` (Neon H1).
+(def- test-r12-f32bits-opt ((alien str) (wd str) (rsrc str) (wsrc str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (rr (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                              "--caps" "ffi" "--verify-ir" "--file" rsrc "--out-obj" (cat wd "/f32b_rd_" tag ".o")) ""))
+           (rw (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                              "--caps" "ffi" "--verify-ir" "--file" wsrc "--out-obj" (cat wd "/f32b_wr_" tag ".o")) ""))
+           (f1 (->> fail
+                 (chk (and (not (fx= (at rr 0) 0)) (s/contains (at rr 2) "unrelocated constant address"))
+                   (cat "r12 Neon H1: ffi-read-i32 on f64->f32-bits literal rejected " opt) (at rr 2))
+                 (chk (and (not (fx= (at rw 0) 0)) (s/contains (at rw 2) "unrelocated constant address"))
+                   (cat "r12 Neon H1: ffi-write-i32 on f64->f32-bits literal rejected " opt) (at rw 2)))))
+      (test-r12-f32bits-opt alien wd rsrc wsrc (cdr opts) f1))))
+
+;; Verify reserved C++20 `--lib-prefix` values fail closed before writing `.o` or `.h` (Sol M5).
+(def- test-r12-libpfx-loop ((alien str) (wd str) (src str) (pfxs (list str)) (idx i64) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null pfxs) fail
+    (let* ((pfx (car pfxs))
+           (o (cat wd "/bad_pfx_" (str idx) ".o"))
+           (h (cat wd "/bad_pfx_" (str idx) ".h"))
+           (r (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi"
+                             "--lib-prefix" pfx "--file" src "--out-obj" o "--emit-header" h) ""))
+           (ok (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "reserved")
+                    (null (sys-stat o)) (null (sys-stat h)))))
+      (test-r12-libpfx-loop alien wd src (cdr pfxs) (fx+ idx 1)
+        (chk ok (cat "r12 Sol M5: reserved --lib-prefix '" pfx "' fails closed before writing .o/.h") (at r 2) fail)))))
+
+;; Run R12 end-to-end seals: Neon H1 (`f64->f32-bits` const addr), Neon M1 (`:on-error` + `c-struct`), Neon M2 (PGO `--emit-header`), Sol M5 (`--lib-prefix`).
+(def- test-r12-seals ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((f32r (cat wd "/r12_f32b_rd.aln")) (f32w (cat wd "/r12_f32b_wr.aln"))
+         (_w1 (write-file f32r
+                (cat "(def f () !ffi (ffi-read-i32 (f64->f32-bits 1.4349296274686127e-42) 0))\n"
+                     "(export-c \"f\" f () -> i32)\n")))
+         (_w2 (write-file f32w
+                (cat "(def f () !ffi (ffi-write-i32 (f64->f32-bits 1.4349296274686127e-42) 0 1) 0)\n"
+                     "(export-c \"f\" f () -> i32)\n")))
+         (oesrc (cat wd "/r12_onerr_cs.aln"))
+         (_w3 (write-file oesrc
+                (cat "(def f ((s int)) 0)\n"
+                     "(export-c \"f\" f () -> (c-struct \"S\" (a i32)) :on-error -1)\n")))
+         (roe (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" oesrc "--out-obj" (cat wd "/r12_oe.o")) ""))
+         (pgosrc (cat wd "/r12_pgo_wr.aln")) (pgoprof (cat wd "/r12_pgo.alnpgo")) (pgohdr (cat wd "/r12_pgo.h"))
+         (_w4 (write-file pgosrc
+                (cat "(def add-one ((x i64)) (fx+ x 1))\n"
+                     "(export-c \"add_one\" add-one ((x i32)) -> i32)\n")))
+         (_w5 (write-file pgoprof "alnpgo 1 unit=cycles\nf add_one 30\n"))
+         (rpgo (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" "-O2"
+                              "--pgo-profile" pgoprof "--file" pgosrc "--out-obj" (cat wd "/r12_pgo.o") "--emit-header" pgohdr) ""))
+         (ph (if (fx= (at rpgo 0) 0) (read-file pgohdr) ""))
+         (cssrc (cat wd "/r12_pfx_cs.aln"))
+         (_w6 (write-file cssrc
+                (cat "(def f ((p int)) !ffi (ffi-read-i32 p 0))\n"
+                     "(export-c \"f\" f ((p (c-struct (a i32) (b i32)))) -> i32)\n")))
+         (f1 (test-r12-f32bits-opt alien wd f32r f32w '("-O1" "-O2" "-Os") fail))
+         (f2 (->> f1
+               (chk (and (not (fx= (at roe 0) 0)) (s/contains (at roe 2) "FFI error") (s/contains (at roe 2) "c-struct"))
+                 "r12 Neon M1: :on-error on c-struct return fails cleanly with FFI error (no internal crash)" (at roe 2))
+               (chk (and (fx= (at rpgo 0) 0) (s/contains ph "int32_t add_one(")
+                         (not (s/contains ph "alien_lib_init")) (not (s/contains ph "alien_last_error")))
+                 "r12 Neon M2: active --pgo-profile --emit-header under --wasm-reloc omits absent lifecycle declarations"
+                 (cat (at rpgo 2) "\n" ph)))))
+    (test-r12-libpfx-loop alien wd cssrc '("foo__bar" "foo__" "_Bad" "__bad") 0 f2)))
+
+;; Verify Opus M2 10-tap FIR + double-buffer c-ptr swap and Neon H1 19 sequential loops compile across `-O1`/`-O2`/`-Os` under `--wasm-reloc` (R16).
+(def- test-r16-loop-seals-opt ((alien str) (wd str) (fir-src str) (seq-src str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (rf (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                              "--caps" "ffi" "--verify-ir" "--file" fir-src "--out-obj" (cat wd "/r16_fir_" tag ".o")) ""))
+           (rs (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                              "--verify-ir" "--file" seq-src "--out-obj" (cat wd "/r16_seq_" tag ".o")) ""))
+           (f1 (->> fail
+                 (chk (fx= (at rf 0) 0) (cat "r16 Opus M2: 10-tap FIR + swapped c-ptr compiles under --wasm-reloc " opt) (at rf 2))
+                 (chk (fx= (at rs 0) 0) (cat "r16 Neon H1: 19 sequential loops compile under --wasm-reloc " opt) (at rs 2)))))
+      (test-r16-loop-seals-opt alien wd fir-src seq-src (cdr opts) f1))))
+
+(def- test-r16-seq-src ((k i64) (hi i64) hs ls) -> str
+  (if (fx> k hi)
+    (cat (string-join (reverse hs) "\n") "\n(def run_seq ((n i64)) -> i64 (let* ("
+         (string-join (reverse ls) " ") ") x" (str hi) "))\n(export-c \"run_seq\" run_seq ((n i32)) -> i32)\n")
+    (let ((ks (str k)) (ps (str (fx- k 1))))
+      (test-r16-seq-src (fx+ k 1) hi
+        (cons (cat "(def- lpb" ks " ((n i64) (prev i64) (a i64)) -> i64 (if (fx<= n 0) a (lpb" ks " (fx- n 1) prev (fx+ a prev))))") hs)
+        (cons (cat "(x" ks " (lpb" ks " n x" ps " 0))") ls)))))
+
+;; Verify Neon R16 H1 end-to-end float +Inf provenance PoC rejects across `-O1`/`-O2`/`-Os` under `--wasm-reloc` (R17).
+(def- test-r17-inf-opt ((alien str) (wd str) (src str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (r (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                             "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" (cat wd "/r17_inf_" tag ".o")) ""))
+           (f1 (chk (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "unrelocated constant address"))
+                 (cat "r17 Neon H1: computed f64 +Inf + dyn constant address rejected " opt) (at r 2) fail)))
+      (test-r17-inf-opt alien wd src (cdr opts) f1))))
+
+(def- test-r16-seals ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((fsrc (cat wd "/r16_fir10.aln")) (ssrc (cat wd "/r16_seq19.aln")) (isrc (cat wd "/r17_inf_poc2.aln"))
+         (_w1 (write-file fsrc
+                (cat "(def- fir ((p int) (q int) (i i64) (n i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (acc i64)) -> i64 !ffi\n"
+                     "  (if (fx>= i n) acc (fir q p (fx+ i 4) n (ffi-read-i32 p i) a0 a1 a2 a3 a4 a5 a6 a7 a8 (fx+ acc a9))))\n"
+                     "(def start ((p int) (q int) (n i64)) -> i64 !ffi (fir p q 0 n 0 0 0 0 0 0 0 0 0 0 0))\n"
+                     "(export-c \"start\" start ((p c-ptr) (q c-ptr) (n i32)) -> i32)\n")))
+         (_w2 (write-file ssrc (test-r16-seq-src 1 19 nil '("(x0 n)"))))
+         (_w3 (write-file isrc
+                (cat "(def bad-load2 ((p f64) (flag i64)) -> i64 !ffi\n"
+                     "  (let* ((inf (if (fx= flag 0) (f64/ 1.0 0.0) (f64/ 2.0 0.0)))\n"
+                     "         (x (f64+ inf p)) (b (f64->f32-bits x)) (addr (fx- b 2139090944)))\n"
+                     "    (ffi-read-i32 addr 0)))\n"
+                     "(export-c \"bad_load2\" bad-load2 ((p f64) (flag i64)) -> i32)\n")))
+         (f1 (test-r16-loop-seals-opt alien wd fsrc ssrc '("-O1" "-O2" "-Os") fail)))
+    (test-r17-inf-opt alien wd isrc '("-O1" "-O2" "-Os") f1)))
+
+;; Verify Opus R17 M2 integer annihilators (`(fxor p -1)` and `(fxshr -1 k)` + `4097`) reject across `-O1`/`-O2`/`-Os`.
+(def- test-r18-annih-opt ((alien str) (wd str) (or-src str) (shr-src str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (ro (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                              "--caps" "ffi" "--verify-ir" "--file" or-src "--out-obj" (cat wd "/r18_or_" tag ".o")) ""))
+           (rs (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                              "--caps" "ffi" "--verify-ir" "--file" shr-src "--out-obj" (cat wd "/r18_shr_" tag ".o")) ""))
+           (f1 (->> fail
+                 (chk (and (not (fx= (at ro 0) 0)) (s/contains (at ro 2) "unrelocated constant address"))
+                   (cat "r18 Opus M2: (fxor p -1) + 4097 rejected under --wasm-reloc " opt) (at ro 2))
+                 (chk (and (not (fx= (at rs 0) 0)) (s/contains (at rs 2) "unrelocated constant address"))
+                   (cat "r18 Opus M2: (fxshr -1 (fxand p 15)) + 4097 rejected under --wasm-reloc " opt) (at rs 2)))))
+      (test-r18-annih-opt alien wd or-src shr-src (cdr opts) f1))))
+
+;; Run R18 final seals: Opus M2 real-source int annihilators, Sol M1 `c-struct std` C++20 `<vector>` coexistence,
+;; and Sol M2 object-only vs `--emit-header` byte-identical `.o` + unconditional export/struct conflict + 3-way collision order independence.
+(def- test-r18-seals ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((osrc (cat wd "/r18_bad_or.aln")) (ssrc (cat wd "/r18_bad_shr.aln"))
+         (_w1 (write-file osrc
+                (cat "(def bad-or ((p i64)) -> i64 !ffi (ffi-read-i32 (fx+ (fxor p -1) 4097) 0))\n"
+                     "(export-c \"bad_or\" bad-or ((p i32)) -> i32)\n")))
+         (_w2 (write-file ssrc
+                (cat "(def bad-shr ((p i64)) -> i64 !ffi (ffi-read-i32 (fx+ (fxshr -1 (fxand p 15)) 4097) 0))\n"
+                     "(export-c \"bad_shr\" bad-shr ((p i32)) -> i32)\n")))
+         ;; Sol R17 M1: `std` rejected for file-scope `c-struct` and `export-c` header, allowed as struct field with `<vector>` in C++20.
+         (std-cs (cat wd "/r18_std_cs.aln")) (std-ex (cat wd "/r18_std_ex.aln")) (std-fld (cat wd "/r18_std_fld.aln"))
+         (_w3 (write-file std-cs "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct \"std\" (a i32)))) -> i64)\n"))
+         (_w4 (write-file std-ex "(def f ((x i64)) -> i64 (fx+ x 1))\n(export-c \"std\" f ((x i64)) -> i64)\n"))
+         (_w5 (write-file std-fld
+                (cat "(def f ((p int)) !ffi (ffi-read-i32 p 0))\n"
+                     "(export-c \"f\" f ((p (c-struct \"HasStdField\" (std i32) (y i64)))) -> i32)\n")))
+         (r-scs-o (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" std-cs "--out-obj" (cat wd "/scs.o")) ""))
+         (r-scs-h (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" std-cs "--out-obj" (cat wd "/scsh.o") "--emit-header" (cat wd "/scsh.h")) ""))
+         (r-sex-h (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" std-ex "--out-obj" (cat wd "/sexh.o") "--emit-header" (cat wd "/sexh.h")) ""))
+         (sf-hdr (cat wd "/sf.h"))
+         (r-sf (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--file" std-fld "--out-obj" (cat wd "/sf.o") "--emit-header" sf-hdr) ""))
+         (tu1 (cat wd "/r18_vec_before.cpp")) (tu2 (cat wd "/r18_vec_after.cpp"))
+         (_w6 (write-file tu1 "#include <vector>\n#include \"sf.h\"\nint use_vec() { std::vector<HasStdField> v; HasStdField x{1, 2}; v.push_back(x); return v[0].std; }\n"))
+         (_w7 (write-file tu2 "#include \"sf.h\"\n#include <vector>\nint use_vec() { std::vector<HasStdField> v; HasStdField x{1, 2}; v.push_back(x); return v[0].std; }\n"))
+         (clangxx (sh/which "clang++")) (gxx (sh/which "g++"))
+         (rc1 (if (stringp clangxx) (sh/exec-cmd (list clangxx "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20" "-I" wd "-fsyntax-only" tu1) "") (vec 1 "" "clang++ not found")))
+         (rc2 (if (stringp clangxx) (sh/exec-cmd (list clangxx "-Wall" "-Wextra" "-Werror" "-Wreserved-identifier" "-std=c++20" "-I" wd "-fsyntax-only" tu2) "") (vec 1 "" "clang++ not found")))
+         (rg1 (if (stringp gxx) (sh/exec-cmd (list gxx "-Wall" "-Wextra" "-Werror" "-std=c++20" "-I" wd "-fsyntax-only" tu1) "") (vec 1 "" "g++ not found")))
+         (rg2 (if (stringp gxx) (sh/exec-cmd (list gxx "-Wall" "-Wextra" "-Werror" "-std=c++20" "-I" wd "-fsyntax-only" tu2) "") (vec 1 "" "g++ not found")))
+         ;; Sol R17 M2: object-only vs header `.o` byte-identical, unconditional export/c-struct conflict, 3-way collision bucket order-independence.
+         (m2-eq (cat wd "/r18_m2_eq.aln")) (m2-col (cat wd "/r18_m2_col.aln"))
+         (_w8 (write-file m2-eq
+                (cat "(def f ((p int)) !ffi (ffi-read-i32 p 0))\n(def g ((p int)) !ffi (ffi-read-i32 p 0))\n"
+                     "(export-c \"f\" f ((p (c-struct (a i32) (b i64)))) -> i32)\n"
+                     "(export-c \"g\" g ((p (c-struct \"NamedM2\" (x i32) (y i32)))) -> i32)\n")))
+         (_w9 (write-file m2-col
+                (cat "(def f ((p int)) 0)\n(export-c \"Clash\" f ((p (c-struct \"Clash\" (a i32)))) -> i64)\n")))
+         (o-nohdr (cat wd "/m2_nohdr.o")) (o-whdr (cat wd "/m2_whdr.o"))
+         (rm-nh (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--file" m2-eq "--out-obj" o-nohdr) ""))
+         (rm-wh (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--file" m2-eq "--out-obj" o-whdr "--emit-header" (cat wd "/m2_whdr.h")) ""))
+         (rm-col (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" m2-col "--out-obj" (cat wd "/m2_col.o")) ""))
+         (b3a (cat wd "/r18_b3a.aln")) (b3b (cat wd "/r18_b3b.aln"))
+         (_w10 (write-file b3a
+                 (cat "(def f ((p int)) 0)\n(def g ((p int)) 0)\n(def h ((p int)) 0)\n"
+                      "(export-c \"f\" f ((p (c-struct (f9f8f71724a0e i32)))) -> i64)\n"
+                      "(export-c \"g\" g ((p (c-struct (f5b3ed87222fb f64)))) -> i64)\n"
+                      "(export-c \"h\" h ((p (c-struct \"alien_cstruct_b2898199_2\" (z i64)))) -> i64)\n")))
+         (_w11 (write-file b3b
+                 (cat "(def f ((p int)) 0)\n(def g ((p int)) 0)\n(def h ((p int)) 0)\n"
+                      "(export-c \"h\" h ((p (c-struct \"alien_cstruct_b2898199_2\" (z i64)))) -> i64)\n"
+                      "(export-c \"g\" g ((p (c-struct (f5b3ed87222fb f64)))) -> i64)\n"
+                      "(export-c \"f\" f ((p (c-struct (f9f8f71724a0e i32)))) -> i64)\n")))
+         (rb3a (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" b3a "--out-obj" (cat wd "/b3a.o") "--emit-header" (cat wd "/b3a.h")) ""))
+         (rb3b (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" b3b "--out-obj" (cat wd "/b3b.o") "--emit-header" (cat wd "/b3b.h")) ""))
+         (hb3a (if (fx= (at rb3a 0) 0) (read-file (cat wd "/b3a.h")) ""))
+         (hb3b (if (fx= (at rb3b 0) 0) (read-file (cat wd "/b3b.h")) ""))
+         (f1 (test-r18-annih-opt alien wd osrc ssrc '("-O1" "-O2" "-Os") fail)))
+    (->> f1
+      (chk (and (not (fx= (at r-scs-o 0) 0)) (not (fx= (at r-scs-h 0) 0)))
+        "r18 Sol M1: c-struct named 'std' rejected both object-only and --emit-header" "")
+      (chk (and (not (fx= (at r-sex-h 0) 0)) (s/contains (at r-sex-h 2) "reserved C/C++ export name: std"))
+        "r18 Sol M1: export-c named 'std' rejected under --emit-header" (at r-sex-h 2))
+      (chk (fx= (at r-sf 0) 0)
+        "r18 Sol M1: struct field named 'std' inside HasStdField accepted" (at r-sf 2))
+      (chk (and (fx= (at rc1 0) 0) (fx= (at rc2 0) 0))
+        "r18 Sol M1: header + <vector> compiles in both orders under clang++ -std=c++20 -Wreserved-identifier"
+        (cat (at rc1 2) "\n" (at rc2 2)))
+      (chk (and (fx= (at rg1 0) 0) (fx= (at rg2 0) 0))
+        "r18 Sol M1: header + <vector> compiles in both orders under g++ -std=c++20"
+        (cat (at rg1 2) "\n" (at rg2 2)))
+      (chk (and (fx= (at rm-nh 0) 0) (fx= (at rm-wh 0) 0) (equal (read-file o-nohdr) (read-file o-whdr)))
+        "r18 Sol M2: object-only and --emit-header builds with anon+named c-structs emit byte-identical .o" "")
+      (chk (not (fx= (at rm-col 0) 0))
+        "r18 Sol M2: explicit c-struct vs export-c symbol collision rejected even without --emit-header" "")
+      (chk (and (fx= (at rb3a 0) 0) (fx= (at rb3b 0) 0)
+                (equal (hdr-param-td hb3a "g") "alien_cstruct_b2898199")
+                (equal (hdr-param-td hb3b "g") "alien_cstruct_b2898199")
+                (equal (hdr-param-td hb3a "f") "alien_cstruct_b2898199_3")
+                (equal (hdr-param-td hb3b "f") "alien_cstruct_b2898199_3"))
+        "r18 Sol M2: 3-way hash+explicit collision bucket allocates _3 order-independently"
+        (cat "a=" (hdr-param-td hb3a "f") "/" (hdr-param-td hb3a "g") " b=" (hdr-param-td hb3b "f") "/" (hdr-param-td hb3b "g"))))))
+
+;; Verify R19 Sol M2 safe small-mask bitwise OR accepts while annihilators & joins with `-1` reject across `-O1`/`-O2`/`-Os`.
+(def- test-r19-or-opt ((alien str) (wd str) (opts (list str)) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) fail
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (r-f4 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                                "--caps" "ffi" "--verify-ir" "--file" (cat wd "/r19_or4.aln") "--out-obj" (cat wd "/r19_or4_" tag ".o")) ""))
+           (r-al (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                                "--caps" "ffi" "--verify-ir" "--file" (cat wd "/r19_align.aln") "--out-obj" (cat wd "/r19_align_" tag ".o")) ""))
+           (r-jo (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                                "--caps" "ffi" "--verify-ir" "--file" (cat wd "/r19_join_ok.aln") "--out-obj" (cat wd "/r19_jok_" tag ".o")) ""))
+           (r-a7 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                                "--caps" "ffi" "--verify-ir" "--file" (cat wd "/r19_and7_m1.aln") "--out-obj" (cat wd "/r19_a7_" tag ".o")) ""))
+           (r-jb (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                                "--caps" "ffi" "--verify-ir" "--file" (cat wd "/r19_join_bad.aln") "--out-obj" (cat wd "/r19_jbad_" tag ".o")) ""))
+           (r-m2 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "--wasm-embedded" "--wasm-reloc" opt
+                                "--caps" "ffi" "--verify-ir" "--file" (cat wd "/r19_or_m2.aln") "--out-obj" (cat wd "/r19_m2_" tag ".o")) ""))
+           (f1 (->> fail
+                 (chk (fx= (at r-f4 0) 0) (cat "r19 Sol M2: dynamic (fxor aligned_ptr 4) accepted " opt) (at r-f4 2))
+                 (chk (fx= (at r-al 0) 0) (cat "r19 Sol M2: align-up (fx+ (fxor p 3) 1) accepted " opt) (at r-al 2))
+                 (chk (fx= (at r-jo 0) 0) (cat "r19 Sol M2: joined safe masks (if flag 4 8) accepted " opt) (at r-jo 2))
+                 (chk (and (not (fx= (at r-a7 0) 0)) (s/contains (at r-a7 2) "unrelocated constant address"))
+                   (cat "r19 Opus M2: (fxor (fxand p 7) -1) + 4097 rejected " opt) (at r-a7 2))
+                 (chk (and (not (fx= (at r-jb 0) 0)) (s/contains (at r-jb 2) "unrelocated constant address"))
+                   (cat "r19 Sol M2: joined (if flag 4 -1) annihilator rejected " opt) (at r-jb 2))
+                 (chk (and (not (fx= (at r-m2 0) 0)) (s/contains (at r-m2 2) "unrelocated constant address"))
+                   (cat "r19 Sol M2: negative mask (fxor p -2) + 4098 rejected " opt) (at r-m2 2)))))
+      (test-r19-or-opt alien wd (cdr opts) f1))))
+
+;; Run R19 surgical seals: Sol M1 object-only export `std` + unrelated `c-struct` (passes object-only, rejects `--emit-header`)
+;; and Sol M2 safe small-mask bitwise OR vs annihilator soundness across `-O1`/`-O2`/`-Os`.
+(def- test-r19-seals ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((mix-n (cat wd "/r19_mix_named.aln")) (mix-a (cat wd "/r19_mix_anon.aln")) (std-solo (cat wd "/r19_std_solo.aln"))
+         (_w1 (write-file mix-n
+                (cat "(def id64 ((x i64)) -> i64 (fx+ x 1))\n(def rd ((p int)) !ffi (ffi-read-i32 p 0))\n"
+                     "(export-c \"std\" id64 ((x i64)) -> i64)\n"
+                     "(export-c \"record\" rd ((p (c-struct \"Rec\" (a i32) (b i64)))) -> i32)\n")))
+         (_w2 (write-file mix-a
+                (cat "(def id64 ((x i64)) -> i64 (fx+ x 1))\n(def rd ((p int)) !ffi (ffi-read-i32 p 0))\n"
+                     "(export-c \"std\" id64 ((x i64)) -> i64)\n"
+                     "(export-c \"record\" rd ((p (c-struct (a i32) (b i64)))) -> i32)\n")))
+         (_w3 (write-file std-solo "(def id64 ((x i64)) -> i64 (fx+ x 1))\n(export-c \"std\" id64 ((x i64)) -> i64)\n"))
+         (o-mn (cat wd "/r19_mn.o")) (o-ma (cat wd "/r19_ma.o")) (o-ss (cat wd "/r19_ss.o"))
+         (r-mn-o (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--file" mix-n "--out-obj" o-mn) ""))
+         (r-ma-o (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--file" mix-a "--out-obj" o-ma) ""))
+         (r-ss-o (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--file" std-solo "--out-obj" o-ss) ""))
+         (r-mn-h (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--file" mix-n "--out-obj" (cat wd "/r19_mnh.o") "--emit-header" (cat wd "/r19_mn.h")) ""))
+         (r-ma-h (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--caps" "ffi" "--file" mix-a "--out-obj" (cat wd "/r19_mah.o") "--emit-header" (cat wd "/r19_ma.h")) ""))
+         (nm-bin (sh/which "nm"))
+         (r-nm (if (and (fx= (at r-mn-o 0) 0) (stringp nm-bin)) (sh/exec-cmd (list nm-bin "-g" "--defined-only" o-mn) "") (vec 1 "" "")))
+         (_w4 (write-file (cat wd "/r19_or4.aln")
+                "(def fld4 ((p i64)) -> i64 !ffi (ffi-read-i32 (fxor p 4) 0))\n(export-c \"fld4\" fld4 ((p i32)) -> i32)\n"))
+         (_w5 (write-file (cat wd "/r19_align.aln")
+                "(def align4 ((p i64)) -> i64 !ffi (ffi-read-i32 (fx+ (fxor p 3) 1) 0))\n(export-c \"align4\" align4 ((p i32)) -> i32)\n"))
+         (_w6 (write-file (cat wd "/r19_join_ok.aln")
+                "(def jfld ((p i64) (flag i64)) -> i64 !ffi (let ((off (if (fx= flag 0) 4 8))) (ffi-read-i32 (fxor p off) 0)))\n(export-c \"jfld\" jfld ((p i32) (flag i32)) -> i32)\n"))
+         (_w7 (write-file (cat wd "/r19_and7_m1.aln")
+                "(def bad-a7 ((p i64)) -> i64 !ffi (ffi-read-i32 (fx+ (fxor (fxand p 7) -1) 4097) 0))\n(export-c \"bad_a7\" bad-a7 ((p i32)) -> i32)\n"))
+         (_w8 (write-file (cat wd "/r19_join_bad.aln")
+                "(def jbad ((p i64) (flag i64)) -> i64 !ffi (let ((off (if (fx= flag 0) 4 -1))) (ffi-read-i32 (fx+ (fxor p off) 4097) 0)))\n(export-c \"jbad\" jbad ((p i32) (flag i32)) -> i32)\n"))
+         (_w9 (write-file (cat wd "/r19_or_m2.aln")
+                "(def bad-m2 ((p i64)) -> i64 !ffi (ffi-read-i32 (fx+ (fxor p -2) 4098) 0))\n(export-c \"bad_m2\" bad-m2 ((p i32)) -> i32)\n"))
+         (f1 (->> fail
+               (chk (and (fx= (at r-mn-o 0) 0) (fx= (at r-nm 0) 0)
+                         (s/contains (at r-nm 1) " T std") (s/contains (at r-nm 1) " T record"))
+                 "r19 Sol M1: object-only build with export 'std' + unrelated named c-struct emits both symbols" (cat (at r-mn-o 2) " " (at r-nm 1)))
+               (chk (fx= (at r-ma-o 0) 0)
+                 "r19 Sol M1: object-only build with export 'std' + unrelated anon c-struct passes" (at r-ma-o 2))
+               (chk (fx= (at r-ss-o 0) 0)
+                 "r19 Sol M1: object-only build with scalar export 'std' passes" (at r-ss-o 2))
+               (chk (and (not (fx= (at r-mn-h 0) 0)) (s/contains (at r-mn-h 2) "reserved C/C++ export name: std"))
+                 "r19 Sol M1: --emit-header with export 'std' + named c-struct rejects fail-closed" (at r-mn-h 2))
+               (chk (and (not (fx= (at r-ma-h 0) 0)) (s/contains (at r-ma-h 2) "reserved C/C++ export name: std"))
+                 "r19 Sol M1: --emit-header with export 'std' + anon c-struct rejects fail-closed" (at r-ma-h 2)))))
+    (test-r19-or-opt alien wd '("-O1" "-O2" "-Os") f1)))
+
+;; Entry point running all 3 P0 Batch 2 deliverables inside an isolated temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien "./build/alien")
+         (fails (sh/with-temp-dir "alien-fs-b2-" (lambda ((wd str))
+                  (print "=== P0 Batch 2: Freestanding f64/bits, Wasm32 --wasm-reloc, C Struct-by-Value ===")
+                  (->> 0
+                    (test-d1-f64-ops alien wd)
+                    (test-d1-untyped-f64 alien wd)
+                    (test-d2-wasm-reloc alien wd)
+                    (test-d3-cstruct alien wd)
+                    (test-r12-seals alien wd)
+                    (test-r16-seals alien wd)
+                    (test-r18-seals alien wd)
+                    (test-r19-seals alien wd))))))
+    (print (cat "=== freestanding_batch2_test: FAIL=" (str fails) " ==="))
+    (if (fx= fails 0) 0 1)))
