@@ -42,25 +42,27 @@
     (let ((k (nd/norm-class cp))) (or (fx= k 0) (fx= (nd/norm-info f k) 0))))
 
   ;; Byte length of the code point at i < n when it is a boundary under form f (lo its clean bound, bit its quick
-  ;; bit), or 0 when it is not (or is ill-formed).
+  ;; bit), or 0 when it is not (or is ill-formed). Self-recursive guard prevents inlining its tables into skip-nfc/skip-nfd.
   (def- clean-len ((s str) (n i64) (f i64) (lo i64) (bit i64) (i i64)) -> i64
-    (let ((b (byte s i)))
-      (cond
-        ((fx< b 128) 1)
-        ((fx< b 194) 0)
-        ((fx< b 224)
-         (if (fx< (fx+ i 1) n)
-           (let ((c (byte s (fx+ i 1))))
-             (if (and (fx= (fxand c 192) 128) (let ((cp (u/cp2 b c))) (or (fx< cp lo) (fx> (fxand (nd/norm-qbits cp) bit) 0))))
-               2
-               0))
-           0))
-        ((fx< b 240)
-         (if (fx< (fx+ i 2) n)
-           (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))))
-             (if (and (fx= (fxand c2 192) 128) (u/ok3 b c1) (fx> (fxand (nd/norm-qbits (u/cp3 b c1 c2)) bit) 0)) 3 0))
-           0))
-        (t (let ((d (u/dec s i n))) (if (and (fx> d 0) (clean-supp? f (fxshr d 3))) 4 0))))))
+    (if (fx< f 0)
+      (clean-len s n 0 lo bit i)
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128) 1)
+          ((fx< b 194) 0)
+          ((fx< b 224)
+           (if (fx< (fx+ i 1) n)
+             (let ((c (byte s (fx+ i 1))))
+               (if (and (fx= (fxand c 192) 128) (let ((cp (u/cp2 b c))) (or (fx< cp lo) (fx> (fxand (nd/norm-qbits cp) bit) 0))))
+                 2
+                 0))
+             0))
+          ((fx< b 240)
+           (if (fx< (fx+ i 2) n)
+             (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))))
+               (if (and (fx= (fxand c2 192) 128) (u/ok3 b c1) (fx> (fxand (nd/norm-qbits (u/cp3 b c1 c2)) bit) 0)) 3 0))
+             0))
+          (t (let ((d (u/dec s i n))) (if (and (fx> d 0) (clean-supp? f (fxshr d 3))) 4 0)))))))
 
   ;; Skips the code points from byte i that are boundaries under form f: ASCII runs (the SIMD scanner after 16
   ;; bytes; run counts the ASCII bytes just passed), and two- and three-byte scalars below lo or with the form's quick
@@ -107,6 +109,21 @@
     (and (u/w3x2? w)
          (fx> (fxand (fxand (fxshr mask3 (fxand w 15)) (fxshr mask3 (fxand (fxshr w 24) 15))) 1) 0)))
 
+  ;; 3-state 2-byte lookup using a caller-bound table string t2 (eliminates duplicate table-pointer spills in skip-nfc/skip-nfd).
+  (defmacro state-w2-with (mask t2 w)
+    `(let ((w# ,w))
+       (if (fx> (fxand (fxshr ,mask (fxand w# 31)) 1) 0)
+         36
+         (byte ,t2 (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31))))))
+
+  ;; 3-state 3-byte lookup using caller-bound index/leaf strings i3, l3 (eliminates duplicate table-pointer spills).
+  (defmacro state-w3-with (mask i3 l3 w)
+    `(let ((w# ,w))
+       (if (fx> (fxand (fxshr ,mask (fxand w# 15)) 1) 0)
+         36
+         (let ((r# (byte ,i3 (fxor (fxand (fxshr w# 4) 1008) (fxand w# 15)))))
+           (if (fx= r# 35) 36 (byte ,l3 (fxor (fxshl (fx- r# 36) 6) (fxand (fxshr w# 16) 63))))))))
+
   ;; 7-byte (bytes-u56-at) boundary scanner for NFC (f 0): skips ASCII via i64-ctz + AVX2, up to three 2-byte
   ;; or two 3-byte clean boundaries per load, trailing ASCII, and in-order quick-check Yes combining marks.
   (def- skip-nfc ((s str) (n i64) (i i64) (last i64)) -> i64
@@ -124,15 +141,15 @@
                  (fx+ i (fxshr (i64-ctz m) 3)))
                0)))
           ((u/w2? w)
-           (let ((st (nd/nfc-state-w2 w)))
+           (let* ((t2 (nd/nfc-clean-t2)) (st (state-w2-with 1144754172 t2 w)))
              (cond
                ((fx= st 36)
                 (let ((h1 (fxshr w 16)))
                   (cond
-                    ((and (u/w2? h1) (fx= (nd/nfc-state-w2 h1) 36))
+                    ((and (u/w2? h1) (fx= (state-w2-with 1144754172 t2 h1) 36))
                      (let ((h2 (fxshr w 32)))
                        (cond
-                         ((and (u/w2? h2) (fx= (nd/nfc-state-w2 h2) 36)) (skip-nfc s n (fx+ i 6) 0))
+                         ((and (u/w2? h2) (fx= (state-w2-with 1144754172 t2 h2) 36)) (skip-nfc s n (fx+ i 6) 0))
                          ((fx= (fxand h2 128) 0) (skip-nfc s n (fx+ i 5) 0))
                          (t (skip-nfc s n (fx+ i 4) 0)))))
                     ((fx= (fxand h1 128) 0) (skip-nfc s n (trail-ascii h1 551911719040 (fx+ i 2) (fx+ i 7)) 0))
@@ -145,12 +162,12 @@
           ((u/w3? w)
            (if (w3x2-mask? w 23536)
              (skip-nfc s n (fx+ i 6) 0)
-             (let ((st (nd/nfc-state-w3 w)))
+             (let* ((i3 (nd/nfc-clean-i3)) (l3 (nd/nfc-clean-l3)) (st (state-w3-with 23536 i3 l3 w)))
                (cond
                  ((fx= st 36)
                   (let ((h3 (fxshr w 24)))
                     (cond
-                      ((and (u/w3? h3) (fx= (nd/nfc-state-w3 h3) 36)) (skip-nfc s n (fx+ i 6) 0))
+                      ((and (u/w3? h3) (fx= (state-w3-with 23536 i3 l3 h3) 36)) (skip-nfc s n (fx+ i 6) 0))
                       ((fx= (fxand h3 128) 0) (skip-nfc s n (trail-ascii h3 2155905152 (fx+ i 3) (fx+ i 7)) 0))
                       (t (skip-nfc s n (fx+ i 3) 0)))))
                  ((fx= st 35) i)
@@ -189,15 +206,15 @@
                  (fx+ i (fxshr (i64-ctz m) 3)))
                0)))
           ((u/w2? w)
-           (let ((st (nd/nfd-state-w2 w)))
+           (let* ((t2 (nd/nfd-clean-t2)) (st (state-w2-with 1144000004 t2 w)))
              (cond
                ((fx= st 36)
                 (let ((h1 (fxshr w 16)))
                   (cond
-                    ((and (u/w2? h1) (fx= (nd/nfd-state-w2 h1) 36))
+                    ((and (u/w2? h1) (fx= (state-w2-with 1144000004 t2 h1) 36))
                      (let ((h2 (fxshr w 32)))
                        (cond
-                         ((and (u/w2? h2) (fx= (nd/nfd-state-w2 h2) 36)) (skip-nfd s n (fx+ i 6) 0))
+                         ((and (u/w2? h2) (fx= (state-w2-with 1144000004 t2 h2) 36)) (skip-nfd s n (fx+ i 6) 0))
                          ((fx= (fxand h2 128) 0) (skip-nfd s n (fx+ i 5) 0))
                          (t (skip-nfd s n (fx+ i 4) 0)))))
                     ((fx= (fxand h1 128) 0) (skip-nfd s n (trail-ascii h1 551911719040 (fx+ i 2) (fx+ i 7)) 0))
@@ -210,12 +227,12 @@
           ((u/w3? w)
            (if (w3x2-mask? w 17392)
              (skip-nfd s n (fx+ i 6) 0)
-             (let ((st (nd/nfd-state-w3 w)))
+             (let* ((i3 (nd/nfd-clean-i3)) (l3 (nd/nfd-clean-l3)) (st (state-w3-with 17392 i3 l3 w)))
                (cond
                  ((fx= st 36)
                   (let ((h3 (fxshr w 24)))
                     (cond
-                      ((and (u/w3? h3) (fx= (nd/nfd-state-w3 h3) 36)) (skip-nfd s n (fx+ i 6) 0))
+                      ((and (u/w3? h3) (fx= (state-w3-with 17392 i3 l3 h3) 36)) (skip-nfd s n (fx+ i 6) 0))
                       ((fx= (fxand h3 128) 0) (skip-nfd s n (trail-ascii h3 2155905152 (fx+ i 3) (fx+ i 7)) 0))
                       (t (skip-nfd s n (fx+ i 3) 0)))))
                  ((fx= st 35) i)
@@ -238,9 +255,12 @@
           (t (let ((k (clean-len s n 1 192 2 i))) (if (fx= k 0) i (skip-nfd s n (fx+ i k) 0))))))))
 
   ;; Returns the combining class of cp when it is a quick-check Yes non-starter in canonical order after last, else -1.
+  ;; Self-recursive guard prevents inlining 4 norm-class/norm-info tables 3x into skip-nfc/skip-nfd prologues.
   (def- mark-ccc ((f i64) (cp i64) (last i64)) -> i64
-    (let* ((info (nd/norm-info f (nd/norm-class cp))) (c (fxshr info 2)))
-      (if (and (fx= (fxand info 3) 0) (fx> c 0) (fx>= c last)) c -1)))
+    (if (fx< f 0)
+      (mark-ccc 0 cp last)
+      (let* ((info (nd/norm-info f (nd/norm-class cp))) (c (fxshr info 2)))
+        (if (and (fx= (fxand info 3) 0) (fx> c 0) (fx>= c last)) c -1))))
 
   ;; Combining class of the well-formed code point at byte p.
   (def- ccc-at ((s str) (p i64)) -> i64
