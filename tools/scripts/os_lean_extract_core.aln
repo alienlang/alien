@@ -593,16 +593,17 @@
       ((equal (nth 0 (car items)) "s") (cons (list (nth 1 (car items)) (nth 2 (car items))) (slice-args (cdr items))))
       (t (slice-args (cdr items)))))
 
-  ;; Evaluates call arguments left to right; returns (vec items env st slices binds).
+  ;; Evaluates call arguments left to right; returns (vec items env st slices binds). `binds`
+  ;; accumulates in reverse (linear in the total bind count) and is reversed once at the end.
   (def- gx-args (params args env st ctx items binds)
     (let ((cfg (ctx-cfg ctx)))
       (if (null params)
-        (vec (reverse items) env st (slice-args (reverse items)) binds)
+        (vec (reverse items) env st (slice-args (reverse items)) (reverse binds))
         (let ((k (nth 2 (car params))) (a (car args)))
           (if (equal k "w")
             (let ((r (need-ty cfg (gx a env st ctx) "w" "call-leaf argument")))
               (gx-args (cdr params) (cdr args) (at r 3) (at r 4) ctx (cons (list "w" (at r 1)) items)
-                (append binds (at r 0))))
+                (append (reverse (at r 0)) binds)))
             (let ((sn (slice-name cfg env a (equal k "mut"))))
               (gx-args (cdr params) (cdr args) env st ctx (cons (list "s" (ole-nm a) k) items) binds)))))))
 
@@ -712,16 +713,18 @@
            (el (if (fx= n 4) (gs (list (nth 3 s)) env1 (at th 1) ctx k) (funcall k env1 (at th 1)))))
       (vec (wrap-binds (at rc 0) (cat "if " (at rc 1) " then\n  " (at th 0) "\n  else\n  " (at el 0))) (at el 1))))
 
-  ;; Alien names bound by a let binding list, rejecting duplicates.
-  (def- let-names ((cfg (vec any)) bs acc)
+  ;; Alien names bound by a let binding list, rejecting duplicates via the `seen` name set
+  ;; (O(1) per binding instead of a linear `member` scan of `acc`).
+  (def- let-names ((cfg (vec any)) bs acc seen)
     (cond
       ((null bs) (reverse acc))
       ((not (and (pairp (car bs)) (fx= (length (car bs)) 3) (symbolp (car (car bs)))
                  (ole-sym-is-p (nth 1 (car bs)) "i64")))
        (ole-fail cfg (cat "let binding must be (name i64 init): " (format-sexp (car bs)))))
-      ((not (null (member (ole-nm (car (car bs))) acc)))
+      ((has seen (ole-nm (car (car bs))))
        (ole-fail cfg (cat "duplicate let binding " (ole-nm (car (car bs))))))
-      (t (let-names cfg (cdr bs) (cons (ole-nm (car (car bs))) acc)))))
+      (t (let ((nm (ole-nm (car (car bs)))))
+           (let-names cfg (cdr bs) (cons nm acc) (put seen nm t))))))
 
   ;; Copies current slice names of `src` into `dst`.
   (def- merge-slices (dst src)
@@ -763,7 +766,7 @@
       (if (not (and (fx>= (length s) 3) (or (null (nth 1 s)) (pairp (nth 1 s)))))
         (ole-fail cfg "malformed let")
         (let* ((bs (nth 1 s))
-               (names (let-names cfg bs nil))
+               (names (let-names cfg bs nil (map)))
                (r (let-binds bs env env st ctx seq nil))
                (body (gs (cdr (cdr s)) (at r 0) (at r 1) ctx
                        (lambda (env2 st2) (funcall k (env-restore env2 env names) st2)))))
@@ -805,21 +808,22 @@
   (def- assigned-names-list (xs acc)
     (if (not (pairp xs)) acc (assigned-names-list (cdr xs) (assigned-names (car xs) acc))))
 
-  ;; Alien names assigned by `set!` anywhere inside statement tree `x`.
+  ;; Set (name -> t map) of Alien names assigned by `set!` anywhere inside statement tree `x`.
   (def- assigned-names (x acc)
     (cond
       ((not (pairp x)) acc)
       ((and (ole-sym-is-p (car x) "set!") (pairp (cdr x)) (symbolp (nth 1 x))
-            (null (member (ole-nm (nth 1 x)) acc)))
-       (assigned-names-list (cdr (cdr x)) (cons (ole-nm (nth 1 x)) acc)))
+            (not (has acc (ole-nm (nth 1 x)))))
+       (assigned-names-list (cdr (cdr x)) (put acc (ole-nm (nth 1 x)) t)))
       (t (assigned-names-list x acc))))
 
-  ;; Loop exit names: every visible mutable slice plus every visible i64 local the body may assign.
+  ;; Loop exit names: every visible mutable slice plus every visible i64 local the body may
+  ;; assign (`assigned` is the `assigned-names` set).
   (def- loop-exits (env assigned)
     (cond
       ((null env) nil)
       ((or (equal (nth 2 (car env)) "mut")
-           (and (equal (nth 2 (car env)) "w") (not (null (member (nth 0 (car env)) assigned)))))
+           (and (equal (nth 2 (car env)) "w") (has assigned (nth 0 (car env)))))
        (cons (nth 0 (car env)) (loop-exits (cdr env) assigned)))
       (t (loop-exits (cdr env) assigned))))
 
@@ -871,7 +875,7 @@
            (ok (if (fx>= (length s) 2) t (ole-fail cfg "malformed while")))
            (fl (fresh cfg "loop" st))
            (lname (cat (ctx-fn ctx) "." (at fl 0)))
-           (exits (loop-exits env (assigned-names-list (cdr s) nil)))
+           (exits (loop-exits env (assigned-names-list (cdr s) (map))))
            (lctx (ctx-loop ctx exits))
            (params (map-aliens env))
            (rc (need-ty cfg (gx (nth 1 s) env (at fl 1) lctx) "b" "while condition"))

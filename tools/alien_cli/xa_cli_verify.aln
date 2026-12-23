@@ -1099,9 +1099,9 @@
          (names0 (xac-prune-scan-syms (cdr sp) (map)))
          (kept (xac-prune-fix cands (map) names0))
          (dropped (xac-prune-dropped (map-keys (xac-prune-cand-names cands (map))) kept (map))))
-    (if (null (map-keys dropped))
+    (if (fx= (map-len dropped) 0)
       (cons forms 0)
-      (cons (xac-prune-forms-loop forms libs obl ra kept dropped nil) (len (map-keys dropped))))))
+      (cons (xac-prune-forms-loop forms libs obl ra kept dropped nil) (map-len dropped)))))
 
 ;; Library module names: declared in the bundle, imported by some bundled form, and not declared in the entry.
 (def xac-prune-lib-filter ((mods (list str)) (entry-mods xac-StrSet) (imported xac-StrSet) (acc xac-StrSet)) -> xac-StrSet

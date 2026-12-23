@@ -25,7 +25,7 @@
              ;; Keep the previous aggregate budget (8 x 3) when adding more processes.
              (threads (xal-min2 3 (fx/ (xal-min2 24 cpus) njobs)))
              (pre-ok (and (xal-st-prelude-opaque) (xal-st-t18c-lean-erasure) (xal-st-mv-boxing)
-                          (xal-nt-selftest) (xal-wf-selftest)))
+                          (xal-nt-selftest) (xal-wf-selftest) (xal-st-bigo-folds)))
              (res (if pre-ok (xal-run-self-test-suites lean-bin tmp-dir njobs threads) (cons nil 0)))
              (as-res (if pre-ok (xal-st-run-alien-s lean-bin tmp-dir) (cons nil 0)))
              (all-ok (and (car res) (car as-res)))

@@ -187,13 +187,26 @@
          (t (cons bnds bvs)))))
     (t (cons bnds bvs))))
 
-;; Wraps an emitted match arm body in nested Lean `let` bindings for all pattern variables.
+;; Tail-recursively emits `(let <name> := <val>; ` per binding of `bnds` (outermost first) onto
+;; `sb`, then `bstr` and `k` closing parens.
+(def- xal-aval-wrap-binds-emit (bnds (bstr str) (k i64) (sb !strbuf)) -> str
+  (if (null bnds)
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb bstr))
+           ((sb2 !strbuf) (xal-sb-push-byte-rep sb1 41 k)))
+      (strbuf-to-str sb2))
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb "(let "))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car (car bnds))))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 " := "))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 (cdr (car bnds))))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 "; ")))
+      (xal-aval-wrap-binds-emit (cdr bnds) bstr (fx+ k 1) sb5))))
+
+;; Wraps an emitted match arm body in nested Lean `let` bindings for all pattern variables
+;; (`rbnds` innermost first) in linear time.
 (def xal-aval-wrap-binds-rev (rbnds bstr)
   (if (null rbnds)
     bstr
-    (let ((b (car rbnds)))
-      (xal-aval-wrap-binds-rev (cdr rbnds)
-        (cat "(let " (car b) " := " (cdr b) "; " bstr ")")))))
+    (xal-aval-wrap-binds-emit (reverse rbnds) bstr 0 (xal-sb-new (fx+ (len bstr) 64)))))
 
 ;; Reports whether any sub-pattern in an `(or ...)` list matches a declared `data` ADT constructor.
 (def xal-pat-list-has-adt-p (pats vmap)
@@ -858,14 +871,27 @@
     (cat "(" (xal-join (xal-emit-mv-tmp-binds pes 0 nil) "")
          (xal-emit-mv-vars vs 0 nvals bstr) ")")))
 
-;; Folds key-value pairs from a `(map k1 v1 ...)` literal into nested `aMapPut` calls over `aMapEmpty`.
+;; Tail-recursively appends ` <key> <val>)` for each complete key-value pair of `es` onto `sb`.
+(def- xal-emit-map-lit-tail (es (sb !strbuf)) -> str
+  (if (or (null es) (null (cdr es)))
+    (strbuf-to-str sb)
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 32))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car es)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 32))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 (cadr es)))
+           ((sb5 !strbuf) (strbuf-push-byte! sb4 41)))
+      (xal-emit-map-lit-tail (cddr es) sb5))))
+
+;; Folds key-value pairs from a `(map k1 v1 ...)` literal into nested `aMapPut` calls over
+;; `acc` in linear time (one builder, no per-pair re-copy; a trailing unpaired key is ignored).
 (def xal-emit-map-lit (es acc)
-  (cond
-    ((null es) acc)
-    ((null (cdr es)) acc)
-    (t
-     (xal-emit-map-lit (cddr es)
-       (cat "(aMapPut " acc " " (car es) " " (cadr es) ")")))))
+  (let ((k (fx/ (length es) 2)))
+    (if (fx= k 0)
+      acc
+      (let* (((sb0 !strbuf) (xal-sb-new (fx+ (len acc) (fx* k 32))))
+             ((sb1 !strbuf) (xal-sb-push-repeat sb0 "(aMapPut " k))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 acc)))
+        (xal-emit-map-lit-tail es sb2)))))
 
 ;; Maps 1-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
 (def xal-builtin-unary (op)
@@ -1216,11 +1242,24 @@
     (reverse acc)
     (xal-emit-int-args (cdr xs) (cons (xal-emit-int-expr (car xs)) acc))))
 
-;; Left-folds an infix Lean operator string across emitted `Int` operand strings.
+;; Tail-recursively appends `<mid><item>)` for each item in `items` onto `sb`.
+(def- xal-fold-infix-tail ((mid str) items (sb !strbuf)) -> str
+  (if (null items)
+    (strbuf-to-str sb)
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb mid))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car items)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 41)))
+      (xal-fold-infix-tail mid (cdr items) sb3))))
+
+;; Left-folds an infix Lean operator across emitted `Int` operand strings in linear time.
 (def xal-fold-infix (op items acc)
   (if (null items)
     acc
-    (xal-fold-infix op (cdr items) (cat "(" acc " " op " " (car items) ")"))))
+    (let* ((k (length items))
+           ((sb0 !strbuf) (xal-sb-new (fx+ (len acc) (fx* k (fx+ (len op) 16)))))
+           ((sb1 !strbuf) (xal-sb-push-byte-rep sb0 40 k))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 acc)))
+      (xal-fold-infix-tail (cat " " op " ") items sb2))))
 
 ;; Emits sequential `let*` bindings inside unboxed `Int` companion functions.
 (def xal-emit-int-let-star (binds body)

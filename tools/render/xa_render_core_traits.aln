@@ -146,7 +146,7 @@
 ;; name in `env` so Rust call sites qualify module-scoped trait methods as `A::m(..)` too.
 (def xar-stbl-with-bounds-in (stbl env tps bounds tpset)
   (let ((m (xar-stbl-bounds-map tps bounds tpset env stbl (map))))
-    (if (fx= (len (map-keys m)) 0)
+    (if (fx= (map-len m) 0)
       stbl
       (put (if (null stbl) (map) stbl) "__cur_bounds" m))))
 
@@ -1436,7 +1436,7 @@
   (let* ((taken (xar-user-norms forms))
          (homes (xar-t11-home-scopes forms "" (xar-t11-dflt-keys forms "" (map)) (map))))
     (bind (marked tbl _claims) (xar-t11-mark-traits forms taken "" homes (map) (map) nil)
-      (if (fx= (len (map-keys tbl)) 0)
+      (if (fx= (map-len tbl) 0)
         forms
         (xar-t11-fill-scope marked tbl lang "" homes)))))
 

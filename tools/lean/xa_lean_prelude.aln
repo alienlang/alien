@@ -2697,6 +2697,11 @@
     (xal-emit-expr-list (cdr xs) nf int-vars tenv bvars
       (cons (xal-emit-expr (car xs) nf int-vars tenv bvars) acc))))
 
+;; Fresh builder sized for `n` result bytes, clamped to 1 MiB so `strbuf-new` never exceeds its
+;; cap (builders grow geometrically past it).
+(def- xal-sb-new ((n i64)) -> !strbuf
+  (strbuf-new (if (fx> n 1048576) 1048576 n)))
+
 ;; Appends `n` copies of string `s` onto `sb`.
 (def- xal-sb-push-repeat ((sb !strbuf) (s str) (n i64)) -> !strbuf
   (if (fx<= n 0)
@@ -2724,7 +2729,7 @@
     acc
     (let* ((k (length items))
            (pfx (cat "(" op " "))
-           ((sb0 !strbuf) (strbuf-new (fx+ (len acc) (fx* k (fx+ (len pfx) 16)))))
+           ((sb0 !strbuf) (xal-sb-new (fx+ (len acc) (fx* k (fx+ (len pfx) 16)))))
            ((sb1 !strbuf) (xal-sb-push-repeat sb0 pfx k))
            ((sb2 !strbuf) (strbuf-push-str! sb1 acc)))
       (xal-fold-left-tail items sb2))))

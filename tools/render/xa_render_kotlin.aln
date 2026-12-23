@@ -423,11 +423,10 @@
       ((equal t0 "-inf") "Double.NEGATIVE_INFINITY")
       (t t0))))
 
-;; Fold reversed element expressions into nested Kotlin `Pair(...)` calls for dotted quoted lists.
+;; Fold reversed element expressions into nested Kotlin `Pair(...)` calls for dotted quoted
+;; lists in linear time.
 (def- xar-kt-fold-cons (ritems tail-str) -> str
-  (if (null ritems)
-    tail-str
-    (xar-kt-fold-cons (cdr ritems) (cat "Pair(" (car ritems) ", " tail-str ")"))))
+  (xar-fold-right-wrap "Pair(" ", " ")" ritems tail-str))
 
 ;; Render a quoted list as a Kotlin `listOf(...)` / `emptyList()` call, falling back to nested `Pair` on dotted tails.
 (def- xar-kt-render-quote-list (xs acc) -> str

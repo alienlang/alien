@@ -1825,7 +1825,8 @@
   (let* ((c (has m "--canonical")) (mf (has m "--manifest")) (sn (has m "--snapshot")) (bc (has m "--canonical-bind-check"))
          (ht (has m "--hal-trust")) (audit (or c mf))) (cond
       ((and c mf) "--canonical and --manifest are mutually exclusive")
-      ((and (or bc ht) (fx> (len (map-keys m)) 1)) "--canonical-bind-check and --hal-trust take no other option")
+      ((and (or bc ht) (fx> (map-len m) 1))
+       "--canonical-bind-check and --hal-trust take no other option")
       ((and (has m "--tier") (not c)) "--tier needs --canonical")
       ((and (or (has m "--require-v2") (has m "--require-v3") (has m "--require-v4")
                 (has m "--expect-policy-digest") (has m "--expect-anchor") (has m "--expect-boot-pair") (has m "--expect-step-sha256")) (not mf))

@@ -175,7 +175,7 @@
              (xs (j/jget-vec m "inputs" nil)))
         (cond
           ((not (mapp m)) (cons 'err "body must be a JSON object with an \"inputs\" array"))
-          ((not (fx= (len (map-keys m)) 1)) (cons 'err "body must contain only the \"inputs\" key"))
+          ((not (fx= (map-len m) 1)) (cons 'err "body must contain only the \"inputs\" key"))
           ((or (null xs) (fx= (len xs) 0)) (cons 'err "\"inputs\" must be a non-empty array"))
           (t
            (let* ((two-d (vecp (at xs 0)))

@@ -2375,3 +2375,89 @@
     "(def t9b-demo () -> i64\n"
     "  (+ (+ (t9b-tag-count (vec \"a\" \"b\" \"c\")) (t9b-cells-len (vec 1.0 2.0 3.0 4.0)))\n"
     "     (t9b-mask-len (vec 1 2 3 4 5 6 7 8))))\n"))
+
+;; ---- Linear fold builders (Big-O regression): parity with the replaced quadratic folds
+
+;; Reference left fold re-wrapping the whole accumulator per item (replaced quadratic shape).
+(def- xar-st-ref-fold-left (open mid close acc items)
+  (if (null items)
+    acc
+    (xar-st-ref-fold-left open mid close (cat open acc mid (car items) close) (cdr items))))
+
+;; Reference right fold over reversed items (the replaced quadratic `cons(head, tail)` shape).
+(def- xar-st-ref-fold-right (open sep close ritems tail)
+  (if (null ritems)
+    tail
+    (let ((x (car ritems)))
+      (xar-st-ref-fold-right open sep close (cdr ritems) (cat open x sep tail close)))))
+
+;; First `n` of a fixed list of varied fold items (empty, single-byte, multi-byte, paren-like).
+(def- xar-st-fold-items ((n i64)) -> (list str)
+  (xar-st-take-n (list "" "a" "bc" "d e" ")" "(" "xyz" "1" "22" "333" "," "{}") n nil))
+
+;; First `n` elements of `xs` in order.
+(def- xar-st-take-n (xs (n i64) acc)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (xar-st-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Count of (config, item count 0..12) pairs where either builder differs from its reference.
+(def- xar-st-fold-diffs ((cfgs (list (list str))) (n i64) (bad i64)) -> i64
+  (cond
+    ((null cfgs) bad)
+    ((fx> n 12) (xar-st-fold-diffs (cdr cfgs) 0 bad))
+    (t
+     (let* ((c (car cfgs)) (o (nth 0 c)) (m (nth 1 c)) (z (nth 2 c))
+            (xs (xar-st-fold-items n))
+            (lw (xar-fold-left-wrap o m z "acc" xs))
+            (rw (xar-fold-right-wrap o m z xs "tl"))
+            (l-ok (equal lw (xar-st-ref-fold-left o m z "acc" xs)))
+            (r-ok (equal rw (xar-st-ref-fold-right o m z xs "tl"))))
+       (xar-st-fold-diffs cfgs (fx+ n 1) (fx+ bad (fx+ (if l-ok 0 1) (if r-ok 0 1))))))))
+
+;; `n` copies of item `s`.
+(def- xar-st-rep-items ((s str) (n i64) acc)
+  (if (fx<= n 0) acc (xar-st-rep-items s (fx- n 1) (cons s acc))))
+
+;; Exact shapes of every per-language caller of the linear fold builders.
+(def- xar-st-fold-callers-ok () -> bool
+  (let ((r1 (list "c" "b" "a"))
+        (r2 (list "2" "1")))
+    (and (equal (xar-fold-cons-pair r1 "t") "cons(a, cons(b, cons(c, t)))")
+         (equal (xar-fold-cons-pair nil "t") "t")
+         (equal (xar-kt-fold-cons r2 "3") "Pair(1, Pair(2, 3))")
+         (equal (xar-go-fold-cons r2 "3") "alCons(1, alCons(2, 3))")
+         (equal (xar-cpp-fold-cons r2 "3") "al_cons(1, al_cons(2, 3))")
+         (equal (xar-sw-fold-cons r2 "3") "(1, (2, 3))")
+         (equal (xar-render-helper-fold "al_div" (list "b" "c") "a") "al_div(al_div(a, b), c)")
+         (equal (xar-render-helper-fold "al_div" nil "a") "a")
+         (equal (xar-erl-fold-bin "+" (list "B" "C") "A") "((A + B) + C)")
+         (equal (xar-erl-fold-bin "-" (list "B") "A") "(A - B)")
+         (equal (xar-erl-fold-bin "+" nil "A") "A"))))
+
+;; One timed build of both folds over the `n` items `xs`: `(shapes-ok . ms)`.
+(def- xar-st-fold-big (xs (n i64)) -> (pair bool i64) !io
+  (let* ((t0 (sys-time-ns))
+         (lw (xar-fold-left-wrap "f(" ", " ")" "a" xs))
+         (rw (xar-fold-right-wrap "c(" ", " ")" xs "t"))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (cons (and (fx= (len lw) (fx+ 1 (fx* 6 n))) (fx= (len rw) (fx+ 1 (fx* 6 n)))
+               (string-eq-at lw 0 "f(f(") (string-eq-at lw (fx- (len lw) 2) "x)")
+               (string-eq-at rw 0 "c(x, c(") (string-eq-at rw (fx* 5 n) "t)))"))
+          ms)))
+
+;; Linear folds: reference parity for 0..12 items, every per-language caller, and a 300,000
+;; item build within 5 s (best of up to 3 runs; the replaced O(N^2) folds need about 28 s).
+(def xar-st-bigo-folds () (!io !try)
+  (let* ((cfgs (list (list "f(" ", " ")") (list "(" " + " ")") (list "" "" "")
+                     (list "<" "" ">")))
+         (bad (xar-st-fold-diffs cfgs 0 0))
+         (n 300000)
+         (xs (xar-st-rep-items "x" n nil))
+         (r1 (xar-st-fold-big xs n))
+         (r2 (if (fx< (cdr r1) 5000) r1 (xar-st-fold-big xs n)))
+         (r (if (fx< (cdr r2) 5000) r2 (xar-st-fold-big xs n))))
+    (and (xar-st-report "bigo-fold-reference-parity" (fx= bad 0) (cat (str bad) " mismatches"))
+         (xar-st-report "bigo-fold-callers" (xar-st-fold-callers-ok) "")
+         (xar-st-report "bigo-fold-linear-300k" (and (car r) (fx< (cdr r) 5000))
+           (cat (str (cdr r)) " ms")))))

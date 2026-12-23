@@ -9,7 +9,8 @@
   (and (xae-test-t21c-builtins-values)
        (xae-test-t21c-signed64-and-precedence)
        (xae-test-t21c-grammar-and-diags)
-       (xae-test-t21c-guards-and-nonneg)))
+       (xae-test-t21c-guards-and-nonneg)
+       (xae-test-t21c-bigo)))
 
 ;; Suite 22 part 1: six-family value parity, fresh empty allocations, first-class use, and user shadowing.
 (def- xae-test-t21c-builtins-values () (!io !fs !net !exec !actors !jit !try)
@@ -235,3 +236,39 @@
          (i64-vec-make (len v) 0))
        (i64-vec-len (zeros (i64-vec-make 4 7)))"
       4 (xae-make-env))))
+
+;; `n` copies of descriptor `pt`.
+(def- xae-t21-bigo-rep (pt (n i64) acc)
+  (if (fx<= n 0) acc (xae-t21-bigo-rep pt (fx- n 1) (cons pt acc))))
+
+;; One timed collection over `pts`: `(occs . ms)`.
+(def- xae-t21-bigo-collect (pts) -> (pair any i64) !io
+  (let* ((t0 (sys-time-ns))
+         (occs (xae-t21-collect-occs pts 0 nil)))
+    (cons occs (fx/ (fx- (sys-time-ns) t0) 1000000))))
+
+;; Suite 22 part 5 (Big-O regression): length occurrences are collected per parameter chunk
+;; in source order (leftmost anchors stay leftmost); 100,000 descriptors collect within 3 s.
+(def- xae-test-t21c-bigo () (!io !fs !net !exec !actors !jit !try)
+  (let* ((pts (list "xlen:f64-vec:n" 5 "opt:xlen:vec:m" "xlen:u8-vec:k"))
+         (n 100000)
+         (wide (xae-t21-bigo-rep "xlen:f64-vec:n" n nil))
+         (r1 (xae-t21-bigo-collect wide))
+         (r2 (if (fx< (cdr r1) 3000) r1 (xae-t21-bigo-collect wide)))
+         (r (if (fx< (cdr r2) 3000) r2 (xae-t21-bigo-collect wide)))
+         (occs (car r))
+         (v2 "(f64-vec-from-list (list 1.0 2.0))")
+         (v3 "(f64-vec-from-list (list 1.0 2.0 3.0))")
+         (sig "(def (f N) ((a (f64-vec N)) (b (f64-vec N)) (z (f64-vec (+ N 1)))) -> i64 7) "))
+    (and
+      (xae-assert-ok "t21c-bigo-collect-order" (xae-t21-collect-occs pts 0 nil)
+        (list (vec 0 nil "n" nil) (vec 2 nil "m" t) (vec 3 nil "k" nil)))
+      (xae-assert-ok "t21c-bigo-collect-empty" (xae-t21-collect-occs nil 0 nil) nil)
+      (xae-assert-ok "t21c-bigo-collect-100k"
+        (and (fx= (length occs) n) (fx= (at (car occs) 0) 0)
+             (fx= (at (nth (fx- n 1) occs) 0) (fx- n 1)) (fx< (cdr r) 3000))
+        t)
+      (xae-assert-run "t21c-bigo-anchor-ok" (cat sig "(f " v2 " " v2 " " v3 ")") 7
+        (xae-make-env))
+      (xae-assert-err-msg "t21c-bigo-anchor-mismatch" (cat sig "(f " v2 " " v3 " " v3 ")")
+        "Runtime type error" (xae-make-env)))))

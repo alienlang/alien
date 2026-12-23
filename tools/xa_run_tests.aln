@@ -1729,9 +1729,10 @@
 ;;; ============================================================================
 
 ;; Collect xa_*.aln files from tool shard subdirectories under tools/ (excluding cli, scripts, bootstrap, ci).
+;; `acc` holds the files found so far reversed (each directory list is reversed onto it once).
 (def- xrt-tool-shard-files-loop (repo-root tools-abs entries acc) !fs-ro
   (if (null entries)
-    acc
+    (reverse acc)
     (let ((e (car entries)))
       (if (or (equal e ".")
               (equal e "..")
@@ -1743,9 +1744,10 @@
         (xrt-tool-shard-files-loop repo-root tools-abs (cdr entries) acc)
         (let ((sub-abs (sh/path-join tools-abs e)))
           (if (sh/dir-p sub-abs)
-            (let ((rel-dir (cat "tools/" e)))
+            (let* ((rel-dir (cat "tools/" e))
+                   (fs (xrt-list-matching-files repo-root rel-dir "xa_" ".aln" nil)))
               (xrt-tool-shard-files-loop repo-root tools-abs (cdr entries)
-                (append acc (xrt-list-matching-files repo-root rel-dir "xa_" ".aln" nil))))
+                (append (reverse fs) acc)))
             (xrt-tool-shard-files-loop repo-root tools-abs (cdr entries) acc)))))))
 
 ;; Discover all xa_*.aln tool shard files across tools/<subdir>/ (excluding tools/cli/).
@@ -2118,6 +2120,7 @@
       #("opt-notes-hot-kernels" "optnoteshk" "tests/tooling/opt_notes_hot_kernels_test.aln")
       #("lean-provenance" "leanprov" "tests/tooling/lean_provenance_test.aln")
       #("dev-studio" "devstudio" "tests/tooling/dev_studio_test.aln")
+      #("tools-bigo-scaling" "toolsbigo" "tests/tooling/tools_bigo_scaling_test.aln")
       #("lean-typed-prelude-simp" "leantyp" "tests/lean_typed/prelude_simp_test.aln")
       #("lean-typed-native" "leantnat" "tests/lean_typed/typed_native_test.aln")
       #("lean-typed-loop-wf" "leantlwf" "tests/lean_typed/loop_wf_test.aln"))

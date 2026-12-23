@@ -1598,7 +1598,7 @@
          (u5 (if (or (xar-str-contains-p body "AlPair") (has u4 "alListHeadOr") (has u4 "alVecFromList")
                      (has u4 "alLen") (has u4 "alEqual")) (put u4 "AlPair" t) u4))
          (t21 (xar-t21-go-prelude body)))
-    (if (and (fx= (len (map-keys u5)) 0) (fx= (len t21) 0))
+    (if (and (fx= (map-len u5) 0) (fx= (len t21) 0))
       ""
       (cat "// Alien semantics helpers used below\n" (xar-go-prelude-code u5) t21 "\n"))))
 

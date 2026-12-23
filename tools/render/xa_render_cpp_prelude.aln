@@ -1027,7 +1027,7 @@
                         (has u7 "al_node_send") (has u7 "al_pmap") (has u7 "al_pfold") (has u7 "al_jit_call") (has u7 "al_assoc")))
          (u8 (if needs-val (put u7 "AlVal" t) u7))
          (t21 (xar-t21-cpp-prelude body)))
-    (if (and (fx= (len (map-keys u8)) 0) (fx= (len t21) 0))
+    (if (and (fx= (map-len u8) 0) (fx= (len t21) 0))
       ""
       (cat "// Alien C++20 lightweight runtime declarations\n" (xar-cpp-prelude-code u8)
         (xar-cpp-fpx-prelude u8) t21 "\n"))))

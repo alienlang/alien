@@ -674,11 +674,12 @@
              nil)))
         (t nil)))))
 
-;; Collects all parameter length occurrences in source order across `pts`.
+;; Collects all parameter length occurrences in source order across `pts` (`acc` is a reversed
+;; list of per-parameter chunks, flattened once at the end in linear time).
 (def- xae-t21-collect-occs (pts (idx i64) acc)
   (if (null pts)
-    acc
-    (xae-t21-collect-occs (cdr pts) (fx+ idx 1) (append acc (xae-t21-pt-occs idx (car pts))))))
+    (xae-cat-rchunks acc nil)
+    (xae-t21-collect-occs (cdr pts) (fx+ idx 1) (cons (xae-t21-pt-occs idx (car pts)) acc))))
 
 ;; True when variable name `v` appears in any occurrence in `occs` (atomic or compound).
 (def- xae-t21-mentioned-p ((v str) occs) -> bool

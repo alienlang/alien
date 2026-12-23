@@ -208,7 +208,7 @@
       ((eq (car pr) 'err)
        (progn (print-err (cat "ERROR: " (str (cdr pr)))) (print-usage) 2))
       ((has (cdr pr) "--help")
-       (if (fx> (len (map-keys (cdr pr))) 1)
+       (if (fx> (map-len (cdr pr)) 1)
          (progn (print-err "ERROR: --help cannot be combined with other options") (print-usage) 2)
          (print-usage)))
       (t

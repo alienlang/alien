@@ -228,7 +228,7 @@
 ;; Shrinks the candidate set to its greatest fixed point.
 (def- xal-mv-fix (forms s counts)
   (let ((s2 (xal-mv-keep forms s counts (xal-mv-walk-forms forms s (map)) (map))))
-    (if (fx= (len (map-keys s2)) (len (map-keys s))) s (xal-mv-fix forms s2 counts))))
+    (if (fx= (map-len s2) (map-len s)) s (xal-mv-fix forms s2 counts))))
 
 ;; Assigns one struct index per distinct component type list in source order: list of (types . index).
 (def- xal-mv-structs (forms s acc)
@@ -352,8 +352,10 @@
           (xal-mv-any-reserved (list forms)))
     forms
     (let* ((s0 (xal-mv-candidates forms (xal-mv-def-counts forms (map)) (map)))
-           (s (if (null (map-keys s0)) s0 (xal-mv-fix forms s0 (xal-mv-count-syms (list forms) (map))))))
-      (if (null (map-keys s))
+           (s (if (fx= (map-len s0) 0)
+                s0
+                (xal-mv-fix forms s0 (xal-mv-count-syms (list forms) (map))))))
+      (if (fx= (map-len s) 0)
         forms
         (let ((tab (xal-mv-structs forms s nil)))
           (append (xal-mv-struct-forms tab nil) (xal-list-map (lambda (f) (xal-mv-rw-form f s tab)) forms)))))))
@@ -364,12 +366,18 @@
          (tailer '(def- limb-copy ((x i64)) -> (values i64 i64) (limb-pair x)))
          (consumer '(def limb-sum ((x i64)) -> i64 (bind ((a i64) (b i64)) (limb-copy x) (fx+ a b))))
          (ok (list producer tailer consumer))
+         (one (list producer
+                    '(def limb-one ((x i64)) -> i64 (bind ((a i64) (b i64)) (limb-pair x) b))))
          (scalar (list producer '(def limb-first ((x i64)) -> i64 (limb-pair x))))
          (shadow (list producer '(def limb-shadow ((limb-pair i64)) -> i64 limb-pair))))
     (bind (yes code _n _lines) (xal-translate-program-roots ok "BoxedLimbPair" nil nil)
       (bind (bad _msg _n2 _lines2) (xal-translate-program-roots scalar "UnboxedLimbPair" nil nil)
-        (let ((pass (and yes (xal-str-contains-p code "structure Xalmv1 where") (not bad)
-                         (equal (xal-mv-box-forms shadow) shadow))))
-          (progn
-            (print (cat (if pass "[PASS]" "[FAIL]") " fixnum product boxing: tail call, bind, scalar-use rejection and shadowing"))
-            pass))))))
+        (bind (yes1 code1 _n1 _lines1) (xal-translate-program-roots one "OneLimbPair" nil nil)
+          (let ((pass (and yes (xal-str-contains-p code "structure Xalmv1 where") (not bad)
+                           yes1 (xal-str-contains-p code1 "structure Xalmv1 where")
+                           (equal (xal-mv-box-forms shadow) shadow))))
+            (progn
+              (print (cat (if pass "[PASS]" "[FAIL]")
+                          " fixnum product boxing: tail call, bind, single candidate,"
+                          " scalar-use rejection and shadowing"))
+              pass)))))))

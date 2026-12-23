@@ -1,0 +1,391 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/tools_bigo_scaling_test.aln -- Big-O pins for the linear tool rewrites:
+;;;   1. alien-render: dotted quasiquote `cons` folds (py, kotlin, go, cpp, swift) plus the
+;;;      n-ary floored-helper and Erlang infix folds (exact output pins).
+;;;   2. alien-eval: the refined record field hygiene scan over wide inline records.
+;;;   3. tools/scripts/os_lean_extract_core.aln: call-leaf bind order, loop exits and the
+;;;      duplicate `let` binding check (seen set).
+;;;   4. tools/xa_run_tests.aln: tool shard discovery in `xrt-fmt-check-files` on wide trees.
+;;; Every case pins exact small-input output; the scaling cases compare `perf stat`
+;;; instructions:u at N and 4N (linear stays near 4x; the replaced quadratic accumulators
+;;; measured 7x to 18x). Without perf they fall back to a looser best-of-3 wall-clock ratio.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print one result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Join directory `a` and file name `b`.
+(def- jpath ((a str) (b str)) -> str
+  (cat a "/" b))
+
+;; True when `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Private 0700 scratch directory under $TMPDIR.
+(def- make-work-dir () -> str (!fs !exec)
+  (let ((res (sh/resolve-scratch-dir nil "alien_tools_bigo")))
+    (if (null res) (error "resolve-scratch-dir failed") (car res))))
+
+;; Run `args` under a `timeout` of `sec` seconds when available.
+(def- exec-tmo ((sec str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (let ((cmd (if (sh/exec-p "/usr/bin/timeout")
+               (append (list "/usr/bin/timeout" sec) args)
+               args)))
+    (sh/exec-cmd cmd "")))
+
+;; First line of `ls` containing `key`, or "".
+(def- line-with ((ls (list str)) (key str)) -> str
+  (cond
+    ((null ls) "")
+    ((has-sub (car ls) key) (car ls))
+    (t (line-with (cdr ls) key))))
+
+;; Retired user instructions of `args` via `perf stat` (whatever the child's exit status), or
+;; -1 when perf is unusable.
+(def- perf-insns ((perf str) (out str) (args (list str))) -> i64 (!fs !exec)
+  (let* ((_w (write-file out ""))
+         (pa (list perf "stat" "-x," "-e" "instructions:u" "-o" out))
+         (_r (exec-tmo "300" (append pa args)))
+         (ln (line-with (s/split-lines (read-file out)) "instructions"))
+         (f (if (equal ln "") "" (car (s/split-char ln ",")))))
+    (if (s/digits-p f) (int f) -1)))
+
+;; Best-of-`k` wall-clock milliseconds of `args` (`best` < 0 before the first run).
+(def- wall-ms ((args (list str)) (k i64) (best i64)) -> i64 (!io !fs !exec)
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (_r (exec-tmo "300" args))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (wall-ms args (fx- k 1) (if (or (fx< best 0) (fx< ms best)) ms best)))))
+
+;; Cost of `args`: instructions:u when perf works, else best-of-3 wall-clock milliseconds.
+(def- cost ((perf str) (work str) (args (list str))) -> (pair bool i64) (!io !fs !exec)
+  (let ((i (if (equal perf "") -1 (perf-insns perf (jpath work "perf.txt") args))))
+    (if (fx> i 0) (cons t i) (cons nil (wall-ms args 3 -1)))))
+
+;; Linear-scaling verdict: cost(bg) - cost(b0) <= lim/10 * (cost(sm) - cost(b0)), where `bg`
+;; is 4x `sm` and `b0` (or nil) is a zero-size run measuring fixed startup cost. The
+;; wall-clock fallback doubles the bound and floors the small cost at 20 ms.
+(def- scale-check ((perf str) (work str) (lbl str) b0 sm bg (lim i64)) -> i64 (!io !fs !exec)
+  (let* ((c0 (if (null b0) (cons t 0) (cost perf work b0)))
+         (cs (cost perf work sm))
+         (cb (cost perf work bg))
+         (by-insns (and (car c0) (car cs) (car cb)))
+         (z (if (null b0) 0 (cdr c0)))
+         (ds (fx- (cdr cs) z))
+         (db (fx- (cdr cb) z))
+         (ds2 (cond (by-insns ds) ((fx< ds 20) 20) (t ds)))
+         (bound (if by-insns lim (fx* 2 lim)))
+         (ok (and (fx> ds 0) (fx<= (fx* db 10) (fx* ds2 bound)))))
+    (report ok (cat lbl " scales linearly (" (if by-insns "insns" "ms") " N=" (str ds) " 4N="
+                    (str db) ", bound " (str bound) "/10 x)")
+      (cat "small=" (str (cdr cs)) " big=" (str (cdr cb)) " base=" (str z)))))
+
+;; Render argv for `lang` on `file`.
+(def- render-argv ((lang str) (file str)) -> (list str)
+  (list "./build/alien-render" "--lang" lang file))
+
+;; A quasiquoted dotted list of `n` integers, a splice and a fixnum tail.
+(def- qq-src ((n i64)) -> str
+  (cat "(def q ((x i64)) `(" (string-join (num-strs 0 n nil) " ") " ,x . 5))\n"
+       "(def main () -> i64 0)\n"))
+
+;; Decimal strings of i in [i, n), in order.
+(def- num-strs ((i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc) (num-strs (fx+ i 1) n (cons (str i) acc))))
+
+;; Exact render output pins for every per-language fold rewrite.
+(def- check-render-pins ((work str)) -> i64 (!io !fs !exec)
+  (let* ((p (jpath work "pins.aln"))
+         (_ (write-file p (cat "(def q ((x i64)) `(1 2 ,x . 5))\n"
+                               "(def d ((a i64) (b i64) (c i64)) (/ a b c))\n"
+                               "(def e ((a i64) (b i64) (c i64)) (+ a b c))\n"
+                               "(def main () -> i64 0)\n")))
+         (want (list (list "py" "return cons(1, cons(2, cons(x, 5)))"
+                           "return al_div(al_div(a, b), c)")
+                     (list "kotlin" "return Pair(1L, Pair(2L, Pair(x, 5L)))")
+                     (list "go" "alQuasiquote(alCons(1, alCons(2, alCons(alUnquote(x), 5))))"
+                           "return alDiv(alDiv(a, b), c)")
+                     (list "cpp" (cat "al_quasiquote(al_cons(int64_t{1}, al_cons(int64_t{2}, "
+                                      "al_cons(al_unquote(x), int64_t{5}))))")
+                           "return al_div(al_div(a, b), c);")
+                     (list "swift" "return (1, (2, (x, 5)))")
+                     (list "erl" "[1, 2, X | 5]." "al_div(al_div(A, B), C)."
+                           "((A + B) + C)."))))
+    (render-pins-loop p want 0)))
+
+;; Fold `check-render-pins` over each `(lang needle ...)` row.
+(def- render-pins-loop ((p str) rows (fails i64)) -> i64 (!io !fs !exec)
+  (if (null rows)
+    fails
+    (let* ((row (car rows))
+           (r (exec-tmo "120" (render-argv (car row) p)))
+           (miss (missing-needles (at r 1) (cdr row)))
+           (lbl (cat "render " (car row) " fold shapes"))
+           (f (report (and (fx= (at r 0) 0) (equal miss "")) lbl
+                (cat "rc=" (str (at r 0)) " missing " miss))))
+      (render-pins-loop p (cdr rows) (fx+ fails f)))))
+
+;; First needle of `ns` absent from `out`, or "".
+(def- missing-needles ((out str) ns) -> str
+  (cond
+    ((null ns) "")
+    ((has-sub out (car ns)) (missing-needles out (cdr ns)))
+    (t (car ns))))
+
+;; Dotted quasiquote folds of 8,000 vs 32,000 elements in every fold-cons language.
+(def- check-render-scaling ((perf str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((p1 (jpath work "qq_small.aln"))
+         (p4 (jpath work "qq_big.aln"))
+         (_a (write-file p1 (qq-src 8000)))
+         (_b (write-file p4 (qq-src 32000))))
+    (render-scale-loop perf work p1 p4 (list "py" "kotlin" "go" "cpp" "swift") 0)))
+
+;; Fold the render scaling check over `langs`.
+(def- render-scale-loop ((perf str) (work str) (p1 str) (p4 str) langs (fails i64)) -> i64
+  (!io !fs !exec)
+  (if (null langs)
+    fails
+    (let ((f (scale-check perf work (cat "render " (car langs) " dotted quasiquote fold") nil
+               (render-argv (car langs) p1) (render-argv (car langs) p4) 60)))
+      (render-scale-loop perf work p1 p4 (cdr langs) (fx+ fails f)))))
+
+;; Wide inline record annotation of `n` refined fields (plus a shadowing param if `shadow`).
+(def- wide-rec-src ((n i64) (shadow bool)) -> str
+  (cat "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0)) (type Even (i64 p (even-p p)))\n"
+       "(def f ((r (record " (string-join (field-strs 0 n nil) " ") "))"
+       (if shadow " (even-p i64)" "") ") -> i64 1)\n1\n"))
+
+;; Field specs `(:k<i> Even)` for i in [i, n), in order.
+(def- field-strs ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (field-strs (fx+ i 1) n (cons (cat "(:k" (str i) " Even)") acc))))
+
+;; alien-eval hygiene scan of refined record fields: exact verdicts, 16,000 vs 64,000 fields.
+(def- check-eval-hygiene ((perf str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((ps (jpath work "rec_small.aln"))
+         (pb (jpath work "rec_big.aln"))
+         (pk (jpath work "rec_ok.aln"))
+         (_a (write-file ps (wide-rec-src 16000 t)))
+         (_b (write-file pb (wide-rec-src 64000 t)))
+         (_c (write-file pk (wide-rec-src 3 nil)))
+         (r1 (exec-tmo "120" (list "./build/alien-eval" "--eval-file" pb)))
+         (r2 (exec-tmo "120" (list "./build/alien-eval" "--eval-file" pk)))
+         (f1 (report (has-sub (cat (at r1 1) (at r1 2)) "calls even-p, which a local binding")
+               "eval wide-record hygiene error" (s/trunc (cat (at r1 1) (at r1 2)) 200 "...")))
+         (f2 (report (equal (s/trim (at r2 1)) "1") "eval record without shadowing evaluates"
+               (s/trunc (cat (at r2 1) (at r2 2)) 200 "..."))))
+    (+ f1 f2 (scale-check perf work "eval refined-record hygiene scan" nil
+               (list "./build/alien-eval" "--eval-file" ps)
+               (list "./build/alien-eval" "--eval-file" pb)
+               80))))
+
+;; Harness driving `ole-walk-module` of the copied extractor core on a generated leaf module.
+(def- ole-harness () -> str
+  (cat
+    "(import scripts.os_lean_extract_core :as ec)\n"
+    "(def- nm ((i i64)) -> str (cat \"x\" (str i)))\n"
+    "(def- binds ((i i64) (n i64) acc) (if (fx>= i n) (reverse acc)\n"
+    "  (binds (fx+ i 1) n (cons (cat \"(\" (nm i) \" i64 1)\") acc))))\n"
+    "(def- sets ((i i64) (n i64) acc) (if (fx>= i n) (reverse acc)\n"
+    "  (sets (fx+ i 1) n (cons (cat \"(set! \" (nm i) \" (+ \" (nm i) \" 1))\") acc))))\n"
+    "(def- src ((kind str) (n i64)) -> str\n"
+    "  (let ((bs (string-join (binds 0 n nil) \" \")))\n"
+    "    (cond\n"
+    "      ((equal kind \"let\")\n"
+    "       (cat \"(def lets ((a i64)) -> i64 (let* (\" bs \") (return x0)))\"))\n"
+    "      ((equal kind \"dup\")\n"
+    "       (cat \"(def lets ((a i64)) -> i64 (let* (\" bs \" (x0 i64 7)) (return x0)))\"))\n"
+    "      ((equal kind \"loop\")\n"
+    "       (cat \"(def loop ((a i64)) -> i64 (let* (\" bs \") (while (< x0 a) \"\n"
+    "            (string-join (sets 0 n nil) \" \") \") (return x0)))\"))\n"
+    "      ((equal kind \"shadow\")\n"
+    "       (cat \"(def sh ((a i64)) -> i64 (let* ((x i64 1))\"\n"
+    "            \" (let* ((x i64 2)) (set! a x)) (return x)))\"))\n"
+    "      ((equal kind \"nest\")\n"
+    "       (cat \"(def id ((a i64)) -> i64 (return a))\"\n"
+    "            \"(def two ((a i64) (b i64)) -> i64 (return a))\"\n"
+    "            \"(def caller ((a i64)) -> i64\"\n"
+    "            \" (return (call-leaf two (call-leaf id (call-leaf id a)) a)))\"))\n"
+    "      (t (cat \"(def id ((a i64)) -> i64 (return a))\"\n"
+    "              \"(def two ((a i64) (b i64)) -> i64 (return a))\"\n"
+    "              \"(def caller ((a i64)) -> i64\"\n"
+    "              \" (return (call-leaf two (call-leaf id a)\"\n"
+    "              \" (call-leaf id (+ a 1)))))\")))))\n"
+    "(def run ((kind str) (n i64)) -> i64 (!io !try)\n"
+    "  (let* ((forms (car (parse-lisp (cat \"(\" (src kind n) \")\"))))\n"
+    "         (cfg (ec/ole-make-cfg \"probe\" t nil nil))\n"
+    "         (r (xa-try (lambda ()\n"
+    "              (ec/ole-walk-module cfg forms (map) nil (map) nil nil)))))\n"
+    "    (if (eq (at r 0) 'ok)\n"
+    "      (progn (print (string-join (at (at r 1) 2) \"\\n\")) 0)\n"
+    "      (progn (print (cat \"ERR \" (format-sexp (at r 1)))) 1))))\n"
+    "(def main () -> i64 0)\n"))
+
+;; Run the compiled harness `bin` on module `kind` of size `n`.
+(def- ole-argv ((bin str) (kind str) (n i64)) -> (list str)
+  (list bin "--call" "run" "--args" (cat "(\"" kind "\" " (str n) ")")))
+
+;; Expected extractor text of the `(kind n)` pins.
+(def- ole-want ((kind str)) -> str
+  (cond
+    ((equal kind "shadow")
+     (cat "def sh (a : W) : Option (W) :=\n  let x_1 : W := (1 : W)\n"
+          "  let x_2 : W := (2 : W)\n  let _a_3 : W := x_2\n  some (x_1)\n"))
+    ((equal kind "nest")
+     (cat "  Option.bind (id a) (fun cl_1 =>\n  Option.bind (id cl_1) (fun cl_2 =>\n"
+          "  Option.bind (two cl_2 a) (fun cl_3 =>\n  some (cl_3))))\n"))
+    ((equal kind "let")
+     (cat "/-- Extracted from Typed Alien-S `(def lets ...)`. -/\n"
+          "def lets (a : W) : Option (W) :=\n"
+          "  let x0_1 : W := (1 : W)\n  let _x1_2 : W := (1 : W)\n  some (x0_1)\n"))
+    ((equal kind "loop")
+     (cat "def loop.loop_3 : Nat -> W -> W -> W -> Option (Flow (W) (Prod W W))\n"
+          "  | 0, _, _, _ => none\n"
+          "  | xfuel + 1, a, x0_1, x1_2 =>\n"
+          "  if (BitVec.slt x0_1 a) then\n"
+          "  let x0_4 : W := (x0_1 + (1 : W))\n"
+          "  let x1_5 : W := (x1_2 + (1 : W))\n"
+          "  loop.loop_3 xfuel a x0_4 x1_5\n"
+          "  else\n"
+          "  some (Flow.next (x0_1, x1_2))\n\n"
+          "/-- Extracted from Typed Alien-S `(def loop ...)`. -/\n"
+          "def loop (a : W) : Option (W) :=\n"
+          "  let x0_1 : W := (1 : W)\n  let x1_2 : W := (1 : W)\n"
+          "  Flow.done (loop.loop_3 loopFuel a x0_1 x1_2) (fun (x0_6, _x1_7) =>\n"
+          "  some (x0_6))\n"))
+    (t
+     (cat "/-- Extracted from Typed Alien-S `(def caller ...)`. -/\n"
+          "def caller (a : W) : Option (W) :=\n"
+          "  Option.bind (id a) (fun cl_1 =>\n"
+          "  Option.bind (id (a + (1 : W))) (fun cl_2 =>\n"
+          "  Option.bind (two cl_1 cl_2) (fun cl_3 =>\n"
+          "  some (cl_3))))\n"))))
+
+;; Copy the extractor core beside a generated harness, build it once and return its path or "".
+(def- ole-build ((work str)) -> str (!io !fs !exec)
+  (let* ((dir (jpath work "ole"))
+         (_d (sh/mkdir-p (jpath dir "scripts")))
+         (_c (write-file (jpath dir "scripts/os_lean_extract_core.aln")
+               (read-file "tools/scripts/os_lean_extract_core.aln")))
+         (_h (write-file (jpath dir "h.aln") (ole-harness)))
+         (bin (jpath dir "h"))
+         (r (exec-tmo "300" (list "./build/alien" "-O2" "--lib-dir" "lib" "--file"
+                                  (jpath dir "h.aln") "--bin" bin))))
+    (if (fx= (at r 0) 0) bin (progn (print (s/trunc (at r 2) 400 "...")) ""))))
+
+;; os_lean_extract_core pins (let names and scope restore, loop exits, call-leaf bind order,
+;; duplicate let) and the duplicate-let scan at 2,000 vs 8,000 bindings (it fails first).
+(def- check-ole ((perf str) (work str)) -> i64 (!io !fs !exec)
+  (let ((bin (ole-build work)))
+    (if (equal bin "")
+      (report nil "os_lean_extract_core harness builds" "compile failed")
+      (let* ((rl (exec-tmo "60" (ole-argv bin "let" 2)))
+             (rp (exec-tmo "60" (ole-argv bin "loop" 2)))
+             (ra (exec-tmo "60" (ole-argv bin "args" 0)))
+             (rd (exec-tmo "60" (ole-argv bin "dup" 5)))
+             (rs (exec-tmo "60" (ole-argv bin "shadow" 0)))
+             (rn (exec-tmo "60" (ole-argv bin "nest" 0)))
+             (f1 (report (s/ends-with (at rl 1) (cat (ole-want "let") "\n0\n"))
+                   "extract let names" (s/trunc (at rl 1) 300 "...")))
+             (f2 (report (s/ends-with (at rp 1) (cat (ole-want "loop") "\n0\n"))
+                   "extract loop exits" (s/trunc (at rp 1) 300 "...")))
+             (f3 (report (has-sub (at ra 1) (ole-want "args")) "extract call-leaf bind order"
+                   (s/trunc (at ra 1) 300 "...")))
+             (f4 (report (has-sub (at rd 1) "ERR \"probe: duplicate let binding x0\"")
+                   "extract duplicate let rejected" (s/trunc (at rd 1) 300 "...")))
+             (f5 (report (has-sub (at rs 1) (ole-want "shadow")) "extract let scope restore"
+                   (s/trunc (at rs 1) 300 "...")))
+             (f6 (report (has-sub (at rn 1) (ole-want "nest")) "extract nested call-leaf binds"
+                   (s/trunc (at rn 1) 300 "..."))))
+        (+ f1 f2 f3 f4 f5 f6
+           (scale-check perf work "extract duplicate-let scan" nil (ole-argv bin "dup" 2000)
+             (ole-argv bin "dup" 8000) 80))))))
+
+;; Create `nd` tool shard dirs `tools/d<i>` with `nf` empty `xa_f<j>.aln` files under `root`.
+(def- make-shard-tree ((root str) (nd i64) (nf i64)) -> bool !fs
+  (progn
+    (sh/mkdir-p (jpath root "src"))
+    (sh/mkdir-p (jpath root "tools"))
+    (shard-dirs root 0 nd nf)))
+
+;; Create shard dirs i..nd-1.
+(def- shard-dirs ((root str) (i i64) (nd i64) (nf i64)) -> bool !fs
+  (if (fx>= i nd)
+    t
+    (let ((d (jpath root (cat "tools/d" (s/pad-left (str i) 5 "0")))))
+      (progn (sh/mkdir-p d) (shard-files d 0 nf) (shard-dirs root (fx+ i 1) nd nf)))))
+
+;; Create empty shard files j..nf-1 in `d`.
+(def- shard-files ((d str) (j i64) (nf i64)) -> bool !fs
+  (if (fx>= j nf)
+    t
+    (progn (write-file (jpath d (cat "xa_f" (s/pad-left (str j) 2 "0") ".aln")) "")
+           (shard-files d (fx+ j 1) nf))))
+
+;; JIT-run `xrt-fmt-check-files` of tools/xa_run_tests.aln on `root`.
+(def- shard-argv ((root str)) -> (list str)
+  (list "./build/alien" "--lib-dir" "lib" "--jit-aln" "tools/xa_run_tests.aln" "--run"
+        "xrt-fmt-check-files" "--args" (cat "(\"" root "\")")))
+
+;; Shard discovery: exact order and exclusions on a small tree, then 300 vs 1,200 shard dirs.
+(def- check-shard-files ((perf str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((small (jpath work "shards"))
+         (_t (make-shard-tree small 0 0))
+         (_f (map-files small (list "tools/b/xa_y.aln" "tools/b/xa_x.aln" "tools/a/xa_x.aln"
+                                    "tools/b/nope.aln" "tools/cli/xa_c.aln"
+                                    "tools/scripts/xa_s.aln" "tools/ci/xa_ci.aln"
+                                    "tools/bootstrap/xa_b.aln" "tools/.hid/xa_h.aln"
+                                    "tools/xa_top.aln" "tools/zfile")))
+         (r (exec-tmo "300" (shard-argv small)))
+         (want (cat "(\"tools/xa_top.aln\" \"tools/a/xa_x.aln\" \"tools/b/xa_x.aln\" "
+                    "\"tools/b/xa_y.aln\" \"tools/cli/xa_compiler_main.aln\""))
+         (f1 (report (s/starts-with (at r 1) want) "runner tool shard order and exclusions"
+               (s/trunc (at r 1) 300 "...")))
+         (z (jpath work "z0"))
+         (a (jpath work "z300"))
+         (b (jpath work "z1200"))
+         (_z (make-shard-tree z 0 0))
+         (_a (make-shard-tree a 300 20))
+         (_b (make-shard-tree b 1200 20)))
+    (+ f1 (scale-check perf work "runner tool shard discovery" (shard-argv z) (shard-argv a)
+            (shard-argv b) 65))))
+
+;; Create each listed repo-relative file (empty) under `root`, making parent dirs.
+(def- map-files ((root str) rels) -> bool !fs
+  (if (null rels)
+    t
+    (let ((p (jpath root (car rels))))
+      (progn (sh/mkdir-p (sh/dirname p)) (write-file p "") (map-files root (cdr rels))))))
+
+;; True when section `sec` runs under the optional CLI filter `only` ("" runs every section).
+(def- on-p ((only str) (sec str)) -> bool
+  (or (equal only "") (equal only sec)))
+
+;; Run every tool Big-O pin, or only section `only` (render, eval, extract or runner).
+(def main ((only str)) -> i64 (!io !fs !exec)
+  (let* ((work (make-work-dir))
+         (perf (if (sh/exec-p "/usr/bin/perf") "/usr/bin/perf" ""))
+         (f1 (if (on-p only "render") (check-render-pins work) 0))
+         (f2 (if (on-p only "render") (check-render-scaling perf work) 0))
+         (f3 (if (on-p only "eval") (check-eval-hygiene perf work) 0))
+         (f4 (if (on-p only "extract") (check-ole perf work) 0))
+         (f5 (if (on-p only "runner") (check-shard-files perf work) 0))
+         (tot (+ f1 f2 f3 f4 f5))
+         (_ (sh/rm-rf work)))
+    (if (fx= tot 0)
+      (progn (print "ALL TOOLS BIG-O CHECKS PASSED") 0)
+      (progn (print (cat "TOOLS BIG-O CHECKS FAILED: " (str tot))) 1))))
+
+;; Standalone alien-run CLI entrypoint (an optional first argument selects one section).
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((args (cdr (sys-argv))))
+    (main (if (pairp args) (car args) ""))))
