@@ -39,6 +39,7 @@
 (import mvc.auth_oidc :as ao)
 (import mvc.auth_session :as as)
 (import mvc.auth_flows :as af)
+(import mvc_test_kit :only (chk must has-p))
 
 ;; The seven auth tables at ids 900..906.
 (af/defauth-tables AuthTables :base-table-id 900)
@@ -70,16 +71,6 @@
   (:post "/auth/logout" (AuthCtrl logout) :as logout :format :json)
   (:post "/login" (AppCtrl login) :as login :format :json)
   (:post "/password-stepup" (AppCtrl password-stepup) :as password-stepup :format :json))
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap an Ok or fail with the label.
-(def- (must a b) ((label str) (r (res/Result a b))) -> a
-  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
-
-;; True iff needle occurs in s.
-(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
 
 ;; base64url without padding.
 (def- b64 ((s str)) -> str (crypto/base64url-nopad-encode s))

@@ -3,29 +3,7 @@
 ;;; Enforces strict pay-for-what-you-use --wasm-strip size ratchets (<= 88 KiB raw / <= 40 KiB deterministic gzip -9 -n),
 ;;; checks AArch64 .o artifact size & C header syntax, and verifies all 6 C-ABI exports, HLL sweeps, and alien_last_error!
 
-(def- trim-end ((s str) (n i64)) -> str
-  (if (fx<= n 0) ""
-    (let ((b (byte s (fx- n 1))))
-      (if (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 9)) (trim-end s (fx- n 1)) (sub s 0 n)))))
-
-(def- rtrim ((s str)) -> str (trim-end s (len s)))
-(def- contains-p ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
-
-(def- find-tool ((name str)) -> str (!exec)
-  (let* ((cmd (cat "command -v " name " 2>/dev/null || (test -x \"$HOME/bin/" name
-                   "\" && printf '%s' \"$HOME/bin/" name "\") || true"))
-         (r (sys-exec (list "sh" "-c" cmd) "")))
-    (rtrim (at r 1))))
-
-(def- file-size-bytes ((path str)) -> i64 (!exec)
-  (let* ((r (sys-exec (list "sh" "-c" (cat "wc -c < \"" path "\" | tr -d ' '")) ""))
-         (s (rtrim (at r 1))))
-    (if (and (fx= (at r 0) 0) (fx> (len s) 0)) (int s) -1)))
-
-(def- gzip9n-size-bytes ((path str)) -> i64 (!exec)
-  (let* ((r (sys-exec (list "sh" "-c" (cat "gzip -9 -n -c \"" path "\" | wc -c | tr -d ' '")) ""))
-         (s (rtrim (at r 1))))
-    (if (and (fx= (at r 0) 0) (fx> (len s) 0)) (int s) -1)))
+(import dw_test_helpers :only (rtrim find-tool file-size-bytes gzip9n-size-bytes run-wasm-runtime))
 
 (def- check-c-header ((hdr-path str)) -> i64 (!exec !io)
   (let ((cc-bin (find-tool "cc")))
@@ -115,14 +93,9 @@
     "    ' hll=' + hll1 + '/' + hll10 + '/' + hll100 + '/' + hll1k + '/' + hll10k);\n"
     "}).catch(err => { console.error(err); process.exit(1); });\n"))
 
+;; Run the verifier under one JS runtime, requiring the DW_LITE_WASM32_OK stdout marker.
 (def- run-runtime ((label str) (bin str) (js-path str) (wasm-path str)) -> i64 (!exec !io)
-  (if (fx= (len bin) 0)
-    (progn (print (cat "[SKIP] " label ": runtime not found")) 0)
-    (let* ((r (sys-exec (list bin js-path wasm-path) ""))
-           (rc (at r 0)) (out (rtrim (at r 1))) (err (rtrim (at r 2))))
-      (if (and (fx= rc 0) (contains-p out "DW_LITE_WASM32_OK"))
-        (progn (print (cat "[PASS] " label ": " out)) 0)
-        (progn (print (cat "[FAIL] " label ": rc=" (str rc) " out=" out " err=" err)) 1)))))
+  (run-wasm-runtime label bin js-path wasm-path "DW_LITE_WASM32_OK"))
 
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alndw_w9d_lite_XXXXXX") ""))

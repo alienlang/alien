@@ -9,11 +9,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Return a non-empty environment variable value or fallback when unset or empty.
-(def env-nonempty ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+(import mt_test_helpers :only (all-substrs-p env-or))
 
 ;; Create a fresh (pass fail skip) counter triple.
 (def mk-stats () -> (vec i64)
@@ -82,13 +78,6 @@
          (fx= (len (at r-full 2)) 0)
          (ok-p r-hdr)
          (all-substrs-p (at r-hdr 1) want-substrs))))
-
-;; Return t iff every needle in xs occurs in haystack.
-(def- all-substrs-p ((haystack str) (xs (list str))) -> bool
-  (cond
-    ((null xs) t)
-    ((not (s/contains haystack (car xs))) nil)
-    (t (all-substrs-p haystack (cdr xs)))))
 
 ;; Return the embedded Stage-0-compatible ELF64 unit + 40 MiB synthetic stress harness (shared by native and stage0_vm).
 (def elf-unit-script-body () -> str
@@ -371,7 +360,7 @@
 
 ;; Entry point: run streaming ELF64 (unit + 40 MiB synthetic + real xa_cli) and AArch64 ACR Android fail-closed checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((b-env (env-nonempty "BUILD" "build"))
+  (let* ((b-env (env-or "BUILD" "build"))
          (bin-dir (let ((rp (sh/realpath b-env))) (if (null rp) (sh/abs-path b-env) rp)))
          (tdir (sh/mktemp-dir "r16_elf_acr")))
     (if (or (null bin-dir) (null tdir))

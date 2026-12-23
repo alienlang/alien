@@ -11,14 +11,12 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (env-file-or find-qemu-usr-local rd-u32 rd-u64))
 
 ;; Assert `ok` and print `[PASS]` or fail immediately with `[FAIL]`.
 (def- fp-check ((label str) (ok bool)) -> bool !io
   (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
-
-;; Resolve a repo-relative build binary with optional environment override.
-(def- fp-bin ((env str) (rel str)) -> str (!fs-ro !exec)
-  (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
 
 ;; Run command expecting exit code 0, returning combined output.
 (def- fp-ok ((label str) (argv (list str))) -> str (!io !exec)
@@ -39,33 +37,13 @@
        (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
       (t (fp-check label t)))))
 
-;; Locate `qemu-aarch64` via PATH, `/usr/local/bin`, or `$HOME/bin`.
-(def- fp-find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((w (sh/which "qemu-aarch64"))
-         (home (sh/getenv-or "HOME" ""))
-         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
-    (cond
-      ((and (stringp w) (sh/exec-p w)) w)
-      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
-      (t nil))))
-
-;; Locate `ld.lld` via PATH or `$HOME/.rustup` toolchain `gcc-ld/ld.lld`.
+;; Locate `ld.lld` via PATH or a vetted `$HOME/.rustup` toolchain `gcc-ld/ld.lld`.
 (def- fp-find-lld () -> (? str) (!fs-ro !exec)
-  (let* ((w (sh/which "ld.lld"))
-         (home (sh/getenv-or "HOME" ""))
-         (rc (if (fx> (len home) 0)
-               (sh/path-join home ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld")
-               "")))
-    (cond
-      ((and (stringp w) (sh/exec-p w)) w)
-      ((and (fx> (len rc) 0) (sh/exec-p rc)) rc)
-      (t nil))))
-
-;; Little-endian unsigned 16/32/64-bit readers for Mach-O64 structural verification.
-(def- rd-u16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
-(def- rd-u32 ((b str) (p i64)) -> i64 (fxor (rd-u16 b p) (fxshl (rd-u16 b (fx+ p 2)) 16)))
-(def- rd-u64 ((b str) (p i64)) -> i64 (+ (rd-u32 b p) (* (rd-u32 b (fx+ p 4)) 4294967296)))
+  (let ((w (sh/which "ld.lld")))
+    (if (and (stringp w) (sh/exec-p w))
+      w
+      (safe-home-exe
+        (list ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld")))))
 
 ;; Scan 32-bit AArch64 `__TEXT,__text` words for `uqadd`/`uqsub` NEON encodings and zero forbidden GPR `x18`/`x28` moves.
 (def- scan-a64-words ((code str) (off i64) (lim i64) (has-uqadd bool) (has-uqsub bool)) -> (list bool)
@@ -575,7 +553,7 @@
 
 ;; Run AArch64 live execution + trap tests via freestanding `clang --target=aarch64-linux-gnu` + `ld.lld` + `qemu-aarch64`.
 (def- run-a64-live ((d str) (obj str) (hdr str)) -> bool (!io !fs !exec)
-  (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (fp-find-qemu)))
+  (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (find-qemu-usr-local)))
     (cond
       ((not (and (stringp cc) (stringp lld) (stringp qemu)))
        (print "[SKIP] AArch64 live qemu-aarch64 exec: clang, ld.lld, or qemu-aarch64 not found")
@@ -678,8 +656,8 @@
 ;; Verify Wasm32 SIMD128 (`i8x16.add_sat_u`/`i8x16.sub_sat_u`) + `alien-air-eval` + `alien-ir-verify` differential
 ;; parity for `v.uadd.sat`/`v.usub.sat` and order-independent `f32` conditional literals via `node`.
 (def- run-wasm-and-eval-diff ((irv str) (d str)) -> bool (!io !fs !exec)
-  (let ((stbin (fp-bin "SELFTEST_COMPILER" "./build/alien-compiler-selftest"))
-        (aeval (fp-bin "ALIEN_AIR_EVAL_BIN" "./build/alien-air-eval"))
+  (let ((stbin (env-file-or "SELFTEST_COMPILER" "./build/alien-compiler-selftest"))
+        (aeval (env-file-or "ALIEN_AIR_EVAL_BIN" "./build/alien-air-eval"))
         (node (sh/which "node")))
     (if (not (and (sh/exec-p stbin) (sh/exec-p aeval) (stringp node)))
       (progn (print "[SKIP] Wasm32 + air-eval differential suite: selftest compiler, alien-air-eval, or node missing") t)
@@ -947,7 +925,7 @@
 ;; Verify Round-4 seal regressions: ISR transitive reachability (A64/x64), integer leaf named f32,
 ;; saturation width parity (Tier A/B), A64/x64 FP constant-pool bans, and --verify-elf-mir flag forwarding.
 (def- run-r4-seal-checks ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
-  (let ((comp (fp-bin "ALIEN_COMPILER_BIN" "./build/alien-compiler"))
+  (let ((comp (env-file-or "ALIEN_COMPILER_BIN" "./build/alien-compiler"))
         (f32-src (cat d "/int_leaf_f32.aln"))
         (a64-isr-b (cat d "/a64_isr_tail_fp.mir")) (a64-isr-bl (cat d "/a64_isr_call_fp.mir"))
         (a64-isr-blr (cat d "/a64_isr_blr.mir")) (a64-pool (cat d "/a64_fp_pool.mir"))
@@ -1164,7 +1142,7 @@
 
 ;; Verify Sol R8 M1 mixed-while BCE preservation, O(1)-in-F scaling vs `if`, and fail-closed `continue` rejection.
 (def- run-r8-m1-while-check ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
-  (let* ((comp (fp-bin "ALIEN_COMPILER_BIN" "./build/alien-compiler"))
+  (let* ((comp (env-file-or "ALIEN_COMPILER_BIN" "./build/alien-compiler"))
          (w-src (cat d "/r8_m1_while_bce.aln")) (w-obj (cat d "/r8_m1_while_bce.o")) (w-mir (cat d "/r8_m1_while_bce.mir"))
          (s-if (cat d "/r8_m1_scale_if.aln")) (s-wh (cat d "/r8_m1_scale_wh.aln")) (c-src (cat d "/r8_m1_cont.aln"))
          (idxs64 (m1-idx-binds 0 64 "")) (fps256 (m1-fp-binds 0 256 "")) (sets256 (m1-fp-sets 0 256 ""))
@@ -1221,7 +1199,7 @@
 
 ;; Verify Sol R9 M1 loop-invariant hoisting scales O(C + F) with indexed raw assigned sets on both ordinary and versioned loops.
 (def- run-r9-m1-hoist-check ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
-  (let* ((comp (fp-bin "ALIEN_COMPILER_BIN" "./build/alien-compiler"))
+  (let* ((comp (env-file-or "ALIEN_COMPILER_BIN" "./build/alien-compiler"))
          (idxs16 (m1-idx-binds 0 16 "")) (sum16 (m1-idx-sum 0 16 "0"))
          (fps512 (m1-fp-binds 0 512 "")) (sets512 (m1-fp-sets 0 512 ""))
          (c32 (m1-inv-cond 0 32 "")) (c512 (m1-inv-cond 0 512 ""))
@@ -1393,7 +1371,7 @@
         (and (s/contains am "(xa-air-a64-mir-dump-v2 \"a64-alien-s\"")
              (s/contains am "(\"isr_wide9\" 0 ") (s/contains am " isr\n")
              (s/contains am "(sig (params i64 i64 i64 i64 i64 i64 f32 f32 f32 f32 f64 f64 f64 f64) (rets f64) legacy)"))))
-    (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (fp-find-qemu)))
+    (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (find-qemu-usr-local)))
       (if (stringp cc)
         (let ((xc (cat d "/w24_x64_run.c")) (xe (cat d "/w24_x64_run")))
           (write-file xc (cat "#include \"" x64-h "\"\n" (w24-w27-c-body) "int main(void) { return run_w24_w27(); }\n"))
@@ -1813,7 +1791,7 @@
 
 ;; Pin Sol M1 AArch64 `xa-be-a64-rot-run` dead-top entry-guard safety (SP rd=31, NZCV-live cset/bl/svc, non-zero init, valid zero-init).
 (def- run-p1-a64-rot-guard-check () -> bool (!io !fs-ro !exec)
-  (let ((st-bin (fp-bin "ALIEN_SELFTEST_BIN" "./build/alien-compiler-selftest")))
+  (let ((st-bin (env-file-or "ALIEN_SELFTEST_BIN" "./build/alien-compiler-selftest")))
     (if (not (sh/file-p st-bin))
       (progn (print "[SKIP] P1 A64 rot-guard check: alien-compiler-selftest not found") t)
       (let ((chk
@@ -2034,7 +2012,7 @@
 
 ;; Pin Sol R2 M1: selective `xa-air-ra-retarget-parcopies` preserves unaffected wide edges by `eq` and `P > 8` wl scales O(P log P).
 (def- run-p1-parcopy-retarget-check () -> bool (!io !fs-ro !exec)
-  (let ((st-bin (fp-bin "ALIEN_SELFTEST_BIN" "./build/alien-compiler-selftest")))
+  (let ((st-bin (env-file-or "ALIEN_SELFTEST_BIN" "./build/alien-compiler-selftest")))
     (if (not (sh/file-p st-bin))
       (progn (print "[SKIP] P1 parcopy retarget check: alien-compiler-selftest not found") t)
       (let* ((r (sys-exec (list st-bin "--call" "xa-air-ra-retarget-selftest") ""))
@@ -2217,7 +2195,7 @@
       (list alien "--target" "aarch64-linux-android" "--android-api" "28" "--alien-s" "--hidden" "-O2" "--allow-fp-simd" "--file" src "--out-obj" a64-and "--verify-ir" "--ir-verify-bin" irv))
     (fp-ok "P1: aarch64-apple-darwin --alien-s --hidden -O2 --allow-fp-simd --verify-ir"
       (list alien "--target" "aarch64-apple-darwin" "--minos" "14.2" "--alien-s" "--hidden" "-O2" "--allow-fp-simd" "--file" src "--out-obj" a64-mac "--verify-ir" "--ir-verify-bin" irv))
-    (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (fp-find-qemu)))
+    (let ((cc (sh/which "clang")) (lld (fp-find-lld)) (qemu (find-qemu-usr-local)))
       (if (stringp cc)
         (let ((xc (cat d "/p1_x64_run.c")))
           (write-file xc (cat "#include \"" x64-h "\"\n" (p1-call-leaf-c-body) "int main(void) { return run_p1_hardening(); }\n"))
@@ -2249,8 +2227,8 @@
 
 ;; Main entrypoint executing the full Typed Alien-S Wave B3 (`--allow-fp-simd`) test matrix.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let ((alien (fp-bin "ALIEN_CLI_BIN" "./build/alien"))
-        (irv (fp-bin "ALIEN_IR_VERIFY_BIN" "./build/alien-ir-verify")))
+  (let ((alien (env-file-or "ALIEN_CLI_BIN" "./build/alien"))
+        (irv (env-file-or "ALIEN_IR_VERIFY_BIN" "./build/alien-ir-verify")))
     (sh/with-temp-dir "alien-s-fp-simd-"
       (lambda ((d str))
         (let ((src (cat d "/fp_simd_mod.aln"))

@@ -9,31 +9,12 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (chk-indented))
+(import mt_test_helpers :only (find-env-or-scan parse-hex-strict))
 
 ;; Run argv with a 180s timeout; returns (rc stdout stderr).
 (def- run-cmd ((argv (list str))) -> (tuple i64 str str) (!fs-ro !exec)
   (sh/exec-timeout 180 nil argv ""))
-
-;; Print PASS or FAIL for one check and return 0 (pass) or 1 (fail).
-(def- chk ((name str) (ok bool) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) 0)
-    (progn (print (cat "  [FAIL] " name ": " detail)) 1)))
-
-;; Find a host tool via env override, PATH search, or fallback paths.
-(def- find-tool ((env str) (names (list str)) (fbs (list str))) -> (? str) (!fs-ro !exec)
-  (let ((v (sh/getenv env)))
-    (if (and (stringp v) (sh/file-p v)) v (find-tool-scan names fbs))))
-
-;; Scan PATH (`sh/which`) then fallback paths for a host tool executable.
-(def- find-tool-scan ((names (list str)) (fbs (list str))) -> (? str) (!fs-ro !exec)
-  (cond
-    ((pairp names)
-     (let ((p (sh/which (car names))))
-       (if (and (stringp p) (fx> (len p) 0)) p (find-tool-scan (cdr names) fbs))))
-    ((pairp fbs)
-     (if (sh/file-p (car fbs)) (car fbs) (find-tool-scan nil (cdr fbs))))
-    (t nil)))
 
 ;; Target 1 source: bottom-tested spliced loop with IPA-UB/KB mask elision + hoisted `fxshr r 26` helper.
 (def- t1-source () -> str
@@ -204,23 +185,11 @@
 (def- disasm-sym ((objdump str) (sym str) (obj str)) -> (tuple i64 str str) (!fs-ro !exec)
   (run-cmd (list objdump "-d" (cat "--disassemble-symbols=" sym) obj)))
 
-;; Parse non-empty hexadecimal string `h` (optional 0x prefix) into a non-negative i64, or -1 if malformed.
-(def- parse-hex-loop ((h str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n)
-    acc
-    (let* ((c (byte h i))
-           (d (cond
-                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-                ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-                (t -1))))
-      (if (fx< d 0) -1 (parse-hex-loop h (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
-
 ;; Parse non-empty hexadecimal string `h` (with or without 0x prefix) into i64, or -1 on error.
 (def- parse-hex ((h str)) -> i64
   (let* ((n (len h))
          (st (if (and (fx>= n 2) (fx= (byte h 0) 48) (or (fx= (byte h 1) 120) (fx= (byte h 1) 88))) 2 0)))
-    (if (fx>= st n) -1 (parse-hex-loop h st n 0))))
+    (if (fx>= st n) -1 (parse-hex-strict h st n 0))))
 
 ;; Parse decimal or 0x-prefixed hex symbol size from `readelf -sW`, returning -1 on error.
 (def- parse-sym-sz ((tok str)) -> i64
@@ -474,10 +443,10 @@
          (cr (run-cmd (list alien "--target" "x86-64-linux" "--out-obj" obj
                             "--lib" "--lib-prefix" "oss_" "--strict-c-abi" "--strict-types"
                             "--caps" "ffi" "-O2" "--file" src)))
-         (f0 (chk "T1 compiles --lib -O2" (fx= (at cr 0) 0) (at cr 2)))
+         (f0 (chk-indented "T1 compiles --lib -O2" (fx= (at cr 0) 0) (at cr 2)))
          (d1 (disasm-sym objdump "xa_lf_fast_oss_t2_hot_bailout_v1" obj))
          (dis1 (at d1 1))
-         (f1 (fx+ f0 (chk "T1 xa_lf_fast_oss_t2_hot_bailout_v1 has 0 hot bailouts (Tier-1)"
+         (f1 (fx+ f0 (chk-indented "T1 xa_lf_fast_oss_t2_hot_bailout_v1 has 0 hot bailouts (Tier-1)"
                        (and (fx= (at d1 0) 0)
                             (s/contains dis1 "<xa_lf_fast_oss_t2_hot_bailout_v1>:")
                             (not (s/contains dis1 "xa_lf_slow_"))
@@ -486,7 +455,7 @@
                        dis1)))
          (d2 (disasm-sym objdump "xa_lf_fast_oss_bottom_shr26" obj))
          (dis2 (at d2 1))
-         (f2 (fx+ f1 (chk "T1 companion xa_lf_fast_oss_bottom_shr26 Tier-1 (0 bailouts)"
+         (f2 (fx+ f1 (chk-indented "T1 companion xa_lf_fast_oss_bottom_shr26 Tier-1 (0 bailouts)"
                        (and (fx= (at d2 0) 0)
                             (s/contains dis2 "<xa_lf_fast_oss_bottom_shr26>:")
                             (not (s/contains dis2 "xa_lf_slow_"))
@@ -494,7 +463,7 @@
                        dis2)))
          (lr (run-cmd (list cc "-O2" hc obj "-lpthread" "-lm" "-ldl" "-o" hb)))
          (rr (if (fx= (at lr 0) 0) (run-cmd (list hb)) lr)))
-    (fx+ f2 (chk "T1 live C host parity" (and (fx= (at lr 0) 0) (fx= (at rr 0) 0)) (cat (at lr 2) (at rr 2))))))
+    (fx+ f2 (chk-indented "T1 live C host parity" (and (fx= (at lr 0) 0) (fx= (at rr 0) 0)) (cat (at lr 2) (at rr 2))))))
 
 ;; Verify Target 2 disassembly (x86-64 + AArch64) and live C execution.
 (def- run-target2 ((dir str) (alien str) (objdump str) (cc str)) -> i64 (!io !fs !exec)
@@ -511,25 +480,25 @@
          (ca (run-cmd (list alien "--target" "aarch64-linux" "--out-obj" obja
                             "--lib" "--lib-prefix" "oss_" "--strict-c-abi" "--strict-types"
                             "--caps" "ffi" "-O2" "--file" src)))
-         (f0 (chk "T2 compiles x86-64 and AArch64 --lib -O2" (and (fx= (at cx 0) 0) (fx= (at ca 0) 0))
+         (f0 (chk-indented "T2 compiles x86-64 and AArch64 --lib -O2" (and (fx= (at cx 0) 0) (fx= (at ca 0) 0))
                (cat (at cx 2) (at ca 2))))
          (dx (disasm-sym objdump "xa_cz_oss_crc32_mod_v1_0" objx))
          (disx (at dx 1))
-         (f1 (fx+ f0 (chk "T2 x86-64 tight 3-insn tagged mask (no untag->mask->retag)"
+         (f1 (fx+ f0 (chk-indented "T2 x86-64 tight 3-insn tagged mask (no untag->mask->retag)"
                        (and (fx= (at dx 0) 0)
                             (s/contains disx "$0x3fffffff8")
                             (not (s/contains disx "0x7fffffff, %rax\n")))
                        disx)))
          (da (run-cmd (list objdump "-d" obja)))
          (disa (at da 1))
-         (f2 (fx+ f1 (chk "T2 AArch64 tight 2-insn tagged mask (no ubfx+lsl roundtrip)"
+         (f2 (fx+ f1 (chk-indented "T2 AArch64 tight 2-insn tagged mask (no ubfx+lsl roundtrip)"
                        (and (fx= (at da 0) 0)
                             (s/contains disa "#0x3fffffff8")
                             (not (s/contains disa "ubfx\tx0, x0, #3, #31")))
                        "missing #0x3fffffff8 or unexpected ubfx")))
          (lr (run-cmd (list cc "-O2" hc objx "-lpthread" "-lm" "-ldl" "-o" hb)))
          (rr (if (fx= (at lr 0) 0) (run-cmd (list hb)) lr)))
-    (fx+ f2 (chk "T2 live C host parity" (and (fx= (at lr 0) 0) (fx= (at rr 0) 0)) (cat (at lr 2) (at rr 2))))))
+    (fx+ f2 (chk-indented "T2 live C host parity" (and (fx= (at lr 0) 0) (fx= (at rr 0) 0)) (cat (at lr 2) (at rr 2))))))
 
 ;; Verify Target 3 user-mode fusions on `--lib --out-obj`, `-g` byte-identity, exact user-fn relocs, and `--lib-shared-rt`.
 (def- run-target3 ((dir str) (alien str) (objdump str) (readelf str) (cc str)) -> i64 (!io !fs !exec)
@@ -550,7 +519,7 @@
          (cs (run-cmd (list alien "--target" "x86-64-linux" "--out-obj" objs
                             "--lib" "--lib-shared-rt" "--lib-prefix" "oss_" "--strict-c-abi"
                             "--strict-types" "--caps" "ffi" "-O2" "--file" src)))
-         (f0 (chk "T3 compiles --lib -O2, -O2 -g, and --lib-shared-rt"
+         (f0 (chk-indented "T3 compiles --lib -O2, -O2 -g, and --lib-shared-rt"
                (and (fx= (at c0 0) 0) (fx= (at cg 0) 0) (fx= (at cs 0) 0))
                (cat (at c0 2) (at cg 2) (at cs 2))))
          (m0 (inspect-user-obj readelf obj))
@@ -572,7 +541,7 @@
          (matcheds (distinct-rodata-xstr-offs relss xss nil))
          (d0 (if (null xf0) #(1 "" "missing xfn sym") (disasm-sym objdump (nth 0 xf0) obj)))
          (dis (at d0 1))
-         (f1 (fx+ f0 (chk "T3 streamed user fn has 3B andl + 1B leave + fused gs:0x1f8 cmpq"
+         (f1 (fx+ f0 (chk-indented "T3 streamed user fn has 3B andl + 1B leave + fused gs:0x1f8 cmpq"
                        (and (fx= (at d0 0) 0)
                             (s/contains dis "leave")
                             (s/contains dis "cmpq\t%gs:0x1f8, %rsp")
@@ -582,10 +551,10 @@
          (tg (sec-hex readelf ".text" objg))
          (n0 (sec-hex readelf ".note.alien.leaf" obj))
          (ng (sec-hex readelf ".note.alien.leaf" objg))
-         (f2 (fx+ f1 (chk "T3 -O2 and -O2 -g have byte-identical .text and .note.alien.leaf"
+         (f2 (fx+ f1 (chk-indented "T3 -O2 and -O2 -g have byte-identical .text and .note.alien.leaf"
                        (and (fx> (len t0) 0) (equal t0 tg) (fx> (len n0) 0) (equal n0 ng))
                        "section mismatch between -O2 and -O2 -g")))
-         (f3 (fx+ f2 (chk "T3 --lib streamed user fn exact R_X86_64_PLT32/PC32 relocs & -4 addends"
+         (f3 (fx+ f2 (chk-indented "T3 --lib streamed user fn exact R_X86_64_PLT32/PC32 relocs & -4 addends"
                        (and (not (null xf0))
                             (fx= (count-rel-exact rels0 "R_X86_64_PLT32" "oss_host_bump" -4 0) 1)
                             (fx>= (count-sec-pc32-rels rels0 ".data" ds0 0) 1)
@@ -594,7 +563,7 @@
                             (fx= (len matched0) (len exp-xs0))
                             (all-user-rels-addend-ok-p rels0 xs0 ds0 bs0))
                        (str rels0))))
-         (f4 (fx+ f3 (chk "T3 --lib-shared-rt streamed user fn exact PC32/PLT32 relocs & -4 addends"
+         (f4 (fx+ f3 (chk-indented "T3 --lib-shared-rt streamed user fn exact PC32/PLT32 relocs & -4 addends"
                        (and (not (null xfs))
                             (fx>= (count-rel-exact relss "R_X86_64_PC32" "rt_has_fsgsbase" -4 0) 1)
                             (fx>= (count-rel-exact relss "R_X86_64_PC32" ".rodata" -4 0) 1)
@@ -608,14 +577,14 @@
                        (str relss))))
          (lr (run-cmd (list cc "-O2" hc obj "-lpthread" "-lm" "-ldl" "-o" hb)))
          (er (if (fx= (at lr 0) 0) (run-cmd (list hb)) lr)))
-    (fx+ f4 (chk "T3 live C host parity" (and (fx= (at lr 0) 0) (fx= (at er 0) 0)) (cat (at lr 2) (at er 2))))))
+    (fx+ f4 (chk-indented "T3 live C host parity" (and (fx= (at lr 0) 0) (fx= (at er 0) 0)) (cat (at lr 2) (at er 2))))))
 
 ;; CLI entry point running all three regression targets in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien (if (sh/file-p "build/alien") "build/alien" "./build/alien"))
-         (objdump (find-tool "LLVM_OBJDUMP" (list "llvm-objdump") (list "/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
-         (readelf (find-tool "READELF" (list "readelf" "llvm-readelf") (list "/usr/bin/readelf" "/opt/llvm/bin/llvm-readelf" "/usr/bin/llvm-readelf")))
-         (cc (find-tool "CC" (list "gcc" "clang" "cc") (list "/usr/bin/gcc" "/usr/bin/clang"))))
+         (objdump (find-env-or-scan "LLVM_OBJDUMP" (list "llvm-objdump") (list "/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
+         (readelf (find-env-or-scan "READELF" (list "readelf" "llvm-readelf") (list "/usr/bin/readelf" "/opt/llvm/bin/llvm-readelf" "/usr/bin/llvm-readelf")))
+         (cc (find-env-or-scan "CC" (list "gcc" "clang" "cc") (list "/usr/bin/gcc" "/usr/bin/clang"))))
     (if (or (null objdump) (null readelf) (null cc))
       (progn (print "[SKIP] missing llvm-objdump, readelf, or cc") 0)
       (sh/with-temp-dir "leaf_t2_crc32_user_fuse"

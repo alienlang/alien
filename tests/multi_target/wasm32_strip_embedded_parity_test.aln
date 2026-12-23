@@ -6,12 +6,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Check helper: prints [PASS] or [FAIL] and returns updated fail count.
-(def- chk ((ok bool) (label str) (detail str) (fail i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " label)) fail)
-    (progn (print-err (cat "  [FAIL] " label ": " detail)) (fx+ fail 1))))
+(import mt_test_helpers :only (chk-err-indented))
 
 ;; Decode unsigned LEB128 at `off` in `b`: `(vec val next-off)` or `(vec -1 -1)` on error.
 (def- read-uleb ((b str) (off i64) (shift i64) (acc i64)) -> (vec i64)
@@ -259,7 +254,7 @@
          (wn (sh/path-join dir (cat label "_n.wasm")))
          (rs (sh/exec-cmd (append (list alien "--target" "wasm32-web" "--no-macro-cache") (append flags-s (list "--file" src "--out-obj" ws))) ""))
          (rn (sh/exec-cmd (append (list alien "--target" "wasm32-web" "--no-macro-cache") (append flags-n (list "--file" src "--out-obj" wn))) ""))
-         (f1 (chk (and (fx= (at rs 0) 0) (fx= (at rn 0) 0)) (cat label " compiles both variants") (cat (at rs 2) " | " (at rn 2)) fail)))
+         (f1 (chk-err-indented (and (fx= (at rs 0) 0) (fx= (at rn 0) 0)) (cat label " compiles both variants") (cat (at rs 2) " | " (at rn 2)) fail)))
     (if (fx> f1 fail)
       f1
       (let* ((bs (read-file ws)) (bn (read-file wn))
@@ -276,7 +271,7 @@
              (par-ok (and (at ss 0) (at sn 0) (fx> fc-s 0) (fx= fc-s fc-n) (fx= fc-s cc-s) (fx= fc-n cc-n)
                           (equal (at ss 1) (at sn 1)) (not (at ss 5)) (at sn 5)
                           (fx< (len bs) (len bn)) part-ok fold-ok names-ok))
-             (f2 (chk par-ok
+             (f2 (chk-err-indented par-ok
                    (cat label " non-custom byte parity + canonical names + elem partition (fns=" (str fc-s)
                         " slots=" (str (length el-n)) " thunks=" (str (map-len emap)) ")")
                    (cat "fc=" (str fc-s) "/" (str fc-n) " nc-eq=" (str (equal (at ss 1) (at sn 1)))
@@ -287,7 +282,7 @@
           f2
           (let ((r1 (sh/exec-cmd (list node js mode ws) ""))
                 (r2 (sh/exec-cmd (list node js mode wn) "")))
-            (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (equal (s/trim (at r1 1)) "OK") (equal (s/trim (at r2 1)) "OK"))
+            (chk-err-indented (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (equal (s/trim (at r1 1)) "OK") (equal (s/trim (at r2 1)) "OK"))
               (cat label " Node WebAssembly.validate + live exec parity")
               (cat (at r1 1) (at r1 2) " | " (at r2 1) (at r2 2))
               f2)))))))
@@ -366,7 +361,7 @@
          (sc1 (if (fx= (at rc1 0) 0) (scan-wasm (read-file w-cmp)) (vec nil "" "" -1 -1 nil (map) nil nil)))
          (sc2 (if (fx= (at rc2 0) 0) (scan-wasm (read-file w-dbg)) (vec nil "" "" -1 -1 nil (map) nil nil)))
          (sc3 (if (fx= (at rc3 0) 0) (scan-wasm (read-file w-dbgs)) (vec nil "" "" -1 -1 nil (map) nil nil)))
-         (f6 (chk (and (fx= (at rc1 0) 0) (fx= (at rc2 0) 0) (fx= (at rc3 0) 0)
+         (f6 (chk-err-indented (and (fx= (at rc1 0) 0) (fx= (at rc2 0) 0) (fx= (at rc3 0) 0)
                        (at sc1 0) (at sc2 0) (at sc3 0)
                        (equal (at sc1 2) (at sc2 2))
                        (equal (at sc1 1) (at sc2 1))
@@ -386,7 +381,7 @@
                       (rl2 (sh/exec-cmd (list dwarfdump "--debug-line" w-dbgs) ""))
                       (nl1 (count-dbg-lines-loop (s/split-lines (at rl1 1)) (map)))
                       (nl2 (count-dbg-lines-loop (s/split-lines (at rl2 1)) (map))))
-                 (chk (and (fx= (at rv1 0) 0) (fx= (at rv2 0) 0)
+                 (chk-err-indented (and (fx= (at rv1 0) 0) (fx= (at rv2 0) 0)
                            (s/contains (at rv1 1) "No errors.") (s/contains (at rv2 1) "No errors.")
                            (fx= (at rl1 0) 0) (fx= (at rl2 0) 0)
                            (fx>= nl1 8) (fx= nl1 nl2))

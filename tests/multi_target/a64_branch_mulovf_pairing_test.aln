@@ -10,41 +10,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Prints one PASS/FAIL line and returns its failure count.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
-
-;; Output of `/bin/sh -c cmd` (stdout, trimmed).
-(def- sh-out ((cmd str)) -> str !exec
-  (s/trim (vec-ref (sh/exec-cmd (list "/bin/sh" "-c" cmd) "") 1)))
-
-;; An objdump binary that disassembles AArch64 ELF, or "".
-(def- find-a64-objdump () -> str !exec
-  (sh-out (cat "for b in objdump aarch64-linux-gnu-objdump llvm-objdump; do if command -v \"$b\" >/dev/null 2>&1; then "
-               "if \"$b\" --info 2>&1 | grep -qi aarch64; then command -v \"$b\"; exit 0; fi; fi; done")))
-
-;; Compile src with extra flags, run it (optionally under runner), and return `(ok . trimmed-output)`.
-(def- build-run ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))) -> (pair bool str) !exec
-  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
-         (cr (sh/exec-cmd cmd "")))
-    (if (not (fx= (vec-ref cr 0) 0))
-      (cons nil (cat "compile failed: " (cat (vec-ref cr 1) (vec-ref cr 2))))
-      (let* ((rcmd (if (null runner) (list bin) (append runner (list bin))))
-             (rr (sh/exec-cmd rcmd "")))
-        (if (fx= (vec-ref rr 0) 0)
-          (cons t (s/trim (vec-ref rr 1)))
-          (cons nil (cat "run failed rc=" (cat (str (vec-ref rr 0)) (cat ": " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))))
+(import mt_test_helpers :only (build-run ck400 env-or find-a64-objdump join-path sh-out))
 
 ;; Part 1 of corpus: checked arithmetic pow2/-1/0/general boundaries, fixnum-to-BigInt promotion, and ubfiz bitfields.
 (def- corpus-mul-ubfiz () -> str
@@ -165,7 +131,7 @@
     (let* ((t0 (car tgts))
            (out (join-path work (cat t0 "_opt_o2.o")))
            (r (sh/exec-cmd (list alien "--file" src "--target" t0 "-O2" "--out-obj" out) ""))
-           (f (ck (fx= (vec-ref r 0) 0) (cat "target .o build: " t0) (cat (vec-ref r 1) (vec-ref r 2)))))
+           (f (ck400 (fx= (vec-ref r 0) 0) (cat "target .o build: " t0) (cat (vec-ref r 1) (vec-ref r 2)))))
       (check-targets alien src work (cdr tgts) (fx+ fails f)))))
 
 ;; Disassembly regexes verifying the new AArch64 codegen patterns actually emit in real compiled code.
@@ -185,7 +151,7 @@
     fails
     (let* ((p (car pats))
            (r (sh/exec-cmd (list "/bin/sh" "-c" (cat "grep -qE '" (cdr p) "'")) d))
-           (f (ck (fx= (vec-ref r 0) 0) (cat "disasm: " (car p)) (cdr p))))
+           (f (ck400 (fx= (vec-ref r 0) 0) (cat "disasm: " (car p)) (cdr p))))
       (check-disasm-loop d (cdr pats) (fx+ fails f)))))
 
 ;; Main test suite driver.
@@ -201,28 +167,28 @@
          (_w (write-file src (cat (corpus-mul-ubfiz) (corpus-loops-args-neon))))
          (rx1 (build-run alien src (join-path work "x64_o1") (list "-O1") nil))
          (base (cdr rx1))
-         (f0 (ck (and (car rx1) (fx> (len base) 0)) "x86-64 -O1 baseline" base))
+         (f0 (ck400 (and (car rx1) (fx> (len base) 0)) "x86-64 -O1 baseline" base))
          (rx2 (build-run alien src (join-path work "x64_o2") (list "-O2") nil))
-         (f1 (ck (and (car rx2) (equal (cdr rx2) base)) "x86-64 -O2 == x86-64 -O1" (cdr rx2)))
+         (f1 (ck400 (and (car rx2) (equal (cdr rx2) base)) "x86-64 -O2 == x86-64 -O1" (cdr rx2)))
          (a2-bin (join-path work "a64_o2"))
          (f2 (if (null qemu)
                (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") 0)
                (let* ((a1 (build-run alien src (join-path work "a64_o1") (list "--target" "aarch64-linux" "-O1") (list qemu)))
                       (a2 (build-run alien src a2-bin (list "--target" "aarch64-linux" "-O2" "-g") (list qemu)))
                       (ag (sh/exec-cmd (list qemu a2-bin "--gc-size" "65536") "")))
-                 (fx+ (ck (and (car a1) (equal (cdr a1) base)) "aarch64 -O1 == x86-64 -O1" (cdr a1))
-                   (fx+ (ck (and (car a2) (equal (cdr a2) base)) "aarch64 -O2 -g == x86-64 -O1" (cdr a2))
-                        (ck (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) base))
+                 (fx+ (ck400 (and (car a1) (equal (cdr a1) base)) "aarch64 -O1 == x86-64 -O1" (cdr a1))
+                   (fx+ (ck400 (and (car a2) (equal (cdr a2) base)) "aarch64 -O2 -g == x86-64 -O1" (cdr a2))
+                        (ck400 (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) base))
                           "aarch64 -O2 --gc-size 65536 == x86-64 -O1" (vec-ref ag 1)))))))
          (tgts (list "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios"))
          (f3 (check-targets alien src work tgts 0))
          (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
-         (f4 (ck (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)" (cat (vec-ref iv 1) (vec-ref iv 2))))
+         (f4 (ck400 (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64 (-O1/-O2 AIR + MIR)" (cat (vec-ref iv 1) (vec-ref iv 2))))
          (f5 (if (or (fx= (len od) 0) (null qemu))
                (progn (print "[SKIP] AArch64 disasm check: objdump or qemu binary missing") 0)
                (check-disasm od a2-bin)))
          (st (sh/exec-cmd (list st-comp "--call" "xa-be-a64-opt-codegen-selftest") ""))
-         (f6 (ck (and (fx= (vec-ref st 0) 0) (equal (s/trim (vec-ref st 1)) "t"))
+         (f6 (ck400 (and (fx= (vec-ref st 0) 0) (equal (s/trim (vec-ref st 1)) "t"))
                "xa-be-a64-opt-codegen-selftest" (cat (vec-ref st 1) (vec-ref st 2))))
          (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ f4 (fx+ f5 f6)))))
     (print (if (fx= tot 0) "a64_branch_mulovf_pairing_test: PASS"

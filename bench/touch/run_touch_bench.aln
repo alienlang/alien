@@ -518,13 +518,9 @@
 ;; appends a UNIQUE bench-edit marker to every compile_work source so each
 ;; trial genuinely rebuilds from byte-different inputs (Neon R2 H-4 C2).
 (def- run-stage ((st Stage) (trials i64) (work str)) -> CR (!io !exec !fs !fs-ro !try)
-  (let* ((trs (run-trials st trials nil 0 trials work))
-         (ns-list (map-trs trs nil))
-         (med (median-i64 ns-list))
-         (bytes (file-size-or-zero (Stage-artifact st)))
-         (all-ok (all-ok? trs t)))
-    (make-CR (Stage-impl st) (Stage-stage st) all-ok ns-list med
-             bytes (Stage-notes st))))
+  (let ((trs (run-trials st trials nil 0 trials work)))
+    (trials->cr (Stage-impl st) (Stage-stage st) trs (file-size-or-zero (Stage-artifact st))
+                (Stage-notes st))))
 
 ;; True iff every (ok . ns) pair in `trs` has ok == t.
 (def- all-ok? ((trs (list (pair bool i64))) (ok bool)) -> bool
@@ -536,6 +532,11 @@
 ;; Project per-trial (ok . ns) pairs to a flat list of ns values.
 (def- map-trs ((trs (list (pair bool i64))) (acc (list i64))) -> (list i64)
   (if (null trs) (reverse acc) (map-trs (cdr trs) (cons (cdr (car trs)) acc))))
+
+;; Summarize per-trial (ok . ns) pairs into a CR record (all-ok flag, ns list, and median ns).
+(def- trials->cr ((impl str) (stage str) (trs (list (pair bool i64))) (bytes i64) (notes str)) -> CR
+  (let ((ns-list (map-trs trs nil)))
+    (make-CR impl stage (all-ok? trs t) ns-list (median-i64 ns-list) bytes notes)))
 
 ;; Last-slash dirname helper (parent dir of a slash-separated path).
 (def- dirname-of ((p str)) -> str
@@ -1270,12 +1271,9 @@
   -> CR (!io !exec)
   (let* ((src (cat work "/pulse_feed_bench.cpp"))
          (bin (cat out-dir "/pf_cxx_hmr"))
-         (trs (c3-cxx-loop clangxx src bin trials nil))
-         (ns-list (map-trs trs nil))
-         (med (median-i64 ns-list))
-         (ok (all-ok? trs t)))
-    (make-CR "cxx-incremental-restart" "iter" ok ns-list med 0
-             "clang++ -O2 rebuild + spawn + first-frame exit")))
+         (trs (c3-cxx-loop clangxx src bin trials nil)))
+    (trials->cr "cxx-incremental-restart" "iter" trs 0
+                "clang++ -O2 rebuild + spawn + first-frame exit")))
 
 ;; C++ hot-restart inner loop: rebuild + spawn + first-frame exit per trial.
 (def- c3-cxx-loop ((clangxx (? str)) (src str) (bin str) (left i64)
@@ -1302,12 +1300,9 @@
   (let* ((src (cat work "/PulseFeedBench.java"))
          (classes (cat out-dir "/classes_hmr"))
          (_ (sh/mkdir-p classes))
-         (trs (c3-java-loop javac java src classes trials nil))
-         (ns-list (map-trs trs nil))
-         (med (median-i64 ns-list))
-         (ok (all-ok? trs t)))
-    (make-CR "java-incremental-restart" "iter" ok ns-list med 0
-             "javac rebuild + java spawn + first-frame exit")))
+         (trs (c3-java-loop javac java src classes trials nil)))
+    (trials->cr "java-incremental-restart" "iter" trs 0
+                "javac rebuild + java spawn + first-frame exit")))
 
 ;; Java hot-restart inner loop: javac rebuild + java spawn per trial.
 (def- c3-java-loop ((javac (? str)) (java (? str)) (src str) (classes str)
@@ -1353,12 +1348,9 @@
 
 ;; C4 headless Alien test: alien-run --fast tests/touch/unit/test_wave1a_alien.aln.
 (def- run-c4-alien-fast ((out-dir str) (trials i64)) -> CR (!io !exec)
-  (let* ((trs (c4-alien-loop trials nil))
-         (ns-list (map-trs trs nil))
-         (med (median-i64 ns-list))
-         (ok (all-ok? trs t)))
-    (make-CR "alien-warm-fast" "headless-test" ok ns-list med 0
-             "alien-run --fast tests/touch/unit/test_wave1a_alien.aln")))
+  (let* ((trs (c4-alien-loop trials nil)))
+    (trials->cr "alien-warm-fast" "headless-test" trs 0
+                "alien-run --fast tests/touch/unit/test_wave1a_alien.aln")))
 
 ;; Alien headless test inner loop: time alien-run --fast per trial.
 (def- c4-alien-loop ((left i64) (acc (list (pair bool i64))))
@@ -1379,24 +1371,16 @@
   (let* ((src "bench/touch/compile/pulse_feed_bench.c")
          (bin (cat out-dir "/pf_c_test"))
          (trs (c4-exec-loop (list clang "-std=c11" "-O2" "-o" bin src)
-                            (list bin) "c11-compile-run" trials nil))
-         (ns-list (map-trs trs nil))
-         (med (median-i64 ns-list))
-         (ok (all-ok? trs t)))
-    (make-CR "c11-compile-run" "headless-test" ok ns-list med 0
-             "clang -O2 build + ./pf_c_test")))
+                            (list bin) "c11-compile-run" trials nil)))
+    (trials->cr "c11-compile-run" "headless-test" trs 0 "clang -O2 build + ./pf_c_test")))
 
 ;; C4 headless C++ test: clang++ -O2 build + ./pf_cxx_test per trial.
 (def- run-c4-cxx-run ((clangxx (? str)) (out-dir str) (trials i64)) -> CR (!io !exec)
   (let* ((src "bench/touch/compile/pulse_feed_bench.cpp")
          (bin (cat out-dir "/pf_cxx_test"))
          (trs (c4-exec-loop (list clangxx "-std=c++20" "-O2" "-o" bin src)
-                            (list bin) "cxx-compile-run" trials nil))
-         (ns-list (map-trs trs nil))
-         (med (median-i64 ns-list))
-         (ok (all-ok? trs t)))
-    (make-CR "cxx-compile-run" "headless-test" ok ns-list med 0
-             "clang++ -O2 build + ./pf_cxx_test")))
+                            (list bin) "cxx-compile-run" trials nil)))
+    (trials->cr "cxx-compile-run" "headless-test" trs 0 "clang++ -O2 build + ./pf_cxx_test")))
 
 ;; C4 headless Java test: javac build + java -cp classes spawn per trial.
 (def- run-c4-java-run ((javac (? str)) (java (? str)) (out-dir str) (trials i64))
@@ -1409,12 +1393,8 @@
                               (list "false")
                               (list java "-cp" classes
                                     "com.alien.touch.bench.PulseFeedBench" "1"))
-                            "java-compile-run" trials nil))
-         (ns-list (map-trs trs nil))
-         (med (median-i64 ns-list))
-         (ok (all-ok? trs t)))
-    (make-CR "java-compile-run" "headless-test" ok ns-list med 0
-             "javac build + java spawn")))
+                            "java-compile-run" trials nil)))
+    (trials->cr "java-compile-run" "headless-test" trs 0 "javac build + java spawn")))
 
 ;; Generic 2-stage (build + run) trial loop used by every C4 language arm.
 (def- c4-exec-loop ((build-argv (list (? str))) (run-argv (list (? str)))

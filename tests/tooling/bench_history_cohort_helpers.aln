@@ -1,8 +1,10 @@
 ;;; tests/tooling/bench_history_cohort_helpers.aln -- Shared Wave 3.1 coverage, parity, and --cohort-bridge CLI tests
-;;; imported by tests/tooling/bench_history_test.aln.
+;;; plus the string, JSON, and git fixture helpers imported by tests/tooling/bench_history_test.aln.
 
 (module bench_history_cohort_helpers
-  (export test-debt-bank-coverage-and-parity test-cohort-bridge-cli)
+  (export test-debt-bank-coverage-and-parity test-cohort-bridge-cli trim-ws str-contains split-lines chk run-in
+          decode-stdout write-rel git-head-sha init-pg-repo commit-pg-file f64-near-p jget-f64-or get-db-metric
+          last-nonempty-line)
   (import sh :as sh)
   (import sjson :as j)
 
@@ -17,13 +19,13 @@
       hi))
 
   ;; Trims leading and trailing ASCII whitespace from s in O(N).
-  (def- trim-ws ((s str)) -> str
+  (def trim-ws ((s str)) -> str
     (let* ((lo (bytes-skip-ws s 0))
            (hi (trim-right-idx s (len s))))
       (if (fx>= lo hi) "" (sub s lo hi))))
 
   ;; True iff needle occurs anywhere inside hay.
-  (def- str-contains ((hay str) (needle str)) -> bool
+  (def str-contains ((hay str) (needle str)) -> bool
     (fx>= (string-find hay needle 0) 0))
 
   ;; Splits s on LF (byte 10) into a list of line substrings in O(N).
@@ -36,41 +38,41 @@
           (split-lines-loop s (fx+ nl 1) n (cons (sub s pos nl) acc))))))
 
   ;; Splits string s into newline-delimited lines.
-  (def- split-lines ((s str)) -> (list str)
+  (def split-lines ((s str)) -> (list str)
     (split-lines-loop s 0 (len s) nil))
 
   ;; Returns the last non-empty trimmed line in xs, or acc if none.
-  (def- last-nonempty-line ((xs (list str)) (acc str)) -> str
+  (def last-nonempty-line ((xs (list str)) (acc str)) -> str
     (if (null xs)
       acc
       (let ((tr (trim-ws (car xs))))
         (last-nonempty-line (cdr xs) (if (fx> (len tr) 0) tr acc)))))
 
   ;; Appends label to failure list fails when cond-p is false.
-  (def- chk ((label str) (cond-p bool) (fails (list str))) -> (list str)
+  (def chk ((label str) (cond-p bool) (fails (list str))) -> (list str)
     (if cond-p fails (cons label fails)))
 
   ;; Runs argv inside dir with repo/build on PATH, returning #(rc stdout stderr).
-  (def- run-in ((repo str) (dir str) (argv (list (? str)))) -> (tuple i64 str str) !exec
+  (def run-in ((repo str) (dir str) (argv (list (? str)))) -> (tuple i64 str str) !exec
     (sh/exec-in-dir dir (list (cons "PATH" (cat repo "/build:/usr/bin:/bin"))) argv ""))
 
   ;; Decodes stdout of a command result as one sjson object map, or nil on parse error.
-  (def- (decode-stdout v) ((res (tuple i64 str str))) -> (? (map str v))
+  (def (decode-stdout v) ((res (tuple i64 str str))) -> (? (map str v))
     (let ((d (j/decode (trim-ws (at res 1)))))
       (if (and (eq (car d) 'ok) (mapp (cdr d))) (cdr d) nil)))
 
   ;; Writes a file under dir/rel creating parent directories as needed.
-  (def- write-rel ((dir str) (rel str) (content str)) -> bool (!fs !try)
+  (def write-rel ((dir str) (rel str) (content str)) -> bool (!fs !try)
     (let* ((full (sh/path-join dir rel))
            (_mk (sh/mkdir-p (sh/dirname full))))
       (sh/write-atomic full content 420)))
 
   ;; Returns current 40-char git HEAD commit SHA of git repo dir.
-  (def- git-head-sha ((repo str) (dir str)) -> str !exec
+  (def git-head-sha ((repo str) (dir str)) -> str !exec
     (trim-ws (at (run-in repo dir (list "git" "rev-parse" "HEAD")) 1)))
 
   ;; Initializes a minimal git repo with valid core_compile + awfy JSONs for Perf-Guard tests.
-  (def- init-pg-repo ((repo str) (dir str)) -> i64 (!fs !exec !try)
+  (def init-pg-repo ((repo str) (dir str)) -> i64 (!fs !exec !try)
     (let* ((_1 (sh/mkdir-p (sh/path-join dir "bench/perf_guard")))
            (_2 (run-in repo dir (list "git" "init" "-q")))
            (_3 (run-in repo dir (list "git" "config" "user.name" "Test")))
@@ -82,7 +84,7 @@
       0))
 
   ;; Writes rel-path inside dir and commits it with the given ISO-8601 UTC timestamp.
-  (def- commit-pg-file ((repo str) (dir str) (rel-path str) (content str) (ts str) (msg str)) -> i64 (!fs !exec !try)
+  (def commit-pg-file ((repo str) (dir str) (rel-path str) (content str) (ts str) (msg str)) -> i64 (!fs !exec !try)
     (let* ((_1 (write-rel dir rel-path content))
            (_2 (run-in repo dir (list "git" "add" ".")))
            (_3 (run-in repo dir (list "env" (cat "GIT_COMMITTER_DATE=" ts) "git" "commit" "-q" (cat "--date=" ts) "-m" msg))))
@@ -135,12 +137,12 @@
       (vec (at res 0) (decode-stdout res))))
 
   ;; Returns true iff f64 value a is within tol of b.
-  (def- f64-near-p ((a f64) (b f64) (tol f64)) -> bool
+  (def f64-near-p ((a f64) (b f64) (tol f64)) -> bool
     (let ((d (f64- a b)))
       (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol))))
 
   ;; Reads finite f64 from map m at key, defaulting to fallback when absent or non-numeric.
-  (def- (jget-f64-or v) ((m v) (key str) (fallback f64)) -> f64
+  (def (jget-f64-or v) ((m v) (key str) (fallback f64)) -> f64
     (if (not (mapp m))
       fallback
       (let ((val (get m key)))
@@ -150,7 +152,7 @@
           (t fallback)))))
 
   ;; Returns the named per-metric map from decoded --check --json output obj.debt_bank.metrics.
-  (def- (get-db-metric v) ((obj (? (map str v))) (mname str)) -> (map str v)
+  (def (get-db-metric v) ((obj (? (map str v))) (mname str)) -> (map str v)
     (if (null obj)
       (map)
       (j/jget-map (j/jget-map (j/jget-map obj "debt_bank" (map)) "metrics" (map)) mname (map))))

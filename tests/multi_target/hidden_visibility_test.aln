@@ -21,6 +21,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (all-substrs-p cstr rd-u16 rd-u32 rd-u64))
 
 ;; State pair `(fail . skip)` helpers.
 (def- st-fail ((st (pair i64 i64))) -> i64 (car st))
@@ -44,16 +46,13 @@
   (let ((w (sh/which name)))
     (if (and (stringp w) (sh/exec-p w)) w nil)))
 
-;; Locate `qemu-aarch64` via PATH, /usr/local/bin, or $HOME/bin without hardcoding any username.
+;; Locate `qemu-aarch64` via PATH, /usr/local/bin, or a vetted $HOME/bin without hardcoding any username.
 (def- find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((w (find-tool "qemu-aarch64"))
-         (home (sh/getenv-or "HOME" ""))
-         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
+  (let ((w (find-tool "qemu-aarch64")))
     (cond
       ((stringp w) w)
       ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
-      (t nil))))
+      (t (safe-home-exe (list "bin/qemu-aarch64"))))))
 
 ;; Preflight all optional external tools into a map of tool-name -> path|nil.
 (def- preflight-tools () -> map (!fs-ro !exec)
@@ -64,20 +63,6 @@
     "gcc" (find-tool "gcc"))
     "ld.lld" (find-tool "ld.lld"))
     "qemu-aarch64" (find-qemu)))
-
-;; Read little-endian unsigned 16/32/64-bit integers from binary string `b` at offset `p`.
-(def- rd-u16 ((b str) (p i64)) -> i64
-  (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
-(def- rd-u32 ((b str) (p i64)) -> i64
-  (fxor (rd-u16 b p) (fxshl (rd-u16 b (fx+ p 2)) 16)))
-(def- rd-u64 ((b str) (p i64)) -> i64
-  (+ (rd-u32 b p) (* (rd-u32 b (fx+ p 4)) 4294967296)))
-
-;; Read NUL-terminated ASCII string from `b` starting at `p` bounded by `lim`.
-(def- rd-cstr-end ((b str) (p i64) (lim i64)) -> i64
-  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (rd-cstr-end b (fx+ p 1) lim))))
-(def- rd-cstr ((b str) (p i64) (lim i64)) -> str
-  (if (or (fx< p 0) (fx>= p lim)) "" (sub b p (rd-cstr-end b p lim))))
 
 ;; Locate ELF64 section header index with `sh_type == want-ty`, or -1 if absent.
 (def- elf-find-sh-by-type ((b str) (shoff i64) (shent i64) (i i64) (n i64) (want-ty i64)) -> i64
@@ -98,7 +83,7 @@
            (shndx (rd-u16 b (fx+ p 6)))
            (bind (fxshr info 4))
            (vis (fxand other 3))
-           (nm (if (fx> stx 0) (rd-cstr b (fx+ stro stx) strend) "")))
+           (nm (if (fx> stx 0) (cstr b (fx+ stro stx) strend) "")))
       (cond
         ((fx= i 0) (elf-scan-syms-loop b so n (fx+ i 1) stro strend locs ghid gdef unds bad))
         ((fx= bind 0)
@@ -186,7 +171,7 @@
            (stx (rd-u32 b e))
            (nty (byte b (fx+ e 4)))
            (nsc (byte b (fx+ e 5)))
-           (nm (rd-cstr b (fx+ stro stx) strend)))
+           (nm (cstr b (fx+ stro stx) strend)))
       (cond
         ((fx< i iext)
          (let ((bad1 (if (and (fx= nty 14) (fx>= nsc 1)) bad
@@ -220,10 +205,6 @@
                    " nloc=" (str nloc) " next=" (str next) " nund=" (str nund) " bad=" (str bad))))
     (chk ok label det st)))
 
-;; Return true when every substring in `xs` appears in `hay`.
-(def- check-substrings-all ((hay str) (xs (list str))) -> bool
-  (cond ((null xs) t) ((not (s/contains hay (car xs))) nil) (t (check-substrings-all hay (cdr xs)))))
-
 ;; Return the first substring in `xs` that appears in `hay`, or nil if none appear.
 (def- find-first-substring ((hay str) (xs (list str))) -> (? str)
   (cond ((null xs) nil) ((s/contains hay (car xs)) (car xs)) (t (find-first-substring hay (cdr xs)))))
@@ -236,7 +217,7 @@
       (rec-skip label "readelf" st)
       (let* ((r (sys-exec (list re "--dyn-syms" "-W" so-path) ""))
              (out (at r 1))
-             (has-all (check-substrings-all out want-pub))
+             (has-all (all-substrs-p out want-pub))
              (bad-hit (find-first-substring out forbid))
              (ok (and (fx= (at r 0) 0) has-all (null bad-hit))))
         (chk ok label (if (null bad-hit) out (cat "leaked into .dynsym: " bad-hit)) st)))))

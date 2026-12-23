@@ -25,20 +25,7 @@
 (import mvc.auth_core :as ac)
 (import mvc.auth_mfa_core :as mf)
 (import mvc.auth_oidc :as ao)
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap an Ok or fail with the label.
-(def- (must a b) ((label str) (r (res/Result a b))) -> a
-  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
-
-;; True iff r is Ok.
-(def- (okp a b) ((r (res/Result a b))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
-
-;; Bytes from a list of byte values.
-(def- bs ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (bs (cdr xs)))))
+(import mvc_test_kit :only (chk must bs u32 ok-p))
 
 ;; n copies of byte b.
 (def- fill ((b i64) (n i64)) -> str (if (fx<= n 0) "" (cat (bytes-byte b) (fill b (fx- n 1)))))
@@ -65,9 +52,6 @@
 
 ;; COSE OKP key {1: 1, 3: -8, -1: 6, -2: x}.
 (def- cose-okp ((x str)) -> str (cat (bs (list 164 1 1 3 39 32 6 33 88 32)) x))
-
-;; u32 big-endian.
-(def- u32 ((n i64)) -> str (bs (list (fxand (fxshr n 24) 255) (fxand (fxshr n 16) 255) (fxand (fxshr n 8) 255) (fxand n 255))))
 
 ;; authenticatorData: rpIdHash, flags, counter and optional attested data or extensions.
 (def- auth-data ((rp-id str) (flags i64) (count i64) (att str) (ext str)) -> str
@@ -130,17 +114,17 @@
          (pub (must "p256 pub" (x509/p256-public-key (p256-priv)))) (ec (cose-ec2 pub))
          (edpub (must "ed pub" (crypto/ed25519-public-key (ed-seed)))) (ed (cose-okp edpub))
          (good (verify-reg fl 'none-only (mk-reg raw ec 69 3 "none" "" chal) chal))
-         (rej (lambda ((label str) (body str)) -> bool (chk label (not (okp (verify-reg fl 'none-only body chal)))))))
+         (rej (lambda ((label str) (body str)) -> bool (chk label (not (ok-p (verify-reg fl 'none-only body chal)))))))
     (match good
       ((res/Ok nc) (chk "ES256 registration accepted" (and (fx= (ac/wanewcred-alg nc) -7) (equal (ac/wanewcred-pubkey nc) pub) (fx= (ac/wanewcred-sign-count nc) 3))))
       ((res/Err e) (chk (cat "ES256 registration: " e) nil)))
-    (chk "EdDSA registration accepted" (okp (verify-reg fl 'none-only (mk-reg raw ed 65 0 "none" "" chal) chal)))
-    (chk "UV-required flow accepts UV" (okp (verify-reg (reg-flow t) 'none-only (mk-reg raw ec 69 0 "none" "" chal) chal)))
-    (chk "UV-required flow refuses UV clear (body)" (not (okp (verify-reg (reg-flow t) 'none-only (mk-reg raw ec 65 0 "none" "" chal) chal))))
+    (chk "EdDSA registration accepted" (ok-p (verify-reg fl 'none-only (mk-reg raw ed 65 0 "none" "" chal) chal)))
+    (chk "UV-required flow accepts UV" (ok-p (verify-reg (reg-flow t) 'none-only (mk-reg raw ec 69 0 "none" "" chal) chal)))
+    (chk "UV-required flow refuses UV clear (body)" (not (ok-p (verify-reg (reg-flow t) 'none-only (mk-reg raw ec 65 0 "none" "" chal) chal))))
     (funcall rej "wrong clientData type" (reg-body raw (cdj "webauthn.get" chal (origin) "") (att-obj "none" (auth-data (rp) 69 0 (attested raw ec) ""))))
     (funcall rej "wrong origin" (reg-body raw (cdj "webauthn.create" chal "https://evil.example" "") (att-obj "none" (auth-data (rp) 69 0 (attested raw ec) ""))))
     (funcall rej "crossOrigin true" (mk-reg raw ec 69 0 "none" ",\"crossOrigin\":true" chal))
-    (chk "crossOrigin false accepted" (okp (verify-reg fl 'none-only (mk-reg raw ec 69 0 "none" ",\"crossOrigin\":false" chal) chal)))
+    (chk "crossOrigin false accepted" (ok-p (verify-reg fl 'none-only (mk-reg raw ec 69 0 "none" ",\"crossOrigin\":false" chal) chal)))
     (funcall rej "topOrigin present" (mk-reg raw ec 69 0 "none" ",\"topOrigin\":\"https://example.com\"" chal))
     (funcall rej "wrong rpIdHash" (reg-body raw (cdj "webauthn.create" chal (origin) "") (att-obj "none" (auth-data "evil.example" 69 0 (attested raw ec) ""))))
     (funcall rej "UP clear" (mk-reg raw ec 68 0 "none" "" chal))
@@ -149,21 +133,21 @@
     (funcall rej "credId differs from rawId" (reg-body (crypto/sha256 "other") (cdj "webauthn.create" chal (origin) "") (att-obj "none" (auth-data (rp) 69 0 (attested raw ec) ""))))
     (funcall rej "credIdLen 0" (reg-body raw (cdj "webauthn.create" chal (origin) "") (att-obj "none" (auth-data (rp) 69 0 (attested "" ec) ""))))
     (funcall rej "credIdLen 1024" (mk-reg (fill 7 1024) ec 69 0 "none" "" chal))
-    (chk "credIdLen 1023 accepted" (okp (verify-reg fl 'none-only (mk-reg (fill 7 1023) ec 69 0 "none" "" chal) chal)))
+    (chk "credIdLen 1023 accepted" (ok-p (verify-reg fl 'none-only (mk-reg (fill 7 1023) ec 69 0 "none" "" chal) chal)))
     (funcall rej "trailing bytes after the COSE key" (reg-body raw (cdj "webauthn.create" chal (origin) "") (att-obj "none" (auth-data (rp) 69 0 (attested raw ec) (bs (list 0))))))
     (funcall rej "extensions without ED" (reg-body raw (cdj "webauthn.create" chal (origin) "") (att-obj "none" (auth-data (rp) 69 0 (attested raw ec) (bs (list 160))))))
-    (chk "extensions with ED accepted" (okp (verify-reg fl 'none-only (reg-body raw (cdj "webauthn.create" chal (origin) "")
+    (chk "extensions with ED accepted" (ok-p (verify-reg fl 'none-only (reg-body raw (cdj "webauthn.create" chal (origin) "")
                                                                 (att-obj "none" (auth-data (rp) 197 0 (attested raw ec) (bs (list 161 97 120 245))))) chal)))
     (funcall rej "bad COSE labels (extra label)" (mk-reg raw (cat (bs (list 166 1 2 3 38 32 1 33 88 32)) (sub pub 1 33) (bs (list 34 88 32)) (sub pub 33 65) (bs (list 4 0))) 69 0 "none" "" chal))
     (funcall rej "off-curve P-256 key" (mk-reg raw (cose-ec2 (cat (bs (list 4)) (fill 1 64))) 69 0 "none" "" chal))
     (funcall rej "torsion Ed25519 key" (mk-reg raw (cose-okp (cat (bs (list 1)) (fill 0 31))) 69 0 "none" "" chal))
-    (chk "algorithm not offered" (not (okp (verify-reg (ac/make-waflow (rp) (origin) nil (list -7) "pk-reg" 7 1) 'none-only (mk-reg raw ed 65 0 "none" "" chal) chal))))
+    (chk "algorithm not offered" (not (ok-p (verify-reg (ac/make-waflow (rp) (origin) nil (list -7) "pk-reg" 7 1) 'none-only (mk-reg raw ed 65 0 "none" "" chal) chal))))
     (funcall rej "fmt packed under none-only" (mk-reg raw ec 69 0 "packed" "" chal))
-    (chk "fmt packed under ignore-any" (okp (verify-reg fl 'ignore-any (mk-reg raw ec 69 0 "packed" "" chal) chal)))
-    (chk "non-canonical rawId" (not (okp (ac/wa-parse-body (cat "{\"id\":\"AB\",\"rawId\":\"AB\",\"type\":\"public-key\",\"response\":{}}") nil))))
-    (chk "id differs from rawId" (not (okp (ac/wa-parse-body (cat "{\"id\":\"AA\",\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":{}}") nil))))
-    (chk "type not public-key" (not (okp (ac/wa-parse-body (cat "{\"id\":\"AA\",\"rawId\":\"AA\",\"type\":\"x\",\"response\":{}}") nil))))
-    (chk "duplicate JSON members" (not (okp (ac/wa-parse-body "{\"id\":\"AA\",\"id\":\"AA\"}" nil))))))
+    (chk "fmt packed under ignore-any" (ok-p (verify-reg fl 'ignore-any (mk-reg raw ec 69 0 "packed" "" chal) chal)))
+    (chk "non-canonical rawId" (not (ok-p (ac/wa-parse-body (cat "{\"id\":\"AB\",\"rawId\":\"AB\",\"type\":\"public-key\",\"response\":{}}") nil))))
+    (chk "id differs from rawId" (not (ok-p (ac/wa-parse-body (cat "{\"id\":\"AA\",\"rawId\":\"AQ\",\"type\":\"public-key\",\"response\":{}}") nil))))
+    (chk "type not public-key" (not (ok-p (ac/wa-parse-body (cat "{\"id\":\"AA\",\"rawId\":\"AA\",\"type\":\"x\",\"response\":{}}") nil))))
+    (chk "duplicate JSON members" (not (ok-p (ac/wa-parse-body "{\"id\":\"AA\",\"id\":\"AA\"}" nil))))))
 
 ;; Verify an assertion for (alg, pub, stored-be) under flow uv.
 (def- verify-get ((uv bool) (body str) (alg i64) (pub str) (be bool)) -> (res/Result ac/WaAssert str)
@@ -183,16 +167,16 @@
     (match (verify-get nil (mk-get raw 5 9 (rp) 'es nil) -7 pub nil)
       ((res/Ok a) (chk "ES256 assertion accepted" (and (fx= (ac/waassert-sign-count a) 9) (ac/waassert-uv a))))
       ((res/Err e) (chk (cat "ES256 assertion: " e) nil)))
-    (chk "EdDSA assertion accepted" (okp (verify-get nil (mk-get raw 1 0 (rp) 'ed nil) -8 edpub nil)))
-    (chk "ES256 bad signature" (not (okp (verify-get nil (mk-get raw 5 9 (rp) 'es t) -7 pub nil))))
-    (chk "EdDSA bad signature" (not (okp (verify-get nil (mk-get raw 1 0 (rp) 'ed t) -8 edpub nil))))
-    (chk "bad DER" (not (okp (verify-get nil (get-body raw (cdj "webauthn.get" "c" (origin) "") (auth-data (rp) 1 0 "" "") (bs (list 48 1 2))) -7 pub nil))))
-    (chk "AT set on get" (not (okp (verify-get nil (mk-get raw 65 0 (rp) 'es nil) -7 pub nil))))
-    (chk "UP clear on get" (not (okp (verify-get nil (mk-get raw 4 0 (rp) 'es nil) -7 pub nil))))
-    (chk "UV required on get" (not (okp (verify-get t (mk-get raw 1 0 (rp) 'es nil) -7 pub nil))))
-    (chk "wrong rpIdHash on get" (not (okp (verify-get nil (mk-get raw 1 0 "evil.example" 'es nil) -7 pub nil))))
-    (chk "changed BE" (not (okp (verify-get nil (mk-get raw 9 0 (rp) 'es nil) -7 pub nil))))
-    (chk "stored BE kept" (okp (verify-get nil (mk-get raw 9 0 (rp) 'es nil) -7 pub t)))
+    (chk "EdDSA assertion accepted" (ok-p (verify-get nil (mk-get raw 1 0 (rp) 'ed nil) -8 edpub nil)))
+    (chk "ES256 bad signature" (not (ok-p (verify-get nil (mk-get raw 5 9 (rp) 'es t) -7 pub nil))))
+    (chk "EdDSA bad signature" (not (ok-p (verify-get nil (mk-get raw 1 0 (rp) 'ed t) -8 edpub nil))))
+    (chk "bad DER" (not (ok-p (verify-get nil (get-body raw (cdj "webauthn.get" "c" (origin) "") (auth-data (rp) 1 0 "" "") (bs (list 48 1 2))) -7 pub nil))))
+    (chk "AT set on get" (not (ok-p (verify-get nil (mk-get raw 65 0 (rp) 'es nil) -7 pub nil))))
+    (chk "UP clear on get" (not (ok-p (verify-get nil (mk-get raw 4 0 (rp) 'es nil) -7 pub nil))))
+    (chk "UV required on get" (not (ok-p (verify-get t (mk-get raw 1 0 (rp) 'es nil) -7 pub nil))))
+    (chk "wrong rpIdHash on get" (not (ok-p (verify-get nil (mk-get raw 1 0 "evil.example" 'es nil) -7 pub nil))))
+    (chk "changed BE" (not (ok-p (verify-get nil (mk-get raw 9 0 (rp) 'es nil) -7 pub nil))))
+    (chk "stored BE kept" (ok-p (verify-get nil (mk-get raw 9 0 (rp) 'es nil) -7 pub t)))
     (chk "counter rule: 0 and 0" (eq (ac/wa-sign-count-outcome 0 0) 'ok))
     (chk "counter rule: advance" (eq (ac/wa-sign-count-outcome 4 5) 'advance))
     (chk "counter rule: equal regresses" (eq (ac/wa-sign-count-outcome 5 5) 'regressed))
@@ -297,8 +281,8 @@
   (chk "previous step accepted at the boundary" (fx= (step 60 "119246") 1))
   (chk "two steps later is no match (Ok nil)" (fx= (step 90 "119246") -1))
   (chk "wrong code is no match" (fx= (step 59 "000000") -1))
-  (chk "malformed code is Err, never a match" (not (okp (mf/totp-match-step (rfc-seed) 59 "11924a"))))
-  (chk "short code is Err" (not (okp (mf/totp-match-step (rfc-seed) 59 "11924"))))
+  (chk "malformed code is Err, never a match" (not (ok-p (mf/totp-match-step (rfc-seed) 59 "11924a"))))
+  (chk "short code is Err" (not (ok-p (mf/totp-match-step (rfc-seed) 59 "11924"))))
   (chk "totp-code-shape-p accepts 6 ASCII digits only"
        (and (mf/totp-code-shape-p "000000") (mf/totp-code-shape-p "119246")
             (not (mf/totp-code-shape-p "")) (not (mf/totp-code-shape-p "11924"))
@@ -310,9 +294,9 @@
                                          (equal (cdr bu) (cat "otpauth://totp/Acme%20Corp:alice%40example.com?secret=" (car bu)
                                                               "&issuer=Acme%20Corp&algorithm=SHA256&digits=6&period=30")))))
     ((res/Err e) (chk (cat "otpauth URI: " e) nil)))
-  (chk "issuer with ':' refused" (not (okp (mf/totp-enroll-uri "a:b" "x" (fill 3 20)))))
-  (chk "control character refused" (not (okp (mf/totp-enroll-uri "a" (cat "x" (bs (list 10))) (fill 3 20)))))
-  (chk "short secret refused" (not (okp (mf/totp-enroll-uri "a" "x" (fill 3 16))))))
+  (chk "issuer with ':' refused" (not (ok-p (mf/totp-enroll-uri "a:b" "x" (fill 3 20)))))
+  (chk "control character refused" (not (ok-p (mf/totp-enroll-uri "a" (cat "x" (bs (list 10))) (fill 3 20)))))
+  (chk "short secret refused" (not (ok-p (mf/totp-enroll-uri "a" "x" (fill 3 16))))))
 
 ;; Recovery normalization, digests and generation filtering.
 (def- test-recovery ((ks ac/AuthKeys)) -> bool
@@ -338,11 +322,11 @@
 
 ;; Key schedule refusals, D1 conformance and the [current, prev] window.
 (def- test-keys ((ks ac/AuthKeys)) -> bool
-  (chk "all-zero master refused" (not (okp (ac/auth-keys-derive (fill 0 32) 1 nil 0))))
-  (chk "short master refused" (not (okp (ac/auth-keys-derive (fill 7 31) 1 nil 0))))
-  (chk "key id 0 refused" (not (okp (ac/auth-keys-derive (master) 0 nil 0))))
-  (chk "all-zero prev refused" (not (okp (ac/auth-keys-derive (master) 1 (fill 0 32) 2))))
-  (chk "equal key ids refused" (not (okp (ac/auth-keys-derive (master) 1 (fill 9 32) 1))))
+  (chk "all-zero master refused" (not (ok-p (ac/auth-keys-derive (fill 0 32) 1 nil 0))))
+  (chk "short master refused" (not (ok-p (ac/auth-keys-derive (fill 7 31) 1 nil 0))))
+  (chk "key id 0 refused" (not (ok-p (ac/auth-keys-derive (master) 0 nil 0))))
+  (chk "all-zero prev refused" (not (ok-p (ac/auth-keys-derive (master) 1 (fill 0 32) 2))))
+  (chk "equal key ids refused" (not (ok-p (ac/auth-keys-derive (master) 1 (fill 9 32) 1))))
   (chk "k_live is HKDF(salt, master, aw8/live-mac, 32)"
     (equal (must "live" (ac/auth-live-key-derive (master) 1)) (must "hkdf" (crypto/hkdf-sha256 "alienweb/wave8/auth/v1" (master) "aw8/live-mac" 32))))
   (chk "k_rc is HKDF(salt, master, aw8/rc-mac, 32)"
@@ -358,20 +342,20 @@
          (tamper (cat (sub env 0 4) (bs (list 2)) (sub env 5 (len env)))))
     (chk "AW8E header" (and (string-eq-at env 0 "AW8E") (fx= (byte env 4) 1) (fx= (byte env 5) 1) (fx= (ac/auth-env-kid env) 1)))
     (chk "open under current" (match (ac/auth-totp-open ks 7 3 env) ((res/Ok p) (and (not (car p)) (equal (cdr p) (fill 6 20)))) (_ nil)))
-    (chk "wrong uid in AAD" (not (okp (ac/auth-totp-open ks 8 3 env))))
-    (chk "wrong totp-gen in AAD" (not (okp (ac/auth-totp-open ks 7 4 env))))
-    (chk "wrong version byte" (not (okp (ac/auth-totp-open ks 7 3 tamper))))
-    (chk "unknown key id" (not (okp (ac/auth-totp-open ks3 7 3 env))))
+    (chk "wrong uid in AAD" (not (ok-p (ac/auth-totp-open ks 8 3 env))))
+    (chk "wrong totp-gen in AAD" (not (ok-p (ac/auth-totp-open ks 7 4 env))))
+    (chk "wrong version byte" (not (ok-p (ac/auth-totp-open ks 7 3 tamper))))
+    (chk "unknown key id" (not (ok-p (ac/auth-totp-open ks3 7 3 env))))
     (chk "prev key accepted and reported" (match (ac/auth-totp-open ks2 7 3 env) ((res/Ok p) (car p)) (_ nil)))
     (chk "re-seal under current" (fx= (ac/auth-env-kid (must "reseal" (ac/auth-totp-seal ks2 7 4 n12 (fill 6 20)))) 2))
     (let ((ob (must "oidc seal" (ac/auth-oidc-seal ks "google" 11 12 n12 "blob"))))
       (chk "OIDC blob opens" (equal (must "oidc open" (ac/auth-oidc-open ks "google" 11 12 ob)) "blob"))
-      (chk "OIDC blob bound to the provider" (not (okp (ac/auth-oidc-open ks "github" 11 12 ob))))
-      (chk "OIDC blob bound to the incarnation" (not (okp (ac/auth-oidc-open ks "google" 11 13 ob))))
-      (chk "OIDC blob current key only" (not (okp (ac/auth-oidc-open ks2 "google" 11 12 ob)))))
+      (chk "OIDC blob bound to the provider" (not (ok-p (ac/auth-oidc-open ks "github" 11 12 ob))))
+      (chk "OIDC blob bound to the incarnation" (not (ok-p (ac/auth-oidc-open ks "google" 11 13 ob))))
+      (chk "OIDC blob current key only" (not (ok-p (ac/auth-oidc-open ks2 "google" 11 12 ob)))))
     (chk "enrollment AAD bound to (uid, pk, rv)"
       (let ((e2 (must "enroll seal" (ac/auth-totp-enroll-seal ks 7 5 6 n12 "s"))))
-        (and (okp (ac/auth-totp-enroll-open ks 7 5 6 e2)) (not (okp (ac/auth-totp-enroll-open ks 7 5 7 e2))))))))
+        (and (ok-p (ac/auth-totp-enroll-open ks 7 5 6 e2)) (not (ok-p (ac/auth-totp-enroll-open ks 7 5 7 e2))))))))
 
 ;; Challenge pk range, owner and binding tags, incarnations, shards and index keys.
 (def- test-slots ((ks ac/AuthKeys)) -> bool
@@ -392,7 +376,7 @@
     (chk "shards 1..16" (and (fx= (ac/auth-shard 16) 1) (fx= (ac/auth-shard 15) 16)))
     (chk "challenge digest" (ac/auth-chal-hash-ok-p "c" (ac/auth-chal-hash "c")))
     (chk "identity hash is injective over the encoding" (not (equal (must "h1" (ac/auth-id-hash "ab" "c")) (must "h2" (ac/auth-id-hash "a" "bc")))))
-    (chk "empty identity components refused" (not (okp (ac/auth-id-hash "" "x"))))))
+    (chk "empty identity components refused" (not (ok-p (ac/auth-id-hash "" "x"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. The assurance table and GCRA lockout

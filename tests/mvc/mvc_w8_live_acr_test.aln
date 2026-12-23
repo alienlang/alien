@@ -40,15 +40,7 @@
 (import mvc.live_diff :as ld)
 (import mvc.live_registry :as lr)
 (import mvc.live :as live)
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
-
-;; True iff needle occurs in s.
-(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
-
-;; Sleep ms milliseconds cooperatively.
-(def- sleep-ms ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+(import mvc_test_kit :only (chk has-p sleep-ms count-of))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. A Live-only view: deflive with :deps, :services, :registry, :before, :guard and :tenant
@@ -247,10 +239,6 @@
 ;; SSE bytes read until they contain needle (at most n reads of up to 3 s).
 (def- read-until-has ((fd i64) (acc str) (needle str) (n i64)) -> str !io
   (if (or (has-p acc needle) (fx<= n 0)) acc (read-until-has fd (cat acc (http/http-read-until fd "\n\n" 3000)) needle (fx- n 1))))
-
-;; Occurrences of needle in s.
-(def- count-of ((s str) (needle str) (i i64) (n i64)) -> i64
-  (let ((j (string-find s needle i))) (if (fx< j 0) n (count-of s needle (fx+ j 1) (fx+ n 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. The H1 live probe (BootCell, live-ns, registry, mount, grant, SSE, event, guard, tenant, 64-op batch)

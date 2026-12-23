@@ -17,6 +17,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (ir-verify-file lane-check))
 
 ;; Alien program that exercises the full inline-scalar FFI chain under a single `!ffi` caller.
 (def- w5b-source () -> str
@@ -53,18 +54,6 @@
     "(def run-check () -> i64\n"
     "  (if (= (pure-caller 0) 0) 42 1))\n"))
 
-;; Compile src for one lane; return (rc out err) and whether `needle` appears in stdout.
-(def- w5b-lane ((src str) (bin str) (opt str) (target str) (prefix (list str)) (args (list str))
-                (needle str)) -> bool (!exec !io !fs-ro)
-  (let* ((compile (sh/exec-cmd (list "./build/alien" "--file" src opt "--target" target "--bin" bin) ""))
-         (run (if (and (= (at compile 0) 0) (sh/exec-p bin))
-                (sh/exec-cmd (append prefix (cons bin (append args '("--call" "run-check")))) "")
-                compile))
-         (ok (and (= (at run 0) 0) (s/contains (at run 1) needle))))
-    (print (cat (if ok "[PASS] " "[FAIL] ") target " " opt " " (str args)))
-    (if ok nil (print-err (cat (at run 1) (at run 2))))
-    ok))
-
 ;; Confirm that the emitted AIR-L carries the inline scalar FFI lowering, the canonical sandbox
 ;; probe, and at least one preserved `l.gt` pure predicate check.
 (def- w5b-air-check ((src str)) -> bool (!exec !io)
@@ -89,14 +78,6 @@
     (if ok nil (print-err (cat (at compile 1) (at compile 2))))
     ok))
 
-;; Confirm `alien-ir-verify --file` accepts the W5B source (default -O2 pipeline).
-(def- w5b-ir-verify ((src str)) -> bool (!exec !io)
-  (let* ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
-         (ok (= (at r 0) 0)))
-    (print (if ok "[PASS] alien-ir-verify --file" "[FAIL] alien-ir-verify --file"))
-    (if ok nil (print-err (cat (at r 1) (at r 2))))
-    ok))
-
 ;; Execute the native x86_64 lanes, AArch64 cross-check if qemu is available, and all GVN AIR-L checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (if (not (sh/exec-p "./build/alien"))
@@ -109,13 +90,13 @@
            (_ (write-file src (w5b-source)))
            (_2 (write-file cap-src (w5b-cap-src)))
            (air (w5b-air-check src))
-           (iv1 (w5b-ir-verify src))
-           (o1 (w5b-lane src bin "-O1" "x86_64-linux" nil nil "W5B_OK"))
-           (o2 (w5b-lane src bin "-O2" "x86_64-linux" nil nil "W5B_OK"))
-           (gc (w5b-lane src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W5B_OK"))
+           (iv1 (ir-verify-file src))
+           (o1 (lane-check src bin "-O1" "x86_64-linux" nil nil "W5B_OK"))
+           (o2 (lane-check src bin "-O2" "x86_64-linux" nil nil "W5B_OK"))
+           (gc (lane-check src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W5B_OK"))
            (cap (w5b-cap-check cap-src cap-bin))
            (qemu (sh/which "qemu-aarch64"))
-           (a64 (if qemu (w5b-lane src bin "-O2" "aarch64-linux" (list qemu) nil "W5B_OK")
+           (a64 (if qemu (lane-check src bin "-O2" "aarch64-linux" (list qemu) nil "W5B_OK")
                   (progn (print "[SKIP] AArch64 runtime parity: qemu-aarch64 not found") t))))
       (sh/rm-rf tmp)
       (if (and air iv1 o1 o2 gc cap a64) 0 1))))

@@ -5,12 +5,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Print PASS or FAIL for one check and return 0 on pass or 1 on failure.
-(def- report ((ok bool) (label str) (detail str)) -> i64 (!io)
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import mt_test_helpers :only (report))
 
 ;; Verify Wasm32 cold-safepoint shrink-wrapping + nogc acyclic elision under Node (GC soak + recursion guard + parity).
 (def- test-wasm-frames ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)

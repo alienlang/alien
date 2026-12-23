@@ -7,6 +7,9 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import runner_fixtures :only (safe-home-glob))
+(import mt_test_helpers :only (a64-inst a64-reg-token count-lines-with find-env-file-path-or-fallback norm-hex0
+                               sym-address sym-row symbol-body))
 
 ;; Report a passing check or fail at the first distinct invariant.
 (def- alf-check ((name str) (ok bool)) -> bool !io
@@ -19,14 +22,6 @@
   (let ((r (sys-exec argv "")))
     (if (fx= (at r 0) 0) (at r 1)
       (error (cat "command failed: " (str argv) "\n" (at r 1) (at r 2))))))
-
-;; Find an optional executable via an override, PATH, or an absolute fallback.
-(def- alf-tool ((env str) (name str) (fallback str)) -> (? str) (!fs-ro !exec)
-  (let* ((v (sh/getenv env)) (p (sh/which name)))
-    (cond ((and (stringp v) (sh/file-p v)) v)
-          ((stringp p) p)
-          ((and (fx> (len fallback) 0) (sh/file-p fallback)) fallback)
-          (t nil))))
 
 ;; Build leaf, branching, narrow-scalar, and deliberate slow-path controls.
 (def- alf-source () -> str
@@ -59,33 +54,9 @@
     "(export-c \"gen_fail\" fail ((x i64)) -> i64)\n"
     "(export-c \"gen_nested\" nested () -> i64)\n"))
 
-;; Exported names need not be the disassembler's chosen aliases (Mach-O names
-;; local text symbols l_xa_*); resolve them through the symbol table address.
-(def- alf-sym-address ((rows (list str)) (sym str)) -> (? str)
-  (cond
-    ((null rows) nil)
-    ((s/ends-with (s/trim (car rows)) (cat " " sym)) (car (s/split-ws (car rows))))
-    (t (alf-sym-address (cdr rows) sym))))
-
-;; Return the lines immediately after the symbol's address header.
-(def- alf-symbol-body ((rows (list str)) (addr str)) -> (list str)
-  (cond
-    ((null rows) nil)
-    ((s/starts-with (car rows) (cat addr " <")) (cdr rows))
-    (t (alf-symbol-body (cdr rows) addr))))
-
-;; Skip comments, labels and relocation rows; return the instruction mnemonic
-;; and operands from an LLVM disassembly line, or nil.
-(def- alf-inst ((line str)) -> (list str)
-  (let* ((ts (s/split-ws line)) (a (car ts)) (op (nth 1 ts)))
-    (if (and (stringp a) (stringp op) (s/ends-with a ":")
-             (not (s/starts-with op "ARM64_RELOC_")) (not (s/starts-with op "R_AARCH64_")))
-      (cdr ts)
-      nil)))
-
 ;; The general trampoline begins with a stack subtraction, even for void.
 (def- alf-slow-start ((line str)) -> bool
-  (let ((i (alf-inst line)))
+  (let ((i (a64-inst line)))
     (and (equal (car i) "sub") (equal (nth 1 i) "sp,") (equal (nth 2 i) "sp,"))))
 
 ;; Retain all branches/returns in a fast prefix, not just the first return's
@@ -96,65 +67,57 @@
     ((alf-slow-start (car rows)) (reverse acc))
     (t (alf-prefix (cdr rows) (fx- fuel 1) (cons (car rows) acc)))))
 
-;; Count lines containing a relocation type or instruction marker.
-(def- alf-count ((rows (list str)) (needle str) (n i64)) -> i64
-  (if (null rows) n (alf-count (cdr rows) needle (if (s/contains (car rows) needle) (fx+ n 1) n))))
-
 ;; Count instruction mnemonics independently of objdump's column spacing.
 (def- alf-op-count ((rows (list str)) (op str) (n i64)) -> i64
-  (if (null rows) n (alf-op-count (cdr rows) op (if (equal (car (alf-inst (car rows))) op) (fx+ n 1) n))))
-
-;; Strip AArch64 memory operand punctuation while retaining an exact register token.
-(def- alf-reg-token ((tok str)) -> str
-  (s/replace-all (s/replace-all (s/replace-all (s/replace-all tok "[" "") "]" "") "," "") "!" ""))
+  (if (null rows) n (alf-op-count (cdr rows) op (if (equal (car (a64-inst (car rows))) op) (fx+ n 1) n))))
 
 ;; Find a register as a complete operand, excluding comments and numeric PCs.
 (def- alf-bad-reg ((args (list str)) (bad (list str))) -> bool
   (cond
     ((or (null args) (s/starts-with (car args) "//") (s/starts-with (car args) ";")) nil)
-    ((member (alf-reg-token (car args)) bad) t)
+    ((member (a64-reg-token (car args)) bad) t)
     (t (alf-bad-reg (cdr args) bad))))
 
 ;; Audit forbidden instructions and registers for an entry or complete image.
 (def- alf-clean ((rows (list str)) (ops (list str)) (regs (list str))) -> bool
   (or (null rows)
-      (let ((i (alf-inst (car rows))))
+      (let ((i (a64-inst (car rows))))
         (and (not (member (car i) ops)) (not (alf-bad-reg (cdr i) regs)) (alf-clean (cdr rows) ops regs)))))
 
 ;; Collect exactly the guard/acquire shape for leaves and the frame prologue for
 ;; controls. In Mach-O the page pair must refer directly to local storage.
 (def- alf-symbol ((sym str) (table (list str)) (rows (list str)) (apple bool) (leaf bool)) -> bool !io
-  (let* ((addr (alf-sym-address table (if apple (cat "_" sym) sym)))
-         (body (if (null addr) nil (alf-symbol-body rows addr)))
+  (let* ((addr (sym-address table (if apple (cat "_" sym) sym)))
+         (body (if (null addr) nil (symbol-body rows addr)))
          (pre (if leaf (alf-prefix body 250 nil) nil)))
     (alf-check sym
       (and (pairp body)
            (if (not leaf) (alf-slow-start (car body))
-             (and (pairp pre) (equal (car (alf-inst (car pre))) "adrp")
+             (and (pairp pre) (equal (car (a64-inst (car pre))) "adrp")
                   (fx= (alf-op-count pre "ldar" 0) 1)
                   (fx= (alf-op-count pre "ldarb" 0) 0)
                   (fx> (alf-op-count pre "ret" 0) 0)
                   (alf-clean pre '("svc" "brk" "bl" "blr" "br" "str" "strb" "stur" "stp" "stlr" "ldp" "mrs" "msr" "sdiv" "udiv")
                     '("sp" "wsp" "x16" "x17" "x18" "w18" "x19" "x20" "x21" "x22" "x23" "x24" "x25" "x26" "x27" "x28" "x29" "x30"))
                   (if apple
-                    (and (fx>= (alf-count pre "ARM64_RELOC_PAGE21" 0) 1)
-                         (fx= (alf-count pre "ARM64_RELOC_PAGE21" 0) (alf-count pre "ARM64_RELOC_PAGEOFF12" 0))
-                         (fx= (alf-count pre "ARM64_RELOC_GOT" 0) 0))
-                    (and (fx>= (alf-count pre "R_AARCH64_ADR_PREL_PG_HI21" 0) 1)
-                         (fx>= (alf-count pre "R_AARCH64_ADD_ABS_LO12_NC" 0) 1)))))))))
+                    (and (fx>= (count-lines-with pre "ARM64_RELOC_PAGE21" 0) 1)
+                         (fx= (count-lines-with pre "ARM64_RELOC_PAGE21" 0) (count-lines-with pre "ARM64_RELOC_PAGEOFF12" 0))
+                         (fx= (count-lines-with pre "ARM64_RELOC_GOT" 0) 0))
+                    (and (fx>= (count-lines-with pre "R_AARCH64_ADR_PREL_PG_HI21" 0) 1)
+                         (fx>= (count-lines-with pre "R_AARCH64_ADD_ABS_LO12_NC" 0) 1)))))))))
 
 ;; Wave 4A-1 Tier-2 leaf (BigInt promotion and witnessed division bail before any effect): frameless guard (1 folded
 ;; ldar on rt_lib_leaf_gate), then either a frameless register-save fast body (0 stp before the slow trampoline's
 ;; `sub sp, sp`) or an fp-first framed body (`stp x29, x30; mov x29, sp; sub sp, sp`), a `ret`, and a bailout `b`
 ;; to the general trampoline; no call, svc, brk, or TC register.
 (def- alf-t2-symbol ((sym str) (table (list str)) (rows (list str)) (apple bool)) -> bool !io
-  (let* ((addr (alf-sym-address table (if apple (cat "_" sym) sym)))
-         (body (if (null addr) nil (alf-symbol-body rows addr)))
+  (let* ((addr (sym-address table (if apple (cat "_" sym) sym)))
+         (body (if (null addr) nil (symbol-body rows addr)))
          (pre1 (alf-prefix-n body 300 1 nil))
          (fl-p (and (pairp pre1) (fx= (alf-op-count pre1 "stp" 0) 0)))
          (pre (if fl-p pre1 (alf-prefix-n body 300 2 nil))))
     (alf-check (cat "tier2 " sym)
-      (and (pairp pre) (equal (car (alf-inst (car pre))) "adrp")
+      (and (pairp pre) (equal (car (a64-inst (car pre))) "adrp")
            (fx= (alf-op-count pre "ldar" 0) 1) (fx= (alf-op-count pre "ldarb" 0) 0)
            (fx= (alf-op-count pre "stp" 0) (if fl-p 0 1))
            (fx> (alf-op-count pre "ret" 0) 0) (fx> (alf-op-count pre "b" 0) 0)
@@ -173,15 +136,15 @@
 ;; (zero redundant `sub sp, sp, #0x0`), `[x29, #0x10]` load, and `ret` before the general trampoline's `sub sp, sp`;
 ;; no call, svc, brk, or TC register.
 (def- alf-stk-symbol ((sym str) (table (list str)) (rows (list str)) (apple bool)) -> bool !io
-  (let* ((addr (alf-sym-address table (if apple (cat "_" sym) sym)))
-         (body (if (null addr) nil (alf-symbol-body rows addr)))
+  (let* ((addr (sym-address table (if apple (cat "_" sym) sym)))
+         (body (if (null addr) nil (symbol-body rows addr)))
          (pre (alf-prefix body 300 nil)))
     (alf-check (cat "w4a3-stack " sym)
-      (and (pairp pre) (equal (car (alf-inst (car pre))) "adrp")
+      (and (pairp pre) (equal (car (a64-inst (car pre))) "adrp")
            (fx= (alf-op-count pre "ldar" 0) 1) (fx= (alf-op-count pre "ldarb" 0) 0)
            (fx= (alf-op-count pre "stp" 0) 1) (fx> (alf-op-count pre "ret" 0) 0)
-           (fx> (alf-count pre "[x29, #0x10]" 0) 0)
-           (fx= (alf-count pre "sp, sp, #0x0" 0) 0)
+           (fx> (count-lines-with pre "[x29, #0x10]" 0) 0)
+           (fx= (count-lines-with pre "sp, sp, #0x0" 0) 0)
            (alf-clean pre '("svc" "brk" "bl" "blr" "br" "mrs" "msr") '("x18" "w18" "x28"))))))
 
 ;; Audit each Tier-2 symbol.
@@ -193,15 +156,12 @@
   (or (null syms)
       (and (alf-symbol (car syms) table rows apple leaf) (alf-symbols (cdr syms) table rows apple leaf))))
 
-;; Normalize a lowercase hex address token (strip optional `:` suffix, `0x` prefix, and leading zeros).
-(def- alf-norm-hex0 ((s str)) -> str
-  (if (and (fx> (len s) 1) (s/starts-with s "0")) (alf-norm-hex0 (sub s 1 (len s))) s))
-
+;; Normalize an objdump hex address token (trim, drop `:` and `0x`, strip leading zeros).
 (def- alf-norm-hex ((tok str)) -> str
   (let* ((s0 (s/trim tok))
          (s1 (if (s/ends-with s0 ":") (sub s0 0 (fx- (len s0) 1)) s0))
          (s2 (if (s/starts-with s1 "0x") (sub s1 2 (len s1)) s1)))
-    (alf-norm-hex0 s2)))
+    (norm-hex0 s2)))
 
 ;; Extract branch target address from AArch64 instruction tokens (token immediately before `<...>` or last non-comment token).
 (def- alf-br-tgt ((toks (list str)) (prev str)) -> str
@@ -213,7 +173,7 @@
 
 ;; Parse an AArch64 GPR token (`x0..x30`, `w0..w30` -> `0..30`, `xzr`/`wzr` -> `31`, else `-1`).
 (def- alf-a64-reg-num ((tok str)) -> i64
-  (let ((t0 (alf-reg-token tok)))
+  (let ((t0 (a64-reg-token tok)))
     (cond
       ((or (equal t0 "xzr") (equal t0 "wzr")) 31)
       ((and (fx>= (len t0) 2) (or (s/starts-with t0 "x") (s/starts-with t0 "w")))
@@ -223,7 +183,7 @@
 
 ;; Parse a full 64-bit AArch64 GPR token (`x0..x30` -> `0..30`, else `-1`; rejects 32-bit `w*` subregisters).
 (def- alf-a64-xreg-num ((tok str)) -> i64
-  (let ((t0 (alf-reg-token tok)))
+  (let ((t0 (a64-reg-token tok)))
     (if (and (fx>= (len t0) 2) (s/starts-with t0 "x") (not (equal t0 "xzr")))
       (let ((n (s/parse-int-strict (sub t0 1 (len t0)))))
         (if (and (not (null n)) (fx>= n 0) (fx<= n 30)) n -1))
@@ -291,15 +251,9 @@
       (s/starts-with (nth k inst) "//")
       (s/starts-with (nth k inst) ";")))
 
-;; Extract accepted AArch64 ELF relocation target strings for `sym` from `llvm-objdump -t` output.
-(def- alf-sym-row ((rows (list str)) (sym str)) -> (? str)
-  (cond
-    ((null rows) nil)
-    ((s/ends-with (s/trim (car rows)) (cat " " sym)) (car rows))
-    (t (alf-sym-row (cdr rows) sym))))
-
+;; Accepted AArch64 relocation spellings for data symbol `sym`: the bare name plus any section+offset form.
 (def- alf-a64-sym-relocs ((table (list str)) (sym str)) -> (list str)
-  (let ((row (alf-sym-row table sym)))
+  (let ((row (sym-row table sym)))
     (if (null row)
       (list sym)
       (let* ((off (alf-norm-hex (car (s/split-ws (s/trim row)))))
@@ -446,7 +400,7 @@
 
 ;; Compute effect of an AArch64 instruction on `x0`/`w0` (arg0) or `x1`/`w1` (arg1), tightening 3-operand `orr`.
 (def- alf-a64-reg-act ((op str) (inst (list str)) (is-x1 bool)) -> str
-  (let* ((d (if (pairp (cdr inst)) (alf-reg-token (nth 1 inst)) ""))
+  (let* ((d (if (pairp (cdr inst)) (a64-reg-token (nth 1 inst)) ""))
          (v (if (fx>= (len inst) 3) (s/replace-all (nth 2 inst) "," "") ""))
          (v2 (if (fx>= (len inst) 4) (s/replace-all (nth 3 inst) "," "") ""))
          (mine (if is-x1 (or (equal d "x1") (equal d "w1")) (or (equal d "x0") (equal d "w0")))))
@@ -494,7 +448,7 @@
         ((and (fx>= (len ts) 3) (s/starts-with (nth 1 ts) "R_AARCH64_"))
          (alf-parse-init-err (cdr rows) idx (alf-attach-reloc insm idx (nth 1 ts) (nth 2 ts)) pcm u-cnt seen-cbr pre-cbr-bad))
         (t
-         (let ((inst (alf-inst ln)))
+         (let ((inst (a64-inst ln)))
            (if (null inst)
              (alf-parse-init-err (cdr rows) idx insm pcm u-cnt seen-cbr pre-cbr-bad)
              (let* ((pc (alf-norm-hex (car (s/split-ws ln))))
@@ -597,15 +551,15 @@
     (t
      (let* ((ln (car rows))
             (has-rel (or (s/contains ln "R_AARCH64_") (s/contains ln "ARM64_RELOC_")))
-            (inst (if has-rel nil (alf-inst ln))))
+            (inst (if has-rel nil (a64-inst ln))))
        (cond
          (has-rel nil)
          ((null inst) (alf-pro-body-safe-p (cdr rows) seen-ret sp-off fp-off))
          (seen-ret nil)
          (t
           (let* ((op (car inst))
-                 (dst (if (pairp (cdr inst)) (alf-reg-token (nth 1 inst)) ""))
-                 (s1 (if (fx>= (len inst) 3) (alf-reg-token (nth 2 inst)) "")))
+                 (dst (if (pairp (cdr inst)) (a64-reg-token (nth 1 inst)) ""))
+                 (s1 (if (fx>= (len inst) 3) (a64-reg-token (nth 2 inst)) "")))
             (cond
               ((equal op "ret")
                (if (and (fx<= sp-off -16) (fx= (fxand sp-off 15) 0)
@@ -664,16 +618,16 @@
   (if (or (fx> idx 2) (null body) (s/contains (car body) ">:"))
     acc
     (let* ((ln (car body))
-           (inst (alf-inst ln)))
+           (inst (a64-inst ln)))
       (if (null inst)
         (alf-collect-safe-pros (cdr body) idx table rows acc)
         (let ((sym (if (equal (car inst) "bl") (alf-pro-sym-name ln) "")))
           (if (or (equal sym "") (has acc sym))
             (alf-collect-safe-pros (cdr body) (fx+ idx 1) table rows acc)
-            (let ((addr (alf-sym-address table sym)))
+            (let ((addr (sym-address table sym)))
               (if (null addr)
                 (alf-collect-safe-pros (cdr body) (fx+ idx 1) table rows (put acc sym ""))
-                (let* ((pbody (alf-symbol-body rows addr))
+                (let* ((pbody (symbol-body rows addr))
                        (safe (and (pairp pbody) (alf-pro-body-safe-p pbody nil 0 1))))
                   (alf-collect-safe-pros (cdr body) (fx+ idx 1) table rows
                     (put acc sym (if safe (alf-norm-hex addr) ""))))))))))))
@@ -687,8 +641,8 @@
     (let* ((ins (get insns i))
            (op (nth 5 ins))
            (inst (nth 6 ins))
-           (dst (if (pairp (cdr inst)) (alf-reg-token (nth 1 inst)) ""))
-           (s1 (if (fx>= (len inst) 3) (alf-reg-token (nth 2 inst)) "")))
+           (dst (if (pairp (cdr inst)) (a64-reg-token (nth 1 inst)) ""))
+           (s1 (if (fx>= (len inst) 3) (a64-reg-token (nth 2 inst)) "")))
       (cond
         ((equal op "nop") (alf-entry-lr15-p insns (fx+ i 1) lim lr15))
         ((and (equal op "mov") (fx= (len inst) 3) (equal dst "x15") (equal s1 "x30"))
@@ -983,7 +937,7 @@
   (if (or (null rows) (and (not done) (s/contains (car rows) ">:")))
     (cons done (append (reverse acc) rows))
     (let* ((ln (car rows))
-           (inst (if done nil (alf-inst ln))))
+           (inst (if done nil (a64-inst ln))))
       (if (null inst)
         (alf-inject-a64-trunc32 (cdr rows) done (cons ln acc))
         (let* ((op (car inst))
@@ -1000,11 +954,12 @@
               (alf-inject-a64-trunc32 (cdr rows) t (cons st-ln (cons trunc-ln acc))))
             (alf-inject-a64-trunc32 (cdr rows) nil (cons ln acc))))))))
 
+;; Check rt_lib_set_init_err gates before writing the init error buffer and rejects 32-bit truncation (ELF only).
 (def- alf-init-err-order ((table (list str)) (rows (list str)) (apple bool)) -> bool !io
   (if apple
     t
-    (let* ((addr (alf-sym-address table "rt_lib_set_init_err"))
-           (body (if (null addr) nil (alf-symbol-body rows addr)))
+    (let* ((addr (sym-address table "rt_lib_set_init_err"))
+           (body (if (null addr) nil (symbol-body rows addr)))
            (eb-relocs (alf-a64-sym-relocs table "rt_lib_init_errbuf"))
            (pro-ok (if (pairp body) (alf-collect-safe-pros body 0 table rows (map)) (map)))
            (ok (and (pairp body) (alf-scan-init-err body eb-relocs pro-ok)))
@@ -1105,11 +1060,11 @@
 
 ;; Compile/link the optional freestanding host and run it under qemu-aarch64.
 (def- alf-live (dir obj) (!io !fs !fs-ro !exec !try)
-  (let* ((clang (alf-tool "CLANG" "clang" "/usr/bin/clang"))
-         (objcopy (let ((lo (alf-tool "LLVM_OBJCOPY" "llvm-objcopy" "/opt/llvm/bin/llvm-objcopy")))
+  (let* ((clang (find-env-file-path-or-fallback "CLANG" "clang" "/usr/bin/clang"))
+         (objcopy (let ((lo (find-env-file-path-or-fallback "LLVM_OBJCOPY" "llvm-objcopy" "/opt/llvm/bin/llvm-objcopy")))
                     (if (null lo) (sh/which "objcopy") lo)))
-         (bundled (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") ""))
-         (lld (alf-tool "LLD" "ld.lld" (at bundled 1)))
+         (bundled (safe-home-glob (list ".local/opt/*/bin/ld.lld")))
+         (lld (find-env-file-path-or-fallback "LLD" "ld.lld" (if (null bundled) "" bundled)))
          (qemu (sh/find-qemu-aarch64))
          (limit (sh/which "timeout")))
     (cond
@@ -1149,7 +1104,7 @@
          (alien (cat (sh/abs-path build) "/alien"))
          (comp (cat alien "-compiler"))
          (dir (sh/mktemp-dir "a64-exportc-leaf"))
-         (od (alf-tool "LLVM_OBJDUMP" "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
+         (od (find-env-file-path-or-fallback "LLVM_OBJDUMP" "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
          (src (cat dir "/leaf.aln")))
     (alf-check "native compiler and CLI available" (and (sh/file-p alien) (sh/file-p comp)))
     (alf-check "dual-proof mutation selftest" (s/contains (alf-run (list (tk/resolve-selftest-compiler) "--call" "xa-be-a64-leaf-selftest")) "OK "))

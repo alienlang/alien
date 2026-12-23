@@ -5,12 +5,7 @@
 
 ;; Trim trailing CR/LF characters from stdout.
 (import testkit :as tk)
-
-(def- p4w-trim ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
-      (p4w-trim (sub s 0 (- n 1)))
-      s)))
+(import runner_fixtures :only (count-substr-from trim-trailing-crlf llvm-bin-or-home))
 
 ;; Run a command via sys-exec and return stdout or raise an error with stderr.
 (def- p4w-exec-ok ((label str) (argv (list str))) -> str !exec
@@ -22,13 +17,9 @@
       out
       (error (cat "p4_wasm_quotes_dwarf_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
 
-;; Discover a host binary via PATH, /opt/llvm/bin, or $HOME/bin without hardcoded user paths.
-(def- p4w-find-bin ((name str)) -> str !exec
-  (let* ((cmd (cat "command -v " name " 2>/dev/null || "
-                   "([ -x \"/opt/llvm/bin/" name "\" ] && printf '%s' \"/opt/llvm/bin/" name "\") || "
-                   "([ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\") || true"))
-         (p (sys-exec (list "sh" "-c" cmd) "")))
-    (p4w-trim (at p 1))))
+;; Discover a host binary via PATH, /opt/llvm/bin, or a vetted $HOME/bin without hardcoded user paths.
+(def- p4w-find-bin ((name str)) -> str (!fs-ro !exec)
+  (llvm-bin-or-home name))
 
 ;; Build a comma/space-separated quoted integer sequence `i..n-1`.
 (def- p4w-iota-str ((i i64) (n i64) (acc (list str))) -> str
@@ -260,11 +251,6 @@
     0
     (error (cat "p4_wasm_quotes_dwarf_test: " label " missing '" needle "'"))))
 
-;; Count non-overlapping occurrences of `needle` in `haystack`.
-(def- p4w-count-occ ((haystack str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find haystack needle pos)))
-    (if (< i 0) acc (p4w-count-occ haystack needle (+ i (len needle)) (+ acc 1)))))
-
 ;; Verify `needle` does NOT appear in `haystack`.
 (def- p4w-must-not-contain ((label str) (haystack str) (needle str)) -> i64
   (if (< (string-find haystack needle 0) 0)
@@ -284,7 +270,7 @@
     (p4w-must-contain "verify o2" v2 "No errors.")
     (p4w-must-contain "verify compact" v3 "No errors.")
     ;; M2: strictly user functions only (3 subprograms: step-val, sum-down, main; 0 runtime/stub/wrapper duplicates)
-    (let ((nsub (p4w-count-occ di "DW_TAG_subprogram" 0 0)))
+    (let ((nsub (count-substr-from di "DW_TAG_subprogram" 0 0)))
       (if (= nsub 3) 0 (error (cat "p4_wasm_quotes_dwarf_test: expected 3 user subprograms, got " (str nsub)))))
     (p4w-must-contain "debug-info step-val" di "\"step-val\"")
     (p4w-must-contain "debug-info sum-down" di "\"sum-down\"")
@@ -365,7 +351,7 @@
         (dwarfdump (p4w-find-bin "llvm-dwarfdump")))
     (if (= (len node-bin) 0)
       (progn (print "[SKIP] p4_wasm_quotes_dwarf_test: node not found") 0)
-      (let ((dir (p4w-trim (p4w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/p4_wasm_qd.XXXXXX")))))
+      (let ((dir (trim-trailing-crlf (p4w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/p4_wasm_qd.XXXXXX")))))
         (p4w-run dir node-bin bun-bin dwarfdump)
         (sys-exec (list "rm" "-rf" dir) "")
         (print "p4_wasm_quotes_dwarf_test: ALL PASS")

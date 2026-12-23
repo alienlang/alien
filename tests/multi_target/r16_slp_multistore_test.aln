@@ -16,21 +16,7 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import mt_test_helpers :only (air-fn-slice count-of env-or join-path report))
 
 ;; Runs a compiler `--call` self-test and checks that its printed result starts with `(t `.
 (def- check-call ((comp str) (fn-name str)) -> i64 (!io !exec)
@@ -38,23 +24,10 @@
          (out (s/rstrip-nl (at r 1))))
     (report (and (fx= (at r 0) 0) (s/starts-with out "(t ")) fn-name (s/trunc out 400 "..."))))
 
-;; Text of the AIR-L function `name` (from its header to the next function header), or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0)
-      ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
-
-;; Number of occurrences of `pat` in `txt` from index `i`.
-(def- count-of ((txt str) (pat str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find txt pat i)))
-    (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
-
 ;; Checks the vector-store count of kernel `name` across expected arms (`1 + want256 + want512`), exact `lv-avx2` and
 ;; `lv-avx512` select counts, and NaN self-test when `nan` holds.
 (def- check-fn ((air str) (name str) (stores i64) (want256 i64) (want512 i64) (nan bool)) -> i64 !io
-  (let* ((ft (func-text air name))
+  (let* ((ft (air-fn-slice air name))
          (vs (count-of ft "(v.store " 0 0))
          (sel (count-of ft "(attrs lv-avx2)" 0 0))
          (sel512 (count-of ft "(attrs lv-avx512)" 0 0))

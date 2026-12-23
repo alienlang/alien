@@ -17,6 +17,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (safe-home-glob))
+(import mt_test_helpers :only (cstr env-file-or find-env-path-or-fallback find-qemu-usr-local rd-u16 rd-u32 rd-u64))
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- u32a-check ((label str) (ok bool)) -> bool !io
@@ -24,41 +26,14 @@
     (progn (print (cat "[PASS] " label)) t)
     (error (cat "[FAIL] " label))))
 
-;; Resolve a repo-relative build binary, honoring an environment variable override.
-(def- u32a-bin ((env str) (rel str)) -> str (!fs-ro !exec)
-  (let ((v (sh/getenv env)))
-    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
-
-;; Locate an optional tool from `env`, `PATH`, or a fallback path.
-(def- u32a-find-tool ((env str) (name str) (fallback str)) -> (? str) (!fs-ro !exec)
-  (let* ((ev (sh/getenv env))
-         (w (sh/which name)))
-    (cond
-      ((and (stringp ev) (fx> (len ev) 0) (sh/exec-p ev)) ev)
-      ((and (stringp w) (sh/exec-p w)) w)
-      ((and (fx> (len fallback) 0) (sh/exec-p fallback)) fallback)
-      (t nil))))
-
 ;; Locate `ld.lld` across $LLD, PATH, $HOME/.local/opt, rustup, and elan toolchains.
 (def- u32a-find-lld () -> (? str) (!fs-ro !exec)
-  (let ((direct (u32a-find-tool "LLD" "ld.lld" "/usr/bin/ld.lld")))
+  (let ((direct (find-env-path-or-fallback "LLD" "ld.lld" "/usr/bin/ld.lld")))
     (if (not (null direct))
       direct
-      (let* ((cmd "for f in \"$HOME\"/.local/opt/*/bin/ld.lld \"$HOME\"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/ld.lld \"$HOME\"/.elan/toolchains/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done")
-             (r (sys-exec (list "/bin/sh" "-c" cmd) ""))
-             (p (if (fx= (at r 0) 0) (at r 1) "")))
-        (if (and (fx> (len p) 0) (sh/exec-p p)) p nil)))))
-
-;; Locate qemu-aarch64 via PATH, /usr/local/bin, or $HOME/bin.
-(def- u32a-find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((w (sh/which "qemu-aarch64"))
-         (home (sh/getenv-or "HOME" ""))
-         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
-    (cond
-      ((and (stringp w) (sh/exec-p w)) w)
-      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
-      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
-      (t nil))))
+      (safe-home-glob
+        (list ".local/opt/*/bin/ld.lld" ".rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/ld.lld"
+              ".elan/toolchains/*/bin/ld.lld")))))
 
 ;; Run command expecting exit code 0, returning combined stdout/stderr.
 (def- u32a-ok ((label str) (argv (list str))) -> str (!io !exec)
@@ -83,20 +58,6 @@
     (if (or (fx= rc -5) (fx= rc 133))
       (u32a-check label t)
       (error (cat "[FAIL] " label ": expected SIGTRAP (rc=-5 or 133), got rc=" (str rc))))))
-
-;; Read little-endian unsigned 16/32/64-bit integers from binary string `b` at offset `p`.
-(def- rd-u16 ((b str) (p i64)) -> i64
-  (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
-(def- rd-u32 ((b str) (p i64)) -> i64
-  (fxor (rd-u16 b p) (fxshl (rd-u16 b (fx+ p 2)) 16)))
-(def- rd-u64 ((b str) (p i64)) -> i64
-  (+ (rd-u32 b p) (* (rd-u32 b (fx+ p 4)) 4294967296)))
-
-;; Read NUL-terminated ASCII string from `b` starting at `p` bounded by `lim`.
-(def- rd-cstr-end ((b str) (p i64) (lim i64)) -> i64
-  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (rd-cstr-end b (fx+ p 1) lim))))
-(def- rd-cstr ((b str) (p i64) (lim i64)) -> str
-  (if (or (fx< p 0) (fx>= p lim)) "" (sub b p (rd-cstr-end b p lim))))
 
 ;; ---------------------------------------------------------------------------
 ;; AArch64 Machine-Code Word Audit (LSE / LL-SC / LDAR-STLR / mvn w / 0 x18 & x28)
@@ -158,7 +119,7 @@
   (if (fx>= i shnum)
     nil
     (let* ((p (fx+ shoff (fx* i shentsz)))
-           (nm (rd-cstr b (fx+ str-off (rd-u32 b p)) (fx+ str-off str-sz))))
+           (nm (cstr b (fx+ str-off (rd-u32 b p)) (fx+ str-off str-sz))))
       (if (equal nm ".text")
         (cons (rd-u64 b (fx+ p 24)) (rd-u64 b (fx+ p 32)))
         (elf64-find-text-loop b shoff shentsz shnum str-off str-sz (fx+ i 1))))))
@@ -181,8 +142,8 @@
 (def- macho-find-text-sec ((b str) (pos i64) (rem i64)) -> (? (pair i64 i64))
   (cond
     ((fx<= rem 0) nil)
-    ((and (equal (rd-cstr b pos (fx+ pos 16)) "__text")
-          (equal (rd-cstr b (fx+ pos 16) (fx+ pos 32)) "__TEXT"))
+    ((and (equal (cstr b pos (fx+ pos 16)) "__text")
+          (equal (cstr b (fx+ pos 16) (fx+ pos 32)) "__TEXT"))
      (cons (rd-u32 b (fx+ pos 48)) (rd-u64 b (fx+ pos 40))))
     (t (macho-find-text-sec b (fx+ pos 80) (fx- rem 1)))))
 
@@ -207,7 +168,7 @@
            (strx (rd-u32 b p))
            (nty (byte b (fx+ p 4)))
            (nsect (byte b (fx+ p 5)))
-           (nm (rd-cstr b (fx+ stroff strx) (fx+ stroff strsz)))
+           (nm (cstr b (fx+ stroff strx) (fx+ stroff strsz)))
            (is-und (and (fx= (fxand nty 14) 0) (fx= nsect 0)))
            (is-def (and (fx= (fxand nty 14) 14) (fx> nsect 0))))
       (macho-scan-syms b symoff nsyms stroff strsz (fx+ i 1)
@@ -852,12 +813,12 @@
 
 ;; Entrypoint: execute all Typed Alien-S u32 atomics verification suites inside a private temp dir.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let ((alien (u32a-bin "ALIEN_BIN" "build/alien"))
-        (irv (u32a-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
-        (comp (u32a-bin "ALIEN_COMPILER" "build/alien-compiler"))
-        (clang (u32a-find-tool "CLANG" "clang" "/usr/bin/clang"))
+  (let ((alien (env-file-or "ALIEN_BIN" "build/alien"))
+        (irv (env-file-or "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
+        (comp (env-file-or "ALIEN_COMPILER" "build/alien-compiler"))
+        (clang (find-env-path-or-fallback "CLANG" "clang" "/usr/bin/clang"))
         (lld (u32a-find-lld))
-        (qemu (u32a-find-qemu)))
+        (qemu (find-qemu-usr-local)))
     (sh/with-temp-dir "alien-s-u32-atomics"
       (lambda (wd)
         (let ((src (cat wd "/u32a_mod.aln")))

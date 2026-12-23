@@ -21,14 +21,7 @@
 (import mvc.migrate :as mig)
 (import mvc.model :as mdl)
 (import mvc.cache_repo :as cr)
-
-;; Assert condition with descriptive failure label.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Sleep ms milliseconds cooperatively.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
+(import mvc_test_kit :only (chk sleep-ms))
 
 ;; Fixed 32-byte salts for deterministic shard placement and migration tests.
 (def- salt-a () -> str "0123456789abcdef0123456789abcdef")

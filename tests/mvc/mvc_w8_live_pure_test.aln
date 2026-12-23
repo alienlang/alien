@@ -23,20 +23,7 @@
 (import mvc.router :as rt)
 (import mvc.live_core :as lc)
 (import mvc.live_diff :as ld)
-
-;; Fail loudly with a descriptive message if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Unwrap an Ok or fail with the label.
-(def- (must a b) ((label str) (r (res/Result a b))) -> a
-  (match r ((res/Ok v) v) ((res/Err _) (error (cat "FAIL: " label)))))
-
-;; True iff r is Ok.
-(def- (ok-p a b) ((r (res/Result a b))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
-
-;; True iff needle occurs in s.
-(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+(import mvc_test_kit :only (chk has-p count-of ok-p must-quiet))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Grammar: the slot-body scan
@@ -232,10 +219,6 @@
          (chk "no eval, Function or DOMParser" (not (or (has-p js "eval") (has-p js "Function(") (has-p js "DOMParser") (has-p js "outerHTML")
                                                        (has-p js "insertAdjacentHTML") (has-p (lc/live-client-ev-js) "eval")))))))
 
-;; Occurrences of needle in s from i.
-(def- count-of ((s str) (needle str) (i i64) (n i64)) -> i64
-  (let ((j (string-find s needle i))) (if (fx< j 0) n (count-of s needle (fx+ j 1) (fx+ n 1)))))
-
 ;; ---------------------------------------------------------------------------
 ;; 3. Trees: limits, structural ids, rendering
 ;; ---------------------------------------------------------------------------
@@ -262,7 +245,7 @@
           (lc/make-liveactionspec "neg" (list (cons "n" (lc/LInt -9007199254740991 0)))))))
 
 ;; Snapshot of a tree at the maximum render cap.
-(def- snap ((t0 lc/LiveTree)) -> lc/LiveSnap (must "snapshot" (lc/live-snapshot t0 (schema) 262144)))
+(def- snap ((t0 lc/LiveTree)) -> lc/LiveSnap (must-quiet "snapshot" (lc/live-snapshot t0 (schema) 262144)))
 
 ;; True iff the tree is refused.
 (def- bad-tree ((t0 lc/LiveTree)) -> bool (not (ok-p (lc/live-snapshot t0 (schema) 262144))))
@@ -614,11 +597,11 @@
   (let* ((key (crypto/sha256 "w8-live-test-key")) (inst "0123456789abcdef") (ch (lc/live-channel key "todolive" inst 7 "sid-1"))
          (ok (lambda ((c str) (u i64) (s str)) -> bool (lc/live-channel-ok-p key c u s)))
          (pol (rlc/make-ratepolicy "live-ev" 2 1000 2 1 64))
-         (ps (must "rate" (rlc/rate-policies-validate (list pol) (rlc/make-ratetablecfg 50 16 8 8 (crypto/sha256 "salt")))))
-         (gp (let ((g (rlc/rate-policy-params ps (must "pid" (rlc/rate-policy-id ps "live-ev"))))) (if (null g) (error "FAIL: gcra") g)))
-         (t1 (must "gcra 1" (lc/live-gcra gp 0 1000000000))) (t2 (must "gcra 2" (lc/live-gcra gp t1 1000000000)))
-         (frag (must "frag" (html/safehtml-to-fragment (txt "a\"b"))))
-         (op (lc/PatchReplace "x" frag)) (sop (must "stream op" (lc/live-op->stream-op ch 3 op))))
+         (ps (must-quiet "rate" (rlc/rate-policies-validate (list pol) (rlc/make-ratetablecfg 50 16 8 8 (crypto/sha256 "salt")))))
+         (gp (let ((g (rlc/rate-policy-params ps (must-quiet "pid" (rlc/rate-policy-id ps "live-ev"))))) (if (null g) (error "FAIL: gcra") g)))
+         (t1 (must-quiet "gcra 1" (lc/live-gcra gp 0 1000000000))) (t2 (must-quiet "gcra 2" (lc/live-gcra gp t1 1000000000)))
+         (frag (must-quiet "frag" (html/safehtml-to-fragment (txt "a\"b"))))
+         (op (lc/PatchReplace "x" frag)) (sop (must-quiet "stream op" (lc/live-op->stream-op ch 3 op))))
     (and (chk "channel shape" (and (fx<= (len ch) 61) (mt/stream-channel-valid-p ch) (string-eq-at ch 0 "lv:todolive:0123456789abcdef:")))
          (chk "channel verifies for its (uid, sid)" (funcall ok ch 7 "sid-1"))
          (chk "channel refuses another uid, sid or key" (not (or (funcall ok ch 8 "sid-1") (funcall ok ch 7 "sid-2") (lc/live-channel-ok-p (crypto/sha256 "k2") ch 7 "sid-1"))))
@@ -713,8 +696,8 @@
 
 ;; Compare the incremental result to a full snapshot and apply the returned patch to the DOM model.
 (def- incremental ((label str) (old lc/LiveSnap) (tree lc/LiveTree) (cap i64)) -> (pair lc/LiveSnap lc/LivePatch)
-  (let* ((s (schema)) (fresh (must label (lc/live-snapshot tree s cap)))
-         (r (must label (ld/live-diff old tree s cap))) (n (car r)) (p (cdr r))
+  (let* ((s (schema)) (fresh (must-quiet label (lc/live-snapshot tree s cap)))
+         (r (must-quiet label (ld/live-diff old tree s cap))) (n (car r)) (p (cdr r))
          (bytes (lc/livesnap-html n)))
     (chk (cat label ": lazy root bytes") (and (fx= (lc/livesnap-bytes fresh) (len bytes))
                                           (fx= (lc/livesnap-bytes n) (len bytes)) (equal bytes (lc/livesnap-html fresh))))
@@ -760,7 +743,7 @@
     (and (chk "rebuilt slot is reused" (eq old-slot new-slot))
          (chk "rebuilt slot produces no ops" (fx= (ld/live-patch-op-count (cdr same)) 0))
          (chk "captured shell equals standalone shell" (equal (lc/snapslot-shell new-slot)
-                   (html/safehtml-bytes (must "shell" (lc/live-render-shell 'div "x" attrs)))))
+                   (html/safehtml-bytes (must-quiet "shell" (lc/live-render-shell 'div "x" attrs)))))
          (incremental-error old rebuilt (lc/make-liveschema nil) 262144 "slot x: attribute names an action or field outside the schema"))))
 
 ;; Reused ids and keys participate in global uniqueness, but removed slots no longer own them.

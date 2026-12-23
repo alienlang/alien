@@ -84,11 +84,7 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Prints one PASS/FAIL line and returns `ok`.
-(def- irvr-check ((label str) (ok bool)) -> bool !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") label))
-  ok)
+(import mt_test_helpers :only (check-ok))
 
 ;; A fresh 512-lane i64 vector `p` in the entry block of `f`, then `tail` (the remaining instructions and blocks).
 (def- irvr-vec-fn ((tail str)) -> str
@@ -722,7 +718,7 @@
            (want (nth 3 cs))
            (ok (if (equal want "") (s/contains out "IR-VERIFY PASS")
                  (and (s/contains out "IR-VERIFY FAIL") (s/contains out want))))
-           (here (irvr-check (cat "frame link: " (nth 0 cs)) ok)))
+           (here (check-ok (cat "frame link: " (nth 0 cs)) ok)))
       (and (irvr-frame-lane (cdr cases) tmp (fx+ i 1)) here))))
 
 ;; Run every CT case through `--air-file` in `tmp`; true when each verdict and reason matches.
@@ -737,7 +733,7 @@
            (want (nth 3 cs))
            (ok (if (equal want "") (s/contains out "CT-CHECK PASS")
                  (and (s/contains out "CT-CHECK FAIL") (s/contains out want))))
-           (here (irvr-check (cat "ct-check: " (nth 0 cs)) ok)))
+           (here (check-ok (cat "ct-check: " (nth 0 cs)) ok)))
       (and (irvr-ct-lane (cdr cases) tmp (fx+ i 1)) here))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each regression source on both targets.
@@ -748,7 +744,7 @@
            (rx (sh/exec-cmd (list "./build/alien-ir-verify" "--file" f) ""))
            (ra (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" f) ""))
            (ok (and (s/contains (at rx 1) "IR-VERIFY PASS") (s/contains (at ra 1) "IR-VERIFY PASS")))
-           (here (irvr-check (cat "ir-verify x86-64 + AArch64: " f) ok)))
+           (here (check-ok (cat "ir-verify x86-64 + AArch64: " f) ok)))
       (and (irvr-file-lane (cdr srcs)) here))))
 
 ;; Programs (label . source) that must verify: a 6-argument leaf whose first `i64-ctz` result lands in r10 at -O1 and
@@ -906,7 +902,7 @@
            (rx (sh/exec-cmd (list "./build/alien-ir-verify" "--file" f) ""))
            (ra (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" f) ""))
            (ok (and (s/contains (at rx 1) "IR-VERIFY PASS") (s/contains (at ra 1) "IR-VERIFY PASS")))
-           (here (irvr-check (cat "ir-verify x86-64 + AArch64: " (car (car cases))) ok)))
+           (here (check-ok (cat "ir-verify x86-64 + AArch64: " (car (car cases))) ok)))
       (and (irvr-src-lane (cdr cases) tmp (fx+ i 1)) here))))
 
 ;; Subterms of the forms in `todo` (a worklist; cars and cdrs both pushed) that satisfy `keep`, mapped by `pick`.
@@ -1079,7 +1075,7 @@
            (r (sh/exec-cmd (list "./build/alien-ir-verify" "--air-file" path) ""))
            (out (cat (at r 1) (at r 2)))
            (ok (and (not (fx= (at r 0) 0)) (s/contains out (at c 2))))
-           (here (irvr-check (cat "air-soundness reject: " (at c 0)) ok)))
+           (here (check-ok (cat "air-soundness reject: " (at c 0)) ok)))
       (and (irvr-air-soundness-lane (cdr cases) tmp (fx+ i 1)) here))))
 
 ;; Build a 36-fn `-O2` module exercising small-module `xa-air-m4b-opt-hmod-par-small` (`24 <= n < 64`) PWF + len-ret parity.
@@ -1105,7 +1101,7 @@
          (ok-a1 (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
                      (equal (read-file e1) (read-file e2))
                      (equal (read-file e1) (read-file e3))))
-         (c1 (irvr-check "R672 small-module -O2 bit-identical ELF (default == --verify-ir == workers=1)" ok-a1))
+         (c1 (check-ok "R672 small-module -O2 bit-identical ELF (default == --verify-ir == workers=1)" ok-a1))
          (p2 (cat tmp "/r672_a64_o2.aln"))
          (_ (write-file p2
               (cat "(def- snap-put (m k v)\n"
@@ -1121,7 +1117,7 @@
                    "  (let ((r (snap-put (map) \"a\" 1)))\n"
                    "    (print (str (cdr r))) (print (if (valid-nonce \"A\") \"t\" \"f\")) 0))\n")))
          (r4 (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" p2) ""))
-         (c2 (irvr-check "R672 AArch64 -O1/-O2 IR-verify on l.val.bits-across-safepoint + shrink-wrap valid-nonce"
+         (c2 (check-ok "R672 AArch64 -O1/-O2 IR-verify on l.val.bits-across-safepoint + shrink-wrap valid-nonce"
                          (fx= (at r4 0) 0)))
          (p3 (cat tmp "/r703_a64_o2.aln"))
          (_ (write-file p3
@@ -1149,10 +1145,10 @@
                    "  (let ((v (bm0-vec 8)) (xs (parse-loop \"ab\" 0 2 nil)))\n"
                    "    (print (str (i64-vec-ref v 7))) (print (str (len xs))) (print (if (null (use-pair \"A\" 1)) \"n\" \"y\")) 0))\n")))
          (r5 (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" p3) ""))
-         (c3 (irvr-check "R703 AArch64 -O1/-O2 IR-verify on orr-bm0, raw-mv fixnum x23, and join-lbl shrink-wrap loop"
+         (c3 (check-ok "R703 AArch64 -O1/-O2 IR-verify on orr-bm0, raw-mv fixnum x23, and join-lbl shrink-wrap loop"
                          (fx= (at r5 0) 0)))
          (r6 (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" "lib/webp_encode_huff.aln") ""))
-         (c4 (irvr-check "AArch64 csp-v1 empty-range fused l.shl copy-pv guard (lib/webp_encode_huff.aln)"
+         (c4 (check-ok "AArch64 csp-v1 empty-range fused l.shl copy-pv guard (lib/webp_encode_huff.aln)"
                          (and (fx= (at r6 0) 0) (s/contains (at r6 1) "IR-VERIFY PASS")))))
     (and c1 c2 c3 c4)))
 
@@ -1166,7 +1162,7 @@
                                      "t21b-t21d/t21c_take_drop_tail_ok" "t20-t24/t24_papercuts_borrow_plain_ok"
                                      "r1-r10/r5ai_eb_sar_tag_guard_a64_parity")))
            (miss (irvr-clo-missing))
-           (r3 (irvr-check (cat "h.clo.new list covers every xa-air-rt-bclo-table builtin closure"
+           (r3 (check-ok (cat "h.clo.new list covers every xa-air-rt-bclo-table builtin closure"
                                 (if (null miss) "" (cat " (missing: " (string-join miss " ") ")")))
                            (null miss)))
            (r4 (irvr-src-lane (irvr-src-cases) tmp 0))

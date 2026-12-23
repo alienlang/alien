@@ -13,64 +13,7 @@
 ;;;   6. AF_UNIX SOCK_STREAM: unix_relay.aln E2E (bounded timeout + safe unlink refusal on regular file) & raw u32-le.
 ;;;   7. Pillar adapters (adapt_web/adapt_db/adapt_dw) + otel facade + --no-otel explicit header preservation.
 
-;; Run command argv and return (list rc stdout stderr combined).
-(def- run-cmd ((argv (list str))) -> (list any) (!io !exec)
-  (let* ((r (sys-exec argv ""))
-         (rc (nth 0 r))
-         (out (nth 1 r))
-         (err (nth 2 r)))
-    (list rc out err (cat out err))))
-
-;; O(n) single-slice trailing whitespace/newline trimmer.
-(def- trim-nl-idx ((s str) (i i64)) -> i64
-  (if (fx<= i 0)
-    0
-    (let ((b (byte s (fx- i 1))))
-      (if (or (fx= b 10) (fx= b 13) (fx= b 32))
-        (trim-nl-idx s (fx- i 1))
-        i))))
-
-;; Trim trailing CR/LF/SP in O(n) with at most one slice.
-(def- trim-nl ((s str)) -> str
-  (let ((n (len s))
-        (e (trim-nl-idx s (len s))))
-    (if (fx= e n) s (sub s 0 e))))
-
-;; Resolve an executable on PATH or return "".
-(def- which-path ((prog str)) -> str (!io !exec)
-  (let ((r (run-cmd (list "sh" "-c" (cat "command -v " prog " 2>/dev/null || true")))))
-    (trim-nl (nth 1 r))))
-
-;; True iff haystack contains needle.
-(def- has-sub-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-;; True iff trimmed output equals expected string.
-(def- exact-out-p ((out str) (exp str)) -> bool
-  (equal (trim-nl out) exp))
-
-;; Record pass/fail, incrementing (car st) on failure.
-(def- check ((name str) (ok bool) (detail str) (st (pair i64 i64))) -> (pair i64 i64) !io
-  (if ok
-    (progn (print (cat "[PASS] " name)) st)
-    (progn (print (cat "[FAIL] " name ": " detail)) (cons (fx+ (car st) 1) (cdr st)))))
-
-;; Record optional-tool skip, incrementing (cdr st).
-(def- record-skip ((name str) (why str) (st (pair i64 i64))) -> (pair i64 i64) !io
-  (print (cat "[SKIP] " name ": " why))
-  (cons (car st) (fx+ (cdr st) 1)))
-
-;; Compile src to dir/name.bin with extra-flags and return (bin-path . (rc out err combined)).
-(def- compile-bin ((dir str) (name str) (src str) (extra (list str))) -> (pair str (list any)) (!io !fs !exec)
-  (let* ((sp (cat dir "/" name ".aln"))
-         (bp (cat dir "/" name ".bin"))
-         (_w (write-file sp src))
-         (argv (append (list "build/alien" "--lib-dir" "lib") (append extra (list "--file" sp "--bin" bp)))))
-    (cons bp (run-cmd argv))))
-
-;; Run compiled binary with --call main --args () and return (rc out err combined).
-(def- run-main-bin ((bp str)) -> (list any) (!io !exec)
-  (run-cmd (list bp "--call" "main" "--args" "()")))
+(import otel_test_kit :only (run-cmd has-sub-p check-st record-skip exact-ws-p which-path-ws compile-bin compile-run-zero))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 1: Env Config, OTEL_SERVICE_NAME Precedence, Ratios, URL & Anti-Smuggling
@@ -257,13 +200,7 @@
 
 ;; Run Test 1.
 (def- test-env-and-headers ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((cc (compile-bin dir "env_test" (env-test-src) (list "--strict-types")))
-         (cr (cdr cc)))
-    (if (not (fx= (nth 0 cr) 0))
-      (check "w3-env-url-ratio-and-anti-smuggling" nil (nth 3 cr) st)
-      (let ((rr (run-main-bin (car cc))))
-        (check "w3-env-url-ratio-and-anti-smuggling"
-          (and (fx= (nth 0 rr) 0) (exact-out-p (nth 1 rr) "0")) (nth 3 rr) st)))))
+  (compile-run-zero dir "env_test" (env-test-src) (list "--strict-types") "w3-env-url-ratio-and-anti-smuggling" st))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 2: SyncTracerProvider(!e) + Golden PB Wire Decode + >16 Sub-Batches + Stale Handle
@@ -473,14 +410,8 @@
 ;; Run Test 2.
 (def- test-sync-sdk ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((out-f (cat dir "/sync_out.pb"))
-         (cnt-f (cat dir "/sync_cnt.txt"))
-         (cc (compile-bin dir "sync_sdk" (sync-sdk-test-src out-f cnt-f) (list "--otel")))
-         (cr (cdr cc)))
-    (if (not (fx= (nth 0 cr) 0))
-      (check "w3-sync-sdk-golden-stale-gt16-and-resume" nil (nth 3 cr) st)
-      (let ((rr (run-main-bin (car cc))))
-        (check "w3-sync-sdk-golden-stale-gt16-and-resume"
-          (and (fx= (nth 0 rr) 0) (exact-out-p (nth 1 rr) "0")) (nth 3 rr) st)))))
+         (cnt-f (cat dir "/sync_cnt.txt")))
+    (compile-run-zero dir "sync_sdk" (sync-sdk-test-src out-f cnt-f) (list "--otel") "w3-sync-sdk-golden-stale-gt16-and-resume" st)))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 3: Wasm32 --strict-types SDK, Pure Staging, Real 65,536/65,537 B, >16 Raw, Real memory.grow
@@ -676,29 +607,29 @@
          (_w1 (write-file psp (wasm-pure-src)))
          (c1 (run-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "trace,io" "--lib" "--otel"
                             "--target" "wasm32-unknown-unknown" "--file" psp "--out-obj" pwp)))
-         (s1 (check "w3-wasm32-pure-host-pull-compile" (fx= (nth 0 c1) 0) (nth 3 c1) st))
+         (s1 (check-st "w3-wasm32-pure-host-pull-compile" (fx= (nth 0 c1) 0) (nth 3 c1) st))
          (ssp (cat dir "/wasm_strict_sdk.aln")) (swp (cat dir "/wasm_strict_sdk.wasm"))
          (_ws (write-file ssp (wasm-strict-sdk-src)))
          (cs (run-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "trace,io" "--lib" "--otel" "--strict-types"
                             "--wasm-strip" "--target" "wasm32-unknown-unknown" "--file" ssp "--out-obj" swp)))
          (sz-w (if (fx= (nth 0 cs) 0) (len (read-file swp)) 9999999))
-         (s1b (check "w3-wasm32-sdk-strict-types-and-stripped-size"
+         (s1b (check-st "w3-wasm32-sdk-strict-types-and-stripped-size"
                 (and (fx= (nth 0 cs) 0) (fx< sz-w 300000))
                 (cat "size=" (str sz-w) " " (nth 3 cs)) s1))
          (fsp (cat dir "/wasm_ffi.aln")) (fwp (cat dir "/wasm_ffi.wasm"))
          (_w2 (write-file fsp (wasm-ffi-src)))
          (c2 (run-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "trace,io,ffi" "--lib" "--otel"
                             "--target" "wasm32-unknown-unknown" "--file" fsp "--out-obj" fwp)))
-         (s2 (check "w3-wasm32-64k-ffi-compile" (fx= (nth 0 c2) 0) (nth 3 c2) s1b)))
-    (if (fx= (len (which-path "node")) 0)
+         (s2 (check-st "w3-wasm32-64k-ffi-compile" (fx= (nth 0 c2) 0) (nth 3 c2) s1b)))
+    (if (fx= (len (which-path-ws "node")) 0)
       (record-skip "w3-wasm32-node-exec" "node not found" s2)
       (let* ((pjs (cat "const fs=require('fs');(async()=>{"
                        "const {instance}=await WebAssembly.instantiate(fs.readFileSync('" pwp "'),{});"
                        "instance.exports.alien_lib_init();"
                        "console.log('W3_PURE', instance.exports.w_pure_run().toString());})();"))
              (rp (if (fx= (nth 0 c1) 0) (run-cmd (list "node" "-e" pjs)) '(-1 "" "" "")))
-             (s2b (check "w3-wasm32-pure-host-pull-exec"
-                    (and (fx= (nth 0 rp) 0) (exact-out-p (nth 1 rp) "W3_PURE 42")) (nth 3 rp) s2))
+             (s2b (check-st "w3-wasm32-pure-host-pull-exec"
+                    (and (fx= (nth 0 rp) 0) (exact-ws-p (nth 1 rp) "W3_PURE 42")) (nth 3 rp) s2))
              (js (cat "const fs=require('fs');(async()=>{"
                       "let e, mode='ok', calls=0, exactLen=0, subCount=0, maxSub=0, grewOk=0;"
                       "const imp={env:{otel_host_send(ptr,len){"
@@ -725,8 +656,8 @@
                       "console.log('W3_WASM',r0.toString(),r1.toString(),exactLen,r2.toString(),r3.toString(),maxSub<=65536?1:0,grewOk,threw,r4.toString());"
                       "})();"))
              (rn (if (fx= (nth 0 c2) 0) (run-cmd (list "node" "-e" js)) '(-1 "" "" ""))))
-        (check "w3-wasm32-exact64k-65537-clamp0-gt16-memgrow"
-          (and (fx= (nth 0 rn) 0) (exact-out-p (nth 1 rn) "W3_WASM 1 1 65536 1 1 1 1 1 42"))
+        (check-st "w3-wasm32-exact64k-65537-clamp0-gt16-memgrow"
+          (and (fx= (nth 0 rn) 0) (exact-ws-p (nth 1 rn) "W3_WASM 1 1 65536 1 1 1 1 1 42"))
           (nth 3 rn) s2b)))))
 
 ;; ---------------------------------------------------------------------------
@@ -904,21 +835,17 @@
   (let* ((cc (compile-bin dir "actor_sdk" (actor-sdk-test-src) (list "--acr" "--otel")))
          (cr (cdr cc))
          (s1 (if (not (fx= (nth 0 cr) 0))
-               (check "w3-actor-bsp-wait-v0-timeout-and-65-outcomes" nil (nth 3 cr) st)
+               (check-st "w3-actor-bsp-wait-v0-timeout-and-65-outcomes" nil (nth 3 cr) st)
                (let ((rr (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" (car cc) "--call" "main" "--args" "()"))))
-                 (check "w3-actor-bsp-wait-v0-timeout-and-65-outcomes"
-                   (and (fx= (nth 0 rr) 0) (exact-out-p (nth 1 rr) "0")) (nth 3 rr) st))))
+                 (check-st "w3-actor-bsp-wait-v0-timeout-and-65-outcomes"
+                   (and (fx= (nth 0 rr) 0) (exact-ws-p (nth 1 rr) "0")) (nth 3 rr) st))))
          (off-src (cat "(import result :as res)\n(import otel.sdk :as osdk)\n"
                        "(def main () -> i64 (!trace !io !actors)\n"
                        "  (let ((ap (osdk/make-actortracerprovider 1 (self) (self))))\n"
                        "    (if (and (equal (osdk/otel-actor-force-flush ap 100) (res/Err \"otel-disabled\"))\n"
                        "             (equal (osdk/otel-actor-set-sampler ap 0 1 0 100) (res/Err \"otel-disabled\"))\n"
-                       "             (equal (osdk/otel-actor-shutdown ap 100) (res/Err \"otel-disabled\"))) 0 1)))\n"))
-         (co (compile-bin dir "actor_off" off-src (list "--acr" "--no-otel")))
-         (ro (if (fx= (nth 0 (cdr co)) 0) (run-main-bin (car co)) (cdr co))))
-    (check "w3-actor-no-otel-guards"
-      (and (fx= (nth 0 (cdr co)) 0) (fx= (nth 0 ro) 0) (exact-out-p (nth 1 ro) "0"))
-      (nth 3 ro) s1)))
+                       "             (equal (osdk/otel-actor-shutdown ap 100) (res/Err \"otel-disabled\"))) 0 1)))\n")))
+    (compile-run-zero dir "actor_off" off-src (list "--acr" "--no-otel") "w3-actor-no-otel-guards" s1)))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 5: Live OTLP/HTTP v1.3.2 Loopback (PB+Gzip, JSON, PartialSuccess PB/JSON, 429/502/504, 400, Query Path)
@@ -1149,13 +1076,7 @@
 
 ;; Run Test 5.
 (def- test-http-loopback ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((cc (compile-bin dir "http_loop" (http-loopback-test-src) (list "--acr" "--otel")))
-         (cr (cdr cc)))
-    (if (not (fx= (nth 0 cr) 0))
-      (check "w3-otlp-http-pb-gzip-json-partial-retry-400" nil (nth 3 cr) st)
-      (let ((rr (run-main-bin (car cc))))
-        (check "w3-otlp-http-pb-gzip-json-partial-retry-400"
-          (and (fx= (nth 0 rr) 0) (exact-out-p (nth 1 rr) "0")) (nth 3 rr) st)))))
+  (compile-run-zero dir "http_loop" (http-loopback-test-src) (list "--acr" "--otel") "w3-otlp-http-pb-gzip-json-partial-retry-400" st))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 6: AF_UNIX Relay E2E (Bounded Timeout + Safe Unlink) & Raw u32-le Frames
@@ -1242,7 +1163,7 @@
          (p108 (cat "/tmp/" (mk-108b-path 103 (strbuf-new 103))))
          (cc1 (compile-bin dir "unix_line_cli" (unix-client-src sock1 nil) (list "--otel"))))
     (if (or (not (fx= (nth 0 rc-b) 0)) (not (fx= (nth 0 (cdr cc1)) 0)))
-      (check "w3-af-unix-relay-and-safe-unlink" nil (cat (nth 3 rc-b) (nth 3 (cdr cc1))) st)
+      (check-st "w3-af-unix-relay-and-safe-unlink" nil (cat (nth 3 rc-b) (nth 3 (cdr cc1))) st)
       (let* (
              ;; Verify unix_relay.aln refuses regular files, empty paths, and 108-byte paths upfront!
              (ref-r (run-cmd (list "timeout" "5" relay-bin "--socket" reg-f "--max-frames" "1")))
@@ -1259,18 +1180,15 @@
              (er (run-cmd (list "sh" "-c" sh-cmd)))
              (fb (if (fx= (nth 0 er) 0) (read-file out1) ""))
              (r2log (read-file (cat dir "/relay2.log")))
-             (s1 (check "w3-af-unix-relay-and-safe-unlink"
+             (s1 (check-st "w3-af-unix-relay-and-safe-unlink"
                    (and ok-safe (fx= (nth 0 er) 0)
                         (has-sub-p (nth 1 er) "INUSE=1 CLI=0 RELAY=0")
                         (has-sub-p r2log "unix-relay-socket-in-use")
                         (fx> (len fb) 32) (has-sub-p fb "unix.span.1") (has-sub-p fb "unix.span.2"))
                    (cat (nth 3 er) " | " (read-file (cat dir "/relay.log")) " | " r2log) st))
-             (cct (compile-bin dir "unix_tmo" (unix-ack-and-tmo-src dir) (list "--acr" "--strict-types")))
-             (rt (if (fx= (nth 0 (cdr cct)) 0) (run-main-bin (car cct)) (cdr cct)))
-             (s1b (check "w3-af-unix-read-write-timeout-eof-and-err-acks"
-                    (and (fx= (nth 0 (cdr cct)) 0) (fx= (nth 0 rt) 0) (exact-out-p (nth 1 rt) "0"))
-                    (nth 3 rt) s1)))
-        (if (fx= (len (which-path "node")) 0)
+             (s1b (compile-run-zero dir "unix_tmo" (unix-ack-and-tmo-src dir) (list "--acr" "--strict-types")
+                    "w3-af-unix-read-write-timeout-eof-and-err-acks" s1)))
+        (if (fx= (len (which-path-ws "node")) 0)
           (record-skip "w3-af-unix-raw-u32le" "node not found" s1b)
           (let* ((sock2 (cat dir "/raw.sock"))
                  (cc2 (compile-bin dir "unix_raw_cli" (unix-client-src sock2 t) (list "--otel")))
@@ -1291,8 +1209,8 @@
                           "  ch.on('close',(code)=>{ if(code!==0 || out.trim()!=='0'){ console.error('cli rc',code,out); process.exit(1); } });"
                           "});"))
                  (nr (if (fx= (nth 0 (cdr cc2)) 0) (run-cmd (list "timeout" "15" "node" "-e" js)) '(-1 "" "" "")))
-                 (s2 (check "w3-af-unix-raw-u32le-binary-frames"
-                       (and (fx= (nth 0 (cdr cc2)) 0) (fx= (nth 0 nr) 0) (exact-out-p (nth 1 nr) "RAW_UNIX_OK 2 10 1 1 1"))
+                 (s2 (check-st "w3-af-unix-raw-u32le-binary-frames"
+                       (and (fx= (nth 0 (cdr cc2)) 0) (fx= (nth 0 nr) 0) (exact-ws-p (nth 1 nr) "RAW_UNIX_OK 2 10 1 1 1"))
                        (cat (nth 3 (cdr cc2)) (nth 3 nr)) s1b))
                  ;; Deterministic shutdown-probe test: replace socket with live srv2 while relay1 holds c1 open!
                  (sock-rep (cat dir "/rep.sock"))
@@ -1324,8 +1242,8 @@
                               "});"
                               "setTimeout(()=>{ if(!done) fail('timeout'); }, 10000);"))
                  (rr-rep (run-cmd (list "timeout" "15" "node" "-e" rep-js))))
-            (check "w3-af-unix-relay-shutdown-preserves-replacement-listener"
-              (and (fx= (nth 0 rr-rep) 0) (exact-out-p (nth 1 rr-rep) "REP_PRESERVED REPLACED_OK"))
+            (check-st "w3-af-unix-relay-shutdown-preserves-replacement-listener"
+              (and (fx= (nth 0 rr-rep) 0) (exact-ws-p (nth 1 rr-rep) "REP_PRESERVED REPLACED_OK"))
               (nth 3 rr-rep) s2)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1484,22 +1402,15 @@
 
 ;; Run Test 7.
 (def- test-adapters-and-pure-core ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((c-on (compile-bin dir "adapt_on" (adapters-test-src t) (list "--otel" "--strict-types")))
-         (r-on (if (fx= (nth 0 (cdr c-on)) 0) (run-main-bin (car c-on)) (cdr c-on)))
-         (s1 (check "w3-adapters-web-db-dw-otel-on"
-               (and (fx= (nth 0 (cdr c-on)) 0) (fx= (nth 0 r-on) 0) (exact-out-p (nth 1 r-on) "0"))
-               (nth 3 r-on) st))
-         (c-off (compile-bin dir "adapt_off" (adapters-test-src nil) (list "--no-otel" "--strict-types")))
-         (r-off (if (fx= (nth 0 (cdr c-off)) 0) (run-main-bin (car c-off)) (cdr c-off)))
-         (s2 (check "w3-adapters-web-db-dw-no-otel-preserve"
-               (and (fx= (nth 0 (cdr c-off)) 0) (fx= (nth 0 r-off) 0) (exact-out-p (nth 1 r-off) "0"))
-               (nth 3 r-off) s1))
+  (let* ((s1 (compile-run-zero dir "adapt_on" (adapters-test-src t) (list "--otel" "--strict-types") "w3-adapters-web-db-dw-otel-on" st))
+         (s2 (compile-run-zero dir "adapt_off" (adapters-test-src nil) (list "--no-otel" "--strict-types")
+               "w3-adapters-web-db-dw-no-otel-preserve" s1))
          (pure-p (cat dir "/pure_core_w32.aln"))
          (pure-w (cat dir "/pure_core_w32.wasm"))
          (_wp (write-file pure-p "(import otel.core :as oc)\n(def main () -> i64 (if (oc/otel-ctx-valid-p \"\") 1 0))\n"))
          (cp (run-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "none" "--strict-types"
                             "--target" "wasm32-unknown-unknown" "--file" pure-p "--out-obj" pure-w))))
-    (check "w3-pure-otel-core-caps-none-strict-types-wasm32" (fx= (nth 0 cp) 0) (nth 3 cp) s2)))
+    (check-st "w3-pure-otel-core-caps-none-strict-types-wasm32" (fx= (nth 0 cp) 0) (nth 3 cp) s2)))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 8: --strict-types Exemption Negative & Anti-Spoofing Pins (Both --otel and --no-otel)
@@ -1559,7 +1470,7 @@
          (p-off (run-cmd (list "build/alien" "--lib-dir" "lib" "--check-only" "--strict-types" "--no-otel" "--file" pos-p)))
          (p-on (run-cmd (list "build/alien" "--lib-dir" "lib" "--check-only" "--strict-types" "--otel" "--file" pos-p)))
          (ok-pos (and (fx= (nth 0 p-off) 0) (fx= (nth 0 p-on) 0))))
-    (check "w3-strict-types-exemption-negatives-and-anti-spoofing"
+    (check-st "w3-strict-types-exemption-negatives-and-anti-spoofing"
       (and (car nr) ok-pos)
       (cat (cdr nr) " | pos-off=" (nth 3 p-off) " | pos-on=" (nth 3 p-on)) st)))
 

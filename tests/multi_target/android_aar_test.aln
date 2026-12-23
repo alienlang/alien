@@ -8,28 +8,14 @@
 (import sh :as sh)
 (import str :as s)
 (import fs_safe :as fs)
-
-;; Record one check into (pass fail skip) counters and print PASS or FAIL.
-(def aar-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
-  (if ok
-    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
-    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
-
-;; Record one skipped optional-tool check into (pass fail skip) counters.
-(def aar-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
-  (progn
-    (print (cat "  [SKIP] " name ": " tool " not found"))
-    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
-
-;; Return t when needle occurs in haystack.
-(def has-p ((haystack str) (needle str)) -> bool
-  (fx>= (string-find haystack needle 0) 0))
+(import runner_fixtures :only (has-substr-p))
+(import mt_test_helpers :only (find-ndk-bin-in-roots load-align-16k-p tally3-check tally3-skip))
 
 ;; Return t when none of needles occur in haystack.
 (def none-p ((haystack str) (needles (list str))) -> bool
   (cond
     ((null needles) t)
-    ((has-p haystack (car needles)) nil)
+    ((has-substr-p haystack (car needles)) nil)
     (t (none-p haystack (cdr needles)))))
 
 ;; Multi-type Alien library source covering i64, u64, i32, u32, f64, f32, bool, c-str, c-ptr, void, and par-let.
@@ -83,19 +69,7 @@
 (def find-ndk-bin () -> str (!fs-ro !exec)
   (let ((cands (list (sh/getenv "ANDROID_NDK_HOME") (sh/getenv "ANDROID_NDK_ROOT")
                      (sh/getenv "ANDROID_NDK_LATEST_HOME") (sh/getenv "ANDROID_NDK"))))
-    (find-ndk-bin-loop cands)))
-
-;; Return the first usable NDK bin directory among candidate roots, or "".
-(def find-ndk-bin-loop ((roots (list any))) -> str !fs-ro
-  (if (null roots)
-    ""
-    (let ((r (car roots)))
-      (cond
-        ((and (stringp r) (sh/exec-p (cat r "/toolchains/llvm/prebuilt/linux-x86_64/bin/clang")))
-         (cat r "/toolchains/llvm/prebuilt/linux-x86_64/bin"))
-        ((and (stringp r) (sh/exec-p (cat r "/toolchains/llvm/prebuilt/darwin-arm64/bin/clang")))
-         (cat r "/toolchains/llvm/prebuilt/darwin-arm64/bin"))
-        (t (find-ndk-bin-loop (cdr roots)))))))
+    (find-ndk-bin-in-roots cands)))
 
 ;; Run fail-closed CLI validation and JNI collision checks; returns updated counters.
 (def run-cli-validation-tests ((st (list i64)) (tmp str) (sample-aln str) (coll-aln str) (obj-aln str)) -> (list i64) (!io !fs !exec)
@@ -103,33 +77,33 @@
          (dir-aar (cat tmp "/existing_dir.aar"))
          (_mkd (sh/mkdir-p dir-aar))
          (_ws (write-file (cat dir-aar "/keep.txt") "keep"))
-         (s1 (aar-check st "CLI: rejects bad --name (digit, hyphen, Java/Kotlin keywords, record, _)"
+         (s1 (tally3-check st "CLI: rejects bad --name (digit, hyphen, Java/Kotlin keywords, record, _)"
                (and (expect-fail (list "--file" sample-aln "--name" "123Bad" "--package" "com.example.a" "--out" tmp "--dry-run"))
                     (expect-fail (list "--file" sample-aln "--name" "Bad-Name" "--package" "com.example.a" "--out" tmp "--dry-run"))
                     (expect-fail (list "--file" sample-aln "--name" "class" "--package" "com.example.a" "--out" tmp "--dry-run"))
                     (expect-fail (list "--file" sample-aln "--name" "typealias" "--package" "com.example.a" "--out" tmp "--dry-run"))
                     (expect-fail (list "--file" sample-aln "--name" "record" "--package" "com.example.a" "--out" tmp "--dry-run"))
                     (expect-fail (list "--file" sample-aln "--name" "_" "--package" "com.example.a" "--out" tmp "--dry-run")))))
-         (s2 (aar-check s1 "CLI: rejects bad --package (uppercase, empty segment, Java/Kotlin keywords)"
+         (s2 (tally3-check s1 "CLI: rejects bad --package (uppercase, empty segment, Java/Kotlin keywords)"
                (and (expect-fail (list "--file" sample-aln "--name" "Demo" "--package" "Com.Example" "--out" tmp "--dry-run"))
                     (expect-fail (list "--file" sample-aln "--name" "Demo" "--package" "com..bad" "--out" tmp "--dry-run"))
                     (expect-fail (list "--file" sample-aln "--name" "Demo" "--package" "com.class.bad" "--out" tmp "--dry-run"))
                     (expect-fail (list "--file" sample-aln "--name" "Demo" "--package" "com.as.bad" "--out" tmp "--dry-run")))))
-         (s3 (aar-check s2 "CLI: rejects bad --abis (unknown, duplicate, empty) and bad --android-api"
+         (s3 (tally3-check s2 "CLI: rejects bad --abis (unknown, duplicate, empty) and bad --android-api"
                (and (expect-fail (append base (list "--abis" "armeabi-v7a" "--dry-run")))
                     (expect-fail (append base (list "--abis" "arm64-v8a,arm64-v8a" "--dry-run")))
                     (expect-fail (append base (list "--abis" "" "--dry-run")))
                     (expect-fail (append base (list "--android-api" "25" "--dry-run")))
                     (expect-fail (append base (list "--android-api" "37" "--dry-run")))
                     (expect-fail (append base (list "--android-api" "abc" "--dry-run"))))))
-         (s4 (aar-check s3 "CLI: rejects missing --file, bad --opt-level/--lib-prefix, leading '-', and huge --gc-size"
+         (s4 (tally3-check s3 "CLI: rejects missing --file, bad --opt-level/--lib-prefix, leading '-', and huge --gc-size"
                (and (expect-fail (list "--name" "Demo" "--package" "com.example.a" "--out" tmp "--dry-run"))
                     (expect-fail (list "--file" (cat tmp "/missing.aln") "--name" "Demo" "--package" "com.example.a" "--out" tmp "--dry-run"))
                     (expect-fail (append base (list "--opt-level" "O3" "--dry-run")))
                     (expect-fail (append base (list "--lib-prefix" "9bad" "--dry-run")))
                     (expect-fail (list "--file" sample-aln "--name" "-foo" "--package" "com.example.a" "--out" tmp "--dry-run"))
                     (expect-fail (append base (list "--gc-size" "99999999999999999999" "--dry-run"))))))
-         (s5 (aar-check s4 "CLI: rejects path traversal '..' and refuses existing directory --out without deleting it"
+         (s5 (tally3-check s4 "CLI: rejects path traversal '..' and refuses existing directory --out without deleting it"
                (and (expect-fail (list "--file" sample-aln "--name" "Demo" "--package" "com.example.a" "--out" "../escape.aar" "--dry-run"))
                     (expect-fail (append base (list "--emit-gradle" (cat tmp "/a/../b") "--dry-run")))
                     (expect-fail (append base (list "--emit-sources" "../src" "--dry-run")))
@@ -138,9 +112,9 @@
                     (sh/file-p (cat dir-aar "/keep.txt")))))
          (rc-coll (run-packager (list "--file" coll-aln "--name" "CollLib" "--package" "com.example.coll" "--out" tmp "--dry-run")))
          (rc-obj (run-packager (list "--file" obj-aln "--name" "ObjLib" "--package" "com.example.obj" "--out" tmp "--dry-run")))
-         (s6 (aar-check s5 "Codegen: fails closed on JNI camelCase collision (foo_bar/fooBar) and Object collision (hash_code)"
-               (and (not (fx= (at rc-coll 0) 0)) (has-p (at rc-coll 2) "collision")
-                    (not (fx= (at rc-obj 0) 0)) (has-p (at rc-obj 2) "collision")))))
+         (s6 (tally3-check s5 "Codegen: fails closed on JNI camelCase collision (foo_bar/fooBar) and Object collision (hash_code)"
+               (and (not (fx= (at rc-coll 0) 0)) (has-substr-p (at rc-coll 2) "collision")
+                    (not (fx= (at rc-obj 0) 0)) (has-substr-p (at rc-obj 2) "collision")))))
     s6))
 
 ;; Run --dry-run / --plan-only header parsing, AGP 8.x Gradle, UTF-8 JNI codegen, and --acr tests.
@@ -158,64 +132,36 @@
          (gkts (if (sh/file-p (cat gr-dir "/build.gradle.kts")) (read-file (cat gr-dir "/build.gradle.kts")) ""))
          (racr (run-packager (list "--file" sample-aln "--name" "AcrDemo" "--package" "com.example.acr"
                                    "--out" (cat tmp "/acr_out") "--acr" "--dry-run")))
-         (s1 (aar-check st "Dry-run: succeeds without NDK and prints deterministic JSON plan"
-               (and (fx= (at r 0) 0) (has-p (at r 1) "\"schema\":\"alien-android-aar-plan/1\"")
-                    (has-p (at r 1) "\"native_lib\":\"libmy_demo.so\"")
-                    (has-p (at r 1) "\"add_i64\"") (has-p (at r 1) "\"par_sum\""))))
-         (s2 (aar-check s1 "Dry-run: JNI C bridge escapes '_1', honors --lib-prefix, uses true UTF-8 jbyteArray + ExceptionCheck"
-               (and (has-p jnic "Java_com_my_1org_alien_My_1Demo_nativeInit")
-                    (has-p jnic "Java_com_my_1org_alien_My_1Demo_nativeAddI64")
-                    (has-p jnic "Java_com_my_1org_alien_My_1Demo_nativeLastErrorBytes")
-                    (has-p jnic "pfx_alien_lib_init()")
-                    (has-p jnic "alien_jni_dup_utf8")
-                    (has-p jnic "GetByteArrayRegion")
-                    (has-p jnic "ExceptionCheck")
-                    (not (has-p jnic "GetStringUTFChars"))
-                    (not (has-p jnic "NewStringUTF")))))
-         (s3 (aar-check s2 "Dry-run: Java + Kotlin wrappers call checkError(), use UTF-8, and emit valid AGP 8.x Gradle module"
-               (and (has-p jtxt "implements AutoCloseable") (has-p jtxt "System.loadLibrary(\"my_demo\")")
-                    (has-p jtxt "checkError();") (has-p jtxt "StandardCharsets.UTF_8")
-                    (has-p jtxt "threadDetach();")
-                    (has-p ktxt "class My_Demo : AutoCloseable")
-                    (has-p ktxt "@JvmStatic fun strLen(s: String?): Long")
-                    (has-p ktxt "checkError()")
+         (s1 (tally3-check st "Dry-run: succeeds without NDK and prints deterministic JSON plan"
+               (and (fx= (at r 0) 0) (has-substr-p (at r 1) "\"schema\":\"alien-android-aar-plan/1\"")
+                    (has-substr-p (at r 1) "\"native_lib\":\"libmy_demo.so\"")
+                    (has-substr-p (at r 1) "\"add_i64\"") (has-substr-p (at r 1) "\"par_sum\""))))
+         (s2 (tally3-check s1 "Dry-run: JNI C bridge escapes '_1', honors --lib-prefix, uses true UTF-8 jbyteArray + ExceptionCheck"
+               (and (has-substr-p jnic "Java_com_my_1org_alien_My_1Demo_nativeInit")
+                    (has-substr-p jnic "Java_com_my_1org_alien_My_1Demo_nativeAddI64")
+                    (has-substr-p jnic "Java_com_my_1org_alien_My_1Demo_nativeLastErrorBytes")
+                    (has-substr-p jnic "pfx_alien_lib_init()")
+                    (has-substr-p jnic "alien_jni_dup_utf8")
+                    (has-substr-p jnic "GetByteArrayRegion")
+                    (has-substr-p jnic "ExceptionCheck")
+                    (not (has-substr-p jnic "GetStringUTFChars"))
+                    (not (has-substr-p jnic "NewStringUTF")))))
+         (s3 (tally3-check s2 "Dry-run: Java + Kotlin wrappers call checkError(), use UTF-8, and emit valid AGP 8.x Gradle module"
+               (and (has-substr-p jtxt "implements AutoCloseable") (has-substr-p jtxt "System.loadLibrary(\"my_demo\")")
+                    (has-substr-p jtxt "checkError();") (has-substr-p jtxt "StandardCharsets.UTF_8")
+                    (has-substr-p jtxt "threadDetach();")
+                    (has-substr-p ktxt "class My_Demo : AutoCloseable")
+                    (has-substr-p ktxt "@JvmStatic fun strLen(s: String?): Long")
+                    (has-substr-p ktxt "checkError()")
                     (sh/file-p (cat gr-dir "/settings.gradle.kts"))
-                    (has-p gkts "compileSdk = 36")
-                    (has-p gkts "minSdk = 36")
-                    (not (has-p gmf "package="))
-                    (not (has-p gmf "<uses-sdk"))
+                    (has-substr-p gkts "compileSdk = 36")
+                    (has-substr-p gkts "minSdk = 36")
+                    (not (has-substr-p gmf "package="))
+                    (not (has-substr-p gmf "<uses-sdk"))
                     (sh/file-p (cat gr-dir "/src/main/kotlin/com/my_org/alien/My_Demo.kt")))))
-         (s4 (aar-check s3 "Dry-run: --acr --dry-run emits stock header and prints JSON plan cleanly"
-               (and (fx= (at racr 0) 0) (has-p (at racr 1) "\"schema\":\"alien-android-aar-plan/1\"")))))
+         (s4 (tally3-check s3 "Dry-run: --acr --dry-run emits stock header and prints JSON plan cleanly"
+               (and (fx= (at racr 0) 0) (has-substr-p (at racr 1) "\"schema\":\"alien-android-aar-plan/1\"")))))
     s4))
-
-;; Parse a hexadecimal string (with optional "0x" prefix) into an i64, or -1 on error.
-(def parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n)
-    acc
-    (let ((b (byte s i)))
-      (cond
-        ((and (fx>= b 48) (fx<= b 57)) (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 48))))
-        ((and (fx>= b 65) (fx<= b 70)) (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 55))))
-        ((and (fx>= b 97) (fx<= b 102)) (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 87))))
-        (t -1)))))
-
-;; Parse a hex alignment field such as "0x4000" into an integer.
-(def parse-hex ((s str)) -> i64
-  (let ((body (if (or (s/starts-with s "0x") (s/starts-with s "0X")) (sub s 2 (len s)) s)))
-    (if (fx= (len body) 0) -1 (parse-hex-loop body 0 (len body) 0))))
-
-;; Check that every PT_LOAD segment in readelf -l output has numeric alignment >= 16384 (16 KiB).
-(def load-align-16k-p ((lines (list str)) (found i64)) -> bool
-  (if (null lines)
-    (fx> found 0)
-    (let ((toks (s/split-ws (car lines))))
-      (if (and (not (null toks)) (equal (car toks) "LOAD"))
-        (let ((al (parse-hex (car (reverse toks)))))
-          (if (fx>= al 16384)
-            (load-align-16k-p (cdr lines) (fx+ found 1))
-            nil))
-        (load-align-16k-p (cdr lines) found)))))
 
 ;; Audit an extracted Android .so for ELF machine, 16 KiB PT_LOAD alignment, JNI symbols, and ABI hygiene.
 (def audit-so ((st (list i64)) (ndk-bin str) (abi str) (so str)) -> (list i64) (!io !exec)
@@ -228,18 +174,18 @@
          (dyn (at (sh/exec-cmd (list re "-d" so) "") 1))
          (syms (at (sh/exec-cmd (list nm "-D" "--defined-only" so) "") 1))
          (dis (string-downcase (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" so) "") 1)))
-         (s1 (aar-check st (cat abi ": ELF machine (" (if a64-p "AArch64" "X86-64") ") + PT_LOAD p_align >= 0x4000 (16 KiB) + zero TEXTREL")
-               (and (has-p eh (if a64-p "AArch64" "X86-64"))
+         (s1 (tally3-check st (cat abi ": ELF machine (" (if a64-p "AArch64" "X86-64") ") + PT_LOAD p_align >= 0x4000 (16 KiB) + zero TEXTREL")
+               (and (has-substr-p eh (if a64-p "AArch64" "X86-64"))
                     (load-align-16k-p (s/split-lines ph) 0)
-                    (not (has-p dyn "TEXTREL")))))
-         (s2 (aar-check s1 (cat abi ": exports JNI lifecycle + multi-type Java_* symbols")
-               (and (has-p syms " T Java_com_example_alien_AlienDemo_nativeAbiVersion")
-                    (has-p syms " T Java_com_example_alien_AlienDemo_nativeInit")
-                    (has-p syms " T Java_com_example_alien_AlienDemo_nativeShutdown")
-                    (has-p syms " T Java_com_example_alien_AlienDemo_nativeAddI64")
-                    (has-p syms " T Java_com_example_alien_AlienDemo_nativeStrLen")
-                    (has-p syms " T Java_com_example_alien_AlienDemo_nativeParSum"))))
-         (s3 (aar-check s2 (if a64-p
+                    (not (has-substr-p dyn "TEXTREL")))))
+         (s2 (tally3-check s1 (cat abi ": exports JNI lifecycle + multi-type Java_* symbols")
+               (and (has-substr-p syms " T Java_com_example_alien_AlienDemo_nativeAbiVersion")
+                    (has-substr-p syms " T Java_com_example_alien_AlienDemo_nativeInit")
+                    (has-substr-p syms " T Java_com_example_alien_AlienDemo_nativeShutdown")
+                    (has-substr-p syms " T Java_com_example_alien_AlienDemo_nativeAddI64")
+                    (has-substr-p syms " T Java_com_example_alien_AlienDemo_nativeStrLen")
+                    (has-substr-p syms " T Java_com_example_alien_AlienDemo_nativeParSum"))))
+         (s3 (tally3-check s2 (if a64-p
                              "arm64-v8a: zero msr tpidr_el0, zero x18 register use, zero statx"
                              "x86_64: zero %gs:, arch_prctl, or statx")
                (if a64-p
@@ -293,13 +239,13 @@
          (java (sh/which "java"))
          (cc (let ((c (sh/which "cc"))) (if (null c) (sh/which "gcc") c))))
     (if (or (null javac) (null java) (null cc))
-      (aar-skip st "Host JVM -Xcheck:jni execution (all types + UTF-8 emoji + 64-bit ptr + null throw)" "javac/java/cc")
+      (tally3-skip st "Host JVM -Xcheck:jni execution (all types + UTF-8 emoji + 64-bit ptr + null throw)" "javac/java/cc")
       (let* ((rjavac (sh/realpath javac))
              (jhome (if (stringp rjavac) (sh/dirname (sh/dirname rjavac)) ""))
              (inc1 (cat jhome "/include"))
              (inc2 (cat jhome "/include/linux")))
         (if (not (and (sh/file-p (cat inc1 "/jni.h")) (sh/file-p (cat inc2 "/jni_md.h"))))
-          (aar-skip st "Host JVM -Xcheck:jni execution (all types + UTF-8 emoji + 64-bit ptr + null throw)" "JDK jni.h")
+          (tally3-skip st "Host JVM -Xcheck:jni execution (all types + UTF-8 emoji + 64-bit ptr + null throw)" "JDK jni.h")
           (let* ((hdir (cat tmp "/host_jvm"))
                  (hsrc (cat tmp "/host_jvm_src"))
                  (_mk (sh/mkdir-p hdir))
@@ -324,14 +270,14 @@
                  (r4 (if (fx= (at r3 0) 0)
                        (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" hdir) "-cp" hdir "HostSmoke") "")
                        (vec 1 "" ""))))
-            (aar-check st "Host JVM -Xcheck:jni execution (--lib-prefix pf_, UTF-8 emoji, 64-bit MTE ptr, null throw + recovery)"
+            (tally3-check st "Host JVM -Xcheck:jni execution (--lib-prefix pf_, UTF-8 emoji, 64-bit MTE ptr, null throw + recovery)"
               (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0) (fx= (at r4 0) 0)
-                   (has-p (at r4 1) "HOST_JVM_JNI:PASS")))))))))
+                   (has-substr-p (at r4 1) "HOST_JVM_JNI:PASS")))))))))
 
 ;; Run end-to-end NDK build, .aar inspection, ELF audits, Gradle verification, and --acr NDK build.
 (def run-ndk-tests ((st (list i64)) (tmp str) (sample-aln str) (ndk-bin str)) -> (list i64) (!io !fs !exec)
   (if (fx= (len ndk-bin) 0)
-    (aar-skip st "End-to-end Android .aar NDK build + ELF/JNI/Gradle verification" "ANDROID_NDK_HOME")
+    (tally3-skip st "End-to-end Android .aar NDK build + ELF/JNI/Gradle verification" "ANDROID_NDK_HOME")
     (let* ((aar (cat tmp "/AlienDemo.aar"))
            (src-dir (cat tmp "/e2e_sources"))
            (gr-dir (cat tmp "/e2e_gradle"))
@@ -347,24 +293,24 @@
                    (sh/exec-cmd (list unzip "-q" "-o" aar "-d" unzip-dir) "")
                    (sh/exec-in-dir unzip-dir nil (list jar "xf" aar) ""))
                  (vec 1 "" "")))
-           (s1 (aar-check st "NDK e2e: build-android-aar.aln builds AlienDemo.aar (arm64-v8a + x86_64) cleanly"
+           (s1 (tally3-check st "NDK e2e: build-android-aar.aln builds AlienDemo.aar (arm64-v8a + x86_64) cleanly"
                  (and (fx= (at rb 0) 0) (sh/file-p aar) (fx= (at rx 0) 0))))
-           (s2 (aar-check s1 "NDK e2e: .aar contains AndroidManifest.xml, jni/*/*.so, classes.jar, R.txt, proguard.txt"
+           (s2 (tally3-check s1 "NDK e2e: .aar contains AndroidManifest.xml, jni/*/*.so, classes.jar, R.txt, proguard.txt"
                  (and (sh/file-p (cat unzip-dir "/AndroidManifest.xml"))
-                      (has-p (read-file (cat unzip-dir "/AndroidManifest.xml")) "package=\"com.example.alien\"")
+                      (has-substr-p (read-file (cat unzip-dir "/AndroidManifest.xml")) "package=\"com.example.alien\"")
                       (sh/file-p (cat unzip-dir "/jni/arm64-v8a/libaliendemo.so"))
                       (sh/file-p (cat unzip-dir "/jni/x86_64/libaliendemo.so"))
                       (sh/file-p (cat unzip-dir "/classes.jar"))
                       (sh/file-p (cat unzip-dir "/R.txt"))
                       (sh/file-p (cat unzip-dir "/proguard.txt"))
-                      (has-p (read-file (cat unzip-dir "/proguard.txt")) "com.example.alien.AlienDemo"))))
+                      (has-substr-p (read-file (cat unzip-dir "/proguard.txt")) "com.example.alien.AlienDemo"))))
            (s3 (audit-so s2 ndk-bin "arm64-v8a" (cat unzip-dir "/jni/arm64-v8a/libaliendemo.so")))
            (s4 (audit-so s3 ndk-bin "x86_64" (cat unzip-dir "/jni/x86_64/libaliendemo.so")))
-           (s5 (aar-check s4 "NDK e2e: --emit-gradle contains AGP 8.x settings/build.gradle.kts, manifest, Kotlin, jniLibs"
+           (s5 (tally3-check s4 "NDK e2e: --emit-gradle contains AGP 8.x settings/build.gradle.kts, manifest, Kotlin, jniLibs"
                  (and (sh/file-p (cat gr-dir "/settings.gradle.kts"))
                       (sh/file-p (cat gr-dir "/build.gradle.kts"))
                       (sh/file-p (cat gr-dir "/src/main/AndroidManifest.xml"))
-                      (not (has-p (read-file (cat gr-dir "/src/main/AndroidManifest.xml")) "package="))
+                      (not (has-substr-p (read-file (cat gr-dir "/src/main/AndroidManifest.xml")) "package="))
                       (sh/file-p (cat gr-dir "/src/main/kotlin/com/example/alien/AlienDemo.kt"))
                       (sh/file-p (cat gr-dir "/src/main/jniLibs/arm64-v8a/libaliendemo.so"))
                       (sh/file-p (cat gr-dir "/src/main/jniLibs/x86_64/libaliendemo.so"))
@@ -372,7 +318,7 @@
            (acr-aar (cat tmp "/AlienAcr.aar"))
            (racr (run-packager (list "--file" sample-aln "--name" "AlienAcr" "--package" "com.example.acr"
                                      "--out" acr-aar "--abis" "arm64-v8a" "--android-api" "26" "--acr")))
-           (s6 (aar-check s5 "NDK e2e: --acr builds arm64-v8a AlienAcr.aar cleanly"
+           (s6 (tally3-check s5 "NDK e2e: --acr builds arm64-v8a AlienAcr.aar cleanly"
                  (and (fx= (at racr 0) 0) (sh/file-p acr-aar)))))
       s6)))
 
@@ -385,12 +331,12 @@
          (ln (sh/exec-cmd (list "/bin/ln" "-s" esc sym) ""))
          (r1 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
                                  "--package" "com.example.alien" "--out" (cat sym slashes "sub/Demo.aar"))))
-         (s1 (aar-check st "AAR symlink policy: rejects nested user symlink with 64 repeated separators and 0 writes"
+         (s1 (tally3-check st "AAR symlink policy: rejects nested user symlink with 64 repeated separators and 0 writes"
                (and (fx= (at ln 0) 0) (sh/symlink-p sym) (fx= (at r1 0) 2)
                     (s/contains (at r1 2) "symlink") (not (sh/exists-p (cat esc "/sub"))))))
          (r2 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
                                  "--package" "com.example.alien" "--out" (cat tmp slashes "aar-sep-ok.aar"))))
-         (s2 (aar-check s1 "AAR symlink policy: accepts 64 repeated separators on clean temp path"
+         (s2 (tally3-check s1 "AAR symlink policy: accepts 64 repeated separators on clean temp path"
                (fx= (at r2 0) 0)))
          (pol-ok (and (fs/apple-sys-link-policy-p t "/tmp" t "private/tmp" t t)
                       (not (fs/apple-sys-link-policy-p nil "/tmp" t "private/tmp" t t))
@@ -400,9 +346,9 @@
                       (not (fs/has-descendant-after-p "/var//./." 4 9))
                       (not (fs/has-descendant-after-p "/tmp/../child" 4 13))
                       (fs/has-descendant-after-p "/tmp/./sub" 4 10)))
-         (s3 (aar-check s2 "AAR symlink policy: Darwin-only substantive-descendant gate enforced" pol-ok))
+         (s3 (tally3-check s2 "AAR symlink policy: Darwin-only substantive-descendant gate enforced" pol-ok))
          (darwin (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
-         (s3b (aar-check s3 "AAR symlink policy: rejects regular-file/. and regular-file/ while accepting dir/."
+         (s3b (tally3-check s3 "AAR symlink policy: rejects regular-file/. and regular-file/ while accepting dir/."
                 (and (fs/symlink-ancestor-p (cat sample-aln "/.") darwin)
                      (fs/symlink-ancestor-p (cat sample-aln "/") darwin)
                      (not (fs/symlink-ancestor-p sample-aln darwin))
@@ -421,7 +367,7 @@
                                      "--package" "com.example.alien" "--out" "/var/")))
             (rv3 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
                                      "--package" "com.example.alien" "--out" "/var//./."))))
-        (aar-check s3b "AAR symlink policy: Darwin rejects bare /tmp, /tmp/, /tmp/., /var, /var/, /var//./. as --out"
+        (tally3-check s3b "AAR symlink policy: Darwin rejects bare /tmp, /tmp/, /tmp/., /var, /var/, /var//./. as --out"
           (and (fx= (at rt1 0) 2) (s/contains (at rt1 2) "symlink")
                (fx= (at rt2 0) 2) (s/contains (at rt2 2) "symlink")
                (fx= (at rt3 0) 2) (s/contains (at rt3 2) "symlink")
