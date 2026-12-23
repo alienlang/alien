@@ -609,7 +609,8 @@
            (let ((ni
                    (cond
                      ((fx= b 31) (if (fx= (sel-sep-kind s (fx+ i 1) n) 1) (fx+ i 1) -1))
-                     ((fx= b 42) (fx+ i 1))
+                     ((fx= b 42) (if (and (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 124))
+                                   (if (fx= (lim/lim-b-at s (fx+ i 2)) 42) (fx+ i 3) (fx+ i 2)) (fx+ i 1)))
                      ((or (fx= b 46) (fx= b 35))
                       (let* ((e (simple-tok-end s (fx+ i 1) n)) (want (css/css-unesc-ident (sub s (fx+ i 1) e)))
                              (ok (if (fx= b 46) (h5-has-class? doc nid want)
@@ -728,7 +729,9 @@
            (let ((e (sel-ident-end s (fx+ i 1) n))) (and (fx>= e 0) (sel-arm-valid-go s e n 0 dep))))
           ((fx> (comb-id b) 1) (and (not (fx= st 2)) (sel-arm-valid-go s (fx+ i 1) n 2 dep)))
           ((_cu/ws?-2 b) (sel-arm-valid-go s (fx+ i 1) n (if (fx= st 2) 2 1) dep))
-          ((fx= b 42) (and (not (fx= st 0)) (sel-arm-valid-go s (fx+ i 1) n 0 dep)))
+          ((fx= b 42) (and (not (fx= st 0))
+                        (if (and (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 124))
+                          (sel-arm-valid-go s (fx+ i 2) n 1 dep) (sel-arm-valid-go s (fx+ i 1) n 0 dep))))
           ((not (fx= st 0)) (let ((e (sel-ident-end s i n))) (and (fx>= e 0) (sel-arm-valid-go s e n 0 dep))))
           (t nil)))))
   ;; Validate comma-separated CSS selector list `s[i, n)` (allowing leading `>+~` when `rel?` is true).

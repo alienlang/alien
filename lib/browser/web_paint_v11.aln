@@ -598,6 +598,10 @@
 
   ;; Scale CSS coordinate `v` by Q4 DPR `q` (`(v * q) / 16`).
   (def- scq ((v i64) (q i64)) -> i64 (lim/lim-fxd (fx* v q) 16))
+  ;; Parse unsigned decimal integer in `s[i..e)` into `acc`.
+  (def- u-go ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (u-go s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (lim/lim-b-at s i) 48)))))
+
   ;; Unified packed-metadata box painter for `web_engine_core/paint-box!` (`whq`: w:14|h:14|q:8; `bm`: k:4|slot:3|op:8|ul:1|sh:1|fx-drop:1|bpx:10|rad:10|fpx+1:11|allow-ta:1).
   (def paint-box-pk! ((buf !u8-vec) (whq i64) (scroll i64) (f PaintFonts)
                       (bx i64) (by i64) (bw i64) (bh i64) (bg0 i64) (fg0 i64) (bdr0 i64) (bm i64) (txt str) (clip r/ClipRect)) -> !u8-vec
@@ -643,9 +647,20 @@
                                    (bx0 (if (fx< fpx 0) (fx+ ix0 (fxshr (fx- iw bwf) 1)) ix0)))
                               (fill-rrect-clip! ba w h bx0 iy0 (fx+ bx0 bwf) iy1 (ws/imin tr (fxshr (fx- iy1 iy0) 1)) fg clip)))))
                        ((9)
-                        (let* ((g (w15/v15-parse-gradient txt))
-                               ((ba !u8-vec) (if (null g) buf (w15/v15-paint-gradient-rrect-bg! buf w h x0 y0 bw1 bh1 rad g bg0 op (not fxd) cx0 cy0 cx1 cy1))))
-                          (if (or (null g) (fx> bpx 0)) (surface-clip! ba w h x0 y0 x1 y1 rad (if (null g) bg 0) bdr bpx clip) ba)))
+                        (let* ((bc? (and (fx> (len txt) 2) (fx= (lim/lim-b-at txt 0) 2)))
+                               (sep (if bc? (bytes-find-byte txt 1 3) -1)) (pk (if bc? (u-go txt 1 (if (fx< sep 0) (len txt) sep) 0) 0))
+                               (bgc (fxand pk 7)) (it (scq (fxand (fxshr pk 3) 4095) q)) (ir (scq (fxand (fxshr pk 15) 4095) q))
+                               (ib (scq (fxand (fxshr pk 27) 4095) q)) (il (scq (fxand (fxshr pk 39) 4095) q))
+                               (im (ws/imax (ws/imax it ib) (ws/imax il ir))) (irad (if bc? (ws/pos0 (fx- rad im)) rad))
+                               (bx0 (fx+ x0 il)) (by0 (fx+ y0 it)) (bx1 (fx- x1 ir)) (by1 (fx- y1 ib))
+                               (gs (if bc? (if (and (fx>= sep 0) (fx< (fx+ sep 1) (len txt))) (sub txt (fx+ sep 1) (len txt)) "") txt))
+                               (g (if (fx= (len gs) 0) nil (w15/v15-parse-gradient gs)))
+                               ((ba !u8-vec)
+                                (cond ((fx= bgc 4) (surface-clip! buf w h x0 y0 x1 y1 rad 0 bg im clip))
+                                      ((or (fx<= bx1 bx0) (fx<= by1 by0)) buf)
+                                      ((not (null g)) (w15/v15-paint-gradient-rrect-bg! buf w h bx0 by0 (fx- bx1 bx0) (fx- by1 by0) irad g bg0 op (not fxd) cx0 cy0 cx1 cy1))
+                                      (bc? (fill-rrect-clip! buf w h bx0 by0 bx1 by1 irad bg clip)) (t buf))))
+                          (if (or (and (not bc?) (null g)) (fx> bpx 0)) (surface-clip! ba w h x0 y0 x1 y1 rad (if (and (not bc?) (null g)) bg 0) bdr bpx clip) ba)))
                        ((10)
                         (let ((svs (if fxd nil (w15/v15-parse-box-shadows txt))))
                           (cond
@@ -653,7 +668,7 @@
                             (ul0 (let ((px0 (fx+ x0 bpx)) (py0 (fx+ y0 bpx)) (px1 (fx- x1 bpx)) (py1 (fx- y1 bpx)))
                                    (if (or (fx<= px1 px0) (fx<= py1 py0)) buf
                                      (w15/v15-paint-inset-rrect! buf w h px0 py0 (fx- px1 px0) (fx- py1 py0) (ws/pos0 (fx- rad bpx)) svs op cx0 cy0 cx1 cy1))))
-                            (t (let ((oc (and (fx= op 255) (fx= (fxand bg0 255) 255))))
+                            (t (let ((oc (or (fx> (fxand bg0 255) 0) (fx> bpx 0))))
                                  (w15/v15-paint-shadows-mode! buf w h x0 y0 bw1 bh1 svs nil op cx0 cy0 cx1 cy1
                                    (if oc (fx+ x0 rad) 0) (if oc (fx+ y0 rad) 0) (if oc (fx- x1 rad) 0) (if oc (fx- y1 rad) 0)))))))
                        (else
@@ -987,7 +1002,8 @@
     (fxshl (lim/lim-fxd (fx+ (fx+ (fx* (fxand (fxshr c sh) 255) wa) (fx* (fxand (fxshr b sh) 255) wb)) (fxshr den 1)) den) sh))
   ;; Effective RGBA for `st`: exact Porter-Duff src-over compositing of gradient stop-0 over `bg` when ` __v15_grad` is present.
   (def bg-or-grad ((st ws/Sty)) -> i64
-    (let* ((b (ws/sg0 st "bg")) (gs (ws/svar st " __v15_grad")))
+    (let* ((b (ws/sg0 st "bg")) (gs0 (ws/svar st " __v15_grad"))
+           (gs (if (and (fx> (len gs0) 2) (fx= (lim/lim-b-at gs0 0) 2)) (sub gs0 (fx+ (bytes-find-byte gs0 1 3) 1) (len gs0)) gs0)))
       (if (fx= (len gs) 0) b
         (let ((g (w15/v15-parse-gradient gs)))
           (if (null g) b
