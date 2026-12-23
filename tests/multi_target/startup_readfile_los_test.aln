@@ -519,14 +519,14 @@
          (fe3 (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -v 160240 && '" fbin "' --call test-emerg-old --int-arg 5")) ""))
          (fe4 (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -v 185000 && '" fbin "' --gc-size 4194304 --call test-emerg-old-trim --int-arg 2000000")) ""))
          (v4 (if (fx= (at fe4 0) 0) (int (s/trim (at fe4 1))) -1))
-         (fw2 (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -v 62000 && ALIEN_POOL_MAX_WORKERS=2 '" fbin "' --gc-size 8388608 --call test-w2-oom-reclaim --int-arg 4 --gc-stats")) ""))
+         (fw2 (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 62000 && ALIEN_POOL_MAX_WORKERS=2 '" fbin "' --gc-size 8388608 --call test-w2-oom-reclaim --int-arg 4 --gc-stats")) ""))
          (sw2 (cat (at fw2 1) (at fw2 2)))
-         (fa1 (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -v 305000 && ALIEN_POOL_MAX_WORKERS=2 '" abin "' --call test-acr-init-old --gc-stats")) ""))
+         (fa1 (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 305000 && ALIEN_POOL_MAX_WORKERS=2 '" abin "' --call test-acr-init-old --gc-stats")) ""))
          (sa1 (cat (at fa1 1) (at fa1 2)))
-         (fa2 (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -v 250000 && '" abin "' --call test-acr-pathc-emerg")) ""))
-         (fa3a (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -v 262000 && '" abin "' --call test-acr-emerg-live --int-arg 5")) ""))
-         (fa3b (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -v 270000 && '" abin "' --call test-acr-emerg-live --int-arg 5")) ""))
-         (fa4p (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -v 130000 && '" abin "' --gc-size 8388608 --call test-acr-pathc-pool")) ""))
+         (fa2 (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 250000 && '" abin "' --call test-acr-pathc-emerg")) ""))
+         (fa3a (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 262000 && '" abin "' --call test-acr-emerg-live --int-arg 5")) ""))
+         (fa3b (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 270000 && '" abin "' --call test-acr-emerg-live --int-arg 5")) ""))
+         (fa4p (sh/exec-cmd (list "timeout" "30" "/bin/sh" "-c" (cat "ulimit -v 130000 && '" abin "' --gc-size 8388608 --call test-acr-pathc-pool")) ""))
          (fa5p (sh/exec-cmd (list "timeout" "15" "/bin/sh" "-c" (cat "ulimit -v 174000 && ALIEN_ACR_SLAB=0 ALIEN_ACR_NURSERY_KB=256 ALIEN_ACR_OLD_POOL_CAP=0 ALIEN_ACR_WORKERS=1 '" abin "' --gc-size 4194304 --call test-acr-init-old-pool")) ""))
          (f9a (chk (and (fx= (at fe1 0) 0) (equal (s/trim (at fe1 1)) "12345")
                         (fx= (at fe2 0) 0) (equal (s/trim (at fe2 1)) "12345")
@@ -1336,7 +1336,7 @@
          (f5 (chk (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) want)) (cat label " run x64 -O2 == " want) (cat (at r2 1) (at r2 2)) f4))
          (f6 (chk (and (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) want)) (cat label " run x64 GC64K == " want) (cat (at rg 1) (at rg 2)) f5))
          (f7 (if (fx> (len qemu) 0)
-               (let ((ra (sh/exec-cmd (if use-pin (list ts "-c" "0" qemu ba) (list qemu ba)) "")))
+               (let ((ra (sh/exec-cmd (if use-pin (list "timeout" "60" ts "-c" "0" qemu ba) (list "timeout" "60" qemu ba)) "")))
                  (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) want)) (cat label " run aarch64 == " want) (cat (at ra 1) (at ra 2)) f6))
                (skp (cat label " run aarch64") "qemu-aarch64 not found" no-skip f6))))
     (if (not do-wasm)
@@ -1351,10 +1351,14 @@
           (skp (cat label " run wasm32") "node not found" no-skip f8))))))
 
 ;; Run the read-file IO matrix with a fresh background FIFO writer feeding 65536 bytes per invocation.
+;; `cmd-str` must be a single command (no shell operators) so `timeout 60` bounds it directly; the writer runs
+;; with stdout/stderr redirected to `/dev/null` under `timeout 65`, and on exit we drain/kill/reap the FIFO writer.
 (def- run-io-one ((cmd-str str) (fifo str) (label str) (fail i64)) -> i64 (!io !exec !try)
-  (let* ((sh-cmd (cat "rm -f '" fifo "' && mkfifo '" fifo "' && "
-                      "(dd if=/dev/zero bs=65536 count=1 2>/dev/null | tr '\\000' 'P' > '" fifo "') & "
-                      "wp=$!; out=$(" cmd-str "); rc=$?; wait $wp 2>/dev/null || true; rm -f '" fifo "'; printf '%s' \"$out\"; exit $rc"))
+  (let* ((sh-cmd (cat "rm -f '" fifo "' && mkfifo '" fifo "' || exit 1; "
+                      "timeout -k 5 65 /bin/sh -c 'dd if=/dev/zero bs=65536 count=1 2>/dev/null | tr \"\\000\" \"P\" > \"$1\"' _ '" fifo "' </dev/null >/dev/null 2>&1 & "
+                      "wp=$!; out=$(timeout -k 5 60 " cmd-str "); rc=$?; "
+                      "timeout -k 1 1 /bin/sh -c 'exec 3<>\"$1\"; exec 3<&-' _ '" fifo "' >/dev/null 2>&1 || true; "
+                      "kill $wp 2>/dev/null || true; sleep 0.05; kill -9 $wp 2>/dev/null || true; wait $wp 2>/dev/null || true; rm -f '" fifo "'; printf '%s' \"$out\"; exit $rc"))
          (r (sh/exec-cmd (list "/bin/sh" "-c" sh-cmd) "")))
     (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "IO-OK")) label (cat (at r 1) (at r 2)) fail)))
 

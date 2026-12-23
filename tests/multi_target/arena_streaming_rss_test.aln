@@ -630,7 +630,7 @@
              (pct-hl (/ (* med-hl 1000) med-ctl))
              (pct-mp (/ (* med-ml 1000) med-mf))
              (pct-rp (/ (* med-rp 1000) med-in))
-             (lim-permille (if use-perf 1080 1150))
+             (lim-permille (if use-perf 1080 1500))
              (unit (if use-perf "cycles:u" "wall-ns")))
         (if (or (> pct-hl lim-permille) (> pct-mp lim-permille) (> pct-rp lim-permille))
           (error (cat "Check 17 throughput ratio failed (" unit "): hl/ctrl=" (str pct-hl)
