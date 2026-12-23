@@ -13,8 +13,8 @@
     mvc__permit mvc__p-i64 mvc__p-bool mvc__chk-i64 mvc__chk-bool
     mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
     mvc__pk-check mvc__pk-err mvc__pk-i64 mvc__pk-str mvc__pk-bool
-    mvc__jv-i64! mvc__jv-str! mvc__jv-strq-open!
-    mvc__jv-str-slice-open! mvc__jv-bool!
+    mvc__jv-i64! mvc__jv-i64-fast! mvc__jv-str! mvc__jv-strq-open!
+    mvc__jv-str-slice-open! mvc__jv-str-slice-fast! mvc__jv-bool!
     mvc__json-i64-len mvc__json-esc-rem
     mvc__json-list mvc__json-cap mvc__chunk-kind2-p mvc__chunks-json-cap
     mvc__col-name-error mvc__schema-symbols mvc__collision-error mvc__col-in-p)
@@ -131,6 +131,43 @@
   ;; Boolean at column i of the prechecked packed row at p.
   (def mvc__pk-bool ((s str) (p i64) (i i64)) -> bool (rp/rowpack-col-bool s p i))
 
+  ;; 200-byte decimal digit pair table ("00".."99") for zero-idiv JSON integer streaming.
+  (def- DEC-PAIRS () -> str
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+
+  ;; Push a 4-digit zero-padded block 0..9999 as one u32 store.
+  (def- push-dec4! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
+    (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
+      (strbuf-push-u32! sb (fxor (bytes-u16-at tbl (fxshl hi 1)) (fxshl (bytes-u16-at tbl (fxshl lo 1)) 16)))))
+
+  ;; Push 0..9999 without leading zeros.
+  (def- push-dec-small! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
+    (cond
+      ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
+      ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl v 1))))
+      ((fx< v 1000)
+       (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
+         (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at tbl (fxshl lo 1)))))
+      (t (push-dec4! sb v tbl))))
+
+  ;; Internal defschema macro-expansion helper ONLY: appends prefix and decimal i64 assuming caller already verified the 64 MiB cap.
+  ;; Zero check-json-cap! overhead and zero idiv for all 0 <= v < 10^10 (all ids and Unix timestamps through year 2286).
+  (def mvc__jv-i64-fast! ((sb !strbuf) (prefix str) (v i64)) -> !strbuf
+    (let (((sb1 !strbuf) (strbuf-push-str! sb prefix)))
+      (cond
+        ((fx< v 0) (strbuf-push-i64! sb1 v))
+        ((fx< v 10) (strbuf-push-byte! sb1 (fx+ 48 v)))
+        ((fx< v 100) (strbuf-push-u16! sb1 (bytes-u16-at (DEC-PAIRS) (fxshl v 1))))
+        ((fx< v 10000) (push-dec-small! sb1 v (DEC-PAIRS)))
+        ((fx< v 100000000)
+         (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000))))
+           (push-dec4! (push-dec-small! sb1 hi tbl) lo tbl)))
+        ((fx< v 10000000000)
+         (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* (fxshr v 8) 90071993) 45)) (r1 (fx- v (fx* hi 100000000)))
+                (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000))))
+           (push-dec4! (push-dec4! (push-dec-small! sb1 hi tbl) mid tbl) lo tbl)))
+        (t (strbuf-push-i64! sb1 v)))))
+
   ;; Append a pre-rendered JSON member prefix ({"k": or ,"k":) and an integer value via json's fast digit emitter.
   (def mvc__jv-i64! ((sb !strbuf) (prefix str) (v i64)) -> !strbuf
     (json/strbuf-push-json-field-i64! sb prefix v))
@@ -146,6 +183,51 @@
   ;; Append prefix-q (ending with opening quote) and JSON-escaped slice s[lo..hi) without closing quote.
   (def mvc__jv-str-slice-open! ((sb !strbuf) (prefix-q str) (s str) (lo i64) (hi i64)) -> !strbuf
     (json/strbuf-push-json-field-slice-open! sb prefix-q s lo hi))
+
+  ;; Push one RFC 8259 JSON escape sequence for control/quote/backslash byte b.
+  (def- push-json-esc-byte! ((sb !strbuf) (b i64)) -> !strbuf
+    (cond
+      ((fx= b 34) (strbuf-push-u16! sb 8796))
+      ((fx= b 92) (strbuf-push-u16! sb 23644))
+      ((fx= b 10) (strbuf-push-u16! sb 28252))
+      ((fx= b 13) (strbuf-push-u16! sb 29276))
+      ((fx= b 9) (strbuf-push-u16! sb 29788))
+      ((fx= b 8) (strbuf-push-u16! sb 25180))
+      ((fx= b 12) (strbuf-push-u16! sb 26204))
+      (t
+       (let ((h "0123456789abcdef"))
+         (strbuf-push-u16! (strbuf-push-u32! sb 808482140)
+           (fxor (byte h (fxshr b 4)) (fxshl (byte h (fxand b 15)) 8)))))))
+
+  ;; Stream JSON-escaped s[i..hi) into sb without redundant cap/idiv checks (caller already verified 64 MiB budget & slice bounds).
+  (def- push-json-slice-body! ((sb !strbuf) (s str) (i i64) (hi i64)) -> !strbuf
+    (if (fx>= i hi)
+      sb
+      (let ((j0 (bytes-find-json-special s i hi)))
+        (if (fx>= j0 hi)
+          (strbuf-push-slice! sb s i hi)
+          (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 hi)))
+                 ((sb1 !strbuf) (cond
+                                  ((fx> j (fx+ i 1)) (strbuf-push-slice! sb s i j))
+                                  ((fx> j i) (strbuf-push-byte! sb (byte s i)))
+                                  (t sb))))
+            (if (fx>= j hi)
+              sb1
+              (push-json-slice-body! (push-json-esc-byte! sb1 (byte s j)) s (fx+ j 1) hi)))))))
+
+  ;; Internal defschema macro-expansion helper ONLY: caller MUST pre-verify slice bounds and 64 MiB budget before calling.
+  (def mvc__jv-str-slice-fast! ((sb !strbuf) (prefix-q str) (s str) (lo i64) (hi i64)) -> !strbuf
+    (let (((sb1 !strbuf) (strbuf-push-str! sb prefix-q)))
+      (if (fx= lo hi)
+        sb1
+        (let ((j0 (bytes-find-json-special s lo hi)))
+          (if (fx>= j0 hi)
+            (strbuf-push-slice! sb1 s lo hi)
+            (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 hi)))
+                   ((sb2 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb1 s lo j) sb1)))
+              (if (fx>= j hi)
+                sb2
+                (push-json-slice-body! (push-json-esc-byte! sb2 (byte s j)) s (fx+ j 1) hi))))))))
 
   ;; Initial capacity for the JSON array of n serialized records, sized to avoid regrowth while staying nursery-friendly.
   (def mvc__json-cap ((n i64)) -> i64 (if (fx> n 6144) 1048576 (fx+ 64 (fx* 160 n))))
@@ -526,7 +608,7 @@
              (chk (cond
                     ((eq ty 'i64)
                      `(and (fx= ,o ,exp) (fx<= ,o (fx- ,end 9)) (fx= (byte ,s ,o) 1)
-                           (let ((mvc_b7 (byte ,s (fx+ ,o 8)))) (or (fx<= mvc_b7 15) (fx>= mvc_b7 240)))))
+                           (fx<= (fxand (fx+ (byte ,s (fx+ ,o 8)) 16) 255) 31)))
                     ((eq ty 'str)
                      (if use-len
                        (let ((lsym (mksym "mvc_l" (str i))))
@@ -543,9 +625,9 @@
                     (t `(fx+ ,o 2)))))
         (gen-packed-checks-loop (cdr cols) s nxt end use-len (+ i 1) (cons chk acc)))))
 
-  ;; Conjunction of strict contiguous inline validation checks for all columns of a packed row.
-  (def- gen-packed-checks (cols s hdr end i)
-    (gen-packed-checks-loop cols s hdr end nil i nil))
+  ;; Conjunction of strict contiguous inline validation checks using pre-bound mvc_l<i> for str columns.
+  (def- gen-packed-checks-fast (cols s hdr end i)
+    (gen-packed-checks-loop cols s hdr end t i nil))
 
   ;; Positional column readers via mvc__pk-* for fallback schemas whose column 0 is not i64.
   (def- gen-packed-reads (cols s p i)
@@ -556,7 +638,7 @@
                        (t (quote mvc.schema/mvc__pk-bool)))))
         (cons (list rd s p i) (gen-packed-reads (cdr cols) s p (+ i 1))))))
 
-  ;; Direct field read expressions using already-validated offset bindings mvc_o<i>.
+  ;; Direct field read expressions using already-validated offset bindings mvc_o<i> and pre-bound str lengths mvc_l<i>.
   (def- gen-packed-direct-reads (cols s i)
     (if (null cols)
       nil
@@ -564,7 +646,8 @@
              (o (mksym "mvc_o" (str i)))
              (rd (cond
                    ((eq ty 'i64) `(bytes-i64-at ,s (fx+ ,o 1)))
-                   ((eq ty 'str) `(sub ,s (fx+ ,o 5) (fx+ (fx+ ,o 5) (bytes-u32-at ,s (fx+ ,o 1)))))
+                   ((eq ty 'str)
+                    `(let ((mvc_lo (fx+ ,o 5))) (sub ,s mvc_lo (fx+ mvc_lo ,(mksym "mvc_l" (str i))))))
                    (t `(fx= (byte ,s (fx+ ,o 1)) 1)))))
         (cons rd (gen-packed-direct-reads (cdr cols) s (+ i 1))))))
 
@@ -759,10 +842,6 @@
             (cons (list (mksym "mvc_l" (str i)) `(if (and (fx>= ,o 0) (fx<= ,o (fx- mvc_end 5))) (bytes-u32-at ,s (fx+ ,o 1)) -1)) rest))
           rest))))
 
-  ;; Conjunction of strict contiguous inline validation checks using pre-bound mvc_l<i> for str columns.
-  (def- gen-packed-checks-fast (cols s hdr end i)
-    (gen-packed-checks-loop cols s hdr end t i nil))
-
   ;; Build let* bindings streaming every exposed column from validated packed-row offsets mvc_o<col-i>, fusing str closing quotes.
   ;; When row-first-sym is non-nil, the first exposed column conditionally emits "{" (first row) or ",{" (subsequent rows).
   ;; Returns (bindings . (count . last-was-str)).
@@ -782,10 +861,16 @@
                         `(if ,row-first-sym ,(cat "{\"" tail) ,(cat ",{\"" tail))
                         (cat (cond (first "{\"") (prev-str "\",\"") (t ",\"")) tail)))
               (expr (cond
-                      ((eq ty 'i64) `(mvc.schema/mvc__jv-i64! ,prev ,prefix (bytes-i64-at ,s (fx+ ,o 1))))
+                      ((eq ty 'i64)
+                       (if (null row-first-sym)
+                         `(mvc.schema/mvc__jv-i64! ,prev ,prefix (bytes-i64-at ,s (fx+ ,o 1)))
+                         `(mvc.schema/mvc__jv-i64-fast! ,prev ,prefix (bytes-i64-at ,s (fx+ ,o 1)))))
                       (is-str
-                       `(let ((mvc_lo (fx+ ,o 5)))
-                          (mvc.schema/mvc__jv-str-slice-open! ,prev ,prefix ,s mvc_lo (fx+ mvc_lo ,lsym))))
+                       (if (null row-first-sym)
+                         `(let ((mvc_lo (fx+ ,o 5)))
+                            (mvc.schema/mvc__jv-str-slice-open! ,prev ,prefix ,s mvc_lo (fx+ mvc_lo ,lsym)))
+                         `(let ((mvc_lo (fx+ ,o 5)))
+                            (mvc.schema/mvc__jv-str-slice-fast! ,prev ,prefix ,s mvc_lo (fx+ mvc_lo ,lsym)))))
                       (t `(mvc.schema/mvc__jv-bool! ,prev ,prefix (fx= (byte ,s (fx+ ,o 1)) 1))))))
          (packed-json-binds (cdr cols) s (+ col-i 1) (+ sb-i 1) nil is-str row-first-sym
            (cons (list (list (mksym "mvc_sb" (str (+ sb-i 1))) '!strbuf) expr) acc))))))
@@ -883,12 +968,18 @@
               (result/Err mvc_why))))
         (def ,(mksym "packed->" n) ((mvc_s str) (mvc_p i64)) -> (result/Result ,name str)
           ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
-             `(let ((mvc_end (mvc.rowpack/rowpack-row-next mvc_s mvc_p)))
-                (if (or (fx< mvc_end 0) (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols))))
+             `(let* ((mvc_slen (len mvc_s))
+                     (mvc_end (if (or (fx< mvc_p 0) (fx> mvc_p (fx- mvc_slen 16))) -1
+                                (let ((mvc_e0 (bytes-u32-at mvc_s (fx+ mvc_p 12))))
+                                  (if (and (fx> mvc_e0 mvc_p) (fx<= mvc_e0 mvc_slen)) mvc_e0 -1)))))
+                (if (or (fx< mvc_end 0) (fx< (fx- mvc_end mvc_p) ,(+ 16 (* 4 (len cols))))
+                        (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
+                        (not (fx<= (fxand (fx+ (byte mvc_s (fx+ mvc_p 7)) 16) 255) 31)))
                   (mvc.schema/mvc__pk-err mvc_s mvc_p ,(packed-tags cols))
-                  (let ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
-                        ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0))
-                    (if (and ,@(gen-packed-checks cols 'mvc_s 'mvc_hdr 'mvc_end 0)
+                  (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                         ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
+                         ,@(gen-packed-str-lens cols 'mvc_s 0))
+                    (if (and ,@(gen-packed-checks-fast cols 'mvc_s 'mvc_hdr 'mvc_end 0)
                              (fx= (bytes-i64-at mvc_s (fx+ mvc_o0 1)) (bytes-i64-at mvc_s mvc_p)))
                       (result/Ok (,(mksym "make-" n) ,@(gen-packed-direct-reads cols 'mvc_s 0)))
                       (mvc.schema/mvc__pk-err mvc_s mvc_p ,(packed-tags cols))))))
