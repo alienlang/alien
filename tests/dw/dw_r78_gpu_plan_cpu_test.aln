@@ -23,6 +23,7 @@
 (import dw.gpu_ml_bridge :as gml)
 (import dw.gpu_multi :as gmu)
 (import dw.gpu_plan :as gp)
+(import dw_test_helpers :as th)
 
 ;; Daemon binary: $ALIEN_ML_RT_BIN, else the cached repo build.
 (def- daemon-bin () -> str (!fs !fs-ro !exec)
@@ -169,13 +170,9 @@
 
 ;; Verify dw-ann-topk-filtered validates column indices, column types, and query dimension (NEON-H6).
 (def- check-ml-bridge-validation () -> i64 !io
-  (let* ((sc (match (s/dw-make-schema "emb_t"
-                      (s/dw-pvec-from-list
-                        (list (s/make-dwcoldef "id" (s/DwI64) nil)
-                              (s/make-dwcoldef "emb" (s/DwFixedF32 2) nil)
-                              (s/make-dwcoldef "tag" (s/DwI32) nil)))
-                      (pvec-empty))
-               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+  (let* ((sc (th/schema-or-err "emb_t" (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                                             (s/make-dwcoldef "emb" (s/DwFixedF32 2) nil)
+                                             (s/make-dwcoldef "tag" (s/DwI32) nil))))
          (ch (c/make-dwchunk 2
                (s/dw-pvec-from-list
                  (list (c/ChunkI64 (i64-vec-from-list (list 10 20)) nil)
@@ -201,12 +198,8 @@
 
 ;; Verify dw-ann-topk-filtered skips rows where either id-col or emb-col is NULL (SOL-14).
 (def- check-ml-bridge-nulls () -> i64 !io
-  (let* ((sc (match (s/dw-make-schema "emb_null"
-                      (s/dw-pvec-from-list
-                        (list (s/make-dwcoldef "id" (s/DwI64) t)
-                              (s/make-dwcoldef "emb" (s/DwFixedF32 2) t)))
-                      (pvec-empty))
-               ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+  (let* ((sc (th/schema-or-err "emb_null" (list (s/make-dwcoldef "id" (s/DwI64) t)
+                                                (s/make-dwcoldef "emb" (s/DwFixedF32 2) t))))
          (id-bm (i64-vec-from-list (list 14)))
          (emb-bm (i64-vec-from-list (list 13)))
          (ch (c/make-dwchunk 4

@@ -18,33 +18,7 @@
 (import db_mobile.row_seg_view :as rsv)
 (import db_mobile.search :as srch)
 (import db_mobile.search_seg :as sseg)
-
-;; Locate the Alien checkout root from candidate directories.
-(def- find-root ((dir (? str))) -> (? str) !fs-ro
-  (cond
-    ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "bench/db_mobile/bench_r2_reopen.c")) dir)
-    (t (let ((p (sh/dirname dir)))
-         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
-
-;; Insert x into ascending sorted list of f64.
-(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
-  (cond ((null xs) (list x))
-        ((not (f64> x (car xs))) (cons x xs))
-        (t (cons (car xs) (ins-f64 x (cdr xs))))))
-
-;; Sort a list of f64 values ascending.
-(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
-  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
-
-;; Return element i of an f64 list (100% tail-recursive).
-(def- nth-f64 ((xs (list f64)) (i i64)) -> f64
-  (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (nth-f64 (cdr xs) (fx- i 1)))))
-
-;; Return the median of a non-empty list of f64 values.
-(def- median-f64 ((xs (list f64))) -> f64
-  (let* ((sorted (sort-f64 xs nil)) (mid (fx/ (len sorted) 2)))
-    (nth-f64 sorted mid)))
+(import dbm_bench_kit :only (script-root median-f64 adm-leaf-argvs exec-chain))
 
 ;; Deterministic 32-bit xorshift step matching bench_r2_reopen.c s_xorshift32 exactly.
 (def- xorshift32 ((x i64)) -> i64
@@ -439,31 +413,8 @@
          (_mk1 (sh/mkdir-p d10k))
          (_mk2 (sh/mkdir-p d100k))
          (_mk3 (sh/mkdir-p dsrch))
-         (rhc (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux"
-                                 "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
-                                 "--lib-dir" (sh/path-join root "lib")
-                                 "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
-                                 "--out-obj" hc-obj) ""))
-         (rlf (if (fx= (at rhc 0) 0)
-                (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" "x86-64-linux"
-                                   "-O2" "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
-                                   "--out-obj" leaf-obj) "")
-                rhc))
-         (rslf (if (fx= (at rlf 0) 0)
-                 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" "x86-64-linux"
-                                    "-O2" "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
-                                    "--out-obj" sleaf-obj) "")
-                 rlf))
-         (rplf (if (fx= (at rslf 0) 0)
-                 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" "x86-64-linux"
-                                    "-O2" "--file" (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
-                                    "--out-obj" (sh/path-join wd "adm_store_posix_leaf_s.o")) "")
-                 rslf))
-         (rcs (if (fx= (at rplf 0) 0)
-                (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" "x86-64-linux"
-                                   "-O2" "--file" (sh/path-join root "ext/db_mobile/core/adm_core_s.aln")
-                                   "--out-obj" (sh/path-join wd "adm_core_s.o")) "")
-                rplf)))
+         (leaf-argvs (adm-leaf-argvs (sh/path-join root "build/alien") root wd))
+         (rcs (exec-chain (sh/exec-cmd (car leaf-argvs) "") (cdr leaf-argvs))))
     (if (or (not (fx= (at rcs 0) 0))
             (not (build-r2-binary root cc hc-obj leaf-obj sleaf-obj "lib/db_mobile/profile_core_native.aln" obj-core exe-core))
             (not (build-r2-binary root cc hc-obj leaf-obj sleaf-obj "lib/db_mobile/profile_search_native.aln" obj-srch exe-srch)))
@@ -515,8 +466,7 @@
 
 ;; CLI entrypoint: build native objects + benchmark binaries, run 10k/100k rows & 100k search warm/cold, clean up.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
-         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+  (let* ((root (script-root "bench/db_mobile/bench_r2_reopen.c"))
          (cc (or (sh/sys-which "gcc") (sh/sys-which "cc"))))
     (cond
       ((null root) (progn (print-err "[FAIL] run_r2_bench: run from Alien checkout") 1))

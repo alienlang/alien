@@ -14,13 +14,11 @@
 (import web.openapi :as oa)
 (import web.proxy :as proxy)
 (import web.types :as wt)
+(import mvc_test_kit :only (check))
 
 ;; Serialized from the actual schema, not hand-maintained JSON.
 (schema/defschema Item (:table-id 20) (:pk id i64) (:col title str :permit (create) :expose t)
   (:col secret-value str :permit () :expose nil :secret t))
-
-;; Abort an assertion without skipping listener/repository cleanup.
-(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
 
 ;; Retain the actual error in the fixture diagnostic.
 (def- (must a b) ((label str) (r (res/Result a b))) -> a

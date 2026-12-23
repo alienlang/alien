@@ -17,22 +17,11 @@
 (import mvc.stream :as stream)
 (import mvc.telemetry_core :as tc)
 (import mvc.telemetry :as tel)
-
-;; Fail loudly with label if ok is nil.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; True iff r is an Err result.
-(def- (err-p a b) ((r (res/Result a b))) -> bool
-  (match r ((res/Ok _) nil) ((res/Err _) t)))
+(import mvc_test_kit :only (chk has-p rep-str err-p))
 
 ;; Unwrap Ok TelemetryHandle or fail loudly.
 (def- ok-tel ((label str) (r (res/Result tel/TelemetryHandle str))) -> tel/TelemetryHandle
   (match r ((res/Ok h) h) ((res/Err e) (error (cat "FAIL: " label ": " e)))))
-
-;; True iff needle appears in s.
-(def- has-p ((s str) (needle str)) -> bool
-  (fx>= (string-find s needle 0) 0))
 
 ;; Extract body bytes from WebResp (empty string for RespEmpty).
 (def- resp-body-str ((r wt/WebResp)) -> str
@@ -50,14 +39,6 @@
 ;; Build a synthetic WebReq for ACR handler checks.
 (def- mk-req ((method str) (path str) (auth str) (headers (list (pair str str))) (peer str) (body wt/ReqBody)) -> wt/WebReq
   (wt/make-webreq (wt/ProtoH1) method path "" auth headers #() body peer "" 0 "acr-req"))
-
-;; Append s n times into sb and return the concatenated string.
-(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
-
-;; Repeat string s n times.
-(def- rep-str ((s str) (n i64)) -> str
-  (rep-loop s n (strbuf-new (fx* n (len s)))))
 
 ;; Create an empty in-memory MvcRepo with 2 reader actors for poller tests.
 (def- make-test-repo () -> mdl/MvcRepo (!fs !fs-ro !io !actors !try)

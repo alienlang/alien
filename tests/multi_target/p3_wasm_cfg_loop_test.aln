@@ -5,12 +5,7 @@
 
 ;; Trim trailing CR/LF characters from stdout.
 (import testkit :as tk)
-
-(def- p3w-trim ((s str)) -> str
-  (let ((n (len s)))
-    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
-      (p3w-trim (sub s 0 (- n 1)))
-      s)))
+(import runner_fixtures :only (trim-trailing-crlf command-v-or-home))
 
 ;; Run a command via sys-exec and return stdout or raise an error with stderr.
 (def- p3w-exec-ok ((label str) (argv (list str))) -> str !exec
@@ -22,13 +17,9 @@
       out
       (error (cat "p3_wasm_cfg_loop_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
 
-;; Discover a host binary via PATH or $HOME/bin without hardcoded user paths.
-(def- p3w-find-bin ((name str)) -> str !exec
-  (let* ((p (sys-exec (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
-         (s0 (p3w-trim (at p 1))))
-    (if (> (len s0) 0)
-      s0
-      (p3w-trim (at (sys-exec (list "sh" "-c" (cat "[ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\" || true")) "") 1)))))
+;; Discover a host binary via PATH or a vetted $HOME/bin without hardcoded user paths.
+(def- p3w-find-bin ((name str)) -> str (!fs-ro !exec)
+  (command-v-or-home name (list (cat "bin/" name))))
 
 ;; End-to-end Wasm32 library covering structured loops, diamonds, phi-swap, old-space FBIP,
 ;; frozen/shared vector safety, arena writability, OOB trap recovery, and vector-size error.
@@ -230,7 +221,7 @@
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((node-bin (p3w-find-bin "node"))
          (bun-bin (p3w-find-bin "bun"))
-         (dir (p3w-trim (p3w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p3-wasm.XXXXXX"))))
+         (dir (trim-trailing-crlf (p3w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p3-wasm.XXXXXX"))))
          (scfg-w (cat dir "/scfg.wasm"))
          (lib-aln (cat dir "/lib.aln"))
          (vec-aln (cat dir "/veconly.aln"))
@@ -251,7 +242,7 @@
         (write-file vec-aln (p3w-veconly-src))
         (write-file str-aln (p3w-strspec-src))
         (write-file js-p (p3w-js-harness))
-        (let ((mg-wb (p3w-trim (p3w-exec-ok "may-grow-wb"
+        (let ((mg-wb (trim-trailing-crlf (p3w-exec-ok "may-grow-wb"
                                  (list "./build/alien-compiler" "--call" "xa-be-wasm-may-grow-p" "--args"
                                        "((air-inst nil \"l.store.wb\" nil nil nil nil) nil)")))))
           (if (not (equal mg-wb "t"))
@@ -275,11 +266,11 @@
                                            "--wasm-strip" "--wasm-no-eh" "--wasm-min-pages" "16" "--wasm-max-pages" "512"
                                            "--lib-dir" "lib" "--file" "bench/games/bench_kernels_wasm.aln" "--out-obj" bk-w))
         (let ((args (list js-p scfg-w lib-def lib-notc lib-noeh lib-cmp lib-nosimd vec-w str-w bk-w)))
-          (let ((out-n (p3w-trim (p3w-exec-ok "node-check" (cons node-bin args)))))
+          (let ((out-n (trim-trailing-crlf (p3w-exec-ok "node-check" (cons node-bin args)))))
             (if (not (equal out-n "ok")) (error (cat "node check failed: " out-n)))
             (print "[PASS] node: structured CFG, irreducible fallback, GC/OOB/arena/shared-vec, flags, formatter diet"))
           (if (> (len bun-bin) 0)
-            (let ((out-b (p3w-trim (p3w-exec-ok "bun-check" (cons bun-bin args)))))
+            (let ((out-b (trim-trailing-crlf (p3w-exec-ok "bun-check" (cons bun-bin args)))))
               (if (not (equal out-b "ok")) (error (cat "bun check failed: " out-b)))
               (print "[PASS] bun: structured CFG, irreducible fallback, GC/OOB/arena/shared-vec, flags, formatter diet"))
             (print "[SKIP] bun: bun not found")))

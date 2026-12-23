@@ -21,19 +21,9 @@
 (import web.h3_server :as h3s)
 (import web.unified :as uni)
 (import sh :as sh)
+(import mvc_test_kit :only (check must-quiet need))
 
 (data FixtureMsg (Held (worker (pid sym)) (admitted bool)) (ProviderAccepted (request str)) (ReturnedAccepted))
-
-;; Report the first failing integration invariant.
-(def- check ((what str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " what))))
-
-;; Unwrap successful fixture calls without printing credentials or payloads.
-(def- (must a e) ((what str) (r (res/Result a e))) -> a
-  (match r ((res/Ok v) v) ((res/Err _) (error (cat "FAIL: " what)))))
-
-;; Require a fixture resource before proceeding.
-(def- (need a) ((what str) (x (? a))) -> a
-  (if (null x) (error (cat "FAIL: " what)) x))
 
 ;; Use one multipart fixture for multiple transport tags and tenant scopes.
 (def- upload-request ((proto wt/WebProto) (declared str)) -> wt/WebReq
@@ -66,12 +56,12 @@
     (check "storage rejects replaced shard" (res/err-p (storage/storage-get! repo b 1 key)))
     (check "replacement is untouched" (equal (read-file dir) "untouched"))
     (check "restore shard and read" (and (sys-unlink dir) (sys-rename moved dir)
-                                         (equal (must "restored read" (storage/storage-get! repo b 1 key)) "GIF89a")))))
+                                         (equal (must-quiet "restored read" (storage/storage-get! repo b 1 key)) "GIF89a")))))
 
 ;; Put enough unreferenced generations in one shard to require multiple Writer lookups in one page.
 (def- seed-orphans ((root str) (hash str) (n i64)) -> bool !fs
   (if (fx= n 0) t
-    (let ((k (must "paged orphan key" (sc/storage-object-key "t-1" hash (sc/storage-generation-id (fx+ 128 n))))))
+    (let ((k (must-quiet "paged orphan key" (sc/storage-object-key "t-1" hash (sc/storage-generation-id (fx+ 128 n))))))
       (check "write paged orphan" (bytes-write-file "orphan" (cat root "/" (sc/storage-object-path k)) 384))
       (seed-orphans root hash (fx- n 1)))))
 
@@ -79,35 +69,35 @@
 (def- paged-sweep-case ((repo mdl/MvcRepo) (b storage/StorageBackend) (root str) (key sc/ObjectKey))
     -> bool (!fs !fs-ro !io !actors !try)
   (seed-orphans root (sc/objectkey-sha256-hex key) 67)
-  (let* ((p1 (must "first sweep page" (storage/storage-local-sweep-page! repo b 1 1 nil))) (next (cdr p1)))
+  (let* ((p1 (must-quiet "first sweep page" (storage/storage-local-sweep-page! repo b 1 1 nil))) (next (cdr p1)))
     (check "one entry budget forces a continuation" (and next (fx<= (car p1) 1)))
     (check "cursor is tenant-scoped" (res/err-p (storage/storage-local-sweep-page! repo b 2 128 next)))
-    (let ((p2 (must "remaining sweep page" (storage/storage-local-sweep-page! repo b 1 128 next))))
+    (let ((p2 (must-quiet "remaining sweep page" (storage/storage-local-sweep-page! repo b 1 128 next))))
       (check "two Writer batches reclaim exactly the orphan fixtures" (and (fx= (fx+ (car p1) (car p2)) 67) (null (cdr p2))))
-      (check "committed key remains" (equal (must "committed blob" (storage/storage-get! repo b 1 key)) "GIF89a")))))
+      (check "committed key remains" (equal (must-quiet "committed blob" (storage/storage-get! repo b 1 key)) "GIF89a")))))
 
 ;; Exercise durable per-tenant generations, authoritative authorization, tamper checks and exact orphan removal.
 (def- local-case ((repo mdl/MvcRepo) (root str)) -> bool (!fs !fs-ro !io !actors !try !exec)
-  (let* ((p (sc/storage-default-policy)) (b (must "local root" (storage/storage-local-init root 4194304)))
-         (k1 (storage/storedblob-key (must "upload H1" (storage/storage-upload-webreq! repo b 1 p (upload-request (wt/ProtoH1) "image/gif") "file"))))
-         (k2 (storage/storedblob-key (must "upload H2" (storage/storage-upload-webreq! repo b 1 p (upload-request (wt/ProtoH2) "image/gif") "file"))))
+  (let* ((p (sc/storage-default-policy)) (b (must-quiet "local root" (storage/storage-local-init root 4194304)))
+         (k1 (storage/storedblob-key (must-quiet "upload H1" (storage/storage-upload-webreq! repo b 1 p (upload-request (wt/ProtoH1) "image/gif") "file"))))
+         (k2 (storage/storedblob-key (must-quiet "upload H2" (storage/storage-upload-webreq! repo b 1 p (upload-request (wt/ProtoH2) "image/gif") "file"))))
          (path (cat root "/" (sc/storage-object-path k1)))
-         (orphan (must "make orphan key" (sc/storage-object-key "t-1" (sc/objectkey-sha256-hex k1) "0000000000000000")))
+         (orphan (must-quiet "make orphan key" (sc/storage-object-key "t-1" (sc/objectkey-sha256-hex k1) "0000000000000000")))
          (orphan-path (cat root "/" (sc/storage-object-path orphan))))
     (no-overwrite-case repo b root (sc/objectkey-sha256-hex k1))
     (check "distinct immutable generations" (not (equal (sc/objectkey-gen-id k1) (sc/objectkey-gen-id k2))))
     (check "same data hash" (equal (sc/objectkey-sha256-hex k1) (sc/objectkey-sha256-hex k2)))
-    (check "other tenant independently starts at 1" (fx= (must "other tenant" (mdl/next-blob-gen repo 2)) 1))
+    (check "other tenant independently starts at 1" (fx= (must-quiet "other tenant" (mdl/next-blob-gen repo 2)) 1))
     (check "cross-tenant get is denied" (res/err-p (storage/storage-get! repo b 2 k1)))
-    (check "verified read" (equal (must "read" (storage/storage-get! repo b 1 k1)) "GIF89a"))
+    (check "verified read" (equal (must-quiet "read" (storage/storage-get! repo b 1 k1)) "GIF89a"))
     (check "spoof denied" (res/err-p (storage/storage-upload-webreq! repo b 1 p (upload-request (wt/ProtoH3) "image/png") "file")))
     (check "place orphan" (bytes-write-file "GIF89a" orphan-path 384))
-    (check "sweep exact orphan" (fx= (must "sweep" (storage/storage-local-sweep-orphans! repo b 1)) 1))
+    (check "sweep exact orphan" (fx= (must-quiet "sweep" (storage/storage-local-sweep-orphans! repo b 1)) 1))
     (check "orphan unlinked" (null (sys-lstat orphan-path)))
     (check "write tampered file" (bytes-write-file "GIF87a" path 384))
     (check "reject tamper" (res/err-p (storage/storage-get! repo b 1 k1)))
-    (check "delete old generation" (must "old delete" (storage/storage-delete! repo b 1 k1)))
-    (check "new generation survives" (equal (must "new read" (storage/storage-get! repo b 1 k2)) "GIF89a"))
+    (check "delete old generation" (must-quiet "old delete" (storage/storage-delete! repo b 1 k1)))
+    (check "new generation survives" (equal (must-quiet "new read" (storage/storage-get! repo b 1 k2)) "GIF89a"))
     (check "not a directory" (res/err-p (storage/storage-local-init (cat root "/" (sc/storage-object-path k2)) 4194304)))
     (replacement-case repo b root k2)
     (paged-sweep-case repo b root k2)
@@ -156,7 +146,7 @@
     (check "kill a reservation owner" (kill-holder (car holders)))
     (active/end! a (need "killed owner's slot reclaimed" (await-reserve a 1 100)))
     (release-holders (cdr holders))
-    (let* ((key (must "leased key" (sc/storage-object-key "t-1" (crypto/sha256-hex "bytes") "0000000000000001")))
+    (let* ((key (must-quiet "leased key" (sc/storage-object-key "t-1" (crypto/sha256-hex "bytes") "0000000000000001")))
            (ref (need "normal releases return the full staged budget" (await-reserve a 268435456 100))))
       (active/end! a ref)
       (let ((p (reservation-worker a 268435456 key (self))))
@@ -173,11 +163,11 @@
 ;; Confirm memory quota mutations are serialized by the actor, including release after metadata tombstone.
 (def- memory-case ((repo mdl/MvcRepo)) -> bool (!io !actors !fs !fs-ro !try)
   (let* ((b (storage/storage-memory-init 6)) (p (sc/storage-default-policy)) (req (upload-request (wt/ProtoH3) "image/gif"))
-         (k (storage/storedblob-key (must "memory upload" (storage/storage-upload-webreq! repo b 5 p req "file")))))
+         (k (storage/storedblob-key (must-quiet "memory upload" (storage/storage-upload-webreq! repo b 5 p req "file")))))
     (check "memory cap" (res/err-p (storage/storage-upload-webreq! repo b 5 p req "file")))
-    (check "memory read" (equal (must "memory get" (storage/storage-get! repo b 5 k)) "GIF89a"))
-    (must "memory delete" (storage/storage-delete! repo b 5 k))
-    (must "memory reclaimed" (storage/storage-upload-webreq! repo b 5 p req "file"))
+    (check "memory read" (equal (must-quiet "memory get" (storage/storage-get! repo b 5 k)) "GIF89a"))
+    (must-quiet "memory delete" (storage/storage-delete! repo b 5 k))
+    (must-quiet "memory reclaimed" (storage/storage-upload-webreq! repo b 5 p req "file"))
     (storage/storage-stop b)))
 
 ;; Read one small fixture command without treating socket chunk boundaries as line boundaries.
@@ -242,7 +232,7 @@
 ;; Mount the same buffered storage controller on each fixture listener.
 (def- start-upload-listener ((cfg uni/UnifiedServerCfg) (repo mdl/MvcRepo) (b storage/StorageBackend) (policy sc/StorageUploadPolicy))
     -> uni/UnifiedServerHandle (!io !actors !fs !fs-ro !try)
-  (must "upload listener starts" (uni/unified-server-start-handler cfg
+  (must-quiet "upload listener starts" (uni/unified-server-start-handler cfg
     (lambda ((req wt/WebReq) (_ wt/ReqEnv)) -> wt/WebResp
       (match (storage/storage-upload-webreq! repo b 10 policy req "file")
         ((res/Ok _) (wt/resp-text 201 "stored"))
@@ -292,7 +282,7 @@
 
 ;; Exercise socket handoff with leftover pipelined bytes and a split inside the multipart body.
 (def- stream-case ((repo mdl/MvcRepo) (root str)) -> bool (!io !actors !fs !fs-ro !try)
-  (let* ((b (must "stream storage" (storage/storage-local-init root 16777216)))
+  (let* ((b (must-quiet "stream storage" (storage/storage-local-init root 16777216)))
          (request (upload-request (wt/ProtoH1) "image/gif"))
          (data (match (wt/webreq-body request) ((wt/ReqBytes bytes) bytes) (_ "")))
          (length (len data)) (cut (fx- length 12)) (listener (net/acr-tcp-listen-opt 0)))
@@ -303,9 +293,9 @@
         (if (or (null client) (null server)) (error "stream socket pair unavailable")
           (let ((p (sc/make-storageuploadpolicy 16777216 (list "image/gif") nil)))
             (check "stream tail written" (tcp-reply client (cat (sub data cut length) "NEXT")))
-            (let ((blob (must "stream upload" (storage/storage-stream-upload-fd! repo b 3 p "file" server
+            (let ((blob (must-quiet "stream upload" (storage/storage-stream-upload-fd! repo b 3 p "file" server
                           "multipart/form-data; boundary=w6" length (sub data 0 cut) (fx- length cut) (wire/service-deadline 4000)))))
-              (check "prefix handed off once" (equal (must "stream read" (storage/storage-get! repo b 3 (storage/storedblob-key blob))) "GIF89a"))
+              (check "prefix handed off once" (equal (must-quiet "stream read" (storage/storage-get! repo b 3 (storage/storedblob-key blob))) "GIF89a"))
               (check "stream did not consume pipeline" (equal (net/acr-tcp-read-opt server 4 1000) "NEXT")))
             (net/acr-tcp-close client) (net/acr-tcp-close server) (storage/storage-stop b)))))))
 
@@ -333,7 +323,7 @@
              (cfg (sc/make-s3signingcfg "http" "127.0.0.1" p "fixture" t "us-east-1" "fixture-key" "fixture-secret" "f+/="))
              (b (storage/storage-s3-init cfg "" 4000)))
         (spawn (lambda () -> bool (s3-fixture fd p)) nil)
-        (must "signed S3 PUT" (storage/storage-upload-webreq! repo b 4 (sc/storage-default-policy)
+        (must-quiet "signed S3 PUT" (storage/storage-upload-webreq! repo b 4 (sc/storage-default-policy)
                   (upload-request (wt/ProtoH3) "image/gif") "file"))
         (storage/storage-stop b)))))
 
@@ -357,30 +347,30 @@
 
 ;; Verify enqueue rollback, atomic insertion, fencing, and immediate permanent DLQ.
 (def- outbox-case ((repo mdl/MvcRepo) (p mc/MailJobPayload)) -> bool (!io !actors)
-  (let ((op (must "outbox op" (mail/mail-enqueue-outbox-op p))))
+  (let ((op (must-quiet "outbox op" (mail/mail-enqueue-outbox-op p))))
     (check "outbox rollback" (res/err-p (mdl/repo-write-batch repo nil (list op (mdl/OpAllocSeq 9)))))
-    (check "rolled back job absent" (null (must "empty queue" (job/job-claim-next! repo "mail" 5000))))
-    (must "outbox commit" (mdl/repo-write-batch repo nil (list op)))
-    (must "set test clock" (mdl/repo-set-test-clock-ms! repo 25000))
-    (let ((j (must "claim live outbox job" (job/job-claim-next! repo "mail" 5000))))
+    (check "rolled back job absent" (null (must-quiet "empty queue" (job/job-claim-next! repo "mail" 5000))))
+    (must-quiet "outbox commit" (mdl/repo-write-batch repo nil (list op)))
+    (must-quiet "set test clock" (mdl/repo-set-test-clock-ms! repo 25000))
+    (let ((j (must-quiet "claim live outbox job" (job/job-claim-next! repo "mail" 5000))))
       (if (null j) (error "outbox job missing")
         (let ((id (job/mvcjob-id j)) (ep (job/mvcjob-lease-epoch j)))
           (check "stale retry fence" (res/err-p (job/job-retry-at! repo id (fx+ ep 1) "stale" 7000)))
           (check "stale DLQ fence" (res/err-p (job/job-dead-letter! repo id (fx+ ep 1) "stale")))
           (check "retry-at rejects past time" (res/err-p (mdl/repo-write-batch repo nil (list (mdl/OpJobRetryAt id ep "past" 24999)))))
-          (must "schedule exact retry" (mdl/repo-write-batch repo nil (list (mdl/OpJobRetryAt id ep "slow down" 32000))))
-          (check "not due before target" (null (must "early claim" (job/job-claim-next! repo "mail" 5000))))
-          (must "advance test clock" (mdl/repo-set-test-clock-ms! repo 32000))
-          (let ((retried (must "claim due retry" (job/job-claim-next! repo "mail" 5000))))
+          (must-quiet "schedule exact retry" (mdl/repo-write-batch repo nil (list (mdl/OpJobRetryAt id ep "slow down" 32000))))
+          (check "not due before target" (null (must-quiet "early claim" (job/job-claim-next! repo "mail" 5000))))
+          (must-quiet "advance test clock" (mdl/repo-set-test-clock-ms! repo 32000))
+          (let ((retried (must-quiet "claim due retry" (job/job-claim-next! repo "mail" 5000))))
             (if (null retried) (error "expected due job")
               (let ((new-ep (job/mvcjob-lease-epoch retried)))
                 (check "old epoch cannot complete" (res/err-p (job/job-complete! repo id ep)))
-                (check "immediate DLQ" (must "live lease DLQ" (job/job-dead-letter! repo id new-ep "SMTP rejected with 550")))
-                (check "DLQ despite spare attempts" (fx= (len (must "list DLQ" (job/job-list-dlq repo "mail" 10))) 1))))))))))
+                (check "immediate DLQ" (must-quiet "live lease DLQ" (job/job-dead-letter! repo id new-ep "SMTP rejected with 550")))
+                (check "DLQ despite spare attempts" (fx= (len (must-quiet "list DLQ" (job/job-list-dlq repo "mail" 10))) 1))))))))))
 
 ;; Poll a dedicated queue while its supervised worker completes one permanent delivery failure.
 (def- await-mail-dlq ((repo mdl/MvcRepo) (attempts i64)) -> bool (!io !actors)
-  (let ((rows (must "read supervised DLQ" (job/job-list-dlq repo "mail-pool" 5))))
+  (let ((rows (must-quiet "read supervised DLQ" (job/job-list-dlq repo "mail-pool" 5))))
     (cond ((not (null rows)) (and (fx= (job/mvcdlqjob-attempts (car rows)) 1)
                                   (equal (job/mvcdlqjob-last-err (car rows)) "HTTP mail status 400")))
           ((fx<= attempts 0) nil)
@@ -397,10 +387,10 @@
 
 ;; Use the same queued message to show invalid configurations refuse and a valid provider can deliver it.
 (def- pool-case ((repo mdl/MvcRepo) (msg mc/ValidatedEmail) (closed mail/MailTransport)) -> bool (!io !fs-ro !actors !try)
-  (let* ((payload (must "pool payload" (mc/mail-build-job-payload "mail-pool" "deliver" msg
+  (let* ((payload (must-quiet "pool payload" (mc/mail-build-job-payload "mail-pool" "deliver" msg
                     "Thu, 01 Jan 1970 00:00:00 +0000" "<pool@example.com>" "pool" 4 0)))
-         (op (must "pool outbox op" (mail/mail-enqueue-outbox-op payload)))
-         (_ (must "enqueue pool outbox op" (mdl/repo-write-batch repo nil (list op))))
+         (op (must-quiet "pool outbox op" (mail/mail-enqueue-outbox-op payload)))
+         (_ (must-quiet "enqueue pool outbox op" (mdl/repo-write-batch repo nil (list op))))
          (implicit (mail/SmtpTlsImplicit "")) (no-auth (mail/SmtpAuthNone)))
     (refuse-outbox repo "STARTTLS refuses to start" closed)
     (refuse-outbox repo "invalid SMTP host refuses to start"
@@ -415,7 +405,7 @@
       (if (null listener) (error "mail pool fixture listener failed")
         (let ((fd (car listener)))
           (spawn (lambda () -> bool (provider fd "400 Rejected")) nil)
-          (let* ((p (must "valid outbox starts" (mail/mail-start-outbox repo "mail-pool" "deliver" (loopback-provider (cdr listener)) 1 5000 15 2)))
+          (let* ((p (must-quiet "valid outbox starts" (mail/mail-start-outbox repo "mail-pool" "deliver" (loopback-provider (cdr listener)) 1 5000 15 2)))
                  (delivered (await-mail-dlq repo 100)) (stopped (job/job-pool-stop p)))
             (check "only the valid transport claims the job; HTTP rejection is DLQ on attempt one" (and stopped delivered))))))))
 
@@ -439,17 +429,17 @@
 
 ;; Execute the real mail transport while leaving lease completion to the caller.
 (def- deliver-job ((transport mail/MailTransport) (j job/MvcJob)) -> bool (!io !actors !fs-ro !try)
-  (let ((delivery (must "decode claimed mail" (mc/mail-decode-job-payload (job/mvcjob-payload j)))))
+  (let ((delivery (must-quiet "decode claimed mail" (mc/mail-decode-job-payload (job/mvcjob-payload j)))))
     (match (mail/mail-send! transport delivery (or (job/mvcjob-idempotency-key j) "") (job/mvcjob-attempts j) 0)
       ((job/JobExecOk) t) (_ nil))))
 
 ;; Kill after provider acceptance but before completion; the next lease must send identical wire bytes.
 (def- crash-after-accept-case ((repo mdl/MvcRepo) (msg mc/ValidatedEmail)) -> bool (!io !fs-ro !actors !try)
-  (let* ((p (must "retry payload" (mc/mail-build-job-payload "crash-mail" "deliver" msg
+  (let* ((p (must-quiet "retry payload" (mc/mail-build-job-payload "crash-mail" "deliver" msg
                 "Thu, 01 Jan 1970 00:00:00 +0000" "<stable@example.com>" "stable-key" 4 0)))
-         (op (must "retry enqueue op" (mail/mail-enqueue-outbox-op p)))
-         (_ (must "enqueue retry fixture" (mdl/repo-write-batch repo nil (list op))))
-         (first (must "claim retry fixture" (job/job-claim-next! repo "crash-mail" 5000)))
+         (op (must-quiet "retry enqueue op" (mail/mail-enqueue-outbox-op p)))
+         (_ (must-quiet "enqueue retry fixture" (mdl/repo-write-batch repo nil (list op))))
+         (first (must-quiet "claim retry fixture" (job/job-claim-next! repo "crash-mail" 5000)))
          (listener (net/acr-tcp-listen-opt 0)))
     (if (or (null first) (null listener)) (error "crash fixture setup failed")
       (let* ((lfd (car listener)) (tx (loopback-provider (cdr listener))) ((parent (pid FixtureMsg)) (self))
@@ -462,9 +452,9 @@
         (check "real provider acceptance returned before killing worker"
           (recv-match ((ReturnedAccepted) t) ((:after 5000) nil)))
         (check "kill worker before it completes the lease" (kill-holder worker))
-        (check "job not claimable before lease expiry" (null (must "live lease" (job/job-claim-next! repo "crash-mail" 5000))))
-        (must "expire crashed worker lease" (mdl/repo-set-test-clock-ms! repo (fx+ (job/mvcjob-lease-until-unix-ms first) 1)))
-        (let ((retry (need "expired lease available" (must "reclaim after crash" (job/job-claim-next! repo "crash-mail" 5000)))))
+        (check "job not claimable before lease expiry" (null (must-quiet "live lease" (job/job-claim-next! repo "crash-mail" 5000))))
+        (must-quiet "expire crashed worker lease" (mdl/repo-set-test-clock-ms! repo (fx+ (job/mvcjob-lease-until-unix-ms first) 1)))
+        (let ((retry (need "expired lease available" (must-quiet "reclaim after crash" (job/job-claim-next! repo "crash-mail" 5000)))))
           (check "same mail is reclaimed at the next epoch" (and (fx= (job/mvcjob-id retry) (job/mvcjob-id first))
                  (fx> (job/mvcjob-lease-epoch retry) (job/mvcjob-lease-epoch first)) (fx= (job/mvcjob-attempts retry) 2)))
           (check "retried mail accepted" (deliver-job tx retry))
@@ -472,18 +462,18 @@
                  (b (recv-match ((ProviderAccepted req) req) ((:after 3000) ""))))
             (check "retry repeats the exact request with stable identity" (and (equal a b)
                    (fx>= (string-find a "Idempotency-Key: stable-key\r\n" 0) 0) (fx>= (string-find a "<stable@example.com>" 0) 0))))
-          (must "complete retried delivery" (job/job-complete! repo (job/mvcjob-id retry) (job/mvcjob-lease-epoch retry))))))))
+          (must-quiet "complete retried delivery" (job/job-complete! repo (job/mvcjob-id retry) (job/mvcjob-lease-epoch retry))))))))
 
 ;; Poll for completion without advancing the Writer's test clock.
 (def- await-completion ((repo mdl/MvcRepo) (id i64) (left i64)) -> bool (!io !actors)
-  (cond ((null (must "read retry fixture" (job/job-get repo id))) t)
+  (cond ((null (must-quiet "read retry fixture" (job/job-get repo id))) t)
         ((fx<= left 0) nil)
         (t (recv-match ((:after 10) (await-completion repo id (fx- left 1)))))))
 
 ;; A negative retry delay must requeue immediately, not wait for lease expiry.
 (def- negative-retry-case ((repo mdl/MvcRepo)) -> bool (!io !actors !try)
-  (let* ((j (must "retry fixture" (job/make-job-insert "negative-retry" "run" "{}" "" 3 0)))
-         (id (must "enqueue retry fixture" (job/enqueue-job! repo j)))
+  (let* ((j (must-quiet "retry fixture" (job/make-job-insert "negative-retry" "run" "{}" "" 3 0)))
+         (id (must-quiet "enqueue retry fixture" (job/enqueue-job! repo j)))
          (p (job/job-pool-start-ex repo "negative-retry" 1 5000 15 500 2
               (lambda ((claimed job/MvcJob)) -> job/JobExecOutcome
                 (if (fx= (job/mvcjob-attempts claimed) 1) (job/JobExecRetryIn -15 "retry now") (job/JobExecOk)))))
@@ -495,10 +485,10 @@
 (def- mail-case ((repo mdl/MvcRepo)) -> bool (!io !fs-ro !actors !try)
   (let* ((draft (mc/make-emaildraft "sender@example.com" nil nil (list "bcc@example.com") nil "hello" nil))
          (doc (html/html-sb-finish (html/html-sb-leaf (html/html-builder-new) 'p "preview")))
-         (msg (must "build mail" (mc/mail-build draft "" doc)))
-         (p (must "build outbox" (mc/mail-build-job-payload "mail" "deliver" msg "Thu, 01 Jan 1970 00:00:00 +0000"
+         (msg (must-quiet "build mail" (mc/mail-build draft "" doc)))
+         (p (must-quiet "build outbox" (mc/mail-build-job-payload "mail" "deliver" msg "Thu, 01 Jan 1970 00:00:00 +0000"
                         "<fixture@example.com>" "fixture" 6 0)))
-         (d (must "decode outbox" (mc/mail-decode-job-payload (mc/mailjobpayload-payload-json p))))
+         (d (must-quiet "decode outbox" (mc/mail-decode-job-payload (mc/mailjobpayload-payload-json p))))
          (preview (mail/mail-preview-start 1))
          (closed (mail/SmtpTransport (mail/make-smtpcfg "127.0.0.1" 587 "example.com" (mail/SmtpTlsStartTls "") (mail/SmtpAuthNone) 1000))))
     (check "STARTTLS permanently unavailable" (match (mail/mail-send! closed d "fixture" 0 0)
@@ -524,9 +514,9 @@
   (let* ((root (or (sh/getenv "ALIEN_MVC_TEST_DIR") "")) (blobs (cat root "/blobs")))
     (check "fixture root required" (not (equal root "")))
     (check "make blobs dir" (sys-mkdir blobs))
-    (let* ((db (must "create Tier2 database" (mig/disk-db-create (cat root "/db") "aabbccddeeff0011" (mig/DurableTier2Sync) 0)))
+    (let* ((db (must-quiet "create Tier2 database" (mig/disk-db-create (cat root "/db") "aabbccddeeff0011" (mig/DurableTier2Sync) 0)))
            (migrated (mig/migrate-up! db nil 1700000000))
-           (repo (must "start repo" (mdl/mvc-repo-start-cfg (car migrated) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 10000)))))
+           (repo (must-quiet "start repo" (mdl/mvc-repo-start-cfg (car migrated) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 10000)))))
       (local-case repo blobs)
       (stream-case repo blobs)
       (protocol-limit-case repo)
@@ -535,8 +525,8 @@
       (s3-case repo)
       (mail-case repo)
       (check "repo stop" (mdl/mvc-repo-stop repo))
-      (let* ((next (must "reopen" (mig/disk-db-open-mode (cat root "/db") 0 (mig/DurableTier2Sync))))
-             (r2 (must "restart repo" (mdl/mvc-repo-start-cfg next nil (mdl/make-mvcrepocfg 0 nil nil 0 t 10000)))))
-        (check "durable generation" (fx= (must "generation after reopen" (mdl/next-blob-gen r2 1)) 3))
+      (let* ((next (must-quiet "reopen" (mig/disk-db-open-mode (cat root "/db") 0 (mig/DurableTier2Sync))))
+             (r2 (must-quiet "restart repo" (mdl/mvc-repo-start-cfg next nil (mdl/make-mvcrepocfg 0 nil nil 0 t 10000)))))
+        (check "durable generation" (fx= (must-quiet "generation after reopen" (mdl/next-blob-gen r2 1)) 3))
         (check "reopened repo stop" (mdl/mvc-repo-stop r2)))
       42)))

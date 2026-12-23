@@ -8,6 +8,8 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import runner_fixtures :only (command-v-or-home))
+(import mt_test_helpers :only (exec-sh))
 
 ;; Record a PASS/FAIL/SKIP check into state tuple (pass fail skip); converts SKIP to FAIL when `no-skip` is true.
 (def- p10-record ((st any) (tag str) (label str) (no-skip bool)) -> any !io
@@ -27,13 +29,9 @@
     (p10-record st "PASS" label no-skip)
     (p10-record st "FAIL" (cat label ": " detail) no-skip)))
 
-;; Run a POSIX shell command and return (rc stdout stderr).
-(def- p10-sh ((cmd str)) -> any !exec
-  (sys-exec (list "/bin/sh" "-c" cmd) ""))
-
 ;; Detect strict no-skip mode from `--no-skip` argv or `ALIEN_NO_SKIP=1` / `CI=1`.
 (def- p10-no-skip-p ((argv any)) -> bool !exec
-  (let* ((env-r (p10-sh "if [ \"${ALIEN_NO_SKIP:-0}\" = \"1\" ] || [ \"${CI:-0}\" = \"1\" ] || [ \"${CI:-}\" = \"true\" ]; then echo 1; else echo 0; fi"))
+  (let* ((env-r (exec-sh "if [ \"${ALIEN_NO_SKIP:-0}\" = \"1\" ] || [ \"${CI:-0}\" = \"1\" ] || [ \"${CI:-}\" = \"true\" ]; then echo 1; else echo 0; fi"))
          (env-on (equal (s/trim (nth 1 env-r)) "1")))
     (or env-on (p10-argv-has-p argv "--no-skip"))))
 
@@ -46,17 +44,16 @@
 
 ;; Find an objdump binary (GNU objdump or llvm-objdump) supporting AArch64 disassembly, or return "".
 (def- p10-find-objdump () -> str !exec
-  (let ((r (p10-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64 || \"$b\" --version 2>&1 | grep -qi llvm; then echo \"$b\"; exit 0; fi; fi; done")))
+  (let ((r (exec-sh "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64 || \"$b\" --version 2>&1 | grep -qi llvm; then echo \"$b\"; exit 0; fi; fi; done")))
     (s/trim (nth 1 r))))
 
-;; Find a qemu-aarch64 binary on PATH or user bin directories, or return "".
-(def- p10-find-qemu () -> str !exec
-  (let ((r (p10-sh "if command -v qemu-aarch64 >/dev/null 2>&1; then command -v qemu-aarch64; exit 0; fi; for b in \"$HOME/.local/bin/qemu-aarch64\" \"$HOME/bin/qemu-aarch64\"; do if [ -x \"$b\" ]; then echo \"$b\"; exit 0; fi; done")))
-    (s/trim (nth 1 r))))
+;; Find a qemu-aarch64 binary on PATH or vetted user bin directories, or return "".
+(def- p10-find-qemu () -> str (!fs-ro !exec)
+  (command-v-or-home "qemu-aarch64" (list ".local/bin/qemu-aarch64" "bin/qemu-aarch64")))
 
 ;; Count output lines of `cmd` matching extended regex `pat`.
 (def- p10-count ((cmd str) (pat str)) -> i64 !exec
-  (let ((txt (s/trim (nth 1 (p10-sh (cat cmd " | grep -Ec '" pat "'"))))))
+  (let ((txt (s/trim (nth 1 (exec-sh (cat cmd " | grep -Ec '" pat "'"))))))
     (if (fx= (len txt) 0) 0 (int txt))))
 
 ;; Build a raw AArch64 disassembly command for an ELF binary, supporting both GNU objdump and llvm-objdump.
@@ -274,7 +271,7 @@
          (_w (write-file air (p10-air-kernel-mod)))
          (rb (sys-exec (list (tk/resolve-selftest-compiler) "--call" "xa-be-a64-emit-air-raw-elf"
                              "--aln-file-arg" air "--out-elf" elf) ""))
-         (_ch (if (fx= (nth 0 rb) 0) (p10-sh (cat "chmod +x \"" elf "\"")) (list 0 "" "")))
+         (_ch (if (fx= (nth 0 rb) 0) (exec-sh (cat "chmod +x \"" elf "\"")) (list 0 "" "")))
          (built (fx= (nth 0 rb) 0))
          (s0 (p10-check st "compile AIR-L codegen kernel module to AArch64 ELF" built (nth 2 rb) no-skip))
          (s1
@@ -396,7 +393,7 @@
 ;; Count decoded AArch64 instructions inside user functions (`xfn_*`) of an object file.
 (def- p10-count-xfn-insns ((od str) (obj str)) -> i64 !exec
   (let* ((cmd (cat "\"" od "\" -d \"" obj "\" | awk '/^[0-9a-f]+ <xfn_/{p=1} p&&/^[[:space:]]+[0-9a-f]+:/{c++} /^$/{p=0} END{print c+0}'"))
-         (txt (s/trim (nth 1 (p10-sh cmd)))))
+         (txt (s/trim (nth 1 (exec-sh cmd)))))
     (if (fx= (len txt) 0) 0 (int txt))))
 
 ;; Verify Alien -O1 == -O2 parity on QEMU, measure -O2 vs -O1 insn reduction, verify Mach-O .o, and verify backtraces.
@@ -446,7 +443,7 @@
          (_wd (write-file dsrc (p10-darwin-lib-src)))
          (rd (sys-exec (list "build/alien" "--file" dsrc "-O2" "--lib" "--target" "aarch64-apple-darwin" "--out-obj" dobj) ""))
          (hdr-hex (if (fx= (nth 0 rd) 0)
-                    (s/trim (nth 1 (p10-sh (cat "od -An -tx1 -N8 \"" dobj "\" | tr -d ' \\n'"))))
+                    (s/trim (nth 1 (exec-sh (cat "od -An -tx1 -N8 \"" dobj "\" | tr -d ' \\n'"))))
                     ""))
          (mach-ok (equal hdr-hex "cffaedfe0c000001"))
          (dmadd (if (and mach-ok (fx> (len od) 0)) (p10-count (p10-dis-obj-cmd od dobj) "\\smadd\\s+x") 0))

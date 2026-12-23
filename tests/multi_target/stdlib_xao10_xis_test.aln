@@ -24,25 +24,8 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
-
-;; Record a pass/fail check and update the running failure count.
-(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " msg)) fail)
-    (progn (print (cat "  [FAIL] " msg " :: " detail)) (fx+ fail 1))))
-
-;; Discover qemu-aarch64 via $HOME/.local/bin or PATH (never hardcodes a user home path).
-(def- find-qemu () -> any (!fs-ro !exec)
-  (let* ((home (sh/getenv-or "HOME" ""))
-         (loc (if (equal home "") "" (cat home "/.local/bin/qemu-aarch64"))))
-    (cond
-      ((and (not (equal loc "")) (sh/exec-p loc)) loc)
-      (t (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))))
-
-;; Run binary natively on x86-64 or under qemu-aarch64 when `qemu` is a path string.
-(def- run-tgt ((bin str) (args (list str)) (qemu any)) -> vec !exec
-  (let ((cmd (cons bin args)))
-    (sh/exec-cmd (if (stringp qemu) (cons qemu cmd) cmd) "")))
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (chk-full-detail find-qemu-local-bin run-tgt))
 
 ;; Run a command with extra environment variables via POSIX /usr/bin/env.
 (def- run-env ((envs (list str)) (cmd (list str))) -> vec !exec
@@ -199,24 +182,24 @@
          (rw (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--stdlib-cache-verify-ir" "--json" "--bin" w-elf) ""))
          (jm (parse-json-obj (at rw 1)))
          (od (sh/exec-cmd (list d-elf) "")) (ow (sh/exec-cmd (list w-elf) ""))
-         (f1 (chk (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at rw 0) 0))
+         (f1 (chk-full-detail (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at rw 0) 0))
                "A1a: direct, cold, and warm --stdlib-cache-verify-ir compiles succeed"
                (cat "rd=" (str (at rd 0)) " rc=" (str (at rc 0)) " rw=" (str (at rw 0)) " err=" (at rw 2)) fail))
          (f2 (let ((tot (jint jm "stdlib_units_total")) (hit (jint jm "stdlib_units_hit"))
                    (miss (jint jm "stdlib_units_miss")) (l2 (jint jm "stdlib_units_layer2_bypass")))
-               (chk (and (jbool jm "stdlib_cache_active") (fx>= tot 8) (fx= hit tot)
+               (chk-full-detail (and (jbool jm "stdlib_cache_active") (fx>= tot 8) (fx= hit tot)
                          (fx= miss 0) (fx= l2 0) (jbool jm "rt_hit") (jbool jm "stdlib_hit"))
                  (cat "A1b: " (str hit) "/" (str tot) " stdlib units (incl. json_scan & crypto) + rt + stdlib hit with 0 Layer-2 bypass")
                  (at rw 1) f1)))
-         (f3 (chk (and (fx> (jint jm "xis_leaves_loaded") 0) (fx>= (jint jm "xis_uses_emitted") 1))
+         (f3 (chk-full-detail (and (fx> (jint jm "xis_leaves_loaded") 0) (fx>= (jint jm "xis_uses_emitted") 1))
                (cat "A1c: total zero-imm-data .xis admitted (" (str (jint jm "xis_leaves_loaded")) ") & spliced (" (str (jint jm "xis_uses_emitted")) ") under --verify-ir")
                (at rw 1) f2))
-         (f4 (chk (and (jbool jm "xaoa_compacted")
+         (f4 (chk-full-detail (and (jbool jm "xaoa_compacted")
                        (fx< (fx* (jint jm "fspans_kept") 2) (jint jm "fspans_total"))
                        (fx< (fx* (jint jm "dspans_kept") 2) (jint jm "dspans_total")))
                (cat "A1d: XAOA compaction shakes >50% of fspans (" (str (jint jm "fspans_kept")) "/" (str (jint jm "fspans_total")) ") & dspans")
                (at rw 1) f3))
-         (f5 (chk (and (fx= (at od 0) 0) (fx= (at ow 0) 0) (equal (at od 1) (at ow 1))
+         (f5 (chk-full-detail (and (fx= (at od 0) 0) (fx= (at ow 0) 0) (equal (at od 1) (at ow 1))
                        (equal (sha256-file c-elf) (sha256-file w-elf))
                        (fx<= (fx* (sh/file-size w-elf) 100) (fx* (sh/file-size d-elf) 102)))
                (cat "A1e: cold==warm byte-identical ELF SHA-256, exact stdout parity & <=1.02x size (" (str (sh/file-size w-elf)) " B vs " (str (sh/file-size d-elf)) " B)")
@@ -228,7 +211,7 @@
          (sz-d (if (fx= (at rj1 0) 0) (sh/file-size jwd) -1))
          (sz-w (if (fx= (at rj2 0) 0) (sh/file-size jww) -1))
          (jm2 (parse-json-obj (at rj2 1))))
-    (chk (and (fx= (at rj1 0) 0) (fx= (at rj2 0) 0) (fx> sz-d 0) (fx> sz-w 0)
+    (chk-full-detail (and (fx= (at rj1 0) 0) (fx= (at rj2 0) 0) (fx> sz-d 0) (fx> sz-w 0)
               (fx= (jint jm2 "stdlib_units_layer2_bypass") 0)
               (fx<= (fx* sz-w 100) (fx* sz-d 102)) (fx>= (jint jm2 "xis_uses_emitted") 1))
       (cat "A1f: multi-lib sjson+crypto json_web ELF size <= 1.02x direct -O2 (" (str sz-w) " B vs " (str sz-d) " B)")
@@ -248,7 +231,7 @@
          (r2 (sh/exec-cmd (list alien "--lib-dir" ld "--file" app "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--bin" es) ""))
          (o1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list ed) "") (vec 1 "" "")))
          (o2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list es) "") (vec 1 "" ""))))
-    (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at o1 0) 0) (fx= (at o2 0) 0)
+    (chk-full-detail (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at o1 0) 0) (fx= (at o2 0) 0)
               (equal (at o1 1) (at o2 1)) (equal (s/trim (at o2 1)) "D\nB\nC\nAPP\nMAIN"))
       "A2: diamond import xa_init -> freeze -> xa_top order preserved with 0 directly called exports"
       (cat "d=" (s/trim (at o1 1)) " sc=" (s/trim (at o2 1)) " err=" (at r2 2)) fail)))
@@ -279,7 +262,7 @@
          (jm (parse-json-obj (at r1s 1)))
          (o1d (if (fx= (at r1d 0) 0) (sh/exec-cmd (list e1d) "") (vec 1 "" "")))
          (o1s (if (fx= (at r1s 0) 0) (sh/exec-cmd (list e1s) "") (vec 1 "" "")))
-         (f1 (chk (and (fx= (at r1d 0) 0) (fx= (at r1s 0) 0) (fx= (at o1d 0) 0) (fx= (at o1s 0) 0)
+         (f1 (chk-full-detail (and (fx= (at r1d 0) 0) (fx= (at r1s 0) 0) (fx= (at o1d 0) 0) (fx= (at o1s 0) 0)
                        (equal (at o1d 1) (at o1s 1)) (fx>= (jint jm "xis_uses_emitted") 2)
                        (fx>= (string-find (at o1s 1) "SIDE-FX" 0) 0)
                        (fx>= (string-find (at o1s 1) "importer-d0-const:42:(11 21 31):15" 0) 0))
@@ -296,7 +279,7 @@
          (r2s (sh/exec-cmd (list alien "--lib-dir" ld "--file" app2 "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--bin" e2s) ""))
          (o2d (if (fx= (at r2d 0) 0) (sh/exec-cmd (list e2d) "") (vec 0 "" "")))
          (o2s (if (fx= (at r2s 0) 0) (sh/exec-cmd (list e2s) "") (vec 0 "" ""))))
-    (chk (and (fx= (at r2d 0) 0) (fx= (at r2s 0) 0) (not (fx= (at o2d 0) 0)) (not (fx= (at o2s 0) 0))
+    (chk-full-detail (and (fx= (at r2d 0) 0) (fx= (at r2s 0) 0) (not (fx= (at o2d 0) 0)) (not (fx= (at o2s 0) 0))
               (fx>= (string-find (cat (at o2d 1) (at o2d 2)) "expected i64" 0) 0)
               (fx>= (string-find (cat (at o2s 1) (at o2s 2)) "expected i64" 0) 0))
       "A4b: dynamically wrong-typed call left unspliced raises identical runtime type error"
@@ -308,7 +291,7 @@
          (_w1 (write-txt a5-src "(import sjson :as j)\n(def compute-answer () -> i64 (if (j/json-true-p (j/json-true)) 4242 0))\n"))
          (r5 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" a5-src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--bin" a5-elf) ""))
          (o5 (if (fx= (at r5 0) 0) (sh/exec-cmd (list a5-elf "--call" "compute-answer") "") (vec 1 "" "")))
-         (f1 (chk (and (fx= (at r5 0) 0) (fx= (at o5 0) 0) (equal (s/trim (at o5 1)) "4242"))
+         (f1 (chk-full-detail (and (fx= (at r5 0) 0) (fx= (at o5 0) 0) (equal (s/trim (at o5 1)) "4242"))
                "A5: dynamic rt_find_export / --call preserves xa_exports_table under XAOA compaction"
                (cat "rc=" (str (at o5 0)) " out=" (at o5 1) " err=" (at r5 2)) fail))
          ;; A6: Compacted-link forced-GC witness (NO compile-time --gc-size; live heap values held solely in coalesced .gdata quotes/bigints + rt_static_roots).
@@ -326,7 +309,7 @@
                (run-env '("ALIEN_GC_STATS=1") (list a6-elf "--gc-size" "65536" "--" "cli-root-tok"))
                (vec 1 "" "")))
          (gc-txt (cat (at o6 1) (at o6 2))))
-    (chk (and (fx= (at r6 0) 0) (jbool jm6 "xaoa_compacted") (fx= (at o6 0) 0)
+    (chk-full-detail (and (fx= (at r6 0) 0) (jbool jm6 "xaoa_compacted") (fx= (at o6 0) 0)
               (fx>= (string-find (at o6 1) "(gc-root-list 1 2 3)|999999999999999999999999999999|(\"cli-root-tok\")|" 0) 0)
               (fx>= (string-find gc-txt "GC_COLLECTIONS=" 0) 0)
               (not (fx>= (string-find gc-txt "GC_COLLECTIONS=0 " 0) 0)))
@@ -356,7 +339,7 @@
                             (fx> (fx- (at pv 24) (at pv 23)) 0))))
          (r-lk (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," xao) "--out-elf" elf-ok) ""))
          (o-ok (if (fx= (at r-lk 0) 0) (sh/exec-cmd (list elf-ok) "") (vec 1 "" "")))
-         (f1 (chk (and (fx= (at r-rt 0) 0) (fx= (at r-u 0) 0) (fx= z11 0) (fx= z12 0) has-meta
+         (f1 (chk-full-detail (and (fx= (at r-rt 0) 0) (fx= (at r-u 0) 0) (fx= z11 0) (fx= z12 0) has-meta
                        (fx= (at r-lk 0) 0) (fx= (at o-ok 0) 0) (equal (s/trim (at o-ok 1)) "99"))
                "A7a: XAOA golden bytes pin slots 11/12==0 (offsets 48/52), preserve slots 16..24 & link cleanly"
                (cat "z11=" (str z11) " z12=" (str z12) " lk=" (str (at r-lk 0)) " err=" (at r-lk 2)) fail))
@@ -369,7 +352,7 @@
          (_wb (write-txt bad-xao bad-raw))
          (r-bad (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," bad-xao) "--out-elf" (cat tmp "/a7_bad.elf")) "")))
     (a7c-dedup-marker rt
-      (chk (and (not (null loc-rec)) (not (fx= (at r-bad 0) 0))
+      (chk-full-detail (and (not (null loc-rec)) (not (fx= (at r-bad 0) 0))
                 (fx>= (string-find (cat (at r-bad 1) (at r-bad 2)) "-47" 0) 0))
         "A7b: exact eff == atom_end local XREL2 boundary mutation rejected fail-closed (-47)"
         (cat "loc=" (if loc-rec "found" "nil") " rc=" (str (at r-bad 0)) " err=" (at r-bad 2)) f1))))
@@ -378,7 +361,7 @@
 ;; `.cdata` spans of the runtime, and carries codegen alignment (some `.cdata` span declares >= 16).
 (def- a7c-dedup-marker ((rt str) (fail i64)) -> i64 (!io !fs-ro)
   (let* ((raw (read-file rt)) (pv (xaoa-sec-offs raw)) (r (if pv (a7c-scan raw (at pv 25) (at pv 26) 0 0 0) (vec 0 1 0))))
-    (chk (and (fx> (at r 0) 0) (fx= (at r 1) 0) (fx> (at r 2) 0))
+    (chk-full-detail (and (fx> (at r 0) 0) (fx= (at r 1) 0) (fx> (at r 2) 0))
       (cat "A7c: runtime XAOA carries " (str (at r 0)) " explicit dedup-marker dspans (all relocation-free .cdata) and codegen-aligned spans")
       (cat "marked=" (str (at r 0)) " bad=" (str (at r 1)) " aln16=" (str (at r 2))) fail)))
 (def- a7c-scan ((raw str) (pos i64) (end i64) (nm i64) (bad i64) (a16 i64)) -> vec
@@ -393,6 +376,7 @@
     (bytes-concat (reverse acc))
     (gen-pad-body (fx- n 1) (cons (cat "(s (fx+ s (fx* x " (str (fx+ n 3)) "))) ") acc))))
 
+;; A8: AArch64 XAOA compaction shifts an ADRP page offset and widens a cross-atom b.cond under qemu-aarch64.
 (def- test-a8-aarch64 ((alien str) (tmp str) (store str) (qemu any) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((src (cat tmp "/a8_a64.aln"))
          (d-elf (cat tmp "/a8_direct.elf")) (c-elf (cat tmp "/a8_cold.elf")) (w-elf (cat tmp "/a8_warm.elf"))
@@ -409,7 +393,7 @@
          (rc (sh/exec-cmd (list alien "--lib-dir" "lib" "--target" "aarch64-linux" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" c-elf) ""))
          (rw (sh/exec-cmd (list alien "--lib-dir" "lib" "--target" "aarch64-linux" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" w-elf) ""))
          (jm (parse-json-obj (at rw 1)))
-         (f1 (chk (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at rw 0) 0)
+         (f1 (chk-full-detail (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at rw 0) 0)
                        (jbool jm "xaoa_compacted") (equal (sha256-file c-elf) (sha256-file w-elf))
                        (fx= (jint jm "stdlib_units_hit") (jint jm "stdlib_units_total")))
                "A8a: AArch64 XAOA cold==warm byte-identical + compacted with >=4KiB dead pad shaken"
@@ -417,7 +401,7 @@
     (if (null qemu)
       (progn (print "[SKIP] A8b-qemu-aarch64: qemu-aarch64 not found") f1)
       (let* ((od (run-tgt d-elf nil qemu)) (ow (run-tgt w-elf nil qemu))
-             (f2 (chk (and (fx= (at od 0) 0) (fx= (at ow 0) 0) (equal (at od 1) (at ow 1))
+             (f2 (chk-full-detail (and (fx= (at od 0) 0) (fx= (at ow 0) 0) (equal (at od 1) (at ow 1))
                            (equal (s/trim (at ow 1)) "37:99:{\"k\":[true,false,null,42]}"))
                    "A8b: AArch64 compacted ELF (ADRP page-shift + widened cross-atom b.cond) passes under qemu-aarch64"
                    (cat "d=" (s/trim (at od 1)) " sc=" (s/trim (at ow 1)) " err=" (at ow 2)) f1)))
@@ -446,7 +430,7 @@
          (rm (if xd (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," xd "," xl) "--json" "--out-elf" em) "") (vec 1 "" "no obj")))
          (od (if (fx= (at rd 0) 0) (run-tgt ed nil qemu) (vec 1 "" "")))
          (om (if (fx= (at rm 0) 0) (run-tgt em nil qemu) (vec 1 "" ""))))
-    (chk (and (fx> n-adrp 0) (fx> n-cross 0) (fx= (at od 0) 0) (fx= (at om 0) 0)
+    (chk-full-detail (and (fx> n-adrp 0) (fx> n-cross 0) (fx= (at od 0) 0) (fx= (at om 0) 0)
               (jbool (parse-json-obj (at rd 1)) "xaoa_compacted") (not (jbool (parse-json-obj (at rm 1)) "xaoa_compacted"))
               (equal (s/trim (at od 1)) "678:99") (equal (s/trim (at om 1)) "678:99")
               (fx>= (fx- (sh/file-size em) (sh/file-size ed)) 4096)
@@ -540,7 +524,7 @@
          (_w (write-txt src "(import sjson :as j)\n(def xa-cli-main () -> i64 (+ \"bad\" 1))\n"))
          (r1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--strict-types" "--file" src "-O2" "--bin" (cat tmp "/b1_d.elf")) ""))
          (r2 (sh/exec-cmd (list alien "--lib-dir" "lib" "--strict-types" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--bin" (cat tmp "/b1_s.elf")) "")))
-    (chk (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)))
+    (chk-full-detail (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)))
       "B1: frontend --strict-types violation fails identically with and without --stdlib-cache"
       (cat "r1=" (str (at r1 0)) " r2=" (str (at r2 0))) fail)))
 
@@ -570,7 +554,7 @@
          (n-call-rel2 (xaoa-count-sym-xrel2 araw "xa_fn_b2-leaf"))
          (rl-ok (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," pxao "," axao) "--out-elf" (cat tmp "/b2_ok.elf")) ""))
          (o-ok (if (fx= (at rl-ok 0) 0) (sh/exec-cmd (list (cat tmp "/b2_ok.elf")) "") (vec 1 "" "")))
-         (f1 (chk (and (fx= (at rp 0) 0) (fx= (at rp9 0) 0) (fx= (at ra 0) 0) (fx> xu-len 0)
+         (f1 (chk-full-detail (and (fx= (at rp 0) 0) (fx= (at rp9 0) 0) (fx= (at ra 0) 0) (fx> xu-len 0)
                        (fx= n-call-rel 0) (fx= n-call-rel2 0) (fx= (at rl-ok 0) 0) (equal (s/trim (at o-ok 1)) "42"))
                "B2a: spliced consumer has 0 ordinary call relocs + non-empty Section-27 xis_use BEFORE Phase 1"
                (cat "xu=" (str xu-len) " rels=" (str n-call-rel) "/" (str n-call-rel2) " out=" (at o-ok 1)) fail))
@@ -579,18 +563,18 @@
          (hp (let ((h1 (xaoa-find-fspan-meta praw "xfn:b2-leaf")))
                (if (fx>= h1 0) h1 (xaoa-find-fspan-meta praw "xa_fn_b2-leaf"))))
          (f2 (if (fx< hp 0)
-               (chk nil "B2b: locate provider fspan metadata" "hp=-1" f1)
+               (chk-full-detail nil "B2b: locate provider fspan metadata" "hp=-1" f1)
                (let* ((offs (list (cons "body_sha256" 24) (cons "umask" 56) (cons "bmask" 64) (cons "cmask" 72) (cons "abi_tag" 80))))
                  (test-b2-mut-loop offs praw hp rt axao tmp f1))))
          ;; Legacy XAO9 COMDAT winner lacking XAOA fspan metadata must also fail closed at Phase 1!
          (rl-leg (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," pxao9 "," axao) "--out-elf" (cat tmp "/b2_leg.elf")) ""))
-         (f3 (chk (and (not (fx= (at rl-leg 0) 0)) (fx>= (string-find (cat (at rl-leg 1) (at rl-leg 2)) "legacy COMDAT winner" 0) 0))
+         (f3 (chk-full-detail (and (not (fx= (at rl-leg 0) 0)) (fx>= (string-find (cat (at rl-leg 1) (at rl-leg 2)) "legacy COMDAT winner" 0) 0))
                "B2c: legacy XAO9 winner lacking XAOA fspan metadata rejected at Phase 1"
                (cat "rc=" (str (at rl-leg 0)) " err=" (at rl-leg 2)) f2))
          ;; Genuine XAO9 provider competing with the matching XAOA provider: both precedence orders fail closed.
          (rl-o1 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," pxao9 "," pxao "," axao) "--out-elf" (cat tmp "/b2_o1.elf")) ""))
          (rl-o2 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," pxao "," pxao9 "," axao) "--out-elf" (cat tmp "/b2_o2.elf")) ""))
-         (f4 (chk (and (not (fx= (at rl-o1 0) 0)) (not (fx= (at rl-o2 0) 0)))
+         (f4 (chk-full-detail (and (not (fx= (at rl-o1 0) 0)) (not (fx= (at rl-o2 0) 0)))
                "B2d: XAO9 provider competing with the matching XAOA provider rejected in BOTH precedence orders"
                (cat "o1=" (at rl-o1 2) " o2=" (at rl-o2 2)) f3))
          ;; Detached metadata: move the provider's `xfn:b2-leaf` definition to another atom -> verification must refuse.
@@ -599,7 +583,7 @@
          (_wd (write-txt dp (if det det praw)))
          (rl-det (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," dp "," axao) "--out-elf" (cat tmp "/b2_det.elf")) "")))
     (test-b2f-owner-and-xis tmp psrc e0 rt axao pxis
-      (chk (and (not (null det)) (not (fx= (at rl-det 0) 0)) (fx>= (string-find (cat (at rl-det 1) (at rl-det 2)) "metadata-bearing fspan" 0) 0))
+      (chk-full-detail (and (not (null det)) (not (fx= (at rl-det 0) 0)) (fx>= (string-find (cat (at rl-det 1) (at rl-det 2)) "metadata-bearing fspan" 0) 0))
         "B2e: provider definition detached from its metadata-bearing fspan rejected at Phase 1"
         (cat "det=" (if det "ok" "nil") " rc=" (str (at rl-det 0)) " err=" (at rl-det 2)) f4))))
 
@@ -613,7 +597,7 @@
          (_r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-xaoa-air-x64" "--aln-file-arg" psrc "--arg" "ob2zz_"
                                 "--aln-file-arg" e0 "--raw" "--out" wrong "--" "--xaoa" "-O2" "--stdlib-unit" "--xis-owner=b2_prov.aln") ""))
          (rl (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," wrong "," axao) "--out-elf" (cat tmp "/b2_wo.elf")) ""))
-         (f1 (chk (and (not (fx= (at rl 0) 0)) (fx>= (string-find (cat (at rl 1) (at rl 2)) "owner module" 0) 0))
+         (f1 (chk-full-detail (and (not (fx= (at rl 0) 0)) (fx>= (string-find (cat (at rl 1) (at rl 2)) "owner module" 0) 0))
                "B2f: Section-27 xis_use owner field mismatching the provider winner's object rejected at Phase 1"
                (cat "rc=" (str (at rl 0)) " err=" (at rl 2)) fail))
          (txt (if (sh/file-p pxis) (read-file pxis) "")) (q (string-find txt "\" 0 0 0 " 0))
@@ -621,6 +605,7 @@
          (e1 (cat tmp "/b2_e1.sexp")))
     (b2g-float-cases (list (cons "umask" "\" 0.0 0 0 ") (cons "abi_tag" "\" 0 0 0 1.0 ")) txt q asrc2 e1 tmp f1)))
 
+;; B2g: each float ABI mask or tag mutation of a leaf record must fail closed before use.
 (def- b2g-float-cases ((cs (list (pair str str))) (txt str) (q i64) (asrc str) (e1 str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
   (if (null cs) fail
     (let* ((nm (car (car cs))) (bad (cat tmp "/b2g_" nm ".xis"))
@@ -630,7 +615,7 @@
            (_w (write-txt bad body))
            (r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-compile-xaoa-air-x64" "--aln-file-arg" asrc "--arg" "ob2g_"
                                  "--aln-file-arg" e1 "--raw" "--out" (cat tmp "/b2g.xao10") "--" "--xaoa" "-O2" (cat "--xis-in=" bad)) ""))
-           (f1 (chk (and (fx>= q 0) (not (fx= (at r 0) 0)) (fx>= (string-find (cat (at r 1) (at r 2)) "xis" 0) 0))
+           (f1 (chk-full-detail (and (fx>= q 0) (not (fx= (at r 0) 0)) (fx>= (string-find (cat (at r 1) (at r 2)) "xis" 0) 0))
                  (cat "B2g: float ALNXIS1 " nm " field rejected as a non-exact integer before any comparison or fx op")
                  (cat "q=" (str q) " rc=" (str (at r 0)) " err=" (at r 2)) fail)))
       (b2g-float-cases (cdr cs) txt q asrc e1 tmp f1))))
@@ -655,6 +640,7 @@
     (let* ((sl (bytes-u32-at raw pos)) (hp (fx+ pos (fx+ 4 sl))) (off (bytes-u32-at raw hp)))
       (if (and (not (fx= off cur)) (fx> (bytes-u32-at raw (fx+ hp 4)) 0)) off (find-other-fspan-off raw (fx+ hp 84) end cur)))))
 
+;; B2: each Section-27 contract mutation of the spliced provider must be rejected.
 (def- test-b2-mut-loop ((offs (list (pair str i64))) (praw str) (hp i64) (rt str) (axao str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
   (if (null offs)
     fail
@@ -663,7 +649,7 @@
            (_w (write-txt mp (flip-byte-at praw (fx+ hp d))))
            (r (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," mp "," axao) "--out-elf" (cat tmp "/b2_m.elf")) ""))
            (msg (cat (at r 1) (at r 2)))
-           (f1 (chk (and (not (fx= (at r 0) 0)) (fx>= (string-find msg "xis_use" 0) 0))
+           (f1 (chk-full-detail (and (not (fx= (at r 0) 0)) (fx>= (string-find msg "xis_use" 0) 0))
                  (cat "B2b: Phase-1 Section-27 rejects mismatched provider " nm)
                  (cat "rc=" (str (at r 0)) " err=" msg) fail)))
       (test-b2-mut-loop (cdr offs) praw hp rt axao tmp f1))))
@@ -675,7 +661,7 @@
          (r-ntc (sh/exec-cmd (list alien "--lib-dir" "lib" "--no-typecheck" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" e-ntc) ""))
          (jm (parse-json-obj (at r-ntc 1)))
          (o-ntc (if (fx= (at r-ntc 0) 0) (sh/exec-cmd (list e-ntc) "") (vec 1 "" "")))
-         (f1 (chk (and (fx= (at r-ntc 0) 0) (fx= (jint jm "xis_leaves_loaded") 0) (fx= (jint jm "xis_uses_emitted") 0)
+         (f1 (chk-full-detail (and (fx= (at r-ntc 0) 0) (fx= (jint jm "xis_leaves_loaded") 0) (fx= (jint jm "xis_uses_emitted") 0)
                        (equal (s/trim (at o-ntc 1)) "[true,7]"))
                "B3: --no-typecheck admits 0 .xis leaves and preserves exact behavior"
                (cat "json=" (at r-ntc 1) " out=" (at o-ntc 1)) fail))
@@ -708,12 +694,13 @@
          (rwasm (sh/exec-cmd (list alien "--file" tiny "--target" "wasm32-wasi" "--stdlib-cache" wnodir "--out-obj" (cat tmp "/b4_wasi.wasm")) ""))
          (rmacho (sh/exec-cmd (list alien "--file" tiny "--target" "aarch64-apple-darwin" "--stdlib-cache" mnodir "--out-obj" (cat tmp "/b4_mac.o")) ""))
          (rcoff (sh/exec-cmd (list alien "--file" tiny "--target" "x86-64-pc-windows-msvc" "--stdlib-cache" cnodir "--out-obj" (cat tmp "/b4_win.obj")) "")))
-    (chk (and (fx= (at rwasm 0) 0) (not (sh/dir-p wnodir))
+    (chk-full-detail (and (fx= (at rwasm 0) 0) (not (sh/dir-p wnodir))
               (fx= (at rmacho 0) 0) (not (sh/dir-p mnodir))
               (fx= (at rcoff 0) 0) (not (sh/dir-p cnodir)))
       "B4: non-Linux targets [wasm32-wasi, aarch64-apple-darwin, x86-64-pc-windows-msvc] bypass --stdlib-cache with 0 reads/creates"
       (cat "wasm=" (str (at rwasm 0)) " macho=" (str (at rmacho 0)) " coff=" (str (at rcoff 0)) " err=" (at rwasm 2)) f2)))
 
+;; B4: each stdlib-cache bypass flag or env var must perform zero cache reads or writes.
 (def- test-b4-cases ((cs (list vec)) (alien str) (tiny str) (tmp str) (idx i64) (fail i64)) -> i64 (!io !fs !exec)
   (if (null cs)
     fail
@@ -723,7 +710,7 @@
            (cmd (append (list alien "--file" tiny "--stdlib-cache" nodir "--bin" out) flags))
            (r (if (null envs) (sh/exec-cmd cmd "") (run-env envs cmd)))
            (untouched (not (sh/dir-p nodir)))
-           (f1 (chk (and (fx= (at r 0) 0) untouched)
+           (f1 (chk-full-detail (and (fx= (at r 0) 0) untouched)
                  (cat "B4: pre-cache bypass [" lbl "] succeeds with 0 cache reads/creates")
                  (cat "rc=" (str (at r 0)) " dir-created=" (if untouched "no" "YES") " err=" (at r 2)) fail)))
       (test-b4-cases (cdr cs) alien tiny tmp (fx+ idx 1) f1))))
@@ -752,7 +739,7 @@
          (ob1 (if (fx= (at rb1 0) 0) (sh/exec-cmd (list eb1) "") (vec 1 "" "")))
          (oa  (if (fx= (at ra 0) 0) (sh/exec-cmd (list ea) "") (vec 1 "" "")))
          (ob2 (if (fx= (at rb2 0) 0) (sh/exec-cmd (list eb2) "") (vec 1 "" ""))))
-    (chk (and (fx= (at rb1 0) 0) (fx= (at ra 0) 0) (fx= (at rb2 0) 0)
+    (chk-full-detail (and (fx= (at rb1 0) 0) (fx= (at ra 0) 0) (fx= (at rb2 0) 0)
               (equal (s/trim (at ob1 1)) "6") (equal (s/trim (at oa 1)) "105") (equal (s/trim (at ob2 1)) "6")
               (fx= (jint ja "stdlib_units_layer2_bypass") 1) (fx= (jint ja "stdlib_units_hit") 0)
               (fx= (jint jb2 "stdlib_units_hit") 1) (fx= (jint jb2 "stdlib_units_layer2_bypass") 0))
@@ -781,7 +768,7 @@
          (r2d (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--bin" e2d) ""))
          (tam-sha2 (sh/exec-cmd (list "/bin/sh" "-c" "cat \"$1\"/std_*.bun | sha256sum" "_" st) ""))
          (r2s2 (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--bin" e2) ""))
-         (f1 (chk (and (fx= (at r1 0) 0) (not (fx= (at r2s 0) 0)) (fx>= (string-find (cat (at r2s 1) (at r2s 2)) "integrity rejection" 0) 0)
+         (f1 (chk-full-detail (and (fx= (at r1 0) 0) (not (fx= (at r2s 0) 0)) (fx>= (string-find (cat (at r2s 1) (at r2s 2)) "integrity rejection" 0) 0)
                        (fx= (at r2 0) 0) (fx>= (string-find (at r2 2) "integrity rejection" 0) 0) (jfalse jm2 "stdlib_cache_active")
                        (fx= (at r2d 0) 0) (equal e2-sha (sha256-file e2d))
                        (equal (s/trim (at o2 1)) "111") (equal (at tam-sha 1) (at tam-sha2 1)) (not (fx= (at r2s2 0) 0)))
@@ -794,7 +781,7 @@
          (rs (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" sym-dir "--stdlib-cache-strict" "--bin" (cat tmp "/c2_sym.elf")) ""))
          ;; Default non-strict mode falls back cleanly to raw-source compile on bad-mode store!
          (rfb (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" bad-mode "--bin" (cat tmp "/c2_fb.elf")) ""))
-         (f2 (chk (and (not (fx= (at rm 0) 0)) (not (fx= (at rs 0) 0)) (fx= (at rfb 0) 0))
+         (f2 (chk-full-detail (and (not (fx= (at rm 0) 0)) (not (fx= (at rs 0) 0)) (fx= (at rfb 0) 0))
                "C2b: mode-0755 & symlink stores fail closed under --stdlib-cache-strict; default falls back cleanly"
                (cat "rm=" (str (at rm 0)) " rs=" (str (at rs 0)) " rfb=" (str (at rfb 0))) f1))
          ;; C3: Source replacement (111 -> 222) invalidates cache digest immediately!
@@ -802,7 +789,7 @@
          (r3 (sh/exec-cmd (list alien "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e3) ""))
          (jm3 (parse-json-obj (at r3 1)))
          (o3 (if (fx= (at r3 0) 0) (sh/exec-cmd (list e3) "") (vec 1 "" "")))
-         (f3 (chk (and (fx= (at r3 0) 0) (fx= (jint jm3 "stdlib_units_hit") 0) (equal (s/trim (at o3 1)) "222"))
+         (f3 (chk-full-detail (and (fx= (at r3 0) 0) (fx= (jint jm3 "stdlib_units_hit") 0) (equal (s/trim (at o3 1)) "222"))
                "C3a: 1-byte source replacement invalidates content-addressed digest immediately (111 -> 222)"
                (cat "json=" (at r3 1) " out=" (at o3 1)) f2)))
     (test-c3-exec-replace alien ld as st tmp f3)))
@@ -820,7 +807,7 @@
          (r3 (sh/exec-cmd (list alien "--compiler" cbin "--lib-dir" ld "--file" as "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" e3) ""))
          (jm3 (parse-json-obj (at r3 1)))
          (o3 (if (fx= (at r3 0) 0) (sh/exec-cmd (list e3) "") (vec 1 "" ""))))
-    (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+    (chk-full-detail (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
               (fx= (jint jm2 "stdlib_units_hit") 1)
               (fx= (jint jm3 "stdlib_units_hit") 0) (fx= (jint jm3 "stdlib_units_miss") 1)
               (equal (s/trim (at o3 1)) "222"))
@@ -842,7 +829,7 @@
                                 "--aln-file-arg" u-dead "--arg" "oc4_" "--aln-file-arg" ext "--raw" "--out" x-dead
                                 "--" "--xaoa" "-O2" "--stdlib-unit") ""))
          (rl-dead (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," x-dead) "--out-elf" (cat tmp "/c4_dead.elf")) ""))
-         (f1 (chk (and (fx= (at rd 0) 0) (not (fx= (at rl-dead 0) 0))
+         (f1 (chk-full-detail (and (fx= (at rd 0) 0) (not (fx= (at rl-dead 0) 0))
                        (fx>= (string-find (cat (at rl-dead 1) (at rl-dead 2)) "ghost-missing-fn" 0) 0))
                "C4: unresolved symbol confined strictly to a dead (flags=0) fspan still fails linking in Phase 1"
                (cat "rd=" (str (at rd 0)) " rl=" (str (at rl-dead 0)) " err=" (at rl-dead 2)) fail))
@@ -853,7 +840,7 @@
          (rmix (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," x-live9) "--json" "--out-elf" (cat tmp "/c5_mix.elf")) ""))
          (jmix (parse-json-obj (at rmix 1)))
          (omix (if (fx= (at rmix 0) 0) (sh/exec-cmd (list (cat tmp "/c5_mix.elf")) "") (vec 1 "" "")))
-         (f2 (chk (and (fx= (at r9 0) 0) (fx= (at rmix 0) 0) (not (jbool jmix "xaoa_compacted"))
+         (f2 (chk-full-detail (and (fx= (at r9 0) 0) (fx= (at rmix 0) 0) (not (jbool jmix "xaoa_compacted"))
                        (equal (s/trim (at omix 1)) "mixed-ok"))
                "C5a: mixed legacy XAO9 + XAOA link cleanly bypasses compaction (xaoa_compacted=false) and executes"
                (cat "rmix=" (str (at rmix 0)) " json=" (at rmix 1) " out=" (at omix 1)) f1))
@@ -868,7 +855,7 @@
                                raw0)))
          (rc1 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," m1) "--out-elf" (cat tmp "/c5_m1.elf")) ""))
          (rc2 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," m2) "--out-elf" (cat tmp "/c5_m2.elf")) "")))
-    (chk (and (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0))
+    (chk-full-detail (and (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0))
               (fx>= (string-find (cat (at rc1 1) (at rc1 2)) "checked codec" 0) 0)
               (fx>= (string-find (cat (at rc2 1) (at rc2 2)) "checked codec" 0) 0))
       "C5b: checked-codec XAOA mutants (slot11!=0, bad XREL2 kind=99) rejected fail-closed"
@@ -899,11 +886,11 @@
                                  "  (let ((r (xa-try (lambda () (probe \"str-not-u8\")))))\n"
                                  "    (print (cat (str (at r 0)) \"|\" (str (at r 1)))) 0))\n")))
          (rx (dc-build-run alien tmp store qemu src "x86_64-linux" "d1x" "lib" nil))
-         (f1 (chk (and (dc-same-p rx) (string-eq-at (at (at rx 3) 1) 0 "err|u8-vec"))
+         (f1 (chk-full-detail (and (dc-same-p rx) (string-eq-at (at (at rx 3) 1) 0 "err|u8-vec"))
                "D1a: xa-try catches u8-vec-ref type error identically under --stdlib-cache (x86-64)"
                (cat "d=" (s/trim (at (at rx 2) 1)) " c=" (s/trim (at (at rx 3) 1)) " err=" (at (at rx 1) 2)) fail))
          (ra (dc-build-run alien tmp store qemu src "aarch64-linux" "d1a" "lib" nil)))
-    (chk (and (dc-same-p ra) (string-eq-at (at (at ra 3) 1) 0 "err|u8-vec"))
+    (chk-full-detail (and (dc-same-p ra) (string-eq-at (at (at ra 3) 1) 0 "err|u8-vec"))
       "D1b: xa-try catches u8-vec-ref type error identically under --stdlib-cache (AArch64, qemu)"
       (cat "d=" (s/trim (at (at ra 2) 1)) " c=" (s/trim (at (at ra 3) 1)) " err=" (at (at ra 1) 2)) f1)))
 
@@ -916,7 +903,7 @@
                                  "    (print (format-sexp (list (equal v (vec 1 2 3)) (at v 0) (get m \"k\") (map-keys m) (equal p (make-Pt 3 4))\n"
                                  "                              (at p 0) (len sl) (at sl 0) (equal sl (slice \"xbcx\" 1 3)) (format-sexp sl)))) 0))\n")))
          (r (dc-build-run alien tmp store nil src "x86_64-linux" "d2" "lib" nil)))
-    (chk (and (dc-same-p r) (fx>= (string-find (at (at r 3) 1) "(t 1 #(1 2 3) (\"k\") t" 0) 0))
+    (chk-full-detail (and (dc-same-p r) (fx>= (string-find (at (at r 3) 1) "(t 1 #(1 2 3) (\"k\") t" 0) 0))
       "D2: equal/get/map-keys/format-sexp/at on vecs, raw structs & slices match direct -O2 under --stdlib-cache"
       (cat "d=" (s/trim (at (at r 2) 1)) " c=" (s/trim (at (at r 3) 1)) " err=" (at (at r 1) 2)) fail)))
 
@@ -925,7 +912,7 @@
   (let* ((src (cat tmp "/d3_add.aln"))
          (_w (write-txt src "(import sjson :as j)\n(def add2 ((a i64) (b i64)) -> i64 (if (j/json-true-p (j/json-true)) (fx+ a b) 0))\n"))
          (r (dc-build-run alien tmp store nil src "x86_64-linux" "d3" "lib" (list "--call" "add2" "--args" "(3 4)"))))
-    (chk (and (dc-same-p r) (equal (s/trim (at (at r 3) 1)) "7"))
+    (chk-full-detail (and (dc-same-p r) (equal (s/trim (at (at r 3) 1)) "7"))
       "D3: --call add2 --args '(3 4)' returns 7 under --stdlib-cache (rt_apply_list kept for live arity-2 export)"
       (cat "d=" (s/trim (at (at r 2) 1)) " c=" (s/trim (at (at r 3) 1)) " err=" (at (at r 1) 2) (at (at r 3) 2)) fail)))
 
@@ -947,7 +934,7 @@
          (a2 (d4-go alien ld st tmp pa "a2")) (b2 (d4-go alien ld st tmp pb "b2"))
          (ad (sh/exec-cmd (list alien "--lib-dir" ld "--file" pa "-O2" "--bin" (cat tmp "/d4_ad.elf")) ""))
          (oad (s/trim (at (sh/exec-cmd (list (cat tmp "/d4_ad.elf")) "") 1))))
-    (chk (and (fx= (at ad 0) 0) (equal oad "105") (equal (at a1 2) "105") (equal (at b1 2) "6") (equal (at a2 2) "105") (equal (at b2 2) "6")
+    (chk-full-detail (and (fx= (at ad 0) 0) (equal oad "105") (equal (at a1 2) "105") (equal (at b1 2) "6") (equal (at a2 2) "105") (equal (at b2 2) "6")
               (fx= (jint (at a1 1) "stdlib_units_layer2_bypass") 1) (fx= (jint (at b1 1) "stdlib_units_hit") 0)
               (fx= (jint (at a2 1) "stdlib_units_layer2_bypass") 1) (fx= (jint (at b2 1) "stdlib_units_hit") 1))
       "D4: cold A-first macro capture prints 105/6/105/6 (private A never published; B canonical miss then hit)"
@@ -961,7 +948,7 @@
          (_wa (write-txt src (cat "(import pv_lib :as pl)\n(def- pvec-len (p) 4242)\n"
                                   "(def xa-cli-main () -> i64 (!io) (print (str (pl/cnt (pvec-push (pvec-push (pvec-empty) 1) 2)))) 0)\n")))
          (r (dc-build-run alien tmp st nil src "x86_64-linux" "d5" ld nil)))
-    (chk (and (dc-same-p r) (equal (s/trim (at (at r 3) 1)) "4242") (fx>= (string-find (at (at r 1) 2) "bypass to raw-source" 0) 0))
+    (chk-full-detail (and (dc-same-p r) (equal (s/trim (at (at r 3) 1)) "4242") (fx>= (string-find (at (at r 1) 2) "bypass to raw-source" 0) 0))
       "D5: private (def- pvec-len ...) override referenced by a library unit bypasses cleanly to raw source (4242 == direct)"
       (cat "d=" (s/trim (at (at r 2) 1)) " c=" (s/trim (at (at r 3) 1)) " err=" (at (at r 1) 2)) fail)))
 
@@ -974,7 +961,7 @@
                     "--stdlib-cache" nodir "--stdlib-root" "lib"))
          (r1 (run-env '("ALIEN_NO_STDLIB_CACHE=1") cmd))
          (r2 (run-env '("NO_CACHE=1") cmd)))
-    (chk (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (sh/dir-p nodir))
+    (chk-full-detail (and (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (sh/dir-p nodir))
               (fx>= (string-find (cat (at r1 1) (at r1 2)) "ALIEN_NO_STDLIB_CACHE=1" 0) 0)
               (fx>= (string-find (cat (at r2 1) (at r2 2)) "NO_CACHE=1" 0) 0))
       "D6: direct alien-link --stdlib-cache honours ALIEN_NO_STDLIB_CACHE=1 / NO_CACHE=1 before any store I/O"
@@ -990,7 +977,7 @@
          (r2 (run-env envs (list "alien" "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" e2)))
          (j2 (parse-json-obj (at r2 1)))
          (o2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list e2 "--call" "show") "") (vec 1 "" ""))))
-    (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (jbool j2 "stdlib_cache_active")
+    (chk-full-detail (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (jbool j2 "stdlib_cache_active")
               (fx= (jint j2 "stdlib_units_hit") (jint j2 "stdlib_units_total")) (fx= (at o2 0) 0)
               (equal (s/trim (at o2 1)) "xa-cli-main\n7"))
       "D7: bare PATH `alien` pins /proc/<pid>/exe (warm hits) and a quoted 'xa-cli-main keeps the --call runtime"
@@ -1005,7 +992,7 @@
          (app (cat tmp "/d8_app.aln"))
          (_w4 (write-txt app "(import d8_b :as b)\n(import d8_c :as c)\n(print \"TAPP\")\n(def xa-cli-main () -> i64 (!io) (print \"MAIN\") 0)\n"))
          (r (dc-build-run alien tmp st nil app "x86_64-linux" "d8" ld nil)))
-    (chk (and (dc-same-p r) (fx>= (string-find (at (at r 3) 1) "MAIN" 0) 0))
+    (chk-full-detail (and (dc-same-p r) (fx>= (string-find (at (at r 3) 1) "MAIN" 0) 0))
       "D8: diamond hooks with observable init effects keep direct init -> freeze -> top order under --stdlib-cache"
       (cat "d=" (s/trim (at (at r 2) 1)) " c=" (s/trim (at (at r 3) 1)) " err=" (at (at r 1) 2)) fail)))
 
@@ -1026,7 +1013,7 @@
          (o (if (fx= (at r 0) 0) (run-env '("ALIEN_GC_STATS=1") (list elf "--gc-size" "65536" "--" "d9-sole-cli-root")) (vec 1 "" "")))
          (gtxt (cat (at o 1) (at o 2))) (gp (string-find gtxt "GC_COLLECTIONS=" 0))
          (gn (if (fx< gp 0) 0 (digits-val gtxt (fx+ gp 15) 0))))
-    (chk (and (fx= (at r 0) 0) (jbool (parse-json-obj (at r 1)) "xaoa_compacted") (fx= (at o 0) 0)
+    (chk-full-detail (and (fx= (at r 0) 0) (jbool (parse-json-obj (at r 1)) "xaoa_compacted") (fx= (at o 0) 0)
               (fx>= (string-find (at o 1) "((alpha 1) (beta 2) 77777777777777777777777777)|#(gdata-vec \"s\" 4 5 6)|340282366920938463463374607431768211457|(\"d9-sole-cli-root\")|[1,2]|t" 0) 0)
               (fx>= gn 3))
       (cat "D9: " (str gn) " forced GCs retain .gdata-slot-only and static-root-only values in a compacted link")
@@ -1039,7 +1026,7 @@
   (let* ((src (cat tmp "/d10_zstd.aln"))
          (_w (write-txt src "(import zstd :as z)\n(def xa-cli-main () -> i64 (!io) (print (format-sexp (z/decompress-limits \"abc\" 1024 2048))) 0)\n"))
          (r (dc-build-run alien tmp store nil src "x86_64-linux" "d10" "lib" nil)) (jm (parse-json-obj (at (at r 1) 1))))
-    (chk (and (dc-same-p r) (jbool jm "stdlib_cache_active") (fx= (jint jm "stdlib_units_layer2_bypass") 0)
+    (chk-full-detail (and (dc-same-p r) (jbool jm "stdlib_cache_active") (fx= (jint jm "stdlib_units_layer2_bypass") 0)
               (fx= (jint jm "stdlib_units_hit") (- (jint jm "stdlib_units_total") (jint jm "stdlib_units_miss")))
               (fx< (string-find (at (at r 1) 2) "bypass to raw-source" 0) 0))
       "D10: zstd's exported ADT over a private struct builds CACHE-ACTIVE (transitive XIF1 private metas) with direct -O2 parity"
@@ -1064,14 +1051,14 @@
          (ov (if pair (patch-u32-at raw (fx+ (at pair 1) 4) (fx+ (bytes-u32-at raw (fx+ (at pair 0) 4)) 1)) raw))
          (ovp (cat tmp "/e1_overlap.xao10")) (_wo (write-txt ovp ov))
          (ro (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," ovp) "--out-elf" (cat tmp "/e1o.elf")) ""))
-         (f1 (chk (and (not (null pair)) (not (fx= (at ro 0) 0)) (fx>= (string-find (cat (at ro 1) (at ro 2)) "-53" 0) 0))
+         (f1 (chk-full-detail (and (not (null pair)) (not (fx= (at ro 0) 0)) (fx>= (string-find (cat (at ro 1) (at ro 2)) "-53" 0) 0))
                "E1a: overlapping XREL2 patch intervals inside one atom rejected by the checked codec (-53) before shaking"
                (cat "pair=" (if pair "ok" "nil") " rc=" (str (at ro 0)) " err=" (at ro 2)) fail))
          (sym (if pv (find-sym-xrel2 raw (at pv 27) (at pv 28)) -1))
          (na (if (fx>= sym 0) (patch-u32-at raw (fx+ sym 12) 4294967295) raw))
          (nap (cat tmp "/e1_negadd.xao10")) (_wn (write-txt nap na))
          (rn (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," nap) "--out-elf" (cat tmp "/e1n.elf")) "")))
-    (chk (and (fx>= sym 0) (not (fx= (at rn 0) 0)) (fx>= (string-find (cat (at rn 1) (at rn 2)) "out of atom bounds" 0) 0))
+    (chk-full-detail (and (fx>= sym 0) (not (fx= (at rn 0) 0)) (fx>= (string-find (cat (at rn 1) (at rn 2)) "out of atom bounds" 0) 0))
       "E1b: negative symbolic addend on an ordinary target rejected in Phase 1 (addend AND effective offset checked)"
       (cat "sym=" (str sym) " rc=" (str (at rn 0)) " err=" (at rn 2)) f1)))
 
@@ -1114,17 +1101,17 @@
          (rf (dc-build-run alien tmp store nil fmt "x86_64-linux" "f1f" "lib" nil))
          (bd (min-run-us (cat tmp "/f1b_d.elf") 3 999999999)) (bs (min-run-us (cat tmp "/f1b_c.elf") 3 999999999))
          (fd (min-run-us (cat tmp "/f1f_d.elf") 3 999999999)) (fs (min-run-us (cat tmp "/f1f_c.elf") 3 999999999))
-         (f1 (chk (and (fx= (at (at rb 1) 0) 0) (fx<= bs (fx+ (fx* bd 2) 3000)))
+         (f1 (chk-full-detail (and (fx= (at (at rb 1) 0) 0) (fx<= bs (fx+ (fx* bd 2) 3000)))
                (cat "F1a: ~100k-digit BigInt multiply keeps Karatsuba under --stdlib-cache (" (str bs) " us vs direct " (str bd) " us)")
                (cat "err=" (at (at rb 1) 2)) fail))
-         (f2 (chk (and (fx= (at (at rf 1) 0) 0) (fx<= (fx* fs 2) (fx+ (fx* fd 3) 6000)))
+         (f2 (chk-full-detail (and (fx= (at (at rf 1) 0) 0) (fx<= (fx* fs 2) (fx+ (fx* fd 3) 6000)))
                (cat "F1b: hot (str i64) loop keeps the fast u64 formatter under --stdlib-cache (" (str fs) " us vs direct " (str fd) " us)")
                (cat "err=" (at (at rf 1) 2)) f1))
          (rd (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" rp "-O2" "--bin" (cat tmp "/f1r_d.elf")) ""))
          (rc (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" rp "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--bin" (cat tmp "/f1r_c.elf")) ""))
          (od (sh/exec-cmd (list (cat tmp "/f1r_d.elf") "--repl-init" "init" "--repl-step" "step") "hello\n"))
          (oc (sh/exec-cmd (list (cat tmp "/f1r_c.elf") "--repl-init" "init" "--repl-step" "step") "hello\n")))
-    (chk (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at od 0) 0) (fx= (at oc 0) 0) (equal (at od 1) (at oc 1))
+    (chk-full-detail (and (fx= (at rd 0) 0) (fx= (at rc 0) 0) (fx= (at od 0) 0) (fx= (at oc 0) 0) (equal (at od 1) (at oc 1))
               (fx>= (string-find (at oc 1) "===TURN 1===" 0) 0))
       "F1c: --repl-init/--repl-step keeps the real REPL under --stdlib-cache (exit 0, byte-identical stdout)"
       (cat "d=" (str (at od 0)) ":" (at od 1) " c=" (str (at oc 0)) ":" (at oc 1) (at oc 2)) f2)))
@@ -1140,7 +1127,7 @@
          (rd (sh/exec-cmd (list alien "--lib-dir" ld "--file" pa "-O2" "--bin" (cat tmp "/f2_d.elf")) ""))
          (od (if (fx= (at rd 0) 0) (s/trim (at (sh/exec-cmd (list (cat tmp "/f2_d.elf")) "") 1)) ""))
          (c1 (d4-go alien ld st tmp pa "f2c")) (c2 (d4-go alien ld st tmp pa "f2w")))
-    (chk (and (equal od "105") (equal (at c1 2) "105") (equal (at c2 2) "105"))
+    (chk-full-detail (and (equal od "105") (equal (at c1 2) "105") (equal (at c2 2) "105"))
       "F2 (Sol H1): importer macro generating a top-level fx+ prints 105 for direct, cold strict, and warm strict"
       (cat "d=" od " cold=" (at c1 2) " warm=" (at c2 2) " err=" (at (at c1 0) 2)) fail)))
 
@@ -1153,13 +1140,13 @@
          (sha0 (sha256-file src))
          (base (list "build/alien-link" "--manifest" man "--compiler" "build/alien-compiler" "--stdlib-root" "lib" "-O2"))
          (ra (sh/exec-cmd (append base (list "--out-elf" src "--stdlib-cache" st)) ""))
-         (f1 (chk (and (not (fx= (at ra 0) 0)) (fx>= (string-find (cat (at ra 1) (at ra 2)) "aliases a build input" 0) 0)
+         (f1 (chk-full-detail (and (not (fx= (at ra 0) 0)) (fx>= (string-find (cat (at ra 1) (at ra 2)) "aliases a build input" 0) 0)
                        (equal (sha256-file src) sha0) (not (sh/dir-p st)))
                "F3a (Sol H6): direct alien-link --stdlib-cache refuses an ELF output aliasing a manifest source before any cache I/O"
                (cat "rc=" (str (at ra 0)) " err=" (at ra 1) (at ra 2)) fail))
          (rg (sh/exec-cmd (append base (list "--out-elf" (cat tmp "/f3g.elf") "--stdlib-cache" st "-g")) ""))
          (rv (sh/exec-cmd (append base (list "--out-elf" (cat tmp "/f3v.elf") "--stdlib-cache" st "--stdlib-cache-strict" "--verify-ir")) "")))
-    (chk (and (not (fx= (at rg 0) 0)) (fx>= (string-find (cat (at rg 1) (at rg 2)) "stdlib-cache-bypass: --debug-info" 0) 0)
+    (chk-full-detail (and (not (fx= (at rg 0) 0)) (fx>= (string-find (cat (at rg 1) (at rg 2)) "stdlib-cache-bypass: --debug-info" 0) 0)
               (not (fx= (at rv 0) 0)) (fx>= (string-find (cat (at rv 1) (at rv 2)) "stdlib-cache-bypass: --verify-ir" 0) 0)
               (not (sh/dir-p st)))
       "F3b (Sol H3): direct alien-link --stdlib-cache -g -O2 and --stdlib-cache-strict --verify-ir hit the shared allowlist (typed bypass, 0 store I/O)"
@@ -1179,7 +1166,7 @@
          (rf (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" st "--json" "--bin" ef) ""))
          (rd (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--bin" ed) ""))
          (h2 (sh/exec-cmd (list "/bin/sh" "-c" "cat \"$1\"/_pinsnap_*.bin | sha256sum" "_" st) "")))
-    (chk (and (fx= (at r0 0) 0) (not (fx= (at rs 0) 0)) (fx>= (string-find (cat (at rs 1) (at rs 2)) "snapshot modified" 0) 0)
+    (chk-full-detail (and (fx= (at r0 0) 0) (not (fx= (at rs 0) 0)) (fx>= (string-find (cat (at rs 1) (at rs 2)) "snapshot modified" 0) 0)
               (fx= (at rf 0) 0) (jfalse (parse-json-obj (at rf 1)) "stdlib_cache_active") (fx= (at rd 0) 0)
               (equal (sha256-file ef) (sha256-file ed)) (equal (at h1 1) (at h2 1)))
       "F4 (Sol M1): tampered pinned compiler snapshot fails closed under strict (never repaired); default takes the raw route (ELF == direct)"
@@ -1196,7 +1183,7 @@
          (rd (sh/exec-cmd (list alien "--lib-dir" ld "--file" src "-O2" "--bin" (cat tmp "/f5_d.elf")) ""))
          (od (if (fx= (at rd 0) 0) (s/trim (at (sh/exec-cmd (list (cat tmp "/f5_d.elf")) "") 1)) ""))
          (c1 (d4-go alien ld st tmp src "f5c")) (c2 (d4-go alien ld st tmp src "f5w")))
-    (chk (and (equal od "6") (equal (at c1 2) "6") (equal (at c2 2) "6") (jbool (at c2 1) "stdlib_cache_active")
+    (chk-full-detail (and (equal od "6") (equal (at c1 2) "6") (equal (at c2 2) "6") (jbool (at c2 1) "stdlib_cache_active")
               (fx= (jint (at c2 1) "stdlib_units_hit") 1))
       "F5 (Sol M2): user module xa_sc_hdr_anchor with a private macro builds direct, cold strict, and warm strict (cache hit)"
       (cat "d=" od " c1=" (at c1 2) " c2=" (at c2 2) " err=" (at (at c1 0) 2) " j=" (at (at c2 0) 1)) fail)))
@@ -1217,7 +1204,7 @@
          (l0 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," ax) "--json" "--out-elf" (cat tmp "/f6_0.elf")) ""))
          (j1 (parse-json-obj (at l1 1))) (j0 (parse-json-obj (at l0 1)))
          (o1 (if (fx= (at l1 0) 0) (sh/exec-cmd (list (cat tmp "/f6_1.elf")) "") (vec 1 "" ""))))
-    (chk (and (fx= (at ru 0) 0) (fx= (at ra 0) 0) (fx= (at l1 0) 0) (fx= (at l0 0) 0) (jbool j1 "xaoa_compacted")
+    (chk-full-detail (and (fx= (at ru 0) 0) (fx= (at ra 0) 0) (fx= (at l1 0) 0) (fx= (at l0 0) 0) (jbool j1 "xaoa_compacted")
               (fx> (jint j1 "fspans_kept") (jint j0 "fspans_kept")) (fx> (jint j1 "dspans_kept") (jint j0 "dspans_kept"))
               (fx= (at o1 0) 0) (equal (s/trim (at o1 1)) "f6"))
       "F6 (Sol H5): init-only object keeps its declared init hook and GC .gdata range in a compacted link and runs"
@@ -1245,7 +1232,7 @@
 ;; exporting a distinct macro) at most doubles the operation count (per-producer cost invariant to N), cold and warm.
 (def- test-f7-scaling ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((a (f7-run alien tmp 4)) (b (f7-run alien tmp 8)))
-    (chk (and (fx> (at a 0) 0) (fx> (at a 1) 0) (fx= (at a 2) 4) (fx= (at b 2) 8)
+    (chk-full-detail (and (fx> (at a 0) 0) (fx> (at a 1) 0) (fx= (at a 2) 4) (fx= (at b 2) 8)
               (equal (at a 3) "10") (equal (at b 3) "36")
               (fx<= (at b 0) (fx+ (fx* 2 (at a 0)) 64)) (fx<= (at b 1) (fx+ (fx* 2 (at a 1)) 64)))
       (cat "F7 (Sol M6): N -> 2N producers keeps Layer-2 work linear (cold " (str (at a 0)) " -> " (str (at b 0))
@@ -1267,12 +1254,12 @@
          (cdn (if pv "rt_cli_argc" ""))
          (bad1 (if (fx> (len cdn) 0) (xaoa-replace-sec raw 1 cdn) raw)) (p1 (cat tmp "/e2_init.xao10")) (_w1 (write-txt p1 bad1))
          (r1 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," p1 "," ax) "--out-elf" (cat tmp "/e2a.elf")) ""))
-         (f1 (chk (and (fx> (len cdn) 0) (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "not an executable .text target" 0) 0))
+         (f1 (chk-full-detail (and (fx> (len cdn) 0) (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "not an executable .text target" 0) 0))
                "E2a (Sol H4): header init hook naming a runtime .cdata definition rejected at Phase 1 (executable target required)" (cat "cdn=" cdn " err=" (at r1 2)) fail))
          (exp (bytes-concat (list (bytes-u32 4) "evil" (bytes-u32 4294967295) (bytes-u32 13) "xa_init_of6i_" (bytes-u32 4294967295) (bytes-u32 13) "xa_init_of6i_" (bytes-u32 0))))
          (p2 (cat tmp "/e2_exp.xao10")) (_w2 (write-txt p2 (if pv (xaoa-replace-sec raw 13 exp) raw)))
          (r2 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," p2 "," ax) "--out-elf" (cat tmp "/e2b.elf")) ""))
-         (f2 (chk (and (not (fx= (at r2 0) 0)) (fx>= (string-find (cat (at r2 1) (at r2 2)) "outside a .cdata atom" 0) 0))
+         (f2 (chk-full-detail (and (not (fx= (at r2 0) 0)) (fx>= (string-find (cat (at r2 1) (at r2 2)) "outside a .cdata atom" 0) 0))
                "E2b (Sol H4): EXPORT closure field resolving to a .text symbol rejected at Phase 1 (section/atom checked)" (cat "err=" (at r2 1) (at r2 2)) f1))
          (e0 (cat tmp "/b2_e0.sexp")) (pq (cat tmp "/e2_prov2.aln")) (pqx (cat tmp "/e2_prov2.xao10")) (pxao (cat tmp "/b2_prov.xao10")) (axao (cat tmp "/b2_app.xao10"))
          (_w3 (write-txt pq "(def b2-leaf ((x i64)) -> i64 (fx+ x 8))\n"))
@@ -1280,7 +1267,7 @@
                                  "--aln-file-arg" e0 "--raw" "--out" pqx "--" "--xaoa" "-O2" "--stdlib-unit") ""))
          (rb1 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat (cat tmp "/b2_rt.xao10") "," pxao "," pqx "," axao) "--out-elf" (cat tmp "/e2c1.elf")) ""))
          (rb2 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat (cat tmp "/b2_rt.xao10") "," pqx "," pxao "," axao) "--out-elf" (cat tmp "/e2c2.elf")) "")))
-    (chk (and (not (fx= (at rb1 0) 0)) (not (fx= (at rb2 0) 0))
+    (chk-full-detail (and (not (fx= (at rb1 0) 0)) (not (fx= (at rb2 0) 0))
               (fx>= (string-find (cat (at rb1 1) (at rb1 2)) "defined by both units" 0) 0) (fx>= (string-find (cat (at rb2 1) (at rb2 2)) "defined by both units" 0) 0))
       "E2c (Sol H4): two different definitions of one provider symbol rejected in BOTH link orders (no per-phase winner)"
       (cat "o1=" (at rb1 2) " o2=" (at rb2 2)) f2)))
@@ -1316,28 +1303,28 @@
                                  "(def xa-cli-main () -> i64 (!io !jit) (print (str (jc '((def f ((x i64)) -> i64 (+ x 2))) \"f\" (list 40)))) 0)\n")))
          (_w5 (write-txt pn "(def xa-cli-main () -> i64 (!io) (print (str (fx* 6 7))) 0)\n"))
          (ra (dc-build-run alien tmp st nil pa "x86_64-linux" "g1a" "lib" nil))
-         (f1 (chk (and (dc-same-p ra) (equal (s/trim (at (at ra 3) 1)) "40100"))
+         (f1 (chk-full-detail (and (dc-same-p ra) (equal (s/trim (at (at ra 3) 1)) "40100"))
                "G1a (Opus H1): (send (self) ...)/(recv) 200-message GC-stress actor program prints 40100 under --stdlib-cache (x86-64)"
                (cat "d=" (s/trim (at (at ra 2) 1)) " c=" (str (at (at ra 3) 0)) ":" (s/trim (at (at ra 3) 1)) " err=" (at (at ra 1) 2)) fail))
          (f2 (if (null qemu) (progn (print "[SKIP] G1b-qemu-aarch64: qemu-aarch64 not found") f1)
                (let ((rq (dc-build-run alien tmp sq qemu pa "aarch64-linux" "g1q" "lib" nil)))
-                 (chk (and (dc-same-p rq) (equal (s/trim (at (at rq 3) 1)) "40100"))
+                 (chk-full-detail (and (dc-same-p rq) (equal (s/trim (at (at rq 3) 1)) "40100"))
                    "G1b (Opus H1): the same actor GC-stress program prints 40100 under --stdlib-cache (AArch64, qemu)"
                    (cat "d=" (s/trim (at (at rq 2) 1)) " c=" (str (at (at rq 3) 0)) ":" (s/trim (at (at rq 3) 1)) " err=" (at (at rq 1) 2)) f1))))
          (rp (dc-build-run alien tmp st nil pp "x86_64-linux" "g1p" "lib" nil))
-         (f3 (chk (and (dc-same-p rp) (equal (s/trim (at (at rp 3) 1)) "1024"))
+         (f3 (chk-full-detail (and (dc-same-p rp) (equal (s/trim (at (at rp 3) 1)) "1024"))
                "G1c (Neon H1): macro-generated (pmap-vec ...) over 1,024 elements prints 1024 (exit 0, no SIGSEGV)"
                (cat "d=" (s/trim (at (at rp 2) 1)) " c=" (str (at (at rp 3) 0)) ":" (s/trim (at (at rp 3) 1))) f2))
          (rf (dc-build-run alien tmp st nil pf "x86_64-linux" "g1f" "lib" nil))
-         (f4 (chk (and (dc-same-p rf) (equal (s/trim (at (at rf 3) 1)) "42"))
+         (f4 (chk-full-detail (and (dc-same-p rf) (equal (s/trim (at (at rf 3) 1)) "42"))
                "G1d (Neon H1): macro-generated (future (+ 20 22)) / (force f) prints 42 (never the silent 0)"
                (cat "d=" (s/trim (at (at rf 2) 1)) " c=" (s/trim (at (at rf 3) 1))) f3))
          (rj (dc-build-run alien tmp st nil pj "x86_64-linux" "g1j" "lib" nil))
-         (f5 (chk (and (dc-same-p rj) (equal (at (at rj 2) 2) (at (at rj 3) 2)))
+         (f5 (chk-full-detail (and (dc-same-p rj) (equal (at (at rj 2) 2) (at (at rj 3) 2)))
                "G1e (Sol H3): macro-generated (xa-jit-call ...) keeps direct -O2's exact outcome (static ELF: missing-compiler diagnostic, same status)"
                (cat "d=" (str (at (at rj 2) 0)) ":" (at (at rj 2) 2) " c=" (str (at (at rj 3) 0)) ":" (at (at rj 3) 2)) f4))
          (rn (dc-build-run alien tmp st nil pn "x86_64-linux" "g1n" "lib" nil)) (nrt (count-pfx st "_rt_")))
-    (chk (and (dc-same-p rn) (equal (s/trim (at (at rn 3) 1)) "42") (fx= nrt 1))
+    (chk-full-detail (and (dc-same-p rn) (equal (s/trim (at (at rn 3) 1)) "42") (fx= nrt 1))
       (cat "G1f: parallel, futures, JIT-referencing and plain xa-cli-main programs share ONE cached runtime (" (str nrt) " _rt_ container)")
       (cat "nrt=" (str nrt) " c=" (s/trim (at (at rn 3) 1))) f5)))
 
@@ -1360,7 +1347,7 @@
          (pa (cat tmp "/g2_progn.aln"))
          (_wa (write-txt pa "(import gen_op_lib :as g)\n(defmacro mk-def () (list 'defmacro 'fx+ '(a b) 105))\n(progn (mk-def))\n(def xa-cli-main () -> i64 (!io) (print (str (g/run))) 0)\n"))
          (da (g-direct alien ld pa (cat tmp "/g2a_d.elf"))) (c1 (d4-go alien ld st tmp pa "g2c")) (c2 (d4-go alien ld st tmp pa "g2w"))
-         (f1 (chk (and (equal (s/trim (at (at da 1) 1)) "105") (equal (at c1 2) "105") (equal (at c2 2) "105"))
+         (f1 (chk-full-detail (and (equal (s/trim (at (at da 1) 1)) "105") (equal (at c1 2) "105") (equal (at c2 2) "105"))
                "G2a (Opus H2): a top-level (progn (mk-def)) generator prints 105 for direct, cold strict, and warm strict"
                (cat "d=" (at (at da 1) 1) " cold=" (at c1 2) " warm=" (at c2 2) " err=" (at (at c1 0) 2)) fail))
          (pb (cat tmp "/g2_modgen.aln")) (_wb (write-txt pb "(import mod_gen :as m)\n(def xa-cli-main () -> i64 (!io) (print (str (m/dummy))) 0)\n"))
@@ -1368,14 +1355,14 @@
          (pd (cat tmp "/g2_genok.aln")) (_wd (write-txt pd "(import gen_ok :as k)\n(def xa-cli-main () -> i64 (!io) (print (str (k/val))) 0)\n"))
          (db (g-direct alien ld pb (cat tmp "/g2b_d.elf"))) (cb (d4-go alien ld st tmp pb "g2b"))
          (dc (g-direct alien ld pc (cat tmp "/g2c_d.elf"))) (cc (d4-go alien ld st tmp pc "g2cc"))
-         (f2 (chk (and (not (fx= (at (at db 0) 0) 0)) (not (fx= (at (at cb 0) 0) 0)) (not (fx= (at (at dc 0) 0) 0)) (not (fx= (at (at cc 0) 0) 0))
+         (f2 (chk-full-detail (and (not (fx= (at (at db 0) 0) 0)) (not (fx= (at (at cb 0) 0) 0)) (not (fx= (at (at dc 0) 0) 0)) (not (fx= (at (at cc 0) 0) 0))
                        (fx>= (string-find (cat (at (at cb 0) 1) (at (at cb 0) 2)) "exported symbol dummy is not defined" 0) 0)
                        (fx>= (string-find (cat (at (at cc 0) 1) (at (at cc 0) 2)) "exported symbol fx+ is not defined" 0) 0)
                        (fx>= (string-find (at (at cb 0) 2) "bypass to raw-source" 0) 0) (fx>= (string-find (at (at cc 0) 2) "bypass to raw-source" 0) 0))
                "G2b (Neon H2, Sol H1): module-body generators of the module's own exported def / an exported macro fail exactly like direct -O2"
                (cat "db=" (str (at (at db 0) 0)) " cb=" (at (at cb 0) 2) " dc=" (str (at (at dc 0) 0)) " cc=" (at (at cc 0) 2)) f1))
          (dd (g-direct alien ld pd (cat tmp "/g2d_d.elf"))) (cd (d4-go alien ld st tmp pd "g2d")))
-    (chk (and (equal (s/trim (at (at dd 1) 1)) "7") (equal (at cd 2) "7") (fx>= (string-find (at (at cd 0) 2) "bypass to raw-source" 0) 0))
+    (chk-full-detail (and (equal (s/trim (at (at dd 1) 1)) "7") (equal (at cd 2) "7") (fx>= (string-find (at (at cd 0) 2) "bypass to raw-source" 0) 0))
       "G2c (Sol H1): a module-body (progn (mk-def)) generator direct accepts prints 7 through the typed raw-source bypass"
       (cat "d=" (at (at dd 1) 1) " c=" (at cd 2) " err=" (at (at cd 0) 2)) f2)))
 
@@ -1400,20 +1387,20 @@
   (let* ((st (cat tmp "/g3_store")) (_m (mkdir700 st)) (src (cat tmp "/g3_app.aln"))
          (_w (write-txt src "(import result :as r)\n(def xa-cli-main () -> i64 (!io) (print (str (r/result-unwrap-or (r/Ok 41) 0))) 0)\n"))
          (r0 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--json" "--bin" (cat tmp "/g3_0.elf")) ""))
-         (f1 (chk (and (fx= (at r0 0) 0) (equal (jstr (parse-json-obj (at r0 1)) "cache_dir") st))
+         (f1 (chk-full-detail (and (fx= (at r0 0) 0) (equal (jstr (parse-json-obj (at r0 1)) "cache_dir") st))
                "G3a (Neon L2): --json cache_dir reports the caller's store path, never /proc/self/fd/<dirfd>"
                (cat "cache_dir=" (jstr (parse-json-obj (at r0 1)) "cache_dir") " err=" (at r0 2)) fail))
          (_c1 (sh/exec-cmd (list "/bin/sh" "-c" "chmod 000 \"$1\"/_pinsnap_*.bin" "_" st) ""))
          (ra (g3-routes alien tmp st src "g3a" nil))
          (_c2 (sh/exec-cmd (list "/bin/sh" "-c" "chmod 500 \"$1\"/_pinsnap_*.bin; rm -f -- \"$1\"/_pinsnap_*.bin" "_" st) ""))
          (rb (g3-routes alien tmp st src "g3b" nil)) (nsnap (count-pfx st "_pinsnap_"))
-         (f2 (chk (and (g3-rejected-p ra "cannot be opened") (g3-rejected-p rb "cannot be opened") (fx= nsnap 0))
+         (f2 (chk-full-detail (and (g3-rejected-p ra "cannot be opened") (g3-rejected-p rb "cannot be opened") (fx= nsnap 0))
                "G3b (Neon H3, Sol H2): chmod-000 and deleted memo-bound snapshots fail closed under strict; default takes the raw route; never re-materialized"
                (cat "a=" (at (at ra 0) 2) (at (at ra 0) 1) " b=" (at (at rb 0) 2) (at (at rb 0) 1) " nsnap=" (str nsnap)) f1))
          (sk (cat tmp "/g3_kstore")) (_mk (mkdir700 sk))
          (_wk (sh/exec-cmd (list "/bin/sh" "-c" "umask 077; printf '%s' 0123456789abcdef0123456789abcdef0123456789abcdef > \"$1\"/inner.key" "_" sk) ""))
          (rk (g3-routes alien tmp sk src "g3k" (list (cat "ALIEN_XAO_KEY_FILE=" sk "/inner.key"))))
-         (f3 (chk (g3-rejected-p rk "Cannot anchor")
+         (f3 (chk-full-detail (g3-rejected-p rk "Cannot anchor")
                "G3c (Sol H2): an HMAC key configured INSIDE the store is refused (strict fails closed, default takes the raw route)"
                (cat "rk=" (at (at rk 0) 2) (at (at rk 0) 1)) f2))
          (fs (cat tmp "/g3_forge.aln")) (st2 (cat tmp "/g3_store2")) (_m2 (mkdir700 st2))
@@ -1422,7 +1409,7 @@
          (man (cat tmp "/g3.manifest")) (_wm (write-txt man (cat src "\n")))
          (rg (sh/exec-cmd (list "build/alien-link" "--manifest" man "--compiler" "build/alien-compiler" "--stdlib-root" "lib" "-O2"
                                 "--out-elf" (cat tmp "/g3g.elf") "--stdlib-cache" st2 "-g") "")))
-    (chk (and (not (fx= (at rf 0) 0)) (fx< (string-find (at rf 2) "bypass to raw-source" 0) 0) (fx>= (string-find (cat (at rf 1) (at rf 2)) "forged" 0) 0)
+    (chk-full-detail (and (not (fx= (at rf 0) 0)) (fx< (string-find (at rf 2) "bypass to raw-source" 0) 0) (fx>= (string-find (cat (at rf 1) (at rf 2)) "forged" 0) 0)
               (fx= (at rg 0) 3) (fx>= (string-find (cat (at rg 1) (at rg 2)) "stdlib-cache-bypass:" 0) 0))
       "G3d (Sol M5): only alien-link's reserved exit status 3 selects the raw route; a user diagnostic quoting the typed markers stays a build failure"
       (cat "rf=" (str (at rf 0)) ":" (at rf 2) " rg=" (str (at rg 0)) ":" (at rg 1)) f3)))
@@ -1452,7 +1439,7 @@
          (dpos (if lpv (find-def-entry lraw (at lpv 6) (at lpv 7) "xa_init_og4l_") -1))
          (lp (cat tmp "/g4_leg_end.xao2")) (_wl (write-txt lp (if (fx>= dpos 0) (patch-u32-at lraw dpos (fx- (at lpv 3) (at lpv 2))) lraw)))
          (r1 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," lp "," ax) "--out-elf" (cat tmp "/g4a.elf")) ""))
-         (f1 (chk (and (fx>= dpos 0) (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "not an executable .text target" 0) 0))
+         (f1 (chk-full-detail (and (fx>= dpos 0) (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "not an executable .text target" 0) 0))
                "G4a (Sol H4): a legacy init hook defined at exactly text_len (one past the last byte) is rejected at Phase 1"
                (cat "dpos=" (str dpos) " rc=" (str (at r1 0)) " err=" (at r1 1) (at r1 2)) fail))
          (rraw (read-file rt)) (rpv (xaoa-sec-offs rraw))
@@ -1461,14 +1448,14 @@
          (exp (bytes-concat (list (bytes-u32 4) "evil" (bytes-u32 4294967295) (bytes-u32 (len snm)) snm (bytes-u32 4294967295) (bytes-u32 (len snm)) snm (bytes-u32 0))))
          (p2 (cat tmp "/g4_exp.xao10")) (_w2 (write-txt p2 (if upv (xaoa-replace-sec uraw 13 exp) uraw)))
          (r2 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," p2 "," ax) "--out-elf" (cat tmp "/g4b.elf")) ""))
-         (f2 (chk (and (fx> (len snm) 0) (not (fx= (at r2 0) 0)) (fx>= (string-find (cat (at r2 1) (at r2 2)) "outside a .cdata atom" 0) 0))
+         (f2 (chk-full-detail (and (fx> (len snm) 0) (not (fx= (at r2 0) 0)) (fx>= (string-find (cat (at r2 1) (at r2 2)) "outside a .cdata atom" 0) 0))
                (cat "G4b (Sol H4): an external EXPORT closure field naming the " (str (len snm)) "-char runtime .cdata atom " snm " (< 16 B) is rejected for its full field extent")
                (cat "snm=" snm " rc=" (str (at r2 0)) " err=" (at r2 1) (at r2 2)) f1))
          (spos (if rpv (find-def-any rraw rpv "rt_static_roots_start" 6) -1)) (epos (if rpv (find-def-any rraw rpv "rt_static_roots_end" 6) -1))
          (p3 (cat tmp "/g4_roots_rt.xao10"))
          (_w3 (write-txt p3 (if (and (fx>= spos 0) (fx>= epos 0)) (patch-u32-at rraw epos (fx+ (bytes-u32-at rraw spos) 4)) rraw)))
          (r3 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat p3 "," ax) "--out-elf" (cat tmp "/g4c.elf")) ""))
-         (f3 (chk (and (fx>= spos 0) (fx>= epos 0) (not (fx= (at r3 0) 0)) (fx>= (string-find (cat (at r3 1) (at r3 2)) "8-byte root range" 0) 0))
+         (f3 (chk-full-detail (and (fx>= spos 0) (fx>= epos 0) (not (fx= (at r3 0) 0)) (fx>= (string-find (cat (at r3 1) (at r3 2)) "8-byte root range" 0) 0))
                "G4c (Sol H4): rt_static_roots_end moved to start + 4 (not a whole number of 8-byte roots) is rejected at Phase 1"
                (cat "spos=" (str spos) " epos=" (str epos) " rc=" (str (at r3 0)) " err=" (at r3 1) (at r3 2)) f2))
          (bs (cat tmp "/g4_b.aln")) (bx (cat tmp "/g4_b.xao10"))
@@ -1477,13 +1464,13 @@
          (p4 (cat tmp "/g4_hook.xao10")) (_w5 (write-txt p4 (if upv (xaoa-replace-sec uraw 1 "xa_init_og4b_") uraw)))
          (l4 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," p4 "," bx "," ax) "--json" "--out-elf" (cat tmp "/g4d.elf")) ""))
          (o4 (if (fx= (at l4 0) 0) (sh/exec-cmd (list (cat tmp "/g4d.elf")) "") (vec 1 "" "")))
-         (f4 (chk (and (fx= (at l4 0) 0) (jbool (parse-json-obj (at l4 1)) "xaoa_compacted") (fx= (at o4 0) 0)
+         (f4 (chk-full-detail (and (fx= (at l4 0) 0) (jbool (parse-json-obj (at l4 1)) "xaoa_compacted") (fx= (at o4 0) 0)
                        (equal (s/trim (at o4 1)) "G4HOOK\nG4HOOK\nf6"))
                "G4d (Neon M1): an init hook naming ANOTHER object's routine survives compaction of an object keeping 0 .text atoms (hook runs)"
                (cat "rc=" (str (at l4 0)) " out=" (at o4 1) " err=" (at l4 2)) f3))
          (sha0 (sha256-file ux))
          (r5 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat rt "," ux "," ax) "--out-elf" ux) "")))
-    (chk (and (not (fx= (at r5 0) 0)) (fx>= (string-find (cat (at r5 1) (at r5 2)) "aliases a build input" 0) 0) (equal (sha256-file ux) sha0))
+    (chk-full-detail (and (not (fx= (at r5 0) 0)) (fx>= (string-find (cat (at r5 1) (at r5 2)) "aliases a build input" 0) 0) (equal (sha256-file ux) sha0))
       "G4e (Sol H5): --link-xao-files refuses an --out-elf aliasing one of its input objects (input byte-identical)"
       (cat "rc=" (str (at r5 0)) " err=" (at r5 1) (at r5 2)) f4)))
 
@@ -1514,7 +1501,7 @@
 ;; doubling the width k -> 2k at most doubles the reported operation count (map builds included), cold and warm.
 (def- test-g5-shared-closure ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((a (g5-run alien tmp 6)) (b (g5-run alien tmp 12)))
-    (chk (and (fx> (at a 0) 0) (fx> (at a 1) 0) (fx= (at a 2) 7) (fx= (at b 2) 13) (equal (at a 3) "21") (equal (at b 3) "78")
+    (chk-full-detail (and (fx> (at a 0) 0) (fx> (at a 1) 0) (fx= (at a 2) 7) (fx= (at b 2) 13) (equal (at a 3) "21") (equal (at b 3) "78")
               (fx<= (at b 0) (fx+ (fx* 2 (at a 0)) 64)) (fx<= (at b 1) (fx+ (fx* 2 (at a 1)) 64)))
       (cat "G5 (Sol M2): a k -> 2k shared closure keeps Layer-2 work linear (cold " (str (at a 0)) " -> " (str (at b 0))
            ", warm " (str (at a 1)) " -> " (str (at b 1)) " ops)")
@@ -1577,7 +1564,7 @@
              (b (read-file ed)) (tx (a8c-exec-seg (a8c-segs b (bytes-u64-at b 32) (fxand (bytes-u32-at b 56) 65535) 0 nil)))
              (syms (unpack-rel-syms-loop (sub ur (at upv 12) (at upv 13)) 0 (fx- (at upv 13) (at upv 12)) nil))
              (r (if tx (g6-loop ur upv rr rpv b tx syms (at upv 27) 0 0) (vec 0 0))))
-        (chk (and (fx> (at r 0) 0) (fx= (at r 0) (at r 1)))
+        (chk-full-detail (and (fx> (at r 0) 0) (fx= (at r 0) (at r 1)))
           (cat "G6 (Sol M4): all " (str (at r 0)) " widened cross-atom AArch64 JUMP26 sites decode to their EXACT recorded target address")
           (cat "checked=" (str (at r 0)) " exact=" (str (at r 1))) fail)))))
 
@@ -1600,7 +1587,7 @@
                                  "                              (g-len hist) (g-at hist 2) (g-at (g-put hist 1 9) 1) (g-len mask) (g-at mask 0)\n"
                                  "                              (g-at (g-put mask 0 90) 0) ks s)))\n    0))\n")))
          (rx (dc-build-run alien tmp store nil src "x86_64-linux" "h1" "lib" nil)))
-    (chk (and (dc-same-p rx) (equal (s/trim (at (at rx 3) 1)) "(5 101 90 5 119 4 101 4 2 9 1 14 90 (\"k\") 3)"))
+    (chk-full-detail (and (dc-same-p rx) (equal (s/trim (at (at rx 3) 1)) "(5 101 90 5 119 4 101 4 2 9 1 14 90 (\"k\") 3)"))
       "H1 (Neon H1/L1): fd/mmap/sys-fd u8 producers, i32-vec-hist (i64) and i32-vec-mask-range (u8) keep generic len/at/put dispatch (== direct -O2)"
       (cat "d=" (s/trim (at (at rx 2) 1)) " c=" (s/trim (at (at rx 3) 1)) " cerr=" (at (at rx 3) 2) (at (at rx 1) 2)) fail)))
 
@@ -1631,7 +1618,7 @@
          (r1 (if found (h2-link tmp rraw ax (fx- (at la 1) 8) (fx- (at na 1) 1) "clo") (vec 1 "" "")))
          (r2 (if found (h2-link tmp rraw ax (at la 0) (fx- (at ta 1) 1) "cstr") (vec 1 "" "")))
          (r3 (if found (h2-link tmp rraw ax (at la 0) (fx- (at na 1) 1) "ok") (vec 1 "" ""))))
-    (chk (and found (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "local EXPORT/BTBL closure field crosses its .cdata atom" 0) 0)
+    (chk-full-detail (and found (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "local EXPORT/BTBL closure field crosses its .cdata atom" 0) 0)
               (not (fx= (at r2 0) 0)) (fx>= (string-find (cat (at r2 1) (at r2 2)) "local EXPORT/BTBL C-string field crosses its .cdata atom" 0) 0)
               (fx= (at r3 0) 0))
       "H2 (Sol H1): a local EXPORT closure crossing its .cdata atom and a local C-string without an in-atom NUL are rejected at Phase 1 (in-atom control links)"
@@ -1650,7 +1637,7 @@
          (p2 (cat tmp "/h3_split.xao10")) (_w2 (write-txt p2 (if ok0 (patch-u32-at rraw epos (fx+ (fxand (fx+ aend 7) -8) 8)) rraw)))
          (r1 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat p1 "," ax) "--out-elf" (cat tmp "/h3a.elf")) ""))
          (r2 (sh/exec-cmd (list "build/alien-link" "--link-xao-files" (cat p2 "," ax) "--out-elf" (cat tmp "/h3b.elf")) "")))
-    (chk (and ok0 (fx>= aend eo) (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "inside one indivisible atom" 0) 0)
+    (chk-full-detail (and ok0 (fx>= aend eo) (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "inside one indivisible atom" 0) 0)
               (not (fx= (at r2 0) 0)) (fx>= (string-find (cat (at r2 1) (at r2 2)) "inside one indivisible atom" 0) 0))
       (cat "H3 (Sol H1): misaligned (+4/-4) and atom-crossing (end -> " (str (fx+ (fxand (fx+ aend 7) -8) 8)) ") static-root intervals are rejected at Phase 1")
       (cat "so=" (str so) " eo=" (str eo) " aend=" (str aend) " r1=" (at r1 1) (at r1 2) " r2=" (at r2 1) (at r2 2)) fail)))
@@ -1672,7 +1659,7 @@
          (i2 (pinsnap-ino st))
          (b3 (sh/exec-cmd (list alien "--lib-dir" "lib" "--compiler" "build/alien-compiler" "--file" src "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--bin" (cat tmp "/h4_3.elf")) ""))
          (i3 (pinsnap-ino st)) (o3 (if (fx= (at b3 0) 0) (s/trim (at (sh/exec-cmd (list (cat tmp "/h4_3.elf")) "") 1)) ""))
-         (f1 (chk (and (fx= (at b1 0) 0) (fx= (at b2 0) 0) (fx= (at b3 0) 0) (equal o3 "41") (fx> (len i1) 0) (equal i1 i2) (equal i2 i3)
+         (f1 (chk-full-detail (and (fx= (at b1 0) 0) (fx= (at b2 0) 0) (fx= (at b3 0) 0) (equal o3 "41") (fx> (len i1) 0) (equal i1 i2) (equal i2 i3)
                        (fx= (count-pfx st "_pinsnap_") 1) (fx= (count-pfx st "_pinfp_") 2))
                (cat "H4a (Sol M2): original, byte-identical copy, original strict builds all succeed on ONE snapshot inode " i1)
                (cat "rc=" (str (at b1 0)) "/" (str (at b2 0)) "/" (str (at b3 0)) " ino=" i1 "/" i2 "/" i3 " err=" (at b2 2) (at b3 2)) fail))
@@ -1681,7 +1668,7 @@
          (_ch (sh/exec-cmd (list "/bin/sh" "-c" "chmod 0700 -- \"$1\"/_pinsnap_*.bin" "_" st2) "")) (j0 (pinsnap-ino st2))
          (rs (sh/exec-cmd (list alien "--lib-dir" "lib" "--compiler" cp "--file" src "-O2" "--stdlib-cache" st2 "--stdlib-cache-strict" "--bin" (cat tmp "/h4_5.elf")) ""))
          (rd (sh/exec-cmd (list alien "--lib-dir" "lib" "--compiler" cp "--file" src "-O2" "--stdlib-cache" st2 "--json" "--bin" (cat tmp "/h4_6.elf")) "")))
-    (chk (and (fx= (at c1 0) 0) (not (fx= (at rs 0) 0)) (fx>= (string-find (cat (at rs 1) (at rs 2)) "existing pinned compiler snapshot" 0) 0)
+    (chk-full-detail (and (fx= (at c1 0) 0) (not (fx= (at rs 0) 0)) (fx>= (string-find (cat (at rs 1) (at rs 2)) "existing pinned compiler snapshot" 0) 0)
               (fx= (at rd 0) 0) (jfalse (parse-json-obj (at rd 1)) "stdlib_cache_active") (equal (pinsnap-ino st2) j0))
       "H4b (Sol M2): a memo miss never replaces an existing snapshot that fails mode verification (strict fails closed, default raw route)"
       (cat "c1=" (str (at c1 0)) " rs=" (str (at rs 0)) ":" (at rs 1) (at rs 2) " rd=" (at rd 1) " ino=" j0 "/" (pinsnap-ino st2)) f1)))
@@ -1699,11 +1686,11 @@
          (_w3 (write-txt pc "(def xa-jit-compile ((x i64)) -> i64 x)\n(def xa-cli-main () -> i64 (!io) (print (str (xa-jit-compile 42))) 0)\n"))
          (ra (dc-build-run alien tmp st nil pa "x86_64-linux" "h5a" "lib" nil)) (rb (dc-build-run alien tmp st nil pb "x86_64-linux" "h5b" "lib" nil))
          (sa (fsize (cat tmp "/h5a_c.elf"))) (sb (fsize (cat tmp "/h5b_c.elf"))) (n1 (count-pfx st "_rt_"))
-         (f1 (chk (and (dc-same-p ra) (dc-same-p rb) (equal (s/trim (at (at ra 3) 1)) "42") (fx> sb 0) (fx<= (fx* sa 100) (fx* sb 102)) (fx= n1 1))
+         (f1 (chk-full-detail (and (dc-same-p ra) (dc-same-p rb) (equal (s/trim (at (at ra 3) 1)) "42") (fx> sb 0) (fx<= (fx* sa 100) (fx* sb 102)) (fx= n1 1))
                (cat "H5a (Sol M3): my-xa-jit-compile-helper prints 42 from a " (str sa) " B ELF (plain twin " (str sb) " B) on ONE standard runtime bundle")
                (cat "sa=" (str sa) " sb=" (str sb) " nrt=" (str n1) " c=" (at (at ra 3) 1)) fail))
          (rc (dc-build-run alien tmp st nil pc "x86_64-linux" "h5c" "lib" nil)) (n2 (count-pfx st "_rt_")))
-    (chk (and (dc-same-p rc) (equal (s/trim (at (at rc 3) 1)) "42") (fx= n2 2) (fx> (fsize (cat tmp "/h5c_c.elf")) (fx* sb 10)))
+    (chk-full-detail (and (dc-same-p rc) (equal (s/trim (at (at rc 3) 1)) "42") (fx= n2 2) (fx> (fsize (cat tmp "/h5c_c.elf")) (fx* sb 10)))
       "H5b (Sol M3): an exact xa-jit-compile definition still selects the JIT runtime (second bundle) with direct -O2 output"
       (cat "nrt=" (str n2) " size=" (str (fsize (cat tmp "/h5c_c.elf"))) " c=" (at (at rc 3) 1)) f1)))
 
@@ -1718,7 +1705,7 @@
          (c1 (d4-go alien ld st tmp src "h6c")) (c2 (d4-go alien ld st tmp src "h6w"))
          (_w4 (write-txt mf "(module h6mfirst\n  (export val)\n  (def val () -> i64 50))\n(module h6msecond\n  (export val2)\n  (def val2 () -> i64 2))\n"))
          (c3 (d4-go alien ld st tmp src "h6e")))
-    (chk (and (equal (at c1 2) "42") (fx= (jint (at c1 1) "stdlib_units_total") 2) (fx= (jint (at c1 1) "stdlib_units_miss") 2)
+    (chk-full-detail (and (equal (at c1 2) "42") (fx= (jint (at c1 1) "stdlib_units_total") 2) (fx= (jint (at c1 1) "stdlib_units_miss") 2)
               (fx= (jint (at c1 1) "stdlib_units_layer2_bypass") 0) (fx< (string-find (at (at c1 0) 2) "compiling privately" 0) 0)
               (equal (at c2 2) "42") (fx= (jint (at c2 1) "stdlib_units_hit") 2)
               (equal (at c3 2) "52") (fx= (jint (at c3 1) "stdlib_units_miss") 2) (fx= (jint (at c3 1) "stdlib_units_hit") 0))
@@ -1744,7 +1731,7 @@
          (xt (if (fx= (at rx 0) 0) (read-file xf) "")) (nmeta (h7-count-metas xt 0 0))
          (src (cat tmp "/h7_app.aln")) (_w2 (write-txt src "(import h7chain :as c)\n(def xa-cli-main () -> i64 (!io) (print (str (c/depth (c/mk)))) 0)\n"))
          (r (dc-build-run alien tmp st nil src "x86_64-linux" "h7" ld nil)) (jm (parse-json-obj (at (at r 1) 1))))
-    (chk (and (fx= nmeta 17) (dc-same-p r) (equal (s/trim (at (at r 3) 1)) "7") (jbool jm "stdlib_cache_active")
+    (chk-full-detail (and (fx= nmeta 17) (dc-same-p r) (equal (s/trim (at (at r 3) 1)) "7") (jbool jm "stdlib_cache_active")
               (fx= (jint jm "stdlib_units_layer2_bypass") 0))
       (cat "H7 (Sol M5): a 17-hop private struct chain ships " (str nmeta) "/17 metas and builds cache-active with direct -O2 output")
       (cat "nmeta=" (str nmeta) " d=" (s/trim (at (at r 2) 1)) " c=" (s/trim (at (at r 3) 1)) " err=" (at rx 2) (at (at r 1) 2)) fail)))
@@ -1761,7 +1748,7 @@
          (src (cat tmp "/h8_app.aln")) (_w3 (write-txt src "(import h8wrap :as w)\n(def xa-cli-main () -> i64 (!io) (print (str (w/v))) 0)\n"))
          (d (g-direct alien ld src (cat tmp "/h8_d.elf"))) (c (d4-go alien ld st tmp src "h8c"))
          (needle "(import ...) is only allowed at top level or inside (module ...)")
-         (f1 (chk (and (not (fx= (at (at d 0) 0) 0)) (not (fx= (at (at c 0) 0) 0))
+         (f1 (chk-full-detail (and (not (fx= (at (at d 0) 0) 0)) (not (fx= (at (at c 0) 0) 0))
                        (fx>= (string-find (cat (at (at d 0) 1) (at (at d 0) 2)) needle 0) 0) (fx>= (string-find (cat (at (at c 0) 1) (at (at c 0) 2)) needle 0) 0))
                "H8a (Neon L2): a module-body (progn (import ...)) fails with direct -O2's exact frontend module error under the strict cache"
                (cat "d=" (at (at d 0) 2) " c=" (at (at c 0) 1) (at (at c 0) 2)) fail))
@@ -1770,7 +1757,7 @@
          (pa (cat tmp "/h8_res.aln"))
          (_w4 (write-txt pa "(import result :as r)\n(def xa-cli-main () -> i64 (!io) (print (str (r/result-unwrap-or (r/Ok 41) 0))) 0)\n"))
          (r (g3-routes alien tmp sl pa "h8s" nil)))
-    (chk (and (g3-rejected-p r "Stdlib cache store entry is a symlink")
+    (chk-full-detail (and (g3-rejected-p r "Stdlib cache store entry is a symlink")
               (fx< (string-find (cat (at (at r 0) 1) (at (at r 0) 2)) "store must be a private" 0) 0))
       "H8b (Opus L2): a symlinked store entry gets an entry-specific rejection (strict fails closed, default raw route)"
       (cat "rs=" (at (at r 0) 1) (at (at r 0) 2) " rf=" (at (at r 1) 1)) f1)))
@@ -1813,7 +1800,7 @@
          (found (and (fx> boff 0) na (fx> (len snm) 0)))
          (r1 (if found (h9-link tmp "build/alien-link" rraw ax snm boff (fx- (at na 1) 1) "end") (vec 1 "" "")))
          (r2 (if found (h9-link tmp "build/alien-link" rraw ax "h9_boundary_sym" boff (fx- (at na 1) 1) "ok") (vec 1 "" ""))))
-    (chk (and found (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "EXPORT/BTBL field targets an address-only end marker" 0) 0)
+    (chk-full-detail (and found (not (fx= (at r1 0) 0)) (fx>= (string-find (cat (at r1 1) (at r1 2)) "EXPORT/BTBL field targets an address-only end marker" 0) 0)
               (fx= (at r2 0) 0))
       (cat "H9 (Sol R5 H1): an external EXPORT closure naming end marker " snm " at shared .cdata boundary " (str boff)
            " is rejected at Phase 1 (own-atom check, no offset re-lookup; ordinary boundary symbol links)")
@@ -1839,10 +1826,7 @@
   (let* ((src (cat tmp "/h10_" (str n) ".aln")) (xf (cat tmp "/h10_" (str n) ".xif1")) (_w (write-txt src (h10-src n m)))
          (r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" src "--raw" "--out" xf) ""))
          (x (if (fx= (at r 0) 0) (read-file xf) "")))
-    (vec (at r 0) (h10-kept x 0 n nil) (h10-count x "__xa_struct_meta \"h10m/u" 0 0))))
-;; Occurrences of `pat` in `s` from `pos`.
-(def- h10-count ((s str) (pat str) (pos i64) (acc i64)) -> i64
-  (let ((p (string-find s pat pos))) (if (fx< p 0) acc (h10-count s pat (fx+ p (len pat)) (fx+ acc 1)))))
+    (vec (at r 0) (h10-kept x 0 n nil) (count-substr-from x "__xa_struct_meta \"h10m/u" 0 0))))
 
 ;; H10 (Sol R5 M1): private-type classification answers "some public key starts with `<name>-`" from ONE shared O(P)
 ;; dash-prefix set (no O(N * P) scan), with the exact old semantics: N = 100 private structs + ~200 unrelated public keys
@@ -1850,7 +1834,7 @@
 ;; `s55-`, `s10-`), and doubling to N = 200 ships exactly the 21 expected (every public `U<j>` meta kept in both).
 (def- test-h10-pfx-index ((tmp str) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((a (h10-run tmp 100 50)) (b (h10-run tmp 200 100)))
-    (chk (and (fx= (at a 0) 0) (fx= (at b 0) 0) (equal (at a 1) "0 10 20 30 40 50 55 60 70 80 90")
+    (chk-full-detail (and (fx= (at a 0) 0) (fx= (at b 0) 0) (equal (at a 1) "0 10 20 30 40 50 55 60 70 80 90")
               (equal (at b 1) "0 10 20 30 40 50 55 60 70 80 90 100 110 120 130 140 150 160 170 180 190")
               (fx= (at a 2) 50) (fx= (at b 2) 100))
       "H10 (Sol R5 M1): O(P) dash-prefix index keeps exactly the exported-accessor private structs (11/100 with ~200 public keys, 21/200 with ~400)"
@@ -1887,7 +1871,7 @@
          (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
          (x (if (fx= (at r 0) 0) (read-file xf) ""))
          (bad (h10b-bad x (cons (list "P" t) (cons (list "R" t) cs)) nil)))
-    (chk (and (fx= (at r 0) 0) (null bad))
+    (chk-full-detail (and (fx= (at r 0) 0) (null bad))
       "H10b (Sol R6 M1): binary-search prefix query is exact on 1,003-byte / 501-dash public keys (6 kept, 6 near misses withheld)"
       (cat "rc=" (str (at r 0)) " ms=" (str ms) " bad=" (format-sexp bad)) fail)))
 
@@ -1916,17 +1900,17 @@
          (dt0 (g-direct alien ld pt0 (cat tmp "/h11_dt0.elf"))) (rt0 (d4-go alien ld st tmp pt0 "h11_t0"))
          (jp (parse-json-obj (at (at rp 0) 1))) (ju (parse-json-obj (at (at ru 0) 1)))
          (jt (parse-json-obj (at (at rt 0) 1))) (jt0 (parse-json-obj (at (at rt0 0) 1)))
-         (f1 (chk (and (fx= (at (at dp 0) 0) 0) (fx= (at (at rp 0) 0) 0)
+         (f1 (chk-full-detail (and (fx= (at (at dp 0) 0) 0) (fx= (at (at rp 0) 0) 0)
                        (equal (s/trim (at (at dp 1) 1)) "7") (equal (at rp 2) "7")
                        (fx= (jint jp "stdlib_units_layer2_bypass") 0))
                "H11a: pure (module ...) stdlib unit stays cached (0 Layer-2 bypass) alongside unimported module-exported fx+/-> macros"
                (cat "dp=" (at (at dp 1) 1) " rp=" (at rp 2) " l2=" (str (jint jp "stdlib_units_layer2_bypass"))) fail))
-         (f2 (chk (and (fx= (at (at du 0) 0) 0) (fx= (at (at ru 0) 0) 0)
+         (f2 (chk-full-detail (and (fx= (at (at du 0) 0) 0) (fx= (at (at ru 0) 0) 0)
                        (equal (s/trim (at (at du 1) 1)) "105") (equal (at ru 2) "105")
                        (fx>= (jint ju "stdlib_units_layer2_bypass") 1) (equal (at rc 2) "6"))
                "H11b: un-modularized top-level (defmacro fx+ ...) still triggers Layer-2 bypass (105) with zero poisoning (6)"
                (cat "du=" (at (at du 1) 1) " ru=" (at ru 2) " l2=" (str (jint ju "stdlib_units_layer2_bypass")) " rc=" (at rc 2)) f1)))
-    (chk (and (fx= (at (at dt 0) 0) 0) (fx= (at (at rt 0) 0) 0) (fx= (at (at dt0 0) 0) 0) (fx= (at (at rt0 0) 0) 0)
+    (chk-full-detail (and (fx= (at (at dt 0) 0) 0) (fx= (at (at rt 0) 0) 0) (fx= (at (at dt0 0) 0) 0) (fx= (at (at rt0 0) 0) 0)
               (equal (s/trim (at (at dt 1) 1)) "7") (equal (at rt 2) "7") (fx= (jint jt "stdlib_units_layer2_bypass") 1)
               (equal (s/trim (at (at dt0 1) 1)) "6") (equal (at rt0 2) "6") (fx= (jint jt0 "stdlib_units_layer2_bypass") 0))
       "H11c: top-level non-module stdlib unit isolates Layer-2 bypass (l2=1 w/ macm, l2=0 control) with exact direct -O2 parity"
@@ -1936,7 +1920,7 @@
 ;; Entry point running Groups A..H inside an isolated private mode-0700 scratch directory.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien "build/alien")
-         (qemu (find-qemu))
+         (qemu (find-qemu-local-bin))
          (tmp (cat "/tmp/xa_t3_xaoa_" (str (fxand (sys-time-ns) 2147483647))))
          (store (cat tmp "/store")))
     (if (not (and (mkdir700 tmp) (mkdir700 store)))

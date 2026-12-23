@@ -1,0 +1,55 @@
+;;; tests/alien_s/alien_s_kit.aln -- Shared environment, self-test driver, native ELF, and strict-MIR helpers
+;;; imported by the tests/alien_s/run_alien_s_*.aln scripts.
+
+(module alien_s_kit
+  (export env-nonempty run-driver-ok run-elf-expect clear-mirs mir-pass-trailer-p)
+  (import str :as s)
+  (import sh :as sh)
+
+  ;; Return a non-empty environment variable value or fallback when unset or empty.
+  (def env-nonempty ((name str) (fallback str)) -> str !exec
+    (let ((v (sh/getenv name)))
+      (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+  ;; Invoke an exported function on the compiled self-test driver and require stdout `"ok"`.
+  (def run-driver-ok ((st-bin str) (fn-name str) (args-str str)) -> bool (!io !exec)
+    (let* ((argv (if (equal args-str "")
+                   (list st-bin "--call" fn-name)
+                   (list st-bin "--call" fn-name "--args" args-str)))
+           (res (sh/exec-cmd argv ""))
+           (out (s/rstrip-nl (at res 1))))
+      (if (and (fx= (at res 0) 0) (equal out "\"ok\""))
+        t
+        (progn
+          (print (cat "FAIL: " fn-name " " args-str " -> " (s/rstrip-nl (cat (at res 1) (at res 2)))))
+          nil))))
+
+  ;; Execute an emitted native ELF (optionally under qemu) and check exact exit code.
+  (def run-elf-expect ((elf str) (runner (? str)) (desc str) (want i64)) -> bool (!io !exec)
+    (let* ((argv (if (null runner) (list elf) (list runner elf)))
+           (res (sh/exec-cmd argv ""))
+           (rc (at res 0)))
+      (if (fx= rc want)
+        t
+        (progn
+          (print (cat "FAIL: " desc ": exit " (str rc) ", wanted " (str want)))
+          nil))))
+
+  ;; Unlink each `<work>/<name>.mir` in xs (even a dangling symlink); false when a stale dump cannot be cleared.
+  (def clear-mirs ((work str) (xs (list (pair str i64)))) -> bool (!fs-ro !fs !io)
+    (if (null xs) t
+      (let ((p (cat work "/" (car (car xs)) ".mir")))
+        (if (and (sys-lstat p) (not (sys-unlink p)))
+          (progn (print-err (cat "FAIL: cannot clear stale MIR " p)) nil)
+          (clear-mirs work (cdr xs))))))
+
+  ;; True iff verifier exit rc and stdout out are one exact `--air-file` PASS trailer with want MIR functions, parsed
+  ;; from the right so `<path>` may hold spaces: "IR-VERIFY PASS (<ms> ms): air-file=<path> air_fns=N mir_fns=N mir_insts=N".
+  (def mir-pass-trailer-p ((rc i64) (out str) (want i64)) -> bool
+    (let ((fields (reverse (s/split-ws out))))
+      (and (fx= rc 0) (fx< (string-find out "\n" 0) 0)
+           (s/starts-with out "IR-VERIFY PASS (")
+           (pairp fields) (pairp (cdr fields)) (pairp (cdr (cdr fields)))
+           (s/starts-with (car fields) "mir_insts=")
+           (equal (car (cdr fields)) (cat "mir_fns=" (str want)))
+           (s/starts-with (car (cdr (cdr fields))) "air_fns=")))))

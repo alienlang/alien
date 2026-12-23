@@ -17,6 +17,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (lane-check))
 
 ;; Multi-value fast-path + cold-tailcall helper where every return slot is proven fix across both exits.
 (def- w8a-mv-fix-src () -> str
@@ -104,18 +105,6 @@
     "    (ffi-free-buf p 16)\n"
     "    (if (= sum 60) (progn (print \"W8A_LOOP_OK\") 0) 1)))\n"))
 
-;; Compile one source for one lane, run under optional runner prefix, and match a success needle in stdout.
-(def- w8a-lane ((src str) (bin str) (opt str) (target str) (prefix (list str)) (args (list str))
-                (needle str)) -> bool (!exec !io !fs-ro)
-  (let* ((compile (sh/exec-cmd (list "./build/alien" "--file" src opt "--target" target "--bin" bin) ""))
-         (run (if (and (= (at compile 0) 0) (sh/exec-p bin))
-                (sh/exec-cmd (append prefix (cons bin (append args '("--call" "run-check")))) "")
-                compile))
-         (ok (and (= (at run 0) 0) (s/contains (at run 1) needle))))
-    (print (cat (if ok "[PASS] " "[FAIL] ") target " " opt " " (str args)))
-    (if ok nil (print-err (cat (at run 1) (at run 2))))
-    ok))
-
 ;; Confirm the multi-value fast/cold tailcall helper inlines fully with zero residual direct calls.
 (def- w8a-air-fix-inline ((src str)) -> bool (!exec !io)
   (let* ((lr (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--emit-air-l") ""))
@@ -177,20 +166,20 @@
            (air-fix (w8a-air-fix-inline fix-src))
            (air-loop (w8a-air-loop-fold loop-src))
            (qemu (sh/which "qemu-aarch64"))
-           (fx-o1 (w8a-lane fix-src bin "-O1" "x86_64-linux" nil nil "W8A_MV_FIX_OK"))
-           (fx-o2 (w8a-lane fix-src bin "-O2" "x86_64-linux" nil nil "W8A_MV_FIX_OK"))
-           (fx-gc (w8a-lane fix-src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W8A_MV_FIX_OK"))
-           (fx-a64 (if qemu (w8a-lane fix-src bin "-O2" "aarch64-linux" (list qemu) nil "W8A_MV_FIX_OK")
+           (fx-o1 (lane-check fix-src bin "-O1" "x86_64-linux" nil nil "W8A_MV_FIX_OK"))
+           (fx-o2 (lane-check fix-src bin "-O2" "x86_64-linux" nil nil "W8A_MV_FIX_OK"))
+           (fx-gc (lane-check fix-src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W8A_MV_FIX_OK"))
+           (fx-a64 (if qemu (lane-check fix-src bin "-O2" "aarch64-linux" (list qemu) nil "W8A_MV_FIX_OK")
                      (progn (print "[SKIP] AArch64 mv_fix: qemu-aarch64 not found") t)))
-           (mx-o1 (w8a-lane mix-src bin "-O1" "x86_64-linux" nil nil "W8A_MV_MIX_OK"))
-           (mx-o2 (w8a-lane mix-src bin "-O2" "x86_64-linux" nil nil "W8A_MV_MIX_OK"))
-           (mx-gc (w8a-lane mix-src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W8A_MV_MIX_OK"))
-           (mx-a64 (if qemu (w8a-lane mix-src bin "-O2" "aarch64-linux" (list qemu) nil "W8A_MV_MIX_OK")
+           (mx-o1 (lane-check mix-src bin "-O1" "x86_64-linux" nil nil "W8A_MV_MIX_OK"))
+           (mx-o2 (lane-check mix-src bin "-O2" "x86_64-linux" nil nil "W8A_MV_MIX_OK"))
+           (mx-gc (lane-check mix-src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W8A_MV_MIX_OK"))
+           (mx-a64 (if qemu (lane-check mix-src bin "-O2" "aarch64-linux" (list qemu) nil "W8A_MV_MIX_OK")
                      (progn (print "[SKIP] AArch64 mv_mix: qemu-aarch64 not found") t)))
-           (lp-o1 (w8a-lane loop-src bin "-O1" "x86_64-linux" nil nil "W8A_LOOP_OK"))
-           (lp-o2 (w8a-lane loop-src bin "-O2" "x86_64-linux" nil nil "W8A_LOOP_OK"))
-           (lp-gc (w8a-lane loop-src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W8A_LOOP_OK"))
-           (lp-a64 (if qemu (w8a-lane loop-src bin "-O2" "aarch64-linux" (list qemu) nil "W8A_LOOP_OK")
+           (lp-o1 (lane-check loop-src bin "-O1" "x86_64-linux" nil nil "W8A_LOOP_OK"))
+           (lp-o2 (lane-check loop-src bin "-O2" "x86_64-linux" nil nil "W8A_LOOP_OK"))
+           (lp-gc (lane-check loop-src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W8A_LOOP_OK"))
+           (lp-a64 (if qemu (lane-check loop-src bin "-O2" "aarch64-linux" (list qemu) nil "W8A_LOOP_OK")
                      (progn (print "[SKIP] AArch64 loop_probe: qemu-aarch64 not found") t))))
       (sh/rm-rf tmp)
       (if (and iv-fix iv-mix iv-loop air-fix air-loop

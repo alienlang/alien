@@ -14,6 +14,7 @@
 (import ml.ckpt :as ck)
 (import ml.tensor :as ten)
 (import ml.bin_codec :as bc)
+(import core_test_kit :only (rep))
 
 ;; Decimal digits of s from i, accumulated into acc.
 (def- hwm-num ((s str) (i i64) (acc i64)) -> i64
@@ -83,14 +84,6 @@
 (def ml-u8-bytes () -> str !fs-ro
   (let ((s (bc/u8-vec-to-bytes (u8-vec-make 33554432 7))))
     (verdict (and (fx= (len s) 33554432) (fx= (byte s 0) 7) (fx= (byte s 33554431) 7)) "u8-vec-to-bytes 32 MB")))
-
-;; Repeats string x k times by doubling.
-(def- rep ((x str) (k i64)) -> str
-  (cond
-    ((fx<= k 0) "")
-    ((fx= k 1) x)
-    ((fx= (fxand k 1) 0) (rep (cat x x) (fxshr k 1)))
-    (t (cat x (rep (cat x x) (fxshr k 1))))))
 
 ;; safetensors-decode of an escape-heavy 4 MB metadata string (2M \n escapes into one strbuf).
 (def ml-json-escapes () -> str !fs-ro

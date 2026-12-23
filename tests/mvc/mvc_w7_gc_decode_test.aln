@@ -11,14 +11,7 @@
 (import web.types :as wt)
 (import web.http_cond :as hc)
 (import web.compress_req :as cmpr)
-
-;; Assert ok with diagnostic label.
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
-;; Repeat string s n times.
-(def- repeat-str ((s str) (n i64) (acc (list str))) -> str
-  (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
+(import mvc_test_kit :only (chk repeat-str))
 
 ;; Allocate n small cons cells (each 16 B -> 6144 cells = 96 KiB) to force nursery GC while !strbuf is live.
 (def- alloc-cons-burst ((n i64) (acc (list i64))) -> i64

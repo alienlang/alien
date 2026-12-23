@@ -10,65 +10,18 @@
 (import fs_safe :as fs_safe)
 (import sh :as sh)
 (import str :as s)
-
-;; Record one result into the (pass fail skip optional-skip) state tuple and print it.
-(def- p10-record ((st any) (tag str) (label str)) -> any !io
-  (let ((p (nth 0 st)) (f (nth 1 st)) (k (nth 2 st)) (o (nth 3 st)))
-    (print (cat "  [" tag "] " label))
-    (cond
-      ((equal tag "PASS") (list (fx+ p 1) f k o))
-      ((equal tag "FAIL") (list p (fx+ f 1) k o))
-      (t (list p f (fx+ k 1) o)))))
-
-;; Record an optional extra that needs a host tool beyond the suite's contract; it never fails --no-skip.
-(def- p10-opt-skip ((st any) (label str)) -> any !io
-  (print (cat "  [SKIP] " label " (optional extra)"))
-  (list (nth 0 st) (nth 1 st) (nth 2 st) (fx+ (nth 3 st) 1)))
+(import mt_test_helpers :only (all-substr-p exec-sh first-missing no-skip-mode-p nul-cstr record-optional-skip
+                               record-tag4 section-named sh-quote u16-le vk-kernel-names which-or-empty))
 
 ;; Record PASS when ok, else FAIL with the detail text.
 (def- p10-check ((st any) (label str) (ok bool) (detail str)) -> any !io
   (if ok
-    (p10-record st "PASS" label)
-    (p10-record st "FAIL" (cat label ": " detail))))
-
-;; True when a SKIP must fail the suite: --no-skip on argv, ALIEN_NO_SKIP set (not "0"), or CI=1.
-(def- p10-no-skip-p () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP"))
-        (ci (sh/getenv "CI")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (equal ci "1"))))
-
-;; Resolve a bare tool name through PATH, returning "" when absent.
-(def- p10-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((w (sh/which name)))
-    (if (stringp w) w "")))
+    (record-tag4 st "PASS" label)
+    (record-tag4 st "FAIL" (cat label ": " detail))))
 
 ;; Run argv and return the sys-exec (rc stdout stderr) list.
 (def- p10-run ((argv (list str))) -> any !exec
   (sys-exec argv ""))
-
-;; Run a /bin/sh command line and return (rc stdout stderr).
-(def- p10-sh ((cmd str)) -> any !exec
-  (sys-exec (list "/bin/sh" "-c" cmd) ""))
-
-;; Single-quote s for /bin/sh.
-(def- p10-q ((x str)) -> str
-  (cat "'" (s/replace-all x "'" "'\\''") "'"))
-
-;; True when every needle occurs in hay.
-(def- p10-all-in ((hay str) (needles (list str))) -> bool
-  (cond
-    ((null needles) t)
-    ((s/contains hay (car needles)) (p10-all-in hay (cdr needles)))
-    (t nil)))
-
-;; First needle missing from hay, or "" when all are present.
-(def- p10-first-missing ((hay str) (needles (list str))) -> str
-  (cond
-    ((null needles) "")
-    ((s/contains hay (car needles)) (p10-first-missing hay (cdr needles)))
-    (t (car needles))))
 
 ;; First needle present in hay, or "" when none is.
 (def- p10-first-present ((hay str) (needles (list str))) -> str
@@ -81,28 +34,19 @@
 ;; Little-endian binary readers (ELF64 / Mach-O / SPIR-V)
 ;; ---------------------------------------------------------------------------
 
-;; Unsigned 16-bit little-endian value at off.
-(def- p10-u16 ((b str) (off i64)) -> i64
-  (fxor (char-code-at b off) (fxshl (char-code-at b (fx+ off 1)) 8)))
-
 ;; Unsigned 32-bit little-endian value at off.
 (def- p10-u32 ((b str) (off i64)) -> i64
-  (fxor (p10-u16 b off) (fxshl (p10-u16 b (fx+ off 2)) 16)))
+  (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
 
 ;; 64-bit little-endian value at off for offsets / sizes below 2^48 (larger values read as -1).
 (def- p10-u64 ((b str) (off i64)) -> i64
-  (if (fx= (p10-u16 b (fx+ off 6)) 0)
-    (fxor (p10-u32 b off) (fxshl (p10-u16 b (fx+ off 4)) 32))
+  (if (fx= (u16-le b (fx+ off 6)) 0)
+    (fxor (p10-u32 b off) (fxshl (u16-le b (fx+ off 4)) 32))
     -1))
 
 ;; True when [off, off + n) lies inside b.
 (def- p10-in-range ((b str) (off i64) (n i64)) -> bool
   (and (fx>= off 0) (fx>= n 0) (fx<= (fx+ off n) (len b))))
-
-;; NUL-terminated string starting at off (bounded by the buffer).
-(def- p10-cstr ((b str) (off i64)) -> str
-  (let ((e (string-find b (bytes-byte 0) off)))
-    (if (fx< e 0) (sub b off (len b)) (sub b off e))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pillar 1: SDK-free Vulkan sources
@@ -146,11 +90,11 @@
                            "RtVulkanIdKind must mirror RtMetalIdKind"))
          (need-mtl (list "rt_metal_embed_f32(" "rt_metal_q4_g32_gemv(" "rt_metal_sdpa_strided_f32(")))
     (p10-check s0 "kernel registry, host API, run_job and --device vulkan daemon wiring of embed / q4_g32 / sdpa"
-      (and (p10-all-in spv need-spv) (p10-all-in spv-aln need-spv-aln) (p10-all-in hdr need-api) (p10-all-in imp need-imp)
-           (p10-all-in disp need-disp) (p10-all-in mdisp need-mdisp) (p10-all-in mtl need-mtl))
-      (cat (p10-first-missing spv need-spv) (p10-first-missing spv-aln need-spv-aln) (p10-first-missing hdr need-api)
-           (p10-first-missing imp need-imp) (p10-first-missing disp need-disp) (p10-first-missing mdisp need-mdisp)
-           (p10-first-missing mtl need-mtl)))))
+      (and (all-substr-p spv need-spv) (all-substr-p spv-aln need-spv-aln) (all-substr-p hdr need-api) (all-substr-p imp need-imp)
+           (all-substr-p disp need-disp) (all-substr-p mdisp need-mdisp) (all-substr-p mtl need-mtl))
+      (cat (first-missing spv need-spv) (first-missing spv-aln need-spv-aln) (first-missing hdr need-api)
+           (first-missing imp need-imp) (first-missing disp need-disp) (first-missing mdisp need-mdisp)
+           (first-missing mtl need-mtl)))))
 
 ;; Strict -c compile of one Vulkan source; returns "" on success or the diagnostic.
 (def- p10-cc-one ((cc str) (std str) (extra (list str)) (src str) (obj str)) -> str !exec
@@ -166,7 +110,7 @@
       ""
       (let* ((_mk (sh/mkdir-p gen-dir))
              (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
-                       ((fx> (len (p10-tool "alien-run")) 0) (p10-tool "alien-run"))
+                       ((fx> (len (which-or-empty "alien-run")) 0) (which-or-empty "alien-run"))
                        (t "alien-run")))
              (gr (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
                                 "--out-dir" gen-dir "--only" "vulkan-spirv"))))
@@ -197,7 +141,7 @@
 ;; Strict C99 / Android compile matrix for each available C compiler.
 (def- p10-test-c-builds ((st any) (ccs (list str)) (tmp str)) -> any (!io !fs !fs-ro !exec !try)
   (if (null ccs)
-    (p10-record st "SKIP" "Vulkan C99 / -D__ANDROID__ builds: no C compiler (clang / gcc / cc) found")
+    (record-tag4 st "SKIP" "Vulkan C99 / -D__ANDROID__ builds: no C compiler (clang / gcc / cc) found")
     (let* ((cc (car ccs))
            (tag (sh/basename cc))
            (err (p10-cc-matrix cc tmp tag))
@@ -215,13 +159,13 @@
   (let* ((gen-dir (cat tmp "/spv_gen"))
          (_mk (sh/mkdir-p gen-dir))
          (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
-                   ((fx> (len (p10-tool "alien-run")) 0) (p10-tool "alien-run"))
+                   ((fx> (len (which-or-empty "alien-run")) 0) (which-or-empty "alien-run"))
                    (t "alien-run")))
          (al (cond ((sh/file-p "build/alien") "build/alien")
-                   ((fx> (len (p10-tool "alien")) 0) (p10-tool "alien"))
+                   ((fx> (len (which-or-empty "alien")) 0) (which-or-empty "alien"))
                    (t "alien")))
          (vf (cond ((sh/file-p "build/alien-ir-verify") "build/alien-ir-verify")
-                   ((fx> (len (p10-tool "alien-ir-verify")) 0) (p10-tool "alien-ir-verify"))
+                   ((fx> (len (which-or-empty "alien-ir-verify")) 0) (which-or-empty "alien-ir-verify"))
                    (t "alien-ir-verify")))
          (gr (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
                             "--out-dir" gen-dir "--only" "vulkan-spirv")))
@@ -288,13 +232,6 @@
          (fx= (p10-u32 b 0) 119734787) (fx= (p10-u32 b 4) 65536)
          (fx> (p10-u32 b 12) 1) (fx= (p10-u32 b 16) 0))))
 
-;; Kernel names whose dumped modules are re-checked and handed to spirv-val.
-(def- p10-kernel-names () -> (list str)
-  (list "alien_vk_add_f32" "alien_vk_swiglu_f32" "alien_vk_rmsnorm_f32" "alien_vk_softmax_f32" "alien_vk_rope_f32"
-        "alien_vk_gemm_f32" "alien_vk_gemv_f32" "alien_vk_q8_0_gemv" "alien_vk_embed_f32" "alien_vk_q4_g32_gemv"
-        "alien_vk_sdpa_f32" "alien_vk_cast_f32_to_f16" "alien_vk_cast_f16_to_f32" "alien_vk_copy_strided_f32"
-        "alien_vk_q4_g32_gemm"))
-
 ;; First kernel whose dump fails the Alien-side header check (or spirv-val when val is non-empty), else "".
 (def- p10-spv-files-bad ((dir str) (names (list str)) (val str)) -> str (!fs-ro !exec !try)
   (if (null names)
@@ -308,7 +245,7 @@
 (def- p10-run-driver ((st any) (exe str) (tmp str)) -> any (!io !fs !fs-ro !exec !try)
   (let* ((spv-dir (cat tmp "/spv"))
          (_m (sh/mkdir-p spv-dir))
-         (timer (let ((t1 (p10-tool "timeout"))) (if (fx> (len t1) 0) t1 (p10-tool "gtimeout"))))
+         (timer (let ((t1 (which-or-empty "timeout"))) (if (fx> (len t1) 0) t1 (which-or-empty "gtimeout"))))
          (r (p10-run (append (if (fx> (len timer) 0) (list timer "600") nil) (list exe "--dump-spv" spv-dir))))
          (out (nth 1 r))
          (lines (s/split-lines out))
@@ -321,29 +258,29 @@
                (and ok (fx= (len (p10-lines-with lines "[PASS] interp embed_f32" nil)) 2)) fails))
          (s2 (p10-check s1 "host API contract offline: NULL ctx, missing loader, id validation, kernel names"
                (and ok (s/contains out "[PASS] host API contract without a device (embed")) fails))
-         (bad (p10-spv-files-bad spv-dir (p10-kernel-names) ""))
+         (bad (p10-spv-files-bad spv-dir (vk-kernel-names) ""))
          (s3 (p10-check s2 "dumped .spv modules: 4-byte words, 0x07230203 magic, SPIR-V 1.0, bound > 1, schema 0"
                (and (s/contains out "SPV_DUMPED 15") (fx= (len bad) 0)) bad))
-         (val (p10-tool "spirv-val"))
+         (val (which-or-empty "spirv-val"))
          (s4 (if (fx= (len val) 0)
-               (p10-opt-skip s3 "spirv-val --target-env vulkan1.1 on all 15 kernels: spirv-val not found")
-               (let ((vb (p10-spv-files-bad spv-dir (p10-kernel-names) val)))
+               (record-optional-skip s3 "spirv-val --target-env vulkan1.1 on all 15 kernels: spirv-val not found")
+               (let ((vb (p10-spv-files-bad spv-dir (vk-kernel-names) val)))
                  (p10-check s3 "spirv-val --target-env vulkan1.1: all 15 kernels valid" (fx= (len vb) 0) vb)))))
     (if (s/contains out "P10_VULKAN_LIVE_PASSED_CANDIDATE")
       (p10-check s4 "live Vulkan GPU: embed / q4_g32 / sdpa vs CPU (<= 1e-4), run_job, OOB token / invalid handle / overflow, active_handles == 0"
         (and ok (s/contains out "[PASS] live embed_f32") (s/contains out "[PASS] rt_vulkan_run_job EMBED")
              (s/contains out "[PASS] live OOB token id"))
         fails)
-      (p10-opt-skip s4 "live Vulkan GPU execution: no Vulkan 1.1 loader / ICD / compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)"))))
+      (record-optional-skip s4 "live Vulkan GPU execution: no Vulkan 1.1 loader / ICD / compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)"))))
 
 ;; Valgrind Memcheck of the Pure-Alien P10 driver and the shared Pure-Alien SPIR-V interpreter (the -O2 Alien object's
 ;; foreign-memory reads of C heap words are not ASan-instrumented); optional extra skipped only when valgrind is absent.
 (def- p10-valgrind ((st any) (exe str)) -> any (!io !fs-ro !exec)
-  (let ((vg (p10-tool "valgrind"))
-        (timer (let ((t1 (p10-tool "timeout"))) (if (fx> (len t1) 0) t1 (p10-tool "gtimeout"))))
+  (let ((vg (which-or-empty "valgrind"))
+        (timer (let ((t1 (which-or-empty "timeout"))) (if (fx> (len t1) 0) t1 (which-or-empty "gtimeout"))))
         (label "Valgrind Memcheck: Pure-Alien P10 driver + shared SPIR-V interpreter, 0 errors, 0 definite / indirect leaks"))
     (if (fx= (len vg) 0)
-      (p10-opt-skip st "Valgrind Memcheck of the Pure-Alien P10 driver: valgrind not found")
+      (record-optional-skip st "Valgrind Memcheck of the Pure-Alien P10 driver: valgrind not found")
       (let* ((r (p10-run (append (if (fx> (len timer) 0) (list timer "1800") nil)
                                  (list vg "-q" "--error-exitcode=99" "--leak-check=full"
                                        "--errors-for-leak-kinds=definite,indirect" exe))))
@@ -354,7 +291,7 @@
 ;; Pillar 2 entry: build the driver with the first compiler and run it.
 (def- p10-test-vulkan ((st any) (ccs (list str)) (tmp str)) -> any (!io !fs !fs-ro !exec !try)
   (if (null ccs)
-    (p10-record st "SKIP" "Vulkan SPIR-V / interpreter / live GPU driver: no C compiler found")
+    (record-tag4 st "SKIP" "Vulkan SPIR-V / interpreter / live GPU driver: no C compiler found")
     (let* ((exe (cat tmp "/p10_vulkan_llm_driver"))
            (err (p10-build-driver (car ccs) tmp exe))
            (s0 (p10-check st (cat (sh/basename (car ccs)) " driver build (driver C11, backend + dispatch strict C99)")
@@ -386,9 +323,9 @@
 ;; Section header table of an ELF64 file as a list of (name type flags offset size link entsize).
 (def- p10-elf-sections ((b str)) -> any
   (let* ((shoff (p10-u64 b 40))
-         (shent (p10-u16 b 58))
-         (shnum (p10-u16 b 60))
-         (shstr (p10-u16 b 62)))
+         (shent (u16-le b 58))
+         (shnum (u16-le b 60))
+         (shstr (u16-le b 62)))
     (if (or (fx< shoff 0) (not (fx= shent 64)) (fx>= shstr shnum) (not (p10-in-range b shoff (fx* shnum 64))))
       nil
       (let ((stroff (p10-u64 b (fx+ (fx+ shoff (fx* shstr 64)) 24))))
@@ -399,18 +336,11 @@
   (if (fx>= i n)
     (reverse acc)
     (let* ((h (fx+ shoff (fx* i 64)))
-           (nm (p10-cstr b (fx+ stroff (p10-u32 b h)))))
+           (nm (nul-cstr b (fx+ stroff (p10-u32 b h)))))
       (p10-elf-sec-loop b shoff n stroff (fx+ i 1)
         (cons (list nm (p10-u32 b (fx+ h 4)) (p10-u64 b (fx+ h 8)) (p10-u64 b (fx+ h 24)) (p10-u64 b (fx+ h 32))
                     (p10-u32 b (fx+ h 40)) (p10-u64 b (fx+ h 56)))
               acc)))))
-
-;; First section tuple named nm, or nil.
-(def- p10-sec ((secs any) (nm str)) -> any
-  (cond
-    ((null secs) nil)
-    ((equal (nth 0 (car secs)) nm) (car secs))
-    (t (p10-sec (cdr secs) nm))))
 
 ;; Names of every section that is both writable (SHF_WRITE) and executable (SHF_EXECINSTR).
 (def- p10-wx-secs ((secs any) (acc (list str))) -> (list str)
@@ -426,8 +356,8 @@
     acc
     (let* ((e (fx+ (nth 3 symtab) (fx* i 24)))
            (bind (fxshr (char-code-at b (fx+ e 4)) 4))
-           (shndx (p10-u16 b (fx+ e 6)))
-           (nm (p10-cstr b (fx+ (nth 3 strtab) (p10-u32 b e)))))
+           (shndx (u16-le b (fx+ e 6)))
+           (nm (nul-cstr b (fx+ (nth 3 strtab) (p10-u32 b e)))))
       (p10-elf-globals b symtab strtab (fx+ i 1) n
         (if (and (or (fx= bind 1) (fx= bind 2)) (not (fx= shndx 0)))
           (cons (cons nm (fxand (char-code-at b (fx+ e 5)) 3)) acc)
@@ -459,12 +389,12 @@
 (def- p10-elf-audit ((path str)) -> str (!fs-ro !try)
   (let* ((b (read-file path))
          (hdr-ok (and (fx>= (len b) 64) (s/starts-with b (cat (bytes-byte 127) "ELF"))
-                      (fx= (char-code-at b 4) 2) (fx= (char-code-at b 5) 1) (fx= (p10-u16 b 16) 1) (fx= (p10-u16 b 18) 183)))
+                      (fx= (char-code-at b 4) 2) (fx= (char-code-at b 5) 1) (fx= (u16-le b 16) 1) (fx= (u16-le b 18) 183)))
          (secs (if hdr-ok (p10-elf-sections b) nil))
-         (stack (p10-sec secs ".note.GNU-stack"))
-         (symtab (p10-sec secs ".symtab"))
-         (strtab (p10-sec secs ".strtab"))
-         (rtext (p10-sec secs ".rela.text")))
+         (stack (section-named secs ".note.GNU-stack"))
+         (symtab (section-named secs ".symtab"))
+         (strtab (section-named secs ".strtab"))
+         (rtext (section-named secs ".rela.text")))
     (cond
       ((not hdr-ok) "not an ELF64 little-endian AArch64 ET_REL object")
       ((or (null symtab) (null strtab) (null rtext)) "missing .symtab / .strtab / .rela.text")
@@ -495,7 +425,7 @@
                      "int32_t p10_add_i32(int32_t a, int32_t b);" "int64_t p10_dot3_i32(int64_t p, int64_t q);"))
          (leak (p10-first-present h (list " rt_" "*rt_" " xa_" "*xa_")))
          (s0 (p10-check st "Android --emit-header: C99 prototypes + lifecycle + extern \"C\" guard, zero rt_* / xa_* names"
-               (and (p10-all-in h need) (fx= (len leak) 0)) (cat (p10-first-missing h need) leak))))
+               (and (all-substr-p h need) (fx= (len leak) 0)) (cat (first-missing h need) leak))))
     (if (fx= (len cc) 0)
       s0
       (let ((r (p10-run (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-pedantic" "-fsyntax-only" "-x" "c" hdr-path))))
@@ -522,9 +452,9 @@
 
 ;; Run an Android --link-shared build through the fake NDK; returns (rc stdout stderr).
 (def- p10-fake-link ((tmp str) (ndk str) (src str) (out str) (extra str)) -> any !exec
-  (p10-sh (cat "ANDROID_NDK_HOME=" (p10-q ndk) " P10_ARGV_OUT=" (p10-q (cat tmp "/argv.txt"))
-               " P10_OBJ_OUT=" (p10-q (cat tmp "/staged.o"))
-               " build/alien --file " (p10-q src) " --target aarch64-android -O2 --link-shared " (p10-q out) " " extra)))
+  (exec-sh (cat "ANDROID_NDK_HOME=" (sh-quote ndk) " P10_ARGV_OUT=" (sh-quote (cat tmp "/argv.txt"))
+               " P10_OBJ_OUT=" (sh-quote (cat tmp "/staged.o"))
+               " build/alien --file " (sh-quote src) " --target aarch64-android -O2 --link-shared " (sh-quote out) " " extra)))
 
 ;; Linker argv checks for the Android --link-shared plan (default and explicit soname, invalid sonames).
 (def- p10-test-link-plan ((st any) (tmp str) (src str)) -> any (!io !fs !fs-ro !exec !try)
@@ -534,8 +464,8 @@
          (a1 (sh/read-file-or (cat tmp "/argv.txt") ""))
          (need1 (list "-shared\n" "-Xlinker\n-soname\n-Xlinker\nlibp10ml.so\n" "-Wl,-z,noexecstack\n" "-Wl,-z,text\n" "-llog\n"))
          (s0 (p10-check st "Android --link-shared argv: -shared, DT_SONAME libp10ml.so (from output name), -z noexecstack, -z text, -llog"
-               (and (fx= (nth 0 r1) 0) (p10-all-in a1 need1) (s/contains (nth 2 r1) "xa_cli: link:"))
-               (cat "rc=" (str (nth 0 r1)) " missing=" (p10-first-missing a1 need1) " " (s/trunc (nth 2 r1) 300 "..."))))
+               (and (fx= (nth 0 r1) 0) (all-substr-p a1 need1) (s/contains (nth 2 r1) "xa_cli: link:"))
+               (cat "rc=" (str (nth 0 r1)) " missing=" (first-missing a1 need1) " " (s/trunc (nth 2 r1) 300 "..."))))
          (oerr (if (sh/file-p (cat tmp "/staged.o")) (p10-elf-audit (cat tmp "/staged.o")) "linker received no staged .o"))
          (s1 (p10-check s0 "object handed to the NDK linker: same clean exports / zero .text ABS64 / non-exec GNU-stack" (fx= (len oerr) 0) oerr))
          (r2 (p10-fake-link tmp ndk src (cat tmp "/libother.so") "--soname libp10custom.so"))
@@ -543,11 +473,11 @@
          (s2 (p10-check s1 "Android --soname libp10custom.so overrides the default DT_SONAME"
                (and (fx= (nth 0 r2) 0) (s/contains a2 "-soname\n-Xlinker\nlibp10custom.so\n")) (s/trunc (nth 2 r2) 300 "...")))
          (r3 (p10-fake-link tmp ndk src (cat tmp "/libbad.so") "--soname 'lib,evil.so'"))
-         (r4 (p10-sh (cat "build/alien --file " (p10-q src) " --target aarch64-darwin --lib -O2 --out-obj "
-                          (p10-q (cat tmp "/x.o")) " --soname libx.so")))
-         (r5 (p10-sh (cat "ANDROID_NDK_HOME=/nonexistent ANDROID_NDK_ROOT=/nonexistent ANDROID_NDK=/nonexistent HOME="
-                          (p10-q tmp) " PATH=/usr/bin:/bin build/alien --file " (p10-q src)
-                          " --target aarch64-android -O2 --link-shared " (p10-q (cat tmp "/libnondk.so"))))))
+         (r4 (exec-sh (cat "build/alien --file " (sh-quote src) " --target aarch64-darwin --lib -O2 --out-obj "
+                          (sh-quote (cat tmp "/x.o")) " --soname libx.so")))
+         (r5 (exec-sh (cat "ANDROID_NDK_HOME=/nonexistent ANDROID_NDK_ROOT=/nonexistent ANDROID_NDK=/nonexistent HOME="
+                          (sh-quote tmp) " PATH=/usr/bin:/bin build/alien --file " (sh-quote src)
+                          " --target aarch64-android -O2 --link-shared " (sh-quote (cat tmp "/libnondk.so"))))))
     (p10-check s2 "invalid --soname / --soname off ELF rejected; missing NDK reports the exact hardened link command"
       (and (not (fx= (nth 0 r3) 0)) (s/contains (nth 2 r3) "invalid --soname")
            (not (fx= (nth 0 r4) 0)) (s/contains (nth 2 r4) "--soname requires --link-shared")
@@ -558,13 +488,13 @@
 (def- p10-test-real-link ((st any) (tmp str) (src str)) -> any (!io !fs-ro !exec !try)
   (let* ((ndk (sh/getenv "ANDROID_NDK_HOME"))
          (cl (if (stringp ndk) (cat ndk "/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang") ""))
-         (re (p10-tool "readelf")))
+         (re (which-or-empty "readelf")))
     (if (or (not (sh/exec-p cl)) (fx= (len re) 0))
-      (p10-opt-skip st "real Android NDK .so link + readelf -d/-l audit: $ANDROID_NDK_HOME clang or readelf not found")
+      (record-optional-skip st "real Android NDK .so link + readelf -d/-l audit: $ANDROID_NDK_HOME clang or readelf not found")
       (let* ((so (cat tmp "/libp10real.so"))
              (r (p10-run (list "build/alien" "--file" src "--target" "aarch64-android" "-O2" "--link-shared" so)))
-             (d (p10-sh (cat (p10-q re) " -dW " (p10-q so))))
-             (l (p10-sh (cat (p10-q re) " -lW " (p10-q so) " | grep GNU_STACK")))
+             (d (exec-sh (cat (sh-quote re) " -dW " (sh-quote so))))
+             (l (exec-sh (cat (sh-quote re) " -lW " (sh-quote so) " | grep GNU_STACK")))
              (ok (and (fx= (nth 0 r) 0) (s/contains (nth 1 d) "(SONAME)") (s/contains (nth 1 d) "[libp10real.so]")
                       (not (s/contains (nth 1 d) "TEXTREL")) (s/contains (nth 1 l) "RW ") (not (s/contains (nth 1 l) "RWE")))))
         (p10-check st "real NDK .so: DT_SONAME libp10real.so, no DT_TEXTREL, PT_GNU_STACK RW" ok
@@ -608,7 +538,7 @@
     (s/sort-strings acc)
     (let* ((e (fx+ symoff (fx* i 16)))
            (ty (char-code-at b (fx+ e 4)))
-           (nm (p10-cstr b (fx+ stroff (p10-u32 b e)))))
+           (nm (nul-cstr b (fx+ stroff (p10-u32 b e)))))
       (p10-macho-exts b symoff stroff (fx+ i 1) n
         (if (and (fx> (fxand ty 1) 0) (fx= (fxand ty 14) 14)) (cons nm acc) acc)))))
 
@@ -651,11 +581,11 @@
 
 ;; Available C compilers in preference order (clang, gcc; cc only when neither exists).
 (def- p10-compilers () -> (list str) (!fs-ro !exec)
-  (let* ((c1 (p10-tool "clang"))
-         (c2 (p10-tool "gcc"))
+  (let* ((c1 (which-or-empty "clang"))
+         (c2 (which-or-empty "gcc"))
          (both (append (if (fx> (len c1) 0) (list c1) nil) (if (fx> (len c2) 0) (list c2) nil))))
     (if (null both)
-      (let ((c3 (p10-tool "cc"))) (if (fx> (len c3) 0) (list c3) nil))
+      (let ((c3 (which-or-empty "cc"))) (if (fx> (len c3) 0) (list c3) nil))
       both)))
 
 ;; Run every pillar in a private temporary directory and return the final state tuple.
@@ -685,6 +615,6 @@
             (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip) " OPTIONAL-SKIP=" (str opt)))
             (cond
               ((fx> fail 0) (error (cat "P10-MT1 suite failed with " (str fail) " failures")))
-              ((and (p10-no-skip-p) (fx> skip 0))
+              ((and (no-skip-mode-p) (fx> skip 0))
                (error (cat "P10-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
               (t (print "P10_MT_APPLE_ANDROID_ML_PASSED") 0))))))))

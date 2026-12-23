@@ -16,6 +16,7 @@
 (import db_mobile.vector :as vc)
 (import db_mobile.vector_seg :as vseg)
 (import db_mobile.vector_seg_view :as vsv)
+(import dbm_bench_kit :only (script-root median-f64 adm-leaf-argvs exec-chain))
 
 ;; Declare CLI options for the R2 vector reopen benchmark.
 (def- bench-options ()
@@ -25,14 +26,6 @@
         (list "out-json" 'str "-o" "" "Output JSON path (default bench/db_mobile/results_r2_vector.json)")
         (list "strict-latency-gates" 'flag "-s" nil "Fail non-zero if Wave P2-1a latency ceilings exceed spec targets")
         (list "help" 'flag "-h" nil "Show usage")))
-
-;; Locate Alien checkout root containing bench/db_mobile/bench_r2_vector.c.
-(def- find-root ((dir (? str))) -> (? str) !fs-ro
-  (cond
-    ((or (null dir) (equal dir "")) nil)
-    ((sh/file-p (sh/path-join dir "bench/db_mobile/bench_r2_vector.c")) dir)
-    (t (let ((p (sh/dirname dir)))
-         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
 ;; Deterministic 30-bit LCG step matching bench_w7_vector.aln.
 (def- lcg ((st i64)) -> i64
@@ -276,22 +269,6 @@
     (write-file out-aln src)
     t))
 
-;; Insert f64 into ascending sorted list.
-(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
-  (cond ((null xs) (list x)) ((not (f64> x (car xs))) (cons x xs)) (t (cons (car xs) (ins-f64 x (cdr xs))))))
-
-;; Sort f64 list ascending.
-(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
-  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
-
-;; Nth element of f64 list.
-(def- nth-f64 ((xs (list f64)) (i i64)) -> f64
-  (cond ((null xs) 0.0) ((fx<= i 0) (car xs)) (t (nth-f64 (cdr xs) (fx- i 1)))))
-
-;; Compute median of non-empty f64 list.
-(def- median-f64 ((xs (list f64))) -> f64
-  (nth-f64 (sort-f64 xs nil) (fx/ (len xs) 2)))
-
 ;; Extract numeric field as f64 from parsed JSON object.
 (def- jnum ((obj (map str any)) (key str)) -> f64
   (j/jget-f64 obj key 0.0))
@@ -487,8 +464,7 @@
     (if (not (cli/ok-p parsed))
       (progn (print-err (cdr parsed)) 2)
       (let* ((opts (cdr parsed))
-             (script (sh/getenv "ALIEN_SCRIPT_PATH"))
-             (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+             (root (script-root "bench/db_mobile/bench_r2_vector.c")))
         (cond
           ((get opts "help")
            (print (cli/format-usage "run_r2_vector_bench.aln" "3-Arm Vector Reopen Benchmark" (bench-options))) 0)
@@ -523,34 +499,7 @@
                                                   "-O2" "--lib" "--lib-dir" lib-dir
                                                   "--file" (sh/path-join root "lib/db_mobile/profile_full_native.aln")
                                                   "--out-obj" full-obj) ""))
-                          (rc1b (if (fx= (at rc1 0) 0)
-                                  (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types"
-                                                     "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
-                                                     "--lib-dir" lib-dir
-                                                     "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
-                                                     "--out-obj" hc-obj) "")
-                                  rc1))
-                          (rc1c (if (fx= (at rc1b 0) 0)
-                                  (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-                                                     "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
-                                                     "--out-obj" leaf-obj) "")
-                                  rc1b))
-                          (rc1d (if (fx= (at rc1c 0) 0)
-                                  (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-                                                     "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
-                                                     "--out-obj" sleaf-obj) "")
-                                  rc1c))
-                          (rc1e (if (fx= (at rc1d 0) 0)
-                                  (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-                                                     "--file"
-                                                     (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
-                                                     "--out-obj" pleaf-obj) "")
-                                  rc1d))
-                          (rc1f (if (fx= (at rc1e 0) 0)
-                                  (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-                                                     "--file" (sh/path-join root "ext/db_mobile/core/adm_core_s.aln")
-                                                     "--out-obj" (sh/path-join wd "adm_core_s.o")) "")
-                                  rc1e))
+                          (rc1f (exec-chain rc1 (adm-leaf-argvs alien-bin root wd)))
                           (_hsrc (emit-admv-heap-arm-src heap-aln))
                           (rc2 (if (fx= (at rc1f 0) 0)
                                  (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"

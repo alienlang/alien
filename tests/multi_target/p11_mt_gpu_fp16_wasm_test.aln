@@ -10,92 +10,36 @@
 (import fs_safe :as fs_safe)
 (import sh :as sh)
 (import str :as s)
-
-;; Record one result into the (pass fail skip optional-skip) state tuple and print it.
-(def- p11-record ((st any) (tag str) (label str)) -> any !io
-  (let ((p (nth 0 st)) (f (nth 1 st)) (k (nth 2 st)) (o (nth 3 st)))
-    (print (cat "  [" tag "] " label))
-    (cond
-      ((equal tag "PASS") (list (fx+ p 1) f k o))
-      ((equal tag "FAIL") (list p (fx+ f 1) k o))
-      (t (list p f (fx+ k 1) o)))))
-
-;; Record an optional extra that needs a host tool/ICD beyond the mandatory contract; never fails --no-skip.
-(def- p11-opt-skip ((st any) (label str)) -> any !io
-  (print (cat "  [SKIP] " label " (optional extra)"))
-  (list (nth 0 st) (nth 1 st) (nth 2 st) (fx+ (nth 3 st) 1)))
+(import mt_test_helpers :only (all-substr-p exec-sh first-missing no-skip-mode-p nul-cstr record-optional-skip
+                               record-tag4 section-named sh-quote u16-le vk-kernel-names which-or-empty))
 
 ;; Record PASS when ok, else FAIL with the detail text.
 (def- p11-check ((st any) (label str) (ok bool) (detail str)) -> any !io
   (if ok
-    (p11-record st "PASS" label)
-    (p11-record st "FAIL" (cat label ": " detail))))
-
-;; True when a mandatory SKIP must fail the suite: --no-skip, ALIEN_NO_SKIP set (not "0"), or CI=1.
-(def- p11-no-skip-p () -> bool (!io !exec)
-  (let ((env (sh/getenv "ALIEN_NO_SKIP"))
-        (ci (sh/getenv "CI")))
-    (or (not (null (member "--no-skip" (sys-argv))))
-        (and (stringp env) (fx> (len env) 0) (not (equal env "0")))
-        (equal ci "1"))))
-
-;; Resolve a bare tool name through PATH, returning "" when absent.
-(def- p11-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((w (sh/which name)))
-    (if (stringp w) w "")))
+    (record-tag4 st "PASS" label)
+    (record-tag4 st "FAIL" (cat label ": " detail))))
 
 ;; Run argv and return the sys-exec (rc stdout stderr) list.
 (def- p11-run ((argv (list str))) -> any !exec
   (sys-exec argv ""))
 
-;; Run a /bin/sh command line and return (rc stdout stderr).
-(def- p11-sh ((cmd str)) -> any !exec
-  (sys-exec (list "/bin/sh" "-c" cmd) ""))
-
-;; Single-quote x for /bin/sh.
-(def- p11-q ((x str)) -> str
-  (cat "'" (s/replace-all x "'" "'\\''") "'"))
-
-;; True when every needle occurs in hay.
-(def- p11-all-in ((hay str) (needles (list str))) -> bool
-  (cond
-    ((null needles) t)
-    ((s/contains hay (car needles)) (p11-all-in hay (cdr needles)))
-    (t nil)))
-
-;; First needle missing from hay, or "" when all are present.
-(def- p11-first-missing ((hay str) (needles (list str))) -> str
-  (cond
-    ((null needles) "")
-    ((s/contains hay (car needles)) (p11-first-missing hay (cdr needles)))
-    (t (car needles))))
-
 ;; ---------------------------------------------------------------------------
 ;; Little-endian binary readers (ELF64 / Mach-O / SPIR-V)
 ;; ---------------------------------------------------------------------------
 
-;; Unsigned 16-bit little-endian value at off.
-(def- p11-u16 ((b str) (off i64)) -> i64
-  (fxor (char-code-at b off) (fxshl (char-code-at b (fx+ off 1)) 8)))
-
 ;; Unsigned 32-bit little-endian value at off.
 (def- p11-u32 ((b str) (off i64)) -> i64
-  (fxor (p11-u16 b off) (fxshl (p11-u16 b (fx+ off 2)) 16)))
+  (fxor (u16-le b off) (fxshl (u16-le b (fx+ off 2)) 16)))
 
 ;; 64-bit little-endian value at off for offsets / sizes below 2^48 (larger values read as -1).
 (def- p11-u64 ((b str) (off i64)) -> i64
-  (if (fx= (p11-u16 b (fx+ off 6)) 0)
-    (fxor (p11-u32 b off) (fxshl (p11-u16 b (fx+ off 4)) 32))
+  (if (fx= (u16-le b (fx+ off 6)) 0)
+    (fxor (p11-u32 b off) (fxshl (u16-le b (fx+ off 4)) 32))
     -1))
 
 ;; True when [off, off + n) lies inside b.
 (def- p11-in-range ((b str) (off i64) (n i64)) -> bool
   (and (fx>= off 0) (fx>= n 0) (fx<= (fx+ off n) (len b))))
-
-;; NUL-terminated string starting at off.
-(def- p11-cstr ((b str) (off i64)) -> str
-  (let ((e (string-find b (bytes-byte 0) off)))
-    (if (fx< e 0) (sub b off (len b)) (sub b off e))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pillar 1: Android (aarch64-android) ELF64 .o / --link-shared / -D__ANDROID__
@@ -126,7 +70,7 @@
   (if (fx>= i n)
     (reverse acc)
     (let* ((h (fx+ shoff (fx* i 64)))
-           (nm (p11-cstr b (fx+ stroff (p11-u32 b h)))))
+           (nm (nul-cstr b (fx+ stroff (p11-u32 b h)))))
       (p11-elf-sec-loop b shoff n stroff (fx+ i 1)
         (cons (list nm (p11-u32 b (fx+ h 4)) (p11-u64 b (fx+ h 8)) (p11-u64 b (fx+ h 24)) (p11-u64 b (fx+ h 32))
                     (p11-u32 b (fx+ h 40)) (p11-u64 b (fx+ h 56)))
@@ -135,20 +79,13 @@
 ;; Section header table of an ELF64 file.
 (def- p11-elf-sections ((b str)) -> any
   (let* ((shoff (p11-u64 b 40))
-         (shent (p11-u16 b 58))
-         (shnum (p11-u16 b 60))
-         (shstr (p11-u16 b 62)))
+         (shent (u16-le b 58))
+         (shnum (u16-le b 60))
+         (shstr (u16-le b 62)))
     (if (or (fx< shoff 0) (not (fx= shent 64)) (fx>= shstr shnum) (not (p11-in-range b shoff (fx* shnum 64))))
       nil
       (let ((stroff (p11-u64 b (fx+ (fx+ shoff (fx* shstr 64)) 24))))
         (p11-elf-sec-loop b shoff shnum stroff 0 nil)))))
-
-;; First ELF section tuple named nm, or nil.
-(def- p11-sec ((secs any) (nm str)) -> any
-  (cond
-    ((null secs) nil)
-    ((equal (nth 0 (car secs)) nm) (car secs))
-    (t (p11-sec (cdr secs) nm))))
 
 ;; Defined GLOBAL / WEAK symbols of .symtab as (name . st_other).
 (def- p11-elf-globals ((b str) (symtab any) (strtab any) (i i64) (n i64) (acc any)) -> any
@@ -156,8 +93,8 @@
     acc
     (let* ((e (fx+ (nth 3 symtab) (fx* i 24)))
            (bind (fxshr (char-code-at b (fx+ e 4)) 4))
-           (shndx (p11-u16 b (fx+ e 6)))
-           (nm (p11-cstr b (fx+ (nth 3 strtab) (p11-u32 b e)))))
+           (shndx (u16-le b (fx+ e 6)))
+           (nm (nul-cstr b (fx+ (nth 3 strtab) (p11-u32 b e)))))
       (p11-elf-globals b symtab strtab (fx+ i 1) n
         (if (and (or (fx= bind 1) (fx= bind 2)) (not (fx= shndx 0)))
           (cons (cons nm (fxand (char-code-at b (fx+ e 5)) 3)) acc)
@@ -178,12 +115,12 @@
 (def- p11-elf-audit ((path str)) -> str (!fs-ro !try)
   (let* ((b (read-file path))
          (hdr-ok (and (fx>= (len b) 64) (s/starts-with b (cat (bytes-byte 127) "ELF"))
-                      (fx= (char-code-at b 4) 2) (fx= (char-code-at b 5) 1) (fx= (p11-u16 b 16) 1) (fx= (p11-u16 b 18) 183)))
+                      (fx= (char-code-at b 4) 2) (fx= (char-code-at b 5) 1) (fx= (u16-le b 16) 1) (fx= (u16-le b 18) 183)))
          (secs (if hdr-ok (p11-elf-sections b) nil))
-         (stack (p11-sec secs ".note.GNU-stack"))
-         (symtab (p11-sec secs ".symtab"))
-         (strtab (p11-sec secs ".strtab"))
-         (rtext (p11-sec secs ".rela.text")))
+         (stack (section-named secs ".note.GNU-stack"))
+         (symtab (section-named secs ".symtab"))
+         (strtab (section-named secs ".strtab"))
+         (rtext (section-named secs ".rela.text")))
     (cond
       ((not hdr-ok) "not an ELF64 little-endian AArch64 ET_REL object")
       ((or (null symtab) (null strtab) (null rtext)) "missing .symtab / .strtab / .rela.text")
@@ -220,16 +157,16 @@
 (def- p11-android-real-link ((st any) (tmp str) (src str)) -> any (!io !fs-ro !exec !try)
   (let* ((ndk (sh/getenv "ANDROID_NDK_HOME"))
          (cl (if (stringp ndk) (cat ndk "/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang") ""))
-         (re (p11-tool "readelf")))
+         (re (which-or-empty "readelf")))
     (if (or (not (sh/exec-p cl)) (fx= (len re) 0))
-      (p11-opt-skip st "real Android NDK libalien_p11.so link + readelf audit: $ANDROID_NDK_HOME clang or readelf not found")
+      (record-optional-skip st "real Android NDK libalien_p11.so link + readelf audit: $ANDROID_NDK_HOME clang or readelf not found")
       (let* ((so (cat tmp "/libalien_p11_real.so"))
              (r (p11-run (list "build/alien" "--file" src "--target" "aarch64-android" "-O2" "--link-shared" so
                                "--soname" "libalien_p11.so")))
              (b (if (sh/file-p so) (read-file so) ""))
-             (et-dyn (and (fx>= (len b) 20) (fx= (p11-u16 b 16) 3) (fx= (p11-u16 b 18) 183)))
-             (d (p11-sh (cat (p11-q re) " -dW " (p11-q so))))
-             (l (p11-sh (cat (p11-q re) " -lW " (p11-q so) " | grep GNU_STACK")))
+             (et-dyn (and (fx>= (len b) 20) (fx= (u16-le b 16) 3) (fx= (u16-le b 18) 183)))
+             (d (exec-sh (cat (sh-quote re) " -dW " (sh-quote so))))
+             (l (exec-sh (cat (sh-quote re) " -lW " (sh-quote so) " | grep GNU_STACK")))
              (ok (and (fx= (nth 0 r) 0) et-dyn (s/contains (nth 1 d) "[libalien_p11.so]")
                       (not (s/contains (nth 1 d) "TEXTREL")) (s/contains (nth 1 l) "RW ") (not (s/contains (nth 1 l) "RWE")))))
         (p11-check st "real NDK libalien_p11.so: ET_DYN EM_AARCH64, DT_SONAME libalien_p11.so, PT_GNU_STACK RW, zero TEXTREL" ok
@@ -248,18 +185,18 @@
                (fx= (len oerr) 0) oerr))
          (ndk (cat tmp "/fake-ndk"))
          (_fn (p11-write-fake-ndk ndk))
-         (rso (p11-sh (cat "ANDROID_NDK_HOME=" (p11-q ndk) " P11_ARGV_OUT=" (p11-q (cat tmp "/and_argv.txt"))
-                           " P11_OBJ_OUT=" (p11-q (cat tmp "/and_staged.o"))
-                           " build/alien --file " (p11-q src) " --target aarch64-android -O2 --link-shared "
-                           (p11-q (cat tmp "/libalien_p11.so")) " --soname libalien_p11.so")))
+         (rso (exec-sh (cat "ANDROID_NDK_HOME=" (sh-quote ndk) " P11_ARGV_OUT=" (sh-quote (cat tmp "/and_argv.txt"))
+                           " P11_OBJ_OUT=" (sh-quote (cat tmp "/and_staged.o"))
+                           " build/alien --file " (sh-quote src) " --target aarch64-android -O2 --link-shared "
+                           (sh-quote (cat tmp "/libalien_p11.so")) " --soname libalien_p11.so")))
          (argv (sh/read-file-or (cat tmp "/and_argv.txt") ""))
          (need (list "-shared\n" "-Xlinker\n-soname\n-Xlinker\nlibalien_p11.so\n" "-Wl,-z,noexecstack\n" "-Wl,-z,text\n" "-llog\n"))
          (s1 (p11-check s0 "Android --link-shared --soname libalien_p11.so: hardened linker argv + clean staged .o"
-               (and (fx= (nth 0 rso) 0) (p11-all-in argv need) (fx= (len (p11-elf-audit (cat tmp "/and_staged.o"))) 0))
-               (cat (p11-first-missing argv need) " " (s/trunc (nth 2 rso) 300 "..."))))
+               (and (fx= (nth 0 rso) 0) (all-substr-p argv need) (fx= (len (p11-elf-audit (cat tmp "/and_staged.o"))) 0))
+               (cat (first-missing argv need) " " (s/trunc (nth 2 rso) 300 "..."))))
          (s2 (p11-android-real-link s1 tmp src)))
     (if (fx= (len cc) 0)
-      (p11-record s2 "SKIP" "Android -D__ANDROID__ C99 build of rt_vulkan_ops.c + rt_vulkan_dispatch.c: no C compiler")
+      (record-tag4 s2 "SKIP" "Android -D__ANDROID__ C99 build of rt_vulkan_ops.c + rt_vulkan_dispatch.c: no C compiler")
       (let* ((c1 (p11-run (list cc "-std=c99" "-D__ANDROID__" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
                                 "-c" "ext/ml/rt_vulkan_ops.c" "-o" (cat tmp "/vk_ops_and.o"))))
              (c2 (p11-run (list cc "-std=c99" "-D__ANDROID__" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
@@ -286,7 +223,7 @@
     (s/sort-strings acc)
     (let* ((e (fx+ symoff (fx* i 16)))
            (ty (char-code-at b (fx+ e 4)))
-           (nm (p11-cstr b (fx+ stroff (p11-u32 b e)))))
+           (nm (nul-cstr b (fx+ stroff (p11-u32 b e)))))
       (p11-macho-exts b symoff stroff (fx+ i 1) n
         (if (and (fx> (fxand ty 1) 0) (fx= (fxand ty 14) 14)) (cons nm acc) acc)))))
 
@@ -296,7 +233,7 @@
     acc
     (let* ((e (fx+ symoff (fx* i 16)))
            (ty (char-code-at b (fx+ e 4)))
-           (nm (p11-cstr b (fx+ stroff (p11-u32 b e)))))
+           (nm (nul-cstr b (fx+ stroff (p11-u32 b e)))))
       (p11-macho-undefs b symoff stroff (fx+ i 1) n
         (if (and (fx> (fxand ty 1) 0) (fx= (fxand ty 14) 0)) (cons nm acc) acc)))))
 
@@ -338,11 +275,11 @@
 
 ;; Check iOS-sim --link-staticlib archive when llvm-ar (or Darwin ar) is available, else optional-skip.
 (def- p11-test-ios-staticlib ((st any) (tmp str) (lib-src str)) -> any (!io !fs-ro !exec !try)
-  (let* ((lar (p11-tool "llvm-ar"))
+  (let* ((lar (which-or-empty "llvm-ar"))
          (os (s/trim (nth 1 (p11-run (list "uname" "-s")))))
          (ar-ok (or (fx> (len lar) 0) (equal os "Darwin"))))
     (if (not ar-ok)
-      (p11-opt-skip st "iOS-sim --link-staticlib archive (!<arch>\\n + arm64 Mach-O member): llvm-ar not found on Linux")
+      (record-optional-skip st "iOS-sim --link-staticlib archive (!<arch>\\n + arm64 Mach-O member): llvm-ar not found on Linux")
       (let* ((a-path (cat tmp "/libp11_ios_sim.a"))
              (r (p11-run (list "build/alien" "--file" lib-src "--target" "aarch64-apple-ios-sim" "--lib" "-O2"
                                "--link-staticlib" a-path)))
@@ -378,8 +315,8 @@
          (need-s (list "#define RT_SPV_KERNEL_COUNT 15" "RT_SPV_K_CAST_F32_F16" "RT_SPV_K_CAST_F16_F32"
                        "RT_SPV_K_COPY_STRIDED" "RT_SPV_K_Q4_G32_GEMM" "SpvGlslPackHalf2x16" "SpvGlslUnpackHalf2x16")))
     (p11-check s2 "Metal <-> Vulkan header parity: 15 kernels, FP16 casts, 3D strided copy, Q4_G32 GEMM/GEMV"
-      (and (p11-all-in mh need-m) (p11-all-in vh need-v) (p11-all-in vs need-s))
-      (cat (p11-first-missing mh need-m) (p11-first-missing vh need-v) (p11-first-missing vs need-s)))))
+      (and (all-substr-p mh need-m) (all-substr-p vh need-v) (all-substr-p vs need-s))
+      (cat (first-missing mh need-m) (first-missing vh need-v) (first-missing vs need-s)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pillar 3: First-Class WebAssembly (wasm32-wasi + wasm32-unknown-unknown)
@@ -507,13 +444,13 @@
              (s1 (p11-check s0 (cat "wasm32 zero-bloat size check (wasi=" (str sz2) " B, lib=" (str szl) " B, both < 256 KiB)")
                    (and (fx> sz2 0) (fx< sz2 262144) (fx> szl 0) (fx< szl 262144))
                    (cat "wasi=" (str sz2) " lib=" (str szl))))
-             (node (p11-tool "node"))
-             (bun (p11-tool "bun"))
+             (node (which-or-empty "node"))
+             (bun (which-or-empty "bun"))
              (s2 (if (fx= (len node) 0)
-                   (p11-record s1 "SKIP" "wasm32 execution on node: node not found")
+                   (record-tag4 s1 "SKIP" "wasm32 execution on node: node not found")
                    (p11-wasm-run-engine s1 node "node" js w1 w2 wg l1 l2))))
         (if (fx= (len bun) 0)
-          (p11-opt-skip s2 "wasm32 execution on bun: bun not found")
+          (record-optional-skip s2 "wasm32 execution on bun: bun not found")
           (p11-wasm-run-engine s2 bun "bun" js w1 w2 wg l1 l2))))))
 
 ;; ---------------------------------------------------------------------------
@@ -755,13 +692,6 @@
        "    return g_fail ? 1 : 0;\n"
        "}\n"))
 
-;; All 15 Vulkan SPIR-V kernel names validated by spirv-val.
-(def- p11-vk-kernel-names () -> (list str)
-  (list "alien_vk_add_f32" "alien_vk_swiglu_f32" "alien_vk_rmsnorm_f32" "alien_vk_softmax_f32" "alien_vk_rope_f32"
-        "alien_vk_gemm_f32" "alien_vk_gemv_f32" "alien_vk_q8_0_gemv" "alien_vk_embed_f32" "alien_vk_q4_g32_gemv"
-        "alien_vk_sdpa_f32" "alien_vk_cast_f32_to_f16" "alien_vk_cast_f16_to_f32" "alien_vk_copy_strided_f32"
-        "alien_vk_q4_g32_gemm"))
-
 ;; Validate each dumped .spv module with spirv-val --target-env vulkan1.1; returns first bad name or "".
 (def- p11-spirv-val-all ((val str) (dir str) (names (list str))) -> str !exec
   (if (null names)
@@ -772,7 +702,7 @@
 ;; Pillar 4 entry: build C99 Vulkan harness, run spirv-val on all 15 kernels, and check live GPU parity.
 (def- p11-test-vulkan ((st any) (tmp str) (cc str)) -> any (!io !fs !fs-ro !exec !try)
   (if (fx= (len cc) 0)
-    (p11-record st "SKIP" "Vulkan 15-kernel SPIR-V + live GPU harness: no C compiler found")
+    (record-tag4 st "SKIP" "Vulkan 15-kernel SPIR-V + live GPU harness: no C compiler found")
     (let* ((csrc (cat tmp "/p11_vk_harness.c"))
            (_wc (write-file csrc (cat (p11-vk-harness-part1) (p11-vk-harness-part2) (p11-vk-harness-part3))))
            (exe (cat tmp "/p11_vk_harness"))
@@ -803,16 +733,16 @@
                  (fx= (nth 0 b) 0) (s/trunc (nth 2 b) 400 "..."))))
       (if (not (fx= (nth 0 b) 0))
         s0
-        (let* ((timer (let ((t1 (p11-tool "timeout"))) (if (fx> (len t1) 0) t1 (p11-tool "gtimeout"))))
+        (let* ((timer (let ((t1 (which-or-empty "timeout"))) (if (fx> (len t1) 0) t1 (which-or-empty "gtimeout"))))
                (r (p11-run (append (if (fx> (len timer) 0) (list timer "180") nil) (list exe spv-dir))))
                (out (nth 1 r))
                (s1 (p11-check s0 "Vulkan 15-kernel SPIR-V emit + built-in rt_spv_verify"
                      (and (fx= (nth 0 r) 0) (s/contains out "SPV_VERIFIED 15"))
                      (s/trunc (cat out (nth 2 r)) 400 "...")))
-               (val (p11-tool "spirv-val"))
+               (val (which-or-empty "spirv-val"))
                (s2 (if (fx= (len val) 0)
-                     (p11-opt-skip s1 "spirv-val --target-env vulkan1.1 on all 15 kernels: spirv-val not found")
-                     (let ((vb (p11-spirv-val-all val spv-dir (p11-vk-kernel-names))))
+                     (record-optional-skip s1 "spirv-val --target-env vulkan1.1 on all 15 kernels: spirv-val not found")
+                     (let ((vb (p11-spirv-val-all val spv-dir (vk-kernel-names))))
                        (p11-check s1 "spirv-val --target-env vulkan1.1: all 15 kernels valid" (fx= (len vb) 0) vb)))))
           (if (s/contains out "P11_VULKAN_LIVE_OK failures=0")
             (progn
@@ -821,14 +751,14 @@
                 (and (s/contains out "LIVE_FP16_PARITY") (s/contains out "LIVE_COPY_STRIDED_PARITY")
                      (s/contains out "LIVE_Q4_GEMM_PARITY"))
                 (s/trunc (cat out (nth 2 r)) 400 "...")))
-            (p11-opt-skip s2 "live Vulkan GPU parity: no Vulkan 1.1 ICD / compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)")))))))
+            (record-optional-skip s2 "live Vulkan GPU parity: no Vulkan 1.1 ICD / compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)")))))))
 
 ;; Pick the first available C compiler (clang, gcc, or cc).
 (def- p11-pick-cc () -> str (!fs-ro !exec)
-  (let ((c1 (p11-tool "clang")))
+  (let ((c1 (which-or-empty "clang")))
     (if (fx> (len c1) 0) c1
-      (let ((c2 (p11-tool "gcc")))
-        (if (fx> (len c2) 0) c2 (p11-tool "cc"))))))
+      (let ((c2 (which-or-empty "gcc")))
+        (if (fx> (len c2) 0) c2 (which-or-empty "cc"))))))
 
 ;; Run all 4 pillars in a private temp directory.
 (def- p11-run-all ((tmp str)) -> any (!io !fs !fs-ro !exec !try)
@@ -855,6 +785,6 @@
             (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip) " OPTIONAL-SKIP=" (str opt)))
             (cond
               ((fx> fail 0) (error (cat "P11-MT1 suite failed with " (str fail) " failure(s)")))
-              ((and (p11-no-skip-p) (fx> skip 0))
+              ((and (no-skip-mode-p) (fx> skip 0))
                (error (cat "P11-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
               (t (print "P11_MT_GPU_FP16_WASM_PASSED") 0))))))))

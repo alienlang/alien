@@ -11,27 +11,9 @@
 
 (import str :as s)
 (import sh :as sh)
-(import runner_fixtures :only (safe-home-bin wasi-buffered-runner-js))
+(import runner_fixtures :only (count-substr-from wasi-buffered-runner-js))
+(import mt_test_helpers :only (build-and-run ck400 env-or find-js-rt join-path))
 (import wasm_bin :as wb)
-
-;; Return env var value when non-empty, else fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name))) (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Join directory path and filename.
-(def- jp ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Print one PASS/FAIL line and return 0 on pass or 1 on fail.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (progn
-    (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-    (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-    (if ok 0 1)))
-
-;; Count non-overlapping occurrences of `sub` in `txt` starting at `pos`.
-(def- count-sub ((txt str) (sub str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find txt sub pos)))
-    (if (fx< idx 0) acc (count-sub txt sub (fx+ idx (len sub)) (fx+ acc 1)))))
 
 ;; Return trimmed `uname` output for flag `fl`.
 (def- host-uname ((fl str)) -> str !exec
@@ -53,18 +35,6 @@
 ;; True when running on Linux AArch64.
 (def- host-a64-linux-p () -> bool !exec
   (equal (host-native-target) "aarch64-linux"))
-
-;; Validate an explicit override path (absolute via sh/safe-exe-p, or bare name via sh/which).
-(def- safe-override ((ov (? str))) -> (? str) (!fs-ro !exec)
-  (cond
-    ((or (null ov) (not (stringp ov)) (fx= (len ov) 0)) nil)
-    ((fx= (byte ov 0) 47) (if (sh/safe-exe-p ov) ov nil))
-    (t (sh/which ov))))
-
-;; Locate an external tool via env override, sh/which, or safe $HOME/{bin,.local/bin}.
-(def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
-  (let ((ov (safe-override (sh/getenv env-name))))
-    (if (not (null ov)) ov (let ((w (sh/which bin-name))) (if (not (null w)) w (safe-home-bin bin-name))))))
 
 ;; Extract `(func <name> ...)` slice from dumped AIR-L text, or "" when absent.
 (def- extract-air-fn ((txt str) (name str)) -> str
@@ -306,25 +276,12 @@
       "    0))")
     "\n"))
 
-;; Preserve the combined-output WASI fixture for this parity suite.
-(def- wasi-runner-js () -> str (wasi-buffered-runner-js))
-
-;; Compile and run binary on host or under runner; returns `(ok . stdout)`.
-(def- build-and-run ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))) -> (pair bool str) !exec
-  (let ((cr (sys-exec (append (list alien "--file" src "--bin" bin) flags) "")))
-    (if (not (fx= (nth 0 cr) 0))
-      (cons nil (cat "compile failed: " (cat (nth 1 cr) (nth 2 cr))))
-      (let ((rr (sys-exec (if (null runner) (list bin) (append runner (list bin))) "")))
-        (if (fx= (nth 0 rr) 0)
-          (cons t (s/trim (nth 1 rr)))
-          (cons nil (cat "run failed rc=" (cat (str (nth 0 rr)) (cat ": " (cat (nth 1 rr) (nth 2 rr)))))))))))
-
 ;; Compile and run an expected-OOB trap source at -O1 and -O2; verifies non-zero exit + "Index out of bounds".
 (def- check-oob-trap ((alien str) (dir str) (tag str) (src-txt str) (tgt-flags (list str)) (runner (list str))) -> i64 (!io !fs !exec)
-  (let* ((src (jp dir (cat "oob_" (cat tag ".aln"))))
+  (let* ((src (join-path dir (cat "oob_" (cat tag ".aln"))))
          (_w (write-file src src-txt))
-         (b1 (jp dir (cat "oob_" (cat tag "_o1"))))
-         (b2 (jp dir (cat "oob_" (cat tag "_o2"))))
+         (b1 (join-path dir (cat "oob_" (cat tag "_o1"))))
+         (b2 (join-path dir (cat "oob_" (cat tag "_o2"))))
          (c1 (sys-exec (append (list alien "--file" src "-O1" "--bin" b1) tgt-flags) ""))
          (c2 (sys-exec (append (list alien "--file" src "-O2" "--bin" b2) tgt-flags) ""))
          (r1 (if (fx= (nth 0 c1) 0) (sys-exec (if (null runner) (list b1) (append runner (list b1))) "") (list 0 "" (nth 2 c1))))
@@ -333,8 +290,8 @@
          (m2 (cat (nth 1 r2) (nth 2 r2)))
          (ok1 (and (fx= (nth 0 c1) 0) (not (fx= (nth 0 r1) 0)) (s/contains m1 "Index out of bounds")))
          (ok2 (and (fx= (nth 0 c2) 0) (not (fx= (nth 0 r2) 0)) (s/contains m2 "Index out of bounds"))))
-    (fx+ (ck ok1 (cat "OOB trap -O1 (" (cat tag ")")) (cat "rc=" (cat (str (nth 0 r1)) (cat " out=" m1))))
-         (ck ok2 (cat "OOB trap -O2 (" (cat tag ")")) (cat "rc=" (cat (str (nth 0 r2)) (cat " out=" m2)))))))
+    (fx+ (ck400 ok1 (cat "OOB trap -O1 (" (cat tag ")")) (cat "rc=" (cat (str (nth 0 r1)) (cat " out=" m1))))
+         (ck400 ok2 (cat "OOB trap -O2 (" (cat tag ")")) (cat "rc=" (cat (str (nth 0 r2)) (cat " out=" m2)))))))
 
 ;; Build OOB trap test cases: bce-ok main & inv-ld, vectorized cond-store-vec true, cond-load, narrow61, sat_sub23 boundaries.
 (def- check-all-oob-traps ((alien str) (dir str) (pfx str) (tgt-flags (list str)) (runner (list str))) -> i64 (!io !fs !exec)
@@ -438,22 +395,22 @@
                      (s/contains sm4 "lv-avx2") (s/contains sm4 "_vec0")))
          (ok-bce (and (fx> (len sbce) 0) (s/contains sbce "lv-bce-fh") (s/contains sbce "lv-avx2")
                       (s/contains sbce "_vec0") (fx> (len bbce-lve) 0) (s/contains bbce-lve "lvf_dj_")
-                      (fx= (count-sub bbce-lve "lv_bl_" 0 0) 0) (fx= (count-sub sbce "lv_bl_" 0 0) 0)))
+                      (fx= (count-substr-from bbce-lve "lv_bl_" 0 0) 0) (fx= (count-substr-from sbce "lv_bl_" 0 0) 0)))
          (ok-cnd (and (fx> (len scnd) 0) (s/contains scnd "lv-bce-fh") (s/contains scnd "lv-avx2")
                       (s/contains scnd "_vec0") (s/contains scnd "v.select")
-                      (fx> (len bcnd-lve) 0) (fx> (count-sub bcnd-lve "lv_bl_" 0 0) 0)
+                      (fx> (len bcnd-lve) 0) (fx> (count-substr-from bcnd-lve "lv_bl_" 0 0) 0)
                       (fx> (len cnd-ex-len) 0) (fx> (len cnd-h16) 0) (fx> (len cnd-ex-ck) 0)))
          (ok-n61 (and (fx> (len sc0) 0) (fx> (len sc16) 0) (fx> (len bc0-t0) 0) (fx> (len bc16-t0) 0)
                       (s/contains sc0 "lv-bce-fh") (s/contains sc16 "lv-bce-fh")
-                      (fx= (count-sub sc0 "l.add.ovf" 0 0) 0) (fx= (count-sub sc16 "l.add.ovf" 0 0) 0)
+                      (fx= (count-substr-from sc0 "l.add.ovf" 0 0) 0) (fx= (count-substr-from sc16 "l.add.ovf" 0 0) 0)
                       (s/contains bc16-t0 "(l.add ") (s/contains bc16-t0 "(i 16))") (s/contains bc16-t0 "lv_e_")
-                      (s/contains bc0-t0 "lv_uh_") (fx= (count-sub bc0-t0 "lv_e_" 0 0) 0))))
-    (fx+ (ck ok-m1 "AIR-L -O2 mask1-slab slice: unboxed bitmask (`lvf_ub` + `lvf_bx` + `lv-avx2` + `_vec0`)" (nth 2 ar))
-         (fx+ (ck ok-m4 "AIR-L -O2 mask4-slab slice: unboxed bitmasks (`lvf_ub` + `lvf_bx` + `lv-avx2` + `_vec0`)" (nth 2 ar))
-              (fx+ (ck ok-bce "AIR-L -O2 bce-inv-store slice: `bce-ok` (`lv-bce-fh` + `lv-avx2` + 0 D2 `lv_bl_` bounds checks)" bbce-lve)
-                   (fx+ (ck ok-cnd "AIR-L -O2 cond-store-vec slice: `lv-bce-fh` + vectorized (`lv-avx2` + `v.select`) retaining `extra[i+16]` D2 `lv_bl_` check"
+                      (s/contains bc0-t0 "lv_uh_") (fx= (count-substr-from bc0-t0 "lv_e_" 0 0) 0))))
+    (fx+ (ck400 ok-m1 "AIR-L -O2 mask1-slab slice: unboxed bitmask (`lvf_ub` + `lvf_bx` + `lv-avx2` + `_vec0`)" (nth 2 ar))
+         (fx+ (ck400 ok-m4 "AIR-L -O2 mask4-slab slice: unboxed bitmasks (`lvf_ub` + `lvf_bx` + `lv-avx2` + `_vec0`)" (nth 2 ar))
+              (fx+ (ck400 ok-bce "AIR-L -O2 bce-inv-store slice: `bce-ok` (`lv-bce-fh` + `lv-avx2` + 0 D2 `lv_bl_` bounds checks)" bbce-lve)
+                   (fx+ (ck400 ok-cnd "AIR-L -O2 cond-store-vec slice: `lv-bce-fh` + vectorized (`lv-avx2` + `v.select`) retaining `extra[i+16]` D2 `lv_bl_` check"
                             (cat "ex_len=" (cat cnd-ex-len (cat " h16=" (cat cnd-h16 (cat " ck=" (cat cnd-ex-ck (cat " | " bcnd-lve))))))))
-                        (ck ok-n61 "AIR-L -O2 narrow61 (`f32-c0` & `f32-c16`): `lv-bce-fh`, 0 `l.add.ovf`, `c16` plain `l.add` +16, `c0` no offset add"
+                        (ck400 ok-n61 "AIR-L -O2 narrow61 (`f32-c0` & `f32-c16`): `lv-bce-fh`, 0 `l.add.ovf`, `c16` plain `l.add` +16, `c0` no offset add"
                             (cat bc0-t0 (cat " ||| " bc16-t0)))))))))
 
 ;; Find function header `0000... <pfx...>:\n` in objdump output `dis` starting at `pos`, or -1.
@@ -568,7 +525,7 @@
 (def- check-x64-disasm-pins ((alien str) (src str) (dir str) (objd (? str))) -> (pair i64 i64) (!io !fs !exec)
   (if (null objd)
     (progn (print "[SKIP] x86-64 objdump Wave-4G disassembly pins: objdump not found") (cons 0 1))
-    (let* ((bg (jp dir "w4g_x64_o2_g"))
+    (let* ((bg (join-path dir "w4g_x64_o2_g"))
            (cg (sys-exec (list alien "--target" "x86-64-linux" "--file" src "-O2" "-g" "--bin" bg) ""))
            (dr (if (fx= (nth 0 cg) 0) (sys-exec (list objd "-d" bg) "") (list 1 "" (nth 2 cg))))
            (dis (nth 1 dr))
@@ -580,7 +537,7 @@
                (f4 (extract-fn-dis dis "mask4-slab"))
                (fn0 (extract-fn-dis dis "narrow61-u8-c0"))
                (fno (extract-fn-dis dis "narrow61-u8-off"))
-               (s24-src (jp dir "w4g_s24_pin.aln"))
+               (s24-src (join-path dir "w4g_s24_pin.aln"))
                (_ws24 (write-file s24-src
                         (string-join
                           (list
@@ -592,7 +549,7 @@
                             "  (let* ((v (f32-vec-make 100 0.5)) (vi (i64-vec-make 4 3)))"
                             "    (print (str (f64->int (f32-s24 v (fx- (i64-vec-ref vi 0) 3))))) 0))")
                           "\n")))
-               (bs24 (jp dir "w4g_s24_pin_g"))
+               (bs24 (join-path dir "w4g_s24_pin_g"))
                (cs24 (sys-exec (list alien "--target" "x86-64-linux" "--file" s24-src "-O2" "-g" "--bin" bs24) ""))
                (ds24 (if (fx= (nth 0 cs24) 0) (sys-exec (list objd "-d" bs24) "") (list 1 "" (nth 2 cs24))))
                (fs24 (extract-fn-dis (nth 1 ds24) "f32-s24"))
@@ -601,29 +558,29 @@
                (n-and1 (if (car s1) (count-and-neg8 (cdr s1)) 99))
                (n-and4 (if (car s4a) (count-and-neg8 (cdr s4a)) 99))
                (n-lea4 (if (car s4a) (count-lea4-r11 (cdr s4a)) 99))
-               (n-seto0 (count-sub fn0 "seto" 0 0))
-               (n-setoo (count-sub fno "seto" 0 0))
+               (n-seto0 (count-substr-from fn0 "seto" 0 0))
+               (n-setoo (count-substr-from fno "seto" 0 0))
                (s24-ok (and (fx= (nth 0 cs24) 0) (fx= (nth 0 ds24) 0) (has-sub23-p fs24) (s/contains fs24 "cmovb")))
                (m4-cmov (and (fx> (len f4) 0) (s/contains f4 "cmovb"))))
           (cons
-            (fx+ (ck (and (fx= (nth 0 cg) 0) (car s1) (fx= n-and1 0))
+            (fx+ (ck400 (and (fx= (nth 0 cg) 0) (car s1) (fx= n-and1 0))
                      "x86-64 -O2 mask1-slab AVX2 loop: 0 `and $-8` inside vector loop body"
                      (cat "found=" (cat (str (car s1)) (cat " err=" (cat (if (car s1) "" (cdr s1)) (cat " and-8=" (str n-and1)))))))
-                 (fx+ (ck (and (car s4a) (fx= n-and4 0) (fx= n-lea4 1))
+                 (fx+ (ck400 (and (car s4a) (fx= n-and4 0) (fx= n-lea4 1))
                           "x86-64 -O2 mask4-slab AVX2 loop: 0 `and $-8` & exactly 1 `lea r11` in vector loop body"
                           (cat "found=" (cat (str (car s4a)) (cat " err=" (cat (if (car s4a) "" (cdr s4a))
                                                                                (cat " and-8=" (cat (str n-and4) (cat " lea11=" (str n-lea4)))))))))
-                      (fx+ (ck (and (fx> (len fn0) 0) (fx> (len fno) 0) (fx= n-seto0 0) (fx= n-setoo 0))
+                      (fx+ (ck400 (and (fx> (len fn0) 0) (fx> (len fno) 0) (fx= n-seto0 0) (fx= n-setoo 0))
                                "x86-64 -O2 narrow61-u8-c0 & narrow61-u8-off: 0 `seto` in loop_bce sar-3 dispatch"
                                (cat "seto_c0=" (cat (str n-seto0) (cat " seto_off=" (str n-setoo)))))
-                           (fx+ (ck s24-ok "x86-64 -O2 f32-s24: branchless sat_sub(len, 23) (`sub $23` + `cmovb`)" fs24)
-                                (ck m4-cmov "x86-64 -O2 mask4-slab: branchless sat_sub (`cmovb`) in slab guard" f4)))))
+                           (fx+ (ck400 s24-ok "x86-64 -O2 f32-s24: branchless sat_sub(len, 23) (`sub $23` + `cmovb`)" fs24)
+                                (ck400 m4-cmov "x86-64 -O2 mask4-slab: branchless sat_sub (`cmovb`) in slab guard" f4)))))
             0))))))
 
 ;; Run one `xa-be-x64-dedup-lea-r11` MIR unit case expecting `want` occurrences of `(148 11 `.
 (def- run-lea11-case ((compiler str) (ir str) (want i64) (lbl str)) -> i64 (!io !exec)
   (let ((r (sys-exec (list compiler "--call" "xa-be-x64-dedup-lea-r11" "--args" ir) "")))
-    (ck (and (fx= (nth 0 r) 0) (fx= (count-sub (nth 1 r) "(148 11 " 0 0) want)) lbl (nth 1 r))))
+    (ck400 (and (fx= (nth 0 r) 0) (fx= (count-substr-from (nth 1 r) "(148 11 " 0 0) want)) lbl (nth 1 r))))
 
 ;; White-box x86-64 MIR unit tests for `xa-be-x64-dedup-lea-r11` (18 cases incl. `pop`, `cmovcc`, and `mulx`).
 (def- check-dedup-lea11-mir ((compiler str)) -> i64 (!io !exec)
@@ -681,10 +638,10 @@
            (rs (sys-exec (list st-bin "--call" "xa-be-x64-satsub-spill-selftest" "--args" "()") ""))
            (ob (s/trim (nth 1 rb)))
            (os (s/trim (nth 1 rs))))
-      (cons (fx+ (ck (and (fx= (nth 0 rb) 0) (equal ob "\"OK\""))
+      (cons (fx+ (ck400 (and (fx= (nth 0 rb) 0) (equal ob "\"OK\""))
                      "x86-64 MIR unit: spilled sat_sub borrowed-reg [save tmp0, load->11, xor, sub, (d1-st), cmovb, restore tmp0, spill d2]"
                      (cat ob (cat " " (nth 2 rb))))
-                 (ck (and (fx= (nth 0 rs) 0) (equal os "\"OK\""))
+                 (ck400 (and (fx= (nth 0 rs) 0) (equal os "\"OK\""))
                      "x86-64 MIR unit: spilled sat_sub non-conflict g0 (`cmovb r11, g0` + spill store)"
                      (cat os (cat " " (nth 2 rs)))))
             0))))
@@ -711,7 +668,7 @@
 
 ;; Verify AArch64 NEON retention (`--opt-notes` 0 fallbacks + per-fn AIR-L `lvf_ub`/`lvf_bx` + per-fn MIR `v-fmla`/`v-fcmgt`).
 (def- check-a64-neon-retention ((compiler str) (src str) (dir str) (on-json str)) -> i64 (!io !fs !exec)
-  (let* ((dp (jp dir "w4g_a64_o2_dump.sexp"))
+  (let* ((dp (join-path dir "w4g_a64_o2_dump.sexp"))
          (dr (sys-exec (list compiler "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" src
                              "--args" (cat "(\"" (cat dp "\")"))) ""))
          (dtxt (if (and (fx= (nth 0 dr) 0) (sh/file-p dp)) (read-file dp) ""))
@@ -729,7 +686,7 @@
          (mm4 (find-a64-mir-fn-any mir-txt m4-names))
          (on-ok (and (s/contains on-json "\"target_bailout_count\":0")
                      (s/contains on-json "\"by_pass\":{}")
-                     (fx>= (count-sub on-json "\"site\":\"body_0_lf0_vec0\"" 0 0) 2)
+                     (fx>= (count-substr-from on-json "\"site\":\"body_0_lf0_vec0\"" 0 0) 2)
                      (not (s/contains on-json "a64_w256"))
                      (not (s/contains on-json "\"pass\":\"loop_vec\",\"reason_code\""))))
          (ir-ok (and (fx= (nth 0 dr) 0) (fx> (len sm1) 0) (fx> (len sm4) 0)
@@ -738,8 +695,8 @@
                      (s/contains sm4 "lvf_ub") (s/contains sm4 "lvf_bx") (s/contains sm4 "v.movemask")
                      (s/contains mm1 "(v-fmla ") (s/contains mm1 "(v-fcmgt ")
                      (s/contains mm4 "(v-fmla ") (s/contains mm4 "(v-fcmgt "))))
-    (fx+ (ck on-ok "AArch64 -O2 --opt-notes (mask1-slab, mask4-slab): 0 loop_vec/wide_simd/a64_w256 fallbacks & body_0_lf0_vec0" on-json)
-         (ck ir-ok "AArch64 -O2 AIR-L & per-fn NEON MIR: mask1-slab & mask4-slab each retain `lvf_ub`+`lvf_bx`+`v.movemask` & `v-fmla`/`v-fcmgt`"
+    (fx+ (ck400 on-ok "AArch64 -O2 --opt-notes (mask1-slab, mask4-slab): 0 loop_vec/wide_simd/a64_w256 fallbacks & body_0_lf0_vec0" on-json)
+         (ck400 ir-ok "AArch64 -O2 AIR-L & per-fn NEON MIR: mask1-slab & mask4-slab each retain `lvf_ub`+`lvf_bx`+`v.movemask` & `v-fmla`/`v-fcmgt`"
              (string-join (list (cat "p=" (cat (str p-hmod) (cat "/" (cat (str p-lmod) (cat "/" (str p-mir))))))
                                 (cat "m1_air=" (str (list (len sm1) (s/contains sm1 "lvf_ub") (s/contains sm1 "lvf_bx") (s/contains sm1 "v.movemask"))))
                                 (cat "m4_air=" (str (list (len sm4) (s/contains sm4 "lvf_ub") (s/contains sm4 "lvf_bx") (s/contains sm4 "v.movemask"))))
@@ -749,8 +706,8 @@
 
 ;; Verify AArch64 --strict-unpriv IR/MIR, 4-variant --verify-ir, NEON retention, OOB traps, and live/QEMU parity.
 (def- run-a64-checks ((alien str) (compiler str) (irv str) (src str) (unpriv-src str) (dir str) (base-out str) (qemu (? str))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((a1 (jp dir "w4g_a64_o1")) (a2 (jp dir "w4g_a64_o2"))
-         (as (jp dir "w4g_a64_os")) (ag (jp dir "w4g_a64_gc"))
+  (let* ((a1 (join-path dir "w4g_a64_o1")) (a2 (join-path dir "w4g_a64_o2"))
+         (as (join-path dir "w4g_a64_os")) (ag (join-path dir "w4g_a64_gc"))
          (vu (sys-exec (list irv "--strict-unpriv" "--arch" "aarch64" "--file" unpriv-src) ""))
          (vp (sys-exec (list irv "--arch" "aarch64" "--file" src) ""))
          (c1 (sys-exec (list alien "--target" "aarch64-linux" "-O1" "--verify-ir" "--file" src "--bin" a1) ""))
@@ -760,12 +717,12 @@
          (cg (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--gc-size" "65536" "--verify-ir" "--file" src "--bin" ag) ""))
          (f-ret (check-a64-neon-retention compiler src dir (nth 1 c2)))
          (f0 (fx+ f-ret
-               (fx+ (ck (fx= (nth 0 vu) 0) "alien-ir-verify --strict-unpriv --arch aarch64" (cat (nth 1 vu) (nth 2 vu)))
-                    (fx+ (ck (fx= (nth 0 vp) 0) "alien-ir-verify --arch aarch64 on parity fixture" (cat (nth 1 vp) (nth 2 vp)))
-                         (fx+ (ck (fx= (nth 0 c1) 0) "compile aarch64 -O1 --verify-ir" (nth 2 c1))
-                              (fx+ (ck (fx= (nth 0 c2) 0) "compile aarch64 -O2 --verify-ir" (nth 2 c2))
-                                   (fx+ (ck (fx= (nth 0 cs) 0) "compile aarch64 -Os --verify-ir" (nth 2 cs))
-                                        (ck (fx= (nth 0 cg) 0) "compile aarch64 -O2 GC64K --verify-ir" (nth 2 cg)))))))))
+               (fx+ (ck400 (fx= (nth 0 vu) 0) "alien-ir-verify --strict-unpriv --arch aarch64" (cat (nth 1 vu) (nth 2 vu)))
+                    (fx+ (ck400 (fx= (nth 0 vp) 0) "alien-ir-verify --arch aarch64 on parity fixture" (cat (nth 1 vp) (nth 2 vp)))
+                         (fx+ (ck400 (fx= (nth 0 c1) 0) "compile aarch64 -O1 --verify-ir" (nth 2 c1))
+                              (fx+ (ck400 (fx= (nth 0 c2) 0) "compile aarch64 -O2 --verify-ir" (nth 2 c2))
+                                   (fx+ (ck400 (fx= (nth 0 cs) 0) "compile aarch64 -Os --verify-ir" (nth 2 cs))
+                                        (ck400 (fx= (nth 0 cg) 0) "compile aarch64 -O2 GC64K --verify-ir" (nth 2 cg)))))))))
          (run-pfx (cond ((host-a64-linux-p) nil) ((not (null qemu)) (list qemu)) (t (list "__NO_RUN__")))))
     (cond
       ((fx> f0 0) (cons f0 0))
@@ -781,10 +738,10 @@
               (f-oob (check-all-oob-traps alien dir "a64_" (list "--target" "aarch64-linux") run-pfx)))
          (cons (fx+ f0
                  (fx+ f-oob
-                   (fx+ (ck (and (fx= (nth 0 r1) 0) (equal (s/trim (nth 1 r1)) base-out)) "AArch64 -O1 == reference" (nth 1 r1))
-                        (fx+ (ck (and (fx= (nth 0 r2) 0) (equal (s/trim (nth 1 r2)) base-out)) "AArch64 -O2 == reference" (nth 1 r2))
-                             (fx+ (ck (and (fx= (nth 0 rs) 0) (equal (s/trim (nth 1 rs)) base-out)) "AArch64 -Os == reference" (nth 1 rs))
-                                  (ck (and (fx= (nth 0 rg) 0) (equal (s/trim (nth 1 rg)) base-out)) "AArch64 -O2 GC64K == reference" (nth 1 rg)))))))
+                   (fx+ (ck400 (and (fx= (nth 0 r1) 0) (equal (s/trim (nth 1 r1)) base-out)) "AArch64 -O1 == reference" (nth 1 r1))
+                        (fx+ (ck400 (and (fx= (nth 0 r2) 0) (equal (s/trim (nth 1 r2)) base-out)) "AArch64 -O2 == reference" (nth 1 r2))
+                             (fx+ (ck400 (and (fx= (nth 0 rs) 0) (equal (s/trim (nth 1 rs)) base-out)) "AArch64 -Os == reference" (nth 1 rs))
+                                  (ck400 (and (fx= (nth 0 rg) 0) (equal (s/trim (nth 1 rg)) base-out)) "AArch64 -O2 GC64K == reference" (nth 1 rg)))))))
                0))))))
 
 ;; Parse `n` Wasm Code-section function bodies, returning `(list (cons start end) ...)`.
@@ -970,7 +927,7 @@
          (r-ok (wasm-decode-body-simd s-ok 0 (len s-ok)))
          (ok (and (not (nth 0 r-res)) (not (nth 0 r-be)) (not (nth 0 r-ee)) (not (nth 0 r-tr)) (nth 0 r-ok)))
          (diag (cat "res=" (cat (str r-res) (cat " be=" (cat (str r-be) (cat " ee=" (cat (str r-ee) (cat " tr=" (cat (str r-tr) (cat " ok=" (str r-ok))))))))))))
-    (ck ok "Wasm32 decoder negative checks: rejects reserved 0xfd 0xa2, block+else, double-else, trailing byte; accepts if+else" diag)))
+    (ck400 ok "Wasm32 decoder negative checks: rejects reserved 0xfd 0xa2, block+else, double-else, trailing byte; accepts if+else" diag)))
 
 ;; Decode all Code bodies matching `needle`, returning `(list n-found all-ok nfd nbm)`.
 (def- wasm-fn-simd-counts ((s str) codes (fid i64) nm (needle str) (nf i64) (ok bool) (nfd i64) (nbm i64)) -> (list any)
@@ -997,7 +954,7 @@
          (b4 (wasm-fn-simd-counts raw1 (nth 1 ws1) (nth 0 ws1) (nth 2 ws1) "mask4-slab" 0 t 0 0))
          (on-ok (and (s/contains on-json "\"target_bailout_count\":0")
                      (s/contains on-json "\"by_pass\":{}")
-                     (fx>= (count-sub on-json "\"site\":\"body_0_lf0_vec0\"" 0 0) 2)
+                     (fx>= (count-substr-from on-json "\"site\":\"body_0_lf0_vec0\"" 0 0) 2)
                      (not (s/contains on-json "wasm_w256"))
                      (not (s/contains on-json "\"pass\":\"loop_vec\",\"reason_code\""))))
          (found-ok (and env2 env1
@@ -1009,16 +966,16 @@
          (diag (cat "env=" (cat (str (list env1 env2))
                                 (cat " o2_m1=" (cat (str c1) (cat " o2_m4=" (cat (str c4) (cat " o1_m1=" (cat (str b1) (cat " o1_m4=" (str b4))))))))))))
     (fx+ (check-wasm-decoder-neg)
-         (fx+ (ck on-ok "Wasm32 -O2 --opt-notes (mask1-slab, mask4-slab): 0 loop_vec/wide_simd/wasm_w256 fallbacks & both body_0_lf0_vec0" on-json)
-              (fx+ (ck found-ok "Wasm32 .wasm binary: mask1-slab & mask4-slab found and decoded cleanly at instruction boundaries in both -O1 and -O2" diag)
-                   (ck simd-ok "Wasm32 -O2 .wasm binary: decoded SIMD128 0xfd + i32x4.bitmask (0xfd 0xa4 0x01) in mask1/mask4 (-O2 > 0, -O1 == 0)" diag))))))
+         (fx+ (ck400 on-ok "Wasm32 -O2 --opt-notes (mask1-slab, mask4-slab): 0 loop_vec/wide_simd/wasm_w256 fallbacks & both body_0_lf0_vec0" on-json)
+              (fx+ (ck400 found-ok "Wasm32 .wasm binary: mask1-slab & mask4-slab found and decoded cleanly at instruction boundaries in both -O1 and -O2" diag)
+                   (ck400 simd-ok "Wasm32 -O2 .wasm binary: decoded SIMD128 0xfd + i32x4.bitmask (0xfd 0xa4 0x01) in mask1/mask4 (-O2 > 0, -O1 == 0)" diag))))))
 
 ;; Compile and run an expected-OOB Wasm32 trap under Node; verifies non-zero exit + "Index out of bounds".
 (def- check-wasm-oob ((alien str) (node str) (runner str) (dir str) (tag str) (src-txt str)) -> i64 (!io !fs !exec)
-  (let* ((src (jp dir (cat "woob_" (cat tag ".aln"))))
+  (let* ((src (join-path dir (cat "woob_" (cat tag ".aln"))))
          (_w (write-file src src-txt))
-         (w1 (jp dir (cat "woob_" (cat tag "_o1.wasm"))))
-         (w2 (jp dir (cat "woob_" (cat tag "_o2.wasm"))))
+         (w1 (join-path dir (cat "woob_" (cat tag "_o1.wasm"))))
+         (w2 (join-path dir (cat "woob_" (cat tag "_o2.wasm"))))
          (c1 (sys-exec (list alien "--target" "wasm32-wasi" "-O1" "--file" src "--out-obj" w1) ""))
          (c2 (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--file" src "--out-obj" w2) ""))
          (r1 (if (fx= (nth 0 c1) 0) (sys-exec (list node runner w1) "") (list 0 "" (nth 2 c1))))
@@ -1027,15 +984,15 @@
          (m2 (cat (nth 1 r2) (nth 2 r2)))
          (ok1 (and (fx= (nth 0 c1) 0) (not (fx= (nth 0 r1) 0)) (s/contains m1 "Index out of bounds")))
          (ok2 (and (fx= (nth 0 c2) 0) (not (fx= (nth 0 r2) 0)) (s/contains m2 "Index out of bounds"))))
-    (fx+ (ck ok1 (cat "Wasm32 OOB trap -O1 (" (cat tag ")")) (cat "rc=" (cat (str (nth 0 r1)) (cat " out=" m1))))
-         (ck ok2 (cat "Wasm32 OOB trap -O2 (" (cat tag ")")) (cat "rc=" (cat (str (nth 0 r2)) (cat " out=" m2)))))))
+    (fx+ (ck400 ok1 (cat "Wasm32 OOB trap -O1 (" (cat tag ")")) (cat "rc=" (cat (str (nth 0 r1)) (cat " out=" m1))))
+         (ck400 ok2 (cat "Wasm32 OOB trap -O2 (" (cat tag ")")) (cat "rc=" (cat (str (nth 0 r2)) (cat " out=" m2)))))))
 
 ;; Verify Wasm32 SIMD128 --verify-ir compilation (all 4 variants), SIMD retention, Node parity, and OOB trap checks.
 (def- run-wasm-checks ((alien str) (src str) (dir str) (base-out str) (node (? str))) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((w1 (jp dir "w4g_o1.wasm")) (w2 (jp dir "w4g_o2.wasm"))
-         (ws (jp dir "w4g_os.wasm")) (wg (jp dir "w4g_gc.wasm"))
-         (runner (jp dir "run_wasi.mjs"))
-         (_w (write-file runner (wasi-runner-js)))
+  (let* ((w1 (join-path dir "w4g_o1.wasm")) (w2 (join-path dir "w4g_o2.wasm"))
+         (ws (join-path dir "w4g_os.wasm")) (wg (join-path dir "w4g_gc.wasm"))
+         (runner (join-path dir "run_wasi.mjs"))
+         (_w (write-file runner (wasi-buffered-runner-js)))
          (c1 (sys-exec (list alien "--target" "wasm32-wasi" "-O1" "--verify-ir" "--file" src "--out-obj" w1) ""))
          (c2 (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--verify-ir" "--opt-notes" "--json"
                              "--opt-notes-fn" "mask1-slab,mask4-slab" "--file" src "--out-obj" w2) ""))
@@ -1043,10 +1000,10 @@
          (cg (sys-exec (list alien "--target" "wasm32-wasi" "-O2" "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" wg) ""))
          (f-ret (if (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0)) (check-wasm-simd-retention w1 w2 (nth 1 c2)) 1))
          (f0 (fx+ f-ret
-               (fx+ (ck (fx= (nth 0 c1) 0) "compile wasm32-wasi -O1 --verify-ir" (nth 2 c1))
-                    (fx+ (ck (fx= (nth 0 c2) 0) "compile wasm32-wasi -O2 --verify-ir" (nth 2 c2))
-                         (fx+ (ck (fx= (nth 0 cs) 0) "compile wasm32-wasi -Os --verify-ir" (nth 2 cs))
-                              (ck (fx= (nth 0 cg) 0) "compile wasm32-wasi -O2 GC64K --verify-ir" (nth 2 cg))))))))
+               (fx+ (ck400 (fx= (nth 0 c1) 0) "compile wasm32-wasi -O1 --verify-ir" (nth 2 c1))
+                    (fx+ (ck400 (fx= (nth 0 c2) 0) "compile wasm32-wasi -O2 --verify-ir" (nth 2 c2))
+                         (fx+ (ck400 (fx= (nth 0 cs) 0) "compile wasm32-wasi -Os --verify-ir" (nth 2 cs))
+                              (ck400 (fx= (nth 0 cg) 0) "compile wasm32-wasi -O2 GC64K --verify-ir" (nth 2 cg))))))))
     (cond
       ((fx> f0 0) (cons f0 0))
       ((null node)
@@ -1067,10 +1024,10 @@
                               (check-wasm-oob alien node runner dir "s24_len23" w-s23)))))
          (cons (fx+ f0
                  (fx+ f-wo
-                   (fx+ (ck (and (fx= (nth 0 r1) 0) (equal (s/trim (nth 1 r1)) base-out)) "Wasm32 -O1 (Node) == reference" (nth 1 r1))
-                        (fx+ (ck (and (fx= (nth 0 r2) 0) (equal (s/trim (nth 1 r2)) base-out)) "Wasm32 -O2 (Node) == reference" (nth 1 r2))
-                             (fx+ (ck (and (fx= (nth 0 rs) 0) (equal (s/trim (nth 1 rs)) base-out)) "Wasm32 -Os (Node) == reference" (nth 1 rs))
-                                  (ck (and (fx= (nth 0 rg) 0) (equal (s/trim (nth 1 rg)) base-out)) "Wasm32 -O2 GC64K (Node) == reference" (nth 1 rg)))))))
+                   (fx+ (ck400 (and (fx= (nth 0 r1) 0) (equal (s/trim (nth 1 r1)) base-out)) "Wasm32 -O1 (Node) == reference" (nth 1 r1))
+                        (fx+ (ck400 (and (fx= (nth 0 r2) 0) (equal (s/trim (nth 1 r2)) base-out)) "Wasm32 -O2 (Node) == reference" (nth 1 r2))
+                             (fx+ (ck400 (and (fx= (nth 0 rs) 0) (equal (s/trim (nth 1 rs)) base-out)) "Wasm32 -Os (Node) == reference" (nth 1 rs))
+                                  (ck400 (and (fx= (nth 0 rg) 0) (equal (s/trim (nth 1 rg)) base-out)) "Wasm32 -O2 GC64K (Node) == reference" (nth 1 rg)))))))
                0))))))
 
 ;; Run x86-64 native parity, strict-unpriv IR verify, OOB traps, unconditional AIR-L pins, and disassembly pins.
@@ -1080,45 +1037,45 @@
          (fa (check-air-l-pins alien src))
          (fd (check-x64-disasm-pins alien src dir objd)))
     (if (not (host-x64-linux-p))
-      (let* ((c1 (sys-exec (list alien "--target" "x86-64-linux" "-O1" "--verify-ir" "--file" src "--bin" (jp dir "w4g_x64_o1")) ""))
-             (c2 (sys-exec (list alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--file" src "--bin" (jp dir "w4g_x64_o2")) ""))
+      (let* ((c1 (sys-exec (list alien "--target" "x86-64-linux" "-O1" "--verify-ir" "--file" src "--bin" (join-path dir "w4g_x64_o1")) ""))
+             (c2 (sys-exec (list alien "--target" "x86-64-linux" "-O2" "--verify-ir" "--file" src "--bin" (join-path dir "w4g_x64_o2")) ""))
              (nt (host-native-target))
              (f-base (fx+ fa
-                       (fx+ (ck (fx= (nth 0 vu) 0) "alien-ir-verify --strict-unpriv --arch x86-64" (cat (nth 1 vu) (nth 2 vu)))
-                            (fx+ (ck (fx= (nth 0 vp) 0) "alien-ir-verify --arch x86-64 on parity fixture" (cat (nth 1 vp) (nth 2 vp)))
-                                 (fx+ (ck (fx= (nth 0 c1) 0) "cross-compile x86-64 -O1 --verify-ir" (nth 2 c1))
-                                      (ck (fx= (nth 0 c2) 0) "cross-compile x86-64 -O2 --verify-ir" (nth 2 c2))))))))
+                       (fx+ (ck400 (fx= (nth 0 vu) 0) "alien-ir-verify --strict-unpriv --arch x86-64" (cat (nth 1 vu) (nth 2 vu)))
+                            (fx+ (ck400 (fx= (nth 0 vp) 0) "alien-ir-verify --arch x86-64 on parity fixture" (cat (nth 1 vp) (nth 2 vp)))
+                                 (fx+ (ck400 (fx= (nth 0 c1) 0) "cross-compile x86-64 -O1 --verify-ir" (nth 2 c1))
+                                      (ck400 (fx= (nth 0 c2) 0) "cross-compile x86-64 -O2 --verify-ir" (nth 2 c2))))))))
         (print "[SKIP] x86-64 native execution: non-x86_64 host")
         (if (fx= (len nt) 0)
           (progn
             (print "[SKIP] host native parity run: unsupported host target")
             (list (fx+ f-base (car fd)) (fx+ 2 (cdr fd)) ""))
-          (let* ((h1 (build-and-run alien src (jp dir "w4g_host_o1") (list "--target" nt "-O1" "--verify-ir") nil))
-                 (h2 (build-and-run alien src (jp dir "w4g_host_o2") (list "--target" nt "-O2" "--verify-ir") nil))
-                 (fh (fx+ (ck (car h1) (cat "host " (cat nt " -O1 run")) (cdr h1))
-                          (ck (and (car h2) (equal (cdr h2) (cdr h1))) (cat "host " (cat nt " -O2 == -O1")) (cdr h2)))))
+          (let* ((h1 (build-and-run alien src (join-path dir "w4g_host_o1") (list "--target" nt "-O1" "--verify-ir") nil))
+                 (h2 (build-and-run alien src (join-path dir "w4g_host_o2") (list "--target" nt "-O2" "--verify-ir") nil))
+                 (fh (fx+ (ck400 (car h1) (cat "host " (cat nt " -O1 run")) (cdr h1))
+                          (ck400 (and (car h2) (equal (cdr h2) (cdr h1))) (cat "host " (cat nt " -O2 == -O1")) (cdr h2)))))
             (list (fx+ f-base (fx+ fh (car fd))) (fx+ 1 (cdr fd)) (if (car h1) (cdr h1) "")))))
-      (let* ((x1 (build-and-run alien src (jp dir "w4g_x64_o1") (list "-O1" "--verify-ir") nil))
-             (x2 (build-and-run alien src (jp dir "w4g_x64_o2") (list "-O2" "--verify-ir") nil))
-             (xs (build-and-run alien src (jp dir "w4g_x64_os") (list "-Os" "--verify-ir") nil))
-             (xg (build-and-run alien src (jp dir "w4g_x64_gc") (list "-O2" "--gc-size" "65536" "--verify-ir") nil))
+      (let* ((x1 (build-and-run alien src (join-path dir "w4g_x64_o1") (list "-O1" "--verify-ir") nil))
+             (x2 (build-and-run alien src (join-path dir "w4g_x64_o2") (list "-O2" "--verify-ir") nil))
+             (xs (build-and-run alien src (join-path dir "w4g_x64_os") (list "-Os" "--verify-ir") nil))
+             (xg (build-and-run alien src (join-path dir "w4g_x64_gc") (list "-O2" "--gc-size" "65536" "--verify-ir") nil))
              (base-out (cdr x1))
              (f-oob (check-all-oob-traps alien dir "x64_" nil nil))
              (f0 (fx+ fa
-                   (fx+ (ck (fx= (nth 0 vu) 0) "alien-ir-verify --strict-unpriv --arch x86-64" (cat (nth 1 vu) (nth 2 vu)))
-                        (fx+ (ck (fx= (nth 0 vp) 0) "alien-ir-verify --arch x86-64 on parity fixture" (cat (nth 1 vp) (nth 2 vp)))
-                             (fx+ (ck (and (car x1) (s/contains base-out "COND_FALSE=0:0,S24=") (s/contains base-out "22:0=49")
+                   (fx+ (ck400 (fx= (nth 0 vu) 0) "alien-ir-verify --strict-unpriv --arch x86-64" (cat (nth 1 vu) (nth 2 vu)))
+                        (fx+ (ck400 (fx= (nth 0 vp) 0) "alien-ir-verify --arch x86-64 on parity fixture" (cat (nth 1 vp) (nth 2 vp)))
+                             (fx+ (ck400 (and (car x1) (s/contains base-out "COND_FALSE=0:0,S24=") (s/contains base-out "22:0=49")
                                            (s/contains base-out "23:0=49") (s/contains base-out "24:0=3905")
                                            (s/contains base-out "100:76=97993") (s/contains base-out "100:77=77049"))
                                       "x86-64 -O1 --verify-ir run & sat_sub23 exact underflow/boundary values" base-out)
-                                  (fx+ (ck (and (car x2) (equal (cdr x2) base-out)) "x86-64 -O2 --verify-ir == -O1" (cdr x2))
-                                       (fx+ (ck (and (car xs) (equal (cdr xs) base-out)) "x86-64 -Os --verify-ir == -O1" (cdr xs))
-                                            (ck (and (car xg) (equal (cdr xg) base-out)) "x86-64 -O2 GC64K --verify-ir == -O1" (cdr xg))))))))))
+                                  (fx+ (ck400 (and (car x2) (equal (cdr x2) base-out)) "x86-64 -O2 --verify-ir == -O1" (cdr x2))
+                                       (fx+ (ck400 (and (car xs) (equal (cdr xs) base-out)) "x86-64 -Os --verify-ir == -O1" (cdr xs))
+                                            (ck400 (and (car xg) (equal (cdr xg) base-out)) "x86-64 -O2 GC64K --verify-ir == -O1" (cdr xg))))))))))
         (list (fx+ f0 (fx+ f-oob (car fd))) (cdr fd) base-out)))))
 
 ;; Verify exact1 + bce-ok helper `sh8` inside `walk8`'s OWN AIR-L slice (exact 1 vector arm, 0 `_vec0`) & native parity.
 (def- check-exact1-bce-ok ((alien str) (dir str)) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((src (jp dir "w4g_ex1_bce.aln"))
+  (let* ((src (join-path dir "w4g_ex1_bce.aln"))
          (_w (write-file src
                (string-join
                  (list
@@ -1143,20 +1100,20 @@
                  "\n")))
          (air (sys-exec (list alien "--file" src "-O2" "--emit-air-l") ""))
          (w-sl (find-air-fn-any (nth 1 air) (list "__air_lam_walk8_f64" "walk8")))
-         (n-sl (count-sub w-sl "lv-avx2-sl" 0 0))
-         (n-mm (count-sub w-sl "v.movemask" 0 0))
-         (n-lvs1 (count-sub w-sl "_lvs1" 0 0))
-         (n-vec0 (count-sub w-sl "_vec0" 0 0))
+         (n-sl (count-substr-from w-sl "lv-avx2-sl" 0 0))
+         (n-mm (count-substr-from w-sl "v.movemask" 0 0))
+         (n-lvs1 (count-substr-from w-sl "_lvs1" 0 0))
+         (n-vec0 (count-substr-from w-sl "_vec0" 0 0))
          (ir-ok (and (fx= (nth 0 air) 0) (fx> (len w-sl) 0) (fx= n-sl 1) (fx= n-mm 1)
                      (fx= n-lvs1 0) (fx= n-vec0 0) (s/contains w-sl "#pre") (s/contains w-sl "_vb40")))
-         (f0 (ck ir-ok "exact1 + bce-ok walk8 AIR-L slice: exact 1 lv-avx2-sl arm & 1 v.movemask, 0 _lvs1/_vec0, inlined with #pre"
+         (f0 (ck400 ir-ok "exact1 + bce-ok walk8 AIR-L slice: exact 1 lv-avx2-sl arm & 1 v.movemask, 0 _lvs1/_vec0, inlined with #pre"
                  (cat "n_sl=" (cat (str n-sl) (cat " mm=" (cat (str n-mm) (cat " lvs1=" (cat (str n-lvs1) (cat " vec0=" (str n-vec0))))))))))
          (nt (host-native-target)))
     (if (fx= (len nt) 0)
       (progn (print "[SKIP] exact1 + bce-ok walk8 native run: unsupported host target") (cons f0 1))
-      (let* ((r1 (build-and-run alien src (jp dir "w4g_ex1_o1") (list "--target" nt "-O1" "--verify-ir") nil))
-             (r2 (build-and-run alien src (jp dir "w4g_ex1_o2") (list "--target" nt "-O2" "--verify-ir") nil)))
-        (cons (fx+ f0 (ck (and (car r1) (car r2) (equal (cdr r1) (cdr r2)) (equal (cdr r2) "1360"))
+      (let* ((r1 (build-and-run alien src (join-path dir "w4g_ex1_o1") (list "--target" nt "-O1" "--verify-ir") nil))
+             (r2 (build-and-run alien src (join-path dir "w4g_ex1_o2") (list "--target" nt "-O2" "--verify-ir") nil)))
+        (cons (fx+ f0 (ck400 (and (car r1) (car r2) (equal (cdr r1) (cdr r2)) (equal (cdr r2) "1360"))
                           (cat "exact1 + bce-ok walk8 (" (cat nt "): -O1 == -O2 == 1360 (16 x 0x55)"))
                           (cat (cdr r1) (cat " vs " (cdr r2)))))
               0)))))
@@ -1167,15 +1124,15 @@
          (compiler (env-or "COMPILER" "build/alien-compiler"))
          (st-bin (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest"))
          (irv (env-or "IRV" "build/alien-ir-verify"))
-         (qemu (find-tool "QEMU_AARCH64" "qemu-aarch64"))
-         (node (find-tool "NODE" "node"))
-         (objd0 (find-tool "OBJDUMP" "objdump"))
-         (objd (if (not (null objd0)) objd0 (find-tool "LLVM_OBJDUMP" "llvm-objdump"))))
+         (qemu (find-js-rt "QEMU_AARCH64" "qemu-aarch64"))
+         (node (find-js-rt "NODE" "node"))
+         (objd0 (find-js-rt "OBJDUMP" "objdump"))
+         (objd (if (not (null objd0)) objd0 (find-js-rt "LLVM_OBJDUMP" "llvm-objdump"))))
     (sh/with-temp-dir "alien-w4g-parity"
       (lambda ((dir str))
         (let* ((ks (cat (kernels-part-1) (cat "\n" (kernels-part-2))))
-               (src (jp dir "w4g_parity_fixture.aln"))
-               (unpriv-src (jp dir "w4g_unpriv_fixture.aln"))
+               (src (join-path dir "w4g_parity_fixture.aln"))
+               (unpriv-src (join-path dir "w4g_unpriv_fixture.aln"))
                (_w1 (write-file src (cat ks (cat "\n" (parity-driver)))))
                (_w2 (write-file unpriv-src (cat ks (cat "\n" (unpriv-driver)))))
                (xr (run-x64-checks alien irv src unpriv-src dir objd))

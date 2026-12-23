@@ -13,18 +13,7 @@
 (import http.sse :as sse)
 (import devtools.prof :as prof)
 (import result :as r)
-
-;; Raises a descriptive error unless cond-val is truthy.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Raises a descriptive error unless actual equals expected.
-(def assert-equal (name expected actual)
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " but got " (format-sexp actual)))))
+(import core_test_kit :only (assert-true assert-equal))
 
 ;; Returns the error message of a raising thunk, or nil when it returns normally.
 (def raise-msg (thunk) (!try !dyn)

@@ -22,6 +22,7 @@
 (import mvc.router :as router)
 (import mvc.types :as mvc)
 (import web.proxy :as proxy)
+(import mvc_test_kit :only (chk err-p rep-loop))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Test Models & Migrations
@@ -88,9 +89,6 @@
 ;; 2. Helpers
 ;; ---------------------------------------------------------------------------
 
-(def- chk ((label str) (ok bool)) -> bool
-  (if ok t (error (cat "FAIL: " label))))
-
 (def- is-conflict-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrConflict _) t) (_ nil)))
 (def- is-notfound-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrNotFound _) t) (_ nil)))
 (def- is-fenced-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrFenced _) t) (_ nil)))
@@ -102,6 +100,10 @@
 
 (def- must-repo ((r (res/Result mdl/MvcRepo core/RepoErr))) -> mdl/MvcRepo
   (match r ((res/Ok rp) rp) ((res/Err e) (error (cat "FAIL: repo " (core/repo-err-msg e))))))
+
+;; In-memory disk db keyed by key with only the system tables migrated at now-unix ts (no app migrations).
+(def- empty-mem-db ((key str) (ts i64)) -> mig/DiskDb (!fs !fs-ro !try)
+  (car (mig/migrate-up! (must-db (mig/disk-db-create "" key (mig/DurableMemory) 0)) nil ts)))
 
 (def- mk-post-cs ((title str) (body str) (uid i64) (ts i64)) -> (core/Changeset Post)
   (let* ((raw (core/rawparams-from-pairs (list (cons "title" title) (cons "body" body))))
@@ -123,9 +125,6 @@
   (match (job/make-job-insert q nm pl idem ma rat)
     ((res/Ok j) j)
     ((res/Err e) (error (cat "FAIL: ji " (core/repo-err-msg e))))))
-
-(def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
 
 (def- cleanup-epochs ((dir str) (ep i64)) -> bool (!fs !try)
   (if (fx> ep 12)
@@ -403,7 +402,7 @@
          (cfg (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))
          (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) (list (post-table-meta) (comment-table-meta)) cfg)))
          ;; Payload cap > 65536 rejected.
-         (big-pl (rep-str "a" 65537 (strbuf-new 65537)))
+         (big-pl (rep-loop "a" 65537 (strbuf-new 65537)))
          (big-r (job/make-job-insert "q1" "send" big-pl "" 3 0))
          ;; Transactional outbox: atomic Post + JobInsert in ONE RepoWriteBatch!
          (p1-row (post->dbrow (make-post 0 "OutboxPost" "B" 1 100 1)))
@@ -482,9 +481,7 @@
 
 ;; Cron atomic watermark + max-catchup=1 + supervised worker pool with xa-try crash isolation.
 (def- test-cron-and-worker-pool () -> bool (!fs !fs-ro !io !actors !try)
-  (let* ((ddb0 (must-db (mig/disk-db-create "" "445566778899aabb" (mig/DurableMemory) 0)))
-         (mr (mig/migrate-up! ddb0 nil 1700003000))
-         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 2 nil)))
+  (let* ((repo (must-repo (mdl/mvc-repo-start (empty-mem-db "445566778899aabb" 1700003000) nil 2 nil)))
          ;; Invalid cron rejected fail-closed.
          (bad-cron (job/cron-schedule-make "bad" "not a cron" "cronq" "tick" "{}" 3))
          (sched (match (job/cron-schedule-make "every5m" "*/5 * * * *" "cronq" "tick" "p" 2)
@@ -676,10 +673,9 @@
 
 ;; CRITICAL-2: 250/250 jobs claimed & completed + 210 future-scheduled jobs do not block 5 due jobs!
 (def- test-audit-critical2-jobs-no-ceiling () -> bool (!fs !fs-ro !io !actors !try)
-  (let* ((ddb0 (must-db (mig/disk-db-create "" "b2c3d4e5f6071829" (mig/DurableMemory) 0)))
-         (mr (mig/migrate-up! ddb0 nil 1700005100))
+  (let* ((db (empty-mem-db "b2c3d4e5f6071829" 1700005100))
          (cfg (mdl/make-mvcrepocfg 2 nil nil 0 t 10000))
-         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil cfg)))
+         (repo (must-repo (mdl/mvc-repo-start-cfg db nil cfg)))
          (_enq250 (enqueue-n-jobs repo "q250" 0 250 1000))
          (done250 (drain-jobs-loop repo "q250" 0 300))
          (rem250 (mdl/repo-count repo (mig/MVC-TBL-JOBS)))
@@ -847,9 +843,7 @@
 ;; 2) O(log N) per-queue composite indexes (_mvc_jobs_q_due / _mvc_jobs_q_exp):
 ;;    500 due jobs in queue "other" do not slow down or block idle polls on "empty" or claims on "fast".
 (def- test-audit-r2-wall-clock-and-composite-idx () -> bool (!fs !fs-ro !io !actors !try)
-  (let* ((ddb0 (must-db (mig/disk-db-create "" "f60718293a4b5c6d" (mig/DurableMemory) 0)))
-         (mr (mig/migrate-up! ddb0 nil 1700006000))
-         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 2 nil)))
+  (let* ((repo (must-repo (mdl/mvc-repo-start (empty-mem-db "f60718293a4b5c6d" 1700006000) nil 2 nil)))
          (now-ms (match (mdl/repo-now-ms repo)
                    ((res/Ok ms) ms)
                    ((res/Err e) (error (cat "FAIL: r2-now-ms " (core/repo-err-msg e))))))
@@ -907,8 +901,6 @@
 
 ;; True iff e is RepoErrInternal (the packed decoders' verdict on malformed reply framing).
 (def- is-internal-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrInternal _) t) (_ nil)))
-;; True iff a row-level decode returned a diagnostic instead of a value (it must never trap).
-(def- (err-p a) ((r (res/Result a str))) -> bool (match r ((res/Err _) t) ((res/Ok _) nil)))
 ;; True iff a typed reply decode failed with RepoErrInternal.
 (def- (internal-p a) ((r (res/Result a core/RepoErr))) -> bool (match r ((res/Err e) (is-internal-p e)) ((res/Ok _) nil)))
 ;; Little-endian u32 bytes of v.
@@ -987,9 +979,7 @@
 ;; R64: an abandoned lease is reclaimed (or dead-lettered) in actionable-time order instead of starving behind a
 ;; continuous backlog of later-due pending jobs; a pending job that became due before the expiry still goes first.
 (def- test-r64-expired-lease-not-starved () -> bool (!fs !fs-ro !io !actors !try)
-  (let* ((ddb0 (must-db (mig/disk-db-create "" "7788990011223344" (mig/DurableMemory) 0)))
-         (mr (mig/migrate-up! ddb0 nil 1700007000))
-         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))))
+  (let* ((repo (must-repo (mdl/mvc-repo-start-cfg (empty-mem-db "7788990011223344" 1700007000) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))))
          ;; Worker A claims "crashed" at t=1000 (lease-until 1100) and dies; "early" is due at 1050.
          (_cr (job/enqueue-job! repo (must-ji "starveq" "crashed" "c" "" 3 1000)))
          (c0 (job/job-claim-next! repo "starveq" 100))
@@ -1024,9 +1014,7 @@
 ;; R64: a lease longer than 2^40 ms is rejected on claim, renew and the idle fast path instead of wrapping its
 ;; deadline negative (instantly reclaimable by a second worker while the first can never complete).
 (def- test-r64-lease-bound () -> bool (!fs !fs-ro !io !actors !try)
-  (let* ((ddb0 (must-db (mig/disk-db-create "" "8899001122334455" (mig/DurableMemory) 0)))
-         (mr (mig/migrate-up! ddb0 nil 1700008000))
-         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
+  (let* ((repo (must-repo (mdl/mvc-repo-start-cfg (empty-mem-db "8899001122334455" 1700008000) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
          (huge 1152921504606846975)
          (idle-huge (job/job-claim-next! repo "leaseq" huge))
          (_e (job/enqueue-job! repo (must-ji "leaseq" "long" "l" "" 3 1000)))
@@ -1090,9 +1078,7 @@
 ;; R66: the immediate-job idiom (run-at = 0) must not starve abandoned leases on the test clock. A run-at before the
 ;; Writer clock is stored as the insertion time, so an expired lease is reclaimed or dead-lettered first.
 (def- test-r66-immediate-backlog-test-clock () -> bool (!fs !fs-ro !io !actors !try)
-  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff01" (mig/DurableMemory) 0)))
-         (mr (mig/migrate-up! ddb0 nil 1700009000))
-         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))))
+  (let* ((repo (must-repo (mdl/mvc-repo-start-cfg (empty-mem-db "99aabbccddeeff01" 1700009000) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))))
          ;; Both workers claim at t=1000 with lease 100 (lease-until 1100) and die.
          (_cr (job/enqueue-job! repo (must-ji "imq" "crashed" "c" "" 3 0)))
          (_po (job/enqueue-job! repo (must-ji "impq" "poison" "p" "" 1 0)))
@@ -1129,9 +1115,7 @@
 ;; R66: the same order on the stock real-UTC Writer clock (mvc-repo-start). An expired lease is reclaimed, and an
 ;; exhausted one dead-lettered, before immediate (run-at = 0) jobs enqueued after the expiry.
 (def- test-r66-immediate-backlog-real-clock () -> bool (!fs !fs-ro !io !actors !try)
-  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff02" (mig/DurableMemory) 0)))
-         (mr (mig/migrate-up! ddb0 nil 1700009100))
-         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 2 nil)))
+  (let* ((repo (must-repo (mdl/mvc-repo-start (empty-mem-db "99aabbccddeeff02" 1700009100) nil 2 nil)))
          (_cr (job/enqueue-job! repo (must-ji "rtq" "crashed" "c" "" 3 0)))
          (_po (job/enqueue-job! repo (must-ji "rtq" "poison" "p" "" 1 0)))
          ;; Both workers die holding 20 ms leases; wait on the Writer clock until both have expired.
@@ -1177,9 +1161,7 @@
 ;; now-ms + lease-ms would leave 0..DB-I61-MAX (negative or near overflow), so lease-until can never wrap negative.
 ;; The exact boundary (lease-until = DB-I61-MAX) is still accepted.
 (def- test-r66-lease-and-clock-bounds () -> bool (!fs !fs-ro !io !actors !try)
-  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff03" (mig/DurableMemory) 0)))
-         (mr (mig/migrate-up! ddb0 nil 1700009200))
-         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
+  (let* ((repo (must-repo (mdl/mvc-repo-start-cfg (empty-mem-db "99aabbccddeeff03" 1700009200) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
          (bad (list 0 -1 1099511627777 1152921504606846975 (dbt/DB-I61-MIN)))
          (idle-rej (claims-rejected-p repo "boundq" bad))
          (_e (job/enqueue-job! repo (must-ji "boundq" "b" "b" "" 3 0)))
@@ -1270,9 +1252,7 @@
 ;; R66: a job pool that could never claim fails fast. Direct job-pool-start raises for an empty or '|' queue and a
 ;; lease outside 1..2^40; app boot rejects a '|' queue and a lease outside 60..2^40 before opening anything.
 (def- test-r66-pool-config () -> bool (!fs !fs-ro !io !actors !try)
-  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff04" (mig/DurableMemory) 0)))
-         (mr (mig/migrate-up! ddb0 nil 1700009300))
-         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 1 nil)))
+  (let* ((repo (must-repo (mdl/mvc-repo-start (empty-mem-db "99aabbccddeeff04" 1700009300) nil 1 nil)))
          (direct-rej (pool-starts-rejected-p repo
                        (list (cons "" 5000) (cons "bad|q" 5000) (cons "poolq" 0) (cons "poolq" -1)
                              (cons "poolq" 1099511627777) (cons "poolq" 1152921504606846975))))

@@ -5,15 +5,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Return a non-empty environment variable value or fallback when unset or empty.
-(def env-nonempty (name fallback) !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Combine stdout and stderr from an sh command result vector.
-(def combined-out (res)
-  (cat (at res 1) (at res 2)))
+(import mt_test_helpers :only (combined-out env-nonempty sh-single-quote))
 
 ;; Print [PASS] or [FAIL] for one named check and accumulate the running failure count.
 (def chk (ok label fail) !io
@@ -38,10 +30,6 @@
            (label (cat "rejects: " (string-join args " ")))
            (f1 (chk ok (if ok label (cat label " (got rc=" (str (at r 0)) " out=" (s/trim out) ")")) fail)))
       (run-reject-cases alien (cdr cases) env-base f1))))
-
-;; Quote a string for safe single-quoted POSIX shell interpolation.
-(def sh-single-quote (val)
-  (cat "'" (s/replace-all val "'" "'\"'\"'") "'"))
 
 ;; Write a POSIX shell stub compiler that records argv lines to log-path and writes a dummy .o at --out-obj.
 (def write-stub-compiler (stub-path log-path) (!fs !exec)

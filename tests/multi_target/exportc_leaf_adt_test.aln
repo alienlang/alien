@@ -15,6 +15,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (drop-export-c-lines leaf-prefix-ok-p no-call-needle-p))
 
 ;; Report a passing check or fail on the first distinct invariant.
 (def- adt-check ((name str) (ok bool)) -> bool !io
@@ -55,34 +56,6 @@
     "(export-c \"which_direct\" which   ((n i64)) -> i64)\n"
     "(export-c \"ctrl_add1\"    add1    ((n i64)) -> i64)\n"))
 
-;; True when `sym`'s body in objdump -d output contains no `call <needle>` (the folded test); nil when `sym` never
-;; appears, so a renamed or missing symbol cannot pass vacuously.
-(def- adt-no-call-needle-p ((rows (list str)) (sym str) (needle str) (in bool)) -> bool
-  (cond
-    ((null rows) in)
-    (in (cond
-          ((s/blank-p (car rows)) t)
-          ((and (s/contains (car rows) "call") (s/contains (car rows) needle)) nil)
-          (t (adt-no-call-needle-p (cdr rows) sym needle t))))
-    ((s/ends-with (s/trim (car rows)) (cat "<" sym ">:"))
-     (adt-no-call-needle-p (cdr rows) sym needle t))
-    (t (adt-no-call-needle-p (cdr rows) sym needle nil))))
-
-;; True when the IR for `sym` reaches a `ret` before any `<rt_lib_enter>` (i.e., #267's
-;; TC-free leaf fast path). Scans only the prefix up to the first `ret`.
-(def- adt-leaf-prefix-ok-p ((rows (list str)) (sym str) (fuel i64) (in bool)) -> bool
-  (cond
-    ((or (null rows) (fx<= fuel 0)) nil)
-    (in (cond
-          ((s/contains (car rows) "<rt_lib_enter>") nil)
-          ((or (s/contains (car rows) " ret ") (s/contains (car rows) " retq")
-               (s/ends-with (s/trim (car rows)) "ret")
-               (s/ends-with (s/trim (car rows)) "retq")) t)
-          (t (adt-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) t))))
-    ((s/ends-with (s/trim (car rows)) (cat "<" sym ">:"))
-     (adt-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) t))
-    (t (adt-leaf-prefix-ok-p (cdr rows) sym (fx- fuel 1) nil))))
-
 ;; True when the IR for `sym` DOES enter the general trampoline (`call <rt_lib_enter>`)
 ;; near the prologue. Used to assert that `test_direct` still falls back today.
 (def- adt-uses-general-p ((rows (list str)) (sym str) (fuel i64) (in bool)) -> bool
@@ -98,16 +71,8 @@
 ;; Return source text without any `(export-c ...)` lines (so --emit-air-l accepts the file).
 (def- adt-strip-exports ((text str)) -> str
   (s/join-nonempty
-    (adt-filter-lines (s/split-lines text) nil)
+    (drop-export-c-lines (s/split-lines text) nil)
     "\n"))
-
-;; Drop lines whose trimmed form starts with `(export-c`.
-(def- adt-filter-lines ((lines (list str)) (acc (list str))) -> (list str)
-  (cond
-    ((null lines) (reverse acc))
-    ((s/starts-with (s/trim (car lines)) "(export-c")
-     (adt-filter-lines (cdr lines) acc))
-    (t (adt-filter-lines (cdr lines) (cons (car lines) acc)))))
 
 ;; Scan AIR-L text output for a direct `(call (sym <nm>)` substring.
 (def- adt-airl-has-call-p ((airl str) (nm str)) -> bool
@@ -142,17 +107,17 @@
             (print "[SKIP] objdump not found")
             (progn
               (adt-check "ctrl_add1 hits #267 TC-free leaf fast path"
-                (adt-leaf-prefix-ok-p rows "ctrl_add1" 100000 nil))
+                (leaf-prefix-ok-p rows "ctrl_add1" 100000 nil))
               (adt-check "which_direct (pure-fixnum control) hits #267 leaf fast path"
-                (adt-leaf-prefix-ok-p rows "which_direct" 100000 nil))
+                (leaf-prefix-ok-p rows "which_direct" 100000 nil))
               (adt-check "test_direct (ADT path) currently uses the general trampoline"
                 (adt-uses-general-p rows "test_direct" 100000 nil))
               (adt-check "test_direct body contains no `call <eval-policy>`"
-                (adt-no-call-needle-p rows "test_direct" "<eval-policy>" nil))
+                (no-call-needle-p rows "test_direct" "<eval-policy>" nil))
               (adt-check "test_direct body contains no `call <public>` / <private> / <unknown>"
-                (and (adt-no-call-needle-p rows "test_direct" "<public>" nil)
-                     (adt-no-call-needle-p rows "test_direct" "<private>" nil)
-                     (adt-no-call-needle-p rows "test_direct" "<unknown>" nil))))))
+                (and (no-call-needle-p rows "test_direct" "<public>" nil)
+                     (no-call-needle-p rows "test_direct" "<private>" nil)
+                     (no-call-needle-p rows "test_direct" "<unknown>" nil))))))
         ;; AIR-L sanity: same module WITHOUT export-c so --emit-air-l is allowed; audit that
         ;; eval-policy / public / private / unknown fully fold away from `direct`.
         (write-file airl-src

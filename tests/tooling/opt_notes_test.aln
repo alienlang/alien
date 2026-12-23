@@ -67,20 +67,6 @@
         nil)
       stub)))
 
-;; Look up string key `k` inside decoded sjson object `m`.
-(def- on-obj-get ((m any) (k str)) -> any
-  (cond
-    ((and (pairp m) (eq (car m) 'obj)) (on-alist-get (cdr m) k))
-    ((mapp m) (get m k))
-    (t nil)))
-
-;; Linear alist lookup for sjson object entries.
-(def- on-alist-get ((xs any) (k str)) -> any
-  (cond
-    ((not (pairp xs)) nil)
-    ((and (pairp (car xs)) (equal (car (car xs)) k)) (cdr (car xs)))
-    (t (on-alist-get (cdr xs) k))))
-
 ;; Parse JSON string `txt` via `lib/sjson`, failing with context `ctx` on decode error.
 (def- on-parse-json-obj ((txt str) (ctx str)) -> any !io
   (let ((r (j/decode txt)))

@@ -15,6 +15,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (exec-argv first-line parse-kv-int))
 
 ;; Executes argv via sys-exec and raises with stdout/stderr on non-zero exit.
 (def- run-ok ((argv (list str)) (label str)) -> str !exec
@@ -22,31 +24,6 @@
     (if (fx= (nth 0 r) 0)
       (nth 1 r)
       (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
-
-;; Executes argv and returns (rc stdout stderr) for checks that inspect both streams.
-(def- run-raw ((argv (list str))) -> (list any) !exec
-  (sys-exec argv ""))
-
-;; Extracts the first trimmed output line from command stdout.
-(def- first-line ((out str)) -> str
-  (let* ((t0 (s/trim out))
-         (nl (string-find t0 "\n" 0)))
-    (if (fx< nl 0) t0 (sub t0 0 nl))))
-
-;; Parses a positive integer following key= in combined command output, or -1 if absent.
-(def- parse-kv ((out str) (key str)) -> i64
-  (let ((i (string-find out key 0)))
-    (if (fx< i 0)
-      -1
-      (let* ((st (fx+ i (len key)))
-             (sp (string-find out " " st))
-             (nl (string-find out "\n" st))
-             (en (cond
-                   ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
-                   ((fx>= sp 0) sp)
-                   ((fx>= nl 0) nl)
-                   (t (len out)))))
-        (int (sub out st en))))))
 
 ;; Core portable torture source (Part 1): constructors for >= 256 KiB pointer-free leaves and
 ;; a 524 KiB pointer-bearing vec with old->young remset updates.
@@ -404,23 +381,23 @@
         (error (cat "x86-64 core parity mismatch: O1=" r1 " O2=" r2 " GC64K=" r3)) t))
     (write-file rss-aln (src-los-rss))
     (run-ok (list "./build/alien" "-O2" "--file" rss-aln "--bin" rss-bin) "compile los_rss")
-    (let* ((rr1 (run-raw (list rss-bin "--gc-size" "65536" "--gc-stats")))
+    (let* ((rr1 (exec-argv (list rss-bin "--gc-size" "65536" "--gc-stats")))
            (txt1 (cat (nth 1 rr1) "\n" (nth 2 rr1)))
-           (ok1 (parse-kv txt1 "ok="))
-           (maj (parse-kv txt1 "MAJOR="))
-           (plive (parse-kv txt1 "PEAK_LIVE="))
-           (rr2 (run-raw (list rss-bin "--gc-size" "65536" "--" "drop")))
+           (ok1 (parse-kv-int txt1 "ok="))
+           (maj (parse-kv-int txt1 "MAJOR="))
+           (plive (parse-kv-int txt1 "PEAK_LIVE="))
+           (rr2 (exec-argv (list rss-bin "--gc-size" "65536" "--" "drop")))
            (txt2 (cat (nth 1 rr2) "\n" (nth 2 rr2)))
-           (rss-kb (parse-kv txt2 "rss_kb="))
-           (rr3 (run-raw (list rss-bin "--gc-stats" "--" "mut")))
+           (rss-kb (parse-kv-int txt2 "rss_kb="))
+           (rr3 (exec-argv (list rss-bin "--gc-stats" "--" "mut")))
            (txt3 (cat (nth 1 rr3) "\n" (nth 2 rr3)))
-           (maj3 (parse-kv txt3 "MAJOR="))
-           (rr4 (run-raw (list rss-bin "--gc-stats" "--" "trans")))
+           (maj3 (parse-kv-int txt3 "MAJOR="))
+           (rr4 (exec-argv (list rss-bin "--gc-stats" "--" "trans")))
            (txt4 (cat (nth 1 rr4) "\n" (nth 2 rr4)))
-           (maj4 (parse-kv txt4 "MAJOR="))
-           (rr5 (run-raw (list "/bin/sh" "-c" "ulimit -v 360000 && exec \"$1\" -- rlim" "_" rss-bin)))
+           (maj4 (parse-kv-int txt4 "MAJOR="))
+           (rr5 (exec-argv (list "/bin/sh" "-c" "ulimit -v 360000 && exec \"$1\" -- rlim" "_" rss-bin)))
            (txt5 (cat (nth 1 rr5) "\n" (nth 2 rr5)))
-           (rlim-sum (parse-kv txt5 "sum=")))
+           (rlim-sum (parse-kv-int txt5 "sum=")))
       (if (or (not (fx= (nth 0 rr1) 0)) (not (fx= ok1 1)) (fx< maj 50) (fx<= plive 0) (fx> plive 5000000))
         (error (cat "non-moving LOS stats failed: " txt1)) t)
       (if (or (not (fx= (nth 0 rr2) 0)) (fx< rss-kb 0) (fx> rss-kb 65536))
@@ -557,7 +534,7 @@
            "  0)\n"))
     (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" exe)
             "compile pool remset reuse probe")
-    (let* ((rr (run-raw (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2"
+    (let* ((rr (exec-argv (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=2"
                               "ALIEN_PAR_WORKERS=2" exe)))
            (out (first-line (nth 1 rr))))
       (if (not (and (fx= (nth 0 rr) 0) (equal out "17994008")))
@@ -632,10 +609,10 @@
     (write-file acr-aln (cat (src-acr-part1) (src-acr-part2)))
     (run-ok (list "./build/alien" "--acr" "--lib-dir" "lib" "-O2" "--file" acr-aln "--bin" acr-bin) "compile acr_los")
     (let* ((out (first-line (run-ok (list acr-bin) "run acr_los")))
-           (lin-ok (parse-kv out "lin="))
-           (ms (parse-kv out "ms="))
-           (rss-los (parse-kv out "rss_los="))
-           (rss-hm (parse-kv out "rss_hm="))
+           (lin-ok (parse-kv-int out "lin="))
+           (ms (parse-kv-int out "ms="))
+           (rss-los (parse-kv-int out "rss_los="))
+           (rss-hm (parse-kv-int out "rss_hm="))
            (out-s (first-line (run-ok (list acr-bin "--gc-size" "65536" "--" "small") "run acr_los small"))))
       (if (or (not (s/starts-with out "ACR_OK ")) (not (fx= lin-ok 1))
               (fx< ms 0) (fx> ms 5000) (fx< rss-los 0) (fx> rss-los 98304) (fx> rss-hm 393216))
@@ -654,9 +631,7 @@
          (win-o (sh/path-join td "core_win64.obj"))
          (js (sh/path-join td "run_wasm.js"))
          (qemu (or (sh/find-qemu-aarch64)
-                   (let ((h (sh/getenv "HOME")))
-                     (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
-                       (cat h "/bin/qemu-aarch64") nil))))
+                   (safe-home-exe (list "bin/qemu-aarch64"))))
          (node-bin (sh/which "node")))
     (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" core-aln "--out-elf" a64-bin) "compile a64")
     (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--file" core-aln "--out-obj" wasi-w) "compile wasi")
@@ -839,14 +814,14 @@
            "                  \" c=\" (str (fx+ (int (car (vec-ref v6 0))) (int (car (vec-ref v6 1)))))))\n"
            "      0)))\n"))
     (run-ok (list "./build/alien" "--file" rm-src "-O2" "--bin" rm-bin) "compile remset_alt")
-    (let* ((rr (run-raw (list rm-bin "--gc-size" "65536")))
+    (let* ((rr (exec-argv (list rm-bin "--gc-size" "65536")))
            (out (first-line (nth 1 rr)))
-           (dr1 (parse-kv out "dr1="))
-           (dr2 (parse-kv out "dr2="))
-           (dr3 (parse-kv out "dr3="))
-           (dr4 (parse-kv out "dr4="))
-           (dr5 (parse-kv out "dr5="))
-           (chk (parse-kv out "c=")))
+           (dr1 (parse-kv-int out "dr1="))
+           (dr2 (parse-kv-int out "dr2="))
+           (dr3 (parse-kv-int out "dr3="))
+           (dr4 (parse-kv-int out "dr4="))
+           (dr5 (parse-kv-int out "dr5="))
+           (chk (parse-kv-int out "c=")))
       (if (not (and (fx= (nth 0 rr) 0) (fx= chk 4) (fx< dr1 1024) (fx< dr2 1024) (fx< dr3 1024) (fx< dr4 256) (fx< dr5 256)))
         (error (cat "remset_alt growth regression: rc=" (str (nth 0 rr)) " out=" out " err=" (nth 2 rr))) t)
       (print (cat "PASS remset O(1) boundedness (alt2 + alt4 + alt4-live + D=128 + D=256): " out)))
@@ -894,8 +869,8 @@
                         "if(pg>32||cap>8192||maj!==0){console.error('UNBOUNDED pg='+pg+' cap='+cap+' maj='+maj);process.exit(1);}"
                         "console.error('OK pg='+pg+' cap='+cap+' maj='+maj);"
                         "})();"))
-               (ra (run-raw (list node "--no-warnings" "-e" js w-ar-bin)))
-               (rn (run-raw (list node "--no-warnings" "-e" js w-no-bin))))
+               (ra (exec-argv (list node "--no-warnings" "-e" js w-ar-bin)))
+               (rn (exec-argv (list node "--no-warnings" "-e" js w-no-bin))))
           (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "4")
                         (fx= (nth 0 rn) 0) (equal (first-line (nth 1 rn)) "4")))
             (error (cat "remset_alt wasm32 embedded failed: ar=" (str (nth 0 ra)) "/" (first-line (nth 1 ra)) "/" (nth 2 ra)
@@ -967,7 +942,7 @@
                         "w.start(instance);const ms=Date.now()-t0;"
                         "console.error('MS='+ms);if(ms>200){process.exit(1);}"
                         "})();"))
-               (rp (run-raw (list node "--no-warnings" "-e" js p-wasm))))
+               (rp (exec-argv (list node "--no-warnings" "-e" js p-wasm))))
           (if (not (and (fx= (nth 0 rp) 0) (equal (first-line (nth 1 rp)) "4")))
             (error (cat "patho_120001 wasm32 embedded failed: rc=" (str (nth 0 rp)) " out=" (first-line (nth 1 rp)) " err=" (nth 2 rp))) t)
           (print (cat "PASS patho_120001 wasm32 --wasm-embedded (65534 live + 200k alt): " (first-line (nth 2 rp)))))))
@@ -1043,8 +1018,8 @@
     (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_drop_surv x64")
     (let* ((prlim (sh/which "prlimit"))
            (rx (if (null prlim)
-                 (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-x64 "--gc-size" "65536"))
-                 (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim "--as=8388608" b-x64 "--gc-size" "65536")))))
+                 (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-x64 "--gc-size" "65536"))
+                 (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim "--as=8388608" b-x64 "--gc-size" "65536")))))
       (if (not (and (fx= (nth 0 rx) 0) (equal (first-line (nth 1 rx)) "1")))
         (error (cat "remset_drop_surv x64 failed: rc=" (str (nth 0 rx)) " out=" (first-line (nth 1 rx)) " err=" (nth 2 rx))) t)
       (print "PASS remset randomized drop + arena dirty + post-GC survival x64 (RLIMIT_AS=8 MiB, GC64K)"))
@@ -1053,7 +1028,7 @@
     (let ((qemu (sh/which "qemu-aarch64")))
       (if (null qemu)
         (print "[SKIP] remset_drop_surv aarch64: qemu-aarch64 not found")
-        (let ((ra (run-raw (list qemu b-a64 "--gc-size" "65536"))))
+        (let ((ra (exec-argv (list qemu b-a64 "--gc-size" "65536"))))
           (if (not (and (fx= (nth 0 ra) 0) (equal (first-line (nth 1 ra)) "1")))
             (error (cat "remset_drop_surv a64 failed: rc=" (str (nth 0 ra)) " out=" (first-line (nth 1 ra)) " err=" (nth 2 ra))) t)
           (print "PASS remset randomized drop + arena dirty + post-GC survival aarch64 (qemu-aarch64, GC64K)"))))
@@ -1070,8 +1045,8 @@
                         "(async()=>{const w=new WASI({version:'preview1',args:['t'],env:{}});"
                         "const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),w.getImportObject());"
                         "w.start(instance);})();"))
-               (rwc (run-raw (list node "--no-warnings" "-e" js b-wc)))
-               (rwe (run-raw (list node "--no-warnings" "-e" js b-we))))
+               (rwc (exec-argv (list node "--no-warnings" "-e" js b-wc)))
+               (rwe (exec-argv (list node "--no-warnings" "-e" js b-we))))
           (if (not (and (fx= (nth 0 rwc) 0) (equal (first-line (nth 1 rwc)) "1")
                         (fx= (nth 0 rwe) 0) (equal (first-line (nth 1 rwe)) "1")))
             (error (cat "remset_drop_surv wasm32 failed: c=" (str (nth 0 rwc)) "/" (first-line (nth 1 rwc)) "/" (nth 2 rwc)
@@ -1111,8 +1086,8 @@
     (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_unwind_ismajor x64")
     (let* ((prlim (sh/which "prlimit"))
            (rx (if (null prlim)
-                 (run-raw (list "/usr/bin/env" "ALIEN_MAX_HEAP=4194304" b-x64 "--gc-size" "65536"))
-                 (run-raw (list prlim "--as=5242880" b-x64 "--gc-size" "65536"))))
+                 (exec-argv (list "/usr/bin/env" "ALIEN_MAX_HEAP=4194304" b-x64 "--gc-size" "65536"))
+                 (exec-argv (list prlim "--as=5242880" b-x64 "--gc-size" "65536"))))
            (ox (first-line (nth 1 rx))))
       (if (not (and (fx= (nth 0 rx) 0) (equal ox "E1=1 E2=1 BAD=0")))
         (error (cat "remset_unwind_ismajor x64 failed: rc=" (str (nth 0 rx)) " out=" ox " err=" (nth 2 rx))) t)
@@ -1122,7 +1097,7 @@
     (let ((qemu (sh/which "qemu-aarch64")))
       (if (null qemu)
         (print "[SKIP] remset_unwind_ismajor aarch64: qemu-aarch64 not found")
-        (let* ((ra (run-raw (list "/usr/bin/env" "ALIEN_MAX_HEAP=4194304" qemu b-a64 "--gc-size" "65536")))
+        (let* ((ra (exec-argv (list "/usr/bin/env" "ALIEN_MAX_HEAP=4194304" qemu b-a64 "--gc-size" "65536")))
                (oa (first-line (nth 1 ra))))
           (if (not (and (fx= (nth 0 ra) 0) (equal oa "E1=1 E2=1 BAD=0")))
             (error (cat "remset_unwind_ismajor a64 failed: rc=" (str (nth 0 ra)) " out=" oa " err=" (nth 2 ra))) t)
@@ -1173,14 +1148,14 @@
     (if (null prlim)
       (print "[SKIP] remset_clean_oom x64: prlimit not found")
       (let* ((run1 (lambda ((as str) (md str))
-                     (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
+                     (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
                                     as b-x64 "--gc-size" "65536" "--" md))))
              (rb (run1 "--as=8388608" "base")) (ro (run1 "--as=8388608" "oom"))
              (rrb (run1 "--as=5242880" "rb")) (rro (run1 "--as=5242880" "ro"))
-             (mb (parse-kv (cat (nth 1 rb) "\n" (nth 2 rb)) "MAJOR="))
-             (mo (parse-kv (cat (nth 1 ro) "\n" (nth 2 ro)) "MAJOR="))
-             (mrb (parse-kv (cat (nth 1 rrb) "\n" (nth 2 rrb)) "MAJOR="))
-             (mro (parse-kv (cat (nth 1 rro) "\n" (nth 2 rro)) "MAJOR=")))
+             (mb (parse-kv-int (cat (nth 1 rb) "\n" (nth 2 rb)) "MAJOR="))
+             (mo (parse-kv-int (cat (nth 1 ro) "\n" (nth 2 ro)) "MAJOR="))
+             (mrb (parse-kv-int (cat (nth 1 rrb) "\n" (nth 2 rrb)) "MAJOR="))
+             (mro (parse-kv-int (cat (nth 1 rro) "\n" (nth 2 rro)) "MAJOR=")))
         (if (not (and (fx= (nth 0 rb) 0) (fx= (nth 0 ro) 0)
                       (fx= (nth 0 rrb) 0) (fx= (nth 0 rro) 0)
                       (equal (first-line (nth 1 rb)) "OK 1 200 1")
@@ -1198,13 +1173,13 @@
     (if (null qemu)
       (print "[SKIP] remset_clean_oom a64: qemu-aarch64 not found")
       (let* ((runa (lambda ((md str))
-                     (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1"
+                     (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1"
                                     "QEMU_RESERVED_VA=0x2000000"
                                     "QEMU_STACK_SIZE=1048576"
                                     qemu b-a64 "--gc-size" "65536" "--" md))))
              (rab (runa "base")) (rao (runa "oom"))
-             (mab (parse-kv (cat (nth 1 rab) "\n" (nth 2 rab)) "MAJOR="))
-             (mao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR=")))
+             (mab (parse-kv-int (cat (nth 1 rab) "\n" (nth 2 rab)) "MAJOR="))
+             (mao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR=")))
         (if (not (and (fx= (nth 0 rab) 0) (fx= (nth 0 rao) 0)
                       (equal (first-line (nth 1 rab)) "OK 1 200 1")
                       (equal (first-line (nth 1 rao)) "OK 1 200 1")
@@ -1249,7 +1224,7 @@
             "compile remset_los2 x64")
     (if (null prlim)
       (print "[SKIP] remset_los2 x64: prlimit not found")
-      (let* ((rx (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
+      (let* ((rx (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
                                 "--as=20971520" b-x64 "--gc-size" "1048576")))
              (ox (first-line (nth 1 rx))))
         (if (not (and (fx= (nth 0 rx) 0) (equal ox "BAD=0")))
@@ -1296,13 +1271,13 @@
     (if (null prlim)
       (print "[SKIP] remset_alloc_churn x64: prlimit not found")
       (let* ((run1 (lambda ((md str))
-                     (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
+                     (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" prlim
                                     "--as=8388608" b-x64 "--gc-size" "65536" "--" md))))
              (ral (run1 "al")) (rao (run1 "ao"))
-             (mal (parse-kv (cat (nth 1 ral) "\n" (nth 2 ral)) "MAJOR="))
-             (mao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR="))
-             (nal (parse-kv (cat (nth 1 ral) "\n" (nth 2 ral)) "MINOR="))
-             (nao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MINOR=")))
+             (mal (parse-kv-int (cat (nth 1 ral) "\n" (nth 2 ral)) "MAJOR="))
+             (mao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR="))
+             (nal (parse-kv-int (cat (nth 1 ral) "\n" (nth 2 ral)) "MINOR="))
+             (nao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MINOR=")))
         (if (not (and (fx= (nth 0 ral) 0) (fx= (nth 0 rao) 0)
                       (equal (first-line (nth 1 ral)) "OK 1 0 1")
                       (equal (first-line (nth 1 rao)) "OK 1 0 1")
@@ -1383,7 +1358,7 @@
     (if (null prlim)
       (print "[SKIP] remset_par x64: prlimit not found")
       (let* ((run1 (lambda ((as str) (md str))
-                     (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1"
+                     (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1"
                                     "ALIEN_POOL_MAX_WORKERS=1"
                                     "ALIEN_PAR_WORKERS=1" prlim as
                                     b-x64 "--gc-size" "65536" "--" md))))
@@ -1391,11 +1366,11 @@
              (rb (run1 "--as=8388608" "base"))
              (ro (run1 "--as=8388608" "oom"))
              (rao (run1 "--as=8388608" "ao"))
-             (mu (parse-kv (cat (nth 1 ru) "\n" (nth 2 ru)) "MAJOR="))
-             (mb (parse-kv (cat (nth 1 rb) "\n" (nth 2 rb)) "MAJOR="))
-             (mo (parse-kv (cat (nth 1 ro) "\n" (nth 2 ro)) "MAJOR="))
-             (mao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR="))
-             (nao (parse-kv (cat (nth 1 rao) "\n" (nth 2 rao)) "MINOR=")))
+             (mu (parse-kv-int (cat (nth 1 ru) "\n" (nth 2 ru)) "MAJOR="))
+             (mb (parse-kv-int (cat (nth 1 rb) "\n" (nth 2 rb)) "MAJOR="))
+             (mo (parse-kv-int (cat (nth 1 ro) "\n" (nth 2 ro)) "MAJOR="))
+             (mao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MAJOR="))
+             (nao (parse-kv-int (cat (nth 1 rao) "\n" (nth 2 rao)) "MINOR=")))
         (if (not (and (fx= (nth 0 ru) 0) (fx>= mu 1)
                       (equal (first-line (nth 1 ru)) "P=10 E1=1 E2=1 BAD=0")))
           (error (cat "remset_par unwind failed: rc=" (str (nth 0 ru))
@@ -1443,9 +1418,9 @@
            "               (fx+ (run-k 16 100000) (fx+ (run-k 100 100000) (fx+ (run-k 1000 100000) (run-k 10000 100000)))))))\n"
            "    (print (str ok)) 0))\n"))
     (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-x64) "compile remset_queue x64")
-    (let* ((rx (run-raw (list b-x64 "--gc-size" "65536")))
+    (let* ((rx (exec-argv (list b-x64 "--gc-size" "65536")))
            (t0 (sys-time-ns))
-           (rw (run-raw (list b-x64 "--" "wall")))
+           (rw (exec-argv (list b-x64 "--" "wall")))
            (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
       (if (not (and (fx= (nth 0 rx) 0) (equal (first-line (nth 1 rx)) "4")
                     (fx= (nth 0 rw) 0) (equal (first-line (nth 1 rw)) "1")))
@@ -1459,7 +1434,7 @@
     (let ((qemu (sh/which "qemu-aarch64")))
       (if (null qemu)
         (print "[SKIP] remset_queue aarch64: qemu-aarch64 not found")
-        (let* ((ra (run-raw (list qemu b-a64 "--gc-size" "65536")))
+        (let* ((ra (exec-argv (list qemu b-a64 "--gc-size" "65536")))
                (oa (first-line (nth 1 ra))))
           (if (not (and (fx= (nth 0 ra) 0) (equal oa "4")))
             (error (cat "remset_queue a64 failed: rc=" (str (nth 0 ra)) " out=" oa " err=" (nth 2 ra))) t)
@@ -1475,8 +1450,8 @@
                         "(async()=>{const w=new WASI({version:'preview1',args:['t'],env:{}});"
                         "const {instance}=await WebAssembly.instantiate(fs.readFileSync(process.argv[1]),w.getImportObject());"
                         "w.start(instance);})();"))
-               (rw (run-raw (list node "--no-warnings" "-e" js b-w)))
-               (rwc (run-raw (list node "--no-warnings" "-e" js b-wc))))
+               (rw (exec-argv (list node "--no-warnings" "-e" js b-w)))
+               (rwc (exec-argv (list node "--no-warnings" "-e" js b-wc))))
           (if (not (and (fx= (nth 0 rw) 0) (equal (first-line (nth 1 rw)) "4")
                         (fx= (nth 0 rwc) 0) (equal (first-line (nth 1 rwc)) "4")))
             (error (cat "remset_queue wasm32 failed: w=" (str (nth 0 rw)) "/" (first-line (nth 1 rw))
@@ -1497,8 +1472,8 @@
     (run-ok (list "./build/alien" "--file" src "-O2" "--verify-ir" "--bin" b-o2) "compile alw x64 -O2")
     (let* ((o1 (run-ok (list b-o1) "run alw x64 -O1"))
            (o2 (run-ok (list b-o2) "run alw x64 -O2"))
-           (g64r (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-o2 "--gc-size" "65536")))
-           (ab (parse-kv (cat (nth 1 g64r) (nth 2 g64r)) "ALLOC_BYTES=")))
+           (g64r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" b-o2 "--gc-size" "65536")))
+           (ab (parse-kv-int (cat (nth 1 g64r) (nth 2 g64r)) "ALLOC_BYTES=")))
       (if (not (and (fx= (nth 0 g64r) 0) (equal (first-line o1) want) (equal (first-line o2) want) (equal (first-line (nth 1 g64r)) want)))
         (error (cat "alw x64 mismatch: o1=" (first-line o1) " o2=" (first-line o2) " g64=" (first-line (nth 1 g64r)))) t)
       (if (or (fx<= ab 0) (fx>= ab 30000000))
@@ -1509,8 +1484,8 @@
     (let ((qemu (sh/which "qemu-aarch64")))
       (if (null qemu)
         (print "[SKIP] arena_los_vec_writable aarch64: qemu-aarch64 not found")
-        (let* ((gar (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" qemu b-a64 "--gc-size" "65536")))
-               (aba (parse-kv (cat (nth 1 gar) (nth 2 gar)) "ALLOC_BYTES=")))
+        (let* ((gar (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" qemu b-a64 "--gc-size" "65536")))
+               (aba (parse-kv-int (cat (nth 1 gar) (nth 2 gar)) "ALLOC_BYTES=")))
           (if (not (and (fx= (nth 0 gar) 0) (equal (first-line (nth 1 gar)) want)))
             (error (cat "alw a64 mismatch: " (first-line (nth 1 gar)))) t)
           (if (or (fx<= aba 0) (fx>= aba 30000000))
@@ -1583,7 +1558,7 @@
              "         (ans (int (cdr (recv-timeout 5000)))))\n"
              "    (print (cat (str moved-rem) \" \" (str ans))) 0))\n"))
       (run-ok (list "./build/alien" "--acr" "--lib-dir" "lib" "--file" acr-mv-src "-O2" "--bin" acr-mv-bin) "compile acr_arena_mv")
-      (let* ((r (run-raw (list "/usr/bin/env" "ALIEN_GC_STATS=1" acr-mv-bin "--gc-size" "65536")))
+      (let* ((r (exec-argv (list "/usr/bin/env" "ALIEN_GC_STATS=1" acr-mv-bin "--gc-size" "65536")))
              (out (first-line (nth 1 r))))
         (if (not (and (fx= (nth 0 r) 0) (equal out "0 102462")))
           (error (cat "acr_arena_mv mismatch: rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r))) t))
@@ -1642,7 +1617,7 @@
                       "const v=Number(e.verify());if(v!==1000000)throw new Error('verify='+v);}"
                       "(async()=>{await run(process.argv[1],true);await run(process.argv[2],false);"
                       "console.log('WASM_LIB_OOM_OK');})().catch(err=>{console.error(err);process.exit(1);});"))
-             (r (run-raw (list node "--no-warnings" "-e" js wnoeh weh))))
+             (r (exec-argv (list node "--no-warnings" "-e" js wnoeh weh))))
         (if (not (and (fx= (nth 0 r) 0) (equal (first-line (nth 1 r)) "WASM_LIB_OOM_OK")))
           (error (cat "wasm_lib_oom recovery failed: rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))) t)
         (print "PASS Wasm32 --lib OOM recovery (--wasm-compact --wasm-no-eh + Wasm EH): is-major=1 preserved, verify=1000000")))
@@ -1661,7 +1636,7 @@
       (if (fx< (string-find mir "rt_w1s_rem_compact" 0) 0)
         (error "map_keys_remset failed to retain rt_w1s_rem_compact via rem-mut-p") t))
     (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" msrc "--bin" mbin) "compile map_keys_remset")
-    (let* ((rm (run-raw (list mbin "--gc-size" "65536")))
+    (let* ((rm (exec-argv (list mbin "--gc-size" "65536")))
            (om (first-line (nth 1 rm))))
       (if (not (and (fx= (nth 0 rm) 0) (equal om "20000")))
         (error (cat "map_keys_remset run failed: rc=" (str (nth 0 rm)) " out=" om " err=" (nth 2 rm))) t)
