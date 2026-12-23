@@ -177,7 +177,7 @@
     (if (fx> (len ge) 0)
       ge
       (let* ((o (cat tmp "/" tag))
-             (spv (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" tmp "/spv_gen")))
+             (spv (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" tmp "/spv_gen")))
              (e1 (p10-cc-one cc "-std=c99" spv "ext/ml/rt_vulkan_ops.c" (cat o "_ops99.o")))
              (e2 (p10-cc-one cc "-std=c99" spv "ext/ml/rt_vulkan_dispatch.c" (cat o "_disp99.o")))
              (e3 (p10-cc-one cc "-std=c99" (cons "-D__ANDROID__" spv) "ext/ml/rt_vulkan_ops.c" (cat o "_ops_and.o")))
@@ -226,19 +226,25 @@
          (gr (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
                             "--out-dir" gen-dir "--only" "vulkan-spirv")))
          (spv-o (cat gen-dir "/vulkan_spirv_leaves.o"))
+         (vkops-o (cat gen-dir "/rt_vulkan_ops_leaves.o"))
          (neon-o (cat gen-dir "/rt_neon_leaves.o"))
          (lr (if (fx= (nth 0 gr) 0)
                (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                               "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
                               "--out" spv-o "--alien" al "--verifier" vf))
                gr))
-         (nr (if (fx= (nth 0 lr) 0)
+         (vkr (if (fx= (nth 0 lr) 0)
+                (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto"
+                               "--visibility" "hidden" "--out" vkops-o "--alien" al "--verifier" vf))
+                lr))
+         (nr (if (fx= (nth 0 vkr) 0)
                (p10-run (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                               "--src" "ext/ml/kernels/rt_neon_leaves.aln" "--quoted-def" "auto"
                               "--visibility" "hidden" "--out" neon-o "--alien" al "--verifier" vf))
-               lr))
+               vkr))
          (fl (list "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                   "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                   "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
                    (cat "-I" gen-dir) "-I." "-Iext/ml"))
          (da (if (fx= (nth 0 nr) 0)
                (p10-run (list al "-O2" "--caps" "io,fs,ffi" "--lib-dir" "tests/ml/fixtures"
@@ -256,7 +262,7 @@
               (p10-run (append (list cc "-std=c99") fl (list "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (cat tmp "/p10disp.o"))))
               o))
          (l (if (and (fx= (nth 0 da) 0) (fx= (nth 0 d) 0) (fx= (nth 0 o) 0) (fx= (nth 0 p) 0))
-              (p10-run (list cc (cat tmp "/p10drv_aln.o") (cat tmp "/p10drv.o") (cat tmp "/p10ops.o") (cat tmp "/p10disp.o") spv-o neon-o "-o" exe "-ldl" "-lm" "-pthread"))
+              (p10-run (list cc (cat tmp "/p10drv_aln.o") (cat tmp "/p10drv.o") (cat tmp "/p10ops.o") (cat tmp "/p10disp.o") spv-o vkops-o neon-o "-o" exe "-ldl" "-lm" "-pthread"))
               (list 1 "" ""))))
     (if (fx= (nth 0 l) 0)
       ""
