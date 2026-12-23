@@ -2867,18 +2867,16 @@
               (xa-be-x64-mt-sbad-walk-m iv (fx+ i 1) n (car nx) (cdr nx) (fx= op 2) sb1))))))))
 
 ;; Post-emit x86-64 MIR code-size diet sharing one `r11` CFG state across `pack-nil`, `shrink-tag-test`, and `hoist-imm`.
-;; Deep diet (`deep-p = t`) runs on `-Os`/per-fn `"opt-size"`/cold `-O2` `rt_*`/`-O1` `rt_*`; `--compiler-host` (`deep-p = 'host`)
-;; runs `hoist-imm-stores-st` + `merge-tails` + `dedup-cold-stubs`; `-O2`/hot `-O2` `rt_*` (`deep-p = nil`) keep fast reload/dedup.
+;; Deep diet (`deep-p = t`) runs on `-Os`/per-fn `"opt-size"`/cold `-O2` `rt_*`/`-O1` `rt_*`; `-O2`/hot `-O2` `rt_*`
+;; (`deep-p = nil`) keep fast reload/dedup.
 ;; Skips `.Lmt_` label synthesis in `rt_*` routines (`[0-9A-Za-z_]+` template label grammar).
 (def xa-be-x64-diet-post (ir deep-p sr-p r11s)
-  (let* ((ir3 (cond
-                ((eq deep-p 'host) (car (xa-be-x64-hoist-imm-stores-st ir r11s)))
-                (deep-p
-                 (let* ((r1 (xa-be-x64-shrink-tag-test-st ir sr-p r11s))
-                        (ir2a (xa-be-x64-fwd-stack-reload (car r1)))
-                        (ir2 (xa-be-x64-cse-imm-regs ir2a)))
-                   (car (xa-be-x64-hoist-imm-stores-st ir2 (cdr r1)))))
-                (t (xa-be-x64-fwd-stack-reload ir))))
+  (let* ((ir3 (if deep-p
+                (let* ((r1 (xa-be-x64-shrink-tag-test-st ir sr-p r11s))
+                       (ir2a (xa-be-x64-fwd-stack-reload (car r1)))
+                       (ir2 (xa-be-x64-cse-imm-regs ir2a)))
+                  (car (xa-be-x64-hoist-imm-stores-st ir2 (cdr r1))))
+                (xa-be-x64-fwd-stack-reload ir)))
          (need-dt (and (pairp ir3) (fx= (car (car ir3)) 0) (xa-be-x64-dtl-len-ge-p ir3 40)
                        (or deep-p (xa-be-x64-csb-has2-p ir3 nil nil 0))))
          (safe-dt (and need-dt (not (xa-be-x64-dtl-unsafe-ir-p ir3))))
