@@ -1,8 +1,8 @@
 ;;; AlienTouch Android host Typed Alien-S zero-GC leaf module (`ext/touch/android/am_android_leaf_s.aln`).
 ;;; Owns the pure wire codecs, Q4/LazyList geometry, prop admission, AMBP Pass-1 wire decode, gesture
 ;;; classification, UTF-16 byte counting, Wave 3 prop / viewport / receipt policies, the LongTable rehash kernel, the
-;;; host event admission / AMEV argument routing and the host turn (measure round / patch gate), commit epoch and
-;;; patch commit / recovery outcome verdicts formerly duplicated in the Android Java host. Compiled via
+;;; host event admission / AMEV argument routing and the host turn (measure round / patch gate), commit epoch,
+;;; patch commit / recovery outcome and event settle verdicts formerly duplicated in the Android Java host. Compiled via
 ;;; `build/alien --alien-s --hidden -O2 --verify-ir --out-obj` for x86-64/AArch64 Linux & Android ELF64 and
 ;;; reached only through the thin JNI wrappers in `am_android_leaf_jni.c`, which is generated (never checked in) by
 ;;; `ext/touch/android/gen_android_leaf_jni.aln`.
@@ -352,6 +352,73 @@
                                                             (if (> st 0) 512 0))
                                         0)))))))
 
+;; 1 iff host fact word fl of settle kind k only carries the bits that kind takes: the kind byte and 256
+;; (closed) always, 512 / 1024 for TEXT_CHANGE (never both), 512 for TOGGLE, 2048 / 4096 and the node kind byte at
+;; bit 16 for SCROLL, 512 / 4096 for TEXT_SUBMIT.
+(def am_and_s_settle_ok ((k i64) (fl i64)) -> i64
+  (let ((m i64 (cond ((= k 4) 1536) ((= k 5) 512) ((= k 6) 16717824) ((= k 10) 4608) (t 0))))
+    (return (if (and (= (bit-and fl (bit-not (bit-or m 511))) 0) (or (!= k 4) (!= (bit-and fl 1536) 1536))) 1 0))))
+
+;; TEXT_CHANGE settle actions (AlienTouchHost.sendTextChange): after a rollover reset turn (1024) restore on any
+;; non-OK status; an undispatched edit (512) restores on STALE_EVENT / INVALID; a dispatched one does nothing once
+;; closed, records (1) its rev on a live TEXT_FIELD commit and acks (2) it unless a newer rev cx > x is committed, and
+;; restores (4) on any failure.
+(def am_and_s_settle_text ((fl i64) (st i64) (live i64) (ck i64) (cx i64) (x i64)) -> i64
+  (cond ((!= (bit-and fl 1024) 0) (return (if (!= st 0) 4 0)))
+        ((!= (bit-and fl 512) 0) (return (if (or (= st -102) (= st -1)) 4 0)))
+        ((!= (bit-and fl 256) 0) (return 0))
+        ((< st 0) (return 4))
+        ((and (= st 0) (= live 1) (= ck 6)) (return (if (<= cx x) 3 1)))
+        (t (return 0))))
+
+;; SCROLL settle actions (AlienTouchHost.sendScroll) for node kind nk, track-kept bit kept and pending bit pend: none
+;; once closed; an OK sample of the same live node kind and scroll gen x (cx) with its track kept records (1) its
+;; sequence and on a SCROLL_VIEW with a pending sample acks (2) it; a failure restores (4) a live kept track.
+(def am_and_s_settle_scroll ((fl i64) (st i64) (live i64) (ck i64) (cx i64) (x i64)) -> i64
+  (let ((nk i64 (bit-and (shr fl 16) 255)) (kept i64 (if (!= (bit-and fl 2048) 0) 1 0))
+        (pend i64 (if (!= (bit-and fl 4096) 0) 1 0)))
+    (cond ((!= (bit-and fl 256) 0) (return 0))
+          ((= st 0)
+           (return (if (and (= live 1) (= ck nk) (= cx x) (= kept 1)) (if (and (= nk 8) (= pend 1)) 3 1) 0)))
+          ((< st 0) (return (if (and (= live 1) (= kept 1)) 4 0)))
+          (t (return 0)))))
+
+;; TOGGLE / TEXT_SUBMIT / INSETS / DEEP_LINK settle actions of kind k. TOGGLE: an undispatched one (512) restores (4)
+;; on STALE_EVENT; a dispatched one, unless closed, restores on any failure or a live committed TOGGLE whose checked
+;; state cx differs from x. TEXT_SUBMIT: an undispatched one restores on STALE_EVENT, one without a TEXT_CHANGE
+;; binding (4096) on its tap's failure. INSETS: an OK unclosed turn commits (1) the tuple, an app trap (OVERFLOW
+;; -2 through OOM -7, closed or not) faults (8) its env gen. DEEP_LINK: unless closed, OK retires (1) the head and an
+;; app trap drops (8) it. Other kinds: no action.
+(def am_and_s_settle_misc ((k i64) (fl i64) (st i64) (live i64) (ck i64) (cx i64) (x i64)) -> i64
+  (let ((cl i64 (if (!= (bit-and fl 256) 0) 1 0)) (nd i64 (if (!= (bit-and fl 512) 0) 1 0))
+        (trap i64 (if (and (<= st -2) (>= st -7)) 1 0)))
+    (cond ((= k 5)
+           (return (cond ((= nd 1) (if (= st -102) 4 0)) ((= cl 1) 0) ((< st 0) 4)
+                         ((and (= st 0) (= live 1) (= ck 10) (!= cx x)) 4) (t 0))))
+          ((= k 10)
+           (return (cond ((= nd 1) (if (= st -102) 4 0))
+                         ((and (= (bit-and fl 4096) 0) (< st 0)) 4) (t 0))))
+          ((= k 13) (return (cond ((and (= st 0) (= cl 0)) 1) ((= trap 1) 8) (t 0))))
+          ((= k 14) (return (cond ((= cl 1) 0) ((= st 0) 1) ((= trap 1) 8) (t 0))))
+          (t (return 0)))))
+
+;; Host event settle verdict (AlienTouchHost.settle) of event kind fl & 255 whose turn returned st (a Java int), for
+;; committed view epoch ve vs the event's origin epoch, the committed node kind ck (-1 absent) and its scroll gen /
+;; text rev / checked state cx vs the event's x; fl also carries 256 closed, 512 undispatched (st = the admission
+;; status), 1024 rollover reset turn, 2048 scroll track kept, 4096 scroll sample pending / submit TEXT_CHANGE
+;; bound and the SCROLL node kind at bit 16. Returns actions << 32 | the int32 status to return (st, or
+;; STALE_EVENT -102 after an OK rollover reset turn); actions: 1 record, 2 ack, 4 restore the widget, 8 app-trap fault,
+;; and 1024 (valid) on every verdict, so a stale prebuilt leaf predating op 27 (0) is rejected. Bits a kind does not
+;; take fail closed to INVALID (-1) with no other action.
+(def am_and_s_settle ((fl i64) (st0 i64) (ve i64) (origin i64) (ck i64) (cx i64) (x i64)) -> i64
+  (let ((k i64 (bit-and fl 255)) (st i64 (call-leaf am_and_s_w32 st0)) (live i64 (if (= ve origin) 1 0)))
+    (if (= (call-leaf am_and_s_settle_ok k fl) 0) (return (call-leaf am_and_s_tv 1024 -1)))
+    (if (= k 4)
+      (return (call-leaf am_and_s_tv (bit-or 1024 (call-leaf am_and_s_settle_text fl st live ck cx x))
+                         (if (and (!= (bit-and fl 1024) 0) (= st 0)) -102 st))))
+    (if (= k 6) (return (call-leaf am_and_s_tv (bit-or 1024 (call-leaf am_and_s_settle_scroll fl st live ck cx x)) st)))
+    (return (call-leaf am_and_s_tv (bit-or 1024 (call-leaf am_and_s_settle_misc k fl st live ck cx x)) st))))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -387,6 +454,7 @@
   (if (= op 24) (return (call-leaf am_and_s_turn a b c d e f g)))
   (if (= op 25) (return (call-leaf am_and_s_epoch a b c d)))
   (if (= op 26) (return (call-leaf am_and_s_commit a b c d e)))
+  (if (= op 27) (return (call-leaf am_and_s_settle a b c d e f g)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice

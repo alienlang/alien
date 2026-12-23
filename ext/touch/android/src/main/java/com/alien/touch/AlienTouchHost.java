@@ -79,6 +79,9 @@ public final class AlienTouchHost implements AutoCloseable {
         if (((AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, 0L, 0L) >> 32) & 1024L) == 0L) {
             throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_COMMIT (op 26)");
         }
+        if (((AlienJniBridge.leaf(AlienJniBridge.LEAF_SETTLE, 0L, 0L) >> 32) & 1024L) == 0L) {
+            throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_SETTLE (op 27)");
+        }
         this.instanceGen = NEXT_INSTANCE_GEN.getAndIncrement();
         this.deepLinkQueue = new AlienDeepLinkQueue(this.instanceGen, null);
         this.ownerThread = Thread.currentThread();
@@ -299,13 +302,13 @@ public final class AlienTouchHost implements AutoCloseable {
             reconciler.getCommittedFrameSeq(), flags, 0L, displayScaleQ4, widthQ4, heightQ4,
             safeTopQ4, safeBotQ4, safeLeftQ4, safeRightQ4, keyboardBotQ4, gen);
         int status = runTurnAtScaleSlice(scratchAmev, amevLen, displayScaleQ4, gen);
-        if (status == AmProtocol.AM_OK && !closed) {
+        long a = settle(AmProtocol.EV_INSETS, status, 0L, 0L, 0L, 0L) >> 32;
+        if ((a & 1L) != 0L) {
             AlienInsetsTracker.Env committed = insetsTracker.commitTuple();
             insetsTracker.clearFaultedEnv();
             recordCommittedViewport(committed.measureEnvGen, displayScaleQ4, widthQ4, heightQ4, safeTopQ4, safeBotQ4);
-        } else if (isDeterministicAppTrap(status)) {
-            insetsTracker.markEnvGenFaulted(activeCodeEpoch, gen);
         }
+        if ((a & 8L) != 0L) insetsTracker.markEnvGenFaulted(activeCodeEpoch, gen);
         return status;
     }
 
@@ -316,9 +319,18 @@ public final class AlienTouchHost implements AutoCloseable {
             displayScaleQ4, gen, committedMeasureEnvGen, bump, 0L);
     }
 
-    /** OVERFLOW (-2), DIV_ZERO, SHIFT, FUEL, STACK through OOM (-7): deterministic traps of the app itself. */
-    private static boolean isDeterministicAppTrap(int s) {
-        return s <= AmProtocol.AM_ERR_OVERFLOW && s >= AmProtocol.AM_ERR_OOM;
+    /** am_and_s_settle verdict (actions << 32 | the status to return) of event kind once its turn returned st: x is
+     *  its scroll gen, text rev or checked state, bits its host facts. A stale prebuilt leaf (no bit 1024) throws. */
+    private long settle(int kind, int st, long origin, long nodeId, long x, long bits) {
+        AlienViewReconciler.ShadowNode c = reconciler.getCommittedNode(nodeId);
+        long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_SETTLE, kind | (closed ? 256L : 0L) | bits, st,
+            reconciler.getCommittedViewEpoch(), origin, (c == null) ? -1L : c.kind, (c == null) ? 0L
+            : (kind == AmProtocol.EV_SCROLL) ? c.scrollGen : (kind == AmProtocol.EV_TOGGLE) ? (c.checked ? 1L : 0L)
+            : c.textRev, x);
+        if ((v & (1024L << 32)) == 0L) {
+            throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_SETTLE (op 27)");
+        }
+        return v;
     }
 
     /* Event admission and AMEV argument routing run in am_and_s_ev (am_android_leaf_s.aln). Java only gathers the
@@ -420,8 +432,9 @@ public final class AlienTouchHost implements AutoCloseable {
         if (head == null) return AmProtocol.AM_OK;
         int rc = admit(AmProtocol.EV_DEEP_LINK, 0L, 0L, head.codeEpoch, 0L, 0L, 0L, 0L, 0L, null);
         if (rc == AmProtocol.AM_OK) rc = dispatchAdmitted(AmProtocol.EV_DEEP_LINK, head.route);
-        if (rc == AmProtocol.AM_OK && !closed) deepLinkQueue.retireHead(head.ingressId);
-        else if (isDeterministicAppTrap(rc) && !closed) deepLinkQueue.dropFaultedHead(head.ingressId);
+        long a = settle(AmProtocol.EV_DEEP_LINK, rc, 0L, 0L, 0L, 0L) >> 32;
+        if ((a & 1L) != 0L) deepLinkQueue.retireHead(head.ingressId);
+        if ((a & 8L) != 0L) deepLinkQueue.dropFaultedHead(head.ingressId);
         return rc;
     }
 
@@ -473,24 +486,16 @@ public final class AlienTouchHost implements AutoCloseable {
         track.hasPendingScroll = true;
         evOut[8] = nextSeq; /* the sample sequence rides as the AMEV auxSeq */
         int status = dispatchAdmitted(AmProtocol.EV_SCROLL, null);
-        if (closed) return status;
-        if (status == AmProtocol.AM_OK) {
-            AlienViewReconciler.ShadowNode committed = reconciler.getCommittedNode(nodeId);
-            if (reconciler.getCommittedViewEpoch() == originViewEpoch && committed != null
-                    && committed.kind == node.kind && committed.scrollGen == originScrollGen
-                    && scrollTracks.get(nodeId) == track) {
-                track.lastSampleSeq = nextSeq;
-                if (node.kind == AmProtocol.VIEW_SCROLL_VIEW && track.hasPendingScroll) {
-                    track.hasPendingScroll = false;
-                    track.committedLogicalScrollYQ4 = scrollYQ4;
-                    backend.ackScroll(nodeId, originScrollGen, nextSeq, scrollYQ4);
-                }
-            }
-        } else if (status < 0 && reconciler.getCommittedViewEpoch() == originViewEpoch
-                && scrollTracks.get(nodeId) == track) {
-            /* Retain pendingLogicalScroll across aborts while restoring widget to last committed scroll offset. */
-            backend.restoreCommittedScroll(nodeId, track.committedLogicalScrollYQ4);
+        long a = settle(AmProtocol.EV_SCROLL, status, originViewEpoch, nodeId, originScrollGen, (long) node.kind << 16
+            | (scrollTracks.get(nodeId) == track ? 2048L : 0L) | (track.hasPendingScroll ? 4096L : 0L)) >> 32;
+        if ((a & 1L) != 0L) track.lastSampleSeq = nextSeq;
+        if ((a & 2L) != 0L) {
+            track.hasPendingScroll = false;
+            track.committedLogicalScrollYQ4 = scrollYQ4;
+            backend.ackScroll(nodeId, originScrollGen, nextSeq, scrollYQ4);
         }
+        /* Retain pendingLogicalScroll across aborts while restoring widget to last committed scroll offset. */
+        if ((a & 4L) != 0L) backend.restoreCommittedScroll(nodeId, track.committedLogicalScrollYQ4);
         return status;
     }
 
@@ -540,67 +545,46 @@ public final class AlienTouchHost implements AutoCloseable {
         String textStr = (newText != null) ? newText : "";
         long nextRev = (getMaxTextRev(nodeId) + 2L) & ~1L;
         int g = admit(AmProtocol.EV_TEXT_CHANGE, nodeId, handlerId, originViewEpoch, nextRev, 0L, 0L, 0L, 0L, textStr);
-        if (g == 1) { /* text rev rollover: request a reset turn and report the edit stale */
+        int status = (g == AmProtocol.AM_OK) ? dispatchAdmitted(AmProtocol.EV_TEXT_CHANGE, textStr) : g;
+        if (g == 1) { /* text rev rollover: request a reset turn, then report the edit stale */
             int rLen = AmProtocol.encodeEmptyAmevInto(scratchAmev, reconciler.getCommittedViewEpoch(),
                 reconciler.getCommittedFrameSeq(), AmProtocol.AM_EV_FLAG_REQUEST_RESET);
-            int rrc = runTurnAtScaleSlice(scratchAmev, rLen, committedScaleQ4, hostMeasureEnvGen);
-            if (rrc != AmProtocol.AM_OK) { restoreWidgetText(nodeId); return rrc; }
-            return AmProtocol.AM_ERR_STALE_EVENT;
+            status = runTurnAtScaleSlice(scratchAmev, rLen, committedScaleQ4, hostMeasureEnvGen);
         }
-        if (g == AmProtocol.AM_ERR_STALE_EVENT || g == AmProtocol.AM_ERR_INVALID) restoreWidgetText(nodeId);
-        if (g != AmProtocol.AM_OK) return g;
-        int status = dispatchAdmitted(AmProtocol.EV_TEXT_CHANGE, textStr);
-        if (closed) return status;
-        if (status == AmProtocol.AM_OK) {
+        long v = settle(AmProtocol.EV_TEXT_CHANGE, status, originViewEpoch, nodeId, nextRev, (g == 1) ? 1024L
+            : (g != AmProtocol.AM_OK) ? 512L : 0L), a = v >> 32;
+        if ((a & 1L) != 0L) textMaxRevByNode.put(nodeId, Math.max(getMaxTextRev(nodeId), nextRev));
+        if ((a & 2L) != 0L) {
             AlienViewReconciler.ShadowNode committed = reconciler.getCommittedNode(nodeId);
-            if (reconciler.getCommittedViewEpoch() == originViewEpoch
-                    && committed != null && committed.kind == AmProtocol.VIEW_TEXT_FIELD) {
-                textMaxRevByNode.put(nodeId, Math.max(getMaxTextRev(nodeId), nextRev));
-                if (committed.textRev <= nextRev) {
-                    committedTextByNode.put(nodeId, textStr);
-                    committed.text = textStr;
-                    committed.textRev = nextRev;
-                    backend.ackTextCommit(nodeId, textStr, nextRev);
-                }
-            }
-        } else if (status < 0) {
-            restoreWidgetText(nodeId);
+            committedTextByNode.put(nodeId, textStr);
+            committed.text = textStr;
+            committed.textRev = nextRev;
+            backend.ackTextCommit(nodeId, textStr, nextRev);
         }
-        return status;
+        if ((a & 4L) != 0L) restoreWidgetText(nodeId);
+        return (int) v;
     }
 
     public int sendTextSubmit(long nodeId, long handlerId, String text, long originViewEpoch) {
         int g = admit(AmProtocol.EV_TEXT_SUBMIT, nodeId, handlerId, originViewEpoch, 0L, 0L, 0L, 0L, 0L, null);
-        if (g == AmProtocol.AM_ERR_STALE_EVENT) restoreWidgetText(nodeId);
-        if (g != AmProtocol.AM_OK) return g;
-        long tcHandler = ev[7]; /* the TEXT_CHANGE binding admit gathered for the submit */
-        boolean hasTextChange = (tcHandler != 0L);
-        if (hasTextChange) {
-            int rc = sendTextChange(nodeId, tcHandler, text, originViewEpoch);
-            if (rc != AmProtocol.AM_OK || closed) return rc;
+        long tc = ev[7]; /* the TEXT_CHANGE binding admit gathered for the submit */
+        int rc = (g != AmProtocol.AM_OK || tc == 0L) ? g : sendTextChange(nodeId, tc, text, originViewEpoch);
+        if (rc == AmProtocol.AM_OK && !closed && handlerId != 0L) rc = sendTap(nodeId, handlerId, originViewEpoch);
+        long bits = ((g != AmProtocol.AM_OK) ? 512L : 0L) | ((tc != 0L) ? 4096L : 0L);
+        if (((settle(AmProtocol.EV_TEXT_SUBMIT, rc, originViewEpoch, nodeId, 0L, bits) >> 32) & 4L) != 0L) {
+            restoreWidgetText(nodeId);
         }
-        if (handlerId != 0L) {
-            int rc = sendTap(nodeId, handlerId, originViewEpoch);
-            if (rc < 0 && !hasTextChange) restoreWidgetText(nodeId);
-            return rc;
-        }
-        return AmProtocol.AM_OK;
+        return rc;
     }
 
     public int sendToggle(long nodeId, long handlerId, boolean checked, long originViewEpoch) {
         int g = admit(AmProtocol.EV_TOGGLE, nodeId, handlerId, originViewEpoch, checked ? 1L : 0L, 0L, 0L, 0L, 0L,
             null);
-        if (g == AmProtocol.AM_ERR_STALE_EVENT) restoreWidgetToggle(nodeId);
-        if (g != AmProtocol.AM_OK) return g;
-        int status = dispatchAdmitted(AmProtocol.EV_TOGGLE, null);
-        if (closed) return status;
-        if (status < 0) {
+        int status = (g == AmProtocol.AM_OK) ? dispatchAdmitted(AmProtocol.EV_TOGGLE, null) : g;
+        long v = settle(AmProtocol.EV_TOGGLE, status, originViewEpoch, nodeId, checked ? 1L : 0L,
+            (g != AmProtocol.AM_OK) ? 512L : 0L);
+        if (((v >> 32) & 4L) != 0L) {
             restoreWidgetToggle(nodeId);
-        } else if (status == AmProtocol.AM_OK && reconciler.getCommittedViewEpoch() == originViewEpoch) {
-            AlienViewReconciler.ShadowNode committed = reconciler.getCommittedNode(nodeId);
-            if (committed != null && committed.kind == AmProtocol.VIEW_TOGGLE && committed.checked != checked) {
-                restoreWidgetToggle(nodeId);
-            }
         }
         return status;
     }
@@ -732,7 +716,7 @@ public final class AlienTouchHost implements AutoCloseable {
                 rc = AlienJniBridge.nativeFinishApplyAndCommit(handle, token);
             } catch (RuntimeException | Error e) {
                 failure = e;
-                discardFailedApply(token, e);
+                cleanupFailedApply(e, true, token);
             } finally {
                 applyInProgress = false;
                 if (!applyFinishedInCommit) AlienJniBridge.nativeSetApplyInProgress(handle, false);
@@ -745,7 +729,7 @@ public final class AlienTouchHost implements AutoCloseable {
         long a = v >> 32;
         if ((a & 1024L) == 0L) throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_COMMIT (op 26)");
         if ((a & 1L) != 0L) lastApplyError = (RuntimeException) failure;
-        if ((a & 2L) != 0L) cleanupFailedDirectApply(null);
+        if ((a & 2L) != 0L) cleanupFailedApply(null, false, 0L);
         if ((a & 4L) != 0L && !closeRequested && autoRecoverOnApplyFailure
                 && recoverFromSnapshotInternal() == AmProtocol.AM_OK) {
             recoveryCount++;
@@ -776,25 +760,6 @@ public final class AlienTouchHost implements AutoCloseable {
             }
         }
         return AmProtocol.AM_OK;
-    }
-
-    private void discardFailedApply(long pendingToken, Throwable failure) {
-        try {
-            try {
-                backend.onCandidateAborted();
-            } catch (RuntimeException | Error cleanup) {
-                if (failure != null && cleanup != failure) failure.addSuppressed(cleanup);
-            }
-            try {
-                backend.clearAll();
-            } catch (RuntimeException | Error cleanup) {
-                if (failure != null && cleanup != failure) failure.addSuppressed(cleanup);
-            }
-        } finally {
-            AlienJniBridge.nativeAbort(handle, pendingToken, AmProtocol.AM_ABORT_HOST_RESET);
-            reconciler.resetShadow();
-            clearTrackingTables();
-        }
     }
 
     private int recoverFromSnapshotInternal() {
@@ -1038,13 +1003,16 @@ public final class AlienTouchHost implements AutoCloseable {
         return AlienJniBridge.nativeSheetAnchor(detent, viewport, keyboard, peek, top);
     }
 
-    /* Fail-closed cleanup: original apply Error > cleanup Error > cleanup RuntimeException. */
-    private void cleanupFailedDirectApply(Throwable cause) {
+    /* Fail-closed cleanup of a failed apply: rethrow original apply Error > cleanup Error > cleanup RuntimeException.
+     * A Pass-2 discard (abort) suppresses each cleanup failure into cause as it occurs, aborting token HOST_RESET. */
+    private void cleanupFailedApply(Throwable cause, boolean abort, long token) {
         Throwable e1 = null, e2 = null;
         try {
             try { backend.onCandidateAborted(); } catch (RuntimeException | Error t1) { e1 = t1; }
+            if (abort && cause != null && e1 != null && e1 != cause) cause.addSuppressed(e1);
             try { backend.clearAll(); }           catch (RuntimeException | Error t2) { e2 = t2; }
-            Throwable primary = (cause instanceof Error) ? cause
+            if (abort && cause != null && e2 != null && e2 != cause) cause.addSuppressed(e2);
+            Throwable primary = abort ? null : (cause instanceof Error) ? cause
                 : (e1 instanceof Error) ? e1 : (e2 instanceof Error) ? e2 : (e1 != null) ? e1 : e2;
             if (primary != null) {
                 if (cause != null && cause != primary) primary.addSuppressed(cause);
@@ -1054,6 +1022,7 @@ public final class AlienTouchHost implements AutoCloseable {
                 throw (RuntimeException) primary;
             }
         } finally {
+            if (abort) AlienJniBridge.nativeAbort(handle, token, AmProtocol.AM_ABORT_HOST_RESET);
             reconciler.resetShadow();
             clearTrackingTables();
         }
@@ -1076,7 +1045,7 @@ public final class AlienTouchHost implements AutoCloseable {
                 if (e instanceof RuntimeException) lastApplyError = (RuntimeException) e;
                 applyInProgress = false;
                 if (ambs) AlienJniBridge.nativeAmbsAbortInflight(handle);
-                cleanupFailedDirectApply(e);
+                cleanupFailedApply(e, false, 0L);
                 return AmProtocol.AM_ERR_INVALID;
             }
             applyInProgress = false;
@@ -1086,7 +1055,7 @@ public final class AlienTouchHost implements AutoCloseable {
                 : AlienJniBridge.nativeAmbsCommitDirect(handle, epochSeq[0], epochSeq[1]);
             if (commitRc < 0) {
                 if (ambs) AlienJniBridge.nativeAmbsAbortInflight(handle);
-                cleanupFailedDirectApply(null);
+                cleanupFailedApply(null, false, 0L);
             }
             return commitRc;
         } finally {

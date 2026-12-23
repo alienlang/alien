@@ -807,6 +807,7 @@
       "tests/touch/leaf_s/android_sdk_leaf_s_fixtures_b.aln"
       "tests/touch/leaf_s/test_android_leaf_s.aln"
       "tests/touch/leaf_s/android_leaf_s_helpers.aln"
+      "tests/touch/leaf_s/android_leaf_s_settle_helpers.aln"
       "tests/touch/fixtures/r15_textfield.aln"
       "tests/touch/fixtures/r72_mcache_thrash.aln"
       "tests/touch/c11/touch_ffi_core.aln"

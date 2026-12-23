@@ -5,13 +5,15 @@
 ;;; O2 + ASan/UBSan + Valgrind unit/fuzz suite (incl. NULL-slice / negative-length C-ABI rejects) for
 ;;; `ext/touch/android/am_android_leaf_s.aln`, fresh-JVM -Xcheck:jni (plain + ASan/UBSan) lazy-bind,
 ;;; mismatched-array-class and AMBP allocation probes, and a prebuilt-only CMake configure. The leaf mutant gate,
-;;; direct-pin JNI harness, fake-runtime AlienTouchHost probes (HostProbe, TurnProbe and CommitProbe + host Java
-;;; mutants), staging-plan, overlap, turn and commit unit C, column 4 staging JVM probe and JNI mutant tables live in
-;;; tests/touch/leaf_s/android_leaf_s_helpers.aln.
+;;; direct-pin JNI harness, fake-runtime AlienTouchHost probes (HostProbe, TurnProbe, CommitProbe and SettleProbe +
+;;; host Java mutants, StaleProbe), staging-plan, overlap, turn, commit and settle unit C, column 4 staging JVM probe
+;;; and JNI mutant tables live in tests/touch/leaf_s/android_leaf_s_helpers.aln and (the event settle part)
+;;; tests/touch/leaf_s/android_leaf_s_settle_helpers.aln.
 
 (import sh :as sh)
 (import str :as s)
 (import android_leaf_s_helpers :as alh)
+(import android_leaf_s_settle_helpers :as alsh)
 
 ;; Walk upward from `dir` looking for the Android host leaf module.
 (def- find-root-up ((dir (? str))) -> str (!fs-ro)
@@ -1454,8 +1456,8 @@
     "  }\n"
     "  return 0;\n}\n"))
 
-;; Unit C main: every unit / fuzz / differential suite in order, or only the host event, turn and commit suites
-;; (`unit ev`, used by the leaf mutation gate) when given an argument.
+;; Unit C main: every unit / fuzz / differential suite in order, or only the host event, turn, commit and settle
+;; suites (`unit ev`, used by the leaf mutation gate) when given an argument.
 (def- unit-c-main () -> str
   (cat
     "int main(int argc, char **argv) {\n"
@@ -1463,7 +1465,8 @@
     "  if (argc > 1) {\n"
     "    int e = test_ev();\n"
     "    if (!e) e = test_turn();\n"
-    "    return e ? e : test_commit();\n"
+    "    if (!e) e = test_commit();\n"
+    "    return e ? e : test_settle();\n"
     "  }\n"
     "  int r = test_scalar(); if (r) return r;\n"
     "  r = test_utf8_amev(); if (r) return r;\n"
@@ -1491,12 +1494,15 @@
     "  r = test_turn(); if (r) return r;\n"
     "  r = test_commit();\n"
     "  if (r) return r;\n"
+    "  r = test_settle();\n"
+    "  if (r) return r;\n"
     "  printf(\"[OK] test_android_leaf_s (unit vectors + NULL/negative-length C-ABI rejects + 20,000-case wire "
     "fuzz + 200,000-op image ledger fuzz + 400,000-op insets / deep-link model fuzz + 1,000,000-case IEEE Q4 "
     "rounding diff + 200,000-case chunked UTF-16 count diff + Wave 3 prop / viewport / receipt policy diffs + "
     "20,000-table LongTable rehash layout diff + 1,000,000-event host admission diff + staging plan vectors + "
     "100,000-case plan-vs-leaf extent / reject diff + direct C-ABI AMBP / AMMQ overlap + 20,000-packet AMMQ r <= q "
-    "overlap diff + 1,000,000-case host turn / commit epoch diff + 1,000,000-case patch commit outcome diff)\\n\");\n"
+    "overlap diff + 1,000,000-case host turn / commit epoch diff + 1,000,000-case patch commit outcome diff + "
+    "1,000,000-case event settle diff)\\n\");\n"
     "  return 0;\n}\n"))
 
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
@@ -1544,7 +1550,7 @@
                                     (unit-c-part7) (unit-c-part8) (unit-c-part9) (unit-c-part10) (unit-c-part11)
                                     (unit-c-part3) (alh/unit-c-plan) (alh/unit-c-plan-fuzz)
                                     (alh/unit-c-overlap) (alh/unit-c-turn) (alh/unit-c-commit)
-                                    (unit-c-main))))
+                                    (alsh/unit-c-settle) (unit-c-main))))
              (bin (sh/path-join wd "unit_o2"))
              (r0 (check-shared cc re wd obj inc))
              (r1 (if (= r0 0) (build-run cc "O2 unit + fuzz" src obj inc bin nil) -1))
@@ -2334,6 +2340,7 @@
              (_ (write-file (sh/path-join pdir "TurnProbe.java") (alh/turn-probe-java)))
              (_ (write-file (sh/path-join pdir "CommitProbe.java") (alh/commit-probe-java)))
              (_ (write-file (sh/path-join pdir "StaleProbe.java") (alh/stale-probe-java)))
+             (_ (write-file (sh/path-join pdir "SettleProbe.java") (alsh/settle-probe-java)))
              (srcs (prefix-paths jdir
                         (list "AlienAccessibility.java" "AlienDeepLinkQueue.java" "AlienGestureClassifier.java"
                               "AlienImageLruCache.java" "AlienImageUriValidator.java" "AlienInsetsTracker.java"
@@ -2347,7 +2354,8 @@
                                                            (sh/path-join pdir "HostProbe.java")
                                                            (sh/path-join pdir "TurnProbe.java")
                                                            (sh/path-join pdir "CommitProbe.java")
-                                                           (sh/path-join pdir "StaleProbe.java")))) ""))
+                                                           (sh/path-join pdir "StaleProbe.java")
+                                                           (sh/path-join pdir "SettleProbe.java")))) ""))
              (plain (sh/path-join wd "jvm-plain"))
              (b1 (if (= (at jc-r 0) 0) (alh/build-leaf-so cc jh root jc obj plain (list "-O2")) jc-r))
              (p1 (if (= (at b1 0) 0) (run-probes java cls plain nil 0 "plain") -1))
@@ -2360,10 +2368,13 @@
              (p6 (if (= p5 0) (alh/check-turn-mutants javac java srcs (sh/path-join pdir "TurnProbe.java") wd) -1))
              (p7 (if (= p6 0) (alh/check-commit-probe cc jh java root jc obj wd cls) -1))
              (p8 (if (= p7 0) (alh/check-commit-mutants javac java srcs (sh/path-join pdir "CommitProbe.java") wd) -1))
-             (p9 (if (= p8 0) (alh/check-stale-leaf (vec cc jh java javac htgt) root jc wd cls srcs pdir) -1)))
+             (p9 (if (= p8 0) (alh/check-stale-leaf (vec cc jh java javac htgt) root jc wd cls srcs pdir) -1))
+             (p10 (if (= p9 0) (alsh/check-settle-probe cc jh java root jc obj wd cls) -1))
+             (sp (sh/path-join pdir "SettleProbe.java"))
+             (p11 (if (= p10 0) (alsh/check-settle-mutants javac java srcs sp wd) -1)))
       (cond
         ((not (= (at b1 0) 0)) (progn (print-err (cat "[FAIL] JVM probe build:\n" (at b1 1) (at b1 2))) -1))
-        ((< p9 0) -1)
+        ((< p11 0) -1)
         (t (progn
              (print (cat "[OK] test_android_leaf_s (fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR"
                          " libalientouch-only lazy load, O(1) caps, array kinds, AMBP pre-allocation + op 8 header"
@@ -2476,7 +2487,7 @@
                   (s1 (if (>= s0 0) (run-targets alien src wd re want specs) -1))
                   (s2 (if (>= s1 0) (audit-a64 wd) -1))
                   (s3 (if (>= s2 0) (run-host-checks root wd re htgt) -1))
-                  (s3m (if (>= s3 0) (alh/check-leaf-gates root wd htgt) -1))
+                  (s3m (if (>= s3 0) (alh/check-leaf-gates root wd htgt (alsh/settle-leaf-mutants)) -1))
                   (s4 (if (>= s3m 0) (run-cli-checks root wd re) -1))
                   (s5 (if (>= s4 0)
                         (run-jvm-checks root wd jc (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")) htgt)
