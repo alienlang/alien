@@ -469,8 +469,13 @@
                (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2"
                                   "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                   "--out-obj" (sh/path-join wd "sleaf.o")) "")
-               r2)))
-    (if (fx= (at r3 0) 0) nil (at r3 2))))
+               r2))
+         (r4 (if (fx= (at r3 0) 0)
+               (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2"
+                                  "--file" (sh/path-join root "ext/db_mobile/core/adm_core_s.aln")
+                                  "--out-obj" (sh/path-join wd "core_s.o")) "")
+               r3)))
+    (if (fx= (at r4 0) 0) nil (at r4 2))))
 
 ;; Check (4): whitebox integration of the POSIX adapter paths that now route through the leaf, under ASan/UBSan.
 (def- check-whitebox ((root str) (wd str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
@@ -491,7 +496,8 @@
                                         "-DADM_NO_NATIVE_ENGINE" (cat "-I" core-dir) drv
                                         (sh/path-join core-dir "adm_core.c") (sh/path-join wd "hc.o")
                                         (sh/path-join wd "cleaf.o") (sh/path-join wd "sleaf.o")
-                                        (sh/path-join wd "pleaf_host.o") "-lpthread" "-lm" "-o" exe) "")))
+                                        (sh/path-join wd "pleaf_host.o") (sh/path-join wd "core_s.o")
+                                        "-lpthread" "-lm" "-o" exe) "")))
             (if (not (fx= (at rc 0) 0))
               (progn (print-err (cat "[FAIL] posix_leaf_s whitebox build: " (at rc 1) (at rc 2))) 1)
               (let ((rr (sh/exec-cmd (list exe tree) "")))

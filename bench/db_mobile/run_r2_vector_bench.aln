@@ -546,16 +546,22 @@
                                                      (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                                                      "--out-obj" pleaf-obj) "")
                                   rc1d))
+                          (rc1f (if (fx= (at rc1e 0) 0)
+                                  (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
+                                                     "--file" (sh/path-join root "ext/db_mobile/core/adm_core_s.aln")
+                                                     "--out-obj" (sh/path-join wd "adm_core_s.o")) "")
+                                  rc1e))
                           (_hsrc (emit-admv-heap-arm-src heap-aln))
-                          (rc2 (if (fx= (at rc1e 0) 0)
+                          (rc2 (if (fx= (at rc1f 0) 0)
                                  (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                                     (cat "-I" (sh/path-join root "ext/db_mobile/core"))
                                                     (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                                                     (sh/path-join root "ext/db_mobile/core/adm_core.c")
                                                     (sh/path-join root "bench/db_mobile/bench_r2_vector.c")
                                                     full-obj hc-obj leaf-obj sleaf-obj pleaf-obj
+                                                    (sh/path-join wd "adm_core_s.o")
                                                     "-pthread" "-lm" "-o" c-exe) "")
-                                 rc1e))
+                                 rc1f))
                           (rc3 (if (fx= (at rc2 0) 0)
                                  (sh/exec-cmd (list alien-bin "-O2" "--lib-dir" lib-dir
                                                     "--file" heap-aln "--out-elf" heap-exe) "")

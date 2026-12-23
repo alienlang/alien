@@ -1,0 +1,175 @@
+;;; AlienDB Mobile Typed Alien-S zero-GC core walker leaves (`ext/db_mobile/core/adm_core_s.aln`).
+;;; Compiled via `build/alien --alien-s --hidden --out-obj` across Linux/Android x86-64+AArch64 and Apple
+;;; Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero runtime init, and zero undefined symbols.
+;;; Retires the C11 ADRS v2 checkpoint readback batch walker and the public `adm_hc_verify_adrs_step`
+;;; io marshalling from ext/db_mobile/core/adm_core.c. Leaves never call C; the C shell performs the
+;;; bounded pread and the structural `adm_s_adrs_verify_step` check that each walker step requests.
+
+;; ---------------------------------------------------------------------------
+;; Section 1: ADRS v2 Readback Walker State Machine
+;; ---------------------------------------------------------------------------
+;; Walker state ws[0..32) (int64 slots, caller-zeroed, ws[1] = ADRS payload length):
+;;   ws[0] phase, ws[1] pay_len, ws[2] table count, ws[3] directory offset, ws[4] table index,
+;;   ws[5] remaining batch elements, ws[6] payload cursor, ws[7] current batch,
+;;   ws[8..11) header io, ws[12..18) directory-entry io, ws[20..23) pk io, ws[24..29) offsets io.
+;; Request rq[0..5) = {verify mode, file offset, n0, n1, io slot}: the caller reads n0 + n1 bytes at
+;; file offset into its chunk and calls adm_s_adrs_verify_step(mode, chunk, n0, chunk + n0, n1, ws + io).
+
+;; Emit one read + verify request into rq[0..5), store the next phase in ws[0], and return 1.
+(def- adm_s_adrs_emit ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (ph i64) (mode i64) (off i64) (n0 i64)
+                      (n1 i64) (io i64)) -> i64
+  (ptr-put-i64! rq 0 mode)
+  (ptr-put-i64! rq 1 off)
+  (ptr-put-i64! rq 2 n0)
+  (ptr-put-i64! rq 3 n1)
+  (ptr-put-i64! rq 4 io)
+  (ptr-put-i64! ws 0 ph)
+  (return 1))
+
+;; Seed per-table pk io {0,0,0}, offsets io {e5,e5,0,e1,1}, and the pk batch cursor after a directory entry.
+(def- adm_s_adrs_table_begin ((ws (ptr i64 mut))) -> i64
+  (let ((e1 i64 (ptr-load-i64 ws 13)) (e5 i64 (ptr-load-i64 ws 17)))
+    (ptr-put-i64! ws 20 0)
+    (ptr-put-i64! ws 21 0)
+    (ptr-put-i64! ws 22 0)
+    (ptr-put-i64! ws 24 e5)
+    (ptr-put-i64! ws 25 e5)
+    (ptr-put-i64! ws 26 0)
+    (ptr-put-i64! ws 27 e1)
+    (ptr-put-i64! ws 28 1)
+    (ptr-put-i64! ws 5 (ptr-load-i64 ws 14))
+    (ptr-put-i64! ws 6 (ptr-load-i64 ws 15))
+    (return 4)))
+
+;; Consume a verified batch of esz-byte elements (clearing io flag slot fl_slot to fl_after); returns next phase.
+(def- adm_s_adrs_batch_done ((ws (ptr i64 mut)) (esz i64) (fl_slot i64) (fl_after i64) (next_ph i64)) -> i64
+  (let ((batch i64 (ptr-load-i64 ws 7)))
+    (ptr-put-i64! ws fl_slot fl_after)
+    (ptr-put-i64! ws 6 (+ (ptr-load-i64 ws 6) (* batch esz)))
+    (ptr-put-i64! ws 5 (- (ptr-load-i64 ws 5) batch))
+    (return next_ph)))
+
+;; Emit the next pk (mode 2, 8 B x <= 8192) or offsets (mode 3, 4 B x <= 16384) batch, or return 0 when drained.
+(def- adm_s_adrs_batch_next ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (mode i64)) -> i64
+  (let* ((rem i64 (ptr-load-i64 ws 5))
+         (max_b i64 (if (= mode 2) 8192 16384))
+         (esz i64 (if (= mode 2) 8 4))
+         (batch i64 (if (> rem max_b) max_b rem)))
+    (if (<= rem 0) (return 0))
+    (ptr-put-i64! ws 7 batch)
+    (if (= mode 2)
+      (progn
+        (ptr-put-i64! ws 21 batch)
+        (return (call-leaf adm_s_adrs_emit ws rq 5 2 (+ 80 (ptr-load-i64 ws 6)) (* batch esz) 0 20))))
+    (ptr-put-i64! ws 26 batch)
+    (return (call-leaf adm_s_adrs_emit ws rq 7 3 (+ 80 (ptr-load-i64 ws 6)) (* batch esz) 0 24))))
+
+;; Emit the next directory-entry read (mode 1), or finish: 0 iff the last row end equals pay_len, else -1.
+;; A negative table index (corrupted walker state) rejects with -1.
+(def- adm_s_adrs_dir_next ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((i i64 (ptr-load-i64 ws 4)) (pay i64 (ptr-load-i64 ws 1)))
+    (if (< i 0) (return -1))
+    (if (>= i (ptr-load-i64 ws 2))
+      (return (if (= (ptr-load-i64 ws 13) pay) 0 -1)))
+    (ptr-put-i64! ws 14 pay)
+    (return (call-leaf adm_s_adrs_emit ws rq 3 1 (+ (+ 80 (ptr-load-i64 ws 3)) (* i 24)) 24 0 12))))
+
+;; One walker transition for non-null ws/rq; adm_s_adrs_walk latches every terminal result.
+(def- adm_s_adrs_walk_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (let ((ph i64 (ptr-load-i64 ws 0)))
+    (if (and (!= ph 0) (!= rc 1)) (return -1))
+    (if (= ph 0)
+      (progn
+        (ptr-put-i64! ws 8 (ptr-load-i64 ws 1))
+        (ptr-put-i64! ws 9 0)
+        (ptr-put-i64! ws 10 0)
+        (return (call-leaf adm_s_adrs_emit ws rq 1 0 80 24 8 8))))
+    (if (= ph 1)
+      (progn
+        (ptr-put-i64! ws 2 (ptr-load-i64 ws 8))
+        (ptr-put-i64! ws 3 (ptr-load-i64 ws 9))
+        (ptr-put-i64! ws 4 0)
+        (ptr-put-i64! ws 12 0)
+        (ptr-put-i64! ws 13 (ptr-load-i64 ws 10))
+        (ptr-put-i64! ws 15 0)
+        (ptr-put-i64! ws 16 0)
+        (ptr-put-i64! ws 17 0)
+        (return (call-leaf adm_s_adrs_dir_next ws rq))))
+    (if (or (< ph 3) (> ph 7) (= ph 4) (= ph 6)) (return -1))
+    (let ((st i64 ph))
+      (if (= st 3) (set! st (call-leaf adm_s_adrs_table_begin ws)))
+      (if (= st 5) (set! st (call-leaf adm_s_adrs_batch_done ws 8 22 1 4)))
+      (if (= st 7) (set! st (call-leaf adm_s_adrs_batch_done ws 4 28 0 6)))
+      (if (= st 4)
+        (progn
+          (if (= (call-leaf adm_s_adrs_batch_next ws rq 2) 1) (return 1))
+          (ptr-put-i64! ws 5 (+ (ptr-load-i64 ws 14) 1))
+          (ptr-put-i64! ws 6 (ptr-load-i64 ws 16))
+          (set! st 6)))
+      (if (= (call-leaf adm_s_adrs_batch_next ws rq 3) 1) (return 1))
+      (if (!= (ptr-load-i64 ws 24) (ptr-load-i64 ws 13)) (return -1))
+      (ptr-put-i64! ws 4 (+ (ptr-load-i64 ws 4) 1))
+      (return (call-leaf adm_s_adrs_dir_next ws rq)))))
+
+;; Advance the ADRS v2 readback walker given the previous step verdict rc (1 = read + verify succeeded).
+;; Returns 1 with rq[0..5) set (perform the request), 0 when the structure is fully valid, or -1 to reject.
+;; Terminal 0/-1 results latch ws[0] = -1 so any further call on the same state fails closed with -1.
+(def adm_s_adrs_walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (if (ptr-null? ws) (return -1))
+  (if (ptr-null? rq) (progn (ptr-put-i64! ws 0 -1) (return -1)))
+  (let ((k i64 (call-leaf adm_s_adrs_walk_step ws rc rq)))
+    (if (!= k 1) (ptr-put-i64! ws 0 -1))
+    (return k)))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: Public adm_hc_verify_adrs_step io Marshalling
+;; ---------------------------------------------------------------------------
+
+;; Load (dir 0) caller io into v[0..6) or store (dir 1) verified v back into io for ADRS step mode m.
+;; ab[0..4) = {a0, a1, a2, f}; io needs >= 24/48/8/4 bytes for m = 0/1/2/3. Returns 1 on success, 0 on reject.
+;; Fails closed (0, no io/v access) on null io/ab/v, dir outside {0, 1}, m outside 0..3, or a short io length.
+(def adm_s_hc_adrs_io ((dir i64) (m i64) (io (slice u8 mut)) (ab (ptr i64)) (v (ptr i64 mut))) -> i64
+  (if (or (slice-null? io) (ptr-null? ab) (ptr-null? v) (< m 0) (> m 3)) (return 0))
+  (if (and (!= dir 0) (!= dir 1)) (return 0))
+  (if (< (len io)
+        (cond
+          ((= m 0) 24)
+          ((= m 1) 48)
+          ((= m 2) 8)
+          (t 4)))
+    (return 0))
+  (let ((a0 i64 (ptr-load-i64 ab 0)) (a1 i64 (ptr-load-i64 ab 1))
+        (a2 i64 (ptr-load-i64 ab 2)) (f i64 (ptr-load-i64 ab 3)))
+    (if (= dir 1)
+      (progn
+        (if (= m 0)
+          (let ((i i64 0))
+            (while (< i 3) (put-u64! io (* i 8) (ptr-load-i64 v i)) (set! i (+ i 1)))))
+        (if (= m 1)
+          (let ((i i64 0))
+            (while (< i 6) (put-u64! io (* i 8) (ptr-load-i64 v i)) (set! i (+ i 1)))))
+        (if (and (= m 2) (> a1 0)) (put-u64! io 0 (ptr-load-i64 v 0)))
+        (if (= m 3) (put-u32! io 0 (bit-and (ptr-load-i64 v 0) 4294967295)))
+        (return 1)))
+    (ptr-put-i64! v 3 a2)
+    (ptr-put-i64! v 4 f)
+    (ptr-put-i64! v 5 0)
+    (if (= m 0)
+      (progn (ptr-put-i64! v 0 a0) (ptr-put-i64! v 1 0) (ptr-put-i64! v 2 0) (return 1)))
+    (if (= m 1)
+      (let ((pt i64 (load-u64 io 0)) (pe i64 (load-u64 io 8)))
+        (if (or (< pt -1152921504606846976) (> pt 1152921504606846975) (u> pe 1152921504606846975)) (return 0))
+        (ptr-put-i64! v 0 pt)
+        (ptr-put-i64! v 1 pe)
+        (ptr-put-i64! v 2 a0)
+        (return 1)))
+    (if (= m 2)
+      (progn
+        (ptr-put-i64! v 0 (if (= a2 0) 0 (load-u64 io 0)))
+        (ptr-put-i64! v 1 a1)
+        (ptr-put-i64! v 2 a2)
+        (return 1)))
+    (ptr-put-i64! v 0 (if (= f 0) (load-u32 io 0) 0))
+    (ptr-put-i64! v 1 a0)
+    (ptr-put-i64! v 2 a1)
+    (return 1)))
