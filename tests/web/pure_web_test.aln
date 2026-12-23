@@ -577,7 +577,7 @@
     (and (chk "html-dx-render-3000-embeds" (fx= (len (wh/safehtml-bytes d1)) 3000))
          (chk "html-dx-render-flat-3000-embeds" (fx= (len (wh/safehtml-bytes d2)) 3000)))))
 
-;; Pin push-text-run! and strbuf-push-safe-url! SWAR + first-byte dispatch edge cases.
+;; Pin the SWAR short-span text escaper and strbuf-push-safe-url! SWAR + first-byte dispatch edge cases.
 (def- test-html-fast-escape-urls () -> bool
   (let* ((esc-t (lambda ((s str)) -> str (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-new 64) s))))
          (esc-u (lambda ((s str)) -> str (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 64) s)))))
@@ -694,7 +694,7 @@
     (wh/HJsonScript "aw-deep" "{\"a\":1}")
     (wh/HElem 'div nil (list (mk-deep-html-json (fx- d 1))))))
 
-;; Verify O(1)-stack HtmlNode rendering, 128-deep dx-repeat compile, link patch parity, 61-bit table parts, and URL span bounds.
+;; Verify O(1)-stack HtmlNode rendering, 128-deep dx-repeat compile, link patch parity, 61-bit table rows, and URL span bounds.
 (def- test-html-depth-128-o1-stack () -> bool
   (let* ((doc (wh/html-render-safe (mk-deep-html-json 128)))
          (bs (wh/safehtml-bytes doc))
@@ -710,8 +710,9 @@
                 (not (wh/html-patch-attr-ok-p 'link "name" "u-foo"))
                 (wh/html-patch-attr-ok-p 'div "id" "u-foo")
                 (wh/html-patch-attr-ok-p 'link "rel" "stylesheet")))
-         (chk "html-render-table-page-safe-61bit-parts-no-wrap"
-           (fx= (wh/safehtml-part-count tpage) 288230376151711746))
+         ;; 2^60 - 1 rows can never fit the 16 MiB page budget: the empty document, with no wrapped row or part count.
+         (chk "html-render-table-page-safe-61bit-rows-capped"
+           (and (fx= (wh/safehtml-part-count tpage) 1) (equal (wh/safehtml-bytes tpage) "")))
          (chk "html-url-has-bad-byte-p-bounds-fail-closed"
            (and (wh/html-url-has-bad-byte-p "abc" -1 3)
                 (wh/html-url-has-bad-byte-p "abc" 0 99)

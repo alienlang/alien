@@ -582,6 +582,38 @@
     (set! _ (call-leaf vmm_bpf_put out 18 149 0))
     (return 19)))
 
+;; Zeroes union bpf_attr a and fills BPF_MAP_CREATE for a BPF_MAP_TYPE_ARRAY map (2) with 4-byte keys, 8-byte
+;; values and max entries (map_type @0, key_size @4, value_size @8, max_entries @12). Returns 0 or -1.
+(def vmm_bpf_map_attr ((a (slice u8 mut)) (max i64)) -> i64
+  (if (or (< (len a) 40) (< max 1) (> max 65536)) (return -1))
+  (let ((z i64 0))
+    (while (< z (len a))
+      (put! a z 0)
+      (set! z (+ z 1))))
+  (put-u32! a 0 2)
+  (put-u32! a 4 4)
+  (put-u32! a 8 8)
+  (put-u32! a 12 max)
+  (return 0))
+
+;; Zeroes union bpf_attr a and fills BPF_PROG_LOAD for a BPF_PROG_TYPE_SOCKET_FILTER program (1) of cnt instructions
+;; at address insns, license string address lic and a level-1 verifier log buffer at address log of log_size bytes
+;; (prog_type @0, insn_cnt @4, insns @8, license @16, log_level @24, log_size @28, log_buf @32). Returns 0 or -1.
+(def vmm_bpf_prog_attr ((a (slice u8 mut)) (insns i64) (cnt i64) (lic i64) (log i64) (log_size i64)) -> i64
+  (if (or (< (len a) 40) (< cnt 1) (> cnt 4096) (< log_size 0) (> log_size 1048576)) (return -1))
+  (let ((z i64 0))
+    (while (< z (len a))
+      (put! a z 0)
+      (set! z (+ z 1))))
+  (put-u32! a 0 1)
+  (put-u32! a 4 cnt)
+  (put-u64! a 8 insns)
+  (put-u64! a 16 lic)
+  (put-u32! a 24 1)
+  (put-u32! a 28 log_size)
+  (put-u64! a 32 log)
+  (return 0))
+
 ;; Parses a comma-separated CPU pin list into the 8 i64 slots at out[off..off+64); returns count (1..8) or -1.
 (def vmm_parse_pins ((s (slice u8)) (max_cpu i64) (out (slice u8 mut)) (off i64)) -> i64
   (let ((n i64 (len s)))
@@ -607,6 +639,17 @@
               (set! i (+ i 1))
               (if (>= i n) (return -1))))))
       (return (if (> cnt 0) cnt -1)))))
+
+;; Writes the uk_vmm usage text (the options of vmm_cli_key and their values) into out (at least 1 KiB); returns its
+;; length, or -1.
+(def vmm_cli_usage ((out (slice u8 mut))) -> i64
+  (if (< (len out) 1024) (return -1))
+  (return (call-leaf vmm_put_bytes out 0
+            (bytes "Usage: uk_vmm --kernel BIN|ELF [--entry-off N] --cpus V [--queues M] --tap NAME --ip A.B.C.D
+  --mode poll|halt [--port N] [--busyloop-us N] [--pin C0,...] [--vhost-pin C0,...] [--mac-last N]
+  [--calibrate 0|1] [--idle-ms N] [--offload 0|1] [--spin-us N] [--steer rr|hash] [--app-mode http|kv]
+  [--simd sse2|avx2|max] [--prefault 0|1]
+"))))
 
 ;; Little-endian u64 of the bytes s[off..off+8) (zero past the end of s): one key or enum word for exact compares.
 (def vmm_pack8 ((s (slice u8)) (off i64)) -> i64
@@ -1108,22 +1151,29 @@
         (set! off (+ off (bit-and (+ nlen 3) (bit-not 3))))))
     (return 0)))
 
-;; Populates the 64 KiB PAL_META block from cfg[0..56) (7 u64s) and seeds[0..256).
-(def vmm_fill_pal_meta ((pm (slice u8 mut)) (cfg (slice u8)) (seeds (slice u8))) -> i64
-  (if (or (< (len pm) 512) (< (len cfg) 56) (< (len seeds) 256)) (return -1))
+;; Populates the 64 KiB PAL_META block for n = len(ts) / 32 vCPUs from their TSC samples ts (vmm_tsc_check, which
+;; must pass), cfg[0..24) (wall-clock boot ns, queue count, CPU features RDRAND | RDSEED << 1) and seeds[0..256): CPU
+;; count, vCPU 0's TSC kHz, ns-per-cycle multiplier (10^6 << 20) / kHz and TSC sample, the boot wall clock, the heap
+;; base above the queue regions (0xC00000 + queues * 8 MiB) and the feature bits. Returns 0, -1 on invalid input, -2
+;; when the vCPUs' TSC rates differ, -3 when cross-vCPU TSC skew >= 100 us is proven, or -4 when the sample brackets
+;; cannot prove every cross-vCPU skew is below 100 us.
+(def vmm_fill_pal_meta ((pm (slice u8 mut)) (ts (slice u8)) (cfg (slice u8)) (seeds (slice u8))) -> i64
+  (if (or (< (len pm) 512) (< (len ts) 32) (< (len cfg) 24) (< (len seeds) 256)) (return -1))
+  (let ((rc i64 (call-leaf vmm_tsc_check ts)))
+    (if (!= rc 0) (return (- rc 1))))
   (put-u64! pm 0 83843404222273)
-  (put-u64! pm 8 (load-u64 cfg 0))
+  (put-u64! pm 8 (udiv (len ts) 32))
   (put-u64! pm 16 2097152)
   (put-u64! pm 24 18)
-  (put-u64! pm 32 (load-u64 cfg 8))
-  (put-u64! pm 40 (load-u64 cfg 16))
-  (put-u64! pm 48 (load-u64 cfg 24))
-  (put-u64! pm 56 (load-u64 cfg 32))
+  (put-u64! pm 32 (load-u64 ts 0))
+  (put-u64! pm 40 (udiv 1048576000000 (load-u64 ts 0)))
+  (put-u64! pm 48 (load-u64 ts 8))
+  (put-u64! pm 56 (load-u64 cfg 0))
   (put-u64! pm 64 0)
-  (put-u64! pm 72 (load-u64 cfg 40))
+  (put-u64! pm 72 (+ 12582912 (shl (load-u64 cfg 8) 23)))
   (put-u64! pm 80 67108864)
   (put-u64! pm 88 1)
-  (put-u64! pm 96 (load-u64 cfg 48))
+  (put-u64! pm 96 (load-u64 cfg 16))
   (let ((i i64 0))
     (while (< i 256)
       (put-u64! pm (+ 256 i) (load-u64 seeds i))
@@ -1151,31 +1201,38 @@
         (set! v (+ v 1))))
     (return 0)))
 
-;; Populates the per-device boot parameter block bp[0..4096) from 15 u64 values in cfg[0..120) and offers BCFG v1
-;; batched bring-up (magic @3584, device features @3592, see vmm_mmio_batch). uk_vmm.c then writes the queue's kick
-;; policy words (BP_KICKMODE / BP_TXDEFER / BP_RXDEFER, the guest's K-H-KICKMODE / K-H-TXDEFER / K-H-RXDEFER).
-;; cfg: v@0, mode@8, khz@16, ip@24, seed@32, qgpa@40, ncpu@48, port@56, cal@64, idle@72, app@80, kv@88, nq@96, spin@104,
-;; dfeat@112.
-(def vmm_write_boot_params ((bp (slice u8 mut)) (cfg (slice u8))) -> i64
-  (if (or (< (len bp) 4096) (< (len cfg) 120)) (return -1))
-  (put-u64! bp 0 284631190357)
-  (put-u64! bp 8 (load-u64 cfg 0))
-  (put-u64! bp 16 (load-u64 cfg 8))
-  (put-u64! bp 24 (load-u64 cfg 16))
-  (put-u64! bp 32 (load-u64 cfg 24))
-  (put-u64! bp 40 (load-u64 cfg 32))
-  (put-u64! bp 48 (load-u64 cfg 40))
-  (put-u64! bp 56 (load-u64 cfg 48))
-  (put-u64! bp 64 (load-u64 cfg 56))
-  (put-u64! bp 568 (load-u64 cfg 64))
-  (put-u64! bp 600 (load-u64 cfg 72))
-  (put-u64! bp 608 (load-u64 cfg 80))
-  (put-u64! bp 616 (load-u64 cfg 88))
-  (put-u64! bp 624 (load-u64 cfg 96))
-  (put-u64! bp 1328 (load-u64 cfg 104))
-  (put-u64! bp 3584 1195787074)
-  (put-u64! bp 3592 (load-u64 cfg 112))
-  (return 0))
+;; Populates queue k's boot parameter block bp[0..4096) (the guest's K-H-* words) from the CLI block cli: owner
+;; vCPU v, mode, TSC kHz khz, IP, random seed, queue k's region base (q_gpa + k * 8 MiB), vCPU count, port, calibrate, idle ms, app
+;; mode, v's queue count, queue count, halt-mode adaptive spin in TSC cycles (--spin-us * khz / 1000), K-H-KICKMODE
+;; from vmm_plan_vhost with no kick deferred yet (K-H-TXDEFER / K-H-RXDEFER zero), and offers BCFG v1 batched bring-up
+;; (magic @3584, device features dfeat @3592, see vmm_mmio_batch). Returns 0 or -1.
+(def vmm_write_boot_params ((bp (slice u8 mut)) (cli (slice u8)) (k i64) (seed i64) (khz i64) (q_gpa i64) (dfeat i64))
+  -> i64
+  (if (or (< (len bp) 4096) (< (len cli) 608) (< k 0) (>= k 8)) (return -1))
+  (let* ((v i64 (load-u64 cli (+ 416 (shl k 3))))
+         (mode i64 (load-u64 cli 48)))
+    (if (or (< v 0) (>= v 8)) (return -1))
+    (put-u64! bp 0 284631190357)
+    (put-u64! bp 8 v)
+    (put-u64! bp 16 mode)
+    (put-u64! bp 24 khz)
+    (put-u64! bp 32 (load-u64 cli 40))
+    (put-u64! bp 40 seed)
+    (put-u64! bp 48 (+ q_gpa (shl k 23)))
+    (put-u64! bp 56 (load-u64 cli 24))
+    (put-u64! bp 64 (load-u64 cli 56))
+    (put-u64! bp 568 (load-u64 cli 72))
+    (put-u64! bp 600 (load-u64 cli 80))
+    (put-u64! bp 608 (load-u64 cli 120))
+    (put-u64! bp 616 (- (load-u64 cli (+ 352 (shl v 3))) (load-u64 cli (+ 288 (shl v 3)))))
+    (put-u64! bp 624 (load-u64 cli 32))
+    (put-u64! bp 712 (load-u64 cli (+ 480 (shl k 3))))
+    (put-u64! bp 720 0)
+    (put-u64! bp 728 0)
+    (put-u64! bp 1328 (if (= mode 1) (udiv (* (load-u64 cli 104) khz) 1000) 0))
+    (put-u64! bp 3584 1195787074)
+    (put-u64! bp 3592 dfeat)
+    (return 0)))
 
 ;; Builds an RTM_GETLINK request in buf[0..288); idx_alt > 0 queries by ifindex, 0 by IFLA_IFNAME, -1 by IFLA_ALT_IFNAME.
 ;; Returns total nlmsg_len (>= 32) or -1 on error.
@@ -1335,18 +1392,500 @@
     (put-u64! out 8 (- (+ hb (if (= v 0) 3145728 2621440)) 917504))
     (return 0)))
 
-;; Cross-vCPU TSC agreement over n = len/24 samples (khz, tsc, mono_ns as 3 i64 each, sampled with the TSC bracketed by
-;; CLOCK_MONOTONIC): every vCPU must report vCPU 0's TSC rate (else -1), and each TSC offset against CLOCK_MONOTONIC,
-;; (tsc_v - tsc_0) - (mono_v - mono_0) * khz / 10^6, must stay below khz / 10 cycles = 100 us (else -2). Returns 0.
+;; End of the TSC offset interval of the vmm_tsc_check record at byte o of ts, against vCPU 0 at vCPU 0's rate khz:
+;; d = (tsc_v - tsc_0) - dm * khz / 10^6 for dm = c_v - c_0, widened by e = ceil(h_v * khz / 10^6) + 2 cycles (the + 2
+;; covers the truncated product and the integer TSC read) plus a rate error bound r = ceil(a * khz / (5 * 10^8)) +
+;; ceil(a / 10^6) cycles over a = |dm| + h_v (every vCPU, vCPU 0 included, so its own h_0 is covered too): the true
+;; TSC rate may differ from the reported khz by 2,000 ppm (CLOCK_MONOTONIC_RAW calibration; 2x the ~1,060 ppm seen on
+;; unstable-TSC hosts) plus the < 1 kHz KVM_GET_TSC_KHZ truncation, so it lies in [khz_lo, khz_hi] = khz -+ (ceil(khz
+;; / 500) + 1). The record's true offset lies in [d - e, d + e] at every such rate; returns d - e when lo != 0, else
+;; d + e. The caller has bounded khz to (0, 10^8], |dm| to 20 ms, h_v to [0, 100 us) and |tsc_v - tsc_0| to 4 * 10^18,
+;; so a <= 20,099,999 and no product exceeds 2.01 * 10^15 (a * khz): nothing overflows. Real 10..80 us vCPU sampling
+;; gaps add r < 0.2 us.
+(def vmm_tsc_bound ((ts (slice u8)) (o i64) (khz i64) (lo i64)) -> i64
+  (let* ((dm i64 (- (load-u64 ts (+ o 16)) (load-u64 ts 16)))
+         (h i64 (load-u64 ts (+ o 24)))
+         (am i64 (+ (if (< dm 0) (- 0 dm) dm) h))
+         (d i64 (- (- (load-u64 ts (+ o 8)) (load-u64 ts 8)) (/ (* dm khz) 1000000)))
+         (r i64 (+ (udiv (+ (* am khz) 499999999) 500000000) (udiv (+ am 999999) 1000000)))
+         (e i64 (+ (+ (/ (+ (* h khz) 999999) 1000000) 2) r)))
+    (return (if (!= lo 0) (- d e) (+ d e)))))
+
+;; Cross-vCPU TSC agreement over n = len / 32 records (khz, tsc, CLOCK_MONOTONIC_RAW midpoint c, half-width h in ns as
+;; 4 i64; vmm_tsc_bracket keeps the TSC read inside [c - h, c + h]). len must be a multiple of 32 in [32, 256] and every
+;; vCPU must report vCPU 0's rate, in (0, 10^8] kHz (else -1). Each record's TSC offset then lies in [lo_v, hi_v]
+;; (vmm_tsc_bound) and the skew of a pair i != j in [lo_i - hi_j, hi_i - lo_j]. 100 us is khz_r / 10 cycles at the
+;; true rate khz_r in [khz_lo, khz_hi] (vmm_tsc_bound). Returns -2 when some pair's smallest possible skew is >=
+;; ceil(khz_hi / 10) cycles (>= 100 us at every permitted rate, so the skew is proven; the self pair is never positive,
+;; so max lo - min hi is exact), -3 when a record has no sample (c <= 0), h outside [0, 100 us), |c_v - c_0| > 20 ms or
+;; two vCPUs' midpoints lie more than 20 ms apart (the rate error bound would be unbounded or too wide, so the result
+;; is inconclusive, never proven skew), 0 when every pair's largest possible skew is < floor(khz_lo / 10) cycles
+;; (< 100 us at every permitted rate), else -3 (no proof either way: fail closed).
+;; O(n): pass 1 validates and keeps max lo, min hi, the two largest hi and min / max c; pass 2 pairs each lo with the
+;; largest other hi.
 (def vmm_tsc_check ((ts (slice u8))) -> i64
-  (if (or (< (len ts) 24) (> (len ts) 192)) (return -1))
+  (if (or (< (len ts) 32) (> (len ts) 256) (!= (bit-and (len ts) 31) 0)) (return -1))
   (let ((khz i64 (load-u64 ts 0))
-        (o i64 24))
-    (if (<= khz 0) (return -1))
-    (while (u<= (+ o 24) (len ts))
-      (if (!= (load-u64 ts o) khz) (return -1))
-      (let* ((dm i64 (- (load-u64 ts (+ o 16)) (load-u64 ts 16)))
-             (d i64 (- (- (load-u64 ts (+ o 8)) (load-u64 ts 8)) (/ (* dm khz) 1000000))))
-        (if (or (> dm 4000000000) (< dm -4000000000) (>= d (/ khz 10)) (<= d (- 0 (/ khz 10)))) (return -2)))
-      (set! o (+ o 24)))
+        (n i64 (udiv (len ts) 32))
+        (j i64 0)
+        (lo1 i64 0)
+        (minhi i64 0)
+        (hi1 i64 0)
+        (hi2 i64 0)
+        (jh i64 0)
+        (best i64 0)
+        (minc i64 0)
+        (maxc i64 0))
+    (if (or (<= khz 0) (> khz 100000000)) (return -1))
+    (while (< j n)
+      (let* ((o i64 (shl j 5))
+             (c i64 (load-u64 ts (+ o 16)))
+             (dt i64 (- (load-u64 ts (+ o 8)) (load-u64 ts 8)))
+             (h i64 (load-u64 ts (+ o 24))))
+        (if (!= (load-u64 ts o) khz) (return -1))
+        (if (or (<= c 0) (< h 0) (>= h 100000)) (return -3))
+        (if (or (> (- c (load-u64 ts 16)) 20000000) (< (- c (load-u64 ts 16)) -20000000)) (return -3))
+        (if (or (= j 0) (< c minc)) (set! minc c))
+        (if (or (= j 0) (> c maxc)) (set! maxc c))
+        (if (or (> dt 4000000000000000000) (< dt -4000000000000000000)) (return -2))
+        (let ((l i64 (call-leaf vmm_tsc_bound ts o khz 1))
+              (u i64 (call-leaf vmm_tsc_bound ts o khz 0)))
+          (if (or (= j 0) (> l lo1)) (set! lo1 l))
+          (if (or (= j 0) (< u minhi)) (set! minhi u))
+          (if (or (= j 0) (> u hi1))
+            (progn
+              (set! hi2 hi1)
+              (set! hi1 u)
+              (set! jh j))
+            (if (or (= j 1) (> u hi2)) (set! hi2 u)))))
+      (set! j (+ j 1)))
+    (if (> (- maxc minc) 20000000) (return -3))
+    (if (= n 1) (return 0))
+    (if (>= (- lo1 minhi) (udiv (+ (+ (+ khz (udiv (+ khz 499) 500)) 1) 9) 10)) (return -2))
+    (set! j 0)
+    (while (< j n)
+      (let ((v i64 (- (if (= j jh) hi2 hi1) (call-leaf vmm_tsc_bound ts (shl j 5) khz 1))))
+        (if (or (= j 0) (> v best)) (set! best v)))
+      (set! j (+ j 1)))
+    (return (if (< best (/ (- (- khz (udiv (+ khz 499) 500)) 1) 10)) 0 -3))))
+
+;; Fills struct kvm_regs r (144 B) for the initial state of vCPU v: rflags 2; rdi / rsi = v's queue window (base and
+;; bytes, 8 MiB per queue from q_gpa), rdx / rcx = the shared region (0xA00000 ELF, 0x200000 flat; 2 MiB), r8 / r9 =
+;; v's VirtIO-MMIO window (4 KiB per queue from 0xd0000000); rip = the ELF entry (meta@0) or the flat image entry
+;; (0x100000 + CLI entry_off); rsp = 8 below the top of v's stack (ELF: 256 KiB slices from 0x200000, whose top word
+;; uk_vmm.c sets to the fatal-return address; flat: 64 KiB slices below 0x90000). cli is the CLI block (dev_lo,
+;; dev_hi) and lay the guest layout record (is_elf@0, q_gpa@24, see vmm_build_prefault_list). Returns 0 or -1.
+(def vmm_fill_regs ((r (slice u8 mut)) (cli (slice u8)) (lay (slice u8)) (meta (slice u8)) (v i64)) -> i64
+  (if (or (< (len r) 144) (< (len cli) 608) (< (len lay) 56) (< (len meta) 8) (< v 0) (>= v 8)) (return -1))
+  (let* ((elf i64 (load-u64 lay 0))
+         (lo i64 (load-u64 cli (+ 288 (shl v 3))))
+         (kv i64 (- (load-u64 cli (+ 352 (shl v 3))) lo))
+         (z i64 0))
+    (while (< z 144)
+      (put-u64! r z 0)
+      (set! z (+ z 8)))
+    (put-u64! r 16 2097152)
+    (put-u64! r 24 (if (!= elf 0) 10485760 2097152))
+    (put-u64! r 32 (shl kv 23))
+    (put-u64! r 40 (+ (load-u64 lay 24) (shl lo 23)))
+    (put-u64! r 48 (if (!= elf 0) (- (+ 2097152 (shl (+ v 1) 18)) 8) (- (- 589824 (shl v 16)) 8)))
+    (put-u64! r 64 (+ 3489660928 (shl lo 12)))
+    (put-u64! r 72 (shl kv 12))
+    (put-u64! r 128 (if (!= elf 0) (load-u64 meta 0) (+ 1048576 (load-u64 cli 8))))
+    (put-u64! r 136 2)
     (return 0)))
+
+;; One step of the checked KVM_PRE_FAULT_MEMORY retry loop. pf is struct kvm_pre_fault_memory (gpa@0, size@8, flags@16)
+;; after the ioctl returned r with errno err. st (7 u64) holds the gpa and size before the call, the success step
+;; count, the consecutive and total no-progress retry counts and the step budget (the range's page count); the step
+;; stores pf's gpa and size for the next call and the bytes advanced at st[48]. Progress must be page-aligned and
+;; consistent (flags 0, gpa advanced by exactly the size consumed). Returns 0 to call again, 1 to stop (EINTR / EAGAIN
+;; retry budget spent), 2 when KVM lacks the ioctl (ENOSYS / EOPNOTSUPP), 3 on any other error, -1 on malformed
+;; progress, and -2 on a success without progress or past the step budget.
+(def vmm_prefault_step ((pf (slice u8)) (st (slice u8 mut)) (r i64) (err i64)) -> i64
+  (if (or (< (len pf) 24) (< (len st) 56)) (return -1))
+  (let* ((bg i64 (load-u64 st 0))
+         (bs i64 (load-u64 st 8))
+         (ng i64 (load-u64 pf 0))
+         (ns i64 (load-u64 pf 8))
+         (adv i64 (- bs ns))
+         (steps i64 (load-u64 st 16))
+         (consec i64 (load-u64 st 24))
+         (total i64 (load-u64 st 32))
+         (budget i64 (load-u64 st 40)))
+    (put-u64! st 48 0)
+    (if (or (!= (load-u64 pf 16) 0) (u> ns bs) (u< ng bg) (!= (- ng bg) adv) (!= (bit-and (bit-or ng ns) 4095) 0))
+      (return -1))
+    (put-u64! st 0 ng)
+    (put-u64! st 8 ns)
+    (put-u64! st 48 adv)
+    (if (or (= r 0) (and (or (= err 4) (= err 11)) (!= adv 0)))
+      (progn
+        (put-u64! st 16 (+ steps 1))
+        (put-u64! st 24 0)
+        (if (u> (+ steps 1) budget) (return (if (= r 0) -2 1)))
+        (return (if (and (= r 0) (= adv 0)) -2 0))))
+    (if (or (= err 38) (= err 95)) (return 2))
+    (if (or (= err 4) (= err 11))
+      (progn
+        (put-u64! st 24 (+ consec 1))
+        (if (>= (+ consec 1) 64) (return 1))
+        (put-u64! st 32 (+ total 1))
+        (return (if (>= (+ total 1) 256) 1 0))))
+    (return 3)))
+
+;; Copies s into out[pos..); returns the new position.
+(def vmm_put_bytes ((out (slice u8 mut)) (pos i64) (s (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i (len s))
+      (put! out (+ pos i) (at s i))
+      (set! i (+ i 1)))
+    (return (+ pos (len s)))))
+
+;; Writes the unsigned decimal digits of v into out[pos..); returns the new position.
+(def vmm_put_dec ((out (slice u8 mut)) (pos i64) (v i64)) -> i64
+  (let ((n i64 1) (q i64 (udiv v 10)))
+    (while (!= q 0)
+      (set! n (+ n 1))
+      (set! q (udiv q 10)))
+    (let ((i i64 (- (+ pos n) 1)) (x i64 v))
+      (while (>= i pos)
+        (put! out i (+ 48 (urem x 10)))
+        (set! x (udiv x 10))
+        (set! i (- i 1))))
+    (return (+ pos n))))
+
+;; Writes signed nanoseconds ns as microseconds rounded to one decimal ("12.3", "-1.0") into out[pos..); returns the
+;; new position.
+(def vmm_put_us1 ((out (slice u8 mut)) (pos i64) (ns i64)) -> i64
+  (let* ((tenths i64 (udiv (+ (if (< ns 0) (- 0 ns) ns) 50) 100))
+         (p i64 pos))
+    (if (< ns 0)
+      (progn
+        (put! out p 45)
+        (set! p (+ p 1))))
+    (set! p (call-leaf vmm_put_dec out p (udiv tenths 10)))
+    (put! out p 46)
+    (put! out (+ p 1) (+ 48 (urem tenths 10)))
+    (return (+ p 2))))
+
+;; Writes one report line into out[pos..): the first word of keys (words separated by spaces or newlines) verbatim,
+;; then " key=value" for each further word i with value i the u64 at vals[8 i], in decimal, or (bit i of us_mask set)
+;; as nanoseconds printed in microseconds with one decimal, then a newline. Returns the new position.
+(def vmm_put_line ((out (slice u8 mut)) (pos i64) (keys (slice u8)) (vals (slice u8)) (us_mask i64)) -> i64
+  (let ((p i64 pos) (i i64 0) (vi i64 -1))
+    (while (< i (len keys))
+      (if (or (= (at keys i) 32) (= (at keys i) 10))
+        (set! i (+ i 1))
+        (progn
+          (if (>= vi 0)
+            (progn
+              (put! out p 32)
+              (set! p (+ p 1))))
+          (while (and (< i (len keys)) (!= (at keys i) 32) (!= (at keys i) 10))
+            (put! out p (at keys i))
+            (set! p (+ p 1))
+            (set! i (+ i 1)))
+          (if (>= vi 0)
+            (progn
+              (put! out p 61)
+              (if (= (bit-and (shr us_mask vi) 1) 0)
+                (set! p (call-leaf vmm_put_dec out (+ p 1) (load-u64 vals (shl vi 3))))
+                (set! p (call-leaf vmm_put_us1 out (+ p 1) (load-u64 vals (shl vi 3)))))))
+          (set! vi (+ vi 1)))))
+    (put! out p 10)
+    (return (+ p 1))))
+
+;; Report key lists: each wrapper passes one (bytes ...) literal straight to vmm_put_line, so strict-unpriv MIR keeps
+;; the .rodata address in a register (no call or spill between its load and use).
+(def vmm_line_stats ((out (slice u8 mut)) (pos i64) (vals (slice u8))) -> i64
+  (return (call-leaf vmm_put_line out pos
+            (bytes "UK_STATS vcpu dev kick_mode busyloop_us exits_mmio exits_hlt exits_io exits_other wakes
+                    rx tx arp http conn_open conn_close rst_tx rst_rx drop_csum drop_ip drop_tcp drop_eth http_bad retx
+                    halts kicks tx_full cyc_busy polls dup_ack ooo http_404 conn_full kick_skip cyc_http cyc_total
+                    batches drop_arp rx_bytes tx_bytes fin_rx timer_scans
+                    tso_segs tx_csum_off rx_csum_off gso_drop spin_hit spin_miss big_full tso_bytes")
+            vals 0)))
+
+(def vmm_line_cal ((out (slice u8 mut)) (pos i64) (vals (slice u8))) -> i64
+  (return (call-leaf vmm_put_line out pos (bytes "UK_CAL vcpu kexit_cyc uexit_cyc tsc_khz") vals 0)))
+
+(def vmm_line_mem ((out (slice u8 mut)) (pos i64) (vals (slice u8))) -> i64
+  (return (call-leaf vmm_put_line out pos
+            (bytes "UK_MEM guest_ram_kib guest_resident_kib vmm_hwm_kib anon_huge_kib code_bytes") vals 0)))
+
+(def vmm_line_heap ((out (slice u8 mut)) (pos i64) (vals (slice u8))) -> i64
+  (return (call-leaf vmm_put_line out pos
+            (bytes "UK_HEAP vcpu hwm_kib live_kib max_kib mmaps munmaps zeroed_kib
+                    cred_peak cred_final cred_waits tx_wraps lazy_pf_kib")
+            vals 0)))
+
+;; Formats a vCPU's UK_READY line into out (at least 512 B). vals (11 u64): vCPU; ready, KVM VM, vCPU created and
+;; vhost ready times (ns since VMM start; the vhost time is filled in here as the latest of the vCPU's queues' vhost
+;; ready times vh); 3 guest boot phases (ns), filled in here from the guest's 4 boot TSC stamps tb (K-H-TBOOT) at khz
+;; (-1 us unless 0 < t0 <= t1 <= t2 <= t3 and khz <= 10^9, and for a phase whose ns value would pass 2^63 - 1); boot
+;; prefault requested / done bytes and prefault time (ns). Returns the line length, or -1.
+(def vmm_fmt_ready ((out (slice u8 mut)) (vals (slice u8 mut)) (vh (slice u8)) (tb (slice u8)) (khz i64)) -> i64
+  (if (or (< (len out) 512) (< (len vals) 88) (< (len tb) 32) (<= khz 0)) (return -1))
+  (let ((j i64 0))
+    (put-u64! vals 32 0)
+    (while (u<= (+ j 8) (len vh))
+      (if (> (load-u64 vh j) (load-u64 vals 32)) (put-u64! vals 32 (load-u64 vh j)))
+      (set! j (+ j 8))))
+  (let ((ok i64 (if (and (!= (load-u64 tb 0) 0) (u<= (load-u64 tb 0) (load-u64 tb 8))
+                         (u<= (load-u64 tb 8) (load-u64 tb 16)) (u<= (load-u64 tb 16) (load-u64 tb 24))
+                         (<= khz 1000000000))
+                  1 0))
+        (i i64 0))
+    (while (< i 3)
+      (let ((d i64 (- (load-u64 tb (+ (shl i 3) 8)) (load-u64 tb (shl i 3)))))
+        (put-u64! vals (+ 40 (shl i 3))
+                  (if (and (= ok 1) (u<= (udiv d khz) 9223372036853))
+                    (+ (* (udiv d khz) 1000000) (udiv (* (urem d khz) 1000000) khz))
+                    -1000)))
+      (set! i (+ i 1)))
+    (return (call-leaf vmm_put_line out 0
+              (bytes "UK_READY vcpu boot_us kvm_vm_us vcpu_created_us vhost_ready_us
+                      guest_kv_us guest_vnet_us guest_net_us prefault_req prefault_done prefault_us")
+              vals 1278))))
+
+;; Copies the n u64 words at src[off..) into dst[doff..).
+(def vmm_copy_words ((dst (slice u8 mut)) (doff i64) (src (slice u8)) (off i64) (n i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (put-u64! dst (+ doff (shl i 3)) (load-u64 src (+ off (shl i 3))))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Formats the exit report into out (at least 32 KiB) using sc (at least 392 B) for each line's values: per queue k a
+;; UK_STATS line (owner vCPU, kick policy, the owner's exit counters on its first queue only, then the guest's 32 + 8
+;; statistics counters at K-H-STATS @256 and K-H-STATS2 @1408 of k's queue region), per vCPU a UK_CAL line (exit
+;; cost calibration words of its first queue) when --calibrate, one UK_MEM line and, for ELF guests, per vCPU a
+;; UK_HEAP line (PAL_META heap shard words, pages printed in KiB, credit words and lazy prefault KiB). cli is the CLI
+;; block, mem the guest RAM, res its mincore residency vector (bit 0 of each byte: page resident; empty if unknown),
+;; and host 7 u64 (is_elf, q_gpa, guest RAM KiB, unused, VMM peak RSS and anonymous huge page KiB, code bytes) followed
+;; by 7 u64 per vCPU (MMIO, HLT, port I/O and other exits, halt wakes, lazy prefault requested / done bytes). Returns the
+;; byte count, or -1.
+(def vmm_fmt_stats ((out (slice u8 mut)) (sc (slice u8 mut)) (cli (slice u8)) (mem (slice u8)) (res (slice u8))
+                    (host (slice u8))) -> i64
+  (if (or (< (len out) 32768) (< (len sc) 392) (< (len cli) 608) (< (len host) 504)) (return -1))
+  (let ((ncpu i64 (load-u64 cli 24))
+        (nq i64 (load-u64 cli 32))
+        (qgpa i64 (load-u64 host 8))
+        (p i64 0)
+        (i i64 0))
+    (if (or (< ncpu 1) (> ncpu 8) (< nq 1) (> nq 8)) (return -1))
+    (while (< i nq)
+      (let* ((vi i64 (load-u64 cli (+ 416 (shl i 3))))
+             (qb i64 (+ qgpa (shl i 23))))
+        (put-u64! sc 0 vi)
+        (put-u64! sc 8 i)
+        (put-u64! sc 16 (load-u64 cli (+ 480 (shl i 3))))
+        (put-u64! sc 24 (load-u64 cli (+ 544 (shl i 3))))
+        (if (= i (load-u64 cli (+ 288 (shl vi 3))))
+          (call-leaf vmm_copy_words sc 32 host (+ 56 (* vi 56)) 5)
+          (let ((j i64 32))
+            (while (< j 72)
+              (put-u64! sc j 0)
+              (set! j (+ j 8)))))
+        (call-leaf vmm_copy_words sc 72 mem (+ qb 256) 32)
+        (call-leaf vmm_copy_words sc 328 mem (+ qb 1408) 8)
+        (set! p (call-leaf vmm_line_stats out p sc)))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (and (< i ncpu) (!= (load-u64 cli 72) 0))
+      (let ((qb i64 (+ qgpa (shl (load-u64 cli (+ 288 (shl i 3))) 23))))
+        (put-u64! sc 0 i)
+        (call-leaf vmm_copy_words sc 8 mem (+ qb 576) 2)
+        (put-u64! sc 24 (load-u64 mem (+ qb 24)))
+        (set! p (call-leaf vmm_line_cal out p sc)))
+      (set! i (+ i 1)))
+    (call-leaf vmm_copy_words sc 0 host 16 5)
+    (put-u64! sc 8 0)
+    (set! i 0)
+    (while (< i (len res))
+      (put-u64! sc 8 (+ (load-u64 sc 8) (shl (bit-and (at res i) 1) 2)))
+      (set! i (+ i 1)))
+    (set! p (call-leaf vmm_line_mem out p sc))
+    (set! i 0)
+    (while (and (< i ncpu) (!= (load-u64 host 0) 0))
+      (let ((sm i64 (+ 69632 (shl i 6)))
+            (cm i64 (+ 71680 (shl i 5))))
+        (put-u64! sc 0 i)
+        (put-u64! sc 8 (shl (load-u64 mem (+ sm 8)) 2))
+        (put-u64! sc 16 (shl (load-u64 mem (+ sm 16)) 2))
+        (put-u64! sc 24 (shl (load-u64 mem (+ sm 56)) 2))
+        (call-leaf vmm_copy_words sc 32 mem (+ sm 32) 2)
+        (put-u64! sc 48 (shl (load-u64 mem (+ sm 48)) 2))
+        (call-leaf vmm_copy_words sc 56 mem cm 4)
+        (put-u64! sc 88 (shr (load-u64 host (+ (+ 56 (* i 56)) 48)) 10))
+        (set! p (call-leaf vmm_line_heap out p sc)))
+      (set! i (+ i 1)))
+    (return p)))
+
+;; Halt-exit plan for one live queue whose region is q (at least up to the TX used ring flags): clears each kick the
+;; guest deferred to this HLT exit (K-H-TXDEFER @720, K-H-RXDEFER @728) and requests it unless the device muted
+;; notifications (VRING_USED_F_NO_NOTIFY in the TX used ring flags @24576, RX @12288). Returns bit 0 = kick TX, bit 1 =
+;; kick RX, bit 2 = also poll TX completions (the guest waits for TX descriptors, K-H-TXBLK @560, or zero-copy frames,
+;; K-H-ZCWAIT @1544), or -1.
+(def vmm_halt_queue ((q (slice u8 mut))) -> i64
+  (if (< (len q) 24578) (return -1))
+  (let ((m i64 0))
+    (if (!= (load-u64 q 720) 0)
+      (progn
+        (put-u64! q 720 0)
+        (if (= (bit-and (load-u16 q 24576) 1) 0) (set! m 1))))
+    (if (!= (load-u64 q 728) 0)
+      (progn
+        (put-u64! q 728 0)
+        (if (= (bit-and (load-u16 q 12288) 1) 0) (set! m (bit-or m 2)))))
+    (if (!= (bit-or (load-u64 q 560) (load-u64 q 1544)) 0) (set! m (bit-or m 4)))
+    (return m)))
+
+;; Fills struct sockaddr_un sa (110 B) with the abstract AF_UNIX TAP claim name "\0uk_vmm.if<ifidx>". Returns the
+;; address length to bind (sun_family, the leading NUL and the name), or -1.
+(def vmm_claim_addr ((sa (slice u8 mut)) (ifidx i64)) -> i64
+  (if (or (< (len sa) 110) (<= ifidx 0) (> ifidx 2147483647)) (return -1))
+  (let ((p i64 (call-leaf vmm_put_bytes sa 3 (bytes "uk_vmm.if")))
+        (z i64 0))
+    (while (< z 3)
+      (put! sa z 0)
+      (set! z (+ z 1)))
+    (put! sa 0 1)
+    (set! p (call-leaf vmm_put_dec sa p ifidx))
+    (set! z p)
+    (while (< z 110)
+      (put! sa z 0)
+      (set! z (+ z 1)))
+    (return p)))
+
+;; Plans the guest-physical layout into lay (vmm_build_prefault_list cfg, 7 u64) from the CLI block cli for a kernel
+;; of ksz bytes: is_elf, vCPU and queue counts, the queue region base q_gpa (0xC00000 ELF, 0x400000 flat; 8 MiB per
+;; queue) and app_mode | halt << 8; code bytes and PT_LOAD count follow once the kernel is loaded. Returns the guest RAM
+;; size (the queue regions plus, for ELF, one 64 MiB heap shard per vCPU, rounded up to 2 MiB), or -1 for a flat
+;; kernel larger than 1 MiB or without --entry-off inside it.
+(def vmm_guest_layout ((lay (slice u8 mut)) (cli (slice u8)) (is_elf i64) (ksz i64)) -> i64
+  (if (or (< (len lay) 56) (< (len cli) 608)) (return -1))
+  (let* ((ncpu i64 (load-u64 cli 24))
+         (nq i64 (load-u64 cli 32))
+         (qgpa i64 (if (!= is_elf 0) 12582912 4194304))
+         (end i64 (+ (+ qgpa (shl nq 23)) (if (!= is_elf 0) (shl ncpu 26) 0))))
+    (if (and (= is_elf 0) (or (= (load-u64 cli 16) 0) (> ksz 1048576) (>= (load-u64 cli 8) ksz))) (return -1))
+    (put-u64! lay 0 (if (!= is_elf 0) 1 0))
+    (put-u64! lay 8 ncpu)
+    (put-u64! lay 16 nq)
+    (put-u64! lay 24 qgpa)
+    (put-u64! lay 32 0)
+    (put-u64! lay 40 0)
+    (put-u64! lay 48 (bit-or (load-u64 cli 120) (if (= (load-u64 cli 48) 1) 256 0)))
+    (return (bit-and (+ end 2097151) (bit-not 2097151)))))
+
+;; Routes a VirtIO-MMIO access of n bytes at guest-physical a from a vCPU owning queues [lo, hi) of nq: returns the
+;; queue index k (device window 0xd0000000 + k * 4 KiB), or -1 unless the access is 4 aligned bytes inside an owned
+;; queue's window.
+(def vmm_mmio_route ((a i64) (n i64) (nq i64) (lo i64) (hi i64)) -> i64
+  (if (or (u< a 3489660928) (u>= a (+ 3489660928 (shl nq 12))) (!= n 4) (!= (bit-and a 3) 0)) (return -1))
+  (let ((k i64 (shr (- a 3489660928) 12)))
+    (return (if (and (>= k lo) (< k hi)) k -1))))
+
+;; Fills struct vhost_vring_addr a (40 B) for virtqueue i of the started device registers vr (vmm_dev_ready passed):
+;; index, flags 0, then the host addresses (guest RAM mapped at host address base) of its descriptor table, used
+;; (device) ring and available (driver) ring; no dirty log. Returns 0 or -1.
+(def vmm_vring_addr ((a (slice u8 mut)) (vr (slice u8)) (i i64) (base i64)) -> i64
+  (if (or (< (len a) 40) (< (len vr) 96) (< i 0) (> i 1)) (return -1))
+  (let ((q i64 (+ 32 (shl i 5))))
+    (put-u32! a 0 i)
+    (put-u32! a 4 0)
+    (put-u64! a 8 (+ base (load-u64 vr (+ q 8))))
+    (put-u64! a 16 (+ base (load-u64 vr (+ q 24))))
+    (put-u64! a 24 (+ base (load-u64 vr (+ q 16))))
+    (put-u64! a 32 0)
+    (return 0)))
+
+;; Classifies a port I/O exit (direction, port, access size, count): 1 = debug console byte (OUT 0xe9, 1 byte),
+;; 2 = guest event word (OUT 0xea, 4 bytes), 0 = disallowed.
+(def vmm_io_kind ((dir i64) (port i64) (size i64) (count i64)) -> i64
+  (if (or (!= dir 1) (!= count 1)) (return 0))
+  (if (and (= port 233) (= size 1)) (return 1))
+  (if (and (= port 234) (= size 4)) (return 2))
+  (return 0))
+
+;; One 4-byte VirtIO-MMIO exit at register offset off of device registers vr (struct vdev_regs) whose boot block is bp
+;; (K-H-* words), with kvm_run's mmio data window data. With started < 0: a read stores the register value
+;; (vmm_mmio_read) into data[0..4); a write applies data[0..4) through vmm_mmio_batch (vendor register 0xf0, BCFG v1)
+;; or vmm_mmio_write and returns 1 when DRIVER_OK needs the device started, after which the caller (vhost_start) calls
+;; again with started = 1 (DRIVER_OK) or 0 (failed: DEVICE_NEEDS_RESET). The final status of each BCFG commit is
+;; mirrored into bp[3608] (K-H-BC-STATUS). Returns 0, 1, or -1 on a live-device reset (or invalid input).
+(def vmm_mmio_exit ((vr (slice u8 mut)) (bp (slice u8 mut)) (data (slice u8 mut)) (off i64) (is_write i64)
+                    (dfeat i64) (mac_last i64) (started i64)) -> i64
+  (if (or (< (len vr) 96) (< (len bp) 4096) (< (len data) 4)) (return -1))
+  (if (>= started 0)
+    (put-u32! vr 0 (bit-or (load-u32 vr 0) (if (!= started 0) 4 64)))
+    (progn
+      (if (= is_write 0)
+        (progn
+          (put-u32! data 0 (call-leaf vmm_mmio_read vr off dfeat mac_last))
+          (return 0)))
+      (let ((act i64 0))
+        (if (= off 240)
+          (set! act (call-leaf vmm_mmio_batch vr bp (load-u32 data 0) dfeat mac_last))
+          (set! act (call-leaf vmm_mmio_write vr off (load-u32 data 0) dfeat)))
+        (if (!= act 0) (return act)))))
+  (if (= off 240) (put-u64! bp 3608 (load-u32 vr 0)))
+  (return 0))
+
+;; Checks a tun/tap link's queue counts (rtnl_link_info li, see vmm_rtnl_parse_link): 0 when it is a tun/tap with
+;; nq attached and no disabled queues, 1 when it is not a tun/tap, 2 when it lacks the multi_queue queue-count
+;; attributes, 3 on other queue counts.
+(def vmm_tap_queues ((li (slice u8)) (nq i64)) -> i64
+  (if (< (len li) 28) (return 1))
+  (if (= (load-u32 li 8) 0) (return 1))
+  (if (or (= (load-u32 li 12) 0) (= (load-u32 li 20) 0)) (return 2))
+  (if (or (!= (load-u32 li 16) nq) (!= (load-u32 li 24) 0)) (return 3))
+  (return 0))
+
+;; Builds the guest page tables at pt (at least 0xA000 bytes, at guest-physical 0x1000) for the layout record lay
+;; (vmm_guest_layout): ELF64 W^X tables from perms (vmm_build_pt_elf), or flat tables with the image [0x100000,
+;; 0x100000 + code bytes) rounded up to a page RX (vmm_build_pt_flat). Returns 0, or nonzero when the build or self-check failed.
+(def vmm_build_pt ((pt (slice u8 mut)) (perms (slice u8)) (lay (slice u8)) (mem_size i64)) -> i64
+  (if (or (< (len pt) 40960) (< (len lay) 56)) (return -1))
+  (if (!= (load-u64 lay 0) 0) (return (call-leaf vmm_build_pt_elf pt perms mem_size)))
+  (return (call-leaf vmm_build_pt_flat pt mem_size (bit-and (+ (+ 1048576 (load-u64 lay 32)) 4095) (bit-not 4095)))))
+
+;; Offers one TSC sample s (5 i64: CLOCK_MONOTONIC_RAW before / after m0 / m1, CLOCK_REALTIME before / after r0 / r1,
+;; IA32_TSC) of a vCPU to its vmm_tsc_check record ts (TSC @8, CLOCK_MONOTONIC_RAW midpoint c @16, half-width h =
+;; ceil((m1 - m0) / 2) @24, so the read lies in [c - h, c + h]). A bracket with 0 < m0 <= m1 and m1 - m0 < 199999 ns
+;; (so h < 100 us, the vmm_tsc_check limit) replaces the record when none is kept yet (c = 0), when it is at most 20 us
+;; or when it is narrower than the kept one; wrapped, reversed or wider brackets are never kept, so a stall on every try
+;; leaves c = 0 and both uk_vmm.c and vmm_tsc_check fail closed. For vCPU 0 (first != 0) a replacement also stores its
+;; realtime midpoint as the boot wall clock in wall when 0 < r0 <= r1 and r1 - r0 < 200 us; otherwise a wall clock kept
+;; from an earlier bracket is carried forward by the change of c when that is in [0, 1 s], else cleared to 0, so a new
+;; TSC sample is never paired with a stale wall clock. Returns 1 once the kept bracket is at most 20 us and, for vCPU 0,
+;; wall is set; else 0 to sample again (uk_vmm.c stops after 64 tries, keeping the narrowest bracket for vmm_tsc_check
+;; to judge; vCPU 0 may then boot with wall = 0, which the guest PAL reports as no synchronized wall clock).
+(def vmm_tsc_bracket ((ts (slice u8 mut)) (wall (slice u8 mut)) (s (slice u8)) (first i64)) -> i64
+  (if (or (< (len ts) 32) (< (len wall) 8) (< (len s) 40)) (return 1))
+  (let ((m0 i64 (load-u64 s 0))
+        (m1 i64 (load-u64 s 8))
+        (r0 i64 (load-u64 s 16))
+        (r1 i64 (load-u64 s 24))
+        (c0 i64 (load-u64 ts 16)))
+    (if (and (> m0 0) (>= m1 m0) (u< (- m1 m0) 199999))
+      (let ((h i64 (/ (+ (- m1 m0) 1) 2))
+            (c i64 (+ m0 (/ (- m1 m0) 2))))
+        (if (or (= c0 0) (<= h 10000) (< h (load-u64 ts 24)))
+          (progn
+            (put-u64! ts 8 (load-u64 s 32))
+            (put-u64! ts 16 c)
+            (put-u64! ts 24 h)
+            (if (!= first 0)
+              (cond
+                ((and (> r0 0) (>= r1 r0) (u< (- r1 r0) 200000))
+                 (put-u64! wall 0 (+ r0 (/ (- r1 r0) 2))))
+                ((and (!= (load-u64 wall 0) 0) (> c0 0) (u<= (- c c0) 1000000000))
+                 (put-u64! wall 0 (+ (load-u64 wall 0) (- c c0))))
+                (t (put-u64! wall 0 0))))))))
+    (return
+      (if (and (!= (load-u64 ts 16) 0) (<= (load-u64 ts 24) 10000) (or (= first 0) (!= (load-u64 wall 0) 0)))
+        1
+        0))))

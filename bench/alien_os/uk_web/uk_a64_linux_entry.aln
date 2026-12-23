@@ -1,0 +1,86 @@
+#!/usr/bin/env alien-run
+;;; Emit the Linux-user-only AArch64 ABI adapter as an ELF64 relocatable object.
+;;; The process loader provides SP and zeroed .bss. This is not a QEMU virt boot entry.
+;;; Only this adapter contains raw ISA words and Linux SVCs. The HTTP and PAL objects do not.
+
+;; Convert the fixed ELF metadata lists to their binary records.
+(def- (encode-list a) ((f (fn (a) str)) (xs (list a))) -> (list str)
+  (if (null xs) nil (cons (funcall f (car xs)) (encode-list f (cdr xs)))))
+
+;; Raw instructions for a Linux process entry and two syscall leaves; BL and ADRP/ADD are relocated.
+(def- entry-code () -> str
+  (bytes-concat (encode-list bytes-u32
+    (list
+      ;; _start: publish context, init, run, detach, shut down. CBNZ x0 skips remaining calls on failure.
+      2415919123 2432696947 2853372896 2483027968 3036676384
+      2483027968 3036676320 2853372896 2483027968 3036676224
+      2483027968 3036676160 2483027968
+      ;; CMP x0, #0; CSET w0, NE: turn any nonzero status into a Linux process exit code of 1.
+      4043309087 446629856 3531606984 3556769793 3558866944
+      ;; alienos_pal_exit(ctx, code, sp): forward code to the exit_group path above.
+      2852193248 402653180
+      ;; alienos_pal_write(ctx, fd, buf, len): shift args into Linux write(fd, buf, len) registers.
+      2852193248 2852258785 2852324322 3531606024 3556769793 3596551104))))
+
+;; Encode one little-endian halfword.
+(def- le16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+;; Pack consecutive little-endian ELF fields.
+(def- u32s ((xs (list i64))) -> str (bytes-concat (encode-list bytes-u32 xs)))
+
+;; Pack consecutive little-endian ELF fields.
+(def- u64s ((xs (list i64))) -> str (bytes-concat (encode-list bytes-u64 xs)))
+
+;; Construct one symbol table record; the zero symbol is all zeroes.
+(def- symbol ((strings str) (name str) (info i64) (sec i64) (value i64) (size i64)) -> str
+  (bytes-concat (list (bytes-u32 (string-find strings (cat name (bytes-byte 0)) 0))
+                  (le16 info) (le16 sec) (u64s (list value size)))))
+
+;; A relocation for an instruction in the startup block with no addend.
+(def- rela ((off i64) (sym i64) (kind i64)) -> str
+  (bytes-concat (list (bytes-u64 off) (u32s (list kind sym)) (bytes-u64 0))))
+
+;; Header for one relocatable section; its load-time address is zero.
+(def- section ((name i64) (kind i64) (flags i64) (off i64) (size i64) (link i64) (info i64) (align i64) (entsz i64)) -> str
+  (bytes-concat (list (u32s (list name kind)) (u64s (list flags 0 off size))
+                  (u32s (list link info)) (u64s (list align entsz)))))
+
+;; Build the small adapter object, with a 4 KiB aligned COMMON symbol for the zeroed PAL pool.
+(def- entry-object () -> str
+  (let* ((z (bytes-byte 0))
+         (imports (list "alienos_pal_set_ctx" "alien_lib_init" "uk_a64_run"
+                    "alien_lib_thread_detach" "alien_lib_shutdown"))
+         (st (cat (string-join (append (list "" "_start" "alienos_pal_exit" "alienos_pal_write" "uk_a64_context") imports) z) z))
+         (sh (cat (string-join (list "" ".text" ".rela.text" ".symtab" ".strtab" ".shstrtab") z) z))
+         (text (entry-code))
+         (rel (bytes-concat (list (rela 0 4 275) (rela 4 4 277) (rela 12 5 283) (rela 20 6 283)
+                              (rela 32 7 283) (rela 40 8 283) (rela 48 9 283))))
+         (syms (bytes-concat
+                 (append (list (symbol st "" 0 0 0 0) (symbol st "_start" 18 1 0 72)
+                           (symbol st "alienos_pal_exit" 18 1 72 8) (symbol st "alienos_pal_write" 18 1 80 24)
+                           (symbol st "uk_a64_context" 17 65522 4096 (fx* 4096 (fx+ 17 8192))))
+                   (encode-list (lambda ((nm str)) -> str (symbol st nm 16 0 0 0)) imports))))
+         (text-off 64)
+         (rel-off (fx+ text-off (len text)))
+         (sym-off (fx+ rel-off (len rel)))
+         (st-off (fx+ sym-off (len syms)))
+         (shstr-off (fx+ st-off (len st)))
+         (end (fx+ shstr-off (len sh)))
+         (shoff (fxand (fx+ end 7) -8))
+         (hdr (bytes-concat (list (bytes-u32 1179403647) (bytes-u32 65794) (bytes-u64 0)
+                              (le16 1) (le16 183) (bytes-u32 1) (u64s (list 0 0 shoff)) (bytes-u32 0)
+                              (bytes-concat (encode-list le16 (list 64 0 0 64 6 5)))))))
+    (bytes-concat (list hdr text rel syms st sh (sub (bytes-u64 0) 0 (fx- shoff end))
+                    (section 0 0 0 0 0 0 0 0 0)
+                    (section (string-find sh ".text" 0) 1 6 text-off (len text) 0 0 16 0)
+                    (section (string-find sh ".rela.text" 0) 4 64 rel-off (len rel) 3 1 8 24)
+                    (section (string-find sh ".symtab" 0) 2 0 sym-off (len syms) 4 1 8 24)
+                    (section (string-find sh ".strtab" 0) 3 0 st-off (len st) 0 0 1 0)
+                    (section (string-find sh ".shstrtab" 0) 3 0 shstr-off (len sh) 0 0 1 0)))))
+
+;; Write to the output path chosen by the test runner.
+(def xa-cli-main () -> i64 (!fs !io)
+  (let ((args (cdr (sys-argv))))
+    (if (fx= (len args) 1)
+      (progn (write-file (car args) (entry-object)) 0)
+      (progn (print-err "Usage: uk_a64_linux_entry.aln OUT.o") 1))))
