@@ -301,3 +301,876 @@
         (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)
         (xav-fp-bfs-explicit-targets (list ent) (put (map) ent t) bm cbm self-lbl ulbl iset m)))
     (xav-fp-scan-explicit-targets air-fn self-lbl ulbl iset m)))
+
+;; Record reverse edges `callee -> callers` for one caller `nm`'s callee list `ds` (with per-caller dedup via `seen`)
+;; and report whether any callee is already disqualified (absent from `wmap`).
+(def- xav-amir-ipra-rev-deps ((nm str) (ds list) (wmap xai-str-int-map) (seen map) (rev map) (bad bool))
+  -> (values map bool)
+  (if (null ds)
+    (values rev bad)
+    (let ((d (car ds)))
+      (cond
+        ((has seen d) (xav-amir-ipra-rev-deps nm (cdr ds) wmap seen rev bad))
+        ((not (has wmap d)) (xav-amir-ipra-rev-deps nm (cdr ds) wmap (put seen d t) rev t))
+        (t (xav-amir-ipra-rev-deps nm (cdr ds) wmap (put seen d t)
+             (put rev d (cons nm (get-or rev d nil))) bad))))))
+
+;; Build reverse caller adjacency map `rev` (`callee -> callers`) and initial disqualified-caller worklist `bad-wl`
+;; in one O(V + E) pass over `edges`.
+(def- xav-amir-ipra-build-rev ((edges list) (wmap xai-str-int-map) (rev map) (bad-wl list))
+  -> (values map list)
+  (if (null edges)
+    (values rev bad-wl)
+    (let* ((e (car edges)) (nm (car e)))
+      (bind (rev1 bad) (xav-amir-ipra-rev-deps nm (cdr e) wmap (map) rev nil)
+        (xav-amir-ipra-build-rev (cdr edges) wmap rev1 (if bad (cons nm bad-wl) bad-wl))))))
+
+;; Append every surviving caller in `cs` (still present in `wmap`) onto prune worklist `wl`.
+(def- xav-amir-ipra-prune-enq ((cs list) (wmap xai-str-int-map) (wl list)) -> list
+  (if (null cs)
+    wl
+    (let ((c (car cs)))
+      (xav-amir-ipra-prune-enq (cdr cs) wmap (if (has wmap c) (cons c wl) wl)))))
+
+;; O(V + E) reverse-adjacency worklist GFP pruning: deletes every function that transitively calls a disqualified callee.
+(def- xav-amir-ipra-prune-wl ((wl list) (rev map) (wmap xai-str-int-map)) -> xai-str-int-map
+  (if (null wl)
+    wmap
+    (let ((fn (car wl)) (rest (cdr wl)))
+      (if (not (has wmap fn))
+        (xav-amir-ipra-prune-wl rest rev wmap)
+        (let ((w1 (del wmap fn)))
+          (xav-amir-ipra-prune-wl (xav-amir-ipra-prune-enq (get-or rev fn nil) w1 rest) rev w1))))))
+
+;; Propagate callee mask `cmask` into every surviving caller in `cs`, queueing modified callers not already in `in-wl`,
+;; decrementing edge-visit budget `steps` per visited edge (returns `steps < 0` on budget exhaustion).
+(def- xav-amir-ipra-lfp-push ((cs list) (cmask i64) (wmap xai-str-int-map) (wl list) (in-wl map) (steps i64))
+  -> (values xai-str-int-map list map i64)
+  (cond
+    ((null cs) (values wmap wl in-wl steps))
+    ((fx<= steps 0) (values wmap wl in-wl -1))
+    (t
+     (let ((c (car cs)) (s1 (fx- steps 1)))
+       (if (not (has wmap c))
+         (xav-amir-ipra-lfp-push (cdr cs) cmask wmap wl in-wl s1)
+         (let* ((ov (get wmap c)) (nv (fxor ov cmask)))
+           (if (fx= nv ov)
+             (xav-amir-ipra-lfp-push (cdr cs) cmask wmap wl in-wl s1)
+             (let ((w1 (put wmap c nv)))
+               (if (has in-wl c)
+                 (xav-amir-ipra-lfp-push (cdr cs) cmask w1 wl in-wl s1)
+                 (xav-amir-ipra-lfp-push (cdr cs) cmask w1 (cons c wl) (put in-wl c t) s1))))))))))
+
+;; O(V + E) worklist LFP write-mask propagation bounded by edge-visit budget `steps`, returning `(values wmap rem)`.
+(def- xav-amir-ipra-lfp-wl ((wl list) (in-wl map) (rev map) (wmap xai-str-int-map) (steps i64)) -> (values xai-str-int-map i64)
+  (cond
+    ((null wl) (values wmap steps))
+    ((fx<= steps 0) (values (map) -1))
+    (t (let* ((fn (car wl)) (rest (cdr wl)) (iw1 (del in-wl fn)) (cmask (get-or wmap fn 69575)))
+         (bind (w1 wl1 iw2 s1) (xav-amir-ipra-lfp-push (get-or rev fn nil) cmask wmap rest iw1 steps)
+           (if (fx< s1 0) (values (map) -1) (xav-amir-ipra-lfp-wl wl1 iw2 rev w1 s1)))))))
+
+;; Count total caller->callee edges across `edges` in O(V + E) for the default LFP edge-visit budget.
+(def- xav-amir-ipra-edge-cnt ((edges list) (acc i64)) -> i64
+  (if (null edges) acc (xav-amir-ipra-edge-cnt (cdr edges) (fx+ acc (xav-list-len (cdr (car edges)))))))
+
+;; Seed LFP worklist with every surviving callee in `wmap` that has callers in `rev` and a non-zero local write mask.
+(def- xav-amir-ipra-lfp-seed ((wmap xai-str-int-map) (rev map)) -> (values list map)
+  (let ((wl (map-fold
+              (lambda ((acc list) (fn str) (m i64)) -> list
+                (if (and (not (fx= m 0)) (has rev fn)) (cons fn acc) acc))
+              nil wmap))
+        (iw (map-fold
+              (lambda ((acc map) (fn str) (m i64)) -> map
+                (if (and (not (fx= m 0)) (has rev fn)) (put acc fn t) acc))
+              (map) wmap)))
+    (values wl iw)))
+
+;; O(V + E) worklist solver for x86-64 verifier IPRA GFP eligibility pruning + LFP write-mask propagation
+;; with edge-visit budget `steps` (`< 0` uses default `64 + 16 * (V + E)`), returning `(values wmap edge-visits)`.
+(def xav-amir-ipra-solve-wl-counted ((edges0 list) (w0 xai-str-int-map) (steps i64)) -> (values xai-str-int-map i64)
+  (bind (rev bad-wl) (xav-amir-ipra-build-rev edges0 w0 (map) nil)
+    (let ((w1 (xav-amir-ipra-prune-wl bad-wl rev w0))
+          (bud (if (fx< steps 0)
+                 (fx+ 64 (fx* 16 (fx+ (map-len w0) (xav-amir-ipra-edge-cnt edges0 0))))
+                 steps)))
+      (if (fx= (map-len w1) 0)
+        (values w1 0)
+        (bind (wl0 iw0) (xav-amir-ipra-lfp-seed w1 rev)
+          (bind (wf rem) (xav-amir-ipra-lfp-wl wl0 iw0 rev w1 bud)
+            (values wf (if (fx< rem 0) (fx+ bud 1) (fx- bud rem)))))))))
+
+;; O(V + E) worklist solver for x86-64 verifier IPRA with an explicit edge-visit budget `steps`.
+(def xav-amir-ipra-solve-wl-budget ((edges0 list) (w0 xai-str-int-map) (steps i64)) -> xai-str-int-map
+  (bind (wf _ev) (xav-amir-ipra-solve-wl-counted edges0 w0 steps) wf))
+
+;; O(V + E) worklist solver for x86-64 verifier IPRA GFP eligibility pruning + LFP write-mask propagation.
+(def xav-amir-ipra-solve-wl ((edges0 list) (w0 xai-str-int-map)) -> xai-str-int-map
+  (xav-amir-ipra-solve-wl-budget edges0 w0 -1))
+
+;; Persistent AVL tree of 256-byte (32-slot) deep-`'clob` chunk bitmasks `#(chunk-id mask32 height left right)`.
+;; Guarantees O(log M) insert/delete (where M <= C/32 for dense deep slots) and tail-recursive O(log M) range-hit
+;; queries for arbitrary span widths (1 B to 8 MiB+).
+(def- xav-rs-cavl-h (nd) -> i64
+  (if (null nd) 0 (at nd 2)))
+
+(def- xav-rs-cavl-mk ((k i64) (m i64) l r) -> vec
+  (let ((hl (xav-rs-cavl-h l)) (hr (xav-rs-cavl-h r)))
+    (vec k m (fx+ 1 (if (fx> hl hr) hl hr)) l r)))
+
+(def- xav-rs-cavl-rot-r ((nd vec)) -> vec
+  (let ((l (at nd 3)))
+    (xav-rs-cavl-mk (at l 0) (at l 1) (at l 3)
+      (xav-rs-cavl-mk (at nd 0) (at nd 1) (at l 4) (at nd 4)))))
+
+(def- xav-rs-cavl-rot-l ((nd vec)) -> vec
+  (let ((r (at nd 4)))
+    (xav-rs-cavl-mk (at r 0) (at r 1)
+      (xav-rs-cavl-mk (at nd 0) (at nd 1) (at nd 3) (at r 3))
+      (at r 4))))
+
+(def- xav-rs-cavl-bal ((k i64) (m i64) l r) -> vec
+  (let ((bf (fx- (xav-rs-cavl-h l) (xav-rs-cavl-h r))))
+    (cond
+      ((fx> bf 1)
+       (if (fx< (fx- (xav-rs-cavl-h (at l 3)) (xav-rs-cavl-h (at l 4))) 0)
+         (xav-rs-cavl-rot-r (xav-rs-cavl-mk k m (xav-rs-cavl-rot-l l) r))
+         (xav-rs-cavl-rot-r (xav-rs-cavl-mk k m l r))))
+      ((fx< bf -1)
+       (if (fx> (fx- (xav-rs-cavl-h (at r 3)) (xav-rs-cavl-h (at r 4))) 0)
+         (xav-rs-cavl-rot-l (xav-rs-cavl-mk k m l (xav-rs-cavl-rot-r r)))
+         (xav-rs-cavl-rot-l (xav-rs-cavl-mk k m l r))))
+      (t (xav-rs-cavl-mk k m l r)))))
+
+;; Set 32-bit mask `bits` (non-zero) in chunk `ck`, counting visited nodes in `steps` and preserving `eq`.
+(def xav-rs-cavl-or-s (nd (ck i64) (bits i64) (steps i64)) -> (values vec i64)
+  (let ((s1 (fx+ steps 1)))
+    (if (null nd)
+      (values (vec ck bits 1 nil nil) s1)
+      (let ((k (at nd 0)) (m (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+        (cond
+          ((fx< ck k)
+           (bind (nl s2) (xav-rs-cavl-or-s l ck bits s1)
+             (values (if (eq nl l) nd (xav-rs-cavl-bal k m nl r)) s2)))
+          ((fx> ck k)
+           (bind (nr s2) (xav-rs-cavl-or-s r ck bits s1)
+             (values (if (eq nr r) nd (xav-rs-cavl-bal k m l nr)) s2)))
+          (t
+           (let ((nm (fxor m bits)))
+             (values (if (fx= nm m) nd (vec k nm (at nd 2) l r)) s1))))))))
+
+;; Set 32-bit mask `bits` (non-zero) in chunk `ck`, preserving pointer identity (`eq`) when already set.
+(def xav-rs-cavl-or (nd (ck i64) (bits i64)) -> vec
+  (bind (res _s) (xav-rs-cavl-or-s nd ck bits 0) res))
+
+;; Remove and return the minimum-key node `(values min-k min-m rest-tree)` of non-null AVL tree `nd`.
+(def- xav-rs-cavl-pop-min ((nd vec)) -> (values i64 i64 any)
+  (let ((l (at nd 3)))
+    (if (null l)
+      (values (at nd 0) (at nd 1) (at nd 4))
+      (bind (mk mm nl) (xav-rs-cavl-pop-min l)
+        (values mk mm (xav-rs-cavl-bal (at nd 0) (at nd 1) nl (at nd 4)))))))
+
+;; Clear 32-bit mask `bits` in chunk `ck`, deleting empty chunks and preserving `eq` when unchanged.
+(def xav-rs-cavl-clr (nd (ck i64) (bits i64))
+  (if (null nd)
+    nil
+    (let ((k (at nd 0)) (m (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+      (cond
+        ((fx< ck k)
+         (let ((nl (xav-rs-cavl-clr l ck bits)))
+           (if (eq nl l) nd (xav-rs-cavl-bal k m nl r))))
+        ((fx> ck k)
+         (let ((nr (xav-rs-cavl-clr r ck bits)))
+           (if (eq nr r) nd (xav-rs-cavl-bal k m l nr))))
+        (t
+         (let ((nm (fxand m (fxxor bits -1))))
+           (cond
+             ((fx= nm m) nd)
+             ((not (fx= nm 0)) (vec k nm (at nd 2) l r))
+             ((null l) r)
+             ((null r) l)
+             (t
+              (bind (sk sm nr) (xav-rs-cavl-pop-min r)
+                (xav-rs-cavl-bal sk sm l nr))))))))))
+
+;; Join `l`, `(k, m)`, `r` when `h(l) > h(r) + 1`, descending `l`'s right spine in O(h(l) - h(r)).
+(def- xav-rs-cavl-join-r ((l vec) (k i64) (m i64) r) -> vec
+  (let ((lk (at l 0)) (lm (at l 1)) (ll (at l 3)) (lr (at l 4)))
+    (if (fx<= (xav-rs-cavl-h lr) (fx+ (xav-rs-cavl-h r) 1))
+      (xav-rs-cavl-bal lk lm ll (xav-rs-cavl-mk k m lr r))
+      (xav-rs-cavl-bal lk lm ll (xav-rs-cavl-join-r lr k m r)))))
+
+;; Join `l`, `(k, m)`, `r` when `h(r) > h(l) + 1`, descending `r`'s left spine in O(h(r) - h(l)).
+(def- xav-rs-cavl-join-l (l (k i64) (m i64) (r vec)) -> vec
+  (let ((rk (at r 0)) (rm (at r 1)) (rl (at r 3)) (rr (at r 4)))
+    (if (fx<= (xav-rs-cavl-h rl) (fx+ (xav-rs-cavl-h l) 1))
+      (xav-rs-cavl-bal rk rm (xav-rs-cavl-mk k m l rl) rr)
+      (xav-rs-cavl-bal rk rm (xav-rs-cavl-join-l l k m rl) rr))))
+
+;; Adams O(|h(l) - h(r)|) AVL join of disjoint chunk trees `l < k < r` with non-zero mask `m`.
+(def- xav-rs-cavl-join ((k i64) (m i64) l r) -> vec
+  (let ((hl (xav-rs-cavl-h l)) (hr (xav-rs-cavl-h r)))
+    (cond
+      ((fx> hl (fx+ hr 1)) (xav-rs-cavl-join-r l k m r))
+      ((fx> hr (fx+ hl 1)) (xav-rs-cavl-join-l l k m r))
+      (t (xav-rs-cavl-mk k m l r)))))
+
+;; Split AVL tree `nd` at chunk key `ck`, returning `(values lt found-mask gt steps)` while preserving `eq`.
+(def- xav-rs-cavl-split-s (nd (ck i64) (steps i64)) -> (values any i64 any i64)
+  (let ((s1 (fx+ steps 1)))
+    (if (null nd)
+      (values nil 0 nil s1)
+      (let ((k (at nd 0)) (m (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+        (cond
+          ((fx= ck k) (values l m r s1))
+          ((fx< ck k)
+           (bind (ll fm lr s2) (xav-rs-cavl-split-s l ck s1)
+             (values ll fm (if (eq lr l) nd (xav-rs-cavl-join k m lr r)) s2)))
+          (t
+           (bind (rl fm rr s2) (xav-rs-cavl-split-s r ck s1)
+             (values (if (eq rl r) nd (xav-rs-cavl-join k m l rl)) fm rr s2))))))))
+
+;; Hedge/Adams AVL union with per-node `(eq ta tb)` short-circuit: O(d log(M/d + 1)) for d-chunk persistent diffs,
+;; preserving pointer identity `eq` on `ta` whenever unchanged, returning `(values tree steps)`.
+(def xav-rs-cavl-union-s (ta tb (steps i64)) -> (values any i64)
+  (let ((s1 (fx+ steps 1)))
+    (cond
+      ((null tb) (values ta s1))
+      ((null ta) (values tb s1))
+      ((eq ta tb) (values ta s1))
+      (t
+       (let ((ka (at ta 0)) (ma (at ta 1)) (la (at ta 3)) (ra (at ta 4))
+             (kb (at tb 0)))
+         (if (fx= ka kb)
+           (bind (nl s2) (xav-rs-cavl-union-s la (at tb 3) s1)
+             (bind (nr s3) (xav-rs-cavl-union-s ra (at tb 4) s2)
+               (let ((nm (fxor ma (at tb 1))))
+                 (values (if (and (fx= nm ma) (eq nl la) (eq nr ra)) ta (xav-rs-cavl-join ka nm nl nr)) s3))))
+           (bind (lb mb rb s2) (xav-rs-cavl-split-s tb ka s1)
+             (bind (nl s3) (xav-rs-cavl-union-s la lb s2)
+               (bind (nr s4) (xav-rs-cavl-union-s ra rb s3)
+                 (let ((nm (fxor ma mb)))
+                   (values (if (and (fx= nm ma) (eq nl la) (eq nr ra)) ta (xav-rs-cavl-join ka nm nl nr)) s4)))))))))))
+
+;; Union two deep-`'clob` chunk AVL trees in O(d log(M/d + 1)), preserving `eq` on `ta` when unchanged.
+(def xav-rs-cavl-union (ta tb)
+  (bind (res _s) (xav-rs-cavl-union-s ta tb 0) res))
+
+;; Tail-recursive O(log M) range-hit query: true iff any set bit in `nd` intersects chunks `[clo, chi]` masked by `wlo`/`whi`.
+(def xav-rs-cavl-hit-p (nd (clo i64) (chi i64) (wlo i64) (whi i64)) -> bool
+  (if (null nd)
+    nil
+    (let ((k (at nd 0)) (m (at nd 1)))
+      (cond
+        ((fx< k clo) (xav-rs-cavl-hit-p (at nd 4) clo chi wlo whi))
+        ((fx> k chi) (xav-rs-cavl-hit-p (at nd 3) clo chi wlo whi))
+        ((fx= clo chi) (not (fx= (fxand m (fxand wlo whi)) 0)))
+        ((fx= k clo)
+         (if (not (fx= (fxand m wlo) 0))
+           t
+           (xav-rs-cavl-hit-p (at nd 4) (fx+ clo 1) chi 4294967295 whi)))
+        ((fx= k chi)
+         (if (not (fx= (fxand m whi) 0))
+           t
+           (xav-rs-cavl-hit-p (at nd 3) clo (fx- chi 1) wlo 4294967295)))
+        (t t)))))
+
+;; Verify AVL invariants (strict BST order, `|hl - hr| <= 1`, non-zero masks), returning `(values ok height nodes)`.
+(def xav-rs-cavl-check (nd has-lo (lo i64) has-hi (hi i64)) -> (values bool i64 i64)
+  (if (null nd)
+    (values t 0 0)
+    (let ((k (at nd 0)) (m (at nd 1)) (h (at nd 2)) (l (at nd 3)) (r (at nd 4)))
+      (if (or (fx= m 0) (and has-lo (fx<= k lo)) (and has-hi (fx>= k hi)))
+        (values nil 0 0)
+        (bind (okl hl nl) (xav-rs-cavl-check l has-lo lo t k)
+          (bind (okr hr nr) (xav-rs-cavl-check r t k has-hi hi)
+            (let ((eh (fx+ 1 (if (fx> hl hr) hl hr))) (bf (fx- hl hr)))
+              (values (and okl okr (fx= h eh) (fx>= bf -1) (fx<= bf 1)) eh (fx+ 1 (fx+ nl nr))))))))))
+
+;; Persistent AVL tree of overflow stack slots `#(off val hf left right)` where `hf = (height << 2) | flags`:
+;;   bit 0 (1): subtree contains a non-nil-identity tag (`'fx`, `'alloc`, or unknown tag -> cannot skip nil-merge/drop-fx)
+;;   bit 1 (2): subtree contains a shallow packed-range key (`-312..-16`, 8-aligned) or unknown tag (`merge(v, v) != v`).
+;; Enables O(d log M) `eq`-short-circuited overflow joins with zero key sorting.
+(def- xav-rs-oavl-node-flags ((k i64) val) -> i64
+  (let* ((c (xav-rs-enc val))
+         (b0 (if (or (fx= c 1) (fx< c 0)) 1 0))
+         (b1 (if (or (and (fx< c 0) (not (eq val 'alloc)))
+                     (and (fx<= k -16) (fx>= k -312) (fx= (fxand k 7) 0)))
+               2 0)))
+    (fxor b0 b1)))
+
+(def- xav-rs-oavl-h (nd) -> i64
+  (if (null nd) 0 (fxshr (at nd 2) 2)))
+
+(def- xav-rs-oavl-fl (nd) -> i64
+  (if (null nd) 0 (fxand (at nd 2) 3)))
+
+(def- xav-rs-oavl-mk ((k i64) v l r) -> vec
+  (let ((hl (xav-rs-oavl-h l)) (hr (xav-rs-oavl-h r))
+        (fl (fxor (xav-rs-oavl-node-flags k v) (fxor (xav-rs-oavl-fl l) (xav-rs-oavl-fl r)))))
+    (vec k v (fxor (fxshl (fx+ 1 (if (fx> hl hr) hl hr)) 2) fl) l r)))
+
+(def- xav-rs-oavl-rot-r ((nd vec)) -> vec
+  (let ((l (at nd 3)))
+    (xav-rs-oavl-mk (at l 0) (at l 1) (at l 3)
+      (xav-rs-oavl-mk (at nd 0) (at nd 1) (at l 4) (at nd 4)))))
+
+(def- xav-rs-oavl-rot-l ((nd vec)) -> vec
+  (let ((r (at nd 4)))
+    (xav-rs-oavl-mk (at r 0) (at r 1)
+      (xav-rs-oavl-mk (at nd 0) (at nd 1) (at nd 3) (at r 3))
+      (at r 4))))
+
+(def- xav-rs-oavl-bal ((k i64) v l r) -> vec
+  (let ((bf (fx- (xav-rs-oavl-h l) (xav-rs-oavl-h r))))
+    (cond
+      ((fx> bf 1)
+       (if (fx< (fx- (xav-rs-oavl-h (at l 3)) (xav-rs-oavl-h (at l 4))) 0)
+         (xav-rs-oavl-rot-r (xav-rs-oavl-mk k v (xav-rs-oavl-rot-l l) r))
+         (xav-rs-oavl-rot-r (xav-rs-oavl-mk k v l r))))
+      ((fx< bf -1)
+       (if (fx> (fx- (xav-rs-oavl-h (at r 3)) (xav-rs-oavl-h (at r 4))) 0)
+         (xav-rs-oavl-rot-l (xav-rs-oavl-mk k v l (xav-rs-oavl-rot-r r)))
+         (xav-rs-oavl-rot-l (xav-rs-oavl-mk k v l r))))
+      (t (xav-rs-oavl-mk k v l r)))))
+
+(def- xav-rs-oavl-pop-min ((nd vec)) -> (values i64 any any)
+  (let ((l (at nd 3)))
+    (if (null l)
+      (values (at nd 0) (at nd 1) (at nd 4))
+      (bind (mk mv nl) (xav-rs-oavl-pop-min l)
+        (values mk mv (xav-rs-oavl-bal (at nd 0) (at nd 1) nl (at nd 4)))))))
+
+(def- xav-rs-oavl-join-r ((l vec) (k i64) v r) -> vec
+  (let ((lk (at l 0)) (lv (at l 1)) (ll (at l 3)) (lr (at l 4)))
+    (if (fx<= (xav-rs-oavl-h lr) (fx+ (xav-rs-oavl-h r) 1))
+      (xav-rs-oavl-bal lk lv ll (xav-rs-oavl-mk k v lr r))
+      (xav-rs-oavl-bal lk lv ll (xav-rs-oavl-join-r lr k v r)))))
+
+(def- xav-rs-oavl-join-l (l (k i64) v (r vec)) -> vec
+  (let ((rk (at r 0)) (rv (at r 1)) (rl (at r 3)) (rr (at r 4)))
+    (if (fx<= (xav-rs-oavl-h rl) (fx+ (xav-rs-oavl-h l) 1))
+      (xav-rs-oavl-bal rk rv (xav-rs-oavl-mk k v l rl) rr)
+      (xav-rs-oavl-bal rk rv (xav-rs-oavl-join-l l k v rl) rr))))
+
+(def- xav-rs-oavl-join ((k i64) v l r) -> vec
+  (let ((hl (xav-rs-oavl-h l)) (hr (xav-rs-oavl-h r)))
+    (cond
+      ((fx> hl (fx+ hr 1)) (xav-rs-oavl-join-r l k v r))
+      ((fx> hr (fx+ hl 1)) (xav-rs-oavl-join-l l k v r))
+      (t (xav-rs-oavl-mk k v l r)))))
+
+(def- xav-rs-oavl-join2 (l r)
+  (cond
+    ((null l) r)
+    ((null r) l)
+    (t (bind (sk sv nr) (xav-rs-oavl-pop-min r) (xav-rs-oavl-join sk sv l nr)))))
+
+;; Tail-recursive O(log M) lookup in overflow slot AVL `nd`.
+(def xav-rs-oavl-get (nd (off i64))
+  (if (null nd)
+    nil
+    (let ((k (at nd 0)))
+      (cond
+        ((fx< off k) (xav-rs-oavl-get (at nd 3) off))
+        ((fx> off k) (xav-rs-oavl-get (at nd 4) off))
+        (t (at nd 1))))))
+
+;; Insert/update `off -> val` (non-nil `val`) in overflow AVL `nd`, counting visited nodes and preserving `eq`.
+(def xav-rs-oavl-put-s (nd (off i64) val (steps i64)) -> (values vec i64)
+  (let ((s1 (fx+ steps 1)))
+    (if (null nd)
+      (values (xav-rs-oavl-mk off val nil nil) s1)
+      (let ((k (at nd 0)) (v (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+        (cond
+          ((fx< off k)
+           (bind (nl s2) (xav-rs-oavl-put-s l off val s1)
+             (values (if (eq nl l) nd (xav-rs-oavl-bal k v nl r)) s2)))
+          ((fx> off k)
+           (bind (nr s2) (xav-rs-oavl-put-s r off val s1)
+             (values (if (eq nr r) nd (xav-rs-oavl-bal k v l nr)) s2)))
+          ((eq v val) (values nd s1))
+          (t (values (xav-rs-oavl-mk k val l r) s1)))))))
+
+;; Delete `off` from overflow AVL `nd`, preserving `eq` when absent.
+(def xav-rs-oavl-del (nd (off i64))
+  (if (null nd)
+    nil
+    (let ((k (at nd 0)) (v (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+      (cond
+        ((fx< off k)
+         (let ((nl (xav-rs-oavl-del l off)))
+           (if (eq nl l) nd (xav-rs-oavl-bal k v nl r))))
+        ((fx> off k)
+         (let ((nr (xav-rs-oavl-del r off)))
+           (if (eq nr r) nd (xav-rs-oavl-bal k v l nr))))
+        ((null l) r)
+        ((null r) l)
+        (t
+         (bind (sk sv nr) (xav-rs-oavl-pop-min r)
+           (xav-rs-oavl-bal sk sv l nr)))))))
+
+;; Split overflow AVL `nd` at `off`, returning `(values lt found-val gt steps)` and preserving `eq`.
+(def- xav-rs-oavl-split-s (nd (off i64) (steps i64)) -> (values any any any i64)
+  (let ((s1 (fx+ steps 1)))
+    (if (null nd)
+      (values nil nil nil s1)
+      (let ((k (at nd 0)) (v (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+        (cond
+          ((fx= off k) (values l v r s1))
+          ((fx< off k)
+           (bind (ll fv lr s2) (xav-rs-oavl-split-s l off s1)
+             (values ll fv (if (eq lr l) nd (xav-rs-oavl-join k v lr r)) s2)))
+          (t
+           (bind (rl fv rr s2) (xav-rs-oavl-split-s r off s1)
+             (values (if (eq rl r) nd (xav-rs-oavl-join k v l rl)) fv rr s2))))))))
+
+;; Apply `xav-rslots-merge-val(v, nil)` across `nd`, skipping subtrees with bit-0 == 0 in O(1).
+(def- xav-rs-oavl-merge-nil-s (nd (steps i64)) -> (values any i64)
+  (let ((s1 (fx+ steps 1)))
+    (if (or (null nd) (fx= (fxand (at nd 2) 1) 0))
+      (values nd s1)
+      (let ((k (at nd 0)) (v (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+        (bind (nl s2) (xav-rs-oavl-merge-nil-s l s1)
+          (bind (nr s3) (xav-rs-oavl-merge-nil-s r s2)
+            (let ((nv (xav-rslots-merge-val v nil)))
+              (cond
+                ((null nv) (values (xav-rs-oavl-join2 nl nr) s3))
+                ((and (eq nv v) (eq nl l) (eq nr r)) (values nd s3))
+                (t (values (xav-rs-oavl-join k nv nl nr) s3))))))))))
+
+;; Adams split/join overflow AVL merge with per-node `(eq ta tb)` short-circuit: O(d log(M/d + 1)) for d-slot diffs.
+(def xav-rs-oavl-merge-s (ta tb (steps i64)) -> (values any i64)
+  (let ((s1 (fx+ steps 1)))
+    (cond
+      ((null tb) (xav-rs-oavl-merge-nil-s ta s1))
+      ((null ta) (xav-rs-oavl-merge-nil-s tb s1))
+      ((and (eq ta tb) (fx= (fxand (at ta 2) 2) 0)) (values ta s1))
+      (t
+       (let ((ka (at ta 0)) (va (at ta 1)) (la (at ta 3)) (ra (at ta 4))
+             (kb (at tb 0)))
+         (if (fx= ka kb)
+           (bind (nl s2) (xav-rs-oavl-merge-s la (at tb 3) s1)
+             (bind (nr s3) (xav-rs-oavl-merge-s ra (at tb 4) s2)
+               (let ((nv (xav-rslots-merge-val va (at tb 1))))
+                 (cond
+                   ((null nv) (values (xav-rs-oavl-join2 nl nr) s3))
+                   ((and (eq nv va) (eq nl la) (eq nr ra)) (values ta s3))
+                   (t (values (xav-rs-oavl-join ka nv nl nr) s3))))))
+           (bind (lb vb rb s2) (xav-rs-oavl-split-s tb ka s1)
+             (bind (nl s3) (xav-rs-oavl-merge-s la lb s2)
+               (bind (nr s4) (xav-rs-oavl-merge-s ra rb s3)
+                 (let ((nv (xav-rslots-merge-val va vb)))
+                   (cond
+                     ((null nv) (values (xav-rs-oavl-join2 nl nr) s4))
+                     ((and (eq nv va) (eq nl la) (eq nr ra)) (values ta s4))
+                     (t (values (xav-rs-oavl-join ka nv nl nr) s4)))))))))))))
+
+;; Verify overflow AVL invariants (strict BST order, non-nil values, exact height+flags, `|hl - hr| <= 1`).
+(def xav-rs-oavl-check (nd has-lo (lo i64) has-hi (hi i64)) -> (values bool i64 i64)
+  (if (null nd)
+    (values t 0 0)
+    (let ((k (at nd 0)) (v (at nd 1)) (hf (at nd 2)) (l (at nd 3)) (r (at nd 4)))
+      (if (or (null v) (and has-lo (fx<= k lo)) (and has-hi (fx>= k hi)))
+        (values nil 0 0)
+        (bind (okl hl nl) (xav-rs-oavl-check l has-lo lo t k)
+          (bind (okr hr nr) (xav-rs-oavl-check r t k has-hi hi)
+            (let* ((eh (fx+ 1 (if (fx> hl hr) hl hr)))
+                   (efl (fxor (xav-rs-oavl-node-flags k v) (fxor (xav-rs-oavl-fl l) (xav-rs-oavl-fl r))))
+                   (bf (fx- hl hr)))
+              (values (and okl okr (fx= hf (fxor (fxshl eh 2) efl)) (fx>= bf -1) (fx<= bf 1))
+                      eh (fx+ 1 (fx+ nl nr))))))))))
+
+;; Unfold one overflow AVL node onto fringe stack `rest` as `[l?, (k . v), r?, ...rest]`.
+(def- xav-rs-oavl-unfold (nd (rest list)) -> list
+  (let* ((l (at nd 3)) (r (at nd 4))
+         (s1 (if (null r) rest (cons r rest)))
+         (s2 (cons (cons (at nd 0) (at nd 1)) s1)))
+    (if (null l) s2 (cons l s2))))
+
+;; One-step larger-key fringe equality with `(eq (car sa) (car sb))` subtree pruning: shared subtrees are skipped in O(1)
+;; without descending their spines, keeping persistent diff equality O(d log M) even across rotations and opposite-side edits.
+(def- xav-rs-oavl-fringe-eq-s ((sa list) (sb list) (steps i64)) -> (values bool i64)
+  (let ((s1 (fx+ steps 1)))
+    (cond
+      ((null sa) (values (null sb) s1))
+      ((null sb) (values nil s1))
+      ((eq (car sa) (car sb))
+       (xav-rs-oavl-fringe-eq-s (cdr sa) (cdr sb) s1))
+      (t
+       (let ((a (car sa)) (b (car sb)))
+         (cond
+           ((pairp a)
+            (if (pairp b)
+              (if (and (fx= (car a) (car b)) (eq (cdr a) (cdr b)))
+                (xav-rs-oavl-fringe-eq-s (cdr sa) (cdr sb) s1)
+                (values nil s1))
+              (xav-rs-oavl-fringe-eq-s sa (xav-rs-oavl-unfold b (cdr sb)) s1)))
+           ((pairp b)
+            (xav-rs-oavl-fringe-eq-s (xav-rs-oavl-unfold a (cdr sa)) sb s1))
+           (t
+            (let ((ka (at a 0)) (kb (at b 0)))
+              (cond
+                ((fx< ka kb)
+                 (xav-rs-oavl-fringe-eq-s sa (xav-rs-oavl-unfold b (cdr sb)) s1))
+                ((fx> ka kb)
+                 (xav-rs-oavl-fringe-eq-s (xav-rs-oavl-unfold a (cdr sa)) sb s1))
+                ((not (eq (at a 1) (at b 1)))
+                 (values nil s1))
+                (t
+                 (let* ((la (at a 3)) (lb (at b 3)) (ra (at a 4)) (rb (at b 4))
+                        (sa1 (if (null ra) (cdr sa) (cons ra (cdr sa))))
+                        (sb1 (if (null rb) (cdr sb) (cons rb (cdr sb)))))
+                   (if (eq la lb)
+                     (xav-rs-oavl-fringe-eq-s sa1 sb1 s1)
+                     (bind (okl s2) (xav-rs-oavl-eq-s la lb s1)
+                       (if (not okl)
+                         (values nil s2)
+                         (xav-rs-oavl-fringe-eq-s sa1 sb1 s2)))))))))))))))
+
+;; Counted overflow AVL equality: recursively compares both children with per-node `(eq ta tb)` pruning whenever root keys
+;; align (O(d log M) even for opposite-side edits), falling back to pruned one-step fringe equality when root keys differ.
+(def xav-rs-oavl-eq-s (ta tb (steps i64)) -> (values bool i64)
+  (let ((s1 (fx+ steps 1)))
+    (cond
+      ((eq ta tb) (values t s1))
+      ((or (null ta) (null tb)) (values nil s1))
+      ((fx= (at ta 0) (at tb 0))
+       (if (not (eq (at ta 1) (at tb 1)))
+         (values nil s1)
+         (bind (okl s2) (xav-rs-oavl-eq-s (at ta 3) (at tb 3) s1)
+           (if (not okl)
+             (values nil s2)
+             (xav-rs-oavl-eq-s (at ta 4) (at tb 4) s2)))))
+      (t (xav-rs-oavl-fringe-eq-s (list ta) (list tb) s1)))))
+
+;; Drop all `'fx` entries from overflow AVL `nd`, skipping clean subtrees (`bit-0 == 0`) in O(1).
+(def- xav-rs-oavl-drop-fx (nd)
+  (if (or (null nd) (fx= (fxand (at nd 2) 1) 0))
+    nd
+    (let* ((k (at nd 0)) (v (at nd 1)) (l (at nd 3)) (r (at nd 4))
+           (nl (xav-rs-oavl-drop-fx l))
+           (nr (xav-rs-oavl-drop-fx r)))
+      (cond
+        ((eq v 'fx) (xav-rs-oavl-join2 nl nr))
+        ((and (eq nl l) (eq nr r)) nd)
+        (t (xav-rs-oavl-join k v nl nr))))))
+
+;; Range-pruned check for any GC-unsafe overflow slot in `[hi-off, -16]` (with `'uninit` checked in `[lo-off, -16]`).
+(def- xav-rs-oavl-bad-p (nd (lo-off i64) (hi-off i64)) -> bool
+  (if (null nd)
+    nil
+    (let ((k (at nd 0)) (v (at nd 1)) (l (at nd 3)) (r (at nd 4)))
+      (cond
+        ((fx< k hi-off) (xav-rs-oavl-bad-p r lo-off hi-off))
+        ((fx> k -16) (xav-rs-oavl-bad-p l lo-off hi-off))
+        ((cond
+           ((or (eq v 'nfx) (eq v 'nfx-nil) (eq v 'fx)) nil)
+           ((eq v 'uninit) (fx>= k lo-off))
+           (t t))
+         t)
+        (t (or (xav-rs-oavl-bad-p l lo-off hi-off)
+               (xav-rs-oavl-bad-p r lo-off hi-off)))))))
+
+;; Fold overflow AVL `nd` into `acc` via `xav-rs-put` (only used when rare shallow `'alloc`/unknown tags exist; zero sorting).
+(def xav-rs-oavl-fold-merge (nd (a xai-rslots-map) (b xai-rslots-map) (acc xai-rslots-map)) -> xai-rslots-map
+  (if (null nd)
+    acc
+    (let* ((k (at nd 0))
+           (a1 (xav-rs-oavl-fold-merge (at nd 3) a b acc))
+           (a2 (xav-rs-put a1 k (xav-rslots-merge-val (xav-rs-get a k) (xav-rs-get b k)))))
+      (xav-rs-oavl-fold-merge (at nd 4) a b a2))))
+
+;; Overflow `(oavl . cavl)` store wrappers used by `xa_irv_core.aln`, `xa_irv_mir.aln`, and `xa_irv_mir_step.aln`.
+(def xav-rs-ov-get ((ov xai-rslots-ov) (off i64))
+  (if (null ov) nil (xav-rs-oavl-get (car ov) off)))
+
+(def xav-rs-ov-has-packed-p ((ov xai-rslots-ov)) -> bool
+  (and (not (null ov)) (not (fx= (fxand (at (car ov) 2) 2) 0))))
+
+(def xav-rs-ov-del-shallow ((ov xai-rslots-ov) (off i64)) -> xai-rslots-ov
+  (if (not (xav-rs-ov-has-packed-p ov))
+    ov
+    (let* ((oa (car ov)) (noa (xav-rs-oavl-del oa off)))
+      (cond
+        ((eq noa oa) ov)
+        ((null noa) nil)
+        (t (cons noa (cdr ov)))))))
+
+(def xav-rs-ov-eq-s ((ova xai-rslots-ov) (ovb xai-rslots-ov)) -> (values bool i64)
+  (cond
+    ((eq ova ovb) (values t 0))
+    ((or (null ova) (null ovb)) (values nil 1))
+    (t (xav-rs-oavl-eq-s (car ova) (car ovb) 0))))
+
+(def xav-rs-ov-eq-p ((ova xai-rslots-ov) (ovb xai-rslots-ov)) -> bool
+  (bind (ok _s) (xav-rs-ov-eq-s ova ovb) ok))
+
+(def xav-rs-ov-drop-fx ((ov xai-rslots-ov)) -> xai-rslots-ov
+  (if (null ov)
+    nil
+    (let* ((oa (car ov)) (noa (xav-rs-oavl-drop-fx oa)))
+      (cond
+        ((eq noa oa) ov)
+        ((null noa) nil)
+        (t (cons noa (cdr ov)))))))
+
+(def xav-rs-ov-bad-p ((ov xai-rslots-ov) (lo i64) (hi i64)) -> bool
+  (if (null ov)
+    nil
+    (xav-rs-oavl-bad-p (car ov) (if (fx> lo 0) (fx* -8 (fx+ lo 1)) 0) (fx* -8 (fx+ hi 1)))))
+
+(def xav-rs-cavl ((rs xai-rslots-map))
+  (if (numberp rs) nil (let ((ov (cdr (cdr rs)))) (if (null ov) nil (cdr ov)))))
+
+;; Update overflow store `(oavl . cavl)` for `off -> val`, counting AVL visits in `steps`.
+(def xav-rs-ov-put-clob-s ((ov xai-rslots-ov) (off i64) oldv val (steps i64)) -> (values xai-rslots-ov i64)
+  (let ((oa (if (null ov) nil (car ov)))
+        (ca (if (null ov) nil (cdr ov))))
+    (bind (noa s1)
+      (if (null val)
+        (values (xav-rs-oavl-del oa off) (fx+ steps 1))
+        (xav-rs-oavl-put-s oa off val steps))
+      (if (not (fx= (fxand off 7) 0))
+        (values (if (null noa) nil (cons noa ca)) s1)
+        (let ((ck (fxshr off 8))
+              (bit (fxshl 1 (fxand (fxshr off 3) 31))))
+          (cond
+            ((and (eq val 'clob) (not (eq oldv 'clob)))
+             (bind (nca s2) (xav-rs-cavl-or-s ca ck bit s1)
+               (values (cons noa nca) s2)))
+            ((and (eq oldv 'clob) (not (eq val 'clob)))
+             (let ((nca (xav-rs-cavl-clr ca ck bit)))
+               (values (if (null noa) nil (cons noa nca)) s1)))
+            (t (values (if (null noa) nil (cons noa ca)) s1))))))))
+
+;; Update overflow store `(oavl . cavl)` for `off -> val` while maintaining O(log M) 256B-chunk deep-`'clob` AVL index.
+(def xav-rs-ov-put-clob ((ov xai-rslots-ov) (off i64) oldv val) -> xai-rslots-ov
+  (bind (nov _s) (xav-rs-ov-put-clob-s ov off oldv val 0) nov))
+
+;; Join two overflow `(oavl . cavl)` stores in O(d log M) with `eq` short-circuit on both trees, returning `(values nov steps)`.
+(def xav-rs-ov-merge-s ((ova xai-rslots-ov) (ovb xai-rslots-ov) (steps i64)) -> (values xai-rslots-ov i64)
+  (let ((oa (if (null ova) nil (car ova))) (ca (if (null ova) nil (cdr ova)))
+        (ob (if (null ovb) nil (car ovb))) (cb (if (null ovb) nil (cdr ovb))))
+    (bind (noa s1) (xav-rs-oavl-merge-s oa ob steps)
+      (bind (nca s2) (xav-rs-cavl-union-s ca cb s1)
+        (values
+          (cond
+            ((null noa) nil)
+            ((and (not (null ova)) (eq noa oa) (eq nca ca)) ova)
+            ((and (not (null ovb)) (eq noa ob) (eq nca cb)) ovb)
+            (t (cons noa nca)))
+          s2)))))
+
+;; O(1) 3-bit SWAR check: true iff any lane `k in [a, b]` (`0 <= a <= b <= 18`) of 57-bit word `w` holds `'clob` (code 6).
+(def- xav-rs-word-clob-p ((w i64) (a i64) (b i64)) -> bool
+  (if (or (fx= w 0) (fx> a b))
+    nil
+    (let* ((d (fxxor w 123527304065019318))
+           (nz (fxor d (fxor (fxshr d 1) (fxshr d 2))))
+           (cb (fxand (fxxor nz -1) 20587884010836553))
+           (mask (fx- (fxshl 1 (fx* (fx+ b 1) 3)) (fxshl 1 (fx* a 3)))))
+      (not (fx= (fxand cb mask) 0)))))
+
+;; O(1) packed SWAR + O(log M) 256B-chunk AVL check: true iff any `'clob` spill slot overlaps rbp-relative `[roff, roff + w)`.
+(def xav-amir-clob-range-fast-p ((rs xai-rslots-map) (roff i64) (w i64)) -> bool
+  (let ((lo (fxand roff -8)) (hi (fx+ roff w)))
+    (if (or (eq rs 0) (fx>= lo hi))
+      nil
+      (let* ((hi-slot (fxand (fx- hi 1) -8))
+             (w0 (if (numberp rs) rs (car rs)))
+             (w1 (if (numberp rs) 0 (car (cdr rs))))
+             (pk-hit
+               (if (and (fx<= lo -16) (fx>= hi-slot -312))
+                 (let* ((off-hi (if (fx< hi-slot -16) hi-slot -16))
+                        (s-lo (fxshr (fx- -16 off-hi) 3))
+                        (s-hi (fxshr (fx- -16 lo) 3)))
+                   (or (and (fx<= s-lo 18) (xav-rs-word-clob-p w0 s-lo (if (fx< s-hi 18) s-hi 18)))
+                       (and (not (fx= w1 0)) (fx>= s-hi 19) (fx<= s-lo 37)
+                            (xav-rs-word-clob-p w1 (if (fx> s-lo 19) (fx- s-lo 19) 0)
+                              (fx- (if (fx< s-hi 37) s-hi 37) 19)))))
+                 nil)))
+        (cond
+          (pk-hit t)
+          ((numberp rs) nil)
+          (t
+           (let ((tr (xav-rs-cavl rs)))
+             (if (not (vecp tr))
+               nil
+               (let* ((clo (fxshr lo 8))
+                      (chi (fxshr hi-slot 8))
+                      (wlo (fx- 4294967296 (fxshl 1 (fxand (fxshr lo 3) 31))))
+                      (whi (fx- (fxshl 1 (fx+ (fxand (fxshr hi-slot 3) 31) 1)) 1)))
+                 (xav-rs-cavl-hit-p tr clo chi wlo whi))))))))))
+
+;; Exact `(idx-reg scale width disp)` for an x86-64 integer SIB load/store, or `nil` for XMM/VSIB/malformed ops.
+(def- xav-amir-sib-geom ((ins list) (mkind i64)) -> any
+  (let* ((op (car ins)) (disp (if (fx>= (xav-list-len ins) 5) (nth 4 ins) 0)))
+    (cond ((not (and (fixnump disp) (fx>= disp -1000000) (fx<= disp 1000000))) nil)
+          ((fx= mkind 6) (case op (40 (vec (xav-i3 ins) 1 1 disp)) (246 (vec (xav-i3 ins) 1 2 disp)) (247 (vec (xav-i3 ins) 1 4 disp))
+                           ((42 120) (vec (xav-i3 ins) 4 4 disp)) (187 (vec (xav-i3 ins) 1 8 disp)) (44 (vec (xav-i3 ins) 8 8 disp)) (else nil)))
+          (t (case op (41 (vec (xav-i2 ins) 1 1 disp)) (389 (vec (xav-i2 ins) 1 2 disp)) (248 (vec (xav-i2 ins) 1 4 disp))
+               (43 (vec (xav-i2 ins) 4 4 disp)) ((188 190) (vec (xav-i2 ins) 1 8 disp)) (45 (vec (xav-i2 ins) 8 8 disp)) (else nil))))))
+
+;; Return entry-rsp-relative verified span `(cons lo hi)` for bounded x86-64 `l.alloca` SIB access `ins`, or `nil`.
+(def- xav-amir-alloca-sib-span ((ins list) (mkind i64) (base i64) (st xai-amir-st) (rt-tbls any) (fn-name str))
+  (let* ((rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1)) (fpm (at st 10))
+         (bbe (if (and (xav-rt-raw-s-p rt-tbls) framed (not (fx= base 4)) (not (fx= base 5))) (xav-fp-base-ea base rsp framed fpm) nil))
+         (g (if (and (fixnump bbe) (fx< bbe -16) (fx>= bbe rsp)) (xav-amir-sib-geom ins mkind) nil)))
+    (if (null g) nil
+      (let* ((ir (at g 0)) (sc (at g 1)) (w (at g 2)) (dp (at g 3)) (um (at st 12)) (ubnds (at st 11)))
+        (if (or (not (fixnump ir)) (fx< ir 0) (fx>= ir 16) (not (null (xav-fp-base-ea ir rsp framed fpm))) (xav-amir-ro-reg-p fpm ir)
+                (fx= (fxand um (xav-bitm ir)) 0))
+          nil
+          (let* ((u (fxand (get ubnds ir) 2147483647)) (mx (fx- u 1)) (lo (fx+ bbe dp))
+                 (hi (fx+ lo (fx+ (fx* mx sc) w))) (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
+            (if (and (fx>= u 1) (fx<= mx 1048576) (fx>= lo rsp) (fx<= hi ahi)
+                     (or (and (not (fx= mkind 6)) (not (fx= (car ins) 190)))
+                         (not (xav-us-hit-p (xav-fpm-us fpm) lo hi))))
+              (cons lo hi) nil)))))))
+
+;; True when x86-64 SIB load (`mkind == 6`) or store (`mkind == 7`) through `l.alloca` base `base` is proven in-bounds.
+(def xav-amir-alloca-sib-ok-p ((ins list) (mkind i64) (base i64) (st xai-amir-st) (rt-tbls any) (fn-name str)) -> bool
+  (not (null (xav-amir-alloca-sib-span ins mkind base st rt-tbls fn-name))))
+
+;; True when verified bounded x86-64 `l.alloca` SIB access `ins` is also provably disjoint from all `'clob` spill slots
+;; (reuses `xav-amir-alloca-sib-span` geometry and queries `O(1)` SWAR + `O(log M)` 256B-chunk AVL deep-`'clob` index).
+(def xav-amir-alloca-sib-clob-ok-p ((ins list) (mkind i64) (base i64) (st xai-amir-st) (rt-tbls any) (fn-name str)) -> bool
+  (let ((sp (xav-amir-alloca-sib-span ins mkind base st rt-tbls fn-name)))
+    (and (not (null sp)) (not (xav-amir-clob-range-fast-p (at st 6) (fx+ (car sp) 8) (fx- (cdr sp) (car sp)))))))
+
+;; Upgrade one token `cur` to a proven tag-000 word (`(f0 . ns)` when named, `'tag0` otherwise), leaving pointer/frame/stale unchanged.
+(def- xav-a64-csp-tok-to-f0 (cur (gcs map)) -> (or sym pair)
+  (cond
+    ((xav-a64-csp-no-tag0-tok-p cur) cur)
+    ((pairp (xav-a64-csp-tnames cur)) (if (eq (car cur) 'f0) cur (cons 'f0 (cdr cur))))
+    ((xav-a64-csp-tag0-p cur gcs) cur)
+    (t 'tag0)))
+
+;; Refine ONLY GPR `r` in `st` to a proven tag-000 word (never broadcasting to unrelated registers by SSA name).
+(def xav-a64-csp-refine-reg-one ((st vec) (r i64) (gcs map)) -> vec
+  (if (or (fx< r 0) (fx>= r 31))
+    st
+    (let* ((cur (at st r)) (nw (xav-a64-csp-tok-to-f0 cur gcs)))
+      (if (eq nw cur) st (put st r nw)))))
+
+;; Refine every GPR `r` (`[r, 31)`) whose bit is set in `gm` via `xav-a64-csp-refine-reg-one`.
+(def- xav-a64-csp-refine-gmask ((st vec) (gm i64) (r i64) (gcs map)) -> vec
+  (cond
+    ((or (fx>= r 31) (fx= gm 0)) st)
+    ((not (fx= (fxand gm (xav-bit r)) 0))
+     (xav-a64-csp-refine-gmask (xav-a64-csp-refine-reg-one st r gcs) gm (fx+ r 1) gcs))
+    (t (xav-a64-csp-refine-gmask st gm (fx+ r 1) gcs))))
+
+;; Upgrade ONLY GPRs (`300..330`) and frame slots (`< 0`) in `st` whose MIR copy-ID in `tmap` equals `vid`.
+(def xav-a64-csp-refine-vid ((st vec) (vid i64) (gcs map)) -> vec
+  (if (fx< vid 0)
+    st
+    (let* ((tm (at st 67))
+           (s1 (map-fold (lambda ((s vec) (k i64) (v i64)) -> vec
+                           (if (and (fx>= k 300) (fx< k 331) (fx= v vid))
+                             (xav-a64-csp-refine-reg-one s (fx- k 300) gcs)
+                             s))
+                 st tm))
+           (m0 (at s1 64))
+           (m1 (map-fold (lambda ((m map) (k i64) (v i64)) -> map
+                           (if (and (fx< k 0) (fx= v vid) (has m k))
+                             (let* ((cur (get m k)) (nw (xav-a64-csp-tok-to-f0 cur gcs)))
+                               (if (eq nw cur) m (put m k nw)))
+                             m))
+                 m0 tm)))
+      (if (eq m1 m0) s1 (put s1 64 m1)))))
+
+;; On a proven `r == 0` edge, upgrade ONLY MIR-verified copies of `r`'s `(and-bm r src 0 2)` source (`tmap[r]` and `tmap[100+r]`).
+(def xav-a64-csp-refine-tmap-zero ((st vec) (r i64) (gcs map)) -> vec
+  (if (or (fx< r 0) (fx>= r 31))
+    st
+    (let* ((tm (at st 67))
+           (vid (get-or tm r -1))
+           (s1 (if (fx>= vid 0) (xav-a64-csp-refine-vid st vid gcs) st))
+           (gm (get-or tm (fx+ 100 r) 0)))
+      (if (fx> gm 0) (xav-a64-csp-refine-gmask s1 gm 0 gcs) s1))))
+
+;; On a proven `r != 0` edge, upgrade ONLY MIR-verified GPRs in `tmap[150+r]` (set by `(cset r "eq")` after `tmap[200]`).
+(def xav-a64-csp-refine-tmap-nz ((st vec) (r i64) (gcs map)) -> vec
+  (if (or (fx< r 0) (fx>= r 31))
+    st
+    (let ((gm (get-or (at st 67) (fx+ 150 r) 0)))
+      (if (fx> gm 0) (xav-a64-csp-refine-gmask st gm 0 gcs) st))))
+
+;; True when `tgt` is a non-returning runtime trap safe in a frameless callee-save body (excluding `rt_unwind_return`).
+(def- xav-amir-cs-push-trap-p (tgt) -> bool
+  (and (stringp tgt) (xav-trap-label-p tgt) (not (equal tgt "rt_unwind_return"))))
+
+;; True when `imap[i..)` starts with exact LIFO pops `(19 r_k) ... (19 r_1)` followed immediately by `(21)` (`ret`).
+(def- xav-amir-cs-push-epi-p ((imap xai-inst-vec) (i i64) (n i64) (rregs list)) -> bool
+  (cond
+    ((null rregs) (and (fx< i n) (equal (at imap i) '(21))))
+    ((fx>= i n) nil)
+    (t
+     (let ((ins (at imap i)))
+       (and (fx= (car ins) 19) (equal (xav-i1 ins) (car rregs))
+            (xav-amir-cs-push-epi-p imap (fx+ i 1) n (cdr rregs)))))))
+
+;; Collect contiguous distinct SysV callee-save pushes `(18 r)` (`rbx`/`r14`/`r15`) starting at `i`, returning
+;; `(values ok pe rev-regs)` where `rev-regs` is exact LIFO pop order.
+(def- xav-amir-cs-push-run ((imap xai-inst-vec) (i i64) (n i64) (seen i64) (acc list)) -> (values bool i64 list)
+  (if (fx>= i n)
+    (values (not (null acc)) i acc)
+    (let ((ins (at imap i)))
+      (if (not (fx= (car ins) 18))
+        (values (not (null acc)) i acc)
+        (let* ((r (xav-i1 ins))
+               (rb (if (fixnump r) (xav-bitm r) 0)))
+          (if (or (fx= (fxand rb 49160) 0) (not (fx= (fxand seen rb) 0)))
+            (values nil i nil)
+            (xav-amir-cs-push-run imap (fx+ i 1) n (fxor seen rb) (cons r acc))))))))
+
+;; Verify every instruction in frameless body `imap[i..n)` keeps prologue-pushed slots strictly unobservable, touches
+;; neither `rsp` nor `rbp` nor unsafe/unmodelled ops, never jumps back to entry, sees at least one exact LIFO
+;; `(19 r_k)...(19 r_1)(21)` epilogue (`saw-epi`), and exits only via those epilogues or non-unwind traps.
+(def- xav-amir-cs-push-body-ok-p ((imap xai-inst-vec) (i i64) (n i64) (rregs list) (step i64)
+                                  (l2b xai-str-int-map) (entry-k str) (saw-epi bool)) -> bool
+  (if (fx>= i n)
+    saw-epi
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((fx= op 19)
+         (and (xav-amir-cs-push-epi-p imap i n rregs)
+              (xav-amir-cs-push-body-ok-p imap (fx+ i step) n rregs step l2b entry-k t)))
+        ((or (fx= op 18) (fx= op 53) (fx= op 59) (fx= op 60)) nil)
+        ((fx= op 9)
+         (and (xav-amir-cs-push-trap-p (xav-i1 ins))
+              (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi)))
+        ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8))
+         (let* ((tgt (if (or (fx= op 5) (fx= op 6)) (xav-i2 ins) (xav-i1 ins)))
+                (tk (xav-lbl-key tgt)))
+           (and (not (equal tk entry-k))
+                (or (has l2b tk) (xav-amir-cs-push-trap-p tgt))
+                (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi))))
+        ((or (fx= op 0) (fx= op 51) (fx= op 75) (fx= op 186) (fx= op 191) (fx= op 267))
+         (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi))
+        (t
+         (bind (rm wm xr xw) (xav-amir-rw-masks ins)
+           (and (fx= (fxand (fxor rm wm) 48) 0)
+                (not (and (fx= rm 0) (fx= wm 0) (fx= xr 0) (fx= xw 0)))
+                (xav-amir-cs-push-body-ok-p imap (fx+ i 1) n rregs step l2b entry-k saw-epi))))))))
+
+;; True when `(18 r)` at entry-block index `si` is part of a pure frameless SysV callee-save prologue push sequence
+;; `(18 r_1)...(18 r_k)` (`rbx`/`r14`/`r15`, distinct) after optional stack-check, whose pushed stack slots are never
+;; observed or shifted in the body and are restored strictly by exact LIFO `(19 r_k)...(19 r_1)(21)` epilogues.
+(def xav-amir-cs-push-save-p ((imap xai-inst-vec) (si i64) (l2b xai-str-int-map)) -> bool
+  (let ((n (vec-len imap)))
+    (if (or (fx<= si 0) (fx>= si n) (not (fx= (car (at imap 0)) 0)))
+      nil
+      (let* ((ek (xav-lbl-key (xav-i1 (at imap 0))))
+             (p0 (if (and (fx>= n 4) (equal (at imap 1) '(70 11 504)) (equal (at imap 2) '(22 4 11))
+                          (equal (at imap 3) '(5 "be" "rt_sb_stack_err")))
+                   4 1)))
+        (if (or (not (stringp ek)) (fx< si p0))
+          nil
+          (bind (ok pe rregs) (xav-amir-cs-push-run imap p0 n 0 nil)
+            (and ok
+                 (xav-amir-cs-push-body-ok-p imap pe n rregs (fx+ (xav-list-len rregs) 1) l2b ek nil))))))))
