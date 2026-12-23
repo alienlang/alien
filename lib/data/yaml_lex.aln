@@ -120,19 +120,28 @@
 
   ;; Borrow-free 6-op 8-byte u64 check (unmasked): bit 7 of lane k is set iff byte k is NOT in [32..126] U {10}.
   (defmacro yaml-bad-raw (w)
-    `(let ((yb--w ,w))
-       (u64-or yb--w
-         (u64-or (u64+ yb--w (swar8-u64 1))
-           (u64-and (u64-not (u64+ yb--w (swar8-u64 96)))
-                    (u64+ (u64-xor yb--w (swar8-u64 10)) (swar8-u64 127)))))))
+    (let ((c01 72340172838076673) (c0a (* 10 72340172838076673))
+          (c60 (* 96 72340172838076673)) (c7f (* 127 72340172838076673)))
+      `(let ((yb--w ,w))
+         (u64-or yb--w
+           (u64-or (u64+ yb--w ,c01)
+             (u64-and (u64-not (u64+ yb--w ,c60))
+                      (u64+ (u64-xor yb--w ,c0a) ,c7f)))))))
 
-  ;; Compact 16-byte (2x u64) leaf 6-op SWAR ASCII+LF fast-scanner (3 params, 1 return, 0 spills, compact Wasm32).
+  ;; 32-byte (4x u64) leaf 6-op SWAR ASCII+LF fast-scanner (3 params, 0 spills, 2x fewer branches, compact Wasm32).
   (def- validate-clean-lf-swar ((s str) (i i64) (n i64)) -> i64
     (cond
+      ((fx<= (fx+ i 32) n)
+       (let ((a0 (u64-or (yaml-bad-raw (bytes-u64-at s i)) (yaml-bad-raw (bytes-u64-at s (fx+ i 8)))))
+             (a1 (u64-or (yaml-bad-raw (bytes-u64-at s (fx+ i 16))) (yaml-bad-raw (bytes-u64-at s (fx+ i 24))))))
+         (cond
+           ((u64= (u64-and (u64-or a0 a1) 9259542123273814144) 0) (validate-clean-lf-swar s (fx+ i 32) n))
+           ((not (u64= (u64-and a0 9259542123273814144) 0)) i)
+           (t (fx+ i 16)))))
       ((fx<= (fx+ i 16) n)
        (let ((acc (u64-or (yaml-bad-raw (bytes-u64-at s i))
                           (yaml-bad-raw (bytes-u64-at s (fx+ i 8))))))
-         (if (u64= (u64-and acc (swar8-u64 128)) (u64 0))
+         (if (u64= (u64-and acc 9259542123273814144) 0)
            (validate-clean-lf-swar s (fx+ i 16) n)
            i)))
       ((fx< i n) i)

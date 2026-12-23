@@ -513,32 +513,35 @@
       (if (fx> need mx) stk (fgrow-i64 stk sp need mx))))
 
   ;; Single-continuation 3-compare JSON-string special-byte step macro (linear expansion, zero blowup!).
-  (defmacro jstr-step! (inp p next)
-    `(let ((jb# (byte ,inp ,p)))
-       (if (or (fx= jb# 34) (fx= jb# 92) (fx>= (fxand (fx- jb# 32) 511) 96)) ,p ,next)))
+  ;; Borrow-safe 6-op u64 JSON-string special mask (bits 7,15..63 set for <32, >=128, '"'(34), '\\'(92); lowest bit exact).
+  (defmacro swar-jstr-u64 (w)
+    (let ((c20 (* 32 72340172838076673)) (c22 (* 34 72340172838076673))
+          (c5c (* 92 72340172838076673)) (c01 72340172838076673) (c80 (* 128 72340172838076673)))
+      `(let* ((sj--w ,w)
+              (sj--a (u64-or sj--w (u64- sj--w ,c20)))
+              (sj--b (u64-or sj--a (u64- (u64-xor sj--w ,c22) ,c01)))
+              (sj--c (u64-or sj--b (u64- (u64-xor sj--w ,c5c) ,c01))))
+         (u64-and sj--c ,c80))))
 
-  ;; Flat unrolled 16-byte fast JSON-string body scanner (catches keys & <=15B values with zero SIMD calls),
-  ;; handing off longer strings immediately to AVX2/NEON bytes-find-json-special.
+  ;; Inline 16-byte (2x u64) SWAR JSON-string body scanner (zero call / preserves __pwf in fsep-fast-loop!).
+  (defmacro fscan-jstr-in! (inp pos n)
+    `(let ((js--p ,pos) (js--n ,n))
+       (if (fx<= (fx+ js--p 8) js--n)
+         (let ((js--m0 (swar-jstr-u64 (bytes-u64-at ,inp js--p))))
+           (if (not (u64= js--m0 0))
+             (fx+ js--p (fxshr (i64-ctz js--m0) 3))
+             (let ((js--p1 (fx+ js--p 8)))
+               (if (fx<= (fx+ js--p1 8) js--n)
+                 (let ((js--m1 (swar-jstr-u64 (bytes-u64-at ,inp js--p1))))
+                   (if (not (u64= js--m1 0))
+                     (fx+ js--p1 (fxshr (i64-ctz js--m1) 3))
+                     (bytes-find-json-special ,inp (fx+ js--p1 8) js--n)))
+                 (bytes-find-json-special ,inp js--p1 js--n)))))
+         (bytes-find-json-special ,inp js--p js--n))))
+
+  ;; 16-byte (2x u64) SWAR JSON-string body scanner handing longer strings to AVX2/NEON bytes-find-json-special.
   (def- fscan-jstr ((inp str) (pos i64) (n i64)) -> i64
-    (if (fx<= (fx+ pos 16) n)
-      (jstr-step! inp pos
-        (jstr-step! inp (fx+ pos 1)
-          (jstr-step! inp (fx+ pos 2)
-            (jstr-step! inp (fx+ pos 3)
-              (jstr-step! inp (fx+ pos 4)
-                (jstr-step! inp (fx+ pos 5)
-                  (jstr-step! inp (fx+ pos 6)
-                    (jstr-step! inp (fx+ pos 7)
-                      (jstr-step! inp (fx+ pos 8)
-                        (jstr-step! inp (fx+ pos 9)
-                          (jstr-step! inp (fx+ pos 10)
-                            (jstr-step! inp (fx+ pos 11)
-                              (jstr-step! inp (fx+ pos 12)
-                                (jstr-step! inp (fx+ pos 13)
-                                  (jstr-step! inp (fx+ pos 14)
-                                    (jstr-step! inp (fx+ pos 15)
-                                      (bytes-find-json-special inp (fx+ pos 16) n)))))))))))))))))
-      (bytes-find-json-special inp pos n)))
+    (fscan-jstr-in! inp pos n))
 
   ;; Tight 4x-unrolled byte-set scan over expanded 256-byte u8-vec table.
   (def- fspan-bset ((inp str) (n i64) (pos i64) (sets u8-vec) (base i64)) -> i64
@@ -642,11 +645,11 @@
     (let ((w2 (fxor (fxand (i64-vec-ref cap 2) -16) kind)))
       (i64-vec-set (i64-vec-set (i64-vec-set cap 0 pos) 1 clen) 2 w2)))
 
-  ;; Lean 9-parameter L1i-resident direct 2-level LR precedence parser using cap's top end as a downward frame stack.
+  ;; Lean 9-parameter L1i-resident direct 2-level LR precedence parser (cap at param 0 -> __pwf!).
   ;; c0 = lo:8 | hi:8 | lcid:10 | uch:8 | ucid:10 | och:8 | cch:8; c1 = lb0:18 | lb1:18 | st-floor:24; stph = st<<2 | ph.
   ;; Frame word: tag:2 (0=add, 1=mul, 2=unary, 3=paren) | cid1:11 | spos:27. Bails cleanly (kind=1) on any mismatch/limit.
-  (def- flr-fast-loop ((luts i32-vec) (inp str) (c0 i64) (c1 i64) (lim i64)
-                       (pos i64) (clen i64) (stph i64) (cap !i64-vec)) -> !i64-vec
+  (def- flr-fast-loop ((cap !i64-vec) (luts i32-vec) (inp str) (c0 i64) (c1 i64) (lim i64)
+                       (pos i64) (clen i64) (stph i64)) -> !i64-vec
     (let* ((n (string-length inp))
            (caplen (i64-vec-len cap))
            (st (fxshr stph 2))
@@ -666,25 +669,25 @@
                   (if (fx> spn 65535)
                     (fflat-exit cap pos clen 1)
                     (let (((c2 !i64-vec) (i64-vec-set cap clen (mk-ev-leaf pos spn (fxand (fxshr c0 16) 1023)))))
-                      (flr-fast-loop luts inp c0 c1 lim ep (fx+ clen 1) (fxor (fxshl st 2) 1) c2)))))
+                      (flr-fast-loop c2 luts inp c0 c1 lim ep (fx+ clen 1) (fxor (fxshl st 2) 1))))))
                ((fx= ch (fxand (fxshr c0 26) 255))
                 (let* ((ucid (fxand (fxshr c0 34) 1023)) (nst (fx- st 1))
                        ((c2 !i64-vec) (i64-vec-set (i64-vec-set cap clen (mk-ev-open pos ucid))
                                         nst (fxor 2 (fxor (fxshl ucid 2) (fxshl pos 14))))))
-                  (flr-fast-loop luts inp c0 c1 lim (fskip-ws inp n (fx+ pos 1)) (fx+ clen 1) (fxshl nst 2) c2)))
+                  (flr-fast-loop c2 luts inp c0 c1 lim (fskip-ws inp n (fx+ pos 1)) (fx+ clen 1) (fxshl nst 2))))
                ((fx= ch (fxand (fxshr c0 44) 255))
                 (let* ((p1 (fskip-ws inp n (fx+ pos 1))) (nst (fx- st 3))
                        ((c2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set cap (fx- st 1) (fxor 3 (fxshl pos 14)))
                                                      (fx- st 2) (fxshl p1 14))
                                         nst (fxor 1 (fxshl p1 14)))))
-                  (flr-fast-loop luts inp c0 c1 lim p1 clen (fxshl nst 2) c2)))
+                  (flr-fast-loop c2 luts inp c0 c1 lim p1 clen (fxshl nst 2))))
                (t (fflat-exit cap pos clen 1))))))
         (t
          (let* ((fr (i64-vec-ref cap st))
                 (tag (fxand fr 3)))
            (if (fx= tag 2)
              (let (((c2 !i64-vec) (i64-vec-set cap clen (mk-ev-close pos (fxand (fxshr fr 2) 2047)))))
-               (flr-fast-loop luts inp c0 c1 lim pos (fx+ clen 1) (fxor (fxshl (fx+ st 1) 2) 1) c2))
+               (flr-fast-loop c2 luts inp c0 c1 lim pos (fx+ clen 1) (fxor (fxshl (fx+ st 1) 2) 1)))
              ;; tag == 1 (Mul frame): emit pending Mul wrap, single combined LUT lookup for Mul/Add/exit!
              (let* ((mc1 (fxand (fxshr fr 2) 2047))
                     (msp (fxshr fr 14))
@@ -698,7 +701,7 @@
                         (opv (if (fx< p1 n) (i32-vec-ref luts (fx+ lb0 (byte inp p1))) -1)))
                    (if (fx>= opv 4096)
                      (let (((c3 !i64-vec) (i64-vec-set c2 st (fxor 1 (fxor (fxshl (fx- opv 4095) 2) (fxshl msp 14))))))
-                       (flr-fast-loop luts inp c0 c1 lim (fskip-ws-in! inp n (fx+ p1 1)) cl2 (fxshl st 2) c3))
+                       (flr-fast-loop c3 luts inp c0 c1 lim (fskip-ws-in! inp n (fx+ p1 1)) cl2 (fxshl st 2)))
                      (let* ((afr (i64-vec-ref c2 (fx+ st 1)))
                             (ac1 (fxand (fxshr afr 2) 2047))
                             (asp (fxshr afr 14))
@@ -711,12 +714,12 @@
                              (let* ((p2 (fskip-ws-in! inp n (fx+ p1 1)))
                                     ((c4 !i64-vec) (i64-vec-set (i64-vec-set c3 (fx+ st 1) (fxor (fxshl (fx+ opv 1) 2) (fxshl asp 14)))
                                                      st (fxor 1 (fxshl p2 14)))))
-                               (flr-fast-loop luts inp c0 c1 lim p2 cl3 (fxshl st 2) c4))
+                               (flr-fast-loop c4 luts inp c0 c1 lim p2 cl3 (fxshl st 2)))
                              (let ((nst (fx+ st 2)))
                                (cond
                                  ((fx>= nst caplen) (fflat-exit c3 pos cl3 0))
                                  ((and (fx< p1 n) (fx= (byte inp p1) (fxand (fxshr c0 52) 255)))
-                                  (flr-fast-loop luts inp c0 c1 lim (fx+ p1 1) cl3 (fxor (fxshl (fx+ nst 1) 2) 1) c3))
+                                  (flr-fast-loop c3 luts inp c0 c1 lim (fx+ p1 1) cl3 (fxor (fxshl (fx+ nst 1) 2) 1)))
                                  (t (fflat-exit c3 pos cl3 1))))))))))))))))))
 
   ;; Out-of-line 6-arg entry wrapper launching flr-fast-loop (keeps vm-fast-loop L1i/Wasm32 compact & MIR reg-clean).
@@ -740,7 +743,7 @@
                  (c1 (fxor lb0 (fxor (fxshl (fx+ lb0 256) 18) (fxshl flr 36))))
                  (st0 (fx- caplen 2))
                  ((c0v !i64-vec) (i64-vec-set (i64-vec-set cap (fx- caplen 1) (fxshl pos 14)) st0 (fxor 1 (fxshl pos 14)))))
-            (flr-fast-loop luts inp c0 c1 lim pos clen (fxshl st0 2) c0v))))))
+            (flr-fast-loop c0v luts inp c0 c1 lim pos clen (fxshl st0 2)))))))
 
   ;; Tail-recursive inner loop for fscan-jstr-esc after bytecode verification succeeds; returns np | (ksteps << 27) or -1.
   (def- fscan-jstr-esc-loop ((sets u8-vec) (inp str) (n i64) (p i64) (sbase i64) (step i64) (ks i64) (kmax i64)) -> i64
@@ -828,7 +831,7 @@
                        (fflat-exit c2 (fxor ep (fxshl (fx- lim 2) 27)) (fx+ clen 2) 0))
                      (let* ((icfg (fxor ca (fxshl (fx- dep 1) 55)))
                             (ich (fxor (fxand rpk 255) (fxor (fxshl (fxand (fxshr rpk 8) 1) 32) (fxshl lim 33))))
-                            ((c2 !i64-vec) (fsep-fast-loop code sets luts inp icfg ich p0 (fx+ clen 1) c1))
+                            ((c2 !i64-vec) (fsep-fast-loop c1 code sets luts inp icfg ich p0 (fx+ clen 1)))
                             (w0 (i64-vec-ref c2 0)) (ep (fxand w0 134217727)) (lim2 (fx- (fxshr w0 27) 3))
                             (ecl (i64-vec-ref c2 1)) (ek (fxand (i64-vec-ref c2 2) 15))
                             (p1 (if (and (fx= ek 0) (fx>= lim2 ecl))
@@ -890,7 +893,7 @@
                                 ((c1 !i64-vec) (i64-vec-set cap clen (mk-ev-open pos ocid)))
                                 ((c2 !i64-vec) (i64-vec-set c1 (fx+ clen 1) (mk-ev-open p0 poid)))
                                 ((c3 !i64-vec) (i64-vec-set c2 (fx+ clen 2) (mk-ev-leaf p0 (fx- kend p0) kcid)))
-                                ((c4 !i64-vec) (fsep-fast-loop code sets luts inp icfg ich (fx+ kend 1) (fx+ clen 3) c3))
+                                ((c4 !i64-vec) (fsep-fast-loop c3 code sets luts inp icfg ich (fx+ kend 1) (fx+ clen 3)))
                                 (w0 (i64-vec-ref c4 0)) (ep (fxand w0 134217727)) (lim2 (fx- (fxshr w0 27) 3))
                                 (ecl (i64-vec-ref c4 1)) (ek (fxand (i64-vec-ref c4 2) 15))
                                 (p1 (if (and (fx= ek 0) (fx>= lim2 ecl))
@@ -903,11 +906,11 @@
                              (fflat-exit c4 (fxor pos (fxshl lim 27)) clen 1))))))))))
             (t (fflat-exit cap (fxor pos (fxshl lim 27)) clen 1)))))))
 
-  ;; Lean 9-parameter self-tail-recursive flat value + separator (+ pair close/open/key:) loop with bounded depth<=2 containers.
+  ;; Lean 9-parameter self-tail-recursive flat value + separator loop (cap at param 0 -> __pwf!).
   ;; cfg = lbase:18 | cc_id:12 | oc_id:12 | kcid:12 | is_pair:1 | dep:2; chlim = sep:8 | c1:8 | c2:8 | nc:8 | tr:1 | lim:24.
   ;; Returns cap with cap[0] = ep | (lim-end << 27) (exact escape step-budget accounting), cap[1] = clen, cap[2]&15 = kind.
-  (def- fsep-fast-loop ((code i32-vec) (sets u8-vec) (luts i32-vec) (inp str)
-                        (cfg i64) (chlim i64) (pos i64) (clen i64) (cap !i64-vec)) -> !i64-vec
+  (def- fsep-fast-loop ((cap !i64-vec) (code i32-vec) (sets u8-vec) (luts i32-vec) (inp str)
+                        (cfg i64) (chlim i64) (pos i64) (clen i64)) -> !i64-vec
     (let ((n (string-length inp))
           (lim (fxshr chlim 33)))
       (if (or (fx> clen lim) (fx>= pos n))
@@ -923,7 +926,7 @@
                          (let* ((da (i32-vec-ref code (fx+ vtpc 1)))
                                 (c2 (fxand (fxshr da 8) 255))
                                 (cid (fxshr da 16))
-                                (np0 (fscan-jstr inp (fx+ pos 1) n)))
+                                (np0 (fscan-jstr-in! inp (fx+ pos 1) n)))
                            (if (and (fx< np0 n) (fx= (byte inp np0) c2))
                              (if (and (fx<= (fx- (fx+ np0 1) pos) 65535) (fx<= cid 16383))
                                (fxor (fx+ np0 1) (fxshl cid 27)) -1)
@@ -991,7 +994,7 @@
                             (fflat-exit c1 (fxor ep (fxshl lim1 27)) cl1 2)
                             (let* ((p2 (fx+ p1 1))
                                    (p3 (if (fx= tr 0) p2 (fskip-ws-in! inp n p2))))
-                              (fsep-fast-loop code sets luts inp cfg ch1 p3 cl1 c1)))))
+                              (fsep-fast-loop c1 code sets luts inp cfg ch1 p3 cl1)))))
                        ((fx> (fx+ cl1 3) lim1)
                         (fflat-exit (if is-nest c0 (i64-vec-set c0 clen ev-lf)) (fxor ep (fxshl lim1 27)) cl1 2))
                        (t
@@ -1000,7 +1003,7 @@
                                (c1b (fxand (fxshr chlim 8) 255)) (c2b (fxand (fxshr chlim 16) 255))
                                (ncb (fxand (fxshr chlim 24) 255))
                                (knp (if (and (fx< p3 n) (fx= (byte inp p3) c1b))
-                                      (fscan-jstr inp (fx+ p3 1) n) -1)))
+                                      (fscan-jstr-in! inp (fx+ p3 1) n) -1)))
                           (if (and (fx>= knp 0) (fx< knp n) (fx= (byte inp knp) c2b)
                                    (let ((kend (fx+ knp 1)))
                                      (and (fx<= (fx- kend p3) 65535) (fx< kend n) (fx= (byte inp kend) ncb)
@@ -1010,7 +1013,7 @@
                                    ((c2 !i64-vec) (i64-vec-set c1 cl1 (mk-ev-close ep cc-id)))
                                    ((c3 !i64-vec) (i64-vec-set c2 (fx+ cl1 1) (mk-ev-open p3 oc-id)))
                                    ((c4 !i64-vec) (i64-vec-set c3 (fx+ cl1 2) (mk-ev-leaf p3 (fx- kend p3) kcid))))
-                              (fsep-fast-loop code sets luts inp cfg ch1 (fx+ kend 1) (fx+ cl1 3) c4))
+                              (fsep-fast-loop c4 code sets luts inp cfg ch1 (fx+ kend 1) (fx+ cl1 3)))
                             (fflat-exit (if is-nest c0 (i64-vec-set c0 clen ev-lf)) (fxor ep (fxshl lim1 27)) cl1 2))))))
                     ((not is-p) (fflat-exit (if is-nest c0 (i64-vec-set c0 clen ev-lf)) (fxor ep (fxshl lim1 27)) cl1 0))
                     (t
@@ -1483,7 +1486,7 @@
                                           (fxshl (fxand (fxshr rpk 8) 1) 32))))))
                                 (fxor (fxand rpk 255) (fxshl (fxand (fxshr rpk 8) 1) 32))))
                          (lim0 (syn/max-i64 (syn/min-i64 (syn/min-i64 (fx- (i64-vec-len ,cap) 8) (fx+ ,clen (fxshr ,rem 4))) 16777215) 0))
-                         ((c1 !i64-vec) (fsep-fast-loop ,code ,sets ,luts ,inp cfg (fxor chs (fxshl lim0 33)) ,pos ,clen ,cap))
+                         ((c1 !i64-vec) (fsep-fast-loop ,cap ,code ,sets ,luts ,inp cfg (fxor chs (fxshl lim0 33)) ,pos ,clen))
                          (w0 (i64-vec-ref c1 0)) (ep (fxand w0 134217727)) (lim-e (fxshr w0 27))
                          (ecl (i64-vec-ref c1 1)) (ek (fxand (i64-vec-ref c1 2) 15))
                          (epen (if (fx> lim0 lim-e) (fx- lim0 lim-e) 0))
@@ -1843,8 +1846,8 @@
                   (let* ((a1 (fxand e1 134217727)) (sp1 (fxand (fxshr e1 27) 65535)) (r1 (vec-ref cnames (fxshr e1 43)))
                          (a2 (fxand e2 134217727)) (sp2 (fxand (fxshr e2 27) 65535)) (r2 (vec-ref cnames (fxshr e2 43)))
                          (a3 (fxand e3 134217727))
-                         (h1 (intern-hit inp inplen a1 sp1 sck sc))
-                         (h2 (intern-hit inp inplen a2 sp2 sck sc)))
+                         (h1 (intern-hit-in! inp inplen a1 sp1 sck sc))
+                         (h2 (intern-hit-in! inp inplen a2 sp2 sck sc)))
                     (if (and (fx>= h1 0) (fx>= h2 -2))
                       (let* ((n1 (syn/make-pegnode r1 a1 (fx+ a1 sp1) (vec-ref sc h1) emp))
                              (n2 (syn/make-pegnode r2 a2 (fx+ a2 sp2) (leaf-txt-fast! inp a2 sp2 h2 sc) emp))
