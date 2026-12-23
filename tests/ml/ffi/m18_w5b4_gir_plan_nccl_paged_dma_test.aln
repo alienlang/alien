@@ -166,7 +166,10 @@
     (sp "alien_plan_unique_consecutive_i64"
         '(".param .u64 p_in" ".param .u64 p_out" ".param .u64 p_inv" ".param .u64 p_cnt"
           ".param .u64 p_n_unique" ".param .s64 p_N")
-        nil nil '("st.global.s64"))))
+        nil nil '("st.global.s64"))
+    (sp "alien_plan_emb_bag_bwd_atom_f32"
+        '(".param .u64 p_desc" ".param .u64 p_pfx" ".param .u32 p_ntab")
+        nil '(".reqntid 64, 1, 1") '("red.global.add.f32" "rcp.rn.f32"))))
 
 ;; Expected C-ABI specs for the 3 HSTU kernels inside RT_CUDA_PLAN_RECSYS_CORE_PTX.
 (def- expected-hstu-specs () -> (list (vec any))
@@ -729,7 +732,7 @@
           "ext/ml/kernels/emit_paged_attn.aln"
           "ext/ml/kernels/emit_dist_shm_dma_util.aln"
           "ext/ml/kernels/emit_dist_shm_dma.aln"))
-      (let* ((ops-idx (verify-module! "RT_CUDA_PLAN_OPS_PTX" p-ops "7.0" 12 (expected-plan-ops-specs) nil))
+      (let* ((ops-idx (verify-module! "RT_CUDA_PLAN_OPS_PTX" p-ops "7.0" 13 (expected-plan-ops-specs) nil))
              (rec-idx (verify-module! "RT_CUDA_PLAN_RECSYS_CORE_PTX (HSTU)" p-rec "7.0" 15 (expected-hstu-specs) nil))
              (ar-idx (verify-module! "RT_CUDA_P2P_AR_PTX" p-ar "7.0" 12 (expected-p2p-ar-specs) t))
              (cast-idx (verify-module! "RT_CUDA_DIST_BF16_CAST_PTX" p-cast "7.0" 2 (expected-cast-specs) t))

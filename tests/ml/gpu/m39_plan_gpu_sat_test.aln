@@ -1492,8 +1492,8 @@
          (ls9a (s/split-lines (read-file log-dyn)))
          (_ca1 (assert-eq "phase A captures=1" 1 (info-int i9a "captures")))
          (_ca2 (assert-eq "phase A replays=1" 1 (info-int i9a "replays")))
-         (_ca3 (assert-true "phase A launched alien_plan_embedding_bag_bwd_f32"
-                            (fx> (count-eq ls9a "cuLaunchKernel_fn alien_plan_embedding_bag_bwd_f32" 0) 0)))
+         (_ca3 (assert-true "phase A launched alien_plan_emb_bag_bwd_atom_f32"
+                            (fx> (count-eq ls9a "cuLaunchKernel_fn alien_plan_emb_bag_bwd_atom_f32" 0) 0)))
          (_ca4 (assert-eq "phase A did NOT launch alien_plan_emb_bag_bwd_multi_f32"
                           0 (count-eq ls9a "cuLaunchKernel_fn alien_plan_emb_bag_bwd_multi_f32" 0)))
          ;; Phase B (SET_DETERMINISTIC 1 on EXACT SAME compiled plan): graph invalidated & re-captured with multi!
@@ -1505,16 +1505,16 @@
          (_cb1 (assert-eq "phase B invalidated & re-captured (captures=2)" 2 (info-int i9b "captures")))
          (_cb2 (assert-true "phase B launched alien_plan_emb_bag_bwd_multi_f32"
                             (fx> (count-eq ls9b "cuLaunchKernel_fn alien_plan_emb_bag_bwd_multi_f32" 0) 0)))
-         (_cb3 (assert-eq "phase B did NOT launch alien_plan_embedding_bag_bwd_f32"
-                          0 (count-eq ls9b "cuLaunchKernel_fn alien_plan_embedding_bag_bwd_f32" 0)))
+         (_cb3 (assert-eq "phase B did NOT launch alien_plan_emb_bag_bwd_atom_f32"
+                          0 (count-eq ls9b "cuLaunchKernel_fn alien_plan_emb_bag_bwd_atom_f32" 0)))
          ;; Phase C (SET_DETERMINISTIC 0 on EXACT SAME compiled plan): graph invalidated & re-captured with parallel bwd!
          (_sd0 (ok! "toggle det=0" (rt/rt-set-deterministic mdyn nil)))
          (r9c (ok! "dyn run4 (det=0 same plan)" (xrt/ml-plan-run! mdyn pl9 (list dv9 do9) nil)))
          (i9c (ok! "plan-info det=0 again" (rt/rt-plan-info mdyn pl9-id)))
          (ls9c (drop-n (s/split-lines (read-file log-dyn)) (length ls9b-all)))
          (_cc1 (assert-eq "phase C invalidated & re-captured (captures=3)" 3 (info-int i9c "captures")))
-         (_cc2 (assert-true "phase C launched alien_plan_embedding_bag_bwd_f32 again"
-                            (fx> (count-eq ls9c "cuLaunchKernel_fn alien_plan_embedding_bag_bwd_f32" 0) 0)))
+         (_cc2 (assert-true "phase C launched alien_plan_emb_bag_bwd_atom_f32 again"
+                            (fx> (count-eq ls9c "cuLaunchKernel_fn alien_plan_emb_bag_bwd_atom_f32" 0) 0)))
          (_cc3 (assert-eq "phase C did NOT launch alien_plan_emb_bag_bwd_multi_f32"
                           0 (count-eq ls9c "cuLaunchKernel_fn alien_plan_emb_bag_bwd_multi_f32" 0)))
          (_fpl9 (ok! "free pl9" (xrt/ml-plan-free! mdyn pl9)))
@@ -1547,8 +1547,8 @@
          (r-ls (ok! "run mixed L=8193+L=4 (det=0)"
                     (xrt/ml-plan-run! mdyn pl-ls (list tv-l0 to-l0 tv-l1 to-l1) nil)))
          (ls-mix (drop-n (s/split-lines (read-file log-dyn)) (length ls-pre-mix)))
-         (_lsk0 (assert-true "mixed L=8193+L=4 launches parallel alien_plan_embedding_bag_bwd_f32"
-                             (fx> (count-eq ls-mix "cuLaunchKernel_fn alien_plan_embedding_bag_bwd_f32" 0) 0)))
+         (_lsk0 (assert-true "mixed L=8193+L=4 launches alien_plan_emb_bag_bwd_atom_f32"
+                             (fx> (count-eq ls-mix "cuLaunchKernel_fn alien_plan_emb_bag_bwd_atom_f32" 0) 0)))
          (_lsk1 (assert-true "mixed L=8193+L=4 launches small alien_plan_emb_bag_bwd_multi_f32"
                              (fx> (count-eq ls-mix "cuLaunchKernel_fn alien_plan_emb_bag_bwd_multi_f32" 0) 0)))
          (_fpl-ls (ok! "free pl-ls" (xrt/ml-plan-free! mdyn pl-ls)))
@@ -1579,8 +1579,8 @@
          (pld (ok! "compile env-det big" (xrt/ml-plan-compile! msd (list mdv mdo) (list (car vgd) (get (cdr vgd) "t")))))
          (rd (ok! "run env-det overridden to 0" (xrt/ml-plan-run! msd pld (list mdv mdo) nil)))
          (ls-env (s/split-lines (read-file log-env)))
-         (_db3 (assert-true "Neon L1: env=1 + SET_DETERMINISTIC 0 launches alien_plan_embedding_bag_bwd_f32"
-                            (fx> (count-eq ls-env "cuLaunchKernel_fn alien_plan_embedding_bag_bwd_f32" 0) 0)))
+         (_db3 (assert-true "env=1 + SET_DETERMINISTIC 0 launches alien_plan_emb_bag_bwd_atom_f32"
+                            (fx> (count-eq ls-env "cuLaunchKernel_fn alien_plan_emb_bag_bwd_atom_f32" 0) 0)))
          (_db4 (assert-eq "Neon L1: env=1 + SET_DETERMINISTIC 0 avoids alien_plan_emb_bag_bwd_multi_f32"
                           0 (count-eq ls-env "cuLaunchKernel_fn alien_plan_emb_bag_bwd_multi_f32" 0)))
          (_fpld (ok! "free env-det pl" (xrt/ml-plan-free! msd pld)))
