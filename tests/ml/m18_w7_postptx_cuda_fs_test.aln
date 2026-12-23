@@ -360,7 +360,8 @@
         "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
         "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
         "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
-        "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"))
+        "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+        "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES"))
 
 ;; Gate 1: Fail-closed #error when -DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES is omitted.
 (def- gate1-fail-closed! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
@@ -463,7 +464,7 @@
                                       (list "-fPIC" "-dynamiclib" "-fvisibility=hidden" "ext/ml/alien_ml_rt_lib.c" mtl-o)
                                       leaf-objs
                                       (list "-Wl,-unexported_symbol,_kv_as_*" "-Wl,-unexported_symbol,_bf16ffi_as_*" "-Wl,-unexported_symbol,_w7_*" "-Wl,-unexported_symbol,_w7rt_*"
-                                            "-Wl,-unexported_symbol,_w7_tbe_*" "-Wl,-unexported_symbol,_w7_ann_*"
+                                            "-Wl,-unexported_symbol,_w7_tbe_*" "-Wl,-unexported_symbol,_w7_ann_*" "-Wl,-unexported_symbol,_w8b_*"
                                             "-o" lib-p "-framework" "Foundation"
                                             "-framework" "Metal" "-pthread" "-ldl" "-lm")) "")))
         (chk! (cat "link fresh test dylib failed: " (at rl 2)) (fx= (at rl 0) 0)))
