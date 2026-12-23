@@ -1,13 +1,13 @@
-;;; lib/ml_mobile/ampk_defs.aln -- shared pure definitions of the AMPK v1 container and plan modules.
+;;; lib/ml_mobile/ampk_defs.aln -- shared pure definitions for AMPK v1 containers, plans, and tokenizer helpers.
 ;;;
-;;; Pure (--caps none --strict-types). Single source of truth for validation verdicts, little-endian wire readers
-;;; and writers, 2^48-bounded arithmetic, section/data-type constants, dtype block geometry and prefix descriptor
-;;; lookup shared by lib/ml_mobile/ampk_format.aln, lib/ml_mobile/ampk_check.aln and
-;;; lib/ml_mobile/ampk_plan_check.aln.
+;;; Pure (--caps none --strict-types). Shared container/plan constants, little-endian wire readers and byte/u32
+;;; encoders, 2^48-bounded arithmetic, dtype block geometry, prefix descriptor lookup, strict UTF-8 validation,
+;;; generic stable merge sort, and BPE-merge radix sort across lib/ml_mobile/*.aln.
 
 (module ml_mobile.ampk_defs
+  (import radix_sort :as rs)
   (export u16 u32 u64-at u64-eq le16 le32 le64 zeros zeros-p align-up
-          value-limit mul48 member-p
+          value-limit mul48 member-p utf8-ok-p bytes-lt-p msort msort-dup sort-merges enc-u32s
           sec-meta sec-tensors sec-weights sec-plan sec-memplan sec-tokenizer
           meta-offset prefix-bytes header-bytes
           dt-f32 dt-f16 dt-q4-0 dt-q8-0 dt-q4-k dt-q6-k
@@ -151,4 +151,140 @@
 
   ;; Whether the prefix's section table holds a section of kind.
   (def has-kind ((p str) (kind i64) (count i64)) -> bool
-    (fx>= (kind-index p kind 0 count) 0)))
+    (fx>= (kind-index p kind 0 count) 0))
+
+  ;; True when byte i of s is a UTF-8 continuation byte (10xxxxxx) inside [0, end).
+  (def- utf8-cont-p ((s str) (i i64) (end i64)) -> bool
+    (and (fx< i end) (fx= (fxand (byte s i) 192) 128)))
+
+  ;; Strict RFC 3629 UTF-8 over s[i .. end): no overlong forms, no surrogates, nothing above U+10FFFF.
+  (def utf8-ok-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx< b0 128) (utf8-ok-p s (fx+ i 1) end))
+          ((and (fx>= b0 194) (fx<= b0 223)) (and (utf8-cont-p s (fx+ i 1) end) (utf8-ok-p s (fx+ i 2) end)))
+          ((and (fx>= b0 224) (fx<= b0 239))
+           (and (utf8-cont-p s (fx+ i 1) end) (utf8-cont-p s (fx+ i 2) end)
+                (let ((b1 (byte s (fx+ i 1))))
+                  (and (not (and (fx= b0 224) (fx< b1 160))) (not (and (fx= b0 237) (fx>= b1 160)))))
+                (utf8-ok-p s (fx+ i 3) end)))
+          ((and (fx>= b0 240) (fx<= b0 244))
+           (and (utf8-cont-p s (fx+ i 1) end) (utf8-cont-p s (fx+ i 2) end) (utf8-cont-p s (fx+ i 3) end)
+                (let ((b1 (byte s (fx+ i 1))))
+                  (and (not (and (fx= b0 240) (fx< b1 144))) (not (and (fx= b0 244) (fx>= b1 144)))))
+                (utf8-ok-p s (fx+ i 4) end)))
+          (t nil)))))
+
+  ;; True when byte string a is strictly lexicographically less than b.
+  (def bytes-lt-p ((a str) (b str)) -> bool (bytes-lt-loop a b 0 (len a) (len b)))
+
+  ;; Loop for bytes-lt-p.
+  (def- bytes-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((and (fx>= i na) (fx>= i nb)) nil) ((fx>= i na) t) ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil)
+      (t (bytes-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; Fill parallel left/right u32 key i64-vecs and mutable record vec in O(M).
+  (def- fill-mg-vecs ((xs (list (list i64))) (i i64) (ls !i64-vec) (rv !i64-vec) (mv (!vec (list i64))))
+    -> (pair (pair i64-vec i64-vec) (vec (list i64)))
+    (if (null xs)
+      (cons (cons ls rv) mv)
+      (let ((m (car xs)))
+        (fill-mg-vecs (cdr xs) (fx+ i 1) (i64-vec-set ls i (car m)) (i64-vec-set rv i (cadr m)) (vec-set mv i m)))))
+
+  ;; Gather merge records in permutation order perm[0..n) in O(M).
+  (def- gather-mg ((mv (&vec (list i64))) (perm &i64-vec) (i i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx< i 0) acc (gather-mg mv perm (fx- i 1) (cons (vec-ref mv (i64-vec-ref perm i)) acc))))
+
+  ;; True when sorted merge list contains adjacent records with identical (left, right) keys.
+  (def- has-dup-mg? ((xs (list (list i64)))) -> bool
+    (if (or (null xs) (null (cdr xs)))
+      nil
+      (let ((a (car xs)) (b (cadr xs)))
+        (if (and (fx= (car a) (car b)) (fx= (cadr a) (cadr b))) t (has-dup-mg? (cdr xs))))))
+
+  ;; Split helper matching legacy merge-sort parity for duplicate-key tie order.
+  (def- (split-dup a) ((xs (list a)) (l (list a)) (r (list a))) -> (pair (list a) (list a))
+    (if (null xs) (cons l r) (split-dup (cdr xs) r (cons (car xs) l))))
+
+  ;; Strict (left, right) comparator matching legacy merge-sort tie order.
+  (def- mg-lt ((a (list i64)) (b (list i64))) -> bool
+    (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cadr a) (cadr b)))))
+
+  ;; Tail-recursive merge helper matching legacy strict-lt tie order.
+  (def- (merge-dup a) ((xs (list a)) (ys (list a)) (lt (fn (a a) bool)) (acc (list a))) -> (list a)
+    (cond
+      ((null xs) (rev-onto acc ys))
+      ((null ys) (rev-onto acc xs))
+      ((lt (car xs) (car ys)) (merge-dup (cdr xs) ys lt (cons (car xs) acc)))
+      (t (merge-dup xs (cdr ys) lt (cons (car ys) acc)))))
+
+  ;; Legacy top-down merge-sort fallback used only when duplicate keys occur.
+  (def (msort-dup a) ((xs (list a)) (lt (fn (a a) bool))) -> (list a)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((p (split-dup xs nil nil)))
+        (merge-dup (msort-dup (car p) lt) (msort-dup (cdr p) lt) lt nil))))
+
+  ;; Linear-time radix sort of BPE merge records ascending by (left, right), preserving legacy duplicate-key tie order.
+  (def sort-merges ((xs (list (list i64)))) -> (list (list i64))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let* ((n (len xs))
+             (r (fill-mg-vecs xs 0 (i64-vec-make n 0) (i64-vec-make n 0) (vec-make n nil)))
+             (perm (rs/radix-argsort-pair-i64 (car (car r)) (cdr (car r)) nil))
+             (sorted (gather-mg (cdr r) perm (fx- n 1) nil)))
+        (if (has-dup-mg? sorted) (msort-dup xs mg-lt) sorted))))
+
+  ;; Encode a list of 32-bit integers as little-endian u32 bytes into one pre-allocated strbuf.
+  (def enc-u32s ((xs (list i64))) -> str
+    (enc-u32s-sb xs (strbuf-new (fx* 4 (len xs)))))
+
+  ;; Prepend reversed list rev onto tail in O(|rev|) time and O(1) stack.
+  (def- (rev-onto a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev) tail (rev-onto (cdr rev) (cons (car rev) tail))))
+
+  ;; Build sorted length-2 runs from xs in one O(N) pass (reversed order) to halve passes and cons allocations.
+  (def- (msort-runs a) ((xs (list a)) (leq (fn (a a) bool)) (acc (list (list a)))) -> (list (list a))
+    (cond
+      ((null xs) acc)
+      ((null (cdr xs)) (cons (list (car xs)) acc))
+      (t (let ((x (car xs)) (y (cadr xs)))
+           (msort-runs (cdr (cdr xs)) leq (cons (if (leq x y) (list x y) (list y x)) acc))))))
+
+  ;; Merge two sorted lists stably using leq (a <= b takes a first) in O(|a|+|b|) time, O(1) stack.
+  (def- (msort-merge a) ((xs (list a)) (ys (list a)) (leq (fn (a a) bool)) (acc (list a))) -> (list a)
+    (cond
+      ((null xs) (rev-onto acc ys))
+      ((null ys) (rev-onto acc xs))
+      ((leq (car xs) (car ys)) (msort-merge (cdr xs) ys leq (cons (car xs) acc)))
+      (t (msort-merge xs (cdr ys) leq (cons (car ys) acc)))))
+
+  ;; Merge adjacent run pairs in one tail-recursive pass, flipping run direction to avoid reverse calls.
+  (def- (msort-pass a) ((runs (list (list a))) (leq (fn (a a) bool)) (rev bool) (acc (list (list a))))
+    -> (list (list a))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (let ((x (car runs)) (y (cadr runs)))
+           (msort-pass (cdr (cdr runs)) leq rev
+                       (cons (if rev (msort-merge y x leq nil) (msort-merge x y leq nil)) acc))))))
+
+  ;; Repeatedly halve sorted run list until one sorted list remains.
+  (def- (msort-loop a) ((runs (list (list a))) (leq (fn (a a) bool)) (rev bool)) -> (list a)
+    (cond
+      ((null (cdr runs)) (car runs))
+      ((null (cdr (cdr runs)))
+       (if rev (msort-merge (cadr runs) (car runs) leq nil) (msort-merge (car runs) (cadr runs) leq nil)))
+      (t (msort-loop (msort-pass runs leq rev nil) leq (not rev)))))
+
+  ;; Stable O(N log N) bottom-up merge sort with O(1) Wasm32 stack depth; leq(a, b) is true when a <= b.
+  (def (msort a) ((xs (list a)) (leq (fn (a a) bool))) -> (list a)
+    (if (or (null xs) (null (cdr xs))) xs (msort-loop (msort-runs xs leq nil) leq t)))
+
+  ;; Loop pushing little-endian u32 values into sb.
+  (def- enc-u32s-sb ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (enc-u32s-sb (cdr xs) (strbuf-push-u32! sb (fxand (car xs) 4294967295))))))

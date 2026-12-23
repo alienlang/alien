@@ -195,14 +195,14 @@
         ((fx= rule 7) (if has-tok (fx<= v hi) (fx= v 0)))
         (t (and (fx>= v 729808896) (fx<= v 1065353216))))))
 
-  ;; Each field: zero when its kind does not use it, else its rule.
-  (def- fields-loop ((p str) (rules (list (list i64))) (kind i64) (has-tok bool)) -> Verdict
+  ;; Check META field rules with kind (bits 0..2) and has-tok (bit 3) packed in fl for LICM register budget.
+  (def- fields-loop ((p str) (rules (list (list i64))) (fl i64)) -> Verdict
     (if (null rules)
       (v-ok)
-      (let* ((r (car rules)) (off (at r 0)) (v (ad/meta32 p off)))
+      (let* ((r (car rules)) (off (at r 0)) (v (ad/meta32 p off)) (kind (fxand fl 7)))
         (cond
-          ((fx= (fxand (at r 1) (fxshl 1 (fx- kind 1))) 0) (if (fx= v 0) (fields-loop p (cdr rules) kind has-tok) (v-bad 44 off)))
-          ((rule-ok r v kind p has-tok) (fields-loop p (cdr rules) kind has-tok))
+          ((fx= (fxand (at r 1) (fxshl 1 (fx- kind 1))) 0) (if (fx= v 0) (fields-loop p (cdr rules) fl) (v-bad 44 off)))
+          ((rule-ok r v kind p (not (fx= (fxand fl 8) 0))) (fields-loop p (cdr rules) fl))
           (t (v-bad 43 off))))))
 
   ;; The META field table, the tokenizer-kind rule and the reserved tail.
@@ -210,7 +210,7 @@
     (let* ((kind (ad/meta32 p 0)) (has-tok (ad/has-kind p 6 count)))
       (if (and has-tok (not (fx= kind 1)) (not (fx= kind 2)))
         (v-bad 43 164)
-        (let ((r (fields-loop p (meta-rules) kind has-tok)))
+        (let ((r (fields-loop p (meta-rules) (fxor kind (if has-tok 8 0)))))
           (cond ((not (v-ok-p r)) r) ((not (ad/zeros-p p (fx+ 640 180) 332)) (v-bad 45 180)) (t (v-ok)))))))
 
   ;; Step 2 on the first 1,152 bytes of a package of observed size (any 64-bit size); a shorter prefix is read

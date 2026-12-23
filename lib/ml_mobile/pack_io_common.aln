@@ -9,7 +9,8 @@
   (import ml_mobile.ampk_defs :as ad)
   (export XxhState xxh-init xxh-update xxh-final
           pread-exact fd-range-read pwrite-exact pwrite-zeros-xxh
-          abort-tmp open-sibling-tmp regular-stat-p dir-stat-p same-canon-path-p)
+          abort-tmp open-sibling-tmp regular-stat-p dir-stat-p same-canon-path-p
+          open-pack-input finish-stream-ampk)
 
   ;; 64-bit unsigned integer as (lo32 . hi32) pair matching ml.num.
   (type U64 (pair i64 i64))
@@ -226,4 +227,34 @@
       (let ((ra (canon-abs-path a)) (rb (canon-abs-path b)))
         (if (or (not (car ra)) (not (car rb)))
           t
-          (equal (cdr ra) (cdr rb)))))))
+          (equal (cdr ra) (cdr rb))))))
+
+  ;; Validate input/output paths and open `in-path` with O_RDONLY|O_NOFOLLOW (64); returns (fd . "") or (-1 . err).
+  (def open-pack-input ((in-path str) (out-path str) (kind-label str) (open-sfx str)) -> (pair i64 str) (!fs !fs-ro)
+    (let ((in-lst (sys-lstat in-path)) (out-lst (sys-lstat out-path)))
+      (cond
+        ((equal out-path "") (cons -1 "output AMPK path is empty"))
+        ((not (regular-stat-p in-lst))
+         (cons -1 (cat "input " (cat kind-label (cat " is not a regular file: " in-path)))))
+        ((dir-stat-p out-lst) (cons -1 (cat "output AMPK path is a directory: " out-path)))
+        ((and (not (null out-lst)) (not (regular-stat-p out-lst)))
+         (cons -1 (cat "output AMPK path is not a regular file (symlink or special file refused): " out-path)))
+        ((same-canon-path-p in-path out-path) (cons -1 "input and output paths refer to the same file"))
+        (t (let ((in-fd (fd-open in-path 64 0)))
+             (if (fx< in-fd 0)
+               (cons -1 (cat "failed to open input " (cat kind-label (cat open-sfx (cat ": " in-path)))))
+               (cons in-fd "")))))))
+
+  ;; Patch XXH64 at offset 56, verify exact `want-size`, close `out-fd`, and atomically rename `tmp` to `out-path`.
+  (def finish-stream-ampk ((out-fd i64) (tmp str) (out-path str) (st XxhState) (want-size i64) (label str))
+    -> (pair bool str) !fs
+    (let* ((wp (pwrite-exact out-fd 56 (xxh-final st))) (fsz (fd-size out-fd)))
+      (cond
+        ((not (fx= wp 0)) (abort-tmp out-fd tmp (cat "fd-pwrite failed patching " (cat label "XXH64"))))
+        ((not (fx= fsz want-size))
+         (abort-tmp out-fd tmp (cat "output " (cat label "AMPK file size mismatch before publish"))))
+        ((not (fx= (fd-close out-fd) 0))
+         (progn (sys-unlink tmp) (cons nil (cat "fd-close failed on output " (cat label "AMPK")))))
+        ((not (sys-rename tmp out-path))
+         (progn (sys-unlink tmp) (cons nil (cat "atomic rename failed publishing " (cat label "AMPK")))))
+        (t (cons t ""))))))

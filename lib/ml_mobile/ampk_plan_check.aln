@@ -171,11 +171,11 @@
         ((fx= role 13) (fx/ (fx+ vocab 7) 8))
         (t 0))))
 
-  ;; Role entries from j (predicate 2): a role the kind binds, reserved zero, a buffer below the count, each role
-  ;; once, each buffer once, the bound buffer exactly the role's size; bound is the list of bound buffer ids.
+  ;; Validate role entries from j: kind-bound role, zero reserved, unique role and buffer, and exact bound size.
   (def- roles-loop ((p str) (mp str) (j i64) (nr i64) (nb i64) (want i64) (seen i64) (bound (list i64))) -> ac/Verdict
     (if (fx>= j nr)
-      (persistent-loop p mp 0 nb want seen bound)
+      (let ((v (persistent-loop mp 0 nb bound)))
+        (if (ac/v-ok-p v) (required-loop want seen 1) v))
       (let* ((r (fx+ 16 (fx+ (fx* 32 nb) (fx* 8 j)))) (role (ad/u16 mp r)) (buf (ad/u32 mp (fx+ r 4))))
         (cond
           ((or (fx< role 1) (fx> role 13) (not (fx= (ad/u16 mp (fx+ r 2)) 0)) (fx>= buf nb)) (ac/v-bad 105 j))
@@ -185,13 +185,13 @@
           ((not (fx= (ad/u64-at mp (fx+ 16 (fx+ (fx* 32 buf) 16))) (role-size p role))) (ac/v-bad 109 j))
           (t (roles-loop p mp (fx+ j 1) nr nb want (fxor seen (fxshl 1 role)) (cons buf bound)))))))
 
-  ;; Persistence exactly for the bound buffers, from buffer i; then every required role present.
-  (def- persistent-loop ((p str) (mp str) (i i64) (nb i64) (want i64) (seen i64) (bound (list i64))) -> ac/Verdict
+  ;; Persistence exactly for the bound buffers, from buffer i (keeps GP pressure within LICM cap).
+  (def- persistent-loop ((mp str) (i i64) (nb i64) (bound (list i64))) -> ac/Verdict
     (if (fx>= i nb)
-      (required-loop want seen 1)
+      (ac/v-ok)
       (let ((persistent (fx= (fxand (ad/u32 mp (fx+ 16 (fx+ (fx* 32 i) 4))) 1) 1)))
         (if (equal persistent (ad/member-p i bound))
-          (persistent-loop p mp (fx+ i 1) nb want seen bound)
+          (persistent-loop mp (fx+ i 1) nb bound)
           (ac/v-bad 108 i)))))
 
   ;; Every role the kind requires is bound, checked from role r.
