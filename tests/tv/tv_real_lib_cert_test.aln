@@ -1,0 +1,430 @@
+#!/usr/bin/env alien-run
+;;; tests/tv/tv_real_lib_cert_test.aln -- Real Stdlib (`lib/`) `--verify-compile --lib --out-obj` Certification Suite
+;;; Live-certifies four real pure OSS library kernels imported directly from `lib/` under `--lib-dir lib`:
+;;;   1. `lib/webp_riff_geom.aln` (`webp_riff_geom/riff-chunk-next`) on x86-64 (-O1, -O2) and AArch64 (-O2)
+;;;   2. `lib/db_mobile/segment.aln` (`db_mobile.segment/adms-v2-block-count`) on x86-64 (-O1, -O2) and AArch64 (-O2)
+;;;   3. `lib/crypto_mlkem_ntt.aln` (`crypto_mlkem_ntt/barrett-reduce`) on x86-64 (-O2) and AArch64 (-O2)
+;;;   4. `lib/crypto_mldsa_ntt.aln` (`crypto_mldsa_ntt/reduce32`) on x86-64 (-O2) and AArch64 (-O2)
+;;; Checks non-executable `.o` mode, exact SHA-256 byte parity vs unverified `--lib --out-obj`, complete
+;;; certificate bundle, default `alien-tv --check-obj-cert` Lean 4.36.0 proof replay + `--integrity-only`,
+;;; independent `run_verify.aln --audit-lean-file` + Lean `-DwarningAsError=true` (`0 sorry`, standard axioms),
+;;; live host `cc` C-ABI link-and-run against concrete test vectors (with graceful `[PASSED-WITH-SKIPS]` if
+;;; `cc` is absent), and 2 single-byte adversarial tamper checks (x86-64 + AArch64).
+
+(import sh :as sh)
+(import str :as s)
+(import crypto :as cr)
+
+;; Resolve repository root from current working directory.
+(def- detect-root () -> str (!fs-ro !exec !try)
+  (let ((c (sh/cwd))) (if (null c) "." c)))
+
+;; Search PATH directories for an executable regular file matching `cmd`.
+(def- find-on-path-loop ((dirs (list str)) (cmd str)) -> (? str) (!fs-ro !try)
+  (if (null dirs)
+    nil
+    (let* ((d (car dirs))
+           (cand (if (equal d "") cmd (sh/path-join d cmd)))
+           (st (sys-stat cand)))
+      (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))
+        cand
+        (find-on-path-loop (cdr dirs) cmd)))))
+
+;; Locate an executable on PATH without spawning a subshell.
+(def- find-on-path ((cmd str)) -> (? str) (!fs-ro !exec !try)
+  (let ((p (sh/getenv "PATH")))
+    (if (or (null p) (equal p "")) nil (find-on-path-loop (s/split-str p ":") cmd))))
+
+;; Fail-closed Lean 4.36.0 binary discovery (`TV_LEAN` -> `PATH` -> elan toolchain).
+(def- must-find-lean () -> str (!fs-ro !exec !try)
+  (let* ((ev (sh/getenv "TV_LEAN"))
+         (l (cond
+              ((and (not (null ev)) (not (equal ev ""))) ev)
+              ((not (null (find-on-path "lean"))) (find-on-path "lean"))
+              (t (sh/find-lean)))))
+    (if (not (null l)) l (error "Lean 4.36.0 is required for tv_real_lib_cert_test (fail-closed)"))))
+
+;; Optional C compiler discovery for live x86-64 C-ABI link-and-run checks.
+(def- find-optional-cc () -> str (!fs-ro !exec !try)
+  (let ((c1 (find-on-path "cc")))
+    (if (not (null c1))
+      c1
+      (let ((c2 (find-on-path "gcc")))
+        (if (not (null c2)) c2 "")))))
+
+;; Execute `argv` and raise a descriptive error on non-zero exit status.
+(def- must-exec ((label str) (argv (list str))) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (progn
+        (print-err (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 2) (at r 1)))
+        (error (cat "command failed: " label))))))
+
+;; Compute the exact content-addressed `.olean` cache directory matching `tv_native_bind.aln`'s `v4` key (fail-closed!).
+(def- tv-olean-key-parts ((tv-dir str) (mods (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null mods) (reverse acc)
+    (let* ((f (car mods)) (t0 (read-file (sh/path-join tv-dir f))))
+      (tv-olean-key-parts tv-dir (cdr mods) (cons (cat f ":" (str (len t0)) ":" t0 "\n") acc)))))
+
+(def- find-tv-olean-path ((root str) (lean str)) -> str (!fs-ro !exec !try)
+  (let* ((vr (sh/exec-cmd (list lean "--version") ""))
+         (lver (if (fx= (at vr 0) 0) (s/trim (at vr 1)) ""))
+         (lsha (cr/sha256-hex (read-file lean)))
+         (rv-sha (cr/sha256-hex (read-file (sh/path-join root "bench/verify/run_verify.aln"))))
+         (tv-dir (sh/path-join root "bench/verify/tv"))
+         (mods (list "TvSemantics.lean" "TvStage1.lean" "TvStage2.lean" "TvWasmDecode.lean"
+                     "TvStage3Wasm.lean" "TvElfObj.lean" "TvCompose.lean"))
+         (key (cr/sha256-hex (cat "v4:" lver ":" lsha ":rv=" rv-sha "\n"
+                                  (string-join (tv-olean-key-parts tv-dir mods nil) ""))))
+         (cdir (sh/path-join (sh/path-join root "build/.tv_olean_cache") key)))
+    (if (sh/file-p (sh/path-join cdir "TvCompose.olean")) cdir
+      (error (cat "missing exact content-addressed .olean cache dir: " cdir)))))
+
+;; Return true iff `ax` is one of Lean 4's three standard axioms.
+(def- allowed-axiom-p ((ax str)) -> bool
+  (or (equal ax "propext") (equal ax "Classical.choice") (equal ax "Quot.sound")))
+
+;; Verify every comma-separated axiom token in `items` is standard (rejects `sorryAx` and custom axioms).
+(def- check-axiom-items ((items (list str))) -> bool
+  (if (null items)
+    t
+    (let ((tok (s/trim (car items))))
+      (if (or (equal tok "") (allowed-axiom-p tok))
+        (check-axiom-items (cdr items))
+        nil))))
+
+;; Verify `#print axioms` output uses only standard axioms and includes `tv_cert_main`.
+(def- check-axiom-lines ((lns (list str)) (seen bool)) -> bool
+  (if (null lns)
+    seen
+    (let ((ln (s/trim (car lns))))
+      (cond
+        ((equal ln "") (check-axiom-lines (cdr lns) seen))
+        ((fx>= (s/index-of ln "sorryAx") 0) nil)
+        ((fx>= (s/index-of ln "does not depend on any axioms") 0)
+         (check-axiom-lines (cdr lns) (or seen (fx>= (s/index-of ln "tv_cert_main") 0))))
+        ((fx>= (s/index-of ln "depends on axioms: [") 0)
+         (let* ((lb (s/index-of ln "["))
+                (rb (s/index-of ln "]")))
+           (if (or (fx< lb 0) (fx<= rb lb))
+             nil
+             (let ((inside (sub ln (fx+ lb 1) rb)))
+               (if (check-axiom-items (s/split-str inside ","))
+                 (check-axiom-lines (cdr lns) (or seen (fx>= (s/index-of ln "tv_cert_main") 0)))
+                 nil)))))
+        (t nil)))))
+
+;; Run `run_verify.aln --audit-lean-file` (always) and optional independent Lean 4.36.0 `-DwarningAsError=true`.
+(def- audit-and-maybe-recheck-lean ((root str) (lean str) (cert-dir str) (label str) (recheck-lean bool)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((cert-p (sh/path-join cert-dir "TvCert.lean"))
+         (arun (sh/path-join root "build/alien-run"))
+         (rv (sh/path-join root "bench/verify/run_verify.aln"))
+         (lib-d (sh/path-join root "lib"))
+         (_aud (must-exec (cat label " audit-lean-file") (list arun "--lib-dir" lib-d rv "--audit-lean-file" cert-p))))
+    (if (not recheck-lean)
+      0
+      (let* ((lp (find-tv-olean-path root lean))
+             (r (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" lp) lean "-DwarningAsError=true" cert-p) "")))
+        (cond
+          ((not (fx= (at r 0) 0))
+           (progn
+             (print-err (cat "[FAIL] " label " Lean 4.36.0 check failed (rc=" (str (at r 0)) "):\n" (at r 2) (at r 1)))
+             (error (cat "independent Lean check failed: " label))))
+          ((not (equal (s/trim (at r 2)) ""))
+           (error (cat label ": unexpected Lean stderr: " (at r 2))))
+          ((not (check-axiom-lines (s/split-lines (at r 1)) nil))
+           (error (cat label ": Lean axiom audit rejected output: " (at r 1))))
+          (t 0))))))
+
+;; Assert `.o` exists, is a regular file, and carries zero execute permission bits.
+(def- assert-non-exec-obj ((path str) (label str)) -> i64 (!fs-ro !try)
+  (let ((st (sys-lstat path)))
+    (cond
+      ((null st) (error (cat label ": missing .o artifact " path)))
+      ((not (fx= (fxand (nth 2 st) 61440) 32768)) (error (cat label ": .o is not a regular file " path)))
+      ((not (fx= (fxand (nth 2 st) 73) 0)) (error (cat label ": .o must not be executable")))
+      (t 0))))
+
+;; Recursively assert every filename in `names` exists under `dir`.
+(def- assert-files-exist ((dir str) (names (list str)) (label str)) -> i64 (!fs-ro !try)
+  (if (null names)
+    0
+    (let ((p (sh/path-join dir (car names))))
+      (if (sh/file-p p)
+        (assert-files-exist dir (cdr names) label)
+        (error (cat label ": missing certificate bundle file " p))))))
+
+;; Verify required cert bundle files exist and `tv_report.sexp` carries `tcb-tag` and exact `sha`.
+(def- assert-cert-bundle ((cert-dir str) (sha str) (tcb-tag str) (label str)) -> i64 (!fs-ro !try)
+  (let* ((req (list "tv_obj_manifest.sexp" "TvCert.lean" "tv_report.sexp"
+                    "tv_hmod_src.sexp" "tv_lmod.sexp" "tv_meta.sexp" "tv_witness.sexp"))
+         (_chk (assert-files-exist cert-dir req label))
+         (rep (read-file (sh/path-join cert-dir "tv_report.sexp"))))
+    (cond
+      ((fx< (s/index-of rep tcb-tag) 0)
+       (error (cat label ": tv_report.sexp missing TCB tag " tcb-tag)))
+      ((fx< (s/index-of rep sha) 0)
+       (error (cat label ": tv_report.sexp missing exact artifact SHA-256 " sha)))
+      (t 0))))
+
+;; Thin wrapper source importing real `lib/webp_riff_geom.aln`.
+(def- wrap-webp-riff-src () -> str
+  (cat
+    "(import webp_riff_geom :as wr)\n"
+    "(def real-riff-next ((pos i64) (payload i64)) -> i64 (wr/riff-chunk-next pos payload))\n"
+    "(def real-riff-next-pop ((pos i64) (payload i64)) -> i64\n"
+    "  (fx+ (wr/riff-chunk-next pos payload) (i64-popcnt payload)))\n"
+    "(export-c \"real_riff_next\" real-riff-next ((pos i64) (payload i64)) -> i64)\n"
+    "(export-c \"real_riff_next_pop\" real-riff-next-pop ((pos i64) (payload i64)) -> i64)\n"))
+
+;; Thin wrapper source importing real `lib/db_mobile/segment.aln`.
+(def- wrap-dbm-seg-src () -> str
+  (cat
+    "(import db_mobile.segment :as seg)\n"
+    "(def real-adms-v2-blocks ((plen i64)) -> i64 (seg/adms-v2-block-count plen))\n"
+    "(export-c \"real_adms_v2_blocks\" real-adms-v2-blocks ((plen i64)) -> i64)\n"))
+
+;; Thin wrapper source importing real `lib/crypto_mlkem_ntt.aln`.
+(def- wrap-mlkem-src () -> str
+  (cat
+    "(import crypto_mlkem_ntt :as mlkem)\n"
+    "(def real-mlkem-barrett-mix ((x i64)) -> i64\n"
+    "  (fx+ (fxshl (mlkem/barrett-reduce x) 8) (i64-popcnt x)))\n"
+    "(export-c \"real_mlkem_barrett_mix\" real-mlkem-barrett-mix ((x i64)) -> i64)\n"))
+
+;; Thin wrapper source importing real `lib/crypto_mldsa_ntt.aln`.
+(def- wrap-mldsa-src () -> str
+  (cat
+    "(import crypto_mldsa_ntt :as mldsa)\n"
+    "(def real-mldsa-reduce32-mix ((x i64)) -> i64\n"
+    "  (fx+ (fxshl (mldsa/reduce32 x) 8) (i64-popcnt x)))\n"
+    "(export-c \"real_mldsa_reduce32_mix\" real-mldsa-reduce32-mix ((x i64)) -> i64)\n"))
+
+;; C caller verifying `lib/webp_riff_geom.aln` exports against concrete RFC 9649 chunk vectors.
+(def- c-harness-webp () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n"
+    "extern uint32_t alien_abi_version(void);\n"
+    "extern int32_t alien_lib_init(void);\n"
+    "extern int32_t alien_lib_thread_detach(void);\n"
+    "extern int32_t alien_lib_shutdown(void);\n"
+    "extern int64_t real_riff_next(int64_t pos, int64_t payload);\n"
+    "extern int64_t real_riff_next_pop(int64_t pos, int64_t payload);\n"
+    "int main(void) {\n"
+    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
+    "  if (real_riff_next(12, 0) != 20) return 2;\n"
+    "  if (real_riff_next(12, 1) != 22) return 3;\n"
+    "  if (real_riff_next(12, 10) != 30) return 4;\n"
+    "  if (real_riff_next(100, 15) != 124) return 5;\n"
+    "  if (real_riff_next(4096, 65535) != 69640) return 6;\n"
+    "  if (real_riff_next_pop(12, 0) != 20) return 7;\n"
+    "  if (real_riff_next_pop(12, 1) != 23) return 8;\n"
+    "  if (real_riff_next_pop(100, 15) != 128) return 9;\n"
+    "  if (real_riff_next_pop(4096, 65535) != 69656) return 10;\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 11;\n"
+    "  printf(\"WEBP_REAL_OK\\n\"); return 0;\n}\n"))
+
+;; C caller verifying `lib/db_mobile/segment.aln` ADMS v2 64 KiB block-count boundary vectors.
+(def- c-harness-dbm () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n"
+    "extern uint32_t alien_abi_version(void);\n"
+    "extern int32_t alien_lib_init(void);\n"
+    "extern int32_t alien_lib_thread_detach(void);\n"
+    "extern int32_t alien_lib_shutdown(void);\n"
+    "extern int64_t real_adms_v2_blocks(int64_t plen);\n"
+    "int main(void) {\n"
+    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
+    "  if (real_adms_v2_blocks(-5) != 0) return 2;\n"
+    "  if (real_adms_v2_blocks(0) != 0) return 3;\n"
+    "  if (real_adms_v2_blocks(1) != 1) return 4;\n"
+    "  if (real_adms_v2_blocks(65535) != 1) return 5;\n"
+    "  if (real_adms_v2_blocks(65536) != 1) return 6;\n"
+    "  if (real_adms_v2_blocks(65537) != 2) return 7;\n"
+    "  if (real_adms_v2_blocks(131072) != 2) return 8;\n"
+    "  if (real_adms_v2_blocks(131073) != 3) return 9;\n"
+    "  if (real_adms_v2_blocks(1048576) != 16) return 10;\n"
+    "  if (real_adms_v2_blocks(1048577) != 17) return 11;\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 12;\n"
+    "  printf(\"DBM_REAL_OK\\n\"); return 0;\n}\n"))
+
+;; C caller verifying `lib/crypto_mlkem_ntt.aln` FIPS 203 q=3329 Barrett reduction vectors.
+(def- c-harness-mlkem () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n"
+    "extern uint32_t alien_abi_version(void);\n"
+    "extern int32_t alien_lib_init(void);\n"
+    "extern int32_t alien_lib_thread_detach(void);\n"
+    "extern int32_t alien_lib_shutdown(void);\n"
+    "extern int64_t real_mlkem_barrett_mix(int64_t x);\n"
+    "static int64_t want(int64_t r, uint64_t x) { return r * INT64_C(256) + __builtin_popcountll(x); }\n"
+    "int main(void) {\n"
+    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
+    "  if (real_mlkem_barrett_mix(0) != want(0, 0)) return 2;\n"
+    "  if (real_mlkem_barrett_mix(1664) != want(1664, 1664)) return 3;\n"
+    "  if (real_mlkem_barrett_mix(1665) != want(-1664, 1665)) return 4;\n"
+    "  if (real_mlkem_barrett_mix(3329) != want(0, 3329)) return 5;\n"
+    "  if (real_mlkem_barrett_mix(10000) != want(13, 10000)) return 6;\n"
+    "  if (real_mlkem_barrett_mix(32767) != want(-523, 32767)) return 7;\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 8;\n"
+    "  printf(\"MLKEM_REAL_OK\\n\"); return 0;\n}\n"))
+
+;; C caller verifying `lib/crypto_mldsa_ntt.aln` FIPS 204 q=8380417 reduce32 vectors.
+(def- c-harness-mldsa () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n"
+    "extern uint32_t alien_abi_version(void);\n"
+    "extern int32_t alien_lib_init(void);\n"
+    "extern int32_t alien_lib_thread_detach(void);\n"
+    "extern int32_t alien_lib_shutdown(void);\n"
+    "extern int64_t real_mldsa_reduce32_mix(int64_t x);\n"
+    "static int64_t want(int64_t r, uint64_t x) { return r * INT64_C(256) + __builtin_popcountll(x); }\n"
+    "int main(void) {\n"
+    "  if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;\n"
+    "  if (real_mldsa_reduce32_mix(0) != want(0, 0)) return 2;\n"
+    "  if (real_mldsa_reduce32_mix(4194303) != want(4194303, 4194303)) return 3;\n"
+    "  if (real_mldsa_reduce32_mix(4194304) != want(-4186113, 4194304)) return 4;\n"
+    "  if (real_mldsa_reduce32_mix(8380417) != want(0, 8380417)) return 5;\n"
+    "  if (real_mldsa_reduce32_mix(16760834) != want(0, 16760834)) return 6;\n"
+    "  if (real_mldsa_reduce32_mix(20000000) != want(3239166, 20000000)) return 7;\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 8;\n"
+    "  printf(\"MLDSA_REAL_OK\\n\"); return 0;\n}\n"))
+
+;; Compile and run a temporary C caller against certified object `obj-p`, verifying `want-out`.
+(def- maybe-link-and-run-c ((cc str) (td str) (name str) (c-src str) (obj-p str) (want-out str)) -> i64 (!io !fs !exec !try)
+  (if (equal cc "")
+    (progn (print (cat "  [SKIP] " name ": live C-ABI link-and-run skipped (no host cc/gcc)")) 0)
+    (let* ((c-path (sh/path-join td (cat name "_harness.c")))
+           (exe-path (sh/path-join td (cat name "_runner")))
+           (_wc (write-file c-path c-src))
+           (_cc (must-exec (cat name " cc link") (list cc "-O2" c-path obj-p "-lpthread" "-o" exe-path)))
+           (out (s/trim (must-exec (cat name " C-ABI run") (list exe-path)))))
+      (if (equal out want-out)
+        0
+        (error (cat name ": C-ABI runner output mismatch: got=" out " want=" want-out))))))
+
+;; Certify wrapper `src-p` importing real `lib/` modules, check byte parity vs unverified `--lib --out-obj`,
+;; replay Lean 4.36.0 via `alien-tv --check-obj-cert`, and audit `TvCert.lean`.
+(def- certify-real-lib-obj ((root str) (td str) (lean str) (name str) (src-p str)
+                            (extra-flags (list str)) (tcb-tag str) (recheck-lean bool)) -> (pair str str) (!io !fs !exec !try)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (alien-tv (sh/path-join root "build/alien-tv"))
+         (lib-d (sh/path-join root "lib"))
+         (obj-v (sh/path-join td (cat name ".o")))
+         (obj-u (sh/path-join td (cat name "_unverified.o")))
+         (cert-d (sh/path-join td (cat "cert_" name)))
+         (common (append (list "--lib" "--lib-dir" lib-d "--caps" "none" "--file" src-p) extra-flags))
+         (_tv (must-exec (cat name " --verify-compile")
+                (append (list alien "--verify-compile" "--tv-lean" lean)
+                        (append common (list "--out-obj" obj-v "--tv-emit-cert" cert-d)))))
+         (_uv (must-exec (cat name " unverified --lib --out-obj")
+                (append (list alien) (append common (list "--out-obj" obj-u)))))
+         (_ne (assert-non-exec-obj obj-v name))
+         (sha-v (cr/sha256-hex (read-file obj-v)))
+         (sha-u (cr/sha256-hex (read-file obj-u)))
+         (_eq (if (and (equal sha-v sha-u) (sh/files-equal-p obj-v obj-u))
+                0
+                (error (cat name ": byte parity mismatch vs unverified --lib --out-obj"))))
+         (_cb (assert-cert-bundle cert-d sha-v tcb-tag name))
+         (ck-out (must-exec (cat name " --check-obj-cert (Lean replay)")
+                   (list alien-tv "--check-obj-cert" obj-v cert-d)))
+         (_ck-v (if (fx>= (s/index-of ck-out "Lean 4.36.0 proof replayed") 0) 0
+                  (error (cat name ": default --check-obj-cert did not replay Lean 4.36.0: " ck-out))))
+         (_cki (must-exec (cat name " --check-obj-cert --integrity-only")
+                 (list alien-tv "--check-obj-cert" obj-v cert-d "--integrity-only")))
+         (_ln (audit-and-maybe-recheck-lean root lean cert-d name recheck-lean)))
+    (print (cat "[PASS] " name ": real-lib certified & verified (sha256=" (sub sha-v 0 16) "..., "
+                (str (sh/file-size obj-v)) " B, byte-parity OK, Lean 4.36.0 0-sorry OK)"))
+    (cons obj-v cert-d)))
+
+;; Flip a single byte (xor 1) at `off` in `src-obj`, write `dst-obj`, and verify `--check-obj-cert` rejects it.
+(def- assert-single-byte-tamper-rejected ((root str) (td str) (label str)
+                                          (src-obj str) (cert-d str) (off i64)) -> i64 (!io !fs !exec !try)
+  (let* ((alien-tv (sh/path-join root "build/alien-tv"))
+         (raw (read-file src-obj))
+         (n (len raw))
+         (idx (if (and (fx>= off 0) (fx< off n)) off (fxshr n 1)))
+         (b0 (byte raw idx))
+         (b1 (fxxor b0 1))
+         (b1-s (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand b1 255))))
+         (mut (cat (sub raw 0 idx) b1-s (sub raw (fx+ idx 1) n)))
+         (bad-obj (sh/path-join td (cat label "_tampered.o")))
+         (_w (write-file bad-obj mut))
+         (r-full (sh/exec-cmd (list alien-tv "--check-obj-cert" bad-obj cert-d) ""))
+         (r-int (sh/exec-cmd (list alien-tv "--check-obj-cert" bad-obj cert-d "--integrity-only") ""))
+         (o-full (cat (at r-full 1) (at r-full 2)))
+         (o-int (cat (at r-int 1) (at r-int 2))))
+    (cond
+      ((not (fx= (at r-full 0) 1))
+       (error (cat label ": expected exit 1 reject from --check-obj-cert, got rc=" (str (at r-full 0)) ": " o-full)))
+      ((not (fx= (at r-int 0) 1))
+       (error (cat label ": expected exit 1 reject from --integrity-only, got rc=" (str (at r-int 0)) ": " o-int)))
+      ((or (fx< (s/index-of o-full "REJECT:") 0) (fx< (s/index-of o-int "REJECT:") 0))
+       (error (cat label ": tamper rejection missing explicit REJECT: diagnostic: full=" o-full " int=" o-int)))
+      (t
+       (progn
+         (print (cat "[PASS] " label ": single-byte mutation at offset " (str idx)
+                     " rejected fail-closed with REJECT: (rc-full=" (str (at r-full 0))
+                     ", rc-integrity=" (str (at r-int 0)) ")"))
+         0)))))
+
+;; Execute all 10 real-library certifications + 6 live C-ABI runs + 2 adversarial tamper checks inside `td`.
+(def- run-all-cases ((root str) (td str) (lean str) (cc str)) -> i64 (!io !fs !exec !try)
+  (let* ((w-webp (sh/path-join td "wrap_webp_riff.aln"))
+         (w-dbm (sh/path-join td "wrap_dbm_seg.aln"))
+         (w-mlkem (sh/path-join td "wrap_mlkem.aln"))
+         (w-mldsa (sh/path-join td "wrap_mldsa.aln"))
+         (_w1 (write-file w-webp (wrap-webp-riff-src)))
+         (_w2 (write-file w-dbm (wrap-dbm-seg-src)))
+         (_w3 (write-file w-mlkem (wrap-mlkem-src)))
+         (_w4 (write-file w-mldsa (wrap-mldsa-src)))
+         ;; 1-3: Real lib/webp_riff_geom.aln (x86-64 -O2, x86-64 -O1, AArch64 -O2)
+         (p1 (certify-real-lib-obj root td lean "webp_riff_x64_o2" w-webp (list "-O2") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" t))
+         (_c1 (maybe-link-and-run-c cc td "webp_riff_x64_o2" (c-harness-webp) (car p1) "WEBP_REAL_OK"))
+         (p2 (certify-real-lib-obj root td lean "webp_riff_x64_o1" w-webp (list "-O1") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (_c2 (maybe-link-and-run-c cc td "webp_riff_x64_o1" (c-harness-webp) (car p2) "WEBP_REAL_OK"))
+         (_p3 (certify-real-lib-obj root td lean "webp_riff_a64_o2" w-webp
+                (list "-O2" "--target" "aarch64-linux") "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         ;; 4-6: Real lib/db_mobile/segment.aln (x86-64 -O2, x86-64 -O1, AArch64 -O2)
+         (p4 (certify-real-lib-obj root td lean "dbm_seg_x64_o2" w-dbm (list "-O2") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" t))
+         (_c4 (maybe-link-and-run-c cc td "dbm_seg_x64_o2" (c-harness-dbm) (car p4) "DBM_REAL_OK"))
+         (p5 (certify-real-lib-obj root td lean "dbm_seg_x64_o1" w-dbm (list "-O1") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (_c5 (maybe-link-and-run-c cc td "dbm_seg_x64_o1" (c-harness-dbm) (car p5) "DBM_REAL_OK"))
+         (_p6 (certify-real-lib-obj root td lean "dbm_seg_a64_o2" w-dbm
+                (list "-O2" "--target" "aarch64-linux") "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         ;; 7-8: Real lib/crypto_mlkem_ntt.aln (x86-64 -O2, AArch64 -O2)
+         (p7 (certify-real-lib-obj root td lean "mlkem_ntt_x64_o2" w-mlkem (list "-O2") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (_c7 (maybe-link-and-run-c cc td "mlkem_ntt_x64_o2" (c-harness-mlkem) (car p7) "MLKEM_REAL_OK"))
+         (p8 (certify-real-lib-obj root td lean "mlkem_ntt_a64_o2" w-mlkem
+               (list "-O2" "--target" "aarch64-linux") "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" t))
+         ;; 9-10: Real lib/crypto_mldsa_ntt.aln (x86-64 -O2, AArch64 -O2)
+         (p9 (certify-real-lib-obj root td lean "mldsa_ntt_x64_o2" w-mldsa (list "-O2") "X64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         (_c9 (maybe-link-and-run-c cc td "mldsa_ntt_x64_o2" (c-harness-mldsa) (car p9) "MLDSA_REAL_OK"))
+         (_p10 (certify-real-lib-obj root td lean "mldsa_ntt_a64_o2" w-mldsa
+                 (list "-O2" "--target" "aarch64-linux") "A64_ELF64_OBJ_BIN_AND_LEAN_TCB" nil))
+         ;; Adversarial 1-byte tamper checks on certified x86-64 and AArch64 real-library .o artifacts
+         (_t1 (assert-single-byte-tamper-rejected root td "tamper_dbm_x64_o2" (car p4) (cdr p4) 512))
+         (_t2 (assert-single-byte-tamper-rejected root td "tamper_mlkem_a64_o2" (car p8) (cdr p8) 512))
+         (st-tag (if (equal cc "") "[PASSED-WITH-SKIPS]" "[PASS]"))
+         (c-msg (if (equal cc "")
+                  "6/6 x86-64 live cc C-ABI runs skipped (no host cc/gcc)"
+                  "6/6 x86-64 live cc C-ABI runs passed")))
+    (print (cat st-tag " tv_real_lib_cert_test: 10/10 real lib/ --lib --out-obj certifications (x86-64 + AArch64) + "
+                c-msg " + 2/2 adversarial tamper checks passed!"))
+    0))
+
+;; CLI entrypoint creating a unique temporary directory and cleaning up unconditionally.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((root (detect-root))
+         (lean (must-find-lean))
+         (cc (find-optional-cc))
+         (rt (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_tv_real_lib_cert_XXXXXX") ""))
+         (td (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (equal td ""))
+      (progn (print-err "ERROR: failed to create temp directory") 1)
+      (let ((res (xa-try (lambda () (run-all-cases root td lean cc)))))
+        (sh/rm-rf td)
+        (if (eq (at res 0) 'ok)
+          (at res 1)
+          (progn (print-err (cat "ERROR: " (str (at res 1)))) 1))))))
