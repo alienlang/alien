@@ -612,7 +612,7 @@
 
   ;; Lookup string at key k, returning fallback if missing or not a string.
   (def obj-str ((m JObjMap) (k str) (fb str)) -> str
-    (match (jstr-val (obj-get m k)) ((res/Some s) s) ((res/None) fb)))
+    (res/option-unwrap-or (jstr-val (obj-get m k)) fb))
 
   ;; Lookup optional string at key k.
   (def obj-str-opt ((m JObjMap) (k str)) -> (res/Option str)
@@ -620,7 +620,7 @@
 
   ;; Lookup exact integer at key k, returning fallback if missing or not an integer.
   (def obj-int ((m JObjMap) (k str) (fb int)) -> int
-    (match (jint-val (obj-get m k)) ((res/Some n) n) ((res/None) fb)))
+    (res/option-unwrap-or (jint-val (obj-get m k)) fb))
 
   ;; Lookup optional exact integer at key k.
   (def obj-int-opt ((m JObjMap) (k str)) -> (res/Option int)
@@ -628,7 +628,7 @@
 
   ;; Lookup finite f64 at key k, returning fallback if missing or not a finite number.
   (def obj-f64 ((m JObjMap) (k str) (fb f64)) -> f64
-    (match (jf64-val (obj-get m k)) ((res/Some x) x) ((res/None) fb)))
+    (res/option-unwrap-or (jf64-val (obj-get m k)) fb))
 
   ;; Lookup optional finite f64 at key k.
   (def obj-f64-opt ((m JObjMap) (k str)) -> (res/Option f64)
@@ -636,7 +636,7 @@
 
   ;; Lookup bool at key k, returning fallback if missing or not a boolean.
   (def obj-bool ((m JObjMap) (k str) (fb bool)) -> bool
-    (match (jbool-val (obj-get m k)) ((res/Some b) b) ((res/None) fb)))
+    (res/option-unwrap-or (jbool-val (obj-get m k)) fb))
 
   ;; Lookup optional bool at key k.
   (def obj-bool-opt ((m JObjMap) (k str)) -> (res/Option bool)
@@ -662,95 +662,51 @@
       ((res/None) (res/Err (cat "missing i64 string field: " k)))
       ((res/Some s) (parse-i64-str s))))
 
-  ;; Parse array of canonical u64 decimal strings.
-  (def- parse-u64-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list int))) -> (res/Result (list int) str)
+  ;; Decode array elements in order; return the first field or element diagnostic.
+  (def- (decode-arr-loop a0) ((a JArrVec) (i i64) (n i64) (decode (fn (JVal) (res/Result a0 str)))
+                         (acc (list a0))) -> (res/Result (list a0) str)
     (if (fx>= i n)
       (res/Ok (reverse acc))
-      (match (jstr-val (at a i))
-        ((res/None) (res/Err "expected u64 decimal string element"))
-        ((res/Some s)
-         (match (parse-u64-str s)
-           ((res/Err e) (res/Err e))
-           ((res/Ok v) (parse-u64-arr-loop a (fx+ i 1) n (cons v acc))))))))
+      (match (decode (at a i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (decode-arr-loop a (fx+ i 1) n decode (cons v acc))))))
 
-  ;; Parse array of canonical u64 decimal strings at key k in m.
+  ;; Require an array field and decode its elements in order.
+  (def- (decode-obj-arr a0) ((m JObjMap) (k str) (kind str) (decode (fn (JVal) (res/Result a0 str))))
+    -> (res/Result (list a0) str)
+    (match (obj-arr m k)
+      ((res/None) (res/Err (cat "missing " kind " array field: " k)))
+      ((res/Some a) (decode-arr-loop a 0 (len a) decode nil))))
+
+  ;; Require a JSON string before parsing a canonical decimal integer.
+  (def- decode-decimal ((v JVal) (kind str) (parse (fn (str) (res/Result int str)))) -> (res/Result int str)
+    (match (jstr-val v)
+      ((res/None) (res/Err (cat "expected " kind " decimal string element")))
+      ((res/Some s) (parse s))))
+
+  ;; Decode an array of canonical u64 decimal strings.
   (def obj-u64-arr ((m JObjMap) (k str)) -> (res/Result (list int) str)
-    (match (obj-arr m k)
-      ((res/None) (res/Err (cat "missing u64 array field: " k)))
-      ((res/Some a) (parse-u64-arr-loop a 0 (len a) nil))))
+    (decode-obj-arr m k "u64" (lambda ((v JVal)) -> (res/Result int str) (decode-decimal v "u64" parse-u64-str))))
 
-  ;; Parse array of canonical i64 decimal strings.
-  (def- parse-i64-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list int))) -> (res/Result (list int) str)
-    (if (fx>= i n)
-      (res/Ok (reverse acc))
-      (match (jstr-val (at a i))
-        ((res/None) (res/Err "expected i64 decimal string element"))
-        ((res/Some s)
-         (match (parse-i64-str s)
-           ((res/Err e) (res/Err e))
-           ((res/Ok v) (parse-i64-arr-loop a (fx+ i 1) n (cons v acc))))))))
-
-  ;; Parse array of canonical i64 decimal strings at key k in m.
+  ;; Decode an array of canonical i64 decimal strings.
   (def obj-i64-arr ((m JObjMap) (k str)) -> (res/Result (list int) str)
-    (match (obj-arr m k)
-      ((res/None) (res/Err (cat "missing i64 array field: " k)))
-      ((res/Some a) (parse-i64-arr-loop a 0 (len a) nil))))
+    (decode-obj-arr m k "i64" (lambda ((v JVal)) -> (res/Result int str) (decode-decimal v "i64" parse-i64-str))))
 
-  ;; Parse array of finite f64 numbers.
-  (def- parse-f64-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list f64))) -> (res/Result (list f64) str)
-    (if (fx>= i n)
-      (res/Ok (reverse acc))
-      (match (jf64-val (at a i))
-        ((res/None) (res/Err "expected finite f64 element"))
-        ((res/Some x) (parse-f64-arr-loop a (fx+ i 1) n (cons x acc))))))
-
-  ;; Parse array of finite f64 numbers at key k in m.
+  ;; Decode an array of finite floating-point numbers.
   (def obj-f64-arr ((m JObjMap) (k str)) -> (res/Result (list f64) str)
-    (match (obj-arr m k)
-      ((res/None) (res/Err (cat "missing f64 array field: " k)))
-      ((res/Some a) (parse-f64-arr-loop a 0 (len a) nil))))
+    (decode-obj-arr m k "f64" (lambda ((v JVal)) -> (res/Result f64 str) (res/option-to-result (jf64-val v) "expected finite f64 element"))))
 
-  ;; Parse array of JSON booleans.
-  (def- parse-bool-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list bool))) -> (res/Result (list bool) str)
-    (if (fx>= i n)
-      (res/Ok (reverse acc))
-      (match (jbool-val (at a i))
-        ((res/None) (res/Err "expected bool element"))
-        ((res/Some b) (parse-bool-arr-loop a (fx+ i 1) n (cons b acc))))))
-
-  ;; Parse array of JSON booleans at key k in m.
+  ;; Decode an array of JSON booleans.
   (def obj-bool-arr ((m JObjMap) (k str)) -> (res/Result (list bool) str)
-    (match (obj-arr m k)
-      ((res/None) (res/Err (cat "missing bool array field: " k)))
-      ((res/Some a) (parse-bool-arr-loop a 0 (len a) nil))))
+    (decode-obj-arr m k "bool" (lambda ((v JVal)) -> (res/Result bool str) (res/option-to-result (jbool-val v) "expected bool element"))))
 
-  ;; Parse array of JSON strings.
-  (def- parse-str-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list str))) -> (res/Result (list str) str)
-    (if (fx>= i n)
-      (res/Ok (reverse acc))
-      (match (jstr-val (at a i))
-        ((res/None) (res/Err "expected string element"))
-        ((res/Some s) (parse-str-arr-loop a (fx+ i 1) n (cons s acc))))))
-
-  ;; Parse array of JSON strings at key k in m.
+  ;; Decode an array of JSON strings.
   (def obj-str-arr ((m JObjMap) (k str)) -> (res/Result (list str) str)
-    (match (obj-arr m k)
-      ((res/None) (res/Err (cat "missing string array field: " k)))
-      ((res/Some a) (parse-str-arr-loop a 0 (len a) nil))))
+    (decode-obj-arr m k "string" (lambda ((v JVal)) -> (res/Result str str) (res/option-to-result (jstr-val v) "expected string element"))))
 
-  ;; Parse array of exact JSON integers.
-  (def- parse-int-arr-loop ((a JArrVec) (i i64) (n i64) (acc (list int))) -> (res/Result (list int) str)
-    (if (fx>= i n)
-      (res/Ok (reverse acc))
-      (match (jint-val (at a i))
-        ((res/None) (res/Err "expected int element"))
-        ((res/Some v) (parse-int-arr-loop a (fx+ i 1) n (cons v acc))))))
-
-  ;; Parse array of exact JSON integers at key k in m.
+  ;; Decode an array of JSON integers.
   (def obj-int-arr ((m JObjMap) (k str)) -> (res/Result (list int) str)
-    (match (obj-arr m k)
-      ((res/None) (res/Err (cat "missing int array field: " k)))
-      ((res/Some a) (parse-int-arr-loop a 0 (len a) nil))))
+    (decode-obj-arr m k "int" (lambda ((v JVal)) -> (res/Result int str) (res/option-to-result (jint-val v) "expected int element"))))
 
   ;; ---- Execution-consumed artifact & engine manifest hashers (Section 3.5 & Section 4) ----
 

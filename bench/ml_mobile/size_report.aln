@@ -118,21 +118,9 @@
 (def- wasm-full-exports () -> (list str)
   (append (wasm-speech-exports) (list "--export=ampk_image_embed")))
 
-;; Additional exports for the shipped WASI text module (Section 7.11).
-(def- wasi-exports () -> (list str)
-  (append (wasm-exports) (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
-
-;; Additional exports for the shipped WASI speech module (Section 7.11).
-(def- wasi-speech-exports () -> (list str)
-  (append (wasm-speech-exports) (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
-
-;; Additional exports for the shipped WASI vision module (Section 7.11).
-(def- wasi-vision-exports () -> (list str)
-  (append (wasm-vision-exports) (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
-
-;; Additional exports for the shipped WASI full module (Section 7.11).
-(def- wasi-full-exports () -> (list str)
-  (append (wasm-full-exports) (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
+;; WASI adds the same two host ingress entry points to every browser profile.
+(def- with-wasi-exports ((exports (list str))) -> (list str)
+  (append exports (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
 
 ;; Probe whether clang supports a cross target (`aarch64-linux-gnu` or `wasm32`).
 (def- target-probe-p ((cl str) (tgt str) (dir str)) -> bool (!io !fs !fs-ro !exec)
@@ -142,21 +130,32 @@
          (c (sh/exec-cmd (list cl (cat "--target=" tgt) "-O2" "-nostdlibinc" "-c" src "-o" obj) "")))
     (fx= (at c 0) 0)))
 
-;; Compile AArch64 -fPIC objects.
-(def- compile-a64-units ((cl str) (us (list (list str))) (dir str) (idx i64) (acc (list str)))
+;; Compile one profile's ordered C units. Each platform retains its original flags and diagnostics.
+(def- compile-native-units ((cl str) (platform str) (prefix str) (sdk (list str)) (us (list (list str)))
+                            (metal bool) (speech bool) (vision bool) (dir str) (idx i64) (acc (list str)))
   -> (list str) (!io !fs-ro !exec)
   (if (null us)
     (reverse acc)
-    (let* ((u (car us)) (src (car u)) (opt (cadr u)) (isa (car (cdr (cdr u))))
-           (obj (cat dir (cat "/a64_" (cat (str idx) ".o"))))
+    (let* ((unit (car us)) (src (car unit)) (opt (cadr unit)) (isa (nth 2 unit))
+           (obj (cat dir "/" prefix "_" (str idx) ".o"))
            (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
-           (c (sh/exec-cmd (cons cl (append (base-flags)
-                                            (append (list "--target=aarch64-linux-gnu" "-mcpu=generic" isa opt
-                                                          "-nostdlibinc" "-fPIC" "-c")
-                                                    (append fenv (list src "-o" obj))))) "")))
-      (if (fx= (at c 0) 0)
-        (compile-a64-units cl (cdr us) dir (fx+ idx 1) (cons obj acc))
-        (progn (print-err (cat "[FAIL] size_report a64 compile " (cat src (cat ": " (at c 2))))) nil)))))
+           (flags (cond
+                    ((equal platform "a64") (list "--target=aarch64-linux-gnu" "-mcpu=generic" isa opt "-nostdlibinc" "-fPIC" "-c"))
+                    ((equal platform "android") (list "-mcpu=generic" isa opt "-fPIC" "-mno-outline-atomics" "-ffunction-sections" "-fdata-sections" "-c"))
+                    (t (append sdk (list isa opt "-c") (if (equal isa "-march=armv8-a") (list "-mcpu=generic") nil)))))
+           (defines (append (if (and metal (s/contains src "metal_meta")) (list "-DAMPK_METAL_APPLE_STRONG=1") nil)
+                            (if (and speech (s/contains src "ampk_run.c")) (list "-DAMPK_SPEECH_STRONG=1") nil)
+                            (if (and vision (s/contains src "ampk_run.c")) (list "-DAMPK_VISION_STRONG=1") nil)))
+           (cmd (cons cl (append (base-flags) flags fenv defines (list src "-o" obj))))
+           (r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0)
+        (compile-native-units cl platform prefix sdk (cdr us) metal speech vision dir (fx+ idx 1) (cons obj acc))
+        (progn (print-err (cat "[FAIL] size_report " platform " compile " src ": " (at r 2))) nil)))))
+
+;; Compile AArch64 -fPIC objects.
+(def- compile-a64-units ((cl str) (us (list (list str))) (dir str) (idx i64) (acc (list str)))
+  -> (list str) (!io !fs-ro !exec)
+  (compile-native-units cl "a64" "a64" nil us nil nil nil dir idx acc))
 
 ;; Link stripped AArch64 shared library; returns byte size or -1.
 (def- link-a64-so ((lld str) (objs (list str)) (out str)) -> i64 (!io !fs-ro !exec)
@@ -204,30 +203,26 @@
                      "--target" tgt "--format" fmt "--visibility" "hidden"
                      "--platform" plat "--minos" minos "--out" out) ""))
 
-;; Build all 5 portable freestanding Typed Alien-S leaf objects (open + metal + Wave E3 metal/host);
-;; returns (ok-cmd . objs).
+;; Build the native leaf objects in order, preserving the first failing command and all output paths.
+(def- build-fs-native-loop ((fmt str) (plat str) (minos str) (dir str) (sfx str) (specs (list (list str)))
+                            (status (vec any)) (paths (list str))) -> (pair (vec any) (list str)) (!io !fs-ro !exec)
+  (if (null specs)
+    (cons status (reverse paths))
+    (let* ((sp (car specs)) (obj (cat dir "/" (nth 2 sp) "_" sfx ".o"))
+           (next (if (fx= (at status 0) 0)
+                   (build-fs-leaf-obj (car sp) (cadr sp) "aarch64-none" fmt plat minos obj) status)))
+      (build-fs-native-loop fmt plat minos dir sfx (cdr specs) next (cons obj paths)))))
+
+;; Build all five portable freestanding Typed Alien-S leaf objects (open, metal and host).
 (def- build-fs-native-objs ((fmt str) (plat str) (minos str) (dir str) (sfx str))
   -> (pair (vec any) (list str)) (!io !fs-ro !exec)
-  (let* ((f (cat dir (cat "/open_native_fits_" (cat sfx ".o"))))
-         (p (cat dir (cat "/open_native_proc_" (cat sfx ".o"))))
-         (m (cat dir (cat "/metal_meta_native_" (cat sfx ".o"))))
-         (m3 (cat dir (cat "/metal_e3_native_" (cat sfx ".o"))))
-         (h3 (cat dir (cat "/host_e3_native_" (cat sfx ".o"))))
-         (cf (build-fs-leaf-obj "lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" "aarch64-none"
-                                fmt plat minos f))
-         (cp (if (fx= (at cf 0) 0)
-               (build-fs-leaf-obj "lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" "aarch64-none"
-                                  fmt plat minos p) cf))
-         (cm (if (fx= (at cp 0) 0)
-               (build-fs-leaf-obj "lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" "aarch64-none"
-                                  fmt plat minos m) cp))
-         (cm3 (if (fx= (at cm 0) 0)
-                (build-fs-leaf-obj "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" "aarch64-none"
-                                   fmt plat minos m3) cm))
-         (ch3 (if (fx= (at cm3 0) 0)
-                (build-fs-leaf-obj "lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" "aarch64-none"
-                                   fmt plat minos h3) cm3)))
-    (cons ch3 (list f p m m3 h3))))
+  (build-fs-native-loop fmt plat minos dir sfx
+    '(("lib/ml_mobile/open_native.aln" "xa-mlm-open-fits-src" "open_native_fits")
+      ("lib/ml_mobile/open_native.aln" "xa-mlm-open-proc-src" "open_native_proc")
+      ("lib/ml_mobile/metal_native.aln" "xa-mlm-metal-meta-src" "metal_meta_native")
+      ("lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" "metal_e3_native")
+      ("lib/ml_mobile_host_native.aln" "xa-mlm-host-e3-src" "host_e3_native"))
+    (vec 0 "" "") nil))
 
 ;; Measure hosted -Os `.text+.data` of ampk_open.c + ampk_pool.c + ampk_ffi.c (POSIX units without
 ;; freestanding AArch64 sysroot); freestanding open_native.aln is linked directly into AArch64 .so profiles.
@@ -349,19 +344,14 @@
               (fu-us (append sp-us (wasm-vision-units)))
               (rel (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os"))
               (wasi (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")))
-              (szs (wasm-profile-sizes cl wld dir (list (make-wspec base-us nil (wasm-exports) "text_simd128" 200)
-                                                         (make-wspec sp-us nil (wasm-speech-exports) "speech_simd128" 400)
-                                                         (make-wspec vi-us nil (wasm-vision-exports) "vision_simd128" 500)
-                                                         (make-wspec fu-us nil (wasm-full-exports) "full_simd128" 600)
-                                                         (make-wspec (cons rel base-us) t (wasm-exports) "text_relaxed" 240)
-                                                         (make-wspec (cons rel sp-us) t (wasm-speech-exports) "speech_relaxed" 440)
-                                                         (make-wspec (cons rel vi-us) t (wasm-vision-exports) "vision_relaxed" 540)
-                                                         (make-wspec (cons rel fu-us) t (wasm-full-exports) "full_relaxed" 640)
-                                                         (make-wspec (append base-us wasi) nil (wasi-exports) "wasi_text" 280)
-                                                         (make-wspec (append sp-us wasi) nil (wasi-speech-exports) "wasi_speech" 480)
-                                                         (make-wspec (append vi-us wasi) nil (wasi-vision-exports) "wasi_vision" 580)
-                                                         (make-wspec (append fu-us wasi) nil (wasi-full-exports) "wasi_full" 680))
-                                       nil))
+              (profiles (list (make-wasmprofile "text" base-us (wasm-exports) 200)
+                              (make-wasmprofile "speech" sp-us (wasm-speech-exports) 400)
+                              (make-wasmprofile "vision" vi-us (wasm-vision-exports) 500)
+                              (make-wasmprofile "full" fu-us (wasm-full-exports) 600)))
+              (szs (wasm-profile-sizes cl wld dir
+                     (append (wasm-target-specs profiles "simd128" rel wasi)
+                             (wasm-target-specs profiles "relaxed" rel wasi)
+                             (wasm-target-specs profiles "wasi" rel wasi)) nil))
               (sz-js (if (sh/file-p "ext/ml_mobile/ampk_wasm_loader.js") (len (read-file "ext/ml_mobile/ampk_wasm_loader.js")) 0)))
          (if (or (fx> fc 0) (fx< (min-list szs 1) 1) (fx= sz-js 0))
            (cons 1 0)
@@ -396,6 +386,21 @@
 
 ;; One wasm32 profile module: its units, whether it is the relaxed-SIMD build, exports, name and object index.
 (struct WSpec (us (list (pair str str))) (rel bool) (exps (list str)) (name str) (idx i64))
+
+;; One profile before adding the browser/WASI target-specific units and exports.
+(struct WasmProfile (name str) (units (list (pair str str))) (exports (list str)) (idx i64))
+
+;; Preserve the original object indices, link order and per-target export lists.
+(def- wasm-target-specs ((profiles (list WasmProfile)) (target str) (rel (pair str str)) (wasi (list (pair str str))))
+  -> (list WSpec)
+  (if (null profiles) nil
+    (let* ((p (car profiles)) (name (wasmprofile-name p)) (us (wasmprofile-units p))
+           (exports (wasmprofile-exports p)) (idx (wasmprofile-idx p))
+           (sp (cond
+                 ((equal target "wasi") (make-wspec (append us wasi) nil (with-wasi-exports exports) (cat "wasi_" name) (fx+ idx 80)))
+                 ((equal target "relaxed") (make-wspec (cons rel us) t exports (cat name "_relaxed") (fx+ idx 40)))
+                 (t (make-wspec us nil exports (cat name "_simd128") idx)))))
+      (cons sp (wasm-target-specs (cdr profiles) target rel wasi)))))
 
 ;; Compile and link each wasm profile spec (browser=0 imports, wasi=2 imports); sizes in order (-1 on failure).
 (def- wasm-profile-sizes ((cl str) (wld str) (dir str) (specs (list WSpec)) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !exec)
@@ -550,26 +555,11 @@
          (le (if (fx= (at r2 0) 0) (parse-apple-linkedit (s/split-lines (at r2 1)) nil) -1)))
     (if (and (fx>= ss 0) (fx>= le 0)) (cons t (cons ss le)) (cons nil (cons ss le)))))
 
-;; Compile C units for one Apple SDK target (`sdk-flags` e.g. macOS arm64 or iOS arm64; -mcpu=generic on baseline).
+;; Compile C units for an Apple SDK target with the selected strong references.
 (def- compile-apple-units ((cl str) (sdk-flags (list str)) (us (list (list str))) (metal-strong bool)
                            (speech-strong bool) (vision-strong bool) (dir str) (pfx str) (idx i64) (acc (list str)))
   -> (list str) (!io !fs-ro !exec)
-  (if (null us)
-    (reverse acc)
-    (let* ((u (car us)) (src (car u)) (opt (cadr u)) (isa (car (cdr (cdr u))))
-           (obj (cat dir (cat "/" (cat pfx (cat "_" (cat (str idx) ".o"))))))
-           (cpu (if (equal isa "-march=armv8-a") (list "-mcpu=generic") nil))
-           (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
-           (mstr (if (and metal-strong (s/contains src "metal_meta")) (list "-DAMPK_METAL_APPLE_STRONG=1") nil))
-           (sstr (append (if (and speech-strong (s/contains src "ampk_run.c")) (list "-DAMPK_SPEECH_STRONG=1") nil)
-                         (if (and vision-strong (s/contains src "ampk_run.c")) (list "-DAMPK_VISION_STRONG=1") nil)))
-           (c (sh/exec-cmd (cons cl (append (base-flags)
-                                            (append sdk-flags
-                                                    (append (list isa opt "-c")
-                                                            (append cpu (append fenv (append mstr (append sstr (list src "-o" obj))))))))) "")))
-      (if (fx= (at c 0) 0)
-        (compile-apple-units cl sdk-flags (cdr us) metal-strong speech-strong vision-strong dir pfx (fx+ idx 1) (cons obj acc))
-        (progn (print-err (cat "[FAIL] size_report apple compile " (cat src (cat ": " (at c 2))))) nil)))))
+  (compile-native-units cl "apple" pfx sdk-flags us metal-strong speech-strong vision-strong dir idx acc))
 
 ;; Link and measure one Apple -dead_strip profile executable; returns gated delta bytes or -1.
 (def- link-apple-gate ((cl str) (sz-bin str) (ot-bin str) (st-bin str) (sdk-flags (list str))
@@ -728,21 +718,10 @@
             (p2 (cat h2 (cat "/toolchains/llvm/prebuilt/darwin-x86_64/bin/" name))))
         (cond ((sh/exec-p p1) p1) ((sh/exec-p p2) p2) (t nil))))))
 
-;; Compile C units with Android NDK clang (-fPIC -ffunction-sections -fdata-sections -mno-outline-atomics).
-(def- compile-android-units ((acc-cc str) (us (list (list str))) (dir str) (idx i64) (acc (list str)))
+;; Compile C units with Android NDK clang.
+(def- compile-android-units ((cl str) (us (list (list str))) (dir str) (idx i64) (acc (list str)))
   -> (list str) (!io !fs-ro !exec)
-  (if (null us)
-    (reverse acc)
-    (let* ((u (car us)) (src (car u)) (opt (cadr u)) (isa (car (cdr (cdr u))))
-           (obj (cat dir (cat "/and_" (cat (str idx) ".o"))))
-           (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
-           (c (sh/exec-cmd (cons acc-cc (append (base-flags)
-                                                (append (list "-mcpu=generic" isa opt "-fPIC" "-mno-outline-atomics"
-                                                              "-ffunction-sections" "-fdata-sections" "-c")
-                                                        (append fenv (list src "-o" obj))))) "")))
-      (if (fx= (at c 0) 0)
-        (compile-android-units acc-cc (cdr us) dir (fx+ idx 1) (cons obj acc))
-        (progn (print-err (cat "[FAIL] size_report android compile " (cat src (cat ": " (at c 2))))) nil)))))
+  (compile-native-units cl "android" "and" nil us nil nil nil dir idx acc))
 
 ;; Link, strip, and check 16 KiB LOAD alignment of one Android libampk.so; returns size or -1.
 (def- link-android-so ((acc-cc str) (strip-bin str) (ro-bin str) (jni-obj str) (objs (list str)) (so str))
