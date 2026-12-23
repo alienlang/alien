@@ -171,14 +171,26 @@
 
   ;; Decode canonical signed 61-bit two's-complement integer at off in ext-bytes; returns (values val ok?).
   (def- read-i61-ext ((raw ext-bytes) (off i64)) -> (values i64 bool)
-    (let* ((lo (ext-bytes-u32-at raw off))
-           (hi (ext-bytes-u32-at raw (fx+ off 4)))
-           (top4 (fxand hi 4026531840)))
-      (cond
-        ((fx= top4 0) (values (fxor lo (fxshl hi 32)) t))
-        ((fx= top4 4026531840)
-         (values (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))) t))
-        (t (values 0 nil)))))
+    (let ((v (ext-bytes-i64-at raw off)))
+      (if (fixnump v) (values v t) (values 0 nil))))
+
+  ;; Decode canonical unsigned LEB128 varint <= u32 max from string s[off..end) (1-byte fast path, tail-rec).
+  (def- read-uvarint-str-loop ((s str) (off i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64 bool)
+    (if (or (fx>= off end) (fx> shift 28))
+      (values 0 off nil)
+      (let* ((b (byte s off)) (lo (fxand b 127)) (cont (not (fx= (fxand b 128) 0))))
+        (cond
+          ((and (fx= shift 28) (or cont (fx> lo 15))) (values 0 off nil))
+          ((and (not cont) (fx> shift 0) (fx= lo 0)) (values 0 off nil))
+          (t (let ((nxt (fxor acc (fxshl lo shift))))
+               (if cont (read-uvarint-str-loop s (fx+ off 1) end (fx+ shift 7) nxt) (values nxt (fx+ off 1) t))))))))
+
+  ;; Fast inline 1-byte uvarint decoder over byte string s[off..end).
+  (def- read-uvarint-str ((s str) (off i64) (end i64)) -> (values i64 i64 bool)
+    (if (fx>= off end)
+      (values 0 off nil)
+      (let ((b (byte s off)))
+        (if (fx< b 128) (values b (fx+ off 1) t) (read-uvarint-str-loop s off end 0 0)))))
 
   ;; Decode canonical unsigned LEB128 varint <= u32 max from ext-bytes raw[off..end) (100% tail-recursive).
   (def- read-uvarint-loop ((raw ext-bytes) (off i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64 bool)
@@ -315,50 +327,63 @@
                 nil
                 (verify-doc-table raw base stride (fx+ ord 1) nd nf rk-has t pk))))))))
 
-  ;; Skip popcount(fmask) valid (tf - 1) varints inside ext-bytes raw[pos..end) (100% tail-recursive).
-  (def- verify-posting-tfs ((raw ext-bytes) (pos i64) (end i64) (fmask i64) (f i64) (nf i64))
-      -> (values bool i64)
+  ;; Skip popcount(fmask) valid (tf - 1) varints inside byte string s[pos..end) (100% tail-recursive).
+  (def- verify-posting-tfs-str ((s str) (pos i64) (end i64) (fmask i64) (f i64) (nf i64)) -> (values bool i64)
     (cond
       ((fx>= f nf) (values t pos))
-      ((fx= (fxand fmask (fxshl 1 f)) 0)
-       (verify-posting-tfs raw pos end fmask (fx+ f 1) nf))
-      (t
-       (bind (tf1 nxt ok) (read-uvarint raw pos end)
-         (if (or (not ok) (fx>= tf1 (ADMF-MAX-TF)))
-           (values nil pos)
-           (verify-posting-tfs raw nxt end fmask (fx+ f 1) nf))))))
+      ((fx= (fxand fmask (fxshl 1 f)) 0) (verify-posting-tfs-str s pos end fmask (fx+ f 1) nf))
+      (t (bind (tf1 nxt ok) (read-uvarint-str s pos end)
+           (if (or (not ok) (fx>= tf1 (ADMF-MAX-TF))) (values nil pos)
+             (verify-posting-tfs-str s nxt end fmask (fx+ f 1) nf))))))
 
-  ;; Verify one term's postings slice raw[pos..end) has exact df ascending ordinals & stamp them in combined
-  ;; affine !i32-vec st (len = 2*nd+4: [0..nd)=s1, [nd..2*nd)=s2, [2*nd]=ok, [2*nd+1]=c1, [2*nd+2]=c2).
-  (def- verify-term-postings ((raw ext-bytes) (pos i64) (end i64) (i i64) (df i64) (nd i64) (nf i64)
-                              (max-mask i64) (has-p2 bool) (has-prev bool) (prev-ord i64)
-                              (st !i32-vec) (g1 i64) (c1 i64) (g2 i64) (c2 i64)) -> !i32-vec
+  ;; Chunked inline-string verifier (<= 64 KiB window) for one term's postings raw[base..raw-end) with 1-byte fast paths.
+  (def- verify-term-postings-str ((raw ext-bytes) (base i64) (raw-end i64) (s str) (pos i64) (end i64)
+                                  (i i64) (df i64) (nd i64) (nf i64) (max-mask i64) (has-p2 bool)
+                                  (has-prev bool) (prev-ord i64) (st !i32-vec) (g1 i64) (c1 i64)
+                                  (g2 i64) (c2 i64)) -> !i32-vec
     (let ((b2 (fx* nd 2)))
-      (if (fx>= i df)
-        (let* (((s0 !i32-vec) (i32-vec-set st b2 (if (fx= pos end) 1 0)))
-               ((s1 !i32-vec) (i32-vec-set s0 (fx+ b2 1) c1)))
-          (i32-vec-set s1 (fx+ b2 2) c2))
-        (bind (delta p1 ok1) (read-uvarint raw pos end)
-          (if (not ok1)
-            (i32-vec-set st b2 0)
-            (let ((ord (if has-prev (fx+ (fx+ prev-ord 1) delta) delta)))
-              (if (or (fx< ord 0) (fx>= ord nd))
-                (i32-vec-set st b2 0)
-                (bind (fm p2 ok2) (read-uvarint raw p1 end)
-                  (if (or (not ok2) (fx<= fm 0) (fx> fm max-mask))
-                    (i32-vec-set st b2 0)
-                    (bind (tok p3) (verify-posting-tfs raw p2 end fm 0 nf)
-                      (if (not tok)
-                        (i32-vec-set st b2 0)
-                        (let* ((w1 (fx= (i32-vec-ref st ord) g1))
-                               ((sa !i32-vec) (if w1 st (i32-vec-set st ord g1)))
-                               (c1b (if w1 c1 (fx+ c1 1)))
-                               (o2 (fx+ nd ord))
-                               (w2 (or (not has-p2) (fx= (i32-vec-ref sa o2) g2)))
-                               ((sb !i32-vec) (if w2 sa (i32-vec-set sa o2 g2)))
-                               (c2b (if w2 c2 (fx+ c2 1))))
-                          (verify-term-postings raw p3 end (fx+ i 1) df nd nf max-mask has-p2 t ord
-                                                sb g1 c1b g2 c2b)))))))))))))
+      (cond
+        ((fx>= i df)
+         (let* (((s0 !i32-vec) (i32-vec-set st b2 (if (fx= (fx+ base pos) raw-end) 1 0)))
+                ((s1 !i32-vec) (i32-vec-set s0 (fx+ b2 1) c1)))
+           (i32-vec-set s1 (fx+ b2 2) c2)))
+        ((and (fx< (fx+ base end) raw-end) (fx< (fx- end pos) 96))
+         (let* ((nb (fx+ base pos)) (rem (fx- raw-end nb)) (clen (if (fx< rem 65536) rem 65536)))
+           (verify-term-postings-str raw nb raw-end (ext-bytes-to-str raw nb clen) 0 clen
+                                     i df nd nf max-mask has-p2 has-prev prev-ord st g1 c1 g2 c2)))
+        (t
+         (bind (delta p1 ok1) (read-uvarint-str s pos end)
+           (if (not ok1)
+             (i32-vec-set st b2 0)
+             (let ((ord (if has-prev (fx+ (fx+ prev-ord 1) delta) delta)))
+               (if (or (fx< ord 0) (fx>= ord nd))
+                 (i32-vec-set st b2 0)
+                 (bind (fm p2 ok2) (read-uvarint-str s p1 end)
+                   (if (or (not ok2) (fx<= fm 0) (fx> fm max-mask))
+                     (i32-vec-set st b2 0)
+                     (bind (tok p3)
+                       (if (and (fx= (fxand fm (fx- fm 1)) 0) (fx< p2 end) (fx< (byte s p2) 128))
+                         (values t (fx+ p2 1))
+                         (verify-posting-tfs-str s p2 end fm 0 nf))
+                       (if (not tok)
+                         (i32-vec-set st b2 0)
+                         (let* ((w1 (fx= (i32-vec-ref st ord) g1))
+                                ((sa !i32-vec) (if w1 st (i32-vec-set st ord g1)))
+                                (c1b (if w1 c1 (fx+ c1 1)))
+                                (o2 (fx+ nd ord))
+                                (w2 (or (not has-p2) (fx= (i32-vec-ref sa o2) g2)))
+                                ((sb !i32-vec) (if w2 sa (i32-vec-set sa o2 g2)))
+                                (c2b (if w2 c2 (fx+ c2 1))))
+                           (verify-term-postings-str raw base raw-end s p3 end (fx+ i 1) df nd nf max-mask
+                                                     has-p2 t ord sb g1 c1b g2 c2b))))))))))))))
+
+  ;; Verify one term's postings slice raw[pos..end) via bounded <= 64 KiB inline-string windows.
+  (def- verify-term-postings-fast ((raw ext-bytes) (pos i64) (end i64) (df i64) (nd i64) (nf i64)
+                                   (max-mask i64) (has-p2 bool) (st !i32-vec) (g1 i64) (c1 i64)
+                                   (g2 i64) (c2 i64)) -> !i32-vec
+    (let* ((rem (fx- end pos)) (clen (if (fx< rem 65536) rem 65536)))
+      (verify-term-postings-str raw pos end (ext-bytes-to-str raw pos clen) 0 clen 0 df nd nf max-mask
+                                has-p2 nil 0 st g1 c1 g2 c2)))
 
   ;; O(log P) zero-allocation binary search on pref12-index for 1/2-cp prefix pref (returns entry idx or -1).
   (def- find-pref12-idx ((raw ext-bytes) (base i64) (pref str) (lo i64) (hi i64)) -> i64
@@ -375,19 +400,24 @@
               ((fx< c 0) (find-pref12-idx raw base pref (fx+ mid 1) hi))
               (t (find-pref12-idx raw base pref lo mid))))))))
 
-  ;; Verify every delta-varint ordinal in validated pref12 entry is stamped with gen at st[slot-off+o] (tail-rec).
-  (def- verify-pref12-ords-eq-stamp ((raw ext-bytes) (pos i64) (end i64) (i i64) (cnt i64)
-                                     (has-prev bool) (prev i64) (st !i32-vec) (slot-off i64) (gen i64)
-                                     (ok-idx i64)) -> !i32-vec
-    (if (fx>= i cnt)
-      (i32-vec-set st ok-idx 1)
-      (bind (d nxt ok) (read-uvarint raw pos end)
-        (if (not ok)
-          (i32-vec-set st ok-idx 0)
-          (let ((o (if has-prev (fx+ (fx+ prev 1) d) d)))
-            (if (not (fx= (i32-vec-ref st (fx+ slot-off o)) gen))
-              (i32-vec-set st ok-idx 0)
-              (verify-pref12-ords-eq-stamp raw nxt end (fx+ i 1) cnt t o st slot-off gen ok-idx)))))))
+  ;; Verify every delta-varint ordinal in bounded <= 64 KiB windows of raw[base..raw-end) matches stamp gen.
+  (def- verify-pref12-ords-str ((raw ext-bytes) (base i64) (raw-end i64) (s str) (pos i64) (end i64)
+                                (i i64) (cnt i64) (has-prev bool) (prev i64) (st !i32-vec) (slot-off i64)
+                                (gen i64) (ok-idx i64)) -> !i32-vec
+    (cond
+      ((fx>= i cnt) (i32-vec-set st ok-idx 1))
+      ((and (fx< (fx+ base end) raw-end) (fx< (fx- end pos) 8))
+       (let* ((nb (fx+ base pos)) (rem (fx- raw-end nb)) (clen (if (fx< rem 65536) rem 65536)))
+         (verify-pref12-ords-str raw nb raw-end (ext-bytes-to-str raw nb clen) 0 clen i cnt
+                                 has-prev prev st slot-off gen ok-idx)))
+      (t
+       (bind (d nxt ok) (read-uvarint-str s pos end)
+         (if (not ok)
+           (i32-vec-set st ok-idx 0)
+           (let ((o (if has-prev (fx+ (fx+ prev 1) d) d)))
+             (if (not (fx= (i32-vec-ref st (fx+ slot-off o)) gen))
+               (i32-vec-set st ok-idx 0)
+               (verify-pref12-ords-str raw base raw-end s nxt end (fx+ i 1) cnt t o st slot-off gen ok-idx))))))))
 
   ;; Flush one finished active 1/2-cp prefix against pref12-index; sets st[ok-idx]=1 on ok, st[ok-idx+3]=seen1.
   (def- flush-open-pref ((raw ext-bytes) (pi-base i64) (pd-base i64) (pd-end i64) (np12 i64)
@@ -401,11 +431,15 @@
           (i32-vec-set st ok-idx 0)
           (let* ((ioff (fx+ pi-base (fx* idx (ADMF-PREF12-IDX-STRIDE))))
                  (poff (ext-bytes-u32-at raw (fx+ ioff 12)))
-                 (pcnt (ext-bytes-u32-at raw (fx+ ioff 16))))
+                 (pcnt (ext-bytes-u32-at raw (fx+ ioff 16)))
+                 (toff (ext-bytes-u32-at raw (fx+ ioff 20)))
+                 (start (fx+ pd-base poff))
+                 (rend (let ((te (fx+ pd-base toff))) (if (and (fx>= te start) (fx<= te pd-end)) te pd-end))))
             (if (not (fx= pcnt cnt))
               (i32-vec-set st ok-idx 0)
-              (let* (((s1 !i32-vec) (verify-pref12-ords-eq-stamp raw (fx+ pd-base poff) pd-end 0 pcnt nil 0
-                                                                 st slot-off gen ok-idx))
+              (let* ((rem (fx- rend start)) (clen (if (fx< rem 65536) rem 65536))
+                     ((s1 !i32-vec) (verify-pref12-ords-str raw start rend (ext-bytes-to-str raw start clen)
+                                                            0 clen 0 pcnt nil 0 st slot-off gen ok-idx))
                      (ok (fx= (i32-vec-ref s1 ok-idx) 1)))
                 (if ok (i32-vec-set s1 (fx+ ok-idx 3) (fx+ seen 1)) s1))))))))
 
@@ -523,9 +557,9 @@
                           10
                           (let* ((ng1 (if p1-chg (fx+ g1 1) g1)) (nc1 (if p1-chg 0 c1))
                                  (ng2 (if p2-chg (fx+ g2 1) g2)) (nc2 (if p2-chg 0 c2))
-                                 ((s3 !i32-vec) (verify-term-postings raw (fx+ po-base poff)
-                                                                      (fx+ (fx+ po-base poff) plen) 0 df nd nf max-mask
-                                                                      (not (null p2s)) nil 0 s2 ng1 nc1 ng2 nc2))
+                                 ((s3 !i32-vec) (verify-term-postings-fast raw (fx+ po-base poff)
+                                                                           (fx+ (fx+ po-base poff) plen) df nd nf max-mask
+                                                                           (not (null p2s)) s2 ng1 nc1 ng2 nc2))
                                  (pok (fx= (i32-vec-ref s3 b2) 1))
                                  (c1b (i32-vec-ref s3 (fx+ b2 1)))
                                  (c2b (i32-vec-ref s3 (fx+ b2 2))))
@@ -535,27 +569,53 @@
                                                      pd-base pd-end np12 p5 (fx+ poff plen) (fx+ j 1) ecnt t tm
                                                      exp-len0 exp-hdr0 p1 ng1 c1b p2s ng2 c2b seen2 s3)))))))))))))))
 
-  ;; Verify strictly ascending delta-varint ordinals, count hits in tst[0..nd), & prove top200 optimality.
-  ;; Writes tst[nd]=ok (1/0), tst[nd+1]=next-pos, tst[nd+2]=hits (tail-rec, zero alloc).
-  (def- verify-delta-ords ((raw ext-bytes) (pos i64) (end i64) (i i64) (cnt i64) (nd i64)
-                           (doc-base i64) (stride i64) (rk-has bool) (rk-desc bool)
-                           (tst !i32-vec) (tgen i64) (worst-top i64) (has-prev bool) (prev i64)
-                           (hits i64)) -> !i32-vec
-    (if (fx>= i cnt)
-      (let* (((s0 !i32-vec) (i32-vec-set tst nd 1))
-             ((s1 !i32-vec) (i32-vec-set s0 (fx+ nd 1) pos)))
-        (i32-vec-set s1 (fx+ nd 2) hits))
-      (bind (d nxt ok) (read-uvarint raw pos end)
-        (if (not ok)
-          (i32-vec-set tst nd 0)
-          (let ((o (if has-prev (fx+ (fx+ prev 1) d) d)))
-            (if (or (fx< o 0) (fx>= o nd))
-              (i32-vec-set tst nd 0)
-              (let ((in-top (fx= (i32-vec-ref tst o) tgen)))
-                (if (and (not in-top) (fx<= (cmp-raw-docs raw doc-base stride rk-has rk-desc o worst-top) 0))
-                  (i32-vec-set tst nd 0)
-                  (verify-delta-ords raw nxt end (fx+ i 1) cnt nd doc-base stride rk-has rk-desc
-                                     tst tgen worst-top t o (if in-top (fx+ hits 1) hits))))))))))
+  ;; True iff raw doc `oa` is strictly better than or equal to hoisted worst-top `(w-pk, w-hr, w-key)`.
+  (def- doc-le-worst-p ((raw ext-bytes) (doc-base i64) (stride i64) (rk-has bool) (rk-desc bool)
+                        (oa i64) (w-pk i64) (w-hr bool) (w-key i64)) -> bool
+    (let ((fa (fx+ doc-base (fx* oa stride))))
+      (if (not rk-has)
+        (let ((sa (ext-bytes-u32-at raw (fx+ fa 12))))
+          (cond ((fx< sa w-key) t) ((fx> sa w-key) nil)
+                (t (bind (pka _) (read-i61-ext raw fa) (fx<= pka w-pk)))))
+        (let ((hra (fx= (ext-bytes-u8-at raw (fx+ fa 8)) 1)))
+          (cond
+            ((and hra (not w-hr)) t)
+            ((and (not hra) w-hr) nil)
+            ((and hra w-hr)
+             (bind (ra _) (read-i61-ext raw (fx+ fa 16))
+               (cond
+                 ((fx= ra w-key) (bind (pka _) (read-i61-ext raw fa) (fx<= pka w-pk)))
+                 (rk-desc (fx> ra w-key))
+                 (t (fx< ra w-key)))))
+            (t (bind (pka _) (read-i61-ext raw fa) (fx<= pka w-pk))))))))
+
+  ;; Chunked inline-string delta-ords verifier (<= 64 KiB windows) with hoisted worst-top rank fields.
+  (def- verify-delta-ords-str ((raw ext-bytes) (base i64) (raw-end i64) (ds str) (pos i64) (end i64)
+                               (i i64) (cnt i64) (nd i64) (doc-base i64) (stride i64) (rk-has bool)
+                               (rk-desc bool) (w-pk i64) (w-hr bool) (w-key i64) (tst !i32-vec)
+                               (tgen i64) (has-prev bool) (prev i64) (hits i64)) -> !i32-vec
+    (cond
+      ((fx>= i cnt)
+       (let* (((s0 !i32-vec) (i32-vec-set tst nd (if (fx= (fx+ base pos) raw-end) 1 0)))
+              ((s1 !i32-vec) (i32-vec-set s0 (fx+ nd 1) (fx+ base pos))))
+         (i32-vec-set s1 (fx+ nd 2) hits)))
+      ((and (fx< (fx+ base end) raw-end) (fx< (fx- end pos) 8))
+       (let* ((nb (fx+ base pos)) (rem (fx- raw-end nb)) (clen (if (fx< rem 65536) rem 65536)))
+         (verify-delta-ords-str raw nb raw-end (ext-bytes-to-str raw nb clen) 0 clen i cnt nd doc-base stride
+                                rk-has rk-desc w-pk w-hr w-key tst tgen has-prev prev hits)))
+      (t
+       (bind (d nxt ok) (read-uvarint-str ds pos end)
+         (if (not ok)
+           (i32-vec-set tst nd 0)
+           (let ((o (if has-prev (fx+ (fx+ prev 1) d) d)))
+             (if (or (fx< o 0) (fx>= o nd))
+               (i32-vec-set tst nd 0)
+               (let ((in-top (fx= (i32-vec-ref tst o) tgen)))
+                 (if (and (not in-top) (doc-le-worst-p raw doc-base stride rk-has rk-desc o w-pk w-hr w-key))
+                   (i32-vec-set tst nd 0)
+                   (verify-delta-ords-str raw base raw-end ds nxt end (fx+ i 1) cnt nd doc-base stride
+                                          rk-has rk-desc w-pk w-hr w-key tst tgen t o
+                                          (if in-top (fx+ hits 1) hits)))))))))))
 
   ;; Verify cnt distinct static-rank-ordered varint ordinals (< nd) using O(1) stamp array tst (tail-rec).
   ;; Writes tst[nd]=ok (1/0), tst[nd+1]=next-pos, tst[nd+2]=worst-ord.
@@ -605,8 +665,16 @@
                      (worst-top (i32-vec-ref t1 (fx+ nd 2))))
                 (if (not tok)
                   nil
-                  (let* (((t2 !i32-vec) (verify-delta-ords raw (fx+ pd-base poff) pd-end 0 pcnt nd doc-base stride
-                                                           rk-has rk-desc t1 tgen worst-top nil 0 0))
+                  (let* ((start (fx+ pd-base poff)) (rend (fx+ pd-base toff))
+                         (rem (fx- rend start)) (clen (if (fx< rem 65536) rem 65536))
+                         (wf (fx+ doc-base (fx* worst-top stride)))
+                         (whr (and rk-has (fx= (ext-bytes-u8-at raw (fx+ wf 8)) 1)))
+                         (wkey (if (not rk-has) (ext-bytes-u32-at raw (fx+ wf 12))
+                                 (bind (wrv _) (read-i61-ext raw (fx+ wf 16)) wrv)))
+                         ((t2 !i32-vec)
+                          (bind (wpk _) (read-i61-ext raw wf)
+                            (verify-delta-ords-str raw start rend (ext-bytes-to-str raw start clen) 0 clen 0 pcnt nd
+                                                   doc-base stride rk-has rk-desc wpk whr wkey t1 tgen nil 0 0)))
                          (pok (fx= (i32-vec-ref t2 nd) 1))
                          (p1 (i32-vec-ref t2 (fx+ nd 1)))
                          (thits (i32-vec-ref t2 (fx+ nd 2))))

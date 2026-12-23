@@ -87,13 +87,12 @@
   (struct FdtPsci
     (compatible (vec str)) (method str) (cpu-suspend (res/Option i64))
     (cpu-off (res/Option i64)) (cpu-on (res/Option i64)) (migrate (res/Option i64)))
-  ;; Internal open-node builder kept on the stack while parsing a node's properties and children.
+  ;; Internal open-node builder kept on the stack while parsing a node's properties and children (kids live in 33-slot depth vec).
   (struct OpenNode
     (id i64) (parent i64) (name str) (path str)
     (addr-cells i64) (size-cells i64) (has-addr-cells bool) (has-size-cells bool)
     (irq-cells i64) (has-irq-cells bool) (phandle i64) (irq-parent i64)
-    (props-rev (list FdtProp)) (nprops i64) (prop-seen (map str bool))
-    (kids-rev (list i64)) (nkids i64))
+    (props-rev (list FdtProp)) (nprops i64) (prop-seen (map str bool)))
   ;; Internal pre-validated and sorted bus ranges table for O(log R) translation.
   (struct BusRanges (empty bool) (cac i64) (pac i64) (ents (vec (vec i64))))
 
@@ -123,9 +122,14 @@
   ;; Convert a reversed list of length n to a flat vector in O(n) with one allocation.
   (def- (rev-to-vec Elem) ((xs (list Elem)) (n i64)) -> (vec Elem)
     (if (null xs) (vec) (fill-rev-vec (vec-make n (car xs)) (cdr xs) (fx- n 2))))
-  ;; Convert a reversed FdtProp list of length n to a flat vector in O(n) with one allocation.
+  ;; Convert a reversed FdtProp list of length n to a flat vector in O(n) with inline 1..3 fast paths.
   (def- props-rev-to-vec ((xs (list FdtProp)) (n i64)) -> (vec FdtProp)
-    (rev-to-vec xs n))
+    (cond
+      ((fx= n 0) (vec))
+      ((fx= n 1) (vec (car xs)))
+      ((fx= n 2) (vec (car (cdr xs)) (car xs)))
+      ((fx= n 3) (let ((t1 (cdr xs))) (vec (car (cdr t1)) (car t1) (car xs))))
+      (t (rev-to-vec xs n))))
   ;; Convert a reversed i64 list of length n to a flat vector in O(n) with one allocation.
   (def- i64-rev-to-vec ((xs (list i64)) (n i64)) -> (vec i64)
     (rev-to-vec xs n))
@@ -140,26 +144,26 @@
   ;; Seed a property-name map from props-rev when a node reaches 16 properties.
   (def- seed-prop-map ((xs (list FdtProp)) (m (!map str bool))) -> (map str bool)
     (if (null xs) m (seed-prop-map (cdr xs) (put m (fdtprop-name (car xs)) t))))
-  ;; Clone an OpenNode replacing its metadata and property tracking fields.
-  (def- open-set-prop ((nd OpenNode) (ac i64) (sc i64) (hac bool) (hsc bool) (ic i64) (hic bool)
+  ;; Clone an OpenNode replacing its resolved cell/phandle/irq-parent metadata fields.
+  (def- open-set-meta ((nd OpenNode) (ac i64) (sc i64) (hac bool) (hsc bool) (ic i64) (hic bool)
                        (ph i64) (ip i64) (ps (list FdtProp)) (np i64) (pseen (map str bool))) -> OpenNode
     (make-opennode (opennode-id nd) (opennode-parent nd) (opennode-name nd) (opennode-path nd)
-                   ac sc hac hsc ic hic ph ip ps np pseen (opennode-kids-rev nd) (opennode-nkids nd)))
-  ;; Freeze an OpenNode into an immutable FdtNode on FDT_END_NODE using its accumulated props.
-  (def- freeze-open-node ((nd OpenNode) (ps (list FdtProp)) (np i64)) -> FdtNode
+                   ac sc hac hsc ic hic ph ip ps np pseen))
+  ;; Freeze an OpenNode into an immutable FdtNode on FDT_END_NODE using its depth-slot children.
+  (def- freeze-open-node ((nd OpenNode) (ps (list FdtProp)) (np i64)
+                          (kids (list i64)) (nkids i64) (empty-i64s (vec i64))) -> FdtNode
     (make-fdtnode (opennode-id nd) (opennode-parent nd) (opennode-name nd) (opennode-path nd)
                   (opennode-addr-cells nd) (opennode-size-cells nd) (opennode-has-addr-cells nd)
                   (opennode-has-size-cells nd) (opennode-irq-cells nd) (opennode-has-irq-cells nd)
                   (opennode-phandle nd) (opennode-irq-parent nd)
                   (props-rev-to-vec ps np)
-                  (i64-rev-to-vec (opennode-kids-rev nd) (opennode-nkids nd))))
-  ;; Flush active property accumulators into parent OpenNode and append child id nid in O(1).
-  (def- open-add-child ((nd OpenNode) (ps (list FdtProp)) (np i64) (pseen (map str bool)) (nid i64)) -> OpenNode
+                  (if (fx= nkids 0) empty-i64s (i64-rev-to-vec kids nkids))))
+  ;; Stash active property accumulators onto parent OpenNode once when its first child opens.
+  (def- open-stash-props ((nd OpenNode) (ps (list FdtProp)) (np i64) (pseen (map str bool))) -> OpenNode
     (make-opennode (opennode-id nd) (opennode-parent nd) (opennode-name nd) (opennode-path nd)
                    (opennode-addr-cells nd) (opennode-size-cells nd) (opennode-has-addr-cells nd)
                    (opennode-has-size-cells nd) (opennode-irq-cells nd) (opennode-has-irq-cells nd)
-                   (opennode-phandle nd) (opennode-irq-parent nd)
-                   ps np pseen (cons nid (opennode-kids-rev nd)) (fx+ (opennode-nkids nd) 1)))
+                   (opennode-phandle nd) (opennode-irq-parent nd) ps np pseen))
 
   ;; -- 3. Header & memory reservation block parsing --
   ;; Parse and validate the 40-byte version-17 FDT header against the buffer length.
@@ -224,57 +228,61 @@
        (skip-nops blob (fx+ pos 4) s-end))
       (t pos)))
   ;; Apply metadata property (#address-cells, #size-cells, #interrupt-cells, phandle, interrupt-parent) to an OpenNode.
+  ;; Returns `nd` unchanged (zero OpenNode clone) when `pname` is not one of the 6 metadata properties.
   (def- apply-open-meta ((nd OpenNode) (pname str) (pval str) (ps (list FdtProp)) (np i64)
-                         (pseen (map str bool)) (by-ph (map i64 i64)))
+                         (pseen (map str bool)) (by-ph (&map i64 i64)))
         -> (res/Result OpenNode str)
-    (let ((b0 (byte pname 0))
-          (ac (opennode-addr-cells nd)) (sc (opennode-size-cells nd))
+    (let ((ac (opennode-addr-cells nd)) (sc (opennode-size-cells nd))
           (hac (opennode-has-addr-cells nd)) (hsc (opennode-has-size-cells nd))
           (ic (opennode-irq-cells nd)) (hic (opennode-has-irq-cells nd))
-          (ph0 (opennode-phandle nd)) (ip0 (opennode-irq-parent nd)))
-      (if (and (not (fx= b0 35)) (not (fx= b0 112)) (not (fx= b0 108)) (not (fx= b0 105)))
-        (res/Ok (open-set-prop nd ac sc hac hsc ic hic ph0 ip0 ps np pseen))
-        (let ((n (len pval)))
-          (cond
-            ((equal pname "#address-cells")
-             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #address-cells must be 4 bytes")
-               (let ((v (bytes-u32be-at pval 0)))
-                 (if (fx> v (FDT-MAX-CELLS)) (res/Err "ERR_CORRUPT: fdt: #address-cells exceeds 4")
-                   (res/Ok (open-set-prop nd v sc t hsc ic hic ph0 ip0 ps np pseen))))))
-            ((equal pname "#size-cells")
-             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #size-cells must be 4 bytes")
-               (let ((v (bytes-u32be-at pval 0)))
-                 (if (fx> v (FDT-MAX-CELLS)) (res/Err "ERR_CORRUPT: fdt: #size-cells exceeds 4")
-                   (res/Ok (open-set-prop nd ac v hac t ic hic ph0 ip0 ps np pseen))))))
-            ((equal pname "#interrupt-cells")
-             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #interrupt-cells must be 4 bytes")
-               (let ((v (bytes-u32be-at pval 0)))
-                 (if (or (fx= v 0) (fx> v (FDT-MAX-CELLS))) (res/Err "ERR_CORRUPT: fdt: #interrupt-cells out of range 1..4")
-                   (res/Ok (open-set-prop nd ac sc hac hsc v t ph0 ip0 ps np pseen))))))
-            ((or (equal pname "phandle") (equal pname "linux,phandle"))
-             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: phandle must be 4 bytes")
-               (let ((ph (bytes-u32be-at pval 0)))
-                 (cond
-                   ((or (fx= ph 0) (fx= ph 4294967295)) (res/Err "ERR_CORRUPT: fdt: invalid phandle value"))
-                   ((and (fx> ph0 0) (not (fx= ph0 ph))) (res/Err "ERR_CORRUPT: fdt: conflicting phandle"))
-                   ((and (has by-ph ph) (not (fx= (get by-ph ph) (opennode-id nd)))) (res/Err "ERR_CORRUPT: fdt: duplicate phandle"))
-                   (t (res/Ok (open-set-prop nd ac sc hac hsc ic hic ph ip0 ps np pseen)))))))
-            ((equal pname "interrupt-parent")
-             (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: interrupt-parent must be 4 bytes")
-               (let ((ph (bytes-u32be-at pval 0)))
-                 (if (or (fx= ph 0) (fx= ph 4294967295)) (res/Err "ERR_CORRUPT: fdt: invalid interrupt-parent phandle")
-                   (res/Ok (open-set-prop nd ac sc hac hsc ic hic ph0 ph ps np pseen))))))
-            (t (res/Ok (open-set-prop nd ac sc hac hsc ic hic ph0 ip0 ps np pseen))))))))
-  ;; Walk structure tokens until FDT_END or error, building nodes in O(N + P) with zero per-prop node copies.
-  (def- walk-struct ((blob str) (h FdtHeader) (rsv (vec FdtRange)) (pos i64) (s-end i64) (t-lo i64)
-                     (t-sz i64) (t-end i64) (depth i64) (seen-root bool) (pcount i64) (next-nid i64)
-                     (stk (list OpenNode)) (cur-ps (list FdtProp)) (cur-np i64) (cur-pseen (map str bool))
-                     (done (list FdtNode)) (empty-ps (map str bool))
-                     (by-path (!map str i64)) (by-ph (map i64 i64)) (scache (!map i64 str)))
+          (ph0 (opennode-phandle nd)) (ip0 (opennode-irq-parent nd))
+          (n (len pval)))
+      (cond
+        ((equal pname "#address-cells")
+         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #address-cells must be 4 bytes")
+           (let ((v (bytes-u32be-at pval 0)))
+             (if (fx> v (FDT-MAX-CELLS)) (res/Err "ERR_CORRUPT: fdt: #address-cells exceeds 4")
+               (res/Ok (open-set-meta nd v sc t hsc ic hic ph0 ip0 ps np pseen))))))
+        ((equal pname "#size-cells")
+         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #size-cells must be 4 bytes")
+           (let ((v (bytes-u32be-at pval 0)))
+             (if (fx> v (FDT-MAX-CELLS)) (res/Err "ERR_CORRUPT: fdt: #size-cells exceeds 4")
+               (res/Ok (open-set-meta nd ac v hac t ic hic ph0 ip0 ps np pseen))))))
+        ((equal pname "#interrupt-cells")
+         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: #interrupt-cells must be 4 bytes")
+           (let ((v (bytes-u32be-at pval 0)))
+             (if (or (fx= v 0) (fx> v (FDT-MAX-CELLS))) (res/Err "ERR_CORRUPT: fdt: #interrupt-cells out of range 1..4")
+               (res/Ok (open-set-meta nd ac sc hac hsc v t ph0 ip0 ps np pseen))))))
+        ((or (equal pname "phandle") (equal pname "linux,phandle"))
+         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: phandle must be 4 bytes")
+           (let ((ph (bytes-u32be-at pval 0)))
+             (cond
+               ((or (fx= ph 0) (fx= ph 4294967295)) (res/Err "ERR_CORRUPT: fdt: invalid phandle value"))
+               ((and (fx> ph0 0) (not (fx= ph0 ph))) (res/Err "ERR_CORRUPT: fdt: conflicting phandle"))
+               ((and (has by-ph ph) (not (fx= (get by-ph ph) (opennode-id nd)))) (res/Err "ERR_CORRUPT: fdt: duplicate phandle"))
+               (t (res/Ok (open-set-meta nd ac sc hac hsc ic hic ph ip0 ps np pseen)))))))
+        ((equal pname "interrupt-parent")
+         (if (not (fx= n 4)) (res/Err "ERR_CORRUPT: fdt: interrupt-parent must be 4 bytes")
+           (let ((ph (bytes-u32be-at pval 0)))
+             (if (or (fx= ph 0) (fx= ph 4294967295)) (res/Err "ERR_CORRUPT: fdt: invalid interrupt-parent phandle")
+               (res/Ok (open-set-meta nd ac sc hac hsc ic hic ph0 ph ps np pseen))))))
+        (t (res/Ok nd)))))
+  ;; Walk structure tokens until FDT_END or error in O(N + P) with zero per-child OpenNode clones & direct-mapped scache.
+  ;; `cnts` packs depth(0..5) | seen(6) | cur-np(8..20) | next-nid(21..33) | pcount(34..46).
+  ;; `imeta` holds nkids[0..32], scache-tags[33..160].
+  (def- walk-struct ((blob str) (h FdtHeader) (rsv (vec FdtRange)) (pos i64) (s-end i64)
+                     (t-lo i64) (t-sz i64) (t-end i64) (cnts i64)
+                     (stk (list OpenNode)) (cur-ps (list FdtProp)) (cur-pseen (map str bool))
+                     (done (list FdtNode)) (empty-ps (map str bool)) (empty-i64s (vec i64))
+                     (by-path (!map str i64)) (by-ph (!map i64 i64)) (imeta (!vec i64))
+                     (kids-d (!vec (list i64))) (sval (!vec str)))
         -> (res/Result FdtTree str)
     (if (fx> 4 (fx- s-end pos))
       (res/Err "ERR_CORRUPT: fdt: missing FDT_END token")
-      (let ((tok (bytes-u32be-at blob pos)))
+      (let ((tok (bytes-u32be-at blob pos))
+            (depth (fxand cnts 63)) (seen (fxand (fxshr cnts 6) 1))
+            (cur-np (fxand (fxshr cnts 8) 8191)) (next-nid (fxand (fxshr cnts 21) 8191))
+            (pcount (fxshr cnts 34)))
         (cond
           ((fx= tok 3)
            (let ((pcount1 (fx+ pcount 1)))
@@ -290,46 +298,47 @@
                     ((fx> plen (fx- s-end val-start)) (res/Err "ERR_CORRUPT: fdt: property value past struct block"))
                     ((fx> next-pos s-end) (res/Err "ERR_CORRUPT: fdt: property padding past struct block"))
                     (t
-                     (let* ((cname (get-or scache noff ""))
-                            (cached (not (fx= (len cname) 0)))
+                     (let* ((hh (fxand noff 127)) (slot (fx+ 33 hh)) (tag (fx+ noff 1))
+                            (hit (fx= (vec-ref imeta slot) tag))
                             (nstart (fx+ t-lo noff))
-                            (nul (if cached 0 (find-nul blob nstart t-end))))
+                            (nul (if hit 0 (find-nul blob nstart t-end))))
                        (cond
-                         ((and (not cached) (fx< nul 0)) (res/Err "ERR_CORRUPT: fdt: unterminated property name"))
-                         ((and (not cached) (fx= nul nstart)) (res/Err "ERR_CORRUPT: fdt: empty property name"))
+                         ((and (not hit) (fx< nul 0)) (res/Err "ERR_CORRUPT: fdt: unterminated property name"))
+                         ((and (not hit) (fx= nul nstart)) (res/Err "ERR_CORRUPT: fdt: empty property name"))
+                         ((fx> (vec-ref imeta depth) 0) (res/Err "ERR_CORRUPT: fdt: property after subnode"))
                          (t
-                          (let* ((pname (if cached cname (sub blob nstart nul)))
-                                 ((sc1 (!map i64 str)) (if cached scache (put scache noff pname)))
-                                 (cur (car stk)))
-                            (cond
-                              ((fx> (opennode-nkids cur) 0) (res/Err "ERR_CORRUPT: fdt: property after subnode"))
-                              ((if (fx< cur-np 16) (prop-list-has-p cur-ps pname) (has cur-pseen pname))
-                               (res/Err "ERR_CORRUPT: fdt: duplicate property name"))
-                              (t
-                               (let* ((pval (sub blob val-start (fx+ val-start plen)))
-                                      (ps1 (cons (make-fdtprop pname pval) cur-ps))
-                                      (np1 (fx+ cur-np 1))
-                                      (pseen1 (cond ((fx< np1 16) cur-pseen)
-                                                    ((fx= cur-np 15) (seed-prop-map ps1 (map)))
-                                                    (t (put cur-pseen pname t))))
-                                      (b0 (byte pname 0)))
-                                 (if (and (not (fx= b0 35)) (not (fx= b0 112)) (not (fx= b0 108)) (not (fx= b0 105)))
-                                   (walk-struct blob h rsv next-pos s-end t-lo t-sz t-end depth seen-root
-                                     pcount1 next-nid stk ps1 np1 pseen1 done empty-ps by-path by-ph sc1)
-                                   (match (apply-open-meta cur pname pval ps1 np1 pseen1 by-ph)
-                                     ((res/Err e) (res/Err e))
-                                     ((res/Ok cur1)
-                                      (let* ((ph1 (opennode-phandle cur1))
-                                             (by-ph1 (if (and (fx> ph1 0) (not (fx= ph1 (opennode-phandle cur))))
-                                                       (put by-ph ph1 (opennode-id cur1))
-                                                       by-ph)))
-                                        (walk-struct blob h rsv next-pos s-end t-lo t-sz t-end depth seen-root
-                                          pcount1 next-nid (cons cur1 (cdr stk)) ps1 np1 pseen1 done empty-ps
-                                          by-path by-ph1 sc1)))))))))))))))))))
+                          (let* ((pname (if hit (vec-ref sval hh) (sub blob nstart nul)))
+                                 ((im1 (!vec i64)) (if hit imeta (vec-set imeta slot tag)))
+                                 ((sv1 (!vec str)) (if hit sval (vec-set sval hh pname))))
+                            (if (if (fx< cur-np 16) (prop-list-has-p cur-ps pname) (has cur-pseen pname))
+                              (res/Err "ERR_CORRUPT: fdt: duplicate property name")
+                              (let* ((pval (sub blob val-start (fx+ val-start plen)))
+                                     (ps1 (cons (make-fdtprop pname pval) cur-ps))
+                                     (np1 (fx+ cur-np 1))
+                                     (pseen1 (cond ((fx< np1 16) cur-pseen)
+                                                   ((fx= cur-np 15) (seed-prop-map ps1 (map)))
+                                                   (t (put cur-pseen pname t))))
+                                     (b0 (byte pname 0))
+                                     (cnts1 (fx+ cnts (fx+ 256 17179869184))))
+                                (if (and (not (fx= b0 35)) (not (fx= b0 112)) (not (fx= b0 108)) (not (fx= b0 105)))
+                                  (walk-struct blob h rsv next-pos s-end t-lo t-sz t-end cnts1 stk ps1 pseen1 done
+                                               empty-ps empty-i64s by-path by-ph im1 kids-d sv1)
+                                  (let ((cur (car stk)))
+                                    (match (apply-open-meta cur pname pval ps1 np1 pseen1 by-ph)
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok cur1)
+                                       (let* ((ph1 (opennode-phandle cur1))
+                                              ((bp-ph (!map i64 i64))
+                                               (if (and (fx> ph1 0) (not (fx= ph1 (opennode-phandle cur))))
+                                                 (put by-ph ph1 (opennode-id cur1))
+                                                 by-ph))
+                                              (stk1 (if (eq cur1 cur) stk (cons cur1 (cdr stk)))))
+                                         (walk-struct blob h rsv next-pos s-end t-lo t-sz t-end cnts1 stk1 ps1 pseen1 done
+                                                      empty-ps empty-i64s by-path bp-ph im1 kids-d sv1)))))))))))))))))))
           ((fx= tok 1)
            (let ((name-start (fx+ pos 4)) (new-depth (fx+ depth 1)))
              (cond
-               ((and (fx= depth 0) seen-root) (res/Err "ERR_CORRUPT: fdt: multiple root nodes"))
+               ((and (fx= depth 0) (fx= seen 1)) (res/Err "ERR_CORRUPT: fdt: multiple root nodes"))
                ((fx> new-depth (FDT-MAX-DEPTH)) (res/Err "ERR_CORRUPT: fdt: nesting depth exceeds 32"))
                ((fx>= next-nid 4096) (res/Err "ERR_CORRUPT: fdt: node limit exceeded"))
                (t
@@ -344,31 +353,47 @@
                         (t
                          (let* ((name (if (fx= nlen 0) "" (sub blob name-start nul)))
                                 (pid (if (null stk) -1 (opennode-id (car stk))))
-                                (pp (if (null stk) "" (opennode-path (car stk))))
-                                (path (cond ((fx< pid 0) "/") ((equal pp "/") (cat "/" name)) (t (cat pp "/" name)))))
-                           (if (has by-path path) (res/Err "ERR_CORRUPT: fdt: duplicate node path")
-                             (let* ((nd (make-opennode next-nid pid name path 2 1 nil nil 0 nil 0 0 nil 0 empty-ps nil 0))
-                                    (stk1 (if (null stk) (list nd)
-                                            (cons nd (cons (open-add-child (car stk) cur-ps cur-np cur-pseen next-nid) (cdr stk))))))
-                               (walk-struct blob h rsv next-pos s-end t-lo t-sz t-end new-depth t
-                                 pcount (fx+ next-nid 1) stk1 nil 0 empty-ps done empty-ps
-                                 (put by-path path next-nid) by-ph scache)))))))))))))
+                                (path (cond ((fx< pid 0) "/") ((fx= pid 0) (cat "/" name))
+                                            (t (cat (opennode-path (car stk)) "/" name))))
+                                ((bp1 (!map str i64)) (put by-path path next-nid)))
+                           (if (fx= (map-len bp1) next-nid)
+                             (res/Err "ERR_CORRUPT: fdt: duplicate node path")
+                             (let* ((nd (make-opennode next-nid pid name path 2 1 nil nil 0 nil 0 0 nil 0 empty-ps))
+                                    (pk (if (fx> depth 0) (vec-ref imeta depth) 0))
+                                    (stk1
+                                      (cond
+                                        ((null stk) (list nd))
+                                        ((fx= pk 0) (cons nd (cons (open-stash-props (car stk) cur-ps cur-np cur-pseen) (cdr stk))))
+                                        (t (cons nd stk))))
+                                    ((im1 (!vec i64)) (if (fx> depth 0) (vec-set imeta depth (fx+ pk 1)) imeta))
+                                    ((kd1 (!vec (list i64)))
+                                     (if (fx> depth 0) (vec-set kids-d depth (cons next-nid (vec-ref kids-d depth))) kids-d))
+                                    (cnts1 (fxor new-depth (fxor 64 (fxor (fxshl (fx+ next-nid 1) 21) (fxshl pcount 34))))))
+                               (walk-struct blob h rsv next-pos s-end t-lo t-sz t-end cnts1 stk1 nil empty-ps done
+                                            empty-ps empty-i64s bp1 by-ph im1 kd1 sval)))))))))))))
           ((fx= tok 2)
            (if (or (fx<= depth 0) (null stk))
              (res/Err "ERR_CORRUPT: fdt: unmatched FDT_END_NODE")
-             (let* ((rest (cdr stk))
-                    (done1 (cons (freeze-open-node (car stk) cur-ps cur-np) done))
+             (let* ((nk (vec-ref imeta depth))
+                    (kds (vec-ref kids-d depth))
+                    (rest (cdr stk))
+                    (done1 (cons (freeze-open-node (car stk) cur-ps cur-np kds nk empty-i64s) done))
+                    ((im1 (!vec i64)) (if (fx= nk 0) imeta (vec-set imeta depth 0)))
+                    ((kd1 (!vec (list i64))) (if (fx= nk 0) kids-d (vec-set kids-d depth nil)))
                     (p-ps (if (null rest) nil (opennode-props-rev (car rest))))
                     (p-np (if (null rest) 0 (opennode-nprops (car rest))))
-                    (p-se (if (null rest) empty-ps (opennode-prop-seen (car rest)))))
-               (walk-struct blob h rsv (fx+ pos 4) s-end t-lo t-sz t-end (fx- depth 1) seen-root
-                 pcount next-nid rest p-ps p-np p-se done1 empty-ps by-path by-ph scache))))
+                    (p-se (if (null rest) empty-ps (opennode-prop-seen (car rest))))
+                    (cnts1 (fxor (fx- depth 1)
+                                 (fxor (fxshl seen 6)
+                                       (fxor (fxshl p-np 8) (fxor (fxshl next-nid 21) (fxshl pcount 34)))))))
+               (walk-struct blob h rsv (fx+ pos 4) s-end t-lo t-sz t-end cnts1 rest p-ps p-se done1
+                            empty-ps empty-i64s by-path by-ph im1 kd1 sval))))
           ((fx= tok 4)
-           (walk-struct blob h rsv (skip-nops blob (fx+ pos 4) s-end) s-end t-lo t-sz t-end depth seen-root
-             pcount next-nid stk cur-ps cur-np cur-pseen done empty-ps by-path by-ph scache))
+           (walk-struct blob h rsv (skip-nops blob (fx+ pos 4) s-end) s-end t-lo t-sz t-end cnts stk cur-ps cur-pseen
+                        done empty-ps empty-i64s by-path by-ph imeta kids-d sval))
           ((fx= tok 9)
            (cond
-             ((not seen-root) (res/Err "ERR_CORRUPT: fdt: FDT_END before root node"))
+             ((fx= seen 0) (res/Err "ERR_CORRUPT: fdt: FDT_END before root node"))
              ((not (fx= depth 0)) (res/Err "ERR_CORRUPT: fdt: FDT_END with unclosed nodes"))
              ((not (fx= (fx+ pos 4) s-end)) (res/Err "ERR_CORRUPT: fdt: trailing bytes after FDT_END"))
              (t
@@ -378,7 +403,7 @@
                    (res/Ok (make-fdttree h rsv nodes by-path by-ph pcount))))))))
           (t (res/Err "ERR_CORRUPT: fdt: unknown structure token"))))))
   ;; Verify that every interrupt-parent phandle in the tree resolves to an existing node.
-  (def- validate-phandles ((nodes (vec FdtNode)) (by-ph (map i64 i64)) (i i64)) -> (res/Result bool str)
+  (def- validate-phandles ((nodes (vec FdtNode)) (by-ph (&map i64 i64)) (i i64)) -> (res/Result bool str)
     (if (fx>= i (len nodes)) (res/Ok t)
       (let ((ip (fdtnode-irq-parent (at nodes i))))
         (if (and (fx> ip 0) (not (has by-ph ip))) (res/Err "ERR_CORRUPT: fdt: dangling interrupt-parent phandle")
@@ -399,7 +424,8 @@
               ((not (ranges-disjoint-p r-lo rsv-end t-lo t-hi)) (res/Err "ERR_CORRUPT: fdt: rsvmap overlaps strings"))
               ((not (ranges-disjoint-p s-lo s-hi t-lo t-hi)) (res/Err "ERR_CORRUPT: fdt: struct overlaps strings"))
               (t (let ((em (map)))
-                   (walk-struct blob h (car rsv-pair) s-lo s-hi t-lo t-sz t-hi 0 nil 0 0 nil nil 0 em nil em (map) (map) (map)))))))))))
+                   (walk-struct blob h (car rsv-pair) s-lo s-hi t-lo t-sz t-hi 0 nil nil em nil em (vec) (map) (map)
+                                (vec-make 161 0) (vec-make 33 nil) (vec-make 128 "")))))))))))
 
   ;; -- 5. Node & property lookups and decoders --
   ;; Look up a node by canonical path (e.g. "/", "/chosen", "/pl011@9000000").
