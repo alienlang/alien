@@ -138,11 +138,11 @@
   (def- vsum ((rows (list str)) (b i64) (ks (list i64)) (acc i64)) -> i64
     (if (null ks) acc (vsum (cdr rows) b (cdr ks) (fx+ acc (fx* (byte (car rows) b) (car ks))))))
 
-  ;; One output row: clip8 of every vertical sum.
-  (def- vrow-out ((rows (list str)) (ks (list i64)) (b i64) (nb i64) (acc (list str))) -> str
+  ;; One output row: clip8 of every vertical sum into pre-allocated strbuf.
+  (def- vrow-out ((rows (list str)) (ks (list i64)) (b i64) (nb i64) (sb !strbuf)) -> str
     (if (fx>= b nb)
-      (bytes-concat (reverse acc))
-      (vrow-out rows ks (fx+ b 1) nb (cons (bytes-byte (clip8 (vsum rows b ks 2097152))) acc))))
+      (strbuf-to-str sb)
+      (vrow-out rows ks (fx+ b 1) nb (strbuf-push-byte! sb (clip8 (vsum rows b ks 2097152))))))
 
   ;; Output rows r .. s - 1 of the resize.
   (def- resize-rows ((r i64) (s i64) (h i64) (fh i64) (y0 i64) (km i64) (rgb str) (stride i64)
@@ -152,8 +152,10 @@
       (let ((yc (vis-axis-coefs h fh (fx+ y0 r) km)))
         (if (null (cdr yc))
           nil
-          (let ((g (vrows hm (car yc) (len (cdr yc)) rgb stride cs nil)))
-            (resize-rows (fx+ r 1) s h fh y0 km rgb stride cs (cdr g) (cons (vrow-out (car g) (cdr yc) 0 (fx* 3 s) nil) acc)))))))
+          (let ((g (vrows hm (car yc) (len (cdr yc)) rgb stride cs nil))
+                (nb (fx* 3 s)))
+            (resize-rows (fx+ r 1) s h fh y0 km rgb stride cs (cdr g)
+                         (cons (vrow-out (car g) (cdr yc) 0 nb (strbuf-new nb)) acc)))))))
 
   ;; AMPK-RS1 resize and crop of a w x h RGB8 image (rows stride bytes apart) for architecture arch and image_size
   ;; s: the 3 s s bytes of RGB_IN (HWC), or nil when inputs are invalid, truncated, or a tap bound is violated.
@@ -171,12 +173,12 @@
 
   ;; ---- Vision ops ----
 
-  ;; Normalized values of channel c over pixels i .. n - 1 of RGB_IN.
-  (def- norm-plane ((rgb str) (c i64) (i i64) (n i64) (mean f64) (sd f64) (acc (list f64))) -> (list f64)
-    (if (fx>= i n)
+  ;; Normalized values of one channel stepping pos += 3 until pos >= end (fits GP reg budget cleanly).
+  (def- norm-plane ((rgb str) (pos i64) (end i64) (mean f64) (sd f64) (acc (list f64))) -> (list f64)
+    (if (fx>= pos end)
       (reverse acc)
-      (let ((v (rn/r32-div (rn/r32-sub (rn/r32-div (f64 (byte rgb (fx+ (fx* 3 i) c))) 255.0) mean) sd)))
-        (norm-plane rgb c (fx+ i 1) n mean sd (cons v acc)))))
+      (let ((v (rn/r32-div (rn/r32-sub (rn/r32-div (f64 (byte rgb pos)) 255.0) mean) sd)))
+        (norm-plane rgb (fx+ pos 3) end mean sd (cons v acc)))))
 
   ;; IMAGE_NORM: RGB_IN (HWC u8) to CHW planar binary32 with the architecture's mean and std.
   (def ref-image-norm ((arch i64) (s i64) (rgb str)) -> (list f64)
@@ -184,9 +186,9 @@
            (need (if (fx> n 0) (ad/mul48 3 n) -1)))
       (if (or (fx<= s 0) (fx< need 0) (fx< (len rgb) need))
         nil
-        (append (norm-plane rgb 0 0 n (norm-mean arch 0) (norm-std arch 0) nil)
-                (append (norm-plane rgb 1 0 n (norm-mean arch 1) (norm-std arch 1) nil)
-                        (norm-plane rgb 2 0 n (norm-mean arch 2) (norm-std arch 2) nil))))))
+        (append (norm-plane rgb 0 need (norm-mean arch 0) (norm-std arch 0) nil)
+                (append (norm-plane rgb 1 (fx+ need 1) (norm-mean arch 1) (norm-std arch 1) nil)
+                        (norm-plane rgb 2 (fx+ need 2) (norm-mean arch 2) (norm-std arch 2) nil))))))
 
   ;; Push xs onto a pvec.
   (def- push-all ((v (pvec f64)) (xs (list f64))) -> (pvec f64)
@@ -230,33 +232,29 @@
   ;; CLS_PREPEND: the class token followed by the input rows.
   (def ref-cls-prepend ((rows (list (list f64))) (cls (list f64))) -> (list (list f64)) (cons cls rows))
 
-  ;; Column d of every row.
-  (def- column ((rows (list (list f64))) (d i64) (acc (list f64))) -> (list f64)
-    (if (null rows) (reverse acc) (column (cdr rows) d (cons (nth-f (car rows) d) acc))))
+  ;; Peel the head column and remaining row tails from rows in O(N) time (eliminates O(N * emb^2) nth-f).
+  (def- peel-col ((rows (list (list f64))) (col (list f64)) (rest (list (list f64))))
+    -> (pair (list f64) (list (list f64)))
+    (if (null rows)
+      (cons (reverse col) (reverse rest))
+      (let ((r (car rows)))
+        (peel-col (cdr rows) (cons (car r) col) (cons (cdr r) rest)))))
 
-  ;; Element i of a float list.
-  (def- nth-f ((xs (list f64)) (i i64)) -> f64 (if (fx<= i 0) (car xs) (nth-f (cdr xs) (fx- i 1))))
-
-  ;; 8-partial sum of a float list (lane j mod 8).
-  (def- sum8 ((xs (list f64)) (j i64) (p (pvec f64))) -> f64
-    (if (null xs)
-      (rn/r32-add (rn/r32-add (rn/r32-add (pvec-ref p 0) (pvec-ref p 1)) (rn/r32-add (pvec-ref p 2) (pvec-ref p 3)))
-                  (rn/r32-add (rn/r32-add (pvec-ref p 4) (pvec-ref p 5)) (rn/r32-add (pvec-ref p 6) (pvec-ref p 7))))
-      (let ((l (fxand j 7))) (sum8 (cdr xs) (fx+ j 1) (pvec-set p l (rn/r32-add (pvec-ref p l) (car xs)))))))
-
-  ;; Eight zero partials.
-  (def- zeros8 () -> (pvec f64) (push-all (pvec-empty) (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
-
-  ;; Mean columns d .. emb - 1.
+  ;; Mean columns d .. emb - 1 in O(N * emb) time with zero-alloc 8-partial sums.
   (def- mean-cols ((rows (list (list f64))) (d i64) (emb i64) (nf f64) (acc (list f64))) -> (? (list f64))
     (if (fx>= d emb)
       (reverse acc)
-      (let ((y (rn/r32-div (sum8 (column rows d nil) 0 (zeros8)) nf)))
-        (if (num/f64-finite-p y) (mean-cols rows (fx+ d 1) emb nf (cons y acc)) nil))))
+      (let* ((p (peel-col rows nil nil))
+             (y (rn/r32-div (rn/sum8-f32 (car p)) nf)))
+        (if (num/f64-finite-p y) (mean-cols (cdr p) (fx+ d 1) emb nf (cons y acc)) nil))))
 
-  ;; True iff every row in rows has at least emb elements.
+  ;; True iff xs has at least n elements (bounded traversal stopping after at most n cells).
+  (def- has-at-least-n-p ((xs (list f64)) (n i64)) -> bool
+    (cond ((fx<= n 0) t) ((null xs) nil) (t (has-at-least-n-p (cdr xs) (fx- n 1)))))
+
+  ;; True iff every row in rows has at least emb elements in O(N * emb) time.
   (def- rows-len-ge-p ((rows (list (list f64))) (emb i64)) -> bool
-    (cond ((null rows) t) ((fx>= (len (car rows)) emb) (rows-len-ge-p (cdr rows) emb)) (t nil)))
+    (cond ((null rows) t) ((has-at-least-n-p (car rows) emb) (rows-len-ge-p (cdr rows) emb)) (t nil)))
 
   ;; POOL mode 1: 8-partial mean over the rows divided by f32(rows), checked finite.
   (def ref-pool-mean ((rows (list (list f64))) (emb i64)) -> (pair i64 (list f64))
@@ -292,7 +290,7 @@
         ((null a) (cons (rn/err-nonfinite) nil))
         ((f64= a 0.0) (cons (rn/err-ok) (zeros-f (len xs) nil)))
         (t (let ((sv (div-all xs a nil)))
-             (cons (rn/err-ok) (div-all sv (rs/sqrt32 (sum8 (squares sv nil) 0 (zeros8))) nil)))))))
+             (cons (rn/err-ok) (div-all sv (rs/sqrt32 (rn/sum8-f32 (squares sv nil))) nil)))))))
 
   ;; One GELU value with the executor's check points: (ok . value).
   (def- gelu-one ((x f64) (variant i64)) -> (pair bool f64)
@@ -334,8 +332,8 @@
               (not (num/f64-finite-p eps)) (not (f64> eps 0.0)))
         (cons (rn/err-arg) nil)
         (let* ((inv (rn/r32-div 1.0 (f64 n)))
-               (mean (rn/r32-mul (sum8 xs 0 (zeros8)) inv))
-               (ve (rn/r32-add (rn/r32-mul (sum8 (devsq xs mean nil) 0 (zeros8)) inv) eps)))
+               (mean (rn/r32-mul (rn/sum8-f32 xs) inv))
+               (ve (rn/r32-add (rn/r32-mul (rn/sum8-f32 (devsq xs mean nil)) inv) eps)))
           (if (num/f64-finite-p ve)
             (cons (rn/err-ok) (ln-vals xs mean (rs/sqrt32 ve) ws bs nil))
             (cons (rn/err-nonfinite) nil))))))
@@ -452,9 +450,6 @@
       (list tid (ad/u16 ts (fx+ e 4)) (ad/u16 ts (fx+ e 6)) (ad/u32 ts (fx+ e 16))
             (ad/u64-at ts (fx+ e 32)) (ad/u64-at ts (fx+ e 48)))))
 
-  ;; Element i of a fixnum list.
-  (def- nth-i ((xs (list i64)) (i i64)) -> i64 (if (fx<= i 0) (car xs) (nth-i (cdr xs) (fx- i 1))))
-
   ;; F32 or F16 values in pkg[off .. off + n * width).
   (def- plain-vals ((pkg str) (off i64) (n i64) (f16 bool) (acc (list f64))) -> (list f64)
     (if (fx<= n 0)
@@ -464,8 +459,8 @@
 
   ;; Rows of an F32/F16 tensor view as float lists (layout 0 row slices honor the view offset).
   (def- ten-rows-f ((k VPkg) (vid i64)) -> (list (list f64))
-    (let* ((ti (tinfo k vid)) (f16 (fx= (nth-i ti 1) 1)) (d0 (nth-i ti 3)) (w (if f16 2 4))
-           (base (fx+ (vpkg-wbase k) (fx+ (nth-i ti 4) (ad/u64-at (vpkg-pl k) (fx+ (vrec k vid) 8))))))
+    (let* ((ti (tinfo k vid)) (f16 (fx= (at ti 1) 1)) (d0 (at ti 3)) (w (if f16 2 4))
+           (base (fx+ (vpkg-wbase k) (fx+ (at ti 4) (ad/u64-at (vpkg-pl k) (fx+ (vrec k vid) 8))))))
       (ten-rows-loop (vpkg-pkg k) base d0 w f16 0 (vrows-of k vid) nil)))
 
   ;; Row loop of ten-rows-f.
@@ -481,14 +476,14 @@
 
   ;; Layout-0 Q8_0 rows of a Q8_0 tensor view (interleaved layouts unpacked) as byte lists.
   (def- ten-rows-q8 ((k VPkg) (vid i64)) -> (list (list i64))
-    (let* ((ti (tinfo k vid)) (lay (nth-i ti 2)) (nb (fx/ (nth-i ti 3) 32)) (rows (vrows-of k vid))
+    (let* ((ti (tinfo k vid)) (lay (at ti 2)) (nb (fx/ (at ti 3) 32)) (rows (vrows-of k vid))
            (pkg (vpkg-pkg k)) (wb (vpkg-wbase k)) (rb (fx* 34 nb))
-           (qi (fx+ wb (nth-i ti 4)))
+           (qi (fx+ wb (at ti 4)))
            (l0 (cond
                  ((fx= lay 0) (sub pkg qi (fx+ qi (fx* rows rb))))
                  (t (let* ((pad (if (fx= lay 1) 4 8)) (prows (fx* (fx/ (fx+ rows (fx- pad 1)) pad) pad))
                            (wq (sub pkg qi (fx+ qi (fx* prows (fx* 32 nb)))))
-                           (si (fx+ wb (nth-i ti 5))) (ws (sub pkg si (fx+ si (fx* prows (fx* 2 nb))))))
+                           (si (fx+ wb (at ti 5))) (ws (sub pkg si (fx+ si (fx* prows (fx* 2 nb))))))
                       (if (fx= lay 1) (rl/unpack-layout1-q8-0 wq ws rows nb) (rl/unpack-layout2-q8-0 wq ws rows nb)))))))
       (q8-row-lists l0 rb 0 rows nil)))
 
@@ -521,7 +516,7 @@
                  (bs (? (list f64)))) -> VSt
     (if (fx>= r n)
       st
-      (let* ((kd (nth-i ti 3)) (q8 (fx= (nth-i ti 1) 8))
+      (let* ((kd (at ti 3)) (q8 (fx= (at ti 1) 8))
              (y (if q8
                   (mm-q8-row wq bs (rd-b k st (op-v k o 1) r (fx* 36 (fx/ kd 32))) (fx/ kd 32) nil)
                   (ref-matmul-f32 wf bs (rd-f k st (op-v k o 1) r kd)))))
@@ -529,7 +524,7 @@
 
   ;; Op 6: MATMUL.
   (def- run-matmul ((k VPkg) (st VSt) (o i64) (fl i64)) -> OpR
-    (let* ((ti (tinfo k (op-v k o 0))) (q8 (fx= (nth-i ti 1) 8)))
+    (let* ((ti (tinfo k (op-v k o 0))) (q8 (fx= (at ti 1) 8)))
       (make-opr (rn/err-ok)
                 (mm-rows k st o 0 (vrows-of k (op-v k o 1)) ti
                          (if q8 nil (ten-rows-f k (op-v k o 0))) (if q8 (ten-rows-q8 k (op-v k o 0)) nil)
@@ -615,12 +610,13 @@
         (t (let ((r (ref-l2-norm (rd-f k st (op-v k o 0) 0 (op-i k o 0)))))
              (if (fx= (car r) 0) (make-opr 0 (wr-f k st (op-v k o 1) 0 (cdr r))) (make-opr (car r) st)))))))
 
-  ;; A byte string of a fixnum list.
-  (def- bytes-of-list ((xs (list i64))) -> str (bytes-concat (bl-loop xs nil)))
+  ;; A byte string of a fixnum list built in one pre-allocated strbuf.
+  (def- bytes-of-list ((xs (list i64))) -> str
+    (bl-loop xs (strbuf-new (len xs))))
 
   ;; Loop of bytes-of-list.
-  (def- bl-loop ((xs (list i64)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (bl-loop (cdr xs) (cons (bytes-byte (car xs)) acc))))
+  (def- bl-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (bl-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
 
   ;; Run one op of IMAGE_ENCODE.
   (def- run-op ((k VPkg) (st VSt) (o i64)) -> OpR
@@ -663,10 +659,6 @@
           ((fx= (ad/u32 pl (fx+ 16 (fx* 16 i))) 4) (cons (ad/u32 pl (fx+ 20 (fx* 16 i))) (ad/u32 pl (fx+ 24 (fx* 16 i)))))
           (t (image-prog pl (fx+ i 1) np))))
 
-  ;; True when every value is finite.
-  (def- all-finite-p ((xs (list f64))) -> bool
-    (cond ((null xs) t) ((num/f64-finite-p (car xs)) (all-finite-p (cdr xs))) (t nil)))
-
   ;; True when pkg passes both structural package validation and full PLAN/MEMPLAN validation.
   (def- pkg-valid-p ((pkg str)) -> bool
     (if (or (fx< (len pkg) 1152) (not (ac/v-ok-p (ac/check-package pkg nil))))
@@ -674,8 +666,7 @@
       (let ((k (vpkg-of pkg)))
         (ac/v-ok-p (pc/check-plan-full (vpkg-p k) (vpkg-ts k) (vpkg-pl k) (vpkg-mp k))))))
 
-  ;; Run a package's IMAGE_ENCODE program on RGB_IN bytes: (rc . the EMBEDDING_OUT values), with the executor's
-  ;; final finiteness check (rc 1 = bad args/invalid package, 4 = unsupported op or missing program, 5 = non-finite, 6 = range).
+  ;; Run a package's IMAGE_ENCODE program on RGB_IN bytes: returns (rc . EMBEDDING_OUT) with final finiteness check.
   (def ref-image-encode ((pkg str) (rgb-in str)) -> (pair i64 (list f64))
     (if (not (pkg-valid-p pkg))
       (cons (rn/err-arg) nil)
@@ -703,7 +694,7 @@
                      (if (not (fx= (opr-rc r) 0))
                        (cons (opr-rc r) nil)
                        (let ((e (pv-slice-f (fbuf k (opr-st r) emb-b) 0 dim nil)))
-                         (if (all-finite-p e) (cons 0 e) (cons (rn/err-nonfinite) nil))))))))))))))
+                         (if (rn/all-finite-p e) (cons 0 e) (cons (rn/err-nonfinite) nil))))))))))))))
 
   ;; Embed a w x h RGB8 image (rows stride bytes apart) with a package: AMPK-RS1 resize into RGB_IN then
   ;; IMAGE_ENCODE (rc 1 = invalid package, 8 = AMPK_ERR_BACKEND when a resize tap bound is violated).
