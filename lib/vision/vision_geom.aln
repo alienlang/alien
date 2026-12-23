@@ -197,33 +197,31 @@
              ((d1 !u8-vec) (nearest-row-loop src (fx* sy sw) xlut dst (fx* (fx- y ybase) dw) 0 dw)))
         (nearest-strip src sw dw xlut ylut (fx+ y 1) yend ybase d1))))
 
-  ;; Unpacks 8 source bytes/iter into deinterleaved flat eo (ev in [0..dw), od in [dw..2*dw)) with #505 BCE.
-  (def- unpack-eo8 ((src u8-vec) (soff i64) (x i64) (dw4 i64) (dw i64) (eo !f64-vec)) -> !f64-vec
+  ;; Unpacks 8 source bytes/iter into deinterleaved flat eo (ev in [0..dw), od in [dw..2*dw)) with full BCE & PWF.
+  (def- unpack-eo8 ((eo !f64-vec) (src u8-vec) (soff i64) (x i64) (dw4 i64) (dw i64)) -> !f64-vec
     (if (fx>= x dw4) eo
       (let* ((s (fx+ soff (fxshl x 1)))
-             (w0 (u8-vec-u32-at src s))
-             (w1 (u8-vec-u32-at src (fx+ s 4)))
              (ox (fx+ dw x))
-             ((a1 !f64-vec) (f64-vec-set eo x (f64 (fxand w0 255))))
-             ((a2 !f64-vec) (f64-vec-set a1 ox (f64 (fxand (fxshr w0 8) 255))))
-             ((a3 !f64-vec) (f64-vec-set a2 (fx+ x 1) (f64 (fxand (fxshr w0 16) 255))))
-             ((a4 !f64-vec) (f64-vec-set a3 (fx+ ox 1) (f64 (fxshr w0 24))))
-             ((a5 !f64-vec) (f64-vec-set a4 (fx+ x 2) (f64 (fxand w1 255))))
-             ((a6 !f64-vec) (f64-vec-set a5 (fx+ ox 2) (f64 (fxand (fxshr w1 8) 255))))
-             ((a7 !f64-vec) (f64-vec-set a6 (fx+ x 3) (f64 (fxand (fxshr w1 16) 255)))))
-        (unpack-eo8 src soff (fx+ x 4) dw4 dw (f64-vec-set a7 (fx+ ox 3) (f64 (fxshr w1 24)))))))
+             ((a1 !f64-vec) (f64-vec-set eo x (f64 (u8-vec-ref src s))))
+             ((a2 !f64-vec) (f64-vec-set a1 ox (f64 (u8-vec-ref src (fx+ s 1)))))
+             ((a3 !f64-vec) (f64-vec-set a2 (fx+ x 1) (f64 (u8-vec-ref src (fx+ s 2)))))
+             ((a4 !f64-vec) (f64-vec-set a3 (fx+ ox 1) (f64 (u8-vec-ref src (fx+ s 3)))))
+             ((a5 !f64-vec) (f64-vec-set a4 (fx+ x 2) (f64 (u8-vec-ref src (fx+ s 4)))))
+             ((a6 !f64-vec) (f64-vec-set a5 (fx+ ox 2) (f64 (u8-vec-ref src (fx+ s 5)))))
+             ((a7 !f64-vec) (f64-vec-set a6 (fx+ x 3) (f64 (u8-vec-ref src (fx+ s 6))))))
+        (unpack-eo8 (f64-vec-set a7 (fx+ ox 3) (f64 (u8-vec-ref src (fx+ s 7)))) src soff (fx+ x 4) dw4 dw))))
 
   ;; Scalar tail for deinterleaved eo unpacking (handles final 0..3 even/odd pixel pairs).
-  (def- unpack-eo-tail ((src u8-vec) (soff i64) (x i64) (dw i64) (eo !f64-vec)) -> !f64-vec
+  (def- unpack-eo-tail ((eo !f64-vec) (src u8-vec) (soff i64) (x i64) (dw i64)) -> !f64-vec
     (if (fx>= x dw) eo
       (let* ((s (fx+ soff (fxshl x 1)))
              ((a1 !f64-vec) (f64-vec-set eo x (f64 (u8-vec-ref src s)))))
-        (unpack-eo-tail src soff (fx+ x 1) dw (f64-vec-set a1 (fx+ dw x) (f64 (u8-vec-ref src (fx+ s 1))))))))
+        (unpack-eo-tail (f64-vec-set a1 (fx+ dw x) (f64 (u8-vec-ref src (fx+ s 1)))) src soff (fx+ x 1) dw))))
 
   ;; Unpacks 2*dw source bytes into deinterleaved flat eo (ev in [0..dw), od in [dw..2*dw)).
   (def- unpack-eo-flat ((src u8-vec) (soff i64) (dw i64) (eo !f64-vec)) -> !f64-vec
     (let ((dw4 (fxand dw -4)))
-      (unpack-eo-tail src soff dw4 dw (unpack-eo8 src soff 0 dw4 dw eo))))
+      (unpack-eo-tail (unpack-eo8 eo src soff 0 dw4 dw) src soff dw4 dw)))
 
   ;; 8-wide ZMM 12-tap symmetric 2x Lanczos-3 horizontal pass reading deinterleaved eo into hbuf[doff+x..].
   (def- lz2-h6 ((eo &f64-vec) (dw i64) (dst !f64-vec) (doff i64) (x i64) (xe i64)
@@ -327,8 +325,9 @@
                  ((h1 !f64-vec) (rs-h-row src sw xtab sy x0 cw (fx* (fxmod sy slots) cw) h2-lz eo1 hbuf)))
             (resize-ring-go src sw dw dh xtab ytab x0 cw y y1 ybase (fx+ sy 1) slots h2-lz v2-lz eo1 h1 vrow dst))
           (let* (((v1 !f64-vec) (rs-v-row hbuf vrow ytab y dh cw slots v2-lz))
-                 ((d1 !u8-vec) (c/quant-row-u8-c v1 dst (fx+ (fx* (fx- y ybase) dw) x0) 0 cw 0.0 255.0 0.5)))
-            (resize-ring-go src sw dw dh xtab ytab x0 cw (fx+ y 1) y1 ybase h-next slots h2-lz v2-lz eo hbuf v1 d1))))))
+                 ((v2 !f64-vec) (c/clamp-quant-row! v1 cw))
+                 ((d1 !u8-vec) (c/store-quant-row! dst v2 (fx+ (fx* (fx- y ybase) dw) x0) cw)))
+            (resize-ring-go src sw dw dh xtab ytab x0 cw (fx+ y 1) y1 ybase h-next slots h2-lz v2-lz eo hbuf v2 d1))))))
 
   ;; Column-block loop for separable resize strip [y0, y1) writing directly into dst (zero per-row allocation).
   (def- resize-strip-cols ((src u8-vec) (sw i64) (dw i64) (dh i64) (xtab ResampleTable) (ytab ResampleTable)
@@ -1019,8 +1018,8 @@
       (let ((v (u8-vec-ref src i)))
         (hist-accum src (fx+ i 1) n (i64-vec-set hist v (fx+ (i64-vec-ref hist v) 1))))))
 
-  ;; @opt-hot Counts pixels [i, n8) (n8 - i a multiple of 8) into eight interleaved 256-bin i32 tables (zero L1d store-forward stalls!).
-  (def- hist-accum8 ((src u8-vec) (i i64) (n8 i64) (hist !i32-vec)) -> !i32-vec
+  ;; @opt-hot Counts pixels [i, n8) (n8 - i a multiple of 8) into four interleaved 256-bin i64 tables (8 KiB L1d-hot, zero i32 overflow checks!).
+  (def- hist-accum8 ((hist !i64-vec) (src u8-vec) (i i64) (n8 i64)) -> !i64-vec
     (if (fx>= i n8)
       hist
       (let* ((w0 (u8-vec-u32-at src i))
@@ -1029,33 +1028,31 @@
              (b0 (fx+ 256 (fxand (fxshr w0 8) 255)))
              (c0 (fx+ 512 (fxand (fxshr w0 16) 255)))
              (d0 (fx+ 768 (fxshr w0 24)))
-             (a1 (fx+ 1024 (fxand w1 255)))
-             (b1 (fx+ 1280 (fxand (fxshr w1 8) 255)))
-             (c1 (fx+ 1536 (fxand (fxshr w1 16) 255)))
-             (d1 (fx+ 1792 (fxshr w1 24)))
-             ((h1 !i32-vec) (i32-vec-set hist a0 (fx+ (i32-vec-ref hist a0) 1)))
-             ((h2 !i32-vec) (i32-vec-set h1 b0 (fx+ (i32-vec-ref h1 b0) 1)))
-             ((h3 !i32-vec) (i32-vec-set h2 c0 (fx+ (i32-vec-ref h2 c0) 1)))
-             ((h4 !i32-vec) (i32-vec-set h3 d0 (fx+ (i32-vec-ref h3 d0) 1)))
-             ((h5 !i32-vec) (i32-vec-set h4 a1 (fx+ (i32-vec-ref h4 a1) 1)))
-             ((h6 !i32-vec) (i32-vec-set h5 b1 (fx+ (i32-vec-ref h5 b1) 1)))
-             ((h7 !i32-vec) (i32-vec-set h6 c1 (fx+ (i32-vec-ref h6 c1) 1))))
-        (hist-accum8 src (fx+ i 8) n8 (i32-vec-set h7 d1 (fx+ (i32-vec-ref h7 d1) 1))))))
+             (a1 (fxand w1 255))
+             (b1 (fx+ 256 (fxand (fxshr w1 8) 255)))
+             (c1 (fx+ 512 (fxand (fxshr w1 16) 255)))
+             (d1 (fx+ 768 (fxshr w1 24)))
+             ((h1 !i64-vec) (i64-vec-set hist a0 (fx+ (i64-vec-ref hist a0) 1)))
+             ((h2 !i64-vec) (i64-vec-set h1 b0 (fx+ (i64-vec-ref h1 b0) 1)))
+             ((h3 !i64-vec) (i64-vec-set h2 c0 (fx+ (i64-vec-ref h2 c0) 1)))
+             ((h4 !i64-vec) (i64-vec-set h3 d0 (fx+ (i64-vec-ref h3 d0) 1)))
+             ((h5 !i64-vec) (i64-vec-set h4 a1 (fx+ (i64-vec-ref h4 a1) 1)))
+             ((h6 !i64-vec) (i64-vec-set h5 b1 (fx+ (i64-vec-ref h5 b1) 1)))
+             ((h7 !i64-vec) (i64-vec-set h6 c1 (fx+ (i64-vec-ref h6 c1) 1))))
+        (hist-accum8 (i64-vec-set h7 d1 (fx+ (i64-vec-ref h7 d1) 1)) src (fx+ i 8) n8))))
 
-  ;; @opt-hot Sums the eight interleaved tables of hist-accum8 into bins [b, 256) of dst.
-  (def- hist-fold8 ((h8 i32-vec) (b i64) (dst !i64-vec)) -> !i64-vec
+  ;; @opt-hot Sums the four interleaved tables of hist-accum8 into bins [b, 256) of dst.
+  (def- hist-fold8 ((h4 i64-vec) (b i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= b 256)
       dst
-      (let ((s0 (fx+ (fx+ (i32-vec-ref h8 b) (i32-vec-ref h8 (fx+ b 256)))
-                     (fx+ (i32-vec-ref h8 (fx+ b 512)) (i32-vec-ref h8 (fx+ b 768)))))
-            (s1 (fx+ (fx+ (i32-vec-ref h8 (fx+ b 1024)) (i32-vec-ref h8 (fx+ b 1280)))
-                     (fx+ (i32-vec-ref h8 (fx+ b 1536)) (i32-vec-ref h8 (fx+ b 1792))))))
-        (hist-fold8 h8 (fx+ b 1) (i64-vec-set dst b (fx+ s0 s1))))))
+      (let ((s0 (fx+ (fx+ (i64-vec-ref h4 b) (i64-vec-ref h4 (fx+ b 256)))
+                     (fx+ (i64-vec-ref h4 (fx+ b 512)) (i64-vec-ref h4 (fx+ b 768))))))
+        (hist-fold8 h4 (fx+ b 1) (i64-vec-set dst b s0)))))
 
-  ;; Exact 256-bin histogram of src[0, n): eight interleaved tables unrolled 8x for the bulk, tail pixels direct.
+  ;; Exact 256-bin histogram of src[0, n): four interleaved 8 KiB i64 tables unrolled 8x for the bulk, tail pixels direct.
   (def- hist-of ((src u8-vec) (n i64)) -> i64-vec
     (let ((n8 (fxand n -8)))
-      (hist-accum src n8 n (hist-fold8 (hist-accum8 src 0 n8 (i32-vec-make 2048 0)) 0 (i64-vec-make 256 0)))))
+      (hist-accum src n8 n (hist-fold8 (hist-accum8 (i64-vec-make 1024 0) src 0 n8) 0 (i64-vec-make 256 0)))))
 
   ;; Computes exact 256-bin intensity histogram of a GrayImg.
   (def vision-histogram ((g GrayImg)) -> (res/Result i64-vec str)
