@@ -299,7 +299,7 @@
       (if (or (not (fx= sr 0)) (cu/quarantined? tmp))
         (progn (cu/cu-ctx-set (nth 1 ses)) -24)
         (progn
-          (quar/drain! (+ tmp (cu/ENG_SCR)) 0)
+          (quar/drain-no-l2! (+ tmp (cu/ENG_SCR)) 0)
           (dg-free-list! tmp 1344 1352 0 0)
           (dg-free-list! tmp 1360 1368 1 0)
           (quar/stream-del! (+ tmp (cu/ENG_SCR)) 0 st)

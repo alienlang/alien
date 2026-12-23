@@ -55,15 +55,21 @@
 ;;; The only process-level mutable state is the zeroed per-DSO registry buffer of the shared shim (h100_cu_reg_buf, 8 KiB,
 ;;; guarded by h100_cu_reg_mu with pthread cancellation masked around every critical section): +0 the 512 device buckets
 ;;; (8 B chain heads), +4096 total retained bytes, +4104 / +4112 free lists of the emergency header / entry pools, +4120
-;;; pool-initialised flag, +4160 header pool (8 x 64 B), +4672 entry pool (110 x 32 B, ends at 8192). Header: +0 next in
-;;; bucket, +8 dev, +16 entry list, +24 count, +32 bytes, +40 held, +48 owner reservations, +56 spare record list.
+;;; pool-initialised flag, +4160 header pool (8 x 64 B), +4672 entry pool (110 x 32 B, ends at 8192). Header (64 B):
+;;; +0 next in bucket (u64), +8 dev (i32), +12 l2_refcnt (bits 0..28) | l2_need_restore (bit 29) | l2_need_reset (bit 30),
+;;; +16 entry list (u64), +24 count (i32), +28 held (lo16) | owners (hi16) (u32), +32 bytes (i64),
+;;; +40 l2_prev_limit (u64), +48 l2_cur_limit (u64, always driver-confirmed), +56 spare record list (u64).
+;;; Note on L2 limit synchronization: CUDA's cuCtxGetLimit / cuCtxSetLimit pair is non-atomic, so external callers that
+;;; mutate CU_LIMIT_PERSISTING_L2_CACHE_SIZE must serialize those calls with as_engine_create / as_engine_destroy (and
+;;; as_engine_* calls) on the same device; diagnostics use drain-no-l2! and never touch L2 limits.
 ;;; Entry / spare record: +0 next, +8 handle, +16 bytes, +24 kind. A reserved record is allocated as calloc(4, 8) (four
 ;;; 8-byte words), a shape no other allocation of the library uses (the M40 mock tells reservations apart by it).
 
 (module as_quar
   (import as_cuda_ffi :as cu)
   (export alloc! host-alloc! stream-new! event-new! unreserve! free-q! free-host! stream-del! event-del!
-          drain! release-ref! reserve-dev! release-dev! retained-bytes)
+          graph-reserve! graph-exec-del! graph-del! l2-acquire! l2-rollback! l2-release!
+          drain! drain-no-l2! release-ref! reserve-dev! release-dev! retained-bytes)
 
   ;; Registry offset of the 512 device buckets (8 B chain heads each) and the bucket mask (ordinal & 511).
   (def- R_BUCKETS () -> i64 0)
@@ -75,7 +81,10 @@
   (def- R_FREE_NODE () -> i64 4112)
   ;; Registry offset of the pool-initialised flag.
   (def- R_INIT () -> i64 4120)
-  ;; Emergency pools: 8 x 64 B headers at +4160, 110 x 32 B entries at +4672 (the entry pool ends at the 8192 B buffer end).
+  ;; Emergency pools: 8 x 64 B headers at +4160, 110 x 32 B entries at +4672 (ends at 8192 B).
+  ;; Header fields (64 B): +0 next(u64), +8 dev(i32), +12 l2_refcnt(i32), +16 entries(u64),
+  ;; +24 count(i32), +28 held_owners(u32: low16 held, hi16 owners), +32 bytes(i64),
+  ;; +40 l2_prev_limit(u64), +48 l2_cur_limit(u64), +56 spares(u64).
   (def- R_HDR_POOL () -> i64 4160)
   (def- R_NODE_POOL () -> i64 4672)
   (def- HDR_BYTES () -> i64 64)
@@ -87,11 +96,15 @@
   (def- CU_INVALID_VALUE () -> i64 1)
   (def- CU_INVALID_HANDLE () -> i64 400)
   (def- CU_NOT_FOUND () -> i64 500)
-  ;; Entry kinds: device memory, pinned host memory, stream, event.
+  ;; Entry kinds: device memory, pinned host memory, stream, event, graph exec, graph template.
   (def- K_DEV () -> i64 0)
   (def- K_HOST () -> i64 1)
   (def- K_STREAM () -> i64 2)
   (def- K_EVENT () -> i64 3)
+  ;; Entry kind tag for quarantined CUgraphExec handles.
+  (def- K_GRAPH_EXEC () -> i64 4)
+  ;; Entry kind tag for quarantined CUgraph template handles.
+  (def- K_GRAPH () -> i64 5)
   (def- CU_OOM () -> i64 2)
 
   ;; Takes the registry mutex with cancellation masked first; returns the old cancel state for unlock!.
@@ -150,10 +163,23 @@
     (let ((m (cu/c-calloc 1 sz)))
       (if (= m 0) (pool-take! buf head) m)))
 
+  ;; Reads the low 16-bit held primary-context refcount from packed header field +28.
+  (def- hdr-held ((h int)) -> i64 !ffi (fxand (ffi-read-i32 h 28) 65535))
+  ;; Reads the high 16-bit owner reservation count from packed header field +28.
+  (def- hdr-owners ((h int)) -> i64 !ffi (fxand (fxshr (ffi-read-i32 h 28) 16) 65535))
+  ;; Writes the low 16-bit held primary-context refcount in packed header field +28 (clamped/saturated to [0, 65535]).
+  (def- hdr-set-held! ((h int) (v i64)) -> i64 !ffi
+    (let ((c (cond ((fx< v 0) 0) ((fx> v 65535) 65535) (t v))))
+      (progn (ffi-write-i32 h 28 (fxor c (fxshl (hdr-owners h) 16))) 0)))
+  ;; Writes the high 16-bit owner reservation count in packed header field +28 (clamped to [0, 65535]).
+  (def- hdr-set-owners! ((h int) (v i64)) -> i64 !ffi
+    (let ((c (cond ((fx< v 0) 0) ((fx> v 65535) 65535) (t v))))
+      (progn (ffi-write-i32 h 28 (fxor (hdr-held h) (fxshl c 16))) 0)))
+
   ;; The header of device dev in the bucket chain starting at h (0 when none).
   (def- find-in ((h int) (dev i64)) -> int !ffi
     (cond ((= h 0) 0)
-          ((fx= (ffi-read-i64-fx h 8) dev) h)
+          ((fx= (ffi-read-i32 h 8) dev) h)
           (t (find-in (ffi-read-u64 h 0) dev))))
 
   ;; The header of device dev (0 when none): ONE bucket read, then the (normally empty) chain of colliding ordinals.
@@ -170,9 +196,9 @@
           (if (= n 0) 0
             (progn
               (ffi-write-u64 n 0 (ffi-read-u64 buf b))
-              (ffi-write-i64 n 8 dev)
-              (ffi-write-u64 n 16 0) (ffi-write-i64 n 24 0) (ffi-write-i64 n 32 0)
-              (ffi-write-i64 n 40 0) (ffi-write-i64 n 48 0) (ffi-write-u64 n 56 0)
+              (ffi-write-i32 n 8 dev) (ffi-write-i32 n 12 0)
+              (ffi-write-u64 n 16 0) (ffi-write-i32 n 24 0) (ffi-write-i32 n 28 0) (ffi-write-i64 n 32 0)
+              (ffi-write-u64 n 40 0) (ffi-write-u64 n 48 0) (ffi-write-u64 n 56 0)
               (ffi-write-u64 buf b n)
               n))))))
 
@@ -199,36 +225,93 @@
       (if (= n 0) 0
         (progn (ffi-write-u64 h 56 (ffi-read-u64 n 0)) n))))
 
-  ;; Drops header h (and its spare records) once it holds no entry, no context reference and no owner reservation.
+  ;; Bitmask for the 29-bit L2 persistence refcount in header field +12.
+  (def- L2_REF_MASK () -> i64 536870911)
+  ;; Bit 29 pending flag: cuCtxSetLimit(..., orig) restore is owed (cleared immediately if external caller mutates limit).
+  (def- L2_RESTORE_BIT () -> i64 536870912)
+  ;; Bit 30 pending flag: cuCtxResetPersistingL2Cache() is owed (never set by rollback paths).
+  (def- L2_RESET_BIT () -> i64 1073741824)
+  ;; Reads the active L2 persistence refcount from header field +12.
+  (def- hdr-l2-refs ((h int)) -> i64 !ffi (fxand (ffi-read-i32 h 12) (L2_REF_MASK)))
+  ;; True iff header field +12 carries the pending L2 limit restore flag (bit 29).
+  (def- hdr-l2-restore? ((h int)) -> bool !ffi (not (fx= (fxand (ffi-read-i32 h 12) (L2_RESTORE_BIT)) 0)))
+  ;; True iff header field +12 carries the pending L2 cache reset flag (bit 30).
+  (def- hdr-l2-reset? ((h int)) -> bool !ffi (not (fx= (fxand (ffi-read-i32 h 12) (L2_RESET_BIT)) 0)))
+  ;; True iff header field +12 has either a pending L2 limit restore or a pending L2 cache reset.
+  (def- hdr-l2-pending? ((h int)) -> bool !ffi (or (hdr-l2-restore? h) (hdr-l2-reset? h)))
+  ;; Writes packed L2 refcount, need-restore (bit 29), and need-reset (bit 30) into header field +12.
+  (def- hdr-set-l2! ((h int) (refs i64) (need-restore bool) (need-reset bool)) -> i64 !ffi
+    (ffi-write-i32 h 12
+      (fxor (fxand refs (L2_REF_MASK))
+            (fxor (if need-restore (L2_RESTORE_BIT) 0)
+                  (if need-reset (L2_RESET_BIT) 0))))
+    0)
+
+  ;; Retries pending L2 limit restore (bit 29) and/or cache reset (bit 30) when refs == 0 and dev's primary context is
+  ;; current. If bit 29 is set and live != applied (external caller mutated limit), IMMEDIATELY clears bit 29 and zeros
+  ;; saved limits even if a subsequent cache reset fails, so future drains never clobber a later caller limit.
+  (def- l2-try-restore! ((scr int) (h int)) -> i64 !ffi
+    (if (and (fx= (hdr-l2-refs h) 0) (hdr-l2-pending? h))
+      (let* ((nr (hdr-l2-restore? h))
+             (nz (hdr-l2-reset? h))
+             (gr (if nr (cu/cu-ctx-get-limit scr (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE)) (cons 0 0)))
+             (g-ok (and nr (fx= (car gr) 0)))
+             (ext? (and g-ok (not (= (cdr gr) (ffi-read-u64 h 48)))))
+             (do-set (and g-ok (not ext?)))
+             (prev (if do-set (ffi-read-u64 h 40) 0)))
+        (if ext?
+          (progn
+            (ffi-write-u64 h 40 0)
+            (ffi-write-u64 h 48 0)
+            (hdr-set-l2! h 0 nil nz))
+          nil)
+        (let* ((r0 (if nz (cu/cu-ctx-reset-l2) 0))
+               (nz2 (and nz (not (fx= r0 0))))
+               (sr (if do-set (cu/cu-ctx-set-limit (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE) prev) 0))
+               (nr2 (cond ((not nr) nil) (ext? nil) ((not g-ok) t) (t (not (fx= sr 0))))))
+          (if (and do-set (fx= sr 0))
+            (progn (ffi-write-u64 h 40 0) (ffi-write-u64 h 48 0))
+            nil)
+          (hdr-set-l2! h 0 nr2 nz2)
+          (if (or nr2 nz2) -1 0)))
+      0))
+
+  ;; Drops header h (and its spare records) once it holds no entry, no context reference, no owner, no L2 ref,
+  ;; and no pending L2 restore or reset (h+12 == 0 guarantees refs == 0, need-restore == 0, and need-reset == 0).
   (def- reap! ((buf int) (h int)) -> i64 !ffi
-    (if (and (fx= (ffi-read-i64-fx h 24) 0) (fx= (ffi-read-i64-fx h 40) 0) (fx= (ffi-read-i64-fx h 48) 0))
-      (let ((b (bucket-off (ffi-read-i64-fx h 8))))
+    (if (and (fx= (ffi-read-i32 h 24) 0) (fx= (ffi-read-i32 h 28) 0) (fx= (ffi-read-i32 h 12) 0))
+      (let ((b (bucket-off (ffi-read-i32 h 8))))
         (spare-free! buf (ffi-read-u64 h 56))
         (unlink-hdr! buf b 0 (ffi-read-u64 buf b) h))
       0))
 
-  ;; Reconciles the primary-context references the quarantine owns for header h's device with its entries: one while count
-  ;; > 0, none otherwise. One missing reference is retained, surplus references (a transferred or failed owner release,
-  ;; or a drained queue) are released one by one. A retain / release that FAILS leaves `held` unchanged, so the
-  ;; transition is retried by the next push / drain and is never forgotten.
+  ;; True when header h must keep a primary-context reference pinned (either retained entries or a pending L2
+  ;; restore/reset with no remaining live L2-owning engine).
+  (def- hdr-need-ctx? ((h int)) -> bool !ffi
+    (or (fx> (ffi-read-i32 h 24) 0) (and (fx= (hdr-l2-refs h) 0) (hdr-l2-pending? h))))
+
+  ;; Reconciles the primary-context references the quarantine owns for header h's device with its retained work: one
+  ;; while count > 0 or an unowned sticky L2 restore is pending, none otherwise. One missing reference is retained,
+  ;; surplus references (a transferred or failed owner release, or a drained queue) are released one by one. A retain /
+  ;; release that FAILS leaves `held` unchanged, so the transition is retried by the next push / drain.
   (def- settle! ((scr int) (h int)) -> i64 !ffi
-    (let ((dev (ffi-read-i64-fx h 8))
-          (want (if (fx> (ffi-read-i64-fx h 24) 0) 1 0))
-          (held (ffi-read-i64-fx h 40)))
+    (let ((dev (ffi-read-i32 h 8))
+          (want (if (hdr-need-ctx? h) 1 0))
+          (held (hdr-held h)))
       (cond
         ((fx< held want)
          (progn
-           (if (fx= (car (cu/cu-prim-retain scr dev)) 0) (ffi-write-i64 h 40 (fx+ held 1)) nil)
+           (if (fx= (car (cu/cu-prim-retain scr dev)) 0) (hdr-set-held! h (fx+ held 1)) nil)
            0))
         ((fx> held want)
          (if (fx= (cu/cu-prim-release dev) 0)
-           (progn (ffi-write-i64 h 40 (fx- held 1)) (settle! scr h))
+           (progn (hdr-set-held! h (fx- held 1)) (settle! scr h))
            0))
         (t 0))))
 
   ;; Records one failed release of the kind-tagged handle (p, bytes) of device dev under the registry lock: header + entry
   ;; + accounted device bytes (kind 0 only) + the device's context reference. The header and the entry record were RESERVED
-  ;; at allocation time (spare list), so a reserved caller allocates nothing here. An unreserved caller falls back to the
+  ;; at creation time (spare list), so a reserved caller allocates nothing here. An unreserved caller falls back to the
   ;; heap, then the emergency pool; with no header record at all the device is pinned for good instead, with a header but
   ;; no entry record the entry is counted without a node (its bytes stay accounted, the device stays pinned).
   (def- push! ((scr int) (dev i64) (p int) (bytes i64) (kind i64)) -> i64 !ffi
@@ -242,7 +325,7 @@
           (progn (cu/cu-prim-retain scr dev) 0)
           (let* ((s (spare-take! h))
                  (n (if (= s 0) (rec-alloc! buf (NODE_BYTES) (R_FREE_NODE)) s)))
-            (ffi-write-i64 h 24 (fx+ (ffi-read-i64-fx h 24) 1))
+            (ffi-write-i32 h 24 (fx+ (ffi-read-i32 h 24) 1))
             (ffi-write-i64 h 32 (fx+ (ffi-read-i64-fx h 32) db))
             (if (= n 0) nil
               (progn
@@ -270,7 +353,8 @@
            (buf (cu/reg-buf)))
       (init! buf)
       (let* ((h (hdr-get! buf dev nil))
-             (rc (if (= h 0) -1 (progn (ffi-write-i64 h 48 (fx+ (ffi-read-i64-fx h 48) 1)) 0))))
+             (rc (if (or (= h 0) (fx>= (hdr-owners h) 65535)) -1
+                   (progn (hdr-set-owners! h (fx+ (hdr-owners h) 1)) 0))))
         (unlock! old)
         rc)))
 
@@ -282,7 +366,7 @@
            (h (find-hdr buf dev)))
       (if (= h 0) nil
         (progn
-          (if (fx> (ffi-read-i64-fx h 48) 0) (ffi-write-i64 h 48 (fx- (ffi-read-i64-fx h 48) 1)) nil)
+          (if (fx> (hdr-owners h) 0) (hdr-set-owners! h (fx- (hdr-owners h) 1)) nil)
           (reap! buf h)))
       (unlock! old)
       0))
@@ -349,10 +433,12 @@
            (if (fx= k 1) (progn (unreserve! dev) 0)
              (progn (push! scr dev p (if (fx= (car r) 0) (fxmax known (cdr (cdr r))) known) (K_DEV)) 1))))))
 
-  ;; One driver release of the non-device handle p of kind (pinned host, stream, event); returns its rc.
+  ;; One driver release of the non-device handle p of kind (pinned host, stream, event, graph exec, graph); returns rc.
   (def- destroy-h ((kind i64) (p int)) -> i64 !ffi
     (cond ((fx= kind (K_HOST)) (cu/cu-host-free p))
           ((fx= kind (K_STREAM)) (cu/cu-stream-del p))
+          ((fx= kind (K_GRAPH_EXEC)) (cu/cu-graph-exec-destroy p))
+          ((fx= kind (K_GRAPH)) (cu/cu-graph-destroy p))
           (t (cu/cu-ev-del p))))
 
   ;; True iff the release rc ends the life of a non-device handle of kind: success, or a handle the driver no longer knows
@@ -378,6 +464,152 @@
   ;; Checked cuEventDestroy of event ev of device dev (see release-h!).
   (def event-del! ((scr int) (dev i64) (ev int)) -> i64 !ffi (release-h! scr dev (K_EVENT) ev 0))
 
+  ;; Pre-reserves one 32 B quarantine record on device dev before creating a CUgraph or CUgraphExec handle
+  ;; (heap only; returns 0 on success or -1 on OOM so callers fall back before creating un-quarantinable handles).
+  (def graph-reserve! ((dev i64)) -> i64 !ffi (reserve-node! dev))
+
+  ;; Checked cuGraphExecDestroy of pre-reserved ge on device dev; returns its spare on success or quarantines zero-alloc.
+  (def graph-exec-del! ((scr int) (dev i64) (ge int)) -> i64 !ffi (release-h! scr dev (K_GRAPH_EXEC) ge 0))
+
+  ;; Checked cuGraphDestroy of pre-reserved g on device dev; returns its spare on success or quarantines zero-alloc.
+  (def graph-del! ((scr int) (dev i64) (g int)) -> i64 !ffi (release-h! scr dev (K_GRAPH) g 0))
+
+  ;; First-ref L2 persistence acquire helper (refs == 0): queries live driver limit, abandons any stale pending restore
+  ;; if an external caller mutated the limit, retries any deferred reset, raises monotonically if needed, and rolls back
+  ;; immediately to prev if post-set cuCtxGetLimit readback fails (never recording an unconfirmed limit in h+48).
+  (def- l2-acquire-first! ((buf int) (h int) (scr int) (target i64) (nr bool) (nz bool)) -> (pair i64 int) !ffi
+    (let* ((nz2 (if nz (not (fx= (cu/cu-ctx-reset-l2) 0)) nil))
+           (gr (cu/cu-ctx-get-limit scr (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE))))
+      (if (not (fx= (car gr) 0))
+        (progn (hdr-set-l2! h 0 nr nz2) (settle! scr h) (reap! buf h) (cons (car gr) 0))
+        (let* ((live (cdr gr))
+               (applied (ffi-read-u64 h 48))
+               (ext? (and nr (not (= live applied))))
+               (eff-nr (and nr (not ext?)))
+               (prev (if eff-nr (ffi-read-u64 h 40) live))
+               (want (if (> target live) target live))
+               (raised (> want live))
+               (sr (if raised (cu/cu-ctx-set-limit (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE) want) 0)))
+          (if (not (fx= sr 0))
+            (progn
+              (if ext? (progn (ffi-write-u64 h 40 0) (ffi-write-u64 h 48 0)) nil)
+              (hdr-set-l2! h 0 eff-nr nz2)
+              (settle! scr h)
+              (reap! buf h)
+              (cons sr 0))
+            (let ((gr2 (if raised
+                         (cu/cu-ctx-get-limit scr (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE))
+                         (cons 0 live))))
+              (if (not (fx= (car gr2) 0))
+                (let ((rb (cu/cu-ctx-set-limit (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE) prev)))
+                  (if (or ext? (and eff-nr (fx= rb 0)))
+                    (progn (ffi-write-u64 h 40 0) (ffi-write-u64 h 48 0))
+                    nil)
+                  (hdr-set-l2! h 0 (and eff-nr (not (fx= rb 0))) nz2)
+                  (settle! scr h)
+                  (reap! buf h)
+                  (cons (car gr2) 0))
+                (let ((eff (cdr gr2)))
+                  (ffi-write-u64 h 40 prev)
+                  (ffi-write-u64 h 48 eff)
+                  (hdr-set-l2! h 1 (or eff-nr raised) nz2)
+                  (settle! scr h)
+                  (cons 0 eff)))))))))
+
+  ;; Sibling-ref L2 persistence acquire helper (refs > 0): ALWAYS re-reads live cuCtxGetLimit (even when nr is true).
+  ;; If an external caller changed the limit (live != applied while nr), discards stale restore ownership immediately.
+  ;; If post-set cuCtxGetLimit readback fails after raising, rolls back immediately to live and declines this ref so
+  ;; h+48 always holds a confirmed driver-reported limit and existing siblings' state stays intact.
+  (def- l2-acquire-more! ((h int) (scr int) (target i64) (refs i64) (nr bool) (nz bool)) -> (pair i64 int) !ffi
+    (if (fx>= refs (L2_REF_MASK))
+      (cons -1 0)
+      (let ((cur-r (cu/cu-ctx-get-limit scr (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE))))
+        (if (not (fx= (car cur-r) 0))
+          (cons (car cur-r) 0)
+          (let* ((live (cdr cur-r))
+                 (applied (ffi-read-u64 h 48))
+                 (ext? (and nr (not (= live applied))))
+                 (eff-nr (and nr (not ext?)))
+                 (want (if (> target live) target live))
+                 (raised (> want live))
+                 (sr (if raised (cu/cu-ctx-set-limit (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE) want) 0)))
+            (if (not (fx= sr 0))
+              (progn
+                (if ext? (progn (ffi-write-u64 h 40 0) (ffi-write-u64 h 48 0) (hdr-set-l2! h refs nil nz)) nil)
+                (cons sr 0))
+              (let ((gr2 (if raised
+                           (cu/cu-ctx-get-limit scr (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE))
+                           (cons 0 live))))
+                (if (not (fx= (car gr2) 0))
+                  (progn
+                    (cu/cu-ctx-set-limit (cu/CU_LIMIT_PERSISTING_L2_CACHE_SIZE) live)
+                    (if ext? (progn (ffi-write-u64 h 40 0) (ffi-write-u64 h 48 0) (hdr-set-l2! h refs nil nz)) nil)
+                    (cons (car gr2) 0))
+                  (let ((eff (cdr gr2)))
+                    (cond
+                      (raised (if eff-nr nil (ffi-write-u64 h 40 live)))
+                      (ext? (ffi-write-u64 h 40 live))
+                      (t nil))
+                    (ffi-write-u64 h 48 eff)
+                    (hdr-set-l2! h (fx+ refs 1) (or eff-nr raised) nz)
+                    (cons 0 eff))))))))))
+
+  ;; Refcounted per-device persisting L2 cache limit acquisition (dev's primary context MUST be current).
+  ;; Returns (rc . effective_set_aside_bytes).
+  (def l2-acquire! ((scr int) (dev i64) (target i64)) -> (pair i64 int) !ffi
+    (if (fx<= target 0) (cons -1 0)
+      (let* ((old (lock!))
+             (buf (cu/reg-buf)))
+        (init! buf)
+        (let* ((h (hdr-get! buf dev t))
+               (res (if (= h 0) (cons -1 0)
+                      (let ((refs (hdr-l2-refs h))
+                            (nr (hdr-l2-restore? h))
+                            (nz (hdr-l2-reset? h)))
+                        (if (fx= refs 0)
+                          (l2-acquire-first! buf h scr target nr nz)
+                          (l2-acquire-more! h scr target refs nr nz))))))
+          (unlock! old)
+          res))))
+
+  ;; Drops one persisting L2 refcount on dev (reset-cache? is nil for rollback, t for release):
+  ;;   - refs > 1: preserves high-water limit/restore state and merges need-reset = (or nz reset-cache?) so a
+  ;;     releasing engine's cache-reset obligation survives for the final 1 -> 0 drop (even if the last ref rolls back).
+  ;;   - refs == 1: combines need-reset = (or nz reset-cache?); rollback adds no new cache-reset obligation (so a solo
+  ;;     deferred rollback retries ONLY cuCtxSetLimit with 0 cache resets), while any previously owed reset still runs.
+  (def- l2-drop-ref! ((scr int) (dev i64) (reset-cache? bool)) -> i64 !ffi
+    (let* ((old (lock!))
+           (buf (cu/reg-buf))
+           (h (find-hdr buf dev)))
+      (if (= h 0) nil
+        (let ((refs (hdr-l2-refs h))
+              (nr (hdr-l2-restore? h))
+              (nz (hdr-l2-reset? h)))
+          (cond
+            ((fx> refs 1) (hdr-set-l2! h (fx- refs 1) nr (or nz reset-cache?)))
+            ((fx= refs 1)
+             (let ((nz2 (or nz reset-cache?)))
+               (if (or nr nz2)
+                 (progn
+                   (hdr-set-l2! h 0 nr nz2)
+                   (l2-try-restore! scr h)
+                   (reap! buf h))
+                 (progn
+                   (hdr-set-l2! h 0 nil nil)
+                   (ffi-write-u64 h 40 0)
+                   (ffi-write-u64 h 48 0)
+                   (reap! buf h)))))
+            (t nil))))
+      (unlock! old)
+      0))
+
+  ;; Rolls back a failed stream-window setup after l2-acquire! succeeded: creates no new cache-reset obligation and never
+  ;; lowers below live siblings; dropping the final ref (1 -> 0) still honors any reset previously owed by a released sibling.
+  (def l2-rollback! ((scr int) (dev i64)) -> i64 !ffi (l2-drop-ref! scr dev nil))
+
+  ;; Refcounted per-device persisting L2 limit release on engine teardown.
+  (def l2-release! ((scr int) (dev i64)) -> i64 !ffi (l2-drop-ref! scr dev t))
+
   ;; Retries the release of entry n once: kind 0 = a device allocation (dropped without a free when the driver no longer
   ;; knows it, freed when it is live, kept with NO cuMemFree for an unknown state), other kinds = the handle's destroy call.
   ;; True iff the entry is done.
@@ -398,54 +630,61 @@
         (if (entry-done? scr n)
           (progn
             (if (= prev 0) (ffi-write-u64 h 16 nx) (ffi-write-u64 prev 0 nx))
-            (ffi-write-i64 h 24 (fx- (ffi-read-i64-fx h 24) 1))
+            (ffi-write-i32 h 24 (fx- (ffi-read-i32 h 24) 1))
             (ffi-write-i64 h 32 (fx- (ffi-read-i64-fx h 32) db))
             (ffi-write-i64 buf (R_BYTES) (fx- (ffi-read-i64-fx buf (R_BYTES)) db))
             (give! buf (R_FREE_NODE) n)
             (drain-walk! scr buf h prev nx))
           (drain-walk! scr buf h n nx)))))
 
-  ;; Retries one device: reconcile the context references, retry every entry, reconcile again (the last drained entry
-  ;; releases the quarantine's reference), drop the header when nothing is left. Returns the entries still retained.
-  (def- drain-hdr! ((scr int) (buf int) (h int)) -> i64 !ffi
+  ;; Retries one device: reconcile the context references, retry every entry, optionally retry pending L2 restore/reset
+  ;; (when drain-l2? is true and dev's primary context is current), reconcile again, and drop the header when empty.
+  (def- drain-hdr! ((scr int) (buf int) (h int) (drain-l2? bool)) -> i64 !ffi
     (progn
       (settle! scr h)
       (drain-walk! scr buf h 0 (ffi-read-u64 h 16))
+      (if drain-l2? (l2-try-restore! scr h) nil)
       (settle! scr h)
-      (let ((left (ffi-read-i64-fx h 24)))
+      (let ((left (ffi-read-i32 h 24)))
         (reap! buf h)
         left)))
 
-  ;; Retries every retained allocation of device dev (scr = 16 B driver scratch). PRECONDITION: the caller holds its own
-  ;; reference on dev's primary context and that context is current (cuMemFree needs it). Only dev's own header and
-  ;; entries are touched: a device with nothing retained returns 0 after ONE bucket lookup, without walking any other
-  ;; device's header or entry. Returns the number of dev entries still retained (0 = nothing orphaned).
-  (def drain! ((scr int) (dev i64)) -> i64 !ffi
+  ;; Shared device-drain implementation with explicit drain-l2? toggle (t for engine create/destroy, nil for diagnostics).
+  (def- drain-dev! ((scr int) (dev i64) (drain-l2? bool)) -> i64 !ffi
     (let* ((old (lock!))
            (buf (cu/reg-buf))
            (h (find-hdr buf dev))
-           (left (if (= h 0) 0 (drain-hdr! scr buf h))))
+           (left (if (= h 0) 0 (drain-hdr! scr buf h drain-l2?))))
       (unlock! old)
       left))
 
+  ;; Retries every retained allocation and pending L2 restore/reset of device dev (scr = 16 B driver scratch).
+  ;; PRECONDITION: caller holds its own reference on dev's primary context and that context is current.
+  (def drain! ((scr int) (dev i64)) -> i64 !ffi (drain-dev! scr dev t))
+
+  ;; Retries retained allocations and handles of device dev WITHOUT touching persisting L2 cache limits (diagnostics).
+  (def drain-no-l2! ((scr int) (dev i64)) -> i64 !ffi (drain-dev! scr dev nil))
+
   ;; The owner (engine / diagnostic session) is done with ITS primary-context reference of device dev. When the
-  ;; quarantine holds entries of dev but could not retain a reference of its own, the owner's reference is ADOPTED (not
-  ;; released), so the retained allocations are never left without a live context. Otherwise the reference is released;
-  ;; a release the driver rejects is recorded as a pending release of the device header (retried by every later drain,
-  ;; even with an empty queue) and the rc is returned. The owner's reservation keeps that header alive, so the pending
-  ;; release needs no allocation either.
+  ;; quarantine holds entries of dev OR an unowned sticky L2 restore is pending and it has no reference of its own yet,
+  ;; the owner's reference is ADOPTED (not released), so retained allocations and the original context's L2 state stay
+  ;; alive until drain! completes. Otherwise the reference is released; a release the driver rejects is recorded as a
+  ;; pending release of the device header (retried by every later drain, even with an empty queue) and the rc is
+  ;; returned. The owner's reservation keeps that header alive, so the pending release needs no allocation either.
   (def release-ref! ((dev i64)) -> i64 !ffi
     (let* ((old (lock!))
            (buf (cu/reg-buf))
            (h (find-hdr buf dev))
-           (adopt (and (not (= h 0)) (fx> (ffi-read-i64-fx h 24) 0) (fx= (ffi-read-i64-fx h 40) 0)))
+           (adopt (and (not (= h 0)) (hdr-need-ctx? h) (fx= (hdr-held h) 0)))
            (rc (if adopt 0 (cu/cu-prim-release dev))))
       (init! buf)
       (cond
-        (adopt (ffi-write-i64 h 40 1))
+        (adopt (hdr-set-held! h 1))
         ((not (fx= rc 0))
          (let ((h2 (hdr-get! buf dev t)))
-           (if (= h2 0) nil (ffi-write-i64 h2 40 (fx+ (ffi-read-i64-fx h2 40) 1)))))
+           (if (= h2 0) nil
+             (let ((cur-h (hdr-held h2)))
+               (if (fx< cur-h 65535) (hdr-set-held! h2 (fx+ cur-h 1)) nil)))))
         (t nil))
       (unlock! old)
       rc))
