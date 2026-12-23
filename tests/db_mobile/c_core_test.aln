@@ -37,7 +37,8 @@
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
-;; Compile host_codec_native.aln and Typed Alien-S adm_{core,store,store_posix}_leaf_s.aln into wd once for all C11 links.
+;; Compile host_codec_native.aln plus Typed Alien-S adm_{core,store,store_posix}_leaf_s.aln and ext adm_core_s.aln
+;; into wd once for all C11 links.
 (def- build-host-codec-obj ((root str) (wd str)) -> (? str) (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
@@ -49,6 +50,8 @@
          (leaf-src (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
          (sleaf-src (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
          (pleaf-src (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln"))
+         (cs-obj (sh/path-join wd "adm_core_s.o"))
+         (cs-src (sh/path-join root "ext/db_mobile/core/adm_core_s.aln"))
          (rc (sh/exec-cmd (list alien-bin "--target" tgt "--strict-types" "--strict-c-abi"
                                 "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
                                 "--file" hc-src "--out-obj" hc-obj) ""))
@@ -63,10 +66,14 @@
          (rc4 (if (fx= (at rc3 0) 0)
                 (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--file" pleaf-src
                                    "--out-obj" (sh/path-join wd "adm_store_posix_leaf_s.o")) "")
-                rc3)))
-    (if (fx= (at rc4 0) 0)
+                rc3))
+         (rc5 (if (fx= (at rc4 0) 0)
+                (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" cs-src "--out-obj" cs-obj) "")
+                rc4)))
+    (if (fx= (at rc5 0) 0)
       hc-obj
-      (progn (print-err (cat "[FAIL] host_codec/adm_*_leaf_s compile: " (at rc4 2))) nil))))
+      (progn (print-err (cat "[FAIL] host_codec/adm_*_leaf_s/adm_core_s compile: " (at rc5 2))) nil))))
 
 ;; Compile one Pure-Alien test suite .aln file to a native object file in wd.
 (def- compile-suite-obj ((root str) (wd str) (name str) (aln-rel str)) -> (? str) (!io !fs-ro !exec)
@@ -118,7 +125,8 @@
                            (append unit-srcs
                                    (list hc-obj (sh/path-join wd "adm_core_leaf_s.o")
                                          (sh/path-join wd "adm_store_leaf_s.o")
-                                         (sh/path-join wd "adm_store_posix_leaf_s.o")))))
+                                         (sh/path-join wd "adm_store_posix_leaf_s.o")
+                                         (sh/path-join wd "adm_core_s.o")))))
              (base-fl (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                     "-DADM_NO_NATIVE_ENGINE" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                               (append init-fl extra-defs)))
@@ -154,8 +162,9 @@
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
                          (sh/path-join root "tests/db_mobile/c_core_integration_shim.c")
-                         int-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
-                                                                                  (sh/path-join wd "adm_store_posix_leaf_s.o")))
+                         int-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                         (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
+                         (sh/path-join wd "adm_core_s.o")))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_ENABLE_TEST_HOOKS"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
@@ -182,8 +191,9 @@
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
                          (sh/path-join root "tests/db_mobile/r2_mmap_whitebox_shim.c")
-                         wb-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
-                                                                                 (sh/path-join wd "adm_store_posix_leaf_s.o")))
+                         wb-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                         (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
+                         (sh/path-join wd "adm_core_s.o")))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append srcs (list "-pthread" "-lm" "-o" exe))))
@@ -222,8 +232,9 @@
                           (sh/path-join root "ext/db_mobile/core/adm_core.c")
                           (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
                           (sh/path-join root "tests/db_mobile/posix_fault_test.c") suite-obj
-                          core-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
-                                                                                         (sh/path-join wd "adm_store_posix_leaf_s.o")))
+                          core-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                          (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
+                          (sh/path-join wd "adm_core_s.o")))
              (base-fl (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL" "-DADM_TEST_WRAP_SYNC"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core"))))
@@ -361,8 +372,9 @@
              (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                         drv-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
-                                                                              (sh/path-join wd "adm_store_posix_leaf_s.o")))
+                         drv-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                         (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
+                         (sh/path-join wd "adm_core_s.o")))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
@@ -509,8 +521,9 @@
              (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                         drv-obj core-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
-                                                                                       (sh/path-join wd "adm_store_posix_leaf_s.o")))
+                         drv-obj core-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                         (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
+                         (sh/path-join wd "adm_core_s.o")))
              (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))
                           (append san-fl (append srcs (list "-pthread" "-lm" "-o" drv-exe)))))
@@ -686,8 +699,9 @@
          (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
          (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
          (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                     probe-c full-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
-                                                                                            (sh/path-join wd "adm_store_posix_leaf_s.o")))
+                     probe-c full-obj seal-obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                     (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
+                     (sh/path-join wd "adm_core_s.o")))
          (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                             "-DADM_HAS_SEAL" "-DADM_ENABLE_TEST_HOOKS"
                             (cat "-I" (sh/path-join root "ext/db_mobile/core"))
@@ -1620,7 +1634,9 @@
                                     (sh/path-join core-dir "adm_store_posix.c")
                                     (sh/path-join core-dir "adm_core.c")
                                     (sh/path-join wd "adm_core_leaf_s.o")
-                                    (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
+                                    (sh/path-join wd "adm_store_leaf_s.o")
+                                    (sh/path-join wd "adm_store_posix_leaf_s.o")
+                                    (sh/path-join wd "adm_core_s.o")
                                     (sh/path-join wd "host_codec_native.o")
                                     "-lpthread" "-o" so) "")))
         (if (not (fx= (at rc 0) 0))
@@ -1633,7 +1649,8 @@
             (if (or (not (fx= (at rr 0) 0)) (not (fx= (at rd 0) 0)) has-plt has-dyn)
               (progn (print-err (cat "[FAIL] adm_leaf_s .so visibility leak: plt="
                                      (if has-plt "1" "0") " dynsym=" (if has-dyn "1" "0"))) 1)
-              (progn (print "[PASS] adm_{core,store,store_posix}_leaf_s .so hidden visibility (0 JUMP_SLOT, 0 .dynsym adm_s_*/adm_sp_s_*)")
+              (progn (print (cat "[PASS] adm_{core,store,store_posix}_leaf_s + adm_core_s .so hidden visibility"
+                                 " (0 JUMP_SLOT, 0 .dynsym adm_s_*/adm_sp_s_*)"))
                      0))))))))
 
 ;; Build part 1 of C11 whitebox check for Wave 6A R3/R4 (ADRS modes 1/2/3, bounded strnlen, and mock R1 vector reopen).
@@ -1726,7 +1743,9 @@
                                 (sh/path-join core-dir "adm_store_posix.c")
                                 (sh/path-join wd "profile_full_native.o")
                                 (sh/path-join wd "adm_core_leaf_s.o")
-                                (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
+                                (sh/path-join wd "adm_store_leaf_s.o")
+                                (sh/path-join wd "adm_store_posix_leaf_s.o")
+                                (sh/path-join wd "adm_core_s.o")
                                 (sh/path-join wd "host_codec_native.o")
                                 "-lpthread" "-lm" "-o" drv-exe) "")))
     (if (not (fx= (at rc 0) 0))
@@ -1745,6 +1764,8 @@
          (shdr (sh/path-join wd "adm_store_leaf_s.h"))
          (psrc (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln"))
          (phdr (sh/path-join wd "adm_store_posix_leaf_s.h"))
+         (csrc (sh/path-join root "ext/db_mobile/core/adm_core_s.aln"))
+         (cshdr (sh/path-join wd "adm_core_s.h"))
          (specs (list (vec "x86-64-linux" nil 62 0)
                       (vec "aarch64-linux" nil 183 0)
                       (vec "aarch64-linux-android" (list "--android-api" "28") 183 0)
@@ -1755,17 +1776,26 @@
          (r1 (run-leaf-s-specs alien-bin src wd hdr "core_" specs t))
          (r1b (if (fx= r1 0) (run-leaf-s-specs alien-bin ssrc wd shdr "store_" specs t) r1))
          (r1c (if (fx= r1b 0) (run-leaf-s-specs alien-bin psrc wd phdr "posix_" specs t) r1b))
-         (r2 (if (fx= r1c 0)
+         (r1d (if (fx= r1c 0) (run-leaf-s-specs alien-bin csrc wd cshdr "cs_" specs t) r1c))
+         (r2 (if (fx= r1d 0)
                (let ((rc (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) ""))
                      (rc2 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" shdr) ""))
                      (rc3 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" phdr) "")))
                  (if (and (fx= (at rc 0) 0) (fx= (at rc2 0) 0) (fx= (at rc3 0) 0)) 0
                    (progn (print-err (cat "[FAIL] adm_*_leaf_s --emit-header: " (cat (at rc 2) (at rc2 2) (at rc3 2)))) 1)))
-               r1c))
-         (r3 (if (fx= r2 0) (run-leaf-s-unit-check root wd cc hdr shdr) r2))
-         (r4 (if (fx= r3 0) (run-leaf-s-so-vis-check root wd cc) r3)))
+               r1d))
+         (r2b (if (fx= r2 0)
+                (let ((rc3 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c"
+                                              cshdr) "")))
+                  (if (fx= (at rc3 0) 0) 0 (progn (print-err (cat "[FAIL] adm_core_s --emit-header: " (at rc3 2))) 1)))
+                r2))
+         (r3 (if (fx= r2b 0) (run-leaf-s-unit-check root wd cc hdr shdr) r2b))
+         (r3b (if (fx= r3 0) (run-core-s-diff-check root wd cc cshdr) r3))
+         (r4 (if (fx= r3b 0) (run-leaf-s-so-vis-check root wd cc) r3b)))
     (if (fx= r4 0)
-      (progn (print "[PASS] adm_{core,store,store_posix}_leaf_s 7-target ELF64+Mach-O64 (--verify-ir, 0 UND, 0 x18/x28, strict C99+C11 header compatibility)") 0)
+      (progn (print (cat "[PASS] adm_{core,store,store_posix}_leaf_s + adm_core_s 7-target ELF64+Mach-O64"
+                          " (--verify-ir, 0 UND, 0 x18/x28, strict C99+C11 header compatibility)"))
+             0)
       1)))
 
 ;; Iterate over 7-target spec list compiling and verifying each object file.
@@ -1785,6 +1815,153 @@
       (if ok
         (run-leaf-s-specs alien src wd hdr pfx (cdr xs) nil)
         (progn (print-err (cat "[FAIL] adm_leaf_s " pfx tgt ": " (at rc 2))) 1)))))
+
+;; Build part 1 of the C11 differential driver: reference Wave 6A pread ADRS loop vs Typed Alien-S adm_s_adrs_walk.
+(def- core-s-diff-src-a ((cshdr str)) -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n#include <errno.h>\n#include <stdbool.h>\n#include <stdint.h>\n"
+       "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
+       "#include \"" cshdr "\"\n#include \"adm_leaf_s.h\"\n"
+       "static bool rd(int fd, uint8_t *b, size_t n, uint64_t off) {\n"
+       "  for (size_t d = 0u; d < n; ) { ssize_t r = pread(fd, b + d, n - d, (off_t)(off + d));\n"
+       "    if (r < 0 && errno == EINTR) continue;\n    if (r <= 0) return false;\n    d += (size_t)r; }\n"
+       "  return true;\n}\n"
+       "static bool ref_b(int fd, uint8_t *c, int64_t m, int64_t esz, int64_t mx, int64_t rem, int64_t cur,\n"
+       "                  int64_t *io, int ci, int fi, int64_t fa) {\n"
+       "  while (rem > 0) { int64_t b = rem > mx ? mx : rem; size_t bb = (size_t)(b * esz); io[ci] = b;\n"
+       "    if (!rd(fd, c, bb, 80u + (uint64_t)cur) || adm_s_adrs_verify_step(m, c, (int64_t)bb, NULL, 0, io) != 1)\n"
+       "      return false;\n"
+       "    io[fi] = fa; cur += b * esz; rem -= b; }\n"
+       "  return true;\n}\n"
+       "static bool ref_full(int fd, uint64_t pl, uint8_t *c) {\n"
+       "  uint8_t h[24], s[8]; int64_t hs[3] = { (int64_t)pl, 0, 0 };\n"
+       "  if (!rd(fd, h, 24u, 80u) || !rd(fd, s, 8u, 104u) || adm_s_adrs_verify_step(0, h, 24, s, 8, hs) != 1)\n"
+       "    return false;\n"
+       "  int64_t d[6] = { 0, hs[2], (int64_t)pl, 0, 0, 0 };\n"
+       "  for (int64_t i = 0; i < hs[0]; i++) { uint8_t de[24]; d[2] = (int64_t)pl;\n"
+       "    if (!rd(fd, de, 24u, 80u + (uint64_t)hs[1] + (uint64_t)i * 24u) ||\n"
+       "        adm_s_adrs_verify_step(1, de, 24, NULL, 0, d) != 1) return false;\n"
+       "    int64_t pk[3] = { 0, 0, 0 }, of[5] = { d[5], d[5], 0, d[1], 1 };\n"
+       "    if (!ref_b(fd, c, 2, 8, 8192, d[2], d[3], pk, 1, 2, 1) ||\n"
+       "        !ref_b(fd, c, 3, 4, 16384, d[2] + 1, d[4], of, 2, 4, 0) || of[0] != d[1]) return false; }\n"
+       "  return d[1] == (int64_t)pl;\n}\n"
+       "static bool new_full(int fd, uint64_t pl, uint8_t *c) {\n"
+       "  int64_t ws[32] = { 0, (int64_t)pl }, rq[5] = { 0 }, rc = 1, k = 0;\n"
+       "  while ((k = adm_s_adrs_walk(ws, rc, rq)) == 1)\n"
+       "    rc = (rq[2] + rq[3] <= 65536 && rd(fd, c, (size_t)(rq[2] + rq[3]), (uint64_t)rq[1]) &&\n"
+       "          adm_s_adrs_verify_step(rq[0], c, rq[2], c + rq[2], rq[3], ws + rq[4]) == 1) ? 1 : 0;\n"
+       "  if (ws[0] != -1 || adm_s_adrs_walk(ws, 1, rq) != -1 || ws[0] != -1) abort();\n"
+       "  return k == 0;\n}\n"
+       "static uint64_t g_rs = 88172645463325252ull;\n"
+       "static uint64_t rnd(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 7; g_rs ^= g_rs << 17; return g_rs; }\n"
+       "static void w32(uint8_t *b, size_t o, uint32_t v) { memcpy(b + o, &v, 4); }\n"
+       "static void w64(uint8_t *b, size_t o, uint64_t v) { memcpy(b + o, &v, 8); }\n"))
+
+;; Build part 2 of the C11 differential driver: synthetic ADRS v2 builder, mutation sweep, and hc io parity.
+(def- core-s-diff-src-b () -> str
+  (cat "static size_t build(uint8_t *f, size_t cap, int nt, const uint32_t *nrs) {\n"
+       "  size_t sl = 14u + (size_t)(rnd() % 20u), ed = 24u + sl, er = ed + (size_t)nt * 24u, pos = er;\n"
+       "  uint8_t *p = f + 80; memset(f, 0, cap);\n"
+       "  w32(p, 0, 1397900353u); w32(p, 4, 2u); w32(p, 8, (uint32_t)nt); w32(p, 12, (uint32_t)ed);\n"
+       "  w32(p, 16, (uint32_t)er); w32(p, 20, (uint32_t)sl); w32(p, 24, 1129530433u); w32(p, 28, 1u);\n"
+       "  for (int t = 0; t < nt; t++) { uint32_t nr = nrs[t];\n"
+       "    size_t po = pos, oo = po + 8u * nr, ds = oo + 4u * (nr + 1u), eo = ds + 2u * nr + (size_t)(rnd() % 7u);\n"
+       "    uint8_t *de = p + ed + (size_t)t * 24u; int64_t pk = -1000 - (int64_t)(rnd() % 100u);\n"
+       "    w64(de, 0, (uint64_t)(t + 1) * 3u); w32(de, 8, nr); w32(de, 12, (uint32_t)po);\n"
+       "    w32(de, 16, (uint32_t)oo); w32(de, 20, (uint32_t)eo);\n"
+       "    for (uint32_t i = 0; i < nr; i++) { pk += 1 + (int64_t)(rnd() % 5u); w64(p, po + 8u * i, (uint64_t)pk); }\n"
+       "    uint32_t o = (uint32_t)ds;\n"
+       "    for (uint32_t i = 0; i <= nr; i++) { if (i > 0) o += (uint32_t)(rnd() % 3u);\n"
+       "      if (o > eo) o = (uint32_t)eo;\n"
+       "      w32(p, oo + 4u * i, i == 0 ? (uint32_t)ds : (i == nr ? (uint32_t)eo : o)); }\n"
+       "    pos = eo; }\n"
+       "  return pos;\n}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc < 2) return 2;\n"
+       "  size_t cap = (size_t)2u << 20; uint8_t *f = malloc(cap), *c = malloc(65536u);\n"
+       "  char path[4096]; snprintf(path, sizeof(path), \"%s/core_s_adrs.bin\", argv[1]);\n"
+       "  FILE *fp = fopen(path, \"w+b\"); int fd = fp ? fileno(fp) : -1; long valid = 0, hc_ok = 0;\n"
+       "  if (f == NULL || c == NULL || fd < 0) return 3;\n"
+       "  for (int it = 0; it < 900; it++) { int nt = 1 + (int)(rnd() % 3u); uint32_t nrs[3];\n"
+       "    for (int t = 0; t < 3; t++) { uint32_t s = (uint32_t)(rnd() % 6u);\n"
+       "      nrs[t] = s == 0 ? 0u : (s == 1 ? 8192u : (s == 2 ? 16383u + (uint32_t)(rnd() % 3u)\n"
+       "                                                     : (uint32_t)(rnd() % 40000u))); }\n"
+       "    size_t pl = build(f, cap, nt, nrs); int muts = (it % 3 == 0) ? 0 : 1 + (int)(rnd() % 3u);\n"
+       "    for (int m = 0; m < muts; m++) { size_t o = 80u + (size_t)(rnd() % (pl + 8u));\n"
+       "      f[o] ^= (uint8_t)(1u << (rnd() % 8u)); }\n"
+       "    uint64_t plv = (it % 17 == 5) ? pl + 1u : pl;\n"
+       "    if (ftruncate(fd, 0) != 0 || pwrite(fd, f, 80u + pl, 0) != (ssize_t)(80u + pl)) return 4;\n"
+       "    bool a = ref_full(fd, plv, c), b = new_full(fd, plv, c);\n"
+       "    if (a != b) {\n"
+       "      printf(\"[FAIL] core_s adrs walker diverged at it=%d (ref=%d new=%d)\\n\", it, a, b); return 5; }\n"
+       "    if (a) valid++; }\n"
+       "  for (int it = 0; it < 20000; it++) { uint8_t io[48]; int64_t v[6] = { 0 }, ab[4];\n"
+       "    for (int i = 0; i < 48; i++) io[i] = (uint8_t)rnd();\n"
+       "    int64_t m = (int64_t)(rnd() % 4u), ln = m == 0 ? 24 : (m == 1 ? 48 : (m == 2 ? 8 : 4));\n"
+       "    ab[0] = (int64_t)(rnd() % 1000u); ab[1] = (int64_t)(rnd() % 3u);\n"
+       "    ab[2] = (int64_t)(rnd() % 3u); ab[3] = (int64_t)(rnd() % 2u);\n"
+       "    int64_t pt; uint64_t pe; memcpy(&pt, io, 8); memcpy(&pe, io + 8, 8);\n"
+       "    int64_t want = (m == 1 && (pt < -(INT64_C(1) << 60) || pt > (INT64_C(1) << 60) - 1 ||\n"
+       "                               pe > (uint64_t)((INT64_C(1) << 60) - 1))) ? 0 : 1;\n"
+       "    int64_t got = adm_s_hc_adrs_io(0, m, io, ln, ab, v);\n"
+       "    if (got != want || (got == 1 && (v[3] != ab[2] || v[4] != ab[3] || (m == 0 && v[0] != ab[0]) ||\n"
+       "        (m == 2 && v[0] != (ab[2] == 0 ? 0 : (int64_t)(io[0] | (uint64_t)io[1] << 8 | (uint64_t)io[2] << 16 |\n"
+       "         (uint64_t)io[3] << 24 | (uint64_t)io[4] << 32 | (uint64_t)io[5] << 40 | (uint64_t)io[6] << 48 |\n"
+       "         (uint64_t)io[7] << 56)))))) { printf(\"[FAIL] core_s hc io load m=%d\\n\", (int)m); return 6; }\n"
+       "    if (got == 1) { uint8_t o2[48]; memcpy(o2, io, 48); v[0] = (int64_t)rnd(); v[1] = (int64_t)rnd();\n"
+       "      if (adm_s_hc_adrs_io(1, m, o2, ln, ab, v) != 1) return 7;\n"
+       "      int64_t w0; memcpy(&w0, o2, 8); uint32_t w3; memcpy(&w3, o2, 4);\n"
+       "      if ((m <= 1 && w0 != v[0]) || (m == 2 && ab[1] > 0 && w0 != v[0]) ||\n"
+       "          (m == 2 && ab[1] == 0 && memcmp(o2, io, 8)) ||\n"
+       "          (m == 3 && w3 != (uint32_t)v[0]) || memcmp(o2 + ln, io + ln, (size_t)(48 - ln))) return 8;\n"
+       "      hc_ok++; } }\n"
+       "  int64_t ws[32] = { 0 }, rq[5] = { 0 };\n"
+       "  if (adm_s_adrs_walk(NULL, 1, rq) != -1 || adm_s_adrs_walk(ws, 1, NULL) != -1 ||\n"
+       "      adm_s_hc_adrs_io(0, 4, f, 8, rq, ws) != 0) return 9;\n"
+       "  ws[0] = 4; if (adm_s_adrs_walk(ws, 1, rq) != -1) return 10;\n"
+       "  ws[0] = 3; if (adm_s_adrs_walk(ws, 0, rq) != -1) return 11;\n"
+       "  memset(ws, 0, sizeof(ws)); ws[0] = 7; ws[4] = -2;\n"
+       "  if (adm_s_adrs_walk(ws, 1, rq) != -1 || ws[0] != -1) return 13;\n"
+       "  uint8_t g[48]; int64_t ab[4] = { 5, 1, 1, 0 }, v[6] = { 1, 2, 3, 4, 5, 6 };\n"
+       "  memset(g, 165, sizeof(g));\n"
+       "  for (int64_t m = 0; m < 4; m++) { int64_t ln = m == 0 ? 24 : (m == 1 ? 48 : (m == 2 ? 8 : 4));\n"
+       "    for (int64_t d = 0; d < 2; d++)\n"
+       "      if (adm_s_hc_adrs_io(d, m, NULL, ln, ab, v) != 0 || adm_s_hc_adrs_io(d, m, g, ln - 1, ab, v) != 0 ||\n"
+       "          adm_s_hc_adrs_io(d, m, g, -1, ab, v) != 0 || adm_s_hc_adrs_io(d, m, g, ln, NULL, v) != 0 ||\n"
+       "          adm_s_hc_adrs_io(d, m, g, ln, ab, NULL) != 0) return 14;\n"
+       "    if (adm_s_hc_adrs_io(-1, m, g, ln, ab, v) != 0 || adm_s_hc_adrs_io(2, m, g, ln, ab, v) != 0) return 15; }\n"
+       "  for (size_t i = 0; i < sizeof(g); i++) if (g[i] != 165) return 16;\n"
+       "  if (v[0] != 1 || v[3] != 4 || v[5] != 6) return 17;\n"
+       "  fclose(fp); remove(path); free(f); free(c);\n"
+       "  printf(\"[PASS] adm_core_s differential (900 ADRS walker cases, %ld valid; %ld hc io round-trips)\\n\",\n"
+       "         valid, hc_ok);\n"
+       "  return (valid > 0 && hc_ok > 0) ? 0 : 12;\n}\n"))
+
+;; Compile and run the ASan/UBSan C11 differential driver for ext/db_mobile/core/adm_core_s.aln against adm_leaf_s.h.
+(def- run-core-s-diff-check ((root str) (wd str) (cc str) (cshdr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+         (drv-c (sh/path-join wd "core_s_diff_drv.c"))
+         (drv-exe (sh/path-join wd "core_s_diff_drv"))
+         (_w (write-file drv-c (cat (core-s-diff-src-a cshdr) (core-s-diff-src-b))))
+         (asan-fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (p-asan (sp/probe-sanitizer-flags asan-fl nil))
+         (_sk (if (not (eq (car p-asan) 'ok)) (print "[SKIP] core_s_diff_drv: ASan/UBSan runtime unavailable") nil))
+         (use-cc (if (eq (car p-asan) 'ok) (cdr p-asan) cc))
+         (san-fl (if (eq (car p-asan) 'ok) asan-fl nil))
+         (cmd (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir))
+                      (append san-fl (list drv-c (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_core_s.o")
+                                           "-o" drv-exe))))
+         (rc (sh/exec-cmd cmd "")))
+    (if (not (fx= (at rc 0) 0))
+      (progn (print-err (cat "[FAIL] core_s_diff_drv build: " (at rc 2))) 1)
+      (let* ((env (if (eq (car p-asan) 'ok)
+                    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+                          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+                    nil))
+             (rr (sh/exec-env env (list drv-exe wd) nil)))
+        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] adm_core_s differential"))
+          (progn (print (s/rstrip-nl (at rr 1))) 0)
+          (progn (print-err (cat "[FAIL] core_s_diff_drv run rc=" (str (at rr 0)) ": " (cat (at rr 1) (at rr 2))))
+                 1))))))
 
 ;; Compile c_hostile_fuzz_suite.aln as --lib, link -DADM_FUZZ_LIBFUZZER driver, verify normal/>1MiB==0 and errors SIGABRT.
 (def- run-libfuzzer-smoke ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1836,8 +2013,9 @@
              (srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
                          (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
-                         drv obj hc-obj (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
-                                                                              (sh/path-join wd "adm_store_posix_leaf_s.o")))
+                         drv obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                         (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
+                         (sh/path-join wd "adm_core_s.o")))
              (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_NO_NATIVE_ENGINE" "-DADM_FUZZ_LIBFUZZER"
                                 (cat "-I" (sh/path-join root "ext/db_mobile/core")))

@@ -200,6 +200,7 @@
          (leaf-obj (cat db-dir "/adm_core_leaf_s.o"))
          (sleaf-obj (cat db-dir "/adm_store_leaf_s.o"))
          (pleaf-obj (cat db-dir "/adm_store_posix_leaf_s.o"))
+         (cs-obj (cat db-dir "/adm_core_s.o"))
          (wops-obj (cat db-dir "/studio_db_v10_ops_s.o"))
          (wops-c (cat db-dir "/studio_db_v10_ops_shim.c"))
          (par-obj (cat db-dir "/studio_db_v10_parity.o"))
@@ -226,7 +227,12 @@
                              (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
                                    "--file" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "--out-obj" pleaf-obj))
                            1))
-                    (c0w (if (= c0p 0)
+                    (c0s (if (= c0p 0)
+                           (run "Compile db_mobile Typed Alien-S adm_core_s.o"
+                             (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
+                                   "--file" "ext/db_mobile/core/adm_core_s.aln" "--out-obj" cs-obj))
+                           1))
+                    (c0w (if (= c0s 0)
                            (run "Compile Typed Alien-S studio_db_v10_ops_s.o (--hidden)"
                              (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
                                    "--file" "examples/alienpic/studio/studio_db_v10_ops_s.aln" "--out-obj" wops-obj))
@@ -248,7 +254,7 @@
                                   "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core"
                                   par-obj wops-c wops-obj "ext/db_mobile/core/adm_core.c"
                                   "ext/db_mobile/core/adm_store_posix.c"
-                                  hc-obj leaf-obj sleaf-obj pleaf-obj "-o" bin))
+                                  hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj "-o" bin))
                           1))
                     (r1 (if (= c1 0)
                           (let ((rr (sh/exec-cmd (list bin db-root) "")))

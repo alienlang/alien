@@ -66,11 +66,10 @@ extern int32_t alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t fla
 
 #define ADM_EXT_BYTES_UNMAP_MUNMAP    1u
 #define ADM_EXT_BYTES_REVOKE_QUAR     1u
-#define ADM_EXT_BYTES_ERR_VA_CAP      (-4)
-#define ADM_EXT_BYTES_ERR_NOMEM       (-3)
 #define ADM_EXT_BYTES_ERR_UNMAP_FAIL  (-13)
 #define ADM_MAX_SEG_META              448u
 #define ADM_LOAD_CHUNK_BYTES          (1024u * 1024u)
+#define ADM_ADRS_CHUNK_CAP            65536u
 
 #ifdef ADM_HAS_SEAL
 extern int32_t adm_seal_alien_lib_init(void);
@@ -149,8 +148,6 @@ static inline void adm_cpu_pause(void) {
 #define ADM_OP_LOAD_CHUNK             9u
 #define ADM_OP_OPEN_DEFS              10u
 #define ADM_OP_WRITE                  16u
-#define ADM_OP_GET                    18u
-#define ADM_OP_QUERY                  19u
 #define ADM_OP_SYNC_CREATE_GROUP      48u
 #define ADM_OP_SYNC_JOIN              49u
 #define ADM_OP_SYNC_PASS              50u
@@ -164,19 +161,12 @@ static inline void adm_cpu_pause(void) {
 #define ADM_OP_MANIFEST_FAILED        69u
 #define ADM_OP_MAINTAIN               70u
 #define ADM_OP_CHECKPOINT_READ_CHUNK  71u
-#define ADM_OP_CHECKPOINT_ATTACH_EXT  72u
 
 /* ADMR status codes (lib/db_mobile/step_codec.aln). */
 #define ADM_ADMR_STATUS_OK            0u
-#define ADM_ADMR_STATUS_TOO_LARGE     1u
 #define ADM_ADMR_STATUS_MAINT_REQ     109u
 #define ADM_ADMR_STATUS_STORAGE_FULL  110u
-#define ADM_ADMR_STATUS_BAD_REQ       901u
 #define ADM_ADMR_STATUS_UNSUP_PROF    904u
-#define ADM_ADMR_STATUS_DUR_UNAVAIL   905u
-#define ADM_ADMR_STATUS_POISONED      909u
-#define ADM_ADMR_STATUS_NOT_FOUND     912u
-#define ADM_ADMR_STATUS_BUSY          913u
 #define ADM_ADMR_STATUS_CORRUPT       914u
 
 typedef enum AdmDbState { ADM_DB_LIVE = 0, ADM_DB_CLOSING = 1, ADM_DB_DRAINING = 2, ADM_DB_DRAINED = 3, ADM_DB_CLOSED = 4, ADM_DB_POISONED = 5 } AdmDbState;
@@ -2956,10 +2946,15 @@ static int32_t send_enc_op_scratch(AdmDbHandle *h, uint32_t op, int64_t mode, co
     return send_crc_scratch(h, sbuf, adm_s_admq_enc_op(sbuf, (int64_t)sizeof(sbuf), ((int64_t)op << 16) | mode, vals, s, (int64_t)slen), out_resp, out_len, out_status, out_cur);
 }
 
+/* Send one small ADMQ storage notification best-effort via scratch buffer, ignoring the ADMR reply. */
+static void send_small_best_effort(AdmDbHandle *h, uint32_t op, int64_t kind, int64_t a0, int64_t a1) {
+    uint8_t *tmp = NULL; size_t tlen = 0u; uint32_t st = 999u; AdmMvCur cur;
+    (void)send_op_small_scratch(h, op, kind, a0, a1, &tmp, &tlen, &st, &cur);
+}
+
 static void notify_persist_failed(AdmDbHandle *h) {
     if (h == NULL || h->shell == NULL || h->engine_handle < 1) return;
-    uint8_t *tmp = NULL; size_t tlen = 0u; uint32_t st = 0u; AdmMvCur cur;
-    (void)send_op_small_scratch(h, ADM_OP_PERSIST_FAILED, 0, 0, 0, &tmp, &tlen, &st, &cur);
+    send_small_best_effort(h, ADM_OP_PERSIST_FAILED, 0, 0, 0);
 }
 
 static int32_t pump_seal_frame_alloc(AdmDbHandle *h, int64_t lsn, const uint8_t *frame_p, size_t frame_n,
@@ -3039,8 +3034,7 @@ static bool active_log_needs_rotation(AdmDbHandle *h) {
 
 /* Send OP-MANIFEST-FAILED(gen) best-effort via scratch buffer (caller holds h->op_mu). */
 static void db_send_manifest_failed_locked(AdmDbHandle *h, int64_t gen) {
-    uint8_t *rresp = NULL; size_t rrlen = 0u; uint32_t admr_st = 999u; AdmMvCur cur;
-    (void)send_op_small_scratch(h, ADM_OP_MANIFEST_FAILED, 1, gen, 0, &rresp, &rrlen, &admr_st, &cur);
+    send_small_best_effort(h, ADM_OP_MANIFEST_FAILED, 1, gen, 0);
 }
 
 /* Delete obsolete files returned by OP-MANIFEST-PUBLISHED ([obsolete_files_list]) and report action 5 credit. */
@@ -3065,8 +3059,7 @@ static void db_drain_pub_obsolete_locked(AdmDbHandle *h, AdmMvCur *cur, bool ret
     if (obs_cnt > 0 || h->has_more_obsolete || deleted_bytes > 0u || (retry_prev && h->retry_obs.cnt > 0u)) {
         bool still_more = any_del_failed || (h->retry_obs.cnt > 0u);
         h->has_more_obsolete = still_more;
-        uint8_t *rresp = NULL; size_t rrlen = 0u; uint32_t admr_st = 999u; AdmMvCur c2;
-        (void)send_op_small_scratch(h, ADM_OP_MAINTAIN, 3, (int64_t)deleted_bytes, still_more ? 1 : 0, &rresp, &rrlen, &admr_st, &c2);
+        send_small_best_effort(h, ADM_OP_MAINTAIN, 3, (int64_t)deleted_bytes, still_more ? 1 : 0);
     }
 }
 
@@ -3390,7 +3383,7 @@ static void abandon_checkpoint_locked_ex(AdmDbHandle *h, const char *seg_name, c
         if (reg_name != NULL && reg_name[0] != '\0' && adm_engine_file_name_valid(reg_name)) (void)db_revoke_delete_credit(h, reg_name, false, &reclaimed);
         if (new_log_name != NULL && new_log_name[0] != '\0' && adm_engine_file_name_valid(new_log_name)) (void)adm_store_handle_delete_file(&h->store_h, new_log_name);
     }
-    (void)send_op_small_scratch(h, ADM_OP_MAINTAIN, 2, 4, (int64_t)reclaimed, &ab_resp, &ab_len, &admr_st, &cur);
+    send_small_best_effort(h, ADM_OP_MAINTAIN, 2, 4, (int64_t)reclaimed);
 }
 
 #ifdef ADM_ENABLE_TEST_HOOKS
@@ -3415,37 +3408,15 @@ static bool pread_exact_fd(int fd, uint8_t *buf, size_t n, uint64_t off) {
     return true;
 }
 
-static bool verify_adrs_batches_fd(int fd, uint8_t *chunk, int64_t mode, int64_t esz, int64_t max_b,
-                                   int64_t rem, int64_t cur, int64_t *io, int cnt_i, int fl_i, int64_t fl_after) {
-    while (rem > 0) {
-        int64_t batch = (rem > max_b) ? max_b : rem;
-        size_t bbytes = (size_t)batch * (size_t)esz;
-        io[cnt_i] = batch;
-        if (!pread_exact_fd(fd, chunk, bbytes, 80u + (uint64_t)cur) ||
-            adm_s_adrs_verify_step(mode, chunk, (int64_t)bbytes, NULL, 0, io) != 1) return false;
-        io[fl_i] = fl_after; cur += batch * esz; rem -= batch;
-    }
-    return true;
-}
-
-/* Bounded full ADRS v2 structural validator over an open segment fd (Typed Alien-S zero-GC verifier). */
+/* Bounded full ADRS v2 structural validator over an open segment fd: the Typed Alien-S walker
+ * (adm_core_s.aln) plans each <= 64 KiB pread + adm_s_adrs_verify_step and owns all batch bookkeeping. */
 static bool verify_adrs_full_struct_fd(int fd, uint64_t pay_len, uint8_t *chunk) {
-    uint8_t hdr[24], sc_hdr[8];
-    int64_t hst[3] = { (int64_t)pay_len, 0, 0 };
-    if (!pread_exact_fd(fd, hdr, 24u, 80u) || !pread_exact_fd(fd, sc_hdr, 8u, 104u) ||
-        adm_s_adrs_verify_step(0, hdr, 24, sc_hdr, 8, hst) != 1) return false;
-    int64_t nt = hst[0], dir_off = hst[1], dst[6] = { 0, hst[2], (int64_t)pay_len, 0, 0, 0 };
-    for (int64_t i = 0; i < nt; i++) {
-        uint8_t de[24];
-        dst[2] = (int64_t)pay_len;
-        if (!pread_exact_fd(fd, de, 24u, 80u + (uint64_t)dir_off + (uint64_t)i * 24u) ||
-            adm_s_adrs_verify_step(1, de, 24, NULL, 0, dst) != 1) return false;
-        int64_t pk_io[3] = { 0, 0, 0 }, of_io[5] = { dst[5], dst[5], 0, dst[1], 1 };
-        if (!verify_adrs_batches_fd(fd, chunk, 2, 8, 8192, dst[2], dst[3], pk_io, 1, 2, 1) ||
-            !verify_adrs_batches_fd(fd, chunk, 3, 4, 16384, dst[2] + 1, dst[4], of_io, 2, 4, 0) ||
-            of_io[0] != dst[1]) return false;
-    }
-    return dst[1] == (int64_t)pay_len;
+    int64_t ws[32] = { 0, (int64_t)pay_len }, rq[5] = { 0 }, rc = 1, k = 0;
+    while ((k = adm_s_adrs_walk(ws, rc, rq)) == 1)
+        rc = (rq[2] + rq[3] <= (int64_t)ADM_ADRS_CHUNK_CAP &&
+              pread_exact_fd(fd, chunk, (size_t)(rq[2] + rq[3]), (uint64_t)rq[1]) &&
+              adm_s_adrs_verify_step(rq[0], chunk, rq[2], chunk + rq[2], rq[3], ws + rq[4]) == 1) ? 1 : 0;
+    return k == 0;
 }
 
 static int32_t verify_unsealed_ckpt_readback(AdmStoreHandle *sh, const char *seg_name,
@@ -3461,11 +3432,11 @@ static int32_t verify_unsealed_ckpt_readback(AdmStoreHandle *sh, const char *seg
     int64_t pv[5] = { 0, 1, (int64_t)exp_len, S_ISREG(st.st_mode), (int64_t)st.st_size };
     if (adm_s_core_lifecycle_plan(0, pv, NULL) == 0 || !pread_exact_fd(fd, hdr, 80u, 0u) ||
         (nb_or_err = adm_s_validate_adms_hdr(hdr, 80, (int64_t)exp_kind, (int64_t)exp_fmt, (int64_t)exp_len, &pay_len)) < 0) goto done;
-    if ((chunk = (uint8_t *)malloc(65536u)) == NULL) { res = ADM_ERR_CAPACITY_EXCEEDED; goto done; }
+    if ((chunk = (uint8_t *)malloc(ADM_ADRS_CHUNK_CAP)) == NULL) { res = ADM_ERR_CAPACITY_EXCEEDED; goto done; }
     if (exp_fmt == 1u) {
         uint32_t running = adm_crc32c_update(0u, hdr, 80u);
         for (uint64_t off = 0u; off < pay_len; ) {
-            size_t want = (size_t)((pay_len - off > 65536u) ? 65536u : (pay_len - off));
+            size_t want = (size_t)((pay_len - off > ADM_ADRS_CHUNK_CAP) ? ADM_ADRS_CHUNK_CAP : (pay_len - off));
             if (!pread_exact_fd(fd, chunk, want, 80u + off)) goto done;
             running = adm_crc32c_update(running, chunk, want); off += (uint64_t)want;
         }
@@ -4527,18 +4498,11 @@ int32_t adm_hc_find_manifest_seg_meta(const uint8_t *slot, uint64_t slen, const 
 int32_t adm_hc_verify_adrs_step(int32_t m, const uint8_t *p0, uint64_t il, const uint8_t *p1,
                                 uint64_t a0, uint32_t a1, uint32_t a2, uint32_t f, void *io) {
     if (!p0 || !io || il > ADM_ADMS_MAX_FILE_BYTES || a0 > ADM_ADMS_MAX_FILE_BYTES || m < 0 || m > 3) return 0;
-    int64_t v[6] = { 0, 0, 0, (int64_t)a2, (int64_t)f, 0 };
-    if (m == 0) { v[0] = (int64_t)a0; }
-    else if (m == 1) {
-        int64_t pt = ((const int64_t *)io)[0]; uint64_t pe = ((const uint64_t *)io)[1];
-        if (pt < -(1LL << 60) || pt > ((1LL << 60) - 1LL) || pe > (uint64_t)((1LL << 60) - 1LL)) return 0;
-        v[0] = pt; v[1] = (int64_t)pe; v[2] = (int64_t)a0;
-    } else if (m == 2) { v[0] = (a2 == 0u) ? 0 : ((const int64_t *)io)[0]; v[1] = (int64_t)a1; v[2] = (int64_t)a2; }
-    else { v[0] = (f == 0u) ? (int64_t)*(const uint32_t *)io : 0; v[1] = (int64_t)a0; v[2] = (int64_t)a1; }
-    if (!adm_s_adrs_verify_step(m, p0, (int64_t)il, p1, (m == 0) ? (int64_t)a1 : 0, v)) return 0;
-    if (m == 0) memcpy(io, v, 24u); else if (m == 1) memcpy(io, v, 48u);
-    else if (m == 2 && a1 > 0u) *(int64_t *)io = v[0]; else if (m == 3) *(uint32_t *)io = (uint32_t)v[0];
-    return 1;
+    int64_t v[6] = { 0 }, ab[4] = { (int64_t)a0, (int64_t)a1, (int64_t)a2, (int64_t)f };
+    int64_t ilen = (m == 0) ? 24 : ((m == 1) ? 48 : ((m == 2) ? 8 : 4));
+    if (!adm_s_hc_adrs_io(0, m, (uint8_t *)io, ilen, ab, v) ||
+        !adm_s_adrs_verify_step(m, p0, (int64_t)il, p1, (m == 0) ? (int64_t)a1 : 0, v)) return 0;
+    return (int32_t)adm_s_hc_adrs_io(1, m, (uint8_t *)io, ilen, ab, v);
 }
 int32_t adm_hc_verify_sealed_inner_v1(const uint8_t *pt, uint64_t n, int32_t k, uint64_t ml, uint32_t crc) {
     if (!pt || n < ADM_ADMS_MIN_BYTES || n > ADM_ADMS_MAX_FILE_BYTES) return 0;
