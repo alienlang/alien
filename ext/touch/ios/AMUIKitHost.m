@@ -76,12 +76,13 @@ _Static_assert(AM_EV_TAP == 2 && AM_EV_LONG_PRESS == 3 && AM_EV_SWIPE == 11 && A
                "am_uikit_s_gesture_* mirrored AM_EV_* events");
 /* n->_gr recognizer slots (0 tap .. 8 swipe; gesture_fire 9 button, 10 refresh control) and n->_ls state words. */
 enum { AMG_SLOTS = 9, AMG_BUTTON = 9, AMG_REFRESH = 10 };
+enum { AMP_LABEL = 1, AMP_IMAGE, AMP_BOX }; /* am_uikit_s_kind_bits reuse pool codes (bits 1..2) */
 enum { AML_PARKED, AML_BASE, AML_CONTENT_H, AML_LIST_ID, AML_INC, AML_GEN, AML_JUMP, AML_WIN_JUMP, AML_COMMITTED,
        AML_N };
 _Static_assert(AMG_SLOTS == 9 && AMG_BUTTON == 9 && AMG_REFRESH == 10 && AML_PARKED == 0 && AML_BASE == 1 &&
                AML_CONTENT_H == 2 && AML_LIST_ID == 3 && AML_INC == 4 && AML_GEN == 5 && AML_JUMP == 6 &&
                AML_WIN_JUMP == 7 && AML_COMMITTED == 8 && AML_N == 9, "am_uikit_s_gesture/list slot ABI");
-/* am_uikit_s_kind_bits and am_uikit_s_ui_enum(6) mirror AmViewKind and AM_SHEET_DETENT_*. */
+/* am_uikit_s_kind_bits / view_slot and am_uikit_s_ui_enum(6) mirror AmViewKind and AM_SHEET_DETENT_*. */
 _Static_assert(AM_VIEW_BOX == 0 && AM_VIEW_VSTACK == 1 && AM_VIEW_HSTACK == 2 && AM_VIEW_ZSTACK == 3 &&
                AM_VIEW_TEXT == 4 && AM_VIEW_BUTTON == 5 && AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_IMAGE == 7 &&
                AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 && AM_VIEW_TOGGLE == 10 && AM_VIEW_SPACER == 11 &&
@@ -267,6 +268,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
   AmHeroRect _animHeroTo[AM_ANIM_MAX_SLOTS];
   CFTimeInterval _animLastTs;
   int64_t _scrollSt[3]; /* Typed Alien-S am_uikit_s_scroll_sample: {last sample epoch, sample seq, clamped y} */
+  NSMutableArray *_pools[AMP_BOX + 1]; /* reuse pools by am_uikit_s_kind_bits pool code (AMP_*) */
 }
 @property(nonatomic, strong) CADisplayLink *animDisplayLink;
 @property(nonatomic) AmIosHost *alienHost;
@@ -302,9 +304,6 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 @property(nonatomic, strong)
     NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *measureAttrCache;
 @property(nonatomic, strong) NSCache<NSString *, NSNumber *> *measureSizeCache;
-@property(nonatomic, strong) NSMutableArray<UIView *> *boxPool;
-@property(nonatomic, strong) NSMutableArray<UILabel *> *labelPool;
-@property(nonatomic, strong) NSMutableArray<UIImageView *> *imagePool;
 @property(nonatomic, strong) UILabel *devErrorHudLabel;
 - (int)sendViewportRequestReset:(BOOL)reset;
 - (void)retryPendingScrollForNode:(AMUIKitNode *)node;
@@ -497,9 +496,8 @@ static int ui_reset(void *c) {
   node_map_clear(&v->_nodes);
   [v.modalViews removeAllObjects];
   [v.modalScreenIds removeAllObjects];
-  [v.boxPool removeAllObjects];
-  [v.labelPool removeAllObjects];
-  [v.imagePool removeAllObjects];
+  for (int k = AMP_LABEL; k <= AMP_BOX; ++k)
+    [v->_pools[k] removeAllObjects];
   v.rootNodeView = nil;
   v.suppressAnimations = NO;
   v.suppressCallbacks = wasSuppressed;
@@ -561,7 +559,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   UIView *v = nil;
   switch (k) {
   case AM_VIEW_TEXT: {
-    UILabel *x = popPooled(vc.labelPool, UILabel.class);
+    UILabel *x = popPooled(vc->_pools[AMP_LABEL], UILabel.class);
     x.numberOfLines = 0;
     x.text = nil;
     x.textColor = UIColor.labelColor;
@@ -606,7 +604,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     break;
   }
   case AM_VIEW_IMAGE: {
-    UIImageView *x = popPooled(vc.imagePool, UIImageView.class);
+    UIImageView *x = popPooled(vc->_pools[AMP_IMAGE], UIImageView.class);
     x.image = nil;
     x.tintColor = nil;
     x.contentMode = UIViewContentModeScaleAspectFit;
@@ -622,7 +620,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     break;
   }
   default:
-    v = popPooled(vc.boxPool, UIView.class);
+    v = popPooled(vc->_pools[AMP_BOX], UIView.class);
     break;
   }
   AMUIKitNode *n = [AMUIKitNode new];
@@ -656,13 +654,12 @@ static int ui_destroy(void *c, uint32_t id) {
   /* Typed Alien-S reuse pool (1 label, 2 image, 3 plain box): a childless, role-free view of the pool's class refills
    * it (up to 64) once resetPooledView has cleared it; labels also drop their text. */
   int64_t pool = (am_uikit_s_kind_bits(n.kind) >> 1) & 3;
-  NSMutableArray *pl = pool == 1 ? (NSMutableArray *)v.labelPool : pool == 2 ? (NSMutableArray *)v.imagePool
-                     : pool == 3 ? v.boxPool : nil;
-  Class pc = pool == 1 ? UILabel.class : pool == 2 ? UIImageView.class : UIView.class;
+  NSMutableArray *pl = v->_pools[pool]; /* nil for pool 0 */
+  Class pc = pool == AMP_LABEL ? UILabel.class : pool == AMP_IMAGE ? UIImageView.class : UIView.class;
   if (pl && pl.count < 64 && n.view.subviews.count == 0 && n.chromeRole.length == 0 &&
-      (pool == 3 ? [n.view isMemberOfClass:pc] : [n.view isKindOfClass:pc])) {
+      (pool == AMP_BOX ? [n.view isMemberOfClass:pc] : [n.view isKindOfClass:pc])) {
     resetPooledView(n.view);
-    UILabel *lb = pool == 1 ? (UILabel *)n.view : nil;
+    UILabel *lb = pool == AMP_LABEL ? (UILabel *)n.view : nil;
     lb.attributedText = nil;
     lb.text = nil;
     [pl addObject:n.view];
@@ -715,8 +712,7 @@ static int ui_insert(void *c, uint32_t p, uint32_t id, uint32_t at) {
     a.children = [NSMutableArray new];
   [a.children insertObject:b atIndex:at];
   b.parent = a;
-  if (PS_VAL(b, AM_PROP_Z_INDEX) != 0)
-    ++a.nonzeroChildZCount;
+  a.nonzeroChildZCount += PS_VAL(b, AM_PROP_Z_INDEX) != 0;
   ui_place(a, b, at);
   UIColor *chromeTint = activeTintedChromeColorForNode(b);
   if (chromeTint)
@@ -731,8 +727,7 @@ static int ui_remove(void *c, uint32_t p, uint32_t id) {
   if (!a || !b || b.view.superview != a.view)
     return AM_ERR_INVALID;
   [a.children removeObjectIdenticalTo:b];
-  if (PS_VAL(b, AM_PROP_Z_INDEX) != 0)
-    --a.nonzeroChildZCount;
+  a.nonzeroChildZCount -= PS_VAL(b, AM_PROP_Z_INDEX) != 0;
   BOOL wasInTintedChrome = !(b.chromeBits & AMC_TINTED) && activeTintedChromeColorForNode(a) != nil;
   b.parent = nil;
   [b.view removeFromSuperview];
@@ -799,19 +794,10 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     applyVisualProps(vc, n, ^{ v.backgroundColor = bg; }, YES); /* applies immediately when not animating */
     break;
   }
-  case AM_PROP_FG_RGBA: {
+  case AM_PROP_FG_RGBA:
     n.fgColor = color(x);
-    UIColor *effFg = activeTintedChromeColorForNode(n) ?: n.fgColor;
-    if (n.kind == AM_VIEW_TEXT)
-      ((UILabel *)v).textColor = effFg;
-    else if (n.kind == AM_VIEW_BUTTON)
-      [(UIButton *)v setTitleColor:effFg forState:UIControlStateNormal];
-    else if (n.kind == AM_VIEW_TEXT_FIELD)
-      ((UITextField *)v).textColor = n.fgColor;
-    else if (n.kind == AM_VIEW_IMAGE && n.isIcon)
-      ((UIImageView *)v).tintColor = effFg;
+    (void)setNodeFg(n, nil, 0); /* walks for the tint only on slots 1, 2, 4; a text field keeps its own fg */
     break;
-  }
   case AM_PROP_FONT_SIZE_Q4:
   case AM_PROP_FONT_WEIGHT:
     applyFont(vc, n);
@@ -840,11 +826,8 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     break;
   }
   case AM_PROP_Z_INDEX: { /* changed: ps | 4 = was 0, | 8 = now 0 */
-    AMUIKitNode *parent = n.parent;
-    if (parent && (ps & 4))
-      ++parent.nonzeroChildZCount;
-    if (parent && (ps & 8))
-      --parent.nonzeroChildZCount;
+    AMUIKitNode *parent = n.parent; /* a nil parent ignores the count update */
+    parent.nonzeroChildZCount += (NSUInteger)((ps >> 2) & 1) - (NSUInteger)((ps >> 3) & 1);
     if (parent)
       ui_place(parent, n, [parent.children indexOfObjectIdenticalTo:n]);
     break;
@@ -1288,9 +1271,8 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
     _measureSizeCache = [NSCache new];
     _measureSizeCache.countLimit = 256;
     _measureSizeCache.name = @"com.alien.touch.ui_measure.sizes";
-    _boxPool = [NSMutableArray arrayWithCapacity:64];
-    _labelPool = [NSMutableArray arrayWithCapacity:64];
-    _imagePool = [NSMutableArray arrayWithCapacity:64];
+    for (int k = AMP_LABEL; k <= AMP_BOX; ++k)
+      _pools[k] = [NSMutableArray arrayWithCapacity:64];
     AMUIKitOps o = am_uikit_host_ops();
     const AmSlabConfig *effective = (cfg != NULL) ? cfg : &AM_SLAB_MAX;
     _alienHost = am_ios_host_create_with_config_profile(profile, mask, &o,
@@ -1434,15 +1416,12 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   NSData *copy = [NSData dataWithBytes:ef length:len];
   if (am_ios_host_ack_effects(_alienHost) != AM_OK) return;
   const uint8_t *b = (const uint8_t *)copy.bytes;
-  uint32_t codeEpoch = am_rd_u32(b + 8);
-  uint32_t count = am_rd_u32(b + 12);
-  int64_t ec[5] = {AM_AMEF_HDR_SIZE, 0, 0, 0, 0}; /* Alien-S cursor: pos, eid, payload, svc len, plen */
+  int64_t ec[7] = {0}; /* Alien-S cursor: pos (0 = AMEF header), eid, payload, svc len, plen, records left, epoch */
   __weak AMUIKitViewController *weakSelf = self;
-  for (uint32_t i = 0; i < count; ++i) {
-    int64_t er = am_uikit_s_amef_next(b, (int64_t)copy.length, ec);
-    if (er < 0) break;
+  int64_t er;
+  while ((er = am_uikit_s_amef_next(b, (int64_t)copy.length, ec)) >= 0) {
     if (er == 0) continue;
-    uint32_t eid = (uint32_t)ec[1];
+    uint32_t eid = (uint32_t)ec[1], codeEpoch = (uint32_t)ec[6];
     const uint8_t *p = b + ec[2];
     NSUInteger lf = (NSUInteger)ec[3], plen = (NSUInteger)ec[4];
     NSString *svc = [[NSString alloc] initWithBytes:p length:lf encoding:NSUTF8StringEncoding];
