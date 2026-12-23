@@ -272,7 +272,6 @@ final class AndroidViewTypes {
         ProgressBar refreshSpinner;
         String a11yLabel;
         String a11yRole;
-        String chromeRole;
         boolean isIcon;
         boolean hasFgColor;
         int fgColorArgb;
@@ -336,7 +335,6 @@ final class AndroidViewTypes {
             refreshSpinner = null;
             a11yLabel = "";
             a11yRole = "";
-            chromeRole = null;
             isIcon = false;
             hasFgColor = false;
             fgColorArgb = 0;
@@ -628,8 +626,9 @@ final class AndroidViewTypes {
     static final ColorStateList M3_TINT_DARK = ColorStateList.valueOf(0xFFE8DEF8);
     static final ColorStateList M3_TINT_LIGHT = ColorStateList.valueOf(0xFF1D192B);
 
-    static boolean isTintedChromeRole(String role) {
-        return (TextMeasureCache.chromeFlags(TextMeasureCache.chromeRoleId(role)) & 16) != 0;
+    /** True when rec holds a tinted chrome role (its id lives in state[NS_CHROME_ROLE], 0 = none). */
+    static boolean isTintedChrome(NodeRecord rec) {
+        return rec != null && rec.chromeRoleId() != 0 && (TextMeasureCache.chromeFlags(rec.chromeRoleId()) & 16) != 0;
     }
 
     /** Bounded per-backend pools whose slot/capacity/trim arithmetic runs in Typed Alien-S. */

@@ -67,27 +67,41 @@ final class AndroidViewChromeStyle {
         return viewIndex.get(target);
     }
 
-    private static void tintM3View(View c, int color, ColorStateList tintList,
-                                   IdentityHashMap<View, NodeRecord> viewIndex) {
-        if (c instanceof TextView) {
-            /* Stateful ColorStateLists are replaced too so enabled/pressed states cannot override the M3 tint. */
-            AndroidViewTypes.applyTypo(c, 12, color, 0f);
-        } else if (c instanceof ImageView) {
-            NodeRecord childRec = findRecordByView(viewIndex, c);
-            if (childRec == null || childRec.isIcon) {
-                ImageView iv = (ImageView) c;
-                if (iv.getColorFilter() != null) {
-                    iv.clearColorFilter();
-                }
-                if (iv.getImageTintList() != tintList) {
-                    if (childRec != null) {
-                        AndroidViewTypes.setNodeImageTint(childRec, tintList);
-                    } else {
-                        iv.setImageTintList(tintList);
-                    }
-                }
-            }
+    /**
+     * Tint (mode 0: M3 color + tintList), restore (1: the record's fg, else black, and a null tint) or apply the app fg
+     * (2) to one view; am_sdk_s_m3_tint_plan picks the setters from mode | b2 TextView, b3 ImageView, b4
+     * PooledTextView, b5 PooledButton, b6 record, b7 icon, b8 app fg, b9 color filter, b10 tint == tintList, b11 M3
+     * tint, b12 tint == plain fg.
+     */
+    static void m3ViewColor(View c, NodeRecord r, int color, ColorStateList tintList, int mode) {
+        ImageView iv = (c instanceof ImageView) ? (ImageView) c : null;
+        ColorStateList cur = (iv != null) ? iv.getImageTintList() : null;
+        int fg = (mode != 1) ? color : (r != null && r.hasFgColor) ? r.fgColorArgb : Color.BLACK;
+        int in = mode | (c instanceof TextView ? 4 : 0) | (iv != null ? 8 : 0)
+            | (c instanceof PooledTextView ? 16 : 0) | (c instanceof PooledButton ? 32 : 0) | (r != null ? 64 : 0)
+            | (r != null && r.isIcon ? 128 : 0) | (r != null && r.hasFgColor ? 256 : 0)
+            | (iv != null && iv.getColorFilter() != null ? 512 : 0);
+        int act = m3Plan(in, cur, tintList, fg);
+        if ((act & 1) != 0) {
+            /* The tint is read after clearColorFilter (a custom ImageView may reset it there): re-plan if it moved. */
+            iv.clearColorFilter();
+            if (iv.getImageTintList() != cur) act = m3Plan(in, iv.getImageTintList(), tintList, fg) & ~1;
         }
+        if ((act & 2) != 0) {
+            ColorStateList t = ((act & 4) != 0) ? ColorStateList.valueOf(fg) : tintList;
+            if (r != null) AndroidViewTypes.setNodeImageTint(r, t);
+            else iv.setImageTintList(t);
+        }
+        if ((act & 8) != 0) ((PooledButton) c).resetDefaultColor();
+        if ((act & 16) != 0) AndroidViewTypes.applyTypo(c, 12, fg, 0f);
+        if ((act & 32) != 0) ((TextView) c).setTextColor(fg);
+    }
+
+    /** am_sdk_s_m3_tint_plan over the view facts `in` plus the tint facts of `cur` (b10..b12). */
+    private static int m3Plan(int in, ColorStateList cur, ColorStateList tintList, int fg) {
+        return (int) TextMeasureCache.scalarOp(1, in | (cur == tintList ? 1024 : 0)
+            | (cur == AndroidViewTypes.M3_TINT_DARK || cur == AndroidViewTypes.M3_TINT_LIGHT ? 2048 : 0)
+            | (cur != null && !cur.isStateful() && cur.getDefaultColor() == fg ? 4096 : 0), 0, 0, 0, 0);
     }
 
     private static IdentityHashMap<View, NodeRecord> indexNodesByView(AmProtocol.LongObjMap<NodeRecord> nodes) {
@@ -114,18 +128,13 @@ final class AndroidViewChromeStyle {
     }
 
     static void tintM3Children(View v, int color, ColorStateList tintList,
-                               IdentityHashMap<View, NodeRecord> viewIndex) {
-        tintM3Children(v, color, tintList, viewIndex, null);
-    }
-
-    static void tintM3Children(View v, int color, ColorStateList tintList,
                                IdentityHashMap<View, NodeRecord> viewIndex,
                                IdentityHashMap<View, Boolean> visited) {
         if (v == null || (visited != null && visited.put(v, Boolean.TRUE) != null)) {
             return;
         }
         if (v instanceof TextView || v instanceof ImageView) {
-            tintM3View(v, color, tintList, viewIndex);
+            m3ViewColor(v, findRecordByView(viewIndex, v), color, tintList, 0);
             return;
         }
         if (v instanceof ViewGroup) {
@@ -136,39 +145,13 @@ final class AndroidViewChromeStyle {
         }
     }
 
-    private static void restoreM3ViewColor(View c, NodeRecord childRec) {
-        if (c instanceof ImageView) {
-            ImageView iv = (ImageView) c;
-            if (childRec != null && childRec.isIcon && childRec.hasFgColor) {
-                AndroidViewTypes.setNodeImageTint(childRec, ColorStateList.valueOf(childRec.fgColorArgb));
-            } else {
-                ColorStateList cur = iv.getImageTintList();
-                if (cur == AndroidViewTypes.M3_TINT_DARK || cur == AndroidViewTypes.M3_TINT_LIGHT) {
-                    if (childRec != null) {
-                        AndroidViewTypes.setNodeImageTint(childRec, null);
-                    } else {
-                        iv.setImageTintList(null);
-                    }
-                }
-            }
-        } else if (c instanceof PooledButton && (childRec == null || !childRec.hasFgColor)) {
-            ((PooledButton) c).resetDefaultColor();
-        } else if (c instanceof PooledTextView || c instanceof PooledButton) {
-            AndroidViewTypes.applyTypo(c, 12,
-                (childRec != null && childRec.hasFgColor) ? childRec.fgColorArgb : Color.BLACK, 0f);
-        } else if (c instanceof TextView) {
-            ((TextView) c).setTextColor(
-                (childRec != null && childRec.hasFgColor) ? childRec.fgColorArgb : Color.BLACK);
-        }
-    }
-
     static void clearM3ChildTints(View v, AmProtocol.LongObjMap<NodeRecord> nodes) {
         clearM3ChildTints(v, indexNodesByView(nodes));
     }
 
     static void clearM3ChildTints(View v, IdentityHashMap<View, NodeRecord> viewIndex) {
         if (v instanceof TextView || v instanceof ImageView) {
-            restoreM3ViewColor(v, findRecordByView(viewIndex, v));
+            m3ViewColor(v, findRecordByView(viewIndex, v), 0, null, 1);
             return;
         }
         if (!(v instanceof ViewGroup)) {
@@ -180,18 +163,18 @@ final class AndroidViewChromeStyle {
         for (int i = 0; i < vg.getChildCount(); i++) {
             View c = vg.getChildAt(i);
             NodeRecord childRec = findRecordByView(viewIndex, c);
-            if (childRec != null && AndroidViewTypes.isTintedChromeRole(childRec.chromeRole)) {
+            if (AndroidViewTypes.isTintedChrome(childRec)) {
                 continue;
             }
-            restoreM3ViewColor(c, childRec);
-            if (c instanceof ViewGroup) {
+            if (c instanceof TextView || c instanceof ImageView) {
+                m3ViewColor(c, childRec, 0, null, 1);
+            } else if (c instanceof ViewGroup) {
                 clearM3ChildTints(c, viewIndex);
             }
         }
     }
 
-    static void restoreAppChromeProps(NodeRecord rec, String oldRole) {
-        int oldId = TextMeasureCache.chromeRoleId(oldRole);
+    static void restoreAppChromeProps(NodeRecord rec, int oldId) {
         long[] out = new long[3];
         int act = TextMeasureCache.chromeApply(rec.state, -1, oldId, 0f, out);
         if ((act & 16) != 0) {
@@ -211,11 +194,10 @@ final class AndroidViewChromeStyle {
      * Apply M3 chrome role styling via Typed Alien-S (8dp/16dp radii and 1dp/0.75dp outlines are derived
      * from density in float32/float64 math inside the leaf); returns true when background/clip needs flushing.
      */
-    static boolean applyChromeRole(NodeRecord rec, String role, boolean isDarkSurface,
+    static boolean applyChromeRole(NodeRecord rec, int roleId, boolean isDarkSurface,
                                    float density, ThemeSyncCallback themeSync,
-                                   IdentityHashMap<View, NodeRecord> viewIndex) {
-        rec.chromeRole = role;
-        int roleId = TextMeasureCache.chromeRoleId(role);
+                                   IdentityHashMap<View, NodeRecord> viewIndex,
+                                   IdentityHashMap<View, Boolean> visited) {
         long[] out = new long[3];
         int act = TextMeasureCache.chromeApply(rec.state, roleId, isDarkSurface ? 1 : 0, density, out);
         if ((act & 2) != 0) {
@@ -223,7 +205,7 @@ final class AndroidViewChromeStyle {
         }
         if ((act & 4) != 0) {
             tintM3Children(rec.view, (int) out[1],
-                out[2] != 0L ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT, viewIndex);
+                out[2] != 0L ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT, viewIndex, visited);
         }
         if ((act & 8) != 0) {
             setChromeElevation(rec, (out[0] * 0.25f) * density);
