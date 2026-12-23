@@ -6,9 +6,10 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
 
 - **Zero Unreviewed Code Pushes:** NEVER push unreviewed code to `main`. Self-review never satisfies any review gate.
 - **Full 3-Frontier-LLM Panel (Unanimous `0C/0H/0M`):** Mandatory for ALL changes touching `src/`, `ext/`, security/ACR/crypto/proofs, hooks/CI/`Makefile`, gate/perf-guard/doc-hygiene tooling (`tools/scripts/check_pre_push.aln`, `check_perf_guard.aln`, `sync-doc-links.aln`, etc.), external GitHub PRs, and wave consolidations:
-  - Panel: **`gemini-4-neon` + `claude-opus-5-5` + `gpt-6.2-sol`**.
-  - Sibling OpenAI frontier fallbacks (`gpt-6.3-astra`, `gpt-6-luna`, `gpt-6.1-sol`) are permitted ONLY when `gpt-6.2-sol` refuses on a false-positive `cyber_policy` block or provider outage.
-- **Minimum 1 Independent Cross-Family Reviewer:** Mandatory even for small `lib/`, `tools/`, `tests/`, `examples/`, and hotfix commits (for example `claude-opus-5-5` or `gpt-6.2-sol` auditing a `gemini-4-neon` diff).
+  - Panel: **`gemini-4-neon` + `claude-opus-5-6` + `gpt-6.3-astra`**.
+  - Only during an outage or rate limit, use `claude-opus-5-5` for the Claude seat or `gpt-6.3-astra-aws` then `gpt-6.2-sol` for the OpenAI seat. Record the actual reviewer. Two models from one family never fill two seats.
+  - The gates still recognize `gpt-6-luna` and `gpt-6.1-sol` in older trailers. `neon` and `opus` denote the current Gemini and Claude primaries; `sol` denotes `gpt-6.2-sol`.
+- **Minimum 1 Independent Cross-Family Reviewer:** Mandatory even for small `lib/`, `tools/`, `tests/`, `examples/`, and hotfix commits (for example `claude-opus-5-6` or `gpt-6.3-astra` auditing a `gemini-4-neon` diff).
 - **Merge Reviews Over Combined Tree:** Whenever merging topic branch(es) into `main`, run independent read-only adversarial review over the FULL merged diff (auditing cross-branch interactions, adapted conventions, soundness, security, and regressions across the combined tree, not just conflict hunks) before pushing.
 
 ## 2. Six-Point Mandatory Code-Review Enforcement Checklist
@@ -83,8 +84,8 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
 ## 5. `Reviewed-By:` Commit Trailers & Mechanical Git Hooks
 
 - **Commit Trailer Format:** Every code commit MUST include a `Reviewed-By:` trailer naming its independent reviewer(s) and passing verdict, for example:
-  - `Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)` (3-LLM panel)
-  - `Reviewed-By: claude-opus-5-5 (0C/0H/0M)` (single cross-family review on small `lib/`/`tools/`/`tests/`/`examples/` edits)
+  - `Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)` (3-LLM panel)
+  - `Reviewed-By: claude-opus-5-6 (0C/0H/0M)` (single cross-family review on small `lib/`/`tools/`/`tests/`/`examples/` edits)
 - **Install & Run Mechanical Hooks (`make install-hooks`, `make check-pre-push`):** `make install-hooks` installs immutable hook copies, the full 4-binary toolchain (`alien-compiler`/`alien`/`alien-run`/`alien-fmt`), and a trusted `lib/`+`tools/scripts/` snapshot outside the working tree under the absolute path `$(cd "$(git rev-parse --git-common-dir)" && pwd)/alien-trusted-hooks.d/v-*`, smoke-tests under `PATH=/usr/bin:/bin`, and sets `--worktree`-aware `core.hooksPath` there.
   - `.githooks/pre-commit` (`--staged`): immediately blocks convertible non-`.aln` net LOC and net byte
     growth per tree/subtree bucket (`ext/<subdir>/`, `examples/<app>/`, `tests/<suite>/`, `lib/`, `tools/`,
@@ -131,7 +132,7 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
 - **Split Oversized PRs:** Warmly thank contributors whose PR spans unrelated subsystems or exceeds reliable line-by-line review size, explain the reviewability concern, and ask them to split it into focused self-contained PRs.
 - **Full Verification & 3-Model Audit on Every New or Updated PR:** Verify locally in an isolated worktree
   (build, tests, `alien-fmt --check`, ASCII, `STRICT_IP_HITS=0`) and run the 3-family panel
-  (`gemini-4-neon`, `claude-opus-5-5`, `gpt-6.2-sol`) checking correctness, security, edge cases, Big-O,
+  (`gemini-4-neon`, `claude-opus-5-6`, `gpt-6.3-astra`) checking correctness, security, edge cases, Big-O,
   bloat, test coverage, and Alien coding rules on every new or updated PR. Merge (preserving full
   contributor attribution) only once all 3 approve (`0C/0H/0M`), local verification passes, and CI is green.
 - **External PR Fix-and-Merge Rule:** When an external contributor submits a PR whose direction is sound and

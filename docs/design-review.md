@@ -12,7 +12,7 @@ Read this guide when you write, revise, or review a design doc (new ones live ca
 
 ## 2. The Panel and the Gate
 
-- **Panel:** three independent, read-only reviewers from three different model families. None of them wrote the doc. Each round, every reviewer re-reviews the whole doc and gets the same prompt.
+- **Panel:** three independent, read-only reviewers from different families: `gemini-4-neon`, `claude-opus-5-6`, and `gpt-6.3-astra`. Follow the [review playbook](agents/review.md) for emergency fallbacks. None of them wrote the doc. Each round, every reviewer re-reviews the whole doc and gets the same prompt.
 - **Report format:** each reviewer returns:
   - `VERDICT`: `APPROVE` or `REQUEST_CHANGES`;
   - `COUNTS`: the number of CRITICAL, HIGH, MEDIUM, and LOW findings;
