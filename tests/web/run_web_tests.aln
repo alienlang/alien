@@ -79,6 +79,10 @@
         (aln-job root "upload_mem_test" (list "--caps" "fs-ro") "main" "UPLOAD_MEM_OK grew_kib=" nil 120)
         (aln-job root "am_web_ref_test" (list "--caps" "fs-ro,io") "main" "[PASS] am_web_ref_test:" nil 120)
         (pure-job root "html_perf_test" "42")
+        (pure-job root "web_ambient_shadow_test" "PASS web_ambient_shadow_test")
+        (aln-job-opt root "web_ambient_shadow_test" "-O1" (list "--caps" "none") "main"
+                     "PASS web_ambient_shadow_test" nil 120)
+        (gc64k-pure-job root "web_ambient_shadow_test" "PASS web_ambient_shadow_test")
         (pure-job root "static_bundle_range_test" "0")
         (pure-job root "fuzz_w7_hostile_test" "1500")
         (pure-job root "fuzz_w8_hostile_test" "42")
