@@ -1,7 +1,7 @@
 ;;; lib/web/rpc_dsl.aln -- Pure Alien RPC service registry, projections (ALNR, JSON, JSON-RPC, gRPC, GraphQL) & macros
 ;;; 100% pure (--caps none --strict-types). Connects one typed service handler table to zero-hop local
 ;;; dispatch, ALNR v1 binary framing, JSON-over-HTTP RPC, JSON-RPC 2.0 (jsonrpc), gRPC 5-byte framing
-;;; (acr_proto), and cost-bounded GraphQL (graphql gql-analyze).
+;;; (acr_proto), and cost-bounded GraphQL (query.graphql gql-analyze).
 
 (module web.rpc_dsl
   (export
@@ -18,7 +18,7 @@
 
   (import result :as res)
   (import json :as json)
-  (import graphql :as gql)
+  (import query.graphql :as gql)
   (import acr_proto :as pb)
   (import web.types :as wt)
   (import web.aln_rpc :as alnr)
@@ -225,7 +225,7 @@
                   ((res/Err _) (cons (wt/RPC-RESOURCE-EXHAUSTED) ""))))
                ((res/Err e) (cons (rpcerr-wire-code e) "")))))))))
 
-  ;; Parse, validate, and cost-analyze a GraphQL document via graphql before invoking a bounded resolver.
+  ;; Parse, validate, and cost-analyze a GraphQL document via query.graphql before invoking a bounded resolver.
   (def (rpc-dispatch-graphql-guarded !e)
     ((query str) (max-depth i64) (max-complexity i64) (resolver (fn (gql/GqlDoc gql/GqlAnalysis) (res/Result str RpcErr) !e)))
     -> (res/Result str RpcErr) !e

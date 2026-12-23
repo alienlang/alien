@@ -2,9 +2,9 @@
 ;;; for pathfind (--strict-types --caps io,try). Exercises 0x0, 1x1, OOB, huge dims > limits, negative/NaN/Inf
 ;;; weights, self-loops, duplicate edges, zero-weight cycles, disconnected graphs, and tight caps with 0 raises.
 (import result :as r)
-(import pathfind :as pf)
-(import pathfind_limits :as pl)
-(import pathfind_road :as pr)
+(import query.pathfind :as pf)
+(import query.pathfind_limits :as pl)
+(import query.pathfind_road :as pr)
 
 ;; Aborts the hostile suite immediately if an invariant fails.
 (def- assert! ((ok bool) (msg str)) -> bool

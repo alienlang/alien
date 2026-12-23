@@ -61,7 +61,7 @@
       (fxand (fx+ lo (fxshl (fxand mid 65535) 16)) 4294967295)))
 
   ;; Generate an 11x17 sector (187 bytes: 0=open floor, 1=neon crystal wall) with guaranteed
-  ;; pathfind_grid A* connectivity between player spawn (1, 15) and Warp Portal (9, 1).
+  ;; query.pathfind_grid A* connectivity between player spawn (1, 15) and Warp Portal (9, 1).
   (def procgen-sector ((seed i64) (sector-num i64)) -> (values u8-vec i64)
     (let* ((sec-cl
              (cond

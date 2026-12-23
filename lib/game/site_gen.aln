@@ -90,7 +90,7 @@
         "./swarm_gliese/" "Play Swarm of Gliese")
       (make-HubCard "card-art" "./assets/alien-games-card-kepler.svg" "Kepler Dash"
         "Kepler Dash" "tag-live" "Play Now"
-        "Procedural one-thumb swipe Alien roguelite across neon Kepler Night-Market &amp; Europa Ice-Cavern sectors powered by <code>lib/game/procgen</code> and <code>lib/pathfind_grid</code> A* patrolling Security Probes, Star-Map Relics, Blue Ramen Bowls, and Phase-Shield bursts."
+        "Procedural one-thumb swipe Alien roguelite across neon Kepler Night-Market &amp; Europa Ice-Cavern sectors powered by <code>lib/game/procgen</code> and <code>lib/query/pathfind_grid</code> A* patrolling Security Probes, Star-Map Relics, Blue Ramen Bowls, and Phase-Shield bursts."
         "Procedural 11x17 sectors + A* Security Probes"
         "Live AGMP v1 code mutator + audio_rt synth64 SFX"
         "Native arm64 iOS / Android + Web Wasm32 parity"

@@ -3602,7 +3602,7 @@
 (def- section-rows-3 () (!io !fs !exec !dyn)
   (list
     ;; Strict pure module builds, mathematical oracles, and a memory- and time-bounded validation campaign.
-    (sec "graph_comm" '((r run-catalog-count) (rat scicomp-compiles ("graph_comm" "graph_cent" "graph_spectral"))
+    (sec "graph_comm" '((r run-catalog-count) (rat scicomp-compiles ("query.graph_comm" "query.graph_cent" "query.graph_spectral"))
       (ra run-modes "graph analytics independent oracles" "tests/stdlib/data/graph_comm_test.aln" strict
         "GRAPH_ANALYTICS_OK sha256=32aa87ed785b220dcf36048824c033cb28bd8684b0e5ea28e206def0df1baaf1" all)
       (rat run-pure-a64-marker "graph_analytics" "tests/stdlib/data/graph_comm_test.aln"
@@ -3812,7 +3812,7 @@
         ("--strict-types" "--caps" "io") "DNS_SCALE_OK" (o2))))
     ;; Section graphql: zero-caps compile check of graphql, its strict suite in every mode and on AArch64, and the
     ;; DoS timing guard (alias explosion, nesting, directive flood and block-string bombs under 5 ms, cycle ring under 15 ms).
-    (sec "graphql" '((rat run-pdf-compiles ("graphql"))
+    (sec "graphql" '((rat run-pdf-compiles ("query.graphql"))
       (ra run-modes "graphql --strict-types --caps none" "tests/graphql_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "graphql" "tests/graphql_test.aln")
       (ra run-modes "graphql bombs < 5 ms, cycle ring < 15 ms and parse/print throughput" "tests/stdlib/formats/graphql_dos_time.aln"
@@ -4547,7 +4547,7 @@
         ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "vision_hostile" "tests/stdlib/media/vision_hostile_test.aln" "io,try") (ra run-vision-fuzz50k o2) (ra run-vision-fuzz50k o2gc)))
     ;; Verifies exact grid/road optimality oracles (pinned SHA-256) and 60,000 hostile fuzz trials for pathfind.
-    (sec "pathfind" '((rat run-pdf-compiles ("pathfind_limits" "pathfind_grid" "pathfind_road" "pathfind"))
+    (sec "pathfind" '((rat run-pdf-compiles ("query.pathfind_limits" "query.pathfind_grid" "query.pathfind_road" "query.pathfind"))
       (ra run-modes "pathfind exact optimality oracles --strict-types --caps none" "tests/stdlib/data/pathfind_test.aln" strict
         "JPS=240 FOURWAY=40 THETA=80 FLOW_CELLS=1440 ROAD_CH=600 DIGEST=96a1a671fe025a0a3d889df73b304781d1b0a17eeebd52f1ae70f8cd4be49228 ALL_TESTS_PASSED"
         all)

@@ -1,6 +1,6 @@
 ;;; Symmetric normalized Laplacian eigenvectors, Cheeger sweeps and spectral clustering.
-(module graph_spectral
-  (import graph_comm :as g)
+(module query.graph_spectral
+  (import query.graph_comm :as g)
   (import common_util :as _cu)
   (import result :as r)
   (export Fiedler fiedler-value fiedler-vector fiedler-residual graph-fiedler

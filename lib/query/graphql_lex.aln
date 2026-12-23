@@ -1,9 +1,9 @@
 ;; GraphQL lexical scanners, token accounting and source diagnostics, independent of the public AST.
-(module graphql_lex
+(module query.graphql_lex
   (import result :as res)
   (import common_util :as _cu)
   (import json_scan :as scan)
-  (import graphql_limits :only (sat-cap imin))
+  (import query.graphql_limits :only (sat-cap imin))
   (export hex4-str peek-at cont? clip Px fail fail-limit name-start? digit? name-end digit-run line-col line-end
     comment-end block-scan skip-ignored st-pos peek adv nodes+ alias+ tok-desc expected expect open kw? expect-kw
     scan-string scan-block scan-number p-name op-kind p-delimited opt-byte p-locations ext-check type-system-kw?
