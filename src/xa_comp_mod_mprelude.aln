@@ -2804,14 +2804,6 @@
           (let ((kept (xa-shake-filter-ord names vis nil)) (v (cdr (cdr (cdr mod)))))
             (xa-cmod-with-v mod (put v 1 kept))))))))
 
-;; True when symbol `s` is an FFI/FP16/bit-cast runtime helper requiring zero-lifecycle freestanding.
-(def xa-fsc-h-rt-trig-p (s)
-  (and (stringp s) (or (string-eq-at s 0 "rt_ffi_") (string-eq-at s 0 "rt_f16_") (string-eq-at s 0 "rt_f32_")
-                       (string-eq-at s 0 "rt_b_u64_") (equal s "rt_b_u64")
-                       (equal s "rt_b_f64_to_f32_bits") (equal s "rt_w1d_val_to_low_u64")
-                       (equal s "rt_w1d_u64_to_val") (equal s "rt_w1d_i64_to_val")
-                       (equal s "rt_u64_to_val") (equal s "rt_i64_to_val") (equal s "rt_w1d_val_to_low_u64"))))
-
 ;; True when any parameter or return type in `(ps, rs)` is `"f64"`.
 (def- xa-fsc-hfn-f64-sig-p (ps rs)
   (cond ((pairp ps) (if (equal (str (xa-air-v-param-type (car ps))) "f64") t (xa-fsc-hfn-f64-sig-p (cdr ps) rs)))
@@ -2974,11 +2966,12 @@
 ;; Stamp `"freestanding"` and pre-opt `"fsc-need"` (hard FFI/FP16/FP32) or `"fsc-f64-h"` (optional pure `f64` helper) onto `hmod`,
 ;; and fail closed on any mutual tailcall cycle through a `>gcap`-GPR / `>8`-FP stack-arg function (preserving `-O1 == -O2 == -Os` parity).
 (def xa-fsc-mark-hmod (exps hmod)
-  (let* ((fns (xa-air-mod-funcs hmod))
+  (let* ((eff-exps (xa-fsc-exps-eff exps nil))
+         (fns (xa-fsc-stamp-h2l-fns (xa-air-mod-funcs hmod) nil))
          (gcap (if (and (pairp fns) (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "tgt-a64")) 8 6))
-         (_tc (xa-fsc-check-tc-cycles fns (xa-fsc-hmod-stk-cands fns (xa-fsc-hmod-exp-map exps (map)) gcap (map))))
+         (_tc (xa-fsc-check-tc-cycles fns (xa-fsc-hmod-stk-cands fns (xa-fsc-hmod-exp-map eff-exps (map)) gcap (map))))
          (at0 (cons "freestanding" (xa-air-mod-attrs hmod)))
-         (kd (xa-fsc-hmod-need-p exps (xa-be-wasm-fn-map fns (map)) nil (map)))
+         (kd (xa-fsc-hmod-need-p eff-exps (xa-be-wasm-fn-map fns (map)) nil (map)))
          (at1 (cond ((eq kd 'hard) (cons "fsc-need" at0)) ((eq kd 'f64) (cons "fsc-f64-h" at0)) (t at0))))
     (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) fns at1)))
 

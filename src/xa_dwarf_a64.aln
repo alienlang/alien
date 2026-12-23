@@ -1,6 +1,7 @@
 ;;; xa_dwarf_a64.aln
-;;; `alien -g` for AArch64: the fixed-width decoder that feeds the shared CFA dataflow of `xa_dwarf_cfi.aln`, the
-;;; post-layout capture hook of the AArch64 static ELF linker, and the `-g` AArch64 compiler entry point.
+;;; AArch64 `-g` DWARF CFI decoder and static ELF capture hook (`xa_dwarf_cfi.aln`), Wasm32 `--wasm-reloc`
+;;; Linking v2 + `reloc.*` relocatable object emitter and constant-address provenance analyzer, `export-c`
+;;; `c-struct` by-value ABI lowering (C11 header, SysV AMD64, AAPCS64), and freestanding IEEE-754 f64 helpers.
 
 ;; ---------------------------------------------------------------------------
 ;; Instruction classification
@@ -506,3 +507,2216 @@
          (cmod2 (if (null on-p) cmod1 (xa-on-cmod-enable cmod1)))
          (res (xa-be-a64-build-elf-from-cmod cmod2 prof)))
     (xa-on-finish-dbg-cap on-p forms (xa-on-cli-origins-path) res dbg t (xa-on-opt-str o2) "aarch64-linux" "a64-elf")))
+
+;;; ============================================================================
+;;; Wasm32 Relocatable Object (.o) Emitter (`--wasm-reloc`, Linking v2 + reloc.*)
+;;; ============================================================================
+
+;; True when FFI type `ty` is allowed in `--wasm-reloc` leaf exports/imports (scalars + `c-ptr`).
+(def- xa-wr-ty-ok-p (ty) (let ((s (str ty))) (or (xa-be-wasm-mcu-scalar-ty-p s) (equal s "c-ptr"))))
+
+;; True when every parameter in `ps` satisfies `xa-wr-ty-ok-p`.
+(def- xa-wr-ps-ok-p (ps) (cond ((null ps) t) ((xa-wr-ty-ok-p (cdr (car ps))) (xa-wr-ps-ok-p (cdr ps))) (t nil)))
+
+;; True when every `export-c` or `extern-c` decl in `ds` uses only scalars/`c-ptr` (and `void` return).
+(def xa-wr-decls-ok-p (ds)
+  (if (null ds) t
+    (let* ((d (car ds)) (rt (str (nth 4 d))))
+      (if (and (xa-wr-ps-ok-p (nth 3 d)) (or (equal rt "void") (xa-wr-ty-ok-p rt)))
+        (xa-wr-decls-ok-p (cdr ds)) nil))))
+
+;; Validate `--wasm-reloc` option combinations fail-closed at CLI parse time.
+(def xa-obj-wasm-reloc-chk-cli (wo td lib-p dbg-p)
+  (cond
+    ((or (null wo) (null (get wo "reloc"))) t)
+    ((not lib-p) (error "Target error: --wasm-reloc requires --lib on a wasm32 target"))
+    ((xa-tgt-wasi-p td) (error "Target error: --wasm-reloc requires wasm32-unknown-unknown (not wasm32-wasi)"))
+    ((not (xa-obj-wasm-embedded-wo-p wo)) (error "Target error: --wasm-reloc requires --wasm-embedded"))
+    ((not (null (get wo "import-memory"))) (error "Target error: --wasm-reloc cannot be combined with --wasm-import-memory (memory is imported as env.__linear_memory)"))
+    ((not (null (get wo "minimal-abi"))) (error "Target error: --wasm-reloc cannot be combined with --wasm-minimal-abi"))
+    (dbg-p (error "Target error: --wasm-reloc cannot be combined with -g DWARF"))
+    (t t)))
+
+;; Resolve `(a64/a32/tslot ...)` address placeholders in `xa-be-wasm-resolve-body` when `--wasm-reloc` is active.
+;; Emits opaque `(reloc 'data v)` / `(reloc 'tbl sl)` pseudo-instructions that peephole passes never fold or reorder.
+(def xa-obj-wasm-reloc-resolve-x (x amap thunks out)
+  (cond
+    ((or (eq (car x) 'a64) (eq (car x) 'a32))
+     (let* ((lbl (nth 1 x)) (a (get amap lbl))
+            (_ (if (null a) (error (cat "xa-be-wasm: unresolved data label " (str lbl))) t))
+            (v (+ a (nth 2 x)))
+            (p (list 'reloc 'data v)))
+       (if (eq (car x) 'a64) (cons p (cons 173 out)) (cons p out))))
+    (t (let* ((fnm (nth 1 x)) (sl (if (null thunks) nil (get thunks fnm)))
+              (_ (if (null sl) (error (cat "xa-be-wasm: unresolved thunk slot " (str fnm))) t)))
+         (cons (list 'reloc 'tbl sl) (cons 173 out))))))
+
+;; Append a 5-byte padded unsigned LEB128 (32-bit) onto reversed byte accumulator `acc`.
+(def- xa-wr-uleb5 (v acc)
+  (let* ((u (mod v 4294967296))
+         (b0 (fxor (fxand u 127) 128))
+         (b1 (fxor (fxand (fxshr u 7) 127) 128))
+         (b2 (fxor (fxand (fxshr u 14) 127) 128))
+         (b3 (fxor (fxand (fxshr u 21) 127) 128))
+         (b4 (fxand (fxshr u 28) 15)))
+    (cons b4 (cons b3 (cons b2 (cons b1 (cons b0 acc)))))))
+
+;; Append a 5-byte padded signed LEB128 (32-bit) onto reversed byte accumulator `acc`.
+(def- xa-wr-sleb5 (v acc)
+  (let* ((s (xa-obj-wasm-norm-i32 v))
+         (u (if (< s 0) (+ s 4294967296) s))
+         (b0 (fxor (fxand u 127) 128))
+         (b1 (fxor (fxand (fxshr u 7) 127) 128))
+         (b2 (fxor (fxand (fxshr u 14) 127) 128))
+         (b3 (fxor (fxand (fxshr u 21) 127) 128))
+         (b4 (fxand (if (< s 0) (fxor (fxshr u 28) 112) (fxshr u 28)) 127)))
+    (cons b4 (cons b3 (cons b2 (cons b1 (cons b0 acc)))))))
+
+;; Append a length-prefixed Wasm UTF-8 name onto reversed accumulator `acc`.
+(def- xa-wr-name (s acc) (xa-obj-unpack-str s 0 (len s) (xa-obj-wasm-uleb (len s) acc)))
+
+;; Wrap reversed payload `body-rev` as Wasm section `id` when `emit-p` is non-nil.
+(def- xa-wr-sec (id body-rev emit-p acc)
+  (if (not emit-p) acc
+    (let ((sz (xa-obj-wasm-len body-rev)))
+      (xa-obj-wasm-bs (reverse body-rev) (xa-obj-wasm-uleb sz (cons id acc))))))
+
+;; Encode Type section entries `ts` onto reversed `acc`.
+(def- xa-wr-types (ts acc)
+  (if (null ts) acc
+    (let* ((t0 (car ts)) (ps (nth 0 t0)) (rs (nth 1 t0))
+           (a1 (xa-obj-wasm-bs ps (xa-obj-wasm-uleb (xa-obj-wasm-len ps) (cons 96 acc)))))
+      (xa-wr-types (cdr ts) (xa-obj-wasm-bs rs (xa-obj-wasm-uleb (xa-obj-wasm-len rs) a1))))))
+
+;; Encode function Import entries `is` onto reversed `acc`.
+(def- xa-wr-fimps (is acc)
+  (if (null is) acc
+    (let ((im (car is)))
+      (xa-wr-fimps (cdr is) (xa-obj-wasm-uleb (nth 2 im) (cons 0 (xa-wr-name (nth 1 im) (xa-wr-name (nth 0 im) acc))))))))
+
+;; Encode Function section type indices `fs` onto reversed `acc`.
+(def- xa-wr-funcsec (fs acc)
+  (if (null fs) acc (xa-wr-funcsec (cdr fs) (xa-obj-wasm-uleb (nth 0 (car fs)) acc))))
+
+;; Encode Global section entries `gs` onto reversed `acc`.
+(def- xa-wr-globals (gs acc)
+  (if (null gs) acc
+    (let* ((g (car gs)) (m (if (nth 1 g) 1 0)))
+      (xa-wr-globals (cdr gs) (cons 11 (xa-obj-wasm-bs (nth 2 g) (cons m (cons (nth 0 g) acc))))))))
+
+;; Encode Elem section entries `es` onto reversed `acc`.
+(def- xa-wr-elems (es acc)
+  (if (null es) acc
+    (let* ((e (car es)) (fxs (nth 1 e))
+           (a1 (xa-obj-wasm-uleb (xa-obj-wasm-len fxs) (cons 11 (xa-obj-wasm-i32-const (nth 0 e) (cons 0 acc))))))
+      (xa-wr-elems (cdr es) (xa-wr-uleb-list fxs a1)))))
+
+;; Encode a list of unsigned LEB integers `xs` onto reversed `acc`.
+(def- xa-wr-uleb-list (xs acc) (if (null xs) acc (xa-wr-uleb-list (cdr xs) (xa-obj-wasm-uleb (car xs) acc))))
+
+;; True when target descriptor `td` has `--wasm-reloc` enabled.
+(def xa-wr-td-reloc-p (td)
+  (and (pairp td) (xa-tgt-wasm-p td) (mapp (nth 8 td)) (not (null (get (nth 8 td) "reloc")))))
+
+;; True when Wasm target descriptor `td` omits lifecycle exports (`--wasm-reloc` or `--wasm-minimal-abi`).
+(def xa-wr-td-nolife-p (td)
+  (and (pairp td) (xa-tgt-wasm-p td) (mapp (nth 8 td))
+       (or (not (null (get (nth 8 td) "reloc"))) (not (null (get (nth 8 td) "minimal-abi"))))))
+
+;; Relocatable-mode runtime overrides: zero-fixed-memory fatal traps, zero-heap `rt_ffi_val_to_{i32,u32}`, and
+;; C-pointer FFI helpers without the standalone 4 KiB guard (NULL == 0 and dynamic `memory.size` OOB traps remain).
+(def xa-wr-diet-reloc-routines ()
+  '((routine "rt_fatal_str" ((msg val)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_fatal_str_ex" ((msg val) (nl i64)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_fatal_str_plain" ((msg val)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_ffi_trap_msg" ((msg val)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_err_expects" ((pfx val) (w i64)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_wasm_error_str" ((msg val)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_err_val" ((a val)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_b_error" ((argc i64) (argv ptr)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_err_arity_clo" ((clo val) (got i64)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_err_vsz" ((mx i64)) -> () (attrs noguard noreturn) (call-void "rt_wasm_host_exit" 1) (ret))
+    (routine "rt_ffi_val_to_i64" ((v val)) -> (i64) (attrs noguard)
+      (let ((w i64 (val->i64 v)))
+        (if (== (and w 7) 0) (ret (sar w 3)))
+        (call-void "rt_wasm_host_exit" 1) (ret 0)))
+    (routine "rt_ffi_val_to_u64" ((v val)) -> (i64) (attrs noguard)
+      (let ((w i64 (val->i64 v)))
+        (if (== (and w 7) 0)
+          (let ((n i64 (sar w 3)))
+            (if (< n 0) (progn (call-void "rt_wasm_host_exit" 1) (ret 0)))
+            (ret n)))
+        (call-void "rt_wasm_host_exit" 1) (ret 0)))
+    (routine "rt_ffi_val_to_i32" ((v val)) -> (i64) (attrs noguard)
+      (let ((n i64 (call "rt_ffi_val_to_i64" v)))
+        (if (or (< n -2147483648) (> n 2147483647)) (progn (call-void "rt_wasm_host_exit" 1) (ret 0)))
+        (ret n)))
+    (routine "rt_ffi_val_to_u32" ((v val)) -> (i64) (attrs noguard)
+      (let ((n i64 (call "rt_ffi_val_to_u64" v)))
+        (if (u> n 4294967295) (progn (call-void "rt_wasm_host_exit" 1) (ret 0)))
+        (ret n)))
+    (routine "rt_ffi_i64_to_val" ((x i64)) -> (val) (attrs noguard)
+      (let ((s i64 (shl x 3)))
+        (if (!= (sar s 3) x) (progn (call-void "rt_wasm_host_exit" 1) (ret (nil))))
+        (ret (i64->val s))))
+    (routine "rt_ffi_u64_to_val" ((x i64)) -> (val) (attrs noguard)
+      (if (u> x 1152921504606846975) (progn (call-void "rt_wasm_host_exit" 1) (ret (nil))))
+      (ret (i64->val (shl x 3))))
+    (routine "rt_wasm_ffi_addr" ((pv val) (offv val) (sz i64) (wv i64)) -> (i64) (attrs noguard wasm-unchecked)
+      (let* ((wp i64 (val->i64 pv)) (wo i64 (val->i64 offv)))
+        (if (!= (and wp 7) 0) (call-void "rt_err_not_num"))
+        (let ((p i64 (sar wp 3)))
+          (if (< p 0) (call-void "rt_wasm_host_exit" 1))
+          (if (!= (and wo 7) 0) (call-void "rt_err_not_num"))
+          (if (== p 0) (call-void "rt_wasm_host_exit" 1))
+          (let* ((off i64 (sar wo 3)) (top i64 (shl (call "rt_wasm_memory_size") 16)) (addr i64 (+ p off)))
+            (if (or (u> p top) (and (>= off 0) (u> off (- top p))) (and (< off 0) (u> (- 0 off) p)))
+              (call-void "rt_wasm_host_exit" 1))
+            (if (!= (and wv 7) 0) (call-void "rt_err_not_num"))
+            (if (== addr 0) (call-void "rt_wasm_host_exit" 1))
+            (if (u> (and sz 15) (- top addr)) (call-void "rt_wasm_host_exit" 1))
+            (ret addr)))))
+    (routine "rt_ffi_write_i64" ((pv val) (offv val) (v val)) -> (val) (attrs noguard wasm-unchecked)
+      (let* ((wv i64 (val->i64 v)) (addr i64 (call "rt_wasm_ffi_addr" pv offv 24 0)))
+        (if (!= (and wv 7) 0) (call-void "rt_err_not_num"))
+        (store i64 (i64->ptr addr) 0 (sar wv 3))
+        (ret (nil))))))
+
+;; Emit `l.loadx` under `--wasm-reloc` with zero memarg offset and dynamic bounds check.
+(def xa-wr-cfg-loadx (rest off mty dn sk zp fx mc acc)
+  (let ((r (xa-be-wasm-addrx (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc (xa-be-wasm-slot-pre sk fx acc))))
+    (cons (xa-be-wasm-set-pre dn sk (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty-oz mty 0 zp (car r))) (cdr r))))
+
+;; Emit `l.storex` under `--wasm-reloc` with zero memarg offset and dynamic bounds check.
+(def xa-wr-cfg-storex (rest off mty vop fx mc acc)
+  (let* ((r0 (xa-be-wasm-addrx (nth 0 rest) (nth 1 rest) (nth 2 rest) off (xa-be-wasm-mem-width mty) fx mc acc))
+         (r1 (xa-be-wasm-op vop (xa-be-wasm-mem-vt mty) nil fx (cdr r0) (car r0))))
+    (cons (xa-be-wasm-store-ty-o mty 0 (car r1)) (cdr r1))))
+
+;; Outlined 61-bit signed fixnum guard `rt_wasm_leaf_chk_i64(x: i64)`: traps on `((x<<3)>>s3) != x`; updates `$g_leaf_err` unless `--wasm-minimal-abi`/`--wasm-reloc`.
+(def xa-be-wasm-leaf-chk-i64-body (mc)
+  (if (or (xa-be-wasm-o mc "minimal-abi") (xa-be-wasm-o mc "reloc"))
+    (xa-be-wasm-asm nil (lget 0) (i64 3) (op 134) (i64 3) (op 135) (lget 0) (op 82) (if 64) (unreach) (end))
+    (xa-be-wasm-asm nil (lget 0) (i64 3) (op 134) (i64 3) (op 135) (lget 0) (op 82)
+      (if 64) (i64 -1) (gset (xa-be-wasm-g-leaf-err)) (unreach) (end) (i64 0) (gset (xa-be-wasm-g-leaf-err)))))
+
+;; Outlined 60-bit unsigned fixnum guard `rt_wasm_leaf_chk_u64(x: i64)`: traps on `(x>>>60) != 0`; updates `$g_leaf_err` unless `--wasm-minimal-abi`/`--wasm-reloc`.
+(def xa-be-wasm-leaf-chk-u64-body (mc)
+  (if (or (xa-be-wasm-o mc "minimal-abi") (xa-be-wasm-o mc "reloc"))
+    (xa-be-wasm-asm nil (lget 0) (i64 60) (op 136) (op 167) (if 64) (unreach) (end))
+    (xa-be-wasm-asm nil (lget 0) (i64 60) (op 136) (op 167)
+      (if 64) (i64 -1) (gset (xa-be-wasm-g-leaf-err)) (unreach) (end) (i64 0) (gset (xa-be-wasm-g-leaf-err)))))
+
+;; Inline `--wasm-reloc` address check: traps on NULL (0) or >= 2^32 (allowing valid C pointers < 4096 like 1024);
+;; Wasm load/store natively bounds-checks against dynamic `memory.size`.
+(def xa-wr-chk-addr (fx acc)
+  (let ((ta (get fx "ta")))
+    (->> acc
+      (xa-obj-wasm-local-tee ta)
+      (xa-obj-wasm-i64-const 1)
+      (xa-obj-wasm-op 125)
+      (xa-obj-wasm-i64-const 4294967294)
+      (xa-obj-wasm-op 86)
+      (xa-obj-wasm-if 64)
+      (xa-obj-wasm-unreachable)
+      (xa-obj-wasm-end)
+      (xa-obj-wasm-local-get ta)
+      (xa-obj-wasm-op 167))))
+
+;; Inline `--wasm-reloc` checked bulk `memory.copy` / `memory.fill` (zero globals, zero 4 KiB floor, NULL/u32 trap).
+(def xa-wr-emit-mem-bulk (args copy-p fx mc acc)
+  (let* ((ta (get fx "ta")) (tb (get fx "tb")) (tc (get fx "tc"))
+         (r0 (xa-be-wasm-op (nth 2 args) 126 nil fx mc acc))
+         (a0 (xa-be-wasm-asm (car r0) (ltee tc) (i64 0) (op 85) (if 64)
+               (lget tc) (i64 4294967295) (op 86) (if 64) (unreach) (end)))
+         (r1 (xa-be-wasm-op (nth 0 args) 126 nil fx (cdr r0) a0))
+         (a1 (xa-be-wasm-asm (xa-wr-chk-addr fx (car r1))
+               (lget ta) (lget tc) (op 124) (i64 4294967296) (op 86) (if 64) (unreach) (end)))
+         (r2 (if copy-p
+               (let* ((rs (xa-be-wasm-op (nth 1 args) 126 nil fx (cdr r1) a1))
+                      (as (xa-be-wasm-asm (car rs) (ltee tb) (i64 1) (op 125) (i64 4294967294) (op 86) (if 64) (unreach) (end)
+                            (lget tb) (lget tc) (op 124) (i64 4294967296) (op 86) (if 64) (unreach) (end)
+                            (lget tb) (op 167))))
+                 (cons as (cdr rs)))
+               (xa-be-wasm-op (nth 1 args) 127 nil fx (cdr r1) a1)))
+         (a3 (xa-obj-wasm-op 167 (xa-obj-wasm-local-get tc (car r2)))))
+    (cons (xa-obj-wasm-end (if copy-p (xa-obj-wasm-memory-copy a3) (xa-obj-wasm-memory-fill a3))) (cdr r2))))
+
+;; Marshal `--wasm-reloc` export-c params `i..` onto the operand stack with zero globals and zero runtime calls.
+(def- xa-wr-exp-params (ps avts i acc)
+  (if (null ps) acc
+    (let* ((s (str (cdr (car ps)))) (uf (and (pairp avts) (equal (car avts) "f64")))
+           (a1 (cond
+                 ((and uf (equal s "f64")) (xa-obj-wasm-local-get i acc))
+                 ((and uf (equal s "f32")) (cons 187 (xa-obj-wasm-local-get i acc)))
+                 ((equal s "i32") (xa-be-wasm-asm acc (lget i) (op 172) (i64 3) (op 134)))
+                 ((or (equal s "u32") (equal s "c-ptr")) (xa-be-wasm-asm acc (lget i) (op 173) (i64 3) (op 134)))
+                 ((or (equal s "i64") (equal s "int"))
+                  (xa-be-wasm-asm acc (lget i) (i64 1152921504606846976) (op 124) (i64 61) (op 136) (op 80)
+                    (if 126) (lget i) (i64 3) (op 134) (else) (unreach) (end)))
+                 ((equal s "u64")
+                  (xa-be-wasm-asm acc (lget i) (i64 60) (op 136) (op 80)
+                    (if 126) (lget i) (i64 3) (op 134) (else) (unreach) (end)))
+                 ((equal s "bool")
+                  (xa-be-wasm-asm acc (lget i) (i32 255) (op 113)
+                    (if 126) (xa-be-wasm-addr32 "rt_val_t" 0) (mem 41 3 0) (else) (i64 7) (end)))
+                 (t (error (cat "Target error: --wasm-reloc unsupported export-c param type " s))))))
+      (xa-wr-exp-params (cdr ps) (if (pairp avts) (cdr avts) nil) (fx+ i 1) a1))))
+
+;; Unbox `--wasm-reloc` export-c return value with zero globals and zero runtime calls (trapping via `unreachable`).
+(def- xa-wr-ffi-out (rs rloc tb fixret-p rf64 irvt acc)
+  (cond
+    ((equal rs "void") (if (null irvt) acc (xa-obj-wasm-drop acc)))
+    (rf64 (if (equal rs "f32") (cons 182 acc) acc))
+    ((equal rs "bool") (xa-be-wasm-asm acc (i64 7) (op 82)))
+    ((and fixret-p (or (equal rs "i64") (equal rs "int"))) (xa-be-wasm-asm acc (i64 3) (op 135)))
+    ((or (equal rs "i64") (equal rs "int"))
+     (xa-be-wasm-asm acc (ltee rloc) (i64 7) (op 131) (op 80)
+       (if 126) (lget rloc) (i64 3) (op 135) (else) (unreach) (end)))
+    ((equal rs "u64")
+     (xa-be-wasm-asm acc (ltee rloc) (i64 7) (op 131) (op 80) (lget rloc) (i64 0) (op 89) (op 113)
+       (if 126) (lget rloc) (i64 3) (op 135) (else) (unreach) (end)))
+    ((equal rs "i32")
+     (xa-be-wasm-asm acc (ltee rloc) (i64 7) (op 131) (op 80)
+       (lget rloc) (i64 3) (op 135) (ltee tb) (i64 2147483648) (op 124) (i64 32) (op 136) (op 80) (op 113)
+       (if 127) (lget tb) (op 167) (else) (unreach) (end)))
+    ((or (equal rs "u32") (equal rs "c-ptr"))
+     (xa-be-wasm-asm acc (ltee rloc) (i64 7) (op 131) (op 80)
+       (lget rloc) (i64 3) (op 135) (ltee tb) (i64 4294967295) (op 88) (op 113)
+       (if 127) (lget tb) (op 167) (else) (unreach) (end)))
+    (t (error (cat "Target error: --wasm-reloc unsupported export-c return type " rs)))))
+
+;; Generate a zero-global, zero-init `--wasm-reloc` export-c wrapper (reusing pure-leaf zero-opt when eligible).
+(def xa-wr-gen-export-reloc (d csym pvts rvt ps info ret mc)
+  (cond
+    ((not (equal (xa-ffi-exp-on-error d) 0))
+     (error (cat "Target error: --wasm-reloc does not support non-zero :on-error on zero-lifecycle leaf export " csym)))
+    ((xa-be-wasm-pure-leaf-exp-p d mc)
+     (xa-be-wasm-gen-export-mcu csym pvts rvt ps info ret mc))
+    (t
+     (let* ((rloc (xa-list-len pvts))
+            (tb (fx+ rloc 1))
+            (fxm (get mc "fixret"))
+            (fixret-p (and (not (null fxm)) (not (null (get fxm csym)))))
+            (rs (str ret))
+            (irvt (xa-be-wasm-info-rvt info))
+            (rf64 (and (equal irvt 124) (or (equal rs "f64") (equal rs "f32"))))
+            (need2 (or (equal rs "i32") (equal rs "u32") (equal rs "c-ptr")))
+            (need1 (or (equal rs "u64") (and (not fixret-p) (or (equal rs "i64") (equal rs "int")))))
+            (locs (cond (need2 (list 126 126)) (need1 (list 126)) (t nil)))
+            (call0 (xa-obj-wasm-call (nth 0 info) (xa-wr-exp-params ps (nth 1 info) 0 nil))))
+       (->>
+         (cond
+           ((null irvt) (if (equal rs "void") call0 (xa-obj-wasm-i64-const 7 call0)))
+           (rf64 (xa-be-wasm-call-legacy info call0))
+           (t (xa-be-wasm-conv irvt 126 (xa-be-wasm-call-legacy info call0))))
+         (xa-wr-ffi-out rs rloc tb fixret-p rf64 irvt)
+         (list csym pvts (if (null rvt) nil (list rvt)) locs))))))
+
+;; Keep link-time targets of static pointer cells (`rt_val_t`, `rt_val_empty_str`) live in `--wasm-reloc`.
+(def xa-wr-live-static-refs (ref)
+  (let* ((r1 (if (has ref "rt_val_t") (put (put (put ref "rt_wasm_static_sym_t" t) "rt_wasm_static_str_t" t) "rt_str_empty" t) ref)))
+    (if (has r1 "rt_val_empty_str") (put r1 "rt_str_empty" t) r1)))
+
+;; Rewrite `rt_val_t`, `rt_val_empty_str`, and `rt_wasm_static_sym_t` cells to link-time `(47 lbl addend)` pointers
+;; so `--wasm-reloc` emits `reloc.DATA` (`R_WASM_MEMORY_ADDR_I32`) and needs zero `__wasm_rt_init`.
+(def xa-wr-patch-static-ptrs (xs acc)
+  (if (null xs) (reverse acc)
+    (let ((x (car xs)) (tl (cdr xs)))
+      (cond
+        ((and (pairp x) (fx= (car x) 0) (equal (nth 1 x) "rt_val_t") (pairp tl) (fx= (car (car tl)) 46))
+         (xa-wr-patch-static-ptrs (cdr tl) (cons (list 47 "rt_wasm_static_sym_t" 3) (cons x acc))))
+        ((and (pairp x) (fx= (car x) 0) (equal (nth 1 x) "rt_val_empty_str") (pairp tl) (fx= (car (car tl)) 46))
+         (xa-wr-patch-static-ptrs (cdr tl) (cons (list 47 "rt_str_empty" 2) (cons x acc))))
+        ((and (pairp x) (fx= (car x) 0) (equal (nth 1 x) "rt_wasm_static_sym_t") (pairp tl) (pairp (cdr tl))
+              (fx= (car (car tl)) 46) (fx= (car (cadr tl)) 46))
+         (xa-wr-patch-static-ptrs (cddr tl)
+           (cons (list 47 "rt_wasm_static_str_t" 2) (cons (car tl) (cons x acc)))))
+        (t (xa-wr-patch-static-ptrs tl (cons x acc)))))))
+
+;; Compute normalized relocatable data segments `((orig-off new-off len bytes) ...)` starting at 0 (16B aligned); returns `(cons segs total-sz)`.
+(def- xa-wr-plan-datas (ds cur acc)
+  (if (null ds) (cons (reverse acc) cur)
+    (let* ((d (car ds)) (orig (nth 0 d)) (bs (nth 1 d)) (ln (xa-obj-wasm-len bs))
+           (aligned (fxand (fx+ cur 15) -16)))
+      (xa-wr-plan-datas (cdr ds) (fx+ aligned ln) (cons (list orig aligned ln bs) acc)))))
+
+;; Binary-search sorted `pvec` in O(log S): strict half-open `[orig, orig+ln)` when `end-p=nil`, exact end when `end-p=t`.
+(def- xa-wr-bsearch-seg (pvec (lo i64) (hi i64) v end-p)
+  (if (fx> lo hi)
+    nil
+    (let* ((mid (fxshr (fx+ lo hi) 1))
+           (d (vec-ref pvec mid))
+           (orig (nth 0 d))
+           (ln (nth 2 d))
+           (end (+ orig ln)))
+      (cond
+        (end-p
+         (cond ((< v end) (xa-wr-bsearch-seg pvec lo (fx- mid 1) v t))
+               ((> v end) (xa-wr-bsearch-seg pvec (fx+ mid 1) hi v t))
+               (t (cons mid ln))))
+        ((< v orig) (xa-wr-bsearch-seg pvec lo (fx- mid 1) v nil))
+        ((>= v end) (xa-wr-bsearch-seg pvec (fx+ mid 1) hi v nil))
+        (t (cons mid (- v orig)))))))
+
+;; Locate data segment `(cons seg-idx addend)` containing `v` in sorted `pvec` (`O(log S)`): strict half-open first, exact-end fallback.
+(def- xa-wr-find-data-seg (pvec (n i64) v)
+  (if (fx<= n 0) nil
+    (let ((hit (xa-wr-bsearch-seg pvec 0 (fx- n 1) v nil)))
+      (if (not (null hit)) hit (xa-wr-bsearch-seg pvec 0 (fx- n 1) v t)))))
+
+;; Rewrite segment payload bytes `bs` applying 4-byte little-endian patches in `pmap` (`in-seg-off -> (b0 b1 b2 b3)`).
+(def- xa-wr-patch-seg-bs (bs (off i64) pmap acc)
+  (if (null bs) (reverse acc)
+    (let ((p (get pmap off)))
+      (if (null p)
+        (xa-wr-patch-seg-bs (cdr bs) (fx+ off 1) pmap (cons (car bs) acc))
+        (xa-wr-patch-seg-bs (xa-be-wasm-drop-n bs 4) (fx+ off 4) pmap (xa-obj-wasm-bs p acc))))))
+
+;; Partition `drels` entries falling inside segment `[orig, orig+ln)` into `(list pmap rels-rev rem-drels)`.
+(def- xa-wr-seg-drels (drels orig end (seg-start i64) pvec (nseg i64) emap (dsb i64) pmap rels rem)
+  (if (null drels) (list pmap rels (reverse rem))
+    (let* ((dr (car drels)) (kind (nth 0 dr)) (pos (nth 1 dr)) (tgt (nth 2 dr)))
+      (if (and (>= pos orig) (< pos end))
+        (let ((inoff (- pos orig)))
+          (if (eq kind 'data-mem)
+            (let* ((hit (xa-wr-find-data-seg pvec nseg tgt))
+                   (_ (if (null hit) (error (cat "xa-wasm-reloc: reloc.DATA target outside segments: " (str tgt))) t))
+                   (pb (reverse (xa-obj-wasm-le (mod (cdr hit) 4294967296) 4 nil))))
+              (xa-wr-seg-drels (cdr drels) orig end seg-start pvec nseg emap dsb
+                (put pmap inoff pb)
+                (cons (list 5 (fx+ seg-start inoff) (fx+ dsb (car hit)) (cdr hit)) rels) rem))
+            (let* ((fi (get emap tgt))
+                   (_ (if (null fi) (error (cat "xa-wasm-reloc: reloc.DATA unresolved table slot " (str tgt))) t))
+                   (pb (reverse (xa-obj-wasm-le (mod tgt 4294967296) 4 nil))))
+              (xa-wr-seg-drels (cdr drels) orig end seg-start pvec nseg emap dsb
+                (put pmap inoff pb)
+                (cons (list 2 (fx+ seg-start inoff) fi) rels) rem))))
+        (xa-wr-seg-drels (cdr drels) orig end seg-start pvec nseg emap dsb pmap rels (cons dr rem))))))
+
+;; Encode normalized relocatable Data segments `pds` with exact `reloc.DATA` entries; returns `(cons data-rev drels-fwd)`.
+(def- xa-wr-datas-reloc (pds drels (cur-off i64) pvec (nseg i64) emap (dsb i64) acc rels)
+  (if (null pds)
+    (if (pairp drels)
+      (error (cat "xa-wasm-reloc: reloc.DATA source offset outside segments: " (str (nth 1 (car drels)))))
+      (cons acc (reverse rels)))
+    (let* ((d (car pds)) (orig (nth 0 d)) (noff (nth 1 d)) (ln (nth 2 d)) (bs0 (nth 3 d))
+           (hdr (xa-obj-wasm-uleb ln (cons 11 (xa-obj-wasm-i32-const noff (cons 0 nil)))))
+           (hlen (xa-obj-wasm-len hdr))
+           (seg-start (fx+ cur-off hlen))
+           (pr (if (null drels) (list nil nil nil)
+                 (xa-wr-seg-drels drels orig (+ orig ln) seg-start pvec nseg emap dsb (map) nil nil)))
+           (bs1 (if (or (null drels) (fx= (map-len (nth 0 pr)) 0)) bs0 (xa-wr-patch-seg-bs bs0 0 (nth 0 pr) nil)))
+           (acc1 (xa-obj-wasm-bs bs1 (xa-obj-wasm-bs (reverse hdr) acc)))
+           (rels1 (xa-rev-prepend (reverse (nth 1 pr)) rels)))
+      (xa-wr-datas-reloc (cdr pds) (nth 2 pr) (fx+ seg-start ln) pvec nseg emap dsb acc1 rels1))))
+
+;; Group consecutive equal local valtypes in `ls` into RLE `(count . valtype)` pairs.
+(def- xa-wr-local-runs (ls cur cnt acc)
+  (cond
+    ((null ls) (reverse (if (fx> cnt 0) (cons (cons cnt cur) acc) acc)))
+    ((and (fx> cnt 0) (fx= (car ls) cur)) (xa-wr-local-runs (cdr ls) cur (fx+ cnt 1) acc))
+    (t (xa-wr-local-runs (cdr ls) (car ls) 1 (if (fx> cnt 0) (cons (cons cnt cur) acc) acc)))))
+
+;; Encode RLE local runs `rs` onto reversed `acc`.
+(def- xa-wr-enc-runs (rs acc)
+  (if (null rs) acc (xa-wr-enc-runs (cdr rs) (cons (cdr (car rs)) (xa-obj-wasm-uleb (car (car rs)) acc)))))
+
+;; Build `(old-byte-off -> reloc-tag)` map from one function's `dbg-rows` (`((off . payload) ...)`).
+(def- xa-wr-dbg-rmap (rows m)
+  (if (null rows) m
+    (let* ((r (car rows)) (pay (cdr r)))
+      (xa-wr-dbg-rmap (cdr rows)
+        (if (and (pairp pay) (or (eq (car pay) 'reloc-data) (eq (car pay) 'reloc-tbl))) (put m (car r) pay) m)))))
+
+;; Build `(slot -> func-idx)` map from Elem section `elems` for `R_WASM_TABLE_INDEX_SLEB` resolution.
+(def- xa-wr-elem-map (es m)
+  (if (null es) m
+    (xa-wr-elem-map (cdr es) (xa-wr-elem-put (nth 1 (car es)) (nth 0 (car es)) m))))
+
+;; Insert consecutive `(slot -> fidx)` entries into `m`.
+(def- xa-wr-elem-put (fxs sl m)
+  (if (null fxs) m (xa-wr-elem-put (cdr fxs) (fx+ sl 1) (put m sl (car fxs)))))
+
+;; Rewrite `call.rt rt_ffi_box_f64` to `h.f64.box` in block instructions `i..n-1` so H2L elides unboxed `extern-c` f64 returns.
+(def- xa-wr-unbox-f64-insts (insts i n vt acc)
+  (if (fx>= i n) (cons (xa-air-list-to-vec (reverse acc)) vt)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
+           (dsts (xa-air-inst-dsts ins)))
+      (if (and (equal op "call.rt") (pairp dsts) (null (cdr dsts)) (fx= (xa-list-len args) 2)
+               (eq (xa-air-v-op-tag (car args)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (car args))) "rt_ffi_box_f64")
+               (equal (xa-air-v-op-type (nth 1 args) vt) "f64"))
+        (let* ((dn (xa-air-v-dst-name (car dsts))) (ve (get vt dn))
+               (vt1 (if (pairp ve) (put vt dn (list (nth 0 ve) (nth 1 ve) (nth 2 ve) (nth 3 ve) (nth 4 ve) "h.f64.box")) vt))
+               (nins (xa-air-mk-inst dsts "h.f64.box" (list (nth 1 args)) (list (list "kind" "f64")) (xa-air-inst-src ins) nil)))
+          (xa-wr-unbox-f64-insts insts (fx+ i 1) n vt1 (cons nins acc)))
+        (xa-wr-unbox-f64-insts insts (fx+ i 1) n vt (cons ins acc))))))
+
+;; Rewrite all blocks of one AIR-H function for `xa-wr-hmod-unbox-ext-f64`.
+(def- xa-wr-unbox-f64-blks (blks bi nb vt acc)
+  (if (fx>= bi nb) (cons (xa-air-list-to-vec (reverse acc)) vt)
+    (let* ((b (xa-air-v-blk-at blks bi)) (iv (xa-air-blk-insts b))
+           (r (xa-wr-unbox-f64-insts iv 0 (xa-air-v-ninsts iv) vt nil))
+           (nb1 (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b) (car r) (xa-air-blk-term b) (xa-air-blk-attrs b))))
+      (xa-wr-unbox-f64-blks blks (fx+ bi 1) nb (cdr r) (cons nb1 acc)))))
+
+;; Rewrite `call.rt rt_ffi_box_f64` -> `h.f64.box` across `fns` under `--wasm-reloc` so unboxed `f64`/`f32` `extern-c` returns need zero GC.
+(def- xa-wr-unbox-f64-fns (fns acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)) (r (xa-wr-unbox-f64-blks blks 0 (xa-air-v-nblks blks) (xa-air-fn-valtbl fn) nil)))
+      (xa-wr-unbox-f64-fns (cdr fns)
+        (cons (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                (xa-air-fn-caps fn) (car r) (cdr r) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn)) acc)))))
+
+;; Apply zero-GC `extern-c` `f64`/`f32` return unboxing to AIR-H `hmod` strictly under `--wasm-reloc` (non-reloc untouched).
+(def xa-wr-hmod-unbox-ext-f64 (hmod)
+  (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (xa-wr-unbox-f64-fns (xa-air-mod-funcs hmod) nil) (xa-air-mod-attrs hmod)))
+
+;; Fail closed if any surviving `--wasm-reloc` function name is an unsupported stdout/stderr I/O routine.
+(def- xa-wr-chk-no-io-nms (nms)
+  (cond
+    ((null nms) t)
+    ((and (stringp (car nms))
+          (xa-set-has (car nms) " rt_wasm_host_write rt_wasm_sys_write rt_wasm_write_all rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_print_nl_fd "))
+     (error (cat "Target error: --wasm-reloc does not support stdout/stderr print I/O (" (cat (car nms) "); use extern-c host imports for I/O"))))
+    (t (xa-wr-chk-no-io-nms (cdr nms)))))
+
+;; 4-bit powerset provenance lattice (`0..15`, join = bitwise OR):
+;;   bit 0 (`1`): may-be-zero (`0`)
+;;   bit 1 (`2`): may-be-dynamic (relocated / param / loaded / runtime value)
+;;   bit 2 (`4`): may-be-small-safe-nonzero-const (integer literal strictly in `[1, 4095]`; never `0`, `-1`, `< 0`, or `>= 4096`)
+;;   bit 3 (`8`): may-be-general-nonzero-const (any other nonzero const: `-1`, `< 0`, `>= 4096`, float/SIMD, or computed const)
+;; Operand stack entries are either plain `0..15` ints (fast unhinted path) or `(vec tag kind loc ver ep)`:
+;;   kind 1 = `loc(L)`, 2 = `eqz(L)` (`L == 0 => true`), 3 = `nez(L)` (`true => L != 0`), 4 = literal `0`.
+;; A hinted entry is accepted only when `ep == cf-ep` and (for kinds 1..3) `ver == lver[loc]`, giving strict O(1)
+;; invalidation on both local writes and control-flow boundaries without scanning the stack.
+(def- xa-wr-tag (s) (if (vecp s) (at s 0) (fxand s 15)))
+;; Read monotonic local version `lver[li]` (default `0`).
+(def- xa-wr-lver (lver li) (let ((v (get lver li))) (if (null v) 0 v)))
+;; Construct a hinted stack entry `(vec tag kind loc ver ep)` bound to current `lver` and `cf-ep`.
+(def- xa-wr-mk-hint ((t i64) (k i64) (li i64) lver (ep i64))
+  (vec (fxand t 15) k li (if (fx= k 4) 0 (xa-wr-lver lver li)) ep))
+;; Return validated hint kind (`1..4`) of stack entry `s` against current `(lver, ep)`, or `0` if unhinted or stale.
+(def- xa-wr-hkind-valid (s lver (ep i64))
+  (if (not (vecp s))
+    0
+    (let ((k (at s 1)))
+      (cond
+        ((not (fx= (at s 4) ep)) 0)
+        ((fx= k 4) 4)
+        ((and (fx>= k 1) (fx<= k 3) (fx= (at s 3) (xa-wr-lver lver (at s 2)))) k)
+        (t 0)))))
+;; Extract hint local index from a validated hinted stack entry `s`.
+(def- xa-wr-hloc (s) (at s 2))
+;; True when 4-bit tag of stack entry `s` is forbidden as a memory address: definitely-0 (`1`) or may-be-nonzero-const (`bit 2|3`).
+(def- xa-wr-bad-addr-p (s) (let ((t (xa-wr-tag s))) (or (fx= t 1) (not (fx= (fxand t 12) 0)))))
+;; True when signed LEB128 immediate at `xs` encodes exact value 0.
+(def- xa-wr-sleb-zero-p (xs)
+  (if (null xs)
+    nil
+    (let ((b (car xs)))
+      (cond
+        ((not (fx= (fxand b 127) 0)) nil)
+        ((fx= (fxand b 128) 0) t)
+        (t (xa-wr-sleb-zero-p (cdr xs)))))))
+;; Classify signed LEB128 integer immediate at `xs`: exact `0 -> 1`, exact `[1, 4095] -> 4`, else `8` (fail-closed).
+(def- xa-wr-sleb-tag (xs)
+  (if (null xs)
+    8
+    (let ((b0 (car xs)))
+      (if (fx= (fxand b0 128) 0)
+        (cond ((fx= b0 0) 1) ((fx< b0 64) 4) (t 8))
+        (let ((tl (cdr xs)))
+          (if (null tl)
+            8
+            (let* ((b1 (car tl)) (hi (fxand b1 127)))
+              (cond
+                ((fx> hi 31) 8)
+                ((and (not (fx= (fxand b1 128) 0)) (not (xa-wr-sleb-zero-p (cdr tl)))) 8)
+                ((and (fx= (fxand b0 127) 0) (fx= hi 0)) 1)
+                (t 4)))))))))
+;; Push `tg` onto operand-tag stack `stk` (preserving `'unreach` in dead code).
+(def- xa-wr-stk-push (stk tg) (if (eq stk 'unreach) 'unreach (cons tg stk)))
+;; Pop `n` tags from operand-tag stack `stk` (preserving `'unreach` / empty stack).
+(def- xa-wr-stk-pop (stk (n i64))
+  (if (or (fx<= n 0) (not (pairp stk))) stk (xa-wr-stk-pop (cdr stk) (fx- n 1))))
+;; Push `n` copies of provenance tag `tg` onto operand-tag stack `stk`.
+(def- xa-wr-stk-push-t (stk (n i64) (tg i64))
+  (if (or (fx<= n 0) (eq stk 'unreach)) stk (xa-wr-stk-push-t (cons tg stk) (fx- n 1) tg)))
+;; Read 1st, 2nd, or 3rd entry from top of operand-tag stack `stk` (`0` when `'unreach`, `15` on reachable underflow).
+(def- xa-wr-stk-top (stk) (cond ((pairp stk) (car stk)) ((eq stk 'unreach) 0) (t 15)))
+(def- xa-wr-stk-2nd (stk) (cond ((and (pairp stk) (pairp (cdr stk))) (cadr stk)) ((eq stk 'unreach) 0) (t 15)))
+(def- xa-wr-stk-3rd (stk) (cond ((and (pairp stk) (pairp (cdr stk)) (pairp (cddr stk))) (nth 2 stk)) ((eq stk 'unreach) 0) (t 15)))
+;; True when the next `n` raw payload bytes of `xs` are all `0` (for `v128.const`).
+(def- xa-wr-bytes-zero-p (xs (n i64))
+  (cond
+    ((fx<= n 0) t)
+    ((or (null xs) (not (fx= (car xs) 0))) nil)
+    (t (xa-wr-bytes-zero-p (cdr xs) (fx- n 1)))))
+;; Scan low `k` bytes of an `f64.const` LE immediate, returning `(list all-zero? b6 b7)` or `nil` if truncated.
+(def- xa-wr-f64-tail (xs (k i64) z)
+  (cond
+    ((null xs) nil)
+    ((fx<= k 0) (if (null (cdr xs)) nil (list z (car xs) (cadr xs))))
+    (t (xa-wr-f64-tail (cdr xs) (fx- k 1) (and z (fx= (car xs) 0))))))
+;; Classify IEEE-754 LE `f32.const` (`n = 4`) / `f64.const` (`n = 8`) literal:
+;; `+0.0 -> 1`, `-0.0` / `+/-Inf` / `NaN -> 9`, finite nonzero -> `8`.
+(def- xa-wr-flt-const-tag (xs (n i64))
+  (if (fx= n 4)
+    (if (or (null xs) (null (cdr xs)) (null (cddr xs)) (null (cdr (cddr xs))))
+      9
+      (let ((b0 (car xs)) (b1 (cadr xs)) (b2 (nth 2 xs)) (b3 (nth 3 xs)))
+        (cond
+          ((and (fx= b0 0) (fx= b1 0) (fx= b2 0) (fx= b3 0)) 1)
+          ((and (fx= b0 0) (fx= b1 0) (fx= b2 0) (fx= b3 128)) 9)
+          ((and (fx= (fxand b3 127) 127) (fx>= b2 128)) 9)
+          (t 8))))
+    (let ((r (xa-wr-f64-tail xs 6 t)))
+      (if (null r)
+        9
+        (let ((z6 (car r)) (b6 (cadr r)) (b7 (nth 2 r)))
+          (cond
+            ((and z6 (fx= b6 0) (fx= b7 0)) 1)
+            ((and z6 (fx= b6 0) (fx= b7 128)) 9)
+            ((and (fx= (fxand b7 127) 127) (fx>= b6 240)) 9)
+            (t 8)))))))
+;; Exact monotone join on the height-4 powerset lattice `{0..15}` (`nil` = bottom `0`, join = bitwise OR).
+(def- xa-wr-join-tag (a b)
+  (cond
+    ((null a) (if (null b) 0 (xa-wr-tag b)))
+    ((null b) (xa-wr-tag a))
+    (t (fxor (xa-wr-tag a) (xa-wr-tag b)))))
+;; Monotone join-homomorphism for non-bit-preserving float/trunc/SIMD ops: never invents bit `2` when `(m & 2) == 0`.
+(def- xa-wr-nonexact-tag ((m i64))
+  (cond ((fx= m 0) 0) ((fx= m 2) 2) ((fx= (fxand m 2) 0) 9) (t 15)))
+;; Exact pointwise monotone provenance transfer for Wasm binary float ops (`146..152`, `160..166`), never inventing bit `2`.
+;; Explicitly handles `f32.mul`/`f64.mul` (`148`/`162`), `f32.div`/`f64.div` (`149`/`163`), `-0.0`, and non-finite `9` tags.
+(def- xa-wr-fbin-tag ((op i64) lhs rhs)
+  (let ((a (xa-wr-tag lhs)) (b (xa-wr-tag rhs)))
+    (if (or (fx= a 0) (fx= b 0))
+      0
+      (let ((ca (not (fx= (fxand a 13) 0))) (da (not (fx= (fxand a 2) 0)))
+            (cb (not (fx= (fxand b 13) 0))) (db (not (fx= (fxand b 2) 0)))
+            (nf (or (fx= (fxand a 9) 9) (fx= (fxand b 9) 9))))
+        (cond
+          (nf (fxor 9 (if (or da db) 2 0)))
+          ((or (fx= op 150) (fx= op 151) (fx= op 164) (fx= op 165))
+           (fxor (if (or ca cb) 9 0) (if (or da db) 2 0)))
+          ((or (fx= op 152) (fx= op 166))
+           (fxor (if ca 9 0) (if da 2 0)))
+          ((or (fx= op 148) (fx= op 162) (fx= op 149) (fx= op 163))
+           (fxor (if (or (and ca cb) (not (fx= (fxand a 1) 0)) (not (fx= (fxand b 1) 0))) 9 0)
+             (if (or (and da (or db (not (fx= (fxand b 12) 0)))) (and db (not (fx= (fxand a 12) 0)))) 2 0)))
+          (t (fxor (if (and ca cb) 9 0) (if (or da db) 2 0))))))))
+;; Exact pointwise monotone transfer function for Wasm binary integer ops `op` (`106..120`, `124..138`) on `{0..15}`.
+;; Bit 2 (`4`) is proven small safe const `[1, 4095]`; bit 3 (`8`) is general/annihilator const (`-1`, `< 0`, `>= 4096`, computed).
+(def- xa-wr-bin-const-tag ((op i64) lhs rhs)
+  (let ((a (xa-wr-tag lhs))
+        (b (xa-wr-tag rhs)))
+    (if (or (fx= a 0) (fx= b 0))
+      0
+      (let ((za (not (fx= (fxand a 1) 0)))
+            (da (not (fx= (fxand a 2) 0)))
+            (aa (not (fx= (fxand a 8) 0)))
+            (ka (not (fx= (fxand a 12) 0)))
+            (zb (not (fx= (fxand b 1) 0)))
+            (db (not (fx= (fxand b 2) 0)))
+            (ab (not (fx= (fxand b 8) 0)))
+            (kb (not (fx= (fxand b 12) 0))))
+        (cond
+          ((or (fx= op 108) (fx= op 113) (fx= op 126) (fx= op 131))
+           (fxor (if (or za zb (and ka kb)) 1 0)
+             (fxor (if (or (and da (or db kb)) (and db ka)) 2 0) (if (and ka kb) 8 0))))
+          ((or (and (fx>= op 109) (fx<= op 112)) (and (fx>= op 116) (fx<= op 120))
+               (and (fx>= op 127) (fx<= op 130)) (and (fx>= op 134) (fx<= op 138)))
+           (let ((rem-p (or (fx= op 111) (fx= op 112) (fx= op 129) (fx= op 130)))
+                 (ones-p (or (fx= op 117) (fx= op 119) (fx= op 120) (fx= op 135) (fx= op 137) (fx= op 138))))
+             (fxor (if (or za (and ka kb) (and rem-p kb)) 1 0)
+               (fxor (if (or da (and ka db)) 2 0) (if (or (and ka (or zb kb)) (and ones-p aa db)) 8 0)))))
+          (t
+           (let ((is-or (or (fx= op 114) (fx= op 132))))
+             (fxor
+               (if (or (and za zb) (and (not is-or) ka kb)) 1 0)
+               (fxor (if (or da db) 2 0)
+                 (if (or (and za kb) (and ka zb) (and ka kb) (and is-or (or aa ab))) 8 0))))))))))
+;; Exact monotone provenance transfer on `{0..15}` for unary `i32.eqz` / `i64.eqz` (result is always in `{0, 1}`).
+(def- xa-wr-eqz-tag (s)
+  (let ((a (xa-wr-tag s)))
+    (if (fx= a 0) 0
+      (fxor (if (not (fx= (fxand a 14) 0)) 1 0) (if (not (fx= (fxand a 3) 0)) 8 0)))))
+;; Exact monotone provenance transfer on `{0..15}` for Wasm binary integer comparisons (`70..79`, `81..90`; result is in `{0, 1}`).
+;; Captures unsigned-against-zero tautologies: `x <_u 0` -> `1`, `0 >_u x` -> `1`, `x >=_u 0` -> `8`, `0 <=_u x` -> `8`.
+(def- xa-wr-cmp-tag ((op i64) lhs rhs)
+  (let ((a (xa-wr-tag lhs)) (b (xa-wr-tag rhs)))
+    (cond
+      ((or (fx= a 0) (fx= b 0)) 0)
+      ((and (fx= b 1) (or (fx= op 73) (fx= op 84))) 1)
+      ((and (fx= a 1) (or (fx= op 75) (fx= op 86))) 1)
+      ((and (fx= b 1) (or (fx= op 79) (fx= op 90))) 8)
+      ((and (fx= a 1) (or (fx= op 77) (fx= op 88))) 8)
+      ((and (fx= a 1) (fx= b 1))
+       (if (or (fx= op 70) (fx= op 81) (fx= op 76) (fx= op 77) (fx= op 87) (fx= op 88)
+               (fx= op 78) (fx= op 79) (fx= op 89) (fx= op 90)) 8 1))
+      ((and (fx= a 1) (fx= (fxand b 3) 0))
+       (cond
+         ((or (fx= op 70) (fx= op 81) (fx= op 75) (fx= op 86) (fx= op 79) (fx= op 90)) 1)
+         ((or (fx= op 71) (fx= op 82) (fx= op 73) (fx= op 84) (fx= op 77) (fx= op 88)) 8)
+         (t 9)))
+      ((and (fx= (fxand a 3) 0) (fx= b 1))
+       (cond
+         ((or (fx= op 70) (fx= op 81) (fx= op 73) (fx= op 84) (fx= op 77) (fx= op 88)) 1)
+         ((or (fx= op 71) (fx= op 82) (fx= op 75) (fx= op 86) (fx= op 79) (fx= op 90)) 8)
+         (t 9)))
+      (t 9))))
+;; Static zero-comparison hint (`eqz`/`nez`) and constant provenance tag for Wasm integer compare `op` against literal `0`.
+(def- xa-wr-cmp-hint ((op i64) lhs rhs lver (ep i64))
+  (let ((tg (xa-wr-cmp-tag op lhs rhs))
+        (kl (xa-wr-hkind-valid lhs lver ep))
+        (kr (xa-wr-hkind-valid rhs lver ep)))
+    (cond
+      ((and (fx= kl 1) (fx= kr 4))
+       (let ((li (xa-wr-hloc lhs)))
+         (cond
+           ((or (fx= op 73) (fx= op 84) (fx= op 79) (fx= op 90)) tg)
+           ((or (fx= op 70) (fx= op 81) (fx= op 76) (fx= op 77) (fx= op 87) (fx= op 88)
+                (fx= op 78) (fx= op 89)) (xa-wr-mk-hint tg 2 li lver ep))
+           ((or (fx= op 71) (fx= op 82) (fx= op 72) (fx= op 83)
+                (fx= op 74) (fx= op 75) (fx= op 85) (fx= op 86)) (xa-wr-mk-hint tg 3 li lver ep))
+           (t tg))))
+      ((and (fx= kl 4) (fx= kr 1))
+       (let ((li (xa-wr-hloc rhs)))
+         (cond
+           ((or (fx= op 75) (fx= op 86) (fx= op 77) (fx= op 88)) tg)
+           ((or (fx= op 70) (fx= op 81) (fx= op 76) (fx= op 87)
+                (fx= op 78) (fx= op 79) (fx= op 89) (fx= op 90)) (xa-wr-mk-hint tg 2 li lver ep))
+           ((or (fx= op 71) (fx= op 82) (fx= op 72) (fx= op 73) (fx= op 83) (fx= op 84)
+                (fx= op 74) (fx= op 85)) (xa-wr-mk-hint tg 3 li lver ep))
+           (t tg))))
+      (t tg))))
+;; Compute `(cons top-bit height)` for a power-of-two persistent provenance tree covering `nlocs` locals.
+(def- xa-wr-tr-height ((nlocs i64) (b i64) (h i64))
+  (cond
+    ((fx<= nlocs 1) '(0 . 0))
+    ((fx<= nlocs (fxshl b 1)) (cons b h))
+    (t (xa-wr-tr-height nlocs (fxshl b 1) (fx+ h 1)))))
+;; Guard `nid` strictly below `2^28` (`268435456`) so 57-bit `(ia << 29) | ib` keys remain strictly injective.
+(def- xa-wr-chk-nid ((nid i64))
+  (if (fx>= nid 268435456) (error "xa-wasm-reloc: provenance tree node table exceeded 2^28 limit") nid))
+;; Build an internal provenance tree node `(vec nid nl nr or-mask and-mask has-alias)` for children at `cbit`.
+(def- xa-wr-mk-nd ((nid i64) nl nr (cbit i64))
+  (if (fx= cbit 0)
+    (let ((tl (at nl 1)) (tr (at nr 1)))
+      (vec nid nl nr (fxor tl tr) (fxand tl tr) (or (not (null (at nl 2))) (not (null (at nr 2))))))
+    (vec nid nl nr (fxor (at nl 3) (at nr 3)) (fxand (at nl 4) (at nr 4)) (or (at nl 5) (at nr 5)))))
+;; Hash-cons internal node `(nl, nr)` at `cbit` into `(hc, nid)`; returns `(vec nd hc1 nid1)`.
+(def- xa-wr-hc-mk-raw (hc (nid i64) nl nr (cbit i64))
+  (let* ((hk (fxor (fxshl (at nl 0) 29) (at nr 0)))
+         (hit (get hc hk)))
+    (if (not (null hit))
+      (vec hit hc nid)
+      (let* ((nid0 (xa-wr-chk-nid nid))
+             (nd (xa-wr-mk-nd nid0 nl nr cbit)))
+        (vec nd (put hc hk nd) (fx+ nid0 1))))))
+;; Hash-cons internal node `(nl, nr)` at `cbit` on linear `!vec` `st`; stores canonical node in `st[12]`.
+(def- xa-wr-hc-mk-st ((st !vec) nl nr (cbit i64)) -> !vec
+  (let* ((hk (fxor (fxshl (at nl 0) 29) (at nr 0)))
+         (hc (vec-ref st 15))
+         (hit (get hc hk)))
+    (if (not (null hit))
+      (vec-set st 12 hit)
+      (let* ((nid0 (xa-wr-chk-nid (vec-ref st 10)))
+             (nd (xa-wr-mk-nd nid0 nl nr cbit)))
+        (vec-set (vec-set (vec-set st 10 (fx+ nid0 1)) 12 nd) 15 (put hc hk nd))))))
+;; Build canonical unaliased leaves `(vec leaf0 .. leaf15)` with node IDs `1..16`.
+(def- xa-wr-mk-leaves0 ()
+  (vec (vec 1 0 nil) (vec 2 1 nil) (vec 3 2 nil) (vec 4 3 nil)
+       (vec 5 4 nil) (vec 6 5 nil) (vec 7 6 nil) (vec 8 7 nil)
+       (vec 9 8 nil) (vec 10 9 nil) (vec 11 10 nil) (vec 12 11 nil)
+       (vec 13 12 nil) (vec 14 13 nil) (vec 15 14 nil) (vec 16 15 nil)))
+;; Build hash-consed uniform-tag `tg` subtree vector `uv[0..h]` in O(log M); returns `(vec uv hc1 next-nid)`.
+(def- xa-wr-tr-u-loop ((k i64) (h i64) (tg i64) cur hc (nid i64) acc)
+  (if (fx> k h)
+    (vec (xa-air-list-to-vec (reverse acc)) hc nid)
+    (let* ((r (xa-wr-hc-mk-raw hc nid cur cur (if (fx= k 1) 0 1)))
+           (nd (at r 0)))
+      (xa-wr-tr-u-loop (fx+ k 1) h tg nd (at r 1) (at r 2) (cons nd acc)))))
+;; Build initial leaf list for params `0..np-1` in O(np) tail recursion.
+(def- xa-wr-tr-init-leaves ((i i64) (np i64) pmap imap leaves0 acc)
+  (if (fx>= i np)
+    (reverse acc)
+    (let* ((t0 (if (null pmap) nil (get pmap i)))
+           (t1 (if (null imap) nil (get imap i)))
+           (tg (cond ((null t0) (if (null t1) 0 t1)) ((null t1) t0) (t (fxor t0 t1)))))
+      (xa-wr-tr-init-leaves (fx+ i 1) np pmap imap leaves0 (cons (at leaves0 tg) acc)))))
+;; Pair adjacent nodes in `xs` into hash-consed internal nodes at `cbit`, padding an odd tail with `pad`.
+(def- xa-wr-tr-init-pair (xs pad (cbit i64) hc (nid i64) acc)
+  (cond
+    ((null xs) (vec (reverse acc) hc nid))
+    ((null (cdr xs))
+     (let ((r (xa-wr-hc-mk-raw hc nid (car xs) pad cbit)))
+       (vec (reverse (cons (at r 0) acc)) (at r 1) (at r 2))))
+    (t
+     (let ((r (xa-wr-hc-mk-raw hc nid (car xs) (cadr xs) cbit)))
+       (xa-wr-tr-init-pair (cddr xs) pad cbit (at r 1) (at r 2) (cons (at r 0) acc))))))
+;; Build initial hash-consed provenance tree bottom-up across levels `lvl..h-1` in O(np + log M); returns `(vec root hc1 next-nid)`.
+(def- xa-wr-tr-init-lvls ((lvl i64) (h i64) xs u1v (cbit i64) hc (nid i64))
+  (if (fx>= lvl h)
+    (vec (car xs) hc nid)
+    (let* ((pr (xa-wr-tr-init-pair xs (at u1v lvl) cbit hc nid nil))
+           (ncb (if (fx= cbit 0) 1 (fxshl cbit 1))))
+      (xa-wr-tr-init-lvls (fx+ lvl 1) h (at pr 0) u1v ncb (at pr 1) (at pr 2)))))
+;; Return cached hash-consed uniform-tag `tg` root in `st[12]`, building it lazily once in O(log M).
+(def- xa-wr-ensure-uroot ((st !vec) (slot i64) (tg i64)) -> !vec
+  (let* ((uc (vec-ref st 19))
+         (cur (at uc slot)))
+    (if (not (null cur))
+      (vec-set st 12 cur)
+      (let* ((h (at uc 0))
+             (lf (at (vec-ref st 11) tg))
+             (r (xa-wr-tr-u-loop 1 h tg lf (vec-ref st 15) (vec-ref st 10) (list lf)))
+             (rt (at (at r 0) h)))
+        (vec-set (vec-set (vec-set (vec-set st 10 (at r 2)) 12 rt) 15 (at r 1)) 19 (vec-set uc slot rt))))))
+;; Read leaf `(vec nid tag al)` for local `idx` from persistent provenance tree `nd` at bit `bit` in O(log M).
+(def- xa-wr-tr-get (nd (idx i64) (bit i64))
+  (cond
+    ((fx= bit 0) nd)
+    ((fx= (fxand idx bit) 0) (xa-wr-tr-get (at nd 1) idx (fxshr bit 1)))
+    (t (xa-wr-tr-get (at nd 2) idx (fxshr bit 1)))))
+;; Rebuild hash-consed persistent provenance tree path `path` bottom-up from updated child `cur` at `cbit`.
+(def- xa-wr-tr-set-up ((st !vec) cur (cbit i64) path) -> !vec
+  (if (null path)
+    (vec-set st 12 cur)
+    (let* ((step (car path))
+           (go-l (car step))
+           (nd (cdr step))
+           (nl (if go-l cur (at nd 1)))
+           (nr (if go-l (at nd 2) cur))
+           ((st1 !vec) (xa-wr-hc-mk-st st nl nr cbit))
+           (nd1 (vec-ref st1 12))
+           (ncb (if (fx= cbit 0) 1 (fxshl cbit 1))))
+      (xa-wr-tr-set-up st1 nd1 ncb (cdr path)))))
+;; Descend to leaf `idx` of persistent provenance tree `nd` and update to `(nt, nal)` in O(log M); stores root in `st[12]`.
+(def- xa-wr-tr-set-down ((st !vec) nd (idx i64) (bit i64) (nt i64) nal path root) -> !vec
+  (if (fx= bit 0)
+    (cond
+      ((and (fx= (at nd 1) nt) (equal (at nd 2) nal)) (vec-set st 12 root))
+      ((null nal)
+       (let ((lf (at (vec-ref st 11) nt))) (xa-wr-tr-set-up st lf 0 path)))
+      (t
+       (let ((nid (xa-wr-chk-nid (vec-ref st 10))))
+         (xa-wr-tr-set-up (vec-set st 10 (fx+ nid 1)) (vec nid nt nal) 0 path))))
+    (let* ((go-l (fx= (fxand idx bit) 0))
+           (ch (if go-l (at nd 1) (at nd 2))))
+      (xa-wr-tr-set-down st ch idx (fxshr bit 1) nt nal (cons (cons go-l nd) path) root))))
+;; Update leaf `idx` of persistent provenance tree `nd` to `(nt, nal)` at bit `bit`, storing result in `st[12]`.
+(def- xa-wr-tr-set ((st !vec) nd (idx i64) (bit i64) (nt i64) nal) -> !vec
+  (xa-wr-tr-set-down st nd idx bit nt nal nil nd))
+;; Strip bit 0 (`may-zero`) from local `rkey` in persistent tree `tr`, storing result in `st[12]`.
+(def- xa-wr-tr-refine ((st !vec) tr (rkey i64)) -> !vec
+  (let* ((tb (vec-ref st 14))
+         (lf (xa-wr-tr-get tr rkey tb))
+         (tk (at lf 1))
+         (nt (fxand tk 14)))
+    (if (fx= nt tk) (vec-set st 12 tr) (xa-wr-tr-set st tr rkey tb nt (at lf 2)))))
+;; Continuation return for memoized, hash-consed `xa-wr-tr-clear-al-k`.
+(def- xa-wr-tr-clear-al-ret ((st !vec) res cont) -> !vec
+  (if (null cont)
+    (vec-set st 12 res)
+    (let ((fr (car cont)) (rest (cdr cont)))
+      (if (fx= (at fr 0) 0)
+        (xa-wr-tr-clear-al-k st (at fr 1) (at fr 2) (cons (vec 1 res (at fr 2) (at fr 3)) rest))
+        (let* (((st1 !vec) (xa-wr-hc-mk-st st (at fr 1) res (at fr 2)))
+               (nd (vec-ref st1 12))
+               (m2 (put (vec-ref st1 3) (at fr 3) nd)))
+          (xa-wr-tr-clear-al-ret (vec-set st1 3 m2) nd rest))))))
+;; Memoized tail-recursive alias clearing over persistent tree `nd` (keyed in `st[3]` by `(nid << 29)`, disjoint from join keys).
+(def- xa-wr-tr-clear-al-k ((st !vec) nd (bit i64) cont) -> !vec
+  (cond
+    ((fx= bit 0)
+     (let ((res (if (null (at nd 2)) nd (at (vec-ref st 11) (at nd 1)))))
+       (xa-wr-tr-clear-al-ret st res cont)))
+    ((not (at nd 5)) (xa-wr-tr-clear-al-ret st nd cont))
+    (t
+     (let* ((ck (fxshl (at nd 0) 29))
+            (hit (get (vec-ref st 3) ck)))
+       (if (not (null hit))
+         (xa-wr-tr-clear-al-ret st hit cont)
+         (let ((nb (fxshr bit 1)))
+           (xa-wr-tr-clear-al-k st (at nd 1) nb (cons (vec 0 (at nd 2) nb ck) cont))))))))
+;; Clear all alias annotations in persistent tree `nd`; stores result in `st[12]`.
+(def- xa-wr-tr-clear-al ((st !vec) nd (bit i64)) -> !vec
+  (xa-wr-tr-clear-al-k st nd bit nil))
+;; Continuation return for ordered-memo, hash-consed `xa-wr-tr-join-k`.
+(def- xa-wr-tr-join-ret ((st !vec) res cont) -> !vec
+  (if (null cont)
+    (vec-set st 12 res)
+    (let* ((fr (car cont)) (rest (cdr cont)) (fk (at fr 0)))
+      (cond
+        ((fx= fk 0)
+         (let ((a (at fr 1)) (b (at fr 2)) (al (at fr 3)) (nb (at fr 4)))
+           (cond
+             ((eq res (at a 2)) (xa-wr-tr-join-ret st a rest))
+             ((eq res (at b 2)) (xa-wr-tr-join-ret st b rest))
+             (t (let* (((st1 !vec) (xa-wr-hc-mk-st st al res nb)) (nd (vec-ref st1 12)))
+                  (xa-wr-tr-join-ret st1 nd rest))))))
+        ((fx= fk 1)
+         (let ((a (at fr 1)) (b (at fr 2)) (ar (at fr 3)) (nb (at fr 4)))
+           (cond
+             ((eq res (at a 1)) (xa-wr-tr-join-ret st a rest))
+             ((eq res (at b 1)) (xa-wr-tr-join-ret st b rest))
+             (t (let* (((st1 !vec) (xa-wr-hc-mk-st st res ar nb)) (nd (vec-ref st1 12)))
+                  (xa-wr-tr-join-ret st1 nd rest))))))
+        ((fx= fk 2)
+         (xa-wr-tr-join-k st (at fr 3) (at fr 4) (at fr 5)
+           (cons (vec 3 (at fr 1) (at fr 2) res (at fr 5) (at fr 6)) rest)))
+        (t
+         (let* ((a (at fr 1)) (b (at fr 2)) (nl (at fr 3)) (nb (at fr 4)) (mk (at fr 5))
+                (hit (cond
+                       ((and (eq nl (at a 1)) (eq res (at a 2))) a)
+                       ((and (eq nl (at b 1)) (eq res (at b 2))) b)
+                       (t nil))))
+           (if (not (null hit))
+             (let ((m2 (put (vec-ref st 3) mk hit)))
+               (xa-wr-tr-join-ret (vec-set st 3 m2) hit rest))
+             (let* (((st1 !vec) (xa-wr-hc-mk-st st nl res nb))
+                    (nd (vec-ref st1 12))
+                    (m2 (put (vec-ref st1 3) mk nd)))
+               (xa-wr-tr-join-ret (vec-set st1 3 m2) nd rest)))))))))
+;; Tail-recursive exact ordered-memo join of hash-consed persistent provenance trees `a` and `b` at bit `bit`.
+(def- xa-wr-tr-join-k ((st !vec) a b (bit i64) cont) -> !vec
+  (cond
+    ((eq a b) (xa-wr-tr-join-ret st a cont))
+    ((fx= bit 0)
+     (let* ((ta (at a 1)) (tb (at b 1)) (nt (fxor ta tb))
+            (ala (at a 2)) (alb (at b 2))
+            (nal (if (and (not (null ala)) (equal ala alb)) ala nil)))
+       (cond
+         ((and (fx= nt ta) (eq nal ala)) (xa-wr-tr-join-ret st a cont))
+         ((and (fx= nt tb) (or (not (null nal)) (null alb))) (xa-wr-tr-join-ret st b cont))
+         ((null nal)
+          (let ((lf (at (vec-ref st 11) nt))) (xa-wr-tr-join-ret st lf cont)))
+         (t (let ((nid (xa-wr-chk-nid (vec-ref st 10))))
+              (xa-wr-tr-join-ret (vec-set st 10 (fx+ nid 1)) (vec nid nt nal) cont))))))
+    ((and (not (at a 5)) (fx= (fxand (at b 3) (fxxor (at a 4) 15)) 0))
+     (xa-wr-tr-join-ret st a cont))
+    ((and (not (at b 5)) (fx= (fxand (at a 3) (fxxor (at b 4) 15)) 0))
+     (xa-wr-tr-join-ret st b cont))
+    (t
+     (let ((al (at a 1)) (ar (at a 2)) (bl (at b 1)) (br (at b 2)) (nb (fxshr bit 1)))
+       (cond
+         ((eq al bl)
+          (xa-wr-tr-join-k (vec-set st 18 (fx- (vec-ref st 18) 1)) ar br nb (cons (vec 0 a b al nb) cont)))
+         ((eq ar br)
+          (xa-wr-tr-join-k (vec-set st 18 (fx- (vec-ref st 18) 1)) al bl nb (cons (vec 1 a b ar nb) cont)))
+         (t
+          (let* ((ia (at a 0)) (ib (at b 0))
+                 (mk (fxor (fxshl ia 29) ib))
+                 (hit (get (vec-ref st 3) mk)))
+            (if (not (null hit))
+              (xa-wr-tr-join-ret st hit cont)
+              (xa-wr-tr-join-k (vec-set st 18 (fx- (vec-ref st 18) 1)) al bl nb
+                (cons (vec 2 a b ar br nb mk) cont))))))))))
+;; Exact ordered-memo join of persistent provenance trees `a` and `b` at bit `bit`, with O(1) sound coarse fallback past join-miss budget.
+(def- xa-wr-tr-join ((st !vec) a b (bit i64)) -> !vec
+  (cond
+    ((eq a b) (vec-set st 12 a))
+    ((and (fx> bit 0) (not (at a 5)) (fx= (fxand (at b 3) (fxxor (at a 4) 15)) 0))
+     (vec-set st 12 a))
+    ((and (fx> bit 0) (not (at b 5)) (fx= (fxand (at a 3) (fxxor (at b 4) 15)) 0))
+     (vec-set st 12 b))
+    ((fx<= (vec-ref st 18) 0)
+     (let ((m (if (fx= bit 0) (fxor (at a 1) (at b 1)) (fxor (at a 3) (at b 3)))))
+       (cond
+         ((fx= m 0) (xa-wr-ensure-uroot st 1 0))
+         ((fx= m 1) (xa-wr-ensure-uroot st 2 1))
+         ((fx= m 2) (xa-wr-ensure-uroot st 3 2))
+         (t (xa-wr-ensure-uroot st 4 15)))))
+    (t (xa-wr-tr-join-k st a b bit nil))))
+;; Effective 4-bit provenance tag of local `li` in `tr`, applying O(log M) lazy root non-zero refinement via leaf alias.
+(def- xa-wr-eff-ltag (tr (tb i64) lver (li i64))
+  (let* ((lf (xa-wr-tr-get tr li tb))
+         (tk (at lf 1))
+         (ri (if (fx= (fxand tk 1) 0) nil (at lf 2))))
+    (if (and (pairp ri) (fx= (cdr ri) (xa-wr-lver lver (car ri)))
+             (fx= (fxand (at (xa-wr-tr-get tr (car ri) tb) 1) 1) 0))
+      (fxand tk 14)
+      tk)))
+;; Compute flat lazy copy-alias entry `(cons root rver)` (or `nil`) for `local.set`/`local.tee` of `li` with stack entry `s`.
+(def- xa-wr-loc-new-al (tr (tb i64) lver (ep i64) (li i64) s)
+  (let* ((k (xa-wr-hkind-valid s lver ep))
+         (src (if (and (fx= k 1) (not (fx= (fxand (xa-wr-tag s) 1) 0))) (xa-wr-hloc s) -1))
+         (rinfo (if (and (fx>= src 0) (not (fx= src li))) (at (xa-wr-tr-get tr src tb) 2) nil))
+         (rvalid (and (pairp rinfo) (fx= (cdr rinfo) (xa-wr-lver lver (car rinfo)))))
+         (root (cond
+                 ((or (fx< src 0) (fx= src li)) -1)
+                 ((and rvalid (not (fx= (car rinfo) li))) (car rinfo))
+                 (t src)))
+         (rver (cond
+                 ((fx< root 0) 0)
+                 ((and rvalid (fx= root (car rinfo))) (cdr rinfo))
+                 (t (xa-wr-lver lver root)))))
+    (if (and (fx>= root 0) (not (fx= root li))) (cons root rver) nil)))
+;; Return canonical non-zero refinement root local `>= 0` for `li` when refining its root strips bit 0, else `-1` (O(log M)).
+(def- xa-wr-refine-root ((li i64) tr (tb i64) lver)
+  (if (eq tr 'unreach)
+    -1
+    (let* ((lf (xa-wr-tr-get tr li tb))
+           (ri (at lf 2))
+           (root (if (and (pairp ri) (fx= (cdr ri) (xa-wr-lver lver (car ri)))) (car ri) li))
+           (rcur (if (fx= root li) (at lf 1) (at (xa-wr-tr-get tr root tb) 1))))
+      (if (fx= (fxand rcur 1) 0) -1 root))))
+;; Tail-recursively prepend reversed list `rev` onto `tail`.
+(def- xa-wr-rev-app (rev tail) (if (null rev) tail (xa-wr-rev-app (cdr rev) (cons (car rev) tail))))
+;; Copy slots `i..n-1` of `src` into fresh unique `!vec` `dst`.
+(def- xa-wr-st-copy ((src vec) (dst !vec) (i i64) (n i64)) -> !vec
+  (if (fx>= i n) dst (xa-wr-st-copy src (vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
+;; Ensure linear state `!vec` `st` has capacity for frame slot `20 + sp`, doubling in O(1) amortized.
+(def- xa-wr-st-ensure ((st !vec) (sp i64)) -> !vec
+  (let ((cap (vec-len st))) (if (fx< (fx+ 20 sp) cap) st (xa-wr-st-copy st (vec-make (fx* cap 2) nil) 0 cap))))
+;; Allocate a 3-slot control frame `(vec (vec kind s1 rn elt extra) j-tr j-rt)`.
+(def- xa-wr-mk-fr (kind s1 (rn i64) elt extra)
+  (vec (vec kind s1 rn elt extra) 'unreach nil))
+;; Set boolean slot `slot` (`5` = `has-inner`, `6` = `lchg`) to `t` on loop frame `idx` in O(1).
+(def- xa-wr-mark-loop-flag ((st !vec) (idx i64) (slot i64)) -> !vec
+  (if (fx< idx 0)
+    st
+    (let* ((fr (vec-ref st (fx+ 20 idx)))
+           (meta (at fr 0))
+           (ex (at meta 4)))
+      (if (at ex slot)
+        st
+        (vec-set st (fx+ 20 idx) (vec (vec-set meta 4 (vec-set ex slot t)) (at fr 1) (at fr 2)))))))
+;; Record a write of tag `wt` to local `li` into active loop-widening state `wst = (vec wtr u0 wtag elt)` on `st[13]`.
+(def- xa-wr-wst-write ((st !vec) wst (li i64) (tb i64) (wt i64)) -> !vec
+  (if (not (vecp wst))
+    st
+    (let* ((wtag (at wst 2))
+           (et (if (fx= wtag 1) (at (xa-wr-tr-get (at wst 3) li tb) 1) 0))
+           (skip (and (fx= wtag 1) (fx= (fxand et 14) 2) (fx= (fxand wt 14) 2)
+                      (fx= (fxand wt (fxxor et 15)) 0))))
+      (if skip
+        st
+        (let* (((st1 !vec) (xa-wr-tr-set st (at wst 0) li tb 15 nil)))
+          (vec-set st1 13 (vec-set wst 0 (vec-ref st1 12))))))))
+;; Construct initial linear provenance state `!vec` (header slots `0..19`, frames at `20 + idx`).
+(def- xa-wr-mk-init-st ((fn-nr i64) tr0 mstate hc (nid i64) leaves0 (tb i64) (jrem i64) ucache) -> !vec
+  (let* ((fr0 (xa-wr-mk-fr 'fn nil fn-nr tr0 nil))
+         ((st !vec) (vec-make 40 nil)))
+    (vec-set
+      (vec-set
+        (vec-set
+          (vec-set
+            (vec-set
+              (vec-set
+                (vec-set
+                  (vec-set
+                    (vec-set
+                      (vec-set
+                        (vec-set
+                          (vec-set
+                            (vec-set
+                              (vec-set (vec-set (vec-set st 1 1) 2 tr0) 3 (map))
+                              4 (map))
+                            7 mstate)
+                          8 (map))
+                        9 0)
+                      10 nid)
+                    11 leaves0)
+                  14 tb)
+                15 hc)
+              16 (map))
+            17 -1)
+          18 jrem)
+        19 ucache)
+      20 fr0)))
+;; Record an unrelocated constant-address (`1` or bit `4`) error in `st[6]`, deferred until loop fixpoint convergence.
+(def- xa-wr-chk-const-addr (atag msg (st !vec)) -> !vec
+  (if (and (xa-wr-bad-addr-p atag) (null (vec-ref st 6))) (vec-set st 6 msg) st))
+;; Push a new control frame onto `st`, advancing `sp` and `cf-ep`.
+(def- xa-wr-push-frame ((st !vec) kind s1 (rn i64) elt extra) -> !vec
+  (let* ((sp (vec-ref st 1))
+         (fr (xa-wr-mk-fr kind s1 rn elt extra))
+         (ep1 (fx+ (vec-ref st 9) 1))
+         ((st1 !vec) (xa-wr-st-ensure st sp)))
+    (vec-set (vec-set (vec-set st1 (fx+ 20 sp) fr) 1 (fx+ sp 1)) 9 ep1)))
+;; Exact join of `(cur-tr, rtag, rkey)` into frame `tgt` of `st` via hash-consed persistent provenance trees.
+(def- xa-wr-join-into-frame ((st !vec) (tgt i64) cur-tr rtag (rkey i64)) -> !vec
+  (if (or (eq cur-tr 'unreach) (fx< tgt 0) (fx>= tgt (vec-ref st 1)))
+    st
+    (let* ((fr (vec-ref st (fx+ 20 tgt)))
+           (meta (at fr 0))
+           (rn (at meta 2))
+           (j-tr (at fr 1))
+           (j-rt (at fr 2))
+           (rt1 (if (and (fx= rn 1) (not (eq (at meta 0) 'loop))) (xa-wr-join-tag j-rt rtag) j-rt))
+           ((st1 !vec) (if (fx>= rkey 0) (xa-wr-tr-refine st cur-tr rkey) st))
+           (eff-tr (if (fx>= rkey 0) (vec-ref st1 12) cur-tr)))
+      (cond
+        ((eq j-tr 'unreach)
+         (vec-set st1 (fx+ 20 tgt) (vec meta eff-tr rt1)))
+        ((eq j-tr eff-tr)
+         (if (equal rt1 j-rt) st1 (vec-set st1 (fx+ 20 tgt) (vec meta j-tr rt1))))
+        (t
+         (let* ((tb (vec-ref st1 14))
+                ((st2 !vec) (xa-wr-tr-join st1 j-tr eff-tr tb))
+                (nj (vec-ref st2 12)))
+           (vec-set st2 (fx+ 20 tgt) (vec meta nj rt1))))))))
+;; Record all `rem` target depths of a `br_table` immediate at `xs` onto `st`, deduplicating repeated targets in O(1).
+(def- xa-wr-br-tab-loop (xs (rem i64) rtag seen (st !vec)) -> !vec
+  (if (fx<= rem 0)
+    st
+    (let* ((r (xa-obj-wasm-pp-uleb xs 0 1))
+           (tgt (fx- (fx- (vec-ref st 1) 1) (car r))))
+      (if (has seen tgt)
+        (xa-wr-br-tab-loop (cdr r) (fx- rem 1) rtag seen st)
+        (let* ((tr (vec-ref st 2))
+               ((st1 !vec) (xa-wr-join-into-frame st tgt tr rtag -1)))
+          (xa-wr-br-tab-loop (cdr r) (fx- rem 1) rtag (put seen tgt t) st1))))))
+
+;; Build type-arity vector `(vec (cons np nr) ...)` from Wasm Type section list `ts`.
+(def- xa-wr-type-arities (ts acc)
+  (if (null ts) (xa-air-list-to-vec (reverse acc))
+    (xa-wr-type-arities (cdr ts) (cons (cons (xa-obj-wasm-len (nth 0 (car ts))) (xa-obj-wasm-len (nth 1 (car ts)))) acc))))
+
+;; Build function-arity vector `(vec (cons np nr) ...)` across all imports and defined functions.
+(def- xa-wr-fn-arities (imps fs tvec acc)
+  (cond
+    ((pairp imps) (xa-wr-fn-arities (cdr imps) fs tvec (cons (at tvec (nth 2 (car imps))) acc)))
+    ((pairp fs) (xa-wr-fn-arities nil (cdr fs) tvec (cons (at tvec (nth 0 (car fs))) acc)))
+    (t (xa-air-list-to-vec (reverse acc)))))
+
+;; True when SIMD128 (`0xFD`) sub-opcode `sub` is unary (pop 1, push 1) per Wasm 2.0 SIMD128 spec.
+;; Note: `replace_lane` (`23, 26, 28, 30, 32, 34`) is binary (pop 2, push 1) and `v128.bitselect` (`82`) is ternary.
+(def- xa-wr-simd-unary-p ((sub i64))
+  (or (and (fx>= sub 15) (fx<= sub 22))
+      (fx= sub 24) (fx= sub 25) (fx= sub 27) (fx= sub 29) (fx= sub 31) (fx= sub 33)
+      (fx= sub 77) (fx= sub 83)
+      (and (fx>= sub 94) (fx<= sub 100))
+      (and (fx>= sub 103) (fx<= sub 106))
+      (fx= sub 116) (fx= sub 117) (fx= sub 122)
+      (and (fx>= sub 124) (fx<= sub 129))
+      (fx= sub 131) (fx= sub 132)
+      (and (fx>= sub 135) (fx<= sub 138))
+      (fx= sub 148)
+      (fx= sub 160) (fx= sub 161) (fx= sub 163) (fx= sub 164)
+      (and (fx>= sub 167) (fx<= sub 170))
+      (fx= sub 192) (fx= sub 193) (fx= sub 195) (fx= sub 196)
+      (and (fx>= sub 199) (fx<= sub 202))
+      (fx= sub 224) (fx= sub 225) (fx= sub 227)
+      (fx= sub 236) (fx= sub 237) (fx= sub 239)
+      (and (fx>= sub 248) (fx<= sub 255))))
+
+;; Verify SIMD128 (`0xFD`) memarg offset < 4096 during bytecode rewrite.
+(def- xa-wr-chk-simd-moff (tl)
+  (let* ((sr (xa-obj-wasm-pp-uleb tl 0 1)) (sub (car sr)) (rem (cdr sr)))
+    (if (or (fx<= sub 11) (and (fx>= sub 84) (fx<= sub 93)))
+      (let* ((r1 (xa-obj-wasm-pp-uleb rem 0 1)) (r2 (xa-obj-wasm-pp-uleb (cdr r1) 0 1)) (moff (car r2)))
+        (if (>= moff 4096) (error (cat "xa-wasm-reloc: hardcoded SIMD memarg offset >= 4096: " (str moff))) t))
+      t)))
+
+;; Check SIMD128 (`0xFD`) constant-address provenance and exact stack arity on linear state `!vec` `st`.
+;; `v128.const` (`12`) yields `1`/`5` (never `2`), `replace_lane` pops 2, `bitselect` (`82`) pops 3, and non-load ops never invent bit `2`.
+(def- xa-wr-simd-stk (tl (st !vec)) -> !vec
+  (let* ((stk (vec-ref st 0))
+         (sr (xa-obj-wasm-pp-uleb tl 0 1)) (sub (car sr)) (rem (cdr sr)))
+    (cond
+      ((or (fx<= sub 11) (and (fx>= sub 84) (fx<= sub 93)))
+       (let* ((is-ld1 (or (fx<= sub 10) (fx= sub 92) (fx= sub 93)))
+              (is-ld2 (and (fx>= sub 84) (fx<= sub 87)))
+              (atag (if is-ld1 (xa-wr-stk-top stk) (xa-wr-stk-2nd stk)))
+              (vtag (if is-ld2 (fxor 2 (if (fx= (fxand (xa-wr-tag (xa-wr-stk-top stk)) 13) 0) 0 9)) 2))
+              (stk1 (cond
+                      (is-ld1 (xa-wr-stk-push (xa-wr-stk-pop stk 1) 2))
+                      (is-ld2 (xa-wr-stk-push (xa-wr-stk-pop stk 2) vtag))
+                      (t (xa-wr-stk-pop stk 2))))
+              ((st1 !vec) (xa-wr-chk-const-addr atag "xa-wasm-reloc: unrelocated constant address feeding SIMD memory access" st)))
+         (vec-set st1 0 stk1)))
+      ((fx= sub 12)
+       (vec-set st 0 (xa-wr-stk-push stk (if (xa-wr-bytes-zero-p rem 16) 1 9))))
+      ((fx= sub 82)
+       (let* ((t1 (xa-wr-tag (xa-wr-stk-top stk)))
+              (t2 (xa-wr-tag (xa-wr-stk-2nd stk)))
+              (t3 (xa-wr-tag (xa-wr-stk-3rd stk)))
+              (tg (if (or (fx= t1 0) (fx= t2 0) (fx= t3 0)) 0 (xa-wr-nonexact-tag (fxor t1 (fxor t2 t3))))))
+         (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 3) tg))))
+      ((xa-wr-simd-unary-p sub)
+       (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1) (xa-wr-nonexact-tag (xa-wr-tag (xa-wr-stk-top stk))))))
+      (t
+       (let* ((t1 (xa-wr-tag (xa-wr-stk-top stk)))
+              (t2 (xa-wr-tag (xa-wr-stk-2nd stk)))
+              (tg (if (or (fx= t1 0) (fx= t2 0)) 0 (xa-wr-nonexact-tag (fxor t1 t2)))))
+         (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 2) tg)))))))
+
+;; Handle Wasm `0xFC` prefixed instructions (`memory.init`, `data.drop`, `memory.copy`, `memory.fill`, sat trunc) on `st`.
+(def- xa-wr-fc-stk (tl (st !vec)) -> !vec
+  (let ((stk (vec-ref st 0))
+        (sub (car (xa-obj-wasm-pp-uleb tl 0 1))))
+    (cond
+      ((fx= sub 8)
+       (vec-set (xa-wr-chk-const-addr (xa-wr-stk-3rd stk) "xa-wasm-reloc: unrelocated constant address feeding memory.init" st)
+         0 (xa-wr-stk-pop stk 3)))
+      ((fx= sub 9) st)
+      ((fx= sub 10)
+       (let* (((st1 !vec) (xa-wr-chk-const-addr (xa-wr-stk-3rd stk) "xa-wasm-reloc: unrelocated constant address feeding memory.copy" st))
+              ((st2 !vec) (xa-wr-chk-const-addr (xa-wr-stk-2nd stk) "xa-wasm-reloc: unrelocated constant address feeding memory.copy" st1)))
+         (vec-set st2 0 (xa-wr-stk-pop stk 3))))
+      ((fx= sub 11)
+       (vec-set (xa-wr-chk-const-addr (xa-wr-stk-3rd stk) "xa-wasm-reloc: unrelocated constant address feeding memory.fill" st)
+         0 (xa-wr-stk-pop stk 3)))
+      ((fx<= sub 7)
+       (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1) (xa-wr-nonexact-tag (xa-wr-tag (xa-wr-stk-top stk))))))
+      (t (error (cat "xa-wasm-reloc: unsupported 0xFC sub-opcode " (str sub)))))))
+
+;; Converge a `'loop` frame locally in place (top-level or leaf loops) with 2-stage sound widening (`lp=16` selective, `lp=18` full TOP).
+(def- xa-wr-cf-end-loop ((st !vec) (top i64) fr stk cur-tr (ep i64) reach-p) -> !vec
+  (let* ((meta (at fr 0)) (s1 (at meta 1)) (rn (at meta 2)) (elt (at meta 3)) (ex (at meta 4))
+         (opos (at ex 0)) (bxs (at ex 1)) (bopos (at ex 2)) (e-err (at ex 3))
+         (prev-tl (at ex 4)) (has-in (at ex 5)) (lchg (at ex 6)) (saved-wst (at ex 7))
+         (bj (at fr 1)) (tb (vec-ref st 14)) (wst (vec-ref st 13))
+         (wtag (if (vecp wst) (at wst 2) 0))
+         (has-b (and (not (eq bj 'unreach)) (not (eq elt 'unreach))))
+         ((st0 !vec) (if has-b (xa-wr-tr-join st elt bj tb) st))
+         (nw (if has-b (vec-ref st0 12) elt))
+         (widen-p (and has-b (not (eq nw elt))))
+         (force-w (and (fx= wtag 2) has-b))
+         (do-w (and (vecp wst) (or widen-p force-w)))
+         ((st1 !vec) (if do-w (xa-wr-tr-join st0 nw (at wst 0) tb) st0))
+         (nw1 (if do-w (vec-ref st1 12) nw))
+         (hdr-chg (and has-b (not (eq nw1 elt))))
+         (lh0 (vec-ref st1 4))
+         (prev (if (or hdr-chg force-w) (get lh0 opos) nil))
+         ((st2 !vec) (if (and (or hdr-chg force-w) (not (null prev))) (xa-wr-tr-join st1 prev nw1 tb) st1))
+         (nw-lh (if (or hdr-chg force-w) (if (null prev) nw1 (vec-ref st2 12)) nil))
+         (lh1 (if (or hdr-chg force-w) (put lh0 opos nw-lh) lh0))
+         ((st3 !vec) (vec-set st2 4 lh1))
+         (local-p (and (null saved-wst) (or (fx< prev-tl 0) (not has-in))))
+         (need-retry (or hdr-chg lchg (and force-w (not (eq nw-lh prev))) (and local-p (fx= wtag 2)))))
+    (if (and need-retry local-p)
+      (let* ((lpm (vec-ref st3 16))
+             (lp0 (let ((v (get lpm opos))) (if (null v) 0 v)))
+             (lp1 (fx+ lp0 1))
+             (lpm1 (put lpm opos lp1))
+             (e1 (if (null nw-lh) elt nw-lh))
+             (nwtag (cond ((fx= lp1 16) 1) ((and (fx>= lp1 18) (fx= (fxand lp1 1) 0)) 2) (t 0)))
+             ((st4 !vec) (if (fx> nwtag 0) (xa-wr-ensure-uroot st3 1 0) st3))
+             (u0 (if (fx> nwtag 0) (vec-ref st4 12) nil))
+             (wst-nx (if (fx> nwtag 0) (vec u0 u0 nwtag e1) nil))
+             (ex1 (vec-set ex 6 nil))
+             (fr-nx (vec (vec 'loop s1 rn e1 ex1) 'unreach nil)))
+        (vec-set
+          (vec-set
+            (vec-set
+              (vec-set
+                (vec-set
+                  (vec-set
+                    (vec-set
+                      (vec-set (vec-set st4 0 s1) 2 e1)
+                      5 (cons bxs bopos))
+                    6 e-err)
+                  9 (fx+ ep 1))
+                13 wst-nx)
+              16 lpm1)
+            17 top)
+          (fx+ 20 top) fr-nx))
+      (let* (((st4 !vec) (if (and (vecp saved-wst) (vecp wst))
+                           (xa-wr-tr-join st3 (at saved-wst 0) (at wst 0) tb) st3))
+             (wst-out (if (and (vecp saved-wst) (vecp wst))
+                        (vec-set saved-wst 0 (vec-ref st4 12)) saved-wst))
+             ((st5 !vec) (if (and need-retry (fx>= prev-tl 0))
+                           (xa-wr-mark-loop-flag st4 prev-tl 6) st4))
+             (widen-out (and reach-p (fx= wtag 2) (vecp wst) (not (null saved-wst))))
+             ((st6 !vec) (if widen-out (xa-wr-tr-join st5 cur-tr (at wst 0) tb) st5))
+             (tr-out (cond ((not reach-p) 'unreach) (widen-out (vec-ref st6 12)) (t cur-tr)))
+             (sout (cond
+                     ((not reach-p) 'unreach)
+                     ((eq s1 'unreach) 'unreach)
+                     ((fx= rn 0) s1)
+                     ((fx= rn 1) (cons (xa-wr-stk-top stk) s1))
+                     (t (xa-wr-stk-push-t s1 rn 15)))))
+        (vec-set
+          (vec-set
+            (vec-set
+              (vec-set
+                (vec-set
+                  (vec-set (vec-set st6 0 sout) 1 top)
+                  2 tr-out)
+                9 (fx+ ep 1))
+              13 wst-out)
+            17 prev-tl)
+          (fx+ 20 top) nil)))))
+
+;; Handle Wasm structured control-flow `else` (`5`) and `end` (`11`) on linear state `!vec` `st`.
+(def- xa-wr-cf-end ((op i64) (st !vec)) -> !vec
+  (let ((sp (vec-ref st 1)))
+    (if (fx<= sp 1)
+      (vec-set st 9 (fx+ (vec-ref st 9) 1))
+      (let* ((top (fx- sp 1))
+             (stk (vec-ref st 0))
+             (cur-tr (vec-ref st 2))
+             (ep (vec-ref st 9))
+             (fr (vec-ref st (fx+ 20 top)))
+             (meta (at fr 0))
+             (kind (at meta 0))
+             (s1 (at meta 1))
+             (rn (at meta 2))
+             (elt (at meta 3))
+             (extra (at meta 4))
+             (reach-p (not (eq stk 'unreach))))
+        (cond
+          ((fx= op 5)
+           (let* (((st1 !vec) (if reach-p (xa-wr-join-into-frame st top cur-tr (xa-wr-stk-top stk) -1) st))
+                  (fr1 (vec-ref st1 (fx+ 20 top)))
+                  (m1 (vec-set (at fr1 0) 4 t))
+                  (fr2 (vec m1 (at fr1 1) (at fr1 2))))
+             (vec-set (vec-set (vec-set (vec-set st1 0 s1) 2 elt) 9 (fx+ ep 1)) (fx+ 20 top) fr2)))
+          ((eq kind 'loop)
+           (xa-wr-cf-end-loop st top fr stk cur-tr ep reach-p))
+          (t
+           (let* (((st1 !vec) (if reach-p (xa-wr-join-into-frame st top cur-tr (xa-wr-stk-top stk) -1) st))
+                  (has-el (if (eq kind 'if) extra t))
+                  ((st2 !vec) (if (and (eq kind 'if) (not has-el) (not (eq s1 'unreach)) (not (eq elt 'unreach)))
+                                (xa-wr-join-into-frame st1 top elt nil -1) st1))
+                  (fr2 (vec-ref st2 (fx+ 20 top)))
+                  (j-tr (at fr2 1))
+                  (j-rt (at fr2 2))
+                  (ok-p (not (eq j-tr 'unreach)))
+                  (sout
+                    (cond
+                      ((not ok-p) 'unreach)
+                      ((eq s1 'unreach) 'unreach)
+                      ((fx= rn 0) s1)
+                      ((fx= rn 1) (cons (if (null j-rt) 15 j-rt) s1))
+                      (t (xa-wr-stk-push-t s1 rn 15))))
+                  (tr-out (if ok-p j-tr 'unreach)))
+             (vec-set (vec-set (vec-set (vec-set (vec-set st2 0 sout) 1 top) 2 tr-out) 9 (fx+ ep 1))
+               (fx+ 20 top) nil))))))))
+
+;; Step structured control-flow entry opcodes `block` (`2`), `loop` (`3`), `if` (`4`) on `st`.
+(def- xa-wr-op-cf ((op i64) (opos i64) tl (st !vec)) -> !vec
+  (let* ((bt (if (pairp tl) (car tl) -1))
+         (rn (cond
+               ((fx= bt 64) 0)
+               ((and (fx>= bt 123) (fx<= bt 127)) 1)
+               (t (error (cat "xa-wasm-reloc: unsupported Wasm block type byte " (str bt))))))
+         (stk (vec-ref st 0)) (cur-tr (vec-ref st 2))
+         (lver (vec-ref st 8)) (ep (vec-ref st 9)) (tb (vec-ref st 14))
+         (cond-s (if (fx= op 4) (xa-wr-stk-top stk) 2))
+         (s1 (if (fx= op 4) (xa-wr-stk-pop stk 1) stk)))
+    (cond
+      ((fx= op 3)
+       (let* ((prev-tl (vec-ref st 17))
+              (wst (vec-ref st 13))
+              (e-err (vec-ref st 6))
+              (ex (vec opos (cdr tl) (fx+ opos 2) e-err prev-tl nil nil wst))
+              (sp0 (vec-ref st 1)))
+         (if (eq cur-tr 'unreach)
+           (let* (((st1 !vec) (xa-wr-push-frame st 'loop s1 rn 'unreach ex))
+                  (wst1 (if (vecp wst) (vec (at wst 1) (at wst 1) (at wst 2) 'unreach) nil)))
+             (vec-set (vec-set (vec-set st1 0 s1) 13 wst1) 17 sp0))
+           (let* (((st0 !vec) (xa-wr-mark-loop-flag st prev-tl 5))
+                  ((st1 !vec) (xa-wr-tr-clear-al st0 cur-tr tb))
+                  (c0 (vec-ref st1 12))
+                  (prev (get (vec-ref st1 4) opos))
+                  ((st2 !vec) (if (null prev) st1 (xa-wr-tr-join st1 c0 prev tb)))
+                  (e0 (if (null prev) c0 (vec-ref st2 12)))
+                  ((st3 !vec) (xa-wr-push-frame st2 'loop s1 rn e0 ex))
+                  (wst1 (if (vecp wst) (vec (at wst 1) (at wst 1) (at wst 2) e0) nil)))
+             (vec-set (vec-set (vec-set (vec-set st3 0 s1) 2 e0) 13 wst1) 17 sp0)))))
+      ((fx= op 4)
+       (let* ((ck (if (eq s1 'unreach) 0 (xa-wr-hkind-valid cond-s lver ep)))
+              (cl (if (fx> ck 0) (xa-wr-hloc cond-s) 0))
+              (r-th (if (or (fx= ck 1) (fx= ck 3)) (xa-wr-refine-root cl cur-tr tb lver) -1))
+              (r-el (if (fx= ck 2) (xa-wr-refine-root cl cur-tr tb lver) -1))
+              ((st1 !vec) (if (fx>= r-th 0) (xa-wr-tr-refine st cur-tr r-th) st))
+              (th-tr (if (fx>= r-th 0) (vec-ref st1 12) cur-tr))
+              ((st2 !vec) (if (fx>= r-el 0) (xa-wr-tr-refine st1 cur-tr r-el) st1))
+              (el-tr (if (fx>= r-el 0) (vec-ref st2 12) cur-tr))
+              ((st3 !vec) (xa-wr-push-frame st2 'if s1 rn el-tr nil)))
+         (vec-set (vec-set st3 0 s1) 2 th-tr)))
+      (t
+       (vec-set (xa-wr-push-frame st 'block s1 rn cur-tr nil) 0 s1)))))
+
+;; Step numeric, comparison, conversion, and reinterpret Wasm opcodes (`69..196`) on `st`, never inventing bit `2`.
+(def- xa-wr-op-num ((op i64) (st !vec)) -> !vec
+  (let ((stk (vec-ref st 0)) (lver (vec-ref st 8)) (ep (vec-ref st 9)))
+    (cond
+      ((or (and (fx>= op 106) (fx<= op 120)) (and (fx>= op 124) (fx<= op 138)))
+       (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 2) (xa-wr-bin-const-tag op (xa-wr-stk-2nd stk) (xa-wr-stk-top stk)))))
+      ((or (and (fx>= op 146) (fx<= op 152)) (and (fx>= op 160) (fx<= op 166)))
+       (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 2) (xa-wr-fbin-tag op (xa-wr-stk-2nd stk) (xa-wr-stk-top stk)))))
+      ((or (fx= op 172) (fx= op 173) (fx= op 105) (fx= op 123))
+       (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1) (xa-wr-tag (xa-wr-stk-top stk)))))
+      ((or (and (fx>= op 178) (fx<= op 181)) (and (fx>= op 183) (fx<= op 189)))
+       (let ((t0 (xa-wr-tag (xa-wr-stk-top stk))))
+         (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1)
+                         (if (not (fx= (fxand t0 4) 0)) (fxor (fxand t0 11) 8) t0)))))
+      ((fx= op 167)
+       (let ((t0 (xa-wr-tag (xa-wr-stk-top stk))))
+         (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1) (if (not (fx= (fxand t0 8) 0)) (fxor t0 1) t0)))))
+      ((and (fx>= op 192) (fx<= op 196))
+       (let ((t0 (xa-wr-tag (xa-wr-stk-top stk))))
+         (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1)
+                         (if (not (fx= (fxand t0 12) 0)) (fxor (fxand t0 3) 9) t0)))))
+      ((or (fx= op 103) (fx= op 104) (fx= op 121) (fx= op 122))
+       (let* ((t0 (xa-wr-tag (xa-wr-stk-top stk)))
+              (tg (if (fx= t0 0) 0
+                    (fxor (if (not (fx= (fxand t0 12) 0)) 9 0)
+                      (fxor (if (not (fx= (fxand t0 1) 0)) 8 0) (fxand t0 2))))))
+         (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1) tg))))
+      ((or (fx= op 69) (fx= op 80))
+       (let* ((s0 (xa-wr-stk-top stk)) (tg (xa-wr-eqz-tag s0)) (k (xa-wr-hkind-valid s0 lver ep))
+              (res (cond
+                     ((or (fx= k 1) (fx= k 3)) (xa-wr-mk-hint tg 2 (xa-wr-hloc s0) lver ep))
+                     ((fx= k 2) (xa-wr-mk-hint tg 3 (xa-wr-hloc s0) lver ep))
+                     (t tg))))
+         (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1) res))))
+      ((or (and (fx>= op 70) (fx<= op 79)) (and (fx>= op 81) (fx<= op 90)))
+       (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 2) (xa-wr-cmp-hint op (xa-wr-stk-2nd stk) (xa-wr-stk-top stk) lver ep))))
+      ((and (fx>= op 91) (fx<= op 102))
+       (let ((tg (if (or (fx= (xa-wr-tag (xa-wr-stk-2nd stk)) 0) (fx= (xa-wr-tag (xa-wr-stk-top stk)) 0)) 0 9)))
+         (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 2) tg))))
+      (t (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1) (xa-wr-nonexact-tag (xa-wr-tag (xa-wr-stk-top stk)))))))))
+;; Step provenance state `!vec` `st` for non-call/non-mem Wasm opcode `op` with immediate tail `tl`.
+(def- xa-wr-op-stk ((op i64) (opos i64) tl (st !vec)) -> !vec
+  (let ((stk (vec-ref st 0)) (cur-tr (vec-ref st 2)) (lver (vec-ref st 8)) (ep (vec-ref st 9)) (tb (vec-ref st 14)))
+    (cond
+      ((fx= op 66)
+       (let ((c (xa-wr-sleb-tag tl)))
+         (vec-set st 0 (xa-wr-stk-push stk (if (fx= c 1) (xa-wr-mk-hint 1 4 0 lver ep) c)))))
+      ((fx= op 67) (vec-set st 0 (xa-wr-stk-push stk (xa-wr-flt-const-tag tl 4))))
+      ((fx= op 68) (vec-set st 0 (xa-wr-stk-push stk (xa-wr-flt-const-tag tl 8))))
+      ((fx= op 63) (vec-set st 0 (xa-wr-stk-push stk 2)))
+      ((fx= op 32)
+       (let* ((li (car (xa-obj-wasm-pp-uleb tl 0 1)))
+              (tg (if (eq cur-tr 'unreach) 2 (xa-wr-eff-ltag cur-tr tb lver li))))
+         (vec-set st 0 (xa-wr-stk-push stk (xa-wr-mk-hint tg 1 li lver ep)))))
+      ((or (fx= op 33) (fx= op 34))
+       (if (eq stk 'unreach) st
+         (let* ((li (car (xa-obj-wasm-pp-uleb tl 0 1))) (s0 (xa-wr-stk-top stk))
+                (nal (xa-wr-loc-new-al cur-tr tb lver ep li s0))
+                (lver1 (put lver li (fx+ (xa-wr-lver lver li) 1)))
+                (stk1 (if (fx= op 33) (xa-wr-stk-pop stk 1)
+                        (xa-wr-stk-push (xa-wr-stk-pop stk 1) (xa-wr-mk-hint (xa-wr-tag s0) 1 li lver1 ep))))
+                (wst (vec-ref st 13))
+                ((st1 !vec) (xa-wr-tr-set st cur-tr li tb (xa-wr-tag s0) nal))
+                (tr1 (vec-ref st1 12))
+                ((st2 !vec) (xa-wr-wst-write st1 wst li tb (xa-wr-tag s0))))
+           (vec-set (vec-set (vec-set st2 0 stk1) 2 tr1) 8 lver1))))
+      ((fx= op 26) (vec-set st 0 (xa-wr-stk-pop stk 1)))
+      ((fx= op 1) st)
+      ((fx= op 0) (vec-set (vec-set st 0 'unreach) 2 'unreach))
+      ((fx= op 12)
+       (if (eq stk 'unreach) st
+         (let* ((tgt (fx- (fx- (vec-ref st 1) 1) (car (xa-obj-wasm-pp-uleb tl 0 1))))
+                ((st1 !vec) (xa-wr-join-into-frame st tgt cur-tr (xa-wr-stk-top stk) -1)))
+           (vec-set (vec-set st1 0 'unreach) 2 'unreach))))
+      ((fx= op 13)
+       (let* ((cond-s (xa-wr-stk-top stk)) (s1 (xa-wr-stk-pop stk 1)))
+         (if (eq s1 'unreach)
+           (vec-set (vec-set st 0 'unreach) 2 'unreach)
+           (let* ((ck (xa-wr-hkind-valid cond-s lver ep))
+                  (cl (if (fx> ck 0) (xa-wr-hloc cond-s) 0))
+                  (rkey (if (or (fx= ck 1) (fx= ck 3)) (xa-wr-refine-root cl cur-tr tb lver) -1))
+                  (ft-r (if (fx= ck 2) (xa-wr-refine-root cl cur-tr tb lver) -1))
+                  (tgt (fx- (fx- (vec-ref st 1) 1) (car (xa-obj-wasm-pp-uleb tl 0 1))))
+                  ((st1 !vec) (xa-wr-join-into-frame st tgt cur-tr (xa-wr-stk-top s1) rkey))
+                  ((st2 !vec) (vec-set st1 0 s1)))
+             (if (fx>= ft-r 0)
+               (let* (((st3 !vec) (xa-wr-tr-refine st2 cur-tr ft-r))
+                      (tr3 (vec-ref st3 12)))
+                 (vec-set st3 2 tr3))
+               st2)))))
+      ((fx= op 14)
+       (let ((s1 (xa-wr-stk-pop stk 1)))
+         (if (eq s1 'unreach)
+           (vec-set (vec-set st 0 'unreach) 2 'unreach)
+           (let* ((nr (xa-obj-wasm-pp-uleb tl 0 1))
+                  ((st1 !vec) (xa-wr-br-tab-loop (cdr nr) (fx+ (car nr) 1) (xa-wr-stk-top s1) (map) st)))
+             (vec-set (vec-set st1 0 'unreach) 2 'unreach)))))
+      ((or (fx= op 2) (fx= op 3) (fx= op 4)) (xa-wr-op-cf op opos tl st))
+      ((or (fx= op 5) (fx= op 11)) (xa-wr-cf-end op st))
+      ((or (fx= op 27) (fx= op 28))
+       (let* ((ct (xa-wr-tag (xa-wr-stk-top stk)))
+              (tg (cond
+                    ((fx= ct 0) 0)
+                    ((fx= ct 1) (xa-wr-tag (xa-wr-stk-2nd stk)))
+                    ((fx= (fxand ct 3) 0) (xa-wr-tag (xa-wr-stk-3rd stk)))
+                    (t (xa-wr-join-tag (xa-wr-stk-3rd stk) (xa-wr-stk-2nd stk))))))
+         (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 3) tg))))
+      ((fx= op 64) (vec-set st 0 (xa-wr-stk-push (xa-wr-stk-pop stk 1) 2)))
+      ((fx= op 252) (xa-wr-fc-stk tl st))
+      ((fx= op 253) (xa-wr-simd-stk tl st))
+      ((and (fx>= op 69) (fx<= op 196)) (xa-wr-op-num op st))
+      (t (error (cat "xa-wasm-reloc: unsupported Wasm opcode " (str op)))))))
+;; Advance `old-pos` by exact bytes consumed when `xs` became `rest`.
+(def- xa-wr-diff-len (xs rest n) (if (eq xs rest) n (xa-wr-diff-len (cdr xs) rest (fx+ n 1))))
+;; Join return tag `rtag` for `fidx` into `mstate = (vec reach ptags rtags retp dcallees ret-chg ty-args ty-ret ditys ty-rchg)`.
+(def- xa-wr-mark-ret ((fidx i64) (fn-nr i64) rtag mstate efset ftypes)
+  (let* ((retp (at mstate 3))
+         (had-r (has retp fidx))
+         (retp1 (if had-r retp (put retp fidx t)))
+         (rtags (at mstate 2))
+         (old (get rtags fidx))
+         (rt (if (null rtag) 0 (xa-wr-tag rtag)))
+         (nw (if (and (fx= fn-nr 1) (not (fx= rt 0))) (xa-wr-join-tag old rt) old))
+         (rchg (not (equal nw old)))
+         (rtags1 (if rchg (put rtags fidx nw) rtags)))
+    (if (and had-r (not rchg))
+      mstate
+      (let* ((ty-ret (at mstate 7))
+             (is-ef (has efset fidx))
+             (ty (if is-ef (at ftypes fidx) -1))
+             (cur-tr (if is-ef (get ty-ret ty) nil))
+             (tr-rt (if (pairp cur-tr) (cdr cur-tr) 2))
+             (nw-tr-rt (if (and is-ef (fx= fn-nr 1) (not (fx= rt 0))) (xa-wr-join-tag tr-rt rt) tr-rt))
+             (tr-chg (and is-ef (or (null cur-tr) (not (car cur-tr)) (not (equal nw-tr-rt tr-rt)))))
+             (ty-ret1 (if tr-chg (put ty-ret ty (cons t nw-tr-rt)) ty-ret)))
+        (vec (at mstate 0) (at mstate 1) rtags1 retp1 (at mstate 4) t
+          (at mstate 6) ty-ret1 (at mstate 8) (or (at mstate 9) tr-chg))))))
+;; Pop call arguments `idx..0` from `stk`, joining each tag into callee param map `pmap`; returns `(list stk1 pmap1 chg)`.
+(def- xa-wr-join-args (stk (idx i64) pmap chg)
+  (if (fx< idx 0)
+    (list stk pmap chg)
+    (let* ((atg (xa-wr-tag (xa-wr-stk-top stk)))
+           (s1 (if (pairp stk) (cdr stk) stk))
+           (old (get pmap idx))
+           (nw (xa-wr-join-tag old atg)))
+      (if (or (fx= nw 0) (equal nw old))
+        (xa-wr-join-args s1 (fx- idx 1) pmap chg)
+        (xa-wr-join-args s1 (fx- idx 1) (put pmap idx nw) t)))))
+;; Pop `call_indirect` args `idx..0` into signature-group `ty-args[ty]` (base `2` already seeded on all table callees, O(np)).
+(def- xa-wr-join-iargs (stk (idx i64) pmap chg)
+  (if (fx< idx 0)
+    (cons pmap chg)
+    (let* ((atg (xa-wr-tag (xa-wr-stk-top stk)))
+           (s1 (if (pairp stk) (cdr stk) stk))
+           (v (get pmap idx))
+           (old (if (null v) 2 v))
+           (nw (fxor old atg)))
+      (if (fx= nw old)
+        (xa-wr-join-iargs s1 (fx- idx 1) pmap chg)
+        (xa-wr-join-iargs s1 (fx- idx 1) (put pmap idx nw) t)))))
+;; Record a direct call (`call`/`return_call`) to `fi` with `np` args in `mstate`, noting `fi` in `dcallees` when widened.
+(def- xa-wr-record-call ((fi i64) (nimp i64) (np i64) stk mstate)
+  (cond
+    ((eq stk 'unreach) (cons 'unreach mstate))
+    ((fx< fi nimp) (cons (xa-wr-stk-pop stk np) mstate))
+    (t (let* ((reach (at mstate 0))
+              (ptags (at mstate 1))
+              (pm0 (get ptags fi))
+              (jr (xa-wr-join-args stk (fx- np 1) (if (null pm0) (map) pm0) nil))
+              (was-r (has reach fi))
+              (widen (or (not was-r) (nth 2 jr)))
+              (reach1 (if was-r reach (put reach fi t)))
+              (ptags1 (if (nth 2 jr) (put ptags fi (nth 1 jr)) ptags))
+              (dc1 (if widen (cons fi (at mstate 4)) (at mstate 4))))
+         (cons (nth 0 jr)
+           (if widen
+             (vec reach1 ptags1 (at mstate 2) (at mstate 3) dc1 (at mstate 5)
+               (at mstate 6) (at mstate 7) (at mstate 8) (at mstate 9))
+             mstate))))))
+;; Push callee `fi`'s current return provenance tag(s) (`nr` results) onto `stk` (`7` fail-closed for defined multi-value `nr >= 2`).
+(def- xa-wr-push-ret (stk (fi i64) (nimp i64) (nr i64) rtags)
+  (cond
+    ((eq stk 'unreach) 'unreach)
+    ((fx= nr 0) stk)
+    ((fx= nr 1)
+     (cons (if (fx< fi nimp) 2 (let ((x (get rtags fi))) (if (null x) 0 x))) stk))
+    (t (xa-wr-stk-push-t stk nr (if (fx< fi nimp) 2 15)))))
+;; Record `call_indirect` / `return_call_indirect` args into signature summary `ty-args[ty]` in O(np) (Sol H3).
+(def- xa-wr-record-icall ((ty i64) (np i64) stk-args ms)
+  (if (fx<= np 0)
+    ms
+    (let* ((ta (at ms 6))
+           (pm0 (get ta ty))
+           (r (xa-wr-join-iargs stk-args (fx- np 1) (if (null pm0) (map) pm0) nil)))
+      (if (not (cdr r))
+        ms
+        (vec (at ms 0) (at ms 1) (at ms 2) (at ms 3) (at ms 4) (at ms 5)
+          (put ta ty (car r)) (at ms 7) (cons ty (at ms 8)) (at ms 9))))))
+;; Read-only provenance pass over one function body `xs` with in-place per-loop fixpoint convergence; returns `(cons fn-err mstate)`.
+(def- xa-wr-prov-body (xs (opos i64) (fctx vec) (st !vec))
+  (let ((rmap (at fctx 0)) (fidx (at fctx 1)) (nimp (at fctx 2)) (fn-nr (at fctx 3))
+        (fvec (at fctx 4)) (tvec (at fctx 5)) (ty-callees (at fctx 6)) (efset (at fctx 7)) (ftypes (at fctx 8)))
+    (if (null xs)
+      (let* ((fr0 (vec-ref st 20))
+             (stk (vec-ref st 0))
+             (br-reach (not (eq (at fr0 1) 'unreach)))
+             (fall-reach (not (eq stk 'unreach)))
+             (br-rt (if (and br-reach (fx= fn-nr 1)) (at fr0 2) nil))
+             (fall-rt (if (and fall-reach (fx= fn-nr 1)) (xa-wr-stk-top stk) nil))
+             (ms1 (if (or br-reach fall-reach)
+                    (xa-wr-mark-ret fidx fn-nr (xa-wr-join-tag br-rt fall-rt) (vec-ref st 7) efset ftypes)
+                    (vec-ref st 7))))
+        (cons (vec-ref st 6) ms1))
+      (let ((op (car xs)) (tl (cdr xs)) (stk (vec-ref st 0)))
+        (cond
+          ((fx= op 11)
+           (let* (((st1 !vec) (xa-wr-cf-end 11 st))
+                  (jmp (vec-ref st1 5)))
+             (if (pairp jmp)
+               (xa-wr-prov-body (car jmp) (cdr jmp) fctx (vec-set st1 5 nil))
+               (xa-wr-prov-body tl (fx+ opos 1) fctx st1))))
+          ((or (fx= op 16) (fx= op 18))
+           (let* ((r (xa-obj-wasm-pp-uleb tl 0 1)) (fi (car r)) (rest (cdr r))
+                  (dl (fx+ 1 (xa-wr-diff-len tl rest 0)))
+                  (ar (at fvec fi))
+                  (rc (xa-wr-record-call fi nimp (car ar) stk (vec-ref st 7)))
+                  (ms1 (cdr rc))
+                  (can-ret (or (fx< fi nimp) (has (at ms1 3) fi)))
+                  (ms2 (if (and (fx= op 18) (not (eq stk 'unreach)) can-ret)
+                         (xa-wr-mark-ret fidx fn-nr
+                           (if (fx< fi nimp) 2 (let ((x (get (at ms1 2) fi))) (if (null x) 0 x))) ms1 efset ftypes)
+                         ms1))
+                  (stk1 (if (or (fx= op 18) (not can-ret)) 'unreach
+                          (xa-wr-push-ret (car rc) fi nimp (cdr ar) (at ms2 2))))
+                  (tr1 (if (eq stk1 'unreach) 'unreach (vec-ref st 2)))
+                  ((st1 !vec) (vec-set (vec-set (vec-set st 0 stk1) 2 tr1) 7 ms2)))
+             (xa-wr-prov-body rest (fx+ opos dl) fctx st1)))
+          ((or (fx= op 17) (fx= op 19))
+           (let* ((r1 (xa-obj-wasm-pp-uleb tl 0 1)) (ty (car r1))
+                  (r2 (xa-obj-wasm-pp-uleb (cdr r1) 0 1)) (rest (cdr r2))
+                  (dl (fx+ 1 (xa-wr-diff-len tl rest 0)))
+                  (ar (at tvec ty)) (np (car ar)) (nr (cdr ar))
+                  (callees (get ty-callees ty))
+                  (ms1 (if (or (eq stk 'unreach) (null callees)) (vec-ref st 7)
+                         (xa-wr-record-icall ty np (xa-wr-stk-pop stk 1) (vec-ref st 7))))
+                  (rtag (if (null callees) 2
+                          (let ((x (get (at ms1 7) ty))) (if (pairp x) (fxor 2 (cdr x)) 2))))
+                  (ms2 (if (and (fx= op 19) (not (eq stk 'unreach)))
+                         (xa-wr-mark-ret fidx fn-nr (if (fx= nr 1) rtag 2) ms1 efset ftypes) ms1))
+                  (stk1 (cond
+                          ((or (fx= op 19) (eq stk 'unreach)) 'unreach)
+                          ((fx= nr 0) (xa-wr-stk-pop stk (fx+ np 1)))
+                          ((fx= nr 1) (cons rtag (xa-wr-stk-pop stk (fx+ np 1))))
+                          (t (xa-wr-stk-push-t (xa-wr-stk-pop stk (fx+ np 1)) nr 15))))
+                  (tr1 (if (eq stk1 'unreach) 'unreach (vec-ref st 2)))
+                  ((st1 !vec) (vec-set (vec-set (vec-set st 0 stk1) 2 tr1) 7 ms2)))
+             (xa-wr-prov-body rest (fx+ opos dl) fctx st1)))
+          ((fx= op 15)
+           (let* ((ms1 (if (not (eq stk 'unreach))
+                         (xa-wr-mark-ret fidx fn-nr (if (fx= fn-nr 1) (xa-wr-stk-top stk) nil) (vec-ref st 7) efset ftypes)
+                         (vec-ref st 7)))
+                  ((st1 !vec) (vec-set (vec-set (vec-set st 0 'unreach) 2 'unreach) 7 ms1)))
+             (xa-wr-prov-body tl (fx+ opos 1) fctx st1)))
+          ((fx= op 65)
+           (let* ((rest (car (xa-obj-wasm-pp-copy-imm 65 tl nil)))
+                  (dl (fx+ 1 (xa-wr-diff-len tl rest 0)))
+                  (tg (if (has rmap opos) 2
+                        (let ((c (xa-wr-sleb-tag tl)))
+                          (if (fx= c 1) (xa-wr-mk-hint 1 4 0 (vec-ref st 8) (vec-ref st 9)) c))))
+                  ((st1 !vec) (vec-set st 0 (xa-wr-stk-push stk tg))))
+             (xa-wr-prov-body rest (fx+ opos dl) fctx st1)))
+          ((and (fx>= op 40) (fx<= op 62))
+           (let* ((is-ld (fx<= op 53))
+                  (atag (if is-ld (xa-wr-stk-top stk) (xa-wr-stk-2nd stk)))
+                  (msg (if is-ld "xa-wasm-reloc: unrelocated constant address feeding memory load"
+                         "xa-wasm-reloc: unrelocated constant address feeding memory store"))
+                  (stk1 (if is-ld (xa-wr-stk-push (xa-wr-stk-pop stk 1) 2) (xa-wr-stk-pop stk 2)))
+                  (rest (car (xa-obj-wasm-pp-copy-imm op tl nil)))
+                  (dl (fx+ 1 (xa-wr-diff-len tl rest 0)))
+                  ((st1 !vec) (vec-set (xa-wr-chk-const-addr atag msg st) 0 stk1)))
+             (xa-wr-prov-body rest (fx+ opos dl) fctx st1)))
+          (t
+           (let* (((st1 !vec) (xa-wr-op-stk op opos tl st))
+                  (rest (car (xa-obj-wasm-pp-copy-imm op tl nil)))
+                  (dl (fx+ 1 (xa-wr-diff-len tl rest 0))))
+             (xa-wr-prov-body rest (fx+ opos dl) fctx st1))))))))
+;; Seed all `0..np-1` parameter entries of an exported or table-callable function to `2` (dynamic).
+(def- xa-wr-seed-params ((i i64) (np i64) pm)
+  (if (fx>= i np) pm (xa-wr-seed-params (fx+ i 1) np (put pm i 2))))
+;; Collect the set of function indices referenced by Wasm `elem` table map `emap`.
+(def- xa-wr-elem-fset (ks emap m)
+  (if (null ks) m (xa-wr-elem-fset (cdr ks) emap (put m (get emap (car ks)) t))))
+;; Build `fidx -> typeidx` vector across all imported and defined functions.
+(def- xa-wr-fn-type-idxs (imps fs acc)
+  (cond
+    ((pairp imps) (xa-wr-fn-type-idxs (cdr imps) fs (cons (nth 2 (car imps)) acc)))
+    ((pairp fs) (xa-wr-fn-type-idxs nil (cdr fs) (cons (nth 0 (car fs)) acc)))
+    (t (xa-air-list-to-vec (reverse acc)))))
+;; Group all table-referenced `efset` function indices by their Wasm type index (`typeidx -> list of fidx`).
+(def- xa-wr-build-ty-callees (ks ftypes m)
+  (if (null ks) m
+    (let* ((fi (car ks)) (ty (at ftypes fi)))
+      (xa-wr-build-ty-callees (cdr ks) ftypes (put m ty (cons fi (get m ty)))))))
+;; Lexicographic priority order `(scc-id, body-len, rk)` on `(vec scc blen rk)`: callee SCCs first, smallest body first within an SCC.
+(def- xa-wr-pri-le (pa pb)
+  (let ((sa (at pa 0)) (sb (at pb 0)))
+    (if (not (fx= sa sb)) (fx< sa sb)
+      (let ((la (at pa 1)) (lb (at pb 1)))
+        (if (not (fx= la lb)) (fx< la lb) (fx<= (at pa 2) (at pb 2)))))))
+;; Binary min-heap sift-up on linear `!vec` `hp` (`hp[0]=hsz`, `hp[1]=inq`, heap elements `rk` at `2 + idx`) ordered by `pri-vec`.
+(def- xa-wr-hp-up ((hp !vec) (idx i64) (val i64) pri-vec) -> !vec
+  (if (fx<= idx 0) (vec-set hp 2 val)
+    (let* ((p (fxshr (fx- idx 1) 1)) (pv (vec-ref hp (fx+ 2 p))))
+      (if (xa-wr-pri-le (at pri-vec pv) (at pri-vec val))
+        (vec-set hp (fx+ 2 idx) val)
+        (xa-wr-hp-up (vec-set hp (fx+ 2 idx) pv) p val pri-vec)))))
+;; Binary min-heap sift-down on linear `!vec` `hp` of size `sz` from index `idx` ordered by `pri-vec`.
+(def- xa-wr-hp-down ((hp !vec) (sz i64) (idx i64) (val i64) pri-vec) -> !vec
+  (let ((l (fx+ (fxshl idx 1) 1)))
+    (if (fx>= l sz) (vec-set hp (fx+ 2 idx) val)
+      (let* ((r (fx+ l 1))
+             (lv (vec-ref hp (fx+ 2 l)))
+             (best (if (and (fx< r sz) (xa-wr-pri-le (at pri-vec (vec-ref hp (fx+ 2 r))) (at pri-vec lv))) r l))
+             (bv (vec-ref hp (fx+ 2 best))))
+        (if (xa-wr-pri-le (at pri-vec val) (at pri-vec bv))
+          (vec-set hp (fx+ 2 idx) val)
+          (xa-wr-hp-down (vec-set hp (fx+ 2 idx) bv) sz best val pri-vec))))))
+;; Enqueue function indices `xs` into priority binary heap `!vec` `hp` in O(|xs| log V).
+(def- xa-wr-hp-enq (xs rk-map pri-vec reach only-reach (hp !vec)) -> !vec
+  (if (null xs)
+    hp
+    (let* ((x (car xs)) (rk (get rk-map x)) (inq (vec-ref hp 1)))
+      (if (or (null rk) (has inq x) (and only-reach (not (has reach x))))
+        (xa-wr-hp-enq (cdr xs) rk-map pri-vec reach only-reach hp)
+        (let* ((sz (vec-ref hp 0))
+               ((hp1 !vec) (vec-set (vec-set (xa-wr-hp-up hp sz rk pri-vec) 0 (fx+ sz 1)) 1 (put inq x t))))
+          (xa-wr-hp-enq (cdr xs) rk-map pri-vec reach only-reach hp1))))))
+;; Enqueue all matching table callees for each dirty indirect-call type in `ditys`.
+(def- xa-wr-hp-enq-ditys (ditys ty-callees rk-map pri-vec reach (hp !vec)) -> !vec
+  (if (null ditys) hp
+    (xa-wr-hp-enq-ditys (cdr ditys) ty-callees rk-map pri-vec reach
+      (xa-wr-hp-enq (get ty-callees (car ditys)) rk-map pri-vec reach nil hp))))
+;; Keep defined function indices `>= nimp` from `cs` onto `acc`.
+(def- xa-wr-tj-def (cs (nimp i64) acc)
+  (if (null cs) acc
+    (let ((c (car cs))) (xa-wr-tj-def (cdr cs) nimp (if (fx>= c nimp) (cons c acc) acc)))))
+;; Add virtual signature-hub vertices `-(ty + 1)` for non-empty `call_indirect` signatures in `itys` (keeps graph O(V + E)).
+(def- xa-wr-tj-itys (itys ty-callees acc)
+  (if (null itys) acc
+    (let ((ty (car itys)))
+      (xa-wr-tj-itys (cdr itys) ty-callees (if (pairp (get ty-callees ty)) (cons (fx- -1 ty) acc) acc)))))
+;; Return out-neighbors of Tarjan vertex `v` (`v >= nimp` = real function, `v < 0` = virtual `call_indirect` hub `-(ty + 1)`).
+(def- xa-wr-tj-nbrs ((v i64) (nimp i64) dc-vec ity-vec ty-callees)
+  (if (fx< v 0)
+    (xa-wr-tj-def (get ty-callees (fx- -1 v)) nimp nil)
+    (let ((di (fx- v nimp)))
+      (xa-wr-tj-itys (at ity-vec di) ty-callees (xa-wr-tj-def (at dc-vec di) nimp nil)))))
+;; Pop one strongly connected component rooted at `root` from Tarjan stack `tstk`, assigning reverse-topological `scc-id`.
+(def- xa-wr-tj-pop ((root i64) tstk ons rk-map r2f-rev scc-rev (nr i64) (nscc i64) had-r)
+  (let* ((w (car tstk)) (rest (cdr tstk)) (ons1 (del ons w))
+         (is-r (fx>= w 0))
+         (rk1 (if is-r (put rk-map w nr) rk-map))
+         (r2f1 (if is-r (cons w r2f-rev) r2f-rev))
+         (scc1 (if is-r (cons nscc scc-rev) scc-rev))
+         (nr1 (if is-r (fx+ nr 1) nr))
+         (hr1 (or had-r is-r)))
+    (if (fx= w root)
+      (list rest ons1 rk1 r2f1 scc1 nr1 (if hr1 (fx+ nscc 1) nscc))
+      (xa-wr-tj-pop root rest ons1 rk1 r2f1 scc1 nr1 nscc hr1))))
+;; Iterative Tarjan SCC DFS inner loop over explicit `cstk` of `(cons v rem-nbrs)` frames in O(V + E).
+(def- xa-wr-tj-dfs (cstk (nimp i64) dc-vec ity-vec ty-callees idx-m low-m ons tstk (nxt i64) rk-map r2f-rev scc-rev (nr i64) (nscc i64))
+  (if (null cstk)
+    (list idx-m low-m ons tstk nxt rk-map r2f-rev scc-rev nr nscc)
+    (let* ((top (car cstk)) (rest (cdr cstk)) (v (car top)) (rem (cdr top)))
+      (if (null rem)
+        (let* ((lv (get low-m v))
+               (low1 (if (null rest) low-m
+                       (let* ((p (car (car rest))) (lp (get low-m p)))
+                         (if (fx< lv lp) (put low-m p lv) low-m)))))
+          (if (fx= lv (get idx-m v))
+            (let ((pr (xa-wr-tj-pop v tstk ons rk-map r2f-rev scc-rev nr nscc nil)))
+              (xa-wr-tj-dfs rest nimp dc-vec ity-vec ty-callees idx-m low1 (nth 1 pr) (nth 0 pr) nxt
+                (nth 2 pr) (nth 3 pr) (nth 4 pr) (nth 5 pr) (nth 6 pr)))
+            (xa-wr-tj-dfs rest nimp dc-vec ity-vec ty-callees idx-m low1 ons tstk nxt rk-map r2f-rev scc-rev nr nscc)))
+        (let ((w (car rem)) (cstk1 (cons (cons v (cdr rem)) rest)))
+          (cond
+            ((not (has idx-m w))
+             (let ((nbrs (xa-wr-tj-nbrs w nimp dc-vec ity-vec ty-callees)))
+               (xa-wr-tj-dfs (cons (cons w nbrs) cstk1) nimp dc-vec ity-vec ty-callees
+                 (put idx-m w nxt) (put low-m w nxt) (put ons w t) (cons w tstk) (fx+ nxt 1)
+                 rk-map r2f-rev scc-rev nr nscc)))
+            ((has ons w)
+             (let* ((iw (get idx-m w)) (lv (get low-m v))
+                    (low1 (if (fx< iw lv) (put low-m v iw) low-m)))
+               (xa-wr-tj-dfs cstk1 nimp dc-vec ity-vec ty-callees idx-m low1 ons tstk nxt rk-map r2f-rev scc-rev nr nscc)))
+            (t
+             (xa-wr-tj-dfs cstk1 nimp dc-vec ity-vec ty-callees idx-m low-m ons tstk nxt rk-map r2f-rev scc-rev nr nscc))))))))
+;; Compute Tarjan SCC condensation `(vec rk-map r2f-vec nreach scc-vec)` from `roots` in O(V + E).
+(def- xa-wr-tarjan (roots (nimp i64) dc-vec ity-vec ty-callees idx-m low-m ons tstk (nxt i64) rk-map r2f-rev scc-rev (nr i64) (nscc i64))
+  (if (null roots)
+    (vec rk-map (xa-air-list-to-vec (reverse r2f-rev)) nr (xa-air-list-to-vec (reverse scc-rev)))
+    (let ((r (car roots)))
+      (if (or (fx< r nimp) (has idx-m r))
+        (xa-wr-tarjan (cdr roots) nimp dc-vec ity-vec ty-callees idx-m low-m ons tstk nxt rk-map r2f-rev scc-rev nr nscc)
+        (let* ((nbrs (xa-wr-tj-nbrs r nimp dc-vec ity-vec ty-callees))
+               (dr (xa-wr-tj-dfs (list (cons r nbrs)) nimp dc-vec ity-vec ty-callees
+                     (put idx-m r nxt) (put low-m r nxt) (put ons r t) (cons r tstk) (fx+ nxt 1)
+                     rk-map r2f-rev scc-rev nr nscc)))
+          (xa-wr-tarjan (cdr roots) nimp dc-vec ity-vec ty-callees
+            (nth 0 dr) (nth 1 dr) (nth 2 dr) (nth 3 dr) (nth 4 dr)
+            (nth 5 dr) (nth 6 dr) (nth 7 dr) (nth 8 dr) (nth 9 dr)))))))
+;; Build per-rank priority vector `(vec scc-id body-len rk)` so callee SCCs run first and small helpers drain before large hubs inside an SCC.
+(def- xa-wr-mk-pri ((i i64) (n i64) r2f scc-vec (nimp i64) fn-vec acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let ((blen (xa-obj-wasm-len (nth 2 (at fn-vec (fx- (at r2f i) nimp))))))
+      (xa-wr-mk-pri (fx+ i 1) n r2f scc-vec nimp fn-vec (cons (vec (at scc-vec i) blen i) acc)))))
+;; Grow linear adjacency `!vec` `adj` (`adj[0] = nnd`, `adj[2 + u] = edges`) by one node slot (amortized O(1)).
+(def- xa-wr-rg-alloc ((adj !vec)) -> !vec
+  (let* ((id (vec-ref adj 0)) (cap (vec-len adj)) (idx (fx+ 2 id))
+         ((a0 !vec) (if (fx< idx cap) adj (xa-wr-st-copy adj (vec-make (fx* cap 2) nil) 0 cap))))
+    (vec-set (vec-set a0 idx nil) 0 (fx+ id 1))))
+;; Add unary Horn edge `u -> w` to linear `!vec` `adj` (`u, w < 0` or `u == w` are no-ops).
+(def- xa-wr-rg-add1 ((u i64) (w i64) (adj !vec)) -> !vec
+  (if (or (fx< u 0) (fx< w 0) (fx= u w)) adj
+    (let ((old (vec-ref adj (fx+ 2 u))))
+      (vec-set adj (fx+ 2 u) (cons w old)))))
+;; Add binary Horn AND-gate `(u AND v) -> w` to linear `!vec` `adj` (`0` = CONST_TRUE).
+(def- xa-wr-rg-add2 ((u i64) (v i64) (w i64) (adj !vec)) -> !vec
+  (cond
+    ((or (fx< u 0) (fx< v 0) (fx< w 0)) adj)
+    ((fx= u 0) (xa-wr-rg-add1 v w adj))
+    ((or (fx= v 0) (fx= u v)) (xa-wr-rg-add1 u w adj))
+    (t (let* ((ou (vec-ref adj (fx+ 2 u)))
+              ((a1 !vec) (vec-set adj (fx+ 2 u) (cons (cons v w) ou)))
+              (ov (vec-ref a1 (fx+ 2 v))))
+         (vec-set a1 (fx+ 2 v) (cons (cons u w) ov))))))
+;; Add branch edge `cur -> frame[tgt].exit` for non-loop target `tgt` (O(1)).
+(def- xa-wr-rg-br ((cur i64) (tgt i64) mr (adj !vec)) -> !vec
+  (if (or (fx< cur 0) (fx< tgt 0)) adj
+    (let ((fr (get mr tgt)))
+      (if (or (null fr) (eq (at fr 0) 'loop)) adj
+        (xa-wr-rg-add1 cur (at fr 3) adj)))))
+;; Add branch edges for all `rem` `br_table` targets onto `adj` in O(rem).
+(def- xa-wr-rg-brtab (xs (rem i64) (cur i64) (sp i64) mr (adj !vec)) -> !vec
+  (if (fx<= rem 0) adj
+    (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
+      (xa-wr-rg-brtab (cdr r) (fx- rem 1) cur sp mr (xa-wr-rg-br cur (fx- (fx- sp 1) (car r)) mr adj)))))
+;; Single-pass O(|body|) Horn-clause control-flow reachability graph builder for one function body `xs`.
+;; Node `0` is CONST_TRUE, nodes `1..nreach` are `ret(r2f[0..nreach-1])`, and `cur = -1` denotes statically unreachable.
+(def- xa-wr-rg-scan-body (xs (cur i64) (ret-nd i64) (nimp i64) rk-map mr (sp i64) (adj !vec)) -> !vec
+  (if (null xs)
+    (xa-wr-rg-add1 cur ret-nd adj)
+    (let ((op (car xs)) (tl (cdr xs)))
+      (cond
+        ((fx= op 16)
+         (let* ((r (xa-obj-wasm-pp-uleb tl 0 1)) (fi (car r)) (rest (cdr r)))
+           (if (or (fx< cur 0) (fx< fi nimp))
+             (xa-wr-rg-scan-body rest cur ret-nd nimp rk-map mr sp adj)
+             (let ((rk (get rk-map fi)))
+               (if (null rk)
+                 (xa-wr-rg-scan-body rest -1 ret-nd nimp rk-map mr sp adj)
+                 (let ((fnd (fx+ rk 1)))
+                   (if (or (fx= cur 0) (fx= cur fnd))
+                     (xa-wr-rg-scan-body rest fnd ret-nd nimp rk-map mr sp adj)
+                     (let* (((a1 !vec) (xa-wr-rg-alloc adj))
+                            (nxt (fx- (vec-ref a1 0) 1))
+                            ((a2 !vec) (xa-wr-rg-add2 cur fnd nxt a1)))
+                       (xa-wr-rg-scan-body rest nxt ret-nd nimp rk-map mr sp a2)))))))))
+        ((fx= op 18)
+         (let* ((r (xa-obj-wasm-pp-uleb tl 0 1)) (fi (car r)) (rest (cdr r))
+                ((a1 !vec)
+                  (cond
+                    ((fx< cur 0) adj)
+                    ((fx< fi nimp) (xa-wr-rg-add1 cur ret-nd adj))
+                    (t (let ((rk (get rk-map fi)))
+                         (if (null rk) adj (xa-wr-rg-add2 cur (fx+ rk 1) ret-nd adj)))))))
+           (xa-wr-rg-scan-body rest -1 ret-nd nimp rk-map mr sp a1)))
+        ((or (fx= op 17) (fx= op 19))
+         (let* ((r1 (xa-obj-wasm-pp-uleb tl 0 1)) (r2 (xa-obj-wasm-pp-uleb (cdr r1) 0 1))
+                ((a1 !vec) (if (and (fx= op 19) (fx>= cur 0)) (xa-wr-rg-add1 cur ret-nd adj) adj)))
+           (xa-wr-rg-scan-body (cdr r2) (if (fx= op 19) -1 cur) ret-nd nimp rk-map mr sp a1)))
+        ((fx= op 15) (xa-wr-rg-scan-body tl -1 ret-nd nimp rk-map mr sp (xa-wr-rg-add1 cur ret-nd adj)))
+        ((fx= op 0) (xa-wr-rg-scan-body tl -1 ret-nd nimp rk-map mr sp adj))
+        ((or (fx= op 2) (fx= op 3) (fx= op 4))
+         (let* ((k (cond ((fx= op 3) 'loop) ((fx= op 4) 'if) (t 'block)))
+                (need-ex (and (not (eq k 'loop)) (fx>= cur 0)))
+                ((a1 !vec) (if need-ex (xa-wr-rg-alloc adj) adj))
+                (ex (if need-ex (fx- (vec-ref a1 0) 1) -1)))
+           (xa-wr-rg-scan-body (cdr tl) cur ret-nd nimp rk-map (put mr sp (vec k cur nil ex)) (fx+ sp 1) a1)))
+        ((fx= op 5)
+         (let* ((top (fx- sp 1)) (fr (get mr top))
+                ((a1 !vec) (xa-wr-rg-add1 cur (at fr 3) adj)))
+           (xa-wr-rg-scan-body tl (at fr 1) ret-nd nimp rk-map (put mr top (vec (at fr 0) (at fr 1) t (at fr 3))) sp a1)))
+        ((fx= op 11)
+         (if (fx<= sp 1)
+           (xa-wr-rg-scan-body tl cur ret-nd nimp rk-map mr sp adj)
+           (let* ((top (fx- sp 1)) (fr (get mr top)) (k (at fr 0)) (ent (at fr 1)) (ex (at fr 3))
+                  ((a1 !vec) (if (eq k 'loop) adj (xa-wr-rg-add1 cur ex adj)))
+                  ((a2 !vec) (if (and (eq k 'if) (not (at fr 2))) (xa-wr-rg-add1 ent ex a1) a1)))
+             (xa-wr-rg-scan-body tl (if (eq k 'loop) cur ex) ret-nd nimp rk-map (del mr top) top a2))))
+        ((or (fx= op 12) (fx= op 13))
+         (let* ((r (xa-obj-wasm-pp-uleb tl 0 1))
+                ((a1 !vec) (xa-wr-rg-br cur (fx- (fx- sp 1) (car r)) mr adj)))
+           (xa-wr-rg-scan-body (cdr r) (if (fx= op 12) -1 cur) ret-nd nimp rk-map mr sp a1)))
+        ((fx= op 14)
+         (let* ((nr (xa-obj-wasm-pp-uleb tl 0 1))
+                ((a1 !vec) (if (fx>= cur 0) (xa-wr-rg-brtab (cdr nr) (fx+ (car nr) 1) cur sp mr adj) adj))
+                (rest (car (xa-obj-wasm-pp-copy-imm 14 tl nil))))
+           (xa-wr-rg-scan-body rest -1 ret-nd nimp rk-map mr sp a1)))
+        (t (xa-wr-rg-scan-body (car (xa-obj-wasm-pp-copy-imm op tl nil)) cur ret-nd nimp rk-map mr sp adj))))))
+;; Scan all `nreach` reachable defined functions exactly once into Horn adjacency `!vec` `adj` (O(total bytes)).
+(def- xa-wr-rg-build ((i i64) (n i64) r2f (nimp i64) fn-vec rk-map (adj !vec)) -> !vec
+  (if (fx>= i n) adj
+    (let* ((fidx (at r2f i)) (ret-nd (fx+ i 1))
+           (mr0 (put (map) 0 (vec 'fn 0 nil ret-nd)))
+           ((adj1 !vec) (xa-wr-rg-scan-body (nth 2 (at fn-vec (fx- fidx nimp))) 0 ret-nd nimp rk-map mr0 1 adj)))
+      (xa-wr-rg-build (fx+ i 1) n r2f nimp fn-vec rk-map adj1))))
+;; Propagate truth along outgoing Horn edges `es` of a popped node (`tvec[0]` = worklist, `tvec[1 + u]` = truth flag).
+(def- xa-wr-rg-edges (es (tvec !vec)) -> !vec
+  (if (null es) tvec
+    (let* ((e (car es))
+           (w (if (pairp e) (if (vec-ref tvec (fx+ 1 (car e))) (cdr e) -1) e)))
+      (if (or (fx< w 0) (vec-ref tvec (fx+ 1 w)))
+        (xa-wr-rg-edges (cdr es) tvec)
+        (let ((wl (vec-ref tvec 0)))
+          (xa-wr-rg-edges (cdr es) (vec-set (vec-set tvec (fx+ 1 w) t) 0 (cons w wl))))))))
+;; Propagate returnability linearly along Horn edges in O(V + E) (each node popped at most once).
+(def- xa-wr-rg-prop ((adj vec) (tvec !vec)) -> !vec
+  (let ((wl (vec-ref tvec 0)))
+    (if (null wl) tvec
+      (let* ((u (car wl))
+             ((tv1 !vec) (vec-set tvec 0 (cdr wl))))
+        (xa-wr-rg-prop adj (xa-wr-rg-edges (vec-ref adj (fx+ 2 u)) tv1))))))
+;; Collect `retp` map of returnable defined functions from propagated truth vector `tvec`.
+(def- xa-wr-rg-collect ((i i64) (n i64) r2f (tvec vec) retp)
+  (if (fx>= i n) retp
+    (xa-wr-rg-collect (fx+ i 1) n r2f tvec
+      (if (vec-ref tvec (fx+ 2 i)) (put retp (at r2f i) t) retp))))
+;; Seed open-world initial `ty-ret` (`(t . 2)`) for every table signature (imported table may hold external returning callees).
+(def- xa-wr-init-ty-open (ks tret)
+  (if (null ks) tret
+    (xa-wr-init-ty-open (cdr ks) (put tret (car ks) (cons t 2)))))
+;; Reject structurally duplicate function types in the Type section so per-type-index `call_indirect` summaries are exact.
+(def- xa-wr-chk-dup-types (ts seen)
+  (if (null ts) t
+    (let* ((t0 (car ts)) (k (format-sexp (list (nth 0 t0) (nth 1 t0)))))
+      (if (has seen k)
+        (error "xa-wasm-reloc: duplicate structural function type in Type section (call_indirect summaries require interned types)")
+        (xa-wr-chk-dup-types (cdr ts) (put seen k t))))))
+;; Collect defined root functions (exported or table-referenced) and seed initial `reach` & `ptags`.
+(def- xa-wr-seed-mstate ((i i64) (end i64) exp-m efset fvec reach ptags roots)
+  (cond
+    ((fx>= i end) (list reach ptags (reverse roots)))
+    ((or (has exp-m i) (has efset i))
+     (let ((np (car (at fvec i))))
+       (xa-wr-seed-mstate (fx+ i 1) end exp-m efset fvec (put reach i t)
+         (if (fx> np 0) (put ptags i (xa-wr-seed-params 0 np (map))) ptags) (cons i roots))))
+    (t (xa-wr-seed-mstate (fx+ i 1) end exp-m efset fvec reach ptags roots))))
+;; Sum total parameter counts across all defined functions `fs` for exact worklist pop bound.
+(def- xa-wr-count-params (fs tvec (acc i64))
+  (if (null fs) acc
+    (xa-wr-count-params (cdr fs) tvec (fx+ acc (car (at tvec (nth 0 (car fs))))))))
+;; Analyze defined function `fidx` to monotone local loop fixpoint via hash-consed persistent provenance trees.
+(def- xa-wr-prov-one-fn ((fidx i64) (nimp i64) fn-vec rm-vec fvec tvec ty-callees efset ftypes mstate)
+  (let* ((di (fx- fidx nimp))
+         (f (at fn-vec di))
+         (body (nth 2 f))
+         (ar (at fvec fidx)) (np (car ar)) (fn-nr (cdr ar))
+         (nlocs (fx+ np (xa-obj-wasm-len (nth 1 f))))
+         (imap (if (has efset fidx) (get (at mstate 6) (at ftypes fidx)) nil))
+         (bh (xa-wr-tr-height nlocs 1 1)) (tb (car bh)) (h (cdr bh))
+         (leaves0 (xa-wr-mk-leaves0))
+         (u1r (xa-wr-tr-u-loop 1 h 1 (at leaves0 1) (map) 17 (list (at leaves0 1))))
+         (u1v (at u1r 0)) (hc0 (at u1r 1)) (nid0 (at u1r 2))
+         (ir (if (fx<= np 0) (vec (at u1v h) hc0 nid0)
+               (xa-wr-tr-init-lvls 0 h
+                 (xa-wr-tr-init-leaves 0 np (get (at mstate 1) fidx) imap leaves0 nil)
+                 u1v 0 hc0 nid0)))
+         (tr0 (at ir 0)) (hc1 (at ir 1)) (nid1 (at ir 2))
+         (ucache (vec h nil (at u1v h) nil nil))
+         (jrem (fx+ (fx* 8 (xa-obj-wasm-len body)) 16384))
+         (ms0 (vec (at mstate 0) (at mstate 1) (at mstate 2) (at mstate 3) nil nil
+                (at mstate 6) (at mstate 7) nil nil))
+         (fctx (vec (at rm-vec di) fidx nimp fn-nr fvec tvec ty-callees efset ftypes)))
+    (xa-wr-prov-body body 0 fctx (xa-wr-mk-init-st fn-nr tr0 ms0 hc1 nid1 leaves0 tb jrem ucache))))
+;; Drain priority binary-heap worklist `!vec` `hp` to monotone module-level provenance fixpoint (callee SCCs first, small helpers before hubs),
+;; recording each function's converged error in `errs` so no redundant second module scan is needed.
+(def- xa-wr-prov-wq-loop ((hp !vec) rk-map r2f pri-vec callers ty-callers (nimp i64) fn-vec rm-vec fvec tvec ty-callees efset ftypes mstate errs (rem i64))
+  (let ((hsz (vec-ref hp 0)))
+    (cond
+      ((fx<= hsz 0) errs)
+      ((fx<= rem 0)
+       (error "xa-wasm-reloc: inter-procedural constant-address provenance exceeded fixpoint limit"))
+      (t
+       (let* ((rk (vec-ref hp 2)) (hsz1 (fx- hsz 1))
+              (fidx (at r2f rk)) (inq1 (del (vec-ref hp 1) fidx))
+              (last (if (fx> hsz1 0) (vec-ref hp (fx+ 2 hsz1)) 0))
+              ((hp0 !vec) (vec-set (vec-set hp 0 hsz1) 1 inq1))
+              ((hp1 !vec) (if (fx> hsz1 0) (xa-wr-hp-down hp0 hsz1 0 last pri-vec) hp0))
+              (r (xa-wr-prov-one-fn fidx nimp fn-vec rm-vec fvec tvec ty-callees efset ftypes mstate))
+              (ferr (car r))
+              (errs1 (cond ((stringp ferr) (put errs fidx ferr)) ((has errs fidx) (del errs fidx)) (t errs)))
+              (ms1 (cdr r))
+              (reach (at ms1 0))
+              ((hp2 !vec) (xa-wr-hp-enq (at ms1 4) rk-map pri-vec reach nil hp1))
+              ((hp3 !vec) (xa-wr-hp-enq-ditys (at ms1 8) ty-callees rk-map pri-vec reach hp2))
+              ((hp4 !vec) (if (at ms1 5) (xa-wr-hp-enq (get callers fidx) rk-map pri-vec reach t hp3) hp3))
+              ((hp5 !vec) (if (at ms1 9) (xa-wr-hp-enq (get ty-callers (at ftypes fidx)) rk-map pri-vec reach t hp4) hp4)))
+         (xa-wr-prov-wq-loop hp5 rk-map r2f pri-vec callers ty-callers
+           nimp fn-vec rm-vec fvec tvec ty-callees efset ftypes ms1 errs1 (fx- rem 1)))))))
+;; Build per-function relocation marker map list from `dbg-rows` aligned with `fs`.
+(def- xa-wr-build-rmaps (fs dbg-rows acc)
+  (if (null fs) (reverse acc)
+    (let ((rm (if (and (pairp dbg-rows) (pairp (car dbg-rows))) (xa-wr-dbg-rmap (car dbg-rows) (map)) (map))))
+      (xa-wr-build-rmaps (cdr fs) (if (pairp dbg-rows) (cdr dbg-rows) nil) (cons rm acc)))))
+;; Single-pass bytecode rewrite of one function body `xs` into 5-byte padded relocatable instructions + body-relative relocs,
+;; also recording return-consuming callees (`rcallees`), all direct callees (`callees`), and indirect call types (`itys`)
+;; in `pmeta = (list rcseen rcallees cseen callees tseen itys)`.
+(def- xa-wr-rw-body (xs (opos i64) (npos i64) rmap (rcnt i64) pvec (nseg i64) emap (dsb i64) (tsym i64) acc rels pmeta)
+  (if (null xs)
+    (if (not (fx= rcnt (map-len rmap)))
+      (error (cat "xa-wasm-reloc: unconsumed relocation marker(s) in function body: " (cat (str rcnt) (cat "/" (str (map-len rmap))))))
+      (list (reverse (cons 11 acc)) rels (nth 1 pmeta) (nth 3 pmeta) (nth 5 pmeta)))
+    (let ((op (car xs)) (tl (cdr xs)))
+      (cond
+        ((and (has rmap opos) (not (fx= op 65)))
+         (error (cat "xa-wasm-reloc: relocation marker attached to non-i32.const opcode " (str op))))
+        ((or (fx= op 16) (fx= op 18))
+         (let* ((r (xa-obj-wasm-pp-uleb tl 0 1)) (fi (car r)) (rest (cdr r))
+                (dl (fx+ 1 (xa-wr-diff-len tl rest 0)))
+                (use-r (or (fx= op 18) (not (and (pairp rest) (fx= (car rest) 26)))))
+                (add-r (and use-r (not (has (nth 0 pmeta) fi))))
+                (add-c (not (has (nth 2 pmeta) fi)))
+                (pm1 (if (or add-r add-c)
+                       (list (if add-r (put (nth 0 pmeta) fi t) (nth 0 pmeta))
+                             (if add-r (cons fi (nth 1 pmeta)) (nth 1 pmeta))
+                             (if add-c (put (nth 2 pmeta) fi t) (nth 2 pmeta))
+                             (if add-c (cons fi (nth 3 pmeta)) (nth 3 pmeta))
+                             (nth 4 pmeta) (nth 5 pmeta))
+                       pmeta)))
+           (xa-wr-rw-body rest (fx+ opos dl) (fx+ npos 6) rmap rcnt pvec nseg emap dsb tsym
+             (xa-wr-uleb5 fi (cons op acc)) (cons (list 0 (fx+ npos 1) fi) rels) pm1)))
+        ((or (fx= op 35) (fx= op 36))
+         (error "xa-wasm-reloc: reachable function accesses module global (hardcoded runtime state disallowed in --wasm-reloc)"))
+        ((or (fx= op 17) (fx= op 19))
+         (let* ((r1 (xa-obj-wasm-pp-uleb tl 0 1)) (ty (car r1))
+                (r2 (xa-obj-wasm-pp-uleb (cdr r1) 0 1)) (tb (car r2)) (rest (cdr r2))
+                (dl (fx+ 1 (xa-wr-diff-len tl rest 0)))
+                (a1 (xa-wr-uleb5 tb (xa-wr-uleb5 ty (cons op acc))))
+                (rs1 (cons (list 20 (fx+ npos 6) tsym) (cons (list 6 (fx+ npos 1) ty) rels)))
+                (pm1 (if (has (nth 4 pmeta) ty) pmeta
+                       (list (nth 0 pmeta) (nth 1 pmeta) (nth 2 pmeta) (nth 3 pmeta)
+                             (put (nth 4 pmeta) ty t) (cons ty (nth 5 pmeta))))))
+           (xa-wr-rw-body rest (fx+ opos dl) (fx+ npos 11) rmap rcnt pvec nseg emap dsb tsym a1 rs1 pm1)))
+        ((and (fx= op 65) (has rmap opos))
+         (let* ((tag (get rmap opos))
+                (rest (car (xa-obj-wasm-pp-copy-imm 65 tl nil)))
+                (dl (fx+ 1 (xa-wr-diff-len tl rest 0))))
+           (if (eq (car tag) 'reloc-data)
+             (let* ((hit (xa-wr-find-data-seg pvec nseg (cdr tag)))
+                    (_ (if (null hit) (error (cat "xa-wasm-reloc: data address outside segments: " (str (cdr tag)))) t)))
+               (xa-wr-rw-body rest (fx+ opos dl) (fx+ npos 6) rmap (fx+ rcnt 1) pvec nseg emap dsb tsym
+                 (xa-wr-sleb5 (cdr hit) (cons 65 acc))
+                 (cons (list 4 (fx+ npos 1) (fx+ dsb (car hit)) (cdr hit)) rels) pmeta))
+             (let* ((fi (get emap (cdr tag)))
+                    (_ (if (null fi) (error (cat "xa-wasm-reloc: unresolved table slot " (str (cdr tag)))) t)))
+               (xa-wr-rw-body rest (fx+ opos dl) (fx+ npos 6) rmap (fx+ rcnt 1) pvec nseg emap dsb tsym
+                 (xa-wr-sleb5 (cdr tag) (cons 65 acc))
+                 (cons (list 1 (fx+ npos 1) fi) rels) pmeta)))))
+        ((and (fx>= op 40) (fx<= op 62))
+         (let* ((r1 (xa-obj-wasm-pp-uleb tl 0 1)) (r2 (xa-obj-wasm-pp-uleb (cdr r1) 0 1)) (moff (car r2))
+                (_ (if (>= moff 4096) (error (cat "xa-wasm-reloc: hardcoded memarg offset >= 4096: " (str moff))) t))
+                (cp (xa-obj-wasm-pp-copy-imm op tl (cons op acc))) (rest (car cp))
+                (dl (fx+ 1 (xa-wr-diff-len tl rest 0))))
+           (xa-wr-rw-body rest (fx+ opos dl) (fx+ npos dl) rmap rcnt pvec nseg emap dsb tsym (cdr cp) rels pmeta)))
+        (t
+         (let* ((_s (if (fx= op 253) (xa-wr-chk-simd-moff tl) t))
+                (cp (xa-obj-wasm-pp-copy-imm op tl (cons op acc))) (rest (car cp))
+                (dl (fx+ 1 (xa-wr-diff-len tl rest 0))))
+           (xa-wr-rw-body rest (fx+ opos dl) (fx+ npos dl) rmap rcnt pvec nseg emap dsb tsym (cdr cp) rels pmeta)))))))
+;; Record caller `fidx` in adjacency map `callers` (`callee -> list of callers`) for each unique defined callee in `cs`.
+(def- xa-wr-add-callers (cs (fidx i64) (nimp i64) seen callers (ecnt i64))
+  (cond
+    ((null cs) (list seen callers ecnt))
+    ((or (fx< (car cs) nimp) (has seen (car cs))) (xa-wr-add-callers (cdr cs) fidx nimp seen callers ecnt))
+    (t (let ((g (car cs)))
+         (xa-wr-add-callers (cdr cs) fidx nimp (put seen g t) (put callers g (cons fidx (get callers g))) (fx+ ecnt 1))))))
+;; Record caller `fidx` in signature-grouped map `ty-callers` (`ty -> list of callers`) in O(|itys|) (Sol H3).
+(def- xa-wr-add-ty-callers (itys (fidx i64) ty-callers (ecnt i64))
+  (if (null itys)
+    (cons ty-callers ecnt)
+    (let ((ty (car itys)))
+      (xa-wr-add-ty-callers (cdr itys) fidx (put ty-callers ty (cons fidx (get ty-callers ty))) (fx+ ecnt 1)))))
+;; Shift body-relative relocations `rels` by `+ base-off` onto `acc`.
+(def- xa-wr-shift-rels (rels (base-off i64) acc)
+  (if (null rels) acc
+    (let ((r (car rels)))
+      (xa-wr-shift-rels (cdr rels) base-off
+        (cons (if (fx= (xa-obj-wasm-len r) 4)
+                (list (nth 0 r) (fx+ (nth 1 r) base-off) (nth 2 r) (nth 3 r))
+                (list (nth 0 r) (fx+ (nth 1 r) base-off) (nth 2 r))) acc)))))
+;; Encode all functions `fs` in a single pass into CODE payload, `reloc.CODE`, call-graph edges (`dc-vec`, `ity-vec`, `callers`, `ty-callers`), and `ecnt`.
+(def- xa-wr-enc-code (fs rmaps (cur-off i64) pvec (nseg i64) emap (dsb i64) (tsym i64) acc rels cmeta)
+  (if (null fs)
+    (list acc (reverse rels) (xa-air-list-to-vec (reverse (nth 2 cmeta)))
+      (xa-air-list-to-vec (reverse (nth 3 cmeta))) (nth 4 cmeta) (nth 5 cmeta) (nth 6 cmeta))
+    (let* ((f (car fs)) (runs (xa-wr-local-runs (nth 1 f) -1 0 nil))
+           (lrev (xa-wr-enc-runs runs (xa-obj-wasm-uleb (xa-obj-wasm-len runs) nil)))
+           (llen (xa-obj-wasm-len lrev))
+           (rw (xa-wr-rw-body (nth 2 f) 0 0 (car rmaps) 0 pvec nseg emap dsb tsym nil nil (list (map) nil (map) nil (map) nil)))
+           (bfwd (nth 0 rw)) (blen (xa-obj-wasm-len bfwd))
+           (bsz (fx+ llen blen))
+           (sz-rev (xa-obj-wasm-uleb bsz nil)) (szlen (xa-obj-wasm-len sz-rev))
+           (bstart (fx+ cur-off (fx+ szlen llen)))
+           (acc1 (xa-obj-wasm-bs bfwd (xa-obj-wasm-bs (reverse lrev) (xa-obj-wasm-bs (reverse sz-rev) acc))))
+           (rels1 (xa-wr-shift-rels (reverse (nth 1 rw)) bstart rels))
+           (fidx (nth 0 cmeta)) (nimp (nth 1 cmeta))
+           (ca0 (xa-wr-add-callers (nth 2 rw) fidx nimp (map) (nth 4 cmeta) (fx+ (nth 6 cmeta) (xa-obj-wasm-len (nth 3 rw)))))
+           (ta (xa-wr-add-ty-callers (nth 4 rw) fidx (nth 5 cmeta) (nth 2 ca0)))
+           (cm1 (list (fx+ fidx 1) nimp (cons (nth 3 rw) (nth 2 cmeta)) (cons (nth 4 rw) (nth 3 cmeta))
+                  (nth 1 ca0) (car ta) (cdr ta))))
+      (xa-wr-enc-code (cdr fs) (cdr rmaps)
+        (fx+ cur-off (fx+ szlen bsz)) pvec nseg emap dsb tsym acc1 rels1 cm1))))
+;; Build `fidx -> export-c-name` map from Wasm export tuples `(name kind idx)`.
+(def- xa-wr-exp-fmap (es m)
+  (if (null es) m
+    (let ((e (car es)))
+      (xa-wr-exp-fmap (cdr es) (if (fx= (nth 1 e) 0) (put m (nth 2 e) (nth 0 e)) m)))))
+;; Encode `WASM_SYMBOL_TABLE` entries for imported functions `i..nimp-1`.
+(def- xa-wr-sym-imps ((i i64) (nimp i64) acc)
+  (if (fx>= i nimp) acc
+    (xa-wr-sym-imps (fx+ i 1) nimp (xa-obj-wasm-uleb i (cons 16 (cons 0 acc))))))
+;; Encode `WASM_SYMBOL_TABLE` entries for defined functions `fidx = nimp .. nimp+nfunc-1` in O(N) lockstep over `fn-nms`.
+(def- xa-wr-sym-defs ((i i64) (end i64) exp-m fn-nms seen acc)
+  (if (fx>= i end)
+    acc
+    (let* ((enm (get exp-m i))
+           (is-exp (stringp enm))
+           (s (if (pairp fn-nms) (car fn-nms) nil))
+           (raw-nm
+             (cond
+               (is-exp enm)
+               ((and (stringp s) (fx> (len s) 0)) s)
+               (t (cat "__alien_fn_" (str i)))))
+           (nm (if (and (not is-exp) (has seen raw-nm)) (cat raw-nm (cat "_" (str i))) raw-nm))
+           (fl (if is-exp 32 2)))
+      (xa-wr-sym-defs (fx+ i 1) end exp-m (if (pairp fn-nms) (cdr fn-nms) nil) (put seen nm t)
+        (xa-wr-name nm (xa-obj-wasm-uleb i (cons fl (cons 0 acc))))))))
+;; Encode `WASM_SYMBOL_TABLE` entries for data segments `pds` starting at index `s`.
+(def- xa-wr-sym-datas (pds (s i64) acc)
+  (if (null pds) acc
+    (let ((d (car pds)))
+      (xa-wr-sym-datas (cdr pds) (fx+ s 1)
+        (xa-obj-wasm-uleb (nth 2 d) (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb s
+          (xa-wr-name (cat ".data.alien." (str s)) (cons 2 (cons 1 acc))))))))))
+;; Encode `WASM_SEGMENT_INFO` entries for data segments `pds` starting at index `s` (16B alignment, p2align=4).
+(def- xa-wr-seg-infos (pds (s i64) acc)
+  (if (null pds) acc
+    (xa-wr-seg-infos (cdr pds) (fx+ s 1)
+      (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb 4 (xa-wr-name (cat ".data.alien." (str s)) acc))))))
+;; Encode `reloc.*` entries `rs` onto reversed `acc`.
+(def- xa-wr-enc-rels (rs acc)
+  (if (null rs) acc
+    (let* ((r (car rs)) (rt (nth 0 r))
+           (a1 (xa-obj-wasm-uleb (nth 2 r) (xa-obj-wasm-uleb (nth 1 r) (cons rt acc))))
+           (a2 (if (fx= (xa-obj-wasm-len r) 4) (xa-obj-wasm-sleb (nth 3 r) a1) a1)))
+      (xa-wr-enc-rels (cdr rs) a2))))
+;; Emit a standard LLVM WebAssembly Object File Linking v2 relocatable `.o` (`--wasm-reloc`) for `wasm-ld`,
+;; enforcing zero module globals and zero unrelocated linear-memory addresses across CODE and DATA.
+(def xa-obj-wasm-emit-reloc (spec exports fn-nms dbg-rows drels)
+  (let* ((types (xa-obj-wasm-spec-get spec 'types))
+         (imports (xa-obj-wasm-spec-get spec 'imports))
+         (funcs (xa-obj-wasm-spec-get spec 'funcs))
+         (table (xa-obj-wasm-spec-get spec 'table))
+         (globals (xa-obj-wasm-spec-get spec 'globals))
+         (elems (xa-obj-wasm-spec-get spec 'elems))
+         (datas0 (xa-obj-wasm-spec-get spec 'datas))
+         (has-tbl (not (null table)))
+         (nimp (xa-obj-wasm-len imports))
+         (nfunc (xa-obj-wasm-len funcs))
+         (nglob (xa-obj-wasm-len globals))
+         (_gchk (if (fx= nglob 0) t
+                  (error (cat "xa-wasm-reloc: module requires " (cat (str nglob) " globals; --wasm-reloc requires zero-global leaf functions")))))
+         (_iochk (xa-wr-chk-no-io-nms fn-nms))
+         (_tchk (xa-wr-chk-dup-types types (map)))
+         (tvec (xa-wr-type-arities types nil))
+         (fvec (xa-wr-fn-arities imports funcs tvec nil))
+         (dplan (xa-wr-plan-datas datas0 0 nil))
+         (pds (car dplan))
+         (dtot (cdr dplan))
+         (ndata (xa-obj-wasm-len pds))
+         (pvec (xa-air-list-to-vec pds))
+         (emap (xa-wr-elem-map elems (map)))
+         (efset (xa-wr-elem-fset (map-keys emap) emap (map)))
+         (ftypes (xa-wr-fn-type-idxs imports funcs nil))
+         (ty-callees (xa-wr-build-ty-callees (map-keys efset) ftypes (map)))
+         (mem-min (if (fx> dtot 0) (/ (fx+ dtot 65535) 65536) 0))
+         (dsb (fx+ nimp nfunc))
+         (tsym (fx+ dsb ndata))
+         (nsyms (fx+ tsym (if has-tbl 1 0)))
+         (imp-cnt (fx+ nimp (if has-tbl 2 1)))
+         (imp-m (xa-obj-wasm-uleb mem-min (cons 0 (cons 2 (xa-wr-name "__linear_memory" (xa-wr-name "env" (xa-obj-wasm-uleb imp-cnt nil)))))))
+         (imp-t (if (not has-tbl) imp-m
+                  (xa-obj-wasm-uleb (nth 0 table) (cons 0 (cons 112 (cons 1 (xa-wr-name "__indirect_function_table" (xa-wr-name "env" imp-m))))))))
+         (imp-body (xa-wr-fimps imports imp-t))
+         (exp-m (xa-wr-exp-fmap exports (map)))
+         (rmaps (xa-wr-build-rmaps funcs dbg-rows nil))
+         (code-hdr (xa-obj-wasm-uleb nfunc nil))
+         (code-r (xa-wr-enc-code funcs rmaps (xa-obj-wasm-len code-hdr) pvec ndata emap dsb tsym code-hdr nil
+                   (list nimp nimp nil nil (map) (map) 0)))
+         (_pchk
+           (let* ((sd (xa-wr-seed-mstate nimp (fx+ nimp nfunc) exp-m efset fvec (map) (map) nil))
+                  (roots (nth 2 sd)))
+             (if (null roots) t
+               (let* ((fn-vec (xa-air-list-to-vec funcs))
+                      (rm-vec (xa-air-list-to-vec rmaps))
+                      (dc-vec (nth 2 code-r)) (ity-vec (nth 3 code-r))
+                      (callers (nth 4 code-r)) (ty-callers (nth 5 code-r)) (ecnt (nth 6 code-r))
+                      (pcnt (xa-wr-count-params funcs tvec 0))
+                      (dfs (xa-wr-tarjan roots nimp dc-vec ity-vec ty-callees
+                             (map) (map) (map) nil 0 (map) nil nil 0 0))
+                      (rk-map (at dfs 0)) (r2f (at dfs 1)) (nreach (at dfs 2)) (scc-vec (at dfs 3))
+                      (pri-vec (xa-wr-mk-pri 0 nreach r2f scc-vec nimp fn-vec nil))
+                      (tret (xa-wr-init-ty-open (map-keys ty-callees) (map)))
+                      ((rg-adj !vec) (xa-wr-rg-build 0 nreach r2f nimp fn-vec rk-map
+                                       (vec-set (vec-make (fx+ nreach 16) nil) 0 (fx+ nreach 1))))
+                      (nnd (vec-ref rg-adj 0))
+                      ((rg-tv !vec) (xa-wr-rg-prop rg-adj
+                                      (vec-set (vec-set (vec-make (fx+ nnd 1) nil) 0 '(0)) 1 t)))
+                      (retp (xa-wr-rg-collect 0 nreach r2f rg-tv (map)))
+                      (ms0 (vec (nth 0 sd) (nth 1 sd) (map) retp nil nil (map) tret nil nil))
+                      ((wq-hp !vec) (xa-wr-hp-enq roots rk-map pri-vec (nth 0 sd) nil
+                                      (vec-set (vec-set (vec-make (fx+ nreach 3) nil) 0 0) 1 (map))))
+                      (lim (fx+ (fx+ (fx* 8 nfunc) (fx* 8 pcnt)) (fx+ (fx* 8 ecnt) 32)))
+                      (errs (xa-wr-prov-wq-loop wq-hp rk-map r2f pri-vec callers ty-callers
+                              nimp fn-vec rm-vec fvec tvec ty-callees efset ftypes ms0 (map) lim)))
+                 (if (fx> (map-len errs) 0) (error (get errs (car (map-keys errs)))) t)))))
+         (code-body (nth 0 code-r))
+         (code-rels (nth 1 code-r))
+         (data-hdr (if (fx> ndata 0) (xa-obj-wasm-uleb ndata nil) nil))
+         (data-r
+           (cond
+             ((fx> ndata 0)
+              (xa-wr-datas-reloc pds drels (xa-obj-wasm-len data-hdr) pvec ndata emap dsb data-hdr nil))
+             ((pairp drels)
+              (error "xa-wasm-reloc: reloc.DATA present with zero data segments"))
+             (t (cons nil nil))))
+         (data-body (car data-r))
+         (data-rels (cdr data-r))
+         (s0 (if (not (null types)) 1 0))
+         (s1 (fx+ s0 1))
+         (s2 (fx+ s1 (if (not (null funcs)) 1 0)))
+         (s3 (fx+ s2 (if (not (null elems)) 1 0)))
+         (s4 (fx+ s3 (if (fx> ndata 0) 1 0)))
+         (code-sec-idx s4)
+         (data-sec-idx (fx+ code-sec-idx (if (not (null funcs)) 1 0)))
+         (def-nms (xa-be-wasm-drop-n fn-nms nimp))
+         (st-body0 (xa-wr-sym-datas pds 0
+                     (xa-wr-sym-defs nimp (fx+ nimp nfunc) exp-m def-nms (map)
+                       (xa-wr-sym-imps 0 nimp (xa-obj-wasm-uleb nsyms nil)))))
+         (st-body (if has-tbl (xa-obj-wasm-uleb 0 (cons 16 (cons 5 st-body0))) st-body0))
+         (lk0 (xa-obj-wasm-bs (reverse st-body) (xa-obj-wasm-uleb (xa-obj-wasm-len st-body) (cons 8 (xa-obj-wasm-uleb 2 (xa-wr-name "linking" nil))))))
+         (lk1 (if (fx= ndata 0) lk0
+                (let ((si-body (xa-wr-seg-infos pds 0 (xa-obj-wasm-uleb ndata nil))))
+                  (xa-obj-wasm-bs (reverse si-body) (xa-obj-wasm-uleb (xa-obj-wasm-len si-body) (cons 5 lk0))))))
+         (rc-body (if (null code-rels) nil
+                    (xa-wr-enc-rels code-rels (xa-obj-wasm-uleb (xa-obj-wasm-len code-rels)
+                      (xa-obj-wasm-uleb code-sec-idx (xa-wr-name "reloc.CODE" nil))))))
+         (rd-body (if (null data-rels) nil
+                    (xa-wr-enc-rels data-rels (xa-obj-wasm-uleb (xa-obj-wasm-len data-rels)
+                      (xa-obj-wasm-uleb data-sec-idx (xa-wr-name "reloc.DATA" nil)))))))
+    (->> nil
+      (xa-obj-wasm-bs (list 0 97 115 109 1 0 0 0))
+      (xa-wr-sec 1 (xa-wr-types types (xa-obj-wasm-uleb (xa-obj-wasm-len types) nil)) (not (null types)))
+      (xa-wr-sec 2 imp-body t)
+      (xa-wr-sec 3 (xa-wr-funcsec funcs (xa-obj-wasm-uleb nfunc nil)) (not (null funcs)))
+      (xa-wr-sec 9 (xa-wr-elems elems (xa-obj-wasm-uleb (xa-obj-wasm-len elems) nil)) (not (null elems)))
+      (xa-wr-sec 12 (xa-obj-wasm-uleb ndata nil) (fx> ndata 0))
+      (xa-wr-sec 10 code-body (not (null funcs)))
+      (xa-wr-sec 11 data-body (fx> ndata 0))
+      (xa-wr-sec 0 lk1 t)
+      (xa-wr-sec 0 rc-body (not (null code-rels)))
+      (xa-wr-sec 0 rd-body (not (null data-rels)))
+      reverse)))

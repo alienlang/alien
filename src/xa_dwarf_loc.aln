@@ -1536,3 +1536,661 @@
 
 (def xa-dwl-cu-all (fs funs ftypes img vb fn-locals-map var-starts jts a64 rel1 pm vm pos loc rels)
   (xa-dwl-cu-all-loop fs (vec funs ftypes img vb fn-locals-map var-starts a64 rel1 nil) jts pm vm pos loc rels))
+
+;;; ============================================================================
+;;; C Struct-by-Value ABI (`export-c` `c-struct`): Layout, Header, SysV & AAPCS64
+;;; ============================================================================
+
+;; True when FFI type AST `ty` is a parsed `(c-struct name fields size align)`.
+(def xa-ffi-c-struct-ty-p (ty) (and (pairp ty) (eq (car ty) 'c-struct)))
+
+;; True when raw S-expression `x` is a `(c-struct ...)` type form.
+(def xa-ffi-raw-c-struct-form-p (x)
+  (and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "c-struct")))
+
+;; Return `(cons size align)` for a C11 scalar struct field type, or nil if invalid.
+(def- xa-ffi-cs-field-szal (fty)
+  (cond
+    ((or (equal fty "i8") (equal fty "u8") (equal fty "bool")) '(1 . 1))
+    ((or (equal fty "i16") (equal fty "u16")) '(2 . 2))
+    ((or (equal fty "i32") (equal fty "u32") (equal fty "f32")) '(4 . 4))
+    ((or (equal fty "i64") (equal fty "u64") (equal fty "f64") (equal fty "c-ptr")) '(8 . 8))
+    (t nil)))
+
+;; Map C11 struct field type token to exact C11/C99 type spelling.
+(def- xa-ffi-cs-field-c99 (fty)
+  (cond
+    ((equal fty "i8") "int8_t") ((equal fty "u8") "uint8_t") ((equal fty "bool") "bool")
+    ((equal fty "i16") "int16_t") ((equal fty "u16") "uint16_t")
+    ((equal fty "i32") "int32_t") ((equal fty "u32") "uint32_t") ((equal fty "f32") "float")
+    ((equal fty "i64") "int64_t") ((equal fty "u64") "uint64_t") ((equal fty "f64") "double")
+    ((equal fty "c-ptr") "void *") (t "int64_t")))
+
+;; Align non-negative integer `off` up to power-of-two `al`.
+(def- xa-ffi-cs-align (off al)
+  (if (fx<= al 1) off (let ((r (fxand off (fx- al 1)))) (if (fx= r 0) off (fx+ off (fx- al r))))))
+;; Public alias of `xa-ffi-cs-align` for AArch64 C-struct trampoline.
+(def xa-ffi-cs-align-pub (off al) (xa-ffi-cs-align off al))
+
+;; Parse `(fname fty)` fields computing exact C11 natural alignment and offsets; returns `(list fields size align)`.
+(def- xa-ffi-cs-parse-fields (raw seen off max-al ctx acc)
+  (if (null raw)
+    (let ((tot (xa-ffi-cs-align off max-al)))
+      (cond
+        ((null acc) (error (cat "FFI error in " (cat ctx ": c-struct requires at least one field"))))
+        ((fx> tot 4096) (error (cat "FFI error in " (cat ctx ": c-struct exceeds 4096-byte limit"))))
+        (t (list (reverse acc) tot max-al))))
+    (let ((f (car raw)))
+      (if (or (null (pairp f)) (not (fx= (xa-ffi-list-len f) 2)) (null (symbolp (car f))))
+        (error (cat "FFI error in " (cat ctx ": c-struct field must be (name type)")))
+        (let* ((fnm (str (car f))) (fty (xa-ffi-type-tok (nth 1 f))) (sa (xa-ffi-cs-field-szal fty)))
+          (cond
+            ((null (xa-ffi-c-ident-p fnm))
+             (error (cat "FFI error in " (cat ctx (cat ": c-struct field name must be a valid C identifier: " fnm)))))
+            ((xa-ffi-c-header-reserved-p fnm)
+             (error (cat "FFI error in " (cat ctx (cat ": c-struct field name is a reserved C/C++ identifier: " fnm)))))
+            ((has seen fnm)
+             (error (cat "FFI error in " (cat ctx (cat ": duplicate c-struct field name " fnm)))))
+            ((null sa)
+             (error (cat "FFI error in " (cat ctx (cat ": unsupported c-struct field type " (str (nth 1 f)))))))
+            (t
+             (let* ((sz (car sa)) (al (cdr sa)) (foff (xa-ffi-cs-align off al))
+                    (mal (if (fx> al max-al) al max-al)))
+               (xa-ffi-cs-parse-fields (cdr raw) (put seen fnm t) (fx+ foff sz) mal ctx
+                 (cons (list fnm fty foff sz al) acc))))))))))
+
+;; Parse `(c-struct [Name] (f0 ty0) ...)` into `(list 'c-struct name-or-nil fields size align)`.
+(def xa-ffi-parse-c-struct-type (form ctx)
+  (if (or (null (pairp form)) (null (cdr form)))
+    (error (cat "FFI error in " (cat ctx ": c-struct requires (c-struct [Name] (field type) ...)")))
+    (let* ((fst (nth 1 form))
+           (has-nm (or (symbolp fst) (stringp fst)))
+           (nm (if has-nm (str fst) nil))
+           (fraw (if has-nm (cddr form) (cdr form))))
+      (cond
+        ((and has-nm (null (xa-ffi-c-ident-p nm)))
+         (error (cat "FFI error in " (cat ctx (cat ": invalid c-struct name: " nm)))))
+        ((and has-nm (xa-ffi-c-header-top-reserved-p nm))
+         (error (cat "FFI error in " (cat ctx (cat ": c-struct name is a reserved C/C++ identifier: " nm)))))
+        (t (let ((lay (xa-ffi-cs-parse-fields fraw (map) 0 1 ctx nil)))
+             (list 'c-struct nm (nth 0 lay) (nth 1 lay) (nth 2 lay))))))))
+
+;; True when any parameter in `ps` has a `c-struct` FFI type.
+(def- xa-ffi-ps-has-cstruct-p (ps)
+  (cond ((null ps) nil) ((xa-ffi-c-struct-ty-p (cdr (car ps))) t) (t (xa-ffi-ps-has-cstruct-p (cdr ps)))))
+
+;; True when `export-c` declaration `d` uses any `c-struct` parameter or return type.
+(def xa-ffi-exp-has-cstruct-p (d)
+  (or (xa-ffi-c-struct-ty-p (xa-ffi-exp-ret d)) (xa-ffi-ps-has-cstruct-p (xa-ffi-exp-params d))))
+
+;; True when any `export-c` declaration in `exps` uses a `c-struct` parameter or return type.
+(def xa-ffi-exps-has-cstruct-p (exps)
+  (cond ((null exps) nil) ((xa-ffi-exp-has-cstruct-p (car exps)) t) (t (xa-ffi-exps-has-cstruct-p (cdr exps)))))
+
+;; Rewrite `c-struct` parameters in `ps` to `"c-ptr"` for Alien-facing lowering/unboxing.
+(def- xa-fsc-cs-eff-ps (ps acc)
+  (if (null ps) (reverse acc)
+    (let ((p (car ps)))
+      (xa-fsc-cs-eff-ps (cdr ps) (cons (cons (car p) (if (xa-ffi-c-struct-ty-p (cdr p)) "c-ptr" (cdr p))) acc)))))
+
+;; Map an `export-c` declaration `d` to its Alien-facing effective signature (`c-struct` ret -> prepended internal sret `c-ptr`, `-> void`).
+(def xa-fsc-exp-eff (d)
+  (if (not (xa-ffi-exp-has-cstruct-p d)) d
+    (let* ((ps0 (xa-fsc-cs-eff-ps (xa-ffi-exp-params d) nil))
+           (sret-p (xa-ffi-c-struct-ty-p (xa-ffi-exp-ret d)))
+           (ps1 (if sret-p (cons (cons " ?sret" "c-ptr") ps0) ps0))
+           (rt1 (if sret-p "void" (xa-ffi-exp-ret d))))
+      (xa-ffi-mk-export-err (xa-ffi-exp-c-sym d) (xa-ffi-exp-alien-fn d) ps1 rt1 (xa-ffi-exp-on-error d)))))
+
+;; True when symbol `s` is an FFI/FP16/bit-cast runtime helper requiring zero-lifecycle freestanding.
+(def xa-fsc-h-rt-trig-p (s)
+  (and (stringp s)
+       (or (string-eq-at s 0 "rt_ffi_") (string-eq-at s 0 "rt_fs_") (string-eq-at s 0 "rt_f16_")
+           (string-eq-at s 0 "rt_f32_") (string-eq-at s 0 "rt_b_u64_") (equal s "rt_b_u64")
+           (equal s "rt_b_f64_to_bits") (equal s "rt_b_bits_to_f64") (equal s "rt_b_f64_to_int")
+           (equal s "rt_b_f64_to_f32_bits") (equal s "rt_w1d_val_to_low_u64")
+           (equal s "rt_w1d_u64_to_val") (equal s "rt_w1d_i64_to_val")
+           (equal s "rt_u64_to_val") (equal s "rt_i64_to_val"))))
+
+;; Map every `export-c` in `exps` to its Alien-facing effective signature.
+(def xa-fsc-exps-eff (exps acc)
+  (if (null exps) (reverse acc) (xa-fsc-exps-eff (cdr exps) (cons (xa-fsc-exp-eff (car exps)) acc))))
+
+;; Structural canonical key for a `c-struct` field list `fs` (deduplication & conflict checking).
+(def- xa-ffi-cs-skey (fs acc)
+  (if (null fs) (string-join (reverse acc) ";")
+    (let ((f (car fs)))
+      (xa-ffi-cs-skey (cdr fs) (cons (cat (nth 0 f) (cat ":" (nth 1 f))) acc)))))
+
+;; Format the C11 field declaration lines of `fs` inside a `typedef struct`.
+(def- xa-ffi-cs-c99-fields (fs acc)
+  (if (null fs) (string-join (reverse acc) "")
+    (let* ((f (car fs)) (cty (xa-ffi-cs-field-c99 (nth 1 f)))
+           (sep (if (fx= (at cty (fx- (len cty) 1)) 42) "" " ")))
+      (xa-ffi-cs-c99-fields (cdr fs) (cons (cat "    " (cat cty (cat sep (cat (nth 0 f) ";\n")))) acc)))))
+
+;; Validate one named `c-struct` type against `exports` and previously seen `explicit` definitions (O(fields)).
+(def- xa-ffi-cs-val-one (ty exports explicit)
+  (if (not (and (xa-ffi-c-struct-ty-p ty) (stringp (nth 1 ty))))
+    explicit
+    (let ((nm (nth 1 ty)) (skey (xa-ffi-cs-skey (nth 2 ty) nil)))
+      (cond
+        ((has exports nm) (error (cat "FFI error: c-struct name collides with export-c symbol: " nm)))
+        ((has explicit nm)
+         (if (equal (get explicit nm) skey) explicit
+           (error (cat "FFI error: conflicting c-struct definitions for " nm))))
+        (t (put explicit nm skey))))))
+
+;; Validate explicit named `c-struct` types across parameter list `ps`.
+(def- xa-ffi-cs-val-ps (ps exports explicit)
+  (if (null ps) explicit
+    (xa-ffi-cs-val-ps (cdr ps) exports (xa-ffi-cs-val-one (cdr (car ps)) exports explicit))))
+
+;; Validate explicit named `c-struct` conflicts and export-name collisions in O(N) without sorting or rendering typedefs.
+(def xa-ffi-validate-cstruct-names (exps exports explicit)
+  (if (null exps)
+    explicit
+    (let ((d (car exps)))
+      (->> explicit
+        (xa-ffi-cs-val-ps (xa-ffi-exp-params d) exports)
+        (xa-ffi-cs-val-one (xa-ffi-exp-ret d) exports)
+        (xa-ffi-validate-cstruct-names (cdr exps) exports)))))
+
+;; Compute deterministic 32-bit FNV-1a hash of `s[i..n)` (fits cleanly in 61-bit signed fixnums).
+(def- xa-ffi-cs-fnv32 (s i n h)
+  (if (fx>= i n) h
+    (xa-ffi-cs-fnv32 s (fx+ i 1) n (fxand (fx* (fxxor h (char-code-at s i)) 16777619) 4294967295))))
+
+;; Format unsigned 32-bit integer `h` as 8 lowercase ASCII hex digits.
+(def- xa-ffi-cs-hex8 (h sh acc)
+  (if (fx< sh 0) (string-join (reverse acc) "")
+    (let ((nib (fxand (fxshr h sh) 15)))
+      (xa-ffi-cs-hex8 h (fx- sh 4) (cons (sub "0123456789abcdef" nib (fx+ nib 1)) acc)))))
+
+;; Pre-collect explicit named `c-struct` names and hash-bucketed unique anonymous layouts across `exps` in O(N)
+;; so singleton anonymous hashes skip sorting while colliding buckets remain 100% order-independent.
+(def- xa-ffi-cs-pre-one (ty pfx exports explicit anons buckets bord)
+  (if (not (xa-ffi-c-struct-ty-p ty))
+    (list explicit anons buckets bord)
+    (let ((nm (nth 1 ty))
+          (fs (nth 2 ty))
+          (skey (xa-ffi-cs-skey (nth 2 ty) nil)))
+      (cond
+        ((stringp nm)
+         (cond
+           ((has exports nm) (error (cat "FFI error: c-struct name collides with export-c symbol: " nm)))
+           ((has explicit nm)
+            (if (equal (get explicit nm) skey) (list explicit anons buckets bord)
+              (error (cat "FFI error: conflicting c-struct definitions for " nm))))
+           (t (list (put explicit nm skey) anons buckets bord))))
+        ((has anons skey) (list explicit anons buckets bord))
+        (t
+         (let* ((h (xa-ffi-cs-fnv32 skey 0 (len skey) 2166136261))
+                (base (cat pfx (cat "alien_cstruct_" (xa-ffi-cs-hex8 h 28 nil))))
+                (cur (get buckets base))
+                (bord1 (if (null cur) (cons base bord) bord)))
+           (list explicit (put anons skey fs) (put buckets base (cons skey cur)) bord1)))))))
+
+;; Pre-collect explicit names and hash-bucketed anonymous layouts from parameter list `ps`.
+(def- xa-ffi-cs-pre-ps (ps pfx exports explicit anons buckets bord)
+  (if (null ps) (list explicit anons buckets bord)
+    (let ((r (xa-ffi-cs-pre-one (cdr (car ps)) pfx exports explicit anons buckets bord)))
+      (xa-ffi-cs-pre-ps (cdr ps) pfx exports (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)))))
+
+;; Pre-collect explicit names and hash-bucketed anonymous layouts across all `exports`.
+(def- xa-ffi-cs-pre-exps (exps pfx exports explicit anons buckets bord)
+  (if (null exps) (list explicit anons buckets bord)
+    (let* ((d (car exps))
+           (r1 (xa-ffi-cs-pre-ps (xa-ffi-exp-params d) pfx exports explicit anons buckets bord))
+           (r2 (xa-ffi-cs-pre-one (xa-ffi-exp-ret d) pfx exports (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1))))
+      (xa-ffi-cs-pre-exps (cdr exps) pfx exports (nth 0 r2) (nth 1 r2) (nth 2 r2) (nth 3 r2)))))
+
+;; Allocate next available name for bucket `base` starting at `nk` (`0` = bare `base`, `>= 2` = `base_<nk>`),
+;; returning `(cons name next-k)` so successive collisions in one bucket advance in O(1) amortized.
+(def- xa-ffi-cs-alloc-td (base (nk i64) exports cs-names explicit)
+  (if (fx= nk 0)
+    (if (or (has exports base) (has cs-names base) (has explicit base))
+      (xa-ffi-cs-alloc-td base 2 exports cs-names explicit)
+      (cons base 2))
+    (let ((nm (cat base (cat "_" (str nk)))))
+      (if (or (has exports nm) (has cs-names nm) (has explicit nm))
+        (xa-ffi-cs-alloc-td base (fx+ nk 1) exports cs-names explicit)
+        (cons nm (fx+ nk 1))))))
+
+;; Register one explicit named `c-struct` type `ty` into `(list cs-map cs-names idx lines-rev)`.
+(def- xa-ffi-cs-reg-one (ty cs-map cs-names idx lines-rev exports)
+  (if (not (and (xa-ffi-c-struct-ty-p ty) (stringp (nth 1 ty))))
+    (list cs-map cs-names idx lines-rev)
+    (let* ((nm (nth 1 ty)) (fs (nth 2 ty)) (skey (xa-ffi-cs-skey fs nil)))
+      (cond
+        ((has exports nm) (error (cat "FFI error: c-struct name collides with export-c symbol: " nm)))
+        ((has cs-names nm)
+         (if (equal (get cs-names nm) skey)
+           (list cs-map cs-names idx lines-rev)
+           (error (cat "FFI error: conflicting c-struct definitions for " nm))))
+        (t (let ((line (cat "typedef struct " (cat nm (cat " {\n" (cat (xa-ffi-cs-c99-fields fs nil) (cat "} " (cat nm ";\n"))))))))
+             (list cs-map (put cs-names nm skey) idx (cons line lines-rev))))))))
+
+;; Register explicit named `c-struct` types from parameter list `ps`.
+(def- xa-ffi-cs-reg-ps (ps cs-map cs-names idx lines-rev exports)
+  (if (null ps) (list cs-map cs-names idx lines-rev)
+    (let ((r (xa-ffi-cs-reg-one (cdr (car ps)) cs-map cs-names idx lines-rev exports)))
+      (xa-ffi-cs-reg-ps (cdr ps) (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) exports))))
+
+;; Register explicit named `c-struct` typedefs across `exps`.
+(def- xa-ffi-cs-collect-loop (exps cs-map cs-names idx lines-rev exports)
+  (if (null exps) (list cs-map cs-names idx lines-rev)
+    (let* ((d (car exps))
+           (r1 (xa-ffi-cs-reg-ps (xa-ffi-exp-params d) cs-map cs-names idx lines-rev exports))
+           (r2 (xa-ffi-cs-reg-one (xa-ffi-exp-ret d) (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1) exports)))
+      (xa-ffi-cs-collect-loop (cdr exps) (nth 0 r2) (nth 1 r2) (nth 2 r2) (nth 3 r2) exports))))
+
+;; Register all anonymous layouts in one hash bucket `base`, maintaining per-bucket suffix counter `nk`.
+(def- xa-ffi-cs-reg-bucket (skeys base (nk i64) anons cs-map cs-names idx lines-rev exports explicit)
+  (if (null skeys) (list cs-map cs-names idx lines-rev)
+    (let ((skey (car skeys)))
+      (if (has cs-map skey)
+        (xa-ffi-cs-reg-bucket (cdr skeys) base nk anons cs-map cs-names idx lines-rev exports explicit)
+        (let* ((fs (get anons skey))
+               (al (xa-ffi-cs-alloc-td base nk exports cs-names explicit))
+               (tdn (car al))
+               (line (cat "typedef struct {\n" (cat (xa-ffi-cs-c99-fields fs nil) (cat "} " (cat tdn ";\n"))))))
+          (xa-ffi-cs-reg-bucket (cdr skeys) base (cdr al) anons (put cs-map skey tdn) (put cs-names tdn skey) (fx+ idx 1)
+            (cons line lines-rev) exports explicit))))))
+
+;; Register all hash-bucketed anonymous `c-struct` typedefs (sorting only multi-element collision buckets).
+(def- xa-ffi-cs-reg-buckets (bases buckets anons cs-map cs-names idx lines-rev exports explicit)
+  (if (null bases) (list cs-map cs-names idx lines-rev)
+    (let* ((base (car bases))
+           (raw-ks (get buckets base))
+           (skeys (if (null (cdr raw-ks)) raw-ks (xa-be-wasm-sort-strs raw-ks)))
+           (r (xa-ffi-cs-reg-bucket skeys base 0 anons cs-map cs-names idx lines-rev exports explicit)))
+      (xa-ffi-cs-reg-buckets (cdr bases) buckets anons (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) exports explicit))))
+
+;; Collect deduplicated C11 `typedef struct` declarations across all `exports` (header path only); returns `(list cs-map cs-names idx lines-rev)`.
+(def xa-ffi-collect-cstruct-typedefs (exps pfx cs-map cs-names idx lines-rev exports)
+  (let* ((rwhy (xa-ffi-lib-prefix-reserved-why pfx))
+         (_ (if (not (null rwhy))
+              (error (cat "FFI error: --lib-prefix " (cat pfx (cat " is reserved: " rwhy)))) t))
+         (pre (xa-ffi-cs-pre-exps exps pfx exports (map) (map) (map) nil))
+         (r1 (xa-ffi-cs-collect-loop exps cs-map cs-names idx lines-rev exports)))
+    (xa-ffi-cs-reg-buckets (reverse (nth 3 pre)) (nth 2 pre) (nth 1 pre)
+      (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1) exports (nth 0 pre))))
+
+;; Return the C11 typedef name of a parsed `c-struct` type `ty` using `cs-map`.
+(def xa-ffi-cstruct-c99-name (ty cs-map)
+  (if (stringp (nth 1 ty)) (nth 1 ty) (get cs-map (xa-ffi-cs-skey (nth 2 ty) nil))))
+
+;; Classify one SysV AMD64 eightbyte `[lo, hi)` over struct fields `fs`: returns `'int` or `'sse` (INTEGER dominates SSE).
+(def- xa-ffi-sysv-eb-cls (fs lo hi cur)
+  (if (null fs) (if (null cur) 'int cur)
+    (let* ((f (car fs)) (fo (nth 2 f)) (fe (fx+ fo (nth 3 f))) (fty (nth 1 f)))
+      (if (or (fx<= fe lo) (fx>= fo hi))
+        (xa-ffi-sysv-eb-cls (cdr fs) lo hi cur)
+        (let ((fc (if (or (equal fty "f32") (equal fty "f64")) 'sse 'int)))
+          (xa-ffi-sysv-eb-cls (cdr fs) lo hi (if (or (eq cur 'int) (eq fc 'int)) 'int 'sse)))))))
+
+;; Classify a `<= 16B` `c-struct` into 1 or 2 SysV AMD64 eightbyte classes (`('int)`, `('sse)`, `('int 'sse)`, ...).
+(def- xa-ffi-sysv-cs-ebs (ty)
+  (let ((fs (nth 2 ty)) (sz (nth 3 ty)))
+    (if (fx<= sz 8)
+      (list (xa-ffi-sysv-eb-cls fs 0 8 nil))
+      (list (xa-ffi-sysv-eb-cls fs 0 8 nil) (xa-ffi-sysv-eb-cls fs 8 16 nil)))))
+
+;; Count `(cons ngpr nxmm)` required by SysV eightbyte class list `ebs`.
+(def- xa-ffi-sysv-eb-cnt (ebs ng nx)
+  (cond
+    ((null ebs) (cons ng nx))
+    ((eq (car ebs) 'sse) (xa-ffi-sysv-eb-cnt (cdr ebs) ng (fx+ nx 1)))
+    (t (xa-ffi-sysv-eb-cnt (cdr ebs) (fx+ ng 1) nx))))
+
+;; Assign concrete SysV `(kind . reg-idx)` slots for eightbyte classes `ebs` starting at `(gi, fi)`.
+(def- xa-ffi-sysv-eb-locs (ebs gi fi acc)
+  (cond
+    ((null ebs) (reverse acc))
+    ((eq (car ebs) 'sse)
+     (xa-ffi-sysv-eb-locs (cdr ebs) gi (fx+ fi 1) (cons (cons 'xmm fi) acc)))
+    (t
+     (xa-ffi-sysv-eb-locs (cdr ebs) (fx+ gi 1) fi (cons (cons 'gpr gi) acc)))))
+
+;; Classify all parameters `ps` under SysV AMD64 ABI (including atomic `<=16B` struct spill and `>16B` stack pass).
+(def- xa-ffi-sysv-cls-ps (ps gi fi soff acc)
+  (if (null ps) (reverse acc)
+    (let ((ty (cdr (car ps))))
+      (cond
+        ((xa-ffi-c-struct-ty-p ty)
+         (let ((sz (nth 3 ty)))
+           (if (fx> sz 16)
+             (xa-ffi-sysv-cls-ps (cdr ps) gi fi (fx+ soff (xa-ffi-cs-align sz 8)) (cons (list 'cs-stk sz soff) acc))
+             (let* ((ebs (xa-ffi-sysv-cs-ebs ty)) (cnt (xa-ffi-sysv-eb-cnt ebs 0 0))
+                    (ng (car cnt)) (nx (cdr cnt)))
+               (if (and (fx<= (fx+ gi ng) 6) (fx<= (fx+ fi nx) 8))
+                 (xa-ffi-sysv-cls-ps (cdr ps) (fx+ gi ng) (fx+ fi nx) soff
+                   (cons (list 'cs-regs sz (xa-ffi-sysv-eb-locs ebs gi fi nil)) acc))
+                 (xa-ffi-sysv-cls-ps (cdr ps) gi fi (fx+ soff (xa-ffi-cs-align sz 8)) (cons (list 'cs-stk sz soff) acc)))))))
+        ((or (equal ty "f64") (equal ty "f32"))
+         (if (fx< fi 8)
+           (xa-ffi-sysv-cls-ps (cdr ps) gi (fx+ fi 1) soff (cons (list 'xmm fi) acc))
+           (xa-ffi-sysv-cls-ps (cdr ps) gi fi (fx+ soff 8) (cons (list 'stk soff) acc))))
+        (t (if (fx< gi 6)
+             (xa-ffi-sysv-cls-ps (cdr ps) (fx+ gi 1) fi soff (cons (list 'gpr gi) acc))
+             (xa-ffi-sysv-cls-ps (cdr ps) gi fi (fx+ soff 8) (cons (list 'stk soff) acc))))))))
+
+;; Classify SysV AMD64 C-struct export signature: returns `(cons ret-cls param-cls-list)`.
+(def xa-ffi-classify-sysv-cstruct (ps rty)
+  (let* ((rcls (cond
+                 ((not (xa-ffi-c-struct-ty-p rty)) 'scalar)
+                 ((fx> (nth 3 rty) 16) (list 'sret (nth 3 rty)))
+                 (t (list 'regs (xa-ffi-sysv-cs-ebs rty) (nth 3 rty)))))
+         (gi0 (if (and (pairp rcls) (eq (car rcls) 'sret)) 1 0)))
+    (cons rcls (xa-ffi-sysv-cls-ps ps gi0 0 0 nil))))
+
+;; Emit x86-64 zero-initialization of `n` bytes starting at `[breg + off]` (uses `rax = 0`).
+(def- xa-fsc-x64-zero-mem (breg off n acc)
+  (cond
+    ((fx<= n 0) acc)
+    ((fx>= n 8) (xa-fsc-x64-zero-mem breg (fx+ off 8) (fx- n 8) (xa-cl4 3 breg off 0 acc)))
+    ((fx>= n 4) (xa-fsc-x64-zero-mem breg (fx+ off 4) (fx- n 4) (xa-cl4 136 breg off 0 acc)))
+    ((fx>= n 2) (xa-fsc-x64-zero-mem breg (fx+ off 2) (fx- n 2) (xa-cl4 144 breg off 0 acc)))
+    (t (xa-fsc-x64-zero-mem breg (fx+ off 1) (fx- n 1) (xa-cl4 39 breg off 0 acc)))))
+
+;; Assign 16B-aligned stack offsets for `('cs-regs ...)` params; returns `(cons offsets-rev next-off)`.
+(def- xa-fsc-cs-plan-pbufs (pcls cur acc)
+  (if (null pcls) (cons (reverse acc) cur)
+    (let ((c (car pcls)))
+      (if (or (eq (car c) 'cs-regs) (eq (car c) 'cs-hfa) (eq (car c) 'cs-gprs))
+        (let ((sz (if (eq (car c) 'cs-hfa) (nth 4 c) (nth 1 c))))
+          (xa-fsc-cs-plan-pbufs (cdr pcls) (fx+ cur (xa-ffi-cs-align sz 16)) (cons cur acc)))
+        (xa-fsc-cs-plan-pbufs (cdr pcls) cur (cons -1 acc))))))
+;; Public alias of `xa-fsc-cs-plan-pbufs` for AArch64 C-struct trampoline.
+(def xa-fsc-cs-plan-pbufs-pub (pcls cur acc) (xa-fsc-cs-plan-pbufs pcls cur acc))
+
+;; Copy `cs-regs` eightbytes from `[rsp + gsave/xsave]` into `[rsp + boff + j*8]` on x86-64.
+(def- xa-fsc-x64-cs-mat-one (locs boff j gsave xsave acc)
+  (if (null locs) acc
+    (let* ((l (car locs)) (soff (fx+ (if (eq (car l) 'xmm) xsave gsave) (fx* (cdr l) 8))))
+      (xa-fsc-x64-cs-mat-one (cdr locs) boff (fx+ j 1) gsave xsave
+        (->> acc (xa-cl4 2 0 4 soff) (xa-cl4 3 4 (fx+ boff (fx* j 8)) 0))))))
+
+;; Materialize all `cs-regs` param buffers on x86-64.
+(def- xa-fsc-x64-cs-mat-all (pcls pboffs gsave xsave acc)
+  (if (null pcls) acc
+    (let ((c (car pcls)) (bo (car pboffs)))
+      (xa-fsc-x64-cs-mat-all (cdr pcls) (cdr pboffs) gsave xsave
+        (if (eq (car c) 'cs-regs) (xa-fsc-x64-cs-mat-one (nth 2 c) bo 0 gsave xsave acc) acc)))))
+
+;; Emit x86-64 store of incoming `rdi..r9` to `[rsp+gsave]` and `xmm0..xmm7` to `[rsp+xsave]`.
+(def- xa-fsc-x64-cs-spill-in (gsave xsave acc)
+  (->> acc
+    (xa-cl4 3 4 gsave 7) (xa-cl4 3 4 (fx+ gsave 8) 6) (xa-cl4 3 4 (fx+ gsave 16) 2)
+    (xa-cl4 3 4 (fx+ gsave 24) 1) (xa-cl4 3 4 (fx+ gsave 32) 8) (xa-cl4 3 4 (fx+ gsave 40) 9)
+    (xa-cl4 96 4 xsave 0) (xa-cl4 96 4 (fx+ xsave 8) 1) (xa-cl4 96 4 (fx+ xsave 16) 2) (xa-cl4 96 4 (fx+ xsave 24) 3)
+    (xa-cl4 96 4 (fx+ xsave 32) 4) (xa-cl4 96 4 (fx+ xsave 40) 5) (xa-cl4 96 4 (fx+ xsave 48) 6) (xa-cl4 96 4 (fx+ xsave 56) 7)))
+
+;; Marshal one Alien argument into `dst-reg` (or `[rsp + doff]` when `stk-p`) from `rax`/`xmm15` on x86-64.
+(def- xa-fsc-x64-cs-put-arg (is-fp stk-p dst doff acc)
+  (cond
+    ((and is-fp stk-p) (xa-cl4 96 4 doff 15 acc))
+    (is-fp (xa-cl3 94 dst 15 acc))
+    (stk-p (xa-cl4 3 4 doff 0 acc))
+    (t (xa-cl3 1 dst 0 acc))))
+
+;; Marshal all Alien args (prepended internal sret if struct return, plus C params) into SysV regs / `[rsp+0..]` on x86-64.
+(def- xa-fsc-x64-cs-marshal (eps fps pcls pboffs norm-ps raw-ps gi fi k ci gsave xsave big-base rcls out-off cs l-ovf acc)
+  (if (null eps)
+    acc
+    (let* ((fty (xa-be-x64-param-fty (car eps)))
+           (is-sret (and (fx= gi 0) (fx= fi 0) (not (eq rcls 'scalar)) (equal (car (car eps)) " ?sret")))
+           (c (if is-sret nil (car pcls)))
+           (bo (if is-sret -1 (car pboffs)))
+           (aty (if (pairp fps) (str (xa-air-v-param-type (car fps))) "val"))
+           (np (if (pairp norm-ps) (car norm-ps) 0))
+           (rp (if (pairp raw-ps) (car raw-ps) nil))
+           (is-fp (or (equal fty "f64") (equal fty "f32")))
+           (stk-p (if is-fp (fx>= fi 8) (fx>= gi 6)))
+           (dst
+             (cond
+               (is-fp fi)
+               (stk-p 0)
+               (t (nth gi '(7 6 2 1 8 9)))))
+           (doff (fx* k 8))
+           (is-c64 (or (equal fty "c-ptr") (equal fty "u64")))
+           (box-c64 (and is-c64 (equal aty "val")))
+           (box-s64 (and (or (equal fty "i64") (equal fty "int")) (equal aty "val") (not (xa-lrt-alien-fixnum-param-p np rp))))
+           (sfx (cat cs (cat "_" (str ci))))
+           (a0 (cond
+                 (is-sret (if (eq (car rcls) 'sret) (xa-cl3 1 0 3 acc) (xa-cl4 14 0 4 out-off acc)))
+                 ((eq (car c) 'cs-regs) (xa-cl4 14 0 4 bo acc))
+                 ((eq (car c) 'cs-stk) (xa-cl4 14 0 5 (fx+ 16 (nth 2 c)) acc))
+                 ((eq (car c) 'gpr) (xa-cl4 2 0 4 (fx+ gsave (fx* (nth 1 c) 8)) acc))
+                 ((eq (car c) 'xmm) (xa-cl4 (if (equal fty "f32") 114 95) 15 4 (fx+ xsave (fx* (nth 1 c) 8)) acc))
+                 ((eq (car c) 'stk)
+                  (if is-fp (xa-cl4 (if (equal fty "f32") 114 95) 15 5 (fx+ 16 (nth 1 c)) acc)
+                    (xa-cl4 2 0 5 (fx+ 16 (nth 1 c)) acc)))
+                 (t acc)))
+           (a1 (cond
+                 ((equal fty "f32") (xa-fsc-x64-cs-put-arg t stk-p dst doff (cons '(116 15 15) a0)))
+                 ((equal fty "f64") (xa-fsc-x64-cs-put-arg t stk-p dst doff a0))
+                 ((equal aty "i64") (xa-fsc-x64-cs-put-arg nil stk-p dst doff a0))
+                 ((equal fty "i32") (xa-fsc-x64-cs-put-arg nil stk-p dst doff (->> a0 (cons '(145 32 0 0)) (cons '(34 0 3)))))
+                 ((equal fty "u32") (xa-fsc-x64-cs-put-arg nil stk-p dst doff (->> a0 (cons '(56 0 0)) (cons '(34 0 3)))))
+                 ((equal fty "bool")
+                  (xa-fsc-x64-cs-put-arg nil stk-p dst doff
+                    (->> a0 (cons '(31 0 255)) (cons '(28 0 0)) (cons '(4 0 7)) (cons '(16 11 "rt_val_t")) (cons '(76 "ne" 0 11)))))
+                 (box-c64
+                  (xa-fsc-x64-cs-put-arg nil stk-p dst doff
+                    (xa-fsc-x64-box-rax-pub (fx+ big-base (fx* ci 32)) (cat ".Lfsc_csb_" sfx) (cat ".Lfsc_csd_" sfx) a0)))
+                 (box-s64
+                  (xa-fsc-x64-cs-put-arg nil stk-p dst doff
+                    (xa-fsc-x64-box-s64-pub (fx+ big-base (fx* ci 32))
+                      (cat ".Lfsc_css_" sfx) (cat ".Lfsc_csp_" sfx) (cat ".Lfsc_csm_" sfx) (cat ".Lfsc_cse_" sfx) a0)))
+                 ((or (equal fty "i64") (equal fty "int"))
+                  (xa-fsc-x64-cs-put-arg nil stk-p dst doff
+                    (->> a0 (xa-be-x64-tramp-emit-const "1 11 0;34 0 3;1 10 0;36 10 3;22 11 10") (xa-cl3 5 "ne" l-ovf))))
+                 (t (xa-fsc-x64-cs-put-arg nil stk-p dst doff a0)))))
+      (xa-fsc-x64-cs-marshal (cdr eps) (if (pairp fps) (cdr fps) nil)
+        (if is-sret pcls (cdr pcls)) (if is-sret pboffs (cdr pboffs))
+        (if (pairp norm-ps) (cdr norm-ps) nil) (if (pairp raw-ps) (cdr raw-ps) nil)
+        (if is-fp gi (fx+ gi 1)) (if is-fp (fx+ fi 1) fi) (if stk-p (fx+ k 1) k)
+        (if (or box-c64 box-s64) (fx+ ci 1) ci) gsave xsave big-base rcls out-off cs l-ovf a1))))
+
+;; Load 1..2 SysV AMD64 return eightbytes from `[rsp + out-off]` into `rax`/`rdx` and/or `xmm0`/`xmm1`.
+(def- xa-fsc-x64-cs-ret-regs (ebs out-off j gi xi acc)
+  (cond
+    ((null ebs) acc)
+    ((eq (car ebs) 'sse)
+     (xa-fsc-x64-cs-ret-regs (cdr ebs) out-off (fx+ j 1) gi (fx+ xi 1) (xa-cl4 95 xi 4 (fx+ out-off (fx* j 8)) acc)))
+    (t
+     (xa-fsc-x64-cs-ret-regs (cdr ebs) out-off (fx+ j 1) (fx+ gi 1) xi
+       (xa-cl4 2 (if (fx= gi 0) 0 2) 4 (fx+ out-off (fx* j 8)) acc)))))
+
+;; Emit SysV AMD64 freestanding zero-TC trampoline for an `export-c` with `c-struct` param(s) and/or return.
+(def xa-fsc-x64-cstruct-tramp (d flbl fn norm-ps raw-ps has-pa align-p)
+  (let* ((cs (xa-ffi-exp-c-sym d)) (ps (xa-ffi-exp-params d)) (rty (xa-ffi-exp-ret d))
+         (eff (xa-fsc-exp-eff d)) (eps (xa-ffi-exp-params eff)) (ert (str (xa-ffi-exp-ret eff)))
+         (fps (if (null fn) nil (xa-air-fn-params fn)))
+         (rty-air (if (and (not (null fn)) (pairp (xa-air-fn-rets fn))) (str (car (xa-air-fn-rets fn))) "val"))
+         (cls (xa-ffi-classify-sysv-cstruct ps rty)) (rcls (car cls)) (pcls (cdr cls))
+         (ac (xa-be-x64-count-param-tys eps 0 0))
+         (n-stk (fx+ (if (fx> (car ac) 6) (fx- (car ac) 6) 0) (if (fx> (cdr ac) 8) (fx- (cdr ac) 8) 0)))
+         (out-stk-sz (xa-ffi-cs-align (fx* n-stk 8) 16))
+         (gsave out-stk-sz) (xsave (fx+ gsave 48))
+         (out-off (fx+ xsave 64))
+         (pbuf-start (if (and (pairp rcls) (eq (car rcls) 'regs)) (fx+ out-off 16) out-off))
+         (pplan (xa-fsc-cs-plan-pbufs pcls pbuf-start nil)) (pboffs (car pplan))
+         (big-base (cdr pplan))
+         (nbig (xa-fsc-count-c64-pub eps fps norm-ps raw-ps 0))
+         (pa-base (fx+ big-base (fx* nbig 32)))
+         (need (if has-pa (fx+ pa-base 1024) pa-base))
+         (fsz (fx+ (xa-ffi-cs-align need 16) 8))
+         (l-ovf (cat ".Lfsc_csovf_" cs))
+         (a0 (let ((p0 (if align-p (list '(51) (list 0 cs)) (list (list 0 cs)))))
+               (xa-rev-prepend (if has-pa '((18 5) (1 5 4) (18 3) (18 12) (18 13)) '((18 5) (1 5 4) (18 3))) (reverse p0))))
+         (a1 (->> a0 (xa-cl3 12 4 fsz) (xa-fsc-x64-cs-spill-in gsave xsave)))
+         (a2 (cond
+               ((and (pairp rcls) (eq (car rcls) 'sret))
+                (->> a1 (xa-cl4 2 3 4 gsave) (cons '(27 0 0)) (xa-fsc-x64-zero-mem 3 0 (nth 1 rcls))))
+               ((and (pairp rcls) (eq (car rcls) 'regs))
+                (->> a1 (cons '(27 0 0)) (xa-cl4 3 4 out-off 0) (xa-cl4 3 4 (fx+ out-off 8) 0)))
+               (t a1)))
+         (a3 (xa-fsc-x64-cs-mat-all pcls pboffs gsave xsave a2))
+         (a4 (if has-pa (->> a3 (xa-cl4 14 12 4 pa-base) (cons '(14 13 12 1024))) a3))
+         (a5 (xa-fsc-x64-cs-marshal eps fps pcls pboffs norm-ps raw-ps 0 0 0 0 gsave xsave big-base rcls out-off cs l-ovf a4))
+         (a6 (xa-cl2 9 flbl a5))
+         (a7 (cond
+               ((and (pairp rcls) (eq (car rcls) 'sret)) (xa-cl3 1 0 3 a6))
+               ((and (pairp rcls) (eq (car rcls) 'regs)) (xa-fsc-x64-cs-ret-regs (nth 1 rcls) out-off 0 0 0 a6))
+               (t (xa-fsc-x64-ret-pub ert rty-air cs (and (not has-pa) (fx= nbig 0)) a6))))
+         (a8 (->> a7 (xa-cl3 11 4 fsz)
+               (xa-rev-prepend (if has-pa '((19 13) (19 12) (19 3) (19 5) (21)) '((19 3) (19 5) (21))))))
+         (a9 (if (xa-fsc-has-i64-chk-pub eps fps norm-ps raw-ps)
+               (->> a8 (xa-cl2 0 l-ovf) (xa-cl2 7 "rt_fs_trap")) a8)))
+    (reverse a9)))
+
+;; Freestanding zero-TC IEEE-754 `f64->int` and pure bit-manipulation `f64-{floor,ceil,trunc}` helpers.
+;; Handles +0.0, -0.0, subnormals, +/-Inf, sNaN/qNaN, |x| >= 2^52, and exact INT64_MIN bit-for-bit on baseline SSE2.
+(def xa-fsc-rt-fp-extra-forms ()
+  '((routine "rt_fs_f64_to_i64" ((f f64)) -> (i64) (attrs noguard no-tc)
+      (let* ((bits i64 (f64->bits f))
+             (abs_b i64 (and bits 9223372036854775807)))
+        (if (u>= abs_b 4890909195324358656)
+          (if (== bits -4332462841530417152) (ret -9223372036854775808) (call-void "rt_fs_trap")))
+        (ret (f64->i64 f))))
+    (routine "rt_fs_f64_round" ((x f64) (mode i64)) -> (f64) (attrs noguard no-tc)
+      (let* ((bx i64 (f64->bits x))
+             (abs_b i64 (and bx 9223372036854775807))
+             (exp i64 (shr abs_b 52)))
+        (if (== exp 2047)
+          (ret (if (!= (and abs_b 4503599627370495) 0) (bits->f64 (or bx 2251799813685248)) x)))
+        (if (or (>= exp 1075) (== abs_b 0)) (ret x))
+        (let ((sgn i64 (and bx -9223372036854775808)))
+          (if (< exp 1023)
+            (let ((one_b i64 (or sgn 4607182418800017408)))
+              (if (== mode 2) (ret (bits->f64 sgn)))
+              (if (== mode 0) (ret (bits->f64 (if (!= sgn 0) one_b 0))))
+              (ret (bits->f64 (if (== sgn 0) one_b sgn)))))
+          (let* ((fb i64 (- 1075 exp))
+                 (bit i64 (shl 1 fb))
+                 (rem i64 (and bx (- bit 1))))
+            (if (== rem 0) (ret x))
+            (let ((tr i64 (- bx rem)))
+              (if (or (and (== mode 0) (!= sgn 0)) (and (== mode 1) (== sgn 0)))
+                (ret (bits->f64 (+ tr bit))))
+              (ret (bits->f64 tr)))))))
+    (routine "rt_soft_f64_floor" ((x f64)) -> (f64) (attrs noguard no-tc) (tailcall "rt_fs_f64_round" x 0))
+    (routine "rt_soft_f64_ceil" ((x f64)) -> (f64) (attrs noguard no-tc) (tailcall "rt_fs_f64_round" x 1))
+    (routine "rt_soft_f64_trunc" ((x f64)) -> (f64) (attrs noguard no-tc) (tailcall "rt_fs_f64_round" x 2))))
+
+;; True when H-to-L lowering is compiling a `--lib --freestanding` module.
+(def xa-air-h2l-fs-p (st) (not (null (get (xa-air-h2l-st-dkmap st) 'xa-h2l-fs))))
+
+;; Unbox an `f64` operand in `--freestanding` without any hosted fallback call (traps via `(trap type)` on non-f64).
+;; Emits the cold trap block AFTER `xa-air-h2l-unbox-f64-chk` so entry block 0 stays first in `fblks`.
+(def xa-air-h2l-fs-unbox-f64 (x-op kf src st)
+  (if (or kf (not (null (xa-air-h2l-lookup-unboxed-f64 x-op st))))
+    (xa-air-h2l-unbox-f64-chk x-op t nil src st)
+    (let* ((brs (xa-air-h2l-fresh-blk st)) (sblk (car brs))
+           (fr (xa-air-h2l-unbox-f64-chk x-op nil sblk src (cdr brs)))
+           (tb (list sblk nil nil (xa-air-mkt1 "trap" (list 'imm-sym "type") src nil) (list "cold")))
+           (st1 (cdr fr)))
+      (cons (car fr) (vec (vec-ref st1 0) (vec-ref st1 1) (cons tb (vec-ref st1 2)) (vec-ref st1 3) (vec-ref st1 4) (vec-ref st1 5))))))
+
+;; Freestanding H-to-L lowering for `(f64->bits x)`: raw `l.bitcast i64` + `rt_w1d_u64_to_val` (unboxed to raw `i64` by `xa-fsc-*`).
+(def xa-air-h2l-fs-emit-f2b (x-op kf dst st)
+  (let* ((fr (xa-air-h2l-fs-unbox-f64 x-op kf (xa-air-h2l-st-src st) st))
+         (br (xa-air-h2l-ef2 "i64" "l.bitcast" (list 'imm-type "i64") (xa-air-vop (car fr)) (cdr fr))))
+    (xa-air-h2l-ed2 dst "val" "call.rt" (list 'imm-sym "rt_w1d_u64_to_val") (xa-air-vop (car br)) nil (cdr br))))
+
+;; Freestanding H-to-L lowering for `(bits->f64 u)`: `rt_fs_val_to_u64` (elided to `l.copy` on raw `u64` by `xa-fsc-*`) + `l.bitcast f64`.
+(def xa-air-h2l-fs-emit-b2f (x-op dst facts attrs st)
+  (let* ((ur (xa-air-h2l-ef2 "i64" "call.rt" (list 'imm-sym "rt_fs_val_to_u64") x-op st))
+         (fr (xa-air-h2l-ef2 "f64" "l.bitcast" (list 'imm-type "f64") (xa-air-vop (car ur)) (cdr ur))))
+    (cdr (xa-air-h2l-box-f64-to (car fr) dst facts attrs (cdr fr)))))
+
+;; Freestanding H-to-L lowering for `(f64->int x)`: exact `rt_fs_f64_to_i64` (NaN/Inf/OOB trap + `INT64_MIN` + `l.cvt.i64.f64`) + `rt_w1d_i64_to_val`.
+(def xa-air-h2l-fs-emit-f2i (x-op kf dst st)
+  (let* ((fr (xa-air-h2l-fs-unbox-f64 x-op kf (xa-air-h2l-st-src st) st))
+         (ir (xa-air-h2l-ef2 "i64" "call.rt" (list 'imm-sym "rt_fs_f64_to_i64") (xa-air-vop (car fr)) (cdr fr))))
+    (xa-air-h2l-ed2 dst "val" "call.rt" (list 'imm-sym "rt_w1d_i64_to_val") (xa-air-vop (car ir)) nil (cdr ir))))
+
+;; Freestanding H-to-L lowering for unproven unary `f64` ops (`f64-floor`/`ceil`/`trunc`/`sqrt`/`f32-round`): zero hosted fallback call.
+(def xa-air-h2l-fs-emit-f64-unop (lop a-op dst facts attrs st)
+  (let* ((ar (xa-air-h2l-fs-unbox-f64 a-op nil (xa-air-h2l-st-src st) st))
+         (vr (xa-air-h2l-f64-un-apply lop ar)))
+    (cdr (xa-air-h2l-box-f64-to (car vr) dst facts attrs (cdr vr)))))
+
+;;; ============================================================================
+;;; C11/C++20 Header Reserved-Identifier & Parameter Sanitization Helpers
+;;; ============================================================================
+
+;; Recognize C/C++/C23 keywords, GNU predefined macros, and standard-include tokens (excludes `std` so struct fields named `std` stay valid).
+(def- xa-ffi-c-keyword-p (s)
+  (xa-set-has s " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false class namespace template typename new delete operator private protected public virtual this try catch throw using nullptr alignas alignof and and_eq asm bitand bitor char8_t char16_t char32_t compl concept consteval constexpr constinit const_cast co_await co_return co_yield decltype dynamic_cast explicit export friend mutable noexcept not not_eq or or_eq reinterpret_cast requires static_assert static_cast thread_local typeid wchar_t xor xor_eq typeof typeof_unqual unreachable linux unix errno stdin stdout stderr NULL offsetof max_align_t ptrdiff_t size_t nullptr_t intptr_t uintptr_t intmax_t uintmax_t rsize_t wint_t sig_atomic_t "))
+
+;; Recognize stdint typedef families without blocking unrelated private identifiers ending in `_t`.
+(def- xa-ffi-c-stdint-name-p (s)
+  (let ((p (xa-ffi-internal-sym-prefix s (list "uint_fast" "int_fast" "uint_least" "int_least" "uint" "int"))))
+    (and p (xa-air-dual-str-mem-p (sub s (len p) (len s)) (list "8_t" "16_t" "32_t" "64_t")))))
+
+;; Reject implementation-reserved names (leading `_`, `__` anywhere), header typedefs/macros, and standard macros.
+(def xa-ffi-c-header-reserved-p (s)
+  (or (fx= (len s) 0)
+      (fx= (at s 0) 95)
+      (fx>= (string-find s "__" 0) 0)
+      (equal s "ExtBytesRegistry")
+      (xa-ffi-c-keyword-p s)
+      (xa-ffi-c-std-macro-p s)
+      (xa-ffi-c-stdint-name-p s)
+      (xa-ffi-internal-sym-prefix s
+        (list "ALIEN_FFI_" "ALIEN_EXT_BYTES_" "EXT_BYTES_" "INT8_" "INT16_" "INT32_" "INT64_" "UINT8_" "UINT16_"
+              "UINT32_" "UINT64_" "INT_LEAST" "UINT_LEAST" "INT_FAST" "UINT_FAST" "INTPTR_" "UINTPTR_" "INTMAX_"
+              "UINTMAX_" "PTRDIFF_" "SIG_ATOMIC_" "SIZE_" "RSIZE_" "WCHAR_" "WINT_"))))
+
+;; Reject file-scope C/C++ identifiers that collide with standard namespaces (e.g. C++ `std`) or header-reserved names.
+(def xa-ffi-c-header-top-reserved-p (s)
+  (or (xa-ffi-c-header-reserved-p s) (equal s "std")))
+
+;; Single O(N) pass: map non-C-ident bytes to `_`, strip leading `_`, and collapse `__` runs into one `_`.
+;; Returns `(cons had-lead-u core-str)`.
+(def- xa-ffi-c-clean-param-loop (s i n lead-u prev-u acc)
+  (if (fx>= i n)
+    (cons lead-u (if (null acc) "" (string-join (reverse acc) "")))
+    (let* ((c (at s i))
+           (is-u (or (not (xa-ffi-c-ident-cont-p c)) (fx= c 95)))
+           (lu (if (fx= i 0) is-u lead-u)))
+      (cond
+        ((and is-u (or prev-u (null acc))) (xa-ffi-c-clean-param-loop s (fx+ i 1) n lu t acc))
+        (is-u (xa-ffi-c-clean-param-loop s (fx+ i 1) n lu t (cons "_" acc)))
+        (t (xa-ffi-c-clean-param-loop s (fx+ i 1) n lu nil (cons (sub s i (fx+ i 1)) acc)))))))
+
+;; Produce a valid, non-reserved C11/C++20 parameter identifier (zero leading `_` and zero `__`) from `raw` and `idx`.
+(def xa-ffi-c-param-name (raw idx)
+  (if (not (and (stringp raw) (fx> (len raw) 0)))
+    (cat "arg" (str idx))
+    (let* ((r (xa-ffi-c-clean-param-loop raw 0 (len raw) nil nil nil))
+           (had-lead-u (car r))
+           (core (cdr r))
+           (s1 (cond
+                 ((fx= (len core) 0) (cat "arg" (str idx)))
+                 ((or had-lead-u (not (xa-ffi-c-ident-start-p (at core 0)))) (cat "p_" core))
+                 (t core))))
+      (if (xa-ffi-c-header-top-reserved-p s1) (cat "p_" s1) s1))))
+
+;; Join identifier `base` with suffix `sfx` using at most one `_` separator (preventing `__`).
+(def xa-ffi-c99-join-us (base sfx)
+  (if (and (fx> (len base) 0) (fx= (at base (fx- (len base) 1)) 95)) (cat base sfx) (cat base (cat "_" sfx))))
+
+;; True when candidate C99 parameter name `nm` collides with `seen` params, typedefs in `cb-set`, or reserved C/C++ words.
+(def- xa-ffi-c99-param-taken-p (nm seen cb-set)
+  (or (has seen nm) (and (not (null cb-set)) (has cb-set nm)) (xa-ffi-c-header-top-reserved-p nm)))
+
+;; Suffix a colliding C99 parameter candidate with _<k> until unique in `seen`, `cb-set`, and reserved words.
+(def- xa-ffi-c99-dedup-param-k (base k seen cb-set)
+  (let ((nm (xa-ffi-c99-join-us base (str k))))
+    (if (not (xa-ffi-c99-param-taken-p nm seen cb-set)) nm (xa-ffi-c99-dedup-param-k base (fx+ k 1) seen cb-set))))
+
+;; Resolve a sanitized C99 parameter name against `seen` and `cb-set`, advancing _<idx>, _<idx+1>, ... on collision.
+(def xa-ffi-c99-dedup-param (base idx seen cb-set)
+  (if (not (xa-ffi-c99-param-taken-p base seen cb-set))
+    base
+    (xa-ffi-c99-dedup-param-k base idx seen cb-set)))

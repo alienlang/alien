@@ -1305,7 +1305,7 @@
 ;; Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 (def- xa-be-wasm-rt-diet-overrides-for
   (caps rt-set compact-p o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p
-   max-b imp-p vis has-sr has-hash has-cug)
+   max-b imp-p vis has-sr has-hash has-cug reloc-p)
   (let* ((has-fs (and (not (null vis)) (not (null (get vis "rt_ffi_state_set")))))
          (uses-syms (not (null (get caps "uses-syms"))))
          (dyn-syms (not (null (get caps "uses-dyn-syms"))))
@@ -1375,7 +1375,8 @@
       (cons (xa-be-wasm-diet-at-routine caps rt-set) (cons (xa-be-wasm-diet-str-routine caps rt-set)
         (cons (xa-be-wasm-diet-fmt-inner-routine caps rt-set) (cons (xa-be-wasm-diet-err-i64-routine caps)
           (cons (xa-be-wasm-diet-type-name-routine caps) (cons (xa-be-wasm-diet-key-cmp-atom-routine caps) r3)))))))
-      (xa-be-wasm-diet-emb-nogc-ffi-routines emb-p uses-heap has-big vis))))
+      (xa-append-fast (xa-be-wasm-diet-emb-nogc-ffi-routines emb-p uses-heap has-big vis)
+        (if reloc-p (xa-wr-diet-reloc-routines) nil)))))
 
 ;;; ============================================================================
 ;;; 2. Single-Pass Runtime Shaking, Capability Fixpoint & Fail-Closed Stub Check
@@ -1752,7 +1753,7 @@
                           (xa-append-fast (xa-be-wasm-r5-png-overrides)
                             (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p
                               o2-p ffi-fix-p mcu-p ctc-p emb-p adapt-p peak-p max-b imp-p
-                              vis has-sr has-hash has-cug))))))))
+                              vis has-sr has-hash has-cug (xa-wr-td-reloc-p td)))))))))
          (st-pre (xa-be-wasm-overlay-forms ovrs0 st0 t))
          (zb0 (xa-be-wasm-eb-zero-bloat-overrides caps eb-fmap st-pre compact-p))
          (zb (if emb-p (xa-be-wasm-eb-zb-loop '("rt_ffi_slab_alloc") eb-fmap (nth 4 st-pre) nil nil 'slab nil zb0) zb0))
@@ -1911,7 +1912,7 @@
          (ufns (xa-air-mod-funcs lmod))
          (fmap (xa-be-wasm-fn-map ufns (map)))
          (ffi-fix-p (and (pairp exps) (xa-be-wasm-exps-fix-p exps fmap (map))))
-         (caps-in0 (if ffi-fix-p (xa-be-wasm-analyze-caps lmod dm nil exts bclo-flbls) caps0))
+         (caps-in0 (if ffi-fix-p (xa-be-wasm-analyze-caps-opts lmod dm nil exts bclo-flbls (xa-wr-td-reloc-p td)) caps0))
          (caps-in (if (or lib-p (pairp exps)) (put caps-in0 "oom-survive" t) caps-in0))
          (otel-p (xa-cmod-otel-p cmod))
          (mcu-p (and allow-mcu (not otel-p) (xa-be-wasm-mcu-cand-p td lib-p caps-in exps exts bclo-flbls ufns)))
@@ -2937,7 +2938,7 @@
                      (cons 'names (if (xa-be-wasm-o mc6 "strip") nil fn-nms))
                      (cons 'customs (xa-obj-wasm-dwarf-customs (nth 1 gcomp) all-nms dbg-rows dbg-lmaps nimp
                                       r0-end r1-end name-remap dbg cmod (get mc6 "dbg-vmaps")))))
-         (bs (xa-obj-wasm-emit spec)))
+         (bs (if (xa-be-wasm-o mc6 "reloc") (xa-obj-wasm-emit-reloc spec (nth 2 gcomp) fn-nms dbg-rows (reverse (get mc6 "wr-drels"))) (xa-obj-wasm-emit spec))))
     (if tv-p (vec 'tv-wasm-bin bs gcomp (nth 2 types) r-exps fn-nms) bs)))
 
 (def xa-be-wasm-emit-shaken-bin (imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6) (!fs-ro !try)
