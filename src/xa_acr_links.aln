@@ -1651,7 +1651,8 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
              (store i64 (i64->ptr act) 232 0)))
          (call-void "rt_acr_mlane_ret_one" c_r)
          (if (== (and w_r 7) 0) ,(if mv_p '(ret (i64->val w_r) 1) '(ret (i64->val w_r))))
-         (if (== (and w_r 7) 2) ,(if mv_p '(ret (call "rt_acr_decode_local_down" w_r) 1) '(ret (call "rt_acr_decode_local_down" w_r))))
+         (impl (acr-no-monitors (progn))
+           (portable (if (== (and w_r 7) 2) ,(if mv_p '(ret (call "rt_acr_decode_local_down" w_r) 1) '(ret (call "rt_acr_decode_local_down" w_r))))))
          ,(if mv_p '(ret (if (== w_r 6) (true) (i64->val w_r)) 1) '(ret (if (== w_r 6) (true) (i64->val w_r))))))))
 
 ;; Return the shared inline w+8 direct actor->actor handoff form for I/O waiters (max_slm caps consecutive handoffs).
