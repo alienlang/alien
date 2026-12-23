@@ -1623,6 +1623,8 @@
 ;; Part C self-test entry: "OK <n>" or raises.
 (def xa-be-leaf-partc-selftest ()
   (cat "OK " (str (xa-be-leaf-st-loop "xa-be-leaf-partc-selftest"
+                    (xa-append-fast (xa-be-leaf-stc-sp-bigo-cases)
+                    (xa-append-fast (xa-be-leaf-stc-md-bigo-cases)
                     (xa-append-fast (xa-be-leaf-stc-xmm-cases)
                       (xa-append-fast (xa-be-leaf-stc-meta-cases)
                         (xa-append-fast (xa-be-leaf-stc-replay-cases)
@@ -1649,7 +1651,7 @@
                                                                   (xa-append-fast (xa-be-leaf-stc-w4e-rw-cases)
                                                                     (xa-append-fast (xa-be-leaf-stc-w4e-mir-cases)
                                                                       (xa-append-fast (xa-be-leaf-stc-pre-bail-vec-cases) (xa-append-fast (xa-be-leaf-stc-splice-hardening-cases) (xa-append-fast (xa-be-leaf-stc-splice-guard-cases) (xa-append-fast (xa-be-leaf-stc-vec-hardening-cases) (xa-append-fast (xa-be-leaf-stc-w4g-rw-cases) (xa-append-fast (xa-be-leaf-stc-w4g-unify-cases) (xa-append-fast (xa-be-leaf-stc-w4g-edge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-budget-cases) (xa-append-fast (xa-be-leaf-stc-w4g-forge-cases) (xa-append-fast (xa-be-leaf-stc-w4g-retry-cases) (xa-append-fast (xa-be-leaf-stc-w4g-tier-cases) (xa-append-fast (xa-be-leaf-stc-w4j-u64rd-cases) (xa-append-fast (xa-be-leaf-stc-w4j-rot-cases) (xa-append-fast (xa-be-leaf-stc-w4j-r16-cases) (xa-append-fast (xa-be-leaf-stc-w4j-fwd-cases) (xa-append-fast (xa-be-leaf-stc-vec4-cases) (xa-append-fast (xa-be-leaf-stc-vec4-extra-cases) (xa-append-fast (xa-be-leaf-stc-jchain-cases) (xa-append-fast (xa-be-leaf-stc-r11i-shr-cases) (xa-append-fast (xa-be-leaf-stc-r11i-bounds-cases) (xa-be-leaf-stc-r11i-extra-cases))))))))))))))))))))))))))))))))))))))))))))))
-                    0))))
+                    )) 0))))
 
 ;; Wave G2-6 selftests: 1-hop structural Z + R10s/R16 shift-free pkt-parse, raw-i32-u/raw-u32-u/raw-i64-61 carriers &
 ;; R12 unsigned-imm compare descaling, v.shufb/v.unpcklq AIR verification, and 8-wide AVX2 i32 loop vectorizer positives
