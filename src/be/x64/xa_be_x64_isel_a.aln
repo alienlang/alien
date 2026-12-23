@@ -1618,6 +1618,7 @@
       ((148 287 384 385 386 392) (cond ((or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
       ((388 391) (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read 'none))
       ((196 197 210) (if (or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read 'none))
+      (419 (if (xa-op419-uses-gpr-p ins 11) 'read 'none))
       (211 (if (or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read 'none))
       ((40 42 44 120 187 246 247)
        (cond ((or (fx= (nth 2 ins) 11) (fx= (nth 3 ins) 11)) 'read) ((fx= (nth 1 ins) 11) 'kill) (t 'none)))
@@ -2764,7 +2765,7 @@
           (and (fx>= op 366) (fx<= op 383))
           (fx= op 387)
           (and (fx>= op 393) (fx<= op 395))
-          (and (fx>= op 398) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409))))))
+          (and (fx>= op 398) (fx<= op 404)) (and (fx>= op 406) (fx<= op 409)) (fx= op 419)))))
 ;; True when MIR instruction `ins` is VEX.128 `vmovdqu` base+disp (`(81 xmm base disp 1)` or `(151 base disp xmm 1)`).
 (def- xa-be-x64-wc-vex128-mem-p (ins) -> bool (and (pairp ins) (or (fx= (car ins) 81) (fx= (car ins) 151)) (pairp (cdr (cdr (cdr (cdr ins))))) (equal (nth 4 ins) 1)))
 ;; True when MIR instruction `ins` is a legacy (non-VEX) SSE instruction touching `xmm` state (triggers AVX-SSE stall if upper lanes are dirty).

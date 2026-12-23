@@ -1485,6 +1485,7 @@
              ((2 23 24 25 26 27 28 29 30 37 38 56 69 77 78 135 139 143 163 189 211 245 261 388 405) (not (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (xa-be-x64-lr-gpr-p (nth 2 ins)))))
              ((3 39 72 73 74 136 144 146 147) (not (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (xa-be-x64-lr-gpr-p (nth 3 ins)))))
              ((76 145 196 197 210) (not (and (xa-be-x64-lr-gpr-p (nth 2 ins)) (xa-be-x64-lr-gpr-p (nth 3 ins)))))
+             (419 (not (and (xa-be-x64-lr-gpr-p (nth 3 ins)) (or (fx< (nth 4 ins) 0) (xa-be-x64-lr-gpr-p (nth 4 ins))))))
              ((40 41 42 43 44 45 120 148 187 188 190 246 247 248 389) (not (and (xa-be-x64-lr-gpr-p (nth 1 ins)) (xa-be-x64-lr-gpr-p (nth 2 ins)) (xa-be-x64-lr-gpr-p (nth 3 ins)))))
              (else t)))
          (xa-be-x64-lr-fn-ok r1 gc-lo safe-min nil))
