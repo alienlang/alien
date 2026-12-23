@@ -37,6 +37,7 @@
           infonce-in-batch-loss symmetric-infonce-loss topk-dot-retrieve
           roc-auc-checked roc-auc pr-auc expected-calibration-error
           ndcg-at-k mrr-at-k recall-at-k)
+  (import common_util :as _cu)
 
   ;; Configuration for Multi-gate Mixture-of-Experts (Ma et al., KDD 2018).
   (struct MmoeCfg
@@ -108,10 +109,6 @@
   ;; Computes standard fan-in initialization standard deviation 1 / sqrt(in-dim).
   (def- fan-in-std ((in-dim i64)) -> f64
     (minit/fan-in-std in-dim))
-
-  ;; Returns the element at zero-based index idx in a list of i64.
-  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
-    (if (fx= idx 0) (car xs) (nth-i64 (cdr xs) (fx- idx 1))))
 
   ;; Returns the final element of a non-empty list of i64.
   (def- last-i64 ((xs (list i64))) -> i64
@@ -279,7 +276,7 @@
       (cond
         ((not (fx= (ten/tensor-rank x) 2))
          (error "mmoe-forward: input x must have rank 2 (B, in-dim)"))
-        ((not (fx= (nth-i64 (ten/tensor-shape x) 1) (mmoecfg-in-dim cfg)))
+        ((not (fx= (_cu/nth-i64 (ten/tensor-shape x) 1) (mmoecfg-in-dim cfg)))
          (error "mmoe-forward: input feature dim must match mmoecfg-in-dim"))
         (t
          (let* ((n-exp-layers (len (mmoecfg-expert-hidden-dims cfg)))
@@ -460,7 +457,7 @@
       (cond
         ((not (fx= (ten/tensor-rank x) 2))
          (error "ple-forward: input x must have rank 2 (B, in-dim)"))
-        ((not (fx= (nth-i64 (ten/tensor-shape x) 1) (plecfg-in-dim cfg)))
+        ((not (fx= (_cu/nth-i64 (ten/tensor-shape x) 1) (plecfg-in-dim cfg)))
          (error "ple-forward: input feature dim must match plecfg-in-dim"))
         (t
          (let* ((init-tasks (repeat-tensor x (plecfg-num-tasks cfg) '()))
@@ -565,7 +562,7 @@
       (cond
         ((not (fx= (ten/tensor-rank x) 2))
          (error "dcnv2-forward: input x must have rank 2 (B, in-dim)"))
-        ((not (fx= (nth-i64 (ten/tensor-shape x) 1) (dcnv2cfg-in-dim cfg)))
+        ((not (fx= (_cu/nth-i64 (ten/tensor-shape x) 1) (dcnv2cfg-in-dim cfg)))
          (error "dcnv2-forward: input feature dim must match dcnv2cfg-in-dim"))
         (t
          (let* ((x-cross (dcnv2-cross-stack-loop params 0 (dcnv2cfg-num-cross-layers cfg) x x))
@@ -632,9 +629,9 @@
          (error "senet-forward: act must be 'relu or 'sigmoid"))
         ((not (fx= (ten/tensor-rank fields-3d) 3))
          (error "senet-forward: fields-3d must have rank 3 (B, F, D)"))
-        ((not (fx= (nth-i64 sh 1) (senetcfg-num-fields cfg)))
+        ((not (fx= (_cu/nth-i64 sh 1) (senetcfg-num-fields cfg)))
          (error "senet-forward: dim 1 must match senetcfg-num-fields"))
-        ((not (fx= (nth-i64 sh 2) (senetcfg-emb-dim cfg)))
+        ((not (fx= (_cu/nth-i64 sh 2) (senetcfg-emb-dim cfg)))
          (error "senet-forward: dim 2 must match senetcfg-emb-dim"))
         (t
          (let* ((w1 (param-get params "w1"))
@@ -688,7 +685,7 @@
          (cond
            ((not (fx= (ten/tensor-rank ,x) 2))
             (recsys-model-error ,(cat who ": " x-name " must have rank 2 (B, " side "-in-dim)")))
-           ((not (fx= (nth-i64 (ten/tensor-shape ,x) 1) ,in-dim))
+           ((not (fx= (_cu/nth-i64 (ten/tensor-shape ,x) 1) ,in-dim))
             (recsys-model-error ,(cat who ": input dim must match " side "-in-dim")))
            (t
             (let* ((n-layers (fx+ (len ,hidden-dims) 1))
@@ -730,7 +727,7 @@
          (error (cat who ": q-embs and i-embs must have rank 2 (B, D)")))
         ((not (equal qsh ish))
          (error (cat who ": q-embs and i-embs shapes must match")))
-        ((or (fx<= (car qsh) 0) (fx<= (nth-i64 qsh 1) 0))
+        ((or (fx<= (car qsh) 0) (fx<= (_cu/nth-i64 qsh 1) 0))
          (error (cat who ": batch size and embedding dim must be positive")))
         ((or (not (float-dtype-p dt)) (not (eq dt (ten/tensor-dtype i-embs))))
          (error (cat who ": q-embs and i-embs must have matching floating-point dtype")))
@@ -906,7 +903,7 @@
          (error "topk-dot-retrieve: query-embs and corpus-embs must have rank 2"))
         ((or (not (float-dtype-p dt)) (not (eq dt (ten/tensor-dtype corpus-embs))))
          (error "topk-dot-retrieve: query-embs and corpus-embs must have matching float dtype"))
-        ((not (fx= (nth-i64 qsh 1) (nth-i64 csh 1)))
+        ((not (fx= (_cu/nth-i64 qsh 1) (_cu/nth-i64 csh 1)))
          (error "topk-dot-retrieve: embedding dimensions must match"))
         ((fx< k 0)
          (error "topk-dot-retrieve: k must be non-negative"))

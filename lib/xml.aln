@@ -8,6 +8,7 @@
     xml-kind xml-name xml-content xml-text xml-attr xml-attrs xml-children xml-find-all xml-find-path xml-equal?)
   (import result :as res)
   (import json_scan :as utf8)
+  (import internal_util :as _iu)
 
   ;; Generates a 256-byte RO-data lookup table for XML ASCII name classification:
   ;; 0 = NameChar (- . 0-9), 1 = NCNameStart (A-Z a-z _), 2 = ':' (58), 3 = invalid ASCII, 4 = non-ASCII (>=128).
@@ -103,21 +104,6 @@
   (def- scalar-tail ((s str) (i i64) (end i64) (cp i64)) -> i64
     (if (fx= i end) cp
       (scalar-tail s (fx+ i 1) end (fxor (fxshl cp 6) (fxand (byte s i) 63)))))
-  ;; Appends UTF-8 bytes of a checked XML Char directly onto sb without intermediate string allocations.
-  (def- push-utf8! ((sb !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! sb cp))
-      ((fx< cp 2048)
-       (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
-      ((fx< cp 65536)
-       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
-              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! sb2 (fxor 128 (fxand cp 63)))))
-      (t
-       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))))
-              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 12) 63))))
-              ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! sb3 (fxor 128 (fxand cp 63)))))))
   ;; Match NameStartChar from XML 1.0 Fifth Edition, including supplementary planes through EFFFF.
   (def- name-start? ((cp i64)) -> bool
     (or (fx= cp 58) (fx= cp 95) (and (fx>= cp 65) (fx<= cp 90)) (and (fx>= cp 97) (fx<= cp 122))
@@ -465,10 +451,10 @@
                     (let ((hex? (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 120))))
                       (bind (cp nx) (if hex? (char-ref-hex s (fx+ p 2) (fx+ p 2) n 0) (char-ref-dec s (fx+ p 1) (fx+ p 1) n 0))
                         (if (fx< cp 0) (values nil "xml: invalid character reference" 0)
-                          (read-text-rewritten s nx n (plain-end-text-short s nx n) (push-utf8! out1 cp))))))
+                          (read-text-rewritten s nx n (plain-end-text-short s nx n) (_iu/push-utf8! out1 cp))))))
                    (t (bind (cp msg nx) (reference s p n)
                         (if (fx< cp 0) (values nil msg 0)
-                          (read-text-rewritten s nx n (plain-end-text-short s nx n) (push-utf8! out1 cp)))))))))
+                          (read-text-rewritten s nx n (plain-end-text-short s nx n) (_iu/push-utf8! out1 cp)))))))))
            (let ((nx (if (and (fx< (fx+ stop 1) n) (fx= (byte s (fx+ stop 1)) 10)) (fx+ stop 2) (fx+ stop 1))))
              (read-text-rewritten s nx n (plain-end-text-short s nx n) (strbuf-push-byte! out1 10))))))))
 
@@ -483,7 +469,7 @@
               ((and (fx= b 38) (fx>= mode 0))
                (bind (cp msg nxt) (reference s (fx+ stop 1) n)
                  (if (fx< cp 0) (values nil msg 0)
-                   (read-rewritten s nxt n mode (plain-end s nxt n mode) (push-utf8! out1 cp)))))
+                   (read-rewritten s nxt n mode (plain-end s nxt n mode) (_iu/push-utf8! out1 cp)))))
               ((fx= b 13)
                (let ((nxt (if (and (fx< (fx+ stop 1) n) (fx= (byte s (fx+ stop 1)) 10)) (fx+ stop 2) (fx+ stop 1))))
                  (read-rewritten s nxt n mode (plain-end s nxt n mode)

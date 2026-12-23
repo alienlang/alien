@@ -236,22 +236,14 @@
       ((byte-in? s i n 48 57) (digit-run s (fx+ i 1) n))
       (t i)))
 
-  ;; Value 0..15 of a hexadecimal digit byte, or -1.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((digit? b) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      (t -1)))
-
   ;; Value of the four hex digits at i, or -1.
   (def- hex4 ((s str) (i i64) (n i64)) -> i64
     (if (fx> (fx+ i 4) n)
       -1
-      (let ((a (hex-val (byte s i)))
-            (b (hex-val (byte s (fx+ i 1))))
-            (c (hex-val (byte s (fx+ i 2))))
-            (e (hex-val (byte s (fx+ i 3)))))
+      (let ((a (_cu/hex-val (byte s i)))
+            (b (_cu/hex-val (byte s (fx+ i 1))))
+            (c (_cu/hex-val (byte s (fx+ i 2))))
+            (e (_cu/hex-val (byte s (fx+ i 3)))))
         (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< e 0)) -1 (fx+ (fx* a 4096) (fx+ (fx* b 256) (fx+ (fx* c 16) e)))))))
 
   ;; UTF-8 encoding of a Unicode scalar value.

@@ -23,6 +23,7 @@
           plan-consume-donated plan-check-use plan-check-use-tree
           analyze-donation-ast pytree-list
           with-donated-pytree)
+  (import internal_util :as _iu)
 
   ;; Structural descriptor for a nested PyTree enabling exact leaf reconstruction.
   (struct PyTreeDef
@@ -52,13 +53,6 @@
   ;; Wraps error code and message in a structured err result pair.
   (def- err-code ((code sym) (msg str)) -> (pair sym any)
     (cons 'err (cons code msg)))
-
-  ;; Returns t iff xs is a proper nil-terminated list.
-  (def- proper-list-p ((xs any)) -> bool
-    (cond
-      ((null xs) t)
-      ((pairp xs) (proper-list-p (cdr xs)))
-      (t nil)))
 
   ;; Joins a parent PyTree path prefix and a child segment with "/".
   (def- join-path ((prefix str) (seg str)) -> str
@@ -154,7 +148,7 @@
                        (stk1 (push-flat-vec x (fx- n 1) path (cons (list 'fin-vec n) rest))))
                   (flatten-worklist stk1 vals leaves)))
                ((pairp x)
-                (if (proper-list-p x)
+                (if (_iu/proper-list-p x)
                   (let* ((n (length x))
                          (stk1 (push-flat-list-rev (reverse x) (fx- n 1) path (cons (list 'fin-list n) rest))))
                     (flatten-worklist stk1 vals leaves))
@@ -236,7 +230,7 @@
                 (let ((keys (pytreedef-aux td))
                       (cs (pytreedef-children td)))
                   (cond
-                    ((not (proper-list-p keys))
+                    ((not (_iu/proper-list-p keys))
                      (cons 'err "pytree-unflatten: map keys must be a list"))
                     ((not (fx= (length keys) (length cs)))
                      (cons 'err "pytree-unflatten: map key/child count mismatch"))

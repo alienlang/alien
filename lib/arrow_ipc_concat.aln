@@ -8,15 +8,7 @@
   (import result :as r)
   (import arrow_ipc_meta :as m)
   (import arrow_ipc_read :as rd)
-
-  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs) body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
+  (import macros :only (let-result))
 
   ;; A range [lo, hi) of an array.
   (struct Rng (a m/Array) (lo i64) (hi i64))
@@ -241,7 +233,7 @@
               (t (r/Err "arrow: cannot concatenate incompatible dictionaries"))))))
 
   ;; Validates a concatenated array.
-  (def- finish ((a m/Array)) -> (r/Result m/Array str) (ok-let ((_ok (rd/validate-array a))) (r/Ok a)))
+  (def- finish ((a m/Array)) -> (r/Result m/Array str) (let-result ((_ok (rd/validate-array a))) (r/Ok a)))
 
   ;; Concatenates fixed-width values (w bytes each, possibly 0) or dictionary indices, refusing data past the cap.
   (def- concat-fixed ((rs (list Rng)) (ty m/DType) (n i64) (w i64) (d (? m/Dict))) -> (r/Result m/Array str)
@@ -342,7 +334,7 @@
   (def- validate-chunks ((cs (vec m/Array)) (i i64)) -> (r/Result bool str)
     (if (fx>= i (len cs))
       (r/Ok t)
-      (ok-let ((_ok (rd/validate-tree (at cs i) 0))) (validate-chunks cs (fx+ i 1)))))
+      (let-result ((_ok (rd/validate-tree (at cs i) 0))) (validate-chunks cs (fx+ i 1)))))
 
   ;; Whole-chunk ranges.
   (def- chunk-ranges ((cs (vec m/Array)) (i i64) (acc (list Rng))) -> (list Rng)
@@ -352,7 +344,7 @@
   (def concat-chunks ((cs (vec m/Array))) -> (r/Result m/Array str)
     (if (fx= (len cs) 0)
       (r/Err "arrow: dictionary without values")
-      (ok-let ((_ok (validate-chunks cs 0)))
+      (let-result ((_ok (validate-chunks cs 0)))
         (if (fx= (len cs) 1)
           (r/Ok (at cs 0))
           (concat-loop nil (chunk-ranges cs (fx- (len cs) 1) nil) 0 nil nil))))))

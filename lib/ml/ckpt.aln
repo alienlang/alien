@@ -20,6 +20,7 @@
           safetensors-load
           ckpt-save-resumable
           ckpt-load-resumable)
+  (import common_util :as _cu)
 
   ;; ---------------------------------------------------------------------------
   ;; Constants and result helpers
@@ -59,14 +60,6 @@
       pos
       (bytes-skip-ws raw pos)))
 
-  ;; Converts an ASCII hex digit byte to 0..15, or -1 if invalid.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx+ 10 (fx- b 65)))
-      ((and (fx>= b 97) (fx<= b 102)) (fx+ 10 (fx- b 97)))
-      (t -1)))
-
   ;; Returns t iff v is an exact integer (not f64).
   (def- exact-int-p ((v any)) -> bool
     (and (numberp v) (not (f64p v))))
@@ -98,10 +91,10 @@
   (def- parse-hex4 ((raw str) (pos i64) (n i64)) -> i64
     (if (fx> (fx+ pos 4) n)
       -1
-      (let* ((h0 (hex-val (byte raw pos)))
-             (h1 (hex-val (byte raw (fx+ pos 1))))
-             (h2 (hex-val (byte raw (fx+ pos 2))))
-             (h3 (hex-val (byte raw (fx+ pos 3)))))
+      (let* ((h0 (_cu/hex-val (byte raw pos)))
+             (h1 (_cu/hex-val (byte raw (fx+ pos 1))))
+             (h2 (_cu/hex-val (byte raw (fx+ pos 2))))
+             (h3 (_cu/hex-val (byte raw (fx+ pos 3)))))
         (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0))
           -1
           (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))))

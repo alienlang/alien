@@ -12,6 +12,7 @@
   (import raster_math :as m)
   (import raster_path :as rp)
   (import raster_scan :as sc)
+  (import common_util :as _cu)
 
   ;; Parsed SVG paint attribute value.
   (data SvgPaint
@@ -46,17 +47,9 @@
         (skip-ws s (fx+ p 1) n)
         p)))
 
-  ;; Converts one ASCII hex digit byte to 0..15, or -1 if invalid.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      (t -1)))
-
   ;; Decodes two hex characters at s[i..i+2) into 0..255, or -1 if invalid.
   (def- hex2 ((s str) (i i64)) -> i64
-    (let ((h (hex-val (byte s i))) (l (hex-val (byte s (fx+ i 1)))))
+    (let ((h (_cu/hex-val (byte s i))) (l (_cu/hex-val (byte s (fx+ i 1)))))
       (if (or (fx< h 0) (fx< l 0)) -1 (fxor (fxshl h 4) l))))
 
   ;; Parses #RGB, #RGBA, #RRGGBB, or #RRGGBBAA directly from s[a..b) into Color or nil (zero allocations).
@@ -64,12 +57,12 @@
     (let ((n (fx- b a)))
       (cond
         ((fx= n 4)
-         (let ((r (hex-val (byte s (fx+ a 1)))) (g (hex-val (byte s (fx+ a 2)))) (b0 (hex-val (byte s (fx+ a 3)))))
+         (let ((r (_cu/hex-val (byte s (fx+ a 1)))) (g (_cu/hex-val (byte s (fx+ a 2)))) (b0 (_cu/hex-val (byte s (fx+ a 3)))))
            (if (or (fx< r 0) (fx< g 0) (fx< b0 0)) nil
              (sc/rgba (fx* r 17) (fx* g 17) (fx* b0 17) 255))))
         ((fx= n 5)
-         (let ((r (hex-val (byte s (fx+ a 1)))) (g (hex-val (byte s (fx+ a 2))))
-               (b0 (hex-val (byte s (fx+ a 3)))) (al (hex-val (byte s (fx+ a 4)))))
+         (let ((r (_cu/hex-val (byte s (fx+ a 1)))) (g (_cu/hex-val (byte s (fx+ a 2))))
+               (b0 (_cu/hex-val (byte s (fx+ a 3)))) (al (_cu/hex-val (byte s (fx+ a 4)))))
            (if (or (fx< r 0) (fx< g 0) (fx< b0 0) (fx< al 0)) nil
              (sc/rgba (fx* r 17) (fx* g 17) (fx* b0 17) (fx* al 17)))))
         ((fx= n 7)

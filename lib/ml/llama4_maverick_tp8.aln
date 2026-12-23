@@ -47,6 +47,7 @@
           L4Engine l4engine-max-batch l4engine-max-ctx l4engine-kv-bytes l4engine-gid l4engine-logits
           l4-engine-new! l4-engine-new-ex! l4-engine-route-rec l4-engine-free! l4-decode-step! l4-prefill! l4-start!
           l4-generate! l4-bench-preseed! l4-prefill-logits! l4-engine-new-opts! l4-engine-turbo-p)
+  (import internal_util :as _iu)
 
   ;; --- Helpers ---
 
@@ -150,20 +151,11 @@
     (rank i64) (world i64) (pg i64) (hl i64) (h0 i64) (kvl i64) (kv0 i64)
     (etp i64) (el i64) (e0 i64) (il i64) (i0 i64) (sl i64) (s0 i64) (fl i64) (f0 i64) (vl i64) (v0 i64))
 
-  ;; Largest expert-TP width t <= tmax (halving) that divides the ranks, keeps the slice a multiple of 128 and leaves
-  ;; a whole number of experts per group.
-  (def- moe-tp ((mf i64) (ne i64) (world i64) (t i64)) -> i64
-    (cond ((fx<= t 1) 1)
-          ((and (fx= (fxmod world t) 0) (fx= (fxmod mf t) 0) (fx= (fxmod (fx/ mf t) 128) 0)
-                (fx= (fxmod ne (fx/ world t)) 0))
-           t)
-          (t (moe-tp mf ne world (fx/ t 2)))))
-
   ;; Plans rank `rank` of `world` on group pg with an expert-TP width of at most etp-max (0: up to world, 1: pure EP):
   ;; (ok . L4Shard) or (err . why).
   (def l4-shard ((c L4Config) (rank i64) (world i64) (pg i64) (etp-max i64)) -> (pair sym any)
     (let* ((nh (l4config-n-heads c)) (nkv (l4config-n-kv c)) (ne (l4config-n-experts c)) (mf (l4config-ffn c))
-           (t (moe-tp mf ne world (if (fx> etp-max 0) etp-max world)))
+           (t (_iu/moe-tp mf ne world (if (fx> etp-max 0) etp-max world)))
            (g (fx/ world t)) (el (fx/ ne g)) (il (fx/ mf t))
            (sl (fx/ mf world)) (fl (fx/ (l4config-ffn-mlp c) world)) (vl (fx/ (l4config-vocab c) world)))
       (cond

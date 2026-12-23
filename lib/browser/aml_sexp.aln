@@ -9,6 +9,7 @@
   (import common_util :as _cu)
   (import unicode_utf8 :as uc)
   (import browser.limits :as lim)
+  (import internal_util :as _iu)
 
   ;; Zero-interning S-expression node ADT: atoms/keywords/colors/units are plain strings (never symbols).
   (data SxVal
@@ -58,23 +59,6 @@
           ((fx= b 59) (skip-ws-cmt s (skip-to-eol s (fx+ i 1) n) n))
           (t i)))))
 
-  ;; Push a UTF-8 encoded Unicode scalar value into !strbuf.
-  (def- push-utf8-cp! ((sb !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx<= cp 127) (strbuf-push-byte! sb cp))
-      ((fx<= cp 2047)
-       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))))
-         (strbuf-push-byte! sb1 (fxor 128 (fxand cp 63)))))
-      ((fx<= cp 65535)
-       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))))
-              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! sb2 (fxor 128 (fxand cp 63)))))
-      (t
-       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))))
-              ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxor 128 (fxand (fxshr cp 12) 63))))
-              ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxor 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! sb3 (fxor 128 (fxand cp 63)))))))
-
   ;; Parse \u{HEX} escape starting at first hex digit after '{'; returns Ok((pair cp next-pos)).
   (def- parse-u-escape ((s str) (i i64) (n i64) (acc i64) (cnt i64)) -> (res/Result (pair i64 i64) str)
     (if (fx>= i n)
@@ -114,7 +98,7 @@
                      ((res/Ok pr)
                       (let* ((cp (car pr))
                              (cw (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4))))
-                        (read-str-loop s (cdr pr) n (push-utf8-cp! sb cp) (fx+ out-len cw) max-len)))))
+                        (read-str-loop s (cdr pr) n (_iu/push-utf8! sb cp) (fx+ out-len cw) max-len)))))
                   (t (res/Err "ERR_SYNTAX: unsupported string escape"))))))
            (t (read-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b) (fx+ out-len 1) max-len)))))))
 

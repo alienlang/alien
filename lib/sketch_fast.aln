@@ -8,10 +8,7 @@
           cms-add-range-fast cms-add-batch-i32-fast cms-sum-range-fast
           bloom-to-u8 bloom-from-u8 bloom-to-i64 bloom-from-i64 bloom-union
           bloom-keys-u8-run bloom-add7-i64-fast bloom-qry-i64-run)
-
-  ;; Narrow a fixnum-safe u64 result (< 2^60) to i64 so tag0 elides the branch.
-  (defmacro u64->fx (x)
-    `(let ((uf--x ,x)) (if (fixnump uf--x) uf--x 0)))
+  (import internal_util :only (u64->fx))
 
   ;; Precompute the MurmurHash64A 8-byte seeded state from 32-bit seed limbs.
   (defmacro mm-seed (sl sh)

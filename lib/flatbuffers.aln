@@ -11,15 +11,7 @@
           Fb FbTable FbString FbVec FbRefs Slot Inline Ref
           u8-slot bool-slot i16-slot i32-slot i64-slot struct-slot ref-slot union-slots table-obj string-obj vec-i64 vec-i32
           vec-raw refs-obj finish finish-limit)
-
-  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs) body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
+  (import macros :only (let-result))
 
   ;; ---------------------------------------------------------------------------
   ;; Reader
@@ -207,7 +199,7 @@
   (def get-table ((t0 Table) (id i64)) -> (r/Result (? Table) str)
     (let ((p (ref-at t0 id)))
       (cond ((fx= p 0) (r/Ok nil)) ((fx< p 0) (r/Err "fb: table reference out of bounds"))
-            (t (ok-let ((x (table-at (table-src t0) (table-lo t0) (table-hi t0) p))) (r/Ok x))))))
+            (t (let-result ((x (table-at (table-src t0) (table-lo t0) (table-hi t0) p))) (r/Ok x))))))
 
   ;; Validates a vector header at p for elements of positive width bytes.
   (def- vector-at ((s str) (lo i64) (hi i64) (p i64) (width i64)) -> (r/Result Span str)
@@ -232,7 +224,7 @@
   (def get-string-capped ((t0 Table) (id i64) (cap i64)) -> (r/Result (? str) str)
     (let ((p (ref-at t0 id)))
       (cond ((fx= p 0) (r/Ok nil)) ((fx< p 0) (r/Err "fb: string reference out of bounds"))
-            (t (ok-let ((x (string-at (table-src t0) (table-lo t0) (table-hi t0) p (if (fx> cap 67108864) 67108864 cap)))) (r/Ok x))))))
+            (t (let-result ((x (string-at (table-src t0) (table-lo t0) (table-hi t0) p (if (fx> cap 67108864) 67108864 cap)))) (r/Ok x))))))
 
   ;; A string field (at most the 64 MiB string limit), nil when absent.
   (def get-string ((t0 Table) (id i64)) -> (r/Result (? str) str) (get-string-capped t0 id 67108864))
@@ -252,7 +244,7 @@
     (cond
       ((not (table-raw-ok? t0)) (r/Err "fb: invalid table"))
       ((or (fx< id 0) (fx>= id (fxshr (fx- (table-vtlen t0) 4) 1))) (r/Ok (cons 0 nil)))
-      (t (ok-let ((ty (get-u8 t0 id 0)) (v (get-table t0 (fx+ id 1))))
+      (t (let-result ((ty (get-u8 t0 id 0)) (v (get-table t0 (fx+ id 1))))
            (cond ((and (fx= ty 0) (not (null v))) (r/Err "fb: union value without a type"))
                  ((and (fx> ty 0) (null v)) (r/Err "fb: union type without a value"))
                  (t (r/Ok (cons ty v))))))))
