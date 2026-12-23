@@ -156,9 +156,11 @@
                       ((null prep) (xa-comp-tmpl-index-fast (xa-air-m4b-tmpl-texts) (xa-cmod-o2-p cmod0b)))
                       (t (at prep 5))))
          (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod-sel uses-jit-p bclo-refs0 has-quos-p bclo-tbl index prep1 compact-p))
-         (host-crp-p (and uses-jit-p (xa-comp-rt-host-crp-enabled-p cmod0b)))
+         (host-p (xa-comp-rt-host-crp-enabled-p cmod0b))
+         (host-crp-p (and uses-jit-p host-p))
+         (host-fexp-p (and host-p (or uses-jit-p (xa-sb-has-p "rt_find_export" (nth 4 raw)))))
          (rt-data (if host-crp-p (xa-append-fast (xa-comp-rt-host-crp-data) (nth 0 raw)) (nth 0 raw)))
-         (rt-rforms (if host-crp-p (xa-comp-rt-drop-rform (nth 1 raw) "rt_w1s_compile_run_p" nil) (nth 1 raw)))
+         (rt-rforms (if (or host-crp-p host-fexp-p) (xa-comp-rt-drop-host-rforms (nth 1 raw) host-crp-p host-fexp-p) (nth 1 raw)))
          (rt-fn-lbl-map (nth 3 raw))
          (rt-kept (if uses-jit-p nil (nth 4 raw)))
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0b)))
@@ -174,8 +176,8 @@
          (sst1 (if (null stub-ir) sst1a (xa-stream-add-ir stub-ir 4194304 sst1a)))
          (rpr0 (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) (if uses-jit-p nil bclo-tbl)
                  rt-data rt-fn-lbl-map nil cmod0b sst1 index))
-         (rpr (if host-crp-p
-                (let ((hc (xa-comp-rt-host-crp-emit-x64 (nth 0 rpr0) (nth 1 rpr0) nil 4194304)))
+         (rpr (if (or host-crp-p host-fexp-p)
+                (let ((hc (xa-comp-rt-host-emit-x64-opts host-crp-p host-fexp-p (nth 0 rpr0) (nth 1 rpr0) nil 4194304)))
                   (list (nth 0 hc) (nth 1 hc) (nth 2 rpr0)))
                 rpr0))
          (cmod0d (nth 0 rpr))
@@ -304,13 +306,16 @@
 (def- xa-air-m4b-mod-init-roots (lfuncs mod-data)
   (xa-air-rt-scan-mod-data-roots mod-data t
     (if (xa-air-rt-scan-fns-immf-p lfuncs) (list "rt_b_f64") nil)))
+;; Build M4b runtime `.data` shaken directly by pre-collected `code-live` and `udata` using a pre-built `bclo-tbl`.
+(def- xa-air-m4b-rt-data-from-code-live (bclo-refs jit-syms uses-jit-p code-live udata bclo-tbl)
+  (xa-air-m4b-rt-data-shaken-tbl bclo-refs jit-syms
+    (if uses-jit-p nil (xa-air-m4b-collect-udata-lbls udata code-live))
+    bclo-tbl))
 ;; Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` using a pre-built `bclo-tbl`.
 (def- xa-air-m4b-rt-data-for-live-tbl (bclo-refs jit-syms uses-jit-p sst udata bclo-tbl)
-  (let ((live (if uses-jit-p
-                nil
-                (xa-air-m4b-collect-udata-lbls udata
-                  (xa-air-m4b-collect-codeacc-lbls (nth 2 sst) (map))))))
-    (xa-air-m4b-rt-data-shaken-tbl bclo-refs jit-syms live bclo-tbl)))
+  (xa-air-m4b-rt-data-from-code-live bclo-refs jit-syms uses-jit-p
+    (if uses-jit-p nil (xa-air-m4b-collect-codeacc-lbls (nth 2 sst) (map)))
+    udata bclo-tbl))
 ;; True when any instruction in `fns` produces a boxed `"val"` from `(h.const/l.const (imm-f ...))`.
 (def- xa-air-m4b-fns-boxed-immf-p (fns (b i64) (i i64))
   (if (null fns)
@@ -321,10 +326,15 @@
         (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (ni (vec-len iv)))
           (if (fx>= i ni)
             (xa-air-m4b-fns-boxed-immf-p fns (fx+ b 1) 0)
-            (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
-              (if (and (or (equal op "h.const") (equal op "l.const"))
-                       (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-f)
-                       (or (equal op "h.const") (and (pairp ds) (equal (str (nth 1 (car ds))) "val"))))
+            (let* ((ins (vec-ref iv i)) (op0 (xa-air-inst-op ins))
+                   (is-hc (or (eq op0 'h.const) (and (stringp op0) (equal op0 "h.const"))))
+                   (is-lc (and (not is-hc) (or (eq op0 'l.const) (and (stringp op0) (equal op0 "l.const"))))))
+              (if (and (or is-hc is-lc)
+                       (let ((as (xa-air-inst-args ins)))
+                         (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-f)))
+                       (or is-hc
+                           (let ((ds (xa-air-inst-dsts ins)))
+                             (and (pairp ds) (let ((ty (nth 1 (car ds)))) (or (eq ty 'val) (equal (str ty) "val")))))))
                 t
                 (xa-air-m4b-fns-boxed-immf-p fns b (fx+ i 1))))))))))
 ;; Augment read-only `cmod-sel` with a static-f64 sentinel when `lfuncs` has boxed `imm-f` constants before Stage 3.
@@ -641,7 +651,7 @@
          (host-crp-p (nth 2 task))
          (rt-fast (xa-comp-rt-full-fast-otel (xa-cmod-otel-p mod1b)))
          (rt-data (if host-crp-p (xa-append-fast (xa-comp-rt-host-crp-data) (nth 0 rt-fast)) (nth 0 rt-fast)))
-         (rt-rforms (if host-crp-p (xa-comp-rt-drop-rform (nth 1 rt-fast) "rt_w1s_compile_run_p" nil) (nth 1 rt-fast)))
+         (rt-rforms (if host-crp-p (xa-comp-rt-drop-host-rforms (nth 1 rt-fast) t t) (nth 1 rt-fast)))
          (rt-fn-lbl-map (nth 3 rt-fast))
          (m0a (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
                 :symord nil :strord nil :bigord nil :quos nil :data nil))
@@ -657,7 +667,7 @@
                         (target (xa-air-ra-target-x64)))
                    (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms rt-rforms nil) "x86-64" sigs nil full-lbl-map rt-dm m0
                      (xa-stream-new 0 nil) nil target nil tmpl))))
-         (res (if host-crp-p (xa-comp-rt-host-crp-emit-x64 (nth 0 res0) (nth 1 res0) (nth 2 res0) 0) res0))
+         (res (if host-crp-p (xa-comp-rt-host-emit-x64-opts t t (nth 0 res0) (nth 1 res0) (nth 2 res0) 0) res0))
          (mf (nth 0 res))
          (csst (nth 1 res))
          (cpos0 (car csst))
@@ -1062,24 +1072,11 @@
                   (bclo-refs-f (if uses-jit-p
                                  bclo-refs
                                  (xa-air-m4b-merge-bclos bclo-refs (xa-air-m4b-cmod-bclos-tbl modf bclo-tbl))))
-                  (xclo-live (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata modf)
-                               (xa-air-m4b-collect-codeacc-lbls (nth 2 sstf) (map))))
+                  (code-live (xa-air-m4b-collect-codeacc-lbls (nth 2 sstf) (map)))
+                  (xclo-live (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata modf) code-live))
                   (udata (xa-air-m4b-user-data-qs-live modf (nth 2 iq) xclo-live))
-                  (rtdata (xa-air-m4b-rt-data-for-live-tbl bclo-refs-f jit-syms uses-jit-p sstf udata bclo-tbl)))
+                  (rtdata (xa-air-m4b-rt-data-from-code-live bclo-refs-f jit-syms uses-jit-p code-live udata bclo-tbl)))
              (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))))))))
-;; The candidates of `cands` the private screen picked (plan count >= 1).
-(def- xa-air-m4b-inline-private-cands (names cands plan acc)
-  (cond
-    ((null names) acc)
-    ((fx> (get plan (car names)) 0)
-     (xa-air-m4b-inline-private-cands (cdr names) cands plan (put acc (car names) (get cands (car names)))))
-    (t (xa-air-m4b-inline-private-cands (cdr names) cands plan acc))))
-;; The private names (plan entry >= 0) among `names`: only those may be dropped once nothing references them.
-(def- xa-air-m4b-inline-shakeable (names plan acc)
-  (cond
-    ((null names) acc)
-    ((fx>= (get plan (car names)) 0) (xa-air-m4b-inline-shakeable (cdr names) plan (put acc (car names) t)))
-    (t (xa-air-m4b-inline-shakeable (cdr names) plan acc))))
 ;; AIR-H instruction count of `fn`, the thin budget's size measure (blocks cost nothing there: the straight-line blocks
 ;; an inlined site leaves behind are merged or fall through after legalization).
 (def- xa-air-m4b-fn-insts (fn)
@@ -1314,17 +1311,17 @@
   (let* ((cands (car ct)) (thin (cdr ct)) (pgo (xa-cmod-pgo cmod))
          (os-p (xa-cmod-opt-size-p cmod)) (can-shk (not (xa-cmod-no-shake-p cmod)))
          (rt-est (if (xa-air-m4b-hfuncs-jit-p fns) 18000 6000))
-         (sub-t (xa-air-m4b-inline-sub-map (map-keys cands) cands thin (map)))
+         (sub-t (map-fold (lambda (a k v) (if (has thin k) (put a k v) a)) (map) cands))
          (ev-snap (if on-p (list (xa-on-ev-snap 'm4b-pc)) nil))
          (rt0 (xa-air-m4b-inline-thin-phase-on fns sub-t thin rt-est cand-prov 'm4b-pc on-p ev-snap pgo))
          (fns-t (xa-on-v rt0 on-p)) (thin-ok (not (null fns-t)))
          (ev-t (if on-p (xa-on-e rt0 on-p) nil)) (fns1 (if thin-ok fns-t fns))
-         (pc0 (if (and os-p (not can-shk)) (map) (xa-air-m4b-inline-private-cands (map-keys cands) cands plan (map))))
+         (pc0 (if (and os-p (not can-shk)) (map) (map-fold (lambda (a k v) (if (fx> (get plan k) 0) (put a k v) a)) (map) cands)))
          (sel (if (fx= (map-len pc0) 0) (list (map) (map) 0 0 0 (map) (map))
                 (xa-air-priv-select fns1 pc0 (if os-p 0 rt-est) (if os-p 0 1) 120 (if os-p 0 80) can-shk nil)))
          (pc-admit (nth 0 sel)) (pc-skip (nth 1 sel))
-         (tshk (if (and can-shk thin-ok) (xa-air-m4b-inline-shakeable (map-keys thin) plan (map)) (map)))
-         (shk (if can-shk (xa-air-m4b-inline-shakeable (map-keys pc-admit) plan tshk) (map)))
+         (tshk (if (and can-shk thin-ok) (map-fold (lambda (a k _v) (if (fx>= (get plan k) 0) (put a k t) a)) (map) thin) (map)))
+         (shk (if can-shk (map-fold (lambda (a k _v) (if (fx>= (get plan k) 0) (put a k t) a)) tshk pc-admit) (map)))
          (rwin (if (and (fx= (map-len pc-admit) 0) (not thin-ok))
                  (let ((rp (xa-air-m4b-opt-h-pre-plist-on fns1 kinds mod-data cw-ok on-p pgo)))
                    (xa-on-ret (cons cmod (xa-on-v rp on-p)) (xa-on-cat ev-snap (xa-on-e rp on-p)) on-p))
@@ -1361,7 +1358,7 @@
 (def- xa-air-m4b-o2-inline-pick (cmod plan0 top-fn)
   (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
          (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
-         (plan (xa-air-m4b-inline-plan-duals (map-keys plan0) sigs plan0))
+         (plan (map-fold (lambda (a k v) (let ((w (xa-air-l-dual-target (xa-sb-get-val k sigs)))) (if (stringp w) (put a w v) a))) plan0 plan0))
          (defs (nth 1 (cdr sr)))
          (pure-clo (xa-air-l-cmod-pure-clo-p cmod t))
          (hd (xa-air-m4b-lower-defs-par defs sigs top-fn pure-clo))
@@ -1402,7 +1399,8 @@
 (def- xa-air-m4b-o1-opt-pick (cmod plan0 top-fn)
   (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
          (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
-         (plan (if (fx= (map-len plan0) 0) plan0 (xa-air-m4b-inline-plan-duals (map-keys plan0) sigs plan0)))
+         (plan (if (fx= (map-len plan0) 0) plan0
+                 (map-fold (lambda (a k v) (let ((w (xa-air-l-dual-target (xa-sb-get-val k sigs)))) (if (stringp w) (put a w v) a))) plan0 plan0)))
          (defs (nth 1 (cdr sr)))
          (pure-clo (xa-air-l-cmod-pure-clo-p cmod t))
          (hd (xa-air-m4b-lower-defs-par defs sigs top-fn pure-clo))
@@ -1418,12 +1416,11 @@
          (micro (cdr cp))
          (r1 (if (fx= (map-len cands) 0)
                (xa-on-ret fns0 nil on-p)
-               (let* ((thin (xa-obj-x64-str-set (map-keys cands) (map)))
-                      (room (fx/ (fx* 15 (fx+ (xa-air-m4b-fns-insts fns0 0) 200)) 1000))
+               (let* ((room (fx/ (fx* 15 (fx+ (xa-air-m4b-fns-insts fns0 0) 200)) 1000))
                       (ev0 (if on-p (list (xa-on-ev-snap 'o1-thin)) nil))
-                      (p1 (xa-air-m4b-thin-pass-on fns0 cands thin t room nil nil (map) 'o1-thin on-p ev0))
+                      (p1 (xa-air-m4b-thin-pass-on fns0 cands cands t room nil nil (map) 'o1-thin on-p ev0))
                       (p2 (if (fx= (map-len micro) 0) p1
-                            (xa-air-m4b-thin-pass-on (nth 0 p1) micro (xa-obj-x64-str-set (map-keys micro) (map))
+                            (xa-air-m4b-thin-pass-on (nth 0 p1) micro micro
                               nil (nth 1 p1) (nth 2 p1) nil (map) 'o1-thin on-p (nth 3 p1)))))
                  (xa-on-ret (if (nth 2 p2) (xa-air-m4b-f64-clean-changed fns0 (nth 0 p2) kinds nil) fns0)
                    (if (and on-p (nth 2 p2)) (nth 3 p2) nil) on-p))))
@@ -1584,10 +1581,10 @@
                       (bclo-refs-f (if uses-jit-p
                                      bclo-refs
                                      (xa-air-m4b-merge-bclos bclo-refs (xa-air-m4b-cmod-bclos-tbl modf bclo-tbl))))
-                      (xclo-live (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata modf)
-                                   (xa-air-m4b-collect-codeacc-lbls (nth 2 sstf) (map))))
+                      (code-live (xa-air-m4b-collect-codeacc-lbls (nth 2 sstf) (map)))
+                      (xclo-live (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata modf) code-live))
                       (udata (xa-air-m4b-user-data-qs-live modf (nth 2 iq) xclo-live))
-                      (rtdata (xa-air-m4b-rt-data-for-live-tbl bclo-refs-f jit-syms uses-jit-p sstf udata bclo-tbl)))
+                      (rtdata (xa-air-m4b-rt-data-from-code-live bclo-refs-f jit-syms uses-jit-p code-live udata bclo-tbl)))
                  (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))))))
       (wp-p (xa-air-m4b-wproof-route cmod0 top-fn prof chk))
       (t
@@ -1624,7 +1621,7 @@
          (cw-ctx (if use-small (xa-air-ptw-cw-mk-ctx cmod0 hmod1 top-fn prof o0-p (xa-cmod-o2-strict-p cmod0)) nil))
          (opt-res
            (if use-small
-             (xa-air-m4b-opt-hmod-par-small-on hmod1 no-inl-arg (xa-cmod-o2-p cmod0) cw-ok chk cw-ctx on-p)
+             (xa-air-m4b-opt-hmod-par-small-sched-on hmod1 no-inl-arg (xa-cmod-o2-p cmod0) cw-ok chk cw-ctx on-p nil)
              (let* ((_c (xa-air-run-deferred-chk chk))
                     (rl (xa-air-opt-compile-hmod-cw-on-pgo o0-p hmod1 no-inl-arg cw-ok on-p (xa-cmod-pgo cmod0))))
                (if on-p (list (car rl) nil (cdr rl)) (cons rl nil)))))
@@ -2737,8 +2734,9 @@
 (def- xa-air-m4b-kds-insts ((insts vec) (i i64) (n i64) cm esc-m seed-m)
   (if (fx>= i n)
     (cons esc-m seed-m)
-    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
-      (if (and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (args (xa-air-inst-args ins)))
+      (if (and (or (eq op0 'call) (and (stringp op0) (equal op0 "call")))
+               (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
         (xa-air-m4b-kds-insts insts (fx+ i 1) n cm (xa-air-opt-kd-mark-esc-ops (cdr args) esc-m)
           (xa-air-opt-kd-add-seed (str (xa-air-v-op-arg1 (car args))) (xa-air-opt-kd-eval-cargs (cdr args) cm nil) seed-m))
         (xa-air-m4b-kds-insts insts (fx+ i 1) n cm (xa-air-opt-kd-mark-esc-ops args esc-m) seed-m)))))
@@ -2749,9 +2747,10 @@
     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
            (cm1 (xa-air-opt-kd-caller-consts insts 0 (vec-len insts) cm))
            (ir (xa-air-m4b-kds-insts insts 0 (vec-len insts) cm1 esc-m seed-m))
-           (term (xa-air-blk-term blk)) (top (if (null term) "" (str (xa-air-term-op term))))
+           (term (xa-air-blk-term blk)) (top0 (if (null term) nil (xa-air-term-op term)))
            (targs (if (null term) nil (xa-air-term-args term))))
-      (if (and (equal top "tailcall") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+      (if (and (or (eq top0 'tailcall) (and (stringp top0) (equal top0 "tailcall")))
+               (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
         (xa-air-m4b-kds-blks blocks (fx+ b 1) nb cm1 (xa-air-opt-kd-mark-esc-ops (cdr targs) (car ir))
           (xa-air-opt-kd-add-seed (str (xa-air-v-op-arg1 (car targs))) (xa-air-opt-kd-eval-cargs (cdr targs) cm1 nil) (cdr ir)))
         (xa-air-m4b-kds-blks blocks (fx+ b 1) nb cm1 (xa-air-opt-kd-mark-esc-ops targs (car ir)) (cdr ir))))))
@@ -2859,8 +2858,9 @@
 (def- xa-air-m4b-par-map-ord (fns tag shared (max-k i64)) (xa-air-m4b-par-map-ord-core fns tag shared max-k nil))
 ;; Apply a pure `-on` bucket worker `tag` across `fns` returning `(fns . ev)`.
 (def- xa-air-m4b-par-map-ord-on (fns tag shared (max-k i64)) (xa-air-m4b-par-map-ord-core fns tag shared max-k t))
-;; Single implementation of order-preserving parallel small-module optimizer with optional `cw-ctx` and opt-notes (`on-p`).
-(def- xa-air-m4b-opt-hmod-par-small-on (hmod no-inline-p o2-p cw-ok chk cw-ctx on-p)
+;; Order-preserving small-module optimizer with live-weight `pmap-vec` gates (`sched` in `nil | 'seq | 'par`),
+;; optional `cw-ctx`, and function-index-ordered deterministic opt-notes (`on-p`).
+(def xa-air-m4b-opt-hmod-par-small-sched-on (hmod no-inline-p o2-p cw-ok chk cw-ctx on-p sched)
   (let* ((hmod0 (if (and (not no-inline-p) o2-p cw-ok) (xa-air-cwclo-mod hmod) hmod))
          (rh1 (if no-inline-p (xa-on-ret hmod0 nil on-p) (xa-air-opt-h-inline-mod-on hmod0 on-p)))
          (hmod1 (xa-on-v rh1 on-p)) (ev1 (xa-on-e rh1 on-p))
@@ -2869,17 +2869,21 @@
          (wcr (xa-air-wproof-certify-fns-opt (xa-air-mod-funcs hmod1) dk0))
          (hfns (car wcr)) (dk (cdr wcr))
          (tg (xa-air-opt-par-tag-all hfns 0 nil 0)) (n (nth 1 tg)) (tot-w (nth 2 tg))
-         (k-lim (cond ((fx< tot-w 400) 4) ((fx<= n 64) 8) (o2-p 16) (t 8)))
-         (k (if (fx< n k-lim) n k-lim))
-         (bks (xa-air-opt-par-lpt-buckets (nth 0 tg) k))
-         (t0 (if (null chk) nil (list (cons 'tychk chk))))
+         (seq-p (cond ((eq sched 'seq) t) ((eq sched 'par) nil) (t (fx< tot-w 500))))
+         (k-lim (cond (seq-p 1) ((and (not o2-p) (fx< tot-w 1200)) 2) ((fx< tot-w 400) 4) ((fx<= n 64) 8) (o2-p 16) (t 8)))
          (pre-pr
-           (let* ((kd1 (if o2-p (xa-air-opt-kd-collect-seeds hfns mod-data) (xa-air-m4b-kd-scan-only hfns mod-data)))
-                  (ts (xa-air-opt-par-mk-tasks bks (cons dk kd1) nil)) (nt (vec-len ts))
-                  (rv (pmap-vec xa-air-m4b-chk-wave-worker (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop ts (if on-p 'hl1-on 'hl1) (fx- nt 1) (cons (cons 'bclotbl nil) t0))))))
-             (if on-p
-               (let ((m (xa-air-m4b-merge-ord-on rv 0 nt nil nil))) (list (car m) (at rv nt) (cdr m)))
-               (list (xa-air-opt-par-strip-idx (xa-air-m4b-merge-wave-res rv 0 nt nil) nil) (at rv nt) nil))))
+           (let ((kd1 (if o2-p (xa-air-opt-kd-collect-seeds hfns mod-data) (xa-air-m4b-kd-scan-only hfns mod-data))))
+             (if seq-p
+               (let ((_chk (if (null chk) nil (xa-air-run-deferred-chk chk))))
+                 (xa-air-m4b-seq-hl1-loop-on hfns dk kd1 nil nil on-p))
+               (let* ((k (if (fx< n k-lim) n k-lim))
+                      (bks (xa-air-opt-par-lpt-buckets (nth 0 tg) k))
+                      (t0 (if (null chk) nil (list (cons 'tychk chk))))
+                      (ts (xa-air-opt-par-mk-tasks bks (cons dk kd1) nil)) (nt (vec-len ts))
+                      (rv (pmap-vec xa-air-m4b-chk-wave-worker (xa-air-list-to-vec (xa-air-m4b-tag-tasks-loop ts (if on-p 'hl1-on 'hl1) (fx- nt 1) (cons (cons 'bclotbl nil) t0))))))
+                 (if on-p
+                   (let ((m (xa-air-m4b-merge-ord-on rv 0 nt nil nil))) (list (car m) (at rv nt) (cdr m)))
+                   (list (xa-air-opt-par-strip-idx (xa-air-m4b-merge-wave-res rv 0 nt nil) nil) (at rv nt) nil))))))
          (pre (nth 0 pre-pr)) (bclo-tbl (nth 1 pre-pr)) (ev2 (xa-on-cat ev1 (nth 2 pre-pr)))
          (mid (xa-air-ptw-mod-pass-safe pre mod-data))
          (ev2b (if on-p (xa-on-record-ptw-twins pre mid ev2) nil))
@@ -2891,7 +2895,7 @@
          (f2a (if (and o2-p (xa-air-any-o2-non-size-p f1b)) (xa-air-ipa-svnm-promote-x64 f1b) f1b))
          (f2 (xa-air-ipa-svnm-tag-clean-x64 f2a))
          (ro-fns (if (xa-air-m4b-any-probe-fns-p f2) (xa-air-pwf-ro-fns f2 (map)) nil))
-         (rp (if (and o2-p (fx>= (xa-list-len f2) 8))
+         (rp (if (and o2-p (not seq-p) (fx>= (xa-list-len f2) 8))
                (if on-p (xa-air-m4b-par-map-ord-on f2 'lpost-on ro-fns k-lim) (xa-air-m4b-par-map-ord f2 'lpost ro-fns k-lim))
                (xa-air-m4b-seq-lpost-loop-on f2 ro-fns nil nil on-p)))
          (f2p (xa-on-v rp on-p)) (ev4 (xa-on-cat ev3 (xa-on-e rp on-p)))
@@ -2900,18 +2904,10 @@
          (rsl (if (and o2-p (not no-l-inl-p)) (xa-lvf-inline-sl-mod-on (xa-on-v rsl0 on-p) on-p (xa-on-e rsl0 on-p)) rsl0))
          (f3 (let ((v (xa-on-v rsl on-p))) (if (eq v f2p) v (xa-air-ptw-prune-dead-callees v mod-data cw-ctx)))) (ev5 (if on-p (xa-on-e rsl on-p) nil))
          (r4 (cond
-               ((not o2-p) (xa-on-ret f3 nil on-p))
-               ((not (xa-air-any-o2-non-size-p f3)) (xa-air-opt-r2-post-mod-data-cw-on f3 mod-data cw-ctx on-p))
-               ((fx>= (xa-list-len f3) 8)
-                (let* ((ri (xa-air-opt-r3-inl-pwf-fns-gw-on f3 cw-ctx mod-data (map) on-p)) (f3i (nth 0 ri)) (evi (nth 1 ri)) (gw1 (nth 2 ri))
-                       (f3a (xa-air-opt-r3-prop-len-ret-fns-data (xa-air-opt-r3-ipa-i32-pwf-fns-data f3i mod-data) mod-data))
-                       (sp (xa-air-twin-r2p-split f3a gw1 on-p)) (sub (if (null sp) f3a (cdr sp)))
-                       (rm0 (if on-p (xa-air-m4b-par-map-ord-on sub 'r2post-on nil k-lim) (xa-air-m4b-par-map-ord sub 'r2post nil k-lim)))
-                       (rm (if (null sp) (list (xa-on-v rm0 on-p) (xa-on-e rm0 on-p) gw1)
-                             (xa-air-twin-r2p-join f3a sp (xa-on-v rm0 on-p) (xa-on-e rm0 on-p) gw1)))
-                       (r4p (xa-air-opt-r4-post-mod-data-gw-on (nth 0 rm) mod-data cw-ctx (nth 2 rm) on-p)))
-                  (xa-on-ret (xa-on-v r4p on-p) (xa-on-cat (xa-on-cat evi (nth 1 rm)) (xa-on-e r4p on-p)) on-p)))
-               (t (xa-air-opt-r2-post-mod-data-cw-on f3 mod-data cw-ctx on-p))))
+               ((or (not o2-p) (not (xa-air-opt-par-any-loop-opt-p f3))) (xa-on-ret f3 nil on-p))
+               ((not (xa-air-any-o2-non-size-p f3))
+                (if seq-p (xa-air-m4b-seq-r2-os-on f3 on-p) (xa-air-opt-r2-post-mod-data-cw-on f3 mod-data cw-ctx on-p)))
+               (t (xa-air-m4b-r2p-mod-sched-on f3 mod-data cw-ctx k-lim seq-p on-p))))
          (f4 (xa-on-v r4 on-p)) (ev6 (xa-on-cat ev5 (xa-on-e r4 on-p)))
          (f4b (if o2-p (xa-air-opt-affrec-mod (xa-air-opt-lv-tile-rep-fns (xa-air-opt-outer-avx2-hoist-mod f4)) nil) f4))
          (f5 (xa-air-wproof-l-check-pre-ipa f4b nil))
