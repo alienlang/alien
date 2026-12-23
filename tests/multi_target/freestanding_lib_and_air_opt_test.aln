@@ -2530,6 +2530,7 @@
          (v9c (compiler-call "xa-be-x64-chk-one-inst" "((419 0 1) 0 nil)"))
          (v9d (compiler-call "xa-be-x64-chk-one-inst" "((413 0 1) 0 nil)"))
          (v9e (compiler-call "xa-be-x64-chk-one-inst" "((418 0 1) 0 nil)"))
+         (v9x (compiler-call "xa-be-x64-chk-one-inst" "((420 0 1) 0 nil)"))
          (v10 (compiler-call "xa-be-x64-chk-one-inst" "((257 0 1 2 4611686018427387904) 0 nil)"))
          (v11 (compiler-call "xa-be-x64-chk-one-inst" "((258 0 1 4611686018427387904) 0 nil)")))
     (and (fx= (at v4 0) 0) (equal (s/trim (at v4 1)) "nil")
@@ -2542,12 +2543,70 @@
          (fx= (at v8n 0) 0) (s/contains (at v8n 1) "invalid AVX2 int operand")
          (fx= (at v8s 0) 0) (s/contains (at v8s 1) "invalid AVX2 int operand")
          (fx= (at v8b 0) 0) (s/contains (at v8b 1) "invalid AVX2 int operand")
-         (fx= (at v9b 0) 0) (s/contains (at v9b 1) "0..418")
-         (fx= (at v9c 0) 0) (s/contains (at v9c 1) "0..418")
+         (fx= (at v9b 0) 0) (s/contains (at v9b 1) "0..419")
+         (fx= (at v9c 0) 0) (s/contains (at v9c 1) "invalid vex-ym-op operand") (not (s/contains (at v9c 1) "out of range"))
          (fx= (at v9d 0) 0) (equal (s/trim (at v9d 1)) "nil")
          (fx= (at v9e 0) 0) (equal (s/trim (at v9e 1)) "nil")
+         (fx= (at v9x 0) 0) (s/contains (at v9x 1) "opcode out of range 0..419")
          (fx= (at v10 0) 0) (s/contains (at v10 1) "invalid AVX2 int operand")
          (fx= (at v11 0) 0) (s/contains (at v11 1) "invalid AVX2 int operand"))))
+
+;; True iff every op-419 instruction text in `ins-l` is rejected by `xa-be-x64-chk-one-inst` with a clean
+;; `invalid vex-ym-op operand` error (exit 0, no `Expected integer` raise on boxed-bigint operands).
+(def- w4k-op419-chk-all-p ((ins-l (list str))) -> bool (!fs-ro !exec)
+  (if (null ins-l)
+    t
+    (let ((r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" (cat "(" (car ins-l) " 0 nil)")) "")))
+      (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "(\"invalid vex-ym-op operand at #0\")")
+           (w4k-op419-chk-all-p (cdr ins-l))))))
+
+;; True iff `out` carries a fail-closed TV `invalid op 419 operands: <ins>` rejection for every instruction in `ins-l`.
+(def- w4k-op419-tv-all-rej-p ((out str) (ins-l (list str))) -> bool
+  (cond ((null ins-l) t)
+        ((s/contains out (cat "REJ MIR->GAS failed for xfn_w4k: invalid op 419 operands: " (car ins-l)))
+         (w4k-op419-tv-all-rej-p out (cdr ins-l)))
+        (t nil)))
+
+;; Driver source formatting each op-419 instruction of `ins-l` through the TCB TV `bind/emit-x64-mir-to-gas`
+;; printer, printing one `OK <gas>` or `REJ <reason>` verdict per instruction (an uncaught raise exits non-zero).
+(def- w4k-op419-tv-driver-src ((ins-l (list str))) -> str
+  (cat "(import tv_elf_obj_bind :as bind)\n"
+       ";; Format one op-419 instruction via the TV MIR->GAS printer and print its verdict.\n"
+       "(def- run-one ((ins any)) -> i64 !io\n"
+       "  (let ((r (bind/emit-x64-mir-to-gas (list 'mir nil nil nil (list (list \"xfn_w4k\" nil nil nil (list ins))))\n"
+       "                                     (list \"xfn_w4k\"))))\n"
+       "    (print (cat (if (car r) \"OK \" \"REJ \") (cdr r))) 0))\n"
+       ";; Run every instruction in `xs` in order (tail-recursive).\n"
+       "(def- run-all ((xs any)) -> i64 !io\n"
+       "  (if (null xs) 0 (progn (run-one (car xs)) (run-all (cdr xs)))))\n"
+       "(def xa-cli-main () -> i64 (!io !try)\n"
+       "  (run-all (parse-lisp \"" (string-join ins-l " ") "\")))\n"))
+
+;; Wave-4K op-419 boxed-bigint fail-closed checks: the backend MIR checker (`xa-be-x64-chk-one-inst`) and the TCB TV
+;; MIR->GAS printer (`tools/tv/tv_elf_obj_bind.aln`) must reject a 62-bit bigint in every integer operand slot
+;; with a clean error (never `Expected integer`), while still accepting a valid op 419 (positive control).
+(def- run-w4k-op419-bigint-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((big "4611686018427387904")
+         (ok-ins "(419 0 1 7 -1 8 0 0)")
+         (bad-l (list (cat "(419 " big " 1 7 -1 0 0 0)") (cat "(419 0 1 " big " -1 0 0 0)")
+                      (cat "(419 0 1 7 " big " 0 0 0)") (cat "(419 0 1 7 -1 " big " 0 0)")
+                      (cat "(419 0 1 7 -1 0 " big " 0)") (cat "(419 0 1 7 -1 0 0 " big ")")))
+         (chk-pos (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-be-x64-chk-one-inst" "--args" (cat "(" ok-ins " 0 nil)")) ""))
+         (chk-ok (and (fx= (at chk-pos 0) 0) (equal (s/trim (at chk-pos 1)) "nil") (w4k-op419-chk-all-p bad-l)))
+         (tv-d (cat work "/w4k_op419_tv"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" tv-d) ""))
+         (_cp (sh/exec-cmd (list "cp" "tools/tv/tv_elf_obj_arch.aln" "tools/tv/tv_elf_obj_abi.aln"
+                                 "tools/tv/tv_elf_obj_bind.aln" "tools/tv/tv_native_bind.aln" tv-d) ""))
+         (drv (cat tv-d "/run.aln"))
+         (_wd (write-file drv (w4k-op419-tv-driver-src (cons ok-ins bad-l))))
+         (tv (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" drv) ""))
+         (tv-ok (and (fx= (at tv 0) 0) (s/contains (at tv 1) "OK ")
+                     (s/contains (at tv 1) "  vaddps ymm0, ymm1, ymmword ptr [rdi + 8]\n")
+                     (w4k-op419-tv-all-rej-p (at tv 1) bad-l))))
+    (if (and chk-ok tv-ok)
+      (progn (print "[PASS] W4K op 419 bigint fail-closed: xa-be-x64-chk-one-inst (6 slots + pos) + TV MIR->GAS (6 slots + pos)") 0)
+      (progn (print-err (cat "[FAIL] W4K op 419 bigint fail-closed: chk=" (str chk-ok) " chk-pos=" (at chk-pos 1)
+                             " tv-rc=" (str (at tv 0)) " tv=" (at tv 1) (at tv 2))) 1))))
 
 ;; Run AWFY R17 E2E parity across x86-64 (-O1/-O2), Wasm32, and AArch64.
 (def- run-awfy-r17-e2e-parity-tests ((work str)) -> (values bool str bool bool str) (!io !fs-ro !fs !exec)
@@ -2820,7 +2879,7 @@
                   (fx= (at ub5 0) 0) (not (s/contains (at ub5 1) "(1 8 6)")) (s/contains (at ub5 1) "(10 6 -1)")
                   (fx= (at ubv1 0) 0) (s/contains (at ubv1 1) "invalid reg")
                   (fx= (at ubv2 0) 0) (s/contains (at ubv2 1) "invalid reg")
-                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "0..418")
+                  (fx= (at ubv3 0) 0) (s/contains (at ubv3 1) "invalid vex-ym-op operand")
                   (fx= (at ubv4 0) 0) (equal (s/trim (at ubv4 1)) "nil")
                   (fx= (at ubv5 0) 0) (equal (s/trim (at ubv5 1)) "nil") (run-awfy-r17-op277-278-tests)
                   (fx= (at uenc1 0) 0) (equal (s/trim (at uenc1 1)) "(288230379400400712)")
@@ -7227,6 +7286,7 @@
                              " a64=" (str (at ca 0)) ":" (at ca 1) " w32=" (str (at cw 0)) ":" (at cw 1)
                              " rx=" (at rx 1) " ra=" (if (null ra) "skip" (at ra 1))))))
 
+;; Run every freestanding object, bare-metal, AIR optimizer soundness, and Wave-4K op-419 check in one shared temp dir.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -7303,7 +7363,8 @@
          (rr5a (run-r5-audit-air-tests))
          (rr6b (run-r6-backend-tests work))
          (rhrp (run-hrefine-block-prefix-regress-tests work))
+         (rw4k (run-w4k-op419-bigint-tests work))
          (_ (sh/rm-rf work)))
-    (if (and (fx= rpnw 0) (fx= rlpe 0) (fx= rr6b 0) (fx= rhrp 0) (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0))
+    (if (and (fx= rpnw 0) (fx= rw4k 0) (fx= rlpe 0) (fx= rr6b 0) (fx= rhrp 0) (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsns (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a (fx+ rr3a rr5a))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0))
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))

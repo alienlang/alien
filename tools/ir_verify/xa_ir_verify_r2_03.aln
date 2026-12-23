@@ -455,13 +455,23 @@
                   (set-p60 (if (and keep-p60 (not (fx= (fxand (xav-cd-ptr60 cd) db) 0))) (fxshl db 37) 0)))
              (fxor base-cd (fxor set-adr set-p60)))))))))
 
+;; SIB index register for an x86-64 `mkind == 6` SIB load (`nth 4` for op 419 `vex-ym-op`, `nth 3` for all other SIB loads).
+(def xav-amir-sib-idx ((ins list)) -> i64
+  (if (fx= (car ins) 419) (nth 4 ins) (xav-i3 ins)))
+
 ;; Update `cd.k57` for XMM/YMM loads (only called when `k57` is still 0).
 (def- xav-amir-adr-cd-xmm-ld ((ins list) (op i64) (st xai-amir-st) (cd i64)) -> i64
   (let* ((rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1)) (rslots (at st 6)) (fpm (at st 10))
-         (be (xav-fp-base-ea (xav-i2 ins) rsp framed fpm))
+         (is419 (fx= op 419))
+         (b (if is419 (xav-i3 ins) (xav-i2 ins)))
+         (d (if is419 (nth 5 ins) (xav-i3 ins)))
+         (be (xav-fp-base-ea b rsp framed fpm))
          (w (case op (373 1) ((114 126 309 344) 4) ((95 111 294 342) 8) ((81 97 134 171) 16) ((291 306 326 339) 64) (else 32))))
-    (if (or (xav-amir-adr-xmm-ld-be-p be (xav-i3 ins) w framed rslots)
-            (and (xav-cd-k59-p cd) (not (xav-fpm-bare-p fpm)) (xav-amir-tcb-any-word-p (xav-i2 ins) (xav-i3 ins) w fpm)))
+    (if (if (and is419 (fx>= (nth 4 ins) 0))
+          (and (xav-cd-k59-p cd) (not (xav-fpm-bare-p fpm))
+               (or (xav-amir-tcb-any-word-p b 0 32 fpm) (xav-amir-tcb-any-word-p (nth 4 ins) 0 32 fpm)))
+          (or (xav-amir-adr-xmm-ld-be-p be d w framed rslots)
+              (and (xav-cd-k59-p cd) (not (xav-fpm-bare-p fpm)) (xav-amir-tcb-any-word-p b d w fpm))))
       (fxor cd 9007199254740992)
       cd)))
 
@@ -514,7 +524,7 @@
                  (_sp (not (fx= (fxand (xav-cd-ptr60 ,cd0) _sb) 0))))
             (fxor (if (fx= (fxand ,cd0 _clr) 0) ,cd0 (fxand ,cd0 (fxxor _clr -1)))
                   (fxor (if _sa (fxshl _db 21) 0) (if _sp (fxshl _db 37) 0)))))))
-     ((and (fx= ,mkind 6) (not (or (fx= ,op 196) (fx= ,op 197) (fx= ,op 210))))
+     ((and (fx= ,mkind 6) (not (or (fx= ,op 196) (fx= ,op 197) (fx= ,op 210) (fx= ,op 419))))
       (xav-amir-adr-cd-sib-load ,ins ,st ,cd0 ,sib-ok))
      (t (xav-amir-adr-cd-step ,ins ,prev-ins ,st ,cd0 (fxor ,rmask (fxshl ,wmask 16)) ,code-lbls))))
 
@@ -617,7 +627,7 @@
                 (or (xav-amir-adr-reg-p (xav-i2 ins) (at st 3) (at st 8) (at st 10) cd)
                     (xav-amir-nfx-ptr-p (at st 9) cd (xav-i2 ins))))
          (fxor cd 9007199254740992) cd))
-      ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344 373)
+      ((81 95 97 106 111 114 121 126 127 134 171 291 294 306 309 326 339 342 344 373 419)
        (if (xav-cd-k57-p cd) cd (xav-amir-adr-cd-xmm-ld ins op st cd)))
       ((96 98 107 115 122 128 151 292 307 327 340)
        (let ((fpm (at st 10)) (w (case op (115 4) (96 8) ((98 151) 16) ((292 307 327 340) 64) (else 32))))
