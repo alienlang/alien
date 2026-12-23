@@ -374,7 +374,7 @@
       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst to t0) (fx+ to 1) t1) (fx+ to 2) t2)
                    (fx+ to 3) t3)))
 
-  ;; Horizontal pass of verbatim libwebp FTransform_C from 4x4 (strip[soff] - strip[poff]) into mbst[0..15].
+  ;; @opt-hot Horizontal pass of verbatim libwebp FTransform_C from 4x4 (strip[soff] - strip[poff]) into mbst[0..15].
   (def- fdct-horiz! ((strip &u8-vec) (soff i64) (sst i64) (poff i64) (pst i64)
                      (mbst !i64-vec) (r i64)) -> !i64-vec
     (if (fx>= r 4)
@@ -402,7 +402,7 @@
         (if (fx> cl lp1) cl lp1))))
 
   ;; Fused vertical FTransform_C + deadzone quantize + zigzag last-nz+1 from mbst[0..15] into mbst[dst..dst+16).
-  ;; When y2-slot >= 0 (Y1 block), stores raw DC at mbst[y2-slot] and quantizes 15 AC coeffs; else quantizes DC with ibz-dc.
+  ;; @opt-hot When y2-slot >= 0 (Y1 block), stores raw DC at mbst[y2-slot] and quantizes 15 AC coeffs; else quantizes DC with ibz-dc.
   (def- fdct-vert-quant! ((mbst !i64-vec) (dst i64) (y2-slot i64) (ibz-dc i64) (ibz-ac i64)
                           (lnz-slot i64) (c i64) (lp1 i64)) -> !i64-vec
     (if (fx>= c 4)
@@ -465,7 +465,7 @@
         (i64-vec-set (i64-vec-set m1 (fx+ ob s2) (fxshr (fx- a0 a1) sh))
                      (fx+ ob s3) (fxshr (fx- a3 a2) sh)))))
 
-  ;; Shared 4x4 forward WHT butterfly pass (is-vert=0: horizontal, shift=0; is-vert=1: vertical, shift=1).
+  ;; @opt-hot Shared 4x4 forward WHT butterfly pass (is-vert=0: horizontal, shift=0; is-vert=1: vertical, shift=1).
   (def- fwht-pass! ((mbst !i64-vec) (in-off i64) (out-off i64) (is-vert i64) (i i64)) -> !i64-vec
     (if (fx>= i 4)
       mbst
@@ -473,7 +473,7 @@
         (fwht-pass! (fwht-step! mbst (fx+ in-off rstep) (fx+ out-off rstep) (if (fx= is-vert 0) 1 4) is-vert)
                     in-off out-off is-vert (fx+ i 1)))))
 
-  ;; Quantizes the 16 Y2 WHT coefficients mbst[16..31] in zigzag order, storing last-nz+1 at mbst[448].
+  ;; @opt-hot Quantizes the 16 Y2 WHT coefficients mbst[16..31] in zigzag order, storing last-nz+1 at mbst[448].
   (def- quant-y2! ((mbst !i64-vec) (ibz-dc i64) (ibz-ac i64) (k i64) (lp1 i64)) -> !i64-vec
     (if (fx>= k 16)
       (i64-vec-set mbst 448 lp1)
@@ -634,7 +634,7 @@
       (if (fx= is-cnt 0) (be/vp8-bool-enc-bit! w1 128 sgn) w1)))
 
   ;; Emits (is-cnt=0) or counts (is-cnt=1) zigzag residual tokens k..15 of one non-empty 4x4 block (5 register params).
-  ;; stx = tbase[0..9] | k[10..14] | lp1[15..19] | ctx[20..21] | skip-eob[22] | is-cnt[23].
+  ;; @opt-hot stx = tbase[0..9] | k[10..14] | lp1[15..19] | ctx[20..21] | skip-eob[22] | is-cnt[23].
   (def- walk-blk-tokens! ((w !u8-vec) (probs u8-vec) (mbst &i64-vec) (blk-off i64) (stx i64)) -> !u8-vec
     (let ((k (fxand (fxshr stx 10) 31)))
       (if (fx>= k 16)
@@ -772,14 +772,14 @@
     (fx+ (fx+ (bdiff sw 0 pw 0) (bdiff sw 8 pw 8))
          (fx+ (bdiff sw 16 pw 16) (bdiff sw 24 pw 24))))
 
-  ;; Computes 4x4 SAD of strip[so..] (stride sst) vs strip[po..] (stride 32) in a compact loop.
+  ;; @opt-hot Computes 4x4 SAD of strip[so..] (stride sst) vs strip[po..] (stride 32) in a compact loop.
   (def- sad4x4-32 ((strip &u8-vec) (so i64) (sst i64) (po i64) (rem i64) (acc i64)) -> i64
     (if (fx<= rem 0)
       acc
       (sad4x4-32 strip (fx+ so sst) sst (fx+ po 32) (fx- rem 1)
                  (fx+ acc (sad4-u32 (u8-vec-u32-at strip so) (u8-vec-u32-at strip po))))))
 
-  ;; Computes 4x4 SSE of strip[so..] (stride sst) vs strip[po..] (stride 32) in a compact loop.
+  ;; @opt-hot Computes 4x4 SSE of strip[so..] (stride sst) vs strip[po..] (stride 32) in a compact loop.
   (def- sse4x4-32 ((strip &u8-vec) (so i64) (sst i64) (po i64) (rem i64) (acc i64)) -> i64
     (if (fx<= rem 0)
       acc
@@ -954,7 +954,7 @@
            (d (fx+ (fx+ (fxshr (fx* k4 20091) 16) k4) (fxshr (fx* k12 35468) 16))))
       (values (fx+ a d) (fx+ b c) (fx- b c) (fx- a d))))
 
-  ;; Runs closed-world register-only 4x4 IDCT add from mbst (is-u16=0) or strip (is-u16=1) into strip[po..].
+  ;; @opt-hot Runs closed-world register-only 4x4 IDCT add from mbst (is-u16=0) or strip (is-u16=1) into strip[po..].
   (def- idct-blk-add! ((mbst &i64-vec) (strip !u8-vec) (off i64) (is-u16 i64)
                        (q-dc i64) (q-ac i64) (po i64) (st i64)) -> !u8-vec
     (let ((s (if (fx= is-u16 0) 1 2)))
@@ -1131,7 +1131,7 @@
       strip
       (copy-16x16! (u8-vec-copy strip dst strip src 16) (fx+ dst dst-st) dst-st (fx+ src sst) sst (fx+ r 1))))
 
-  ;; Horizontal pass of verbatim FTransform_C on 4x4 (strip[soff]-strip[poff]) into strip[ftmp..+64) biased by +1048576.
+  ;; @opt-hot Horizontal pass of verbatim FTransform_C on 4x4 (strip[soff]-strip[poff]) into strip[ftmp..+64) biased by +1048576.
   (def- fdct-h-strip! ((strip !u8-vec) (so i64) (sst i64) (po i64) (ftmp i64) (r i64)) -> !u8-vec
     (if (fx>= r 4)
       strip
@@ -1147,7 +1147,7 @@
             (fdct-h-strip! (u8-vec-set-u32 (u8-vec-set-u32 s1 (fx+ to 8) (fx+ t2 1048576)) (fx+ to 12) (fx+ t3 1048576))
                            (fx+ so sst) sst (fx+ po 32) ftmp (fx+ r 1)))))))
 
-  ;; Vertical pass of FTransform_C + quantize + last-nz+1 from strip[ftmp..+64) into strip[cdst..+32), storing lp1 at strip[lp1-off].
+  ;; @opt-hot Vertical pass of FTransform_C + quantize + last-nz+1 from strip[ftmp..+64) into strip[cdst..+32), storing lp1 at strip[lp1-off].
   (def- fdct-v-quant-strip! ((strip !u8-vec) (ftmp i64) (cdst i64) (lp1-off i64)
                              (ibz-dc i64) (ibz-ac i64) (c i64) (lp1 i64)) -> !u8-vec
     (if (fx>= c 4)
