@@ -1,4 +1,4 @@
-;;; tests/stdlib/net/git_oracle_test.aln -- Live differential oracle comparing git* bit-for-bit against system `git`
+;;; tests/stdlib/net/git_oracle_test.aln -- Live differential oracle comparing git.* bit-for-bit against system `git`
 ;;; Exercises loose objects, aggressive OFS_DELTA packfiles, REF_DELTA packfiles, multi-pack + loose
 ;;; repos, packed-refs, symbolic refs, annotated tags, nested subtrees, symlinks, submodules (160000),
 ;;; executables (100755), UTF-8 and space filenames, 3-parent octopus merges, criss-cross merge-base,
@@ -9,11 +9,11 @@
 (import sh :as sh)
 (import deflate :as zlib)
 (import crypto_hash :as ch)
-(import git_obj :as obj)
-(import git_index :as ix)
-(import git_rev :as rev)
-(import git :as g)
-(import git_fs :as gfs)
+(import git.git_obj :as obj)
+(import git.git_index :as ix)
+(import git.git_rev :as rev)
+(import git.git :as g)
+(import git.git_fs :as gfs)
 
 ;; Assert condition ok, raising label on failure.
 (def- check ((ok bool) (label str)) -> bool
@@ -94,7 +94,7 @@
            ((s8 !strbuf) (strbuf-push-byte! s7 10)))
       (fmt-cat-batch (cdr objs) s8))))
 
-;; Compare Alien git_fs rev-list, ls-tree -r, cat-file-batch, and optionally read-index against system git.
+;; Compare Alien git.git_fs rev-list, ls-tree -r, cat-file-batch, and optionally read-index against system git.
 (def- verify-repo-against-git ((git-bin str) (dir str) (label str) (check-idx bool)) -> bool (!io !fs-ro !exec !try)
   (let* ((git-rev (git-cmd git-bin dir (list "rev-list" "HEAD") "1700000000" ""))
          (git-tree (git-cmd git-bin dir (list "-c" "core.quotepath=false" "ls-tree" "-r" "HEAD") "1700000000" ""))
@@ -379,7 +379,7 @@
                  (and (match cold ((res/Ok o) (equal (obj/gitobject-data o) want)) ((res/Err _) nil))
                       (match warm ((res/Ok pr) (equal (obj/gitobject-data (car pr)) want)) ((res/Err _) nil)))
                  (and (res/err-p cold) (res/err-p warm)))))
-      (and (check ok (cat "R65 LOW1 git_fs loose-base md=" (str lo)))
+      (and (check ok (cat "R65 LOW1 git.git_fs loose-base md=" (str lo)))
            (sweep-fs-loose-md rdir doid want warm-repo (fx+ lo 1) hi thresh)))))
 
 ;; R65 LOW-1 live filesystem check: loose 1000 B base + 5 B REF_DELTA (cost 1005) has exact cold/warm parity at 1004..1010.

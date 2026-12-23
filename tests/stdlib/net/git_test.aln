@@ -1,14 +1,14 @@
-;;; tests/stdlib/net/git_test.aln -- Pure zero-capability unit and synthetic binary test suite for git*
+;;; tests/stdlib/net/git_test.aln -- Pure zero-capability unit and synthetic binary test suite for git.*
 ;;; Run: build/alien --strict-types --caps none --lib-dir lib --file tests/stdlib/net/git_test.aln --run main
 
 (import result :as res)
 (import deflate :as zlib)
 (import crypto_hash :as ch)
-(import git_obj :as obj)
-(import git_pack :as pk)
-(import git_index :as ix)
-(import git_rev :as rev)
-(import git :as g)
+(import git.git_obj :as obj)
+(import git.git_pack :as pk)
+(import git.git_index :as ix)
+(import git.git_rev :as rev)
+(import git.git :as g)
 
 ;; Assert condition ok, raising label on failure so any failing check identifies itself.
 (def- check ((ok bool) (label str)) -> bool
@@ -1174,7 +1174,7 @@
                ((res/Err _) nil))
              "diff-trees-with 200-deep two-sided tree O(1) stack"))))
 
-;; Regression checks for git_obj exported be16/be32/be64 OOB bounds and parse-commit-meta ident parity.
+;; Regression checks for git.git_obj exported be16/be32/be64 OOB bounds and parse-commit-meta ident parity.
 (def- test-r1103-obj-bounds-and-commit-parity () -> bool
   (let* ((oid20 "01234567890123456789")
          (bad-comm1 "tree 0123456789abcdef0123456789abcdef01234567\nauthor A <a@b> 0 +0000\ncommitter > 123 +0000\n\nmsg")
@@ -1183,7 +1183,7 @@
       (check (and (fx= (obj/be16-at "a" 0) -1) (fx= (obj/be16-at "ab" -1) -1)
                   (fx= (obj/be32-at "abc" 0) -1) (fx= (obj/be32-at "abcd" -1) -1)
                   (fx= (obj/be64-at "abcdefg" 0) -1) (fx= (obj/be64-at "abcdefgh" -1) -1))
-             "git_obj be16/be32/be64 fail closed on OOB and negative offsets")
+             "git.git_obj be16/be32/be64 fail closed on OOB and negative offsets")
       (check (and (is-git-err? (g/parse-commit oid20 bad-comm1))
                   (is-git-err? (g/parse-commit-meta oid20 bad-comm1))
                   (is-git-err? (g/parse-commit oid20 bad-comm2))

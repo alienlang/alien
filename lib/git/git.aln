@@ -1,16 +1,16 @@
-;;; lib/git.aln -- Pure zero-dependency Git object, packfile v2, index, ref, and revwalk facade
+;;; lib/git/git.aln -- Pure zero-dependency Git object, packfile v2, index, ref, and revwalk facade
 ;;;
-;;; 100% pure (--caps none --strict-types). Re-exports the core pure Git APIs from git_obj,
-;;; git_pack, git_index, and git_rev, and adds pure parsers for refs, packed-refs,
-;;; and .git gitdir files. Use git_fs for thin !fs-ro repository loading from disk.
+;;; 100% pure (--caps none --strict-types). Re-exports the core pure Git APIs from git.git_obj,
+;;; git.git_pack, git.git_index, and git.git_rev, and adds pure parsers for refs, packed-refs,
+;;; and .git gitdir files. Use git.git_fs for thin !fs-ro repository loading from disk.
 
-(module git
+(module git.git
   (import result :as res)
   (import common_util :as _cu)
-  (import git_obj :as obj)
-  (import git_pack :as pk)
-  (import git_index :as ix)
-  (import git_rev :as rev)
+  (import git.git_obj :as obj)
+  (import git.git_pack :as pk)
+  (import git.git_index :as ix)
+  (import git.git_rev :as rev)
   (export GitRefTarget DirectRef SymRef
           valid-ref-name? parse-ref-text parse-packed-refs parse-packed-refs-peeled
           parse-gitdir-file resolve-ref-pure
