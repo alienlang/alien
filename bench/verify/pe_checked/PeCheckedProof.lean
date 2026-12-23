@@ -965,8 +965,13 @@ theorem pe_validate_opt_hdr_spec (buf : List Int)
         generalize pe_checked_get_le32_typed buf (opt_off + if decide (magic = 523) = true then 108 else 92) = ndirs
         generalize (if decide (magic = 523) = true then (112 : Int) else 96) = base_sz
         by_cases hfa : 512 ≤ file_align ∧ file_align ≤ 65536 ∧ pe_checked_pow2_u32_p_typed file_align = true
-        · simp only [show ¬ (file_align < 512) by omega, show ¬ (file_align > 65536) by omega,
-                     hfa.2.2, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
+        . have hfaf : (if _h : file_align < 512 then true
+                       else if _h : file_align > 65536 then true
+                       else !(pe_checked_pow2_u32_p_typed file_align)) = false := by
+            simp only [show Not (file_align < 512) by omega, show Not (file_align > 65536) by omega,
+                       hfa.2.2, Bool.not_true, dite_false]
+          rw [hfaf]
+          simp only [Bool.false_eq_true, dite_false]
           by_cases hsa : pe_checked_pow2_u32_p_typed sec_align = true
           · simp only [hsa, Bool.not_true, Bool.false_eq_true, ↓reduceDIte]
             by_cases hrel : if sec_align < 4096 then sec_align = file_align else sec_align ≥ file_align
@@ -997,10 +1002,12 @@ theorem pe_validate_opt_hdr_spec (buf : List Int)
                         exact ⟨by omega, hnd.2⟩
                       simp only [hndf, Bool.false_eq_true, ↓reduceDIte]
                       refine ⟨⟨fun h => by omega, fun h => by have := h4_ok h.1; omega⟩,
-                              ⟨fun _ => ⟨hmag_ok, h4_ok, hf1_ok, hfa.1, hfa.2.1, trivial, trivial, hrel,
-                                         hszi.1, hszi.2.1, trivial, hszh.1, hszh.2.1, hszh.2.2.1,
-                                         trivial, hent, hnd.1, hnd.2⟩,
-                               fun _ => trivial⟩,
+                              (Iff.intro (fun _ => And.intro hmag_ok (And.intro h4_ok (And.intro hf1_ok
+                                (And.intro hfa.1 (And.intro hfa.2.1 (And.intro hfa.2.2 (And.intro trivial
+                                (And.intro hrel (And.intro hszi.1 (And.intro hszi.2.1 (And.intro trivial
+                                (And.intro hszh.1 (And.intro hszh.2.1 (And.intro hszh.2.2.1 (And.intro trivial
+                                (And.intro hent (And.intro hnd.1 hnd.2)))))))))))))))))
+                               (fun _ => trivial)),
                               Or.inl trivial⟩
                     · have hndt : ((decide (ndirs > 16)) || (!(decide (opt_sz = base_sz + ndirs * 8)))) = true := by
                         simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq,
@@ -2232,7 +2239,7 @@ theorem pe_validate_wrapper_equiv (buf : List Int) (pos end_v flags max_secs max
                   generalize ((pe_checked_flag_set_p_typed flags 8) && (decide (dd_rc < end_v - pos))) = bov at hv ⊢
                   cases bov
                   · simp only [Bool.false_eq_true, ↓reduceDIte] at hv ⊢
-                    exact (meta_write_len_and_slot0 pe_checked_pe_meta_new_typed (end_v - pos) _ _ _ _ _ _ _ _ _ hnew_len).2.2
+                    rw [(meta_write_len_and_slot0 pe_checked_pe_meta_new_typed (end_v - pos) _ _ _ _ _ _ _ _ _ hnew_len).2.2]
                   · simp only [↓reduceDIte] at hv
                     rw [(pe_meta_fail_clears_slots_1_to_9 pe_checked_pe_meta_new_typed (-11) hnew_len).2.2.2.2] at hv
                     omega
@@ -2381,7 +2388,6 @@ private theorem write_min64_dos_coff_spec (d : List Int) (wp machine : Int)
     aU8VecLenTyped d1 = aU8VecLenTyped d ∧
     pe_checked_get_u8_typed d1 wp = 77 ∧
     pe_checked_get_u8_typed d1 (wp + 1) = 90 ∧
-    pe_checked_get_le32_typed d1 (wp + 60) = 64 ∧
     pe_checked_pe_sig_ok_p_typed d1 (wp + 64) = true ∧
     pe_checked_get_le16_typed d1 (wp + 68) = machine ∧
     pe_checked_get_le16_typed d1 (wp + 70) = 1 ∧
@@ -2392,7 +2398,7 @@ private theorem write_min64_dos_coff_spec (d : List Int) (wp machine : Int)
   have hlen : aU8VecLenTyped (pe_checked_write_min64_dos_coff_typed d wp machine) = aU8VecLenTyped d := by
     unfold pe_checked_write_min64_dos_coff_typed; dsimp only
     simp only [put_le16_len, put_le32_len, put_u8_len]
-  refine ⟨hlen, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine And.intro hlen (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)))))))
   · unfold pe_checked_write_min64_dos_coff_typed; dsimp only
     rw [get_u8_put_le16_ne _ _ _ _ (by omega) (by omega), get_u8_put_le16_ne _ _ _ _ (by omega) (by omega),
         get_u8_put_le16_ne _ _ _ _ (by omega) (by omega), get_u8_put_le16_ne _ _ _ _ (by omega) (by omega),
@@ -2406,12 +2412,6 @@ private theorem write_min64_dos_coff_spec (d : List Int) (wp machine : Int)
         get_u8_put_u8_ne _ _ _ _ (by omega), get_u8_put_u8_ne _ _ _ _ (by omega),
         get_u8_put_le32_ne _ _ _ _ (by omega) (by omega) (by omega) (by omega)]
     exact get_u8_put_u8_same _ (wp + 1) 90 (by omega) (by rw [put_u8_len]; omega) (by omega) (by omega)
-  · unfold pe_checked_write_min64_dos_coff_typed; dsimp only
-    rw [get_le32_put_le16_ne _ _ _ _ (by omega), get_le32_put_le16_ne _ _ _ _ (by omega),
-        get_le32_put_le16_ne _ _ _ _ (by omega), get_le32_put_le16_ne _ _ _ _ (by omega),
-        get_le32_put_u8_ne _ _ _ _ (by omega), get_le32_put_u8_ne _ _ _ _ (by omega)]
-    exact get_le32_put_le32_same _ (wp + 60) 64 (by omega)
-      (by simp only [put_u8_len]; omega) (by omega) (by omega)
   · unfold pe_checked_pe_sig_ok_p_typed
     have h64 : pe_checked_get_u8_typed (pe_checked_write_min64_dos_coff_typed d wp machine) (wp + 64) = 80 := by
       unfold pe_checked_write_min64_dos_coff_typed; dsimp only
@@ -2475,30 +2475,23 @@ private theorem write_min64_opt_spec (d1 : List Int) (wp : Int)
     let d2 := pe_checked_write_min64_opt_typed d1 wp
     aU8VecLenTyped d2 = aU8VecLenTyped d1 ∧
     (∀ j : Int, j < wp + 88 → pe_checked_get_u8_typed d2 j = pe_checked_get_u8_typed d1 j) ∧
-    pe_checked_get_le16_typed d2 (wp + 88) = 523 ∧
     pe_checked_get_le32_typed d2 (wp + 104) = 4096 ∧
     pe_checked_get_le32_typed d2 (wp + 120) = 4096 ∧
     pe_checked_get_le32_typed d2 (wp + 124) = 512 ∧
     pe_checked_get_le32_typed d2 (wp + 144) = 8192 ∧
     pe_checked_get_le32_typed d2 (wp + 148) = 512 ∧
-    pe_checked_get_le16_typed d2 (wp + 158) = 33120 ∧
     pe_checked_get_le32_typed d2 (wp + 196) = 16 ∧
     (∀ j : Int, wp + 200 ≤ j → j < wp + 328 → pe_checked_get_u8_typed d2 j = 0) := by
   dsimp only
   have hlen : aU8VecLenTyped (pe_checked_write_min64_opt_typed d1 wp) = aU8VecLenTyped d1 := by
     unfold pe_checked_write_min64_opt_typed; dsimp only
     simp only [put_le16_len, put_le32_len, put_u8_len]
-  refine ⟨hlen, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine And.intro hlen (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_)))))))
   · intro j hj
     unfold pe_checked_write_min64_opt_typed; dsimp only
     repeat first | rw [get_u8_put_le32_ne _ _ _ _ (by omega) (by omega) (by omega) (by omega)]
                  | rw [get_u8_put_le16_ne _ _ _ _ (by omega) (by omega)]
                  | rw [get_u8_put_u8_ne _ _ _ _ (by omega)]
-  · unfold pe_checked_write_min64_opt_typed; dsimp only
-    repeat first | rw [get_le16_put_le32_ne _ _ _ _ (by omega)]
-                 | rw [get_le16_put_le16_ne _ _ _ _ (by omega)]
-                 | rw [get_le16_put_u8_ne _ _ _ _ (by omega)]
-    exact get_le16_put_le16_same d1 (wp + 88) 523 (by omega) (by omega) (by omega) (by omega)
   · unfold pe_checked_write_min64_opt_typed; dsimp only
     repeat first | rw [get_le32_put_le32_ne _ _ _ _ (by omega)]
                  | rw [get_le32_put_le16_ne _ _ _ _ (by omega)]
@@ -2525,10 +2518,6 @@ private theorem write_min64_opt_spec (d1 : List Int) (wp : Int)
     exact get_le32_put_le32_same _ (wp + 148) 512 (by omega)
       (by simp only [put_le32_len, put_le16_len, put_u8_len]; omega) (by omega) (by omega)
   · unfold pe_checked_write_min64_opt_typed; dsimp only
-    rw [get_le16_put_le32_ne _ _ _ _ (by omega)]
-    exact get_le16_put_le16_same _ (wp + 158) 33120 (by omega)
-      (by simp only [put_le32_len, put_le16_len, put_u8_len]; omega) (by omega) (by omega)
-  · unfold pe_checked_write_min64_opt_typed; dsimp only
     exact get_le32_put_le32_same _ (wp + 196) 16 (by omega)
       (by simp only [put_le32_len, put_le16_len, put_u8_len]; omega) (by omega) (by omega)
   · intro j hj0 hj1
@@ -2546,13 +2535,12 @@ private theorem write_min64_text_sec_spec (d2 : List Int) (wp code_len : Int)
     pe_checked_get_le32_typed d3 (wp + 336) = code_len ∧
     pe_checked_get_le32_typed d3 (wp + 340) = 4096 ∧
     pe_checked_get_le32_typed d3 (wp + 344) = 512 ∧
-    pe_checked_get_le32_typed d3 (wp + 348) = 512 ∧
-    pe_checked_get_le32_typed d3 (wp + 364) = 1610612768 := by
+    pe_checked_get_le32_typed d3 (wp + 348) = 512 := by
   dsimp only
   have hlen : aU8VecLenTyped (pe_checked_write_min64_text_sec_typed d2 wp code_len) = aU8VecLenTyped d2 := by
     unfold pe_checked_write_min64_text_sec_typed; dsimp only
     simp only [put_le32_len, put_u8_len]
-  refine ⟨hlen, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine And.intro hlen (And.intro ?_ (And.intro ?_ (And.intro ?_ (And.intro ?_ ?_))))
   · intro j hj
     unfold pe_checked_write_min64_text_sec_typed; dsimp only
     repeat first | rw [get_u8_put_le32_ne _ _ _ _ (by omega) (by omega) (by omega) (by omega)]
@@ -2572,9 +2560,6 @@ private theorem write_min64_text_sec_spec (d2 : List Int) (wp code_len : Int)
   · unfold pe_checked_write_min64_text_sec_typed; dsimp only
     repeat rw [get_le32_put_le32_ne _ _ _ _ (by omega)]
     exact get_le32_put_le32_same _ (wp + 348) 512 (by omega)
-      (by simp only [put_le32_len, put_u8_len]; omega) (by omega) (by omega)
-  · unfold pe_checked_write_min64_text_sec_typed; dsimp only
-    exact get_le32_put_le32_same _ (wp + 364) 1610612768 (by omega)
       (by simp only [put_le32_len, put_u8_len]; omega) (by omega) (by omega)
 
 /-- Theorem 18: Universal encode-then-validate round-trip for `pe-encode-min64-into` covering
@@ -2629,7 +2614,7 @@ theorem pe_encode_min64_into_roundtrip_universal
   have hs1 := write_min64_dos_coff_spec d0 wp machine hwp0 (by rw [hd0_len]; exact hwp1) (by omega) hd0_zero
   dsimp only at hs1
   generalize hd1_def : pe_checked_write_min64_dos_coff_typed d0 wp machine = d1 at hs1 ⊢
-  have hs2 := write_min64_opt_spec d1 wp hwp0 (by rw [hs1.1, hd0_len]; exact hwp1) hs1.2.2.2.2.2.2.2.2.2
+  have hs2 := write_min64_opt_spec d1 wp hwp0 (by rw [hs1.1, hd0_len]; exact hwp1) hs1.2.2.2.2.2.2.2.2
   dsimp only at hs2
   generalize hd2_def : pe_checked_write_min64_opt_typed d1 wp = d2 at hs2 ⊢
   have hs3 := write_min64_text_sec_spec d2 wp code_len hwp0 (by rw [hs2.1, hs1.1, hd0_len]; exact hwp1) hclen
@@ -2651,73 +2636,92 @@ theorem pe_encode_min64_into_roundtrip_universal
   have hb_mz0 : pe_checked_get_u8_typed out wp = 77 := by rw [hout_lt88 _ (by omega)]; exact hs1.2.1
   have hb_mz1 : pe_checked_get_u8_typed out (wp + 1) = 90 := by rw [hout_lt88 _ (by omega)]; exact hs1.2.2.1
   have hb_lf : pe_checked_get_le32_typed out (wp + 60) = 64 := by
+    have hd1_lf : pe_checked_get_le32_typed d1 (wp + 60) = 64 := by
+      rw [<- hd1_def]; unfold pe_checked_write_min64_dos_coff_typed; dsimp only
+      rw [get_le32_put_le16_ne _ _ _ _ (by omega), get_le32_put_le16_ne _ _ _ _ (by omega),
+          get_le32_put_le16_ne _ _ _ _ (by omega), get_le32_put_le16_ne _ _ _ _ (by omega),
+          get_le32_put_u8_ne _ _ _ _ (by omega), get_le32_put_u8_ne _ _ _ _ (by omega)]
+      rw [get_le32_put_le32_same _ (wp + 60) _ (by omega)
+        (by simp only [put_u8_len, hd0_len]; omega) (by omega) (by omega)]
     unfold pe_checked_get_le32_typed
     rw [hout_lt88 _ (by omega), hout_lt88 _ (by omega), hout_lt88 _ (by omega), hout_lt88 _ (by omega)]
-    exact hs1.2.2.2.1
+    exact hd1_lf
   have hb_sig : pe_checked_pe_sig_ok_p_typed out (wp + 64) = true := by
     unfold pe_checked_pe_sig_ok_p_typed
     rw [hout_lt88 _ (by omega), hout_lt88 _ (by omega), hout_lt88 _ (by omega), hout_lt88 _ (by omega)]
-    exact hs1.2.2.2.2.1
+    exact hs1.2.2.2.1
   have hb_mach : pe_checked_get_le16_typed out (wp + 64 + 4) = machine := by
     rw [show wp + 64 + 4 = wp + 68 by omega]
     unfold pe_checked_get_le16_typed
     rw [hout_lt88 _ (by omega), hout_lt88 _ (by omega)]
-    exact hs1.2.2.2.2.2.1
+    exact hs1.2.2.2.2.1
   have hb_nsects : pe_checked_get_le16_typed out (wp + 64 + 4 + 2) = 1 := by
     rw [show wp + 64 + 4 + 2 = wp + 70 by omega]
     unfold pe_checked_get_le16_typed
     rw [hout_lt88 _ (by omega), hout_lt88 _ (by omega)]
-    exact hs1.2.2.2.2.2.2.1
+    exact hs1.2.2.2.2.2.1
   have hb_optsz : pe_checked_get_le16_typed out (wp + 64 + 4 + 16) = 240 := by
     rw [show wp + 64 + 4 + 16 = wp + 84 by omega]
     unfold pe_checked_get_le16_typed
     rw [hout_lt88 _ (by omega), hout_lt88 _ (by omega)]
-    exact hs1.2.2.2.2.2.2.2.1
+    exact hs1.2.2.2.2.2.2.1
   have hb_coff_chars : pe_checked_get_le16_typed out (wp + 64 + 4 + 18) = 34 := by
     rw [show wp + 64 + 4 + 18 = wp + 86 by omega]
     unfold pe_checked_get_le16_typed
     rw [hout_lt88 _ (by omega), hout_lt88 _ (by omega)]
-    exact hs1.2.2.2.2.2.2.2.2.1
+    exact hs1.2.2.2.2.2.2.2.1
   have hb_magic : pe_checked_get_le16_typed out (wp + 64 + 24) = 523 := by
+    have hd2_mag : pe_checked_get_le16_typed d2 (wp + 88) = 523 := by
+      rw [<- hd2_def]; unfold pe_checked_write_min64_opt_typed; dsimp only
+      repeat first | rw [get_le16_put_le32_ne _ _ _ _ (by omega)]
+                   | rw [get_le16_put_le16_ne _ _ _ _ (by omega)]
+                   | rw [get_le16_put_u8_ne _ _ _ _ (by omega)]
+      rw [get_le16_put_le16_same d1 (wp + 88) _ (by omega)
+        (by rw [hs1.1, hd0_len]; omega) (by omega) (by omega)]
     rw [show wp + 64 + 24 = wp + 88 by omega]
     unfold pe_checked_get_le16_typed
     rw [hout_lt328 _ (by omega), hout_lt328 _ (by omega)]
-    exact hs2.2.2.1
+    exact hd2_mag
   have hb_entry : pe_checked_get_le32_typed out (wp + 64 + 24 + 16) = 4096 := by
     rw [show wp + 64 + 24 + 16 = wp + 104 by omega]
     unfold pe_checked_get_le32_typed
     rw [hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega)]
-    exact hs2.2.2.2.1
+    exact hs2.2.2.1
   have hb_salign : pe_checked_get_le32_typed out (wp + 64 + 24 + 32) = 4096 := by
     rw [show wp + 64 + 24 + 32 = wp + 120 by omega]
     unfold pe_checked_get_le32_typed
     rw [hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega)]
-    exact hs2.2.2.2.2.1
+    exact hs2.2.2.2.1
   have hb_falign : pe_checked_get_le32_typed out (wp + 64 + 24 + 36) = 512 := by
     rw [show wp + 64 + 24 + 36 = wp + 124 by omega]
     unfold pe_checked_get_le32_typed
     rw [hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega)]
-    exact hs2.2.2.2.2.2.1
+    exact hs2.2.2.2.2.1
   have hb_szimg : pe_checked_get_le32_typed out (wp + 64 + 24 + 56) = 8192 := by
     rw [show wp + 64 + 24 + 56 = wp + 144 by omega]
     unfold pe_checked_get_le32_typed
     rw [hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega)]
-    exact hs2.2.2.2.2.2.2.1
+    exact hs2.2.2.2.2.2.1
   have hb_szhdr : pe_checked_get_le32_typed out (wp + 64 + 24 + 60) = 512 := by
     rw [show wp + 64 + 24 + 60 = wp + 148 by omega]
     unfold pe_checked_get_le32_typed
     rw [hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega)]
-    exact hs2.2.2.2.2.2.2.2.1
+    exact hs2.2.2.2.2.2.2.1
   have hb_dll : pe_checked_get_le16_typed out (wp + 64 + 24 + 70) = 33120 := by
+    have hd2_dll : pe_checked_get_le16_typed d2 (wp + 158) = 33120 := by
+      rw [<- hd2_def]; unfold pe_checked_write_min64_opt_typed; dsimp only
+      rw [get_le16_put_le32_ne _ _ _ _ (by omega)]
+      rw [get_le16_put_le16_same _ (wp + 158) _ (by omega)
+        (by simp only [put_le32_len, put_le16_len, put_u8_len, hs1.1, hd0_len]; omega) (by omega) (by omega)]
     rw [show wp + 64 + 24 + 70 = wp + 158 by omega]
     unfold pe_checked_get_le16_typed
     rw [hout_lt328 _ (by omega), hout_lt328 _ (by omega)]
-    exact hs2.2.2.2.2.2.2.2.2.1
+    exact hd2_dll
   have hb_ndirs : pe_checked_get_le32_typed out (wp + 64 + 24 + 108) = 16 := by
     rw [show wp + 64 + 24 + 108 = wp + 196 by omega]
     unfold pe_checked_get_le32_typed
     rw [hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega)]
-    exact hs2.2.2.2.2.2.2.2.2.2.1
+    exact hs2.2.2.2.2.2.2.2.1
   have hb_vsz : pe_checked_get_le32_typed out (wp + 328 + 8) = code_len := by
     rw [show wp + 328 + 8 = wp + 336 by omega]
     unfold pe_checked_get_le32_typed
@@ -2737,19 +2741,23 @@ theorem pe_encode_min64_into_roundtrip_universal
     rw [show wp + 328 + 20 = wp + 348 by omega]
     unfold pe_checked_get_le32_typed
     rw [hout_lt512 _ (by omega), hout_lt512 _ (by omega), hout_lt512 _ (by omega), hout_lt512 _ (by omega)]
-    exact hs3.2.2.2.2.2.1
+    exact hs3.2.2.2.2.2
   have hb_chars : pe_checked_get_le32_typed out (wp + 328 + 36) = 1610612768 := by
+    have hd3_chars : pe_checked_get_le32_typed d3 (wp + 364) = 1610612768 := by
+      rw [<- hd3_def]; unfold pe_checked_write_min64_text_sec_typed; dsimp only
+      rw [get_le32_put_le32_same _ (wp + 364) _ (by omega)
+        (by simp only [put_le32_len, put_u8_len, hs2.1, hs1.1, hd0_len]; omega) (by omega) (by omega)]
     rw [show wp + 328 + 36 = wp + 364 by omega]
     unfold pe_checked_get_le32_typed
     rw [hout_lt512 _ (by omega), hout_lt512 _ (by omega), hout_lt512 _ (by omega), hout_lt512 _ (by omega)]
-    exact hs3.2.2.2.2.2.2
+    exact hd3_chars
   have hdd_zero : ∀ k : Int, 0 ≤ k → k < 16 →
       pe_checked_get_le32_typed out (wp + 200 + k * 8 + 4) = 0 := by
     intro k hk0 hk1
     unfold pe_checked_get_le32_typed
     rw [hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega), hout_lt328 _ (by omega),
-        hs2.2.2.2.2.2.2.2.2.2.2 _ (by omega) (by omega), hs2.2.2.2.2.2.2.2.2.2.2 _ (by omega) (by omega),
-        hs2.2.2.2.2.2.2.2.2.2.2 _ (by omega) (by omega), hs2.2.2.2.2.2.2.2.2.2.2 _ (by omega) (by omega)]
+        hs2.2.2.2.2.2.2.2.2 _ (by omega) (by omega), hs2.2.2.2.2.2.2.2.2 _ (by omega) (by omega),
+        hs2.2.2.2.2.2.2.2.2 _ (by omega) (by omega), hs2.2.2.2.2.2.2.2.2 _ (by omega) (by omega)]
     rfl
   have hdd1 : pe_checked_scan_ddirs_typed out wp (wp + 200) 16 1024 8192 1024 = 1024 := by
     have hsp := pe_scan_ddirs_sound out wp (wp + 200) 16 1024 8192 1024 (by omega) (by omega)
@@ -3210,7 +3218,7 @@ theorem witness_err_neg1_to_neg4_args_dos_sig_coff :
                Bool.not_true, Bool.false_eq_true, show ¬ ((16 : Int) < 1) by omega,
                show ¬ ((16 : Int) > 96) by omega, show ¬ ((65536 : Int) < 4096) by omega,
                decide_false, show (32 : Int) - 0 = 32 by omega, hdc, show (-2 : Int) < 0 by omega, ↓reduceDIte]
-    exact (pe_meta_fail_clears_slots_1_to_9 pe_checked_pe_meta_new_typed (-2) hnew_len).2.2.2.2
+    rw [(pe_meta_fail_clears_slots_1_to_9 pe_checked_pe_meta_new_typed (-2) hnew_len).2.2.2.2]
   · unfold pe_checked_pe_validate_typed pe_checked_pe_validate_into_typed
     rw [hlen64]
     have hb0 : pe_checked_get_u8_typed (sparseBuf 64 (fun _ => 0)) 0 = 0 :=
@@ -3223,7 +3231,7 @@ theorem witness_err_neg1_to_neg4_args_dos_sig_coff :
                Bool.not_true, Bool.false_eq_true, show ¬ ((16 : Int) < 1) by omega,
                show ¬ ((16 : Int) > 96) by omega, show ¬ ((65536 : Int) < 4096) by omega,
                decide_false, show (64 : Int) - 0 = 64 by omega, hdc, show (-2 : Int) < 0 by omega, ↓reduceDIte]
-    exact (pe_meta_fail_clears_slots_1_to_9 pe_checked_pe_meta_new_typed (-2) hnew_len).2.2.2.2
+    rw [(pe_meta_fail_clears_slots_1_to_9 pe_checked_pe_meta_new_typed (-2) hnew_len).2.2.2.2]
   · let f : Nat → Int := fun k => if k = 0 then 77 else if k = 1 then 90 else if k = 60 then 64 else 0
     change pe_checked_pe_validate_typed (sparseBuf 128 f) 0 128 0 16 65536 = -3
     unfold pe_checked_pe_validate_typed pe_checked_pe_validate_into_typed
@@ -3243,12 +3251,12 @@ theorem witness_err_neg1_to_neg4_args_dos_sig_coff :
          by rw [show (0 : Int) + 60 = 60 by omega, hlf]; rfl,
          by rw [show (0 : Int) + 60 = 60 by omega, hlf]; exact hsig⟩
     simp only [show ¬ (aI64VecLenTyped pe_checked_pe_meta_new_typed < 10) by omega,
-               show pe_checked_check_bounds_typed 128 0 128 = true by decide,
+               show pe_checked_check_bounds_typed (Nat.cast (128 : Nat)) 0 128 = true by decide,
                show pe_checked_pe_flags_valid_p_typed 0 = true by decide,
                Bool.not_true, Bool.false_eq_true, show ¬ ((16 : Int) < 1) by omega,
                show ¬ ((16 : Int) > 96) by omega, show ¬ ((65536 : Int) < 4096) by omega,
                decide_false, show (128 : Int) - 0 = 128 by omega, hdc, show (-3 : Int) < 0 by omega, ↓reduceDIte]
-    exact (pe_meta_fail_clears_slots_1_to_9 pe_checked_pe_meta_new_typed (-3) hnew_len).2.2.2.2
+    rw [(pe_meta_fail_clears_slots_1_to_9 pe_checked_pe_meta_new_typed (-3) hnew_len).2.2.2.2]
   · let f : Nat → Int := fun k => if k = 0 then 77 else if k = 1 then 90 else if k = 60 then 64
                                   else if k = 64 then 80 else if k = 65 then 69 else 0
     change pe_checked_pe_validate_typed (sparseBuf 128 f) 0 128 0 16 65536 = -4
@@ -3277,12 +3285,12 @@ theorem witness_err_neg1_to_neg4_args_dos_sig_coff :
          by rw [show (0 : Int) + 60 = 60 by omega, hlf]; exact hsig,
          Or.inl (by rw [show (0 : Int) + 60 = 60 by omega, hlf, show (0 : Int) + 64 + 4 + 2 = 70 by omega, hns])⟩
     simp only [show ¬ (aI64VecLenTyped pe_checked_pe_meta_new_typed < 10) by omega,
-               show pe_checked_check_bounds_typed 128 0 128 = true by decide,
+               show pe_checked_check_bounds_typed (Nat.cast (128 : Nat)) 0 128 = true by decide,
                show pe_checked_pe_flags_valid_p_typed 0 = true by decide,
                Bool.not_true, Bool.false_eq_true, show ¬ ((16 : Int) < 1) by omega,
                show ¬ ((16 : Int) > 96) by omega, show ¬ ((65536 : Int) < 4096) by omega,
                decide_false, show (128 : Int) - 0 = 128 by omega, hdc, show (-4 : Int) < 0 by omega, ↓reduceDIte]
-    exact (pe_meta_fail_clears_slots_1_to_9 pe_checked_pe_meta_new_typed (-4) hnew_len).2.2.2.2
+    rw [(pe_meta_fail_clears_slots_1_to_9 pe_checked_pe_meta_new_typed (-4) hnew_len).2.2.2.2]
 
 /-- Theorem 22: Concrete witnesses for `-5` Optional Header validation: PE32 (`0x10B`) rejected
     under `FLAG-REQUIRE-PE32PLUS` (`flags = 1`) and accepted under `flags = 0`, plus non-pow2
@@ -3325,19 +3333,13 @@ theorem witness_err_neg5_opt_hdr_pe32_and_pe32plus :
     refine ⟨Or.inl trivial, fun h => by omega, fun _ => rfl, by omega, by omega, by decide,
             by decide, by decide, by omega, by omega, by decide, by omega, by omega, by omega,
             by decide, fun _ => by omega, by omega, by omega⟩
-  · have hsp := pe_validate_opt_hdr_spec (sparseBuf 1024 ffa) 88 240 368 1024 0 65536
-    dsimp only at hsp
-    have hne4 : pe_checked_validate_opt_hdr_typed (sparseBuf 1024 ffa) 88 240 368 1024 0 65536 ≠ -4 := by
-      intro h4; have := hsp.1.mp h4; omega
-    have hne0 : pe_checked_validate_opt_hdr_typed (sparseBuf 1024 ffa) 88 240 368 1024 0 65536 ≠ 0 := by
-      intro h0
-      have hfa := (hsp.2.1.mp h0).2.2.2.2.2.1
-      rw [show (88 : Int) + 36 = 124 by omega, hfa_fa] at hfa
-      exact absurd hfa (by decide)
-    rcases hsp.2.2 with h0 | h4 | h5
-    · exact absurd h0 hne0
-    · exact absurd h4 hne4
-    · exact h5
+  . unfold pe_checked_validate_opt_hdr_typed; dsimp only
+    rw [hfa_mag, show (88 : Int) + 36 = 124 by omega, hfa_fa]
+    simp only [show Not ((523 : Int) = 267) by omega, show Not ((240 : Int) < 112) by omega,
+               show Not ((768 : Int) < 512) by omega, show Not ((768 : Int) > 65536) by omega,
+               show pe_checked_pow2_u32_p_typed 768 = false by decide,
+               decide_true, decide_false, Bool.not_true, Bool.not_false,
+               Bool.and_false, Bool.false_and, Bool.false_eq_true, dite_false, dite_true]
 
 /-- Theorem 23: Concrete witnesses for `-6` section header bounds/alignment and `-7` Data Directory
     bounds (Certificate Table `d = 4` file-offset bounds vs RVA directory `d = 0` image bounds). -/
