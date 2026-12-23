@@ -801,7 +801,8 @@
                   (append (xa-air-opt-hrefine-prefix-selftest)
                     (append (xa-air-opt-ptw-fbox-prefix-selftest)
                       (append (xa-air-opt-split-and-guards-selftest)
-                        (append (xa-air-opt-w4j-bitop-selftest) (xa-air-opt-w4j-c2-selftest))))))))))))))
+                        (append (xa-air-opt-w4j-bitop-selftest)
+                          (append (xa-air-opt-w4j-c2-selftest) (xa-air-opt-w4j-c3-selftest)))))))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -9400,3 +9401,59 @@
               (xa-air-opt-licm-st-check fq-cext-ok "w4j-c2-f32q-cold-cext")
               (xa-air-opt-licm-st-check fq-mix-ok "w4j-c2-f32q-mixed-edge-no-narrow"))
         nil))))
+
+;; Count `v.broadcast` ops in instruction vector `iv[i..n)`.
+(def- xa-air-opt-w4j-c3-bc-cnt ((iv vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (xa-air-opt-w4j-c3-bc-cnt iv (fx+ i 1) n
+      (if (equal (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref iv i))) "v.broadcast") (fx+ acc 1) acc))))
+
+;; Unit tests for Wave-4J Commit 3: 15-YMM explicit SysV splat-hoist cap, Win64 6-FP-reg gate, AArch64/Wasm32/unstamped 14-reg gate.
+(def xa-air-opt-w4j-c3-selftest ()
+  (let* ((cap-ok (and (fx= (xa-lvf-splat-cap nil) 14)
+                      (fx= (xa-lvf-splat-cap '("loop-opt")) 14)
+                      (fx= (xa-lvf-splat-cap '("tgt-x64-sysv")) 15)
+                      (fx= (xa-lvf-splat-cap '("loop-opt" "tgt-x64-sysv")) 15)
+                      (fx= (xa-lvf-splat-cap '("tgt-win64")) 6)
+                      (fx= (xa-lvf-splat-cap '("loop-opt" "tgt-win64")) 6)
+                      (fx= (xa-lvf-splat-cap '("tgt-x64-sysv" "tgt-win64")) 6)
+                      (fx= (xa-lvf-splat-cap '("tgt-a64")) 14)
+                      (fx= (xa-lvf-splat-cap '("tgt-wasm")) 14)))
+         ;; Build a synthetic loop body with 7 loop-live non-broadcast scalar `f32` values (`nfp = 7`) and 8 distinct
+         ;; loop-invariant `v.broadcast` ops used sequentially (`peak_body = 1` before hoisting).
+         (vt (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                "s0" "f32") "s1" "f32") "s2" "f32") "s3" "f32") "s4" "f32") "s5" "f32") "s6" "f32") "s7" "f32")
+                "f0" "f32") "f1" "f32") "f2" "f32") "f3" "f32") "f4" "f32") "f5" "f32") "f6" "f32") "v_in" '(vec "f32" 8)))
+         (vty '(vec "f32" 8)) (vtop (xa-air-top vty))
+         (mk-bc (lambda (dn sn) (xa-air-mk-inst (list (list dn vty)) "v.broadcast" (list vtop (xa-air-vop sn)) nil nil nil)))
+         (mk-va (lambda (dn a b) (xa-air-mk-inst (list (list dn vty)) "v.fadd" (list vtop (xa-air-vop a) (xa-air-vop b)) nil nil nil)))
+         (mk-fa (lambda (dn a b) (xa-air-mk-inst (list (list dn "f32")) "l.fadd" (list (xa-air-vop a) (xa-air-vop b)) nil nil nil)))
+         (vb (vec (funcall mk-fa "f1" "f0" "f0") (funcall mk-fa "f2" "f1" "f0")
+                  (funcall mk-fa "f3" "f2" "f1") (funcall mk-fa "f4" "f3" "f2")
+                  (funcall mk-fa "f5" "f4" "f3") (funcall mk-fa "f6" "f5" "f4")
+                  (funcall mk-bc "b0" "s0") (funcall mk-va "a0" "v_in" "b0")
+                  (funcall mk-bc "b1" "s1") (funcall mk-va "a1" "a0" "b1")
+                  (funcall mk-bc "b2" "s2") (funcall mk-va "a2" "a1" "b2")
+                  (funcall mk-bc "b3" "s3") (funcall mk-va "a3" "a2" "b3")
+                  (funcall mk-bc "b4" "s4") (funcall mk-va "a4" "a3" "b4")
+                  (funcall mk-bc "b5" "s5") (funcall mk-va "a5" "a4" "b5")
+                  (funcall mk-bc "b6" "s6") (funcall mk-va "a6" "a5" "b6")
+                  (funcall mk-bc "b7" "s7") (funcall mk-va "a7" "a6" "b7")))
+         (vhdr (xa-air-mk-blk -1 "vh" nil (vec) nil nil))
+         (tm0 (xa-air-mk-term "ret" (list (xa-air-vop "a7")) nil nil))
+         (fx (vec (vec) (map) vt))
+         (r15 (xa-lvf-hoist-splats-ex nil vb vhdr tm0 fx 15))
+         (r14 (xa-lvf-hoist-splats-ex nil vb vhdr tm0 fx 14))
+         (r6 (xa-lvf-hoist-splats-ex nil vb vhdr tm0 fx 6))
+         (sysv-ok (and (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 0 r15) 0 (vec-len (nth 0 r15)) 0) 6)
+                       (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 1 r15) 0 (vec-len (nth 1 r15)) 0) 2)))
+         (a64-ok (and (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 0 r14) 0 (vec-len (nth 0 r14)) 0) 5)
+                      (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 1 r14) 0 (vec-len (nth 1 r14)) 0) 3)))
+         (w64-ok (and (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 0 r6) 0 (vec-len (nth 0 r6)) 0) 0)
+                      (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 1 r6) 0 (vec-len (nth 1 r6)) 0) 8))))
+    (xa-air-opt-licm-st-fails
+      (list (xa-air-opt-licm-st-check cap-ok "w4j-c3-splat-cap-target-gates")
+            (xa-air-opt-licm-st-check sysv-ok "w4j-c3-sysv-15ymm-hoists-one-more")
+            (xa-air-opt-licm-st-check a64-ok "w4j-c3-a64-wasm-14-cap-preserved")
+            (xa-air-opt-licm-st-check w64-ok "w4j-c3-win64-6-cap-guards-spills"))
+      nil)))
