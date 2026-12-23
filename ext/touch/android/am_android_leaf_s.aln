@@ -428,6 +428,14 @@
   (if (and (= kind 6) (= flags 4)) (return (if (> live prior) 1028 1024)))
   (return 1024))
 
+;; Pass-1 scroll checks: 8 tests content Q4 x live scale against the physical cap. For 9, the requested
+;; jump must match the window sequence and restore offset after Java long clamping. Bit 1024 marks a live op.
+(def am_and_s_scroll_ok ((kind i64) (content i64) (extent i64) (target i64) (seq i64) (jump i64) (restore i64)) -> i64
+  (if (= kind 8) (return (if (<= (* content extent) 1073741824) 1025 1024)))
+  (let* ((limit i64 (- content extent))
+         (y i64 (call-leaf am_and_s_clamp target 0 (if (> limit 0) limit 0))))
+    (return (if (and (= kind 9) (= seq jump) (= y restore)) 1025 1024))))
+
 ;; Scalar dispatcher behind the single `nativeLeafScalar` JNI entry point (op codes in AlienJniBridge.LEAF_*).
 (def am_and_s_scalar ((op i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64
   (if (= op 0) (return (call-leaf am_and_s_prop_ok a b)))
@@ -465,6 +473,7 @@
   (if (= op 26) (return (call-leaf am_and_s_commit a b c d e)))
   (if (= op 27) (return (call-leaf am_and_s_settle a b c d e f g)))
   (if (= op 28) (return (call-leaf am_and_s_track a b c d)))
+  (if (= op 29) (return (call-leaf am_and_s_scroll_ok a b c d e f g)))
   (return 0))
 
 ;; 1 iff slice s is a well-formed C-ABI region: length >= 0 and a NULL base only when empty. Every slice

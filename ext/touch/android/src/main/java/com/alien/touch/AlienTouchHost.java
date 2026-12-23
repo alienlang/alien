@@ -72,6 +72,7 @@ public final class AlienTouchHost implements AutoCloseable {
         this(hostPolicyMask, backend, slabTier, AmProtocol.PROFILE_LEGACY_V1);
     }
 
+    /** Probe required leaf operations before acquiring a native handle or installing backend listeners. */
     public AlienTouchHost(int hostPolicyMask, AlienViewBackend backend, int slabTier, int profile) {
         if (backend == null) throw new IllegalArgumentException("backend must not be null");
         if (!AmProtocol.isValidProfile(profile)) throw new IllegalArgumentException("Invalid profile: " + profile);
@@ -83,6 +84,7 @@ public final class AlienTouchHost implements AutoCloseable {
             throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_SETTLE (op 27)");
         }
         trackPlan(0, 0, 0L, 0L);
+        AlienViewReconciler.scrollOk(0, 0, 0, 0, 0, 0, 0);
         this.instanceGen = NEXT_INSTANCE_GEN.getAndIncrement();
         this.deepLinkQueue = new AlienDeepLinkQueue(this.instanceGen, null);
         this.ownerThread = Thread.currentThread();

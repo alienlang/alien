@@ -245,6 +245,13 @@ public final class AlienViewReconciler {
         return tape;
     }
 
+    /** Check a live scroll surface or a lazy jump. Reject missing dispatch even outside AlienTouchHost. */
+    static boolean scrollOk(int kind, long content, int extent, long target, long seq, long jump, long restore) {
+        long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_SCROLL_OK, kind, content, extent, target, seq, jump, restore);
+        if ((v & 1024L) == 0L) throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_SCROLL_OK (op 29)");
+        return (v & 1L) != 0L;
+    }
+
     /** Per-patch Pass-1 validation context eliminating repeated lazy-allocation boilerplate. */
     private final class PatchCtx {
         final byte[] bytes;
@@ -644,6 +651,68 @@ public final class AlienViewReconciler {
             op.reset(opcode); op.incarnation = node.incarnation; op.a = nodeId; op.b = targetYQ4; op.c = jumpSeq;
         }
 
+        /** Walk each index in slot order, ignoring tombstones and ids recreated as another kind. */
+        private void validateSet(int kind, AmProtocol.LongSet ids) {
+            if (ids == null) return;
+            if (kind == AmProtocol.VIEW_LAZY_LIST && stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<>(4);
+            for (int i = 0, cap = ids.capacity(); i < cap; i++) {
+                if (!ids.isSlotOccupied(i)) continue;
+                long id = ids.keyAt(i);
+                ShadowNode n = AlienReconcilerSupport.overlayGet(baseNodes, stagedNodes, id);
+                if (n == null || n.kind != kind) continue;
+                if (kind == AmProtocol.VIEW_LAZY_LIST) validateWindow(n);
+                else if (kind == AmProtocol.VIEW_SCROLL_VIEW) {
+                    if (!scrollOk(kind, n.scrollContentHQ4, displayScaleQ4, 0, 0, 0, 0)) {
+                        throw new PatchValidationException(
+                            "SCROLL_VIEW " + id + " content_h exceeds 4,194,304 px at live scale");
+                    }
+                } else if (n.nativeKind.isEmpty()) {
+                    throw new PatchValidationException("VIEW_NATIVE " + id + " missing required PROP_NATIVE_KIND");
+                }
+            }
+        }
+
+        /** Keep error strings off the success path. */
+        private PatchValidationException windowError(long id, String reason) {
+            return new PatchValidationException("LAZY_LIST " + id + " " + reason);
+        }
+
+        /** Rebase before checking row frames, then report coverage errors before checking the last jump. */
+        private void validateWindow(ShadowNode n) {
+            long id = n.id;
+            if (!n.hasWindow || !n.hasFrame) throw windowError(id, "missing window or frame");
+            if (listFrameHChanged != null && listFrameHChanged.contains(id)
+                    && (listWindowUpdated == null || !listWindowUpdated.contains(id))) {
+                throw windowError(id, "changed frame height without OP_LIST_WINDOW");
+            }
+            long rows = n.endIdx - n.firstIdx;
+            long base = AlienJniBridge.leaf(AlienJniBridge.LEAF_LAZY_CHECK, rows, n.itemHQ4, displayScaleQ4,
+                n.windowOriginYQ4, n.contentHQ4, n.hQ4, n.restoreScrollYQ4);
+            if (base == -1L) throw windowError(id, "window span exceeds 2,097,152 px");
+            if (base >= 0L && base != n.logicalBaseYQ4) {
+                n = nodeMut(id, "LAZY_LIST rebase");
+                n.logicalBaseYQ4 = base;
+                if (rebasedLists == null) rebasedLists = new AmProtocol.LongSet(4);
+                rebasedLists.add(id);
+            }
+            if (n.childrenRaw.size() != (int) rows) throw windowError(id, "child count != window row count");
+            for (int k = 0, count = n.childrenRaw.size(); k < count; k++) {
+                ShadowNode row = AlienReconcilerSupport.overlayGet(baseNodes, stagedNodes, n.childrenRaw.getLong(k));
+                if (row == null || !row.hasFrame || row.yQ4 != k * n.itemHQ4 || row.hQ4 != n.itemHQ4) {
+                    throw windowError(id, "row slot " + k + " frame mismatch");
+                }
+            }
+            if (base < 0L) throw windowError(id, "restore_scroll_y_q4 not covered by window");
+            long[] st = scrollToTargets == null ? null : scrollToTargets.get(id);
+            if (st != null) {
+                boolean match = scrollOk(n.kind, n.contentHQ4, n.hQ4, st[0], st[1], n.jumpSeq, n.restoreScrollYQ4);
+                if (listWindowUpdated == null || !listWindowUpdated.contains(id) || !match) {
+                    throw windowError(id, "OP_SCROLL_TO validation mismatch");
+                }
+            }
+        }
+
+        /** Validate committed before created nodes of each kind, after text pairs and role checks. */
         void validatePostOps() {
             AlienReconcilerSupport.validateFinalTextPairs(textOps, textRevOps, baseNodes, stagedNodes);
             /* Role immutability: pre-existing nodes cannot change role across main root, presentation root, and child. */
@@ -663,25 +732,11 @@ public final class AlienViewReconciler {
                 }
             }
             AmProtocol.LongSet scroll = tracked[AmProtocol.VIEW_SCROLL_VIEW], lazy = tracked[AmProtocol.VIEW_LAZY_LIST];
-            if (!isFullReset && !scroll.isEmpty()) {
-                AlienReconcilerSupport.validateScrollViewsInSet(scroll, baseNodes, stagedNodes, displayScaleQ4);
-            }
-            if (createdScrollViewIds != null) {
-                AlienReconcilerSupport.validateScrollViewsInSet(createdScrollViewIds, baseNodes, stagedNodes, displayScaleQ4);
-            }
-            if (!isFullReset && !lazy.isEmpty()) {
-                if (stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(4);
-                rebasedLists = AlienReconcilerSupport.validateLazyListsInSet(lazy, baseNodes, stagedNodes,
-                    displayScaleQ4, listFrameHChanged, listWindowUpdated, scrollToTargets, rebasedLists);
-            }
-            if (createdLazyListIds != null) {
-                if (stagedNodes == null) stagedNodes = new AmProtocol.LongObjMap<ShadowNode>(4);
-                rebasedLists = AlienReconcilerSupport.validateLazyListsInSet(createdLazyListIds, baseNodes, stagedNodes,
-                    displayScaleQ4, listFrameHChanged, listWindowUpdated, scrollToTargets, rebasedLists);
-            }
-            if (createdNativeIds != null) {
-                AlienReconcilerSupport.validateCreatedNativeNodes(createdNativeIds, baseNodes, stagedNodes);
-            }
+            if (!isFullReset && !scroll.isEmpty()) validateSet(AmProtocol.VIEW_SCROLL_VIEW, scroll);
+            validateSet(AmProtocol.VIEW_SCROLL_VIEW, createdScrollViewIds);
+            if (!isFullReset && !lazy.isEmpty()) validateSet(AmProtocol.VIEW_LAZY_LIST, lazy);
+            validateSet(AmProtocol.VIEW_LAZY_LIST, createdLazyListIds);
+            validateSet(AmProtocol.VIEW_NATIVE, createdNativeIds);
             if (isWave3 && wave3CheckIds != null && !wave3CheckIds.isEmpty()) {
                 AlienReconcilerSupport.validateWave3CandidateNodes(wave3CheckIds, baseNodes, stagedNodes, shadowPresent);
             }
@@ -906,6 +961,7 @@ public final class AlienViewReconciler {
         nextIncarnation = patch.nextIncarnation;
     }
 
+    /** Clear the shadow and all its secondary indexes together on reset. */
     private void clearCommittedNodes() {
         committedNodes.clear();
         committedFieldIdToNode.clear();
