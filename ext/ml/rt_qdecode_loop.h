@@ -462,30 +462,25 @@ typedef struct {
     _Alignas(64) _Atomic bool mlp_bad;
 } RtQdFastCtx;
 
+#if defined(__AVX512F__)
 static inline void rt_qd_fast_q4g32_slice(const float *a, const uint8_t *qw, const void *sc,
                                           float *out, int64_t n, int64_t k, int64_t c0, int64_t c1) {
-#if defined(__AVX512F__)
-    RtQgemmTask qt = {
-        .a = a, .qw = qw, .sw = (const float *)sc, .out = out,
-        .mode = RT_QUANT_Q4_G32, .impl = RT_QGEMM_IMPL_AVX512,
-        .m = 1, .n = n, .k = k, .a_k_stride = k, .group_size = 32
-    };
+    RtQgemmTask qt = { .a = a, .qw = qw, .sw = (const float *)sc, .out = out, .mode = RT_QUANT_Q4_G32,
+                       .impl = RT_QGEMM_IMPL_AVX512, .m = 1, .n = n, .k = k, .a_k_stride = k, .group_size = 32 };
     rt_qgemm_q4_g32_m1_avx512(&qt, c0, c1);
-#else
-    (void)a; (void)qw; (void)sc; (void)out; (void)n; (void)k; (void)c0; (void)c1;
-#endif
 }
+#endif
 
-static inline void rt_qd_fast_mat_range(RtQdFastCtx *c, uint8_t mode, RtQdFmt f,
-                                        const uint8_t *qw, const void *sc, int64_t nb,
-                                        int64_t n, int64_t p0, int64_t p1, float *dst) {
+static inline void rt_qd_fast_mat_range(RtQdFastCtx *c, uint8_t mode, RtQdFmt f, const uint8_t *qw,
+                                        const void *sc, int64_t nb, int64_t n, int64_t p0, int64_t p1, float *dst) {
     if (mode == 1) {
+#if defined(__AVX512F__)
         int64_t c0 = p0 * 32, c1 = p1 * 32 < n ? p1 * 32 : n;
         rt_qd_fast_q4g32_slice(c->b.h, qw, sc, dst, n, nb * RT_QD_QK, c0, c1);
+#endif
     } else if (mode == 2) {
 #if RT_CPU_HAS_AVX512_BF16
-        rt_qd_bf16_mat((const uint16_t *)(const void *)c->b.qa_d, (const uint16_t *)(const void *)qw,
-                       nb * RT_QD_QK, n, p0, p1, dst + p0 * 32);
+        rt_qd_bf16_mat((const uint16_t *)(const void *)c->b.qa_d, (const uint16_t *)(const void *)qw, nb * RT_QD_QK, n, p0, p1, dst + p0 * 32);
 #endif
     } else {
         rt_qd_fast_mat_pairs(c->tier, f, c->b.qa_d, c->b.da_d, c->b.corr_d, qw, (const uint16_t *)sc, nb, n, p0, p1, dst);
@@ -495,14 +490,10 @@ static inline void rt_qd_fast_mat_range(RtQdFastCtx *c, uint8_t mode, RtQdFmt f,
 static void rt_qd_fast_qkv_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int64_t nb_d,
                                  int64_t pq, int64_t pk, int64_t u0, int64_t u1) {
     const RtQdLlamaSpec *sp = c->sp;
-    if (u0 < pq)
-        rt_qd_fast_mat_range(c, L->mode, L->fq, L->qw_q, L->sc_q, nb_d, sp->d, u0, u1 < pq ? u1 : pq, c->b.q);
+    if (u0 < pq) rt_qd_fast_mat_range(c, L->mode, L->fq, L->qw_q, L->sc_q, nb_d, sp->d, u0, u1 < pq ? u1 : pq, c->b.q);
     if (u1 > pq && u0 < pq + pk)
-        rt_qd_fast_mat_range(c, L->mode, L->fq, L->qw_k, L->sc_k, nb_d, sp->kw,
-                             u0 > pq ? u0 - pq : 0, (u1 < pq + pk ? u1 : pq + pk) - pq, c->b.k);
-    if (u1 > pq + pk)
-        rt_qd_fast_mat_range(c, L->mode, L->fq, L->qw_v, L->sc_v, nb_d, sp->kw,
-                             u0 > pq + pk ? u0 - pq - pk : 0, u1 - pq - pk, c->b.v);
+        rt_qd_fast_mat_range(c, L->mode, L->fq, L->qw_k, L->sc_k, nb_d, sp->kw, u0 > pq ? u0 - pq : 0, (u1 < pq + pk ? u1 : pq + pk) - pq, c->b.k);
+    if (u1 > pq + pk) rt_qd_fast_mat_range(c, L->mode, L->fq, L->qw_v, L->sc_v, nb_d, sp->kw, u0 > pq + pk ? u0 - pq - pk : 0, u1 - pq - pk, c->b.v);
 }
 
 static inline void rt_qd_add_vec(const float *res, const float *src, float *dst, int64_t nc) {
@@ -514,15 +505,17 @@ static inline void rt_qd_add_vec(const float *res, const float *src, float *dst,
     for (; j < nc; ++j) dst[j] = res[j] + src[j];
 }
 
-static void rt_qd_fast_proj_add_range(RtQdTier tier, uint8_t mode, RtQdFmt f, const float *in_f32,
-                                      const int8_t *qa, const float *da, const int32_t *corr,
-                                      const uint8_t *qw, const void *sc_v,
-                                      int64_t nb, int64_t n, const float *res, float *dst,
-                                      int64_t u0, int64_t u1) {
+static void rt_qd_fast_proj_add_range(RtQdTier tier, uint8_t mode, RtQdFmt f, const float *in_f32, const int8_t *qa,
+                                      const float *da, const int32_t *corr, const uint8_t *qw, const void *sc_v,
+                                      int64_t nb, int64_t n, const float *res, float *dst, int64_t u0, int64_t u1) {
     if (mode == 1) {
+#if defined(__AVX512F__)
         int64_t c0 = u0 * 32, c1 = u1 * 32 < n ? u1 * 32 : n;
         rt_qd_fast_q4g32_slice(in_f32, qw, sc_v, dst, n, nb * RT_QD_QK, c0, c1);
         rt_qd_add_vec(res + c0, dst + c0, dst + c0, c1 - c0);
+#else
+        (void)in_f32;
+#endif
         return;
     }
     float tmp[64];
@@ -532,6 +525,8 @@ static void rt_qd_fast_proj_add_range(RtQdTier tier, uint8_t mode, RtQdFmt f, co
         if (mode == 2) {
 #if RT_CPU_HAS_AVX512_BF16
             rt_qd_bf16_mat((const uint16_t *)(const void *)qa, (const uint16_t *)(const void *)qw, nb * RT_QD_QK, n, u, e, tmp);
+#else
+            return;
 #endif
         } else if (e - u == 2) {
             rt_qd_fast_pair2(tier, f, qa, da, corr, qw, (const uint16_t *)sc_v, nb, u, tmp);
@@ -551,10 +546,10 @@ static inline void rt_qd_swiglu_vec(const float *gbuf, const float *ubuf, float 
     for (; j < nc; ++j) dst[j] = rt_silu_f32(gbuf[j]) * ubuf[j];
 }
 
-static void rt_qd_fast_swiglu_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int64_t nb_d,
-                                    int32_t down_bias, int64_t u0, int64_t u1) {
-    const RtQdLlamaSpec *sp = c->sp;
+static void rt_qd_fast_swiglu_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int64_t nb_d, int32_t down_bias, int64_t u0, int64_t u1) {
     if (L->mode == 1) {
+#if defined(__AVX512F__)
+        const RtQdLlamaSpec *sp = c->sp;
         float gbuf[32], ubuf[32];
         for (int64_t u = u0; u < u1; ++u) {
             int64_t c0 = u * 32, c1 = c0 + 32 < sp->ff ? c0 + 32 : sp->ff, nc = c1 - c0;
@@ -563,11 +558,12 @@ static void rt_qd_fast_swiglu_range(RtQdFastCtx *c, const RtQdLlamaLayer *L, int
             rt_qd_fast_q4g32_slice(c->b.h, L->qw_u + c0 * (sp->d / 2), (const float *)L->sc_u + c0 * (sp->d / 32), ubuf, nc, sp->d, 0, nc);
             rt_qd_swiglu_vec(gbuf, ubuf, c->b.mlp + c0, (int)nc);
         }
+#endif
         return;
     }
     if (L->mode == 2) {
 #if RT_CPU_HAS_AVX512_BF16
-        const int64_t d = sp->d, kp = d >> 1;
+        const int64_t d = c->sp->d, kp = d >> 1;
         const size_t ps = (size_t)kp * 64u;
         const uint16_t *abf = (const uint16_t *)(const void *)c->b.qa_d;
         const uint16_t *wg = (const uint16_t *)(const void *)L->qw_g, *wu = (const uint16_t *)(const void *)L->qw_u;
@@ -617,8 +613,9 @@ static void rt_qd_fast_lm_range(RtQdFastCtx *c, int64_t nb_d, int64_t u0, int64_
             if (sp->lm_mode == 1) rt_gemv_f32_nrange(c->b.h, sp->lm_fp + c0 * sp->d, tmp, nc, sp->d, true, 0, nc);
             else {
 #if defined(__AVX512F__)
-                rt_qgemm_q8_m1_avx512(c->b.h, (const int8_t *)(sp->lm_qw + c0 * sp->d), sp->lm_sc_f32 + c0,
-                                      tmp, sp->d, 0, nc, RT_QGEMM_IMPL_AVX512);
+                rt_qgemm_q8_m1_avx512(c->b.h, (const int8_t *)(sp->lm_qw + c0 * sp->d), sp->lm_sc_f32 + c0, tmp, sp->d, 0, nc, RT_QGEMM_IMPL_AVX512);
+#else
+                return;
 #endif
             }
             memcpy(c->b.logits + c0, tmp, (size_t)nc * sizeof(float));
