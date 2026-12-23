@@ -8,15 +8,17 @@
 (import ml.h100_b1_fp8 :as b1fp8)
 (import ml.h100_b1_qkv_rope :as b1qkv)
 (import ml.h100_b1_swiglu :as b1swi)
+(import h100_b1_swiglu_fast :as b1swif)
 (import ml.h100_b1_kvq :as b1kvq)
 
-;; Writes all 5 Pure-Alien Batch 1 sm_90a PTX 8.5 modules (43 kernels) into directory dir.
+;; Writes all 6 Pure-Alien Batch 1 sm_90a PTX 8.5 modules (44 kernels) into directory dir.
 (def emit-all ((dir str)) -> i64 (!io !fs !fs-ro !try)
   (sh/mkdir-p dir)
   (sh/write-atomic (sh/path-join dir "h100_b1_flash_decode.ptx") (b1fd/h100-b1-flash-decode-ptx) 420)
   (sh/write-atomic (sh/path-join dir "h100_b1_fp8.ptx") (b1fp8/h100-b1-fp8-ptx) 420)
   (sh/write-atomic (sh/path-join dir "h100_b1_qkv_rope.ptx") (b1qkv/h100-b1-qkv-rope-ptx) 420)
   (sh/write-atomic (sh/path-join dir "h100_b1_swiglu.ptx") (b1swi/h100-b1-swiglu-ptx) 420)
+  (sh/write-atomic (sh/path-join dir "h100_b1_swiglu_fast.ptx") (b1swif/h100-b1-swiglu-fast-ptx) 420)
   (sh/write-atomic (sh/path-join dir "h100_b1_kvq.ptx") (b1kvq/h100-b1-kvq-ptx) 420)
   0)
 

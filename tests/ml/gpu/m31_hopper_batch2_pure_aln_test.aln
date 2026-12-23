@@ -3,7 +3,7 @@
 ;;;
 ;;; Verifies ext/ml/hopper/{h100_b2_*,emit_h100_b2_ptx}.aln and h100_cu_driver.c:
 ;;;   1. Explicit --caps none compilation check over all 11 pure Batch 2 .aln modules.
-;;;   2. Deterministic emission of all 4 Batch 2 PTX 8.5 / sm_90a modules (30 entries total).
+;;;   2. Deterministic emission of all 4 Batch 2 PTX 8.5 / sm_90a modules (32 entries total).
 ;;;   3. Structural PTX invariants: 0 bra.uni, 0 reserved %pm0/%pm1, exact match.any.sync,
 ;;;      bar.red.or.pred, mma.sync.aligned.m16n8k16, cp.async.cg, shfl.sync.idx 7171 operand,
 ;;;      degree-13 FP64 exp, and pairwise 8-way W4A16 GEMV reduction tree.
@@ -121,29 +121,37 @@
            (fx= (count-occ b "ld.volatile.shared.u16" 0 0) want-lv)
            (check-embed-entry-counts emb (cdr specs))))))
 
-;; Checks suite-specific PTX invariants across all 4 Batch 2 modules (30 entries).
+;; Checks suite-specific PTX invariants across all 4 Batch 2 modules (32 entries).
 (def- check-emitted-b2 ((moe str) (emb str) (w4 str) (w8 str)) -> bool
   (let ((w4-ls (split-lines w4)) (w8-ls (split-lines w8)))
     (and (check-mod-common "moe" moe 11)
          (check-mod-common "embed" emb 7)
          (check-mod-common "w4a16" w4 5)
-         (check-mod-common "w8a16_rms" w8 7)
+         (check-mod-common "w8a16_rms" w8 9)
          (check! "moe topk entry" (has? moe ".visible .entry k_h100_moe_topk_softmax_bf16("))
          (check! "moe scatter hardware match.any.sync.b32" (has? moe "match.any.sync.b32"))
          (check! "moe combine entry" (has? moe ".visible .entry k_h100_moe_combine_bf16("))
-         (check! "embed per-entry hardware bar.red.or.pred & ld.volatile.shared.u16 counts + zero sm_bad"
+         (check! "embed per-entry hardware bar.red.or.pred & 0 ld.volatile.shared.u16 counts + zero sm_bad"
                  (and (not (has? emb "sm_bad"))
                       (check-embed-entry-counts emb
                         '(("k_h100_embed_validate_cu" 1 0)
                           ("k_h100_embed_pool_l2norm_bf16" 1 0)
                           ("k_h100_qkv_rope_d64_bf16" 0 0)
                           ("k_h100_embed_varlen_fa_bf16_d128_c0" 1 0)
-                          ("k_h100_embed_varlen_fa_bf16_d128_c1" 3 256)
+                          ("k_h100_embed_varlen_fa_bf16_d128_c1" 3 0)
                           ("k_h100_embed_varlen_fa_bf16_d64_c0" 1 0)
-                          ("k_h100_embed_varlen_fa_bf16_d64_c1" 3 256)))))
-         (check! "embed varlen cp.async.cg" (has? emb "cp.async.cg.shared.global.L2::128B"))
-         (check! "embed varlen m16n8k16" (has? emb "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
-         (check! "embed causal masked ld.volatile.shared.u16" (has? emb "ld.volatile.shared.u16"))
+                          ("k_h100_embed_varlen_fa_bf16_d64_c1" 3 0)))))
+         (check! "embed varlen cp.async.cg L2::128B & L2::256B"
+                 (and (has? emb "cp.async.cg.shared.global.L2::128B")
+                      (has? emb "cp.async.cg.shared.global.L2::256B")))
+         (check! "embed varlen Hopper WGMMA m64n128k16 & m64n64k16"
+                 (and (has? emb "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16")
+                      (has? emb "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16")))
+         (check! "embed varlen dynamic SMEM size trap" (has? emb "%dynamic_smem_size"))
+         (check! "embed varlen unordered NaN guards (setp.geu/setp.ltu)"
+                 (and (has? emb "setp.geu.f32") (has? emb "setp.ltu.f32")))
+         (check! "embed varlen epilogue warp barrier before FP64 fallback"
+                 (has? emb "bar.warp.sync"))
          (check! "embed exact fp64 row fallback" (has? emb "cvt.rni.f64.f64"))
          (check! "embed degree-13 fp64 exp coeff 1/13!" (has? emb "0d3DE6124613A86D09"))
          (check! "embed qkv rope d64 entry" (has? emb ".visible .entry k_h100_qkv_rope_d64_bf16("))
@@ -154,9 +162,12 @@
          (check! "w4a16 m16n8k16" (has? w4 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
          (check! "w8a16 signed int8 shl->shr.s32(24)->cvt.rn.f32.s32 operand flow"
                  (fx>= (count-w8-s8-ext w8-ls 0) 32))
-         (check! "w8a16 rmsnorm add0/add1"
+         (check! "w8a16 rmsnorm add0/add1 & warp w_add0/w_add1 + vote.sync.any.pred"
                  (and (has? w8 ".visible .entry k_h100_rmsnorm_bf16_add0(")
-                      (has? w8 ".visible .entry k_h100_rmsnorm_bf16_add1("))))))
+                      (has? w8 ".visible .entry k_h100_rmsnorm_bf16_add1(")
+                      (has? w8 ".visible .entry k_h100_rmsnorm_bf16_w_add0(")
+                      (has? w8 ".visible .entry k_h100_rmsnorm_bf16_w_add1(")
+                      (has? w8 "vote.sync.any.pred"))))))
 
 ;; Splits s on newline characters in O(N) without quadratic appends.
 (def- split-lines-loop ((s str) (i i64) (acc (list str))) -> (list str)
@@ -209,8 +220,8 @@
       (and (check-ptxas-one ptxas dir "h100_b2_moe" 11 11)
            (check-ptxas-one ptxas dir "h100_b2_embed" 7 7)
            (check-ptxas-one ptxas dir "h100_b2_w4a16" 5 5)
-           (check-ptxas-one ptxas dir "h100_b2_w8a16_rms" 7 7)
-           (progn (print "[PASS] m31 ptxas -arch=sm_90a -v (30 entries, 0 spills, 0 stack)") t)))))
+           (check-ptxas-one ptxas dir "h100_b2_w8a16_rms" 9 9)
+           (progn (print "[PASS] m31 ptxas -arch=sm_90a -v (32 entries, 0 spills, 0 stack)") t)))))
 
 ;; Verifies all 11 pure Batch 2 modules compile under --caps none.
 (def- check-caps-none ((alien-bin str) (mods (list str))) -> bool (!io !fs-ro !exec !try)
@@ -363,6 +374,11 @@
        "  if (g_kfail) { *k = NULL; return 500; }\n"
        "  FakeKern *fk = (FakeKern*)calloc(1, sizeof(FakeKern)); fk->l = fl; strncpy(fk->nm, nm, 63); *k = fk; return 0;\n"
        "}\n"
+       "CUresult cuKernelSetAttribute(int attr, int val, CUkernel k, CUdevice d) {\n"
+       "  (void)d; FakeKern *fk = (FakeKern*)k; if (!fk || !fk->l || !fk->l->live) return 400;\n"
+       "  if (attr != 8 || val != 82944) return 1;\n"
+       "  return 0;\n"
+       "}\n"
        "CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,\n"
        "                        unsigned smem, CUstream st, void **pp, void **ex) {\n"
        "  (void)ex; FakeKern *fk = (FakeKern*)f; CUcontext c = cur_ctx(); unsigned long long cid = id_for_ctx(c);\n"
@@ -495,6 +511,7 @@
        "  CHK(alien_h100_moe_gate_dispatch_bf16((void*)0x1000000,4096,8,2,(void*)0x2000000,(void*)0x3000000,(void*)0x4000000,(void*)0x5000000,(void*)0x6000000,(void*)0x7000000,(void*)0xfffffffffffffff8ULL,ws,0) == -3, 18);\n"
        "  CHK(alien_h100_w4a16_gemv_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,(void*)0x400000,1,128,120,0) == -1, 19);\n"
        "  CHK(alien_h100_embed_varlen_fa_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,(void*)0x400000,(void*)0x500000,4,8,8,64,256,64,10,0,0,0.1f,1,0) == -1, 20);\n"
+       "  CHK(alien_h100_embed_varlen_fa_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,(void*)0x400000,(void*)0x500000,1,1,1,64,256,2147483521,0,0,0,0.1f,1,0) == -1, 2001);\n"
        "  /* 5b. Exact pthread_cond_wait waiter rendezvous + loader/waiter & default-logging error-path cancel */\n"
        "  fake_cu_reset_stats(); fake_cu_load_gate(1); fake_cu_reset_drv_waits();\n"
        "  pthread_t rt0, rt1, rt2; void *rr0 = NULL, *rr1 = NULL, *rr2 = NULL;\n"
@@ -540,7 +557,8 @@
        "  CHK(alien_h100_w8a16_gemv_bf16((void*)0x7f10000000ULL,(void*)0x7f20000000ULL,(void*)0x7f30000000ULL,(void*)0x7f40000000ULL,16,4096,4096,stA)==0 && (int32_t)fake_cu_last_arg(4)==16, 34);\n"
        "  CHK(alien_h100_w8a16_dequant_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,64,256,stA)==0 && (int32_t)fake_cu_last_arg(4)==256, 35);\n"
        "  CHK(alien_h100_qkv_rope_d64_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,(void*)0x4000000,(void*)0x5000000,(void*)0x6000000,(void*)0x7000000,16,8,4,128,stA)==0 && (int32_t)fake_cu_last_arg(10)==128, 36);\n"
-       "  CHK(alien_h100_add_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,(void*)0x10000,4,128,1e-6f,stA)==0 && strcmp(fake_cu_last_fn(),\"k_h100_rmsnorm_bf16_add1\")==0, 37);\n"
+       "  CHK(alien_h100_add_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,(void*)0x10000,4,128,1e-6f,stA)==0 && strcmp(fake_cu_last_fn(),\"k_h100_rmsnorm_bf16_w_add1\")==0, 37);\n"
+       "  CHK(alien_h100_add_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,(void*)0x10000,4,2048,1e-6f,stA)==0 && strcmp(fake_cu_last_fn(),\"k_h100_rmsnorm_bf16_add1\")==0, 371);\n"
        "  /* 7. Context-independent CUlibrary: 9 live ctxs x 100 calls = 900 calls with 0 reloads + 36 ctxs x 4 mods + ABA cid */\n"
        "  fake_cu_set_aba(1, 5000ULL); fake_cu_reset_stats();\n"
        "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==0, 38);\n"
@@ -677,6 +695,30 @@
                         (if re-ran " + readelf(NODELETE)" " (readelf skipped)")))
             t))))))
 
+;; Verifies embed-sw128-verify-layout positive (D=64 & D=128 K-major/MN-major) and negative cases.
+(def- verify-sw128-layouts ((alien-bin str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((run-one
+          (lambda ((label str) (args-s str) (want str))
+            (let ((r (sh/exec-cmd (list alien-bin "--lib-dir" "lib" "--jit-aln"
+                                        "ext/ml/hopper/h100_b2_embed_fa.aln"
+                                        "--call" "h100_b2_embed_fa/embed-sw128-verify-layout"
+                                        "--args" args-s) nil)))
+              (check! (cat "sw128 layout " label ": " (at r 1) (at r 2))
+                      (and (fx= (at r 0) 0) (has? (at r 1) want)))))))
+    (run-one "d64 k_major ok" "(128 64 2 16384 5 k_major 2 512 82944)" "t")
+    (run-one "d64 mn_major ok" "(128 64 2 16384 5 mn_major 128 512 82944)" "t")
+    (run-one "d128 k_major ok" "(64 128 2 16384 5 k_major 2 512 82944)" "t")
+    (run-one "d128 mn_major ok" "(64 128 2 16384 5 mn_major 128 512 82944)" "t")
+    (run-one "bad k16_step rej" "(128 64 2 16384 5 mn_major 2 512 82944)" "nil")
+    (run-one "bad panel_step rej" "(64 128 2 16384 5 k_major 2 256 82944)" "nil")
+    (run-one "bad stage_bytes rej" "(64 128 2 8192 5 k_major 2 512 82944)" "nil")
+    (run-one "bad dyn_smem rej" "(64 128 2 16384 5 k_major 2 512 81920)" "nil")
+    (run-one "panel 32 rej" "(64 2048 32 262144 1 k_major 2 512 262144)" "nil")
+    (run-one "bogus layout -1 rej" "(128 64 2 16384 5 bogus -1 512 82944)" "nil")
+    (run-one "n_stages wrap rej" "(128 64 2 16384 140737488355333 k_major 2 512 82944)" "nil")
+    (print "[PASS] m31 embed-sw128-verify-layout (4 positive + 7 negative geometry/step/overflow checks)"))
+  0)
+
 ;; Main entrypoint.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let ((alien-run (resolve-bin "ALIEN_RUN" "build/alien-run" "alien-run"))
@@ -690,7 +732,8 @@
                 "ext/ml/hopper/h100_b2_embed_fa_ops.aln" "ext/ml/hopper/h100_b2_embed_rope.aln"
                 "ext/ml/hopper/h100_b2_w4a16.aln" "ext/ml/hopper/h100_b2_w8a16_rms.aln"
                 "ext/ml/hopper/h100_b2_host_util.aln"))
-        (print "[PASS] m31 --caps none verified on all 11 pure Batch 2 modules"))
+        (print "[PASS] m31 --caps none verified on all 11 pure Batch 2 modules")
+        (verify-sw128-layouts alien-bin))
       (print "[SKIP] m31 alien binary not found; skipping --caps none check"))
     (sh/with-temp-dir "m31_hb2_"
       (lambda ((tmp str))
@@ -715,7 +758,7 @@
             (check! "w4a16 deterministic" (equal w41 w42))
             (check! "w8a16_rms deterministic" (equal w81 w82))
             (check-emitted-b2 m1 e1 w41 w81)
-            (print "[PASS] m31 30/30 Batch 2 Pure-Alien sm_90a PTX structural invariants")
+            (print "[PASS] m31 32/32 Batch 2 Pure-Alien sm_90a PTX structural invariants")
             (maybe-check-ptxas d1)
             (maybe-check-host-abi tmp)
             (print "M31_HOPPER_BATCH2_PURE_ALN_OK")
