@@ -222,11 +222,12 @@
            (s1 (fx- cap 352))
            (slim (if (fx< s0 s1) s0 s1))
            (end88 (fx- end 88))
-           ((d1 !u8-vec) (enter-decode-fast! s p end88 o floor slim last dst))
+           (can-fast (and (fx>= slim 0) (fx>= end88 0) (fx<= p end88) (fx<= o slim)))
+           ((d1 !u8-vec) (if can-fast (enter-decode-fast! s p end88 o floor slim dst) dst))
            (u1 (u8-vec-len d1))
-           (p1 (u8-vec-u32-at d1 (fx- u1 12)))
-           (o1 (u8-vec-u32-at d1 (fx- u1 8)))
-           (last1 (fx- (u8-vec-u32-at d1 (fx- u1 4)) 1)))
+           (p1 (if can-fast (u8-vec-u32-at d1 (fx- u1 12)) p))
+           (o1 (if can-fast (u8-vec-u32-at d1 (fx- u1 8)) o))
+           (last1 (if (fx> p1 p) (fx- o1 4) last)))
       (if (fx>= p1 end)
         (u8-vec-set-u32 d1 (fx- u1 4) (fxor 2147483648 7))
         (bind (st q r dist len2 np pos2 ec) (parse-slow-seq s p1 end o1 floor cap last1 (byte s p1))
@@ -317,30 +318,29 @@
   ;; Encodes a raw LZ4 block with no frame or size prefix.
   (def block-compress ((s str)) -> (res/Result str str) (enc/encode s))
 
-  ;; Zero-call, 0-BCE, PWF-hoisted inner LZ4 sequence loop over affine !u8-vec dst (physical len >= buf-lim + 384).
-  ;; Keeps hi < 15 100% straight-line zero-BCE and handles common hi == 15 (15..64B lits, dist >= 16, low <= 12) inline!
-  (def- decode-u8-fast ((s str) (p i64) (end88 i64) (o i64) (floor i64) (buf-lim i64)
-                        (last i64) (dst !u8-vec)) -> !u8-vec
+  ;; Zero-call, 0-BCE, PWF-hoisted 7-param inner LZ4 sequence loop over affine !u8-vec dst (physical len >= buf-lim + 384).
+  ;; Handles both linked (floor == 0) and independent multi-block frames (floor > 0); drops loop-carried last for smaller frame!
+  (def- decode-u8-fast ((s str) (p i64) (end88 i64) (o i64) (floor i64) (buf-lim i64) (dst !u8-vec)) -> !u8-vec
     (if (or (fx< p 0) (fx> p end88) (fx< o 0) (fx> o buf-lim))
-      (exit-fast dst p o last)
+      (exit-fast dst p o 0)
       (let* ((token (byte s p)) (hi (fxshr token 4)) (low (fxand token 15)) (q0 (fx+ p 1)))
         (if (fx= hi 15)
           (let ((lex (byte s q0)))
             (if (or (fx> lex 17) (fx> low 12))
-              (exit-fast dst p o last)
+              (exit-fast dst p o 0)
               (let* ((lits (fx+ 15 lex)) (q1 (fx+ q0 1)) (r (fx+ q1 lits)) (pos (fx+ o lits))
                      (dist (bytes-u16-at s r)) (src (fx- pos dist)))
-                (if (or (fx< dist 16) (fx< src floor) (fx> pos buf-lim))
-                  (exit-fast dst p o last)
+                (if (or (fx< dist 16) (fx< src floor) (fx> src buf-lim) (fx< pos 0) (fx> pos buf-lim))
+                  (exit-fast dst p o 0)
                   (let* (((c0 !u8-vec) (u8-vec-set-u64 dst o (bytes-u64-at s q1)))
                          ((c1 !u8-vec) (u8-vec-set-u64 c0 (fx+ o 8) (bytes-u64-at s (fx+ q1 8))))
                          ((c2 !u8-vec) (u8-vec-set-u64 c1 (fx+ o 16) (bytes-u64-at s (fx+ q1 16))))
                          ((dlit !u8-vec) (u8-vec-set-u64 c2 (fx+ o 24) (bytes-u64-at s (fx+ q1 24)))))
-                    (decode-u8-fast s (fx+ r 2) end88 (fx+ pos (fx+ low 4)) floor buf-lim pos
+                    (decode-u8-fast s (fx+ r 2) end88 (fx+ pos (fx+ low 4)) floor buf-lim
                                     (u8-vec-copy dlit pos dlit src 16)))))))
           (let* ((r (fx+ q0 hi)) (pos (fx+ o hi)) (dist (bytes-u16-at s r)) (src (fx- pos dist)))
-            (if (or (fx= dist 0) (fx< src floor) (fx> src buf-lim) (fx> pos buf-lim))
-              (exit-fast dst p o last)
+            (if (or (fx= dist 0) (fx< src floor) (fx> src buf-lim) (fx< pos 0) (fx> pos buf-lim))
+              (exit-fast dst p o 0)
               (let* (((dl0 !u8-vec) (u8-vec-set-u64 dst o (bytes-u64-at s q0)))
                      ((dlit !u8-vec) (u8-vec-set-u64 dl0 (fx+ o 8) (bytes-u64-at s (fx+ q0 8)))))
                 (if (fx< low 15)
@@ -354,14 +354,14 @@
                                    ((dm1 !u8-vec) (if (fx<= low 4) dm0 (u8-vec-copy dm0 (fx+ pos 8) dm0 (fx+ src 8) 8))))
                               (if (fx<= low 12) dm1 (u8-vec-copy dm1 (fx+ pos 16) dm1 (fx+ src 16) 4))))
                            (t (copy-lz4-tiny dlit pos src dist)))))
-                    (decode-u8-fast s (fx+ r 2) end88 (fx+ pos (fx+ low 4)) floor buf-lim pos dmatch))
+                    (decode-u8-fast s (fx+ r 2) end88 (fx+ pos (fx+ low 4)) floor buf-lim dmatch))
                   (let* ((m (fx+ r 2)) (extra (byte s m)) (mlen (fx+ 19 extra)) (on (fx+ pos mlen)))
                     (if (or (fx= extra 255) (fx> on buf-lim)
                             (fx< dist 16)
                             (and (fx< dist 32) (fx> mlen 32))
                             (and (fx< dist 64) (fx> mlen 64))
                             (fx> mlen 256))
-                      (exit-fast dlit p o last)
+                      (exit-fast dlit p o 0)
                       (let (((dmatch !u8-vec)
                              (cond
                                ((fx>= dist 64) (copy-lz4-64 dlit pos src mlen))
@@ -371,19 +371,18 @@
                                (t
                                 (let (((dm0 !u8-vec) (u8-vec-copy dlit pos dlit src 16)))
                                   (u8-vec-copy dm0 (fx+ pos 16) dm0 (fx+ src 16) 16))))))
-                        (decode-u8-fast s (fx+ m 1) end88 on floor buf-lim pos dmatch))))))))))))
+                        (decode-u8-fast s (fx+ m 1) end88 on floor buf-lim dmatch))))))))))))
 
   ;; Non-recursive entry wrapper proving full non-negative/upper SSA ipa-ub bounds on s (end88 <= len-88) and dst (slim <= len-384).
-  (def- enter-decode-fast! ((s str) (p i64) (end88 i64) (o i64) (floor i64) (slim i64)
-                            (last i64) (dst !u8-vec)) -> !u8-vec
+  (def- enter-decode-fast! ((s str) (p i64) (end88 i64) (o i64) (floor i64) (slim i64) (dst !u8-vec)) -> !u8-vec
     (let ((sn (len s)) (un (u8-vec-len dst)))
       (if (and (fx>= sn 88) (fx>= un 384)
                (fx>= end88 0) (fx< end88 268435456) (fx<= end88 (fx- sn 88))
                (fx>= slim 0) (fx< slim 268435456) (fx<= slim (fx- un 384))
                (fx>= floor 0) (fx<= floor slim)
                (fx>= p 0) (fx<= p end88) (fx>= o 0) (fx<= o slim))
-        (decode-u8-fast s p end88 o floor slim last dst)
-        (exit-fast dst p o last))))
+        (decode-u8-fast s p end88 o floor slim dst)
+        (exit-fast dst p o 0))))
 
   ;; Parses the frame descriptor, checks its checksum and rejects external dictionaries.
   (def- frame ((s str) (p i64) (cap i64) (msg str)) -> out/Emit
