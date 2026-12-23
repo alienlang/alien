@@ -112,11 +112,20 @@
                                 "--quoted-def" "xa-vulkan-spirv-leaves-src"
                                 "--out" (sh/path-join gen-dir "vulkan_spirv_leaves.o")
                                 "--alien" al "--verifier" vf))
-    (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" (cat "-I" gen-dir))))
+    (checked! timer "120" (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln"
+                                "--quoted-def" "auto" "--visibility" "hidden"
+                                "--out" (sh/path-join gen-dir "rt_vulkan_ops_leaves.o")
+                                "--alien" al "--verifier" vf))
+    (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" gen-dir))))
 
 ;; Returns the host freestanding SPIR-V verifier leaf object built by gen-spirv-flags!.
 (def- spv-leaf-obj ((dir str)) -> str
   (sh/path-join (sh/path-join dir "spv_gen") "vulkan_spirv_leaves.o"))
+
+;; Returns the host freestanding Vulkan ops leaf object built by gen-spirv-flags!.
+(def- vkops-leaf-obj ((dir str)) -> str
+  (sh/path-join (sh/path-join dir "spv_gen") "rt_vulkan_ops_leaves.o"))
 
 ;; Returns the strict C11 flag list shared by every native build of the C boundary.
 (def- strict-flags ((gen-flags (list str))) -> (list str)
@@ -145,9 +154,9 @@
                                 "--file" "tests/ml/fixtures/m13_vulkan_driver.aln" "--out-obj" out))
     out))
 
-;; Returns the C boundary, backend, verifier leaf and Pure-Alien driver objects linked into every executable.
+;; Returns the C boundary, backend, verifier/ops leaves and Pure-Alien driver objects linked into every executable.
 (def- driver-srcs ((dir str)) -> (list str)
-  (list "tests/ml/fixtures/m13_vulkan_driver.c" "ext/ml/rt_vulkan_ops.c" (spv-leaf-obj dir)
+  (list "tests/ml/fixtures/m13_vulkan_driver.c" "ext/ml/rt_vulkan_ops.c" (spv-leaf-obj dir) (vkops-leaf-obj dir)
         (sh/path-join dir "m13_vulkan_driver_host.o")))
 
 ;; Links the driver with `cc` plus extra flags and returns the executable path.
@@ -275,6 +284,7 @@
         (if (fx= (len cc) 0)
           (print "[SKIP] Android NDK build: aarch64-linux-android26-clang not found under $ANDROID_NDK_HOME")
           (let* ((a64-o (sh/path-join dir "vulkan_spirv_leaves_a64.o"))
+                 (a64-vko (sh/path-join dir "rt_vulkan_ops_leaves_a64.o"))
                  (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
                            ((not (null (sh/which "alien-run"))) (str (sh/which "alien-run")))
                            (t "alien-run")))
@@ -289,9 +299,14 @@
                     "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
                     "--target" "aarch64-none" "--format" "elf64"
                     "--out" a64-o "--alien" al "--verifier" vf))
+            (checked! timer "120"
+              (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                    "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
+                    "--target" "aarch64-none" "--format" "elf64"
+                    "--out" a64-vko "--alien" al "--verifier" vf))
             (checked! timer "300"
               (append (list cc) (strict-flags gen-flags)
-                      (list "tests/ml/fixtures/m13_vulkan_driver.c" "ext/ml/rt_vulkan_ops.c" a64-o
+                      (list "tests/ml/fixtures/m13_vulkan_driver.c" "ext/ml/rt_vulkan_ops.c" a64-o a64-vko
                             (alien-driver-obj! dir "aarch64-linux-android" "aarch64-linux-android" timer)
                             "-o" (sh/path-join dir "m13-vulkan-android") "-ldl" "-lm")))
             (print "[PASS] Android NDK aarch64-linux-android26-clang -Werror: dlopen(libvulkan.so) backend + driver"))))))
@@ -356,7 +371,7 @@
              "  RtVulkanStatus st = rt_vulkan_init_ex(&ctx, argc > 1 ? argv[1] : NULL, err, sizeof(err));\n"
              "  return (st == RT_VULKAN_ERR_UNAVAILABLE && ctx == NULL) ? 0 : 1;\n}\n"))
       (checked! timer "60" (list (str cc) "-std=c11" "-O1" "-g" "-shared" "-fPIC" fake-c "-o" fake-so))
-      (checked! timer "60" (append (list (str cc)) (strict-flags gen-flags) (list "-g" drv-c "ext/ml/rt_vulkan_ops.c" (spv-leaf-obj dir) "-o" drv-exe "-ldl" "-lm")))
+      (checked! timer "60" (append (list (str cc)) (strict-flags gen-flags) (list "-g" drv-c "ext/ml/rt_vulkan_ops.c" (spv-leaf-obj dir) (vkops-leaf-obj dir) "-o" drv-exe "-ldl" "-lm")))
       (checked! timer "60" (list drv-exe fake-so))
       (if (null vg)
         (print "[SKIP] Vulkan extension-count clamp Valgrind check: valgrind not found")
@@ -382,8 +397,8 @@
              "  return (st == RT_VULKAN_ERR_UNAVAILABLE && ctx == NULL && strstr(err, \"SPIR-V\") != NULL) ? 0 : 1;\n}\n"))
       (checked! timer "60"
         (list (str cc) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-              "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" empty-inc) "-I." "-Iext/ml"
-              drv-c "ext/ml/rt_vulkan_ops.c" "-o" drv-exe "-ldl" "-lm"))
+              "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" empty-inc) "-I." "-Iext/ml"
+              drv-c "ext/ml/rt_vulkan_ops.c" (vkops-leaf-obj dir) "-o" drv-exe "-ldl" "-lm"))
       (checked! timer "60" (list drv-exe))
       (print "[PASS] PTX-only build without ALIEN_ML_HAVE_GENERATED_SPIRV compiles cleanly and fails closed with RT_VULKAN_ERR_UNAVAILABLE")
       t)))
