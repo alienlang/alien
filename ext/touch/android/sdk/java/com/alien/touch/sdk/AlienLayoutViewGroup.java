@@ -7,7 +7,7 @@ import android.view.ViewGroup;
 /**
  * Exact-frame ViewGroup positioning every child from AlienTouch's fixed-point
  * q4 layout engine and acting as the bounded physical scroll surface for
- * LAZY_LIST and SCROLL_VIEW containers. Geometry clamping and rect math run in Typed Alien-S.
+ * LAZY_LIST and SCROLL_VIEW containers. Geometry clamping, rect math, and surface bounds run in Typed Alien-S.
  */
 public final class AlienLayoutViewGroup extends ViewGroup {
 
@@ -23,10 +23,8 @@ public final class AlienLayoutViewGroup extends ViewGroup {
         }
     }
 
-    private int surfaceWidthPx = -1;
-    private int surfaceHeightPx = -1;
-    private long logicalBaseYQ4 = 0L;
-    private long windowOriginYQ4 = 0L;
+    /* am_sdk_s_surface_op: [0..1] surface width/height px (-1 = no override), [2] logical base, [3] origin y q4. */
+    private final long[] surface = {-1L, -1L, 0L, 0L};
     private final long[] layoutOut = new long[4];
 
     public AlienLayoutViewGroup(Context context) {
@@ -37,37 +35,26 @@ public final class AlienLayoutViewGroup extends ViewGroup {
 
     /** Configure bounded physical surface size and rebase anchors for LAZY_LIST / SCROLL_VIEW. */
     public void setSurfaceBounds(int widthPx, int heightPx, long logicalBaseYQ4, long windowOriginYQ4) {
-        int clampedW = Math.max(0, widthPx);
-        int clampedH = Math.max(0, heightPx);
-        boolean sizeChanged = (this.surfaceWidthPx != clampedW) || (this.surfaceHeightPx != clampedH);
-        this.logicalBaseYQ4 = logicalBaseYQ4;
-        this.windowOriginYQ4 = windowOriginYQ4;
-        if (!sizeChanged) {
-            return;
+        if (TextMeasureCache.surfaceOp(surface, 0, widthPx, heightPx, logicalBaseYQ4, windowOriginYQ4) == 1) {
+            requestLayout();
         }
-        this.surfaceWidthPx = clampedW;
-        this.surfaceHeightPx = clampedH;
-        requestLayout();
     }
 
     public long getLogicalBaseYQ4() {
-        return logicalBaseYQ4;
+        return surface[2];
     }
 
     public long getWindowOriginYQ4() {
-        return windowOriginYQ4;
+        return surface[3];
     }
 
     public int getSurfaceHeightPx() {
-        return surfaceHeightPx;
+        return (int) surface[1];
     }
 
     /** Drop any surface override before reusing this group as an ordinary layout node. */
     void resetSurfaceBoundsForPool() {
-        surfaceWidthPx = -1;
-        surfaceHeightPx = -1;
-        logicalBaseYQ4 = 0L;
-        windowOriginYQ4 = 0L;
+        TextMeasureCache.surfaceOp(surface, 1, 0, 0, 0L, 0L);
     }
 
     /**
@@ -109,8 +96,8 @@ public final class AlienLayoutViewGroup extends ViewGroup {
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        int measuredW = Math.max(0, (surfaceWidthPx >= 0) ? surfaceWidthPx : MeasureSpec.getSize(widthMeasureSpec));
-        int measuredH = Math.max(0, (surfaceHeightPx >= 0) ? surfaceHeightPx : MeasureSpec.getSize(heightMeasureSpec));
+        int measuredW = Math.max(0, (surface[0] >= 0L) ? (int) surface[0] : MeasureSpec.getSize(widthMeasureSpec));
+        int measuredH = Math.max(0, (surface[1] >= 0L) ? (int) surface[1] : MeasureSpec.getSize(heightMeasureSpec));
 
         long[] out = this.layoutOut;
         int count = getChildCount();
