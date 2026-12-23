@@ -1324,8 +1324,11 @@
                             (not (null atm)) (null (xa-air-term-attrs atm)) (equal (str (xa-air-term-op atm)) "ret")
                             (fx= (xa-list-len atas) 1) (xa-air-opt-licm-var-p (car atas)) (has sm (nth 1 (car atas))))
                        (xa-air-mk-term "ret" (list (get sm (nth 1 (car atas)))) (xa-air-term-src tm) nil))
-                      ((xa-air-opt-loop-ref-p arm)
-                       (xa-air-mk-term "jump" (list (xa-air-bref (nth 1 arm) (xa-air-opt-subst-ops (nth 2 arm) sm nil))) (xa-air-term-src tm) nil))
+                      ((and (xa-air-opt-loop-ref-p arm) (not (null ablk))
+                            (xa-air-vsu-tc-arm-ok-p aid tid b blocks bi tblk tps arm sm))
+                       (let ((nargs (xa-air-rgp-sub-ops (nth 2 arm) sm nil)))
+                         (xa-air-mk-term "jump" (list (xa-air-bref (nth 1 arm) nargs))
+                           (xa-air-term-src tm) nil)))
                       (t nil)))
                (nfn (if (null ntm) nil
                       (xa-air-opt-rebuild-fn fn
