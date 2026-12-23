@@ -848,7 +848,7 @@
                  "  adm_web_seg_verify_step: () => 0, adm_web_ctl_i: () => 0,\n"
                  "  adm_web_clamp_free: () => 0n,\n"
                  "  adm_web_ctl(op, _i, _il, sc, out, cap) {\n"
-                 "    if (op === 0) { fiU8.set([9, 2, 0, 0, 0], out); return 5; }\n"
+                 "    if (op === 0) { fiU8.set([9, 3, 0, 0, 0], out); return 5; }\n"
                  "    fiU8[sc + 190000] = 0xaa; fiU8[out + cap - 1] = 0xbb;\n"
                  "    if (fiMode === 0) { fiU8[out] = 99; return 4; }\n"
                  "    return -1;\n"
@@ -1146,7 +1146,14 @@
     "  'W10N: inspect MvRec & >404B log head ignored');\n"
     "const w1 = C.planSealLogWindow(true, 5n, 6n, 3n), w0 = C.planSealLogWindow(false, 0n, 0n, 3n);\n"
     "chk(keys(w1) === 'reqLsn,endLsn,endRec' && w1.endLsn === 5n && w1.endRec === true\n"
-    "  && w0.endLsn === -1n && w0.reqLsn === 3n, 'W10N: seal log window MvRec');\n"))
+    "  && w0.endLsn === -1n && w0.reqLsn === 3n, 'W10N: seal log window MvRec');\n"
+    "const huge = 'x'.repeat(8 << 20), memA = C.webCodecMemoryBytes(), t0 = performance.now();\n"
+    "let encErr = ''; try { C.admkEncode({ ...kRec, edId: huge }); } catch (e) { encErr = e.code; }\n"
+    "chk(encErr === 'bad-argument' && C.admkDecode(C.admkEncode(kRec), huge, 'db') === null\n"
+    "  && !C.checkSyncPolicy(true, null, huge).ok && C.checkCkptChunk(huge, 1, 1, 1, 1, false) === -1\n"
+    "  && C.wcCtlIn(32, [huge]) === null && C.wcCtlIn(30, [huge]) === null && C.wcCtlIn(10, [huge]) === null\n"
+    "  && C.webCodecMemoryBytes() === memA && performance.now() - t0 < 100,\n"
+    "  'R2: 8 MiB bogus string args reject in O(1) without growing Wasm memory');\n"))
 
 ;; JS for Suite 37 part B: op 30 schema validation plus live get/stats/poll, durability-lost & checkpoint shaping.
 (def- w10n-probe-live-js () -> str
@@ -1203,7 +1210,20 @@
     "chk(evs.length === 1 && keys(evs[0]) === 'type,logName,fromLsn,toLsn' && evs[0].type === 'durability-lost'\n"
     "  && evs[0].logName === rec.activeLogName && evs[0].fromLsn === 5n && led.lostReportedLsn === 9n,\n"
     "  'W10N: Wasm durability-lost event dedup');\n"
-    "const ck = await h.maintainCheckpoint(db.dbId); await h.close(db.dbId);\n"
+    "const ck = await h.maintainCheckpoint(db.dbId);\n"
+    "let ovReads = 0;\n"
+    "const ovArr = new Proxy(new Array(100000), {\n"
+    "  get(t, k, r) { if (k !== 'length' && typeof k === 'string') ovReads++; return Reflect.get(t, k, r); }\n"
+    "});\n"
+    "let ovE1 = '', ovE2 = '';\n"
+    "try {\n"
+    "  await h.create({ name: 'ov_db', profile: 'core', wasmBytes: coreBytes,\n"
+    "    tables: [{ id: 1n, name: 't', version: 1n, pkColumn: 'id', columns: ovArr }] });\n"
+    "} catch (e) { ovE1 = e.code; }\n"
+    "try { await h.query(db.dbId, { tableId: 1n, sorts: ovArr }); } catch (e) { ovE2 = e.code; }\n"
+    "chk(ovE1 === 'bad-argument' && ovE2 === 'bad-argument' && ovReads === 0,\n"
+    "  'R2: oversized columns/sorts reject O(1) with 0 element reads');\n"
+    "await h.close(db.dbId);\n"
     "chk(typeof ck.segmentName === 'string' && h.openDbCount === 0, 'W10N: checkpoint via op 16 MvRec');\n"))
 
 ;; JS for Suite 37 part C: mixed-version codec (pre-MvRec ctl ABI or wrong ABI version) fails closed at init.
@@ -1214,11 +1234,15 @@
     "  const x = new RealInst(m, i).exports, e = Object.assign(Object.create(null), x);\n"
     "  e.adm_web_ctl = (op, ...a) => (op === 0 ? ret(x, a) : x.adm_web_ctl(op, ...a)); return { exports: e };\n"
     "};\n"
-    "const v1 = (x, a) => { new Uint8Array(x.memory.buffer, a[3], 5).set([9, 1, 0, 0, 0]); return 5; };\n"
+    "const vN = (v) => (x, a) => { new Uint8Array(x.memory.buffer, a[3], 5).set([9, v, 0, 0, 0]); return 5; };\n"
+    "const v1 = vN(1);\n"
     "const initAs = (ret) => {\n"
     "  WebAssembly.Instance = oldAbi(ret);\n"
     "  try { C.initWebCodec(wcB); return 'ok'; } catch (e) { return e.code; } finally { WebAssembly.Instance = RealInst; }\n"
     "};\n"
+    "chk(initAs(vN(2)) === 'unsupported-platform' && initAs(vN(4)) === 'unsupported-platform' && C.hasWebCodec()\n"
+    "  && initAs(vN(3)) === 'ok' && C.hasWebCodec(), 'R2: ctl ABI v2 rejected, v3 accepted at init');\n"
+    "C.initWebCodec(wcB);\n"
     "chk(initAs(() => -1) === 'unsupported-platform' && initAs(v1) === 'unsupported-platform' && C.hasWebCodec()\n"
     "  && C.wcCtl(44, [1n, 2n, 0n, 0n, false, true]).poisoned === true, 'W10N: old ABI keeps prior codec');\n"
     "C.initWebCodec(null);\n"
