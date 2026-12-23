@@ -3,7 +3,6 @@
 ;;; Walks CPU Tensor DAGs with an explicit post-order stack (no native recursion depth limit), memoizes
 ;;; refs in an affine !map keyed by 120-bit content IDs, formats CPU fusion verbs directly, fuses
 ;;; clip-grad-norm into AdamW, and runs or plans the batch through caller-supplied transport callbacks.
-
 (module ml.cpu_lower
   (import ml.num :as num)
   (import ml.shape :as sh)
@@ -114,6 +113,7 @@
         (t (put memo lo (cons (cons hi ref) v))))))
 
   ;; Inserts a list of (tensor . ref) sibling bindings into an affine CPU memo map in place.
+  ;; @opt-hot
   (def- cpu-memo-put-pairs ((memo (!map i64 any)) (pairs (list any))) -> (!map i64 any)
     (if (null pairs)
       memo
@@ -123,6 +123,7 @@
                             (cdr pairs)))))
 
   ;; Parses register index directly from "r:<digits>" without allocating a substring, or returns -1.
+  ;; @opt-hot
   (def- ref-reg-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
@@ -157,6 +158,7 @@
 
   ;; True iff refs then args fit the wire kinds exactly: a ref takes a lowering ref string (opt-ref and
   ;; none-ref also nil), i64 a fixnum, f64 an f64 and flag t or nil, with nothing left over on either side.
+  ;; @opt-hot
   (def- fused-fast-ok-p ((kinds any) (refs any) (args any)) -> bool
     (cond
       ((null refs) (if (null args) (null kinds) (and (pairp kinds) (fused-fast-ok-p kinds args nil))))
@@ -444,6 +446,7 @@
 
   ;; Product of every dimension but the last: the GEMM row count M of a rank >= 2 operand. numel / K
   ;; would collapse to 0 rows when K = 0 and leave a (.., M, N) output with an empty buffer.
+  ;; @opt-hot
   (def- leading-rows ((sh (list i64)) (acc i64)) -> i64
     (if (null (cdr sh)) acc (leading-rows (cdr sh) (fx* acc (car sh)))))
 
@@ -688,6 +691,7 @@
         (cpu-collect-opt-refs (cdr rem) (cons r acc) memo))))
 
   ;; Collects lowered refs for an ordinary op's inputs without consuming affine memo.
+  ;; @opt-hot
   (def- cpu-collect-refs ((rem (list ten/Tensor)) (acc (list str)) (memo (&map i64 any))) -> (list str)
     (if (null rem)
       (reverse acc)
