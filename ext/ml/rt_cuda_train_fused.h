@@ -32,6 +32,10 @@
 #include "rt_cuda_train_fused_ptx.h"
 #endif
 
+#ifndef ALIEN_ML_HAVE_C8D2B_LEAVES
+#error "ext/ml/rt_cuda_train_fused.h requires -DALIEN_ML_HAVE_C8D2B_LEAVES + rt_c8d2b_mla_train_leaves.o"
+#endif
+
 /* Host code shares pointer parsing, alias checks and capture failure handling
  * with the XFORM kernels (included before this header by the runtime). */
 #define TR_ERR(code, ...)                                          \
@@ -40,7 +44,31 @@
         if (errbuf && errsz) snprintf(errbuf, errsz, __VA_ARGS__);    \
     } while (0)
 
+typedef struct {
+    int64_t n, v, has_ld, ld, gs_f64_bits, ignore_idx;
+} C8d2bTfReq;
+typedef struct {
+    int64_t fn, grid, threads, n_params;
+    uint64_t vals[12];
+} C8d2bTfK;
+typedef struct {
+    int64_t tiles, ld, blocks, dt;
+    uint64_t rows_ptr, inv_ptr;
+    int64_t scale_f32_bits, n_launches;
+    C8d2bTfK k[4];
+} C8d2bTfPlan;
+_Static_assert(sizeof(C8d2bTfReq) == 48 && offsetof(C8d2bTfReq, ignore_idx) == 40 &&
+               sizeof(C8d2bTfK) == 128 && offsetof(C8d2bTfK, vals) == 32 &&
+               sizeof(C8d2bTfPlan) == 576 && offsetof(C8d2bTfPlan, k) == 64,
+               "C8d2bTf ABI");
+
+extern int64_t c8d2b_tf_plan_xent(const uint8_t *req, int64_t rlen, const uint8_t *args, int64_t alen,
+                                  uint8_t *out, int64_t olen);
+
 enum { TR_TILES, TR_ROWS, TR_BATCH_MEAN, TR_WRITE_GRAD, TR_FN_COUNT };
+_Static_assert(TR_TILES == 0 && TR_ROWS == 1 && TR_BATCH_MEAN == 2 && TR_WRITE_GRAD == 3 && TR_FN_COUNT == 4 &&
+               RT_TRAIN_TILE == 1024 && RT_TRAIN_TILE_THREADS == 128 && RT_TRAIN_THREADS == 256,
+               "train-fused constant pins for c8d2b_tf_plan_xent");
 typedef struct {
     CUmodule mod;
     CUfunction fn[TR_FN_COUNT];
@@ -93,7 +121,8 @@ static bool rt_train_launch(RtState *st, CUfunction fn, unsigned grid, unsigned 
     return true;
 }
 
-/* Validate aliases and extents before any enqueue; only exact logits/dlogits aliases are safe. */
+/* Formats the exact diagnostic for a tensor c8d2b_tf_plan_xent rejected (only exact logits/dlogits aliases are safe).
+ * Returns true if every view is valid, i.e. the leaf failed for another reason. */
 static bool rt_train_xent_views(const XfArg *a, int n, int64_t nv, int64_t scratch,
                                 char *errcode, char *errbuf, size_t errsz) {
     const char *verb = "CUDA_CROSS_ENTROPY_FWD_BWD";
@@ -110,61 +139,63 @@ static bool rt_train_xent_views(const XfArg *a, int n, int64_t nv, int64_t scrat
            rt_xf_check_exact_alias(verb, &a[3], nv, &a[1], n, false, errcode, errbuf, errsz);
 }
 
+/* Bounds every leaf-returned index before the launch loop uses it. */
+static bool rt_train_plan_ok(const C8d2bTfPlan *pl) {
+    if (pl->n_launches < 3 || pl->n_launches > TR_FN_COUNT) return false;
+    for (int i = 0; i < (int)pl->n_launches; ++i)
+        if (pl->k[i].fn != i || pl->k[i].n_params < 1 || pl->k[i].n_params > 12) return false;
+    return true;
+}
+
 /* Launch with caller-owned scratch so the full operation is capturable and stream ordered. */
 static bool rt_train_xent(RtState *st, RtTrainFused *tf, char **toks, int ntoks,
                           char *errcode, char *errbuf, size_t errsz) {
+    (void)rt_xf_bit; /* its last caller moved to the leaf; rt_cuda_xform_ops.h still defines it as plain static */
     if (ntoks != 12 && ntoks != 13) {
         TR_ERR("ERR_PARSE", "CUDA_CROSS_ENTROPY_FWD_BWD expects 9 args plus optional row stride");
         return false;
     }
     XfArg a[5];
-    for (int i = 0; i < 5; ++i)
+    XfArgDesc ad[5];
+    for (int i = 0; i < 5; ++i) {
         if (!rt_xf_arg(st, toks[3 + i], &a[i], errcode, errbuf, errsz)) return false;
-    int n, v;
-    int64_t ignore;
-    double gs;
-    if (!rt_xf_int(toks[8], 1, XF_MAX_DIM, &n) || !rt_xf_int(toks[9], 1, XF_MAX_DIM, &v) ||
-        !rt_parse_i64(toks[10], &ignore) || !rt_xf_f64(toks[11], &gs) || !isfinite(gs) || fabs(gs) > FLT_MAX) {
-        TR_ERR("ERR_PARSE", "CUDA_CROSS_ENTROPY_FWD_BWD: bad N/V/ignore_index/grad_scale");
+        ad[i] = (XfArgDesc){a[i].present ? 1 : 0, (int64_t)a[i].ptr, a[i].avail, (int64_t)a[i].dt};
+    }
+    int n = 0, v = 0, ld_in = 0;
+    int64_t ignore = 0;
+    double gs = 0.0;
+    bool dims_ok = rt_xf_int(toks[8], 1, XF_MAX_DIM, &n) && rt_xf_int(toks[9], 1, XF_MAX_DIM, &v) &&
+                   rt_parse_i64(toks[10], &ignore) && rt_xf_f64(toks[11], &gs);
+    if (ntoks == 13 && !rt_xf_int(toks[12], 0, INT32_MAX, &ld_in)) ld_in = -1;
+    uint64_t gs_bits = 0;
+    memcpy(&gs_bits, &gs, sizeof(gs_bits));
+    C8d2bTfReq req = {n, v, ntoks == 13 ? 1 : 0, ld_in, (int64_t)gs_bits, ignore};
+    C8d2bTfPlan pl = {0};
+    int64_t rc = !dims_ok ? -1 : c8d2b_tf_plan_xent((const uint8_t *)&req, (int64_t)sizeof(req),
+                                                    (const uint8_t *)ad, (int64_t)sizeof(ad),
+                                                    (uint8_t *)&pl, (int64_t)sizeof(pl));
+    static const char *const why[3] = {"bad N/V/ignore_index/grad_scale",
+                                       "stride must be within V and the last tile end", "tile grid is too large"};
+    if (rc < 0 && rc >= -3) {
+        TR_ERR(rc == -1 ? "ERR_PARSE" : "ERR_INVALID_ARG", "CUDA_CROSS_ENTROPY_FWD_BWD: %s", why[-rc - 1]);
         return false;
     }
-    unsigned tiles = ((unsigned)v + RT_TRAIN_TILE - 1u) / RT_TRAIN_TILE;
-    int ld = v;
-    if (ntoks == 13 && !rt_xf_int(toks[12], v, (int)(tiles * RT_TRAIN_TILE), &ld)) {
-        TR_ERR("ERR_INVALID_ARG", "CUDA_CROSS_ENTROPY_FWD_BWD: stride must be within V and the last tile end");
+    if (rc != 0 || !rt_train_plan_ok(&pl)) {
+        if (rt_train_xent_views(a, n, n * pl.ld, 2 * pl.blocks + 3 * (int64_t)n + 1, errcode, errbuf, errsz))
+            TR_ERR("ERR_INVALID_ARG", "CUDA_CROSS_ENTROPY_FWD_BWD: invalid launch plan (%" PRId64 ")", rc);
         return false;
     }
-    int64_t blocks = (int64_t)n * tiles;
-    if (blocks > INT32_MAX) {
-        TR_ERR("ERR_INVALID_ARG", "CUDA_CROSS_ENTROPY_FWD_BWD: tile grid is too large");
-        return false;
+    if (!rt_train_ensure(st, tf, errcode, errbuf, errsz)) return false;
+    static const char *const phases[TR_FN_COUNT] = {"tiles", "rows", "mean", "dlogits"};
+    for (int i = 0; i < (int)pl.n_launches; ++i) {
+        C8d2bTfK *K = &pl.k[i];
+        void *params[12];
+        for (int j = 0; j < (int)K->n_params; ++j) params[j] = &K->vals[j];
+        if (!rt_train_launch(st, tf->fn[K->fn], (unsigned)K->grid, (unsigned)K->threads, params, i > 0, phases[i],
+                             errcode, errbuf, errsz))
+            return false;
     }
-    int64_t scratch = 2 * blocks + 3 * (int64_t)n + 1;
-    if (!rt_train_xent_views(a, n, (int64_t)n * ld, scratch, errcode, errbuf, errsz) ||
-        !rt_train_ensure(st, tf, errcode, errbuf, errsz)) return false;
-    CUdeviceptr logits = a[0].ptr, targets = a[1].ptr, loss = a[2].ptr, grad = rt_xf_p(&a[3]);
-    CUdeviceptr stats = a[4].ptr, rows = stats + (CUdeviceptr)blocks * 8u, inv = rows + (CUdeviceptr)n * 12u;
-    int dt = rt_xf_bit(&a[0], 0) | rt_xf_bit(&a[1], 1) | rt_xf_bit(&a[3], 2);
-    if ((dt & 1) && !(ld & 1) && !(logits & 3u)) {
-        dt |= 8;
-        if ((dt & 4) && !(grad & 3u)) dt |= 16;
-    } else if (!(dt & 1) && !(ld & 3) && !(logits & 15u)) {
-        dt |= 32;
-        if (a[3].present && !(dt & 4) && !(grad & 15u)) dt |= 64;
-    }
-    float scale = (float)gs;
-    void *tile_p[] = {&logits, &targets, &stats, &v, &ld, &tiles, &dt, &ignore};
-    void *row_p[] = {&logits, &targets, &stats, &rows, &v, &ld, &tiles, &dt, &ignore};
-    void *mean_p[] = {&targets, &rows, &loss, &inv, &n, &dt, &ignore};
-    void *grad_p[] = {&logits, &targets, &rows, &inv, &grad, &v, &ld, &tiles, &dt, &ignore, &scale};
-    return rt_train_launch(st, tf->fn[TR_TILES], (unsigned)blocks, RT_TRAIN_TILE_THREADS, tile_p, false, "tiles",
-                           errcode, errbuf, errsz) &&
-           rt_train_launch(st, tf->fn[TR_ROWS], (unsigned)n, RT_TRAIN_THREADS, row_p, true, "rows",
-                           errcode, errbuf, errsz) &&
-           rt_train_launch(st, tf->fn[TR_BATCH_MEAN], 1u, RT_TRAIN_THREADS, mean_p, true, "mean",
-                           errcode, errbuf, errsz) &&
-           (!grad || rt_train_launch(st, tf->fn[TR_WRITE_GRAD], (unsigned)blocks, RT_TRAIN_THREADS, grad_p, true,
-                                     "dlogits", errcode, errbuf, errsz));
+    return true;
 }
 
 #undef TR_ERR

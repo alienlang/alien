@@ -18,6 +18,44 @@
 #include "rt_cuda_qwen3_moe_ptx.h"
 #endif
 
+#ifndef ALIEN_ML_HAVE_C8D2B_LEAVES
+#error "ext/ml/rt_cuda_qwen3_moe.h requires -DALIEN_ML_HAVE_C8D2B_LEAVES + rt_c8d2b_moe_leaves.o"
+#endif
+
+typedef struct {
+    int64_t fn, gx, gy, gz, bx, smem, n_params, flags;
+    uint64_t vals[20];
+} C8d2bQ3K;
+typedef struct {
+    int64_t n_launches, need_memset;
+    uint64_t memset_ptr, memset_n;
+    C8d2bQ3K k[3];
+} C8d2bQ3Exec;
+typedef struct {
+    uint64_t e, ui, ud, uif, ui0, gu_words_e, dn_words_e, gu_sc_e, dn_sc_e;
+    uint64_t base_pgu, base_sgu, base_pdn, base_sdn, shg_off, shu_off, shd_off;
+} C8d2bQ3ExpMeta;
+typedef struct {
+    uint64_t sg_dt, su_dt, sd_dt, d_contig, dst_pgu, dst_sgu, dst_pdn, dst_sdn;
+    uint64_t g_off, g_bytes, u_off, u_bytes, d_off, d_bytes;
+    uint64_t d_row_stride, d_col_off, d_row_bytes, gu_qthreads, dn_qthreads, pad0;
+} C8d2bQ3ExpPlan;
+_Static_assert(sizeof(C8d2bQ3K) == 224 && offsetof(C8d2bQ3K, vals) == 64 &&
+               sizeof(C8d2bQ3Exec) == 704 && offsetof(C8d2bQ3Exec, k) == 32 &&
+               sizeof(C8d2bQ3ExpMeta) == 128 && offsetof(C8d2bQ3ExpMeta, shd_off) == 120 &&
+               sizeof(C8d2bQ3ExpPlan) == 160 && offsetof(C8d2bQ3ExpPlan, dn_qthreads) == 144,
+               "C8d2bQ3 ABI");
+
+extern int64_t c8d2b_q3_match_verb(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
+extern int64_t c8d2b_q3_parse_wide_mode(const uint8_t *tok, int64_t tlen);
+extern int64_t c8d2b_q3_eps_f32(int64_t eps_bits, uint8_t *out, int64_t olen);
+extern int64_t c8d2b_q3_build_launch(int64_t op, const uint8_t *pl, int64_t plen, const uint8_t *req_p, int64_t rplen,
+                                     const uint8_t *ptrs, int64_t ptrlen, int64_t use_wide, int64_t eps_bits,
+                                     uint8_t *out, int64_t olen);
+extern int64_t c8d2b_q3_plan_expert_load(const uint8_t *meta, int64_t mlen, const uint8_t *tg, int64_t tglen,
+                                         const uint8_t *tu, int64_t tulen, const uint8_t *td, int64_t tdlen,
+                                         uint8_t *out, int64_t olen);
+
 #ifdef ALIEN_ML_HAVE_W4C_LEAVES
 extern int64_t w4c_q3_use_wide(int64_t wmode, int64_t wok, int64_t t, int64_t k_top, int64_t e);
 extern int64_t w4c_q3_plan_op(const uint8_t *req, int64_t req_len, const uint8_t *slots, int64_t slots_len,
@@ -51,6 +89,10 @@ enum {
     RT_Q3_FN_REDUCE_IDS = 17,
     RT_Q3_FN_COUNT = 18
 };
+_Static_assert(RT_Q3_FN_QKNORM_ROPE_KV == 0 && RT_Q3_FN_QKNORM_QKV == 1 && RT_Q3_FN_ROUTE_F32 == 2 &&
+                   RT_Q3_FN_ROUTE_BF16 == 3 && RT_Q3_FN_GROUP_TOKENS == 4 && RT_Q3_FN_REDUCE_TOPK == 9 &&
+                   RT_Q3_FN_ROUTER_GEMV == 10 && RT_Q3_FN_COUNT == 18,
+               "RT_Q3_FN pin for c8d2b_q3_build_launch");
 _Static_assert(RT_Q3_FN_GU_DIRECT == 5 && RT_Q3_FN_DN_DIRECT == 6 && RT_Q3_FN_GU_GROUPED == 7 &&
                    RT_Q3_FN_DN_GROUPED == 8 && RT_Q3_FN_GU_TC16 == 11 && RT_Q3_FN_DN_TC16 == 12 &&
                    RT_Q3_FN_GU_TC32 == 13 && RT_Q3_FN_DN_TC32 == 14 && RT_Q3_FN_GU_WIDE == 15 &&
@@ -59,6 +101,7 @@ _Static_assert(RT_Q3_FN_GU_DIRECT == 5 && RT_Q3_FN_DN_DIRECT == 6 && RT_Q3_FN_GU
 
 #define RT_Q3_WIDE_SMEM (3u * 64u * 136u * 2u)
 #define RT_Q3_WIDE_MIN_PAIRS_PER_EXPERT 32u
+_Static_assert(RT_Q3_WIDE_SMEM == 52224u, "RT_Q3_WIDE_SMEM pin for c8d2b_q3_build_launch");
 
 static bool rt_q3_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.q3_mod) return true;
@@ -164,165 +207,71 @@ static int64_t rt_q3_plan(const W4cReq *req, RtSlot *const *s, int ns, W4cPlan *
     return rc;
 }
 
-static int rt_q3_qknorm_rope_kv_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[9];
-    W4cReq req = {.op = 0};
-    W4cPlan pl;
+static bool rt_q3_parse_eps(const char *tok, int64_t *eps_bits) {
     char *end = NULL;
-    double eps = strtod(a[14], &end);
-    if (!rt_q3_slots(st, a, 9, (1u << 1) | (1u << 2), s) || !rt_q3_raw_ints(a + 9, 5, req.p) || !end || *end ||
-        !isfinite(eps) || eps < 0.0) {
-        RT_Q3_ERR("ERR_INVALID_ARG",
-                  "Q3_QKNORM_ROPE_KV_WRITE_BF16 expects qkv qnw|0 knw|0 cos sin slots q_out kc vc B Hq Hkv D bs eps");
-        return -1;
-    }
-    if (rt_q3_plan(&req, s, 9, &pl, errcode, errbuf, errsz,
-                   "Q3_QKNORM_ROPE_KV_WRITE_BF16: dims/dtype/shape/aliasing error") < 0)
-        return -1;
-    if (!rt_q3_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[9];
-    for (int i = 0; i < 9; ++i)
-        p[i] = s[i] ? s[i]->dev_ptr : 0;
-    uint32_t ub = (uint32_t)req.p[0], uhq = (uint32_t)req.p[1], uhkv = (uint32_t)req.p[2], ud = (uint32_t)req.p[3];
-    uint32_t ubs = (uint32_t)req.p[4], unslots = (uint32_t)pl.v[0];
-    float feps = (float)eps;
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6],    &p[7],
-                      &p[8], &ub,   &uhq,  &uhkv, &ud,   &ubs,  &unslots, &feps};
-    return rt_q3_launch(st, RT_Q3_FN_QKNORM_ROPE_KV, (unsigned)pl.gx, 1u, 128u, params, errcode, errbuf, errsz);
+    double eps = strtod(tok, &end);
+    if (!end || *end) return false;
+    uint64_t eb = 0;
+    uint32_t fb = 0;
+    memcpy(&eb, &eps, sizeof(eb));
+    if (c8d2b_q3_eps_f32((int64_t)eb, (uint8_t *)&fb, 4) != 0) return false;
+    *eps_bits = (int64_t)eb;
+    return true;
 }
 
-static int rt_q3_qknorm_qkv_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[3];
-    W4cReq req = {.op = 1};
-    W4cPlan pl;
-    char *end = NULL;
-    double eps = strtod(a[7], &end);
-    if (!rt_q3_slots(st, a, 3, (1u << 1) | (1u << 2), s) || !rt_q3_raw_ints(a + 3, 4, req.p) || !end || *end ||
-        !isfinite(eps) || eps < 0.0) {
-        RT_Q3_ERR("ERR_INVALID_ARG", "Q3_QKNORM_QKV_BF16 expects qkv qnw|0 knw|0 T Hq Hkv D eps");
-        return -1;
-    }
-    if (rt_q3_plan(&req, s, 3, &pl, errcode, errbuf, errsz, "Q3_QKNORM_QKV_BF16: dims/shape/aliasing error") < 0)
-        return -1;
-    if (!rt_q3_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1] ? s[1]->dev_ptr : 0, p2 = s[2] ? s[2]->dev_ptr : 0;
-    uint32_t ut = (uint32_t)req.p[0], uhq = (uint32_t)req.p[1], uhkv = (uint32_t)req.p[2], ud = (uint32_t)req.p[3];
-    float feps = (float)eps;
-    void *params[] = {&p0, &p1, &p2, &ut, &uhq, &uhkv, &ud, &feps};
-    return rt_q3_launch(st, RT_Q3_FN_QKNORM_QKV, (unsigned)pl.gx, 1u, 128u, params, errcode, errbuf, errsz);
+/* Bounds every leaf-returned index before the launch loop uses it. */
+static bool rt_q3_exec_ok(const C8d2bQ3Exec *ex) {
+    if (ex->n_launches < 1 || ex->n_launches > 3) return false;
+    for (int i = 0; i < (int)ex->n_launches; ++i)
+        if (ex->k[i].fn < 0 || ex->k[i].fn >= RT_Q3_FN_COUNT || ex->k[i].n_params < 1 || ex->k[i].n_params > 20)
+            return false;
+    return true;
 }
 
-static int rt_q3_moe_route_topk(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[3];
-    W4cReq req = {.op = 2};
+static int rt_q3_exec_op(RtState *st, int64_t op, char **a, int ns, uint32_t opt_mask, int nints, bool has_eps,
+                         const char *usage, const char *errmsg, char *errcode, char *errbuf, size_t errsz) {
+    RtSlot *s[9] = {NULL};
+    W4cReq req = {.op = (uint64_t)op};
     W4cPlan pl;
-    if (!rt_q3_slots(st, a, 3, 0u, s) || !rt_q3_raw_ints(a + 3, 4, req.p)) {
-        RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_ROUTE_TOPK expects logits topk_ids topk_weights T E K_top norm");
+    int64_t eps_bits = 0;
+    if (!rt_q3_slots(st, a, ns, opt_mask, s) || !rt_q3_raw_ints(a + ns, nints, req.p) ||
+        (has_eps && !rt_q3_parse_eps(a[ns + nints], &eps_bits))) {
+        RT_Q3_ERR("ERR_INVALID_ARG", "%s", usage);
         return -1;
     }
-    if (rt_q3_plan(&req, s, 3, &pl, errcode, errbuf, errsz, "Q3_MOE_ROUTE_TOPK: dims/dtype/shape/aliasing error") < 0)
+    if (rt_q3_plan(&req, s, ns, &pl, errcode, errbuf, errsz, errmsg) < 0 ||
+        !rt_q3_ensure_module(st, errcode, errbuf, errsz))
         return -1;
-    if (!rt_q3_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2]->dev_ptr;
-    uint32_t ut = (uint32_t)req.p[0], ue = (uint32_t)req.p[1], uk = (uint32_t)req.p[2], un = (uint32_t)req.p[3];
-    void *params[] = {&p0, &p1, &p2, &ut, &ue, &uk, &un};
-    return rt_q3_launch(st, (pl.flags & 1u) ? RT_Q3_FN_ROUTE_BF16 : RT_Q3_FN_ROUTE_F32, (unsigned)pl.gx, 1u, 128u,
-                        params, errcode, errbuf, errsz);
-}
-
-static int rt_q3_moe_group(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[3];
-    W4cReq req = {.op = 3};
-    W4cPlan pl;
-    if (!rt_q3_slots(st, a, 3, 0u, s) || !rt_q3_raw_ints(a + 3, 3, req.p)) {
-        RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_GROUP expects topk_ids exp_offsets sorted_pairs T E K_top");
-        return -1;
-    }
-    if (rt_q3_plan(&req, s, 3, &pl, errcode, errbuf, errsz, "Q3_MOE_GROUP: dims/dtype/shape/aliasing error") < 0)
-        return -1;
-    if (!rt_q3_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2]->dev_ptr;
-    uint32_t ut = (uint32_t)req.p[0], ue = (uint32_t)req.p[1], uk = (uint32_t)req.p[2];
-    void *params[] = {&p0, &p1, &p2, &ut, &ue, &uk};
-    return rt_q3_launch(st, RT_Q3_FN_GROUP_TOKENS, 1u, 1u, 1024u, params, errcode, errbuf, errsz);
-}
-
-static int rt_q3_moe_w4_gate_up_silu(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[7];
-    W4cReq req = {.op = 4};
-    W4cPlan pl;
-    if (!rt_q3_slots(st, a, 7, (1u << 4) | (1u << 5), s) || !rt_q3_raw_ints(a + 7, 5, req.p)) {
-        RT_Q3_ERR("ERR_INVALID_ARG",
-                  "Q3_MOE_W4_GATE_UP_SILU expects x packed_gu scales_gu topk_ids offs|0 pairs|0 inter T I D E K_top");
+    uint64_t ptrs[9] = {0};
+    for (int i = 0; i < ns; ++i)
+        ptrs[i] = s[i] ? (uint64_t)s[i]->dev_ptr : 0u;
+    bool wide = ((op == 4 || op == 5) && (pl.flags & 1u))
+                    ? rt_q3_use_wide(st, (uint32_t)req.p[0], (uint32_t)req.p[4], (uint32_t)req.p[3])
+                    : false;
+    C8d2bQ3Exec ex = {0};
+    if (c8d2b_q3_build_launch(op, (const uint8_t *)&pl, (int64_t)sizeof(pl), (const uint8_t *)req.p, 40,
+                              (const uint8_t *)ptrs, (int64_t)sizeof(ptrs), wide ? 1 : 0, eps_bits,
+                              (uint8_t *)&ex, (int64_t)sizeof(ex)) != 0 ||
+        !rt_q3_exec_ok(&ex)) {
+        RT_Q3_ERR("ERR_INVALID_ARG", "%s", errmsg);
         return -1;
     }
-    if (rt_q3_plan(&req, s, 7, &pl, errcode, errbuf, errsz,
-                   "Q3_MOE_W4_GATE_UP_SILU: dims/dtype/shape/aliasing mismatch") < 0)
-        return -1;
-    if (!rt_q3_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr px = s[0]->dev_ptr, pp = s[1]->dev_ptr, ps = s[2]->dev_ptr, pi = s[3]->dev_ptr, pout = s[6]->dev_ptr;
-    uint32_t ut = (uint32_t)req.p[0], ui = (uint32_t)req.p[1], ud = (uint32_t)req.p[2], ue = (uint32_t)req.p[3],
-             uk = (uint32_t)req.p[4];
-    if (!(pl.flags & 1u)) {
-        void *params[] = {&px, &pp, &ps, &pi, &pout, &ut, &ui, &ud, &ue, &uk};
-        return rt_q3_launch(st, RT_Q3_FN_GU_DIRECT, (unsigned)pl.gx, (unsigned)pl.gy, 128u, params, errcode, errbuf,
-                            errsz);
+    for (int i = 0; i < (int)ex.n_launches; ++i) {
+        C8d2bQ3K *K = &ex.k[i];
+        if ((K->flags & 1) && ex.need_memset &&
+            st->cu.cuMemsetD32Async((CUdeviceptr)ex.memset_ptr, 0u, (size_t)ex.memset_n, st->cu.stream) !=
+                CUDA_SUCCESS) {
+            RT_Q3_ERR("ERR_CUDA", "Q3_MOE_W4_DOWN_ACC: cuMemsetD32Async(down_tmp) failed");
+            return -1;
+        }
+        void *params[20];
+        for (int j = 0; j < (int)K->n_params; ++j)
+            params[j] = &K->vals[j];
+        if (rt_q3_launch_smem(st, (int)K->fn, (unsigned)K->gx, (unsigned)K->gy, (unsigned)K->bx, (unsigned)K->smem,
+                              params, errcode, errbuf, errsz) < 0)
+            return -1;
     }
-    CUdeviceptr po = s[4]->dev_ptr, psrt = s[5]->dev_ptr;
-    void *gparams[] = {&pi, &po, &psrt, &ut, &ue, &uk};
-    if (rt_q3_launch(st, RT_Q3_FN_GROUP_TOKENS, 1u, 1u, 1024u, gparams, errcode, errbuf, errsz) < 0) return -1;
-    void *params[] = {&px, &pp, &ps, &po, &psrt, &pout, &ut, &ui, &ud, &ue, &uk};
-    if (rt_q3_use_wide(st, ut, uk, ue))
-        return rt_q3_launch_smem(st, RT_Q3_FN_GU_WIDE, (unsigned)pl.v[0], (unsigned)pl.v[1], 192u, RT_Q3_WIDE_SMEM,
-                                 params, errcode, errbuf, errsz);
-    return rt_q3_launch(st, (int)pl.fn, (unsigned)pl.gx, (unsigned)pl.gy, 128u, params, errcode, errbuf, errsz);
-}
-
-static int rt_q3_moe_w4_down_acc(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[9];
-    W4cReq req = {.op = 5};
-    W4cPlan pl;
-    if (!rt_q3_slots(st, a, 9, (1u << 5) | (1u << 6) | (1u << 7), s) || !rt_q3_raw_ints(a + 9, 5, req.p)) {
-        RT_Q3_ERR(
-            "ERR_INVALID_ARG",
-            "Q3_MOE_W4_DOWN_ACC expects inter packed_dn scales_dn ids wts offs|0 pairs|0 down_tmp|0 out T D I E K_top");
-        return -1;
-    }
-    if (rt_q3_plan(&req, s, 9, &pl, errcode, errbuf, errsz, "Q3_MOE_W4_DOWN_ACC: dims/dtype/shape/aliasing mismatch") <
-        0)
-        return -1;
-    if (!rt_q3_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr pin = s[0]->dev_ptr, pp = s[1]->dev_ptr, ps = s[2]->dev_ptr, pi = s[3]->dev_ptr, pw = s[4]->dev_ptr,
-                pout = s[8]->dev_ptr;
-    uint32_t ut = (uint32_t)req.p[0], ud = (uint32_t)req.p[1], ui = (uint32_t)req.p[2], ue = (uint32_t)req.p[3],
-             uk = (uint32_t)req.p[4];
-    if (!(pl.flags & 1u)) {
-        void *params[] = {&pin, &pp, &ps, &pi, &pw, &pout, &ut, &ud, &ui, &ue, &uk};
-        return rt_q3_launch(st, RT_Q3_FN_DN_DIRECT, (unsigned)pl.gx, (unsigned)pl.gy, 128u, params, errcode, errbuf,
-                            errsz);
-    }
-    CUdeviceptr po = s[5]->dev_ptr, psrt = s[6]->dev_ptr, pdt = s[7]->dev_ptr;
-    void *gparams[] = {&pi, &po, &psrt, &ut, &ue, &uk};
-    if (rt_q3_launch(st, RT_Q3_FN_GROUP_TOKENS, 1u, 1u, 1024u, gparams, errcode, errbuf, errsz) < 0) return -1;
-    bool ids_reduce = (pl.flags & 2u) != 0u;
-    if (!ids_reduce && st->cu.cuMemsetD32Async(pdt, 0u, (size_t)pl.v[1], st->cu.stream) != CUDA_SUCCESS) {
-        RT_Q3_ERR("ERR_CUDA", "Q3_MOE_W4_DOWN_ACC: cuMemsetD32Async(down_tmp) failed");
-        return -1;
-    }
-    void *params[] = {&pin, &pp, &ps, &pw, &po, &psrt, &pdt, &ut, &ud, &ui, &ue, &uk};
-    bool wide = rt_q3_use_wide(st, ut, uk, ue);
-    int fn_dn = wide ? RT_Q3_FN_DN_WIDE : (int)pl.fn;
-    unsigned gy = wide ? (unsigned)pl.v[0] : (unsigned)pl.gy;
-    if (rt_q3_launch_smem(st, fn_dn, (unsigned)pl.gx, gy, 128u, wide ? RT_Q3_WIDE_SMEM : 0u, params, errcode, errbuf,
-                          errsz) < 0)
-        return -1;
-    if (ids_reduce) {
-        void *iparams[] = {&pdt, &pi, &pout, &ut, &ud, &uk, &ue};
-        return rt_q3_launch(st, RT_Q3_FN_REDUCE_IDS, (unsigned)pl.gz, (unsigned)ut, 256u, iparams, errcode, errbuf,
-                            errsz);
-    }
-    void *rparams[] = {&pdt, &pout, &ut, &ud, &uk};
-    return rt_q3_launch(st, RT_Q3_FN_REDUCE_TOPK, (unsigned)pl.gz, (unsigned)ut, 256u, rparams, errcode, errbuf, errsz);
+    return 1;
 }
 
 static int rt_q3_load_moe_layer_w4(RtState *st, char **a, int nargs, char *errcode, char *errbuf, size_t errsz) {
@@ -359,9 +308,7 @@ static int rt_q3_load_moe_layer_w4(RtState *st, char **a, int nargs, char *errco
     if (!rt_st_ensure_module(st, s, errcode, errbuf, errsz) || !rt_w4t_ensure_module(st, errcode, errbuf, errsz))
         return -1;
     int layer_idx = (int)req.p[0], E = (int)req.p[1], e0 = (int)req.p[4];
-    uint32_t uI = (uint32_t)req.p[2], uD = (uint32_t)req.p[3], u2I = 2u * uI, g32 = 128u, ui0 = (uint32_t)req.p[5],
-             uIf = (uint32_t)req.p[6];
-    uint64_t gu_words_e = pl.v[0], dn_words_e = pl.v[1], gu_sc_e = pl.v[2], dn_sc_e = pl.v[3];
+    uint32_t uI = (uint32_t)req.p[2], uD = (uint32_t)req.p[3], u2I = 2u * uI, g32 = 128u;
     CUdeviceptr raw = 0, cbuf = 0, err = 0;
     size_t raw_alloc = 0, cbuf_alloc = 0, err_alloc = 0;
     bool ok = rt_cuda_alloc_dev(st, (size_t)pl.gx, &raw, &raw_alloc) &&
@@ -372,70 +319,64 @@ static int rt_q3_load_moe_layer_w4(RtState *st, char **a, int nargs, char *errco
         RT_Q3_ERR("ERR_CUDA", "Q3_LOAD_MOE_LAYER_W4: cuMemsetD32Async failed");
         ok = false;
     }
-    char name_g[160], name_u[160], name_d[160];
+    static const char *const suf[3] = {"gate", "up", "down"};
+    char tname[160];
     for (int e = 0; ok && e < E; ++e) {
-        snprintf(name_g, sizeof(name_g), "model.layers.%d.mlp.experts.%d.gate_proj.weight", layer_idx, e0 + e);
-        snprintf(name_u, sizeof(name_u), "model.layers.%d.mlp.experts.%d.up_proj.weight", layer_idx, e0 + e);
-        snprintf(name_d, sizeof(name_d), "model.layers.%d.mlp.experts.%d.down_proj.weight", layer_idx, e0 + e);
-        int ig = rt_st_lookup(f, name_g), iu = rt_st_lookup(f, name_u), id = rt_st_lookup(f, name_d);
-        if (ig < 0 || iu < 0 || id < 0) {
+        int ti[3];
+        for (int k = 0; k < 3; ++k) {
+            snprintf(tname, sizeof(tname), "model.layers.%d.mlp.experts.%d.%s_proj.weight", layer_idx, e0 + e, suf[k]);
+            ti[k] = rt_st_lookup(f, tname);
+        }
+        if (ti[0] < 0 || ti[1] < 0 || ti[2] < 0) {
             RT_Q3_ERR("ERR_NOT_FOUND", "Q3_LOAD_MOE_LAYER_W4: missing expert %d weight in layer %d", e0 + e, layer_idx);
             ok = false;
             break;
         }
-        const RtStTensor *tg = &f->tensors[ig], *tu = &f->tensors[iu], *td = &f->tensors[id];
-        int rtg = rt_st_dtypes[tg->dtype].rt, rtu = rt_st_dtypes[tu->dtype].rt, rtd = rt_st_dtypes[td->dtype].rt;
-        int sg_dt = rtg >= 0 ? rt_st_float_code((RtDtype)rtg) : -1,
-            su_dt = rtu >= 0 ? rt_st_float_code((RtDtype)rtu) : -1,
-            sd_dt = rtd >= 0 ? rt_st_float_code((RtDtype)rtd) : -1;
-        if (tg->rank != 2 || tu->rank != 2 || td->rank != 2 || sg_dt < 0 || su_dt < 0 || sd_dt < 0 ||
-            tg->shape[0] != uIf || tg->shape[1] != uD || tu->shape[0] != uIf || tu->shape[1] != uD ||
-            td->shape[0] != uD || td->shape[1] != uIf) {
+        const RtStTensor *tg = &f->tensors[ti[0]], *tu = &f->tensors[ti[1]], *td = &f->tensors[ti[2]];
+        const RtStShard *shg = &f->shards[tg->shard], *shu = &f->shards[tu->shard], *shd = &f->shards[td->shard];
+        C8d2bQ3ExpMeta meta = {(uint64_t)(uint32_t)e, uI, uD, (uint32_t)req.p[6], (uint32_t)req.p[5],
+                               pl.v[0], pl.v[1], pl.v[2], pl.v[3],
+                               sl[0]->dev_ptr, sl[1]->dev_ptr, sl[2]->dev_ptr, sl[3]->dev_ptr,
+                               shg->data_off, shu->data_off, shd->data_off};
+        C8d2bQ3ExpPlan ep = {0};
+        if (c8d2b_q3_plan_expert_load((const uint8_t *)&meta, (int64_t)sizeof(meta),
+                                      (const uint8_t *)tg, (int64_t)sizeof(*tg),
+                                      (const uint8_t *)tu, (int64_t)sizeof(*tu),
+                                      (const uint8_t *)td, (int64_t)sizeof(*td),
+                                      (uint8_t *)&ep, (int64_t)sizeof(ep)) != 0) {
             RT_Q3_ERR("ERR_INVALID_ARG", "Q3_LOAD_MOE_LAYER_W4: bad shape/dtype for expert %d layer %d", e, layer_idx);
             ok = false;
             break;
         }
-        CUdeviceptr dst_pgu = sl[0]->dev_ptr + (uint64_t)(uint32_t)e * gu_words_e * 4u,
-                    dst_sgu = sl[1]->dev_ptr + (uint64_t)(uint32_t)e * gu_sc_e * 4u;
-        CUdeviceptr dst_pdn = sl[2]->dev_ptr + (uint64_t)(uint32_t)e * dn_words_e * 4u,
-                    dst_sdn = sl[3]->dev_ptr + (uint64_t)(uint32_t)e * dn_sc_e * 4u;
-        const RtStShard *shg = &f->shards[tg->shard], *shu = &f->shards[tu->shard], *shd = &f->shards[td->shard];
-        uint64_t esg = rt_st_dtypes[tg->dtype].size, esu = rt_st_dtypes[tu->dtype].size,
-                 esd = rt_st_dtypes[td->dtype].size;
-        ok = rt_st_upload(st, s, shg, shg->data_off + tg->begin + (uint64_t)ui0 * uD * esg, (uint64_t)uI * uD * esg,
-                          raw, NULL, errcode, errbuf, errsz);
+        int sg_dt = (int)ep.sg_dt, su_dt = (int)ep.su_dt, sd_dt = (int)ep.sd_dt;
+        CUdeviceptr dst_pgu = ep.dst_pgu, dst_sgu = ep.dst_sgu, dst_pdn = ep.dst_pdn, dst_sdn = ep.dst_sdn;
+        uint32_t r0 = 0u, rI = uI;
+        ok = rt_st_upload(st, s, shg, ep.g_off, ep.g_bytes, raw, NULL, errcode, errbuf, errsz);
         if (ok) {
-            uint32_t roff = 0u;
-            void *qp[] = {&raw, &sg_dt, &cbuf, &dst_sgu, &uI, &uD, &g32, &roff, &err};
-            ok = rt_st_launch(st, s->fn_quant, (uint64_t)uI * (uD / g32) * 32u, qp, errcode, errbuf, errsz) > 0;
+            void *qp[] = {&raw, &sg_dt, &cbuf, &dst_sgu, &uI, &uD, &g32, &r0, &err};
+            ok = rt_st_launch(st, s->fn_quant, ep.gu_qthreads, qp, errcode, errbuf, errsz) > 0;
         }
-        if (ok)
-            ok = rt_st_upload(st, s, shu, shu->data_off + tu->begin + (uint64_t)ui0 * uD * esu, (uint64_t)uI * uD * esu,
-                              raw, NULL, errcode, errbuf, errsz);
+        if (ok) ok = rt_st_upload(st, s, shu, ep.u_off, ep.u_bytes, raw, NULL, errcode, errbuf, errsz);
         if (ok) {
-            uint32_t roff = uI;
-            void *qp[] = {&raw, &su_dt, &cbuf, &dst_sgu, &uI, &uD, &g32, &roff, &err};
-            ok = rt_st_launch(st, s->fn_quant, (uint64_t)uI * (uD / g32) * 32u, qp, errcode, errbuf, errsz) > 0;
+            void *qp[] = {&raw, &su_dt, &cbuf, &dst_sgu, &uI, &uD, &g32, &rI, &err};
+            ok = rt_st_launch(st, s->fn_quant, ep.gu_qthreads, qp, errcode, errbuf, errsz) > 0;
         }
         if (ok) {
             void *pp[] = {&cbuf, &dst_pgu, &u2I, &uD, &uD};
-            ok = rt_st_launch(st, st->cu.fn_w4t_pack, gu_words_e, pp, errcode, errbuf, errsz) > 0;
+            ok = rt_st_launch(st, st->cu.fn_w4t_pack, pl.v[0], pp, errcode, errbuf, errsz) > 0;
         }
-        if (ok && uI == uIf)
-            ok = rt_st_upload(st, s, shd, shd->data_off + td->begin, td->end - td->begin, raw, NULL, errcode, errbuf,
-                              errsz);
+        if (ok && ep.d_contig)
+            ok = rt_st_upload(st, s, shd, ep.d_off, ep.d_bytes, raw, NULL, errcode, errbuf, errsz);
         else if (ok)
-            ok = rt_st_upload_strided_rows(st, s, shd, shd->data_off + td->begin, uD, (uint64_t)uIf * esd,
-                                           (uint64_t)ui0 * esd, (uint64_t)uI * esd, (uint64_t)uI * esd, raw, errcode,
-                                           errbuf, errsz);
+            ok = rt_st_upload_strided_rows(st, s, shd, ep.d_off, uD, ep.d_row_stride, ep.d_col_off, ep.d_row_bytes,
+                                           ep.d_row_bytes, raw, errcode, errbuf, errsz);
         if (ok) {
-            uint32_t roff = 0u;
-            void *qp[] = {&raw, &sd_dt, &cbuf, &dst_sdn, &uD, &uI, &g32, &roff, &err};
-            ok = rt_st_launch(st, s->fn_quant, (uint64_t)uD * (uI / g32) * 32u, qp, errcode, errbuf, errsz) > 0;
+            void *qp[] = {&raw, &sd_dt, &cbuf, &dst_sdn, &uD, &uI, &g32, &r0, &err};
+            ok = rt_st_launch(st, s->fn_quant, ep.dn_qthreads, qp, errcode, errbuf, errsz) > 0;
         }
         if (ok) {
             void *pp[] = {&cbuf, &dst_pdn, &uD, &uI, &uI};
-            ok = rt_st_launch(st, st->cu.fn_w4t_pack, dn_words_e, pp, errcode, errbuf, errsz) > 0;
+            ok = rt_st_launch(st, st->cu.fn_w4t_pack, pl.v[1], pp, errcode, errbuf, errsz) > 0;
         }
     }
     uint32_t flag = 0;
@@ -460,66 +401,30 @@ static int rt_q3_load_moe_layer_w4(RtState *st, char **a, int nargs, char *errco
     return ok ? 1 : -1;
 }
 
-static int rt_q3_moe_router_gemv_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[3];
-    W4cReq req = {.op = 7};
-    W4cPlan pl;
-    if (!rt_q3_slots(st, a, 3, 0u, s) || !rt_q3_raw_ints(a + 3, 3, req.p)) {
-        RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_ROUTER_GEMV_BF16 expects x gate_w logits T E D");
-        return -1;
-    }
-    if (rt_q3_plan(&req, s, 3, &pl, errcode, errbuf, errsz,
-                   "Q3_MOE_ROUTER_GEMV_BF16: dims/dtype/shape/aliasing mismatch") < 0)
-        return -1;
-    if (!rt_q3_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr px = s[0]->dev_ptr, pw = s[1]->dev_ptr, plg = s[2]->dev_ptr;
-    uint32_t ut = (uint32_t)req.p[0], ue = (uint32_t)req.p[1], ud = (uint32_t)req.p[2];
-    void *params[] = {&px, &pw, &plg, &ut, &ue, &ud};
-    return rt_q3_launch(st, RT_Q3_FN_ROUTER_GEMV, (unsigned)pl.gx, (unsigned)pl.gy, 64u, params, errcode, errbuf,
-                        errsz);
-}
-
 #include "q3_bf16_dispatch.h"
 #endif
 
 static int rt_cuda_qwen3_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload, size_t psz,
                                       char *errcode, char *errbuf, size_t errsz) {
     (void)psz;
-    if (strncmp(verb, "Q3_", 3) != 0) return 0;
+    uint64_t want = 0;
+    /* O(1): the longest Q3_ verb is 28 bytes, so 40 scanned bytes decide any token. */
+    int64_t m =
+        c8d2b_q3_match_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 40), (int64_t)ntoks, (uint8_t *)&want, 8);
+    if (m == 0) return 0;
     payload[0] = '\0';
 #ifndef ALIEN_ML_HAVE_W4C_LEAVES
     (void)st;
     (void)toks;
-    (void)ntoks;
     RT_Q3_ERR("ERR_NO_CUDA", "qwen3_moe requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_qwen3_dcn_leaves.o");
     return -1;
 #else
-    static const struct {
-        const char *name;
-        int nargs;
-    } verbs[] = {
-        {"Q3_PREPARE", 0},
-        {"Q3_QKNORM_ROPE_KV_WRITE_BF16", 15},
-        {"Q3_QKNORM_QKV_BF16", 8},
-        {"Q3_MOE_ROUTE_TOPK", 7},
-        {"Q3_MOE_GROUP", 6},
-        {"Q3_MOE_W4_GATE_UP_SILU", 12},
-        {"Q3_MOE_W4_DOWN_ACC", 14},
-        {"Q3_LOAD_MOE_LAYER_W4", 9},
-        {"Q3_MOE_ROUTER_GEMV_BF16", 6},
-        {"Q3_MOE_WIDE", 1},
-        {"Q3_MOE_BF16_GATE_UP_SILU", 9},
-        {"Q3_MOE_BF16_DOWN_ACC", 10},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
-        if (strcmp(verb, verbs[i].name) == 0) vi = i;
-    if (vi < 0) {
+    if (m == -1) {
         RT_Q3_ERR("ERR_PARSE", "unknown Q3 verb");
         return -1;
     }
-    if (ntoks != 3 + verbs[vi].nargs && !(vi == 7 && (ntoks == 3 + 10 || ntoks == 3 + 12))) {
-        RT_Q3_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs);
+    if (m < 0) {
+        RT_Q3_ERR("ERR_PARSE", "%s expects %" PRIu64 " arguments", verb, want);
         return -1;
     }
     if (!rt_l3_supported(st)) {
@@ -527,7 +432,7 @@ static int rt_cuda_qwen3_try_dispatch(RtState *st, const char *verb, char **toks
         return -1;
     }
     char **a = toks + 3;
-    switch (vi) {
+    switch (m - 1) {
     case 0:
         return rt_q3_ensure_module(st, errcode, errbuf, errsz) && rt_l3_ensure_module(st, errcode, errbuf, errsz) &&
                        rt_w4t_ensure_module(st, errcode, errbuf, errsz) &&
@@ -535,37 +440,50 @@ static int rt_cuda_qwen3_try_dispatch(RtState *st, const char *verb, char **toks
                    ? 1
                    : -1;
     case 1:
-        return rt_q3_qknorm_rope_kv_bf16(st, a, errcode, errbuf, errsz);
+        return rt_q3_exec_op(
+            st, 0, a, 9, (1u << 1) | (1u << 2), 5, true,
+            "Q3_QKNORM_ROPE_KV_WRITE_BF16 expects qkv qnw|0 knw|0 cos sin slots q_out kc vc B Hq Hkv D bs eps",
+            "Q3_QKNORM_ROPE_KV_WRITE_BF16: dims/dtype/shape/aliasing error", errcode, errbuf, errsz);
     case 2:
-        return rt_q3_qknorm_qkv_bf16(st, a, errcode, errbuf, errsz);
+        return rt_q3_exec_op(st, 1, a, 3, (1u << 1) | (1u << 2), 4, true,
+                             "Q3_QKNORM_QKV_BF16 expects qkv qnw|0 knw|0 T Hq Hkv D eps",
+                             "Q3_QKNORM_QKV_BF16: dims/shape/aliasing error", errcode, errbuf, errsz);
     case 3:
-        return rt_q3_moe_route_topk(st, a, errcode, errbuf, errsz);
+        return rt_q3_exec_op(st, 2, a, 3, 0u, 4, false,
+                             "Q3_MOE_ROUTE_TOPK expects logits topk_ids topk_weights T E K_top norm",
+                             "Q3_MOE_ROUTE_TOPK: dims/dtype/shape/aliasing error", errcode, errbuf, errsz);
     case 4:
-        return rt_q3_moe_group(st, a, errcode, errbuf, errsz);
+        return rt_q3_exec_op(st, 3, a, 3, 0u, 3, false,
+                             "Q3_MOE_GROUP expects topk_ids exp_offsets sorted_pairs T E K_top",
+                             "Q3_MOE_GROUP: dims/dtype/shape/aliasing error", errcode, errbuf, errsz);
     case 5:
-        return rt_q3_moe_w4_gate_up_silu(st, a, errcode, errbuf, errsz);
+        return rt_q3_exec_op(
+            st, 4, a, 7, (1u << 4) | (1u << 5), 5, false,
+            "Q3_MOE_W4_GATE_UP_SILU expects x packed_gu scales_gu topk_ids offs|0 pairs|0 inter T I D E K_top",
+            "Q3_MOE_W4_GATE_UP_SILU: dims/dtype/shape/aliasing mismatch", errcode, errbuf, errsz);
     case 6:
-        return rt_q3_moe_w4_down_acc(st, a, errcode, errbuf, errsz);
+        return rt_q3_exec_op(
+            st, 5, a, 9, (1u << 5) | (1u << 6) | (1u << 7), 5, false,
+            "Q3_MOE_W4_DOWN_ACC expects inter packed_dn scales_dn ids wts offs|0 pairs|0 down_tmp|0 out T D I E K_top",
+            "Q3_MOE_W4_DOWN_ACC: dims/dtype/shape/aliasing mismatch", errcode, errbuf, errsz);
     case 7:
         return rt_q3_load_moe_layer_w4(st, a, ntoks - 3, errcode, errbuf, errsz);
     case 8:
-        return rt_q3_moe_router_gemv_bf16(st, a, errcode, errbuf, errsz);
+        return rt_q3_exec_op(st, 7, a, 3, 0u, 3, false, "Q3_MOE_ROUTER_GEMV_BF16 expects x gate_w logits T E D",
+                             "Q3_MOE_ROUTER_GEMV_BF16: dims/dtype/shape/aliasing mismatch", errcode, errbuf, errsz);
     case 10:
         return rt_q3_moe_bf16_gate_up_silu(st, a, errcode, errbuf, errsz);
     case 11:
         return rt_q3_moe_bf16_down_acc(st, a, errcode, errbuf, errsz);
-    default:
-        if (strcmp(a[0], "off") == 0)
-            st->cu.q3_wide_mode = 2;
-        else if (strcmp(a[0], "on") == 0)
-            st->cu.q3_wide_mode = 1;
-        else if (strcmp(a[0], "auto") == 0)
-            st->cu.q3_wide_mode = 0;
-        else {
+    default: {
+        int64_t wm = c8d2b_q3_parse_wide_mode((const uint8_t *)a[0], (int64_t)strnlen(a[0], 8));
+        if (wm < 0) {
             RT_Q3_ERR("ERR_INVALID_ARG", "Q3_MOE_WIDE expects off|on|auto");
             return -1;
         }
+        st->cu.q3_wide_mode = (int)wm;
         return 1;
+    }
     }
 #endif
 }

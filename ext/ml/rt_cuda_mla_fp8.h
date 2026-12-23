@@ -54,6 +54,40 @@
     "rt_cuda_mla_fp8.h: ALIEN_ML_HAVE_GENERATED_PTX requires -DALIEN_ML_HAVE_W4E_LEAVES and W4E freestanding leaf objects"
 #endif
 
+#ifndef ALIEN_ML_HAVE_C8D2B_LEAVES
+#error "ext/ml/rt_cuda_mla_fp8.h requires -DALIEN_ML_HAVE_C8D2B_LEAVES + rt_c8d2b_mla_train_leaves.o"
+#endif
+
+typedef struct {
+    int64_t op, fmt, fn, need_tc, need_combine, f32_bits;
+} C8d2bMlaScalar;
+typedef struct {
+    int64_t fn, gx, gy, gz, bx, smem, n_params, flags;
+    uint64_t vals[20];
+} C8d2bMlaK;
+typedef struct {
+    int64_t n_launches, pad0;
+    C8d2bMlaK k[2];
+} C8d2bMlaExec;
+typedef struct {
+    uint64_t tile_seq, src_ptr, dst_ptr, n;
+} C8d2bMlaTile;
+_Static_assert(sizeof(C8d2bMlaScalar) == 48 && offsetof(C8d2bMlaScalar, f32_bits) == 40 &&
+               sizeof(C8d2bMlaK) == 224 && offsetof(C8d2bMlaK, vals) == 64 &&
+               sizeof(C8d2bMlaExec) == 464 && offsetof(C8d2bMlaExec, k) == 16 &&
+               sizeof(C8d2bMlaTile) == 32 && offsetof(C8d2bMlaTile, n) == 24,
+               "C8d2bMla ABI");
+
+extern int64_t c8d2b_mla_match_verb(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
+extern int64_t c8d2b_mla_launch_check(int64_t fn, int64_t gx, int64_t gy, int64_t gz);
+extern int64_t c8d2b_mla_scalar_plan(int64_t kind, int64_t mode, int64_t h_dim, int64_t nsplit, int64_t val_bits,
+                                     uint8_t *out, int64_t olen);
+extern int64_t c8d2b_mla_build_launch(int64_t vid, const uint8_t *dims, int64_t dlen, const uint8_t *ptrs, int64_t plen,
+                                      const uint8_t *po, int64_t polen, const uint8_t *sc, int64_t sclen, uint8_t *out,
+                                      int64_t olen);
+extern int64_t c8d2b_mla_ar_tile_step(int64_t seq, int64_t idx, int64_t numel, int64_t tile, int64_t esz,
+                                      int64_t src_base, int64_t dst_base, uint8_t *out, int64_t olen);
+
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_mla_fp8_ptx.h"
 #endif
@@ -71,6 +105,10 @@ enum {
     RT_MX_FN_TC_ATTN,
     RT_MX_FN_COUNT
 };
+_Static_assert(RT_MX_FN_PREP8 == 0 && RT_MX_FN_ATTN16 == 1 && RT_MX_FN_ATTN8 == 2 && RT_MX_FN_GATHER == 3 &&
+                   RT_MX_FN_PF_ATTN == 4 && RT_MX_FN_MOE_GU == 5 && RT_MX_FN_MOE_DN == 6 && RT_MX_FN_MOE_GROUP == 7 &&
+                   RT_MX_FN_MOE_REDUCE == 8 && RT_MX_FN_TC_ATTN == 9 && RT_MX_FN_COUNT == 10,
+               "RT_MX_FN pin for c8d2b_mla_{launch_check,scalar_plan,build_launch}");
 
 typedef struct {
     CUmodule mod;
@@ -85,6 +123,7 @@ typedef struct {
         snprintf(errbuf, errsz, __VA_ARGS__);                                                                          \
     } while (0)
 #define RT_MX_TC_SMEM 102848u
+_Static_assert(RT_MX_TC_SMEM == 102848, "RT_MX_TC_SMEM pin for c8d2b_mla_launch_check");
 
 /* TC_SMEM of mla_tc_attn */
 static RtMlaState *rt_mx_state(RtState *st, bool create) {
@@ -189,13 +228,13 @@ static bool rt_mx_plan(int64_t op, const int64_t *dims, int nd, RtSlot *const *s
 
 static int rt_mla_launch(RtState *st, int fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, void **params,
                          char *errcode, char *errbuf, size_t errsz) {
-    if (gx == 0u || gx > 0x7FFFFFFFu || gy == 0u || gy > 65535u || gz == 0u || gz > 65535u) {
+    int64_t smem = c8d2b_mla_launch_check((int64_t)fn, (int64_t)gx, (int64_t)gy, (int64_t)gz);
+    if (smem < 0) {
         RT_MLA_ERR("ERR_INVALID_ARG", "MLA kernel %d grid overflow (%u,%u,%u)", fn, gx, gy, gz);
         return -1;
     }
     RtMlaState *mx = rt_mx_state(st, false);
-    unsigned smem = fn == RT_MX_FN_TC_ATTN ? RT_MX_TC_SMEM : 0u;
-    CUresult r = st->cu.cuLaunchKernel(mx->fn[fn], gx, gy, gz, bx, 1u, 1u, smem, st->cu.stream, params, NULL);
+    CUresult r = st->cu.cuLaunchKernel(mx->fn[fn], gx, gy, gz, bx, 1u, 1u, (unsigned)smem, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         RT_MLA_ERR("ERR_CUDA", "MLA kernel %d launch failed: %d", fn, (int)r);
         return -1;
@@ -211,188 +250,143 @@ static bool rt_mx_parse_i64s(char **a, int n, int64_t *v) {
     return true;
 }
 
-/* MLA_FP8_KV_WRITE qkva qnw kvnw cos sin pos slots qa_out cache T rq P eps: DS_MLA_PREP's contract with an FP8 latent
- * cache region (u8, nslots * 644 bytes: codes [nslots, 512] | f32 scales [nslots] | bf16 k_pe [nslots, 64]). */
-static int rt_mx_kv_write(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[9];
-    int64_t v[3];
-    double eps = 0;
-    RtMxW4ePlan po;
-    if (!rt_ds_slots(st, a, 9, s, NULL) || !rt_mx_parse_i64s(a + 9, 3, v) || !rt_ds_parse_f64(a[12], &eps) ||
-        !(eps > 0.0) || !(eps < 1.0)) {
-        RT_MLA_ERR("ERR_INVALID_ARG", "MLA_FP8_KV_WRITE bad args");
-        return -1;
-    }
-    if (!rt_mx_plan(0, v, 3, s, 9, &po, "MLA_FP8_KV_WRITE", errcode, errbuf, errsz))
-        return -1;
-    if (!rt_mx_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 9, errcode, errbuf, errsz))
-        return -1;
-    CUdeviceptr p[9];
-    for (int i = 0; i < 9; ++i)
-        p[i] = s[i]->dev_ptr;
-    uint32_t urq = (uint32_t)v[1], up = (uint32_t)v[2], uns = (uint32_t)po.v[1];
-    float feps = (float)eps;
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &urq, &up, &uns, &feps};
-    return rt_mla_launch(st, RT_MX_FN_PREP8, (unsigned)po.v[0], 1u, 1u, 256u, params, errcode, errbuf, errsz);
+/* Parses one f64 token and plans its f32 kernel value (kind 0 eps, 1 decode scale, 2 prefill scale). */
+static bool rt_mx_scalar(const char *tok, int64_t kind, int64_t mode, int64_t heads, int64_t nsplit,
+                         C8d2bMlaScalar *sc) {
+    double val = 0.0;
+    uint64_t bits = 0;
+    if (!rt_ds_parse_f64(tok, &val))
+        return false;
+    memcpy(&bits, &val, sizeof(bits));
+    return c8d2b_mla_scalar_plan(kind, mode, heads, nsplit, (int64_t)bits, (uint8_t *)sc, (int64_t)sizeof(*sc)) == 0;
 }
 
-/* Absorbed MLA decode attention over a paged latent cache (DS_MLA_ATTN's contract: qlat q cos sin cache bt rowseq rowlen
- * part_o|0 part_ml|0 out T H mbps nseq P chunk nsplit scale). mode 0: MLA_FP8_ATTN_DECODE_SIMT (FP8 cache, SIMT
- * kernels: 8-head groups when H <= 8, else 16), 1: MLA_FP8_ATTN_DECODE (FP8 cache, tensor cores), 2:
- * MLA_ATTN_DECODE_TC (bf16 [nslots, 576] cache, tensor cores). */
-static int rt_mx_attn_mode(RtState *st, char **a, int mode, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[11];
-    int64_t d[7];
-    double scale = 0;
-    RtMxW4ePlan po;
-    static const bool opt[11] = {false, false, false, false, false, false, false, false, true, true, false};
-    if (!rt_ds_slots(st, a, 11, s, opt) || !rt_mx_parse_i64s(a + 11, 7, d) || !rt_ds_parse_f64(a[18], &scale) ||
-        !(scale > 0.0)) {
-        RT_MLA_ERR("ERR_INVALID_ARG", "MLA decode attention bad args");
+/* Bounds every leaf-returned index before the launch loop uses it. */
+static bool rt_mx_exec_ok(const C8d2bMlaExec *ex) {
+    if (ex->n_launches < 1 || ex->n_launches > 2)
+        return false;
+    for (int i = 0; i < (int)ex->n_launches; ++i)
+        if (ex->k[i].fn < 0 || ex->k[i].fn >= RT_MX_FN_COUNT || ex->k[i].n_params < 1 || ex->k[i].n_params > 20)
+            return false;
+    return true;
+}
+
+/* Runs one launch verb (vid from c8d2b_mla_match_verb): parse, plan, load the module, record captures, launch. */
+static int rt_mx_exec_launch(RtState *st, int64_t vid, char **a, const char *verb, char *errcode, char *errbuf,
+                             size_t errsz) {
+    static const bool attn_opt[11] = {false, false, false, false, false, false, false, false, true, true, false};
+    const char *what = verb;
+    RtSlot *s[11] = {NULL};
+    int64_t d[7] = {0};
+    C8d2bMlaScalar sc = {0};
+    RtMxW4ePlan po = {0};
+    int ns = 0;
+    int nd = 5;
+    int64_t op = 0;
+    bool ok = false;
+    switch (vid) {
+    case 3:
+        /* MLA_FP8_KV_WRITE qkva qnw kvnw cos sin pos slots qa_out cache T rq P eps: DS_MLA_PREP's contract with an FP8
+         * latent cache region (u8, nslots * 644 bytes: codes [nslots, 512] | f32 scales [nslots] | bf16 k_pe
+         * [nslots, 64]). */
+        ns = 9;
+        nd = 3;
+        ok = rt_ds_slots(st, a, ns, s, NULL) && rt_mx_parse_i64s(a + ns, nd, d) && rt_mx_scalar(a[12], 0, 0, 0, 0, &sc);
+        break;
+    case 4:
+    case 5:
+    case 6:
+        /* Absorbed MLA decode attention over a paged latent cache (DS_MLA_ATTN's contract: qlat q cos sin cache bt
+         * rowseq rowlen part_o|0 part_ml|0 out T H mbps nseq P chunk nsplit scale). mode 0: MLA_FP8_ATTN_DECODE_SIMT
+         * (FP8 cache, SIMT kernels: 8-head groups when H <= 8, else 16), 1: MLA_FP8_ATTN_DECODE (FP8 cache, tensor
+         * cores), 2: MLA_ATTN_DECODE_TC (bf16 [nslots, 576] cache, tensor cores). */
+        what = "MLA decode attention";
+        ns = 11;
+        nd = 7;
+        ok = rt_ds_slots(st, a, ns, s, attn_opt) && rt_mx_parse_i64s(a + ns, nd, d) &&
+             rt_mx_scalar(a[18], 1, vid == 4 ? 1 : (vid == 5 ? 0 : 2), d[1], d[6], &sc);
+        op = sc.op;
+        break;
+    case 7:
+        /* MLA_KV_GATHER cache fmt bt nbt npos ckv kpe: positions [0, npos) of the sequence whose block table row is bt
+         * (nbt i32 entries, 16-token blocks) from a paged latent cache (fmt 0: bf16 [nslots, 576]; fmt 1: FP8 region)
+         * into bf16 ckv [npos, 512] and kpe [npos, 64] (FP8 decodes exactly). */
+        ns = 4;
+        nd = 3;
+        op = 4;
+        ok = rt_l3_slot(st, a[0], false, &s[0]) && rt_parse_i64(a[1], &d[0]) && rt_l3_slot(st, a[2], false, &s[1]) &&
+             rt_parse_i64(a[3], &d[1]) && rt_parse_i64(a[4], &d[2]) && rt_l3_slot(st, a[5], false, &s[2]) &&
+             rt_l3_slot(st, a[6], false, &s[3]);
+        break;
+    case 8:
+        /* MLA_PREFILL_ATTN q kn vn kpe cos sin out T H npos p0 P scale: causal attention of query rows t (position
+         * p0 + t) over keys [0, min(npos, p0 + t + 1)) on materialized per-head keys / values (see mla_pf_attn). */
+        ns = 7;
+        op = 5;
+        ok = rt_ds_slots(st, a, ns, s, NULL) && rt_mx_parse_i64s(a + ns, nd, d) && rt_mx_scalar(a[12], 2, 0, 0, 0, &sc);
+        break;
+    case 9:
+        /* MLA_MOE_GU_MMA x packed_gu scales_gu ids offs pairs inter T I D E K: groups the T * K (token, expert) pairs
+         * by expert (E <= 512; ids outside [0, E) are skipped) and runs the tensor-core gate / up + SiLU (Q3's grouped
+         * contract: inter [T * K, I] bf16, I % 32 == 0, D % 128 == 0). */
+        ns = 7;
+        op = 6;
+        ok = rt_ds_slots(st, a, ns, s, NULL) && rt_mx_parse_i64s(a + ns, nd, d);
+        break;
+    case 10:
+        /* MLA_MOE_DN_MMA inter packed_dn scales_dn ids wts offs pairs dtmp out T D I E K: tensor-core down projection
+         * of the grouping MLA_MOE_GU_MMA built (dtmp [T * K, D] f32 = weight * down), then out [T, D] = bf16(sum over
+         * the K pairs) (Q3_MOE_W4_DOWN_ACC's grouped contract; D % 64 == 0, I % 128 == 0). */
+        ns = 9;
+        op = 7;
+        ok = rt_ds_slots(st, a, ns, s, NULL) && rt_mx_parse_i64s(a + ns, nd, d);
+        break;
+    default:
+        break;
+    }
+    if (!ok) {
+        RT_MLA_ERR("ERR_INVALID_ARG", "%s bad args", what);
         return -1;
     }
-    int64_t op = (mode == 0) ? 2 : ((mode == 1) ? 1 : 3);
-    if (!rt_mx_plan(op, d, 7, s, 11, &po, "MLA decode attention", errcode, errbuf, errsz))
+    if (!rt_mx_plan(op, d, nd, s, ns, &po, what, errcode, errbuf, errsz) ||
+        !rt_mx_ensure_module(st, errcode, errbuf, errsz))
         return -1;
-    if (!rt_mx_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 11, errcode, errbuf, errsz))
+    bool cap = vid == 7 ? (rt_ds_capture(st, a + 5, 2, errcode, errbuf, errsz) &&
+                           rt_ds_capture(st, a, 1, errcode, errbuf, errsz) &&
+                           rt_ds_capture(st, a + 2, 1, errcode, errbuf, errsz))
+                        : rt_ds_capture(st, a, ns, errcode, errbuf, errsz);
+    if (!cap)
         return -1;
     RtMlaState *mx = rt_mx_state(st, false);
-    if (mode != 0 && (!mx || !mx->tc_ok)) {
+    if (sc.need_tc && (!mx || !mx->tc_ok)) {
         RT_MLA_ERR("ERR_UNSUPPORTED", "MLA tensor-core decode attention needs %u B dynamic smem", RT_MX_TC_SMEM);
         return -1;
     }
-    CUdeviceptr p[11];
-    for (int i = 0; i < 11; ++i)
-        p[i] = s[i] ? s[i]->dev_ptr : 0;
-    uint32_t uH = (uint32_t)d[1], umb = (uint32_t)d[2], uns = (uint32_t)d[3], usl = (uint32_t)po.v[3],
-             uP = (uint32_t)d[4];
-    uint32_t uch = (uint32_t)d[5], fmt = mode == 2 ? 0u : 1u, usp = (uint32_t)d[6];
-    float sl2 = (float)(scale * 1.4426950408889634);
-    void *params[] = {&p[0],  &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
-                      &p[10], &uH,   &umb,  &uns,  &usl,  &uP,   &uch,  &sl2,  &fmt};
-    int fn = mode != 0 ? RT_MX_FN_TC_ATTN : (d[1] <= 8 ? RT_MX_FN_ATTN8 : RT_MX_FN_ATTN16);
-    if (rt_mla_launch(st, fn, (unsigned)po.v[0], (unsigned)po.v[1], (unsigned)po.v[2], 256u, params, errcode, errbuf,
-                      errsz) < 0)
-        return -1;
-    if (d[6] <= 1)
-        return 1;
-    void *cparams[] = {&p[8], &p[9], &p[10], &uH, &usp};
-    return rt_ds_launch(st, RT_DS_FN_COMBINE, (unsigned)d[0], uH, 1u, 128u, cparams, errcode, errbuf, errsz);
-}
-
-static int rt_mx_attn(RtState *st, char **a, char *e, char *b, size_t z) {
-    return rt_mx_attn_mode(st, a, 1, e, b, z);
-}
-static int rt_mx_attn_simt(RtState *st, char **a, char *e, char *b, size_t z) {
-    return rt_mx_attn_mode(st, a, 0, e, b, z);
-}
-static int rt_mx_attn_tc_bf16(RtState *st, char **a, char *e, char *b, size_t z) {
-    return rt_mx_attn_mode(st, a, 2, e, b, z);
-}
-
-/* MLA_KV_GATHER cache fmt bt nbt npos ckv kpe: positions [0, npos) of the sequence whose block table row is bt (nbt
- * i32 entries, 16-token blocks) from a paged latent cache (fmt 0: bf16 [nslots, 576]; fmt 1: FP8 region) into bf16
- * ckv [npos, 512] and kpe [npos, 64] (FP8 decodes exactly). */
-static int rt_mx_gather(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *sl[4] = {NULL};
-    int64_t d[3];
-    RtMxW4ePlan po;
-    if (!rt_l3_slot(st, a[0], false, &sl[0]) || !rt_parse_i64(a[1], &d[0]) || !rt_l3_slot(st, a[2], false, &sl[1]) ||
-        !rt_parse_i64(a[3], &d[1]) || !rt_parse_i64(a[4], &d[2]) || !rt_l3_slot(st, a[5], false, &sl[2]) ||
-        !rt_l3_slot(st, a[6], false, &sl[3])) {
-        RT_MLA_ERR("ERR_INVALID_ARG", "MLA_KV_GATHER bad args");
+    uint64_t ptrs[11] = {0};
+    for (int i = 0; i < ns; ++i)
+        ptrs[i] = s[i] ? (uint64_t)s[i]->dev_ptr : 0u;
+    C8d2bMlaExec ex = {0};
+    if (c8d2b_mla_build_launch(vid, (const uint8_t *)d, (int64_t)sizeof(d), (const uint8_t *)ptrs,
+                               (int64_t)sizeof(ptrs), (const uint8_t *)&po, (int64_t)sizeof(po),
+                               (const uint8_t *)&sc, (int64_t)sizeof(sc), (uint8_t *)&ex, (int64_t)sizeof(ex)) != 0 ||
+        !rt_mx_exec_ok(&ex)) {
+        RT_MLA_ERR("ERR_INVALID_ARG", "%s: invalid launch plan", what);
         return -1;
     }
-    if (!rt_mx_plan(4, d, 3, sl, 4, &po, "MLA_KV_GATHER", errcode, errbuf, errsz))
-        return -1;
-    if (!rt_mx_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a + 5, 2, errcode, errbuf, errsz) ||
-        !rt_ds_capture(st, a, 1, errcode, errbuf, errsz) || !rt_ds_capture(st, a + 2, 1, errcode, errbuf, errsz))
-        return -1;
-    CUdeviceptr pc = sl[0]->dev_ptr, pb = sl[1]->dev_ptr, pk = sl[2]->dev_ptr, pp = sl[3]->dev_ptr;
-    uint32_t fmt = (uint32_t)d[0], unbt = (uint32_t)d[1], uns = (uint32_t)po.v[1];
-    void *params[] = {&pc, &fmt, &pb, &unbt, &uns, &pk, &pp};
-    return rt_mla_launch(st, RT_MX_FN_GATHER, (unsigned)po.v[0], 1u, 1u, 64u, params, errcode, errbuf, errsz);
-}
-
-/* MLA_PREFILL_ATTN q kn vn kpe cos sin out T H npos p0 P scale: causal attention of query rows t (position p0 + t)
- * over keys [0, min(npos, p0 + t + 1)) on materialized per-head keys / values (see mla_pf_attn). */
-static int rt_mx_pf_attn(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[7];
-    int64_t d[5];
-    double scale = 0;
-    RtMxW4ePlan po;
-    if (!rt_ds_slots(st, a, 7, s, NULL) || !rt_mx_parse_i64s(a + 7, 5, d) || !rt_ds_parse_f64(a[12], &scale) ||
-        !(scale > 0.0)) {
-        RT_MLA_ERR("ERR_INVALID_ARG", "MLA_PREFILL_ATTN bad args");
-        return -1;
+    for (int i = 0; i < (int)ex.n_launches; ++i) {
+        C8d2bMlaK *K = &ex.k[i];
+        void *params[20];
+        for (int j = 0; j < (int)K->n_params; ++j)
+            params[j] = &K->vals[j];
+        int rc = (K->flags & 1)
+                     ? rt_ds_launch(st, RT_DS_FN_COMBINE, (unsigned)K->gx, (unsigned)K->gy, (unsigned)K->gz,
+                                    (unsigned)K->bx, params, errcode, errbuf, errsz)
+                     : rt_mla_launch(st, (int)K->fn, (unsigned)K->gx, (unsigned)K->gy, (unsigned)K->gz,
+                                     (unsigned)K->bx, params, errcode, errbuf, errsz);
+        if (rc < 0)
+            return -1;
     }
-    if (!rt_mx_plan(5, d, 5, s, 7, &po, "MLA_PREFILL_ATTN", errcode, errbuf, errsz))
-        return -1;
-    if (!rt_mx_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 7, errcode, errbuf, errsz))
-        return -1;
-    CUdeviceptr p[7];
-    for (int i = 0; i < 7; ++i)
-        p[i] = s[i]->dev_ptr;
-    uint32_t uT = (uint32_t)d[0], uH = (uint32_t)d[1], un = (uint32_t)d[2], up0 = (uint32_t)d[3], uP = (uint32_t)d[4];
-    float c2 = (float)(scale * 1.4426950408889634);
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &uT, &uH, &un, &up0, &uP, &c2};
-    return rt_mla_launch(st, RT_MX_FN_PF_ATTN, (unsigned)po.v[0], (unsigned)po.v[1], 1u, 128u, params, errcode, errbuf,
-                         errsz);
-}
-
-/* MLA_MOE_GU_MMA x packed_gu scales_gu ids offs pairs inter T I D E K: groups the T * K (token, expert) pairs by
- * expert (E <= 512; ids outside [0, E) are skipped) and runs the tensor-core gate / up + SiLU (Q3's grouped contract:
- * inter [T * K, I] bf16, I % 32 == 0, D % 128 == 0). */
-static int rt_mx_moe_gu(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[7];
-    int64_t v[5];
-    RtMxW4ePlan po;
-    if (!rt_ds_slots(st, a, 7, s, NULL) || !rt_mx_parse_i64s(a + 7, 5, v)) {
-        RT_MLA_ERR("ERR_INVALID_ARG", "MLA_MOE_GU_MMA bad args");
-        return -1;
-    }
-    if (!rt_mx_plan(6, v, 5, s, 7, &po, "MLA_MOE_GU_MMA", errcode, errbuf, errsz))
-        return -1;
-    if (!rt_mx_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 7, errcode, errbuf, errsz))
-        return -1;
-    CUdeviceptr p[7];
-    for (int i = 0; i < 7; ++i)
-        p[i] = s[i]->dev_ptr;
-    uint32_t ut = (uint32_t)v[0], ui = (uint32_t)v[1], ud = (uint32_t)v[2], ue = (uint32_t)v[3], uk = (uint32_t)v[4],
-             utot = (uint32_t)po.v[2];
-    void *gparams[] = {&p[3], &p[4], &p[5], &utot, &ue};
-    if (rt_mla_launch(st, RT_MX_FN_MOE_GROUP, 1u, 1u, 1u, 512u, gparams, errcode, errbuf, errsz) < 0)
-        return -1;
-    void *params[] = {&p[0], &p[1], &p[2], &p[4], &p[5], &p[6], &ut, &ui, &ud, &ue, &uk};
-    return rt_mla_launch(st, RT_MX_FN_MOE_GU, (unsigned)po.v[0], (unsigned)po.v[1], 1u, 128u, params, errcode, errbuf,
-                         errsz);
-}
-
-/* MLA_MOE_DN_MMA inter packed_dn scales_dn ids wts offs pairs dtmp out T D I E K: tensor-core down projection of the
- * grouping MLA_MOE_GU_MMA built (dtmp [T * K, D] f32 = weight * down), then out [T, D] = bf16(sum over the K pairs)
- * (Q3_MOE_W4_DOWN_ACC's grouped contract; D % 64 == 0, I % 128 == 0). */
-static int rt_mx_moe_dn(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[9];
-    int64_t v[5];
-    RtMxW4ePlan po;
-    if (!rt_ds_slots(st, a, 9, s, NULL) || !rt_mx_parse_i64s(a + 9, 5, v)) {
-        RT_MLA_ERR("ERR_INVALID_ARG", "MLA_MOE_DN_MMA bad args");
-        return -1;
-    }
-    if (!rt_mx_plan(7, v, 5, s, 9, &po, "MLA_MOE_DN_MMA", errcode, errbuf, errsz))
-        return -1;
-    if (!rt_mx_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 9, errcode, errbuf, errsz))
-        return -1;
-    CUdeviceptr p[9];
-    for (int i = 0; i < 9; ++i)
-        p[i] = s[i]->dev_ptr;
-    uint32_t ut = (uint32_t)v[0], ud = (uint32_t)v[1], ui = (uint32_t)v[2], ue = (uint32_t)v[3], uk = (uint32_t)v[4];
-    void *params[] = {&p[0], &p[1], &p[2], &p[4], &p[5], &p[6], &p[7], &ut, &ud, &ui, &ue, &uk};
-    if (rt_mla_launch(st, RT_MX_FN_MOE_DN, (unsigned)po.v[0], (unsigned)po.v[1], 1u, 128u, params, errcode, errbuf,
-                      errsz) < 0)
-        return -1;
-    void *rparams[] = {&p[7], &p[8], &ut, &ud, &uk};
-    return rt_mla_launch(st, RT_MX_FN_MOE_REDUCE, (unsigned)po.v[2], ut, 1u, 256u, rparams, errcode, errbuf, errsz);
+    return 1;
 }
 
 /* MLA_AR_TILED pg seq src dst numel tile: inside a CUDA Graph capture only, sums bf16 / f32 src [numel] over group pg
@@ -415,15 +409,18 @@ static int rt_mx_ar_tiled(RtState *st, char **a, char *errcode, char *errbuf, si
         RT_MLA_ERR("ERR_CAPTURE", "MLA_AR_TILED is only valid inside CUDA Graph capture");
         return -1;
     }
-    if (!rt_mx_plan(8, d, 2, sl, 2, &po, "MLA_AR_TILED", errcode, errbuf, errsz))
+    if (!rt_mx_plan(8, d, 2, sl, 2, &po, "MLA_AR_TILED", errcode, errbuf, errsz) ||
+        !rt_ds_capture(st, a + 2, 2, errcode, errbuf, errsz))
         return -1;
-    if (!rt_ds_capture(st, a + 2, 2, errcode, errbuf, errsz))
-        return -1;
-    uint64_t numel = (uint64_t)d[0], tile = (uint64_t)d[1], tiles = po.v[0], esz = po.v[1];
-    for (uint64_t i = 0; i < tiles; ++i) {
-        uint64_t off = i * tile, n = numel - off < tile ? numel - off : tile;
-        if (!rt_dist_graph_capture_allreduce_ptr(st, pg, seq * 4096 + (int64_t)i, 0, sl[0]->dev_ptr + off * esz,
-                                                 sl[1]->dev_ptr + off * esz, (int64_t)n, sl[0]->dtype, errcode, errbuf,
+    for (uint64_t i = 0; i < po.v[0]; ++i) {
+        C8d2bMlaTile ts = {0};
+        if (c8d2b_mla_ar_tile_step(seq, (int64_t)i, d[0], d[1], (int64_t)po.v[1], (int64_t)sl[0]->dev_ptr,
+                                   (int64_t)sl[1]->dev_ptr, (uint8_t *)&ts, (int64_t)sizeof(ts)) != 0) {
+            RT_MLA_ERR("ERR_INVALID_ARG", "MLA_AR_TILED: tile geometry overflow");
+            return -1;
+        }
+        if (!rt_dist_graph_capture_allreduce_ptr(st, pg, (int64_t)ts.tile_seq, 0, (CUdeviceptr)ts.src_ptr,
+                                                 (CUdeviceptr)ts.dst_ptr, (int64_t)ts.n, sl[0]->dtype, errcode, errbuf,
                                                  errsz))
             return -1;
         RtMlaState *mx = rt_mx_state(st, true);
@@ -466,59 +463,45 @@ static int rt_mx_copy_i32(RtState *st, char **a, char *errcode, char *errbuf, si
 /* Returns 1 handled OK, -1 handled error, 0 not an MLA_ verb. */
 static int rt_cuda_mla_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload,
                                     size_t payload_sz, char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "MLA_", 4) != 0)
+    uint64_t want = 0;
+    /* O(1): the longest MLA_ verb is 24 bytes, and messages format at most 200 bytes of a huge one. */
+    int64_t vid = c8d2b_mla_match_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 40), (int64_t)ntoks,
+                                       (uint8_t *)&want, 8);
+    if (vid == 0)
         return 0;
     payload[0] = '\0';
-    int nargs = ntoks - 3;
-    char **a = toks + 3;
     if (!rt_st_cuda_ok(st)) {
-        RT_MLA_ERR("ERR_UNSUPPORTED", "%s requires a CUDA device", verb);
+        RT_MLA_ERR("ERR_UNSUPPORTED", "%.200s requires a CUDA device", verb);
         return -1;
     }
-    if (strcmp(verb, "MLA_PREPARE") == 0) {
-        if (nargs != 0) {
-            RT_MLA_ERR("ERR_PARSE", "MLA_PREPARE takes no arguments");
-            return -1;
-        }
-        return rt_mx_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+    if (vid == -2 && want == 0) {
+        RT_MLA_ERR("ERR_PARSE", "%s takes no arguments", verb);
+        return -1;
     }
-    if (strcmp(verb, "MLA_TILED_COUNT") == 0) {
+    if (vid == 1)
+        return rt_mx_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+    if (vid == 2) {
         RtMlaState *mx = rt_mx_state(st, false);
         snprintf(payload, payload_sz, "%llu", (unsigned long long)(mx ? mx->n_tiled_ar : 0ULL));
         return 1;
     }
 #ifndef ALIEN_ML_HAVE_W4E_LEAVES
-    (void)a;
-    RT_MLA_ERR("ERR_NO_CUDA", "%s requires generated PTX and ALIEN_ML_HAVE_W4E_LEAVES", verb);
+    (void)toks;
+    RT_MLA_ERR("ERR_NO_CUDA", "%.200s requires generated PTX and ALIEN_ML_HAVE_W4E_LEAVES", verb);
     return -1;
 #else
-    static const struct {
-        const char *name;
-        int nargs;
-        int (*fn)(RtState *, char **, char *, char *, size_t);
-    } verbs[] = {
-        {"MLA_FP8_KV_WRITE", 13, rt_mx_kv_write},
-        {"MLA_FP8_ATTN_DECODE", 19, rt_mx_attn},
-        {"MLA_FP8_ATTN_DECODE_SIMT", 19, rt_mx_attn_simt},
-        {"MLA_ATTN_DECODE_TC", 19, rt_mx_attn_tc_bf16},
-        {"MLA_KV_GATHER", 7, rt_mx_gather},
-        {"MLA_PREFILL_ATTN", 13, rt_mx_pf_attn},
-        {"MLA_MOE_GU_MMA", 12, rt_mx_moe_gu},
-        {"MLA_MOE_DN_MMA", 14, rt_mx_moe_dn},
-        {"MLA_AR_TILED", 6, rt_mx_ar_tiled},
-        {"MLA_COPY_I32", 5, rt_mx_copy_i32},
-    };
-    for (size_t i = 0; i < sizeof(verbs) / sizeof(verbs[0]); ++i) {
-        if (strcmp(verb, verbs[i].name) != 0)
-            continue;
-        if (nargs != verbs[i].nargs) {
-            RT_MLA_ERR("ERR_PARSE", "%s expects %d args, got %d", verb, verbs[i].nargs, nargs);
-            return -1;
-        }
-        return verbs[i].fn(st, a, errcode, errbuf, errsz);
+    if (vid == -1) {
+        RT_MLA_ERR("ERR_PARSE", "unknown MLA_ verb %.200s", verb);
+        return -1;
     }
-    RT_MLA_ERR("ERR_PARSE", "unknown MLA_ verb %s", verb);
-    return -1;
+    if (vid < 0) {
+        RT_MLA_ERR("ERR_PARSE", "%s expects %" PRIu64 " args, got %d", verb, want, ntoks - 3);
+        return -1;
+    }
+    char **a = toks + 3;
+    if (vid <= 10)
+        return rt_mx_exec_launch(st, vid, a, verb, errcode, errbuf, errsz);
+    return vid == 11 ? rt_mx_ar_tiled(st, a, errcode, errbuf, errsz) : rt_mx_copy_i32(st, a, errcode, errbuf, errsz);
 #endif
 }
 

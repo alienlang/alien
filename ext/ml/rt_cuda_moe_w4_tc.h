@@ -55,6 +55,9 @@
 #ifndef ALIEN_ML_HAVE_W5A_LEAVES
 #error "ext/ml/rt_cuda_moe_w4_tc.h requires -DALIEN_ML_HAVE_W5A_LEAVES + w5a_cuda_plan_leaves.o"
 #endif
+#ifndef ALIEN_ML_HAVE_C8D2B_LEAVES
+#error "ext/ml/rt_cuda_moe_w4_tc.h requires -DALIEN_ML_HAVE_C8D2B_LEAVES + rt_c8d2b_moe_leaves.o"
+#endif
 
 #include <stddef.h>
 #include <stdint.h>
@@ -95,16 +98,38 @@ _Static_assert(sizeof(W5aMwReq) == 64 && offsetof(W5aMwReq, f64_bits) == 56 &&
 _Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_U32 == 3 && DT_BF16 == 8 &&
                RT_MW_FN_GU8 == 1 && RT_MW_FN_GU8_SK2 == 2 && RT_MW_FN_GU32 == 3 &&
                RT_MW_FN_DN8 == 4 && RT_MW_FN_DN32 == 5 && RT_MW_FN_DNANY == 6, "W5aMw enum pin");
+_Static_assert(RT_MW_FN_GROUP == 0 && RT_MW_FN_REDUCE == 7 && RT_MW_FN_ROUTE == 8 && RT_MW_FN_COUNT == 9,
+               "RT_MW_FN pin for c8d2b_mw_build_launch");
 
 /* Kernel selection & grid-planning thresholds enforced in w5a_cp_mw_plan (ext/ml/kernels/w5a_cuda_plan_leaves.aln):
  *   n32 threshold = 8 average pairs/expert (prefill chunks take 32-token kernels; batched decode takes 8-token
  *   kernels; one shape per call measured faster than splitting experts between both), max parallel pass phases = 8,
  *   row-streaming down kernel inter-column cap = 512, dn_n8 rows/block = 512, dn_n32 rows/block = 256. */
+typedef struct {
+    int64_t fn, gx, gy, gz, bx, smem, n_params, flags;
+    uint64_t vals[20];
+} C8d2bMwK;
+typedef struct {
+    int64_t n_launches, count_inc, bucket, pad0;
+    C8d2bMwK k[2];
+} C8d2bMwExec;
+_Static_assert(sizeof(C8d2bMwK) == 224 && offsetof(C8d2bMwK, vals) == 64 &&
+               sizeof(C8d2bMwExec) == 480 && offsetof(C8d2bMwExec, k) == 32, "C8d2bMw ABI");
+
 extern int64_t w5a_cp_mw_plan(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen,
                               uint8_t *out, int64_t olen);
+extern int64_t c8d2b_mw_match_verb(const uint8_t *verb, int64_t vlen, int64_t ntoks, uint8_t *out, int64_t olen);
+extern int64_t c8d2b_mw_prep_req(int64_t kind, const uint8_t *dims, int64_t dlen, int64_t f64_bits,
+                                 uint8_t *req_out, int64_t rlen, uint8_t *f32_out, int64_t flen);
+extern int64_t c8d2b_mw_build_launch(int64_t kind, const uint8_t *dims, int64_t dlen, const uint8_t *ptrs,
+                                     int64_t plen, const uint8_t *pl, int64_t pllen, int64_t f32_bits,
+                                     uint8_t *out, int64_t olen);
+extern int64_t c8d2b_mw_cleanup_action(int64_t has_mod, int64_t cu_loaded, int64_t has_unload,
+                                       int64_t poisoned, int64_t is_capturing, int64_t capture_stuck);
 
 #define RT_MW_ERR(code, ...) do { strcpy(errcode, code); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
 #define RT_MW_MAX_E 512
+_Static_assert(RT_MW_MAX_E == 512, "RT_MW_MAX_E pin for c8d2b_mw_prep_req");
 
 static RtMwState *rt_mw_state(RtState *st, bool create) {
     RtMwState *mw = st ? (RtMwState *)st->mw_state : NULL;
@@ -188,117 +213,93 @@ static bool rt_mw_plan_call(const W5aMwReq *req, RtSlot *const *s, int ns, W5aMw
     return false;
 }
 
-/* DSTC_MOE_GU x packed_gu scales_gu ids offs pairs inter T I D E K */
-static int rt_mw_moe_gu(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[7];
-    int v[5];
-    CUdeviceptr p[7];
-    static const int lo[5] = {1, 64, 128, 1, 1}, hi[5] = {65535, 1 << 16, 1 << 16, RT_MW_MAX_E, 16};
-    const char *e1 = "DSTC_MOE_GU expects x packed_gu scales_gu ids offs pairs inter T(<=65535) I(%64) D(%128) E(<=512) K(<=16)";
-    if (!rt_ds_slots(st, a, 7, s, NULL) || !rt_ds_ints(a + 7, 5, v, lo, hi)) {
-        RT_MW_ERR("ERR_INVALID_ARG", "%s", e1);
-        return -1;
-    }
-    W5aMwReq req = {0, v[0], v[1], v[2], v[3], v[4], 0, 0};
-    W5aMwOut pl = {0};
-    if (!rt_mw_plan_call(&req, s, 7, &pl, p, e1,
-                         "DSTC_MOE_GU: slot dtype / size / 16-byte alignment mismatch",
-                         "DSTC_MOE_GU: offs / pairs / inter must be distinct and must not alias an input",
-                         errcode, errbuf, errsz))
-        return -1;
-    if (!rt_mw_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 7, errcode, errbuf, errsz)) return -1;
-    uint32_t ut = (uint32_t)v[0], ui = (uint32_t)v[1], ud = (uint32_t)v[2], ue = (uint32_t)v[3], uk = (uint32_t)v[4];
-    uint32_t utot = (uint32_t)pl.total, c0 = 0u, cmax = 0xffffffffu;
-    void *gparams[] = {&p[3], &p[4], &p[5], &utot, &ue};
-    if (rt_mw_launch3(st, RT_MW_FN_GROUP, 1u, 1u, 1u, 256u, gparams, errcode, errbuf, errsz) < 0) return -1;
-    /* Pass phases: an expert holds at most T tokens, so up to ceil(T / pass) passes; they run in parallel blocks (at
-     * most 8) instead of one after another in one block (hot experts, skewed routing). */
-    void *pg[] = {&p[0], &p[1], &p[2], &p[4], &p[5], &p[6], &ut, &ui, &ud, &ue, &uk, &c0, &cmax};
-    int rc = rt_mw_launch3(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz,
-                           128u, pg, errcode, errbuf, errsz);
-    RtMwState *mw = rt_mw_state(st, false);
-    if (rc > 0 && mw) mw->n_launch[pl.bucket]++;
-    return rc;
+/* Bounds every leaf-returned index before the launch loop uses it. */
+static bool rt_mw_exec_ok(const C8d2bMwExec *ex) {
+    if (ex->n_launches < 1 || ex->n_launches > 2 || ex->bucket < 0 || ex->bucket > 3) return false;
+    for (int i = 0; i < (int)ex->n_launches; ++i)
+        if (ex->k[i].fn < 0 || ex->k[i].fn >= RT_MW_FN_COUNT || ex->k[i].n_params < 1 || ex->k[i].n_params > 20)
+            return false;
+    return true;
 }
 
-/* DSTC_MOE_DN inter packed_dn scales_dn ids wts offs pairs dtmp out T D I E K */
-static int rt_mw_moe_dn(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[9];
-    int v[5];
-    CUdeviceptr p[9];
-    static const int lo[5] = {1, 128, 128, 1, 1}, hi[5] = {65535, 1 << 16, 1 << 16, RT_MW_MAX_E, 16};
-    const char *e1 = "DSTC_MOE_DN expects inter packed_dn scales_dn ids wts offs pairs dtmp out T(<=65535) D(%128) I(%128) E(<=512) K(<=16)";
-    if (!rt_ds_slots(st, a, 9, s, NULL) || !rt_ds_ints(a + 9, 5, v, lo, hi)) {
-        RT_MW_ERR("ERR_INVALID_ARG", "%s", e1);
-        return -1;
-    }
-    W5aMwReq req = {1, v[0], v[1], v[2], v[3], v[4], 0, 0};
-    W5aMwOut pl = {0};
-    if (!rt_mw_plan_call(&req, s, 9, &pl, p, e1,
-                         "DSTC_MOE_DN: slot dtype / size / 16-byte alignment mismatch",
-                         "DSTC_MOE_DN: dtmp / out must be distinct and must not alias an input",
-                         errcode, errbuf, errsz))
-        return -1;
-    if (!rt_mw_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 9, errcode, errbuf, errsz)) return -1;
-    uint32_t ut = (uint32_t)v[0], ud = (uint32_t)v[1], ui = (uint32_t)v[2], ue = (uint32_t)v[3], uk = (uint32_t)v[4];
-    uint32_t c0 = 0u, cmax = 0xffffffffu;
-    void *pd[] = {&p[0], &p[1], &p[2], &p[4], &p[5], &p[6], &p[7], &ut, &ud, &ui, &ue, &uk, &c0, &cmax};
-    if (rt_mw_launch3(st, (int)pl.fn_idx, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz,
-                      128u, pd, errcode, errbuf, errsz) < 0)
-        return -1;
-    void *rparams[] = {&p[7], &p[3], &p[8], &ut, &ud, &ue, &uk};
-    int rc = rt_mw_launch3(st, RT_MW_FN_REDUCE, (unsigned)pl.rgx, ut, 1u, 256u, rparams, errcode, errbuf, errsz);
-    RtMwState *mw = rt_mw_state(st, false);
-    if (rc > 0 && mw) mw->n_launch[pl.bucket]++;
-    return rc;
-}
-
-/* DSTC_ROUTE logits bias ids wts T E ngroup topk_group K norm rscale: DS_ROUTE / KIMI_ROUTE's contract and outputs
- * (bit-identical) for E <= 512 with a K-round block argmax instead of the E^2 ranking. */
-static int rt_mw_route(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[4];
-    int d[6];
-    CUdeviceptr p[4];
-    static const int lo[6] = {1, 2, 1, 1, 1, 0}, hi[6] = {1 << 24, RT_MW_MAX_E, 64, 64, 16, 1};
-    const char *e1 = "DSTC_ROUTE expects logits bias ids wts T E(<=512) ngroup(|E, E/ngroup>=2) topk_group(<=ngroup) K(<=16, <=topk_group*E/ngroup) norm(0|1) rscale>0";
+/* DSTC_MOE_GU x packed_gu scales_gu ids offs pairs inter T I D E K (kind 0)
+ *   Pass phases: an expert holds at most T tokens, so up to ceil(T / pass) passes; they run in parallel blocks (at
+ *   most 8) instead of one after another in one block (hot experts, skewed routing).
+ * DSTC_MOE_DN inter packed_dn scales_dn ids wts offs pairs dtmp out T D I E K (kind 1)
+ * DSTC_ROUTE logits bias ids wts T E ngroup topk_group K norm rscale (kind 2): DS_ROUTE / KIMI_ROUTE's contract and
+ *   outputs (bit-identical) for E <= 512 with a K-round block argmax instead of the E^2 ranking. */
+static int rt_mw_exec_verb(RtState *st, int64_t kind, char **a, int ns, int nd, bool has_f64,
+                           const char *e1, const char *e2, const char *e3,
+                           char *errcode, char *errbuf, size_t errsz) {
+    RtSlot *s[9] = {NULL};
+    int64_t dims[6] = {0};
     double rs = 0.0;
-    if (!rt_ds_slots(st, a, 4, s, NULL) || !rt_ds_ints(a + 4, 6, d, lo, hi) || !rt_ds_parse_f64(a[10], &rs)) {
+    uint64_t fb = 0;
+    W5aMwReq req = {0};
+    W5aMwOut pl = {0};
+    CUdeviceptr p[9] = {0};
+    uint32_t fbits = 0;
+    bool ok = rt_ds_slots(st, a, ns, s, NULL) && rt_ds_parse_raw_ints(a + ns, nd, dims) &&
+              (!has_f64 || rt_ds_parse_f64(a[ns + nd], &rs));
+    memcpy(&fb, &rs, sizeof(fb));
+    if (!ok || c8d2b_mw_prep_req(kind, (const uint8_t *)dims, (int64_t)sizeof(dims), (int64_t)fb,
+                                 (uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&fbits, 4) != 0) {
         RT_MW_ERR("ERR_INVALID_ARG", "%s", e1);
         return -1;
     }
-    uint64_t rs_bits = 0;
-    memcpy(&rs_bits, &rs, 8);
-    W5aMwReq req = {2, d[0], d[1], d[2], d[3], d[4], d[5], (int64_t)rs_bits};
-    W5aMwOut pl = {0};
-    if (!rt_mw_plan_call(&req, s, 4, &pl, p, e1,
-                         "DSTC_ROUTE: f32 logits[T*E] bias[E], i32 ids / f32 wts [T*K] required",
-                         "DSTC_ROUTE: ids / wts must be distinct and must not alias an input",
-                         errcode, errbuf, errsz))
+    if (!rt_mw_plan_call(&req, s, ns, &pl, p, e1, e2, e3, errcode, errbuf, errsz) ||
+        !rt_mw_ensure_module(st, errcode, errbuf, errsz) ||
+        !rt_ds_capture(st, a, ns, errcode, errbuf, errsz))
         return -1;
-    if (!rt_mw_ensure_module(st, errcode, errbuf, errsz) || !rt_ds_capture(st, a, 4, errcode, errbuf, errsz)) return -1;
-    uint32_t uE = (uint32_t)d[1], ug = (uint32_t)d[2], utg = (uint32_t)d[3], uK = (uint32_t)d[4], un = (uint32_t)d[5];
-    float frs = (float)rs;
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &uE, &ug, &utg, &uK, &un, &frs};
-    return rt_mw_launch3(st, RT_MW_FN_ROUTE, (unsigned)pl.gx, 1u, 1u, 512u, params, errcode, errbuf, errsz);
+    C8d2bMwExec ex = {0};
+    if (c8d2b_mw_build_launch(kind, (const uint8_t *)dims, (int64_t)sizeof(dims), (const uint8_t *)p,
+                              (int64_t)sizeof(p), (const uint8_t *)&pl, (int64_t)sizeof(pl), (int64_t)fbits,
+                              (uint8_t *)&ex, (int64_t)sizeof(ex)) != 0 ||
+        !rt_mw_exec_ok(&ex)) {
+        RT_MW_ERR("ERR_INVALID_ARG", "%s", e1);
+        return -1;
+    }
+    for (int i = 0; i < (int)ex.n_launches; ++i) {
+        C8d2bMwK *K = &ex.k[i];
+        void *params[20];
+        for (int j = 0; j < (int)K->n_params; ++j) params[j] = &K->vals[j];
+        if (rt_mw_launch3(st, (int)K->fn, (unsigned)K->gx, (unsigned)K->gy, (unsigned)K->gz, (unsigned)K->bx,
+                          params, errcode, errbuf, errsz) < 0)
+            return -1;
+    }
+    RtMwState *mw = rt_mw_state(st, false);
+    if (ex.count_inc && mw) mw->n_launch[ex.bucket]++;
+    return 1;
 }
 
 /* Returns 1 handled OK, -1 handled error, 0 not a DSTC_ verb. */
 static int rt_cuda_mw_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks, char *payload,
                                    size_t payload_sz, char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "DSTC_", 5) != 0) return 0;
+    uint64_t want = 0;
+    /* O(1): the longest DSTC_ verb is 12 bytes, and messages format at most 200 bytes of a huge one. */
+    int64_t vid = c8d2b_mw_match_verb((const uint8_t *)verb, (int64_t)strnlen(verb, 40), (int64_t)ntoks,
+                                      (uint8_t *)&want, 8);
+    if (vid == 0) return 0;
     payload[0] = '\0';
-    int nargs = ntoks - 3;
-    char **a = toks + 3;
     if (!rt_st_cuda_ok(st)) {
-        RT_MW_ERR("ERR_UNSUPPORTED", "%s requires a CUDA device", verb);
+        RT_MW_ERR("ERR_UNSUPPORTED", "%.200s requires a CUDA device", verb);
         return -1;
     }
-    if (strcmp(verb, "DSTC_PREPARE") == 0 || strcmp(verb, "DSTC_COUNT") == 0) {
-        if (nargs != 0) {
-            RT_MW_ERR("ERR_PARSE", "%s takes no arguments", verb);
-            return -1;
-        }
-        if (verb[5] == 'P') return rt_mw_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+    if (vid == -1) {
+        RT_MW_ERR("ERR_PARSE", "unknown DSTC_ verb %.200s", verb);
+        return -1;
+    }
+    if (vid < 0 && want == 0) {
+        RT_MW_ERR("ERR_PARSE", "%s takes no arguments", verb);
+        return -1;
+    }
+    if (vid < 0) {
+        RT_MW_ERR("ERR_PARSE", "%s expects %" PRIu64 " arguments, got %d", verb, want, ntoks - 3);
+        return -1;
+    }
+    char **a = toks + 3;
+    if (vid == 1) return rt_mw_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+    if (vid == 2) {
         RtMwState *mw = rt_mw_state(st, false);
         snprintf(payload, payload_sz, "%llu %llu %llu %llu",
                  (unsigned long long)(mw ? mw->n_launch[0] : 0ULL),
@@ -307,36 +308,32 @@ static int rt_cuda_mw_try_dispatch(RtState *st, const char *verb, char **toks, i
                  (unsigned long long)(mw ? mw->n_launch[3] : 0ULL));
         return 1;
     }
-    static const struct {
-        const char *name;
-        int nargs;
-        int (*fn)(RtState *, char **, char *, char *, size_t);
-    } verbs[] = {
-        {"DSTC_MOE_GU", 12, rt_mw_moe_gu},
-        {"DSTC_MOE_DN", 14, rt_mw_moe_dn},
-        {"DSTC_ROUTE", 11, rt_mw_route},
-    };
-    for (size_t i = 0; i < sizeof(verbs) / sizeof(verbs[0]); ++i) {
-        if (strcmp(verb, verbs[i].name) != 0) continue;
-        if (nargs != verbs[i].nargs) {
-            RT_MW_ERR("ERR_PARSE", "%s expects %d arguments, got %d", verb, verbs[i].nargs, nargs);
-            return -1;
-        }
-        return verbs[i].fn(st, a, errcode, errbuf, errsz);
-    }
-    RT_MW_ERR("ERR_PARSE", "unknown DSTC_ verb %s", verb);
-    return -1;
+    if (vid == 3)
+        return rt_mw_exec_verb(
+            st, 0, a, 7, 5, false,
+            "DSTC_MOE_GU expects x packed_gu scales_gu ids offs pairs inter T(<=65535) I(%64) D(%128) E(<=512) K(<=16)",
+            "DSTC_MOE_GU: slot dtype / size / 16-byte alignment mismatch",
+            "DSTC_MOE_GU: offs / pairs / inter must be distinct and must not alias an input", errcode, errbuf, errsz);
+    if (vid == 4)
+        return rt_mw_exec_verb(
+            st, 1, a, 9, 5, false,
+            "DSTC_MOE_DN expects inter packed_dn scales_dn ids wts offs pairs dtmp out T(<=65535) D(%128) I(%128) E(<=512) K(<=16)",
+            "DSTC_MOE_DN: slot dtype / size / 16-byte alignment mismatch",
+            "DSTC_MOE_DN: dtmp / out must be distinct and must not alias an input", errcode, errbuf, errsz);
+    return rt_mw_exec_verb(
+        st, 2, a, 4, 6, true,
+        "DSTC_ROUTE expects logits bias ids wts T E(<=512) ngroup(|E, E/ngroup>=2) topk_group(<=ngroup) K(<=16, <=topk_group*E/ngroup) norm(0|1) rscale>0",
+        "DSTC_ROUTE: f32 logits[T*E] bias[E], i32 ids / f32 wts [T*K] required",
+        "DSTC_ROUTE: ids / wts must be distinct and must not alias an input", errcode, errbuf, errsz);
 }
 
 static void rt_mw_cleanup(RtState *st) {
     RtMwState *mw = st ? (RtMwState *)st->mw_state : NULL;
     if (!mw) return;
-    if (mw->mod && st->cu.loaded && st->cu.cuModuleUnload && !st->poisoned &&
-        !st->cu.is_capturing && !st->cu.capture_stuck) {
-        (void)st->cu.cuModuleUnload(mw->mod);
-    } else if (mw->mod && (st->cu.is_capturing || st->cu.capture_stuck)) {
-        (void)rt_cublas_defer_stuck_handle((void *)mw->mod);
-    }
+    int64_t act = c8d2b_mw_cleanup_action(mw->mod != NULL, st->cu.loaded, st->cu.cuModuleUnload != NULL,
+                                          st->poisoned, st->cu.is_capturing, st->cu.capture_stuck);
+    if (act == 1) (void)st->cu.cuModuleUnload(mw->mod);
+    else if (act == 2) (void)rt_cublas_defer_stuck_handle((void *)mw->mod);
     free(mw);
     st->mw_state = NULL;
 }
