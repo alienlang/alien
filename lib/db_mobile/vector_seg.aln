@@ -1398,22 +1398,28 @@
       sb
       (push-i32-slice! g (fx+ p 1) end (strbuf-push-u32! sb (i32-vec-ref g p)))))
 
-  ;; Stream f32 vector rows in 64-row chunks into `sb` while accumulating Castagnoli CRC32C, then append `tail` and CRC.
+  ;; Stream f32 vector rows into `sb` while accumulating Castagnoli CRC32C (1-call 256-row contiguous fast path when `rw == dim`).
   (def- encode-f32-stream-finish! ((slab f32-vec) (u i64) (n i64) (dim i64) (rw i64)
                                    (tail str) (crc i64) (sb !strbuf)) -> str
     (if (fx>= u n)
       (let* ((crc-fin (crc32c-str crc tail 0 (len tail)))
              ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-str! sb tail) crc-fin)))
         (strbuf-to-str sb1))
-      (let* ((rem (fx- n u))
-             (batch (if (fx< rem 64) rem 64))
-             (rw-b (fxshl rw 2))
-             (dim-b (fxshl dim 2))
-             (span (fx+ (fx* (fx- batch 1) rw) dim))
-             (ch (bytes-from-tvec slab (fx* u rw) span))
-             (crc1 (crc-f32-chunk ch 0 batch rw-b dim-b crc))
-             ((sb1 !strbuf) (push-f32-chunk! ch 0 batch rw-b dim-b sb)))
-        (encode-f32-stream-finish! slab (fx+ u batch) n dim rw tail crc1 sb1))))
+      (let ((rem (fx- n u)))
+        (if (fx= rw dim)
+          (let* ((batch (if (fx< rem 256) rem 256))
+                 (ch (bytes-from-tvec slab (fx* u dim) (fx* batch dim)))
+                 (crc1 (crc32c-str crc ch 0 (len ch)))
+                 ((sb1 !strbuf) (strbuf-push-str! sb ch)))
+            (encode-f32-stream-finish! slab (fx+ u batch) n dim rw tail crc1 sb1))
+          (let* ((batch (if (fx< rem 64) rem 64))
+                 (rw-b (fxshl rw 2))
+                 (dim-b (fxshl dim 2))
+                 (span (fx+ (fx* (fx- batch 1) rw) dim))
+                 (ch (bytes-from-tvec slab (fx* u rw) span))
+                 (crc1 (crc-f32-chunk ch 0 batch rw-b dim-b crc))
+                 ((sb1 !strbuf) (push-f32-chunk! ch 0 batch rw-b dim-b sb)))
+            (encode-f32-stream-finish! slab (fx+ u batch) n dim rw tail crc1 sb1))))))
 
   ;; Encode the post-vector tail (padding, graph CSR, node_pks, sorted_pk_ord, tombstones) into one compact string.
   (def- encode-admv-tail ((idx AdmvIndex) (g i32-vec) (n i64) (b0 i64) (up-base i64) (up-stride i64)

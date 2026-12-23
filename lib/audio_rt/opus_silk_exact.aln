@@ -40,34 +40,20 @@
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
-  ;; Exact `silk_SMMUL(a32, b32) = ((int64)a * b) >> 32` without 61-bit fixnum overflow.
+  ;; Exact `silk_SMMUL(a32, b32) = ((int64)a * b) >> 32` via single unboxed 64-bit multiply (zero 16-bit limb split).
   (def silk-smmul ((a-in i64) (b-in i64)) -> i64
-    (let* ((a (wrap-s32 a-in))
-           (b (wrap-s32 b-in))
-           (ah (fxshr a 16))
-           (al (fxand a 65535))
-           (bh (fxshr b 16))
-           (bl (fxand b 65535)))
-      (wrap-s32 (fx+ (fx* ah bh) (fxshr (fx+ (fx+ (fx* ah bl) (fx* al bh)) (fxshr (fx* al bl) 16)) 16)))))
+    (let* ((a (u64-sar (u64-shl a-in 32) 32))
+           (b (u64-sar (u64-shl b-in 32) 32))
+           (u (u64-and (u64+ (u64-sar (u64* a b) 32) 2147483648) 4294967295)))
+      (fx- (if (fixnump u) u 0) 2147483648)))
 
-  ;; Exact `silk_RSHIFT_ROUND64(a32 * b32, sh)` for `sh in 16..32` without 61-bit fixnum overflow.
+  ;; Exact `silk_RSHIFT_ROUND64(a32 * b32, sh)` for `sh in 16..32` (`|res| <= 2^46 < 2^48`) via single unboxed 64-bit multiply.
   (def- smull-rshift-round ((a-in i64) (b-in i64) (sh i64)) -> i64
-    (let* ((a (wrap-s32 a-in))
-           (b (wrap-s32 b-in))
-           (ah (fxshr a 16))
-           (al (fxand a 65535))
-           (bh (fxshr b 16))
-           (bl (fxand b 65535))
-           (p0 (fx* al bl))
-           (pm (fx+ (fx+ (fx* ah bl) (fx* al bh)) (fxshr p0 16)))
-           (hi (fx+ (fx* ah bh) (fxshr pm 16)))
-           (lo (fxor (fxshl (fxand pm 65535) 16) (fxand p0 65535)))
-           (k (fx- sh 1))
-           (rb (fxshr (fxand lo (fxshl 1 k)) k))
-           (q (if (fx>= sh 32)
-                (fxshr hi (fx- sh 32))
-                (fx+ (fxshl hi (fx- 32 sh)) (fxshr lo sh)))))
-      (fx+ q rb)))
+    (let* ((a (u64-sar (u64-shl a-in 32) 32))
+           (b (u64-sar (u64-shl b-in 32) 32))
+           (r (u64-sar (u64+ (u64-sar (u64* a b) (fx- sh 1)) 1) 1))
+           (u (u64-and (u64+ r 281474976710656) 562949953421311)))
+      (fx- (if (fixnump u) u 0) 281474976710656)))
 
   ;; Bit-exact `silk_DIV32_varQ(a32, b32, Qres)` matching `silk/Inlines.h`.
   (def silk-div32-varq-exact ((a32-in i64) (b32-in i64) (qres i64)) -> i64

@@ -42,7 +42,7 @@
     silktables-shell-tab1 silktables-shell-tab2 silktables-shell-tab3
     silktables-shell-offsets silktables-sign-icdf silktables-lsf-cos-q12
     silktables-cb-lags-s2 silktables-cb-lags-s2-10 silktables-cb-lags-s3
-    silktables-cb-lags-s3-10 silktables-resamp-fir12
+    silktables-cb-lags-s3-10 silktables-resamp-fir12 silktables-ppb-cost
     silk-nlsf-unpack-fast silk-nlsf-decode-fast silk-nlsf2a-fast
     silk-decode-pitch-fast silk-resamp-up-fast)
 
@@ -848,84 +848,67 @@
 
   ;; 3-stage allpass 2x upsampler (`silk_resampler_private_up2_HQ`) writing into `buf[8 .. 8 + 2*len)` (buf param #0,
   ;; unboxed u64 allpass arithmetic -> zero fixnum boxing, zero `jo` overflow checks).
+  ;; 2x HQ allpass upsampler (`silk_resampler_private_up2_HQ`) in pure `i64` (max intermediate |2^32 * 26453| < 2^47 << 2^60: zero u64/BigInt).
   (def- up2-hq-loop ((buf !i64-vec) (in i64-vec) (k i64) (in-end i64) (p i64)
                      (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64)) -> (values i64-vec i64-vec)
     (if (fx>= k in-end)
       (values buf (i64-vec-from-list (list s0 s1 s2 s3 s4 s5)))
-      (let* ((in32 (u64-shl (u64 (i64-vec-ref in k)) 10))
-             ;; Even branch: 1746, 14986, -26453 (exact s32 * s16 >> 16 in unboxed u64).
-             (us0 (u64 s0))
-             (us1 (u64 s1))
-             (us2 (u64 s2))
-             (y0 (u64- in32 us0))
-             (x0 (u64-sar (u64* y0 1746) 16))
-             (o0 (u64+ us0 x0))
-             (ns0 (u64+ in32 x0))
-             (y1 (u64- o0 us1))
-             (x1 (u64-sar (u64* y1 14986) 16))
-             (o1 (u64+ us1 x1))
-             (ns1 (u64+ o0 x1))
-             (y2 (u64- o1 us2))
-             (x2 (u64+ y2 (u64-sar (u64* y2 (u64 -26453)) 16)))
-             (ev (u64+ us2 x2))
-             (ns2 (u64+ o1 x2))
-             (evr (u64->s32 (u64-sar (u64+ (u64-sar ev 9) 1) 1)))
-             (ev16
-               (cond
-                 ((fx> evr 32767) 32767)
-                 ((fx< evr -32768) -32768)
-                 (t evr)))
+      (let* ((in32 (fxshl (i64-vec-ref in k) 10))
+             ;; Even branch: 1746, 14986, -26453 (exact s32 * s16 >> 16 in pure 61-bit i64).
+             (y0 (fx- in32 s0))
+             (x0 (fxshr (fx* y0 1746) 16))
+             (o0 (fx+ s0 x0))
+             (ns0 (fx+ in32 x0))
+             (y1 (fx- o0 s1))
+             (x1 (fxshr (fx* y1 14986) 16))
+             (o1 (fx+ s1 x1))
+             (ns1 (fx+ o0 x1))
+             (y2 (fx- o1 s2))
+             (x2 (fx+ y2 (fxshr (fx* y2 -26453) 16)))
+             (ev (fx+ s2 x2))
+             (ns2 (fx+ o1 x2))
+             (evr (fxshr (fx+ (fxshr ev 9) 1) 1))
+             (ev16 (cond ((fx> evr 32767) 32767) ((fx< evr -32768) -32768) (t evr)))
              ;; Odd branch: 6854, 25769, -9994
-             (us3 (u64 s3))
-             (us4 (u64 s4))
-             (us5 (u64 s5))
-             (y3 (u64- in32 us3))
-             (x3 (u64-sar (u64* y3 6854) 16))
-             (o3 (u64+ us3 x3))
-             (ns3 (u64+ in32 x3))
-             (y4 (u64- o3 us4))
-             (x4 (u64-sar (u64* y4 25769) 16))
-             (o4 (u64+ us4 x4))
-             (ns4 (u64+ o3 x4))
-             (y5 (u64- o4 us5))
-             (x5 (u64+ y5 (u64-sar (u64* y5 (u64 -9994)) 16)))
-             (od (u64+ us5 x5))
-             (ns5 (u64+ o4 x5))
-             (odr (u64->s32 (u64-sar (u64+ (u64-sar od 9) 1) 1)))
-             (od16
-               (cond
-                 ((fx> odr 32767) 32767)
-                 ((fx< odr -32768) -32768)
-                 (t odr))))
+             (y3 (fx- in32 s3))
+             (x3 (fxshr (fx* y3 6854) 16))
+             (o3 (fx+ s3 x3))
+             (ns3 (fx+ in32 x3))
+             (y4 (fx- o3 s4))
+             (x4 (fxshr (fx* y4 25769) 16))
+             (o4 (fx+ s4 x4))
+             (ns4 (fx+ o3 x4))
+             (y5 (fx- o4 s5))
+             (x5 (fx+ y5 (fxshr (fx* y5 -9994) 16)))
+             (od (fx+ s5 x5))
+             (ns5 (fx+ o4 x5))
+             (odr (fxshr (fx+ (fxshr od 9) 1) 1))
+             (od16 (cond ((fx> odr 32767) 32767) ((fx< odr -32768) -32768) (t odr))))
         (up2-hq-loop (i64-vec-set (i64-vec-set buf p ev16) (fx+ p 1) od16)
-                     in (fx+ k 1) in-end (fx+ p 2)
-                     (u64->s32 ns0) (u64->s32 ns1) (u64->s32 ns2) (u64->s32 ns3) (u64->s32 ns4) (u64->s32 ns5)))))
+                     in (fx+ k 1) in-end (fx+ p 2) ns0 ns1 ns2 ns3 ns4 ns5))))
 
-  ;; Fractional 8-tap polyphase FIR interpolator (`silk_resampler_private_IIR_FIR_INTERPOL`), 8 params with `out` at
-  ;; param #0, hoisted `len(fir) >= 48` proof, and unboxed `u64` 8-tap MAC (zero `imulq $8`, zero `jo` checks).
-  (def- fir12-loop ((out !i64-vec) (buf i64-vec) (fir i64-vec) (idx-q16 i64) (max-q16 i64) (inc-q16 i64)
+  ;; Fractional 8-tap polyphase FIR interpolator (`silk_resampler_private_IIR_FIR_INTERPOL`), 7 params with `out` at
+  ;; param #0, hoisted `len(fir)>=48` & `len(buf)` proofs, balanced 8-tap u64 MAC, and single loop exit.
+  (def- fir12-loop ((out !i64-vec) (buf i64-vec) (fir i64-vec) (idx-q16 i64) (inc-q16 i64)
                     (oi i64) (out-end i64)) -> !i64-vec
-    (if (or (fx>= oi out-end) (fx>= idx-q16 max-q16) (fx< (i64-vec-len fir) 48))
+    (if (or (fx>= oi out-end) (fx< (i64-vec-len fir) 48))
       out
       (let* ((ti (fxshr (fx* (fxand idx-q16 65535) 12) 16))
              (bi (fxshr idx-q16 16))
              (t0 (fxshl ti 2))
              (t1 (fxshl (fx- 11 ti) 2))
-             (acc (u64+ (u64+ (u64* (u64 (i64-vec-ref buf bi)) (u64 (i64-vec-ref fir t0)))
-                              (u64* (u64 (i64-vec-ref buf (fx+ bi 1))) (u64 (i64-vec-ref fir (fx+ t0 1)))))
-                        (u64+ (u64+ (u64* (u64 (i64-vec-ref buf (fx+ bi 2))) (u64 (i64-vec-ref fir (fx+ t0 2))))
-                                    (u64* (u64 (i64-vec-ref buf (fx+ bi 3))) (u64 (i64-vec-ref fir (fx+ t0 3)))))
-                              (u64+ (u64+ (u64* (u64 (i64-vec-ref buf (fx+ bi 4))) (u64 (i64-vec-ref fir (fx+ t1 3))))
-                                          (u64* (u64 (i64-vec-ref buf (fx+ bi 5))) (u64 (i64-vec-ref fir (fx+ t1 2)))))
-                                    (u64+ (u64* (u64 (i64-vec-ref buf (fx+ bi 6))) (u64 (i64-vec-ref fir (fx+ t1 1))))
-                                          (u64* (u64 (i64-vec-ref buf (fx+ bi 7))) (u64 (i64-vec-ref fir t1))))))))
+             (p0 (u64+ (u64* (i64-vec-ref buf bi) (i64-vec-ref fir t0))
+                       (u64* (i64-vec-ref buf (fx+ bi 1)) (i64-vec-ref fir (fx+ t0 1)))))
+             (p1 (u64+ (u64* (i64-vec-ref buf (fx+ bi 2)) (i64-vec-ref fir (fx+ t0 2)))
+                       (u64* (i64-vec-ref buf (fx+ bi 3)) (i64-vec-ref fir (fx+ t0 3)))))
+             (p2 (u64+ (u64* (i64-vec-ref buf (fx+ bi 4)) (i64-vec-ref fir (fx+ t1 3)))
+                       (u64* (i64-vec-ref buf (fx+ bi 5)) (i64-vec-ref fir (fx+ t1 2)))))
+             (p3 (u64+ (u64* (i64-vec-ref buf (fx+ bi 6)) (i64-vec-ref fir (fx+ t1 1)))
+                       (u64* (i64-vec-ref buf (fx+ bi 7)) (i64-vec-ref fir t1))))
+             (acc (u64+ (u64+ p0 p1) (u64+ p2 p3)))
              (sr (u64->s32 (u64-sar (u64+ (u64-sar acc 14) 1) 1)))
-             (s
-               (cond
-                 ((fx> sr 32767) 32767)
-                 ((fx< sr -32768) -32768)
-                 (t sr))))
-        (fir12-loop (i64-vec-set out oi s) buf fir (fx+ idx-q16 inc-q16) max-q16 inc-q16 (fx+ oi 1) out-end))))
+             (s (cond ((fx> sr 32767) 32767) ((fx< sr -32768) -32768) (t sr))))
+        (fir12-loop (i64-vec-set out oi s) buf fir (fx+ idx-q16 inc-q16) inc-q16 (fx+ oi 1) out-end))))
 
   ;; Copy `n` elements `src[s-off..+n)` into `dst[d-off..+n)`.
   (def- copy-n ((dst !i64-vec) (d-off i64) (src i64-vec) (s-off i64) (i i64) (n i64)) -> !i64-vec
@@ -939,11 +922,13 @@
       (values out si sf)
       (let* ((n (imin rem batch))
              ((b0 !i64-vec) (copy-n (i64-vec-make (fx+ (fxshl n 1) 8) 0) 0 sf 0 0 8))
-             (out-n (fx* n ratio)))
+             (out-n (fx* n ratio))
+             (max-q16 (fxshl n 17))
+             (fir-cnt (imin out-n (fx/ (fx+ (fx- max-q16 1) inc-q16) inc-q16))))
         (bind (buf1 si1)
           (up2-hq-loop b0 in in-off (fx+ in-off n) 8 (i64-vec-ref si 0) (i64-vec-ref si 1) (i64-vec-ref si 2)
                        (i64-vec-ref si 3) (i64-vec-ref si 4) (i64-vec-ref si 5))
-          (let* (((out1 !i64-vec) (fir12-loop out buf1 fir 0 (fxshl n 17) inc-q16 out-off (fx+ out-off out-n)))
+          (let* (((out1 !i64-vec) (fir12-loop out buf1 fir 0 inc-q16 out-off (fx+ out-off fir-cnt)))
                  (sf1 (copy-n (i64-vec-make 8 0) 0 buf1 (fxshl n 1) 0 8)))
             (resamp-batches in (fx+ in-off n) (fx- rem n) batch inc-q16 ratio fir si1 sf1
                             out1 (fx+ out-off out-n)))))))
@@ -1002,32 +987,46 @@
     (shell-tab1 i64-vec) (shell-tab2 i64-vec) (shell-tab3 i64-vec)
     (shell-offsets i64-vec) (sign-icdf i64-vec) (lsf-cos-q12 i64-vec)
     (cb-lags-s2 i64-vec) (cb-lags-s2-10 i64-vec) (cb-lags-s3 i64-vec)
-    (cb-lags-s3-10 i64-vec) (resamp-fir12 i64-vec))
+    (cb-lags-s3-10 i64-vec) (resamp-fir12 i64-vec) (ppb-cost i64-vec))
+
+  ;; Precompute `silk-lin2log(hi - lo)` across all 9 * 18 pulses-per-block entries (eliminates 900 calls/frame in encoder).
+  (def- build-ppb-cost ((ppb i64-vec) (rl i64) (sym i64) (dst !i64-vec)) -> i64-vec
+    (cond
+      ((fx>= rl 9) dst)
+      ((fx>= sym 18) (build-ppb-cost ppb (fx+ rl 1) 0 dst))
+      (t
+       (let* ((base (fx* rl 18))
+              (hi (if (fx= sym 0) 256 (i64-vec-ref ppb (fx+ base (fx- sym 1)))))
+              (lo (i64-vec-ref ppb (fx+ base sym)))
+              (prob (imax 1 (fx- hi lo))))
+         (build-ppb-cost ppb rl (fx+ sym 1) (i64-vec-set dst (fx+ base sym) (silk-lin2log prob)))))))
 
   ;; Construct a cached `SilkTables` bundle once per SILK encoder or decoder instance.
   (def silk-tables-new () -> SilkTables
-    (make-silktables
-      (silk-gain-icdf) (silk-delta-gain-icdf) (silk-ltp-per-icdf)
-      (silk-ltp-gain-icdf-0) (silk-ltp-gain-icdf-1) (silk-ltp-gain-icdf-2)
-      (silk-ltp-gain-vq-0) (silk-ltp-gain-vq-1) (silk-ltp-gain-vq-2)
-      (silk-nlsf-cb1-nb-q8) (silk-nlsf-cb1-nb-w-q9) (silk-nlsf-cb1-nb-icdf)
-      (silk-nlsf-cb2-nb-sel) (silk-nlsf-cb2-nb-icdf) (silk-nlsf-pred-nb-q8)
-      (silk-nlsf-dmin-nb-q15) (silk-nlsf-cb1-wb-q8) (silk-nlsf-cb1-wb-w-q9)
-      (silk-nlsf-cb1-wb-icdf) (silk-nlsf-cb2-wb-sel) (silk-nlsf-cb2-wb-icdf)
-      (silk-nlsf-pred-wb-q8) (silk-nlsf-dmin-wb-q15) (silk-stereo-pred-q13)
-      (silk-stereo-joint-icdf) (silk-stereo-mid-only-icdf) (silk-lbrr-2-icdf)
-      (silk-lbrr-3-icdf) (silk-lsb-icdf) (silk-ltpscale-icdf)
-      (silk-type-vad-icdf) (silk-type-novad-icdf) (silk-nlsf-interp-icdf)
-      (silk-quant-offsets-q10) (silk-ltp-scales-q14) (silk-uniform3-icdf)
-      (silk-uniform4-icdf) (silk-uniform5-icdf) (silk-uniform6-icdf)
-      (silk-uniform8-icdf) (silk-nlsf-ext-icdf) (silk-pitch-lag-icdf)
-      (silk-pitch-delta-icdf) (silk-pitch-contour-icdf) (silk-pitch-contour-nb-icdf)
-      (silk-pitch-contour-10-icdf) (silk-pitch-contour-10-nb-icdf)
-      (silk-pulses-per-blk-icdf) (silk-rate-levels-icdf) (silk-shell-tab0)
-      (silk-shell-tab1) (silk-shell-tab2) (silk-shell-tab3)
-      (silk-shell-offsets) (silk-sign-icdf) (silk-lsf-cos-q12)
-      (silk-cb-lags-s2) (silk-cb-lags-s2-10) (silk-cb-lags-s3)
-      (silk-cb-lags-s3-10) (silk-resamp-fir12)))
+    (let ((ppb (silk-pulses-per-blk-icdf)))
+      (make-silktables
+        (silk-gain-icdf) (silk-delta-gain-icdf) (silk-ltp-per-icdf)
+        (silk-ltp-gain-icdf-0) (silk-ltp-gain-icdf-1) (silk-ltp-gain-icdf-2)
+        (silk-ltp-gain-vq-0) (silk-ltp-gain-vq-1) (silk-ltp-gain-vq-2)
+        (silk-nlsf-cb1-nb-q8) (silk-nlsf-cb1-nb-w-q9) (silk-nlsf-cb1-nb-icdf)
+        (silk-nlsf-cb2-nb-sel) (silk-nlsf-cb2-nb-icdf) (silk-nlsf-pred-nb-q8)
+        (silk-nlsf-dmin-nb-q15) (silk-nlsf-cb1-wb-q8) (silk-nlsf-cb1-wb-w-q9)
+        (silk-nlsf-cb1-wb-icdf) (silk-nlsf-cb2-wb-sel) (silk-nlsf-cb2-wb-icdf)
+        (silk-nlsf-pred-wb-q8) (silk-nlsf-dmin-wb-q15) (silk-stereo-pred-q13)
+        (silk-stereo-joint-icdf) (silk-stereo-mid-only-icdf) (silk-lbrr-2-icdf)
+        (silk-lbrr-3-icdf) (silk-lsb-icdf) (silk-ltpscale-icdf)
+        (silk-type-vad-icdf) (silk-type-novad-icdf) (silk-nlsf-interp-icdf)
+        (silk-quant-offsets-q10) (silk-ltp-scales-q14) (silk-uniform3-icdf)
+        (silk-uniform4-icdf) (silk-uniform5-icdf) (silk-uniform6-icdf)
+        (silk-uniform8-icdf) (silk-nlsf-ext-icdf) (silk-pitch-lag-icdf)
+        (silk-pitch-delta-icdf) (silk-pitch-contour-icdf) (silk-pitch-contour-nb-icdf)
+        (silk-pitch-contour-10-icdf) (silk-pitch-contour-10-nb-icdf)
+        ppb (silk-rate-levels-icdf) (silk-shell-tab0)
+        (silk-shell-tab1) (silk-shell-tab2) (silk-shell-tab3)
+        (silk-shell-offsets) (silk-sign-icdf) (silk-lsf-cos-q12)
+        (silk-cb-lags-s2) (silk-cb-lags-s2-10) (silk-cb-lags-s3)
+        (silk-cb-lags-s3-10) (silk-resamp-fir12)
+        (build-ppb-cost ppb 0 0 (i64-vec-make 162 0)))))
 
   ;; Cached `silk-nlsf-unpack` using precomputed `tbl`.
   (def silk-nlsf-unpack-fast ((tbl SilkTables) (wb-p bool) (cb1-idx i64)) -> (values i64-vec i64-vec)
