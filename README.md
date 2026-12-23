@@ -189,14 +189,14 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **261-module** compiler (**241** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,020 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,033 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
-    - **1.99x** faster equal-suite geomean than the fastest native rival (`min(C, Rust, Go)`)
-    - **2.04x** faster than C `-O3`
-    - **2.12x** faster than Rust `-O`
-    - **3.81x** faster than Go
-    - **11.03x** faster than Node V8
-    - **19.7x** faster than Python / NumPy / SciPy
+    - **2.01x** faster equal-suite geomean than the fastest native rival (`min(C, Rust, Go)`)
+    - **2.05x** faster than C `-O3`
+    - **2.14x** faster than Rust `-O`
+    - **3.82x** faster than Go
+    - **11.09x** faster than Node V8
+    - **19.9x** faster than Python / NumPy / SciPy
   - **Cryptography ([Guide](docs/cryptography.md) | [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs (*not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/designs/crypto/crypto-audit-scope.md)):
     - **1.56x** geomean faster than OpenSSL `3.5.9`
     - **2.00x** geomean faster than Go `1.27`
@@ -239,12 +239,12 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
 
 - **Methodology ([`bench/stdlib_summary.json`](bench/stdlib_summary.json)):** Equal-suite geometric mean of `rival_time / alien_time` across all **38** checked-in non-pillar core `bench/*/results.json` stdlib suites (`1.00x` = parity; higher = Alien faster; zero suites cherry-picked, zero outliers removed; `112` specialized scientific and engineering suites live in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)), plus exact geometric means of dedicated production C/C++ library suites.
 - **Language baselines (suite geomean | median | workload IQR | faster count):**
-  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **1.99x** (`1.68x` med, IQR `1.22x-2.75x`, faster on `153` of `161` workloads across `34` suites; `34` of `34` suite geomeans)
-  - **C (`-O3`):** **2.04x** (`1.68x` med, IQR `1.20x-2.76x`, `34` suites / `149` workloads)
-  - **Rust (`-O`):** **2.12x** (`2.02x` med, IQR `1.44x-3.13x`, `20` suites / `87` workloads)
-  - **Go (`1.27`):** **3.81x** (`3.60x` med, IQR `2.18x-5.91x`, `32` suites / `140` workloads)
-  - **Node.js (`V8`):** **11.03x** (`10.48x` med, IQR `5.11x-19.80x`, `30` suites / `126` workloads)
-  - **Python / NumPy / SciPy:** **19.7x** (`18.5x` med, `35` suites / `159` workloads)
+  - **Fastest native rival per workload (`min(C, Rust, Go)`):** **2.01x** (`1.68x` med, IQR `1.23x-2.75x`, faster on `155` of `161` workloads across `34` suites; `34` of `34` suite geomeans)
+  - **C (`-O3`):** **2.05x** (`1.68x` med, IQR `1.23x-2.76x`, `34` suites / `149` workloads)
+  - **Rust (`-O`):** **2.14x** (`2.02x` med, IQR `1.44x-3.13x`, `20` suites / `87` workloads, `87/87` faster)
+  - **Go (`1.27`):** **3.82x** (`3.62x` med, IQR `2.18x-5.91x`, `32` suites / `140` workloads)
+  - **Node.js (`V8`):** **11.09x** (`10.48x` med, IQR `5.11x-19.80x`, `30` suites / `126` workloads)
+  - **Python / NumPy / SciPy:** **19.9x** (`18.5x` med, `35` suites / `159` workloads)
 - **Named production library baselines:**
   - **OpenSSL `3.5.9`** (Crypto, PQC, TLS 1.3 & QUIC, `27` workloads): **1.56x** geomean
   - **Image codecs (`23` rows, `23/23 #1`):** **1.42x** geomean vs fastest rival:
@@ -402,7 +402,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Machine Learning (Alien-ML)
 
-**Alien-ML ([`lib/ml/`](lib/ml/), 355 modules; [`ext/ml/`](ext/ml/))** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML ([`lib/ml/`](lib/ml/), 356 modules; [`ext/ml/`](ext/ml/))** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **LLM Serving ([Full ML Benchmarks](docs/benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference) | [ML Guide](docs/ml.md)):**
   - **Single-GPU A100:**
