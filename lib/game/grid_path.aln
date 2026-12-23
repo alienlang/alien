@@ -2,7 +2,7 @@
 ;;;
 ;;; Replaces heavy JPS/batch A* dependencies in tile-based Wasm32 games while guaranteeing exact
 ;;; shortest cardinal paths, O(W*H) worst-case time, and deterministic tie-breaking.
-;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
+;;; Pure (--caps none --strict-types), zero I/O, zero lib/os/* imports.
 
 (module game.grid_path
   (export grid-bfs-next-step grid-bfs-reachable?)

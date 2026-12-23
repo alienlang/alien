@@ -1,6 +1,6 @@
 ;;; lib/game/collide.aln -- Lean deterministic arcade 2D collision helpers.
 ;;;
-;;; Pure (--caps none --strict-types), zero physics2d/gjk bloat, zero lib/os_* imports.
+;;; Pure (--caps none --strict-types), zero physics2d/gjk bloat, zero lib/os/* imports.
 ;;; Uses game.core safe-div / safe-sqrt / tiny-floor for cross-target determinism.
 
 (module game.collide

@@ -2,7 +2,7 @@
 /-
   OsNetAccessSafety: universal Lean 4 safety theorems (N1..N16, N18) and the Appendix A.8 witnesses
   (NW1..NW19) of the AlienNet decision kernel, proved directly over the `_typed` companions of the
-  mechanically extracted OsNetAccessExtracted (generated from lib/os_net_access.aln by build/alien-lean).
+  mechanically extracted OsNetAccessExtracted (generated from lib/os/net_access.aln by build/alien-lean).
   Every theorem carries an explicit inFix61 hypothesis on every Int parameter.
   Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.4 and Appendix A.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.

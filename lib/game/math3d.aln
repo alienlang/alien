@@ -1,5 +1,5 @@
 ;;; lib/game/math3d.aln -- Pure-Alien 3D perspective camera, rotation, lighting & AGDL v1 3D mesh helpers.
-;;; Zero I/O, zero lib/os_* imports, compiles with --caps none --strict-types to Wasm32 & native.
+;;; Zero I/O, zero lib/os/* imports, compiles with --caps none --strict-types to Wasm32 & native.
 
 (module game.math3d
   (import game.core :as gcore)

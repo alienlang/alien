@@ -1246,12 +1246,12 @@ theorem kernel_reachable_witness :
 
 /-! ## Wave 9/10 Formal Invariants (T15..T18): VFS Manifest, VFS CAS/Quota, Launcher & Atomic Rollback -/
 
-/-! ### T15: VFS Manifest Ancestor-Conflict Order Independence & `VfsInv` Bridge (`lib/os_vfs.aln:52-70`) -/
+/-! ### T15: VFS Manifest Ancestor-Conflict Order Independence & `VfsInv` Bridge (`lib/os/vfs.aln:52-70`) -/
 
 /-- Canonical VFS path represented as a list of validated path segments (`[]` denotes root `"/"`). -/
 abbrev VfsPath := List String
 
-/-- Largest exact 52-bit counter value (`os-ctr-max` = `2^52 - 1` in `lib/os_sys.aln`). -/
+/-- Largest exact 52-bit counter value (`os-ctr-max` = `2^52 - 1` in `lib/os/sys.aln`). -/
 def VFS_CTR_MAX : Nat := 4503599627370495
 
 /-- One entry of a finite initial VFS manifest `(path, byte-size, syntactic-validity)`. -/
@@ -1268,7 +1268,7 @@ structure VfsFileEntry where
   rev  : Nat
   deriving DecidableEq, Repr
 
-/-- Complete VFS state modeled directly from `os-vfs-new` (`lib/os_vfs.aln:63-70`). -/
+/-- Complete VFS state modeled directly from `os-vfs-new` (`lib/os/vfs.aln:63-70`). -/
 structure VfsState where
   files       : List VfsFileEntry
   immutable   : List VfsPath
@@ -1287,13 +1287,13 @@ def vfsStrictPrefix : VfsPath → VfsPath → Bool
   | x :: xs, y :: ys => (x == y) && vfsStrictPrefix xs ys
   | _, _ => false
 
-/-- Segment-exact containment (`os-vfs-under-p`, `lib/os_vfs.aln:46-48`): `scope = []` (`"/"`)
+/-- Segment-exact containment (`os-vfs-under-p`, `lib/os/vfs.aln:46-48`): `scope = []` (`"/"`)
     contains every path, otherwise `path` equals `scope` or lies strictly beneath `scope`. -/
 def vfsUnder (path scope : VfsPath) : Bool :=
   scope.isEmpty || (path == scope) || vfsStrictPrefix scope path
 
 /-- True when some non-root entry in `all` is a proper ancestor of `p` (`parent-file-p`,
-    `lib/os_vfs.aln:121-123`). -/
+    `lib/os/vfs.aln:121-123`). -/
 def vfsHasAncestorIn (all : List VfsManifestEntry) (p : VfsPath) : Bool :=
   all.any (fun e => !e.path.isEmpty && vfsStrictPrefix e.path p)
 
@@ -1319,7 +1319,7 @@ def VfsInv (s : VfsState) : Prop :=
   s.files.length ≤ s.max_files ∧
   s.rev ≤ VFS_CTR_MAX
 
-/-- Exact functional model of `init-files` (`lib/os_vfs.aln:52-60`): validates each entry
+/-- Exact functional model of `init-files` (`lib/os/vfs.aln:52-60`): validates each entry
     against per-file quota `qfile`, running total `qtotal`, and `parent-file-p init p 1` against
     the whole input manifest `all`. -/
 def vfsInitFold (all : List VfsManifestEntry) (qfile qtotal : Nat) :
@@ -1332,7 +1332,7 @@ def vfsInitFold (all : List VfsManifestEntry) (qfile qtotal : Nat) :
     else
       none
 
-/-- Initialize a VFS manifest (`os-vfs-new` + `init-files`, `lib/os_vfs.aln:52-70`), enforcing
+/-- Initialize a VFS manifest (`os-vfs-new` + `init-files`, `lib/os/vfs.aln:52-70`), enforcing
     the file-count bound `m.length ≤ maxFiles`, per-file quota `qfile`, total byte quota `qtotal`,
     and whole-manifest ancestor-conflict checks. -/
 def vfsInitManifest (m : List VfsManifestEntry) (qfile qtotal maxFiles : Nat) : Option Nat :=
@@ -1341,7 +1341,7 @@ def vfsInitManifest (m : List VfsManifestEntry) (qfile qtotal maxFiles : Nat) : 
   else
     none
 
-/-- Materialize the initial `VfsState` returned by `os-vfs-new` (`lib/os_vfs.aln:63-70`),
+/-- Materialize the initial `VfsState` returned by `os-vfs-new` (`lib/os/vfs.aln:63-70`),
     assigning initial per-file and global revision `1`. -/
 def vfsStateOfManifest (m : List VfsManifestEntry) (immut : List VfsPath)
     (qfile qtotal maxFiles used : Nat) : VfsState :=
@@ -1415,7 +1415,7 @@ private theorem vfsInitFold_some_iff (all : List VfsManifestEntry) (qfile qtotal
     (have hstepLe : used + e.size <= qtotal := by omega); apply hcond; simp [he.1, hneB, he.2.2.1, hstepLe, he.2.2.2]
 
 /-- T15->T16 bridge (`vfs_init_establishes_vfs_inv`): any duplicate-free manifest accepted by
-    `vfsInitManifest` (`os-vfs-new` + `init-files`, `lib/os_vfs.aln:52-70`, where the input is
+    `vfsInitManifest` (`os-vfs-new` + `init-files`, `lib/os/vfs.aln:52-70`, where the input is
     a map with unique keys) produces a `VfsState` directly satisfying T16's `VfsInv` precondition. -/
 theorem vfs_init_establishes_vfs_inv {m : List VfsManifestEntry} {immut : List VfsPath}
     {qfile qtotal maxFiles used : Nat} (hok : vfsInitManifest m qfile qtotal maxFiles = some used)
@@ -1447,7 +1447,7 @@ theorem vfs_init_establishes_vfs_inv {m : List VfsManifestEntry} {immut : List V
   simp [hlen] at hok
 
 /-- T15 (`vfs_ancestor_conflict_order_independent`): whole-manifest VFS initialization
-    (`os-vfs-new` + `init-files`, `lib/os_vfs.aln:52-70`, checking `parent-file-p init p 1`
+    (`os-vfs-new` + `init-files`, `lib/os/vfs.aln:52-70`, checking `parent-file-p init p 1`
     against the whole input map and `map-len init ≤ maxf`) produces the exact same accept/reject
     outcome and byte total under ANY permutation of insertion order, forces rejection on any
     ancestor/descendant pair regardless of order, and establishes T16's `VfsInv` on every accepted
@@ -1503,9 +1503,9 @@ theorem vfs_ancestor_conflict_order_independent {m1 m2 : List VfsManifestEntry} 
   have hnd2 : (m2.map VfsManifestEntry.path).Nodup := (hperm.map VfsManifestEntry.path).nodup_iff.mp hnd1
   exact (.intro (vfs_init_establishes_vfs_inv hok1 hnd1) (vfs_init_establishes_vfs_inv hok2 hnd2))
 
-/-! ### T16: VFS Write Rejection Non-Mutation & Quota / Invariant Preservation (`lib/os_vfs.aln:126-154`) -/
+/-! ### T16: VFS Write Rejection Non-Mutation & Quota / Invariant Preservation (`lib/os/vfs.aln:126-154`) -/
 
-/-- Error registry codes returned by `os-vfs-write` (`lib/os_vfs.aln:130-154`). -/
+/-- Error registry codes returned by `os-vfs-write` (`lib/os/vfs.aln:130-154`). -/
 inductive VfsErr where
   | ok | errPath | errArg | errRo | errExist | errEnoent | errCas | errQuota | errLimit
   deriving DecidableEq, Repr
@@ -1532,21 +1532,21 @@ def vfsReplace (files : List VfsFileEntry) (path : VfsPath) (newSize newRev : Na
     else f :: vfsReplace rest path newSize newRev
 
 /-- True when `path` lies under any configured immutable scope (`os-vfs-immutable-p`,
-    `lib/os_vfs.aln:76-82`). -/
+    `lib/os/vfs.aln:76-82`). -/
 def vfsUnderAny (immut : List VfsPath) (path : VfsPath) : Bool :=
   immut.any (fun sc => vfsUnder path sc)
 
 /-- True when some existing file is a proper ancestor of `path` (`parent-file-p`,
-    `lib/os_vfs.aln:121-123`). -/
+    `lib/os/vfs.aln:121-123`). -/
 def vfsHasParentFile (files : List VfsFileEntry) (path : VfsPath) : Bool :=
   files.any (fun f => vfsStrictPrefix f.path path)
 
 /-- True when some existing file lies strictly below `path`, making `path` an implicit directory
-    (`dir-p`, `lib/os_vfs.aln:116-118`). -/
+    (`dir-p`, `lib/os/vfs.aln:116-118`). -/
 def vfsIsImplicitDir (files : List VfsFileEntry) (path : VfsPath) : Bool :=
   files.any (fun f => vfsStrictPrefix path f.path)
 
-/-- Exact pure functional guard-then-commit model of `os-vfs-write` (`lib/os_vfs.aln:130-154`,
+/-- Exact pure functional guard-then-commit model of `os-vfs-write` (`lib/os/vfs.aln:130-154`,
     calling `reject-write` at lines `126-127` to return `v` untouched on every reject arm):
     checks all 12 guard classes (1: invalid path, 2: root `"/"`, 3: immutable prefix,
     4: create-on-existing, 5: update-on-missing, 6: create-CAS `expectedRev ≠ 0`,
@@ -1663,7 +1663,7 @@ private theorem vfsWrite_ok_false_state (s : VfsState) (pathValid : Bool) (path 
       cases hrej
 
 /-- T16 (`vfs_write_no_mutation_on_reject_and_quota`): exact pure functional guard-then-commit
-    specification of `os-vfs-write` (`lib/os_vfs.aln:130-154`, `reject-write` at lines
+    specification of `os-vfs-write` (`lib/os/vfs.aln:130-154`, `reject-write` at lines
     `126-127`): any rejected write across all 12 guard classes (invalid path, root `"/"`,
     immutable scope, create-on-existing, update-on-missing, create-CAS `expectedRev ≠ 0`,
     update-CAS `expectedRev ≠ f.rev`, file/dir ancestor or descendant overlap, file-count quota,
@@ -1791,7 +1791,7 @@ theorem vfs_write_no_mutation_on_reject_and_quota {s : VfsState} (hinv : VfsInv 
 
 /-! ### T17: Role Intersection Containment & Zero Grants for Undeclared Roles (`lib/os.aln:664-751`) -/
 
-/-- Principal identity bound to a launched role (`Principal` in `lib/os_sys.aln`). -/
+/-- Principal identity bound to a launched role (`Principal` in `lib/os/sys.aln`). -/
 structure LaunchPrincipal where
   bootId : Nat
   dom    : String
@@ -1973,7 +1973,7 @@ theorem launch_role_intersection_containment {K : Type} (kst0 : K) (hostRows : L
           (fun a ha => beq_false_of_ne (hne a ha))
       exact (.intro (by simp [roleGrantCount, hfiltNil]) hne)
 
-/-! ### T18: Atomic Scheduler Step Rollback & Effect-Log Consistency (`lib/os_sys.aln:116-125`, `lib/os.aln:275-292,510-523,594-621`) -/
+/-! ### T18: Atomic Scheduler Step Rollback & Effect-Log Consistency (`lib/os/sys.aln:116-125`, `lib/os.aln:275-292,510-523,594-621`) -/
 
 /-- Effect-log hard ceiling enforced by `trap` (`lib/os.aln:280-292`) and `run-loop`
     (`lib/os.aln:594-603`). -/
@@ -2005,7 +2005,7 @@ def schedMaterializeEffects {K E : Type} (r : SchedRun K E) : List E :=
 def SchedRunInv {K E : Type} (r : SchedRun K E) : Prop :=
   r.effectsLen = r.effectsRev.length ∧ r.effectsLen ≤ EFFECT_LOG_MAX ∧ r.overflow = false
 
-/-- Exact model of `os-trap` (`lib/os_sys.aln:120-125`, validated by `trap-result-p` at lines
+/-- Exact model of `os-trap` (`lib/os/sys.aln:120-125`, validated by `trap-result-p` at lines
     `116-117`): discards mutated state on failure and converts malformed driver results into failed
     traps with input `kst` preserved. -/
 def osTrapSafe {K : Type} (rawTrap : K → RawTrapOutcome K) (kst : K) : Bool × K :=
@@ -2117,7 +2117,7 @@ private theorem schedTrap_spec {K E : Type} {run : SchedRun K E} (hinv : SchedRu
       refine (.intro (.intro hlen' (.intro hle' hov)) (.intro trivial (.intro ((rd (osTrapSafe rt run.kst).2).2) ?_)))
       unfold schedMaterializeEffects; rw [pushEffects_eq_reverse_append, List.reverse_append, List.reverse_reverse]
 
-/-- T18 (`atomic_step_rollback_consistency`): models `os-trap` (`lib/os_sys.aln:120-125`),
+/-- T18 (`atomic_step_rollback_consistency`): models `os-trap` (`lib/os/sys.aln:120-125`),
     `trap` (`lib/os.aln:280-292`), compound `h-clock advance` (`lib/os.aln:510-523`), and
     `run-loop` / `finish` (`lib/os.aln:594-621`). On any failed trap (including buggy custom
     drivers returning mutated state or compound `advance` failing on `clock_ns` after `yield`) OR
@@ -2648,7 +2648,7 @@ theorem ipc_ring32_modular_distance_sound {α : Type} (r : Ring32 α) (x : α)
       (show (if ((r.head + BitVec.ofNat 32 i) &&& r.mask) = (r.tail &&& r.mask) then x else _) = _); rw
       [ite_eq_right hne]
 
-/-! ### T22: Staged Transfer Sequence Reservation, Quarantine & Commit-Time `SEND` Recheck (`lib/os_ref_ipc.aln:203-339`) -/
+/-! ### T22: Staged Transfer Sequence Reservation, Quarantine & Commit-Time `SEND` Recheck (`lib/os/ref_ipc.aln:203-339`) -/
 
 /-- `os-ctr-max` (`2^52 - 1`), the JSON-safe ceiling of the reference kernel's `next_ipc` counter. -/
 def IPC_SEQ_MAX : Nat := 4503599627370495
@@ -3190,7 +3190,7 @@ private theorem staged_commit_revoked_step {s : StagedState} (h : StagedInv s) {
         (fun hc => Bool.noConfusion hc)))); intro hm; exact (drop_mem.mp hm).2 rfl
 
 /-- T22 (`staged_xfer_seq_reservation_send_recheck`): over the staged transfer state machine of
-    `lib/os_ref_ipc.aln` (`send-seq-room-p` admission, reservation, commit, quarantine, abort,
+    `lib/os/ref_ipc.aln` (`send-seq-room-p` admission, reservation, commit, quarantine, abort,
     receive and sender-slot revocation): (a) `StagedInv` holds at boot and along every finite trace,
     where the ghost audit log only grows, `next_ipc` never decreases and never passes
     `os-ctr-max`, and the issued sequence numbers (audit and queue) are strictly increasing, hence
