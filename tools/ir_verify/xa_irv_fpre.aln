@@ -1734,26 +1734,9 @@
     (xav-fp-scan-sexp-syms air-fn ulbl (xav-fp-rem-slot-target iset)
       (xav-fp-put-list base (map)))))
 
-;; Collect explicit non-inlined AIR-L direct call targets of `air-fn` (excluding self-tail and inlined predicates) for T2.
+;; Collect explicit non-inlined AIR-L direct call targets from CFG-reachable blocks of `air-fn` for T2.
 (def xav-fp-air-explicit-targets (x (self-lbl str) (ulbl map) (iset map) (m map)) -> map
-  (if (not (pairp x)) m
-    (let ((hd (car x)))
-      (cond
-        ((and (or (eq hd 'call) (eq hd 'call.u) (eq hd 'call.rt) (eq hd 'tailcall) (eq hd 'tailcall.rt))
-              (pairp (cdr x)) (pairp (cadr x)))
-         (let* ((ref (cadr x)) (raw (if (and (pairp ref) (pairp (cdr ref))) (str (cadr ref)) ""))
-                (lbl0 (get-or ulbl raw raw))
-                (lbl (cond
-                       ((and (equal lbl0 "rt_w1f_u8_copy_fast") (has iset "rt_x64_u8_copy_fast")) "rt_x64_u8_copy_fast")
-                       ((and (equal lbl0 "rt_b_sys_time_ns") (has iset "rt_x64_sys_time_ns")) "rt_x64_sys_time_ns")
-                       ((equal lbl0 "rt_rem_slot") (xav-fp-rem-slot-target iset))
-                       (t lbl0)))
-                (inl-p (or (equal lbl "rt_w1d_in_nursery") (equal lbl "rt_w1d_vec_writable") (equal lbl "rt_w1d_hash_seed")))
-                (self-tail-p (and (or (eq hd 'tailcall) (eq hd 'tailcall.rt)) (equal lbl self-lbl))))
-           (xav-fp-air-explicit-targets (cdr x) self-lbl ulbl iset
-             (if (and (not inl-p) (not self-tail-p) (has iset lbl)) (put m lbl t) m))))
-        (t (xav-fp-air-explicit-targets (cdr x) self-lbl ulbl iset
-             (xav-fp-air-explicit-targets hd self-lbl ulbl iset m)))))))
+  (xav-fp-air-reachable-explicit-targets x self-lbl ulbl iset m))
 
 ;; Build set map `callee -> t` from decoded `(kind callee pc)` edge list.
 (def- xav-fp-callee-set ((edges list) (m map)) -> map
@@ -2988,8 +2971,9 @@
          (e7 (if (equal e6 "") (xav-fp-u-run-cases (xav-fp-u-boundary-cases st g-fma g-512)) e6))
          (e8 (if (equal e7 "") (xav-fp-u-run-cases (xav-fp-u-sse42-cases st (fx+ g-512 16))) e7))
          (e9 (if (equal e8 "") (xav-fp-u-run-cases (xav-fp-u-scratch-call-cases st (fx+ g-512 16))) e8))
-         (e10 (if (equal e9 "") (xav-pt-self-test) e9)))
-    (if (equal e10 "") (xav-fp-u-s42-meta-tests) e10)))
+         (e10 (if (equal e9 "") (xav-pt-self-test) e9))
+         (e11 (if (equal e10 "") (xav-fp-t2-reachability-unit-tests) e10)))
+    (if (equal e11 "") (xav-fp-u-s42-meta-tests) e11)))
 
 ;; Run a list of `(tag nm kd raw want)` direct decoder unit cases; return "" on all-pass or first failure message.
 (def- xav-fp-u-run-cases ((cs list)) -> str

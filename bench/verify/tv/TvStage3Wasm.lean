@@ -1079,7 +1079,7 @@ private theorem evalSym_wasmNormCond32 (slots effEnv : Nat → Option Int64) (ec
                                 exact tvZext32_and_maskL ka vb hm
                             | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ => simp [isU32Mask] at hm
                       simp only [evalSym, ha, hb, evalPureBin, hz]
-      | add | sub | mul | mulh | bitOr | bitXor | shl | shrU | shrS =>
+      | add | sub | mul | mulh | bitOr | bitXor | shl | shrU | shrS | sfSet | sfClr =>
           simp only [wasmNormCond32, isCmpBinOp, Bool.false_eq_true, ite_false]
           exact evalSym_normUn slots effEnv .zext32 _ vc hc
       | eq | ne | ltS | leS | gtS | geS | ltU | leU | gtU | geU =>
@@ -1112,7 +1112,7 @@ private theorem wasmNormCond32_fresh (k : Nat) (ec : SymExpr) (hf : FreshEffs k 
           cases isU32Mask a b <;> simp only [ite_true, Bool.false_eq_true, ite_false]
           · exact normUn_fresh k .zext32 _ hf
           · exact hf
-      | add | sub | mul | mulh | bitOr | bitXor | shl | shrU | shrS =>
+      | add | sub | mul | mulh | bitOr | bitXor | shl | shrU | shrS | sfSet | sfClr =>
           simp only [wasmNormCond32, isCmpBinOp, Bool.false_eq_true, ite_false]
           exact normUn_fresh k .zext32 _ hf
       | eq | ne | ltS | leS | gtS | geS | ltU | leU | gtU | geU =>

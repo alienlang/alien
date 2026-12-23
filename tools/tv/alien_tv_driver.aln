@@ -914,7 +914,7 @@
               (let* ((s-rt (nth 1 t-snap)) (rt-t (nth 2 t-snap)) (img-t (nth 3 t-snap))
                      (dat-t (nth 4 t-snap)) (s-gas (nth 5 t-snap)) (gas-t (nth 6 t-snap))
                      (nb-r (nb/verify-x64-native-binding root snap-dir snap-cand cand-bytes
-                             s-rt rt-t img-t dat-t s-gas gas-t hmod-sx meta-sx fn-filters timeout-sec)))
+                             s-rt rt-t img-t dat-t s-gas gas-t hmod-sx lmod-sx meta-sx fn-filters timeout-sec)))
                 (if (not (eq (car nb-r) 'ok))
                   nb-r
                   (let* ((bind-s (car (cdr nb-r)))
@@ -996,14 +996,16 @@
             (if (eq (car r) 'ok) (progn (print (cdr r)) 0) (progn (print-err (cat "REJECT: " (cdr r))) (rc-of-tag (car r))))))
          (t
           (progn (print-err "ERROR: usage: alien-tv --check-obj-cert <obj.o> <cert-dir> [--integrity-only]") 2))))
-      ((and (pairp av) (equal (car av) "--check-x64-bind") (fx>= (length av) 6))
-       (let ((sd (create-stage-dir (sh/dirname (nth 1 av)))))
-         (if (null sd) 3
-           (let* ((mp (if (fx>= (length av) 7) (nth 6 av) ""))
-                  (r (nb/verify-x64-native-binding-cli root sd (nth 1 av)
-                       (nth 2 av) (nth 3 av) (nth 4 av) (nth 5 av) mp 60)))
-             (sh/rm-rf sd)
-             (if (eq (car r) 'ok) (progn (print (cdr r)) 0) (progn (print-err (cdr r)) (rc-of-tag (car r))))))))
+      ((and (pairp av) (equal (car av) "--check-x64-bind"))
+       (let ((n (length av)))
+         (if (not (fx= n 9))
+           (progn (print-err "ERROR: --check-x64-bind expects 8 paths: <elf> <rt> <img> <data> <gas> <meta> <lmod> <hmod>") 2)
+           (let ((sd (create-stage-dir (sh/dirname (nth 1 av)))))
+             (if (null sd) 3
+               (let ((r (nb/verify-x64-native-binding-cli root sd (nth 1 av)
+                          (nth 2 av) (nth 3 av) (nth 4 av) (nth 5 av) (nth 6 av) (nth 7 av) (nth 8 av) 60)))
+                 (sh/rm-rf sd)
+                 (if (eq (car r) 'ok) (progn (print (cdr r)) 0) (progn (print-err (cdr r)) (rc-of-tag (car r))))))))))
       (t
        (let ((pr (parse-tv-args av (map) nil)))
          (cond

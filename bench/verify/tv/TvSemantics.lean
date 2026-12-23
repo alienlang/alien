@@ -450,6 +450,8 @@ def tvLtU64 (a b : Int64) : Int64 := if a.toUInt64 < b.toUInt64 then 1 else 0
 def tvLeU64 (a b : Int64) : Int64 := if a.toUInt64 ≤ b.toUInt64 then 1 else 0
 def tvGtU64 (a b : Int64) : Int64 := if a.toUInt64 > b.toUInt64 then 1 else 0
 def tvGeU64 (a b : Int64) : Int64 := if a.toUInt64 ≥ b.toUInt64 then 1 else 0
+def tvSfSet64 (a b : Int64) : Int64 := tvLtS64 (tvSub64 a b) 0
+def tvSfClr64 (a b : Int64) : Int64 := tvGeS64 (tvSub64 a b) 0
 def tvMulH64 (a b : Int64) : Int64 := Int64.ofInt ((a.toInt * b.toInt).fdiv 18446744073709551616)
 def tvZext8 (a : Int64) : Int64 := a &&& 255
 def tvZext16 (a : Int64) : Int64 := a &&& 65535
@@ -458,6 +460,10 @@ def tvSext32 (a : Int64) : Int64 :=
   let u := a.toUInt64 &&& 4294967295
   if (u &&& 2147483648) != 0 then Int64.ofUInt64 (u ||| 18446744069414584320)
   else Int64.ofUInt64 u
+def tvClz64Aux (w : UInt64) : Nat → Nat
+  | 0 => 64
+  | n + 1 => if ((w >>> UInt64.ofNat n) &&& 1) != 0 then 63 - n else tvClz64Aux w n
+def tvClz64 (a : Int64) : Int64 := Int64.ofNat (tvClz64Aux a.toUInt64 64)
 def tvSymAddr (s : String) : Int64 := Int64.ofNat (0x400000 + (fnv1aHash s % 0x100000) * 16 + 2)
 def tvValBits (a : Int64) : Int64 := tvShrS64 a 3
 def tvFixWord (a : Int64) : Int64 := tvShl64 a 3
@@ -522,6 +528,7 @@ inductive PureBinOp where
   | add | sub | mul | mulh | bitAnd | bitOr | bitXor
   | shl | shrU | shrS
   | eq | ne | ltS | leS | gtS | geS | ltU | leU | gtU | geU
+  | sfSet | sfClr
   deriving Repr, BEq, DecidableEq
 
 def evalPureBin (op : PureBinOp) (a b : Int64) : Int64 :=
@@ -546,15 +553,8 @@ def evalPureBin (op : PureBinOp) (a b : Int64) : Int64 :=
   | .leU => tvLeU64 a b
   | .gtU => tvGtU64 a b
   | .geU => tvGeU64 a b
-
-def tvClz64Aux (u : UInt64) (i : Nat) : Nat → Nat
-  | 0 => 64
-  | fuel + 1 =>
-      if (u &&& (1 <<< UInt64.ofNat (63 - i))) != 0 then i
-      else tvClz64Aux u (i + 1) fuel
-
-def tvClz64 (a : Int64) : Int64 :=
-  Int64.ofNat (tvClz64Aux a.toUInt64 0 64)
+  | .sfSet => tvSfSet64 a b
+  | .sfClr => tvSfClr64 a b
 
 def tvCtz64Aux (u : UInt64) (i : Nat) : Nat → Nat
   | 0 => 64
@@ -605,6 +605,9 @@ inductive AirOp where
   | remS (a b : VarId)
   | checkBounds (idx len : VarId)
   | checkTag (v : VarId) (tag : Nat)
+  | checkSubtag (v : VarId) (subtag : Nat)
+  | isTag (v : VarId) (tag : Nat)
+  | isSubtag (v : VarId) (subtag : Nat)
   | load (base : VarId) (off : Int64) (width : Nat)
   | loadx (base idx : VarId) (scale off : Int64) (width : Nat)
   | store (base : VarId) (off : Int64) (val : VarId) (width : Nat)
@@ -723,25 +726,53 @@ structure AirState where
   mem : Int64 → UInt8 := fun _ => 0
   rtSeq : Nat := 0
 
+def tvecLenSubtag? : String → Option Nat
+  | "rt_b_i32_vec_len" => some 184
+  | "rt_b_i64_vec_len" => some 136
+  | "rt_b_u8_vec_len"  => some 248
+  | _ => none
+
+def isSpecialRtSym (sym : String) : Bool :=
+  sym == "rt_b_len" || sym == "rt_b_i64_clz" || (tvecLenSubtag? sym).isSome
+
 def evalRtCallStep (sym : String) (argVals : List Int64) (st : AirState) : Int64 × AirState :=
-  match sym, argVals with
-  | "rt_b_len", [v] =>
-      if tvAnd64 v 7 == 2 then
-        (tvShl64 (memReadBytes st.mem (v + 6) 8) 3, st)
-      else (rtCallStepVal sym argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 })
-  | _, _ => (rtCallStepVal sym argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 })
+  match argVals with
+  | [v] =>
+      if sym == "rt_b_len" then
+        if tvAnd64 v 7 == 2 then
+          (tvShl64 (memReadBytes st.mem (v + 6) 8) 3, st)
+        else (rtCallStepVal sym argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 })
+      else if sym == "rt_b_i64_clz" then
+        if tvAnd64 v 7 == 0 then
+          (tvShl64 (tvClz64 (tvShrS64 v 3)) 3, st)
+        else (rtCallStepVal sym argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 })
+      else
+        match tvecLenSubtag? sym with
+        | some stCode =>
+            if tvAnd64 v 7 == 5 && tvAnd64 (memReadBytes st.mem (v + (-5)) 8) 248 == Int64.ofNat stCode then
+              (tvShl64 (memReadBytes st.mem (v + 3) 8) 3, st)
+            else (rtCallStepVal sym argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 })
+        | none => (rtCallStepVal sym argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 })
+  | _ => (rtCallStepVal sym argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 })
 
-private theorem evalRtCallStep_ne_len (sym : String) (argVals : List Int64) (st : AirState)
-    (h : sym ≠ "rt_b_len") :
+private theorem evalRtCallStep_default (sym : String) (argVals : List Int64) (st : AirState)
+    (h : isSpecialRtSym sym = false) :
     evalRtCallStep sym argVals st = (rtCallStepVal sym argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 }) := by
-  unfold evalRtCallStep
-  split
-  · next v => exact absurd rfl h
-  · rfl
+  simp only [isSpecialRtSym, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at h
+  obtain ⟨⟨h1, h2⟩, h3⟩ := h
+  cases argVals with
+  | nil => rfl
+  | cons a tl =>
+      cases tl with
+      | cons _ _ => rfl
+      | nil =>
+          have hst : tvecLenSubtag? sym = none := by
+            cases ht : tvecLenSubtag? sym <;> simp [ht] at h3 ⊢
+          simp [evalRtCallStep, h1, h2, hst]
 
-private theorem evalRtCallStep_len_non1 (argVals : List Int64) (st : AirState)
+private theorem evalRtCallStep_non1 (sym : String) (argVals : List Int64) (st : AirState)
     (h : ∀ v, argVals ≠ [v]) :
-    evalRtCallStep "rt_b_len" argVals st = (rtCallStepVal "rt_b_len" argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 }) := by
+    evalRtCallStep sym argVals st = (rtCallStepVal sym argVals st.rtSeq, { st with rtSeq := st.rtSeq + 1 }) := by
   cases argVals with
   | nil => rfl
   | cons a tl =>
@@ -871,6 +902,31 @@ def evalAirInsts (mod : AirMod) (fn : AirFn) :
           | some vv =>
               if (vv.toUInt64 &&& 7).toNat != tag then .done (.trap .tagFail st.trace)
               else evalAirInsts mod fn rest term (envSet env ins.dst vv) st fuel
+          | none => .done .ub
+      | .checkSubtag v subtag =>
+          match env v with
+          | some vv =>
+              if (vv.toUInt64 &&& 7).toNat != 5 then .done (.trap .tagFail st.trace)
+              else
+                let hdr := memReadBytes st.mem (vv + (-5)) 8
+                if (hdr.toUInt64 &&& 248).toNat != subtag then .done (.trap .tagFail st.trace)
+                else evalAirInsts mod fn rest term (envSet env ins.dst vv) st fuel
+          | none => .done .ub
+      | .isTag v tag =>
+          match env v with
+          | some vv =>
+              let r : Int64 := if (vv.toUInt64 &&& 7).toNat == tag then 1 else 0
+              evalAirInsts mod fn rest term (envSet env ins.dst r) st fuel
+          | none => .done .ub
+      | .isSubtag v subtag =>
+          match env v with
+          | some vv =>
+              let r : Int64 :=
+                if (vv.toUInt64 &&& 7).toNat == 5 then
+                  let hdr := memReadBytes st.mem (vv + (-5)) 8
+                  if (hdr.toUInt64 &&& 248).toNat == subtag then 1 else 0
+                else 0
+              evalAirInsts mod fn rest term (envSet env ins.dst r) st fuel
           | none => .done .ub
       | .load base off width =>
           match env base with
@@ -1069,6 +1125,25 @@ theorem evalAir_mono_aux :
                 · split at h <;> split <;> try contradiction
                   · exact h
                   · exact ih term _ st o fuel' hle h
+            | checkSubtag v subtag =>
+                simp only [evalAirInsts, hop] at h ⊢
+                cases ha : env v <;> simp only [ha] at h ⊢
+                · exact h
+                · split at h <;> split <;> try contradiction
+                  · exact h
+                  · split at h <;> split <;> try contradiction
+                    · exact h
+                    · exact ih term _ st o fuel' hle h
+            | isTag v tag =>
+                simp only [evalAirInsts, hop] at h ⊢
+                cases ha : env v <;> simp only [ha] at h ⊢
+                · exact h
+                · exact ih term _ st o fuel' hle h
+            | isSubtag v subtag =>
+                simp only [evalAirInsts, hop] at h ⊢
+                cases ha : env v <;> simp only [ha] at h ⊢
+                · exact h
+                · exact ih term _ st o fuel' hle h
             | load base off width =>
                 simp only [evalAirInsts, hop] at h ⊢
                 cases ha : env base <;> simp only [ha] at h ⊢
@@ -1240,6 +1315,25 @@ theorem evalAir_mono_aux :
                 · split at h <;> split <;> try contradiction
                   · exact h
                   · exact ih term _ st o fuel' hle h
+            | checkSubtag v subtag =>
+                simp only [evalAirInsts, hop] at h ⊢
+                cases ha : env v <;> simp only [ha] at h ⊢
+                · exact h
+                · split at h <;> split <;> try contradiction
+                  · exact h
+                  · split at h <;> split <;> try contradiction
+                    · exact h
+                    · exact ih term _ st o fuel' hle h
+            | isTag v tag =>
+                simp only [evalAirInsts, hop] at h ⊢
+                cases ha : env v <;> simp only [ha] at h ⊢
+                · exact h
+                · exact ih term _ st o fuel' hle h
+            | isSubtag v subtag =>
+                simp only [evalAirInsts, hop] at h ⊢
+                cases ha : env v <;> simp only [ha] at h ⊢
+                · exact h
+                · exact ih term _ st o fuel' hle h
             | load base off width =>
                 simp only [evalAirInsts, hop] at h ⊢
                 cases ha : env base <;> simp only [ha] at h ⊢
@@ -1471,6 +1565,7 @@ def pureBinTag : PureBinOp → Nat
   | .add => 0 | .sub => 1 | .mul => 2 | .mulh => 3 | .bitAnd => 4 | .bitOr => 5 | .bitXor => 6
   | .shl => 7 | .shrU => 8 | .shrS => 9 | .eq => 10 | .ne => 11 | .ltS => 12 | .leS => 13
   | .gtS => 14 | .geS => 15 | .ltU => 16 | .leU => 17 | .gtU => 18 | .geU => 19
+  | .sfSet => 20 | .sfClr => 21
 
 def symTag : SymExpr → Nat
   | .const _ => 0 | .slot _ => 1 | .eff _ => 2 | .un _ _ => 3 | .bin _ _ _ => 4 | .select _ _ _ => 5
@@ -1595,10 +1690,35 @@ def normBitOr (x y : SymExpr) : SymExpr :=
 
 def normBitXor (x y : SymExpr) : SymExpr :=
   match x with
-  | .const c => if c == 0 then y else .bin .bitXor (.const c) y
+  | .const c =>
+      if c == 0 then y
+      else match y with
+        | .bin .bitXor u (.const c2) => if c == c2 then u else .bin .bitXor (.const c) y
+        | .bin .bitXor (.const c2) u => if c == c2 then u else .bin .bitXor (.const c) y
+        | _ => .bin .bitXor (.const c) y
   | _ => match y with
-    | .const c => if c == 0 then x else .bin .bitXor x (.const c)
+    | .const c =>
+        if c == 0 then x
+        else match x with
+          | .bin .bitXor u (.const c2) => if c == c2 then u else .bin .bitXor x (.const c)
+          | .bin .bitXor (.const c2) u => if c == c2 then u else .bin .bitXor x (.const c)
+          | _ => .bin .bitXor x (.const c)
     | _ => .bin .bitXor x y
+
+/-- Deterministic structural tie-breaker for `symKey` collisions (ensures canonical commutative normal form!). -/
+def symLt : SymExpr → SymExpr → Bool
+  | .const a, .const b => a.toUInt64.toNat < b.toUInt64.toNat
+  | .slot i, .slot j => i < j
+  | .eff i, .eff j => i < j
+  | .un op1 a1, .un op2 a2 =>
+      let t1 := pureUnTag op1; let t2 := pureUnTag op2
+      t1 < t2 || (t1 == t2 && symLt a1 a2)
+  | .bin op1 a1 b1, .bin op2 a2 b2 =>
+      let t1 := pureBinTag op1; let t2 := pureBinTag op2
+      t1 < t2 || (t1 == t2 && (symLt a1 a2 || (a1 == a2 && symLt b1 b2)))
+  | .select c1 t1 f1, .select c2 t2 f2 =>
+      symLt c1 c2 || (c1 == c2 && (symLt t1 t2 || (t1 == t2 && symLt f1 f2)))
+  | a, b => symTag a < symTag b
 
 def normBitAndConst (c : Int64) (u : SymExpr) : SymExpr :=
   if c == (-1) then u
@@ -1612,14 +1732,46 @@ def normBitAnd (x y : SymExpr) : SymExpr :=
       else match y with
         | .bin .bitAnd u (.const c2) => normBitAndConst (tvAnd64 c c2) u
         | .bin .bitAnd (.const c2) u => normBitAndConst (tvAnd64 c c2) u
+        | .un .zext32 u => if tvAnd64 c 4294967295 == c then normBitAndConst c u else .bin .bitAnd (.const c) y
         | _ => .bin .bitAnd (.const c) y
   | _, .const c =>
       if c == (-1) then x
       else match x with
         | .bin .bitAnd u (.const c2) => normBitAndConst (tvAnd64 c2 c) u
         | .bin .bitAnd (.const c2) u => normBitAndConst (tvAnd64 c2 c) u
+        | .un .zext32 u => if tvAnd64 c 4294967295 == c then normBitAndConst c u else .bin .bitAnd x (.const c)
         | _ => .bin .bitAnd x (.const c)
   | _, _ => .bin .bitAnd x y
+
+private def extractAddConst? : SymExpr → Option (SymExpr × Int64)
+  | .bin .add u (.const c) => some (u, c)
+  | .bin .add (.const c) u => some (u, c)
+  | _ => none
+
+private def extractAddAnd7? : SymExpr → Option (SymExpr × Int64)
+  | .bin .bitAnd (.const k) inner => if k == 7 then extractAddConst? inner else none
+  | .bin .bitAnd inner (.const k) => if k == 7 then extractAddConst? inner else none
+  | _ => none
+
+private def ordCommBin (op : PureBinOp) (a b : SymExpr) : SymExpr :=
+  let ka := symKey a; let kb := symKey b
+  if kb < ka || (kb == ka && symLt b a) then .bin op b a else .bin op a b
+
+def normEqTag (op : PureBinOp) (x y : SymExpr) : SymExpr :=
+  match x, y with
+  | .const z, rhs =>
+      if z == 0 then
+        match extractAddAnd7? rhs with
+        | some (u, c) => ordCommBin op (normBitAndConst 7 u) (.const (tvAnd64 (0 - c) 7))
+        | none => .bin op (.const z) rhs
+      else .bin op (.const z) rhs
+  | lhs, .const z =>
+      if z == 0 then
+        match extractAddAnd7? lhs with
+        | some (u, c) => ordCommBin op (normBitAndConst 7 u) (.const (tvAnd64 (0 - c) 7))
+        | none => .bin op lhs (.const z)
+      else .bin op lhs (.const z)
+  | _, _ => .bin op x y
 
 def normShl (x y : SymExpr) : SymExpr :=
   match y with
@@ -1649,22 +1801,11 @@ def normBinCore (op : PureBinOp) (x y : SymExpr) : SymExpr :=
   | .shl => normShl x y
   | .shrU => normShrU x y
   | .shrS => normShrS x y
+  | .eq => normEqTag .eq x y
+  | .ne => normEqTag .ne x y
+  | .sfSet => match y with | .const c => if c == 0 then .bin .ltS x (.const 0) else .bin .sfSet x (.const c) | _ => .bin .sfSet x y
+  | .sfClr => match y with | .const c => if c == 0 then .bin .geS x (.const 0) else .bin .sfClr x (.const c) | _ => .bin .sfClr x y
   | _ => .bin op x y
-
-/-- Deterministic structural tie-breaker for `symKey` collisions (ensures canonical commutative normal form!). -/
-def symLt : SymExpr → SymExpr → Bool
-  | .const a, .const b => a.toUInt64.toNat < b.toUInt64.toNat
-  | .slot i, .slot j => i < j
-  | .eff i, .eff j => i < j
-  | .un op1 a1, .un op2 a2 =>
-      let t1 := pureUnTag op1; let t2 := pureUnTag op2
-      t1 < t2 || (t1 == t2 && symLt a1 a2)
-  | .bin op1 a1 b1, .bin op2 a2 b2 =>
-      let t1 := pureBinTag op1; let t2 := pureBinTag op2
-      t1 < t2 || (t1 == t2 && (symLt a1 a2 || (a1 == a2 && symLt b1 b2)))
-  | .select c1 t1 f1, .select c2 t2 f2 =>
-      symLt c1 c2 || (c1 == c2 && (symLt t1 t2 || (t1 == t2 && symLt f1 f2)))
-  | a, b => symTag a < symTag b
 
 /-- Sound algebraic normalizer on symbolic expressions (non-recursive). -/
 def normBin (op : PureBinOp) (a b : SymExpr) : SymExpr :=
@@ -1749,8 +1890,7 @@ theorem evalSym_normUn (slots effs : Nat → Option Int64) (op : PureUnOp) (a : 
   cases a with
   | const c => simp [evalSym] at ha; subst ha; rfl
   | slot _ | bin _ _ _ | un _ _ | select _ _ _ | eff _ =>
-      change (evalSym slots effs _).map (evalPureUn op) = some (evalPureUn op va)
-      rw [ha]; rfl
+      change (evalSym slots effs _).map (evalPureUn op) = _; rw [ha]; rfl
 
 private theorem evalSym_bin_eq (slots effs : Nat → Option Int64) (op : PureBinOp) (x y : SymExpr)
     (vx vy : Int64) (hx : evalSym slots effs x = some vx) (hy : evalSym slots effs y = some vy) :
@@ -1882,6 +2022,91 @@ private theorem normAddMulFactor_sound (slots effs : Nat → Option Int64) (a b 
               | _ => exact normAddMulR_sound slots effs _ b va vb ha hb
       | _ => exact normAddMulR_sound slots effs _ b va vb ha hb
   | _ => exact normAddMulR_sound slots effs _ b va vb ha hb
+
+private theorem tvAdd_and7_zero_iff (u c : Int64) :
+    (tvAnd64 (tvAdd64 u c) 7 == 0) = (tvAnd64 u 7 == tvAnd64 (0 - c) 7) := by
+  have hMod8 : ∀ w : Int64, (tvAnd64 w 7).toUInt64.toNat = w.toUInt64.toNat % 8 := by
+    intro w
+    change (w.toUInt64.toNat &&& 7) = w.toUInt64.toNat % 8
+    rw [show (7 : Nat) = 2 ^ 3 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+  have hEqIff : ∀ a b : Int64, (a == b) = decide (a.toUInt64.toNat = b.toUInt64.toNat) := by
+    intro a b
+    by_cases h : a = b
+    · subst h; simp
+    · have hne : a.toUInt64.toNat ≠ b.toUInt64.toNat := by
+        intro heq; apply h; apply Int64.toBitVec_inj.mp; exact BitVec.eq_of_toNat_eq heq
+      simp [beq_false_of_ne h, hne]
+  rw [hEqIff, hEqIff, hMod8, hMod8, hMod8]
+  have hAdd : (tvAdd64 u c).toUInt64.toNat % 8 = (u.toUInt64.toNat + c.toUInt64.toNat) % 8 := by
+    change ((u.toUInt64.toNat + c.toUInt64.toNat) % 18446744073709551616) % 8 = (u.toUInt64.toNat + c.toUInt64.toNat) % 8
+    omega
+  have hNeg : (0 - c : Int64).toUInt64.toNat % 8 = (8 - c.toUInt64.toNat % 8) % 8 := by
+    have hlt := c.toBitVec.isLt
+    change (0#64 - c.toBitVec).toNat % 8 = (8 - c.toBitVec.toNat % 8) % 8
+    rw [BitVec.sub_eq_add_neg, BitVec.zero_add, BitVec.toNat_neg]
+    change ((18446744073709551616 - c.toBitVec.toNat) % 18446744073709551616) % 8 = (8 - c.toBitVec.toNat % 8) % 8
+    omega
+  rw [hAdd, hNeg]
+  change decide ((u.toUInt64.toNat + c.toUInt64.toNat) % 8 = 0) =
+         decide (u.toUInt64.toNat % 8 = (8 - c.toUInt64.toNat % 8) % 8)
+  by_cases h1 : (u.toUInt64.toNat + c.toUInt64.toNat) % 8 = 0
+  · have h2 : u.toUInt64.toNat % 8 = (8 - c.toUInt64.toNat % 8) % 8 := by omega
+    simp [h1, h2]
+  · have h2 : u.toUInt64.toNat % 8 ≠ (8 - c.toUInt64.toNat % 8) % 8 := by omega
+    simp [h1, h2]
+
+private theorem extractAddAnd7_eval (slots effs : Nat → Option Int64) (e u : SymExpr) (c v : Int64)
+    (hext : extractAddAnd7? e = some (u, c)) (hev : evalSym slots effs e = some v) :
+    ∃ vu, evalSym slots effs u = some vu ∧ v = tvAnd64 (tvAdd64 vu c) 7 := by
+  have hAdd : ∀ inner vu_c, extractAddConst? inner = some vu_c →
+      ∀ wi, evalSym slots effs inner = some wi →
+      ∃ vu, evalSym slots effs vu_c.1 = some vu ∧ wi = tvAdd64 vu vu_c.2 := by
+    intro inner vu_c hA wi hwi
+    unfold extractAddConst? at hA; split at hA
+    · rename_i a cb; cases hA; simp only [evalSym] at hwi
+      cases ha : evalSym slots effs a with
+      | none => simp [ha] at hwi
+      | some va => simp only [ha, Option.some.injEq] at hwi; exact ⟨va, rfl, hwi.symm⟩
+    · rename_i ca b _; cases hA; simp only [evalSym] at hwi
+      cases hb : evalSym slots effs b with
+      | none => simp [hb] at hwi
+      | some vb =>
+          simp only [hb, Option.some.injEq] at hwi
+          exact ⟨vb, rfl, hwi.symm.trans (by change tvAdd64 ca vb = tvAdd64 vb ca; exact Int64.add_comm ca vb)⟩
+    · cases hA
+  unfold extractAddAnd7? at hext; split at hext
+  · rename_i k inner
+    split at hext
+    · rename_i hk; have hk7 := beq_iff_eq.mp hk; subst hk7
+      simp only [evalSym] at hev
+      cases hb : evalSym slots effs inner with
+      | none => simp [hb] at hev
+      | some vb =>
+          simp only [hb, Option.some.injEq] at hev
+          obtain ⟨vu, hvu, hvb⟩ := hAdd inner (u, c) hext vb hb
+          refine ⟨vu, hvu, hev.symm.trans ?_⟩
+          rw [hvb]; exact Int64.toBitVec_inj.mp (BitVec.and_comm _ _)
+    · cases hext
+  · rename_i inner k _
+    split at hext
+    · rename_i hk; have hk7 := beq_iff_eq.mp hk; subst hk7
+      simp only [evalSym] at hev
+      cases ha : evalSym slots effs inner with
+      | none => simp [ha] at hev
+      | some va =>
+          simp only [ha, Option.some.injEq] at hev
+          obtain ⟨vu, hvu, hva⟩ := hAdd inner (u, c) hext va ha
+          exact ⟨vu, hvu, hev.symm.trans (by rw [hva]; rfl)⟩
+    · cases hext
+  · cases hext
+
+private theorem evalSym_ordCommBin (slots effs : Nat → Option Int64) (op : PureBinOp) (hcomm : isCommutative op = true)
+    (a b : SymExpr) (va vb : Int64)
+    (ha : evalSym slots effs a = some va) (hb : evalSym slots effs b = some vb) :
+    evalSym slots effs (ordCommBin op a b) = some (evalPureBin op va vb) := by
+  unfold ordCommBin; dsimp only; split
+  · rw [evalSym_bin_eq slots effs op b a vb va hb ha, evalPureBin_comm op hcomm]
+  · exact evalSym_bin_eq slots effs op a b va vb ha hb
 
 private theorem evalSym_normBinCore (slots effs : Nat → Option Int64) (op : PureBinOp) (x y : SymExpr)
     (vx vy : Int64) (hx : evalSym slots effs x = some vx) (hy : evalSym slots effs y = some vy) :
@@ -2088,14 +2313,86 @@ private theorem evalSym_normBinCore (slots effs : Nat → Option Int64) (op : Pu
               · exact evalSym_bin_eq slots effs .bitOr _ (.const c) vx c hx rfl
           | _ => exact evalSym_bin_eq slots effs .bitOr _ _ vx vy hx hy
   | bitXor =>
+      have hXorInv1 (c v : Int64) : tvXor64 c (tvXor64 v c) = v := by
+        apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i _
+        simp only [tvXor64, Int64.toBitVec_xor, BitVec.getLsbD_xor]
+        cases c.toBitVec.getLsbD i <;> cases v.toBitVec.getLsbD i <;> rfl
+      have hXorInv2 (c v : Int64) : tvXor64 c (tvXor64 c v) = v := by
+        apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i _
+        simp only [tvXor64, Int64.toBitVec_xor, BitVec.getLsbD_xor]
+        cases c.toBitVec.getLsbD i <;> cases v.toBitVec.getLsbD i <;> rfl
+      have hXorInv3 (c v : Int64) : tvXor64 (tvXor64 v c) c = v := by
+        apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i _
+        simp only [tvXor64, Int64.toBitVec_xor, BitVec.getLsbD_xor]
+        cases c.toBitVec.getLsbD i <;> cases v.toBitVec.getLsbD i <;> rfl
+      have hXorInv4 (c v : Int64) : tvXor64 (tvXor64 c v) c = v := by
+        apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_getLsbD_eq; intro i _
+        simp only [tvXor64, Int64.toBitVec_xor, BitVec.getLsbD_xor]
+        cases c.toBitVec.getLsbD i <;> cases v.toBitVec.getLsbD i <;> rfl
+      have hBinXorEval : ∀ (a b : SymExpr) (v : Int64),
+          evalSym slots effs (.bin .bitXor a b) = some v →
+          ∃ va vb, evalSym slots effs a = some va ∧ evalSym slots effs b = some vb ∧ v = tvXor64 va vb := by
+        intro a b v h; unfold evalSym at h
+        cases ha : evalSym slots effs a with
+        | none => simp [ha] at h
+        | some va => cases hb : evalSym slots effs b with
+          | none => simp [ha, hb] at h
+          | some vb => simp only [ha, hb, Option.some.injEq] at h; exact ⟨va, vb, rfl, rfl, h.symm⟩
       simp only [normBinCore, normBitXor]
       cases x with
       | const c =>
           simp [evalSym] at hx; subst hx; dsimp only
           split
           · rename_i hz; rw [beq_iff_eq.mp hz, hy]; exact congrArg some (hXor0L vy).symm
-          · exact evalSym_bin_eq slots effs .bitXor (.const c) y c vy rfl hy
-      | _ =>
+          · cases y with
+            | bin bop a b =>
+                cases bop with
+                | bitXor =>
+                    cases b with
+                    | const c2 =>
+                        dsimp only; split
+                        · rename_i hcc; have hc2 := beq_iff_eq.mp hcc; subst hc2
+                          obtain ⟨va, vc2, ha, hc2', hvy⟩ := hBinXorEval a (.const c) vy hy
+                          cases hc2'; subst hvy; rw [ha]; exact congrArg some (hXorInv1 c va).symm
+                        · exact evalSym_bin_eq slots effs .bitXor (.const c) _ c vy rfl hy
+                    | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                        cases a with
+                        | const c2 =>
+                            dsimp only; split
+                            · rename_i hcc; have hc2 := beq_iff_eq.mp hcc; subst hc2
+                              obtain ⟨vc2, vb, hc2', hb, hvy⟩ := hBinXorEval (.const c) _ vy hy
+                              cases hc2'; subst hvy; rw [hb]; exact congrArg some (hXorInv2 c vb).symm
+                            · exact evalSym_bin_eq slots effs .bitXor (.const c) _ c vy rfl hy
+                        | _ => exact evalSym_bin_eq slots effs .bitXor (.const c) _ c vy rfl hy
+                | _ => exact evalSym_bin_eq slots effs .bitXor (.const c) _ c vy rfl hy
+            | _ => exact evalSym_bin_eq slots effs .bitXor (.const c) _ c vy rfl hy
+      | bin bop a b =>
+          cases y with
+          | const c =>
+              simp [evalSym] at hy; subst hy; dsimp only
+              split
+              · rename_i hz; rw [beq_iff_eq.mp hz, hx]; exact congrArg some (hXor0R vx).symm
+              · cases bop with
+                | bitXor =>
+                    cases b with
+                    | const c2 =>
+                        dsimp only; split
+                        · rename_i hcc; have hc2 := beq_iff_eq.mp hcc; subst hc2
+                          obtain ⟨va, vc2, ha, hc2', hvx⟩ := hBinXorEval a (.const c) vx hx
+                          cases hc2'; subst hvx; rw [ha]; exact congrArg some (hXorInv3 c va).symm
+                        · exact evalSym_bin_eq slots effs .bitXor _ (.const c) vx c hx rfl
+                    | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                        cases a with
+                        | const c2 =>
+                            dsimp only; split
+                            · rename_i hcc; have hc2 := beq_iff_eq.mp hcc; subst hc2
+                              obtain ⟨vc2, vb, hc2', hb, hvx⟩ := hBinXorEval (.const c) _ vx hx
+                              cases hc2'; subst hvx; rw [hb]; exact congrArg some (hXorInv4 c vb).symm
+                            · exact evalSym_bin_eq slots effs .bitXor _ (.const c) vx c hx rfl
+                        | _ => exact evalSym_bin_eq slots effs .bitXor _ (.const c) vx c hx rfl
+                | _ => exact evalSym_bin_eq slots effs .bitXor _ (.const c) vx c hx rfl
+          | _ => exact evalSym_bin_eq slots effs .bitXor _ _ vx vy hx hy
+      | slot _ | eff _ | un _ _ | select _ _ _ =>
           cases y with
           | const c =>
               simp [evalSym] at hy; subst hy; dsimp only
@@ -2141,6 +2438,19 @@ private theorem evalSym_normBinCore (slots effs : Nat → Option Int64) (op : Pu
           | some va => cases hb : evalSym slots effs b with
             | none => simp [ha, hb] at h
             | some vb => simp only [ha, hb, Option.some.injEq] at h; exact ⟨va, vb, rfl, rfl, h.symm⟩
+        have hAndZextL : ∀ (c va : Int64), tvAnd64 c 4294967295 = c → tvAnd64 c (tvZext32 va) = tvAnd64 c va := by
+          intro c va hm
+          have h1 : tvZext32 va = tvAnd64 va 4294967295 := rfl
+          rw [h1]; apply Int64.toBitVec_inj.mp
+          change c.toBitVec &&& (va.toBitVec &&& (4294967295 : Int64).toBitVec) = c.toBitVec &&& va.toBitVec
+          rw [← BitVec.and_assoc, BitVec.and_comm c.toBitVec va.toBitVec, BitVec.and_assoc]
+          have hm' : c.toBitVec &&& (4294967295 : Int64).toBitVec = c.toBitVec := congrArg Int64.toBitVec hm
+          rw [hm', BitVec.and_comm]
+        have hAndZextR : ∀ (c va : Int64), tvAnd64 c 4294967295 = c → tvAnd64 (tvZext32 va) c = tvAnd64 va c := by
+          intro c va hm
+          have hcomm1 : tvAnd64 (tvZext32 va) c = tvAnd64 c (tvZext32 va) := Int64.toBitVec_inj.mp (BitVec.and_comm _ _)
+          have hcomm2 : tvAnd64 va c = tvAnd64 c va := Int64.toBitVec_inj.mp (BitVec.and_comm _ _)
+          rw [hcomm1, hcomm2]; exact hAndZextL c va hm
         cases x with
         | const c =>
             simp [evalSym] at hx; subst hx; dsimp only
@@ -2162,6 +2472,19 @@ private theorem evalSym_normBinCore (slots effs : Nat → Option Int64) (op : Pu
                               cases hc2; subst hvy
                               rw [hNormAndC (tvAnd64 c c2) _ vb hb]; congr 1; exact (hAndAssocR c c2 vb).symm
                           | _ => exact evalSym_bin_eq slots effs .bitAnd (.const c) _ c vy rfl hy
+                  | _ => exact evalSym_bin_eq slots effs .bitAnd (.const c) _ c vy rfl hy
+              | un uop u =>
+                  cases uop with
+                  | zext32 =>
+                      dsimp only; split
+                      · rename_i hm
+                        simp only [evalSym] at hy
+                        cases hu : evalSym slots effs u with
+                        | none => simp [hu] at hy
+                        | some vu =>
+                            simp only [hu, Option.map_some, Option.some.injEq] at hy; subst hy
+                            rw [hNormAndC c u vu hu]; congr 1; exact (hAndZextL c vu (beq_iff_eq.mp hm)).symm
+                      · exact evalSym_bin_eq slots effs .bitAnd (.const c) _ c vy rfl hy
                   | _ => exact evalSym_bin_eq slots effs .bitAnd (.const c) _ c vy rfl hy
               | _ => exact evalSym_bin_eq slots effs .bitAnd (.const c) _ c vy rfl hy
         | bin bop a b =>
@@ -2186,7 +2509,28 @@ private theorem evalSym_normBinCore (slots effs : Nat → Option Int64) (op : Pu
                           | _ => exact evalSym_bin_eq slots effs .bitAnd _ (.const c) vx c hx rfl
                   | _ => exact evalSym_bin_eq slots effs .bitAnd _ (.const c) vx c hx rfl
             | _ => exact evalSym_bin_eq slots effs .bitAnd _ _ vx vy hx hy
-        | slot _ | eff _ | un _ _ | select _ _ _ =>
+        | un uop u =>
+            cases y with
+            | const c =>
+                simp [evalSym] at hy; subst hy; dsimp only
+                split
+                · rename_i hm; rw [beq_iff_eq.mp hm, hx]; exact congrArg some (hAndMR vx).symm
+                · cases uop with
+                  | zext32 =>
+                      dsimp only; split
+                      · rename_i hm
+                        simp only [evalSym] at hx
+                        cases hu : evalSym slots effs u with
+                        | none => simp [hu] at hx
+                        | some vu =>
+                            simp only [hu, Option.map_some, Option.some.injEq] at hx; subst hx
+                            rw [hNormAndC c u vu hu]; congr 1
+                            have hc' : tvAnd64 c vu = tvAnd64 vu c := Int64.toBitVec_inj.mp (BitVec.and_comm _ _)
+                            rw [hc']; exact (hAndZextR c vu (beq_iff_eq.mp hm)).symm
+                      · exact evalSym_bin_eq slots effs .bitAnd _ (.const c) vx c hx rfl
+                  | _ => exact evalSym_bin_eq slots effs .bitAnd _ (.const c) vx c hx rfl
+            | _ => exact evalSym_bin_eq slots effs .bitAnd _ _ vx vy hx hy
+        | slot _ | eff _ | select _ _ _ =>
             cases y with
             | const c =>
                 simp [evalSym] at hy; subst hy; dsimp only
@@ -2212,7 +2556,109 @@ private theorem evalSym_normBinCore (slots effs : Nat → Option Int64) (op : Pu
           · rename_i hk; rw [hx]; exact congrArg some (tvShrS0_id vx sh (beq_iff_eq.mp hk)).symm
           · exact evalSym_bin_eq slots effs .shrS x (.const sh) vx sh hx rfl
       | _ => exact evalSym_bin_eq slots effs .shrS _ _ vx vy hx hy
-  | mulh | eq | ne | ltS | leS | gtS | geS | ltU | leU | gtU | geU =>
+  | sfSet =>
+      simp only [normBinCore]
+      cases y with
+      | const c =>
+          simp [evalSym] at hy; subst hy; dsimp only
+          split
+          · rename_i hc; rw [beq_iff_eq.mp hc]
+            simp only [evalSym, hx, evalPureBin, tvSfSet64, hSub0R vx]
+          · exact evalSym_bin_eq slots effs .sfSet x (.const c) vx c hx rfl
+      | _ => exact evalSym_bin_eq slots effs .sfSet x _ vx vy hx hy
+  | sfClr =>
+      simp only [normBinCore]
+      cases y with
+      | const c =>
+          simp [evalSym] at hy; subst hy; dsimp only
+          split
+          · rename_i hc; rw [beq_iff_eq.mp hc]
+            simp only [evalSym, hx, evalPureBin, tvSfClr64, hSub0R vx]
+          · exact evalSym_bin_eq slots effs .sfClr x (.const c) vx c hx rfl
+      | _ => exact evalSym_bin_eq slots effs .sfClr x _ vx vy hx hy
+  | eq =>
+      have hNorm7 : ∀ u vu, evalSym slots effs u = some vu → evalSym slots effs (normBitAndConst 7 u) = some (tvAnd64 vu 7) := by
+        intro u vu hu; unfold normBitAndConst
+        have h7 : ((7 : Int64) == (-1)) = false := by decide
+        simp only [h7, Bool.false_eq_true, ite_false]
+        split
+        · rw [evalSym_bin_eq slots effs .bitAnd (.const 7) u 7 vu rfl hu]
+          exact congrArg some (Int64.toBitVec_inj.mp (BitVec.and_comm _ _))
+        · exact evalSym_bin_eq slots effs .bitAnd u (.const 7) vu 7 hu rfl
+      simp only [normBinCore, normEqTag]
+      cases x with
+      | const z =>
+          simp [evalSym] at hx; subst hx; dsimp only; split
+          · rename_i hz; rw [beq_iff_eq.mp hz]
+            cases hext : extractAddAnd7? y with
+            | none => exact evalSym_bin_eq slots effs .eq (.const 0) y 0 vy rfl hy
+            | some uc =>
+                obtain ⟨vu, hvu, hvy⟩ := extractAddAnd7_eval slots effs y uc.1 uc.2 vy hext hy
+                subst hvy
+                rw [evalSym_ordCommBin slots effs .eq rfl _ _ (tvAnd64 vu 7) (tvAnd64 (0 - uc.2) 7) (hNorm7 uc.1 vu hvu) rfl]
+                congr 1
+                have hcomm : (0 == tvAnd64 (tvAdd64 vu uc.2) 7) = (tvAnd64 (tvAdd64 vu uc.2) 7 == 0) := by
+                  simp only [BEq.beq]; by_cases h : (0 : Int64) = tvAnd64 (tvAdd64 vu uc.2) 7
+                  · rw [← h]
+                  · have h' : tvAnd64 (tvAdd64 vu uc.2) 7 ≠ 0 := Ne.symm h; simp [h, h']
+                simp only [evalPureBin, tvEq64, hcomm, tvAdd_and7_zero_iff]
+          · exact evalSym_bin_eq slots effs .eq (.const z) y z vy rfl hy
+      | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+          cases y with
+          | const z =>
+              simp [evalSym] at hy; subst hy; dsimp only; split
+              · rename_i hz; rw [beq_iff_eq.mp hz]
+                cases hext : extractAddAnd7? _ with
+                | none => exact evalSym_bin_eq slots effs .eq _ (.const 0) vx 0 hx rfl
+                | some uc =>
+                    obtain ⟨vu, hvu, hvx⟩ := extractAddAnd7_eval slots effs _ uc.1 uc.2 vx hext hx
+                    subst hvx
+                    rw [evalSym_ordCommBin slots effs .eq rfl _ _ (tvAnd64 vu 7) (tvAnd64 (0 - uc.2) 7) (hNorm7 uc.1 vu hvu) rfl]
+                    congr 1; simp only [evalPureBin, tvEq64, tvAdd_and7_zero_iff]
+              · exact evalSym_bin_eq slots effs .eq _ (.const z) vx z hx rfl
+          | _ => exact evalSym_bin_eq slots effs .eq _ _ vx vy hx hy
+  | ne =>
+      have hNorm7 : ∀ u vu, evalSym slots effs u = some vu → evalSym slots effs (normBitAndConst 7 u) = some (tvAnd64 vu 7) := by
+        intro u vu hu; unfold normBitAndConst
+        have h7 : ((7 : Int64) == (-1)) = false := by decide
+        simp only [h7, Bool.false_eq_true, ite_false]
+        split
+        · rw [evalSym_bin_eq slots effs .bitAnd (.const 7) u 7 vu rfl hu]
+          exact congrArg some (Int64.toBitVec_inj.mp (BitVec.and_comm _ _))
+        · exact evalSym_bin_eq slots effs .bitAnd u (.const 7) vu 7 hu rfl
+      simp only [normBinCore, normEqTag]
+      cases x with
+      | const z =>
+          simp [evalSym] at hx; subst hx; dsimp only; split
+          · rename_i hz; rw [beq_iff_eq.mp hz]
+            cases hext : extractAddAnd7? y with
+            | none => exact evalSym_bin_eq slots effs .ne (.const 0) y 0 vy rfl hy
+            | some uc =>
+                obtain ⟨vu, hvu, hvy⟩ := extractAddAnd7_eval slots effs y uc.1 uc.2 vy hext hy
+                subst hvy
+                rw [evalSym_ordCommBin slots effs .ne rfl _ _ (tvAnd64 vu 7) (tvAnd64 (0 - uc.2) 7) (hNorm7 uc.1 vu hvu) rfl]
+                congr 1
+                have hcomm : (0 == tvAnd64 (tvAdd64 vu uc.2) 7) = (tvAnd64 (tvAdd64 vu uc.2) 7 == 0) := by
+                  simp only [BEq.beq]; by_cases h : (0 : Int64) = tvAnd64 (tvAdd64 vu uc.2) 7
+                  · rw [← h]
+                  · have h' : tvAnd64 (tvAdd64 vu uc.2) 7 ≠ 0 := Ne.symm h; simp [h, h']
+                simp only [evalPureBin, tvNe64, bne, hcomm, tvAdd_and7_zero_iff]
+          · exact evalSym_bin_eq slots effs .ne (.const z) y z vy rfl hy
+      | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+          cases y with
+          | const z =>
+              simp [evalSym] at hy; subst hy; dsimp only; split
+              · rename_i hz; rw [beq_iff_eq.mp hz]
+                cases hext : extractAddAnd7? _ with
+                | none => exact evalSym_bin_eq slots effs .ne _ (.const 0) vx 0 hx rfl
+                | some uc =>
+                    obtain ⟨vu, hvu, hvx⟩ := extractAddAnd7_eval slots effs _ uc.1 uc.2 vx hext hx
+                    subst hvx
+                    rw [evalSym_ordCommBin slots effs .ne rfl _ _ (tvAnd64 vu 7) (tvAnd64 (0 - uc.2) 7) (hNorm7 uc.1 vu hvu) rfl]
+                    congr 1; simp only [evalPureBin, tvNe64, bne, tvAdd_and7_zero_iff]
+              · exact evalSym_bin_eq slots effs .ne _ (.const z) vx z hx rfl
+          | _ => exact evalSym_bin_eq slots effs .ne _ _ vx vy hx hy
+  | mulh | ltS | leS | gtS | geS | ltU | leU | gtU | geU =>
       simp only [normBinCore]; exact evalSym_bin_eq slots effs _ x y vx vy hx hy
 
 theorem evalSym_normBin (slots effs : Nat → Option Int64) (op : PureBinOp) (a b : SymExpr)
@@ -2249,6 +2695,8 @@ inductive SymEff where
   | store (addr val : SymExpr) (width : Nat)
   | call (callee : String) (args : List SymExpr)
   | callRt (sym : String) (args : List SymExpr)
+  | tvecLen (sym : String) (v : SymExpr) (stCode : Nat)
+  | i64Clz (v : SymExpr)
   | printI64 (v : SymExpr)
   | allocFresh (sz : SymExpr)
   | reuseInPlace (buf sz : SymExpr)
@@ -2376,8 +2824,9 @@ def symExecInsts (m : NatMap SymExpr) (effsRev : List SymEff) (nextEff : Nat) :
           | some eargs =>
               symExecInsts (m.insert ins.dst (.eff nextEff)) (.call callee eargs :: effsRev) (nextEff + 1) rest term
           | none => none
+      | .checkSubtag _ _ | .isTag _ _ | .isSubtag _ _ => none
       | .callRt sym args =>
-          if sym == "rt_b_len" then none
+          if isSpecialRtSym sym then none
           else match symLookupList m args with
           | some eargs =>
               symExecInsts (m.insert ins.dst (.eff nextEff)) (.callRt sym eargs :: effsRev) (nextEff + 1) rest term
@@ -2785,8 +3234,35 @@ private theorem normBinCore_fresh (k : Nat) (op : PureBinOp) (x y : SymExpr)
   | bitXor =>
       simp only [normBinCore, normBitXor]
       cases x with
-      | const c => dsimp only; split <;> first | exact hy | exact ⟨trivial, hy⟩
-      | _ =>
+      | const c =>
+          dsimp only; split
+          · exact hy
+          · cases y with
+            | bin bop a b =>
+                cases bop with
+                | bitXor =>
+                    cases b with
+                    | const _ => dsimp only; split <;> first | exact hy.1 | exact ⟨trivial, hy⟩
+                    | _ => cases a with
+                      | const _ => dsimp only; split <;> first | exact hy.2 | exact ⟨trivial, hy⟩
+                      | _ => exact ⟨trivial, hy⟩
+                | _ => exact ⟨trivial, hy⟩
+            | _ => exact ⟨trivial, hy⟩
+      | bin bop a b =>
+          cases y with
+          | const c =>
+              dsimp only; split
+              · exact hx
+              · cases bop with
+                | bitXor =>
+                    cases b with
+                    | const _ => dsimp only; split <;> first | exact hx.1 | exact ⟨hx, trivial⟩
+                    | _ => cases a with
+                      | const _ => dsimp only; split <;> first | exact hx.2 | exact ⟨hx, trivial⟩
+                      | _ => exact ⟨hx, trivial⟩
+                | _ => exact ⟨hx, trivial⟩
+          | _ => exact ⟨hx, hy⟩
+      | slot _ | eff _ | un _ _ | select _ _ _ =>
           cases y with
           | const c => dsimp only; split <;> first | exact hx | exact ⟨hx, trivial⟩
           | _ => exact ⟨hx, hy⟩
@@ -2808,6 +3284,13 @@ private theorem normBinCore_fresh (k : Nat) (op : PureBinOp) (x y : SymExpr)
                       | const _ => exact hAC _ a hy.1
                       | _ => cases a with | const _ => exact hAC _ _ hy.2 | _ => exact ⟨trivial, hy⟩
                   | _ => exact ⟨trivial, hy⟩
+              | un uop u =>
+                  cases uop with
+                  | zext32 =>
+                      dsimp only; split
+                      · exact hAC _ u hy
+                      · exact ⟨trivial, hy⟩
+                  | _ => exact ⟨trivial, hy⟩
               | _ => exact ⟨trivial, hy⟩
         | bin bop a b =>
             cases y with
@@ -2821,7 +3304,19 @@ private theorem normBinCore_fresh (k : Nat) (op : PureBinOp) (x y : SymExpr)
                       | _ => cases a with | const _ => exact hAC _ _ hx.2 | _ => exact ⟨hx, trivial⟩
                   | _ => exact ⟨hx, trivial⟩
             | _ => exact ⟨hx, hy⟩
-        | slot _ | eff _ | un _ _ | select _ _ _ =>
+        | un uop u =>
+            cases y with
+            | const c =>
+                dsimp only; split
+                · exact hx
+                · cases uop with
+                  | zext32 =>
+                      dsimp only; split
+                      · exact hAC _ u hx
+                      · exact ⟨hx, trivial⟩
+                  | _ => exact ⟨hx, trivial⟩
+            | _ => exact ⟨hx, hy⟩
+        | slot _ | eff _ | select _ _ _ =>
             cases y with
             | const c => dsimp only; split; exact hx; exact ⟨hx, trivial⟩
             | _ => exact ⟨hx, hy⟩
@@ -2840,7 +3335,61 @@ private theorem normBinCore_fresh (k : Nat) (op : PureBinOp) (x y : SymExpr)
       cases y with
       | const sh => dsimp only; split <;> first | exact hx | exact ⟨hx, trivial⟩
       | _ => exact ⟨hx, hy⟩
-  | mulh | eq | ne | ltS | leS | gtS | geS | ltU | leU | gtU | geU =>
+  | sfSet =>
+      simp only [normBinCore]
+      cases y with
+      | const c => dsimp only; split <;> first | exact ⟨hx, trivial⟩ | exact ⟨hx, hy⟩
+      | _ => exact ⟨hx, hy⟩
+  | sfClr =>
+      simp only [normBinCore]
+      cases y with
+      | const c => dsimp only; split <;> first | exact ⟨hx, trivial⟩ | exact ⟨hx, hy⟩
+      | _ => exact ⟨hx, hy⟩
+  | eq | ne =>
+      have hAC7 : ∀ u, FreshEffs k u → FreshEffs k (normBitAndConst 7 u) := by
+        intro u hu; unfold normBitAndConst; split
+        · exact hu
+        · split
+          · exact ⟨trivial, hu⟩
+          · exact ⟨hu, trivial⟩
+      have hOrdFr : ∀ (op0 : PureBinOp) (a b : SymExpr), FreshEffs k a → FreshEffs k b → FreshEffs k (ordCommBin op0 a b) := by
+        intro op0 a b ha hb; unfold ordCommBin; dsimp only; split
+        · exact ⟨hb, ha⟩
+        · exact ⟨ha, hb⟩
+      have hExtFr : ∀ (e u : SymExpr) (c : Int64), extractAddAnd7? e = some (u, c) → FreshEffs k e → FreshEffs k u := by
+        intro e u c hext hf
+        have hAdd : ∀ inner vu_c, extractAddConst? inner = some vu_c → FreshEffs k inner → FreshEffs k vu_c.1 := by
+          intro inner vu_c hA hfi
+          unfold extractAddConst? at hA; split at hA
+          · cases hA; exact hfi.1
+          · cases hA; exact hfi.2
+          · cases hA
+        unfold extractAddAnd7? at hext; split at hext
+        · split at hext
+          · exact hAdd _ (u, c) hext hf.2
+          · cases hext
+        · split at hext
+          · exact hAdd _ (u, c) hext hf.1
+          · cases hext
+        · cases hext
+      simp only [normBinCore, normEqTag]
+      cases x with
+      | const _ =>
+          dsimp only; split
+          · cases hext : extractAddAnd7? y with
+            | none => exact ⟨trivial, hy⟩
+            | some uc => exact hOrdFr _ _ _ (hAC7 uc.1 (hExtFr y uc.1 uc.2 hext hy)) trivial
+          · exact ⟨trivial, hy⟩
+      | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+          cases y with
+          | const _ =>
+              dsimp only; split
+              · cases hext : extractAddAnd7? _ with
+                | none => exact ⟨hx, trivial⟩
+                | some uc => exact hOrdFr _ _ _ (hAC7 uc.1 (hExtFr _ uc.1 uc.2 hext hx)) trivial
+              · exact ⟨hx, trivial⟩
+          | _ => exact ⟨hx, hy⟩
+  | mulh | ltS | leS | gtS | geS | ltU | leU | gtU | geU =>
       simp only [normBinCore]; exact ⟨hx, hy⟩
 
 private theorem normBin_fresh (k : Nat) (op : PureBinOp) (a b : SymExpr)
@@ -3040,6 +3589,26 @@ def evalSymBlock (mod : AirMod) (fn : AirFn) (slots : Nat → Option Int64)
           match evalSym slots effEnv eb with
           | some vb =>
               evalSymBlock mod fn slots rest (effIdx + 1) (setEff vb) term st fuel
+          | none => .done .ub
+      | .tvecLen sym ev stCode =>
+          match evalSym slots effEnv ev with
+          | some vv =>
+              if tvAnd64 vv 7 == 5 && tvAnd64 (memReadBytes st.mem (vv + (-5)) 8) 248 == Int64.ofNat stCode then
+                let rv := tvShl64 (memReadBytes st.mem (vv + 3) 8) 3
+                evalSymBlock mod fn slots rest (effIdx + 1) (setEff rv) term st fuel
+              else
+                let rv := rtCallStepVal sym [vv] st.rtSeq
+                evalSymBlock mod fn slots rest (effIdx + 1) (setEff rv) term { st with rtSeq := st.rtSeq + 1 } fuel
+          | none => .done .ub
+      | .i64Clz ev =>
+          match evalSym slots effEnv ev with
+          | some vv =>
+              if tvAnd64 vv 7 == 0 then
+                let rv := tvShl64 (tvClz64 (tvShrS64 vv 3)) 3
+                evalSymBlock mod fn slots rest (effIdx + 1) (setEff rv) term st fuel
+              else
+                let rv := rtCallStepVal "rt_b_i64_clz" [vv] st.rtSeq
+                evalSymBlock mod fn slots rest (effIdx + 1) (setEff rv) term { st with rtSeq := st.rtSeq + 1 } fuel
           | none => .done .ub
 
 /-- Soundness of `symEffAlwaysSafe`: when `true`, the check CANNOT trap! -/
@@ -3524,11 +4093,13 @@ theorem evalAirInsts_sym_eq :
             hsym
           refine ⟨.store addr ev width :: suf, by simpa [List.reverse_cons, List.append_assoc] using hsuf, ?_⟩
           simp only [evalAirInsts, hop, hbv, hvv, evalSymBlock, haddr, hve]; exact heq
+      | checkSubtag _ _ | isTag _ _ | isSubtag _ _ =>
+          simp only [symExecInsts, hop] at hsym; contradiction
       | callRt sym args =>
-          by_cases hlen : sym = "rt_b_len"
-          · simp [symExecInsts, hop, hlen] at hsym
-          · have hneq : (sym == "rt_b_len") = false := by simp [BEq.beq, hlen]
-            simp only [symExecInsts, hop, hneq, Bool.false_eq_true, ↓reduceIte] at hsym
+          cases hsp : isSpecialRtSym sym with
+          | true => simp [symExecInsts, hop, hsp] at hsym
+          | false =>
+            simp only [symExecInsts, hop, hsp, Bool.false_eq_true, ↓reduceIte] at hsym
             cases ha : symLookupList m args with
             | none => simp [ha] at hsym
             | some eargs =>
@@ -3543,7 +4114,7 @@ theorem evalAirInsts_sym_eq :
                   (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
                   hsym
                 refine ⟨.callRt sym eargs :: suf, by simpa [List.reverse_cons, List.append_assoc] using hsuf, ?_⟩
-                simp only [evalAirInsts, hop, hmv, evalRtCallStep_ne_len sym argVals st hlen, evalSymBlock, hme]; exact heq
+                simp only [evalAirInsts, hop, hmv, evalRtCallStep_default sym argVals st hsp, evalSymBlock, hme]; exact heq
       | strByte _ _ _ =>
           simp only [symExecInsts, hop] at hsym; contradiction
       | printI64 v =>
@@ -3797,7 +4368,8 @@ def pureBinEq (a b : PureBinOp) : Bool :=
   | .bitAnd, .bitAnd | .bitOr, .bitOr | .bitXor, .bitXor
   | .shl, .shl | .shrU, .shrU | .shrS, .shrS
   | .eq, .eq | .ne, .ne | .ltS, .ltS | .leS, .leS | .gtS, .gtS | .geS, .geS
-  | .ltU, .ltU | .leU, .leU | .gtU, .gtU | .geU, .geU => true
+  | .ltU, .ltU | .leU, .leU | .gtU, .gtU | .geU, .geU
+  | .sfSet, .sfSet | .sfClr, .sfClr => true
   | _, _ => false
 
 private theorem pureBinEq_eq (a b : PureBinOp) (h : pureBinEq a b = true) : a = b := by
@@ -4093,7 +4665,7 @@ theorem exprLow3Zero_sound (slots effEnv : Nat → Option Int64) (facts : List S
                             simp [evalSym] at hb; subst hb
                             exact low3_shl va sh (of_decide_eq_true hb3)
                         | _ => simp at hb3
-                  | mulh | shrU | shrS | eq | ne | ltS | leS | gtS | geS | ltU | leU | gtU | geU =>
+                  | mulh | shrU | shrS | eq | ne | ltS | leS | gtS | geS | ltU | leU | gtU | geU | sfSet | sfClr =>
                       simp at hbody
 
 private theorem tvShrS_and_neg8_eq_shl3 (x sh : Int64) (hsh : sh.toUInt64.toNat ≤ 60) :
@@ -4221,15 +4793,15 @@ private theorem tvLtU_shrS_and_const (m x sh c : Int64)
   rw [hEq]
   exact tvLtU_shrU_and_const m x sh c hsh hlt
 
-/-- Sound simplifying `select` builder (eliminates trivial constant/equal diamonds and normalizes condition polarity). -/
+/-- Sound simplifying & polarity-canonicalizing `select` builder (eliminates trivial constant/equal diamonds and aligns `ne`/`gt`/`ge` polarity with `eq`/`le`/`lt`!). -/
 def normSelect (c t f : SymExpr) : SymExpr :=
   if symExprEq t f then t
   else match c with
     | .const k => if k != 0 then t else f
-    | .bin .eq (.const k) b => if k == 0 then .select b f t else .select (.bin .eq (.const k) b) t f
-    | .bin .eq a (.const k) => if k == 0 then .select a f t else .select (.bin .eq a (.const k)) t f
-    | .bin .ne (.const k) b => if k == 0 then .select b t f else .select (normBin .eq (.const k) b) f t
-    | .bin .ne a (.const k) => if k == 0 then .select a t f else .select (normBin .eq a (.const k)) f t
+    | .bin .eq (.const z) b => if z == 0 then .select b f t else .select (.bin .eq (.const z) b) t f
+    | .bin .eq a (.const z) => if z == 0 then .select a f t else .select (.bin .eq a (.const z)) t f
+    | .bin .ne (.const z) b => if z == 0 then .select b t f else .select (normBin .eq (.const z) b) f t
+    | .bin .ne a (.const z) => if z == 0 then .select a t f else .select (normBin .eq a (.const z)) f t
     | .bin .ne a b => .select (normBin .eq a b) f t
     | .bin .gtS a b => .select (normBin .leS a b) f t
     | .bin .geS a b => .select (normBin .ltS a b) f t
@@ -4255,8 +4827,6 @@ theorem evalSym_normSelect (slots effEnv : Nat → Option Int64) (c t f : SymExp
     | const k =>
         simp only [evalSym, Option.some.injEq] at hc; subst hc
         by_cases hk : (k != 0) = true <;> simp [hk, ht, hf]
-    | slot _ | un _ _ | select _ _ _ | eff _ =>
-        rw [evalSym, hc, ht, hf]
     | bin op a b =>
         simp only [evalSym] at hc
         cases ha : evalSym slots effEnv a with
@@ -4269,117 +4839,88 @@ theorem evalSym_normSelect (slots effEnv : Nat → Option Int64) (c t f : SymExp
                 cases op with
                 | eq =>
                     cases a with
-                    | const k =>
-                        simp [evalSym] at ha; subst ha
-                        by_cases hk0 : k == 0
-                        · have hk' : k = 0 := beq_iff_eq.mp hk0; subst hk'
-                          simp only [beq_self_eq_true, ite_true]
-                          rw [evalSym, hb, hf, ht]; simp only [evalPureBin, tvEq64]
-                          by_cases hvb : vb = 0
-                          · subst hvb; rfl
-                          · have h1 : ((0 : Int64) == vb) = false := beq_false_of_ne (Ne.symm hvb)
-                            have h2 : (vb != 0) = true := bne_iff_ne.mpr hvb
+                    | const z =>
+                        simp [evalSym] at ha; subst ha; dsimp only; split
+                        · rename_i hz; rw [beq_iff_eq.mp hz]
+                          rw [evalSym, hb, ht, hf]; simp only [evalPureBin, tvEq64]
+                          by_cases hv : vb = 0
+                          · subst hv; rfl
+                          · have h1 : ((0 : Int64) == vb) = false := beq_false_of_ne (Ne.symm hv)
+                            have h2 : (vb != 0) = true := bne_iff_ne.mpr hv
                             simp [h1, h2]
-                        · have hkf : (k == 0) = false := Bool.eq_false_iff.mpr hk0
-                          simp only [hkf, Bool.false_eq_true, ite_false]
-                          rw [evalSym, evalSym, hb, ht, hf]; rfl
+                        · rw [evalSym, evalSym, hb, ht, hf]; rfl
                     | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
                         cases b with
-                        | const k =>
-                            simp [evalSym] at hb; subst hb
-                            by_cases hk0 : k == 0
-                            · have hk' : k = 0 := beq_iff_eq.mp hk0; subst hk'
-                              simp only [beq_self_eq_true, ite_true]
-                              rw [evalSym, ha, hf, ht]; simp only [evalPureBin, tvEq64]
-                              by_cases hva : va = 0
-                              · subst hva; rfl
-                              · have h1 : (va == 0) = false := beq_false_of_ne hva
-                                have h2 : (va != 0) = true := bne_iff_ne.mpr hva
+                        | const z =>
+                            simp [evalSym] at hb; subst hb; dsimp only; split
+                            · rename_i hz; rw [beq_iff_eq.mp hz]
+                              rw [evalSym, ha, ht, hf]; simp only [evalPureBin, tvEq64]
+                              by_cases hv : va = 0
+                              · subst hv; rfl
+                              · have h1 : (va == (0 : Int64)) = false := beq_false_of_ne hv
+                                have h2 : (va != 0) = true := bne_iff_ne.mpr hv
                                 simp [h1, h2]
-                            · have hkf : (k == 0) = false := Bool.eq_false_iff.mpr hk0
-                              simp only [hkf, Bool.false_eq_true, ite_false]
-                              rw [evalSym, evalSym, ha, ht, hf]; rfl
-                        | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
-                            rw [evalSym, evalSym, ha, hb, ht, hf]
+                            · rw [evalSym, evalSym, ha, ht, hf]; rfl
+                        | _ => rw [evalSym, evalSym, ha, hb, ht, hf]
                 | ne =>
                     cases a with
-                    | const k =>
-                        simp [evalSym] at ha; subst ha
-                        by_cases hk0 : k == 0
-                        · have hk' : k = 0 := beq_iff_eq.mp hk0; subst hk'
-                          simp only [beq_self_eq_true, ite_true]
+                    | const z =>
+                        simp [evalSym] at ha; subst ha; dsimp only; split
+                        · rename_i hz; rw [beq_iff_eq.mp hz]
                           rw [evalSym, hb, ht, hf]; simp only [evalPureBin, tvNe64]
-                          by_cases hvb : vb = 0
-                          · subst hvb; rfl
-                          · have h1 : ((0 : Int64) != vb) = true := bne_iff_ne.mpr (Ne.symm hvb)
-                            have h2 : (vb != 0) = true := bne_iff_ne.mpr hvb
+                          by_cases hv : vb = 0
+                          · subst hv; rfl
+                          · have h1 : ((0 : Int64) != vb) = true := bne_iff_ne.mpr (Ne.symm hv)
+                            have h2 : (vb != 0) = true := bne_iff_ne.mpr hv
                             simp [h1, h2]
-                        · have hkf : (k == 0) = false := Bool.eq_false_iff.mpr hk0
-                          simp only [hkf, Bool.false_eq_true, ite_false]
-                          rw [evalSym, evalSym_normBin slots effEnv .eq (.const k) b k vb rfl hb, hf, ht]
+                        · rw [evalSym, evalSym_normBin slots effEnv .eq (.const z) b z vb rfl hb, ht, hf]
                           simp only [evalPureBin, tvEq64, tvNe64]
-                          by_cases h : k = vb <;> simp [h]
+                          by_cases h : z = vb <;> simp [h]
                     | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
                         cases b with
-                        | const k =>
-                            simp [evalSym] at hb; subst hb
-                            by_cases hk0 : k == 0
-                            · have hk' : k = 0 := beq_iff_eq.mp hk0; subst hk'
-                              simp only [beq_self_eq_true, ite_true]
+                        | const z =>
+                            simp [evalSym] at hb; subst hb; dsimp only; split
+                            · rename_i hz; rw [beq_iff_eq.mp hz]
                               rw [evalSym, ha, ht, hf]; simp only [evalPureBin, tvNe64]
-                              by_cases hva : va = 0
-                              · subst hva; rfl
-                              · have h2 : (va != 0) = true := bne_iff_ne.mpr hva
-                                simp [h2]
-                            · have hkf : (k == 0) = false := Bool.eq_false_iff.mpr hk0
-                              simp only [hkf, Bool.false_eq_true, ite_false]
-                              rw [evalSym, evalSym_normBin slots effEnv .eq _ (.const k) va k ha rfl, hf, ht]
+                              by_cases hv : va = 0
+                              · subst hv; rfl
+                              · have h1 : (va != (0 : Int64)) = true := bne_iff_ne.mpr hv
+                                simp [h1]
+                            · rw [evalSym, evalSym_normBin slots effEnv .eq _ (.const z) va z ha rfl, ht, hf]
                               simp only [evalPureBin, tvEq64, tvNe64]
-                              by_cases h : va = k <;> simp [h]
-                        | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
-                            rw [evalSym, evalSym_normBin slots effEnv .eq _ _ va vb ha hb, hf, ht]
+                              by_cases h : va = z <;> simp [h]
+                        | _ =>
+                            rw [evalSym, evalSym_normBin slots effEnv .eq _ _ va vb ha hb, ht, hf]
                             simp only [evalPureBin, tvEq64, tvNe64]
                             by_cases h : va = vb <;> simp [h]
                 | gtS =>
-                    rw [evalSym, evalSym_normBin slots effEnv .leS a b va vb ha hb, hf, ht]
-                    simp only [evalPureBin, tvGtS64, tvLeS64]
+                    simp only [evalSym, evalSym_normBin slots effEnv .leS a b va vb ha hb, ht, hf, evalPureBin, tvLeS64, tvGtS64]
                     by_cases h : va.toInt ≤ vb.toInt
-                    · have hgt : ¬(va.toInt > vb.toInt) := by omega
-                      simp [h, hgt]
-                    · have hgt : va.toInt > vb.toInt := by omega
-                      simp [h, hgt]
+                    · have h2 : ¬ (va.toInt > vb.toInt) := by omega
+                      simp [h, h2]
+                    · have h2 : va.toInt > vb.toInt := by omega
+                      simp [h, h2]
                 | geS =>
-                    rw [evalSym, evalSym_normBin slots effEnv .ltS a b va vb ha hb, hf, ht]
-                    simp only [evalPureBin, tvGeS64, tvLtS64]
+                    simp only [evalSym, evalSym_normBin slots effEnv .ltS a b va vb ha hb, ht, hf, evalPureBin, tvLtS64, tvGeS64]
                     by_cases h : va.toInt < vb.toInt
-                    · have hge : ¬(va.toInt ≥ vb.toInt) := by omega
-                      simp [h, hge]
-                    · have hge : va.toInt ≥ vb.toInt := by omega
-                      simp [h, hge]
+                    · have h2 : ¬ (va.toInt ≥ vb.toInt) := by omega
+                      simp [h, h2]
+                    · have h2 : va.toInt ≥ vb.toInt := by omega
+                      simp [h, h2]
                 | gtU =>
-                    rw [evalSym, evalSym_normBin slots effEnv .leU a b va vb ha hb, hf, ht]
-                    simp only [evalPureBin, tvGtU64, tvLeU64]
-                    have hle : (va.toUInt64 ≤ vb.toUInt64) ↔ va.toUInt64.toNat ≤ vb.toUInt64.toNat := UInt64.le_iff_toNat_le
-                    have hlt : (vb.toUInt64 < va.toUInt64) ↔ vb.toUInt64.toNat < va.toUInt64.toNat := UInt64.lt_iff_toNat_lt
+                    simp only [evalSym, evalSym_normBin slots effEnv .leU a b va vb ha hb, ht, hf, evalPureBin, tvLeU64, tvGtU64]
                     by_cases h : va.toUInt64 ≤ vb.toUInt64
-                    · have hgt : ¬(va.toUInt64 > vb.toUInt64) := fun h1 => by
-                        have := hle.mp h; have := hlt.mp h1; omega
-                      simp [h, hgt]
-                    · have hgt : va.toUInt64 > vb.toUInt64 := hlt.mpr (by
-                        have := mt hle.mpr h; omega)
-                      simp [h, hgt]
+                    · have h2 : ¬ (va.toUInt64 > vb.toUInt64) := Nat.not_lt.mpr h
+                      simp [h, h2]
+                    · have h2 : va.toUInt64 > vb.toUInt64 := Nat.lt_of_not_le h
+                      simp [h, h2]
                 | geU =>
-                    rw [evalSym, evalSym_normBin slots effEnv .ltU a b va vb ha hb, hf, ht]
-                    simp only [evalPureBin, tvGeU64, tvLtU64]
-                    have hle : (vb.toUInt64 ≤ va.toUInt64) ↔ vb.toUInt64.toNat ≤ va.toUInt64.toNat := UInt64.le_iff_toNat_le
-                    have hlt : (va.toUInt64 < vb.toUInt64) ↔ va.toUInt64.toNat < vb.toUInt64.toNat := UInt64.lt_iff_toNat_lt
+                    simp only [evalSym, evalSym_normBin slots effEnv .ltU a b va vb ha hb, ht, hf, evalPureBin, tvLtU64, tvGeU64]
                     by_cases h : va.toUInt64 < vb.toUInt64
-                    · have hge : ¬(va.toUInt64 ≥ vb.toUInt64) := fun h1 => by
-                        have := hlt.mp h; have := hle.mp h1; omega
-                      simp [h, hge]
-                    · have hge : va.toUInt64 ≥ vb.toUInt64 := hle.mpr (by
-                        have := mt hlt.mpr h; omega)
-                      simp [h, hge]
+                    · have h2 : ¬ (va.toUInt64 ≥ vb.toUInt64) := Nat.not_le.mpr h
+                      simp [h, h2]
+                    · have h2 : va.toUInt64 ≥ vb.toUInt64 := Nat.le_of_not_lt h
+                      simp [h, h2]
                 | ltS =>
                     cases a with
                     | const k =>
@@ -4412,14 +4953,10 @@ theorem evalSym_normSelect (slots effEnv : Nat → Option Int64) (c t f : SymExp
                         simp [evalSym] at ha; subst ha
                         rw [evalSym, evalSym_normBin slots effEnv .leU b (.const k) vb k hb rfl, hf, ht]
                         simp only [evalPureBin, tvLtU64, tvLeU64]
-                        have hle : (vb.toUInt64 ≤ k.toUInt64) ↔ vb.toUInt64.toNat ≤ k.toUInt64.toNat := UInt64.le_iff_toNat_le
-                        have hlt : (k.toUInt64 < vb.toUInt64) ↔ k.toUInt64.toNat < vb.toUInt64.toNat := UInt64.lt_iff_toNat_lt
                         by_cases h : vb.toUInt64 ≤ k.toUInt64
-                        · have hlt' : ¬(k.toUInt64 < vb.toUInt64) := fun h1 => by
-                            have := hle.mp h; have := hlt.mp h1; omega
+                        · have hlt' : ¬(k.toUInt64 < vb.toUInt64) := Nat.not_lt.mpr h
                           simp [h, hlt']
-                        · have hlt' : k.toUInt64 < vb.toUInt64 := hlt.mpr (by
-                            have := mt hle.mpr h; omega)
+                        · have hlt' : k.toUInt64 < vb.toUInt64 := Nat.lt_of_not_le h
                           simp [h, hlt']
                     | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
                         rw [evalSym, evalSym, ha, hb, ht, hf]
@@ -4429,19 +4966,18 @@ theorem evalSym_normSelect (slots effEnv : Nat → Option Int64) (c t f : SymExp
                         simp [evalSym] at ha; subst ha
                         rw [evalSym, evalSym_normBin slots effEnv .ltU b (.const k) vb k hb rfl, hf, ht]
                         simp only [evalPureBin, tvLeU64, tvLtU64]
-                        have hle : (k.toUInt64 ≤ vb.toUInt64) ↔ k.toUInt64.toNat ≤ vb.toUInt64.toNat := UInt64.le_iff_toNat_le
-                        have hlt : (vb.toUInt64 < k.toUInt64) ↔ vb.toUInt64.toNat < k.toUInt64.toNat := UInt64.lt_iff_toNat_lt
                         by_cases h : vb.toUInt64 < k.toUInt64
-                        · have hle' : ¬(k.toUInt64 ≤ vb.toUInt64) := fun h1 => by
-                            have := hlt.mp h; have := hle.mp h1; omega
+                        · have hle' : ¬(k.toUInt64 ≤ vb.toUInt64) := Nat.not_le.mpr h
                           simp [h, hle']
-                        · have hle' : k.toUInt64 ≤ vb.toUInt64 := hle.mpr (by
-                            have := mt hlt.mpr h; omega)
+                        · have hle' : k.toUInt64 ≤ vb.toUInt64 := Nat.le_of_not_lt h
                           simp [h, hle']
                     | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
                         rw [evalSym, evalSym, ha, hb, ht, hf]
-                | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS =>
-                    rw [evalSym, evalSym, ha, hb, ht, hf]
+                | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS
+                | sfSet | sfClr =>
+                    simp only [evalSym, ha, hb, ht, hf]
+    | slot _ | un _ _ | select _ _ _ | eff _ =>
+        rw [evalSym, hc, ht, hf]
 
 theorem normSelect_fresh (nextEff : Nat) (c t f : SymExpr)
     (hc : FreshEffs nextEff c) (ht : FreshEffs nextEff t) (hf : FreshEffs nextEff f) :
@@ -4451,21 +4987,34 @@ theorem normSelect_fresh (nextEff : Nat) (c t f : SymExpr)
   · exact ht
   · cases c with
     | const k => by_cases hk : (k != 0) = true <;> simp [hk, ht, hf]
-    | slot _ | un _ _ | select _ _ _ | eff _ => exact ⟨hc, ht, hf⟩
     | bin op a b =>
         cases op with
         | eq =>
             cases a with
-            | const k => dsimp only; split; exact ⟨hc.2, hf, ht⟩; exact ⟨hc, ht, hf⟩
-            | _ => cases b with
-              | const k => dsimp only; split; exact ⟨hc.1, hf, ht⟩; exact ⟨hc, ht, hf⟩
-              | _ => exact ⟨hc, ht, hf⟩
+            | const _ =>
+                dsimp only; split
+                · exact ⟨hc.2, hf, ht⟩
+                · exact ⟨hc, ht, hf⟩
+            | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                cases b with
+                | const _ =>
+                    dsimp only; split
+                    · exact ⟨hc.1, hf, ht⟩
+                    · exact ⟨hc, ht, hf⟩
+                | _ => exact ⟨hc, ht, hf⟩
         | ne =>
             cases a with
-            | const k => dsimp only; split; exact ⟨hc.2, ht, hf⟩; exact ⟨normBin_fresh nextEff .eq (.const k) b trivial hc.2, hf, ht⟩
-            | _ => cases b with
-              | const k => dsimp only; split; exact ⟨hc.1, ht, hf⟩; exact ⟨normBin_fresh nextEff .eq _ (.const k) hc.1 trivial, hf, ht⟩
-              | _ => exact ⟨normBin_fresh nextEff .eq _ _ hc.1 hc.2, hf, ht⟩
+            | const _ =>
+                dsimp only; split
+                · exact ⟨hc.2, ht, hf⟩
+                · exact ⟨normBin_fresh nextEff .eq _ b hc.1 hc.2, hf, ht⟩
+            | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
+                cases b with
+                | const _ =>
+                    dsimp only; split
+                    · exact ⟨hc.1, ht, hf⟩
+                    · exact ⟨normBin_fresh nextEff .eq _ _ hc.1 hc.2, hf, ht⟩
+                | _ => exact ⟨normBin_fresh nextEff .eq _ _ hc.1 hc.2, hf, ht⟩
         | gtS => exact ⟨normBin_fresh nextEff .leS a b hc.1 hc.2, hf, ht⟩
         | geS => exact ⟨normBin_fresh nextEff .ltS a b hc.1 hc.2, hf, ht⟩
         | gtU => exact ⟨normBin_fresh nextEff .leU a b hc.1 hc.2, hf, ht⟩
@@ -4482,148 +5031,246 @@ theorem normSelect_fresh (nextEff : Nat) (c t f : SymExpr)
         | leU => cases a with
           | const k => exact ⟨normBin_fresh nextEff .ltU b (.const k) hc.2 trivial, hf, ht⟩
           | _ => exact ⟨hc, ht, hf⟩
-        | _ => exact ⟨hc, ht, hf⟩
+        | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS
+        | sfSet | sfClr => exact ⟨hc, ht, hf⟩
+    | slot _ | un _ _ | select _ _ _ | eff _ => exact ⟨hc, ht, hf⟩
 
-/-- True when every leaf of a nested `.select` expression is a `.const` (bounds constant distribution cleanly). -/
-private def isConstSelectTree : SymExpr → Bool
-  | .const _ => true
-  | .select _ t f => isConstSelectTree t && isConstSelectTree f
+/-- Recursively distribute `.bin bop _ (.const k)` into constant-leaf `.select` chains (handles `-O2` shift-factored multi-branch `cond`!). -/
+private def pushBinConstR (bop : PureBinOp) (k : Int64) : SymExpr → Option SymExpr
+  | .const ct => some (.const (evalPureBin bop ct k))
+  | .select c t f =>
+      match pushBinConstR bop k t, pushBinConstR bop k f with
+      | some t', some f' => some (normSelect c t' f')
+      | _, _ => none
+  | _ => none
+
+private def pushBinConstL (bop : PureBinOp) (k : Int64) : SymExpr → Option SymExpr
+  | .const ct => some (.const (evalPureBin bop k ct))
+  | .select c t f =>
+      match pushBinConstL bop k t, pushBinConstL bop k f with
+      | some t', some f' => some (normSelect c t' f')
+      | _, _ => none
+  | _ => none
+
+private theorem pushBinConstR_sound (slots effEnv : Nat → Option Int64) (bop : PureBinOp) (k : Int64) :
+    ∀ e r v, pushBinConstR bop k e = some r → evalSym slots effEnv e = some v →
+      evalSym slots effEnv r = some (evalPureBin bop v k)
+  | .const ct, r, v, hp, he => by
+      simp only [pushBinConstR, Option.some.injEq] at hp; subst hp
+      simp only [evalSym, Option.some.injEq] at he; subst he; rfl
+  | .select c t f, r, v, hp, he => by
+      simp only [pushBinConstR] at hp
+      cases hpt : pushBinConstR bop k t with
+      | none => simp [hpt] at hp
+      | some t' =>
+          cases hpf : pushBinConstR bop k f with
+          | none => simp [hpt, hpf] at hp
+          | some f' =>
+              simp only [hpt, hpf, Option.some.injEq] at hp; subst hp
+              simp only [evalSym] at he
+              cases hc : evalSym slots effEnv c with
+              | none => simp [hc] at he
+              | some vc =>
+                  cases ht : evalSym slots effEnv t with
+                  | none => simp [hc, ht] at he
+                  | some vt =>
+                      cases hf : evalSym slots effEnv f with
+                      | none => simp [hc, ht, hf] at he
+                      | some vf =>
+                          simp only [hc, ht, hf, Option.some.injEq] at he; subst he
+                          rw [evalSym_normSelect slots effEnv c t' f' vc (evalPureBin bop vt k) (evalPureBin bop vf k)
+                              hc (pushBinConstR_sound slots effEnv bop k t t' vt hpt ht)
+                              (pushBinConstR_sound slots effEnv bop k f f' vf hpf hf)]
+                          cases (vc != 0) <;> rfl
+  | .slot _, _, _, hp, _ | .eff _, _, _, hp, _ | .un _ _, _, _, hp, _ | .bin _ _ _, _, _, hp, _ => by cases hp
+
+private theorem pushBinConstL_sound (slots effEnv : Nat → Option Int64) (bop : PureBinOp) (k : Int64) :
+    ∀ e r v, pushBinConstL bop k e = some r → evalSym slots effEnv e = some v →
+      evalSym slots effEnv r = some (evalPureBin bop k v)
+  | .const ct, r, v, hp, he => by
+      simp only [pushBinConstL, Option.some.injEq] at hp; subst hp
+      simp only [evalSym, Option.some.injEq] at he; subst he; rfl
+  | .select c t f, r, v, hp, he => by
+      simp only [pushBinConstL] at hp
+      cases hpt : pushBinConstL bop k t with
+      | none => simp [hpt] at hp
+      | some t' =>
+          cases hpf : pushBinConstL bop k f with
+          | none => simp [hpt, hpf] at hp
+          | some f' =>
+              simp only [hpt, hpf, Option.some.injEq] at hp; subst hp
+              simp only [evalSym] at he
+              cases hc : evalSym slots effEnv c with
+              | none => simp [hc] at he
+              | some vc =>
+                  cases ht : evalSym slots effEnv t with
+                  | none => simp [hc, ht] at he
+                  | some vt =>
+                      cases hf : evalSym slots effEnv f with
+                      | none => simp [hc, ht, hf] at he
+                      | some vf =>
+                          simp only [hc, ht, hf, Option.some.injEq] at he; subst he
+                          rw [evalSym_normSelect slots effEnv c t' f' vc (evalPureBin bop k vt) (evalPureBin bop k vf)
+                              hc (pushBinConstL_sound slots effEnv bop k t t' vt hpt ht)
+                              (pushBinConstL_sound slots effEnv bop k f f' vf hpf hf)]
+                          cases (vc != 0) <;> rfl
+  | .slot _, _, _, hp, _ | .eff _, _, _, hp, _ | .un _ _, _, _, hp, _ | .bin _ _ _, _, _, hp, _ => by cases hp
+
+private theorem pushBinConstR_fresh (n : Nat) (bop : PureBinOp) (k : Int64) :
+    ∀ e r, pushBinConstR bop k e = some r → FreshEffs n e → FreshEffs n r
+  | .const _, _, hp, _ => by simp only [pushBinConstR, Option.some.injEq] at hp; subst hp; trivial
+  | .select c t f, r, hp, he => by
+      simp only [pushBinConstR] at hp
+      cases hpt : pushBinConstR bop k t with
+      | none => simp [hpt] at hp
+      | some t' =>
+          cases hpf : pushBinConstR bop k f with
+          | none => simp [hpt, hpf] at hp
+          | some f' =>
+              simp only [hpt, hpf, Option.some.injEq] at hp; subst hp
+              exact normSelect_fresh n c t' f' he.1
+                (pushBinConstR_fresh n bop k t t' hpt he.2.1)
+                (pushBinConstR_fresh n bop k f f' hpf he.2.2)
+  | .slot _, _, hp, _ | .eff _, _, hp, _ | .un _ _, _, hp, _ | .bin _ _ _, _, hp, _ => by cases hp
+
+private theorem pushBinConstL_fresh (n : Nat) (bop : PureBinOp) (k : Int64) :
+    ∀ e r, pushBinConstL bop k e = some r → FreshEffs n e → FreshEffs n r
+  | .const _, _, hp, _ => by simp only [pushBinConstL, Option.some.injEq] at hp; subst hp; trivial
+  | .select c t f, r, hp, he => by
+      simp only [pushBinConstL] at hp
+      cases hpt : pushBinConstL bop k t with
+      | none => simp [hpt] at hp
+      | some t' =>
+          cases hpf : pushBinConstL bop k f with
+          | none => simp [hpt, hpf] at hp
+          | some f' =>
+              simp only [hpt, hpf, Option.some.injEq] at hp; subst hp
+              exact normSelect_fresh n c t' f' he.1
+                (pushBinConstL_fresh n bop k t t' hpt he.2.1)
+                (pushBinConstL_fresh n bop k f f' hpf he.2.2)
+  | .slot _, _, hp, _ | .eff _, _, hp, _ | .un _ _, _, hp, _ | .bin _ _ _, _, hp, _ => by cases hp
+
+private def isBoolCmpOp : PureBinOp → Bool
+  | .eq | .ne | .ltS | .leS | .gtS | .geS | .ltU | .leU | .gtU | .geU | .sfSet | .sfClr => true
   | _ => false
 
-/-- Push a constant binary operation `(e <bop> k)` recursively down into a constant-leaf `.select` tree. -/
-private def pushBinSelectR (bop : PureBinOp) (k : Int64) : SymExpr → SymExpr
-  | .const ct => .const (evalPureBin bop ct k)
-  | .select c t f => normSelect c (pushBinSelectR bop k t) (pushBinSelectR bop k f)
-  | e => .bin bop e (.const k)
-
-/-- Push a constant binary operation `(k <bop> e)` recursively down into a constant-leaf `.select` tree. -/
-private def pushBinSelectL (bop : PureBinOp) (k : Int64) : SymExpr → SymExpr
-  | .const ct => .const (evalPureBin bop k ct)
-  | .select c t f => normSelect c (pushBinSelectL bop k t) (pushBinSelectL bop k f)
-  | e => .bin bop (.const k) e
-
-private theorem evalSym_pushBinSelectR (slots effEnv : Nat → Option Int64) (bop : PureBinOp) (k : Int64)
-    (e : SymExpr) (ve : Int64) (he : evalSym slots effEnv e = some ve) :
-    evalSym slots effEnv (pushBinSelectR bop k e) = some (evalPureBin bop ve k) := by
-  induction e generalizing ve with
-  | const ct => simp [evalSym] at he; subst he; rfl
-  | select c t f _ ihT ihF =>
-      simp only [evalSym] at he
-      cases hc : evalSym slots effEnv c with
-      | none => simp [hc] at he
-      | some vc =>
-          cases ht : evalSym slots effEnv t with
-          | none => simp [hc, ht] at he
-          | some vt =>
-              cases hf : evalSym slots effEnv f with
-              | none => simp [hc, ht, hf] at he
-              | some vf =>
-                  simp only [hc, ht, hf, Option.some.injEq] at he; subst he
-                  simp only [pushBinSelectR]
-                  rw [evalSym_normSelect slots effEnv c _ _ vc _ _ hc (ihT vt ht) (ihF vf hf)]
-                  cases (vc != 0) <;> rfl
-  | slot _ | eff _ | un _ _ | bin _ _ _ =>
-      change evalSym slots effEnv (.bin bop _ (.const k)) = _; rw [evalSym, he]; rfl
-
-private theorem evalSym_pushBinSelectL (slots effEnv : Nat → Option Int64) (bop : PureBinOp) (k : Int64)
-    (e : SymExpr) (ve : Int64) (he : evalSym slots effEnv e = some ve) :
-    evalSym slots effEnv (pushBinSelectL bop k e) = some (evalPureBin bop k ve) := by
-  induction e generalizing ve with
-  | const ct => simp [evalSym] at he; subst he; rfl
-  | select c t f _ ihT ihF =>
-      simp only [evalSym] at he
-      cases hc : evalSym slots effEnv c with
-      | none => simp [hc] at he
-      | some vc =>
-          cases ht : evalSym slots effEnv t with
-          | none => simp [hc, ht] at he
-          | some vt =>
-              cases hf : evalSym slots effEnv f with
-              | none => simp [hc, ht, hf] at he
-              | some vf =>
-                  simp only [hc, ht, hf, Option.some.injEq] at he; subst he
-                  simp only [pushBinSelectL]
-                  rw [evalSym_normSelect slots effEnv c _ _ vc _ _ hc (ihT vt ht) (ihF vf hf)]
-                  cases (vc != 0) <;> rfl
-  | slot _ | eff _ | un _ _ | bin _ _ _ =>
-      change evalSym slots effEnv (.bin bop (.const k) _) = _; rw [evalSym, he]; rfl
-
-private theorem pushBinSelectR_fresh (n : Nat) (bop : PureBinOp) (k : Int64) (e : SymExpr) (he : FreshEffs n e) :
-    FreshEffs n (pushBinSelectR bop k e) := by
-  induction e with
-  | const _ => trivial
-  | select c t f _ ihT ihF => exact normSelect_fresh n c _ _ he.1 (ihT he.2.1) (ihF he.2.2)
-  | slot _ | eff _ | un _ _ | bin _ _ _ => exact ⟨he, trivial⟩
-
-private theorem pushBinSelectL_fresh (n : Nat) (bop : PureBinOp) (k : Int64) (e : SymExpr) (he : FreshEffs n e) :
-    FreshEffs n (pushBinSelectL bop k e) := by
-  induction e with
-  | const _ => trivial
-  | select c t f _ ihT ihF => exact normSelect_fresh n c _ _ he.1 (ihT he.2.1) (ihF he.2.2)
-  | slot _ | eff _ | un _ _ | bin _ _ _ => exact ⟨trivial, he⟩
+private theorem evalPureBin_bool01 (op : PureBinOp) (h : isBoolCmpOp op = true) (a b : Int64) :
+    evalPureBin op a b = 0 ∨ evalPureBin op a b = 1 := by
+  cases op <;> simp [isBoolCmpOp] at h
+  all_goals simp only [evalPureBin, tvEq64, tvNe64, tvLtS64, tvLeS64, tvGtS64, tvGeS64,
+    tvLtU64, tvLeU64, tvGtU64, tvGeU64, tvSfSet64, tvSfClr64]
+  all_goals split
+  all_goals first | exact Or.inr rfl | exact Or.inl rfl
 
 /-- Fact-backed algebraic simplification (covers `(x >>> 3) * (c <<< 3) = x * c`, `((x >> sh) & -8) * k = (x >> (sh+3)) * (k << 3)`,
-    `x & 7 = 0`, `x & -8 = x`, constant distribution over nested constant-leaf `select` trees, and sound bitmask-shift upper bounds!). -/
+    `x & 7 = 0`, `x & -8 = x`, recursive constant distribution over `select` chains, `k * cmp -> select cmp k 0`,
+    and sound bitmask-shift upper bounds `((x & m) >>> sh) <u c`!). -/
 private def normSelectPush (e : SymExpr) : SymExpr :=
   match e with
   | .bin bop (.select c t f) (.const k) =>
-      if isConstSelectTree (.select c t f) then pushBinSelectR bop k (.select c t f) else e
+      match pushBinConstR bop k (.select c t f) with
+      | some r => r
+      | none => e
   | .bin bop (.const k) (.select c t f) =>
-      if isConstSelectTree (.select c t f) then pushBinSelectL bop k (.select c t f) else e
+      match pushBinConstL bop k (.select c t f) with
+      | some r => r
+      | none => e
+  | .bin .mul (.const k) (.bin cmp a b) =>
+      if isBoolCmpOp cmp then normSelect (.bin cmp a b) (.const k) (.const 0) else e
+  | .bin .mul (.bin cmp a b) (.const k) =>
+      if isBoolCmpOp cmp then normSelect (.bin cmp a b) (.const k) (.const 0) else e
   | _ => e
 
 private theorem evalSym_normSelectPush (slots effEnv : Nat → Option Int64) (e : SymExpr) (v : Int64)
     (he : evalSym slots effEnv e = some v) :
     evalSym slots effEnv (normSelectPush e) = some v := by
-  cases e with
-  | bin bop a b =>
-      cases a with
-      | select c t f =>
-          cases b with
-          | const k =>
-              simp only [normSelectPush]
-              split
-              · simp only [evalSym] at he
-                cases hs : evalSym slots effEnv (.select c t f) with
-                | none => simp [evalSym] at hs; simp [hs] at he
-                | some vs =>
-                    simp only [evalSym] at hs
-                    rw [hs] at he; simp only [Option.some.injEq] at he; subst he
-                    exact evalSym_pushBinSelectR slots effEnv bop k (.select c t f) vs (by simpa [evalSym] using hs)
-              · exact he
-          | _ => exact he
-      | const k =>
-          cases b with
-          | select c t f =>
-              simp only [normSelectPush]
-              split
-              · simp only [evalSym] at he
-                cases hs : evalSym slots effEnv (.select c t f) with
-                | none => simp [evalSym] at hs; simp [hs] at he
-                | some vs =>
-                    simp only [evalSym] at hs
-                    rw [hs] at he; simp only [Option.some.injEq] at he; subst he
-                    exact evalSym_pushBinSelectL slots effEnv bop k (.select c t f) vs (by simpa [evalSym] using hs)
-              · exact he
-          | _ => exact he
-      | _ => exact he
-  | _ => exact he
+  have hMulBoolL : ∀ (k b : Int64), (b = 0 ∨ b = 1) → (if b != 0 then k else 0) = tvMul64 k b := by
+    intro k b hb; rcases hb with rfl | rfl
+    · apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq; simp [tvMul64]
+    · apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq
+      change k.toBitVec.toNat = (k.toBitVec.toNat * 1) % 2^64
+      have := k.toBitVec.isLt; rw [Nat.mul_one, Nat.mod_eq_of_lt this]
+  have hMulBoolR : ∀ (k b : Int64), (b = 0 ∨ b = 1) → (if b != 0 then k else 0) = tvMul64 b k := by
+    intro k b hb; rw [hMulBoolL k b hb]; exact Int64.mul_comm k b
+  unfold normSelectPush
+  split
+  · rename_i bop c t f k
+    cases hp : pushBinConstR bop k (.select c t f) with
+    | none => exact he
+    | some r =>
+        simp only [evalSym] at he
+        cases hs : evalSym slots effEnv (.select c t f) with
+        | none => simp [evalSym] at hs; simp [hs] at he
+        | some vs =>
+            have hs' : (match evalSym slots effEnv c, evalSym slots effEnv t, evalSym slots effEnv f with
+              | some vc, some vt, some vf => some (if vc != 0 then vt else vf)
+              | _, _, _ => none) = some vs := hs
+            rw [hs'] at he; simp only [Option.some.injEq] at he; subst he
+            exact pushBinConstR_sound slots effEnv bop k (.select c t f) r vs hp hs
+  · rename_i bop k c t f
+    cases hp : pushBinConstL bop k (.select c t f) with
+    | none => exact he
+    | some r =>
+        simp only [evalSym] at he
+        cases hs : evalSym slots effEnv (.select c t f) with
+        | none => simp [evalSym] at hs; simp [hs] at he
+        | some vs =>
+            have hs' : (match evalSym slots effEnv c, evalSym slots effEnv t, evalSym slots effEnv f with
+              | some vc, some vt, some vf => some (if vc != 0 then vt else vf)
+              | _, _, _ => none) = some vs := hs
+            rw [hs'] at he; simp only [Option.some.injEq] at he; subst he
+            exact pushBinConstL_sound slots effEnv bop k (.select c t f) r vs hp hs
+  · rename_i k cmp a b
+    split
+    · rename_i hcmp
+      simp only [evalSym] at he
+      cases ha : evalSym slots effEnv a with
+      | none => simp [ha] at he
+      | some va =>
+          cases hb : evalSym slots effEnv b with
+          | none => simp [ha, hb] at he
+          | some vb =>
+              simp only [ha, hb, Option.some.injEq] at he; subst he
+              have hc : evalSym slots effEnv (.bin cmp a b) = some (evalPureBin cmp va vb) := by simp [evalSym, ha, hb]
+              rw [evalSym_normSelect slots effEnv (.bin cmp a b) (.const k) (.const 0) _ k 0 hc rfl rfl]
+              exact congrArg some (hMulBoolL k _ (evalPureBin_bool01 cmp hcmp va vb))
+    · exact he
+  · rename_i cmp a b k
+    split
+    · rename_i hcmp
+      simp only [evalSym] at he
+      cases ha : evalSym slots effEnv a with
+      | none => simp [ha] at he
+      | some va =>
+          cases hb : evalSym slots effEnv b with
+          | none => simp [ha, hb] at he
+          | some vb =>
+              simp only [ha, hb, Option.some.injEq] at he; subst he
+              have hc : evalSym slots effEnv (.bin cmp a b) = some (evalPureBin cmp va vb) := by simp [evalSym, ha, hb]
+              rw [evalSym_normSelect slots effEnv (.bin cmp a b) (.const k) (.const 0) _ k 0 hc rfl rfl]
+              exact congrArg some (hMulBoolR k _ (evalPureBin_bool01 cmp hcmp va vb))
+    · exact he
+  · exact he
 
 private theorem normSelectPush_fresh (k : Nat) (e : SymExpr) (he : FreshEffs k e) :
     FreshEffs k (normSelectPush e) := by
-  cases e with
-  | bin bop a b =>
-      cases a with
-      | select c t f =>
-          cases b with
-          | const _ => simp only [normSelectPush]; split; exact pushBinSelectR_fresh k _ _ _ he.1; exact he
-          | _ => exact he
-      | const _ =>
-          cases b with
-          | select c t f => simp only [normSelectPush]; split; exact pushBinSelectL_fresh k _ _ _ he.2; exact he
-          | _ => exact he
-      | _ => exact he
-  | _ => exact he
+  unfold normSelectPush
+  split
+  · rename_i bop c t f ck
+    cases hp : pushBinConstR bop ck (.select c t f) with
+    | none => exact he
+    | some r => exact pushBinConstR_fresh k bop ck (.select c t f) r hp he.1
+  · rename_i bop ck c t f
+    cases hp : pushBinConstL bop ck (.select c t f) with
+    | none => exact he
+    | some r => exact pushBinConstL_fresh k bop ck (.select c t f) r hp he.2
+  · split
+    · exact normSelect_fresh k _ (.const _) (.const 0) he.2 trivial trivial
+    · exact he
+  · split
+    · exact normSelect_fresh k _ (.const _) (.const 0) he.1 trivial trivial
+    · exact he
+  · exact he
 
 private def normBinFactsCore (facts : List SymExpr) (op : PureBinOp) (a b : SymExpr) : SymExpr :=
   let e := normBin op a b
@@ -5128,6 +5775,8 @@ def symEffEq : SymEff → SymEff → Bool
   | .store a1 v1 w1, .store a2 v2 w2 => symExprEq a1 a2 && symExprEq v1 v2 && w1 == w2
   | .call c1 as1, .call c2 as2 => c1 == c2 && symExprListEq as1 as2
   | .callRt c1 as1, .callRt c2 as2 => c1 == c2 && symExprListEq as1 as2
+  | .tvecLen s1 v1 k1, .tvecLen s2 v2 k2 => s1 == s2 && symExprEq v1 v2 && k1 == k2
+  | .i64Clz v1, .i64Clz v2 => symExprEq v1 v2
   | .printI64 a1, .printI64 a2 => symExprEq a1 a2
   | .allocFresh a1, .allocFresh a2 => symExprEq a1 a2
   | .reuseInPlace a1 b1, .reuseInPlace a2 b2 => symExprEq a1 a2 && symExprEq b1 b2
@@ -5140,6 +5789,7 @@ private theorem symEffEq_eq (a b : SymEff) (h : symEffEq a b = true) : a = b := 
     | (simp only [symEffEq, Bool.and_eq_true, beq_iff_eq] at h
        try rw [symExprEq_eq _ _ h.1, symExprEq_eq _ _ h.2]
        try rw [symExprEq_eq _ _ h.1.1, symExprEq_eq _ _ h.1.2, h.2]
+       try rw [h.1.1, symExprEq_eq _ _ h.1.2, h.2]
        try rw [symExprEq_eq _ _ h.1, h.2]
        try rw [h.1, symExprListEq_eq _ _ h.2]
        try rw [symExprEq_eq _ _ h])
@@ -5307,6 +5957,26 @@ def evalSymTree
           | some argVals =>
               let rv := rtCallStepVal sym argVals st.rtSeq
               evalSymTree onCall onCut slots (effIdx + 1) (setEff rv) next { st with rtSeq := st.rtSeq + 1 } fuel
+      | .tvecLen sym ev stCode =>
+          match evalSym slots effEnv ev with
+          | some vv =>
+              if tvAnd64 vv 7 == 5 && tvAnd64 (memReadBytes st.mem (vv + (-5)) 8) 248 == Int64.ofNat stCode then
+                let rv := tvShl64 (memReadBytes st.mem (vv + 3) 8) 3
+                evalSymTree onCall onCut slots (effIdx + 1) (setEff rv) next st fuel
+              else
+                let rv := rtCallStepVal sym [vv] st.rtSeq
+                evalSymTree onCall onCut slots (effIdx + 1) (setEff rv) next { st with rtSeq := st.rtSeq + 1 } fuel
+          | none => .done .ub
+      | .i64Clz ev =>
+          match evalSym slots effEnv ev with
+          | some vv =>
+              if tvAnd64 vv 7 == 0 then
+                let rv := tvShl64 (tvClz64 (tvShrS64 vv 3)) 3
+                evalSymTree onCall onCut slots (effIdx + 1) (setEff rv) next st fuel
+              else
+                let rv := rtCallStepVal "rt_b_i64_clz" [vv] st.rtSeq
+                evalSymTree onCall onCut slots (effIdx + 1) (setEff rv) next { st with rtSeq := st.rtSeq + 1 } fuel
+          | none => .done .ub
       | .printI64 ev =>
           match evalSym slots effEnv ev with
           | some vv =>
@@ -5507,7 +6177,7 @@ theorem evalSymTree_normIte
                       · have h2 : c.toUInt64 ≤ vb.toUInt64 := Nat.le_of_not_lt h
                         simp [h, h2]
                   | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ => rfl
-              | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS => rfl
+              | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS | sfSet | sfClr => rfl
 
 /-- Universal fuel monotonicity for `evalSymTree` given monotonic `(onCall, onCut)`. -/
 theorem evalSymTree_mono
@@ -5613,6 +6283,20 @@ theorem evalSymTree_mono
           cases ha : eargs.mapM (evalSym slots effEnv) <;> simp only [ha] at h ⊢
           · exact h
           · exact ih slots _ (effIdx + 1) _ o f1 f2 hle h
+      | tvecLen sym ev stCode =>
+          simp only [evalSymTree] at h ⊢
+          cases ha : evalSym slots effEnv ev <;> simp only [ha] at h ⊢
+          · exact h
+          · split at h
+            · rename_i hcnd; simp only [hcnd, ite_true]; exact ih slots _ (effIdx + 1) _ o f1 f2 hle h
+            · rename_i hcnd; simp only [hcnd]; exact ih slots _ (effIdx + 1) _ o f1 f2 hle h
+      | i64Clz ev =>
+          simp only [evalSymTree] at h ⊢
+          cases ha : evalSym slots effEnv ev <;> simp only [ha] at h ⊢
+          · exact h
+          · split at h
+            · rename_i hcnd; simp only [hcnd, ite_true]; exact ih slots _ (effIdx + 1) _ o f1 f2 hle h
+            · rename_i hcnd; simp only [hcnd]; exact ih slots _ (effIdx + 1) _ o f1 f2 hle h
       | printI64 ev | allocFresh ev | reuseInPlace ev _ =>
           simp only [evalSymTree] at h ⊢
           cases ha : evalSym slots effEnv ev <;> simp only [ha] at h ⊢
@@ -5812,6 +6496,32 @@ theorem evalSymTree_sim
               simp only [ha] at h
               obtain ⟨f2, hf2⟩ := ih slots _ (effIdx + 1) _ o f1 hCall hCut h
               exact ⟨f2, by simp only [evalSymTree, ha]; exact hf2⟩
+      | tvecLen sym ev stCode =>
+          simp only [evalSymTree] at h
+          cases ha : evalSym slots effEnv ev with
+          | none => simp only [ha] at h; exact ⟨0, by simp only [evalSymTree, ha]; exact h⟩
+          | some vv =>
+              simp only [ha] at h
+              split at h
+              · rename_i hcnd
+                obtain ⟨f2, hf2⟩ := ih slots _ (effIdx + 1) _ o f1 hCall hCut h
+                exact ⟨f2, by simp only [evalSymTree, ha, hcnd, ite_true]; exact hf2⟩
+              · rename_i hcnd
+                obtain ⟨f2, hf2⟩ := ih slots _ (effIdx + 1) _ o f1 hCall hCut h
+                exact ⟨f2, by simp only [evalSymTree, ha, hcnd]; exact hf2⟩
+      | i64Clz ev =>
+          simp only [evalSymTree] at h
+          cases ha : evalSym slots effEnv ev with
+          | none => simp only [ha] at h; exact ⟨0, by simp only [evalSymTree, ha]; exact h⟩
+          | some vv =>
+              simp only [ha] at h
+              split at h
+              · rename_i hcnd
+                obtain ⟨f2, hf2⟩ := ih slots _ (effIdx + 1) _ o f1 hCall hCut h
+                exact ⟨f2, by simp only [evalSymTree, ha, hcnd, ite_true]; exact hf2⟩
+              · rename_i hcnd
+                obtain ⟨f2, hf2⟩ := ih slots _ (effIdx + 1) _ o f1 hCall hCut h
+                exact ⟨f2, by simp only [evalSymTree, ha, hcnd]; exact hf2⟩
       | printI64 ev | allocFresh ev | reuseInPlace ev _ =>
           simp only [evalSymTree] at h
           cases ha : evalSym slots effEnv ev with
@@ -6252,7 +6962,7 @@ private theorem pureTreeDef_of_normIte_taken {slots effEnv : Nat → Option Int6
                               simp [h, h2]) hb htaken
                   | slot _ | eff _ | un _ _ | bin _ _ _ | select _ _ _ =>
                       exact hItePos _ _ t f (by unfold evalSym; rw [ha, hbv]) rfl hb htaken
-              | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS =>
+              | add | sub | mul | mulh | bitAnd | bitOr | bitXor | shl | shrU | shrS | sfSet | sfClr =>
                   exact hItePos _ _ t f (by simp [evalSym, ha, hbv]) rfl hb htaken
 
 /-- Substitute `calleeTree` directly inside `symExecAirTree` on inlined `.call` (0 sorry!). -/
@@ -6481,6 +7191,13 @@ def symExecAirPureInsts (m : NatMap SymExpr) (facts : List SymExpr) : List AirIn
           match m.find? c, m.find? t, m.find? f with
           | some ec, some et, some ef => symExecAirPureInsts (m.insert ins.dst (normSelect ec et ef)) facts rest
           | _, _, _ => none
+      | .isTag v tag =>
+          if tag ≥ 8 then none
+          else match m.find? v with
+          | some ev =>
+              let r := normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const (Int64.ofNat tag))
+              symExecAirPureInsts (m.insert ins.dst r) facts rest
+          | none => none
       | .nop => symExecAirPureInsts m facts rest
       | _ => none
 
@@ -6587,10 +7304,48 @@ private theorem symExecAirPureInsts_sound (mod : AirMod) (fn : AirFn)
                       have hfr' := mapFresh_insert nextEff m hfr dst _ (normSelect_fresh nextEff ec et ef (hfr c ec hc) (hfr t et ht) (hfr f ef hf))
                       obtain ⟨env', h1, h2, h3, h4⟩ := ih _ m' _ hag' hfr' (hKeep (if vc != 0 then vt else vf)) hdisj'.2 h
                       exact ⟨env', h1, h2, h3, fun term st fuel => by rw [evalAirInsts]; dsimp only; rw [hcv, htv, hfv]; exact h4 term st fuel⟩
+      | isTag v tag =>
+          dsimp only [symExecAirPureInsts] at h
+          by_cases hge8 : tag ≥ 8
+          · simp [hge8] at h
+          · simp only [hge8, ite_false] at h
+            cases hv : m.find? v with
+            | none => rw [hv] at h; cases h
+            | some ev =>
+                rw [hv] at h; dsimp only at h
+                obtain ⟨vv, hve, hvv⟩ := hag v ev hv
+                let rSym := normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const (Int64.ofNat tag))
+                let rVal : Int64 := if (vv.toUInt64 &&& 7).toNat == tag then 1 else 0
+                have hEq7 : tvEq64 (tvAnd64 vv 7) (Int64.ofNat tag) = rVal := by
+                  have hlt8 : tag < 8 := by omega
+                  have h2 : (Int64.ofNat tag).toUInt64.toNat = tag := by
+                    change tag % 18446744073709551616 = tag; omega
+                  have h7 : (tvAnd64 vv 7 == Int64.ofNat tag) = ((vv.toUInt64 &&& 7).toNat == tag) := by
+                    simp only [tvAnd64, BEq.beq]
+                    have h1 : (vv &&& 7).toUInt64 = (vv.toUInt64 &&& 7) := rfl
+                    by_cases heq : (vv &&& 7) = Int64.ofNat tag
+                    · have : (vv.toUInt64 &&& 7).toNat = tag := by rw [← h1, heq]; exact h2
+                      simp [heq, this]
+                    · have : (vv.toUInt64 &&& 7).toNat ≠ tag := by
+                        intro he2; apply heq; apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq
+                        change (vv.toUInt64 &&& 7).toNat = (Int64.ofNat tag).toUInt64.toNat; rw [he2, h2]
+                      simp [heq]; exact this
+                  simp only [tvEq64, rVal, h7]
+                have hev : evalSym slots effEnv rSym = some rVal := by
+                  rw [← hEq7]
+                  exact evalSym_normBinFacts slots effEnv facts hfa .eq _ (.const (Int64.ofNat tag)) (tvAnd64 vv 7) (Int64.ofNat tag)
+                    (evalSym_normBinFacts slots effEnv facts hfa .bitAnd ev (.const 7) vv 7 hve rfl) rfl
+                have hfrR : FreshEffs nextEff rSym :=
+                  normBinFacts_fresh nextEff facts .eq _ (.const (Int64.ofNat tag))
+                    (normBinFacts_fresh nextEff facts .bitAnd ev (.const 7) (hfr v ev hv) trivial) trivial
+                have hag' := symAgrees_insert slots effEnv m env hag dst rSym rVal hev
+                have hfr' := mapFresh_insert nextEff m hfr dst rSym hfrR
+                obtain ⟨env', h1, h2, h3, h4⟩ := ih _ m' _ hag' hfr' (hKeep rVal) hdisj'.2 h
+                exact ⟨env', h1, h2, h3, fun term st fuel => by rw [evalAirInsts]; dsimp only; rw [hvv]; exact h4 term st fuel⟩
       | nop =>
           obtain ⟨env', h1, h2, h3, h4⟩ := ih m m' env hag hfr hbase hdisj'.2 h
           exact ⟨env', h1, h2, h3, fun term st fuel => by rw [evalAirInsts]; exact h4 term st fuel⟩
-      | divS _ _ | remS _ _ | checkBounds _ _ | checkTag _ _ | load _ _ _ | loadx _ _ _ _ _
+      | divS _ _ | remS _ _ | checkBounds _ _ | checkTag _ _ | checkSubtag _ _ | isSubtag _ _ | load _ _ _ | loadx _ _ _ _ _
       | store _ _ _ _ | call _ _ | callRt _ _ | strByte _ _ _ | callIndirect _ _ | rawPtrEq _ _
       | printI64 _ | allocFresh _ | reuseInPlace _ _ =>
           cases h
@@ -6902,7 +7657,7 @@ private theorem symExecAirRoArm_sound (mod : AirMod) (fn : AirFn)
           dsimp only [symExecAirRoArm] at h
           obtain ⟨rv, env', h1, h2, h3, h4⟩ := ih m nextEff effEnv env arm hag hfr hfrB hfa hff hbase hdisj.2 h st
           exact ⟨rv, env', h1, h2, h3, fun term fuel => by rw [evalAirInsts]; exact h4 term fuel⟩
-      | divS _ _ | remS _ _ | checkBounds _ _ | checkTag _ _ | store _ _ _ _ | call _ _ | callRt _ _
+      | divS _ _ | remS _ _ | checkBounds _ _ | checkTag _ _ | checkSubtag _ _ | isTag _ _ | isSubtag _ _ | store _ _ _ _ | call _ _ | callRt _ _
       | callIndirect _ _ | rawPtrEq _ _ | printI64 _ | allocFresh _ | reuseInPlace _ _ =>
           cases h
 
@@ -7332,6 +8087,38 @@ def symExecAirInstsAux (mod : AirMod) (fn : AirFn) (fnMap : TvStrMap AirFn) (blk
               (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst ev) facts' nextEff rest term).map
                 (fun cont => normIte cond cont (.trap .tagFail))
           | none => none
+      | .checkSubtag v subtag =>
+          -- Exact tag-5 + header-subtag check matching lowered AIR-L (`i32-vec` = 184, `i64-vec` = 136, etc.) bit-for-bit!
+          if subtag ≥ 256 then none
+          else match m.find? v with
+          | some ev =>
+              let cTag := normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const 5)
+              let addr := normBinFacts facts .add ev (.const (-5))
+              let cSub := normBinFacts facts .eq (normBinFacts facts .bitAnd (.eff nextEff) (.const 248)) (.const (Int64.ofNat subtag))
+              (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst ev) facts (nextEff + 1) rest term).map
+                (fun cont => normIte cTag (.eff (.load addr 8) (normIte cSub cont (.trap .tagFail))) (.trap .tagFail))
+          | none => none
+      | .isTag v tag =>
+          if tag ≥ 8 then none
+          else match m.find? v with
+          | some ev =>
+              let r := normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const (Int64.ofNat tag))
+              symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst r) facts nextEff rest term
+          | none => none
+      | .isSubtag v subtag =>
+          if subtag ≥ 256 then none
+          else match m.find? v with
+          | some ev =>
+              let cTag := normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const 5)
+              if symExprEq cTag (.const 0) then
+                symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.const 0)) facts nextEff rest term
+              else
+                let addr := normBinFacts facts .add ev (.const (-5))
+                let cSub := normBinFacts facts .eq (normBinFacts facts .bitAnd (.eff nextEff) (.const 248)) (.const (Int64.ofNat subtag))
+                let lhs := normIte cTag (.eff (.load addr 8) (.ret [cSub])) (.ret [.const 0])
+                (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map
+                  (.letJoin lhs)
+          | none => none
       | .load base off width =>
           match m.find? base with
           | some eb =>
@@ -7379,24 +8166,42 @@ def symExecAirInstsAux (mod : AirMod) (fn : AirFn) (fnMap : TvStrMap AirFn) (blk
       | .callRt sym args =>
           match symLookupList m args with
           | some eargs =>
-              match sym, eargs with
-              | "rt_b_len", [es] =>
-                  let cond := normBinFacts facts .eq (normBinFacts facts .bitAnd es (.const 7)) (.const 2)
-                  let addr := normBinFacts facts .add es (.const 6)
-                  let vLen := normBinFacts facts .shl (.eff nextEff) (.const 3)
-                  match cond with
-                  | .const 1 =>
-                      (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst vLen) facts (nextEff + 1) rest term).map
-                        (.eff (.load addr 8))
-                  | .const 0 =>
-                      (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map
-                        (.eff (.callRt sym eargs))
-                  | _ =>
-                      match symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst vLen) facts (nextEff + 1) rest term,
-                            symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
-                      | some cL, some cR => some (normIte cond (.eff (.load addr 8) cL) (.eff (.callRt sym eargs) cR))
-                      | _, _ => none
-              | _, _ =>
+              match eargs with
+              | [es] =>
+                  if sym == "rt_b_len" then
+                    let cond := normBinFacts facts .eq (normBinFacts facts .bitAnd es (.const 7)) (.const 2)
+                    let addr := normBinFacts facts .add es (.const 6)
+                    let vLen := normBinFacts facts .shl (.eff nextEff) (.const 3)
+                    match cond with
+                    | .const 1 =>
+                        (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst vLen) facts (nextEff + 1) rest term).map
+                          (.eff (.load addr 8))
+                    | .const 0 =>
+                        (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map
+                          (.eff (.callRt sym eargs))
+                    | _ =>
+                        match symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst vLen) facts (nextEff + 1) rest term,
+                              symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
+                        | some cL, some cR => some (normIte cond (.eff (.load addr 8) cL) (.eff (.callRt sym eargs) cR))
+                        | _, _ => none
+                  else if sym == "rt_b_i64_clz" then
+                    let cond := normBinFacts facts .eq (normBinFacts facts .bitAnd es (.const 7)) (.const 0)
+                    let vClz := normBinFacts facts .shl (normUn .clz (normBinFacts facts .shrS es (.const 3))) (.const 3)
+                    match cond with
+                    | .const 1 =>
+                        symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst vClz) facts nextEff rest term
+                    | _ =>
+                        (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map
+                          (.eff (.i64Clz es))
+                  else
+                    match tvecLenSubtag? sym with
+                    | some stCode =>
+                        (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map
+                          (.eff (.tvecLen sym es stCode))
+                    | none =>
+                        (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map
+                          (.eff (.callRt sym eargs))
+              | _ =>
                   (symExecAirInstsAux mod fn fnMap blkMap cuts inlineFns recDepth (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map
                     (.eff (.callRt sym eargs))
           | none => none
@@ -8329,6 +9134,297 @@ theorem symExecAirTree_sound
                               simp only [evalSymTree, hcond, hcnz, ite_true] at h2
                               obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
                               exact ⟨f1, by simp only [evalAirInsts, hop, hvv, hbad, Bool.false_eq_true, ite_false]; exact hf1⟩
+          | checkSubtag v subtag =>
+              simp only [hop, symExecAirInstsAux_eq] at hsym
+              by_cases hge256 : subtag ≥ 256
+              · simp [hge256] at hsym
+              · simp only [hge256, ite_false] at hsym
+                have hlt256 : subtag < 256 := by omega
+                cases hv : m.find? v with
+                | none => simp [hv] at hsym
+                | some ev =>
+                    simp only [hv] at hsym
+                    cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst ev) facts (nextEff + 1) rest term with
+                    | none => simp only [hcont, Option.map_none] at hsym; cases hsym
+                    | some cont =>
+                        simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
+                        obtain ⟨vv, hve, hvv⟩ := hag v ev hv
+                        let cTag := normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const 5)
+                        let addr := normBinFacts facts .add ev (.const (-5))
+                        let cSub := normBinFacts facts .eq (normBinFacts facts .bitAnd (.eff nextEff) (.const 248)) (.const (Int64.ofNat subtag))
+                        have hcTag : evalSym slots effEnv cTag = some (tvEq64 (tvAnd64 vv 7) 5) :=
+                          evalSym_normBinFacts slots effEnv facts hfa .eq _ (.const 5) (tvAnd64 vv 7) 5
+                            (evalSym_normBinFacts slots effEnv facts hfa .bitAnd ev (.const 7) vv 7 hve rfl) rfl
+                        have hAddr : evalSym slots effEnv (normBinFacts facts .add ev (.const (-5))) = some (vv + (-5)) := by
+                          simpa [evalPureBin, tvAdd64] using evalSym_normBinFacts slots effEnv facts hfa .add ev (.const (-5)) vv (-5) hve rfl
+                        have hAndEq : ∀ (x msk : Int64) (k : Nat), k < 18446744073709551616 →
+                            (tvAnd64 x msk == Int64.ofNat k) = ((x.toUInt64 &&& msk.toUInt64).toNat == k) := by
+                          intro x msk k hk
+                          have h1 : (x &&& msk).toUInt64 = (x.toUInt64 &&& msk.toUInt64) := rfl
+                          have h2 : (Int64.ofNat k).toUInt64.toNat = k := by
+                            change k % 18446744073709551616 = k; omega
+                          simp only [tvAnd64, BEq.beq]
+                          by_cases heq : (x &&& msk) = Int64.ofNat k
+                          · have : (x.toUInt64 &&& msk.toUInt64).toNat = k := by rw [← h1, heq]; exact h2
+                            simp [heq, this]
+                          · have : (x.toUInt64 &&& msk.toUInt64).toNat ≠ k := by
+                              intro he2; apply heq; apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq
+                              change (x.toUInt64 &&& msk.toUInt64).toNat = (Int64.ofNat k).toUInt64.toNat; rw [he2, h2]
+                            simp [heq]; exact this
+                        have hTagIff : (tvEq64 (tvAnd64 vv 7) 5 != 0) = !((vv.toUInt64 &&& 7).toNat != 5) := by
+                          have h5 : (tvAnd64 vv 7 == (5 : Int64)) = ((vv.toUInt64 &&& 7).toNat == 5) :=
+                            hAndEq vv 7 5 (by decide)
+                          simp only [tvEq64, h5]
+                          cases h8 : ((vv.toUInt64 &&& 7).toNat == 5)
+                          · simp only [bne, h8, Bool.false_eq_true, ite_false, Bool.not_false]; decide
+                          · simp only [bne, h8, ite_true, Bool.not_true]; decide
+                        cases hbad5 : ((vv.toUInt64 &&& 7).toNat != 5) with
+                        | true =>
+                            have hcnz : (tvEq64 (tvAnd64 vv 7) 5 != 0) = false := by rw [hTagIff, hbad5]; rfl
+                            refine ⟨fun onCall onCut _ _ => ⟨?_, ?_⟩, fun ct hbi =>
+                              pureTreeDef_of_normIte_taken hcTag (by simp only [hcnz, Bool.false_eq_true, ite_false]; intro _ _; trivial) ct hbi⟩
+                            · intro o f1 _ _ h1
+                              simp only [evalAirInsts, hop, hvv, hbad5, ite_true] at h1
+                              refine ⟨0, ?_⟩
+                              rw [evalSymTree_normIte onCall onCut slots nextEff effEnv cTag _ hcTag]
+                              simp only [evalSymTree, hcTag, hcnz, Bool.false_eq_true, ite_false]; exact h1
+                            · intro o f2 _ _ h2
+                              rw [evalSymTree_normIte onCall onCut slots nextEff effEnv cTag _ hcTag] at h2
+                              simp only [evalSymTree, hcTag, hcnz, Bool.false_eq_true, ite_false] at h2
+                              exact ⟨0, by simp only [evalAirInsts, hop, hvv, hbad5, ite_true]; exact h2⟩
+                        | false =>
+                            have hcnz : (tvEq64 (tvAnd64 vv 7) 5 != 0) = true := by rw [hTagIff, hbad5]; rfl
+                            let hdr := memReadBytes st.mem (vv + (-5)) 8
+                            let effEnv' := fun i => if i == nextEff then some hdr else effEnv i
+                            have hfa' := low3Facts_stepEff slots effEnv facts nextEff hdr hfa hff
+                            have hcSub : evalSym slots effEnv' cSub = some (tvEq64 (tvAnd64 hdr 248) (Int64.ofNat subtag)) :=
+                              evalSym_normBinFacts slots effEnv' facts hfa' .eq _ (.const (Int64.ofNat subtag)) (tvAnd64 hdr 248) (Int64.ofNat subtag)
+                                (evalSym_normBinFacts slots effEnv' facts hfa' .bitAnd (.eff nextEff) (.const 248) hdr 248 (by simp [effEnv', evalSym]) rfl) rfl
+                            have hSubIff : (tvEq64 (tvAnd64 hdr 248) (Int64.ofNat subtag) != 0) = !((hdr.toUInt64 &&& 248).toNat != subtag) := by
+                              have hs : (tvAnd64 hdr 248 == Int64.ofNat subtag) = ((hdr.toUInt64 &&& 248).toNat == subtag) :=
+                                hAndEq hdr 248 subtag (by omega)
+                              simp only [tvEq64, hs]
+                              cases h8 : ((hdr.toUInt64 &&& 248).toNat == subtag)
+                              · simp only [bne, h8, Bool.false_eq_true, ite_false, Bool.not_false]; decide
+                              · simp only [bne, h8, ite_true, Bool.not_true]; decide
+                            have hNoBind : ∀ ct, (bindSymTree ct (normIte cTag (.eff (.load addr 8) (normIte cSub cont (.trap .tagFail))) (.trap .tagFail))).isSome = true →
+                                PureTreeDef slots effEnv nextEff (normIte cTag (.eff (.load addr 8) (normIte cSub cont (.trap .tagFail))) (.trap .tagFail)) := by
+                              intro ct hbi
+                              exact pureTreeDef_of_normIte_taken hcTag (by
+                                simp only [hcnz, ite_true]; intro ct' hbi'; simp [bindSymTree] at hbi') ct hbi
+                            cases hbadS : ((hdr.toUInt64 &&& 248).toNat != subtag) with
+                            | true =>
+                                have hsnz : (tvEq64 (tvAnd64 hdr 248) (Int64.ofNat subtag) != 0) = false := by rw [hSubIff, hbadS]; rfl
+                                refine ⟨fun onCall onCut _ _ => ⟨?_, ?_⟩, hNoBind⟩
+                                · intro o f1 _ _ h1
+                                  simp only [evalAirInsts, hop, hvv, hbad5, Bool.false_eq_true, ite_false] at h1
+                                  rw [show ((memReadBytes st.mem (vv + (-5)) 8).toUInt64 &&& 248).toNat != subtag from hbadS] at h1; simp only [ite_true] at h1
+                                  refine ⟨0, ?_⟩
+                                  rw [evalSymTree_normIte onCall onCut slots nextEff effEnv cTag _ hcTag]
+                                  simp only [evalSymTree, hcTag, hcnz, ite_true, hAddr]
+                                  change evalSymTree onCall onCut slots (nextEff + 1) effEnv' (normIte cSub cont (.trap .tagFail)) st 0 = EvalRes.done o
+                                  rw [evalSymTree_normIte onCall onCut slots (nextEff + 1) effEnv' cSub _ hcSub]
+                                  simp only [evalSymTree, hcSub, hsnz, Bool.false_eq_true, ite_false]; exact h1
+                                · intro o f2 _ _ h2
+                                  rw [evalSymTree_normIte onCall onCut slots nextEff effEnv cTag _ hcTag] at h2
+                                  simp only [evalSymTree, hcTag, hcnz, ite_true, hAddr] at h2
+                                  change evalSymTree onCall onCut slots (nextEff + 1) effEnv' (normIte cSub cont (.trap .tagFail)) st f2 = EvalRes.done o at h2
+                                  rw [evalSymTree_normIte onCall onCut slots (nextEff + 1) effEnv' cSub _ hcSub] at h2
+                                  simp only [evalSymTree, hcSub, hsnz, Bool.false_eq_true, ite_false] at h2
+                                  refine ⟨0, ?_⟩
+                                  simp only [evalAirInsts, hop, hvv, hbad5, Bool.false_eq_true, ite_false]
+                                  rw [show ((memReadBytes st.mem (vv + (-5)) 8).toUInt64 &&& 248).toNat != subtag from hbadS]; exact h2
+                            | false =>
+                                have hsnz : (tvEq64 (tvAnd64 hdr 248) (Int64.ofNat subtag) != 0) = true := by rw [hSubIff, hbadS]; rfl
+                                have hag' : SymAgrees slots effEnv' (m.insert ins.dst ev) (envSet env ins.dst vv) := by
+                                  intro u eu hu; rw [NatMap.find?_insert] at hu
+                                  cases hue : (u == ins.dst)
+                                  · simp only [hue, Bool.false_eq_true, ↓reduceIte] at hu
+                                    obtain ⟨w, hw1, hw2⟩ := hag u eu hu
+                                    exact ⟨w, by rw [evalSym_setEff_irrel slots effEnv nextEff hdr eu (hfr u eu hu)]; exact hw1, by simpa [envSet, hue] using hw2⟩
+                                  · simp only [hue, ↓reduceIte, Option.some.injEq] at hu; subst hu
+                                    exact ⟨vv, by rw [evalSym_setEff_irrel slots effEnv nextEff hdr ev (hfr v ev hv)]; exact hve, by simp [envSet, hue]⟩
+                                obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots effEnv' (envSet env ins.dst vv) st hag'
+                                  (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst ev
+                                    (freshEffs_mono (Nat.le_succ nextEff) (hfr v ev hv)))
+                                  hfa' (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                                refine ⟨fun onCall onCut hCm hCutM => ?_, hNoBind⟩
+                                obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                                refine ⟨?_, ?_⟩
+                                · intro o f1 hC hK h1
+                                  simp only [evalAirInsts, hop, hvv, hbad5, Bool.false_eq_true, ite_false] at h1
+                                  rw [show (((memReadBytes st.mem (vv + (-5)) 8).toUInt64 &&& 248).toNat != subtag) = false from hbadS] at h1; simp only [Bool.false_eq_true, ite_false] at h1
+                                  obtain ⟨f2, hf2⟩ := hF o f1 hC hK h1
+                                  refine ⟨f2, ?_⟩
+                                  rw [evalSymTree_normIte onCall onCut slots nextEff effEnv cTag _ hcTag]
+                                  simp only [evalSymTree, hcTag, hcnz, ite_true, hAddr]
+                                  change evalSymTree onCall onCut slots (nextEff + 1) effEnv' (normIte cSub cont (.trap .tagFail)) st f2 = EvalRes.done o
+                                  rw [evalSymTree_normIte onCall onCut slots (nextEff + 1) effEnv' cSub _ hcSub]
+                                  simp only [evalSymTree, hcSub, hsnz, ite_true]; exact hf2
+                                · intro o f2 hC hK h2
+                                  rw [evalSymTree_normIte onCall onCut slots nextEff effEnv cTag _ hcTag] at h2
+                                  simp only [evalSymTree, hcTag, hcnz, ite_true, hAddr] at h2
+                                  change evalSymTree onCall onCut slots (nextEff + 1) effEnv' (normIte cSub cont (.trap .tagFail)) st f2 = EvalRes.done o at h2
+                                  rw [evalSymTree_normIte onCall onCut slots (nextEff + 1) effEnv' cSub _ hcSub] at h2
+                                  simp only [evalSymTree, hcSub, hsnz, ite_true] at h2
+                                  obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                  refine ⟨f1, ?_⟩
+                                  simp only [evalAirInsts, hop, hvv, hbad5, Bool.false_eq_true, ite_false]
+                                  rw [show (((memReadBytes st.mem (vv + (-5)) 8).toUInt64 &&& 248).toNat != subtag) = false from hbadS]; exact hf1
+          | isTag v tag =>
+              simp only [hop, symExecAirInstsAux_eq] at hsym
+              by_cases hge8 : tag ≥ 8
+              · simp [hge8] at hsym
+              · simp only [hge8, ite_false] at hsym
+                have hlt8 : tag < 8 := by omega
+                cases hv : m.find? v with
+                | none => simp [hv] at hsym
+                | some ev =>
+                    simp only [hv] at hsym
+                    obtain ⟨vv, hve, hvv⟩ := hag v ev hv
+                    let rSym := normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const (Int64.ofNat tag))
+                    let rVal : Int64 := if (vv.toUInt64 &&& 7).toNat == tag then 1 else 0
+                    have hEq7 : tvEq64 (tvAnd64 vv 7) (Int64.ofNat tag) = rVal := by
+                      have h2 : (Int64.ofNat tag).toUInt64.toNat = tag := by
+                        change tag % 18446744073709551616 = tag; omega
+                      have h7 : (tvAnd64 vv 7 == Int64.ofNat tag) = ((vv.toUInt64 &&& 7).toNat == tag) := by
+                        simp only [tvAnd64, BEq.beq]
+                        have h1 : (vv &&& 7).toUInt64 = (vv.toUInt64 &&& 7) := rfl
+                        by_cases heq : (vv &&& 7) = Int64.ofNat tag
+                        · have : (vv.toUInt64 &&& 7).toNat = tag := by rw [← h1, heq]; exact h2
+                          simp [heq, this]
+                        · have : (vv.toUInt64 &&& 7).toNat ≠ tag := by
+                            intro he2; apply heq; apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq
+                            change (vv.toUInt64 &&& 7).toNat = (Int64.ofNat tag).toUInt64.toNat; rw [he2, h2]
+                          simp [heq]; exact this
+                      simp only [tvEq64, rVal, h7]
+                    have hev : evalSym slots effEnv rSym = some rVal := by
+                      rw [← hEq7]
+                      exact evalSym_normBinFacts slots effEnv facts hfa .eq _ (.const (Int64.ofNat tag)) (tvAnd64 vv 7) (Int64.ofNat tag)
+                        (evalSym_normBinFacts slots effEnv facts hfa .bitAnd ev (.const 7) vv 7 hve rfl) rfl
+                    have hfrR : FreshEffs nextEff rSym :=
+                      normBinFacts_fresh nextEff facts .eq _ (.const (Int64.ofNat tag))
+                        (normBinFacts_fresh nextEff facts .bitAnd ev (.const 7) (hfr v ev hv) trivial) trivial
+                    obtain ⟨hsub, hdef⟩ := ih _ _ _ term tree slots effEnv (envSet env ins.dst rVal) st
+                      (symAgrees_insert slots effEnv m env hag ins.dst rSym rVal hev)
+                      (mapFresh_insert nextEff m hfr ins.dst rSym hfrR) hfa hff hsym
+                    exact ⟨fun onCall onCut hCm hCutM => by
+                      obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                      exact ⟨fun o f1 hC hK h1 => hF o f1 hC hK (by simpa [evalAirInsts, hop, hvv, rVal] using h1),
+                             fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simpa [evalAirInsts, hop, hvv, rVal] using hf1⟩⟩, hdef⟩
+          | isSubtag v subtag =>
+              simp only [hop, symExecAirInstsAux_eq] at hsym
+              by_cases hge256 : subtag ≥ 256
+              · simp [hge256] at hsym
+              · simp only [hge256, ite_false] at hsym
+                have hlt256 : subtag < 256 := by omega
+                cases hv : m.find? v with
+                | none => simp [hv] at hsym
+                | some ev =>
+                    simp only [hv] at hsym
+                    let cTag := normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const 5)
+                    let addr := normBinFacts facts .add ev (.const (-5))
+                    let cSub := normBinFacts facts .eq (normBinFacts facts .bitAnd (.eff nextEff) (.const 248)) (.const (Int64.ofNat subtag))
+                    let lhs := normIte cTag (.eff (.load addr 8) (.ret [cSub])) (.ret [.const 0])
+                    obtain ⟨vv, hve, hvv⟩ := hag v ev hv
+                    have hcTag : evalSym slots effEnv cTag = some (tvEq64 (tvAnd64 vv 7) 5) :=
+                      evalSym_normBinFacts slots effEnv facts hfa .eq _ (.const 5) (tvAnd64 vv 7) 5
+                        (evalSym_normBinFacts slots effEnv facts hfa .bitAnd ev (.const 7) vv 7 hve rfl) rfl
+                    have hAddr : evalSym slots effEnv (normBinFacts facts .add ev (.const (-5))) = some (vv + (-5)) := by
+                      simpa [evalPureBin, tvAdd64] using evalSym_normBinFacts slots effEnv facts hfa .add ev (.const (-5)) vv (-5) hve rfl
+                    have hAndEq : ∀ (x msk : Int64) (k : Nat), k < 18446744073709551616 →
+                        (tvAnd64 x msk == Int64.ofNat k) = ((x.toUInt64 &&& msk.toUInt64).toNat == k) := by
+                      intro x msk k hk
+                      have h1 : (x &&& msk).toUInt64 = (x.toUInt64 &&& msk.toUInt64) := rfl
+                      have h2 : (Int64.ofNat k).toUInt64.toNat = k := by
+                        change k % 18446744073709551616 = k; omega
+                      simp only [tvAnd64, BEq.beq]
+                      by_cases heq : (x &&& msk) = Int64.ofNat k
+                      · have : (x.toUInt64 &&& msk.toUInt64).toNat = k := by rw [← h1, heq]; exact h2
+                        simp [heq, this]
+                      · have : (x.toUInt64 &&& msk.toUInt64).toNat ≠ k := by
+                          intro he2; apply heq; apply Int64.toBitVec_inj.mp; apply BitVec.eq_of_toNat_eq
+                          change (x.toUInt64 &&& msk.toUInt64).toNat = (Int64.ofNat k).toUInt64.toNat; rw [he2, h2]
+                        simp [heq]; exact this
+                    have hTagIff : (tvEq64 (tvAnd64 vv 7) 5 != 0) = ((vv.toUInt64 &&& 7).toNat == 5) := by
+                      have h5 : (tvAnd64 vv 7 == (5 : Int64)) = ((vv.toUInt64 &&& 7).toNat == 5) := hAndEq vv 7 5 (by decide)
+                      rw [tvEq64, h5]
+                      cases ((vv.toUInt64 &&& 7).toNat == 5) <;> decide
+                    cases hc0 : symExprEq cTag (.const 0) with
+                    | true =>
+                        have hc0Eq : cTag = .const 0 := symExprEq_eq cTag (.const 0) hc0
+                        have hsym0 : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.const 0)) facts nextEff rest term = some tree := by
+                          have h1 : symExprEq (normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const 5)) (.const 0) = true := hc0
+                          simpa [h1] using hsym
+                        have hEv0 : tvEq64 (tvAnd64 vv 7) 5 = 0 := by
+                          rw [hc0Eq, evalSym] at hcTag; exact (Option.some.inj hcTag).symm
+                        have h5f : ((vv.toUInt64 &&& 7).toNat == 5) = false := by
+                          rw [← hTagIff, hEv0]; rfl
+                        obtain ⟨hsub, hdef⟩ := ih _ _ _ term tree slots effEnv (envSet env ins.dst 0) st
+                          (symAgrees_insert slots effEnv m env hag ins.dst (.const 0) 0 rfl)
+                          (mapFresh_insert nextEff m hfr ins.dst (.const 0) trivial) hfa hff hsym0
+                        refine ⟨fun onCall onCut hCm hCutM => ?_, hdef⟩
+                        obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                        exact ⟨fun o f1 hC hK h1 => hF o f1 hC hK (by simp only [evalAirInsts, hop, hvv, h5f, Bool.false_eq_true, ite_false] at h1; exact h1),
+                               fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simp only [evalAirInsts, hop, hvv, h5f, Bool.false_eq_true, ite_false]; exact hf1⟩⟩
+                    | false =>
+                        have hsymJ : (symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map (.letJoin lhs) = some tree := by
+                          have h1 : symExprEq (normBinFacts facts .eq (normBinFacts facts .bitAnd ev (.const 7)) (.const 5)) (.const 0) = false := hc0
+                          simpa [h1, lhs, cTag, addr, cSub] using hsym
+                        cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
+                        | none => simp only [hcont] at hsymJ; cases hsymJ
+                        | some cont =>
+                            simp only [hcont, Option.map_some, Option.some.injEq] at hsymJ; subst hsymJ
+                            let rVal : Int64 :=
+                              if (vv.toUInt64 &&& 7).toNat == 5 then
+                                if ((memReadBytes st.mem (vv + (-5)) 8).toUInt64 &&& 248).toNat == subtag then 1 else 0
+                              else 0
+                            have hLhsEv : ∀ onCall onCut fuel,
+                                evalSymTree onCall onCut slots nextEff effEnv lhs st fuel = .done (.ret [rVal] st.trace) := by
+                              intro onCall onCut fuel
+                              dsimp only [lhs]
+                              rw [evalSymTree_normIte onCall onCut slots nextEff effEnv cTag _ hcTag]
+                              cases h5p : ((vv.toUInt64 &&& 7).toNat == 5) with
+                              | false =>
+                                  have hcnz : (tvEq64 (tvAnd64 vv 7) 5 != 0) = false := by rw [hTagIff, h5p]
+                                  simp only [evalSymTree, hcTag, hcnz, Bool.false_eq_true, ite_false, evalSym,
+                                    List.mapM_cons, List.mapM_nil, Option.pure_def, Option.bind_eq_bind, Option.bind_some, rVal, h5p]
+                              | true =>
+                                  have hcnz : (tvEq64 (tvAnd64 vv 7) 5 != 0) = true := by rw [hTagIff, h5p]
+                                  let hdr := memReadBytes st.mem (vv + (-5)) 8
+                                  let effEnv' := fun i => if i == nextEff then some hdr else effEnv i
+                                  have hfa' := low3Facts_stepEff slots effEnv facts nextEff hdr hfa hff
+                                  have hEqSub : tvEq64 (tvAnd64 hdr 248) (Int64.ofNat subtag) = rVal := by
+                                    have hs := hAndEq hdr 248 subtag (by omega)
+                                    rw [tvEq64, hs]; simp only [rVal, h5p, ite_true]; rfl
+                                  have hcSubEv : evalSym slots effEnv' cSub = some rVal := by
+                                    rw [← hEqSub]
+                                    exact evalSym_normBinFacts slots effEnv' facts hfa' .eq _ (.const (Int64.ofNat subtag)) (tvAnd64 hdr 248) (Int64.ofNat subtag)
+                                      (evalSym_normBinFacts slots effEnv' facts hfa' .bitAnd (.eff nextEff) (.const 248) hdr 248 (by simp [effEnv', evalSym]) rfl) rfl
+                                  simp only [evalSymTree, hcTag, hcnz, ite_true, addr, hAddr]
+                                  change (match List.mapM (evalSym slots effEnv') [cSub] with
+                                    | some vals => EvalRes.done (Obs.ret vals st.trace)
+                                    | none => EvalRes.done Obs.ub) = .done (.ret [rVal] st.trace)
+                                  simp only [hcSubEv, List.mapM_cons, List.mapM_nil, Option.pure_def, Option.bind_eq_bind, Option.bind_some]
+                            obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rVal else effEnv i)
+                              (envSet env ins.dst rVal) st
+                              (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rVal)
+                              (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                              (low3Facts_stepEff slots effEnv facts nextEff rVal hfa hff)
+                              (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                            refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                            obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                            have hAirStep : ∀ f, evalAirInsts mod fn (ins :: rest) term env st f =
+                                evalAirInsts mod fn rest term (envSet env ins.dst rVal) st f := by
+                              intro f
+                              simp only [evalAirInsts, hop, hvv, rVal]
+                            exact ⟨fun o f1 hC hK h1 => by
+                                     obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by rw [← hAirStep]; exact h1)
+                                     exact ⟨f2, by simp only [evalSymTree]; rw [hLhsEv onCall onCut f2]; exact hf2⟩,
+                                   fun o f2 hC hK h2 => by
+                                     simp only [evalSymTree] at h2; rw [hLhsEv onCall onCut f2] at h2
+                                     obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                     exact ⟨f1, by rw [hAirStep]; exact hf1⟩⟩
           | divS a b =>
               simp only [hop, symExecAirInstsAux_eq] at hsym
               cases ha : m.find? a <;> cases hb : m.find? b <;> simp only [ha, hb] at hsym
@@ -8810,7 +9906,7 @@ theorem symExecAirTree_sound
                                 obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
                                 have hStep : ∀ f, evalAirInsts mod fn (ins :: rest) term env st f =
                                     evalAirInsts mod fn rest term (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 } f := by
-                                  intro f; simp only [evalAirInsts, hop, hmv, evalRtCallStep_len_non1 argVals st hLen2]; rfl
+                                  intro f; simp only [evalAirInsts, hop, hmv, evalRtCallStep_non1 "rt_b_len" argVals st hLen2]; rfl
                                 exact ⟨fun o f1 hC hK h1 => by
                                          obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by rw [← hStep]; exact h1)
                                          exact ⟨f2, by simp only [evalSymTree, hme]; exact hf2⟩,
@@ -8969,29 +10065,300 @@ theorem symExecAirTree_sound
                                           try split at hbi
                                           all_goals try split at hbi
                                           all_goals simp [bindSymTree] at hbi
-                  · split at hsym
-                    · exact absurd rfl hRtLen
-                    · cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
-                      | none => simp [hcont] at hsym
-                      | some cont =>
-                          simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
-                          obtain ⟨argVals, hme, hmv⟩ := symLookupList_eval slots effEnv m env hag args eargs ha
-                          let rv := rtCallStepVal sym argVals st.rtSeq
-                          obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
-                            (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 }
-                            (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
-                            (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
-                            (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
-                            (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
-                          refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
-                          obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
-                          exact ⟨fun o f1 hC hK h1 => by
-                                   obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalAirInsts, hop, hmv, evalRtCallStep_ne_len sym argVals st hRtLen] using h1)
-                                   exact ⟨f2, by simp only [evalSymTree, hme]; exact hf2⟩,
-                                 fun o f2 hC hK h2 => by
-                                   simp only [evalSymTree, hme] at h2
-                                   obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
-                                   exact ⟨f1, by simpa [evalAirInsts, hop, hmv, evalRtCallStep_ne_len sym argVals st hRtLen] using hf1⟩⟩
+                  · by_cases hRtClz : sym = "rt_b_i64_clz"
+                    · subst hRtClz
+                      cases eargs with
+                      | nil =>
+                          cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
+                          | none => simp [hcont] at hsym
+                          | some cont =>
+                              simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
+                              obtain ⟨argVals, hme, hmv⟩ := symLookupList_eval slots effEnv m env hag args [] ha
+                              have hNil : argVals = [] := by simp [List.mapM_nil] at hme; exact hme
+                              subst hNil
+                              let rv := rtCallStepVal "rt_b_i64_clz" [] st.rtSeq
+                              obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
+                                (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 }
+                                (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
+                                (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                                (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
+                                (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                              refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                              obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                              exact ⟨fun o f1 hC hK h1 => by
+                                       obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalAirInsts, hop, hmv, evalRtCallStep] using h1)
+                                       exact ⟨f2, by simp only [evalSymTree, hme]; exact hf2⟩,
+                                     fun o f2 hC hK h2 => by
+                                       simp only [evalSymTree, hme] at h2
+                                       obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                       exact ⟨f1, by simp only [evalAirInsts, hop, hmv, evalRtCallStep]; exact hf1⟩⟩
+                      | cons es etl =>
+                          cases etl with
+                          | cons es2 etl2 =>
+                              cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
+                              | none => simp [hcont] at hsym
+                              | some cont =>
+                                  simp only [hcont, Option.map_some, Option.some.injEq] at hsym; subst hsym
+                                  obtain ⟨argVals, hme, hmv⟩ := symLookupList_eval slots effEnv m env hag args (es :: es2 :: etl2) ha
+                                  have hLen2 : ∀ v, argVals ≠ [v] := by
+                                    intro v heq
+                                    have hlen := list_mapM_len (evalSym slots effEnv) (es :: es2 :: etl2) argVals hme
+                                    rw [heq] at hlen; simp at hlen
+                                  let rv := rtCallStepVal "rt_b_i64_clz" argVals st.rtSeq
+                                  obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
+                                    (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 }
+                                    (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
+                                    (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                                    (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
+                                    (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                                  refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                                  obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                                  have hStep : ∀ f, evalAirInsts mod fn (ins :: rest) term env st f =
+                                      evalAirInsts mod fn rest term (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 } f := by
+                                    intro f; simp only [evalAirInsts, hop, hmv, evalRtCallStep_non1 "rt_b_i64_clz" argVals st hLen2]; rfl
+                                  exact ⟨fun o f1 hC hK h1 => by
+                                           obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by rw [← hStep]; exact h1)
+                                           exact ⟨f2, by simp only [evalSymTree, hme]; exact hf2⟩,
+                                         fun o f2 hC hK h2 => by
+                                           simp only [evalSymTree, hme] at h2
+                                           obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                           exact ⟨f1, by rw [hStep]; exact hf1⟩⟩
+                          | nil =>
+                              obtain ⟨argVals, hme, hmv⟩ := symLookupList_eval slots effEnv m env hag args [es] ha
+                              have ⟨vs, hvs, havs⟩ : ∃ vs, evalSym slots effEnv es = some vs ∧ argVals = [vs] := by
+                                simp only [List.mapM_cons, List.mapM_nil, bind, Option.bind, Option.pure_def] at hme
+                                cases h1 : evalSym slots effEnv es with
+                                | none => simp [h1] at hme
+                                | some w => simp [h1] at hme; exact ⟨w, rfl, hme.symm⟩
+                              subst havs
+                              let cond := normBinFacts facts .eq (normBinFacts facts .bitAnd es (.const 7)) (.const 0)
+                              let vClz := normBinFacts facts .shl (normUn .clz (normBinFacts facts .shrS es (.const 3))) (.const 3)
+                              have hCondEv : evalSym slots effEnv cond = some (tvEq64 (tvAnd64 vs 7) 0) :=
+                                evalSym_normBinFacts slots effEnv facts hfa .eq _ (.const 0) (tvAnd64 vs 7) 0
+                                  (evalSym_normBinFacts slots effEnv facts hfa .bitAnd es (.const 7) vs 7 hvs rfl) rfl
+                              have hClzEv : evalSym slots effEnv vClz = some (tvShl64 (tvClz64 (tvShrS64 vs 3)) 3) := by
+                                have hs3 := evalSym_normBinFacts slots effEnv facts hfa .shrS es (.const 3) vs 3 hvs rfl
+                                have hcz := evalSym_normUn slots effEnv .clz _ (tvShrS64 vs 3) hs3
+                                exact evalSym_normBinFacts slots effEnv facts hfa .shl _ (.const 3) (tvClz64 (tvShrS64 vs 3)) 3 hcz rfl
+                              have hEsFr : FreshEffs nextEff es :=
+                                symLookupList_fresh nextEff m hfr args [es] ha es (by simp)
+                              have hCondFr : FreshEffs nextEff cond :=
+                                normBinFacts_fresh nextEff facts .eq _ (.const 0)
+                                  (normBinFacts_fresh nextEff facts .bitAnd es (.const 7) hEsFr trivial) trivial
+                              have hClzFr : FreshEffs nextEff vClz :=
+                                normBinFacts_fresh nextEff facts .shl
+                                  (normUn .clz (normBinFacts facts .shrS es (.const 3))) (.const 3)
+                                  (normUn_fresh nextEff .clz _ (normBinFacts_fresh nextEff facts .shrS es (.const 3) hEsFr trivial)) trivial
+                              have hCondIff : (tvEq64 (tvAnd64 vs 7) 0 != 0) = (tvAnd64 vs 7 == 0) := by
+                                simp only [tvEq64]; cases (tvAnd64 vs 7 == 0) <;> decide
+                              have hNeLen : ("rt_b_i64_clz" == "rt_b_len") = false := by decide
+                              simp only [hNeLen, beq_self_eq_true, Bool.false_eq_true, ite_false, ite_true] at hsym
+                              by_cases hC1 : cond = .const 1
+                              · have hTag : (tvAnd64 vs 7 == 0) = true := by
+                                  rw [hC1] at hCondEv; simp only [evalSym, Option.some.injEq] at hCondEv
+                                  rw [← hCondIff, ← hCondEv]; decide
+                                have hsym1 : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst vClz) facts nextEff rest term = some tree := by
+                                  dsimp only [cond] at hC1; rw [hC1] at hsym; exact hsym
+                                obtain ⟨hsub, hdef⟩ := ih _ _ _ term tree slots effEnv (envSet env ins.dst (tvShl64 (tvClz64 (tvShrS64 vs 3)) 3)) st
+                                  (symAgrees_insert slots effEnv m env hag ins.dst vClz _ hClzEv)
+                                  (mapFresh_insert nextEff m hfr ins.dst vClz hClzFr) hfa hff hsym1
+                                exact ⟨fun onCall onCut hCm hCutM => by
+                                  obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                                  exact ⟨fun o f1 hC hK h1 => hF o f1 hC hK (by simpa [evalAirInsts, hop, hmv, evalRtCallStep, hTag] using h1),
+                                         fun o f2 hC hK h2 => by obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2; exact ⟨f1, by simpa [evalAirInsts, hop, hmv, evalRtCallStep, hTag] using hf1⟩⟩, hdef⟩
+                              · have hsymC : (symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map (.eff (.i64Clz es)) = some tree := by
+                                  revert hsym
+                                  split
+                                  · rename_i heq; exact False.elim (hC1 heq)
+                                  · intro h; exact h
+                                cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
+                                | none => simp [hcont] at hsymC
+                                | some cont =>
+                                    simp only [hcont, Option.map_some, Option.some.injEq] at hsymC; subst hsymC
+                                    cases hTag : (tvAnd64 vs 7 == 0) with
+                                    | true =>
+                                        let rv := tvShl64 (tvClz64 (tvShrS64 vs 3)) 3
+                                        obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
+                                          (envSet env ins.dst rv) st
+                                          (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
+                                          (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                                          (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
+                                          (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                                        refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                                        obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                                        exact ⟨fun o f1 hC hK h1 => by
+                                                 obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalAirInsts, hop, hmv, evalRtCallStep, hTag] using h1)
+                                                 exact ⟨f2, by simp only [evalSymTree, hvs, hTag, ite_true]; exact hf2⟩,
+                                               fun o f2 hC hK h2 => by
+                                                 simp only [evalSymTree, hvs, hTag, ite_true] at h2
+                                                 obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                                 exact ⟨f1, by simpa [evalAirInsts, hop, hmv, evalRtCallStep, hTag] using hf1⟩⟩
+                                    | false =>
+                                        let rv := rtCallStepVal "rt_b_i64_clz" [vs] st.rtSeq
+                                        obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
+                                          (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 }
+                                          (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
+                                          (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                                          (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
+                                          (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                                        refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                                        obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                                        exact ⟨fun o f1 hC hK h1 => by
+                                                 obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalAirInsts, hop, hmv, evalRtCallStep, hTag] using h1)
+                                                 exact ⟨f2, by simp only [evalSymTree, hvs, hTag, Bool.false_eq_true, ite_false]; exact hf2⟩,
+                                               fun o f2 hC hK h2 => by
+                                                 simp only [evalSymTree, hvs, hTag, Bool.false_eq_true, ite_false] at h2
+                                                 obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                                 exact ⟨f1, by simpa [evalAirInsts, hop, hmv, evalRtCallStep, hTag] using hf1⟩⟩
+                    · cases htv : tvecLenSubtag? sym with
+                      | none =>
+                          have hNotSp : isSpecialRtSym sym = false := by
+                            simp only [isSpecialRtSym, htv, Option.isSome_none, Bool.or_false, Bool.or_eq_false_iff, beq_eq_false_iff_ne]
+                            exact ⟨hRtLen, hRtClz⟩
+                          have hsymD : (symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map (.eff (.callRt sym eargs)) = some tree := by
+                            cases eargs with
+                            | nil => exact hsym
+                            | cons es etl =>
+                                cases etl with
+                                | nil => simpa [hRtLen, hRtClz, htv] using hsym
+                                | cons _ _ => exact hsym
+                          cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
+                          | none => simp [hcont] at hsymD
+                          | some cont =>
+                              simp only [hcont, Option.map_some, Option.some.injEq] at hsymD; subst hsymD
+                              obtain ⟨argVals, hme, hmv⟩ := symLookupList_eval slots effEnv m env hag args eargs ha
+                              let rv := rtCallStepVal sym argVals st.rtSeq
+                              obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
+                                (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 }
+                                (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
+                                (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                                (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
+                                (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                              refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                              obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                              exact ⟨fun o f1 hC hK h1 => by
+                                       obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalAirInsts, hop, hmv, evalRtCallStep_default sym argVals st hNotSp] using h1)
+                                       exact ⟨f2, by simp only [evalSymTree, hme]; exact hf2⟩,
+                                     fun o f2 hC hK h2 => by
+                                       simp only [evalSymTree, hme] at h2
+                                       obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                       exact ⟨f1, by simpa [evalAirInsts, hop, hmv, evalRtCallStep_default sym argVals st hNotSp] using hf1⟩⟩
+                      | some stCode =>
+                          cases eargs with
+                          | nil =>
+                              have hsymN : (symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map (.eff (.callRt sym [])) = some tree := hsym
+                              cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
+                              | none => simp [hcont] at hsymN
+                              | some cont =>
+                                  simp only [hcont, Option.map_some, Option.some.injEq] at hsymN; subst hsymN
+                                  obtain ⟨argVals, hme, hmv⟩ := symLookupList_eval slots effEnv m env hag args [] ha
+                                  have hNil : argVals = [] := by simp [List.mapM_nil] at hme; exact hme
+                                  subst hNil
+                                  let rv := rtCallStepVal sym [] st.rtSeq
+                                  obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
+                                    (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 }
+                                    (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
+                                    (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                                    (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
+                                    (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                                  refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                                  obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                                  have hStep : ∀ f, evalAirInsts mod fn (ins :: rest) term env st f =
+                                      evalAirInsts mod fn rest term (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 } f := by
+                                    intro f; simp only [evalAirInsts, hop, hmv, evalRtCallStep_non1 sym [] st (fun _ h => by cases h)]; rfl
+                                  exact ⟨fun o f1 hC hK h1 => by
+                                           obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by rw [← hStep]; exact h1)
+                                           exact ⟨f2, by simp only [evalSymTree, hme]; exact hf2⟩,
+                                         fun o f2 hC hK h2 => by
+                                           simp only [evalSymTree, hme] at h2
+                                           obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                           exact ⟨f1, by rw [hStep]; exact hf1⟩⟩
+                          | cons es etl =>
+                              cases etl with
+                              | cons es2 etl2 =>
+                                  have hsym2 : (symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map (.eff (.callRt sym (es :: es2 :: etl2))) = some tree := hsym
+                                  cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
+                                  | none => simp [hcont] at hsym2
+                                  | some cont =>
+                                      simp only [hcont, Option.map_some, Option.some.injEq] at hsym2; subst hsym2
+                                      obtain ⟨argVals, hme, hmv⟩ := symLookupList_eval slots effEnv m env hag args (es :: es2 :: etl2) ha
+                                      have hLen2 : ∀ v, argVals ≠ [v] := by
+                                        intro v heq
+                                        have hlen := list_mapM_len (evalSym slots effEnv) (es :: es2 :: etl2) argVals hme
+                                        rw [heq] at hlen; simp at hlen
+                                      let rv := rtCallStepVal sym argVals st.rtSeq
+                                      obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
+                                        (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 }
+                                        (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
+                                        (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                                        (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
+                                        (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                                      refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                                      obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                                      have hStep : ∀ f, evalAirInsts mod fn (ins :: rest) term env st f =
+                                          evalAirInsts mod fn rest term (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 } f := by
+                                        intro f; simp only [evalAirInsts, hop, hmv, evalRtCallStep_non1 sym argVals st hLen2]; rfl
+                                      exact ⟨fun o f1 hC hK h1 => by
+                                               obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by rw [← hStep]; exact h1)
+                                               exact ⟨f2, by simp only [evalSymTree, hme]; exact hf2⟩,
+                                             fun o f2 hC hK h2 => by
+                                               simp only [evalSymTree, hme] at h2
+                                               obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                               exact ⟨f1, by rw [hStep]; exact hf1⟩⟩
+                              | nil =>
+                                  have hsym1 : (symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term).map (.eff (.tvecLen sym es stCode)) = some tree := by
+                                    simpa [hRtLen, hRtClz, htv] using hsym
+                                  cases hcont : symExecAirTree mod fn cuts inlineFns (depth + 1) (m.insert ins.dst (.eff nextEff)) facts (nextEff + 1) rest term with
+                                  | none => simp [hcont] at hsym1
+                                  | some cont =>
+                                      simp only [hcont, Option.map_some, Option.some.injEq] at hsym1; subst hsym1
+                                      obtain ⟨argVals, hme, hmv⟩ := symLookupList_eval slots effEnv m env hag args [es] ha
+                                      have ⟨vs, hvs, havs⟩ : ∃ vs, evalSym slots effEnv es = some vs ∧ argVals = [vs] := by
+                                        simp only [List.mapM_cons, List.mapM_nil, bind, Option.bind, Option.pure_def] at hme
+                                        cases h1 : evalSym slots effEnv es with
+                                        | none => simp [h1] at hme
+                                        | some w => simp [h1] at hme; exact ⟨w, rfl, hme.symm⟩
+                                      subst havs
+                                      have hEvStep : evalRtCallStep sym [vs] st =
+                                          if tvAnd64 vs 7 == 5 && tvAnd64 (memReadBytes st.mem (vs + (-5)) 8) 248 == Int64.ofNat stCode then
+                                            (tvShl64 (memReadBytes st.mem (vs + 3) 8) 3, st)
+                                          else (rtCallStepVal sym [vs] st.rtSeq, { st with rtSeq := st.rtSeq + 1 }) := by
+                                        simp [evalRtCallStep, hRtLen, hRtClz, htv]
+                                      cases hok : (tvAnd64 vs 7 == 5 && tvAnd64 (memReadBytes st.mem (vs + (-5)) 8) 248 == Int64.ofNat stCode) with
+                                      | true =>
+                                          let rv := tvShl64 (memReadBytes st.mem (vs + 3) 8) 3
+                                          obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
+                                            (envSet env ins.dst rv) st
+                                            (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
+                                            (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                                            (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
+                                            (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                                          refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                                          obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                                          exact ⟨fun o f1 hC hK h1 => by
+                                                   obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalAirInsts, hop, hmv, hEvStep, hok] using h1)
+                                                   exact ⟨f2, by simp only [evalSymTree, hvs, hok, ite_true]; exact hf2⟩,
+                                                 fun o f2 hC hK h2 => by
+                                                   simp only [evalSymTree, hvs, hok, ite_true] at h2
+                                                   obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                                   exact ⟨f1, by simpa [evalAirInsts, hop, hmv, hEvStep, hok] using hf1⟩⟩
+                                      | false =>
+                                          let rv := rtCallStepVal sym [vs] st.rtSeq
+                                          obtain ⟨hsub, _⟩ := ih _ _ _ term cont slots (fun i => if i == nextEff then some rv else effEnv i)
+                                            (envSet env ins.dst rv) { st with rtSeq := st.rtSeq + 1 }
+                                            (symAgrees_stepEff slots effEnv m env nextEff hag hfr ins.dst rv)
+                                            (mapFresh_insert (nextEff + 1) m (mapFresh_mono (Nat.le_succ nextEff) hfr) ins.dst (.eff nextEff) (Nat.lt_succ_self nextEff))
+                                            (low3Facts_stepEff slots effEnv facts nextEff rv hfa hff)
+                                            (fun e he => freshEffs_mono (Nat.le_succ nextEff) (hff e he)) hcont
+                                          refine ⟨fun onCall onCut hCm hCutM => ?_, fun _ hbi => by simp [bindSymTree] at hbi⟩
+                                          obtain ⟨hF, hB⟩ := hsub onCall onCut hCm hCutM
+                                          exact ⟨fun o f1 hC hK h1 => by
+                                                   obtain ⟨f2, hf2⟩ := hF o f1 hC hK (by simpa [evalAirInsts, hop, hmv, hEvStep, hok] using h1)
+                                                   exact ⟨f2, by simp only [evalSymTree, hvs, hok, Bool.false_eq_true, ite_false]; exact hf2⟩,
+                                                 fun o f2 hC hK h2 => by
+                                                   simp only [evalSymTree, hvs, hok, Bool.false_eq_true, ite_false] at h2
+                                                   obtain ⟨f1, hf1⟩ := hB o f2 hC hK h2
+                                                   exact ⟨f1, by simpa [evalAirInsts, hop, hmv, hEvStep, hok] using hf1⟩⟩
           | strByte s idx slen =>
               simp only [hop, symExecAirInstsAux_eq] at hsym
               cases hs : m.find? s <;> cases hi : m.find? idx <;> simp only [hs, hi] at hsym
@@ -9274,6 +10641,8 @@ theorem evalAirCut_mono (mod : AirMod) (fn : AirFn) (cid : BlockId) (as : List I
 #print axioms low3Facts_stepEff
 #print axioms addCondFacts_fresh
 #print axioms evalSym_normUn
+#print axioms evalSym_normSelect
+#print axioms normSelect_fresh
 #print axioms evalSym_normBin
 #print axioms evalAirInsts_sym_eq
 #print axioms initSymMap_fresh
@@ -9296,7 +10665,5 @@ theorem evalAirCut_mono (mod : AirMod) (fn : AirFn) (cid : BlockId) (as : List I
 #print axioms varsDistinct_cons
 #print axioms buildAirBlkMap_find?
 #print axioms buildAirFnMap_find?
-#print axioms evalSym_normSelect
-#print axioms normSelect_fresh
 
 end AlienTV
