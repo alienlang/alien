@@ -6,8 +6,11 @@
   (import str :as s)
   (import sh :as sh)
   (import san_probe :as sp)
-  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays emit-ptx-overlays-into w2-leaf-flags build-w5a-leaves w5a-leaf-flags
-          compute-rt-src-hash cpu-leaf-link-flags cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs overlay-compile-flags with-cpu-leaves)
+  (export build-daemon san-cc-for prepare-ptx-overlays emit-ptx-overlays
+          emit-ptx-overlays-into w2-leaf-flags leaf-define-flags leaf-obj-paths
+          build-w5a-leaves w5a-leaf-flags compute-rt-src-hash cpu-leaf-link-flags
+          cpu-leaf-link-flags-at cpu-leaf-cache-key cpu-leaf-defs cpu-leaf-objs
+          overlay-compile-flags with-cpu-leaves)
 
   ;; Filters directory entries to either *.aln (aln-p=t) or *.{c,h,m} (aln-p=nil).
   (def- filter-ext-files ((entries (list str)) (aln-p bool) (acc (list str))) -> (list str)
@@ -417,6 +420,31 @@
   (def w2-leaf-flags ((repo-root str) (out-dir str)) -> (list str) (!fs !fs-ro !exec)
     (let ((r (emit-ptx-overlays-into repo-root out-dir "w2")))
       (if (eq (car r) 'ok) (cdr r) (error (cat "w2-leaf-flags: " (str (cdr r)))))))
+
+  ;; Keeps -D* preprocessor define flags from a W2 leaf flag list in O(N) order.
+  (def- keep-def-flags ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (keep-def-flags (cdr xs) (if (s/starts-with x "-D") (cons x acc) acc)))))
+
+  ;; Keeps non-empty, non-flag object paths (not starting with '-') in O(N) order.
+  (def- keep-obj-paths ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (keep-obj-paths (cdr xs)
+                        (if (and (fx> (len x) 0) (not (s/starts-with x "-")))
+                          (cons x acc)
+                          acc)))))
+
+  ;; Extracts -D* preprocessor define flags from a w2-leaf-flags or overlay flag list.
+  (def leaf-define-flags ((flags (list str))) -> (list str)
+    (keep-def-flags flags nil))
+
+  ;; Extracts non-flag object paths from a w2-leaf-flags or overlay flag list.
+  (def leaf-obj-paths ((flags (list str))) -> (list str)
+    (keep-obj-paths flags nil))
 
   ;; Builds all 3 Wave 5A freestanding Typed Alien-S leaf objects into out-dir, returning (ok . flags) or (err . msg).
   (def build-w5a-leaves ((repo-root str) (out-dir str)) -> (pair sym any) (!fs !fs-ro !exec)
