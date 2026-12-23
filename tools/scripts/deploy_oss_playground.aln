@@ -765,7 +765,7 @@
 ;; Deploy commit identity (ALIEN_DEPLOY_AUTHOR_NAME / _EMAIL override the default) as author+committer env pairs.
 (def- deploy-identity () -> (list (pair str (? str))) !exec
   (let ((nm (sh/getenv-or "ALIEN_DEPLOY_AUTHOR_NAME" "Yariv Sadan"))
-        (em (sh/getenv-or "ALIEN_DEPLOY_AUTHOR_EMAIL" "yarivmeta@users.noreply.github.com")))
+        (em (sh/getenv-or "ALIEN_DEPLOY_AUTHOR_EMAIL" "12111+yariv@users.noreply.github.com")))
     (list (cons "GIT_AUTHOR_NAME" nm) (cons "GIT_AUTHOR_EMAIL" em) (cons "GIT_COMMITTER_NAME" nm) (cons "GIT_COMMITTER_EMAIL" em))))
 ;; Commits staged playground/ unsigned, verifies parent == pinned and the committed tree touches only playground/.
 (def- commit-verified ((wt str) (o (map str any)) (pinned str) (live str) (src str)) -> bool !exec
