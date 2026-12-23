@@ -6,158 +6,17 @@
     "pytorch_version": "2.6.0+cu124",
     "alien_active_handles": 0,
     "kv_dtype": "bf16",
-    "gemma4_31b_arch": {
-      "layers": 60,
-      "sliding_layers": 50,
-      "full_layers": 10,
-      "dim": 5376,
-      "intermediate_size": 21504,
-      "q_heads": 32,
-      "sliding_kv_heads": 16,
-      "sliding_head_dim": 256,
-      "sliding_window": 1024,
-      "global_kv_heads": 4,
-      "global_head_dim": 512,
-      "attention_k_eq_v": true,
-      "vocab_size": 262144,
-      "final_logit_softcapping": 30.0,
-      "quant_algo": "NVFP4 (OCP E2M1 + FP8-E4M3FN block-16 + FP32 scale_2)"
-    },
+    "gemma4_31b_arch": {"layers":60,"sliding_layers":50,"full_layers":10,"dim":5376,"intermediate_size":21504,"q_heads":32,"sliding_kv_heads":16,"sliding_head_dim":256,"sliding_window":1024,"global_kv_heads":4,"global_head_dim":512,"attention_k_eq_v":true,"vocab_size":262144,"final_logit_softcapping":30.0,"quant_algo":"NVFP4 (OCP E2M1 + FP8-E4M3FN block-16 + FP32 scale_2)"},
     "weight_storage": "Both frameworks load the exact same real pretrained Gemma-4-31B-IT-NVFP4 safetensors checkpoint via zero-copy mmap. Alien-ML keeps all 60 MLP blocks in native packed NVFP4 in HBM and runs zero-dequant NVFP4 GEMV/GEMM kernels inside a captured CUDA Graph; PyTorch dequantizes the NVFP4 MLP weights to BF16 once at load time (57.2 GiB resident) to execute at peak cuBLAS BF16 Tensor Core speed inside a static torch.cuda.CUDAGraph().",
-    "protocol": {
-      "trials": 3,
-      "decode_warmup": 5,
-      "decode_steps": 20,
-      "prefill_warmup": 2,
-      "prefill_steps": 3,
-      "ctx_len": 1024
-    },
-    "script_sha256": {
-      "bench/ml/bench_msl_gemma4_31b_nvfp4_oss.aln": "57270d278c9ff24b439578b355e98c895c4c97f72b3b6d3fa4311ed712ba1c8f",
-      "bench/ml/bench_msl_gemma4_31b_nvfp4_oss.py": "b0cef1a4a7e884eeb4249a80653ca4f6dc8b2ff49de3f71f41067ead0f60e0b2",
-      "tests/ml/m15_msl_gemma4_31b_nvfp4_oss_parity_test.aln": "9ee9c6d814921bc3793810b377a2255776226387da931c98c3272ab953850cc4"
-    }
+    "protocol": {"trials":3,"decode_warmup":5,"decode_steps":20,"prefill_warmup":2,"prefill_steps":3,"ctx_len":1024},
+    "script_sha256": {"bench/ml/bench_msl_gemma4_31b_nvfp4_oss.aln":"57270d278c9ff24b439578b355e98c895c4c97f72b3b6d3fa4311ed712ba1c8f","bench/ml/bench_msl_gemma4_31b_nvfp4_oss.py":"b0cef1a4a7e884eeb4249a80653ca4f6dc8b2ff49de3f71f41067ead0f60e0b2","tests/ml/m15_msl_gemma4_31b_nvfp4_oss_parity_test.aln":"9ee9c6d814921bc3793810b377a2255776226387da931c98c3272ab953850cc4"}
   },
-  "parity": {
-    "prompt": "What is the capital of Australia",
-    "vocab_size": 262144,
-    "alien_greedy_token": 818,
-    "pt_greedy_token": 818,
-    "greedy_token_match": true,
-    "logit_head256_cosine": 0.99994,
-    "logit_stride1024_cosine": 0.999941,
-    "alien_logits_l2": 5649.7015,
-    "pt_logits_l2": 5636.2476,
-    "alien_generated_text": "The capital of Australia is **Canberra**.<turn|>",
-    "pt_generated_text": "The capital of Australia is **Canberra**.<turn|>",
-    "alien_model_vram_gib": 29.3197,
-    "pt_model_vram_gib": 57.2498,
-    "vram_reduction_factor": 1.95,
-    "prefill_m96_alien_greedy_token": 240017,
-    "prefill_m96_pt_greedy_token": 240017,
-    "prefill_m96_greedy_token_match": true,
-    "prefill_m96_logit_head256_cosine": 0.998213,
-    "prefill_m96_logit_stride1024_cosine": 0.996521
-  },
+  "parity": {"prompt":"What is the capital of Australia","vocab_size":262144,"alien_greedy_token":818,"pt_greedy_token":818,"greedy_token_match":true,"logit_head256_cosine":0.99994,"logit_stride1024_cosine":0.999941,"alien_logits_l2":5649.7015,"pt_logits_l2":5636.2476,"alien_generated_text":"The capital of Australia is **Canberra**.<turn|>","pt_generated_text":"The capital of Australia is **Canberra**.<turn|>","alien_model_vram_gib":29.3197,"pt_model_vram_gib":57.2498,"vram_reduction_factor":1.95,"prefill_m96_alien_greedy_token":240017,"prefill_m96_pt_greedy_token":240017,"prefill_m96_greedy_token_match":true,"prefill_m96_logit_head256_cosine":0.998213,"prefill_m96_logit_stride1024_cosine":0.996521},
   "results": {
-    "g4_31b_decode_b1_ctx1024": {
-      "alien_ml": {
-        "ms_per_step": 27.0701,
-        "reps_ms": [
-          27.0731,
-          27.0701,
-          27.066
-        ],
-        "tok_per_s": 36.94,
-        "vram_peak_gib": 30.1906
-      },
-      "pytorch": {
-        "ms_per_step": 54.0793,
-        "tok_per_s": 18.49,
-        "reps_ms": [
-          54.0793,
-          54.08,
-          54.06
-        ],
-        "vram_peak_gib": 58.3345
-      },
-      "speedup_vs_pt": 1.9978
-    },
-    "g4_31b_decode_b8_ctx1024": {
-      "alien_ml": {
-        "ms_per_step": 41.5452,
-        "reps_ms": [
-          41.5464,
-          41.5452,
-          41.5428
-        ],
-        "tok_per_s": 192.56,
-        "vram_peak_gib": 36.2553
-      },
-      "pytorch": {
-        "ms_per_step": 81.2287,
-        "tok_per_s": 98.49,
-        "reps_ms": [
-          81.2256,
-          81.2287,
-          81.2296
-        ],
-        "vram_peak_gib": 65.8173
-      },
-      "speedup_vs_pt": 1.9552
-    },
-    "g4_31b_decode_b32_ctx256": {
-      "alien_ml": {
-        "ms_per_step": 48.3133,
-        "reps_ms": [
-          48.3133,
-          48.3058,
-          48.3848
-        ],
-        "tok_per_s": 662.34,
-        "vram_peak_gib": 37.9781
-      },
-      "pytorch": {
-        "ms_per_step": 88.3477,
-        "tok_per_s": 362.21,
-        "reps_ms": [
-          88.3483,
-          88.3477,
-          88.3405
-        ],
-        "vram_peak_gib": 67.5306
-      },
-      "speedup_vs_pt": 1.8286
-    },
-    "g4_31b_prefill_s512": {
-      "alien_ml": {
-        "ms_per_step": 182.1012,
-        "reps_ms": [
-          182.1012,
-          180.6808,
-          182.1599
-        ],
-        "tok_per_s": 2811.62,
-        "vram_peak_gib": 30.747
-      },
-      "pytorch": {
-        "ms_per_step": 209.2663,
-        "tok_per_s": 2446.64,
-        "reps_ms": [
-          209.2345,
-          209.2663,
-          209.4736
-        ],
-        "vram_peak_gib": 58.4058
-      },
-      "speedup_vs_pt": 1.1492
-    }
+    "g4_31b_decode_b1_ctx1024": {"alien_ml":{"ms_per_step":27.0701,"reps_ms":[27.0731,27.0701,27.066],"tok_per_s":36.94,"vram_peak_gib":30.1906},"pytorch":{"ms_per_step":54.0793,"tok_per_s":18.49,"reps_ms":[54.0793,54.08,54.06],"vram_peak_gib":58.3345},"speedup_vs_pt":1.9978},
+    "g4_31b_decode_b8_ctx1024": {"alien_ml":{"ms_per_step":41.5452,"reps_ms":[41.5464,41.5452,41.5428],"tok_per_s":192.56,"vram_peak_gib":36.2553},"pytorch":{"ms_per_step":81.2287,"tok_per_s":98.49,"reps_ms":[81.2256,81.2287,81.2296],"vram_peak_gib":65.8173},"speedup_vs_pt":1.9552},
+    "g4_31b_decode_b32_ctx256": {"alien_ml":{"ms_per_step":48.3133,"reps_ms":[48.3133,48.3058,48.3848],"tok_per_s":662.34,"vram_peak_gib":37.9781},"pytorch":{"ms_per_step":88.3477,"tok_per_s":362.21,"reps_ms":[88.3483,88.3477,88.3405],"vram_peak_gib":67.5306},"speedup_vs_pt":1.8286},
+    "g4_31b_prefill_s512": {"alien_ml":{"ms_per_step":182.1012,"reps_ms":[182.1012,180.6808,182.1599],"tok_per_s":2811.62,"vram_peak_gib":30.747},"pytorch":{"ms_per_step":209.2663,"tok_per_s":2446.64,"reps_ms":[209.2345,209.2663,209.4736],"vram_peak_gib":58.4058},"speedup_vs_pt":1.1492}
   },
-  "summary": {
-    "cells_total": 4,
-    "alien_wins": 4,
-    "geomean_speedup": 1.6926,
-    "min_speedup": 1.1492,
-    "max_speedup": 1.9978
-  }
+  "summary": {"cells_total":4,"alien_wins":4,"geomean_speedup":1.6926,"min_speedup":1.1492,"max_speedup":1.9978}
 }
