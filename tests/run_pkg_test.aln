@@ -503,6 +503,71 @@
        (print (cat "[PASS] " desc))
        (cons (fx+ p-cnt 1) f-cnt)))))
 
+;; Scans from pos to the next ASCII space/tab or end of line ln.
+(def- line-token-end ((ln str) (pos i64) (n i64)) -> i64
+  (if (fx>= pos n)
+    n
+    (let ((b (byte ln pos)))
+      (if (or (fx= b 32) (fx= b 9))
+        pos
+        (line-token-end ln (fx+ pos 1) n)))))
+
+;; True when line ln has marker as an exact space/tab-delimited token (preserving embedded CR bytes).
+(def- line-has-ws-token-p ((ln str) (marker str) (pos i64) (n i64)) -> bool
+  (if (fx>= pos n)
+    nil
+    (let ((b (byte ln pos)))
+      (if (or (fx= b 32) (fx= b 9))
+        (line-has-ws-token-p ln marker (fx+ pos 1) n)
+        (let ((end (line-token-end ln pos n)))
+          (if (equal (sub ln pos end) marker)
+            t
+            (line-has-ws-token-p ln marker end n)))))))
+
+;; True when any stdout line equals marker whole or contains marker as an exact whitespace-delimited token.
+(def- strict-stdout-lines-p ((lines (list str)) (marker str)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (or (equal ln marker) (line-has-ws-token-p ln marker 0 (len ln)))
+        t
+        (strict-stdout-lines-p (cdr lines) marker)))))
+
+;; Runs one test command requiring exit 0, clean stdout/stderr (no [SKIP-SUITE], alien_last_error, or fail lines),
+;; and marker matched strictly as a whole line or exact space/tab-delimited token on stdout only.
+(def- run-strict-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
+  (let* ((res (sh/exec-in-dir repo-dir env-pairs argv ""))
+         (rc (at res 0))
+         (stdout (at res 1))
+         (stderr (at res 2))
+         (out (cat stdout stderr))
+         (p-cnt (car tally))
+         (f-cnt (cdr tally)))
+    (cond
+      ((not (fx= rc 0))
+       (print (cat "[FAIL] " desc ": execution exited non-zero (" (str rc) ")"))
+       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+       (cons p-cnt (fx+ f-cnt 1)))
+      ((or (s/contains stdout "alien_last_error") (s/contains stderr "alien_last_error"))
+       (print (cat "[FAIL] " desc ": alien_last_error reported"))
+       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+       (cons p-cnt (fx+ f-cnt 1)))
+      ((or (s/contains stdout "[SKIP-SUITE]") (s/contains stderr "[SKIP-SUITE]"))
+       (print (cat "[FAIL] " desc ": unexpected [SKIP-SUITE] output"))
+       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+       (cons p-cnt (fx+ f-cnt 1)))
+      ((not (null (tk/fail-lines (cat stdout "\n" stderr))))
+       (print (cat "[FAIL] " desc ": failure line reported"))
+       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+       (cons p-cnt (fx+ f-cnt 1)))
+      ((and (stringp marker) (not (strict-stdout-lines-p (s/split-lines stdout) marker)))
+       (print (cat "[FAIL] " desc ": missing exact stdout marker " marker))
+       (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+       (cons p-cnt (fx+ f-cnt 1)))
+      (t
+       (print (cat "[PASS] " desc))
+       (cons (fx+ p-cnt 1) f-cnt)))))
+
 ;; Runs one test command requiring exit 0 and marker as a substring of the combined output (see run-check-with).
 (def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
   (run-check-with repo-dir desc argv env-pairs marker nil tally))
@@ -593,9 +658,11 @@
                              (append extra-flags (list "--lib-dir" "lib" "--file" file "--out-obj" wout)))
                      nil nil tally)))
           (if (sh/file-p wout)
-            (run-marker-check repo-dir (cat name " wasm32 compact/no-tail-call -O2 (node wasi)")
+            (run-strict-marker-check repo-dir (cat name " wasm32 compact/no-tail-call -O2 (node wasi)")
               (list node "-e" js wout) nil marker t1)
-            t1))))))
+            (progn
+              (print (cat "[FAIL] " name " wasm32 compact/no-tail-call -O2 (node wasi): missing output " wout))
+              (cons (car t1) (fx+ (cdr t1) 1)))))))))
 
 ;; Compiles snippet src into a temp file under tmp-dir and verifies that build/alien exits non-zero with err-needle.
 (def run-reject-check (repo-dir alien tmp-dir name desc src err-needle tally) (!io !fs !exec)
@@ -2777,6 +2844,30 @@
       ((and (fx= (at res 0) 0) (s/contains out "[SKIP]")) (progn (print-skips (skip-lines out)) tally))
       (t (progn (print (cat "[FAIL] " desc)) (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))
 
+;; Runs rope_crdt_regress_test under Node WASI with --wasm-compact --wasm-no-tail-call --verify-ir.
+(def- run-ropecrdt-wasm ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((file "tests/stdlib/text/rope_crdt_regress_test.aln")
+         (_h (write-file (sh/path-join tmp-dir "text_test_helpers.aln")
+               (read-file (sh/path-join repo-dir "tests/stdlib/text/text_test_helpers.aln"))))
+         (wsrc (sh/path-join tmp-dir "rope_crdt_regress_wasi.aln"))
+         (_w (write-file wsrc (cat (s/replace-all (read-file (sh/path-join repo-dir file)) "(def main () -> str"
+                                     "(def wasm-test-main () -> str")
+                                "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n"))))
+    (run-wasm32-compact-marker repo-dir alien tmp-dir "rope_crdt_regress" wsrc
+      (list "--strict-types" "--caps" "io" "--verify-ir") "ROPECRDT_REGRESS_OK" tally)))
+
+;; Checks all 14 hot text.rope and store.crdt_rga kernels for 0 opt fallbacks on both x86-64 and AArch64.
+(def- run-ropecrdt-hot-kernels ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let ((fns "text.rope/c2b,text.rope/c2b-leaf,text.rope/ins-leaf,text.rope/del-leaf,text.rope/char-off,text.rope/char-off-back,text.rope/line-in-leaf,store.crdt_rga/batch-loop-2rep,store.crdt_rga/scatter-2rep,store.crdt_rga/merge-plan-loop,store.crdt_rga/vis-pos,store.crdt_rga/integrate-ins-local,store.crdt_rga/del-direct-12,store.crdt_rga/scan-id-c8-fast"))
+    (->> tally
+      (run-marker-check repo-dir "ropecrdt hot kernels x86-64 -O2 --fail-on-opt-fallback"
+        (list alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+              "--file" "tests/stdlib/text/rope_crdt_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" fns)
+        nil "0 fallback(s)")
+      (run-marker-check repo-dir "ropecrdt hot kernels aarch64 -O2 --fail-on-opt-fallback"
+        (list alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+              "--file" "tests/stdlib/text/rope_crdt_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" fns)
+        nil "0 fallback(s)"))))
 ;; Builds the HTTP/2 and WebSocket hostile suite for aarch64-linux -O2 and runs its crafted attacks, oracles and 5,000
 ;; mutants under qemu-aarch64 ([SKIP] without it).
 (def- run-h2ws-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -4316,16 +4407,20 @@
       (ra run-modes "crypto_proto_hostile --strict-types --caps io,try" "tests/stdlib/net/crypto_proto_hostile_test.aln"
         ("--strict-types" "--caps" "io,try") "CRYPTO_PROTO_HOSTILE_OK" all)
       (rat run-caps-a64 "crypto_proto_hostile" "tests/stdlib/net/crypto_proto_hostile_test.aln" "io,try")))
-    ;; Section ropecrdt: zero-caps strict compiles of the text.rope, text.merge3 and CRDT modules, the pure differential and SEC suite
-    ;; and the adversarial-review regressions in every mode and on AArch64, the hostile + 64,000-decode fuzz suite at -O2
-    ;; and GC64K, and the git merge-file oracle.
+    ;; Section ropecrdt: zero-caps strict compiles of the rope/merge3/CRDT/RGA/wire modules, dual-target hot-kernel
+    ;; --fail-on-opt-fallback gates, the pure suite (every mode + AArch64), the regression suite (every mode + AArch64
+    ;; + Wasm32 compact/no-tail-call Node WASI), the hostile + 64,000-decode fuzz suite, and the git merge-file oracle.
     (sec "ropecrdt" '((rat run-pdf-compiles ("text.rope" "text.merge3" "store.crdt" "store.crdt_rga" "store.crdt_wire"))
+      (ra run-opt-fallback-dual "text.rope (7 @opt-hot)" "lib/text/rope.aln")
+      (ra run-opt-fallback-dual "store.crdt_rga (7 @opt-hot)" "lib/store/crdt_rga.aln")
+      (ra run-ropecrdt-hot-kernels)
       (ra run-modes "rope_crdt rope oracle + git-pinned merges + 2,000 SEC runs --strict-types --caps none" "tests/stdlib/text/rope_crdt_test.aln" strict
         "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "rope_crdt" "tests/stdlib/text/rope_crdt_test.aln")
       (ra run-modes "rope_crdt_regress adversarial-review regressions --strict-types --caps none" "tests/stdlib/text/rope_crdt_regress_test.aln" strict
         "ROPECRDT_REGRESS_OK" all)
       (rat run-pure-a64 "rope_crdt_regress" "tests/stdlib/text/rope_crdt_regress_test.aln")
+      (rat run-ropecrdt-wasm)
       (ra run-modes "rope_crdt_hostile crafted + 64,000 mutated frame decodes (0 raises)" "tests/stdlib/text/rope_crdt_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" (o2 o2gc))
       (ra run-ropecrdt-oracle)))

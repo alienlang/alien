@@ -10,6 +10,7 @@
 ;;; revision. Prints "ALL_TESTS_PASSED <n> checks ROPECRDT_REGRESS_OK" or "FAIL: <labels>".
 
 (import result :as r)
+(import text.rope :as rp)
 (import text.diff :as df)
 (import text.merge3 :as m3)
 (import store.crdt :as cr)
@@ -887,13 +888,206 @@
       (th/ckb "R20 126-split 2-replica batch stays O(1) stack on Wasm32 --wasm-no-tail-call (batch == seq)" split126-ok)
       (th/ckb "R20 compact-wb-all on 700 alternating 8B/32B blocks stays O(1) stack on Wasm32 --wasm-no-tail-call" alt-ok))))
 
+;; Checks rope-char->byte agrees with flat UTF-8 scan at every char index ci..nc.
+(def- rp-c2b-all-ok ((rp0 rp/Rope) (s str) (ci i64) (bi i64) (nc i64)) -> bool
+  (if (fx> ci nc)
+    t
+    (let ((got (match (rp/rope-char->byte rp0 ci) ((r/Ok v) v) ((r/Err _e) -1))))
+      (cond
+        ((not (fx= got bi)) nil)
+        ((fx= ci nc) t)
+        (t
+         (let* ((b (byte s bi)) (step (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4))))
+           (rp-c2b-all-ok rp0 s (fx+ ci 1) (fx+ bi step) nc)))))))
+
+;; Verifies packed rope ll (la in bits 27..53), non-nullable del-leaf, 7B/14B/28B SWAR char-off/char-off-back,
+;; RGA BMP U+FFFF vs astral U+20000/U+10FFFF/emoji u64 codec, k=3 inline bwt, even/odd lcb0/lcb1 buckets, and find-2reps-8.
+(def- t-swar-ll-u64-even-odd ((tl th/Tally)) -> th/Tally
+  (let* (;; Part A: Rope SWAR char-off / char-off-back across 7B ASCII, 7B/14B/28B mixed UTF-8, and <7B tail
+         (s-ea (th/fixture-bytes (list 195 169)))
+         (s-eu (th/fixture-bytes (list 226 130 172)))
+         (s-em (th/fixture-bytes (list 240 159 152 128)))
+         (s-ja (th/fixture-bytes (list 230 151 165 230 156 172 232 170 158)))
+         (s-al (th/fixture-bytes (list 206 177)))
+         (su (cat "abcdefg" s-ea s-eu s-em "xy" "12345678901234" s-ja s-em s-ea s-eu
+                  "01234567890123456789012345678" s-ea s-em "abc"))
+         (ru (match (rp/rope-from-str su) ((r/Ok v) v) ((r/Err e) (error e))))
+         (swar-ok (and (rp-c2b-all-ok ru su 0 0 (rp/rope-char-len ru)) (null (rp/rope-check ru))))
+         ;; Part B: Rope packed ll (la on internal nodes) across multi-leaf insert/delete/b2l/l2b/line-in-leaf
+         (s-line (cat "line-" s-al s-em "\n"))
+         (ml (th/rep s-line 300))
+         (rm0 (match (rp/rope-from-str ml) ((r/Ok v) v) ((r/Err e) (error e))))
+         (rm1 (match (rp/rope-insert rm0 0 "top\n") ((r/Ok v) v) ((r/Err e) (error e))))
+         (rm2 (match (rp/rope-insert rm1 (rp/rope-len rm1) "bot\n") ((r/Ok v) v) ((r/Err e) (error e))))
+         (mid (match (rp/rope-line-start rm2 150) ((r/Ok v) v) ((r/Err e) (error e))))
+         (rm3 (match (rp/rope-insert rm2 mid "mid\n") ((r/Ok v) v) ((r/Err e) (error e))))
+         (rm4 (match (rp/rope-delete rm3 mid (fx+ mid 4)) ((r/Ok v) v) ((r/Err e) (error e))))
+         (bad-del-l (match (rp/rope-delete rm4 10 11) ((r/Err _e) t) ((r/Ok _v) nil)))
+         (bad-del-r (match (rp/rope-delete rm4 (fx- (rp/rope-len rm4) 7) (fx- (rp/rope-len rm4) 6)) ((r/Err _e) t) ((r/Ok _v) nil)))
+         (cross-del (match (rp/rope-delete rm4 484 580) ((r/Ok v) (null (rp/rope-check v))) ((r/Err _e) nil)))
+         (full-del-ok (match (rp/rope-delete rm4 0 (rp/rope-len rm4))
+                        ((r/Ok v) (and (fx= (rp/rope-len v) 0) (fx= (rp/rope-height v) 1) (null (rp/rope-check v))))
+                        ((r/Err _e) nil)))
+         (ll-ok (and (null (rp/rope-check rm4)) (fx= (rp/rope-line-count rm4) 303)
+                     (fx= (rp/rope-height rm4) (rp/rope-height rm3)) full-del-ok
+                     (match (rp/rope-line rm4 0) ((r/Ok v) (equal v "top\n")) ((r/Err _e) nil))
+                     (match (rp/rope-line rm4 150) ((r/Ok v) (equal v s-line)) ((r/Err _e) nil))
+                     (match (rp/rope-line rm4 301) ((r/Ok v) (equal v "bot\n")) ((r/Err _e) nil))
+                     (match (rp/rope-byte->line-col rm4 mid) ((r/Ok p) (and (fx= (car p) 150) (fx= (cdr p) 0))) ((r/Err _e) nil))
+                     bad-del-l bad-del-r cross-del))
+         ;; Part C: RGA write-c8-bmp (cp=65535 U+FFFF) vs astral (cp=131072 U+20000 & U+10FFFF & emoji) + asymmetric bA!=bB + k=3 bwt
+         (s65535 (strbuf-to-str (rf/push-cp (strbuf-new 4) 65535)))
+         (s131072 (strbuf-to-str (rf/push-cp (strbuf-new 4) 131072)))
+         (smaxcp (strbuf-to-str (rf/push-cp (strbuf-new 4) 1114111)))
+         (s1f600 (strbuf-to-str (rf/push-cp (strbuf-new 4) 128512)))
+         (da0 (okd (rga/rga-apply-ops (ins (ins (ins (ins (doc 1) 0 "abc") 1 s65535) 2 s131072) 3 (cat s1f600 "z"))
+                     (list (rga/RgaIns 2 1 10 0 "pqrst") (rga/RgaIns 3 1 11 0 "m")))))
+         (bops3 (list (rga/RgaIns 2 6 20 (mk-pid 2 5) "xyz") (rga/RgaIns 2 9 23 (mk-pid 2 8) s65535)
+                      (rga/RgaIns 2 10 24 (mk-pid 2 9) s131072) (rga/RgaIns 2 11 25 (mk-pid 2 10) (cat smaxcp "q"))
+                      (rga/RgaIns 3 2 21 (mk-pid 3 1) "uvw") (rga/RgaIns 3 5 26 (mk-pid 3 4) "hi")
+                      (rga/RgaIns 3 7 28 (mk-pid 3 6) s65535) (rga/RgaDel 2 13 29 (mk-pid 2 8))
+                      (rga/RgaDel 3 8 30 (mk-pid 3 4))))
+         (db-bat (okd (rga/rga-apply-ops da0 bops3)))
+         (db-seq (apply-seq da0 bops3))
+         (bmp-ok (and (rga/rga-equal db-bat db-seq) (equal (rga/rga-text db-bat) (rga/rga-text db-seq))
+                      (fx>= (string-find (rga/rga-text db-bat) s65535 0) 0)
+                      (fx>= (string-find (rga/rga-text db-bat) s131072 0) 0)
+                      (fx>= (string-find (rga/rga-text db-bat) smaxcp 0) 0)
+                      (fx>= (string-find (rga/rga-text db-bat) s1f600 0) 0)
+                      (null (rga/rga-check db-bat))))
+         ;; Part D: RGA even/odd lcb0/lcb1 LocDelta across >= 4 chunks + double-dirty + nth-set-bit i0=0,1,>=2 + find-2reps-8 3-rep fallback
+         (dch0 (mk-full-blocks (doc 1) 0 200))
+         (dch1 (deld (ins (deld (ins (deld (ins dch0 10 "ab") 10 1) 3500 "cd") 3500 1) 7000 "ef") 7000 1))
+         (dch2 (ins (deld (ins dch1 10500 "gh") 10500 2) 10500 "ij"))
+         (dch-peer (okd (rga/rga-merge (doc 5) dch2)))
+         (ops3rep (list (rga/RgaIns 2 1 10 0 "a") (rga/RgaIns 2 2 11 (mk-pid 2 1) "b")
+                        (rga/RgaIns 3 1 12 0 "c") (rga/RgaIns 3 2 13 (mk-pid 3 1) "d")
+                        (rga/RgaIns 2 3 14 (mk-pid 2 2) "e") (rga/RgaIns 3 3 15 (mk-pid 3 2) "f")
+                        (rga/RgaIns 2 4 16 (mk-pid 2 3) "g") (rga/RgaIns 3 4 17 (mk-pid 3 3) "h")
+                        (rga/RgaIns 4 1 18 0 "i") (rga/RgaIns 4 2 19 (mk-pid 4 1) "j")))
+         (r3-bat (okd (rga/rga-apply-ops (doc 1) ops3rep)))
+         (r3-seq (apply-seq (doc 1) ops3rep))
+         (eo-ok (and (null (rga/rga-check dch2)) (rga/rga-equal dch2 dch-peer)
+                     (rga/rga-equal r3-bat r3-seq) (equal (rga/rga-text r3-bat) (rga/rga-text r3-seq))
+                     (null (rga/rga-check r3-bat)))))
+    (->> tl
+      (th/ckb "rope 7B/14B/28B SWAR + ASCII char-off/char-off-back exact at all UTF-8 boundaries" swar-ok)
+      (th/ckb "rope packed ll (la) right-descent line queries, non-nullable del-leaf & bad-boundary err" ll-ok)
+      (th/ckb "RGA BMP U+FFFF vs astral U+20000/U+10FFFF/emoji u64 codec and k=3 inline bwt batch == seq" bmp-ok)
+      (th/ckb "RGA even/odd lcb0/lcb1 multi-chunk LocDelta, nth-set-bit 0/1/2+, and find-2reps-8 3-rep fallback" eo-ok))))
+
+;; True when rga-apply-ops returns Err matching want (or any Err when want is empty).
+(def- rga-ops-err-p ((d rga/RgaText) (ops (list rga/RgaOp)) (want str)) -> bool
+  (match (rga/rga-apply-ops d ops)
+    ((r/Err e) (or (equal want "") (equal e want)))
+    ((r/Ok _v) nil)))
+
+;; Builds n contiguous 1-char ops from replica r starting at seq s and lamport l.
+(def- mk-seq-ops ((r i64) (s i64) (l i64) (n i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (fx<= n 0)
+    (reverse acc)
+    (mk-seq-ops r (fx+ s 1) (fx+ l 1) (fx- n 1) (cons (rga/RgaIns r s l 0 "a") acc))))
+
+;; Builds n contiguous k=3 ops from replica r starting at seq s and lamport l.
+(def- mk-k3-ops ((r i64) (s i64) (l i64) (n i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (fx<= n 0)
+    (reverse acc)
+    (mk-k3-ops r (fx+ s 3) (fx+ l 3) (fx- n 1) (cons (rga/RgaIns r s l 0 "xyz") acc))))
+
+;; Replays 1,048,560-elem prefix + k=3 runs crossing 2^20 for replica A and replica B (single shared base doc).
+(def- cap20-ok-p () -> bool
+  (let* ((lim20 (rga/make-crdtlimits 1100000 4096 4096 131072 4194304))
+         (g0 (car (grow-bigseq-loop (docl lim20 2) (th/rep "a" 100000) 10 nil)))
+         (d20 (car (insp g0 (rga/rga-len g0) (th/rep "a" 48560))))
+         (opsA (mk-k3-ops 2 1048561 1048561 8 nil))
+         (dbA (okd (rga/rga-apply-ops d20 opsA)))
+         (dsA (apply-seq d20 opsA))
+         (opsB (cons (rga/RgaIns 3 1 1048561 0 "q") (mk-k3-ops 2 1048561 1048562 8 nil)))
+         (dbB (okd (rga/rga-apply-ops d20 opsB)))
+         (dsB (apply-seq d20 opsB)))
+    (and (fx= (rga/rga-len dbA) 1048584) (fx= (rga/rga-len dsA) 1048584)
+         (equal (rga/rga-digest dbA) (rga/rga-digest dsA))
+         (equal (cr/vc-entries (rga/rga-vclock dbA)) (cr/vc-entries (rga/rga-vclock dsA)))
+         (fx= (rga/rga-len dbB) 1048585) (fx= (rga/rga-len dsB) 1048585)
+         (equal (rga/rga-digest dbB) (rga/rga-digest dsB))
+         (equal (cr/vc-entries (rga/rga-vclock dbB)) (cr/vc-entries (rga/rga-vclock dsB))))))
+
+;; Verifies hostile max60/min60/neg-rep frames, high-bit nth-set-bit, 2^20 seq cap, odd-only lcb1 flush, lAB/bAB checks.
+(def- t-rga-boundary-and-odd-flush ((tl th/Tally)) -> th/Tally
+  (let* ((max60 1152921504606846975) (min60 -1152921504606846976)
+         (base7 (mk-seq-ops 2 1 1 7 nil)) (base9 (mk-seq-ops 2 1 1 9 nil))
+         (d0 (doc 1))
+         ;; 1. Hostile s0 = max60 (k=2,3,6) & min60 (RgaIns & RgaDel) on 8-op & post-8 frames + neg replica id
+         (wrap-ok
+          (and (rga-ops-err-p d0 (append base7 (list (rga/RgaIns 2 max60 20 0 "ab"))) "")
+               (rga-ops-err-p d0 (append base7 (list (rga/RgaIns 2 max60 20 0 "abc"))) "")
+               (rga-ops-err-p d0 (append base7 (list (rga/RgaIns 2 max60 20 0 "abcdef"))) "")
+               (rga-ops-err-p d0 (append base9 (list (rga/RgaIns 2 max60 20 0 "ab"))) "")
+               (rga-ops-err-p d0 (append base7 (list (rga/RgaIns 2 min60 20 0 "ab"))) "")
+               (rga-ops-err-p d0 (append base9 (list (rga/RgaIns 2 min60 20 0 "ab"))) "")
+               (rga-ops-err-p d0 (append base7 (list (rga/RgaDel 2 min60 20 (mk-pid 2 1)))) "")
+               (rga-ops-err-p d0 (append base9 (list (rga/RgaDel 2 min60 20 (mk-pid 2 1)))) "")
+               (rga-ops-err-p d0 (append base7 (list (rga/RgaDel 2 max60 20 (mk-pid 2 1)))) "")
+               (rga-ops-err-p d0 (append base7 (list (rga/RgaIns -1 1 20 0 "a"))) "crdt: op replica id out of range")
+               (rga-ops-err-p d0 (cons (rga/RgaIns -1 1 20 0 "a") base7) "crdt: op replica id out of range")
+               (rga-ops-err-p d0 (append base7 (list (rga/RgaDel -1 1 20 (mk-pid 2 1)))) "crdt: op replica id out of range")))
+         ;; 2. nth-set-bit i0=0,1,2 under dm != 0 with first live element at slot 40
+         (dn0 (deld (ins (doc 1) 0 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0123456789") 0 40))
+         (dn1 (deld (deld (ins (ins dn0 0 "A") 2 "B") 2 1) 1 1))
+         (dn2 (deld dn0 0 1))
+         (nth-ok (and (equal (rga/rga-text dn1) "A123456789") (fx= (rga/rga-len dn1) 10) (null (rga/rga-check dn1))
+                      (equal (rga/rga-text dn2) "123456789") (fx= (rga/rga-len dn2) 9) (null (rga/rga-check dn2))))
+         ;; 3. 2^20 seq cap crossing 1048561..1048584 with k=3 runs (shared base doc for Wasm32 heap)
+         (cap20-ok (cap20-ok-p))
+         ;; 4. Dirty ODD chunk (ci=1, lcb1 ONLY, lcb0 == nil) flushed via launch-batch-2rep AND split-local-fast
+         (dclean (okd (rga/rga-merge (doc 1) (mk-full-blocks (doc 2) 0 130))))
+         (dodd (deld dclean 2000 1))
+         (bops-odd (append (mk-seq-ops 3 1 50000 4 nil) (mk-seq-ops 4 1 50010 4 nil)))
+         (dodd-bat (okd (rga/rga-apply-ops dodd bops-odd)))
+         (dodd-seq (apply-seq dodd bops-odd))
+         (dodd-spl (ins dodd 2000 "wxyz"))
+         (dodd-spl-m (okd (rga/rga-merge (doc 5) dodd-spl)))
+         (odd-ok (and (rga/rga-equal dodd-bat dodd-seq) (equal (rga/rga-text dodd-bat) (rga/rga-text dodd-seq))
+                      (null (rga/rga-check dodd-bat)) (null (rga/rga-check dodd-seq))
+                      (equal (rga/rga-text (deld dodd-seq 2000 1)) (rga/rga-text (deld dodd-bat 2000 1)))
+                      (null (rga/rga-check dodd-spl))
+                      (rga/rga-equal dodd-spl dodd-spl-m) (fx= (rga/rga-len dodd-spl) (fx+ (rga/rga-len dclean) 3))))
+         ;; 5. lAB Lamport packing for replica B (rlam(3)=100 rejects l=100), contiguous bAB fast path (bA=6, bB=2 -> vc 9,5),
+         ;;    gapped replica-B bAB (4 pending), and multi-chunk cross-chunk delete across even/odd chunk boundary
+         (dl0 (okd (rga/rga-apply-op (doc 1) (rga/RgaIns 3 1 100 0 "abc"))))
+         (lab-ok (rga-ops-err-p dl0 (append (mk-seq-ops 2 1 101 7 nil) (list (rga/RgaIns 3 4 100 0 "s"))) ""))
+         (dg0 (okd (rga/rga-apply-ops (doc 1) (list (rga/RgaIns 2 1 10 0 "pqrst") (rga/RgaIns 3 1 11 0 "m")))))
+         (cops (append (mk-seq-ops 2 6 20 4 nil) (mk-seq-ops 3 2 30 4 nil)))
+         (dc-bat (okd (rga/rga-apply-ops dg0 cops)))
+         (dc-seq (apply-seq dg0 cops))
+         (cbab-ok (and (equal (cr/vc-entries (rga/rga-vclock dc-bat)) (list (cons 2 9) (cons 3 5)))
+                       (fx= (rga/rga-pending-count dc-bat) 0)
+                       (rga/rga-equal dc-bat dc-seq) (equal (rga/rga-text dc-bat) (rga/rga-text dc-seq))
+                       (null (rga/rga-check dc-bat))))
+         (gops (append (mk-seq-ops 2 6 20 4 nil) (mk-seq-ops 3 6 30 4 nil)))
+         (dg-bat (okd (rga/rga-apply-ops dg0 gops)))
+         (dg-seq (apply-seq dg0 gops))
+         (bab-ok (and cbab-ok (fx= (rga/rga-pending-count dg-bat) 4) (rga/rga-equal dg-bat dg-seq) (null (rga/rga-check dg-bat))))
+         (dx0 (deld dclean 1700 120))
+         (dx-m (okd (rga/rga-merge (doc 6) dx0)))
+         (xchunk-ok (and (fx= (rga/rga-len dx0) (fx- (rga/rga-len dclean) 120))
+                         (rga/rga-equal dx0 dx-m) (equal (rga/rga-text dx0) (rga/rga-text dx-m))
+                         (null (rga/rga-check dx0)))))
+    (->> tl
+      (th/ckb "RGA hostile max60/min60 seq wrap & neg replica in 8-op/post-8 frames return Err" wrap-ok)
+      (th/ckb "RGA nth-set-bit i0=0,1,2 under dm!=0 with first live at slot 40 yields exact text" nth-ok)
+      (th/ckb "RGA 2^20 seq cap crossing 1048561..1048584 with k=3 runs matches sequential" cap20-ok)
+      (th/ckb "RGA odd-chunk-only lcb1 LocDelta flush via launch-batch-2rep and split-local-fast" odd-ok)
+      (th/ckb "RGA lAB Lamport check, contiguous bAB fast path (vc 9,5), gapped bAB (4 pending) & cross-chunk del"
+        (and lab-ok bab-ok xchunk-ok)))))
+
 ;; Runs every regression group.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9) (t-r10)
               (t-r11-wasm-stack) (t-r12-batch-and-replicas) (t-r13-dead2-splits-and-persist)
               (t-r14-batch-limits-and-hostile) (t-r15-review-b) (t-r16-high-replicas-and-bigseq)
               (t-r17-rslot-neg-and-wasm-split-storm) (t-r18-compact12-dlog2-bidir) (t-r19-wovl-chain-and-long-delete)
-              (t-r20-cmax64-u56-plan-and-lcbvis-old))))
+              (t-r20-cmax64-u56-plan-and-lcbvis-old) (t-swar-ll-u64-even-odd) (t-rga-boundary-and-odd-flush))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (cat "FAIL: " (format-sexp (reverse (th/tally-fails tl)))))))
