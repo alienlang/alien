@@ -166,8 +166,10 @@ typedef struct {
     uint64_t handle;
 } RtPlanRef;
 
+enum { RT_PLAN_KARG_RO = 1, RT_PLAN_KARG_WO = 2, RT_PLAN_KARG_SCALAR = 3 };
+
 typedef struct {
-    uint8_t arg_kind; /* 'r'=1, 'w'=2, 's'=3 */
+    uint8_t arg_kind; /* RT_PLAN_KARG_RO/WO/SCALAR */
     RtDtype dtype;
     RtPlanRef ref;    /* for 'r' / 'w' */
     AlienArg scalar;  /* for 's' */
@@ -1269,7 +1271,8 @@ static bool rt_plan_ref_handles_live(RtState *st, const RtCompiledPlan *pl) {
         if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
             for (int a = 0; a < op->klaunch->nargs; ++a) {
                 const RtPlanKernelArg *pa = &op->klaunch->args[a];
-                if ((pa->arg_kind == 1 || pa->arg_kind == 2) && pa->ref.kind == REF_HANDLE &&
+                if ((pa->arg_kind == RT_PLAN_KARG_RO || pa->arg_kind == RT_PLAN_KARG_WO) &&
+                    pa->ref.kind == REF_HANDLE &&
                     !rt_lookup_handle(st, pa->ref.handle))
                     return false;
             }
@@ -2559,7 +2562,7 @@ static bool rt_plan_parse_op(RtState *st, const char *line, size_t line_len, W6p
             kl->args[a].arg_kind = (uint8_t)ka.arg_kind;
             kl->args[a].dtype = (RtDtype)ka.dtype;
             kl->args[a].writes_ext = ka.writes_ext != 0u;
-            if (ka.arg_kind == 3u) {
+            if (ka.arg_kind == (uint32_t)RT_PLAN_KARG_SCALAR) {
                 if (!rt_parse_scalar_val((RtDtype)ka.dtype, sp + ka.val_off, &kl->args[a].scalar)) {
                     free(kl); return P_ERR("bad plan kernel scalar");
                 }
@@ -3363,7 +3366,7 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
             RtSlot *kslots[48] = {0};
             RtSlot ksc[48] = {{0}};
             for (int a = 0; a < kl->nargs; ++a) {
-                if (kl->args[a].arg_kind == 3) continue;
+                if (kl->args[a].arg_kind == RT_PLAN_KARG_SCALAR) continue;
                 kslots[a] = rt_plan_resolve_slot(st, &kl->args[a].ref, reg_h, in_slots);
                 if (kslots[a]) ksc[a] = *kslots[a];
             }

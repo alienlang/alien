@@ -401,7 +401,7 @@
                                     "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                                     "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES"
                                     "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
-                                    "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
+                                    "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES"
                                     (cat "-I" od) "-Iext/ml"
                                     "-c" "ext/ml/alien_ml_rt.c" "-o" bad-o) ""))
              (_nz (if (not (fx= (at nr 0) 0)) t (error "FAIL: expected compile-fail #error without -DALIEN_ML_HAVE_W4C_LEAVES")))

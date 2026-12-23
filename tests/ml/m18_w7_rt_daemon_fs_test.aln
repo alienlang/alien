@@ -87,7 +87,7 @@
                     "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
                     "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                     "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
-                    "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
+                    "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES"
                     "-Iext/ml" "-c" "ext/ml/alien_ml_rt.c" "-o" bad-o) ""))
          (diag (cat (at r 1) "\n" (at r 2))))
     (chk! (cat "Gate 1: expected #error without -DALIEN_ML_HAVE_W7_RT_LEAVES, got rc=" (str (at r 0)) " diag=" diag)
@@ -413,7 +413,7 @@
     (chk! (cat "Gate 2: leaked w7rt_ dynamic symbol in " so-path)
           (no-w7-leak-p (s/split-lines (at r 1))))))
 
-;; Builds fresh dependency leaves, verifies 67/67 live w7rt_* callers in ext/ml/alien_ml_rt.c,
+;; Builds fresh dependency leaves, verifies 66/67 direct w7rt_* callers in ext/ml/alien_ml_rt.c (w7rt_hex_nibble is called internally by w7rt_hex_decode),
 ;; fresh scratch libalien_ml_rt_test.{so,dylib} (auditing 0 leaks), and fresh scratch alien_ml_rt_test daemon.
 (def- build-fresh-rt-artifacts! ((tmp str) (ar str) (al str) (cc str) (darwin bool) (host-objs (list str))) -> str (!io !fs !fs-ro !exec)
   (let* ((deps (sh/path-join tmp "deps"))
@@ -432,8 +432,8 @@
          (r-nu (sh/exec-cmd (list "nm" "-u" rt-o) ""))
          (_nu (chk! (cat "Gate 2: nm -u alien_ml_rt_callers.o failed: " (at r-nu 2)) (fx= (at r-nu 0) 0)))
          (live-w7rt (collect-und-w7rt (s/split-lines (at r-nu 1)) nil))
-         (_lc (chk! (cat "Gate 2: expected 67/67 live w7rt_* production callers in alien_ml_rt.c, got " (str (length live-w7rt)))
-                    (fx= (length live-w7rt) 67)))
+         (_lc (chk! (cat "Gate 2: expected 66 direct w7rt_* production callers in alien_ml_rt.c, got " (str (length live-w7rt)))
+                    (fx= (length live-w7rt) 66)))
          (dl-o (sh/path-join deps "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join deps "rt_dw_stream_leaves.o"))
          (so-objs (append (list dl-o dw-o) (append dep-objs host-objs)))
@@ -492,7 +492,7 @@
          (_ce (chk! (cat "Gate 2: expected exact 67 w7rt_* exports, got " (str total-exp)) (fx= total-exp 67)))
          (_nm (audit-negative-mutations! first-elf first-mac first-want))
          (daemon (build-fresh-rt-artifacts! tmp ar al cc darwin host-objs)))
-    (print "[PASS] Gate 2: Pure-Alien dual-target (ELF64 + Mach-O 64, 0 UND, 0 relocs, STV_HIDDEN/N_PEXT, deterministic, 7 negative mutated-object rejections, exact 67/67 exports + 67/67 live production callers, 0 leaks in fresh scratch .so)")
+    (print "[PASS] Gate 2: Pure-Alien dual-target (ELF64 + Mach-O 64, 0 UND, 0 relocs, STV_HIDDEN/N_PEXT, deterministic, 7 negative mutated-object rejections, exact 67/67 exports + 66 direct production callers, 0 leaks in fresh scratch .so)")
     (cons host-objs daemon)))
 
 ;; Gate 3 C11 harness part 1: headers, ABI structs, and extern declarations for all 67 leaves.
