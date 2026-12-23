@@ -16,7 +16,7 @@
           build-orig-of build-rank-off build-wrow-map fill-wsorted-tw
           csr-bsearch count-shortcuts max-up-row calc-max-up fill-wsorted-unp
           build-jps-plus i32h-push i32h-dn build-alt-landmarks alt-pot-fast alt-pot-step alt-seed-st
-          dial-chain-len dial-fill-f dial-fill-b build-ch-labels)
+          dial512-next-delta fill-i32-val dial-chain-len dial-fill-f dial-fill-b build-ch-labels)
   (import result :as res)
 
   ;; Hard ceilings checked before allocation so every packed vector stays within Alien's 33,554,432-lane cap.
@@ -717,6 +717,19 @@
                (nb (i64-ctz (i32-vec-ref buf (fx+ bm0 nw)))))
           (fx+ (fx- 16 bit) (fx+ (fxshl dw 4) nb))))))
 
+  ;; O(1) 2-level bitmask scan over 32 16-bit words (512 circular Dial buckets, 32-bit summary in i64) returning delta >= 0.
+  (def dial512-next-delta ((buf &i32-vec) (bm0 i64) (cur-d i64) (summary i64)) -> i64
+    (let* ((pos (fxand cur-d 511)) (w (fxshr pos 4)) (bit (fxand pos 15))
+           (rem (fxshr (i32-vec-ref buf (fx+ bm0 w)) bit)))
+      (if (not (fx= rem 0))
+        (i64-ctz rem)
+        (let* ((w1 (fx+ w 1))
+               (rot (fxor (fxshr summary w1) (fxshl (fxand summary (fx- (fxshl 1 w1) 1)) (fx- 31 w))))
+               (dw (i64-ctz rot))
+               (nw (fxand (fx+ w1 dw) 31))
+               (nb (i64-ctz (i32-vec-ref buf (fx+ bm0 nw)))))
+          (fx+ (fx- 16 bit) (fx+ (fxshl dw 4) nb))))))
+
   ;; ---------------------------------------------------------------------------
   ;; Shared 1-Buffer Stride-2 !i32-vec 4-ary Min-Heap (pwfc-specialized, zero f64 casts)
   ;; Layout at base h0: entry i (0 <= i < sz) lives at buf[h0 + 2*i] = key, buf[h0 + 2*i + 1] = val.
@@ -873,21 +886,19 @@
            ((lm0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ (fxshl n 3) 1) 536870911) (fxshl n 3) 1)))
       (build-alt-loop foff ftw roff rtw n 0 l0 b2 mind lm0)))
 
-  ;; Low-register-pressure sequential 4-landmark ALT potential (32B/node, <=4 live GPRs, zero spills).
-  (def alt-pot-fast ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64)) -> i64
+  ;; 6-GP-param zero-spill 4-landmark ALT potential loop (o starts at 8*v, advances by 2 until (o+2)&7 == 0; ~90 asm lines!).
+  (def- alt-pot-loop ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64) (pt i64) (ps i64)) -> i64
     (let* ((f (i32-vec-ref lm o)) (b (i32-vec-ref lm (fx+ o 1)))
-           (pt (i64-max 0 (i64-max (fx- (i32-vec-ref ws q0) f) (fx- b (i32-vec-ref ws (fx+ q0 1))))))
-           (ps (i64-max 0 (i64-max (fx- f (i32-vec-ref ws (fx+ q0 2))) (fx- (i32-vec-ref ws (fx+ q0 3)) b))))
-           (f (i32-vec-ref lm (fx+ o 2))) (b (i32-vec-ref lm (fx+ o 3)))
-           (pt (i64-max pt (i64-max (fx- (i32-vec-ref ws (fx+ q0 4)) f) (fx- b (i32-vec-ref ws (fx+ q0 5))))))
-           (ps (i64-max ps (i64-max (fx- f (i32-vec-ref ws (fx+ q0 6))) (fx- (i32-vec-ref ws (fx+ q0 7)) b))))
-           (f (i32-vec-ref lm (fx+ o 4))) (b (i32-vec-ref lm (fx+ o 5)))
-           (pt (i64-max pt (i64-max (fx- (i32-vec-ref ws (fx+ q0 8)) f) (fx- b (i32-vec-ref ws (fx+ q0 9))))))
-           (ps (i64-max ps (i64-max (fx- f (i32-vec-ref ws (fx+ q0 10))) (fx- (i32-vec-ref ws (fx+ q0 11)) b))))
-           (f (i32-vec-ref lm (fx+ o 6))) (b (i32-vec-ref lm (fx+ o 7)))
-           (pt (i64-max pt (i64-max (fx- (i32-vec-ref ws (fx+ q0 12)) f) (fx- b (i32-vec-ref ws (fx+ q0 13))))))
-           (ps (i64-max ps (i64-max (fx- f (i32-vec-ref ws (fx+ q0 14))) (fx- (i32-vec-ref ws (fx+ q0 15)) b)))))
-      (fxshr (fx- pt ps) 1)))
+           (d0 (fx- (i32-vec-ref ws q0) f)) (pt1 (if (fx> d0 pt) d0 pt))
+           (d1 (fx- b (i32-vec-ref ws (fx+ q0 1)))) (pt2 (if (fx> d1 pt1) d1 pt1))
+           (d2 (fx- f (i32-vec-ref ws (fx+ q0 2)))) (ps1 (if (fx> d2 ps) d2 ps))
+           (d3 (fx- (i32-vec-ref ws (fx+ q0 3)) b)) (ps2 (if (fx> d3 ps1) d3 ps1))
+           (o2 (fx+ o 2)))
+      (if (fx= (fxand o2 7) 0) (fxshr (fx- pt2 ps2) 1) (alt-pot-loop lm ws o2 (fx+ q0 4) pt2 ps2))))
+
+  ;; Low-register-pressure 4-landmark ALT potential (32B/node, 6-GPR loop, zero stack spills!).
+  (def alt-pot-fast ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64)) -> i64
+    (alt-pot-loop lm ws o q0 0 0))
 
   ;; Fallback 4-landmark ALT potential for disconnected directed graphs; returns -1073741824 when v is provably pruned.
   (def alt-pot-step ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64) (k i64) (pt i64) (ps i64)) -> i64

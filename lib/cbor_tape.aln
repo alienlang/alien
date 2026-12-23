@@ -97,25 +97,26 @@
         0
         (cmp-slices-go s a b n))))
 
-  ;; Validates RFC 3629 UTF-8 over pre-bounds-checked s[i..end) using 7-byte SWAR ASCII skips and inline 2/3-byte checks.
+  ;; Validates RFC 3629 UTF-8 over pre-bounds-checked s[i..end) using 7-byte SWAR ASCII skips, ctz jump, and inline 2/3-byte checks.
   (def- cbor-utf8-loop ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx<= (fx+ i 7) end)
-       (let ((w (bytes-u56-at s i)))
-         (cond
-           ((fx= (fxand w 36170086419038336) 0) (cbor-utf8-loop s (fx+ i 7) end))
-           ((fx= (fxand w 2155905152) 0) (cbor-utf8-loop s (fx+ i 4) end))
-           (t (let ((b (fxand w 255)))
-                (cond
-                  ((fx< b 128) (cbor-utf8-loop s (fx+ i 1) end))
-                  ((and (fx>= b 194) (fx<= b 223))
-                   (and (fx= (fxand (fxshr w 8) 192) 128) (cbor-utf8-loop s (fx+ i 2) end)))
-                  ((and (fx>= b 224) (fx<= b 239))
-                   (let ((b1 (fxand (fxshr w 8) 255)) (b2 (fxand (fxshr w 16) 255)))
-                     (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
-                          (or (not (fx= b 224)) (fx>= b1 160)) (or (not (fx= b 237)) (fx< b1 160))
-                          (cbor-utf8-loop s (fx+ i 3) end))))
-                  (t (let ((k (scan/utf8-len s i end))) (and (fx> k 0) (cbor-utf8-loop s (fx+ i k) end))))))))))
+       (let* ((w (bytes-u56-at s i)) (hi (fxand w 36170086419038336)))
+         (if (fx= hi 0)
+           (cbor-utf8-loop s (fx+ i 7) end)
+           (let ((skip (fxshr (i64-ctz hi) 3)))
+             (if (fx> skip 0)
+               (cbor-utf8-loop s (fx+ i skip) end)
+               (let ((b (fxand w 255)))
+                 (cond
+                   ((and (fx>= b 194) (fx<= b 223))
+                    (and (fx= (fxand (fxshr w 8) 192) 128) (cbor-utf8-loop s (fx+ i 2) end)))
+                   ((and (fx>= b 224) (fx<= b 239))
+                    (let ((b1 (fxand (fxshr w 8) 255)) (b2 (fxand (fxshr w 16) 255)))
+                      (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
+                           (or (not (fx= b 224)) (fx>= b1 160)) (or (not (fx= b 237)) (fx< b1 160))
+                           (cbor-utf8-loop s (fx+ i 3) end))))
+                   (t (let ((k (scan/utf8-len s i end))) (and (fx> k 0) (cbor-utf8-loop s (fx+ i k) end)))))))))))
       ((fx>= i end) t)
       (t (let ((rem (fx- end i)))
            (or (cond ((fx>= rem 4) (fx= (fxand (fxor (bytes-u32-at s i) (bytes-u32-at s (fx- end 4))) 2155905152) 0))
@@ -756,6 +757,14 @@
                  (__sd1 (fx+ ,sp-d (if (fx> (fx+ __curd 1) __md) 4198404 4100)))
                  ((__stk1 !i32-vec) (put (put (put (put ,stk __sp (fx+ ,top 1)) (fx+ __sp 1) (fxand ,cur 1073741823)) (fx+ __sp 2) (fxshr ,cur 30)) (fx+ __sp 3) (fx+ ,ti 1))))
             (cbor-tape-loop (put ,tv1 (fx+ ,ti 1) (fxor 4 (fxshl __lo 4))) __stk1 ,s ,n (fx+ ,ke 1) (fx+ ,ti 2) (fx+ ,sz 4) (fx- ,krem 2) (fxshl __lo 3) -1 __sd1)))
+         ((and (fx= __b2 159) (not __det) (not (fx= (fxand ,sp-d 8796093022208) 0))
+               (let ((__curd (fxand (fxshr ,sp-d 12) 1023)) (__mdc (fxand (fxshr ,sp-d 32) 1023)))
+                 (fx< __curd __mdc)))
+          (let* ((__sp (fxand ,sp-d 4095))
+                 (__curd (fxand (fxshr ,sp-d 12) 1023)) (__md (fxand (fxshr ,sp-d 22) 1023))
+                 (__sd1 (fx+ ,sp-d (if (fx> (fx+ __curd 1) __md) 4198404 4100)))
+                 ((__stk1 !i32-vec) (put (put (put (put ,stk __sp (fx+ ,top 1)) (fx+ __sp 1) (fxand ,cur 1073741823)) (fx+ __sp 2) (fxshr ,cur 30)) (fx+ __sp 3) (fx+ ,ti 1))))
+            (cbor-tape-loop (put ,tv1 (fx+ ,ti 1) 4) __stk1 ,s ,n (fx+ ,ke 1) (fx+ ,ti 2) (fx+ ,sz 3) (fx- ,krem 2) 4 -1 __sd1)))
          (t (cbor-tape-loop ,tv1 ,stk ,s ,n ,ke (fx+ ,ti 1) (fx+ ,sz 3) (fx- ,krem 1) (fx+ ,top 1) ,cur ,sp-d)))))
 
   ;; Flat O(1)-stack zero-alloc CBOR preorder tape decoder (top < 0 pops/finishes in-loop; 0 wr_slow on hot path).
