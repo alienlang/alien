@@ -91,6 +91,7 @@ public final class AlienViewReconciler {
     }
 
     private static final int ROLE_NONE = 0, ROLE_MAIN_ROOT = 1, ROLE_CHILD = 2, ROLE_PRES_ROOT = 3;
+    private static final String[] W3_OPS = {"OP_SET_PROP_I32", "OP_SET_PROP_STR", "OP_UNSET_PROP"};
     static final ShadowNode DELETED_SENTINEL = new ShadowNode(0L, -1, 0);
 
     public static final class ValidatedPatch {
@@ -308,6 +309,35 @@ public final class AlienViewReconciler {
             wave3CheckIds.add(id);
         }
 
+        /** Stage a Wave 3 SET_PROP_I32 (mode 0, value val) / SET_PROP_STR (1, s) / UNSET_PROP (2) of propId; the prop
+         *  set, per-kind gate and unset defaults come from am_and_s_w3_prop. */
+        void stageWave3(ShadowNode node, long nodeId, int propId, int val, String s, int mode) {
+            long r = AlienJniBridge.leaf(AlienJniBridge.LEAF_W3_PROP, mode, propId, node.kind, val, 0L, 0L, 0L);
+            if (r == 0L) return;
+            if ((r >> 40) != 0L) {
+                throw new PatchValidationException(W3_OPS[mode] + ": Wave 3 " + ((r & 3L) == 1L
+                    ? "IMAGE prop on non-IMAGE" : "PROP_REFRESHING on non-scroll") + " node " + nodeId);
+            }
+            ShadowNode mut = nodeMut(nodeId, W3_OPS[mode]);
+            int v = (int) r;
+            String sv = (s != null) ? s : "";
+            switch (propId) {
+                case AmProtocol.PROP_IMAGE_FIT:         mut.imageFit = v; break;
+                case AmProtocol.PROP_IMAGE_ASPECT_Q4:   mut.imageAspectQ4 = v; break;
+                case AmProtocol.PROP_REFRESHING:        mut.refreshing = (v != 0); break;
+                case AmProtocol.PROP_NAV_TRANSITION:    mut.navTransition = v; break;
+                case AmProtocol.PROP_A11Y_TRAITS:       mut.a11yTraits = v; break;
+                case AmProtocol.PROP_ENABLED:           mut.enabled = (v != 0); break;
+                case AmProtocol.PROP_ASSET_ID:          mut.assetId = sv; break;
+                case AmProtocol.PROP_IMAGE_URI:         mut.imageUri = sv; break;
+                case AmProtocol.PROP_IMAGE_PLACEHOLDER: mut.imagePlaceholder = sv; break;
+                case AmProtocol.PROP_A11Y_LABEL:        mut.a11yLabel = sv; break;
+                case AmProtocol.PROP_A11Y_ROLE:         mut.a11yRole = sv; break;
+                default: break;
+            }
+            markWave3(nodeId);
+        }
+
         long next()   { return tape[tp++]; }
         long node()   { return w0 >>> 32; }
         int small()   { return (int) ((w0 >>> 8) & 0xFFFFFFL); }
@@ -501,11 +531,7 @@ public final class AlienViewReconciler {
             if (propId == AmProtocol.PROP_NAV_TRANSITION && (isWave3 || profile == AmProtocol.PROFILE_UI_V1)) {
                 nodeMut(nodeId, "OP_SET_PROP_I32").navTransition = val;
             }
-            if (isWave3 && AlienReconcilerSupport.isWave3I32Prop(propId)) {
-                stagedNodes = AlienReconcilerSupport.stageWave3I32Prop(baseNodes, stagedNodes, opCount, node, nodeId,
-                    propId, val);
-                markWave3(nodeId);
-            }
+            if (isWave3) stageWave3(node, nodeId, propId, val, null, 0);
             op.reset(AmProtocol.OP_SET_PROP_I32); op.a = nodeId; op.i0 = propId; op.i1 = val;
             if (node.kind == AmProtocol.VIEW_TEXT_FIELD && propId == AmProtocol.PROP_TEXT_REV) {
                 if (textRevOps == null) textRevOps = new AmProtocol.LongObjMap<AlienReconcilerSupport.ParsedOp>(4);
@@ -528,11 +554,7 @@ public final class AlienViewReconciler {
                 AlienReconcilerSupport.skipTextOp(textOps.put(nodeId, op));
                 nodeMut(nodeId, "OP_SET_PROP_STR").text = decoded;
             }
-            if (isWave3 && AlienReconcilerSupport.isWave3StrProp(propId)) {
-                stagedNodes = AlienReconcilerSupport.stageWave3StrProp(baseNodes, stagedNodes, opCount, node, nodeId,
-                    propId, decoded);
-                markWave3(nodeId);
-            }
+            if (isWave3) stageWave3(node, nodeId, propId, 0, decoded, 1);
         }
 
         private void parseUnsetProp(AlienReconcilerSupport.ParsedOp op) {
@@ -551,10 +573,7 @@ public final class AlienViewReconciler {
             if (propId == AmProtocol.PROP_NAV_TRANSITION && (isWave3 || profile == AmProtocol.PROFILE_UI_V1)) {
                 nodeMut(nodeId, "OP_UNSET_PROP").navTransition = 0;
             }
-            if (isWave3 && AlienReconcilerSupport.isWave3UnsettableProp(propId)) {
-                stagedNodes = AlienReconcilerSupport.stageWave3UnsetProp(baseNodes, stagedNodes, opCount, nodeId, propId);
-                markWave3(nodeId);
-            }
+            if (isWave3) stageWave3(node, nodeId, propId, 0, null, 2);
             op.reset(AmProtocol.OP_UNSET_PROP); op.a = nodeId; op.i0 = propId;
         }
 
