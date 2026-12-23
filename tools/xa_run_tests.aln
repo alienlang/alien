@@ -1776,7 +1776,7 @@
          (pillar-fs (xrt-list-pillar-files repo-root
                       (list "lib/db" "lib/mvc" "lib/web" "lib/browser" "lib/touch" "lib/surface" "lib/series"
                             "lib/stats" "lib/num" "lib/text" "lib/doc" "lib/data" "lib/os" "lib/store" "lib/query"
-                            "lib/devtools" "lib/compress" "lib/jtools" "lib/http") nil))
+                            "lib/devtools" "lib/compress" "lib/jtools" "lib/http" "lib/qr" "lib/vision") nil))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (exp-manifest/xrt-fmt-check-bench-files))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))

@@ -8,7 +8,7 @@ Wave-gated reviewed addenda: PNG Phase P2 + deflate (W4), camera filter/YUV/admi
 
 - **Owned:** `lib/png*.aln`, `lib/webp*.aln`, `lib/image*.aln`, new `lib/media_*.aln`, `lib/gif_quant.aln` (maintenance only), `tests/media/`, `tests/data/media/`, `bench/media/`, `bench/verify/media/`, and media stdlib tests ([`png_test.aln`](../../../tests/stdlib/media/png_test.aln), [`image_test.aln`](../../../tests/stdlib/media/image_test.aln) , [`image_scale_test.aln`](../../../tests/stdlib/media/image_scale_test.aln) ,
   [`gif_webp_test.aln`](../../../tests/stdlib/media/gif_webp_test.aln) , [`gif_webp_hostile_test.aln`](../../../tests/stdlib/media/gif_webp_hostile_test.aln) ).
-- **Kept stable:** Downstream consumers (`jpeg`, `gif*`, `bmp`, `qr_render`, `raster`, `raytrace`, `vision*`, `browser`). Untouched: `src/`, `lib/touch/`, `ext/touch/`, `lib/browser/`, `lib/deflate.aln` (hand-off in Section 6.4), crypto.
+- **Kept stable:** Downstream consumers (`jpeg`, `gif*`, `bmp`, `qr.qr_render`, `raster`, `raytrace`, `vision.*`, `browser`). Untouched: `src/`, `lib/touch/`, `ext/touch/`, `lib/browser/`, `lib/deflate.aln` (hand-off in Section 6.4), crypto.
 - **Announced shared wiring:** `Makefile` (`MEDIA_LEAN_FILES`, `VERIFY_DOMAIN_FILES`, `test-media`, `bench-media` ), [`tests/run_pkg_test.aln`](../../../tests/run_pkg_test.aln) , [`tools/xa_run_tests_lib.aln`](../../../tools/xa_run_tests_lib.aln) , [`tools/scripts/check-test-hygiene.aln`](../../../tools/scripts/check-test-hygiene.aln) , [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) ,
   `docs/{benchmarks,cli-and-tooling,verification-and-security}.md`, [`bench/gif_webp/`](../../../bench/gif_webp/README.md) .
 

@@ -5,9 +5,9 @@
 (import crypto :as cr)
 (import image :as img)
 (import png :as png)
-(import vision :as vis)
-(import vision_conv :as vc)
-(import vision_geom :as vg)
+(import vision.vision :as vis)
+(import vision.vision_conv :as vc)
+(import vision.vision_geom :as vg)
 (import media_stdlib_helpers :only (f64v-eq?))
 
 ;; Raises immediately if ok is false.

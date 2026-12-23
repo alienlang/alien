@@ -1,7 +1,7 @@
 ;;; The eight QR masks and the four ISO/IEC 18004 mask-selection penalties.
-(module qr_mask
+(module qr.qr_mask
   (export qr-mask-bit qr-masked qr-best-mask qr-place-masked qr-read-wire QrMask qrmask-number qrmask-modules)
-  (import qr_layout :as q)
+  (import qr.qr_layout :as q)
 
   ;; Precomputes all 96 exact period-(6,12) QR column masks (0..47 = down order, 48..95 = reversed up order) via macro.
   (defmacro qr-mask-tab96 ()
