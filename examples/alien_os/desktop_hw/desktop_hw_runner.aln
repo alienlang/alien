@@ -13,6 +13,7 @@
 ;;;                              [--verify-ppm FILE]
 
 (import sh :as sh)
+(import desktop_hw_paths :as paths)
 (import str :as s)
 (import result :as res)
 (import os.ui_access :as ui)
@@ -86,68 +87,6 @@
          (i (string-find text pat 0)))
     (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))
 
-;; Strip trailing '/' bytes while keeping a single leading '/' for root paths.
-(def- strip-slashes ((p str)) -> str
-  (let ((n (len p)))
-    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
-      (strip-slashes (sub p 0 (fx- n 1)))
-      p)))
-
-;; Parse an octal permission string into an integer, or -1 on invalid digits.
-(def- parse-octal ((txt str) (i i64) (acc i64)) -> i64
-  (if (fx>= i (len txt))
-    (if (fx> (len txt) 0) acc -1)
-    (let ((c (byte txt i)))
-      (if (and (fx>= c 48) (fx<= c 55))
-        (parse-octal txt (fx+ i 1) (fx+ (fx* acc 8) (fx- c 48)))
-        -1))))
-
-;; Query current effective UID via `id -u`, or "" on failure.
-(def- current-uid () -> str (!fs-ro !exec)
-  (let ((r (sh/exec-timeout 10 nil (list "id" "-u") "")))
-    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
-
-;; Verify via lstat (`stat -c`) that path p is not a symlink, has exact file type want-type,
-;; is owned by current UID, and is neither group- nor world-writable (mode & 0022 == 0).
-(def- validate-safe-entry ((p str) (want-type str)) -> (res/Result str str) (!fs-ro !exec)
-  (let* ((clean (strip-slashes p))
-         (uid (current-uid)))
-    (cond
-      ((or (fx= (len clean) 0) (equal clean "/"))
-       (res/Err (cat "invalid path: " p)))
-      ((sh/symlink-p clean)
-       (res/Err (cat "unsafe path (symlink rejected): " clean)))
-      ((fx= (len uid) 0)
-       (res/Err "cannot determine current UID"))
-      (t
-       (let ((r (sh/exec-timeout 10 nil (list "stat" "-c" "%F|%u|%a" "--" clean) "")))
-         (if (not (fx= (at r 0) 0))
-           (res/Err (cat "cannot stat path: " clean))
-           (let* ((parts (s/split-str (s/trim (at r 1)) "|"))
-                  (ftype (if (pairp parts) (car parts) ""))
-                  (owner (if (and (pairp parts) (pairp (cdr parts))) (cadr parts) ""))
-                  (mode-s (if (and (pairp parts) (pairp (cdr parts)) (pairp (cddr parts))) (car (cddr parts)) ""))
-                  (mode (parse-octal mode-s 0 0)))
-             (cond
-               ((not (equal ftype want-type))
-                (res/Err (cat "unsafe path (expected " want-type ", got " ftype "): " clean)))
-               ((not (equal owner uid))
-                (res/Err (cat "unsafe path (owner uid=" owner " != current uid=" uid "): " clean)))
-               ((or (fx< mode 0) (not (fx= (fxand mode 18) 0)))
-                (res/Err (cat "unsafe path (group- or world-writable mode=" mode-s "): " clean)))
-               (t (res/Ok clean))))))))))
-
-;; Create a fresh private 0700 directory under template tpl via mktemp -d and verify ownership/permissions.
-(def- make-private-dir ((tpl str)) -> (res/Result str str) (!fs-ro !fs !exec)
-  (let* ((r (sh/exec-timeout 10 nil (list "mktemp" "-d" tpl) ""))
-         (d (s/trim (at r 1))))
-    (if (or (not (fx= (at r 0) 0)) (fx= (len d) 0))
-      (res/Err (cat "mktemp -d failed for " tpl))
-      (let ((rc (sh/exec-timeout 10 nil (list "chmod" "0700" "--" d) "")))
-        (if (not (fx= (at rc 0) 0))
-          (res/Err (cat "chmod 0700 failed on " d))
-          (validate-safe-entry d "directory"))))))
-
 ;; Resolve work directory into #(work-path owned-temp-bool) with strict symlink/owner/mode validation.
 (def- resolve-safe-work ((opts (map str any))) -> (res/Result (vec any) str) (!fs-ro !fs !exec)
   (let* ((w (get-or opts "--work-dir" ""))
@@ -157,28 +96,28 @@
                 ((and (not (null e)) (fx> (len e) 0)) e)
                 (t ""))))
     (if (fx= (len raw) 0)
-      (let ((md (make-private-dir "/tmp/alien-desktop-hw-XXXXXX")))
+      (let ((md (paths/make-private-dir "/tmp/alien-desktop-hw-XXXXXX" "path" "/tmp/alien-desktop-hw-XXXXXX")))
         (if (res/err-p md) (res/Err (res/err-err md)) (res/Ok (vec (res/ok-val md) t))))
-      (let ((clean (strip-slashes raw)))
+      (let ((clean (paths/strip-slashes raw)))
         (cond
           ((or (fx= (len clean) 0) (equal clean "/"))
            (res/Err (cat "invalid --work-dir: " raw)))
           ((sh/symlink-p clean)
            (res/Err (cat "unsafe --work-dir (symlink rejected): " clean)))
           ((sh/exists-p clean)
-           (let ((vd (validate-safe-entry clean "directory")))
+           (let ((vd (paths/validate-safe-entry clean "directory" "path")))
              (if (res/err-p vd) (res/Err (res/err-err vd)) (res/Ok (vec (res/ok-val vd) nil)))))
           ((not (sh/mkdir-p clean))
            (res/Err (cat "cannot create --work-dir: " clean)))
           (t
            (progn
              (sh/exec-timeout 10 nil (list "chmod" "0700" "--" clean) "")
-             (let ((vd (validate-safe-entry clean "directory")))
+             (let ((vd (paths/validate-safe-entry clean "directory" "path")))
                (if (res/err-p vd) (res/Err (res/err-err vd)) (res/Ok (vec (res/ok-val vd) nil)))))))))))
 
 ;; Compute lowercase hex SHA-256 of a stat-validated regular file owned by current UID, or "" on failure.
 (def- safe-file-sha256 ((path str)) -> str (!fs-ro !exec)
-  (let ((vf (validate-safe-entry path "regular file")))
+  (let ((vf (paths/validate-safe-entry path "regular file" "path")))
     (if (res/err-p vf)
       ""
       (let ((b (read-file path)))
@@ -222,7 +161,7 @@
 (def- authenticate-work-artifacts ((work str) (pin-vmm str) (pin-guest str))
   -> (res/Result (map str str) str) (!fs-ro !exec)
   (let* ((man-path (cat work "/desktop_hw_manifest.sexp"))
-         (vmf (validate-safe-entry man-path "regular file")))
+         (vmf (paths/validate-safe-entry man-path "regular file" "path")))
     (if (res/err-p vmf)
       (res/Err (cat "manifest authentication failed: " (res/err-err vmf)))
       (let ((pr (res/parse-lisp-result (read-file man-path))))
@@ -667,6 +606,20 @@
 ;; 5. Live Bare-Metal 1280x800 /dev/kvm Scenarios A, B, C, D
 ;; ---------------------------------------------------------------------------
 
+;; Only read a fresh, exact-size scanout. Each scenario supplies its own strip and guest evidence.
+(def- fresh-ppm? ((path str)) -> bool !fs-ro
+  (and (not (sh/symlink-p path)) (sh/file-p path)
+       (fx= (sh/file-size path) (profv/T3-HW-KVM-PPM-BYTES))))
+
+;; Decode a captured PPM or preserve the scenario's missing-scanout diagnostic.
+(def- parse-scanout ((raw str) (missing str)) -> (res/Result profv/PpmImage str)
+  (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err missing)))
+
+;; Save the raw scanout only when a capture directory was requested.
+(def- save-scanout ((dir str) (name str) (raw str)) -> any !fs
+  (if (fx> (len dir) 0)
+    (progn (sh/mkdir-p dir) (write-file (cat dir "/" name) raw)) nil))
+
 ;; Scenario A: Live /dev/kvm 1280x800 unlocked desktop scanout + byte-exact TCB strip proof + P3 latch.
 (def- run-scenario-a ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
   (let* ((ppm (cat run-dir "/scen_a_1280x800.ppm"))
@@ -684,10 +637,9 @@
                       (has-sub out "r3_dom=6 r3_commits=1")
                       (has-sub out "DESKTOP_HW_OK")
                       (fx> g-nb 0) (fx>= g-fl 1)))
-         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
-                         (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (ppm-fresh (fresh-ppm? ppm))
          (raw (if (and kvm-ok ppm-fresh) (read-file ppm) ""))
-         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "fresh 1280x800 scanout PPM missing")))
+         (parsed (parse-scanout raw "fresh 1280x800 scanout PPM missing"))
          (v-strip (if (res/ok-p parsed)
                     (verify-1280x800-ppm (res/ok-val parsed) (strip-unlocked) "12:00" nil)
                     (res/Err (res/err-err parsed))))
@@ -698,11 +650,7 @@
          (out-env (sh/getenv "ALIEN_HW_KVM_OUT_PPM")))
     (if (and kvm-ok ppm-fresh (res/ok-p v-strip) app-px-ok fnv-lockstep p3-ok)
       (progn
-        (if (fx> (len save-ppm-dir) 0)
-          (progn
-            (sh/mkdir-p save-ppm-dir)
-            (write-file (cat save-ppm-dir "/scenario_a_1280x800.ppm") raw))
-          nil)
+        (save-scanout save-ppm-dir "scenario_a_1280x800.ppm" raw)
         (if (and (not (null out-env)) (fx> (len out-env) 0))
           (write-file out-env raw)
           nil)
@@ -758,10 +706,9 @@
                       (has-sub out "premature_rejects=1 allow_commits=1")
                       (has-sub out "DESKTOP_HW_OK")
                       (fx>= g-ov 0)))
-         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
-                         (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (ppm-fresh (fresh-ppm? ppm))
          (raw (if (and kvm-ok ppm-fresh) (read-file ppm) ""))
-         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "fresh Scenario B PPM missing")))
+         (parsed (parse-scanout raw "fresh Scenario B PPM missing"))
          (v-strip (if (res/ok-p parsed)
                     (verify-1280x800-ppm (res/ok-val parsed) (strip-consent) "12:00" nil)
                     (res/Err (res/err-err parsed))))
@@ -782,11 +729,7 @@
                          p7-neg1 p7-neg2)))
     (if (and kvm-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep grant-px-ok p7-parity)
       (progn
-        (if (fx> (len save-ppm-dir) 0)
-          (progn
-            (sh/mkdir-p save-ppm-dir)
-            (write-file (cat save-ppm-dir "/scenario_b_consent_1280x800.ppm") raw))
-          nil)
+        (save-scanout save-ppm-dir "scenario_b_consent_1280x800.ppm" raw)
         (print (cat "[PASS] Scenario B [KVM-GUEST: bare_metal_t3_hw_1280x800] premature-enter(140ms) rejected,"
                     " post-400ms(" (str g-el) "ms) ALLOW committed, strip_fnv=" (str g-fnv)
                     " [BRIDGE-DIFF: os_ui_hw P7 (exact event-list parity + tab-50ms + lone-enter)] OK"))
@@ -823,10 +766,9 @@
                       (has-sub out "DESKTOP_HW_OK")
                       (sh/file-p tpm-p)
                       (fx= wctr-after 2)))
-         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
-                         (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (ppm-fresh (fresh-ppm? ppm))
          (raw (if (and kvm-ok ppm-fresh) (read-file ppm) ""))
-         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "fresh Scenario C locked PPM missing")))
+         (parsed (parse-scanout raw "fresh Scenario C locked PPM missing"))
          (v-strip (if (res/ok-p parsed)
                     (verify-1280x800-ppm (res/ok-val parsed) (strip-locked) "12:01" t)
                     (res/Err (res/err-err parsed))))
@@ -835,11 +777,7 @@
          (fence-ok (verify-p3-p7-lock-fence wctr-after)))
     (if (and kvm-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep corner-ok fence-ok)
       (progn
-        (if (fx> (len save-ppm-dir) 0)
-          (progn
-            (sh/mkdir-p save-ppm-dir)
-            (write-file (cat save-ppm-dir "/scenario_c_locked_1280x800.ppm") raw))
-          nil)
+        (save-scanout save-ppm-dir "scenario_c_locked_1280x800.ppm" raw)
         (print (cat "[PASS] Scenario C [KVM-GUEST: bare_metal_t3_hw_1280x800] SAK->P8 wctr=1->" (str wctr-after)
                     " rollback_rejects=" (str g-rb) " blanked=972800/972800 px (0 leaked)"
                     " strip_fnv=" (str g-fnv) " [BRIDGE-SW: os_ui_hw P3/P7 (wctr-coupled)] lock fence OK"))
@@ -872,13 +810,11 @@
                       (has-sub out "DESKTOP_HW_SCEN_D ok=1 unlock_rejects=1 unlocked=1 post_nonblack=972800")
                       (has-sub out "DESKTOP_HW_OK")
                       (fx= wctr-after 3)))
-         (l-fresh (and (not (sh/symlink-p lppm)) (sh/file-p lppm)
-                       (fx= (sh/file-size lppm) (profv/T3-HW-KVM-PPM-BYTES))))
-         (u-fresh (and (not (sh/symlink-p uppm)) (sh/file-p uppm)
-                       (fx= (sh/file-size uppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (l-fresh (fresh-ppm? lppm))
+         (u-fresh (fresh-ppm? uppm))
          (lp (if (and kvm-ok l-fresh) (profv/parse-ppm-p6 (read-file lppm)) (res/Err "locked PPM missing")))
          (uraw (if (and kvm-ok u-fresh) (read-file uppm) ""))
-         (up (if (fx> (len uraw) 0) (profv/parse-ppm-p6 uraw) (res/Err "unlocked PPM missing")))
+         (up (parse-scanout uraw "unlocked PPM missing"))
          (vl (if (res/ok-p lp) (verify-1280x800-ppm (res/ok-val lp) (strip-locked) "12:01" t) (res/Err (res/err-err lp))))
          (vu (if (res/ok-p up) (verify-1280x800-ppm (res/ok-val up) (strip-unlocked) "12:02" nil) (res/Err (res/err-err up))))
          (app-restored (and (res/ok-p up) (profv/ppm-pixel-eq-p (res/ok-val up) 200 200 240 140 30)))
@@ -886,11 +822,7 @@
          (p36-ok (verify-p3-custody-and-p6-led)))
     (if (and kvm-ok l-fresh u-fresh (res/ok-p vl) (res/ok-p vu) app-restored fnv-lockstep p36-ok)
       (progn
-        (if (fx> (len save-ppm-dir) 0)
-          (progn
-            (sh/mkdir-p save-ppm-dir)
-            (write-file (cat save-ppm-dir "/scenario_d_unlocked_1280x800.ppm") uraw))
-          nil)
+        (save-scanout save-ppm-dir "scenario_d_unlocked_1280x800.ppm" uraw)
         (print (cat "[PASS] Scenario D [KVM-GUEST: bare_metal_t3_hw_1280x800] wrong passphrase rejected,"
                     " valid passphrase unlocked & restored 1280x800 apps, strip_fnv=" (str g-fnv)
                     " [BRIDGE-SW-STANDALONE: os_ui_hw P3/P6] gap custody & LED power-off OK"))
@@ -993,10 +925,9 @@
                                         (str g-fnv) " vmm_fdig=" (str g-full-fnv))))
          (pms (parse-kv-uint out1 "preempt_ms"))
          (r1-ok (and init-ok (fx= (at r1 0) 0) (scen-e-guest-hardening-ok-p out1) vmm-dig-ok))
-         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
-                         (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (ppm-fresh (fresh-ppm? ppm))
          (raw (if (and r1-ok ppm-fresh) (read-file ppm) ""))
-         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "Scenario E PPM missing")))
+         (parsed (parse-scanout raw "Scenario E PPM missing"))
          (v-strip (if (res/ok-p parsed)
                     (verify-1280x800-ppm (res/ok-val parsed) (strip-unlocked) "12:00" nil)
                     (res/Err (res/err-err parsed))))
@@ -1019,11 +950,7 @@
          (replay-ok (if r1-ok (verify-tpm-nv-replay-fails work snap1-p anc-p run-dir) nil)))
     (if (and miss-ok init-ok r1-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep golden-full-ok r2-ok corrupt-ok replay-ok)
       (progn
-        (if (fx> (len save-ppm-dir) 0)
-          (progn
-            (sh/mkdir-p save-ppm-dir)
-            (write-file (cat save-ppm-dir "/scenario_e_rogue_1280x800.ppm") raw))
-          nil)
+        (save-scanout save-ppm-dir "scenario_e_rogue_1280x800.ppm" raw)
         (print (cat "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800] Ring-3 #PF/#SS/preempt quarantine"
                     " cr2=0x01000000,0xFED40000 ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32(" (str pms) "ms)"
                     " strip_fnv=" (str g-fnv) " full_fnv=" (str g-full-fnv) " (0 B altered)"
@@ -1108,21 +1035,16 @@
                       (has-sub out "DESKTOP_HW_SCEN_F ok=1 total_clicks=8 display_cnt=3 owner_cnt=1 drop_cnt=4")
                       (has-sub out "DESKTOP_HW_OK")))
          (diff-ok (if kvm-ok (verify-ptr-cases out cases 1) nil))
-         (ppm-fresh (and (not (sh/symlink-p lppm)) (sh/file-p lppm)
-                         (fx= (sh/file-size lppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (ppm-fresh (fresh-ppm? lppm))
          (raw (if (and kvm-ok ppm-fresh) (read-file lppm) ""))
-         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "Scenario F locked PPM missing")))
+         (parsed (parse-scanout raw "Scenario F locked PPM missing"))
          (v-strip (if (res/ok-p parsed)
                     (verify-1280x800-ppm (res/ok-val parsed) (strip-locked) "12:01" t)
                     (res/Err (res/err-err parsed))))
          (fnv-lockstep (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv))))
     (if (and kvm-ok diff-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep)
       (progn
-        (if (fx> (len save-ppm-dir) 0)
-          (progn
-            (sh/mkdir-p save-ppm-dir)
-            (write-file (cat save-ppm-dir "/scenario_f_ptr_locked_1280x800.ppm") raw))
-          nil)
+        (save-scanout save-ppm-dir "scenario_f_ptr_locked_1280x800.ppm" raw)
         (print (cat "[PASS] Scenario F [KVM-GUEST: bare_metal_t3_hw_1280x800] VirtIO-Input pointer confinement"
                     " clicks=8/8 (display=3 owner=1 drop=4) [BRIDGE-DIFF: os_ui_access Root 7] 100% parity"
                     " strip_fnv=" (str g-fnv)))
@@ -1171,17 +1093,14 @@
          (ref-ok (verify-scen-g-lean-ref-parity))
          (ppm-ok (and (sh/file-p ppm) (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
          (raw (if (and kvm-ok ppm-ok) (read-file ppm) ""))
-         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "Scenario G PPM missing")))
+         (parsed (parse-scanout raw "Scenario G PPM missing"))
          (v-strip (if (res/ok-p parsed)
                     (verify-1280x800-ppm (res/ok-val parsed) (strip-unlocked) "12:00" nil)
                     (res/Err (res/err-err parsed))))
          (fnv-ok (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv))))
     (if (and kvm-ok ref-ok ppm-ok fnv-ok)
       (progn
-        (if (fx> (len save-ppm-dir) 0)
-          (progn (sh/mkdir-p save-ppm-dir)
-                 (write-file (cat save-ppm-dir "/scenario_g_leaves_1280x800.ppm") raw))
-          nil)
+        (save-scanout save-ppm-dir "scenario_g_leaves_1280x800.ppm" raw)
         (print (cat "[PASS] Scenario G [KVM-GUEST: bare_metal_t3_hw_1280x800] Freestanding Alien Ring-0 leaves"
                     " (ptr/layer/burn/dag/commit=5/5, 20/20 Lean parity) strip_fnv=" (str g-fnv)
                     " full_fnv=" (str g-full)))
@@ -1429,7 +1348,7 @@
   (let ((eb (ensure-built work pin-vmm pin-guest)))
     (if (res/err-p eb)
       (progn (print-err (cat "[FAIL] desktop_hw_runner auth/build: " (res/err-err eb))) (list 'fail))
-      (let ((rm (make-private-dir (cat work "/run-XXXXXX"))))
+      (let ((rm (let ((tpl (cat work "/run-XXXXXX"))) (paths/make-private-dir tpl "path" tpl))))
         (if (res/err-p rm)
           (progn (print-err (cat "[FAIL] desktop_hw_runner run-dir: " (res/err-err rm))) (list 'fail))
           (let* ((run-dir (res/ok-val rm))

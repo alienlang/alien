@@ -133,38 +133,6 @@
   (or (equal sym-name "os.fs_crypto/os-fs-crypto-put")
       (equal sym-name "os.fs_crypto/os-fs-crypto-read")))
 
-;; Append `sym` onto comma-delimited `acc` (no leading comma).
-(def- join-csv-sym ((acc str) (sym str)) -> str
-  (if (equal acc "") sym (cat acc "," sym)))
-
-;; Accumulate `(vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)` over `nm -S` lines.
-(def- sum-nm-lines ((lines (list str)) (all-b i64) (user-b i64) (user-n i64)
-                    (os-b i64) (os-n i64) (cr-b i64) (cr-n i64) (sh-b i64) (sh-n i64)
-                    (as-n i64) (ao-n i64) (oc-n i64) (cr-syms str)) -> (vec any)
-  (if (null lines)
-    (vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)
-    (let* ((cols (s/split-ws (s/trim (car lines))))
-           (is-txt (and (fx>= (len cols) 4)
-                        (or (equal (at cols 2) "T") (equal (at cols 2) "t"))))
-           (sz (if is-txt (parse-hex (at cols 1)) -1)))
-      (if (and is-txt (fx>= sz 0))
-        (let* ((sym (at cols 3))
-               (is-u (user-text-sym-p sym))
-               (is-o (os-text-sym-p sym))
-               (is-cr (crypto-text-sym-p sym))
-               (is-sh (sha256-text-sym-p sym))
-               (is-as (aead-seal-sym-p sym))
-               (is-ao (aead-open-sym-p sym))
-               (is-oc (os-fs-crypto-sym-p sym)))
-          (sum-nm-lines (cdr lines) (fx+ all-b sz)
-            (if is-u (fx+ user-b sz) user-b) (if is-u (fx+ user-n 1) user-n)
-            (if is-o (fx+ os-b sz) os-b) (if is-o (fx+ os-n 1) os-n)
-            (if is-cr (fx+ cr-b sz) cr-b) (if is-cr (fx+ cr-n 1) cr-n)
-            (if is-sh (fx+ sh-b sz) sh-b) (if is-sh (fx+ sh-n 1) sh-n)
-            (if is-as (fx+ as-n 1) as-n) (if is-ao (fx+ ao-n 1) ao-n) (if is-oc (fx+ oc-n 1) oc-n)
-            (if is-cr (join-csv-sym cr-syms sym) cr-syms)))
-        (sum-nm-lines (cdr lines) all-b user-b user-n os-b os-n cr-b cr-n sh-b sh-n as-n ao-n oc-n cr-syms)))))
-
 ;; Find the 0-based index of `target` in `xs` starting at `i` (-1 if absent).
 (def- list-find-str ((xs (list str)) (target str) (i i64)) -> i64
   (cond
@@ -179,36 +147,42 @@
     ((and (fx>= i lo) (equal (car xs) target)) t)
     (t (list-has-in-range (cdr xs) target (fx+ i 1) lo hi))))
 
-;; Accumulate `(vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)` over `objdump -t` lines.
-(def- sum-objdump-lines ((lines (list str)) (all-b i64) (user-b i64) (user-n i64)
-                         (os-b i64) (os-n i64) (cr-b i64) (cr-n i64) (sh-b i64) (sh-n i64)
-                         (as-n i64) (ao-n i64) (oc-n i64) (cr-syms str)) -> (vec any)
+;; Parse only defined text functions; the tool formats differ in columns and markers.
+(def- text-symbol ((line str) (objdump bool)) -> (pair i64 str)
+  (let* ((cols (s/split-ws (s/trim line)))
+         (n (len cols)))
+    (cond
+      (objdump
+       (let ((tidx (if (fx>= n 6) (list-find-str cols ".text" 0) -1)))
+         (if (and (fx>= tidx 2) (fx< (fx+ tidx 2) n) (list-has-in-range cols "F" 0 1 tidx))
+           (cons (parse-hex (at cols (fx+ tidx 1))) (at cols (fx- n 1))) (cons -1 ""))))
+      ((and (fx>= n 4) (or (equal (at cols 2) "T") (equal (at cols 2) "t")))
+       (cons (parse-hex (at cols 1)) (at cols 3)))
+      (t (cons -1 "")))))
+
+;; Accumulate text and crypto section totals using either tool's parser.
+(def- sum-text-symbols ((lines (list str)) (objdump bool) (all-b i64) (user-b i64) (user-n i64)
+                        (os-b i64) (os-n i64) (cr-b i64) (cr-n i64) (sh-b i64) (sh-n i64)
+                        (as-n i64) (ao-n i64) (oc-n i64) (cr-syms (list str))) -> (vec any)
   (if (null lines)
-    (vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)
-    (let* ((cols (s/split-ws (s/trim (car lines))))
-           (n (len cols))
-           (tidx (if (fx>= n 6) (list-find-str cols ".text" 0) -1))
-           (is-fn (and (fx>= tidx 2)
-                       (fx< (fx+ tidx 2) n)
-                       (list-has-in-range cols "F" 0 1 tidx)))
-           (sz (if is-fn (parse-hex (at cols (fx+ tidx 1))) -1))
-           (sym (if is-fn (at cols (fx- n 1)) "")))
-      (if (and is-fn (fx>= sz 0))
-        (let ((is-u (user-text-sym-p sym))
-              (is-o (os-text-sym-p sym))
-              (is-cr (crypto-text-sym-p sym))
-              (is-sh (sha256-text-sym-p sym))
-              (is-as (aead-seal-sym-p sym))
-              (is-ao (aead-open-sym-p sym))
-              (is-oc (os-fs-crypto-sym-p sym)))
-          (sum-objdump-lines (cdr lines) (fx+ all-b sz)
+    (vec all-b user-b user-n os-b os-n cr-b cr-n (s/join-nonempty (reverse cr-syms) ",") sh-b sh-n as-n ao-n oc-n)
+    (let* ((item (text-symbol (car lines) objdump)) (sz (car item)) (sym (cdr item)))
+      (if (fx>= sz 0)
+        (let* ((is-u (user-text-sym-p sym))
+               (is-o (os-text-sym-p sym))
+               (is-cr (crypto-text-sym-p sym))
+               (is-sh (sha256-text-sym-p sym))
+               (is-as (aead-seal-sym-p sym))
+               (is-ao (aead-open-sym-p sym))
+               (is-oc (os-fs-crypto-sym-p sym)))
+          (sum-text-symbols (cdr lines) objdump (fx+ all-b sz)
             (if is-u (fx+ user-b sz) user-b) (if is-u (fx+ user-n 1) user-n)
             (if is-o (fx+ os-b sz) os-b) (if is-o (fx+ os-n 1) os-n)
             (if is-cr (fx+ cr-b sz) cr-b) (if is-cr (fx+ cr-n 1) cr-n)
             (if is-sh (fx+ sh-b sz) sh-b) (if is-sh (fx+ sh-n 1) sh-n)
             (if is-as (fx+ as-n 1) as-n) (if is-ao (fx+ ao-n 1) ao-n) (if is-oc (fx+ oc-n 1) oc-n)
-            (if is-cr (join-csv-sym cr-syms sym) cr-syms)))
-        (sum-objdump-lines (cdr lines) all-b user-b user-n os-b os-n cr-b cr-n sh-b sh-n as-n ao-n oc-n cr-syms)))))
+            (if is-cr (cons sym cr-syms) cr-syms)))
+        (sum-text-symbols (cdr lines) objdump all-b user-b user-n os-b os-n cr-b cr-n sh-b sh-n as-n ao-n oc-n cr-syms)))))
 
 ;; Measure `(vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)` via `nm -S` or `objdump -t`.
 ;; Returns `(vec -1 -1 0 -1 0 -1 0 "" -1 0 0 0 0)` when neither tool is installed, failing closed on tool error.
@@ -217,11 +191,11 @@
     ((not (null nm-bin))
      (let ((r (sh/exec-cmd (list nm-bin "-S" "--defined-only" elf-g-path) "")))
        (need (fx= (at r 0) 0) (cat "nm failed on " elf-g-path ": " (at r 2)))
-       (sum-nm-lines (s/split-lines (at r 1)) 0 0 0 0 0 0 0 0 0 0 0 0 "")))
+       (sum-text-symbols (s/split-lines (at r 1)) nil 0 0 0 0 0 0 0 0 0 0 0 0 nil)))
     ((not (null objdump-bin))
      (let ((r (sh/exec-cmd (list objdump-bin "-t" elf-g-path) "")))
        (need (fx= (at r 0) 0) (cat "objdump failed on " elf-g-path ": " (at r 2)))
-       (sum-objdump-lines (s/split-lines (at r 1)) 0 0 0 0 0 0 0 0 0 0 0 0 "")))
+       (sum-text-symbols (s/split-lines (at r 1)) t 0 0 0 0 0 0 0 0 0 0 0 0 nil)))
     (t (vec -1 -1 0 -1 0 -1 0 "" -1 0 0 0 0))))
 
 ;; Decode a little-endian unsigned 16-bit integer at byte offset `off`.
@@ -318,9 +292,9 @@
 ;; AND globally unique non-empty function-name strings (preventing duplicate `rt_wasm_oob_trap` / helper names).
 ;; Returns `(vec ok-flag total-named crypto-count named-map cr-syms)` where `named-map` maps `fidx -> name`.
 (def- wasm-scan-fn-names ((buf str) (pos i64) (end i64) (rem i64) (prev i64) (fn-cnt i64)
-                          (tot i64) (cr i64) (nmap (map i64 str)) (seen (map str bool)) (cr-syms str)) -> (vec any)
+                          (tot i64) (cr i64) (nmap (map i64 str)) (seen (map str bool)) (cr-syms (list str))) -> (vec any)
   (if (fx<= rem 0)
-    (if (fx= pos end) (vec t tot cr nmap cr-syms) (vec nil -1 -1 nmap ""))
+    (if (fx= pos end) (vec t tot cr nmap (s/join-nonempty (reverse cr-syms) ",")) (vec nil -1 -1 nmap ""))
     (let ((r-idx (wasm-read-uleb buf pos end 0 1)))
       (if (null r-idx)
         (vec nil -1 -1 nmap "")
@@ -339,7 +313,7 @@
                     (let ((is-cr (crypto-text-sym-p nm)))
                       (wasm-scan-fn-names buf ne end (fx- rem 1) fidx fn-cnt (fx+ tot 1)
                         (if is-cr (fx+ cr 1) cr) (put nmap fidx nm) (put seen nm t)
-                        (if is-cr (join-csv-sym cr-syms nm) cr-syms)))))))))))))
+                        (if is-cr (cons nm cr-syms) cr-syms)))))))))))))
 
 ;; Scan ALL subsections of a Wasm custom `"name"` section to `end`, requiring exactly ONE subsection 1
 ;; (rejecting duplicate subsection 1 or trailing/malformed subsections).
@@ -362,7 +336,7 @@
                (let ((r-cnt (wasm-read-uleb buf spos send 0 1)))
                  (if (null r-cnt)
                    (vec nil -1 -1 nmap "")
-                   (let ((rf (wasm-scan-fn-names buf (cdr r-cnt) send (car r-cnt) -1 fn-cnt 0 0 (map) (map) "")))
+                   (let ((rf (wasm-scan-fn-names buf (cdr r-cnt) send (car r-cnt) -1 fn-cnt 0 0 (map) (map) nil)))
                      (if (not (at rf 0))
                        (vec nil -1 -1 nmap "")
                        (wasm-scan-name-subs-loop buf send end fn-cnt t (at rf 1) (at rf 2) (at rf 3) (at rf 4))))))))
@@ -1077,8 +1051,8 @@
 (def- native-format-str ((os str)) -> str
   (cond ((equal os "Linux") "elf") ((equal os "Darwin") "macho") (t "native")))
 
-;; Print one target's key=value metrics line relative to baseline `b`.
-(def- print-metric-line ((m BuildMetrics) (b BuildMetrics) (nfmt str)) -> i64 !io
+;; One ordered schema for both the human and machine-readable reports.
+(def- metric-fields ((m BuildMetrics) (b BuildMetrics) (nfmt str)) -> (list (pair str any))
   (let* ((d-elf (opt-delta (buildmetrics-elf-bytes m) (buildmetrics-elf-bytes b)))
          (d-wasm (opt-delta (buildmetrics-wasm-bytes m) (buildmetrics-wasm-bytes b)))
          (d-gz (opt-delta (buildmetrics-wasm-gz-bytes m) (buildmetrics-wasm-gz-bytes b)))
@@ -1091,66 +1065,62 @@
          (gz-st (if (and (fx>= (buildmetrics-wasm-gz-bytes m) 0)
                          (fx>= (buildmetrics-wasm-gz-bytes b) 0))
                   "ok" "skipped")))
-    (print (cat "target=" (buildmetrics-name m)
-                " native_format=" nfmt
-                " run_rc=" (str (buildmetrics-run-rc m))
-                " elf_bytes=" (str (buildmetrics-elf-bytes m))
-                " elf_delta=" (str d-elf)
-                " text_status=" text-st
-                " text_all_bytes=" (str (buildmetrics-text-all-bytes m))
-                " text_all_delta=" (str d-all)
-                " text_user_bytes=" (str (buildmetrics-text-user-bytes m))
-                " text_user_delta=" (str d-user)
-                " text_user_fns=" (str (buildmetrics-text-user-fns m))
-                " text_os_bytes=" (str (buildmetrics-text-os-bytes m))
-                " text_os_delta=" (str d-os)
-                " text_os_fns=" (str (buildmetrics-text-os-fns m)) " text_crypto_bytes=" (str (buildmetrics-text-crypto-bytes m)) " text_crypto_fns=" (str (buildmetrics-text-crypto-fns m)) " text_sha256_bytes=" (str (buildmetrics-text-sha256-bytes m)) " text_sha256_fns=" (str (buildmetrics-text-sha256-fns m)) " text_aead_seal_fns=" (str (buildmetrics-text-aead-seal-fns m)) " text_aead_open_fns=" (str (buildmetrics-text-aead-open-fns m)) " text_os_crypto_fns=" (str (buildmetrics-text-os-crypto-fns m))
-                " wasm_bytes=" (str (buildmetrics-wasm-bytes m))
-                " wasm_delta=" (str d-wasm)
-                " wasm_gz_status=" gz-st
-                " wasm_gz_bytes=" (str (buildmetrics-wasm-gz-bytes m))
-                " wasm_gz_delta=" (str d-gz)
-                " wasm_fn_names=" (str (buildmetrics-wasm-fn-names m))
-                " wasm_crypto_fns=" (str (buildmetrics-wasm-crypto-fns m)) " wasm_sha256_fns=" (str (buildmetrics-wasm-sha256-fns m)) " wasm_aead_seal_fns=" (str (buildmetrics-wasm-aead-seal-fns m)) " wasm_aead_open_fns=" (str (buildmetrics-wasm-aead-open-fns m)) " wasm_os_crypto_fns=" (str (buildmetrics-wasm-os-crypto-fns m))
-                " wasm_validate_status=" (if (buildmetrics-wasm-val-ok m) "ok" "skipped")))
-    0))
+    (list
+      (cons "target" (buildmetrics-name m))
+      (cons "native_format" nfmt)
+      (cons "run_rc" (buildmetrics-run-rc m))
+      (cons "elf_bytes" (buildmetrics-elf-bytes m))
+      (cons "elf_delta" d-elf)
+      (cons "text_status" text-st)
+      (cons "text_all_bytes" (buildmetrics-text-all-bytes m))
+      (cons "text_all_delta" d-all)
+      (cons "text_user_bytes" (buildmetrics-text-user-bytes m))
+      (cons "text_user_delta" d-user)
+      (cons "text_user_fns" (buildmetrics-text-user-fns m))
+      (cons "text_os_bytes" (buildmetrics-text-os-bytes m))
+      (cons "text_os_delta" d-os)
+      (cons "text_os_fns" (buildmetrics-text-os-fns m))
+      (cons "text_crypto_bytes" (buildmetrics-text-crypto-bytes m))
+      (cons "text_crypto_fns" (buildmetrics-text-crypto-fns m))
+      (cons "text_sha256_bytes" (buildmetrics-text-sha256-bytes m))
+      (cons "text_sha256_fns" (buildmetrics-text-sha256-fns m))
+      (cons "text_aead_seal_fns" (buildmetrics-text-aead-seal-fns m))
+      (cons "text_aead_open_fns" (buildmetrics-text-aead-open-fns m))
+      (cons "text_os_crypto_fns" (buildmetrics-text-os-crypto-fns m))
+      (cons "wasm_bytes" (buildmetrics-wasm-bytes m))
+      (cons "wasm_delta" d-wasm)
+      (cons "wasm_gz_status" gz-st)
+      (cons "wasm_gz_bytes" (buildmetrics-wasm-gz-bytes m))
+      (cons "wasm_gz_delta" d-gz)
+      (cons "wasm_fn_names" (buildmetrics-wasm-fn-names m))
+      (cons "wasm_crypto_fns" (buildmetrics-wasm-crypto-fns m))
+      (cons "wasm_sha256_fns" (buildmetrics-wasm-sha256-fns m))
+      (cons "wasm_aead_seal_fns" (buildmetrics-wasm-aead-seal-fns m))
+      (cons "wasm_aead_open_fns" (buildmetrics-wasm-aead-open-fns m))
+      (cons "wasm_os_crypto_fns" (buildmetrics-wasm-os-crypto-fns m)))))
 
-;; Format one target's metrics as a JSON object string.
+;; Render ordered metrics as JSON fields or human-readable key=value fragments.
+(def- metric-fragments ((fields (list (pair str any))) (json-mode bool) (acc (list str))) -> (list str)
+  (if (null fields) (reverse acc)
+    (let* ((entry (car fields)) (key (car entry)) (val (cdr entry))
+           (fragment (if json-mode (cat (json/stringify key) ":" (json/stringify val))
+                       (cat key "=" (str val)))))
+      (metric-fragments (cdr fields) json-mode (cons fragment acc)))))
+
+;; Report whether Wasm validation ran successfully or was skipped.
+(def- validation-field ((m BuildMetrics)) -> (pair str any)
+  (cons "wasm_validate_status" (if (buildmetrics-wasm-val-ok m) "ok" "skipped")))
+
+;; Print one target's metrics and deltas from the baseline on a single line.
+(def- print-metric-line ((m BuildMetrics) (b BuildMetrics) (nfmt str)) -> i64 !io
+  (let ((fields (append (metric-fields m b nfmt) (list (validation-field m)))))
+    (progn (print (s/join-nonempty (metric-fragments fields nil nil) " ")) 0)))
+
+;; Format one target's metrics and compiler profiles as a JSON object.
 (def- metric-json ((m BuildMetrics) (b BuildMetrics) (nfmt str)) -> str
-  (let* ((d-elf (opt-delta (buildmetrics-elf-bytes m) (buildmetrics-elf-bytes b)))
-         (d-wasm (opt-delta (buildmetrics-wasm-bytes m) (buildmetrics-wasm-bytes b)))
-         (d-gz (opt-delta (buildmetrics-wasm-gz-bytes m) (buildmetrics-wasm-gz-bytes b)))
-         (d-all (opt-delta (buildmetrics-text-all-bytes m) (buildmetrics-text-all-bytes b)))
-         (d-user (opt-delta (buildmetrics-text-user-bytes m) (buildmetrics-text-user-bytes b)))
-         (d-os (opt-delta (buildmetrics-text-os-bytes m) (buildmetrics-text-os-bytes b)))
-         (text-st (if (and (fx>= (buildmetrics-text-all-bytes m) 0)
-                           (fx>= (buildmetrics-text-all-bytes b) 0))
-                    "ok" "skipped"))
-         (gz-st (if (and (fx>= (buildmetrics-wasm-gz-bytes m) 0)
-                         (fx>= (buildmetrics-wasm-gz-bytes b) 0))
-                  "ok" "skipped")))
-    (cat "{\"target\":\"" (buildmetrics-name m) "\""
-         ",\"native_format\":\"" nfmt "\""
-         ",\"run_rc\":" (str (buildmetrics-run-rc m))
-         ",\"elf_bytes\":" (str (buildmetrics-elf-bytes m))
-         ",\"elf_delta\":" (str d-elf)
-         ",\"text_status\":\"" text-st "\""
-         ",\"text_all_bytes\":" (str (buildmetrics-text-all-bytes m))
-         ",\"text_all_delta\":" (str d-all)
-         ",\"text_user_bytes\":" (str (buildmetrics-text-user-bytes m))
-         ",\"text_user_delta\":" (str d-user)
-         ",\"text_user_fns\":" (str (buildmetrics-text-user-fns m))
-         ",\"text_os_bytes\":" (str (buildmetrics-text-os-bytes m))
-         ",\"text_os_delta\":" (str d-os)
-         ",\"text_os_fns\":" (str (buildmetrics-text-os-fns m)) ",\"text_crypto_bytes\":" (str (buildmetrics-text-crypto-bytes m)) ",\"text_crypto_fns\":" (str (buildmetrics-text-crypto-fns m)) ",\"text_sha256_bytes\":" (str (buildmetrics-text-sha256-bytes m)) ",\"text_sha256_fns\":" (str (buildmetrics-text-sha256-fns m)) ",\"text_aead_seal_fns\":" (str (buildmetrics-text-aead-seal-fns m)) ",\"text_aead_open_fns\":" (str (buildmetrics-text-aead-open-fns m)) ",\"text_os_crypto_fns\":" (str (buildmetrics-text-os-crypto-fns m))
-         ",\"wasm_bytes\":" (str (buildmetrics-wasm-bytes m))
-         ",\"wasm_delta\":" (str d-wasm)
-         ",\"wasm_gz_status\":\"" gz-st "\""
-         ",\"wasm_gz_bytes\":" (str (buildmetrics-wasm-gz-bytes m))
-         ",\"wasm_gz_delta\":" (str d-gz)
-         ",\"wasm_fn_names\":" (str (buildmetrics-wasm-fn-names m))
-         ",\"wasm_crypto_fns\":" (str (buildmetrics-wasm-crypto-fns m)) ",\"wasm_sha256_fns\":" (str (buildmetrics-wasm-sha256-fns m)) ",\"wasm_aead_seal_fns\":" (str (buildmetrics-wasm-aead-seal-fns m)) ",\"wasm_aead_open_fns\":" (str (buildmetrics-wasm-aead-open-fns m)) ",\"wasm_os_crypto_fns\":" (str (buildmetrics-wasm-os-crypto-fns m))
-         ",\"wasm_opt\":\"" (HOSTED-WASM-OPT) "\",\"native_opt\":\"" (HOSTED-NATIVE-OPT) "\",\"wasm_validate_status\":\"" (if (buildmetrics-wasm-val-ok m) "ok" "skipped") "\"}")))
+  (let ((fields (append (metric-fields m b nfmt) (list (cons "wasm_opt" (HOSTED-WASM-OPT))
+                                 (cons "native_opt" (HOSTED-NATIVE-OPT)) (validation-field m)))))
+    (cat "{" (s/join-nonempty (metric-fragments fields t nil) ",") "}")))
 
 ;; Emit the hosted report with either validated bare-metal records or the legacy markers.
 (def- emit-report ((json-mode bool) (bare (map str any)) (mb BuildMetrics) (m0 BuildMetrics) (m1 BuildMetrics)

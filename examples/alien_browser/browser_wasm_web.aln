@@ -11,7 +11,7 @@
 (import browser.limits :as lim)
 (import browser.sec_url :as u)
 (import browser.bitmap_types :as pt)
-(import browser.glyph_atlas :as ga)
+(import browser_wasm_fonts :as fonts)
 (import ttf0 :as ttf)
 (import browser.web_engine_core :as we)
 (import browser.web_paint_v11 :as wp)
@@ -142,36 +142,13 @@
 ;; TrueType fonts, glyph atlas warming, and strip-based RGBA painting
 ;; ---------------------------------------------------------------------------
 
-;; Compile-time hex string decoder producing raw UTF-8 punctuation bytes with zero runtime helper overhead.
-(defmacro hex-bytes-lit (h)
-  (let* ((hv (lambda (c) (if (<= c 57) (- c 48) (- c 87))))
-         (n (len h))
-         (go (lambda (self i acc)
-               (if (>= i n) (bytes-concat (reverse acc))
-                 (self self (+ i 2) (cons (bytes-byte (+ (* (hv (byte h i)) 16) (hv (byte h (+ i 1))))) acc))))))
-    (go go 0 nil)))
-
-;; Warm layout metrics atlas for font `fn` at standard web pixel sizes and common punctuation.
-(def- warm-metrics ((fn ttf/TtfFont) (lims lim/BrowserLimits)) -> ga/GlyphAtlas
-  (ga/glyph-atlas-warm-metrics (ga/glyph-atlas-new) fn (list 14 16 20 24 28 32 36 40 48 56 60)
-    (hex-bytes-lit "e28093e28094e28098e28099e2809ce2809de280a2e280a6c2a9c2b7e28690e28692") lims))
-
-;; Chain fallback font `fb` onto loaded primary font slots `k..2` and re-warm their layout metrics.
-(def- chain-fb-slots ((st (map i64 any)) (k i64) (fb ttf/TtfFont) (lims lim/BrowserLimits)) -> (map i64 any)
-  (if (fx>= k 3) st
-    (let* ((b (fx* k 3)) (f (sg st b)))
-      (chain-fb-slots (if (null f) st (let ((fn (ttf/ttf-with-fallback f fb))) (sp3 st b fn (fx+ b 1) nil (fx+ b 2) (warm-metrics fn lims)))) (fx+ k 1) fb lims))))
-
 ;; Parse TrueType bytes into slot 0=sans, 1=bold, 2=mono, or 3=fallback. Returns 0, -1, or -2.
 (def- browser-load-font ((slot i64) (ptr any) (n i64)) -> i64 !ffi
   (if (or (fx< slot 0) (fx> slot 3) (bad-buf? ptr n 12 4194304)) -1
     (match (ttf/ttf-parse (ffi-read-str ptr n))
       ((res/Err _) -2)
       ((res/Ok font)
-       (let* ((st (bw-state)) (lims (lim/browser-default-limits))
-              (s1 (if (fx= slot 3) (chain-fb-slots (sp st 9 font) 0 font lims)
-                    (let* ((fb (sg st 9)) (feff (if (null fb) font (ttf/ttf-with-fallback font fb))) (b (fx* slot 3)))
-                      (sp3 st b feff (fx+ b 1) (ga/glyph-atlas-new) (fx+ b 2) (warm-metrics feff lims)))))
+       (let* ((s1 (fonts/load-slot (bw-state) slot font))
               (s2 (if (or (fx> (len (gs s1 28)) 0) (not (null (sg s1 17)))) (sp s1 38 t) s1)))
          (commit-st (sp2 s2 20 (fx+ (gi s2 20) 1) 25 (pf-inv-keep-scroll (spf s2 25))))
          0)))))
