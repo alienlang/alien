@@ -2095,3 +2095,66 @@
                           (t ba)))
                (nb1 (xa-air-mk-blk nid (cat pfx (cat "b_" (xa-air-blk-name b))) nbps ninsts ntm nba)))
           (xa-lvf-fp-clone-kept cblks (fx+ bi 1) nb pfx fn-ps cont-nm pre-set vec-set href-id exit-id keep-pre-nm sc-nm cold-pre-nm cold-rem-nm (fx+ nid 1) (cons nb1 acc)))))))
+
+;; Retarget `blk-ref` targets matching `rmap` (`old-blk-name -> new-blk-name`) in a terminator's operand list.
+(def- xa-air-mp-rt-ops (ops rmap acc)
+  (if (null ops) (reverse acc)
+    (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+      (xa-air-mp-rt-ops (cdr ops) rmap
+        (cons (cond
+                ((and (eq tg 'blk-ref) (has rmap (nth 1 a))) (xa-air-bref (get rmap (nth 1 a)) (nth 2 a)))
+                ((and (eq tg 'sw-arm) (eq (xa-air-v-op-tag (nth 2 a)) 'blk-ref) (has rmap (nth 1 (nth 2 a))))
+                 (list 'sw-arm (nth 1 a) (xa-air-bref (get rmap (nth 1 (nth 2 a))) (nth 2 (nth 2 a)))))
+                (t a))
+          acc)))))
+;; True when every outside predecessor in `outs` ends in `jump`, `br`, or `switch` (safe to retarget).
+(def- xa-air-mp-preds-ok-p (outs (blocks vec)) -> bool
+  (if (null outs) t
+    (let* ((tm (xa-air-blk-term (vec-ref blocks (car outs))))
+           (op (if (null tm) "" (xa-air-opt-licm-opstr (xa-air-term-op tm)))))
+      (and (or (equal op "jump") (equal op "br") (equal op "switch"))
+           (xa-air-mp-preds-ok-p (cdr outs) blocks)))))
+;; Record `hnm -> pnm` into `p-map` (`pred-bid -> (map hnm -> pnm)`) for each outside predecessor `p` in `outs`.
+(def- xa-air-mp-add-preds (outs hnm pnm p-map)
+  (if (null outs) p-map
+    (let* ((p (car outs)) (cur (get p-map p)))
+      (xa-air-mp-add-preds (cdr outs) hnm pnm (put p-map p (put (if (null cur) (map) cur) hnm pnm))))))
+;; Collect multi-outside-pred loop headers in `hdrs`, building `(p-map new-blks)` in O(B+E).
+(def- xa-air-mp-plan (hdrs hm preds-m rn (blocks vec) blkidx valtbl itgts taken (k i64) p-map nblks)
+  (if (null hdrs) (list p-map nblks)
+    (let* ((h (car hdrs)) (hb (vec-ref blocks h)) (hnm (xa-air-blk-name hb))
+           (ok0 (and (fx> h 0) (not (xa-air-v-has-attr-p (xa-air-blk-attrs hb) "handler")))))
+      (if (not ok0)
+        (xa-air-mp-plan (cdr hdrs) hm preds-m rn blocks blkidx valtbl itgts taken k p-map nblks)
+        (let* ((body (xa-air-opt-licm-body-wl (get hm h) (put (map) h t) preds-m rn))
+               (outs (xa-air-opt-licm-outside-preds (xa-air-opt-dp-preds-at preds-m h) body nil)))
+          (if (not (and (pairp outs) (pairp (cdr outs)) (xa-air-mp-preds-ok-p outs blocks)))
+            (xa-air-mp-plan (cdr hdrs) hm preds-m rn blocks blkidx valtbl itgts taken k p-map nblks)
+            (let ((itg1 (if (eq itgts 'unset) (xa-air-dbp-inst-tgts-blks blocks 0 (vec-len blocks) (map)) itgts)))
+              (if (has itg1 hnm)
+                (xa-air-mp-plan (cdr hdrs) hm preds-m rn blocks blkidx valtbl itg1 taken k p-map nblks)
+                (let* ((pnm (xa-air-opt-licm-fresh-blk "licm_mp" k blkidx))
+                       (bi1 (put blkidx pnm -1))
+                       (pr (xa-air-opt-licm-rename-params (xa-air-blk-params hb) valtbl taken (map) nil))
+                       (pps (nth 0 pr)) (tk1 (nth 2 pr))
+                       (pblk (xa-air-mk-blk -1 pnm pps (vec) (xa-air-mk-jmp (xa-air-bref hnm (xa-air-sroa-param-vars pps nil))) nil))
+                       (pm1 (xa-air-mp-add-preds outs hnm pnm p-map)))
+                  (xa-air-mp-plan (cdr hdrs) hm preds-m rn blocks bi1 valtbl itg1 tk1 (fx+ k 1) pm1 (cons pblk nblks)))))))))))
+;; Rebuild `blocks[b..nb)` applying `p-map` retargets and appending `nblks`.
+(def- xa-air-mp-rebuild ((blocks vec) (b i64) (nb i64) p-map nblks acc)
+  (if (fx>= b nb) (xa-air-list-to-vec (xa-rev-prepend acc (reverse nblks)))
+    (let* ((blk (vec-ref blocks b)) (rm (get p-map b))
+           (nb1 (if (null rm) blk
+                  (let ((tm (xa-air-blk-term blk)))
+                    (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
+                      (xa-air-mk-term (xa-air-term-op tm) (xa-air-mp-rt-ops (xa-air-term-args tm) rm nil)
+                        (xa-air-term-src tm) (xa-air-term-attrs tm))
+                      (xa-air-blk-attrs blk))))))
+      (xa-air-mp-rebuild blocks (fx+ b 1) nb p-map nblks (cons nb1 acc)))))
+;; Insert dedicated preheaders for non-entry loop headers with >= 2 outside predecessors so LICM, header-guard
+;; hoisting, and invariant-select hoisting all fire; returns updated `fn` or nil when no header needs one.
+(def xa-air-opt-licm-canon-multi-pre (fn (blocks vec) blkidx valtbl preds-m rpo rn hm)
+  (let* ((hdrs (xa-air-opt-licm-headers rpo hm nil))
+         (pl (xa-air-mp-plan hdrs hm preds-m rn blocks blkidx valtbl 'unset (map) 0 (map) nil)))
+    (if (null (nth 1 pl)) nil
+      (xa-air-opt-rebuild-fn fn (xa-air-mp-rebuild blocks 0 (vec-len blocks) (nth 0 pl) (nth 1 pl) nil)))))

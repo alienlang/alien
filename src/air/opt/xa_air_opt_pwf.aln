@@ -1921,19 +1921,8 @@
            (if (and (<= lo hi) (>= lo -9223372036854775808) (<= hi 9223372036854775807)) (cons lo hi) nil)))
         (t nil)))))
 
-;; Binds `i64` block parameter names in `params` to their edge argument intervals evaluated under `srng0`.
-(def xa-air-opt-l-dp-bind-params (params eargs srng0 srng)
-  (if (or (null params) (null eargs))
-    srng
-    (let* ((p (car params))
-           (pn (xa-air-v-param-name p))
-           (ty (str (xa-air-v-param-type p)))
-           (r (if (equal ty "i64") (xa-air-opt-l-dp-op-srng (car eargs) srng0) nil))
-           (s1 (if (null r) (if (has srng pn) (del srng pn) srng) (put srng pn r))))
-      (xa-air-opt-l-dp-bind-params (cdr params) (cdr eargs) srng0 s1))))
-
 ;; Computes the interval hull of two `(lo . hi)` intervals (nil = unbounded endpoint or top).
-(def- xa-air-opt-l-dp-rng-hull (r1 r2)
+(def xa-air-opt-l-dp-rng-hull (r1 r2)
   (if (or (null r1) (null r2))
     nil
     (let* ((l1 (car r1))

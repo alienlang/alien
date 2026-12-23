@@ -2836,3 +2836,45 @@
          (code-rev (xa-be-wasm-leaf-emit-body ps pvts body-rev inl-p untag-p cinfo (car guard-pr)))
          (locs-out (if (cdr guard-pr) (xa-append-fast c-locs (list 126)) c-locs)))
     (list csym pvts (if (null rvt) nil (list rvt)) locs-out code-rev)))
+
+;; Emit header bounds and subtag check on vector local `vl`, reusing `tmp64` when available and setting `ti`.
+(def xa-be-wasm-tv-hdr-chk (vl tmp64 ti sub)
+  (let* ((a0 (xa-be-wasm-asm nil (lget vl) (i64 4101) (op 125)))
+         (a1 (if (null tmp64) a0 (xa-obj-wasm-local-tee tmp64 a0)))
+         (a2 (xa-be-wasm-asm a1 (gget (xa-be-wasm-g-lim 16)) (op 86) (xa-obj-wasm-br-if 0)))
+         (a3 (if (null tmp64) (xa-be-wasm-asm a2 (lget vl) (i64 4101) (op 125)) (xa-obj-wasm-local-get tmp64 a2))))
+    (xa-be-wasm-asm a3 (op 167) (ltee ti) (mem 45 0 4096) (i32 248) (op 113) (i32 sub) (op 71) (xa-obj-wasm-br-if 0))))
+
+;; Emit nursery-first short-circuited writable check (`os`/`ob` loaded only on cold nursery miss).
+(def xa-be-wasm-tv-writable (vl tmp64 ns ne os ob)
+  (let* ((p0 (if (null tmp64) (xa-be-wasm-asm nil (lget vl) (i64 5) (op 125))
+               (xa-be-wasm-asm nil (lget vl) (i64 5) (op 125) (ltee tmp64))))
+         (p1 (if (null tmp64) (xa-be-wasm-asm nil (lget vl) (i64 5) (op 125)) (xa-obj-wasm-local-get tmp64 nil))))
+    (xa-be-wasm-asm p0
+      (i32 ns) (mem 41 3 0) (op 90)
+      (xa-be-wasm-acc-append p1) (i32 ne) (mem 41 3 0) (op 84) (op 113)
+      (op 69) (if 64)
+      (xa-be-wasm-acc-append p1) (i32 os) (mem 41 3 0) (op 84) (xa-obj-wasm-br-if 1)
+      (xa-be-wasm-acc-append p1) (i32 ob) (mem 41 3 0) (op 90) (xa-obj-wasm-br-if 1)
+      (end))))
+
+;; Emit fixnum-tag and lane-width range checks for `xop`/`xl` in Wasm32 `emit-tvec-set`, eliding proven checks via `valtbl` facts.
+(def xa-be-wasm-tv-x-fact-chk (kind xop xl fx)
+  (let* ((vt (get fx "valtbl"))
+         (fs (if (and (not (null vt)) (pairp xop) (eq (car xop) 'var)) (xa-air-v-val-facts (cadr xop) vt) nil))
+         (is-fix (xa-air-v-has-fact-p fs "fix"))
+         (rg (if is-fix (xa-air-opt-kb-param-rng fs) nil))
+         (in-rng (and (not (null rg))
+                      (cond ((eq kind 'i32) (and (>= (car rg) -2147483648) (<= (cdr rg) 2147483647)))
+                            ((eq kind 'u8) (and (>= (car rg) 0) (<= (cdr rg) 255)))
+                            (t t))))
+         (rng (cond
+                (in-rng nil)
+                ((eq kind 'i32)
+                 (xa-be-wasm-asm nil (lget xl) (i64 3) (op 135) (i64 2147483648) (op 124) (i64 4294967295) (op 86) (xa-obj-wasm-br-if 0)))
+                ((eq kind 'u8)
+                 (xa-be-wasm-asm nil (lget xl) (i64 3) (op 135) (i64 255) (op 86) (xa-obj-wasm-br-if 0)))
+                (t nil))))
+    (if is-fix rng
+      (xa-be-wasm-asm nil (lget xl) (i64 7) (op 131) (op 167) (xa-obj-wasm-br-if 0)
+        (xa-be-wasm-acc-append rng)))))

@@ -1643,3 +1643,613 @@
                      (xa-gtyp-env-put vn (if (null (cdr kept)) (car kept) (xa-gtyp-mk-or kept)) env)
                      env)))))))))
     env))
+
+;; True for a field guard descriptor that the non-trapping test (`xa-air-l-emit-guard-test-br`) and the trapping guard
+;; (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check.
+(def xa-air-l-sacc-gk-ok-p (gk)
+  (cond
+    ((stringp gk) (or (xa-air-l-gk-int-p gk) (xa-air-l-kind-testable-p (xa-air-l-gk-expand gk)))) ((not (pairp gk)) nil)
+    ((xa-air-l-gk-or-p gk) (xa-air-l-sacc-gks-ok-p (cdr gk)))
+    ((eq (car gk) 'opt) (xa-air-l-sacc-gk-ok-p (xa-air-l-gk-opt-inner gk)))
+    (t (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct) (eq (car gk) 'adt)
+           (eq (car gk) 'pvec) (eq (car gk) 'tup) (xa-air-l-gk-tvec-p gk) (xa-air-l-gk-symlit-p gk)))))
+
+;; True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
+(def xa-air-l-sacc-gks-ok-p (ms)
+  (cond
+    ((null ms) t) ((not (pairp ms)) nil) ((xa-air-l-sacc-gk-ok-p (car ms)) (xa-air-l-sacc-gks-ok-p (cdr ms))) (t nil)))
+
+;; Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter `p`.
+(def xa-air-l-sacc-body-slot (params body fn-sigs)
+  (if (or (not (pairp params)) (not (null (cdr params))) (not (pairp body)) (not (null (cdr body)))) nil
+    (let ((e (car body)))
+      (if (and (xa-air-proper-list-p e) (fx= (xa-list-len e) 3) (symbolp (car e)) (symbolp (nth 1 e))
+               (eq (nth 1 e) (car params)) (not (eq (car e) (car params))) (numberp (nth 2 e))
+               (not (f64p (nth 2 e))) (xa-air-l-fixnum-fits (nth 2 e)))
+        (let ((hn (symbol-to-string (car e))))
+          (if (or (and (equal hn "vec-ref") (not (xa-sb-has-p hn fn-sigs)))
+                  (and (xa-bi-alias-p hn) (equal (xa-bi-name hn) "vec-ref")))
+            (nth 2 e)
+            nil))
+        nil))))
+
+;;; ----------------------------------------------------------------------------
+;;; --strict-types Sealed-Struct Field-Guard Elision & External Boundary Guards
+;;; ----------------------------------------------------------------------------
+;; Push vector elements `v[i..n)` onto worklist `stk`.
+(def- xa-air-l-seal-push-vec (v (i i64) (n i64) stk)
+  (if (fx>= i n) stk (xa-air-l-seal-push-vec v (fx+ i 1) n (cons (vec-ref v i) stk))))
+;; Iteratively walk a quoted datum (nested lists, pairs, vectors, symbols) recording any `__struct_*` tag symbols.
+(def- xa-air-l-seal-scan-datum (stk forged)
+  (cond
+    ((null stk) forged)
+    ((symbolp (car stk))
+     (let* ((s (string-downcase (str (car stk))))
+            (f1 (if (and (fx>= (len s) 9) (string-eq-at s 0 "__struct_")) (put forged s t) forged)))
+       (xa-air-l-seal-scan-datum (cdr stk) f1)))
+    ((pairp (car stk))
+     (xa-air-l-seal-scan-datum (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) forged))
+    ((vecp (car stk))
+     (xa-air-l-seal-scan-datum (xa-air-l-seal-push-vec (car stk) 0 (vec-len (car stk)) (cdr stk)) forged))
+    (t (xa-air-l-seal-scan-datum (cdr stk) forged))))
+;; Iterative AST scan over non-stdlib definitions collecting forged `__struct_*` tag literals, dynamic symbol/parse
+;; calls, called `*-p` predicates, and eval/JIT calls (`bad-p`).
+(def- xa-air-l-seal-scan-wl (stk gen-p forged dyn-p preds bad-p)
+  (cond
+    ((or bad-p (null stk)) (list forged dyn-p preds bad-p))
+    ((vecp (car stk))
+     (let ((f1 (if gen-p forged (xa-air-l-seal-scan-datum (list (car stk)) forged))))
+       (xa-air-l-seal-scan-wl (cdr stk) gen-p f1 dyn-p preds bad-p)))
+    ((not (pairp (car stk))) (xa-air-l-seal-scan-wl (cdr stk) gen-p forged dyn-p preds bad-p))
+    (t
+     (let* ((e (car stk)) (rem (cdr stk)) (hd (car e)) (tl (cdr e)))
+       (cond
+         ((eq hd 'quote)
+          (let ((f1 (if (or gen-p (not (pairp tl))) forged (xa-air-l-seal-scan-datum (list (car tl)) forged))))
+            (xa-air-l-seal-scan-wl rem gen-p f1 dyn-p preds bad-p)))
+         ((eq hd '__xa_vec_lit)
+          (let ((f1 (if gen-p forged (xa-air-l-seal-scan-datum tl forged))))
+            (xa-air-l-seal-scan-wl (xa-rev-prepend-safe tl rem) gen-p f1 dyn-p preds bad-p)))
+         ((symbolp hd)
+          (let* ((h0 (symbol-to-string hd)) (hn (if (xa-bi-alias-p h0) (xa-bi-name h0) h0))
+                 (bad1 (or bad-p (xa-set-has hn " eval xa-jit-compile xa-jit-compile-demand xa-jit-compile-sandbox xa-jit-sandbox xa-jit-sandbox-isolated ")))
+                 (dyn1 (or dyn-p (xa-set-has hn " parse-lisp try-parse-lisp string-to-symbol sym str-range-to-sym slice-to-symbol read-line ")))
+                 (pr1 (if (and (not gen-p) (fx>= (len hn) 3) (string-eq-at hn (fx- (len hn) 2) "-p"))
+                        (put preds (string-downcase hn) t) preds)))
+            (xa-air-l-seal-scan-wl (xa-rev-prepend-safe tl rem) gen-p forged dyn1 pr1 bad1)))
+         (t (xa-air-l-seal-scan-wl (cons hd (xa-rev-prepend-safe tl rem)) gen-p forged dyn-p preds bad-p)))))))
+
+;; Scan all non-stdlib module functions and top-level forms for struct forgery and dynamic symbol/eval usage.
+(def- xa-air-l-seal-scan-mod (names funs st0 forged dyn-p preds bad-p)
+  (cond
+    ((or bad-p (null names)) (list forged dyn-p preds bad-p))
+    ((not (null (xa-sb-get-val (cat " ?std_fn:" (car names)) st0)))
+     (xa-air-l-seal-scan-mod (cdr names) funs st0 forged dyn-p preds bad-p))
+    (t
+     (let* ((fn (car names)) (frec (xa-sb-get-val fn funs))
+            (gen-p (not (null (xa-sb-get-val (cat " ?genfn:" fn) st0))))
+            (r (if (null frec) (list forged dyn-p preds bad-p)
+                 (xa-air-l-seal-scan-wl (nth 3 frec) gen-p forged dyn-p preds bad-p))))
+       (xa-air-l-seal-scan-mod (cdr names) funs st0 (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))))))
+
+;; Pre-inlining program scan invoked before `xa-o2-mod` inlines generated struct constructors/predicates/updaters
+;; into non-generated callers.
+(def xa-air-l-seal-scan-prog (names funs tops st0)
+  (let ((sr (xa-air-l-seal-scan-mod names funs st0 (map) nil (map) nil)))
+    (if (nth 3 sr) sr (xa-air-l-seal-scan-wl tops nil (nth 0 sr) (nth 1 sr) (nth 2 sr) nil))))
+
+;; Attach `" ?seal_scan"` to `mod`'s struct-type table before `-O2` AST inlining when `--strict-types` is active.
+(def xa-air-l-seal-attach-scan (mod)
+  (let* ((tt (xa-cmod-typtbl mod)) (st0 (if (null tt) nil (car (cdr tt)))))
+    (if (or (not (xa-cmod-strict-types-p mod)) (xa-cmod-no-typecheck-p mod) (null st0)
+            (xa-sb-has-p " ?o2_transformed" st0) (xa-sb-has-p " ?seal_scan" st0))
+      mod
+      (let* ((ut (xa-cmod-utbl mod))
+             (dinfo (if (and (not (null ut)) (xa-sb-has-p " ?dead_tychk" ut)) (xa-sb-get-val " ?dead_tychk" ut) nil))
+             (ns (if (null dinfo) (xa-cmod-xcmfunord mod) (xa-append-fast (at dinfo 0) (xa-cmod-xcmfunord mod))))
+             (fs (if (null dinfo) (xa-cmod-xcmfuns mod) (at dinfo 1)))
+             (sr (xa-air-l-seal-scan-prog ns fs (xa-cmod-xcmtops mod) st0)))
+        (xa-cmod-set-typtbl mod (list (car tt) (xa-sb-put " ?seal_scan" sr st0)))))))
+
+;; Post-shake reachability guard: fail closed if any surviving user definition calls eval/JIT or polymorphic Lisp
+;; parsing (ignoring `result/parse-lisp-result`'s own uncalled body; any caller referencing it triggers fail-closed).
+(def- xa-air-l-seal-bad-expr-p (stk) -> bool
+  (cond
+    ((null stk) nil)
+    ((not (pairp (car stk))) (xa-air-l-seal-bad-expr-p (cdr stk)))
+    (t
+     (let* ((e (car stk)) (hd (car e)) (tl (cdr e)))
+       (cond
+         ((eq hd 'quote) (xa-air-l-seal-bad-expr-p (cdr stk)))
+         ((symbolp hd)
+          (let* ((h0 (symbol-to-string hd)) (hn (if (xa-bi-alias-p h0) (xa-bi-name h0) h0)))
+            (if (xa-set-has hn " eval xa-jit-compile xa-jit-compile-demand xa-jit-compile-sandbox xa-jit-sandbox xa-jit-sandbox-isolated parse-lisp try-parse-lisp xa-std-parse-lisp-try result/parse-lisp-result ")
+              t
+              (xa-air-l-seal-bad-expr-p (xa-rev-prepend-safe tl (cdr stk))))))
+         (t (xa-air-l-seal-bad-expr-p (cons hd (xa-rev-prepend-safe tl (cdr stk))))))))))
+(def- xa-air-l-seal-defs-bad-p (defs st0) -> bool
+  (cond
+    ((null defs) nil)
+    ((or (equal (nth 0 (car defs)) "result/parse-lisp-result")
+         (not (null (xa-sb-get-val (cat " ?std_fn:" (nth 0 (car defs))) st0))))
+     (xa-air-l-seal-defs-bad-p (cdr defs) st0))
+    ((xa-air-l-seal-bad-expr-p (nth 4 (car defs))) t)
+    (t (xa-air-l-seal-defs-bad-p (cdr defs) st0))))
+
+;; Convert raw field/param type list to canonical `gtyp` list via `xa-gtyp-raw-eval`.
+(def- xa-air-l-seal-eval-rts (rts st0 acc)
+  (if (null rts) (reverse acc)
+    (xa-air-l-seal-eval-rts (cdr rts) st0 (cons (xa-gtyp-raw-eval (car rts) nil st0 nil) acc))))
+
+;; Collect monomorphic boxed user structs not in `forged` (and not predicate-tested when `dyn-p` is true).
+;; Returns `(smap . bmap)` where `smap[tag] = (list base nf gfts)` and `bmap[base] = tag`.
+(def- xa-air-l-seal-collect (snames st0 forged dyn-p preds cmod smap bmap)
+  (if (null snames) (cons smap bmap)
+    (let* ((base (car snames)) (tm (xa-sb-get-val (cat " ?typmeta:" base) st0))
+           (pt (cat "struct:" base)) (nf (if (and (pairp tm) (fx= (nth 0 tm) 0) (null (nth 3 tm))) (xa-typ-struct-nf pt cmod) nil))
+           (tag (if (numberp nf) (xa-air-l-cmod-tag-sym-name pt) nil))
+           (ok (and (numberp nf) (fx>= nf 1) (stringp tag) (not (has forged tag))
+                    (not (and dyn-p (has preds (cat (string-downcase base) "-p"))))
+                    (not (xa-typ-struct-all-f64-p pt cmod)) (not (xa-typ-struct-all-i64-p pt cmod)))))
+      (if (not ok)
+        (xa-air-l-seal-collect (cdr snames) st0 forged dyn-p preds cmod smap bmap)
+        (let ((gfts (xa-air-l-seal-eval-rts (nth 2 tm) st0 nil)))
+          (xa-air-l-seal-collect (cdr snames) st0 forged dyn-p preds cmod
+            (put smap tag (list base nf gfts)) (put bmap base tag)))))))
+
+;; Iteratively collect every sealed struct tag mentioned anywhere inside `stk` (pure tail-recursive worklist).
+(def- xa-air-l-seal-gt-tags-wl (stk smap acc)
+  (cond
+    ((null stk) acc)
+    ((stringp (car stk))
+     (let ((gt (car stk)))
+       (if (and (fx>= (len gt) 7) (string-eq-at gt 0 "struct:"))
+         (let ((tg (xa-air-l-cmod-tag-sym-name gt)))
+           (xa-air-l-seal-gt-tags-wl (cdr stk) smap (if (has smap tg) (put acc tg t) acc)))
+         (xa-air-l-seal-gt-tags-wl (cdr stk) smap acc))))
+    ((pairp (car stk))
+     (xa-air-l-seal-gt-tags-wl (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) smap acc))
+    (t (xa-air-l-seal-gt-tags-wl (cdr stk) smap acc))))
+;; Collect every sealed struct tag mentioned anywhere inside `gt` (including inside unsupported wrappers).
+(def- xa-air-l-seal-gt-tags (gt smap acc) (xa-air-l-seal-gt-tags-wl (list gt) smap acc))
+
+;; True when `gt` could accept a forged plain vector (subtag 104) without checking a distinct struct tag
+;; (e.g., `bool`, `any`, `vec`, `(vec T)`, `(tuple ...)`, or type param `tp`), so a union `(or ...)` combining
+;; `gt` with a sealed struct must unseal fail-closed rather than short-circuiting past the struct's deep validator.
+(def- xa-air-l-seal-gt-may-pvec-list-p (ms) -> bool
+  (cond ((null ms) nil) ((xa-air-l-seal-gt-may-pvec-p (car ms)) t) (t (xa-air-l-seal-gt-may-pvec-list-p (cdr ms)))))
+(def- xa-air-l-seal-gt-may-pvec-p (gt) -> bool
+  (cond
+    ((or (null gt) (equal gt "bool") (equal gt "any") (equal gt "vec")) t)
+    ((stringp gt) nil)
+    ((not (pairp gt)) t)
+    ((equal (car gt) "?") (xa-air-l-seal-gt-may-pvec-p (nth 1 gt)))
+    ((equal (car gt) "or") (xa-air-l-seal-gt-may-pvec-list-p (nth 1 gt)))
+    ((equal (car gt) "fn") nil)
+    ((and (equal (car gt) "g") (pairp (cdr gt)))
+     (not (or (equal (nth 1 gt) "list") (equal (nth 1 gt) "pair") (equal (nth 1 gt) "map"))))
+    ((and (equal (car gt) "vn") (pairp (cdr gt))) (equal (nth 1 gt) "vec"))
+    (t t)))
+
+;; Collect sealed struct tags mentioned by `gt` that appear inside unsupported or plain-vec-aliasing wrappers.
+(def- xa-air-l-seal-gt-bad-list (xs smap acc)
+  (if (null xs) acc (xa-air-l-seal-gt-bad-list (cdr xs) smap (xa-air-l-seal-gt-bad (car xs) smap acc))))
+(def- xa-air-l-seal-gt-bad (gt smap acc)
+  (cond
+    ((or (null gt) (stringp gt) (numberp gt) (symbolp gt)) acc)
+    ((not (pairp gt)) acc)
+    ((equal (car gt) "?") (xa-air-l-seal-gt-bad (nth 1 gt) smap acc))
+    ((equal (car gt) "or")
+     (if (and (xa-air-l-seal-gt-has-p gt smap) (xa-air-l-seal-gt-may-pvec-list-p (nth 1 gt)))
+       (xa-air-l-seal-gt-tags gt smap acc)
+       (xa-air-l-seal-gt-bad-list (nth 1 gt) smap acc)))
+    ((equal (car gt) "tp") acc)
+    ((and (equal (car gt) "g") (pairp (cdr gt)) (pairp (cddr gt)))
+     (let ((k (nth 1 gt)) (as (nth 2 gt)))
+       (if (or (equal k "list") (equal k "vec") (equal k "pair") (equal k "tuple"))
+         (xa-air-l-seal-gt-bad-list as smap acc)
+         (xa-air-l-seal-gt-tags gt smap acc))))
+    ((and (equal (car gt) "vn") (pairp (cdr gt)) (pairp (cddr gt)))
+     (if (equal (nth 1 gt) "vec") (xa-air-l-seal-gt-bad (nth 2 gt) smap acc) acc))
+    (t (xa-air-l-seal-gt-tags gt smap acc))))
+
+;; Mutual helper for `'opt` inside `xa-air-l-seal-ft-to-gt` (zero non-tail self-recursion).
+(def- xa-air-l-seal-ft-opt (in) (list "?" (xa-air-l-seal-ft-to-gt in)))
+;; Resolve exported function `fname`'s parameter `gtyp` list and return `gtyp`: uses ` ?gfn:`, struct ctor ` ?typmeta:`, or `ftypes`.
+(def- xa-air-l-seal-ft-to-gt (ft)
+  (cond ((equal ft 1) "i64") ((stringp ft) (xa-gtyp-norm-base ft))
+        ((and (pairp ft) (eq (car ft) 'opt)) (xa-air-l-seal-ft-opt (xa-air-l-gk-opt-inner ft)))
+        ((and (pairp ft) (eq (car ft) 'or)) (list "or" (xa-air-l-seal-fts-to-gts (cdr ft) nil)))
+        (t nil)))
+(def- xa-air-l-seal-fts-to-gts (fts acc)
+  (if (null fts) (reverse acc) (xa-air-l-seal-fts-to-gts (cdr fts) (cons (xa-air-l-seal-ft-to-gt (car fts)) acc))))
+(def- xa-air-l-seal-fn-pgts (fname st0 ftypes smap bmap)
+  (let ((gh (xa-sb-get-val (cat " ?gfn:" fname) st0)))
+    (if (and (pairp gh) (pairp (car gh)))
+      (xa-air-l-seal-eval-rts (car gh) st0 nil)
+      (let* ((th (if (null ftypes) nil (xa-sb-get fname ftypes)))
+             (pts (if (null th) nil (car (cdr th))))
+             (rt (if (null th) nil (cdr (cdr th))))
+             (rt-tg (if (and (stringp rt) (fx>= (len rt) 7) (string-eq-at rt 0 "struct:")) (xa-air-l-cmod-tag-sym-name rt) nil))
+             (se (if (stringp rt-tg) (get smap rt-tg) nil)))
+        (if (and (pairp se) (equal fname (cat "make-" (nth 0 se))) (fx= (xa-list-len pts) (nth 1 se)))
+          (nth 2 se)
+          (xa-air-l-seal-fts-to-gts pts nil))))))
+(def- xa-air-l-seal-fn-rgt (fname st0)
+  (let ((gh (xa-sb-get-val (cat " ?gfn:" fname) st0)))
+    (if (and (pairp gh) (not (null (cdr gh)))) (xa-gtyp-raw-eval (cdr gh) nil st0 nil) nil)))
+
+;; True when `d` is an externally callable non-stdlib, non-internal, non-accessor definition with >= 1 parameter.
+(def- xa-air-l-seal-ext-fn-p (d fn-sigs locals exports st0) -> bool
+  (let* ((nm (nth 0 d)) (sig (if (stringp nm) (xa-sb-get-val nm fn-sigs) nil)))
+    (and (stringp nm) (pairp (nth 9 d))
+         (not (and (fx>= (len nm) 10) (string-eq-at nm 0 "__air_lam_")))
+         (or (not (xa-sb-get-val nm locals)) (xa-sb-has-p nm exports))
+         (null (xa-sb-get-val (cat " ?std_fn:" nm) st0))
+         (not (eq (xa-air-l-nth-or-nil sig 6) 'sacc)))))
+
+;; Remove from `smap` any struct mentioned inside an unsupported wrapper across exported params/returns or struct fields.
+(def- xa-air-l-seal-prune-defs (defs fn-sigs locals exports st0 ftypes smap bmap bad)
+  (if (null defs) bad
+    (let* ((d (car defs)) (nm (nth 0 d))
+           (ext-p (and (stringp nm) (not (and (fx>= (len nm) 10) (string-eq-at nm 0 "__air_lam_")))
+                       (or (not (xa-sb-get-val nm locals)) (xa-sb-has-p nm exports))
+                       (null (xa-sb-get-val (cat " ?std_fn:" nm) st0))))
+           (b0 (if (not ext-p) bad (xa-air-l-seal-gt-bad (xa-air-l-seal-fn-rgt nm st0) smap bad)))
+           (b1 (if (not (xa-air-l-seal-ext-fn-p d fn-sigs locals exports st0)) b0
+                 (xa-air-l-seal-gt-bad-list (xa-air-l-seal-fn-pgts nm st0 ftypes smap bmap) smap b0))))
+      (xa-air-l-seal-prune-defs (cdr defs) fn-sigs locals exports st0 ftypes smap bmap b1))))
+(def- xa-air-l-seal-prune-fields (ks smap bad)
+  (if (null ks) bad
+    (xa-air-l-seal-prune-fields (cdr ks) smap (xa-air-l-seal-gt-bad-list (nth 2 (get smap (car ks))) smap bad))))
+(def- xa-air-l-seal-del-keys (ks smap)
+  (if (null ks) smap (xa-air-l-seal-del-keys (cdr ks) (del smap (car ks)))))
+
+;; Collect `smap` tags mentioned in any unsealed user struct or ADT in `snames` (transitive soundness closure so an
+;; unsealed outer struct/ADT cannot carry a forged sealed inner struct past a shallow field guard).
+(def- xa-air-l-seal-unsealed-refs (snames st0 smap bad)
+  (if (null snames) bad
+    (let* ((base (car snames)) (tm (xa-sb-get-val (cat " ?typmeta:" base) st0))
+           (tg (xa-air-l-cmod-tag-sym-name (cat "struct:" base))))
+      (if (or (null tm) (has smap tg))
+        (xa-air-l-seal-unsealed-refs (cdr snames) st0 smap bad)
+        (let* ((raws (if (null (nth 3 tm)) (nth 2 tm) (xa-data-vars-raw-types (nth 2 tm) nil)))
+               (gts (xa-air-l-seal-eval-rts raws st0 nil)))
+          (xa-air-l-seal-unsealed-refs (cdr snames) st0 smap (xa-air-l-seal-gt-tags gts smap bad)))))))
+(def- xa-air-l-seal-close-unsealed (snames st0 smap)
+  (let ((bad (xa-air-l-seal-unsealed-refs snames st0 smap (map))))
+    (if (fx= (map-len bad) 0) smap
+      (xa-air-l-seal-close-unsealed snames st0 (xa-air-l-seal-del-keys (map-keys bad) smap)))))
+
+;; True when `gt` transitively mentions at least one struct in `smap`.
+(def- xa-air-l-seal-gt-has-p (gt smap) -> bool (fx> (map-len (xa-air-l-seal-gt-tags gt smap (map))) 0))
+
+;; Build a pure boolean predicate AST checking `x` against canonical `gtyp` `gt`, allocating `__air_lam_dchk_*` helpers
+;; in `st` = `(vec id-ctr st-fn-m lv-fn-m helper-defs helper-sigs)` as needed. Returns `(expr . st)` or `'unsupported`.
+(def- xa-air-l-seal-sym-check (fn-nm x) (list (string-to-symbol fn-nm) x))
+(def- xa-air-l-seal-dchk-for-struct (tag smap cmod st)
+  (let ((hit (get (vec-ref st 1) tag)))
+    (if (stringp hit) (cons hit st)
+      (let* ((id (vec-ref st 0)) (fnm (cat "__air_lam_dchk_" (str id)))
+             (se (get smap tag)) (nf (nth 1 se)) (gfts (nth 2 se))
+             (st1 (vec (fx+ id 1) (put (vec-ref st 1) tag fnm) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4)))
+             (fr (xa-air-l-seal-build-fchks gfts 1 (string-to-symbol "__dchk_v") smap cmod st1 nil)))
+        (if (eq fr 'unsupported) 'unsupported
+          (let* ((vx (string-to-symbol "__dchk_v"))
+                 (hdr (list 'and (list '__xa_plain_vec_p vx)
+                        (list '__xa_b_fx= (list '__xa_b_vec-len vx) (fx+ nf 1))
+                        (list '__xa_b_eq (list '__xa_b_vec-ref vx 0) (list 'quote (string-to-symbol tag)))))
+                 (body (list (if (null (car fr)) hdr (cons 'and (cons hdr (car fr))))))
+                 (def1 (list fnm (list (list "__dchk_v" "val" nil)) 1 0 body nil (list nil) nil nil (list "__dchk_v") nil nil))
+                 (sig1 (list 1 1 0 nil nil)) (st2 (cdr fr)))
+            (cons fnm (vec (vec-ref st2 0) (vec-ref st2 1) (vec-ref st2 2) (cons def1 (vec-ref st2 3)) (put (vec-ref st2 4) fnm sig1)))))))))
+(def- xa-air-l-seal-build-fchks (gfts (k i64) vx smap cmod st acc)
+  (if (null gfts) (cons (reverse acc) st)
+    (let ((r (xa-air-l-seal-gt-expr (car gfts) (list '__xa_b_vec-ref vx k) smap cmod st)))
+      (cond ((eq r 'unsupported) 'unsupported)
+            ((eq (car r) t) (xa-air-l-seal-build-fchks (cdr gfts) (fx+ k 1) vx smap cmod (cdr r) acc))
+            (t (xa-air-l-seal-build-fchks (cdr gfts) (fx+ k 1) vx smap cmod (cdr r) (cons (car r) acc)))))))
+(def- xa-air-l-seal-dchk-for-coll (kind elem smap cmod st)
+  (let* ((id (vec-ref st 0)) (fnm (cat (if (eq kind 'list) "__air_lam_dchk_l_" "__air_lam_dchk_v_") (str id)))
+         (st1 (vec (fx+ id 1) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4)))
+         (vx (string-to-symbol "__dchk_v")))
+    (if (eq kind 'list)
+      (let ((er (xa-air-l-seal-gt-expr elem (list '__xa_b_car vx) smap cmod st1)))
+        (if (eq er 'unsupported) 'unsupported
+          (let* ((body (list (list 'if (list '__xa_b_null vx) t
+                               (list 'and (list '__xa_b_pairp vx) (car er) (list (string-to-symbol fnm) (list '__xa_b_cdr vx))))))
+                 (def1 (list fnm (list (list "__dchk_v" "val" nil)) 1 0 body nil (list nil) nil nil (list "__dchk_v") nil nil))
+                 (sig1 (list 1 1 0 nil nil)) (st2 (cdr er)))
+            (cons fnm (vec (vec-ref st2 0) (vec-ref st2 1) (vec-ref st2 2) (cons def1 (vec-ref st2 3)) (put (vec-ref st2 4) fnm sig1))))))
+      (let* ((vi (string-to-symbol "__dchk_i")) (vn (string-to-symbol "__dchk_n"))
+             (er (xa-air-l-seal-gt-expr elem (list '__xa_b_vec-ref vx vi) smap cmod st1)))
+        (if (eq er 'unsupported) 'unsupported
+          (let* ((body (list (list 'if (list '__xa_b_fx>= vi vn) t
+                               (list 'and (car er) (list (string-to-symbol fnm) vx (list '__xa_b_fx+ vi 1) vn)))))
+                 (def1 (list fnm (list (list "__dchk_v" "val" nil) (list "__dchk_i" "val" nil) (list "__dchk_n" "val" nil))
+                         1 0 body nil (list nil nil nil) nil nil (list "__dchk_v" "__dchk_i" "__dchk_n") nil nil))
+                 (sig1 (list 3 1 0 nil nil)) (st2 (cdr er)))
+            (cons fnm (vec (vec-ref st2 0) (vec-ref st2 1) (vec-ref st2 2) (cons def1 (vec-ref st2 3)) (put (vec-ref st2 4) fnm sig1)))))))))
+(def- xa-air-l-seal-gt-or-expr (ms x smap cmod st acc)
+  (if (null ms) (cons (cons 'or (reverse acc)) st)
+    (let ((r (xa-air-l-seal-gt-expr (car ms) x smap cmod st)))
+      (if (eq r 'unsupported) 'unsupported (xa-air-l-seal-gt-or-expr (cdr ms) x smap cmod (cdr r) (cons (car r) acc))))))
+(def- xa-air-l-seal-gt-tup-expr (ts (j i64) x smap cmod st acc)
+  (if (null ts) (cons (reverse acc) st)
+    (let ((r (xa-air-l-seal-gt-expr (car ts) (list '__xa_b_vec-ref x j) smap cmod st)))
+      (cond ((eq r 'unsupported) 'unsupported)
+            ((eq (car r) t) (xa-air-l-seal-gt-tup-expr (cdr ts) (fx+ j 1) x smap cmod (cdr r) acc))
+            (t (xa-air-l-seal-gt-tup-expr (cdr ts) (fx+ j 1) x smap cmod (cdr r) (cons (car r) acc)))))))
+;; Mutual helpers for `?` and `pair` inside `xa-air-l-seal-gt-expr` (zero non-tail self-recursion).
+(def- xa-air-l-seal-gt-opt-expr (inner x smap cmod st)
+  (let ((r (xa-air-l-seal-gt-expr inner x smap cmod st)))
+    (if (eq r 'unsupported) 'unsupported (cons (list 'or (list '__xa_b_null x) (car r)) (cdr r)))))
+(def- xa-air-l-seal-gt-pair-expr (t0 t1 x smap cmod st)
+  (let ((r1 (xa-air-l-seal-gt-expr t0 (list '__xa_b_car x) smap cmod st)))
+    (if (eq r1 'unsupported) 'unsupported
+      (let ((r2 (xa-air-l-seal-gt-expr t1 (list '__xa_b_cdr x) smap cmod (cdr r1))))
+        (if (eq r2 'unsupported) 'unsupported
+          (cons (list 'and (list '__xa_b_pairp x) (car r1) (car r2)) (cdr r2)))))))
+(def- xa-air-l-seal-gt-expr (gt x smap cmod st)
+  (cond
+    ((or (null gt) (equal gt "bool")) (cons t st))
+    ((equal gt "nil") (cons (list '__xa_b_null x) st))
+    ((equal gt "i64") (cons (list '__xa_fixp x) st))
+    ((equal gt "int") (cons (list 'or (list '__xa_fixp x) (list 'and (list '__xa_b_numberp x) (list '__xa_b_not (list '__xa_b_f64p x)))) st))
+    ((equal gt "num") (cons (list '__xa_b_numberp x) st))
+    ((equal gt "f64") (cons (list '__xa_b_f64p x) st))
+    ((equal gt "str") (cons (list '__xa_b_stringp x) st))
+    ((equal gt "sym") (cons (list '__xa_b_symbolp x) st))
+    ((equal gt "u8-vec") (cons (list '__xa_b_u8-vecp x) st))
+    ((equal gt "i32-vec") (cons (list '__xa_b_i32-vecp x) st))
+    ((equal gt "i64-vec") (cons (list '__xa_b_i64-vecp x) st))
+    ((equal gt "f64-vec") (cons (list '__xa_b_f64-vecp x) st))
+    ((equal gt "f32-vec") (cons (list '__xa_b_f32-vecp x) st))
+    ((equal gt "strbuf") (cons (list '__xa_b_strbufp x) st))
+    ((equal gt "slice") (cons (list '__xa_b_slicep x) st))
+    ((equal gt "ext-bytes") (cons (list '__xa_b_ext-bytes-p x) st))
+    ((equal gt "mut-bytes") (cons (list '__xa_b_mut-bytes-p x) st))
+    ((equal gt "pid") (cons (list '__xa_b_pidp x) st))
+    ((equal gt "future") (cons (list '__xa_b_futurep x) st))
+    ((equal gt "map") (cons (list '__xa_b_mapp x) st))
+    ((equal gt "list") (cons (list 'or (list '__xa_b_null x) (list '__xa_b_pairp x)) st))
+    ((equal gt "vec") (cons (list '__xa_b_vecp x) st))
+    ((equal gt "pair") (cons (list '__xa_b_pairp x) st))
+    ((equal gt "fn") (cons (list '__xa_b_functionp x) st))
+    ((and (stringp gt) (xa-sym-lit-p gt)) (cons (list '__xa_b_eq x (list 'quote (string-to-symbol (xa-sym-lit-name gt)))) st))
+    ((and (stringp gt) (fx>= (len gt) 7) (string-eq-at gt 0 "struct:"))
+     (let ((tg (xa-air-l-cmod-tag-sym-name gt)))
+       (if (has smap tg)
+         (let ((dr (xa-air-l-seal-dchk-for-struct tg smap cmod st)))
+           (if (eq dr 'unsupported) 'unsupported (cons (xa-air-l-seal-sym-check (car dr) x) (cdr dr))))
+         (let ((d (xa-air-l-cmod-struct-ret-guard gt cmod)))
+           (cond
+             ((and (pairp d) (eq (car d) 'struct))
+              (cons (list 'and (list '__xa_plain_vec_p x) (list '__xa_b_fx= (list '__xa_b_vec-len x) (fx+ (nth 1 d) 1))
+                      (list '__xa_b_eq (list '__xa_b_vec-ref x 0) (list 'quote (string-to-symbol (nth 2 d))))) st))
+             ((and (pairp d) (eq (car d) 'raw-f64-struct))
+              (cons (list '__xa_raw_f64_struct_p x (nth 1 d) (list 'quote (string-to-symbol (nth 2 d)))) st))
+             ((and (pairp d) (eq (car d) 'raw-i64-struct))
+              (cons (list '__xa_raw_i64_struct_p x (nth 1 d) (list 'quote (string-to-symbol (nth 2 d)))) st))
+             (t 'unsupported))))))
+    ((not (pairp gt)) 'unsupported)
+    ((equal (car gt) "?") (xa-air-l-seal-gt-opt-expr (nth 1 gt) x smap cmod st))
+    ((equal (car gt) "or") (xa-air-l-seal-gt-or-expr (nth 1 gt) x smap cmod st nil))
+    ((equal (car gt) "fn") (cons (list '__xa_b_functionp x) st))
+    ((and (equal (car gt) "g") (equal (nth 1 gt) "map")) (cons (list '__xa_b_mapp x) st))
+    ((and (equal (car gt) "g") (equal (nth 1 gt) "list") (pairp (nth 2 gt)))
+     (let ((el (car (nth 2 gt))))
+       (if (not (xa-air-l-seal-gt-has-p el smap))
+         (cons (list 'or (list '__xa_b_null x) (list '__xa_b_pairp x)) st)
+         (let ((cr (xa-air-l-seal-dchk-for-coll 'list el smap cmod st)))
+           (if (eq cr 'unsupported) 'unsupported (cons (xa-air-l-seal-sym-check (car cr) x) (cdr cr)))))))
+    ((and (equal (car gt) "g") (equal (nth 1 gt) "vec") (pairp (nth 2 gt)))
+     (let ((el (car (nth 2 gt))))
+       (if (not (xa-air-l-seal-gt-has-p el smap))
+         (cons (list '__xa_b_vecp x) st)
+         (let ((cr (xa-air-l-seal-dchk-for-coll 'vec el smap cmod st)))
+           (if (eq cr 'unsupported) 'unsupported
+             (cons (list 'and (list '__xa_plain_vec_p x) (list (string-to-symbol (car cr)) x 0 (list '__xa_b_vec-len x))) (cdr cr)))))))
+    ((and (equal (car gt) "g") (equal (nth 1 gt) "pair") (pairp (nth 2 gt)) (pairp (cdr (nth 2 gt))))
+     (xa-air-l-seal-gt-pair-expr (nth 0 (nth 2 gt)) (nth 1 (nth 2 gt)) x smap cmod st))
+    ((and (equal (car gt) "g") (equal (nth 1 gt) "tuple") (pairp (nth 2 gt)))
+     (let* ((ts (nth 2 gt)) (tr (xa-air-l-seal-gt-tup-expr ts 0 x smap cmod st nil)))
+       (if (eq tr 'unsupported) 'unsupported
+         (cons (cons 'and (cons (list '__xa_plain_vec_p x) (cons (list '__xa_b_fx= (list '__xa_b_vec-len x) (xa-list-len ts)) (car tr)))) (cdr tr)))))
+    ((and (equal (car gt) "vn") (equal (nth 1 gt) "vec") (numberp (nth 3 gt)))
+     (let ((el (nth 2 gt)) (ln (nth 3 gt)))
+       (if (not (xa-air-l-seal-gt-has-p el smap))
+         (cons (list 'and (list '__xa_plain_vec_p x) (list '__xa_b_fx= (list '__xa_b_vec-len x) ln)) st)
+         (let ((cr (xa-air-l-seal-dchk-for-coll 'vec el smap cmod st)))
+           (if (eq cr 'unsupported) 'unsupported
+             (cons (list 'and (list '__xa_plain_vec_p x) (list '__xa_b_fx= (list '__xa_b_vec-len x) ln)
+                     (list (string-to-symbol (car cr)) x 0 ln)) (cdr cr)))))))
+    ((and (equal (car gt) "vn") (stringp (nth 1 gt)))
+     (let ((vk (nth 1 gt)) (ln (nth 3 gt)))
+       (cond
+         ((not (xa-set-has vk " u8-vec i32-vec i64-vec f64-vec f32-vec ")) 'unsupported)
+         ((numberp ln)
+          (cons (list 'and (list (string-to-symbol (cat "__xa_b_" (cat vk "p"))) x)
+                  (list '__xa_b_fx= (list (string-to-symbol (cat "__xa_b_" (cat vk "-len"))) x) ln)) st))
+         (t (cons (list (string-to-symbol (cat "__xa_b_" (cat vk "p"))) x) st)))))
+    (t 'unsupported)))
+
+;; Build deep-validation guard statements for parameters of exported function `d` whose `gtyp` mentions a sealed struct.
+(def- xa-air-l-seal-param-chks (pnames pgts smap cmod st acc)
+  (if (or (null pnames) (null pgts)) (cons (reverse acc) st)
+    (let ((gt (car pgts)))
+      (if (not (xa-air-l-seal-gt-has-p gt smap))
+        (xa-air-l-seal-param-chks (cdr pnames) (cdr pgts) smap cmod st acc)
+        (let ((r (xa-air-l-seal-gt-expr gt (string-to-symbol (car pnames)) smap cmod st)))
+          (if (eq r 'unsupported) 'unsupported
+            (xa-air-l-seal-param-chks (cdr pnames) (cdr pgts) smap cmod (cdr r)
+              (cons (list 'if (list '__xa_b_not (car r)) (list '__xa_b_error "Runtime type error") nil) acc))))))))
+
+;; True when string list `xs` contains string `s`.
+(def- xa-air-l-seal-has-str-p (xs s) -> bool
+  (cond ((null xs) nil) ((equal (car xs) s) t) (t (xa-air-l-seal-has-str-p (cdr xs) s))))
+
+;; Symbols of parameter name strings, in order.
+(def- xa-air-l-seal-syms (ns acc) (if (null ns) (reverse acc) (xa-air-l-seal-syms (cdr ns) (cons (string-to-symbol (car ns)) acc))))
+
+;; Match canonical `gtyp` `gt` to a sealed struct param entry `(kind nf . tag)` (`'st`, `'ost`, or `'ust`), else `nil`.
+(def- xa-air-l-seal-gt-kst (gt smap)
+  (cond
+    ((and (stringp gt) (fx>= (len gt) 7) (string-eq-at gt 0 "struct:"))
+     (let* ((tg (xa-air-l-cmod-tag-sym-name gt)) (se (get smap tg)))
+       (if (pairp se) (list 'st (nth 1 se) tg) nil)))
+    ((and (pairp gt) (equal (car gt) "?") (stringp (nth 1 gt)) (fx>= (len (nth 1 gt)) 7) (string-eq-at (nth 1 gt) 0 "struct:"))
+     (let* ((tg (xa-air-l-cmod-tag-sym-name (nth 1 gt))) (se (get smap tg)))
+       (if (pairp se) (list 'ost (nth 1 se) tg) nil)))
+    ((and (pairp gt) (equal (car gt) "or") (pairp (nth 1 gt)) (pairp (cdr (nth 1 gt))) (null (cddr (nth 1 gt))))
+     (let* ((m0 (nth 0 (nth 1 gt))) (m1 (nth 1 (nth 1 gt)))
+            (st (cond ((and (equal m0 "str") (stringp m1) (fx>= (len m1) 7) (string-eq-at m1 0 "struct:")) m1)
+                      ((and (equal m1 "str") (stringp m0) (fx>= (len m0) 7) (string-eq-at m0 0 "struct:")) m0)
+                      (t nil)))
+            (tg (if (stringp st) (xa-air-l-cmod-tag-sym-name st) nil))
+            (se (if (stringp tg) (get smap tg) nil)))
+       (if (pairp se) (list 'ust (nth 1 se) tg) nil)))
+    (t nil)))
+
+;; Pad `xs` with `nil` to length 12 followed by `sgi` (field 12) for `--strict-types` post-CW body-guard stripping.
+(def xa-dws-pad12 (xs (i i64) sgi acc)
+  (if (fx>= i 12) (reverse (cons sgi acc))
+    (xa-dws-pad12 (if (pairp xs) (cdr xs) nil) (fx+ i 1) sgi (cons (if (pairp xs) (car xs) nil) acc))))
+
+;; Build internal worker definition `wn` from exported `d`, attaching `(kind vec)` facts, stripping redundant parameter
+;; and AST struct body guards, and seeding `kst` for sealed struct / `(? Struct)` / `(or str Struct)` parameters.
+(def- xa-air-l-seal-worker-params (ps pgs rns pgts smap pacc pgacc dacc kst)
+  (if (or (null ps) (null rns)) (list (reverse pacc) (reverse pgacc) kst (reverse dacc))
+    (let* ((p (car ps)) (pg (if (pairp pgs) (car pgs) nil)) (rn (car rns))
+           (gt (if (pairp pgts) (car pgts) nil))
+           (ki (xa-air-l-seal-gt-kst gt smap))
+           (p1 (if (and (pairp ki) (eq (nth 0 ki) 'st) (null (nth 2 p)))
+                 (list (nth 0 p) (nth 1 p) (list (list "kind" "vec"))) p))
+           (pg1 (if (pairp ki) nil pg))
+           (kst1 (if (pairp ki) (cons (list rn (nth 0 ki) (cons (nth 1 ki) (nth 2 ki))) kst) kst)))
+      (xa-air-l-seal-worker-params (cdr ps) (if (pairp pgs) (cdr pgs) nil) (cdr rns)
+        (if (pairp pgts) (cdr pgts) nil) smap (cons p1 pacc) (cons pg1 pgacc) (cons (pairp ki) dacc) kst1))))
+(def- xa-air-l-seal-worker-def (d wn pgts smap cmod)
+  (let* ((r (xa-air-l-seal-worker-params (nth 1 d) (nth 6 d) (nth 9 d) pgts smap nil nil nil (nth 11 d)))
+         (sgi (if (fx> (xa-list-len d) 12) (nth 12 d) nil))
+         (drops (nth 3 r))
+         (body (if (and (pairp sgi) (xa-air-l-has-nonnil-p drops))
+                 (xa-air-l-cw-rewrap-body sgi drops cmod) (nth 4 d))))
+    (xa-dws-def-keep d (list wn (nth 0 r) (nth 2 d) (nth 3 d) body (nth 5 d) (nth 1 r)
+                         (nth 7 d) (nth 8 d) (nth 9 d) (nth 10 d) (nth 2 r)))))
+
+;; Upgrade pre-existing `'dual` internal workers whose exported wrappers received deep validation guards in `dwm`.
+(def- xa-air-l-seal-upgrade-dual-workers (defs dwm smap cmod acc)
+  (if (null defs) (reverse acc)
+    (let* ((d (car defs)) (pgts (get dwm (nth 0 d))))
+      (xa-air-l-seal-upgrade-dual-workers (cdr defs) dwm smap cmod
+        (cons (if (null pgts) d (xa-air-l-seal-worker-def d (nth 0 d) pgts smap cmod)) acc)))))
+
+;; True when `d` is a private (`def-`) non-stdlib, non-accessor function whose sealed-struct params are guaranteed
+;; valid by `--strict-types` and external boundary validators.
+(def- xa-air-l-seal-priv-fn-p (d fn-sigs locals exports st0) -> bool
+  (let* ((nm (nth 0 d)) (sig (if (stringp nm) (xa-sb-get-val nm fn-sigs) nil)))
+    (and (stringp nm) (pairp (nth 9 d)) (null (nth 5 d))
+         (not (and (fx>= (len nm) 10) (string-eq-at nm 0 "__air_lam_")))
+         (xa-sb-get-val nm locals) (not (xa-sb-has-p nm exports))
+         (null (xa-sb-get-val (cat " ?std_fn:" nm) st0))
+         (not (eq (xa-air-l-nth-or-nil sig 6) 'sacc)))))
+
+;; Wrap exported struct-bearing functions with dual-entry deep validators so external `--call`/`--lib` callers trap
+;; on forged structs while internal `--strict-types` direct calls go straight to the internal worker (and upgrade
+;; private `def-` functions' sealed-struct params directly).
+(def- xa-air-l-seal-wrap-defs (defs fn-sigs locals exports st0 ftypes smap bmap cmod st nsig dwm acc)
+  (if (null defs) (list nsig (if (fx= (map-len dwm) 0) (reverse acc) (xa-air-l-seal-upgrade-dual-workers (reverse acc) dwm smap cmod nil)) st)
+    (let* ((d (car defs)) (nm (nth 0 d)))
+      (if (not (xa-air-l-seal-ext-fn-p d fn-sigs locals exports st0))
+        (let ((d1 (if (xa-air-l-seal-priv-fn-p d fn-sigs locals exports st0)
+                    (xa-air-l-seal-worker-def d nm (xa-air-l-seal-fn-pgts nm st0 ftypes smap bmap) smap cmod) d)))
+          (xa-air-l-seal-wrap-defs (cdr defs) fn-sigs locals exports st0 ftypes smap bmap cmod st nsig dwm (cons d1 acc)))
+        (let* ((pgts (xa-air-l-seal-fn-pgts nm st0 ftypes smap bmap))
+               (cr (xa-air-l-seal-param-chks (nth 9 d) pgts smap cmod st nil)))
+          (cond
+            ((or (eq cr 'unsupported) (null (car cr)))
+             (xa-air-l-seal-wrap-defs (cdr defs) fn-sigs locals exports st0 ftypes smap bmap cmod (if (eq cr 'unsupported) st (cdr cr)) nsig dwm (cons d acc)))
+            (t
+             (let* ((chks (car cr)) (st1 (cdr cr)) (sig (xa-sb-get-val nm nsig)))
+               (if (eq (xa-air-l-nth-or-nil sig 6) 'dual)
+                 (let* ((nb (list (cons 'progn (xa-append-fast chks (nth 4 d)))))
+                        (nd (xa-dws-def-keep d (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) nb (nth 5 d) (nth 6 d) (nth 7 d) (nth 8 d) (nth 9 d) (nth 10 d) (nth 11 d))))
+                        (wn0 (xa-air-l-nth-or-nil sig 7))
+                        (dwm1 (if (stringp wn0) (put dwm wn0 pgts) dwm)))
+                   (xa-air-l-seal-wrap-defs (cdr defs) fn-sigs locals exports st0 ftypes smap bmap cmod st1 nsig dwm1 (cons nd acc)))
+                 (let* ((wn (cat "__air_lam_" (cat nm "_st"))))
+                   (if (or (not (null (nth 5 d))) (xa-sb-has-p wn nsig) (xa-air-l-seal-has-str-p (nth 9 d) wn))
+                     (let* ((nb (list (cons 'progn (xa-append-fast chks (nth 4 d)))))
+                            (nd (xa-dws-def-keep d (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) nb (nth 5 d) (nth 6 d) (nth 7 d) (nth 8 d) (nth 9 d) (nth 10 d) (nth 11 d)))))
+                       (xa-air-l-seal-wrap-defs (cdr defs) fn-sigs locals exports st0 ftypes smap bmap cmod st1 nsig dwm (cons nd acc)))
+                     (let* ((wdef (xa-air-l-seal-worker-def d wn pgts smap cmod))
+                            (wcall (cons (string-to-symbol wn) (xa-air-l-seal-syms (nth 9 d) nil)))
+                            (wbody (list (cons 'progn (xa-append-fast chks (list wcall)))))
+                            (wrap (xa-dws-def-keep d (list nm (nth 1 d) (nth 2 d) (nth 3 d) wbody nil (nth 6 d) nil (nth 8 d) (nth 9 d) nil nil)))
+                            (nsig1 (xa-sb-put nm (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (xa-air-l-nth-or-nil sig 4) nil 'dual wn)
+                                     (xa-sb-put wn sig nsig))))
+                       (xa-air-l-seal-wrap-defs (cdr defs) fn-sigs locals exports st0 ftypes smap bmap cmod st1 nsig1 dwm (cons wdef (cons wrap acc)))))))))))))))
+
+;; Mark `'sacc` entries in `fn-sigs` with `sealed = t` when their struct tag is in `smap` and field `k` is validated.
+(def- xa-air-l-seal-mark-sacc (ks fn-sigs smap cmod st acc)
+  (if (null ks) acc
+    (let* ((nm (car ks)) (sig (xa-sb-get-val nm fn-sigs))
+           (is-sacc (and (pairp sig) (eq (xa-air-l-nth-or-nil sig 6) 'sacc)))
+           (e (if is-sacc (nth 7 sig) nil))
+           (tag (if (pairp e) (nth 2 e) nil))
+           (se (if (stringp tag) (get smap tag) nil))
+           (k (if (pairp e) (nth 0 e) 0))
+           (gfts (if (pairp se) (nth 2 se) nil))
+           (fgt (if (and (pairp gfts) (fx>= k 1) (fx<= k (xa-list-len gfts))) (nth (fx- k 1) gfts) nil))
+           (fok (and (pairp se) (not (eq (xa-air-l-seal-gt-expr fgt '__v smap cmod st) 'unsupported))))
+           (acc1 (if fok
+                   (xa-sb-put nm (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig) nil 'sacc
+                                   (list (nth 0 e) (nth 1 e) (nth 2 e) (nth 3 e) (nth 4 e) t)) acc)
+                   acc)))
+      (xa-air-l-seal-mark-sacc (cdr ks) fn-sigs smap cmod st acc1))))
+
+;; Fail-closed check: collect any exported param whose `gtyp` fails deep-validator generation, unsealing its structs.
+(def- xa-air-l-seal-check-unsup (defs fn-sigs locals exports st0 ftypes smap bmap cmod bad)
+  (if (null defs) bad
+    (let* ((d (car defs))
+           (b1 (if (not (xa-air-l-seal-ext-fn-p d fn-sigs locals exports st0)) bad
+                 (let ((pgts (xa-air-l-seal-fn-pgts (nth 0 d) st0 ftypes smap bmap)))
+                   (if (eq (xa-air-l-seal-param-chks (nth 9 d) pgts smap cmod (vec 0 (map) (map) nil (map)) nil) 'unsupported)
+                     (xa-air-l-seal-gt-tags pgts smap bad) bad)))))
+      (xa-air-l-seal-check-unsup (cdr defs) fn-sigs locals exports st0 ftypes smap bmap cmod b1))))
+
+;; Entry point: under `--strict-types`, prove sealed boxed structs, wrap exported struct-taking functions with
+;; deep boundary validators, and upgrade their `'sacc` descriptors to skip redundant field re-tag checks.
+(def xa-air-l-sealed-apply (fn-sigs defs cmod)
+  (let* ((tt (xa-cmod-typtbl cmod)) (ftypes (if (null tt) nil (car tt))) (st0 (if (null tt) nil (car (cdr tt)))))
+    (if (or (not (xa-cmod-strict-types-p cmod)) (null st0)
+            (and (or (xa-cmod-out-obj-p cmod) (xa-cmod-lib-mode-p cmod)) (not (xa-tgt-wasm-p (xa-cmod-target-desc cmod))))
+            (xa-air-l-seal-defs-bad-p defs st0))
+      (list fn-sigs defs)
+      (let* ((pre (xa-sb-get-val " ?seal_scan" st0))
+             (sr2 (if (pairp pre) pre
+                    (xa-air-l-seal-scan-prog (xa-cmod-xcmfunord cmod) (xa-cmod-xcmfuns cmod) (xa-cmod-xcmtops cmod) st0))))
+        (if (nth 3 sr2)
+          (list fn-sigs defs)
+          (let* ((unames (xa-sb-get-val " ?user_types" st0))
+                 (sc (xa-air-l-seal-collect unames st0 (nth 0 sr2) (nth 1 sr2) (nth 2 sr2) cmod (map) (map)))
+                 (smap0 (car sc)) (bmap (cdr sc)))
+            (if (fx= (map-len smap0) 0)
+              (list fn-sigs defs)
+              (let* ((locals (xa-cmod-xcmlocals cmod))
+                     (exports (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map)))
+                     (bad1 (xa-air-l-seal-prune-defs defs fn-sigs locals exports st0 ftypes smap0 bmap (map)))
+                     (bad2 (xa-air-l-seal-prune-fields (map-keys smap0) smap0 bad1))
+                     (smap1 (xa-air-l-seal-del-keys (map-keys bad2) smap0))
+                     (bad3 (xa-air-l-seal-check-unsup defs fn-sigs locals exports st0 ftypes smap1 bmap cmod (map)))
+                     (smap (xa-air-l-seal-close-unsealed unames st0 (xa-air-l-seal-del-keys (map-keys bad3) smap1))))
+                (if (fx= (map-len smap) 0)
+                  (list fn-sigs defs)
+                  (let* ((wr (xa-air-l-seal-wrap-defs defs fn-sigs locals exports st0 ftypes smap bmap cmod
+                               (vec 0 (map) (map) nil (map)) fn-sigs (map) nil))
+                         (nsig0 (nth 0 wr)) (ndefs0 (nth 1 wr)) (hst (nth 2 wr))
+                         (nsig1 (xa-air-l-dual-merge (map-keys (vec-ref hst 4)) (vec-ref hst 4) nsig0))
+                         (nsig2 (xa-air-l-seal-mark-sacc (map-keys nsig1) nsig1 smap cmod (vec 0 (map) (map) nil (map)) nsig1))
+                         (ndefs (xa-append-fast (reverse (vec-ref hst 3)) ndefs0)))
+                    (list nsig2 ndefs)))))))))))

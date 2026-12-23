@@ -1417,14 +1417,18 @@
            (bvt (nth 1 bs))
            (vs1 (xa-air-h2l-st-vs st1))
            (fz (if (null vs1) nil (xa-sb-get-val b (vec-ref vs1 7)))))
-      (if (not (null fz))
-        ;; Fused vector test + `br`: every instruction but the final `h.is`, then the test branching to the targets.
-        (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp up seed
-          (xa-air-h2l-st-set-subst
-            (xa-air-h2l-emit-is-br fz
-              (xa-air-h2l-vs-leave b (xa-air-h2l-insts-loop insts 0 (fx- (vec-len insts) 1) bvt blocks st1)))
-            (xa-air-h2l-st-subst st)))
-        (xa-air-h2l-blks-loop-term blocks b nb valtbl bvt fp up seed insts term st1 st)))))
+      (cond
+        ((and (not (null vs1)) (xa-sb-has-p (fx- -1 b) (vec-ref vs1 7)))
+         (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp up seed st))
+        ((not (null fz))
+         ;; Fused vector test + `br`: every instruction but the final `h.is`, then the test branching to the targets.
+         (xa-air-h2l-blks-loop blocks (fx+ b 1) nb valtbl fp up seed
+           (xa-air-h2l-st-set-subst
+             (xa-air-h2l-emit-is-br fz valtbl blocks
+               (xa-air-h2l-vs-leave b (xa-air-h2l-insts-loop insts 0 (fx- (vec-len insts) 1) bvt blocks st1)))
+             (xa-air-h2l-st-subst st))))
+        (t
+         (xa-air-h2l-blks-loop-term blocks b nb valtbl bvt fp up seed insts term st1 st))))))
 ;; Value table for one exit block's instructions: each re-boxed parameter's box (its substitute) borrows the
 ;; parameter's own entry (a boxed `val` with its `f64` facts), so type and fact queries on the box still answer.
 (def xa-air-h2l-fp-mat-vt (ps subst valtbl)
@@ -2638,21 +2642,23 @@
 ;; `(cvar x-op subtags t-name f-name t-idx src)`. The test result has no other use, neither target takes arguments, and the
 ;; true target has no other predecessor (nor an instruction operand naming it), so the subtag the fused test loads
 ;; dominates that target (`xa-air-h2l-emit-is-br`).
-(def- xa-air-h2l-fuse-blocks (blocks nb blkidx emap irefs)
-  (let ((cands (xa-air-h2l-fuse-cands blocks 0 nb blkidx emap irefs (map))))
+(def- xa-air-h2l-fuse-blocks (blocks nb blkidx emap irefs pvh-only)
+  (let ((cands (xa-air-h2l-fuse-cands blocks 0 nb blkidx emap irefs pvh-only (map))))
     (if (fx= (map-len cands) 0)
       cands
       (let* ((ks (map-keys cands))
              (uses (xa-air-h2l-fuse-uses blocks 0 nb (xa-air-h2l-fuse-cvars ks cands (map)) (map))))
         (xa-air-h2l-fuse-keep ks cands uses (map))))))
 ;; Collect `xa-air-h2l-fuse-cand` entries of blocks `b..nb-1` into `acc`.
-(def- xa-air-h2l-fuse-cands (blocks b nb blkidx emap irefs acc)
+(def- xa-air-h2l-fuse-cands (blocks b nb blkidx emap irefs pvh-only acc)
   (if (fx>= b nb)
     acc
-    (let ((c (xa-air-h2l-fuse-cand (vec-ref blocks b) blkidx emap irefs)))
-      (xa-air-h2l-fuse-cands blocks (fx+ b 1) nb blkidx emap irefs (if (null c) acc (xa-sb-put b c acc))))))
+    (let ((c (xa-air-h2l-fuse-cand (vec-ref blocks b) blocks blkidx emap irefs pvh-only)))
+      (xa-air-h2l-fuse-cands blocks (fx+ b 1) nb blkidx emap irefs pvh-only (if (null c) acc (xa-sb-put b c acc))))))
 ;; Fusion entry of one block (see `xa-air-h2l-fuse-blocks`; the single-use check comes later), else nil.
-(def- xa-air-h2l-fuse-cand (blk blkidx emap irefs)
+;; When `kd == "vec"` and the unique-pred true target is a plain-vec subtag-104 guard block (`pvh`), fuses both
+;; into a single `(list 104)` subtag branch directly to the plain-vec body and records `pvh` for skipping.
+(def- xa-air-h2l-fuse-cand (blk blocks blkidx emap irefs pvh-only)
   (let* ((term (xa-air-blk-term blk))
          (insts (xa-air-blk-insts blk))
          (n (vec-len insts))
@@ -2679,19 +2685,34 @@
                  (equal (car (car dsts)) (xa-air-v-op-arg1 cop))
                  (equal (str (xa-air-inst-op ins)) "h.is")
                  (not (null kd))
-                 (xa-air-h2l-mp-vec-fam-p kd)
+                 (if pvh-only (equal kd "vec") (xa-air-h2l-mp-vec-fam-p kd))
                  (eq (xa-air-v-op-tag (nth 1 iargs)) 'var)
                  (let ((edges (get emap (nth 1 tref)))) (and (pairp edges) (null (cdr edges))))
                  (null (xa-sb-get-val (nth 1 tref) irefs))
                  (xa-sb-has-p (nth 1 tref) blkidx))
-          (list (xa-air-v-op-arg1 cop) (nth 1 iargs) (cdr (xa-air-h2l-kind-spec kd)) (nth 1 tref) (nth 1 fref)
-                (xa-sb-get-val (nth 1 tref) blkidx) (xa-air-inst-src ins))
+          (let* ((tidx (xa-sb-get-val (nth 1 tref) blkidx))
+                 (pvh (if (equal kd "vec")
+                        (xa-air-h2l-fuse-plain-vec-pvh (vec-ref blocks tidx) tidx (nth 1 tref) (nth 1 fref) (nth 1 iargs) blkidx emap irefs)
+                        nil)))
+            (cond
+              ((not (null pvh))
+               (list (xa-air-v-op-arg1 cop) (nth 1 iargs) (list 104) (nth 0 pvh) (nth 1 fref)
+                     (nth 1 pvh) (xa-air-inst-src ins) (cddr pvh) kd))
+              (pvh-only nil)
+              (t
+               (list (xa-air-v-op-arg1 cop) (nth 1 iargs) (cdr (xa-air-h2l-kind-spec kd)) (nth 1 tref) (nth 1 fref)
+                     tidx (xa-air-inst-src ins) nil kd))))
           nil)))))
-;; Set of the candidates' test result names.
+;; Set of the candidates' test result names (plus internal plain-vec `pvh` temps when fused).
 (def- xa-air-h2l-fuse-cvars (ks cands acc)
   (if (null ks)
     acc
-    (xa-air-h2l-fuse-cvars (cdr ks) cands (xa-sb-put (car (xa-sb-get-val (car ks) cands)) t acc))))
+    (let* ((c (xa-sb-get-val (car ks) cands))
+           (a1 (xa-sb-put (car c) t acc))
+           (pv (nth 7 c)))
+      (xa-air-h2l-fuse-cvars (cdr ks) cands
+        (if (null pv) a1
+          (->> a1 (xa-sb-put (nth 1 pv) t) (xa-sb-put (nth 2 pv) t) (xa-sb-put (nth 3 pv) t) (xa-sb-put (nth 4 pv) t)))))))
 ;; Count the operand uses of the names in `cset` across every instruction and terminator of blocks `b..nb-1`.
 (def- xa-air-h2l-fuse-uses (blocks b nb cset acc)
   (if (fx>= b nb)
@@ -2724,39 +2745,53 @@
         ((eq (car o) 'blk-ref) (xa-air-h2l-fuse-count-ops (xa-append-fast (nth 2 o) (cdr ops)) cset acc))
         ((eq (car o) 'sw-arm) (xa-air-h2l-fuse-count-ops (cons (nth 2 o) (cdr ops)) cset acc))
         (t (xa-air-h2l-fuse-count-ops (cdr ops) cset acc))))))
-;; Keep the candidates whose test result is used exactly once (by their own `br`).
+;; Keep the candidates whose test result (and fused `pvh` temps, if any) are each used exactly once; record
+;; fused `pvh` block indices at negative key `(-1 - tidx)` so `xa-air-h2l-blks-loop` skips the dead block.
 (def- xa-air-h2l-fuse-keep (ks cands uses acc)
   (if (null ks)
     acc
-    (let ((c (xa-sb-get-val (car ks) cands)))
+    (let* ((c (xa-sb-get-val (car ks) cands))
+           (pv (nth 7 c))
+           (ok (and (equal (xa-sb-get-val (car c) uses) 1)
+                    (or (null pv)
+                        (and (equal (xa-sb-get-val (nth 1 pv) uses) 1)
+                             (equal (xa-sb-get-val (nth 2 pv) uses) 1)
+                             (equal (xa-sb-get-val (nth 3 pv) uses) 1)
+                             (equal (xa-sb-get-val (nth 4 pv) uses) 1))))))
       (xa-air-h2l-fuse-keep (cdr ks) cands uses
-        (if (equal (xa-sb-get-val (car c) uses) 1) (xa-sb-put (car ks) c acc) acc)))))
+        (if ok
+          (let ((a1 (xa-sb-put (car ks) c acc)))
+            (if (null pv) a1 (xa-sb-put (fx- -1 (nth 0 pv)) t a1)))
+          acc)))))
 ;; Lower a fused vector-family test and `br` (`xa-air-h2l-fuse-blocks` entry `fz`) into tag-5 and header-subtag
-;; branches straight to the targets, publishing the loaded subtag for the true target, whose only predecessor this
-;; test is: its first vector read reuses the subtag instead of reloading the header.
-(def- xa-air-h2l-emit-is-br (fz st)
+;; branches straight to the targets, publishing the loaded subtag for the true target when it uniquely dominates it.
+(def- xa-air-h2l-emit-is-br (fz valtbl blocks st)
   (let* ((x-op (xa-air-h2l-subst-op (nth 1 fz) (xa-air-h2l-st-subst st)))
          (subtags (nth 2 fz))
          (tblk (nth 3 fz))
          (fblk (nth 4 fz))
          (src (nth 6 fz))
+         (kd (nth 8 fz))
          (st0 (xa-air-h2l-st-set-src st src))
-         (wr (xa-air-h2l-ef1 "i64" "l.val.bits" x-op st0))
-         (tr (xa-air-h2l-ef2 "i64" "l.and" (xa-air-vop (car wr)) (xa-air-iop 7) (cdr wr)))
-         (t5r (xa-air-h2l-ef2 "b1" "l.eq" (xa-air-vop (car tr)) (xa-air-iop 5) (cdr tr)))
-         (brh (xa-air-h2l-fresh-blk (cdr t5r)))
-         (hblk (car brh))
-         (st1 (->> (cdr brh)
-                (xa-air-h2l-close-blk (xa-air-h2l-br-term (car t5r) hblk nil fblk nil src))
-                (xa-air-h2l-open-blk hblk nil nil)))
-         (hr (xa-air-h2l-ef3 "i64" "l.load" (xa-air-top "i64") x-op (xa-air-iop -5) st1))
-         (sr (xa-air-h2l-ef2 "i64" "l.and" (xa-air-vop (car hr)) (xa-air-iop 248) (cdr hr)))
-         (st2 (xa-air-h2l-emit-subtag-br (car sr) subtags tblk fblk src (cdr sr)))
-         (vs (xa-air-h2l-st-vs st2)))
-    (if (or (null vs) (not (eq (xa-air-v-op-tag x-op) 'var)))
-      st2
-      (xa-air-h2l-st-set-vs st2
-        (xa-air-h2l-vs-with vs 6 (xa-sb-put (nth 5 fz) (cons (xa-air-v-op-arg1 x-op) (car sr)) (vec-ref vs 6)))))))
+         (known (xa-air-h2l-op-known-kind x-op (xa-air-h2l-st-kmap st0) valtbl blocks)))
+    (if (and (stringp known) (stringp kd) (not (xa-air-h2l-kind-may-be-p known kd)))
+      (xa-air-h2l-close-blk (xa-air-h2l-jump-term fblk nil src) st0)
+      (let* ((wr (xa-air-h2l-ef1 "i64" "l.val.bits" x-op st0))
+             (tr (xa-air-h2l-ef2 "i64" "l.and" (xa-air-vop (car wr)) (xa-air-iop 7) (cdr wr)))
+             (t5r (xa-air-h2l-ef2 "b1" "l.eq" (xa-air-vop (car tr)) (xa-air-iop 5) (cdr tr)))
+             (brh (xa-air-h2l-fresh-blk (cdr t5r)))
+             (hblk (car brh))
+             (st1 (->> (cdr brh)
+                    (xa-air-h2l-close-blk (xa-air-h2l-br-term (car t5r) hblk nil fblk nil src))
+                    (xa-air-h2l-open-blk hblk nil nil)))
+             (hr (xa-air-h2l-ef3 "i64" "l.load" (xa-air-top "i64") x-op (xa-air-iop -5) st1))
+             (sr (xa-air-h2l-ef2 "i64" "l.and" (xa-air-vop (car hr)) (xa-air-iop 248) (cdr hr)))
+             (st2 (xa-air-h2l-emit-subtag-br (car sr) subtags tblk fblk src (cdr sr)))
+             (vs (xa-air-h2l-st-vs st2)))
+        (if (or (null vs) (fx< (nth 5 fz) 0) (not (eq (xa-air-v-op-tag x-op) 'var)))
+          st2
+          (xa-air-h2l-st-set-vs st2
+            (xa-air-h2l-vs-with vs 6 (xa-sb-put (nth 5 fz) (cons (xa-air-v-op-arg1 x-op) (car sr)) (vec-ref vs 6)))))))))
 ;; Branch on masked subtag `subv`: each listed subtag jumps to `tblk`, and a mismatch of the last one to `fblk`.
 (def- xa-air-h2l-emit-subtag-br (subv subtags tblk fblk src st)
   (let ((cr (xa-air-h2l-ef2 "b1" "l.eq" (xa-air-vop subv) (xa-air-iop (car subtags)) st)))
@@ -2851,11 +2886,17 @@
                    (and (not wasm-p) (not (xa-air-v-has-attr-p fattrs "tgt-a64"))))))
          (lc (nth 3 sr))
          (st0l (xa-air-h2l-st-set-localf st0a (if (fx= (map-len lc) 0) lc (xa-air-h2l-localf-prune blocks 0 nb lc))))
-         (st0v (if (null vsr)
-                 st0l
-                 (xa-air-h2l-st-set-vs st0l
-                   (xa-air-h2l-vs-with (cdr vsr) 7
-                     (xa-air-h2l-fuse-blocks blocks nb blkidx (car escan) (cdr escan))))))
+         (st0v (cond
+                 ((not (null vsr))
+                  (xa-air-h2l-st-set-vs st0l
+                    (xa-air-h2l-vs-with (cdr vsr) 7
+                      (xa-air-h2l-fuse-blocks blocks nb blkidx (car escan) (cdr escan) nil))))
+                 ((or has-reg (fx> (map-len (cdr escan)) 0) (fx< nb 3)) st0l)
+                 (t
+                  (let ((fm (xa-air-h2l-fuse-blocks blocks nb blkidx (car escan) (cdr escan) t)))
+                    (if (fx= (map-len fm) 0) st0l
+                      (xa-air-h2l-st-set-vs st0l
+                        (vec (map) (map) (map) (map) (map) (map) (map) fm (map) (map) (map))))))))
          (st0b (cond
                  (has-reg (xa-air-h2l-st-set-traptype st0v 'no-share))
                  ((or (xa-air-v-has-attr-p fattrs "tgt-wasm")

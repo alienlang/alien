@@ -794,12 +794,13 @@
 ;; the `&rest` lookups are skipped, so a module without `&rest` builds no `" ?rest:"` key strings at all.
 (def xa-rest-any-p (st) (or (xa-sb-has-p " ?has_rest" st) (xa-sb-has-p " ?rest_ext" st)))
 
-;; Records un-erased raw parameter/return types under `" ?gfn:<name>"` when the module defines generic structs, ADTs, or functions.
+;; Records un-erased raw parameter/return types under `" ?gfn:<name>"` when the module defines generic structs, ADTs,
+;; or functions, or under `--strict-types` (so sealed-struct boundary validators see exact parameterized types).
 (def- xa-scan-record-raw-fntype (fname rawptypes rawrtype hasret mod)
   (let* ((tt (xa-cmod-typtbl mod))
          (ft (if (null tt) nil (car tt)))
          (st (if (null tt) nil (car (cdr tt)))))
-    (if (or (null st) (null (xa-sb-get " ?has_gen" st)))
+    (if (or (null st) (and (null (xa-sb-get " ?has_gen" st)) (not (xa-cmod-strict-types-p mod))))
       mod
       (let ((nst (xa-sb-put (cat " ?gfn:" fname) (cons rawptypes (if hasret rawrtype nil)) st)))
         (xa-cmod-set-typtbl mod (list ft nst))))))

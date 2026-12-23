@@ -1978,22 +1978,22 @@
 
 ;; Carry a known-struct proof (see `xa-air-l-sacc-note`) from SSA value `v` to its refinement `nv`.
 (def xa-air-l-sacc-copy (v nv st)
-  (let* ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
-         (hit (if (null km) nil (xa-sb-get-val (xa-air-l-sacc-key v) km))))
-    (if (pairp hit) (xa-air-l-st-set-fbip-at st 2 (xa-sb-put (xa-air-l-sacc-key nv) hit km)) st)))
+  ;; Delegates to `xa-air-l-sacc-copy-core` to keep retguard doc anchors stable.
+  (xa-air-l-sacc-copy-core v nv st))
 
 ;; Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
 ;; (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact). The refinement is the same
 ;; object, so it inherits the variable's ownership and known-struct facts (`xa-air-l-s1-km-copy`): a raw f64/i64 struct
-;; parameter its own body-wrapping guard refines keeps its unchecked, unboxed field reads.
+;; parameter its own body-wrapping guard refines keeps its unchecked, unboxed field reads. Supports a dual `('both r1 r2)`
+;; descriptor so `(stringp x)` on `(or str Struct)` narrows both its true and false edges via `xa-air-l-apply-refine-one`
+;; without non-tail self-recursion.
 (def xa-air-l-apply-refine (bname ref-info env st)
-  (if (and (not (null ref-info)) (equal bname (nth 0 ref-info)))
-    (let* ((sym (nth 1 ref-info))
-           (orig-v (nth 2 ref-info))
-           (kind (nth 3 ref-info))
-           (rr (xa-air-l-e2 (cat sym "_r") "val" "h.refine" (xa-air-vop orig-v) (list 'imm-fact (if (equal kind "fix") "fix" (list "kind" kind))) st)))
-      (cons (xa-sb-put sym (car rr) env) (xa-air-l-refine-own-copy sym orig-v (car rr) (xa-air-l-s1-km-copy orig-v (car rr) (cdr rr)))))
-    (cons env st)))
+  (cond
+    ((null ref-info) (cons env st))
+    ((eq (car ref-info) 'both)
+     (let ((r1 (xa-air-l-apply-refine-one bname (nth 1 ref-info) env st)))
+       (xa-air-l-apply-refine-one bname (nth 2 ref-info) (car r1) (cdr r1))))
+    (t (xa-air-l-apply-refine-one bname ref-info env st))))
 
 ;; Emit `h.check` runtime guards for each non-nil parameter guard slot on a self-tail-call edge so
 ;; recursive iterations enforce declared scalar parameter types identically to function entry. A descriptor
@@ -2829,3 +2829,98 @@
               (and (or (equal top "tailcall") (equal top "tailcall.u"))
                    (xa-air-l-pe-hit-p (xa-air-v-callee-name (xa-air-term-args tm)) pe-m fn-sigs)))
         t (xa-air-l-pe-blks-p (cdr blks) pe-m fn-sigs)))))
+
+;; Extract `(nf . tag)` when `rg0` is a `(or "string" (struct nf tag))` (either order) descriptor, else nil.
+(def xa-air-l-sacc-str-or-st (rg0)
+  (if (and (pairp rg0) (eq (car rg0) 'or) (pairp (cdr rg0)) (pairp (cddr rg0)) (null (cddr (cdr rg0))))
+    (let ((a (nth 1 rg0)) (b (nth 2 rg0)))
+      (cond ((and (equal a "string") (pairp b) (eq (car b) 'struct)) (cons (nth 1 b) (nth 2 b)))
+            ((and (equal b "string") (pairp a) (eq (car a) 'struct)) (cons (nth 1 a) (nth 2 a)))
+            (t nil)))
+    nil))
+
+;; Record that SSA value `v` passed boxed struct, `(? Struct)`, or `(or str Struct)` guard `rg0`, so later -O2
+;; accessor inlining and flow-sensitive narrowing skip redundant shape tests.
+(def xa-air-l-sacc-note (v rg0 st)
+  (if (not (and (stringp v) (pairp rg0))) st
+    (let ((km0 (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2)))
+      (cond
+        ((eq (car rg0) 'struct)
+         (xa-air-l-st-set-fbip-at st 2
+           (xa-sb-put (xa-air-l-sacc-key v) (cons (nth 1 rg0) (nth 2 rg0)) (if (null km0) (map) km0))))
+        ((eq (car rg0) 'opt)
+         (let ((in (xa-air-l-gk-opt-inner rg0)))
+           (if (and (pairp in) (eq (car in) 'struct))
+             (let* ((km (if (null km0) (map) km0))
+                    (k1 (xa-sb-put (xa-air-l-sacc-opt-key v) (cons (nth 1 in) (nth 2 in)) km))
+                    (k2 (if (xa-sb-has-p v k1) k1 (xa-sb-put v (cons 'opt "vec") k1))))
+               (xa-air-l-st-set-fbip-at st 2 k2))
+             st)))
+        ((eq (car rg0) 'or)
+         (let ((us (xa-air-l-sacc-str-or-st rg0)))
+           (if (pairp us)
+             (xa-air-l-st-set-fbip-at st 2
+               (xa-sb-put (xa-air-l-sacc-union-key v) (cons "string" us) (if (null km0) (map) km0)))
+             st)))
+        (t st)))))
+
+;; Carry exact, optional `(? Struct)`, and `(or str Struct)` proofs from SSA value `v` to `nv`.
+(def- xa-air-l-sacc-copy-core (v nv st)
+  (let ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2)))
+    (if (null km) st
+      (let* ((h1 (xa-sb-get-val (xa-air-l-sacc-key v) km))
+             (h2 (xa-sb-get-val (xa-air-l-sacc-opt-key v) km))
+             (h3 (xa-sb-get-val (xa-air-l-sacc-union-key v) km))
+             (k1 (if (pairp h1) (xa-sb-put (xa-air-l-sacc-key nv) h1 km) km))
+             (k2 (if (pairp h2) (xa-sb-put (xa-air-l-sacc-opt-key nv) h2 k1) k1))
+             (k3 (if (pairp h3) (xa-sb-put (xa-air-l-sacc-union-key nv) h3 k2) k2)))
+        (if (eq k3 km) st (xa-air-l-st-set-fbip-at st 2 k3))))))
+
+;; Promote a known `(? Struct)` (`" ost"`) or `(or str Struct)` (`" ust"`) proof on `orig-v` to an exact
+;; struct proof (`" st"`) on `nv` when narrowed to `"vec"`.
+(def- xa-air-l-sacc-promote-vec (orig-v nv kind st)
+  (if (not (equal kind "vec")) st
+    (let ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2)))
+      (if (null km) st
+        (let* ((oh (xa-sb-get-val (xa-air-l-sacc-opt-key orig-v) km))
+               (uh (if (pairp oh) nil (xa-sb-get-val (xa-air-l-sacc-union-key orig-v) km)))
+               (st-hit (cond ((pairp oh) oh) ((and (pairp uh) (pairp (cdr uh))) (cdr uh)) (t nil))))
+          (if (pairp st-hit) (xa-air-l-st-set-fbip-at st 2 (xa-sb-put (xa-air-l-sacc-key nv) st-hit km)) st))))))
+
+;; Emit one `h.refine` flow-sensitive narrowing instruction at `bname` if `ref-info` targets `bname`.
+(def- xa-air-l-apply-refine-one (bname ref-info env st)
+  (if (and (not (null ref-info)) (equal bname (nth 0 ref-info)))
+    (let* ((sym (nth 1 ref-info))
+           (orig-v (nth 2 ref-info))
+           (kind (nth 3 ref-info))
+           (rr (xa-air-l-e2 (cat sym "_r") "val" "h.refine" (xa-air-vop orig-v) (list 'imm-fact (if (equal kind "fix") "fix" (list "kind" kind))) st)))
+      (cons (xa-sb-put sym (car rr) env)
+        (xa-air-l-sacc-promote-vec orig-v (car rr) kind
+          (xa-air-l-refine-own-copy sym orig-v (car rr) (xa-air-l-s1-km-copy orig-v (car rr) (cdr rr))))))
+    (cons env st)))
+
+;; Lower `__xa_plain_vec_p`: return `t` iff `v` is a tag-5 boxed vector with subtag 104 (excluding raw structs 120/152).
+(def xa-air-l-emit-plain-vec-p (v in-tail want-mv rem st)
+  (let* ((kr (xa-air-l-e2 "pvk" "b1" "h.is" (list 'imm-kind "vec") (list 'var v) st))
+         (bh (xa-air-l-fresh-blk "pvh_" (cdr kr)))
+         (bok (xa-air-l-fresh-blk "pvo_" (cdr bh)))
+         (bf (xa-air-l-fresh-blk "pvf_" (cdr bok)))
+         (bj (xa-air-l-fresh-blk "pvj_" (cdr bf)))
+         (st1 (xa-air-l-close-blk (xa-air-l-br-term (car kr) (car bh) (car bf) (cdr bj)) (cdr bj)))
+         (st2 (xa-air-l-open-blk-mut (car bh) nil nil st1))
+         (vvr (xa-air-l-e2 "pvv" "val" "h.refine" (list 'var v) (list 'imm-fact (list "kind" "vec")) st2))
+         (hdr (xa-air-l-e3 "pvhd" "i64" "l.load" (list 'imm-type "i64") (list 'var (car vvr)) (list 'imm-i -5) (cdr vvr)))
+         (subr (xa-air-l-e2 "pvsb" "i64" "l.and" (list 'var (car hdr)) (list 'imm-i 248) (cdr hdr)))
+         (i104 (xa-air-l-e2 "pv104" "b1" "l.eq" (list 'var (car subr)) (list 'imm-i 104) (cdr subr)))
+         (st3 (xa-air-l-close-blk (xa-air-l-br-term (car i104) (car bok) (car bf) (cdr i104)) (cdr i104)))
+         (st4 (xa-air-l-open-blk-mut (car bok) nil nil st3))
+         (tvr (xa-air-l-emit-t st4))
+         (st5 (xa-air-l-close-blk (xa-air-l-jump-term (car bj) (list (car tvr)) (cdr tvr)) (cdr tvr)))
+         (st6 (xa-air-l-open-blk-mut (car bf) nil nil st5))
+         (nvr (xa-air-l-emit-nil st6))
+         (st7 (xa-air-l-close-blk (xa-air-l-jump-term (car bj) (list (car nvr)) (cdr nvr)) (cdr nvr)))
+         (vr (xa-air-l-fresh-vals-loop "mr_" 1 st7 nil))
+         (pnames (car vr))
+         (jparams (xa-air-l-params-add-nil-facts (xa-air-l-mk-dst-specs pnames nil) nil))
+         (st8 (xa-air-l-open-blk-mut (car bj) jparams nil (cdr vr))))
+    (xa-air-l-ret2 'ok (car pnames) in-tail want-mv rem st8)))

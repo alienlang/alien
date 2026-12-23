@@ -2041,7 +2041,7 @@
 
 ;; Fail-closed safe builtin allowlist proven never to allocate an unboxed vector (`i32/i64/u8/f32/f64-vec`) or call closures.
 (def- xa-air-rt-arena-safe-builtin-p (s)
-  (xa-set-has s " + - * / mod = < > <= >= != fx+ fx- fx* fx/ fxmod fx< fx> fx<= fx>= fx= fxand fxor fxxor fxshl fxshr f64+ f64- f64* f64/ f64< f64> f64<= f64>= f64= null not eq equal pairp listp symbolp stringp numberp vecp mapp f64p booleanp cons car cdr cadr cddr caar cdar list append reverse length len nth elt vec vec2 vec-ref vec-len vec-set vec-get-or list->vec str sym int f64 number-to-string string-to-number string-length string-append substring string-ref char-code char-code-at string-eq-at str-eq string-find make-map map-get map-put map-has map-del map-len map-keys get has error print print-str print-err-str write-stdout sys-time-ns sys-wall-seconds "))
+  (xa-set-has s " + - * / mod = < > <= >= != fx+ fx- fx* fx/ fxmod fx< fx> fx<= fx>= fx= fxand fxor fxxor fxshl fxshr f64+ f64- f64* f64/ f64< f64> f64<= f64>= f64= null not eq equal pairp listp symbolp stringp numberp vecp __xa_plain_vec_p mapp f64p booleanp cons car cdr cadr cddr caar cdar list append reverse length len nth elt vec vec2 vec-ref vec-len vec-set vec-get-or list->vec str sym int f64 number-to-string string-to-number string-length string-append substring string-ref char-code char-code-at string-eq-at str-eq string-find make-map map-get map-put map-has map-del map-len map-keys get has error print print-str print-err-str write-stdout sys-time-ns sys-wall-seconds "))
 
 ;; Fail-closed O(AST) BFS over expressions reachable inside `(with-arena ...)`: returns `t` if any unboxed-vector
 ;; allocator, indirect/closure call, or unknown builtin can be reached, `nil` if `TC[73960]` is provably always 0.

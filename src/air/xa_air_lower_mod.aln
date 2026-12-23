@@ -1980,8 +1980,11 @@
            (sacc (if (and (numberp pl) (eq (car g) 'S) (eq (nth 1 g) 'struct))
                    (list (list pn 'st (cons (nth 2 g) (nth 3 g))))
                    nil))
+           (osacc (if (and ok (xa-air-l-cw-opt-p g) (xa-air-l-cw-st-p (cdr g)) (eq (nth 1 (cdr g)) 'struct))
+                    (list (list pn 'ost (cons (nth 2 (cdr g)) (nth 3 (cdr g)))))
+                    nil))
            (nacc (cond ((numberp pl) (cons (list pn 'vs (cons 104 pl)) (cons (list pn 104 pl) (xa-append-fast sacc acc))))
-                       ((not (null oknd)) (cons (list pn 'opt oknd) acc))
+                       ((not (null oknd)) (cons (list pn 'opt oknd) (xa-append-fast osacc acc)))
                        ((and ok (or (xa-air-l-gk-int-p g) (equal g "number"))) (cons (list pn 'num t) acc))
                        (t (xa-vlin-sv-cw-dropped-vs pn g ok acc)))))
       (xa-air-l-cw-dropped-kst (cdr rnames) (cdr cg) (if (pairp proofs) (cdr proofs) nil) nacc))))
@@ -2024,18 +2027,24 @@
                          (pr (xa-air-l-cw-rewrite-params (nth 1 d) cg (nth 6 d) pf nil nil))
                          (sgi (if (fx> (xa-list-len d) 12) (nth 12 d) nil))
                          (drops (xa-air-l-cw-st-drops cg pf nil))
-                         (body (if (and (not (null sgi)) (xa-air-l-has-nonnil-p drops))
-                                 (xa-air-l-cw-rewrap-body sgi drops cmod)
-                                 (nth 4 d)))
-                         (ekst (xa-air-l-cw-dropped-kst (nth 9 d) cg pf nil)))
-                    (xa-append-fast
-                      (list (nth 0 d) (car pr) (nth 2 d) (nth 3 d) body (nth 5 d) (cdr pr) rg (nth 8 d) (nth 9 d))
-                      (xa-air-l-cw-append-kst (xa-air-l-def-tail d12 10) ekst))))
+                         (has-dr (and (not (null sgi)) (xa-air-l-has-nonnil-p drops)))
+                         (body (if has-dr (xa-air-l-cw-rewrap-body sgi drops cmod) (nth 4 d)))
+                         (sgi1 (cond ((not (xa-cmod-strict-types-p cmod)) nil)
+                                     (has-dr (list (nth 0 sgi) (nth 1 sgi) (xa-vecn-cw-drop-types (nth 2 sgi) drops nil) (nth 3 sgi) (nth 4 sgi)))
+                                     (t sgi)))
+                         (ekst (xa-air-l-cw-dropped-kst (nth 9 d) cg pf nil))
+                         (base12 (xa-append-fast
+                                   (list (nth 0 d) (car pr) (nth 2 d) (nth 3 d) body (nth 5 d) (cdr pr) rg (nth 8 d) (nth 9 d))
+                                   (xa-air-l-cw-append-kst (xa-air-l-def-tail d12 10) ekst))))
+                    (if (null sgi1) base12 (xa-dws-pad12 base12 0 sgi1 nil))))
                  (rg-elide
-                  (xa-append-fast
-                    (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) (nth 4 d) (nth 5 d) (nth 6 d) nil (nth 8 d) (nth 9 d))
-                    (xa-air-l-def-tail d12 10)))
-                 (t d12))))
+                  (let ((base12 (xa-append-fast
+                                  (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) (nth 4 d) (nth 5 d) (nth 6 d) nil (nth 8 d) (nth 9 d))
+                                  (xa-air-l-def-tail d12 10))))
+                    (if (and (xa-cmod-strict-types-p cmod) (fx> (xa-list-len d) 12) (not (null (nth 12 d))))
+                      (xa-dws-pad12 base12 0 (nth 12 d) nil) base12)))
+                 (t (if (and (xa-cmod-strict-types-p cmod) (fx> (xa-list-len d) 12) (not (null (nth 12 d))))
+                      (xa-dws-pad12 d12 0 (nth 12 d) nil) d12)))))
       (xa-air-l-cw-rewrite-defs (cdr defs) ctx bks cmod tfn (cons (xa-dws-def-keep d nd) acc)))))
 
 ;;; ----------------------------------------------------------------------------
@@ -2620,38 +2629,6 @@
 (def- xa-air-l-sacc-rg-ok-p (rgs)
   (cond ((null rgs) t) ((not (pairp rgs)) nil) ((not (null (cdr rgs))) nil) (t (xa-air-l-sacc-gk-ok-p (car rgs)))))
 
-;; True for a field guard descriptor that the non-trapping test (`xa-air-l-emit-guard-test-br`) and the trapping guard
-;; (`xa-air-l-emit-one-retguard-nonopt`) both lower to the accessor's own return check: an `h.is`-testable kind, `int`
-;; or `num`, a boxed or raw struct, an ADT, a `pvec`, a tuple, a typed length-indexed vector, a singleton symbol, or a
-;; nullable or union of such descriptors. An untestable kind name stays excluded (the two forms would disagree).
-(def- xa-air-l-sacc-gk-ok-p (gk)
-  (cond
-    ((stringp gk) (or (xa-air-l-gk-int-p gk) (xa-air-l-kind-testable-p (xa-air-l-gk-expand gk)))) ((not (pairp gk)) nil)
-    ((xa-air-l-gk-or-p gk) (xa-air-l-sacc-gks-ok-p (cdr gk)))
-    ((eq (car gk) 'opt) (xa-air-l-sacc-gk-ok-p (xa-air-l-gk-opt-inner gk)))
-    (t (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct) (eq (car gk) 'adt)
-           (eq (car gk) 'pvec) (eq (car gk) 'tup) (xa-air-l-gk-tvec-p gk) (xa-air-l-gk-symlit-p gk)))))
-
-;; True when every member of a union guard's (proper) member list passes `xa-air-l-sacc-gk-ok-p`.
-(def- xa-air-l-sacc-gks-ok-p (ms)
-  (cond
-    ((null ms) t) ((not (pairp ms)) nil) ((xa-air-l-sacc-gk-ok-p (car ms)) (xa-air-l-sacc-gks-ok-p (cdr ms))) (t nil)))
-
-;; Field slot `k` when the single-form body `body` of a one-parameter definition is `(vec-ref p k)` on its parameter
-;; `p` (the builtin, unshadowed by a definition or the parameter of that name) with a fixnum literal `k`, else nil.
-(def- xa-air-l-sacc-body-slot (params body fn-sigs)
-  (if (or (not (pairp params)) (not (null (cdr params))) (not (pairp body)) (not (null (cdr body)))) nil
-    (let ((e (car body)))
-      (if (and (xa-air-proper-list-p e) (fx= (xa-list-len e) 3) (symbolp (car e)) (symbolp (nth 1 e))
-               (eq (nth 1 e) (car params)) (not (eq (car e) (car params))) (numberp (nth 2 e))
-               (not (f64p (nth 2 e))) (xa-air-l-fixnum-fits (nth 2 e)))
-        (let ((hn (symbol-to-string (car e))))
-          (if (or (and (equal hn "vec-ref") (not (xa-sb-has-p hn fn-sigs)))
-                  (and (xa-bi-alias-p hn) (equal (xa-bi-name hn) "vec-ref")))
-            (nth 2 e)
-            nil))
-        nil))))
-
 ;; Accessor descriptor `(k nf tag rguards sz-p)` of scanned definition `d`, or nil when it is not an inlinable boxed struct
 ;; field accessor (one struct parameter, `(vec-ref p k)` body with `1 <= k <= nf`, one pure return, no raw convention).
 (def xa-air-l-sacc-entry (d fn-sigs cmod)
@@ -2677,13 +2654,13 @@
           (xa-sb-put nm (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (xa-air-l-nth-or-nil sig 4) nil 'sacc e) fn-sigs))
         cmod))))
 
-;; Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result; unchanged without -O2 or types, and in
-;; instrumented builds (`--trace`, `--profile`, `--check-contracts`), which keep every call as written.
+;; Add -O2 accessor descriptors to the `(fn-sigs defs)` scan result and, under `--strict-types`, seal proven structs
+;; with deep exported-boundary validators; unchanged without -O2/types or in instrumented builds.
 (def- xa-air-l-sacc-apply (sd cmod)
   (if (or (not (xa-cmod-o2-p cmod)) (null (xa-cmod-typtbl cmod)) (not (null (xa-cmod-trace-fn cmod)))
           (xa-cmod-no-typecheck-p cmod) (not (null (xa-cmod-xcmprof cmod))) (xa-cmod-contracts-p cmod))
     sd
-    (list (xa-air-l-sacc-sigs (nth 1 sd) (nth 0 sd) cmod) (nth 1 sd))))
+    (xa-air-l-sealed-apply (xa-air-l-sacc-sigs (nth 1 sd) (nth 0 sd) cmod) (nth 1 sd) cmod)))
 
 ;; Attach the `-O2` inter-procedural length facts (`bcetbl`, see `xa-o2-bce-rel-merge`) to the parameters of each
 ;; `def-` definition they hold for: `(range 0 MAX-FIXNUM)` on a parameter every call passes a non-negative fixnum,

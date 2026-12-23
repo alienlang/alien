@@ -1,13 +1,6 @@
 ;;; xa_air_lower_h2l_ops.aln
 ;;; Legalize AIR-H instructions with container, runtime call and floating-point fast paths.
 
-;; Chase the `h.refine`/`h.check` substitution map up to 64 hops to find the underlying SSA value name.
-(def xa-air-h2l-resolve-var (vn subst steps)
-  (if (fx>= steps 64)
-    vn
-    (let ((nv (xa-sb-get-val vn subst)))
-      (if (null nv) vn (xa-air-h2l-resolve-var nv subst (fx+ steps 1))))))
-
 ;; Rewrite SSA variable arguments inside a `blk-ref` operand through the substitution map.
 (def- xa-air-h2l-subst-blkref (opnd subst)
   (if (and (pairp opnd) (eq (car opnd) 'blk-ref))
@@ -2691,9 +2684,7 @@
      (let* ((ek (xa-air-h2l-packed-set-kind cname))
             (kv (xa-air-h2l-arg-kind-p 1 ak1 orig-args args kmap (xa-air-h2l-tvec-kind-str ek)))
             (ki (xa-air-h2l-arg-fix-p 2 ak2 orig-args args kmap valtbl blocks))
-            (kx (if (xa-air-h2l-tvec-float-p ek)
-                  (xa-air-h2l-arg-kind-p 3 nil orig-args args kmap "f64")
-                  (xa-air-h2l-arg-fix-p 3 nil orig-args args kmap valtbl blocks))))
+            (kx (xa-air-h2l-packed-set-kx ek orig-args args kmap valtbl blocks)))
        (if (and (xa-air-h2l-st-sz-p st0) (or (xa-air-h2l-st-sz-wasm-p st0) (not (and (xa-air-h2l-tvec-float-p ek) (xa-air-h2l-st-sz-loop-p st0)))))
          (xa-air-h2l-emit-packed-set-direct ek args dst st0)
          (xa-air-h2l-emit-packed-set ek args kv ki kx dst st0))))
@@ -2951,15 +2942,6 @@
   (if (fx>= b nb) nil
     (let* ((iv (xa-air-blk-insts (vec-ref blocks b))) (n (vec-len iv)))
       (if (xa-air-opt-h-u8f-has-iv iv 0 n) t (xa-air-opt-h-u8f-has-p blocks (fx+ b 1) nb)))))
-
-;; Instruction scan for `xa-air-opt-h-u8f-has-p` (zero string allocation per instruction).
-(def- xa-air-opt-h-u8f-has-iv (iv (i i64) (n i64))
-  (if (fx>= i n) nil
-    (let* ((ins (vec-ref iv i)) (op (xa-air-inst-op ins)) (as (xa-air-inst-args ins)))
-      (if (and (or (eq op 'call.rt) (equal op "call.rt")) (pairp as)
-               (eq (xa-air-v-op-tag (car as)) 'imm-sym)
-               (let ((rn (xa-air-v-op-arg1 (car as)))) (or (eq rn 'rt_b_u8_vec_make) (equal rn "rt_b_u8_vec_make"))))
-        t (xa-air-opt-h-u8f-has-iv iv (fx+ i 1) n)))))
 
 ;; Rewrites provably dead zero-fills in block `iv` in O(N) via `ovw-m`, returning `(list new-iv changed m7)`.
 (def- xa-air-opt-h-u8f-iv (blocks iv (i i64) (n i64) uses ci-m slen-m sp1-m dm ovw-m m7 acc chg)

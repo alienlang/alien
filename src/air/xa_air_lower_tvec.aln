@@ -100,8 +100,9 @@
         (t
          (let* ((extop (if (eq ek 'u8) "l.zext" "l.sext"))
                 (xr (xa-air-h2l-ef2 "i64" extop (list 'imm-type "i64") (list 'var (car er)) (cdr er)))
-                (sr (xa-air-h2l-ef2 "i64" "l.shl" (list 'var (car xr)) (list 'imm-i 3) (cdr xr))))
-           (xa-air-h2l-ed1 dst "val" "l.fix.word" (list 'var (car sr)) (list (list "tag0" t)) (cdr sr))))))
+                (sr (xa-air-h2l-ef2 "i64" "l.shl" (list 'var (car xr)) (list 'imm-i 3) (cdr xr)))
+                (rf (if (eq ek 'u8) '("fix" ("range" 0 255)) '("fix" ("range" -2147483648 2147483647)))))
+           (xa-air-h2l-emit-facts (list (list dst "val")) "l.fix.word" (list (list 'var (car sr))) rf (list (list "tag0" t)) (cdr sr))))))
     (xa-air-h2l-emit-tvec-ref-chk ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)))
 ;; Finish the checked element read once the raw lane value `er` has been loaded.
 (def- xa-air-h2l-tvec-ref-finish (ek rtn x-op i-op er sblk jblk src dst facts attrs st)
@@ -126,8 +127,9 @@
             (st5 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car fwr) src) (cdr fwr)))
             (st6 (xa-air-h2l-open-blk sblk nil (list "cold") st5))
             (svr (xa-air-h2l-ef3 "val" "call.rt" (list 'imm-sym rtn) x-op i-op st6))
-            (st7 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car svr) src) (cdr svr))))
-       (xa-air-h2l-ob1 jblk (list dst "val" nil) nil st7)))
+            (st7 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car svr) src) (cdr svr)))
+            (rf (cond ((equal rtn "rt_b_at") nil) ((eq ek 'u8) '("fix" ("range" 0 255))) (t '("fix" ("range" -2147483648 2147483647))))))
+       (xa-air-h2l-ob1 jblk (list dst "val" rf) nil st7)))
     (t
      ;; `lane * 8` overflows exactly when the lane lies outside the 61-bit fixnum range: one flag-setting multiply
      ;; (`imul`+`jo` / `smulh` check) both tags the lane and routes a BigInt-sized lane to `rtn` in the cold block.
@@ -259,8 +261,9 @@
        (xa-air-h2l-st-set-kinds s5 (xa-sb-put dst "fix" (xa-air-h2l-st-kmap s5)) (xa-air-h2l-st-dkmap s5))))
     (t
      (let* ((xr (xa-air-h2l-ef2 "i64" (if (eq ek 'u8) "l.zext" "l.sext") (xa-air-top "i64") (xa-air-vop (car er)) st))
-            (sr (xa-air-h2l-ef2 "i64" "l.shl" (xa-air-vop (car xr)) (xa-air-iop 3) (cdr xr))))
-       (xa-air-h2l-ed1 dst "val" "l.fix.word" (xa-air-vop (car sr)) (list (list "tag0" t)) (cdr sr))))))
+            (sr (xa-air-h2l-ef2 "i64" "l.shl" (xa-air-vop (car xr)) (xa-air-iop 3) (cdr xr)))
+            (rf (if (eq ek 'u8) '("fix" ("range" 0 255)) '("fix" ("range" -2147483648 2147483647)))))
+       (xa-air-h2l-emit-facts (list (list dst "val")) "l.fix.word" (list (xa-air-vop (car sr))) rf (list (list "tag0" t)) (cdr sr))))))
 ;; Checked typed element read whose slow path may return (an i64 lane, or `at` on an unproven receiver): every
 ;; failing check calls `rtn` in one cold block that rejoins the fast path's result.
 (def- xa-air-h2l-emit-tvec-ref-join (ek rtn x-op i-op known const-k known-fix inb dst facts attrs st)
@@ -315,12 +318,14 @@
                 (lane
                   (cond
                     ((eq ek 'u8)
-                     (let ((ok (xa-air-h2l-gd2 "l.ule" (xa-air-vop (car raw)) (xa-air-iop 255) fail src (cdr raw))))
+                     (let ((ok (if (eq known-x 'in-rng) (cdr raw)
+                                 (xa-air-h2l-gd2 "l.ule" (xa-air-vop (car raw)) (xa-air-iop 255) fail src (cdr raw)))))
                        (xa-air-h2l-ef2 "i8" "l.trunc" (xa-air-top "i8") (xa-air-vop (car raw)) ok)))
                     ((eq ek 'i32)
-                     (->> (xa-air-h2l-gd2 "l.ge" (xa-air-vop (car raw)) (xa-air-iop -2147483648) fail src (cdr raw))
-                       (xa-air-h2l-gd2 "l.le" (xa-air-vop (car raw)) (xa-air-iop 2147483647) fail src)
-                       (xa-air-h2l-ef2 "i32" "l.trunc" (xa-air-top "i32") (xa-air-vop (car raw)))))
+                     (let ((ok (if (eq known-x 'in-rng) (cdr raw)
+                                 (->> (xa-air-h2l-gd2 "l.ge" (xa-air-vop (car raw)) (xa-air-iop -2147483648) fail src (cdr raw))
+                                   (xa-air-h2l-gd2 "l.le" (xa-air-vop (car raw)) (xa-air-iop 2147483647) fail src)))))
+                       (xa-air-h2l-ef2 "i32" "l.trunc" (xa-air-top "i32") (xa-air-vop (car raw)) ok)))
                     (t raw))))
            (xa-air-h2l-emit-facts nil "l.storex"
              (list (xa-air-top ty) v (xa-air-vop i-var) (xa-air-iop sc) (xa-air-iop 11)

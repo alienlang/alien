@@ -891,34 +891,6 @@
       (eq tag 'plain-vec-p)
       (eq tag 'raw-struct-p)))
 
-;; Lower `__xa_plain_vec_p`: return `t` iff `v` is a tag-5 boxed vector with subtag 104 (excluding raw structs
-;; 120/152). The vec-family test uses `h.is` and the subtag read goes through an `h.refine (kind vec)` justified
-;; by it, so the `-5` header offset stays inside a verified AIR-H kind window.
-(def- xa-air-l-emit-plain-vec-p (v in-tail want-mv rem st)
-  (let* ((kr (xa-air-l-e2 "pvk" "b1" "h.is" (list 'imm-kind "vec") (list 'var v) st))
-         (bh (xa-air-l-fresh-blk "pvh_" (cdr kr)))
-         (bok (xa-air-l-fresh-blk "pvo_" (cdr bh)))
-         (bf (xa-air-l-fresh-blk "pvf_" (cdr bok)))
-         (bj (xa-air-l-fresh-blk "pvj_" (cdr bf)))
-         (st1 (xa-air-l-close-blk (xa-air-l-br-term (car kr) (car bh) (car bf) (cdr bj)) (cdr bj)))
-         (st2 (xa-air-l-open-blk-mut (car bh) nil nil st1))
-         (vvr (xa-air-l-e2 "pvv" "val" "h.refine" (list 'var v) (list 'imm-fact (list "kind" "vec")) st2))
-         (hdr (xa-air-l-e3 "pvhd" "i64" "l.load" (list 'imm-type "i64") (list 'var (car vvr)) (list 'imm-i -5) (cdr vvr)))
-         (subr (xa-air-l-e2 "pvsb" "i64" "l.and" (list 'var (car hdr)) (list 'imm-i 248) (cdr hdr)))
-         (i104 (xa-air-l-e2 "pv104" "b1" "l.eq" (list 'var (car subr)) (list 'imm-i 104) (cdr subr)))
-         (st3 (xa-air-l-close-blk (xa-air-l-br-term (car i104) (car bok) (car bf) (cdr i104)) (cdr i104)))
-         (st4 (xa-air-l-open-blk-mut (car bok) nil nil st3))
-         (tvr (xa-air-l-emit-t st4))
-         (st5 (xa-air-l-close-blk (xa-air-l-jump-term (car bj) (list (car tvr)) (cdr tvr)) (cdr tvr)))
-         (st6 (xa-air-l-open-blk-mut (car bf) nil nil st5))
-         (nvr (xa-air-l-emit-nil st6))
-         (st7 (xa-air-l-close-blk (xa-air-l-jump-term (car bj) (list (car nvr)) (cdr nvr)) (cdr nvr)))
-         (vr (xa-air-l-fresh-vals-loop "mr_" 1 st7 nil))
-         (pnames (car vr))
-         (jparams (xa-air-l-params-add-nil-facts (xa-air-l-mk-dst-specs pnames nil) nil))
-         (st8 (xa-air-l-open-blk-mut (car bj) jparams nil (cdr vr))))
-    (xa-air-l-ret2 'ok (car pnames) in-tail want-mv rem st8)))
-
 ;; Lower `__xa_raw_{f64,i64}_struct_p`: emit short-circuiting kind (`h.is`, foldable by facts), exact header size
 ;; (`8 * (nf + 2)` bytes, i.e. `nf + 1` slots) and slot-0 tag checks, reading the object directly; returns `t` or `nil`.
 ;; The header and slot reads go through an `h.refine` justified by the kind test just branched on, so their negative
@@ -1158,14 +1130,20 @@
          (st1 (xa-air-l-close-blk (xa-air-l-br-term (car rc) tb fb (cdr rc)) (cdr rc))))
     (xa-air-l-cont (list 'cond-done nil t t env env) rem st1)))
 
-;; Emit a kind-test branch and propagate its true-edge refinement.
+;; Emit a kind-test branch and propagate its true-edge refinement (and false-edge struct narrowing for `(or str Struct)`).
 (def- xa-air-l-cont-cond-is (vres fr rem st)
-  (let* ((f1 (cdr fr)) (f2 (cdr f1)) (f3 (cdr f2)) (f4 (cdr f3))
-         (pk (car f1)) (ref-sym (car f2)) (tb (car f3)) (fb (car f4)) (env (cadr f4))
+  (let* ((f1 (cdr fr)) (f2 (cdr f1)) (f3 (cdr f2)) (f4 (cdr f3)) (f5 (cdr f4))
+         (pk (car f1)) (ref-sym (car f2)) (tb (car f3)) (fb (car f4)) (env (car f5))
+         (fref-sym (if (pairp (cdr f5)) (cadr f5) nil))
          (va (cadr vres))
          (rc (xa-air-l-e2 "c" "b1" "h.is" (list 'imm-kind pk) (list 'var va) st))
          (st1 (xa-air-l-close-blk (xa-air-l-br-term (car rc) tb fb (cdr rc)) (cdr rc)))
-         (rinfo (if (null ref-sym) nil (list tb ref-sym va pk))))
+         (r1 (if (null ref-sym) nil (list tb ref-sym va pk)))
+         (km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st1) 2))
+         (uh (if (and (not (null fref-sym)) (equal pk "string") (not (null km)))
+               (xa-sb-get-val (xa-air-l-sacc-union-key va) km) nil))
+         (r2 (if (and (pairp uh) (equal (car uh) "string")) (list fb fref-sym va "vec") nil))
+         (rinfo (cond ((and (not (null r1)) (not (null r2))) (list 'both r1 r2)) ((not (null r1)) r1) (t r2))))
     (xa-air-l-cont (list 'cond-done rinfo t t env env) rem st1)))
 
 ;; Lower the next test on the true edge while retaining previously reachable false edges.
