@@ -619,10 +619,10 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **400** Lean 4 proof files prove **14,892 public / 21,317 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **402** Lean 4 proof files prove **14,944 public / 21,457 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 135
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 136
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -635,7 +635,7 @@ promotion into `.github/workflows/multi-target.yml`).
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -653,7 +653,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -3525,6 +3525,34 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Concrete witness theorems (4):** multi-block uncompressed + metadata + empty-last stream (`witness_valid_multi_block_uncomp_metadata_empty`), compressed prefix-only `rc = 1` (`meta[7]=1, meta[8]=-1, meta[9]=-1`, including non-all-zero `ISLAST=1` `02 00 20 00`), truncated compressed headers (`02 00 00 00`, `81 00 00 00 80` -> `-2`), & `FORBID-COMPRESSED` `-8` (`witness_valid_compressed_header_and_forbid_compressed`), all error codes `-1..-12` end-to-end including truncated `ISUNCOMPRESSED` (`04 00 10`), `MNIBBLES` (`21`) and `MSKIPLEN` (`ac`) returning `-2` (`witness_all_error_codes_end_to_end`), and encoder round-trip at non-zero `src_off`/`wp` with `0xAA` canaries (`witness_encode_nonzero_off_wp_canaries_roundtrip`).
   - **Canonical return-code map (`1`, `0`, `-1..-12`):** Validator returns `0` on complete end-to-end valid stream (`meta[7]=0`, exact `meta[8]=trailing_bytes >= 0`, exact `meta[9]=consumed_bytes <= slen`), `1` on prefix-only valid stop at the first compressed meta-block (`meta[7]=1`, `meta[8]=-1`, `meta[9]=-1`, `meta[6]` = validated prefix lower bound; caps `-6`/`-10`/`-11` apply only to leading blocks + first compressed header, NOT past a compressed block), or `-1..-11` on error (`-1`: bad args, slice, flags `> 31`, `max-wbits` outside `10..24`, `max-uncompressed < 0`, `max-blocks <= 0`, or `< 10`-slot `meta`; `-2`: truncated stream, empty input, or truncated WBITS/header/payload including truncated compressed header; `-3`: invalid or forbidden WBITS, reserved `0x11`, `> max-wbits`, or `> 16` under `BR-FLAG-LIMIT-WBITS-16`; `-4`: non-canonical `MNIBBLES`/`MLEN`, non-canonical `MSKIPLEN`, or non-zero reserved metadata bit; `-5`: non-zero byte-alignment padding bits in uncompressed, metadata, or `ISLASTEMPTY`; `-6`: meta-block count exceeds `max-blocks`, excluding the `ISLASTEMPTY` terminator; `-7`: metadata block rejected by `BR-FLAG-FORBID-METADATA`; `-8`: compressed meta-block rejected by `BR-FLAG-FORBID-COMPRESSED`; `-9`: empty uncompressed stream rejected by `BR-FLAG-REQUIRE-NONEMPTY`; `-10`: trailing bytes after stream end rejected by `BR-FLAG-FORBID-TRAILING`; `-11`: cumulative uncompressed size exceeds `max-uncompressed` decompression-bomb cap); encoder `-size`/`-check` returns `>= 1` (`1` for empty `0x06`, `>= 5` for non-empty) on success or `-12` on invalid args/caps/short `dst`, and `brotli-encode-uncompressed-into` returns the unchanged `!u8-vec` on failure. **Predicates:** `brotli-valid?` fails closed (`rc == 0`), while `brotli-prefix-valid?` returns `true` iff `rc >= 0` (`0` complete or `1` prefix-only).
   - **Honest framing scope:** `brotli_checked` performs end-to-end byte-for-byte RFC 7932 framing validation for uncompressed, metadata (2-bit code `3` represents RFC `MNIBBLES = 0`), and empty-last multi-meta-block streams (exact WBITS `10..24` table, canonical `MLEN`/`MSKIPLEN`, mandatory zero padding, EOF/trailing-byte checks, `max-blocks` excluding `ISLASTEMPTY`, and overflow-safe `max-uncompressed`), compressed meta-block header bounds pre-validation (`WBITS`, `ISLAST`, `MNIBBLES`/`MLEN <= max-uncompressed`, `NBLTYPESL`/`I`/`D` stopping before intervening Huffman tables when `NBLTYPES > 1`, and when all `NBLTYPES == 1`: `NPOSTFIX`/`NDIRECT`/context-mode, `NTREESL` stopping before context maps when `NTREESL > 1`, and `(when NTREESL == 1)` `NTREESD` plus at least 1 trailing bit), and canonical uncompressed encoding with bidirectional `lib/brotli.aln` interop (universal end-to-end canary + payload-identity proof covers empty, `1..65536 B`, and 2-chunk `16777217..33554432 B` payloads; universal 4/5/6-nibble header proof covers first and multi-chunk headers; `16 MiB + 1 MiB` and `32 MiB` exact boundaries are also verified by non-uniform cross-chunk unit + `lib/brotli.aln` interop tests); full LZ77/Huffman symbol decoding and any meta-blocks following a compressed meta-block live downstream in [`lib/brotli.aln`](../lib/brotli.aln). 100% `#print axioms`-audited, plus the checked-in [`test-brotli-mutants.aln`](../bench/verify/brotli_checked/test-brotli-mutants.aln) gate verifying `100/100` target-pinned real-production semantic mutants KILLED via direct in-span substantive proof errors (Lean exit `1` only, no placeholder-only credit and no resource, recursion, timeout or abort diagnostics in either output stream) across all `29/29` `BrotliCheckedProof.lean` public theorems on Lean 4.36.0 + `500,000` decorrelated property fuzz iterations + `10,000` raw random-byte robustness sweep across `35/35` scenario buckets with `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+- **Checked TIFF 6.0 and Exif directory framing and baseline little-endian encoder:**
+  - **Directory / Files:** [`bench/verify/tiff_checked/`](../bench/verify/tiff_checked/) (`TiffCheckedExtracted`, `TiffCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 52
+  - **Total Theorems:** 140
+  - **Make Target / Notes:** `make verify-tiff-checked` checks the 46th checked codec,
+    [`lib/tiff_checked.aln`](../lib/tiff_checked.aln), with Lean 4.36.0. The 74 typed roots are
+    re-extracted byte for byte. The generated file has nine `*_spec` fuel-bound lemmas and nine
+    representation bridges. The companion proves 30 universal guard and step properties and four
+    concrete end-to-end witnesses, including a grayscale encoder round trip. The mutation gate targets
+    all 34 public companion theorems with 100 production edits. It also runs 500,000 structured cases
+    and 10,000 random byte streams. This is not a proof of a general decoder or encoder round trip.
+  - **Validation policy:** `tiff-validate-into` reuses 139 metadata slots, checks directory cycles,
+    offset bounds and cumulative segment budgets, and accepts either byte order. The directory byte
+    budget is defense in depth after range and overlap checks. `BitsPerSample` is `1..64` per sample
+    (including 64-bit integer and floating-point widths); `SamplesPerPixel` is `1..16`. Missing
+    depths default to one bit per sample. `max-pixels` bounds both image area and full tile area,
+    even for compressed edge tiles (`-8`). Tiled images require `ImageWidth`, `ImageLength`,
+    `TileWidth`, `TileLength`, `TileOffsets` and `TileByteCounts` even without flag 16. Missing any
+    of these on a tiled image or mixing tiles with strip tags (including `RowsPerStrip`) gives `-9`.
+    Strips may omit `RowsPerStrip`; if present it must be one positive SHORT or LONG. Photometric
+    requires a single supported SHORT (`-8` for either tag's semantic errors). An empty next IFD
+    gives `-4` and a truncated one gives `-3`. Flag 16 additionally requires RGB to have at least three
+    samples with the first three depths each equal to eight, palette images to have `ColorMap`, and
+    CCITT 1D to use one bit per sample (`-8`). Uncompressed strips and tiles must cover their
+    byte-padded rows (`-10`). Validation does not decompress data or verify palette contents.
+  - **Encoder limits:** the canonical 8-bit, uncompressed, single-strip encoder accepts at most
+    **16,777,216 gray pixels** or **5,592,405 RGB pixels** (16 MiB payload budget).
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -3588,9 +3616,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **400**
-  - **Public Theorems:** **14,892**
-  - **Total Theorems:** **21,317**
+  - **Files:** **402**
+  - **Public Theorems:** **14,944**
+  - **Total Theorems:** **21,457**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

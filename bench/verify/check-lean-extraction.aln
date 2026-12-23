@@ -308,7 +308,10 @@
       (list "bench/verify/rtp_rtcp_checked/RtpRtcpCheckedProof.lean"))
     (suite-entry "brotli-checked" "roots" "typed" (list "bench/verify/brotli_checked/BrotliCheckedExtracted.lean")
       (list "lib/brotli_checked.aln" "bench/verify/brotli_checked/brotli_roots.txt")
-      (list "bench/verify/brotli_checked/BrotliCheckedProof.lean"))))
+      (list "bench/verify/brotli_checked/BrotliCheckedProof.lean"))
+    (suite-entry "tiff-checked" "roots" "typed" (list "bench/verify/tiff_checked/TiffCheckedExtracted.lean")
+      (list "lib/tiff_checked.aln" "bench/verify/tiff_checked/tiff_roots.txt")
+      (list "bench/verify/tiff_checked/TiffCheckedProof.lean"))))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
