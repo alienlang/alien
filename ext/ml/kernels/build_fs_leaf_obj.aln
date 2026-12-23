@@ -1248,7 +1248,26 @@
                 "rt_w8b_cuda_core_leaves_c.o"))
     nil))
 
-;; Returns all selected Wave 1B..9C + Wave 8B freestanding Typed Alien-S leaf specs.
+;; Returns true iff batch selector sel includes Wave 8A cuBLAS/cuBLASLt/FP8/FP4 freestanding Typed Alien-S leaves.
+(def- w8a-cublas-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w8a-cublas") (equal sel "fs-leaves")))
+
+;; Returns Wave 8A (rt_cublas*.h) freestanding Typed Alien-S leaf specs matching sel.
+(def- w8a-cublas-leaf-specs ((sel str)) -> (list (list str))
+  (if (w8a-cublas-selected-p sel)
+    (list (list "ext/ml/kernels/rt_w8a_cublas_leaves_a.aln"
+                "xa-w8a-a-layout-src,xa-w8a-a-cb-src,xa-w8a-a-lease-util-src,xa-w8a-a-lease-reap-src,xa-w8a-a-lease-claim-src,xa-w8a-a-lease-misc-src"
+                "rt_w8a_cublas_leaves_a.o")
+          (list "ext/ml/kernels/rt_w8a_cublas_leaves_b.aln"
+                "xa-w8a-b-layout-src,xa-w8a-b-heur-a-src,xa-w8a-b-heur-b-src,xa-w8a-b-heur-c-src,xa-w8a-b-fam-src,xa-w8a-b-verb-src"
+                "rt_w8a_cublas_leaves_b.o")
+          (list "ext/ml/kernels/rt_w8a_cublas_leaves_c.aln"
+                "xa-w8a-c-layout-src,xa-w8a-c-fp8-util-src,xa-w8a-c-fp8-pool-src,xa-w8a-c-fp8-ws-src,xa-w8a-c-fp8-desc-a-src,xa-w8a-c-fp8-desc-b-src,xa-w8a-c-fp4-a-src,xa-w8a-c-fp4-b-src"
+                "rt_w8a_cublas_leaves_c.o"))
+    nil))
+
+;; Returns all selected Wave 1B..9C + Wave 8B + Wave 8A freestanding Typed Alien-S leaf specs.
 (def- w2-leaf-specs ((sel str)) -> (list (list str))
   (let* ((want-b2 (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b2")))
          (want-w5a (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w5a")))
@@ -1275,7 +1294,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (w8b-cuda-core-leaf-specs sel))))))))))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (append (w8b-cuda-core-leaf-specs sel) (w8a-cublas-leaf-specs sel)))))))))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1347,7 +1366,8 @@
       (if (w7rt-selected-p sel) (list "-DALIEN_ML_HAVE_W7_RT_LEAVES") nil)
       (if (w7-tbe-ann-selected-p sel) (list "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES") nil)
       (if (w9c-selected-p sel) (list "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES") nil)
-      (if (w8b-cuda-core-selected-p sel) (list "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES") nil))))
+      (if (w8b-cuda-core-selected-p sel) (list "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES") nil)
+      (if (w8a-cublas-selected-p sel) (list "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES") nil))))
 
 ;; Tail-recursively builds each leaf in specs and collects its output object path.
 (def- run-batch-loop ((rem (list (list str))) (repo str) (out-dir str) (alien str) (comp str) (verifier str)
