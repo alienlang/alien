@@ -426,6 +426,9 @@
 (def xa-lbl-put-strict (lbl v ltbl)
   (if (and (not (null ltbl)) (has ltbl lbl)) (error (cat "xa-asm: duplicate label definition: " (str lbl)))
     (put (if (null ltbl) (map) ltbl) lbl v)))
+;; Insert local numeric label `lbl -> v` into `!map` `ltbl`, rejecting duplicates.
+(def- xa-lbl-local-put-u (lbl v (ltbl !map)) -> !map
+  (if (has ltbl lbl) (error (cat "xa-asm: duplicate label definition: " (str lbl))) (put ltbl lbl v)))
 ;; Insert local numeric label `lbl -> v` into a map (`usemap`) or short alist (`<=8` labels), rejecting duplicates.
 (def xa-lbl-local-put-strict (lbl v usemap ltbl)
   (cond
@@ -2132,161 +2135,164 @@
     (382 (xa-cat3 "  vpmovm2b " (xa-zmm-name (nth 1 ins)) ", k1\n"))
     (383 (xa-cat3 "  kmovq " (xa-reg-name (nth 1 ins)) ", k1\n"))
     (else (xa-x64-mir-unknown-err op))))
-;; Walks compact pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form, recompute
-;; align padding and label addresses, and record per-branch short flags.
-(def xa-relax-fn-events (evts newp vbase tbla usemap gtbl ltbl brflags)
-  (if (null evts)
-    (list newp gtbl ltbl (reverse brflags))
-    (let ((ev (car evts))
-          (rest (cdr evts)))
+;; Return `(lo . hi)` when all numeric local labels in `evts` are fixnums with non-negative `p0` and dense span (`<= xa-dense-mut-cap` and `<= 2048`), else `nil`.
+(def xa-fevts-num-span (evts (lo i64) (hi i64) (cnt i64))
+  (if (null evts) (let ((sp (- hi lo))) (if (and (fx>= cnt 4) (>= sp 0) (<= sp 2048) (xa-dense-alloc-ok-p (fx+ sp 1)) (or (fx<= sp 256) (fx<= sp (fxshl cnt 3)))) (cons lo hi) nil))
+    (let ((ev (car evts)))
+      (if (and (pairp ev) (fx= (fxand (car ev) 63) 0) (numberp (cdr (cdr ev))))
+        (let* ((pl (cdr ev)) (pa (car pl)) (p0 (if (pairp pa) (car pa) (fxshr pa 20))) (l (cdr pl)))
+          (if (or (< p0 0) (f64p l) (< l -1152921504606846976) (> l 1152921504606846975)) nil
+            (xa-fevts-num-span (cdr evts) (if (fx> cnt 0) (if (fx< l lo) l lo) l) (if (fx> cnt 0) (if (fx> l hi) l hi) l) (fx+ cnt 1))))
+        (xa-fevts-num-span (cdr evts) lo hi cnt)))))
+;; Select the final local-label table representation (dense `#(lo lv nil vbase)` storing `p0 >= 0`, `!map`, or alist).
+(def- xa-relax-tbl-out ((n i64) (lo i64) lv vbase usemap lmap lalist)
+  (cond ((fx> n 0) (vec lo lv nil vbase)) (usemap lmap) (t lalist)))
+;; Inner loop of `xa-relax-fn-events` using dense `!i64-vec` `lv` (`n > 0`, storing relative `p0 >= 0`) or `!map`/`alist` fallback.
+(def- xa-relax-fn-evts-lp (evts newp vbase tbla usemap gtbl (lmap !map) lalist (lo i64) (n i64) (lv !i64-vec) brflags)
+  (if (null evts) (list newp gtbl (xa-relax-tbl-out n lo lv vbase usemap lmap lalist) (reverse brflags))
+    (let ((ev (car evts)) (rest (cdr evts)))
       (if (pairp ev)
-        (let* ((hdr (car ev))
-               (op (fxand hdr 63))
-               (p0 (fx+ newp (fxshr hdr 6)))
-               (pl (cdr ev))
-               (pa (car pl))
-               (lbl (cdr pl)))
-          (case op
-            (0
-             (let ((addr (fx+ vbase p0)))
-               (if (numberp lbl)
-                 (xa-relax-fn-events rest p0 vbase tbla usemap gtbl (xa-lbl-local-put-strict lbl addr usemap ltbl) brflags)
-                 (xa-relax-fn-events rest p0 vbase tbla usemap (xa-lbl-put-strict lbl addr gtbl) ltbl brflags))))
-            (5
-             (let ((oldp (if (pairp pa) (car pa) (fxshr pa 20)))
-                   (acnt (if (pairp pa) (cdr pa) (fxand pa 1048575))))
-               (if (xa-can-short-br-pos-p lbl oldp acnt tbla 6)
-                 (xa-relax-fn-events rest (fx+ p0 2) vbase tbla usemap gtbl ltbl (cons t brflags))
-                 (xa-relax-fn-events rest (fx+ p0 6) vbase tbla usemap gtbl ltbl (cons nil brflags)))))
-            (else
-             (let ((oldp (if (pairp pa) (car pa) (fxshr pa 20)))
-                   (acnt (if (pairp pa) (cdr pa) (fxand pa 1048575))))
-               (if (xa-can-short-br-pos-p lbl oldp acnt tbla 5)
-                 (xa-relax-fn-events rest (fx+ p0 2) vbase tbla usemap gtbl ltbl (cons t brflags))
-                 (xa-relax-fn-events rest (fx+ p0 5) vbase tbla usemap gtbl ltbl (cons nil brflags)))))))
-        (let* ((op (fxand ev 63))
-               (p0 (fx+ newp (fxshr ev 6))))
-          (cond
-            ((fx= op 51) (xa-relax-fn-events rest (fx+ p0 (xa-align16-pad p0)) vbase tbla usemap gtbl ltbl brflags))
-            ((fx= op 31) (xa-relax-fn-events rest (fx+ p0 (xa-align32-pad p0)) vbase tbla usemap gtbl ltbl brflags))
-            ((fx= op 63) (xa-relax-fn-events rest (fx+ p0 (xa-align64-pad p0)) vbase tbla usemap gtbl ltbl brflags))
-            (t (xa-relax-fn-events rest (fx+ p0 (xa-align8-pad p0)) vbase tbla usemap gtbl ltbl brflags))))))))
+        (let* ((hdr (car ev)) (op (fxand hdr 63)) (p0 (fx+ newp (fxshr hdr 6))) (pl (cdr ev)) (pa (car pl)) (lbl (cdr pl)))
+          (if (fx= op 0)
+            (let ((addr (fx+ vbase p0)))
+              (cond
+                ((not (numberp lbl)) (xa-relax-fn-evts-lp rest p0 vbase tbla usemap (xa-lbl-put-strict lbl addr gtbl) lmap lalist lo n lv brflags))
+                ((fx> n 0)
+                 (let* ((idx (fx- lbl lo)) (old (i64-vec-ref lv idx)))
+                   (if (fx>= old 0) (error (cat "xa-asm: duplicate label definition: " (str lbl)))
+                     (xa-relax-fn-evts-lp rest p0 vbase tbla t gtbl lmap lalist lo n (i64-vec-set lv idx p0) brflags))))
+                (usemap (xa-relax-fn-evts-lp rest p0 vbase tbla t gtbl (xa-lbl-local-put-u lbl addr lmap) lalist lo 0 lv brflags))
+                (t (xa-relax-fn-evts-lp rest p0 vbase tbla nil gtbl lmap (xa-lbl-local-put-strict lbl addr nil lalist) lo 0 lv brflags))))
+            (let* ((nsz (if (fx= op 5) 6 5)) (oldp (if (pairp pa) (car pa) (fxshr pa 20))) (acnt (if (pairp pa) (cdr pa) (fxand pa 1048575)))
+                   (sh (xa-can-short-br-pos-p lbl oldp acnt tbla nsz)))
+              (xa-relax-fn-evts-lp rest (fx+ p0 (if sh 2 nsz)) vbase tbla usemap gtbl lmap lalist lo n lv (cons sh brflags)))))
+        (let* ((op (fxand ev 63)) (p0 (fx+ newp (fxshr ev 6))))
+          (xa-relax-fn-evts-lp rest
+            (fx+ p0 (cond ((fx= op 51) (xa-align16-pad p0)) ((fx= op 31) (xa-align32-pad p0))
+                          ((fx= op 63) (xa-align64-pad p0)) (t (xa-align8-pad p0))))
+            vbase tbla usemap gtbl lmap lalist lo n lv brflags))))))
+;; Relax pass-1 events using precomputed numeric label span `sp` (avoids redundant span scans).
+(def xa-relax-fn-events-sp (evts newp vbase tbla usemap gtbl ltbl brflags sp)
+  (if (and (pairp sp) (fx>= newp 0) usemap (mapp ltbl) (fx= (map-len ltbl) 0))
+    (let* ((lo (car sp)) (n (fx+ (fx- (cdr sp) lo) 1)))
+      (xa-relax-fn-evts-lp evts newp vbase tbla t gtbl (map) nil lo n (i64-vec-make n -1) brflags))
+    (let (((lm !map) (if (and usemap (mapp ltbl)) (xa-air-rt-clone-umap ltbl) (map))))
+      (xa-relax-fn-evts-lp evts newp vbase tbla usemap gtbl lm (if usemap nil ltbl) 0 0 (i64-vec-make 0 0) brflags))))
+;; Walks compact pass-1 events in one pass to relax eligible `jcc`/`jmp` branches to 2-byte `rel8` form.
+(def xa-relax-fn-events (evts newp vbase tbla usemap gtbl ltbl brflags)
+  (xa-relax-fn-events-sp evts newp vbase tbla usemap gtbl ltbl brflags
+    (if (and (fx>= newp 0) usemap (mapp ltbl) (fx= (map-len ltbl) 0)) (xa-fevts-num-span evts 0 0 0) nil)))
 ;; True when `brflags` contains both a relaxed short branch (`t`) and a remaining long branch (`nil`).
 (def- xa-relax-mixed-flags-p (xs seen-t seen-f)
-  (cond
-    ((and seen-t seen-f) t)
-    ((null xs) nil)
-    ((car xs) (xa-relax-mixed-flags-p (cdr xs) t seen-f))
-    (t (xa-relax-mixed-flags-p (cdr xs) seen-t t))))
+  (cond ((and seen-t seen-f) t) ((null xs) nil)
+        ((car xs) (xa-relax-mixed-flags-p (cdr xs) t seen-f)) (t (xa-relax-mixed-flags-p (cdr xs) seen-t t))))
 ;; Advance `(newp, acnt)` across one alignment event `ev` (`50`=align8, `51`=align16, `31`=align32, `63`=align64).
 (def- xa-relax-align-step (ev newp acnt)
   (let* ((op (fxand ev 63)) (p0 (fx+ newp (fxshr ev 6))))
-    (cond
-      ((fx= op 51) (cons (fx+ p0 (xa-align16-pad p0)) (fx+ acnt 1)))
-      ((fx= op 31) (cons (fx+ p0 (xa-align32-pad p0)) (fx+ acnt 3)))
-      ((fx= op 63) (cons (fx+ p0 (xa-align64-pad p0)) (fx+ acnt 5)))
-      (t (cons (fx+ p0 (xa-align8-pad p0)) (fx+ acnt 1))))))
+    (cond ((fx= op 51) (cons (fx+ p0 (xa-align16-pad p0)) (fx+ acnt 1)))
+          ((fx= op 31) (cons (fx+ p0 (xa-align32-pad p0)) (fx+ acnt 3)))
+          ((fx= op 63) (cons (fx+ p0 (xa-align64-pad p0)) (fx+ acnt 5)))
+          (t (cons (fx+ p0 (xa-align8-pad p0)) (fx+ acnt 1))))))
 ;; Test whether a pass-1 long branch at `(pos, acnt)` to `lbl` fits in signed `rel8` against `tbl` with align slack.
 (def- xa-relax-p2-short-p (lbl pa tbl near-size)
-  (let ((pos (if (pairp pa) (car pa) (fxshr pa 20)))
-        (acnt (if (pairp pa) (cdr pa) (fxand pa 1048575))))
-    (xa-can-short-br-pos-p lbl pos acnt tbl near-size)))
+  (xa-can-short-br-pos-p lbl (if (pairp pa) (car pa) (fxshr pa 20)) (if (pairp pa) (cdr pa) (fxand pa 1048575)) tbl near-size))
 ;; Pack `(pos, acnt)` into one fixnum `(pos << 20) | acnt` (or cons fallback) matching `xa-can-short-br-pos-p`.
 (def- xa-relax-pack-pa (pos acnt)
-  (if (and (fx>= pos 0) (fx< pos 1099511627776) (fx>= acnt 0) (fx< acnt 1048576))
-    (fxor (fxshl pos 20) acnt)
-    (cons pos acnt)))
-;; Replay prior-pass branch decisions over `fevts` (including alignment events) to record relaxed label `(pos, acnt)`
-;; in `tbla2` and per-branch packed `(pos, acnt)` (`-1` for already-short branches).
-(def- xa-relax-p2-prep (evts newp acnt brf usemap tbla2 brp-rev)
+  (if (and (fx>= pos 0) (fx< pos 1099511627776) (fx>= acnt 0) (fx< acnt 1048576)) (fxor (fxshl pos 20) acnt) (cons pos acnt)))
+;; Replay prior-pass branch decisions over `fevts` into dense `!i64-vec` `lv` (`n > 0`) + overflow `!map` `t2m` (or alist).
+(def- xa-relax-p2-prep (evts newp acnt brf usemap (t2m !map) t2a (lo i64) (n i64) (lv !i64-vec) brp-rev)
   (if (null evts)
-    (cons tbla2 (reverse brp-rev))
+    (cons
+      (cond
+        ((fx> n 0) (vec lo lv (if (fx= (map-len t2m) 0) nil t2m)))
+        (usemap t2m)
+        (t t2a))
+      (reverse brp-rev))
     (let ((ev (car evts)) (rest (cdr evts)))
       (if (not (pairp ev))
         (let ((st (xa-relax-align-step ev newp acnt)))
-          (xa-relax-p2-prep rest (car st) (cdr st) brf usemap tbla2 brp-rev))
+          (xa-relax-p2-prep rest (car st) (cdr st) brf usemap t2m t2a lo n lv brp-rev))
         (let* ((hdr (car ev)) (op (fxand hdr 63)) (p0 (fx+ newp (fxshr hdr 6))) (lbl (cdr (cdr ev))))
           (if (fx= op 0)
-            (let* ((pk (xa-relax-pack-pa p0 acnt))
-                   (t2 (if usemap (put tbla2 lbl pk) (cons (cons lbl pk) tbla2))))
-              (xa-relax-p2-prep rest p0 acnt brf usemap t2 brp-rev))
+            (let ((pk (xa-relax-pack-pa p0 acnt)))
+              (cond
+                ((and (fx> n 0) (numberp lbl) (not (pairp pk)) (fx>= pk 0))
+                 (xa-relax-p2-prep rest p0 acnt brf t t2m t2a lo n (i64-vec-set lv (fx- lbl lo) pk) brp-rev))
+                (usemap (xa-relax-p2-prep rest p0 acnt brf t (put t2m lbl pk) t2a lo n lv brp-rev))
+                (t (xa-relax-p2-prep rest p0 acnt brf nil t2m (cons (cons lbl pk) t2a) lo n lv brp-rev))))
             (let* ((sh (car brf)) (sz (cond (sh 2) ((fx= op 5) 6) (t 5))))
-              (xa-relax-p2-prep rest (fx+ p0 sz) acnt (cdr brf) usemap tbla2
+              (xa-relax-p2-prep rest (fx+ p0 sz) acnt (cdr brf) usemap t2m t2a lo n lv
                 (cons (if sh -1 (xa-relax-pack-pa p0 acnt)) brp-rev)))))))))
 ;; True when at least one remaining long branch now qualifies for 2-byte `rel8` under `tbla2`.
 (def- xa-relax-p2-any-p (evts brp tbla2)
-  (if (null evts)
-    nil
+  (if (null evts) nil
     (let ((ev (car evts)) (rest (cdr evts)))
-      (if (not (pairp ev))
+      (if (or (not (pairp ev)) (fx= (fxand (car ev) 63) 0))
         (xa-relax-p2-any-p rest brp tbla2)
-        (let ((op (fxand (car ev) 63)))
-          (if (not (fx= op 0))
-            (let ((pa (car brp)) (lbl (cdr (cdr ev))))
-              (if (and (or (pairp pa) (fx>= pa 0)) (xa-relax-p2-short-p lbl pa tbla2 (if (fx= op 5) 6 5)))
-                t
-                (xa-relax-p2-any-p rest (cdr brp) tbla2)))
-            (xa-relax-p2-any-p rest brp tbla2)))))))
-;; Relaxation pass over `fevts`: keeps every already-short branch (`pa == -1`) short and shrinks any newly qualifying
-;; long branch to 2 bytes (honoring alignment slack), computing exact final label addresses into fresh `(gtbl, ltbl)`.
-(def- xa-relax-p2-run (evts newp vbase brp tbla2 usemap gtbl ltbl brf)
+        (let ((pa (car brp)) (lbl (cdr (cdr ev))))
+          (if (and (or (pairp pa) (fx>= pa 0)) (xa-relax-p2-short-p lbl pa tbla2 (if (fx= (fxand (car ev) 63) 5) 6 5)))
+            t (xa-relax-p2-any-p rest (cdr brp) tbla2)))))))
+;; Relaxation pass over `fevts` into dense `!i64-vec` `lv` (`n > 0`) or `!map`/`alist` fallback.
+(def- xa-relax-p2-run (evts newp vbase brp tbla2 usemap gtbl (lmap !map) lalist (lo i64) (n i64) (lv !i64-vec) brf)
   (if (null evts)
-    (list newp gtbl ltbl (reverse brf))
+    (list newp gtbl (xa-relax-tbl-out n lo lv vbase usemap lmap lalist) (reverse brf))
     (let ((ev (car evts)) (rest (cdr evts)))
       (if (not (pairp ev))
         (let ((st (xa-relax-align-step ev newp 0)))
-          (xa-relax-p2-run rest (car st) vbase brp tbla2 usemap gtbl ltbl brf))
+          (xa-relax-p2-run rest (car st) vbase brp tbla2 usemap gtbl lmap lalist lo n lv brf))
         (let* ((hdr (car ev)) (op (fxand hdr 63)) (p0 (fx+ newp (fxshr hdr 6))) (lbl (cdr (cdr ev))))
           (if (fx= op 0)
             (let ((addr (fx+ vbase p0)))
-              (if (numberp lbl)
-                (xa-relax-p2-run rest p0 vbase brp tbla2 usemap gtbl (xa-lbl-local-put-strict lbl addr usemap ltbl) brf)
-                (xa-relax-p2-run rest p0 vbase brp tbla2 usemap (xa-lbl-put-strict lbl addr gtbl) ltbl brf)))
-            (let* ((pa (car brp))
-                   (nsz (if (fx= op 5) 6 5))
+              (cond
+                ((not (numberp lbl))
+                 (xa-relax-p2-run rest p0 vbase brp tbla2 usemap (xa-lbl-put-strict lbl addr gtbl) lmap lalist lo n lv brf))
+                ((fx> n 0)
+                 (let* ((idx (fx- lbl lo)) (old (i64-vec-ref lv idx)))
+                   (if (fx>= old 0) (error (cat "xa-asm: duplicate label definition: " (str lbl)))
+                     (xa-relax-p2-run rest p0 vbase brp tbla2 t gtbl lmap lalist lo n (i64-vec-set lv idx p0) brf))))
+                (usemap (xa-relax-p2-run rest p0 vbase brp tbla2 t gtbl (xa-lbl-local-put-u lbl addr lmap) lalist lo 0 lv brf))
+                (t (xa-relax-p2-run rest p0 vbase brp tbla2 nil gtbl lmap (xa-lbl-local-put-strict lbl addr nil lalist) lo 0 lv brf))))
+            (let* ((pa (car brp)) (nsz (if (fx= op 5) 6 5))
                    (sh (or (and (not (pairp pa)) (fx< pa 0)) (xa-relax-p2-short-p lbl pa tbla2 nsz))))
-              (xa-relax-p2-run rest (fx+ p0 (if sh 2 nsz)) vbase (cdr brp) tbla2 usemap gtbl ltbl (cons sh brf)))))))))
+              (xa-relax-p2-run rest (fx+ p0 (if sh 2 nsz)) vbase (cdr brp) tbla2 usemap gtbl lmap lalist lo n lv (cons sh brf)))))))))
 ;; True when `fevts` must skip pass 2: defines a pinned startup stub (`_start` or `m4b_*`), or contains an alignment
 ;; directive when `allow-align-p` is nil (explicit `jcc-s`/`jmp-s` may lack alignment slack).
 (def- xa-relax-p2-skip-p (evts allow-align-p)
-  (if (null evts)
-    nil
+  (if (null evts) nil
     (let ((ev (car evts)))
       (cond
         ((not (pairp ev)) (if allow-align-p (xa-relax-p2-skip-p (cdr evts) allow-align-p) t))
         ((and (fx= (fxand (car ev) 63) 0)
               (let ((lbl (cdr (cdr ev))))
-                (and (stringp lbl)
-                     (or (equal lbl "_start") (and (fx>= (len lbl) 4) (string-eq-at lbl 0 "m4b_"))))))
-         t)
+                (and (stringp lbl) (or (equal lbl "_start") (and (fx>= (len lbl) 4) (string-eq-at lbl 0 "m4b_")))))) t)
         (t (xa-relax-p2-skip-p (cdr evts) allow-align-p))))))
-;; Iterate `rel8` relaxation rounds until convergence (at most `rem` extra rounds).
-(def- xa-relax-p2-iter (fevts pos vbase usemap gtbl rel rem)
+;; Iterate `rel8` relaxation rounds until convergence (at most `rem` extra rounds), reusing precomputed numeric span `(lo, n)`.
+(def- xa-relax-p2-iter (fevts pos vbase usemap gtbl (lo i64) (n i64) rel rem)
   (let ((brf (nth 3 rel)))
     (if (or (fx<= rem 0) (not (xa-relax-mixed-flags-p brf nil nil)))
       rel
-      (let* ((pr (xa-relax-p2-prep fevts pos 0 brf usemap (if usemap (map) nil) nil))
-             (tbla2 (car pr))
-             (brp (cdr pr)))
+      (let* ((pr (xa-relax-p2-prep fevts pos 0 brf usemap (map) nil lo n (i64-vec-make n -1) nil))
+             (tbla2 (car pr)) (brp (cdr pr)))
         (if (not (xa-relax-p2-any-p fevts brp tbla2))
           rel
-          (xa-relax-p2-iter fevts pos vbase usemap gtbl
-            (xa-relax-p2-run fevts pos vbase brp tbla2 usemap gtbl (if usemap (map) nil) nil) (fx- rem 1)))))))
-;; Run bounded fixed-point `rel8` relaxation over `fevts` (`allow-align-p` requires zero explicit `op 6/8` branches).
+          (xa-relax-p2-iter fevts pos vbase usemap gtbl lo n
+            (xa-relax-p2-run fevts pos vbase brp tbla2 usemap gtbl (map) nil lo n (i64-vec-make n -1) nil) (fx- rem 1)))))))
+;; Bounded fixed-point `rel8` relaxation reusing precomputed numeric span `sp` (zero redundant span rescan).
+(def xa-relax-fn-events-2pass-sp (fevts pos vbase usemap gtbl rel1 allow-align-p sp)
+  (if (or (not (xa-relax-mixed-flags-p (nth 3 rel1) nil nil)) (xa-relax-p2-skip-p fevts allow-align-p)) rel1
+    (let ((ok (and (pairp sp) (fx>= pos 0) usemap)))
+      (xa-relax-p2-iter fevts pos vbase usemap gtbl (if ok (car sp) 0) (if ok (fx+ (fx- (cdr sp) (car sp)) 1) 0) rel1 5))))
+;; Entry wrapper computing numeric span once and delegating to `xa-relax-fn-events-2pass-sp`.
 (def xa-relax-fn-events-2pass-opts (fevts pos vbase usemap gtbl rel1 allow-align-p)
-  (if (or (not (xa-relax-mixed-flags-p (nth 3 rel1) nil nil)) (xa-relax-p2-skip-p fevts allow-align-p))
-    rel1
-    (xa-relax-p2-iter fevts pos vbase usemap gtbl rel1 5)))
+  (xa-relax-fn-events-2pass-sp fevts pos vbase usemap gtbl rel1 allow-align-p (if (and usemap (fx>= pos 0)) (xa-fevts-num-span fevts 0 0 0) nil)))
 ;; True when `ins` is a zero-size `-g` DWARF statement/marker label `(0 "xdbg_*")`.
 (def xa-stream-xdbg-ins-p (ins)
-  (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins))
-       (let ((l (nth 1 ins))) (and (stringp l) (fx>= (len l) 5) (string-eq-at l 0 "xdbg_")))))
+  (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)) (stringp (nth 1 ins))
+       (fx>= (len (nth 1 ins)) 5) (string-eq-at (nth 1 ins) 0 "xdbg_")))
 ;; Skip any leading zero-size `(0 "xdbg_*")` DWARF labels so `-g` never perturbs fusion adjacency.
-(def xa-stream-skip-xdbg (xs)
-  (if (and (pairp xs) (xa-stream-xdbg-ins-p (car xs))) (xa-stream-skip-xdbg (cdr xs)) xs))
+(def xa-stream-skip-xdbg (xs) (if (and (pairp xs) (xa-stream-xdbg-ins-p (car xs))) (xa-stream-skip-xdbg (cdr xs)) xs))
 ;; True when `lbl` is a CPUID feature-guard flag symbol (`rt_has_*`) that `fpre` audits as a raw RIP load.
-(def xa-stream-rt-has-lbl-p (lbl)
-  (and (stringp lbl) (fx>= (len lbl) 7) (string-eq-at lbl 0 "rt_has_")))
+(def xa-stream-rt-has-lbl-p (lbl) (and (stringp lbl) (fx>= (len lbl) 7) (string-eq-at lbl 0 "rt_has_")))
 ;; True when `tgt` names a standard SysV/Alien ABI callee (clobbers RFLAGS and never reads `r11` on entry).
 (def xa-stream-abi-callee-p (tgt)
   (and (stringp tgt)
@@ -2754,9 +2760,9 @@
            (fxor fb rw)))
       (59 (if rk 4295032831 8590000127))
       (else 8590000127))))
-;; Record straight-line per-label `kl-mask` into `!map` `km` for every label in `lbls`.
+;; Record straight-line per-label `kl-mask` into `!map` `km` for every label in `lbls` (no-op when `lbls` is `'skip` or nil).
 (def- xa-stream-cmpmi-put-lbls (lbls kl (km !map)) -> !map
-  (if (or (null lbls) (fx= kl 0))
+  (if (or (not (pairp lbls)) (fx= kl 0))
     km
     (xa-stream-cmpmi-put-lbls (cdr lbls) kl (put km (car lbls) kl))))
 ;; Advance `xa-stream-cmpmi-scan` by one packed `(rd|wr<<16|fe<<32)` non-fused instruction.
@@ -2782,7 +2788,7 @@
         (0 (if (xa-stream-xdbg-ins-p ins)
              (xa-stream-cmpmi-scan rest lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)
              (let (((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km)))
-               (xa-stream-cmpmi-scan rest lbl-m rk ret-rd live-any 0 (list (nth 1 ins)) 0 0 km1 nil no-lf))))
+               (xa-stream-cmpmi-scan rest lbl-m rk ret-rd live-any 0 (if (eq cur-lbls 'skip) 'skip (list (nth 1 ins))) 0 0 km1 nil no-lf))))
         (70 (let ((gr (xa-stream-gs-cmp-shape ins rest)))
               (if (fx>= gr 0)
                 (let* ((gb (fxshl 1 gr))
@@ -2797,33 +2803,34 @@
                      (br1 (fxor blk-rd (fxand rd (fxxor blk-kl 65535)))))
                 (xa-stream-cmpmi-scan (cdr r1) lbl-m rk ret-rd la1 killed cur-lbls br1 blk-kl km t no-lf))
               (xa-stream-cmpmi-step-pk rest (fxshl 1 (fx+ 16 (nth 1 ins))) lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))
-        (4 (let ((bs (if (and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647)) (xa-stream-bt-shape ins rest) nil)))
+        (4 (let* ((bs (if (and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647)) (xa-stream-bt-shape ins rest) nil))
+                  (nx (if bs nil (xa-stream-movmi32-shape ins rest))))
              (cond
                (bs
                 (let* ((rd (fxshl 1 (car bs)))
                        (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
                        (br1 (fxor blk-rd (fxand rd (fxxor blk-kl 65535)))))
                   (xa-stream-cmpmi-scan (cdr (xa-stream-skip-xdbg rest)) lbl-m rk ret-rd la1 killed cur-lbls br1 blk-kl km t no-lf)))
-               ((let ((nx (xa-stream-movmi32-shape ins rest))) (not (null nx)))
-                (xa-stream-cmpmi-step-pk (cdr (xa-stream-skip-xdbg rest)) (xa-stream-st32-rd-mask (xa-stream-movmi32-shape ins rest))
+               ((not (null nx))
+                (xa-stream-cmpmi-step-pk (cdr (xa-stream-skip-xdbg rest)) (xa-stream-st32-rd-mask nx)
                   lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf))
                (t (xa-stream-cmpmi-step-pk rest (fxshl 1 (fx+ 16 (nth 1 ins))) lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))))
         ((2 38 135 245 261 42 44 120 247)
-         (cond
-           ((and (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 28) (fx= o1 0)))
-                 (not (null (xa-stream-cmpmi-imm ins rest rk t nil))))
-            (xa-stream-cmpmi-step-pk (cdr (xa-stream-skip-xdbg rest)) (fxor 4294967296 (xa-stream-ld-rd-mask ins))
-              lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf))
-           ((and (or (fx= op 135) (fx= op 42) (fx= op 247)) (pairp rest)
-                 (let ((o1 (car (car rest)))) (or (fx= o1 135) (fx= o1 42) (fx= o1 247) (fx= o1 0)))
-                 (not (null (xa-stream-or32m-shape ins rest rk t nil))))
-            (let* ((sh (xa-stream-or32m-shape ins rest rk t nil))
-                   (dbit (fxshl 1 (nth 1 ins)))
-                   (rd (fxor (xa-stream-ld-rd-mask ins) (fxand (xa-stream-ld-rd-mask (car sh)) (fxxor dbit 65535)))))
-              (xa-stream-cmpmi-step-pk (cdr sh) (fxor 4294967296 (fxor rd (fxshl dbit 16)))
-                lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))
-           (t (xa-stream-cmpmi-step-pk rest (fxor (xa-stream-ld-rd-mask ins) (fxshl 1 (fx+ 16 (nth 1 ins))))
-                lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf))))
+         (let ((sh (if (and (or (fx= op 135) (fx= op 42) (fx= op 247)) (pairp rest)
+                            (let ((o1 (car (car rest)))) (or (fx= o1 135) (fx= o1 42) (fx= o1 247) (fx= o1 0))))
+                     (xa-stream-or32m-shape ins rest rk t nil) nil)))
+           (cond
+             ((and (null sh) (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 28) (fx= o1 0)))
+                   (not (null (xa-stream-cmpmi-imm ins rest rk t nil))))
+              (xa-stream-cmpmi-step-pk (cdr (xa-stream-skip-xdbg rest)) (fxor 4294967296 (xa-stream-ld-rd-mask ins))
+                lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf))
+             ((not (null sh))
+              (let* ((dbit (fxshl 1 (nth 1 ins)))
+                     (rd (fxor (xa-stream-ld-rd-mask ins) (fxand (xa-stream-ld-rd-mask (car sh)) (fxxor dbit 65535)))))
+                (xa-stream-cmpmi-step-pk (cdr sh) (fxor 4294967296 (fxor rd (fxshl dbit 16)))
+                  lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))
+             (t (xa-stream-cmpmi-step-pk rest (fxor (xa-stream-ld-rd-mask ins) (fxshl 1 (fx+ 16 (nth 1 ins))))
+                  lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)))))
         (15 (if (and (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 11) (fx= o1 0)))
                      (xa-stream-lea-tag-p 'user rk ins rest))
               (let* ((wr (fxshl 1 (nth 1 ins))) (bk1 (fxor blk-kl (fxand wr (fxxor blk-rd 65535)))))
@@ -2832,25 +2839,25 @@
         (21 (let* ((la1 (fxor live-any (fxand ret-rd (fxxor killed 65535))))
                    (bk1 (fxor blk-kl (fxand (fxxor ret-rd 65535) (fxxor blk-rd 65535))))
                    ((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls bk1 km)))
-              (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 nil 0 0 km1 t (and no-lf (or f-kl (not (null rk)))))))
+              (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 (if (eq cur-lbls 'skip) 'skip nil) 0 0 km1 t (and no-lf (or f-kl (not (null rk)))))))
         ((7 8)
          (let* ((loc-p (has lbl-m (nth 1 ins)))
                 (rd (cond (loc-p 0) ((xa-stream-ext-kills-r11-p (nth 1 ins) lbl-m) 63487) (t 65535)))
                 (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
                 ((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km))
                 (nlf1 (and no-lf (or f-kl loc-p (and rk (xa-stream-abi-callee-p (nth 1 ins)) (not (equal (nth 1 ins) rk)))))))
-           (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 nil 0 0 km1 t nlf1)))
+           (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 (if (eq cur-lbls 'skip) 'skip nil) 0 0 km1 t nlf1)))
         (60
          (let ((la1 (fxor live-any (fxxor killed 65535)))
                ((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km)))
-           (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 nil 0 0 km1 t (and no-lf f-kl))))
+           (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 65535 (if (eq cur-lbls 'skip) 'skip nil) 0 0 km1 t (and no-lf f-kl))))
         ((5 6)
          (let* ((tgt (nth 2 ins)) (loc-p (has lbl-m tgt))
                 (rd (cond ((or loc-p (xa-stream-zero-arg-trap-p tgt)) 0) ((xa-stream-ext-kills-r11-p tgt lbl-m) 63487) (t 65535)))
                 (la1 (fxor live-any (fxand rd (fxxor killed 65535))))
                 ((km1 !map) (xa-stream-cmpmi-put-lbls cur-lbls blk-kl km))
                 (tfok (or loc-p (and rk (xa-stream-abi-callee-p tgt) (not (equal tgt rk))))))
-           (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 killed nil 0 0 km1 f-kl (and no-lf f-kl tfok))))
+           (xa-stream-cmpmi-scan rest lbl-m rk ret-rd la1 killed (if (eq cur-lbls 'skip) 'skip nil) 0 0 km1 f-kl (and no-lf f-kl tfok))))
         (else
          (xa-stream-cmpmi-step-pk rest (xa-stream-reg-rw-pk ins lbl-m rk)
            lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf))))))
@@ -2876,8 +2883,9 @@
                    nil
                    (let* ((ret-rd (cond ((null rk) 65535) ((or (eq mode 'user1) (eq mode 'user1-obj)) 61497) (t 61759)))
                           (scan-xs (if (and (not (null elbl)) (not (at pre 3))) (cdr insts) insts))
-                          (sc (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 nil 0 0 (map) t t))
-                          (km (xa-stream-cfg-dead-map scan-xs lbl-m rk ret-rd (at sc 1))))
+                          (sc (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 'skip 0 0 (map) t t))
+                          (km0 (xa-stream-cfg-dead-map scan-xs lbl-m rk ret-rd nil))
+                          (km (if (not (null km0)) km0 (at (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 nil 0 0 (map) t t) 1))))
                      (vec lbl-m (at sc 0) km (at sc 2) rk ret-rd))))
                (avx-env (if (and avx-c rk) (xa-stream-build-avx-env insts lbl-m) nil)))
           (vec mode r11-env rk cmpmi-env avx-env))))))

@@ -2224,14 +2224,15 @@
       ((or (fx= op 93) (fx= op 95) (fx= op 99) (fx= op 101)) (fx+ op 1))
       ((or (fx= op 94) (fx= op 96) (fx= op 100) (fx= op 102)) (fx- op 1))
       (t -1))))
-;; Count `(loc 32 v)` reads across post-coloring forward stream `xs`.
-(def- xa-be-wasm-pcp-gcnt (xs m)
+;; Count `(loc 32 v)` reads across post-coloring forward stream `xs` into linear `!map` `m`.
+(def- xa-be-wasm-pcp-gcnt (xs (m !map)) -> !map
   (cond
     ((null xs) m)
     ((pairp (car xs))
      (let ((x (car xs)))
        (xa-be-wasm-pcp-gcnt (cdr xs)
-         (if (and (eq (car x) 'loc) (fx= (nth 1 x) 32)) (xa-obj-wasm-pp-inc m (nth 2 x)) m))))
+         (if (and (eq (car x) 'loc) (fx= (cadr x) 32))
+           (let* ((v (car (cddr x))) (c (get m v))) (put m v (if (null c) 1 (fx+ c 1)))) m))))
     (t (xa-be-wasm-pcp-gcnt (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)) m))))
 ;; Match one non-writing, non-branching +1 stack push in post-coloring stream `xs` (not reading `x`): `(rest . rev)`.
 (def xa-be-wasm-pcp-push (xs x stub-m)
@@ -2417,67 +2418,68 @@
                                           (cons 69 (xa-obj-wasm-bs (reverse (cdr nx6)) (cons op32 a0)))))
                                       nil)))
                                  (t nil)))))))))))))))))
-;; Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs`.
+;; Single pass of extended post-coloring peepholes over forward `(loc/call/dbg/byte)` stream `xs` (O(1) `case` opcode dispatch).
 (def- xa-be-wasm-pcp-ext-pass (xs np gcnt stub-m compact-p cstk acc chg)
   (if (null xs)
     (cons acc chg)
     (let ((x (car xs)))
-      (cond
-        ((pairp x)
-         (if (eq (car x) 'loc)
-           (let* ((op (nth 1 x))
-                  (v (nth 2 x))
-                  (m (cond
-                       ((fx= op 34) (xa-be-wasm-pcp-tee-set-get v (cdr xs) acc))
-                       ((fx= op 33) (xa-be-wasm-pcp-spg (cdr xs) v np gcnt stub-m acc))
-                       ((fx= op 32) (or (xa-be-wasm-pcp-dup-get v (cdr xs) acc)
-                                        (xa-be-wasm-pcp-sink-set (list x) (cdr xs) np gcnt stub-m acc)
-                                        (xa-be-wasm-pcp-sink2 (list x) (cdr xs) np gcnt stub-m acc)))
-                       (t nil))))
+      (if (pairp x)
+        (if (eq (car x) 'loc)
+          (let* ((op (cadr x)) (v (car (cddr x)))
+                 (m (case op
+                      (34 (xa-be-wasm-pcp-tee-set-get v (cdr xs) acc))
+                      (33 (xa-be-wasm-pcp-spg (cdr xs) v np gcnt stub-m acc))
+                      (32 (or (xa-be-wasm-pcp-dup-get v (cdr xs) acc)
+                              (xa-be-wasm-pcp-sink-set (list x) (cdr xs) np gcnt stub-m acc)
+                              (xa-be-wasm-pcp-sink2 (list x) (cdr xs) np gcnt stub-m acc)))
+                      (else nil))))
+            (if (not (null m))
+              (xa-be-wasm-pcp-ext-pass (car m) np gcnt stub-m compact-p cstk (cdr m) t)
+              (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons x acc) chg)))
+          (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons x acc) chg))
+        (case x
+          ((65 66)
+           (let* ((cp0 (xa-obj-wasm-pp-copy-imm x (cdr xs) (list x)))
+                  (m (or (if (fx= x 66) (xa-be-wasm-pcp-i64ne0 (cdr xs) acc) nil)
+                         (xa-be-wasm-pcp-dup-const x (cdr xs) acc)
+                         (xa-be-wasm-pcp-sink-set (cdr cp0) (car cp0) np gcnt stub-m acc)
+                         (xa-be-wasm-pcp-sink2 (cdr cp0) (car cp0) np gcnt stub-m acc))))
              (if (not (null m))
                (xa-be-wasm-pcp-ext-pass (car m) np gcnt stub-m compact-p cstk (cdr m) t)
-               (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons x acc) chg)))
-           (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons x acc) chg)))
-        ((or (fx= x 65) (fx= x 66))
-         (let* ((cp0 (xa-obj-wasm-pp-copy-imm x (cdr xs) (list x)))
-                (m (or (if (fx= x 66) (xa-be-wasm-pcp-i64ne0 (cdr xs) acc) nil)
-                       (xa-be-wasm-pcp-dup-const x (cdr xs) acc)
-                       (xa-be-wasm-pcp-sink-set (cdr cp0) (car cp0) np gcnt stub-m acc)
-                       (xa-be-wasm-pcp-sink2 (cdr cp0) (car cp0) np gcnt stub-m acc))))
-           (if (not (null m))
-             (xa-be-wasm-pcp-ext-pass (car m) np gcnt stub-m compact-p cstk (cdr m) t)
-             (xa-be-wasm-pcp-ext-pass (car cp0) np gcnt stub-m compact-p cstk (xa-obj-wasm-bs (reverse (cdr cp0)) acc) chg))))
-        ((fx= x 69)
-         (let ((m (xa-be-wasm-pcp-eqz (cdr xs) cstk acc)))
-           (if (not (null m))
-             (xa-be-wasm-pcp-ext-pass (car m) np gcnt stub-m compact-p cstk (cdr m) t)
-             (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons 69 acc) chg))))
-        ((fx= x 167)
-         (let ((m (xa-be-wasm-peep-wrap-ext (cdr xs) acc)))
-           (if (not (null m))
-             (xa-be-wasm-pcp-ext-pass (nth 0 m) np gcnt stub-m compact-p cstk (nth 2 m) t)
-             (let ((m2 (xa-be-wasm-pcp-wrap-u32 (cdr xs) stub-m acc)))
-               (if (not (null m2))
-                 (xa-be-wasm-pcp-ext-pass (car m2) np gcnt stub-m compact-p cstk (cdr m2) t)
-                 (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons 167 acc) chg))))))
-        ((and compact-p (fx= x 15) (null cstk) (null (xa-be-wasm-pcp-next (cdr xs) nil)))
-         ;; Drop redundant top-level trailing `return` (`0x0f`) at an exact decoded instruction boundary.
-         (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk acc t))
-        ((fx= x 5)
-         ;; Drop empty `else; end` (`5 11`) inside a void `if 64` (top of `cstk` == 3), preserving `(dbg src)`.
-         (let ((nx (if (and (pairp cstk) (fx= (car cstk) 3)) (xa-be-wasm-pcp-next (cdr xs) nil) nil)))
-           (if (and (not (null nx)) (not (pairp (car (car nx)))) (fx= (car (car nx)) 11))
-             (xa-be-wasm-pcp-ext-pass (car nx) np gcnt stub-m compact-p cstk (xa-obj-wasm-bs (reverse (cdr nx)) acc) t)
-             (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons 5 acc) chg))))
-        (t (let* ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc)))
-                  (cstk2 (cond
-                           ((fx= x 2) (cons (if (and (pairp (cdr xs)) (not (pairp (cadr xs))) (fx= (cadr xs) 64)) 0 2) cstk))
-                           ((fx= x 3) (cons (if (and (pairp (cdr xs)) (not (pairp (cadr xs))) (fx= (cadr xs) 64)) 1 2) cstk))
-                           ((fx= x 4) (cons (if (and (pairp (cdr xs)) (not (pairp (cadr xs))) (fx= (cadr xs) 64)) 3 2) cstk))
-                           ((fx= x 6) (cons 2 cstk))
-                           ((or (fx= x 11) (fx= x 24)) (if (pairp cstk) (cdr cstk) nil))
-                           (t cstk))))
-             (xa-be-wasm-pcp-ext-pass (car cp) np gcnt stub-m compact-p cstk2 (cdr cp) chg)))))))
+               (xa-be-wasm-pcp-ext-pass (car cp0) np gcnt stub-m compact-p cstk (xa-obj-wasm-bs (reverse (cdr cp0)) acc) chg))))
+          (69
+           (let ((m (xa-be-wasm-pcp-eqz (cdr xs) cstk acc)))
+             (if (not (null m))
+               (xa-be-wasm-pcp-ext-pass (car m) np gcnt stub-m compact-p cstk (cdr m) t)
+               (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons 69 acc) chg))))
+          (167
+           (let ((m (xa-be-wasm-peep-wrap-ext (cdr xs) acc)))
+             (if (not (null m))
+               (xa-be-wasm-pcp-ext-pass (car m) np gcnt stub-m compact-p cstk (car (cddr m)) t)
+               (let ((m2 (xa-be-wasm-pcp-wrap-u32 (cdr xs) stub-m acc)))
+                 (if (not (null m2))
+                   (xa-be-wasm-pcp-ext-pass (car m2) np gcnt stub-m compact-p cstk (cdr m2) t)
+                   (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons 167 acc) chg))))))
+          (15
+           (if (and compact-p (null cstk) (null (xa-be-wasm-pcp-next (cdr xs) nil)))
+             (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk acc t)
+             (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons 15 acc) chg)))
+          (5
+           (let ((nx (if (and (pairp cstk) (fx= (car cstk) 3)) (xa-be-wasm-pcp-next (cdr xs) nil) nil)))
+             (if (and (not (null nx)) (not (pairp (car (car nx)))) (fx= (car (car nx)) 11))
+               (xa-be-wasm-pcp-ext-pass (car nx) np gcnt stub-m compact-p cstk (xa-obj-wasm-bs (reverse (cdr nx)) acc) t)
+               (xa-be-wasm-pcp-ext-pass (cdr xs) np gcnt stub-m compact-p cstk (cons 5 acc) chg))))
+          ((2 3 4 6)
+           (let* ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc)))
+                  (v64 (and (pairp (cdr xs)) (not (pairp (cadr xs))) (fx= (cadr xs) 64)))
+                  (tag (cond ((fx= x 6) 2) ((not v64) 2) ((fx= x 2) 0) ((fx= x 3) 1) (t 3))))
+             (xa-be-wasm-pcp-ext-pass (car cp) np gcnt stub-m compact-p (cons tag cstk) (cdr cp) chg)))
+          ((11 24)
+           (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
+             (xa-be-wasm-pcp-ext-pass (car cp) np gcnt stub-m compact-p (if (pairp cstk) (cdr cstk) nil) (cdr cp) chg)))
+          (else
+           (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
+             (xa-be-wasm-pcp-ext-pass (car cp) np gcnt stub-m compact-p cstk (cdr cp) chg))))))))
 ;; Fixpoint driver for extended post-coloring peepholes on reversed `crev`.
 (def- xa-be-wasm-pcp-ext-fix (crev np stub-m compact-p fuel)
   (if (fx<= fuel 0)
@@ -2495,33 +2497,31 @@
 (def- xa-be-wasm-icf-push-uleb (bs acc)
   (if (null bs) acc (xa-be-wasm-icf-push-uleb (cdr bs) (cons (bytes-byte (car bs)) acc))))
 ;; Encode reversed body `rev` into an injective byte string (`(call op v)` mapped through `icf-m`; self-calls tagged).
-(def- xa-be-wasm-icf-body-chunks (rev self-idx lmap icf-m acc)
-  (if (null rev)
-    acc
+(def- xa-be-wasm-icf-body-chunks (rev (self-idx i64) lmap icf-m acc)
+  (if (null rev) acc
     (let ((x (car rev)))
-      (cond
-        ((pairp x)
-         (let ((tg (car x)))
-           (cond
-             ((eq tg 'dbg) (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m acc))
-             ((eq tg 'reloc)
-              (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
-                (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb (nth 2 x) nil))
-                  (cons (bytes-byte (if (eq (nth 1 x) 'data) 252 253)) (cons (bytes-byte 255) acc)))))
-             ((eq tg 'loc)
-              (let* ((v (nth 2 x)) (lv (get lmap v)) (fv (if (null lv) v lv)))
-                (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
-                  (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb fv nil))
-                    (cons (bytes-byte (nth 1 x)) (cons (bytes-byte 255) acc))))))
-             (t
-              (let* ((v (nth 2 x)) (mv0 (get icf-m v)) (mv (if (null mv0) v mv0)) (op (nth 1 x)))
-                (if (fx= mv self-idx)
-                  (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
-                    (cons (bytes-byte op) (cons (bytes-byte 0) (cons (bytes-byte 255) acc))))
-                  (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
-                    (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb mv nil))
-                      (cons (bytes-byte op) (cons (bytes-byte 255) acc))))))))))
-        (t (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m (xa-be-wasm-icf-push-b x acc)))))))
+      (if (not (pairp x))
+        (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m (xa-be-wasm-icf-push-b x acc))
+        (let ((tg (car x)))
+          (cond
+            ((eq tg 'dbg) (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m acc))
+            ((eq tg 'loc)
+             (let* ((v (car (cddr x))) (lv (get lmap v)) (fv (if (null lv) v lv)))
+               (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
+                 (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb fv nil))
+                   (cons (bytes-byte (cadr x)) (cons (bytes-byte 255) acc))))))
+            ((eq tg 'reloc)
+             (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
+               (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb (car (cddr x)) nil))
+                 (cons (bytes-byte (if (eq (cadr x) 'data) 252 253)) (cons (bytes-byte 255) acc)))))
+            (t
+             (let* ((v (car (cddr x))) (mv0 (get icf-m v)) (mv (if (null mv0) v mv0)) (op (cadr x)))
+               (if (fx= mv self-idx)
+                 (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
+                   (cons (bytes-byte op) (cons (bytes-byte 0) (cons (bytes-byte 255) acc))))
+                 (xa-be-wasm-icf-body-chunks (cdr rev) self-idx lmap icf-m
+                   (xa-be-wasm-icf-push-uleb (reverse (xa-obj-wasm-uleb mv nil))
+                     (cons (bytes-byte op) (cons (bytes-byte 255) acc)))))))))))))
 ;; Build exact injective ICF key string for function `(tidx locals body-rev targets lmap)` at `self-idx`.
 (def- xa-be-wasm-icf-fn-key (f self-idx icf-m)
   (let* ((tidx (nth 0 f))

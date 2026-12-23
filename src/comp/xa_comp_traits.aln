@@ -1468,18 +1468,47 @@
     ((and (pairp (car forms)) (equal (car (car forms)) '__xa_std_begin)) t)
     (t (xa-tr-prepared-p (cdr forms)))))
 
+;; Zero-alloc fast check for 3-element `(pack-dyn _ _)` forms or forged `__struct_ dyn:` symbols.
+(def- xa-tr-has-dyn-p (x xs stk) -> bool
+  (cond
+    ((pairp x)
+     (let ((h (car x)) (tl (cdr x)))
+       (if (and (symbolp h) (pairp tl) (pairp (cdr tl)) (null (cddr tl))
+                (or (eq h 'pack-dyn)
+                    (let ((s (str h))) (and (fx= (len s) 8) (let ((c (byte s 0))) (or (fx= c 112) (fx= c 80)))
+                                            (equal (string-downcase s) "pack-dyn")))))
+         t
+         (xa-tr-has-dyn-p h tl (if (null xs) stk (cons xs stk))))))
+    ((and (symbolp x) (not (null x))
+          (let ((s (str x))) (and (fx> (len s) 13) (fx= (byte s 0) 95) (fx= (byte s 1) 95)
+                                  (equal (string-downcase (sub s 0 14)) "__struct_ dyn:"))))
+     t)
+    ((pairp xs) (xa-tr-has-dyn-p (car xs) (cdr xs) stk))
+    ((not (null xs)) (xa-tr-has-dyn-p xs nil stk))
+    ((null stk) nil)
+    (t (let ((t0 (car stk))) (if (pairp t0) (xa-tr-has-dyn-p (car t0) (cdr t0) (cdr stk)) (xa-tr-has-dyn-p t0 nil (cdr stk)))))))
+
 ;; Scans the top level for trait syntax, constrained generic headers, or a binder taking a reserved name.
 (def- xa-tr-needs-loop (forms)
   (if (null forms)
     nil
     (let ((f (car forms)))
       (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
-        (let ((hn (string-downcase (str (car f)))))
+        (let* ((h (car f)) (raw (str h)) (hn (if (xa-str-has-upper-p raw 0 (len raw)) (string-downcase raw) raw)))
           (cond
             ((or (equal hn "trait") (equal hn "impl")) t)
-            ((and (xa-str-in hn "def" "def-" "defun" "defun-local") (xa-tr-cparam-hdr-p (nth 1 f))) t)
-            ((not (null (xa-tr-first-reserved (xa-tr-binder-names f)))) t)
-            ((xa-trdyn-needs-p (list f) 0) t)
+            ((and (or (eq h 'def) (eq h 'def-) (eq h 'defun) (eq h 'defun-local)
+                      (xa-str-in hn "def" "def-" "defun" "defun-local"))
+                  (pairp (nth 1 f)) (xa-tr-cparam-hdr-p (nth 1 f))) t)
+            ((and (or (eq h 'def) (eq h 'def-) (eq h 'defun) (eq h 'defun-local))
+                  (symbolp (nth 1 f)) (not (null (nth 1 f)))
+                  (let ((ns (str (nth 1 f))))
+                    (and (fx>= (len ns) 6)
+                         (xa-tr-reserved-name-p (if (xa-str-has-upper-p ns 0 (len ns)) (string-downcase ns) ns))))) t)
+            ((and (not (and (or (eq h 'def) (eq h 'def-) (eq h 'defun) (eq h 'defun-local))
+                            (symbolp (nth 1 f)) (not (null (nth 1 f)))))
+                  (not (null (xa-tr-first-reserved (xa-tr-binder-names f))))) t)
+            ((xa-tr-has-dyn-p f nil nil) t)
             (t (xa-tr-needs-loop (cdr forms)))))
         (xa-tr-needs-loop (cdr forms))))))
 

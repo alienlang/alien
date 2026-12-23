@@ -1333,6 +1333,58 @@
 ;; Comprehensive built-in self-test covering runtime ABIs, full/fast RA codegen, SIMD/FP/atomics,
 ;; arenas/catches, privileged ops, SIB addressing, branch fusion, jump tables, and frameless retry.
 ;; Main entry point of x86-64 backend selftest: parses an AIR-L test module and cascades check batches.
+;; Wave 7 x86-64 regressions: wide-span/BigInt numeric labels in streaming assembly (>8 labels -> `usemap`) + dense/sparse call-diamond pred parity.
+(def xa-be-x64-w7-selftest () (!try)
+  (let* ((st0 (xa-stream-new (xa-elf-code-off) nil))
+         ;; 1. Wide-span fixnum labels (-2^60 and 2^60-17) + >8 labels + branch to defined label 0 must fall back to sparse table cleanly.
+         (ir-wide '((0 "_start") (0 -1152921504606846976) (0 1152921504606846959) (0 1) (0 2) (0 3) (0 4) (0 5) (0 6) (0 7) (7 0) (0 0) (21)))
+         (r-wide (xa-try (lambda () (xa-stream-finish-elf-opts (xa-stream-add-fn-ir ir-wide 4194304 st0) nil nil 0 nil))))
+         ;; 2. Defined BigInt numeric label (2^60) + >8 labels + branch to it must assemble cleanly via sparse fallback.
+         (ir-big '((0 "_start") (0 0) (0 1) (0 2) (0 3) (0 4) (0 5) (0 6) (0 7) (0 8) (7 1152921504606846976) (0 1152921504606846976) (21)))
+         (r-big (xa-try (lambda () (xa-stream-finish-elf-opts (xa-stream-add-fn-ir ir-big 4194304 st0) nil nil 0 nil))))
+         ;; 3. Undefined BigInt reference against a dense numeric table (>8 labels) must report "Unknown x86 label", not "Expected integer".
+         (ir-ubig '((0 "_start") (0 0) (0 1) (0 2) (0 3) (0 4) (0 5) (0 6) (0 7) (0 8) (0 9) (7 1152921504606846976) (21)))
+         (r-ubig (xa-try (lambda () (xa-stream-finish-elf-opts (xa-stream-add-fn-ir ir-ubig 4194304 st0) nil nil 0 nil))))
+         ;; 4. Negative vbase (`-16`) dense numeric labels (>8 labels): local call must resolve (0 unresolved relocs) and duplicates must reject.
+         (ir-neg '((0 "_neg_fn") (0 0) (0 1) (0 2) (0 3) (0 4) (0 5) (0 6) (0 7) (0 8) (0 9) (9 1) (21)))
+         (r-neg (xa-try (lambda () (xa-stream-add-fn-ir ir-neg -16 (xa-stream-new 0 nil)))))
+         (ir-neg-dup '((0 "_neg_dup") (0 0) (0 1) (0 2) (0 3) (0 4) (0 5) (0 6) (0 7) (0 8) (0 9) (0 1) (21)))
+         (r-neg-dup (xa-try (lambda () (xa-stream-add-fn-ir ir-neg-dup -16 (xa-stream-new 0 nil)))))
+         ;; 4b. Fixnum-overflow vbase (2^60 - 1 = 1152921504606846975): dense no-relax `call` and relaxed `jmp` must wrap via `fx+` identically to sparse.
+         (ir-ovf-nr '((0 "_ovf_nr") (21) (0 1) (0 2) (0 3) (0 4) (0 5) (0 6) (0 7) (0 8) (0 9) (9 1) (21)))
+         (r-ovf-nr (xa-try (lambda () (xa-stream-add-fn-ir ir-ovf-nr 1152921504606846975 (xa-stream-new 0 nil)))))
+         (ir-ovf-br '((0 "_ovf_br") (21) (0 1) (0 2) (0 3) (0 4) (0 5) (0 6) (0 7) (0 8) (0 9) (7 1) (21)))
+         (r-ovf-br (xa-try (lambda () (xa-stream-add-fn-ir ir-ovf-br 1152921504606846975 (xa-stream-new 0 nil)))))
+         ;; 5. Dense vs sparse call-diamond predecessor counter parity via `xa-dense-i64-at`.
+         (pm (cdr (xa-air-parse-str "(air-module w7_scd (func f ((c b1)) -> (i64) (block b0 ((c b1)) (br c b1 b2)) (block b1 () (jump b2)) (block b2 () (ret (i 1)))))")))
+         (fn0 (car (xa-air-mod-funcs pm))) (blks (xa-air-fn-blocks fn0)) (nb (vec-len blks)) (bmap (xa-air-fn-blkidx fn0))
+         (pc-d (xa-be-x64-scd-pred-blks blks 0 nb bmap (i64-vec-make nb 0)))
+         (pc-m (xa-be-x64-scd-pred-blks-m blks 0 nb bmap (map)))
+         ;; 6. `xa-be-x64-drop-dead-blks` non-wrapping label span guard: wrapped `[-2^60, 2^60-1]` and 257-slot `[1, 257]` fall back cleanly.
+         (ir-ddb-wrap '((0 "_start") (0 -1152921504606846976) (7 1152921504606846975) (0 1152921504606846975) (21)))
+         (r-ddb-wrap (xa-try (lambda () (xa-be-x64-drop-dead-blks ir-ddb-wrap nil))))
+         (ir-ddb-257 '((0 "_start") (0 1) (7 257) (0 257) (21)))
+         (r-ddb-257 (xa-try (lambda () (xa-be-x64-drop-dead-blks ir-ddb-257 nil)))))
+    (and (eq (at r-wide 0) 'ok)
+         (eq (at r-big 0) 'ok)
+         (eq (at r-ubig 0) 'err)
+         (fx>= (string-find (str (at r-ubig 1)) "Unknown x86 label" 0) 0)
+         (eq (at r-neg 0) 'ok)
+         (null (nth 3 (at r-neg 1)))
+         (eq (at r-neg-dup 0) 'err)
+         (fx>= (string-find (str (at r-neg-dup 1)) "duplicate label" 0) 0)
+         (eq (at r-ovf-nr 0) 'ok)
+         (null (nth 3 (at r-ovf-nr 1)))
+         (eq (at r-ovf-br 0) 'ok)
+         (null (nth 3 (at r-ovf-br 1)))
+         (fx= (xa-dense-i64-at pc-d 0 0) (xa-dense-i64-at pc-m 0 0))
+         (fx= (xa-dense-i64-at pc-d 1 0) (xa-dense-i64-at pc-m 1 0))
+         (fx= (xa-dense-i64-at pc-d 2 0) (xa-dense-i64-at pc-m 2 0))
+         (fx= (xa-dense-i64-at pc-d 2 0) 2)
+         (eq (at r-ddb-wrap 0) 'ok) (equal (at r-ddb-wrap 1) ir-ddb-wrap)
+         (eq (at r-ddb-257 0) 'ok) (equal (at r-ddb-257 1) ir-ddb-257))))
+
+;; Main x86-64 backend selftest suite.
 (def xa-be-x64-selftest () (!try)
   (let* ((_jtbl-mask-check (xa-be-x64-jtbl-mask-selftest))
          (_lsr-sw2-check (xa-be-x64-lsr-sw2-selftest))
@@ -1475,8 +1527,10 @@
                                    (xa-air-fn-valtbl cs-fn0) (xa-air-fn-valord cs-fn0) (xa-air-fn-blkidx cs-fn0) (xa-air-fn-attrs cs-fn0))))
          (cs-res-full (if (null cs-fn1) (xa-air-err "cs parse") (xa-be-x64-compile-fn cs-fn1 fn-lbl-map (map) cmod0 nil)))
          (cs-res-fast (if (null cs-fn1) (xa-air-err "cs parse") (xa-be-x64-compile-fn cs-fn1 fn-lbl-map (map) cmod0 t))))
-    (xa-be-x64-selftest-c2 (vec abi-ok pr parsed-ok fn-lbl-map cmod0 res-full res-fast full-ok fast-ok self-gc-ir m3-checks peep-ok vb-res vb-ok cs-res-full
-      cs-res-fast))))
+    (if (not (xa-be-x64-w7-selftest))
+      (xa-air-err "xa-be-x64-w7-selftest failed")
+      (xa-be-x64-selftest-c2 (vec abi-ok pr parsed-ok fn-lbl-map cmod0 res-full res-fast full-ok fast-ok self-gc-ir m3-checks peep-ok vb-res vb-ok cs-res-full
+        cs-res-fast)))))
 
 ;; Continuation #1 of `xa-be-x64-selftest`: unpacks live state and runs the next batch of checks.
 (def xa-be-x64-selftest-c2 (s)

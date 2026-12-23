@@ -2737,7 +2737,7 @@
              (s0 (xa-sb-get-val 0 succs-m))
              (rpo (xa-air-v-dfs-rpo-loop (list (cons 0 s0)) (xa-sb-put 0 t (map)) nil succs-m))
              (rpo-num (xa-air-v-build-rpo-num rpo 0 (map)))
-             (idom (xa-air-v-compute-idom-loop rpo preds-m (xa-sb-put 0 0 (map)) rpo-num))
+             (idom (xa-air-opt-idom-s-run rpo preds-m rpo-num))
              (e6 (xa-air-v-check-dom-blks blocks 0 nb rpo-num valtbl idom htargets-m fn-name e5))
              (uses-m (if (not (fx= (fxand feat-mask 24) 0))
                        (xa-air-v-count-fn-uses blocks 0 nb valtbl (map))
