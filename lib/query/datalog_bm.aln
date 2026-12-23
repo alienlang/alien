@@ -83,10 +83,10 @@
              (wp (fx+ boff (fx+ (fx* a stride) (fxshr b 5)))))
         (seed-arena-bm (i32-vec-set m wp (bms (i32-vec-ref m wp) b)) (fx+ i 2) end boff stride))))
 
-  ;; Tight 5-param register-resident bit emitter for direct (a, b) tuples into m[dst..].
+  ;; Tight 5-param register-resident bit emitter for direct (a, b) tuples into m[dst..]; mask proves b < 2^30 (zero i32 guard).
   (def- emit-bits-dir ((m !i32-vec) (dst i64) (a i64) (base i64) (u i64)) -> !i32-vec
     (if (fx= u 0) (i32-vec-set m (ar/h-ret) dst)
-      (let ((b (fx+ base (i64-ctz u))))
+      (let ((b (fxand (fx+ base (i64-ctz u)) 1073741823)))
         (emit-bits-dir (i32-vec-set (i32-vec-set m dst a) (fx+ dst 1) b) (fx+ dst 2) a base (fxand u (fx- u 1))))))
 
   ;; Tight 7-param bit emitter for transposed (b, a) tuples + simultaneous row-major arena bm set (zero extra transpose!).
