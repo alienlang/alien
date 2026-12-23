@@ -2512,7 +2512,7 @@
 ;; Floating-point ops handled by xct-eval-float.
 (def xct-float-op-p ((op str)) -> bool
   (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv") (equal op "l.fsqrt")
-      (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")
+      (equal op "l.fneg") (equal op "l.fabs") (equal op "l.ffloor") (equal op "l.fceil") (equal op "l.ftrunc")
       (equal op "l.fma") (equal op "l.fmsub") (equal op "l.fmin") (equal op "l.fmax") (equal op "l.fcmp")
       (equal op "l.cvt.i64.f64") (equal op "l.cvt.f64.i64") (equal op "l.cvt.f32.f64") (equal op "l.cvt.f64.f32")))
 
@@ -2945,36 +2945,6 @@
          (r (xct-mk (xct-s v) (fxand (xct-kz v) 7) (fxand (xct-ko v) 7) (xct-hz v) (xct-fx v) (xct-rs v) (xct-so v))))
     (xct-with-po (if (xct-nn v) (xct-with-nn r) r)
                  (if (and (numberp p) (fx>= p 0) (fx< p 8)) p nil))))
-
-;; Interprocedural call of module function name: per-round memoized by context and incoming definite-init facts.
-(def xct-call-fn ((c xai-cfg-map) (name str) (avs0 list) (dst str))
-  (let* ((c0 (xct-rec-mark c name))
-         (n (get-or (get c0 "nctx") name 0))
-         (avs (if (fx>= n (if (get c0 "rt-mode") 128 16)) (reverse (xav-list-fold (lambda ((acc list) v) -> list (cons (xct-widen v) acc)) nil avs0)) avs0))
-         (in-di (xct-di-only (get c0 "facts")))
-         (in-uk (get c0 "bukill"))
-         (key (cat name "|" (xct-ser-list avs) "|" (xct-di-ser in-di) "|" (xcb-ukill-ser in-uk))))
-    (cond
-      ((or (has (get c0 "rdone") key) (has (get c0 "inprog") key))
-       (xct-apply-call-sum c0 (get (get c0 "memo") key) dst))
-      (t
-       (let ((ostk (get c0 "act-stack")))
-         (bind (c1 pf) (xct-get-parsed (put (put (put c0 "nctx" (put (get c0 "nctx") name (fx+ n 1))) "inprog" (put (get c0 "inprog") key t))
-                                            "act-stack" (cons name ostk)) name)
-           (if (stringp pf)
-             (values (put (put (xct-viol (put c1 "check" t) (cat "[A] unparsable AIR-L function " pf)) "check" (get c1 "check")) "act-stack" ostk) (xct-top))
-             (bind (c2 r rdi rdz ruk) (xct-run-fn-di c1 pf avs in-di in-uk)
-               (let* ((sum (if (null r) nil (list r rdi rdz ruk)))
-                      (old (get (get c2 "memo") key))
-                      (same (and (has (get c2 "memo") key)
-                                 (if (or (null old) (null sum)) (and (null old) (null sum))
-                                   (and (xct-same-p (nth 0 old) (nth 0 sum)) (xct-set-eq-p (nth 1 old) (nth 1 sum))
-                                        (xct-set-eq-p (nth 2 old) (nth 2 sum)) (equal (nth 3 old) (nth 3 sum))))))
-                      (c3 (if same c2 (put c2 "mchg" t)))
-                      (c4 (put (put (put (put c3 "memo" (put (get c3 "memo") key sum)) "rdone" (put (get c3 "rdone") key t))
-                                    "inprog" (del (get c3 "inprog") key))
-                               "act-stack" ostk)))
-                 (xct-apply-call-sum c4 sum dst))))))))))
 
 ;; Run analysis rounds from the entry until the region store and all call summaries are stable (bounded).
 (def xct-rounds ((c xai-cfg-map) (name str) (avs list) (n i64)) -> xai-cfg-map
