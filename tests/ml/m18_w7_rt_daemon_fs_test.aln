@@ -83,7 +83,7 @@
                     "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
                     "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W4B_LEAVES" "-DALIEN_ML_HAVE_W4C_LEAVES"
                     "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
-                    "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES"
+                    "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
                     "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
                     "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                     "-Iext/ml" "-c" "ext/ml/alien_ml_rt.c" "-o" bad-o) ""))
@@ -449,7 +449,7 @@
                                             "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_NO_GEN_MSL=1")
                                       w2-defs (list "-fPIC" "-dynamiclib" "-fvisibility=hidden"
                                                     "ext/ml/alien_ml_rt_lib.c" mtl-o)
-                                      so-objs (list "-Wl,-unexported_symbol,_kv_as_*" "-Wl,-unexported_symbol,_w7rt_*"
+                                      so-objs (list "-Wl,-unexported_symbol,_kv_as_*" "-Wl,-unexported_symbol,_bf16ffi_as_*" "-Wl,-unexported_symbol,_w7rt_*"
                                                     "-Wl,-unexported_symbol,_w7_tbe_*" "-Wl,-unexported_symbol,_w7_ann_*"
                                                     "-o" lib-so "-framework" "Metal" "-framework" "Foundation")) ""))
              (_cs (chk! (cat "Gate 2 fresh dylib link failed: " (at rs 2)) (fx= (at rs 0) 0)))
