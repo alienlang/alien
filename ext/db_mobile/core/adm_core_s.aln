@@ -2,8 +2,9 @@
 ;;; Compiled via `build/alien --alien-s --hidden --out-obj` across Linux/Android x86-64+AArch64 and Apple
 ;;; Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero runtime init, and zero undefined symbols.
 ;;; Retires the C11 unsealed checkpoint readback verifier (ADMS v1/v2 header, CRC32C chunk/footer/block
-;;; checks, ADRS v2 batch walker, EOF probe), the plaintext suspect-log frame scan, and the public
-;;; `adm_hc_verify_adrs_step` io marshalling from ext/db_mobile/core/adm_core.c. Leaves never call C; the
+;;; checks, ADRS v2 batch walker, EOF probe), the plaintext suspect-log frame scan, the public
+;;; `adm_hc_verify_adrs_step` io marshalling, and the GC host-codec engine file-name / log-sequence checks plus
+;;; checkpoint response name extraction from ext/db_mobile/core/adm_core.c. Leaves never call C; the
 ;;; C shell performs each requested bounded pread, CRC32C span, and structural validator call.
 
 ;; ---------------------------------------------------------------------------
@@ -371,3 +372,121 @@
     (ptr-put-i64! v 1 a0)
     (ptr-put-i64! v 2 a1)
     (return 1)))
+
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Engine File-Name Validator & Checkpoint Response Name Extraction
+;; ---------------------------------------------------------------------------
+;; Zero-GC, zero-alloc ports of `adm_engine_file_name_valid` (`engine-file-name-p`, storage design S1) and
+;; `adm_hc_parse_seq_name` mode 0 for the adm_core.c open, rotate, obsolete-delete, and checkpoint paths.
+;; Little-endian name words: "manifest" 8391162021251277165, "genesis." 3347134892410299751, "log-" 761753452,
+;; "seg-" 761750899, "adml" 1819108449, "adms" 1936548961.
+
+;; Effective C-string length of src: index of the first NUL within its first lim bytes, else min(len, lim).
+(def- adm_s_en_eff ((src (slice u8)) (lim i64)) -> i64
+  (let ((n i64 (if (< (len src) lim) (len src) lim)) (i i64 0))
+    (while (< i n)
+      (if (= (at src i) 0) (return i))
+      (set! i (+ i 1)))
+    (return n)))
+
+;; Value of canonical decimal s[i..end) (1..19 digits, no leading zero unless exactly "0"), or -1 when empty,
+;; non-canonical, or above 2^60 - 1 (overflow-safe: 115292150460684697 = (2^60 - 1) div 10).
+(def- adm_s_en_dec ((s (slice u8)) (i i64) (end i64)) -> i64
+  (if (or (< i 0) (<= end i) (> (- end i) 19) (> end (len s))) (return -1))
+  (if (and (= (at s i) 48) (> (- end i) 1)) (return -1))
+  (let ((acc i64 0) (k i64 i))
+    (while (< k end)
+      (let ((d i64 (- (at s k) 48)))
+        (if (or (< d 0) (> d 9) (> acc 115292150460684697) (and (= acc 115292150460684697) (> d 5))) (return -1))
+        (set! acc (+ (* acc 10) d)))
+      (set! k (+ k 1)))
+    (return acc)))
+
+;; Classify the NUL-free engine file name s[o..o+e) (e <= 32): the sequence for `log-<seq>.adml`, -2 for
+;; `manifest.0`, `manifest.1`, `genesis.adms`, or a ROWS segment `seg-<c>-<n>.adms` (c >= 1, n >= 0), else 0.
+(def- adm_s_en_kind ((s (slice u8)) (o i64) (e i64)) -> i64
+  (if (or (< o 0) (< e 10) (> e 32) (> o (- (len s) e))) (return 0))
+  (let ((dot i64 (+ o (- e 5))) (w0 i64 (load-u32 s o)) (c9 i64 (at s (+ o 9))))
+    (if (and (= e 10) (= (load-u64 s o) 8391162021251277165) (= (at s (+ o 8)) 46) (or (= c9 48) (= c9 49)))
+      (return -2))
+    (if (and (= e 12) (= (load-u64 s o) 3347134892410299751) (= (load-u32 s (+ o 8)) 1936548961)) (return -2))
+    (if (!= (at s dot) 46) (return 0))
+    (if (and (= w0 761753452) (< e 29) (= (load-u32 s (+ dot 1)) 1819108449))
+      (let ((v i64 (call-leaf adm_s_en_dec s (+ o 4) dot)))
+        (return (if (> v 0) v 0))))
+    (if (or (!= w0 761750899) (< e 12) (!= (load-u32 s (+ dot 1)) 1936548961)) (return 0))
+    (let ((d i64 (+ o 4)))
+      (while (and (< d dot) (!= (at s d) 45)) (set! d (+ d 1)))
+      (if (or (<= d (+ o 4)) (>= d dot) (< (call-leaf adm_s_en_dec s (+ o 4) d) 1)
+              (< (call-leaf adm_s_en_dec s (+ d 1) dot) 0))
+        (return 0))
+      (return -2))))
+
+;; Lenient u60 decimal prefix after `log-` of src[0..e) (5 <= e <= 64, leading zeros allowed), 0 on mismatch or
+;; overflow above 2^60 - 1 (adm_hc_parse_seq_name mode 0 parity).
+(def- adm_s_en_seq_prefix ((src (slice u8)) (e i64)) -> i64
+  (if (or (< e 5) (> e 64) (> e (len src)) (!= (load-u32 src 0) 761753452)) (return 0))
+  (let ((p i64 4) (acc i64 0))
+    (while (and (< p e) (>= (at src p) 48) (<= (at src p) 57))
+      (let ((d i64 (- (at src p) 48)))
+        (if (or (> acc 115292150460684697) (and (= acc 115292150460684697) (> d 5))) (return 0))
+        (set! acc (+ (* acc 10) d)))
+      (set! p (+ p 1)))
+    (return acc)))
+
+;; Engine file-name leaf over src (a C string or span). Modes 0/1 copy the first <= 63 non-NUL bytes of src plus
+;; a NUL into dst (>= 64 bytes when non-null) like adm_s_copy_cstr, then return mode 0: 1 iff the copy is a valid
+;; engine file name (<= 32 bytes), mode 1: its sequence iff it is a canonical `log-<seq>.adml`, else 0.
+;; Mode 2 mirrors adm_hc_parse_seq_name(0): the u60 decimal prefix after `log-` of a <= 64-byte C string, else 0.
+;; Returns -1 (dst untouched) on a mode outside 0..2, a negative src length, or a non-null dst under 64 bytes.
+(def adm_s_eng_name ((mode i64) (src (slice u8)) (dst (slice u8 mut))) -> i64
+  (if (or (< mode 0) (> mode 2) (< (len src) 0) (and (not (slice-null? dst)) (< (len dst) 64))) (return -1))
+  (let ((e i64 (if (slice-null? src) 0 (call-leaf adm_s_en_eff src (if (= mode 2) 65 63)))))
+    (if (= mode 2) (return (call-leaf adm_s_en_seq_prefix src e)))
+    (if (not (slice-null? dst))
+      (let ((i i64 0))
+        (while (< i e) (put! dst i (at src i)) (set! i (+ i 1)))
+        (put! dst e 0)))
+    (let ((k i64 (if (> e 0) (call-leaf adm_s_en_kind src 0 e) 0)))
+      (if (= mode 0) (return (if (= k 0) 0 1)))
+      (return (if (> k 0) k 0)))))
+
+;; 1 iff the span {offset cv[i], length cv[i + 1]} lies inside a bl-byte body with 0 <= length <= maxn.
+(def- adm_s_cn_span_ok ((cv (ptr i64)) (i i64) (bl i64) (maxn i64)) -> i64
+  (let ((off i64 (ptr-load-i64 cv i)) (n i64 (ptr-load-i64 cv (+ i 1))))
+    (return (if (or (< off 0) (< n 0) (> n maxn) (> off (- bl n))) 0 1))))
+
+;; Copy the first <= cv[i + 1] non-NUL bytes of body at cv[i] plus a NUL into nm[base..]; returns the copied length.
+(def- adm_s_cn_copy ((body (slice u8)) (cv (ptr i64)) (i i64) (nm (slice u8 mut)) (base i64)) -> i64
+  (let ((off i64 (ptr-load-i64 cv i)) (n i64 (ptr-load-i64 cv (+ i 1))) (k i64 0))
+    (while (and (< k n) (!= (at body (+ off k)) 0))
+      (put! nm (+ base k) (at body (+ off k)))
+      (set! k (+ k 1)))
+    (put! nm (+ base k) 0)
+    (return k)))
+
+;; OP-MAINTAIN checkpoint names: copy the {seg, reg, nlog} name spans cv[0..2), cv[8..10), cv[12..14) of the
+;; adm_s_parse_ckpt_resp table into three NUL-terminated 64-byte rows of nm (absent names stay empty) and a 36-byte
+;; nlog header cv[14..16) into hdr. Precondition: output slices nm and hdr do not overlap body or cv. Returns 1 iff
+;; seg and each present reg/nlog name is a valid engine file name and a present nlog carries a 36-byte header, else 0;
+;; -1 (nothing written) on null/short buffers or an out-of-body span.
+(def adm_s_ckpt_names ((body (slice u8)) (cv (ptr i64)) (nm (slice u8 mut)) (hdr (slice u8 mut))) -> i64
+  (if (or (slice-null? body) (ptr-null? cv) (slice-null? nm) (slice-null? hdr) (< (len body) 0) (< (len nm) 192)
+          (< (len hdr) 36))
+    (return -1))
+  (let ((bl i64 (len body)))
+    (if (or (= (call-leaf adm_s_cn_span_ok cv 0 bl 63) 0) (= (call-leaf adm_s_cn_span_ok cv 8 bl 63) 0)
+            (= (call-leaf adm_s_cn_span_ok cv 12 bl 63) 0) (= (call-leaf adm_s_cn_span_ok cv 14 bl 64) 0))
+      (return -1))
+    (let ((e0 i64 (call-leaf adm_s_cn_copy body cv 0 nm 0)) (e1 i64 (call-leaf adm_s_cn_copy body cv 8 nm 64))
+          (e2 i64 (call-leaf adm_s_cn_copy body cv 12 nm 128)) (rl i64 (ptr-load-i64 cv 9))
+          (nl i64 (ptr-load-i64 cv 13)) (ho i64 (ptr-load-i64 cv 14)) (hn i64 (ptr-load-i64 cv 15)))
+      (if (and (> nl 0) (= hn 36))
+        (let ((i i64 0))
+          (while (< i 36) (put! hdr i (at body (+ ho i))) (set! i (+ i 1)))))
+      (if (or (= (call-leaf adm_s_en_kind body (ptr-load-i64 cv 0) e0) 0)
+              (and (> rl 0) (= (call-leaf adm_s_en_kind body (ptr-load-i64 cv 8) e1) 0))
+              (and (> nl 0) (or (!= hn 36) (= (call-leaf adm_s_en_kind body (ptr-load-i64 cv 12) e2) 0))))
+        (return 0))
+      (return 1))))
