@@ -2708,7 +2708,8 @@
              (list "Wave 7A freestanding Typed Alien-S Parquet + DynEmb leaves (m18_w7a)" '("tests/ml/ffi/m18_w7a_parquet_dynemb_fs_test.aln") "M18_W7A_PARQUET_DYNEMB_FS_OK")
              (list "Wave 7C CPU PR #1 freestanding Typed Alien-S leaves (m18_w7c_cpu_pr1_fs_test)" '("tests/ml/m18_w7c_cpu_pr1_fs_test.aln") "M18_W7C_CPU_PR1_FS_OK")
              (list "Wave W6-Plan freestanding Typed Alien-S leaves (m18_w6_rt_plan_fs_test)" '("tests/ml/m18_w6_rt_plan_fs_test.aln") "M18_W6_RT_PLAN_FS_OK")
-             (list "Wave 7-CPU-Fused freestanding Typed Alien-S leaves (m18_w7_cpu_fused_fs_test)" '("tests/ml/m18_w7_cpu_fused_fs_test.aln") "M18_W7_CPU_FUSED_FS_OK")))
+             (list "Wave 7-CPU-Fused freestanding Typed Alien-S leaves (m18_w7_cpu_fused_fs_test)" '("tests/ml/m18_w7_cpu_fused_fs_test.aln") "M18_W7_CPU_FUSED_FS_OK")
+             (list "Wave 7-PostPTX-CUDA freestanding Typed Alien-S leaves (m18_w7_postptx_cuda_fs_test)" '("tests/ml/m18_w7_postptx_cuda_fs_test.aln") "M18_W7_POSTPTX_CUDA_FS_OK")))
          (fsm-job (vec (vec "Pure-Alien AlienFSM smoke, adversarial ABI & fuzz suite (ext/ml/fsm)" "DIFFERENTIAL FUZZING COMPLETE")
                        (list "/bin/sh" "-c"
                              "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")
