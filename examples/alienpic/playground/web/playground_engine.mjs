@@ -1,5 +1,5 @@
 // examples/alienpic/playground/web/playground_engine.mjs
-// Thin browser/Node Wasm persistence & lock coordinator backed by Pure-Alien pg_engine_core.aln.
+// Thin browser/Node Wasm persistence & lock coordinator over Pure-Alien pg_engine_core.aln.
 
 import { base64ToBytes, bytesToBase64, compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
 import { pgCoreCall, pgRunScript, pgRunScriptSync, pgRunScriptThen } from "./playground_core_bridge.mjs";
@@ -112,7 +112,7 @@ function createIdbStorage() {
   };
 }
 
-/** Validate and normalize an AlienAI Mini-GPT JSON tool call via Pure-Alien pg_engine_core.aln. */
+/** Validate + normalize an AlienAI Mini-GPT JSON tool call (Pure-Alien pg_engine_core). */
 export function validateAgentToolCall(rawTool, opts = {}) {
   const payload = { rawTool: rawTool ?? null, framedReadOnly: Boolean(opts?.framedReadOnly) };
   if (opts && Object.prototype.hasOwnProperty.call(opts, "status")) {
@@ -259,7 +259,7 @@ function createConfirmHandlers(st, io, runReq) {
     const rec = { nonce, action, normalizedArgs: structuredClone(normalizedArgs), actingExplorer, dbTx: st.lastTxId, dbIncarnation: st.dbIncarnation, backendRev: st.backendRev, llmGenId: Number(llmGenId || 0), aiGen: Number(aiGen || 1), uiGen: Number(uiGen || 1), osBootId: osBootId !== null ? Number(osBootId) : Number(st.osGate?.getBootId?.() ?? 1), state: "PENDING", cancelled: false, used: false };
     st.pendingConfirmTokens.set(nonce, rec); return rec;
   }
-  /** Run the Pure-Alien pg_app_script "confirm_exec" flow (header, lock + reload, verify, AlienOS one-shot auth). */
+  /** Run the Pure-Alien "confirm_exec" flow (header, lock + reload, verify, AlienOS one-shot auth). */
   function runConfirm(mode, nonce, rawOpts = {}) {
     const rec = st.pendingConfirmTokens.get(nonce) ?? null, gate = st.osGate;
     const opts = Object.fromEntries(Object.entries(rawOpts || {}) // non-finite overrides never decay to JSON null
