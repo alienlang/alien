@@ -10,17 +10,20 @@ Mirrors the exact 5 workloads from bench/ml/bench_ml.aln on CPU or CUDA:
 """
 
 import argparse
-import json
 import math
 import resource
 import statistics
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
+from _bench_common import write_compact_json
 
 
 def sync_device(device: torch.device) -> None:
@@ -752,9 +755,7 @@ def main() -> int:
     }
 
     if args.json_path:
-        with open(args.json_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
+        write_compact_json(args.json_path, payload, sort_keys=True)
         print(f"Wrote PyTorch JSON: {args.json_path}")
 
     return 0

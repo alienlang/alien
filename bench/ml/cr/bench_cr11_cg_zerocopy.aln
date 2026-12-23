@@ -20,6 +20,7 @@
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
+(import bench_ml_cr_common :as bmc)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (pass bool)) -> bool
@@ -169,18 +170,10 @@
     (let ((j (bench-size! staged patched (car sizes) steps rounds)))
       (cons j (bench-sizes! staged patched (cdr sizes) steps rounds)))))
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Main entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr11-cgzc-bench"))
-         (bin (resolve-daemon!))
+         (bin (bmc/resolve-daemon! "bench_cr11_cg_zerocopy"))
          (env "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_PLAN_CG_BIND=0 ALIEN_ML_PLAN_CG_PATCH=")
          (staged (ok "staged daemon" (rt/rt-start (launcher! dir bin "cuda-staged" (cat env "0")) "cuda")))
          (patched (ok "patched daemon" (rt/rt-start (launcher! dir bin "cuda-patched" (cat env "1")) "cuda")))

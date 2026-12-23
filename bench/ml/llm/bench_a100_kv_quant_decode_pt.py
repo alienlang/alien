@@ -5,12 +5,14 @@ Compares dense BF16 KV cache against Alien's INT8 and FP8-E4M3FN quantized KV ca
 Zero numpy dependency (uses pure torch)."""
 
 import argparse
-import json
 import math
-import os
-import time
+import sys
+from pathlib import Path
 import torch
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 SHAPES = [
     ("B1_T2048",  1, 32, 8, 128, 2048),
@@ -132,8 +134,7 @@ def main():
         "shapes": results,
     }
     if args.out_json:
-        with open(args.out_json, "w") as f:
-            json.dump(payload, f, indent=2)
+        write_compact_json(args.out_json, payload)
         print(f"[PT-SDPA] Written {args.out_json}")
 
 

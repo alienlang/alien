@@ -19,17 +19,11 @@
 (import ml.runtime :as rt)
 (import ml.llama3_70b_tp4 :as l3)
 (import ml.llama3_70b_spec :as sp)
+(import bench_ml_llm_common :as bmc)
 
 ;; Unwraps (ok . v) or raises with the phase name.
 (def- must ((answer (pair sym any)) (what str)) -> any !try
   (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
-
-;; Value of an optional flag.
-(def- option ((args (list str)) (flag str) (default str)) -> str
-  (cond
-    ((null args) default)
-    ((equal (car args) flag) (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
-    (t (option (cdr args) flag default))))
 
 ;; True when flag is present.
 (def- flag-p ((args (list str)) (flag str)) -> bool
@@ -187,23 +181,23 @@
 ;; Entry point: coordinator (no --rank) or one rank.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (rt-bin (option args "--rt" "build/alien-ml-rt"))
-         (rank (number (option args "--rank" "-1") -1 3))
-         (k (number (option args "--k" "5") 1 15))
-         (max-new (number (option args "--max-new" "256") 1 4096))
-         (cap (number (option args "--capacity" "4096") 64 131072))
-         (kv (option args "--kv" "bf16"))
-         (only (number (option args "--only" "0") 0 1000))
+         (rt-bin (bmc/option args "--rt" "build/alien-ml-rt"))
+         (rank (number (bmc/option args "--rank" "-1") -1 3))
+         (k (number (bmc/option args "--k" "5") 1 15))
+         (max-new (number (bmc/option args "--max-new" "256") 1 4096))
+         (cap (number (bmc/option args "--capacity" "4096") 64 131072))
+         (kv (bmc/option args "--kv" "bf16"))
+         (only (number (bmc/option args "--only" "0") 0 1000))
          (skip-base (flag-p args "--skip-baseline"))
-         (cfg (list (fx+ k 1) max-new cap kv (option args "--draft" "none") (option args "--draft-head" "w4")
+         (cfg (list (fx+ k 1) max-new cap kv (bmc/option args "--draft" "none") (bmc/option args "--draft-head" "w4")
                     (flag-p args "--print-tokens") (flag-p args "--baseline-gemv") (flag-p args "--no-warmup")))
-         (dir (option args "--dir" "")))
+         (dir (bmc/option args "--dir" "")))
     (if (fx>= rank 0)
-      (worker! rt-bin rank (number (option args "--port" "0") 1024 65535) (option args "--weights" "")
-               (load-prompts (option args "--prompts" "") only) cfg dir skip-base)
+      (worker! rt-bin rank (number (bmc/option args "--port" "0") 1024 65535) (bmc/option args "--weights" "")
+               (load-prompts (bmc/option args "--prompts" "") only) cfg dir skip-base)
       (let* ((port (fx+ 21000 (fxmod (sys-time-ns) 9000)))
              (scratch (cat "/tmp/llama3-spec-bench-" (str (fxand (sys-time-ns) 1073741823))))
-             (n (length (load-prompts (option args "--prompts" "") only)))
+             (n (length (load-prompts (bmc/option args "--prompts" "") only)))
              (_mk (sh/mkdir-p scratch))
              (ok (collect! (spawn! (car (sys-argv)) (append args (list "--port" (str port) "--dir" scratch)) 0 nil) nil))
              (bad (if ok (check-prompts scratch 0 n skip-base 0) 1)))

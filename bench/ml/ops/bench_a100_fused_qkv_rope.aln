@@ -1,10 +1,10 @@
 ;;; bench/ml/ops/bench_a100_fused_qkv_rope.aln -- Reproducible A100 benchmark for ml.cuda_fused_qkv_rope
 ;;; (Fused Packed QKV Split + QK-RMSNorm + GQA/MQA/MHA RoPE + HND Transpose + 0-Atomic dw).
 
-(import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.cuda_fused_qkv_rope :as fqr)
+(import bench_ml_ops_common :as bmc)
 
 (def- unwrap ((who str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat who ": " (format-sexp r)))))
@@ -14,17 +14,6 @@
     ((null args) defv)
     ((and (equal (car args) key) (not (null (cdr args)))) (car (cdr args)))
     (t (arg-get (cdr args) key defv))))
-
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0) (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err) ra
-          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
 
 (def- fill-dt! ((sess any) (dt sym) (n i64) (val f64)) -> i64 (!io !fs !net !exec !try)
   (let ((hf (unwrap "up" (rt/rt-fill sess 'f32 n val))))
@@ -64,11 +53,11 @@
          (tc0 (sys-time-ns))
          (ph (if is-tr
                (unwrap "ct" (fqr/fqr-train-plan-compile!
-                              (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                              (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx))
                               (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
                               cfg refs (len ks)))
                (unwrap "cf" (fqr/fqr-fwd-plan-compile!
-                              (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                              (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx))
                               (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
                               cfg refs (len ks) nil))))
          (tc1 (sys-time-ns))

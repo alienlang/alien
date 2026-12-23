@@ -30,7 +30,11 @@ import sys
 import time
 import warnings
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import format_compact_json, write_compact_json
 
 
 def _pin_threads_from_argv() -> None:
@@ -966,11 +970,9 @@ def main() -> int:
 
     if args.json:
         os.makedirs(os.path.dirname(os.path.abspath(args.json)), exist_ok=True)
-        with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-            fh.write("\n")
+        write_compact_json(args.json, payload)
 
-    print(json.dumps(payload, indent=2))
+    print(format_compact_json(payload), end="")
     return 0
 
 

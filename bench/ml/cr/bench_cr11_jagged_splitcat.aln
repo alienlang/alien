@@ -18,8 +18,8 @@
 (import ml.cuda_split_cat_fused :as sc)
 (import ml.cuda_jagged_bmm :as jb)
 (import ml.gpu_ir :as ir)
-(import sh :as sh)
 (import str :as s)
+(import bench_ml_cr_common :as bmc)
 
 ;; Unwraps (ok . v) or raises with a labeled error.
 (def- ok ((label str) (r any)) -> any
@@ -221,17 +221,9 @@
     (free-all! gpu (list h-oj h-op h-j h-d h-b h-o h-oo))
     t))
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Main entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((bin (resolve-daemon!))
+  (let* ((bin (bmc/resolve-daemon! "bench_cr11_jagged_splitcat"))
          (gpu (ok "cuda daemon" (rt/rt-start bin "cuda"))))
     (print "=== CR11-W6 A100 GPU 0 Benchmark: Fused Split/Cat & Packed CSR Jagged BMM ===")
     (print "-- Fused Split/Cat (L2-resident < 64 MiB RW vs HBM-streaming >= 64 MiB RW) --")

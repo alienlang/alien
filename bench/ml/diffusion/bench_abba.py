@@ -23,9 +23,13 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 
 # ---------------------------------------------------------------------------
@@ -439,7 +443,7 @@ def measure_w5_cold_start_and_footprint(cli: str, dit_dir: str) -> Dict[str, Any
         raise RuntimeError(f"W5 ldd failed to resolve libcudart/libcublasLt: {alien_cuda_resolved}")
     alien_with_cuda_bytes = alien_no_cuda_bytes + alien_cuda_libs_bytes
 
-    # Package-closure + CUDA-import-probe inventory (Design §8.3 W5 View A & View B):
+    # Package-closure + CUDA-import-probe inventory (Design Section 8.3 W5 View A & View B):
     # View A: Python interpreter + libpython + resolved transitive non-CUDA Python packages (markers evaluated)
     # View B: View A + unique inode-deduplicated CUDA toolkit .so files mapped in /proc/self/maps of the probe
     pt_footprint_script = (
@@ -772,8 +776,7 @@ def main() -> int:
         results["w5_cold_start_and_footprint"] = measure_w5_cold_start_and_footprint(args.cli, args.dit_dir)
         print(f"\n=== W5 Cold-Start & Footprint ===\n  {results['w5_cold_start_and_footprint']}", flush=True)
 
-    with open(args.out_json, "w") as f:
-        json.dump(results, f, indent=2)
+    write_compact_json(args.out_json, results)
     print(f"\n[OK] Wrote True A-B-B-A Gate B results -> {args.out_json}")
     return 0
 

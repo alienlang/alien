@@ -50,7 +50,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _bench_common import bytes_to_unicode as _bytes_to_unicode
+from _bench_common import bytes_to_unicode as _bytes_to_unicode, write_compact_json
 
 
 class ClipBpeTokenizer:
@@ -605,8 +605,7 @@ def run_bench(clip_dir, dino_dir, dtype_str, out_json):
         torch.cuda.empty_cache()
 
     if out_json:
-        with open(out_json, "w") as f:
-            json.dump(results, f, indent=2)
+        write_compact_json(out_json, results)
     print("PT_BENCH_OK")
 
 
