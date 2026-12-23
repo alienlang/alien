@@ -708,31 +708,20 @@
            (s24 (sb-ext s23 "am_rt_const_str" t)))
       (sb-finish (STUB-CSTR) s24)))
 
-  ;; -35: __a64_mk_kvec(x1=kidx) -> loads (x1=elems_ptr, x2=count) from u32 elem-offset kvec_tab and jumps to STUB-MK-VEC.
-  (def- build-mk-kvec () -> StubChunk
-    (let* ((s0 (sb-new))
+  ;; Shared body of -35 __a64_mk_kvec(x1=kidx) and -36 __a64_mk_kstruct(x1=type_tag, x2=kidx): loads
+  ;; (x[ki]=elems_ptr, x[ki+1]=count) from the u32 elem-offset kvec_tab and jumps to target (STUB-MK-VEC/-STRUCT).
+  (def- build-mk-kconst ((id i64) (ki i64) (target i64)) -> StubChunk
+    (let* ((kn (fx+ ki 1))
+           (s0 (sb-new))
            (s1 (sb-data-reloc s0 (enc/ins-adrp0 9) (SRAdrpKvecTab)))
            (s2 (sb-data-reloc s1 (enc/ins-add-imm 9 9 0) (SRAddKvecTab)))
-           (s3 (sb-w s2 (enc/ins-add-lsl 9 9 1 2))) ; &kvec_tab[kidx]
-           (s4 (sb-w s3 (enc/ins-ldp-w 9 2 9 0))) ; w9=elem_off[i], w2=elem_off[i+1]
-           (s5 (sb-w s4 (enc/ins-sub-w-reg 2 2 9))) ; x2 = count
-           (s6 (sb-data-reloc s5 (enc/ins-adrp0 1) (SRAdrpKvecBlob)))
-           (s7 (sb-data-reloc s6 (enc/ins-add-imm 1 1 0) (SRAddKvecBlob)))
-           (s8 (sb-w s7 (enc/ins-add-lsl 1 1 9 3)))) ; x1 = &kvec_blob[elem_off[i] * 8]
-      (sb-finish (STUB-MK-KVEC) (sb-stub-call s8 (STUB-MK-VEC) t))))
-
-  ;; -36: __a64_mk_kstruct(x1=type_tag, x2=kidx) -> loads (x2=fields_ptr, x3=count) and jumps to STUB-MK-STRUCT.
-  (def- build-mk-kstruct () -> StubChunk
-    (let* ((s0 (sb-new))
-           (s1 (sb-data-reloc s0 (enc/ins-adrp0 9) (SRAdrpKvecTab)))
-           (s2 (sb-data-reloc s1 (enc/ins-add-imm 9 9 0) (SRAddKvecTab)))
-           (s3 (sb-w s2 (enc/ins-add-lsl 9 9 2 2))) ; &kvec_tab[kidx]
-           (s4 (sb-w s3 (enc/ins-ldp-w 9 3 9 0))) ; w9=elem_off[i], w3=elem_off[i+1]
-           (s5 (sb-w s4 (enc/ins-sub-w-reg 3 3 9))) ; x3 = count
-           (s6 (sb-data-reloc s5 (enc/ins-adrp0 2) (SRAdrpKvecBlob)))
-           (s7 (sb-data-reloc s6 (enc/ins-add-imm 2 2 0) (SRAddKvecBlob)))
-           (s8 (sb-w s7 (enc/ins-add-lsl 2 2 9 3)))) ; x2 = &kvec_blob[elem_off[i] * 8]
-      (sb-finish (STUB-MK-KSTRUCT) (sb-stub-call s8 (STUB-MK-STRUCT) t))))
+           (s3 (sb-w s2 (enc/ins-add-lsl 9 9 ki 2))) ; &kvec_tab[kidx]
+           (s4 (sb-w s3 (enc/ins-ldp-w 9 kn 9 0))) ; w9=elem_off[i], w[kn]=elem_off[i+1]
+           (s5 (sb-w s4 (enc/ins-sub-w-reg kn kn 9))) ; x[kn] = count
+           (s6 (sb-data-reloc s5 (enc/ins-adrp0 ki) (SRAdrpKvecBlob)))
+           (s7 (sb-data-reloc s6 (enc/ins-add-imm ki ki 0) (SRAddKvecBlob)))
+           (s8 (sb-w s7 (enc/ins-add-lsl ki ki 9 3)))) ; x[ki] = &kvec_blob[elem_off[i] * 8]
+      (sb-finish id (sb-stub-call s8 target t))))
 
   ;; -9: __a64_mk_vnode(x1=args_ptr, x2=argc) -> x0=AM_TAG_VNODE.
   ;; Leaf fast path for argc in 2..6 where optional args[2..argc-1] are all AM_NIL (1)
@@ -1559,8 +1548,8 @@
       ((= id (STUB-STRUCT-TAG-OF)) (build-struct-tag-of))
       ((= id (STUB-STRUCT-PRED)) (build-struct-pred))
       ((= id (STUB-FREEZE)) (build-freeze))
-      ((= id (STUB-MK-KVEC)) (build-mk-kvec))
-      ((= id (STUB-MK-KSTRUCT)) (build-mk-kstruct))
+      ((= id (STUB-MK-KVEC)) (build-mk-kconst id 1 (STUB-MK-VEC)))
+      ((= id (STUB-MK-KSTRUCT)) (build-mk-kconst id 2 (STUB-MK-STRUCT)))
       ((= id (STUB-SPACES-SLOW)) (build-spaces-slow))
       (t (build-vec-set))))
 

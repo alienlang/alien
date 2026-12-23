@@ -5,7 +5,8 @@
   (export
     wasm-adm-open wasm-adm-exec wasm-adm-read-response wasm-adm-close
     r1-adm-open r1-adm-step r1-adm-read r1-adm-exec-into r1-adm-exec-into-open r1-adm-exec-into-fast r1-adm-get-pk r1-adm-range-pk
-    r1-adm-get-pk-v2 r1-adm-range-pk-v2 r1-adm-get-pk-arena r1-adm-range-pk-arena r1-adm-close)
+    r1-adm-get-pk-v2 r1-adm-range-pk-v2 r1-adm-get-pk-arena r1-adm-range-pk-arena r1-adm-close
+    r1-vp-err r1-take-idle)
 
   (import result :as res)
   (import db_mobile.proto :as pr)
@@ -78,7 +79,7 @@
       (if (fx> h 0) h (sl/ADM-ABI-ERR-FULL))))
 
   ;; Map ffi-handle-valid-p status code to ABI error code (0 means valid).
-  (def- r1-vp-err ((vp i64)) -> i64
+  (def r1-vp-err ((vp i64)) -> i64
     (cond
       ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
       ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
@@ -98,7 +99,7 @@
             (t (values slot 0)))))))
 
   ;; Take an idle R1 slot exclusively (putting back if pending or poisoning if poisoned).
-  (def- (r1-take-idle s) ((h i64)) -> (values (? (sl/FfiSlot s)) i64) !ffi
+  (def (r1-take-idle s) ((h i64)) -> (values (? (sl/FfiSlot s)) i64) !ffi
     (let ((slot (ffi-handle-take h)))
       (if (null slot)
         (values nil (sl/ADM-ABI-ERR-BUSY))
