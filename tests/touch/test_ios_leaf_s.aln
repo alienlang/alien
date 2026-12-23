@@ -12,6 +12,7 @@
 ;;; Wave 11H+ driver parts in tests/touch/ios_uikit_leaf_s_fixtures.aln and an SF Symbol table / cache scan.
 ;;; Wave 12M: LazyList window plan (TOUCH 4.2 surface + coverage), frame geometry, transform operands, anim-tick
 ;;; has-bit drops and host-owned scroll-sample / display-link state, pinned to the real am_lazy_* helpers.
+;;; Wave 12Q: view slot (fg / tint / restore / font targets), child z counts and the header-owning AMEF cursor.
 
 (import sh :as sh)
 (import str :as s)
@@ -61,7 +62,7 @@
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
         "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op"))
 
-;; Return the 44 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 45 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
@@ -75,7 +76,7 @@
         "am_uikit_s_press_plan" "am_uikit_s_gesture_bind" "am_uikit_s_gesture_fire" "am_uikit_s_list_state"
         "am_uikit_s_z_place" "am_uikit_s_text_state" "am_uikit_s_photo_next"
         "am_uikit_s_sf_symbol" "am_uikit_s_nav_anim" "am_uikit_s_frame_geom" "am_uikit_s_xform"
-        "am_uikit_s_list_window"))
+        "am_uikit_s_list_window" "am_uikit_s_view_slot"))
 
 ;; Map `nm` to its index in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
@@ -1506,12 +1507,13 @@
     "      ef[pos + 6] = (uint8_t)pl; ef[pos + 7] = (uint8_t)(pl >> 8);\n"
     "      pos += 8U + (pl % 20U);\n"
     "    }\n"
-    "    uint32_t count = (uint32_t)(rnd() % 12U);\n"
+    "    uint32_t count = (rnd() & 7U) == 0U ? (uint32_t)rnd() : (uint32_t)(rnd() % 12U), epoch = (uint32_t)rnd();\n"
+    "    for (int k = 0; k < 4; k++) ef[8 + k] = (uint8_t)(epoch >> (8 * k));\n"
+    "    for (int k = 0; k < 4; k++) ef[12 + k] = (uint8_t)(count >> (8 * k));\n"
     "    int nw = ref_amef(ef, len, count, want, 160), ng = 0;\n"
-    "    int64_t ec[5] = {16, 0, 0, 0, 0};\n"
-    "    for (uint32_t r = 0; r < count; ++r) {\n"
-    "      int64_t er = am_uikit_s_amef_next(ef, (int64_t)len, ec);\n"
-    "      if (er < 0) break;\n"
+    "    int64_t ec[7] = {0, 0, 0, 0, 0, 0, 0}, er;\n"
+    "    while ((er = am_uikit_s_amef_next(ef, (int64_t)len, ec)) >= 0) {\n"
+    "      CHK(len >= 16 && ec[6] == (int64_t)epoch, 37);\n"
     "      if (er == 0) continue;\n"
     "      CHK(ng + 4 <= 160, 37);\n"
     "      got[ng] = ec[1]; got[ng + 1] = ec[2]; got[ng + 2] = ec[3]; got[ng + 3] = ec[4];\n"
@@ -1651,7 +1653,7 @@
   (cat
     "    CHK(ng == nw && (nw == 0 || memcmp(want, got, (size_t)nw * sizeof(int64_t)) == 0), 38);\n"
     "  }\n"
-    "  int64_t bad[5] = {-1, 0, 0, 0, 0};\n"
+    "  int64_t bad[7] = {-1, 0, 0, 0, 0, 9, 0};\n"
     "  CHK(am_uikit_s_amef_next(ef, 64, bad) == -1 && am_uikit_s_amef_next(ef, 64, NULL) == -1, 39);\n"
     "  bad[0] = 16;\n"
     "  CHK(am_uikit_s_amef_next(NULL, 64, bad) == -1 && am_uikit_s_amef_next(ef, 20, bad) == -1, 391);\n"
@@ -1737,13 +1739,14 @@
     "  if (r == 0) r = t_w11q(BYTE_ITERS);\n"
     "  if (r == 0) r = t_w12a(BYTE_ITERS);\n"
     "  if (r == 0) r = t_w12m(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_w12q(BYTE_ITERS);\n"
     "  if (r != 0) return r;\n"
     "#ifdef HAVE_FMA_REF\n"
     "  out_s(\"[INFO] uikit_leaf_s rgba_dark: FMA-contracted luma differs on \");\n"
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (44 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (45 leaves vs exact replaced ObjC/C math)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1831,7 +1834,7 @@
   (if (null protos) miss
     (missing-norm-protos (cdr protos) hdr-norm (if (s/contains hdr-norm (norm-c (car protos))) miss (fx+ miss 1)))))
 
-;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 44 hidden.
+;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 45 hidden.
 (def- uikit-target-loop ((alien str) (src str) (wd str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     0
@@ -1853,7 +1856,7 @@
         (t
          (progn
            (print (cat "[OK] test_ios_leaf_s uikit target " tgt " (" (str (len (read-file obj)))
-                       " B, --allow-fp-simd --verify-ir, 0 UND, 44 hidden, header parity)"))
+                       " B, --allow-fp-simd --verify-ir, 0 UND, 45 hidden, header parity)"))
            (uikit-target-loop alien src wd (cdr xs))))))))
 
 ;; Emitted am_uikit_s_* prototypes == am_ios_leaf_s.h (wrap-insensitive) and redeclare cleanly under C99/C11/C++20.
@@ -1875,13 +1878,13 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (fx= (len protos) 44))
-       (progn (print-err (cat "[FAIL] uikit header: expected 44 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
+      ((not (fx= (len protos) 45))
+       (progn (print-err (cat "[FAIL] uikit header: expected 45 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] uikit header: " (str miss) " prototype(s) missing from am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] uikit header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (44 prototypes, C99/C11"
+      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (45 prototypes, C99/C11"
                             (if (null cxx) ")" "/C++20)")))
                 0)))))
 
@@ -1889,10 +1892,10 @@
 (def- uikit-drv-src ((prelude str)) -> str
   (cat prelude (uikit-drv-ref-1) (uikit-drv-ref-2) (uikit-drv-ref-3) (uikit-drv-ref-4) (ufx/uikit-drv-ref-5)
        (ufx/uikit-drv-ref-6) (ufx/uikit-drv-ref-7) (ufx/uikit-drv-ref-8) (ufx/uikit-drv-ref-9) (ufx/uikit-drv-ref-10)
-       (ufx/uikit-drv-ref-11)
+       (ufx/uikit-drv-ref-11) (ufx/uikit-drv-ref-12)
        (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (ufx/uikit-drv-chk-5)
        (ufx/uikit-drv-chk-6) (ufx/uikit-drv-chk-7) (ufx/uikit-drv-chk-8) (ufx/uikit-drv-chk-9) (ufx/uikit-drv-chk-10)
-       (ufx/uikit-drv-chk-11)))
+       (ufx/uikit-drv-chk-11) (ufx/uikit-drv-chk-12)))
 
 ;; Build `cmd`, run `run`, require the driver [PASS] line; 0 ok, -1 fail. Prints driver [INFO] lines.
 (def- uikit-build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
@@ -1937,8 +1940,9 @@
                                    (list vg "-q" "--error-exitcode=99" "--leak-check=full" b-vg))))))
     (if (or (fx< r1 0) (fx< r2 0) (fx< r3 0)) -1 (fx+ r2 r3))))
 
-;; Wave 11Q / 12A / 12M mutants (one rewrite per migrated decision of am_uikit_leaf_s.aln): label, the exact parity
-;; check id that must kill it, old and new source text. Each must still compile yet fail parity with exactly that id.
+;; Wave 11Q / 12A / 12M / 12Q mutants (one rewrite per migrated decision of am_uikit_leaf_s.aln): label, the exact
+;; parity check id that must kill it, old and new source text. Each must still compile yet fail parity with exactly
+;; that id.
 (def- uikit-mutant-specs () -> (list (vec str))
   (list (vec "gesture_bind long-press movement" "160" "(ptr-put-f64! out 2 8.0)" "(ptr-put-f64! out 2 9.0)")
         (vec "gesture_fire pan cancel velocity" "4"
@@ -1968,7 +1972,14 @@
         (vec "xform degrees to radians" "236" "(f64/ 3.141592653589793 180.0)" "(f64/ 3.141592653589793 181.0)")
         (vec "prop_state op 4 hero drops both" "241" "((= p 4) 144)" "((= p 4) 128)")
         (vec "anim_dt_us last timestamp" "7" "(ptr-put-f64! last 0 ts)" "(ptr-put-f64! last 0 l)")
-        (vec "scroll_sample u32 epoch" "114" "(e i64 (bit-and ep 4294967295))" "(e i64 ep)")))
+        (vec "scroll_sample u32 epoch" "114" "(e i64 (bit-and ep 4294967295))" "(e i64 ep)")
+        (vec "view_slot tint non-icon image" "251" "((= mode 2) 5)" "((= mode 1) 5)")
+        (vec "view_slot button title" "250" "((= k 5) (return 1))" "((= k 5) (return 2))")
+        (vec "view_slot text field font" "253" "(if (or (= mode 0) (= mode 3)) 3 0)" "(if (= mode 0) 3 0)")
+        (vec "view_slot bad mode" "254" "(> mode 3)" "(> mode 4)")
+        (vec "amef_next record count" "38" "(ptr-put-i64! cur 5 (- (ptr-load-i64 cur 5) 1))"
+             "(ptr-put-i64! cur 5 (- (ptr-load-i64 cur 5) 0))")
+        (vec "amef_next header epoch" "37" "(call-leaf am_uikit_rd_u32 b 8)" "(call-leaf am_uikit_rd_u32 b 4)")))
 
 ;; Rewrite `old` (exactly once in src) to `new`, rebuild the host leaf and relink the prebuilt parity driver object:
 ;; returns 0 when mutant-killed-p accepts the raw sys-exec result for the spec's check id, -1 when it survives or
@@ -2343,7 +2354,7 @@
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
-                                " am_uikit_leaf_s 7 targets, 44 hidden, AMC + SF header scans,"
+                                " am_uikit_leaf_s 7 targets, 45 hidden, AMC + SF header scans,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (12 target builds verified; see [SKIP] lines above)")
