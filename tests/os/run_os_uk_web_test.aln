@@ -411,7 +411,12 @@
          (check-pal-recycled-zero work)
          (check-zc-uaf-unit work)
          (check-bcfg-width-unit work)
-         (check-vmm-leaves-unit work))))
+         (check-vmm-leaves-unit work)
+         (check-vhost-plans-unit work)
+         (check-prefault-partition-unit work)
+         (check-flat-layout-rejects-spsc-unit work)
+         (check-spsc-stale-slot-unit work)
+         (check-multidev-fairness-unit work))))
 
 ;; Host-linked unit test of the AlienOS PAL page allocator (uk_os.o): recycled pages (whole, partial-middle and
 ;; multi-page) come back strictly zeroed after being dirtied and freed, while a virgin page above the fresh
@@ -484,6 +489,21 @@
          (bf (cat work "/" name))
          (_w (write-file sf src))
          (c (sh/exec-timeout 60 nil (list "build/alien" "--target" "x86-64-linux" "--out-obj" of "--file" sf) nil))
+         (l (if (= (at c 0) 0)
+              (sh/exec-timeout 60 nil (append (list (sh/which "gcc") "-no-pie" of) (append objs (list "-lpthread" "-lm" "-o" bf))) nil)
+              c))
+         (r (if (= (at l 0) 0) (sh/exec-timeout 30 nil (list bf) nil) l)))
+    (list c l r)))
+
+;; Compiles `src` importing the production `uk_alienweb.aln` + `lib/` modules and links it with `objs` (e.g. `uk_os.o`).
+(def- host-unit-app ((work str) (name str) (src str) (objs (list str))) -> list (!fs-ro !fs !exec !io)
+  (let* ((sf (cat work "/" name ".aln"))
+         (of (cat work "/" name ".o"))
+         (bf (cat work "/" name))
+         (_w (write-file sf src))
+         (c (sh/exec-timeout 120 nil (list "build/alien" "--target" "x86-64-linux" "--strict-types"
+                                           "--lib-dir" "lib" "--lib-dir" (cat work "/app")
+                                           "--out-obj" of "--file" sf) nil))
          (l (if (= (at c 0) 0)
               (sh/exec-timeout 60 nil (append (list (sh/which "gcc") "-no-pie" of) (append objs (list "-lpthread" "-lm" "-o" bf))) nil)
               c))
@@ -707,7 +727,7 @@
            "(extern-c boot-params \"vmm_write_boot_params\" ((bp i64) (bl i64) (cli i64) (cl i64) (k i64) (seed i64) (khz i64) (q i64) (df i64)) -> i64)\n"
            "(extern-c mmio-exit \"vmm_mmio_exit\" ((vr i64) (vl i64) (bp i64) (bl i64) (d i64) (dl i64) (off i64) (w i64) (df i64) (ml i64) (st i64)) -> i64)\n"
            "(extern-c map-attr \"vmm_bpf_map_attr\" ((a i64) (al i64) (max i64)) -> i64)\n"
-           "(extern-c prog-attr \"vmm_bpf_prog_attr\" ((a i64) (al i64) (ins i64) (cnt i64) (lic i64) (log i64) (ls i64)) -> i64)\n"
+           "(extern-c prog-attr \"vmm_bpf_prog_attr\" ((a i64) (al i64) (ins i64) (cnt i64) (lic i64)) -> i64)\n"
            "(extern-c vring-addr \"vmm_vring_addr\" ((a i64) (al i64) (vr i64) (vl i64) (i i64) (base i64)) -> i64)\n"
            "(extern-c tap-queues \"vmm_tap_queues\" ((li i64) (ll i64) (nq i64)) -> i64)\n"
            "(extern-c io-kind \"vmm_io_kind\" ((d i64) (p i64) (s i64) (c i64)) -> i64)\n"
@@ -842,9 +862,9 @@
            "                     (progn (w64 vr 0 15) (fx= (mmio-exit vr 96 bp 4096 d 8 240 1 0 0 1) 0))\n"
            "                     (fx= (r64 vr 0) 15) (fx= (r64 bp 3608) 15))) 46)\n"
            "          ((not (and (fx= (map-attr at 128 65536) 0) (fx= (r64 at 0) (fx+ 2 (fx* 4 4294967296)))\n"
-           "                     (fx= (r64 at 8) (fx+ 8 (fx* 65536 4294967296))) (fx= (prog-attr at 128 4096 68 8192 12288 16384) 0)\n"
+           "                     (fx= (r64 at 8) (fx+ 8 (fx* 65536 4294967296))) (fx= (prog-attr at 128 4096 68 8192) 0)\n"
            "                     (fx= (r64 at 0) (fx+ 1 (fx* 68 4294967296))) (fx= (r64 at 8) 4096) (fx= (r64 at 16) 8192)\n"
-           "                     (fx= (r64 at 24) (fx+ 1 (fx* 16384 4294967296))) (fx= (r64 at 32) 12288) (fx= (r64 at 40) 0))) 47)\n"
+           "                     (fx= (r64 at 24) 0) (fx= (r64 at 32) 0) (fx= (r64 at 40) 0))) 47)\n"
            "          ((not (and (progn (w64 vr 72 4096) (w64 vr 80 8192) (w64 vr 88 12288) (fx= (vring-addr at 128 vr 96 1 65536) 0))\n"
            "                     (fx= (r64 at 0) 1) (fx= (r64 at 8) 69632) (fx= (r64 at 16) 77824) (fx= (r64 at 24) 73728))) 48)\n"
            "          ((not (and (fx= (tap-queues li 48 0) 1) (progn (ffi-write-u8 li 8 1) (fx= (tap-queues li 48 0) 2))\n"
@@ -1036,6 +1056,336 @@
            "          ((not (fx= f 0)) f) (t g))))\n")
       (list (cat work "/uk_vmm_leaves.o")))))
 
+;; Prepare can run with an unattached TAP. Start must reject that sentinel, then snapshot the attached fd for both rings.
+(def- check-vhost-plans-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w6/vhost-plans"
+    (host-unit work "vhost_plans_unit"
+      (cat "(extern-c alloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c prepare \"vmm_plan_vhost_prepare\" ((p i64) (pl i64) (a i64) (al i64) (addr i64) (c i64) (cl i64)\n"
+           "  (f i64) (fl i64) (k i64) (q i64) (m i64)) -> i64)\n"
+           "(extern-c start \"vmm_plan_vhost_start\" ((p i64) (pl i64) (a i64) (al i64) (addr i64) (c i64) (cl i64)\n"
+           "  (r i64) (rl i64) (f i64) (fl i64) (k i64) (q i64) (m i64)) -> i64)\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let ((p (alloc 1 704)) (a (alloc 1 320)) (c (alloc 1 608)) (r (alloc 1 96)) (f (alloc 1 32)))\n"
+           "    (ffi-write-u64 r 0 8) (ffi-write-u64 r 24 4294967328)\n"
+           "    (ffi-write-u64 r 32 4294967552) (ffi-write-u64 r 40 4096) (ffi-write-u64 r 48 8192) (ffi-write-u64 r 56 12288)\n"
+           "    (ffi-write-u64 r 64 4294967552) (ffi-write-u64 r 72 16384) (ffi-write-u64 r 80 20480) (ffi-write-u64 r 88 24576)\n"
+           "    (ffi-write-u64 f 8 4294967295) (ffi-write-u64 c 72 1) (ffi-write-u64 c 544 50)\n"
+           "    (cond ((not (fx= (prepare p 704 a 320 a c 608 f 32 0 0 0) 11)) 1)\n"
+           "          ((not (fx= (ffi-read-i64-fx a 256) 127)) 2)\n"
+           "          ((not (fx= (start p 512 a 128 a c 608 r 96 f 32 0 0 0) -1)) 3)\n"
+           "          ((not (progn (ffi-write-u64 f 8 37) (fx= (start p 512 a 128 a c 608 r 96 f 32 0 0 0) 8))) 4)\n"
+           "          ((not (and (fx= (ffi-read-i64-fx p 208) (fx+ a 56)) (fx= (ffi-read-i64-fx p 464) (fx+ a 120))\n"
+           "                     (fx= (ffi-read-i64-fx a 56) (fxshl 37 32)) (fx= (ffi-read-i64-fx a 120) (fx+ 1 (fxshl 37 32))))) 5)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_vmm_leaves.o")))))
+
+;; Host-linked per-vCPU boot prefault partition unit test (uk_vmm_leaves.o): sweeps ALL 1 <= nv <= 8 and 1 <= nq <= 8
+;; (including all SPSC 1 <= nq < nv <= 8 layouts), http/kv and halt/poll, verifying complete [lo, hi) interval
+;; disjointness across vCPUs, exact range counts (+ 1 + (nv - nq) SPSC ranges when nq < nv), per-vCPU heap shard GPA,
+;; contiguous owned queue block matching vmm_partition_devs, SPSC control/meta + per-worker slab GPA ownership, and
+;; out-of-range vCPU indexes (nv, -1) getting 0 ranges.
+(def- check-prefault-partition-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w6/prefault-per-vcpu-partition"
+    (host-unit work "pf_part_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c pf-list \"vmm_build_prefault_list\"\n"
+           "  ((m i64) (ml i64) (c i64) (cl i64) (v i64) (o i64) (ol i64)) -> i64)\n"
+           ";; Appends (lo = gpa & ~1, hi = lo + sz) pairs of o[i..k) to all[n..); returns new n or -1 on sz <= 0.\n"
+           "(def copy-iv ((o i64) (all i64) (i i64) (k i64) (n i64)) -> i64 !ffi\n"
+           "  (if (fx>= i k) n\n"
+           "    (let ((lo (fxand (ffi-read-i64-fx o (fxshl i 4)) -2))\n"
+           "          (sz (ffi-read-i64-fx o (fx+ (fxshl i 4) 8))))\n"
+           "      (if (fx<= sz 0) -1\n"
+           "        (progn (ffi-write-u64 all (fxshl n 4) lo)\n"
+           "               (ffi-write-u64 all (fx+ (fxshl n 4) 8) (fx+ lo sz))\n"
+           "               (copy-iv o all (fx+ i 1) k (fx+ n 1)))))))\n"
+           ";; True when o[i..k) holds an entry with masked gpa == g and size == sz.\n"
+           "(def has-rng ((o i64) (i i64) (k i64) (g i64) (sz i64)) -> bool !ffi\n"
+           "  (and (fx< i k)\n"
+           "       (or (and (fx= (fxand (ffi-read-i64-fx o (fxshl i 4)) -2) g)\n"
+           "                (or (fx<= sz 0) (fx= (ffi-read-i64-fx o (fx+ (fxshl i 4) 8)) sz)))\n"
+           "           (has-rng o (fx+ i 1) k g sz))))\n"
+           ";; True when o[0..k) contains queue bases for all contiguous queues q in [qlo, qhi).\n"
+           "(def has-qs ((o i64) (k i64) (q i64) (qhi i64)) -> bool !ffi\n"
+           "  (or (fx>= q qhi)\n"
+           "      (and (has-rng o 0 k (fx+ 12582912 (fxshl q 23)) 32768)\n"
+           "           (has-qs o k (fx+ q 1) qhi))))\n"
+           ";; Collects vCPUs v..nv-1 into all[n..), checking heap shard, contiguous queue block, and SPSC ownership.\n"
+           "(def collect ((m i64) (c i64) (o i64) (all i64) (v i64) (nv i64) (nq i64) (n i64)) -> i64 !ffi\n"
+           "  (if (fx>= v nv) n\n"
+           "    (let* ((k (pf-list m 640 c 56 v o 4096))\n"
+           "           (base (fx/ nq nv)) (rem (fxmod nq nv))\n"
+           "           (qlo (fx+ (fx* v base) (if (fx< v rem) v rem)))\n"
+           "           (qhi (fx+ qlo (fx+ base (if (fx< v rem) 1 0))))\n"
+           "           (heap-ok (has-rng o 0 k (fx+ (fx+ 12582912 (fxshl nq 23)) (fxshl v 26)) 0))\n"
+           "           (q-ok (has-qs o k qlo qhi))\n"
+           "           (spsc-ok (cond ((fx>= nq nv) t)\n"
+           "                          ((fx= v 0) (has-rng o 0 k 10489856 8192))\n"
+           "                          ((fx>= v nq) (has-rng o 0 k (fx+ 10551296 (fxshl v 17)) 131072))\n"
+           "                          (t t)))\n"
+           "           (n1 (if (and heap-ok q-ok spsc-ok) (copy-iv o all 0 k n) -1)))\n"
+           "      (if (fx< n1 0) -1 (collect m c o all (fx+ v 1) nv nq n1)))))\n"
+           ";; True when all [lo, hi) intervals in all[0..n) are pairwise disjoint.\n"
+           "(def disjoint ((all i64) (i i64) (j i64) (n i64)) -> bool !ffi\n"
+           "  (cond ((fx>= i n) t)\n"
+           "        ((fx>= j n) (disjoint all (fx+ i 1) (fx+ i 2) n))\n"
+           "        (t (let ((lo1 (ffi-read-i64-fx all (fxshl i 4))) (hi1 (ffi-read-i64-fx all (fx+ (fxshl i 4) 8)))\n"
+           "                 (lo2 (ffi-read-i64-fx all (fxshl j 4))) (hi2 (ffi-read-i64-fx all (fx+ (fxshl j 4) 8))))\n"
+           "             (if (or (fx<= hi1 lo2) (fx<= hi2 lo1)) (disjoint all i (fx+ j 1) n) nil)))))\n"
+           ";; Checks one (nv, nq, app mode | halt << 8) layout; 0 on success.\n"
+           "(def case1 ((m i64) (c i64) (o i64) (all i64) (nv i64) (nq i64) (am i64)) -> i64 !ffi\n"
+           "  (ffi-write-u64 c 0 1) (ffi-write-u64 c 8 nv) (ffi-write-u64 c 16 nq) (ffi-write-u64 c 24 12582912)\n"
+           "  (ffi-write-u64 c 32 0) (ffi-write-u64 c 40 0) (ffi-write-u64 c 48 am)\n"
+           "  (let* ((n (collect m c o all 0 nv nq 0))\n"
+           "         (nc (if (fx= nq 1) 4 2))\n"
+           "         (spsc-ex (if (fx< nq nv) (fx+ 1 (fx- nv nq)) 0))\n"
+           "         (want (fx+ (fx+ (fx+ (fx+ 4 nv) (fx* nq (fx+ 4 nc))) (fx* nv (if (fx= (fxshr am 8) 1) 2 1))) spsc-ex)))\n"
+           "    (cond ((fx< n 0) 1) ((not (fx= n want)) 2) ((not (disjoint all 0 1 n)) 3)\n"
+           "          ((not (fx= (pf-list m 640 c 56 nv o 4096) 0)) 4)\n"
+           "          ((not (fx= (pf-list m 640 c 56 -1 o 4096) 0)) 5)\n"
+           "          (t 0))))\n"
+           ";; Sweeps every (nv, nq) in [1..8] x [1..8] and all 4 (app_mode, halt) combinations.\n"
+           "(def sweep ((m i64) (c i64) (o i64) (all i64) (nv i64) (nq i64) (am i64)) -> i64 !ffi\n"
+           "  (cond ((fx> nv 8) 0)\n"
+           "        ((fx> nq 8) (sweep m c o all (fx+ nv 1) 1 0))\n"
+           "        ((fx> am 257) (sweep m c o all nv (fx+ nq 1) 0))\n"
+           "        (t (let ((r (case1 m c o all nv nq am)))\n"
+           "             (if (fx= r 0) (sweep m c o all nv nq (if (fx= am 1) 256 (fx+ am 1)))\n"
+           "               (fx+ 10 r))))))\n"
+           "(def main () -> i64 (!io !ffi)\n"
+           "  (sweep (c-calloc 1 640) (c-calloc 1 56) (c-calloc 1 4096) (c-calloc 1 16384) 1 1 0))\n")
+      (list (cat work "/uk_vmm_leaves.o")))))
+
+;; Negative unit test for vmm_guest_layout (Item 6 / Astra M1): flat kernels MUST reject nqueues < ncpu (no helper
+;; entry path), while accepting flat nqueues >= ncpu and ELF SPSC layouts (is_elf == 1, nqueues < ncpu).
+(def- check-flat-layout-rejects-spsc-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w6/flat-layout-rejects-spsc"
+    (host-unit work "flat_spsc_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c glay \"vmm_guest_layout\" ((l i64) (ll i64) (c i64) (cl i64) (elf i64) (ksz i64)) -> i64)\n"
+           "(def run-case ((l i64) (c i64) (ncpu i64) (nq i64) (elf i64)) -> i64 !ffi\n"
+           "  (ffi-write-u64 c 8 0) (ffi-write-u64 c 16 1) (ffi-write-u64 c 24 ncpu) (ffi-write-u64 c 32 nq)\n"
+           "  (glay l 56 c 608 elf 4096))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let ((l (c-calloc 1 56)) (c (c-calloc 1 608)))\n"
+           "    (cond ((not (fx= (run-case l c 3 1 0) -1)) 1)\n"
+           "          ((not (fx= (run-case l c 6 2 0) -1)) 2)\n"
+           "          ((not (fx= (run-case l c 2 1 0) -1)) 3)\n"
+           "          ((fx<= (run-case l c 2 2 0) 0) 4)\n"
+           "          ((fx<= (run-case l c 3 1 1) 0) 5)\n"
+           "          ((fx<= (run-case l c 6 2 1) 0) 6)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_vmm_leaves.o")))))
+
+;; Production-linked unit test (`uk_alienweb.aln` + `uk_os.o`) for SPSC ring fullness, `should-halt-p` SPSC
+;; inflight guard, and REAL `uaw/finish-spsc-one` stale-slot re-arming (both pending RX and pending FIN):
+;; (1) aos_spsc_push enforces ring-fullness (K-SPSC-RING = 4) and refuses a 5th push without clobbering slot 0.
+;; (2) Production `uaw/should-halt-p` suppresses halt when `sbusy-any` is true OR any owned helper has an unconsumed
+;;     SPSC job (`req_prod > resp_cons`), and re-enables halt once all jobs are consumed.
+;; (3) gen-1 SPSC submit -> conn_free (gen=2) -> gen-3 conn_new -> busy-skip pops K-H-RDY -> REAL `uaw/finish-spsc-one`
+;;     re-arms pending RX on gen-3 so gen-3 is immediately deliverable (disabling `aos-rdy-set-if-pending` kills test).
+;; (4) Same stale-slot sequence through REAL `uaw/finish-spsc-one` for pending FIN (RXLEN=0, K-FL-PEERFIN=4) on gen-5,
+;;     plus negative check that a freed slot (gen=6) is NOT re-armed.
+(def- check-spsc-stale-slot-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w6/spsc-stale-slot-and-ring-full"
+    (host-unit-app work "spsc_stale_unit"
+      (cat "(import web.h1 :as h1)\n"
+           "(import bench_web_handlers :as bwh)\n"
+           "(import uk_alienweb :as uaw)\n"
+           "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-cfree \"conn_free\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(extern-c k-rset \"rdy_set\" ((q i64) (ql i64) (cid i64)) -> i64)\n"
+           "(extern-c aos-cgen \"aos_tcp_conn_gen\" ((q i64) (ql i64) (cid i64)) -> i64)\n"
+           "(extern-c aos-rpop \"aos_rdy_pop_view_or_flush\" ((q i64) (ql i64) (m i64) (ml i64) (dev i64)) -> i64)\n"
+           "(extern-c aos-spush \"aos_spsc_push\" ((s i64) (sl i64) (w i64) (pg i64) (cid i64) (gen i64) (dev i64)) -> i64)\n"
+           "(extern-c aos-sfin \"aos_spsc_finish\" ((s i64) (sl i64) (w i64) (seq i64) (blen i64)) -> i64)\n"
+           "(extern-c aos-sack \"aos_spsc_cons_ack\" ((s i64) (sl i64) (w i64)) -> i64)\n"
+           "(extern-c aos-smeta \"aos_spsc_meta_load\" ((s i64) (sl i64) (w i64) (seq i64) (fld i64)) -> i64)\n"
+           "(def main () -> i64 (!ffi !try)\n"
+           "  (let* ((q (c-calloc 1 8388608)) (s (c-calloc 1 2097152)) (m (c-calloc 1 4096))\n"
+           "         (opts (h1/default-h1-opts)) (credit (h1/default-h1-credit)) (hh (bwh/html-hdrs))\n"
+           "         ;; 1. SPSC ring fullness guard (4 slots max, 5th returns -1 without clobbering slot 0)\n"
+           "         (p1 (aos-spush s 2097152 1 11 0 1 0)) (p2 (aos-spush s 2097152 1 22 0 1 0))\n"
+           "         (p3 (aos-spush s 2097152 1 33 0 1 0)) (p4 (aos-spush s 2097152 1 44 0 1 0))\n"
+           "         (p5 (aos-spush s 2097152 1 99 0 1 0))\n"
+           "         (m0 (aos-smeta s 2097152 1 0 0))\n"
+           "         (_d0 (progn (aos-sfin s 2097152 1 0 64) (aos-sfin s 2097152 1 1 64)\n"
+           "                     (aos-sfin s 2097152 1 2 64) (aos-sfin s 2097152 1 3 64)\n"
+           "                     (aos-sack s 2097152 1) (aos-sack s 2097152 1)\n"
+           "                     (aos-sack s 2097152 1) (aos-sack s 2097152 1)))\n"
+           "         ;; 2. Production should-halt-p suppresses halt while sbusy or SPSC ring has unconsumed work\n"
+           "         (h-sb (uaw/should-halt-p t nil 0 t t s 2097152 0 1 3))\n"
+           "         (h-idle (uaw/should-halt-p t nil 0 t nil s 2097152 0 1 3))\n"
+           "         ;; Setup single free slot cid=0 on q\n"
+           "         (_q0 (progn (ffi-write-u64 q 48 q) (ffi-write-u64 q 144 1) (ffi-write-u16 q 30720 0)))\n"
+           "         (c1 (k-cnew q 8388608 167772161 40001))\n"
+           "         (g1 (aos-cgen q 8388608 0))\n"
+           "         (_s1 (ffi-write-u64 q (fx+ c1 0) 2))\n"
+           "         (cur1 (h1/web-h1-conn-new 0 0 g1 \"10.0.0.1\" 0 opts))\n"
+           "         ;; Submit SPSC job for gen=1 -> should-halt-p MUST now return nil even when sbusy-any=nil\n"
+           "         (sp1 (aos-spush s 2097152 1 7 0 g1 0))\n"
+           "         (h-inf (uaw/should-halt-p t nil 0 t nil s 2097152 0 1 3))\n"
+           "         (_sf1 (aos-sfin s 2097152 1 4 64))\n"
+           "         ;; Close Conn A (gen=2), open Conn B on cid=0 (gen=3) with pending RX\n"
+           "         (_f1 (k-cfree q 8388608 c1))\n"
+           "         (c3 (k-cnew q 8388608 167772162 40002))\n"
+           "         (g3 (aos-cgen q 8388608 0))\n"
+           "         (_s3 (progn (ffi-write-u64 q (fx+ c3 0) 2) (ffi-write-u64 q (fx+ c3 88) 32) (k-rset q 8388608 0)))\n"
+           "         ;; Busy-skip pops K-H-RDY[0]; second pop sees empty (-1)\n"
+           "         (vp1 (aos-rpop q 8388608 m 4096 0))\n"
+           "         (vp2 (aos-rpop q 8388608 m 4096 0)))\n"
+           "    ;; 3. REAL production finish-spsc-one sees stale gen=1 != active cgen=3 and re-arms pending RX!\n"
+           "    (mv-let (nc1 cr1 lv1 cw1 _fr1) (uaw/finish-spsc-one q s 2097152 0 g1 1 4 64 cur1 hh credit opts 0)\n"
+           "      (let* ((_ak1 (aos-sack s 2097152 1))\n"
+           "             (h-after (uaw/should-halt-p t nil 0 t nil s 2097152 0 1 3))\n"
+           "             (vp3 (aos-rpop q 8388608 m 4096 0))\n"
+           "             ;; 4. Repeat stale-slot sequence through REAL finish-spsc-one for pending FIN (RXLEN=0, PEERFIN=4) on gen=5\n"
+           "             (cur3 (h1/web-h1-conn-new 0 0 g3 \"10.0.0.2\" 0 opts))\n"
+           "             (_f3 (k-cfree q 8388608 c3))\n"
+           "             (c5 (k-cnew q 8388608 167772163 40003))\n"
+           "             (g5 (aos-cgen q 8388608 0))\n"
+           "             (_s5 (progn (ffi-write-u64 q (fx+ c5 0) 2) (ffi-write-u64 q (fx+ c5 88) 0)\n"
+           "                         (ffi-write-u64 q (fx+ c5 120) 4) (k-rset q 8388608 0)))\n"
+           "             (vf1 (aos-rpop q 8388608 m 4096 0))\n"
+           "             (vf2 (aos-rpop q 8388608 m 4096 0)))\n"
+           "        (mv-let (nc2 cr2 lv2 cw2 _fr2) (uaw/finish-spsc-one q s 2097152 0 g3 1 4 64 cur3 hh cr1 opts 0)\n"
+           "          (let* ((vf3 (aos-rpop q 8388608 m 4096 0))\n"
+           "                 ;; 5. Free slot (gen=6): REAL finish-spsc-one must NOT re-arm K-H-RDY\n"
+           "                 (cur5 (h1/web-h1-conn-new 0 0 g5 \"10.0.0.3\" 0 opts))\n"
+           "                 (_f5 (k-cfree q 8388608 c5))\n"
+           "                 (_clr (aos-rpop q 8388608 m 4096 0)))\n"
+           "            (mv-let (_nc3 _cr3 _lv3 _cw3 _fr3) (uaw/finish-spsc-one q s 2097152 0 g5 1 4 64 cur5 hh cr2 opts 0)\n"
+           "              (let ((vf0 (aos-rpop q 8388608 m 4096 0)))\n"
+           "                (cond ((not (and (fx= p1 1) (fx= p2 2) (fx= p3 3) (fx= p4 4) (fx= p5 -1) (fx= m0 11))) 1)\n"
+           "                      ((not (and (not h-sb) h-idle (not h-inf) h-after)) 2)\n"
+           "                      ((not (and (fx= g1 1) (fx= sp1 5) (fx= c3 c1) (fx= g3 3))) 3)\n"
+           "                      ((not (and (null nc1) (not lv1) cw1 (fx>= vp1 0) (fx= vp2 -1) (fx>= vp3 0)\n"
+           "                                 (fx= (fxand vp3 255) 0) (fx= (fxand (fxshr vp3 8) 4095) 32)\n"
+           "                                 (fx= (fxand (fxshr vp3 33) 16777215) 3))) 4)\n"
+           "                      ((not (and (null nc2) (not lv2) cw2 (fx= g5 5) (fx>= vf1 0) (fx= vf2 -1) (fx>= vf3 0)\n"
+           "                                 (fx= (fxand vf3 255) 0) (fx= (fxand (fxshr vf3 32) 1) 1)\n"
+           "                                 (fx= (fxand (fxshr vf3 33) 16777215) 5))) 5)\n"
+           "                      ((not (fx= vf0 -1)) 6)\n"
+           "                      (t 0))))))))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Production-linked unit test (`uk_alienweb.aln` + `uk_os.o`) verifying all Round 3 fairness & halt-safety fixes:
+;; (1) 2,048 non-app RX completions on dev 0 never starve ready dev 1 in `aos_net_poll_any(start_dev=0)`.
+;; (2) Busy-sibling TCP timer progress: with dev 0 continuously saturated (both `>= 0` ready returns AND `-2`
+;;     non-app RX returns, zero idle scans), quiet dev 1's expired `TIME_WAIT` connections (`state=6`) are reclaimed
+;;     (`state -> 0`) by `aos_net_poll_any`'s top-of-loop timer sweep.
+;; (3) REAL production `uaw/rdy-chain-commit` (`MAX-RDY-CHAIN == 64`) + `rdy_pop_view` rotating cursor (`K-H-RDYCUR`):
+;;     65 ready established connections on dev 0 with CIDs `0..63` continuously replenished every step break out at
+;;     64 steps, flush dev 2's deferred TX kick (`K-H-TXDEFER -> 0, K-M-NOTIFY == 1, K-S-KICK == 1`), AND serve
+;;     **CID 64** on the very next turn (raising `MAX-RDY-CHAIN` or removing `K-H-RDYCUR` kills this test).
+;; (4) Halt-mode `K-H-RDY` non-sleep: non-zero `K-H-RDY` returns `1` from `vnet_rings_pending` and returns `0`
+;;     immediately from `aos_idle_halt` (both `ndev=1, cap=0` fast path and `ndev=3` general path) without `x64-hlt`.
+(def- check-multidev-fairness-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w6/multidev-fairness-and-bounded-chain"
+    (host-unit-app work "multidev_fair_unit"
+      (cat "(import uk_alienweb :as uaw)\n"
+           "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-rset \"rdy_set\" ((q i64) (ql i64) (cid i64)) -> i64)\n"
+           "(extern-c k-pend \"vnet_rings_pending\" ((q i64) (ql i64) (nd i64)) -> i64)\n"
+           "(extern-c aos-halt \"aos_idle_halt\" ((q i64) (ql i64) (nd i64)) -> i64)\n"
+           "(extern-c aos-poll \"aos_net_poll_any\" ((q i64) (ql i64) (m i64) (ml i64) (nd i64) (sd i64)) -> i64)\n"
+           "(def init-ring ((qp i64) (i i64)) -> i64 !ffi\n"
+           "  (if (fx>= i 256) 0\n"
+           "    (progn (ffi-write-u64 qp (fx+ 4096 (fxshl i 4)) (fx+ qp (fx+ 65536 (fxshl i 11))))\n"
+           "           (ffi-write-u64 qp (fx+ 4104 (fxshl i 4)) (fxor 2048 (fxshl 2 32)))\n"
+           "           (ffi-write-u16 qp (fx+ 8196 (fxshl i 1)) i)\n"
+           "           (ffi-write-u16 qp (fx+ 30720 (fxshl i 1)) (fx- 255 i))\n"
+           "           (init-ring qp (fx+ i 1)))))\n"
+           "(def fill-ff ((p i64) (o i64) (n i64)) -> i64 !ffi\n"
+           "  (if (fx<= n 0) 0 (progn (ffi-write-u8 p o 255) (fill-ff p (fx+ o 1) (fx- n 1)))))\n"
+           "(def init-dev ((q0 i64) (d i64)) -> i64 !ffi\n"
+           "  (let ((qp (fx+ q0 (fx* d 8388608))))\n"
+           "    (ffi-write-u64 qp 48 qp) (ffi-write-u64 qp 16 0) (ffi-write-u64 qp 88 256)\n"
+           "    (ffi-write-u16 qp 8194 256) (ffi-write-u64 qp 112 256) (ffi-write-u64 qp 144 256)\n"
+           "    (ffi-write-u64 qp 176 1000000000000)\n"
+           "    (fill-ff qp 672 32)\n"
+           "    (init-ring qp 0) 0))\n"
+           ";; Part 1: 2,048 non-app RX completions on dev 0 must never starve ready dev 1.\n"
+           "(def loop-nonapp ((q0 i64) (m0 i64) (it i64)) -> i64 !ffi\n"
+           "  (if (fx>= it 2048) 0\n"
+           "    (let* ((idx (fxand it 255)) (uo (fx+ 12292 (fxshl idx 3)))\n"
+           "           (_u (progn (ffi-write-u64 q0 uo (fxor idx (fxshl 14 32)))\n"
+           "                      (ffi-write-u16 q0 12290 (fxand (fx+ it 1) 65535))\n"
+           "                      (k-rset (fx+ q0 8388608) 8388608 0)))\n"
+           "           (rv (aos-poll q0 16777216 m0 8192 2 0))\n"
+           "           (rxl (ffi-read-i64-fx q0 80)))\n"
+           "      (if (and (fx>= rv 0) (fx= (fxand (fxshr rv 57) 7) 1) (fx= (fxand rv 255) 0)\n"
+           "               (fx= rxl (fxand (fx+ it 1) 65535)))\n"
+           "        (loop-nonapp q0 m0 (fx+ it 1))\n"
+           "        (fx+ 100 it)))))\n"
+           ";; Create `n` established connections (`cid = 0..n-1`) on `qp` and arm all of them in K-H-RDY.\n"
+           "(def mk-conns ((qp i64) (i i64) (n i64)) -> i64 !ffi\n"
+           "  (if (fx>= i n) 0\n"
+           "    (let ((c (k-cnew qp 8388608 (fx+ 167772161 i) (fx+ 40000 i))))\n"
+           "      (ffi-write-u64 qp (fx+ c 0) 2)\n"
+           "      (ffi-write-u64 qp (fx+ c 72) 1460)\n"
+           "      (ffi-write-u64 qp (fx+ c 88) 16)\n"
+           "      (k-rset qp 8388608 i)\n"
+           "      (mk-conns qp (fx+ i 1) n))))\n"
+           ";; Part 3: Drive REAL production `uaw/rdy-chain-commit` while continuously replenishing CIDs 0..63 on dev 0.\n"
+           ";; Must yield (`nv < 0`) at `work == 64` (raising MAX-RDY-CHAIN > 64 fails immediately!).\n"
+           "(def loop-cid64 ((q0 i64) (m0 i64) (v i64) (work i64)) -> i64 !ffi\n"
+           "  (if (fx> work 128) -210\n"
+           "    (let* ((d (fxand (fxshr v 57) 7)) (cid (fxand v 255))\n"
+           "           (_rep (if (and (fx= d 0) (fx< cid 64)) (k-rset q0 8388608 cid) 0))\n"
+           "           (nv (uaw/rdy-chain-commit q0 25165824 m0 12288 3 d cid 0 1 0 work)))\n"
+           "      (if (fx< nv 0) work (loop-cid64 q0 m0 nv (fx+ work 1))))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let* ((q0 (c-calloc 1 25165824)) (m0 (c-calloc 1 12288))\n"
+           "         (_i (progn (init-dev q0 0) (init-dev q0 1) (init-dev q0 2)))\n"
+           "         (q1 (fx+ q0 8388608)) (q2 (fx+ q0 16777216))\n"
+           "         (c1 (k-cnew q1 8388608 167772162 50001))\n"
+           "         (_s1 (progn (ffi-write-u64 q1 (fx+ c1 0) 2) (ffi-write-u64 q1 (fx+ c1 72) 1460)\n"
+           "                     (ffi-write-u64 q1 (fx+ c1 88) 16)))\n"
+           "         (r1 (loop-nonapp q0 m0 0))\n"
+           "         ;; Part 2: Busy-sibling TCP timer progress (dev 0 saturated -> dev 1 expired TIME_WAIT reclaimed)\n"
+           "         (ctw1 (k-cnew q1 8388608 167772163 50002))\n"
+           "         (_tw1 (progn (ffi-write-u64 q1 (fx+ ctw1 0) 6) (ffi-write-u64 q1 (fx+ ctw1 136) 1)\n"
+           "                      (ffi-write-u64 q1 136 0) (ffi-write-u64 q1 176 1)))\n"
+           "         ;; Saturate dev 0 with ready CID 0 (so aos_net_poll_any returns >= 0 immediately on dev 0)\n"
+           "         (_c0all (mk-conns q0 0 65))\n"
+           "         (vtw (aos-poll q0 16777216 m0 8192 2 0))\n"
+           "         (tw1-st (ffi-read-i64-fx q1 (fx+ ctw1 0)))\n"
+           "         (tw1-sc (ffi-read-i64-fx q1 504))\n"
+           "         ;; Part 3: Reset dev 0 RDY bits 0..64 and cursor=0, arm dev 2 TXDEFER, run REAL rdy-chain-commit\n"
+           "         (_r0 (progn (fill-ff q0 1472 8) (ffi-write-u64 q0 1480 1)\n"
+           "                     (ffi-write-u64 q0 1488 0) (ffi-write-u64 q0 1496 0) (ffi-write-u64 q0 1552 0)\n"
+           "                     (ffi-write-u64 q1 1472 0) (ffi-write-u64 q1 1480 0)\n"
+           "                     (ffi-write-u64 q1 176 1000000000000)\n"
+           "                     (ffi-write-u64 q2 712 2) (ffi-write-u64 q2 96 1) (ffi-write-u64 q2 720 1)\n"
+           "                     (ffi-write-u64 m0 (fx+ 8192 80) 0) (ffi-write-u64 q2 376 0)))\n"
+           "         (v0 (aos-poll q0 25165824 m0 12288 3 0))\n"
+           "         (steps (if (fx>= v0 0) (loop-cid64 q0 m0 v0 1) -200))\n"
+           "         ;; Turn 2: outer poll MUST flush dev 2 TXDEFER AND pop CID 64 (not starved by replenished 0..63!)\n"
+           "         (v1 (aos-poll q0 25165824 m0 12288 3 0))\n"
+           "         (td2 (ffi-read-i64-fx q2 720))\n"
+           "         (ntf2 (fxand (ffi-read-i64-fx m0 (fx+ 8192 80)) 4294967295))\n"
+           "         (kck2 (ffi-read-i64-fx q2 376))\n"
+           "         ;; Part 4: Halt-mode K-H-RDY non-sleep (`vnet_rings_pending` == 1 & `aos_idle_halt` returns w/o HLT)\n"
+           "         (qh (c-calloc 1 25165824))\n"
+           "         (p0-1 (k-pend qh 25165824 1)) (p0-3 (k-pend qh 25165824 3))\n"
+           "         (_r1 (ffi-write-u64 qh 1472 1))\n"
+           "         (p1-1 (k-pend qh 25165824 1)) (h1 (aos-halt qh 25165824 1))\n"
+           "         (_r2 (progn (ffi-write-u64 qh 1472 0) (ffi-write-u8 qh (fx+ 16777216 1503) 128)))\n"
+           "         (p1-3 (k-pend qh 25165824 3)) (h3 (aos-halt qh 25165824 3))\n"
+           "         (halts (ffi-read-i64-fx qh 368)))\n"
+           "    (cond ((not (fx= r1 0)) r1)\n"
+           "          ((not (and (fx>= vtw 0) (fx= (fxand (fxshr vtw 57) 7) 0) (fx= tw1-st 0) (fx>= tw1-sc 1))) 201)\n"
+           "          ((not (fx= steps 64)) (if (fx< steps 0) (fx- 0 steps) 202))\n"
+           "          ((not (and (fx>= v1 0) (fx= (fxand (fxshr v1 57) 7) 0) (fx= (fxand v1 255) 64)\n"
+           "                     (fx= td2 0) (fx= ntf2 1) (fx= kck2 1))) 203)\n"
+           "          ((not (and (fx= p0-1 0) (fx= p0-3 0) (fx= p1-1 1) (fx= h1 0) (fx= p1-3 1) (fx= h3 0) (fx= halts 0))) 204)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
 ;; ---------------------------------------------------------------------------------------------------------
 ;; Wave 3 live KVM suites (AlienWeb differential/stress/multi-queue/SIMD/faults/malformed-ELF/TAP-lock).
 
@@ -1096,6 +1446,21 @@
        "  timeout -s KILL 3 \"$VMM\" --kernel \"$F\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
        "    > /dev/null 2>&1; RC=$?; [ \"$RC\" -ne 0 ] && [ \"$RC\" -ne 137 ] && BAD_OK=$((BAD_OK+1)) || R=1; "
        "done; echo \"SEC_BAD_ELF ok=$BAD_OK tot=$BAD_TOT\"; "
+       ;; 2b. M1 regression: multi-queue (--queues 2) bad-tail ELF must fail cleanly and leave tap0 UP
+       "timeout -s KILL 3 \"$VMM\" --kernel \"$WORK/bad_elf_16.bin\" --cpus 2 --queues 2 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "  > /dev/null 2>&1; RC_M1=$?; "
+       "if [ \"$RC_M1\" -ne 0 ] && [ \"$RC_M1\" -ne 137 ] && ip -o link show dev tap0 | grep -q '[,<]UP[,>]'; then "
+       "  echo 'SEC_BAD_ELF_2Q_UP ok=1'; else echo 'SEC_BAD_ELF_2Q_UP ok=0'; R=1; fi; "
+       ;; 2c. M2 regression: initially-DOWN TAP must stay DOWN after rejected bad ELF (both 2q and 1q)
+       "ip link set tap0 down || R=1; "
+       "timeout -s KILL 3 \"$VMM\" --kernel \"$WORK/bad_elf_16.bin\" --cpus 2 --queues 2 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "  > /dev/null 2>&1; RC_D2=$?; "
+       "timeout -s KILL 3 \"$VMM\" --kernel \"$WORK/bad_elf_16.bin\" --cpus 1 --queues 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode halt "
+       "  > /dev/null 2>&1; RC_D1=$?; "
+       "if [ \"$RC_D2\" -ne 0 ] && [ \"$RC_D2\" -ne 137 ] && [ \"$RC_D1\" -ne 0 ] && [ \"$RC_D1\" -ne 137 ] && "
+       "   ! ip -o link show dev tap0 | grep -q '[,<]UP[,>]'; then "
+       "  echo 'SEC_BAD_ELF_DOWN_STAYS_DOWN ok=1'; else echo 'SEC_BAD_ELF_DOWN_STAYS_DOWN ok=0'; R=1; fi; "
+       "ip link set tap0 up || R=1; "
        ;; 3. TAP altname (>15 chars) + concurrent lock exclusion + stray active & disabled queue rejection
        "ip link property add dev tap0 altname verylongtapaltname01 || R=1; "
        "\"$VMM\" --kernel \"$ELF\" --cpus 1 --queues 1 --tap verylongtapaltname01 --ip 10.0.0.22 --port 18080 "
@@ -1278,7 +1643,9 @@
                 (and (s/contains x-out "SEC_FAULT_rodata rc=4") (s/contains x-out "SEC_FAULT_text rc=4")
                      (s/contains x-out "SEC_FAULT_guard rc=4") (s/contains x-out "SEC_FAULT_page0 rc=4"))
                 (string-join (filter-prefix x-ls "SEC_FAULT_") " "))
-         (check "w3/malformed-elf64-rejected" (s/contains x-out "SEC_BAD_ELF ok=16 tot=16")
+         (check "w3/malformed-elf64-rejected"
+                (and (s/contains x-out "SEC_BAD_ELF ok=16 tot=16") (s/contains x-out "SEC_BAD_ELF_2Q_UP ok=1")
+                     (s/contains x-out "SEC_BAD_ELF_DOWN_STAYS_DOWN ok=1"))
                 (string-join (filter-prefix x-ls "SEC_BAD_ELF") " "))
          (check "w3/tap-altname-lock-and-stray-queues"
                 (and (= (at r-sec 1) 0) (s/contains x-out "SEC_ALTNAME_BOOT ok=1")
@@ -1381,7 +1748,113 @@
          (burst-ok "w4/shared-core-halt-spin500-no-kick-deferral" ls "spin500" 0 0)
          (check "w4/udp-burst-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
 
-;; Build everything, run static & unit gates, then run all 9 isolated KVM suites in parallel.
+;; String value of `key=` in a whitespace-separated line, or "" when absent.
+(def- field-str ((line str) (key str)) -> str
+  (let* ((pat (cat " " key "="))
+         (padded (cat " " line))
+         (i (string-find padded pat 0)))
+    (if (< i 0) ""
+      (let* ((b (+ i (len pat)))
+             (e (string-find padded " " b)))
+        (sub padded b (if (< e 0) (len padded) e))))))
+
+;; Shell script for Wave 6 pure-Alien guest-RAM SPSC render-worker parity tests (`3v1q`, `6v2q`, and
+;; `3v1q --mode halt` sequential latency): compares unordered and order-bound W4 checksums against Linux
+;; `bench_web_alien` and verifies zero 2 ms halt-sleep stalls under sequential `3v1q --mode halt` requests.
+(def- aw-spsc-script () -> str
+  (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
+       "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; "
+       "VMM=$1; ELF=$2; LG=$3; LIN=$4; PFX=$5; "
+       "ALIEN_ACR_WORKERS=2 \"$LIN\" -- http 18081 > \"$PFX.lin\" 2>&1 & LP=$!; i=0; "
+       "while ! grep -q READY \"$PFX.lin\" 2>/dev/null; do "
+       "  i=$((i+1)); [ $i -gt 400 ] && { kill $LP 2>/dev/null; echo NO_READY_LIN; exit 8; }; sleep 0.025; done; "
+       "LOADGEN_HOST=127.0.0.1 \"$LG\" w4 18081 8 60 > \"$PFX.lin3.lg\" 2>&1 || R=1; "
+       "LOADGEN_HOST=127.0.0.1 \"$LG\" w4 18081 16 60 > \"$PFX.lin6.lg\" 2>&1 || R=1; "
+       "LOADGEN_HOST=127.0.0.1 \"$LG\" w4 18081 1 30 > \"$PFX.lin3h.lg\" 2>&1 || R=1; "
+       "kill $LP 2>/dev/null; wait $LP 2>/dev/null || true; "
+       "sed 's/^/LG_lin3_/' \"$PFX.lin3.lg\"; sed 's/^/LG_lin6_/' \"$PFX.lin6.lg\"; "
+       "sed 's/^/LG_lin3h_/' \"$PFX.lin3h.lg\"; "
+       "run_spsc() { TAG=$1; C=$2; Q=$3; MD=$4; CL=$5; N=$6; "
+       "  ip neigh flush dev tap0 2>/dev/null || true; "
+       "  \"$VMM\" --kernel \"$ELF\" --cpus \"$C\" --queues \"$Q\" --tap tap0 "
+       "    --ip 10.0.0.22 --port 18080 --mode \"$MD\" --app-mode http > \"$PFX.$TAG\" 2>&1 & VP=$!; i=0; "
+       "  while [ $(grep -o 'UK_READY vcpu=[0-9]*' \"$PFX.$TAG\" 2>/dev/null | sort -u | wc -l) -lt \"$C\" ]; do "
+       "    i=$((i+1)); [ $i -gt 400 ] && { kill $VP; echo NO_READY_$TAG; R=1; return; }; sleep 0.025; done; "
+       "  LOADGEN_HOST=10.0.0.22 \"$LG\" w4 18080 \"$CL\" \"$N\" > \"$PFX.$TAG.lg\" 2>&1 || R=1; "
+       "  kill $VP; wait $VP || R=1; "
+       "  sed \"s/^/SPSC_${TAG}_/\" \"$PFX.$TAG\"; sed \"s/^/LG_${TAG}_/\" \"$PFX.$TAG.lg\"; }; "
+       "run_spsc 3v1q 3 1 poll 8 60; "
+       "run_spsc 6v2q 6 2 poll 16 60; "
+       "run_spsc 3v1qh 3 1 halt 1 30; "
+       "exit $R"))
+
+;; Integer part of a decimal `key=N.M` field in a whitespace-separated line, or -1 if absent/invalid.
+(def- field-us-int ((line str) (key str)) -> i64
+  (let ((fv (field-str line key)))
+    (if (= (len fv) 0) -1
+      (let* ((dot (string-find fv "." 0))
+             (head (if (< dot 0) fv (sub fv 0 dot)))
+             (v (s/parse-uint head)))
+        (if (null v) -1 v)))))
+
+;; True when every line in `ls` has non-negative boot timestamps (no `=-`).
+(def- no-neg-field-p ((ls (list str))) -> bool
+  (or (null ls) (and (not (s/contains (car ls) "=-")) (no-neg-field-p (cdr ls)))))
+
+;; True when every zero-queue helper vCPU (vcpu >= nq) in `rdy` reports 0.0 guest boot phases without reading queue 0.
+(def- helpers-zero-boot-p ((rdy (list str)) (nq i64)) -> bool
+  (or (null rdy)
+      (let* ((ln (car rdy))
+             (v (field-int ln "vcpu")))
+        (and (or (< v nq)
+                 (and (equal (field-str ln "guest_kv_us") "0.0")
+                      (equal (field-str ln "guest_vnet_us") "0.0")
+                      (equal (field-str ln "guest_net_us") "0.0")))
+             (helpers-zero-boot-p (cdr rdy) nq)))))
+
+;; Validates one Wave 6 SPSC live KVM run (`tag`, `ncpu`, `nqueues`) against Linux reference line `ref-tag`.
+;; When `max-p50-us > 0`, additionally asserts `p50_us < max-p50-us` (proving zero 2 ms halt-sleep stalls).
+(def- spsc-ok ((name str) (ls (list str)) (tag str) (ncpu i64) (nq i64) (ref-tag str)
+               (min-http i64) (max-p50-us i64)) -> bool !io
+  (let* ((rdy (filter-s ls (cat "SPSC_" tag "_") "UK_READY "))
+         (st (filter-s ls (cat "SPSC_" tag "_") "UK_STATS "))
+         (hp (filter-s ls (cat "SPSC_" tag "_") "UK_HEAP "))
+         (sp (filter-s ls (cat "SPSC_" tag "_") "UK_SPSC_STATS "))
+         (s-sub (if (null sp) 0 (field-int (car sp) "spsc_sub")))
+         (s-done (if (null sp) 0 (field-int (car sp) "spsc_done")))
+         (s-act (if (null sp) 0 (field-int (car sp) "helpers_active")))
+         (lg (filter-s ls (cat "LG_" tag "_") "mode=w4"))
+         (ref (filter-s ls (cat "LG_" ref-tag "_") "mode=w4"))
+         (c-uk (if (null lg) "" (field-str (car lg) "checksum")))
+         (o-uk (if (null lg) "" (field-str (car lg) "ordered_checksum")))
+         (c-rf (if (null ref) "" (field-str (car ref) "checksum")))
+         (o-rf (if (null ref) "" (field-str (car ref) "ordered_checksum")))
+         (p50 (if (null lg) -1 (field-us-int (car lg) "p50_us")))
+         (lat-ok (or (<= max-p50-us 0) (and (>= p50 0) (< p50 max-p50-us)))))
+    (check name
+           (and (= (length rdy) ncpu) (no-neg-field-p rdy) (helpers-zero-boot-p rdy nq)
+                (dev-ids-p st 0 nq) (vcpu-ids-p hp 0 ncpu)
+                (= (length sp) 1) (> s-sub 0) (= s-done s-sub) (>= s-act 1)
+                (> (len c-uk) 0) (equal c-uk c-rf) (equal o-uk o-rf) lat-ok
+                (= (stat-sum st "retx" 0) 0) (= (stat-sum st "http_bad" 0) 0)
+                (= (stat-sum st "drop_csum" 0) 0) (= (stat-sum st "rst_tx" 0) 0)
+                (= (stat-sum st "tx_full" 0) 0) (= (stat-sum hp "cred_final" 0) 0)
+                (>= (stat-sum st "http" 0) min-http))
+           (cat "rdy=" (str (length rdy)) "/" (str ncpu) " devs=" (str (length st)) "/" (str nq)
+                " spsc=" (str s-sub) "/" (str s-done) " act=" (str s-act) " p50_us=" (str p50)
+                " csum=" c-uk "/" c-rf " ocsum=" o-uk "/" o-rf
+                " retx=" (str (stat-sum st "retx" 0)) " bad=" (str (stat-sum st "http_bad" 0))
+                " http=" (str (stat-sum st "http" 0))))))
+
+;; Validates all three Wave 6 SPSC live KVM W4 tests (`3v1q`, `6v2q`, and `3v1q --mode halt` latency).
+(def- check-w6-spsc ((r any)) -> bool !io
+  (let ((ls (s/split-lines (cat (at r 2) (at r 3)))))
+    (and (spsc-ok "w6/spsc-3v1q-w4" ls "3v1q" 3 1 "lin3" 480 0)
+         (spsc-ok "w6/spsc-6v2q-w4" ls "6v2q" 6 2 "lin6" 960 0)
+         (spsc-ok "w6/spsc-3v1q-halt-w4-latency" ls "3v1qh" 3 1 "lin3h" 30 1000)
+         (check "w6/spsc-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
+
+;; Build everything, run static & unit gates, then run all 10 isolated KVM suites in parallel.
 ;; Hex `--cpu-mask` the bench script's pure-Alien converter prints for CPU list cl: (rc stdout stderr).
 (def- mask-of ((cl str)) -> any (!fs-ro !exec)
   (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/run_uk_web_bench.aln"
@@ -1501,11 +1974,17 @@
                             (vec "w4-burst" (list "unshare" "-n" "/bin/sh" "-c" (aw-burst-script) "sh"
                                                   (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
                                                   (cat work "/loadgen") (cat work "/udp_burst") (cat work "/w4-burst"))
+                                 nil nil 300)
+                            (vec "w6-spsc" (list "unshare" "-n" "/bin/sh" "-c" (aw-spsc-script) "sh"
+                                                 (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                 (cat work "/loadgen") (cat work "/bench_web_alien")
+                                                 (cat work "/w6-spsc"))
                                  nil nil 300)))
-                (rs (sh/run-parallel 9 jobs)))
+                (rs (sh/run-parallel 10 jobs)))
            (and (suites-ok (list (nth 0 rs) (nth 1 rs) (nth 2 rs) (nth 3 rs) (nth 4 rs)) specs)
                 (check-w3-live (nth 5 rs) (nth 6 rs) (nth 7 rs))
-                (check-w4-burst (nth 8 rs)))))))
+                (check-w4-burst (nth 8 rs))
+                (check-w6-spsc (nth 9 rs)))))))
 
 ;; Replace the first numeric literal after `key` (starting at `from`) in JSON text `raw` with `val-s`.
 (def- patch-json-num ((raw str) (from i64) (key str) (val-s str)) -> str
