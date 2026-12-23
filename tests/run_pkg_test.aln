@@ -8288,7 +8288,7 @@
     (run-marker-check repo-dir "wavelet hot kernels -O2 --opt-notes --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib"
             "--file" "tests/wavelet_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-            "wavelet_dwt/dwt8-avx-ca,wavelet_dwt/dwt8-avx-cd,wavelet_dwt/idwt8-avx-even-off,wavelet_dwt/idwt8-avx-odd-off,wavelet_2d/cwt-4s-cmul-2048,wavelet_2d/cwt-4s-q2-2048,wavelet_2d/cwt-4s-t0-q02,wavelet_2d/cwt-4s-t0-q13-re,wavelet_2d/cwt-4s-t0-q13-im,wavelet_2d/cwt-4s-half4-re,wavelet_2d/cwt-4s-half4-im,wavelet_2d/cwt-r4-qre-4096,wavelet_2d/cwt-r4-qim-4096,wavelet_2d/cwt-4s-tw-re,wavelet_2d/cwt-4s-tw-im,wavelet_2d/cwt-4s-tw-strip-1024,wavelet_2d/cwt-mul-band,wavelet_2d/cwt-copy-row,wavelet_2d/row97-pred-int,wavelet_2d/row97-upd-int,wavelet_2d/col97-pred-int,wavelet_2d/col97-upd-int")
+            "wavelet_dwt/dwt8-avx-ca,wavelet_dwt/dwt8-avx-cd,wavelet_dwt/idwt8-avx-even-off,wavelet_dwt/idwt8-avx-odd-off,wavelet_2d/cwt-4s-cmul-2048,wavelet_2d/cwt-4s-cmul13-2048,wavelet_2d/cwt-4s-q2-2048,wavelet_2d/cwt-4s-t0-q02,wavelet_2d/cwt-4s-t0-q13-re,wavelet_2d/cwt-4s-t0-q13-im,wavelet_2d/cwt-4s-half4-re,wavelet_2d/cwt-4s-half4-im,wavelet_2d/cwt-4s-out3-qre-4096,wavelet_2d/cwt-4s-out3-qim-4096,wavelet_2d/cwt-r4-qre-4096,wavelet_2d/cwt-r4-qim-4096,wavelet_2d/cwt-4s-tw-re,wavelet_2d/cwt-4s-tw-im,wavelet_2d/cwt-4s-tw-strip-1024,wavelet_2d/cwt-mul-band,wavelet_2d/cwt-copy-row,wavelet_2d/row97-pred-int,wavelet_2d/row97-upd-int,wavelet_2d/col97-pred-int,wavelet_2d/col97-upd-int")
       nil "0 fallback(s)")
     (run-pure-a64-marker repo-dir alien tmp-dir "wavelet" "tests/wavelet_test.aln"
       (cat (wavelet-digest-marker) " ALL_TESTS_PASSED"))
