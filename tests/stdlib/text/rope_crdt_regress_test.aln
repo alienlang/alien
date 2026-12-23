@@ -10,8 +10,8 @@
 ;;; revision. Prints "ALL_TESTS_PASSED <n> checks ROPECRDT_REGRESS_OK" or "FAIL: <labels>".
 
 (import result :as r)
-(import diff :as df)
-(import merge3 :as m3)
+(import text.diff :as df)
+(import text.merge3 :as m3)
 (import crdt :as cr)
 (import crdt_rga :as rga)
 (import crdt_rga_fast :as rf)

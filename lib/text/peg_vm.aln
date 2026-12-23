@@ -1,15 +1,15 @@
-;;; lib/peg_vm.aln -- Internal to peg: LPEG-style flat-bytecode compiler,
+;;; lib/text/peg_vm.aln -- Internal to text.peg: LPEG-style flat-bytecode compiler,
 ;;; O(1)-native-stack Packrat VM with 2-way associative memoization, Warth et al. (2008)
 ;;; direct/indirect left-recursion seed-growing, two-pass furthest-failure diagnostics,
 ;;; and flat-array iterative O(1)-stack capture-DAG AST materialization.
 ;;;
-;;; 100% pure (`--caps none --strict-types`). Imports `result` and `peg_syntax`.
+;;; 100% pure (`--caps none --strict-types`). Imports `result` and `text.peg_syntax`.
 
-(module peg_vm
+(module text.peg_vm
   (import result :as r)
-  (import peg_syntax :as syn)
-  (import peg_opt :as opt)
-  (import peg_fast :as fast)
+  (import text.peg_syntax :as syn)
+  (import text.peg_opt :as opt)
+  (import text.peg_fast :as fast)
   (export PegGrammar make-peggrammar peggrammar-p
           peggrammar-code peggrammar-sets peggrammar-lits peggrammar-labels
           peggrammar-rule-names peggrammar-rule-pcs peggrammar-rule-lr

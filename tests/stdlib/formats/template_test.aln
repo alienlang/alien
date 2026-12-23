@@ -1,5 +1,5 @@
 ;;; Pure syntax, rendering, escaping and budget regressions for template.
-(import template :as tpl)
+(import text.template :as tpl)
 (import result :as res)
 
 ;; Retains only failing labels in the final report.

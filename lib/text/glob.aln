@@ -1,11 +1,11 @@
-;;; lib/glob.aln -- Pure zero-dependency linear-time glob and .gitignore pathspec engine
+;;; lib/text/glob.aln -- Pure zero-dependency linear-time glob and .gitignore pathspec engine
 ;;; 100% pure (`--caps none --strict-types`), importing only `result`.
 ;;; Implements POSIX/fnmatch + path-aware globs (*, ?, **, [...], POSIX classes, escapes, bounded
 ;;; brace expansion) with O(|pattern| * |path|) worst-case time, O(|path|) fast paths, and exact
 ;;; Git .gitignore semantics (BOM, comments, trailing spaces, negation, dir-only, anchoring, **,
 ;;; path normalization including '..', single-pass hierarchical parent checks, explain, filter).
 
-(module glob
+(module text.glob
   (import result :as res)
   (export GlobOpts make-globopts globopts-p
           globopts-max-pattern-bytes globopts-max-path-bytes globopts-max-rules

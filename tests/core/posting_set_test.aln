@@ -1,10 +1,10 @@
 ;;; tests/core/posting_set_test.aln -- Comprehensive correctness, randomized differential parity,
 ;;; depth-10,000 stack-safety, Sethi-Ullman scratch-bound, ScoreAccum parity, -O1/-O2/GC64K
 ;;; parity, --fail-on-opt-fallback, and Before-vs-After speed + VmHWM peak RSS benchmark suite
-;;; for lib/posting_set.aln and lib/posting_query.aln.
+;;; for lib/text/posting_set.aln and lib/text/posting_query.aln.
 
-(import posting_set :as ps)
-(import posting_query :as pq)
+(import text.posting_set :as ps)
+(import text.posting_query :as pq)
 
 ;; Abort test immediately with a clear diagnostic message.
 (def- fail ((msg str)) -> i64

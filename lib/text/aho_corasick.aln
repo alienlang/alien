@@ -1,10 +1,10 @@
 ;;; Aho-Corasick over raw bytes. Positive-width patterns retain their original IDs, including duplicates.
-(module aho_corasick
+(module text.aho_corasick
   (export AcIndex AcMatch ac-compile ac-compile-with-limits ac-find-all ac-find-leftmost-longest ac-count ac-replace-all
     acmatch-start acmatch-end acmatch-pat-id)
   (import result :as res)
-  (import automata_limits :as lim)
-  (import automata_trie :as tr)
+  (import text.automata_limits :as lim)
+  (import text.automata_trie :as tr)
 
   ;; Half-open byte offsets make a match directly usable as a substring range.
   (struct AcMatch (start i64) (end i64) (pat-id i64))

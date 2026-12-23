@@ -1,7 +1,7 @@
 ;;; lib/dw/multimodal.aln -- Unified Multimodal Lakehouse (Structured + BM25/HNSW + Gorilla TSDB/ASOF)
 ;;; 100% pure (--caps none --strict-types, 0 !dyn):
 ;;;   - DwHybridTable (opaque): fuses structured columnar attributes (id, cat, price, ts) with pure
-;;;     `search` BM25 lexical + AVX2 HNSW vector ANN indices for single-call filtered RRF hybrid
+;;;     `text.search` BM25 lexical + AVX2 HNSW vector ANN indices for single-call filtered RRF hybrid
 ;;;     retrieval and grouped multimodal analytics
 ;;;   - Gorilla TSDB & ASOF Join Bridge: zero-copy bridge between AlienDW columnar vectors and
 ;;;     Gorilla-compressed `tsdb` series (chunk-pruned range scan, downsampling, z-score anomaly
@@ -19,7 +19,7 @@
     dw-tsdb-asof-join-vecs dw-tsdb-asof-agg-range dw-tsdb-anomaly-count)
 
   (import result :as res)
-  (import search :as srch)
+  (import text.search :as srch)
   (import tsdb :as tsdb)
   (import tsdb_index :as tix)
   (import tsdb_gorilla :as tgor)
@@ -119,7 +119,7 @@
                   (ts-c (copy-i64-vec ts (i64-vec-make n 0) 0 n)))
               (res/Ok (make-dwhybridtable n hidx ids-c cat-c pr-c ts-c)))))))))
 
-  ;; Materialize structured columns onto each HybridHit returned by `search`.
+  ;; Materialize structured columns onto each HybridHit returned by `text.search`.
   (def- enrich-hybrid-hits ((ht DwHybridTable) (hits (list srch/HybridHit)) (acc (list DwHybridRow)))
                            -> (list DwHybridRow)
     (if (null hits)
@@ -141,7 +141,7 @@
 
   ;; Execute a single fused structured-predicate + BM25 lexical + HNSW vector hybrid RRF query!
   ;; Validates finite price bounds and pushes `(cat in [cat-lo..cat-hi], price in [p-lo..p-hi], ts in [ts-lo..ts-hi])`
-  ;; directly into both BM25 and HNSW traversal via `search/hybrid-query-opts`.
+  ;; directly into both BM25 and HNSW traversal via `text.search/hybrid-query-opts`.
   (def dw-hybrid-query-structured ((ht DwHybridTable) (text-query str) (qvec f32-vec) (top-k i64)
                                    (cat-lo i64) (cat-hi i64) (price-lo f64) (price-hi f64)
                                    (ts-lo i64) (ts-hi i64) (opts srch/HybridOpts))

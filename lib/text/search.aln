@@ -1,10 +1,10 @@
-;;; lib/search.aln -- Unified Native Hybrid Search Facade combining bm25 (Full-Text) and hnsw (Vector ANN).
+;;; lib/text/search.aln -- Unified Native Hybrid Search Facade combining text.bm25 (Full-Text) and hnsw (Vector ANN).
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero C dependencies, zero raises on untrusted inputs.
 ;;; Supports Reciprocal Rank Fusion (RRF), weighted min-max fusion, weighted z-score fusion,
 ;;; metadata filtering predicates, and single-call hybrid-query.
 
-(module search
+(module text.search
   (export SearchLimits make-searchlimits default-search-limits sanitize-limits
           FusionMode HybridOpts make-hybridopts hybridopts-p
           hybridopts-fusion hybridopts-rrf-k hybridopts-w-lex hybridopts-w-vec
@@ -21,8 +21,8 @@
           rrf-fuse rrf-fuse-weighted minmax-fuse zscore-fuse
           hybrid-query hybrid-query-filter hybrid-query-opts)
   (import result :as res)
-  (import search_limits :as lim)
-  (import bm25 :as bm25)
+  (import text.search_limits :as lim)
+  (import text.bm25 :as bm25)
   (import hnsw :as hnsw)
 
   ;; Re-exported SearchLimits alias.

@@ -25,7 +25,7 @@
           flat-search flat-search-filter flat-search-batch flat-search-batch-par
           hnsw-recall-at-k)
   (import result :as res)
-  (import search_limits :as lim)
+  (import text.search_limits :as lim)
   (import hnsw_core :as core)
   (import hnsw_build :as bld)
 

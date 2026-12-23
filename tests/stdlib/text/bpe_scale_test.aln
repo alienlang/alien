@@ -1,7 +1,7 @@
 ;;; Native timing guards for shared-prefix specials and bounded WordPiece candidates.
 (import bpe :as b)
 (import bpe_pretok :as pre)
-(import wordpiece :as wp)
+(import text.wordpiece :as wp)
 (import result :as res)
 
 ;; Exposes an unexpected error without reporting it as a fast benchmark.

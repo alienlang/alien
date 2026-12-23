@@ -1,5 +1,5 @@
 ;;; Clock-only shell for the exponential partial expansion and truncate copy-budget regressions.
-(import template :as tpl)
+(import text.template :as tpl)
 (import result :as res)
 
 ;; Builds a doubling DAG of partials up to top without materializing its expanded output.

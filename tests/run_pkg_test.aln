@@ -136,14 +136,14 @@
 ;;;         deep-sibling format heap bound (tests/stdlib/formats/toml_mem_test.aln under --gc-stats, PEAK_LIVE <= 128 MiB, -O1/-O2).
 ;;;   graph graph strict zero-capability compile and certificate suite, also AArch64 -O2 under qemu-aarch64.
 ;;;   graph_comm Pure graph analytics oracles, exact SHA-256 parity and 51,200 malformed cases per native heap mode.
-;;;   diff  diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
+;;;   diff  text.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
 ;;;   datetime datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   markdown markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/stdlib/formats/markdown_tight_test.aln), unclosed-fence list item regressions (tests/stdlib/formats/markdown_open_fence_test.aln), block quote and list lazy continuation regressions (tests/stdlib/formats/markdown_lazy_test.aln, also on AArch64), and the 16 MB inline-syntax bound (tests/stdlib/formats/markdown_mem_test.aln).
 ;;;   semver   semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
 ;;;   http1    http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the tiny-chunk and 500k-trailer format heap bounds (tests/stdlib/net/http1_mem_test.aln), and http1_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   csv      csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
-;;;   template template pure auto-escaping Mustache/Handlebars template compiler and renderer (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb timing checks.
-;;;   glob     glob pure anti-ReDoS glob and .gitignore pathspec engine (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and ReDoS/DoS timing checks.
+;;;   template text.template pure auto-escaping Mustache/Handlebars template compiler and renderer (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb timing checks.
+;;;   glob     text.glob pure anti-ReDoS glob and .gitignore pathspec engine (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and ReDoS/DoS timing checks.
 ;;;   cbor     cbor pure RFC 8949 deterministic CBOR and RFC 8742 sequences, AArch64 -O2, 100k round trips, and resource caps.
 ;;;   xml      xml pure XML 1.0 parser, canonical serializer, namespace resolver, and path queries (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 100k-element scale check.
 ;;;   cidr     cidr pure IPv4/IPv6 and persistent routing suite, AArch64 -O2 under qemu-aarch64, and a native LPM scale check.
@@ -268,7 +268,7 @@
 ;;;            60,000 rejection cases in every mode including AArch64, and optional live SciPy assignment parity.
 ;;;   trees    trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
 ;;;   binfmt   {binfmt_wire,elf,dwarf_line,macho,pe,binfmt} zero-caps strict compiles, pure conformance suite (-O1/-O2/GC64K, AArch64 under qemu), crafted hostile-input + mutation fuzz suite (-O1/-O2/GC64K, AArch64 under qemu), R83 symbol-name budget regression and nested-range DWARF lookup timing guard (tests/stdlib/codec/binfmt_r83_lookup_time.aln, < 1 s), and live differential oracle vs GNU readelf/nm/objdump/addr2line (-O1/-O2/GC64K, AArch64 under qemu; [SKIP] without binutils).
-;;;   bpe      bpe, bpe_pretok and wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
+;;;   bpe      bpe, bpe_pretok and text.wordpiece (--strict-types --caps none), AArch64 -O2 under QEMU,
 ;;;            and optional live tiktoken parity in every mode (Python selected through ALIEN_PYTHON_BIN).
 ;;;   audio_rt Pure zero-capability audio_rt compiler, exact binary32/64 evaluator, scheduler, C11 and wasm32 backends, graph/lower, voice allocator, and manifest suites (--strict-types --caps none -O2).
 ;;;   audio    wav, flac, flac_enc and audio: zero-caps strict compile, the pure suite
@@ -297,7 +297,7 @@
 ;;;         per-input bound, bounded peak RSS) in every mode with 20,000 mutants on AArch64 -O2 under qemu-aarch64,
 ;;;         and the bench/tsdb C baseline under AddressSanitizer, LeakSanitizer and UBSan on every workload
 ;;;         (compiler from ALIEN_SANITIZER_CC, else clang, cc or gcc; [SKIP] when none links a sanitizer build).
-;;;   search   bm25, hnsw, and search pure hybrid full-text (Block-Max WAND) + HNSW vector ANN suite:
+;;;   search   text.bm25, hnsw, and text.search pure hybrid full-text (Block-Max WAND) + HNSW vector ANN suite:
 ;;;         zero-caps strict compile checks of all search modules, tests/stdlib/text/search_test.aln (--strict-types --caps none)
 ;;;         in every mode and AArch64 -O2 under qemu-aarch64, the 10,000 x 128d HNSW Recall@10 >= 0.97 gate across
 ;;;         Cosine/IP/L2, and tests/stdlib/text/search_hostile_test.aln (--strict-types --caps io,try, crafted hostile snapshots,
@@ -357,7 +357,7 @@
 ;;;         hostile wire/state fuzz suite (--caps io,fs-ro,try: crafted frames plus 80,000 mutants across all modes
 ;;;         and 20,000 mutants on AArch64 -O2 under qemu-aarch64, 0 raises, < 50 ms each, bounded RSS), and the
 ;;;         bench/raft C baseline under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
-;;;   ropecrdt rope, merge3 and crdt (crdt, crdt_rga, crdt_wire) pure persistent rope, git-grade 3-way merge
+;;;   ropecrdt text.rope, text.merge3 and crdt (crdt, crdt_rga, crdt_wire) pure persistent rope, git-grade 3-way merge
 ;;;         and collaborative CRDTs: zero-caps strict compile checks of every module, the differential and convergence
 ;;;         suite (tests/stdlib/text/rope_crdt_test.aln: 10,000-op rope oracle, 600 merges pinned to git merge-file, 2,000 SEC
 ;;;         runs of 3-5 replicas with permuted, duplicated and partitioned delivery) and the adversarial-review
@@ -395,7 +395,7 @@
 ;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
 ;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
-;;;   peg      peg, peg_syntax and peg_vm pure Packrat PEG parser generator and left-recursive bytecode VM:
+;;;   peg      text.peg, text.peg_syntax and text.peg_vm pure Packrat PEG parser generator and left-recursive bytecode VM:
 ;;;         zero-caps strict compile checks of all 3 modules, pure unit/self-hosting/JSON-oracle/LR/5k-parens suite
 ;;;         (tests/stdlib/text/peg_test.aln, deterministic digest parity across -O1/-O2/GC64K/AArch64), and crafted hostile +
 ;;;         80,000-mutant grammar/input fuzz suite (tests/stdlib/text/peg_hostile_test.aln, 0 raises, bounded RSS, all modes + AArch64).
@@ -2663,11 +2663,11 @@
           (run-marker-check repo-dir "graph aarch64 -O2 (qemu-aarch64)" (list qemu bin "--call" "main") nil marker tally)
           tally)))))
 
-;; Section diff: diff compiles with zero caps, its pure suite in every mode and on AArch64, and the wall-clock
+;; Section diff: text.diff compiles with zero caps, its pure suite in every mode and on AArch64, and the wall-clock
 ;; guard (10000-line files with 100 edits diffed in under 50 ms, adversarial inputs bounded by the limits).
 (def run-diff (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "diff"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "text.diff"))
     (run-modes repo-dir alien "diff --strict-types --caps none" "tests/stdlib/text/diff_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-a64-file repo-dir alien tmp-dir nil "[SKIP] diff aarch64 -O2: qemu-aarch64 not found" "diff_a64" "diff build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/text/diff_test.aln" "diff aarch64 -O2 (qemu-aarch64)" "main" "ALL_TESTS_PASSED")
@@ -2770,17 +2770,17 @@
 ;; Section template: pure suite in every mode plus clock-only partial expansion and truncate copy-budget guards.
 (def run-template ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "template"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "text.template"))
     (run-modes repo-dir alien "template --strict-types --caps none" "tests/stdlib/formats/template_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "template" "tests/stdlib/formats/template_test.aln")
     (run-modes repo-dir alien "template_bomb partial and truncate budgets --strict-types --caps io" "tests/stdlib/formats/template_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "TPL_BOMB_OK" (list 'o1 'o2))))
 
-;; Section glob: zero-caps compile check of glob, pure suite in every mode and on AArch64, and ReDoS timing guard.
+;; Section glob: zero-caps compile check of text.glob, pure suite in every mode and on AArch64, and ReDoS timing guard.
 (def run-glob (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "glob"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "text.glob"))
     (run-modes repo-dir alien "glob --strict-types --caps none" "tests/stdlib/text/glob_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "glob" "tests/stdlib/text/glob_test.aln")
@@ -4232,9 +4232,9 @@
 (def- run-textidx ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-catalog-count repo-dir)
-    (run-pdf-compiles repo-dir alien tmp-dir (list "textidx_sais" "textidx_fm" "textidx_myers"))
-    (run-reject-check repo-dir alien tmp-dir "textidx-private-limits.aln" "textidx_sais hides its raw policy constructor"
-      "(import textidx_sais :as s)\n(def main () (s/make-textidxlimits 33554433 33554433))\n" "not exported")
+    (run-pdf-compiles repo-dir alien tmp-dir (list "text.textidx_sais" "text.textidx_fm" "text.textidx_myers"))
+    (run-reject-check repo-dir alien tmp-dir "textidx-private-limits.aln" "text.textidx_sais hides its raw policy constructor"
+      "(import text.textidx_sais :as s)\n(def main () (s/make-textidxlimits 33554433 33554433))\n" "not exported")
     (transcript-parity repo-dir alien tmp-dir "textidx" "tests/stdlib/text/textidx_test.aln")
     (run-edge-rss repo-dir alien tmp-dir "textidx-edge" "tests/stdlib/text/textidx_edge_test.aln" 'marker "textidx edge build -O2" "[SKIP] textidx edge RSS: GNU time or sh not found" 'sh-dd t nil nil "textidx 57,600 validation trials -O2" "textidx 57,600 validation trials GC64K" "TEXTIDX_EDGE_OK TRIALS=57600 RAISES=0" 1048576 67108864 65536 120)
     (run-pure-a64-marker repo-dir alien tmp-dir "textidx_edge" "tests/stdlib/text/textidx_edge_test.aln"
@@ -5196,27 +5196,27 @@
     (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path name)
           "--bin" (sh/path-join tmp-dir (cat name "_core"))) nil nil tally))
 
-;; Section search: zero-caps strict compile checks of bm25/hnsw/search modules, the pure correctness and
+;; Section search: zero-caps strict compile checks of text.bm25/hnsw/text.search modules, the pure correctness and
 ;; 220-query BMW/HNSW/Hybrid suite in every mode and AArch64, the 10k x 128d Recall@10 >= 0.97 gate, and the
 ;; hostile snapshot/API/mutation fuzz suite in every mode and on AArch64.
 (def run-search ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (search-core-check repo-dir alien tmp-dir "search_limits")
-    (search-core-check repo-dir alien tmp-dir "bm25_tok")
-    (search-core-check repo-dir alien tmp-dir "bm25_core")
-    (search-core-check repo-dir alien tmp-dir "bm25_build")
-    (search-core-check repo-dir alien tmp-dir "bm25_bmw")
-    (search-core-check repo-dir alien tmp-dir "bm25")
+    (search-core-check repo-dir alien tmp-dir "text.search_limits")
+    (search-core-check repo-dir alien tmp-dir "text.bm25_tok")
+    (search-core-check repo-dir alien tmp-dir "text.bm25_core")
+    (search-core-check repo-dir alien tmp-dir "text.bm25_build")
+    (search-core-check repo-dir alien tmp-dir "text.bm25_bmw")
+    (search-core-check repo-dir alien tmp-dir "text.bm25")
     (search-core-check repo-dir alien tmp-dir "hnsw_core")
     (search-core-check repo-dir alien tmp-dir "hnsw_build")
     (search-core-check repo-dir alien tmp-dir "hnsw")
-    (search-core-check repo-dir alien tmp-dir "search")
-    (search-core-check repo-dir alien tmp-dir "posting_set")
-    (search-core-check repo-dir alien tmp-dir "posting_query")
+    (search-core-check repo-dir alien tmp-dir "text.search")
+    (search-core-check repo-dir alien tmp-dir "text.posting_set")
+    (search-core-check repo-dir alien tmp-dir "text.posting_query")
     (run-modes repo-dir alien "search --strict-types --caps none" "tests/stdlib/text/search_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "search" "tests/stdlib/text/search_test.aln")
-    (run-modes repo-dir alien "posting_set + posting_query + ScoreAccum (--strict-types --caps io,fs-ro)"
+    (run-modes repo-dir alien "text.posting_set + text.posting_query + ScoreAccum (--strict-types --caps io,fs-ro)"
       "tests/core/posting_set_test.aln" (list "--strict-types" "--caps" "io,fs-ro") "PASS posting_set_test" (all-modes))
     (run-caps-a64 repo-dir alien tmp-dir "posting_set" "tests/core/posting_set_test.aln" "io,fs-ro")
     (run-modes-call repo-dir alien "search 10k x 128d HNSW Recall@10 >= 0.97 (Cosine/IP/L2)"
@@ -5520,7 +5520,7 @@
 (def run-automata ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-pdf-compiles repo-dir alien tmp-dir
-      (list "automata_limits" "automata_trie" "suffix_array" "fm_index" "aho_corasick" "fst"))
+      (list "text.automata_limits" "text.automata_trie" "text.suffix_array" "text.fm_index" "text.aho_corasick" "text.fst"))
     (run-modes repo-dir alien "automata exact oracles" "tests/stdlib/text/automata_test.aln"
       (list "--strict-types" "--caps" "none") "SA=609 FM=2560 AC=1024 FST=500x5000x3 ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "automata" "tests/stdlib/text/automata_test.aln")
@@ -5539,12 +5539,12 @@
       ((and (fx= (at res 0) 0) (s/contains out "[SKIP]")) (progn (print-skips (skip-lines out)) tally))
       (t (progn (print (cat "[FAIL] " desc)) (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))
 
-;; Section ropecrdt: zero-caps strict compiles of the rope, merge3 and CRDT modules, the pure differential and SEC suite
+;; Section ropecrdt: zero-caps strict compiles of the text.rope, text.merge3 and CRDT modules, the pure differential and SEC suite
 ;; and the adversarial-review regressions in every mode and on AArch64, the hostile + 64,000-decode fuzz suite at -O2
 ;; and GC64K, and the git merge-file oracle.
 (def run-ropecrdt ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "rope" "merge3" "crdt" "crdt_rga" "crdt_wire"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "text.rope" "text.merge3" "crdt" "crdt_rga" "crdt_wire"))
     (run-modes repo-dir alien "rope_crdt rope oracle + git-pinned merges + 2,000 SEC runs --strict-types --caps none"
       "tests/stdlib/text/rope_crdt_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "rope_crdt" "tests/stdlib/text/rope_crdt_test.aln")
@@ -5636,11 +5636,11 @@
     (run-pure-a64 repo-dir alien tmp-dir "macho_checked" "tests/macho_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "macho_checked" "tests/macho_checked_test.aln")))
 
-;; Section peg: zero-caps strict compiles of peg_syntax/peg_vm/peg, deterministic self-hosting/JSON-oracle/LR suite,
+;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_vm/text.peg, deterministic self-hosting/JSON-oracle/LR suite,
 ;; and crafted hostile + 80,000-mutant grammar/input fuzz suite across all modes and AArch64.
 (def run-peg ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "peg_syntax" "peg_vm" "peg"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "text.peg_syntax" "text.peg_vm" "text.peg"))
     (run-modes repo-dir alien "peg --strict-types --caps none" "tests/stdlib/text/peg_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED digest=1573908768876304" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "peg" "tests/stdlib/text/peg_test.aln")

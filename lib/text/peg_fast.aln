@@ -1,16 +1,16 @@
-;;; lib/peg_fast.aln -- Internal to peg: compact L1i-resident self-tail-recursive
+;;; lib/text/peg_fast.aln -- Internal to text.peg: compact L1i-resident self-tail-recursive
 ;;; FastPlan bytecode VM (O(1) stack on Wasm32 --wasm-no-tail-call), 64-bit packed
 ;;; stack/capture buffers, lean 9-param zero-stack self-loop pair/element scanner
 ;;; (0 stk push/pop, 0 VM dispatch on flat values), hybrid scalar/64-byte SIMD byte
 ;;; scanners, jump-target-safe opcode fusion, and zero-cons flat-kpool AST materializer
 ;;; with inline short-leaf interning, single-read 2-leaf container fusion, and direct-LR.
 ;;;
-;;; 100% pure (`--caps none --strict-types`). Imports `result`, `peg_syntax`, and `peg_opt`.
+;;; 100% pure (`--caps none --strict-types`). Imports `result`, `text.peg_syntax`, and `text.peg_opt`.
 
-(module peg_fast
+(module text.peg_fast
   (import result :as r)
-  (import peg_syntax :as syn)
-  (import peg_opt :as opt)
+  (import text.peg_syntax :as syn)
+  (import text.peg_opt :as opt)
   (export FastOut make-fastout fastout-end-pos fastout-cap-len fastout-err-code
           fastout-err-pos fastout-steps-used fastout-cap-log
           optimize-fastplan run-fast-vm build-ast-flat build-ast-flat64 fast-limit-error)

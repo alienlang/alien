@@ -1,9 +1,9 @@
-;;; lib/bm25_core.aln -- Core BM25 data structures, vocabulary hash table, Block-Max WAND block builder, and hardened binary codec.
+;;; lib/text/bm25_core.aln -- Core BM25 data structures, vocabulary hash table, Block-Max WAND block builder, and hardened binary codec.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). All binary decoding validates header bounds and SearchLimits
 ;;; before allocating any vector and never raises on arbitrary or corrupt input bytes.
 
-(module bm25_core
+(module text.bm25_core
   (export Bm25Config make-bm25config bm25config-p
           bm25config-k1 bm25config-b bm25config-tok-opts bm25config-store-positions bm25config-limits
           bm25config-with-k1 bm25config-with-b bm25config-with-tok-opts
@@ -26,8 +26,8 @@
           bm25-encode bm25-encode-limits bm25-decode bm25-decode-limits)
   (import result :as res)
   (import common_util :as _cu)
-  (import search_limits :as lim)
-  (import bm25_tok :as tok)
+  (import text.search_limits :as lim)
+  (import text.bm25_tok :as tok)
   (import ml.math_pure :as mp)
   (import ml.bin_codec :as bc)
 
