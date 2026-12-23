@@ -507,8 +507,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         android.view.ViewParent p = view.getParent();
         while (p instanceof View && p != rootContainer) {
             View pv = (View) p;
-            NodeRecord r = viewToNode.get(pv);
-            if (r != null && AndroidViewTypes.isTintedChromeRole(r.chromeRole)) {
+            if (AndroidViewTypes.isTintedChrome(viewToNode.get(pv))) {
                 return true;
             }
             p = pv.getParent();
@@ -519,7 +518,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     /** True when `rec` is (or sits under) tinted chrome while any tinted chrome node is mounted. */
     private boolean inTintedChrome(NodeRecord rec) {
         return !tintedChromeNodes.isEmpty()
-            && (AndroidViewTypes.isTintedChromeRole(rec.chromeRole) || hasTintedChromeAncestor(rec.view));
+            && (AndroidViewTypes.isTintedChrome(rec) || hasTintedChromeAncestor(rec.view));
     }
 
     private void markBackgroundDirty(long nodeId, NodeRecord rec) {
@@ -582,17 +581,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
     }
 
-    private void applyChromeRole(long nodeId, NodeRecord rec, String role) {
-        String oldRole = rec.chromeRole;
-        int oldId = TextMeasureCache.chromeRoleId(oldRole);
-        int newId = (role != null && role.startsWith("chrome:")) ? TextMeasureCache.chromeRoleId(role) : 0;
+    /** Move rec from its chrome role (state[NS_CHROME_ROLE]) to role id newId (0 = none); visited spans a re-theme. */
+    private void applyChromeRole(long nodeId, NodeRecord rec, int newId,
+                                 java.util.IdentityHashMap<View, Boolean> visited) {
+        int oldId = rec.chromeRoleId();
         int otherTinted = (tintedChromeNodes.size() > (tintedChromeNodes.contains(nodeId) ? 1 : 0)) ? 1 : 0;
         int tr = TextMeasureCache.chromeTransition(oldId, newId, otherTinted);
         if ((tr & 1) != 0) {
             AndroidViewChromeStyle.clearM3ChildTints(rec.view, viewToNode);
         }
         if ((tr & 2) != 0) {
-            AndroidViewChromeStyle.restoreAppChromeProps(rec, oldRole);
+            AndroidViewChromeStyle.restoreAppChromeProps(rec, oldId);
         }
         if ((tr & 4) != 0) {
             tintedChromeNodes.add(nodeId);
@@ -606,9 +605,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         boolean flush = (tr & 32) != 0;
         if ((tr & 64) != 0) {
             flush |= AndroidViewChromeStyle.applyChromeRole(
-                rec, role, isDarkSurface, density, themeSyncCallback, viewToNode);
+                rec, newId, isDarkSurface, density, themeSyncCallback, viewToNode, visited);
         } else {
-            rec.chromeRole = null;
             rec.state[TextMeasureCache.NS_CHROME_ROLE] = 0L;
         }
         if (flush) {
@@ -638,13 +636,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         chromeDirty = true;
         int cap = nodes.capacity();
+        /* Re-theme every chrome role but chrome:root (id 1), which drives this sync; one visited set keeps the
+         * nested tint walks O(N) (all tinted roles share the theme's tint). */
+        java.util.IdentityHashMap<View, Boolean> visited = new java.util.IdentityHashMap<>();
         for (int i = 0; i < cap; i++) {
             if (!nodes.isSlotOccupied(i)) continue;
-            long nid = nodes.keyAt(i);
             NodeRecord r = nodes.valueAt(i);
-            if (r != null && r.chromeRole != null && !"chrome:root".equals(r.chromeRole)) {
-                applyChromeRole(nid, r, r.chromeRole);
-            }
+            if (r != null && r.chromeRoleId() > 1) applyChromeRole(nodes.keyAt(i), r, r.chromeRoleId(), visited);
         }
     }
 
@@ -897,15 +895,15 @@ public final class AndroidViewBackend implements AlienViewBackend {
             if (chromeDirty) {
                 chromeDirty = false;
                 if (!tintedChromeNodes.isEmpty()) {
-                    final int tint = isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B;
                     final ColorStateList tintList = isDarkSurface
                         ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT;
+                    final int tint = tintList.getDefaultColor();
                     final java.util.IdentityHashMap<View, Boolean> visited = new java.util.IdentityHashMap<>();
                     final int tcap = tintedChromeNodes.capacity();
                     for (int i = 0; i < tcap; i++) {
                         if (!tintedChromeNodes.isSlotOccupied(i)) continue;
                         NodeRecord r = nodes.get(tintedChromeNodes.keyAt(i));
-                        if (r != null && AndroidViewTypes.isTintedChromeRole(r.chromeRole)) {
+                        if (AndroidViewTypes.isTintedChrome(r)) {
                             AndroidViewChromeStyle.tintM3Children(r.view, tint, tintList, viewToNode, visited);
                         }
                     }
@@ -1131,7 +1129,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         ViewGroup vg = resolveChildHost(parentId);
         NodeRecord childRec = nodes.get(childId);
         if (vg != null && childRec != null) {
-            boolean wasInTintedChrome = !AndroidViewTypes.isTintedChromeRole(childRec.chromeRole)
+            boolean wasInTintedChrome = !AndroidViewTypes.isTintedChrome(childRec)
                 && parentRec != null && inTintedChrome(parentRec);
             vg.removeView(childRec.view);
             if (wasInTintedChrome) {
@@ -1622,22 +1620,13 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.PROP_FG_RGBA: {
-                int fgArgb = (int) TextMeasureCache.colorMathOp(0, value, 0);
+                rec.fgColorArgb = (int) TextMeasureCache.colorMathOp(0, value, 0);
                 rec.hasFgColor = true;
-                rec.fgColorArgb = fgArgb;
-                if (v instanceof TextView) {
-                    /* Pooled views dedup against their live color (also updated by tintM3Children); a stateful
-                     * theme list whose current color happens to match is still replaced. */
-                    AndroidViewTypes.applyTypo(v, 12, fgArgb, scaledDensity);
-                } else if (v instanceof ImageView && rec.isIcon) {
-                    ImageView iv = (ImageView) v;
-                    boolean hadFilter = (iv.getColorFilter() != null);
-                    if (hadFilter) iv.clearColorFilter();
-                    ColorStateList curTint = iv.getImageTintList();
-                    if (hadFilter || curTint == null || curTint.isStateful()
-                            || curTint.getDefaultColor() != fgArgb) {
-                        AndroidViewTypes.setNodeImageTint(rec, ColorStateList.valueOf(fgArgb));
-                    }
+                /* Pooled views dedup against their live color (also updated by tintM3Children); a stateful theme list
+                 * whose current color happens to match is still replaced. An icon retints via am_sdk_s_m3_tint_plan. */
+                if (v instanceof TextView) AndroidViewTypes.applyTypo(v, 12, rec.fgColorArgb, scaledDensity);
+                else if (rec.isIcon && v instanceof ImageView) {
+                    AndroidViewChromeStyle.m3ViewColor(v, rec, rec.fgColorArgb, null, 2);
                 }
                 if (inTintedChrome(rec)) chromeDirty = true;
                 break;
@@ -1936,8 +1925,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             case AmProtocol.PROP_A11Y_ROLE:
                 rec.a11yRole = text;
-                applyChromeRole(id, rec, text);
-                if (!text.startsWith("chrome:")) {
+                /* O(1) prefix guard: a plain role passes id 0 without a role-id JNI crossing or UTF-8 scan. */
+                boolean chrome = text.startsWith("chrome:");
+                applyChromeRole(id, rec, chrome ? TextMeasureCache.chromeRoleId(text) : 0, null);
+                if (!chrome) {
                     if (profile == AmProtocol.PROFILE_WAVE3_V1) {
                         AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
                     } else if (("progress".equalsIgnoreCase(text) || "progressbar".equalsIgnoreCase(text))
