@@ -18,6 +18,8 @@
 ;;; Wave 12T: ui_str image source routes (icon, bundled, placeholder, https fetch) vs the removed ASSET_ID / URI /
 ;;; placeholder paths over the decoded x (one leading UTF-8 BOM dropped, invalid UTF-8 -> @""), the image redirect
 ;;; gate and the am_ios_valid_image_uri shapes it relies on.
+;;; Wave 13A: ui_i32 prop routes (kind / chrome role / node state gates, text field form props, deferred focus) vs the
+;;; removed ui_i32 switch + applyTextFieldFormProp over a UIKit write log, ui_unset and the a11y / chrome role bytes.
 
 (import sh :as sh)
 (import str :as s)
@@ -67,7 +69,7 @@
         "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
         "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op"))
 
-;; Return the 47 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 48 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
@@ -81,7 +83,8 @@
         "am_uikit_s_press_plan" "am_uikit_s_gesture_bind" "am_uikit_s_gesture_fire" "am_uikit_s_list_state"
         "am_uikit_s_z_place" "am_uikit_s_text_state" "am_uikit_s_photo_next"
         "am_uikit_s_sf_symbol" "am_uikit_s_nav_anim" "am_uikit_s_frame_geom" "am_uikit_s_xform"
-        "am_uikit_s_list_window" "am_uikit_s_view_slot" "am_uikit_s_pres_plan" "am_uikit_s_img_src"))
+        "am_uikit_s_list_window" "am_uikit_s_view_slot" "am_uikit_s_pres_plan" "am_uikit_s_img_src"
+        "am_uikit_s_prop_route"))
 
 ;; Map `nm` to its index in `names`, or -1 if unexpected.
 (def- leaf-bit ((nm str) (names (list str)) (idx i64)) -> i64
@@ -1785,13 +1788,14 @@
     "  if (r == 0) r = t_w12q(BYTE_ITERS);\n"
     "  if (r == 0) r = t_w12r(BYTE_ITERS);\n"
     "  if (r == 0) r = t_w12t(BYTE_ITERS);\n"
+    "  if (r == 0) r = t_w13a(BYTE_ITERS);\n"
     "  if (r != 0) return r;\n"
     "#ifdef HAVE_FMA_REF\n"
     "  out_s(\"[INFO] uikit_leaf_s rgba_dark: FMA-contracted luma differs on \");\n"
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (47 leaves vs exact replaced ObjC/C math)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (48 leaves vs exact replaced ObjC/C math)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -1879,7 +1883,7 @@
   (if (null protos) miss
     (missing-norm-protos (cdr protos) hdr-norm (if (s/contains hdr-norm (norm-c (car protos))) miss (fx+ miss 1)))))
 
-;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 47 hidden.
+;; Compile ext/touch/ios/am_uikit_leaf_s.aln per (tgt extra fmt mach) spec with --allow-fp-simd and audit 48 hidden.
 (def- uikit-target-loop ((alien str) (src str) (wd str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     0
@@ -1901,7 +1905,7 @@
         (t
          (progn
            (print (cat "[OK] test_ios_leaf_s uikit target " tgt " (" (str (len (read-file obj)))
-                       " B, --allow-fp-simd --verify-ir, 0 UND, 47 hidden, header parity)"))
+                       " B, --allow-fp-simd --verify-ir, 0 UND, 48 hidden, header parity)"))
            (uikit-target-loop alien src wd (cdr xs))))))))
 
 ;; Emitted am_uikit_s_* prototypes == am_ios_leaf_s.h (wrap-insensitive) and redeclare cleanly under C99/C11/C++20.
@@ -1923,13 +1927,13 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (fx= (len protos) 47))
-       (progn (print-err (cat "[FAIL] uikit header: expected 47 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
+      ((not (fx= (len protos) 48))
+       (progn (print-err (cat "[FAIL] uikit header: expected 48 am_uikit_s_* prototypes, got " (str (len protos)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] uikit header: " (str miss) " prototype(s) missing from am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] uikit header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (47 prototypes, C99/C11"
+      (t (progn (print (cat "[OK] test_ios_leaf_s uikit --emit-header == am_ios_leaf_s.h (48 prototypes, C99/C11"
                             (if (null cxx) ")" "/C++20)")))
                 0)))))
 
@@ -1938,11 +1942,12 @@
   (cat prelude (uikit-drv-ref-1) (uikit-drv-ref-2) (uikit-drv-ref-3) (uikit-drv-ref-4) (ufx/uikit-drv-ref-5)
        (ufx/uikit-drv-ref-6) (ufx/uikit-drv-ref-7) (ufx/uikit-drv-ref-8) (ufx/uikit-drv-ref-9) (ufx/uikit-drv-ref-10)
        (ufx/uikit-drv-ref-11) (ufx/uikit-drv-ref-12) (ufx/uikit-drv-ref-13) (ufx/uikit-drv-ref-14)
-       (ufx/uikit-drv-ref-15) (ufx/uikit-drv-ref-16) (ufx/uikit-drv-ref-17)
+       (ufx/uikit-drv-ref-15) (ufx/uikit-drv-ref-16) (ufx/uikit-drv-ref-17) (ufx/uikit-drv-ref-18)
+       (ufx/uikit-drv-ref-19) (ufx/uikit-drv-ref-20)
        (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (ufx/uikit-drv-chk-5)
        (ufx/uikit-drv-chk-6) (ufx/uikit-drv-chk-7) (ufx/uikit-drv-chk-8) (ufx/uikit-drv-chk-9) (ufx/uikit-drv-chk-10)
        (ufx/uikit-drv-chk-11) (ufx/uikit-drv-chk-12) (ufx/uikit-drv-chk-13) (ufx/uikit-drv-chk-14)
-       (ufx/uikit-drv-chk-15)))
+       (ufx/uikit-drv-chk-15) (ufx/uikit-drv-chk-16) (ufx/uikit-drv-chk-17)))
 
 ;; Build `cmd`, run `run`, require the driver [PASS] line; 0 ok, -1 fail. Prints driver [INFO] lines.
 (def- uikit-build-run ((label str) (cmd (list str)) (run (list str))) -> i64 (!io !exec)
@@ -1987,9 +1992,9 @@
                                    (list vg "-q" "--error-exitcode=99" "--leak-check=full" b-vg))))))
     (if (or (fx< r1 0) (fx< r2 0) (fx< r3 0)) -1 (fx+ r2 r3))))
 
-;; Wave 11Q / 12A / 12M / 12Q / 12R / 12T mutants (one rewrite per migrated decision of am_uikit_leaf_s.aln): label,
-;; the exact parity check id that must kill it, old and new source text. Each must still compile yet fail parity with
-;; exactly that id.
+;; Wave 11Q / 12A / 12M / 12Q / 12R / 12T / 13A mutants (one rewrite per migrated decision of am_uikit_leaf_s.aln):
+;; label, the exact parity check id that must kill it, old and new source text. Each must still compile yet fail parity
+;; with exactly that id.
 (def- uikit-mutant-specs () -> (list (vec str))
   (list (vec "gesture_bind long-press movement" "160" "(ptr-put-f64! out 2 8.0)" "(ptr-put-f64! out 2 9.0)")
         (vec "gesture_fire pan cancel velocity" "4"
@@ -2059,7 +2064,34 @@
         (vec "img_src NULL guard" "272" "(and (> n 0) (slice-null? s))" "(and (> n 1) (slice-null? s))")
         (vec "pfx little-endian packing" "270" "(bit-or v (shl (at s i) (shl i 3)))"
              "(bit-or v (shl (at s i) (shl i 2)))")
-        (vec "pfx short string" "270" "(if (< (len s) k) (return 0))" "(if (< (len s) k) (return 1))")))
+        (vec "pfx short string" "270" "(if (< (len s) k) (return 0))" "(if (< (len s) k) (return 1))")
+        (vec "prop_route bg owned by the role" "280" "(return (if (= (bit-and cb 256) 0) 1 0))" "(return 1)")
+        (vec "prop_route chrome:root dark luma" "280" "(bit-or 513 (shl dk 8))" "(bit-or 513 (shl dk 9))")
+        (vec "prop_route radius off chrome:tab_active" "280" "(if (= rid 5) 1 257)" "(if (= rid 6) 1 257)")
+        (vec "prop_route radius chrome sync" "280" "(= (bit-and fl 128) 0)) 512 0)" "(= (bit-and fl 128) 1)) 512 0)")
+        (vec "prop_route border owned by the role" "280" "(if (= (bit-and cb 512) 0) 1 0)"
+             "(if (= (bit-and cb 1024) 0) 1 0)")
+        (vec "prop_route checked suppresses callbacks" "280" "(bit-or 1025 b)" "(bit-or 1 b)")
+        (vec "prop_route field enabled needs its handler" "280" "(if (= (bit-and fl 64) 0) 0 b)" "b")
+        (vec "prop_route UIControl kinds" "280" "(or (= kind 5) (= kind 10))" "(= kind 5)")
+        (vec "prop_route clip AMC_NO_CLIP" "280" "(if (= (bit-and cb 2048) 0) b 0)" "b")
+        (vec "prop_route max lines label only" "280" "((= p 14) (return (if (= kind 4) 1 0)))"
+             "((= p 14) (return (if (= kind 5) 1 0)))")
+        (vec "prop_route align text field variant" "280" "(if (= kind 6) 513 1)" "(if (= kind 6) 1 1)")
+        (vec "prop_route align enum" "280" "(call-leaf am_uikit_s_ui_enum 0 x)" "(call-leaf am_uikit_s_ui_enum 1 x)")
+        (vec "prop_route content height suppresses callbacks" "280" "(if (= kind 8) 1025 0)" "(if (= kind 8) 1 0)")
+        (vec "prop_route icon keeps its fit" "280" "(= (bit-and fl 32) 0)" "(= (bit-and fl 32) 32)")
+        (vec "prop_route repeat gate" "280" "(and (= ps 2) (= (bit-and fl 16) 0))"
+             "(and (= ps 3) (= (bit-and fl 16) 0))")
+        (vec "prop_route refreshing value" "280" "((= p 20) (return (bit-or 1 b)))" "((= p 20) (return 1))")
+        (vec "prop_route form props text field only" "280" "(and (<= p 32) (= kind 6))" "(<= p 32)")
+        (vec "prop_route fl bound" "282" "(> fl 511)" "(> fl 512)")
+        (vec "prop_route props without a UIKit target" "282" "(and (>= p 27) (<= p 29))" "(and (>= p 28) (<= p 29))")
+        (vec "tf_route focused value" "286" "(if (!= x 0) 257 1)" "(if (!= x 0) 1 1)")
+        (vec "tf_route input type secure / no auto bits" "280" "(bit-and e 768)" "(bit-and e 256)")
+        (vec "tf_route return key enum" "280" "(return (bit-or 1 (shl e 16)))" "(return (bit-or 1 (shl e 17)))")
+        (vec "tf_route enum selector" "280" "(call-leaf am_uikit_s_ui_enum (- p 28) x)"
+             "(call-leaf am_uikit_s_ui_enum (- p 27) x)")))
 
 ;; Rewrite `old` (exactly once in src) to `new`, rebuild the host leaf and relink the prebuilt parity driver object:
 ;; returns 0 when mutant-killed-p accepts the raw sys-exec result for the spec's check id, -1 when it survives or
@@ -2162,13 +2194,23 @@
       (t -1))))
 
 ;; Wave 12T AMUIKitHost.m ui_str (b, bl) mutants: rewrites of the uikit-img-bytes-c lines, which the parity driver
-;; compiles verbatim (sf-header-scan pins them in AMUIKitHost.m): label, killing check id, old and new text.
+;; compiles verbatim (sf-header-scan pins them in AMUIKitHost.m), then Wave 13A rewrites of the driver's focus model
+;; and t_w13a coverage draws: label, killing check id, old and new text.
 (def- uikit-host-mutant-specs () -> (list (vec str))
   (list (vec "ui_str skips the leading BOM" "270" "const uint8_t *b = bom ? s + 3 : s;" "const uint8_t *b = s;")
         (vec "ui_str BOM byte" "270" "s[2] == 0xBF ? 3 : 0;" "s[2] == 0xBE ? 3 : 0;")
         (vec "ui_str length after the BOM" "270" "(uint16_t)(z - bom) : 0;" "(uint16_t)z : 0;")
         (vec "ui_str invalid UTF-8 routes as @\"\"" "270" "uint16_t bl = x.length ? (uint16_t)(z - bom) : 0;"
-             "uint16_t bl = (uint16_t)(z - bom);")))
+             "uint16_t bl = (uint16_t)(z - bom);")
+        (vec "focusIfDesired re-checks the window after become" "286" "  } else if (direct) {\n"
+             "  }\n  if (direct && m->desired && !m->window) {\n")
+        (vec "focusIfDesired resigns only on the direct call" "281" "    if (direct && m->first)\n"
+             "    if (m->first)\n")
+        (vec "become callback detaches the window" "286" "  if (op == 32 && m->detach)\n" "  if (op == 32 && !m)\n")
+        (vec "check 281 draws unfocused retries" "281" "a->desired = b->desired = (int)((e >> 3) & 1U);"
+             "a->desired = b->desired = (int)((e >> 3) & 1U) | a->desired;")
+        (vec "role generator inserts at scalar boundaries" "284" "    while (at < n && (s[at] & 0xC0U) == 0x80U)"
+             "    while (at < 0 && (s[at] & 0xC0U) == 0x80U)")))
 
 ;; Rewrite `old` (exactly once in the sampled driver source drv) to `new`, recompile it and link the pristine host
 ;; leaf; 0 when mutant-killed-p accepts the raw result for the spec's check id, else -1.
@@ -2403,7 +2445,27 @@
     (and (fx>= (s/index-of m bc) 0) (fx= (s/index-of m bc) (s/last-index-of m bc))
          (s/contains m "(uri && am_ios_valid_image_uri(b, bl) ? 4 : 0)")
          (s/contains m "int64_t r = am_uikit_s_img_src(b, bl, f, PS_VAL(n, AM_PROP_IMAGE_FIT));")
-         (s/contains m "NSString *key = off ? [x substringFromIndex:off] : x;") (not (s/contains m "S(s + off")))))
+         (s/contains m "NSString *key = off ? [x substringFromIndex:off] : x;") (not (s/contains m "S(s + off"))
+         (s/contains m "  if (iv.image != ph || iv.layer.contents == nil)"))))
+
+;; ui_i32 feeds am_uikit_s_prop_route exactly the fl bits, callback suppression and switch gate the t_w13a model uses
+;; (and no applyTextFieldFormProp or role NSData gate survives), focusIfDesired picks its branch as new_focus does, and
+;; handleDeepLinkURL allowlists the parsed host before it encodes or scans absoluteString.
+(def- prop-route-pinned ((m str) (h str)) -> bool
+  (and (s/contains m (cat "static void focusIfDesired(AMUIKitNode *n, BOOL direct) {\n"
+                          "  UITextField *tf = (UITextField *)n.view;\n  if (!n.desiredFocused) {\n"
+                          "    if (direct && tf.isFirstResponder)\n      [tf resignFirstResponder];\n"
+                          "  } else if (tf.window) {\n    if (!tf.isFirstResponder)\n      [tf becomeFirstResponder];\n"
+                          "  } else if (direct) {\n    __weak AMUIKitNode *wn = n;\n"))
+       (s/contains m "    n.desiredFocused = b;\n    focusIfDesired(n, YES);\n    break;\n")
+       (fx>= (s/index-of m "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;") 0)
+       (fx< (s/index-of m "containsObject:host]) return NO;") (s/index-of m "NSString *raw = url.absoluteString;"))
+       (s/contains m "am_uikit_s_prop_route(p, x, n.kind, n.chromeBits, ps | (ps == 2 && v.layer.animationKeys.count")
+       (s/contains m "(n.isIcon ? 32 : 0) | (n->_handlers[AM_EV_TEXT_CHANGE] ? 64 : 0) |\n")
+       (s/contains m "(n.chromeTinted ? 128 : 0) | (n.blurView ? 256 : 0));\n")
+       (s/contains m "  vc.suppressCallbacks = wasSuppressed || (r > 0 && (r & 1024));\n  switch (r > 0 ? p : 0) {\n")
+       (s/contains m "int64_t row = am_uikit_s_a11y_role(b, bl);") (s/contains h "am_uikit_s_chrome_bits(b, bl);")
+       (not (s/contains m "applyTextFieldFormProp")) (not (s/contains (cat m h) "NSData *rd = role"))))
 
 ;; C-free SF Symbol pin scan: AM_SF_TAB carries the 27 icon rows (test_constants_assets.aln checks them against every
 ;; IconId), sfTemplate caches only in its own fresh 64-entry sfCache (never photoAssetCache(), so an "sf:<symbol>:<pt>:
@@ -2416,15 +2478,15 @@
          (m (read-file (sh/path-join ios "AMUIKitHost.m")))
          (cache-ok (sf-cache-isolated h m))
          (pins-ok (and (s/contains m "UIImageSymbolWeightMedium == 5")
-                       (s/contains m "UIImageSymbolWeightSemibold == 6") (img-bytes-pinned m))))
+                       (s/contains m "UIImageSymbolWeightSemibold == 6") (img-bytes-pinned m) (prop-route-pinned m h))))
     (if (and (fx= (len lk) 27) cache-ok pins-ok)
       (progn (print (cat "[OK] test_ios_leaf_s SF header scan: 27 am_uikit_leaf_s.aln AM_SF_TAB rows, sfTemplate fresh"
                          " 64-entry NSCache disjoint from photoAssetCache() (icon: + chrome:heart_burst),"
-                         " UIImageSymbolWeight 5 / 6 + ui_str image source bytes pinned"))
+                         " UIImageSymbolWeight 5 / 6 + ui_str image source bytes + ui_i32 prop route pinned"))
              0)
       (progn (print-err (cat "[FAIL] SF header scan: " (str (len lk)) " AM_SF_TAB rows " (str lk) ", sfTemplate cache "
                              (if cache-ok "ok" "not a fresh isolated 64-entry NSCache or unwired")
-                             ", weight / image source pins "
+                             ", weight / image source / prop route pins "
                              (if pins-ok "ok" "missing")))
              -1))))
 
@@ -2492,7 +2554,7 @@
             ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 s4)))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (5 ELF64+Mach-O64 targets, 0 UND, 23 hidden, 0 x18/x28,"
                                 " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + mock parity + AArch64 C11;"
-                                " am_uikit_leaf_s 7 targets, 47 hidden, AMC + SF header scans,"
+                                " am_uikit_leaf_s 7 targets, 48 hidden, AMC + SF header scans,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (12 target builds verified; see [SKIP] lines above)")
