@@ -1872,6 +1872,7 @@
       (xrt-cmd-job "alien-s-emit-header-slice" "" (xrt-aln-script repo "tests/multi_target/alien_s_emit_header_slice_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-obj" "" (xrt-aln-script repo "tests/multi_target/alien_s_wasm32_obj_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-fp-simd" "" (xrt-aln-script repo "tests/multi_target/alien_s_wasm32_fp_simd_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-wasm-verifier" "" (xrt-aln-script repo "tests/multi_target/alien_s_wasm_verifier_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-a64-os-density" "" (xrt-aln-script repo "tests/multi_target/alien_s_a64_os_density_test.aln" nil) env wd 180)
       (xrt-cmd-job "lib-cold-attach-syscall" "" (xrt-aln-script repo "tests/multi_target/lib_cold_attach_syscall_test.aln" nil) env wd 180)
       (xrt-cmd-job "lib-tc-r15-borrow" "" (xrt-aln-script repo "tests/multi_target/lib_tc_r15_borrow_test.aln" nil) env wd 180)
