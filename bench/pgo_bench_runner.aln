@@ -17,42 +17,8 @@
 (def- pb-empty-json-text () -> str "{\"profile\":[]}\n")
 
 ;; ---------------------------------------------------------------------------
-;; Tail-Recursive O(n log n) Bottom-Up Merge Sort & Descriptive Statistics
+;; Descriptive statistics
 ;; ---------------------------------------------------------------------------
-
-;; Tail-recursively reverse and prepend all elements of rev onto tail.
-(def- pb-rev-append ((rev (list any)) (tail (list any))) -> (list any)
-  (if (null rev) tail (pb-rev-append (cdr rev) (cons (car rev) tail))))
-
-;; Tail-recursively merge two ascending i64 lists into a single sorted list.
-(def- pb-merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-  (cond
-    ((null a) (pb-rev-append acc b))
-    ((null b) (pb-rev-append acc a))
-    ((fx<= (car a) (car b)) (pb-merge-i64 (cdr a) b (cons (car a) acc)))
-    (t (pb-merge-i64 a (cdr b) (cons (car b) acc)))))
-
-;; Merge adjacent sorted i64 runs pairwise in one tail-recursive pass.
-(def- pb-merge-pairs-i64 ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
-  (cond
-    ((null runs) (reverse acc))
-    ((null (cdr runs)) (reverse (cons (car runs) acc)))
-    (t (pb-merge-pairs-i64 (cdr (cdr runs)) (cons (pb-merge-i64 (car runs) (car (cdr runs)) nil) acc)))))
-
-;; Repeatedly merge sorted i64 run lists until at most one fully sorted list remains.
-(def- pb-merge-all-i64 ((runs (list (list i64)))) -> (list i64)
-  (cond
-    ((null runs) nil)
-    ((null (cdr runs)) (car runs))
-    (t (pb-merge-all-i64 (pb-merge-pairs-i64 runs nil)))))
-
-;; Lift each element of an i64 list into a singleton run for bottom-up merge sort.
-(def- pb-singletons-i64 ((xs (list i64)) (acc (list (list i64)))) -> (list (list i64))
-  (if (null xs) (reverse acc) (pb-singletons-i64 (cdr xs) (cons (list (car xs)) acc))))
-
-;; Sort an i64 list in ascending order using tail-recursive O(n log n) bottom-up merge sort.
-(def- pb-sort-i64 ((xs (list i64))) -> (list i64)
-  (pb-merge-all-i64 (pb-singletons-i64 xs nil)))
 
 ;; Fill a uniquely owned mutable (!vec i64) from an i64 list in O(n) tail-recursive time (in-place mutation).
 (def- pb-fill-vec-i64 ((xs (list i64)) (v (!vec i64)) (i i64)) -> (vec i64)
@@ -97,7 +63,7 @@
   (let ((valid (pb-keep-nonneg xs nil)))
     (if (null valid)
       (j/json-null)
-      (let* ((sv (pb-i64-list-to-vec (pb-sort-i64 valid)))
+      (let* ((sv (pb-i64-list-to-vec (s/sort-i64s valid)))
              (n (len sv))
              (med (if (fx= (fxand n 1) 1)
                     (at sv (fx/ n 2))
@@ -114,10 +80,10 @@
 (def- pb-us-to-ms-stats ((st any)) -> any
   (if (j/json-null-p st)
     (j/json-null)
-    (let ((m0 (put (put (put (put (put (map) "count" (get st "count"))
-                                  "median" (pb-round2 (f64/ (f64 (get st "median")) 1000.0)))
-                             "iqr" (pb-round2 (f64/ (f64 (get st "iqr")) 1000.0)))
-                        "min" (pb-round2 (f64/ (f64 (get st "min")) 1000.0)))
+    (let ((m0 (map "count" (get st "count")
+                   "median" (pb-round2 (f64/ (f64 (get st "median")) 1000.0))
+                   "iqr" (pb-round2 (f64/ (f64 (get st "iqr")) 1000.0))
+                   "min" (pb-round2 (f64/ (f64 (get st "min")) 1000.0))
                    "max" (pb-round2 (f64/ (f64 (get st "max")) 1000.0)))))
       m0)))
 
@@ -836,17 +802,23 @@
         (pb-push-sample (pb-push-sample acc-a r1) r4)
         (pb-push-sample (pb-push-sample acc-b r2) r3)))))
 
-;; Package per-arm wall_us, wall_ms, and Section 7.1 hardware counter stats into a JSON object.
+;; Report keys and console labels, in the order of the ABBA sample vector.
+(def- pb-counter-fields () -> (list (pair str str))
+  (list (cons "cycles" "cyc") (cons "instructions" "ins")
+        (cons "l1_icache_load_misses" "icache") (cons "itlb_load_misses" "itlb")
+        (cons "branches" "br") (cons "branch_misses" "brmiss")))
+
+;; Append the hardware counter statistics to the wall-time report.
+(def- pb-counter-stats ((sv (vec (list i64))) (fields (list (pair str str)))
+                        (i i64) (out (map str any))) -> (map str any)
+  (if (null fields) out
+    (pb-counter-stats sv (cdr fields) (fx+ i 1)
+      (put out (car (car fields)) (pb-stats-i64 (at sv i))))))
+
+;; Package per-arm wall time and hardware-counter statistics.
 (def- pb-arm-json ((sv (vec (list i64)))) -> (map str any)
-  (let* ((us-st (pb-stats-i64 (at sv 0)))
-         (ms-st (pb-us-to-ms-stats us-st))
-         (m0 (put (put (put (put (map) "wall_us" us-st) "wall_ms" ms-st)
-                       "cycles" (pb-stats-i64 (at sv 1)))
-                  "instructions" (pb-stats-i64 (at sv 2)))))
-    (put (put (put (put m0 "l1_icache_load_misses" (pb-stats-i64 (at sv 3)))
-                   "itlb_load_misses" (pb-stats-i64 (at sv 4)))
-              "branches" (pb-stats-i64 (at sv 5)))
-         "branch_misses" (pb-stats-i64 (at sv 6)))))
+  (let ((us-st (pb-stats-i64 (at sv 0))))
+    (pb-counter-stats sv (pb-counter-fields) 1 (map "wall_us" us-st "wall_ms" (pb-us-to-ms-stats us-st)))))
 
 ;; Extract the integer median from a stats map, returning -1 when the stats map is JSON null.
 (def- pb-stat-med ((st any)) -> i64
@@ -867,6 +839,22 @@
   (if (or (fx< (pb-stat-cnt st-a) min-n) (fx< (pb-stat-cnt st-b) min-n))
     "n/a"
     (pb-fmt-pct (pb-stat-med st-a) (pb-stat-med st-b))))
+
+;; Append all per-counter delta fields, keeping unavailable values as JSON null.
+(def- pb-counter-deltas ((a (map str any)) (b (map str any)) (min-n i64)
+                         (fields (list (pair str str))) (out (map str any))) -> (map str any)
+  (if (null fields) out
+    (let ((key (car (car fields))))
+      (pb-counter-deltas a b min-n (cdr fields)
+        (put out (cat key "_pct") (pb-stat-delta-pct-json (get a key) (get b key) min-n))))))
+
+;; Format the console counter suffix in one linear join.
+(def- pb-counter-labels ((a (map str any)) (b (map str any)) (min-n i64)
+                         (fields (list (pair str str))) (acc (list str))) -> str
+  (if (null fields) (bytes-concat (reverse acc))
+    (let* ((field (car fields)) (key (car field)))
+      (pb-counter-labels a b min-n (cdr fields)
+        (cons (cat " | " (cdr field) " " (pb-stat-fmt-pct (get a key) (get b key) min-n)) acc)))))
 
 ;; Run warmup + correctness oracle + interleaved ABBA for one contrast (A vs B), printing and returning results.
 (def- pb-run-contrast ((label str) (contrast-kind str) (arm-a-name str) (argv-a (list str))
@@ -891,41 +879,34 @@
               (spa (fx* rounds 2))
               (min-n (if (fx< spa 3) spa 3))
               (s-a-us (get arm-a "wall_us")) (s-b-us (get arm-b "wall_us"))
-              (s-a-cy (get arm-a "cycles")) (s-b-cy (get arm-b "cycles"))
-              (s-a-in (get arm-a "instructions")) (s-b-in (get arm-b "instructions"))
-              (s-a-ic (get arm-a "l1_icache_load_misses")) (s-b-ic (get arm-b "l1_icache_load_misses"))
-              (s-a-it (get arm-a "itlb_load_misses")) (s-b-it (get arm-b "itlb_load_misses"))
-              (s-a-bn (get arm-a "branches")) (s-b-bn (get arm-b "branches"))
-              (s-a-bm (get arm-a "branch_misses")) (s-b-bm (get arm-b "branch_misses"))
-              (a-us (pb-stat-med s-a-us)) (b-us (pb-stat-med s-b-us))
-              (a-cy (pb-stat-med s-a-cy))
-              (d0 (put (put (put (put (map) "wall_pct" (pb-stat-delta-pct-json s-a-us s-b-us min-n))
-                                 "cycles_pct" (pb-stat-delta-pct-json s-a-cy s-b-cy min-n))
-                            "instructions_pct" (pb-stat-delta-pct-json s-a-in s-b-in min-n))
-                       "l1_icache_load_misses_pct" (pb-stat-delta-pct-json s-a-ic s-b-ic min-n)))
-              (deltas (put (put (put d0 "itlb_load_misses_pct" (pb-stat-delta-pct-json s-a-it s-b-it min-n))
-                                "branches_pct" (pb-stat-delta-pct-json s-a-bn s-b-bn min-n))
-                           "branch_misses_pct" (pb-stat-delta-pct-json s-a-bm s-b-bm min-n)))
-              (ms-a (s/fmt-f64-2 (f64/ (f64 a-us) 1000.0)))
-              (ms-b (s/fmt-f64-2 (f64/ (f64 b-us) 1000.0)))
-              (_p (print (cat "  [" label " (" contrast-kind ")] " arm-a-name " vs " arm-b-name ": "
-                              ms-a "ms -> " ms-b "ms (" (pb-stat-fmt-pct s-a-us s-b-us min-n) ")"
-                              (if (fx> a-cy 0)
-                                (cat " | cyc " (pb-stat-fmt-pct s-a-cy s-b-cy min-n)
-                                     " | ins " (pb-stat-fmt-pct s-a-in s-b-in min-n)
-                                     " | icache " (pb-stat-fmt-pct s-a-ic s-b-ic min-n)
-                                     " | itlb " (pb-stat-fmt-pct s-a-it s-b-it min-n)
-                                     " | br " (pb-stat-fmt-pct s-a-bn s-b-bn min-n)
-                                     " | brmiss " (pb-stat-fmt-pct s-a-bm s-b-bm min-n))
-                                "")))))
-         (put (put (put (put (put (put (put (put (map) "contrast" contrast-kind)
-                                            "rounds" rounds)
-                                       "samples_per_arm" spa)
-                                  "baseline_arm" arm-a-name)
-                             "pgo_arm" arm-b-name)
-                        "baseline" arm-a)
-                   "pgo" arm-b)
-              "delta_pct" deltas))))))
+              (fields (pb-counter-fields))
+              (deltas (pb-counter-deltas arm-a arm-b min-n fields
+                        (map "wall_pct" (pb-stat-delta-pct-json s-a-us s-b-us min-n))))
+              (ms-a (s/fmt-f64-2 (f64/ (f64 (pb-stat-med s-a-us)) 1000.0)))
+              (ms-b (s/fmt-f64-2 (f64/ (f64 (pb-stat-med s-b-us)) 1000.0))))
+         (print (cat "  [" label " (" contrast-kind ")] " arm-a-name " vs " arm-b-name ": "
+                     ms-a "ms -> " ms-b "ms (" (pb-stat-fmt-pct s-a-us s-b-us min-n) ")"
+                     (if (fx> (pb-stat-med (get arm-a "cycles")) 0)
+                       (pb-counter-labels arm-a arm-b min-n fields nil) "")))
+         (map "contrast" contrast-kind "rounds" rounds "samples_per_arm" spa
+              "baseline_arm" arm-a-name "pgo_arm" arm-b-name
+              "baseline" arm-a "pgo" arm-b "delta_pct" deltas))))))
+
+;; Run the primary stock contrast, then the sentinel route-isolation contrast, with the same PGO arm.
+(def- pb-contrast-pair ((label str) (tier str) (stock str) (sentinel str) (pgo str)
+                        (st-argv (list str)) (sn-argv (list str)) (pg-argv (list str))
+                        (rounds i64) (pf (map str any)) (strip-p bool) (oracle (? str)))
+  -> (pair (map str any) (map str any)) (!io !exec)
+  (let* ((a (pb-run-contrast (cat label ":A") "end_to_end" stock st-argv pgo pg-argv rounds pf strip-p oracle))
+         (b (pb-run-contrast (cat label ":B") tier sentinel sn-argv pgo pg-argv rounds pf strip-p oracle)))
+    (cons a b)))
+
+;; Run both native mini_alien contrasts for a workload using the same held-out arguments.
+(def- pb-mini-contrast ((tag str) (tier str) (pgo-name str) (bins (tuple str str str)) (args (list str))
+                        (rounds i64) (pf (map str any)) (oracle str)) -> (map str any) (!io !exec)
+  (let ((ab (pb-contrast-pair tag tier "stock_o2" "sentinel_o2" pgo-name
+              (cons (at bins 0) args) (cons (at bins 1) args) (cons (at bins 2) args) rounds pf nil oracle)))
+    (map "contrast_a" (car ab) "contrast_b" (cdr ab))))
 
 ;; ---------------------------------------------------------------------------
 ;; Mandatory Tool & Host Preflights (AGENTS.md Preflight Rule)
@@ -976,8 +957,8 @@
          (git-desc (if (fx= (at git-d 0) 0) (pb-trim (at git-d 1)) "unknown"))
          (comp-sha (pb-sha256 sha-bin "./build/alien-compiler"))
          (cli-sha (pb-sha256 sha-bin "./build/alien"))
-         (m0 (put (put (put (put (put (map) "os" os) "arch" arch) "kernel_release" krel)
-                       "cpu_model" cpu)
+         (m0 (map "os" os "arch" arch
+                  "kernel_release" krel "cpu_model" cpu
                   "cpu_cores" cores)))
     (put (put (put (put (put m0 "git_commit" git-sha) "git_describe" git-desc)
                    "git_dirty" (j/json-bool dirty-p))
@@ -1149,11 +1130,10 @@
 
 ;; Convert internal preflight capability flags into a clean JSON object (no user-specific absolute paths).
 (def- pb-preflight-json ((pf (map str any))) -> (map str any)
-  (let ((m0 (put (put (put (put (put (map)
-                                     "perf_available" (j/json-bool (fx> (len (get pf "perf_bin")) 0)))
-                                "perf_stat_counters" (j/json-bool (get pf "perf_stat_ok")))
-                           "perf_icache_counters" (j/json-bool (get pf "perf_icache_ok")))
-                      "perf_itlb_counters" (j/json-bool (get pf "perf_itlb_ok")))
+  (let ((m0 (map "perf_available" (j/json-bool (fx> (len (get pf "perf_bin")) 0))
+                 "perf_stat_counters" (j/json-bool (get pf "perf_stat_ok"))
+                 "perf_icache_counters" (j/json-bool (get pf "perf_icache_ok"))
+                 "perf_itlb_counters" (j/json-bool (get pf "perf_itlb_ok"))
                  "perf_branches_counters" (j/json-bool (get pf "perf_branches_ok")))))
     (put (put (put (put (put (put m0 "perf_branch_miss_counters" (j/json-bool (get pf "perf_brmiss_ok")))
                              "perf_stat_event_spec" (get pf "perf_event_spec"))
@@ -1176,9 +1156,8 @@
          (nseg (at info 4))
          (pgo-act (pb-alnpgo-active-p prof-path))
          (sym-ok (and check-btbl2-p (fx> bcnt 0) (fx> emach 0)))
-         (m0 (put (put (put (put (map) "target_arch" target) "flags" flags)
-                       "pgo_active" (j/json-bool pgo-act))
-                  "diagnostic_scope" "informational_post_link_btbl2_only"))
+         (m0 (map "target_arch" target "flags" flags
+                  "pgo_active" (j/json-bool pgo-act) "diagnostic_scope" "informational_post_link_btbl2_only"))
          (m1 (put (put (put (put m0 "elf_e_machine" (if (fx> emach 0) emach (j/json-null)))
                             "pt_load_count" nseg)
                        "btbl2_symbol_count" bcnt)
@@ -1240,12 +1219,8 @@
                 (fx> cnt-sn 0)
                 (or (null pgo-bin) (fx> cnt-pg 0))))
          (sent-matches-bin (if symtab-verified 0 (j/json-null)))
-         (m0 (put (put (put (put (map)
-                                 "neutral_empty_json_sha256_identical"
-                                 (if (null empty-bin) (j/json-null) (j/json-bool neutral-ok)))
-                            "neutral_empty_json_delta_bytes"
-                            (if (null empty-bin) (j/json-null) 0))
-                       "sentinel_symbol" sent-sym)
+         (m0 (map "neutral_empty_json_sha256_identical" (if (null empty-bin) (j/json-null) (j/json-bool neutral-ok))
+                  "neutral_empty_json_delta_bytes" (if (null empty-bin) (j/json-null) 0) "sentinel_symbol" sent-sym
                   "sentinel_matches_in_source" 0))
          (m1 (put (put (put (put m0 "sentinel_matches_in_binary" sent-matches-bin)
                             "btbl2_symbol_count" cnt-sn)
@@ -1335,12 +1310,9 @@
   (let* ((st-b (at c-st 1))
          (sn-b (at c-sn 1))
          (pg-b (at c-pg 1))
-         (m0 (put (put (put (put (put (put (map)
-                                           "stock_compile_ms" (at c-st 0))
-                                      "sentinel_compile_ms" (at c-sn 0))
-                                 "pgo_compile_ms" (at c-pg 0))
-                            "compile_instructions_stock" (pb-opt-i64-json (at c-st 2)))
-                       "compile_instructions_sentinel" (pb-opt-i64-json (at c-sn 2)))
+         (m0 (map "stock_compile_ms" (at c-st 0) "sentinel_compile_ms" (at c-sn 0)
+                  "pgo_compile_ms" (at c-pg 0) "compile_instructions_stock" (pb-opt-i64-json (at c-st 2))
+                  "compile_instructions_sentinel" (pb-opt-i64-json (at c-sn 2))
                   "compile_instructions_pgo" (pb-opt-i64-json (at c-pg 2))))
          (m1 (put (put (put (put (put (put m0
                                            "compile_peak_rss_kb_stock" (pb-opt-i64-json (at c-st 3)))
@@ -1361,13 +1333,16 @@
               "cohort_size" (at sp 3))
          "cohort_coverage" (at sp 4))))
 
-;; Build one native x86-64 binary with ./build/alien -O2 and return #(compile_ms bin_bytes compile_ins peak_rss_kb).
-(def- pb-build-alien-x64 ((label str) (src str) (out-bin str) (extra-flags (list str))
-                          (pf (map str any))) -> (tuple f64 i64 i64 i64) (!io !fs-ro !exec)
-  (let* ((argv (append (list "./build/alien" "-O2") (append extra-flags (list "--file" src "--bin" out-bin))))
-         (cm (pb-exec-compile-measured label argv pf))
-         (sz (pb-file-size out-bin)))
-    (vec (at cm 0) sz (at cm 1) (at cm 2))))
+;; Measure a compile command and report its time, artifact size, instructions and peak RSS.
+(def- pb-build-native ((label str) (argv (list str)) (out-bin str) (pf (map str any)))
+  -> (tuple f64 i64 i64 i64) (!io !fs-ro !exec)
+  (let ((cm (pb-exec-compile-measured label argv pf)))
+    (vec (at cm 0) (pb-file-size out-bin) (at cm 1) (at cm 2))))
+
+;; Build a native binary with the requested compiler prefix followed by the lane flags.
+(def- pb-build-alien ((label str) (prefix (list str)) (src str) (out-bin str) (extra (list str)) (pf (map str any)))
+  -> (tuple f64 i64 i64 i64) (!io !fs-ro !exec)
+  (pb-build-native label (append prefix extra (list "--file" src "--bin" out-bin)) out-bin pf))
 
 ;; ---------------------------------------------------------------------------
 ;; Workload 1: stage2_self (Held-Out Primary) & stage2_self_trained (Secondary)
@@ -1387,10 +1362,8 @@
                                 (pf (map str any))) -> (tuple f64 i64 i64 i64) (!io !fs-ro !exec)
   (let* ((base (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-o2"
                      "--aln-file-arg" "build/xa_compiler_all.aln" "--out-elf" out-elf))
-         (argv (if (null prof-path) base (append base (list "--" (cat "--pgo-profile=" prof-path)))))
-         (cm (pb-exec-compile-measured label argv pf))
-         (sz (pb-file-size out-elf)))
-    (vec (at cm 0) sz (at cm 1) (at cm 2))))
+         (argv (if (null prof-path) base (append base (list "--" (cat "--pgo-profile=" prof-path))))))
+    (pb-build-native label argv out-elf pf)))
 
 ;; Build stock alien-compiler-o2 and sentinel alien-compiler-sentinel once and verify their oracle SHA-256 equality.
 (def- pb-stage2-build-base ((d str) (s2-mode str) (pf (map str any))) -> PbStage2Base (!io !fs !exec !try)
@@ -1447,6 +1420,15 @@
          (sp (pb-top20-hot-span-cohort comp-o2 comp-sn comp-pg prof-path))
          (costs (pb-costs-json c-o2 c-sn c-pg sp)))
     (vec ctrls costs ca cb)))
+
+;; Common Stage-2 report; the held-out and trained lanes retain separate training metadata.
+(def- pb-stage2-result ((label str) (split str) (inputs (vec str)) (entry str) (hz i64)
+                        (records (map str any))
+                        (ev (tuple (map str any) (map str any) (map str any) (map str any)))) -> (map str any)
+  (map "status" "ok" "label" label "eval_split" split "train_inputs" inputs
+       "eval_input" "build/xa_compiler_all.aln" "eval_entry" entry "perf_sample_hz" hz
+       "cross_build_output_sha256_equal" (j/json-bool t) "controls" (at ev 0)
+       "profile_records" records "costs" (at ev 1) "contrast_a" (at ev 2) "contrast_b" (at ev 3)))
 
 ;; Run Section 7.1 Workload 1 (stage2_self held-out primary + Contrast A/B + held-out live-codegen 64 1000 JIT check).
 (def- pb-run-stage2 ((d str) (rounds i64) (s2-mode str) (pf (map str any))
@@ -1506,26 +1488,13 @@
                    "stock_o2" lc-o2 "pgo_o2" lc-pg rounds pf nil "CODEGEN n=64 checksum=33187312"))
            (lc-b (pb-run-contrast "mini_alien_live_codegen_64x1000:B" cb-tier
                    "sentinel_o2" lc-sn "pgo_o2" lc-pg rounds pf nil "CODEGEN n=64 checksum=33187312"))
-           (lc-j (put (put (put (put (put (map) "label" "held_out_jit_via_stage2_compiler")
-                                     "eval_cmd" "live-codegen 64 1000")
-                                "oracle" "CODEGEN n=64 checksum=33187312")
-                           "contrast_a" lc-a)
-                      "contrast_b" lc-b)))
-      (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map) "status" "ok")
-                                                                       "label" "held_out_primary")
-                                                                  "eval_split" "held_out")
-                                                             "train_inputs" (vec "bench/mini_alien.aln" "build/xa_cli_all.aln"))
-                                                        "eval_input" "build/xa_compiler_all.aln")
-                                                   "eval_entry" (pbstage2base-eval-entry base))
-                                              "perf_sample_hz" 999)
-                                         "cross_build_output_sha256_equal" (j/json-bool t))
-                                    "controls" ctrls)
-                               "profile_records"
-                               (put (put (put (map) "f" (at s2-cnt 1)) "c" (at s2-cnt 2))
-                                    "matched_user_syms" (at s2-cnt 0)))
-                          "costs" (at ev 1))
-                     "contrast_a" (at ev 2))
-                "contrast_b" (at ev 3))
+           (lc-j (map "label" "held_out_jit_via_stage2_compiler"
+                      "eval_cmd" "live-codegen 64 1000"
+                      "oracle" "CODEGEN n=64 checksum=33187312"
+                      "contrast_a" lc-a "contrast_b" lc-b)))
+      (put (pb-stage2-result "held_out_primary" "held_out" (vec "bench/mini_alien.aln" "build/xa_cli_all.aln")
+             (pbstage2base-eval-entry base) 999
+             (map "f" (at s2-cnt 1) "c" (at s2-cnt 2) "matched_user_syms" (at s2-cnt 0)) ev)
            "live_codegen_heldout" lc-j))))
 
 ;; Run Section 7.1 Workload 1 secondary same-input trained stage2_self_trained (kept strictly separate from held-out).
@@ -1556,22 +1525,9 @@
            (c-pg (pb-build-stage2-compiler "stage2_trained build alien-compiler-pgo-tr" comp-pg-tr prof-tr pf))
            (_p4 (print (cat "  built alien-compiler-pgo-tr: " (s/fmt-f64-2 (at c-pg 0)) "ms, " (str (at c-pg 1)) " B")))
            (ev (pb-stage2-eval-pgo d "stage2_self_trained" "pgo_trained_o2" comp-pg-tr c-pg prof-tr base rounds pf)))
-      (put (put (put (put (put (put (put (put (put (put (put (put (put (map) "status" "ok")
-                                                                  "label" "same_input_trained_secondary")
-                                                             "eval_split" "same_input_trained")
-                                                        "train_inputs" (vec "build/xa_compiler_all.aln"))
-                                                   "eval_input" "build/xa_compiler_all.aln")
-                                              "eval_entry" eval-entry)
-                                         "perf_sample_hz" 19)
-                                    "cross_build_output_sha256_equal" (j/json-bool t))
-                               "controls" (at ev 0))
-                          "profile_records"
-                          (put (put (put (put (map) "f" (at tr-cnt 1)) "c" (at tr-cnt 2))
-                                    "matched_user_syms" (at tr-cnt 0))
-                               "raw_script_bytes" (at tr-cnt 3)))
-                     "costs" (at ev 1))
-                "contrast_a" (at ev 2))
-           "contrast_b" (at ev 3)))))
+      (pb-stage2-result "same_input_trained_secondary" "same_input_trained" (vec "build/xa_compiler_all.aln")
+        eval-entry 19 (map "f" (at tr-cnt 1) "c" (at tr-cnt 2) "matched_user_syms" (at tr-cnt 0)
+                           "raw_script_bytes" (at tr-cnt 3)) ev))))
 
 ;; ---------------------------------------------------------------------------
 ;; Workload 2: bench/mini_alien.aln (Held-Out Primary, perf + profile-json)
@@ -1589,12 +1545,12 @@
          (b-pgj (sh/path-join d "mini_pgo_json"))
          (p-perf (sh/path-join d "pgo_mini_perf.alnpgo"))
          (p-json (sh/path-join d "pgo_mini_json.alnpgo"))
-         (c-st (pb-build-alien-x64 "mini_alien stock" src b-st nil pf))
-         (_cem (pb-build-alien-x64 "mini_alien empty.json" src b-em (list "--pgo-profile" (get pf "empty_json")) pf))
-         (c-sn (pb-build-alien-x64 "mini_alien sentinel" src b-sn (list "--pgo-profile" (get pf "sentinel_alnpgo")) pf))
-         (_cpj (pb-build-alien-x64 "mini_alien profile-json" src b-pj (list "--profile-json") pf))
+         (c-st (pb-build-alien "mini_alien stock" (list "./build/alien" "-O2") src b-st nil pf))
+         (_cem (pb-build-alien "mini_alien empty.json" (list "./build/alien" "-O2") src b-em (list "--pgo-profile" (get pf "empty_json")) pf))
+         (c-sn (pb-build-alien "mini_alien sentinel" (list "./build/alien" "-O2") src b-sn (list "--pgo-profile" (get pf "sentinel_alnpgo")) pf))
+         (_cpj (pb-build-alien "mini_alien profile-json" (list "./build/alien" "-O2") src b-pj (list "--profile-json") pf))
          (jc (pb-profjson-to-alnpgo d "mini_json" b-pj (list "parse-audit" "build/xa_cli_all.aln") p-json))
-         (c-pgj (pb-build-alien-x64 "mini_alien pgo-json" src b-pgj (list "--pgo-profile" p-json) pf))
+         (c-pgj (pb-build-alien "mini_alien pgo-json" (list "./build/alien" "-O2") src b-pgj (list "--pgo-profile" p-json) pf))
          (has-perf (get pf "perf_record_ok"))
          (pc (if has-perf
                (pb-perf-to-alnpgo d "mini_perf" b-st (list "parse-audit" "build/xa_cli_all.aln") "4000" p-perf pf)
@@ -1606,64 +1562,34 @@
                     0))
          (use-p (if has-perf p-perf p-json))
          (prod (if has-perf "perf_record" "profile_json"))
-         (c-pg (pb-build-alien-x64 "mini_alien pgo-perf" src b-pg (list "--pgo-profile" use-p) pf))
+         (c-pg (pb-build-alien "mini_alien pgo-perf" (list "./build/alien" "-O2") src b-pg (list "--pgo-profile" use-p) pf))
          (ctrls (pb-verify-controls "mini_alien" src b-st b-em b-sn b-pg
                   "x86_64-linux" "-O2" (get pf "sentinel_alnpgo") use-p pf t))
          (ctrls-j (pb-verify-controls "mini_alien_json" src b-st b-em b-sn b-pgj
                     "x86_64-linux" "-O2" (get pf "sentinel_alnpgo") p-json pf t))
          (cb-tier (pb-contrast-b-tier ctrls))
          (cb-tier-j (pb-contrast-b-tier ctrls-j))
-         (pa-a (pb-run-contrast "mini_alien:parse-audit(perf):A" "end_to_end"
-                 "stock_o2" (list b-st "parse-audit" "build/xa_compiler_all.aln")
-                 "pgo_o2" (list b-pg "parse-audit" "build/xa_compiler_all.aln")
-                 rounds pf nil "AUDIT defuns="))
-         (pa-b (pb-run-contrast "mini_alien:parse-audit(perf):B" cb-tier
-                 "sentinel_o2" (list b-sn "parse-audit" "build/xa_compiler_all.aln")
-                 "pgo_o2" (list b-pg "parse-audit" "build/xa_compiler_all.aln")
-                 rounds pf nil "AUDIT defuns="))
-         (ev-a (pb-run-contrast "mini_alien:eval-symbolic(perf):A" "end_to_end"
-                 "stock_o2" (list b-st "eval-symbolic" "bench/workload_eval.aln")
-                 "pgo_o2" (list b-pg "eval-symbolic" "bench/workload_eval.aln")
-                 rounds pf nil "EVAL (420999161 1700250 (1500 31497000) 156500)"))
-         (ev-b (pb-run-contrast "mini_alien:eval-symbolic(perf):B" cb-tier
-                 "sentinel_o2" (list b-sn "eval-symbolic" "bench/workload_eval.aln")
-                 "pgo_o2" (list b-pg "eval-symbolic" "bench/workload_eval.aln")
-                 rounds pf nil "EVAL (420999161 1700250 (1500 31497000) 156500)"))
-         (pa-ja (pb-run-contrast "mini_alien:parse-audit(json):A" "end_to_end"
-                  "stock_o2" (list b-st "parse-audit" "build/xa_compiler_all.aln")
-                  "pgo_json_o2" (list b-pgj "parse-audit" "build/xa_compiler_all.aln")
-                  rounds pf nil "AUDIT defuns="))
-         (pa-jb (pb-run-contrast "mini_alien:parse-audit(json):B" cb-tier-j
-                  "sentinel_o2" (list b-sn "parse-audit" "build/xa_compiler_all.aln")
-                  "pgo_json_o2" (list b-pgj "parse-audit" "build/xa_compiler_all.aln")
-                  rounds pf nil "AUDIT defuns="))
-         (ev-ja (pb-run-contrast "mini_alien:eval-symbolic(json):A" "end_to_end"
-                  "stock_o2" (list b-st "eval-symbolic" "bench/workload_eval.aln")
-                  "pgo_json_o2" (list b-pgj "eval-symbolic" "bench/workload_eval.aln")
-                  rounds pf nil "EVAL (420999161 1700250 (1500 31497000) 156500)"))
-         (ev-jb (pb-run-contrast "mini_alien:eval-symbolic(json):B" cb-tier-j
-                  "sentinel_o2" (list b-sn "eval-symbolic" "bench/workload_eval.aln")
-                  "pgo_json_o2" (list b-pgj "eval-symbolic" "bench/workload_eval.aln")
-                  rounds pf nil "EVAL (420999161 1700250 (1500 31497000) 156500)"))
+         (audit (list "parse-audit" "build/xa_compiler_all.aln"))
+         (symbolic (list "eval-symbolic" "bench/workload_eval.aln"))
+         (checksum "EVAL (420999161 1700250 (1500 31497000) 156500)")
+         (perf-bins (vec b-st b-sn b-pg))
+         (json-bins (vec b-st b-sn b-pgj))
+         (pa (pb-mini-contrast "mini_alien:parse-audit(perf)" cb-tier "pgo_o2" perf-bins audit rounds pf "AUDIT defuns="))
+         (ev (pb-mini-contrast "mini_alien:eval-symbolic(perf)" cb-tier "pgo_o2" perf-bins symbolic rounds pf checksum))
+         (pa-j (pb-mini-contrast "mini_alien:parse-audit(json)" cb-tier-j "pgo_json_o2" json-bins audit rounds pf "AUDIT defuns="))
+         (ev-j (pb-mini-contrast "mini_alien:eval-symbolic(json)" cb-tier-j "pgo_json_o2" json-bins symbolic rounds pf checksum))
          (costs-perf (pb-costs-json c-st c-sn c-pg (pb-top20-hot-span-cohort b-st b-sn b-pg use-p)))
          (costs-json (pb-costs-json c-st c-sn c-pgj (pb-top20-hot-span-cohort b-st b-sn b-pgj p-json)))
-         (evals (put (put (put (put (map)
-                                    "parse_audit_perf" (put (put (map) "contrast_a" pa-a) "contrast_b" pa-b))
-                               "eval_symbolic_perf" (put (put (map) "contrast_a" ev-a) "contrast_b" ev-b))
-                          "parse_audit_profile_json" (put (put (map) "contrast_a" pa-ja) "contrast_b" pa-jb))
-                     "eval_symbolic_profile_json" (put (put (map) "contrast_a" ev-ja) "contrast_b" ev-jb)))
-         (res (put (put (put (put (put (put (put (put (put (put (map) "status" "ok")
-                                                           "label" "held_out_primary")
-                                                      "primary_producer" prod)
-                                                 "train_cmd" "parse-audit build/xa_cli_all.aln")
-                                            "controls" ctrls)
-                                       "controls_profile_json" ctrls-j)
-                                  "costs_perf" costs-perf)
-                             "costs_profile_json" costs-json)
-                        "profile_records"
-                        (put (put (map)
-                                  "perf" (put (put (put (map) "f" (at pc 1)) "c" (at pc 2)) "matched_user_syms" (at pc 0)))
-                             "profile_json" (put (put (map) "f" (car jc)) "c" (cdr jc))))
+         (evals (map "parse_audit_perf" pa "eval_symbolic_perf" ev
+                     "parse_audit_profile_json" pa-j "eval_symbolic_profile_json" ev-j))
+         (res (map "status" "ok"
+                   "label" "held_out_primary"
+                   "primary_producer" prod "train_cmd" "parse-audit build/xa_cli_all.aln"
+                   "controls" ctrls "controls_profile_json" ctrls-j
+                   "costs_perf" costs-perf "costs_profile_json" costs-json
+                   "profile_records" (map
+                                          "perf" (put (put (put (map) "f" (at pc 1)) "c" (at pc 2)) "matched_user_syms" (at pc 0))
+                                          "profile_json" (put (put (map) "f" (car jc)) "c" (cdr jc)))
                    "evaluations" evals)))
     (vec res use-p)))
 
@@ -1681,10 +1607,10 @@
          (b-pg (sh/path-join d (cat "awfy_" name "_pgo")))
          (p-perf (sh/path-join d (cat "pgo_awfy_" name ".alnpgo")))
          (p-json (sh/path-join d (cat "pgo_awfy_" name "_json.alnpgo")))
-         (c-st (pb-build-alien-x64 (cat "awfy " name " stock") src b-st nil pf))
-         (_cem (pb-build-alien-x64 (cat "awfy " name " empty.json") src b-em (list "--pgo-profile" (get pf "empty_json")) pf))
-         (c-sn (pb-build-alien-x64 (cat "awfy " name " sentinel") src b-sn (list "--pgo-profile" (get pf "sentinel_alnpgo")) pf))
-         (_cpj (pb-build-alien-x64 (cat "awfy " name " profile-json") src b-pj (list "--profile-json") pf))
+         (c-st (pb-build-alien (cat "awfy " name " stock") (list "./build/alien" "-O2") src b-st nil pf))
+         (_cem (pb-build-alien (cat "awfy " name " empty.json") (list "./build/alien" "-O2") src b-em (list "--pgo-profile" (get pf "empty_json")) pf))
+         (c-sn (pb-build-alien (cat "awfy " name " sentinel") (list "./build/alien" "-O2") src b-sn (list "--pgo-profile" (get pf "sentinel_alnpgo")) pf))
+         (_cpj (pb-build-alien (cat "awfy " name " profile-json") (list "./build/alien" "-O2") src b-pj (list "--profile-json") pf))
          (jc (pb-profjson-to-alnpgo d (cat "awfy_" name "_json") b-pj nil p-json))
          (has-perf (get pf "perf_record_ok"))
          (pc (if has-perf
@@ -1698,7 +1624,7 @@
          (use-perf has-perf)
          (prof-used (if use-perf p-perf p-json))
          (prod (if use-perf "perf_record" "profile_json"))
-         (c-pg (pb-build-alien-x64 (cat "awfy " name " pgo") src b-pg (list "--pgo-profile" prof-used) pf))
+         (c-pg (pb-build-alien (cat "awfy " name " pgo") (list "./build/alien" "-O2") src b-pg (list "--pgo-profile" prof-used) pf))
          (ctrls (pb-verify-controls (cat "awfy_" name) src b-st b-em b-sn b-pg
                   "x86_64-linux" "-O2" (get pf "sentinel_alnpgo") prof-used pf t))
          (ca (pb-run-contrast (cat "awfy_" name ":A") "end_to_end"
@@ -1706,17 +1632,13 @@
          (cb (pb-run-contrast (cat "awfy_" name ":B") (pb-contrast-b-tier ctrls)
                "sentinel_o2" (list b-sn) "pgo_o2" (list b-pg) rounds pf t "verify=OK"))
          (costs (pb-costs-json c-st c-sn c-pg (pb-top20-hot-span-cohort b-st b-sn b-pg prof-used)))
-         (res (put (put (put (put (put (put (put (put (map) "status" "ok")
-                                                 "label" "same_kernel_self_profiled")
-                                            "producer" prod)
-                                       "controls" ctrls)
-                                  "costs" costs)
-                             "profile_records"
-                             (put (put (put (map) "f" (if use-perf (at pc 1) (car jc)))
-                                       "c" (if use-perf (at pc 2) (cdr jc)))
-                                  "matched_user_syms" (at pc 0)))
-                        "contrast_a" ca)
-                   "contrast_b" cb)))
+         (res (map "status" "ok"
+                   "label" "same_kernel_self_profiled"
+                   "producer" prod "controls" ctrls
+                   "costs" costs
+                   "profile_records" (map "f" (if use-perf (at pc 1) (car jc)) "c" (if use-perf (at pc 2) (cdr jc))
+                                          "matched_user_syms" (at pc 0))
+                   "contrast_a" ca "contrast_b" cb)))
     (vec res prof-used)))
 
 ;; Iterate over all 12 AWFY benchmarks, collecting results and saved host .alnpgo paths for cross-target reuse.
@@ -1789,14 +1711,6 @@
        "===POST_COUNTER===\n{\"counter\":1}\nSTATUS:200\n"
        "===METRICS===\n# TYPE starter_counter counter\nstarter_counter 1\n\nSTATUS:200\n"))
 
-;; Build one starter_api ACR binary and return #(compile_ms bin_bytes compile_ins peak_rss_kb).
-(def- pb-build-acr ((label str) (out-bin str) (extra (list str))
-                    (pf (map str any))) -> (tuple f64 i64 i64 i64) (!io !fs-ro !exec)
-  (let* ((argv (append (list "./build/alien" "--acr" "-O2" "--lib-dir" "lib")
-                       (append extra (list "--file" "examples/web/starter_api.aln" "--bin" out-bin))))
-         (cm (pb-exec-compile-measured label argv pf)))
-    (vec (at cm 0) (pb-file-size out-bin) (at cm 1) (at cm 2))))
-
 ;; Verify starter_api -- --self-test prints starter-api self-test: PASS with exit 0.
 (def- pb-verify-acr-selftest ((label str) (bin-p str)) -> i64 (!io !exec)
   (let ((r (pb-must-exec (cat label " --self-test") (list bin-p "--" "--self-test"))))
@@ -1821,9 +1735,9 @@
             (b-em (sh/path-join d "starter_acr_empty"))
             (b-sn (sh/path-join d "starter_acr_sentinel"))
             (b-pg (sh/path-join d "starter_acr_pgo"))
-            (c-st (pb-build-acr "starter_api stock" b-st nil pf))
-            (_cem (pb-build-acr "starter_api empty.json" b-em (list "--pgo-profile" (get pf "empty_json")) pf))
-            (c-sn (pb-build-acr "starter_api sentinel" b-sn (list "--pgo-profile" (get pf "sentinel_alnpgo")) pf))
+            (c-st (pb-build-alien "starter_api stock" (list "./build/alien" "--acr" "-O2" "--lib-dir" "lib") "examples/web/starter_api.aln" b-st nil pf))
+            (_cem (pb-build-alien "starter_api empty.json" (list "./build/alien" "--acr" "-O2" "--lib-dir" "lib") "examples/web/starter_api.aln" b-em (list "--pgo-profile" (get pf "empty_json")) pf))
+            (c-sn (pb-build-alien "starter_api sentinel" (list "./build/alien" "--acr" "-O2" "--lib-dir" "lib") "examples/web/starter_api.aln" b-sn (list "--pgo-profile" (get pf "sentinel_alnpgo")) pf))
             (_st1 (pb-verify-acr-selftest "starter_api stock" b-st))
             (_st2 (pb-verify-acr-selftest "starter_api sentinel" b-sn))
             (drv (sh/path-join d "acr_driver.sh"))
@@ -1852,7 +1766,7 @@
                                     (str (at acr-cnt 1)) " c=" (str (at acr-cnt 2))
                                     "); refusing to run ABBA with unsymbolized profile"))
                         0))
-            (c-pg (pb-build-acr "starter_api pgo" b-pg (list "--pgo-profile" prof-acr) pf))
+            (c-pg (pb-build-alien "starter_api pgo" (list "./build/alien" "--acr" "-O2" "--lib-dir" "lib") "examples/web/starter_api.aln" b-pg (list "--pgo-profile" prof-acr) pf))
             (ctrls (pb-verify-controls "starter_api_acr" "examples/web/starter_api.aln" b-st b-em b-sn b-pg
                      "x86_64-linux-acr" "--acr -O2 --lib-dir lib" (get pf "sentinel_alnpgo") prof-acr pf t))
             (_st3 (pb-verify-acr-selftest "starter_api pgo" b-pg))
@@ -1875,29 +1789,18 @@
                   "pgo_o2" (list b-pg "--" "--self-test")
                   rounds pf nil "starter-api self-test: PASS"))
             (costs (pb-costs-json c-st c-sn c-pg (pb-top20-hot-span-cohort b-st b-sn b-pg prof-acr))))
-       (put (put (put (put (put (put (put (put (put (map) "status" "ok")
-                                               "label" "same_workload_self_profiled")
-                                          "self_test_pass" (j/json-bool t))
-                                     "http_oracle_exact_match" (j/json-bool t))
-                                "controls" ctrls)
-                           "profile_records"
-                           (put (put (put (map) "f" (at acr-cnt 1)) "c" (at acr-cnt 2))
-                                "matched_user_syms" (at acr-cnt 0)))
-                      "costs" costs)
-                 "contrast_a" ca)
+       (map "status" "ok"
+            "label" "same_workload_self_profiled"
+            "self_test_pass" (j/json-bool t) "http_oracle_exact_match" (j/json-bool t)
+            "controls" ctrls
+            "profile_records" (map "f" (at acr-cnt 1) "c" (at acr-cnt 2)
+                                   "matched_user_syms" (at acr-cnt 0))
+            "costs" costs "contrast_a" ca
             "contrast_b" cb)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Workload 5: Cross-Target aarch64-linux Under qemu-aarch64
 ;; ---------------------------------------------------------------------------
-
-;; Build one aarch64-linux ELF64 binary with ./build/alien --target aarch64-linux -O2 and return #(ms bytes ins rss).
-(def- pb-build-a64 ((label str) (src str) (out-bin str) (extra (list str))
-                    (pf (map str any))) -> (tuple f64 i64 i64 i64) (!io !fs-ro !exec)
-  (let* ((argv (append (list "./build/alien" "--target" "aarch64-linux" "-O2")
-                       (append extra (list "--file" src "--bin" out-bin))))
-         (cm (pb-exec-compile-measured label argv pf)))
-    (vec (at cm 0) (pb-file-size out-bin) (at cm 1) (at cm 2))))
 
 ;; Benchmark one cross-target aarch64-linux workload under qemu-aarch64 with neutral control and Contrast A/B.
 (def- pb-run-a64-one ((d str) (name str) (label str) (src str) (prof-path str) (run-args (list str))
@@ -1907,10 +1810,10 @@
          (b-em (sh/path-join d (cat "a64_" name "_empty")))
          (b-sn (sh/path-join d (cat "a64_" name "_sentinel")))
          (b-pg (sh/path-join d (cat "a64_" name "_pgo")))
-         (c-st (pb-build-a64 (cat "a64 " name " stock") src b-st nil pf))
-         (_cem (pb-build-a64 (cat "a64 " name " empty.json") src b-em (list "--pgo-profile" (get pf "empty_json")) pf))
-         (c-sn (pb-build-a64 (cat "a64 " name " sentinel") src b-sn (list "--pgo-profile" (get pf "sentinel_alnpgo")) pf))
-         (c-pg (pb-build-a64 (cat "a64 " name " pgo") src b-pg (list "--pgo-profile" prof-path) pf))
+         (c-st (pb-build-alien (cat "a64 " name " stock") (list "./build/alien" "--target" "aarch64-linux" "-O2") src b-st nil pf))
+         (_cem (pb-build-alien (cat "a64 " name " empty.json") (list "./build/alien" "--target" "aarch64-linux" "-O2") src b-em (list "--pgo-profile" (get pf "empty_json")) pf))
+         (c-sn (pb-build-alien (cat "a64 " name " sentinel") (list "./build/alien" "--target" "aarch64-linux" "-O2") src b-sn (list "--pgo-profile" (get pf "sentinel_alnpgo")) pf))
+         (c-pg (pb-build-alien (cat "a64 " name " pgo") (list "./build/alien" "--target" "aarch64-linux" "-O2") src b-pg (list "--pgo-profile" prof-path) pf))
          (ctrls (pb-verify-controls (cat "a64_" name) src b-st b-em b-sn b-pg
                   "aarch64-linux" "--target aarch64-linux -O2" (get pf "sentinel_alnpgo") prof-path pf t))
          (ca (pb-run-contrast (cat "a64_" name ":A") "end_to_end"
@@ -1922,11 +1825,10 @@
                "pgo_a64_o2" (cons qbin (cons b-pg run-args))
                rounds pf strip-p expect-sub))
          (costs (pb-costs-json c-st c-sn c-pg (pb-null-span-cohort))))
-    (put (put (put (put (put (put (put (map) "status" "ok") "label" label) "target" "aarch64-linux")
-                        "controls" ctrls)
-                   "costs" costs)
-              "contrast_a" ca)
-         "contrast_b" cb)))
+    (map "status" "ok"
+         "label" label "target" "aarch64-linux"
+         "controls" ctrls "costs" costs
+         "contrast_a" ca "contrast_b" cb)))
 
 ;; Run Section 7.1 Workload 5 (aarch64-linux cross-target: mini_alien + Richards, DeltaBlue, NBody).
 (def- pb-run-a64-all ((d str) (mini-prof str) (awfy-profs (map str str))
@@ -1943,9 +1845,9 @@
                    "bench/perf_guard/awfy/DeltaBlue.aln" (get awfy-profs "DeltaBlue") nil t "verify=OK" rounds pf))
            (r-nb (pb-run-a64-one d "NBody" "cross_isa_same_kernel_self_profiled"
                    "bench/perf_guard/awfy/NBody.aln" (get awfy-profs "NBody") nil t "verify=OK" rounds pf)))
-      (put (put (put (put (put (map) "status" "ok") "mini_alien" r-mini) "Richards" r-rich)
-                "DeltaBlue" r-db)
-           "NBody" r-nb))))
+      (map "status" "ok"
+           "mini_alien" r-mini "Richards" r-rich
+           "DeltaBlue" r-db "NBody" r-nb))))
 
 ;; ---------------------------------------------------------------------------
 ;; Workload 6: Cross-Target wasm32-wasi Under Node.js WASI
@@ -1997,35 +1899,27 @@
                "sentinel_wasm_o2" (list nbin "--no-warnings" js-path w-sn)
                "pgo_wasm_o2" (list nbin "--no-warnings" js-path w-pg)
                rounds pf t "verify=OK"))
-         (wasm-sz (put (put (put (put (put (put (put (put (put (put (put (map)
-                                                                         "stock_wasm_bytes" (at c-st 1))
-                                                                    "sentinel_wasm_bytes" (at c-sn 1))
-                                                               "pgo_wasm_bytes" (at c-pg 1))
-                                                          "wasm_delta_vs_stock_bytes" (fx- (at c-pg 1) (at c-st 1)))
-                                                     "wasm_delta_vs_stock_pct" (pb-delta-pct-json (at c-st 1) (at c-pg 1)))
-                                                "stock_code_section_bytes" (at c-st 2))
-                                           "sentinel_code_section_bytes" (at c-sn 2))
-                                      "pgo_code_section_bytes" (at c-pg 2))
-                                 "code_section_delta_vs_stock_bytes" (fx- (at c-pg 2) (at c-st 2)))
-                            "code_section_delta_vs_stock_pct" (pb-delta-pct-json (at c-st 2) (at c-pg 2)))
+         (wasm-sz (map "stock_wasm_bytes" (at c-st 1) "sentinel_wasm_bytes" (at c-sn 1)
+                       "pgo_wasm_bytes" (at c-pg 1) "wasm_delta_vs_stock_bytes" (fx- (at c-pg 1) (at c-st 1))
+                       "wasm_delta_vs_stock_pct" (pb-delta-pct-json (at c-st 1) (at c-pg 1))
+                       "stock_code_section_bytes" (at c-st 2) "sentinel_code_section_bytes" (at c-sn 2)
+                       "pgo_code_section_bytes" (at c-pg 2)
+                       "code_section_delta_vs_stock_bytes" (fx- (at c-pg 2) (at c-st 2))
+                       "code_section_delta_vs_stock_pct" (pb-delta-pct-json (at c-st 2) (at c-pg 2))
                        "code_section_fn_count" (at c-pg 3)))
-         (comp-ms (put (put (put (map) "stock_compile_ms" (at c-st 0))
-                            "sentinel_compile_ms" (at c-sn 0))
+         (comp-ms (map "stock_compile_ms" (at c-st 0) "sentinel_compile_ms" (at c-sn 0)
                        "pgo_compile_ms" (at c-pg 0)))
          (costs (pb-costs-json
                   (vec (at c-st 0) (at c-st 1) (at c-st 4) (at c-st 5))
                   (vec (at c-sn 0) (at c-sn 1) (at c-sn 4) (at c-sn 5))
                   (vec (at c-pg 0) (at c-pg 1) (at c-pg 4) (at c-pg 5))
                   (pb-null-span-cohort))))
-    (put (put (put (put (put (put (put (put (put (map) "status" "ok")
-                                            "label" "cross_target_same_kernel_self_profiled")
-                                       "target" "wasm32-wasi")
-                                  "controls" ctrls)
-                             "compile_ms" comp-ms)
-                        "costs" costs)
-                   "wasm_sizes" wasm-sz)
-              "contrast_a" ca)
-         "contrast_b" cb)))
+    (map "status" "ok"
+         "label" "cross_target_same_kernel_self_profiled"
+         "target" "wasm32-wasi"
+         "controls" ctrls "compile_ms" comp-ms
+         "costs" costs "wasm_sizes" wasm-sz
+         "contrast_a" ca "contrast_b" cb)))
 
 ;; Run Section 7.1 Workload 6 (wasm32-wasi cross-target: Richards, DeltaBlue, Mandelbrot, NBody).
 (def- pb-run-wasm-all ((d str) (awfy-profs (map str str)) (rounds i64) (pf (map str any))) -> (map str any) (!io !fs !exec !try)
@@ -2038,9 +1932,9 @@
            (r-db (pb-run-wasm-one d "DeltaBlue" (get awfy-profs "DeltaBlue") js-p rounds pf))
            (r-mb (pb-run-wasm-one d "Mandelbrot" (get awfy-profs "Mandelbrot") js-p rounds pf))
            (r-nb (pb-run-wasm-one d "NBody" (get awfy-profs "NBody") js-p rounds pf)))
-      (put (put (put (put (put (map) "status" "ok") "Richards" r-rich) "DeltaBlue" r-db)
-                "Mandelbrot" r-mb)
-           "NBody" r-nb))))
+      (map "status" "ok"
+           "Richards" r-rich "DeltaBlue" r-db
+           "Mandelbrot" r-mb "NBody" r-nb))))
 
 ;; ---------------------------------------------------------------------------
 ;; CLI Argument Parsing & Main Orchestration
@@ -2110,7 +2004,7 @@
            (src (cat "bench/perf_guard/awfy/" nm ".aln"))
            (b-pj (sh/path-join d (cat "only_awfy_" nm "_profjson")))
            (p-j (sh/path-join d (cat "only_pgo_awfy_" nm ".alnpgo")))
-           (_cpj (pb-build-alien-x64 (cat "only awfy " nm " profile-json") src b-pj (list "--profile-json") pf))
+           (_cpj (pb-build-alien (cat "only awfy " nm " profile-json") (list "./build/alien" "-O2") src b-pj (list "--profile-json") pf))
            (_jc (pb-profjson-to-alnpgo d (cat "only_awfy_" nm) b-pj nil p-j)))
       (pb-capture-awfy-profs d (cdr names) pf (put acc nm p-j)))))
 
@@ -2118,7 +2012,7 @@
 (def- pb-capture-mini-prof ((d str) (pf (map str any))) -> str (!io !fs !exec !try)
   (let* ((b-pj (sh/path-join d "only_mini_profjson"))
          (p-j (sh/path-join d "only_pgo_mini.alnpgo"))
-         (_cpj (pb-build-alien-x64 "only mini_alien profile-json" "bench/mini_alien.aln" b-pj (list "--profile-json") pf))
+         (_cpj (pb-build-alien "only mini_alien profile-json" (list "./build/alien" "-O2") "bench/mini_alien.aln" b-pj (list "--profile-json") pf))
          (_jc (pb-profjson-to-alnpgo d "only_mini" b-pj (list "parse-audit" "build/xa_cli_all.aln") p-j)))
     p-j))
 
