@@ -5,16 +5,6 @@
   (import boot_x64_asm :as a)
   (export emit-boot-warm-entry-obj)
 
-  ;; Build name -> symtab-index map starting at idx.
-  (def- build-sym-map ((names (list str)) (idx i64) (m (map str i64))) -> (map str i64)
-    (if (null names) m
-      (build-sym-map (cdr names) (fx+ idx 1) (put m (car names) idx))))
-
-  ;; Append undefined external symbol tuples onto acc.
-  (def- push-ext-syms ((names (list str)) (acc (list (vec any)))) -> (list (vec any))
-    (if (null names) acc
-      (push-ext-syms (cdr names) (cons (vec (car names) 1 0 0 0 0) acc))))
-
   ;; Emit one 8-byte jump-table slot (jmp rel32 + 3 NOPs).
   (def- jslot ((dst str)) -> (list any)
     (list (a/x-jmp dst) (a/bs (list 144 144 144))))
@@ -777,7 +767,7 @@
                       "bw_vblk_parse_chain" "bw_vblk_pub_used" "bw_cpu_valid_s" "bw_cpu_msr_op"
                       "bw_elf_scan_pvh_note" "bw_elf_check_ehdr" "bw_elf_check_phdrs"
                       "bw_snapshot_ram_valid_s" "bw_path_arg_valid_s" "bw_dirty_bitmap_valid_s"))
-           (sm (build-sym-map ext 2 (map)))
+           (sm (a/build-sym-map ext 2 (map)))
            (insns (append (hdr-insns)
                     (append (sys-util-insns)
                       (append (vblk-sys-insns sm)
@@ -790,5 +780,5 @@
            (tx (str (at lnk 0)))
            (rt (str (at lnk 1)))
            (s0 (list (vec "" 0 3 1 0 0) (vec "" 0 0 0 0 0)))
-           (syms (reverse (cons (vec "_start" 1 2 1 0 (len tx)) (push-ext-syms ext s0)))))
+           (syms (reverse (cons (vec "_start" 1 2 1 0 (len tx)) (a/push-ext-syms ext s0)))))
       (a/write-elf-obj out-path tx "" 0 1 ".bss.cold" 0 1 rt syms 2))))

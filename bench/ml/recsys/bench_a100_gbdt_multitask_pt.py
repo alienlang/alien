@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 """PyTorch 2.8 A100 baseline + JSON merger for ml.cuda_gbdt_multitask (m38)."""
-import argparse, datetime, json, subprocess, time
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import gpu_hw_info, short_git_sha, software_info, time_eager_and_cudagraph, utc_now_iso, write_compact_json
 
 def run_train_pt(nr, nf, nt, d, nb=32, iters=3):
     x = torch.zeros((nf, nr), device="cuda", dtype=torch.int64)
@@ -53,22 +60,7 @@ def run_infer_pt(nr, nf, nt, ntrees, d, iters=15):
                 lid = (lid << 1) | (x[0] > 15).to(torch.int64)
             out.add_(lv[ti][:, lid])
         return out
-    for _ in range(3): fn()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters): fn()
-    torch.cuda.synchronize()
-    eu = (time.perf_counter() - t0) * 1e6 / iters
-    cg = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(cg):
-        _o = fn()
-    for _ in range(3): cg.replay()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters): cg.replay()
-    torch.cuda.synchronize()
-    cu = (time.perf_counter() - t0) * 1e6 / iters
-    return eu, cu
+    return time_eager_and_cudagraph(fn, warmup=3, iters=iters)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -92,21 +84,20 @@ def main():
             rr["speedup_vs_pt_cudagraph"] = round(cu / r["alien_us"], 3)
             print(f"M38 {r['cell']:32s} alien={r['alien_us']:7.1f}us pt_cg={cu:8.1f}us vs_cg={cu/r['alien_us']:.1f}x")
         out_rows.append(rr)
-    git_sha = subprocess.check_output(["git", "rev-parse", "--short=9", "HEAD"]).decode().strip()
     doc = {
         "schema_version": 1,
         "suite": "a100_gbdt_multitask_vs_pytorch",
         "provenance": {
-            "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "git_commit": git_sha,
+            "date_utc": utc_now_iso(),
+            "git_commit": short_git_sha(9),
             "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/recsys/bench_a100_gbdt_multitask.aln --out-elf /tmp/bench_m38 && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_m38 --call main -- --out /tmp/aln_gbdt_multitask.json",
             "reproduce_merge": "python3 bench/ml/recsys/bench_a100_gbdt_multitask_pt.py --alien /tmp/aln_gbdt_multitask.json --out bench/ml/results/results_a100_gbdt_multitask.json"
         },
-        "hardware": {"gpu": torch.cuda.get_device_name(0), "vram_gib": int(torch.cuda.get_device_properties(0).total_memory // (1024**3))},
-        "software": {"pytorch_version": torch.__version__, "cuda_version": torch.version.cuda},
+        "hardware": gpu_hw_info(),
+        "software": software_info(),
         "rows": out_rows,
     }
-    json.dump(doc, open(args.out, "w"), indent=2)
+    write_compact_json(args.out, doc)
     print("WROTE", args.out)
 
 if __name__ == "__main__":

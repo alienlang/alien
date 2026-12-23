@@ -26,8 +26,6 @@ import json
 import math
 import os
 import re
-import statistics
-import struct
 import sys
 import time
 
@@ -35,73 +33,15 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
+from _bench_common import st_load, st_load_dir, st_save, time_cuda_events
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 DEV = 'cuda'
 BF = torch.bfloat16
-
-# ---------------------------------------------------------------------------------------------------------------
-# safetensors I/O (header JSON + raw little-endian data)
-# ---------------------------------------------------------------------------------------------------------------
-ST_DT = {'BF16': (torch.bfloat16, np.int16), 'F16': (torch.float16, np.float16), 'F32': (torch.float32, np.float32),
-         'I32': (torch.int32, np.int32), 'I64': (torch.int64, np.int64), 'U8': (torch.uint8, np.uint8)}
-ST_NAME = {torch.bfloat16: 'BF16', torch.float16: 'F16', torch.float32: 'F32', torch.int32: 'I32',
-           torch.int64: 'I64', torch.uint8: 'U8'}
-
-
-def st_header(path):
-    with open(path, 'rb') as f:
-        n = struct.unpack('<Q', f.read(8))[0]
-        return json.loads(f.read(n)), 8 + n
-
-
-def st_load(path, device=DEV, prefix=None, dtype=None):
-    hdr, base = st_header(path)
-    hdr.pop('__metadata__', None)
-    mm = np.memmap(path, dtype=np.uint8, mode='r')
-    out = {}
-    for name, info in hdr.items():
-        if prefix and not name.startswith(prefix):
-            continue
-        tdt, ndt = ST_DT[info['dtype']]
-        b, e = info['data_offsets']
-        arr = np.frombuffer(mm[base + b:base + e], dtype=ndt).copy()
-        t = torch.from_numpy(arr)
-        if tdt == torch.bfloat16:
-            t = t.view(torch.bfloat16)
-        t = t.reshape(info['shape']).to(device)
-        out[name] = t.to(dtype) if dtype is not None and t.is_floating_point() else t
-    return out
-
-
-def st_load_dir(d, device=DEV, prefix=None, dtype=None):
-    idx = [f for f in os.listdir(d) if f.endswith('.safetensors.index.json')]
-    files = sorted(set(json.load(open(os.path.join(d, idx[0])))['weight_map'].values())) if idx else \
-        sorted(f for f in os.listdir(d) if f.endswith('.safetensors'))
-    out = {}
-    for f in files:
-        out.update(st_load(os.path.join(d, f), device, prefix, dtype))
-    return out
-
-
-def st_save(path, tensors):
-    meta, blobs, off = {}, [], 0
-    for name, t in tensors.items():
-        t = t.detach().contiguous().cpu()
-        raw = (t.view(torch.int16) if t.dtype == torch.bfloat16 else t).numpy().tobytes()
-        meta[name] = {'dtype': ST_NAME[t.dtype], 'shape': list(t.shape), 'data_offsets': [off, off + len(raw)]}
-        blobs.append(raw)
-        off += len(raw)
-    hdr = json.dumps(meta, separators=(',', ':')).encode()
-    hdr += b' ' * ((8 - len(hdr) % 8) % 8)
-    tmp = path + '.tmp'
-    with open(tmp, 'wb') as f:
-        f.write(struct.pack('<Q', len(hdr)))
-        f.write(hdr)
-        for raw in blobs:
-            f.write(raw)
-    os.replace(tmp, path)
 
 
 def save_png(path, rgb):
@@ -633,16 +573,7 @@ def cmd_run(a):
 
 
 def timed(fn, iters):
-    ts = []
-    for _ in range(iters):
-        torch.cuda.synchronize()
-        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        e0.record()
-        fn()
-        e1.record()
-        torch.cuda.synchronize()
-        ts.append(e0.elapsed_time(e1))
-    return statistics.median(ts)
+    return time_cuda_events(fn, warmup=0, iters=iters)[0]
 
 
 def bench_one(model, vae, cond, size, iters, label):
