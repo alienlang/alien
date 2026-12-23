@@ -1,0 +1,705 @@
+;;; ext/ml/dw_gpu/dw_engine.aln -- Pure-Alien AlienDW-GPU Engine & All 46 C-ABI v1 Exports.
+;;;
+;;; Compiles via: alien --lib -O2 --strict-c-abi --lib-prefix dw_ --out-obj dw_engine.o --file dw_engine.aln
+;;; Reuses ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY, +0 C LOC). Zero nvcc, zero libcudart.
+
+(module dw_engine
+  (import dw_cuda_ffi :as cu)
+  (import dw_state :as st)
+  (import dw_ops_rel :as rop)
+  (import dw_ops_vec :as vop)
+  (import dw_ffi_reg :as reg)
+  (import dw_gpu_engine_ptx_all :as ptx)
+
+  ;; ============================================================================
+  ;; Internal Helpers: Fences, Hash Offsets, Eager PTX Pinning & 38-Kernel Warmup
+  ;; ============================================================================
+  (def- init-col-fences ((e int) (i i64) (n i64) (sc int)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((st/dw-fence-init e (+ (st/dw-col-ptr e i) 104) sc)
+       (init-col-fences e (fx+ i 1) n sc))
+      (t nil)))
+
+  ;; Destroy column slot stream-event fences from index i to n.
+  (def- destroy-col-fences ((e int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (st/dw-fence-destroy (+ (st/dw-col-ptr e i) 104)) (destroy-col-fences e (fx+ i 1) n))))
+
+  ;; Initialize per-partition hash-table stream-event fences across all tables.
+  (def- init-hash-fences ((e int) (ti i64) (n i64) (off int) (sc int)) -> bool !ffi
+    (if (fx>= ti n) t
+      (let ((hm (st/dw-hash-ptr e ti)))
+        (if (not (st/dw-fence-init e (+ hm 96) sc)) nil
+          (let ((b (st/dw-eng-cfg-u64 e (fx+ 112 (fx* ti 8)))))
+            (ffi-write-u64 hm 72 off)
+            (if (= b 0)
+              (init-hash-fences e (fx+ ti 1) n off sc)
+              (let* ((sl (st/dw-eng-plan-u64 e (fx+ 112 (fx* ti 8))))
+                     (P (st/dw-eng-cfg-u32 e 28)) (kb (st/dw-eng-cfg-u32 e 32))
+                     (sz (+ (+ (+ (+ (+ (st/dw-align256 (* sl kb)) (st/dw-align256 (* sl 4)))
+                                     (st/dw-align256 (* sl 4))) (st/dw-align256 (* b 4)))
+                               (st/dw-align256 (* (+ P 1) 4))) (st/dw-align256 (* (+ P 1) 4)))))
+                (ffi-write-u64 hm 80 sz)
+                (init-hash-fences e (fx+ ti 1) n (+ off sz) sc))))))))
+
+  ;; Destroy per-partition hash-table stream-event fences across all tables.
+  (def- destroy-hash-fences ((e int) (ti i64) (n i64)) -> i64 !ffi
+    (if (fx>= ti n) 0
+      (progn (st/dw-fence-destroy (+ (st/dw-hash-ptr e ti) 96)) (destroy-hash-fences e (fx+ ti 1) n))))
+
+  ;; Per-engine CUmodule load (isolated per device context: zero sm_80/sm_90a collision, PLT-interposable).
+  (def- load-mod ((out-p int) (mid i64) (arch str)) -> i64 !ffi
+    (let ((s (cond ((fx= mid 1) (ptx/dw-mod1-ptx-str arch))
+                   ((fx= mid 2) (ptx/dw-mod2-ptx-str arch))
+                   (t (ptx/dw-mod3-ptx-str arch)))))
+      (cu/cu-mod-load out-p s)))
+
+  ;; Pre-warm libcuda internal event/fence tracking pool to depth n before READY (avoids lazy 72B/88B driver node allocs).
+  (def- warm-ev-pool ((e0 int) (e1 int) (sc int) (sh int) (sd int) (n i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let* ((r0 (cu/cu-ev-rec e0 sc))
+             (r1 (if (fx= r0 0) (cu/cu-stream-wait-ev sh e0) r0))
+             (r2 (if (fx= r1 0) (cu/cu-ev-rec e1 sh) r1))
+             (r3 (if (fx= r2 0) (cu/cu-stream-wait-ev sc e1) r2))
+             (r4 (if (fx= r3 0) (cu/cu-stream-wait-ev sd e0) r3)))
+        (if (not (fx= r4 0)) r4 (warm-ev-pool e0 e1 sc sh sd (fx- n 1))))))
+
+  ;; Resolves CUfunction into ENG_KFUNCS[kid], warms up once, and queries lookback occupancy for kid=7.
+  (def- warm-k ((e int) (mod int) (kid i64) (name str) (widx i64) (bx i64) (sc int)) -> i64 !ffi
+    (let* ((fslot (+ e (fx+ 35584 (fx* kid 8))))
+           (gr (cu/cu-mod-get-fn fslot mod name)))
+      (if (not (fx= gr 0)) gr
+        (progn
+          (if (fx= kid 7)
+            (let ((or0 (cu/cu-occ-max-blocks (+ e 35888) (ffi-read-u64 fslot 0) 256 0)))
+              (if (not (fx= or0 0)) (ffi-write-i32 e 35888 0) 0) 0) 0)
+          (cu/c-memset (+ e 648) 0 320)
+          (let ((z (lambda (i) (st/dw-karg-u64 e i 0))))
+            (z 0) (z 1) (z 2) (z 3) (z 4) (z 5) (z 6) (z 7) (z 8) (z 9)
+            (z 10) (z 11) (z 12) (z 13) (z 14) (z 15) (z 16) (z 17) (z 18) (z 19)
+            (z 20) (z 21) (z 22) (z 23) (z 24) (z 25) (z 26) (z 27) (z 28) (z 29)
+            (z 30) (z 31) (z 32) (z 33) (z 34) (z 35) (z 36))
+          (st/dw-karg-u32 e widx 1)
+          (let ((r0 (st/dw-klaunch e kid (if (fx= kid 31) 2 1) (if (fx= kid 31) 2 1) bx sc)))
+            (if (and (fx= r0 0) (fx= kid 25))
+              (st/dw-klaunch-smem e kid 1 1 bx 6168 sc)
+              r0))))))
+
+  ;; Pre-resolves and warms all 38 CUfunction handles into ENG_KFUNCS[0..37] during dw_engine_create.
+  (def- warmup-all-kernels ((e int) (m1 int) (m2 int) (m3 int) (sc int)) -> i64 !ffi
+    (let* ((r (warm-k e m1 0 "dw_wave_scan_local_kernel" 6 256 sc))
+           (r (if (fx= r 0) (warm-k e m1 1 "dw_wave_scan_blks_kernel" 5 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 2 "dw_wave_scan_add_kernel" 6 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 3 "dw_scan_cap_check_kernel" 3 1 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 4 "dw_compute_vec_norms_kernel" 8 32 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 5 "dw_filter_count_kernel" 3 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 6 "dw_filter_scatter_kernel" 4 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 7 "dw_filter_lookback_kernel" 8 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 8 "dw_radix_prep_nonnull_kernel" 7 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 9 "dw_radix_null_count_kernel" 3 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 10 "dw_radix_null_scatter_kernel" 16 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 11 "dw_radix_write_valid_words_kernel" 4 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 12 "dw_radix_tile_hist_8b_kernel" 4 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 13 "dw_radix_scan_8b_kernel" 3 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 14 "dw_radix_scatter_8b_kernel" 8 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 15 "dw_radix_final_gather_kernel" 13 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m1 16 "dw_pack_valid_bytes_kernel" 3 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 17 "dw_hash_init_kernel" 4 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 18 "dw_join_build_p1_kernel" 12 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 19 "dw_join_build_csr_kernel" 4 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 20 "dw_join_prep_det_radix_kernel" 4 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 21 "dw_join_copy_det_csr_kernel" 4 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 22 "dw_join_probe_count_kernel" 11 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 23 "dw_join_probe_emit_kernel" 16 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 24 "dw_agg_init_slots_kernel" 6 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 25 "dw_agg_phase_a_kernel" 7 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 26 "dw_agg_phase_b_validate_kernel" 8 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 27 "dw_agg_phase_c_commit_kernel" 13 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 28 "dw_tpch_q6_partials_kernel" 10 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m2 29 "dw_tpch_q6_finalize_kernel" 3 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m3 30 "dw_vec_fill_empty_kernel" 4 32 sc) r))
+           (r (if (fx= r 0) (warm-k e m3 31 "dw_vec_exact_splitn_kernel" 19 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m3 32 "dw_vec_merge_partials_kernel" 9 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m3 33 "dw_vec_rerank_fp32_kernel" 12 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m3 34 "dw_ivf_validate_postings_kernel" 7 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m3 35 "dw_ivf_coarse_kernel" 13 256 sc) r))
+           (r (if (fx= r 0) (warm-k e m3 36 "dw_ivf_adc_probe_kernel" 21 256 sc) r)))
+      (if (fx= r 0) (warm-k e m3 37 "dw_vec_graph_search_kernel" 36 256 sc) r)))
+
+  ;; Allocate R0..R4 either as one contiguous VRAM slab (default) or 5 separate cuMemAlloc_v2 blocks (DW_SPLIT_ALLOC_MODE=1).
+  (def- alloc-arena-regions ((e int) (tot int)) -> bool !ffi
+    (let ((split (cu/dw-split-alloc-enabled)))
+      (ffi-write-i32 e 35896 split)
+      (if (fx= split 0)
+        (if (not (fx= (cu/cu-alloc-at (+ e 552) tot) 0)) nil
+          (let ((sb (ffi-read-u64 e 552)))
+            (ffi-write-u64 e 35904 (+ sb (ffi-read-u64 e 256)))
+            (ffi-write-u64 e 35912 (+ sb (ffi-read-u64 e 272)))
+            (ffi-write-u64 e 35920 (+ sb (ffi-read-u64 e 288)))
+            (ffi-write-u64 e 35928 (+ sb (ffi-read-u64 e 304)))
+            (ffi-write-u64 e 35936 (+ sb (ffi-read-u64 e 320))) t))
+        (let* ((s0 (ffi-read-u64 e 264)) (s1 (ffi-read-u64 e 280))
+               (s2 (ffi-read-u64 e 296)) (s3 (ffi-read-u64 e 312)) (s4 (ffi-read-u64 e 328))
+               (a0 (if (> s0 0) (cu/cu-alloc-at (+ e 35904) s0) 0))
+               (a1 (if (and (fx= a0 0) (> s1 0)) (cu/cu-alloc-at (+ e 35912) s1) a0))
+               (a2 (if (and (fx= a1 0) (> s2 0)) (cu/cu-alloc-at (+ e 35920) s2) a1))
+               (a3 (if (and (fx= a2 0) (> s3 0)) (cu/cu-alloc-at (+ e 35928) s3) a2))
+               (a4 (if (and (fx= a3 0) (> s4 0)) (cu/cu-alloc-at (+ e 35936) s4) a3)))
+          (fx= a4 0)))))
+
+  ;; Free contiguous VRAM slab or Gate-M split region allocations.
+  (def- free-arena-regions ((e int)) -> i64 !ffi
+    (if (fx= (ffi-read-i32 e 35896) 0)
+      (if (not (= (ffi-read-u64 e 552) 0)) (cu/cu-free (ffi-read-u64 e 552)) 0)
+      (progn
+        (if (not (= (ffi-read-u64 e 35904) 0)) (cu/cu-free (ffi-read-u64 e 35904)) 0)
+        (if (not (= (ffi-read-u64 e 35912) 0)) (cu/cu-free (ffi-read-u64 e 35912)) 0)
+        (if (not (= (ffi-read-u64 e 35920) 0)) (cu/cu-free (ffi-read-u64 e 35920)) 0)
+        (if (not (= (ffi-read-u64 e 35928) 0)) (cu/cu-free (ffi-read-u64 e 35928)) 0)
+        (if (not (= (ffi-read-u64 e 35936) 0)) (cu/cu-free (ffi-read-u64 e 35936)) 0) 0)))
+
+  ;; ============================================================================
+  ;; Lifecycle: Destroy & Create (exact quarantine semantics matching test_dw_fault_inject)
+  ;; ============================================================================
+  ;; Synchronize streams, quarantine pinned buffers on async failure, unload modules, and free DwEngine.
+  (def- destroy-engine-impl ((e int)) -> i64 !ffi
+    (if (= e 0) 0
+      (let* ((ctx (ffi-read-u64 e 488))
+             (dev-ok (and (not (= ctx 0)) (fx= (cu/cu-ctx-push ctx) 0)))
+             (sc (ffi-read-u64 e 608)) (sh (ffi-read-u64 e 616)) (sd (ffi-read-u64 e 624))
+             (streams-ok (and dev-ok
+                              (or (= sc 0) (fx= (cu/cu-stream-sync sc) 0))
+                              (or (= sh 0) (fx= (cu/cu-stream-sync sh) 0))
+                              (or (= sd 0) (fx= (cu/cu-stream-sync sd) 0))))
+             (need-ds (or (not streams-ok) (st/dw-eng-poisoned? e) (st/dw-eng-quarantined? e)))
+             (ds-ok (and dev-ok need-ds (fx= (cu/cu-ctx-sync) 0)))
+             (pin-ok (and dev-ok (or (not need-ds) ds-ok)))
+             (vm (+ e 35160)))
+        (destroy-col-fences e 0 (st/dw-eng-cfg-u32 e 12))
+        (destroy-hash-fences e 0 (st/dw-eng-cfg-u32 e 24))
+        (st/dw-fence-destroy (+ vm 160)) (st/dw-fence-destroy (+ vm 184))
+        (st/dw-fence-destroy (+ vm 208)) (st/dw-fence-destroy (+ vm 232))
+        (st/dw-fence-destroy (+ vm 256))
+        (if (not (= (ffi-read-u64 e 632) 0)) (cu/cu-ev-del (ffi-read-u64 e 632)) 0)
+        (if (not (= (ffi-read-u64 e 640) 0)) (cu/cu-ev-del (ffi-read-u64 e 640)) 0)
+        (if (not (= sc 0)) (cu/cu-stream-del sc) 0)
+        (if (not (= sh 0)) (cu/cu-stream-del sh) 0)
+        (if (not (= sd 0)) (cu/cu-stream-del sd) 0)
+        (if pin-ok
+          (progn
+            (if (not (= (ffi-read-u64 e 560) 0)) (cu/cu-free-host (ffi-read-u64 e 560)) 0)
+            (if (not (= (ffi-read-u64 e 568) 0)) (cu/cu-free-host (ffi-read-u64 e 568)) 0)
+            (if (not (= (ffi-read-u64 e 576) 0)) (cu/cu-free-host (ffi-read-u64 e 576)) 0)
+            (if (not (= (ffi-read-u64 e 584) 0)) (cu/cu-free-host (ffi-read-u64 e 584)) 0)
+            (if (not (= (ffi-read-u64 e 592) 0)) (cu/cu-free-host (ffi-read-u64 e 592)) 0) 0) 0)
+        (if dev-ok (free-arena-regions e) 0)
+        (if dev-ok
+          (progn
+            (if (not (= (ffi-read-u64 e 496) 0)) (cu/cu-mod-unload (ffi-read-u64 e 496)) 0)
+            (if (not (= (ffi-read-u64 e 504) 0)) (cu/cu-mod-unload (ffi-read-u64 e 504)) 0)
+            (if (not (= (ffi-read-u64 e 512) 0)) (cu/cu-mod-unload (ffi-read-u64 e 512)) 0) 0) 0)
+        (if dev-ok (st/dw-eng-ctx-leave e) 0)
+        (if (not (= ctx 0)) (cu/cu-prim-release (ffi-read-i32 e 456)) 0)
+        (cu/c-mu-destroy e) (cu/c-free e) 0)))
+
+  ;; Validate config, allocate VRAM slab or split R0..R4 blocks, load PTX modules, and warm up engine.
+  (def- create-engine-impl ((cfg int) (out-e int)) -> i64 !ffi
+    (if (or (= cfg 0) (= out-e 0)) (cu/DW_ERR_INVALID_ARG)
+      (let* ((_ (ffi-write-u64 out-e 0 0))
+             (e (cu/c-calloc 1 (st/ENG_BYTES))))
+        (if (= e 0) (cu/DW_ERR_VRAM_BUDGET)
+          (let ((prc (st/dw-compute-plan-impl cfg (+ e 240))))
+            (if (not (fx= prc 0)) (progn (cu/c-free e) prc)
+              (let* ((did (ffi-read-u32 cfg 8)) (tmp (+ e 1448))
+                     (ir (cu/cu-init))
+                     (cr (if (fx= ir 0) (cu/cu-dev-cnt tmp) ir))
+                     (dcnt (if (fx= cr 0) (ffi-read-i32 tmp 0) 0)))
+                (cond
+                  ((or (not (fx= cr 0)) (fx>= did dcnt)) (cu/c-free e) (cu/DW_ERR_UNSUPPORTED))
+                  ((not (fx= (cu/cu-dev-get tmp did) 0)) (cu/c-free e) (cu/DW_ERR_CUDA))
+                  (t
+                   (let* ((dev (ffi-read-i32 tmp 0))
+                          (a0 (cu/cu-dev-attr (+ e 460) 75 dev))
+                          (a1 (if (fx= a0 0) (cu/cu-dev-attr (+ e 464) 76 dev) a0))
+                          (a2 (if (fx= a1 0) (cu/cu-dev-attr (+ e 468) 16 dev) a1))
+                          (a3 (if (fx= a2 0) (cu/cu-dev-attr (+ e 476) 38 dev) a2))
+                          (a4 (if (fx= a3 0) (cu/cu-dev-attr (+ e 472) 97 dev) a3))
+                          (maj (ffi-read-i32 e 460)) (mn (ffi-read-i32 e 464))
+                          (opt (ffi-read-i32 e 472))
+                          (sm80 (and (fx= maj 8) (fx= mn 0) (fx>= opt 166912)))
+                          (sm90 (and (fx= maj 9) (fx= mn 0) (fx>= opt 232448))))
+                     (cond
+                       ((not (fx= a4 0)) (cu/c-free e) (cu/DW_ERR_CUDA))
+                       ((and (not sm80) (not sm90)) (cu/c-free e) (cu/DW_ERR_UNSUPPORTED))
+                       ((not (fx= (cu/cu-prim-retain (+ e 488) dev) 0)) (cu/c-free e) (cu/DW_ERR_CUDA))
+                       ((not (st/dw-eng-ctx-enter e))
+                        (cu/cu-prim-release dev) (cu/c-free e) (cu/DW_ERR_CUDA))
+                       (t
+                        (cu/c-mu-init e)
+                        (cu/c-memcpy (+ e 64) cfg 176)
+                        (ffi-write-i32 e 456 dev)
+                        (cu/c-clock-gettime 1 (+ e 672))
+                        (ffi-write-u64 e 520 e)
+                        (ffi-write-i32 e 520 (fxxor (fxxor (ffi-read-u32 e 520) (ffi-read-u32 e 680)) 2135587861))
+                        (ffi-write-i32 e 524 (fxxor (fxxor (ffi-read-u32 e 524) (ffi-read-u32 e 672)) 2654435769))
+                        (cu/c-memset (+ e 672) 0 16)
+                        (let* ((sb0 (ffi-read-u64 cfg 160))
+                               (sb (if (> sb0 0) sb0 4194304))
+                               (_ (ffi-write-u64 e 600 sb))
+                               (mi0 (cu/cu-mem-info-at (+ e 536) (+ e 528)))
+                               (fr0 (ffi-read-u64 e 536))
+                               (bud (ffi-read-u64 cfg 168))
+                               (lim (if (> bud 0) bud (* (/ fr0 100) 85)))
+                               (tot (ffi-read-u64 e 448)))
+                          (cond
+                            ((not (fx= mi0 0)) (st/dw-eng-ctx-leave e) (destroy-engine-impl e) (cu/DW_ERR_CUDA))
+                            ((> tot lim) (st/dw-eng-ctx-leave e) (destroy-engine-impl e) (cu/DW_ERR_VRAM_BUDGET))
+                            ((or (not (alloc-arena-regions e tot))
+                                 (not (fx= (cu/cu-alloc-host-at (+ e 560) sb) 0))
+                                 (not (fx= (cu/cu-alloc-host-at (+ e 568) sb) 0))
+                                 (not (fx= (cu/cu-alloc-host-at (+ e 576) sb) 0))
+                                 (not (fx= (cu/cu-alloc-host-at (+ e 584) sb) 0))
+                                 (not (fx= (cu/cu-alloc-host-at (+ e 592) sb) 0)))
+                             (st/dw-eng-ctx-leave e) (destroy-engine-impl e) (cu/DW_ERR_VRAM_BUDGET))
+                            ((or (not (fx= (cu/cu-stream-new-at (+ e 608)) 0))
+                                 (not (fx= (cu/cu-stream-new-at (+ e 616)) 0))
+                                 (not (fx= (cu/cu-stream-new-at (+ e 624)) 0))
+                                 (not (fx= (cu/cu-ev-new-timed-at (+ e 632)) 0))
+                                 (not (fx= (cu/cu-ev-new-timed-at (+ e 640)) 0)))
+                             (st/dw-eng-ctx-leave e) (destroy-engine-impl e) (cu/DW_ERR_CUDA))
+                            (t
+                             (let* ((sc (ffi-read-u64 e 608)) (sh (ffi-read-u64 e 616)) (sd (ffi-read-u64 e 624))
+                                    (vm (+ e 35160))
+                                    (fok (and (init-col-fences e 0 (st/dw-eng-cfg-u32 e 12) sc)
+                                              (init-hash-fences e 0 (st/dw-eng-cfg-u32 e 24) 0 sc)
+                                              (st/dw-fence-init e (+ vm 160) sc)
+                                              (st/dw-fence-init e (+ vm 184) sc)
+                                              (st/dw-fence-init e (+ vm 208) sc)
+                                              (st/dw-fence-init e (+ vm 232) sc)
+                                              (st/dw-fence-init e (+ vm 256) sc)))
+                                    (arch (if sm90 "sm_90a" "sm_80"))
+                                    (mr1 (if fok (load-mod (+ e 496) 1 arch) -1))
+                                    (mr2 (if (fx= mr1 0) (load-mod (+ e 504) 2 arch) -1))
+                                    (mr3 (if (fx= mr2 0) (load-mod (+ e 512) 3 arch) -1))
+                                    (m1 (ffi-read-u64 e 496))
+                                    (m2 (ffi-read-u64 e 504))
+                                    (m3 (ffi-read-u64 e 512)))
+                               (if (or (not fok) (not (fx= mr1 0)) (not (fx= mr2 0)) (not (fx= mr3 0)))
+                                 (progn (st/dw-eng-ctx-leave e) (destroy-engine-impl e) (cu/DW_ERR_CUDA))
+                                 (let* ((e0 (ffi-read-u64 e 632)) (e1 (ffi-read-u64 e 640)) (r3 (st/dw-r3-ptr e))
+                                        (p0 (ffi-read-u64 e 560)) (p2 (ffi-read-u64 e 576))
+                                        (_ (cu/c-memset p0 0 256))
+                                        (_ (cu/c-memset p2 0 256))
+                                        (w0 (cu/cu-memset-async r3 0 2048 sc))
+                                        (w1 (if (fx= w0 0) (cu/cu-ev-rec e0 sh) w0))
+                                        (w2 (if (fx= w1 0) (cu/cu-stream-wait-ev sc e0) w1))
+                                        (w3 (if (fx= w2 0) (cu/cu-ev-rec e1 sc) w2))
+                                        (w4 (if (fx= w3 0) (cu/cu-stream-wait-ev sh e1) w3))
+                                        (w5 (if (fx= w4 0) (cu/cu-stream-wait-ev sd e1) w4))
+                                        (w6 (if (fx= w5 0) (cu/cu-ev-rec e0 sd) w5))
+                                        (w7 (if (fx= w6 0) (cu/cu-stream-wait-ev sc e0) w6))
+                                        ;; Strictly disjoint, initialized 8-byte ranges across sc/sh/sd.
+                                        (w8 (if (fx= w7 0) (cu/cu-htod-async r3 p0 8 sc) w7))
+                                        (w8b (if (fx= w8 0) (cu/cu-dtoh-async p2 r3 8 sc) w8))
+                                        (w8c (if (fx= w8b 0) (cu/cu-htod-async (+ r3 64) (+ p0 64) 8 sh) w8b))
+                                        (w8d (if (fx= w8c 0) (cu/cu-dtoh-async (+ p2 128) (+ r3 128) 8 sd) w8c))
+                                        (w8e (if (fx= w8d 0) (cu/cu-stream-sync sh) w8d))
+                                        (w8f (if (fx= w8e 0) (cu/cu-stream-sync sd) w8e))
+                                        (w8p (if (fx= w8f 0) (warm-ev-pool e0 e1 sc sh sd 32) w8f))
+                                        (w8p1 (if (fx= w8p 0) (cu/cu-stream-sync sc) w8p))
+                                        (w8p2 (if (fx= w8p1 0) (cu/cu-stream-sync sh) w8p1))
+                                        (w8p3 (if (fx= w8p2 0) (cu/cu-stream-sync sd) w8p2))
+                                        (w8g (if (fx= w8p3 0) (cu/cu-memset-async r3 0 2048 sc) w8p3))
+                                        (w9 (if (fx= w8g 0) (warmup-all-kernels e m1 m2 m3 sc) w8g))
+                                        (w9s (if (fx= w9 0) (cu/cu-stream-sync sc) w9))
+                                        (w9a (if (fx= w9s 0) (warmup-all-kernels e m1 m2 m3 sc) w9s))
+                                        (w9b (if (fx= w9a 0) (cu/cu-ev-rec e0 sc) w9a))
+                                        (w9c (if (fx= w9b 0) (cu/cu-ev-rec e1 sc) w9b))
+                                        (w10 (if (fx= w9c 0) (cu/cu-stream-sync sc) w9c))
+                                        (w10a (if (fx= w10 0) (warmup-all-kernels e m1 m2 m3 sc) w10))
+                                        (w10b (if (fx= w10a 0) (cu/cu-stream-sync sc) w10a))
+                                        (w11 (if (fx= w10b 0) (cu/cu-ev-elapsed-at (+ e 1432) e0 e1) w10b)))
+                                   (if (not (fx= w11 0))
+                                     (progn (st/dw-eng-ctx-leave e) (destroy-engine-impl e) (cu/DW_ERR_CUDA))
+                                     (progn
+                                       (cu/cu-mem-info-at (+ e 544) tmp)
+                                       (st/dw-eng-ctx-leave e)
+                                       (ffi-write-u64 out-e 0 e) (cu/DW_OK)))))))))))))))))))))
+
+  ;; ============================================================================
+  ;; Column APIs (dw_col_upload, dw_col_download, dw_col_set_dict_meta, dw_col_clear)
+  ;; ============================================================================
+  (def- col-upload-impl ((e int) (cid i64) (data int) (db int) (vw int) (vb int) (nr-u int) (dt i64)) -> i64 !ffi
+    (if (or (= e 0) (fx>= cid (st/dw-eng-cfg-u32 e 12))) (cu/DW_ERR_INVALID_ARG)
+      (let* ((eb (st/dw-dtype-bytes dt)) (vneed (* (/ (+ nr-u 31) 32) 4)))
+        (if (or (fx= eb 0) (fx> eb (st/dw-eng-cfg-u32 e 20)) (> nr-u (st/dw-eng-cfg-u32 e 16))
+                (and (> nr-u 0) (or (= data 0) (< db (* nr-u eb))))
+                (and (not (= vw 0)) (< vb vneed)))
+          (cu/DW_ERR_INVALID_ARG)
+          (progn
+            (cu/c-mu-lock e)
+            (let* ((tp (+ e 1448)) (_ (ffi-write-u64 tp 0 nr-u)) (nr (ffi-read-i64 tp 0))
+                   (cm (st/dw-col-ptr e cid))
+                   (rc
+                     (cond
+                       ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+                       ((or (fx= (ffi-read-u32 cm 0) 1) (not (= (ffi-read-u64 cm 48) 0))) (cu/DW_ERR_BUSY))
+                       ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                       (t
+                        (ffi-write-i32 cm 0 0) (ffi-write-u64 cm 24 0) (ffi-write-i32 cm 20 0)
+                        (ffi-write-i32 cm 32 0) (ffi-write-u64 cm 40 (+ (ffi-read-u64 cm 40) 1))
+                        (let* ((sh (ffi-read-u64 e 616)) (dd (st/dw-col-data-ptr e cid))
+                               (dv (st/dw-col-valid-ptr e cid)) (cd (* nr eb))
+                               (r0 (st/dw-fence-wait-writer sh (+ cm 104)))
+                               (r1 (if (and (fx= r0 0) (> cd 0)) (cu/cu-htod-async dd data cd sh) r0))
+                               (enq1 (and (fx= r0 0) (> cd 0) (fx= r1 0)))
+                               (r2 (if (fx= r1 0) (cu/cu-memset-async (+ dd cd) 0 64 sh) r1))
+                               (hasv (and (not (= vw 0)) (> vneed 0)))
+                               (r3 (if (and (fx= r2 0) hasv) (cu/cu-htod-async dv vw vneed sh) r2))
+                               (enq2 (or enq1 (and (fx= r2 0) hasv (fx= r3 0))))
+                               (r4 (if (and (fx= r3 0) hasv (not (fx= (fxand nr 31) 0)))
+                                     (let* ((pw (ffi-read-u64 e 560)) (widx (fxshr nr 5))
+                                            (msk (fx- (fxshl 1 (fxand nr 31)) 1)))
+                                       (ffi-write-i32 pw 0 (fxand (ffi-read-u32 vw (fx* widx 4)) msk))
+                                       (cu/cu-htod-async (+ dv (fx* widx 4)) pw 4 sh)) r3))
+                               (r5 (if (and (fx= r4 0) hasv) (cu/cu-memset-async (+ dv vneed) 0 64 sh) r4))
+                               (r6 (if (fx= r5 0) (st/dw-fence-record-writer sh (+ cm 104)) r5))
+                               (se (if (or (fx= r6 0) enq2) (cu/cu-stream-sync sh) 0)))
+                          (st/dw-eng-ctx-leave e)
+                          (let ((ce (if (fx= r6 0) se r6)))
+                            (if (not (fx= ce 0)) (progn (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                              (progn
+                                (ffi-write-i32 cm 16 (if hasv 1 0)) (ffi-write-i32 cm 4 dt)
+                                (ffi-write-u64 cm 8 nr) (ffi-write-i32 cm 0 2)
+                                (ffi-write-u64 cm 40 (+ (ffi-read-u64 cm 40) 1)) (cu/DW_OK)))))))))
+              (cu/c-mu-unlock e) rc))))))
+
+  ;; Download column payload and optional validity bitmap from device slot to host buffers.
+  (def- col-download-impl ((e int) (cid i64) (od int) (dcap int) (ov int) (vcap int) (onr int) (odt int)) -> i64 !ffi
+    (if (or (= e 0) (fx>= cid (st/dw-eng-cfg-u32 e 12))) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let* ((cm (st/dw-col-ptr e cid)) (nr (ffi-read-u64 cm 8)) (dt (ffi-read-u32 cm 4))
+               (eb (st/dw-dtype-bytes dt)) (dn (* nr eb)) (vn (* (/ (+ nr 31) 32) 4))
+               (hv (ffi-read-u32 cm 16))
+               (rc
+                 (cond
+                   ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+                   ((not (fx= (ffi-read-u32 cm 0) 2)) (cu/DW_ERR_INVALID_ARG))
+                   ((and (> dn 0) (or (= od 0) (< dcap dn))) (cu/DW_ERR_OUT_CAPACITY))
+                   ((and (not (fx= hv 0)) (not (= ov 0)) (< vcap vn)) (cu/DW_ERR_OUT_CAPACITY))
+                   ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                   (t
+                    (let* ((sd (ffi-read-u64 e 624))
+                           (r0 (st/dw-fence-wait-reader sd (+ cm 104)))
+                           (r1 (if (and (fx= r0 0) (> dn 0)) (cu/cu-dtoh-async od (st/dw-col-data-ptr e cid) dn sd) r0))
+                           (enq1 (and (fx= r0 0) (> dn 0) (fx= r1 0)))
+                           (r2 (if (and (fx= r1 0) (not (fx= hv 0)) (not (= ov 0)) (> vn 0))
+                                 (cu/cu-dtoh-async ov (st/dw-col-valid-ptr e cid) vn sd) r1))
+                           (enq2 (or enq1 (and (fx= r1 0) (not (fx= hv 0)) (not (= ov 0)) (> vn 0) (fx= r2 0))))
+                           (r3 (if (fx= r2 0) (st/dw-fence-record-reader sd (+ cm 104) 1) r2))
+                           (se (if (or (fx= r3 0) enq2) (cu/cu-stream-sync sd) 0)))
+                      (st/dw-eng-ctx-leave e)
+                      (let ((ce (if (fx= r3 0) se r3)))
+                        (if (not (fx= ce 0)) (progn (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                          (progn
+                            (if (not (= onr 0)) (ffi-write-u64 onr 0 nr) 0)
+                            (if (not (= odt 0)) (ffi-write-i32 odt 0 dt) 0)
+                            (cu/DW_OK)))))))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; ============================================================================
+  ;; All 46 Exported C-ABI v1 Implementations & export-c Declarations
+  ;; ============================================================================
+  (def- exp-compute-plan ((cfg int) (out int)) -> i64 !ffi (st/dw-compute-plan-impl cfg out))
+  ;; C-ABI export wrapper for arena-plan-equal.
+  (def- exp-arena-plan-equal ((a int) (b int)) -> i64 !ffi (st/dw-arena-plan-equal-impl a b))
+  ;; C-ABI export wrapper for engine-create.
+  (def- exp-engine-create ((cfg int) (out int)) -> i64 !ffi (create-engine-impl cfg out))
+  ;; C-ABI export wrapper for engine-destroy.
+  (def- exp-engine-destroy ((e int)) -> i64 !ffi (destroy-engine-impl e) 0)
+
+  ;; C-ABI export wrapper for engine-sync.
+  (def- exp-engine-sync ((e int)) -> i64 !ffi
+    (if (= e 0) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let ((rc (cond
+                    ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+                    ((not (st/dw-eng-ctx-enter e)) (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))
+                    (t
+                     (let* ((r0 (cu/cu-stream-sync (ffi-read-u64 e 608)))
+                            (r1 (if (fx= r0 0) (cu/cu-stream-sync (ffi-read-u64 e 616)) r0))
+                            (r2 (if (fx= r1 0) (cu/cu-stream-sync (ffi-read-u64 e 624)) r1)))
+                       (st/dw-eng-ctx-leave e)
+                       (if (fx= r2 0) (cu/DW_OK) (progn (st/dw-eng-poison! e) (cu/DW_ERR_CUDA))))))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; C-ABI export wrapper for engine-get-vram-stats.
+  (def- exp-engine-get-vram-stats ((e int) (out int)) -> i64 !ffi
+    (if (or (= e 0) (= out 0) (not (fx= (ffi-read-u32 out 0) 1)) (not (fx= (ffi-read-u32 out 4) 72)))
+      (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let ((f0 (ffi-read-u64 e 536)) (f1 (ffi-read-u64 e 544)))
+          (ffi-write-i32 out 8 (ffi-read-i32 e 460)) (ffi-write-i32 out 12 (ffi-read-i32 e 464))
+          (ffi-write-i32 out 16 (ffi-read-i32 e 472)) (ffi-write-i32 out 20 (ffi-read-i32 e 468))
+          (ffi-write-u64 out 24 (ffi-read-u64 e 448)) (ffi-write-u64 out 32 (* 5 (ffi-read-u64 e 600)))
+          (ffi-write-u64 out 40 (ffi-read-u64 e 528)) (ffi-write-u64 out 48 f0)
+          (ffi-write-u64 out 56 f1) (ffi-write-u64 out 64 (if (>= f0 f1) (- f0 f1) 0)))
+        (cu/c-mu-unlock e) (cu/DW_OK))))
+
+  ;; C-ABI export wrapper for graph-invalidate.
+  (def- exp-graph-invalidate ((e int)) -> i64 !ffi
+    (if (= e 0) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let ((rc (if (st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED)
+                    (let ((vm (+ e 35160)))
+                      (ffi-write-i32 vm 20 0) (ffi-write-u64 vm 144 (+ (ffi-read-u64 vm 144) 1)) (cu/DW_OK)))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; C-ABI export wrapper for col-upload.
+  (def- exp-col-upload ((e int) (cid i64) (data int) (db int) (vw int) (vb int) (nr int) (dt i64)) -> i64 !ffi
+    (col-upload-impl e cid data db vw vb nr dt))
+
+  ;; C-ABI export wrapper for col-download.
+  (def- exp-col-download ((e int) (cid i64) (od int) (dc int) (ov int) (vc int) (onr int) (odt int)) -> i64 !ffi
+    (col-download-impl e cid od dc ov vc onr odt))
+
+  ;; C-ABI export wrapper for col-set-dict-meta.
+  (def- exp-col-set-dict-meta ((e int) (cid i64) (did int) (isrt i64) (card i64)) -> i64 !ffi
+    (if (or (= e 0) (fx>= cid (st/dw-eng-cfg-u32 e 12)) (not (st/dw-is-bool isrt))
+            (and (not (= did 0)) (fx= card 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let* ((cm (st/dw-col-ptr e cid))
+               (rc (cond
+                     ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+                     ((or (fx= (ffi-read-u32 cm 0) 1) (not (= (ffi-read-u64 cm 48) 0))) (cu/DW_ERR_BUSY))
+                     ((and (not (= did 0)) (fx= (ffi-read-u32 cm 0) 2) (not (fx= (ffi-read-u32 cm 4) 2)))
+                      (cu/DW_ERR_INVALID_ARG))
+                     (t (ffi-write-u64 cm 24 did) (ffi-write-i32 cm 20 isrt) (ffi-write-i32 cm 32 card)
+                        (ffi-write-u64 cm 40 (+ (ffi-read-u64 cm 40) 1)) (cu/DW_OK)))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; C-ABI export wrapper for col-clear.
+  (def- exp-col-clear ((e int) (cid i64)) -> i64 !ffi
+    (if (or (= e 0) (fx>= cid (st/dw-eng-cfg-u32 e 12))) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (cu/c-mu-lock e)
+        (let* ((cm (st/dw-col-ptr e cid))
+               (rc (cond
+                     ((st/dw-eng-poisoned? e) (cu/DW_ERR_POISONED))
+                     ((or (fx= (ffi-read-u32 cm 0) 1) (not (= (ffi-read-u64 cm 48) 0))) (cu/DW_ERR_BUSY))
+                     (t (ffi-write-i32 cm 0 0) (ffi-write-u64 cm 8 0) (ffi-write-i32 cm 16 0)
+                        (ffi-write-u64 cm 24 0) (ffi-write-i32 cm 20 0) (ffi-write-i32 cm 32 0)
+                        (ffi-write-u64 cm 40 (+ (ffi-read-u64 cm 40) 1)) (cu/DW_OK)))))
+          (cu/c-mu-unlock e) rc))))
+
+  ;; C-ABI export wrapper for op-filter-scan.
+  (def- exp-op-filter-scan ((e int) (sp int) (oc int) (m int)) -> i64 !ffi (rop/dw-op-filter-scan-impl e sp oc m))
+  ;; C-ABI export wrapper for op-radix-sort.
+  (def- exp-op-radix-sort ((e int) (sp int) (m int)) -> i64 !ffi (rop/dw-op-radix-sort-impl e sp m))
+  ;; C-ABI export wrapper for op-hash-join-build.
+  (def- exp-op-hash-join-build ((e int) (sp int) (m int)) -> i64 !ffi (rop/dw-op-hash-join-build-impl e sp m))
+  ;; C-ABI export wrapper for op-hash-join-probe.
+  (def- exp-op-hash-join-probe ((e int) (sp int) (om int) (m int)) -> i64 !ffi (rop/dw-op-hash-join-probe-impl e sp om m))
+  ;; C-ABI export wrapper for op-hash-groupby.
+  (def- exp-op-hash-groupby ((e int) (sp int) (og int) (m int)) -> i64 !ffi (rop/dw-op-hash-groupby-impl e sp og m))
+  ;; C-ABI export wrapper for op-tpch-query.
+  (def- exp-op-tpch-query ((e int) (sp int) (orows int) (m int)) -> i64 !ffi (rop/dw-op-tpch-query-impl e sp orows m))
+
+  ;; C-ABI export wrapper for vec-upload-base.
+  (def- exp-vec-upload-base ((e int) (hp int) (hb int) (nv i64) (d i64) (st i64) (dt i64) (sc int) (scc i64)) -> i64 !ffi
+    (vop/dw-vec-upload-common e 0 hp hb nv d st dt sc scc))
+  ;; C-ABI export wrapper for vec-upload-queries.
+  (def- exp-vec-upload-queries ((e int) (hp int) (hb int) (qc i64) (d i64) (st i64) (dt i64) (sc int) (scc i64)) -> i64 !ffi
+    (vop/dw-vec-upload-common e 1 hp hb qc d st dt sc scc))
+  ;; C-ABI export wrapper for vec-upload-base-fp32.
+  (def- exp-vec-upload-base-fp32 ((e int) (hf int) (hb int) (nv i64) (d i64) (st i64)) -> i64 !ffi
+    (vop/dw-vec-upload-aux-fp32 e 0 hf hb nv d st))
+  ;; C-ABI export wrapper for vec-upload-queries-fp32.
+  (def- exp-vec-upload-queries-fp32 ((e int) (hf int) (hb int) (qc i64) (d i64) (st i64)) -> i64 !ffi
+    (vop/dw-vec-upload-aux-fp32 e 1 hf hb qc d st))
+  ;; C-ABI export wrapper for vec-download-results.
+  (def- exp-vec-download-results ((e int) (hd int) (dc int) (hi int) (ic int) (oq int) (ok int)) -> i64 !ffi
+    (vop/dw-vec-download-results-impl e hd dc hi ic oq ok))
+  ;; C-ABI export wrapper for vec-exact-search.
+  (def- exp-vec-exact-search ((e int) (sp int) (m int)) -> i64 !ffi (vop/dw-vec-exact-search-impl e sp m))
+  ;; C-ABI export wrapper for vec-ivfpq-load-prebuilt-packed.
+  (def- exp-vec-ivfpq-load-prebuilt-packed ((a int)) -> i64 !ffi
+    (vop/dw-vec-ivfpq-load-prebuilt-impl
+      (ffi-read-u64 a 0) (ffi-read-i64 a 8) (ffi-read-i64 a 16) (ffi-read-i64 a 24)
+      (ffi-read-i64 a 32) (ffi-read-i64 a 40) (ffi-read-u64 a 48) (ffi-read-u64 a 56)
+      (ffi-read-u64 a 64) (ffi-read-u64 a 72) (ffi-read-u64 a 80) (ffi-read-u64 a 88)
+      (ffi-read-u64 a 96) (ffi-read-u64 a 104) (ffi-read-u64 a 112) (ffi-read-u64 a 120)
+      (ffi-read-u64 a 128) (ffi-read-u64 a 136)))
+  ;; C-ABI export wrapper for vec-ivfpq-build.
+  (def- exp-vec-ivfpq-build ((e int) (nl i64) (ms i64) (mt i64) (pn i64) (im i64) (ki i64) (sd int) (m int)) -> i64 !ffi
+    (vop/dw-vec-ivfpq-build-impl e nl ms pn))
+  ;; C-ABI export wrapper for vec-ivfpq-search.
+  (def- exp-vec-ivfpq-search ((e int) (sp int) (m int)) -> i64 !ffi (vop/dw-vec-ivfpq-search-impl e sp m))
+  ;; C-ABI export wrapper for vec-graph-load-packed.
+  (def- exp-vec-graph-load-packed ((a int)) -> i64 !ffi
+    (vop/dw-vec-graph-load-impl
+      (ffi-read-u64 a 0) (ffi-read-i64 a 8) (ffi-read-i64 a 16) (ffi-read-i64 a 24)
+      (ffi-read-i64 a 32) (ffi-read-i64 a 40) (ffi-read-u64 a 48) (ffi-read-i64 a 56)
+      (ffi-read-u64 a 64) (ffi-read-i64 a 72) (ffi-read-u64 a 80) (ffi-read-i64 a 88)
+      (ffi-read-u64 a 96) (ffi-read-i64 a 104) (ffi-read-u64 a 112) (ffi-read-i64 a 120)
+      (ffi-read-u64 a 128) (ffi-read-i64 a 136)))
+  ;; C-ABI export wrapper for vec-graph-search.
+  (def- exp-vec-graph-search ((e int) (sp int) (m int)) -> i64 !ffi (vop/dw-vec-graph-search-impl e sp m))
+
+  ;; C-ABI export wrapper for ffi-engine-create.
+  (def- exp-ffi-engine-create ((cfg int) (oh int)) -> i64 !ffi
+    (if (or (= cfg 0) (= oh 0)) (cu/DW_ERR_INVALID_ARG)
+      (let* ((_ (ffi-write-u64 oh 0 0)) (ep (cu/c-calloc 1 8)))
+        (if (= ep 0) (cu/DW_ERR_VRAM_BUDGET)
+          (let ((rc (create-engine-impl cfg ep)))
+            (if (not (fx= rc 0)) (progn (cu/c-free ep) rc)
+              (let* ((eng (ffi-read-u64 ep 0)) (_ (cu/c-free ep))
+                     (r2 (reg/dw-ffi-create-with eng oh)))
+                (if (not (fx= r2 0)) (progn (destroy-engine-impl eng) r2) (cu/DW_OK)))))))))
+
+  ;; C-ABI export wrapper for ffi-engine-destroy.
+  (def- exp-ffi-engine-destroy ((h int)) -> i64 !ffi
+    (let ((eng (reg/dw-ffi-destroy-with h)))
+      (if (= eng 0) (cu/DW_ERR_INVALID_ARG) (progn (destroy-engine-impl eng) (cu/DW_OK)))))
+
+  ;; C-ABI export wrapper for ffi-stage-acquire-lease.
+  (def- exp-ffi-stage-acquire-lease ((h int) (ot int)) -> i64 !ffi (reg/dw-ffi-acquire-lease-impl h ot))
+  ;; C-ABI export wrapper for ffi-stage-abort-lease.
+  (def- exp-ffi-stage-abort-lease ((h int) (tok int)) -> i64 !ffi (reg/dw-ffi-abort-lease-impl h tok))
+  ;; C-ABI export wrapper for ffi-stage-begin-col.
+  (def- exp-ffi-stage-begin-col ((h int) (tok int) (cid i64) (tr int) (dt i64) (hv i64)) -> i64 !ffi
+    (reg/dw-ffi-begin-col-impl h tok cid tr dt hv))
+  ;; C-ABI export wrapper for ffi-stage-write.
+  (def- exp-ffi-stage-write ((h int) (tok int) (off int) (src int) (n int)) -> i64 !ffi
+    (reg/dw-ffi-write-impl h tok off src n))
+  ;; C-ABI export wrapper for ffi-stage-read.
+  (def- exp-ffi-stage-read ((h int) (tok int) (off int) (dst int) (n int)) -> i64 !ffi
+    (reg/dw-ffi-read-impl h tok off dst n))
+  ;; C-ABI export wrapper for ffi-stage-commit-chunk.
+  (def- exp-ffi-stage-commit-chunk ((h int) (tok int) (cid i64) (ro int) (cr int) (isv i64)) -> i64 !ffi
+    (reg/dw-ffi-commit-chunk-impl h tok cid ro cr isv))
+  ;; C-ABI export wrapper for ffi-stage-finalize-col.
+  (def- exp-ffi-stage-finalize-col ((h int) (tok int) (cid i64)) -> i64 !ffi
+    (reg/dw-ffi-finalize-col-impl h tok cid))
+
+  ;; Convert a range-checked unsigned 32-bit int value to a masked fixnum.
+  (def- u32-mask ((x int)) -> i64 (fxand (f64->int (f64 x)) 4294967295))
+
+  ;; Convert a range-checked signed 32-bit int value to a fixnum.
+  (def- s32-val ((x int)) -> i64 (f64->int (f64 x)))
+
+  ;; Create a relational-only engine handle via the Alien _aln FFI path.
+  (def- exp-ffi-engine-create-rel-aln ((did int) (mc int) (mr int) (eb int)) -> int !ffi
+    (if (or (< did 0) (> did 4294967295) (< mc 0) (> mc 4294967295)
+            (< mr 0) (> mr (cu/DW_MAX_ROWS)) (< eb 0) (> eb 16))
+      -1
+      (let ((buf (cu/c-calloc 1 192)))
+        (if (= buf 0) -3
+          (progn
+            (ffi-write-i32 buf 0 1) (ffi-write-i32 buf 4 176) (ffi-write-i32 buf 8 (u32-mask did))
+            (ffi-write-i32 buf 12 (u32-mask mc)) (ffi-write-i32 buf 16 (u32-mask mr)) (ffi-write-i32 buf 20 (u32-mask eb))
+            (ffi-write-i32 buf 24 1) (ffi-write-i32 buf 28 16) (ffi-write-i32 buf 32 8)
+            (ffi-write-i32 buf 36 1024) (ffi-write-u64 buf 112 1024)
+            (let* ((hp (+ buf 176))
+                   (rc (exp-ffi-engine-create buf hp))
+                   (hv (ffi-read-u64 hp 0)))
+              (cu/c-free buf)
+              (if (fx= rc 0) hv (fx- 0 rc))))))))
+
+  ;; Destroy an FFI engine handle via the Alien _aln path.
+  (def- exp-ffi-engine-destroy-aln ((h int)) -> i64 !ffi
+    (if (<= h 0) -1 (let ((rc (exp-ffi-engine-destroy h))) (if (fx= rc 0) 0 (fx- 0 rc)))))
+
+  ;; Acquire an exclusive pinned staging lease via the Alien _aln path.
+  (def- exp-ffi-stage-acquire-lease-aln ((h int)) -> int !ffi
+    (if (<= h 0) -1 (reg/dw-ffi-acquire-lease-aln-impl h)))
+
+  ;; Abort an active staging lease via the Alien _aln path.
+  (def- exp-ffi-stage-abort-lease-aln ((h int) (tok int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0)) -1
+      (let ((rc (reg/dw-ffi-abort-lease-impl h tok))) (if (fx= rc 0) 0 (fx- 0 rc)))))
+
+  ;; Write a signed 32-bit integer into leased pinned staging memory via _aln.
+  (def- exp-ffi-stage-write-i32-aln ((h int) (tok int) (off int) (v int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0) (< off 0) (< v -2147483648) (> v 2147483647)) -1
+      (reg/dw-ffi-write-i32-aln-impl h tok off (s32-val v))))
+
+  ;; Read a signed 32-bit integer from leased pinned staging memory via _aln.
+  (def- exp-ffi-stage-read-i32-aln ((h int) (tok int) (off int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0) (< off 0)) -2147483649
+      (reg/dw-ffi-read-i32-aln-impl h tok off)))
+
+  ;; Begin staged column upload via the Alien _aln path.
+  (def- exp-ffi-stage-begin-col-aln ((h int) (tok int) (cid int) (tr int) (dt int) (hv int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0) (< cid 0) (> cid 4294967295)
+            (< tr 0) (> tr (cu/DW_MAX_ROWS)) (< dt 0) (> dt 4294967295) (and (not (= hv 0)) (not (= hv 1))))
+      -1
+      (let ((rc (reg/dw-ffi-begin-col-impl h tok (u32-mask cid) tr (u32-mask dt) (u32-mask hv))))
+        (if (fx= rc 0) 0 (fx- 0 rc)))))
+
+  ;; Commit one staged column chunk via the Alien _aln path.
+  (def- exp-ffi-stage-commit-chunk-aln ((h int) (tok int) (cid int) (ro int) (cr int) (isv int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0) (< cid 0) (> cid 4294967295) (< ro 0) (< cr 0) (and (not (= isv 0)) (not (= isv 1))))
+      -1
+      (let ((rc (reg/dw-ffi-commit-chunk-impl h tok (u32-mask cid) ro cr (u32-mask isv))))
+        (if (fx= rc 0) 0 (fx- 0 rc)))))
+
+  ;; Finalize a staged column upload via the Alien _aln path.
+  (def- exp-ffi-stage-finalize-col-aln ((h int) (tok int) (cid int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0) (< cid 0) (> cid 4294967295)) -1
+      (let ((rc (reg/dw-ffi-finalize-col-impl h tok (u32-mask cid)))) (if (fx= rc 0) 0 (fx- 0 rc)))))
+
+  ;; Exact 46 C-ABI v1 Exports matching alien_dw_gpu_cuda.h, dw_gpu_ffi.aln & dw_exports.map
+  (export-c "dw_compute_plan" exp-compute-plan ((cfg c-ptr) (out c-ptr)) -> i32)
+  (export-c "dw_arena_plan_equal" exp-arena-plan-equal ((a c-ptr) (b c-ptr)) -> i32)
+  (export-c "dw_engine_create" exp-engine-create ((cfg c-ptr) (out c-ptr)) -> i32)
+  (export-c "dw_engine_destroy" exp-engine-destroy ((e c-ptr)) -> void)
+  (export-c "dw_engine_sync" exp-engine-sync ((e c-ptr)) -> i32)
+  (export-c "dw_engine_get_vram_stats" exp-engine-get-vram-stats ((e c-ptr) (out c-ptr)) -> i32)
+  (export-c "dw_graph_invalidate" exp-graph-invalidate ((e c-ptr)) -> i32)
+  (export-c "dw_col_upload" exp-col-upload ((e c-ptr) (cid u32) (data c-ptr) (db u64) (vw c-ptr) (vb u64) (nr u64) (dt u32)) -> i32)
+  (export-c "dw_col_download" exp-col-download ((e c-ptr) (cid u32) (od c-ptr) (dc u64) (ov c-ptr) (vc u64) (onr c-ptr) (odt c-ptr)) -> i32)
+  (export-c "dw_col_set_dict_meta" exp-col-set-dict-meta ((e c-ptr) (cid u32) (did u64) (isrt u32) (card u32)) -> i32)
+  (export-c "dw_col_clear" exp-col-clear ((e c-ptr) (cid u32)) -> i32)
+  (export-c "dw_op_filter_scan" exp-op-filter-scan ((e c-ptr) (sp c-ptr) (oc c-ptr) (m c-ptr)) -> i32)
+  (export-c "dw_op_radix_sort" exp-op-radix-sort ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+  (export-c "dw_op_hash_join_build" exp-op-hash-join-build ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+  (export-c "dw_op_hash_join_probe" exp-op-hash-join-probe ((e c-ptr) (sp c-ptr) (om c-ptr) (m c-ptr)) -> i32)
+  (export-c "dw_op_hash_groupby" exp-op-hash-groupby ((e c-ptr) (sp c-ptr) (og c-ptr) (m c-ptr)) -> i32)
+  (export-c "dw_op_tpch_query" exp-op-tpch-query ((e c-ptr) (sp c-ptr) (orows c-ptr) (m c-ptr)) -> i32)
+  (export-c "dw_vec_upload_base" exp-vec-upload-base ((e c-ptr) (hp c-ptr) (hb u64) (nv u32) (d u32) (st u32) (dt u32) (sc c-ptr) (scc u32)) -> i32)
+  (export-c "dw_vec_upload_queries" exp-vec-upload-queries ((e c-ptr) (hp c-ptr) (hb u64) (qc u32) (d u32) (st u32) (dt u32) (sc c-ptr) (scc u32)) -> i32)
+  (export-c "dw_vec_upload_base_fp32" exp-vec-upload-base-fp32 ((e c-ptr) (hf c-ptr) (hb u64) (nv u32) (d u32) (st u32)) -> i32)
+  (export-c "dw_vec_upload_queries_fp32" exp-vec-upload-queries-fp32 ((e c-ptr) (hf c-ptr) (hb u64) (qc u32) (d u32) (st u32)) -> i32)
+  (export-c "dw_vec_download_results" exp-vec-download-results ((e c-ptr) (hd c-ptr) (dc u64) (hi c-ptr) (ic u64) (oq c-ptr) (ok c-ptr)) -> i32)
+  (export-c "dw_vec_exact_search" exp-vec-exact-search ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+  (export-c "dw_vec_ivfpq_load_prebuilt_packed" exp-vec-ivfpq-load-prebuilt-packed ((a c-ptr)) -> i32)
+  (export-c "dw_vec_ivfpq_build" exp-vec-ivfpq-build ((e c-ptr) (nl u32) (ms u32) (mt u32) (pn u32) (im u32) (ki u32) (sd u64) (m c-ptr)) -> i32)
+  (export-c "dw_vec_ivfpq_search" exp-vec-ivfpq-search ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+  (export-c "dw_vec_graph_load_packed" exp-vec-graph-load-packed ((a c-ptr)) -> i32)
+  (export-c "dw_vec_graph_search" exp-vec-graph-search ((e c-ptr) (sp c-ptr) (m c-ptr)) -> i32)
+  (export-c "dw_ffi_engine_create" exp-ffi-engine-create ((cfg c-ptr) (oh c-ptr)) -> i32)
+  (export-c "dw_ffi_engine_destroy" exp-ffi-engine-destroy ((h u64)) -> i32)
+  (export-c "dw_ffi_stage_acquire_lease" exp-ffi-stage-acquire-lease ((h u64) (ot c-ptr)) -> i32)
+  (export-c "dw_ffi_stage_abort_lease" exp-ffi-stage-abort-lease ((h u64) (tok u64)) -> i32)
+  (export-c "dw_ffi_stage_begin_col" exp-ffi-stage-begin-col ((h u64) (tok u64) (cid u32) (tr u64) (dt u32) (hv u32)) -> i32)
+  (export-c "dw_ffi_stage_write" exp-ffi-stage-write ((h u64) (tok u64) (off u64) (src c-ptr) (n u64)) -> i32)
+  (export-c "dw_ffi_stage_read" exp-ffi-stage-read ((h u64) (tok u64) (off u64) (dst c-ptr) (n u64)) -> i32)
+  (export-c "dw_ffi_stage_commit_chunk" exp-ffi-stage-commit-chunk ((h u64) (tok u64) (cid u32) (ro u64) (cr u64) (isv u32)) -> i32)
+  (export-c "dw_ffi_stage_finalize_col" exp-ffi-stage-finalize-col ((h u64) (tok u64) (cid u32)) -> i32)
+  (export-c "dw_ffi_engine_create_rel_aln" exp-ffi-engine-create-rel-aln ((did i64) (mc i64) (mr i64) (eb i64)) -> i64)
+  (export-c "dw_ffi_engine_destroy_aln" exp-ffi-engine-destroy-aln ((h i64)) -> i64)
+  (export-c "dw_ffi_stage_acquire_lease_aln" exp-ffi-stage-acquire-lease-aln ((h i64)) -> i64)
+  (export-c "dw_ffi_stage_abort_lease_aln" exp-ffi-stage-abort-lease-aln ((h i64) (tok i64)) -> i64)
+  (export-c "dw_ffi_stage_write_i32_aln" exp-ffi-stage-write-i32-aln ((h i64) (tok i64) (off i64) (v i64)) -> i64)
+  (export-c "dw_ffi_stage_read_i32_aln" exp-ffi-stage-read-i32-aln ((h i64) (tok i64) (off i64)) -> i64)
+  (export-c "dw_ffi_stage_begin_col_aln" exp-ffi-stage-begin-col-aln ((h i64) (tok i64) (cid i64) (tr i64) (dt i64) (hv i64)) -> i64)
+  (export-c "dw_ffi_stage_commit_chunk_aln" exp-ffi-stage-commit-chunk-aln ((h i64) (tok i64) (cid i64) (ro i64) (cr i64) (isv i64)) -> i64)
+  (export-c "dw_ffi_stage_finalize_col_aln" exp-ffi-stage-finalize-col-aln ((h i64) (tok i64) (cid i64)) -> i64))

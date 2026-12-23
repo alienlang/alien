@@ -27,20 +27,31 @@
   (extern-c c-dw-finalize-col "dw_ffi_stage_finalize_col_aln"
             ((h i64) (tok i64) (col-id i64)) -> i64)
 
+  ;; Create a relational-only engine handle via the _aln FFI export.
   (def dw-ffi-create-rel ((dev-id i64) (max-cols i64) (max-rows i64) (elem-bytes i64)) -> i64 !ffi
     (c-dw-create-rel dev-id max-cols max-rows elem-bytes))
+  ;; Destroy an engine handle and release its FFI registry slot.
   (def dw-ffi-destroy ((h i64)) -> i64 !ffi (c-dw-destroy h))
+  ;; Acquire the exclusive pinned staging buffer lease token for handle h.
   (def dw-ffi-acquire-lease ((h i64)) -> i64 !ffi (c-dw-acquire h))
+  ;; Release an active staging buffer lease without committing pending writes.
   (def dw-ffi-abort-lease ((h i64) (tok i64)) -> i64 !ffi (c-dw-abort h tok))
+  ;; Write a 32-bit integer value into the leased pinned staging buffer.
   (def dw-ffi-write-i32 ((h i64) (tok i64) (off i64) (val i64)) -> i64 !ffi
     (c-dw-write-i32 h tok off val))
+  ;; Read a 32-bit integer value from the leased pinned staging buffer.
   (def dw-ffi-read-i32 ((h i64) (tok i64) (off i64)) -> i64 !ffi
     (c-dw-read-i32 h tok off))
+  ;; Start a staged columnar upload transaction into target column slot.
   (def dw-ffi-begin-col ((h i64) (tok i64) (col-id i64) (total-rows i64) (dtype i64) (has-valid i64)) -> i64 !ffi
     (c-dw-begin-col h tok col-id total-rows dtype has-valid))
+  ;; Commit a staged chunk of rows via async HtoD DMA into VRAM.
   (def dw-ffi-commit-chunk ((h i64) (tok i64) (col-id i64) (row-off i64) (chunk-rows i64) (is-valid i64)) -> i64 !ffi
     (c-dw-commit-chunk h tok col-id row-off chunk-rows is-valid))
+  ;; Wait on the DMA fence and publish the staged column slot as active.
   (def dw-ffi-finalize-col ((h i64) (tok i64) (col-id i64)) -> i64 !ffi
     (c-dw-finalize-col h tok col-id))
+  ;; Return true if an _aln FFI status code represents an error.
   (def dw-ffi-is-err ((rc i64)) -> bool (< rc 0))
+  ;; Return true if a read-i32 _aln return value is the error sentinel.
   (def dw-ffi-read-i32-is-err ((v i64)) -> bool (< v -2147483648)))

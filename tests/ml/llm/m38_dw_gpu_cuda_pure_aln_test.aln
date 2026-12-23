@@ -1,0 +1,547 @@
+;;; tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln -- GPU-free Pure-Alien certification for Wave 3F (ext/ml/dw_gpu/).
+;;;
+;;; Verifies:
+;;;   1. Zero .cu/.cuh files under ext/ml/dw_gpu/ (with find exit-status preflight), zero nvcc/libcudart in Makefile.
+;;;   2. All 16 PTX emitter modules (lib/dw_gpu_engine_ptx_*.aln) pass --caps none --check-only.
+;;;   3. All 38 kernels compile under ptxas -O3 --verbose on sm_80 & sm_90a (76/76 builds, 0 stack, 0 spill, 0 warnings)
+;;;      with O(N) case-insensitive parser + negative tests.
+;;;   4. Exact 46 dw_* C-ABI v1 exports, DF_1_NODELETE, zero libcudart (with nm/readelf exit-status preflight).
+;;;   5. Full dynamic DSO ABI test against mock CUDA Driver exercising ALL 46/46 exports, byte-for-byte
+;;;      dw_compute_plan parity vs C11 dw_compute_plan_inline, ALL 3 DMA fault-injection quarantine cases,
+;;;      64-slot FFI registry + 8192B g_reg_buf canary, contiguous lease writes, and pending pthread_cancel.
+
+(import sh :as sh)
+(import dw_gpu_engine_ptx_all :as pa)
+
+;; Assert condition holds or print diagnostic and abort test.
+(def- check! ((msg str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL: " msg "\n")) (error msg))))
+
+;; Return true if needle occurs as a substring of hay.
+(def- has? ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Case-insensitive substring match against lowercase needle-lo.
+(def- has-ci? ((hay str) (needle-lo str)) -> bool
+  (has? (string-downcase hay) needle-lo))
+
+;; Count non-overlapping occurrences of sub in s starting at pos.
+(def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find s sub pos)))
+    (if (fx< i 0) acc (count-sub s sub (fx+ i (len sub)) (fx+ acc 1)))))
+
+;; Return true if s[idx] is an ASCII decimal digit.
+(def- digit-at? ((s str) (idx i64)) -> bool
+  (if (fx< idx 0) nil (let ((b (byte s idx))) (and (fx>= b 48) (fx<= b 57)))))
+
+;; Verify every occurrence of pat in log is immediately preceded by standalone digit '0'.
+(def- all-zero-before? ((log str) (pat str) (pos i64)) -> bool
+  (let ((i (string-find log pat pos)))
+    (cond
+      ((fx< i 0) t)
+      ((and (fx>= i 1) (fx= (byte log (fx- i 1)) 48) (not (digit-at? log (fx- i 2))))
+       (all-zero-before? log pat (fx+ i (len pat))))
+      (t nil))))
+
+;; Verify ptxas --verbose output reports 0 stack, 0 spills, and 0 warnings.
+(def- ptxas-log-clean? ((log str)) -> bool
+  (and (all-zero-before? log " bytes stack frame" 0)
+       (all-zero-before? log " bytes spill stores" 0)
+       (all-zero-before? log " bytes spill loads" 0)
+       (not (has-ci? log "ptxas warning"))
+       (not (has-ci? log "warning :"))))
+
+;; Recursively resolves the first available executable across all candidates.
+(def- resolve-cand ((xs (list str))) -> str (!io !exec !fs-ro)
+  (if (null xs) ""
+    (let ((p (car xs)))
+      (if (or (sh/file-p p) (not (null (sh/which p)))) p
+        (resolve-cand (cdr xs))))))
+
+;; Resolves tool executable from env override or fallback candidate list.
+(def- resolve-tool ((envk str) (cands (list str))) -> str (!io !exec !fs-ro)
+  (let ((ev (sh/getenv-or envk "")))
+    (if (fx> (len ev) 0) ev (resolve-cand cands))))
+
+;; Verifies every PTX emitter module compiles cleanly under --caps none.
+(def- check-caps-none ((alien str) (mods (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null mods) 0
+    (let ((r (sh/exec-timeout 120 nil (list alien "--lib-dir" "lib" "--caps" "none" "--check-only" "--file" (car mods)) "")))
+      (check! (cat "--caps none failed on " (car mods) ": " (at r 2)) (fx= (at r 0) 0))
+      (check-caps-none alien (cdr mods)))))
+
+;; Compiles one emitted PTX module with ptxas -O3 --verbose and asserts zero spills/warnings.
+(def- verify-one-ptx ((ptxas str) (dir str) (mod str) (arch str) (txt str) (exp-n i64)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((p (sh/path-join dir (cat mod "_" arch ".ptx")))
+         (c (sh/path-join dir (cat mod "_" arch ".cubin"))))
+    (write-file p txt)
+    (let* ((r (sh/exec-timeout 120 nil (list ptxas "-O3" "--verbose" (cat "-arch=" arch) p "-o" c) ""))
+           (log (cat (at r 1) "\n" (at r 2)))
+           (n (count-sub log "Compiling entry function" 0 0)))
+      (check! (cat "ptxas failed on " mod " " arch ": " log) (fx= (at r 0) 0))
+      (check! (cat "entry count mismatch on " mod " " arch ": got " (str n)) (fx= n exp-n))
+      (check! (cat "non-zero stack/spill/warning on " mod " " arch ": " log) (ptxas-log-clean? log))
+      n)))
+
+;; Return true iff string x occurs in xs.
+(def- str-in-list? ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-list? x (cdr xs)))))
+
+;; Return true iff xs has no duplicate strings.
+(def- no-dup-strs? ((xs (list str))) -> bool
+  (cond ((null xs) t) ((str-in-list? (car xs) (cdr xs)) nil) (t (no-dup-strs? (cdr xs)))))
+
+;; Asserts every name in dw-all-kernel-names is emitted as a .visible .entry in PTX.
+(def- check-knames-in-ptx ((arch str) (ks (list str)) (ptx str)) -> i64 !io
+  (if (null ks) 0
+    (let ((nm (car ks)))
+      (check! (cat "missing .visible .entry for " nm " on " arch) (has? ptx (cat ".visible .entry " nm "(")))
+      (check-knames-in-ptx arch (cdr ks) ptx))))
+
+;; Runs negative spill-parser checks, verifies exact 38-kernel bijection on sm_80 & sm_90a, and compiles all 76 kernel-arch PTX targets.
+(def- verify-all-ptx ((ptxas str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((ks (pa/dw-all-kernel-names))
+         (all80 (cat (pa/dw-mod1-ptx-str "sm_80") "\n" (pa/dw-mod2-ptx-str "sm_80") "\n" (pa/dw-mod3-ptx-str "sm_80")))
+         (all90 (cat (pa/dw-mod1-ptx-str "sm_90a") "\n" (pa/dw-mod2-ptx-str "sm_90a") "\n" (pa/dw-mod3-ptx-str "sm_90a"))))
+    (check! "dw-all-kernel-names must list exact 38 kernels" (fx= (len ks) 38))
+    (check! "dw-all-kernel-names must contain zero duplicates" (no-dup-strs? ks))
+    (check! "emitted sm_80 PTX must define exact 38 .visible .entry kernels" (fx= (count-sub all80 ".visible .entry " 0 0) 38))
+    (check! "emitted sm_90a PTX must define exact 38 .visible .entry kernels" (fx= (count-sub all90 ".visible .entry " 0 0) 38))
+    (check-knames-in-ptx "sm_80" ks all80)
+    (check-knames-in-ptx "sm_90a" ks all90))
+  (check! "spill parser negative 10B stack" (not (ptxas-log-clean? "10 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")))
+  (check! "spill parser negative lowercase warning" (not (ptxas-log-clean? "ptxas warning : example")))
+  (check! "spill parser negative mixed-case Warning" (not (ptxas-log-clean? "ptxas Warning : example")))
+  (check! "spill parser positive clean" (ptxas-log-clean? "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+  (if (fx= (len ptxas) 0)
+    (progn (print "[SKIP] m38 ptxas spill-gate: ptxas not found\n") 0)
+    (let ((tot (fx+ (fx+ (verify-one-ptx ptxas dir "mod1" "sm_80" (pa/dw-mod1-ptx-str "sm_80") 17)
+                         (verify-one-ptx ptxas dir "mod2" "sm_80" (pa/dw-mod2-ptx-str "sm_80") 13))
+                    (fx+ (verify-one-ptx ptxas dir "mod3" "sm_80" (pa/dw-mod3-ptx-str "sm_80") 8)
+                         (fx+ (verify-one-ptx ptxas dir "mod1" "sm_90a" (pa/dw-mod1-ptx-str "sm_90a") 17)
+                              (fx+ (verify-one-ptx ptxas dir "mod2" "sm_90a" (pa/dw-mod2-ptx-str "sm_90a") 13)
+                                   (verify-one-ptx ptxas dir "mod3" "sm_90a" (pa/dw-mod3-ptx-str "sm_90a") 8)))))))
+      (check! (cat "expected 76 kernel-arch builds, got " (str tot)) (fx= tot 76))
+      0)))
+
+;; Mock CUDA Driver + h100_cu_driver shim with exact fault-injection, arch tracking,
+;; launch failure injection, and 8192B reg_buf canary.
+;; Emit C11 mock CUDA driver source for GPU-free DSO ABI testing.
+(def- mock-drv-c-src () -> str
+  (cat
+    "#define _GNU_SOURCE\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n"
+    "static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;\n"
+    "static pthread_cond_t g_rcv = PTHREAD_COND_INITIALIZER;\n"
+    "static struct { _Alignas(8) unsigned char buf[8192]; uint64_t canary; } g_rb = {{0}, 0xCAFEBABE12345678ULL};\n"
+    "static int g_sm_maj=8, g_optin=166912, g_fail_ev_rec=0, g_fail_sync=0, g_fail_push=0, g_fail_ctxsync=0, g_fail_launch=0;\n"
+    "static int g_sync_calls=0, g_freed_host=0, g_launches=0, g_mod_sm80=0, g_mod_sm90=0, g_mod_unloads=0;\n"
+    "static int g_dev_allocs=0, g_dev_frees=0;\n"
+    "void dw_mock_reset(void){g_sm_maj=8;g_optin=166912;g_fail_ev_rec=0;g_fail_sync=0;g_fail_push=0;g_fail_ctxsync=0;g_fail_launch=0;\n"
+    "  g_sync_calls=0;g_freed_host=0;g_launches=0;g_mod_sm80=0;g_mod_sm90=0;g_mod_unloads=0;g_dev_allocs=0;g_dev_frees=0;}\n"
+    "void dw_mock_set_sm(int m,int opt){g_sm_maj=m;g_optin=opt;}\n"
+    "void dw_mock_fail_ev_rec(int v){g_fail_ev_rec=v;} void dw_mock_fail_sync(int v){g_fail_sync=v;}\n"
+    "void dw_mock_fail_push(int v){g_fail_push=v;} void dw_mock_fail_ctxsync(int v){g_fail_ctxsync=v;}\n"
+    "void dw_mock_fail_launch(int v){g_fail_launch=v;}\n"
+    "int dw_mock_sync_calls(void){return g_sync_calls;} int dw_mock_freed_host(void){return g_freed_host;}\n"
+    "int dw_mock_launches(void){return g_launches;} uint64_t dw_mock_canary(void){return g_rb.canary;}\n"
+    "int dw_mock_mod_sm80(void){return g_mod_sm80;} int dw_mock_mod_sm90(void){return g_mod_sm90;}\n"
+    "int dw_mock_mod_unloads(void){return g_mod_unloads;}\n"
+    "int dw_mock_dev_allocs(void){return g_dev_allocs;} int dw_mock_dev_frees(void){return g_dev_frees;}\n"
+    "void *h100_cu_reg_mu(void){return &g_rmu;} void *h100_cu_reg_cv(void){return &g_rcv;}\n"
+    "void *h100_cu_reg_buf(void){return g_rb.buf;}\n"
+    "int h100_cu_cancel_off(void){int o=0;(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE,&o);return o;}\n"
+    "void h100_cu_cancel_on(int o){int t=0;(void)pthread_setcancelstate(o,&t);}\n"
+    "int cuInit(unsigned f){(void)f;return 0;}\n"
+    "int cuDeviceGetCount(int *c){*c=2;return 0;}\n"
+    "int cuDeviceGet(int *d,int o){*d=o;return 0;}\n"
+    "int cuDeviceGetAttribute(int *v,int a,int d){(void)d;*v=(a==75?g_sm_maj:a==76?0:a==16?108:a==38?41943040:a==97?g_optin:0);return 0;}\n"
+    "int cuDevicePrimaryCtxRetain(void **c,int d){*c=(void*)(uintptr_t)(0x1000+d*0x100);return 0;}\n"
+    "int cuDevicePrimaryCtxRelease_v2(int d){(void)d;return 0;}\n"
+    "int cuCtxPushCurrent_v2(void *c){(void)c;return g_fail_push?101:0;}\n"
+    "int cuCtxPopCurrent_v2(void **c){*c=(void*)0x1000;return 0;}\n"
+    "int cuCtxSynchronize(void){return g_fail_ctxsync?700:0;}\n"
+    "int cuMemGetInfo_v2(size_t *f,size_t *t){*f=1ULL<<36;*t=1ULL<<36;return 0;}\n"
+    "int cuMemAlloc_v2(uint64_t *p,size_t n){g_dev_allocs++;void *m=calloc(1,n<4096?4096:n);if(!m)return 2;*p=(uint64_t)(uintptr_t)m;return 0;}\n"
+    "int cuMemFree_v2(uint64_t p){g_dev_frees++;free((void*)(uintptr_t)p);return 0;}\n"
+    "int cuMemAllocHost_v2(void **p,size_t n){*p=calloc(1,n<64?64:n);return *p?0:2;}\n"
+    "int cuMemFreeHost(void *p){g_freed_host++;free(p);return 0;}\n"
+    "int cuMemsetD8Async(uint64_t d,unsigned char v,size_t n,void *s){(void)s;if(d&&n)memset((void*)(uintptr_t)d,v,n);return 0;}\n"
+    "int cuMemcpyHtoDAsync_v2(uint64_t d,const void *s,size_t n,void *st){(void)st;if(d&&s&&n)memcpy((void*)(uintptr_t)d,s,n);return 0;}\n"
+    "int cuMemcpyDtoHAsync_v2(void *d,uint64_t s,size_t n,void *st){(void)st;if(d&&s&&n)memcpy(d,(const void*)(uintptr_t)s,n);return 0;}\n"
+    "int cuMemcpy2DAsync_v2(const void *p,void *st){(void)p;(void)st;return 0;}\n"
+    "int cuStreamCreate(void **s,unsigned f){(void)f;*s=malloc(8);return *s?0:2;}\n"
+    "int cuStreamDestroy_v2(void *s){free(s);return 0;}\n"
+    "int cuStreamSynchronize(void *s){(void)s;g_sync_calls++;return g_fail_sync?700:0;}\n"
+    "int cuStreamWaitEvent(void *s,void *e,unsigned f){(void)s;(void)e;(void)f;return 0;}\n"
+    "int cuEventCreate(void **e,unsigned f){(void)f;*e=malloc(8);return *e?0:2;}\n"
+    "int cuEventDestroy_v2(void *e){free(e);return 0;}\n"
+    "int cuEventRecord(void *e,void *s){(void)e;(void)s;return g_fail_ev_rec?700:0;}\n"
+    "int cuEventElapsedTime(float *m,void *a,void *b){(void)a;(void)b;*m=0.25f;return 0;}\n"
+    "int cuModuleLoadData(void **m,const void *img){\n"
+    "  const char *s=(const char*)img; if(!s)return 1;\n"
+    "  if(strstr(s,\".target sm_90a\")) g_mod_sm90++; else if(strstr(s,\".target sm_80\")) g_mod_sm80++; else return 209;\n"
+    "  *m=(void*)0x2000; return 0;}\n"
+    "int cuModuleUnload(void *m){(void)m;g_mod_unloads++;return 0;}\n"
+    "int cuModuleGetFunction(void **fn,void *m,const char *nm){(void)m;(void)nm;*fn=(void*)0x3000;return 0;}\n"
+    "int cuLaunchKernel(void *fn,unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm,void *st,void **p,void **ex){\n"
+    "  (void)fn;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)st;(void)p;(void)ex;\n"
+    "  g_launches++; return g_fail_launch?g_fail_launch:0;}\n"
+    "int cuOccupancyMaxActiveBlocksPerMultiprocessor(int *n,void *fn,int bs,size_t sm){(void)fn;(void)bs;(void)sm;*n=2;return 0;}\n"))
+
+;; Return C source header and helper threads for the dynamic DSO ABI test harness.
+(def- abi-test-c-head () -> str
+  (cat
+    "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n#include <sys/mman.h>\n#include <unistd.h>\n#include <stdatomic.h>\n"
+    "#include \"dw_arena_manifest.h\"\n"
+    "extern void ag_gatez_arm(int); extern uint64_t ag_gatez_host_allocs(void); extern uint64_t ag_gatez_cuda_allocs(void);\n"
+    "extern void ag_gatez_cupti_arm(int); extern void ag_gatez_cupti_inject_rc(int, int, int, uint64_t); extern uint64_t ag_gatez_cupti_errs(void);\n"
+    "extern void dw_mock_reset(void); extern void dw_mock_set_sm(int,int);\n"
+    "extern void dw_mock_fail_ev_rec(int); extern void dw_mock_fail_sync(int);\n"
+    "extern void dw_mock_fail_push(int); extern void dw_mock_fail_ctxsync(int); extern void dw_mock_fail_launch(int);\n"
+    "extern int dw_mock_sync_calls(void); extern int dw_mock_freed_host(void);\n"
+    "extern int dw_mock_launches(void); extern uint64_t dw_mock_canary(void);\n"
+    "extern int dw_mock_mod_sm80(void); extern int dw_mock_mod_sm90(void); extern int dw_mock_mod_unloads(void);\n"
+    "extern int dw_mock_dev_allocs(void); extern int dw_mock_dev_frees(void);\n"
+    "extern int64_t dw_ffi_engine_create_rel_aln(int64_t,int64_t,int64_t,int64_t);\n"
+    "extern int64_t dw_ffi_engine_destroy_aln(int64_t);\n"
+    "extern int64_t dw_ffi_stage_acquire_lease_aln(int64_t);\n"
+    "extern int64_t dw_ffi_stage_abort_lease_aln(int64_t,int64_t);\n"
+    "extern int64_t dw_ffi_stage_write_i32_aln(int64_t,int64_t,int64_t,int64_t);\n"
+    "extern int64_t dw_ffi_stage_read_i32_aln(int64_t,int64_t,int64_t);\n"
+    "extern int64_t dw_ffi_stage_begin_col_aln(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+    "extern int64_t dw_ffi_stage_commit_chunk_aln(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);\n"
+    "extern int64_t dw_ffi_stage_finalize_col_aln(int64_t,int64_t,int64_t);\n"
+    "#define C(cond,msg) do{if(!(cond)){fprintf(stderr,\"M38_ABI_FAIL: %s (line %d)\\n\",msg,__LINE__);return 1;}}while(0)\n"
+    "static uint64_t anon_map_bytes(void){\n"
+    "  FILE *f=fopen(\"/proc/self/maps\",\"r\"); if(!f){ fprintf(stderr,\"M38_ABI_FAIL: open /proc/self/maps\\n\"); exit(99); }\n"
+    "  char ln[512]; uint64_t tot=0;\n"
+    "  while(fgets(ln,sizeof(ln),f)){\n"
+    "    unsigned long long a=0,b=0,off=0,ino=0; char perm[8]={0},dev[16]={0},path[128]={0};\n"
+    "    int nf=sscanf(ln,\"%llx-%llx %7s %llx %15s %llu %127s\",&a,&b,perm,&off,dev,&ino,path);\n"
+    "    if(nf>=6 && ino==0 && (nf<7 || path[0]=='\\0')) tot+=(uint64_t)(b-a);\n"
+    "  }\n  fclose(f); return tot;\n}\n"
+    "static DwConfig mk_cfg(uint32_t vdt){\n"
+    "  DwConfig c; memset(&c,0,sizeof(c)); c.abi_version=1; c.struct_size=sizeof(c);\n"
+    "  c.max_col_slots=12; c.max_rows_per_slot=64; c.max_col_elem_bytes=8;\n"
+    "  c.max_hash_tables=2; c.max_hash_partitions=16; c.max_hash_key_bytes=4;\n"
+    "  c.max_groups=32; c.max_build_rows[0]=64; c.staging_bytes=4096;\n"
+    "  if(vdt){c.vec_dtype=vdt;c.max_vec_n=32;c.max_vec_d=16;c.max_queries=4;c.max_k=4;c.max_r=8;\n"
+    "    c.max_nlist=2;c.max_m_sub=4;c.max_graph_deg=32;c.max_graph_visited_cap=64;c.max_itopk=16;\n"
+    "    c.max_search_width=2;c.rerank_fp32_enabled=1;}\n  return c;\n}\n"
+    "typedef struct { uint64_t h; int ok; } PCArg;\n"
+    "static void *pc_worker(void *vp){\n"
+    "  PCArg *a=(PCArg*)vp; pthread_cancel(pthread_self());\n"
+    "  uint64_t tok=0; int r1=dw_ffi_stage_acquire_lease(a->h,&tok);\n"
+    "  int r2=(r1==DW_OK)?dw_ffi_stage_abort_lease(a->h,tok):-1;\n"
+    "  a->ok=(r1==DW_OK && r2==DW_OK); pthread_testcancel(); return NULL;\n}\n"
+    "typedef struct { uint64_t h; uint64_t m0, m1, ha; int ok; } ThrAttachArg;\n"
+    "static void *thr_attach_worker(void *vp){\n"
+    "  ThrAttachArg *a=(ThrAttachArg*)vp;\n"
+    "  uint64_t before_attach=anon_map_bytes();\n"
+    "  (void)dw_compute_plan(NULL,NULL); /* pre-READY thread attach (maps 128 KiB TC once) */\n"
+    "  uint64_t after_attach=anon_map_bytes();\n"
+    "  a->m0 = (after_attach > before_attach) ? (after_attach - before_attach) : 0;\n"
+    "  uint64_t b0=anon_map_bytes(); ag_gatez_arm(1);\n"
+    "  int64_t t=dw_ffi_stage_acquire_lease_aln(a->h);\n"
+    "  int w=dw_ffi_stage_write_i32_aln(a->h,t,0,123), r=dw_ffi_stage_read_i32_aln(a->h,t,0), ab=dw_ffi_stage_abort_lease_aln(a->h,t);\n"
+    "  ag_gatez_arm(0); a->ha=ag_gatez_host_allocs(); uint64_t b1=anon_map_bytes();\n"
+    "  a->m1 = (b1 > b0) ? (b1 - b0) : 0;\n"
+    "  a->ok=(t>=1 && w==0 && r==123 && ab==0); return NULL;\n}\n"
+    "typedef struct { uint64_t h; _Atomic int go; _Atomic int saw_poison; } RaceArg;\n"
+    "static void *poison_race_worker(void *vp){\n"
+    "  RaceArg *a=(RaceArg*)vp; (void)dw_compute_plan(NULL,NULL);\n"
+    "  atomic_store(&a->go,1);\n"
+    "  for(int i=0;i<50000;i++){\n"
+    "    uint64_t tok=0; int rc=dw_ffi_stage_acquire_lease(a->h,&tok);\n"
+    "    if(rc==DW_OK){ (void)dw_ffi_stage_abort_lease(a->h,tok); }\n"
+    "    else if(rc==DW_ERR_POISONED){ atomic_store(&a->saw_poison,1); break; }\n"
+    "  }\n  return NULL;\n}\n"
+    "int main(void){\n"
+    "  /* 1. Short-config guard-page test (must reject header before reading bytes 8..175!) */\n"
+    "  size_t pgsz=(size_t)sysconf(_SC_PAGESIZE);\n"
+    "  char *guard=(char*)mmap(NULL,2*pgsz,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);\n"
+    "  C(guard!=MAP_FAILED && mprotect(guard+pgsz,pgsz,PROT_NONE)==0,\"guard page\");\n"
+    "  uint32_t *scfg=(uint32_t*)(guard+pgsz-8); scfg[0]=1; scfg[1]=8;\n"
+    "  DwArenaPlan pa, pb; DwEngine *eng=NULL;\n"
+    "  C(dw_compute_plan((const DwConfig*)scfg,&pa)==DW_ERR_INVALID_ARG,\"short cfg plan\");\n"
+    "  C(dw_engine_create((const DwConfig*)scfg,&eng)==DW_ERR_INVALID_ARG,\"short cfg create\");\n"
+    "  munmap(guard,2*pgsz);\n"
+    "  /* 1b. Byte-for-byte dw_compute_plan parity vs C11 dw_compute_plan_inline + untouched out_plan on budget reject */\n"
+    "  DwConfig c0=mk_cfg(0), c1=mk_cfg(DW_TYPE_F32);\n"
+    "  C(dw_compute_plan(&c0,&pa)==DW_OK && dw_compute_plan_inline(&c0,&pb)==DW_OK && dw_arena_plan_equal(&pa,&pb)==1,\"rel plan parity\");\n"
+    "  C(dw_compute_plan(&c1,&pa)==DW_OK && dw_compute_plan_inline(&c1,&pb)==DW_OK && memcmp(&pa,&pb,sizeof(pa))==0,\"hyb plan memcmp parity\");\n"
+    "  DwConfig cbud=c1; cbud.vram_budget_bytes=1; DwArenaPlan psent, pexp;\n"
+    "  memset(&psent, 0xA5, sizeof(psent)); memcpy(&pexp, &psent, sizeof(pexp));\n"
+    "  C(dw_compute_plan(&cbud,&psent)==DW_ERR_VRAM_BUDGET && memcmp(&psent,&pexp,sizeof(psent))==0,\"budget reject preserves out_plan\");\n"
+    "  /* 1c. Gate-M DW_SPLIT_ALLOC_MODE=1 (5 separate cuMemAlloc_v2/cuMemFree_v2 vs 1 contiguous slab) */\n"
+    "  dw_mock_reset(); dw_mock_set_sm(9,232448); setenv(\"DW_SPLIT_ALLOC_MODE\",\"1\",1);\n"
+    "  C(dw_engine_create(&c1,&eng)==DW_OK && dw_mock_dev_allocs()==5,\"split-alloc 5 regions\");\n"
+    "  dw_engine_destroy(eng); eng=NULL; C(dw_mock_dev_frees()==5,\"split-alloc 5 frees\");\n"
+    "  unsetenv(\"DW_SPLIT_ALLOC_MODE\");\n"
+    "  /* 2. Unsupported SM rejection + Mixed-Arch sm_90a/sm_80 BOTH creation orders */\n"
+    "  dw_mock_set_sm(7, 65536); DwEngine *e80=NULL, *e90=NULL;\n"
+    "  C(dw_engine_create(&c1,&eng)==DW_ERR_UNSUPPORTED,\"sm70 rejected\");\n"
+    "  dw_mock_reset(); dw_mock_set_sm(9, 232448); C(dw_engine_create(&c0,&e90)==DW_OK && dw_mock_mod_sm90()==3,\"mix1 sm90\");\n"
+    "  dw_mock_set_sm(8, 166912); C(dw_engine_create(&c0,&e80)==DW_OK && dw_mock_mod_sm80()==3,\"mix1 sm80 after sm90\");\n"
+    "  dw_engine_destroy(e90); dw_engine_destroy(e80); C(dw_mock_mod_unloads()==6,\"mix1 unloads\");\n"
+    "  dw_mock_reset(); dw_mock_set_sm(8, 166912); C(dw_engine_create(&c0,&e80)==DW_OK && dw_mock_mod_sm80()==3,\"mix2 sm80\");\n"
+    "  dw_mock_set_sm(9, 232448); C(dw_engine_create(&c0,&e90)==DW_OK && dw_mock_mod_sm90()==3,\"mix2 sm90 after sm80\");\n"
+    "  dw_engine_destroy(e80); dw_engine_destroy(e90); C(dw_mock_mod_unloads()==6,\"mix2 unloads\");\n"
+    "  /* 3. SM90 create + 38 warmup + all lifecycle, column, relational, vector & negative ABI tests */\n"
+    "  dw_mock_reset(); dw_mock_set_sm(9, 232448);\n"
+    "  C(dw_engine_create(&c1,&eng)==DW_OK && eng!=NULL && dw_mock_launches()>=38 && dw_mock_dev_allocs()==1,\"sm90 create+38 warmup+1 slab\");\n"
+    "  DwVramStats vs={0}; vs.abi_version=1; vs.struct_size=sizeof(vs);\n"
+    "  C(dw_engine_get_vram_stats(eng,&vs)==DW_OK && vs.sm_major==9 && vs.total_slab_bytes==pa.total_slab_bytes,\"vram stats\");\n"
+    "  C(dw_engine_sync(eng)==DW_OK && dw_graph_invalidate(eng)==DW_OK,\"sync+graph_invalidate\");\n"
+    "  uint32_t u32v[8]={1,2,3,4,5,6,7,8}, u32o[8]={0}; double f64v[8]={0.06,0.06,0.06,0.06,10,10,10,10};\n"
+    "  uint64_t onr=0; uint32_t odt=0;\n"
+    "  C(dw_col_upload(eng,0,u32v,32,NULL,0,8,DW_TYPE_U32)==DW_OK,\"col_upload\");\n"
+    "  C(dw_col_download(eng,0,u32o,32,NULL,0,&onr,&odt)==DW_OK && onr==8 && odt==DW_TYPE_U32 && u32o[3]==4,\"col_download\");\n"
+    "  C(dw_col_set_dict_meta(eng,0,9,1,16)==DW_OK && dw_col_set_dict_meta(eng,0,0,0,0)==DW_OK,\"set_dict_meta\");\n"
+    "  C(dw_col_upload(eng,7,u32v,32,NULL,0,4,DW_TYPE_I32)==DW_OK && dw_col_upload(eng,8,f64v,32,NULL,0,4,DW_TYPE_F64)==DW_OK,\"q6 cols\");\n"
+    "  C(dw_col_upload(eng,9,f64v,32,NULL,0,4,DW_TYPE_F64)==DW_OK && dw_col_upload(eng,10,f64v,32,NULL,0,4,DW_TYPE_F64)==DW_OK,\"q6 cols2\");\n"))
+
+;; Emit second half of C11 dynamic DSO ABI and Gate-Z test harness.
+(def- abi-test-c-tail () -> str
+  (cat
+    "  DwFilterSpec fs={0}; fs.abi_version=1; fs.struct_size=sizeof(fs); fs.n_preds=1; fs.out_idx_col=1; fs.col_ids[0]=0; fs.op_codes[0]=DW_PRED_LT; fs.n_rows=8; fs.out_cap=8; fs.u_lo[0]=5;\n"
+    "  DwOpMetrics met={0}; met.abi_version=1; met.struct_size=sizeof(met); uint64_t cnt=0;\n"
+    "  C(dw_op_filter_scan(eng,&fs,&cnt,&met)==DW_OK,\"filter_scan\");\n"
+    "  DwSortSpec ss={0}; ss.abi_version=1; ss.struct_size=sizeof(ss); ss.in_key_col=0; ss.out_key_col=2; ss.n_rows=8;\n"
+    "  DwSortSpec sbad=ss; sbad.has_val=1; sbad.in_val_col=999999; sbad.out_val_col=3;\n"
+    "  C(dw_op_radix_sort(eng,&sbad,&met)==DW_ERR_INVALID_ARG,\"sort bad in_val_col\");\n"
+    "  C(dw_op_radix_sort(eng,&ss,&met)==DW_OK,\"radix_sort\");\n"
+    "  DwJoinBuildSpec jb={0}; jb.abi_version=1; jb.struct_size=sizeof(jb); jb.table_slot=0; jb.build_key_col=0; jb.n_build=8;\n"
+    "  C(dw_op_hash_join_build(eng,&jb,&met)==DW_OK,\"join_build\");\n"
+    "  DwJoinProbeSpec jp={0}; jp.abi_version=1; jp.struct_size=sizeof(jp); jp.table_slot=0; jp.probe_key_col=0; jp.out_probe_row_col=3; jp.out_build_row_col=4; jp.n_probe=8; jp.out_cap=8;\n"
+    "  C(dw_op_hash_join_probe(eng,&jp,&cnt,&met)==DW_OK,\"join_probe\");\n"
+    "  DwAggSpec ag={0}; ag.abi_version=1; ag.struct_size=sizeof(ag); ag.key_col=0; ag.out_key_col=5; ag.n_aggs=1; ag.out_val_cols[0]=6; ag.agg_ops[0]=DW_AGG_COUNT_STAR; ag.n_rows=8; ag.out_cap=8;\n"
+    "  C(dw_op_hash_groupby(eng,&ag,&cnt,&met)==DW_OK,\"hash_groupby\");\n"
+    "  DwQuerySpec qs={0}; qs.abi_version=1; qs.struct_size=sizeof(qs); qs.query_id=DW_QUERY_TPCH_Q6; qs.in_cols[0]=7; qs.in_cols[1]=8; qs.in_cols[2]=9; qs.in_cols[3]=10; qs.out_cols[0]=11; qs.n_rows=4; qs.out_cap=1;\n"
+    "  C(dw_op_tpch_query(eng,&qs,&cnt,&met)==DW_OK && cnt==1,\"tpch_query\");\n"
+    "  C(dw_col_clear(eng,11)==DW_OK,\"col_clear\");\n"
+    "  float bv[32*16]={0}, qv[4*16]={0}, cents[2*16]={0}, cbs[256*16]={0}, od[16]={0}; uint32_t oi[16]={0}, oq=0, ok=0;\n"
+    "  uint32_t offs[3]={0,32,64}, lens[2]={1,1}, pids[64], adj[32*32]; uint8_t codes[64*4]={0};\n"
+    "  for(int i=0;i<64;i++){pids[i]=DW_NULL_ROW;} pids[0]=0; pids[32]=1;\n"
+    "  for(int i=0;i<32*32;i++) adj[i]=(uint32_t)(i%32);\n"
+    "  C(dw_vec_upload_base(eng,bv,sizeof(bv),32,16,16,DW_TYPE_F32,NULL,0)==DW_OK,\"vec_upload_base\");\n"
+    "  C(dw_vec_upload_queries(eng,qv,sizeof(qv),4,16,16,DW_TYPE_F32,NULL,0)==DW_OK,\"vec_upload_queries\");\n"
+    "  C(dw_vec_upload_base_fp32(eng,bv,sizeof(bv),32,16,16)==DW_OK,\"vec_upload_base_fp32\");\n"
+    "  C(dw_vec_upload_queries_fp32(eng,qv,sizeof(qv),4,16,16)==DW_OK,\"vec_upload_queries_fp32\");\n"
+    "  DwVecExactSpec es={0}; es.abi_version=1; es.struct_size=sizeof(es); es.n=32; es.q=4; es.dim=16; es.k=4;\n"
+    "  C(dw_vec_exact_search(eng,&es,&met)==DW_OK && dw_vec_download_results(eng,od,16,oi,16,&oq,&ok)==DW_OK && oq==4 && ok==4,\"exact+dl\");\n"
+    "  C(dw_vec_ivfpq_load_prebuilt(eng,2,4,DW_METRIC_L2,0,DW_IVF_DIRECT,cents,32,cbs,256*16,offs,3,lens,2,codes,64*4,pids,64)==DW_OK,\"ivf_load 18-arg\");\n"
+    "  C(dw_vec_ivfpq_build(eng,2,4,DW_METRIC_L2,0,DW_IVF_DIRECT,5,1,NULL)==DW_ERR_PLAN_INVALID,\"ivf_build plan_invalid\");\n"
+    "  DwIvfPqSearchSpec is={0}; is.abi_version=1; is.struct_size=sizeof(is); is.n=32; is.q=4; is.dim=16; is.k=4; is.r=4; is.nprobe=2;\n"
+    "  C(dw_vec_ivfpq_search(eng,&is,&met)==DW_OK,\"ivf_search\");\n"
+    "  C(dw_vec_graph_load(eng,32,0,0,0,0,adj,32*32,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==DW_OK,\"graph_load 18-arg\");\n"
+    "  DwGraphSearchSpec gs={0}; gs.abi_version=1; gs.struct_size=sizeof(gs); gs.n=32; gs.q=4; gs.dim=16; gs.k=4; gs.itopk=16; gs.search_width=2; gs.max_steps=4;\n"
+    "  C(dw_vec_graph_search(eng,&gs,&met)==DW_OK,\"graph_search\");\n"
+    "  /* 3b. DSO-observing LD_PRELOAD positive control + 50-rep (450 op calls) zero-alloc check */\n"
+    "  uint64_t hpos=0; ag_gatez_arm(1); C(dw_ffi_engine_create(&c0,&hpos)==DW_OK,\"posctrl create\"); ag_gatez_arm(0);\n"
+    "  C(ag_gatez_host_allocs()>0 && ag_gatez_cuda_allocs()>0,\"DSO positive control MUST observe host+cuda allocs\");\n"
+    "  C(dw_ffi_engine_destroy(hpos)==DW_OK,\"posctrl destroy\");\n"
+    "  DwFilterSpec fneg=fs; fneg.col_ids[0]=7; fneg.u_lo[0]=(uint64_t)-100LL; fneg.n_rows=4;\n"
+    "  uint64_t maps0=anon_map_bytes(); ag_gatez_arm(1);\n"
+    "  for(int r=0;r<50;r++){\n"
+    "    C(dw_op_filter_scan(eng,&fneg,&cnt,&met)==DW_OK && dw_op_radix_sort(eng,&ss,&met)==DW_OK,\"50r f/s\");\n"
+    "    C(dw_op_hash_join_build(eng,&jb,&met)==DW_OK && dw_op_hash_join_probe(eng,&jp,&cnt,&met)==DW_OK,\"50r j\");\n"
+    "    C(dw_op_hash_groupby(eng,&ag,&cnt,&met)==DW_OK && dw_op_tpch_query(eng,&qs,&cnt,&met)==DW_OK,\"50r g/q\");\n"
+    "    C(dw_vec_exact_search(eng,&es,&met)==DW_OK && dw_vec_ivfpq_search(eng,&is,&met)==DW_OK && dw_vec_graph_search(eng,&gs,&met)==DW_OK,\"50r v\");\n"
+    "  }\n"
+    "  ag_gatez_arm(0); uint64_t maps1=anon_map_bytes();\n"
+    "  C(ag_gatez_host_allocs()==0 && ag_gatez_cuda_allocs()==0 && maps1==maps0,\"50-rep 450 op calls 0 host/cuda/raw-mmap allocs\");\n"
+    "  /* 3c. Negative cuLaunchKernel failure injection (700 & 999) on filter & join_probe -> DW_ERR_CUDA + poison */\n"
+    "  int fcodes[2]={700,999};\n"
+    "  for(int fi=0;fi<2;fi++){\n"
+    "    DwEngine *ef=NULL; dw_mock_reset(); C(dw_engine_create(&c0,&ef)==DW_OK,\"ef create\");\n"
+    "    C(dw_col_upload(ef,0,u32v,32,NULL,0,8,DW_TYPE_U32)==DW_OK,\"ef up\");\n"
+    "    dw_mock_fail_launch(fcodes[fi]);\n"
+    "    C(dw_op_filter_scan(ef,&fs,&cnt,NULL)==DW_ERR_CUDA && dw_engine_sync(ef)==DW_ERR_POISONED,\"filter launch fail poisons\");\n"
+    "    dw_mock_fail_launch(0); dw_engine_destroy(ef);\n"
+    "    DwEngine *ej=NULL; dw_mock_reset(); C(dw_engine_create(&c0,&ej)==DW_OK,\"ej create\");\n"
+    "    C(dw_col_upload(ej,0,u32v,32,NULL,0,8,DW_TYPE_U32)==DW_OK && dw_op_hash_join_build(ej,&jb,NULL)==DW_OK,\"ej build\");\n"
+    "    dw_mock_fail_launch(fcodes[fi]);\n"
+    "    C(dw_op_hash_join_probe(ej,&jp,&cnt,NULL)==DW_ERR_CUDA && dw_engine_sync(ej)==DW_ERR_POISONED,\"join launch fail poisons\");\n"
+    "    dw_mock_fail_launch(0); dw_engine_destroy(ej);\n"
+    "  }\n"
+    "  dw_engine_destroy(eng);\n"
+    "  /* 3. All 3 DMA fault-injection quarantine cases (replacing test_dw_fault_inject.cu) */\n"
+    "  uint8_t val4[4]={42,0,0,0}, rd4[4]={0}; uint64_t h1=0, t1=0;\n"
+    "  dw_mock_reset(); C(dw_ffi_engine_create(&c0,&h1)==DW_OK && dw_ffi_stage_acquire_lease(h1,&t1)==DW_OK,\"fi1\");\n"
+    "  C(dw_ffi_stage_write(h1,t1,0,val4,4)==DW_OK && dw_ffi_stage_begin_col(h1,t1,0,1,DW_TYPE_I32,0)==DW_OK,\"fi1 beg\");\n"
+    "  dw_mock_fail_ev_rec(1); int sc0=dw_mock_sync_calls();\n"
+    "  C(dw_ffi_stage_commit_chunk(h1,t1,0,0,1,0)==DW_ERR_CUDA && dw_mock_sync_calls()==sc0+1,\"fi1 drain\");\n"
+    "  dw_mock_fail_ev_rec(0); C(dw_ffi_stage_write(h1,t1,0,val4,4)==DW_ERR_POISONED && dw_ffi_stage_read(h1,t1,0,rd4,4)==DW_ERR_POISONED,\"fi1 poisoned\");\n"
+    "  C(dw_ffi_engine_destroy(h1)==DW_OK && dw_mock_freed_host()==5,\"fi1 frees 5 pinned bufs on clean dev_sync\");\n"
+    "  dw_mock_reset(); C(dw_ffi_engine_create(&c0,&h1)==DW_OK && dw_ffi_stage_acquire_lease(h1,&t1)==DW_OK,\"fi2\");\n"
+    "  C(dw_ffi_stage_write(h1,t1,0,val4,4)==DW_OK && dw_ffi_stage_begin_col(h1,t1,0,1,DW_TYPE_I32,0)==DW_OK,\"fi2 beg\");\n"
+    "  dw_mock_fail_sync(1); C(dw_ffi_stage_commit_chunk(h1,t1,0,0,1,0)==DW_ERR_CUDA,\"fi2 sync fail\");\n"
+    "  dw_mock_fail_push(1); C(dw_ffi_engine_destroy(h1)==DW_OK && dw_mock_freed_host()==0,\"fi2 quarantined 0 host frees\");\n"
+    "  dw_mock_reset(); C(dw_ffi_engine_create(&c0,&h1)==DW_OK && dw_ffi_stage_acquire_lease(h1,&t1)==DW_OK,\"fi3\");\n"
+    "  C(dw_ffi_stage_write(h1,t1,0,val4,4)==DW_OK && dw_ffi_stage_begin_col(h1,t1,0,1,DW_TYPE_I32,0)==DW_OK,\"fi3 beg\");\n"
+    "  dw_mock_fail_sync(1); C(dw_ffi_stage_commit_chunk(h1,t1,0,0,1,0)==DW_ERR_CUDA,\"fi3 sync fail\");\n"
+    "  dw_mock_fail_ctxsync(1); C(dw_ffi_engine_destroy(h1)==DW_OK && dw_mock_freed_host()==0,\"fi3 quarantined 0 host frees\");\n"
+    "  /* 4. All 9 _aln exports + interleaved _aln/C-ABI token non-collision + syscall-aware thread attach + race + 64-slot */\n"
+    "  dw_mock_reset(); int64_t ha=dw_ffi_engine_create_rel_aln(0,8,64,8); C(ha>=1,\"aln create\");\n"
+    "  int64_t ta=dw_ffi_stage_acquire_lease_aln(ha); C(ta>=1 && dw_ffi_stage_write_i32_aln(ha,ta,0,99)==0 && dw_ffi_stage_read_i32_aln(ha,ta,0)==99,\"aln wr/rd\");\n"
+    "  C(dw_ffi_stage_begin_col_aln(ha,ta,0,1,DW_TYPE_I32,0)==0 && dw_ffi_stage_commit_chunk_aln(ha,ta,0,0,1,0)==0 && dw_ffi_stage_finalize_col_aln(ha,ta,0)==0,\"aln tx\");\n"
+    "  int64_t tb=dw_ffi_stage_acquire_lease_aln(ha); C(tb>=1 && dw_ffi_stage_write_i32_aln(ha,tb,0,12345)==0 && dw_ffi_stage_abort_lease_aln(ha,tb)==0,\"aln abort\");\n"
+    "  /* Interleaved _aln -> C-ABI lease token collision regression: tc MUST != tb and stale tb MUST be rejected! */\n"
+    "  uint64_t tc=0; C(dw_ffi_stage_acquire_lease((uint64_t)ha,&tc)==DW_OK && tc!=(uint64_t)tb,\"_aln vs C-ABI token distinct\");\n"
+    "  C(dw_ffi_stage_write_i32_aln(ha,tb,0,55)!=0,\"stale _aln token rejected\");\n"
+    "  C(dw_ffi_stage_abort_lease((uint64_t)ha,tc)==DW_OK,\"abort tc\");\n"
+    "  ag_gatez_arm(1);\n"
+    "  int64_t tz=dw_ffi_stage_acquire_lease_aln(ha);\n"
+    "  C(tz>=1 && tz!=(int64_t)tc && dw_ffi_stage_write_i32_aln(ha,tz,0,77)==0 && dw_ffi_stage_read_i32_aln(ha,tz,0)==77 && dw_ffi_stage_abort_lease_aln(ha,tz)==0,\"aln zero-alloc\");\n"
+    "  ag_gatez_arm(0); C(ag_gatez_host_allocs()==0 && ag_gatez_cuda_allocs()==0,\"_aln lease/write/read 0 DSO allocs\");\n"
+    "  /* Syscall-aware /proc/self/maps check: unattached thread maps >=128 KiB TC once; pre-attached thread maps 0 B! */\n"
+    "  ThrAttachArg taa={(uint64_t)ha,0,0,0,0}; pthread_t tth;\n"
+    "  C(pthread_create(&tth,NULL,thr_attach_worker,&taa)==0 && pthread_join(tth,NULL)==0 && taa.ok==1,\"thr attach run\");\n"
+    "  C(taa.m0>=131072 && taa.ha==0 && taa.m1==0,\"posctrl raw mmap>=128KiB on attach + 0 host/raw-mmap post-attach\");\n"
+    "  /* Concurrent atomic health-flag error-path test (reg_mu lease loop vs concurrent engine poison) */\n"
+    "  uint64_t hr=0; C(dw_ffi_engine_create(&c0,&hr)==DW_OK,\"hr create\");\n"
+    "  RaceArg ra={hr,0,0}; pthread_t rth; C(pthread_create(&rth,NULL,poison_race_worker,&ra)==0,\"race start\");\n"
+    "  while(!atomic_load(&ra.go)) sched_yield();\n"
+    "  uint64_t tr=0; int grc=DW_ERR_BUSY; while(grc==DW_ERR_BUSY) grc=dw_ffi_stage_acquire_lease(hr,&tr);\n"
+    "  C(grc==DW_OK && dw_ffi_stage_write(hr,tr,0,val4,4)==DW_OK && dw_ffi_stage_begin_col(hr,tr,0,1,DW_TYPE_I32,0)==DW_OK,\"race setup\");\n"
+    "  dw_mock_fail_sync(1); C(dw_ffi_stage_commit_chunk(hr,tr,0,0,1,0)==DW_ERR_CUDA,\"race poison\"); dw_mock_fail_sync(0);\n"
+    "  C(dw_ffi_stage_abort_lease(hr,tr)==DW_OK && pthread_join(rth,NULL)==0 && atomic_load(&ra.saw_poison)==1,\"race saw poison\");\n"
+    "  C(dw_ffi_engine_destroy(hr)==DW_OK,\"hr destroy\");\n"
+    "  PCArg pca={(uint64_t)ha,0}; pthread_t pth; void *pres=NULL;\n"
+    "  C(pthread_create(&pth,NULL,pc_worker,&pca)==0 && pthread_join(pth,&pres)==0 && pca.ok==1 && pres==PTHREAD_CANCELED,\"pending cancel\");\n"
+    "  C(dw_ffi_engine_destroy_aln(ha)==0,\"aln destroy\");\n"
+    "  uint64_t hs[64]; for(int i=0;i<64;i++) C(dw_ffi_engine_create(&c0,&hs[i])==DW_OK,\"slot 0..63\");\n"
+    "  uint64_t h65=0; C(dw_ffi_engine_create(&c0,&h65)==DW_ERR_OUT_CAPACITY,\"65th slot full\");\n"
+    "  for(int i=0;i<64;i++) C(dw_ffi_engine_destroy(hs[i])==DW_OK,\"destroy 0..63\");\n"
+    "  C(dw_mock_canary()==0xCAFEBABE12345678ULL,\"8192B reg_buf canary intact\");\n"
+    "  /* 5. Isolated valloc/pvalloc Gate-Z hooks + fail-closed CUPTI arm/disarm error-handling */\n"
+    "  extern void *valloc(size_t); extern void *pvalloc(size_t);\n"
+    "  ag_gatez_arm(1); void *vp=valloc(128); ag_gatez_arm(0); C(vp!=NULL && ag_gatez_host_allocs()==1 && ag_gatez_cuda_allocs()==0,\"valloc hook counts 1\"); free(vp);\n"
+    "  ag_gatez_arm(1); void *pvp=pvalloc(128); ag_gatez_arm(0); C(pvp!=NULL && ag_gatez_host_allocs()==1 && ag_gatez_cuda_allocs()==0,\"pvalloc hook counts 1\"); free(pvp);\n"
+    "  ag_gatez_cupti_inject_rc(1,0,0,0); ag_gatez_cupti_arm(1); ag_gatez_cupti_arm(0); C(ag_gatez_cupti_errs()==0,\"cupti clean arm+disarm\");\n"
+    "  ag_gatez_cupti_inject_rc(1,1,0,0); ag_gatez_cupti_arm(1); C(ag_gatez_cupti_errs()==1,\"cupti arm flush error fails closed\");\n"
+    "  ag_gatez_cupti_inject_rc(1,0,0,0); ag_gatez_cupti_arm(1); ag_gatez_cupti_inject_rc(1,1,0,0); ag_gatez_cupti_arm(0); C(ag_gatez_cupti_errs()==1,\"cupti disarm flush error fails closed\");\n"
+    "  ag_gatez_cupti_inject_rc(1,0,0,0); ag_gatez_cupti_arm(1); ag_gatez_cupti_inject_rc(1,0,1,0); ag_gatez_cupti_arm(0); C(ag_gatez_cupti_errs()==1,\"cupti drop-query error fails closed\");\n"
+    "  ag_gatez_cupti_inject_rc(1,0,0,0); ag_gatez_cupti_arm(1); ag_gatez_cupti_inject_rc(1,0,0,3); ag_gatez_cupti_arm(0); C(ag_gatez_cupti_errs()==3,\"cupti dropped records fail closed\");\n"
+    "  ag_gatez_cupti_inject_rc(0,0,0,0);\n"
+    "  return 0;\n}\n"))
+
+;; Compile, link, inspect ELF exports, and execute dynamic mock-driver ABI suite.
+(def- verify-dso ((alien str) (cc str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((eng-o (sh/path-join dir "dw_engine.o"))
+         (shim-o (sh/path-join dir "dw_abi18_shim.o"))
+         (mock-c (sh/path-join dir "dw_mock_drv.c"))
+         (mock-so (sh/path-join dir "libdw_mock_drv.so"))
+         (so-p (sh/path-join dir "libalien_dw_gpu_cuda.so"))
+         (abi-c (sh/path-join dir "test_dw_abi.c"))
+         (abi-bin (sh/path-join dir "test_dw_abi"))
+         (r1 (sh/exec-timeout 180 nil
+               (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "dw_"
+                     "--lib-dir" "ext/ml/dw_gpu" "--lib-dir" "lib"
+                     "--out-obj" eng-o "--file" "ext/ml/dw_gpu/dw_engine.aln") ""))
+         (r2 (sh/exec-timeout 60 nil
+               (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pedantic"
+                     "-DDW_ABI18_SHIM_ONLY" "-Iext/ml/dw_gpu" "-c" "ext/ml/dw_gpu/dw_gate_z_preload.c" "-o" shim-o) "")))
+    (check! (cat "compile dw_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
+    (check! (cat "compile dw_abi18_shim.o: " (at r2 2)) (fx= (at r2 0) 0))
+    (write-file mock-c (mock-drv-c-src))
+    (let* ((rmk (sh/exec-timeout 60 nil
+                  (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra"
+                        mock-c "-lpthread" "-o" mock-so) ""))
+           (_ (check! (cat "build mock drv: " (at rmk 2)) (fx= (at rmk 0) 0)))
+           (rso (sh/exec-timeout 60 nil
+                  (list cc "-shared" "-Wl,-z,nodelete" "-Wl,--no-undefined"
+                        "-Wl,-soname,libalien_dw_gpu_cuda.so"
+                        "-Wl,--version-script=ext/ml/dw_gpu/dw_exports.map"
+                        eng-o shim-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
+                        "-ldw_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p) "")))
+      (check! (cat "link libalien_dw_gpu_cuda.so: " (at rso 2)) (fx= (at rso 0) 0))
+      (let* ((nm-p (resolve-tool "NM" (list "nm")))
+             (re-p (resolve-tool "READELF" (list "readelf"))))
+        (if (or (fx= (len nm-p) 0) (fx= (len re-p) 0))
+          (print "[SKIP] m38 ELF symbol/dynamic check: nm or readelf not found\n")
+          (let* ((rnm (sh/exec-timeout 30 nil (list nm-p "-D" "--defined-only" so-p) ""))
+                 (_ (check! (cat "nm failed rc=" (str (at rnm 0)) " " (at rnm 2)) (fx= (at rnm 0) 0)))
+                 (rre (sh/exec-timeout 30 nil (list re-p "-d" so-p) ""))
+                 (_ (check! (cat "readelf failed rc=" (str (at rre 0)) " " (at rre 2)) (fx= (at rre 0) 0)))
+                 (n-exp (count-sub (at rnm 1) " T dw_" 0 0))
+                 (re-out (at rre 1)))
+            (check! (cat "expected exact 46 exported dw_* symbols, got " (str n-exp)) (fx= n-exp 46))
+            (check! "DF_1_NODELETE required" (has? re-out "NODELETE"))
+            (check! "zero libcudart required" (not (has? re-out "libcudart"))))))
+      (write-file abi-c (cat (abi-test-c-head) (abi-test-c-tail)))
+      (let* ((gz-so (sh/path-join dir "libdw_gate_z_preload.so"))
+             (rgz (sh/exec-timeout 60 nil
+                    (list cc "-O2" "-shared" "-fPIC" "ext/ml/dw_gpu/dw_gate_z_preload.c" "-ldl" "-o" gz-so) ""))
+             (_ (check! (cat "build libdw_gate_z_preload.so: " (at rgz 2)) (fx= (at rgz 0) 0)))
+             (rbn (sh/exec-timeout 60 nil
+                    (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Iext/ml/dw_gpu"
+                          abi-c (cat "-L" dir) (cat "-Wl,-rpath," dir)
+                          "-lalien_dw_gpu_cuda" "-ldw_mock_drv" "-ldw_gate_z_preload"
+                          "-lpthread" "-ldl" "-lm" "-o" abi-bin) ""))
+             (_ (check! (cat "build test_dw_abi: " (at rbn 2)) (fx= (at rbn 0) 0)))
+             (rr (sh/exec-timeout 60 nil (list "env" (cat "LD_PRELOAD=" gz-so) abi-bin) "")))
+        (check! (cat "dynamic DSO ABI run failed rc=" (str (at rr 0)) " err=" (at rr 2)) (fx= (at rr 0) 0))
+        0))))
+
+;; Repeats string s n times.
+(def- rep-str ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+;; Builds an over-cap (> 16 KiB) PTX emitter string using ld.param/cvt/call literals so the total-string cap fails closed.
+(def- build-overcap-ptx ((i i64) (acc str)) -> str
+  (if (fx>= i 18) (cat "(def- f () -> str (cat " acc "))\n")
+    (let ((chunk (cat "\"" (rep-str "ld.param.u64 %rd1, [p_a];\\n  cvt.u64.u32 %rd2, %r1;\\n  call (%r0), fn, (%rd1);\\n" 14 "") "\" ")))
+      (build-overcap-ptx (fx+ i 1) (cat acc chunk)))))
+
+;; Verifies check-pure-aln-gpu rejects an over-cap (> 16 KiB) lib/dw_gpu_engine_ptx_*.aln fixture.
+(def- verify-lib-ptx-cap-gate ((dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((run-p (resolve-tool "ALIEN_RUN" (list "build/alien-run" "./build/alien-run" "alien-run")))
+         (rdir (sh/path-join dir "cap_root"))
+         (mf (sh/path-join rdir "mf.sexp")))
+    (if (fx= (len run-p) 0)
+      (progn (print "[SKIP] m38 lib-ptx-cap-gate: alien-run not found\n") 0)
+      (progn
+        (sh/mkdir-p (sh/path-join rdir "ext/ml"))
+        (sh/mkdir-p (sh/path-join rdir "tools"))
+        (sh/mkdir-p (sh/path-join rdir "lib"))
+        (write-file mf "(cu-budget 0 0)\n(py-budget 0 0)\n(aln-ptx-budget 0 0)\n")
+        (write-file (sh/path-join rdir "lib/dw_gpu_engine_ptx_overcap.aln") (build-overcap-ptx 0 ""))
+        (let* ((r (sh/exec-timeout 60 nil (list run-p "--lib-dir" "lib" "tools/scripts/check-pure-aln-gpu.aln"
+                                                "--root" rdir "--manifest" mf "--allow-missing-base-manifest") ""))
+               (out (cat (at r 1) "\n" (at r 2))))
+          (check! (cat "check-pure-aln-gpu must reject >16KiB lib/dw_gpu_engine_ptx_*.aln, rc=" (str (at r 0)) " out=" out)
+                  (and (not (fx= (at r 0) 0)) (has? out "16384 B cap")))
+          0)))))
+
+(let* ((alien (resolve-tool "ALIEN" (list "build/alien" "./build/alien" "alien")))
+       (cc (resolve-tool "CC" (list "cc" "gcc" "clang")))
+       (ptxas (resolve-tool "PTXAS" (list "/usr/local/cuda/bin/ptxas" "ptxas")))
+       (r-cu (sh/exec-timeout 30 nil (list "find" "ext/ml/dw_gpu" "-maxdepth" "2" "(" "-name" "*.cu" "-o" "-name" "*.cuh" ")") ""))
+       (mk (read-file "ext/ml/dw_gpu/Makefile")))
+  (check! (cat "find .cu/.cuh failed rc=" (str (at r-cu 0))) (fx= (at r-cu 0) 0))
+  (check! (cat "zero .cu/.cuh under ext/ml/dw_gpu/: found " (at r-cu 1)) (fx= (len (at r-cu 1)) 0))
+  (check! "zero nvcc in ext/ml/dw_gpu/Makefile" (not (has? mk "nvcc")))
+  (check! "zero libcudart in ext/ml/dw_gpu/Makefile" (not (has? mk "lcudart")))
+  (check-caps-none alien
+    (list "lib/dw_gpu_engine_ptx_core.aln" "lib/dw_gpu_engine_ptx_filter.aln"
+          "lib/dw_gpu_engine_ptx_filter_lb.aln" "lib/dw_gpu_engine_ptx_sort_prep.aln"
+          "lib/dw_gpu_engine_ptx_sort_radix.aln" "lib/dw_gpu_engine_ptx_join.aln"
+          "lib/dw_gpu_engine_ptx_join_b.aln" "lib/dw_gpu_engine_ptx_agg_a.aln"
+          "lib/dw_gpu_engine_ptx_agg_q6.aln" "lib/dw_gpu_engine_ptx_q6.aln"
+          "lib/dw_gpu_engine_ptx_vec_score.aln" "lib/dw_gpu_engine_ptx_vec_merge.aln"
+          "lib/dw_gpu_engine_ptx_ivf.aln" "lib/dw_gpu_engine_ptx_graph.aln"
+          "lib/dw_gpu_engine_ptx_graph_b.aln" "lib/dw_gpu_engine_ptx_all.aln"))
+  (sh/with-temp-dir "m38_dw_gpu_"
+    (lambda (dir)
+      ;; Compile GPU-only test harnesses to .o on GPU-free CI so they never rot silently.
+      (let ((rl (sh/exec-timeout 60 nil (list alien "-O2" "--lib-dir" "ext/ml/dw_gpu" "--lib-dir" "lib" "--out-obj" (sh/path-join dir "t_live.o") "--file" "ext/ml/dw_gpu/test_dw_gpu_live.aln") ""))
+            (rg (sh/exec-timeout 60 nil (list alien "-O2" "--lib-dir" "ext/ml/dw_gpu" "--lib-dir" "lib" "--out-obj" (sh/path-join dir "t_gz.o") "--file" "ext/ml/dw_gpu/test_dw_gpu_gate_z.aln") "")))
+        (check! (cat "compile test_dw_gpu_live.aln: " (at rl 2)) (fx= (at rl 0) 0))
+        (check! (cat "compile test_dw_gpu_gate_z.aln: " (at rg 2)) (fx= (at rg 0) 0)))
+      (verify-lib-ptx-cap-gate dir)
+      (verify-all-ptx ptxas dir)
+      (if (fx= (len cc) 0)
+        (print "[SKIP] m38 dynamic DSO ABI test: C compiler not found\n")
+        (verify-dso alien cc dir))))
+  (print "M38_DW_GPU_CUDA_PURE_ALN_OK\n"))

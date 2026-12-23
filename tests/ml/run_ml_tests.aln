@@ -2753,7 +2753,12 @@
         "m39_moe_cuda_pure_aln_test (Pure-Alien MoE PTX 7.4/8.5 + 12-export C11 ABI)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/llm/m39_moe_cuda_pure_aln_test.aln")
         nil
-        "M39_MOE_CUDA_PURE_ALN_OK"))))
+        "M39_MOE_CUDA_PURE_ALN_OK")
+      (run-marker-check repo-dir
+        "m38_dw_gpu_cuda_pure_aln_test (Pure-Alien DW-GPU PTX 7.8/8.5 + 46-export C11 ABI)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln")
+        nil
+        "M38_DW_GPU_CUDA_PURE_ALN_OK"))))
 
 ;; Runs AlienServe host and ACR E2E tests against legacy mock CUDA, plus the CPU-only PTX gate.
 (def- run-serve ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec)

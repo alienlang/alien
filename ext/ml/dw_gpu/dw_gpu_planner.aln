@@ -17,24 +17,30 @@
           dwarenaresult-total-slab
           dw-plan-arena preset-rel-only preset-hybrid-vec)
 
+  ;; Return the greater of two signed 64-bit integers.
   (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
+  ;; Round non-negative value x up to a multiple of positive alignment boundary a.
   (def align-up ((x i64) (a i64)) -> i64
     (if (or (fx<= x 0) (fx<= a 0))
       0
       (fx* (fx/ (fx+ x (fx- a 1)) a) a)))
 
+  ;; Round non-negative byte size x up to a 256-byte GPU memory alignment boundary.
   (def align-up-256 ((x i64)) -> i64 (align-up x 256))
 
+  ;; Iteratively double candidate p until p >= n.
   (def- next-pow2-loop ((x i64) (p i64) (fuel i64)) -> i64
     (cond
       ((fx>= p x) p)
       ((fx<= fuel 0) p)
       (t (next-pow2-loop x (fx* p 2) (fx- fuel 1)))))
 
+  ;; Return the smallest power of two >= n (minimum 1).
   (def next-pow2 ((x i64)) -> i64
     (if (fx<= x 1) 1 (next-pow2-loop x 1 60)))
 
+  ;; Return element width in bytes for a DwDataType code (0 if invalid).
   (def dtype-bytes ((dt i64)) -> i64
     (cond
       ((or (fx= dt 9) (fx= dt 10) (fx= dt 11)) 1)
@@ -43,6 +49,7 @@
       ((or (fx= dt 3) (fx= dt 4) (fx= dt 6)) 8)
       (t 0)))
 
+  ;; Pure-Alien planner input configuration mirroring C11 DwConfig capacity fields.
   (struct DwPlanCfg
     (max-col-slots i64)
     (max-rows-per-slot i64)
@@ -70,6 +77,7 @@
     (ivfpq-build i64)
     (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64))
 
+  ;; Pure-Alien closed-form arena layout result mirroring C11 DwArenaPlan offsets and sizes.
   (struct DwArenaResult
     (valid bool)
     (off-r0 i64) (sz-r0 i64)
@@ -82,6 +90,7 @@
     (sz-agg i64) (sz-tpch i64) (sz-vec i64)
     (total-slab i64))
 
+  ;; Compute aligned byte footprint for one hash-join table of br build rows.
   (def- hash-table-sz ((b i64) (p i64) (kb i64)) -> i64
     (if (fx<= b 0)
       0
@@ -91,6 +100,7 @@
                   (fx+ (align-up-256 (fx* b 4))
                        (fx* 2 (align-up-256 (fx* (fx+ p 1) 4)))))))))
 
+  ;; Select the configured max_build_rows entry for hash table index idx.
   (def- get-b ((c DwPlanCfg) (idx i64)) -> i64
     (cond
       ((fx= idx 0) (dwplancfg-b0 c))
@@ -101,6 +111,7 @@
       ((fx= idx 5) (dwplancfg-b5 c))
       (t 0)))
 
+  ;; Sum aligned VRAM byte requirements across all active hash-join tables.
   (def- compute-r1-sz ((c DwPlanCfg) (i i64) (acc i64)) -> i64
     (if (fx>= i (dwplancfg-max-hash-tables c))
       acc
@@ -109,11 +120,13 @@
                                 (dwplancfg-max-hash-partitions c)
                                 (dwplancfg-max-hash-key-bytes c))))))
 
+  ;; Return maximum per-table hash-join build row count across active hash table slots.
   (def- compute-max-b ((c DwPlanCfg) (i i64) (acc i64)) -> i64
     (if (fx>= i (dwplancfg-max-hash-tables c))
       acc
       (compute-max-b c (fx+ i 1) (max-i64 acc (get-b c i)))))
 
+  ;; Compute total byte size of Region R2 (vector base, query, IVF-PQ, and graph indices).
   (def- compute-r2 ((c DwPlanCfg)) -> i64
     (let* ((dt (dwplancfg-vec-dtype c))
            (eb (dtype-bytes dt)))
@@ -166,6 +179,7 @@
                      0)))
           (fx+ sq (fx+ sb (fx+ si sg)))))))
 
+  ;; Compute vector search working scratch byte size inside Region R4.
   (def- compute-vec-work ((c DwPlanCfg)) -> i64
     (if (fx= (dwplancfg-vec-dtype c) 0)
       0
@@ -218,6 +232,7 @@
                       0)))
         (max-i64 (max-i64 sz-ex sz-ivf) (max-i64 sz-bld sz-gr)))))
 
+  ;; Validate configuration bounds and compute exact 256-byte aligned R0..R4 arena layout.
   (def dw-plan-arena ((c DwPlanCfg)) -> DwArenaResult
     (let* ((mr (dwplancfg-max-rows-per-slot c))
            (slot-d (align-up-256 (fx+ (fx* mr (dwplancfg-max-col-elem-bytes c)) 64)))
@@ -266,11 +281,13 @@
                           off-r3 sz-r3 off-r4 sz-r4 slot-d slot-v
                           sz-f sz-s sz-j sz-a sz-t sz-v total)))
 
+  ;; Build standard relational-only preset configuration for CLI and parity tests.
   (def preset-rel-only () -> DwPlanCfg
     (make-dwplancfg 16 1048576 8 6 256 8 100000
                     0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
                     65536 65536 65536 65536 65536 0))
 
+  ;; Build standard hybrid relational+vector preset configuration for CLI and parity tests.
   (def preset-hybrid-vec () -> DwPlanCfg
     (make-dwplancfg 8 65536 8 2 64 4 16384
                     100000 128 5 64 10 128 256 16 32 4 4096 16384 2048 64 4 1 1

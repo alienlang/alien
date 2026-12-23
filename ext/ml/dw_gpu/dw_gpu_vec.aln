@@ -7,6 +7,7 @@
   (struct AqlVecSearch
     (metric i64) (k i64) (r i64) (nprobe i64) (rerank bool) (prenormalized bool))
 
+  ;; Validate IVF-PQ nlist, m_sub, and codebook shape constraints.
   (def aql-validate-ivf-shape ((dim i64) (m-sub i64) (nlist i64) (nprobe i64) (k i64) (r i64)) -> bool
     (and (fx> dim 0)
          (fx> m-sub 0)
