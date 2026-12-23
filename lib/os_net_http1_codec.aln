@@ -192,22 +192,17 @@
 
   ;; True iff header name is reserved/forbidden for caller supply (exact Section 6.4 set).
   (def- reserved-hdr-name-p ((nm str)) -> bool
-    (if (fx= (len nm) 0)
-      nil
-      (let* ((b0 (byte nm 0))
-             (lb0 (if (and (fx>= b0 65) (fx<= b0 90)) (fx+ b0 32) b0)))
-        (case lb0
-          (97 (ascii-eq-lower-p nm "accept-encoding"))
-          (99 (or (ascii-eq-lower-p nm "content-length") (ascii-eq-lower-p nm "connection")))
-          (101 (ascii-eq-lower-p nm "expect"))
-          (104 (ascii-eq-lower-p nm "host"))
-          (107 (ascii-eq-lower-p nm "keep-alive"))
-          (112 (starts-proxy-dash-p nm))
-          (116 (or (ascii-eq-lower-p nm "transfer-encoding")
-                   (ascii-eq-lower-p nm "te")
-                   (ascii-eq-lower-p nm "trailer")))
-          (117 (ascii-eq-lower-p nm "upgrade"))
-          (t nil)))))
+    (if (fx= (len nm) 0) nil
+      (case (fxor (byte nm 0) 32)
+        (97 (ascii-eq-lower-p nm "accept-encoding"))
+        (99 (or (ascii-eq-lower-p nm "content-length") (ascii-eq-lower-p nm "connection")))
+        (101 (ascii-eq-lower-p nm "expect"))
+        (104 (ascii-eq-lower-p nm "host"))
+        (107 (ascii-eq-lower-p nm "keep-alive"))
+        (112 (starts-proxy-dash-p nm))
+        (116 (or (ascii-eq-lower-p nm "transfer-encoding") (ascii-eq-lower-p nm "te") (ascii-eq-lower-p nm "trailer")))
+        (117 (ascii-eq-lower-p nm "upgrade"))
+        (t nil))))
 
   ;; True iff method is in exact Section 6.4 allowlist.
   (def os-net-http1-codec-method-allowed-p ((method str)) -> bool
@@ -284,25 +279,46 @@
            (def-port (url/os-net-scheme-default-port (url/parsedurl-scheme pu))))
       (if (fx= (url/parsedurl-port pu) def-port) h-fmt (cat h-fmt ":" (str (url/parsedurl-port pu))))))
 
+  ;; Closed-world 8-byte SWAR RFC 9110 HTTP token validator (same carry-free SWAR as span-scan-name-u64).
+  (def- req-token-swar-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx<= (fx+ i 8) n)
+            (let* ((w (bytes-u64-at s i)) (lo (u64-or w (u64-shl 72340172838076673 5)))
+                   (d (u64-xor w (u64* 72340172838076673 45))))
+              (u64= (u64-and (u64-or w (u64-and (u64-or (u64+ lo 361700864190383365) (u64-not (u64+ lo (u64* 72340172838076673 31))))
+                                                (u64+ d (u64* 72340172838076673 127))))
+                             (u64-shl 72340172838076673 7)) 0)))
+       (req-token-swar-loop s (fx+ i 8) n))
+      ((span-tchar-byte-ok-p (byte s i)) (req-token-swar-loop s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Closed-world 8-byte SWAR RFC 9110 ASCII field-value validator matching url/os-net-http-field-value-p bit-for-bit.
+  (def- req-val-swar-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx<= (fx+ i 8) n)
+            (let ((w (bytes-u64-at s i)))
+              (u64= (u64-and (u64-or (u64-or w (u64+ w 72340172838076673)) (u64-not (u64+ w (u64* 72340172838076673 96))))
+                             (u64-shl 72340172838076673 7)) 0)))
+       (req-val-swar-loop s (fx+ i 8) n))
+      (t (let ((c (byte s i))) (if (or (fx= c 9) (and (fx>= c 32) (fx<= c 126))) (req-val-swar-loop s (fx+ i 1) n) nil)))))
+
   ;; Single-pass validate-and-push caller headers into !strbuf (returns len 0 on ERR_ARG, len 1 on ERR_SIZE).
   (def- push-validated-req-hdrs! ((sb !strbuf) (hs (list (pair str str))) (tot i64)) -> !strbuf
-    (if (null hs)
-      sb
-      (let* ((kv (car hs)) (nm (car kv)) (vl (cdr kv))
-             (ntot (fx+ tot (fx+ (fx+ (len nm) (len vl)) 4))))
+    (if (null hs) sb
+      (let* ((kv (car hs)) (nm (car kv)) (vl (cdr kv)) (nl (len nm)) (vlen (len vl))
+             (ntot (fx+ tot (fx+ (fx+ nl vlen) 4))))
         (cond
-          ((or (not (url/os-net-http-token-p nm))
-               (not (url/os-net-http-field-value-p vl))
+          ((or (fx= nl 0) (not (req-token-swar-loop nm 0 nl))
+               (and (fx> vlen 0)
+                    (or (ows-p (byte vl 0)) (ows-p (byte vl (fx- vlen 1))) (not (req-val-swar-loop vl 0 vlen))))
                (reserved-hdr-name-p nm))
            (strbuf-clear! sb))
-          ((fx> ntot (HTTP1-CALLER-HDR-MAX-BYTES))
-           (strbuf-push-byte! (strbuf-clear! sb) 1))
-          (t
-           (let* (((s1 !strbuf) (strbuf-push-str! sb nm))
-                  ((s2 !strbuf) (strbuf-push-u16! s1 8250))
-                  ((s3 !strbuf) (strbuf-push-str! s2 vl))
-                  ((s4 !strbuf) (strbuf-push-u16! s3 2573)))
-             (push-validated-req-hdrs! s4 (cdr hs) ntot)))))))
+          ((fx> ntot (HTTP1-CALLER-HDR-MAX-BYTES)) (strbuf-push-byte! (strbuf-clear! sb) 1))
+          (t (push-validated-req-hdrs!
+               (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! sb nm) 8250) vl) 2573)
+               (cdr hs) ntot))))))
 
   ;; True iff every byte in s[i..n) is printable RFC 9110 VCHAR (0x21..0x7E, no SP/CTL/CRLF).
   (def- vchar-only-loop ((s str) (i i64) (n i64)) -> bool
@@ -335,7 +351,9 @@
                  (target (url/parsedurl-target pu))
                  (tlen (len target))
                  (meta-bad (or (fx= tlen 0) (not (vchar-only-loop target 0 tlen))
-                               (fx= (len host-hdr) 0) (not (url/os-net-http-field-value-p host-hdr))
+                               (fx= (len host-hdr) 0)
+                               (ows-p (byte host-hdr 0)) (ows-p (byte host-hdr (fx- (len host-hdr) 1)))
+                               (not (req-val-swar-loop host-hdr 0 (len host-hdr)))
                                (fx> blen max-body-cap))))
             (if (or quota-bad meta-bad)
               (let ((hdr-err (os-net-http1-codec-caller-headers-check caller-headers)))
@@ -348,8 +366,9 @@
                   (t (res/Err "ERR_QUOTA"))))
               (let* ((needs-cl (or (fx> blen 0) (equal method "POST") (equal method "PUT") (equal method "PATCH")))
                      ((sb !strbuf) (strbuf-new (fx+ 512 blen)))
-                     ((s1 !strbuf) (strbuf-push-str! sb method))
-                     ((s2 !strbuf) (strbuf-push-byte! s1 32))
+                     ((s2 !strbuf) (if (equal method "GET")
+                                     (strbuf-push-u32! sb 542393671)
+                                     (strbuf-push-byte! (strbuf-push-str! sb method) 32)))
                      ((s3 !strbuf) (strbuf-push-str! s2 target))
                      ((s4 !strbuf) (strbuf-push-str! s3 " HTTP/1.1\r\nHost: "))
                      ((s5 !strbuf) (strbuf-push-str! s4 host-hdr))
@@ -1896,7 +1915,8 @@
                         (is-cl (and (fx= nl 14) (fx= b0 99) (span-ci-eq-cl raw pos)))
                         (is-conn (and (fx= nl 10) (fx= b0 99) (span-ci-eq-conn raw pos)))
                         (is-special
-                          (and (or (fx= b0 99) (fx= b0 108) (fx= b0 116))
+                          (and (not is-cl) (not is-conn)
+                               (or (fx= b0 99) (fx= b0 108) (fx= b0 116))
                                (fx< (span-check-special-rare raw pos nl 0) 0))))
                    (if (or is-special (fx> np 65536)
                            (and is-conn
