@@ -1,4 +1,4 @@
-;;; lib/hpack_huff.aln -- RFC 7541 Appendix B canonical Huffman codec shared by hpack
+;;; lib/http/hpack_huff.aln -- RFC 7541 Appendix B canonical Huffman codec shared by hpack
 ;;;
 ;;; Pure (`--caps none --strict-types`). Stores the 257-byte printable-ASCII canonical bit-length table
 ;;; (`huff-lens-str`) and the 1,285-byte printable-ASCII base-64 canonical code table (`huff-codes-str`), with
@@ -9,7 +9,7 @@
 ;;; tables, available as compact `i32-vec` for hpack or 12-bit `i64-vec` for legacy callers) and enforces RFC 7541
 ;;; Section 5.2 (padding <= 7 all-ones bits, no explicit EOS).
 
-(module hpack_huff
+(module http.hpack_huff
   (export huff-codes huff-enc-table-new huff-enc32-table-new huff-enc32-pair-new huff-encoded-len huff-encode-into
           huff-encode-into-tbl huff-encode-into-tbl32 huff-encode-full huff-encode huff-push-str huff-push-prefixed-str
           huff-lut-new huff-lut32-new huff-decode huff-decode-limit huff-decode-limit32 huff-decode-fast32

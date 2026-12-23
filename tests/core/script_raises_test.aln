@@ -10,7 +10,7 @@
 (import jtools.jsonl :as jsonl)
 (import str :as s)
 (import regex :as re)
-(import sse :as sse)
+(import http.sse :as sse)
 (import devtools.prof :as prof)
 (import result :as r)
 

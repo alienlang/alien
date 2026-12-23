@@ -3565,7 +3565,7 @@
     ;; Section http1: zero-caps compile check of http1, its pure RFC 9110/9112 suite in every mode and on AArch64,
     ;; the 8 MB tiny-chunk encoder heap bound (each tests/stdlib/net/http1_mem_test.aln case in its own process), and http1_checked
     ;; conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-    (sec "http1" '((rat run-pdf-compiles ("http1"))
+    (sec "http1" '((rat run-pdf-compiles ("http.http1"))
       (ra run-modes "http1 --strict-types --caps none" "tests/stdlib/net/http1_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "http1" "tests/stdlib/net/http1_test.aln")
       (rat run-peak-live-cases "http1_mem" "tests/stdlib/net/http1_mem_test.aln" ("--strict-types" "--caps" "fs-ro")
@@ -3753,7 +3753,7 @@
 (def- section-rows-5 () (!io !fs !exec !dyn)
   (list
     ;; Section mime: strict zero-capability conformance on both backends and native throughput and bomb gates.
-    (sec "mime" '((rat run-pdf-compiles ("mime"))
+    (sec "mime" '((rat run-pdf-compiles ("http.mime"))
       (ra run-modes "mime --strict-types --caps none" "tests/stdlib/net/mime_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "mime" "tests/stdlib/net/mime_test.aln")
       (ra run-modes "mime 50k ops in <250 ms and bombs rejected in <1 ms" "tests/stdlib/net/mime_scale_test.aln" ("--strict-types" "--caps" "io")
@@ -4331,7 +4331,7 @@
     ;; pinned across modes) and the review regressions in every mode and on AArch64, the Huffman limit allocation bound,
     ;; the hostile + mutation-fuzz suite with live Go/Node oracles in every mode and on AArch64, and http2_checked
     ;; conformance on x86-64, AArch64, and Wasm32 compact.
-    (sec "http2" '((rat run-pdf-compiles ("hpack_huff" "hpack" "http2_frame" "http2_fields" "http2" "websocket"))
+    (sec "http2" '((rat run-pdf-compiles ("http.hpack_huff" "http.hpack" "http.http2_frame" "http.http2_fields" "http.http2" "websocket"))
       (ra run-modes "h2_ws RFC 7541/9113/6455 vectors (pinned digest)" "tests/stdlib/net/h2_ws_test.aln" strict
         "ALL_TESTS_PASSED (392 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf" all)
       (rat run-pure-a64-marker "h2_ws" "tests/stdlib/net/h2_ws_test.aln"
@@ -4346,11 +4346,11 @@
       (rat run-pure-a64 "h2_ws_fastpath" "tests/stdlib/net/h2_ws_fastpath_test.aln")
       (r run-marker-check "h2_ws driver -O2 --fail-on-opt-fallback (7 H2 hot kernels)"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "io,fs-ro,fs" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "h2-loop,h2-emit-wu,h2-loop-other,h2-refill-window,http2_frame/h2-prefetch-span,http2_frame/h2-prefetch-loop,http2_frame/h2-prefetch-tail"
+          "h2-loop,h2-emit-wu,h2-loop-other,h2-refill-window,http.http2_frame/h2-prefetch-span,http.http2_frame/h2-prefetch-loop,http.http2_frame/h2-prefetch-tail"
           "--lib-dir" "lib" "--file" "bench/h2_ws/driver.aln") nil nil)
       (r run-marker-check "h2_ws driver -O2 --fail-on-opt-fallback (16 HPACK + WebSocket hot kernels)"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "io,fs-ro,fs" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "hpack/hpack-encode,hpack/enc-loop,hpack/enc-cold-plan,hpack/enc-cold-emit,hpack/hpack-decode,hpack/dec-fields-fast,hpack/dec-lit-idx-fast,hpack/tb-insert,hpack_huff/huff-push-prefixed-str,hpack_huff/enc-all56-pair,hpack_huff/dec32-fast-core,hpack_huff/huff-decode-fast32-s-trusted,websocket/ws-mask-u8,websocket/mask-u8-xor-tile,websocket/ws-frame-write-u8,websocket/ws-frame-parse-header-u8"
+          "http.hpack/hpack-encode,http.hpack/enc-loop,http.hpack/enc-cold-plan,http.hpack/enc-cold-emit,http.hpack/hpack-decode,http.hpack/dec-fields-fast,http.hpack/dec-lit-idx-fast,http.hpack/tb-insert,http.hpack_huff/huff-push-prefixed-str,http.hpack_huff/enc-all56-pair,http.hpack_huff/dec32-fast-core,http.hpack_huff/huff-decode-fast32-s-trusted,websocket/ws-mask-u8,websocket/mask-u8-xor-tile,websocket/ws-frame-write-u8,websocket/ws-frame-parse-header-u8"
           "--lib-dir" "lib" "--file" "bench/h2_ws/driver.aln") nil nil)
       (rat run-peak-live-cases-rt "h2_ws_regress Huffman limit allocation" "tests/stdlib/net/h2_ws_regress_test.aln" strict ("huff-alloc")
         "H2WS_HUFF_ALLOC_OK" (mem 16777216 33554432 0) all)

@@ -3,7 +3,7 @@
 ;;; header, part-flood, oversized-input and Quoted-Printable bombs rejected in under 1 ms each (a flood of valid
 ;;; named parts gets 5 ms because its first 1,000 parts are parsed). Timers exclude fixture construction; each
 ;;; gate keeps the best of several runs to absorb scheduler noise.
-(import mime :as m)
+(import http.mime :as m)
 (import result :as res)
 
 ;; Repeats s n times by doubling.

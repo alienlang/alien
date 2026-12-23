@@ -8,9 +8,9 @@
 ;;; of the encoded corpora so the per-mode runs can be compared byte for byte.
 
 (import result :as res)
-(import hpack :as hp)
-(import http2 :as h2)
-(import http2_frame :as fr)
+(import http.hpack :as hp)
+(import http.http2 :as h2)
+(import http.http2_frame :as fr)
 (import websocket :as ws)
 
 ;; ---------------------------------------------------------------------------

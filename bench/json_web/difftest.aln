@@ -25,12 +25,13 @@
 
 ;; The modules diff_cases.aln and jwdiff_compat.aln import that moved into a package: canonical path, flat path
 ;; (both relative to a library tree), canonical import prefix and flat import prefix (pre-Wave-3K glob, pre-Wave-3M
-;; semver, pre-Wave-3T jsonl and jsonrpc).
+;; semver, pre-Wave-3T jsonl and jsonrpc, pre-Wave-3R sse).
 (def- layout-probes () -> (list (list str))
   (list (list "text/glob.aln" "glob.aln" "(import text.glob " "(import glob ")
         (list "devtools/semver.aln" "semver.aln" "(import devtools.semver " "(import semver ")
         (list "jtools/jsonl.aln" "jsonl.aln" "(import jtools.jsonl " "(import jsonl ")
-        (list "jtools/jsonrpc.aln" "jsonrpc.aln" "(import jtools.jsonrpc " "(import jsonrpc ")))
+        (list "jtools/jsonrpc.aln" "jsonrpc.aln" "(import jtools.jsonrpc " "(import jsonrpc ")
+        (list "http/sse.aln" "sse.aln" "(import http.sse " "(import sse ")))
 
 ;; True when s contains any ASCII control byte (< 32, including NUL) or DEL (127).
 (def- has-bad-path-ctrl-p ((s str) (i i64)) -> bool

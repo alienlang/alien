@@ -38,7 +38,7 @@
   (import acr_net :as net)
   (import common_util :as _cu)
   (import acr_h2_hpack)
-  (import http1_lex :as h1x)
+  (import http.http1_lex :as h1x)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Writer, Reader and Server Coordinator Records & Messages

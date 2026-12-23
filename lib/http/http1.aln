@@ -1,6 +1,6 @@
-;;; lib/http1.aln -- Zero-dependency pure RFC 9110 / RFC 9112 Sans-I/O HTTP/1.1 protocol engine
+;;; lib/http/http1.aln -- Zero-dependency pure RFC 9110 / RFC 9112 Sans-I/O HTTP/1.1 protocol engine
 ;;; Usage:
-;;;   (import http1 :as http)
+;;;   (import http.http1 :as http)
 ;;;   (http/http-parse-request "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
 ;;;   (http/http-format-response "HTTP/1.1" 200 "OK" (list (cons "Content-Type" "text/plain")) "hi")
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
@@ -10,7 +10,7 @@
 ;;; hardening, strict chunked transfer-encoding decode/encode with trailers, CRLF-injection-immune
 ;;; canonical formatting capped at 64 MiB, and RFC 9110/9111 structured header parsers. Never raises LispError.
 
-(module http1
+(module http.http1
   (export HttpOpts make-httpopts httpopts-p
           httpopts-max-header-bytes httpopts-max-headers httpopts-max-body-bytes
           httpopts-max-line-bytes httpopts-max-chunks
@@ -76,7 +76,7 @@
           http-parse-cache-control http-parse-byte-range http-resolve-byte-range)
 
   (import result :as res)
-  (import http1_lex :only (digit? hex-val ows? field-byte? tchar? qdtext? cookie-octet? all-tchar-loop
+  (import http.http1_lex :only (digit? hex-val ows? field-byte? tchar? qdtext? cookie-octet? all-tchar-loop
     all-vchar-loop all-field-bytes-loop skip-printable-ascii scan-ascii-field scan-vchars ascii-ieq? span-ieq-lower?
     special-hdr-kind special-hdr-kind-span intern-hdr-name known-hdr-kind forbidden-trailer-name? skip-ows rskip-ows scan-tchars
     sub-ascii-lower find-byte-in valid-host-value? valid-host-span? parse-uint-bounded-loop parse-cl-item parse-cl-field-loop

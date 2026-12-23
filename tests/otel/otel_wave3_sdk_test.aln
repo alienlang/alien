@@ -929,7 +929,7 @@
   (cat
     "(import result :as res)\n"
     "(import acr_net :as net)\n"
-    "(import http1 :as h1)\n"
+    "(import http.http1 :as h1)\n"
     "(import deflate :as defl)\n"
     "(import otel.env :as oenv)\n"
     "(import otel.sdk :as osdk)\n"
