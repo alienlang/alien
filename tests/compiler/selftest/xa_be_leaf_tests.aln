@@ -1457,3 +1457,126 @@
          (leaves (list (list "div_then_wrap" "div_then_wrap" (list (list "p" '(ptr u8)) (list "d" 'i64)) 2 nil nil 'i64))))
     (xa-obj-write-file (car av) (car (xa-fs-wasm-compile-mod m leaves nil 'sym "s7_trap" nil nil)))
     0))
+
+;; Accumulate `n` synthetic `l.store` lines writing `stv` to `p` at offsets `0, 8, ...` in O(n) via list accumulator.
+(def- xa-w96-mk-stores ((i i64) (n i64) acc)
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (xa-w96-mk-stores (fx+ i 1) n
+      (cons (cat "      (l.store (type f64) p (i " (str (fx* i 8)) ") stv)\n") acc))))
+;; Accumulate `n` cyclic branch blocks `b_0..b_{n-1}`, each computing an `f64` `l.select` flowing into shared `sink(stv)`.
+(def- xa-w96-mk-sel-blks ((i i64) (n i64) acc)
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let* ((si (str i)) (nxt (if (fx< (fx+ i 1) n) (cat "b_" (str (fx+ i 1))) "b_0")))
+      (xa-w96-mk-sel-blks (fx+ i 1) n
+        (cons (cat "    (block b_" si " ()\n"
+                   "      (= (xb_" si " i64) (l.add xb (i " (str (fx+ i 1)) ")))\n"
+                   "      (= (x_" si " f64) (l.bitcast (type f64) xb_" si "))\n"
+                   "      (= (c_" si " b1) (l.fcmp olt x_" si " y))\n"
+                   "      (= (s_" si " f64) (l.select c_" si " x_" si " y))\n"
+                   "      (= (t_" si " b1) (l.eq k (i " si ")))\n"
+                   "      (br t_" si " (sink s_" si ") (" nxt ")))\n") acc)))))
+;; Build a cyclic AIR-L function with `n` distinct load-free `f64` `l.select`s (provably 0 memory recurrence) all flowing into one shared `n`-store bucket on `p`.
+(def- xa-w96-build-fmm-fn ((n i64))
+  (let* ((src (cat "(air-module m_w96\n"
+                   "  (func f ((p ptr) (xb i64) (y f64) (k i64)) -> (f64) (attrs (effects read write) loop-opt)\n"
+                   "    (block entry ((p ptr) (xb i64) (y f64) (k i64)) (jump (b_0)))\n"
+                   (xa-w96-mk-sel-blks 0 n nil)
+                   "    (block sink ((stv f64))\n"
+                   (xa-w96-mk-stores 0 n nil)
+                   "      (= (dn b1) (l.le k (i 0)))\n"
+                   "      (br dn (ex stv) (b_0)))\n"
+                   "    (block ex ((r f64)) (ret r))))\n"))
+         (pr (xa-air-parse-str src)))
+    (if (car pr) (car (xa-air-mod-funcs (cdr pr))) (error (cat "w96 parse err: " (str (cdr pr)))))))
+;; Accumulate `n` duplicate `switch` arms passing `sv` into `sink` (tests duplicate-heavy flow-fuel exhaustion).
+(def- xa-w96-mk-dup-arms ((i i64) (n i64) acc)
+  (if (fx>= i n) (string-join (reverse acc) " ")
+    (xa-w96-mk-dup-arms (fx+ i 1) n (cons (cat "((i " (str i) ") (sink s0))") acc))))
+;; Build a cyclic AIR-L function whose single `f64` `l.select` fans out across `n` duplicate edges to `sink(stv)`.
+(def- xa-w96-build-dup-flow-fn ((n i64))
+  (let* ((src (cat "(air-module m_w96_dup\n"
+                   "  (func f ((x f64) (y f64) (k i64)) -> (f64) (attrs (effects) loop-opt)\n"
+                   "    (block entry ((x f64) (y f64) (k i64)) (jump (lp k)))\n"
+                   "    (block lp ((kl i64))\n"
+                   "      (= (c0 b1) (l.fcmp olt x y)) (= (s0 f64) (l.select c0 x y))\n"
+                   "      (switch kl " (xa-w96-mk-dup-arms 0 n nil) " (default (sink s0))))\n"
+                   "    (block sink ((stv f64))\n"
+                   "      (= (k1 i64) (l.sub kl (i 1))) (= (dn b1) (l.le k1 (i 0)))\n"
+                   "      (br dn (ex stv) (lp k1)))\n"
+                   "    (block ex ((r f64)) (ret r))))\n"))
+         (pr (xa-air-parse-str src)))
+    (if (car pr) (car (xa-air-mod-funcs (cdr pr))) (error (cat "w96 dup parse err: " (str (cdr pr)))))))
+;; Run Wave-96 unit & scaling checks for `xa-air-uiv2-const-fix`, 1-block self-loop cycle guard, malformed ctx fail-closed,
+;; exact 64-vs-65 store-budget boundary, and duplicate-heavy flow-fuel exhaustion.
+(def- xa-w96-run-unit ()
+  (let* ((vt (put (put (put (put (put (put (map)
+               "z0" (list "z0" "val" (list "fix" (list 'range 0 0)) 0 -1))
+               "n42" (list "n42" "val" (list "fix" (list 'range -42 -42)) 0 -1))
+               "rng2" (list "rng2" "val" (list "fix" (list 'range 0 1)) 0 -1))
+               "nofix" (list "nofix" "val" (list (list 'range 0 0)) 0 -1))
+               "i64v" (list "i64v" "i64" (list "fix" (list 'range 0 0)) 0 -1))
+               "bigv" (list "bigv" "val" (list "fix" (list 'range 2000000000000000000 2000000000000000000)) 0 -1)))
+         (_u1 (xa-o2r2-assert (equal (xa-air-uiv2-const-fix '(var "z0") vt) 0) "const-fix 0"))
+         (_u2 (xa-o2r2-assert (equal (xa-air-uiv2-const-fix '(var "n42") vt) -42) "const-fix -42"))
+         (_u3 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "rng2") vt)) "const-fix non-singleton"))
+         (_u4 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "nofix") vt)) "const-fix missing fix"))
+         (_u5 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "i64v") vt)) "const-fix i64 rejected"))
+         (_u6 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(var "bigv") vt)) "const-fix out-of-fixnum"))
+         (_u7 (xa-o2r2-assert (null (xa-air-uiv2-const-fix '(imm-i 0) vt)) "const-fix non-var"))
+         ;; 1-block self-loop must be classified cyclic and keep loop-carried f64 l.select unfolded
+         (sl-src (cat "(air-module m_sl1\n"
+                      "  (func f ((x f64) (lo f64) (k i64)) -> (f64) (attrs (effects) loop-opt)\n"
+                      "    (block entry ((x f64) (lo f64) (k i64))\n"
+                      "      (= (c b1) (l.fcmp olt x lo)) (= (nlo f64) (l.select c x lo))\n"
+                      "      (= (k1 i64) (l.sub k (i 1))) (= (z b1) (l.le k1 (i 0)))\n"
+                      "      (br z (entry x nlo k1) (entry x nlo k1)))))\n"))
+         (sl-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str sl-src)))))
+         (sl-ctx (xa-air-opt-l-af-fmm-ctx (xa-air-fn-blocks sl-fn) (xa-air-fn-blkidx sl-fn) (xa-air-fn-valtbl sl-fn)))
+         (_s1 (xa-o2r2-assert (and (pairp sl-ctx) (fx= (xa-list-len sl-ctx) 4)) "1-block self-loop cyclic ctx"))
+         (sl-out (xa-air-opt-l-alg-fold-fn sl-fn))
+         (_s2 (xa-o2r2-assert (and (fx= (xa-o2r2-cnt-op-fn sl-out "l.select") 1) (fx= (xa-o2r2-cnt-op-fn sl-out "l.fmin") 0))
+                "1-block self-loop preserves loop-carried l.select"))
+         ;; Malformed / unresolved fmm-ctx (nil / 'lazy / wrong arity) fails closed
+         (sins (vec-ref (xa-air-blk-insts (vec-ref (xa-air-fn-blocks sl-fn) 0)) 1))
+         (fdef (list (xa-air-fn-valtbl sl-fn) (xa-air-fn-blocks sl-fn) nil))
+         (_m1 (xa-o2r2-assert (null (xa-air-opt-l-af-try-fmm-sel sins (list "nlo" "f64") fdef nil (xa-air-fn-valtbl sl-fn) 0 (map))) "nil ctx fails closed"))
+         (_m1b (xa-o2r2-assert (null (xa-air-opt-l-af-try-fmm-sel sins (list "nlo" "f64") fdef (list 'lazy (xa-air-fn-blkidx sl-fn)) (xa-air-fn-valtbl sl-fn) 0 (map))) "lazy ctx fails closed"))
+         (_m2 (xa-o2r2-assert (null (xa-air-opt-l-af-try-fmm-sel sins (list "nlo" "f64") fdef (list 1 2 3) (xa-air-fn-valtbl sl-fn) 0 (map))) "3-elem ctx fails closed"))
+         (_m3 (xa-o2r2-assert (null (xa-air-opt-l-af-try-fmm-sel sins (list "nlo" "f64") fdef (list 1 2 3 4 5) (xa-air-fn-valtbl sl-fn) 0 (map))) "5-elem ctx fails closed"))
+         ;; Exact store-budget boundary: 64 stores (at budget, no recurrence) folds all 64; 65 stores (over budget) keeps all 65
+         (t64 (xa-air-opt-l-alg-fold-fn (xa-w96-build-fmm-fn 64)))
+         (_t64 (xa-o2r2-assert (and (fx= (xa-o2r2-cnt-op-fn t64 "l.fmin") 64) (fx= (xa-o2r2-cnt-op-fn t64 "l.select") 0))
+                 "exact at-budget 64 stores folds all 64 l.fmin"))
+         (t65 (xa-air-opt-l-alg-fold-fn (xa-w96-build-fmm-fn 65)))
+         (_t65 (xa-o2r2-assert (and (fx= (xa-o2r2-cnt-op-fn t65 "l.select") 65) (fx= (xa-o2r2-cnt-op-fn t65 "l.fmin") 0))
+                 "over-budget 65 stores keeps all 65 l.select"))
+         ;; Duplicate-heavy flow-fuel boundary: 64 dup arms fold; 260 dup arms exhaust 256-edge fuel and keep l.select
+         (d64 (xa-air-opt-l-alg-fold-fn (xa-w96-build-dup-flow-fn 64)))
+         (_d64 (xa-o2r2-assert (and (fx= (xa-o2r2-cnt-op-fn d64 "l.fmin") 1) (fx= (xa-o2r2-cnt-op-fn d64 "l.select") 0))
+                 "under-fuel 64 dup edges folds l.fmin"))
+         (d260 (xa-air-opt-l-alg-fold-fn (xa-w96-build-dup-flow-fn 260)))
+         (_d260 (xa-o2r2-assert (and (fx= (xa-o2r2-cnt-op-fn d260 "l.select") 1) (fx= (xa-o2r2-cnt-op-fn d260 "l.fmin") 0))
+                  "over-fuel 260 dup edges truncates and keeps l.select"))
+         ;; Ordinary non-default switch-arm loop-carried recurrence (well below fuel): must keep l.select via 'sw-arm unwrapping
+         (sw-src (cat "(air-module m_swrec\n"
+                      "  (func f ((x f64) (lo0 f64) (k0 i64)) -> (f64) (attrs (effects) loop-opt)\n"
+                      "    (block entry ((x f64) (lo0 f64) (k0 i64)) (jump (lp lo0 k0)))\n"
+                      "    (block lp ((lo f64) (k i64))\n"
+                      "      (= (c b1) (l.fcmp olt x lo)) (= (nlo f64) (l.select c x lo))\n"
+                      "      (= (k1 i64) (l.sub k (i 1)))\n"
+                      "      (switch k ((i 1) (lp nlo k1)) (default (ex nlo))))\n"
+                      "    (block ex ((r f64)) (ret r))))\n"))
+         (sw-out (xa-air-opt-l-alg-fold-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str sw-src))))))
+         (_sw (xa-o2r2-assert (and (fx= (xa-o2r2-cnt-op-fn sw-out "l.select") 1) (fx= (xa-o2r2-cnt-op-fn sw-out "l.fmin") 0))
+                "non-default switch-arm recurrence keeps l.select")))
+    t))
+;; CLI entrypoint for Wave-96 unit checks and deterministic O(N) `bench-fmm-stores <N>` allocation probe.
+(def xa-o2r2-w96-selftest-cli () !io
+  (let* ((args (xa-obj-cli-after-dd (sys-argv)))
+         (mode (if (pairp args) (car args) "unit"))
+         (n (if (and (pairp args) (pairp (cdr args))) (int (nth 1 args)) 64)))
+    (cond
+      ((equal mode "bench-fmm-stores")
+       (let ((out (xa-air-opt-l-alg-fold-fn (xa-w96-build-fmm-fn n))))
+         (print (cat "W96_FMM_STORES_OK:" (str (vec-len (xa-air-fn-blocks out))))) 0))
+      (t (xa-w96-run-unit) (print "W96_UNIT_OK") 0))))
