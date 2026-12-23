@@ -901,10 +901,10 @@
                                      "bench/touch/workloads/w1_flex500.aln" "--out" (cat d "/BadAssetsSym3")
                                      "--app-name" "FlexDemo" "--mode" "eject" "--assets-dir" (cat d "/AssetsSym/.")) ""))
          (_ (need (not (= (at r-asym3 0) 0)) "symlink/. --assets-dir root was not rejected"))
-         ;; R22: bare copy-assets . succeeds atomically via open_dir_leaf_nofollow while symlink/. stays rejected
-         (_ (run-ok (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                          "examples/touch/native_eject_fs.c" "-o" (cat d "/eject_fs_test"))
-                    "compile native_eject_fs -Werror"))
+         ;; R22: bare copy-assets . succeeds atomically via open-dir-leaf-nofollow while symlink/. stays rejected
+         (_ (run-ok (list "build/alien" "--lib-dir" "lib" "-O2" "--file"
+                          "examples/touch/native_eject_fs.aln" "--bin" (cat d "/eject_fs_test"))
+                    "compile native_eject_fs.aln"))
          (_ (run-ok (list "sh" "-c"
                           "cd \"$1\" && \"$2\" copy-assets . \"$3\""
                           "_" assets (cat d "/eject_fs_test") (cat d "/DotCopy"))
@@ -962,7 +962,19 @@
          (_ (write-file (cat hd "/cp_nest/src/a.txt") "x\n"))
          (r-nest (sh/exec-cmd (list eject-bin "copy-assets"
                                     (cat hd "/cp_nest/src") (cat hd "/cp_nest/src/sub")) ""))
-         (_ (need (not (= (at r-nest 0) 0)) "copy-assets must reject dst inside src")))
+         (_ (need (not (= (at r-nest 0) 0)) "copy-assets must reject dst inside src"))
+         (core (read-file "examples/touch/native_eject_fs_core.aln"))
+         (_ (need (and (not (s/contains core "/proc/self/fd"))
+                       (s/contains core "(fd-fstatat ") (s/contains core "(fd-renameat2 ")
+                       (s/contains core "(fd-readdir ") (s/contains core "(fd-mkdirat ") (s/contains core "(fd-fsync "))
+                  "native_eject_fs_core.aln must use dirfd syscalls with zero /proc/self/fd fallbacks"))
+         ;; Deep nested copy-assets goes through fd-mkdirat + fd-readdir at every level
+         (_ (run-ok (list "mkdir" "-p" (cat hd "/cp_deep/src/l1/l2/l3")) "mkdir cp_deep"))
+         (_ (write-file (cat hd "/cp_deep/src/l1/l2/l3/leaf.txt") "deep\n"))
+         (_ (run-ok (list eject-bin "copy-assets" (cat hd "/cp_deep/src") (cat hd "/cp_deep/dst"))
+                    "copy-assets deep nested tree"))
+         (_ (need (equal (read-file (cat hd "/cp_deep/dst/l1/l2/l3/leaf.txt")) "deep\n")
+                  "deep nested copy-assets content mismatch")))
     0))
 
 ;; Edge fixture 1: checked 59-bit I_MOB arithmetic/shift/abs/clamp traps,
