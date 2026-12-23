@@ -401,7 +401,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Two-pass branch-free + Wasm32 SIMD128 `f64x2.gt` + `i64x2.bitmask` AIR-L distance vectorization over `!f64-vec` SoA simulation, 2-param PTW + read-only PWF zero-alloc frameless twins, and polymorphic `lpres`/return-range/Cousot-threshold IPA.
   - `G1` (6,512 entities x 300 ticks): **8.75 ms** on Bun JSC (**1.29x** JS) and **8.93 ms** on Node V8 (**1.29x** JS, **1.55x** Node Go; `c11`/`rust` Wasm not run by this harness).
   - `G2A` (200 circles): **10.36 ms** on Bun JSC (**1.09x** JS, ranges overlap) and **10.61 ms** on Node V8 (**1.34x** JS, **1.71x** Node Go).
-  - Footprint & live coding: **21.9 KiB** gz9 kernel (**26.58x** smaller than Go), 9 live 2D/3D games in **33.7-41.5 KiB** gz9, **29.0 KiB** gz9 zero-import `livec` Wasm compiler (**1.57 ms** p50 / `2.92 ms` max headless Node compile-to-frame hot reload), and **140 public / 148 total** Lean 4 proofs.
+  - Footprint & live coding: **21.9 KiB** gz9 kernel (**26.58x** smaller than Go), 9 live 2D/3D games in **33.7-41.5 KiB** gz9, **29.0 KiB** gz9 zero-import `livec` Wasm compiler (**1.57 ms** p50 / `2.92 ms` max headless Node compile-to-frame hot reload), and **140 public / 145 total** Lean 4 proofs.
 
 ### AlienAudio (`audio_rt`) and Mobile Media ([`audio-dsp.md`](audio-dsp.md), [`media.md`](media.md))
 
