@@ -389,7 +389,7 @@
   ;; Lexicographic comparison of (va, pka) > (vb, pkb) for fallback bulk sorting.
   (def- iv-gt-p ((va i64) (pka i64) (vb i64) (pkb i64)) -> bool (or (fx> va vb) (and (fx= va vb) (fx> pka pkb))))
 
-  ;; Sift (kv, kp) down from hole i in max-heap arr[0..end) of interleaved (val, pk) pairs.
+  ;; @opt-hot Sift (kv, kp) down from hole i in max-heap arr[0..end) of interleaved (val, pk) pairs.
   (def- iv-sift ((arr !i64-vec) (i i64) (end i64) (kv i64) (kp i64)) -> !i64-vec
     (let ((l (fx+ (fxshl i 1) 1)))
       (if (fx>= l end)
@@ -402,14 +402,14 @@
             (let ((io (fxshl i 1))) (iv-sift (i64-vec-set (i64-vec-set arr io cv) (fx+ io 1) cp) c end kv kp))
             (let ((io (fxshl i 1))) (i64-vec-set (i64-vec-set arr io kv) (fx+ io 1) kp)))))))
 
-  ;; Build a max-heap over arr[0..n) bottom-up in O(N) time.
+  ;; @opt-hot Build a max-heap over arr[0..n) bottom-up in O(N) time.
   (def- iv-heapify ((arr !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx< i 0)
       arr
       (let* ((io (fxshl i 1)) (kv (i64-vec-ref arr io)) (kp (i64-vec-ref arr (fx+ io 1))))
         (iv-heapify (iv-sift arr i n kv kp) (fx- i 1) n))))
 
-  ;; Drain max-heap arr[0..end] into ascending (val, pk) order in O(N log N) worst-case time.
+  ;; @opt-hot Drain max-heap arr[0..end] into ascending (val, pk) order in O(N log N) worst-case time.
   (def- iv-heap-drain ((arr !i64-vec) (end i64)) -> i64-vec
     (if (fx<= end 0)
       arr
@@ -417,7 +417,7 @@
              (mp (i64-vec-ref arr 1)))
         (iv-heap-drain (iv-sift (i64-vec-set (i64-vec-set arr eo mv) (fx+ eo 1) mp) 0 end ev ep) (fx- end 1)))))
 
-  ;; Pack parallel (vals, pks)[0..n) into interleaved !i64-vec of length 2*n.
+  ;; @opt-hot Pack parallel (vals, pks)[0..n) into interleaved !i64-vec of length 2*n.
   (def- pack-iv-loop ((vals i64-vec) (pks i64-vec) (out !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       out
@@ -438,7 +438,7 @@
         (build-ord-interleaved-range (iv-sort vals pks n) 0 n)
         (error "ordered index value and PK lanes must have equal lengths"))))
 
-  ;; Pass 1 of stable counting sort: accumulate histogram counts[v - min-v].
+  ;; @opt-hot Pass 1 of stable counting sort: accumulate histogram counts[v - min-v].
   (def- csort-hist ((vals i64-vec) (counts !i64-vec) (min-v i64) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       counts
@@ -451,14 +451,14 @@
       counts
       (let ((c (i64-vec-ref counts i))) (csort-prefix (i64-vec-set counts i acc) (fx+ i 1) r (fx+ acc c)))))
 
-  ;; Pass 3 of stable counting sort: scatter row ordinals into perm preserving ascending PK ties.
+  ;; @opt-hot Pass 3 of stable counting sort: scatter row ordinals into perm preserving ascending PK ties.
   (def- csort-scatter-perm ((vals i64-vec) (counts !i64-vec) (perm !i64-vec) (min-v i64) (i i64) (n i64)) -> i64-vec
     (if (fx>= i n)
       perm
       (let* ((b (fx- (i64-vec-ref vals i) min-v)) (pos (i64-vec-ref counts b)))
         (csort-scatter-perm vals (i64-vec-set counts b (fx+ pos 1)) (i64-vec-set perm pos i) min-v (fx+ i 1) n))))
 
-  ;; Extract integer column col-pos from rows[0..n) into vals while tracking [min-v, max-v]; returns nil if any non-DbInt.
+  ;; @opt-hot Extract integer column col-pos from rows[0..n) into vals while tracking [min-v, max-v]; returns nil if any non-DbInt.
   (def- extract-int-col ((rows (vec dbt/DbRow)) (col-pos i64) (i i64) (n i64) (vals !i64-vec)
                          (min-v i64) (max-v i64)) -> (? (tuple i64-vec i64 i64))
     (if (fx>= i n)
@@ -682,7 +682,7 @@
 
   ;; == 4. Snapshot-Keyed Immutable Columnar Segment Projection & SIMD Scans ==
 
-  ;; Write each PK at its in-order rank, avoiding a temporary list of ordered keys.
+  ;; @opt-hot Write each PK at its in-order rank, avoiding a temporary list of ordered keys.
   (def- fill-colseg-pks ((tree bt/OrdTree) (out !i64-vec) (start i64)) -> !i64-vec
     (match tree
       (bt/OrdEmpty out)
@@ -740,7 +740,7 @@
            (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
                                 (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap))))))))
 
-  ;; Sum all non-null values in a ColSegment with checked 61-bit overflow detection.
+  ;; @opt-hot Sum all non-null values in a ColSegment with checked 61-bit overflow detection.
   (def- col-sum-checked-loop ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (acc i64) (cnt i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
     (cond
       ((fx>= i n) (res/Ok (cons acc cnt)))
@@ -756,7 +756,7 @@
   (def db-col-sum-i64 ((seg ColSegment)) -> (res/Result (pair i64 i64) dbt/DbErr)
     (let ((vals (colsegment-i64s seg))) (col-sum-checked-loop vals (colsegment-valid seg) 0 (i64-vec-len vals) 0 0)))
 
-  ;; Filtered checked sum+count of rows where column value >= threshold over packed i64-vec.
+  ;; @opt-hot Filtered checked sum+count of rows where column value >= threshold over packed i64-vec.
   (def- col-sum-ge-loop ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (thresh i64) (acc i64) (cnt i64)) -> (res/Result (pair i64 i64) dbt/DbErr)
     (cond
       ((fx>= i n) (res/Ok (cons acc cnt)))
