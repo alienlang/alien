@@ -2449,9 +2449,9 @@
     (let ((ins (car xs)))
       (xa-stream-def-lbls (cdr xs)
         (if (and (fx= (car ins) 0) (not (xa-stream-xdbg-ins-p ins))) (put m (nth 1 ins) t) m)))))
-;; True when external target `tgt` is a SysV/Alien callee whose entry never reads `r11`.
+;; True when external target `tgt` is a SysV/Alien callee whose entry never reads `r11` and clobbers `r11`.
 (def xa-stream-ext-kills-r11-p (tgt lbl-m)
-  (and (not (has lbl-m tgt)) (xa-stream-abi-callee-p tgt)))
+  (and (not (has lbl-m tgt)) (not (xa-be-x64-pa-rt-p tgt)) (xa-stream-abi-callee-p tgt)))
 ;; Classify one x86-64 MIR op's effect on `r11`: `'kill`, `'none`, or `'read` (fail-closed on unknown ops).
 (def- xa-stream-r11-eff (ins lbl-m rk)
   (let ((op (car ins)))
@@ -2460,7 +2460,7 @@
       ((5 6) (if (or (has lbl-m (nth 2 ins)) (xa-stream-ext-kills-r11-p (nth 2 ins) lbl-m)) 'none 'read))
       ((7 8) (cond ((has lbl-m (nth 1 ins)) 'none) ((xa-stream-ext-kills-r11-p (nth 1 ins) lbl-m) 'kill) (t 'read)))
       (21 (if rk 'kill 'read))
-      (9 (if (xa-stream-ext-kills-r11-p (nth 1 ins) lbl-m) 'kill 'read))
+      (9 (cond ((xa-be-x64-pa-rt-p (nth 1 ins)) 'none) ((xa-stream-ext-kills-r11-p (nth 1 ins) lbl-m) 'kill) (t 'read)))
       ((4 15 16 70) (if (fx= (nth 1 ins) 11) 'kill 'none))
       ((27 163) (cond ((and (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'kill)
                       ((or (fx= (nth 1 ins) 11) (fx= (nth 2 ins) 11)) 'read) (t 'none)))
@@ -2744,7 +2744,8 @@
       (9 (let* ((tgt (nth 1 ins))
                 (self-abi (and rk (equal tgt rk) (xa-stream-abi-callee-p tgt)))
                 (fb (if (and rk (xa-stream-abi-callee-p tgt)) 4294967296 8589934592))
-                (rw (cond ((or self-abi (xa-stream-call-kills-rax-r11-p tgt lbl-m)) 134346750)
+                (rw (cond ((xa-be-x64-pa-rt-p tgt) 16)
+                          ((or self-abi (xa-stream-call-kills-rax-r11-p tgt lbl-m)) 134346750)
                           ((xa-stream-ext-kills-r11-p tgt lbl-m) 134281215)
                           (t 65535))))
            (fxor fb rw)))

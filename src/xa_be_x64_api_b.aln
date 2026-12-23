@@ -1724,7 +1724,7 @@
                        air-l-fn0
                        (xa-be-x64-mark-os-direct-allocs air-l-fn0)))
          (on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
-         (rm (xa-be-x64-ra-remat-ipra-on-pgo air-l-fn0a fast-ra-p check-p target eff-nogc ipra-m (xa-air-flm-with-opt-size fn-lbl-map cmod) on-p fn-pgo))
+         (rm (xa-be-x64-ra-remat-ipra-on-pgo air-l-fn0a fast-ra-p check-p target eff-nogc ipra-m (xa-be-x64-flm-for-ra fn-lbl-map cmod td fast-ra-p air-l-fn0a) on-p fn-pgo))
          (on-ev (if on-p (nth 3 rm) nil))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
@@ -1786,7 +1786,7 @@
                  ((and (mapp fn-lbl-map) (has fn-lbl-map 'xa-wc-ent-bid))
                   (put fn-lbl-map 'xa-wc-ent-bid nil))
                  (t fn-lbl-map)))
-             (flm-emit (if fast-ra-p (put (if (null flm-emit0) (map) flm-emit0) 'xa-fast-ra-p t) flm-emit0))
+             (flm-emit (xa-be-x64-pa-fpx-attach-flm ra-res (if fast-ra-p (put (if (null flm-emit0) (map) flm-emit0) 'xa-fast-ra-p t) flm-emit0)))
              (res0 (xa-be-x64-emit-fn-body-sv-td air-l-fn ra-res loc-map vmap fr0 flm-emit data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td))
              (need-retry (and (xa-be-x64-fr-frameless-p fr0) (xa-be-x64-ir-uses-neg-rbp-p (car res0))))
              (fr (if need-retry
@@ -2345,8 +2345,9 @@
           (if fast-ra-p nil (xa-be-x64-mk-nhr-ctx-o2 funcs target (xa-cmod-o2-strict-p cmod))) acc)))))
 ;; Compile lowered AIR-L user and top-level function lists to x86-64 IR and emit the W^X JIT image; tail-called from
 ;; `xa-be-x64-compile-jit-from-cmod` so dead AST / AIR-H / AIR-L structures drop out of GC roots before codegen.
-(def- xa-be-x64-compile-jit-lfuncs (f-sp fn-lbl-map data-map cmod0b sb top-fn symalist jitvbase)
+(def- xa-be-x64-compile-jit-lfuncs (f-sp fn-lbl-map0 data-map cmod0b sb top-fn symalist jitvbase)
   (let* ((target (xa-air-ra-target-x64))
+         (fn-lbl-map (if (or sb (xa-be-x64-jit-pa-fpx-ok-p symalist)) fn-lbl-map0 (put (if (null fn-lbl-map0) (map) fn-lbl-map0) 'xa-no-pa-fpx t)))
          (upr (xa-be-x64-jit-compile-irs (car f-sp) fn-lbl-map data-map cmod0b sb sb (not sb) target nil))
          (tpr (xa-be-x64-jit-compile-irs (cdr f-sp) fn-lbl-map data-map (cdr upr) sb sb nil target nil))
          (ipr (xa-be-x64-jit-init-program-ir (cdr tpr) top-fn fn-lbl-map)))
@@ -2526,9 +2527,9 @@
               ((xa-be-x64-r11-ext-clobber-p tgt defs) (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs seen b1))
               (t nil))))
          ((fx= op 9)
-          (if (xa-be-x64-r11-ext-clobber-p (nth 1 ins) defs)
-            (xa-be-x64-r11-dead-wl 'done wl lbl-m defs seen b1)
-            nil))
+          (cond ((xa-be-x64-pa-rt-p (nth 1 ins)) (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs seen b1))
+                ((xa-be-x64-r11-ext-clobber-p (nth 1 ins) defs) (xa-be-x64-r11-dead-wl 'done wl lbl-m defs seen b1))
+                (t nil)))
          ((or (fx= op 78) (fx= op 139))
           ;; bsr/bsf leave destination unchanged on zero source on AMD CPUs: never treat as killing r11.
           (if (fx= (nth 2 ins) 11) nil (xa-be-x64-r11-dead-wl (cdr cur) wl lbl-m defs seen b1)))

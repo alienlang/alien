@@ -10,6 +10,7 @@
     (cond
       ((or (equal tgt "rt_tail_guard_chk") (equal tgt "rt_tail_guard")) 65535)
       ((equal tgt "rt_x64_wr_slow") 1040)
+      ((xa-be-x64-pa-rt-p tgt) 16)
       ((or (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec")) 13556)
       ((not (null arity)) (xa-be-x64-lv-arity-use-mask arity))
       ((and (stringp tgt) (fx>= (len tgt) 4) (string-eq-at tgt 0 "rt_"))
@@ -99,6 +100,7 @@
            (cond
              ((equal tgt "rt_tail_guard_chk") 65535)
              ((equal tgt "rt_x64_wr_slow") (fxor (fxand live 62463) 1040))
+             ((xa-be-x64-pa-rt-p tgt) (fxor (fxand live 65535) 16))
              ((xa-be-x64-peep-local-lbl-p tgt) 131071)
              (t (fxor (fxand live 61496) (fxor 49160 (xa-be-x64-lv-call-use-mask tgt call-arity-m)))))))
         (59 (if (fx= ret-mask 131071) 131071 (fxor (fxand live 61496) (fxor 63486 (fxshl 1 (cadr ins))))))
@@ -224,6 +226,8 @@
                ((equal tgt "rt_tail_guard_chk") (xa-be-x64-lv-body-ud-ex rem 65535 (fxor k 65536) call-arity-m lcall-p lslots))
                ((equal tgt "rt_x64_wr_slow")
                 (xa-be-x64-lv-body-ud-ex rem (fxor (fxand u 62463) 1040) (fxor k 68608) call-arity-m lcall-p lslots))
+               ((xa-be-x64-pa-rt-p tgt)
+                (xa-be-x64-lv-body-ud-ex rem (fxor (fxand u 65535) 16) (fxor k 65536) call-arity-m lcall-p lslots))
                ((xa-be-x64-peep-local-lbl-p tgt) (xa-be-x64-lv-body-ud-ex rem 131071 k call-arity-m lcall-p lslots))
                (t
                 (xa-be-x64-lv-body-ud-ex rem

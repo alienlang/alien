@@ -1919,8 +1919,8 @@
          (mfn-p (has (get c "mfns") tgt))
          (abort-p (xcb-rt-abort-tgt-p c tgt)))
     (cond
-      ((equal tgt "rt_x64_wr_slow")
-       (xct-viol c (cat (xcb-where c idx) ": forbidden tail jump to call-only runtime leaf rt_x64_wr_slow (fail closed)")))
+      ((or (equal tgt "rt_x64_wr_slow") (xav-rt-fpx-pa-p tgt))
+       (xct-viol c (cat (xcb-where c idx) ": forbidden tail jump to call-only runtime leaf " tgt " (fail closed)")))
       ((xcb-hw-stub-shadow-p c tgt)
        (xct-viol c (cat (xcb-where c idx) ": trusted HW leaf " tgt " is shadowed by a MIR stub in --ct-rt dump (fail closed)")))
       ((or (null sp) (xct-s spv))

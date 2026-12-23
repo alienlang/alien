@@ -1556,9 +1556,10 @@
               (xa-air-sbce-x64-r11-scan rest lbl-m cur nil gen-wl preds))
              (t (xa-air-sbce-x64-r11-scan rest lbl-m cur t (cons cur gen-wl) preds)))))
         ((fx= op 9)
-         (if (xa-be-x64-r11-ext-clobber-p (nth 1 ins) lbl-m)
-           (xa-air-sbce-x64-r11-scan rest lbl-m cur t gen-wl preds)
-           (xa-air-sbce-x64-r11-scan rest lbl-m cur t (cons cur gen-wl) preds)))
+         (cond
+           ((xa-be-x64-pa-rt-p (nth 1 ins)) (xa-air-sbce-x64-r11-scan rest lbl-m cur nil gen-wl preds))
+           ((xa-be-x64-r11-ext-clobber-p (nth 1 ins) lbl-m) (xa-air-sbce-x64-r11-scan rest lbl-m cur t gen-wl preds))
+           (t (xa-air-sbce-x64-r11-scan rest lbl-m cur t (cons cur gen-wl) preds))))
         ((or (fx= op 78) (fx= op 139))
          (if (fx= (nth 2 ins) 11)
            (xa-air-sbce-x64-r11-scan rest lbl-m cur t (cons cur gen-wl) preds)
@@ -1609,7 +1610,7 @@
                   (let ((tgt (nth 2 ins)))
                     (and da (or (and (has lbl-m tgt) (not (has live-in tgt)))
                                 (xa-be-x64-r11-ext-clobber-p tgt lbl-m)))))
-                 ((fx= op 9) (xa-be-x64-r11-ext-clobber-p (nth 1 ins) lbl-m))
+                 ((fx= op 9) (if (xa-be-x64-pa-rt-p (nth 1 ins)) da (xa-be-x64-r11-ext-clobber-p (nth 1 ins) lbl-m)))
                  ((or (fx= op 78) (fx= op 139)) (and (not (fx= (nth 2 ins) 11)) da))
                  (t
                   (let ((u (xa-be-x64-lv-step ins 0 nil nil nil 61759))

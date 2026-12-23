@@ -233,7 +233,9 @@
       (let* ((drv (xa-norm-insts (cadr forms)))
              (dat (xa-append-fast (xa-norm-insts (nth 2 forms))
                     (xa-norm-insts (reverse (xa-cmod-xcmdata (nth 1 (cdr cr)))))))
-             (code (xa-append-fast drv (xa-norm-insts (xa-obj-flatten-irs-rev (nth 0 (cdr cr)) nil)))))
+             (body (xa-norm-insts (xa-obj-flatten-irs-rev (nth 0 (cdr cr)) nil)))
+             (pa-ir (reverse (xa-air-m4b-tramp-fpx-pa-onto nil (xa-obj-x64-fpx-pa-mask (xa-obj-x64-collect-ref-lbls body (map))))))
+             (code (xa-append-fast drv (xa-append-fast pa-ir body))))
         (xa-emit-elf-packed code dat 0)))))
 
 ;; Build the external-symbol map (host runtime name -> absolute address) from the `rt_jit_symtab` alist.
