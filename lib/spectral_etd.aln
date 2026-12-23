@@ -128,34 +128,6 @@
   (type C (pair f64 f64))
   (type Cv fft/ComplexVec)
 
-  ;; Complex sum for contour coefficients.
-  (def- c+ ((a C) (b C)) -> C (cons (f64+ (car a) (car b)) (f64+ (cdr a) (cdr b))))
-
-  ;; Complex difference for the phi-function recurrence.
-  (def- c- ((a C) (b C)) -> C (cons (f64- (car a) (car b)) (f64- (cdr a) (cdr b))))
-
-  ;; Scale both lanes without requiring a complex multiply.
-  (def- cscale ((a C) (s f64)) -> C (cons (f64* (car a) s) (f64* (cdr a) s)))
-
-  ;; Product used only in scalar contour setup, not the packed stepping kernel.
-  (def- c* ((a C) (b C)) -> C
-    (cons (f64- (f64* (car a) (car b)) (f64* (cdr a) (cdr b)))
-          (f64+ (f64* (car a) (cdr b)) (f64* (cdr a) (car b)))))
-
-  ;; Scale the denominator before squaring, including extremely stiff negative modes.
-  (def- cinv ((a C)) -> C
-    (let* ((x (car a)) (y (cdr a))
-           (ax (if (f64< x 0.0) (f64- 0.0 x) x)) (ay (if (f64< y 0.0) (f64- 0.0 y) y))
-           (s (if (f64> ax ay) ax ay)) (u (f64/ x s)) (v (f64/ y s))
-           (d (f64+ (f64* u u) (f64* v v))))
-      (cons (f64/ (f64/ u d) s) (f64/ (f64/ (f64- 0.0 v) d) s))))
-
-  ;; Evaluate exp(z), avoiding unnecessary phase work for a real argument.
-  (def- cexp ((z C)) -> C
-    (let ((a (math/exp (car z))) (b (cdr z)))
-      (if (or (f64= b 0.0) (f64= a 0.0)) (cons a 0.0)
-        (cons (f64* a (math/cos b)) (f64* a (math/sin b))))))
-
   ;; Sum phi_j(z) = sum z^k / (k+j)! without allocating pairs, returning (u, v) via out[slot..slot+1].
   (def- phi-terms ((x f64) (y f64) (j i64) (k i64) (a f64) (b f64) (u f64) (v f64) (slot i64) (out !f64-vec)) -> !f64-vec
     (if (fx= k 19) (f64-vec-set (f64-vec-set out slot u) (fx+ slot 1) v)
@@ -241,11 +213,11 @@
     (if (fx>= i 32) out
       (let* ((j (if (fx< i 16) i (fx- 31 i))) (theta (f64* 0.19634954084936207 (f64+ (f64 j) 0.5)))
              (sr (math/cos theta)) (s0 (math/sin theta)) (si (if (fx< i 16) s0 (f64- 0.0 s0)))
-             (ea (math/exp sr)) (er (if (or (f64= si 0.0) (f64= ea 0.0)) ea (f64* ea (math/cos si))))
-             (ei (if (or (f64= si 0.0) (f64= ea 0.0)) 0.0 (f64* ea (math/sin si))))
+             (ea (math/exp sr)) (ez? (or (f64= si 0.0) (f64= ea 0.0)))
+             (er (if ez? ea (f64* ea (math/cos si)))) (ei (if ez? 0.0 (f64* ea (math/sin si))))
              (hsr (f64* sr 0.5)) (hsi (f64* si 0.5))
-             (ha (math/exp hsr)) (ehr (if (or (f64= hsi 0.0) (f64= ha 0.0)) ha (f64* ha (math/cos hsi))))
-             (ehi (if (or (f64= hsi 0.0) (f64= ha 0.0)) 0.0 (f64* ha (math/sin hsi))))
+             (ha (math/exp hsr)) (hz? (or (f64= hsi 0.0) (f64= ha 0.0)))
+             (ehr (if hz? ha (f64* ha (math/cos hsi)))) (ehi (if hz? 0.0 (f64* ha (math/sin hsi))))
              (b (fx* i 6)))
         (init-roots-flat (fx+ i 1)
           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out
@@ -268,6 +240,12 @@
                 (inverse-weights-add zr zi er ei ehr ehi acc))))
         (contour-flat x y er0 ei0 ehr0 ehi0 roots (fx+ i 1) cnt a1))))
 
+  ;; Scale the 8 accumulated contour lanes in place by inv * dt (zeroing imaginary lanes when real?).
+  (def- scale-w8 ((s !f64-vec) (inv f64) (dt f64) (real? bool) (i i64)) -> f64-vec
+    (if (fx>= i 8) s
+      (let ((v (if (and real? (fx= (fxand i 1) 1)) 0.0 (f64* (f64* (f64-vec-ref s i) inv) dt))))
+        (scale-w8 (f64-vec-set s i v) inv dt real? (fx+ i 1)))))
+
   ;; Compute the 4 complex ETD weights for symbol (x, y) into an 8-lane f64-vec: [qr, qi, f1r, f1i, f2r, f2i, f3r, f3i].
   (def- weights-vec ((x f64) (y f64) (dt f64) (roots f64-vec)) -> f64-vec
     (let ((real? (f64= y 0.0)))
@@ -280,20 +258,8 @@
                (hx (f64* x 0.5)) (hy (f64* y 0.5))
                (ha (math/exp hx)) (ehr0 (if (or real? (f64= ha 0.0)) ha (f64* ha (math/cos hy))))
                (ehi0 (if (or real? (f64= ha 0.0)) 0.0 (f64* ha (math/sin hy))))
-               ((s !f64-vec) (contour-flat x y er0 ei0 ehr0 ehi0 roots 0 (if real? 16 32) (f64-vec-make 8 0.0)))
-               (s0 (f64-vec-ref s 0)) (s1 (f64-vec-ref s 1)) (s2 (f64-vec-ref s 2)) (s3 (f64-vec-ref s 3))
-               (s4 (f64-vec-ref s 4)) (s5 (f64-vec-ref s 5)) (s6 (f64-vec-ref s 6)) (s7 (f64-vec-ref s 7)))
-          (if real?
-            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s
-              0 (f64* (f64* s0 0.0625) dt)) 1 0.0)
-              2 (f64* (f64* s2 0.0625) dt)) 3 0.0)
-              4 (f64* (f64* s4 0.0625) dt)) 5 0.0)
-              6 (f64* (f64* s6 0.0625) dt)) 7 0.0)
-            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set s
-              0 (f64* (f64* s0 0.03125) dt)) 1 (f64* (f64* s1 0.03125) dt))
-              2 (f64* (f64* s2 0.03125) dt)) 3 (f64* (f64* s3 0.03125) dt))
-              4 (f64* (f64* s4 0.03125) dt)) 5 (f64* (f64* s5 0.03125) dt))
-              6 (f64* (f64* s6 0.03125) dt)) 7 (f64* (f64* s7 0.03125) dt)))))))
+               ((s !f64-vec) (contour-flat x y er0 ei0 ehr0 ehi0 roots 0 (if real? 16 32) (f64-vec-make 8 0.0))))
+          (scale-w8 s (if real? 0.0625 0.03125) dt real? 0)))))
 
   ;; Limit the phase to the accurately reduced range of the pure trigonometric implementation.
   (def- phase? ((a f64)) -> bool (and (spde-finite? a) (not (f64< a -1048574.0)) (not (f64> a 1048574.0))))
@@ -321,14 +287,15 @@
   (def- zero-lanes? ((v f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n) (and (f64= (at v i) 0.0) (zero-lanes? v (fx+ i 1) n))))
 
-  ;; Build both lanes together using one sample-specific scalar setup.
-  (def- build-diag ((op (fn (i64) C)) (i i64) (n i64) (re !f64-vec) (im !f64-vec)) -> Diag
+  ;; Build integrating-factor diagonal exp(dt*(lr+i*li)) (or half-step exp(0.5*dt*(lr+i*li))) directly with zero closures or pairs.
+  (def- exp-diag ((lr f64-vec) (li f64-vec) (dt f64) (half? bool) (i i64) (n i64) (re !f64-vec) (im !f64-vec)) -> Diag
     (if (fx= i n) (make-diag re im)
-      (let ((z (funcall op i))) (build-diag op (fx+ i 1) n (put re i (car z)) (put im i (cdr z))))))
-
-  ;; Use independent packed storage for each diagonal.
-  (def- diagonal ((n i64) (op (fn (i64) C))) -> Diag
-    (build-diag op 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+      (let* ((x0 (f64* dt (at lr i))) (y0 (f64* dt (at li i)))
+             (x (if half? (f64* x0 0.5) x0)) (y (if half? (f64* y0 0.5) y0))
+             (a (math/exp x)) (z? (or (f64= y 0.0) (f64= a 0.0)))
+             (rz (if z? a (f64* a (math/cos y))))
+             (iz (if z? 0.0 (f64* a (math/sin y)))))
+        (exp-diag lr li dt half? (fx+ i 1) n (put re i rz) (put im i iz)))))
 
   ;; Contour weights of an accepted symbol, memoizing repeated real symbols in flat 8-lane f64-vecs.
   (def- memo-weights ((x f64) (y f64) (h f64) (roots f64-vec) (memo (map f64 f64-vec))) -> (pair f64-vec (map f64 f64-vec))
@@ -337,11 +304,15 @@
       ((has memo x) (cons (get memo x) memo))
       (t (let ((w (weights-vec x y h roots))) (cons w (put memo x w))))))
 
-  ;; Fill all four weight diagonals in one pass over the symbols.
+  ;; Fill all four weight diagonals in one pass over the symbols and build EtPlan directly on completion (zero Result ret-sroa clone).
   (def- weight-diags ((lr f64-vec) (li f64-vec) (h f64) (roots f64-vec) (memo (map f64 f64-vec))
                       (i i64) (n i64) (qr !f64-vec) (qi !f64-vec) (ar !f64-vec) (ai !f64-vec)
-                      (br !f64-vec) (bi !f64-vec) (cr !f64-vec) (ci !f64-vec)) -> (r/Result (list Diag) str)
-    (if (fx= i n) (r/Ok (list (make-diag qr qi) (make-diag ar ai) (make-diag br bi) (make-diag cr ci)))
+                      (br !f64-vec) (bi !f64-vec) (cr !f64-vec) (ci !f64-vec)) -> (r/Result EtPlan str)
+    (if (fx= i n)
+      (r/Ok (make-etplan
+              (exp-diag lr li h nil 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+              (exp-diag lr li h t 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+              (make-diag qr qi) (make-diag ar ai) (make-diag br bi) (make-diag cr ci) (zero-lanes? li 0 n)))
       (let* ((x (f64* h (at lr i))) (y (f64* h (at li i))))
         (if (not (center? x y)) (r/Err "spectral PDE: invalid ETD symbol or time step")
           (let* ((wm (memo-weights x y h roots memo)) (w (car wm)))
@@ -355,14 +326,9 @@
 
   ;; Build integrating factors only after the contour pass validates every mode.
   (def- plan ((lr f64-vec) (li f64-vec) (dt f64) (n i64)) -> (r/Result EtPlan str)
-    (ok-let
-      ((ws (weight-diags lr li dt (init-roots-flat 0 (f64-vec-make 192 0.0)) (map) 0 n
-             (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-             (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
-      (r/Ok (make-etplan
-        (diagonal n (lambda ((i i64)) -> C (cexp (cons (f64* dt (at lr i)) (f64* dt (at li i))))))
-        (diagonal n (lambda ((i i64)) -> C (cexp (cscale (cons (f64* dt (at lr i)) (f64* dt (at li i))) 0.5))))
-        (nth 0 ws) (nth 1 ws) (nth 2 ws) (nth 3 ws) (zero-lanes? li 0 n)))))
+    (weight-diags lr li dt (init-roots-flat 0 (f64-vec-make 192 0.0)) (map) 0 n
+      (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+      (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
 
   ;; Apply the real lane of a diagonal, skipping cross-lane work for real symbols.
   (def- apply-re ((d Diag) (v Cv) (real? bool)) -> f64-vec
@@ -426,9 +392,21 @@
         ((fx= (spde-fixed steps) 0) (r/Ok v))
         (t (ok-let ((p (plan lr li dt n))) (etd-loop p v f (spde-fixed steps)))))))
 
-  ;; Build a real spectral multiplier in natural FFT order.
-  (def- real-diag ((op (fn (i64) f64)) (i i64) (n i64) (v !f64-vec)) -> f64-vec
-    (if (fx= i n) v (real-diag op (fx+ i 1) n (put v i (funcall op i)))))
+  ;; @opt-hot Build real spectral symbol/flux/mask vectors directly without closure allocations or indirect calls.
+  (def- fill-real-vec ((kind i64) (kdv? bool) (base f64) (lim i64) (i i64) (n i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i n) v
+      (let ((val
+              (case kind
+                ((0) (if (keep? i n) 1.0 0.0))
+                ((1) (if (keep? i n) (real-symbol (wave i n base) kdv?) 0.0))
+                ((2) (if (keep? i n) (f64* (if kdv? -3.0 -0.5) (wave i n base)) 0.0))
+                ((3) (real-symbol (f64* base (f64 i)) kdv?))
+                (else (if (fx< i lim) (f64* (if kdv? -3.0 -0.5) (f64* base (f64 i))) 0.0)))))
+        (fill-real-vec kind kdv? base lim (fx+ i 1) n (put v i val)))))
+
+  ;; @opt-hot Build reversed flux multiplier grev[k] = g[m - k] directly without closures.
+  (def- fill-grev ((g f64-vec) (m i64) (k i64) (end i64) (v !f64-vec)) -> f64-vec
+    (if (fx= k end) v (fill-grev g m (fx+ k 1) end (put v k (f64-vec-ref g (fx- m k))))))
 
   ;; Multiply by i*k times the equation's conservative flux factor, after nonlinear projection.
   (def- real-rhs ((v Cv) (p fft/FftPlan) (g f64-vec)) -> (r/Result Cv str)
@@ -439,7 +417,7 @@
       (fft/complex-vec-new (f64-vec-scale (f64-vec-mul g (fft/complexvec-im w)) -1.0)
         (f64-vec-mul g (fft/complexvec-re w)))))
 
-  ;; Shared 8-wide %zmm column-parallel Radix-2 butterfly across contiguous [0..cnt) on real & imag pairs (4 stores).
+  ;; @opt-hot Shared 8-wide %zmm column-parallel Radix-2 butterfly across contiguous [0..cnt) on real & imag pairs (4 stores).
   (def spde-col-r2 ((ws !f64-vec) (b0 i64) (b1 i64) (m0 i64) (m1 i64) (k i64) (cnt i64)) -> !f64-vec
     (if (fx>= k cnt) ws
       (let* ((i0 (fx+ b0 k)) (i1 (fx+ b1 k)) (j0 (fx+ m0 k)) (j1 (fx+ m1 k))
@@ -450,7 +428,7 @@
             i0 (f64+ r0 r1)) i1 (f64- r0 r1)) j0 (f64+ y0 y1)) j1 (f64- y0 y1))
           b0 b1 m0 m1 (fx+ k 1) cnt))))
 
-  ;; Shared 8-wide %zmm DIF pre-butterfly on one lane (real or imag): b0=a0+a2, b2=a0-a2, b1=a1+a3, b3=a3-a1 (4 stores).
+  ;; @opt-hot Shared 8-wide %zmm DIF pre-butterfly on one lane (real or imag): b0=a0+a2, b2=a0-a2, b1=a1+a3, b3=a3-a1 (4 stores).
   (def- col-dif-pre ((ws !f64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (k i64) (cnt i64)) -> !f64-vec
     (if (fx>= k cnt) ws
       (let* ((i0 (fx+ b0 k)) (i1 (fx+ b1 k)) (i2 (fx+ b2 k)) (i3 (fx+ b3 k))
@@ -461,7 +439,7 @@
             i0 (f64+ a0 a2)) i2 (f64- a0 a2)) i1 (f64+ a1 a3)) i3 (f64- a3 a1))
           b0 b1 b2 b3 (fx+ k 1) cnt))))
 
-  ;; Shared 8-wide %zmm DIT pre-butterfly on one lane (real or imag): b0=a0+a2, b1=a0-a2, b2=a1+a3, b3=a1-a3 (4 stores).
+  ;; @opt-hot Shared 8-wide %zmm DIT pre-butterfly on one lane (real or imag): b0=a0+a2, b1=a0-a2, b2=a1+a3, b3=a1-a3 (4 stores).
   (def- col-dit-pre ((ws !f64-vec) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (k i64) (cnt i64)) -> !f64-vec
     (if (fx>= k cnt) ws
       (let* ((i0 (fx+ b0 k)) (i1 (fx+ b1 k)) (i2 (fx+ b2 k)) (i3 (fx+ b3 k))
@@ -472,7 +450,7 @@
             i0 (f64+ a0 a2)) i1 (f64- a0 a2)) i2 (f64+ a1 a3)) i3 (f64- a1 a3))
           b0 b1 b2 b3 (fx+ k 1) cnt))))
 
-  ;; Shared 8-wide %zmm complex combine for (t1, t3): p0=t1r+t3i, p1=t1r-t3i, q0=t1i-t3r, q1=t1i+t3r (4 stores).
+  ;; @opt-hot Shared 8-wide %zmm complex combine for (t1, t3): p0=t1r+t3i, p1=t1r-t3i, q0=t1i-t3r, q1=t1i+t3r (4 stores).
   (def- col-r4-lo-j0 ((ws !f64-vec) (p0 i64) (p1 i64) (q0 i64) (q1 i64) (k i64) (cnt i64)) -> !f64-vec
     (if (fx>= k cnt) ws
       (let* ((i0 (fx+ p0 k)) (i1 (fx+ p1 k)) (j0 (fx+ q0 k)) (j1 (fx+ q1 k))
@@ -483,7 +461,7 @@
             i0 (f64+ t1r t3i)) i1 (f64- t1r t3i)) j0 (f64- t1i t3r)) j1 (f64+ t1i t3r))
           p0 p1 q0 q1 (fx+ k 1) cnt))))
 
-  ;; 8-wide %zmm scalar-twiddle DIF hi pass: b0=t0+t2, b1=(t0-t2)*w2 (zero twiddle memory loads, L1D-hot for rs >= 80).
+  ;; @opt-hot 8-wide %zmm scalar-twiddle DIF hi pass: b0=t0+t2, b1=(t0-t2)*w2 (zero twiddle memory loads, L1D-hot for rs >= 80).
   (def- col-dif-hi-tw ((ws !f64-vec) (b0 i64) (b1 i64) (m0 i64) (m1 i64) (k i64) (cnt i64) (w2r f64) (w2i f64)) -> !f64-vec
     (if (fx>= k cnt) ws
       (let* ((i0 (fx+ b0 k)) (i1 (fx+ b1 k)) (j0 (fx+ m0 k)) (j1 (fx+ m1 k))
@@ -511,7 +489,7 @@
             i3 (f64- (f64* u3r w3r) (f64* u3i w3i))) j3 (f64+ (f64* u3r w3i) (f64* u3i w3r)))
           b2 b3 m2 m3 (fx+ k 1) cnt w1r w1i w3r w3i))))
 
-  ;; 8-wide %zmm scalar-twiddle DIT lo pass: a1=b1*w1, a3=b3*w3 -> sum/diff (zero twiddle memory loads).
+  ;; @opt-hot 8-wide %zmm scalar-twiddle DIT lo pass: a1=b1*w1, a3=b3*w3 -> sum/diff (zero twiddle memory loads).
   (def- col-dit-lo-tw ((ws !f64-vec) (b2 i64) (b3 i64) (m2 i64) (m3 i64) (k i64) (cnt i64)
                        (w1r f64) (w1i f64) (w3r f64) (w3i f64)) -> !f64-vec
     (if (fx>= k cnt) ws
@@ -525,7 +503,7 @@
             i2 (f64+ a1r a3r)) i3 (f64- a1r a3r)) j2 (f64+ a1i a3i)) j3 (f64- a1i a3i))
           b2 b3 m2 m3 (fx+ k 1) cnt w1r w1i w3r w3i))))
 
-  ;; 8-wide %zmm scalar-twiddle DIT hi pass: a2=b2*w2 -> sum/diff with a0 (zero twiddle memory loads).
+  ;; @opt-hot 8-wide %zmm scalar-twiddle DIT hi pass: a2=b2*w2 -> sum/diff with a0 (zero twiddle memory loads).
   (def- col-dit-hi-tw ((ws !f64-vec) (b0 i64) (b1 i64) (m0 i64) (m1 i64) (k i64) (cnt i64) (w2r f64) (w2i f64)) -> !f64-vec
     (if (fx>= k cnt) ws
       (let* ((i0 (fx+ b0 k)) (i1 (fx+ b1 k)) (j0 (fx+ m0 k)) (j1 (fx+ m1 k))
@@ -570,7 +548,7 @@
       (col-tw-r4-stage (col-tw-group ws (fx+ off (fx* base rs)) imst wr wi q step 0 rs (fx* q rs) dit?)
         off imst wr wi (fx+ base (fxshl q 2)) q m step rs dit?)))
 
-  ;; Shared 8-wide %zmm in-place complex multiply ws[b+j], ws[m+j] *= (ptwr[pr+j], ptwi[pr+j]) across [0..cnt).
+  ;; @opt-hot Shared 8-wide %zmm in-place complex multiply ws[b+j], ws[m+j] *= (ptwr[pr+j], ptwi[pr+j]) across [0..cnt).
   (def- cmul-off! ((buf !f64-vec) (ptwr &f64-vec) (ptwi &f64-vec) (b i64) (m i64) (pr i64) (j i64) (cnt i64)) -> !f64-vec
     (if (fx>= j cnt) buf
       (let* ((ir (fx+ b j)) (ii (fx+ m j)) (pk (fx+ pr j))
@@ -774,7 +752,7 @@
         (let* ((br (fp/make-bitrev-table n)) (ec (make-colplan 1 1 t nil 4 emp emp emp)))
           (make-fastplan1d n (fx+ n 8) ev nil 1 n br wre wim wim-inv (car rt) (cdr rt) ec ec emp emp emp)))))
 
-  ;; In-place twiddle-free Radix-2 stage (q=1, step +2, small n < 64 path); shared by DIF and DIT.
+  ;; @opt-hot In-place twiddle-free Radix-2 stage (q=1, step +2, small n < 64 path); shared by DIF and DIT.
   (def- r2-q1-in ((buf !f64-vec) (off i64) (base i64) (n i64) (imst i64)) -> !f64-vec
     (if (fx>= base n) buf
       (let* ((i0 (fx+ off base)) (i1 (fx+ i0 1)) (m0 (fx+ i0 imst)) (m1 (fx+ i1 imst))
@@ -785,7 +763,7 @@
             i0 (f64+ r0 r1)) i1 (f64- r0 r1)) m0 (f64+ x0 x1)) m1 (f64- x0 x1))
           off (fx+ base 2) n imst))))
 
-  ;; In-place twiddle-free DIT Radix-4 stage q=1 (step +4, small n < 64 path).
+  ;; @opt-hot In-place twiddle-free DIT Radix-4 stage q=1 (step +4, small n < 64 path).
   (def- dit-q1-in ((buf !f64-vec) (off i64) (base i64) (n i64) (imst i64) (sgn f64)) -> !f64-vec
     (if (fx>= base n) buf
       (let* ((i0 (fx+ off base)) (i1 (fx+ i0 1)) (i2 (fx+ i0 2)) (i3 (fx+ i0 3))
@@ -804,7 +782,7 @@
               m0 (f64+ t0i t2i)) m1 (f64- t1i t3r)) m2 (f64- t0i t2i)) m3 (f64+ t1i t3r))
           off (fx+ base 4) n imst sgn))))
 
-  ;; In-place twiddle-free DIF Radix-4 stage q=1 (step +4, small n < 64 path).
+  ;; @opt-hot In-place twiddle-free DIF Radix-4 stage q=1 (step +4, small n < 64 path).
   (def- dif-q1-in ((buf !f64-vec) (off i64) (base i64) (n i64) (imst i64) (sgn f64)) -> !f64-vec
     (if (fx>= base n) buf
       (let* ((i0 (fx+ off base)) (i1 (fx+ i0 1)) (i2 (fx+ i0 2)) (i3 (fx+ i0 3))
@@ -1017,7 +995,7 @@
                                 (fx+ t1 imst) (fx+ t1 (fx+ imst m)) inv-m)))
           (fft1d-dit-to w3 t1 t1 pl)))))
 
-  ;; One-shot bit-reversal permutation from real input u[0..2m) directly into ws[off..off+2*imst) for initial rfft.
+  ;; @opt-hot One-shot bit-reversal permutation from real input u[0..2m) directly into ws[off..off+2*imst) for initial rfft.
   (def- interleave-br-to-slab ((u f64-vec) (br i64-vec) (ws !f64-vec) (off i64) (imst i64) (k i64) (m i64)) -> !f64-vec
     (if (fx>= k m) ws
       (let ((b2 (fxshl (i64-vec-ref br k) 1)))
@@ -1025,7 +1003,7 @@
           (f64-vec-set (f64-vec-set ws (fx+ off k) (f64-vec-ref u b2)) (fx+ off (fx+ k imst)) (f64-vec-ref u (fx+ b2 1)))
           off imst (fx+ k 1) m))))
 
-  ;; One-shot bit-reversed de-interleave from DIF output ws[off..off+2*imst) scaled by inv-m into natural real vector.
+  ;; @opt-hot One-shot bit-reversed de-interleave from DIF output ws[off..off+2*imst) scaled by inv-m into natural real vector.
   (def- deinterleave-br-real ((ws f64-vec) (br i64-vec) (off i64) (m i64) (imst i64) (inv-m f64) (k i64) (out !f64-vec)) -> f64-vec
     (if (fx>= k m) out
       (let ((k2 (fxshl k 1)) (b (i64-vec-ref br k)))
@@ -1325,10 +1303,9 @@
       (let* ((m (fxshr n 1)) (m1 (fx+ m 1)) (half (fxshr m 1)) (pl (make-fast-plan1d m t)) (imst (fastplan1d-im-st pl))
              (stride (fx+ (fxshl imst 1) 16)) (kcut (fx/ (fx+ n 2) 3))
              (base (f64/ 6.283185307179586 length)) (zero (f64-vec-make kcut 0.0))
-             (symb (real-diag (lambda ((i i64)) -> f64 (real-symbol (f64* base (f64 i)) kdv?)) 0 kcut (f64-vec-make kcut 0.0)))
-             (g (real-diag (lambda ((i i64)) -> f64 (if (fx< i kcut) (f64* (if kdv? -3.0 -0.5) (f64* base (f64 i))) 0.0))
-                  0 m1 (f64-vec-make m1 0.0)))
-             (grev (real-diag (lambda ((k i64)) -> f64 (f64-vec-ref g (fx- m k))) 0 (fx+ half 1) (f64-vec-make (fx+ half 1) 0.0))))
+             (symb (fill-real-vec 3 kdv? base kcut 0 kcut (f64-vec-make kcut 0.0)))
+             (g (fill-real-vec 4 kdv? base kcut 0 m1 (f64-vec-make m1 0.0)))
+             (grev (fill-grev g m 0 (fx+ half 1) (f64-vec-make (fx+ half 1) 0.0))))
         (match (plan (if kdv? zero symb) (if kdv? symb zero) dt kcut)
           ((r/Err _) (r/None))
           ((r/Ok et)
@@ -1355,9 +1332,9 @@
       ((r/Some field) (r/Ok field))
       ((r/None)
        (let* ((base (f64/ 6.283185307179586 length)) (zero (f64-vec-make n 0.0))
-              (mask (real-diag (lambda ((i i64)) -> f64 (if (keep? i n) 1.0 0.0)) 0 n (f64-vec-make n 0.0)))
-              (symb (real-diag (lambda ((i i64)) -> f64 (if (keep? i n) (real-symbol (wave i n base) kdv?) 0.0)) 0 n (f64-vec-make n 0.0)))
-              (g (real-diag (lambda ((i i64)) -> f64 (if (keep? i n) (f64* (if kdv? -3.0 -0.5) (wave i n base)) 0.0)) 0 n (f64-vec-make n 0.0))))
+              (mask (fill-real-vec 0 kdv? base 0 0 n (f64-vec-make n 0.0)))
+              (symb (fill-real-vec 1 kdv? base 0 0 n (f64-vec-make n 0.0)))
+              (g (fill-real-vec 2 kdv? base 0 0 n (f64-vec-make n 0.0))))
          (ok-let
            ((p (fft/fft-plan-create n)) (c (fft/complex-vec-from-real u)) (v (fft/fft-with-plan c p))
             (projected (fft/complex-vec-new (f64-vec-mul mask (fft/complexvec-re v)) (f64-vec-mul mask (fft/complexvec-im v))))
@@ -1382,15 +1359,18 @@
   (def spde-kdv-run ((u f64-vec) (n int) (length f64) (dt f64) (steps int) (lim SpectralPdeLimits)) -> (r/Result f64-vec str)
     (quadratic-run u n length dt steps lim t))
 
-  ;; Reject excessive phase as well as overflow before calling the pure trigonometric kernels.
-  (def- rotate ((theta f64)) -> C
-    (if (phase? theta) (cons (math/cos theta) (math/sin theta))
-      (let ((nan (f64/ 0.0 0.0))) (cons nan nan))))
+  ;; Build dispersive half-step rotation diagonal exp(-i * 0.25 * stepsize * k^2) directly with zero closures or pairs.
+  (def- rot-diag ((base f64) (stepsize f64) (i i64) (n i64) (re !f64-vec) (im !f64-vec)) -> Diag
+    (if (fx= i n) (make-diag re im)
+      (let* ((k (wave i n base)) (theta (f64* (f64* -0.25 stepsize) (f64* k k)))
+             (ok (phase? theta))
+             (rz (if ok (math/cos theta) (f64/ 0.0 0.0)))
+             (iz (if ok (math/sin theta) (f64/ 0.0 0.0))))
+        (rot-diag base stepsize (fx+ i 1) n (put re i rz) (put im i iz)))))
 
   ;; The dispersive half-step solves psi_t = (i/2) psi_xx exactly.
   (def- linear-rotation ((n i64) (base f64) (stepsize f64)) -> Diag
-    (diagonal n (lambda ((i i64)) -> C
-      (let* ((k (wave i n base)) (theta (f64* (f64* -0.25 stepsize) (f64* k k)))) (rotate theta)))))
+    (rot-diag base stepsize 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
 
   ;; Rotate each physical sample by h |psi|^2, the exact nonlinear flow, as an unchecked vector; None at the first
   ;; phase outside phase?'s accurate range (spelled out inline to keep the per-sample loop free of calls).

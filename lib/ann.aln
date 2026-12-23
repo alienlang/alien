@@ -460,7 +460,7 @@
   ;; 2b. Pivoted Modified Gram-Schmidt Orthonormal Subspace Exact Lower Bound
   ;; ---------------------------------------------------------------------------
 
-  ;; Copies one f32 row data[off..off+d) into a fresh f64-vec (4x unrolled, hoisted offset).
+  ;; @opt-hot Copies one f32 row data[off..off+d) into a fresh f64-vec (4x unrolled, hoisted offset).
   (def- copy-f32-row-f64! ((data f32-vec) (off i64) (j i64) (d i64) (out !f64-vec)) -> f64-vec
     (cond
       ((fx<= (fx+ j 4) d)
@@ -538,26 +538,22 @@
              (re (if (f64> ne 0.0) ne 0.0)))
         (mgs-deflate-vecs-copy! svecs res uvec (fx+ s 1) ns (vec-set osv s sv1) (f64-vec-set ores s re)))))
 
-  ;; Converts f64 basis vector u into a contiguous f32-vec for AVX2 projection.
-  (def- u-row-to-f32! ((u f64-vec) (j i64) (d i64) (out !f32-vec)) -> f32-vec
-    (if (fx>= j d) out (u-row-to-f32! u (fx+ j 1) d (f32-vec-set out j (f64-vec-ref u j)))))
-
   ;; Builds (vec f32-vec) of nk basis rows for fast AVX2 projection of corpus rows.
   (def- build-u-f32-rows ((uvecs (vec f64-vec)) (t0 i64) (nk i64) (d i64) (out (!vec f32-vec))) -> (vec f32-vec)
     (if (fx>= t0 nk) out
       (build-u-f32-rows uvecs (fx+ t0 1) nk d
-        (vec-set out t0 (u-row-to-f32! (vec-ref uvecs t0) 0 d (f32-vec-make d 0.0))))))
+        (vec-set out t0 (f64-to-f32-vec! (vec-ref uvecs t0) (f32-vec-make d 0.0) 0 d)))))
 
   ;; Explicit f32 round macro so xa-lvf proves IEEE-754 f32 arithmetic and emits 8-wide AVX2 vmulps/vaddps.
   (defmacro rf32 (x) `(f32-bits->f64 (f64->f32-bits ,x)))
 
-  ;; Accumulates exact f64 squares np[j] += col[j] * col[j] in place.
+  ;; @opt-hot Accumulates exact f64 squares np[j] += col[j] * col[j] in place.
   (def- add-col-sq! ((np !f64-vec) (col &f64-vec) (j i64) (cnt i64)) -> !f64-vec
     (if (fx>= j cnt) np
       (let ((v (f64-vec-ref col j)))
         (add-col-sq! (f64-vec-set np j (f64+ (f64-vec-ref np j) (f64* v v))) col (fx+ j 1) cnt))))
 
-  ;; Converts f64-vec src[0..cnt) to f32-vec dst[0..cnt).
+  ;; @opt-hot Converts f64-vec src[0..cnt) to f32-vec dst[0..cnt).
   (def- f64-to-f32-vec! ((src &f64-vec) (dst !f32-vec) (j i64) (cnt i64)) -> f32-vec
     (if (fx>= j cnt) dst
       (f64-to-f32-vec! src (f32-vec-set dst j (f64-vec-ref src j)) (fx+ j 1) cnt)))
@@ -571,7 +567,7 @@
              (c32 (f64-to-f32-vec! tmp1 (f32-vec-make cnt 0.0) 0 cnt)))
         (build-chunk-cols! data urows sids d nk cnt (fx+ t0 1) (vec-set cols t0 c32) np1 tmp1))))
 
-  ;; Fills sequential row ids [lo..lo+cnt) into out[0..cnt) (4x unrolled).
+  ;; @opt-hot Fills sequential row ids [lo..lo+cnt) into out[0..cnt) (4x unrolled).
   (def- fill-range-ids! ((out !i32-vec) (lo i64) (j i64) (cnt i64)) -> i32-vec
     (cond
       ((fx<= (fx+ j 4) cnt)
@@ -668,7 +664,7 @@
         (fill-norms-split-range! v lo (fx+ i 1) hi dim d1 (f64+ acc sq) (if (f64> sq mx) sq mx)
           (f64-vec-set out-t idx sq) (f64-vec-set out-a idx na)))))
 
-  ;; Copies chunk f64-vec src[0..cnt) into dst[off..off+cnt).
+  ;; @opt-hot Copies chunk f64-vec src[0..cnt) into dst[off..off+cnt).
   (def- copy-f64-chunk! ((src f64-vec) (dst !f64-vec) (off i64) (j i64) (cnt i64)) -> !f64-vec
     (if (fx>= j cnt) dst
       (copy-f64-chunk! src (f64-vec-set dst (fx+ off j) (f64-vec-ref src j)) off (fx+ j 1) cnt)))
@@ -747,25 +743,28 @@
       (let ((v (shift-n2 data (fx* i dim) mu 0 dim 0.0)))
         (all-max-shift-n2 data mu (fx+ i 1) n dim (if (f64> v mx) v mx)))))
 
-  ;; Copies centered+scaled rows (data[i] - mu) * sc into flat f32-vec out[0..n*dim) and exact norms into snorms[0..n).
+  ;; @opt-hot Vectorized 1D inner loop filling one shifted+scaled row out[roff..roff+dim) = (data[roff+j] - mu[j]) * sc.
   (def- fill-shifted-row! ((data f32-vec) (roff i64) (mu f64-vec) (sc f64) (j i64) (dim i64)
                            (out !f32-vec)) -> !f32-vec
-    (if (fx>= j dim)
-      out
-      (let ((v (f64* (f64- (f32-vec-ref data (fx+ roff j)) (f64-vec-ref mu j)) sc)))
-        (fill-shifted-row! data roff mu sc (fx+ j 1) dim (f32-vec-set out (fx+ roff j) v)))))
+    (if (fx>= j dim) out
+      (let ((idx (fx+ roff j)))
+        (fill-shifted-row! data roff mu sc (fx+ j 1) dim
+          (f32-vec-set out idx (f64* (f64- (f32-vec-ref data idx) (f64-vec-ref mu j)) sc))))))
 
-  ;; Populates shifted+scaled f32 matrix and exact transformed f64 norms2 across all n rows.
-  (def- build-shifted-mat! ((data f32-vec) (mu f64-vec) (sc f64) (i i64) (n i64) (dim i64)
-                            (out !f32-vec) (snorms !f64-vec)) -> (pair f32-vec f64-vec)
-    (if (fx>= i n)
-      (cons out snorms)
-      (let* ((roff (fx* i dim))
-             ((o1 !f32-vec) (fill-shifted-row! data roff mu sc 0 dim out))
-             (n2 (f64* (shift-n2 data roff mu 0 dim 0.0) (f64* sc sc))))
-        (build-shifted-mat! data mu sc (fx+ i 1) n dim o1 (f64-vec-set snorms i n2)))))
+  ;; Populates shifted+scaled f32 matrix across all n rows via AVX2-vectorized fill-shifted-row!.
+  (def- fill-shifted-mat! ((data f32-vec) (mu f64-vec) (sc f64) (i i64) (n i64) (dim i64)
+                           (out !f32-vec)) -> f32-vec
+    (if (fx>= i n) out
+      (fill-shifted-mat! data mu sc (fx+ i 1) n dim (fill-shifted-row! data (fx* i dim) mu sc 0 dim out))))
 
-  ;; Copies scaled rows data[i] * sc into flat f32-vec out[0..n*dim) and exact norms into snorms[0..n).
+  ;; @opt-hot Populates exact shifted+scaled f64 squared norms snorms[i] = shift-n2(i) * sc^2 (shift-n2 is pure ro-fn).
+  (def- fill-shifted-norms! ((data f32-vec) (mu f64-vec) (sc2 f64) (i i64) (n i64) (dim i64)
+                             (snorms !f64-vec)) -> f64-vec
+    (if (fx>= i n) snorms
+      (fill-shifted-norms! data mu sc2 (fx+ i 1) n dim
+        (f64-vec-set snorms i (f64* (shift-n2 data (fx* i dim) mu 0 dim 0.0) sc2)))))
+
+  ;; @opt-hot Copies scaled rows data[i] * sc into flat f32-vec out[0..n*dim) and exact norms into snorms[0..n).
   (def- build-scaled-mat! ((data f32-vec) (dnorms f64-vec) (sc f64) (unit? bool) (i i64) (n i64) (dim i64)
                            (j i64) (out !f32-vec) (snorms !f64-vec)) -> (pair f32-vec f64-vec)
     (cond
@@ -781,7 +780,7 @@
          (build-scaled-mat! data dnorms sc unit? i n dim (fx+ j 1)
            (f32-vec-set out idx (f64* w (f32-vec-ref data idx))) snorms)))))
 
-  ;; 4x-unrolled #505-BCE scaled query writer for lanes [j..dim4).
+  ;; @opt-hot 4x-unrolled #505-BCE scaled query writer for lanes [j..dim4).
   (def- fill-scaled-q4! ((queries f32-vec) (qoff i64) (scale f64) (j i64) (dim4 i64) (qbuf !f32-vec)) -> !f32-vec
     (if (fx>= j dim4)
       qbuf
@@ -810,7 +809,7 @@
              ((q1 !f32-vec) (fill-scaled-q4! queries qoff scale j dim4 qbuf)))
         (fill-scaled-q1! queries qoff scale dim4 dim q1))))
 
-  ;; Fills reusable query vector qbuf[0..dim) with -2 * (queries[qoff+j] - mu[j]) * scale in place.
+  ;; @opt-hot Fills reusable query vector qbuf[0..dim) with -2 * (queries[qoff+j] - mu[j]) * scale in place.
   (def- fill-shifted-q! ((queries f32-vec) (qoff i64) (mu f64-vec) (scale f64) (j i64) (dim i64)
                          (qbuf !f32-vec)) -> !f32-vec
     (if (fx>= j dim)
@@ -845,16 +844,9 @@
                 (lb (f64- kw delta)))
            (and (h/ann-finite? lb) (f64> lb dk)))))))
 
-  ;; Fills sequential row indices [i..n) into out in 4x-unrolled strides for 4-row AVX2 f32-vec-dot-batch.
+  ;; Fills sequential row indices [i..n) into out via shared 4x-unrolled fill-range-ids!.
   (def- fill-seq-ids! ((out !i32-vec) (i i64) (n i64)) -> i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (fill-seq-ids!
-         (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set out i i) (fx+ i 1) (fx+ i 1))
-                        (fx+ i 2) (fx+ i 2)) (fx+ i 3) (fx+ i 3))
-         (fx+ i 4) n))
-      ((fx< i n) (fill-seq-ids! (i32-vec-set out i i) (fx+ i 1) n))
-      (t out)))
+    (fill-range-ids! out 0 i n))
 
   ;; Extracts and certifies top-k exact hits for query i from borrowed beam s at offset boff (strictly self-tail).
   ;; When allow-retry is t and certification fails, returns empty (vec) so finish-qtile! can batch-retry with wider kcand2
@@ -889,7 +881,7 @@
               (exact-cert-extract s boff ctx queries qn2 i qn2-eff kw (fx+ j 1)
                 (cons (h/make-annhit id dist) hacc) allow-retry)))))))
 
-  ;; In-place 5-param auto-vectorizable add s[j] += norms[row0 + j] for j in [0..cnt) over an L1-hot row tile.
+  ;; @opt-hot In-place 5-param auto-vectorizable add s[j] += norms[row0 + j] for j in [0..cnt) over an L1-hot row tile.
   (def- add-norms-off! ((s !f64-vec) (norms &f64-vec) (row0 i64) (j i64) (cnt i64)) -> !f64-vec
     (if (fx>= j cnt) s
       (add-norms-off! (f64-vec-set s j (f64+ (f64-vec-ref s j) (f64-vec-ref norms (fx+ row0 j))))
@@ -905,7 +897,7 @@
     (let ((ns (fx+ (i32-vec-ref surv 0) 1)))
       (i32-vec-set (i32-vec-set surv ns id) 0 ns)))
 
-  ;; Single-branch #505-BCE 4x-unrolled 2-array partial L2 key filter s[j]+na[row0+j] <= thresh over [j..lim4).
+  ;; @opt-hot Single-branch #505-BCE 4x-unrolled 2-array partial L2 key filter s[j]+na[row0+j] <= thresh over [j..lim4).
   (def- filter-partial-fast! ((s &f64-vec) (na &f64-vec) (surv !i32-vec) (row0 i64) (j i64) (lim4 i64)
                               (thresh f64)) -> !i32-vec
     (if (fx>= j lim4)
@@ -940,7 +932,7 @@
            ((sv1 !i32-vec) (filter-partial-fast! s na surv row0 j lim4 thresh)))
       (filter-partial-tail! s na sv1 row0 lim4 cnt thresh)))
 
-  ;; Fast 8x-unrolled single-call filter over f32-vec acc[j..lim8) (1 call per 1024-row chunk, zero bitmask overhead!).
+  ;; @opt-hot Fast 8x-unrolled single-call filter over f32-vec acc[j..lim8) (1 call per 1024-row chunk, zero bitmask overhead!).
   (def- filter-partial-1-fast! ((acc &f32-vec) (surv !i32-vec) (row0 i64) (j i64) (lim8 i64) (thresh f64)) -> !i32-vec
     (if (fx>= j lim8)
       surv
@@ -978,7 +970,7 @@
            ((sv1 !i32-vec) (filter-partial-1-fast! acc surv row0 j0 lim8 thresh)))
       (filter-partial-1-tail! acc sv1 row0 lim8 cnt thresh)))
 
-  ;; Adds full row norms[surv[1+j] - lo] to s[j] for the ns surviving rows in a chunk starting at lo.
+  ;; @opt-hot Adds full row norms[surv[1+j] - lo] to s[j] for the ns surviving rows in a chunk starting at lo.
   (def- add-norms-ids-off! ((s !f64-vec) (norms &f64-vec) (surv &i32-vec) (lo i64) (j i64) (ns i64)) -> !f64-vec
     (if (fx>= j ns)
       s
@@ -998,13 +990,13 @@
   (def- copy-f32-into! ((src &f32-vec) (dst !f32-vec) (j i64) (cnt i64)) -> !f32-vec
     (if (fx>= j cnt) dst (copy-f32-into! src (f32-vec-set dst j (f32-vec-ref src j)) (fx+ j 1) cnt)))
 
-  ;; 8-wide AVX2 f32 single-column tail axpy: w[i] += c0 * q0[i].
+  ;; @opt-hot 8-wide AVX2 f32 single-column tail axpy: w[i] += c0 * q0[i].
   (def- axpy1-f32! ((w !f32-vec) (q0 &f32-vec) (c0 f64) (i i64) (end i64)) -> !f32-vec
     (if (fx>= i end) w
       (let ((v (rf32 (f64+ (f32-vec-ref w i) (rf32 (f64* c0 (f32-vec-ref q0 i)))))))
         (axpy1-f32! (f32-vec-set w i v) q0 c0 (fx+ i 1) end))))
 
-  ;; Fused 4-column 8-wide AVX2 f32 init+axpy: w[i] = pn[i] + sum c_k * q_k[i] (2x lanes + 2x less bandwidth than f64!).
+  ;; @opt-hot Fused 4-column 8-wide AVX2 f32 init+axpy: w[i] = pn[i] + sum c_k * q_k[i] (2x lanes + 2x less bandwidth than f64!).
   (def- init-axpy4-f32! ((w !f32-vec) (pn &f32-vec) (q0 &f32-vec) (q1 &f32-vec) (q2 &f32-vec) (q3 &f32-vec)
                          (c0 f64) (c1 f64) (c2 f64) (c3 f64) (i i64) (end i64)) -> !f32-vec
     (if (fx>= i end) w
@@ -1014,7 +1006,7 @@
              (v3 (rf32 (f64+ v2 (rf32 (f64* c3 (f32-vec-ref q3 i)))))))
         (init-axpy4-f32! (f32-vec-set w i v3) pn q0 q1 q2 q3 c0 c1 c2 c3 (fx+ i 1) end))))
 
-  ;; Fused 4-column 8-wide AVX2 f32 axpy: w[i] += c0*q0[i] + c1*q1[i] + c2*q2[i] + c3*q3[i].
+  ;; @opt-hot Fused 4-column 8-wide AVX2 f32 axpy: w[i] += c0*q0[i] + c1*q1[i] + c2*q2[i] + c3*q3[i].
   (def- axpy4-f32! ((w !f32-vec) (q0 &f32-vec) (q1 &f32-vec) (q2 &f32-vec) (q3 &f32-vec)
                     (c0 f64) (c1 f64) (c2 f64) (c3 f64) (i i64) (end i64)) -> !f32-vec
     (if (fx>= i end) w
@@ -1520,10 +1512,10 @@
                           (not (h/ann-fits-mul? n d max-l)))
                     (run-exact-f64 0 data queries n nq d ki nt)
                     (let* ((dn (car (fill-norms-f64! data 0 n d 0.0 (f64-vec-make n 0.0))))
-                           (sm (build-shifted-mat! data mu sc 0 n d (f32-vec-make (fx* n d) 0.0)
-                                 (f64-vec-make zlanes 0.0)))
+                           (smat (fill-shifted-mat! data mu sc 0 n d (f32-vec-make (fx* n d) 0.0)))
+                           (snorms (fill-shifted-norms! data mu s2 0 n d (f64-vec-make zlanes 0.0)))
                            (sids (if (and (fx<= n max-l) (fx>= n 4)) (fill-seq-ids! (i32-vec-make n 0) 0 n) empty-i32))
-                           (ctx (make-exactctx 0 n d d b ki kcand 0 data dn empty-c (car sm) (cdr sm)
+                           (ctx (make-exactctx 0 n d d b ki kcand 0 data dn empty-c smat snorms
                                   empty-ur empty-pc sids mu sc (f64sqrt (f64* max-cn2 s2)))))
                       (run-exact-ctx ctx queries nq nt zlanes max-l))))))
              (t

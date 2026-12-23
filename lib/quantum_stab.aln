@@ -87,13 +87,6 @@
     (let ((rem (fx- n (fx* (fx- hw 1) 60))))
       (if (fx>= rem 60) 1152921504606846975 (fx- (fxshl 1 rem) 1))))
 
-  ;; Copies count fixnum-verified i64-vec lanes from src[soff..] into dst[doff..] in place.
-  (def- copy-i64-span! ((src &i64-vec) (soff i64) (dst !i64-vec) (doff i64) (i i64) (cnt i64)) -> !i64-vec
-    (if (fx>= i cnt)
-      dst
-      (copy-i64-span! src soff (i64-vec-set dst (fx+ doff i) (to-fx (i64-vec-ref src (fx+ soff i))))
-                      doff (fx+ i 1) cnt)))
-
   ;; Validates that every lane in an i64-vec is a fixnum in [0, mask60] with clean trailing bits.
   (def- words-clean? ((v i64-vec) (base i64) (w i64) (hw i64) (rw i64) (tmask i64)) -> bool
     (if (fx>= w rw)
@@ -146,6 +139,10 @@
       ((not (fx= (to-fx (i64-vec-ref rv w)) 0)) nil)
       (t (destab-r-zero? rv (fx+ w 1) hw))))
 
+  ;; Copies stabilizer phase words src[i..rw) into fresh dst[i..rw) in pure fixnum arithmetic (keeps qstab-validate u64-free).
+  (def- copy-r-stab! ((src &i64-vec) (dst !i64-vec) (i i64) (rw i64)) -> !i64-vec
+    (if (fx>= i rw) dst (copy-r-stab! src (i64-vec-set dst i (to-fx (i64-vec-ref src i))) (fx+ i 1) rw)))
+
   ;; Validates any StabilizerTableau (including forged parse-lisp records) without raising, canonicalizing r[0..hw) to 0.
   (def (qstab-validate a) ((raw a)) -> (r/Result StabilizerTableau str)
     (if (stab-shape-ok? raw)
@@ -157,7 +154,7 @@
               (let ((rw (fxshl hw 1)))
                 (r/Ok (make-stabilizertableau (stabilizertableau-n-qubits tab) hw (stabilizertableau-xcol tab)
                                               (stabilizertableau-zcol tab)
-                                              (copy-i64-span! rv hw (i64-vec-make rw 0) hw 0 hw)
+                                              (copy-r-stab! rv (i64-vec-make rw 0) hw rw)
                                               (stabilizertableau-limits tab))))))
           (r/Err "qstab: invalid tableau dimensions, limits, or word lanes")))
       (r/Err "qstab: malformed stabilizer tableau record")))
@@ -210,29 +207,29 @@
   ;; Separate rv (len rw64) and mw (len rw64) guarantee static pointer disjointness with xz.
   ;; ---------------------------------------------------------------------------
 
-  ;; 512-bit %zmm zero-fill of v[off..off+cnt) in place (zero GC alloc across measurement steps).
+  ;; @opt-hot 512-bit %zmm zero-fill of v[off..off+cnt) in place (zero GC alloc across measurement steps).
   (def- zero-u64-at! ((v !i64-vec) (off i64) (w i64) (cnt i64)) -> !i64-vec
     (if (fx>= w cnt) v (zero-u64-at! (i64-vec-set v (fx+ off w) 0) off (fx+ w 1) cnt)))
 
-  ;; 512-bit %zmm span copy from src[soff+w] to dst[doff+w] for w in [0..rw) using raw u64 lanes.
+  ;; @opt-hot 512-bit %zmm span copy from src[soff+w] to dst[doff+w] for w in [0..rw) using raw u64 lanes.
   (def- copy-u64-span! ((src &i64-vec) (soff i64) (dst !i64-vec) (doff i64) (w i64) (rw i64)) -> !i64-vec
     (if (fx>= w rw) dst
       (copy-u64-span! src soff (i64-vec-set dst (fx+ doff w) (u64->i64 (i64-vec-ref src (fx+ soff w)))) doff (fx+ w 1) rw)))
 
-  ;; 512-bit %zmm same-vector non-overlapping span swap: v[a+w] <-> v[b+w] for w in [0..rw) (1-pass H / SWAP!).
+  ;; @opt-hot 512-bit %zmm same-vector non-overlapping span swap: v[a+w] <-> v[b+w] for w in [0..rw) (1-pass H / SWAP!).
   (def- swap-u64-same! ((v !i64-vec) (a i64) (b i64) (w i64) (rw i64)) -> !i64-vec
     (if (fx>= w rw) v
       (let* ((ia (fx+ a w)) (ib (fx+ b w)) (va (i64-vec-ref v ia)) (vb (i64-vec-ref v ib)))
         (swap-u64-same! (i64-vec-set (i64-vec-set v ia (u64->i64 vb)) ib (u64->i64 va)) a b (fx+ w 1) rw))))
 
-  ;; 512-bit %zmm cross-vector XOR: dst[db+w] ^= src[sb+w] for w in [0..rw).
+  ;; @opt-hot 512-bit %zmm cross-vector XOR: dst[db+w] ^= src[sb+w] for w in [0..rw).
   (def- xor-u64-cross! ((src &i64-vec) (sb i64) (dst !i64-vec) (db i64) (w i64) (rw i64)) -> !i64-vec
     (if (fx>= w rw) dst
       (let ((di (fx+ db w)))
         (xor-u64-cross! src sb (i64-vec-set dst di (u64->i64 (u64-xor (i64-vec-ref dst di) (i64-vec-ref src (fx+ sb w)))))
                         db (fx+ w 1) rw))))
 
-  ;; 512-bit %zmm same-vector non-overlapping XOR: v[db+w] ^= v[sb+w] for w in [0..rw).
+  ;; @opt-hot 512-bit %zmm same-vector non-overlapping XOR: v[db+w] ^= v[sb+w] for w in [0..rw).
   (def- xor-u64-same! ((v !i64-vec) (sb i64) (db i64) (w i64) (rw i64)) -> !i64-vec
     (if (fx>= w rw) v
       (let ((di (fx+ db w)))
@@ -309,39 +306,10 @@
       (i64-vec-set (i64-vec-set (i64-vec-set z1 (fx+ c0 3) ex) (fx+ c0 4) (fxshl n 1)) (fx+ c0 5) ez)))
 
   ;; 100% branchless 4x-unrolled literal-step-16 counted-BCE pivot classifier + fused kw bit clear on unified xz!
+  ;; @opt-hot 4x-unrolled literal-step-16 pivot classifier + fused kw bit clear on unified xz for all pb in 0..63.
   ;; For n=512 (rw=16, nr=8192): cols=[0..4096), xc=[4096..12288), zc=[12288..20480), lh=[20480..20512).
   ;; Mask 4095 proves cols store index < 4096 < len(xz)=20512 statically (eliminates slow BCE fallback!).
-  (def- piv-cls64-rw16-m! ((xz !i64-vec) (cb i64) (end i64) (kw i64) (pbit i64) (invp i64) (cnts i64) (n i64)) -> !i64-vec
-    (if (fx>= cb end)
-      (piv-cls-fin-cnts! xz cnts n)
-      (let* ((xk0 (fx+ cb kw)) (xk1 (fx+ xk0 16)) (xk2 (fx+ xk0 32)) (xk3 (fx+ xk0 48))
-             (xs0 (fx+ xk0 8)) (xs1 (fx+ xk1 8)) (xs2 (fx+ xk2 8)) (xs3 (fx+ xk3 8))
-             (zk0 (fx+ xk0 8192)) (zk1 (fx+ xk1 8192)) (zk2 (fx+ xk2 8192)) (zk3 (fx+ xk3 8192))
-             (zs0 (fx+ xs0 8192)) (zs1 (fx+ xs1 8192)) (zs2 (fx+ xs2 8192)) (zs3 (fx+ xs3 8192))
-             (sh0 (fx+ (if (u64= (u64-and (i64-vec-ref xz xs0) pbit) 0) 0 15)
-                       (if (u64= (u64-and (i64-vec-ref xz zs0) pbit) 0) 0 30)))
-             ((a1 !i64-vec) (i64-vec-set xz (fxand (fxshr cnts sh0) 4095) cb)) (cnts1 (fx+ cnts (fxshl 1 sh0)))
-             (sh1 (fx+ (if (u64= (u64-and (i64-vec-ref a1 xs1) pbit) 0) 0 15)
-                       (if (u64= (u64-and (i64-vec-ref a1 zs1) pbit) 0) 0 30)))
-             ((a2 !i64-vec) (i64-vec-set a1 (fxand (fxshr cnts1 sh1) 4095) (fx+ cb 16))) (cnts2 (fx+ cnts1 (fxshl 1 sh1)))
-             (sh2 (fx+ (if (u64= (u64-and (i64-vec-ref a2 xs2) pbit) 0) 0 15)
-                       (if (u64= (u64-and (i64-vec-ref a2 zs2) pbit) 0) 0 30)))
-             ((a3 !i64-vec) (i64-vec-set a2 (fxand (fxshr cnts2 sh2) 4095) (fx+ cb 32))) (cnts3 (fx+ cnts2 (fxshl 1 sh2)))
-             (sh3 (fx+ (if (u64= (u64-and (i64-vec-ref a3 xs3) pbit) 0) 0 15)
-                       (if (u64= (u64-and (i64-vec-ref a3 zs3) pbit) 0) 0 30)))
-             ((a4 !i64-vec) (i64-vec-set a3 (fxand (fxshr cnts3 sh3) 4095) (fx+ cb 48)))
-             (vx0 (u64-and (i64-vec-ref a4 xk0) invp)) (vx1 (u64-and (i64-vec-ref a4 xk1) invp))
-             (vx2 (u64-and (i64-vec-ref a4 xk2) invp)) (vx3 (u64-and (i64-vec-ref a4 xk3) invp))
-             (vz0 (u64-and (i64-vec-ref a4 zk0) invp)) (vz1 (u64-and (i64-vec-ref a4 zk1) invp))
-             (vz2 (u64-and (i64-vec-ref a4 zk2) invp)) (vz3 (u64-and (i64-vec-ref a4 zk3) invp))
-             ((x1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a4 xk0 (u64->i64 vx0)) xk1 (u64->i64 vx1))
-                                                      xk2 (u64->i64 vx2)) xk3 (u64->i64 vx3)))
-             ((z2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set x1 zk0 (u64->i64 vz0)) zk1 (u64->i64 vz1))
-                                                      zk2 (u64->i64 vz2)) zk3 (u64->i64 vz3))))
-        (piv-cls64-rw16-m! z2 (fx+ cb 64) end kw pbit invp (fx+ cnts3 (fxshl 1 sh3)) n))))
-
-  ;; High-bit (pb in 60..63) 4x-unrolled literal-step-16 pivot classifier + fused kw bit clear on unified xz.
-  (def- piv-cls64-rw16-hi! ((xz !i64-vec) (cb i64) (end i64) (kw i64) (pb i64) (cnts i64) (n i64)) -> !i64-vec
+  (def- piv-cls64-rw16! ((xz !i64-vec) (cb i64) (end i64) (kw i64) (pb i64) (cnts i64) (n i64)) -> !i64-vec
     (if (fx>= cb end)
       (piv-cls-fin-cnts! xz cnts n)
       (let* ((pbit (u64-shl 1 pb)) (invp (u64-xor pbit -1))
@@ -369,14 +337,7 @@
                                                       xk2 (u64->i64 vx2)) xk3 (u64->i64 vx3)))
              ((z2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set x1 zk0 (u64->i64 vz0)) zk1 (u64->i64 vz1))
                                                       zk2 (u64->i64 vz2)) zk3 (u64->i64 vz3))))
-        (piv-cls64-rw16-hi! z2 (fx+ cb 64) end kw pb (fx+ cnts3 (fxshl 1 sh3)) n))))
-
-  ;; Dispatches 4x-unrolled literal-step-16 classifier+kw-clear to unboxed-pbit (<60) or high-bit (60..63) path.
-  (def- piv-cls64-rw16! ((xz !i64-vec) (cb i64) (end i64) (kw i64) (pb i64) (cnts i64) (n i64)) -> !i64-vec
-    (if (fx< pb 60)
-      (let ((pbit (fxshl 1 pb)))
-        (piv-cls64-rw16-m! xz cb end kw pbit (fxxor pbit -1) cnts n))
-      (piv-cls64-rw16-hi! xz cb end kw pb cnts n)))
+        (piv-cls64-rw16! z2 (fx+ cb 64) end kw pb (fx+ cnts3 (fxshl 1 sh3)) n))))
 
   ;; General 100% branchless pivot classifier + fused kw bit clear for arbitrary n/rw64 storing x-column offset cb into cols.
   (def- piv-cls64-gen! ((xz !i64-vec) (cb i64) (end i64) (nr i64) (rw i64)
@@ -527,7 +488,7 @@
          (rm-hx-z-loop! (if fast512 (rm-hx-z1-512! xz mw1 p0 0) (rm-hx-z-gen! xz mw1 p0 nr lhb 0 rw))
                         mw1 (fx+ k 1) end fast512 nr lhb rw)))))
 
-  ;; Runs all 3 fused phase-carry + column-XOR buckets (XY, X, Z) in ONE pass each on unified xz!
+  ;; @opt-hot Runs all 3 fused phase-carry + column-XOR buckets (XY, X, Z) in ONE pass each on unified xz!
   (def- rm-fused-all! ((xz !i64-vec) (mw1 &i64-vec) (bxy i64) (exy i64) (bx i64) (ex i64)
                        (bz i64) (ez i64) (fast512 bool) (nr i64) (lhb i64) (rw i64)) -> !i64-vec
     (let* (((z0 !i64-vec) (zero-u64-at! xz lhb 0 (fxshl rw 1)))
@@ -644,21 +605,25 @@
                 ((t1 !i64-vec) (transpose-64x64! (copy-u64-span! src sb blk 0 0 64))))
            (ws-to-col! src soff n2 (scatter-64! t1 dst db rw 0) doff rw qw hw (fx+ wi 1) t1)))))
 
-  ;; Unpacks packed phase bits rv[0..rw) into 0/1 i64 entries rb[0..n2).
+  ;; @opt-hot Unpacks packed phase bits rv[0..rw) into 0/1 i64 entries rb[0..n2).
   (def- unpack-r-bits! ((rv &i64-vec) (rb !i64-vec) (r i64) (n2 i64)) -> !i64-vec
     (if (fx>= r n2) rb
       (let ((bit (u64-and (u64-shr (i64-vec-ref rv (fxshr r 6)) (fxand r 63)) 1)))
         (unpack-r-bits! rv (i64-vec-set rb r (if (u64= bit 0) 0 1)) (fx+ r 1) n2))))
 
-  ;; Repacks 0/1 row phase entries rb[0..n2) into packed u64 words rv[0..rw).
-  (def- pack-r-word ((rb &i64-vec) (base i64) (b i64) (acc int)) -> int
-    (if (fx>= b 64) acc
-      (pack-r-word rb base (fx+ b 1)
-                   (if (fx= (i64-vec-ref rb (fx+ base b)) 0) acc (u64->i64 (u64-or acc (u64-shl 1 b)))))))
-  ;; Packs per-row phase bits rb[0..2n) back into 64-bit word vector rv.
+  ;; Packs 32 0/1 row phase entries rb[base..base+32) into a 32-bit fixnum (pure ro-fn, zero BigInt allocation).
+  (def- pack-r-half ((rb &i64-vec) (base i64) (b i64) (acc i64)) -> i64
+    (if (fx>= b 32) acc
+      (pack-r-half rb base (fx+ b 1)
+                   (if (u64= (i64-vec-ref rb (fx+ base b)) 0) acc (fxor acc (fxshl 1 b))))))
+
+  ;; @opt-hot Packs per-row phase bits rb[0..2n) back into 64-bit word vector rv.
   (def- pack-r-bits! ((rb &i64-vec) (rv !i64-vec) (w i64) (rw i64)) -> !i64-vec
     (if (fx>= w rw) rv
-      (pack-r-bits! rb (i64-vec-set rv w (pack-r-word rb (fxshl w 6) 0 0)) (fx+ w 1) rw)))
+      (let* ((base (fxshl w 6))
+             (lo (pack-r-half rb base 0 0))
+             (hi (pack-r-half rb (fx+ base 32) 0 0)))
+        (pack-r-bits! rb (i64-vec-set rv w (u64->i64 (u64-or lo (u64-shl hi 32)))) (fx+ w 1) rw))))
 
   ;; 4x-unrolled unit-stride search for first stabilizer row r in [r..n2) with bit abit set in rxw[aoff + r], or -1.
   (def- ws-find-piv-u ((rxw &i64-vec) (aoff i64) (r i64) (n2 i64) (alo i64) (ahi i64)) -> i64
@@ -904,14 +869,13 @@
                               (ws-init-xy-512! ws rmask xoff xlo xhi zlo zhi p1 n2))
                             rmask pbuf nr n p1 n2 (fx+ w 1) hw t)))))))
 
-  ;; Deterministic measurement accumulator on unified ws: multiplies stabilizer row sr into acc[0..2*hw), XORing phase into acc[2*hw].
+  ;; @opt-hot Deterministic measurement accumulator on unified ws: multiplies stabilizer row sr into acc[0..2*hw), XORing phase into acc[2*hw].
   (def- ws-det-acc-w! ((ws &i64-vec) (acc !i64-vec) (sr i64) (nr i64) (n2 i64) (w i64) (hw i64)
                        (dp i64) (np i64) (srp i64)) -> !i64-vec
     (if (fx>= w hw)
       (let* ((rw (fxshl hw 1))
-             (ph (fxand (fxxor (fxshr dp 1) np) 1))
-             (cur (i64-vec-ref acc rw)))
-        (i64-vec-set acc rw (fxxor cur (fxxor srp ph))))
+             (ph (fxand (fxxor (fxshr dp 1) np) 1)))
+        (i64-vec-set acc rw (u64->i64 (u64-xor (i64-vec-ref acc rw) (fxxor srp ph)))))
       (let* ((ix (fx+ (fx* w n2) sr))
              (x1 (i64-vec-ref ws ix)) (z1 (i64-vec-ref ws (fx+ nr ix)))
              (x2 (i64-vec-ref acc w)) (z2 (i64-vec-ref acc (fx+ hw w)))
@@ -942,7 +906,7 @@
     (if (fx>= oi mend)
       (values ws rb outs rng)
       (let* ((a (to-fx (qcliffordop-q0 (vec-ref ops oi))))
-             (aw (fxshr a 6)) (ab (fxand a 63)) (abit (u64-shl 1 ab))
+             (aw (fxshr a 6)) (ab (fxand a 63))
              (n2 (fxshl n 1)) (rw (fxshl hw 1)) (aoff (fx* aw n2))
              (alo (fxshl nr 1)) (ahi (fx+ alo n2))
              (p (ws-find-piv ws aoff n n2 ab)))
@@ -953,7 +917,7 @@
             (exec-ws-meas-loop! ops (fx+ oi 1) mend ws rb rmask pb1 n hw nr
                                 (i64-vec-set outs out-idx out) (fx+ out-idx 1) rng))
           (let* ((drow (fx- p n)) (p1 (fx+ p 1)) (rp (i64-vec-ref rb p))
-                 (nabit (u64- 0 abit))
+                 (abit (u64-shl 1 ab)) (nabit (u64- 0 abit))
                  (a-lo (to-fx (u64-and abit 4294967295))) (a-hi (to-fx (u64-shr abit 32)))
                  (n-lo (to-fx (u64-and nabit 4294967295))) (n-hi (to-fx (u64-shr nabit 32)))
                  ((pb1 !i64-vec) (ws-load-pivot! ws pbuf p nr n2 0 hw))
@@ -965,7 +929,7 @@
                  ((w2b !i64-vec) (if (fx< p1 n2) (ws-fold-hi! w2 alo ahi p1 n2) w2))
                  ((rb2 !i64-vec) (if (fx< p1 n2) (ws-fold-lo! rb w2b m3 alo ahi rp p1 n2) rb))
                  ((w3 !i64-vec) (ws-finish-both! w2b pb1 p drow nr n2 0 hw))
-                 ((w4 !i64-vec) (i64-vec-set w3 (fx+ nr (fx+ aoff p)) (u64->i64 abit)))
+                 ((w4 !i64-vec) (i64-vec-set w3 (fx+ nr (fx+ aoff p)) (u64->i64 (u64-shl 1 ab))))
                  (nrng (sv/q-prng-step rng)) (out (fxand (sv/q-mix32 nrng) 1))
                  ((rb3 !i64-vec) (i64-vec-set rb2 p out)))
             (exec-ws-meas-loop! ops (fx+ oi 1) mend w4 rb3 m3 pb1 n hw nr
@@ -987,7 +951,7 @@
                ((rv1 !i64-vec) (pack-r-bits! rbf rv hw rw)))
           (values xz2 rv1 outs1 rng1)))))
 
-  ;; Collects nonzero word indices of sel[0..hw) into reusable nz-idx[0..nnz), storing nnz at nz-idx[hw].
+  ;; @opt-hot Collects nonzero word indices of sel[0..hw) into reusable nz-idx[0..nnz), storing nnz at nz-idx[hw].
   (def- det-count-nz! ((sel &i64-vec) (w i64) (hw i64) (nz-idx !i64-vec) (cnt i64)) -> !i64-vec
     (cond
       ((fx>= w hw) (i64-vec-set nz-idx hw cnt))
@@ -1085,6 +1049,8 @@
                   (let* ((cnts0 (fxor (fxshl n 15) (fxor (fxshl (fxshl n 1) 30) (fxshl (fx* 3 n) 45))))
                          (fast512 (and (fx= n 512) (fx= rw 16)))
                          (lhb (fx+ xend nr))
+                         ((mw1 !i64-vec) (i64-vec-set (i64-vec-set mw kw (u64->i64 (u64-or mkw pbit)))
+                                                      sw (u64->i64 (u64-or msw pbit))))
                          ((xz1 !i64-vec) (if fast512
                                            (piv-cls64-rw16! xz xbase xend kw pb cnts0 n)
                                            (piv-cls64-gen! xz xbase xend nr rw kw sw pb cnts0 n)))
@@ -1092,8 +1058,6 @@
                          (bxy (i64-vec-ref xz1 c0)) (exy (i64-vec-ref xz1 (fx+ c0 1)))
                          (bx (i64-vec-ref xz1 (fx+ c0 2))) (ex (i64-vec-ref xz1 (fx+ c0 3)))
                          (bz (i64-vec-ref xz1 (fx+ c0 4))) (ez (i64-vec-ref xz1 (fx+ c0 5)))
-                         ((mw1 !i64-vec) (i64-vec-set (i64-vec-set mw kw (u64->i64 (u64-or mkw pbit)))
-                                                      sw (u64->i64 (u64-or msw pbit))))
                          ((xz2 !i64-vec) (rm-fused-all! xz1 mw1 bxy exy bx ex bz ez fast512 nr lhb rw))
                          ((mw2 !i64-vec) (i64-vec-set (i64-vec-set mw1 kw (u64->i64 mkw)) sw (u64->i64 msw)))
                          ((rv1 !i64-vec) (col64-apply-r! rv mw2 xz2 (fx+ lhb rw) rpm 0 rw))
@@ -1270,24 +1234,6 @@
                    (else 0))))
         (col60-op-r! xc zc (i64-vec-set rv w (fxxor r fl)) k c0 c1 w1 rw))))
 
-  ;; XORs one 60-bit column span into destination column span.
-  (def- col60-xor-span! ((src &i64-vec) (sb i64) (dst !i64-vec) (db i64) (w i64) (rw i64)) -> !i64-vec
-    (if (fx>= w rw) dst
-      (let ((w1 (fx+ w 1)) (v (fxxor (to-fx (i64-vec-ref dst (fx+ db w))) (to-fx (i64-vec-ref src (fx+ sb w))))))
-        (col60-xor-span! src sb (i64-vec-set dst (fx+ db w) v) db w1 rw))))
-
-  ;; XORs two columns within the same 60-bit tableau plane vector.
-  (def- col60-xor-same! ((v !i64-vec) (sb i64) (db i64) (w i64) (rw i64)) -> !i64-vec
-    (if (fx>= w rw) v
-      (let ((w1 (fx+ w 1)) (nv (fxxor (to-fx (i64-vec-ref v (fx+ db w))) (to-fx (i64-vec-ref v (fx+ sb w))))))
-        (col60-xor-same! (i64-vec-set v (fx+ db w) nv) sb db w1 rw))))
-
-  ;; Swaps two columns within the same 60-bit tableau plane vector.
-  (def- col60-swap-same! ((v !i64-vec) (c0 i64) (c1 i64) (w i64) (rw i64)) -> !i64-vec
-    (if (fx>= w rw) v
-      (let* ((i0 (fx+ c0 w)) (i1 (fx+ c1 w)) (a (to-fx (i64-vec-ref v i0))) (b (to-fx (i64-vec-ref v i1))) (w1 (fx+ w 1)))
-        (col60-swap-same! (i64-vec-set (i64-vec-set v i0 b) i1 a) c0 c1 w1 rw))))
-
   ;; Executes Clifford operations directly on the 60-bit column-major tableau (canonical r[0..hw)=0, updating only stabilizers hw..rw).
   (def- col60-exec-ops! ((ops (vec QCliffordOp)) (oi i64) (nops i64) (hw i64) (rw i64)
                          (xc !i64-vec) (zc !i64-vec) (rv !i64-vec) (tmp !i64-vec)) -> (values i64-vec i64-vec i64-vec)
@@ -1300,25 +1246,25 @@
         (case k
           ((x y z) (col60-exec-ops! ops oi1 nops hw rw xc zc rv1 tmp))
           ((s sdg)
-           (let (((zc1 !i64-vec) (col60-xor-span! xc c0 zc c0 0 rw)))
+           (let (((zc1 !i64-vec) (xor-u64-cross! xc c0 zc c0 0 rw)))
              (col60-exec-ops! ops oi1 nops hw rw xc zc1 rv1 tmp)))
           ((cnot)
-           (let* (((zc1 !i64-vec) (col60-xor-same! zc c1 c0 0 rw))
-                  ((xc1 !i64-vec) (col60-xor-same! xc c0 c1 0 rw)))
+           (let* (((zc1 !i64-vec) (xor-u64-same! zc c1 c0 0 rw))
+                  ((xc1 !i64-vec) (xor-u64-same! xc c0 c1 0 rw)))
              (col60-exec-ops! ops oi1 nops hw rw xc1 zc1 rv1 tmp)))
           ((cz)
-           (let* (((zc1 !i64-vec) (col60-xor-span! xc c1 zc c0 0 rw))
-                  ((zc2 !i64-vec) (col60-xor-span! xc c0 zc1 c1 0 rw)))
+           (let* (((zc1 !i64-vec) (xor-u64-cross! xc c1 zc c0 0 rw))
+                  ((zc2 !i64-vec) (xor-u64-cross! xc c0 zc1 c1 0 rw)))
              (col60-exec-ops! ops oi1 nops hw rw xc zc2 rv1 tmp)))
           ((h)
-           (let* (((t1 !i64-vec) (copy-i64-span! xc c0 tmp 0 0 rw))
-                  ((xc1 !i64-vec) (copy-i64-span! zc c0 xc c0 0 rw))
-                  ((zc1 !i64-vec) (copy-i64-span! t1 0 zc c0 0 rw)))
+           (let* (((t1 !i64-vec) (copy-u64-span! xc c0 tmp 0 0 rw))
+                  ((xc1 !i64-vec) (copy-u64-span! zc c0 xc c0 0 rw))
+                  ((zc1 !i64-vec) (copy-u64-span! t1 0 zc c0 0 rw)))
              (col60-exec-ops! ops oi1 nops hw rw xc1 zc1 rv1 t1)))
-          (else (col60-exec-ops! ops oi1 nops hw rw (col60-swap-same! xc c0 c1 0 rw)
-                                 (col60-swap-same! zc c0 c1 0 rw) rv1 tmp))))))
+          (else (col60-exec-ops! ops oi1 nops hw rw (swap-u64-same! xc c0 c1 0 rw)
+                                 (swap-u64-same! zc c0 c1 0 rw) rv1 tmp))))))
 
-  ;; Direct 60-bit column-major 1-op random Z-measurement (zero transpose, zero 60<->64 repack, O(1) Wasm32 stack!).
+  ;; @opt-hot Direct 60-bit column-major 1-op random Z-measurement (zero transpose, zero 60<->64 repack, O(1) Wasm32 stack!).
   (def- col60-mrand-r-words! ((oxc &i64-vec) (ozc &i64-vec) (msk &i64-vec) (lh !i64-vec)
                               (cb i64) (w i64) (rw i64) (px bool) (pz bool)) -> !i64-vec
     (if (fx>= w rw) lh
@@ -1344,12 +1290,12 @@
         (col60-mrand-r-cols! oxc ozc msk (if (or px pz) (col60-mrand-r-words! oxc ozc msk lh cb hw rw px pz) lh)
                              j1 n hw rw sw pbit))))
 
-  ;; Applies accumulated random-measurement phase flips to 60-bit phase vector rv.
+  ;; @opt-hot Applies accumulated random-measurement phase flips to 60-bit phase vector rv.
   (def- col60-mrand-apply-r! ((rv !i64-vec) (msk &i64-vec) (lh &i64-vec) (w i64) (rw i64) (rpm i64)) -> !i64-vec
     (if (fx>= w rw) rv
-      (let* ((mw (to-fx (i64-vec-ref msk w))) (w1 (fx+ w 1))
-             (nv (fxxor (to-fx (i64-vec-ref rv w)) (fxand mw (fxxor (to-fx (i64-vec-ref lh (fx+ rw w))) rpm)))))
-        (col60-mrand-apply-r! (i64-vec-set rv w nv) msk lh w1 rw rpm))))
+      (let* ((mw (i64-vec-ref msk w)) (w1 (fx+ w 1))
+             (nv (u64-xor (i64-vec-ref rv w) (u64-and mw (u64-xor (i64-vec-ref lh (fx+ rw w)) rpm)))))
+        (col60-mrand-apply-r! (i64-vec-set rv w (u64->i64 nv)) msk lh w1 rw rpm))))
 
   ;; XORs the pivot row into masked rows across one 60-bit tableau plane.
   (def- col60-mrand-plane! ((src &i64-vec) (msk &i64-vec) (dst !i64-vec) (j i64) (n i64) (rw i64)
@@ -1360,7 +1306,7 @@
              (dk (fxor (fxand (to-fx (i64-vec-ref dst (fx+ cb kw))) invp) (if pv pbit 0)))
              (ds (fxand (to-fx (i64-vec-ref dst (fx+ cb sw))) invp))
              ((d1 !i64-vec) (i64-vec-set (i64-vec-set dst (fx+ cb kw) dk) (fx+ cb sw) ds)))
-        (col60-mrand-plane! src msk (if pv (col60-xor-span! msk 0 d1 cb 0 rw) d1) j1 n rw kw sw pbit invp))))
+        (col60-mrand-plane! src msk (if pv (xor-u64-cross! msk 0 d1 cb 0 rw) d1) j1 n rw kw sw pbit invp))))
 
   ;; Performs a single random Z-basis measurement on the 60-bit tableau.
   (def- col60-meas-rand-1op ((tab StabilizerTableau) (qi i64) (kw i64) (pb i64) (seed i64)
@@ -1368,24 +1314,24 @@
     (let* ((oxc (stabilizertableau-xcol tab)) (ozc (stabilizertableau-zcol tab)) (orv (stabilizertableau-r tab))
            (sw (fx+ hw kw)) (pbit (fxshl 1 pb)) (invp (fxxor 1152921504606846975 pbit))
            (qcb (fx* qi rw)) (nrng (sv/q-prng-step seed)) (outcome (fxand (sv/q-mix32 nrng) 1))
-           (rp-nz (not (fx= (fxand (to-fx (i64-vec-ref orv sw)) pbit) 0)))
+           (rp-nz (not (u64= (u64-and (i64-vec-ref orv sw) pbit) 0)))
            (rpm (if rp-nz 1152921504606846975 0))
-           ((m0 !i64-vec) (copy-i64-span! oxc qcb (i64-vec-make rw 0) 0 0 rw))
-           (mkw (fxand (to-fx (i64-vec-ref m0 kw)) invp))
-           (msw (fxand (to-fx (i64-vec-ref m0 sw)) invp))
-           (msk (i64-vec-set (i64-vec-set m0 kw mkw) sw msw))
+           ((m0 !i64-vec) (copy-u64-span! oxc qcb (i64-vec-make rw 0) 0 0 rw))
+           (mkw (u64-and (i64-vec-ref m0 kw) invp))
+           (msw (u64-and (i64-vec-ref m0 sw) invp))
+           (msk (i64-vec-set (i64-vec-set m0 kw (u64->i64 mkw)) sw (u64->i64 msw)))
            (lh (col60-mrand-r-cols! oxc ozc msk (i64-vec-make (fxshl rw 1) 0) 0 n hw rw sw pbit))
-           ((rv1 !i64-vec) (col60-mrand-apply-r! (copy-i64-span! orv hw (i64-vec-make rw 0) hw 0 hw) msk lh hw rw rpm))
-           (dsr (fxor (fxand (to-fx (i64-vec-ref rv1 sw)) invp) (if (fx= outcome 1) pbit 0)))
-           (nrv (i64-vec-set rv1 sw dsr))
-           (nxc (col60-mrand-plane! oxc msk (copy-i64-span! oxc 0 (i64-vec-make nr 0) 0 0 nr) 0 n rw kw sw pbit invp))
-           ((zc1 !i64-vec) (col60-mrand-plane! ozc msk (copy-i64-span! ozc 0 (i64-vec-make nr 0) 0 0 nr) 0 n rw kw sw pbit invp))
-           (zsw (fx+ qcb sw)) (zswv (fxor (to-fx (i64-vec-ref zc1 zsw)) pbit))
-           (nzc (i64-vec-set zc1 zsw zswv)))
+           ((rv1 !i64-vec) (col60-mrand-apply-r! (copy-u64-span! orv hw (i64-vec-make rw 0) hw 0 hw) msk lh hw rw rpm))
+           (dsr (u64-or (u64-and (i64-vec-ref rv1 sw) invp) (if (fx= outcome 1) pbit 0)))
+           (nrv (i64-vec-set rv1 sw (u64->i64 dsr)))
+           (nxc (col60-mrand-plane! oxc msk (copy-u64-span! oxc 0 (i64-vec-make nr 0) 0 0 nr) 0 n rw kw sw pbit invp))
+           ((zc1 !i64-vec) (col60-mrand-plane! ozc msk (copy-u64-span! ozc 0 (i64-vec-make nr 0) 0 0 nr) 0 n rw kw sw pbit invp))
+           (zsw (fx+ qcb sw)) (zswv (u64-or (i64-vec-ref zc1 zsw) pbit))
+           (nzc (i64-vec-set zc1 zsw (u64->i64 zswv))))
       (make-qstabcircuitresult (make-stabilizertableau n hw nxc nzc nrv (stabilizertableau-limits tab))
                                (i64-vec-make 1 outcome))))
 
-  ;; Repacks one 60-bit half src[sb..sb+hw60) into contiguous 64-bit half dst[db..db+hw64) via zero-idiv incremental (s, off).
+  ;; @opt-hot Repacks one 60-bit half src[sb..sb+hw60) into contiguous 64-bit half dst[db..db+hw64) via zero-idiv incremental (s, off).
   (def- repack-60-to-64! ((src &i64-vec) (sb i64) (hw60 i64) (dst !i64-vec) (db i64)
                            (w i64) (hw64 i64) (s i64) (off i64)) -> !i64-vec
     (if (fx>= w hw64)
@@ -1398,7 +1344,7 @@
              (ns (fx+ s (if wrap 2 1))) (noff (if wrap (fx- off4 60) off4)))
         (repack-60-to-64! src sb hw60 (if (u64= v 0) dst (i64-vec-set dst (fx+ db w) (u64->i64 v))) db (fx+ w 1) hw64 ns noff))))
 
-  ;; Repacks one 64-bit half src[sb..sb+hw64) into contiguous 60-bit half dst[db..db+hw60).
+  ;; @opt-hot Repacks one 64-bit half src[sb..sb+hw64) into contiguous 60-bit half dst[db..db+hw60).
   (def- repack-64-to-60! ((src &i64-vec) (sb i64) (hw64 i64) (dst !i64-vec) (db i64) (w i64) (hw60 i64)) -> !i64-vec
     (if (fx>= w hw60)
       dst
@@ -1458,9 +1404,9 @@
                  ((fx< nmeas 0) (r/Err "qstab: invalid Clifford operation in circuit"))
                  ((fx= nops 0) (r/Ok (make-qstabcircuitresult tab (i64-vec-make 0 0))))
                  ((and (fx= nmeas 0) (fx<= nops 8))
-                  (let* (((xc0 !i64-vec) (copy-i64-span! (stabilizertableau-xcol tab) 0 (i64-vec-make nr60 0) 0 0 nr60))
-                         ((zc0 !i64-vec) (copy-i64-span! (stabilizertableau-zcol tab) 0 (i64-vec-make nr60 0) 0 0 nr60))
-                         ((rv0 !i64-vec) (copy-i64-span! (stabilizertableau-r tab) hw60 (i64-vec-make rw60 0) hw60 0 hw60)))
+                  (let* (((xc0 !i64-vec) (copy-u64-span! (stabilizertableau-xcol tab) 0 (i64-vec-make nr60 0) 0 0 nr60))
+                         ((zc0 !i64-vec) (copy-u64-span! (stabilizertableau-zcol tab) 0 (i64-vec-make nr60 0) 0 0 nr60))
+                         ((rv0 !i64-vec) (copy-u64-span! (stabilizertableau-r tab) hw60 (i64-vec-make rw60 0) hw60 0 hw60)))
                     (bind ((nxc i64-vec) (nzc i64-vec) (nrv i64-vec))
                       (col60-exec-ops! ops 0 nops hw60 rw60 xc0 zc0 rv0 (i64-vec-make rw60 0))
                       (r/Ok (make-qstabcircuitresult (make-stabilizertableau n hw60 nxc nzc nrv lim) (i64-vec-make 0 0))))))
@@ -1580,14 +1526,6 @@
                         (sgn (det-product-sign xc zc rv sel n hw rw 0)))
                    (r/Ok (if (fx= sgn 0) 1 -1)))))))))))
 
-  ;; XORs src[base..base+rw) into dst[0..rw) in place.
-  (def- xor-col-into! ((src i64-vec) (base i64) (dst !i64-vec) (w i64) (rw i64)) -> !i64-vec
-    (if (fx>= w rw)
-      dst
-      (let ((cur (to-fx (i64-vec-ref dst w))))
-        (xor-col-into! src base (i64-vec-set dst w (fxxor cur (to-fx (i64-vec-ref src (fx+ base w)))))
-                       (fx+ w 1) rw))))
-
   ;; Builds symplectic commutation bitmask comm[0..rw) and Y-count wp for Pauli string P over 'I','X','Y','Z'.
   (def- pauli-comm-loop! ((p str) (j i64) (n i64) (rw i64) (xc i64-vec) (zc i64-vec)
                           (comm !i64-vec) (wp i64)) -> (r/Result (pair i64-vec i64) str)
@@ -1596,11 +1534,11 @@
       (let ((b (byte p j)) (cb (fx* j rw)))
         (cond
           ((fx= b 73) (pauli-comm-loop! p (fx+ j 1) n rw xc zc comm wp))
-          ((fx= b 88) (pauli-comm-loop! p (fx+ j 1) n rw xc zc (xor-col-into! zc cb comm 0 rw) wp))
-          ((fx= b 90) (pauli-comm-loop! p (fx+ j 1) n rw xc zc (xor-col-into! xc cb comm 0 rw) wp))
+          ((fx= b 88) (pauli-comm-loop! p (fx+ j 1) n rw xc zc (xor-u64-cross! zc cb comm 0 0 rw) wp))
+          ((fx= b 90) (pauli-comm-loop! p (fx+ j 1) n rw xc zc (xor-u64-cross! xc cb comm 0 0 rw) wp))
           ((fx= b 89)
-           (let (((c1 !i64-vec) (xor-col-into! zc cb comm 0 rw)))
-             (pauli-comm-loop! p (fx+ j 1) n rw xc zc (xor-col-into! xc cb c1 0 rw) (fx+ wp 1))))
+           (let (((c1 !i64-vec) (xor-u64-cross! zc cb comm 0 0 rw)))
+             (pauli-comm-loop! p (fx+ j 1) n rw xc zc (xor-u64-cross! xc cb c1 0 0 rw) (fx+ wp 1))))
           (t (r/Err "qstab: invalid Pauli character (expected I, X, Y, or Z)"))))))
 
   ;; Returns t iff every stabilizer word comm[hw..rw) is zero (P commutes with all stabilizers).

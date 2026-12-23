@@ -267,7 +267,7 @@
         ((and (fx= nl 2) (fx= nr 2) (not (fx= s0 p0)) (not (fx= s0 p1)) (not (fx= s1 p0)) (not (fx= s1 p1)))
          (fxor s0 (fxor (fxshl s1 7) (fxor (fxshl p0 14) (fxor (fxshl p1 21) (fxor (fxshl (fxand mode 1) 28) 536870912))))))
         (t -1))
-      (let ((lv (i64-vec-ref l (fx+ o s))) (rv (i64-vec-ref r0 (fx+ o s))))
+      (let ((lv (fx+ (i64-vec-ref l (fx+ o s)) 0)) (rv (fx+ (i64-vec-ref r0 (fx+ o s)) 0)))
         (cond
           ((and (fx= lv 0) (fx= rv 0)) (fast-row-code l r0 o (fx+ s 1) n mode nl nr s0 s1 p0 p1))
           ((or (fx> lv 1) (fx> rv 1) (and (fx= lv 1) (fx= rv 1))) -1)
@@ -282,7 +282,7 @@
              ((fx= nr 1) (fast-row-code l r0 o (fx+ s 1) n mode nl 2 s0 s1 p0 s))
              (t -1)))))))
 
-  ;; Try packing all m reactions into single-source fast-rxn codes; returns empty i32-vec if any reaction needs general CSR.
+  ;; @opt-hot Try packing all m reactions into single-source fast-rxn codes; returns empty i32-vec if any reaction needs general CSR.
   (def- try-pack-fast! ((l &i64-vec) (r0 &i64-vec) (modes &i64-vec) (n i64) (j i64) (m i64) (out !i32-vec)) -> i32-vec
     (if (fx>= j m) out
       (let ((mode (i64-vec-ref modes j)))
@@ -615,46 +615,62 @@
   ;; Absolute value helper for overflow-safe Troe broadening scaling.
   (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) (fraw x)))
 
-  ;; Return Troe log(F) and its derivative in ln(Pr), scaling large (u, v) so d*d never overflows to NaN.
-  (def- broadening ((fc f64) (lp f64) (troe bool)) -> (pair f64 f64)
-    (cond ((not troe) (cons 0.0 0.0))
-      ((not (fin? lp)) (cons (f64* fc 0.01922322479335975) 0.0))
+  ;; Return Troe log(F) (want-slope=nil) or its ln(Pr) derivative (want-slope=t) as an unboxed f64 ro-fn (zero pair allocation).
+  (def- broadening-at ((fc f64) (lp f64) (troe bool) (want-slope bool)) -> f64
+    (cond ((not troe) 0.0)
+      ((not (fin? lp)) (if want-slope 0.0 (f64* fc 0.01922322479335975)))
       (t (let* ((b (f64/ fc 2.302585092994046)) (n (f64- 0.75 (f64* 1.27 b)))
                 (u (f64+ (f64/ lp 2.302585092994046) (f64- -0.4 (f64* 0.67 b))))
                 (v (f64- n (f64* 0.14 u))) (au (absf u)) (av (absf v))
                 (sc (if (f64> au av) au av)))
            (cond
-             ((not (fin? sc)) (cons (f64/ -1.0 0.0) 0.0))
+             ((not (fin? sc)) (if want-slope 0.0 (f64/ -1.0 0.0)))
              ((f64< sc 1.0e70)
-              (let* ((uu (f64* u u)) (vv (f64* v v)) (d (f64+ uu vv))
-                     (slope (f64/ (f64* (f64* -2.0 (f64* b n)) (f64* u v)) (f64* d d))))
-                (cons (f64* fc (f64/ vv d)) slope)))
+              (let* ((uu (f64* u u)) (vv (f64* v v)) (d (f64+ uu vv)))
+                (if want-slope
+                  (f64/ (f64* (f64* -2.0 (f64* b n)) (f64* u v)) (f64* d d))
+                  (f64* fc (f64/ vv d)))))
              (t
-              (let* ((uh (f64/ u sc)) (vh (f64/ v sc)) (dh (f64+ (f64* uh uh) (f64* vh vh)))
-                     (slope (f64/ (f64* (f64* -2.0 (f64* (f64/ b sc) (f64/ n sc))) (f64* uh vh)) (f64* dh dh))))
-                (cons (f64* fc (f64/ (f64* vh vh) dh)) slope))))))))
+              (let* ((uh (f64/ u sc)) (vh (f64/ v sc)) (dh (f64+ (f64* uh uh) (f64* vh vh))))
+                (if want-slope
+                  (f64/ (f64* (f64* -2.0 (f64* (f64/ b sc) (f64/ n sc))) (f64* uh vh)) (f64* dh dh))
+                  (f64* fc (f64/ (f64* vh vh) dh))))))))))
 
-  ;; Return (values keff slope) without allocating any (cons ...) pairs for Troe/Lindemann falloff.
-  (def- falloff-vals ((hi f64) (lo f64) (fc f64) (troe bool) (cm f64)) -> (values f64 f64)
+  ;; Return unboxed keff for Troe/Lindemann falloff (pure ro-fn, zero pair/mv allocation).
+  (def- falloff-keff ((hi f64) (lo f64) (fc f64) (troe bool) (cm f64)) -> f64
+    (if (not (f64> cm 0.0)) 0.0
+      (let* ((lp (f64- (f64+ (m/log lo) (m/log cm)) (m/log hi)))
+             (high (f64> lp 0.0)) (u (m/exp (if high (f64- 0.0 lp) lp))) (d (f64+ 1.0 u))
+             (l (f64/ 1.0 d)) (lf (broadening-at (fraw fc) lp troe nil)))
+        (if (or (not troe) (not (f64< lf -708.0)))
+          (f64* (if troe (m/exp lf) 1.0) (if high (f64* hi l) (f64* (f64* lo cm) l)))
+          (let ((lbase (if high (f64+ (m/log hi) (m/log l)) (f64+ (m/log lo) (f64+ (m/log cm) (m/log l))))))
+            (m/exp (f64+ lbase lf)))))))
+
+  ;; Compute both keff and slope in one pass for Troe/Lindemann falloff and scatter directly into jac (zero cons, zero _rmv, 1x m/log+m/exp).
+  (def- falloff-jac! ((model Mechanism) (x &f64-vec) (j i64) (n i64) (hi f64) (lo f64) (fc f64)
+                      (troe bool) (cm f64) (net f64) (rev f64) (jac !f64-vec)) -> !f64-vec
     (if (not (f64> cm 0.0))
-      (values 0.0
-        (if (f64= cm 0.0)
-          (if (not troe) (fraw lo)
-            (let ((lf0 (f64* fc 0.01922322479335975)))
-              (if (not (f64< lf0 -708.0)) (f64* lo (m/exp lf0)) (m/exp (f64+ (m/log lo) lf0)))))
-          0.0))
+      (let ((sl (if (f64= cm 0.0)
+                  (if (not troe) (fraw lo)
+                    (let ((lf0 (f64* fc 0.01922322479335975)))
+                      (if (not (f64< lf0 -708.0)) (f64* lo (m/exp lf0)) (m/exp (f64+ (m/log lo) lf0)))))
+                  0.0)))
+        (jac-reaction! model x j n 0.0 sl (if (f64= sl 0.0) 0.0 (fraw net)) (fraw rev) jac))
       (let* ((lp (f64- (f64+ (m/log lo) (m/log cm)) (m/log hi)))
              (high (f64> lp 0.0)) (u (m/exp (if high (f64- 0.0 lp) lp))) (d (f64+ 1.0 u))
              (l (f64/ 1.0 d)) (s (f64/ u d)) (q (if high s l))
-             (b (broadening fc lp troe)) (lf (car b)) (slope (cdr b)))
+             (lf (broadening-at (fraw fc) lp troe nil))
+             (sl0 (broadening-at (fraw fc) lp troe t)))
         (if (or (not troe) (not (f64< lf -708.0)))
-          (let ((f (if troe (m/exp lf) 1.0)))
-            (values (f64* f (if high (f64* hi l) (f64* (f64* lo cm) l)))
-                    (f64* (f64* (f64* lo q) f) (f64+ q slope))))
+          (let* ((f (if troe (m/exp lf) 1.0))
+                 (keff (f64* f (if high (f64* hi l) (f64* (f64* lo cm) l))))
+                 (dk (f64* (f64* (f64* lo q) f) (f64+ q sl0))))
+            (jac-reaction! model x j n keff dk (if (f64= dk 0.0) 0.0 (fraw net)) (fraw rev) jac))
           (let* ((lbase (if high (f64+ (m/log hi) (m/log l)) (f64+ (m/log lo) (f64+ (m/log cm) (m/log l)))))
                  (keff (m/exp (f64+ lbase lf)))
-                 (dk (f64* (m/exp (f64+ (m/log lo) (f64+ (m/log q) lf))) (f64+ q slope))))
-            (values keff dk))))))
+                 (dk (f64* (m/exp (f64+ (m/log lo) (f64+ (m/log q) lf))) (f64+ q sl0))))
+            (jac-reaction! model x j n keff dk (if (f64= dk 0.0) 0.0 (fraw net)) (fraw rev) jac))))))
 
   ;; Multiply left-to-right to make concentration powers target-independent.
   (def- mul-power ((x f64) (k i64) (prod f64)) -> f64
@@ -714,14 +730,14 @@
              (sparse-deriv-loop x pe i0 i1 di (fraw p)))))
         (t (sparse-deriv-loop x pe i0 i1 di (fraw p))))))
 
-  ;; Scatter net production w into prod[row] for each sparse nonzero entry nu-sv[i..end).
+  ;; @opt-hot Scatter net production w into prod[row] for each sparse nonzero entry nu-sv[i..end).
   (def- scatter-prod! ((nu-sv &i32-vec) (i i64) (end i64) (w f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i end) out
       (let* ((e (i32-vec-ref nu-sv i)) (row (fxshr e 8)) (nu (fx- (fxand e 255) 8)))
         (scatter-prod! nu-sv (fx+ i 1) end (fraw w)
           (f64-vec-set out row (f64+ (lane out row) (f64* (f64 nu) w)))))))
 
-  ;; Scatter Jacobian column contribution val into jac[row*n + col] for sparse nu-sv[i..end).
+  ;; @opt-hot Scatter Jacobian column contribution val into jac[row*n + col] for sparse nu-sv[i..end).
   (def- scatter-jac! ((nu-sv &i32-vec) (i i64) (end i64) (n i64) (col i64) (val f64) (out !f64-vec)) -> !f64-vec
     (if (fx>= i end) out
       (let* ((e (i32-vec-ref nu-sv i)) (row (fxshr e 8)) (nu (fx- (fxand e 255) 8))
@@ -842,107 +858,117 @@
          (jac-elem-rev! x (mechanism-l-pe model) (mechanism-r-pe model) (mechanism-nu-sv model)
            l0 l1 l0 r0 r1 r0 u0 u1 n (fraw k) (fraw rev) jac)))))
 
-  ;; Compute (k_eff, slope, rev, lt, lnstd, ok?) for reaction j (supports both fast-rxn and general CSR).
-  (def- eval-rxn-coeffs ((model Mechanism) (g &f64-vec) (x &f64-vec) (j i64) (n i64)
-                         (temp f64) (lt f64) (rt f64) (lnstd f64)) -> (values f64 f64 f64 f64 f64 bool)
-    (let* ((a (lane (mechanism-a-vec model) j))
-           (beta (lane (mechanism-beta-vec model) j))
-           (ea (lane (mechanism-ea-vec model) j))
-           (lt1 (if (or (fin? lt) (f64= beta 0.0)) (fraw lt) (m/log temp)))
-           (hi (arr-rate-in a beta ea lt1 rt))
-           (fr (mechanism-fast-rxn model)))
+  ;; Compute unboxed reverse factor rev >= 0.0 for reaction j, or -1.0 sentinel if invalid (pure ro-fn).
+  (def- eval-rxn-rev ((model Mechanism) (g &f64-vec) (j i64) (ls f64)) -> f64
+    (let ((fr (mechanism-fast-rxn model)))
       (if (fx> (i32-vec-len fr) 0)
-        (let* ((code (i32-vec-ref fr j))
-               (rev-bit (fxand (fxshr code 28) 1))
-               (rev (if (fx= rev-bit 0) 0.0 (m/exp (fast-dg code g)))))
-          (if (and (fin? hi) (fin? rev) (or (fx= rev-bit 0) (f64> rev 0.0)))
-            (values hi 0.0 rev lt1 (fraw lnstd) t)
-            (values 0.0 0.0 0.0 lt1 (fraw lnstd) nil)))
+        (let* ((code (i32-vec-ref fr j)) (rev-bit (fxand (fxshr code 28) 1)))
+          (if (fx= rev-bit 0) 0.0
+            (let ((rev (m/exp (fast-dg code g))))
+              (if (and (fin? rev) (f64> rev 0.0)) rev -1.0))))
         (let* ((rxn (mechanism-rxn model)) (o (fx* 10 j)) (mode (i32-vec-ref rxn o))
-               (rev-bit (fxand mode 1)) (dnj (i32-vec-ref rxn (fx+ o 7)))
-               (ls1 (if (or (fx= rev-bit 0) (fx= dnj 0) (fin? lnstd)) (fraw lnstd)
-                      (f64- 11.512925464970229 (m/log rt))))
-               (rev (if (fx= rev-bit 0) 0.0
-                      (let ((dg (sparse-dg (mechanism-nu-sv model) g (i32-vec-ref rxn (fx+ o 5))
-                                  (i32-vec-ref rxn (fx+ o 6)) 0.0)))
-                        (m/exp (if (fx= dnj 0) dg (f64- dg (f64* (f64 dnj) ls1))))))))
-          (cond
-            ((not (and (fin? hi) (fin? rev) (or (fx= rev-bit 0) (f64> rev 0.0))))
-             (values 0.0 0.0 0.0 lt1 ls1 nil))
-            ((fx< mode 2) (values hi 0.0 rev lt1 ls1 t))
-            (t
-             (let ((cm (collider (mechanism-eff model) x (i32-vec-ref rxn (fx+ o 8)) 0 n 0.0)))
-               (cond
-                 ((fx< mode 4)
-                  (if (fin? cm) (values (f64* hi cm) hi rev lt1 ls1 t) (values cm cm rev lt1 ls1 t)))
-                 (t
-                  (let* ((pext (mechanism-p-ext model)) (pi (i32-vec-ref rxn (fx+ o 9)))
-                         (bl (lane pext (fx+ pi 1)))
-                         (lt2 (if (or (fin? lt1) (f64= bl 0.0)) lt1 (m/log temp)))
-                         (lo (arr-rate-in (lane pext pi) bl (lane pext (fx+ pi 2)) lt2 rt))
-                         (fc (if (fx< mode 6) 0.0 (log-center-at pext (fx+ pi 3) (fraw temp)))))
-                    (cond
-                      ((not (and (fin? lo) (fin? fc) (f64> hi 0.0) (f64> lo 0.0)))
-                       (values 0.0 0.0 0.0 lt2 ls1 nil))
-                      ((not (fin? cm)) (values cm cm rev lt2 ls1 t))
-                      (t (bind (keff slope) (falloff-vals hi lo fc (fx>= mode 6) cm)
-                           (values keff slope rev lt2 ls1 t))))))))))))))
+               (rev-bit (fxand mode 1)))
+          (if (fx= rev-bit 0) 0.0
+            (let* ((dnj (i32-vec-ref rxn (fx+ o 7)))
+                   (dg (sparse-dg (mechanism-nu-sv model) g (i32-vec-ref rxn (fx+ o 5))
+                         (i32-vec-ref rxn (fx+ o 6)) 0.0))
+                   (rev (m/exp (if (fx= dnj 0) dg (f64- dg (f64* (f64 dnj) ls))))))
+              (if (and (fin? rev) (f64> rev 0.0)) rev -1.0)))))))
 
-  ;; Single-pass evaluation of rate constants (kf, kr) pairs with zero intermediate allocations.
+  ;; Compute unboxed keff (>= 0.0 or nonfinite cm, -1.0 on error) for reaction j (pure ro-fn).
+  (def- eval-rxn-keff ((model Mechanism) (x &f64-vec) (j i64) (n i64) (temp f64) (lt f64) (rt f64)) -> f64
+    (let* ((hi (arr-rate-in (lane (mechanism-a-vec model) j) (lane (mechanism-beta-vec model) j)
+                 (lane (mechanism-ea-vec model) j) (fraw lt) (fraw rt)))
+           (fr (mechanism-fast-rxn model)))
+      (cond
+        ((not (fin? hi)) -1.0)
+        ((fx> (i32-vec-len fr) 0) hi)
+        (t
+         (let* ((rxn (mechanism-rxn model)) (o (fx* 10 j)) (mode (i32-vec-ref rxn o)))
+           (if (fx< mode 2) hi
+             (let ((cm (collider (mechanism-eff model) x (i32-vec-ref rxn (fx+ o 8)) 0 n 0.0)))
+               (if (fx< mode 4) (if (fin? cm) (f64* hi cm) cm)
+                 (let* ((pext (mechanism-p-ext model)) (pi (i32-vec-ref rxn (fx+ o 9)))
+                        (lo (arr-rate-in (lane pext pi) (lane pext (fx+ pi 1)) (lane pext (fx+ pi 2)) (fraw lt) (fraw rt)))
+                        (fc (if (fx< mode 6) 0.0 (log-center-at pext (fx+ pi 3) (fraw temp)))))
+                   (cond
+                     ((not (and (fin? lo) (fin? fc) (f64> hi 0.0) (f64> lo 0.0))) -1.0)
+                     ((not (fin? cm)) cm)
+                     (t (falloff-keff hi lo fc (fx>= mode 6) cm))))))))))))
+
+  ;; @opt-hot Single-pass evaluation of rate constants (kf, kr) pairs with zero intermediate allocations.
   (def- eval-constants! ((model Mechanism) (g &f64-vec) (x &f64-vec) (j i64) (m i64) (n i64)
-                         (temp f64) (lt f64) (rt f64) (lnstd f64) (out !f64-vec)) -> (r/Result f64-vec str)
+                         (temp f64) (lt f64) (rt f64) (ls f64) (out !f64-vec)) -> (r/Result f64-vec str)
     (if (fx>= j m)
       (if (vec-nonneg? out) (r/Ok out) (r/Err "chem: unrepresentable rate constants"))
-      (bind (keff _sl rev lt1 ls1 ok) (eval-rxn-coeffs model g x j n (fraw temp) (fraw lt) (fraw rt) (fraw lnstd))
-        (if (not ok) (r/Err "chem: unrepresentable kinetic coefficient")
+      (let* ((rev (eval-rxn-rev model g j (fraw ls)))
+             (keff (eval-rxn-keff model x j n (fraw temp) (fraw lt) (fraw rt))))
+        (if (or (f64< rev 0.0) (f64< keff 0.0)) (r/Err "chem: unrepresentable kinetic coefficient")
           (let* ((o (fx* j 2)) ((v1 !f64-vec) (f64-vec-set out o keff)))
-            (eval-constants! model g x (fx+ j 1) m n (fraw temp) lt1 (fraw rt) ls1
+            (eval-constants! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
               (f64-vec-set v1 (fx+ o 1) (f64* keff rev))))))))
 
-  ;; Single-pass evaluation of reaction progress rates and species production rates.
+  ;; @opt-hot Single-pass evaluation of reaction progress rates and species production rates.
   (def- eval-prod! ((model Mechanism) (g &f64-vec) (x &f64-vec) (j i64) (m i64) (n i64)
-                    (temp f64) (lt f64) (rt f64) (lnstd f64) (rates !f64-vec) (prod !f64-vec))
+                    (temp f64) (lt f64) (rt f64) (ls f64) (rates !f64-vec) (prod !f64-vec))
     -> (r/Result (pair f64-vec f64-vec) str)
     (if (fx>= j m)
       (if (and (vec-finite? rates) (vec-finite? prod)) (r/Ok (cons rates prod))
         (r/Err "chem: nonfinite production rate"))
-      (bind (keff _sl rev lt1 ls1 ok) (eval-rxn-coeffs model g x j n (fraw temp) (fraw lt) (fraw rt) (fraw lnstd))
-        (if (not ok) (r/Err "chem: unrepresentable kinetic coefficient")
+      (let* ((rev (eval-rxn-rev model g j (fraw ls)))
+             (keff (eval-rxn-keff model x j n (fraw temp) (fraw lt) (fraw rt))))
+        (if (or (f64< rev 0.0) (f64< keff 0.0)) (r/Err "chem: unrepresentable kinetic coefficient")
           (let ((fr (mechanism-fast-rxn model)))
             (if (fx> (i32-vec-len fr) 0)
               (let* ((code (i32-vec-ref fr j)) (w (fast-rate-w code x keff rev)))
-                (eval-prod! model g x (fx+ j 1) m n (fraw temp) lt1 (fraw rt) ls1
+                (eval-prod! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
                   (f64-vec-set rates j w) (fast-prod-scatter! code w prod)))
               (let* ((rxn (mechanism-rxn model)) (o (fx* 10 j))
                      (mf (sparse-mono x (mechanism-l-pe model) (i32-vec-ref rxn (fx+ o 1)) (i32-vec-ref rxn (fx+ o 2)) 1.0))
                      (mr (if (f64= rev 0.0) 0.0
                            (sparse-mono x (mechanism-r-pe model) (i32-vec-ref rxn (fx+ o 3)) (i32-vec-ref rxn (fx+ o 4)) rev)))
                      (w (f64* keff (f64- mf mr))))
-                (eval-prod! model g x (fx+ j 1) m n (fraw temp) lt1 (fraw rt) ls1
+                (eval-prod! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
                   (f64-vec-set rates j w)
                   (scatter-prod! (mechanism-nu-sv model) (i32-vec-ref rxn (fx+ o 5)) (i32-vec-ref rxn (fx+ o 6)) w prod)))))))))
 
-  ;; Single-pass evaluation of the dense analytical species Jacobian.
+  ;; @opt-hot Single-pass evaluation of the dense analytical species Jacobian (1x falloff evaluation per Troe/Lindemann reaction).
   (def- eval-jac! ((model Mechanism) (g &f64-vec) (x &f64-vec) (j i64) (m i64) (n i64)
-                   (temp f64) (lt f64) (rt f64) (lnstd f64) (jac !f64-vec)) -> (r/Result f64-vec str)
+                   (temp f64) (lt f64) (rt f64) (ls f64) (jac !f64-vec)) -> (r/Result f64-vec str)
     (if (fx>= j m)
       (if (vec-finite? jac) (r/Ok jac) (r/Err "chem: nonfinite kinetic Jacobian"))
-      (bind (keff slope rev lt1 ls1 ok) (eval-rxn-coeffs model g x j n (fraw temp) (fraw lt) (fraw rt) (fraw lnstd))
-        (if (not ok) (r/Err "chem: unrepresentable kinetic coefficient")
+      (let* ((rev (eval-rxn-rev model g j (fraw ls)))
+             (hi (arr-rate-in (lane (mechanism-a-vec model) j) (lane (mechanism-beta-vec model) j)
+                   (lane (mechanism-ea-vec model) j) (fraw lt) (fraw rt))))
+        (if (or (f64< rev 0.0) (not (fin? hi))) (r/Err "chem: unrepresentable kinetic coefficient")
           (let ((fr (mechanism-fast-rxn model)))
             (if (fx> (i32-vec-len fr) 0)
-              (eval-jac! model g x (fx+ j 1) m n (fraw temp) lt1 (fraw rt) ls1
-                (fast-jac-scatter! (i32-vec-ref fr j) x n 0 keff rev jac))
-              (let* ((rxn (mechanism-rxn model)) (o (fx* 10 j))
-                     (net (if (f64= slope 0.0) 0.0
-                            (f64- (sparse-mono x (mechanism-l-pe model) (i32-vec-ref rxn (fx+ o 1)) (i32-vec-ref rxn (fx+ o 2)) 1.0)
-                                  (if (f64= rev 0.0) 0.0
-                                    (sparse-mono x (mechanism-r-pe model) (i32-vec-ref rxn (fx+ o 3))
-                                      (i32-vec-ref rxn (fx+ o 4)) rev))))))
-                (eval-jac! model g x (fx+ j 1) m n (fraw temp) lt1 (fraw rt) ls1
-                  (jac-reaction! model x j n keff slope net rev jac)))))))))
+              (eval-jac! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
+                (fast-jac-scatter! (i32-vec-ref fr j) x n 0 hi rev jac))
+              (let* ((rxn (mechanism-rxn model)) (o (fx* 10 j)) (mode (i32-vec-ref rxn o)))
+                (if (fx< mode 2)
+                  (eval-jac! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
+                    (jac-reaction! model x j n hi 0.0 0.0 rev jac))
+                  (let* ((cm (collider (mechanism-eff model) x (i32-vec-ref rxn (fx+ o 8)) 0 n 0.0))
+                         (net (f64- (sparse-mono x (mechanism-l-pe model) (i32-vec-ref rxn (fx+ o 1)) (i32-vec-ref rxn (fx+ o 2)) 1.0)
+                                (if (f64= rev 0.0) 0.0
+                                  (sparse-mono x (mechanism-r-pe model) (i32-vec-ref rxn (fx+ o 3))
+                                    (i32-vec-ref rxn (fx+ o 4)) rev)))))
+                    (if (fx< mode 4)
+                      (let ((keff (if (fin? cm) (f64* hi cm) cm)) (sl (if (fin? cm) hi cm)))
+                        (eval-jac! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
+                          (jac-reaction! model x j n keff sl (if (f64= sl 0.0) 0.0 net) rev jac)))
+                      (let* ((pext (mechanism-p-ext model)) (pi (i32-vec-ref rxn (fx+ o 9)))
+                             (lo (arr-rate-in (lane pext pi) (lane pext (fx+ pi 1)) (lane pext (fx+ pi 2)) (fraw lt) (fraw rt)))
+                             (fc (if (fx< mode 6) 0.0 (log-center-at pext (fx+ pi 3) (fraw temp)))))
+                        (if (not (and (fin? lo) (fin? fc) (f64> hi 0.0) (f64> lo 0.0)))
+                          (r/Err "chem: unrepresentable kinetic coefficient")
+                          (eval-jac! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
+                            (if (not (fin? cm))
+                              (jac-reaction! model x j n cm cm (if (f64= cm 0.0) 0.0 net) rev jac)
+                              (falloff-jac! model x j n hi lo fc (fx>= mode 6) cm net rev jac)))))))))))))))
 
-  ;; 8-wide %zmm vectorized Arrhenius kf[j] = A[j] * exp(beta[j]*lt + ea[j]*inv_rt) for |expo| < 8.0 via Pade [5/5] + 5 sq (< 1e-15 rel err).
+  ;; @opt-hot 8-wide %zmm vectorized Arrhenius kf[j] = A[j] * exp(beta[j]*lt + ea[j]*inv_rt) for |expo| < 8.0 via Pade [5/5] + 5 sq (< 1e-15 rel err).
   (def- varrh-pade5! ((av &f64-vec) (bv &f64-vec) (ev &f64-vec) (lt32 f64) (irt32 f64)
                       (j i64) (m i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j m) dst
@@ -954,7 +980,7 @@
              (a1 (f64* a0 a0)) (a2 (f64* a1 a1)) (a3 (f64* a2 a2)) (a4 (f64* a3 a3)) (a5 (f64* a4 a4)))
         (varrh-pade5! av bv ev lt32 irt32 (fx+ j 1) m (f64-vec-set dst j (f64* (lane av j) a5))))))
 
-  ;; 8-wide %zmm vectorized species Gibbs factors eg[i] = exp(g[i]) for |g[i]| < 2.0 (single typed output, zero tuple).
+  ;; @opt-hot 8-wide %zmm vectorized species Gibbs factors eg[i] = exp(g[i]) for |g[i]| < 2.0 (single typed output, zero tuple).
   (def- vexp-g-pade5! ((g &f64-vec) (i i64) (n i64) (eg !f64-vec)) -> !f64-vec
     (if (fx>= i n) eg
       (let* ((u (f64* (lane g i) 0.125))
@@ -1044,44 +1070,71 @@
 
   ;; General CSR kinetic-state loop for mechanisms with higher orders, catalysts, third bodies or falloff.
   (def- eval-state-gen! ((model Mechanism) (g &f64-vec) (x &f64-vec) (j i64) (m i64) (n i64)
-                         (temp f64) (lt f64) (rt f64) (lnstd f64)
+                         (temp f64) (lt f64) (rt f64) (ls f64)
                          (rates !f64-vec) (prod !f64-vec) (jac !f64-vec))
     -> (r/Result (tuple f64-vec f64-vec f64-vec) str)
     (if (fx>= j m)
       (if (and (vec-finite? rates) (vec-finite? prod) (vec-finite? jac))
         (let (((out (tuple f64-vec f64-vec f64-vec)) (vec rates prod jac))) (r/Ok out))
         (r/Err "chem: nonfinite kinetic state"))
-      (bind (keff slope rev lt1 ls1 ok) (eval-rxn-coeffs model g x j n (fraw temp) (fraw lt) (fraw rt) (fraw lnstd))
-        (if (not ok) (r/Err "chem: unrepresentable kinetic coefficient")
-          (let* ((rxn (mechanism-rxn model)) (o (fx* 10 j))
+      (let* ((rev (eval-rxn-rev model g j (fraw ls)))
+             (hi (arr-rate-in (lane (mechanism-a-vec model) j) (lane (mechanism-beta-vec model) j)
+                   (lane (mechanism-ea-vec model) j) (fraw lt) (fraw rt))))
+        (if (or (f64< rev 0.0) (not (fin? hi))) (r/Err "chem: unrepresentable kinetic coefficient")
+          (let* ((rxn (mechanism-rxn model)) (o (fx* 10 j)) (mode (i32-vec-ref rxn o))
                  (mf (sparse-mono x (mechanism-l-pe model) (i32-vec-ref rxn (fx+ o 1)) (i32-vec-ref rxn (fx+ o 2)) 1.0))
                  (mr (if (f64= rev 0.0) 0.0
                        (sparse-mono x (mechanism-r-pe model) (i32-vec-ref rxn (fx+ o 3)) (i32-vec-ref rxn (fx+ o 4)) rev)))
-                 (net (f64- mf mr)) (w (f64* keff net)))
-            (eval-state-gen! model g x (fx+ j 1) m n (fraw temp) lt1 (fraw rt) ls1
-              (f64-vec-set rates j w)
-              (scatter-prod! (mechanism-nu-sv model) (i32-vec-ref rxn (fx+ o 5)) (i32-vec-ref rxn (fx+ o 6)) w prod)
-              (jac-reaction! model x j n keff slope (if (f64= slope 0.0) 0.0 net) rev jac)))))))
+                 (net (f64- mf mr)))
+            (if (fx< mode 2)
+              (let ((w (f64* hi net)))
+                (eval-state-gen! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
+                  (f64-vec-set rates j w)
+                  (scatter-prod! (mechanism-nu-sv model) (i32-vec-ref rxn (fx+ o 5)) (i32-vec-ref rxn (fx+ o 6)) w prod)
+                  (jac-reaction! model x j n hi 0.0 0.0 rev jac)))
+              (let ((cm (collider (mechanism-eff model) x (i32-vec-ref rxn (fx+ o 8)) 0 n 0.0)))
+                (if (fx< mode 4)
+                  (let* ((keff (if (fin? cm) (f64* hi cm) cm)) (sl (if (fin? cm) hi cm)) (w (f64* keff net)))
+                    (eval-state-gen! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
+                      (f64-vec-set rates j w)
+                      (scatter-prod! (mechanism-nu-sv model) (i32-vec-ref rxn (fx+ o 5)) (i32-vec-ref rxn (fx+ o 6)) w prod)
+                      (jac-reaction! model x j n keff sl (if (f64= sl 0.0) 0.0 net) rev jac)))
+                  (let* ((pext (mechanism-p-ext model)) (pi (i32-vec-ref rxn (fx+ o 9)))
+                         (lo (arr-rate-in (lane pext pi) (lane pext (fx+ pi 1)) (lane pext (fx+ pi 2)) (fraw lt) (fraw rt)))
+                         (fc (if (fx< mode 6) 0.0 (log-center-at pext (fx+ pi 3) (fraw temp)))))
+                    (if (not (and (fin? lo) (fin? fc) (f64> hi 0.0) (f64> lo 0.0)))
+                      (r/Err "chem: unrepresentable kinetic coefficient")
+                      (let* ((keff (if (not (fin? cm)) cm (falloff-keff hi lo fc (fx>= mode 6) cm)))
+                             (w (f64* keff net)))
+                        (eval-state-gen! model g x (fx+ j 1) m n (fraw temp) (fraw lt) (fraw rt) (fraw ls)
+                          (f64-vec-set rates j w)
+                          (scatter-prod! (mechanism-nu-sv model) (i32-vec-ref rxn (fx+ o 5)) (i32-vec-ref rxn (fx+ o 6)) w prod)
+                          (if (not (fin? cm))
+                            (jac-reaction! model x j n cm cm (if (f64= cm 0.0) 0.0 net) rev jac)
+                            (falloff-jac! model x j n hi lo fc (fx>= mode 6) cm net rev jac))))))))))))))
 
   ;; Return effective (kf, kr) pairs, with kr zero for an irreversible reaction.
   (def (chem-rate-constants a b) ((lim a) (model b) (temp f64) (g-rt f64-vec) (x f64-vec)) -> (r/Result f64-vec str)
     (let-result ((m0 (checked-inputs lim model temp g-rt x)))
-      (let ((m (mechanism-m m0)) (n (mechanism-n m0)) (nan (f64/ 0.0 0.0)))
-        (eval-constants! m0 g-rt x 0 m n temp nan (f64* 8.31446261815324 temp) nan (f64-vec-make (fx* 2 m) 0.0)))))
+      (let* ((m (mechanism-m m0)) (n (mechanism-n m0))
+             (rt (f64* 8.31446261815324 temp)) (lt (m/log temp)) (ls (f64- 11.512925464970229 (m/log rt))))
+        (eval-constants! m0 g-rt x 0 m n temp lt rt ls (f64-vec-make (fx* 2 m) 0.0)))))
 
   ;; Return (net rate of progress by reaction . net production rate by species).
   (def (chem-production-rates a b) ((lim a) (model b) (temp f64) (g-rt f64-vec) (x f64-vec))
     -> (r/Result (pair f64-vec f64-vec) str)
     (let-result ((m0 (checked-inputs lim model temp g-rt x)))
-      (let ((m (mechanism-m m0)) (n (mechanism-n m0)) (nan (f64/ 0.0 0.0)))
-        (eval-prod! m0 g-rt x 0 m n temp nan (f64* 8.31446261815324 temp) nan
+      (let* ((m (mechanism-m m0)) (n (mechanism-n m0))
+             (rt (f64* 8.31446261815324 temp)) (lt (m/log temp)) (ls (f64- 11.512925464970229 (m/log rt))))
+        (eval-prod! m0 g-rt x 0 m n temp lt rt ls
           (f64-vec-make m 0.0) (f64-vec-make n 0.0)))))
 
   ;; Return d(production_i)/d(concentration_j) in row-major order.
   (def (chem-jacobian a b) ((lim a) (model b) (temp f64) (g-rt f64-vec) (x f64-vec)) -> (r/Result f64-vec str)
     (let-result ((m0 (checked-inputs lim model temp g-rt x)))
-      (let ((m (mechanism-m m0)) (n (mechanism-n m0)) (nan (f64/ 0.0 0.0)))
-        (eval-jac! m0 g-rt x 0 m n temp nan (f64* 8.31446261815324 temp) nan (f64-vec-make (fx* n n) 0.0)))))
+      (let* ((m (mechanism-m m0)) (n (mechanism-n m0))
+             (rt (f64* 8.31446261815324 temp)) (lt (m/log temp)) (ls (f64- 11.512925464970229 (m/log rt))))
+        (eval-jac! m0 g-rt x 0 m n temp lt rt ls (f64-vec-make (fx* n n) 0.0)))))
 
   ;; Execute fast-rxn kinetic-state evaluation reusing single-pass %zmm validation norms (asum, bsq, esq, xsum, gsq).
   (def- eval-state-fast! ((model Mechanism) (g f64-vec) (x f64-vec) (temp f64)
@@ -1138,8 +1191,9 @@
                      ((not (and (fx= (f64-vec-len x) n) (vec-nonneg? x))) (r/Err "chem: invalid concentration vector"))
                      ((not (and (fx= (f64-vec-len g-rt) n) (temperature? temp) (vec-finite? g-rt)))
                       (r/Err "chem: invalid kinetic thermochemistry"))
-                     (t (let ((nan (f64/ 0.0 0.0)))
-                          (eval-state-gen! m0 g-rt x 0 m n temp nan (f64* 8.31446261815324 temp) nan
+                     (t (let* ((rt (f64* 8.31446261815324 temp)) (lt (m/log temp))
+                               (ls (f64- 11.512925464970229 (m/log rt))))
+                          (eval-state-gen! m0 g-rt x 0 m n temp lt rt ls
                             (f64-vec-make m 0.0) (f64-vec-make n 0.0) (f64-vec-make (fx* n n) 0.0))))))
                   (t
                    (let ((kn (fx* k n))
@@ -1264,11 +1318,11 @@
               ((fx< mode 4)
                (prep-prod-loop! model rxn lpe rpe nusv rv x (fx+ j 1) m n
                  (scatter-prod! nusv u0 u1 (f64* (f64* hi cm) net) out)))
-              (t (bind (keff _sl) (falloff-vals hi (lane rv (fx+ vo 1)) (lane rv (fx+ vo 3)) (fx>= mode 6) cm)
+              (t (let ((keff (falloff-keff hi (lane rv (fx+ vo 1)) (lane rv (fx+ vo 3)) (fx>= mode 6) cm)))
                    (prep-prod-loop! model rxn lpe rpe nusv rv x (fx+ j 1) m n
                      (scatter-prod! nusv u0 u1 (f64* keff net) out))))))))))
 
-  ;; Zero-allocation sparse analytical Jacobian callback for general CSR BDF mechanisms.
+  ;; @opt-hot Zero-allocation sparse analytical Jacobian callback for general CSR BDF mechanisms.
   (def- prep-jac-loop! ((model Mechanism) (rxn &i32-vec) (lpe &i32-vec) (rpe &i32-vec) (nusv &i32-vec)
                         (rv &f64-vec) (x &f64-vec) (j i64) (m i64) (n i64) (jac !f64-vec)) -> f64-vec
     (if (fx>= j m) jac
@@ -1293,9 +1347,8 @@
               ((fx< mode 4)
                (prep-jac-loop! model rxn lpe rpe nusv rv x (fx+ j 1) m n
                  (jac-reaction! model x j n (f64* hi cm) hi (if (f64= hi 0.0) 0.0 net) rev jac)))
-              (t (bind (keff slope) (falloff-vals hi (lane rv (fx+ vo 1)) (lane rv (fx+ vo 3)) (fx>= mode 6) cm)
-                   (prep-jac-loop! model rxn lpe rpe nusv rv x (fx+ j 1) m n
-                     (jac-reaction! model x j n keff slope (if (f64= slope 0.0) 0.0 net) rev jac))))))))))
+              (t (prep-jac-loop! model rxn lpe rpe nusv rv x (fx+ j 1) m n
+                   (falloff-jac! model x j n hi (lane rv (fx+ vo 1)) (lane rv (fx+ vo 3)) (fx>= mode 6) cm net rev jac)))))))))
 
   ;; Sparse species production callback wrapper unpacking Prepared arrays once per RHS call.
   (def- prep-prod! ((p Prepared) (x &f64-vec) (m i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -1578,7 +1631,7 @@
            (jac-col2! r1 (fx+ n (fx+ (fx* s0 n) s0)) (fx+ n (fx+ (fx* p0 n) s0))
              (f64* (f64- 0.0 kh) (f64* 2.0 x0))))))))
 
-  ;; Accumulate h*f and -h*J into ra for fast-rxn mechanisms (m > 1) using compact shared helpers.
+  ;; @opt-hot Accumulate h*f and -h*J into ra for fast-rxn mechanisms (m > 1) using compact shared helpers.
   (def- rb-fill-fast! ((fr &i32-vec) (rv &f64-vec) (x &f64-vec) (j i64) (m i64) (n i64) (h f64) (ra !f64-vec)) -> !f64-vec
     (if (fx>= j m) ra
       (let* ((code (i32-vec-ref fr j)) (vo (fx* 4 j)) (kh (f64* h (lane rv vo))) (rev (lane rv (fx+ vo 2)))
@@ -1586,7 +1639,7 @@
              ((r1 !f64-vec) (fast-prod-scatter! code w ra)))
         (rb-fill-fast! fr rv x (fx+ j 1) m n (fraw h) (fast-jac-scatter! code x n n (f64- 0.0 kh) rev r1)))))
 
-  ;; Accumulate h*f and -h*J into ra using pre-classified descriptors for elementary CSR mechanisms.
+  ;; @opt-hot Accumulate h*f and -h*J into ra using pre-classified descriptors for elementary CSR mechanisms.
   (def- rb-fill-csr! ((desc &i32-vec) (rxn &i32-vec) (lpe &i32-vec) (rpe &i32-vec) (nusv &i32-vec)
                       (rv &f64-vec) (x &f64-vec) (j i64) (m i64) (n i64) (h f64) (ra !f64-vec)) -> !f64-vec
     (if (fx>= j m) ra
@@ -1719,7 +1772,7 @@
                  ((x1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set x 0 nx0) 1 nx1) 2 nx2)))
             (rb-loop-3-simple! d0 d1 d2 (fraw k0) (fraw k1) (fraw k2) (f64* h growth) (fraw growth) (fx- left 1) x1 r4))))))
 
-  ;; Run fixed-step Rosenbrock-Euler loop with zero allocations per step for elementary mechanisms.
+  ;; @opt-hot Run fixed-step Rosenbrock-Euler loop with zero allocations per step for elementary mechanisms.
   (def- rb-loop-elem! ((fr &i32-vec) (desc &i32-vec) (rxn &i32-vec) (lpe &i32-vec) (rpe &i32-vec)
                        (nusv &i32-vec) (rv &f64-vec) (m i64) (n i64) (h f64) (growth f64)
                        (left i64) (x !f64-vec) (ra !f64-vec)) -> (r/Result f64-vec str)
@@ -1733,9 +1786,8 @@
         (if (fx= n 3)
           (let (((ra2 !f64-vec) (rb-solve-3! ra1 0)))
             (if (not (f64= (lane ra2 12) 0.0)) (r/Err "chem: singular Rosenbrock-Euler matrix")
-              (let* ((nx0 (f64+ (lane x 0) (lane ra2 0))) (nx1 (f64+ (lane x 1) (lane ra2 1))) (nx2 (f64+ (lane x 2) (lane ra2 2)))
-                     ((x1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set x 0 nx0) 1 nx1) 2 nx2)))
-                (rb-loop-elem! fr desc rxn lpe rpe nusv rv m n (f64* h growth) (fraw growth) (fx- left 1) x1 ra2))))
+              (rb-loop-elem! fr desc rxn lpe rpe nusv rv m n (f64* h growth) (fraw growth) (fx- left 1)
+                (rb-add-x! x ra2 0 3) ra2)))
           (let (((ra2 !f64-vec) (rb-forward! ra1 n 0)))
             (if (not (f64= (lane ra2 (fx+ n (fx* n n))) 0.0))
               (r/Err "chem: singular Rosenbrock-Euler matrix")

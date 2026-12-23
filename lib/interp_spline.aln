@@ -142,13 +142,15 @@
   (def- pow2-loop ((n i64) (b f64) (acc f64)) -> f64
     (if (fx= n 0) acc (pow2-loop (fxshr n 1) (f64* b b) (if (fx= (fxand n 1) 1) (f64* acc b) acc))))
 
-  ;; Exact v * 2^e whenever the result is a normal number, applied in steps of at most 2^1000 toward the result so
-  ;; that no intermediate leaves the range between the operand and the result.
-  (def- rescale ((v f64) (e i64)) -> f64
-    (cond ((fx= e 0) v)
-          ((fx> e 1000) (rescale (f64* v (pow2 1000)) (fx- e 1000)))
-          ((fx< e -1000) (rescale (f64* v (pow2 -1000)) (fx+ e 1000)))
+  ;; Exact v * 2^e for nonzero e whenever the result is normal; unboxed f64->f64 pure ro-fn with zero heap boxing.
+  (def- rescale-nz ((v f64) (e i64)) -> f64
+    (cond ((fx> e 1000) (rescale-nz (f64* v (pow2 1000)) (fx- e 1000)))
+          ((fx< e -1000) (rescale-nz (f64* v (pow2 -1000)) (fx+ e 1000)))
           (t (f64* v (pow2 e)))))
+
+  ;; Exact v * 2^e whenever the result is a normal number, preserving v verbatim (including sNaN) when e = 0.
+  (defmacro rescale (v e)
+    `(let ((rv# ,v) (re# ,e)) (if (fx= re# 0) rv# (rescale-nz rv# re#))))
 
   ;; A multiple of 64 that brings a positive finite magnitude into [2^-64, 2^64); zero, nonfinite values and magnitudes
   ;; already in that window need no frame.
@@ -173,9 +175,9 @@
   (def- scaled ((v f64-vec) (e i64)) -> f64-vec
     (if (fx= e 0) v (scale-into v (fx- 0 e) (f64-vec-make (f64-vec-len v) 0.0) 0)))
 
-  ;; Writes lanes [i, len) of v times 2^e into out.
+  ;; @opt-hot Writes lanes [i, len) of v times 2^e into out (e nonzero from scaled).
   (def- scale-into ((v &f64-vec) (e i64) (out !f64-vec) (i i64)) -> !f64-vec
-    (if (fx>= i (f64-vec-len v)) out (scale-into v e (f64-vec-set out i (rescale (f64-vec-ref v i) e)) (fx+ i 1))))
+    (if (fx>= i (f64-vec-len v)) out (scale-into v e (f64-vec-set out i (rescale-nz (f64-vec-ref v i) e)) (fx+ i 1))))
 
   ;; Frame exponents are fixnum multiples of 64 within the binary64 range. A macro tests a forged field of any
   ;; representation in place instead of passing it through a typed parameter.
@@ -189,8 +191,8 @@
   ;; ordinary fit is unchanged bit for bit.
   (type Frame (tuple f64-vec f64-vec i64 i64))
 
-  ;; True when v 2^-e scales back to v exactly (no bits lost to the subnormal range or to zero).
-  (def- exact-in? ((v f64) (e i64)) -> bool (f64= (rescale (rescale v (fx- 0 e)) e) v))
+  ;; True when v 2^-e scales back to v exactly (no bits lost to the subnormal range or to zero; caller guarantees e != 0).
+  (def- exact-in? ((v f64) (e i64)) -> bool (f64= (rescale-nz (rescale-nz v (fx- 0 e)) e) v))
 
   ;; Frame exponent of a validated, strictly increasing axis; zero when the scaled copy would merge tiny knots or round
   ;; an end knot, so the physical domain is always exactly the scaled-back end knots.
@@ -277,7 +279,7 @@
         (if (and (fx= ex 0) (fx= ey 0)) c (physical-coefs c ex ey (f64-vec-make (f64-vec-len c) 0.0) 0)))
       (f64-vec-make 0 0.0)))
 
-  ;; Coefficient k of each interval (power 3 - k) carries the frame factor 2^(ey - (3 - k) ex).
+  ;; @opt-hot Coefficient k of each interval (power 3 - k) carries the frame factor 2^(ey - (3 - k) ex).
   (def- physical-coefs ((c f64-vec) (ex i64) (ey i64) (out !f64-vec) (i i64)) -> f64-vec
     (if (fx>= i (f64-vec-len c)) out
       (physical-coefs c ex ey (f64-vec-set out i (rescale (f64-vec-ref c i) (fx- ey (fx* (fx- 3 (fxand i 3)) ex)))) (fx+ i 1))))
@@ -305,11 +307,11 @@
   (def- check-xy ((x f64-vec) (y f64-vec) (min-n i64)) -> (res/Result Frame str)
     (check-xy-ni x y min-n ""))
 
-  ;; Interval widths dx[i] = x[i+1] - x[i] and secant slopes (y[i+1] - y[i]) / dx[i] into two fresh vectors.
+  ;; @opt-hot Interval widths dx[i] = x[i+1] - x[i] and secant slopes (y[i+1] - y[i]) / dx[i] into two fresh vectors.
   (def- widths ((x f64-vec) (y f64-vec) (dx !f64-vec) (i i64) (m i64)) -> f64-vec
     (if (fx>= i m) dx (widths x y (f64-vec-set dx i (f64- (f64-vec-ref x (fx+ i 1)) (f64-vec-ref x i))) (fx+ i 1) m)))
 
-  ;; Secant slopes over each interval.
+  ;; @opt-hot Secant slopes over each interval.
   (def- slopes ((y f64-vec) (dx f64-vec) (out !f64-vec) (i i64) (m i64)) -> f64-vec
     (if (fx>= i m) out (slopes y dx (f64-vec-set out i (f64/ (f64- (f64-vec-ref y (fx+ i 1)) (f64-vec-ref y i)) (f64-vec-ref dx i))) (fx+ i 1) m)))
 
@@ -317,7 +319,7 @@
   ;; Hermite coefficients, interval search, evaluation, derivatives, integrals
   ;; ---------------------------------------------------------------------------
 
-  ;; Writes scipy CubicHermiteSpline PPoly coefficients for intervals [i, m) using exact IEEE division.
+  ;; @opt-hot Writes scipy CubicHermiteSpline PPoly coefficients for intervals [i, m) using exact IEEE division.
   (def- hermite-coefs ((y f64-vec) (d f64-vec) (dx f64-vec) (sl f64-vec) (c !f64-vec) (i i64) (m i64)) -> f64-vec
     (if (fx>= i m)
       c
@@ -365,7 +367,11 @@
       lo
       (let* ((a (f64-vec-ref x lo)) (m (fx- hi lo))
              (g (f64* (f64/ (f64- v a) (f64- (f64-vec-ref x (fx+ hi 1)) a)) (f64 (fx+ m 1))))
-             (i (fx+ lo (cond ((not (f64< g (f64 m))) m) ((f64< g 1.0) 0) (t (f64->int g))))))
+             (i (fx+ lo (cond ((not (f64< g (f64 m))) m)
+                              ((f64< g 1.0) 0)
+                              (t (let* ((b (f64->f32-bits g)) (e (fx- (fxshr b 23) 127))
+                                        (k (if (fx<= e 23) (fxshr (fxor (fxand b 8388607) 8388608) (fx- 23 e)) (fxshr m 1))))
+                                   (if (fx> k m) m k)))))))
         (cond ((f64> (f64-vec-ref x i) v)
                (if (f64> (f64-vec-ref x (fx- i 1)) v) (bsearch x lo (fx- i 2) v) (fx- i 1)))
               ((not (f64< v (f64-vec-ref x (fx+ i 1))))
@@ -470,9 +476,12 @@
   ;; end knots becomes NaN before scaling, so a nonzero outside point that rounds onto an end knot (-1e-200 onto 0.0,
   ;; say) is still outside.
   (def- frame-query ((x f64-vec) (mode sym) (ex i64) (v f64)) -> f64
-    (if (and (eq mode 'error) (not (fx= ex 0))
-             (or (f64< v (rescale (f64-vec-ref x 0) ex)) (f64> v (rescale (f64-vec-ref x (fx- (f64-vec-len x) 1)) ex))))
-      (f64/ 0.0 0.0) (rescale v (fx- 0 ex))))
+    (cond
+      ((fx= ex 0) v)
+      ((and (eq mode 'error)
+            (or (f64< v (rescale-nz (f64-vec-ref x 0) ex)) (f64> v (rescale-nz (f64-vec-ref x (fx- (f64-vec-len x) 1)) ex))))
+       (f64/ 0.0 0.0))
+      (t (rescale-nz v (fx- 0 ex)))))
 
   ;; A nonnegative fixnum order is allowed; derivatives past degree three are zero.
   (def (interp-spline-at a) ((sp a) (v f64) (order int)) -> (res/Result f64 str)
@@ -483,7 +492,7 @@
         (if (finite-p out) (res/Ok out) (is-err "interp: query outside domain or overflow")))
       (is-err "interp: invalid spline, coordinate or derivative order")))
 
-  ;; Carries the previous interval as a hint, avoiding search for adjacent sorted points.
+  ;; @opt-hot Carries the previous interval as a hint, avoiding search for adjacent sorted points.
   (def- eval-loop ((x f64-vec) (c f64-vec) (y f64-vec) (mode sym) (xs f64-vec) (out !f64-vec)
                    (i i64) (order i64) (hint i64)) -> !f64-vec
     (if (fx>= i (f64-vec-len xs)) out
@@ -531,7 +540,7 @@
   (def- run-end-asc ((xs &f64-vec) (i i64) (nxs i64) (prev f64) (hi f64)) -> i64
     (run-end-asc-loop xs i nxs prev hi))
 
-  ;; Branch-free single-store counted cubic evaluator over [i, end): auto-vectorizes to 256-bit AVX2 at -O2
+  ;; @opt-hot Branch-free single-store counted cubic evaluator over [i, end): auto-vectorizes to 256-bit AVX2 at -O2
   ;; while remaining bit-identical across -O1, -O2, AArch64, and Wasm32.
   (def- cubic-fill! ((xs &f64-vec) (out !f64-vec) (i i64) (end i64)
                      (lo f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
@@ -544,7 +553,7 @@
   (def- const-fill! ((out !f64-vec) (i i64) (end i64) (v f64)) -> !f64-vec
     (if (fx>= i end) out (const-fill! (f64-vec-set out i v) (fx+ i 1) end v)))
 
-  ;; Shared clamped PCHIP fill over nonzero-endpoint run [i, end) clamped to [ymin, ymax].
+  ;; @opt-hot Shared clamped PCHIP fill over nonzero-endpoint run [i, end) clamped to [ymin, ymax].
   (def- pchip-fill-clamp! ((xs &f64-vec) (out !f64-vec) (i i64) (end i64)
                            (lo f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (ymin f64) (ymax f64)) -> !f64-vec
     (if (fx>= i end) out
@@ -702,7 +711,7 @@
               (eval-pchip-sorted x c y xs o1 end nxs nm1 (fx+ j 1) inv-dq strict)
               (f64-vec-make 0 0.0)))))))
 
-  ;; Slim GPR-only outer driver for general (unsorted, duplicate, or out-of-domain) aperiodic cubic value batches.
+  ;; @opt-hot Slim GPR-only outer driver for general (unsorted, duplicate, or out-of-domain) aperiodic cubic value batches.
   (def- eval-cubic-values ((x f64-vec) (c f64-vec) (ext bool) (xs f64-vec) (out !f64-vec)
                            (i i64) (nxs i64) (nm1 i64) (j i64)) -> !f64-vec
     (if (fx>= i nxs) out
@@ -724,7 +733,7 @@
                                  (f64-vec-ref c (fx+ k 2)) (f64-vec-ref c (fx+ k 3)) (f64- v0 nlo))))
                 (eval-cubic-values x c ext xs (f64-vec-set out i r) (fx+ i 1) nxs nm1 nj))))))))
 
-  ;; Slim GPR-only outer driver for general (unsorted, duplicate, or out-of-domain) aperiodic PCHIP value batches.
+  ;; @opt-hot Slim GPR-only outer driver for general (unsorted, duplicate, or out-of-domain) aperiodic PCHIP value batches.
   (def- eval-pchip-values ((x f64-vec) (c f64-vec) (y f64-vec) (ext bool) (xs f64-vec) (out !f64-vec)
                            (i i64) (nxs i64) (nm1 i64) (j i64)) -> !f64-vec
     (if (fx>= i nxs) out
@@ -765,7 +774,7 @@
         (eval-cubic-sorted x c xs out i nxs nm1 (spline-find x q0 j nil) inv-dq nil)
         (eval-cubic-values x c t xs out i nxs nm1 j))))
 
-  ;; Call-free cached-interval cubic evaluator for sorted/near-sorted batches: keeps (lo, hi, a0..a3) in XMM registers
+  ;; @opt-hot Call-free cached-interval cubic evaluator for sorted/near-sorted batches: keeps (lo, hi, a0..a3) in XMM registers
   ;; across same-interval and adjacent-interval queries (out at param #0 for hoisted PWF), and one-way tail-calls
   ;; latch-rest on skipped intervals, unsorted queries, boundary extrapolation, or NaN.
   (def- eval-cubic-1latch! ((out !f64-vec) (x f64-vec) (c f64-vec) (xs f64-vec)
@@ -861,16 +870,21 @@
             (if (vec-finite? out) (res/Ok out) (is-err "interp: query outside domain or overflow")))))
       (is-err "interp: invalid spline, batch size or derivative order")))
 
-  ;; Writes lanes [i, len) of xs, framed by frame-query, into out.
+  ;; @opt-hot Writes framed lanes [i, len) of xs into out for nonzero knot-frame exponent ex (zero boxing, zero f64 params).
   (def- frame-queries ((x f64-vec) (mode sym) (ex i64) (xs f64-vec) (out !f64-vec) (i i64)) -> f64-vec
     (if (fx>= i (f64-vec-len xs)) out
-      (frame-queries x mode ex xs (f64-vec-set out i (frame-query x mode ex (f64-vec-ref xs i))) (fx+ i 1))))
+      (let* ((v (f64-vec-ref xs i))
+             (q (if (and (eq mode 'error)
+                         (or (f64< v (rescale-nz (f64-vec-ref x 0) ex))
+                             (f64> v (rescale-nz (f64-vec-ref x (fx- (f64-vec-len x) 1)) ex))))
+                  (f64/ 0.0 0.0) (rescale-nz v (fx- 0 ex)))))
+        (frame-queries x mode ex xs (f64-vec-set out i q) (fx+ i 1)))))
 
   ;; Evaluates a validated record on a batch, scaling coordinates into and results out of a nonzero frame.
   (def- (frame-batch a) ((sp a) (xs f64-vec) (order i64)) -> f64-vec
     (let* ((x (slot sp 1)) (mode (slot sp 3)) (ex (fx+ (slot sp 6) 0)) (ey (fx+ (slot sp 7) 0)) (n (f64-vec-len xs))
-           (out (eval-batch x (slot sp 2) (slot sp 5) mode (frame-queries x mode ex xs (f64-vec-make n 0.0) 0)
-                  (f64-vec-make n 0.0) order nil))
+           (qxs (if (fx= ex 0) xs (frame-queries x mode ex xs (f64-vec-make n 0.0) 0)))
+           (out (eval-batch x (slot sp 2) (slot sp 5) mode qxs (f64-vec-make n 0.0) order nil))
            (e (out-exp ex ey order)))
       (if (fx= e 0) out (scale-into out e (f64-vec-make n 0.0) 0))))
 
@@ -1449,33 +1463,30 @@
   (def- akima-copy ((sl f64-vec) (m !f64-vec) (i i64) (k i64)) -> f64-vec
     (if (fx>= i k) m (akima-copy sl (f64-vec-set m (fx+ i 2) (f64-vec-ref sl i)) (fx+ i 1) k)))
 
-  ;; Akima weights (values f1 f2) for knot i (zero pair allocation).
-  (def- akima-w ((m &f64-vec) (i i64) (mod-p bool)) -> (values f64 f64)
-    (let ((f1 (absf (f64- (f64-vec-ref m (fx+ i 3)) (f64-vec-ref m (fx+ i 2)))))
-          (f2 (absf (f64- (f64-vec-ref m (fx+ i 1)) (f64-vec-ref m i)))))
-      (if mod-p
-        (values (f64+ f1 (f64* 0.5 (absf (f64+ (f64-vec-ref m (fx+ i 3)) (f64-vec-ref m (fx+ i 2))))))
-                (f64+ f2 (f64* 0.5 (absf (f64+ (f64-vec-ref m (fx+ i 1)) (f64-vec-ref m i))))))
-        (values f1 f2))))
+  ;; Single-side Akima weight at m[j], m[j+1] (pure unboxed ro-fn, zero multi-value return store).
+  (def- akima-side ((m &f64-vec) (j i64) (mod-p bool)) -> f64
+    (let* ((a (f64-vec-ref m (fx+ j 1))) (b (f64-vec-ref m j))
+           (f (absf (f64- a b))))
+      (if mod-p (f64+ f (f64* 0.5 (absf (f64+ a b)))) f)))
 
   ;; Largest f1 + f2 over knots [i, n) (scipy's relative 1e-9 threshold base).
   (def- akima-max ((m &f64-vec) (i i64) (n i64) (mod-p bool) (best f64)) -> f64
     (if (fx>= i n)
       best
-      (mv-let (f1 f2) (akima-w m i mod-p)
-        (let ((s (f64+ f1 f2))) (akima-max m (fx+ i 1) n mod-p (if (f64> s best) s best))))))
+      (let ((s (f64+ (akima-side m (fx+ i 2) mod-p) (akima-side m i mod-p))))
+        (akima-max m (fx+ i 1) n mod-p (if (f64> s best) s best)))))
 
-  ;; Normalize the weights before multiplying by a slope so the products do not square its magnitude.
+  ;; @opt-hot Normalize the weights before multiplying by a slope so the products do not square its magnitude.
   (def- akima-d ((m &f64-vec) (d !f64-vec) (i i64) (n i64) (mod-p bool) (thr f64)) -> f64-vec
     (if (fx>= i n)
       d
-      (mv-let (f1 f2) (akima-w m i mod-p)
-        (let* ((f12 (f64+ f1 f2))
-               (v (if (f64> f12 thr)
-                    (f64+ (f64* (f64/ f1 f12) (f64-vec-ref m (fx+ i 1)))
-                          (f64* (f64/ f2 f12) (f64-vec-ref m (fx+ i 2))))
-                    (f64* 0.5 (f64+ (f64-vec-ref m (fx+ i 3)) (f64-vec-ref m i))))))
-          (akima-d m (f64-vec-set d i v) (fx+ i 1) n mod-p thr)))))
+      (let* ((f1 (akima-side m (fx+ i 2) mod-p)) (f2 (akima-side m i mod-p))
+             (f12 (f64+ f1 f2))
+             (v (if (f64> f12 thr)
+                  (f64+ (f64* (f64/ f1 f12) (f64-vec-ref m (fx+ i 1)))
+                        (f64* (f64/ f2 f12) (f64-vec-ref m (fx+ i 2))))
+                  (f64* 0.5 (f64+ (f64-vec-ref m (fx+ i 3)) (f64-vec-ref m i))))))
+        (akima-d m (f64-vec-set d i v) (fx+ i 1) n mod-p thr))))
 
   ;; Shared Akima / makima builder (extrapolation disabled like scipy; two knots give the line).
   (def- akima-impl ((x f64-vec) (y f64-vec) (mod-p bool)) -> (res/Result Spline1D str)

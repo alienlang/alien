@@ -598,6 +598,18 @@
 (def run-line-check (repo-dir desc argv env-pairs line tally) (!io !exec)
   (run-check-with repo-dir desc argv env-pairs line t tally))
 
+;; Verifies a pure stdlib module passes -O2 --opt-notes --fail-on-opt-fallback on both x86-64 and aarch64.
+(def- run-opt-fallback-dual ((repo-dir str) (alien str) (file str) (label str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (->> tally
+    (run-marker-check repo-dir (cat label " x86-64 -O2 --fail-on-opt-fallback")
+      (list alien "-O2" "--target" "x86-64-linux" "--caps" "none" "--strict-types" "--check-only" "--opt-notes" "--fail-on-opt-fallback"
+            "--lib-dir" "lib" "--file" file)
+      nil nil)
+    (run-marker-check repo-dir (cat label " aarch64 -O2 --fail-on-opt-fallback")
+      (list alien "-O2" "--target" "aarch64-linux" "--caps" "none" "--strict-types" "--check-only" "--opt-notes" "--fail-on-opt-fallback"
+            "--lib-dir" "lib" "--file" file)
+      nil nil)))
+
 ;; Returns the alien CLI flags of a test mode: 'o1, 'o2, 'o1gc or 'o2gc (64 KiB GC heap).
 (def mode-flags (mode)
   (cond
@@ -4290,6 +4302,7 @@
   (->> tally
     (run-catalog-count repo-dir)
     (run-pdf-compiles repo-dir alien tmp-dir (list "ann_hnsw" "ann_pq" "ann"))
+    (run-opt-fallback-dual repo-dir alien "lib/ann.aln" "ann (17 @opt-hot)")
     (run-reject-check repo-dir alien tmp-dir "ann_opaque_hnsw.aln"
       "ann_hnsw hides raw make-hnswindex constructor"
       "(import ann_hnsw :as h)\n(def main () -> int (let ((_x h/make-hnswindex)) 0))\n"
@@ -5019,6 +5032,7 @@
          (air (if (sh/exec-p ir) (verify-exp-air-modules repo alien tmp ir mods checked)
                 (progn (print "[SKIP] chemistry AIR-L: alien-ir-verify not found") checked))))
     (->> air
+      (run-opt-fallback-dual repo alien "lib/chem_kinetics.aln" "chem_kinetics (12 @opt-hot)")
       (transcript-parity repo alien tmp "chem_kinetics" "tests/chem_kinetics_test.aln")
       (transcript-parity repo alien tmp "chem_kinetics_review" "tests/chem_kinetics_review_test.aln")
       (chem-edge repo alien tmp))))
@@ -7510,6 +7524,7 @@
   (->> tally
     (run-catalog-count repo-dir)
     (scicomp-compiles repo-dir alien tmp-dir (list "spectral_etd" "spectral_pde2d" "spectral_pde"))
+    (run-opt-fallback-dual repo-dir alien "lib/spectral_etd.aln" "spectral_etd (15 @opt-hot)")
     (transcript-parity repo-dir alien tmp-dir "spectral_pde" "tests/spectral_pde_test.aln")
     (run-modes repo-dir alien "spectral_pde extreme-scale regressions" "tests/spectral_pde_scale_test.aln"
       (list "--strict-types" "--caps" "none") "SPDE_SCALE_REVIEW_OK" (all-modes))
@@ -8180,6 +8195,7 @@
   (->> tally
     (run-catalog-count repo-dir)
     (run-combopt-modules repo-dir alien tmp-dir (list "quantum_sv" "quantum_dm" "quantum_stab"))
+    (run-opt-fallback-dual repo-dir alien "lib/quantum_stab.aln" "quantum_stab (15 @opt-hot)")
     (run-modes repo-dir alien "quantum oracles --strict-types --caps none" "tests/quantum_test.aln"
       (list "--strict-types" "--caps" "none") (cat (quantum-digest-marker) " ALL_TESTS_PASSED") (all-modes))
     (run-pure-a64-marker repo-dir alien tmp-dir "quantum" "tests/quantum_test.aln"
@@ -8354,6 +8370,7 @@
     (->> tally
       (run-catalog-count repo-dir)
       (scicomp-compiles repo-dir alien tmp-dir (list "sparse_amd" "sparse_direct" "sparse_eigen"))
+      (run-opt-fallback-dual repo-dir alien "lib/sparse_eigen.aln" "sparse_eigen (15 @opt-hot)")
       (run-marker-check repo-dir "sparse_direct_solve -O2 --opt-notes --fail-on-opt-fallback"
         (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
               "--lib-dir" "lib" "--file" "lib/sparse_direct_solve.aln")
@@ -8431,6 +8448,7 @@
   (->> tally
     (run-catalog-count repo-dir)
     (run-pdf-compiles repo-dir alien tmp-dir (list "interp_spline" "interp_nd" "interp_rbf"))
+    (run-opt-fallback-dual repo-dir alien "lib/interp_spline.aln" "interp_spline (13 @opt-hot)")
     (run-reject-check repo-dir alien tmp-dir "interp-private-limits.aln" "interpolation policy constructor is private"
       "(import interp_spline :as s)\n(def main () (s/make-interplimits 33554433))\n" "not exported")
     (run-reject-check repo-dir alien tmp-dir "interp-private-model.aln" "RBF model constructor is private"
