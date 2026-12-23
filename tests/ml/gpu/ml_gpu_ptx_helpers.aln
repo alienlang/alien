@@ -1,0 +1,25 @@
+;;; ML gpu tests: PTX emitter and interpreter helpers.
+
+(module ml_gpu_ptx_helpers
+  (export
+    emit-and-check-ptx emit-pair-spec)
+
+  (import ml.ptx_emit :as pe)
+  (import ml.ptx_interp :as pi)
+  (import ml_gpu_test_helpers :only (assert-contains assert-ok))
+
+  ;; Emit PTX for target ('sm_80 or 'sm_90), verify header directives and ptx-parse, and return the PTX string.
+  (def emit-and-check-ptx (name k target)
+    (let* ((ptx (assert-ok (cat name " emit-ptx " (str target)) (pe/emit-ptx k target)))
+           (ver-str (if (eq target 'sm_80) ".version 7.0" ".version 7.8"))
+           (tgt-str (if (eq target 'sm_80) ".target sm_80" ".target sm_90")))
+      (assert-contains (cat name " header version") ptx ver-str)
+      (assert-contains (cat name " header target") ptx tgt-str)
+      (assert-ok (cat name " ptx-parse " (str target)) (pi/ptx-parse ptx))
+      ptx))
+
+  ;; Emit PTX for both sm_80 and sm_90, verify headers and ptx-parse, and return a (ident ptx-80 ptx-90) spec.
+  (def emit-pair-spec (name k)
+    (let* ((p80 (emit-and-check-ptx name k 'sm_80))
+           (p90 (emit-and-check-ptx name k 'sm_90)))
+      (list (pe/ptx-ident name) p80 p90))))

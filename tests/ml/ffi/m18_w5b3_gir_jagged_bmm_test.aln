@@ -6,6 +6,7 @@
 (import ptx_emit_cabi :as cg)
 (import sh :as sh)
 (import str :as s)
+(import ml_ffi_test_helpers :only (parse-entry-name ptx-lit-p ptxas-info-body))
 
 ;; Fails closed with diagnostic msg when ok is false.
 (def- check! ((msg str) (ok bool)) -> bool !io
@@ -54,12 +55,6 @@
     (if (and (fx> n 0) (or (fx= (byte ln (fx- n 1)) 44) (fx= (byte ln (fx- n 1)) 59)))
       (s/trim (sub ln 0 (fx- n 1)))
       ln)))
-
-;; Parses the kernel name from a trimmed line starting with ".visible .entry ".
-(def- parse-entry-name ((ln str)) -> str
-  (let* ((rest (s/trim (sub ln 16 (len ln))))
-         (lp (bytes-find-byte rest 0 40)))
-    (if (fx< lp 0) (s/trim rest) (s/trim (sub rest 0 lp)))))
 
 ;; Single-pass O(N) scanner indexing all .visible .entry blocks into (order-list . entry-map).
 ;; Each entry-map value is #(idx params smems dirs body).
@@ -361,18 +356,6 @@
     (check! "w5b3_ext_probe passes verify-cabi-ptx" (equal (cg/verify-cabi-ptx ptx) '(ok . 1)))
     t))
 
-;; True when string literal lit contains any PTX opcode or directive marker.
-(def- ptx-lit-p ((lit str)) -> bool
-  (or (s/contains lit ".version ") (s/contains lit ".target ") (s/contains lit ".entry")
-      (s/contains lit ".reg ") (s/contains lit ".param ")
-      (s/contains lit "ld.global") (s/contains lit "st.global")
-      (s/contains lit "ld.shared") (s/contains lit "st.shared")
-      (s/contains lit "fma.rn") (s/contains lit "mma.sync")
-      (s/contains lit "bar.sync") (s/contains lit "shfl.sync")
-      (s/contains lit "mov.u") (s/contains lit "add.s") (s/contains lit "add.u")
-      (s/contains lit "mad.lo") (s/contains lit "mul.wide")
-      (s/contains lit "setp.") (s/contains lit "bra ") (s/contains lit "ret;")))
-
 ;; Pushes all elements of vector v onto work stack stk.
 (def- push-vec-elts ((v any) (i i64) (n i64) (stk (list any))) -> (list any)
   (if (fx>= i n) stk (push-vec-elts v (fx+ i 1) n (cons (at v i) stk))))
@@ -401,25 +384,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Live ptxas arch probe and exact per-entry 0-stack / 0-spill verifier
 ;; ---------------------------------------------------------------------------
-
-;; True iff every byte in s[i..end) is ASCII space or tab.
-(def- ws-span-p ((s str) (i i64) (end i64)) -> bool
-  (if (fx>= i end)
-    t
-    (let ((c (byte s i)))
-      (and (or (fx= c 32) (fx= c 9)) (ws-span-p s (fx+ i 1) end)))))
-
-;; Extracts the trimmed message body from a "<prog> info   : <body>" ptxas line (supporting ptxas/ptxas129/ptxas13).
-(def- ptxas-info-body ((tl str)) -> (? str)
-  (let ((ii (string-find tl " info" 0)))
-    (if (fx<= ii 0)
-      nil
-      (let* ((prog (sub tl 0 ii))
-             (ci (string-find tl ":" (fx+ ii 5))))
-        (if (and (fx< (string-find prog " " 0) 0) (fx< (string-find prog "\t" 0) 0)
-                 (fx> ci 0) (ws-span-p tl (fx+ ii 5) ci))
-          (s/trim (sub tl (fx+ ci 1) (len tl)))
-          nil)))))
 
 ;; Single-pass O(N) per-entry ptxas -v state-machine scanner returning #(distinct-entries bound-zero-entries bad warn).
 ;; Binds each exact "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" record to its preceding entry.

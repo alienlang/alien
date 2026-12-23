@@ -19,18 +19,13 @@
 (import ml.cuda_dcn_prod :as dp)
 (import ml.cuda_streams :as cs)
 (import ml.math_pure :as mp)
+(import ml_root_test_helpers :only (check! fill-i32))
 
 ;; Unwraps an (ok . v) result or raises a labelled failure.
 (def must (name res)
   (if (and (pairp res) (eq (car res) 'ok))
     (cdr res)
     (error (cat "FAILED [" name "]: " (format-sexp res)))))
-
-;; Raises unless the condition holds; prints a PASS line otherwise.
-(def check! (name ok) !io
-  (if ok
-    (print (cat "[PASS] " name))
-    (error (cat "FAILED [" name "]"))))
 
 ;; Asserts that a result is an error (or a raw "ERR ..." reply line) whose text contains substr.
 (def check-err! (name res substr) !io
@@ -87,10 +82,6 @@
   (if (equal dt "bf16")
     (must "download bf16" (rt/rt-download-bf16 sess h))
     (must "download f32" (rt/rt-download-f32 sess h))))
-
-;; Writes the i64 list xs into the mutable i32-vec v starting at index i.
-(def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
 
 ;; Converts an i64 list to an i32-vec.
 (def i32v ((xs (list i64))) -> i32-vec

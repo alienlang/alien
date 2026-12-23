@@ -10,24 +10,13 @@
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
+(import ml_core_test_helpers :only (assert-eq assert-ok))
 
 ;; Asserts cond-val is truthy or raises an error naming the failed check.
 (def assert-true ((name str) (cond-val any)) -> bool
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Asserts expected equals actual structurally or raises a descriptive error.
-(def assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
-
-;; Asserts res is (ok . val) and returns val.
-(def assert-ok ((name str) (res any)) -> any
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
 
 ;; Repeats chunk until the byte string reaches target length n via doubling.
 (def- repeat-bytes-loop ((acc str) (n i64)) -> str

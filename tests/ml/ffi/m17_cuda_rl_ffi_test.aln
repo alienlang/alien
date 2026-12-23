@@ -6,6 +6,7 @@
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (keep-non-flags))
 
 ;; Thin mock-CUDA callback shim bridging ext/ml/rt_cuda_rl.h to Alien.
 (def- rl-abi-shim-src () -> str
@@ -54,12 +55,6 @@
       "  int rc = rt_cuda_rl_try_dispatch((RtState *)p, n > 2 ? toks[2] : \"\", toks, n, ec, eb, sizeof(eb));"
       "  if (code_out && csz) { snprintf(code_out, csz, \"%s\", ec); } return rc; }")
     "\n"))
-
-;; Keeps non-flag (non-'-'-prefixed) object paths from a flag list in O(N).
-(def- keep-non-flags ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc)
-    (let ((x (car xs)))
-      (keep-non-flags (cdr xs) (if (and (fx> (len x) 0) (not (fx= (byte x 0) 45))) (cons x acc) acc)))))
 
 ;; Compiles and executes m17_cuda_rl_cabi_test inside tmp.
 (def- run-suite! ((cc-cmd (list str)) (alien str)

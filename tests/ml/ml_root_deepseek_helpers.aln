@@ -1,0 +1,23 @@
+;;; ML top-level tests: DeepSeek decode fixture helpers.
+
+(module ml_root_deepseek_helpers
+  (export
+    trace-steps)
+
+  (import ml.deepseek_r1_tp8 :as ds)
+  (import ml.runtime :as rt)
+  (import ml_root_test_helpers :only (f32-strs must route-lines))
+
+  ;; Decode steps k..steps of trace!: (step lines . route lines); step k's input token sits at position sl + k - 1.
+  (def trace-steps ((sess rt/RtSession) (e ds/DsEngine) (k i64) (steps i64) (vl i64) (nmoe i64) (tk i64) (sl i64)
+                     (acc (list str)) (racc (list str))) -> (pair (list str) (list str))
+    (!io !fs-ro !net !try)
+    (if (fx> k steps)
+      (cons (reverse acc) racc)
+      (let* ((tok (car (ds/ds-decode-step! sess e 1)))
+             (lg (must "download logits" (rt/rt-download-f32 sess (ds/dsengine-logits e))))
+             (rv (if (fx> nmoe 0) (must "download routing" (rt/rt-download-i32 sess (ds/ds-engine-route-rec e)))
+                     (i32-vec-make 1 0))))
+        (trace-steps sess e (fx+ k 1) steps vl nmoe tk sl
+                     (cons (cat "STEP " (str k) " " (str tok) " " (string-join (f32-strs lg (fx- vl 1) nil) " ")) acc)
+                     (route-lines rv nmoe 1 tk (fx+ sl (fx- k 1)) 0 0 racc))))))

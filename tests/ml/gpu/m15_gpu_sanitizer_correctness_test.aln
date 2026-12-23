@@ -18,12 +18,7 @@
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
 (import ml.runtime_build :as rb)
-
-;; Asserts (ok . val) and returns val.
-(def- ok! ((name str) (res (pair sym any))) -> any
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAIL " name ": " (format-sexp res)))))
+(import ml_gpu_test_helpers :only (ok!))
 
 ;; Returns integer from rt-info.
 (def- info-int! ((sess any) (key str)) -> i64 (!io !net !try)

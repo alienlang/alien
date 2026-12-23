@@ -18,6 +18,7 @@
 (import ml.dist_4gpu :as d4)
 (import ml.llama3_70b_tp4 :as l3)
 (import ml.pd_disagg_70b :as pd)
+(import ml_llm_test_helpers :only (arg-or has-flag say0 spawn-all!))
 
 ;; Unwraps (ok . v) or raises with context label.
 (def- must ((what str) (r (pair sym any))) -> any !try
@@ -26,22 +27,6 @@
 ;; Raises unless cond-ok is true.
 (def- check! ((label str) (cond-ok bool)) -> bool !try
   (if cond-ok t (error (cat "FAILED [" label "]"))))
-
-;; Prints message on world rank 0 only.
-(def- say0 ((rank i64) (msg str)) -> bool !io
-  (if (fx= rank 0) (print msg) nil)
-  t)
-
-;; Parses optional CLI flag with default value.
-(def- arg-or ((args (list str)) (flag str) (default str)) -> str
-  (cond
-    ((null args) default)
-    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
-    (t (arg-or (cdr args) flag default))))
-
-;; Returns true when boolean CLI flag is present.
-(def- has-flag ((args (list str)) (flag str)) -> bool
-  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
 
 ;; Parses integer in [lo, hi] strictly or raises.
 (def- req-int ((label str) (text str) (lo i64) (hi i64)) -> i64 !try
@@ -530,14 +515,6 @@
     (must "pd-mesh-destroy" (pd/pd-mesh-destroy! sess m))
     (check-no-leaks! sess "final")
     (if (fx= (must "rt-stop" (rt/rt-stop sess)) 0) 0 (error "daemon stop failed"))))
-
-;; Spawns 8 rank worker processes on GPUs 0..7.
-(def- spawn-all! ((exe str) (args (list str)) (port i64) (dir str) (r i64) (acc (list i64))) -> (list i64) !exec
-  (if (fx= r 8)
-    (reverse acc)
-    (let ((p (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str r)
-                                       "--port" (str port) "--dir" dir) args))))
-      (spawn-all! exe args port dir (fx+ r 1) (cons p acc)))))
 
 ;; Relays child stdout lines until exit and returns exit status.
 (def- relay! ((proc i64)) -> i64 (!io !exec)

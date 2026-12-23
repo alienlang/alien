@@ -1,0 +1,15 @@
+;;; ML recsys tests: error checks for supplied thunks.
+
+(module ml_recsys_try_helpers
+  (export
+    assert-raises fails-p)
+
+  (import ml_recsys_test_helpers :only (assert-true))
+
+  ;; Asserts thunk raises an error.
+  (def assert-raises ((msg str) (f (fn () any))) -> bool !try
+    (assert-true msg (eq (at (xa-try f) 0) 'err)))
+
+  ;; Returns t when thunk raises an error.
+  (def fails-p ((thunk (fn () any))) -> bool !try
+    (eq (at (xa-try thunk) 0) 'err)))

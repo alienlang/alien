@@ -10,6 +10,7 @@
 (import ml.tabular_layers :as tab)
 (import ml.cuda_ple :as cple)
 (import ml.cuda_node_tree :as cnode)
+(import ml_recsys_try_helpers :only (fails-p))
 
 (def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
 
@@ -20,10 +21,6 @@
   (if (num/f64-le (abs-f64 (f64- got want)) tol)
     0
     (error (cat "FAIL: " msg " got=" (f64->str got) " want=" (f64->str want)))))
-
-;; True when thunk raises an error.
-(def fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
 
 ;; True when thunk raises an error whose message starts with prefix (pins the guard that fired).
 (def fails-with-p ((thunk (fn () any)) (prefix str)) -> bool !try

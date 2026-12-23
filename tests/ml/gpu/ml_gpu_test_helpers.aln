@@ -1,0 +1,173 @@
+;;; ML gpu tests: shared harness helpers.
+
+(module ml_gpu_test_helpers
+  (export
+    abs-f64 arg-after assert-contains assert-eq assert-err assert-ok assert-true checked! cli-get
+    det-f32 div-ceil-pos expect-ok fill-f32! fill-i64! get-out-buf info-field
+    json-f64-vec-to-list-loop list-to-pvec ok! pvec-fill-n pvec-to-list-all run-nvdisasm-one
+    run-valgrind-cases!)
+
+  (import str :as s)
+  (import sh :as sh)
+
+  ;; Returns absolute f64 value.
+  (def abs-f64 ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Returns the argument following flag in argv, or "" when absent.
+  (def arg-after ((argv (list str)) (flag str)) -> str
+    (cond
+      ((or (null argv) (null (cdr argv))) "")
+      ((equal (car argv) flag) (car (cdr argv)))
+      (t (arg-after (cdr argv) flag))))
+
+  ;; Assert that haystack string contains needle substring.
+  (def assert-contains (name haystack needle)
+    (if (and (stringp haystack) (s/contains haystack needle))
+      t
+      (error (cat "ASSERTION FAILED in " name ": expected substring \"" needle "\" not found"))))
+
+  ;; Raises unless expected and actual are structurally equal.
+  (def assert-eq ((name str) (expected any) (actual any)) -> bool
+    (if (equal expected actual)
+      t
+      (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                  " got " (format-sexp actual)))))
+
+  ;; Assert that result pair res is (err . msg) and return msg.
+  (def assert-err (name res)
+    (if (and (pairp res) (eq (car res) 'err))
+      (cdr res)
+      (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+  ;; Assert that result pair res is (ok . val) and return val.
+  (def assert-ok (name res)
+    (if (and (pairp res) (eq (car res) 'ok))
+      (cdr res)
+      (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+  ;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
+  (def assert-true (name cond-val)
+    (if cond-val
+      t
+      (error (cat "ASSERTION FAILED (expected true): " name))))
+
+  ;; Runs a compiler or test case with a bounded runtime and preserves failure diagnostics.
+  (def checked! ((timer str) (seconds str) (args (list str))) -> bool !exec
+    (let ((result (sh/exec-cmd (cons timer (cons seconds args)) "")))
+      (if (fx= (at result 0) 0)
+        t
+        (error (cat (format-sexp args) " failed: " (at result 1) (at result 2))))))
+
+  ;; Reads --flag value from argv list.
+  (def cli-get ((args (list str)) (flag str) (dflt str)) -> str
+    (cond ((or (null args) (null (cdr args))) dflt)
+          ((equal (car args) flag) (car (cdr args)))
+          (t (cli-get (cdr args) flag dflt))))
+
+  ;; Creates a deterministic f32-vec of length n seeded by seed.
+  (def det-f32 ((n i64) (seed i64) (sc f64)) -> f32-vec
+    (det-f32-lp 0 n seed sc (f32-vec-make n 0.0)))
+
+  ;; Builds a deterministic f32-vec of length n with values in [-scale, +scale].
+  (def- det-f32-lp ((i i64) (n i64) (st i64) (sc f64) (v !f32-vec)) -> f32-vec
+    (if (fx>= i n)
+      v
+      (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+             (u (f64- (f64/ (f64 (fxand (fxshr nx 8) 65535)) 32768.0) 1.0)))
+        (det-f32-lp (fx+ i 1) n nx sc (f32-vec-set v i (f64* u sc))))))
+
+  ;; Compute positive integer ceiling division ceil(a / b) for grid dimension calculation.
+  (def div-ceil-pos (a b)
+    (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Unwraps (ok . v); raises with the original (err . msg) on failure.
+  (def expect-ok ((label str) (r (pair sym any))) -> any !io
+    (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
+
+  ;; Writes xs into the unique f32-vec in place starting at index i.
+  (def fill-f32! ((fv !f32-vec) (i i64) (xs (list f64))) -> !f32-vec
+    (if (null xs)
+      fv
+      (let (((fv1 !f32-vec) (put fv i (car xs))))
+        (fill-f32! fv1 (fx+ i 1) (cdr xs)))))
+
+  ;; Writes xs into the unique i64-vec in place starting at index i.
+  (def fill-i64! ((iv !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+    (if (null xs)
+      iv
+      (let (((iv1 !i64-vec) (put iv i (car xs))))
+        (fill-i64! iv1 (fx+ i 1) (cdr xs)))))
+
+  ;; Extract a named output buffer from sim-launch's out-bufs-map, failing if missing.
+  (def get-out-buf (name out-map param-name)
+    (let ((b (map-get-or out-map param-name nil)))
+      (assert-true (cat name " has out buf " param-name) (not (null b)))
+      b))
+
+  ;; Returns the integer value of KEY=N in a PLAN_INFO payload, or -1 on miss.
+  (def info-field ((payload str) (key str)) -> i64
+    (let* ((kw (cat key "="))
+           (i (string-find payload kw 0)))
+      (if (fx< i 0)
+        -1
+        (let* ((start (fx+ i (len kw)))
+               (j (string-find payload " " start))
+               (end (if (fx< j 0) (len payload) j))
+               (v (s/parse-int-strict (sub payload start end))))
+          (if (null v) -1 v)))))
+
+  ;; Convert a JSON vector of numbers into a list of f64 values.
+  (def json-f64-vec-to-list-loop (v i n acc)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((raw (at v i))
+             (fv (if (f64p raw) raw (f64 raw))))
+        (json-f64-vec-to-list-loop v (fx+ i 1) n (cons fv acc)))))
+
+  ;; Tail-recursively converts a list into a persistent vector.
+  (def list-to-pvec (xs pv)
+    (if (null xs)
+      pv
+      (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
+
+  ;; Unwraps (ok . val) or raises a labeled failure error.
+  (def ok! ((name str) (res (pair sym any))) -> any
+    (if (and (pairp res) (eq (car res) 'ok))
+      (cdr res)
+      (error (cat "FAIL " name ": " (format-sexp res)))))
+
+  ;; Tail-recursively pushes n copies of val onto persistent vector pv.
+  (def pvec-fill-n (n val pv)
+    (if (fx<= n 0)
+      pv
+      (pvec-fill-n (fx- n 1) val (pvec-push pv val))))
+
+  ;; Converts a persistent vector to a list.
+  (def pvec-to-list-all (pv)
+    (pvec-to-list-rev pv (fx- (pvec-len pv) 1) nil))
+
+  ;; Tail-recursively extracts persistent vector elements in index order.
+  (def- pvec-to-list-rev (pv i acc)
+    (if (fx< i 0)
+      acc
+      (pvec-to-list-rev pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+  ;; Disassemble one cubin with nvdisasm, asserting rc == 0 and returning the SASS stdout string.
+  (def run-nvdisasm-one (nvdisasm-bin name cubin-path) !exec
+    (let* ((res (sh/exec-cmd (list nvdisasm-bin cubin-path) ""))
+           (rc (at res 0))
+           (out-s (at res 1))
+           (err-s (at res 2)))
+      (if (not (fx= rc 0))
+        (error (cat "nvdisasm FAILED for " name " (rc=" (str rc) "):\n" out-s "\n" err-s))
+        out-s)))
+
+  ;; Runs every fault-injection case under Valgrind Memcheck (0 errors, 0 definite/indirect leaks).
+  (def run-valgrind-cases! ((vg str) (exe str) (timer str) (cases (list str))) -> bool (!io !exec)
+    (if (null cases)
+      t
+      (let ((test (car cases)))
+        (checked! timer "60" (list vg "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
+                                   "--error-exitcode=99" exe test))
+        (run-valgrind-cases! vg exe timer (cdr cases))))))

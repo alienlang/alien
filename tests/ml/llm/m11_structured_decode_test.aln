@@ -21,16 +21,7 @@
 (import ml.llama3_serve :as l3)
 (import ml.llama3_scheduler :as sv)
 (import ml.structured_decode :as sd)
-
-;; Unwraps an (ok . v) result or raises a labelled failure.
-(def must (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAILED [" name "]: " (format-sexp res)))))
-
-;; Raises unless ok is truthy; prints a PASS line otherwise.
-(def check! (name ok) !io
-  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
+(import ml_llm_test_helpers :only (check! jn must))
 
 ;; Raw RPC call returning payload or raising on error.
 (def x!! (sess cmd) (!io !net !try !dyn)
@@ -47,13 +38,6 @@
            (s/starts-with (cdr rr) (cat "ERR " rid " " want-code)))
        (check! name t))
       (t (error (cat "FAILED [" name "]: expected " want-code ", got: " (str (cdr rr))))))))
-
-;; Space-joins tokens.
-(def jn (xs) (string-join (jn-go xs nil) " "))
-
-;; Converts list elements to strings.
-(def jn-go (xs acc)
-  (if (null xs) (reverse acc) (jn-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
 
 ;; Reads an integer field from runtime INFO.
 (def info-int (sess key) (!io !net !try !dyn)

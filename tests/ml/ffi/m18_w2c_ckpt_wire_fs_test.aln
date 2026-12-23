@@ -9,11 +9,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
-
-;; Resolves a repo-local tool under build/ or falls back to PATH.
-(def- find-tool ((name str)) -> str (!fs-ro !exec)
-  (let ((local (sh/path-join "build" name)))
-    (if (sh/exec-p local) local (or (sh/which name) name))))
+(import ml_ffi_test_helpers :only (collect-nm-syms find-leaked-sym find-tool))
 
 ;; Asserts cond is true, raising a diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -35,30 +31,6 @@
         (chk! (cat "nm -u rc for " name) (fx= (at nr 0) 0))
         (chk! (cat "nm -u non-empty for " name ": " (at nr 1)) (fx= (len (s/trim (at nr 1))) 0))))
     out-o))
-
-;; Parses POSIX nm output lines into a map of defined symbol names.
-(def- collect-nm-syms ((lines (list str)) (want-global bool) (acc (map str bool))) -> (map str bool)
-  (if (null lines)
-    acc
-    (let* ((ln (s/trim (car lines)))
-           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
-      (if (and (pairp parts) (pairp (cdr parts)))
-        (let* ((nm (car parts))
-               (ty (car (cdr parts)))
-               (keep (if want-global
-                       (and (fx= (len ty) 1) (fx>= (byte ty 0) 65) (fx<= (byte ty 0) 90) (not (equal ty "U")))
-                       (not (equal ty "U")))))
-          (collect-nm-syms (cdr lines) want-global (if keep (put acc nm t) acc)))
-        (collect-nm-syms (cdr lines) want-global acc)))))
-
-;; Checks that no symbol from ks appears in exp, returning the first leaked name or "".
-(def- find-leaked-sym ((ks (list str)) (exp (map str bool))) -> str
-  (if (null ks)
-    ""
-    (let ((k (car ks)))
-      (if (or (get-or exp k nil) (get-or exp (cat "_" k) nil))
-        k
-        (find-leaked-sym (cdr ks) exp)))))
 
 ;; Portable fail-closed symbol-leak audit: EVERY defined global in leaf .o files vs REQUIRED libalien_ml_rt.{so,dylib}.
 (def- audit-so-no-leaks! ((objs (list str))) -> bool (!io !fs-ro !exec)

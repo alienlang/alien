@@ -11,15 +11,7 @@
 (import ml.runtime :as rt)
 (import ml.bin_codec :as bc)
 (import ml.cuda_recsys_sparse_emb :as rse)
-
-(def- unwrap ((lbl str) (r any)) -> any
-  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
-
-(def- assert-true ((msg str) (ok bool)) -> bool
-  (if ok t (error (cat "ASSERT_FAIL: " msg))))
-
-(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
-  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+(import ml_recsys_test_helpers :only (assert-true param-refs unwrap))
 
 (def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
   (let* ((kl (rt/rt-kernel-list sess))

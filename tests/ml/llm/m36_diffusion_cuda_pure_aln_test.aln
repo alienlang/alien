@@ -12,11 +12,7 @@
 
 (import sh :as sh)
 (import diffusion_ptx_all :as dptx)
-
-;; Counts non-overlapping occurrences of sub in s.
-(def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
-  (let ((idx (string-find s sub pos)))
-    (if (fx< idx 0) acc (count-sub s sub (fx+ idx (len sub)) (fx+ acc 1)))))
+(import ml_llm_test_helpers :only (count-sub resolve-tool))
 
 ;; True iff s contains sub.
 (def- has? ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))
@@ -24,22 +20,6 @@
 ;; Fails the test with msg unless ok; returns 0 on success.
 (def- check! ((msg str) (ok bool)) -> i64 !io
   (if ok 0 (progn (print (cat "FAIL: " msg)) (error msg))))
-
-;; Helper scanning candidate tool paths/commands.
-(def- resolve-cands ((cands (list str))) -> str (!fs-ro !exec)
-  (if (null cands) ""
-    (let ((c (car cands)))
-      (cond
-        ((sh/exec-p c) c)
-        ((not (null (sh/which c))) (or (sh/which c) ""))
-        (t (resolve-cands (cdr cands)))))))
-
-;; Resolves an executable from env override or standard public fallback list.
-(def- resolve-tool ((env-k str) (cands (list str))) -> str (!fs-ro !exec)
-  (let ((ev (sh/getenv env-k)))
-    (if (and (not (null ev)) (not (equal ev "")) (sh/exec-p ev)) ev
-      (let ((w (resolve-cands cands)))
-        (if (equal w "") (car cands) w)))))
 
 ;; Checks --caps none --check-only on every module path in files.
 (def- check-caps-none ((alien str) (files (list str))) -> i64 (!io !fs-ro !exec)

@@ -23,6 +23,7 @@
 (import ml.ptx_interp :as pi)
 (import ml.simt_sim :as sim)
 (import ml.bin_codec :as bc)
+(import ml_ffi_test_helpers :only (all-entries-seen? classify-arch-probe find-ptxas has? strip-info-prefix))
 
 ;; Resolves alien-run binary from env or repo-relative build/alien-run.
 (def- resolve-alien-run () -> str (!io !fs-ro !exec !try)
@@ -82,10 +83,6 @@
 ;; Aborts with a descriptive error if ok is false.
 (def- check! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w5b5_gir_batch_test: FAIL: " msg))))
-
-;; True iff needle occurs in hay at or after 0.
-(def- has? ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
 
 ;; Counts LF-delimited lines in s in O(N).
 (def- count-lines ((s str) (pos i64) (n i64) (acc i64)) -> i64
@@ -402,18 +399,6 @@
   (or (has? ln "bytes stack frame") (has? ln "spill stores")
       (has? ln "spill loads") (has? ln "stack frame")))
 
-;; Strips "<prog> info<spaces>:<spaces>" accepting ptxas/ptxas129/ptxas13 prefixes, or nil.
-(def- strip-info-prefix ((tl str)) -> (? str)
-  (let ((i (string-find tl " info" 0)))
-    (if (fx<= i 0)
-      nil
-      (let* ((prog (sub tl 0 i))
-             (col (string-find tl ":" (fx+ i 5))))
-        (if (and (fx< (string-find prog " " 0) 0) (has? prog "ptxas")
-                 (fx> col (fx+ i 4)) (equal (s/trim (sub tl (fx+ i 5) col)) ""))
-          (s/trim (sub tl (fx+ col 1) (len tl)))
-          nil)))))
-
 ;; Single-pass O(N) HAMT state machine binding each 0-stack/0-spill line to its entry & Function properties.
 (def- scan-ptxas-entries ((ls (list str)) (cur (? str)) (pend bool) (seen any) (cnt i64)) -> any
   (if (null ls)
@@ -439,30 +424,12 @@
            nil))
         (t (scan-ptxas-entries (cdr ls) cur pend seen cnt))))))
 
-;; Returns t iff every name in exp-names is present in HAMT seen.
-(def- all-entries-seen? ((exp-names (list str)) (seen any)) -> bool
-  (cond ((null exp-names) t) ((not (has seen (car exp-names))) nil) (t (all-entries-seen? (cdr exp-names) seen))))
-
 ;; Fail-closed per-entry bound ptxas log verifier: 0 warnings, exact HAMT binding for every entry in exp-names.
 (def- ptxas-zero-spill-ok? ((log str) (exp-names (list str))) -> bool
   (if (has? (string-downcase log) "warning")
     nil
     (let ((res (scan-ptxas-entries (split-lines log 0 (len log) nil) nil nil (map) 0)))
       (and (pairp res) (fx= (car res) (length exp-names)) (all-entries-seen? exp-names (cdr res))))))
-
-;; True when child exit code rc indicates a POSIX signal crash (negative -sig or shell 128+sig).
-(def- signal-crash-rc? ((rc i64)) -> bool
-  (or (fx< rc 0) (and (fx> rc 128) (fx<= rc 192))))
-
-;; Classifies ptxas arch probe result: checks POSIX signal crashes BEFORE unsupported-arch messages.
-(def- classify-arch-probe ((rc i64) (msg str)) -> sym
-  (cond
-    ((fx= rc 0) 'ok)
-    ((signal-crash-rc? rc) 'error)
-    ((or (has? msg "is not defined for option 'gpu-name'")
-         (has? msg "Unsupported .target")
-         (has? msg "Unsupported .version")) 'unsupported)
-    (t 'error)))
 
 ;; Self-tests per-entry bound ptxas scanner and signal-safe arch classifier on positive and negative fixtures.
 (def- self-test-ptxas-scanner! () -> bool !io
@@ -493,19 +460,6 @@
             (eq (classify-arch-probe 255 "Value 'sm_103' is not defined for option 'gpu-name'") 'unsupported))
     (print "[PASS] ptxas HAMT per-entry bound 0-stack/0-spill scanner & signal-crash self-test (pos + neg)")
     t))
-
-;; Resolves ptxas binary via ALIEN_ML_PTXAS, PTXAS_BIN, PTXAS, PATH, or /usr/local/cuda/bin/ptxas.
-(def- find-ptxas () -> (? str) (!io !fs-ro !exec !try)
-  (let ((e1 (sh/getenv-or "ALIEN_ML_PTXAS" ""))
-        (e2 (sh/getenv-or "PTXAS_BIN" ""))
-        (e3 (sh/getenv-or "PTXAS" "")))
-    (cond
-      ((and (fx> (len e1) 0) (sh/exec-p e1)) e1)
-      ((and (fx> (len e2) 0) (sh/exec-p e2)) e2)
-      ((and (fx> (len e3) 0) (sh/exec-p e3)) e3)
-      ((stringp (sh/which "ptxas")) (sh/which "ptxas"))
-      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
-      (t nil))))
 
 ;; Probes whether ptxas supports arch (e.g. sm_80, sm_90a); fails closed on signal crashes and unexpected errors.
 (def- ptxas-has-arch? ((ptxas str) (dir str) (arch str)) -> bool (!io !fs !fs-ro !exec !try)

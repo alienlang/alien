@@ -12,15 +12,7 @@
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
 (import ml.recsys :as rec)
-
-;; Fails with both sides when a regression value differs from the fixed behavior.
-(def- same ((where str) (expected any) (actual any)) -> bool
-  (if (equal expected actual) t
-    (error (cat where ": expected " (str expected) ", got " (str actual)))))
-
-;; Unwraps an RPC result, turning a daemon failure into a test failure.
-(def- ok ((r (pair sym any))) -> any
-  (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+(import ml_recsys_test_helpers :only (ok s-int same))
 
 ;; Builds an i64-vec from a list literal.
 (def- iv ((xs (list i64))) -> i64-vec
@@ -80,10 +72,6 @@
     (raises "hit-rate truncated gt" (lambda () (ann/ann-hit-rate-at-k q2-labels 2 short 2 2 2)))
     (raises "mrr truncated labels" (lambda () (ann/ann-mrr short 2 q2-gt 2 2)))
     (raises "mrr truncated gt" (lambda () (ann/ann-mrr q2-labels 2 short 2 2)))))
-
-;; Parses a decimal INFO field.
-(def- s-int ((x str)) -> i64
-  (let ((v (strx/parse-int-strict x))) (if (null v) (error (cat "bad INFO integer: " x)) v)))
 
 ;; Collects v[i..] into a list, building it backwards.
 (def- ivec-list ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)

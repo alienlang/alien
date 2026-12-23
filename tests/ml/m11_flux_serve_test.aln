@@ -20,16 +20,13 @@
 (import ml.safetensors :as st)
 (import ml.llama3_serve :as l3)
 (import ml.flux_serve :as fx)
+(import ml_root_test_helpers :only (check!))
 
 ;; Unwraps an (ok . v) pair or raises with a clear label.
 (def must (name res)
   (if (and (pairp res) (eq (car res) 'ok))
     (cdr res)
     (error (cat "FAILED [" name "]: " (format-sexp res)))))
-
-;; Asserts ok is truthy and prints a PASS marker.
-(def check! (name ok) !io
-  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
 
 ;; Joins command tokens with spaces.
 (def jn (xs)

@@ -7,12 +7,8 @@
 (import ml.math_pure :as mp)
 (import ml.runtime :as rt)
 (import ml.cuda_recsys_hstu :as hs)
-
-(def- assert-true ((msg str) (ok bool)) -> bool
-  (if ok t (error (cat "ASSERT_FAIL: " msg))))
-
-(def- assert-raises ((msg str) (f (fn () any))) -> bool !try
-  (assert-true msg (eq (at (xa-try f) 0) 'err)))
+(import ml_recsys_test_helpers :only (assert-true))
+(import ml_recsys_try_helpers :only (assert-raises))
 
 (def- unwrap ((who str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat who ": " (format-sexp r)))))

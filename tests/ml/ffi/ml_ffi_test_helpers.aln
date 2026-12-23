@@ -1,0 +1,229 @@
+;;; Shared helpers for the ML ffi test suites.
+
+(module ml_ffi_test_helpers
+  (export
+    all-entries-seen? check! classify-arch-probe collect-nm-syms count-occ count-zero-spill-lines
+    entry-from-map extract-c-ptx find-alien find-alien-run find-leaked-sym find-ptxas find-tool
+    has? index-entries-go keep-non-flags parse-entry-name ptx-lit-p ptxas-has-arch?
+    ptxas-info-body signal-crash-rc? strip-info-prefix)
+
+  (import str :as s)
+  (import sh :as sh)
+
+  ;; Returns t iff every expected entry name in exp-names is present in HAMT seen.
+  (def all-entries-seen? ((exp-names (list str)) (seen any)) -> bool
+    (cond ((null exp-names) t) ((not (has seen (car exp-names))) nil) (t (all-entries-seen? (cdr exp-names) seen))))
+
+  ;; Asserts ok is true, raising error with msg on failure.
+  (def check! ((msg str) (ok bool)) -> bool !io
+    (if ok t (error (cat "FAIL: " msg))))
+
+  ;; Classifies ptxas arch probe result: checks POSIX signal crashes BEFORE unsupported-arch messages.
+  (def classify-arch-probe ((rc i64) (msg str)) -> sym
+    (cond
+      ((fx= rc 0) 'ok)
+      ((signal-crash-rc? rc) 'error)
+      ((or (has? msg "is not defined for option 'gpu-name'")
+           (has? msg "Unsupported .target")
+           (has? msg "Unsupported .version")) 'unsupported)
+      (t 'error)))
+
+  ;; Parses POSIX nm output lines into a map of defined symbol names (type T/D/B/R/W/A/V).
+  (def collect-nm-syms ((lines (list str)) (want-global bool) (acc (map str bool))) -> (map str bool)
+    (if (null lines)
+      acc
+      (let* ((ln (s/trim (car lines)))
+             (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
+        (if (and (pairp parts) (pairp (cdr parts)))
+          (let* ((nm (car parts))
+                 (ty (car (cdr parts)))
+                 (keep (if want-global
+                         (and (fx= (len ty) 1) (fx>= (byte ty 0) 65) (fx<= (byte ty 0) 90) (not (equal ty "U")))
+                         (not (equal ty "U")))))
+            (collect-nm-syms (cdr lines) want-global (if keep (put acc nm t) acc)))
+          (collect-nm-syms (cdr lines) want-global acc)))))
+
+  ;; Counts non-overlapping occurrences of needle in hay at or after index i.
+  (def count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
+    (let ((j (string-find hay needle i)))
+      (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+  ;; Returns exact count of zero-stack/zero-spill summary lines in ptxas output.
+  (def count-zero-spill-lines ((out str)) -> i64
+    (count-zero-spill-lines-go (s/split-lines out) 0))
+
+  ;; Counts lines whose trimmed text equals the exact 0-stack/0-spill ptxas summary (rejects "80 bytes stack frame...").
+  (def- count-zero-spill-lines-go ((ls (list str)) (acc i64)) -> i64
+    (if (null ls)
+      acc
+      (count-zero-spill-lines-go
+        (cdr ls)
+        (if (equal (s/trim (car ls)) "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+          (fx+ acc 1)
+          acc))))
+
+  ;; Looks up one entry block from O(N) HAMT entry-map emap, failing if absent.
+  (def entry-from-map ((emap any) (kname str)) -> str !io
+    (let ((blk (get emap kname)))
+      (check! (cat "entry present: " kname) (stringp blk))
+      (str blk)))
+
+  ;; Extracts static const char <arr-name>[] from generated overlay header text hdr.
+  (def extract-c-ptx ((hdr str) (arr-name str)) -> str !io
+    (let* ((marker (cat "static const char " arr-name "[] ="))
+           (pos (string-find hdr marker 0)))
+      (check! (cat arr-name " declaration present") (fx>= pos 0))
+      (let* ((tail (sub hdr (fx+ pos (len marker)) (len hdr)))
+             (semi (string-find tail ";\n" 0)))
+        (check! (cat arr-name " terminator present") (fx>= semi 0))
+        (extract-ptx-lines (s/split-lines (sub tail 0 semi)) nil))))
+
+  ;; Unescapes quoted C string lines from a generated PTX array in O(N).
+  (def- extract-ptx-lines ((lines (list str)) (acc (list str))) -> str
+    (if (null lines)
+      (string-join (reverse acc) "")
+      (let* ((ln (s/trim (car lines)))
+             (n (len ln)))
+        (if (and (fx>= n 2) (fx= (byte ln 0) 34) (fx= (byte ln (fx- n 1)) 34))
+          (let* ((inner (sub ln 1 (fx- n 1)))
+                 (unesc (s/replace-all (s/replace-all inner "\\n" "\n") "\\\"" "\"")))
+            (extract-ptx-lines (cdr lines) (cons unesc acc)))
+          (extract-ptx-lines (cdr lines) acc)))))
+
+  ;; Finds the Alien compiler binary (ALIEN_BIN, build/alien, or PATH), or "" if absent.
+  (def find-alien () -> str (!io !fs-ro !exec)
+    (let ((env-bin (sh/getenv-or "ALIEN_BIN" "")))
+      (cond
+        ((and (fx> (len env-bin) 0) (sh/exec-p env-bin)) env-bin)
+        ((sh/exec-p "build/alien") "build/alien")
+        ((sh/which "alien") (let ((w (sh/which "alien"))) (if (stringp w) w "")))
+        (t ""))))
+
+  ;; Locates build/alien-run or PATH alien-run.
+  (def find-alien-run () -> str (!fs-ro !exec)
+    (if (and (sh/file-p "build/alien-run") (sh/exec-p "build/alien-run"))
+      "./build/alien-run"
+      (let ((w (sh/which "alien-run")))
+        (if (stringp w) w (error "alien-run not found")))))
+
+  ;; Checks that no symbol from leaf-syms appears in exp-syms, returning the first leaked name or "".
+  (def find-leaked-sym ((ks (list str)) (exp (map str bool))) -> str
+    (if (null ks)
+      ""
+      (let ((k (car ks)))
+        (if (or (get-or exp k nil) (get-or exp (cat "_" k) nil))
+          k
+          (find-leaked-sym (cdr ks) exp)))))
+
+  ;; Resolves ptxas binary via ALIEN_ML_PTXAS, PTXAS_BIN, PTXAS, PATH, or /usr/local/cuda/bin/ptxas.
+  (def find-ptxas () -> (? str) (!io !fs-ro !exec !try)
+    (let ((e1 (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+          (e2 (sh/getenv-or "PTXAS_BIN" ""))
+          (e3 (sh/getenv-or "PTXAS" "")))
+      (cond
+        ((and (fx> (len e1) 0) (sh/exec-p e1)) e1)
+        ((and (fx> (len e2) 0) (sh/exec-p e2)) e2)
+        ((and (fx> (len e3) 0) (sh/exec-p e3)) e3)
+        ((stringp (sh/which "ptxas")) (sh/which "ptxas"))
+        ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+        (t nil))))
+
+  ;; Resolves a repo-local tool under build/ or falls back to PATH.
+  (def find-tool ((name str)) -> str (!fs-ro !exec)
+    (let ((local (sh/path-join "build" name)))
+      (if (sh/exec-p local) local (or (sh/which name) name))))
+
+  ;; True iff needle occurs in hay at or after 0.
+  (def has? ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; Indexes all .visible .entry blocks in ONE O(N) pass, returning (ordered-names . entry-map).
+  (def index-entries-go ((ptx str) (pos i64) (n i64) (names (list str)) (emap any)) -> (pair (list str) any)
+    (let ((st (string-find ptx ".visible .entry " pos)))
+      (if (fx< st 0)
+        (cons (reverse names) emap)
+        (let* ((ns (fx+ st 16))
+               (lp (string-find ptx "(" ns)))
+          (if (fx< lp 0)
+            (cons (reverse names) emap)
+            (let* ((kn (s/trim (sub ptx ns lp)))
+                   (nx (string-find ptx ".visible .entry " lp))
+                   (end (if (fx< nx 0) n nx)))
+              (index-entries-go ptx end n (cons kn names) (put emap kn (sub ptx st end)))))))))
+
+  ;; Keeps non-flag (non-'-'-prefixed) object paths from a flag list in O(N).
+  (def keep-non-flags ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let ((x (car xs)))
+        (keep-non-flags (cdr xs) (if (and (fx> (len x) 0) (not (fx= (byte x 0) 45))) (cons x acc) acc)))))
+
+  ;; Parses the kernel name from a trimmed line starting with ".visible .entry ".
+  (def parse-entry-name ((ln str)) -> str
+    (let* ((rest (s/trim (sub ln 16 (len ln))))
+           (lp (bytes-find-byte rest 0 40)))
+      (if (fx< lp 0) (s/trim rest) (s/trim (sub rest 0 lp)))))
+
+  ;; True when string literal lit contains any PTX opcode or directive marker.
+  (def ptx-lit-p ((lit str)) -> bool
+    (or (s/contains lit ".version ") (s/contains lit ".target ") (s/contains lit ".entry")
+        (s/contains lit ".reg ") (s/contains lit ".param ")
+        (s/contains lit "ld.global") (s/contains lit "st.global")
+        (s/contains lit "ld.shared") (s/contains lit "st.shared")
+        (s/contains lit "fma.rn") (s/contains lit "mma.sync")
+        (s/contains lit "bar.sync") (s/contains lit "shfl.sync")
+        (s/contains lit "mov.u") (s/contains lit "add.s") (s/contains lit "add.u")
+        (s/contains lit "mad.lo") (s/contains lit "mul.wide")
+        (s/contains lit "setp.") (s/contains lit "bra ") (s/contains lit "ret;")))
+
+  ;; Probes whether installed ptxas supports arch using a minimal independent probe PTX; fails loudly on crashes.
+  (def ptxas-has-arch? ((ptxas str) (dir str) (arch str)) -> bool (!io !fs !exec !try)
+    (let* ((probe-p (sh/path-join dir "probe_arch.ptx"))
+           (cub (sh/path-join dir (cat "probe_" arch ".cubin"))))
+      (write-file probe-p ".version 7.0\n.target sm_80\n.address_size 64\n")
+      (let* ((r (sh/exec-cmd (list ptxas "-O3" (cat "-arch=" arch) probe-p "-o" cub) ""))
+             (rc (at r 0))
+             (msg (cat (at r 1) "\n" (at r 2))))
+        (cond
+          ((fx= rc 0) t)
+          ((or (fx< rc 0) (and (fx> rc 128) (fx<= rc 192)))
+           (error (cat "ptxas probe crashed on " arch " (rc=" (str rc) "): " msg)))
+          ((or (has? msg "is not defined for option 'gpu-name'")
+               (has? msg "Unsupported .target")
+               (has? msg "not defined for option"))
+           nil)
+          (t (error (cat "ptxas probe failed unexpectedly on " arch " (rc=" (str rc) "): " msg)))))))
+
+  ;; Extracts the trimmed message body from a "<prog> info   : <body>" ptxas line (supporting ptxas/ptxas128/129/135).
+  (def ptxas-info-body ((tl str)) -> (? str)
+    (let ((ii (string-find tl " info" 0)))
+      (if (fx<= ii 0)
+        nil
+        (let* ((prog (sub tl 0 ii))
+               (ci (string-find tl ":" (fx+ ii 5))))
+          (if (and (fx< (string-find prog " " 0) 0) (fx< (string-find prog "\t" 0) 0)
+                   (fx> ci 0) (ws-span-p tl (fx+ ii 5) ci))
+            (s/trim (sub tl (fx+ ci 1) (len tl)))
+            nil)))))
+
+  ;; True when child exit code rc indicates a POSIX signal crash (negative -sig or shell 128+sig).
+  (def signal-crash-rc? ((rc i64)) -> bool
+    (or (fx< rc 0) (and (fx> rc 128) (fx<= rc 192))))
+
+  ;; Strips "<prog> info<spaces>:<spaces>" accepting ptxas/ptxas129/ptxas13 prefixes, or nil.
+  (def strip-info-prefix ((tl str)) -> (? str)
+    (let ((i (string-find tl " info" 0)))
+      (if (fx<= i 0)
+        nil
+        (let* ((prog (sub tl 0 i))
+               (col (string-find tl ":" (fx+ i 5))))
+          (if (and (fx< (string-find prog " " 0) 0) (has? prog "ptxas")
+                   (fx> col (fx+ i 4)) (equal (s/trim (sub tl (fx+ i 5) col)) ""))
+            (s/trim (sub tl (fx+ col 1) (len tl)))
+            nil)))))
+
+  ;; True iff every byte in s[i..end) is ASCII space or tab.
+  (def- ws-span-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((c (byte s i)))
+        (and (or (fx= c 32) (fx= c 9)) (ws-span-p s (fx+ i 1) end))))))

@@ -25,6 +25,7 @@
 (import ml.runtime :as rt)
 (import ml.ckpt :as ckpt)
 (import ml.runtime_build :as rb)
+(import ml_core_test_helpers :only (assert-eq))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and pure utility helpers
@@ -35,13 +36,6 @@
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Asserts structural equality between expected and actual values.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
 
 ;; Asserts that res is (ok . val) and returns val.
 (def- assert-ok ((name str) (res (pair sym any))) -> any

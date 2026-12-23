@@ -14,19 +14,11 @@
 (import ptx_emit_cabi :as cg)
 (import sh :as sh)
 (import str :as s)
+(import ml_ffi_test_helpers :only (count-occ has?))
 
 ;; Reports a failed assertion and aborts.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w5b7_gir_final_test: FAIL: " label))))
-
-;; True when needle occurs in hay.
-(def- has? ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-;; Counts non-overlapping occurrences of needle in hay at or after i.
-(def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
-  (let ((j (string-find hay needle i)))
-    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
 
 ;; Normalizes ASCII whitespace runs into single spaces in O(N).
 (def- norm-ws-go ((src str) (i i64) (n i64) (in-sp bool) (sb !strbuf)) -> str
