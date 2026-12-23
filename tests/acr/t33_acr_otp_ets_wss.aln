@@ -401,8 +401,9 @@
       (otp/pubsub-publish ps topic (cat "msg-" (str n)))
       (ps-publish-n ps topic (fx- n 1)))))
 
-;; Receive a count from a specific subscriber.
+;; Ask a specific subscriber for its count and receive its reply.
 (def- ps-get-count ((subscriber (pid (otp/PubSubSubMsg str)))) -> i64 !actors
+  (send subscriber (otp/PsCtrl 'get-count))
   (recv-match
     ((PsCountMsg p count) :when (equal p subscriber) count)
     ((:after 5000) -1)))
@@ -425,9 +426,6 @@
     (ps-publish-n ps 'sports 2)
     (recv-match ((:after 100) t))
     ;; Check counts: s1=5 (3 news + 2 sports), s2=3 (3 news), s3=2 (2 sports)
-    (send s1 (otp/PsCtrl 'get-count))
-    (send s2 (otp/PsCtrl 'get-count))
-    (send s3 (otp/PsCtrl 'get-count))
     (let* ((c1 (ps-get-count s1))
            (c2 (ps-get-count s2))
            (c3 (ps-get-count s3)))
@@ -438,7 +436,6 @@
       (otp/pubsub-unsubscribe ps 'news s2)
       (otp/pubsub-publish ps 'news "after-unsub")
       (recv-match ((:after 100) t))
-      (send s2 (otp/PsCtrl 'get-count))
       (assert-ok "ps-s2-unsub" (fx= (ps-get-count s2) 3))
       ;; Kill s3 and verify auto-eviction: publish to sports should not hang
       (sup/exit-actor s3 'kill)
@@ -446,9 +443,7 @@
       (otp/pubsub-publish ps 'sports "after-evict")
       (recv-match ((:after 100) t))
       ;; s1 should have 5 + 1 (news) + 1 (sports) = 7
-      (send s1 (otp/PsCtrl 'get-count))
-      (let ((c1b (ps-get-count s1)))
-        (assert-ok "ps-s1-after-evict" (fx= c1b 7)))
+      (assert-ok "ps-s1-after-evict" (fx= (ps-get-count s1) 7))
       ;; Regression: s2 left its last topic (pruned from the monitored set); re-subscribing re-arms
       ;; dead-subscriber eviction for it.
       (otp/pubsub-subscribe ps 'sports s2)
@@ -457,7 +452,6 @@
       (recv-match ((:after 100) t))
       (otp/pubsub-publish ps 'sports "after-resub-evict")
       (recv-match ((:after 100) t))
-      (send s1 (otp/PsCtrl 'get-count))
       (assert-ok "ps-resub-evict" (fx= (ps-get-count s1) 8))
       (send s1 (otp/PsCtrl 'stop))
       (assert-ok "ps-stop" (otp/pubsub-stop ps))
@@ -700,6 +694,12 @@
 (def- str-double ((s str) (k i64)) -> str
   (if (fx<= k 0) s (str-double (cat s s) (fx- k 1))))
 
+;; Receive the next message on conn (recv-label on nil) and require its kind and data (wss-<tag>-kind / -data).
+(def- wss-expect ((conn ws/WsConn) (recv-label str) (tag str) (kind sym) (data str)) -> bool (!io !actors)
+  (let ((m (require-val recv-label (ws/acr-ws-recv conn))))
+    (assert-ok (cat "wss-" tag "-kind") (eq (ws/wsmessage-kind m) kind))
+    (assert-ok (cat "wss-" tag "-data") (equal (ws/wsmessage-data m) data))))
+
 ;; Run WSS test: server + pinned client echo, fragments, ping/pong, close, wrong-pin.
 (def- run-phase-6-wss () -> i64 (!io !fs-ro !actors !dyn)
   (let* (((me (pid WssClosedNotice)) (self))
@@ -718,26 +718,18 @@
     (let ((conn (require-val "wss-connect" (ws/acr-wss-connect-pinned "127.0.0.1" port "/echo" pub opts))))
       ;; 2. Text echo
       (assert-ok "wss-send-text" (ws/acr-ws-send-text conn "hello-wss"))
-      (let ((m1 (require-val "wss-recv-text" (ws/acr-ws-recv conn))))
-        (assert-ok "wss-text-kind" (eq (ws/wsmessage-kind m1) 'text))
-        (assert-ok "wss-text-data" (equal (ws/wsmessage-data m1) "hello-wss")))
+      (wss-expect conn "wss-recv-text" "text" 'text "hello-wss")
       ;; 3. Binary echo (2048 bytes)
       (let ((bin (make-binary-payload 2048)))
         (assert-ok "wss-send-bin" (ws/acr-ws-send-binary conn bin))
-        (let ((m2 (require-val "wss-recv-bin" (ws/acr-ws-recv conn))))
-          (assert-ok "wss-bin-kind" (eq (ws/wsmessage-kind m2) 'binary))
-          (assert-ok "wss-bin-data" (equal (ws/wsmessage-data m2) bin))))
+        (wss-expect conn "wss-recv-bin" "bin" 'binary bin))
       ;; 4. Fragmented text message
       (assert-ok "wss-frag-1" (ws/acr-ws-send-fragment conn 1 nil "frag-A|"))
       (assert-ok "wss-frag-2" (ws/acr-ws-send-fragment conn 0 t "frag-B"))
-      (let ((m3 (require-val "wss-recv-frag" (ws/acr-ws-recv conn))))
-        (assert-ok "wss-frag-kind" (eq (ws/wsmessage-kind m3) 'text))
-        (assert-ok "wss-frag-data" (equal (ws/wsmessage-data m3) "frag-A|frag-B")))
+      (wss-expect conn "wss-recv-frag" "frag" 'text "frag-A|frag-B")
       ;; 5. Ping -> Pong
       (assert-ok "wss-ping" (ws/acr-ws-ping conn "wss-ping-1"))
-      (let ((m4 (require-val "wss-pong" (ws/acr-ws-recv conn))))
-        (assert-ok "wss-pong-kind" (eq (ws/wsmessage-kind m4) 'pong))
-        (assert-ok "wss-pong-data" (equal (ws/wsmessage-data m4) "wss-ping-1")))
+      (wss-expect conn "wss-pong" "pong" 'pong "wss-ping-1")
       ;; 6. Close handshake
       (assert-ok "wss-close" (ws/acr-ws-close conn 1000 "wss-bye"))
       (let ((srv-close (recv-match

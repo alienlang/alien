@@ -20,6 +20,7 @@
 
 (import acr_linear :as lin)
 (import acr_test_helpers :as th)
+(import acr_pure_helpers :only (tok-at))
 
 ;; Abort with label unless ok holds.
 (def- assert-ok ((label str) (ok bool)) -> bool
@@ -113,18 +114,13 @@
     ((not (pairp x)) acc)
     (t (count-form (cdr x) form (count-form (car x) form acc)))))
 
-;; Calls (call | call-void | tailcall "f" ...) of f anywhere inside x.
+;; acc plus the calls (call, call-void or tailcall "f" ...) of f anywhere inside x: its entries in callees.
 (def- count-calls ((x any) (f str) (acc i64)) -> i64
-  (cond
-    ((not (pairp x)) acc)
-    ((and (or (eq (car x) 'call) (eq (car x) 'call-void) (eq (car x) 'tailcall)) (pairp (cdr x))
-          (equal (car (cdr x)) f))
-     (count-calls-in (cdr (cdr x)) f (fx+ acc 1)))
-    (t (count-calls-in x f acc))))
+  (count-str f (callees x nil) acc))
 
-;; count-calls over every element of the (possibly dotted) list xs.
-(def- count-calls-in ((xs any) (f str) (acc i64)) -> i64
-  (if (pairp xs) (count-calls-in (cdr xs) f (count-calls (car xs) f acc)) acc))
+;; acc plus the occurrences of s in xs.
+(def- count-str ((s str) (xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (count-str s (cdr xs) (if (equal (car xs) s) (fx+ acc 1) acc))))
 
 ;; True when the routines in rs named ns hold every call of f in the whole runtime source, so no other routine and no
 ;; Wave R5 body fragment (a quoted let* spliced into a split routine) calls it.
@@ -147,15 +143,22 @@
     ((null (sys-stat (car fs))) (runtime-forms (cdr fs) acc))
     (t (runtime-forms (cdr fs) (append acc (parse-lisp (read-file (car fs))))))))
 
+;; True when x is a top-level `(def- name ...)` form.
+(def- def-named-p ((x any) (name sym)) -> bool
+  (and (pairp x) (eq (car x) 'def-) (pairp (cdr x)) (eq (car (cdr x)) name)))
+
+;; Every `(def- name ...)` form of forms, in source order.
+(def- defs-named ((forms (list any)) (name sym) (acc (list any))) -> (list any)
+  (cond
+    ((null forms) (reverse acc))
+    ((def-named-p (car forms) name) (defs-named (cdr forms) name (cons (car forms) acc)))
+    (t (defs-named (cdr forms) name acc))))
+
 ;; Extract the `(def- xa-air-rt-w1n-stmpl-1 () '(...))` symbol-shorthand table directly from `src/xa_air_rt_w1_num.aln`.
 (def- load-stmpl-list ((forms (list any))) -> (list any)
-  (cond
-    ((null forms) nil)
-    ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (pairp (cdr (car forms)))
-          (eq (car (cdr (car forms))) 'xa-air-rt-w1n-stmpl-1))
-     (let ((q (nth 3 (car forms))))
-       (if (and (pairp q) (eq (car q) 'quote) (pairp (cdr q))) (car (cdr q)) nil)))
-    (t (load-stmpl-list (cdr forms)))))
+  (let* ((ds (defs-named forms 'xa-air-rt-w1n-stmpl-1 nil))
+         (q (if (null ds) nil (nth 3 (car ds)))))
+    (if (and (pairp q) (eq (car q) 'quote) (pairp (cdr q))) (car (cdr q)) nil)))
 
 ;; Populate a symbol -> (keys body) map from `stmpl` entries plus the 10 ACR `@*` shorthands from `xa-acr-rt-core-rewrite`.
 (def- stmpl-to-map ((xs (list any)) (m (map any any))) -> (map any any)
@@ -163,15 +166,6 @@
     m
     (let ((e (car xs)))
       (stmpl-to-map (cdr xs) (if (pairp e) (put m (car e) (cdr e)) m)))))
-
-;; Count `(def- xa-acr-rt-core-rewrite ...)` top-level definitions in `forms`.
-(def- count-rewrite-defs ((forms (list any)) (acc i64)) -> i64
-  (cond
-    ((null forms) acc)
-    ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (pairp (cdr (car forms)))
-          (eq (car (cdr (car forms))) 'xa-acr-rt-core-rewrite))
-     (count-rewrite-defs (cdr forms) (fx+ acc 1)))
-    (t (count-rewrite-defs (cdr forms) acc))))
 
 ;; True when `x` is the exact quoted `@*` table literal `'((@l 2 . ...) ...)` inside `xa-acr-rt-core-rewrite`.
 (def- rewrite-table-quote-p ((x any)) -> bool
@@ -191,15 +185,6 @@
     ((not (pairp x)) nil)
     ((rewrite-table-quote-p x) (car (cdr x)))
     (t (let ((hd (find-rewrite-table (car x)))) (if (null hd) (find-rewrite-table (cdr x)) hd)))))
-
-;; Locate the `(def- xa-acr-rt-core-rewrite ...)` top-level form in `forms`, or nil.
-(def- find-rewrite-def ((forms (list any))) -> any
-  (cond
-    ((null forms) nil)
-    ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (pairp (cdr (car forms)))
-          (eq (car (cdr (car forms))) 'xa-acr-rt-core-rewrite))
-     (car forms))
-    (t (find-rewrite-def (cdr forms)))))
 
 ;; First `n` elements of `xs` (used to slice `'(_A_ _B_ _C_)` to an `@*` entry's declared arity).
 (def- take-keys ((xs (list any)) (n i64) (acc (list any))) -> (list any)
@@ -232,8 +217,7 @@
 (def- sanitize-rewrite-def ((xs (list any)) (acc (list any))) -> (list any)
   (cond
     ((null xs) (reverse acc))
-    ((and (pairp (car xs)) (eq (car (car xs)) 'def-) (pairp (cdr (car xs)))
-          (eq (car (cdr (car xs))) 'xa-acr-rt-core-rewrite))
+    ((def-named-p (car xs) 'xa-acr-rt-core-rewrite)
      (sanitize-rewrite-def (cdr xs) (cons (strip-rewrite-table (car xs)) acc)))
     (t (sanitize-rewrite-def (cdr xs) (cons (car xs) acc)))))
 
@@ -251,31 +235,19 @@
     ((not (pairp x)) x)
     (t (cons (x-subst (car x) env) (x-subst (cdr x) env)))))
 
-;; Expand `($x2 k v ...)` -> `((k i64 v) ...)` prepended onto `tail` (fails closed on odd arg count).
-(def- x-exp-i64-binds ((xs (list any)) (acc (list any)) (tail (list any))) -> (list any)
+;; Expand the pairs `a b ...` of xs to `((mk a b) ...)` prepended onto `tail` (`$x2` -> `(k i64 v)`, `$x3 pa` ->
+;; `(store i64 pa o v)`, `$x10` -> `(set! k v)`); fails closed with what on an odd arg count.
+(def- x-exp-pairs ((xs (list any)) (mk (fn (any any) any !pure)) (what str) (acc (list any)) (tail (list any)))
+  -> (list any)
   (cond
     ((null xs) (append (reverse acc) tail))
-    ((null (cdr xs)) (error "t_r16_acr_madvise_inward FAIL: odd $x2 binding count"))
-    (t (x-exp-i64-binds (cdr (cdr xs)) (cons (list (car xs) 'i64 (car (cdr xs))) acc) tail))))
-
-;; Expand `($x3 pa o v ...)` -> `((store i64 pa o v) ...)` prepended onto `tail` (fails closed on odd arg count).
-(def- x-exp-stores ((pa any) (xs (list any)) (acc (list any)) (tail (list any))) -> (list any)
-  (cond
-    ((null xs) (append (reverse acc) tail))
-    ((null (cdr xs)) (error "t_r16_acr_madvise_inward FAIL: odd $x3 store count"))
-    (t (x-exp-stores pa (cdr (cdr xs)) (cons (list 'store 'i64 pa (car xs) (car (cdr xs))) acc) tail))))
+    ((null (cdr xs)) (error (cat "t_r16_acr_madvise_inward FAIL: odd " what)))
+    (t (x-exp-pairs (cdr (cdr xs)) mk what (cons (mk (car xs) (car (cdr xs))) acc) tail))))
 
 ;; Expand `($x7 x ...)` -> `((x i64) ...)` prepended onto `tail`.
 (def- x-exp-params ((xs (list any)) (acc (list any)) (tail (list any))) -> (list any)
   (if (null xs) (append (reverse acc) tail)
     (x-exp-params (cdr xs) (cons (list (car xs) 'i64) acc) tail)))
-
-;; Expand `($x10 k v ...)` -> `((set! k v) ...)` prepended onto `tail` (fails closed on odd arg count).
-(def- x-exp-sets ((xs (list any)) (acc (list any)) (tail (list any))) -> (list any)
-  (cond
-    ((null xs) (append (reverse acc) tail))
-    ((null (cdr xs)) (error "t_r16_acr_madvise_inward FAIL: odd $x10 set! count"))
-    (t (x-exp-sets (cdr (cdr xs)) (cons (list 'set! (car xs) (car (cdr xs))) acc) tail))))
 
 ;; True when any list inside `x` still begins with an unexpanded `$x*`, `@*` (including bare `@`), or `smap` shorthand.
 (def- has-unexpanded-x-p ((x any) (smap (map any any))) -> bool
@@ -307,12 +279,17 @@
           (cond
             ((and (eq hd 'xa-std-parse-lisp) (pairp args) (null (cdr args)) (stringp (car args)))
              (expand-x-list (parse-lisp (car args)) nil (cons (cons rest done) stk) smap))
-            ((eq hd '$x2) (expand-x-list (x-exp-i64-binds args nil rest) done stk smap))
-            ((eq hd '$x3) (expand-x-list (x-exp-stores (car args) (cdr args) nil rest) done stk smap))
+            ((eq hd '$x2)
+             (expand-x-list (x-exp-pairs args (lambda (k v) (list k 'i64 v)) "$x2 binding count" nil rest) done stk smap))
+            ((eq hd '$x3)
+             (let ((pa (car args)))
+               (expand-x-list (x-exp-pairs (cdr args) (lambda (o v) (list 'store 'i64 pa o v)) "$x3 store count" nil rest)
+                 done stk smap)))
             ((eq hd '$x7) (expand-x-list (x-exp-params args nil rest) done stk smap))
             ((eq hd '$x8) (expand-x-list (cons (cons 'let* (cons (list (cons '$x2 (car args))) (cdr args))) rest) done stk smap))
             ((eq hd '$x9) (expand-x-list (cons (cons 'let (cons (list (cons '$x2 (car args))) (cdr args))) rest) done stk smap))
-            ((eq hd '$x10) (expand-x-list (x-exp-sets args nil rest) done stk smap))
+            ((eq hd '$x10)
+             (expand-x-list (x-exp-pairs args (lambda (k v) (list 'set! k v)) "$x10 set! count" nil rest) done stk smap))
             ((eq hd '$x11) (expand-x-list (cons (list 'if (car args) (cons 'progn (cdr args))) rest) done stk smap))
             ((eq hd '$x12) (expand-x-list (cons (cons 'if (cons (list '!= (car args) 0) (cdr args))) rest) done stk smap))
             ((eq hd '$x13) (expand-x-list (cons (cons 'if (cons (list '== (car args) 0) (cdr args))) rest) done stk smap))
@@ -330,8 +307,9 @@
   (let* ((stmpl (load-stmpl-list (parse-lisp (read-file "src/xa_air_rt_w1_num.aln"))))
          (_ok-st (assert-ok "loaded xa-air-rt-w1n-stmpl-1 from src/xa_air_rt_w1_num.aln" (not (null stmpl))))
          (raw-forms (runtime-forms (runtime-files) nil))
-         (rw-cnt (count-rewrite-defs raw-forms 0))
-         (rw-def (find-rewrite-def raw-forms))
+         (rw-defs (defs-named raw-forms 'xa-acr-rt-core-rewrite nil))
+         (rw-cnt (len rw-defs))
+         (rw-def (if (null rw-defs) nil (car rw-defs)))
          (rw-qcnt (if (null rw-def) 0 (count-rewrite-quotes rw-def 0)))
          (rw-tbl (if (null rw-def) nil (find-rewrite-table rw-def)))
          (_ok-rw (assert-ok "loaded unique @* rewrite table from single xa-acr-rt-core-rewrite definition (1 matching quote)"
@@ -571,24 +549,16 @@
 ;; 3. Live slot trim and linear send
 ;; ---------------------------------------------------------------------------
 
-;; Pattern value for keeper k, vector j, lane i.
-(def- pat ((k i64) (j i64) (i i64)) -> i64 (fx+ (fx* k 1000003) (fx+ (fx* j 1009) i)))
-
-;; Fill lanes i.. of v in place with keeper k's vector j pattern.
-(def- fill ((v !i64-vec) (k i64) (j i64) (i i64)) -> !i64-vec
-  (if (fx= i (len v)) v (fill (i64-vec-set v i (pat k j i)) k j (fx+ i 1))))
+;; Pattern base for keeper k, vector j (lane i holds base + i).
+(def- pat ((k i64) (j i64)) -> i64 (fx+ (fx* k 1000003) (fx* j 1009)))
 
 ;; Build m patterned 15-lane vectors (the head is vector m-1).
 (def- build ((k i64) (j i64) (m i64) (acc (list i64-vec))) -> (list i64-vec)
-  (if (fx= j m) acc (build k (fx+ j 1) m (cons (fill (i64-vec-make 15 0) k j 0) acc))))
-
-;; Lanes of v that differ from the pattern.
-(def- bad-lanes ((v i64-vec) (k i64) (j i64) (i i64) (acc i64)) -> i64
-  (if (fx= i (len v)) acc (bad-lanes v k j (fx+ i 1) (if (fx= (at v i) (pat k j i)) acc (fx+ acc 1)))))
+  (if (fx= j m) acc (build k (fx+ j 1) m (cons (fillp (i64-vec-make 15 0) (pat k j) 0) acc))))
 
 ;; Bad lanes over xs, whose vectors run from j down to 0.
 (def- bad ((k i64) (j i64) (xs (list i64-vec)) (acc i64)) -> i64
-  (if (null xs) acc (bad k (fx- j 1) (cdr xs) (fx+ acc (bad-lanes (car xs) k j 0 0)))))
+  (if (null xs) acc (bad k (fx- j 1) (cdr xs) (fx+ acc (badp (car xs) (pat k j) 0 0)))))
 
 ;; Keeper: fill its nursery, report ready, park until 'check, then report its bad-lane count.
 (def- keeper ((parent pid) (k i64) (m i64)) -> sym !actors
@@ -635,33 +605,33 @@
         (let ((b (nth 2 (cdr m))))
           (collect (fx- n 1) (if (fx> b 0) (fx+ bk 1) bk) (fx+ bl b) miss))))))
 
-;; Lane i of buffer tag tg.
-(def- lp ((tg i64) (i i64)) -> i64 (fx+ (fx* tg 7919) i))
+;; Pattern base of buffer tag tg (lane i holds base + i).
+(def- lp ((tg i64)) -> i64 (fx* tg 7919))
 
-;; Fill lanes i.. of v in place with tag tg's pattern.
-(def- fillp ((v !i64-vec) (tg i64) (i i64)) -> !i64-vec
-  (if (fx= i (len v)) v (fillp (i64-vec-set v i (lp tg i)) tg (fx+ i 1))))
+;; Fill lanes i.. of v in place with base + i.
+(def- fillp ((v !i64-vec) (base i64) (i i64)) -> !i64-vec
+  (if (fx= i (len v)) v (fillp (i64-vec-set v i (fx+ base i)) base (fx+ i 1))))
 
-;; Lanes of v that differ from tag tg's pattern.
-(def- badp ((v i64-vec) (tg i64) (i i64) (acc i64)) -> i64
-  (if (fx= i (len v)) acc (badp v tg (fx+ i 1) (if (fx= (at v i) (lp tg i)) acc (fx+ acc 1)))))
+;; Lanes of v from i on that differ from base + i.
+(def- badp ((v i64-vec) (base i64) (i i64) (acc i64)) -> i64
+  (if (fx= i (len v)) acc (badp v base (fx+ i 1) (if (fx= (at v i) (fx+ base i)) acc (fx+ acc 1)))))
 
 ;; Receiver: take the moved vectors of rounds r..n-1 and report the total bad lanes.
 (def- sink ((parent pid) (r i64) (n i64) (acc i64)) -> sym !actors
   (if (fx= r n)
     (progn (send parent (list 'sink acc)) 'done)
     (let (((v !i64-vec) (lin/recv-i64-vec 20000)))
-      (sink parent (fx+ r 1) n (fx+ acc (badp v (fx+ 3 (fx* 3 r)) 0 0))))))
+      (sink parent (fx+ r 1) n (fx+ acc (badp v (lp (fx+ 3 (fx* 3 r))) 0 0))))))
 
 ;; Sender rounds r..n-1: allocate guard A, moved V and guard B back to back, move V, recheck A and B.
 (def- mv-rounds ((p pid) (r i64) (n i64) (acc i64)) -> i64 !actors
   (if (fx= r n)
     acc
-    (let* (((a !i64-vec) (fillp (i64-vec-make (fx+ 8192 (fx* 13 r)) 0) (fx+ 2 (fx* 3 r)) 0))
-           ((v !i64-vec) (fillp (i64-vec-make (fx+ 8192 (fx* 37 r)) 0) (fx+ 3 (fx* 3 r)) 0))
-           ((b !i64-vec) (fillp (i64-vec-make (fx+ 8192 (fx* 11 r)) 0) (fx+ 4 (fx* 3 r)) 0)))
+    (let* (((a !i64-vec) (fillp (i64-vec-make (fx+ 8192 (fx* 13 r)) 0) (lp (fx+ 2 (fx* 3 r))) 0))
+           ((v !i64-vec) (fillp (i64-vec-make (fx+ 8192 (fx* 37 r)) 0) (lp (fx+ 3 (fx* 3 r))) 0))
+           ((b !i64-vec) (fillp (i64-vec-make (fx+ 8192 (fx* 11 r)) 0) (lp (fx+ 4 (fx* 3 r))) 0)))
       (send p v)
-      (mv-rounds p (fx+ r 1) n (fx+ acc (fx+ (badp a (fx+ 2 (fx* 3 r)) 0 0) (badp b (fx+ 4 (fx* 3 r)) 0 0)))))))
+      (mv-rounds p (fx+ r 1) n (fx+ acc (fx+ (badp a (lp (fx+ 2 (fx* 3 r))) 0 0) (badp b (lp (fx+ 4 (fx* 3 r))) 0 0)))))))
 
 ;; Child mode (--live): print the slot-trim and linear-send integrity counts.
 (def- run-live-mode () -> i64 (!io !actors)
@@ -702,18 +672,6 @@
 ;; 4. Live pre-spawn linear self-send
 ;; ---------------------------------------------------------------------------
 
-;; Index of the start of the k-th space-separated token of s at or after i (len s when there is none).
-(def- tok-at ((s str) (i i64) (k i64)) -> i64
-  (cond
-    ((fx>= i (len s)) i)
-    ((fx= (byte s i) 32) (tok-at s (fx+ i 1) k))
-    ((fx= k 0) i)
-    (t (tok-at s (tok-end s i) (fx- k 1)))))
-
-;; Index just past the token of s that starts at i.
-(def- tok-end ((s str) (i i64)) -> i64
-  (if (or (fx>= i (len s)) (fx= (byte s i) 32)) i (tok-end s (fx+ i 1))))
-
 ;; Decimal value of the digits of s starting at i.
 (def- num-at ((s str) (i i64) (acc i64)) -> i64
   (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57))
@@ -729,13 +687,13 @@
 ;; Child mode (--presend): before any spawn, native main sends a unique 32 MiB i64-vec to itself and takes it back,
 ;; then prints the received lanes, their bad-lane count and the minor faults the send and receive took.
 (def- run-presend-mode () -> i64 (!io !fs-ro !actors)
-  (let* (((v !i64-vec) (fillp (i64-vec-make 4194304 0) 5 0))
+  (let* (((v !i64-vec) (fillp (i64-vec-make 4194304 0) (lp 5) 0))
          (f0 (minflt))
          (_s (send (self) v))
          ((w !i64-vec) (lin/recv-i64-vec 20000))
          (f1 (minflt))
          (n (len w))
-         (b (badp w 5 0 0)))
+         (b (badp w (lp 5) 0 0)))
     (print (cat "PRESEND lanes=" (str n) " bad=" (str b) " faults=" (str (fx- f1 f0))))
     0))
 

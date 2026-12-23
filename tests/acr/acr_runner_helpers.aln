@@ -1,0 +1,204 @@
+;;; tests/acr/acr_runner_helpers.aln -- Shared tally, sharding, tool lookup and diagnostics for the ACR suite runners
+;;; Imported by run-acr-tests.aln (x86-64) and run-acr-a64-tests.aln (AArch64 under QEMU); not a fixture itself.
+;;; A tally is #(pass fail skip sub-skip seq shard-i shard-n): skip counts skipped stages/fixtures, sub-skip optional
+;;; host-tool sub-checks, and seq the next sequential step index that index-sharded runners test with shard-own-p.
+
+(module acr_runner_helpers
+  (import sh :as sh)
+  (export mk-tally record-pass record-fail record-skip record-subskip record-subskips shard-own-p shard-next
+          parse-shard-spec shard-filter resolve-tool short-diag head-diag timed-exec script-args hook-negative-cases
+          hook-negative-one)
+
+  ;; True for an ASCII whitespace byte (TAB, LF, VT, FF, CR or space), the set str/trim strips.
+  (def- ws-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Index of the first non-whitespace byte of s[i..n), or n.
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-p (byte s i))) (trim-lo s (fx+ i 1) n) i))
+
+  ;; End index of s[lo..hi) once trailing whitespace is dropped.
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-p (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
+
+  ;; s without leading and trailing ASCII whitespace (str/trim semantics).
+  (def- trim ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-lo s 0 n))
+           (hi (trim-hi s lo n)))
+      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+
+  ;; Step cut point i back toward lo while it sits on a UTF-8 continuation byte of s.
+  (def- utf8-cut ((s str) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (fx< i (len s)) (fx= (fxand (byte s i) 192) 128)) (utf8-cut s (fx- i 1) lo) i))
+
+  ;; The first max-len bytes of s, ending in "..." on a UTF-8 boundary when s is longer (str/trunc semantics).
+  (def- head-trunc ((s str) (max-len i64)) -> str
+    (if (fx<= (len s) max-len)
+      s
+      (let ((i (fx- max-len 3)))
+        (cat (sub s 0 (utf8-cut s i (if (fx> i 3) (fx- i 3) 0))) "..."))))
+
+  ;; Decimal value of the all-digit s[i..n) accumulated onto acc, or -1 at the first non-digit byte or once it would
+  ;; exceed the i64 (61-bit fixnum) maximum 1152921504606846975; leading zeros never overflow.
+  (def- digits-val ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9) (fx<= acc (fx/ (fx- 1152921504606846975 d) 10)))
+          (digits-val s (fx+ i 1) n (fx+ (fx* acc 10) d))
+          -1))))
+
+  ;; Value of s as an optional '-' and 1..4300 decimal digits (str/parse-int-strict's grammar), else nil, also once the
+  ;; magnitude exceeds the i64 maximum (there base's shard check threw on the BigInt or rejected the negative).
+  (def- parse-int ((s str)) -> (? i64)
+    (let* ((n (len s))
+           (neg (and (fx> n 0) (fx= (byte s 0) 45)))
+           (start (if neg 1 0))
+           (v (if (or (fx= n start) (fx> (fx- n start) 4300)) -1 (digits-val s start n 0))))
+      (cond
+        ((fx< v 0) nil)
+        (neg (fx- 0 v))
+        (t v))))
+
+  ;; Increment tally slot k.
+  (def- bump ((tly (vec i64)) (k i64)) -> (vec i64)
+    (put tly k (fx+ (at tly k) 1)))
+
+  ;; Return a zeroed tally for shard si/sn (0/1 when unsharded).
+  (def mk-tally ((si i64) (sn i64)) -> (vec i64)
+    (vec 0 0 0 0 0 si sn))
+
+  ;; Increment the pass counter in tally and print a [PASS] status line.
+  (def record-pass ((tly (vec i64)) (msg str)) -> (vec i64) !io
+    (print (cat "[PASS] " msg))
+    (bump tly 0))
+
+  ;; Increment the fail counter in tally and print a [FAIL] line plus an indented detail line when detail is non-empty.
+  (def record-fail ((tly (vec i64)) (msg str) (detail str)) -> (vec i64) !io
+    (print (cat "[FAIL] " msg))
+    (if (fx> (len detail) 0)
+      (print (cat "       " detail))
+      nil)
+    (bump tly 1))
+
+  ;; Increment the stage/fixture skip counter in tally and print a [SKIP] status line.
+  (def record-skip ((tly (vec i64)) (msg str)) -> (vec i64) !io
+    (print (cat "[SKIP] " msg))
+    (bump tly 2))
+
+  ;; Increment the optional-tool sub-check skip counter in tally and print a [SKIP] status line.
+  (def record-subskip ((tly (vec i64)) (msg str)) -> (vec i64) !io
+    (print (cat "[SKIP] " msg))
+    (bump tly 3))
+
+  ;; Record each distinct `[SKIP]` line of a passing fixture's output (from tk/skip-scan) as a skip of tag in slot k (2 or
+  ;; 3), so a skipped sub-check is counted (and fails --strict) instead of vanishing behind the fixture's PASS.
+  (def record-subskips ((tly (vec i64)) (tag str) (lines (list str)) (k i64)) -> (vec i64) !io
+    (if (null lines)
+      tly
+      (let* ((ln (car lines))
+             (why (if (and (fx>= (len ln) 7) (string-eq-at ln 0 "[SKIP] ")) (sub ln 7 (len ln)) ln)))
+        (print (cat "[SKIP] " tag ": " why))
+        (record-subskips (bump tly k) tag (cdr lines) k))))
+
+  ;; True when the next sequential step index belongs to this shard.
+  (def shard-own-p ((tly (vec i64))) -> bool
+    (fx= (fxmod (at tly 4) (at tly 6)) (at tly 5)))
+
+  ;; Advance the sequential step index by 1 while preserving the counters and shard config.
+  (def shard-next ((tly (vec i64))) -> (vec i64)
+    (bump tly 4))
+
+  ;; Parse `--shard I/N` (`0 <= I < N`) into `(cons I N)`, or `nil` when malformed.
+  (def parse-shard-spec ((spec (? str))) -> (? (pair i64 i64))
+    (cond
+      ((or (null spec) (not (stringp spec)) (equal spec "")) (cons 0 1))
+      (t
+       (let ((sl (string-find spec "/" 0)))
+         (if (or (fx<= sl 0) (fx>= (fx+ sl 1) (len spec)) (fx>= (string-find spec "/" (fx+ sl 1)) 0))
+           nil
+           (let ((si (parse-int (sub spec 0 sl)))
+                 (sn (parse-int (sub spec (fx+ sl 1) (len spec)))))
+             (if (and (not (null si)) (not (null sn)) (fx> sn 0) (fx>= si 0) (fx< si sn))
+               (cons si sn)
+               nil)))))))
+
+  ;; Tail-recursive modulo partition returning elements whose 0-based index satisfies `idx mod sn == si`.
+  (def- shard-filter-loop ((xs (list str)) (idx i64) (si i64) (sn i64) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (fxmod idx sn) si)
+       (shard-filter-loop (cdr xs) (fx+ idx 1) si sn (cons (car xs) acc)))
+      (t (shard-filter-loop (cdr xs) (fx+ idx 1) si sn acc))))
+
+  ;; Return the disjoint shard slice `si/sn` of fixture list `xs` (full list when `sn == 1`).
+  (def shard-filter ((xs (list str)) (si i64) (sn i64)) -> (list str)
+    (if (fx<= sn 1) xs (shard-filter-loop xs 0 si sn nil)))
+
+  ;; An explicit non-empty tool path wins; otherwise build/<name> when it is an executable file, else nil.
+  (def resolve-tool ((explicit (? str)) (name str)) -> (? str) !fs-ro
+    (let ((p (sh/path-join "build" name)))
+      (cond
+        ((and (stringp explicit) (fx> (len explicit) 0)) explicit)
+        ((and (sh/file-p p) (sh/exec-p p)) p)
+        (t nil))))
+
+  ;; Keep the trailing max-len bytes of s so final failure/assertion lines remain visible.
+  (def- tail-trunc ((s str) (max-len i64)) -> str
+    (let ((n (len s)))
+      (if (fx<= n max-len)
+        s
+        (cat "..." (sub s (fx- n (fx- max-len 3)) n)))))
+
+  ;; x86-64 runner failure detail: the stdout tail and the stderr head, each trimmed and truncated (280 bytes alone).
+  (def short-diag ((out str) (err str)) -> str
+    (let ((o (trim out))
+          (e (trim err)))
+      (cond
+        ((and (fx> (len o) 0) (fx> (len e) 0))
+         (cat (tail-trunc o 160) " | " (head-trunc e 240)))
+        ((fx> (len e) 0) (head-trunc e 280))
+        (t (tail-trunc o 280)))))
+
+  ;; AArch64 runner failure detail: the first 280 bytes of stdout and stderr joined by " | " and trimmed.
+  (def head-diag ((out str) (err str)) -> str
+    (head-trunc (trim (cat out (if (and (fx> (len out) 0) (fx> (len err) 0)) " | " "") err)) 280))
+
+  ;; Run argv with env-pairs under a tsecs timeout, returning #(rc out err ms).
+  (def timed-exec ((tsecs i64) (env-pairs (list (pair str (? str)))) (argv (list str))) -> (tuple i64 str str i64)
+    (!io !fs-ro !exec)
+    (let* ((t0 (sys-time-ns))
+           (res (sh/exec-timeout tsecs env-pairs argv ""))
+           (t1 (sys-time-ns)))
+      (vec (at res 0) (at res 1) (at res 2) (if (fx> t1 t0) (fx/ (fx- t1 t0) 1000000) 0))))
+
+  ;; Return (fixture . expected-message) cases for forged or malformed __acr_rt_* hook stubs that acr-pass must reject
+  ;; for their own reason (wrong arity, unboxed f64 ABI, missing capability, first-class use).
+  (def hook-negative-cases () -> (list (pair str str))
+    (list (cons "t08_reject_hook_wrong_arity" "takes 1 parameter(s), expected 2")
+          (cons "t08_reject_hook_f64" "must return a single val")
+          (cons "t08_reject_hook_nocap" "must declare !io")
+          (cons "t08_reject_hook_first_class" "first-class value")))
+
+  ;; Compile hook fixture name with ACR entry at tier (O1/O2) and return "" when acr-pass rejects it with needle and
+  ;; leaves no ELF, else the failure detail (in the AArch64 runner's ELF naming and head-diag policy when a64).
+  (def hook-negative-one ((acr-comp str) (work-dir str) (name str) (needle str) (entry str) (tier str) (a64 bool))
+    -> str (!io !fs !exec)
+    (let* ((src (sh/path-join "tests/acr" (cat name ".aln")))
+           (out-elf (sh/path-join work-dir (cat name "_" tier (if a64 "_a64" "") "_should_not_exist")))
+           (_rm (if (sh/exists-p out-elf) (sys-unlink out-elf) nil))
+           (res (timed-exec 120 nil (list acr-comp "--call" entry "--aln-file-arg" src "--out-elf" out-elf)))
+           (rc (at res 0))
+           (diag (cat (at res 1) "\n" (at res 2)))
+           (elf-exists (sh/exists-p out-elf)))
+      (if (and (not (fx= rc 0)) (fx< rc 128) (not elf-exists) (fx>= (string-find diag "acr-pass:" 0) 0)
+               (fx>= (string-find diag needle 0) 0))
+        ""
+        (cat tier ": rc=" (str rc) " elf_exists=" (if elf-exists "true" "false") " expected \"" needle "\" "
+             (if a64 (head-diag (at res 1) (at res 2)) (short-diag (at res 1) (at res 2)))))))
+
+  ;; Script argv after the program name, minus one leading `--` (alien-run and make pass options after it).
+  (def script-args () -> (list str) !io
+    (let ((a (cdr (sys-argv))))
+      (if (and (not (null a)) (equal (car a) "--")) (cdr a) a))))

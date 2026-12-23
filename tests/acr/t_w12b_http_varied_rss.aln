@@ -16,9 +16,7 @@
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t_w12b_http_varied_rss: " label))))
 
-;; ---------------------------------------------------------------------------
-;; 1. HTTP/1.1 keep-alive head deltas
-;; ---------------------------------------------------------------------------
+;; --- 1. HTTP/1.1 keep-alive head deltas ---
 
 ;; Field value as echoed: "-" when absent.
 (def- field-or-dash ((headers (map str (or str (list str)))) (k str)) -> str
@@ -57,6 +55,11 @@
           (check label (string-eq-at expected i part))
           (expect fd label expected (fx+ i (len part))))))))
 
+;; Writes one request on a live keep-alive socket and expects exactly the keep-alive echo of body.
+(def- send-echo ((fd i64) (label str) (wire str) (body str)) -> bool !io
+  (write-all fd wire)
+  (expect fd label (ok-wire body "keep-alive") 0))
+
 ;; Reads to EOF, so a response meant to close the connection is checked in full.
 (def- read-to-close ((fd i64) (acc (list str))) -> str !io
   (let ((rd (net/acr-tcp-read-opt fd 4096 3000)))
@@ -84,8 +87,8 @@
   (if (fx>= i n)
     t
     (let ((id (rid i)))
-      (write-all fd (head "" (cat "X-Request-Id: " id "\r\nConnection: keep-alive\r\n")))
-      (expect fd (cat "varied id " id) (ok-wire (cat "id=" id "|n=-|t=-|h=x|q=") "keep-alive") 0)
+      (send-echo fd (cat "varied id " id) (head "" (cat "X-Request-Id: " id "\r\nConnection: keep-alive\r\n"))
+        (cat "id=" id "|n=-|t=-|h=x|q="))
       (varied-loop fd (fx+ i 1) n))))
 
 ;; Alternates which field changes (request ID, note, trace ID), so the memoized line moves between fields.
@@ -96,8 +99,7 @@
            (b (rid (fx/ (fx+ i 1) 3)))
            (c (rid (fx/ (fx+ i 2) 3)))
            (fields (cat "X-Request-Id: " a "\r\nX-Note: " b "\r\nX-B3-TraceId: " c "\r\n")))
-      (write-all fd (head "" fields))
-      (expect fd "switching fields" (ok-wire (cat "id=" a "|n=" b "|t=" c "|h=x|q=") "keep-alive") 0)
+      (send-echo fd "switching fields" (head "" fields) (cat "id=" a "|n=" b "|t=" c "|h=x|q="))
       (switch-loop fd (fx+ i 1) n))))
 
 ;; One varied value per case on a warmed connection: each pair is (field line, expected echoed id).
@@ -105,8 +107,7 @@
   (if (null cases)
     t
     (let ((c (car cases)))
-      (write-all fd (head "" (car c)))
-      (expect fd (cat "value case " (cdr c)) (ok-wire (cat "id=" (cdr c) "|n=-|t=-|h=x|q=") "keep-alive") 0)
+      (send-echo fd (cat "value case " (cdr c)) (head "" (car c)) (cat "id=" (cdr c) "|n=-|t=-|h=x|q="))
       (value-cases fd (cdr cases)))))
 
 ;; Varied IDs, OWS, obs-text, colons, empty values and name case changes on one keep-alive connection.
@@ -129,14 +130,10 @@
 ;; A repeated field keeps its merged value when one of its lines changes.
 (def- check-duplicates ((port i64)) -> bool !io
   (let ((fd (connect port)))
-    (write-all fd (head "" "X-Note: a\r\nX-Note: b\r\n"))
-    (expect fd "duplicate first" (ok-wire "id=-|n=a, b|t=-|h=x|q=" "keep-alive") 0)
-    (write-all fd (head "" "X-Note: a\r\nX-Note: c\r\n"))
-    (expect fd "duplicate second line" (ok-wire "id=-|n=a, c|t=-|h=x|q=" "keep-alive") 0)
-    (write-all fd (head "" "X-Note: z\r\nX-Note: c\r\n"))
-    (expect fd "duplicate first line" (ok-wire "id=-|n=z, c|t=-|h=x|q=" "keep-alive") 0)
-    (write-all fd (head "" "X-Note: z\r\nx-note: c\r\n"))
-    (expect fd "duplicate name case" (ok-wire "id=-|n=z, c|t=-|h=x|q=" "keep-alive") 0)
+    (send-echo fd "duplicate first" (head "" "X-Note: a\r\nX-Note: b\r\n") "id=-|n=a, b|t=-|h=x|q=")
+    (send-echo fd "duplicate second line" (head "" "X-Note: a\r\nX-Note: c\r\n") "id=-|n=a, c|t=-|h=x|q=")
+    (send-echo fd "duplicate first line" (head "" "X-Note: z\r\nX-Note: c\r\n") "id=-|n=z, c|t=-|h=x|q=")
+    (send-echo fd "duplicate name case" (head "" "X-Note: z\r\nx-note: c\r\n") "id=-|n=z, c|t=-|h=x|q=")
     (net/acr-tcp-close fd)))
 
 ;; A request whose Host and Connection values vary.
@@ -147,12 +144,9 @@
 ;; closes the connection after its response.
 (def- check-framing-fields ((port i64)) -> bool !io
   (let ((fd (connect port)))
-    (write-all fd (framing-req "x" "keep-alive"))
-    (expect fd "framing warm" (ok-wire "id=7|n=-|t=-|h=x|q=" "keep-alive") 0)
-    (write-all fd (framing-req "y" "keep-alive"))
-    (expect fd "host change" (ok-wire "id=7|n=-|t=-|h=y|q=" "keep-alive") 0)
-    (write-all fd (framing-req "y" "Keep-Alive"))
-    (expect fd "connection case change" (ok-wire "id=7|n=-|t=-|h=y|q=" "keep-alive") 0)
+    (send-echo fd "framing warm" (framing-req "x" "keep-alive") "id=7|n=-|t=-|h=x|q=")
+    (send-echo fd "host change" (framing-req "y" "keep-alive") "id=7|n=-|t=-|h=y|q=")
+    (send-echo fd "connection case change" (framing-req "y" "Keep-Alive") "id=7|n=-|t=-|h=y|q=")
     (write-all fd (framing-req "y" "close     "))
     (let ((wire (read-to-close fd nil)))
       (net/acr-tcp-close fd)
@@ -162,10 +156,8 @@
 ;; one 400 and a close, never a served request.
 (def- check-reject ((port i64) (label str) (bad str)) -> bool !io
   (let ((fd (connect port)))
-    (write-all fd (head "" "X-Request-Id: 1000\r\n"))
-    (expect fd label (ok-wire "id=1000|n=-|t=-|h=x|q=" "keep-alive") 0)
-    (write-all fd (head "" "X-Request-Id: 1001\r\n"))
-    (expect fd label (ok-wire "id=1001|n=-|t=-|h=x|q=" "keep-alive") 0)
+    (send-echo fd label (head "" "X-Request-Id: 1000\r\n") "id=1000|n=-|t=-|h=x|q=")
+    (send-echo fd label (head "" "X-Request-Id: 1001\r\n") "id=1001|n=-|t=-|h=x|q=")
     (write-all fd bad)
     (let ((wire (read-to-close fd nil)))
       (net/acr-tcp-close fd)
@@ -185,17 +177,13 @@
 ;; Two varied requests in one write are answered in order, then a third standalone one.
 (def- check-pipelined ((port i64)) -> bool !io
   (let ((fd (connect port)))
-    (write-all fd (head "" "X-Request-Id: p1\r\n"))
-    (expect fd "pipeline warm" (ok-wire "id=p1|n=-|t=-|h=x|q=" "keep-alive") 0)
+    (send-echo fd "pipeline warm" (head "" "X-Request-Id: p1\r\n") "id=p1|n=-|t=-|h=x|q=")
     (write-all fd (cat (head "" "X-Request-Id: p2\r\n") (head "" "X-Request-Id: p3\r\n")))
     (expect fd "pipelined pair" (cat (ok-wire "id=p2|n=-|t=-|h=x|q=" "keep-alive")
                                      (ok-wire "id=p3|n=-|t=-|h=x|q=" "keep-alive")) 0)
-    (write-all fd (head "" "X-Request-Id: p4\r\n"))
-    (expect fd "after pipeline" (ok-wire "id=p4|n=-|t=-|h=x|q=" "keep-alive") 0)
-    (write-all fd (head "a=1" "X-Request-Id: p4\r\n"))
-    (expect fd "query change" (ok-wire "id=p4|n=-|t=-|h=x|q=a=1" "keep-alive") 0)
-    (write-all fd (head "a=2" "X-Request-Id: p5\r\n"))
-    (expect fd "query and value change" (ok-wire "id=p5|n=-|t=-|h=x|q=a=2" "keep-alive") 0)
+    (send-echo fd "after pipeline" (head "" "X-Request-Id: p4\r\n") "id=p4|n=-|t=-|h=x|q=")
+    (send-echo fd "query change" (head "a=1" "X-Request-Id: p4\r\n") "id=p4|n=-|t=-|h=x|q=a=1")
+    (send-echo fd "query and value change" (head "a=2" "X-Request-Id: p5\r\n") "id=p5|n=-|t=-|h=x|q=a=2")
     (net/acr-tcp-close fd)))
 
 ;; A padding field longer than the 256-byte reuse limit keeps every head on the strict parser.
@@ -207,14 +195,10 @@
                                                  "0123456789abcdef" "0123456789abcdef" "0123456789abcdef"
                                                  "0123456789abcdef" "0123456789abcdef" "0123456789abcdef"))
                    "\r\n")))
-    (write-all fd (head "" (cat pad "X-Request-Id: L1\r\n")))
-    (expect fd "long head 1" (ok-wire "id=L1|n=-|t=-|h=x|q=" "keep-alive") 0)
-    (write-all fd (head "" (cat pad "X-Request-Id: L2\r\n")))
-    (expect fd "long head 2" (ok-wire "id=L2|n=-|t=-|h=x|q=" "keep-alive") 0)
-    (write-all fd (head "" "X-Request-Id: S1\r\n"))
-    (expect fd "short after long" (ok-wire "id=S1|n=-|t=-|h=x|q=" "keep-alive") 0)
-    (write-all fd (head "" "X-Request-Id: S2\r\n"))
-    (expect fd "delta after long" (ok-wire "id=S2|n=-|t=-|h=x|q=" "keep-alive") 0)
+    (send-echo fd "long head 1" (head "" (cat pad "X-Request-Id: L1\r\n")) "id=L1|n=-|t=-|h=x|q=")
+    (send-echo fd "long head 2" (head "" (cat pad "X-Request-Id: L2\r\n")) "id=L2|n=-|t=-|h=x|q=")
+    (send-echo fd "short after long" (head "" "X-Request-Id: S1\r\n") "id=S1|n=-|t=-|h=x|q=")
+    (send-echo fd "delta after long" (head "" "X-Request-Id: S2\r\n") "id=S2|n=-|t=-|h=x|q=")
     (net/acr-tcp-close fd)))
 
 ;; Runs every HTTP case against one server on an ephemeral port.
@@ -230,9 +214,7 @@
     (check-long-heads port)
     (http/acr-http-stop srv)))
 
-;; ---------------------------------------------------------------------------
-;; 2. Inline spawn arguments called directly
-;; ---------------------------------------------------------------------------
+;; --- 2. Inline spawn arguments called directly ---
 
 ;; One-argument actor replying with a tagged value.
 (def- one-arg ((parent pid)) !actors
@@ -268,9 +250,7 @@
       (let ((m (cdr (recv-timeout 5000))))
         (check "arity mismatch fails only its actor" (and (pairp m) (eq (car m) 'down)))))))
 
-;; ---------------------------------------------------------------------------
-;; 3. Cold pooled old-gen slabs
-;; ---------------------------------------------------------------------------
+;; --- 3. Cold pooled old-gen slabs ---
 
 ;; A deterministic string of about 60 bytes for item i of round r.
 (def- item ((r i64) (i i64)) -> str

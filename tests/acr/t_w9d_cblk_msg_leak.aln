@@ -157,20 +157,16 @@
         (if (fx= c total) rss r64)
         (fx+ chk-sum s)))))
 
-;; Current monotonic time in milliseconds.
-(def- now-ms () -> i64 !io
-  (fx/ (sys-time-ns) 1000000))
-
 ;; Phase 2: 5,000-subscriber x 64-commit non-immediate CDC fanout with bounded RSS.
 (def- check-fanout-churn ((me pid)) -> bool (!io !fs-ro !actors)
   (let* ((nsubs 5000)
          (ncommits 64)
-         (t0 (now-ms))
+         (t0 (th/now-ms))
          (pids (spawn-subs me 0 nsubs nil))
          (_r (drain-ready nsubs))
-         (t1 (now-ms))
+         (t1 (th/now-ms))
          (res (run-commits pids nsubs 1 ncommits 0 0 0 0 0))
-         (t2 (now-ms))
+         (t2 (th/now-ms))
          (_s (broadcast pids 'stop))
          (stopped (collect-acks nsubs 0))
          (chk (nth 0 res))

@@ -7,6 +7,7 @@
 ;;;      plus active vDSO vs ALIEN_ACR_NO_VDSO=1 parity).
 
 (import acr_test_helpers :as th)
+(import acr_pure_helpers :only (sum-list))
 
 ;; Abort with label unless cond-ok is true.
 (def- assert-ok ((label str) (cond-ok bool)) -> bool
@@ -162,10 +163,6 @@
 ;; Build a cons list of n integers (n-1 .. 0).
 (def- make-int-list ((n i64) (acc (list i64))) -> (list i64)
   (if (fx<= n 0) acc (make-int-list (fx- n 1) (cons (fx- n 1) acc))))
-
-;; Sum a list of integers tail-recursively.
-(def- sum-list ((xs (list i64)) (acc i64)) -> i64
-  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
 
 ;; Allocate enough short-lived lists to trigger minor + major GC under --gc-size 65536.
 (def- churn-heap ((n i64) (acc i64)) -> i64

@@ -9,9 +9,17 @@
     t
     (error (cat "t59 FAIL: " label))))
 
-;; ---------------------------------------------------------------------------
+;; Receive one message within ms and assert it is the bare symbol tag.
+(def- expect-tag ((label str) (ms i64) tag) !actors
+  (let ((r (recv-timeout ms)))
+    (assert-ok label (and (not (null r)) (eq (cdr r) tag)))))
+
+;; Receive one (tag . count) reply within ms and assert its count equals want.
+(def- expect-count ((label str) (ms i64) (want i64)) !actors
+  (let ((r (recv-timeout ms)))
+    (assert-ok label (and (not (null r)) (pairp (cdr r)) (= (cdr (cdr r)) want)))))
+
 ;; Phase 1: Direct handoff fairness (timers + FIFO runq vs hot ping-pong)
-;; ---------------------------------------------------------------------------
 
 ;; Responder echoing fixnum tokens until it receives a negative stop sentinel.
 (def- hot-pong-loop ((peer pid) (cnt i64)) -> i64 !actors
@@ -67,21 +75,13 @@
   (let ((v (fifo-work-loop 200 0)))
     (send parent (list 'fifo idx v))))
 
-;; Spawn n timer probe actors reporting back to parent.
-(def- spawn-timers ((i i64) (n i64) (parent pid)) (!io !actors)
+;; Spawn actors f(parent, idx) for idx in i..n-1, each reporting back to parent.
+(def- (spawn-indexed !e) ((f (fn (pid i64) any !e)) (i i64) (n i64) (parent pid)) (!actors !e)
   (if (fx>= i n)
     nil
     (progn
-      (spawn timer-probe (list parent i))
-      (spawn-timers (fx+ i 1) n parent))))
-
-;; Spawn n FIFO worker actors reporting back to parent.
-(def- spawn-fifo-workers ((i i64) (n i64) (parent pid)) !actors
-  (if (fx>= i n)
-    nil
-    (progn
-      (spawn fifo-worker (list parent i))
-      (spawn-fifo-workers (fx+ i 1) n parent))))
+      (spawn f (list parent i))
+      (spawn-indexed f (fx+ i 1) n parent))))
 
 ;; Collect all Phase 1 completion notices and verify exact counts without starvation.
 (def- collect-p1 ((rem i64) (gt i64) (gf i64) (gp i64) (gg i64) (nt i64) (nf i64)) !actors
@@ -114,13 +114,11 @@
          (_s (send pong ping))
          (ntimers 8)
          (nfifo 16))
-    (spawn-timers 0 ntimers me)
-    (spawn-fifo-workers 0 nfifo me)
+    (spawn-indexed timer-probe 0 ntimers me)
+    (spawn-indexed fifo-worker 0 nfifo me)
     (collect-p1 (fx+ (fx+ ntimers nfifo) 2) 0 0 0 0 ntimers nfifo)))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 2: Strict FIFO ordering across direct immediate slot + queue + self-send
-;; ---------------------------------------------------------------------------
 
 ;; Receive n mixed immediate/wire messages and assert strict 0..n-1 FIFO order.
 (def- fifo-burst-loop ((i i64) (n i64)) !actors
@@ -174,20 +172,15 @@
 (def- phase2-fifo-and-cache () !actors
   (let* ((me (self))
          (n 64)
-         (rx (spawn fifo-burst-rx (list me n)))
-         (rdy (recv-timeout 5000)))
-    (assert-ok "p2-rx-ready" (and (not (null rdy)) (eq (cdr rdy) 'rx-ready)))
+         (rx (spawn fifo-burst-rx (list me n))))
+    (expect-tag "p2-rx-ready" 5000 'rx-ready)
     ;; First message wakes parked rx via direct immediate slot; remaining messages queue behind it.
     (send-fifo-burst rx 0 n)
-    (let ((ok (recv-timeout 5000)))
-      (assert-ok "p2-rx-ok" (and (not (null ok)) (eq (cdr ok) 'rx-ok))))
-    (let* ((_sd (spawn self-and-dead-sender (list me)))
-           (ok2 (recv-timeout 5000)))
-      (assert-ok "p2-self-ok" (and (not (null ok2)) (eq (cdr ok2) 'p2-self-ok))))))
+    (expect-tag "p2-rx-ok" 5000 'rx-ok)
+    (spawn self-and-dead-sender (list me))
+    (expect-tag "p2-self-ok" 5000 'p2-self-ok)))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 3: Kills & exits mid-handoff
-;; ---------------------------------------------------------------------------
 
 ;; Relay actor looping forever until force-killed mid-handoff.
 (def- kill-relay-loop ((peer pid)) !actors
@@ -244,8 +237,7 @@
       (monitor victim)
       (send victim surv)
       ;; Wait until victim has bound surv and the pair is actively bouncing, then force-exit victim mid-handoff.
-      (let ((st (recv-timeout 5000)))
-        (assert-ok "p3-bouncing" (and (not (null st)) (eq (cdr st) 'bouncing))))
+      (expect-tag "p3-bouncing" 5000 'bouncing)
       (acr_supervisor/exit-actor victim 'kill)
       (wait-kill-wave victim nil nil)
       (run-kill-waves me (fx+ w 1) n))))
@@ -254,9 +246,7 @@
 (def- phase3-mid-handoff-kills () !actors
   (run-kill-waves (self) 0 12))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 4: Ring 1000 with periodic allocation (GC stress under --gc-size 65536)
-;; ---------------------------------------------------------------------------
 
 ;; Ring node forwarding incremented tokens and allocating a small pair every 8th hop.
 (def- gc-ring-loop ((next-pid pid) (rem i64)) !actors
@@ -308,14 +298,10 @@
 
 ;; Run Phase 4: 1000-actor ring x 20 revolutions under GC pressure.
 (def- phase4-ring-1000 () !actors
-  (let* ((me (self))
-         (_drv (spawn ring-driver-actor (list me 'ring-ok 1000 20)))
-         (r (recv-timeout 30000)))
-    (assert-ok "p4-ring-ok" (and (not (null r)) (pairp (cdr r)) (= (cdr (cdr r)) 20000)))))
+  (spawn ring-driver-actor (list (self) 'ring-ok 1000 20))
+  (expect-count "p4-ring-ok" 30000 20000))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 5: Ring + fanout 10000 coexistence (TC detach + re-entry to fast path)
-;; ---------------------------------------------------------------------------
 
 ;; Barrier actor replying with idx+go after waking from recv park.
 (def- barrier-actor ((parent pid) (idx i64)) !actors
@@ -351,21 +337,17 @@
          (nf 10000)
          (pids (spawn-barrier-list 0 nf me nil)))
     ;; Run a 100-actor ring while 10000 barrier actors are parked (above acr_tc_cache=1024).
-    (let* ((_r1 (spawn ring-driver-actor (list me 'co-ring 100 10)))
-           (res1 (recv-timeout 30000)))
-      (assert-ok "p5-co-ring" (and (not (null res1)) (pairp (cdr res1)) (= (cdr (cdr res1)) 1000))))
+    (spawn ring-driver-actor (list me 'co-ring 100 10))
+    (expect-count "p5-co-ring" 30000 1000)
     ;; Release all 10000 barrier actors and verify exact sum 1..10000.
     (release-barrier-list pids)
     (let ((acc (collect-barrier-sum nf 0)))
       (assert-ok "p5-fanout-sum" (= acc (/ (* nf (+ nf 1)) 2))))
     ;; After fanout drains back below acr_tc_cache, run another 1000-actor ring on the direct handoff path.
-    (let* ((_r2 (spawn ring-driver-actor (list me 'post-ring 1000 10)))
-           (res2 (recv-timeout 30000)))
-      (assert-ok "p5-post-ring" (and (not (null res2)) (pairp (cdr res2)) (= (cdr (cdr res2)) 10000))))))
+    (spawn ring-driver-actor (list me 'post-ring 1000 10))
+    (expect-count "p5-post-ring" 30000 10000)))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 6: Dekker StoreLoad race on lock-free w+80 runnext publish
-;; ---------------------------------------------------------------------------
 
 ;; Parked responder echoing immediate fixnum tokens back to sender until negative stop.
 (def- dekker-responder ((sender pid)) !actors
@@ -418,14 +400,10 @@
 
 ;; Run Phase 6 Dekker StoreLoad stress test (passes under W=1, W=2, and W=4).
 (def- phase6-dekker-runnext-race () (!io !actors)
-  (let* ((me (self))
-         (_drv (spawn dekker-driver (list me 240)))
-         (res (recv-timeout 30000)))
-    (assert-ok "p6-dekker-ok" (and (not (null res)) (pairp (cdr res)) (fx= (cdr (cdr res)) 240)))))
+  (spawn dekker-driver (list (self) 240))
+  (expect-count "p6-dekker-ok" 30000 240))
 
-;; ---------------------------------------------------------------------------
 ;; Phase 7: Kill racing with rt_acr_recv fast handoff (no later sender)
-;; ---------------------------------------------------------------------------
 
 ;; Tiny pure spin loop to sweep kill/handoff timing across the mlk acquire window.
 (def- spin-delay ((n i64) (acc i64)) -> i64

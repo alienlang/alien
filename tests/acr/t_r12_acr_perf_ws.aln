@@ -17,6 +17,7 @@
 (import acr_net :as net)
 (import acr_ws :as ws)
 (import acr_tls :as tls)
+(import acr_pure_helpers :only (u16-be xor-mask-bytes))
 
 ;; Abort with a diagnostic when cond-ok is false.
 (def- assert-ok ((label str) (cond-ok bool)) -> bool
@@ -29,10 +30,6 @@
   (if (null val)
     (error (cat "t_r12 FAIL: " label " returned nil"))
     val))
-
-;; Encode an unsigned 16-bit value big-endian.
-(def- u16-be ((v i64)) -> str
-  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
 
 ;; Convert one hexadecimal digit code to its value.
 (def- hex-digit ((c i64)) -> i64
@@ -61,13 +58,6 @@
 ;; Return the deterministic n-byte payload.
 (def- pattern ((n i64)) -> str
   (pattern-loop 0 n nil))
-
-;; XOR-mask payload with a 4-byte key byte by byte (an oracle independent of the library's word masking).
-(def- xor-mask-bytes ((data str) (mask str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
-    (bytes-concat (reverse acc))
-    (xor-mask-bytes data mask (fx+ i 1) n
-      (cons (bytes-byte (fxxor (byte data i) (byte mask (fxand i 3)))) acc))))
 
 ;; Build a raw masked client frame (opcode b0, mask key "AB\x01\xfe") with the minimal length encoding.
 (def- raw-masked-frame ((b0 i64) (payload str)) -> str

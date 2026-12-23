@@ -135,6 +135,15 @@
             (cons -1 ""))
           (cons fd (sub resp (fx+ sep 4) (len resp))))))))
 
+;; Upgrade a raw WS on wport/path with origin, then check (as <tag>-upgraded / <tag>-no-snapshot) that the
+;; upgrade succeeds but no observer snapshot follows.
+(def- expect-ws-no-snapshot ((tag str) (wport i64) (path str) (origin str)) -> bool (!io !fs-ro)
+  (let ((up (raw-ws-upgrade wport path origin)))
+    (assert-ok (cat tag "-upgraded") (fx>= (car up) 0))
+    (let ((data (tcp-read-until (car up) (cdr up) "\"type\":\"snapshot\"" 6)))
+      (assert-ok (cat tag "-no-snapshot") (not (str-contains-p data "\"type\":\"snapshot\"")))
+      (net/acr-tcp-close (car up)))))
+
 ;; Deliver a synthetic DOWN notice to the observer engine in strict-types tests without unsafe pid casts.
 (def- (send-raw-down u) ((dst (pid obs/ObsCmd)) (dead (pid u)) (reason sym)) -> bool !actors
   (send dst (obs/ObsTargetDown (str dead) reason))
@@ -237,14 +246,14 @@
     cur
     (last-event (cdr evs) (car evs))))
 
-;; Verify whether any event in evs matches kind and name.
-(def- has-event-p ((evs (list obs/ObsEvent)) (kind str) (name str)) -> bool
-  (cond
-    ((null evs) nil)
-    ((and (equal (obs/obsevent-kind (car evs)) kind)
-          (equal (obs/obsevent-name (car evs)) name))
-     t)
-    (t (has-event-p (cdr evs) kind name))))
+;; Ping worker w with v and return its reply, or -1 after a 2 s timeout.
+(def- ping-worker ((w (pid WorkerMsg)) (v i64)) -> i64 !actors
+  (send w (WorkerPing (self) v))
+  (recv-match ((WorkerPong r) r) ((:after 2000) -1)))
+
+;; POST an empty body to path on the observer at port with headers hdrs and return the HTTP status.
+(def- (kill-status k u) ((port i64) (path str) (hdrs (? (map k u)))) -> i64 !io
+  (car (http-resp-parts (http/acr-http-post "127.0.0.1" port path hdrs ""))))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 1: Pure JSON & HTML Escaping Unit Checks
@@ -346,9 +355,7 @@
                         (map "content-type" "text/plain") ""))))
         (assert-ok "kill-default-403" (fx= (car r-kill) 403))
         (assert-ok "kill-default-msg" (str-contains-p (cdr r-kill) "kill_disabled"))
-        (send w-alive (WorkerPing (self) 99))
-        (let ((pong (recv-match ((WorkerPong v) v) ((:after 2000) -1))))
-          (assert-ok "worker-still-alive-after-403" (fx= pong 100))))
+        (assert-ok "worker-still-alive-after-403" (fx= (ping-worker w-alive 99) 100)))
 
       ;; Verify live WebSocket stream: initial snapshot + live event push + on-demand snapshot.
       (let ((conn (require-some "ws-connect" (ws/acr-ws-connect "127.0.0.1" wport "/ws"))))
@@ -379,8 +386,8 @@
         (assert-ok "summary-live-1" (fx= (obs/obssummary-live sum2) 1))
         (assert-ok "summary-dead-2" (fx= (obs/obssummary-dead sum2) 2))
         (assert-ok "summary-crashes-1" (fx= (obs/obssummary-crashes sum2) 1))
-        (assert-ok "crash-event-logged" (has-event-p evs2 "crash" "crash-worker"))
-        (assert-ok "exit-event-logged" (has-event-p evs2 "exit" "normal-worker"))
+        (assert-ok "crash-event-logged" (fx> (count-events-loop evs2 "crash" "crash-worker" 0) 0))
+        (assert-ok "exit-event-logged" (fx> (count-events-loop evs2 "exit" "normal-worker" 0) 0))
         (assert-ok "http-procs-crash-reason" (str-contains-p (cdr r-procs2) "\"exit_reason\":\"error\"")))
 
       ;; Verify bounded ring buffer cap: emit 400 events with cap=256.
@@ -431,50 +438,37 @@
          (auth-hdrs (map "x-observer-token" tok))
          (victim (spawn worker-loop nil))
          (vid (obs/observer-register o victim "victim-worker" "worker" nil))
-         (main-id (obs/observer-register o (self) "native-main" "main" nil)))
+         (main-id (obs/observer-register o (self) "native-main" "main" nil))
+         (vpath (cat "/api/kill?pid=" (str vid))))
     (assert-ok "ws-disabled-port-0" (fx= (obs/observer-ws-port o) 0))
     (assert-ok "auto-kill-token-32-hex" (fx= (len tok) 32))
 
     ;; Missing or wrong X-Observer-Token -> 403.
-    (let ((r-notok (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid)) nil "")))
-          (r-badtok (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid))
-                                       (map "x-observer-token" "00000000000000000000000000000000") "")))
-          (r-evil-orig (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid))
-                                          (map "x-observer-token" tok "origin" "https://evil.example") "")))
-          (r-wrong-port-orig (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid))
-                                                (map "x-observer-token" tok "origin" "http://127.0.0.1:9") ""))))
-      (assert-ok "kill-no-token-403" (fx= (car r-notok) 403))
-      (assert-ok "kill-bad-token-403" (fx= (car r-badtok) 403))
-      (assert-ok "kill-evil-origin-403" (fx= (car r-evil-orig) 403))
-      (assert-ok "kill-wrong-port-origin-403" (fx= (car r-wrong-port-orig) 403)))
+    (assert-ok "kill-no-token-403" (fx= (kill-status port vpath nil) 403))
+    (assert-ok "kill-bad-token-403"
+      (fx= (kill-status port vpath (map "x-observer-token" "00000000000000000000000000000000")) 403))
+    (assert-ok "kill-evil-origin-403"
+      (fx= (kill-status port vpath (map "x-observer-token" tok "origin" "https://evil.example")) 403))
+    (assert-ok "kill-wrong-port-origin-403"
+      (fx= (kill-status port vpath (map "x-observer-token" tok "origin" "http://127.0.0.1:9")) 403))
 
     ;; Overflowing 61-bit PID (2^61 + 1 = 2305843009213693953, 2^60 = 1152921504606846976) & duplicate pid -> 400.
-    (let ((r-missing (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill" auth-hdrs "")))
-          (r-bad (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill?pid=abc" auth-hdrs "")))
-          (r-ovf1 (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill?pid=2305843009213693953" auth-hdrs "")))
-          (r-ovf2 (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill?pid=1152921504606846976" auth-hdrs "")))
-          (r-dup (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid) "&pid=2") auth-hdrs "")))
-          (r-404 (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill?pid=99999" auth-hdrs "")))
-          (r-main (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str main-id)) auth-hdrs ""))))
-      (assert-ok "kill-missing-400" (fx= (car r-missing) 400))
-      (assert-ok "kill-invalid-400" (fx= (car r-bad) 400))
-      (assert-ok "kill-overflow-2p61p1-400" (fx= (car r-ovf1) 400))
-      (assert-ok "kill-overflow-2p60-400" (fx= (car r-ovf2) 400))
-      (assert-ok "kill-duplicate-pid-400" (fx= (car r-dup) 400))
-      (assert-ok "kill-unknown-404" (fx= (car r-404) 404))
+    (assert-ok "kill-missing-400" (fx= (kill-status port "/api/kill" auth-hdrs) 400))
+    (assert-ok "kill-invalid-400" (fx= (kill-status port "/api/kill?pid=abc" auth-hdrs) 400))
+    (assert-ok "kill-overflow-2p61p1-400" (fx= (kill-status port "/api/kill?pid=2305843009213693953" auth-hdrs) 400))
+    (assert-ok "kill-overflow-2p60-400" (fx= (kill-status port "/api/kill?pid=1152921504606846976" auth-hdrs) 400))
+    (assert-ok "kill-duplicate-pid-400" (fx= (kill-status port (cat vpath "&pid=2") auth-hdrs) 400))
+    (assert-ok "kill-unknown-404" (fx= (kill-status port "/api/kill?pid=99999" auth-hdrs) 404))
+    (let ((r-main (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str main-id)) auth-hdrs ""))))
       (assert-ok "kill-main-pid1-403" (fx= (car r-main) 403))
       (assert-ok "kill-main-err-body" (str-contains-p (cdr r-main) "cannot_kill_main")))
 
     ;; Confirm victim is STILL alive after all rejected kill attempts (especially 2^61 + 1!).
-    (send victim (WorkerPing (self) 41))
-    (assert-ok "victim-alive-after-rejected-kills"
-      (fx= (recv-match ((WorkerPong v) v) ((:after 2000) -1)) 42))
+    (assert-ok "victim-alive-after-rejected-kills" (fx= (ping-worker victim 41) 42))
 
     ;; Authorized kill with valid token and valid same-origin Origin -> 200 and victim dies.
     (let* ((same-orig (cat "http://127.0.0.1:" (str port)))
-           (r-ok (http-resp-parts
-                   (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid))
-                     (map "x-observer-token" tok "origin" same-orig) ""))))
+           (r-ok (http-resp-parts (http/acr-http-post "127.0.0.1" port vpath (map "x-observer-token" tok "origin" same-orig) ""))))
       (assert-ok "kill-opt-in-200" (fx= (car r-ok) 200))
       (assert-ok "kill-opt-in-body" (str-contains-p (cdr r-ok) "\"ok\":true"))
       (let ((dead-v (require-some "victim-dead" (wait-proc-dead o victim 100))))
@@ -497,16 +491,8 @@
          (eng (obs/observer-pid o)))
 
     ;; 1. WS Origin & path validation: foreign Origin and wrong path must be rejected (no snapshot, ws_clients stays 0).
-    (let ((evil-ws (raw-ws-upgrade wport "/ws" "https://evil.example")))
-      (assert-ok "evil-ws-upgraded" (fx>= (car evil-ws) 0))
-      (let ((data (tcp-read-until (car evil-ws) (cdr evil-ws) "\"type\":\"snapshot\"" 6)))
-        (assert-ok "evil-ws-no-snapshot" (not (str-contains-p data "\"type\":\"snapshot\"")))
-        (net/acr-tcp-close (car evil-ws))))
-    (let ((bad-path-ws (raw-ws-upgrade wport "/not-ws" (cat "http://127.0.0.1:" (str port)))))
-      (assert-ok "bad-path-ws-upgraded" (fx>= (car bad-path-ws) 0))
-      (let ((data (tcp-read-until (car bad-path-ws) (cdr bad-path-ws) "\"type\":\"snapshot\"" 6)))
-        (assert-ok "bad-path-ws-no-snapshot" (not (str-contains-p data "\"type\":\"snapshot\"")))
-        (net/acr-tcp-close (car bad-path-ws))))
+    (expect-ws-no-snapshot "evil-ws" wport "/ws" "https://evil.example")
+    (expect-ws-no-snapshot "bad-path-ws" wport "/not-ws" (cat "http://127.0.0.1:" (str port)))
     (assert-ok "ws-clients-0-after-rejects" (fx= (wait-ws-clients o 0 40) 0))
 
     ;; 2. Valid Origin WS upgrade + abrupt TCP disconnect (no Close frame) -> must detach cleanly without spinning.
@@ -636,12 +622,8 @@
       (assert-ok "live-unreg-monitored-0" (fx= (obs/obsinternals-monitored-count iv3) 0))
       (assert-ok "live-unreg-procs-0" (fx= (obs/obssummary-live sum3) 0))
       ;; Confirm unregistered live targets are still alive and responsive after unlink cleanup.
-      (send (car live-procs) (WorkerPing (self) 77))
-      (assert-ok "live-proc-still-alive"
-        (fx= (recv-match ((WorkerPong v) v) ((:after 2000) -1)) 78))
-      (send (car live-sups) (WorkerPing (self) 88))
-      (assert-ok "live-sup-still-alive"
-        (fx= (recv-match ((WorkerPong v) v) ((:after 2000) -1)) 89))
+      (assert-ok "live-proc-still-alive" (fx= (ping-worker (car live-procs) 77) 78))
+      (assert-ok "live-sup-still-alive" (fx= (ping-worker (car live-sups) 88) 89))
       (stop-workers-loop live-procs)
       (stop-workers-loop live-sups))
 
