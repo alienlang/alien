@@ -150,77 +150,6 @@ final class AlienReconcilerSupport {
         }
     }
 
-    static void validateScrollViewsInSet(AmProtocol.LongSet ids,
-                                         AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-                                         AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-                                         int displayScaleQ4) {
-        for (int i = 0, cap = ids.capacity(); i < cap; i++) {
-            if (!ids.isSlotOccupied(i)) continue;
-            AlienViewReconciler.ShadowNode node = overlayGet(baseNodes, stagedNodes, ids.keyAt(i));
-            if (node != null && node.kind == AmProtocol.VIEW_SCROLL_VIEW
-                    && (long) node.scrollContentHQ4 * displayScaleQ4 > AmProtocol.AM_PHYS_SCROLL_MAX_PX * 256L) {
-                throw new AlienViewReconciler.PatchValidationException(
-                    "SCROLL_VIEW " + node.id + " content_h exceeds 4,194,304 px at live scale");
-            }
-        }
-    }
-
-    static AmProtocol.LongSet validateLazyListsInSet(AmProtocol.LongSet ids,
-                                                     AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-                                                     AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-                                                     int displayScaleQ4,
-                                                     AmProtocol.LongSet listFrameHChanged,
-                                                     AmProtocol.LongSet listWindowUpdated,
-                                                     AmProtocol.LongObjMap<long[]> scrollToTargets,
-                                                     AmProtocol.LongSet rebasedLists) {
-        for (int i = 0, cap = ids.capacity(); i < cap; i++) {
-            if (!ids.isSlotOccupied(i)) continue;
-            AlienViewReconciler.ShadowNode node = overlayGet(baseNodes, stagedNodes, ids.keyAt(i));
-            if (node == null || node.kind != AmProtocol.VIEW_LAZY_LIST) continue;
-            if (!node.hasWindow || !node.hasFrame) {
-                throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " missing window or frame");
-            }
-            if (listFrameHChanged != null && listFrameHChanged.contains(node.id)
-                    && (listWindowUpdated == null || !listWindowUpdated.contains(node.id))) {
-                throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " changed frame height without OP_LIST_WINDOW");
-            }
-            /* am_and_s_lazy_check: -1 span cap, -2 restore_scroll_y_q4 uncovered, else the live logical base. */
-            long rowCount = node.endIdx - node.firstIdx;
-            long liveBase = AlienJniBridge.leaf(AlienJniBridge.LEAF_LAZY_CHECK, rowCount, node.itemHQ4, displayScaleQ4,
-                node.windowOriginYQ4, node.contentHQ4, node.hQ4, node.restoreScrollYQ4);
-            if (liveBase == -1L) {
-                throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " window span exceeds 2,097,152 px");
-            }
-            if (liveBase >= 0L && liveBase != node.logicalBaseYQ4) {
-                node = requireOverlayNodeMut(baseNodes, stagedNodes, node.id, "LAZY_LIST rebase");
-                node.logicalBaseYQ4 = liveBase;
-                if (rebasedLists == null) rebasedLists = new AmProtocol.LongSet(4);
-                rebasedLists.add(node.id);
-            }
-            if (node.childrenRaw.size() != (int) rowCount) {
-                throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " child count != window row count");
-            }
-            for (int k = 0, nKids = node.childrenRaw.size(); k < nKids; k++) {
-                AlienViewReconciler.ShadowNode row = overlayGet(baseNodes, stagedNodes, node.childrenRaw.getLong(k));
-                if (row == null || !row.hasFrame || row.yQ4 != k * node.itemHQ4 || row.hQ4 != node.itemHQ4) {
-                    throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " row slot " + k + " frame mismatch");
-                }
-            }
-            if (liveBase < 0L) {
-                throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " restore_scroll_y_q4 not covered by window");
-            }
-            long[] st = (scrollToTargets != null) ? scrollToTargets.get(node.id) : null;
-            if (st != null) {
-                long clamped = AmProtocol.clampLong(st[0], 0L, Math.max(0L, node.contentHQ4 - node.hQ4));
-                if (listWindowUpdated == null || !listWindowUpdated.contains(node.id)
-                        || st[1] != node.jumpSeq || clamped != node.restoreScrollYQ4) {
-                    throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " OP_SCROLL_TO validation mismatch");
-                }
-            }
-        }
-        return rebasedLists;
-    }
-
     static void skipTextOp(ParsedOp op) { if (op != null) op.skip = true; }
 
     /** Only the final TEXT/REV pair reaches each surviving TEXT_FIELD widget. */
@@ -377,18 +306,5 @@ final class AlienReconcilerSupport {
             }
         }
         return stagedNodes;
-    }
-
-    static void validateCreatedNativeNodes(AmProtocol.LongSet createdNativeIds,
-                                           AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
-                                           AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes) {
-        for (int i = 0, cap = createdNativeIds.capacity(); i < cap; i++) {
-            if (!createdNativeIds.isSlotOccupied(i)) continue;
-            long id = createdNativeIds.keyAt(i);
-            AlienViewReconciler.ShadowNode n = overlayGet(baseNodes, stagedNodes, id);
-            if (n != null && n.kind == AmProtocol.VIEW_NATIVE && n.nativeKind.isEmpty()) {
-                throw new AlienViewReconciler.PatchValidationException("VIEW_NATIVE " + id + " missing required PROP_NATIVE_KIND");
-            }
-        }
     }
 }
