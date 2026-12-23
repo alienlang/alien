@@ -359,7 +359,12 @@
       (list "bench/verify/sqlite_checked/SqliteCheckedExtracted.lean")
       (list "lib/sqlite_checked.aln" "bench/verify/sqlite_checked/sqlite_roots.txt")
       (list "bench/verify/sqlite_checked/SqliteCheckedProof.lean")
-      "./bench/verify/sqlite_checked/check-sqlite-extraction.aln --update")))
+      "./bench/verify/sqlite_checked/check-sqlite-extraction.aln --update")
+    (script-entry "ogg-checked" "bench/verify/ogg_checked/check-ogg-extraction.aln" (list "--check")
+      (list "bench/verify/ogg_checked/OggCheckedExtracted.lean")
+      (list "lib/ogg_checked.aln" "bench/verify/ogg_checked/ogg_roots.txt")
+      (list "bench/verify/ogg_checked/OggCheckedProof.lean")
+      "./bench/verify/ogg_checked/check-ogg-extraction.aln --update")))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)
