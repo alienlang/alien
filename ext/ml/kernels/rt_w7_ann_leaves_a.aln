@@ -1,0 +1,861 @@
+;;; ext/ml/kernels/rt_w7_ann_leaves_a.aln -- Freestanding Typed Alien-S leaves (part A) for ext/ml/rt_ann_ops.h.
+;;;
+;;; Implements float32 finiteness scanning, zero-rodata slicing-by-4 software CRC32C (table init + update),
+;;; handle encoding/decoding/generation & mmap-range checks, SplitMix64, sorted top-K output
+;;; emitter, HNSW min-heap grow planner, T16 u32/u8 packers, k-means MINSTD
+;;; partial Fisher-Yates init, CSR cluster grouping & O(k + E log k) heap-based empty-cluster
+;;; splitting, list/HNSW capacity reserve planners, flat tiling planner, index memory accounting,
+;;; and HNSW level counting-sort, batching, O(E) stable LSB radix reverse-edge grouping, link ops,
+;;; O(1)/O(n) ID validation, and visited-set wraparound clearing.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_ann_ops.h).
+(def xa-w7aa-layout-src ()
+  '(
+    ;; Matches RtAnnEdge (16 bytes).
+    (struct-layout W7AnnEdge
+      (level u32) (target u32) (src u32) (seq u32))
+
+    ;; Matches RtAnnList on 64-bit targets (48 bytes).
+    (struct-layout W7AnnListDesc
+      (n i64) (cap i64) (vec u64) (codes u64) (raw u64) (ids u64))
+
+    ;; List capacity reserve plan (40 bytes).
+    (struct-layout W7AnnListPlan
+      (nc i64) (id_bytes i64) (main_bytes i64) (old_bytes i64) (raw_bytes i64))
+
+    ;; HNSW capacity reserve plan (48 bytes).
+    (struct-layout W7AnnHnswPlan
+      (nc i64) (v_bytes i64) (id_bytes i64) (lv_bytes i64) (l0_bytes i64) (lu_bytes i64))
+
+    ;; Flat worker tiling plan (32 bytes).
+    (struct-layout W7AnnFlatTilePlan
+      (qtile i64) (ntile i64) (nblk i64) (b_chunk i64))))
+
+;; Overflow helper, finiteness scan, table/slicing-by-4 CRC32C, handles, and SplitMix64.
+(def xa-w7aa-util-src ()
+  '(
+    ;; Checked signed non-negative multiplication: returns a * b or -1 on negative/overflow.
+    (def- w7aa_mul_pos ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((p i64 (* a b)))
+        (if (< p 0) (return -1))
+        (return p)))
+
+    ;; Returns 1 iff all n float32 lanes in buf are finite (exp != 0xFF), 0 if any NaN/Inf, -1 on bad slice.
+    (def w7_ann_check_finite_f32 ((buf (slice u8)) (n i64)) -> i64
+      (if (< n 0) (return -1))
+      (if (= n 0) (return 1))
+      (if (or (slice-null? buf) (< (len buf) 0) (> n (shr (len buf) 2))) (return -1))
+      (let ((i i64 0) (n2 i64 (bit-and n -2)))
+        (while (< i n2)
+          (let* ((w i64 (load-u64 buf (shl i 2)))
+                 (lo i64 (bit-and w 2139095040))
+                 (hi i64 (bit-and (shr w 32) 2139095040)))
+            (if (or (= lo 2139095040) (= hi 2139095040)) (return 0)))
+          (set! i (+ i 2)))
+        (if (< i n)
+          (if (= (bit-and (load-u32 buf (shl i 2)) 2139095040) 2139095040) (return 0)))
+        (return 1)))
+
+    ;; Initializes caller-provided 4096-byte (4 x 256 x u32) slicing-by-4 Castagnoli CRC32C tables
+    ;; (t0@0, t1@1024, t2@2048, t3@3072) via GF(2)-linearity with zero .rodata; returns 0 ok / -1 ABI err.
+    (def w7_ann_crc32c_init_tabs ((tab (slice u8 mut))) -> i64
+      (if (or (< (len tab) 4096) (slice-null? tab)) (return -1))
+      (put-u32! tab 0 0)
+      (let ((bit i64 1))
+        (while (< bit 256)
+          (let ((c i64 (cond ((= bit 1) 4067132163)
+                             ((= bit 2) 3778769143)
+                             ((= bit 4) 3348797215)
+                             ((= bit 8) 2329499855)
+                             ((= bit 16) 274646895)
+                             ((= bit 32) 549293790)
+                             ((= bit 64) 1098587580)
+                             (else 2197175160)))
+                (j i64 0))
+            (while (< j bit)
+              (let ((jo i64 (bit-and (shl j 2) 1020))
+                    (bjo i64 (bit-and (shl (+ bit j) 2) 1020)))
+                (put-u32! tab bjo (bit-xor (load-u32 tab jo) c)))
+              (set! j (+ j 1))))
+          (set! bit (shl bit 1))))
+      (let ((k i64 0))
+        (while (< k 256)
+          (let* ((off i64 (bit-and (shl k 2) 1020))
+                 (c0 i64 (load-u32 tab off))
+                 (c1 i64 (bit-xor (shr c0 8) (load-u32 tab (bit-and (shl c0 2) 1020))))
+                 (c2 i64 (bit-xor (shr c1 8) (load-u32 tab (bit-and (shl c1 2) 1020))))
+                 (c3 i64 (bit-xor (shr c2 8) (load-u32 tab (bit-and (shl c2 2) 1020)))))
+            (put-u32! tab (+ 1024 off) c1)
+            (put-u32! tab (+ 2048 off) c2)
+            (put-u32! tab (+ 3072 off) c3))
+          (set! k (+ k 1))))
+      (return 0))
+
+    ;; Zero-bounds-check slicing-by-4 Castagnoli CRC32C for large buffers (n >= 2048): copies caller's
+    ;; precomputed 4096-byte tables into 4 local-bufs once so every table lookup omits slice bounds checks.
+    (def- w7aa_crc32c_slice4_fast ((crc_in i64) (buf (slice u8)) (tab (slice u8)) (n i64)) -> i64
+      (local-buf t0 1024)
+      (local-buf t1 1024)
+      (local-buf t2 1024)
+      (local-buf t3 1024)
+      (let ((k i64 0))
+        (while (< k 1024)
+          (put-u64! t0 k (load-u64 tab k))
+          (put-u64! t1 k (load-u64 tab (+ 1024 k)))
+          (put-u64! t2 k (load-u64 tab (+ 2048 k)))
+          (put-u64! t3 k (load-u64 tab (+ 3072 k)))
+          (set! k (+ k 8))))
+      (let ((crc i64 crc_in) (i i64 0) (n8 i64 (bit-and n -8)))
+        (while (< i n8)
+          (let* ((q i64 (load-u64 buf i))
+                 (w0 i64 (bit-xor crc (bit-and q 4294967295)))
+                 (c0 i64 (bit-xor
+                           (bit-xor (load-u32 t3 (bit-and (shl w0 2) 1020))
+                                    (load-u32 t2 (bit-and (shr w0 6) 1020)))
+                           (bit-xor (load-u32 t1 (bit-and (shr w0 14) 1020))
+                                    (load-u32 t0 (bit-and (shr w0 22) 1020)))))
+                 (w1 i64 (bit-xor c0 (shr q 32))))
+            (set! crc (bit-xor
+                        (bit-xor (load-u32 t3 (bit-and (shl w1 2) 1020))
+                                 (load-u32 t2 (bit-and (shr w1 6) 1020)))
+                        (bit-xor (load-u32 t1 (bit-and (shr w1 14) 1020))
+                                 (load-u32 t0 (bit-and (shr w1 22) 1020))))))
+          (set! i (+ i 8)))
+        (while (< i n)
+          (let ((off i64 (bit-and (shl (bit-xor crc (at buf i)) 2) 1020)))
+            (set! crc (bit-xor (shr crc 8) (load-u32 t0 off))))
+          (set! i (+ i 1)))
+        (return (bit-and crc 4294967295))))
+
+    ;; Updates Castagnoli CRC32C over buf using precomputed 4096-byte slicing-by-4 tables in tab (zero .rodata).
+    ;; Fast for both tiny (< 64 B) calls (direct precomputed slicing-by-4, zero table rebuild) and large buffers.
+    (def w7_ann_crc32c_sw_update ((crc_in i64) (buf (slice u8)) (tab (slice u8))) -> i64
+      (let ((n i64 (len buf)))
+        (if (or (< n 0) (< (len tab) 4096) (slice-null? tab)) (return -1))
+        (let ((crc i64 (bit-and crc_in 4294967295)))
+          (if (= n 0) (return crc))
+          (if (slice-null? buf) (return -1))
+          (if (>= n 2048) (return (call-leaf w7aa_crc32c_slice4_fast crc buf tab n)))
+          (let ((i i64 0) (n8 i64 (bit-and n -8)))
+            (while (< i n8)
+              (let* ((q i64 (load-u64 buf i))
+                     (w0 i64 (bit-xor crc (bit-and q 4294967295)))
+                     (c0 i64 (bit-xor
+                               (bit-xor (load-u32 tab (+ 3072 (bit-and (shl w0 2) 1020)))
+                                        (load-u32 tab (+ 2048 (bit-and (shr w0 6) 1020))))
+                               (bit-xor (load-u32 tab (+ 1024 (bit-and (shr w0 14) 1020)))
+                                        (load-u32 tab (bit-and (shr w0 22) 1020)))))
+                     (w1 i64 (bit-xor c0 (shr q 32))))
+                (set! crc (bit-xor
+                            (bit-xor (load-u32 tab (+ 3072 (bit-and (shl w1 2) 1020)))
+                                     (load-u32 tab (+ 2048 (bit-and (shr w1 6) 1020))))
+                            (bit-xor (load-u32 tab (+ 1024 (bit-and (shr w1 14) 1020)))
+                                     (load-u32 tab (bit-and (shr w1 22) 1020))))))
+              (set! i (+ i 8)))
+            (if (<= (+ i 4) n)
+              (let ((w0 i64 (bit-xor crc (load-u32 buf i))))
+                (set! crc (bit-xor
+                            (bit-xor (load-u32 tab (+ 3072 (bit-and (shl w0 2) 1020)))
+                                     (load-u32 tab (+ 2048 (bit-and (shr w0 6) 1020))))
+                            (bit-xor (load-u32 tab (+ 1024 (bit-and (shr w0 14) 1020)))
+                                     (load-u32 tab (bit-and (shr w0 22) 1020)))))
+                (set! i (+ i 4))))
+            (while (< i n)
+              (let ((off i64 (bit-and (shl (bit-xor crc (at buf i)) 2) 1020)))
+                (set! crc (bit-xor (shr crc 8) (load-u32 tab off))))
+              (set! i (+ i 1)))
+            (return (bit-and crc 4294967295))))))
+
+    ;; Encodes (slot, gen) as ANN handle (gen << 6) | slot; returns 0 on invalid slot/gen.
+    (def w7_ann_make_handle ((slot i64) (gen i64)) -> i64
+      (if (or (<= slot 0) (>= slot 64) (= gen 0)) (return 0))
+      (return (bit-or (shl gen 6) slot)))
+
+    ;; Decodes ANN handle into out[0..16) as (slot, gen); returns 1 valid, 0 invalid, -1 ABI err.
+    (def w7_ann_decode_handle ((h i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 16) (slice-null? out)) (return -1))
+      (let ((slot i64 (bit-and h 63))
+            (gen i64 (shr h 6)))
+        (if (or (<= slot 0) (>= slot 64) (= gen 0)) (return 0))
+        (put-u64! out 0 slot)
+        (put-u64! out 8 gen)
+        (return 1)))
+
+    ;; Advances 54-bit non-zero ANN handle generation matching rt_ann_alloc_index.
+    (def w7_ann_next_gen ((cur_gen i64) (seed i64)) -> i64
+      (let* ((g0 i64 (if (= cur_gen 0) seed (+ cur_gen 1)))
+             (g1 i64 (bit-and g0 18014398509481983)))
+        (return (if (= g1 0) 1 g1))))
+
+    ;; Returns 1 iff p lies inside [base, base + map_len) (unsigned pointer range check).
+    (def w7_ann_ptr_in_range ((base i64) (map_len i64) (p i64)) -> i64
+      (if (or (= base 0) (= p 0) (= map_len 0)) (return 0))
+      (if (and (u>= p base) (u< (- p base) map_len)) (return 1))
+      (return 0))
+
+    ;; Exact SplitMix64 finalizer matching rt_ann_splitmix64 bit-for-bit.
+    (def w7_ann_splitmix64 ((z_in i64)) -> i64
+      (let ((z i64 (+ z_in -7046029254386353131)))
+        (set! z (* (bit-xor z (shr z 30)) -4658895280553007687))
+        (set! z (* (bit-xor z (shr z 27)) -7723592293110705685))
+        (return (bit-xor z (shr z 31)))))))
+
+;; Sorted result emitter and growable HNSW min-heap capacity planner.
+(def xa-w7aa-heap-src ()
+  '(
+    ;; Emits k sorted results from (s, id)[0..n) into out_d/out_l (negating IP scores, padding with +-inf/-1).
+    ;; Uses 11 flattened ABI words; returns 0 ok / -1 ABI err.
+    (def w7_ann_emit_sorted ((s (slice u8)) (id (slice u8)) (n i64) (k i64) (metric i64)
+                             (out_d (slice u8 mut)) (out_l (slice u8 mut))) -> i64
+      (if (or (< n 0) (< k 0) (< (len s) 0) (< (len id) 0) (< (len out_d) 0) (< (len out_l) 0))
+        (return -1))
+      (if (and (> n 0) (or (slice-null? s) (slice-null? id)
+                           (> n (shr (len s) 2)) (> n (shr (len id) 3))))
+        (return -1))
+      (if (and (> k 0)
+               (or (slice-null? out_d) (slice-null? out_l)
+                   (> k (shr (len out_d) 2)) (> k (shr (len out_l) 3))))
+        (return -1))
+      (let ((pad_bits i64 (if (= metric 0) 2139095040 4286578688))
+            (i i64 0))
+        (while (< i k)
+          (if (< i n)
+            (let* ((sb i64 (load-u32 s (shl i 2)))
+                   (ob i64 (if (= metric 0) sb (bit-xor sb 2147483648))))
+              (put-u32! out_d (shl i 2) ob)
+              (put-u64! out_l (shl i 3) (load-u64 id (shl i 3))))
+            (progn
+              (put-u32! out_d (shl i 2) pad_bits)
+              (put-u64! out_l (shl i 3) -1)))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Plans RtAnnMinQ growth: writes (nc, s_bytes, p_bytes) into out[0..24); returns 1 ok, 0 overflow, -1 ABI err.
+    (def w7_ann_minq_grow_plan ((cur_cap i64) (out (slice u8 mut))) -> i64
+      (if (or (< cur_cap 0) (< (len out) 24) (slice-null? out)) (return -1))
+      (let ((nc i64 256))
+        (if (> cur_cap 0)
+          (progn
+            (if (> cur_cap 4611686018427387903) (return 0))
+            (set! nc (shl cur_cap 1))))
+        (if (or (!= (umulh nc 4) 0) (!= (umulh nc 8) 0)) (return 0))
+        (put-u64! out 0 nc)
+        (put-u64! out 8 (* nc 4))
+        (put-u64! out 16 (* nc 4))
+        (return 1)))))
+
+;; T16 layout packers, k-means integer steps, reserve/tiling planners, and memory accounting.
+(def xa-w7aa-pack-kmeans-src ()
+  '(
+    ;; Packs n x d row-major u32 elements into ceil(n/16) T16 blocks [blk][j][lane]; returns 0 ok / -1 err.
+    (def w7_ann_pack_t16_u32 ((src (slice u8)) (dst (slice u8 mut)) (n i64) (d i64)) -> i64
+      (if (or (< n 0) (< d 0) (< (len src) 0) (< (len dst) 0)) (return -1))
+      (if (or (= n 0) (= d 0)) (return 0))
+      (let* ((nb i64 (shr (+ n 15) 4))
+             (nd i64 (call-leaf w7aa_mul_pos n d))
+             (d16 i64 (call-leaf w7aa_mul_pos d 16))
+             (dst_n i64 (if (>= d16 0) (call-leaf w7aa_mul_pos nb d16) -1)))
+        (if (or (< nd 0) (< dst_n 0) (slice-null? src) (slice-null? dst)
+                (> nd (shr (len src) 2)) (> dst_n (shr (len dst) 2)))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i n)
+            (let ((blk_base i64 (* (shr i 4) d16))
+                  (lane i64 (bit-and i 15))
+                  (src_base i64 (* i d))
+                  (j i64 0))
+              (while (< j d)
+                (put-u32! dst (shl (+ (+ blk_base (shl j 4)) lane) 2)
+                          (load-u32 src (shl (+ src_base j) 2)))
+                (set! j (+ j 1))))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Appends one M-byte PQ code row at position p inside T16 code blocks; returns 0 ok / -1 err.
+    (def w7_ann_put_t16_u8_one ((code (slice u8)) (dst (slice u8 mut)) (p i64) (pq_m i64)) -> i64
+      (if (or (< p 0) (<= pq_m 0) (< (len code) 0) (< (len dst) 0)
+              (slice-null? code) (slice-null? dst) (> pq_m (len code)))
+        (return -1))
+      (let* ((m16 i64 (call-leaf w7aa_mul_pos pq_m 16))
+             (blk_off i64 (if (>= m16 0) (call-leaf w7aa_mul_pos (shr p 4) m16) -1)))
+        (if (or (< blk_off 0) (> blk_off (- (len dst) m16))) (return -1))
+        (let ((lane i64 (bit-and p 15)) (m i64 0))
+          (while (< m pq_m)
+            (put! dst (+ (+ blk_off (shl m 4)) lane) (at code m))
+            (set! m (+ m 1)))
+          (return 0))))
+
+    ;; MINSTD partial Fisher-Yates k-means init: perm[0..n), shuffles first k, copies k initial centroids.
+    ;; Uses 10 flattened ABI words; returns 0 ok / -1 ABI err.
+    (def w7_ann_kmeans_init_perm ((perm (slice u8 mut)) (x (slice u8)) (cent (slice u8 mut))
+                                  (n i64) (d i64) (k i64) (seed i64)) -> i64
+      (if (or (< k 1) (< n k) (< d 0) (< (len perm) 0) (< (len x) 0) (< (len cent) 0)) (return -1))
+      (let ((nd i64 (call-leaf w7aa_mul_pos n d))
+            (kd i64 (call-leaf w7aa_mul_pos k d)))
+        (if (or (< nd 0) (< kd 0) (slice-null? perm) (> n (shr (len perm) 3))
+                (and (> d 0) (or (slice-null? x) (slice-null? cent)
+                                 (> nd (shr (len x) 2)) (> kd (shr (len cent) 2)))))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i n)
+            (put-u64! perm (shl i 3) i)
+            (set! i (+ i 1))))
+        (let ((s i64 (+ (urem seed 2147483646) 1))
+              (i i64 0))
+          (while (< i k)
+            (set! s (urem (* s 48271) 2147483647))
+            (let* ((j i64 (+ i (urem s (- n i))))
+                   (ti i64 (load-u64 perm (shl i 3)))
+                   (tj i64 (load-u64 perm (shl j 3))))
+              (put-u64! perm (shl i 3) tj)
+              (put-u64! perm (shl j 3) ti))
+            (set! i (+ i 1))))
+        (let ((c i64 0))
+          (while (< c k)
+            (let ((src_off i64 (* (load-u64 perm (shl c 3)) d))
+                  (dst_off i64 (* c d))
+                  (j i64 0))
+              (while (< j d)
+                (put-u32! cent (shl (+ dst_off j) 2) (load-u32 x (shl (+ src_off j) 2)))
+                (set! j (+ j 1))))
+            (set! c (+ c 1))))
+        (return 0)))
+
+    ;; Builds CSR cluster membership from assign[0..n) in [0,k): fills off[0..k+1), member[0..n), cnt[0..k).
+    ;; Uses 10 flattened ABI words; returns 0 ok / -1 err.
+    (def w7_ann_kmeans_build_csr ((assign (slice u8)) (cnt (slice u8 mut)) (off (slice u8 mut))
+                                  (member (slice u8 mut)) (n i64) (k i64)) -> i64
+      (if (or (< n 0) (< k 1) (= k 9223372036854775807)
+              (< (len assign) 0) (< (len cnt) 0) (< (len off) 0) (< (len member) 0)
+              (slice-null? cnt) (slice-null? off)
+              (> k (shr (len cnt) 3)) (> (+ k 1) (shr (len off) 3))
+              (and (> n 0) (or (slice-null? assign) (slice-null? member)
+                               (> n (shr (len assign) 2)) (> n (shr (len member) 3)))))
+        (return -1))
+      (let ((c i64 0))
+        (while (< c k) (put-u64! cnt (shl c 3) 0) (set! c (+ c 1))))
+      (let ((i i64 0))
+        (while (< i n)
+          (let ((a i64 (sar (shl (load-u32 assign (shl i 2)) 32) 32)))
+            (if (or (< a 0) (>= a k)) (return -1))
+            (put-u64! cnt (shl a 3) (+ (load-u64 cnt (shl a 3)) 1)))
+          (set! i (+ i 1))))
+      (put-u64! off 0 0)
+      (let ((c i64 0))
+        (while (< c k)
+          (put-u64! off (shl (+ c 1) 3) (+ (load-u64 off (shl c 3)) (load-u64 cnt (shl c 3))))
+          (put-u64! cnt (shl c 3) 0)
+          (set! c (+ c 1))))
+      (let ((i i64 0))
+        (while (< i n)
+          (let* ((a i64 (sar (shl (load-u32 assign (shl i 2)) 32) 32))
+                 (ca i64 (load-u64 cnt (shl a 3)))
+                 (pos i64 (+ (load-u64 off (shl a 3)) ca)))
+            (put-u64! member (shl pos 3) i)
+            (put-u64! cnt (shl a 3) (+ ca 1)))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Returns 1 iff cluster a ranks ahead of cluster b: larger cnt, then smaller index (FAISS tie-break).
+    (def- w7aa_split_better ((cnt (slice u8)) (a i64) (b i64)) -> i64
+      (let ((ca i64 (load-u64 cnt (shl a 3)))
+            (cb i64 (load-u64 cnt (shl b 3))))
+        (if (> ca cb) (return 1))
+        (if (and (= ca cb) (< a b)) (return 1))
+        (return 0)))
+
+    ;; Sifts down element at start_i in binary max-heap heap[0..hsz) keyed by (cnt[c], -c).
+    (def- w7aa_split_sift_down ((cnt (slice u8)) (heap (slice u8 mut)) (hsz i64) (start_i i64)) -> i64
+      (let ((i i64 start_i)
+            (rv i64 (load-u64 heap (shl start_i 3))))
+        (while (< (+ (shl i 1) 1) hsz)
+          (let* ((l i64 (+ (shl i 1) 1))
+                 (w i64 l)
+                 (wv i64 (load-u64 heap (shl l 3)))
+                 (r i64 (+ l 1)))
+            (if (< r hsz)
+              (let ((rv2 i64 (load-u64 heap (shl r 3))))
+                (if (!= (call-leaf w7aa_split_better cnt rv2 wv) 0)
+                  (progn (set! w r) (set! wv rv2)))))
+            (if (= (call-leaf w7aa_split_better cnt wv rv) 0) (break))
+            (put-u64! heap (shl i 3) wv)
+            (set! i w)))
+        (put-u64! heap (shl i 3) rv)
+        (return 0)))
+
+    ;; Sifts up element at start_i in binary max-heap heap[0..hsz) keyed by (cnt[c], -c).
+    (def- w7aa_split_sift_up ((cnt (slice u8)) (heap (slice u8 mut)) (start_i i64)) -> i64
+      (let ((i i64 start_i)
+            (v i64 (load-u64 heap (shl start_i 3))))
+        (while (> i 0)
+          (let* ((p i64 (shr (- i 1) 1))
+                 (pv i64 (load-u64 heap (shl p 3))))
+            (if (= (call-leaf w7aa_split_better cnt v pv) 0) (break))
+            (put-u64! heap (shl i 3) pv)
+            (set! i p)))
+        (put-u64! heap (shl i 3) v)
+        (return 0)))
+
+    ;; Finds empty clusters in cnt[0..k) in O(k + E log k) using caller-provided heap_scratch (>= k*8 bytes),
+    ;; updates cnt with exact FAISS split counts, and writes (c, big) pairs into out_pairs.
+    ;; Returns number of splits >= 0 or -1 ABI/input err.
+    (def w7_ann_kmeans_find_splits ((cnt (slice u8 mut)) (k i64)
+                                    (heap_scratch (slice u8 mut)) (out_pairs (slice u8 mut))) -> i64
+      (if (or (< k 1) (< (len cnt) 0) (< (len heap_scratch) 0) (< (len out_pairs) 0)
+              (slice-null? cnt) (slice-null? heap_scratch) (slice-null? out_pairs)
+              (> k (shr (len cnt) 3)) (> k (shr (len heap_scratch) 3)) (> k (shr (len out_pairs) 4)))
+        (return -1))
+      (let ((hsz i64 0) (has_empty i64 0) (b i64 0))
+        (while (< b k)
+          (let ((cb i64 (load-u64 cnt (shl b 3))))
+            (if (< cb 0) (return -1))
+            (if (= cb 0)
+              (set! has_empty 1)
+              (progn
+                (put-u64! heap_scratch (shl hsz 3) b)
+                (set! hsz (+ hsz 1)))))
+          (set! b (+ b 1)))
+        (if (= has_empty 0) (return 0))
+        (if (= hsz 0)
+          (let ((c i64 0))
+            (while (< c k)
+              (put-u64! out_pairs (shl c 4) c)
+              (put-u64! out_pairs (+ (shl c 4) 8) 0)
+              (set! c (+ c 1)))
+            (return k)))
+        (let ((hi i64 (- (shr hsz 1) 1)))
+          (while (>= hi 0)
+            (call-leaf w7aa_split_sift_down cnt heap_scratch hsz hi)
+            (set! hi (- hi 1))))
+        (let ((ns i64 0) (c i64 0))
+          (while (< c k)
+            (if (= (load-u64 cnt (shl c 3)) 0)
+              (let* ((big i64 (load-u64 heap_scratch 0))
+                     (cb i64 (load-u64 cnt (shl big 3)))
+                     (half i64 (shr cb 1)))
+                (put-u64! cnt (shl c 3) half)
+                (put-u64! cnt (shl big 3) (- cb half))
+                (call-leaf w7aa_split_sift_down cnt heap_scratch hsz 0)
+                (if (> half 0)
+                  (progn
+                    (put-u64! heap_scratch (shl hsz 3) c)
+                    (set! hsz (+ hsz 1))
+                    (call-leaf w7aa_split_sift_up cnt heap_scratch (- hsz 1))))
+                (put-u64! out_pairs (shl ns 4) c)
+                (put-u64! out_pairs (+ (shl ns 4) 8) big)
+                (set! ns (+ ns 1))))
+            (set! c (+ c 1)))
+          (return ns))))
+
+    ;; Plans RtAnnList capacity growth; returns 0 no-grow, 1 grow in out, -1 error/overflow.
+    ;; Logical max vector count is RT_ANN_MAX_NTOTAL (2147483583); physical T16-rounded capacity
+    ;; is always a multiple of 16 up to 2147483584 so T16 append never rejects valid p < RT_ANN_MAX_NTOTAL.
+    ;; Uses 9 flattened ABI words.
+    (def w7_ann_plan_list_reserve ((cur_cap i64) (need i64) (d i64) (idx_type i64)
+                                   (pq_m i64) (store_raw i64) (readonly i64)
+                                   (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof W7AnnListPlan)) (slice-null? out)) (return -1))
+      (if (or (< cur_cap 0) (< need 0) (> need 2147483583)) (return -1))
+      (let ((need16 i64 (bit-and (+ need 15) -16)))
+        (if (<= need16 cur_cap) (return 0))
+        (if (or (!= readonly 0) (<= d 0)) (return -1))
+        (let ((nc i64 (if (> cur_cap 0) cur_cap 16)))
+          (while (< nc need16)
+            (if (>= nc 1073741792)
+              (progn (set! nc 2147483584) (break)))
+            (set! nc (shl nc 1)))
+          (set! nc (bit-and (+ nc 15) -16))
+          (if (> nc 2147483584) (set! nc 2147483584))
+          (if (< nc need16) (return -1))
+          (let ((id_b i64 (call-leaf w7aa_mul_pos nc 8)))
+            (if (< id_b 0) (return -1))
+            (if (= idx_type 2)
+              (progn
+                (if (<= pq_m 0) (return -1))
+                (let ((cb i64 (call-leaf w7aa_mul_pos nc pq_m))
+                      (old_cb i64 (call-leaf w7aa_mul_pos cur_cap pq_m))
+                      (rb i64 0))
+                  (if (or (< cb 0) (< old_cb 0)) (return -1))
+                  (if (!= store_raw 0)
+                    (let ((re i64 (call-leaf w7aa_mul_pos nc d)))
+                      (if (< re 0) (return -1))
+                      (set! rb (call-leaf w7aa_mul_pos re 4))
+                      (if (< rb 0) (return -1))))
+                  (field-put! W7AnnListPlan nc out 0 nc)
+                  (field-put! W7AnnListPlan id_bytes out 0 id_b)
+                  (field-put! W7AnnListPlan main_bytes out 0 cb)
+                  (field-put! W7AnnListPlan old_bytes out 0 old_cb)
+                  (field-put! W7AnnListPlan raw_bytes out 0 rb)
+                  (return 1)))
+              (let* ((vb i64 (call-leaf w7aa_mul_pos nc d))
+                     (vbytes i64 (if (>= vb 0) (call-leaf w7aa_mul_pos vb 4) -1))
+                     (old_vb i64 (call-leaf w7aa_mul_pos cur_cap d))
+                     (old_bytes i64 (if (>= old_vb 0) (call-leaf w7aa_mul_pos old_vb 4) -1)))
+                (if (or (< vbytes 0) (< old_bytes 0)) (return -1))
+                (field-put! W7AnnListPlan nc out 0 nc)
+                (field-put! W7AnnListPlan id_bytes out 0 id_b)
+                (field-put! W7AnnListPlan main_bytes out 0 vbytes)
+                (field-put! W7AnnListPlan old_bytes out 0 old_bytes)
+                (field-put! W7AnnListPlan raw_bytes out 0 0)
+                (return 1)))))))
+
+    ;; Plans RtAnnHnsw capacity growth; returns 0 no-grow, 1 grow in out, -1 error/overflow.
+    (def w7_ann_plan_hnsw_reserve ((cur_cap i64) (need i64) (d i64) (m0 i64)
+                                   (readonly i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof W7AnnHnswPlan)) (slice-null? out)) (return -1))
+      (if (or (< cur_cap 0) (< need 0) (> need 2147483583)) (return -1))
+      (if (<= need cur_cap) (return 0))
+      (if (or (!= readonly 0) (<= d 0) (< m0 0) (= m0 9223372036854775807)) (return -1))
+      (let ((nc i64 (if (> cur_cap 0) cur_cap 1024)))
+        (while (< nc need)
+          (if (>= nc 1073741791)
+            (progn (set! nc 2147483583) (break)))
+          (set! nc (shl nc 1)))
+        (if (> nc 2147483583) (set! nc 2147483583))
+        (if (< nc need) (return -1))
+        (let* ((ve i64 (call-leaf w7aa_mul_pos nc d))
+               (vb i64 (if (>= ve 0) (call-leaf w7aa_mul_pos ve 4) -1))
+               (idb i64 (call-leaf w7aa_mul_pos nc 8))
+               (lvb i64 (call-leaf w7aa_mul_pos nc 4))
+               (l0e i64 (call-leaf w7aa_mul_pos nc (+ m0 1)))
+               (l0b i64 (if (>= l0e 0) (call-leaf w7aa_mul_pos l0e 4) -1))
+               (lub i64 (call-leaf w7aa_mul_pos nc 8)))
+          (if (or (< vb 0) (< idb 0) (< lvb 0) (< l0b 0) (< lub 0)) (return -1))
+          (field-put! W7AnnHnswPlan nc out 0 nc)
+          (field-put! W7AnnHnswPlan v_bytes out 0 vb)
+          (field-put! W7AnnHnswPlan id_bytes out 0 idb)
+          (field-put! W7AnnHnswPlan lv_bytes out 0 lvb)
+          (field-put! W7AnnHnswPlan l0_bytes out 0 l0b)
+          (field-put! W7AnnHnswPlan lu_bytes out 0 lub)
+          (return 1))))
+
+    ;; Counts assign[0..n) in [0, nlist) into cnt[0..nlist); returns 0 ok / -1 ABI or range err.
+    (def w7_ann_ivf_count_assign ((assign (slice u8)) (cnt (slice u8 mut)) (n i64) (nlist i64)) -> i64
+      (if (or (< n 0) (< nlist 1) (< (len assign) 0) (< (len cnt) 0) (slice-null? cnt)
+              (> nlist (shr (len cnt) 3))
+              (and (> n 0) (or (slice-null? assign) (> n (shr (len assign) 2)))))
+        (return -1))
+      (let ((l i64 0))
+        (while (< l nlist) (put-u64! cnt (shl l 3) 0) (set! l (+ l 1))))
+      (let ((i i64 0))
+        (while (< i n)
+          (let ((a i64 (sar (shl (load-u32 assign (shl i 2)) 32) 32)))
+            (if (or (< a 0) (>= a nlist)) (return -1))
+            (put-u64! cnt (shl a 3) (+ (load-u64 cnt (shl a 3)) 1)))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Plans Flat search query/DB tiling (qtile, ntile, nblk, b_chunk) into out[0..32).
+    (def w7_ann_plan_flat_tile ((nq i64) (n_vecs i64) (d i64) (nthreads i64) (out (slice u8 mut))) -> i64
+      (if (or (< nq 0) (< n_vecs 0) (< d 0) (<= nthreads 0)
+              (< (len out) (sizeof W7AnnFlatTilePlan)) (slice-null? out))
+        (return -1))
+      (let ((qtile i64 60))
+        (if (> nthreads 1)
+          (let ((nt60 i64 (call-leaf w7aa_mul_pos nthreads 60)))
+            (if (or (< nt60 0) (< nq nt60))
+              (let* ((nt2 i64 (call-leaf w7aa_mul_pos nthreads 2))
+                     (per i64 (if (or (< nt2 0) (> nq (- 9223372036854775807 nt2)))
+                                6
+                                (udiv (+ (+ nq nt2) -1) nt2))))
+                (if (< per 6) (set! per 6))
+                (set! per (* (udiv (+ per 5) 6) 6))
+                (if (< per qtile) (set! qtile per))))))
+        (let* ((ntile i64 (if (> nq 0) (if (> nq (- 9223372036854775807 qtile)) (udiv nq qtile) (udiv (+ (+ nq qtile) -1) qtile)) 0))
+               (nblk i64 (if (> n_vecs 9223372036854775792) (shr n_vecs 4) (shr (+ n_vecs 15) 4)))
+               (dsafe i64 (if (> d 0) d 1))
+               (blk_b i64 (call-leaf w7aa_mul_pos dsafe 64))
+               (bc0 i64 (if (> blk_b 0) (udiv 262144 blk_b) 0))
+               (bc1 i64 (bit-and bc0 -4))
+               (bc i64 (if (< bc1 4) 4 bc1)))
+          (field-put! W7AnnFlatTilePlan qtile out 0 qtile)
+          (field-put! W7AnnFlatTilePlan ntile out 0 ntile)
+          (field-put! W7AnnFlatTilePlan nblk out 0 nblk)
+          (field-put! W7AnnFlatTilePlan b_chunk out 0 bc)
+          (return 0))))
+
+    ;; Computes total memory bytes across RtAnnList[0..nlist) matching rt_ann_bytes.
+    (def w7_ann_bytes_lists ((lists (slice u8)) (nlist i64) (d i64) (pq_m i64)) -> i64
+      (if (or (< nlist 0) (< d 0) (< pq_m 0) (< (len lists) 0)) (return -1))
+      (if (= nlist 0) (return 0))
+      (let ((need_b i64 (call-leaf w7aa_mul_pos nlist (sizeof W7AnnListDesc))))
+        (if (or (< need_b 0) (slice-null? lists) (< (len lists) need_b)) (return -1))
+        (let ((tot i64 0) (l i64 0) (off i64 0))
+          (while (< l nlist)
+            (let* ((ln i64 (field-get W7AnnListDesc n lists off))
+                   (lcap i64 (field-get W7AnnListDesc cap lists off)))
+              (if (or (< ln 0) (< lcap 0) (> ln 9223372036854775792)) (return -1))
+              (let ((c i64 (if (> lcap 0) lcap (bit-and (+ ln 15) -16))))
+                (set! tot (+ tot (shl c 3)))
+                (if (!= (field-get W7AnnListDesc vec lists off) 0) (set! tot (+ tot (* (* c d) 4))))
+                (if (!= (field-get W7AnnListDesc codes lists off) 0) (set! tot (+ tot (* c pq_m))))
+                (if (!= (field-get W7AnnListDesc raw lists off) 0) (set! tot (+ tot (* (* c d) 4))))))
+            (set! off (+ off (sizeof W7AnnListDesc)))
+            (set! l (+ l 1)))
+          (return tot))))
+
+    ;; Computes total memory bytes for HNSW index matching rt_ann_bytes.
+    (def w7_ann_bytes_hnsw ((levels (slice u8)) (ntotal i64) (cap i64) (d i64) (m i64) (m0 i64)) -> i64
+      (if (or (< ntotal 0) (< cap 0) (< d 0) (< m 0) (< m0 0) (< (len levels) 0)) (return -1))
+      (if (and (> ntotal 0) (or (slice-null? levels) (> ntotal (shr (len levels) 2)))) (return -1))
+      (let* ((per_node i64 (+ (+ (+ (+ (shl d 2) 8) 4) (shl (+ m0 1) 2)) 8))
+             (tot i64 (* cap per_node))
+             (up_mul i64 (shl (+ m 1) 2))
+             (i i64 0))
+        (while (< i ntotal)
+          (let ((lv i64 (sar (shl (load-u32 levels (shl i 2)) 32) 32)))
+            (if (> lv 0) (set! tot (+ tot (* lv up_mul)))))
+          (set! i (+ i 1)))
+        (return tot)))))
+
+;; HNSW graph integer logic: ID validation, level sort, batching, O(E) radix edge grouping, links, visited.
+(def xa-w7aa-hnsw-src ()
+  '(
+    ;; One stable 8-bit LSB radix scatter pass of 16-byte W7AnnEdge records from src[0..ne) to dst[0..ne)
+    ;; keyed by ((load-u32(edge + field_off) ^ xor_sign) >> shift) & 0xFF using hist[0..1024) (256 x u32).
+    (def- w7aa_radix_pass_u32 ((src (slice u8)) (dst (slice u8 mut)) (hist (slice u8 mut))
+                               (ne i64) (field_off i64) (shift i64) (xor_sign i64)) -> i64
+      (if (or (<= ne 0) (> ne 2147483647) (< (len src) 0) (< (len dst) 0) (< (len hist) 1024)
+              (slice-null? src) (slice-null? dst) (slice-null? hist)
+              (> ne (shr (len src) 4)) (> ne (shr (len dst) 4)))
+        (return -1))
+      (let ((z i64 0))
+        (while (< z 1024) (put-u64! hist z 0) (set! z (+ z 8))))
+      (let ((i i64 0))
+        (while (< i ne)
+          (let* ((w i64 (bit-xor (load-u32 src (+ (shl i 4) field_off)) xor_sign))
+                 (bo i64 (shl (bit-and (shr w shift) 255) 2)))
+            (put-u32! hist bo (+ (load-u32 hist bo) 1)))
+          (set! i (+ i 1))))
+      (let ((acc i64 0) (h i64 0))
+        (while (< h 256)
+          (let* ((bo i64 (shl h 2))
+                 (c i64 (load-u32 hist bo)))
+            (put-u32! hist bo acc)
+            (set! acc (+ acc c)))
+          (set! h (+ h 1))))
+      (let ((i i64 0))
+        (while (< i ne)
+          (let* ((so i64 (shl i 4))
+                 (w i64 (bit-xor (load-u32 src (+ so field_off)) xor_sign))
+                 (bo i64 (shl (bit-and (shr w shift) 255) 2))
+                 (pos i64 (load-u32 hist bo))
+                 (doff i64 (shl pos 4)))
+            (put-u32! hist bo (+ pos 1))
+            (put-u64! dst doff (load-u64 src so))
+            (put-u64! dst (+ doff 8) (load-u64 src (+ so 8))))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Runs up to four 8-bit LSB radix passes on one signed i32 field (only bytes with non-zero diff_mask),
+    ;; ping-ponging between edges and tmp; returns updated in_tmp flag (0 or 1).
+    (def- w7aa_radix_sort_field ((edges (slice u8 mut)) (tmp (slice u8 mut)) (hist (slice u8 mut))
+                                 (ne i64) (field_off i64) (diff_mask i64) (in_tmp_in i64)) -> i64
+      (let ((in_tmp i64 in_tmp_in) (shift i64 0))
+        (while (< shift 32)
+          (if (!= (bit-and (shr diff_mask shift) 255) 0)
+            (let ((xs i64 (if (= shift 24) 2147483648 0)))
+              (if (= in_tmp 0)
+                (progn
+                  (call-leaf w7aa_radix_pass_u32 edges tmp hist ne field_off shift xs)
+                  (set! in_tmp 1))
+                (progn
+                  (call-leaf w7aa_radix_pass_u32 tmp edges hist ne field_off shift xs)
+                  (set! in_tmp 0)))))
+          (set! shift (+ shift 8)))
+        (return in_tmp)))
+
+    ;; Validates n IDs (from ids_in if non-null, else base+i) in [0, 2^60-1]; optionally writes ids_out[0..n).
+    ;; O(1) closed form when auto-IDs have both ids_in and ids_out NULL.
+    ;; Writes (new_max_id, unsorted_flag) to out_info[0..16); returns 0 ok, 1 range err, -1 ABI err.
+    ;; Uses 11 flattened ABI words.
+    (def w7_ann_validate_ids ((ids_in (slice u8)) (ids_out (slice u8 mut)) (n i64) (base i64)
+                              (max_id_in i64) (prev_id i64) (has_prev i64)
+                              (out_info (slice u8 mut))) -> i64
+      (if (or (< n 0) (< (len ids_in) 0) (< (len ids_out) 0)
+              (< (len out_info) 16) (slice-null? out_info))
+        (return -1))
+      (let ((use_in i64 (if (slice-null? ids_in) 0 1))
+            (write_out i64 (if (slice-null? ids_out) 0 1)))
+        (if (and (> n 0)
+                 (or (and (!= use_in 0) (> n (shr (len ids_in) 3)))
+                     (and (!= write_out 0) (> n (shr (len ids_out) 3)))))
+          (return -1))
+        (if (and (= use_in 0) (> n 0) (or (< base 0) (> base 1152921504606846975) (> (- n 1) (- 1152921504606846975 base))))
+          (return 1))
+        (if (and (= use_in 0) (= write_out 0))
+          (if (= n 0)
+            (progn
+              (put-u64! out_info 0 max_id_in)
+              (put-u64! out_info 8 0)
+              (return 0))
+            (let* ((last_id i64 (+ base (- n 1)))
+                   (mx i64 (if (> last_id max_id_in) last_id max_id_in))
+                   (uns i64 (if (and (!= has_prev 0) (<= base prev_id)) 1 0)))
+              (put-u64! out_info 0 mx)
+              (put-u64! out_info 8 uns)
+              (return 0))))
+        (let ((mx i64 max_id_in)
+              (prev i64 prev_id)
+              (hp i64 has_prev)
+              (uns i64 0)
+              (i i64 0))
+          (while (< i n)
+            (let ((id i64 (if (!= use_in 0) (load-u64 ids_in (shl i 3)) (+ base i))))
+              (if (or (< id 0) (> id 1152921504606846975)) (return 1))
+              (if (and (!= hp 0) (<= id prev)) (set! uns 1))
+              (if (> id mx) (set! mx id))
+              (if (!= write_out 0) (put-u64! ids_out (shl i 3) id))
+              (set! prev id)
+              (set! hp 1))
+            (set! i (+ i 1)))
+          (put-u64! out_info 0 mx)
+          (put-u64! out_info 8 uns)
+          (return 0))))
+
+    ;; Stable counting sort of positions [p0, p1) by descending levels[p] into ord[0..p1-p0).
+    ;; Caller supplies cnt_scratch (>= 208 bytes = 26 x i64); returns 0 ok / -1 ABI err.
+    (def w7_ann_hnsw_sort_levels ((levels (slice u8)) (p0 i64) (p1 i64)
+                                  (ord (slice u8 mut)) (cnt_scratch (slice u8 mut))) -> i64
+      (if (or (< p0 0) (< p1 p0) (> p1 2147483647) (< (len levels) 0) (< (len ord) 0)
+              (< (len cnt_scratch) 208) (slice-null? cnt_scratch))
+        (return -1))
+      (let ((nn i64 (- p1 p0)))
+        (if (= nn 0) (return 0))
+        (if (or (slice-null? levels) (slice-null? ord)
+                (> p1 (shr (len levels) 2)) (> nn (shr (len ord) 2)))
+          (return -1))
+        (let ((i i64 0))
+          (while (< i 26) (put-u64! cnt_scratch (shl i 3) 0) (set! i (+ i 1))))
+        (let ((p i64 p0))
+          (while (< p p1)
+            (let ((lv i64 (sar (shl (load-u32 levels (shl p 2)) 32) 32)))
+              (if (or (< lv 0) (> lv 24)) (return -1))
+              (let ((b i64 (- 25 lv)))
+                (put-u64! cnt_scratch (shl b 3) (+ (load-u64 cnt_scratch (shl b 3)) 1))))
+            (set! p (+ p 1))))
+        (let ((i i64 1))
+          (while (< i 26)
+            (put-u64! cnt_scratch (shl i 3) (+ (load-u64 cnt_scratch (shl i 3))
+                                               (load-u64 cnt_scratch (shl (- i 1) 3))))
+            (set! i (+ i 1))))
+        (let ((p i64 p0))
+          (while (< p p1)
+            (let* ((lv i64 (sar (shl (load-u32 levels (shl p 2)) 32) 32))
+                   (b i64 (- 24 lv))
+                   (dst_i i64 (load-u64 cnt_scratch (shl b 3))))
+              (if (or (< dst_i 0) (>= dst_i nn)) (return -1))
+              (put-u32! ord (shl dst_i 2) p)
+              (put-u64! cnt_scratch (shl b 3) (+ dst_i 1)))
+            (set! p (+ p 1))))
+        (return 0)))
+
+    ;; Computes deterministic HNSW batch end index ob1 in [oi+1, nn] without signed overflow.
+    (def w7_ann_hnsw_batch_end ((in_graph i64) (entry i64) (oi i64) (nn i64)) -> i64
+      (if (or (< oi 0) (<= nn oi)) (return oi))
+      (let ((bs i64 (if (< entry 0) 1 (if (>= in_graph 16) (shr in_graph 4) 1))))
+        (if (> bs 4096) (set! bs 4096))
+        (return (if (> bs (- nn oi)) nn (+ oi bs)))))
+
+    ;; Stable O(E) LSB radix sort of W7AnnEdge[0..ne) by (level, target, seq) + group starts gstart[0..ng].
+    ;; Caller supplies tmp scratch (>= ne * 16 bytes) and hist scratch (>= 1024 bytes = 256 x u32).
+    ;; Skips seq passes when already non-decreasing and skips constant key bytes.
+    ;; Uses 9 flattened ABI words; returns ng >= 0 or -1 ABI err.
+    (def w7_ann_hnsw_sort_group_edges ((edges (slice u8 mut)) (tmp (slice u8 mut))
+                                       (gstart (slice u8 mut)) (hist (slice u8 mut)) (ne i64)) -> i64
+      (if (or (< ne 0) (< (len edges) 0) (< (len tmp) 0) (< (len gstart) 0) (< (len hist) 0)) (return -1))
+      (if (= ne 0) (return 0))
+      (if (or (slice-null? edges) (slice-null? tmp) (slice-null? gstart) (slice-null? hist)
+              (> ne 2147483647) (< (len hist) 1024)
+              (> ne (shr (len edges) 4)) (> ne (shr (len tmp) 4)) (> (+ ne 1) (shr (len gstart) 3)))
+        (return -1))
+      (if (> ne 1)
+        (let ((base_l i64 (bit-xor (load-u32 edges 0) 2147483648))
+              (base_t i64 (bit-xor (load-u32 edges 4) 2147483648))
+              (base_s i64 (bit-xor (load-u32 edges 12) 2147483648))
+              (diff_l i64 0)
+              (diff_t i64 0)
+              (diff_s i64 0)
+              (prev_s i64 (sar (shl (load-u32 edges 12) 32) 32))
+              (seq_sorted i64 1)
+              (i i64 1))
+          (while (< i ne)
+            (let* ((oi i64 (shl i 4))
+                   (ul i64 (bit-xor (load-u32 edges oi) 2147483648))
+                   (ut i64 (bit-xor (load-u32 edges (+ oi 4)) 2147483648))
+                   (rs i64 (load-u32 edges (+ oi 12)))
+                   (us i64 (bit-xor rs 2147483648))
+                   (ss i64 (sar (shl rs 32) 32)))
+              (set! diff_l (bit-or diff_l (bit-xor ul base_l)))
+              (set! diff_t (bit-or diff_t (bit-xor ut base_t)))
+              (set! diff_s (bit-or diff_s (bit-xor us base_s)))
+              (if (< ss prev_s) (set! seq_sorted 0))
+              (set! prev_s ss))
+            (set! i (+ i 1)))
+          (let ((in_tmp i64 0))
+            (if (and (= seq_sorted 0) (!= diff_s 0))
+              (set! in_tmp (call-leaf w7aa_radix_sort_field edges tmp hist ne 12 diff_s in_tmp)))
+            (if (!= diff_t 0)
+              (set! in_tmp (call-leaf w7aa_radix_sort_field edges tmp hist ne 4 diff_t in_tmp)))
+            (if (!= diff_l 0)
+              (set! in_tmp (call-leaf w7aa_radix_sort_field edges tmp hist ne 0 diff_l in_tmp)))
+            (if (!= in_tmp 0)
+              (let ((ci i64 0))
+                (while (< ci ne)
+                  (let ((o i64 (shl ci 4)))
+                    (put-u64! edges o (load-u64 tmp o))
+                    (put-u64! edges (+ o 8) (load-u64 tmp (+ o 8))))
+                  (set! ci (+ ci 1))))))))
+      (let ((ng i64 0) (e i64 0) (prev_l i64 -1) (prev_t i64 -1))
+        (while (< e ne)
+          (let* ((oe i64 (shl e 4))
+                 (lv i64 (sar (shl (field-get W7AnnEdge level edges oe) 32) 32))
+                 (tg i64 (sar (shl (field-get W7AnnEdge target edges oe) 32) 32)))
+            (if (or (= e 0) (!= lv prev_l) (!= tg prev_t))
+              (progn
+                (put-u64! gstart (shl ng 3) e)
+                (set! ng (+ ng 1))
+                (set! prev_l lv)
+                (set! prev_t tg))))
+          (set! e (+ e 1)))
+        (put-u64! gstart (shl ng 3) ne)
+        (return ng)))
+
+    ;; Checks duplicate & fast-adds src to lk[0..maxm+1): returns 0 dup, 1 added, 2 full, -1 ABI err.
+    (def w7_ann_hnsw_link_fast_add ((lk (slice u8 mut)) (src i64) (maxm i64)) -> i64
+      (if (or (< maxm 0) (> maxm 2147483646) (< (len lk) 0) (slice-null? lk)
+              (> (+ maxm 1) (shr (len lk) 2)))
+        (return -1))
+      (let ((cnt i64 (sar (shl (load-u32 lk 0) 32) 32))
+            (sv_u32 i64 (bit-and src 4294967295))
+            (sv i64 (sar (shl (bit-and src 4294967295) 32) 32)))
+        (if (or (< cnt 0) (> cnt maxm)) (return -1))
+        (let ((i i64 1))
+          (while (<= i cnt)
+            (if (= (sar (shl (load-u32 lk (shl i 2)) 32) 32) sv) (return 0))
+            (set! i (+ i 1))))
+        (if (< cnt maxm)
+          (progn
+            (put-u32! lk (shl (+ cnt 1) 2) sv_u32)
+            (put-u32! lk 0 (+ cnt 1))
+            (return 1)))
+        (return 2)))
+
+    ;; Advances u8 visited tag; clears visited[0..n) to 0 on wraparound and returns 1..255, or -1 ABI err.
+    (def w7_ann_visited_next_tag ((visited (slice u8 mut)) (cur_tag i64)) -> i64
+      (let ((n i64 (len visited)))
+        (if (< n 0) (return -1))
+        (let ((nt i64 (bit-and (+ cur_tag 1) 255)))
+          (if (!= nt 0) (return nt))
+          (if (and (> n 0) (slice-null? visited)) (return -1))
+          (let ((i i64 0) (n8 i64 (bit-and n -8)))
+            (while (< i n8)
+              (put-u64! visited i 0)
+              (set! i (+ i 8)))
+            (while (< i n)
+              (put! visited i 0)
+              (set! i (+ i 1))))
+          (return 1))))))

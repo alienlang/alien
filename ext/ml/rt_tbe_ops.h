@@ -48,19 +48,171 @@
  *   4. rt_op_tbe_quant_fwd    : Fused in-register INT8/INT4 dequant + bag reduction
  * ------------------------------------------------------------------------- */
 
-/* CR1-W2 begin */
-#define RT_TBE_DEFAULT_PREFETCH 12
-#define RT_TBE_MAX_PREFETCH 64
-#define RT_TBE_L2_PREFETCH_MIN_BYTES (256ULL * 1024ULL)
-/* CR1-W2 end */
+#ifndef ALIEN_ML_HAVE_W7_TBE_ANN_LEAVES
+#error "ext/ml/rt_tbe_ops.h requires -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES + rt_w7_tbe_leaves_{a,b}.o"
+#endif
+
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#define RT_W7_TBE_UNPOISON(p, n) __msan_unpoison((p), (size_t)(n))
+#endif
+#endif
+#ifndef RT_W7_TBE_UNPOISON
+#define RT_W7_TBE_UNPOISON(p, n) ((void)0)
+#endif
+
+typedef struct {
+    int64_t ro_dt, ro_numel, idx_dt, idx_numel, bo_dt, bo_numel;
+    int64_t psw_present, psw_dt, psw_numel, cuda_flags;
+} W7TbeCsrMeta;
+
+typedef struct {
+    int64_t total_rows, active_nnz;
+} W7TbeCsrOut;
+
+typedef struct {
+    int64_t c0, b0, c1, b1, c2, b2, c3, b3;
+} W7TbeGrowPlan;
+
+typedef struct {
+    int64_t w_needed, tb, out_numel, work_elems;
+} W7TbeFwdPlan;
+
+typedef struct {
+    int64_t q_stride, q_or_w_needed, p_needed, tb, out_numel, work_elems;
+} W7TbeQuantPlan;
+
+typedef struct {
+    int64_t flags, w_dt, acc_dt, dout_dt, w_numel, acc_numel, dout_numel;
+    int64_t nb, ntbl, dim, mode, sr_mode;
+    uint64_t lr_f64, eps_f64, wd_f64;
+    int64_t total_rows, active_nnz;
+} W7TbeBwdMeta;
+
+typedef struct {
+    uint64_t slot_ptr, data_ptr, nbytes;
+} W7TbeSpan;
+
+typedef struct {
+    int64_t work_elems, psw_aliases_out, ht_cap_seq, grad_elems_seq;
+} W7TbeBwdPostOut;
+
+typedef struct {
+    int64_t off[17];
+    int64_t ht[16];
+    int64_t cap[16];
+    int64_t grad[16];
+    int64_t load[16];
+    int64_t cnt[16];
+    int64_t cur[16];
+    int64_t rhist_pad[15];
+} W7TbeTableSched;
+
+_Static_assert(sizeof(int) == 4 && sizeof(size_t) == 8 && sizeof(void *) == 8, "W7 TBE ABI widths");
+_Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_U32 == 3 && DT_I64 == 4 &&
+               DT_F16 == 7 && DT_BF16 == 8 && DT_U8 == 9 &&
+               RT_POOL_MAX_THREADS == 16 && RT_TBE_FP8 == 9, "W7 TBE constants & DT");
+_Static_assert(sizeof(W7TbeCsrMeta) == 80 && offsetof(W7TbeCsrMeta, ro_dt) == 0 &&
+               offsetof(W7TbeCsrMeta, ro_numel) == 8 && offsetof(W7TbeCsrMeta, idx_dt) == 16 &&
+               offsetof(W7TbeCsrMeta, idx_numel) == 24 && offsetof(W7TbeCsrMeta, bo_dt) == 32 &&
+               offsetof(W7TbeCsrMeta, bo_numel) == 40 && offsetof(W7TbeCsrMeta, psw_present) == 48 &&
+               offsetof(W7TbeCsrMeta, psw_dt) == 56 && offsetof(W7TbeCsrMeta, psw_numel) == 64 &&
+               offsetof(W7TbeCsrMeta, cuda_flags) == 72, "W7TbeCsrMeta");
+_Static_assert(sizeof(W7TbeCsrOut) == 16 && offsetof(W7TbeCsrOut, total_rows) == 0 &&
+               offsetof(W7TbeCsrOut, active_nnz) == 8, "W7TbeCsrOut");
+_Static_assert(sizeof(W7TbeGrowPlan) == 64 && offsetof(W7TbeGrowPlan, c0) == 0 &&
+               offsetof(W7TbeGrowPlan, b0) == 8 && offsetof(W7TbeGrowPlan, c1) == 16 &&
+               offsetof(W7TbeGrowPlan, b1) == 24 && offsetof(W7TbeGrowPlan, c2) == 32 &&
+               offsetof(W7TbeGrowPlan, b2) == 40 && offsetof(W7TbeGrowPlan, c3) == 48 &&
+               offsetof(W7TbeGrowPlan, b3) == 56, "W7TbeGrowPlan");
+_Static_assert(sizeof(W7TbeFwdPlan) == 32 && offsetof(W7TbeFwdPlan, w_needed) == 0 &&
+               offsetof(W7TbeFwdPlan, tb) == 8 && offsetof(W7TbeFwdPlan, out_numel) == 16 &&
+               offsetof(W7TbeFwdPlan, work_elems) == 24, "W7TbeFwdPlan");
+_Static_assert(sizeof(W7TbeQuantPlan) == 48 && offsetof(W7TbeQuantPlan, q_stride) == 0 &&
+               offsetof(W7TbeQuantPlan, q_or_w_needed) == 8 && offsetof(W7TbeQuantPlan, p_needed) == 16 &&
+               offsetof(W7TbeQuantPlan, tb) == 24 && offsetof(W7TbeQuantPlan, out_numel) == 32 &&
+               offsetof(W7TbeQuantPlan, work_elems) == 40, "W7TbeQuantPlan");
+_Static_assert(sizeof(W7TbeBwdMeta) == 136 && offsetof(W7TbeBwdMeta, flags) == 0 &&
+               offsetof(W7TbeBwdMeta, w_dt) == 8 && offsetof(W7TbeBwdMeta, acc_dt) == 16 &&
+               offsetof(W7TbeBwdMeta, dout_dt) == 24 && offsetof(W7TbeBwdMeta, w_numel) == 32 &&
+               offsetof(W7TbeBwdMeta, acc_numel) == 40 && offsetof(W7TbeBwdMeta, dout_numel) == 48 &&
+               offsetof(W7TbeBwdMeta, nb) == 56 && offsetof(W7TbeBwdMeta, ntbl) == 64 &&
+               offsetof(W7TbeBwdMeta, dim) == 72 && offsetof(W7TbeBwdMeta, mode) == 80 &&
+               offsetof(W7TbeBwdMeta, sr_mode) == 88 && offsetof(W7TbeBwdMeta, lr_f64) == 96 &&
+               offsetof(W7TbeBwdMeta, eps_f64) == 104 && offsetof(W7TbeBwdMeta, wd_f64) == 112 &&
+               offsetof(W7TbeBwdMeta, total_rows) == 120 && offsetof(W7TbeBwdMeta, active_nnz) == 128,
+               "W7TbeBwdMeta");
+_Static_assert(sizeof(W7TbeSpan) == 24 && offsetof(W7TbeSpan, slot_ptr) == 0 &&
+               offsetof(W7TbeSpan, data_ptr) == 8 && offsetof(W7TbeSpan, nbytes) == 16, "W7TbeSpan");
+_Static_assert(sizeof(W7TbeBwdPostOut) == 32 && offsetof(W7TbeBwdPostOut, work_elems) == 0 &&
+               offsetof(W7TbeBwdPostOut, psw_aliases_out) == 8 && offsetof(W7TbeBwdPostOut, ht_cap_seq) == 16 &&
+               offsetof(W7TbeBwdPostOut, grad_elems_seq) == 24, "W7TbeBwdPostOut");
+_Static_assert(sizeof(W7TbeTableSched) == 1024 && offsetof(W7TbeTableSched, off) == 0 &&
+               offsetof(W7TbeTableSched, ht) == 136 && offsetof(W7TbeTableSched, cap) == 264 &&
+               offsetof(W7TbeTableSched, grad) == 392 && offsetof(W7TbeTableSched, load) == 520 &&
+               offsetof(W7TbeTableSched, cnt) == 648 && offsetof(W7TbeTableSched, cur) == 776,
+               "W7TbeTableSched");
+
+/* Freestanding Typed Alien-S leaves (ext/ml/kernels/rt_w7_tbe_leaves_{a,b}.aln). */
+extern int64_t w7_tbe_parse_prefetch_env(const uint8_t *env, int64_t n);
+extern int64_t w7_tbe_prefetch_dist(int64_t cached, int64_t table_bytes);
+extern int64_t w7_tbe_choose_threads(int64_t work_elems, int64_t work_items, int64_t min_elems,
+                                     int64_t min_items, int64_t pool_nt, int64_t max_threads);
+extern int64_t w7_tbe_partition_range(int64_t total, int64_t tid, int64_t nthreads, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_check_finite_f32(const uint8_t *buf, int64_t buf_len, int64_t n);
+extern int64_t w7_tbe_parse_quant_mode(const uint8_t *tok, int64_t tok_len);
+extern int64_t w7_tbe_scratch_bytes(const uint8_t *sc, int64_t sc_len, int64_t pool_max_threads,
+                                    int64_t t_cap_off, int64_t sizeof_sc);
+extern int64_t w7_tbe_plan_tables_grow(int64_t cur_cap, int64_t need_t, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_plan_arena_grow(int64_t cur_ht, int64_t cur_rows, int64_t cur_grads, int64_t cur_wf32,
+                                      int64_t need_ht, int64_t need_rows, int64_t need_grads, int64_t need_wf32,
+                                      uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_philox4x32_10(uint8_t *out, int64_t out_len, int64_t c0, int64_t c1,
+                                    int64_t c2, int64_t c3, int64_t k0, int64_t k1);
+extern int64_t w7_tbe_sr_step_key(int64_t sr_seed, int64_t sr_step, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_f32_to_f16_sr(int64_t f_bits, int64_t rand_bits);
+extern int64_t w7_tbe_sr_pack_row16(const uint8_t *wr, int64_t wr_len, uint8_t *dst, int64_t dst_len,
+                                    int64_t row, int64_t col_start, int64_t dim, int64_t is_f16,
+                                    int64_t sr_k0, int64_t sr_k1);
+extern int64_t w7_tbe_validate_csr(const uint8_t *meta, int64_t meta_len, const uint8_t *ro, int64_t ro_len,
+                                   const uint8_t *idx, int64_t idx_len, const uint8_t *bo, int64_t bo_len,
+                                   int64_t nb, int64_t ntbl, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_plan_fwd(int64_t st_cuda, int64_t w_pres, int64_t w_cuda, int64_t w_dt, int64_t w_numel,
+                               int64_t nb, int64_t ntbl, int64_t dim, int64_t mode, int64_t total_rows,
+                               int64_t active_nnz, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_plan_quant_pack(int64_t st_cuda, int64_t w_pres, int64_t w_cuda, int64_t w_dt, int64_t w_numel,
+                                      int64_t rows, int64_t dim, int64_t bits, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_plan_quant_fwd(int64_t flags, int64_t q_numel, int64_t p_numel, int64_t nb, int64_t ntbl,
+                                     int64_t dim, int64_t bits, int64_t mode, int64_t total_rows,
+                                     int64_t active_nnz, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_validate_mmap_open(const uint8_t *path, int64_t path_len, int64_t st_cuda, int64_t dt,
+                                         int64_t numel, int64_t max_slot_bytes, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_validate_mmap_stat(int64_t is_reg, int64_t writable, int64_t unsafe_path,
+                                         int64_t sb_uid, int64_t euid, int64_t sb_size, int64_t nbytes);
+extern int64_t w7_tbe_bwd_validate_pre(const uint8_t *meta, int64_t meta_len, const uint8_t *spans, int64_t spans_len);
+extern int64_t w7_tbe_bwd_validate_post(const uint8_t *meta, int64_t meta_len, const uint8_t *spans, int64_t spans_len,
+                                        uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_ht_clear(uint8_t *ht_keys, int64_t ht_keys_len, int64_t ht_cap);
+extern int64_t w7_tbe_bwd_count_nonempty(const uint8_t *bo, int64_t bo_len, int64_t bo_i64,
+                                         int64_t nb, int64_t ntbl, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_bwd_fill_tables(const uint8_t *ro, int64_t ro_len, const uint8_t *bo, int64_t bo_len,
+                                      int64_t dtype_flags, int64_t nb, int64_t ntbl,
+                                      uint8_t *nnz_by_t, int64_t nnz_len, uint8_t *cap_by_t, int64_t cap_len,
+                                      uint8_t *order, int64_t order_len);
+extern int64_t w7_tbe_bwd_assign_tables(const uint8_t *nnz_by_t, int64_t nnz_len,
+                                        const uint8_t *cap_by_t, int64_t cap_len,
+                                        uint8_t *order, int64_t order_len,
+                                        int64_t non_empty, int64_t dim, int64_t nt,
+                                        uint8_t *owner_by_ord, int64_t owner_len,
+                                        uint8_t *thr_tables, int64_t tt_len, uint8_t *out_sched, int64_t sched_len);
+extern int64_t w7_tbe_bwd_plan_rows_pre(int64_t total_rows, int64_t max_nt, uint8_t *out, int64_t out_len);
+extern int64_t w7_tbe_bwd_plan_rows_post(const uint8_t *thr_nnz, int64_t nnz_len, int64_t nt, int64_t max_owned,
+                                         int64_t dim, uint8_t *out_ht, int64_t ht_len, uint8_t *out_cap, int64_t cap_len,
+                                         uint8_t *out_ge, int64_t ge_len);
 
 static inline bool rt_tbe_is_idx_dtype(RtDtype dt) {
     return dt == DT_I64 || dt == DT_I32;
-}
-
-/* CR1-W2 begin */
-static inline bool rt_tbe_is_weight_dtype(RtDtype dt) {
-    return dt == DT_F32 || dt == DT_BF16 || dt == DT_F16;
 }
 
 static inline void rt_tbe_prefetch_t0(const void *p) {
@@ -83,43 +235,24 @@ static inline int rt_tbe_prefetch_distance(size_t table_bytes) {
     static _Atomic int g_tbe_pf_env = -1;
     int cached = atomic_load_explicit(&g_tbe_pf_env, memory_order_relaxed);
     if (__builtin_expect(cached == -1, 0)) {
-        int parsed = -2;
         const char *env = getenv("ALIEN_ML_TBE_PREFETCH");
-        if (env && env[0] != '\0') {
-            char *end = NULL;
-            errno = 0;
-            long v = strtol(env, &end, 10);
-            if (errno == 0 && end && *end == '\0') {
-                if (v <= 0) parsed = 0;
-                else if (v > RT_TBE_MAX_PREFETCH) parsed = RT_TBE_MAX_PREFETCH;
-                else parsed = (int)v;
-            }
-        }
+        int parsed = env ? (int)w7_tbe_parse_prefetch_env((const uint8_t *)env, (int64_t)strlen(env)) : -2;
         atomic_store_explicit(&g_tbe_pf_env, parsed, memory_order_relaxed);
         cached = parsed;
     }
-    if (cached >= 0) return cached;
-    if (table_bytes <= RT_TBE_L2_PREFETCH_MIN_BYTES) return 0;
-    return RT_TBE_DEFAULT_PREFETCH;
+    return (int)w7_tbe_prefetch_dist((int64_t)cached, (int64_t)table_bytes);
 }
-/* CR1-W2 end */
 
 /* Lazily initializes st->pool before querying thread count so fresh sessions
  * immediately use multicore workers once work exceeds the minimum thresholds. */
 static inline int rt_tbe_choose_threads(RtState *st, int64_t work_elems, int64_t work_items,
                                         int64_t min_elems, int64_t min_items) {
     if (work_elems < min_elems || work_items < min_items) return 1;
-    if (!st->pool.initialized) {
-        rt_pool_init(&st->pool);
-    }
-    int nt = st->pool.nthreads;
-    if (nt <= 1) return 1;
-    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
-    if ((int64_t)nt > work_items) nt = (int)work_items;
-    return nt;
+    if (!st->pool.initialized) rt_pool_init(&st->pool);
+    return (int)w7_tbe_choose_threads(work_elems, work_items, min_elems, min_items,
+                                      st->pool.nthreads, RT_POOL_MAX_THREADS);
 }
 
-/* CR1-W2 begin */
 /* -------------------------------------------------------------------------
  * Grow-Only Per-Thread Scratch Arena for TBE Backward
  * Eliminates per-step malloc/free and mmap page-fault thrashing across calls.
@@ -150,6 +283,16 @@ typedef struct {
     size_t t_cap;
 } RtTbeScratch;
 
+_Static_assert(sizeof(RtTbeThreadArena) == 72 && offsetof(RtTbeThreadArena, ht_keys) == 0 &&
+               offsetof(RtTbeThreadArena, ht_vals) == 8 && offsetof(RtTbeThreadArena, ht_cap) == 16 &&
+               offsetof(RtTbeThreadArena, active_rows) == 24 &&
+               offsetof(RtTbeThreadArena, active_rows_cap) == 32 &&
+               offsetof(RtTbeThreadArena, active_grads) == 40 &&
+               offsetof(RtTbeThreadArena, active_grads_cap) == 48 &&
+               offsetof(RtTbeThreadArena, wf32) == 56 &&
+               offsetof(RtTbeThreadArena, wf32_cap) == 64 &&
+               offsetof(RtTbeScratch, thr) == 0, "RtTbeThreadArena & RtTbeScratch");
+
 static void rt_tbe_scratch_free(RtState *st) {
     if (!st || !st->tbe_scratch) return;
     RtTbeScratch *sc = (RtTbeScratch *)st->tbe_scratch;
@@ -171,45 +314,31 @@ static void rt_tbe_scratch_free(RtState *st) {
 
 static size_t rt_tbe_scratch_bytes(const RtState *st) {
     if (!st || !st->tbe_scratch) return 0;
-    const RtTbeScratch *sc = (const RtTbeScratch *)st->tbe_scratch;
-    size_t total = sizeof(RtTbeScratch);
-    total += sc->t_cap * (4 * sizeof(int64_t) + sizeof(int));
-    for (int r = 0; r < RT_POOL_MAX_THREADS; ++r) {
-        const RtTbeThreadArena *ta = &sc->thr[r];
-        total += ta->ht_cap * 2 * sizeof(int64_t);
-        total += ta->active_rows_cap * sizeof(int64_t);
-        total += ta->active_grads_cap * sizeof(float);
-        total += ta->wf32_cap * sizeof(float);
-    }
-    return total;
+    return (size_t)w7_tbe_scratch_bytes((const uint8_t *)st->tbe_scratch, (int64_t)sizeof(RtTbeScratch),
+                                        RT_POOL_MAX_THREADS, (int64_t)offsetof(RtTbeScratch, t_cap),
+                                        (int64_t)sizeof(RtTbeScratch));
 }
 
 static RtTbeScratch *rt_tbe_scratch_get(RtState *st) {
-    if (!st->tbe_scratch) {
-        st->tbe_scratch = calloc(1, sizeof(RtTbeScratch));
-    }
+    if (!st->tbe_scratch) st->tbe_scratch = calloc(1, sizeof(RtTbeScratch));
     return (RtTbeScratch *)st->tbe_scratch;
 }
 
 static bool rt_tbe_scratch_ensure_tables(RtTbeScratch *sc, size_t need_t) {
-    if (sc->t_cap >= need_t) return true;
-    size_t cap = sc->t_cap ? sc->t_cap : 32;
-    while (cap < need_t) {
-        if (cap > (SIZE_MAX >> 1)) { cap = need_t; break; }
-        cap <<= 1;
-    }
-    size_t i64_b = 0, int_b = 0;
-    if (__builtin_mul_overflow(cap, sizeof(int64_t), &i64_b) ||
-        __builtin_mul_overflow(cap, sizeof(int), &int_b)) {
-        return false;
-    }
-    int64_t *a = (int64_t *)malloc(i64_b);
-    int64_t *b = (int64_t *)malloc(i64_b);
-    int64_t *c = (int64_t *)malloc(i64_b);
-    int *d = (int *)malloc(int_b);
-    int64_t *e = (int64_t *)malloc(i64_b);
+    W7TbeGrowPlan pl = {0};
+    int64_t rc = w7_tbe_plan_tables_grow((int64_t)sc->t_cap, (int64_t)need_t, (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (rc <= 0) return rc == 0;
+    int64_t *a = (int64_t *)malloc((size_t)pl.b0);
+    int64_t *b = (int64_t *)malloc((size_t)pl.b0);
+    int64_t *c = (int64_t *)malloc((size_t)pl.b0);
+    int *d = (int *)malloc((size_t)pl.b1);
+    int64_t *e = (int64_t *)malloc((size_t)pl.b0);
     if (!a || !b || !c || !d || !e) {
-        free(a); free(b); free(c); free(d); free(e);
+        free(a);
+        free(b);
+        free(c);
+        free(d);
+        free(e);
         return false;
     }
     free(sc->nnz_by_t);
@@ -222,18 +351,22 @@ static bool rt_tbe_scratch_ensure_tables(RtTbeScratch *sc, size_t need_t) {
     sc->order = c;
     sc->owner_by_ord = d;
     sc->thr_tables = e;
-    sc->t_cap = cap;
+    sc->t_cap = (size_t)pl.c0;
     return true;
 }
 
 static bool rt_tbe_thread_arena_ensure(RtTbeThreadArena *ta, size_t ht_cap,
-                                       size_t need_rows, size_t need_grads,
-                                       size_t need_wf32) {
-    if (ta->ht_cap < ht_cap) {
-        size_t bytes = 0;
-        if (__builtin_mul_overflow(ht_cap, sizeof(int64_t), &bytes)) return false;
-        int64_t *nk = (int64_t *)malloc(bytes);
-        int64_t *nv = (int64_t *)malloc(bytes);
+                                       size_t need_rows, size_t need_grads, size_t need_wf32) {
+    W7TbeGrowPlan pl = {0};
+    if (w7_tbe_plan_arena_grow((int64_t)ta->ht_cap, (int64_t)ta->active_rows_cap,
+                               (int64_t)ta->active_grads_cap, (int64_t)ta->wf32_cap,
+                               (int64_t)ht_cap, (int64_t)need_rows, (int64_t)need_grads,
+                               (int64_t)need_wf32, (uint8_t *)&pl, (int64_t)sizeof(pl)) < 0) {
+        return false;
+    }
+    if (pl.c0) {
+        int64_t *nk = (int64_t *)malloc((size_t)pl.b0);
+        int64_t *nv = (int64_t *)malloc((size_t)pl.b0);
         if (!nk || !nv) {
             free(nk);
             free(nv);
@@ -243,44 +376,28 @@ static bool rt_tbe_thread_arena_ensure(RtTbeThreadArena *ta, size_t ht_cap,
         free(ta->ht_vals);
         ta->ht_keys = nk;
         ta->ht_vals = nv;
-        ta->ht_cap = ht_cap;
+        ta->ht_cap = (size_t)pl.c0;
     }
-    if (ta->active_rows_cap < need_rows) {
-        size_t cap = ta->active_rows_cap ? ta->active_rows_cap : 64;
-        while (cap < need_rows) {
-            if (cap > (SIZE_MAX >> 1)) { cap = need_rows; break; }
-            cap <<= 1;
-        }
-        size_t bytes = 0;
-        if (__builtin_mul_overflow(cap, sizeof(int64_t), &bytes)) return false;
-        int64_t *nr = (int64_t *)malloc(bytes);
+    if (pl.c1) {
+        int64_t *nr = (int64_t *)malloc((size_t)pl.b1);
         if (!nr) return false;
         free(ta->active_rows);
         ta->active_rows = nr;
-        ta->active_rows_cap = cap;
+        ta->active_rows_cap = (size_t)pl.c1;
     }
-    if (ta->active_grads_cap < need_grads) {
-        size_t cap = ta->active_grads_cap ? ta->active_grads_cap : 1024;
-        while (cap < need_grads) {
-            if (cap > (SIZE_MAX >> 1)) { cap = need_grads; break; }
-            cap <<= 1;
-        }
-        size_t bytes = 0;
-        if (__builtin_mul_overflow(cap, sizeof(float), &bytes)) return false;
-        float *ng = (float *)malloc(bytes);
+    if (pl.c2) {
+        float *ng = (float *)malloc((size_t)pl.b2);
         if (!ng) return false;
         free(ta->active_grads);
         ta->active_grads = ng;
-        ta->active_grads_cap = cap;
+        ta->active_grads_cap = (size_t)pl.c2;
     }
-    if (need_wf32 > 0 && ta->wf32_cap < need_wf32) {
-        size_t bytes = 0;
-        if (__builtin_mul_overflow(need_wf32, sizeof(float), &bytes)) return false;
-        float *nw = (float *)malloc(bytes);
+    if (pl.c3) {
+        float *nw = (float *)malloc((size_t)pl.b3);
         if (!nw) return false;
         free(ta->wf32);
         ta->wf32 = nw;
-        ta->wf32_cap = need_wf32;
+        ta->wf32_cap = (size_t)pl.c3;
     }
     return true;
 }
@@ -292,88 +409,24 @@ static bool rt_tbe_thread_arena_ensure(RtTbeThreadArena *ta, size_t ht_cap,
 
 static inline void rt_tbe_philox4x32_10(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
                                         uint32_t k0, uint32_t k1, uint32_t out[4]) {
-    for (int round = 0; round < 10; ++round) {
-        uint64_t p0 = (uint64_t)UINT32_C(0xD2511F53) * (uint64_t)c0;
-        uint64_t p1 = (uint64_t)UINT32_C(0xCD9E8D57) * (uint64_t)c2;
-        uint32_t lo0 = (uint32_t)p0;
-        uint32_t hi0 = (uint32_t)(p0 >> 32);
-        uint32_t lo1 = (uint32_t)p1;
-        uint32_t hi1 = (uint32_t)(p1 >> 32);
-        c0 = hi1 ^ c1 ^ k0;
-        c1 = lo1;
-        c2 = hi0 ^ c3 ^ k1;
-        c3 = lo0;
-        k0 += UINT32_C(0x9E3779B9);
-        k1 += UINT32_C(0xBB67AE85);
-    }
-    out[0] = c0;
-    out[1] = c1;
-    out[2] = c2;
-    out[3] = c3;
+    (void)w7_tbe_philox4x32_10((uint8_t *)out, 16, (int64_t)c0, (int64_t)c1, (int64_t)c2,
+                               (int64_t)c3, (int64_t)k0, (int64_t)k1);
+    RT_W7_TBE_UNPOISON(out, 16);
 }
 
 static inline void rt_tbe_sr_step_key(uint64_t sr_seed, uint64_t sr_step,
                                       uint32_t *out_k0, uint32_t *out_k1) {
-    uint32_t k0 = (uint32_t)(sr_seed & 0xFFFFFFFFu);
-    uint32_t k1 = (uint32_t)(sr_seed >> 32);
-    uint32_t s0 = (uint32_t)(sr_step & 0xFFFFFFFFu);
-    uint32_t s1 = (uint32_t)(sr_step >> 32);
-    uint32_t out[4];
-    /* Same domain-separation constants as rng-split in lib/ml/philox.aln. */
-    rt_tbe_philox4x32_10(s0, s1, UINT32_C(1397771348), UINT32_C(1262836016), k0, k1, out);
-    *out_k0 = out[0];
-    *out_k1 = out[1];
-}
-
-/* Exact unbiased stochastic rounding from f32 to bf16 using 16 low random bits. */
-static inline uint16_t rt_f32_to_bf16_sr(float f, uint32_t rand_bits) {
-    uint32_t u;
-    memcpy(&u, &f, sizeof(u));
-    if ((u & 0x7F800000u) == 0x7F800000u) {
-        return rt_f32_to_bf16(f);
-    }
-    u += (rand_bits & 0xFFFFu);
-    return (uint16_t)(u >> 16);
+    uint32_t ks[2] = {0, 0};
+    (void)w7_tbe_sr_step_key((int64_t)sr_seed, (int64_t)sr_step, (uint8_t *)ks, 8);
+    *out_k0 = ks[0];
+    *out_k1 = ks[1];
 }
 
 /* Exact unbiased stochastic rounding from f32 to IEEE-754 f16 (normals & subnormals). */
 static inline uint16_t rt_f32_to_f16_sr(float f, uint32_t rand_bits) {
     uint32_t u;
     memcpy(&u, &f, sizeof(u));
-    uint16_t sign16 = (uint16_t)((u >> 16) & 0x8000u);
-    uint32_t abs_u = u & 0x7FFFFFFFu;
-    if (abs_u >= 0x7F800000u) {
-        return rt_f32_to_f16(f);
-    }
-    if (abs_u == 0u) {
-        return sign16;
-    }
-    if (abs_u >= 0x47800000u) {
-        /* >= 65536.0 -> overflow to signed infinity. */
-        return (uint16_t)(sign16 | 0x7C00u);
-    }
-    if (abs_u >= 0x38800000u) {
-        /* Normal binary16 range [2^-14, 65536): 13 truncated mantissa bits. */
-        uint32_t rounded = abs_u + (rand_bits & 0x1FFFu);
-        uint32_t exp32 = (rounded >> 23) & 0xFFu;
-        if (exp32 >= 143u) {
-            return (uint16_t)(sign16 | 0x7C00u);
-        }
-        uint16_t exp16 = (uint16_t)((exp32 - 112u) << 10);
-        uint16_t mant16 = (uint16_t)((rounded >> 13) & 0x03FFu);
-        return (uint16_t)(sign16 | exp16 | mant16);
-    }
-    /* Subnormal binary16 range (0, 2^-14): step size is 2^-24. */
-    float abs_f;
-    memcpy(&abs_f, &abs_u, sizeof(abs_f));
-    float scaled = abs_f * 16777216.0f; /* in (0.0, 1024.0) */
-    uint32_t q = (uint32_t)scaled;
-    float frac = scaled - (float)q;
-    float u_rand = (float)(rand_bits >> 8) * (1.0f / 16777216.0f);
-    if (frac > u_rand) {
-        q++;
-    }
-    return (uint16_t)(sign16 | (uint16_t)q);
+    return (uint16_t)w7_tbe_f32_to_f16_sr((int64_t)u, (int64_t)rand_bits);
 }
 
 #if defined(__AVX512F__)
@@ -562,49 +615,57 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
                                 int64_t B, int64_t T,
                                 int64_t *out_total_rows, int64_t *out_active_nnz,
                                 char *errcode, char *errbuf, size_t errsz) {
+    static const char *const k_codes[13] = {
+        NULL, "ERR_STALE_HANDLE", "ERR_INVALID_ARG", "ERR_INVALID_ARG", "ERR_INVALID_ARG",
+        "ERR_INVALID_ARG", "ERR_RANGE", "ERR_RANGE", "ERR_RANGE", "ERR_RANGE",
+        "ERR_RANGE", "ERR_RANGE", "ERR_RANGE"
+    };
+    static const char *const k_msgs[13] = {
+        NULL,
+        "stale TBE CSR handle",
+        "CPU TBE op not supported on CUDA backend",
+        "TBE index/offset tensors must be i64 or i32",
+        "TBE per_sample_weights must be f32 with numel >= indices.numel",
+        "TBE invalid B/T dimensions",
+        "TBE table_row_offsets shorter than T+1",
+        "TBE bag_offsets shorter than T*B+1",
+        "TBE table_row_offsets[0] must be 0",
+        "TBE table_row_offsets not monotonic",
+        "TBE bag_offsets[0] out of range",
+        "TBE bag_offsets non-monotonic or out of range",
+        "TBE index out of table bounds"
+    };
+    W7TbeCsrMeta m = {0};
     if (!row_offs || !indices || !bag_offs) {
-        return TBE_ERR("ERR_STALE_HANDLE", "stale TBE CSR handle");
+        m.cuda_flags = 16;
+    } else {
+        m.ro_dt = (int64_t)row_offs->dtype;
+        m.ro_numel = row_offs->numel;
+        m.idx_dt = (int64_t)indices->dtype;
+        m.idx_numel = indices->numel;
+        m.bo_dt = (int64_t)bag_offs->dtype;
+        m.bo_numel = bag_offs->numel;
+        m.psw_present = psw ? 1 : 0;
+        m.psw_dt = psw ? (int64_t)psw->dtype : 0;
+        m.psw_numel = psw ? psw->numel : 0;
+        m.cuda_flags = (row_offs->is_cuda ? 1 : 0) | (indices->is_cuda ? 2 : 0) |
+                       (bag_offs->is_cuda ? 4 : 0) | ((psw && psw->is_cuda) ? 8 : 0);
     }
-    if (row_offs->is_cuda || indices->is_cuda || bag_offs->is_cuda || (psw && psw->is_cuda)) {
-        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE op not supported on CUDA backend");
+    W7TbeCsrOut out = {0, 0};
+    int64_t rc = w7_tbe_validate_csr(
+        (const uint8_t *)&m, (int64_t)sizeof(m),
+        row_offs ? (const uint8_t *)row_offs->host_ptr : NULL, row_offs ? (int64_t)row_offs->nbytes : 0,
+        indices ? (const uint8_t *)indices->host_ptr : NULL, indices ? (int64_t)indices->nbytes : 0,
+        bag_offs ? (const uint8_t *)bag_offs->host_ptr : NULL, bag_offs ? (int64_t)bag_offs->nbytes : 0,
+        B, T, (uint8_t *)&out, (int64_t)sizeof(out));
+    if (rc != 0) {
+        int idx = (rc >= 1 && rc <= 12) ? (int)rc : 5;
+        return TBE_ERR(k_codes[idx], k_msgs[idx]);
     }
-    if (!rt_tbe_is_idx_dtype(row_offs->dtype) || !rt_tbe_is_idx_dtype(indices->dtype) ||
-        !rt_tbe_is_idx_dtype(bag_offs->dtype)) {
-        return TBE_ERR("ERR_INVALID_ARG", "TBE index/offset tensors must be i64 or i32");
-    }
-    if (psw && (psw->dtype != DT_F32 || psw->numel < indices->numel)) {
-        return TBE_ERR("ERR_INVALID_ARG", "TBE per_sample_weights must be f32 with numel >= indices.numel");
-    }
-    int64_t t1 = 0, tb = 0, tb1 = 0;
-    if (B < 0 || T < 0 || __builtin_add_overflow(T, 1, &t1) ||
-        __builtin_mul_overflow(T, B, &tb) || __builtin_add_overflow(tb, 1, &tb1)) {
-        return TBE_ERR("ERR_INVALID_ARG", "TBE invalid B/T dimensions");
-    }
-    if (row_offs->numel < t1) {
-        return TBE_ERR("ERR_RANGE", "TBE table_row_offsets shorter than T+1");
-    }
-    if (bag_offs->numel < tb1) {
-        return TBE_ERR("ERR_RANGE", "TBE bag_offsets shorter than T*B+1");
-    }
-
-    int64_t r0 = rt_read_idx_elem(row_offs, 0);
-    if (r0 != 0) {
-        return TBE_ERR("ERR_RANGE", "TBE table_row_offsets[0] must be 0");
-    }
-    int64_t prev_r = r0;
-    for (int64_t t = 1; t <= T; ++t) {
-        int64_t cur_r = rt_read_idx_elem(row_offs, t);
-        if (cur_r < prev_r) {
-            return TBE_ERR("ERR_RANGE", "TBE table_row_offsets not monotonic");
-        }
-        prev_r = cur_r;
-    }
-
+    RT_W7_TBE_UNPOISON(&out, sizeof(out));
+    int64_t tb = T * B;
     int64_t L = indices->numel;
-    int64_t b0 = rt_read_idx_elem(bag_offs, 0);
-    if (b0 < 0 || b0 > L) {
-        return TBE_ERR("ERR_RANGE", "TBE bag_offsets[0] out of range");
-    }
+    int64_t b0 = out.active_nnz;
     int64_t prev_b = b0;
     if (bag_offs->dtype == DT_I64) {
         const int64_t *bo64 = (const int64_t *)bag_offs->host_ptr;
@@ -615,16 +676,14 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
             __m512i vp = _mm512_loadu_si512((const void *)(bo64 + i - 1));
             __m512i vc = _mm512_loadu_si512((const void *)(bo64 + i));
             if (_mm512_cmpgt_epi64_mask(vp, vc) != 0 || _mm512_cmpgt_epi64_mask(vc, vL) != 0) {
-                return TBE_ERR("ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+                return TBE_ERR(k_codes[11], k_msgs[11]);
             }
         }
         prev_b = bo64[i - 1];
 #endif
         for (; i <= tb; ++i) {
             int64_t cur_b = bo64[i];
-            if (cur_b < prev_b || cur_b > L) {
-                return TBE_ERR("ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
-            }
+            if (cur_b < prev_b || cur_b > L) return TBE_ERR(k_codes[11], k_msgs[11]);
             prev_b = cur_b;
         }
     } else {
@@ -637,7 +696,7 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
                 __m512i vp = _mm512_loadu_si512((const void *)(bo32 + i - 1));
                 __m512i vc = _mm512_loadu_si512((const void *)(bo32 + i));
                 if (_mm512_cmpgt_epi32_mask(vp, vc) != 0 || _mm512_cmpgt_epi32_mask(vc, vL) != 0) {
-                    return TBE_ERR("ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
+                    return TBE_ERR(k_codes[11], k_msgs[11]);
                 }
             }
             prev_b = (int64_t)bo32[i - 1];
@@ -645,63 +704,57 @@ static bool rt_tbe_validate_csr(const RtSlot *row_offs, const RtSlot *indices,
 #endif
         for (; i <= tb; ++i) {
             int64_t cur_b = (int64_t)bo32[i];
-            if (cur_b < prev_b || cur_b > L) {
-                return TBE_ERR("ERR_RANGE", "TBE bag_offsets non-monotonic or out of range");
-            }
+            if (cur_b < prev_b || cur_b > L) return TBE_ERR(k_codes[11], k_msgs[11]);
             prev_b = cur_b;
         }
     }
-
-    /* Pre-validate every index against its table's local row count [0, V_t). */
     const bool idx_i64 = (indices->dtype == DT_I64);
     const int64_t *idx64 = idx_i64 ? (const int64_t *)indices->host_ptr : NULL;
     const int32_t *idx32 = idx_i64 ? NULL : (const int32_t *)indices->host_ptr;
     for (int64_t t = 0; t < T; ++t) {
-        int64_t t_start = rt_read_idx_elem(row_offs, t);
-        int64_t t_end = rt_read_idx_elem(row_offs, t + 1);
-        int64_t local_v = t_end - t_start;
+        int64_t local_v = rt_read_idx_elem(row_offs, t + 1) - rt_read_idx_elem(row_offs, t);
         int64_t seg_start = rt_read_idx_elem(bag_offs, t * B);
         int64_t seg_end = rt_read_idx_elem(bag_offs, (t + 1) * B);
+        int64_t k = seg_start;
         if (idx_i64) {
-            int64_t k = seg_start;
 #if defined(__AVX512F__)
             __m512i vlim = _mm512_set1_epi64((long long)local_v);
             for (; k + 8 <= seg_end; k += 8) {
                 __m512i vi = _mm512_loadu_si512((const void *)(idx64 + k));
-                if (_mm512_cmpge_epu64_mask(vi, vlim) != 0) {
-                    return TBE_ERR("ERR_RANGE", "TBE index out of table bounds");
-                }
+                if (_mm512_cmpge_epu64_mask(vi, vlim) != 0) return TBE_ERR(k_codes[12], k_msgs[12]);
             }
 #endif
+            const uint64_t ulv = (uint64_t)local_v;
+            for (; k + 4 <= seg_end; k += 4) {
+                unsigned bad = ((uint64_t)idx64[k] >= ulv) | ((uint64_t)idx64[k + 1] >= ulv) |
+                               ((uint64_t)idx64[k + 2] >= ulv) | ((uint64_t)idx64[k + 3] >= ulv);
+                if (__builtin_expect(bad != 0u, 0)) return TBE_ERR(k_codes[12], k_msgs[12]);
+            }
             for (; k < seg_end; ++k) {
-                uint64_t uidx = (uint64_t)idx64[k];
-                if (uidx >= (uint64_t)local_v) {
-                    return TBE_ERR("ERR_RANGE", "TBE index out of table bounds");
-                }
+                if ((uint64_t)idx64[k] >= ulv) return TBE_ERR(k_codes[12], k_msgs[12]);
             }
         } else {
-            int64_t k = seg_start;
 #if defined(__AVX512F__)
             if (local_v <= (int64_t)INT32_MAX) {
                 __m512i vlim = _mm512_set1_epi32((int)local_v);
                 for (; k + 16 <= seg_end; k += 16) {
                     __m512i vi = _mm512_loadu_si512((const void *)(idx32 + k));
-                    if (_mm512_cmpge_epu32_mask(vi, vlim) != 0) {
-                        return TBE_ERR("ERR_RANGE", "TBE index out of table bounds");
-                    }
+                    if (_mm512_cmpge_epu32_mask(vi, vlim) != 0) return TBE_ERR(k_codes[12], k_msgs[12]);
                 }
             }
 #endif
+            const uint64_t ulv = (uint64_t)local_v;
+            for (; k + 4 <= seg_end; k += 4) {
+                unsigned bad = ((uint64_t)(int64_t)idx32[k] >= ulv) | ((uint64_t)(int64_t)idx32[k + 1] >= ulv) |
+                               ((uint64_t)(int64_t)idx32[k + 2] >= ulv) | ((uint64_t)(int64_t)idx32[k + 3] >= ulv);
+                if (__builtin_expect(bad != 0u, 0)) return TBE_ERR(k_codes[12], k_msgs[12]);
+            }
             for (; k < seg_end; ++k) {
-                int64_t idx = (int64_t)idx32[k];
-                if (idx < 0 || idx >= local_v) {
-                    return TBE_ERR("ERR_RANGE", "TBE index out of table bounds");
-                }
+                if ((uint64_t)(int64_t)idx32[k] >= ulv) return TBE_ERR(k_codes[12], k_msgs[12]);
             }
         }
     }
-
-    *out_total_rows = prev_r;
+    *out_total_rows = out.total_rows;
     *out_active_nnz = prev_b - b0;
     return true;
 }
@@ -1033,41 +1086,33 @@ static void rt_tbe_fwd_worker(void *vctx, int tid, int nthreads) {
     int64_t B = c->B, T = c->T, D = c->D;
     const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
     const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
+    int64_t rng[2] = {0, 0};
 
     if (B >= (int64_t)nthreads) {
-        int64_t qb = B / nthreads;
-        int64_t remb = B % nthreads;
-        int64_t b_start = (int64_t)tid * qb + ((int64_t)tid < remb ? (int64_t)tid : remb);
-        int64_t b_end = b_start + qb + ((int64_t)tid < remb ? 1 : 0);
+        (void)w7_tbe_partition_range(B, tid, nthreads, (uint8_t *)rng, 16);
         for (int64_t t = 0; t < T; ++t) {
             int64_t row_base = rt_read_idx_elem(c->row_offs, t);
             int64_t tb_base = t * B;
-            int64_t pf_end = c->pf_dist ? rt_read_idx_elem(c->bag_offs, tb_base + b_end) : 0;
-            for (int64_t b = b_start; b < b_end; ++b) {
+            int64_t pf_end = c->pf_dist ? rt_read_idx_elem(c->bag_offs, tb_base + rng[1]) : 0;
+            for (int64_t b = rng[0]; b < rng[1]; ++b) {
                 int64_t tb_idx = tb_base + b;
-                int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
-                int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
-                rt_tbe_fwd_one_bag(c, idx64, idx32, row_base, s0, s1, pf_end,
-                                   c->out + (b * T + t) * D);
+                rt_tbe_fwd_one_bag(c, idx64, idx32, row_base,
+                                   rt_read_idx_elem(c->bag_offs, tb_idx),
+                                   rt_read_idx_elem(c->bag_offs, tb_idx + 1),
+                                   pf_end, c->out + (b * T + t) * D);
             }
         }
         return;
     }
 
-    int64_t total_bags = T * B;
-    int64_t q = total_bags / nthreads;
-    int64_t rem = total_bags % nthreads;
-    int64_t start = (int64_t)tid * q + ((int64_t)tid < rem ? (int64_t)tid : rem);
-    int64_t end = start + q + ((int64_t)tid < rem ? 1 : 0);
-
-    for (int64_t out_idx = start; out_idx < end; ++out_idx) {
+    (void)w7_tbe_partition_range(T * B, tid, nthreads, (uint8_t *)rng, 16);
+    for (int64_t out_idx = rng[0]; out_idx < rng[1]; ++out_idx) {
         int64_t b = out_idx / T;
         int64_t t = out_idx % T;
         int64_t tb_idx = t * B + b;
-        int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
         int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
-        int64_t row_base = rt_read_idx_elem(c->row_offs, t);
-        rt_tbe_fwd_one_bag(c, idx64, idx32, row_base, s0, s1, s1,
+        rt_tbe_fwd_one_bag(c, idx64, idx32, rt_read_idx_elem(c->row_offs, t),
+                           rt_read_idx_elem(c->bag_offs, tb_idx), s1, s1,
                            c->out + out_idx * D);
     }
 }
@@ -1085,43 +1130,34 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
                           const RtSlot *indices, const RtSlot *bag_offs, const RtSlot *psw,
                           int64_t B, int64_t T, int64_t D, int mode,
                           uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (weights && weights->is_cuda)) {
-        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_FWD not supported on CUDA backend");
-    }
-    if (!weights || !rt_tbe_is_weight_dtype(weights->dtype) || D < 0 || (mode != 0 && mode != 1)) {
-        return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_FWD args");
-    }
+    W7TbeFwdPlan pl = {0};
+    int64_t pre = w7_tbe_plan_fwd(st->is_cuda ? 1 : 0, weights ? 1 : 0,
+                                  (weights && weights->is_cuda) ? 1 : 0,
+                                  weights ? (int64_t)weights->dtype : -1,
+                                  weights ? weights->numel : 0, B, T, D, mode, 0, 0,
+                                  (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (pre == 1) return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_FWD not supported on CUDA backend");
+    if (pre == 2) return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_FWD args");
     int64_t total_rows = 0, active_nnz = 0;
     if (!rt_tbe_validate_csr(row_offs, indices, bag_offs, psw, B, T,
                              &total_rows, &active_nnz, errcode, errbuf, errsz)) {
         return false;
     }
-    int64_t w_needed = 0, tb = 0, out_numel = 0;
-    if (__builtin_mul_overflow(total_rows, D, &w_needed) ||
-        weights->numel < w_needed ||
-        __builtin_mul_overflow(B, T, &tb) ||
-        __builtin_mul_overflow(tb, D, &out_numel)) {
+    if (w7_tbe_plan_fwd(0, 1, 0, (int64_t)weights->dtype, weights->numel, B, T, D, mode,
+                        total_rows, active_nnz, (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0) {
         return TBE_ERR("ERR_RANGE", "TBE_FWD weights/output shape overflow or underflow");
     }
 
-    bool need_zero = (out_numel == 0 || active_nnz == 0);
-    int slot = rt_alloc_slot_ex(st, DT_F32, out_numel, need_zero, out_h, errbuf, errsz);
+    bool need_zero = (pl.out_numel == 0 || active_nnz == 0);
+    int slot = rt_alloc_slot_ex(st, DT_F32, pl.out_numel, need_zero, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
     if (need_zero) return true;
 
-    RtTbeFwdCtx ctx;
-    ctx.weights = weights->host_ptr;
-    ctx.w_dtype = weights->dtype;
-    ctx.row_offs = row_offs;
-    ctx.indices = indices;
-    ctx.bag_offs = bag_offs;
-    ctx.psw = psw ? (const float *)psw->host_ptr : NULL;
-    ctx.out = (float *)st->slots[slot].host_ptr;
-    ctx.B = B;
-    ctx.T = T;
-    ctx.D = D;
-    ctx.mode = mode;
-    ctx.pf_dist = rt_tbe_prefetch_distance(weights->nbytes);
+    RtTbeFwdCtx ctx = {
+        weights->host_ptr, weights->dtype, row_offs, indices, bag_offs,
+        psw ? (const float *)psw->host_ptr : NULL, (float *)st->slots[slot].host_ptr,
+        B, T, D, mode, rt_tbe_prefetch_distance(weights->nbytes), false
+    };
     atomic_init(&ctx.sigbus_hit, false);
 
     bool has_mmap = weights->is_mmap || row_offs->is_mmap || indices->is_mmap ||
@@ -1132,11 +1168,7 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
         return TBE_ERR("ERR_IO", "TBE_FWD failed to install SIGBUS guard");
     }
 
-    int64_t work_elems = out_numel, nnz_d = 0;
-    if (!__builtin_mul_overflow(active_nnz, D, &nnz_d) && nnz_d > work_elems) {
-        work_elems = nnz_d;
-    }
-    int nt = rt_tbe_choose_threads(st, work_elems, tb, 8192, 4);
+    int nt = rt_tbe_choose_threads(st, pl.work_elems, pl.tb, 8192, 4);
     rt_pool_run(&st->pool, nt, has_mmap ? rt_tbe_fwd_worker_guarded : rt_tbe_fwd_worker, &ctx);
     if (has_mmap && atomic_load_explicit(&ctx.sigbus_hit, memory_order_relaxed)) {
         rt_free_slot_idx(st, slot);
@@ -1152,16 +1184,6 @@ static bool rt_op_tbe_fwd(RtState *st, const RtSlot *weights, const RtSlot *row_
  *    Bit-identical across thread counts and AVX-512F vs scalar, supporting
  *    f32/bf16/f16 weights, RNE or Philox SR, prefetch, and grow-only arena.
  * ------------------------------------------------------------------------- */
-
-static inline uint64_t rt_tbe_hash_row(int64_t row) {
-    uint64_t x = (uint64_t)row;
-    x ^= x >> 33;
-    x *= UINT64_C(0xff51afd7ed558ccd);
-    x ^= x >> 33;
-    x *= UINT64_C(0xc4ceb9fe1a85ec53);
-    x ^= x >> 33;
-    return x;
-}
 
 /* Initializes a fresh active_grads row directly to 0.0f + gsrc * scale (eliminating memset + zero-load
  * while canonicalizing -0.0f to +0.0f so output bits stay identical to memset(0) + accum). */
@@ -1217,6 +1239,50 @@ static inline void rt_tbe_accum_grad(float *gdst, const float *gsrc, int64_t D, 
     }
 }
 
+#if defined(__AVX512F__)
+static inline void rt_tbe_load64_avx512(const void *w_base, RtDtype w_dtype, int64_t row,
+                                        __m512 *w0, __m512 *w1, __m512 *w2, __m512 *w3) {
+    if (w_dtype == DT_F32) {
+        const float *wr = (const float *)w_base + row * 64;
+        *w0 = _mm512_loadu_ps(wr);
+        *w1 = _mm512_loadu_ps(wr + 16);
+        *w2 = _mm512_loadu_ps(wr + 32);
+        *w3 = _mm512_loadu_ps(wr + 48);
+    } else if (w_dtype == DT_BF16) {
+        const uint16_t *w16 = (const uint16_t *)w_base + row * 64;
+        *w0 = rt_avx512_load_bf16_as_f32(w16);
+        *w1 = rt_avx512_load_bf16_as_f32(w16 + 16);
+        *w2 = rt_avx512_load_bf16_as_f32(w16 + 32);
+        *w3 = rt_avx512_load_bf16_as_f32(w16 + 48);
+    } else {
+        const uint16_t *w16 = (const uint16_t *)w_base + row * 64;
+        *w0 = rt_avx512_load_f16_as_f32(w16);
+        *w1 = rt_avx512_load_f16_as_f32(w16 + 16);
+        *w2 = rt_avx512_load_f16_as_f32(w16 + 32);
+        *w3 = rt_avx512_load_f16_as_f32(w16 + 48);
+    }
+}
+#endif
+
+static inline void rt_tbe_load_w16_f32(float *wr, const uint16_t *w16_row, RtDtype w_dtype, int64_t D) {
+    int64_t dl = 0;
+    if (w_dtype == DT_BF16) {
+#if defined(__AVX512F__)
+        for (; dl + 16 <= D; dl += 16) {
+            _mm512_storeu_ps(wr + dl, rt_avx512_load_bf16_as_f32(w16_row + dl));
+        }
+#endif
+        for (; dl < D; ++dl) wr[dl] = rt_bf16_to_f32(w16_row[dl]);
+    } else {
+#if defined(__AVX512F__)
+        for (; dl + 16 <= D; dl += 16) {
+            _mm512_storeu_ps(wr + dl, rt_avx512_load_f16_as_f32(w16_row + dl));
+        }
+#endif
+        for (; dl < D; ++dl) wr[dl] = rt_f16_to_f32(w16_row[dl]);
+    }
+}
+
 /* Applies one RowWiseAdagrad row update for f32, bf16, or f16 weights with
  * identical 16-lane reduction order and non-FMA arithmetic across AVX-512F
  * and scalar builds, plus optional Philox-4x32-10 stochastic rounding. */
@@ -1240,21 +1306,12 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
         __m512 ge0, ge1, ge2, ge3;
         bool loaded_w = false;
         if (wdf == 0.0f) {
-            ge0 = g0; ge1 = g1; ge2 = g2; ge3 = g3;
+            ge0 = g0;
+            ge1 = g1;
+            ge2 = g2;
+            ge3 = g3;
         } else {
-            if (w_dtype == DT_F32) {
-                const float *wr = (const float *)w_base + row * 64;
-                w0 = _mm512_loadu_ps(wr); w1 = _mm512_loadu_ps(wr + 16);
-                w2 = _mm512_loadu_ps(wr + 32); w3 = _mm512_loadu_ps(wr + 48);
-            } else if (w_dtype == DT_BF16) {
-                const uint16_t *w16 = (const uint16_t *)w_base + row * 64;
-                w0 = rt_avx512_load_bf16_as_f32(w16); w1 = rt_avx512_load_bf16_as_f32(w16 + 16);
-                w2 = rt_avx512_load_bf16_as_f32(w16 + 32); w3 = rt_avx512_load_bf16_as_f32(w16 + 48);
-            } else {
-                const uint16_t *w16 = (const uint16_t *)w_base + row * 64;
-                w0 = rt_avx512_load_f16_as_f32(w16); w1 = rt_avx512_load_f16_as_f32(w16 + 16);
-                w2 = rt_avx512_load_f16_as_f32(w16 + 32); w3 = rt_avx512_load_f16_as_f32(w16 + 48);
-            }
+            rt_tbe_load64_avx512(w_base, w_dtype, row, &w0, &w1, &w2, &w3);
             loaded_w = true;
             __m512 vwd = _mm512_set1_ps(wdf);
             ge0 = _mm512_add_ps(g0, _mm512_mul_ps(vwd, w0));
@@ -1292,21 +1349,7 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
         float step = lrf / denom;
         if (isfinite(step) && (step != 0.0f || lrf == 0.0f)) {
             *acc_slot = new_acc;
-            if (!loaded_w) {
-                if (w_dtype == DT_F32) {
-                    const float *wr = (const float *)w_base + row * 64;
-                    w0 = _mm512_loadu_ps(wr); w1 = _mm512_loadu_ps(wr + 16);
-                    w2 = _mm512_loadu_ps(wr + 32); w3 = _mm512_loadu_ps(wr + 48);
-                } else if (w_dtype == DT_BF16) {
-                    const uint16_t *w16 = (const uint16_t *)w_base + row * 64;
-                    w0 = rt_avx512_load_bf16_as_f32(w16); w1 = rt_avx512_load_bf16_as_f32(w16 + 16);
-                    w2 = rt_avx512_load_bf16_as_f32(w16 + 32); w3 = rt_avx512_load_bf16_as_f32(w16 + 48);
-                } else {
-                    const uint16_t *w16 = (const uint16_t *)w_base + row * 64;
-                    w0 = rt_avx512_load_f16_as_f32(w16); w1 = rt_avx512_load_f16_as_f32(w16 + 16);
-                    w2 = rt_avx512_load_f16_as_f32(w16 + 32); w3 = rt_avx512_load_f16_as_f32(w16 + 48);
-                }
-            }
+            if (!loaded_w) rt_tbe_load64_avx512(w_base, w_dtype, row, &w0, &w1, &w2, &w3);
             __m512 vstep = _mm512_set1_ps(step);
             w0 = _mm512_sub_ps(w0, _mm512_mul_ps(ge0, vstep));
             w1 = _mm512_sub_ps(w1, _mm512_mul_ps(ge1, vstep));
@@ -1314,12 +1357,14 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
             w3 = _mm512_sub_ps(w3, _mm512_mul_ps(ge3, vstep));
             if (w_dtype == DT_F32) {
                 float *wr = (float *)w_base + row * 64;
-                _mm512_storeu_ps(wr, w0); _mm512_storeu_ps(wr + 16, w1);
-                _mm512_storeu_ps(wr + 32, w2); _mm512_storeu_ps(wr + 48, w3);
+                _mm512_storeu_ps(wr, w0);
+                _mm512_storeu_ps(wr + 16, w1);
+                _mm512_storeu_ps(wr + 32, w2);
+                _mm512_storeu_ps(wr + 48, w3);
             } else if (w_dtype == DT_BF16) {
                 uint16_t *w16 = (uint16_t *)w_base + row * 64;
                 if (sr_mode == 0) {
-                    _mm256_storeu_si256((__m256i *)(void *)(w16),      rt_avx512_f32_to_bf16_rne(w0));
+                    _mm256_storeu_si256((__m256i *)(void *)(w16), rt_avx512_f32_to_bf16_rne(w0));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 16), rt_avx512_f32_to_bf16_rne(w1));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 32), rt_avx512_f32_to_bf16_rne(w2));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 48), rt_avx512_f32_to_bf16_rne(w3));
@@ -1328,7 +1373,7 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
                     rt_tbe_philox4x32_10_x16_avx512(0u, (uint32_t)((uint64_t)row & 0xFFFFFFFFu),
                                                     (uint32_t)((uint64_t)row >> 32), UINT32_C(0x53524246),
                                                     sr_k0, sr_k1, rnd);
-                    _mm256_storeu_si256((__m256i *)(void *)(w16),      rt_avx512_f32_to_bf16_sr(w0, rnd[0]));
+                    _mm256_storeu_si256((__m256i *)(void *)(w16), rt_avx512_f32_to_bf16_sr(w0, rnd[0]));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 16), rt_avx512_f32_to_bf16_sr(w1, rnd[1]));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 32), rt_avx512_f32_to_bf16_sr(w2, rnd[2]));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 48), rt_avx512_f32_to_bf16_sr(w3, rnd[3]));
@@ -1336,7 +1381,7 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
             } else {
                 uint16_t *w16 = (uint16_t *)w_base + row * 64;
                 if (sr_mode == 0) {
-                    _mm256_storeu_si256((__m256i *)(void *)(w16),      _mm512_cvtps_ph(w0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                    _mm256_storeu_si256((__m256i *)(void *)(w16), _mm512_cvtps_ph(w0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 16), _mm512_cvtps_ph(w1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 32), _mm512_cvtps_ph(w2, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 48), _mm512_cvtps_ph(w3, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
@@ -1345,7 +1390,7 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
                     rt_tbe_philox4x32_10_x16_avx512(0u, (uint32_t)((uint64_t)row & 0xFFFFFFFFu),
                                                     (uint32_t)((uint64_t)row >> 32), UINT32_C(0x53524631),
                                                     sr_k0, sr_k1, rnd);
-                    _mm256_storeu_si256((__m256i *)(void *)(w16),      rt_avx512_f32_to_f16_sr(w0, rnd[0]));
+                    _mm256_storeu_si256((__m256i *)(void *)(w16), rt_avx512_f32_to_f16_sr(w0, rnd[0]));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 16), rt_avx512_f32_to_f16_sr(w1, rnd[1]));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 32), rt_avx512_f32_to_f16_sr(w2, rnd[2]));
                     _mm256_storeu_si256((__m256i *)(void *)(w16 + 48), rt_avx512_f32_to_f16_sr(w3, rnd[3]));
@@ -1366,22 +1411,7 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
         w16_row = (uint16_t *)w_base + row * D;
         wr = (D <= 256) ? wf32_stack : wf32_heap;
         if (wdf != 0.0f) {
-            int64_t dl = 0;
-            if (w_dtype == DT_BF16) {
-#if defined(__AVX512F__)
-                for (; dl + 16 <= D; dl += 16) {
-                    _mm512_storeu_ps(wr + dl, rt_avx512_load_bf16_as_f32(w16_row + dl));
-                }
-#endif
-                for (; dl < D; ++dl) wr[dl] = rt_bf16_to_f32(w16_row[dl]);
-            } else {
-#if defined(__AVX512F__)
-                for (; dl + 16 <= D; dl += 16) {
-                    _mm512_storeu_ps(wr + dl, rt_avx512_load_f16_as_f32(w16_row + dl));
-                }
-#endif
-                for (; dl < D; ++dl) wr[dl] = rt_f16_to_f32(w16_row[dl]);
-            }
+            rt_tbe_load_w16_f32(wr, w16_row, w_dtype, D);
             loaded_w16 = true;
         }
     }
@@ -1458,24 +1488,7 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
     }
 
     if (do_update) {
-        if (w_dtype != DT_F32 && !loaded_w16) {
-            int64_t dl = 0;
-            if (w_dtype == DT_BF16) {
-#if defined(__AVX512F__)
-                for (; dl + 16 <= D; dl += 16) {
-                    _mm512_storeu_ps(wr + dl, rt_avx512_load_bf16_as_f32(w16_row + dl));
-                }
-#endif
-                for (; dl < D; ++dl) wr[dl] = rt_bf16_to_f32(w16_row[dl]);
-            } else {
-#if defined(__AVX512F__)
-                for (; dl + 16 <= D; dl += 16) {
-                    _mm512_storeu_ps(wr + dl, rt_avx512_load_f16_as_f32(w16_row + dl));
-                }
-#endif
-                for (; dl < D; ++dl) wr[dl] = rt_f16_to_f32(w16_row[dl]);
-            }
-        }
+        if (w_dtype != DT_F32 && !loaded_w16) rt_tbe_load_w16_f32(wr, w16_row, w_dtype, D);
 
         float denom = sqrtf(new_acc) + epsf;
         float step = lrf / denom;
@@ -1517,72 +1530,140 @@ static inline void rt_tbe_adagrad_update_row_ex(void *w_base, RtDtype w_dtype, i
             }
         }
 
-        if (w_dtype == DT_BF16) {
+        if (w_dtype == DT_BF16 || w_dtype == DT_F16) {
+            int is_f16 = (w_dtype == DT_F16);
             if (sr_mode == 0) {
                 d = 0;
 #if defined(__AVX512F__)
                 for (; d + 16 <= D; d += 16) {
-                    __m256i v16 = rt_avx512_f32_to_bf16_rne(_mm512_loadu_ps(wr + d));
+                    __m512 vw = _mm512_loadu_ps(wr + d);
+                    __m256i v16 = is_f16 ? _mm512_cvtps_ph(vw, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)
+                                         : rt_avx512_f32_to_bf16_rne(vw);
                     _mm256_storeu_si256((__m256i *)(void *)(w16_row + d), v16);
                 }
 #endif
-                for (; d < D; ++d) w16_row[d] = rt_f32_to_bf16(wr[d]);
+                for (; d < D; ++d) w16_row[d] = is_f16 ? rt_f32_to_f16(wr[d]) : rt_f32_to_bf16(wr[d]);
             } else {
-                uint32_t rlo = (uint32_t)((uint64_t)row & 0xFFFFFFFFu);
-                uint32_t rhi = (uint32_t)((uint64_t)row >> 32);
                 int64_t col = 0;
 #if defined(__AVX512F__)
+                uint32_t rlo = (uint32_t)((uint64_t)row & 0xFFFFFFFFu);
+                uint32_t rhi = (uint32_t)((uint64_t)row >> 32);
+                uint32_t tag = is_f16 ? UINT32_C(0x53524631) : UINT32_C(0x53524246);
                 for (; col + 16 <= D; col += 16) {
-                    __m512i vrnd = rt_tbe_philox4x32_10_x4_avx512((uint32_t)(col >> 2), rlo, rhi,
-                                                                  UINT32_C(0x53524246), sr_k0, sr_k1);
-                    __m256i v16 = rt_avx512_f32_to_bf16_sr(_mm512_loadu_ps(wr + col), vrnd);
+                    __m512i vrnd = rt_tbe_philox4x32_10_x4_avx512((uint32_t)(col >> 2), rlo, rhi, tag, sr_k0, sr_k1);
+                    __m512 vw = _mm512_loadu_ps(wr + col);
+                    __m256i v16 = is_f16 ? rt_avx512_f32_to_f16_sr(vw, vrnd) : rt_avx512_f32_to_bf16_sr(vw, vrnd);
                     _mm256_storeu_si256((__m256i *)(void *)(w16_row + col), v16);
                 }
 #endif
-                for (; col < D; col += 4) {
-                    uint32_t rnd[4];
-                    rt_tbe_philox4x32_10((uint32_t)(col >> 2), rlo, rhi, UINT32_C(0x53524246),
-                                         sr_k0, sr_k1, rnd);
-                    int64_t lim = (col + 4 <= D) ? 4 : (D - col);
-                    for (int64_t lane = 0; lane < lim; ++lane) {
-                        w16_row[col + lane] = rt_f32_to_bf16_sr(wr[col + lane], rnd[lane]);
-                    }
-                }
-            }
-        } else if (w_dtype == DT_F16) {
-            if (sr_mode == 0) {
-                d = 0;
-#if defined(__AVX512F__)
-                for (; d + 16 <= D; d += 16) {
-                    __m256i v16 = _mm512_cvtps_ph(_mm512_loadu_ps(wr + d),
-                                                  _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-                    _mm256_storeu_si256((__m256i *)(void *)(w16_row + d), v16);
-                }
-#endif
-                for (; d < D; ++d) w16_row[d] = rt_f32_to_f16(wr[d]);
-            } else {
-                uint32_t rlo = (uint32_t)((uint64_t)row & 0xFFFFFFFFu);
-                uint32_t rhi = (uint32_t)((uint64_t)row >> 32);
-                int64_t col = 0;
-#if defined(__AVX512F__)
-                for (; col + 16 <= D; col += 16) {
-                    __m512i vrnd = rt_tbe_philox4x32_10_x4_avx512((uint32_t)(col >> 2), rlo, rhi,
-                                                                  UINT32_C(0x53524631), sr_k0, sr_k1);
-                    __m256i v16 = rt_avx512_f32_to_f16_sr(_mm512_loadu_ps(wr + col), vrnd);
-                    _mm256_storeu_si256((__m256i *)(void *)(w16_row + col), v16);
-                }
-#endif
-                for (; col < D; col += 4) {
-                    uint32_t rnd[4];
-                    rt_tbe_philox4x32_10((uint32_t)(col >> 2), rlo, rhi, UINT32_C(0x53524631),
-                                         sr_k0, sr_k1, rnd);
-                    int64_t lim = (col + 4 <= D) ? 4 : (D - col);
-                    for (int64_t lane = 0; lane < lim; ++lane) {
-                        w16_row[col + lane] = rt_f32_to_f16_sr(wr[col + lane], rnd[lane]);
-                    }
+                if (col < D) {
+                    (void)w7_tbe_sr_pack_row16((const uint8_t *)wr, D * 4, (uint8_t *)w16_row, D * 2,
+                                               row, col, D, is_f16, (int64_t)sr_k0, (int64_t)sr_k1);
+                    RT_W7_TBE_UNPOISON(w16_row + col, (D - col) * 2);
                 }
             }
         }
+    }
+}
+
+static inline uint64_t rt_tbe_hash_row(int64_t row) {
+    uint64_t x = (uint64_t)row;
+    x ^= x >> 33;
+    x *= UINT64_C(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    x *= UINT64_C(0xc4ceb9fe1a85ec53);
+    x ^= x >> 33;
+    return x;
+}
+
+/* Fused dedup + gradient accumulation for table t in exact bag order (inline hot loop). */
+static inline int64_t rt_tbe_bwd_dedup_table_bags(const RtSlot *row_offs, const RtSlot *indices,
+                                                  const RtSlot *bag_offs, const float *dout_p,
+                                                  const float *psw_p, RtTbeThreadArena *sc, size_t ht_cap,
+                                                  int64_t t, int64_t B, int64_t T, int64_t D, int mode,
+                                                  int64_t n_act, bool filter_rows, int nt, int shift, int tid) {
+    const int64_t row_base = rt_read_idx_elem(row_offs, t);
+    const size_t ht_mask = ht_cap - 1u;
+    int64_t *ht_keys = sc->ht_keys;
+    int64_t *ht_vals = sc->ht_vals;
+    int64_t *active_rows = sc->active_rows;
+    float *active_grads = sc->active_grads;
+    const size_t act_cap = sc->active_rows_cap;
+    const bool idx_i64 = (indices->dtype == DT_I64);
+    const int64_t *idx64 = idx_i64 ? (const int64_t *)indices->host_ptr : NULL;
+    const int32_t *idx32 = idx_i64 ? NULL : (const int32_t *)indices->host_ptr;
+    const bool pow2 = filter_rows && ((nt & (nt - 1)) == 0);
+    const uint64_t nt_mask = (uint64_t)(nt - 1);
+    const uint64_t utid = (uint64_t)tid;
+    for (int64_t b = 0; b < B; ++b) {
+        int64_t tb_idx = t * B + b;
+        int64_t s0 = rt_read_idx_elem(bag_offs, tb_idx);
+        int64_t s1 = rt_read_idx_elem(bag_offs, tb_idx + 1);
+        if (s0 >= s1) continue;
+        const float *gsrc = dout_p + (b * T + t) * D;
+        float inv_cnt = (mode == 1) ? (1.0f / (float)(s1 - s0)) : 1.0f;
+        for (int64_t k = s0; k < s1; ++k) {
+            int64_t grow = row_base + (idx_i64 ? idx64[k] : (int64_t)idx32[k]);
+            if (filter_rows) {
+                uint64_t blk = (uint64_t)grow >> (unsigned)shift;
+                uint64_t own = pow2 ? (blk & nt_mask) : (blk % (uint64_t)nt);
+                if (own != utid) continue;
+            }
+            size_t h = (size_t)rt_tbe_hash_row(grow) & ht_mask;
+            int64_t slot_id = -1;
+            bool is_new = false;
+            for (size_t probes = 0; probes < ht_cap; ++probes) {
+                int64_t key = ht_keys[h];
+                if (key == grow) {
+                    slot_id = ht_vals[h];
+                    break;
+                }
+                if (key == -1) {
+                    if ((size_t)n_act >= act_cap) return -2;
+                    slot_id = n_act++;
+                    ht_keys[h] = grow;
+                    ht_vals[h] = slot_id;
+                    active_rows[slot_id] = grow;
+                    is_new = true;
+                    break;
+                }
+                h = (h + 1u) & ht_mask;
+            }
+            if (slot_id < 0) return -2;
+            float scale = psw_p ? (psw_p[k] * inv_cnt) : inv_cnt;
+            if (is_new) rt_tbe_init_grad(active_grads + slot_id * D, gsrc, D, scale);
+            else rt_tbe_accum_grad(active_grads + slot_id * D, gsrc, D, scale);
+        }
+    }
+    return n_act;
+}
+
+/* Pass 3: Sparse RowWiseAdagrad update on n_act active rows with software prefetching. */
+static void rt_tbe_bwd_apply_updates(void *w_out, RtDtype w_dtype, float *acc_out,
+                                     const int64_t *active_rows, const float *active_grads,
+                                     float *wf32, int64_t n_act, int64_t D,
+                                     float lrf, float epsf, float wdf, float inv_d,
+                                     int sr_mode, uint32_t sr_k0, uint32_t sr_k1, int pf) {
+    const int64_t w_row_bytes = D * (int64_t)((w_dtype == DT_F32) ? 4u : 2u);
+    uint8_t *w_bytes = (uint8_t *)w_out;
+    if (pf > 0) {
+        int64_t pf_lim = (pf < n_act) ? pf : n_act;
+        for (int64_t up = 0; up < pf_lim; ++up) {
+            int64_t pf_row = active_rows[up];
+            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
+            rt_tbe_prefetch_t0(acc_out + pf_row);
+        }
+    }
+    for (int64_t u = 0; u < n_act; ++u) {
+        if (pf > 0 && u + pf < n_act) {
+            int64_t pf_row = active_rows[u + pf];
+            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
+            rt_tbe_prefetch_t0(acc_out + pf_row);
+        }
+        int64_t row = active_rows[u];
+        rt_tbe_adagrad_update_row_ex(w_out, w_dtype, row, &acc_out[row],
+                                     active_grads + u * D, wf32, D,
+                                     lrf, epsf, wdf, inv_d, sr_mode, sr_k0, sr_k1);
     }
 }
 
@@ -1598,125 +1679,52 @@ typedef struct {
     const int64_t *thr_tables;
     int64_t thr_tbl_off[RT_POOL_MAX_THREADS + 1];
     RtTbeThreadArena *thr_arenas;
+    size_t thr_ht_cap[RT_POOL_MAX_THREADS];
+    int64_t thr_nnz[RT_POOL_MAX_THREADS];
     int64_t thr_active[RT_POOL_MAX_THREADS];
-    int64_t B;
-    int64_t T;
-    int64_t D;
-    float lrf;
-    float epsf;
-    float wdf;
-    float inv_d;
-    int mode;
-    int sr_mode;
-    uint32_t sr_k0;
-    uint32_t sr_k1;
-    int pf_dist;
+    int64_t B, T, D;
+    float lrf, epsf, wdf, inv_d;
+    int mode, sr_mode, pf_dist, shift, nt;
+    uint32_t sr_k0, sr_k1;
     _Atomic bool sigbus_hit;
-} RtTbeBwdTableCtx;
+    _Atomic bool dedup_err;
+} RtTbeBwdCtx;
 
 /* Processes each thread's strictly disjoint table set through fused dedup+grad
  * accumulation and sparse RowWiseAdagrad with zero shared writes. */
 static void rt_tbe_bwd_table_worker(void *vctx, int tid, int nthreads) {
     (void)nthreads;
-    RtTbeBwdTableCtx *c = (RtTbeBwdTableCtx *)vctx;
+    RtTbeBwdCtx *c = (RtTbeBwdCtx *)vctx;
     RtTbeThreadArena *sc = &c->thr_arenas[tid];
-    int64_t B = c->B, T = c->T, D = c->D;
-    int64_t t_beg = c->thr_tbl_off[tid];
-    int64_t t_end = c->thr_tbl_off[tid + 1];
-    int64_t local_total_active = 0;
-    const int pf = c->pf_dist;
-    const size_t w_elem_sz = (c->w_dtype == DT_F32) ? 4u : 2u;
-    const int64_t w_row_bytes = D * (int64_t)w_elem_sz;
-    uint8_t *w_bytes = (uint8_t *)c->w_out;
-    const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
-    const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
-
-    for (int64_t ti = t_beg; ti < t_end; ++ti) {
+    int64_t local_total = 0;
+    for (int64_t ti = c->thr_tbl_off[tid]; ti < c->thr_tbl_off[tid + 1]; ++ti) {
         int64_t t = c->thr_tables[ti];
-        int64_t row_base = rt_read_idx_elem(c->row_offs, t);
-        int64_t local_v = rt_read_idx_elem(c->row_offs, t + 1) - row_base;
-        int64_t seg_start = rt_read_idx_elem(c->bag_offs, t * B);
-        int64_t seg_end = rt_read_idx_elem(c->bag_offs, (t + 1) * B);
-        int64_t nnz_t = seg_end - seg_start;
+        int64_t local_v = rt_read_idx_elem(c->row_offs, t + 1) - rt_read_idx_elem(c->row_offs, t);
+        int64_t nnz_t = rt_read_idx_elem(c->bag_offs, (t + 1) * c->B) - rt_read_idx_elem(c->bag_offs, t * c->B);
         if (nnz_t <= 0) continue;
-
         int64_t cap_t = (nnz_t < local_v) ? nnz_t : local_v;
-        size_t ht_cap = 16;
-        size_t min_cap = (size_t)cap_t * (size_t)2;
+        size_t ht_cap = 16, min_cap = (size_t)cap_t * 2u;
         while (ht_cap < min_cap) ht_cap <<= 1;
-        size_t ht_mask = ht_cap - 1;
-
-        int64_t *ht_keys = sc->ht_keys;
-        int64_t *ht_vals = sc->ht_vals;
-        int64_t *active_rows = sc->active_rows;
-        float *active_grads = sc->active_grads;
-        memset(ht_keys, 0xFF, ht_cap * sizeof(int64_t));
-
-        /* Fused Pass 1 + 2: Deduplicate global row IDs and accumulate gradients in exact bag order. */
-        int64_t n_act = 0;
-        for (int64_t b = 0; b < B; ++b) {
-            int64_t tb_idx = t * B + b;
-            int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
-            int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
-            if (s0 >= s1) continue;
-            const float *gsrc = c->dout_p + (b * T + t) * D;
-            float inv_cnt = (c->mode == 1) ? (1.0f / (float)(s1 - s0)) : 1.0f;
-            for (int64_t k = s0; k < s1; ++k) {
-                int64_t grow = row_base + rt_tbe_idx_at(idx64, idx32, k);
-                size_t h = (size_t)rt_tbe_hash_row(grow) & ht_mask;
-                int64_t slot_id = -1;
-                bool is_new = false;
-                for (;;) {
-                    int64_t key = ht_keys[h];
-                    if (key == grow) {
-                        slot_id = ht_vals[h];
-                        break;
-                    }
-                    if (key == -1) {
-                        slot_id = n_act++;
-                        ht_keys[h] = grow;
-                        ht_vals[h] = slot_id;
-                        active_rows[slot_id] = grow;
-                        is_new = true;
-                        break;
-                    }
-                    h = (h + 1) & ht_mask;
-                }
-                float scale = c->psw_p ? (c->psw_p[k] * inv_cnt) : inv_cnt;
-                if (is_new) rt_tbe_init_grad(active_grads + slot_id * D, gsrc, D, scale);
-                else rt_tbe_accum_grad(active_grads + slot_id * D, gsrc, D, scale);
-            }
+        (void)w7_tbe_ht_clear((uint8_t *)sc->ht_keys, (int64_t)(ht_cap * sizeof(int64_t)), (int64_t)ht_cap);
+        RT_W7_TBE_UNPOISON(sc->ht_keys, ht_cap * sizeof(int64_t));
+        int64_t n_act = rt_tbe_bwd_dedup_table_bags(c->row_offs, c->indices, c->bag_offs, c->dout_p,
+                                                    c->psw_p, sc, ht_cap, t, c->B, c->T, c->D,
+                                                    c->mode, 0, false, 1, 0, 0);
+        if (n_act < 0) {
+            atomic_store_explicit(&c->dedup_err, true, memory_order_relaxed);
+            c->thr_active[tid] = 0;
+            return;
         }
-
-        /* Pass 3: Sparse RowWiseAdagrad update on table t's disjoint global rows with prefetch. */
-        if (pf > 0) {
-            int64_t pf_lim = (pf < n_act) ? pf : n_act;
-            for (int64_t up = 0; up < pf_lim; ++up) {
-                int64_t pf_row = active_rows[up];
-                rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
-                rt_tbe_prefetch_t0(c->acc_out + pf_row);
-            }
-        }
-        for (int64_t u = 0; u < n_act; ++u) {
-            if (pf > 0 && u + pf < n_act) {
-                int64_t pf_row = active_rows[u + pf];
-                rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
-                rt_tbe_prefetch_t0(c->acc_out + pf_row);
-            }
-            int64_t row = active_rows[u];
-            rt_tbe_adagrad_update_row_ex(c->w_out, c->w_dtype, row, &c->acc_out[row],
-                                         active_grads + u * D, sc->wf32, D,
-                                         c->lrf, c->epsf, c->wdf, c->inv_d,
-                                         c->sr_mode, c->sr_k0, c->sr_k1);
-        }
-        local_total_active += n_act;
+        rt_tbe_bwd_apply_updates(c->w_out, c->w_dtype, c->acc_out, sc->active_rows, sc->active_grads,
+                                 sc->wf32, n_act, c->D, c->lrf, c->epsf, c->wdf, c->inv_d,
+                                 c->sr_mode, c->sr_k0, c->sr_k1, c->pf_dist);
+        local_total += n_act;
     }
-
-    c->thr_active[tid] = local_total_active;
+    c->thr_active[tid] = local_total;
 }
 
 static void rt_tbe_bwd_table_worker_guarded(void *vctx, int tid, int nthreads) {
-    RtTbeBwdTableCtx *c = (RtTbeBwdTableCtx *)vctx;
+    RtTbeBwdCtx *c = (RtTbeBwdCtx *)vctx;
     RT_SIGBUS_TRY_BEGIN()
         rt_tbe_bwd_table_worker(vctx, tid, nthreads);
     RT_SIGBUS_CATCH()
@@ -1724,57 +1732,43 @@ static void rt_tbe_bwd_table_worker_guarded(void *vctx, int tid, int nthreads) {
     RT_SIGBUS_TRY_END()
 }
 
-static inline int rt_tbe_row_owner(int64_t grow, int nt, int shift) {
-    return (int)(((uint64_t)grow >> shift) % (uint64_t)nt);
-}
-
-typedef struct {
-    const RtSlot *row_offs;
-    const RtSlot *indices;
-    const RtSlot *bag_offs;
-    const float *dout_p;
-    const float *psw_p;
-    void *w_out;
-    RtDtype w_dtype;
-    float *acc_out;
-    RtTbeThreadArena *thr_arenas;
-    size_t thr_ht_cap[RT_POOL_MAX_THREADS];
-    int64_t thr_nnz[RT_POOL_MAX_THREADS];
-    int64_t thr_active[RT_POOL_MAX_THREADS];
-    int64_t B;
-    int64_t T;
-    int64_t D;
-    float lrf;
-    float epsf;
-    float wdf;
-    float inv_d;
-    int mode;
-    int sr_mode;
-    uint32_t sr_k0;
-    uint32_t sr_k1;
-    int pf_dist;
-    int shift;
-    int nt;
-    _Atomic bool sigbus_hit;
-} RtTbeBwdRowCtx;
-
 /* Counts how many active indices belong to each thread's disjoint cyclic row blocks. */
 static void rt_tbe_bwd_row_count_worker(void *vctx, int tid, int nthreads) {
     (void)nthreads;
-    RtTbeBwdRowCtx *c = (RtTbeBwdRowCtx *)vctx;
-    int nt = c->nt;
-    int shift = c->shift;
-    int64_t B = c->B, T = c->T;
+    RtTbeBwdCtx *c = (RtTbeBwdCtx *)vctx;
+    const int nt = c->nt, shift = c->shift;
+    const bool pow2 = (nt & (nt - 1)) == 0;
+    const uint64_t nt_mask = (uint64_t)(nt - 1);
+    const uint64_t utid = (uint64_t)tid;
+    const int64_t B = c->B, T = c->T;
+    const bool idx_i64 = (c->indices->dtype == DT_I64);
+    const int64_t *idx64 = idx_i64 ? (const int64_t *)c->indices->host_ptr : NULL;
+    const int32_t *idx32 = idx_i64 ? NULL : (const int32_t *)c->indices->host_ptr;
     int64_t count = 0;
-    const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
-    const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
     for (int64_t t = 0; t < T; ++t) {
         int64_t row_base = rt_read_idx_elem(c->row_offs, t);
-        int64_t seg_start = rt_read_idx_elem(c->bag_offs, t * B);
-        int64_t seg_end = rt_read_idx_elem(c->bag_offs, (t + 1) * B);
-        for (int64_t k = seg_start; k < seg_end; ++k) {
-            int64_t grow = row_base + rt_tbe_idx_at(idx64, idx32, k);
-            if (rt_tbe_row_owner(grow, nt, shift) == tid) count++;
+        int64_t ss = rt_read_idx_elem(c->bag_offs, t * B);
+        int64_t se = rt_read_idx_elem(c->bag_offs, (t + 1) * B);
+        if (idx_i64) {
+            if (pow2) {
+                for (int64_t k = ss; k < se; ++k) {
+                    count += ((((uint64_t)(row_base + idx64[k]) >> (unsigned)shift) & nt_mask) == utid);
+                }
+            } else {
+                for (int64_t k = ss; k < se; ++k) {
+                    count += ((((uint64_t)(row_base + idx64[k]) >> (unsigned)shift) % (uint64_t)nt) == utid);
+                }
+            }
+        } else {
+            if (pow2) {
+                for (int64_t k = ss; k < se; ++k) {
+                    count += ((((uint64_t)(row_base + (int64_t)idx32[k]) >> (unsigned)shift) & nt_mask) == utid);
+                }
+            } else {
+                for (int64_t k = ss; k < se; ++k) {
+                    count += ((((uint64_t)(row_base + (int64_t)idx32[k]) >> (unsigned)shift) % (uint64_t)nt) == utid);
+                }
+            }
         }
     }
     c->thr_nnz[tid] = count;
@@ -1784,94 +1778,36 @@ static void rt_tbe_bwd_row_count_worker(void *vctx, int tid, int nthreads) {
  * accumulation and sparse RowWiseAdagrad with zero shared writes. */
 static void rt_tbe_bwd_row_worker(void *vctx, int tid, int nthreads) {
     (void)nthreads;
-    RtTbeBwdRowCtx *c = (RtTbeBwdRowCtx *)vctx;
+    RtTbeBwdCtx *c = (RtTbeBwdCtx *)vctx;
     if (c->thr_nnz[tid] <= 0) {
         c->thr_active[tid] = 0;
         return;
     }
     RtTbeThreadArena *sc = &c->thr_arenas[tid];
     size_t ht_cap = c->thr_ht_cap[tid];
-    size_t ht_mask = ht_cap - 1;
-    int64_t *ht_keys = sc->ht_keys;
-    int64_t *ht_vals = sc->ht_vals;
-    int64_t *active_rows = sc->active_rows;
-    float *active_grads = sc->active_grads;
-    memset(ht_keys, 0xFF, ht_cap * sizeof(int64_t));
-
-    int nt = c->nt;
-    int shift = c->shift;
-    int64_t B = c->B, T = c->T, D = c->D;
+    (void)w7_tbe_ht_clear((uint8_t *)sc->ht_keys, (int64_t)(ht_cap * sizeof(int64_t)), (int64_t)ht_cap);
+    RT_W7_TBE_UNPOISON(sc->ht_keys, ht_cap * sizeof(int64_t));
     int64_t n_act = 0;
-    const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
-    const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
-
-    for (int64_t t = 0; t < T; ++t) {
-        int64_t row_base = rt_read_idx_elem(c->row_offs, t);
-        for (int64_t b = 0; b < B; ++b) {
-            int64_t tb_idx = t * B + b;
-            int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
-            int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
-            if (s0 >= s1) continue;
-            const float *gsrc = c->dout_p + (b * T + t) * D;
-            float inv_cnt = (c->mode == 1) ? (1.0f / (float)(s1 - s0)) : 1.0f;
-            for (int64_t k = s0; k < s1; ++k) {
-                int64_t grow = row_base + rt_tbe_idx_at(idx64, idx32, k);
-                if (rt_tbe_row_owner(grow, nt, shift) != tid) continue;
-                size_t h = (size_t)rt_tbe_hash_row(grow) & ht_mask;
-                int64_t slot_id = -1;
-                bool is_new = false;
-                for (;;) {
-                    int64_t key = ht_keys[h];
-                    if (key == grow) {
-                        slot_id = ht_vals[h];
-                        break;
-                    }
-                    if (key == -1) {
-                        slot_id = n_act++;
-                        ht_keys[h] = grow;
-                        ht_vals[h] = slot_id;
-                        active_rows[slot_id] = grow;
-                        is_new = true;
-                        break;
-                    }
-                    h = (h + 1) & ht_mask;
-                }
-                float scale = c->psw_p ? (c->psw_p[k] * inv_cnt) : inv_cnt;
-                if (is_new) rt_tbe_init_grad(active_grads + slot_id * D, gsrc, D, scale);
-                else rt_tbe_accum_grad(active_grads + slot_id * D, gsrc, D, scale);
-            }
+    for (int64_t t = 0; t < c->T; ++t) {
+        n_act = rt_tbe_bwd_dedup_table_bags(c->row_offs, c->indices, c->bag_offs, c->dout_p,
+                                            c->psw_p, sc, ht_cap, t, c->B, c->T, c->D,
+                                            c->mode, n_act, true, c->nt, c->shift, tid);
+        if (n_act < 0) {
+            atomic_store_explicit(&c->dedup_err, true, memory_order_relaxed);
+            c->thr_active[tid] = 0;
+            return;
         }
     }
-
-    const int pf = c->pf_dist;
-    const size_t w_elem_sz = (c->w_dtype == DT_F32) ? 4u : 2u;
-    const int64_t w_row_bytes = D * (int64_t)w_elem_sz;
-    uint8_t *w_bytes = (uint8_t *)c->w_out;
-    if (pf > 0) {
-        int64_t pf_lim = (pf < n_act) ? pf : n_act;
-        for (int64_t up = 0; up < pf_lim; ++up) {
-            int64_t pf_row = active_rows[up];
-            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
-            rt_tbe_prefetch_t0(c->acc_out + pf_row);
-        }
-    }
-    for (int64_t u = 0; u < n_act; ++u) {
-        if (pf > 0 && u + pf < n_act) {
-            int64_t pf_row = active_rows[u + pf];
-            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
-            rt_tbe_prefetch_t0(c->acc_out + pf_row);
-        }
-        int64_t row = active_rows[u];
-        rt_tbe_adagrad_update_row_ex(c->w_out, c->w_dtype, row, &c->acc_out[row],
-                                     active_grads + u * D, sc->wf32, D,
-                                     c->lrf, c->epsf, c->wdf, c->inv_d,
-                                     c->sr_mode, c->sr_k0, c->sr_k1);
+    if (n_act > 0) {
+        rt_tbe_bwd_apply_updates(c->w_out, c->w_dtype, c->acc_out, sc->active_rows, sc->active_grads,
+                                 sc->wf32, n_act, c->D, c->lrf, c->epsf, c->wdf, c->inv_d,
+                                 c->sr_mode, c->sr_k0, c->sr_k1, c->pf_dist);
     }
     c->thr_active[tid] = n_act;
 }
 
 static void rt_tbe_bwd_row_count_worker_guarded(void *vctx, int tid, int nthreads) {
-    RtTbeBwdRowCtx *c = (RtTbeBwdRowCtx *)vctx;
+    RtTbeBwdCtx *c = (RtTbeBwdCtx *)vctx;
     RT_SIGBUS_TRY_BEGIN()
         rt_tbe_bwd_row_count_worker(vctx, tid, nthreads);
     RT_SIGBUS_CATCH()
@@ -1880,7 +1816,7 @@ static void rt_tbe_bwd_row_count_worker_guarded(void *vctx, int tid, int nthread
 }
 
 static void rt_tbe_bwd_row_worker_guarded(void *vctx, int tid, int nthreads) {
-    RtTbeBwdRowCtx *c = (RtTbeBwdRowCtx *)vctx;
+    RtTbeBwdCtx *c = (RtTbeBwdCtx *)vctx;
     RT_SIGBUS_TRY_BEGIN()
         rt_tbe_bwd_row_worker(vctx, tid, nthreads);
     RT_SIGBUS_CATCH()
@@ -1888,69 +1824,23 @@ static void rt_tbe_bwd_row_worker_guarded(void *vctx, int tid, int nthreads) {
     RT_SIGBUS_TRY_END()
 }
 
-typedef struct {
-    const RtSlot *row_offs;
-    const RtSlot *indices;
-    const RtSlot *bag_offs;
-    const float *dout_p;
-    const float *psw_p;
-    int64_t *ht_keys;
-    int64_t *ht_vals;
-    int64_t *active_rows;
-    float *active_grads;
-    size_t ht_mask;
-    int64_t B;
-    int64_t T;
-    int64_t D;
-    int mode;
-    int64_t out_n_active;
-} RtTbeBwdSeqAccumCtx;
-
-static void rt_tbe_bwd_seq_accum_run(RtTbeBwdSeqAccumCtx *c) {
-    const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
-    const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
-    int64_t B = c->B, T = c->T, D = c->D;
-    int64_t n_active = 0;
-    for (int64_t t = 0; t < T; ++t) {
-        int64_t row_base = rt_read_idx_elem(c->row_offs, t);
-        for (int64_t b = 0; b < B; ++b) {
-            int64_t tb_idx = t * B + b;
-            int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
-            int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
-            if (s0 >= s1) continue;
-            const float *gsrc = c->dout_p + (b * T + t) * D;
-            float inv_cnt = (c->mode == 1) ? (1.0f / (float)(s1 - s0)) : 1.0f;
-            for (int64_t k = s0; k < s1; ++k) {
-                int64_t grow = row_base + rt_tbe_idx_at(idx64, idx32, k);
-                size_t h = (size_t)rt_tbe_hash_row(grow) & c->ht_mask;
-                int64_t slot_id = -1;
-                bool is_new = false;
-                for (;;) {
-                    int64_t key = c->ht_keys[h];
-                    if (key == grow) {
-                        slot_id = c->ht_vals[h];
-                        break;
-                    }
-                    if (key == -1) {
-                        slot_id = n_active++;
-                        c->ht_keys[h] = grow;
-                        c->ht_vals[h] = slot_id;
-                        c->active_rows[slot_id] = grow;
-                        is_new = true;
-                        break;
-                    }
-                    h = (h + 1) & c->ht_mask;
-                }
-                float scale = c->psw_p ? (c->psw_p[k] * inv_cnt) : inv_cnt;
-                if (is_new) rt_tbe_init_grad(c->active_grads + slot_id * D, gsrc, D, scale);
-                else rt_tbe_accum_grad(c->active_grads + slot_id * D, gsrc, D, scale);
-            }
+static void rt_tbe_bwd_seq_accum_run(RtTbeBwdCtx *c) {
+    RtTbeThreadArena *sc = &c->thr_arenas[0];
+    int64_t n_act = 0;
+    for (int64_t t = 0; t < c->T; ++t) {
+        n_act = rt_tbe_bwd_dedup_table_bags(c->row_offs, c->indices, c->bag_offs, c->dout_p,
+                                            c->psw_p, sc, c->thr_ht_cap[0], t, c->B, c->T, c->D,
+                                            c->mode, n_act, false, 1, 0, 0);
+        if (n_act < 0) {
+            atomic_store_explicit(&c->dedup_err, true, memory_order_relaxed);
+            c->thr_active[0] = 0;
+            return;
         }
     }
-    c->out_n_active = n_active;
+    c->thr_active[0] = n_act;
 }
 
-static bool rt_tbe_bwd_seq_accum_guarded(RtTbeBwdSeqAccumCtx *c) {
+static bool rt_tbe_bwd_seq_accum_guarded(RtTbeBwdCtx *c) {
     volatile bool ok = false;
     RT_SIGBUS_TRY_BEGIN()
         rt_tbe_bwd_seq_accum_run(c);
@@ -1961,55 +1851,13 @@ static bool rt_tbe_bwd_seq_accum_guarded(RtTbeBwdSeqAccumCtx *c) {
     return ok;
 }
 
-typedef struct {
-    void *w_out;
-    RtDtype w_dtype;
-    float *acc_out;
-    const int64_t *active_rows;
-    const float *active_grads;
-    float *wf32;
-    int64_t n_active;
-    int64_t D;
-    float lrf;
-    float epsf;
-    float wdf;
-    float inv_d;
-    int sr_mode;
-    uint32_t sr_k0;
-    uint32_t sr_k1;
-    int pf_dist;
-} RtTbeBwdSeqUpdateCtx;
-
-static void rt_tbe_bwd_seq_update_run(const RtTbeBwdSeqUpdateCtx *c) {
-    const size_t w_elem_sz = (c->w_dtype == DT_F32) ? 4u : 2u;
-    const int64_t w_row_bytes = c->D * (int64_t)w_elem_sz;
-    uint8_t *w_bytes = (uint8_t *)c->w_out;
-    if (c->pf_dist > 0) {
-        int64_t pf_lim = (c->pf_dist < c->n_active) ? c->pf_dist : c->n_active;
-        for (int64_t up = 0; up < pf_lim; ++up) {
-            int64_t pf_row = c->active_rows[up];
-            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
-            rt_tbe_prefetch_t0(c->acc_out + pf_row);
-        }
-    }
-    for (int64_t u = 0; u < c->n_active; ++u) {
-        if (c->pf_dist > 0 && u + c->pf_dist < c->n_active) {
-            int64_t pf_row = c->active_rows[u + c->pf_dist];
-            rt_tbe_prefetch_row(w_bytes + pf_row * w_row_bytes, w_row_bytes);
-            rt_tbe_prefetch_t0(c->acc_out + pf_row);
-        }
-        int64_t row = c->active_rows[u];
-        rt_tbe_adagrad_update_row_ex(c->w_out, c->w_dtype, row, &c->acc_out[row],
-                                     c->active_grads + u * c->D, c->wf32, c->D,
-                                     c->lrf, c->epsf, c->wdf, c->inv_d,
-                                     c->sr_mode, c->sr_k0, c->sr_k1);
-    }
-}
-
-static bool rt_tbe_bwd_seq_update_guarded(const RtTbeBwdSeqUpdateCtx *c) {
+static bool rt_tbe_bwd_seq_update_guarded(const RtTbeBwdCtx *c, int64_t n_act) {
     volatile bool ok = false;
     RT_SIGBUS_TRY_BEGIN()
-        rt_tbe_bwd_seq_update_run(c);
+        rt_tbe_bwd_apply_updates(c->w_out, c->w_dtype, c->acc_out, c->thr_arenas[0].active_rows,
+                                 c->thr_arenas[0].active_grads, c->thr_arenas[0].wf32, n_act,
+                                 c->D, c->lrf, c->epsf, c->wdf, c->inv_d,
+                                 c->sr_mode, c->sr_k0, c->sr_k1, c->pf_dist);
         ok = true;
     RT_SIGBUS_CATCH()
         ok = false;
@@ -2017,40 +1865,11 @@ static bool rt_tbe_bwd_seq_update_guarded(const RtTbeBwdSeqUpdateCtx *c) {
     return ok;
 }
 
-/* Sorts non-empty table indices by descending nnz_t using in-place heapsort
- * so greedy min-load thread assignment balances skewed tables cleanly. */
-static void rt_tbe_sort_tables_desc(int64_t *order, const int64_t *nnz_by_t, int64_t n) {
-    for (int64_t i = n / 2 - 1; i >= 0; --i) {
-        int64_t root = i;
-        while (root * 2 + 1 < n) {
-            int64_t child = root * 2 + 1;
-            if (child + 1 < n && nnz_by_t[order[child + 1]] < nnz_by_t[order[child]]) {
-                child++;
-            }
-            if (nnz_by_t[order[root]] <= nnz_by_t[order[child]]) break;
-            int64_t tmp = order[root];
-            order[root] = order[child];
-            order[child] = tmp;
-            root = child;
-        }
-    }
-    for (int64_t end = n - 1; end > 0; --end) {
-        int64_t tmp = order[0];
-        order[0] = order[end];
-        order[end] = tmp;
-        int64_t root = 0;
-        while (root * 2 + 1 < end) {
-            int64_t child = root * 2 + 1;
-            if (child + 1 < end && nnz_by_t[order[child + 1]] < nnz_by_t[order[child]]) {
-                child++;
-            }
-            if (nnz_by_t[order[root]] <= nnz_by_t[order[child]]) break;
-            int64_t sw = order[root];
-            order[root] = order[child];
-            order[child] = sw;
-            root = child;
-        }
-    }
+static inline bool rt_tbe_copy_slot_guarded(void *dst, const RtSlot *src) {
+    if (src->nbytes == 0) return true;
+    if (src->is_mmap) return rt_memcpy_sigbus_guarded(dst, src->host_ptr, src->nbytes);
+    memcpy(dst, src->host_ptr, src->nbytes);
+    return true;
 }
 
 static bool rt_tbe_bwd_prepare_outputs(RtState *st, RtSlot *weights, RtSlot *row_acc,
@@ -2070,31 +1889,13 @@ static bool rt_tbe_bwd_prepare_outputs(RtState *st, RtSlot *weights, RtSlot *row
         *out_w_h = 0;
         return rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
     }
-    if (weights->nbytes > 0) {
-        bool ok = weights->is_mmap
-            ? rt_memcpy_sigbus_guarded(st->slots[ws].host_ptr, weights->host_ptr, weights->nbytes)
-            : (memcpy(st->slots[ws].host_ptr, weights->host_ptr, weights->nbytes), true);
-        if (!ok) {
-            rt_free_slot_idx(st, as);
-            rt_free_slot_idx(st, ws);
-            *out_w_h = 0;
-            *out_acc_h = 0;
-            return TBE_ERR("ERR_IO",
-                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
-        }
-    }
-    if (row_acc->nbytes > 0) {
-        bool ok = row_acc->is_mmap
-            ? rt_memcpy_sigbus_guarded(st->slots[as].host_ptr, row_acc->host_ptr, row_acc->nbytes)
-            : (memcpy(st->slots[as].host_ptr, row_acc->host_ptr, row_acc->nbytes), true);
-        if (!ok) {
-            rt_free_slot_idx(st, as);
-            rt_free_slot_idx(st, ws);
-            *out_w_h = 0;
-            *out_acc_h = 0;
-            return TBE_ERR("ERR_IO",
-                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
-        }
+    if (!rt_tbe_copy_slot_guarded(st->slots[ws].host_ptr, weights) ||
+        !rt_tbe_copy_slot_guarded(st->slots[as].host_ptr, row_acc)) {
+        rt_free_slot_idx(st, as);
+        rt_free_slot_idx(st, ws);
+        *out_w_h = 0;
+        *out_acc_h = 0;
+        return TBE_ERR("ERR_IO", "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
     }
     *out_w_ptr = st->slots[ws].host_ptr;
     *out_acc_ptr = (float *)st->slots[as].host_ptr;
@@ -2114,6 +1915,35 @@ static void rt_tbe_bwd_cleanup_outputs(RtState *st, bool in_place,
     }
 }
 
+static bool rt_tbe_bwd_run_pool(RtState *st, RtSlot *weights, RtSlot *row_acc, RtTbeBwdCtx *ctx,
+                                int nt, void (*fn)(void *, int, int), bool has_mmap, bool in_place,
+                                uint64_t *out_w_h, uint64_t *out_acc_h, int64_t *out_active_rows,
+                                char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_tbe_bwd_prepare_outputs(st, weights, row_acc, in_place, out_w_h, out_acc_h,
+                                    &ctx->w_out, &ctx->acc_out, errcode, errbuf, errsz)) {
+        return false;
+    }
+    rt_pool_run(&st->pool, nt, fn, ctx);
+    if (has_mmap && atomic_load_explicit(&ctx->sigbus_hit, memory_order_relaxed)) {
+        rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
+        return TBE_ERR("ERR_IO", "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
+    }
+    if (atomic_load_explicit(&ctx->dedup_err, memory_order_relaxed)) {
+        rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
+        return TBE_ERR("ERR_INTERNAL", "TBE_BWD_ADAGRAD active-row dedup failed");
+    }
+    int64_t total_active = 0;
+    for (int r = 0; r < nt; ++r) total_active += ctx->thr_active[r];
+    if (out_active_rows) *out_active_rows = total_active;
+    return true;
+}
+
+static inline void rt_tbe_fill_span(W7TbeSpan *sp, const RtSlot *s) {
+    sp->slot_ptr = (uint64_t)(uintptr_t)s;
+    sp->data_ptr = s ? (uint64_t)(uintptr_t)s->host_ptr : 0u;
+    sp->nbytes = s ? (uint64_t)s->nbytes : 0u;
+}
+
 /* Extended sparse O(nnz) parallel deterministic TBE backward + RowWiseAdagrad update.
  * Supports f32/bf16/f16 weights, f32 row_acc, optional Philox stochastic rounding (sr_mode=1),
  * backward prefetching, and grow-only per-thread scratch arena reuse.
@@ -2130,35 +1960,54 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                                      uint64_t *out_w_h, uint64_t *out_acc_h,
                                      int64_t *out_active_rows,
                                      char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (weights && weights->is_cuda) || (row_acc && row_acc->is_cuda) ||
-        (dout && dout->is_cuda)) {
-        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_BWD_ADAGRAD not supported on CUDA backend");
-    }
-    if (!weights || !row_acc || !dout ||
-        !rt_tbe_is_weight_dtype(weights->dtype) || row_acc->dtype != DT_F32 || dout->dtype != DT_F32 ||
-        D <= 0 || (mode != 0 && mode != 1) || (sr_mode != 0 && sr_mode != 1) ||
-        !isfinite(lr) || lr < 0.0 || lr > FLT_MAX ||
-        !isfinite(eps) || eps <= 0.0 || eps > FLT_MAX ||
-        !isfinite(wd) || wd < 0.0 || wd > FLT_MAX) {
-        return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_BWD_ADAGRAD args");
-    }
-    if (in_place && (rt_slot_is_readonly(weights) || rt_slot_is_readonly(row_acc))) {
-        return TBE_ERR("ERR_INVALID_ARG",
-                         "TBE_BWD_ADAGRAD in_place rejected on read-only mmap table");
-    }
+    static const char *const k_pre_msgs[6] = {
+        NULL,
+        "CPU TBE_BWD_ADAGRAD not supported on CUDA backend",
+        "invalid TBE_BWD_ADAGRAD args",
+        "TBE_BWD_ADAGRAD in_place rejected on read-only mmap table",
+        "invalid narrowed TBE_BWD_ADAGRAD args",
+        "TBE_BWD_ADAGRAD in_place handles must not alias"
+    };
+    W7TbeBwdMeta bm;
+    memset(&bm, 0, sizeof(bm));
+    bm.flags = (st->is_cuda ? 1 : 0) | (weights ? 2 : 0) | ((weights && weights->is_cuda) ? 4 : 0) |
+               ((weights && rt_slot_is_readonly(weights)) ? 8 : 0) | (row_acc ? 16 : 0) |
+               ((row_acc && row_acc->is_cuda) ? 32 : 0) | ((row_acc && rt_slot_is_readonly(row_acc)) ? 64 : 0) |
+               (dout ? 128 : 0) | ((dout && dout->is_cuda) ? 256 : 0) | (in_place ? 512 : 0) | (psw ? 1024 : 0);
+    bm.w_dt = weights ? (int64_t)weights->dtype : -1;
+    bm.acc_dt = row_acc ? (int64_t)row_acc->dtype : -1;
+    bm.dout_dt = dout ? (int64_t)dout->dtype : -1;
+    bm.w_numel = weights ? weights->numel : 0;
+    bm.acc_numel = row_acc ? row_acc->numel : 0;
+    bm.dout_numel = dout ? dout->numel : 0;
+    bm.nb = B;
+    bm.ntbl = T;
+    bm.dim = D;
+    bm.mode = mode;
+    bm.sr_mode = sr_mode;
+    memcpy(&bm.lr_f64, &lr, 8);
+    memcpy(&bm.eps_f64, &eps, 8);
+    memcpy(&bm.wd_f64, &wd, 8);
+    W7TbeSpan spans[7];
+    rt_tbe_fill_span(&spans[0], weights);
+    rt_tbe_fill_span(&spans[1], row_acc);
+    rt_tbe_fill_span(&spans[2], dout);
+    rt_tbe_fill_span(&spans[3], row_offs);
+    rt_tbe_fill_span(&spans[4], indices);
+    rt_tbe_fill_span(&spans[5], bag_offs);
+    rt_tbe_fill_span(&spans[6], psw);
+    int64_t pre = w7_tbe_bwd_validate_pre((const uint8_t *)&bm, (int64_t)sizeof(bm),
+                                          (const uint8_t *)spans, (int64_t)sizeof(spans));
+    if (pre != 0) return TBE_ERR("ERR_INVALID_ARG", (pre >= 1 && pre <= 5) ? k_pre_msgs[pre] : k_pre_msgs[2]);
+
     /* Check the values the f32 update will actually use, before even the
-     * empty-CSR fast path. A positive f64 epsilon can narrow to zero. */
+     * empty-CSR fast path. A positive f64 epsilon can narrow to zero;
+     * w7_tbe_bwd_validate_pre validated f64 bits first so out-of-range
+     * doubles (e.g. 1e300) cannot trap FE_OVERFLOW / FE_INVALID here. */
     float lrf = (float)lr, epsf = (float)eps, wdf = (float)wd;
     if (!isfinite(lrf) || lrf < 0.0f || !isfinite(epsf) || epsf <= 0.0f ||
         !isfinite(wdf) || wdf < 0.0f) {
-        return TBE_ERR("ERR_INVALID_ARG", "invalid narrowed TBE_BWD_ADAGRAD args");
-    }
-    if (in_place && (rt_slots_overlap(weights, row_acc) || rt_slots_overlap(weights, dout) ||
-                     rt_slots_overlap(row_acc, dout) || rt_slots_overlap(row_offs, weights) ||
-                     rt_slots_overlap(row_offs, row_acc) || rt_slots_overlap(indices, weights) ||
-                     rt_slots_overlap(indices, row_acc) || rt_slots_overlap(bag_offs, weights) ||
-                     rt_slots_overlap(bag_offs, row_acc))) {
-        return TBE_ERR("ERR_INVALID_ARG", "TBE_BWD_ADAGRAD in_place handles must not alias");
+        return TBE_ERR("ERR_INVALID_ARG", k_pre_msgs[4]);
     }
 
     int64_t total_rows = 0, active_nnz = 0;
@@ -2166,14 +2015,12 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
                              &total_rows, &active_nnz, errcode, errbuf, errsz)) {
         return false;
     }
-
-    int64_t w_needed = 0, tb = 0, dout_needed = 0;
-    if (__builtin_mul_overflow(total_rows, D, &w_needed) ||
-        weights->numel < w_needed ||
-        row_acc->numel < total_rows ||
-        __builtin_mul_overflow(B, T, &tb) ||
-        __builtin_mul_overflow(tb, D, &dout_needed) ||
-        dout->numel < dout_needed) {
+    bm.total_rows = total_rows;
+    bm.active_nnz = active_nnz;
+    W7TbeBwdPostOut post = {0};
+    if (w7_tbe_bwd_validate_post((const uint8_t *)&bm, (int64_t)sizeof(bm),
+                                 (const uint8_t *)spans, (int64_t)sizeof(spans),
+                                 (uint8_t *)&post, (int64_t)sizeof(post)) != 0) {
         return TBE_ERR("ERR_RANGE", "TBE_BWD_ADAGRAD tensor size mismatch");
     }
 
@@ -2188,18 +2035,10 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
     }
 
     RtTbeScratch *sc = rt_tbe_scratch_get(st);
-    if (!sc) {
-        return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD scratch arena OOM");
-    }
+    if (!sc) return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD scratch arena OOM");
 
-    float inv_d = 1.0f / (float)D;
-    const float *dout_p = (const float *)dout->host_ptr;
-    const float *psw_p = psw ? (const float *)psw->host_ptr : NULL;
     uint32_t sr_k0 = 0, sr_k1 = 0;
-    if (sr_mode == 1 && weights->dtype != DT_F32) {
-        rt_tbe_sr_step_key(sr_seed, sr_step, &sr_k0, &sr_k1);
-    }
-    int pf_dist = rt_tbe_prefetch_distance(weights->nbytes);
+    if (sr_mode == 1 && weights->dtype != DT_F32) rt_tbe_sr_step_key(sr_seed, sr_step, &sr_k0, &sr_k1);
     size_t need_wf32 = (weights->dtype != DT_F32 && D > 256) ? (size_t)D : 0u;
 
     bool has_mmap = weights->is_mmap || row_acc->is_mmap || dout->is_mmap ||
@@ -2209,133 +2048,80 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
         return TBE_ERR("ERR_IO", "TBE_BWD_ADAGRAD failed to install SIGBUS guard");
     }
 
-    int64_t work_elems = 0;
-    if (__builtin_mul_overflow(active_nnz, D, &work_elems)) work_elems = INT64_MAX;
     /* In-place psw aliasing weights/row_acc must read all psw before any in-place
      * update, so route to sequential Path C (zero races, exact base semantics). */
-    bool psw_aliases_out = in_place && psw && (rt_slots_overlap(psw, weights) || rt_slots_overlap(psw, row_acc));
-    int max_nt = psw_aliases_out ? 1 : rt_tbe_choose_threads(st, work_elems, active_nnz, 8192, 64);
+    int max_nt = post.psw_aliases_out ? 1 : rt_tbe_choose_threads(st, post.work_elems, active_nnz, 8192, 64);
+
+    RtTbeBwdCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.row_offs = row_offs;
+    ctx.indices = indices;
+    ctx.bag_offs = bag_offs;
+    ctx.dout_p = (const float *)dout->host_ptr;
+    ctx.psw_p = psw ? (const float *)psw->host_ptr : NULL;
+    ctx.w_dtype = weights->dtype;
+    ctx.thr_arenas = sc->thr;
+    ctx.B = B;
+    ctx.T = T;
+    ctx.D = D;
+    ctx.lrf = lrf;
+    ctx.epsf = epsf;
+    ctx.wdf = wdf;
+    ctx.inv_d = 1.0f / (float)D;
+    ctx.mode = mode;
+    ctx.sr_mode = sr_mode;
+    ctx.sr_k0 = sr_k0;
+    ctx.sr_k1 = sr_k1;
+    ctx.pf_dist = rt_tbe_prefetch_distance(weights->nbytes);
+    atomic_init(&ctx.sigbus_hit, false);
+    atomic_init(&ctx.dedup_err, false);
 
     /* Fast path A: Per-table parallel execution when multiple balanced tables exist.
      * Distinct tables own strictly disjoint global row ranges [row_offs[t], row_offs[t+1]),
      * allowing all 3 passes (dedup, grad accumulation, Adagrad) to run lock-free in L2
      * in exact ascending (b, k) order per row. */
     if (max_nt > 1 && T >= 2) {
-        int64_t non_empty = 0, max_t_nnz = 0;
-        for (int64_t t = 0; t < T; ++t) {
-            int64_t nnz_t = rt_read_idx_elem(bag_offs, (t + 1) * B) - rt_read_idx_elem(bag_offs, t * B);
-            if (nnz_t > 0) {
-                non_empty++;
-                if (nnz_t > max_t_nnz) max_t_nnz = nnz_t;
-            }
-        }
+        int64_t ne_mx[2] = {0, 0};
+        (void)w7_tbe_bwd_count_nonempty((const uint8_t *)bag_offs->host_ptr, (int64_t)bag_offs->nbytes,
+                                        bag_offs->dtype == DT_I64 ? 1 : 0, B, T, (uint8_t *)ne_mx, 16);
+        int64_t non_empty = ne_mx[0], max_t_nnz = ne_mx[1];
         if (non_empty >= 2 && (non_empty >= max_nt || max_t_nnz <= active_nnz / 2)) {
             int nt = ((int64_t)max_nt < non_empty) ? max_nt : (int)non_empty;
             if (!rt_tbe_scratch_ensure_tables(sc, (size_t)T)) {
                 return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD table schedule OOM");
             }
-            int64_t *nnz_by_t = sc->nnz_by_t;
-            int64_t *cap_by_t = sc->cap_by_t;
-            int64_t *order = sc->order;
-            int *owner_by_ord = sc->owner_by_ord;
-            int64_t *thr_tables = sc->thr_tables;
-
-            int64_t oi = 0;
-            for (int64_t t = 0; t < T; ++t) {
-                int64_t nnz_t = rt_read_idx_elem(bag_offs, (t + 1) * B) - rt_read_idx_elem(bag_offs, t * B);
-                int64_t local_v = rt_read_idx_elem(row_offs, t + 1) - rt_read_idx_elem(row_offs, t);
-                nnz_by_t[t] = nnz_t;
-                cap_by_t[t] = (nnz_t < local_v) ? nnz_t : local_v;
-                if (nnz_t > 0) order[oi++] = t;
+            int64_t i64_bytes = (int64_t)(sc->t_cap * sizeof(int64_t));
+            int64_t int_bytes = (int64_t)(sc->t_cap * sizeof(int));
+            W7TbeTableSched sched;
+            memset(&sched, 0, sizeof(sched));
+            int64_t dt_flags = (row_offs->dtype == DT_I64 ? 1 : 0) | (bag_offs->dtype == DT_I64 ? 2 : 0);
+            if (w7_tbe_bwd_fill_tables(
+                    (const uint8_t *)row_offs->host_ptr, (int64_t)row_offs->nbytes,
+                    (const uint8_t *)bag_offs->host_ptr, (int64_t)bag_offs->nbytes,
+                    dt_flags, B, T, (uint8_t *)sc->nnz_by_t, i64_bytes, (uint8_t *)sc->cap_by_t, i64_bytes,
+                    (uint8_t *)sc->order, i64_bytes) != non_empty ||
+                w7_tbe_bwd_assign_tables((const uint8_t *)sc->nnz_by_t, i64_bytes,
+                                         (const uint8_t *)sc->cap_by_t, i64_bytes,
+                                         (uint8_t *)sc->order, i64_bytes, non_empty, D, nt,
+                                         (uint8_t *)sc->owner_by_ord, int_bytes,
+                                         (uint8_t *)sc->thr_tables, i64_bytes,
+                                         (uint8_t *)&sched, (int64_t)sizeof(sched)) != 0) {
+                return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD per-thread scratch OOM");
             }
-            rt_tbe_sort_tables_desc(order, nnz_by_t, non_empty);
-
-            int64_t thr_load[RT_POOL_MAX_THREADS] = {0};
-            int64_t thr_cnt[RT_POOL_MAX_THREADS] = {0};
-            int64_t thr_max_cap[RT_POOL_MAX_THREADS] = {0};
-            for (int64_t i = 0; i < non_empty; ++i) {
-                int64_t t = order[i];
-                int best = 0;
-                for (int r = 1; r < nt; ++r) {
-                    if (thr_load[r] < thr_load[best]) best = r;
-                }
-                owner_by_ord[i] = best;
-                thr_load[best] += nnz_by_t[t];
-                thr_cnt[best]++;
-                if (cap_by_t[t] > thr_max_cap[best]) thr_max_cap[best] = cap_by_t[t];
-            }
-
-            RtTbeBwdTableCtx tctx;
-            memset(&tctx, 0, sizeof(tctx));
-            tctx.row_offs = row_offs;
-            tctx.indices = indices;
-            tctx.bag_offs = bag_offs;
-            tctx.dout_p = dout_p;
-            tctx.psw_p = psw_p;
-            tctx.w_dtype = weights->dtype;
-            tctx.thr_tables = thr_tables;
-            tctx.thr_arenas = sc->thr;
-            tctx.B = B;
-            tctx.T = T;
-            tctx.D = D;
-            tctx.lrf = lrf;
-            tctx.epsf = epsf;
-            tctx.wdf = wdf;
-            tctx.inv_d = inv_d;
-            tctx.mode = mode;
-            tctx.sr_mode = sr_mode;
-            tctx.sr_k0 = sr_k0;
-            tctx.sr_k1 = sr_k1;
-            tctx.pf_dist = pf_dist;
-
-            int64_t thr_cur[RT_POOL_MAX_THREADS];
-            tctx.thr_tbl_off[0] = 0;
+            RT_W7_TBE_UNPOISON(sc->thr_tables, (size_t)non_empty * sizeof(int64_t));
+            RT_W7_TBE_UNPOISON(&sched, sizeof(sched));
+            ctx.thr_tables = sc->thr_tables;
+            memcpy(ctx.thr_tbl_off, sched.off, (size_t)(nt + 1) * sizeof(int64_t));
             for (int r = 0; r < nt; ++r) {
-                thr_cur[r] = tctx.thr_tbl_off[r];
-                tctx.thr_tbl_off[r + 1] = tctx.thr_tbl_off[r] + thr_cnt[r];
-            }
-            for (int64_t i = 0; i < non_empty; ++i) {
-                int r = owner_by_ord[i];
-                thr_tables[thr_cur[r]++] = order[i];
-            }
-
-            /* Ensure per-thread scratch in the grow-only arena before mutating outputs. */
-            for (int r = 0; r < nt; ++r) {
-                size_t min_cap = 0, grad_elems = 0;
-                if (__builtin_mul_overflow((size_t)thr_max_cap[r], (size_t)2, &min_cap) ||
-                    min_cap > (size_t)(1ULL << 30) ||
-                    __builtin_mul_overflow((size_t)thr_max_cap[r], (size_t)D, &grad_elems)) {
-                    return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD per-thread scratch OOM");
-                }
-                size_t ht_cap = 16;
-                while (ht_cap < min_cap) ht_cap <<= 1;
-                if (!rt_tbe_thread_arena_ensure(&sc->thr[r], ht_cap,
-                                                (size_t)thr_max_cap[r], grad_elems, need_wf32)) {
+                if (!rt_tbe_thread_arena_ensure(&sc->thr[r], (size_t)sched.ht[r],
+                                                (size_t)sched.cap[r], (size_t)sched.grad[r], need_wf32)) {
                     return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD per-thread scratch OOM");
                 }
             }
-
-            if (!rt_tbe_bwd_prepare_outputs(st, weights, row_acc, in_place, out_w_h, out_acc_h,
-                                            &tctx.w_out, &tctx.acc_out, errcode, errbuf, errsz)) {
-                return false;
-            }
-            atomic_init(&tctx.sigbus_hit, false);
-
-            rt_pool_run(&st->pool, nt,
-                        has_mmap ? rt_tbe_bwd_table_worker_guarded : rt_tbe_bwd_table_worker,
-                        &tctx);
-            if (has_mmap && atomic_load_explicit(&tctx.sigbus_hit, memory_order_relaxed)) {
-                rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
-                return TBE_ERR("ERR_IO",
-                                 "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
-            }
-
-            int64_t total_active = 0;
-            for (int r = 0; r < nt; ++r) {
-                total_active += tctx.thr_active[r];
-            }
-            if (out_active_rows) *out_active_rows = total_active;
-            return true;
+            return rt_tbe_bwd_run_pool(st, weights, row_acc, &ctx, nt,
+                                       has_mmap ? rt_tbe_bwd_table_worker_guarded : rt_tbe_bwd_table_worker,
+                                       has_mmap, in_place, out_w_h, out_acc_h, out_active_rows,
+                                       errcode, errbuf, errsz);
         }
     }
 
@@ -2343,172 +2129,77 @@ static bool rt_op_tbe_bwd_adagrad_ex(RtState *st,
      * Every global row belongs to exactly one thread via (row >> shift) % nt, enabling
      * lock-free parallel Pass 1+2+3 with zero false sharing and exact sequential bag order. */
     if (max_nt > 1 && total_rows >= 2) {
-        int nt = ((int64_t)max_nt < total_rows) ? max_nt : (int)total_rows;
-        int shift = (total_rows >= (int64_t)nt * 32) ? 4 : 0;
-        int64_t n_blocks = ((total_rows - 1) >> shift) + 1;
-        int64_t max_blks = (n_blocks / (int64_t)nt) + ((n_blocks % (int64_t)nt) ? 1 : 0);
-        int64_t max_owned = total_rows;
-        int64_t scaled_owned = 0;
-        if (!__builtin_mul_overflow(max_blks, (int64_t)1 << shift, &scaled_owned) &&
-            scaled_owned < max_owned) {
-            max_owned = scaled_owned;
-        }
-
-        RtTbeBwdRowCtx rctx;
-        memset(&rctx, 0, sizeof(rctx));
-        rctx.row_offs = row_offs;
-        rctx.indices = indices;
-        rctx.bag_offs = bag_offs;
-        rctx.dout_p = dout_p;
-        rctx.psw_p = psw_p;
-        rctx.w_dtype = weights->dtype;
-        rctx.thr_arenas = sc->thr;
-        rctx.B = B;
-        rctx.T = T;
-        rctx.D = D;
-        rctx.lrf = lrf;
-        rctx.epsf = epsf;
-        rctx.wdf = wdf;
-        rctx.inv_d = inv_d;
-        rctx.mode = mode;
-        rctx.sr_mode = sr_mode;
-        rctx.sr_k0 = sr_k0;
-        rctx.sr_k1 = sr_k1;
-        rctx.pf_dist = pf_dist;
-        rctx.shift = shift;
-        rctx.nt = nt;
-        atomic_init(&rctx.sigbus_hit, false);
-
+        int64_t rplan[3] = {0, 0, 0};
+        (void)w7_tbe_bwd_plan_rows_pre(total_rows, max_nt, (uint8_t *)rplan, 24);
+        int nt = (int)rplan[0];
+        ctx.nt = nt;
+        ctx.shift = (int)rplan[1];
         rt_pool_run(&st->pool, nt,
-                    has_mmap ? rt_tbe_bwd_row_count_worker_guarded : rt_tbe_bwd_row_count_worker,
-                    &rctx);
-        if (has_mmap && atomic_load_explicit(&rctx.sigbus_hit, memory_order_relaxed)) {
-            return TBE_ERR("ERR_IO",
-                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
+                    has_mmap ? rt_tbe_bwd_row_count_worker_guarded : rt_tbe_bwd_row_count_worker, &ctx);
+        if (has_mmap && atomic_load_explicit(&ctx.sigbus_hit, memory_order_relaxed)) {
+            return TBE_ERR("ERR_IO", "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
         }
-
+        int64_t out_ht[RT_POOL_MAX_THREADS] = {0};
+        int64_t out_cap[RT_POOL_MAX_THREADS] = {0};
+        int64_t out_ge[RT_POOL_MAX_THREADS] = {0};
+        if (w7_tbe_bwd_plan_rows_post((const uint8_t *)ctx.thr_nnz, (int64_t)sizeof(ctx.thr_nnz),
+                                      nt, rplan[2], D, (uint8_t *)out_ht, (int64_t)sizeof(out_ht),
+                                      (uint8_t *)out_cap, (int64_t)sizeof(out_cap),
+                                      (uint8_t *)out_ge, (int64_t)sizeof(out_ge)) != 0) {
+            return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD row-partition scratch OOM");
+        }
         for (int r = 0; r < nt; ++r) {
-            int64_t cap_r = (rctx.thr_nnz[r] < max_owned) ? rctx.thr_nnz[r] : max_owned;
-            if (cap_r <= 0) continue;
-            size_t min_cap = 0, grad_elems = 0;
-            if (__builtin_mul_overflow((size_t)cap_r, (size_t)2, &min_cap) ||
-                min_cap > (size_t)(1ULL << 30) ||
-                __builtin_mul_overflow((size_t)cap_r, (size_t)D, &grad_elems)) {
-                return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD row-partition scratch OOM");
-            }
-            size_t ht_cap = 16;
-            while (ht_cap < min_cap) ht_cap <<= 1;
-            rctx.thr_ht_cap[r] = ht_cap;
-            if (!rt_tbe_thread_arena_ensure(&sc->thr[r], ht_cap,
-                                            (size_t)cap_r, grad_elems, need_wf32)) {
+            if (out_cap[r] <= 0) continue;
+            ctx.thr_ht_cap[r] = (size_t)out_ht[r];
+            if (!rt_tbe_thread_arena_ensure(&sc->thr[r], (size_t)out_ht[r],
+                                            (size_t)out_cap[r], (size_t)out_ge[r], need_wf32)) {
                 return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD row-partition scratch OOM");
             }
         }
-
-        if (!rt_tbe_bwd_prepare_outputs(st, weights, row_acc, in_place, out_w_h, out_acc_h,
-                                        &rctx.w_out, &rctx.acc_out, errcode, errbuf, errsz)) {
-            return false;
-        }
-
-        rt_pool_run(&st->pool, nt,
-                    has_mmap ? rt_tbe_bwd_row_worker_guarded : rt_tbe_bwd_row_worker,
-                    &rctx);
-        if (has_mmap && atomic_load_explicit(&rctx.sigbus_hit, memory_order_relaxed)) {
-            rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
-            return TBE_ERR("ERR_IO",
-                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
-        }
-
-        int64_t total_active = 0;
-        for (int r = 0; r < nt; ++r) {
-            total_active += rctx.thr_active[r];
-        }
-        if (out_active_rows) *out_active_rows = total_active;
-        return true;
+        return rt_tbe_bwd_run_pool(st, weights, row_acc, &ctx, nt,
+                                   has_mmap ? rt_tbe_bwd_row_worker_guarded : rt_tbe_bwd_row_worker,
+                                   has_mmap, in_place, out_w_h, out_acc_h, out_active_rows,
+                                   errcode, errbuf, errsz);
     }
 
     /* Path C: Sequential fused dedup + grad accumulation + RowWiseAdagrad for small batches
      * or in-place psw aliasing weights/row_acc. */
+    if (post.ht_cap_seq < 0 || post.grad_elems_seq < 0) return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD active nnz too large");
     int64_t cap_total = (active_nnz < total_rows) ? active_nnz : total_rows;
-    size_t ht_cap = 16;
-    size_t min_cap = 0, grad_elems = 0;
-    if (__builtin_mul_overflow((size_t)cap_total, (size_t)2, &min_cap) || min_cap > (size_t)(1ULL << 30) ||
-        __builtin_mul_overflow((size_t)cap_total, (size_t)D, &grad_elems)) {
-        return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD active nnz too large");
-    }
-    while (ht_cap < min_cap) ht_cap <<= 1;
-    size_t ht_mask = ht_cap - 1;
-
+    size_t ht_cap = (size_t)post.ht_cap_seq;
     RtTbeThreadArena *ta = &sc->thr[0];
-    if (!rt_tbe_thread_arena_ensure(ta, ht_cap, (size_t)cap_total, grad_elems, need_wf32)) {
+    if (!rt_tbe_thread_arena_ensure(ta, ht_cap, (size_t)cap_total, (size_t)post.grad_elems_seq, need_wf32)) {
         return TBE_ERR("ERR_OOM", "TBE_BWD_ADAGRAD scratch OOM");
     }
-    int64_t *ht_keys = ta->ht_keys;
-    int64_t *ht_vals = ta->ht_vals;
-    int64_t *active_rows = ta->active_rows;
-    float *active_grads = ta->active_grads;
-    memset(ht_keys, 0xFF, ht_cap * sizeof(int64_t));
-
-    RtTbeBwdSeqAccumCtx actx;
-    actx.row_offs = row_offs;
-    actx.indices = indices;
-    actx.bag_offs = bag_offs;
-    actx.dout_p = dout_p;
-    actx.psw_p = psw_p;
-    actx.ht_keys = ht_keys;
-    actx.ht_vals = ht_vals;
-    actx.active_rows = active_rows;
-    actx.active_grads = active_grads;
-    actx.ht_mask = ht_mask;
-    actx.B = B;
-    actx.T = T;
-    actx.D = D;
-    actx.mode = mode;
-    actx.out_n_active = 0;
+    (void)w7_tbe_ht_clear((uint8_t *)ta->ht_keys, (int64_t)(ht_cap * sizeof(int64_t)), (int64_t)ht_cap);
+    RT_W7_TBE_UNPOISON(ta->ht_keys, ht_cap * sizeof(int64_t));
+    ctx.thr_ht_cap[0] = ht_cap;
     if (has_mmap) {
-        if (!rt_tbe_bwd_seq_accum_guarded(&actx)) {
-            return TBE_ERR("ERR_IO",
-                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
+        if (!rt_tbe_bwd_seq_accum_guarded(&ctx)) {
+            return TBE_ERR("ERR_IO", "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated)");
         }
     } else {
-        rt_tbe_bwd_seq_accum_run(&actx);
+        rt_tbe_bwd_seq_accum_run(&ctx);
     }
-    int64_t n_active = actx.out_n_active;
+    if (atomic_load_explicit(&ctx.dedup_err, memory_order_relaxed)) {
+        return TBE_ERR("ERR_INTERNAL", "TBE_BWD_ADAGRAD active-row dedup failed");
+    }
+    int64_t n_active = ctx.thr_active[0];
 
-    void *w_out = NULL;
-    float *acc_out = NULL;
     if (!rt_tbe_bwd_prepare_outputs(st, weights, row_acc, in_place, out_w_h, out_acc_h,
-                                    &w_out, &acc_out, errcode, errbuf, errsz)) {
+                                    &ctx.w_out, &ctx.acc_out, errcode, errbuf, errsz)) {
         return false;
     }
-
-    RtTbeBwdSeqUpdateCtx uctx;
-    uctx.w_out = w_out;
-    uctx.w_dtype = weights->dtype;
-    uctx.acc_out = acc_out;
-    uctx.active_rows = active_rows;
-    uctx.active_grads = active_grads;
-    uctx.wf32 = ta->wf32;
-    uctx.n_active = n_active;
-    uctx.D = D;
-    uctx.lrf = lrf;
-    uctx.epsf = epsf;
-    uctx.wdf = wdf;
-    uctx.inv_d = inv_d;
-    uctx.sr_mode = sr_mode;
-    uctx.sr_k0 = sr_k0;
-    uctx.sr_k1 = sr_k1;
-    uctx.pf_dist = pf_dist;
     if (has_mmap) {
-        if (!rt_tbe_bwd_seq_update_guarded(&uctx)) {
+        if (!rt_tbe_bwd_seq_update_guarded(&ctx, n_active)) {
             rt_tbe_bwd_cleanup_outputs(st, in_place, out_w_h, out_acc_h);
-            return TBE_ERR("ERR_IO",
-                             "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
+            return TBE_ERR("ERR_IO", "TBE_BWD_ADAGRAD mmap I/O error (SIGBUS: backing file truncated or ENOSPC)");
         }
     } else {
-        rt_tbe_bwd_seq_update_run(&uctx);
+        rt_tbe_bwd_apply_updates(ctx.w_out, ctx.w_dtype, ctx.acc_out, ta->active_rows, ta->active_grads,
+                                 ta->wf32, n_active, D, lrf, epsf, wdf, ctx.inv_d,
+                                 sr_mode, sr_k0, sr_k1, ctx.pf_dist);
     }
-
     if (out_active_rows) *out_active_rows = n_active;
     return true;
 }
@@ -2567,8 +2258,8 @@ static bool rt_tbe_quant_check_finite(const float *wp, int64_t n) {
         }
     }
 #endif
-    for (; fi < n; ++fi) {
-        if (!isfinite(wp[fi])) return false;
+    if (fi < n) {
+        return w7_tbe_check_finite_f32((const uint8_t *)(wp + fi), (n - fi) * 4, n - fi) == 1;
     }
     return true;
 }
@@ -2603,9 +2294,9 @@ static inline float rt_tbe_quant_stored_scale(double exact, double qmax, float m
  * matching rt_tbe_quant_scalar bit-for-bit (including signed-zero bias tie-breaking). */
 static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
     const RtTbeQuantPackCtx *c = (const RtTbeQuantPackCtx *)vctx;
-    int64_t q = c->rows / nthreads, rem = c->rows % nthreads;
-    int64_t r0 = (int64_t)tid * q + ((int64_t)tid < rem ? (int64_t)tid : rem);
-    int64_t r1 = r0 + q + ((int64_t)tid < rem ? 1 : 0);
+    int64_t rng[2] = {0, 0};
+    (void)w7_tbe_partition_range(c->rows, tid, nthreads, (uint8_t *)rng, 16);
+    int64_t r0 = rng[0], r1 = rng[1];
     int64_t D = c->D, q_stride = c->q_stride;
     double qmax_d = c->qmax_d;
 
@@ -2721,11 +2412,11 @@ static void rt_tbe_quant_pack_worker(void *vctx, int tid, int nthreads) {
 
 /* Preserve the legacy integer parser while keeping the FP8 enum off the wire. */
 static inline bool rt_parse_tbe_quant_mode(const char *tok, int64_t *kind) {
-    if (rt_is_fp8(tok)) {
-        *kind = RT_TBE_FP8;
-        return true;
-    }
-    return rt_parse_i64(tok, kind) && (*kind == 4 || *kind == 8);
+    if (!tok) return false;
+    int64_t k = w7_tbe_parse_quant_mode((const uint8_t *)tok, (int64_t)strlen(tok));
+    if (k < 0) return false;
+    *kind = k;
+    return true;
 }
 
 /* Share the integer packer's scheduler and SIGBUS protection. */
@@ -2735,10 +2426,9 @@ static void rt_tbe_quant_pack_dispatch(void *vctx, int tid, int nthreads) {
         rt_tbe_quant_pack_worker(vctx, tid, nthreads);
         return;
     }
-    int64_t q = c->rows / nthreads, rem = c->rows % nthreads;
-    int64_t r0 = tid * q + (tid < rem ? tid : rem);
-    int64_t r1 = r0 + q + (tid < rem);
-    for (int64_t r = r0; r < r1; ++r)
+    int64_t rng[2] = {0, 0};
+    (void)w7_tbe_partition_range(c->rows, tid, nthreads, (uint8_t *)rng, 16);
+    for (int64_t r = rng[0]; r < rng[1]; ++r)
         rt_fp8_pack_row(c->wp + r * c->D, c->D, c->qp + r * c->D, c->pp + r);
 }
 
@@ -2774,20 +2464,15 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
                                  int64_t rows, int64_t D, int bits,
                                  uint64_t *out_q_h, uint64_t *out_p_h,
                                  char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (weights && weights->is_cuda)) {
-        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_QUANT_PACK not supported on CUDA backend");
-    }
-    if (!weights || weights->dtype != DT_F32 || rows < 0 || D <= 0 || !rt_tbe_quant_valid(bits)) {
-        return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_QUANT_PACK args");
-    }
-    int64_t w_needed = 0, q_stride = rt_tbe_quant_stride(bits, D);
-    int64_t q_numel = 0, p_numel = 0;
-    if (__builtin_mul_overflow(rows, D, &w_needed) ||
-        weights->numel < w_needed ||
-        __builtin_mul_overflow(rows, q_stride, &q_numel) ||
-        __builtin_mul_overflow(rows, rt_tbe_quant_params(bits), &p_numel)) {
-        return TBE_ERR("ERR_RANGE", "TBE_QUANT_PACK shape overflow or weights too small");
-    }
+    W7TbeQuantPlan pl = {0};
+    int64_t rc = w7_tbe_plan_quant_pack(st->is_cuda ? 1 : 0, weights ? 1 : 0,
+                                        (weights && weights->is_cuda) ? 1 : 0,
+                                        weights ? (int64_t)weights->dtype : -1,
+                                        weights ? weights->numel : 0, rows, D, bits,
+                                        (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (rc == 1) return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_QUANT_PACK not supported on CUDA backend");
+    if (rc == 2) return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_QUANT_PACK args");
+    if (rc != 0) return TBE_ERR("ERR_RANGE", "TBE_QUANT_PACK shape overflow or weights too small");
 
     /* Affine integer formats reject non-finites; FP8 has its own policy. */
     const float *wp = (const float *)weights->host_ptr;
@@ -2795,21 +2480,16 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
         return TBE_ERR("ERR_IO", "TBE_QUANT_PACK failed to install SIGBUS guard");
     }
     if (bits != RT_TBE_FP8 && weights->is_mmap) {
-        int fin = rt_tbe_quant_check_finite_guarded(wp, w_needed);
-        if (fin < 0) {
-            return TBE_ERR("ERR_IO",
-                             "TBE_QUANT_PACK mmap I/O error (SIGBUS: backing file truncated)");
-        }
-        if (fin == 0) {
-            return TBE_ERR("ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
-        }
-    } else if (bits != RT_TBE_FP8 && !rt_tbe_quant_check_finite(wp, w_needed)) {
+        int fin = rt_tbe_quant_check_finite_guarded(wp, pl.out_numel);
+        if (fin < 0) return TBE_ERR("ERR_IO", "TBE_QUANT_PACK mmap I/O error (SIGBUS: backing file truncated)");
+        if (fin == 0) return TBE_ERR("ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
+    } else if (bits != RT_TBE_FP8 && !rt_tbe_quant_check_finite(wp, pl.out_numel)) {
         return TBE_ERR("ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
     }
 
-    int qslot = rt_alloc_slot_ex(st, DT_U8, q_numel, false, out_q_h, errbuf, errsz);
+    int qslot = rt_alloc_slot_ex(st, DT_U8, pl.q_or_w_needed, false, out_q_h, errbuf, errsz);
     if (qslot < 0) return rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
-    int pslot = rt_alloc_slot_ex(st, DT_F32, p_numel, false, out_p_h, errbuf, errsz);
+    int pslot = rt_alloc_slot_ex(st, DT_F32, pl.p_needed, false, out_p_h, errbuf, errsz);
     if (pslot < 0) {
         rt_free_slot_idx(st, qslot);
         *out_q_h = 0;
@@ -2817,18 +2497,13 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
     }
     if (rows == 0) return true;
 
-    RtTbeQuantPackCtx pctx;
-    pctx.wp = wp;
-    pctx.qp = (uint8_t *)st->slots[qslot].host_ptr;
-    pctx.pp = (float *)st->slots[pslot].host_ptr;
-    pctx.rows = rows;
-    pctx.D = D;
-    pctx.q_stride = q_stride;
-    pctx.bits = bits;
-    pctx.qmax_d = (bits == 8) ? 255.0 : 15.0;
+    RtTbeQuantPackCtx pctx = {
+        wp, (uint8_t *)st->slots[qslot].host_ptr, (float *)st->slots[pslot].host_ptr,
+        rows, D, pl.q_stride, bits, (bits == 8) ? 255.0 : 15.0, false
+    };
     atomic_init(&pctx.sigbus_hit, false);
 
-    int nt = rt_tbe_choose_threads(st, w_needed, rows, 65536, 16);
+    int nt = rt_tbe_choose_threads(st, pl.work_elems, rows, 65536, 16);
     rt_pool_run(&st->pool, nt,
                 weights->is_mmap ? rt_tbe_quant_pack_worker_guarded : rt_tbe_quant_pack_dispatch,
                 &pctx);
@@ -2837,8 +2512,7 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
         rt_free_slot_idx(st, qslot);
         *out_q_h = 0;
         *out_p_h = 0;
-        return TBE_ERR("ERR_IO",
-                         "TBE_QUANT_PACK mmap I/O error (SIGBUS: backing file truncated)");
+        return TBE_ERR("ERR_IO", "TBE_QUANT_PACK mmap I/O error (SIGBUS: backing file truncated)");
     }
     return true;
 }
@@ -2873,6 +2547,19 @@ typedef struct {
 static inline bool rt_tbe_quant_row_wide(int bits, float scale) {
     double max_prod = fabs((bits == 8 ? 255.0 : 15.0) * (double)scale);
     return !islessequal(max_prod, (double)FLT_MAX);
+}
+
+/* Cold double-precision dequantize accumulator for rows where |q * scale| exceeds FLT_MAX. */
+static inline void rt_tbe_quant_accum_wide(const uint8_t *qrow, int64_t D, int bits,
+                                           float scale, float bias, bool has_w, float w, float *dst) {
+    double sd = (double)scale;
+    double bd = (double)bias;
+    for (int64_t d = 0; d < D; ++d) {
+        uint8_t q = (bits == 8) ? qrow[d]
+                                : ((d & 1) ? (uint8_t)(qrow[d >> 1] >> 4) : (uint8_t)(qrow[d >> 1] & 0x0Fu));
+        float deq = (float)((double)q * sd + bd);
+        dst[d] += has_w ? (deq * w) : deq;
+    }
 }
 
 static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
@@ -2918,20 +2605,7 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
                 /* Cold overflow path: flush acc to dst, finish this row in double, reload acc. */
                 for (int v = 0; v < full_vecs; ++v) _mm512_storeu_ps(dst + v * 16, acc[v]);
                 if (tail) _mm512_mask_storeu_ps(dst + full_vecs * 16, tmask, acc[full_vecs]);
-                double sd = (double)scale, bd = (double)bias;
-                if (c->bits == 8) {
-                    for (int64_t d = 0; d < D; ++d) {
-                        float deq = (float)((double)qrow[d] * sd + bd);
-                        dst[d] += c->psw ? (deq * w) : deq;
-                    }
-                } else {
-                    for (int64_t d = 0; d < D; ++d) {
-                        uint8_t byte = qrow[d >> 1];
-                        uint8_t q = (d & 1) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0F);
-                        float deq = (float)((double)q * sd + bd);
-                        dst[d] += c->psw ? (deq * w) : deq;
-                    }
-                }
+                rt_tbe_quant_accum_wide(qrow, D, c->bits, scale, bias, c->psw != NULL, w, dst);
                 for (int v = 0; v < full_vecs; ++v) acc[v] = _mm512_loadu_ps(dst + v * 16);
                 if (tail) acc[full_vecs] = _mm512_maskz_loadu_ps(tmask, dst + full_vecs * 16);
                 continue;
@@ -3026,20 +2700,7 @@ static inline void rt_tbe_quant_fwd_one_bag(const RtTbeQuantFwdCtx *c,
         /* Avoid f32 overflow in q * scale on extreme finite rows of either sign (e.g. [-3e38, 3e38])
          * while keeping AVX-512 and scalar bit-identical. */
         if (rt_tbe_quant_row_wide(c->bits, scale)) {
-            double sd = (double)scale, bd = (double)bias;
-            if (c->bits == 8) {
-                for (; d < D; ++d) {
-                    float deq = (float)((double)qrow[d] * sd + bd);
-                    dst[d] += c->psw ? (deq * w) : deq;
-                }
-            } else {
-                for (; d < D; ++d) {
-                    uint8_t byte = qrow[d >> 1];
-                    uint8_t q = (d & 1) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0F);
-                    float deq = (float)((double)q * sd + bd);
-                    dst[d] += c->psw ? (deq * w) : deq;
-                }
-            }
+            rt_tbe_quant_accum_wide(qrow, D, c->bits, scale, bias, c->psw != NULL, w, dst);
             continue;
         }
 
@@ -3187,8 +2848,7 @@ static void rt_tbe_quant_fwd_d32_fast_avx512(const RtTbeQuantFwdCtx *c,
                         if (__builtin_expect(rt_tbe_quant_row_wide(8, scale), 0)) {
                             _mm512_storeu_ps(dst, acc0);
                             _mm512_storeu_ps(dst + 16, acc1);
-                            double sd = (double)scale, bd = (double)bias;
-                            for (int d = 0; d < 32; ++d) dst[d] += (float)((double)qrow[d] * sd + bd);
+                            rt_tbe_quant_accum_wide(qrow, 32, 8, scale, bias, false, 1.0f, dst);
                             acc0 = _mm512_loadu_ps(dst);
                             acc1 = _mm512_loadu_ps(dst + 16);
                             continue;
@@ -3235,12 +2895,7 @@ static void rt_tbe_quant_fwd_d32_fast_avx512(const RtTbeQuantFwdCtx *c,
                         if (__builtin_expect(rt_tbe_quant_row_wide(4, scale), 0)) {
                             _mm512_storeu_ps(dst, acc0);
                             _mm512_storeu_ps(dst + 16, acc1);
-                            double sd = (double)scale, bd = (double)bias;
-                            for (int d = 0; d < 32; ++d) {
-                                uint8_t byte = qrow[d >> 1];
-                                uint8_t q = (d & 1) ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0F);
-                                dst[d] += (float)((double)q * sd + bd);
-                            }
+                            rt_tbe_quant_accum_wide(qrow, 32, 4, scale, bias, false, 1.0f, dst);
                             acc0 = _mm512_loadu_ps(dst);
                             acc1 = _mm512_loadu_ps(dst + 16);
                             continue;
@@ -3327,48 +2982,40 @@ static void rt_tbe_quant_fwd_worker(void *vctx, int tid, int nthreads) {
     int64_t B = c->B, T = c->T, D = c->D;
     const int64_t *idx64 = (c->indices->dtype == DT_I64) ? (const int64_t *)c->indices->host_ptr : NULL;
     const int32_t *idx32 = (c->indices->dtype == DT_I32) ? (const int32_t *)c->indices->host_ptr : NULL;
+    int64_t rng[2] = {0, 0};
     if (B >= (int64_t)nthreads) {
-        int64_t qb = B / nthreads;
-        int64_t remb = B % nthreads;
-        int64_t b_start = (int64_t)tid * qb + ((int64_t)tid < remb ? (int64_t)tid : remb);
-        int64_t b_end = b_start + qb + ((int64_t)tid < remb ? 1 : 0);
+        (void)w7_tbe_partition_range(B, tid, nthreads, (uint8_t *)rng, 16);
 #if defined(__AVX512F__)
         if (D == 32 && !c->psw && c->bits != RT_TBE_FP8) {
-            rt_tbe_quant_fwd_d32_fast_avx512(c, b_start, b_end);
+            rt_tbe_quant_fwd_d32_fast_avx512(c, rng[0], rng[1]);
             return;
         }
 #endif
         for (int64_t t = 0; t < T; ++t) {
             int64_t row_base = rt_read_idx_elem(c->row_offs, t);
             int64_t tb_base = t * B;
-            int64_t pf_end = c->pf_dist ? rt_read_idx_elem(c->bag_offs, tb_base + b_end) : 0;
-            for (int64_t b = b_start; b < b_end; ++b) {
+            int64_t pf_end = c->pf_dist ? rt_read_idx_elem(c->bag_offs, tb_base + rng[1]) : 0;
+            for (int64_t b = rng[0]; b < rng[1]; ++b) {
                 int64_t tb_idx = tb_base + b;
-                int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
-                int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
-                rt_tbe_quant_bag(c, idx64, idx32, row_base, s0, s1, pf_end,
-                                         c->out + (b * T + t) * D);
+                rt_tbe_quant_bag(c, idx64, idx32, row_base,
+                                 rt_read_idx_elem(c->bag_offs, tb_idx),
+                                 rt_read_idx_elem(c->bag_offs, tb_idx + 1),
+                                 pf_end, c->out + (b * T + t) * D);
             }
         }
         return;
     }
 
-    int64_t total_bags = T * B;
-    int64_t q_bags = total_bags / nthreads;
-    int64_t rem = total_bags % nthreads;
-    int64_t start = (int64_t)tid * q_bags + ((int64_t)tid < rem ? (int64_t)tid : rem);
-    int64_t end = start + q_bags + ((int64_t)tid < rem ? 1 : 0);
-
-    for (int64_t out_idx = start; out_idx < end; ++out_idx) {
+    (void)w7_tbe_partition_range(T * B, tid, nthreads, (uint8_t *)rng, 16);
+    for (int64_t out_idx = rng[0]; out_idx < rng[1]; ++out_idx) {
         int64_t b = out_idx / T;
         int64_t t = out_idx % T;
-        int64_t row_base = rt_read_idx_elem(c->row_offs, t);
         int64_t tb_idx = t * B + b;
-        int64_t s0 = rt_read_idx_elem(c->bag_offs, tb_idx);
-        int64_t s1 = rt_read_idx_elem(c->bag_offs, tb_idx + 1);
         /* Output order interleaves tables here, so look only within this bag. */
-        rt_tbe_quant_bag(c, idx64, idx32, row_base, s0, s1, -1,
-                                 c->out + (b * T + t) * D);
+        rt_tbe_quant_bag(c, idx64, idx32, rt_read_idx_elem(c->row_offs, t),
+                         rt_read_idx_elem(c->bag_offs, tb_idx),
+                         rt_read_idx_elem(c->bag_offs, tb_idx + 1),
+                         -1, c->out + (b * T + t) * D);
     }
 }
 
@@ -3386,53 +3033,39 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
                                 const RtSlot *bag_offs, const RtSlot *psw,
                                 int64_t B, int64_t T, int64_t D, int bits, int mode,
                                 uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda || (q_data && q_data->is_cuda) || (q_params && q_params->is_cuda)) {
-        return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_QUANT_FWD not supported on CUDA backend");
-    }
-    if (!q_data || !q_params || q_data->dtype != DT_U8 || q_params->dtype != DT_F32 ||
-        D <= 0 || !rt_tbe_quant_valid(bits) || (mode != 0 && mode != 1)) {
-        return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_QUANT_FWD args");
-    }
-    if (bits == RT_TBE_FP8 && (q_data->numel % D != 0 || q_data->numel / D != q_params->numel))
-        return TBE_ERR("ERR_RANGE", "FP8 TBE expects W[R,D] and scale[R]");
+    int64_t fl = (st->is_cuda ? 1 : 0) | (q_data ? 2 : 0) | ((q_data && q_data->is_cuda) ? 4 : 0) |
+                 ((q_data && q_data->dtype == DT_U8) ? 8 : 0) | (q_params ? 16 : 0) |
+                 ((q_params && q_params->is_cuda) ? 32 : 0) | ((q_params && q_params->dtype == DT_F32) ? 64 : 0);
+    int64_t qn = q_data ? q_data->numel : 0;
+    int64_t pn = q_params ? q_params->numel : 0;
+    W7TbeQuantPlan pl = {0};
+    int64_t pre = w7_tbe_plan_quant_fwd(fl, qn, pn, B, T, D, bits, mode, 0, 0,
+                                        (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (pre == 1) return TBE_ERR("ERR_INVALID_ARG", "CPU TBE_QUANT_FWD not supported on CUDA backend");
+    if (pre == 2) return TBE_ERR("ERR_INVALID_ARG", "invalid TBE_QUANT_FWD args");
+    if (pre == 3) return TBE_ERR("ERR_RANGE", "FP8 TBE expects W[R,D] and scale[R]");
 
     int64_t total_rows = 0, active_nnz = 0;
     if (!rt_tbe_validate_csr(row_offs, indices, bag_offs, psw, B, T,
                              &total_rows, &active_nnz, errcode, errbuf, errsz)) {
         return false;
     }
-
-    int64_t q_stride = rt_tbe_quant_stride(bits, D);
-    int64_t q_needed = 0, p_needed = 0, tb = 0, out_numel = 0;
-    if (__builtin_mul_overflow(total_rows, q_stride, &q_needed) ||
-        q_data->numel < q_needed ||
-        __builtin_mul_overflow(total_rows, rt_tbe_quant_params(bits), &p_needed) ||
-        q_params->numel < p_needed ||
-        __builtin_mul_overflow(B, T, &tb) ||
-        __builtin_mul_overflow(tb, D, &out_numel)) {
+    if (w7_tbe_plan_quant_fwd(fl, qn, pn, B, T, D, bits, mode, total_rows, active_nnz,
+                              (uint8_t *)&pl, (int64_t)sizeof(pl)) != 0) {
         return TBE_ERR("ERR_RANGE", "TBE_QUANT_FWD buffer size mismatch");
     }
 
-    bool need_zero = (out_numel == 0 || active_nnz == 0);
-    int slot = rt_alloc_slot_ex(st, DT_F32, out_numel, need_zero, out_h, errbuf, errsz);
+    bool need_zero = (pl.out_numel == 0 || active_nnz == 0);
+    int slot = rt_alloc_slot_ex(st, DT_F32, pl.out_numel, need_zero, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
     if (need_zero) return true;
 
-    RtTbeQuantFwdCtx ctx;
-    ctx.q_data = (const uint8_t *)q_data->host_ptr;
-    ctx.q_params = (const float *)q_params->host_ptr;
-    ctx.row_offs = row_offs;
-    ctx.indices = indices;
-    ctx.bag_offs = bag_offs;
-    ctx.psw = psw ? (const float *)psw->host_ptr : NULL;
-    ctx.out = (float *)st->slots[slot].host_ptr;
-    ctx.B = B;
-    ctx.T = T;
-    ctx.D = D;
-    ctx.q_stride = q_stride;
-    ctx.bits = bits;
-    ctx.mode = mode;
-    ctx.pf_dist = rt_tbe_prefetch_distance(q_data->nbytes);
+    RtTbeQuantFwdCtx ctx = {
+        (const uint8_t *)q_data->host_ptr, (const float *)q_params->host_ptr,
+        row_offs, indices, bag_offs, psw ? (const float *)psw->host_ptr : NULL,
+        (float *)st->slots[slot].host_ptr, B, T, D, pl.q_stride, bits, mode,
+        rt_tbe_prefetch_distance(q_data->nbytes), false
+    };
     atomic_init(&ctx.sigbus_hit, false);
 
     bool has_mmap = q_data->is_mmap || q_params->is_mmap || row_offs->is_mmap ||
@@ -3443,19 +3076,13 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
         return TBE_ERR("ERR_IO", "TBE_QUANT_FWD failed to install SIGBUS guard");
     }
 
-    int64_t work_elems = out_numel, nnz_d = 0;
-    if (!__builtin_mul_overflow(active_nnz, D, &nnz_d) && nnz_d > work_elems) {
-        work_elems = nnz_d;
-    }
-    int nt = rt_tbe_choose_threads(st, work_elems, tb, 8192, 4);
-    rt_pool_run(&st->pool, nt,
-                has_mmap ? rt_tbe_quant_fwd_worker_guarded : rt_tbe_quant_fwd_worker,
-                &ctx);
+    int nt = rt_tbe_choose_threads(st, pl.work_elems, pl.tb, 8192, 4);
+    rt_pool_run(&st->pool, nt, has_mmap ? rt_tbe_quant_fwd_worker_guarded : rt_tbe_quant_fwd_worker, &ctx);
     if (has_mmap && atomic_load_explicit(&ctx.sigbus_hit, memory_order_relaxed)) {
         rt_free_slot_idx(st, slot);
         if (out_h) *out_h = 0;
         return TBE_ERR("ERR_IO",
-                         "TBE_QUANT_FWD mmap I/O error (SIGBUS: backing file truncated or unreadable)");
+                       "TBE_QUANT_FWD mmap I/O error (SIGBUS: backing file truncated or unreadable)");
     }
     return true;
 }
@@ -3468,71 +3095,49 @@ static bool rt_op_tbe_quant_fwd(RtState *st, const RtSlot *q_data, const RtSlot 
  *    and msync(MS_SYNC) (when writable) + munmap on FREE / EPOCH_POP / shutdown.
  * ------------------------------------------------------------------------- */
 
-static inline bool rt_tbe_is_mmap_dtype(RtDtype dt) {
-    return dt == DT_F32 || dt == DT_BF16 || dt == DT_F16 || dt == DT_U8;
-}
-
 static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
                                 int64_t numel, bool writable,
                                 uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (st->is_cuda) {
-        return TBE_ERR("ERR_INVALID_ARG",
-                         "TBE_MMAP_OPEN not supported on CUDA backend");
-    }
-    if (!path || path[0] == '\0' || !rt_tbe_is_mmap_dtype(dt) || numel <= 0) {
-        return TBE_ERR("ERR_INVALID_ARG",
-                         "invalid TBE_MMAP_OPEN args (require non-empty path, f32/bf16/f16/u8, numel > 0)");
-    }
-    for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
-        if (*p < 0x20 || *p == 0x7f) {
-            return TBE_ERR("ERR_INVALID_ARG",
-                             "TBE_MMAP_OPEN path contains control byte");
-        }
-    }
-    size_t es = rt_dtype_size(dt);
-    size_t nbytes = 0;
-    if (es == 0 || __builtin_mul_overflow((size_t)numel, es, &nbytes) ||
-        nbytes == 0 || nbytes > RT_MAX_SLOT_BYTES) {
-        return TBE_ERR("ERR_INVALID_ARG",
-                         "TBE_MMAP_OPEN byte size overflow or exceeds limit");
-    }
+    static const char *const k_mm_msgs[5] = {
+        NULL,
+        "TBE_MMAP_OPEN not supported on CUDA backend",
+        "invalid TBE_MMAP_OPEN args (require non-empty path, f32/bf16/f16/u8, numel > 0)",
+        "TBE_MMAP_OPEN path contains control byte",
+        "TBE_MMAP_OPEN byte size overflow or exceeds limit"
+    };
+    uint64_t nbytes_u = 0;
+    int64_t vrc = w7_tbe_validate_mmap_open((const uint8_t *)path, path ? (int64_t)strlen(path) : 0,
+                                            st->is_cuda ? 1 : 0, (int64_t)dt, numel,
+                                            (int64_t)RT_MAX_SLOT_BYTES, (uint8_t *)&nbytes_u, 8);
+    if (vrc != 0) return TBE_ERR("ERR_INVALID_ARG", (vrc >= 1 && vrc <= 4) ? k_mm_msgs[vrc] : k_mm_msgs[2]);
+    size_t nbytes = (size_t)nbytes_u;
 
     int slot = st->free_slot_head ? st->free_slot_head : st->last_new_slot + 1;
-    if (slot >= RT_MAX_SLOTS) {
-        return TBE_ERR("ERR_OOM", "slot table full");
-    }
+    if (slot >= RT_MAX_SLOTS) return TBE_ERR("ERR_OOM", "slot table full");
 
     RtPathRef ref;
     const char *pcode = NULL, *pmsg = NULL;
-    if (!rt_pg_resolve(st, path, writable, &ref, &pcode, &pmsg)) {
-        return TBE_ERR(pcode, pmsg);
-    }
+    if (!rt_pg_resolve(st, path, writable, &ref, &pcode, &pmsg)) return TBE_ERR(pcode, pmsg);
     bool unsafe_path = ref.unsafe;
     int flags = (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NONBLOCK | (unsafe_path ? 0 : O_NOFOLLOW);
     int fd = openat(ref.dirfd, ref.leaf, flags);
     rt_pg_release(&ref);
-    if (fd < 0) {
-        return TBE_ERR("ERR_IO", "TBE_MMAP_OPEN failed to open file");
-    }
+    if (fd < 0) return TBE_ERR("ERR_IO", "TBE_MMAP_OPEN failed to open file");
 
     struct stat sb;
     if (fstat(fd, &sb) != 0) {
         close(fd);
         return TBE_ERR("ERR_IO", "TBE_MMAP_OPEN fstat failed");
     }
-    if (!S_ISREG(sb.st_mode)) {
+    int64_t ssrc = w7_tbe_validate_mmap_stat(S_ISREG(sb.st_mode) ? 1 : 0, writable ? 1 : 0,
+                                             unsafe_path ? 1 : 0, (int64_t)sb.st_uid, (int64_t)geteuid(),
+                                             (int64_t)sb.st_size, (int64_t)nbytes);
+    if (ssrc != 0) {
         close(fd);
-        return TBE_ERR("ERR_INVALID_ARG",
-                         "TBE_MMAP_OPEN path is not a regular file");
-    }
-    if (writable && !unsafe_path && sb.st_uid != geteuid()) {
-        close(fd);
-        return TBE_ERR("ERR_INVALID_ARG", RT_PG_MSG_REPLACE);
-    }
-    if (sb.st_size < 0 || (uint64_t)sb.st_size < (uint64_t)nbytes) {
-        close(fd);
-        return TBE_ERR("ERR_INVALID_ARG",
-                         "TBE_MMAP_OPEN file smaller than requested numel * dtype_size");
+        const char *m = (ssrc == 1) ? "TBE_MMAP_OPEN path is not a regular file"
+                      : (ssrc == 2) ? RT_PG_MSG_REPLACE
+                                    : "TBE_MMAP_OPEN file smaller than requested numel * dtype_size";
+        return TBE_ERR("ERR_INVALID_ARG", m);
     }
     /* Ensure backing blocks are allocated for writable maps so sparse-hole
      * writes cannot fail later with ENOSPC/SIGBUS. */
@@ -3541,16 +3146,14 @@ static bool rt_op_tbe_mmap_open(RtState *st, const char *path, RtDtype dt,
         if (fa != 0 && fa != EOPNOTSUPP && fa != EINVAL) {
             close(fd);
             return TBE_ERR("ERR_IO",
-                             "TBE_MMAP_OPEN posix_fallocate failed (insufficient disk space or I/O error)");
+                           "TBE_MMAP_OPEN posix_fallocate failed (insufficient disk space or I/O error)");
         }
     }
 
     int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
     void *ptr = mmap(NULL, nbytes, prot, MAP_SHARED, fd, 0);
     close(fd);
-    if (ptr == MAP_FAILED) {
-        return TBE_ERR("ERR_IO", "TBE_MMAP_OPEN mmap failed");
-    }
+    if (ptr == MAP_FAILED) return TBE_ERR("ERR_IO", "TBE_MMAP_OPEN mmap failed");
     (void)madvise(ptr, nbytes, MADV_RANDOM);
 
     RtSlot *s = &st->slots[slot];

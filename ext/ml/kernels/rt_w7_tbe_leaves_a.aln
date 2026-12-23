@@ -1,0 +1,567 @@
+;;; ext/ml/kernels/rt_w7_tbe_leaves_a.aln -- Freestanding Typed Alien-S leaves (part A) for ext/ml/rt_tbe_ops.h.
+;;;
+;;; Implements TBE CSR validation (i64/i32 row_offs, bag_offs, and per-table index bounds),
+;;; forward/quant-pack/quant-fwd/mmap validation and sizing planners, grow-only scratch arena
+;;; sizing & memory accounting, prefetch env parsing & distance, thread selection & worker
+;;; range partitioning, f32 finiteness scanning, quant-mode parsing, Philox-4x32-10 PRNG,
+;;; step-key derivation, and exact bit-level BF16/FP16 stochastic rounding + batch row packers.
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+
+;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_tbe_ops.h).
+(def xa-w7ta-layout-src ()
+  '(
+    ;; CSR validation input metadata (80 bytes).
+    (struct-layout W7TbeCsrMeta
+      (ro_dt i64) (ro_numel i64) (idx_dt i64) (idx_numel i64)
+      (bo_dt i64) (bo_numel i64) (psw_present i64) (psw_dt i64)
+      (psw_numel i64) (cuda_flags i64))
+
+    ;; CSR validation output (16 bytes).
+    (struct-layout W7TbeCsrOut
+      (total_rows i64) (active_nnz i64))
+
+    ;; Matches RtTbeThreadArena on 64-bit targets (72 bytes).
+    (struct-layout W7TbeThreadArena
+      (ht_keys u64) (ht_vals u64) (ht_cap u64)
+      (active_rows u64) (active_rows_cap u64)
+      (active_grads u64) (active_grads_cap u64)
+      (wf32 u64) (wf32_cap u64))
+
+    ;; Grow-plan output for tables or per-thread arena (64 bytes).
+    (struct-layout W7TbeGrowPlan
+      (c0 i64) (b0 i64) (c1 i64) (b1 i64)
+      (c2 i64) (b2 i64) (c3 i64) (b3 i64))
+
+    ;; Forward op sizing plan (32 bytes).
+    (struct-layout W7TbeFwdPlan
+      (w_needed i64) (tb i64) (out_numel i64) (work_elems i64))
+
+    ;; Quant pack/forward op sizing plan (48 bytes).
+    (struct-layout W7TbeQuantPlan
+      (q_stride i64) (q_or_w_needed i64) (p_needed i64)
+      (tb i64) (out_numel i64) (work_elems i64))))
+
+;; Overflow helpers, prefetch env parser, thread chooser, range partitioner, finite check, and quant mode parser.
+(def xa-w7ta-util-src ()
+  '(
+    ;; Checked signed non-negative multiplication: returns a * b or -1 on negative/overflow.
+    (def- w7ta_mul_pos ((a i64) (b i64)) -> i64
+      (if (or (< a 0) (< b 0)) (return -1))
+      (if (!= (umulh a b) 0) (return -1))
+      (let ((p i64 (* a b)))
+        (if (< p 0) (return -1))
+        (return p)))
+
+    ;; Checked unsigned power-of-two capacity growth starting from init_cap; returns >= need or 0 on overflow.
+    (def- w7ta_grow_cap ((cur i64) (need i64) (init_cap i64)) -> i64
+      (if (u>= cur need) (return cur))
+      (let ((cap i64 (if (!= cur 0) cur init_cap))
+            (half_max i64 (shr -1 1)))
+        (while (u< cap need)
+          (if (u> cap half_max)
+            (progn (set! cap need) (break)))
+          (set! cap (shl cap 1)))
+        (return cap)))
+
+    ;; Parses ALIEN_ML_TBE_PREFETCH decimal integer matching strtol(..., 10) + [0, 64] clamp; returns -2 on invalid/empty.
+    (def w7_tbe_parse_prefetch_env ((env (slice u8))) -> i64
+      (let ((n i64 (len env)))
+        (if (or (<= n 0) (slice-null? env)) (return -2))
+        (let ((i i64 0))
+          (while (< i n)
+            (let ((b i64 (at env i)))
+              (if (or (= b 32) (and (>= b 9) (<= b 13)))
+                (set! i (+ i 1))
+                (break))))
+          (if (>= i n) (return -2))
+          (let ((neg i64 0))
+            (let ((c0 i64 (at env i)))
+              (if (= c0 45)
+                (progn (set! neg 1) (set! i (+ i 1)))
+                (if (= c0 43) (set! i (+ i 1)))))
+            (if (>= i n) (return -2))
+            (let ((val i64 0) (lim i64 (+ 9223372036854775807 neg)))
+              (while (< i n)
+                (let ((c i64 (at env i)))
+                  (if (or (< c 48) (> c 57)) (return -2))
+                  (let ((d i64 (- c 48)))
+                    (if (or (u> val 1844674407370955161)
+                            (and (= val 1844674407370955161) (> d 5)))
+                      (return -2))
+                    (let ((nv i64 (+ (* val 10) d)))
+                      (if (u> nv lim) (return -2))
+                      (set! val nv))))
+                (set! i (+ i 1)))
+              (if (or (!= neg 0) (= val 0)) (return 0))
+              (if (u> val 64) (return 64))
+              (return val))))))
+
+    ;; Computes TBE prefetch distance in rows given cached env parse (-2 unset or >=0) and table_bytes.
+    (def w7_tbe_prefetch_dist ((cached i64) (table_bytes i64)) -> i64
+      (if (>= cached 0) (return cached))
+      (if (u<= table_bytes 262144) (return 0))
+      (return 12))
+
+    ;; Clamps thread count for TBE work; returns 1 when below threshold, else min(pool_nt, max_threads, work_items).
+    (def w7_tbe_choose_threads ((work_elems i64) (work_items i64) (min_elems i64) (min_items i64)
+                                (pool_nt i64) (max_threads i64)) -> i64
+      (if (or (< work_elems min_elems) (< work_items min_items)) (return 1))
+      (let ((nt i64 pool_nt))
+        (if (<= nt 1) (return 1))
+        (if (and (> max_threads 0) (> nt max_threads)) (set! nt max_threads))
+        (if (> nt work_items) (set! nt work_items))
+        (return (if (< nt 1) 1 nt))))
+
+    ;; Partitions [0, total) across nthreads workers for tid into out[0..16) as (start, end); returns 0 ok / -1 err.
+    (def w7_tbe_partition_range ((total i64) (tid i64) (nthreads i64) (out (slice u8 mut))) -> i64
+      (if (or (< total 0) (<= nthreads 0) (< tid 0) (>= tid nthreads)
+              (< (len out) 16) (slice-null? out))
+        (return -1))
+      (let* ((q i64 (udiv total nthreads))
+             (rem i64 (- total (* q nthreads)))
+             (extra i64 (if (< tid rem) tid rem))
+             (s0 i64 (+ (* tid q) extra))
+             (s1 i64 (+ (+ s0 q) (if (< tid rem) 1 0))))
+        (put-u64! out 0 s0)
+        (put-u64! out 8 s1)
+        (return 0)))
+
+    ;; Returns 1 iff all n float32 lanes in buf are finite (exp != 0xFF), 0 if any NaN/Inf, -1 on bad slice.
+    (def w7_tbe_check_finite_f32 ((buf (slice u8)) (n i64)) -> i64
+      (if (< n 0) (return -1))
+      (if (= n 0) (return 1))
+      (if (or (slice-null? buf) (< (len buf) 0) (> n (shr (len buf) 2))) (return -1))
+      (let ((i i64 0) (n2 i64 (bit-and n -2)))
+        (while (< i n2)
+          (let* ((w i64 (load-u64 buf (shl i 2)))
+                 (lo i64 (bit-and w 2139095040))
+                 (hi i64 (bit-and (shr w 32) 2139095040)))
+            (if (or (= lo 2139095040) (= hi 2139095040)) (return 0)))
+          (set! i (+ i 2)))
+        (if (< i n)
+          (if (= (bit-and (load-u32 buf (shl i 2)) 2139095040) 2139095040) (return 0)))
+        (return 1)))
+
+    ;; Parses TBE quantization mode token: decimal 4/8 (matching rt_parse_i64) or "fp8"/"e4m3"/"e4m3fn"->9, else -1.
+    (def w7_tbe_parse_quant_mode ((tok (slice u8))) -> i64
+      (let ((n i64 (len tok)))
+        (if (or (<= n 0) (slice-null? tok)) (return -1))
+        (if (and (= n 3) (= (at tok 0) 102) (= (at tok 1) 112) (= (at tok 2) 56)) (return 9))
+        (if (and (= n 4) (= (at tok 0) 101) (= (at tok 1) 52) (= (at tok 2) 109) (= (at tok 3) 51)) (return 9))
+        (if (and (= n 6) (= (at tok 0) 101) (= (at tok 1) 52) (= (at tok 2) 109)
+                 (= (at tok 3) 51) (= (at tok 4) 102) (= (at tok 5) 110))
+          (return 9))
+        (let ((i i64 0) (v i64 0))
+          (while (< i n)
+            (let ((c i64 (at tok i)))
+              (if (or (< c 48) (> c 57)) (return -1))
+              (let ((d i64 (- c 48)))
+                (if (> v 922337203685477580) (return -1))
+                (let ((nv i64 (+ (* v 10) d)))
+                  (if (< nv 0) (return -1))
+                  (set! v nv))))
+            (set! i (+ i 1)))
+          (if (or (= v 4) (= v 8)) (return v))
+          (return -1))))))
+
+;; Grow-only scratch byte accounting and capacity growth planners.
+(def xa-w7ta-scratch-src ()
+  '(
+    ;; Computes total allocated bytes of RtTbeScratch (sizeof_sc + t_cap*(4*8+4) + sum_r arena bytes).
+    (def w7_tbe_scratch_bytes ((sc (slice u8)) (pool_max_threads i64) (t_cap_off i64) (sizeof_sc i64)) -> i64
+      (if (or (<= pool_max_threads 0) (< t_cap_off 0) (< sizeof_sc 0)
+              (< (len sc) 8) (slice-null? sc))
+        (return -1))
+      (let ((thr_bytes i64 (call-leaf w7ta_mul_pos pool_max_threads (sizeof W7TbeThreadArena))))
+        (if (or (< thr_bytes 0) (< (len sc) thr_bytes) (> t_cap_off (- (len sc) 8))) (return -1))
+        (let* ((t_cap i64 (load-u64 sc t_cap_off))
+               (total i64 (+ sizeof_sc (* t_cap 36)))
+               (r i64 0)
+               (off i64 0))
+          (while (< r pool_max_threads)
+            (let* ((hc i64 (field-get W7TbeThreadArena ht_cap sc off))
+                   (rc i64 (field-get W7TbeThreadArena active_rows_cap sc off))
+                   (gc i64 (field-get W7TbeThreadArena active_grads_cap sc off))
+                   (wc i64 (field-get W7TbeThreadArena wf32_cap sc off)))
+              (set! total (+ total (shl hc 4)))
+              (set! total (+ total (shl rc 3)))
+              (set! total (+ total (shl gc 2)))
+              (set! total (+ total (shl wc 2))))
+            (set! off (+ off (sizeof W7TbeThreadArena)))
+            (set! r (+ r 1)))
+          (return total))))
+
+    ;; Plans RtTbeScratch table-array growth: returns 0 (no grow), 1 (grow in out), -1 (overflow/bad out).
+    (def w7_tbe_plan_tables_grow ((cur_cap i64) (need_t i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof W7TbeGrowPlan)) (slice-null? out)) (return -1))
+      (if (u>= cur_cap need_t) (return 0))
+      (let ((cap i64 (call-leaf w7ta_grow_cap cur_cap need_t 32)))
+        (if (or (!= (umulh cap 8) 0) (!= (umulh cap 4) 0)) (return -1))
+        (field-put! W7TbeGrowPlan c0 out 0 cap)
+        (field-put! W7TbeGrowPlan b0 out 0 (* cap 8))
+        (field-put! W7TbeGrowPlan c1 out 0 cap)
+        (field-put! W7TbeGrowPlan b1 out 0 (* cap 4))
+        (return 1)))
+
+    ;; Plans per-thread arena buffer growth (uses 10 flattened ABI words); returns 1 ok / -1 overflow/err.
+    (def w7_tbe_plan_arena_grow ((cur_ht i64) (cur_rows i64) (cur_grads i64) (cur_wf32 i64)
+                                 (need_ht i64) (need_rows i64) (need_grads i64) (need_wf32 i64)
+                                 (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof W7TbeGrowPlan)) (slice-null? out)) (return -1))
+      (let ((ht_c i64 0) (ht_b i64 0) (r_c i64 0) (r_b i64 0)
+            (g_c i64 0) (g_b i64 0) (w_c i64 0) (w_b i64 0))
+        (if (u< cur_ht need_ht)
+          (progn
+            (if (!= (umulh need_ht 8) 0) (return -1))
+            (set! ht_c need_ht)
+            (set! ht_b (* need_ht 8))))
+        (if (u< cur_rows need_rows)
+          (let ((cap i64 (call-leaf w7ta_grow_cap cur_rows need_rows 64)))
+            (if (!= (umulh cap 8) 0) (return -1))
+            (set! r_c cap)
+            (set! r_b (* cap 8))))
+        (if (u< cur_grads need_grads)
+          (let ((cap i64 (call-leaf w7ta_grow_cap cur_grads need_grads 1024)))
+            (if (!= (umulh cap 4) 0) (return -1))
+            (set! g_c cap)
+            (set! g_b (* cap 4))))
+        (if (and (!= need_wf32 0) (u< cur_wf32 need_wf32))
+          (progn
+            (if (!= (umulh need_wf32 4) 0) (return -1))
+            (set! w_c need_wf32)
+            (set! w_b (* need_wf32 4))))
+        (field-put! W7TbeGrowPlan c0 out 0 ht_c)
+        (field-put! W7TbeGrowPlan b0 out 0 ht_b)
+        (field-put! W7TbeGrowPlan c1 out 0 r_c)
+        (field-put! W7TbeGrowPlan b1 out 0 r_b)
+        (field-put! W7TbeGrowPlan c2 out 0 g_c)
+        (field-put! W7TbeGrowPlan b2 out 0 g_b)
+        (field-put! W7TbeGrowPlan c3 out 0 w_c)
+        (field-put! W7TbeGrowPlan b3 out 0 w_b)
+        (return 1)))))
+
+;; Counter-based Philox-4x32-10 PRNG, step-key derivation, and exact bit-level BF16/FP16 stochastic rounding.
+(def xa-w7ta-philox-src ()
+  '(
+    ;; Runs 10 rounds of Philox-4x32-10 (Salmon et al. SC11) and stores 4 u32 words into out[0..16).
+    (def w7_tbe_philox4x32_10 ((out (slice u8 mut)) (c0_in i64) (c1_in i64) (c2_in i64)
+                               (c3_in i64) (k0_in i64) (k1_in i64)) -> i64
+      (if (or (< (len out) 16) (slice-null? out)) (return -1))
+      (let ((c0 i64 (bit-and c0_in 4294967295))
+            (c1 i64 (bit-and c1_in 4294967295))
+            (c2 i64 (bit-and c2_in 4294967295))
+            (c3 i64 (bit-and c3_in 4294967295))
+            (k0 i64 (bit-and k0_in 4294967295))
+            (k1 i64 (bit-and k1_in 4294967295))
+            (rd i64 0))
+        (while (< rd 10)
+          (let* ((p0 i64 (* 3528531795 c0))
+                 (p1 i64 (* 3449720151 c2))
+                 (lo0 i64 (bit-and p0 4294967295))
+                 (hi0 i64 (bit-and (shr p0 32) 4294967295))
+                 (lo1 i64 (bit-and p1 4294967295))
+                 (hi1 i64 (bit-and (shr p1 32) 4294967295)))
+            (set! c0 (bit-xor (bit-xor hi1 c1) k0))
+            (set! c1 lo1)
+            (set! c2 (bit-xor (bit-xor hi0 c3) k1))
+            (set! c3 lo0)
+            (set! k0 (bit-and (+ k0 2654435769) 4294967295))
+            (set! k1 (bit-and (+ k1 3144134277) 4294967295)))
+          (set! rd (+ rd 1)))
+        (put-u32! out 0 c0)
+        (put-u32! out 4 c1)
+        (put-u32! out 8 c2)
+        (put-u32! out 12 c3)
+        (return 0)))
+
+    ;; Derives per-step Philox key (k0, k1) into out[0..8) matching lib/ml/philox.aln rng-split.
+    (def w7_tbe_sr_step_key ((sr_seed i64) (sr_step i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 8) (slice-null? out)) (return -1))
+      (local-buf tmp 16)
+      (let* ((k0 i64 (bit-and sr_seed 4294967295))
+             (k1 i64 (bit-and (shr sr_seed 32) 4294967295))
+             (s0 i64 (bit-and sr_step 4294967295))
+             (s1 i64 (bit-and (shr sr_step 32) 4294967295)))
+        (call-leaf w7_tbe_philox4x32_10 tmp s0 s1 1397771348 1262836016 k0 k1)
+        (put-u32! out 0 (load-u32 tmp 0))
+        (put-u32! out 4 (load-u32 tmp 4))
+        (return 0)))
+
+    ;; Exact unbiased stochastic rounding from binary32 bits to bfloat16 bits (internal helper).
+    (def- w7ta_f32_to_bf16_sr ((f_bits i64) (rand_bits i64)) -> i64
+      (let* ((u i64 (bit-and f_bits 4294967295))
+             (abs_u i64 (bit-and u 2147483647)))
+        (if (>= abs_u 2139095040)
+          (if (> abs_u 2139095040)
+            (return (bit-or (shr u 16) 64))
+            (return (shr u 16))))
+        (return (bit-and (shr (+ u (bit-and rand_bits 65535)) 16) 65535))))
+
+    ;; Exact unbiased stochastic rounding from binary32 bits to IEEE-754 binary16 bits (normals & subnormals).
+    (def w7_tbe_f32_to_f16_sr ((f_bits i64) (rand_bits i64)) -> i64
+      (let* ((u i64 (bit-and f_bits 4294967295))
+             (sign16 i64 (bit-and (shr u 16) 32768))
+             (abs_u i64 (bit-and u 2147483647)))
+        (if (>= abs_u 2139095040)
+          (if (= abs_u 2139095040)
+            (return (bit-or sign16 31744))
+            (return (bit-or (bit-or sign16 32256) (shr (bit-and u 8388607) 13)))))
+        (if (= abs_u 0) (return sign16))
+        (if (>= abs_u 1199570944) (return (bit-or sign16 31744)))
+        (if (>= abs_u 947912704)
+          (let* ((rounded i64 (+ abs_u (bit-and rand_bits 8191)))
+                 (exp32 i64 (bit-and (shr rounded 23) 255)))
+            (if (>= exp32 143) (return (bit-or sign16 31744)))
+            (return (bit-or sign16 (bit-or (shl (- exp32 112) 10) (bit-and (shr rounded 13) 1023))))))
+        (let* ((exp i64 (shr abs_u 23))
+               (mant i64 (bit-and abs_u 8388607))
+               (r24 i64 (shr (bit-and rand_bits 4294967295) 8)))
+          (if (= exp 0)
+            (return (bit-or sign16 (if (= r24 0) 1 0))))
+          (let ((sig i64 (bit-or 8388608 mant))
+                (sh i64 (- 126 exp)))
+            (if (<= sh 24)
+              (let* ((q i64 (shr sig sh))
+                     (rem i64 (bit-and sig (- (shl 1 sh) 1))))
+                (if (> (shl rem (- 24 sh)) r24) (set! q (+ q 1)))
+                (return (bit-or sign16 q)))
+              (if (<= sh 47)
+                (return (bit-or sign16 (if (> sig (shl r24 (- sh 24))) 1 0)))
+                (return (bit-or sign16 (if (= r24 0) 1 0)))))))))
+
+    ;; Packs wr[col_start..dim) f32 -> dst[col_start..dim) u16 via Philox-4x32-10 SR (is_f16=0 bf16 / 1 f16).
+    (def w7_tbe_sr_pack_row16 ((wr (slice u8)) (dst (slice u8 mut)) (row i64) (col_start i64)
+                               (dim i64) (is_f16 i64) (sr_k0 i64) (sr_k1 i64)) -> i64
+      (if (or (< dim 0) (< col_start 0) (> col_start dim) (!= (bit-and col_start 3) 0)
+              (< (len wr) 0) (< (len dst) 0))
+        (return -1))
+      (if (= col_start dim) (return 0))
+      (if (or (slice-null? wr) (slice-null? dst)
+              (> dim (shr (len wr) 2)) (> dim (shr (len dst) 1)))
+        (return -1))
+      (let ((rlo i64 (bit-and row 4294967295))
+            (rhi i64 (bit-and (shr row 32) 4294967295))
+            (tag i64 (if (!= is_f16 0) 1397900849 1397899846))
+            (col i64 col_start))
+        (while (< col dim)
+          (let ((c0 i64 (bit-and (shr col 2) 4294967295))
+                (c1 i64 rlo)
+                (c2 i64 rhi)
+                (c3 i64 tag)
+                (k0 i64 (bit-and sr_k0 4294967295))
+                (k1 i64 (bit-and sr_k1 4294967295))
+                (rd i64 0))
+            (while (< rd 10)
+              (let* ((p0 i64 (* 3528531795 c0))
+                     (p1 i64 (* 3449720151 c2)))
+                (set! c0 (bit-xor (bit-xor (bit-and (shr p1 32) 4294967295) c1) k0))
+                (set! c1 (bit-and p1 4294967295))
+                (set! c2 (bit-xor (bit-xor (bit-and (shr p0 32) 4294967295) c3) k1))
+                (set! c3 (bit-and p0 4294967295))
+                (set! k0 (bit-and (+ k0 2654435769) 4294967295))
+                (set! k1 (bit-and (+ k1 3144134277) 4294967295)))
+              (set! rd (+ rd 1)))
+            (let ((lim i64 (if (<= (+ col 4) dim) 4 (- dim col)))
+                  (lane i64 0))
+              (while (< lane lim)
+                (let* ((idx i64 (+ col lane))
+                       (fb i64 (load-u32 wr (shl idx 2)))
+                       (rb i64 (cond ((= lane 0) c0) ((= lane 1) c1) ((= lane 2) c2) (else c3)))
+                       (h16 i64 (if (!= is_f16 0)
+                                  (call-leaf w7_tbe_f32_to_f16_sr fb rb)
+                                  (call-leaf w7ta_f32_to_bf16_sr fb rb))))
+                  (put-u16! dst (shl idx 1) h16))
+                (set! lane (+ lane 1)))))
+          (set! col (+ col 4)))
+        (return 0)))))
+
+;; TBE CSR metadata, row_offs, and bag_offs[0] validator (bulk bag_offs & index scans run inline in C).
+(def xa-w7ta-csr-src ()
+  '(
+    ;; Validates monotonic row_offs[0..ntbl] starting at 0 (hoisted dtype branch).
+    ;; Returns total_rows >= 0, -2 if row_offs[0] != 0, or -1 if non-monotonic.
+    (def- w7ta_check_row_offs ((ro (slice u8)) (is_i64 i64) (ntbl i64)) -> i64
+      (if (!= is_i64 0)
+        (progn
+          (if (!= (load-u64 ro 0) 0) (return -2))
+          (let ((prev i64 0) (ri i64 1))
+            (while (<= ri ntbl)
+              (let ((cur i64 (load-u64 ro (shl ri 3))))
+                (if (< cur prev) (return -1))
+                (set! prev cur))
+              (set! ri (+ ri 1)))
+            (return prev)))
+        (progn
+          (if (!= (sar (shl (load-u32 ro 0) 32) 32) 0) (return -2))
+          (let ((prev i64 0) (ri i64 1))
+            (while (<= ri ntbl)
+              (let ((cur i64 (sar (shl (load-u32 ro (shl ri 2)) 32) 32)))
+                (if (< cur prev) (return -1))
+                (set! prev cur))
+              (set! ri (+ ri 1)))
+            (return prev)))))
+
+    ;; Validates TBE CSR metadata, shapes, dtypes, row_offs[0..ntbl], and bag_offs[0] (12 flattened ABI words).
+    ;; Writes (total_rows, bag_offs[0]) into out; returns 0 ok, 1..10 semantic error, -1 ABI error.
+    (def w7_tbe_validate_csr ((meta (slice u8)) (ro (slice u8)) (idx (slice u8)) (bo (slice u8))
+                              (nb i64) (ntbl i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len meta) (sizeof W7TbeCsrMeta)) (slice-null? meta)
+              (< (len out) (sizeof W7TbeCsrOut)) (slice-null? out)
+              (< (len ro) 0) (< (len idx) 0) (< (len bo) 0))
+        (return -1))
+      (let* ((cuda_fl i64 (field-get W7TbeCsrMeta cuda_flags meta 0))
+             (ro_dt i64 (field-get W7TbeCsrMeta ro_dt meta 0))
+             (ro_n i64 (field-get W7TbeCsrMeta ro_numel meta 0))
+             (idx_dt i64 (field-get W7TbeCsrMeta idx_dt meta 0))
+             (idx_len i64 (field-get W7TbeCsrMeta idx_numel meta 0))
+             (bo_dt i64 (field-get W7TbeCsrMeta bo_dt meta 0))
+             (bo_n i64 (field-get W7TbeCsrMeta bo_numel meta 0))
+             (psw_p i64 (field-get W7TbeCsrMeta psw_present meta 0))
+             (psw_dt i64 (field-get W7TbeCsrMeta psw_dt meta 0))
+             (psw_n i64 (field-get W7TbeCsrMeta psw_numel meta 0)))
+        (if (!= (bit-and cuda_fl 16) 0) (return 1))
+        (if (!= (bit-and cuda_fl 15) 0) (return 2))
+        (if (or (and (!= ro_dt 4) (!= ro_dt 2))
+                (and (!= idx_dt 4) (!= idx_dt 2))
+                (and (!= bo_dt 4) (!= bo_dt 2)))
+          (return 3))
+        (if (and (!= psw_p 0) (or (!= psw_dt 0) (< psw_n idx_len))) (return 4))
+        (if (or (< nb 0) (< ntbl 0) (= ntbl 9223372036854775807)) (return 5))
+        (let ((t1 i64 (+ ntbl 1))
+              (tb i64 (call-leaf w7ta_mul_pos ntbl nb)))
+          (if (or (< tb 0) (= tb 9223372036854775807)) (return 5))
+          (let ((tb1 i64 (+ tb 1)))
+            (if (< ro_n t1) (return 6))
+            (if (< bo_n tb1) (return 7))
+            (let* ((ro_i64 i64 (if (= ro_dt 4) 1 0))
+                   (bo_i64 i64 (if (= bo_dt 4) 1 0))
+                   (idx_i64 i64 (if (= idx_dt 4) 1 0))
+                   (ro_sh i64 (if (!= ro_i64 0) 3 2))
+                   (bo_sh i64 (if (!= bo_i64 0) 3 2))
+                   (idx_sh i64 (if (!= idx_i64 0) 3 2)))
+              (if (or (slice-null? ro) (> t1 (shr (len ro) ro_sh))
+                      (slice-null? bo) (> tb1 (shr (len bo) bo_sh))
+                      (< idx_len 0) (and (> idx_len 0) (or (slice-null? idx) (> idx_len (shr (len idx) idx_sh)))))
+                (return -1))
+              (let ((prev_r i64 (call-leaf w7ta_check_row_offs ro ro_i64 ntbl)))
+                (if (= prev_r -2) (return 8))
+                (if (< prev_r 0) (return 9))
+                (let ((b0 i64 (if (!= bo_i64 0) (load-u64 bo 0) (sar (shl (load-u32 bo 0) 32) 32))))
+                  (if (or (< b0 0) (> b0 idx_len)) (return 10))
+                  (field-put! W7TbeCsrOut total_rows out 0 prev_r)
+                  (field-put! W7TbeCsrOut active_nnz out 0 b0)
+                  (return 0))))))))))
+
+;; Forward, quant-pack, quant-fwd, and mmap-open validation & sizing planners.
+(def xa-w7ta-plan-src ()
+  '(
+    ;; Validates and plans TBE_FWD shapes & work_elems (13 flattened ABI words); 0 ok, 1..3 err, -1 ABI err.
+    (def w7_tbe_plan_fwd ((st_cuda i64) (w_present i64) (w_cuda i64) (w_dt i64) (w_numel i64)
+                          (nb i64) (ntbl i64) (dim i64) (mode i64) (total_rows i64) (active_nnz i64)
+                          (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof W7TbeFwdPlan)) (slice-null? out)) (return -1))
+      (if (or (!= st_cuda 0) (and (!= w_present 0) (!= w_cuda 0))) (return 1))
+      (if (or (= w_present 0)
+              (and (!= w_dt 0) (!= w_dt 8) (!= w_dt 7))
+              (< dim 0) (and (!= mode 0) (!= mode 1)))
+        (return 2))
+      (let* ((w_need i64 (call-leaf w7ta_mul_pos total_rows dim))
+             (tb i64 (call-leaf w7ta_mul_pos nb ntbl))
+             (out_n i64 (if (>= tb 0) (call-leaf w7ta_mul_pos tb dim) -1)))
+        (if (or (< w_need 0) (< w_numel w_need) (< tb 0) (< out_n 0)) (return 3))
+        (let* ((nnz_d i64 (call-leaf w7ta_mul_pos active_nnz dim))
+               (work i64 (if (and (>= nnz_d 0) (> nnz_d out_n)) nnz_d out_n)))
+          (field-put! W7TbeFwdPlan w_needed out 0 w_need)
+          (field-put! W7TbeFwdPlan tb out 0 tb)
+          (field-put! W7TbeFwdPlan out_numel out 0 out_n)
+          (field-put! W7TbeFwdPlan work_elems out 0 work)
+          (return 0))))
+
+    ;; Validates and plans TBE_QUANT_PACK shapes (10 flattened ABI words); 0 ok, 1..3 err, -1 ABI err.
+    (def w7_tbe_plan_quant_pack ((st_cuda i64) (w_present i64) (w_cuda i64) (w_dt i64) (w_numel i64)
+                                 (rows i64) (dim i64) (bits i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof W7TbeQuantPlan)) (slice-null? out)) (return -1))
+      (if (or (!= st_cuda 0) (and (!= w_present 0) (!= w_cuda 0))) (return 1))
+      (if (or (= w_present 0) (!= w_dt 0) (< rows 0) (<= dim 0)
+              (and (!= bits 4) (!= bits 8) (!= bits 9)))
+        (return 2))
+      (let* ((q_stride i64 (if (= bits 4) (+ (shr dim 1) (bit-and dim 1)) dim))
+             (nparams i64 (if (= bits 9) 1 2))
+             (w_need i64 (call-leaf w7ta_mul_pos rows dim))
+             (q_num i64 (call-leaf w7ta_mul_pos rows q_stride))
+             (p_num i64 (call-leaf w7ta_mul_pos rows nparams)))
+        (if (or (< w_need 0) (< w_numel w_need) (< q_num 0) (< p_num 0)) (return 3))
+        (field-put! W7TbeQuantPlan q_stride out 0 q_stride)
+        (field-put! W7TbeQuantPlan q_or_w_needed out 0 q_num)
+        (field-put! W7TbeQuantPlan p_needed out 0 p_num)
+        (field-put! W7TbeQuantPlan tb out 0 rows)
+        (field-put! W7TbeQuantPlan out_numel out 0 w_need)
+        (field-put! W7TbeQuantPlan work_elems out 0 w_need)
+        (return 0)))
+
+    ;; Validates and plans TBE_QUANT_FWD shapes (12 flattened ABI words); 0 ok, 1..4 err, -1 ABI err.
+    ;; flags: bit0=st_cuda, bit1=q_pres, bit2=q_cuda, bit3=q_dt_u8, bit4=p_pres, bit5=p_cuda, bit6=p_dt_f32.
+    (def w7_tbe_plan_quant_fwd ((flags i64) (q_numel i64) (p_numel i64) (nb i64) (ntbl i64) (dim i64)
+                                (bits i64) (mode i64) (total_rows i64) (active_nnz i64)
+                                (out (slice u8 mut))) -> i64
+      (if (or (< (len out) (sizeof W7TbeQuantPlan)) (slice-null? out)) (return -1))
+      (if (or (!= (bit-and flags 1) 0)
+              (and (!= (bit-and flags 2) 0) (!= (bit-and flags 4) 0))
+              (and (!= (bit-and flags 16) 0) (!= (bit-and flags 32) 0)))
+        (return 1))
+      (if (or (= (bit-and flags 2) 0) (= (bit-and flags 16) 0)
+              (= (bit-and flags 8) 0) (= (bit-and flags 64) 0)
+              (<= dim 0) (and (!= bits 4) (!= bits 8) (!= bits 9))
+              (and (!= mode 0) (!= mode 1)))
+        (return 2))
+      (if (= bits 9)
+        (if (or (< q_numel 0) (!= (urem q_numel dim) 0) (!= (udiv q_numel dim) p_numel))
+          (return 3)))
+      (let* ((q_stride i64 (if (= bits 4) (+ (shr dim 1) (bit-and dim 1)) dim))
+             (nparams i64 (if (= bits 9) 1 2))
+             (q_need i64 (call-leaf w7ta_mul_pos total_rows q_stride))
+             (p_need i64 (call-leaf w7ta_mul_pos total_rows nparams))
+             (tb i64 (call-leaf w7ta_mul_pos nb ntbl))
+             (out_n i64 (if (>= tb 0) (call-leaf w7ta_mul_pos tb dim) -1)))
+        (if (or (< q_need 0) (< q_numel q_need) (< p_need 0) (< p_numel p_need) (< tb 0) (< out_n 0))
+          (return 4))
+        (let* ((nnz_d i64 (call-leaf w7ta_mul_pos active_nnz dim))
+               (work i64 (if (and (>= nnz_d 0) (> nnz_d out_n)) nnz_d out_n)))
+          (field-put! W7TbeQuantPlan q_stride out 0 q_stride)
+          (field-put! W7TbeQuantPlan q_or_w_needed out 0 q_need)
+          (field-put! W7TbeQuantPlan p_needed out 0 p_need)
+          (field-put! W7TbeQuantPlan tb out 0 tb)
+          (field-put! W7TbeQuantPlan out_numel out 0 out_n)
+          (field-put! W7TbeQuantPlan work_elems out 0 work)
+          (return 0))))
+
+    ;; Validates TBE_MMAP_OPEN args, path control bytes, dtype, and byte size; writes nbytes to out[0..8).
+    ;; Returns 0 ok, 1 cuda, 2 bad args, 3 control byte, 4 size overflow/limit, -1 ABI err.
+    (def w7_tbe_validate_mmap_open ((path (slice u8)) (st_cuda i64) (dt i64) (numel i64)
+                                    (max_slot_bytes i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 8) (slice-null? out) (< (len path) 0)) (return -1))
+      (if (!= st_cuda 0) (return 1))
+      (let ((n i64 (len path))
+            (es i64 0))
+        (if (= dt 0) (set! es 4))
+        (if (or (= dt 7) (= dt 8)) (set! es 2))
+        (if (= dt 9) (set! es 1))
+        (if (or (= n 0) (slice-null? path) (= es 0) (<= numel 0)) (return 2))
+        (let ((i i64 0))
+          (while (< i n)
+            (let ((b i64 (at path i)))
+              (if (or (< b 32) (= b 127)) (return 3)))
+            (set! i (+ i 1))))
+        (if (!= (umulh numel es) 0) (return 4))
+        (let ((nb i64 (* numel es)))
+          (if (or (= nb 0) (u> nb max_slot_bytes)) (return 4))
+          (put-u64! out 0 nb)
+          (return 0))))
+
+    ;; Validates fstat metadata for TBE_MMAP_OPEN; returns 0 ok, 1 not regular, 2 uid replace, 3 file too small.
+    (def w7_tbe_validate_mmap_stat ((is_reg i64) (writable i64) (unsafe_path i64)
+                                    (sb_uid i64) (euid i64) (sb_size i64) (nbytes i64)) -> i64
+      (if (= is_reg 0) (return 1))
+      (if (and (!= writable 0) (= unsafe_path 0) (!= sb_uid euid)) (return 2))
+      (if (or (< sb_size 0) (u< sb_size nbytes)) (return 3))
+      (return 0))))
