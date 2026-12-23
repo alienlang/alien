@@ -5,12 +5,42 @@
  * Zero libc malloc/free, zero <math.h>, zero global mutable state.
  * All transcendental functions (sqrt, exp, ln, sincos) are self-contained
  * IEEE-754 double implementations accurate to < 1e-14 relative error.
+ * Integer slot-pool bookkeeping lives in the hidden Typed Alien-S leaf am_anim_leaf_s.aln.
  */
 #include "am_anim.h"
 
-/* ========================================================================= */
-/* Freestanding IEEE-754 Double Math Helpers (Zero <math.h> / Zero libc)     */
-/* ========================================================================= */
+/* Hidden am_anim_leaf_s.aln slot-pool leaves (exact --emit-header prototypes; engine view = eng, AM_ANIM_SZ). */
+#pragma GCC visibility push(hidden)
+int64_t am_anim_s_init(uint8_t *eng_base, int64_t eng_len);
+int64_t am_anim_s_slot_idx(const uint8_t *eng_base, int64_t eng_len, int64_t slot, int64_t gen, int64_t want);
+int64_t am_anim_s_release(uint8_t *eng_base, int64_t eng_len, int64_t idx);
+int64_t am_anim_s_alloc(uint8_t *eng_base, int64_t eng_len, int64_t node_id, int64_t kind, int64_t prop_kind,
+                        int64_t fmt, int64_t flags);
+int64_t am_anim_s_emit(uint8_t *eng_base, int64_t eng_len, uint8_t *out_base, int64_t out_len, int64_t written,
+                       int64_t idx, int64_t settled, int64_t value);
+int64_t am_anim_s_rect_finite(const uint8_t *r_base, int64_t r_len);
+#pragma GCC visibility pop
+#define AM_ANIM_SZ ((int64_t)sizeof(AmAnimEngine))
+
+/* Leaf ABI pins: the leaf reads little-endian words, so pin byte order and each accessed field's offset o + width w. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "am_anim_leaf_s requires a little-endian target"
+#endif
+#define AM_P(T, f, o, w) (offsetof(Am##T, f) == (o) && sizeof(((Am##T *)0)->f) == (w))
+_Static_assert(sizeof(AmAnimEngine) == 7192 && AM_P(AnimEngine, active_mask, 0, 8) &&
+               AM_P(AnimEngine, total_ticks, 8, 8) && AM_P(AnimEngine, next_gen, 16, 4) &&
+               AM_P(AnimEngine, active_count, 20, 4) && AM_P(AnimEngine, slots, 24, 7168), "engine ABI");
+_Static_assert(sizeof(AmAnimSlot) == 112 && AM_P(AnimSlot, node_id, 24, 4) && AM_P(AnimSlot, generation, 28, 2) &&
+               AM_P(AnimSlot, kind, 30, 1) && AM_P(AnimSlot, prop_kind, 31, 1) && AM_P(AnimSlot, value_format, 32, 1) &&
+               AM_P(AnimSlot, flags, 33, 1) && AM_P(AnimSlot, pad, 34, 2) && AM_P(AnimSlot, u, 40, 72), "slot ABI");
+_Static_assert(sizeof(AmAnimOut) == 12 && AM_P(AnimOut, node_id, 0, 4) && AM_P(AnimOut, prop_kind, 4, 1) &&
+               AM_P(AnimOut, value_format, 5, 1) && AM_P(AnimOut, settled, 6, 1) && AM_P(AnimOut, slot_index, 7, 1) &&
+               AM_P(AnimOut, value, 8, 4), "out ABI");
+_Static_assert(sizeof(AmHeroRect) == 24 && AM_P(HeroRect, x, 0, 4) && AM_P(HeroRect, y, 4, 4) &&
+               AM_P(HeroRect, w, 8, 4) && AM_P(HeroRect, h, 12, 4) && AM_P(HeroRect, radius, 16, 4) &&
+               AM_P(HeroRect, opacity, 20, 4), "rect ABI");
+
+/* ---- Freestanding IEEE-754 Double Math Helpers (Zero <math.h> / Zero libc) ---- */
 
 static inline uint64_t am_f64_to_bits(double x) {
     union { double d; uint64_t u; } v;
@@ -28,7 +58,6 @@ static inline bool am_isfinite_d(double x) {
     return (am_f64_to_bits(x) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
 }
 
-static inline bool am_isfinite_f(float x) { return am_isfinite_d((double)x); }
 static inline double am_fabs_d(double x) { return am_bits_to_f64(am_f64_to_bits(x) & 0x7FFFFFFFFFFFFFFFULL); }
 static inline double am_clamp_d(double x, double lo, double hi) { return x < lo ? lo : (x > hi ? hi : x); }
 
@@ -122,22 +151,7 @@ static void am_sincos_d(double x, double *out_sin, double *out_cos) {
     *out_cos = (quad == 0ULL) ? c : (quad == 1ULL) ? -s : (quad == 2ULL) ? -c : s;
 }
 
-static inline uint32_t am_ctz64(uint64_t mask) {
-#if defined(__GNUC__) || defined(__clang__)
-    return (uint32_t)__builtin_ctzll(mask);
-#else
-    uint32_t n = 0U;
-    while ((mask & 1ULL) == 0ULL) {
-        mask >>= 1;
-        n += 1U;
-    }
-    return n;
-#endif
-}
-
-/* ========================================================================= */
-/* Internal Validation, Slot Allocation & Analytical Step Helpers            */
-/* ========================================================================= */
+/* ---- Internal Validation, Slot Allocation & Analytical Step Helpers ---- */
 
 static bool am_spring_cfg_valid(AmSpringConfig cfg) {
     if (!am_isfinite_d(cfg.stiffness) || !am_isfinite_d(cfg.damping) ||
@@ -152,75 +166,26 @@ static bool am_spring_cfg_valid(AmSpringConfig cfg) {
     return am_isfinite_d(km) && am_isfinite_d(gm) && km > 0.0;
 }
 
-static bool am_hero_rect_valid(AmHeroRect r) {
-    return am_isfinite_f(r.x) && am_isfinite_f(r.y) && am_isfinite_f(r.w) &&
-           am_isfinite_f(r.h) && am_isfinite_f(r.radius) && am_isfinite_f(r.opacity);
-}
+#define am_hero_rect_valid(r) (am_anim_s_rect_finite((const uint8_t *)&(r), (int64_t)sizeof(AmHeroRect)) == 1)
 
-static uint16_t am_slot_next_gen(AmAnimSlot *s) {
-    uint16_t g = (uint16_t)(s->generation + 1U);
-    return g == 0U ? 1U : g;
-}
-
-static AmAnimSlot *am_alloc_slot_init(AmAnimEngine *eng,
-                                      uint32_t node_id,
-                                      uint8_t kind,
-                                      uint8_t prop_kind,
-                                      uint8_t value_format,
-                                      uint8_t flags,
-                                      double pos,
-                                      double vel,
-                                      double target,
-                                      AmAnimHandle *out_handle) {
-    uint64_t free_mask = ~eng->active_mask;
-    if (free_mask == 0ULL) return NULL;
-    uint32_t idx = am_ctz64(free_mask);
-    if (idx >= AM_ANIM_MAX_SLOTS) return NULL;
-    AmAnimSlot *s = &eng->slots[idx];
-    uint16_t gen = am_slot_next_gen(s);
-    eng->active_mask |= (1ULL << idx);
-    eng->active_count += 1U;
-    s->generation = gen;
+/* Claim a slot via the leaf (metadata + generation handle), then seed its f64 state; NULL when full. */
+static AmAnimSlot *am_alloc_slot_init(AmAnimEngine *eng, uint32_t node_id, uint8_t kind, uint8_t prop_kind,
+                                      uint8_t value_format, uint8_t flags, double pos, double vel,
+                                      double target, AmAnimHandle *out_handle) {
+    int64_t p = am_anim_s_alloc((uint8_t *)eng, AM_ANIM_SZ, node_id, kind, prop_kind, value_format, flags);
+    if (p == 0) return NULL;
+    out_handle->slot = (uint16_t)(p & 0xFFFF);
+    out_handle->generation = (uint16_t)(p >> 16);
+    AmAnimSlot *s = &eng->slots[out_handle->slot];
     s->pos = pos;
     s->vel = vel;
     s->target = target;
-    s->node_id = node_id;
-    s->kind = kind;
-    s->prop_kind = prop_kind;
-    s->value_format = value_format;
-    s->flags = flags;
-    out_handle->slot = (uint16_t)idx;
-    out_handle->generation = gen;
     return s;
 }
 
-static void am_deactivate_slot(AmAnimEngine *eng, uint32_t idx) {
-    uint64_t bit = 1ULL << idx;
-    if ((eng->active_mask & bit) != 0ULL) {
-        eng->active_mask &= ~bit;
-        if (eng->active_count > 0U) eng->active_count -= 1U;
-    }
-    eng->slots[idx].kind = (uint8_t)AM_ANIM_NONE;
-    /* Bump per-slot generation so retained handles become stale without cross-slot wrap exhaustion. */
-    eng->slots[idx].generation = am_slot_next_gen(&eng->slots[idx]);
-}
-
-static int am_slot_idx(const AmAnimEngine *eng, AmAnimHandle h) {
-    if (eng == NULL || !am_anim_handle_valid(h) || (eng->active_mask & (1ULL << h.slot)) == 0ULL) {
-        return -1;
-    }
-    const AmAnimSlot *s = &eng->slots[h.slot];
-    return (s->generation == h.generation && s->kind != (uint8_t)AM_ANIM_NONE) ? (int)h.slot : -1;
-}
-
-static const AmAnimSlot *am_lookup_slot_const(const AmAnimEngine *eng, AmAnimHandle h) {
-    int idx = am_slot_idx(eng, h);
-    return idx < 0 ? NULL : &eng->slots[idx];
-}
-
-static AmAnimSlot *am_lookup_slot(AmAnimEngine *eng, AmAnimHandle h) {
-    int idx = am_slot_idx(eng, h);
-    return idx < 0 ? NULL : &eng->slots[idx];
+/* Live slot index for handle h (kind must match unless AM_ANIM_NONE), else -1 (NULL engine included). */
+static int64_t am_slot_idx(const AmAnimEngine *eng, AmAnimHandle h, AmAnimKind kind) {
+    return am_anim_s_slot_idx((const uint8_t *)eng, AM_ANIM_SZ, h.slot, h.generation, (int64_t)kind);
 }
 
 /*
@@ -228,15 +193,8 @@ static AmAnimSlot *am_lookup_slot(AmAnimEngine *eng, AmAnimHandle h) {
  *   m * x'' + c * x' + k * x = 0,  x(t) = pos(t) - target.
  * Returns true iff settled at target.
  */
-static bool am_step_spring_ode(double *io_pos,
-                               double *io_vel,
-                               double target,
-                               double k,
-                               double c,
-                               double m,
-                               double pos_eps,
-                               double vel_eps,
-                               double dt_s) {
+static bool am_step_spring_ode(double *io_pos, double *io_vel, double target, double k, double c, double m,
+                               double pos_eps, double vel_eps, double dt_s) {
     double x0 = *io_pos - target;
     double v0 = *io_vel;
     if (dt_s <= 0.0) {
@@ -378,38 +336,27 @@ static bool am_step_decay(AmAnimSlot *s, double dt_s, double *out_display_pos) {
     return false;
 }
 
-/* ========================================================================= */
-/* Public Lifecycle & Query API                                              */
-/* ========================================================================= */
+/* ---- Public Lifecycle & Query API ---- */
 
-void am_anim_init(AmAnimEngine *eng) {
-    if (eng == NULL) return;
-    /* Volatile byte loop avoids compiler libc memset synthesis in freestanding builds. */
-    volatile uint8_t *p = (volatile uint8_t *)eng;
-    for (size_t i = 0; i < sizeof(AmAnimEngine); ++i) p[i] = 0U;
-    eng->next_gen = 1U;
-}
-
+void am_anim_init(AmAnimEngine *eng) { (void)am_anim_s_init((uint8_t *)eng, AM_ANIM_SZ); }
 uint32_t am_anim_active_count(const AmAnimEngine *eng) { return eng ? eng->active_count : 0U; }
-bool am_anim_is_active(const AmAnimEngine *eng, AmAnimHandle handle) { return am_lookup_slot_const(eng, handle) != NULL; }
+bool am_anim_is_active(const AmAnimEngine *eng, AmAnimHandle h) { return am_slot_idx(eng, h, AM_ANIM_NONE) >= 0; }
 
 bool am_anim_cancel(AmAnimEngine *eng, AmAnimHandle handle) {
-    if (am_lookup_slot(eng, handle) == NULL) return false;
-    am_deactivate_slot(eng, (uint32_t)handle.slot);
-    return true;
+    int64_t idx = am_slot_idx(eng, handle, AM_ANIM_NONE);
+    return idx >= 0 && am_anim_s_release((uint8_t *)eng, AM_ANIM_SZ, idx) == 0;
 }
 
 bool am_anim_get_state(const AmAnimEngine *eng, AmAnimHandle handle, double *out_pos, double *out_vel) {
-    const AmAnimSlot *s = am_lookup_slot_const(eng, handle);
-    if (s == NULL) return false;
+    int64_t idx = am_slot_idx(eng, handle, AM_ANIM_NONE);
+    if (idx < 0) return false;
+    const AmAnimSlot *s = &eng->slots[idx];
     if (out_pos != NULL) *out_pos = (s->kind == (uint8_t)AM_ANIM_DECAY) ? am_decay_display_pos(s) : s->pos;
     if (out_vel != NULL) *out_vel = s->vel;
     return true;
 }
 
-/* ========================================================================= */
-/* Public Presets & Pure Stateless Physics Primitives                        */
-/* ========================================================================= */
+/* ---- Public Presets & Pure Stateless Physics Primitives ---- */
 
 AmSpringConfig am_anim_spring_preset(AmSpringPreset preset) {
     AmSpringConfig cfg = { 400.0, 36.0, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS };
@@ -495,9 +442,7 @@ int32_t am_anim_to_fixed(double value, AmAnimValueFormat fmt) {
     return (int32_t)((scaled >= 0.0) ? (scaled + 0.5) : (scaled - 0.5));
 }
 
-/* ========================================================================= */
-/* Public Stateful Slot Launch, Retargeting & 120 Hz Tick                    */
-/* ========================================================================= */
+/* ---- Public Stateful Slot Launch, Retargeting & 120 Hz Tick ---- */
 
 AmAnimHandle am_anim_spring_start(AmAnimEngine *eng, uint32_t node_id, uint8_t prop_kind,
                                   uint8_t value_format, double pos, double vel,
@@ -519,10 +464,9 @@ AmAnimHandle am_anim_spring_start(AmAnimEngine *eng, uint32_t node_id, uint8_t p
 }
 
 bool am_anim_spring_retarget(AmAnimEngine *eng, AmAnimHandle handle, double new_target) {
-    if (!am_isfinite_d(new_target)) return false;
-    AmAnimSlot *s = am_lookup_slot(eng, handle);
-    if (s == NULL || s->kind != (uint8_t)AM_ANIM_SPRING) return false;
-    s->target = new_target;
+    int64_t idx = am_slot_idx(eng, handle, AM_ANIM_SPRING);
+    if (!am_isfinite_d(new_target) || idx < 0) return false;
+    eng->slots[idx].target = new_target;
     return true;
 }
 
@@ -602,9 +546,9 @@ AmAnimHandle am_anim_hero_start(AmAnimEngine *eng, uint32_t node_id, AmHeroRect 
 }
 
 bool am_anim_hero_get_rect(const AmAnimEngine *eng, AmAnimHandle handle, AmHeroRect *out_rect) {
-    if (out_rect == NULL) return false;
-    const AmAnimSlot *s = am_lookup_slot_const(eng, handle);
-    if (s == NULL || s->kind != (uint8_t)AM_ANIM_HERO) return false;
+    int64_t idx = am_slot_idx(eng, handle, AM_ANIM_HERO);
+    if (out_rect == NULL || idx < 0) return false;
+    const AmAnimSlot *s = &eng->slots[idx];
     *out_rect = am_anim_hero_eval(&s->u.hero.from, &s->u.hero.to, s->pos);
     return true;
 }
@@ -614,11 +558,10 @@ uint32_t am_anim_tick(AmAnimEngine *eng, uint32_t dt_us, AmAnimOut *out, uint32_
     double dt_s = (double)dt_us * 1.0e-6;
     if (dt_s > 60.0) dt_s = 60.0;
 
-    uint64_t mask = eng->active_mask;
-    uint32_t ticked = 0U, written = 0U;
-    while (mask != 0ULL) {
-        uint32_t idx = am_ctz64(mask);
-        mask &= (mask - 1ULL);
+    uint32_t ticked = 0U;
+    int64_t written = 0;
+    for (uint64_t mask = eng->active_mask; mask != 0ULL; mask &= mask - 1ULL) {
+        uint32_t idx = (uint32_t)__builtin_ctzll(mask);
         AmAnimSlot *s = &eng->slots[idx];
 
         double emit_val = s->pos;
@@ -636,26 +579,20 @@ uint32_t am_anim_tick(AmAnimEngine *eng, uint32_t dt_us, AmAnimOut *out, uint32_
                                          (double)s->u.hero.pos_eps, (double)s->u.hero.vel_eps, dt_s);
             emit_val = s->pos;
         } else {
-            am_deactivate_slot(eng, idx);
+            am_anim_s_release((uint8_t *)eng, AM_ANIM_SZ, idx);
             continue;
         }
 
         ticked += 1U;
-        bool emitted = (out == NULL);
-        if (out != NULL && written < out_cap) {
-            out[written].node_id = s->node_id;
-            out[written].prop_kind = s->prop_kind;
-            out[written].value_format = s->value_format;
-            out[written].settled = settled ? 1U : 0U;
-            out[written].slot_index = (uint8_t)idx;
-            out[written].value = am_anim_to_fixed(emit_val, (AmAnimValueFormat)s->value_format);
-            written += 1U;
-            emitted = true;
-        }
-        /* Keep a settled slot alive if out_cap truncated its final target record. */
-        if (settled && emitted) am_deactivate_slot(eng, idx);
+        /* Quantize only records that fit (no FP work or FE_OVERFLOW on truncation); the leaf keeps a settled
+         * slot alive if out_cap truncated its final target record. */
+        int32_t q = (out != NULL && written < (int64_t)out_cap)
+                        ? am_anim_to_fixed(emit_val, (AmAnimValueFormat)s->value_format) : 0;
+        written = am_anim_s_emit((uint8_t *)eng, AM_ANIM_SZ, (uint8_t *)out,
+                                 out != NULL ? (int64_t)out_cap * (int64_t)sizeof(AmAnimOut) : 0, written, idx,
+                                 settled, q);
     }
 
     eng->total_ticks += 1ULL;
-    return (out != NULL) ? written : ticked;
+    return (out != NULL) ? (uint32_t)written : ticked;
 }

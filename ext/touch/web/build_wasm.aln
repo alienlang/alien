@@ -552,6 +552,10 @@
 (def- executable ((name str)) -> (? str) (!fs-ro !exec)
   (if (s/starts-with name "/") (if (sh/exec-p name) name nil) (sh/which name)))
 
+;; Resolve an explicit tool override without collapsing symlinks (bare names use PATH).
+(def- explicit-exe ((name str)) -> (? str) (!fs-ro !exec)
+  (if (s/contains name "/") (if (sh/exec-p name) name nil) (executable name)))
+
 ;; Extract the colon-separated `programs:` directories from `cc --print-search-dirs` output.
 (def- search-program-dirs ((lines (list str))) -> (list str)
   (if (null lines)
@@ -640,8 +644,16 @@
                       '("producers" "sourceMappingURL" "target_features"))))
     (strip-custom-loop b 8 drop-names (list (sub b 0 8)))))
 
+;; Compile the hidden Typed Alien-S am_anim slot-pool leaf to a freestanding wasm32-none relocatable object.
+(def- anim-leaf ((alien str) (core str) (tmp str)) -> (list str) !exec
+  (let ((obj (cat tmp "/am_anim_leaf_s.o")))
+    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-O2"
+                   "--file" (cat core "/am_anim_leaf_s.aln") "--out-obj" obj))
+    (list obj)))
+
 ;; Stage the build privately and publish only after all gates pass.
-(def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool)) -> i64 (!fs-ro !fs !io !exec !try)
+(def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool) (alien str))
+  -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (core-eng (if dev (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
                      (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
@@ -659,7 +671,7 @@
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
     (let ((objects (append (compile-files aux-src aux-flags tmp nil)
-                           (compile-files core-src core-flags tmp nil))))
+                           (append (anim-leaf alien core tmp) (compile-files core-src core-flags tmp nil)))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--merge-data-segments" "--lto-O3" "-o" wasm) objects)))
   (check-bound-sources core (bound-sources))
@@ -711,7 +723,7 @@
 ;; CLI uses the script location so it can build from outside the repo root.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((args (cdr (sys-argv))) (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
-         (web (sh/dirname script)))
+         (web (or (sh/abs-path (sh/dirname script)) ".")))
     (if (not (and (includes (len args) '(1 3)) (includes (car args) '("--release" "--dev" "--aot-core"))
                   (or (= (len args) 1) (equal (car (cdr args)) "--out-dir"))))
       (progn (print-err "usage: build_wasm.aln (--release|--dev|--aot-core) [--out-dir DIR]") 2)
@@ -719,10 +731,19 @@
              (override (if (equal preferred "") (sh/getenv-or "CLANG" "") preferred))
              (tools (find-toolchain (if (equal override "") '("clang" "clang.par") (list override))))
              (gzip (executable "gzip")) (mode (car args))
+             (env-alien (sh/getenv-or "ALIEN_DRIVER" ""))
+             (alien (let ((b (cat (sh/dirname (sh/dirname (sh/dirname web))) "/build/alien")))
+                      (cond ((not (equal env-alien "")) (explicit-exe env-alien)) ((sh/exec-p b) b)
+                            (t (executable "alien")))))
              (out-dir (if (= (len args) 3) (car (cdr (cdr args))) "build/wasm")))
         (cond
           ((equal (at tools 0) "") (print-err "[SKIP] Wasm build: clang with wasm-ld not found") 1)
           ((not gzip) (print-err "[SKIP] Wasm build: gzip not found") 1)
           ((equal mode "--aot-core")
            (sh/with-temp-dir "alien-wasm-aot" (lambda ((tmp str)) (build-aot-core web out-dir tmp tools gzip))))
-          (t (sh/with-temp-dir "alien-wasm" (lambda ((tmp str)) (build web out-dir tmp tools gzip (equal mode "--dev"))))))))))
+          ((and (not alien) (not (equal env-alien "")))
+           (print-err (cat "error: ALIEN_DRIVER is not an executable Alien driver: " env-alien)) 2)
+          ((not alien)
+           (print-err "[SKIP] Wasm build: build/alien (Typed Alien-S wasm32-none) not found") 1)
+          (t (sh/with-temp-dir "alien-wasm"
+               (lambda ((tmp str)) (build web out-dir tmp tools gzip (equal mode "--dev") (or alien ""))))))))))
