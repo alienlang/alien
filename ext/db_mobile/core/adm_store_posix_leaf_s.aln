@@ -2,9 +2,11 @@
 ;;; Compiled via `build/alien --alien-s --hidden --out-obj` for Linux/Android x86-64+AArch64 and Apple Mach-O64
 ;;; (iOS, iOS Simulator, macOS) with zero GC, zero runtime init, zero undefined symbols, and hidden visibility.
 ;;; Retires the section 5 ancestry barrier path walk, the edition-delete directory batch filter, the bounded
-;;; edition-dir/engine-file listing row append, the zero-GC canonical log/segment sequence-name parser, and the S9
-;;; destroy per-edition action plan from
+;;; edition-dir/engine-file listing row append, the zero-GC canonical log/segment sequence-name parser, the S9
+;;; destroy per-edition action plan, and (Wave 12F) the name-directory lifecycle plan, the pinned manifest/active-log
+;;; descriptor routing, the engine-listing cache handoff, and a zero-GC edition-dir/engine-file name classifier from
 ;;; ext/db_mobile/core/adm_store_posix.c; the syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C.
+;;; C11 prototypes are the verbatim --emit-header lines: Waves 10F/11D in adm_leaf_s.h, Wave 12F in adm_store_posix.c.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
 ;; Batch geometry shared with delete_edition_contents_except_depth: 64 rows x 256 bytes (NUL-terminated names).
@@ -162,3 +164,94 @@
             (t (put! act i 2))))
         (set! i (+ i 1)))
       (return ed_cnt))))
+
+;; Wave 12F name-directory lifecycle plan for store_open_locked_name_dir (mode 0 = open, 1 = create, 2 = destroy).
+;; step 0 maps the fstatat outcome k (0 = dir, 1 = non-dir, 2 = ENOENT, 3 = other errno; open skips the stat with
+;; k = 0) to 1 = open it, 2 = mkdirat then open (create of an absent name), 0 = ADM_OK with no name fd (destroy of an
+;; absent name), or ADM_ERR_EXISTS (-4) / ADM_ERR_CORRUPT (-6) / ADM_ERR_PERSIST_FAILED (-7). step 1 maps a create or
+;; destroy open failure (k 0 = ENOTDIR/ELOOP, 1 = other errno) to -4 / -6 / -7. Anything else is ADM_ERR_BAD_ARG (-1).
+(def adm_sp_s_name_dir_plan ((mode i64) (step i64) (k i64)) -> i64
+  (if (or (< mode 0) (> mode 2) (< k 0) (< step 0) (> step 1)) (return -1))
+  (if (= step 1)
+    (progn
+      (if (or (= mode 0) (> k 1)) (return -1))
+      (if (= k 1) (return -7))
+      (return (if (= mode 1) -4 -6))))
+  (if (= mode 0) (return (if (= k 0) 1 -1)))
+  (cond
+    ((= k 0) (return 1))
+    ((= k 1) (return (if (= mode 1) -4 -6)))
+    ((= k 2) (return (if (= mode 1) 2 0)))
+    ((= k 3) (return -7))
+    (t (return -1))))
+
+;; Wave 12F pinned-descriptor routing for cache_get_fd: exact "manifest.0" / "manifest.1" resolve to m0 / m1 when
+;; those are open, and the canonical "log-<lseq>.adml" resolves to the active log lfd when lfd >= 0 and lseq > 0.
+;; Returns the pinned fd (>= 0), or -1 when nm is NULL/short or nothing is pinned (caller uses the LRU cache).
+(def adm_sp_s_pinned_fd ((nm (slice u8)) (m0 i64) (m1 i64) (lfd i64) (lseq i64)) -> i64
+  (let ((n i64 (len nm)))
+    (if (or (slice-null? nm) (< n 10)) (return -1))
+    (if (and (= n 10) (= (load-u64 nm 0) 8391162021251277165) (= (at nm 8) 46))
+      (let ((d i64 (at nm 9)))
+        (if (and (= d 48) (>= m0 0)) (return m0))
+        (if (and (= d 49) (>= m1 0)) (return m1))
+        (return -1)))
+    (if (or (< lfd 0) (<= lseq 0)) (return -1))
+    (if (= (call-leaf adm_sp_s_seq_name 0 nm) lseq) (return lfd))
+    (return -1)))
+
+;; Wave 12F engine-listing cache handoff: copy n rows of w bytes from source s into destination d. Returns n, -3 when d
+;; holds fewer than n rows (caller rescans the directory), or -2 on NULL/negative arguments or n beyond s's rows (fail
+;; closed instead of over-reading); d is untouched on every reject.
+(def adm_sp_s_rows_copy ((d (slice u8 mut)) (s (slice u8)) (n i64) (w i64)) -> i64
+  (let ((dl i64 (len d)) (sl i64 (len s)))
+    (if (or (slice-null? s) (< dl 0) (< sl 0) (and (slice-null? d) (!= dl 0))) (return -2))
+    (if (or (< w 1) (< n 0) (> n (/ sl w))) (return -2))
+    (if (> n (/ dl w)) (return -3))
+    (let ((nb i64 (* n w)) (i i64 0))
+      (while (< i nb)
+        (put! d i (at s i))
+        (set! i (+ i 1)))
+      (return n))))
+
+;; 1 iff s[i..end) is a canonical u60 decimal: 1..19 digits, no leading zero (a lone "0" only when z = 1), <= 2^60 - 1.
+(def- adm_sp_s_canon_u60 ((s (slice u8)) (i i64) (end i64) (z i64)) -> i64
+  (let ((n i64 (- end i)))
+    (if (or (< i 0) (< n 1) (> n 19) (> end (len s))) (return 0))
+    (if (and (= z 1) (= n 1) (= (at s i) 48)) (return 1))
+    (if (or (< (at s i) 49) (> (at s i) 57)) (return 0))
+    (if (!= (call-leaf adm_sp_s_dec_end s i end) end) (return 0))
+    (return (if (>= (call-leaf adm_sp_s_dec_u60 s i end) 0) 1 0))))
+
+;; 1 iff s[3..19) is 16 lowercase hex digits (the edition id of an "ed-" directory name); caller checks len 19.
+(def- adm_sp_s_hex16 ((s (slice u8))) -> i64
+  (let ((i i64 3))
+    (while (< i 19)
+      (let ((c i64 (at s i)))
+        (if (and (or (< c 48) (> c 57)) (or (< c 97) (> c 102))) (return 0)))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Wave 12F zero-GC name class replacing the GC host-codec adm_edition_dir_valid / adm_engine_file_name_valid /
+;; adm_post_create_engine_file FFI round trips: 1 = "ed-<16 lowercase hex>", 2 = engine file written by S4 creation
+;; ("manifest.0", "manifest.1", "genesis.adms", "log-1.adml"), 3 = any other engine file ("log-<u60>.adml",
+;; "seg-<u60>-<u60 or 0>.adms", canonical, <= 32 bytes), 0 = anything else, NULL, or out-of-range length.
+(def adm_sp_s_name_class ((nm (slice u8))) -> i64
+  (let ((n i64 (len nm)))
+    (if (or (slice-null? nm) (< n 10) (> n 32)) (return 0))
+    (if (and (= (at nm 0) 101) (= (at nm 1) 100) (= (at nm 2) 45))
+      (return (if (and (= n 19) (= (call-leaf adm_sp_s_hex16 nm) 1)) 1 0)))
+    (if (and (= n 10) (= (load-u64 nm 0) 8391162021251277165) (= (at nm 8) 46) (or (= (at nm 9) 48) (= (at nm 9) 49)))
+      (return 2))
+    (if (and (= n 12) (= (load-u64 nm 0) 3347134892410299751) (= (load-u32 nm 8) 1936548961)) (return 2))
+    (if (= (load-u32 nm 0) 761753452)
+      (progn
+        (if (or (> n 28) (!= (at nm (- n 5)) 46) (!= (load-u32 nm (- n 4)) 1819108449)) (return 0))
+        (if (= (call-leaf adm_sp_s_canon_u60 nm 4 (- n 5) 0) 0) (return 0))
+        (return (if (and (= n 10) (= (at nm 4) 49)) 2 3))))
+    (if (or (< n 12) (!= (load-u32 nm 0) 761750899) (!= (at nm (- n 5)) 46) (!= (load-u32 nm (- n 4)) 1936548961))
+      (return 0))
+    (let ((d i64 (call-leaf adm_sp_s_dec_end nm 4 (- n 5))))
+      (if (or (<= d 4) (>= d (- n 5)) (!= (at nm d) 45)) (return 0))
+      (if (= (call-leaf adm_sp_s_canon_u60 nm 4 d 0) 0) (return 0))
+      (return (if (= (call-leaf adm_sp_s_canon_u60 nm (+ d 1) (- n 5) 1) 1) 3 0)))))
