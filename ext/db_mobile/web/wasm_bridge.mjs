@@ -245,19 +245,10 @@ export class WasmSealBridge {
       [[4, s0.byteLength], [4, s1.byteLength], [0, s0], [0, s1]], 40 + 16 * 48 + 65536, (r) => r >= 40n + 65536n,
     );
     try {
-      const h = C.wcCtl(17, [out.subarray(0, 40), BigInt(out.byteLength)]);
-      if (!Array.isArray(h)) throw this._poisonAbi('select_open layout');
-      const nL = Number(h[1]), logs = [];
-      for (let i = 0, o = 40; i < nL; i++, o += 48) {
-        logs.push({
-          seq: C.readU64LE(out, o), salt: out.slice(o + 8, o + 32),
-          firstLsn: C.readU64LE(out, o + 32), replayEndLsn: C.readU64LE(out, o + 40),
-        });
-      }
-      return {
-        selectedSlot: Number(h[0]), generation: h[2], cutLsn: h[3], durableFrontier: h[4], logs,
-        unsealedSlot: out.slice(40 + nL * 48, 40 + nL * 48 + 65536),
-      };
+      // Wasm op 17 validates the full layout and parses header, 48B seal-log ring, and unsealed slot.
+      const sel = C.wcCtl(17, [out]);
+      if (!sel) throw this._poisonAbi('select_open layout');
+      return sel;
     } finally { out.fill(0); }
   }
   sealSegment(kr, sk, fn, s24, raw, cs = 65536) {
