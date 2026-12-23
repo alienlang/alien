@@ -503,12 +503,12 @@
     (if (fx>= i end) acc (all-opq-chunk px (fx+ i 1) end (fxand acc (i32-vec-ref px i)))))
 
   ;; Checks whether every pixel in px[i..n) has alpha == 255 (signed i32 >> 24 == -1): exits in O(1) at px[i] on
-  ;; transparent canvases, then scans in 4096-pixel vectorized chunks with early exit on the first non-opaque chunk.
+  ;; transparent canvases, then scans in 65536-pixel vectorized chunks with early exit on the first non-opaque chunk.
   (def all-opq-i32 ((px &i32-vec) (i i64) (n i64) (acc i64)) -> i64
     (cond
       ((fx>= i n) acc)
       ((not (fx= (fxshr (i32-vec-ref px i) 24) -1)) 0)
-      (t (let* ((e0 (fx+ i 4096))
+      (t (let* ((e0 (fx+ i 65536))
                 (end (if (fx< e0 n) e0 n))
                 (r (all-opq-chunk px i end acc)))
            (if (not (fx= (fxshr r 24) -1)) 0 (all-opq-i32 px end n r))))))

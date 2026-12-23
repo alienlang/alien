@@ -134,21 +134,34 @@
         (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2))) buf (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2))
                  (end (fx+ off0 (fxshl cnt 2))) (end4 (fx+ off0 (fxshl (fxand cnt -4) 2))) (px (pack-le-rgba r g b a))
                  ((b1 !u8-vec) (fill-span-4! buf off0 end4 px))) (fill-span-1! b1 end4 end px))))))
+  ;; Fast division-free opaque-dst straight-alpha span loop for RGB in [0, 255] (exact bit-for-bit match to (t+127)/255).
+  (def- blend-span-fast! ((buf !u8-vec) (off i64) (end i64) (rc i64) (gc i64) (bc i64) (inv i64)) -> !u8-vec
+    (if (fx>= off end) buf
+      (let* ((tr (fx+ rc (fx* (u8-vec-ref buf off) inv))) (dr (fxshr (fx+ tr (fxshr tr 8)) 8))
+             (tg (fx+ gc (fx* (u8-vec-ref buf (fx+ off 1)) inv))) (dg (fxshr (fx+ tg (fxshr tg 8)) 8))
+             (tb (fx+ bc (fx* (u8-vec-ref buf (fx+ off 2)) inv))) (db (fxshr (fx+ tb (fxshr tb 8)) 8))
+             (px (fxor dr (fxor (fxshl dg 8) (fxor (fxshl db 16) 4278190080)))))
+        (blend-span-fast! (u8-vec-set-u32 buf off px) (fx+ off 4) end rc gc bc inv))))
+  ;; Cold fallback straight-alpha pixel blender preserving exact division behavior for out-of-range RGB channels.
   (def- blend-px! ((buf !u8-vec) (off i64) (sr i64) (sg i64) (sb i64) (sa i64) (inv i64)) -> !u8-vec
-    (let* ((dr (lim/lim-fxd (fx+ (fx+ (fx* sr sa) (fx* (at buf off) inv)) 127) 255))
-           (dg (lim/lim-fxd (fx+ (fx+ (fx* sg sa) (fx* (at buf (fx+ off 1)) inv)) 127) 255))
-           (db (lim/lim-fxd (fx+ (fx+ (fx* sb sa) (fx* (at buf (fx+ off 2)) inv)) 127) 255)))
+    (let* ((dr (lim/lim-fxd (fx+ (fx+ (fx* sr sa) (fx* (u8-vec-ref buf off) inv)) 127) 255))
+           (dg (lim/lim-fxd (fx+ (fx+ (fx* sg sa) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 127) 255))
+           (db (lim/lim-fxd (fx+ (fx+ (fx* sb sa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 127) 255)))
       (u8-vec-set-u32 buf off (pack-le-rgba dr dg db 255))))
+  ;; Cold fallback span loop delegating each pixel to blend-px! when RGB falls outside [0, 255].
   (def- blend-span-go! ((buf !u8-vec) (off i64) (end i64) (sr i64) (sg i64) (sb i64) (sa i64) (inv i64)) -> !u8-vec
     (if (fx>= off end) buf (blend-span-go! (blend-px! buf off sr sg sb sa inv) (fx+ off 4) end sr sg sb sa inv)))
-  ;; Blend straight-alpha RGBA color over `[x0, x1)` on row `y` (fast-paths a==0 no-op and a==255 opaque fill).
+  ;; Blend straight-alpha RGBA color over `[x0, x1)` on row `y` (fast-paths a==0 no-op, a==255 opaque, and 0..255 RGB).
   (def v18-blend-span-rgba! ((buf !u8-vec) (bw i64) (bh i64) (y i64) (x0 i64) (x1 i64)
                              (r i64) (g i64) (b i64) (a i64)) -> !u8-vec (let ((aa (_cu/clampi a 0 255))) (cond
         ((fx<= aa 0) buf) ((fx>= aa 255) (v18-fill-span-rgba! buf bw bh y x0 x1 r g b 255))
         ((or (fx<= bw 0) (fx> bw 2560) (fx<= bh 0) (fx> bh 1600) (fx< y 0) (fx>= y bh)) buf) (t
          (let* ((ax0 (_cu/clampi x0 0 bw)) (ax1 (_cu/clampi x1 0 bw)) (cnt (fx- ax1 ax0)))
-           (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2))) buf (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2))
-                    (end (fx+ off0 (fxshl cnt 2)))) (blend-span-go! buf off0 end r g b aa (fx- 255 aa)))))))))
+           (if (or (fx<= cnt 0) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2))) buf
+             (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2)) (end (fx+ off0 (fxshl cnt 2))) (inv (fx- 255 aa)))
+               (if (and (fx>= r 0) (fx<= r 255) (fx>= g 0) (fx<= g 255) (fx>= b 0) (fx<= b 255))
+                 (blend-span-fast! buf off0 end (fx+ (fx* r aa) 128) (fx+ (fx* g aa) 128) (fx+ (fx* b aa) 128) inv)
+                 (blend-span-go! buf off0 end r g b aa inv)))))))))
   ;; Normalize four per-corner circular radii (re-exported from `browser.web_v18_rrect`).
   (def v18-norm-radii-p ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> PaintRRectV18
     (r18/v18-norm-radii-p x y bw bh tl tr br bl))

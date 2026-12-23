@@ -1941,12 +1941,12 @@
               (iota (if is-rad (m/init-iota! (f64-vec-make 256 0.0) 0 256) (f64-vec-make 0 0.0))))
          (fill-ops-loop! nil w1 (op-work-by0 w1) nil px (f64-vec-make 0 0.0) iota w h nil)))))
 
-  ;; Converts packed RGBA i32-vec into an affine !u8-vec via chunked bulk copies (safe past 64 MiB string cap).
+  ;; Converts packed RGBA i32-vec into an affine !u8-vec via L2-hot 64 KiB bulk copies (safe past 64 MiB string cap).
   (def- px32-to-u8-chunk-mut ((px i32-vec) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i n)
       dst
       (let* ((rem (fx- n i))
-             (cnt (if (fx< rem 4194304) rem 4194304))
+             (cnt (if (fx< rem 16384) rem 16384))
              (s (bytes-from-tvec px i cnt))
              ((dst !u8-vec) (u8-vec-copy-str dst (fxshl i 2) s)))
         (px32-to-u8-chunk-mut px (fx+ i cnt) n dst))))
