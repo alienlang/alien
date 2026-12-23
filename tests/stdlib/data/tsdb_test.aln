@@ -7,10 +7,10 @@
 ;;; bit for bit, serially and through pmap-vec, before and after a snapshot round trip. Golden digests pin
 ;;; the bytes and results so every mode (-O1, -O2, GC64K, AArch64) must agree exactly.
 ;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/stdlib/data/tsdb_test.aln --run main
-(import tsdb :as db)
-(import tsdb_gorilla :as g)
-(import tsdb_index :as ix)
-(import tsdb_query :as q)
+(import store.tsdb :as db)
+(import store.tsdb_gorilla :as g)
+(import store.tsdb_index :as ix)
+(import store.tsdb_query :as q)
 (import result :as r)
 (import data_test_helpers :as th)
 
