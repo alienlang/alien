@@ -1470,14 +1470,15 @@
   (defmacro op-dec-slot-m (enc st e)
     `(let ((__e ,enc)) (cond ((fx= __e -1) -1) ((fx>= __e 0) (fx+ ,st __e)) (t (fx- ,e (fx- -2 __e))))))
 
-  ;; Writes 2 decoded fixed-capture slots at mem[dst..dst+2) from fcaps[i..i+2) using inline slot decode.
-  (def- op-put2 ((fcaps i64-vec) (m !i32-vec) (dst i64) (i i64) (st i64) (e i64)) -> !i32-vec
-    (put (put m dst (op-dec-slot-m (at fcaps i) st e)) (fx+ dst 1) (op-dec-slot-m (at fcaps (fx+ i 1)) st e)))
+  ;; Inline 2-slot fixed-capture writer (zero function call, zero rt_x64_wr_slow on m0!).
+  (defmacro op-put2! (fcaps m dst i st e)
+    `(let ((__ofc ,fcaps) (__od ,dst) (__oi ,i) (__ost ,st) (__oe ,e))
+       (put (put ,m __od (op-dec-slot-m (at __ofc __oi) __ost __oe)) (fx+ __od 1) (op-dec-slot-m (at __ofc (fx+ __oi 1)) __ost __oe))))
 
-  ;; @opt-hot Initializes mem[best+2 .. best+2+nc) from partial fixed-caps fcaps.
-  (def- op-init-slots ((fcaps i64-vec) (mem !i32-vec) (base i64) (st i64) (e i64) (i i64) (nc i64)) -> !i32-vec
+  ;; @opt-hot Initializes mem[best+2 .. best+2+nc) from partial fixed-caps fcaps (mem at param 0 -> __pwf!).
+  (def- op-init-slots ((mem !i32-vec) (fcaps i64-vec) (base i64) (st i64) (e i64) (i i64) (nc i64)) -> !i32-vec
     (if (fx>= i nc) mem
-      (op-init-slots fcaps (put mem (fx+ base i) (op-dec-slot-m (at fcaps i) st e)) base st e (fx+ i 1) nc)))
+      (op-init-slots (put mem (fx+ base i) (op-dec-slot-m (at fcaps i) st e)) fcaps base st e (fx+ i 1) nc)))
 
   ;; 7-param zero-backtracking one-pass capture loop (bne = (best<<34)|(nbc<<27)|e; inline single-bit ctz slot save).
   (def- op-loop ((tab i32-vec) (bcls str) (s str) (mem !i32-vec) (pos i64) (row i64) (bne i64)) -> !i32-vec
@@ -1513,10 +1514,10 @@
         (let* (((m0 !i32-vec) (put (put mem best st) (fx+ best 1) e))
                ((m1 !i32-vec) (cond
                                 ((fx= nc 0) (fill m0 (fx+ best 2) (fx+ best k) -1))
-                                ((fx= nc 2) (op-put2 fcaps m0 (fx+ best 2) 0 st e))
-                                ((fx= nc 4) (op-put2 fcaps (op-put2 fcaps m0 (fx+ best 2) 0 st e) (fx+ best 4) 2 st e))
-                                ((fx= nc 6) (op-put2 fcaps (op-put2 fcaps (op-put2 fcaps m0 (fx+ best 2) 0 st e) (fx+ best 4) 2 st e) (fx+ best 6) 4 st e))
-                                (t (op-init-slots fcaps m0 (fx+ best 2) st e 0 nc)))))
+                                ((fx= nc 2) (op-put2! fcaps m0 (fx+ best 2) 0 st e))
+                                ((fx= nc 4) (op-put2! fcaps (op-put2! fcaps m0 (fx+ best 2) 0 st e) (fx+ best 4) 2 st e))
+                                ((fx= nc 6) (op-put2! fcaps (op-put2! fcaps (op-put2! fcaps m0 (fx+ best 2) 0 st e) (fx+ best 4) 2 st e) (fx+ best 6) 4 st e))
+                                (t (op-init-slots m0 fcaps (fx+ best 2) st e 0 nc)))))
           (if (onepass-init-done op)
             (put m1 2 1)
             (op-loop (onepass-tab op) (onepass-bcls op) s m1 st 0
