@@ -197,6 +197,23 @@ For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_ND
 (export-c "exact_compute" my-compute ((a i64) (b f64)) -> f64)
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+/// Import a C function from libc / libm / host code (callers require !ffi)
+extern "C" "hypot" fn `c-hypot`(x: f64, y: f64) -> f64;
+
+extern "C" "strlen" fn `c-strlen`(s: `c-str`) -> i64;
+
+/// Export a pure or effectful Alien function with a C-ABI trampoline
+pub fn `my-compute`(a: i64, b: f64) -> f64 { `int->f64`(a) * 2.0 + b }
+
+export "C" "exact_compute" `my-compute`(a: i64, b: f64) -> f64;
+```
+
+</details>
+
 Static validation rules:
 - All C symbol names and `--lib-prefix` must match `^[A-Za-z_][A-Za-z0-9_]*$`, with zero collisions across `export-c`, `extern-c`, lifecycle exports, and `main`/`_start` (`__start` on Darwin, which prepends `_` to every symbol).
 - Reserved export names: an `export-c` name, and every lifecycle export a `--lib-prefix` generates (`<pfx>alien_*`), is rejected at compile time (`<name> is reserved: <why>`) when it
@@ -764,6 +781,21 @@ Save the Alien library as `calc.aln`:
 (export-c "calc_add_scaled" add-scaled ((a i64) (b f64)) -> f64)
 (export-c "calc_greet_len" greet-len ((s c-str)) -> i64)
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `add-scaled`(a: i64, b: f64) -> f64 { `int->f64`(a) * 10.0 + b }
+
+pub fn `greet-len`(s: str) -> i64 { len(s) }
+
+export "C" "calc_add_scaled" `add-scaled`(a: i64, b: f64) -> f64;
+
+export "C" "calc_greet_len" `greet-len`(s: `c-str`) -> i64;
+```
+
+</details>
 
 Save the C host as [`host.c`](../bench/audio_rt/probe/host.c):
 

@@ -110,6 +110,23 @@ Each guarantee below is normative, specified in the section named, and pinned by
 (struct AppSpec (name str) (doc str) (roles (list str)) (main (fn (AppCtx) OsProg)))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+enum osprog { osdone(code: i64, msg: str), osstep(req: osreq, k: fn(osres) -> osprog) }
+
+struct osreq { op: str, args: vec<any> }
+
+struct osres { ok: bool, val: any, err: str }
+
+struct appctx { role: str, args: list<str>, bag: map<str, any> }
+
+struct appspec { name: str, doc: str, roles: list<str>, main: fn(appctx) -> osprog }
+```
+
+</details>
+
 - **Combinators**: `(os-do req k)` builds a step; `(os-exit code msg)` ends the program.
   - `(os-let ((x req) ...) body...)` binds each successful value in sequence and exits with code `1` and the error on the first failure.
   - `(os-try (r req) body...)` binds the full `OsRes` so the app can handle expected errors (used by the negative proofs in section 12).

@@ -346,6 +346,27 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
   (if (> spend balance) 0 (- balance spend)))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+enum option<a> { none(), some(val: a) }
+
+/// Extracts a positive payload, falling back to a non-negative default.
+pub fn `unwrap-positive`(opt: option<i64>, fallback: i64 where fallback >= 0) -> (i64 where result >= 0) {
+  match opt {
+    none => fallback,
+    some(v) if v > 0 => v,
+    some(_) => fallback,
+  }
+}
+
+/// Debits an account without ever going negative or exceeding the starting balance.
+pub fn `debit-safe`(balance: i64 where balance >= 0, spend: i64 where spend >= 0) -> (i64 where result >= 0 && result <= balance) { if spend > balance { 0 } else { balance - spend } }
+```
+
+</details>
+
 **Rendered TypeScript** (live output of `build/alien-render --lang ts`):
 
 ```ts
@@ -489,6 +510,31 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   (ag/value-and-grad (lambda (p) (block-loss p x target)) params))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import ml.ops as f;
+
+import ml.nn as nn;
+
+import ml.autograd as ag;
+
+/// Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
+pub fn `block-loss`(params, x, target) {
+  let mlp = get(params, "mlp");
+  let h = `nn/rmsnorm-fwd`(get(params, "norm"), 1e-5, x);
+  let out = `f/t-add`(x, `nn/swiglu-fwd`(get(mlp, "w_gate"), get(mlp, "w_up"), get(mlp, "w_down"), h));
+  let diff = `f/t-sub`(out, target);
+  `f/t-mean`(`f/t-mul`(diff, diff), nil, nil)
+}
+
+/// Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
+pub fn `loss-and-grads`(params, x, target) { `ag/value-and-grad`(|p| `block-loss`(p, x, target), params) }
+```
+
+</details>
+
 **Rendered Python** (live output of `build/alien-render --lang py`):
 
 ```python
@@ -612,6 +658,31 @@ def loss_and_grads(params, x, target):
       (vec (v-text 2 (default-style) (str-cat "Count: " (int->str (State-count s))))
            (v-button 3 button-style "Increment" 1)))))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+//! Run through touch's checked frontend, not the general Alien CLI.
+struct state { count: i64 }
+
+/// Start the counter at zero on a fresh app instance.
+pub fn init() -> state { `make-state`(0) }
+
+/// Increment only on the counter button's committed tap binding.
+pub fn update(s: state, ev: event) {
+  cons(if `=`(`ev-handler-id`(ev), 1) { `make-state`(`state-count`(s) + 1) } else { s }, nil)
+}
+
+/// Keep widget identities stable so a tap updates the label without remounting.
+pub fn view(s: state) {
+  let_par { st = `make-style`(-1, -1, 0, 536870911, 0, 536870911, 16, 16, 16, 16, 16, 0, 1, -1, 3, 0, 255), `button-style` = `make-style`(1536, 704, 0, 536870911, 0, 536870911, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 255) } {
+    `v-vstack`(1, st, [`v-text`(2, `default-style`(), `str-cat`("Count: ", `int->str`(`state-count`(s)))), `v-button`(3, `button-style`, "Increment", 1)])
+  }
+}
+```
+
+</details>
 
 **Rendered Swift** (live output of `build/alien-render --lang swift examples/touch/counter.aln`):
 
@@ -745,6 +816,28 @@ It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zer
       (if (fx>= rem fixed-dt) (fx- fixed-dt 1) rem))))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `ag-step-count`(accum: i64, `dt-us`: i64, `fixed-dt`: i64, `max-sub`: i64) -> i64 {
+  if or(`fx<`(accum, 0), `fx<`(`dt-us`, 0), `fx<=`(`fixed-dt`, 0), `fx<=`(`max-sub`, 0)) { 0 } else {
+    let_par { raw = `fx/`(`fx+`(accum, `dt-us`), `fixed-dt`) } { if `fx>`(raw, `max-sub`) { `max-sub` } else { raw } }
+  }
+}
+
+pub fn `ag-next-accum`(accum: i64, `dt-us`: i64, `fixed-dt`: i64, `max-sub`: i64) -> i64 {
+  if or(`fx<`(accum, 0), `fx<`(`dt-us`, 0), `fx<=`(`fixed-dt`, 0), `fx<=`(`max-sub`, 0)) { 0 } else {
+    let total = `fx+`(accum, `dt-us`);
+    let steps = `ag-step-count`(accum, `dt-us`, `fixed-dt`, `max-sub`);
+    let rem = `fx-`(total, `fx*`(steps, `fixed-dt`));
+    if `fx>=`(rem, `fixed-dt`) { `fx-`(`fixed-dt`, 1) } else { rem }
+  }
+}
+```
+
+</details>
+
 **Rendered TypeScript** (live output of `build/alien-render --lang typescript`, semantics helpers elided):
 
 ```ts
@@ -873,8 +966,40 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
 (def app-routes () -> (res/Result route/Router web/WebErr)
   (route/router-build
     (list (route/make-routespec "GET" "/" 1)
-          (route/make-routespec "GET" "/api/users/:id<i64>" 2))))
+          (route/make-routespec "GET" "/api/items/:id<i64>" 2))))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result as res;
+
+import web.types as web;
+
+import web.router as route;
+
+import web.html as html;
+
+/// Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
+pub fn `greet-page`(name: str) -> web::webresp {
+  `web/resp-html-safe`(200, nil, `html/html-render-safe`(`html/h-el`('h1, nil, list(`html/h-text`(cat("Hello, ", name))))))
+}
+
+/// Dispatches matched routes to escaped HTML or a digit-checked JSON API.
+pub fn `handle-hit`(m: route::routematch) -> web::webresp {
+  if `fx=`(`route/routematch-id`(m), 1) { `greet-page`("<AlienWeb>") } else {
+    `web/resp-json`(200, cat("{\"id\":\"", cdr(`route/routematch-params`(m)[0]), "\"}"))
+  }
+}
+
+/// Compiles static and typed-parameter routes once at startup.
+pub fn `app-routes`() -> res::result<route::router, web::weberr> {
+  `route/router-build`(list(`route/make-routespec`("GET", "/", 1), `route/make-routespec`("GET", "/api/items/:id<i64>", 2)))
+}
+```
+
+</details>
 
 **Rendered Python** (live output of `build/alien-render --lang py`, semantics helpers elided):
 
@@ -902,7 +1027,7 @@ def handle_hit(m: route.Routematch) -> web.Webresp:
 
 # Compiles static and typed-parameter routes once at startup.
 def app_routes() -> res.Result[route.Router, web.Weberr]:
-    return route.router_build([route.make_routespec("GET", "/", 1), route.make_routespec("GET", "/api/users/:id<i64>", 2)])
+    return route.router_build([route.make_routespec("GET", "/", 1), route.make_routespec("GET", "/api/items/:id<i64>", 2)])
 ```
 
 **Deep links:** [Quickstart](docs/web.md#quick-start-http11-json-and-html) · [Typed Routing](docs/web.md#typed-routing-and-canonical-paths) · [Safe HTML](docs/web.md#safe-server-rendered-html) ·
@@ -1314,6 +1439,26 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
              (os/os-exit 2 "unexpected write on RO handle")
              (os/os-exit 0 (cat "RO write denied: " (os/osres-err w))))))))))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import os as os;
+
+/// Pure capability-injected AlienOS app (--caps none, zero ambient authority).
+pub fn `read-motd`(ctx: os::appctx) -> os::osprog {
+  let_par { root = `os/os-bag-dir`(ctx, "root"), con = `os/os-bag-console`(ctx, "console") } {
+    cond {
+      null(root) => `os/os-exit`(1, "missing root DirCap"),
+      null(con) => `os/os-exit`(1, "missing ConsoleCap"),
+      t => `os/os-let`(ro(`os/os-attenuate-ro`(root))(f(`os/os-open-at`(ro, "etc/motd", 1)), txt(`os/os-read`(f)), _p(`os/os-println`(con, txt))), `os/os-try`(w(`os/os-write`(f, "tamper")), if `os/osres-ok`(w) { `os/os-exit`(2, "unexpected write on RO handle") } else { `os/os-exit`(0, cat("RO write denied: ", `os/osres-err`(w))) })),
+    }
+  }
+}
+```
+
+</details>
 
 **Rendered Rust** (`build/alien-render --lang rust`, semantics helper prelude elided):
 

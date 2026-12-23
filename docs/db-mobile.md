@@ -287,6 +287,19 @@ Inside Alien programs, import [`db_mobile.search`](../lib/db_mobile/search.aln),
 (import db.types :as dbt)
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import db_mobile.search as srch;
+
+import db_mobile.search_seg as sseg;
+
+import db.types as dbt;
+```
+
+</details>
+
 ---
 
 ---
