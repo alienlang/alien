@@ -1,0 +1,165 @@
+#!/usr/bin/env alien-run
+;;; bench/perf_guard/browser_rt.aln -- Fixed AlienBrowser 720p paint workload for the perf guard (tools/scripts/check_perf_guard.aln).
+;;; Exercises AlienBrowser's full-fidelity 1280x720 RGBA swapchain paint kernel (`compositor-paint-into-buf!`) over the
+;;; canonical 200-card (~1,000-node) AML interactive page, strictly alternating two distinct validated frames (`Clicks: 0`
+;;; vs `Clicks: 1`) across every paint with per-iteration live pixel verification and exact full-frame (all 3,686,400 bytes)
+;;; hardware CRC32C oracles on both initial frames and both alternating states on the reused swapchain buffer after all rounds.
+;;; Usage: browser_rt [outer] [inner]  (strict decimal integers: 1 <= outer <= 64, 1 <= inner <= 1000)
+;;; Frozen workload: changing this file changes its budgets, so edit only together with bench/perf_guard/budgets.json.
+
+(import result :as res)
+(import devtools.perf_guard_verdict :as pgv)
+(import browser.limits :as lim)
+(import browser.aml_ast :as ast)
+(import browser.aml_parse :as ap)
+(import browser.aml_vm :as vm)
+(import browser.layout :as lay)
+(import browser.paint :as pt)
+
+;; Unwraps an Ok result or raises an error.
+(def- (unwrap a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err m) (error m))))
+
+;; Strict ASCII decimal parser for integers in [lo, hi]; returns -1 on any non-digit, empty string, or out-of-range value.
+(def- parse-int-range-go ((s str) (i i64) (n i64) (acc i64) (hi i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (or (fx< b 48) (fx> b 57))
+        -1
+        (let ((next (fx+ (fx* acc 10) (fx- b 48))))
+          (if (fx> next hi) -1 (parse-int-range-go s (fx+ i 1) n next hi)))))))
+
+;; Parses a strict unsigned ASCII decimal string within [lo, hi], returning -1 on failure.
+(def- parse-int-range ((s str) (lo i64) (hi i64)) -> i64
+  (let ((n (len s)))
+    (if (fx<= n 0)
+      -1
+      (let ((v (parse-int-range-go s 0 n 0 hi)))
+        (if (or (fx< v lo) (fx> v hi)) -1 v)))))
+
+;; Generate N AML card nodes matching bench/browser/run_browser_bench.aln.
+(def- gen-aml-cards ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let (((s1 !strbuf)
+           (strbuf-push-str! sb (cat "(box :style card (h3 \"Card #" (str i)
+                                     "\") (p \"Deterministic Q4 grid layout and capability audit.\"))"))))
+      (gen-aml-cards (fx+ i 1) n s1))))
+
+;; Build the canonical 200-card (~1,000-node) AML benchmark document.
+(def- make-aml-corpus ((n i64)) -> str
+  (cat "(aml 1 (head (title \"Bench 200\") (caps none) (theme "
+       "(style root (bg #0e1116) (fg #e6edf3) (pad 16px) (gap 8px)) "
+       "(style card (bg #161b22) (fg #e6edf3) (pad 10px) (radius 6px) (border 1px #30363d)))) "
+       "(state (n i64 0)) (update (on (Inc) (set n (+ n 1)))) "
+       "(view (page :style root (h1 \"Benchmark Corpus\") "
+       "(p (bind-text (cat \"Clicks: \" (int->str n)))) "
+       "(grid :cols (auto-fit 220px) :gap 8px "
+       (gen-aml-cards 0 n (strbuf-new 24000)) "))))"))
+
+;; Exact full-frame hardware CRC32C over all 3,686,400 bytes of a borrowed 1280x720 RGBA framebuffer.
+(def- rgba-full-crc32c ((buf &u8-vec)) -> i64
+  (crc32c-u8-vec 0 buf 0 3686400))
+
+;; Finds first byte index where framebuffers `a` and `b` differ (or -1 if identical).
+(def- first-diff-idx ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) i)
+    (t (first-diff-idx a b (fx+ i 1) n))))
+
+;; Runs `iters` strictly alternating 720p swapchain paints (`parity` 0=`fr0`, 1=`fr1`) into reused `buf`.
+;; Verifies live pixel byte `probe` matches the active frame (`p0` vs `p1`) after every paint so skipped/stale frames fail.
+(def- paint-loop! ((buf !u8-vec) (fr0 pt/ValidatedFrame) (fr1 pt/ValidatedFrame) (lims lim/BrowserLimits)
+                   (probe i64) (p0 i64) (p1 i64) (parity i64) (iters i64)) -> !u8-vec
+  (if (fx<= iters 0)
+    buf
+    (let* ((fr (if (fx= parity 0) fr0 fr1))
+           (want (if (fx= parity 0) p0 p1))
+           ((b1 !u8-vec) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims)))
+      (if (not (fx= (u8-vec-ref b1 probe) want))
+        (error "browser_rt: live pixel probe mismatch")
+        (paint-loop! b1 fr0 fr1 lims probe p0 p1 (fx- 1 parity) (fx- iters 1))))))
+
+;; Default inner iteration count per round (~5 ms per round on AMD EPYC Genoa).
+(def- default-inner () -> i64 50)
+
+;; Known exact full-frame 3,686,400-byte CRC32C checksums for `fr0` (`Clicks: 0`) and `fr1` (`Clicks: 1`).
+(def- expected-full0 () -> i64 573846058)
+(def- expected-full1 () -> i64 1960048416)
+
+;; Times `outer` rounds reusing one swapchain buffer `buf` with continuous alternating parity and O(1) sample consing.
+;; Outside the timed rounds, verifies exact full-frame 3,686,400-byte CRC32C oracles on BOTH frame states on the reused buffer.
+(def- measure ((buf !u8-vec) (fr0 pt/ValidatedFrame) (fr1 pt/ValidatedFrame) (lims lim/BrowserLimits)
+               (probe i64) (p0 i64) (p1 i64) (parity i64) (i i64) (outer i64) (inner i64)
+               (ts (list i64))) -> (values (list i64) bool i64) !io
+  (if (fx>= i outer)
+    (let* ((last-st (fx- 1 parity))
+           (want-last (if (fx= last-st 0) (expected-full0) (expected-full1)))
+           (c-last (rgba-full-crc32c buf))
+           (opp-fr (if (fx= parity 0) fr0 fr1))
+           (want-opp-px (if (fx= parity 0) p0 p1))
+           (want-opp (if (fx= parity 0) (expected-full0) (expected-full1)))
+           ((b-opp !u8-vec) (pt/compositor-paint-into-buf! buf opp-fr 1280 720 236000767 nil (map) lims))
+           (px-ok (fx= (u8-vec-ref b-opp probe) want-opp-px))
+           (c-opp (rgba-full-crc32c b-opp))
+           (ok (and (fx= c-last want-last) px-ok (fx= c-opp want-opp)))
+           (chk1 (if (fx= last-st 1) c-last c-opp)))
+      (values ts ok chk1))
+    (let* ((t0 (sys-time-ns))
+           ((b1 !u8-vec) (paint-loop! buf fr0 fr1 lims probe p0 p1 parity inner))
+           (t1 (sys-time-ns))
+           (next-p (fxand (fx+ parity inner) 1)))
+      (measure b1 fr0 fr1 lims probe p0 p1 next-p (fx+ i 1) outer inner (cons (fx/ (fx- t1 t0) 1000) ts)))))
+
+;; Linear O(N) minimum over an integer list.
+(def- list-min ((xs (list i64)) (cur i64)) -> i64
+  (if (null xs) cur (let ((x (car xs))) (list-min (cdr xs) (if (fx< x cur) x cur)))))
+
+;; Entry point: validates CLI args strictly, builds & checks both frames, runs alternating timed rounds + dual full-frame oracle.
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv))
+         (argc (len args))
+         (outer (cond ((fx= argc 1) 5) ((fx<= argc 3) (parse-int-range (at args 1) 1 64)) (t -1)))
+         (inner (cond ((fx<= argc 2) (default-inner)) ((fx= argc 3) (parse-int-range (at args 2) 1 1000)) (t -1))))
+    (if (or (fx< outer 1) (fx< inner 1))
+      (progn
+        (print "RESULT browser median_us=0 min_us=0 check=-1 verify=FAIL")
+        1)
+      (let* ((lims (lim/browser-default-limits))
+             (doc (unwrap (ap/aml-parse-opts (make-aml-corpus 200) lims)))
+             (actn (ast/amldoc-actn doc))
+             (st0 (if (null actn) (vm/make-vmstate (vec) 0) (vm/aml-vm-init-state actn)))
+             (st1 (if (null actn)
+                    st0
+                    (match (vm/aml-vm-run-handler actn st0 0 (vm/VI64 0) nil lims)
+                      ((res/Ok ro) (vm/vmrunok-state ro))
+                      ((res/Err _) st0))))
+             (vp (lay/make-rectq4 0 0 (fx* 1280 16) (fx* 720 16)))
+             (env0 (lay/make-layoutenv (fx* 1280 16) (fx* 720 16) t 0 nil st0 lims))
+             (env1 (lay/make-layoutenv (fx* 1280 16) (fx* 720 16) t 0 nil st1 lims))
+             (cmds0 (pt/build-display-list-visible (lay/layout-aml-doc doc env0) (map) vp))
+             (cmds1 (pt/build-display-list-visible (lay/layout-aml-doc doc env1) (map) vp))
+             (fr0 (unwrap (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds0 (map) 0 lims)))
+             (fr1 (unwrap (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds1 (map) 0 lims)))
+             ((fa !u8-vec) (pt/compositor-paint-into-buf! (u8-vec-make 3686400 0) fr0 1280 720 236000767 nil (map) lims))
+             ((fb !u8-vec) (pt/compositor-paint-into-buf! (u8-vec-make 3686400 0) fr1 1280 720 236000767 nil (map) lims))
+             (probe (first-diff-idx fa fb 0 3686400))
+             (full0 (rgba-full-crc32c fa))
+             (full1 (rgba-full-crc32c fb)))
+        (if (or (fx< probe 0) (not (fx= full0 (expected-full0))) (not (fx= full1 (expected-full1))))
+          (progn
+            (print "RESULT browser median_us=0 min_us=0 check=-1 verify=FAIL")
+            1)
+          (let* ((p0 (u8-vec-ref fa probe))
+                 (p1 (u8-vec-ref fb probe))
+                 ((b1 !u8-vec) (paint-loop! fb fr0 fr1 lims probe p0 p1 0 inner))
+                 (par1 (fxand inner 1))
+                 ((b2 !u8-vec) (paint-loop! b1 fr0 fr1 lims probe p0 p1 par1 inner))
+                 (par2 (fxand (fx+ par1 inner) 1)))
+            (bind (ts ok chk1) (measure b2 fr0 fr1 lims probe p0 p1 par2 0 outer inner nil)
+              (let ((med (pgv/median ts)) (mn (list-min (cdr ts) (car ts))))
+                (print (cat "RESULT browser median_us=" (str med) " min_us=" (str mn) " check=" (str chk1)
+                            " verify=" (if ok "OK" "FAIL")))
+                (if ok 0 1)))))))))
