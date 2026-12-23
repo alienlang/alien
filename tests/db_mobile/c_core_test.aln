@@ -736,10 +736,13 @@
        (wipe/render)
        "static void w32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4u); }\n"
        "static void w64(uint8_t *p, int64_t v) { memcpy(p, &v, 8u); }\n"
+       (cs/durable-mock)
        "static int64_t rot_mock(int64_t h, void *req, int64_t rl, void *dst, int64_t cap) {\n"
        "  uint32_t op = (req != NULL && rl >= 16) ? adm_get_le32((const uint8_t *)req + 12u) : 0u;\n"
        "  uint8_t *d = (uint8_t *)dst, *p = d + 16; size_t ln = g_bad_len;\n"
        "  size_t n = 16u + 10u + ln + 41u + 18u + 5u + 65536u + 4u;\n"
+       "  if (forced_op && ((op == forced_op && ++sends <= refuse) || (op == 70 && rotate_status)))\n"
+       "    return durable_reply(op, d, cap);\n"
        "  if (!g_arm || (op != 69u && op != 70u)) return adm_exec_into_r1(h, req, rl, dst, cap);\n"
        "  if (op == 69u) n = 21u;\n"
        "  if (cap < (int64_t)n) return -1;\n"
@@ -774,7 +777,8 @@
 ;; materializes without growing the retained 8192-byte scratch, failed-unlink retry reclamation through
 ;; adm_s_obs_name, and fail-closed rejection of non-canonical rotate-start log names (no write, poisoned).
 (def- w11m-rot-src-b () -> str
-  (cat "static void rot_ok(AdmShell *sh, const char *nm, const AdmSealKeyConfig *sc, int pk, uint64_t hb,\n"
+  (cat (cs/durable-retries)
+       "static void rot_ok(AdmShell *sh, const char *nm, const AdmSealKeyConfig *sc, int pk, uint64_t hb,\n"
        "                   uint8_t *resp) {\n"
        "  AdmDbHandle *db = dopen(sh, nm, sc); char exp[64], old[64]; uint64_t sz = 0u;\n"
        "  if (db == NULL) return;\n"
@@ -874,6 +878,7 @@
        "                             &rlen) == ADM_OK, \"create sealed\");\n"
        "  rot_ok(sh, \"w11m_u\", NULL, 1, ADM_ADML_HEADER_BYTES, resp);\n"
        "  rot_ok(sh, \"w11m_s\", &sc, 1, ADM_ADME_LOG_HEADER_BYTES, resp);\n"
+       "  durable_retries(sh, &sc, resp);\n"
        "  CHECK(adm_db_create(sh, \"w11m_d\", ADM_DUR_MODE_FULL, hb8, wp_create[0], csz, resp, 262144u,\n"
        "                      &rlen) == ADM_OK, \"create deferred\");\n"
        "  defer_scr(sh, resp);\n"
