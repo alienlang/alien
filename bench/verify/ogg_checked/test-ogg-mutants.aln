@@ -1,0 +1,1090 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing + 500,000-iteration decorrelated differential/property
+;;; fuzzer for lib/ogg_checked.aln (Ogg RFC 3533 page framing, MSB-first CRC-32 0x04C11DB7,
+;;; BOS/EOS/sequence/granule/lacing anti-CVE validator, and canonical single-page encoder).
+;;;
+;;; 1. Runs 500,000 deterministic decorrelated differential & property fuzz iterations
+;;;    using xorshift32 + 32-bit splitmix avalanche mixing (`rng-mix`) with a fresh PRNG draw
+;;;    for every independent field, branch-local draws, and `rng-advance` past byte-fill loops:
+;;;    - flags, magic, 0..9-slot short meta clearing, MAX_FIXNUM caps, bad args (-1), err-msg
+;;;    - single-page errors (-2..-7) and valid single-page metadata + trailing bytes (-11/ok)
+;;;    - two-page structural/seqno/lacing/granule rules (-8..-10) and valid continuations
+;;;    - differential bit-by-bit MSB-first CRC-32 (0x04C11DB7) + zeroed checksum bytes 22..25
+;;;    - ogg-encode-page-* (-1, -12, round-trip, 0xAA canaries at non-zero wp)
+;;;    tracking 20 distinct outcome buckets via bitmask + exact popcount (asserting 20/20 on
+;;;    full 500,000-iteration runs).
+;;; 2. Reads bench/verify/ogg_checked/ogg_roots.txt, positive-control checks unmutated
+;;;    OggCheckedProof.lean on Lean 4.36.0, indexes all top-level public `theorem`
+;;;    declarations in one single-pass O(lines) scan stopping at `#print axioms `, validates
+;;;    100 mutants with O(M) (map str bool) duplicate-ID and unique-needle checks across all
+;;;    24/24 public theorems, injects faults into temp copies of lib/ogg_checked.aln,
+;;;    re-extracts OggCheckedExtracted via build/alien + build/alien-lean --typed, enforces
+;;;    exact result-count == mutant-count across every phase, and asserts Lean rejects the
+;;;    SPECIFIC pinned PUBLIC `theorem` declaration in OggCheckedProof.lean.
+;;;
+;;; Clean-room pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import sh :as sh)
+(import str :as s)
+(import ogg_checked :as o)
+
+;; ============================================================================
+;; 1. Shared Utilities, O(lines) Public-Theorem Indexer & Diagnostic Matcher
+;; ============================================================================
+
+;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for mod-name in bench/verify/ogg_checked/ogg_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
+(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len st))
+    (if seen acc -1)
+    (let ((c (byte st i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Copy required production lib/*.aln modules into a scratch directory.
+(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
+  (if (null files)
+    t
+    (let* ((f (car files))
+           (body (sh/read-file-or (sh/path-join "lib" f) "")))
+      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
+        nil
+        (copy-lib-files (cdr files) dst-dir)))))
+
+;; ============================================================================
+;; 2. Decorrelated 500,000-Iteration Differential & Property Fuzzer
+;; ============================================================================
+
+;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
+(def- rng-step ((st i64)) -> i64
+  (let* ((x (if (fx= st 0) 2463534242 st))
+         (x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+         (x2 (fxxor x1 (fxshr x1 17)))
+         (x3 (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+    (if (fx= x3 0) 2463534242 x3)))
+
+;; Full-avalanche 32-bit splitmix bijection (multiplier 0x45d9f3b = 73244475 < 2^27, 61-bit safe).
+(def- rng-mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Advance PRNG state k steps to decorrelate past variable-length byte-fill loops.
+(def- rng-advance ((st i64) (k i64)) -> i64
+  (if (fx<= k 0) st (rng-advance (rng-step st) (fx- k 1))))
+
+(def- popcount-loop ((x i64) (acc i64)) -> i64
+  (if (fx<= x 0) acc (popcount-loop (fxshr x 1) (fx+ acc (fxand x 1)))))
+
+(def- popcount ((x i64)) -> i64
+  (popcount-loop x 0))
+
+(def- mark-bucket ((mask i64) (bit i64)) -> i64
+  (fxor mask (fxshl 1 bit)))
+
+(def- fill-u8 ((b !u8-vec) (o i64) (k i64) (v i64)) -> !u8-vec
+  (if (fx<= k 0) b (fill-u8 (u8-vec-set b o v) (fx+ o 1) (fx- k 1) v)))
+
+(def- fill-rand-u8 ((b !u8-vec) (o i64) (k i64) (st i64)) -> !u8-vec
+  (if (fx<= k 0)
+    b
+    (let ((s1 (rng-step st)))
+      (fill-rand-u8 (u8-vec-set b o (fxand (rng-mix s1) 255)) (fx+ o 1) (fx- k 1) s1))))
+
+(def- slice-u8-eq? ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a (fx+ ap i)) (u8-vec-ref b (fx+ bp i)))) nil)
+    (t (slice-u8-eq? a ap b bp (fx+ i 1) n))))
+
+(def- all-u8-eq? ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (all-u8-eq? b (fx+ i 1) n v))))
+
+(def- dirty-i64 ((v !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) v (dirty-i64 (i64-vec-set v i val) (fx+ i 1) n val)))
+
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+(def- put-le32-buf ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set
+    (u8-vec-set
+      (u8-vec-set (u8-vec-set b p (fxand v 255))
+                  (fx+ p 1) (fxand (fxshr v 8) 255))
+      (fx+ p 2) (fxand (fxshr v 16) 255))
+    (fx+ p 3) (fxand (fxshr v 24) 255)))
+
+;; Reference bit-by-bit MSB-first Ogg CRC-32 (poly 0x04C11DB7, init 0, xorout 0).
+(def- crc32-ref-bits ((c i64) (bits i64)) -> i64
+  (if (fx<= bits 0)
+    c
+    (let* ((top (fxand (fxshr c 31) 1))
+           (sh (fxand (fxshl c 1) 4294967295))
+           (nx (if (fx= top 1) (fxxor sh 79764919) sh)))
+      (crc32-ref-bits nx (fx- bits 1)))))
+
+(def- crc32-ref-page-loop ((b &u8-vec) (pos i64) (i i64) (end i64) (c i64)) -> i64
+  (if (fx>= i end)
+    c
+    (let* ((rel (fx- i pos))
+           (bv (if (and (fx>= rel 22) (fx< rel 26)) 0 (u8-vec-ref b i)))
+           (c1 (fxxor c (fxshl bv 24))))
+      (crc32-ref-page-loop b pos (fx+ i 1) end (crc32-ref-bits c1 8)))))
+
+(def- crc-le32 ((c i64) (v i64)) -> i64
+  (let* ((c1 (o/ogg-crc32-step c (fxand v 255)))
+         (c2 (o/ogg-crc32-step c1 (fxand (fxshr v 8) 255)))
+         (c3 (o/ogg-crc32-step c2 (fxand (fxshr v 16) 255))))
+    (o/ogg-crc32-step c3 (fxand (fxshr v 24) 255))))
+
+(def- crc-zeros ((c i64) (n i64)) -> i64
+  (if (fx<= n 0) c (crc-zeros (o/ogg-crc32-step c 0) (fx- n 1))))
+
+;; Write a valid 1-segment Ogg page at buf[p..p+28+lace) with zero payload and exact CRC-32.
+(def- w-ogg-page ((b !u8-vec) (p i64) (htype i64) (glo i64) (ghi i64)
+                  (ser i64) (seq i64) (lace i64)) -> !u8-vec
+  (let* ((c0 (o/ogg-crc32-step (o/ogg-crc32-step (o/ogg-crc32-step (o/ogg-crc32-step 0 79) 103) 103) 83))
+         (c1 (o/ogg-crc32-step (o/ogg-crc32-step c0 0) htype))
+         (c2 (crc-le32 (crc-le32 (crc-le32 (crc-le32 c1 glo) ghi) ser) seq))
+         (c3 (crc-zeros (o/ogg-crc32-step (o/ogg-crc32-step (crc-zeros c2 4) 1) lace) lace))
+         ((b0 !u8-vec) (fill-u8 b (fx+ p 28) lace 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 p 79) (fx+ p 1) 103)
+                                               (fx+ p 2) 103) (fx+ p 3) 83))
+         ((b2 !u8-vec) (u8-vec-set (u8-vec-set b1 (fx+ p 4) 0) (fx+ p 5) htype))
+         ((b3 !u8-vec) (put-le32-buf (put-le32-buf (put-le32-buf (put-le32-buf b2 (fx+ p 6) glo)
+                                                                (fx+ p 10) ghi)
+                                                   (fx+ p 14) ser)
+                                     (fx+ p 18) seq))
+         ((b4 !u8-vec) (put-le32-buf b3 (fx+ p 22) c3)))
+    (u8-vec-set (u8-vec-set b4 (fx+ p 26) 1) (fx+ p 27) lace)))
+
+;; Suite 1: flags, err-msg, 0..9-slot short meta clearing, MAX_FIXNUM cap, bad args (-1).
+(def- fuzz-suite1-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec)
+                        (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st mask)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (fl (fx- (fxmod (rng-mix s1) 24) 4))
+           (mode (fxmod (rng-mix s2) 4)))
+      (cond
+        ((if (o/ogg-flags-valid? fl) (or (fx< fl 0) (fx> fl 15)) (and (fx>= fl 0) (fx<= fl 15)))
+         (values 101 s2 mask))
+        ((fx= mode 0)
+         (let* ((s3 (rng-step s2))
+                (sk (fxmod (rng-mix s3) 10))
+                ((sm0 !i64-vec) (i64-vec-make sk 888))
+                ((sm1 !i64-vec) (o/ogg-validate-into buf 0 32 0 16 1024 sm0)))
+           (if (and (fx= (i64-vec-len sm1) sk) (fx= (o/ogg-meta-rc sm1) -1) (all-i64-eq? sm1 0 sk -1))
+             (fuzz-suite1-loop (fx- rem 1) s3 buf meta (mark-bucket mask 1))
+             (values 102 s3 mask))))
+        ((fx= mode 1)
+         (let* ((s3 (rng-step s2))
+                (ser (fxand (rng-mix s3) 65535))
+                ((b0 !u8-vec) (w-ogg-page buf 0 6 100 0 ser 0 4))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 999))
+                ((m1 !i64-vec) (o/ogg-validate-into b0 0 32 14 65536 1152921504606846975 m0)))
+           (if (and (o/ogg-has-magic? b0 0 32) (fx= (o/ogg-meta-rc m1) 32)
+                    (fx= (i64-vec-ref m1 4) ser) (o/ogg-valid? b0 0 32 14 65536 1152921504606846975))
+             (fuzz-suite1-loop (fx- rem 1) s3 b0 m1 (mark-bucket mask 14))
+             (values 103 s3 mask))))
+        ((fx= mode 2)
+         (let* ((s3 (rng-step s2))
+                (which (fxmod (rng-mix s3) 6))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 777))
+                ((m1 !i64-vec)
+                 (case which
+                   (0 (o/ogg-validate-into buf -1 32 0 16 1024 m0))
+                   (1 (o/ogg-validate-into buf 0 32 16 16 1024 m0))
+                   (2 (o/ogg-validate-into buf 0 32 0 0 1024 m0))
+                   (3 (o/ogg-validate-into buf 0 32 0 65537 1024 m0))
+                   (4 (o/ogg-validate-into buf 0 32 0 16 0 m0))
+                   (else (o/ogg-validate-into buf 0 65 0 16 1024 m0)))))
+           (if (and (fx= (o/ogg-meta-rc m1) -1) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite1-loop (fx- rem 1) s3 buf m1 (mark-bucket mask 2))
+             (values 104 s3 mask))))
+        (t
+         (let* ((s3 (rng-step s2))
+                (ec (fx- (fxmod (rng-mix s3) 14) 13))
+                (msg (o/ogg-err-msg ec)))
+           (if (and (fx> (len msg) 0) (fx= (o/OGG-FLAG-ALLOW-TRAILING) 1)
+                    (fx= (o/OGG-FLAG-REQUIRE-EOS) 2) (fx= (o/OGG-FLAG-SINGLE-STREAM) 4)
+                    (fx= (o/OGG-FLAG-FORBID-CONTINUED) 8))
+             (fuzz-suite1-loop (fx- rem 1) s3 buf meta (mark-bucket mask 0))
+             (values 105 s3 mask))))))))
+
+;; Suite 2: single-page errors (-2..-7), trailing -11, and trailing allowed.
+(def- fuzz-suite2-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec)
+                        (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st mask)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (mode (fxmod (rng-mix s1) 8))
+           (pos (fxmod (rng-mix s2) 6))
+           (ser (fxand (rng-mix s3) 65535))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 555))
+           ((b0 !u8-vec) (w-ogg-page buf pos 6 100 0 ser 0 4)))
+      (cond
+        ((fx= mode 0)
+         (let* (((b1 !u8-vec) (u8-vec-set b0 pos 80))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 pos 32 0 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -2) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b1 m1 (mark-bucket mask 3))
+             (values 200 s3 mask))))
+        ((fx= mode 1)
+         (let* ((s4 (rng-step s3))
+                (ver (fx+ 1 (fxmod (rng-mix s4) 255)))
+                ((b1 !u8-vec) (u8-vec-set b0 (fx+ pos 4) ver))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 pos 32 0 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -3) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s4 b1 m1 (mark-bucket mask 4))
+             (values 201 s4 mask))))
+        ((fx= mode 2)
+         (let* ((s4 (rng-step s3))
+                (s5 (rng-step s4))
+                (ht (fxor (fxshl (fx+ 1 (fxmod (rng-mix s4) 31)) 3) (fxand (rng-mix s5) 7)))
+                ((b1 !u8-vec) (u8-vec-set b0 (fx+ pos 5) ht))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 pos 32 0 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -4) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s5 b1 m1 (mark-bucket mask 5))
+             (values 202 s5 mask))))
+        ((fx= mode 3)
+         (let* (((b1 !u8-vec) (u8-vec-set b0 (fx+ pos 27) 10))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 pos 32 0 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -5) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b1 m1 (mark-bucket mask 6))
+             (values 203 s3 mask))))
+        ((fx= mode 4)
+         (let (((m1 !i64-vec) (o/ogg-validate-into b0 pos 32 0 16 31 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -6) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b0 m1 (mark-bucket mask 7))
+             (values 204 s3 mask))))
+        ((fx= mode 5)
+         (let* (((b1 !u8-vec) (u8-vec-set b0 (fx+ pos 22) (fxxor (u8-vec-ref b0 (fx+ pos 22)) 1)))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 pos 32 14 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -7) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b1 m1 (mark-bucket mask 8))
+             (values 205 s3 mask))))
+        ((fx= mode 6)
+         (let* (((b1 !u8-vec) (u8-vec-set b0 (fx+ pos 32) 65))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 pos 34 6 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -11) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b1 m1 (mark-bucket mask 12))
+             (values 206 s3 mask))))
+        (t
+         (let* (((b1 !u8-vec) (u8-vec-set b0 (fx+ pos 32) 65))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 pos 34 7 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) (fx+ pos 32)) (fx= (i64-vec-ref m1 1) 1))
+             (fuzz-suite2-loop (fx- rem 1) s3 b1 m1 (mark-bucket mask 13))
+             (values 207 s3 mask))))))))
+
+;; Suite 3: two-page structural (-8), seqno/lacing (-9), granule (-10), and valid continuation.
+(def- fuzz-suite3-loop ((rem i64) (st i64) (buf !u8-vec) (meta !i64-vec)
+                        (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st mask)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (mode (fxmod (rng-mix s1) 4))
+           (ser (fxand (rng-mix s2) 65535))
+           ((m0 !i64-vec) (dirty-i64 meta 0 10 444)))
+      (cond
+        ((fx= mode 0)
+         (let* ((s3 (rng-step s2))
+                (s4 (rng-step s3))
+                (use-unset (fx= (fxand (rng-mix s3) 1) 1))
+                (ghi2 (if use-unset 4294967295 0))
+                (glo2 (if use-unset 4294967295 (fx+ 100 (fxmod (rng-mix s4) 500))))
+                ((b0 !u8-vec) (w-ogg-page buf 0 2 4294967295 4294967295 ser 0 255))
+                ((b1 !u8-vec) (w-ogg-page b0 283 5 glo2 ghi2 ser 1 4))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 0 315 6 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) 315) (fx= (i64-vec-ref m1 1) 2)
+                    (fx= (i64-vec-ref m1 2) 1) (fx= (i64-vec-ref m1 3) 259)
+                    (fx= (i64-vec-ref m1 8) 1))
+             (fuzz-suite3-loop (fx- rem 1) s4 b1 m1 (mark-bucket mask 15))
+             (values 300 s4 mask))))
+        ((fx= mode 1)
+         (let* ((s3 (rng-step s2))
+                (sub-m (fxmod (rng-mix s3) 3))
+                ((b0 !u8-vec) (w-ogg-page buf 0 (if (fx= sub-m 0) 0 2) 100 0 ser 0 4))
+                ((b1 !u8-vec) (w-ogg-page b0 32 (if (fx= sub-m 1) 2 4) 200 0
+                                         (if (fx= sub-m 2) (fx+ ser 1) ser) 1 4))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 0 64 4 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -8) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite3-loop (fx- rem 1) s3 b1 m1 (mark-bucket mask 9))
+             (values 301 s3 mask))))
+        ((fx= mode 2)
+         (let* ((s3 (rng-step s2))
+                (sub-m (fxmod (rng-mix s3) 3))
+                ((b0 !u8-vec) (w-ogg-page buf 0 2 (if (fx= sub-m 2) 4294967295 100)
+                                         (if (fx= sub-m 2) 4294967295 0) ser 0
+                                         (if (fx= sub-m 2) 255 4)))
+                (p1 (if (fx= sub-m 2) 283 32))
+                ((b1 !u8-vec) (w-ogg-page b0 p1 (if (fx= sub-m 1) 5 4) 200 0 ser
+                                         (if (fx= sub-m 0) 2 1) 4))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 0 (fx+ p1 32) 4 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -9) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite3-loop (fx- rem 1) s3 b1 m1 (mark-bucket mask 10))
+             (values 302 s3 mask))))
+        (t
+         (let* ((s3 (rng-step s2))
+                (s4 (rng-step s3))
+                (neg-g (fx= (fxand (rng-mix s3) 1) 1))
+                (ghi2 (if neg-g 2147483648 0))
+                (glo2 (if neg-g 0 (fxmod (rng-mix s4) 100)))
+                ((b0 !u8-vec) (w-ogg-page buf 0 2 100 0 ser 0 4))
+                ((b1 !u8-vec) (w-ogg-page b0 32 4 glo2 ghi2 ser 1 4))
+                ((m1 !i64-vec) (o/ogg-validate-into b1 0 64 4 16 1024 m0)))
+           (if (and (fx= (o/ogg-meta-rc m1) -10) (all-i64-eq? m1 1 10 -1))
+             (fuzz-suite3-loop (fx- rem 1) s4 b1 m1 (mark-bucket mask 11))
+             (values 303 s4 mask))))))))
+
+;; Suite 4: Differential bit-by-bit MSB-first Ogg CRC-32 with rng-advance past random fill.
+(def- fuzz-suite4-loop ((rem i64) (st i64) (buf !u8-vec)
+                        (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st mask)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (s3 (rng-step s2))
+           (pos (fxmod (rng-mix s1) 6))
+           (plen (fx+ 27 (fxmod (rng-mix s2) 24)))
+           (bad (fx= (fxmod (rng-mix s3) 8) 0))
+           ((b0 !u8-vec) (fill-rand-u8 buf pos plen s3))
+           (s4 (rng-advance s3 plen)))
+      (if bad
+        (if (and (fx= (o/ogg-crc32-page b0 pos 26) -1) (fx= (o/ogg-crc32-page b0 60 27) -1))
+          (fuzz-suite4-loop (fx- rem 1) s4 b0 (mark-bucket mask 16))
+          (values 401 s4 mask))
+        (let ((got (o/ogg-crc32-page b0 pos plen))
+              (exp (crc32-ref-page-loop b0 pos pos (fx+ pos plen) 0)))
+          (if (fx= got exp)
+            (fuzz-suite4-loop (fx- rem 1) s4 b0 (mark-bucket mask 16))
+            (values 402 s4 mask)))))))
+
+;; Suite 5: ogg-encode-page-* (-1, -12, round-trip, 0xAA canaries at non-zero wp).
+(def- fuzz-suite5-loop ((rem i64) (st i64) (pay !u8-vec) (dst !u8-vec) (meta !i64-vec)
+                        (mask i64)) -> (values i64 i64 i64)
+  (if (fx<= rem 0)
+    (values 0 st mask)
+    (let* ((s1 (rng-step st))
+           (s2 (rng-step s1))
+           (mode (fxmod (rng-mix s1) 3))
+           (wp (fx+ 1 (fxmod (rng-mix s2) 7))))
+      (cond
+        ((fx= mode 0)
+         (let* ((s3 (rng-step s2))
+                (s4 (rng-step s3))
+                (s5 (rng-step s4))
+                (s6 (rng-step s5))
+                (plen (fxmod (rng-mix s3) 22))
+                (ser (fxand (rng-mix s4) 65535))
+                (glo (fxand (rng-mix s5) 65535))
+                (soff (fx+ 1 (fxmod (rng-mix s6) 6)))
+                ((p0 !u8-vec) (fill-rand-u8 pay soff plen s6))
+                (s7 (rng-advance s6 plen))
+                (sz (o/ogg-encode-page-size plen))
+                ((d0 !u8-vec) (fill-u8 dst 0 72 170))
+                ((d1 !u8-vec) (o/ogg-encode-page-into 6 glo 0 ser 0 p0 soff plen d0 wp))
+                ((m0 !i64-vec) (dirty-i64 meta 0 10 333))
+                ((m1 !i64-vec) (o/ogg-validate-into d1 wp sz 14 16 1024 m0))
+                (ok (and (fx= (o/ogg-encode-page-check 6 glo 0 ser 0 32 soff plen 72 wp) sz)
+                         (all-u8-eq? d1 0 wp 170) (all-u8-eq? d1 (fx+ wp sz) 72 170)
+                         (slice-u8-eq? d1 (fx+ wp 28) p0 soff 0 plen)
+                         (fx= (o/ogg-meta-rc m1) (fx+ wp sz))
+                         (fx= (i64-vec-ref m1 3) plen) (fx= (i64-vec-ref m1 4) ser))))
+           (if ok
+             (fuzz-suite5-loop (fx- rem 1) s7 p0 d1 m1 (mark-bucket mask 17))
+             (values 501 s7 mask))))
+        ((fx= mode 1)
+         (let* ((s3 (rng-step s2))
+                (bad-ht (fx+ 8 (fxmod (rng-mix s3) 24)))
+                ((d0 !u8-vec) (fill-u8 dst 0 72 170))
+                ((d1 !u8-vec) (o/ogg-encode-page-into bad-ht 0 0 1 0 pay 0 4 d0 wp)))
+           (if (and (fx= (o/ogg-encode-page-check bad-ht 0 0 1 0 32 0 4 72 wp) -1)
+                    (all-u8-eq? d1 0 72 170))
+             (fuzz-suite5-loop (fx- rem 1) s3 pay d1 meta (mark-bucket mask 18))
+             (values 502 s3 mask))))
+        (t
+         (let* ((s3 (rng-step s2))
+                (over (fx= (fxand (rng-mix s3) 1) 0))
+                (pl2 (if over 65026 4))
+                (wp2 (if over wp 60))
+                ((d0 !u8-vec) (fill-u8 dst 0 72 170))
+                ((d1 !u8-vec) (o/ogg-encode-page-into 6 0 0 1 0 pay 0 pl2 d0 wp2)))
+           (if (and (fx= (o/ogg-encode-page-check 6 0 0 1 0 32 0 pl2 72 wp2) -12)
+                    (all-u8-eq? d1 0 72 170))
+             (fuzz-suite5-loop (fx- rem 1) s3 pay d1 meta (mark-bucket mask 19))
+             (values 503 s3 mask))))))))
+
+(def- run-fuzz-suite ((total-iters i64)) -> i64 !io
+  (let* ((per (fx/ total-iters 5))
+         (n5 (fx- total-iters (fx* per 4)))
+         (req-full (fx>= total-iters 10000)))
+    (bind ((r1 i64) (st1 i64) (k1 i64))
+          (fuzz-suite1-loop per 314159265 (u8-vec-make 64 0) (o/ogg-meta-new) 0)
+      (if (not (fx= r1 0))
+        (progn (print-err (cat "[FAIL] ogg fuzz suite 1 failed code=" (str r1))) 1)
+        (bind ((r2 i64) (st2 i64) (k2 i64))
+              (fuzz-suite2-loop per st1 (u8-vec-make 64 0) (o/ogg-meta-new) k1)
+          (if (not (fx= r2 0))
+            (progn (print-err (cat "[FAIL] ogg fuzz suite 2 failed code=" (str r2))) 1)
+            (bind ((r3 i64) (st3 i64) (k3 i64))
+                  (fuzz-suite3-loop per st2 (u8-vec-make 320 0) (o/ogg-meta-new) k2)
+              (if (not (fx= r3 0))
+                (progn (print-err (cat "[FAIL] ogg fuzz suite 3 failed code=" (str r3))) 1)
+                (bind ((r4 i64) (st4 i64) (k4 i64))
+                      (fuzz-suite4-loop per st3 (u8-vec-make 64 0) k3)
+                  (if (not (fx= r4 0))
+                    (progn (print-err (cat "[FAIL] ogg fuzz suite 4 failed code=" (str r4))) 1)
+                    (bind ((r5 i64) (_st5 i64) (k5 i64))
+                          (fuzz-suite5-loop n5 st4 (u8-vec-make 32 0) (u8-vec-make 72 170) (o/ogg-meta-new) k4)
+                      (let ((hits (popcount k5)))
+                        (cond
+                          ((not (fx= r5 0))
+                           (progn (print-err (cat "[FAIL] ogg fuzz suite 5 failed code=" (str r5))) 1))
+                          ((and req-full (not (fx= hits 20)))
+                           (progn (print-err (cat "[FAIL] ogg fuzz outcome buckets: " (str hits) "/20 hit")) 1))
+                          (else
+                           (progn
+                             (print (cat "[PASS] ogg decorrelated fuzzer: " (str total-iters)
+                                         " iterations across 5 suites (" (str hits)
+                                         "/20 outcome buckets hit), 0 violations"))
+                             0)))))))))))))))
+
+;; ============================================================================
+;; 3. 100 Real-Production Mutants Spanning ALL 24/24 Public Theorems
+;; ============================================================================
+
+(def- ogg-mutants-g1 () -> (list (list str))
+  (list
+    (list "O01_flag_allow_trailing_2" "ogg_checked.aln" "ogg_flags_and_constants_universal"
+          "(def OGG-FLAG-ALLOW-TRAILING () -> i64 1)" "(def OGG-FLAG-ALLOW-TRAILING () -> i64 2)")
+    (list "O02_flag_require_eos_3" "ogg_checked.aln" "ogg_flags_and_constants_universal"
+          "(def OGG-FLAG-REQUIRE-EOS () -> i64 2)" "(def OGG-FLAG-REQUIRE-EOS () -> i64 3)")
+    (list "O03_flag_single_stream_5" "ogg_checked.aln" "ogg_flags_and_constants_universal"
+          "(def OGG-FLAG-SINGLE-STREAM () -> i64 4)" "(def OGG-FLAG-SINGLE-STREAM () -> i64 5)")
+    (list "O04_flag_forbid_cont_9" "ogg_checked.aln" "ogg_flags_and_constants_universal"
+          "(def OGG-FLAG-FORBID-CONTINUED () -> i64 8)" "(def OGG-FLAG-FORBID-CONTINUED () -> i64 9)")
+    (list "O05_max_fixnum_minus1" "ogg_checked.aln" "ogg_flags_and_constants_universal"
+          "(def- max-fixnum () -> i64 1152921504606846975)"
+          "(def- max-fixnum () -> i64 1152921504606846974)")
+    (list "O06_flags_reject_0" "ogg_checked.aln" "ogg_flags_and_constants_universal"
+          "(and (>= flags 0) (<= flags 15))" "(and (>= flags 1) (<= flags 15))")
+    (list "O07_flags_allow_16" "ogg_checked.aln" "ogg_flags_and_constants_universal"
+          "(<= flags 15))" "(<= flags 16))")
+    (list "O08_flag_set_inv" "ogg_checked.aln" "ogg_flags_and_constants_universal"
+          "(not (= (fxand flags bit) 0))" "(= (fxand flags bit) 0)")
+    (list "O09_has_magic_min_28" "ogg_checked.aln" "ogg_has_magic_iff_universal"
+          "(< len 27))" "(< len 28))")
+    (list "O10_has_magic_min_26" "ogg_checked.aln" "ogg_has_magic_iff_universal"
+          "(not (check-span (u8-vec-len buf) off len)) (< len 27)"
+          "(not (check-span (u8-vec-len buf) off len)) (< len 26)")
+    (list "O11_magic_b0_80" "ogg_checked.aln" "ogg_has_magic_iff_universal"
+          "(= (get-u8 buf p) 79)" "(= (get-u8 buf p) 80)")
+    (list "O12_magic_b1_104" "ogg_checked.aln" "ogg_has_magic_iff_universal"
+          "(= (get-u8 buf (+ p 1)) 103)" "(= (get-u8 buf (+ p 1)) 104)")
+    (list "O13_enc_payload_copy_off1" "ogg_checked.aln" "ogg_encode_page_into_roundtrip_universal"
+          "(put-u8 dst wp (get-u8 src sp))" "(put-u8 dst wp (get-u8 src (+ sp 1)))")
+    (list "O14_magic_b3_84" "ogg_checked.aln" "ogg_has_magic_iff_universal"
+          "(= (get-u8 buf (+ p 3)) 83)" "(= (get-u8 buf (+ p 3)) 84)")
+    (list "O15_crc32_m0_corrupt" "ogg_checked.aln" "ogg_crc32_step_and_zeroed_checksum_universal"
+          "(m0 (fxand (fx- 0 (fxand x 1)) 79764919))"
+          "(m0 (fxand (fx- 0 (fxand x 1)) 79764918))")
+    (list "O16_rule_zseg_cont_allow" "ogg_checked.aln" "ogg_check_page_rules_seqno_lacing_minus9_universal"
+          "((and (= nseg 0) is-cont) -9)"
+          "((and (= nseg 0) is-cont) 0)")
+    (list "O17_rule_eos_last255_allow" "ogg_checked.aln" "ogg_check_page_rules_seqno_lacing_minus9_universal"
+          "((and is-eos (= last255 1)) -9)"
+          "((and is-eos (= last255 1)) 0)")
+    (list "O18_rule_rfc_s6_gran_allow" "ogg_checked.aln" "ogg_check_page_rules_granule_minus10_and_ok_universal"
+          "((and (> nseg 0) (= pkts-done 0) (not (granule-unset? ghi glo))) -10)"
+          "((and (> nseg 0) (= pkts-done 0) (not (granule-unset? ghi glo))) 0)")
+    (list "O19_finish_open_pkt_neg8" "ogg_checked.aln" "ogg_loop_stop_and_finish_stream_universal"
+          "((and (flag-set? flags 2) (not (= (fxand st-bits 8) 0)))\n       (meta-fail meta -9))"
+          "((and (flag-set? flags 2) (not (= (fxand st-bits 8) 0)))\n       (meta-fail meta -8))")
+    (list "O20_crc32_page_bad_neg2" "ogg_checked.aln" "ogg_crc32_step_and_zeroed_checksum_universal"
+          "(if (or (not (check-span (u8-vec-len buf) pos page-len)) (< page-len 27))\n      -1"
+          "(if (or (not (check-span (u8-vec-len buf) pos page-len)) (< page-len 27))\n      -2")
+    (list "O21_crc32_page_no_zero_b22" "ogg_checked.aln" "ogg_crc32_step_and_zeroed_checksum_universal"
+          "(crc32-range-loop buf pos (+ pos 22) 0 22)"
+          "(crc32-range-loop buf pos (+ pos 23) 0 23)")
+    (list "O22_meta_new_init0" "ogg_checked.aln" "ogg_meta_new_rc_and_clear_short_universal"
+          "(i64-vec-make 10 -1)" "(i64-vec-make 10 0)")
+    (list "O23_meta_rc_min11" "ogg_checked.aln" "ogg_meta_new_rc_and_clear_short_universal"
+          "(if (< (i64-vec-len meta) 10) -1 (get-i64 meta 0))"
+          "(if (< (i64-vec-len meta) 11) -1 (get-i64 meta 0))")
+    (list "O24_meta_rc_short_neg2" "ogg_checked.aln" "ogg_meta_new_rc_and_clear_short_universal"
+          "-1 (get-i64 meta 0))" "-2 (get-i64 meta 0))")
+    (list "O25_short_meta_untouched" "ogg_checked.aln" "ogg_meta_new_rc_and_clear_short_universal"
+          "((< (i64-vec-len meta) 10) (clear-short-meta meta))"
+          "((< (i64-vec-len meta) 10) meta)")))
+
+(def- ogg-mutants-g2 () -> (list (list str))
+  (list
+    (list "O26_enc_check_bos_cont_neg1" "ogg_checked.aln" "ogg_encode_page_size_and_check_universal"
+          "((= (fxand htype 3) 3) -12)"
+          "((= (fxand htype 3) 3) -1)")
+    (list "O27_meta_fail_noop" "ogg_checked.aln" "ogg_meta_fail_and_write_slots_universal"
+          "(meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1)"
+          "meta")
+    (list "O28_meta_fail_only_slot0" "ogg_checked.aln" "ogg_meta_fail_and_write_slots_universal"
+          "(def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec\n    (meta-write meta err -1 -1 -1 -1 -1 -1 -1 -1 -1))"
+          "(def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec\n    (put-i64 meta 0 err))")
+    (list "O29_enc_check_65025_eos_neg1" "ogg_checked.aln" "ogg_encode_page_size_and_check_universal"
+          "((and (= payload-len 65025)\n            (or (not (= (fxand htype 4) 0))\n                (not (granule-unset? gran-hi gran-lo))))\n       -12)"
+          "((and (= payload-len 65025)\n            (or (not (= (fxand htype 4) 0))\n                (not (granule-unset? gran-hi gran-lo))))\n       -1)")
+    (list "O30_enc_size_28" "ogg_checked.aln" "witness_encode_page_roundtrip_and_canary"
+          "(+ (+ 27 nseg) payload-len)" "(+ (+ 28 nseg) payload-len)")
+    (list "O31_max_pages_allow_0" "ogg_checked.aln" "ogg_validate_bad_args_rc_minus1_universal"
+          "(< max-pages 1) (> max-pages 65536)" "(< max-pages 0) (> max-pages 65536)")
+    (list "O32_max_pages_allow_65537" "ogg_checked.aln" "ogg_validate_bad_args_rc_minus1_universal"
+          "(> max-pages 65536)" "(> max-pages 65537)")
+    (list "O33_max_bytes_allow_0" "ogg_checked.aln" "ogg_validate_bad_args_rc_minus1_universal"
+          "(< max-bytes 1) (> max-bytes (max-fixnum))" "(< max-bytes 0) (> max-bytes (max-fixnum))")
+    (list "O34_bad_args_ignore_flags" "ogg_checked.aln" "ogg_validate_bad_args_rc_minus1_universal"
+          "(not (ogg-flags-valid? flags))" "nil")
+    (list "O35_bad_args_neg2" "ogg_checked.aln" "ogg_validate_bad_args_rc_minus1_universal"
+          "(meta-fail meta -1))" "(meta-fail meta -2))")
+    (list "O36_one_page_magic_neg3" "ogg_checked.aln" "ogg_validate_one_page_magic_version_htype_universal"
+          "((or (< avail 27) (not (oggs-prefix-at? buf p end))) -2)"
+          "((or (< avail 27) (not (oggs-prefix-at? buf p end))) -3)")
+    (list "O37_one_page_avail_26" "ogg_checked.aln" "ogg_validate_one_page_magic_version_htype_universal"
+          "(< avail 27)" "(< avail 26)")
+    (list "O38_one_page_ver_neg4" "ogg_checked.aln" "ogg_validate_one_page_magic_version_htype_universal"
+          "((not (= (get-u8 buf (+ p 4)) 0)) -3)" "((not (= (get-u8 buf (+ p 4)) 0)) -4)")
+    (list "O39_one_page_ver_1" "ogg_checked.aln" "ogg_validate_one_page_magic_version_htype_universal"
+          "(= (get-u8 buf (+ p 4)) 0)" "(= (get-u8 buf (+ p 4)) 1)")
+    (list "O40_one_page_htype_neg5" "ogg_checked.aln" "ogg_validate_one_page_magic_version_htype_universal"
+          "((not (= (fxand htype 248) 0)) -4)" "((not (= (fxand htype 248) 0)) -5)")
+    (list "O41_one_page_htype_mask_240" "ogg_checked.aln" "ogg_validate_one_page_magic_version_htype_universal"
+          "(fxand htype 248)" "(fxand htype 240)")
+    (list "O42_trunc_nseg_neg4" "ogg_checked.aln" "ogg_validate_one_page_trunc_and_caps_universal"
+          "((or (< nseg 0) (> (+ 27 nseg) avail)) -5)" "((or (< nseg 0) (> (+ 27 nseg) avail)) -4)")
+    (list "O43_trunc_nseg_28" "ogg_checked.aln" "ogg_validate_one_page_trunc_and_caps_universal"
+          "(> (+ 27 nseg) avail)" "(> (+ 28 nseg) avail)")
+    (list "O44_trunc_body_neg6" "ogg_checked.aln" "ogg_validate_one_page_trunc_and_caps_universal"
+          "((> page-len avail) -5)" "((> page-len avail) -6)")
+    (list "O45_cap_pages_gt" "ogg_checked.aln" "ogg_validate_one_page_trunc_and_caps_universal"
+          "((>= pages max-pages) -6)" "((> pages max-pages) -6)")
+    (list "O46_cap_bytes_ge" "ogg_checked.aln" "ogg_validate_one_page_trunc_and_caps_universal"
+          "((> page-len (- max-bytes total-bytes)) -6)" "((>= page-len (- max-bytes total-bytes)) -6)")
+    (list "O47_cap_bytes_neg5" "ogg_checked.aln" "ogg_validate_one_page_trunc_and_caps_universal"
+          "(- max-bytes total-bytes)) -6)" "(- max-bytes total-bytes)) -5)")
+    (list "O48_crc_mismatch_neg8" "ogg_checked.aln" "ogg_validate_one_page_crc_mismatch_universal"
+          "((not (= (ogg-crc32-page buf p page-len) (get-le32 buf (+ p 22)))) -7)"
+          "((not (= (ogg-crc32-page buf p page-len) (get-le32 buf (+ p 22)))) -8)")
+    (list "O49_crc_off_21" "ogg_checked.aln" "ogg_validate_one_page_crc_mismatch_universal"
+          "(get-le32 buf (+ p 22)))) -7)" "(get-le32 buf (+ p 21)))) -7)")
+    (list "O50_crc_plus1" "ogg_checked.aln" "ogg_validate_one_page_crc_mismatch_universal"
+          "(ogg-crc32-page buf p page-len)" "(+ (ogg-crc32-page buf p page-len) 1)")))
+
+(def- ogg-mutants-g3 () -> (list (list str))
+  (list
+    (list "O51_signed_hi32_gt" "ogg_checked.aln" "ogg_granule_signed64_sentinel_and_order_universal"
+          "(if (>= hi 2147483648) (- hi 4294967296) hi)"
+          "(if (> hi 2147483648) (- hi 4294967296) hi)")
+    (list "O52_granule_unset_lo" "ogg_checked.aln" "ogg_granule_signed64_sentinel_and_order_universal"
+          "(and (= hi 4294967295) (= lo 4294967295))" "(and (= hi 4294967295) (= lo 4294967294))")
+    (list "O53_granule_lt_le_lo" "ogg_checked.aln" "ogg_granule_signed64_sentinel_and_order_universal"
+          "(or (< sa sb) (and (= sa sb) (< a-lo b-lo)))"
+          "(or (< sa sb) (and (= sa sb) (<= a-lo b-lo)))")
+    (list "O54_granule_lt_le_hi" "ogg_checked.aln" "ogg_granule_signed64_sentinel_and_order_universal"
+          "(< sa sb) (and (= sa sb)" "(<= sa sb) (and (= sa sb)")
+    (list "O55_rule_first_bos_neg9" "ogg_checked.aln" "ogg_check_page_rules_bos_cont_serial_minus8_universal"
+          "((and (= pages 0) (not is-bos)) -8)" "((and (= pages 0) (not is-bos)) -9)")
+    (list "O56_rule_first_cont_neg9" "ogg_checked.aln" "ogg_check_page_rules_bos_cont_serial_minus8_universal"
+          "((and (= pages 0) is-cont) -8)" "((and (= pages 0) is-cont) -9)")
+    (list "O57_rule_bos_cont_neg9" "ogg_checked.aln" "ogg_check_page_rules_bos_cont_serial_minus8_universal"
+          "((and is-bos is-cont) -8)" "((and is-bos is-cont) -9)")
+    (list "O58_rule_forbid_cont_neg9" "ogg_checked.aln" "ogg_check_page_rules_bos_cont_serial_minus8_universal"
+          "((and is-cont forbid-cont) -8)" "((and is-cont forbid-cont) -9)")
+    (list "O59_rule_dup_bos_neg9" "ogg_checked.aln" "ogg_check_page_rules_bos_cont_serial_minus8_universal"
+          "((and (> pages 0) single is-bos) -8)" "((and (> pages 0) single is-bos) -9)")
+    (list "O60_rule_serial_chg_neg9" "ogg_checked.aln" "ogg_check_page_rules_bos_cont_serial_minus8_universal"
+          "((and (> pages 0) single (not (= serial first-serial))) -8)"
+          "((and (> pages 0) single (not (= serial first-serial))) -9)")
+    (list "O61_rule_seqno_neg8" "ogg_checked.aln" "ogg_check_page_rules_seqno_lacing_minus9_universal"
+          "((and single (not (= seqno pages))) -9)" "((and single (not (= seqno pages))) -8)")
+    (list "O62_rule_cont_no_open_neg8" "ogg_checked.aln" "ogg_check_page_rules_seqno_lacing_minus9_universal"
+          "((and (> pages 0) single (not prev-open) is-cont) -9)"
+          "((and (> pages 0) single (not prev-open) is-cont) -8)")
+    (list "O63_rule_open_no_cont_neg8" "ogg_checked.aln" "ogg_check_page_rules_seqno_lacing_minus9_universal"
+          "((and (> pages 0) single prev-open (> nseg 0) (not is-cont)) -9)"
+          "((and (> pages 0) single prev-open (> nseg 0) (not is-cont)) -8)")
+    (list "O64_rule_zseg_eos_open_neg8" "ogg_checked.aln" "ogg_check_page_rules_seqno_lacing_minus9_universal"
+          "((and is-eos (= nseg 0) (> pages 0) single prev-open) -9)"
+          "((and is-eos (= nseg 0) (> pages 0) single prev-open) -8)")
+    (list "O65_rule_zseg_eos_open_flip" "ogg_checked.aln" "ogg_check_page_rules_seqno_lacing_minus9_universal"
+          "is-eos (= nseg 0) (> pages 0) single prev-open"
+          "is-eos (= nseg 0) (> pages 0) single (not prev-open)")
+    (list "O66_rule_granule_neg9" "ogg_checked.aln" "ogg_check_page_rules_granule_minus10_and_ok_universal"
+          "(granule-lt? ghi glo p-ghi p-glo)) -10)" "(granule-lt? ghi glo p-ghi p-glo)) -9)")
+    (list "O67_rule_granule_no_has" "ogg_checked.aln" "ogg_check_page_rules_granule_minus10_and_ok_universal"
+          "((and single has-gran (not (granule-unset? ghi glo))"
+          "((and single (not (granule-unset? ghi glo))")
+    (list "O68_rule_default_neg10" "ogg_checked.aln" "ogg_check_page_rules_granule_minus10_and_ok_universal"
+          "(granule-lt? ghi glo p-ghi p-glo)) -10)\n        (t 0))))"
+          "(granule-lt? ghi glo p-ghi p-glo)) -10)\n        (t -10))))")
+    (list "O69_stop_pages_lt0" "ogg_checked.aln" "ogg_loop_stop_and_finish_stream_universal"
+          "((<= pages 0) 0)" "((< pages 0) 0)")
+    (list "O70_stop_allow_trail_neg11" "ogg_checked.aln" "ogg_loop_stop_and_finish_stream_universal"
+          "((flag-set? flags 1) 1)" "((flag-set? flags 1) -11)")
+    (list "O71_stop_after_eos_neg11" "ogg_checked.aln" "ogg_loop_stop_and_finish_stream_universal"
+          "((oggs-prefix-at? buf p end) -8)" "((oggs-prefix-at? buf p end) -11)")
+    (list "O72_stop_trail_neg8" "ogg_checked.aln" "ogg_loop_stop_and_finish_stream_universal"
+          "(t -11)))" "(t -8)))")
+    (list "O73_finish_ignore_bos_cnt" "ogg_checked.aln" "ogg_loop_stop_and_finish_stream_universal"
+          "((and (flag-set? flags 2) (or (<= eos-cnt 0) (< eos-cnt bos-cnt)))"
+          "((and (flag-set? flags 2) (<= eos-cnt 0))")
+    (list "O74_finish_req_eos_neg9" "ogg_checked.aln" "ogg_loop_stop_and_finish_stream_universal"
+          "(meta-fail meta -8)" "(meta-fail meta -9)")
+    (list "O75_lacing_pkts_mul4" "ogg_checked.aln" "ogg_scan_lacing_bounds_and_canonical_universal"
+          "(+ (+ (* body 512) (* pkts 2)) last255)" "(+ (+ (* body 512) (* pkts 4)) last255)")))
+
+(def- ogg-mutants-g4 () -> (list (list str))
+  (list
+    (list "O76_lacing_count_255_pkt" "ogg_checked.aln" "ogg_scan_lacing_bounds_and_canonical_universal"
+          "(if (< lv 255) (+ pkts 1) pkts)" "(if (<= lv 255) (+ pkts 1) pkts)")
+    (list "O77_lacing_last_254" "ogg_checked.aln" "ogg_scan_lacing_bounds_and_canonical_universal"
+          "(if (= lv 255) 1 0)" "(if (= lv 254) 1 0)")
+    (list "O78_lacing_body_plus1" "ogg_checked.aln" "ogg_scan_lacing_bounds_and_canonical_universal"
+          "(+ body lv)" "(+ body (+ lv 1))")
+    (list "O79_enc_size_65025_256" "ogg_checked.aln" "ogg_encode_page_size_and_check_universal"
+          "(if (= payload-len 65025) 255 (+ (/ payload-len 255) 1))" "(+ (/ payload-len 255) 1)")
+    (list "O80_enc_size_bad_neg1" "ogg_checked.aln" "ogg_encode_page_size_and_check_universal"
+          "(if (or (< payload-len 0) (> payload-len 65025))\n      -12"
+          "(if (or (< payload-len 0) (> payload-len 65025))\n      -1")
+    (list "O81_enc_check_reject_65025" "ogg_checked.aln" "ogg_encode_page_size_and_check_universal"
+          "((or (< payload-len 0) (> payload-len 65025)) -12)"
+          "((or (< payload-len 0) (> payload-len 65024)) -12)")
+    (list "O82_enc_check_htype_8" "ogg_checked.aln" "ogg_encode_page_size_and_check_universal"
+          "(< htype 0) (> htype 7)" "(< htype 0) (> htype 8)")
+    (list "O83_enc_check_cap_le" "ogg_checked.aln" "ogg_encode_page_size_and_check_universal"
+          "(< (- dst-len wp) sz) -12 sz)" "(<= (- dst-len wp) sz) -12 sz)")
+    (list "O84_enc_check_cap_neg1" "ogg_checked.aln" "witness_errors_minus8_to_minus12"
+          "(if (< (- dst-len wp) sz) -12 sz)" "(if (< (- dst-len wp) sz) -1 sz)")
+    (list "O85_enc_touch_on_err" "ogg_checked.aln" "ogg_encode_page_into_error_untouched_and_canary_universal"
+          "(if (or (< out-len 0) (< payload-len 0) (> payload-len 65025))\n        dst"
+          "(if (or (< out-len 0) (< payload-len 0) (> payload-len 65025))\n        (put-u8 dst 0 0)")
+    (list "O86_enc_clobber_canary" "ogg_checked.aln" "ogg_encode_page_into_error_untouched_and_canary_universal"
+          "(put-le32 d4 (+ wp 22) crc)" "(put-le32 (put-u8 d4 (+ wp out-len) 0) (+ wp 22) crc)")
+    (list "O87_enc_magic_80" "ogg_checked.aln" "ogg_encode_page_into_roundtrip_universal"
+          "(put-u8 (put-u8 (put-u8 dst wp 79) (+ wp 1) 103) (+ wp 2) 103)"
+          "(put-u8 (put-u8 (put-u8 dst wp 80) (+ wp 1) 103) (+ wp 2) 103)")
+    (list "O88_enc_ver_1" "ogg_checked.aln" "ogg_encode_page_into_roundtrip_universal"
+          "(+ wp 4) 0)" "(+ wp 4) 1)")
+    (list "O89_enc_serial_plus1" "ogg_checked.aln" "ogg_encode_page_into_roundtrip_universal"
+          "(+ wp 14) serial)" "(+ wp 14) (+ serial 1))")
+    (list "O90_enc_last_lace_0" "ogg_checked.aln" "ogg_encode_page_into_roundtrip_universal"
+          "(put-u8 d2 (+ (+ wp 27) full) (mod payload-len 255))"
+          "(put-u8 d2 (+ (+ wp 27) full) 0)")
+    (list "O91_valid_ge_neg1" "ogg_checked.aln" "ogg_encode_page_wrapper_and_err_msg_universal"
+          "(> (ogg-validate buf off len flags max-pages max-bytes) 0)"
+          "(>= (ogg-validate buf off len flags max-pages max-bytes) -1)")
+    (list "O92_enc_wrap_reject_65307" "ogg_checked.aln" "ogg_encode_page_wrapper_and_err_msg_universal"
+          "(if (or (< sz 0) (> sz 65307))\n        (u8-vec-make 0 0)"
+          "(if (or (< sz 0) (> sz 65306))\n        (u8-vec-make 0 0)")
+    (list "O93_err_msg_neg1" "ogg_checked.aln" "ogg_encode_page_wrapper_and_err_msg_universal"
+          "(-1 \"ogg: bad args, bounds, flags, caps, or undersized meta\")" "(-1 \"\")")
+    (list "O94_err_msg_neg7" "ogg_checked.aln" "ogg_encode_page_wrapper_and_err_msg_universal"
+          "(-7 \"ogg: Ogg MSB-first CRC-32 checksum mismatch\")" "(-7 \"\")")
+    (list "O95_err_msg_neg12" "ogg_checked.aln" "ogg_encode_page_wrapper_and_err_msg_universal"
+          "(-12 \"ogg: invalid encoder payload/flags/granule combination or destination buffer too small\")" "(-12 \"\")")
+    (list "O96_crc32_m7_corrupt" "ogg_checked.aln" "witness_crc32_ogg_123456789"
+          "(m7 (fxand (fx- 0 (fxshr x 7)) 1762451694))"
+          "(m7 (fxand (fx- 0 (fxshr x 7)) 1762451695))")
+    (list "O97_bos_cnt_plus2" "ogg_checked.aln" "ogg_encode_page_into_roundtrip_universal"
+          "(+ bos-cnt (bit-one htype 2))" "(+ bos-cnt 2)")
+    (list "O98_loop_err_force_neg1" "ogg_checked.aln" "witness_errors_minus1_to_minus7"
+          "(if (< r 0)\n             (meta-fail meta r)"
+          "(if (< r 0)\n             (meta-fail meta -1)")
+    (list "O99_stop_eos_gt1" "ogg_checked.aln" "ogg_loop_stop_and_finish_stream_universal"
+          "((and (flag-set? flags 4) (> eos-cnt 0))" "((and (flag-set? flags 4) (> eos-cnt 1))")
+    (list "O100_next_st_drop_open" "ogg_checked.aln" "witness_two_page_lacing_continuation_and_granule"
+          "(new-open (if (= last255 1) 8 0))"
+          "(new-open 0)")))
+
+;; Full mutant catalog: 100 strictly non-equivalent exported-API faults across lib/ogg_checked.aln.
+(def- ogg-mutants () -> (list (list str))
+  (append (ogg-mutants-g1)
+          (append (ogg-mutants-g2)
+                  (append (ogg-mutants-g3) (ogg-mutants-g4)))))
+
+(def- expected-mutant-count () -> i64 100)
+
+(def- expected-theorem-count () -> i64 24)
+
+;; O(M) duplicate-ID check via (map str bool).
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; O(M) duplicate-needle check via (map str bool).
+(def- find-dup-needle ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (ndl (nth 3 m)))
+      (if (not (null (get seen ndl))) (car m) (find-dup-needle (cdr ms) (put seen ndl t))))))
+
+;; O(M) unique target theorem counter via (map str bool).
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; O(M) missing public theorem check against O(lines) theorem index.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (ut (count-unique-targets ms (make-map) 0))
+        (exp-t (expected-theorem-count))
+        (dup (find-dup-id ms (make-map)))
+        (dup-n (find-dup-needle ms (make-map)))
+        (miss (find-missing-target ms thm-idx)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] ogg mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= ut exp-t))
+       (progn (print-err (cat "[FAIL] ogg mutants: expected " (str exp-t) " unique public theorems, found " (str ut))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] ogg mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len dup-n) 0)
+       (progn (print-err (cat "[FAIL] ogg mutants: duplicate needle at " dup-n)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] ogg mutants: target theorem not public in proof file: " miss)) nil))
+      (t t))))
+
+;; ============================================================================
+;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; ============================================================================
+
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
+
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "OGG_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 8)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+(def- parse-fuzz-iters-arg ((args (list str))) -> i64
+  (cond
+    ((null args) 500000)
+    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
+     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
+    (else (parse-fuzz-iters-arg (cdr args)))))
+
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Build AlienPrelude.olean + AlienTypedPrelude.olean + unmutated OggCheckedExtracted.olean
+;; and verify OggCheckedProof.lean compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir))
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "OggCheckedExtracted.olean")
+                                  "bench/verify/ogg_checked/OggCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated OggCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Prepare one mutant scratch workspace (copy lib/ogg_checked.aln, inject unique fault).
+(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
+  (let* ((label (car m))
+         (lib-file (nth 1 m))
+         (needle (nth 3 m))
+         (repl (nth 4 m))
+         (mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean")))
+    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "ogg_checked.aln") mlib)))
+      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
+      (let* ((target (sh/path-join mlib lib-file))
+             (orig (sh/read-file-or target "")))
+        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+          (if (and matched (sh/write-atomic target mutated 420))
+            t
+            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
+
+(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
+  (if (null ms)
+    0
+    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
+
+;; Build sh/run-parallel JobSpec list for macro expansion, alien-lean --typed extraction, or Lean compile.
+(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
+                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms)
+    nil
+    (let* ((m (car ms))
+           (label (car m))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (entry (sh/path-join mlib "ogg_checked.aln"))
+           (expanded (sh/path-join mdir "OggCheckedExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "OggCheckedExtracted.lean"))
+           (ext-oln (sh/path-join moln "OggCheckedExtracted.olean"))
+           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (spec (cond
+                   ((fx= phase 0)
+                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
+                   ((fx= phase 1)
+                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "OggCheckedExtracted"
+                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
+                   ((fx= phase 2)
+                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 180))
+                   (else
+                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 240)))))
+      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
+
+;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
+(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (null rs)
+    0
+    (let ((r (car rs)))
+      (if (fx= (at r 1) 0)
+        (check-all-rc0-loop phase-name (cdr rs))
+        (progn
+          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
+                          (at r 2) (at r 3)))
+          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
+
+(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) expected-n))
+    (progn
+      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
+      1)
+    (check-all-rc0-loop phase-name rs)))
+
+;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
+(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (or (null ms) (null rs))
+    0
+    (let* ((m (car ms))
+           (r (car rs))
+           (label (car m))
+           (lib-file (nth 1 m))
+           (target-thm (nth 2 m))
+           (span (find-thm-span thm-idx target-thm))
+           (diag (cat (at r 2) (at r 3)))
+           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+      (fx+
+        (cond
+          ((fx< (car span) 0)
+           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
+          ((fx= (at r 1) 0)
+           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
+          ((not hit)
+           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+          (else
+           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
+                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
+        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+
+(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+  (if (not (fx= (length rs) (length ms)))
+    (progn
+      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
+      1)
+    (check-proof-kills-loop proof-file thm-idx ms rs)))
+
+;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
+                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((ms (ogg-mutants))
+         (n-ms (length ms))
+         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
+    (if (not (validate-mutant-catalog ms thm-idx))
+      1
+      (sh/with-temp-dir "ogg-mutants"
+        (lambda ((dir str))
+          (let ((base-dir (sh/path-join dir "base")))
+            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
+              1
+              (let ((f-prep (prep-all-mutants dir ms)))
+                (if (fx> f-prep 0)
+                  f-prep
+                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
+                    (if (fx> f-exp 0)
+                      f-exp
+                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
+                        (if (fx> f-ext 0)
+                          f-ext
+                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
+                                 (f-oln (check-all-rc0 "compile mutated OggCheckedExtracted" n-ms r-oln)))
+                            (if (fx> f-oln 0)
+                              f-oln
+                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
+                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
+
+;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (fuzz-only (has-flag? args "--fuzz-only"))
+         (mutants-only (has-flag? args "--mutants-only"))
+         (fuzz-iters (parse-fuzz-iters-arg args))
+         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
+    (cond
+      ((not (fx= fuzz-rc 0)) fuzz-rc)
+      (fuzz-only 0)
+      (else
+       (let* ((alien (sh/abs-path "build/alien"))
+              (alien-lean (sh/abs-path "build/alien-lean"))
+              (lean-bin (parse-lean-arg args))
+              (jobs (parse-jobs-arg args))
+              (r-ver (if (fx> (len lean-bin) 0)
+                       (sh/exec-cmd (list lean-bin "--version") "")
+                       (vec 1 "" "lean not found")))
+              (mraw (sh/read-file-or "bench/verify/ogg_checked/ogg_roots.txt" ""))
+              (roots (if (fx> (len mraw) 0)
+                       (find-manifest-roots (s/split-lines mraw) "OggCheckedExtracted")
+                       ""))
+              (proof-file "bench/verify/ogg_checked/OggCheckedProof.lean")
+              (ms (ogg-mutants)))
+         (cond
+           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] ogg mutants: build/alien not found") 1))
+           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] ogg mutants: build/alien-lean not found") 1))
+           ((fx= (len roots) 0)
+            (progn (print-err "[FAIL] ogg mutants: missing OggCheckedExtracted in ogg_roots.txt") 1))
+           ((not (fx= (at r-ver 0) 0))
+            (progn (print-err (cat "[FAIL] ogg mutants: lean not usable: " (at r-ver 2))) 1))
+           (else
+            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= fails 0)
+                (progn
+                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                              " target-pinned real-production ogg mutants KILLED across "
+                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
+                              (s/trim (at r-ver 1))))
+                  0)
+                1)))))))))
