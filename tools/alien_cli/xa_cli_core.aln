@@ -1255,7 +1255,7 @@
     (print "  --max-bytes <N>           Sandbox heap limit in bytes (--eval-fast: 1048576, --sandbox/--safe-jit: 4194304)")
     (print "  --max-steps <N>           Sandbox step limit (default: 1000000)")
     (print "  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)")
-    (print "  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)\n  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache\n  --stdlib-cache <dir>      Opt-in Linux FD-anchored HMAC prebuilt stdlib XAOA+.xis cache (or ALIEN_STDLIB_CACHE)\n  --no-stdlib-cache         Bypass --stdlib-cache / ALIEN_STDLIB_CACHE cleanly with zero cache reads\n  --mod-cache [dir]         All-target content-addressed module frontend cache (or ALIEN_MOD_CACHE)\n  --lib-dir <dir>           Additional trusted search root for (import ...) modules\n  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary\n  --workers <N>             Parallel compile workers for --xao-cache / --stdlib-cache")
+    (print "  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)\n  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache\n  --stdlib-cache <dir>      Opt-in Linux FD-anchored HMAC prebuilt stdlib XAOA+.xis cache (or ALIEN_STDLIB_CACHE)\n  --no-stdlib-cache         Bypass --stdlib-cache / ALIEN_STDLIB_CACHE cleanly with zero cache reads\n  --mod-cache [dir]         All-target content-addressed module frontend cache (or ALIEN_MOD_CACHE)\n  --lib-dir <dir>           Trusted (import ...) search root; repeatable, searched in order after the entry dir\n  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary\n  --workers <N>             Parallel compile workers for --xao-cache / --stdlib-cache")
     (print "  --compiler, --native-compiler <path>")
     (print "                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
     (xac-print-help-freestanding)
@@ -1974,6 +1974,7 @@
            (uk (if (and (null bk) (null sk)) (xac-uint-flag-key a) nil)))
       (cond
         ((not (null bk)) (xac-parse-args-loop rest (put opts bk t)))
+        ((equal sk "lib-dir") (xac-take-lib-dir rest opts))
         ((not (null sk)) (xac-take-str a rest opts sk))
         ((not (null uk)) (xac-take-uint a rest opts uk))
         ((equal a "--assemble") (xac-take-assemble rest opts))

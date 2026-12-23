@@ -25,7 +25,8 @@
     (print "Usage: alien-ir-verify [options]")
     (print "  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2")
     (print "  --lib-dir <dir>     Library modules of a --file importing modules it does not define (flattened by the")
-    (print "                      sibling alien CLI, modules beside the file first; default: the lib/ beside this tool)")
+    (print "                      sibling alien CLI, modules beside the file first, then each --lib-dir in order;")
+    (print "                      repeatable; default: the lib/ beside this tool)")
     (print "  --arch <arch>       Target architecture for --file / --air-file: x86-64 (default) or aarch64")
     (print "  --target <triple>   Target triple: hosted (x86_64-linux, x86-64-linux, x86-64-linux-android, aarch64-linux,")
     (print "                       aarch64-linux-android, aarch64-apple-darwin, arm64-apple-darwin, aarch64-apple-ios,")
@@ -153,7 +154,7 @@
 (def xav-default-cfg () -> xai-cfg-map
   (let* ((m (map))
          (m (put m "file" nil))
-         (m (put m "lib-dir" nil))
+         (m (put m "lib-dirs-rev" nil))
          (m (put m "air-file" nil))
          (m (put m "elf-mir" nil))
          (m (put m "check-encoder" nil))
@@ -359,7 +360,7 @@
            (xav-parse-args-loop (cdr rem) (put cfg "file" (car rem)))))
         ((equal a "--lib-dir")
          (if (null rem) (cons nil "missing value for --lib-dir")
-           (xav-parse-args-loop (cdr rem) (put cfg "lib-dir" (car rem)))))
+           (xav-parse-args-loop (cdr rem) (put cfg "lib-dirs-rev" (cons (car rem) (get cfg "lib-dirs-rev"))))))
         ((equal a "--air-file")
          (if (or (null rem) (get cfg "air-file")) (cons nil "expected one --air-file <dump>")
            (xav-parse-args-loop (cdr rem) (put cfg "air-file" (car rem)))))
@@ -478,17 +479,21 @@
       ((and (fx> (len p2) 0) (xav-executable-p p2)) p2)
       (t nil))))
 
-;; Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
-;; repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
-(def xav-lib-dir ((cfg xai-cfg-map)) -> (? str) (!io !fs-ro !exec !try)
-  (if (not (null (get cfg "lib-dir")))
-    (get cfg "lib-dir")
-    (let* ((sd (xav-self-dir))
-           (i (if (stringp sd) (xav-last-slash sd (fx- (len sd) 1)) -1))
-           (p (if (and (stringp sd) (fx> i 0)) (cat (sub sd 0 i) "/lib") ""))
-           (sr (if (fx> (len p) 0) (xa-try (lambda () (sys-stat p))) nil))
-           (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
-      (if (and (not (null st)) (nth 3 st)) p nil))))
+;; `--lib-dir <d>` pairs for each root in the reversed option list, preserving CLI order.
+(def- xav-lib-dir-args ((rev (list str)) (acc (list str))) -> (list str)
+  (if (null rev)
+    acc
+    (xav-lib-dir-args (cdr rev) (cons "--lib-dir" (cons (car rev) acc)))))
+
+;; Library directory for flattening imports without --lib-dir: the `lib` directory beside this verifier's directory
+;; (the repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
+(def xav-lib-dir () -> (? str) (!io !fs-ro !exec !try)
+  (let* ((sd (xav-self-dir))
+         (i (if (stringp sd) (xav-last-slash sd (fx- (len sd) 1)) -1))
+         (p (if (and (stringp sd) (fx> i 0)) (cat (sub sd 0 i) "/lib") ""))
+         (sr (if (fx> (len p) 0) (xa-try (lambda () (sys-stat p))) nil))
+         (st (if (and (vecp sr) (eq (at sr 0) 'ok)) (at sr 1) nil)))
+    (if (and (not (null st)) (nth 3 st)) p nil)))
 
 ;; The configuration the --file dump steps use. The compiler resolves no module paths, so a source that imports a
 ;; module it does not define is first flattened to one file by the `alien` CLI (`--expand-macros`, modules beside the
@@ -499,17 +504,17 @@
     (if (or (null lp) (not (xav-file-exists-p lp)) (not (xav-file-imports-p lp)))
       (cons t cfg)
       (let ((cli (xav-sibling-cli (get cfg "compiler")))
-            (ld (xav-lib-dir cfg))
+            (rev (or (get cfg "lib-dirs-rev") (let ((d (xav-lib-dir))) (if (null d) nil (list d)))))
             (out (xav-path-join td "flat_src.aln")))
         (if (null cli)
           (cons nil (cat lp " imports modules, but no alien CLI was found next to the compiler or this verifier"))
           (bind (ok msg)
-            (xav-run-cmd (append (list cli "--compiler" (get cfg "compiler")) (if (null ld) nil (list "--lib-dir" ld))
+            (xav-run-cmd (append (list cli "--compiler" (get cfg "compiler")) (xav-lib-dir-args rev nil)
                            (list "--file" lp "--expand-macros" "--out" out))
               (cat "flatten imports of " lp))
             (if ok
               (cons t (put (put cfg "file" out) "file-label" lp))
-              (cons nil (if (null ld) (cat msg " (pass --lib-dir <dir> for library modules)") msg)))))))))
+              (cons nil (if (null rev) (cat msg " (pass --lib-dir <dir> for library modules)") msg)))))))))
 
 ;; The --file path to report: the original source when its flattened copy is the one verified.
 (def xav-file-label ((cfg xai-cfg-map)) -> str
