@@ -959,7 +959,7 @@
                            "standalone-tls-handshake" "in-memory-bio"
                            (list "tls13_aes128gcm" "x25519mlkem768_hybrid_pqc"
                                  "client_only_pin_verified" "tls_sans_io_port_v2_live_p")
-                           (list "lib/os_net_tls_native.aln" "lib/acr_tls_sansio.aln")
+                           (list "lib/os/net_tls_native.aln" "lib/acr_tls_sansio.aln")
                            (put (put (put (mget-map a-s3 "handshake")
                                           "scope" "client_only_pin_verified")
                                      "kex" "X25519MLKEM768")
@@ -972,7 +972,7 @@
                                       "no_server_client_finished_verify"
                                       "no_x509_chain_path_validation"
                                       "fresh_per_iter_seeds" "tls_sans_io_port_v2_live_p")
-                                (list "lib/os_net_tls_native.aln" "lib/acr_tls_sansio.aln")
+                                (list "lib/os/net_tls_native.aln" "lib/acr_tls_sansio.aln")
                                 (put (put (put (mget-map a-s3 "pair_handshake")
                                                "scope" "client_full_plus_server_flight_build_pin")
                                           "kex" "X25519MLKEM768")
@@ -981,13 +981,13 @@
                             "ranked-tls-record-seal" "in-memory-bio"
                             (list "tls13_aes128gcm" "16k_unidirectional_seal_only"
                                   "tls_v2_seal_tx_checked" "wrapper_noop_aead_attribution")
-                            (list "lib/os_net_tls_native.aln" "lib/acr_tls_sansio.aln")
+                            (list "lib/os/net_tls_native.aln" "lib/acr_tls_sansio.aln")
                             (mget-map a-s3 "record_16k_seal")))
          (a-rw-row (mk-row "alien_os_net_tls_native_record_16k_seal_open" "ok"
                            "ranked-tls-record-rw" "in-memory-bio"
                            (list "tls13_aes128gcm" "16k_record_seal_open"
                                  "tls_v2_seal_tx_checked" "open_app_bit_exact_verified")
-                           (list "lib/os_net_tls_native.aln" "lib/acr_tls_sansio.aln")
+                           (list "lib/os/net_tls_native.aln" "lib/acr_tls_sansio.aln")
                            (mget-map a-s3 "record_16k_seal_open")))
          (o-hs-row (if (null ossl-jm)
                      (mk-row "c_openssl3_bio_handshake" "unavailable"
@@ -1020,7 +1020,7 @@
                                     "advancing_pn_header_encoded" "cached_epoch_secret_slot"
                                     "1200b_payload_client_seal_server_open"
                                     "plaintext_and_hp_unmask_verified" "live_acr_quic_sansio")
-                              (list "lib/os_net_quic_v1.aln" "lib/acr_quic_sansio.aln")
+                              (list "lib/os/net_quic_v1.aln" "lib/acr_quic_sansio.aln")
                               (mget-map a-s3 "quic_1rtt_1200b_seal_open")))
          (o-rw-row (if (null ossl-jm)
                      (mk-row "c_openssl3_bio_record_16k_write_read" "unavailable"
@@ -1051,11 +1051,11 @@
                           (s3-skips (list (map str any)))) -> (map str any)
   (let* ((s1a-row (mk-row "alien_os_net_dualstack_ring" "ok" "ranked-userspace" "userspace-ring"
                           (list "ipv4_ipv6" "tcp_srv_rfc5961" "live_authority_cut" "os_net_access")
-                          (list "lib/os_net_native_dualstack.aln" "lib/os_net_tcp_srv.aln")
+                          (list "lib/os/net_native_dualstack.aln" "lib/os/net_tcp_srv.aln")
                           (mget-map a-jm "suite1a_ring")))
          (s1b-row (mk-row "alien_os_net_loopback" "ok" "ranked-loopback" "in-broker-loopback"
                           (list "sink_net_loopback_8" "8_scalar_os_acc_hwm_recv" "rank5_to_8_cut")
-                          (list "lib/os_net_loopback.aln" "lib/os_net_native_dualstack.aln")
+                          (list "lib/os/net_loopback.aln" "lib/os/net_native_dualstack.aln")
                           (mget-map a-jm "suite1b_loopback")))
          (s1c-row (if (null c-lo)
                     (mk-row "c_loopback_v6" "unavailable" "standalone-process-only" "os-kernel-socket"
@@ -1073,7 +1073,7 @@
                       (list
                         (mk-row "alien_os_net_http1_codec" "ok" "ranked-codec" "in-memory-codec"
                                 (list "http1_12hdr_req_resp" "preparsed_url" "rfc9110_strict")
-                                (list "lib/os_net_http1_codec.aln") (mget-map s2-al "http1_12hdr"))
+                                (list "lib/os/net_http1_codec.aln") (mget-map s2-al "http1_12hdr"))
                         (if (null go-jm)
                           (mk-row "go_net_http" "unavailable" "ranked-codec" "in-memory-codec"
                                   (list "http1_12hdr_req_resp" "preparsed_url")
@@ -1084,15 +1084,15 @@
                                   (put (mget-map go-jm "http1_12hdr") "stripped_bytes" go-sz)))
                         (mk-row "alien_os_net_http1_span_parse" "ok" "ranked-codec" "in-memory-codec"
                                 (list "http1_12hdr_resp_parse" "zero_alloc_swar_simd_spans" "rfc9110_strict")
-                                (list "lib/os_net_http1_codec.aln") (mget-map s2-al "http1_span_parse_12hdr"))
+                                (list "lib/os/net_http1_codec.aln") (mget-map s2-al "http1_span_parse_12hdr"))
                         c-llhttp-row
                         (mk-row "alien_os_net_h2" "ok" "ranked-codec" "in-memory-codec"
                                 (list "h2_hpack_huffman" "h2_hpack_12hdr" "h2_data_16k" "rfc9113_strict")
-                                (list "lib/os_net_h2.aln") (mget-map s2-al "h2_12hdr_16k"))
+                                (list "lib/os/net_h2.aln") (mget-map s2-al "h2_12hdr_16k"))
                         c-nghttp2-row
                         (mk-row "alien_os_net_h3" "ok" "standalone-codec" "in-memory-codec"
                                 (list "h3_qpack_static_non_huffman" "h3_16k_data_frame" "rfc9114_strict")
-                                (list "lib/os_net_h3.aln") (mget-map s2-al "h3_qpack_16k"))
+                                (list "lib/os/net_h3.aln") (mget-map s2-al "h3_qpack_16k"))
                         c-lsqpack-row)
                       s2-skips)))
          (s3-rows (build-s3-rows (mget-map a-jm "suite3_tls") ossl-jm ossl-sz o-q1rtt-row s3-skips))

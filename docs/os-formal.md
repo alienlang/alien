@@ -50,7 +50,7 @@ Machine-checked **Init-only Lean 4.36.0** formal verification suite for the Alie
 ### T1: Monotonic Authority Attenuation ([`CapProofs.lean`](../bench/verify/os/CapProofs.lean))
 
 - [`cap_derive_monotonic`](../bench/verify/os/CapProofs.lean#L622): `cap_derive` never grants any right bit absent from the parent (`(cap_rights child &&& ~~~cap_rights parent) = 0#8`), preserves `obj_id` and `epoch`, and sets `cap_rights child = cap_rights parent &&& mask`.
-- [`cap_derive_some_iff`](../bench/verify/os/CapProofs.lean#L610) and [`cap_derive_preserves_validity`](../bench/verify/os/CapProofs.lean#L639): derivation succeeds iff the parent passes `cap_check` with `RIGHT_G` (bit 5 = 32, matching `lib/os_sys.aln` and `tests/alien_s_os_selftest.aln`), preserving object validity.
+- [`cap_derive_some_iff`](../bench/verify/os/CapProofs.lean#L610) and [`cap_derive_preserves_validity`](../bench/verify/os/CapProofs.lean#L639): derivation succeeds iff the parent passes `cap_check` with `RIGHT_G` (bit 5 = 32, matching `lib/os/sys.aln` and `tests/alien_s_os_selftest.aln`), preserving object validity.
 - [`derived_chain_monotonic`](../bench/verify/os/CapProofs.lean#L688): proves monotonicity across arbitrarily deep transitive derivation chains (`DerivedFrom`).
 
 ### T2: O(1) Epoch Revocation Soundness & Zero ABA ([`CapProofs.lean`](../bench/verify/os/CapProofs.lean), [`KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean))
@@ -134,21 +134,21 @@ Four headline theorems (plus the public T15->T16 [`vfs_init_establishes_vfs_inv`
   - T6: `ipc_fifo_exact_roundtrip`
   - T7: `cap_pack_unpack_eq`
 - **T15 ([`vfs_ancestor_conflict_order_independent`](../bench/verify/os/KernelInvariants.lean#L1455)) & bridge ([`vfs_init_establishes_vfs_inv`](../bench/verify/os/KernelInvariants.lean#L1420)):**
-  - Models whole-manifest VFS initialization ([`init-files`](../lib/os_vfs.aln#L52) and [`os-vfs-new`](../lib/os_vfs.aln#L63)): file count `m.length <= maxFiles`, per-file quota, cumulative `used + size <= quota_total`, and segment-boundary ancestor conflicts (`parent-file-p init p 1`, modeled by `vfsStrictPrefix`).
+  - Models whole-manifest VFS initialization ([`init-files`](../lib/os/vfs.aln#L52) and [`os-vfs-new`](../lib/os/vfs.aln#L63)): file count `m.length <= maxFiles`, per-file quota, cumulative `used + size <= quota_total`, and segment-boundary ancestor conflicts (`parent-file-p init p 1`, modeled by `vfsStrictPrefix`).
   - Proves that for any `List.Perm m1 m2`, `vfsInitManifest` returns identical acceptance/rejection and byte accounting regardless of insertion order, rejects any ancestor/descendant pair in both orders, and establishes T16's [`VfsInv`](../bench/verify/os/KernelInvariants.lean#L1313) for every accepted duplicate-free manifest.
 - **T16 ([`vfs_write_no_mutation_on_reject_and_quota`](../bench/verify/os/KernelInvariants.lean#L1673)):**
-  - Models all 12 guard classes of [`os-vfs-write`](../lib/os_vfs.aln#L130): invalid path, root `"/"`, immutable scope, create-on-existing conflict, update-on-missing target, create-CAS `expectedRev != 0`, update-CAS `expectedRev != f.rev`, ancestor/descendant overlap, file-count quota, per-file quota, total-byte quota, and the 52-bit revision ceiling (`2^52 - 1`).
+  - Models all 12 guard classes of [`os-vfs-write`](../lib/os/vfs.aln#L130): invalid path, root `"/"`, immutable scope, create-on-existing conflict, update-on-missing target, create-CAS `expectedRev != 0`, update-CAS `expectedRev != f.rev`, ancestor/descendant overlap, file-count quota, per-file quota, total-byte quota, and the 52-bit revision ceiling (`2^52 - 1`).
   - Proves every rejected write returns `res.state = s` unchanged, and every accepted write preserves [`VfsInv`](../bench/verify/os/KernelInvariants.lean#L1313) (unique paths, tree non-overlap, exact `used = vfsFilesTotalSize files <= quota_total`, `files.length <= max_files`, and `rev = s.rev + 1 <= 2^52 - 1`).
 - **T17 ([`launch_role_intersection_containment`](../bench/verify/os/KernelInvariants.lean#L1926)):**
   - Models [`os-launch-for`](../lib/os.aln#L731) (`filterRoleRows` followed by atomic `launchLoop` / `launchGrantsLoop`).
   - Proves every admitted `(role, principal, grants)` tuple lies in `declaredRoles ∩ hostRows`, undeclared roles receive zero grants and never appear in `res.admitted`, admitted role names are duplicate-free (`Nodup`), any failure rolls back atomically to `kst0`, and adding or removing undeclared host rows leaves `osLaunchFor` and `kst` identical.
 - **T18 ([`atomic_step_rollback_consistency`](../bench/verify/os/KernelInvariants.lean#L2127)):**
-  - Models [`os-trap`](../lib/os_sys.aln#L170), [`trap`](../lib/os.aln#L280), compound [`h-clock`](../lib/os.aln#L512) `advance` (`yield` + `clock_ns`), and [`run-loop`](../lib/os.aln#L596) over parametric `(K, E)` with the 1,024-effect ceiling and reversed-list accumulator (`pushEffects` + `reverse`).
+  - Models [`os-trap`](../lib/os/sys.aln#L173), [`trap`](../lib/os.aln#L280), compound [`h-clock`](../lib/os.aln#L512) `advance` (`yield` + `clock_ns`), and [`run-loop`](../lib/os.aln#L596) over parametric `(K, E)` with the 1,024-effect ceiling and reversed-list accumulator (`pushEffects` + `reverse`).
   - Proves any failed trap (including malformed driver results or compound `advance` failing on `clock_ns` after `yield`) or effect-log overflow leaves output state and materialized effects 1-to-1 equal to pre-step values, while accepted steps preserve `SchedRunInv` and append drained effects in chronological order.
 
 ### Ring-0 Leaf & Reference-Kernel IPC Invariants (T19 through T22, [`KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean))
 
-Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/alien_s_os_selftest.aln`](../tests/alien_s_os_selftest.aln) (`cap_check`, `obj_init`, `obj_revoke_all`, `ipc_ring_push`, `ipc_ring_pop`) and the reference kernel's staged IPC in [`lib/os_ref_ipc.aln`](../lib/os_ref_ipc.aln). All four are proved over exact `BitVec` / `List` models with `0 sorry`, no `decide` over 64-bit or 32-bit domains, and standard Lean axioms only:
+Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/alien_s_os_selftest.aln`](../tests/alien_s_os_selftest.aln) (`cap_check`, `obj_init`, `obj_revoke_all`, `ipc_ring_push`, `ipc_ring_pop`) and the reference kernel's staged IPC in [`lib/os/ref_ipc.aln`](../lib/os/ref_ipc.aln). All four are proved over exact `BitVec` / `List` models with `0 sorry`, no `decide` over 64-bit or 32-bit domains, and standard Lean axioms only:
 
 - **T19 ([`cap_epoch_branchless_nonpos_reject`](../bench/verify/os/KernelInvariants.lean#L2378)):**
   - Proves for all `2^64` epoch words `cep` (including `0`, `-1`, `INT64_MIN`, `INT64_MAX`) that `(cep ||| (cep - 1#64)).msb = true <-> cep.toInt <= 0`, [`epochNonPosMask`](../bench/verify/os/KernelInvariants.lean#L2303) is the exact sign fill, and `((cep ^^^ cur) ||| fill) = 0#64 <-> (cep = cur /\ cep.toInt > 0)`.
@@ -164,10 +164,10 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - [`ring32Push`](../bench/verify/os/KernelInvariants.lean#L2569) succeeds iff `used <= m` (storing at `tail & m` with `used' = used + 1`), and [`ring32Pop`](../bench/verify/os/KernelInvariants.lean#L2576) succeeds iff `0 < used <= m + 1` (returning slot `head & m` with `used' = used - 1`), covering wraparound across `0xffffffff -> 0`.
   - Every corrupted header with `used > m + 1` (such as `head = 5, tail = 2`) fails closed on both push and pop, and for power-of-two `m + 1`, a push never overwrites any live slot `(head + i) & m`.
 - **T22 ([`staged_xfer_seq_reservation_send_recheck`](../bench/verify/os/KernelInvariants.lean#L3204)):**
-  - [`stagedStep`](../bench/verify/os/KernelInvariants.lean#L2760) models direct sends, reservations, commits ([`stagedCommitFor`](../bench/verify/os/KernelInvariants.lean#L2743)), aborts, receives, and sender-slot revocation under the [`send-seq-room-p`](../lib/os_ref_ipc.aln#L226) rule [`stagedSeqRoom`](../bench/verify/os/KernelInvariants.lean#L2701).
+  - [`stagedStep`](../bench/verify/os/KernelInvariants.lean#L2760) models direct sends, reservations, commits ([`stagedCommitFor`](../bench/verify/os/KernelInvariants.lean#L2743)), aborts, receives, and sender-slot revocation under the [`send-seq-room-p`](../lib/os/ref_ipc.aln#L226) rule [`stagedSeqRoom`](../bench/verify/os/KernelInvariants.lean#L2701).
   - [`StagedInv`](../bench/verify/os/KernelInvariants.lean#L2802) holds across all finite traces: `next_ipc + |xfers| <= 2^52 - 1`, audit logs are monotonic, `next_ipc` never decreases, and issued sequence numbers are strictly increasing below `2^52 - 1`.
   - With effect room, committing any pending reservation always succeeds (delivered or quarantined) and never fails with "ipc sequence exhausted".
-  - A commit whose sender lost its `SEND` right ([`commit-err`](../lib/os_ref_ipc.aln#L556)) leaves receiver queues and `next_ipc` unchanged, appends only a `quarantine` audit record, reclaims the frame, and retires the reservation; along every later trace, no commit record or queue entry carries that reservation's id ([`NeverDelivered`](../bench/verify/os/KernelInvariants.lean#L2818)).
+  - A commit whose sender lost its `SEND` right ([`commit-err`](../lib/os/ref_ipc.aln#L556)) leaves receiver queues and `next_ipc` unchanged, appends only a `quarantine` audit record, reclaims the frame, and retires the reservation; along every later trace, no commit record or queue entry carries that reservation's id ([`NeverDelivered`](../bench/verify/os/KernelInvariants.lean#L2818)).
 - **Implementation correspondence:** `test-staged-ipc-model-invariants` in [`tests/os/os_app_api_test.aln`](../tests/os/os_app_api_test.aln) replays 24 seeded 300-step traces of the reference kernel (half at the 52-bit ceiling, a third with 40-slot / 12-frame / 4-entry tables) checking `StagedInv` and quarantine invariants after every step.
 - **Non-vacuity (`wave11_nonvacuity_witness`):**
   - Checks accepted (`5 = 5`, `INT64_MAX`) and rejected (`0`, `-1`, `INT64_MIN`, mismatch, missing rights) epochs in both `cap_check` formulations.
@@ -213,13 +213,13 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
 ### Canonical VFS, Service Replay, ELF64 Entry, and K4 I/O (T31 through T34)
 
 - **T31 ([`vfs_canonical_fold_commit_sound`](../bench/verify/os/KernelInvariants.lean#L4622)):**
-  - [`os-vfs-canon-p`](../lib/os_vfs.aln#L29) accepts `/` or an absolute path of at most 1,024 bytes and 32 nonempty segments (each `<= 255` bytes) with no empty, `.`, `..`, control, non-ASCII, or backslash components.
-  - [`record-fold-path`](../lib/os_host.aln#L31) assigns distinct ASCII lowercase keys to differently spelled leaves and ancestors; [`commit-path`](../lib/os_host.aln#L197) strictly extends the root with no dot-prefixed segments.
+  - [`os-vfs-canon-p`](../lib/os/vfs.aln#L29) accepts `/` or an absolute path of at most 1,024 bytes and 32 nonempty segments (each `<= 255` bytes) with no empty, `.`, `..`, control, non-ASCII, or backslash components.
+  - [`record-fold-path`](../lib/os/host.aln#L31) assigns distinct ASCII lowercase keys to differently spelled leaves and ancestors; [`commit-path`](../lib/os/host.aln#L197) strictly extends the root with no dot-prefixed segments.
   - Both walks reconfirm the root, check directory listings at each segment, follow no links, and cap new content and checked regular targets at 64 KiB.
 - **T32 ([`service_endpoint_replay_isolation`](../bench/verify/os/KernelInvariants.lean#L4751)):**
-  - [`os-service-exec`](../lib/os_service.aln#L265) maintains a global nondecreasing latest request ID (whose cached bytes decode to that ID) and a FIFO of at most 64 replies.
+  - [`os-service-exec`](../lib/os/service.aln#L265) maintains a global nondecreasing latest request ID (whose cached bytes decode to that ID) and a FIFO of at most 64 replies.
   - Only the original endpoint can replay its byte-identical latest request; a foreign endpoint or altered bytes for that ID receive `-4`, and valid older requests receive `-2`, never running the handler or mutating state.
-  - [`os-service-read`](../lib/os_service.aln#L283) returns exact cached bytes to the original endpoint for any retained ID, and `-2` with no bytes to foreign callers.
+  - [`os-service-read`](../lib/os/service.aln#L283) returns exact cached bytes to the original endpoint for any retained ID, and `-2` with no bytes to foreign callers.
 - **T33 ([`elf64_pre_kvm_entry_page_sound`](../bench/verify/os/KernelInvariants.lean#L4822)):**
   - Density's [`k4_elf_validate_buf`](../bench/alien_os/density/kvm_host.c#L451) and boot's [`elf64_load_image`](../examples/alien_os/boot_x64/kvm_boot_elf.h#L41) require readable, identity-linked loads with file/virtual alignment congruent modulo 4096, forbidding W+X on any physical page even across byte-disjoint loads.
   - Inclusive PFNs `[p_paddr / 4096, (p_paddr + p_memsz - 1) / 4096]` exclude page 0 and each loader's reserved regions (density control/sample/stack/heap, or boot PVH/witness pages).
@@ -234,16 +234,16 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
 - **T35 ([`sdk_frame_custody_conserved`](../bench/verify/os/KernelInvariants.lean#L5187)):**
   - At default limits, every trace holds at most 256 live frames total and at most 128 in any domain name's custody; ordinary and pinned DMA allocations share that quota.
   - Owned, staged, and outgoing queued frames count against the owner/sender; send, reserve, delivery commit, and abort keep the sender's charge, while quarantine removes one.
-  - A distinct-destination [`ipc-recv`](../lib/os_ref_ipc.aln#L513) moves exactly one charge without increasing the total or altering other domains; at quota it returns `ERR_LIMIT` with the entire original state unchanged.
+  - A distinct-destination [`ipc-recv`](../lib/os/ref_ipc.aln#L513) moves exactly one charge without increasing the total or altering other domains; at quota it returns `ERR_LIMIT` with the entire original state unchanged.
   - A sender crash leaves outgoing queued frames charged to its name; a receiver crash reclaims them.
 - **T35<->T36 bridge ([`sdk_custody_tombstone_refinement`](../bench/verify/os/KernelInvariants.lean#L5880)):**
-  - One unified frame table holds T36's owner, state, move count, and tombstones alongside pending destination, channel, and pinned bit, using the source guards and tombstone-based [`custody-p`](../lib/os_ref_ipc.aln#L706) quota count.
+  - One unified frame table holds T36's owner, state, move count, and tombstones alongside pending destination, channel, and pinned bit, using the source guards and tombstone-based [`custody-p`](../lib/os/ref_ipc.aln#L706) quota count.
   - Every unified step (accepted or rejected) projects to a valid T35 step, so T35's table and per-name bounds hold for the source count itself.
   - On every reachable table, each queued frame is charged to exactly one name: the sender whose tombstone holds the previous generation.
   - A full receiver's `ipc-recv` returns `ERR_LIMIT` unchanged; a successful receive moves one charge from sender to receiver.
   - After a domain crashes, its remaining charge equals its outgoing queued frames until received or until the receiver crashes.
 - **T36 ([`sdk_incarnation_tombstone_isolation`](../bench/verify/os/KernelInvariants.lean#L5436)):**
-  - [`ipc-handle-check`](../lib/os_ref_ipc.aln#L36) checks ownership before frame state; [`ref-principal-err`](../lib/os_ref.aln#L319) checks unknown name, then stale generation, then non-running state from the caller's own registry entry.
+  - [`ipc-handle-check`](../lib/os/ref_ipc.aln#L36) checks ownership before frame state; [`ref-principal-err`](../lib/os/ref.aln#L319) checks unknown name, then stale generation, then non-running state from the caller's own registry entry.
   - Stopped and non-live callers receive identical error text regardless of frame, handle, or parse result.
   - On the foreign branch, a live caller probing a well-formed handle gets the `ERR_PERM` text of an absent frame regardless of state or move count, unless its own tombstone matches its instance and the probed generation is at most the recorded one (`ERR_MOVED`).
   - Frames reclaimed by receiver crash (no tombstone) and respawned successors (different instance generation) are proved directly.
@@ -253,7 +253,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - One sender's reservations leave at least `32 - other` of the 64 channel slots (where `other` is the rest of the channel load, including that sender's queued frames), so a lone sender at 32 leaves 32 free.
   - Any eligible peer below cap can reserve immediately whenever `other` is below the guaranteed headroom (`32` by default).
 - **T38 ([`sdk_audit_fifo_and_wasm_recovery`](../bench/verify/os/KernelInvariants.lean#L6055)):**
-  - [`ref-audit`](../lib/os_ref.aln#L75) appends in FIFO order and drops the oldest entry on overflow, retaining the last `min(n, 64)` of any `n` events.
+  - [`ref-audit`](../lib/os/ref.aln#L75) appends in FIFO order and drops the oldest entry on overflow, retaining the last `min(n, 64)` of any `n` events.
   - The Wasm reset model follows [`xa-be-wasm-reset-state-body`](../src/xa_be_wasm.aln#L1568): unwinding pops arena/FFI records to the saved mark (mark 0 empties the stack; nonzero keeps records below it).
   - Unwind returns to idle when no host import record is suspended, or restores the innermost record via [`xa-be-wasm-restore-imp-rec`](../src/xa_be_wasm.aln#L1547).
   - The `alien_wasm_reset` export clears all import records so it always reaches idle; the [browser host](../examples/alien_os/web/os_demo.mjs) calls it after a trap while retaining its snapshot, so the next service call runs from the retained root.
@@ -288,15 +288,15 @@ The formal suite proves security and memory-safety properties of the Layer-0 alg
   - [`partition_integrity_step`](../bench/verify/os/KernelInvariants.lean#L571) proves single-step non-interference over every `d in S`'s `caps`, `dom_live`/`dom_gen`, `pages.ptes`, `pages.owner`, and every IPC ring `c` bound to a live `d in S`.
   - Outside actors may still allocate fresh objects, bind unbound outside channels, or mutate outside rings; multi-step capability confinement is proved separately by `domain_isolation_confinement`.
 - **Sequential transition model for IPC & SMP:** `IpcProofs.lean` proves sequential push/pop FIFO refinement and 64-bit counter wraparound; lock-free multi-core acquire/release interleavings, SMP TLB/IOTLB shootdown protocols, and weak hardware memory models are outside the sequential model.
-- **Assembly & compiler lowering:** bare-metal x86-64 / AArch64 trap-entry assembly shims (`swapgs`, `iretq`/`eret`, `cr3`/`ttbr`) and lowering from Typed Alien-S (`tests/alien_s_os_selftest.aln`) and the reference driver (`lib/os_ref*.aln`) to machine code are checked separately by AIR/MIR verifiers and execution tests.
+- **Assembly & compiler lowering:** bare-metal x86-64 / AArch64 trap-entry assembly shims (`swapgs`, `iretq`/`eret`, `cr3`/`ttbr`) and lowering from Typed Alien-S (`tests/alien_s_os_selftest.aln`) and the reference driver (`lib/os/ref*.aln`) to machine code are checked separately by AIR/MIR verifiers and execution tests.
 - **SDK slot projection:** models slot fields, monotonically minted IDs, and local token/reservation gates within one boot. It assumes handler checks for authority, object/principal validity, resource room, and reservation ownership/pinning, and does not prove whole-handler or binary refinement or alter Layer-0 `OSStep` slot reuse.
 - **VFS, launcher, and scheduler models (T15..T18):**
-  - [`vfsInitManifest`](../bench/verify/os/KernelInvariants.lean#L1338), [`vfsWrite`](../bench/verify/os/KernelInvariants.lean#L1555), [`osLaunchFor`](../bench/verify/os/KernelInvariants.lean#L1866), and [`schedRunStep`](../bench/verify/os/KernelInvariants.lean#L2073) model the pure Alien implementations in `lib/os_vfs.aln`, `lib/os.aln`, and `lib/os_sys.aln` (checked for non-vacuity by `wave9_10_nonvacuity_witness`).
+  - [`vfsInitManifest`](../bench/verify/os/KernelInvariants.lean#L1338), [`vfsWrite`](../bench/verify/os/KernelInvariants.lean#L1555), [`osLaunchFor`](../bench/verify/os/KernelInvariants.lean#L1866), and [`schedRunStep`](../bench/verify/os/KernelInvariants.lean#L2073) model the pure Alien implementations in `lib/os/vfs.aln`, `lib/os.aln`, and `lib/os/sys.aln` (checked for non-vacuity by `wave9_10_nonvacuity_witness`).
   - They prove algorithmic invariants over canonical segment lists, finite role/grant lists, and parametric `(K, E)` scheduler states; string canonicalization and machine-code lowering are verified separately.
 - **Ring-0 leaf and staged-IPC models (T19..T22, T26):**
   - T19 and T20 model `cap_check` (both formulations, with rights as a Boolean input), `obj_init`, and `obj_revoke_all` on raw 64-bit words after index bounds checks; slice loads/stores, rights masks, and `cap_mint`/`cap_derive` are checked by Alien-S execution tests and the MIR verifier.
   - T21 models `ipc_ring_push` / `ipc_ring_pop` past header-length and descriptor-offset guards over an abstract slot store.
-  - T22 and T26 project durable SEND and receive gates of `lib/os_ref_ipc.aln` with fixed channel epochs and domain generations; one-shot consumption, call-slot/caller validation, grant authorization, and crash cleanup lie outside this projection.
+  - T22 and T26 project durable SEND and receive gates of `lib/os/ref_ipc.aln` with fixed channel epochs and domain generations; one-shot consumption, call-slot/caller validation, grant authorization, and crash cleanup lie outside this projection.
   - Reservation IDs and the unbounded audit log are ghost state, not frame-handle IDs or the 64-entry audit window; `revokeSend` is permanent for the old slot identity, whereas `revokeDst` need not be permanent on a still-live binding.
 - **Hardware path assumptions (T23..T25):**
   - T23 covers parsed physical load spans per image window, not ELF parsing, entry validation, or subsequent MMU state.
