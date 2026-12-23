@@ -1,9 +1,9 @@
 ;; Zero-copy Markdown line views, indentation, and block marker scanning.
-(module markdown_lines
-  (import markdown_text :only (hard-max-output-bytes sb-push-byte sb-push-str sb-push-slice digit-p hws-p ws-p
+(module doc.markdown_lines
+  (import doc.markdown_text :only (hard-max-output-bytes sb-push-byte sb-push-str sb-push-slice digit-p hws-p ws-p
     ascii-punct-p encode-utf8-cp all-hws-p trim-hws skip-hws-fwd skip-hws-bwd join-rev-lines count-byte-run
     unescape-md max-url-bytes safe-url-fixedpoint-p))
-  (import markdown_links :only (normalize-label scan-link-label-loop parse-link-dest parse-link-title))
+  (import doc.markdown_links :only (normalize-label scan-link-label-loop parse-link-dest parse-link-title))
   (export LineView LineBuf lb-len lb-at lb-empty-at? normalize-input split-lines lv-list->buf lv-blank-p
     lv-after-indent lv-indent-info lv-strip-cols lv-to-str try-atx-heading thematic-break-p setext-underline-level
     fence-close-p lv-strip-bq try-list-marker has-unescaped-pipe-p split-table-cells split-table-cells-range

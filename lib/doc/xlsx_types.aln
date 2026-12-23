@@ -1,7 +1,7 @@
-;;; lib/xlsx_types.aln -- Core types, limits, A1 coordinates, Excel serial dates, and numeric helpers for xlsx
+;;; lib/doc/xlsx_types.aln -- Core types, limits, A1 coordinates, Excel serial dates, and numeric helpers for xlsx
 ;;; Pure `--caps none --strict-types` foundation shared by xlsx, xlsx_xml_stream, xlsx_write, and xlsx_formula.
 
-(module xlsx_types
+(module doc.xlsx_types
   (export XlsxLimits make-xlsxlimits xlsxlimits-p
           xlsxlimits-max-zip-bytes xlsxlimits-max-xml-bytes xlsxlimits-max-sheets
           xlsxlimits-max-rows xlsxlimits-max-cols xlsxlimits-max-shared-strings
