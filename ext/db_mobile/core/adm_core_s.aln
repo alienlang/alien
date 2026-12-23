@@ -3,9 +3,10 @@
 ;;; Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero runtime init, and zero undefined symbols.
 ;;; Retires the C11 unsealed checkpoint readback verifier (ADMS v1/v2 header, CRC32C chunk/footer/block
 ;;; checks, ADRS v2 batch walker, EOF probe), the plaintext suspect-log frame scan, the public
-;;; `adm_hc_verify_adrs_step` io marshalling, and the GC host-codec engine file-name / log-sequence checks plus
-;;; checkpoint response name extraction from ext/db_mobile/core/adm_core.c. Leaves never call C; the
-;;; C shell performs each requested bounded pread, CRC32C span, and structural validator call.
+;;; `adm_hc_verify_adrs_step` io marshalling, the GC host-codec engine file-name / log-sequence checks plus
+;;; checkpoint response name extraction, and the obsolete-file name filter plus MvStr list walk from
+;;; ext/db_mobile/core/adm_core.c. Leaves never call C; the C shell performs each requested bounded pread,
+;;; CRC32C span, and structural validator call.
 
 ;; ---------------------------------------------------------------------------
 ;; Section 1: ADRS v2 Structural Walker State Machine
@@ -240,14 +241,36 @@
     (if (or (< ph 5) (> ph 13) (= ph 11)) (return -1))
     (return (call-leaf adm_s_rb_body ws ph rc rq ft tl))))
 
+;; 1 iff request rq[0..7) fits its slot {0 hdr[80], 1 chunk[64 KiB], 2 footer[4116], 3 tail[4]}: ops 0..3 need
+;; a >= 0 and 0 <= n <= cap (op 1 CRCs slot[a..a+n) inside cap, op 2 is slot 0, op 3 slot 2); op 4 is an ADRS step
+;; in slot 1 with n0 + n1 <= 64 KiB and io span ws[io..io+6) inside ws[0..32); op 5 probes EOF at a >= 0.
+(def- adm_s_rb_req_ok ((rq (ptr i64))) -> i64
+  (let ((op i64 (ptr-load-i64 rq 0)) (s i64 (ptr-load-i64 rq 1)) (a i64 (ptr-load-i64 rq 2)) (n i64 (ptr-load-i64 rq 3))
+        (n0 i64 (ptr-load-i64 rq 4)) (n1 i64 (ptr-load-i64 rq 5)) (io i64 (ptr-load-i64 rq 6)))
+    (if (= op 5) (return (if (>= a 0) 1 0)))
+    (if (= op 4)
+      (return (if (or (!= s 1) (< n 0) (< n0 0) (< n1 0) (> n0 65536) (> n1 (- 65536 n0)) (< io 0) (> io 26)) 0 1)))
+    (let ((cap i64 (cond
+                     ((= s 0) 80)
+                     ((= s 1) 65536)
+                     ((= s 2) 4116)
+                     ((= s 3) 4)
+                     (t -1))))
+      (if (or (< op 0) (> op 3) (< cap 0) (< a 0) (< n 0) (> n cap) (and (= op 1) (> a (- cap n)))
+              (and (= op 2) (!= s 0)) (and (= op 3) (!= s 2)))
+        (return 0))
+      (return 1))))
+
 ;; Advance the unsealed checkpoint readback walker given the previous request result rc (ignored on entry).
 ;; Returns 1 with rq[0..7) set (perform the request), 0 when the segment fully verifies, or -1 to reject.
+;; Every emitted request is re-validated against its slot capacity (adm_s_rb_req_ok) before it is returned.
 ;; Fails closed on null ws/rq/ft/tl, ft < 4116 or tl < 4 bytes; terminal results latch ws[32] = -1.
 (def adm_s_ckpt_rb_walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut)) (ft (slice u8)) (tl (slice u8))) -> i64
   (if (ptr-null? ws) (return -1))
   (if (or (ptr-null? rq) (slice-null? ft) (slice-null? tl) (< (len ft) 4116) (< (len tl) 4))
     (progn (ptr-put-i64! ws 32 -1) (return -1)))
   (let ((k i64 (call-leaf adm_s_rb_step ws rc rq ft tl)))
+    (if (and (= k 1) (= (call-leaf adm_s_rb_req_ok rq) 0)) (set! k -1))
     (if (!= k 1) (ptr-put-i64! ws 32 -1))
     (return k)))
 
@@ -324,19 +347,32 @@
 ;; Section 4: Public adm_hc_verify_adrs_step io Marshalling
 ;; ---------------------------------------------------------------------------
 
+;; Caller io bytes needed by ADRS step mode m: 24/48/8/4 for m = 0/1/2/3, else 0.
+(def- adm_s_hc_io_need ((m i64)) -> i64
+  (return (cond
+            ((= m 0) 24)
+            ((= m 1) 48)
+            ((= m 2) 8)
+            ((= m 3) 4)
+            (t 0))))
+
+;; adm_hc_verify_adrs_step preflight over non-null ab[0..5) = {a0, a1, a2, f, il}: the io length for mode m iff a0
+;; and il both lie in 0..67108948 (ADMS max file bytes), else 0.
+(def- adm_s_hc_preflight ((m i64) (ab (ptr i64))) -> i64
+  (let ((a0 i64 (ptr-load-i64 ab 0)) (il i64 (ptr-load-i64 ab 4)))
+    (return (if (or (< a0 0) (> a0 67108948) (< il 0) (> il 67108948)) 0 (call-leaf adm_s_hc_io_need m)))))
+
 ;; Load (dir 0) caller io into v[0..6) or store (dir 1) verified v back into io for ADRS step mode m.
 ;; ab[0..4) = {a0, a1, a2, f}; io needs >= 24/48/8/4 bytes for m = 0/1/2/3. Returns 1 on success, 0 on reject.
-;; Fails closed (0, no io/v access) on null io/ab/v, dir outside {0, 1}, m outside 0..3, or a short io length.
+;; Dir 2 is the adm_hc_verify_adrs_step preflight (io and v unused): over ab[0..5) = {a0, a1, a2, f, il} it returns
+;; the io length for m iff a0 and il both lie in 0..67108948 (ADMS max file bytes), else 0.
+;; Fails closed (0, no io/v access) on a null ab, a dir outside 0..2, or (dirs 0/1) a null io/v, m outside 0..3, or
+;; a short io length.
 (def adm_s_hc_adrs_io ((dir i64) (m i64) (io (slice u8 mut)) (ab (ptr i64)) (v (ptr i64 mut))) -> i64
+  (if (= dir 2) (return (if (ptr-null? ab) 0 (call-leaf adm_s_hc_preflight m ab))))
   (if (or (slice-null? io) (ptr-null? ab) (ptr-null? v) (< m 0) (> m 3)) (return 0))
   (if (and (!= dir 0) (!= dir 1)) (return 0))
-  (if (< (len io)
-        (cond
-          ((= m 0) 24)
-          ((= m 1) 48)
-          ((= m 2) 8)
-          (t 4)))
-    (return 0))
+  (if (< (len io) (call-leaf adm_s_hc_io_need m)) (return 0))
   (let ((a0 i64 (ptr-load-i64 ab 0)) (a1 i64 (ptr-load-i64 ab 1))
         (a2 i64 (ptr-load-i64 ab 2)) (f i64 (ptr-load-i64 ab 3)))
     (if (= dir 1)
@@ -490,3 +526,54 @@
               (and (> nl 0) (or (!= hn 36) (= (call-leaf adm_s_en_kind body (ptr-load-i64 cv 12) e2) 0))))
         (return 0))
       (return 1))))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: Obsolete-File Reclamation Leaves
+;; ---------------------------------------------------------------------------
+;; Zero-GC ports of the adm_core.c obsolete-name filter (db_delete_or_retry_obsolete, db_retry_pending_obsolete)
+;; and the OP-MANIFEST-PUBLISHED / OP-INSPECT obsolete MvStr list walk (db_drain_pub_obsolete_locked,
+;; obs_set_add_mv_list).
+
+;; 1 iff the non-negative-length C strings a and b (each bounded at 64 bytes) are equal up to their first NUL.
+(def- adm_s_on_cstr_eq ((a (slice u8)) (b (slice u8))) -> i64
+  (let ((ea i64 (call-leaf adm_s_en_eff a 64)) (eb i64 (call-leaf adm_s_en_eff b 64)) (i i64 0))
+    (if (!= ea eb) (return 0))
+    (while (< i ea)
+      (if (!= (at a i) (at b i)) (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; 1 iff the C string src (bounded at 64 bytes) is a valid engine file name other than the active WAL name act
+;; (strcmp != 0), else 0. A null or negative-length src never qualifies; a null or negative-length act never matches.
+(def- adm_s_on_deletable ((src (slice u8)) (act (slice u8))) -> i64
+  (if (or (slice-null? src) (< (len src) 0)) (return 0))
+  (if (and (not (slice-null? act)) (>= (len act) 0) (= (call-leaf adm_s_on_cstr_eq src act) 1)) (return 0))
+  (let ((e i64 (call-leaf adm_s_en_eff src 64)))
+    (return (if (and (> e 0) (!= (call-leaf adm_s_en_kind src 0 e) 0)) 1 0))))
+
+;; Read the MvStr (tag 5 + LE32 length) at body[io[0]..) and advance io[0] past it. A 64+ byte span returns -2 (dst
+;; untouched); otherwise its C-string prefix (bytes before the first NUL) is copied into dst[0..64) zero-padded and
+;; its length returned. Returns -1 (io and dst untouched) on a malformed or out-of-body element.
+(def- adm_s_on_mv_step ((body (slice u8)) (dst (slice u8 mut)) (io (ptr i64 mut))) -> i64
+  (let ((n i64 (len body)) (pos i64 (ptr-load-i64 io 0)))
+    (if (or (< pos 0) (< n 5) (> pos (- n 5)) (!= (at body pos) 5)) (return -1))
+    (let ((sl i64 (load-u32 body (+ pos 1))) (p2 i64 (+ pos 5)) (e i64 0) (i i64 0))
+      (if (> sl (- n p2)) (return -1))
+      (ptr-put-i64! io 0 (+ p2 sl))
+      (if (>= sl 64) (return -2))
+      (while (and (< e sl) (!= (at body (+ p2 e)) 0)) (set! e (+ e 1)))
+      (while (< i 64)
+        (put! dst i (if (< i e) (at body (+ p2 i)) 0))
+        (set! i (+ i 1)))
+      (return e))))
+
+;; Obsolete-file name leaf. Mode 0 returns 1 iff the C string src (bounded at 64 bytes) is a deletable obsolete
+;; file: a valid engine file name other than the active WAL name act (null act never matches), else 0 (dst and io
+;; unused). Mode 1 reads the obsolete-list MvStr at src[io[0]..), advances io[0], and returns -2 for a 64+ byte span
+;; or the length of its C-string prefix copied zero-padded into dst[0..64). Returns -1 (dst and io untouched) on a
+;; bad mode, a null src, a null or short (< 64) dst, a null io, or a malformed element in mode 1.
+;; Precondition (mode 1): dst does not overlap src or io.
+(def adm_s_obs_name ((mode i64) (src (slice u8)) (act (slice u8)) (dst (slice u8 mut)) (io (ptr i64 mut))) -> i64
+  (if (= mode 0) (return (call-leaf adm_s_on_deletable src act)))
+  (if (or (!= mode 1) (slice-null? src) (slice-null? dst) (ptr-null? io) (< (len dst) 64)) (return -1))
+  (return (call-leaf adm_s_on_mv_step src dst io)))
