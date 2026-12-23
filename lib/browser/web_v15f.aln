@@ -516,7 +516,9 @@
 
   ;; True iff CSS gradient string parses cleanly AND every color stop is fully opaque (alpha == 255).
   (def v15-gradient-str-opaque? ((s str)) -> bool
-    (let ((g (parse-grad-go s)))
+    (let* ((s1 (if (and (fx> (len s) 2) (fx= (lim/lim-b-at s 0) 2))
+                 (let ((p (bytes-find-byte s 1 3))) (if (fx>= p 0) (sub s (fx+ p 1) (len s)) "")) s))
+           (g (if (fx= (len s1) 0) nil (parse-grad-go s1))))
       (if (null g) nil (all-stops-op? (cssgradient-stops g) 0 (len (cssgradient-stops g))))))
 
   ;; ---------------------------------------------------------------------------
@@ -970,8 +972,7 @@
                (ix1 (_cu/clampi (fx- (fx+ (fx+ x w) ox) pad) ix0 x1))
                (iy1 (_cu/clampi (fx- (fx+ (fx+ y h) oy) pad) iy0 y1)))
           (if (and (fx<= ix0 x0) (fx>= ix1 x1) (fx<= iy0 y0) (fx>= iy1 y1)) buf
-            (paint-inset-rrect-rows! buf bw x y w h rad ix0 iy0 ix1 iy1
-              (fxor (fxand c01 8191) (fxshl (fxand (fxshr c01 26) 8191) 16)) y0 y1 ent))))))
+            (paint-inset-rrect-rows! buf bw x y w h rad ix0 iy0 ix1 iy1 (fxor x0 (fxshl x1 16)) y0 y1 ent))))))
 
   ;; Paint inset shadows clipped strictly inside rounded padding box `(x, y, w, h, rad)` (never overdraws border or square corners).
   (def v15-paint-inset-rrect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rad0 i64)
