@@ -234,6 +234,9 @@
                 "(def xa-cl5 (a b c d e acc) (cons (list a b c d e) acc))\n"
                 "(def xa-dense-alloc-ok-p (n) (and (fx>= n 0) (fx<= n 256)))\n"
                 "(def xa-stream-cfg-fill-m (_blks _nb _l2b _vu _vd _vs1 _vs2 _vin) nil)\n"
+                "(def xa-stream-bt-info (_mode _rk _r11 _cm _ins _rest) nil)\n"
+                "(def xa-stream-enc-cmp-mi (_op _b _d _i acc) acc)\n"
+                "(def xa-stream-p2-ld-step (ins rest va penv acc) (list rest (fx+ va (xa-inst-size ins va)) (xa-stream-fn-enc-inst ins va (at penv 0) (at penv 1) acc)))\n"
                 "(def xa-set-has (k tbl) (and (stringp k) (fx> (len k) 0) (fx< (string-find k \" \" 0) 0) (fx>= (string-find tbl (cat \" \" k \" \") 0) 0)))\n"))
          (base-src (cat dws-stubs (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_ir_asm_enc.aln") "\n"
                         (read-file "src/xa_obj_elf.aln")))

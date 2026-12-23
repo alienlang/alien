@@ -1617,11 +1617,12 @@
       (list (tk/resolve-selftest-compiler) "--call" "xa-fs-wasm-sym-selftest-cli" "--" sobj))
     (w32-check "7: irreducible fixture keeps the flat br_table fallback (exactly 1 br_table; others structured)"
       (fx= (count-wasm-op (read-file obj) 14) 1))
+    ;; Explicit 8 KiB stack keeps the 1-page (64 KiB) link valid on LLVM 18 wasm-ld (whose default stack is 64 KiB -> 66560 B).
     (w32-ok "7: link irreducible-CFG + rotr32 + loadx_neg fixture"
-      (append ld (list "--no-entry" "--initial-memory=65536" "--export=irred" "--export=nest2" "--export=rotr_loads"
+      (append ld (list "--no-entry" "--initial-memory=65536" "-z" "stack-size=8192" "--export=irred" "--export=nest2" "--export=rotr_loads"
                        "--export=rotr_bswap" "--export=loadx_neg" obj "-o" wasm)))
     (w32-ok "7: link sym div_then_wrap fixture"
-      (append ld (list "--no-entry" "--initial-memory=65536" "--allow-undefined" "--export=div_then_wrap" sobj "-o" swasm)))
+      (append ld (list "--no-entry" "--initial-memory=65536" "-z" "stack-size=8192" "--allow-undefined" "--export=div_then_wrap" sobj "-o" swasm)))
     (write-file js (s7-irred-js))
     (w32-check "7: Node TurboFan parity (irred/nest2/rotr32/loadx_neg/div_then_wrap)"
       (s/contains (w32-ok "7: run AIR-L fixtures (TurboFan)"
