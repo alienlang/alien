@@ -1597,7 +1597,7 @@
                        (append (MutantSuite-expand-args suite) (list "--file" entry "--lib-dir" clib "--out" cexp))) ""))
                  (r2 (if (fx= (at r1 0) 0) (sh/exec-timeout 120 nil (append (list (RunCtx-alen ctx) "--file" cexp "--roots" r
                        "--module" emod) (append (MutantSuite-extract-args suite) (list "--out" cext))) "") r1))
-                 (r3 (if (fx= (at r2 0) 0) (sh/exec-timeout 180 (list (cons "LEAN_PATH" (cat rdir ":" base)))
+                 (r3 (if (fx= (at r2 0) 0) (sh/exec-timeout 300 (list (cons "LEAN_PATH" (cat rdir ":" base)))
                        (append (list (RunCtx-lean ctx) "-R" rdir) (append largs (list "-o" cole cext))) "") r2))
                  (out3 (cat (at r3 1) (at r3 2))))
             (if (or (not (fx= (at r3 0) 0)) (ctrl-has-sorry-or-warn? out3))
@@ -1611,7 +1611,7 @@
     (if (null rlist) (values t "")
       (let* ((suite (RunCtx-suite ctx)) (rdir (get-or rdirs (car rlist) ""))
              (slargs (strict-lean-args (MutantSuite-lean-args suite)))
-             (res (sh/exec-timeout 180 (list (cons "LEAN_PATH" (cat rdir ":" (RunCtx-base ctx))))
+             (res (sh/exec-timeout 300 (list (cons "LEAN_PATH" (cat rdir ":" (RunCtx-base ctx))))
                     (append (list (RunCtx-lean ctx)) (append slargs (list (MutantSuite-proof-file suite)))) ""))
              (out (cat (at res 1) (at res 2))))
         (if (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out)))
@@ -1625,17 +1625,20 @@
         (if (fx<= (ThmSpan-lo sp) 0) (values nil nil) (lookup-thm-spans (cdr thms) idx (cons sp acc))))))
 
   ;; Single-pass O(N) check that diag reports a clean proof-rejection error inside at least one target ThmSpan (Sol H1/M5).
-  (def- diag-hits-any-span? ((diag str) (file-path str) (spans (list ThmSpan))) -> bool
-    (fx> (len (diag-hit-spans-snippet diag file-path spans)) 0))
-
+  (def- diag-hits-any-span? ((diag str) (file-path str) (spans (list ThmSpan))) -> bool (fx> (len (diag-hit-spans-snippet diag file-path spans)) 0))
+  ;; Clamp parallel worker count to `[1, min(16, nproc)]`, defaulting conservatively to `1` if `sh/nproc` is unavailable.
+  (def- effective-jobs ((j0 i64)) -> i64 (!fs-ro !exec)
+    (let* ((nc (sh/nproc)) (cap (cond ((fx<= nc 0) 1) ((fx< nc 16) nc) (t 16)))) (cond ((fx< j0 1) 1) ((fx> j0 cap) cap) (t j0))))
+  ;; Append `--threads=1` when dispatching >1 concurrent Lean processes so total Lean worker threads stay <= `effective-jobs` (last flag wins).
+  (def- lean-par-args ((slargs (list str)) (jw i64)) -> (list str) (if (fx> jw 1) (append slargs (list "--threads=1")) slargs))
   ;; Build isolated parallel JobSpecs for control oracles (`Oracle.lean`) and refutation relevance (`Refute.lean` + ThmSpans) (Sol H1/H2/M1/M5).
-  (def- build-ctrl-oracle-jobs ((ctx RunCtx) (odir str) (rdirs (map str str)) (ms (list MutantSpec)) (idx i64)
+  (def- build-ctrl-oracle-jobs ((ctx RunCtx) (jw i64) (odir str) (rdirs (map str str)) (ms (list MutantSpec)) (idx i64)
                                 (ojobs (list any)) (rjobs (list any)) (rids (list str)) (rmeta (list (pair str (list ThmSpan)))))
       -> (values bool (list any) (list any) (list str) (list (pair str (list ThmSpan))) str) (!fs !try)
     (if (null ms) (values t (reverse ojobs) (reverse rjobs) (reverse rids) (reverse rmeta) "")
       (let* ((suite (RunCtx-suite ctx)) (sp (car ms)) (id (MutantSpec-id sp))
              (r0 (MutantSpec-roots sp)) (r (if (fx> (len r0) 0) r0 (RunCtx-roots ctx)))
-             (rdir (get-or rdirs r "")) (slargs (strict-lean-args (MutantSuite-lean-args suite)))
+             (rdir (get-or rdirs r "")) (slargs (lean-par-args (strict-lean-args (MutantSuite-lean-args suite)) jw))
              (sub-o (sh/path-join odir (cat "o" (str idx) "_" id))) (opath (sh/path-join sub-o "Oracle.lean"))
              (obody (cat (MutantSuite-oracle-prefix suite) "\n" (MutantSpec-oracle sp) "\n"))
              (lp (list (cons "LEAN_PATH" (cat rdir ":" (RunCtx-base ctx)))))
@@ -1644,9 +1647,9 @@
              (rbody (if has-ref (cat (MutantSuite-oracle-prefix suite) "\n" (MutantSpec-refute sp) "\n") "")))
         (if (not (and (sh/mkdir-p sub-o) (sh/write-atomic opath obody 420)))
           (values nil nil nil nil nil (cat "failed to write control oracle for " id))
-          (let ((oj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list opath))) lp nil 180)))
+          (let ((oj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list opath))) lp nil 300)))
             (if (not has-ref)
-              (build-ctrl-oracle-jobs ctx odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs) rjobs rids rmeta)
+              (build-ctrl-oracle-jobs ctx jw odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs) rjobs rids rmeta)
               (bind ((rok bool) (rthms (list str)) (rerr str)) (extract-refute-thms (MutantSpec-refute sp))
                 (if (not rok) (values nil nil nil nil nil (cat "invalid refutation for " id ": " rerr))
                   (bind ((sok bool) (rspans (list ThmSpan)))
@@ -1655,8 +1658,8 @@
                       ((not sok) (values nil nil nil nil nil (cat "refutation theorem span not found for " id)))
                       ((not (and (sh/mkdir-p sub-r) (sh/write-atomic rpath rbody 420)))
                        (values nil nil nil nil nil (cat "failed to write control Refute.lean for " id)))
-                      (t (let ((rj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list rpath))) lp nil 180)))
-                           (build-ctrl-oracle-jobs ctx odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs)
+                      (t (let ((rj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list rpath))) lp nil 300)))
+                           (build-ctrl-oracle-jobs ctx jw odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs)
                              (cons rj rjobs) (cons id rids) (cons (cons rpath rspans) rmeta))))))))))))))
 
   ;; Verify parallel result count & exact IDs BEFORE consuming any entries (Sol M3).
@@ -1695,7 +1698,7 @@
   (def- compile-prelude-mods ((ctx RunCtx) (pdir str) (base str) (largs (list str)) (mods (list (pair str str)))) -> (values bool str) (!fs-ro !exec !try)
     (if (null mods) (values t "")
       (let* ((nm (car (car mods))) (src (cdr (car mods)))
-             (r (sh/exec-timeout 180 (list (cons "LEAN_PATH" base))
+             (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" base))
                   (append (list (RunCtx-lean ctx) "-R" pdir) (append largs (list "-o" (sh/path-join base (cat nm ".olean")) src))) ""))
              (out (cat (at r 1) (at r 2))))
         (if (and (fx= (at r 0) 0) (not (ctrl-has-sorry-or-warn? out)))
@@ -1733,19 +1736,18 @@
                            (if pok (values t csigs "") (values nil csigs perr))))
                         (t (let ((odir (sh/path-join base "ctrl_oracles")))
                              (if (not (sh/mkdir-p odir)) (values nil csigs "mkdir ctrl_oracles failed")
-                               (bind ((jok bool) (ojobs (list any)) (rjobs (list any)) (rids (list str))
-                                      (rmeta (list (pair str (list ThmSpan)))) (jerr str))
-                                 (build-ctrl-oracle-jobs ctx odir rdirs ms 0 nil nil nil nil)
-                                 (if (not jok) (values nil csigs jerr)
-                                   (let* ((j0 (RunOpts-jobs (RunCtx-opts ctx)))
-                                          (jw (cond ((fx< j0 1) 1) ((fx> j0 16) 16) (t j0)))
-                                          (ores (sh/run-parallel jw ojobs)))
-                                     (bind ((vok bool) (verr str)) (verify-ctrl-oracles (spec-ids ms nil) ores)
-                                       (cond ((not vok) (values nil csigs verr))
-                                             ((null rjobs) (values t csigs ""))
-                                             (t (bind ((rok bool) (rerr str))
-                                                  (verify-ctrl-refutes rids (sh/run-parallel jw rjobs) rmeta)
-                                                  (if rok (values t csigs "") (values nil csigs rerr))))))))))))))))))))))))
+                               (let ((jw (effective-jobs (RunOpts-jobs (RunCtx-opts ctx)))))
+                                 (bind ((jok bool) (ojobs (list any)) (rjobs (list any)) (rids (list str))
+                                        (rmeta (list (pair str (list ThmSpan)))) (jerr str))
+                                   (build-ctrl-oracle-jobs ctx jw odir rdirs ms 0 nil nil nil nil)
+                                   (if (not jok) (values nil csigs jerr)
+                                     (let ((ores (sh/run-parallel jw ojobs)))
+                                       (bind ((vok bool) (verr str)) (verify-ctrl-oracles (spec-ids ms nil) ores)
+                                         (cond ((not vok) (values nil csigs verr))
+                                               ((null rjobs) (values t csigs ""))
+                                               (t (bind ((rok bool) (rerr str))
+                                                    (verify-ctrl-refutes rids (sh/run-parallel jw rjobs) rmeta)
+                                                    (if rok (values t csigs "") (values nil csigs rerr)))))))))))))))))))))))))
 
   ;; Prepare isolated scratch workspace for every mutant with transitive regular-file import staging & column-aware ThmSpans (Sol H1/M1).
   (def- prep-workspaces ((dir str) (ctx RunCtx) (pidx (map str ThmSpan)) (ms (list MutantSpec)) (idx i64)
@@ -1792,22 +1794,22 @@
     (if (null thms) (string-join (reverse acc) "\n") (print-axioms-lines (cdr thms) (cons (cat "#print axioms " (car thms)) acc))))
 
   ;; Build sh/run-parallel JobSpec list for stage ('expand, 'extract, 'olean, 'proof, 'refute) (Sol M1/H4).
-  (def- build-jobs ((kind sym) (ctx RunCtx) (preps (list PrepItem)) (acc (list any))) -> (list any)
+  (def- build-jobs ((kind sym) (ctx RunCtx) (jw i64) (preps (list PrepItem)) (acc (list any))) -> (list any)
     (if (null preps) (reverse acc)
       (let* ((suite (RunCtx-suite ctx)) (p (car preps)) (id (MutantSpec-id (PrepItem-spec p)))
              (mdir (PrepItem-mdir p)) (moln (PrepItem-moln p)) (emod (MutantSuite-extracted-mod suite))
              (exp (sh/path-join mdir (cat emod ".expanded.aln"))) (ext (sh/path-join mdir (cat emod ".lean")))
              (oln (sh/path-join moln (cat emod ".olean"))) (lp (list (cons "LEAN_PATH" (cat moln ":" (RunCtx-base ctx)))))
-             (largs (MutantSuite-lean-args suite)) (slargs (strict-lean-args largs)) (lb (RunCtx-lean ctx))
+             (largs (MutantSuite-lean-args suite)) (slargs (lean-par-args (strict-lean-args largs) jw)) (lb (RunCtx-lean ctx))
              (job (cond
                     ((eq kind 'expand) (vec id (append (list (RunCtx-alien ctx) "--expand-macros") (append (MutantSuite-expand-args suite)
                       (list "--file" (PrepItem-entry p) "--lib-dir" (PrepItem-mlib p) "--out" exp))) nil nil 120))
                     ((eq kind 'extract) (vec id (append (list (RunCtx-alen ctx) "--file" exp "--roots" (PrepItem-roots p) "--module" emod)
                       (append (MutantSuite-extract-args suite) (list "--out" ext))) nil nil 120))
-                    ((eq kind 'olean) (vec id (append (list lb "-R" mdir) (append slargs (list "-o" oln ext))) lp nil 180))
-                    ((eq kind 'proof) (vec id (append (list lb) (append slargs (list (PrepItem-proof-path p)))) lp nil 180))
-                    (t (vec id (append (list lb) (append slargs (list (sh/path-join mdir "Refute.lean")))) lp nil 180)))))
-        (build-jobs kind ctx (cdr preps) (cons job acc)))))
+                    ((eq kind 'olean) (vec id (append (list lb "-R" mdir) (append slargs (list "-o" oln ext))) lp nil 300))
+                    ((eq kind 'proof) (vec id (append (list lb) (append slargs (list (PrepItem-proof-path p)))) lp nil 300))
+                    (t (vec id (append (list lb) (append slargs (list (sh/path-join mdir "Refute.lean")))) lp nil 300)))))
+        (build-jobs kind ctx jw (cdr preps) (cons job acc)))))
 
   ;; Mark all remaining preps as infra_error when sh/run-parallel returns truncated/surplus/mismatched results (Sol M3).
   (def- fail-remaining ((preps (list PrepItem)) (msg str) (outs (map str MutantOutcome))) -> (map str MutantOutcome)
@@ -1931,11 +1933,11 @@
         (tally-outcomes (cdr ms) outs (cons o acc)
           (if (equal st "killed") (fx+ k 1) k) (if (equal st "survived") (fx+ sv 1) sv)
           (if (and (not (equal st "killed")) (not (equal st "survived"))) (fx+ ie 1) ie)))))
-  ;; Dispatch parallel jobs for stage kind on non-empty preps using ctx worker count.
+  ;; Dispatch parallel jobs for stage kind on non-empty preps using clamped worker count and `--threads=1` when `jw > 1`.
   (def- run-par ((kind sym) (ctx RunCtx) (preps (list PrepItem))) -> (list any) (!io !fs-ro !exec !actors !try)
     (if (null preps) nil
-      (let ((j0 (RunOpts-jobs (RunCtx-opts ctx))))
-        (sh/run-parallel (cond ((fx< j0 1) 1) ((fx> j0 16) 16) (t j0)) (build-jobs kind ctx preps nil)))))
+      (let ((jw (effective-jobs (RunOpts-jobs (RunCtx-opts ctx)))))
+        (sh/run-parallel jw (build-jobs kind ctx jw preps nil)))))
   ;; Build a fail-closed SuiteReport with exact active mutant total when preflight or control aborts early.
   (def- mk-fail-rep ((suite MutantSuite) (lver str) (tot i64) (t0 i64) (msg str)) -> SuiteReport !io
     (make-SuiteReport (MutantSuite-name suite) lver tot 0 0 1 (fx/ (fx- (sys-time-ns) t0) 1000000) nil nil msg))
