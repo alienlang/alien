@@ -15,6 +15,7 @@
 
 (import str :as s)
 (import sh :as sh)
+(import air_fixture_text :only (func-text))
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec
@@ -36,14 +37,6 @@
   (if ok
     (progn (print (cat "[PASS] " label)) 0)
     (progn (print (cat "[FAIL] " label ": " detail)) 1)))
-
-;; Text of the AIR-L function `name` (from its header to the next function header), or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0)
-      ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
 
 ;; Number of non-overlapping occurrences of `pat` in `text` from offset `i`.
 (def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64

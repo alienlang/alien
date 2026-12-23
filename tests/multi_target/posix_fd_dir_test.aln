@@ -473,10 +473,10 @@
     "         (_cd (fd-close dfd)))\n"
     "    (and (> c0 0) ok-edge ok-b1 ok-b2 (= c0 c1))))\n"))
 
-;; Main driver appended to standalone native test source.
-(def- posix-native-src-main () -> str
+;; Main driver appended to standalone native or --jit-aln test source.
+(def- posix-native-src-main ((fn-name str) (err-msg str) (call-main bool)) -> str
   (cat
-    "(def main () (!io !fs !fs-ro !try)\n"
+    "(def " fn-name " () (!io !fs !fs-ro !try)\n"
     "  (let* ((av (cli-args)) (root (nth 0 av))\n"
     "         (edev (string-to-number (nth 1 av))) (eino (string-to-number (nth 2 av)))\n"
     "         (euid (string-to-number (nth 3 av))) (esec (string-to-number (nth 4 av))))\n"
@@ -484,8 +484,8 @@
     "             (test-wave2-fsync-mkdir root) (test-wave2-readdir root) (test-wave2-renameat2 root)\n"
     "             (test-wave2-fd-close root) (test-wave2-stack-unwind root))\n"
     "      (progn (print \"POSIX_FD_DIR_OK\") 0)\n"
-    "      (progn (print \"POSIX_FD_DIR_FAIL\") (error \"posix fd/dir check failed\")))))\n"
-    "(main)\n"))
+    "      (progn (print \"POSIX_FD_DIR_FAIL\") (error \"" err-msg "\")))))\n"
+    (if call-main (cat "(" fn-name ")\n") "")))
 
 ;; Module-macro shielding regression source exercising all 11 POSIX builtins under caller shadowing.
 (def- posix-mod-macro-src ((use-pwrite bool) (eval-root str)) -> str
@@ -1301,10 +1301,15 @@
       (s/starts-with m "ldset") (s/starts-with m "ldsmax") (s/starts-with m "ldsmin")
       (s/starts-with m "ldumax") (s/starts-with m "ldumin") (equal m "dc")))
 
+;; Return true iff `tok` is a 64-bit AArch64 GPR `xN` with `lo <= N <= hi`.
+(def- a64-xreg-range-p ((tok str) (lo i64) (hi i64)) -> bool
+  (if (or (fx< (len tok) 2) (not (fx= (byte tok 0) 120)))
+    nil
+    (let ((num (sub tok 1 (len tok))))
+      (and (s/digits-p num) (let ((k (string-to-number num))) (and (fx>= k lo) (fx<= k hi)))))))
+
 ;; Return true iff `r` is an AArch64 callee-saved 64-bit register (`x19`..`x28`).
-(def- a64-callee-saved-x-p ((r str)) -> bool
-  (or (equal r "x19") (equal r "x20") (equal r "x21") (equal r "x22") (equal r "x23")
-      (equal r "x24") (equal r "x25") (equal r "x26") (equal r "x27") (equal r "x28")))
+(def- a64-callee-saved-x-p ((r str)) -> bool (and (fx= (len r) 3) (a64-xreg-range-p r 19 28)))
 
 ;; Parse signed byte offset from normalized `[base]` or `[base,#off]` (optional trailing `!`), or nil.
 (def- a64-parse-slot-off ((slot str) (base str)) -> (? i64)
@@ -2423,6 +2428,13 @@
   (not (check-darwin-disasm-text
          (disasm-mutate-pc-loop (s/split-lines dis) target-pc new-insn (strbuf-new (fx+ (len dis) 64))))))
 
+;; Return true iff every `(target-pc . new-insn)` mutant in `muts` is rejected by `check-darwin-disasm-text`.
+(def- darwin-mutants-rejected-p ((dis str) (muts (list (pair str str)))) -> bool
+  (cond
+    ((null muts) t)
+    ((not (darwin-mutant-rejected-p dis (car (car muts)) (cdr (car muts)))) nil)
+    (t (darwin-mutants-rejected-p dis (cdr muts)))))
+
 ;; Verify all Sol R5 M1/M2 and Opus R5 L1/L2 regression classes are rejected on the real disassembly text.
 (def- check-darwin-disasm-negatives ((dis str)) -> bool
   (let* ((p (parse-disasm dis t))
@@ -2474,22 +2486,17 @@
          (fx> (len pc-b-ok) 0) (fx> (len pc-post-succ) 0) (fx> (len pc-tc-clob) 0)
          (fx> (len pc-rd-loop) 0) (fx> (len pc-rd-dirp) 0) (fx> (len pc-oom-ld) 0)
          (fx> (len pc-err-unm) 0) (fx> (len pc-out) 0) (fx> (len err-reg) 0)
-         ;; Sol R5 M1a: prologue redirect to epilogue bypassing both clears
-         (darwin-mutant-rejected-p dis pc-pro (cat "b\t0x" pc-epi))
-         ;; Opus R5 L2: prologue redirect to failure _close bypassing both clears
-         (darwin-mutant-rejected-p dis pc-pro (cat "b\t0x" pc-close))
-         ;; Sol R5 M1b: in-function `bl` from fdopendir dispatch into post-clear body
-         (darwin-mutant-rejected-p dis pc-b-ok (cat "bl\t0x" pc-post-succ))
-         ;; Opus R5 L1: overwrite saved TC slot before clears read it
-         (darwin-mutant-rejected-p dis pc-tc-clob (cat "stur\tx29, " tc-slot))
-         ;; Sol R5 M2.1: normal readdir loop backedge skipping errno reset
-         (darwin-mutant-rejected-p dis pc-rd-loop (cat "b\t0x" pc-rd-dirp))
-         ;; Sol R5 M2.2: OOM _closedir loading saved TC slot instead of saved DIR*
-         (darwin-mutant-rejected-p dis pc-oom-ld (cat "ldur\tx0, " tc-slot))
-         ;; Sol R5 M2.3: error _munmap passing errno register instead of staging buffer
-         (darwin-mutant-rejected-p dis pc-err-unm (cat "mov\tx0, " err-reg))
-         ;; Opus R5 L2: outside instruction branching into function interior
-         (darwin-mutant-rejected-p dis pc-out (cat "b\t0x" pc-post-succ)))))
+         ;; Sol R5 M1/M2 & Opus R5 L1/L2 negative mutation matrix on real disassembly
+         (darwin-mutants-rejected-p dis
+           (list
+             (cons pc-pro (cat "b\t0x" pc-epi))
+             (cons pc-pro (cat "b\t0x" pc-close))
+             (cons pc-b-ok (cat "bl\t0x" pc-post-succ))
+             (cons pc-tc-clob (cat "stur\tx29, " tc-slot))
+             (cons pc-rd-loop (cat "b\t0x" pc-rd-dirp))
+             (cons pc-oom-ld (cat "ldur\tx0, " tc-slot))
+             (cons pc-err-unm (cat "mov\tx0, " err-reg))
+             (cons pc-out (cat "b\t0x" pc-post-succ)))))))
 
 ;; Find first unconditional `b` in `insns[lo..hi)` targeting exact index `target`, or -1.
 (def- a64-find-backedge-to ((insns (vec any)) (pc-map (map str i64)) (lo i64) (hi i64) (target i64)) -> i64
@@ -2500,29 +2507,26 @@
         lo
         (a64-find-backedge-to insns pc-map (fx+ lo 1) hi target)))))
 
+;; Run Apple Darwin Mach-O disassembly and negative regressions with one named objdump tool.
+(def- check-darwin-w2-one ((st (pair i64 i64)) (od (? str)) (aobj str) (tag str)) -> (pair i64 i64) (!io !exec)
+  (if (null od)
+    st
+    (let* ((r (pfd-run (cat tag " -d -r apple.o") (list od "-d" "-r" aobj)))
+           (dis (nth 1 r))
+           (ok0 (fx= (nth 0 r) 0))
+           (sa (pfd-chk st (cat "Apple Darwin Mach-O disassembly via " tag " (entry CFG + clears + cleanups + renameat2)")
+                 (and ok0 (check-darwin-disasm-text dis)))))
+      (pfd-chk sa (cat "Apple Darwin Mach-O negative regressions via " tag " (Sol M1/M2 + Opus L1/L2)")
+        (and ok0 (check-darwin-disasm-negatives dis))))))
+
 ;; Run Apple Darwin Mach-O disassembly checks + live negative regressions on BOTH GNU and LLVM objdump.
 (def- check-darwin-w2-disasm ((st (pair i64 i64)) (aobj str)) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((god (find-gnu-objdump (list "/usr/local/bin/objdump" "aarch64-linux-gnu-objdump" "objdump") "mach-o-arm64"))
          (lod (find-llvm-objdump)))
     (if (and (null god) (null lod))
       (pfd-skip st "Apple Darwin Mach-O disassembly (GNU + LLVM)" "neither mach-o-arm64 GNU objdump nor llvm-objdump found")
-      (let* ((s1 (if (null god)
-                   st
-                   (let* ((r (pfd-run "GNU objdump -d -r apple.o" (list god "-d" "-r" aobj)))
-                          (dis (nth 1 r))
-                          (sa (pfd-chk st "Apple Darwin Mach-O disassembly via GNU objdump (entry CFG + clears + cleanups + renameat2)"
-                                (and (fx= (nth 0 r) 0) (check-darwin-disasm-text dis)))))
-                     (pfd-chk sa "Apple Darwin Mach-O negative regressions via GNU objdump (Sol M1/M2 + Opus L1/L2)"
-                       (and (fx= (nth 0 r) 0) (check-darwin-disasm-negatives dis))))))
-             (s2 (if (null lod)
-                   s1
-                   (let* ((r (pfd-run "LLVM llvm-objdump -d -r apple.o" (list lod "-d" "-r" aobj)))
-                          (dis (nth 1 r))
-                          (sa (pfd-chk s1 "Apple Darwin Mach-O disassembly via LLVM llvm-objdump (entry CFG + clears + cleanups + renameat2)"
-                                (and (fx= (nth 0 r) 0) (check-darwin-disasm-text dis)))))
-                     (pfd-chk sa "Apple Darwin Mach-O negative regressions via LLVM llvm-objdump (Sol M1/M2 + Opus L1/L2)"
-                       (and (fx= (nth 0 r) 0) (check-darwin-disasm-negatives dis)))))))
-        s2))))
+      (let ((s1 (check-darwin-w2-one st god aobj "GNU objdump")))
+        (check-darwin-w2-one s1 lod aobj "LLVM llvm-objdump")))))
 
 ;; Built-in self-test verifying GNU + LLVM disassembly normalization, relocation filtering (PAGE21), symbol headers, and exact relocs.
 (def- check-disasm-parser-selftest ((st (pair i64 i64))) -> (pair i64 i64) !io
@@ -2638,19 +2642,11 @@
   (let ((l1 (sh/which "llvm-objdump")))
     (if (null l1) (list "/opt/llvm/bin/llvm-objdump") (list l1 "/opt/llvm/bin/llvm-objdump"))))
 
-;; Decode one ASCII hex digit byte to 0..15, or -1 if invalid.
-(def- a64-hex-digit ((b i64)) -> i64
-  (cond
-    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-    (t -1)))
-
 ;; Parse raw hex digits in `s[i..n)` into a non-negative i64, or -1 on invalid digit.
 (def- a64-parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
     acc
-    (let ((d (a64-hex-digit (byte s i))))
+    (let ((d (hex-byte-val (byte s i))))
       (if (fx< d 0) -1 (a64-parse-hex-loop s (fx+ i 1) n (fxor (fxshl acc 4) d))))))
 
 ;; Advance `i` past leading ASCII '0' bytes in `s[i..n)`, keeping at least the last digit.
@@ -2689,26 +2685,22 @@
 (def- a64-line-toks ((ln str)) -> (list str)
   (s/split-ws (s/replace-all (a64-strip-comment ln) "," " ")))
 
+;; Return validated instruction tokens `(addr: hex8 mnem op...)`, or nil for non-instruction lines.
+(def- a64-inst-toks ((ln str)) -> (list str)
+  (let ((toks (a64-line-toks ln)))
+    (if (and (fx>= (len toks) 3) (s/ends-with (car toks) ":") (a64-hex8-p (cadr toks))) toks nil)))
+
 ;; Return the hex PC of an AArch64 instruction line (`addr: hex8 mnem ...`), or -1 for non-instruction lines.
 (def- a64-inst-pc ((ln str)) -> i64
-  (let ((toks (a64-line-toks ln)))
-    (if (and (fx>= (len toks) 3) (s/ends-with (car toks) ":") (a64-hex8-p (cadr toks)))
-      (a64-parse-hex (car toks))
-      -1)))
+  (let ((toks (a64-inst-toks ln))) (if (null toks) -1 (a64-parse-hex (car toks)))))
 
 ;; Return the mnemonic of an AArch64 instruction line, or "" for non-instruction lines.
 (def- a64-inst-mnem ((ln str)) -> str
-  (let ((toks (a64-line-toks ln)))
-    (if (and (fx>= (len toks) 3) (s/ends-with (car toks) ":") (a64-hex8-p (cadr toks)))
-      (nth 2 toks)
-      "")))
+  (let ((toks (a64-inst-toks ln))) (if (null toks) "" (nth 2 toks))))
 
 ;; Return operand tokens of an AArch64 instruction line, or nil for non-instruction lines.
 (def- a64-inst-ops ((ln str)) -> (list str)
-  (let ((toks (a64-line-toks ln)))
-    (if (and (fx>= (len toks) 3) (s/ends-with (car toks) ":") (a64-hex8-p (cadr toks)))
-      (cdr (cdr (cdr toks)))
-      nil)))
+  (let ((toks (a64-inst-toks ln))) (if (null toks) nil (cdr (cdr (cdr toks))))))
 
 ;; Return relocation PC if `ln` is a `BRANCH26` or `ARM64_RELOC_BRANCH26` relocation for exact `sym`, else -1.
 (def- a64-reloc-sym-pc ((ln str) (sym str)) -> i64
@@ -2724,29 +2716,17 @@
   (if (and (fx>= (len r) 2) (fx= (byte r 0) 119)) (cat "x" (sub r 1 (len r))) r))
 
 ;; Return true iff `tok` is strictly a 64-bit writable GPR (`x0`..`x28`, excluding `w*`, `xzr`, `sp`, `x29`, `x30`).
-(def- a64-x64-gpr-p ((tok str)) -> bool
-  (if (or (fx< (len tok) 2) (not (fx= (byte tok 0) 120)))
-    nil
-    (let ((num (sub tok 1 (len tok))))
-      (and (s/digits-p num) (let ((k (string-to-number num))) (and (fx>= k 0) (fx<= k 28)))))))
+(def- a64-x64-gpr-p ((tok str)) -> bool (a64-xreg-range-p tok 0 28))
 
 ;; Return true iff `tok` names `xreg` or its 32-bit `w` alias.
 (def- a64-reg-eq-p ((tok str) (xreg str)) -> bool
   (and (fx> (len xreg) 0) (equal (a64-reg-x tok) xreg)))
 
 ;; Return true iff normalized `xreg` is an AAPCS64 caller-saved register (`x0`..`x18`).
-(def- a64-caller-saved-p ((xreg str)) -> bool
-  (if (or (fx< (len xreg) 2) (not (fx= (byte xreg 0) 120)))
-    nil
-    (let ((num (sub xreg 1 (len xreg))))
-      (and (s/digits-p num) (let ((k (string-to-number num))) (and (fx>= k 0) (fx<= k 18)))))))
+(def- a64-caller-saved-p ((xreg str)) -> bool (a64-xreg-range-p xreg 0 18))
 
 ;; Return true iff `xreg` is an AAPCS64 callee-saved 64-bit GPR (`x19`..`x28`).
-(def- a64-callee-saved-p ((xreg str)) -> bool
-  (if (or (fx< (len xreg) 3) (not (fx= (byte xreg 0) 120)))
-    nil
-    (let ((num (sub xreg 1 (len xreg))))
-      (and (s/digits-p num) (let ((k (string-to-number num))) (and (fx>= k 19) (fx<= k 28)))))))
+(def- a64-callee-saved-p ((xreg str)) -> bool (a64-xreg-range-p xreg 19 28))
 
 ;; Parse a non-negative `#0x<hex>` or `#<dec>` AArch64 immediate token, or -1 if invalid or negative.
 (def- a64-parse-uimm ((tok str)) -> i64
@@ -3872,252 +3852,173 @@
     "    87a8:\ta8c17bfd \tldp\tx29, x30, [sp], #16\n"
     "    87ac:\t17ffebcc \tb\t36dc <l_xa_140>\n"))
 
+;; Build mutated fixture list by applying `(old . new)` replacement pairs to `base` in O(N).
+(def- pfd-map-repls ((base str) (pairs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null pairs)
+    (reverse acc)
+    (let ((pr (car pairs)))
+      (pfd-map-repls base (cdr pairs) (cons (s/replace-all base (car pr) (cdr pr)) acc)))))
+
+;; Build mutated fixture list by replacing the same `old` substring with each candidate in `news`.
+(def- pfd-repl-many ((base str) (old str) (news (list str)) (acc (list str))) -> (list str)
+  (if (null news)
+    (reverse acc)
+    (pfd-repl-many base old (cdr news) (cons (s/replace-all base old (car news)) acc))))
+
 ;; Core control-flow, flags, clobber, and relocation mutants for Darwin disassembly verifier (GNU or LLVM syntax).
 (def- darwin-disasm-muts-core ((base str) (p str) (n2 str) (b12 str) (rel-old str) (rel-new str)) -> (list str)
-  (list
-    (s/replace-all base (cat "b.ne\t" p "8694") (cat "b.ne\t" p "8690"))
-    (s/replace-all base (cat "b.ne\t" p "8694") (cat "b.ne\t" p "8688"))
-    (s/replace-all base (cat "b.ne\t" p "8694") (cat "b.ne\t" p "8698"))
-    (s/replace-all base "tst\tx3, #0x100\n"
-      (cat "mov\tx0, " n2 "\n    8696: f278007f \ttst\tx3, #0x100\n"))
-    (s/replace-all base "csel\tx2, x2, xzr, ne"
-      "cmp\tx9, #0x0\n    869e: 9a9f1042 \tcsel\tx2, x2, xzr, ne")
-    (s/replace-all base "csel\tx2, x2, xzr, ne"
-      "mov\tx2, #0x0\n    869e: 9a9f1042 \tcsel\tx2, x2, xzr, ne")
-    (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\tx2, x2, xzr, eq")
-    (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\tx2, xzr, x2, ne")
-    (s/replace-all base "mov\tx3, x2" "mov\tx3, x0")
-    (s/replace-all base (cat "mov\tx0, " n2) "mov\tx0, #-0x1")
-    (s/replace-all base "sxtw\tx0, w0" "svc\t#0x80")
-    (s/replace-all base "mov\tx2, x24" "mov\tx3, #0x0\n    86ca: aa1803e2 \tmov\tx2, x24")
-    (s/replace-all base "tst\tx3, #0x100" "tst\tx3, #0x200")
-    (s/replace-all base (cat "b.ne\t" p "8694") (cat "b.eq\t" p "8694"))
-    (s/replace-all base "mov\tx2, x24" "mov\tx0, x1\n    86ca: aa1803e2 \tmov\tx2, x24")
-    (s/replace-all base "mov\tx2, x24" "mov\tx1, x24\n    86ca: aa1803e2 \tmov\tx2, x24")
-    (s/replace-all base "mov\tx2, #0x20" "mov\tx2, #0x10")
-    (s/replace-all base "mov\tx2, x24" "ldp\tx9, x3, [sp]\n    86ca: aa1803e2 \tmov\tx2, x24")
-    (s/replace-all base "mov\tx3, x2" "ldp\tx9, x2, [sp]\n    86c6: aa0203e3 \tmov\tx3, x2")
-    (s/replace-all base "mov\tx2, x24" "mov\tx2, #0x0")
-    (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "tbz\tw3, " b12 ", " p "86c8"))
-    (s/replace-all base rel-old rel-new)))
+  (let ((bne (cat "b.ne\t" p "8694"))
+        (csel "csel\tx2, x2, xzr, ne")
+        (tbz (cat "tbz\tw3, " b12 ", " p "86c4")))
+    (pfd-map-repls base
+      (list
+        (cons bne (cat "b.ne\t" p "8690")) (cons bne (cat "b.ne\t" p "8688"))
+        (cons bne (cat "b.ne\t" p "8698")) (cons bne (cat "b.eq\t" p "8694"))
+        (cons "tst\tx3, #0x100\n" (cat "mov\tx0, " n2 "\n    8696: f278007f \ttst\tx3, #0x100\n"))
+        (cons csel "cmp\tx9, #0x0\n    869e: 9a9f1042 \tcsel\tx2, x2, xzr, ne")
+        (cons csel "mov\tx2, #0x0\n    869e: 9a9f1042 \tcsel\tx2, x2, xzr, ne")
+        (cons csel "csel\tx2, x2, xzr, eq") (cons csel "csel\tx2, xzr, x2, ne")
+        (cons "mov\tx3, x2" "mov\tx3, x0") (cons (cat "mov\tx0, " n2) "mov\tx0, #-0x1")
+        (cons "sxtw\tx0, w0" "svc\t#0x80")
+        (cons "mov\tx2, x24" "mov\tx3, #0x0\n    86ca: aa1803e2 \tmov\tx2, x24")
+        (cons "tst\tx3, #0x100" "tst\tx3, #0x200")
+        (cons "mov\tx2, x24" "mov\tx0, x1\n    86ca: aa1803e2 \tmov\tx2, x24")
+        (cons "mov\tx2, x24" "mov\tx1, x24\n    86ca: aa1803e2 \tmov\tx2, x24")
+        (cons "mov\tx2, #0x20" "mov\tx2, #0x10")
+        (cons "mov\tx2, x24" "ldp\tx9, x3, [sp]\n    86ca: aa1803e2 \tmov\tx2, x24")
+        (cons "mov\tx3, x2" "ldp\tx9, x2, [sp]\n    86c6: aa0203e3 \tmov\tx3, x2")
+        (cons "mov\tx2, x24" "mov\tx2, #0x0")
+        (cons tbz (cat "tbz\tw3, " b12 ", " p "86c8"))
+        (cons rel-old rel-new))
+      nil)))
 
 ;; Round 4 seal mutants: Sol R3 M1/M2/M3 and Opus R3 LOW-1/LOW-2/LOW-3/LOW-4 (GNU or LLVM syntax).
 (def- darwin-disasm-muts-r4 ((base str) (p str) (b12 str)) -> (list str)
-  (let ((m-skip-bd
-          (s/replace-all
-            (s/replace-all base "sub\tx24, x29, #0x100" "nop")
-            "mov\tx3, #0x1"
-            "sub\tx24, x29, #0x100"))
-        (m-csel-xzr
-          (s/replace-all
-            (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\txzr, x2, xzr, ne")
-            "mov\tx3, x2"
-            "mov\tx3, xzr"))
-        (m-csel-wzr
-          (s/replace-all
-            (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\twzr, w2, wzr, ne")
-            "mov\tx3, x2"
-            "mov\tw3, wzr")))
-    (list
-      ;; Sol M1: skipped breg def, unreachable bl _fstatat, diverted ordinary path
-      m-skip-bd
-      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "b\t" p "86d8"))
-      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") "ret")
-      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") "br\tx9")
-      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "tbz\tw3, " b12 ", " p "86d8"))
-      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "tbnz\tw3, " b12 ", " p "86c4"))
-      (s/replace-all base (cat "tbz\tw3, " b12 ", " p "86c4") (cat "cbz\tx3, " p "86d8"))
-      ;; Sol M2 + Opus LOW-1: 32-bit wN truncation of x2 or breg pointer
-      (s/replace-all base "mov\tx2, x24" "mov\tw2, w24")
-      (s/replace-all base "mov\tx2, x24" "mov\tw2, x24")
-      (s/replace-all base "mov\tx2, x24" "mov\tx2, w24")
-      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tw24, x29, #0x100")
-      (s/replace-all base "mov\tx2, x24" "add\tw2, sp, #0x0")
-      ;; Sol M2 + Opus LOW-2: out-of-frame / callee-save-overlapping / below-SP stack buffer
-      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, sp, #0x100")
-      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, x29, #0x10")
-      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, x29, #0x98")
-      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, x29, #0x200")
-      (s/replace-all base "sub\tx24, x29, #0x100" "add\tx24, x29, #0x10")
-      (s/replace-all base "mov\tx2, x24" "add\tx2, x29, #0x10")
-      (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x80")
-      (s/replace-all base "sub\tsp, sp, #0x100" "sub\tsp, sp, #0x40")
-      ;; Sol M3: csel destination discarded to xzr/wzr
-      m-csel-xzr
-      m-csel-wzr
-      ;; Opus LOW-3: LSE atomic 2nd-operand clobbers (swp/ldadd/ldset/ldclr/cas)
-      (s/replace-all base "mov\tx3, x2" "swp\tx9, x2, [sp]\n    86c6: aa0203e3 \tmov\tx3, x2")
-      (s/replace-all base "mov\tx3, x2" "ldadd\tx9, x2, [sp]\n    86c6: aa0203e3 \tmov\tx3, x2")
-      (s/replace-all base "mov\tx2, x24" "mov\tx2, x24\n    86ca: f82983e3 \tswp\tx9, x3, [sp]")
-      (s/replace-all base "mov\tx2, x24" "mov\tx2, x24\n    86ca: f82933e2 \tldset\tx9, x2, [sp]")
-      (s/replace-all base "mov\tx2, x24" "mov\tx2, x24\n    86ca: c8a37fe9 \tcas\tx3, x9, [sp]")
-      ;; Opus LOW-4: backward branches from after bl or from AT_EMPTY_PATH into [entry..bl]
-      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "86cc"))
-      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "86c8"))
-      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "86c4"))
-      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "8694"))
-      (s/replace-all base (cat "b\t" p "86e4") (cat "cbz\tx0, " p "86cc"))
-      (s/replace-all base (cat "b\t" p "86d8") (cat "b\t" p "8694"))
-      (s/replace-all base (cat "b\t" p "86d8") (cat "b\t" p "8690")))))
+  (let* ((tbz (cat "tbz\tw3, " b12 ", " p "86c4"))
+         (be4 (cat "b\t" p "86e4"))
+         (bd8 (cat "b\t" p "86d8"))
+         (m-skip-bd (s/replace-all (s/replace-all base "sub\tx24, x29, #0x100" "nop")
+                      "mov\tx3, #0x1" "sub\tx24, x29, #0x100"))
+         (m-csel-xzr (s/replace-all (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\txzr, x2, xzr, ne")
+                       "mov\tx3, x2" "mov\tx3, xzr"))
+         (m-csel-wzr (s/replace-all (s/replace-all base "csel\tx2, x2, xzr, ne" "csel\twzr, w2, wzr, ne")
+                       "mov\tx3, x2" "mov\tw3, wzr")))
+    (append (list m-skip-bd m-csel-xzr m-csel-wzr)
+      (pfd-repl-many base tbz
+        (list (cat "b\t" p "86d8") "ret" "br\tx9" (cat "tbz\tw3, " b12 ", " p "86d8")
+              (cat "tbnz\tw3, " b12 ", " p "86c4") (cat "cbz\tx3, " p "86d8")) nil)
+      (pfd-repl-many base "mov\tx2, x24"
+        (list "mov\tw2, w24" "mov\tw2, x24" "mov\tx2, w24" "add\tw2, sp, #0x0"
+              "add\tx2, x29, #0x10" "add\tx2, sp, #0x80"
+              "mov\tx2, x24\n    86ca: f82983e3 \tswp\tx9, x3, [sp]"
+              "mov\tx2, x24\n    86ca: f82933e2 \tldset\tx9, x2, [sp]"
+              "mov\tx2, x24\n    86ca: c8a37fe9 \tcas\tx3, x9, [sp]") nil)
+      (pfd-repl-many base "sub\tx24, x29, #0x100"
+        (list "sub\tw24, x29, #0x100" "sub\tx24, sp, #0x100" "sub\tx24, x29, #0x10"
+              "sub\tx24, x29, #0x98" "sub\tx24, x29, #0x200" "add\tx24, x29, #0x10") nil)
+      (pfd-repl-many base be4
+        (list (cat "b\t" p "86cc") (cat "b\t" p "86c8") (cat "b\t" p "86c4")
+              (cat "b\t" p "8694") (cat "cbz\tx0, " p "86cc")) nil)
+      (pfd-map-repls base
+        (list
+          (cons "sub\tsp, sp, #0x100" "sub\tsp, sp, #0x40")
+          (cons "mov\tx3, x2" "swp\tx9, x2, [sp]\n    86c6: aa0203e3 \tmov\tx3, x2")
+          (cons "mov\tx3, x2" "ldadd\tx9, x2, [sp]\n    86c6: aa0203e3 \tmov\tx3, x2")
+          (cons bd8 (cat "b\t" p "8694")) (cons bd8 (cat "b\t" p "8690"))) nil))))
 
 ;; Round 5 seal mutants: Sol R4 M1 (traps/retab/local-bl), M2 (shifted imms), M3 (SP save overlap +
 ;; copy-out slot agreement), and width-mismatched `-2` encodings (GNU or LLVM syntax).
 (def- darwin-disasm-muts-r5 ((base str) (p str) (n2 str) (s24 str) (o4 str) (o48 str) (o96 str)) -> (list str)
-  (let ((m-sp-save-paired
-          (s/replace-all
-            (s/replace-all base (cat "stp\tx24, x23, [x29, " s24 "]") "stp\tx24, x23, [sp]")
-            (cat "ldp\tx24, x23, [x29, " s24 "]")
-            "ldp\tx24, x23, [sp]")))
-    (list
-      ;; Sol R4 M1: non-fallthrough traps/returns before cmn or on ordinary path, local bl back-edge, indirect call
-      (s/replace-all base "mov\tx23, x2" "brk\t#0x0")
-      (s/replace-all base "mov\tx23, x2" "retab")
-      (s/replace-all base "mov\tx23, x2" "retaa")
-      (s/replace-all base "mov\tx23, x2" "hlt\t#0x0")
-      (s/replace-all base "mov\tx23, x2" "udf\t#0x0")
-      (s/replace-all base "mov\tx23, x2" "eret")
-      (s/replace-all base "mov\tx23, x2" "eretaa")
-      (s/replace-all base "mov\tx3, x2" "brk\t#0x0\n    86c6: aa0203e3 \tmov\tx3, x2")
-      (s/replace-all base (cat "b\t" p "86e4") (cat "bl\t" p "86cc"))
-      (s/replace-all base (cat "b\t" p "86e4") "blr\tx9")
-      (s/replace-all base (cat "b\t" p "86e4") "blraa\tx9, x10")
-      (s/replace-all base (cat "b\t" p "86e4") "nop")
-      (s/replace-all base (cat "b\t" p "86e4") (cat "b\t" p "87a0"))
-      ;; Sol R4 M2: shifted immediates (`lsl #12`) on cmn, FP/SP buffer addr, SP alloc, FP setup
-      (s/replace-all base "cmn\tx0, #0x64" "cmn\tx0, #0x64, lsl #12")
-      (s/replace-all base "sub\tx24, x29, #0x100" "sub\tx24, x29, #0x100, lsl #12")
-      (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x1, lsl #12")
-      (s/replace-all base "sub\tsp, sp, #0x100" "sub\tsp, sp, #0x100, lsl #12")
-      (s/replace-all base "mov\tx29, sp" "add\tx29, sp, #0x0, lsl #12")
-      ;; Sol R4 M3: SP-relative save overlapping [SP, SP+144) (both unmatched and paired restores) + wrong copy-out slot
-      (s/replace-all base (cat "stp\tx24, x23, [x29, " s24 "]") "stp\tx24, x23, [sp]")
-      m-sp-save-paired
-      (s/replace-all base (cat "stp\tx24, x23, [x29, " s24 "]") "stp\tx24, x23, [sp, #0x80]")
-      (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x10")
-      (s/replace-all base "mov\tx2, x24" "mov\tx2, x24\n    86ca: 91004318 \tadd\tx24, x24, #0x10")
-      (s/replace-all base (cat "ldurh\tw0, [x24, " o4 "]") "nop")
-      (s/replace-all base (cat "ldur\tx0, [x24, " o48 "]") "nop")
-      (s/replace-all base (cat "ldur\tx0, [x24, " o96 "]") "nop")
-      ;; Width-mismatched `-2` immediate spellings
-      (s/replace-all base (cat "mov\tx0, " n2) "mov\tx0, #0xfffffffe")
-      (s/replace-all base (cat "mov\tx0, " n2) "mov\tw0, #0xfffffffffffffffe"))))
+  (let* ((stp24 (cat "stp\tx24, x23, [x29, " s24 "]"))
+         (m-sp-save-paired
+           (s/replace-all (s/replace-all base stp24 "stp\tx24, x23, [sp]")
+             (cat "ldp\tx24, x23, [x29, " s24 "]") "ldp\tx24, x23, [sp]")))
+    (append (list m-sp-save-paired)
+      (pfd-repl-many base "mov\tx23, x2" (list "brk\t#0x0" "retab" "retaa" "hlt\t#0x0" "udf\t#0x0" "eret" "eretaa") nil)
+      (pfd-repl-many base (cat "b\t" p "86e4")
+        (list (cat "bl\t" p "86cc") "blr\tx9" "blraa\tx9, x10" "nop" (cat "b\t" p "87a0")) nil)
+      (pfd-map-repls base
+        (list
+          (cons "mov\tx3, x2" "brk\t#0x0\n    86c6: aa0203e3 \tmov\tx3, x2")
+          (cons "cmn\tx0, #0x64" "cmn\tx0, #0x64, lsl #12")
+          (cons "sub\tx24, x29, #0x100" "sub\tx24, x29, #0x100, lsl #12")
+          (cons "mov\tx2, x24" "add\tx2, sp, #0x1, lsl #12")
+          (cons "sub\tsp, sp, #0x100" "sub\tsp, sp, #0x100, lsl #12")
+          (cons "mov\tx29, sp" "add\tx29, sp, #0x0, lsl #12")
+          (cons stp24 "stp\tx24, x23, [sp]") (cons stp24 "stp\tx24, x23, [sp, #0x80]")
+          (cons "mov\tx2, x24" "add\tx2, sp, #0x10")
+          (cons "mov\tx2, x24" "mov\tx2, x24\n    86ca: 91004318 \tadd\tx24, x24, #0x10")
+          (cons (cat "ldurh\tw0, [x24, " o4 "]") "nop")
+          (cons (cat "ldur\tx0, [x24, " o48 "]") "nop")
+          (cons (cat "ldur\tx0, [x24, " o96 "]") "nop")
+          (cons (cat "mov\tx0, " n2) "mov\tx0, #0xfffffffe")
+          (cons (cat "mov\tx0, " n2) "mov\tw0, #0xfffffffffffffffe")) nil))))
 
-;; Round 6 seal mutants: Sol R5 M1 (wrong-slot-on-success-edge, missing-load-on-success-edge, divergent
-;; post-split joins, invalid splits, unextended 64-bit rc check, scratch-register stack save, pre-FP save,
-;; SP writeback before alloc, loop-mutated slot, post-call buffer overwrite) and Sol R5 M2 (post-call `brk`).
+;; Round 6 seal mutants: Sol R5 M1 (wrong-slot, missing-load, divergent joins, invalid splits, unextended rc,
+;; scratch/pre-FP save, SP writeback before alloc, loop-mutated slot, post-call overwrite) and Sol R5 M2 (post-call `brk`).
 (def- darwin-disasm-muts-r6 ((base str) (p str) (b63 str) (sym str) (s24 str) (s16 str)) -> (list str)
   (let* ((split-ln (cat "tbnz\tx0, " b63 ", " p "87a0 <" sym "+0x130>"))
          (sp16 (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x10"))
-         (m-wrong-slot-cbz
-           (s/replace-all sp16 split-ln
-             (cat "cbz\tw0, " p "8724 <" sym "+0xb4>\n"
-                  "    86e8: 91004318 \tadd\tx24, x24, #0x10\n"
-                  "    86ec: 1400002d \tb\t" p "87a0 <" sym "+0x130>")))
-         (m-wrong-slot-err
-           (s/replace-all sp16 split-ln
-             (cat "tbnz\tx0, " b63 ", " p "86ec <" sym "+0x7c>\n"
-                  "    86e8: 1400000f \tb\t" p "8724 <" sym "+0xb4>\n"
-                  "    86ec: 91004318 \tadd\tx24, x24, #0x10\n"
-                  "    86f0: 1400002c \tb\t" p "87a0 <" sym "+0x130>")))
-         (m-wrong-slot-join
-           (s/replace-all sp16 split-ln
-             (cat split-ln "\n"
-                  "    86e8: 340001e9 \tcbz\tw9, " p "8724 <" sym "+0xb4>\n"
-                  "    86ec: 91004318 \tadd\tx24, x24, #0x10")))
-         (m-miss-split
-           (s/replace-all base split-ln
-             (cat "cbz\tw0, " p "8728 <" sym "+0xb8>\n"
-                  "    86e8: 1400002e \tb\t" p "87a0 <" sym "+0x130>")))
-         (m-miss-inner
-           (s/replace-all base split-ln
-             (cat split-ln "\n    86e8: 34000200 \tcbz\tw0, " p "8728 <" sym "+0xb8>")))
-         (m-early-ret
-           (s/replace-all base split-ln
-             (cat split-ln "\n"
-                  "    86e8: 34000049 \tcbz\tw9, " p "86f0 <" sym "+0x80>\n"
-                  "    86ec: d65f03c0 \tret\n"
-                  "    86f0: d503201f \tnop")))
-         (m-noop-split
-           (s/replace-all base split-ln (cat "tbnz\tx0, " b63 ", " p "8724 <" sym "+0xb4>")))
-         (m-inv-split
-           (s/replace-all base split-ln (cat "tbz\tx0, " b63 ", " p "87a0 <" sym "+0x130>")))
-         (m-no-sxtw
-           (s/replace-all base "sxtw\tx0, w0" "nop"))
          (m-presplit-load
            (s/replace-all
-             (s/replace-all base split-ln
-               (cat "ldur\tw9, [x24]\n    86e6: b7f805e0 \t" split-ln))
+             (s/replace-all base split-ln (cat "ldur\tw9, [x24]\n    86e6: b7f805e0 \t" split-ln))
              (if (fx= (len p) 0) "    8724:\tb8400300 \tldur\tw0, [x24]" "    8724: b8400300     \tldur\tw0, [x24]")
              "    8724: d503201f \tnop"))
-         (m-loop-mut
-           (s/replace-all base split-ln
-             (cat split-ln "\n"
-                  "    86e8: 91004318 \tadd\tx24, x24, #0x10\n"
-                  "    86ec: 54ffffe1 \tb.ne\t" p "86e8 <" sym "+0x78>")))
-         (m-post-ovw
-           (s/replace-all base split-ln (cat split-ln "\n    86e8: f900031f \tstr\txzr, [x24]")))
          (m-scratch-save
            (s/replace-all
              (s/replace-all base (cat "stp\tx24, x23, [x29, " s24 "]")
                "mov\tx9, sp\n    8682: a9005d38 \tstp\tx24, x23, [x9]")
-             (cat "ldp\tx24, x23, [x29, " s24 "]")
-             "ldp\tx24, x23, [sp]"))
-         (m-prefp-save
-           (s/replace-all base (cat "stp\tx29, x30, [sp, " s16 "]!")
-             (cat "stp\tx29, x30, [sp, " s16 "]!\n    8672: a9305ff8 \tstp\tx24, x23, [sp, #-0x100]")))
-         (m-mid-sp-wb
-           (s/replace-all base "sub\tsp, sp, #0x100"
-             "stp\tx24, x23, [sp, #-0x10]!\n    867a: d10403ff \tsub\tsp, sp, #0x100"))
-         (m-m2-brk
-           (s/replace-all base split-ln
-             (cat split-ln "\n"
-                  "    86e8: b4000049 \tcbz\tx9, " p "86f0 <" sym "+0x80>\n"
-                  "    86ec: d4200000 \tbrk\t#0x0\n"
-                  "    86f0: b8470309 \tldur\tw9, [x24, #0x70]"))))
-    (list m-wrong-slot-cbz m-wrong-slot-err m-wrong-slot-join m-miss-split m-miss-inner m-early-ret
-      m-noop-split m-inv-split m-no-sxtw m-presplit-load m-loop-mut m-post-ovw m-scratch-save
-      m-prefp-save m-mid-sp-wb m-m2-brk)))
+             (cat "ldp\tx24, x23, [x29, " s24 "]") "ldp\tx24, x23, [sp]")))
+    (append (list m-presplit-load m-scratch-save)
+      (pfd-repl-many sp16 split-ln
+        (list
+          (cat "cbz\tw0, " p "8724 <" sym "+0xb4>\n    86e8: 91004318 \tadd\tx24, x24, #0x10\n    86ec: 1400002d \tb\t" p "87a0 <" sym "+0x130>")
+          (cat "tbnz\tx0, " b63 ", " p "86ec <" sym "+0x7c>\n    86e8: 1400000f \tb\t" p "8724 <" sym "+0xb4>\n    86ec: 91004318 \tadd\tx24, x24, #0x10\n    86f0: 1400002c \tb\t" p "87a0 <" sym "+0x130>")
+          (cat split-ln "\n    86e8: 340001e9 \tcbz\tw9, " p "8724 <" sym "+0xb4>\n    86ec: 91004318 \tadd\tx24, x24, #0x10")) nil)
+      (pfd-repl-many base split-ln
+        (list
+          (cat "cbz\tw0, " p "8728 <" sym "+0xb8>\n    86e8: 1400002e \tb\t" p "87a0 <" sym "+0x130>")
+          (cat split-ln "\n    86e8: 34000200 \tcbz\tw0, " p "8728 <" sym "+0xb8>")
+          (cat split-ln "\n    86e8: 34000049 \tcbz\tw9, " p "86f0 <" sym "+0x80>\n    86ec: d65f03c0 \tret\n    86f0: d503201f \tnop")
+          (cat "tbnz\tx0, " b63 ", " p "8724 <" sym "+0xb4>")
+          (cat "tbz\tx0, " b63 ", " p "87a0 <" sym "+0x130>")
+          (cat split-ln "\n    86e8: 91004318 \tadd\tx24, x24, #0x10\n    86ec: 54ffffe1 \tb.ne\t" p "86e8 <" sym "+0x78>")
+          (cat split-ln "\n    86e8: f900031f \tstr\txzr, [x24]")
+          (cat split-ln "\n    86e8: b4000049 \tcbz\tx9, " p "86f0 <" sym "+0x80>\n    86ec: d4200000 \tbrk\t#0x0\n    86f0: b8470309 \tldur\tw9, [x24, #0x70]")) nil)
+      (pfd-map-repls base
+        (list
+          (cons "sxtw\tx0, w0" "nop")
+          (cons (cat "stp\tx29, x30, [sp, " s16 "]!")
+                (cat "stp\tx29, x30, [sp, " s16 "]!\n    8672: a9305ff8 \tstp\tx24, x23, [sp, #-0x100]"))
+          (cons "sub\tsp, sp, #0x100" "stp\tx24, x23, [sp, #-0x10]!\n    867a: d10403ff \tsub\tsp, sp, #0x100")) nil))))
 
 ;; Build Round 6 coherent positive controls (rebase before `cbz w0`, `cmp`/`b.lt` split, coherent
 ;; post-split diamond, and inline `memset`-style backward loop) for GNU or LLVM fixture syntax.
 (def- darwin-disasm-pos-r6 ((base str) (p str) (b63 str) (sym str)) -> (list str)
   (let* ((split-ln (cat "tbnz\tx0, " b63 ", " p "87a0 <" sym "+0x130>"))
-         (sp16 (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x10"))
-         (p-rebase-cbz
-           (s/replace-all sp16 split-ln
-             (cat "add\tx24, x24, #0x10\n"
-                  "    86e8: 340001e0 \tcbz\tw0, " p "8724 <" sym "+0xb4>\n"
-                  "    86ec: 1400002d \tb\t" p "87a0 <" sym "+0x130>")))
-         (p-cmp-blt
-           (s/replace-all sp16 split-ln
-             (cat "add\tx24, x24, #0x10\n"
-                  "    86e8: 7100001f \tcmp\tw0, #0x0\n"
-                  "    86ec: 540005ab \tb.lt\t" p "87a0 <" sym "+0x130>")))
-         (p-diamond-ok
-           (s/replace-all sp16 split-ln
-             (cat split-ln "\n"
-                  "    86e8: 34000069 \tcbz\tw9, " p "86f4 <" sym "+0x84>\n"
-                  "    86ec: 910043f8 \tadd\tx24, sp, #0x10\n"
-                  "    86f0: 1400000d \tb\t" p "8724 <" sym "+0xb4>\n"
-                  "    86f4: d103c3b8 \tsub\tx24, x29, #0xf0")))
-         (p-memset-loop
-           (s/replace-all base split-ln
-             (cat split-ln "\n"
-                  "    86e8: d2801002 \tmov\tx2, #0x80\n"
-                  "    86ec: aa1703e0 \tmov\tx0, x23\n"
-                  "    86f0: f900001f \tstr\txzr, [x0]\n"
-                  "    86f4: 91002000 \tadd\tx0, x0, #0x8\n"
-                  "    86f8: d1002042 \tsub\tx2, x2, #0x8\n"
-                  "    86fc: f100205f \tcmp\tx2, #0x8\n"
-                  "    8700: 54ffff82 \tb.hs\t" p "86f0 <" sym "+0x80>"))))
-    (list p-rebase-cbz p-cmp-blt p-diamond-ok p-memset-loop)))
+         (sp16 (s/replace-all base "mov\tx2, x24" "add\tx2, sp, #0x10")))
+    (append
+      (pfd-repl-many sp16 split-ln
+        (list
+          (cat "add\tx24, x24, #0x10\n    86e8: 340001e0 \tcbz\tw0, " p "8724 <" sym "+0xb4>\n    86ec: 1400002d \tb\t" p "87a0 <" sym "+0x130>")
+          (cat "add\tx24, x24, #0x10\n    86e8: 7100001f \tcmp\tw0, #0x0\n    86ec: 540005ab \tb.lt\t" p "87a0 <" sym "+0x130>")
+          (cat split-ln "\n    86e8: 34000069 \tcbz\tw9, " p "86f4 <" sym "+0x84>\n    86ec: 910043f8 \tadd\tx24, sp, #0x10\n    86f0: 1400000d \tb\t" p "8724 <" sym "+0xb4>\n    86f4: d103c3b8 \tsub\tx24, x29, #0xf0")) nil)
+      (list (s/replace-all base split-ln
+              (cat split-ln "\n"
+                   "    86e8: d2801002 \tmov\tx2, #0x80\n"
+                   "    86ec: aa1703e0 \tmov\tx0, x23\n"
+                   "    86f0: f900001f \tstr\txzr, [x0]\n"
+                   "    86f4: 91002000 \tadd\tx0, x0, #0x8\n"
+                   "    86f8: d1002042 \tsub\tx2, x2, #0x8\n"
+                   "    86fc: f100205f \tcmp\tx2, #0x8\n"
+                   "    8700: 54ffff82 \tb.hs\t" p "86f0 <" sym "+0x80>"))))))
 
-;; Return true iff `darwin-fstatat-disasm-ok-p` accepts every valid disassembly fixture in `xs`.
-(def- a64-all-accepted-p ((xs (list str))) -> bool
+;; Return true iff `darwin-fstatat-disasm-ok-p` returns `want` for every disassembly fixture in `xs`.
+(def- a64-all-disasm-p ((xs (list str)) (want bool)) -> bool
   (cond
     ((null xs) t)
-    ((not (darwin-fstatat-disasm-ok-p (car xs))) nil)
-    (t (a64-all-accepted-p (cdr xs)))))
+    ((not (eq (darwin-fstatat-disasm-ok-p (car xs)) want)) nil)
+    (t (a64-all-disasm-p (cdr xs) want))))
 
 ;; Verify darwin-fstatat-disasm-ok-p accepts valid GNU & LLVM formats (including semantically equivalent positive
 ;; controls) and kills all 100 control/dataflow/frame/LSE/back-edge/shift/save-overlap/copyout/split mutants on BOTH (200 total).
@@ -4125,52 +4026,39 @@
   (let* ((ll (darwin-fstatat-llvm-fixture))
          (gn (darwin-fstatat-gnu-fixture))
          (ll-alt-slot (s/replace-all ll "sub\tx24, x29, #0x100" "sub\tx24, x29, #0xf0"))
-         (gn-alt-slot (s/replace-all gn "sub\tx24, x29, #0x100" "sub\tx24, x29, #0xf0"))
-         (ll-alt-sp-save (s/replace-all ll-alt-slot "stp\tx24, x23, [x29, #-0x18]" "stp\tx24, x23, [sp]"))
          (ok-pos
-           (and (darwin-fstatat-disasm-ok-p ll)
-                (darwin-fstatat-disasm-ok-p gn)
-                (darwin-fstatat-disasm-ok-p (s/replace-all ll "<_rt_pal_sys_fstatat>" "<rt_pal_sys_fstatat>"))
-                (darwin-fstatat-disasm-ok-p (s/replace-all ll "mov\tx2, x24" "mov\tx2, sp"))
-                (darwin-fstatat-disasm-ok-p (s/replace-all ll "mov\tx2, x24" "add\tx2, sp, #0x0"))
-                (darwin-fstatat-disasm-ok-p (s/replace-all gn "mov\tx2, x24" "mov\tx2, sp"))
-                (darwin-fstatat-disasm-ok-p (s/replace-all gn "mov\tx2, x24" "add\tx2, sp, #0x0"))
-                (darwin-fstatat-disasm-ok-p ll-alt-slot)
-                (darwin-fstatat-disasm-ok-p gn-alt-slot)
-                (darwin-fstatat-disasm-ok-p ll-alt-sp-save)
-                (darwin-fstatat-disasm-ok-p (s/replace-all gn "mov\tx0, #0xfffffffffffffffe" "mov\tw0, #0xfffffffe"))
-                (darwin-fstatat-disasm-ok-p (s/replace-all ll "mov\tx0, #-0x2" "mov\tw0, #-0x2"))
-                (darwin-fstatat-disasm-ok-p (s/replace-all ll "mov\tx0, #-0x2" "mov\tw0, #-2"))
-                (darwin-fstatat-disasm-ok-p
-                  (s/replace-all ll "mov\tx23, x2" "mov\tx23, x2\n    8686: f8408549 \tldr\tx9, [x10], #0x8"))
-                (a64-all-accepted-p (darwin-disasm-pos-r6 ll "0x" "#0x3f" "_rt_pal_sys_fstatat"))
-                (a64-all-accepted-p (darwin-disasm-pos-r6 gn "" "#63" "l_xa_290"))))
-         (ok-ll (and (a64-all-rejected-p
+           (and (a64-all-disasm-p
+                  (append
+                    (list ll gn ll-alt-slot
+                          (s/replace-all gn "sub\tx24, x29, #0x100" "sub\tx24, x29, #0xf0")
+                          (s/replace-all ll-alt-slot "stp\tx24, x23, [x29, #-0x18]" "stp\tx24, x23, [sp]"))
+                    (pfd-map-repls ll
+                      (list (cons "<_rt_pal_sys_fstatat>" "<rt_pal_sys_fstatat>")
+                            (cons "mov\tx2, x24" "mov\tx2, sp") (cons "mov\tx2, x24" "add\tx2, sp, #0x0")
+                            (cons "mov\tx0, #-0x2" "mov\tw0, #-0x2") (cons "mov\tx0, #-0x2" "mov\tw0, #-2")
+                            (cons "mov\tx23, x2" "mov\tx23, x2\n    8686: f8408549 \tldr\tx9, [x10], #0x8")) nil)
+                    (pfd-map-repls gn
+                      (list (cons "mov\tx2, x24" "mov\tx2, sp") (cons "mov\tx2, x24" "add\tx2, sp, #0x0")
+                            (cons "mov\tx0, #0xfffffffffffffffe" "mov\tw0, #0xfffffffe")) nil)
+                    (darwin-disasm-pos-r6 ll "0x" "#0x3f" "_rt_pal_sys_fstatat")
+                    (darwin-disasm-pos-r6 gn "" "#63" "l_xa_290"))
+                  t)))
+         (ok-ll (and (a64-all-disasm-p
                        (darwin-disasm-muts-core ll "0x" "#-0x2" "#0xc"
                          "00000000000086cc:  ARM64_RELOC_BRANCH26"
-                         "00000000000086c8:  ARM64_RELOC_BRANCH26"))
-                     (a64-all-rejected-p (darwin-disasm-muts-r4 ll "0x" "#0xc"))
-                     (a64-all-rejected-p (darwin-disasm-muts-r5 ll "0x" "#-0x2" "#-0x18" "#0x4" "#0x30" "#0x60"))
-                     (a64-all-rejected-p
-                       (darwin-disasm-muts-r6 ll "0x" "#0x3f" "_rt_pal_sys_fstatat" "#-0x18" "#-0x10"))))
-         (ok-gn (and (a64-all-rejected-p
+                         "00000000000086c8:  ARM64_RELOC_BRANCH26") nil)
+                     (a64-all-disasm-p (darwin-disasm-muts-r4 ll "0x" "#0xc") nil)
+                     (a64-all-disasm-p (darwin-disasm-muts-r5 ll "0x" "#-0x2" "#-0x18" "#0x4" "#0x30" "#0x60") nil)
+                     (a64-all-disasm-p (darwin-disasm-muts-r6 ll "0x" "#0x3f" "_rt_pal_sys_fstatat" "#-0x18" "#-0x10") nil)))
+         (ok-gn (and (a64-all-disasm-p
                        (darwin-disasm-muts-core gn "" "#0xfffffffffffffffe" "#12"
-                         "86cc: BRANCH26" "86c8: BRANCH26"))
-                     (a64-all-rejected-p (darwin-disasm-muts-r4 gn "" "#12"))
-                     (a64-all-rejected-p
-                       (darwin-disasm-muts-r5 gn "" "#0xfffffffffffffffe" "#-24" "#4" "#48" "#96"))
-                     (a64-all-rejected-p
-                       (darwin-disasm-muts-r6 gn "" "#63" "l_xa_290" "#-24" "#-16")))))
+                         "86cc: BRANCH26" "86c8: BRANCH26") nil)
+                     (a64-all-disasm-p (darwin-disasm-muts-r4 gn "" "#12") nil)
+                     (a64-all-disasm-p (darwin-disasm-muts-r5 gn "" "#0xfffffffffffffffe" "#-24" "#4" "#48" "#96") nil)
+                     (a64-all-disasm-p (darwin-disasm-muts-r6 gn "" "#63" "l_xa_290" "#-24" "#-16") nil))))
     (pfd-chk st
       "Darwin disassembly verifier self-test (GNU+LLVM formats + 200 control/dataflow/frame/LSE/shift/slot/split mutants killed)"
       (and ok-pos ok-ll ok-gn))))
-
-;; Return true iff `darwin-fstatat-disasm-ok-p` rejects every mutated disassembly fixture in `xs`.
-(def- a64-all-rejected-p ((xs (list str))) -> bool
-  (cond
-    ((null xs) t)
-    ((darwin-fstatat-disasm-ok-p (car xs)) nil)
-    (t (a64-all-rejected-p (cdr xs)))))
 
 ;; Verify Apple Darwin AArch64 Mach-O disassembly for rt_pal_sys_fstatat using GNU and/or LLVM objdump + self-tests.
 (def- check-darwin-disasm ((st (pair i64 i64)) (aobj str)) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -4641,36 +4529,36 @@
 (def- check-caps-gates ((st (pair i64 i64)) (alien str) (td str)) -> (pair i64 i64) (!io !fs !exec)
   (check-caps-loop st alien td
     (list
-      (list "cap-reject-ren-nr-io" "io" "(def main () !io (sys-rename-noreplace \"a\" \"b\"))\n(main)\n" nil)
-      (list "cap-reject-ren-ex-io" "io" "(def main () !io (sys-rename-exchange \"a\" \"b\"))\n(main)\n" nil)
-      (list "cap-reject-openat-io" "io" "(def main () !io (fd-openat -100 \"a\" 0 0))\n(main)\n" nil)
-      (list "cap-reject-unlinkat-io" "io" "(def main () !io (fd-unlinkat -100 \"a\" 0))\n(main)\n" nil)
-      (list "cap-reject-fstat-io" "io" "(def main () !io (fd-fstat 0))\n(main)\n" nil)
-      (list "cap-reject-fstatat-none" "none" "(def main () (fd-fstatat -100 \"a\" 0))\n(main)\n" nil)
-      (list "cap-reject-fstatat-io" "io" "(def main () !io (fd-fstatat -100 \"a\" 0))\n(main)\n" nil)
-      (list "cap-reject-fsync-io" "io" "(def main () !io (fd-fsync 0))\n(main)\n" nil)
-      (list "cap-reject-readdir-io" "io" "(def main () !io (fd-readdir 0))\n(main)\n" nil)
-      (list "cap-reject-sreaddir-io" "io" "(def main () !io (sys-readdir-result \".\"))\n(main)\n" nil)
-      (list "cap-reject-mkdirat-io" "io" "(def main () !io (fd-mkdirat -100 \"a\" 493))\n(main)\n" nil)
-      (list "cap-reject-renameat2-io" "io" "(def main () !io (fd-renameat2 -100 \"a\" -100 \"b\" 0))\n(main)\n" nil)
-      (list "cap-reject-ren-nr-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (sys-rename-noreplace \"a\" \"b\"))\n(main)\n" nil)
-      (list "cap-reject-openat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-openat -100 \"a\" 0 0))\n(main)\n" nil)
-      (list "cap-reject-unlinkat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-unlinkat -100 \"a\" 0))\n(main)\n" nil)
-      (list "cap-reject-fsync-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fsync 0))\n(main)\n" nil)
-      (list "cap-reject-mkdirat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-mkdirat -100 \"a\" 493))\n(main)\n" nil)
-      (list "cap-reject-renameat2-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-renameat2 -100 \"a\" -100 \"b\" 0))\n(main)\n" nil)
-      (list "cap-allow-fstat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fstat -1))\n(main)\n" t)
-      (list "cap-allow-fstatat-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-fstatat -1 \"a\" 0))\n(main)\n" t)
-      (list "cap-allow-readdir-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (fd-readdir -1))\n(main)\n" t)
-      (list "cap-allow-sreaddir-fsro" "io,fs-ro" "(def main () (!io !fs-ro) (sys-readdir-result \".\"))\n(main)\n" t))))
+      (list "cap-reject-ren-nr-io" "io" " !io" "(sys-rename-noreplace \"a\" \"b\")" nil)
+      (list "cap-reject-ren-ex-io" "io" " !io" "(sys-rename-exchange \"a\" \"b\")" nil)
+      (list "cap-reject-openat-io" "io" " !io" "(fd-openat -100 \"a\" 0 0)" nil)
+      (list "cap-reject-unlinkat-io" "io" " !io" "(fd-unlinkat -100 \"a\" 0)" nil)
+      (list "cap-reject-fstat-io" "io" " !io" "(fd-fstat 0)" nil)
+      (list "cap-reject-fstatat-none" "none" "" "(fd-fstatat -100 \"a\" 0)" nil)
+      (list "cap-reject-fstatat-io" "io" " !io" "(fd-fstatat -100 \"a\" 0)" nil)
+      (list "cap-reject-fsync-io" "io" " !io" "(fd-fsync 0)" nil)
+      (list "cap-reject-readdir-io" "io" " !io" "(fd-readdir 0)" nil)
+      (list "cap-reject-sreaddir-io" "io" " !io" "(sys-readdir-result \".\")" nil)
+      (list "cap-reject-mkdirat-io" "io" " !io" "(fd-mkdirat -100 \"a\" 493)" nil)
+      (list "cap-reject-renameat2-io" "io" " !io" "(fd-renameat2 -100 \"a\" -100 \"b\" 0)" nil)
+      (list "cap-reject-ren-nr-fsro" "io,fs-ro" " (!io !fs-ro)" "(sys-rename-noreplace \"a\" \"b\")" nil)
+      (list "cap-reject-openat-fsro" "io,fs-ro" " (!io !fs-ro)" "(fd-openat -100 \"a\" 0 0)" nil)
+      (list "cap-reject-unlinkat-fsro" "io,fs-ro" " (!io !fs-ro)" "(fd-unlinkat -100 \"a\" 0)" nil)
+      (list "cap-reject-fsync-fsro" "io,fs-ro" " (!io !fs-ro)" "(fd-fsync 0)" nil)
+      (list "cap-reject-mkdirat-fsro" "io,fs-ro" " (!io !fs-ro)" "(fd-mkdirat -100 \"a\" 493)" nil)
+      (list "cap-reject-renameat2-fsro" "io,fs-ro" " (!io !fs-ro)" "(fd-renameat2 -100 \"a\" -100 \"b\" 0)" nil)
+      (list "cap-allow-fstat-fsro" "io,fs-ro" " (!io !fs-ro)" "(fd-fstat -1)" t)
+      (list "cap-allow-fstatat-fsro" "io,fs-ro" " (!io !fs-ro)" "(fd-fstatat -1 \"a\" 0)" t)
+      (list "cap-allow-readdir-fsro" "io,fs-ro" " (!io !fs-ro)" "(fd-readdir -1)" t)
+      (list "cap-allow-sreaddir-fsro" "io,fs-ro" " (!io !fs-ro)" "(sys-readdir-result \".\")" t))))
 
 ;; Tail-recursive loop verifying each static capability gate case.
 (def- check-caps-loop ((st (pair i64 i64)) (alien str) (td str) (cases (list (list any)))) -> (pair i64 i64) (!io !fs !exec)
   (if (null cases)
     st
-    (let* ((c (car cases)) (nm (nth 0 c)) (caps (nth 1 c)) (src (nth 2 c)) (want-ok (nth 3 c))
+    (let* ((c (car cases)) (nm (nth 0 c)) (caps (nth 1 c)) (eff (nth 2 c)) (body (nth 3 c)) (want-ok (nth 4 c))
            (fp (cat td "/" nm ".aln")) (out (cat td "/" nm ".bin"))
-           (_w (write-file fp src))
+           (_w (write-file fp (cat "(def main ()" eff " " body ")\n(main)\n")))
            (r (sys-exec (list alien "-O1" "--caps" caps "--file" fp "--bin" out) ""))
            (ok (if want-ok (fx= (nth 0 r) 0) (not (fx= (nth 0 r) 0)))))
       (check-caps-loop (pfd-chk st nm ok) alien td (cdr cases)))))
@@ -4690,6 +4578,16 @@
          (s4 (pfd-chk s3 "x86-64 live -Os" (run-native-case "x64 -Os" bs "" (cat td "/fx_os")))))
     (pfd-chk s4 "x86-64 live GC64K" (run-native-case "x64 GC64K" bg "" (cat td "/fx_gc")))))
 
+;; Tail-recursive loop verifying Wasm32 WASI rejects each unsupported POSIX capability case.
+(def- check-wasm-reject-loop ((st (pair i64 i64)) (alien str) (td str) (cases (list (list str)))) -> (pair i64 i64) (!io !fs !exec)
+  (if (null cases)
+    st
+    (let* ((c (car cases)) (nm (nth 0 c)) (cap (nth 1 c)) (body (nth 2 c))
+           (s1 (check-wasm-reject st alien td (cat "wasm32-wasi-reject-" nm)
+                 (cat "(def main () !" cap " " body ")\n(main)\n")
+                 (cat "capability not supported on target: " cap))))
+      (check-wasm-reject-loop s1 alien td (cdr cases)))))
+
 ;; Compile and execute AArch64 Linux (--verify-ir under qemu-aarch64), Wasm32 WASI reject, and Darwin/Win64 PAL.
 (def- check-cross-targets ((st (pair i64 i64)) (alien str) (td str) (src str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((ba64 (cat td "/pfd_a64"))
@@ -4700,28 +4598,19 @@
          (s2 (if (null qemu)
                (pfd-skip s1 "AArch64 live under qemu-aarch64" "qemu-aarch64 not found")
                (pfd-chk s1 "AArch64 live under qemu-aarch64" (run-native-case "a64" ba64 qemu (cat td "/fx_a64")))))
-         (s3 (check-wasm-reject s2 alien td "wasm32-wasi-reject-sys-rename-noreplace"
-               "(def main () !fs-rw (sys-rename-noreplace \"/a\" \"/b\"))\n(main)\n" "capability not supported on target: fs-rw"))
-         (s4 (check-wasm-reject s3 alien td "wasm32-wasi-reject-sys-rename-exchange"
-               "(def main () !fs-rw (sys-rename-exchange \"/a\" \"/b\"))\n(main)\n" "capability not supported on target: fs-rw"))
-         (s5 (check-wasm-reject s4 alien td "wasm32-wasi-reject-fd-openat"
-               "(def main () !fs-rw (fd-openat -100 \"x\" 0 0))\n(main)\n" "capability not supported on target: fs-rw"))
-         (s6 (check-wasm-reject s5 alien td "wasm32-wasi-reject-fd-unlinkat"
-               "(def main () !fs-rw (fd-unlinkat -100 \"x\" 0))\n(main)\n" "capability not supported on target: fs-rw"))
-         (s7 (check-wasm-reject s6 alien td "wasm32-wasi-reject-fd-fstat"
-               "(def main () !fs-ro (fd-fstat 0))\n(main)\n" "capability not supported on target: fs-ro"))
-         (s7a (check-wasm-reject s7 alien td "wasm32-wasi-reject-fd-fstatat"
-                "(def main () !fs-ro (fd-fstatat -100 \"x\" 0))\n(main)\n" "capability not supported on target: fs-ro"))
-         (s7b (check-wasm-reject s7a alien td "wasm32-wasi-reject-fd-fsync"
-                "(def main () !fs-rw (fd-fsync 0))\n(main)\n" "capability not supported on target: fs-rw"))
-         (s7c (check-wasm-reject s7b alien td "wasm32-wasi-reject-fd-readdir"
-                "(def main () !fs-ro (fd-readdir 0))\n(main)\n" "capability not supported on target: fs-ro"))
-         (s7d (check-wasm-reject s7c alien td "wasm32-wasi-reject-sys-readdir-result"
-                "(def main () !fs-ro (sys-readdir-result \".\"))\n(main)\n" "capability not supported on target: fs-ro"))
-         (s7e (check-wasm-reject s7d alien td "wasm32-wasi-reject-fd-mkdirat"
-                "(def main () !fs-rw (fd-mkdirat -100 \"d\" 493))\n(main)\n" "capability not supported on target: fs-rw"))
-         (s7f (check-wasm-reject s7e alien td "wasm32-wasi-reject-fd-renameat2"
-                "(def main () !fs-rw (fd-renameat2 -100 \"a\" -100 \"b\" 0))\n(main)\n" "capability not supported on target: fs-rw"))
+         (s7f (check-wasm-reject-loop s2 alien td
+                (list
+                  (list "sys-rename-noreplace" "fs-rw" "(sys-rename-noreplace \"/a\" \"/b\")")
+                  (list "sys-rename-exchange" "fs-rw" "(sys-rename-exchange \"/a\" \"/b\")")
+                  (list "fd-openat" "fs-rw" "(fd-openat -100 \"x\" 0 0)")
+                  (list "fd-unlinkat" "fs-rw" "(fd-unlinkat -100 \"x\" 0)")
+                  (list "fd-fstat" "fs-ro" "(fd-fstat 0)")
+                  (list "fd-fstatat" "fs-ro" "(fd-fstatat -100 \"x\" 0)")
+                  (list "fd-fsync" "fs-rw" "(fd-fsync 0)")
+                  (list "fd-readdir" "fs-ro" "(fd-readdir 0)")
+                  (list "sys-readdir-result" "fs-ro" "(sys-readdir-result \".\")")
+                  (list "fd-mkdirat" "fs-rw" "(fd-mkdirat -100 \"d\" 493)")
+                  (list "fd-renameat2" "fs-rw" "(fd-renameat2 -100 \"a\" -100 \"b\" 0)"))))
          (psrc (cat td "/pfd_pal.aln"))
          (aobj (cat td "/pfd_apple.o"))
          (wobj (cat td "/pfd_win64.obj"))
@@ -4747,15 +4636,7 @@
              (_wj (write-file jsrc
                     (cat (posix-native-src-part1) (posix-native-src-part2)
                          (posix-native-src-wave2) (posix-native-src-wave2-fdleak)
-                         "(def jit-main () (!io !fs !fs-ro !try)\n"
-                         "  (let* ((av (cli-args)) (root (nth 0 av))\n"
-                         "         (edev (string-to-number (nth 1 av))) (eino (string-to-number (nth 2 av)))\n"
-                         "         (euid (string-to-number (nth 3 av))) (esec (string-to-number (nth 4 av))))\n"
-                         "    (if (and (test-mtime-carry-128) (test-renames root) (test-fd-dir root edev eino euid esec)\n"
-                         "             (test-wave2-fsync-mkdir root) (test-wave2-readdir root) (test-wave2-renameat2 root)\n"
-                         "             (test-wave2-fd-close root) (test-wave2-stack-unwind root))\n"
-                         "      (progn (print \"POSIX_FD_DIR_OK\") 0)\n"
-                         "      (progn (print \"POSIX_FD_DIR_FAIL\") (error \"posix jit check failed\")))))\n")))
+                         (posix-native-src-main "jit-main" "posix jit check failed" nil))))
              (cmd (list comp "--jit-aln" jsrc "--call" "jit-main" "--" jdir
                     (nth 0 meta) (nth 1 meta) (nth 2 meta) (nth 3 meta)))
              (ok (pfd-run-has "--jit-aln live" cmd "POSIX_FD_DIR_OK")))
@@ -4771,7 +4652,7 @@
           (let* ((src (cat td "/pfd_native.aln"))
                  (_ws (write-file src (cat (posix-native-src-part1) (posix-native-src-part2)
                                            (posix-native-src-wave2) (posix-native-src-wave2-fdleak)
-                                           (posix-native-src-main))))
+                                           (posix-native-src-main "main" "posix fd/dir check failed" t))))
                  (s0 (check-disasm-parser-selftest (cons 0 0)))
                  (s1 (check-x64-matrix s0 alien td src))
                  (s1a (check-jit-aln-fstatat s1 td))
