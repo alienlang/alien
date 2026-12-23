@@ -1,9 +1,9 @@
-;;; lib/datalog_ast.aln -- Core types, resource limits, domain atom interner,
+;;; lib/query/datalog_ast.aln -- Core types, resource limits, domain atom interner,
 ;;; canonical value ordering, and SHA-256 digest helpers for datalog.
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
 
-(module datalog_ast
+(module query.datalog_ast
   (import result :as r)
   (export DatalogLimits make-dataloglimits dataloglimits-p
           dataloglimits-max-source-bytes dataloglimits-max-rules dataloglimits-max-preds

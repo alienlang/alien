@@ -1,8 +1,8 @@
 ;;; Pure streaming sketches. Packed state is opaque; consume the returned state after an update.
-(module sketch
+(module query.sketch
   (import result :as res)
-  (import sketch_bias :as bias)
-  (import sketch_fast :as sf)
+  (import query.sketch_bias :as bias)
+  (import query.sketch_fast :as sf)
   (export Word64 SketchKey hash64 hll-new hll-add hll-add-range hll-add-batch hll-count hll-merge hll-serialize hll-deserialize
           cms-new cms-add cms-add-range cms-add-batch cms-estimate cms-sum-range cms-estimate-batch cms-merge cms-heavy-hitters
           bloom-new bloom-add bloom-add-batch bloom-contains? bloom-count-range bloom-contains-batch bloom-merge bloom-serialize bloom-deserialize
