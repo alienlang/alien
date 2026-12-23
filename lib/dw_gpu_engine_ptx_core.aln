@@ -1,0 +1,366 @@
+;;; lib/dw_gpu_engine_ptx_core.aln -- Pure (--caps none) PTX 7.8/8.5 helpers & core kernels for AlienDW-GPU.
+;;;
+;;; Kernels (5):
+;;;   1. dw_wave_scan_local_kernel   2. dw_wave_scan_blks_kernel
+;;;   3. dw_wave_scan_add_kernel     4. dw_scan_cap_check_kernel
+;;;   5. dw_compute_vec_norms_kernel
+
+(module dw_gpu_engine_ptx_core
+  (export dw-ptx-header dw-ptx-warp-sum-f32 dw-ptx-warp-sum-f64 dw-ptx-warp-sum-u32
+          dw-ptx-mix64-local dw-ptx-mix64 dw-ptx-load-vec-f32 dw-ptx-cand-better
+          dw-ptx-blk-excl-scan-256 dw-ptx-core-kernels)
+
+  ;; Emit PTX fragment for dw-ptx-header.
+  (def dw-ptx-header ((arch str)) -> str
+    (let ((ver (if (equal arch "sm_90a") "8.5" "7.8")))
+      (cat ".version " ver "\n.target " arch "\n.address_size 64\n\n")))
+
+  ;; Warp butterfly/down sum in f32: reduces %f in-place (uses %f_shf).
+  (def dw-ptx-warp-sum-f32 ((freg str) (tmp str)) -> str
+    (cat "  shfl.sync.down.b32 " tmp ", " freg ", 16, 31, 0xffffffff;\n"
+         "  add.rn.f32 " freg ", " freg ", " tmp ";\n"
+         "  shfl.sync.down.b32 " tmp ", " freg ", 8, 31, 0xffffffff;\n"
+         "  add.rn.f32 " freg ", " freg ", " tmp ";\n"
+         "  shfl.sync.down.b32 " tmp ", " freg ", 4, 31, 0xffffffff;\n"
+         "  add.rn.f32 " freg ", " freg ", " tmp ";\n"
+         "  shfl.sync.down.b32 " tmp ", " freg ", 2, 31, 0xffffffff;\n"
+         "  add.rn.f32 " freg ", " freg ", " tmp ";\n"
+         "  shfl.sync.down.b32 " tmp ", " freg ", 1, 31, 0xffffffff;\n"
+         "  add.rn.f32 " freg ", " freg ", " tmp ";\n"))
+
+  ;; Warp down sum in f64: reduces %d in-place (uses 4 b32 temps %t0..%t3 + %dt).
+  (def dw-ptx-warp-sum-f64 ((dreg str) (dt str) (t0 str) (t1 str) (t2 str) (t3 str)) -> str
+    (let ((step (lambda (off)
+                  (cat "  mov.b64 {" t0 ", " t1 "}, " dreg ";\n"
+                       "  shfl.sync.down.b32 " t2 ", " t0 ", " off ", 31, 0xffffffff;\n"
+                       "  shfl.sync.down.b32 " t3 ", " t1 ", " off ", 31, 0xffffffff;\n"
+                       "  mov.b64 " dt ", {" t2 ", " t3 "};\n"
+                       "  add.rn.f64 " dreg ", " dreg ", " dt ";\n"))))
+      (cat (step "16") (step "8") (step "4") (step "2") (step "1"))))
+
+  ;; Warp down sum in u32: reduces %r in-place (uses %tmp).
+  (def dw-ptx-warp-sum-u32 ((rreg str) (tmp str)) -> str
+    (cat "  shfl.sync.down.b32 " tmp ", " rreg ", 16, 31, 0xffffffff;\n"
+         "  add.u32 " rreg ", " rreg ", " tmp ";\n"
+         "  shfl.sync.down.b32 " tmp ", " rreg ", 8, 31, 0xffffffff;\n"
+         "  add.u32 " rreg ", " rreg ", " tmp ";\n"
+         "  shfl.sync.down.b32 " tmp ", " rreg ", 4, 31, 0xffffffff;\n"
+         "  add.u32 " rreg ", " rreg ", " tmp ";\n"
+         "  shfl.sync.down.b32 " tmp ", " rreg ", 2, 31, 0xffffffff;\n"
+         "  add.u32 " rreg ", " rreg ", " tmp ";\n"
+         "  shfl.sync.down.b32 " tmp ", " rreg ", 1, 31, 0xffffffff;\n"
+         "  add.u32 " rreg ", " rreg ", " tmp ";\n"))
+
+  ;; dw_mix64_local(k, seed) -> dst (uses tmp u64).
+  (def dw-ptx-mix64-local ((dst str) (k str) (seed str) (tmp str)) -> str
+    (cat "  mul.lo.u64 " tmp ", " seed ", 0x9e3779b97f4a7c15;\n"
+         "  xor.b64 " dst ", " k ", " tmp ";\n"
+         "  add.u64 " dst ", " dst ", 0xbf58476d1ce4e5b9;\n"
+         "  shr.u64 " tmp ", " dst ", 30;\n"
+         "  xor.b64 " dst ", " dst ", " tmp ";\n"
+         "  mul.lo.u64 " dst ", " dst ", 0xbf58476d1ce4e5b9;\n"
+         "  shr.u64 " tmp ", " dst ", 27;\n"
+         "  xor.b64 " dst ", " dst ", " tmp ";\n"
+         "  mul.lo.u64 " dst ", " dst ", 0x94d049bb133111eb;\n"
+         "  shr.u64 " tmp ", " dst ", 31;\n"
+         "  xor.b64 " dst ", " dst ", " tmp ";\n"))
+
+  ;; dw_mix64(k, seed) -> dst (uses tmp u64).
+  (def dw-ptx-mix64 ((dst str) (k str) (seed str) (tmp str)) -> str
+    (cat "  xor.b64 " dst ", " k ", " seed ";\n"
+         "  shr.u64 " tmp ", " dst ", 33;\n"
+         "  xor.b64 " dst ", " dst ", " tmp ";\n"
+         "  mul.lo.u64 " dst ", " dst ", 0xff51afd7ed558ccd;\n"
+         "  shr.u64 " tmp ", " dst ", 33;\n"
+         "  xor.b64 " dst ", " dst ", " tmp ";\n"
+         "  mul.lo.u64 " dst ", " dst ", 0xc4ceb9fe1a85ec53;\n"
+         "  shr.u64 " tmp ", " dst ", 33;\n"
+         "  xor.b64 " dst ", " dst ", " tmp ";\n"))
+
+  ;; Emits device helper .func (.reg .f32 rv) dw_load_vec_elem_f32(.reg .u64 base, .reg .u64 idx, .reg .u32 dt)
+  ;; Supports DW_TYPE_F32(5), DW_TYPE_F16(7), DW_TYPE_BF16(8), DW_TYPE_I8(9), DW_TYPE_FP8_E4M3(11).
+  (def dw-ptx-load-vec-f32 () -> str
+    (cat ".func (.reg .f32 rv) dw_load_vec_elem_f32(.reg .u64 base, .reg .u64 idx, .reg .u32 dt)\n{\n"
+         "  .reg .pred %p<8>;\n"
+         "  .reg .u64 %a;\n"
+         "  .reg .u32 %u<8>;\n"
+         "  .reg .u16 %h0;\n  .reg .f16 %f16;\n"
+         "  .reg .s32 %s0;\n"
+         "  .reg .f32 %f<4>;\n"
+         "  mov.f32 rv, 0f00000000;\n"
+         "  setp.eq.u32 %p0, dt, 5;\n  @!%p0 bra L_LD_F16;\n"
+         "  shl.b64 %a, idx, 2;\n  add.u64 %a, base, %a;\n"
+         "  ld.global.f32 rv, [%a];\n  ret;\n"
+         "L_LD_F16:\n"
+         "  setp.eq.u32 %p1, dt, 7;\n  @!%p1 bra L_LD_BF16;\n"
+         "  shl.b64 %a, idx, 1;\n  add.u64 %a, base, %a;\n"
+         "  ld.global.u16 %h0, [%a];\n"
+         "  mov.b16 %f16, %h0;\n  cvt.f32.f16 rv, %f16;\n  ret;\n"
+         "L_LD_BF16:\n"
+         "  setp.eq.u32 %p2, dt, 8;\n  @!%p2 bra L_LD_I8;\n"
+         "  shl.b64 %a, idx, 1;\n  add.u64 %a, base, %a;\n"
+         "  ld.global.u16 %h0, [%a];\n"
+         "  cvt.u32.u16 %u0, %h0;\n  shl.b32 %u0, %u0, 16;\n"
+         "  mov.b32 rv, %u0;\n  ret;\n"
+         "L_LD_I8:\n"
+         "  setp.eq.u32 %p3, dt, 9;\n  @!%p3 bra L_LD_FP8;\n"
+         "  add.u64 %a, base, idx;\n"
+         "  ld.global.s8 %s0, [%a];\n"
+         "  cvt.rn.f32.s32 rv, %s0;\n  ret;\n"
+         "L_LD_FP8:\n"
+         "  setp.eq.u32 %p4, dt, 11;\n  @!%p4 bra L_LD_DONE;\n"
+         "  add.u64 %a, base, idx;\n"
+         "  ld.global.u8 %u0, [%a];\n"
+         "  and.b32 %u1, %u0, 0x7f;\n"
+         "  setp.eq.u32 %p5, %u1, 0x7f;\n  @!%p5 bra L_FP8_FIN;\n"
+         "  mov.b32 rv, 0x7fc00000;\n  ret;\n"
+         "L_FP8_FIN:\n"
+         "  shr.u32 %u2, %u1, 3;\n"
+         "  and.b32 %u3, %u0, 7;\n"
+         "  and.b32 %u4, %u0, 0x80;\n  shl.b32 %u4, %u4, 24;\n"
+         "  setp.eq.u32 %p6, %u2, 0;\n  @!%p6 bra L_FP8_NORM;\n"
+         "  cvt.rn.f32.u32 %f0, %u3;\n"
+         "  mul.rn.f32 %f0, %f0, 0f3b000000;\n"
+         "  mov.b32 %u5, %f0;\n  or.b32 %u5, %u5, %u4;\n  mov.b32 rv, %u5;\n  ret;\n"
+         "L_FP8_NORM:\n"
+         "  add.u32 %u6, %u2, 120;\n  shl.b32 %u6, %u6, 23;\n"
+         "  shl.b32 %u7, %u3, 20;\n  or.b32 %u5, %u6, %u7;\n"
+         "  or.b32 %u5, %u5, %u4;\n  mov.b32 rv, %u5;\n"
+         "L_LD_DONE:\n  ret;\n}\n\n"))
+
+  ;; Emits .func (.reg .u32 res) dw_cand_better(.reg .f32 sa, .reg .u32 ia, .reg .f32 sb, .reg .u32 ib, .reg .u32 met)
+  ;; Complete 5-rank strict total comparator matching dw_arch_common.cuh bit-for-bit.
+  (def dw-ptx-cand-better () -> str
+    (let ((rank-code (lambda (s id rk lbl)
+                       (cat "  mov.u32 " rk ", 4;\n"
+                            "  setp.eq.u32 %p0, " id ", 0xffffffff;\n  @%p0 bra " lbl "_D;\n"
+                            "  setp.nan.f32 %p1, " s ", " s ";\n  mov.u32 " rk ", 3;\n  @%p1 bra " lbl "_D;\n"
+                            "  mov.b32 %u0, " s ";\n  and.b32 %u1, %u0, 0x7fffffff;\n"
+                            "  setp.eq.u32 %p2, %u1, 0x7f800000;\n  mov.u32 " rk ", 1;\n  @!%p2 bra " lbl "_D;\n"
+                            "  shr.u32 %u2, %u0, 31;\n"
+                            "  setp.eq.u32 %p3, met, 0;\n  @!%p3 bra " lbl "_IP;\n"
+                            "  setp.ne.u32 %p4, %u2, 0;\n  selp.u32 " rk ", 0, 2, %p4;\n  bra " lbl "_D;\n"
+                            lbl "_IP:\n"
+                            "  setp.eq.u32 %p4, %u2, 0;\n  selp.u32 " rk ", 0, 2, %p4;\n"
+                            lbl "_D:\n"))))
+      (cat ".func (.reg .u32 res) dw_cand_better(.reg .f32 sa, .reg .u32 ia, .reg .f32 sb, .reg .u32 ib, .reg .u32 met)\n{\n"
+           "  .reg .pred %p<10>;\n"
+           "  .reg .u32 %ra, %rb, %u<4>;\n"
+           "  .reg .f32 %fa, %fb;\n"
+           (rank-code "sa" "ia" "%ra" "LR_A")
+           (rank-code "sb" "ib" "%rb" "LR_B")
+           "  setp.ne.u32 %p5, %ra, %rb;\n  @!%p5 bra LCB_EQ_R;\n"
+           "  setp.lt.u32 %p6, %ra, %rb;\n  selp.u32 res, 1, 0, %p6;\n  ret;\n"
+           "LCB_EQ_R:\n"
+           "  setp.eq.u32 %p5, %ra, 1;\n  @!%p5 bra LCB_ID;\n"
+           "  setp.eq.f32 %p6, sa, 0f00000000;\n  selp.f32 %fa, 0f00000000, sa, %p6;\n"
+           "  setp.eq.f32 %p6, sb, 0f00000000;\n  selp.f32 %fb, 0f00000000, sb, %p6;\n"
+           "  setp.ne.f32 %p7, %fa, %fb;\n  @!%p7 bra LCB_ID;\n"
+           "  setp.eq.u32 %p8, met, 0;\n  @!%p8 bra LCB_GT;\n"
+           "  setp.lt.f32 %p9, %fa, %fb;\n  selp.u32 res, 1, 0, %p9;\n  ret;\n"
+           "LCB_GT:\n"
+           "  setp.gt.f32 %p9, %fa, %fb;\n  selp.u32 res, 1, 0, %p9;\n  ret;\n"
+           "LCB_ID:\n"
+           "  setp.lt.u32 %p9, ia, ib;\n  selp.u32 res, 1, 0, %p9;\n  ret;\n}\n\n")))
+
+  ;; Exported Hillis-Steele 256-thread block exclusive scan helper.
+  (def dw-ptx-blk-excl-scan-256 () -> str (emit-blk-excl-scan-256))
+
+  ;; Emit one warp-level 64-bit shfl.sync.up inclusive-scan step for offset d.
+  (def- emit-wscan-step ((reg str) (d str)) -> str
+    (cat "    mov.b64 {%wlo, %whi}, " reg ";\n"
+         "    shfl.sync.up.b32 %ulo, %wlo, " d ", 0, 0xffffffff;\n"
+         "    shfl.sync.up.b32 %uhi, %whi, " d ", 0, 0xffffffff;\n"
+         "    mov.b64 %up, {%ulo, %uhi};\n"
+         "    setp.ge.u32 %wp0, %wl, " d ";\n"
+         "    @%wp0 add.u64 " reg ", " reg ", %up;\n"))
+
+  ;; Warp-shuffle 2-barrier 256-thread block exclusive scan on .shared .u64 s_buf[256].
+  ;; Input: %ltid, %v (u64). Output: %ex (u64), %tot (u64).
+  (def- emit-blk-excl-scan-256 () -> str
+    (cat "  {\n"
+         "    .reg .pred %wp0;\n"
+         "    .reg .u32 %wl, %ww, %wlo, %whi, %ulo, %uhi;\n"
+         "    .reg .u64 %inc, %up, %wb;\n"
+         "    and.b32 %wl, %ltid, 31;\n    shr.u32 %ww, %ltid, 5;\n    mov.u64 %inc, %v;\n"
+         (emit-wscan-step "%inc" "1")
+         (emit-wscan-step "%inc" "2")
+         (emit-wscan-step "%inc" "4")
+         (emit-wscan-step "%inc" "8")
+         (emit-wscan-step "%inc" "16")
+         "    setp.eq.u32 %wp0, %wl, 31;\n    @!%wp0 bra L_WS_B1;\n"
+         "    shl.b32 %so, %ww, 3;\n    mov.u64 %sm64, s_buf;\n    cvt.u64.u32 %smt64, %so;\n"
+         "    add.u64 %sm64, %sm64, %smt64;\n    st.shared.u64 [%sm64], %inc;\n"
+         "L_WS_B1:\n    bar.sync 0;\n"
+         "    setp.eq.u32 %wp0, %ww, 0;\n    @!%wp0 bra L_WS_B2;\n"
+         "    mov.u64 %wb, 0;\n    setp.lt.u32 %wp0, %wl, 8;\n    @!%wp0 bra L_WS_W0;\n"
+         "    shl.b32 %so, %wl, 3;\n    mov.u64 %sm64, s_buf;\n    cvt.u64.u32 %smt64, %so;\n"
+         "    add.u64 %sm64, %sm64, %smt64;\n    ld.shared.u64 %wb, [%sm64];\n"
+         "L_WS_W0:\n    mov.u64 %tv, %wb;\n"
+         (emit-wscan-step "%wb" "1")
+         (emit-wscan-step "%wb" "2")
+         (emit-wscan-step "%wb" "4")
+         "    setp.lt.u32 %wp0, %wl, 8;\n    @!%wp0 bra L_WS_W0T;\n"
+         "    sub.u64 %up, %wb, %tv;\n    add.u32 %t0, %wl, 8;\n    shl.b32 %so, %t0, 3;\n"
+         "    mov.u64 %sm64, s_buf;\n    cvt.u64.u32 %smt64, %so;\n    add.u64 %sm64, %sm64, %smt64;\n"
+         "    st.shared.u64 [%sm64], %up;\n"
+         "L_WS_W0T:\n    setp.eq.u32 %wp0, %wl, 7;\n    @%wp0 st.shared.u64 [s_buf + 128], %wb;\n"
+         "L_WS_B2:\n    bar.sync 0;\n"
+         "    add.u32 %t0, %ww, 8;\n    shl.b32 %so, %t0, 3;\n"
+         "    mov.u64 %sm64, s_buf;\n    cvt.u64.u32 %smt64, %so;\n    add.u64 %sm64, %sm64, %smt64;\n"
+         "    ld.shared.u64 %wb, [%sm64];\n"
+         "    sub.u64 %ex, %inc, %v;\n    add.u64 %ex, %ex, %wb;\n"
+         "    ld.shared.u64 %tot, [s_buf + 128];\n"
+         "  }\n"))
+
+  ;; Emit PTX fragment for emit-wave-scan-local.
+  (def- emit-wave-scan-local () -> str
+    (cat ".visible .entry dw_wave_scan_local_kernel(\n"
+         "  .param .u64 p_in, .param .u64 p_out, .param .u64 p_base,\n"
+         "  .param .u64 p_n, .param .u32 p_mode, .param .u64 p_blk, .param .u32 p_w)\n{\n"
+         "  .shared .align 8 .u64 s_buf[256];\n"
+         "  .reg .pred %p<5>;\n  .reg .u64 %sm64, %smt64;\n  .reg .u32 %ltid, %bid, %mode, %w, %off, %so, %t0, %u0;\n"
+         "  .reg .u64 %in, %out, %base, %n, %blk, %idx, %v, %tv, %tot, %ex, %a;\n"
+         "  ld.param.u32 %w, [p_w];\n  setp.ne.u32 %p0, %w, 0;\n  @%p0 ret;\n"
+         "  ld.param.u64 %in, [p_in];\n  ld.param.u64 %out, [p_out];\n"
+         "  ld.param.u64 %base, [p_base];\n  ld.param.u64 %n, [p_n];\n"
+         "  ld.param.u32 %mode, [p_mode];\n  ld.param.u64 %blk, [p_blk];\n"
+         "  mov.u32 %ltid, %tid.x;\n  mov.u32 %bid, %ctaid.x;\n"
+         "  cvt.u64.u32 %idx, %bid;\n  shl.b64 %idx, %idx, 8;\n"
+         "  cvt.u64.u32 %a, %ltid;\n  add.u64 %idx, %idx, %a;\n  add.u64 %idx, %idx, %base;\n"
+         "  mov.u64 %v, 0;\n  setp.lt.u64 %p2, %idx, %n;\n  @!%p2 bra L_WSL_SC;\n"
+         "  setp.eq.u32 %p3, %mode, 0;\n  @!%p3 bra L_WSL_U32;\n"
+         "  shl.b64 %a, %idx, 3;\n  add.u64 %a, %in, %a;\n  ld.global.u64 %v, [%a];\n  bra L_WSL_SC;\n"
+         "L_WSL_U32:\n"
+         "  shl.b64 %a, %idx, 2;\n  add.u64 %a, %in, %a;\n  ld.global.u32 %u0, [%a];\n  cvt.u64.u32 %v, %u0;\n"
+         "L_WSL_SC:\n"
+         (emit-blk-excl-scan-256)
+         "  @!%p2 bra L_WSL_BLK;\n"
+         "  setp.eq.u32 %p3, %mode, 1;\n  @!%p3 bra L_WSL_ST64;\n"
+         "  shl.b64 %a, %idx, 2;\n  add.u64 %a, %out, %a;\n  cvt.u32.u64 %u0, %ex;\n  st.global.u32 [%a], %u0;\n  bra L_WSL_BLK;\n"
+         "L_WSL_ST64:\n"
+         "  shl.b64 %a, %idx, 3;\n  add.u64 %a, %out, %a;\n  st.global.u64 [%a], %ex;\n"
+         "L_WSL_BLK:\n"
+         "  setp.eq.u32 %p4, %ltid, 0;\n  @!%p4 ret;\n"
+         "  cvt.u64.u32 %a, %bid;\n  shl.b64 %a, %a, 3;\n  add.u64 %a, %blk, %a;\n  st.global.u64 [%a], %tot;\n  ret;\n}\n\n"))
+
+  ;; Emit PTX fragment for emit-wave-scan-blks.
+  (def- emit-wave-scan-blks () -> str
+    (cat ".visible .entry dw_wave_scan_blks_kernel(\n"
+         "  .param .u64 p_blk, .param .u32 p_nb, .param .u64 p_car,\n"
+         "  .param .u64 p_ft, .param .u32 p_last, .param .u32 p_w)\n{\n"
+         "  .shared .align 8 .u64 s_buf[256];\n  .shared .align 8 .u64 s_c0;\n"
+         "  .reg .pred %p<6>;\n  .reg .u64 %sm64, %smt64;\n  .reg .u32 %ltid, %nb, %last, %w, %off, %so, %t0;\n"
+         "  .reg .u64 %blk, %car, %ft, %v, %tv, %tot, %ex, %c0, %a;\n"
+         "  ld.param.u32 %w, [p_w];\n  setp.ne.u32 %p0, %w, 0;\n  @%p0 ret;\n"
+         "  ld.param.u64 %blk, [p_blk];\n  ld.param.u32 %nb, [p_nb];\n"
+         "  ld.param.u64 %car, [p_car];\n  ld.param.u64 %ft, [p_ft];\n  ld.param.u32 %last, [p_last];\n"
+         "  mov.u32 %ltid, %tid.x;\n"
+         "  setp.eq.u32 %p0, %ltid, 0;\n  @!%p0 bra L_WSB_LD;\n"
+         "  ld.global.u64 %c0, [%car];\n  st.shared.u64 [s_c0], %c0;\n"
+         "L_WSB_LD:\n"
+         "  mov.u64 %v, 0;\n  setp.lt.u32 %p2, %ltid, %nb;\n  @!%p2 bra L_WSB_SC;\n"
+         "  cvt.u64.u32 %a, %ltid;\n  shl.b64 %a, %a, 3;\n  add.u64 %a, %blk, %a;\n  ld.global.u64 %v, [%a];\n"
+         "L_WSB_SC:\n"
+         (emit-blk-excl-scan-256)
+         "  ld.shared.u64 %c0, [s_c0];\n"
+         "  @!%p2 bra L_WSB_CAR;\n"
+         "  add.u64 %ex, %c0, %ex;\n"
+         "  cvt.u64.u32 %a, %ltid;\n  shl.b64 %a, %a, 3;\n  add.u64 %a, %blk, %a;\n  st.global.u64 [%a], %ex;\n"
+         "L_WSB_CAR:\n"
+         "  bar.sync 0;\n"
+         "  setp.eq.u32 %p3, %ltid, 0;\n  @!%p3 ret;\n"
+         "  add.u64 %c0, %c0, %tot;\n  st.global.u64 [%car], %c0;\n"
+         "  setp.ne.u32 %p4, %last, 0;\n  setp.ne.u64 %p5, %ft, 0;\n  and.pred %p4, %p4, %p5;\n"
+         "  @%p4 st.global.u64 [%ft], %c0;\n  ret;\n}\n\n"))
+
+  ;; Emit PTX fragment for emit-wave-scan-add-and-cap.
+  (def- emit-wave-scan-add-and-cap () -> str
+    (cat ".visible .entry dw_wave_scan_add_kernel(\n"
+         "  .param .u64 p_out, .param .u64 p_out2, .param .u64 p_base,\n"
+         "  .param .u64 p_n, .param .u32 p_mode, .param .u64 p_blk, .param .u32 p_w)\n{\n"
+         "  .reg .pred %p<5>;\n  .reg .u32 %ltid, %bid, %mode, %w, %u0, %u1;\n"
+         "  .reg .u64 %out, %out2, %base, %n, %blk, %idx, %add, %a, %v;\n"
+         "  ld.param.u32 %w, [p_w];\n  setp.ne.u32 %p0, %w, 0;\n  @%p0 ret;\n"
+         "  ld.param.u64 %out, [p_out];\n  ld.param.u64 %out2, [p_out2];\n"
+         "  ld.param.u64 %base, [p_base];\n  ld.param.u64 %n, [p_n];\n"
+         "  ld.param.u32 %mode, [p_mode];\n  ld.param.u64 %blk, [p_blk];\n"
+         "  mov.u32 %ltid, %tid.x;\n  mov.u32 %bid, %ctaid.x;\n"
+         "  cvt.u64.u32 %idx, %bid;\n  shl.b64 %idx, %idx, 8;\n"
+         "  cvt.u64.u32 %a, %ltid;\n  add.u64 %idx, %idx, %a;\n  add.u64 %idx, %idx, %base;\n"
+         "  setp.ge.u64 %p1, %idx, %n;\n  @%p1 ret;\n"
+         "  cvt.u64.u32 %a, %bid;\n  shl.b64 %a, %a, 3;\n  add.u64 %a, %blk, %a;\n  ld.global.u64 %add, [%a];\n"
+         "  setp.eq.u32 %p2, %mode, 1;\n  @!%p2 bra L_WSA_64;\n"
+         "  shl.b64 %a, %idx, 2;\n  add.u64 %v, %out, %a;\n  ld.global.u32 %u0, [%v];\n"
+         "  cvt.u32.u64 %u1, %add;\n  add.u32 %u0, %u0, %u1;\n  st.global.u32 [%v], %u0;\n"
+         "  setp.ne.u64 %p3, %out2, 0;\n  @!%p3 ret;\n"
+         "  add.u64 %v, %out2, %a;\n  st.global.u32 [%v], %u0;\n  ret;\n"
+         "L_WSA_64:\n"
+         "  shl.b64 %a, %idx, 3;\n  add.u64 %v, %out, %a;\n  ld.global.u64 %a, [%v];\n"
+         "  add.u64 %a, %a, %add;\n  st.global.u64 [%v], %a;\n  ret;\n}\n\n"
+         ".visible .entry dw_scan_cap_check_kernel(\n"
+         "  .param .u64 p_tot, .param .u64 p_cap, .param .u64 p_ctrl, .param .u32 p_w)\n{\n"
+         "  .reg .pred %p<4>;\n  .reg .u32 %w, %t0, %t1;\n  .reg .u64 %tp, %cap, %ctrl, %tot;\n"
+         "  ld.param.u32 %w, [p_w];\n  setp.ne.u32 %p0, %w, 0;\n  @%p0 ret;\n"
+         "  mov.u32 %t0, %ctaid.x;\n  mov.u32 %t1, %tid.x;\n  or.b32 %t0, %t0, %t1;\n"
+         "  setp.ne.u32 %p1, %t0, 0;\n  @%p1 ret;\n"
+         "  ld.param.u64 %tp, [p_tot];\n  ld.param.u64 %cap, [p_cap];\n  ld.param.u64 %ctrl, [p_ctrl];\n"
+         "  ld.global.u64 %tot, [%tp];\n"
+         "  setp.gt.u64 %p2, %tot, %cap;\n  @!%p2 ret;\n"
+         "  st.global.u64 [%ctrl + 8], %tot;\n  st.global.u32 [%ctrl + 4], 6;\n  ret;\n}\n\n"))
+
+  ;; Emit PTX fragment for emit-compute-vec-norms.
+  (def- emit-compute-vec-norms () -> str
+    (cat ".visible .entry dw_compute_vec_norms_kernel(\n"
+         "  .param .u64 p_v, .param .u64 p_sc, .param .u64 p_on, .param .u64 p_on2,\n"
+         "  .param .u32 p_nv, .param .u32 p_dim, .param .u32 p_dpad, .param .u32 p_dt, .param .u32 p_w)\n{\n"
+         "  .reg .pred %p<6>;\n  .reg .u32 %w, %ltid, %bid, %bdim, %row, %lane, %nv, %dim, %dpad, %dt, %i, %t<4>;\n"
+         "  .reg .u64 %v, %sc, %on, %on2, %base, %idx, %a;\n"
+         "  .reg .f32 %f<4>;\n  .reg .f64 %d<5>;\n"
+         "  ld.param.u32 %w, [p_w];\n  setp.ne.u32 %p0, %w, 0;\n  @%p0 ret;\n"
+         "  ld.param.u64 %v, [p_v];\n  ld.param.u64 %sc, [p_sc];\n"
+         "  ld.param.u64 %on, [p_on];\n  ld.param.u64 %on2, [p_on2];\n"
+         "  ld.param.u32 %nv, [p_nv];\n  ld.param.u32 %dim, [p_dim];\n"
+         "  ld.param.u32 %dpad, [p_dpad];\n  ld.param.u32 %dt, [p_dt];\n"
+         "  mov.u32 %ltid, %tid.x;\n  mov.u32 %bid, %ctaid.x;\n  mov.u32 %bdim, %ntid.x;\n"
+         "  shr.u32 %t0, %bdim, 5;\n  mul.lo.u32 %row, %bid, %t0;\n"
+         "  shr.u32 %t1, %ltid, 5;\n  add.u32 %row, %row, %t1;\n  and.b32 %lane, %ltid, 31;\n"
+         "  setp.ge.u32 %p1, %row, %nv;\n  @%p1 ret;\n"
+         "  mul.wide.u32 %base, %row, %dpad;\n"
+         "  setp.eq.u32 %p2, %dt, 5;\n  @!%p2 bra L_VN_Q;\n"
+         "  mov.f32 %f0, 0f00000000;\n  mov.u32 %i, %lane;\n"
+         "L_VN_F32:\n"
+         "  setp.lt.u32 %p3, %i, %dpad;\n  @!%p3 bra L_VN_F32_R;\n"
+         "  mov.f32 %f1, 0f00000000;\n  setp.lt.u32 %p4, %i, %dim;\n  @!%p4 bra L_VN_F32_M;\n"
+         "  cvt.u64.u32 %a, %i;\n  add.u64 %a, %base, %a;\n  shl.b64 %a, %a, 2;\n  add.u64 %a, %v, %a;\n"
+         "  ld.global.f32 %f1, [%a];\n"
+         "L_VN_F32_M:\n"
+         "  fma.rn.f32 %f0, %f1, %f1, %f0;\n  add.u32 %i, %i, 32;\n  bra L_VN_F32;\n"
+         "L_VN_F32_R:\n"
+         (dw-ptx-warp-sum-f32 "%f0" "%f2")
+         "  setp.eq.u32 %p5, %lane, 0;\n  @!%p5 ret;\n"
+         "  sqrt.rn.f32 %f1, %f0;\n  cvt.f64.f32 %d0, %f0;\n"
+         "  cvt.u64.u32 %a, %row;\n  shl.b64 %idx, %a, 2;\n  add.u64 %idx, %on, %idx;\n  st.global.f32 [%idx], %f1;\n"
+         "  shl.b64 %idx, %a, 3;\n  add.u64 %idx, %on2, %idx;\n  st.global.f64 [%idx], %d0;\n  ret;\n"
+         "L_VN_Q:\n"
+         "  cvt.u64.u32 %a, %row;\n  shl.b64 %a, %a, 2;\n  add.u64 %a, %sc, %a;\n  ld.global.f32 %f3, [%a];\n"
+         "  cvt.f64.f32 %d1, %f3;\n  mov.f64 %d0, 0d0000000000000000;\n  mov.u32 %i, %lane;\n"
+         "L_VN_QL:\n"
+         "  setp.lt.u32 %p3, %i, %dim;\n  @!%p3 bra L_VN_QR;\n"
+         "  cvt.u64.u32 %idx, %i;\n  add.u64 %idx, %base, %idx;\n"
+         "  call (%f1), dw_load_vec_elem_f32, (%v, %idx, %dt);\n"
+         "  cvt.f64.f32 %d2, %f1;\n  mul.rn.f64 %d2, %d1, %d2;\n"
+         "  fma.rn.f64 %d0, %d2, %d2, %d0;\n  add.u32 %i, %i, 32;\n  bra L_VN_QL;\n"
+         "L_VN_QR:\n"
+         (dw-ptx-warp-sum-f64 "%d0" "%d3" "%t0" "%t1" "%t2" "%t3")
+         "  setp.eq.u32 %p5, %lane, 0;\n  @!%p5 ret;\n"
+         "  sqrt.rn.f64 %d4, %d0;\n  cvt.rn.f32.f64 %f1, %d4;\n"
+         "  cvt.u64.u32 %a, %row;\n  shl.b64 %idx, %a, 2;\n  add.u64 %idx, %on, %idx;\n  st.global.f32 [%idx], %f1;\n"
+         "  shl.b64 %idx, %a, 3;\n  add.u64 %idx, %on2, %idx;\n  st.global.f64 [%idx], %d0;\n  ret;\n}\n\n"))
+
+  ;; Emit PTX fragment for dw-ptx-core-kernels.
+  (def dw-ptx-core-kernels () -> str
+    (cat (emit-wave-scan-local)
+         (emit-wave-scan-blks)
+         (emit-wave-scan-add-and-cap)
+         (emit-compute-vec-norms))))
