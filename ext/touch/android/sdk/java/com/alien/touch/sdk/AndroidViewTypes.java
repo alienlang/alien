@@ -214,17 +214,6 @@ final class AndroidViewTypes {
             }
         }
 
-        /**
-         * Quantize scroll speed into coarse overscan buckets (am_layout.c adds |vel|/256 rows):
-         * 0 rows below 1800 px/s (keeps 120 Hz intra-window fast path active),
-         * +1 row at 1800..3600 px/s, +2 rows at >= 3600 px/s.
-         * Uses unsigned 64-bit quotient/remainder math in Typed Alien-S so every long
-         * (signedDyPx, dtMs) pair is exact with zero overflow (including Long.MIN_VALUE / MAX_VALUE).
-         */
-        static int quantizeScrollVelocityQ4(long signedDyPx, long dtMs) {
-            return TextMeasureCache.scrollVelQ4(signedDyPx, dtMs);
-        }
-
         @Override
         protected void onScrollChanged(int l, int t, int oldl, int oldt) {
             super.onScrollChanged(l, t, oldl, oldt);
@@ -235,7 +224,8 @@ final class AndroidViewTypes {
             }
             hasPendingPhysicalScroll = false;
             long nowNs = System.nanoTime();
-            /* dtMs = max(1, dtNs / 1e6) for positive dtNs, then the unsigned-safe bucket quantizer. */
+            /* Overscan velocity bucket (0 below 1800 px/s, +1 row at 1800..3600, +2 above) from dtMs =
+             * max(1, dtNs / 1e6), quantized with unsigned-safe 64-bit math in Typed Alien-S. */
             int velocityQ4 = hasLastScrollTime
                 ? (int) TextMeasureCache.scalarPlan(6, (long) t - (long) lastScrollY, nowNs - lastScrollTimeNs, 0f) : 0;
             lastScrollY = t;
@@ -441,34 +431,29 @@ final class AndroidViewTypes {
         return defStyle;
     }
 
-    static void applyTypoSize(TextView tv, long[] typo, int sizeQ4, float scaledDensity) {
-        if (TextMeasureCache.poolTypoOp(typo, 11, 0, sizeQ4, Float.floatToRawIntBits(scaledDensity)) != 0) {
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(sizeQ4, scaledDensity));
+    /**
+     * Single typography write path for TextView nodes: op 11=size q4, 12=color, 13=weight, 14=max lines,
+     * 15=gravity. Pooled views dedup against their applied style in Typed Alien-S (am_sdk_s_pool_typo_op);
+     * other TextViews skip only a color already applied as a single non-stateful list.
+     */
+    static void applyTypo(View v, int op, int value, float scaledDensity) {
+        if (!(v instanceof TextView)) return;
+        TextView tv = (TextView) v;
+        long[] typo = (v instanceof PooledTextView) ? ((PooledTextView) v).typo
+            : ((v instanceof PooledButton) ? ((PooledButton) v).typo : null);
+        if (typo != null) {
+            int extra = (op == 11) ? Float.floatToRawIntBits(scaledDensity)
+                : ((op == 12 && v instanceof PooledButton) ? 1 : 0);
+            if (TextMeasureCache.poolTypoOp(typo, op, 0, value, extra) == 0) return;
+        } else if (op == 12) {
+            ColorStateList cur = tv.getTextColors();
+            if (cur != null && !cur.isStateful() && cur.getDefaultColor() == value) return;
         }
-    }
-
-    static void applyTypoColor(TextView tv, long[] typo, int argb, int isButton) {
-        if (TextMeasureCache.poolTypoOp(typo, 12, 0, argb, isButton) != 0) {
-            tv.setTextColor(argb);
-        }
-    }
-
-    static void applyTypoWeight(TextView tv, long[] typo, int style) {
-        if (TextMeasureCache.poolTypoOp(typo, 13, 0, style, 0) != 0) {
-            tv.setTypeface(null, style);
-        }
-    }
-
-    static void applyTypoMaxLines(TextView tv, long[] typo, int lines) {
-        if (TextMeasureCache.poolTypoOp(typo, 14, 0, lines, 0) != 0) {
-            tv.setMaxLines(lines);
-        }
-    }
-
-    static void applyTypoGravity(TextView tv, long[] typo, int nextGravity) {
-        if (TextMeasureCache.poolTypoOp(typo, 15, 0, nextGravity, 0) != 0) {
-            tv.setGravity(nextGravity);
-        }
+        if (op == 11) tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(value, scaledDensity));
+        else if (op == 12) tv.setTextColor(value);
+        else if (op == 13) tv.setTypeface(null, value);
+        else if (op == 14) tv.setMaxLines(value);
+        else if (op == 15) tv.setGravity(value);
     }
 
     static void resetPooledTypo(TextView tv, long[] typo, Typeface defaultTypeface, ColorStateList defaultColors,
@@ -525,30 +510,6 @@ final class AndroidViewTypes {
             initTypoState(this, typo, defaultGravity);
         }
 
-        void applyText(String next) {
-            applyTextDeduplicated(this, next);
-        }
-
-        void applySize(int sizeQ4, float scaledDensity) {
-            applyTypoSize(this, typo, sizeQ4, scaledDensity);
-        }
-
-        void applyColor(int argb) {
-            applyTypoColor(this, typo, argb, 0);
-        }
-
-        void applyWeight(int style) {
-            applyTypoWeight(this, typo, style);
-        }
-
-        void applyMaxLines(int lines) {
-            applyTypoMaxLines(this, typo, lines);
-        }
-
-        void applyGravity(int gravity) {
-            applyTypoGravity(this, typo, gravity);
-        }
-
         void resetText() {
             resetPooledTypo(this, typo, defaultTypeface, null,
                 defaultMaxLines, defaultMaxHeight, defaultGravity, false);
@@ -590,30 +551,6 @@ final class AndroidViewTypes {
             initTypoState(this, typo, Gravity.CENTER);
         }
 
-        void applyText(String next) {
-            applyTextDeduplicated(this, next);
-        }
-
-        void applySize(int sizeQ4, float scaledDensity) {
-            applyTypoSize(this, typo, sizeQ4, scaledDensity);
-        }
-
-        void applyColor(int argb) {
-            applyTypoColor(this, typo, argb, 1);
-        }
-
-        void applyWeight(int style) {
-            applyTypoWeight(this, typo, style);
-        }
-
-        void applyMaxLines(int lines) {
-            applyTypoMaxLines(this, typo, lines);
-        }
-
-        void applyGravity(int gravity) {
-            applyTypoGravity(this, typo, gravity);
-        }
-
         void resetDefaultColor() {
             if ((typo[9] & 1L) != 0L || getTextColors() != defaultColors) {
                 setTextColor(defaultColors);
@@ -629,14 +566,6 @@ final class AndroidViewTypes {
 
     static float fontQ4ToPx(int fontSizeQ4, float scaledDensity) {
         return (fontSizeQ4 / 16.0f) * scaledDensity;
-    }
-
-    static int rgbaToArgb(int rgba) {
-        return (int) TextMeasureCache.colorMathOp(0, rgba, 0);
-    }
-
-    static boolean argbIsDark(int argb) {
-        return TextMeasureCache.colorMathOp(1, argb, 0) != 0L;
     }
 
     /** Single-line LTR fast-measure gate (ASCII + precomposed Latin-1/Ext-A/B + General Punctuation). */
@@ -833,7 +762,7 @@ final class AndroidViewTypes {
         PooledTextView obtainTextView(Context context, int defaultFontSizeQ4, float scaledDensity) {
             PooledTextView tv = (PooledTextView) pop(P_TEXT);
             if (tv == null) tv = new PooledTextView(context);
-            tv.applySize(defaultFontSizeQ4, scaledDensity);
+            applyTypo(tv, 11, defaultFontSizeQ4, scaledDensity);
             return tv;
         }
 
@@ -889,7 +818,7 @@ final class AndroidViewTypes {
         PooledButton obtainButton(Context context, int defaultFontSizeQ4, float scaledDensity) {
             PooledButton b = (PooledButton) pop(P_BTN);
             if (b == null) b = new PooledButton(context);
-            b.applySize(defaultFontSizeQ4, scaledDensity);
+            applyTypo(b, 11, defaultFontSizeQ4, scaledDensity);
             return b;
         }
 
