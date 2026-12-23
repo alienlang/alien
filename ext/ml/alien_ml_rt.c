@@ -4320,7 +4320,7 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
                 if (!rt_cuda_tbe_bwd_direct(st, sw, sa, sd, rt_lookup_handle(st, tr.h[3]), rt_lookup_handle(st, tr.h[4]),
                                             rt_lookup_handle(st, tr.h[5]), spsw, tr.iargs[0], tr.iargs[1], tr.iargs[2],
                                             lr_a.val.f64, eps_a.val.f64, wd_a.val.f64, (int)tr.iargs[3], tr.iargs[4] != 0,
-                                            sr_mode, &out_w_h, &out_acc_h, E_BUF)) {
+                                            sr_mode, tr.sr_seed, tr.sr_step, &out_w_h, &out_acc_h, E_BUF)) {
                     return R_ERR(st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
                 }
             } else {

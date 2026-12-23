@@ -1,0 +1,160 @@
+;;; ext/ml/kernels/mock_libcuda_tbe_sr.aln -- Zero-boxing Philox-4x32-10 BF16/FP16
+;;; stochastic rounding & RowWiseAdagrad update loop for ext/ml/kernels/mock_libcuda_fs.aln.
+;;; Matches w7_tbe_philox4x32_10, w7ta_f32_to_bf16_sr, and w7_tbe_f32_to_f16_sr bit-for-bit.
+
+(module mock_libcuda_tbe_sr
+  (export tbe-sr-pack-u16 tbe-ada-upd-loop)
+
+  ;; Exact IEEE-754 binary32 ops via inline f32-round (no FMA contraction).
+  (def- f32+ ((a f64) (b f64)) -> f64 (f32-round (f64+ a b)))
+  (def- f32- ((a f64) (b f64)) -> f64 (f32-round (f64- a b)))
+  (def- f32* ((a f64) (b f64)) -> f64 (f32-round (f64* a b)))
+  (def- f32-div ((a f64) (b f64)) -> f64 (f32-round (f64/ a b)))
+
+  ;; Converts bfloat16 u16 bits to binary32 (as f64).
+  (def- bf16->f32 ((h i64)) -> f64 (f32-bits->f64 (fxshl (fxand h 65535) 16)))
+
+  ;; Converts raw binary32 u32 bits to bfloat16 u16 bits with RNE (preserving sNaN payloads).
+  (def- f32->bf16 ((x f64)) -> i64
+    (let ((u (f64->f32-bits x)))
+      (if (fx> (fxand u 2147483647) 2139095040)
+        (fxand (fxor (fxshr u 16) 64) 65535)
+        (fxand (fxshr (fx+ (fx+ u 32767) (fxand (fxshr u 16) 1)) 16) 65535))))
+
+  ;; Normalizes a non-zero binary16 subnormal mantissa into binary32 bits.
+  (def- f16-subnorm ((s i64) (m i64) (sh i64)) -> i64
+    (if (not (fx= (fxand m 1024) 0))
+      (fxor s (fxor (fxshl (fx- 113 sh) 23) (fxshl (fxand m 1023) 13)))
+      (f16-subnorm s (fxshl m 1) (fx+ sh 1))))
+
+  ;; Converts binary16 u16 bits to binary32 (as f64).
+  (def- f16->f32 ((h i64)) -> f64
+    (let* ((s (fxshl (fxand h 32768) 16))
+           (e (fxand (fxshr h 10) 31))
+           (m (fxand h 1023)))
+      (f32-bits->f64
+        (cond
+          ((fx= e 0) (if (fx= m 0) s (f16-subnorm s m 0)))
+          ((fx= e 31) (fxor s (fxor 2139095040 (fxshl m 13))))
+          (t (fxor s (fxor (fxshl (fx+ e 112) 23) (fxshl m 13))))))))
+
+  ;; Converts binary32 (as f64) to binary16 u16 bits with RNE.
+  (def- f32->f16 ((x f64)) -> i64
+    (let* ((u (f64->f32-bits x))
+           (s (fxand (fxshr u 16) 32768))
+           (a (fxand u 2147483647)))
+      (cond
+        ((fx> a 2139095040) (fxor s 32256))
+        ((fx>= a 1199566848) (fxor s 31744))
+        ((fx< a 855638017) s)
+        (t
+         (let ((e (fx- (fxshr a 23) 127))
+               (m (fxor (fxand a 8388607) 8388608)))
+           (if (fx< e -14)
+             (let* ((sh (fx- -1 e))
+                    (q0 (fxshr m sh))
+                    (rem (fxand m (fx- (fxshl 1 sh) 1)))
+                    (half (fxshl 1 (fx- sh 1)))
+                    (q (if (or (fx> rem half) (and (fx= rem half) (not (fx= (fxand q0 1) 0))))
+                         (fx+ q0 1) q0)))
+               (fxor s (fxand q 65535)))
+             (let* ((q0 (fxshr m 13))
+                    (rem (fxand m 8191))
+                    (q (if (or (fx> rem 4096) (and (fx= rem 4096) (not (fx= (fxand q0 1) 0))))
+                         (fx+ q0 1) q0))
+                    (hv (fx+ (fxshl (fx+ e 15) 10) (fx- q 1024))))
+               (fxor s (fxand hv 65535)))))))))
+
+  ;; Loads weight element idx from table w with dtype wdt (0=f32, 1=bf16, 2=f16).
+  (def- load-w ((w int) (wdt i64) (idx i64)) -> f64 !ffi
+    (cond
+      ((fx= wdt 0) (ffi-read-f32 w (fxshl idx 2)))
+      ((fx= wdt 1) (bf16->f32 (ffi-read-u16 w (fxshl idx 1))))
+      (t (f16->f32 (ffi-read-u16 w (fxshl idx 1))))))
+
+  ;; Exact 10-round Philox-4x32-10 PRNG via 16-bit limb multiply (zero 61-bit fixnum overflow).
+  (def- tbe-philox-lane ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (k0 i64) (k1 i64) (rd i64) (sub i64)) -> i64
+    (if (fx>= rd 10)
+      (cond ((fx= sub 0) c0) ((fx= sub 1) c1) ((fx= sub 2) c2) (t c3))
+      (let* ((a0 (fxand c0 65535))
+             (a1 (fxand (fxshr c0 16) 65535))
+             (p00 (fx* 8019 a0))
+             (p01 (fx+ (fx+ (fx* 8019 a1) (fx* 53841 a0)) (fxshr p00 16)))
+             (lo0 (fxor (fxand p00 65535) (fxshl (fxand p01 65535) 16)))
+             (hi0 (fxand (fx+ (fx* 53841 a1) (fxshr p01 16)) 4294967295))
+             (b0 (fxand c2 65535))
+             (b1 (fxand (fxshr c2 16) 65535))
+             (p10 (fx* 36183 b0))
+             (p11 (fx+ (fx+ (fx* 36183 b1) (fx* 52638 b0)) (fxshr p10 16)))
+             (lo1 (fxor (fxand p10 65535) (fxshl (fxand p11 65535) 16)))
+             (hi1 (fxand (fx+ (fx* 52638 b1) (fxshr p11 16)) 4294967295)))
+        (tbe-philox-lane (fxand (fxxor (fxxor hi1 c1) k0) 4294967295) lo1
+                         (fxand (fxxor (fxxor hi0 c3) k1) 4294967295) lo0
+                         (fxand (fx+ k0 2654435769) 4294967295)
+                         (fxand (fx+ k1 3144134277) 4294967295)
+                         (fx+ rd 1) sub))))
+
+  ;; Bit-exact f32 -> bf16/f16 stochastic rounding matching w7ta_f32_to_bf16_sr & w7_tbe_f32_to_f16_sr.
+  (def tbe-sr-pack-u16 ((val f64) (wdt i64) (row-lo i64) (row-hi i64) (col i64) (k0 i64) (k1 i64)) -> i64
+    (let* ((u (fxand (f64->f32-bits val) 4294967295))
+           (a (fxand u 2147483647))
+           (tag (if (fx= wdt 1) 1397899846 1397900849))
+           (rnd (tbe-philox-lane (fxand (fxshr col 2) 4294967295)
+                                 (fxand row-lo 4294967295)
+                                 (fxand row-hi 4294967295)
+                                 tag
+                                 (fxand k0 4294967295)
+                                 (fxand k1 4294967295)
+                                 0 (fxand col 3))))
+      (if (fx= wdt 1)
+        (if (fx>= a 2139095040)
+          (if (fx> a 2139095040)
+            32704
+            (fxand (fxshr u 16) 65535))
+          (fxand (fxshr (fx+ u (fxand rnd 65535)) 16) 65535))
+        (let ((s16 (fxand (fxshr u 16) 32768)))
+          (cond
+            ((fx>= a 2139095040)
+             (if (fx= a 2139095040)
+               (fxor s16 31744)
+               32256))
+            ((fx= a 0) s16)
+            ((fx>= a 1199570944) (fxor s16 31744))
+            ((fx>= a 947912704)
+             (let* ((rn (fx+ a (fxand rnd 8191)))
+                    (e32 (fxand (fxshr rn 23) 255)))
+               (if (fx>= e32 143)
+                 (fxor s16 31744)
+                 (fxor s16 (fxor (fxshl (fx- e32 112) 10) (fxand (fxshr rn 13) 1023))))))
+            (t
+             (let ((exp (fxshr a 23)) (r24 (fxshr rnd 8)))
+               (if (fx= exp 0)
+                 (fxor s16 (if (fx= r24 0) 1 0))
+                 (let ((sig (fxor 8388608 (fxand a 8388607)))
+                       (sh (fx- 126 exp)))
+                   (cond
+                     ((fx<= sh 24)
+                      (let* ((q0 (fxshr sig sh))
+                             (rem (fxand sig (fx- (fxshl 1 sh) 1))))
+                        (fxor s16 (if (fx> (fxshl rem (fx- 24 sh)) r24) (fx+ q0 1) q0))))
+                     ((fx<= sh 47)
+                      (fxor s16 (if (fx> sig (fxshl r24 (fx- sh 24))) 1 0)))
+                     (t (fxor s16 (if (fx= r24 0) 1 0)))))))))))))
+
+  ;; Weight update loop for pr_tbe_adagrad[_sr] (stores f32, bf16, or f16, with optional Philox SR).
+  (def tbe-ada-upd-loop ((w int) (grads int) (wdt i64) (wb i64) (gb i64) (d-dim i64)
+                         (lr f64) (wd f64) (denom f64) (step f64) (slow bool)
+                         (sr-on bool) (row-lo i64) (row-hi i64) (sr-k0 i64) (sr-k1 i64) (j i64)) -> i64 !ffi
+    (if (fx>= j d-dim)
+      0
+      (let* ((wi (fx+ wb j))
+             (wv (load-w w wdt wi))
+             (gj (ffi-read-f32 grads (fxshl (fx+ gb j) 2)))
+             (ge (if (f64= wd 0.0) gj (f32+ gj (f32* wd wv))))
+             (nw (if slow (f32- wv (f32* lr (f32-div ge denom))) (f32- wv (f32* ge step)))))
+        (cond
+          ((fx= wdt 0) (ffi-write-f32 w (fxshl wi 2) nw))
+          (sr-on (ffi-write-u16 w (fxshl wi 1) (tbe-sr-pack-u16 nw wdt row-lo row-hi j sr-k0 sr-k1)))
+          ((fx= wdt 1) (ffi-write-u16 w (fxshl wi 1) (f32->bf16 nw)))
+          (t (ffi-write-u16 w (fxshl wi 1) (f32->f16 nw))))
+        (tbe-ada-upd-loop w grads wdt wb gb d-dim lr wd denom step slow sr-on row-lo row-hi sr-k0 sr-k1 (fx+ j 1))))))
