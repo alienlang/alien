@@ -9,14 +9,5 @@ static inline uint64_t ampk_mul48(uint64_t a, uint64_t b) {
     if (a != 0 && b > (AMPK_VALUE_LIMIT - 1) / a) return UINT64_MAX;
     return a * b;
 }
-static inline int ampk_block_geometry(uint32_t dt, uint32_t *elems, uint32_t *bytes) {
-    switch (dt) {
-        case AMPK_DT_F32: *elems = 1; *bytes = 4; return 1; case AMPK_DT_F16: *elems = 1; *bytes = 2; return 1;
-        case AMPK_DT_Q4_0: *elems = 32; *bytes = 18; return 1;
-        case AMPK_DT_Q8_0: *elems = 32; *bytes = 34; return 1;
-        case AMPK_DT_Q4_K: *elems = 256; *bytes = 144; return 1;
-        case AMPK_DT_Q6_K: *elems = 256; *bytes = 210; return 1;
-        default: return 0;
-    }
-}
+int64_t ampk_view_check(const uint8_t *e_base, int64_t e_len, const uint8_t *v_base, int64_t v_len);
 #endif /* AMPK_INTERNAL_H */
