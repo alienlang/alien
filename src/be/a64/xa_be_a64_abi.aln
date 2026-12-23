@@ -1235,7 +1235,10 @@
               ((equal opstr "l.sys")
                (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(2 nil nil nil 0) 0 0 nil nil))
                      (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil nil))))
-                 (xa-air-ra-mk-minst opstr uses defs '("x0" "x1" "x2" "x3" "x4" "x5" "x8") 0)))
+                 (xa-air-ra-mk-minst opstr uses defs
+                   (if (equal (xa-fs-inst-syscall-abi ins) "a64-svc0")
+                     '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15" "x16" "x17" "x18" "flags")
+                     '("x0" "x1" "x2" "x3" "x4" "x5" "x8" "flags")) 0)))
               (t (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) (xa-be-a64-mir-plain-defs def-vids vrep-m) nil 0))))
            (109
             (if (or (equal opstr "l.memcpy") (equal opstr "l.memset"))

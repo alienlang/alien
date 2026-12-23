@@ -2281,10 +2281,37 @@
       (error (cat "Alien-S: reserved leaf name " nm))
       nm)))
 
+;; Resolve the sole raw syscall ABI permitted by a target, with no fallback to host conventions.
+(def xa-fs-syscall-abi-for-target (td)
+  (let ((name (if (pairp td) (xa-tgt-name td) nil)))
+    (cond
+      ((equal name "aarch64-none") "a64-svc0")
+      ((equal name "x86-64-none") "x64-syscall0")
+      ((or (equal name "x86-64-linux") (equal name "aarch64-linux")
+           (equal name "x86-64-linux-android") (equal name "aarch64-linux-android")) "linux-syscall")
+      (t nil))))
+
+;; Return the driver-authorized ABI only when the flag is set on a supported target.
+(def xa-fs-validate-allow-syscall (allow-sys td)
+  (if (null allow-sys) nil
+    (or (xa-fs-syscall-abi-for-target td)
+        (error "freestanding: --allow-syscall requires a supported Linux or ELF64 *-none target"))))
+
+;; The AIR attribute selects the ABI; it cannot authorize the instruction.
+(def xa-fs-inst-syscall-abi (ins)
+  (let ((a (xa-air-v-get-attr (xa-air-inst-attrs ins) "sys-abi")))
+    (if (pairp a) (cdr a) nil)))
+
+;; Numeric l.sys must have the driver-selected ABI even at the backend boundary.
+(def xa-fs-check-syscall-target (ins td)
+  (let ((abi (xa-fs-inst-syscall-abi ins)))
+    (if (and abi (equal abi (xa-fs-syscall-abi-for-target td))) t
+      (error "freestanding: raw l.sys ABI does not match the target"))))
+
 ;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, volatile wipe, or atomic synchronization.
 (def- xa-air-rt-s-io-op-p (op)
   (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq) (eq op 'secure-wipe!)
-      (eq op 'mmio-load-u8) (eq op 'mmio-load-u16)
+      (xa-air-rt-s-syscall-op-p op) (eq op 'mmio-load-u8) (eq op 'mmio-load-u16)
       (eq op 'mmio-load-u32) (eq op 'mmio-load-u64) (eq op 'mmio-put-u8!) (eq op 'mmio-put-u16!)
       (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!) (eq op 'atomic-load-acq-u64) (eq op 'atomic-store-rel-u64!)
       (eq op 'atomic-cas-u64!) (eq op 'atomic-xadd-u64!) (eq op 'atomic-load-acq-u32) (eq op 'atomic-store-rel-u32!)

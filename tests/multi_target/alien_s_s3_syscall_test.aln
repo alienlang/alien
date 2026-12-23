@@ -1,0 +1,1325 @@
+#!/usr/bin/env alien-run
+;;; Verify the Linux and bare-metal scalar syscall ABIs on native x86-64 and QEMU AArch64.
+
+(import elf_checked :as elf)
+(import sh :as sh)
+(import str :as s)
+
+;; Substitute architecture-specific syscall numbers without interpreting the source.
+(def- s3-number-source ((src str) (keys (list str)) (nums (list i64))) -> str
+  (if (null keys) src
+    (s3-number-source (s/replace-all src (car keys) (str (car nums))) (cdr keys) (cdr nums))))
+
+;; Generate a self-contained ELF entry with Linux syscall numbers for the chosen ABI.
+(def- s3-source ((a64 bool)) -> str
+  (let ((nums (if a64 '(172 113 222 63 56 68 67 80 57 98 64 215 93) '(39 228 9 0 257 18 17 5 3 202 1 11 60))))
+    (s3-number-source
+      (cat "(def s3_ptr ((nr u64) (fd u64) (buf (ptr u8 mut))) -> i64 (return (linux-syscall nr fd buf 4)))\n"
+        "(def- s3_pid () -> i64 (return (linux-syscall @0)))\n"
+        "(def s3_entry () -> i64\n"
+        "  (let* ((p0 i64 (call-leaf s3_pid)) (p1 i64 (linux-syscall @0)) (p2 i64 (linux-syscall @0))\n"
+        "         (p3 i64 (linux-syscall @0)) (p4 i64 (linux-syscall @0)) (p5 i64 (linux-syscall @0))\n"
+        "         (mem i64 (linux-syscall @2 0 4096 3 34 -1 0)) (pid i64 (linux-syscall @0)))\n"
+        "    (if (or (<= pid 0) (!= p0 pid) (!= p1 pid) (!= p2 pid) (!= p3 pid) (!= p4 pid) (!= p5 pid))\n"
+        "      (return (linux-syscall @c 1)))\n"
+        "    (if (<= mem 0) (return (linux-syscall @c 2)))\n"
+        "    (if (!= (linux-syscall @1 1 (+ mem 1024)) 0) (return (linux-syscall @c 3)))\n"
+        "    (if (<= (linux-syscall @3 0 mem 511) 0) (return (linux-syscall @c 4)))\n"
+        "    (if (!= (linux-syscall @4 -100 mem 0 0) -2) (return (linux-syscall @c 5)))\n"
+        "    (let ((fd i64 (linux-syscall @4 -100 mem 194 384)))\n"
+        "      (if (< fd 0) (return (linux-syscall @c 6)))\n"
+        "      (if (!= (linux-syscall @5 fd mem 4 7) 4) (return (linux-syscall @c 7)))\n"
+        "      (if (!= (linux-syscall @6 fd (+ mem 512) 4 7) 4) (return (linux-syscall @c 8)))\n"
+        "      (if (!= (linux-syscall @7 fd (+ mem 1536)) 0) (return (linux-syscall @c 9)))\n"
+        "      (if (!= (linux-syscall @8 fd) 0) (return (linux-syscall @c 10))))\n"
+        "    (if (!= (linux-syscall @9 (+ mem 2048) 1 1) 0) (return (linux-syscall @c 11)))\n"
+        "    (if (!= (linux-syscall @a 1 (+ mem 512) 4) 4) (return (linux-syscall @c 12)))\n"
+        "    (if (!= (linux-syscall @b mem 4096) 0) (return (linux-syscall @c 13)))\n"
+        "    (return (linux-syscall @c 0))))\n")
+      '("@0" "@1" "@2" "@3" "@4" "@5" "@6" "@7" "@8" "@9" "@a" "@b" "@c") nums)))
+
+;; Exercise the bare-metal projections using the Linux test host's overlapping register ABI.
+;; `brk` needs only x0 on AArch64, so x4/x5 do not need Linux-specific setup.
+(def- s3-bare-source ((a64 bool)) -> str
+  (let ((op (if a64 "a64-svc0" "x64-syscall0"))
+        (nums (if a64 '(172 214 63 56 68 67 64 93) '(39 12 0 257 18 17 1 60))))
+    (s3-number-source
+      (s/replace-all (cat
+        "(def- s3_pressure ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64\n"
+        "  (let* ((p0 i64 (@op @0 a b c d)) (p1 i64 (@op @0 b a d c)) (p2 i64 (@op @0 c d a b))\n"
+        "         (p3 i64 (@op @0 d c b a)) (p4 i64 (@op @0 e f a b)) (p5 i64 (@op @0 f e d c)))\n"
+        "    (return (+ (+ (+ p0 p1) (+ p2 p3)) (+ (+ p4 p5) (+ (+ (+ a b) (+ c d)) (+ e f)))))))\n"
+        "(def s3_entry () -> i64\n"
+        "  (let* ((sum i64 (call-leaf s3_pressure 1 2 3 4 5 6))\n"
+        "         (pid i64 (@op @0 0 0 0 0)) (mem i64 (@op @1 0 0 0 0)))\n"
+        "    (if (!= sum (+ (* pid 6) 21)) (return (@op @7 1 0 0 0)))\n"
+        "    (if (!= (@op @1 (+ mem 4096) 0 0 0) (+ mem 4096)) (return (@op @7 2 0 0 0)))\n"
+        "    (if (<= (@op @2 0 mem 511 0) 0) (return (@op @7 3 0 0 0)))\n"
+        "    (let ((fd i64 (@op @3 -100 mem 194 384)))\n"
+        "      (if (< fd 0) (return (@op @7 4 0 0 0)))\n"
+        "      (if (!= (@op @4 fd mem 4 7) 4) (return (@op @7 5 0 0 0)))\n"
+        "      (if (!= (@op @5 fd (+ mem 512) 4 7) 4) (return (@op @7 6 0 0 0))))\n"
+        "    (if (!= (@op @6 1 (+ mem 512) 4 0) 4) (return (@op @7 7 0 0 0)))\n"
+        (if a64 "    (return (@op @7 0 0 0 0))))\n" "    (return (@op @7 0))))\n")) "@op" op)
+      '("@0" "@1" "@2" "@3" "@4" "@5" "@6" "@7") nums)))
+
+;; Assert process success and return stdout for byte-precise checks.
+(def- s3-ok ((label str) (argv (list str)) (input str)) -> str (!io !exec)
+  (let ((r (sys-exec argv input)))
+    (if (fx= (at r 0) 0)
+      (progn (print (cat "[PASS] " label)) (at r 1))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Require the intended policy diagnostic, not an unrelated parser or I/O failure.
+(def- s3-fail ((label str) (needle str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (msg (cat (at r 1) (at r 2))))
+    (if (and (not (fx= (at r 0) 0)) (s/contains msg needle))
+      (progn (print (cat "[PASS] " label)) t)
+      (error (cat "[FAIL] " label ": expected rejection containing " needle ": " msg)))))
+
+;; Construct argv for the independent verifier, not the compiler's internal audit.
+(def- s3-irv ((mir str) (target str) (allow bool)) -> (list str)
+  (append (list "build/alien-ir-verify" "--air-file" mir "--strict-unpriv" "--target" target)
+    (if allow (list "--allow-syscall") nil)))
+
+;; Mutate one actual emitted MIR instruction or leaf attribute and verify fail-closed handling.
+(def- s3-mutant ((mir str) (target str) (tag str) (from str) (to str) (needle str)) -> bool (!fs !fs-ro !io !exec)
+  (let* ((mut (cat mir "." tag)) (orig (read-file mir)) (text (s/replace-all orig from to)))
+    (if (equal orig text) (error (cat "missing MIR mutation site: " from)) nil)
+    (write-file mut text)
+    (s3-fail tag needle (s3-irv mut target t))))
+
+;; Exercise dangerous instruction forms after first proving the unmodified dump passes.
+(def- s3-mir-negatives ((mir str) (target str) (a64 bool) (bare bool)) -> bool (!fs !fs-ro !io !exec)
+  (s3-ok (cat target " explicit independent opt-in") (s3-irv mir target t) "")
+  (s3-fail (cat target " plain strict rejects syscall") (if a64 "svc" "forbidden raw syscall") (s3-irv mir target nil))
+  (s3-fail (cat target " no explicit verifier target") "requires a supported Linux or ELF64 *-none --target"
+    (list "build/alien-ir-verify" "--air-file" mir "--strict-unpriv" "--allow-syscall"))
+  ;; Finding #4: cross-ABI mismatch and stripped (syscall-abi ...) metadata must fail closed.
+  (let* ((other-tgt (cond ((and a64 bare) "aarch64-linux") (a64 "aarch64-none") (bare "x86-64-linux") (t "x86-64-none")))
+         (abi-s (cond ((and a64 bare) "a64-svc0") (bare "x64-syscall0") (t "linux-syscall")))
+         (abi-tag (cat " (syscall-abi \"" abi-s "\")")))
+    (s3-fail (cat target " cross-ABI rejected under " other-tgt) "does not match requested --target" (s3-irv mir other-tgt t))
+    (s3-mutant mir target (cat target " stripped syscall-abi metadata") abi-tag "" "lacks required (syscall-abi ...)"))
+  (if a64
+    (progn
+      (s3-fail "Apple bare-metal MIR" "supported Linux" (s3-irv mir "aarch64-apple-none" t))
+      (s3-fail "Apple Darwin MIR" "supported Linux" (s3-irv mir "aarch64-apple-darwin" t))
+      (s3-fail "Apple iOS MIR" "supported Linux" (s3-irv mir "aarch64-apple-ios" t))
+      (s3-mutant mir target "svc #1" "(svc 0)" "(svc 1)" "only svc #0")
+      (s3-mutant mir target "AArch64 frame passed to svc" "(svc 0)" "(add-i 0 31 0) (svc 0)" "address passed to svc")
+      (s3-mutant mir target "x28 write with svc" "(svc 0)" "(mov-rr 28 0) (svc 0)" "no-TC")
+      (s3-live-mutants mir target t (if bare '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18) '(1 2 3 4 5 8)))
+      (s3-mutant mir target "explicit platform x18 write" "(svc 0)" "(svc 0) (movz 18 1 0)" "forbidden write to platform register x18"))
+    (progn
+      ;; Finding #3: omitting BOTH --strict-unpriv and --allow-syscall must still reject op 53 in x64-alien-s MIR.
+      (let ((need3 (if bare "requires --strict-unpriv" "requires --strict-unpriv --allow-syscall"))
+            (mut-noflag (cat mir ".noflag-rdi")))
+        (s3-fail (cat target " standalone without strict/allow rejects syscall") need3
+          (list "build/alien-ir-verify" "--air-file" mir "--target" target))
+        (write-file mut-noflag (s/replace-all (read-file mir) "(53)" "(53) (1 0 7)"))
+        (s3-fail (cat target " mutant without strict/allow rejects syscall") need3
+          (list "build/alien-ir-verify" "--air-file" mut-noflag "--target" target)))
+      (s3-fail "Wasm target MIR" "verify-wasm-fs" (s3-irv mir "wasm32-none" t))
+      (s3-fail "Win64 target MIR" "invalid --target" (s3-irv mir "x86-64-windows" t))
+      (s3-live-mutants mir target nil '(1 2 6 7 8 9 10 11))
+      (s3-mutant mir target "cmp uses clobbered rsi" "(53)" "(53) (10 6 0)" "read of syscall-clobbered GPR")
+      (s3-mutant mir target "test uses clobbered rsi and rdi" "(53)" "(53) (28 6 7)" "read of syscall-clobbered GPR")
+      (s3-mutant mir target "x86-64 frame passed to syscall" "(53)" "(14 7 4 0) (53)" "frame-derived address passed to syscall")
+      (s3-mutant mir target "x86-64 frame address in syscall number" "(53)" "(14 0 4 0) (53)" "frame-derived address passed to syscall")
+      (s3-mutant mir target "standalone setcc on dead destination" "(53)" "(53) (10 0 0) (140 \"e\" 1)" "read of syscall-clobbered GPR")
+      (s3-mutant mir target "standalone bsr then read dead dst" "(53)" "(53) (139 1 0) (1 0 1)" "read of syscall-clobbered GPR")
+      (s3-mutant mir target "bsr with dead source" "(53)" "(53) (139 1 6)" "read of syscall-clobbered GPR")
+      (s3-mutant mir target "bsr pair with dead cmove source" "(53)" "(53) (139 1 0) (76 \"e\" 1 2)" "read of syscall-clobbered GPR")
+      (s3-mutant mir target "gs write with syscall" "(53)" "(71 8 0) (53)" "no-TC")
+      ;; R2 Fix 1: unquoted symbol mode, unknown string mode, -O2, and hosted mode without --strict-unpriv --allow-syscall.
+      (s3-r2-mode-negatives mir target nil)))
+  (if a64 (s3-r2-mode-negatives mir target t) nil)
+  (let* ((label (cat (if a64 "" "xfn:") (if bare "s3_pressure" "s3_pid"))) (text (read-file mir))
+         (start (cat "(\"" label "\" ")) (pos (s/index-of text start))
+         (attr (if (< pos 0) -1 (s/index-of (sub text pos (len text)) " t\n("))))
+    (if (< attr 0) (error (cat target ": missing syscall function attributes"))
+      (let* ((head (sub text pos (+ pos attr))) (old (cat head " t\n(")))
+        (s3-mutant mir target (cat target " ISR MIR") old (cat head " isr\n(") (if a64 "svc" "forbidden raw syscall"))
+        (s3-mutant mir target (cat target " hw-isr MIR") old (cat head " hw-isr\n(") "function mode tag")))))
+
+;; Pin the entire ABI kill set except the physical return register, which receives a new scalar.
+(def- s3-live-mutants ((mir str) (target str) (a64 bool) (regs (list i64))) -> bool (!fs !fs-ro !io !exec)
+  (if (null regs) t
+    (let* ((r (str (car regs))) (trap (if a64 "(svc 0)" "(53)"))
+           (mov (if a64 (cat " (mov-rr 0 " r ")") (cat " (1 0 " r ")"))))
+      (s3-mutant mir target (cat target " live GPR " r " across syscall") trap (cat trap mov) "syscall-clobbered GPR")
+      (s3-live-mutants mir target a64 (cdr regs)))))
+
+;; Build verified code, link without libc, and execute on a host with the matching instruction set.
+(def- s3-opt ((dir str) (src str) (target str) (opt str) (runner (list str)) (live bool) (bare bool) (has-nm bool)) -> bool (!fs !fs-ro !io !exec)
+  (let* ((name (cat target " " opt))
+         (base (cat dir "/" target opt))
+         (obj (cat base ".o"))
+         (exe (cat base ".elf"))
+         (mir (cat base ".mir"))
+         (data (cat base ".file"))
+         (a64 (s/starts-with target "aarch64"))
+         (cmd (list "build/alien" "--target" target "--allow-syscall" "--verify-ir" opt "--file" src "--out-obj" obj "--emit-mir" mir)))
+    (s3-ok (cat name " --verify-ir")
+      (append cmd (if bare (list "--out-elf" exe "--entry" "s3_entry") '("--alien-s"))) "")
+    (if (and has-nm
+          (not (equal (s/trim (s3-ok (cat name " nm -u") (list "nm" "-u" obj) "")) "")))
+      (error (cat name " has an undefined symbol"))
+      nil)
+    (if live
+      (progn
+        (if bare nil (s3-ok (cat name " zero-libc link") (list "ld.lld" "-static" "-e" "s3_entry" "-o" exe obj) ""))
+        (if (sh/chmod "+x" exe) nil (error (cat "could not make executable: " exe)))
+        (let ((out (s3-ok (cat name (if bare " bare syscall projection, live values and pwrite ABI" " Linux getpid/clock/file/mmap/futex/ENOENT"))
+                    (append runner (list exe)) data)))
+          (if (equal out (sub data 0 4)) nil (error (cat name ": pread did not match pwrite"))))
+        (let ((bytes (read-file data)))
+          (if (and (fx= (len bytes) 11) (equal (sub bytes 7 11) (sub data 0 4))) nil
+            (error (cat name ": pwrite offset or file contents incorrect"))))) nil)
+    (if (equal opt "-O1") (s3-mir-negatives mir target a64 bare) t)))
+
+;; Check each disallowed platform against the same valid source and explicit opt-in.
+(def- s3-reject-targets ((bare (list str)) (targets (list str))) -> bool (!io !exec)
+  (if (null targets) t
+    (let ((target (car targets)))
+      (s3-fail (cat target " denies linux-syscall")
+        (cond ((equal target "x86-64-windows") "--alien-s is not supported")
+              ((or (equal target "x86-64-none") (equal target "aarch64-none")) "not permitted on this target")
+              (t "--allow-syscall"))
+        (append bare (list "--alien-s" "--allow-syscall" "--target" target)))
+      (s3-reject-targets bare (cdr targets)))))
+
+;; Pin the target, arity, number, and argument gates at source level.
+(def- s3-source-negatives ((dir str)) -> bool (!fs !io !exec)
+  (let* ((src (cat dir "/neg.aln")) (out (cat dir "/neg.o"))
+         (bare (list "build/alien" "--file" src "--out-obj" out)))
+    (write-file src "(def sys_leaf () -> i64 (return (linux-syscall 39)))\n")
+    (s3-fail "compile without opt-in" "--allow-syscall" (append bare '("--alien-s" "--target" "x86-64-linux")))
+    (s3-fail "compile without explicit target" "explicit --target" (append bare '("--alien-s" "--allow-syscall")))
+    (s3-reject-targets bare '("x86-64-none" "aarch64-none" "aarch64-apple-none" "aarch64-apple-darwin" "wasm32-none" "x86-64-windows"))
+    (s3-fail "Lean extraction rejects linux-syscall" "linux-syscall" (list "build/alien-lean" "--alien-s" "--file" src))
+    (let ((cmd (append bare '("--alien-s" "--target" "x86-64-linux" "--allow-syscall"))))
+      (write-file src "(def sys_leaf () -> i64 (attrs isr) (return (linux-syscall 39)))\n")
+      (s3-fail "ISR source" "isr" cmd)
+      (write-file src "(def sys_leaf () -> i64 (return (linux-syscall 39 1 2 3 4 5 6 7)))\n")
+      (s3-fail "too many arguments" "linux-syscall" cmd)
+      (write-file src "(def sys_leaf ((p (ptr u8))) -> i64 (return (linux-syscall p)))\n")
+      (s3-fail "pointer is not a syscall number" "pointer isn't a scalar" cmd)
+      (write-file src "(def sys_leaf ((s (slice u8))) -> i64 (return (linux-syscall 39 s)))\n")
+      (s3-fail "slice is not a syscall argument" "slice isn't a scalar" cmd))
+    (s3-bare-negatives src bare "a64-svc0" "172 0 0 0 0" "172 0 0 0" "aarch64-none" "aarch64-linux" "x86-64-none")
+    (s3-bare-negatives src bare "x64-syscall0" "39 0" "39" "x86-64-none" "x86-64-linux" "aarch64-none")))
+
+;; Check that the bare-metal projections cannot cross triples or opt out of the same authorization gates.
+(def- s3-bare-negatives ((src str) (cmd (list str)) (op str) (args str) (short str) (own str) (linux str) (other str)) -> bool (!fs !io !exec)
+  (let ((run (cat "(return (" op " " args "))")) (fn "(def sys_leaf () -> i64 ")
+        (on (append cmd (list "--allow-syscall" "--target" own))))
+    (write-file src (cat fn run ")\n"))
+    (s3-fail (cat op " no opt-in") "--allow-syscall" (append cmd (list "--target" own)))
+    (s3-fail (cat op " on Linux") "not permitted on this target" (append cmd (list "--alien-s" "--allow-syscall" "--target" linux)))
+    (s3-fail (cat op " cross-ISA") "not permitted on this target" (append cmd (list "--allow-syscall" "--target" other)))
+    (s3-fail (cat op " cannot be extracted") op (list "build/alien-lean" "--alien-s" "--file" src))
+    (write-file src (cat fn "(attrs isr) " run ")\n"))
+    (s3-fail (cat op " in ISR") "isr" on)
+    (write-file src (cat fn "(attrs hw-isr) " run ")\n"))
+    (s3-fail (cat op " in hw-isr") "hw-isr" on)
+    (write-file src (cat fn "(return (" op " " short ")))\n"))
+    (s3-fail (cat op " arity") "expects a number" on)))
+
+;; Run the two native ABIs under the same optimization matrix.
+(def- s3-run-opts ((dir str) (xs str) (as str) (qemu (? str)) (opts (list str)) (bare bool) (link bool) (has-nm bool) (is-x64-host bool)) -> bool (!fs !fs-ro !io !exec)
+  (if (null opts) t
+    (let ((live-x64 (and is-x64-host (or bare link)))
+          (live-a64 (and (stringp qemu) (or bare link))))
+      (s3-opt dir xs (if bare "x86-64-none" "x86-64-linux") (car opts) nil live-x64 bare has-nm)
+      (s3-opt dir as (if bare "aarch64-none" "aarch64-linux") (car opts) (if (stringp qemu) (list qemu) nil)
+        live-a64 bare has-nm)
+      (if bare (progn (if is-x64-host (s3-live-poison dir "x86-64-none" (car opts) nil nil) nil)
+        (if (stringp qemu) (s3-live-poison dir "aarch64-none" (car opts) (list qemu) t) nil))
+        (s3-x64-def-pairs dir (car opts)))
+      (s3-run-opts dir xs as qemu (cdr opts) bare link has-nm is-x64-host))))
+
+;; Confirm that each hosted Linux ABI accepts and verifies the same leaf forms.
+(def- s3-hosted ((dir str) (xs str) (as str) (targets (list str))) -> bool (!io !exec)
+  (if (null targets) t
+    (let ((target (car targets)))
+      (s3-ok (cat target " hosted opt-in")
+        (list "build/alien" "--alien-s" "--target" target "--allow-syscall" "--verify-ir"
+          "--file" (if (s/starts-with target "x86-64") xs as) "--out-obj" (cat dir "/hosted.o")) "")
+      (s3-hosted dir xs as (cdr targets)))))
+
+;; Forged AIR metadata grants neither compiler nor independent verifier authority.
+(def- s3-air-gate ((dir str)) -> bool (!fs !io !exec)
+  (let ((air (cat dir "/forged-raw-cap.air")))
+    (write-file air (cat "(air-module m (attrs privileged allow-raw-sys) "
+      "(func f () -> (i64) (block entry () (= (r i64) (l.sys (i 39) (i 0) (i 0) (i 0) (i 0) (i 0) (i 0)) "
+      "(attr sys-abi linux-syscall)) (ret r))))\n"))
+    (let ((out (s3-ok "invoke privileged AIR verifier" (list "build/alien-compiler" "--call" "xa-air-verify-str-priv" "--file-arg" air) "")))
+      (if (and (s/contains out "(nil ") (s/contains out "driver-authorized --allow-syscall"))
+        (print "[PASS] forged AIR metadata cannot authorize numeric l.sys")
+        (error (cat "[FAIL] AIR syscall capability: " out))))
+    (s3-fail "independent verifier requires MIR" "requires a standalone Typed Alien-S MIR dump" (s3-irv air "x86-64-linux" t))))
+
+;; A direct call must not launder a killed argument into a callee's implicit syscall input.
+(def- s3-call-gate ((dir str)) -> bool (!fs !fs-ro !io !exec)
+  (let* ((src (cat dir "/x64-interest.aln")) (mir (cat dir "/x64-interest.mir")) (target "x86-64-linux"))
+    (write-file src (cat "(def- inner ((a i64)) -> i64 (return (linux-syscall 39 a)))\n"
+      "(def probe () -> i64 (let ((before i64 (linux-syscall 39))) (return (+ before (call-leaf inner 9)))))\n"))
+    (s3-ok "syscall callee live-in" (list "build/alien" "-O1" "--alien-s" "--target" target "--allow-syscall" "--verify-ir"
+      "--file" src "--out-obj" (cat dir "/x64-interest.o") "--emit-mir" mir) "")
+    (s3-mutant mir target "call forwards clobbered rdi" "(4 7 9)\n" "" "call-clobbered register passed in rdi")))
+
+;; Moving a killed GPR to a different register bank is a read, not a redefinition.
+(def- s3-fp-gate ((dir str)) -> bool (!fs !io !exec)
+  (let* ((mir (cat dir "/a64-fp.mir"))
+         (prefix (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t "
+           "((lbl \"f\") (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) "))
+         (suffix (cat "(ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") "
+           "(tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"a64-svc0\"))\n"))
+         (cmd (append (s3-irv mir "aarch64-none" t) '("--allow-fp-simd"))))
+    (write-file mir (cat prefix "(movz 1 42 0) (fmov-dx 0 1) (fmov-xd 0 0) " suffix))
+    (s3-ok "AArch64 redefined GPR feeds FP" cmd "")
+    (write-file mir (cat prefix "(fmov-dx 0 1) (fmov-xd 0 0) " suffix))
+    (s3-fail "AArch64 syscall-clobbered GPR feeds FP" "read of syscall-clobbered GPR" cmd)
+    (write-file mir (cat prefix "(v-dup-gpr d2 0 1) " suffix))
+    (s3-fail "AArch64 syscall-clobbered GPR feeds SIMD" "read of syscall-clobbered GPR" cmd)))
+
+;; Complete in-block x86-64 defining pairs do not read the old destination value.
+(def- s3-x64-def-pairs ((dir str) (opt str)) -> bool (!fs !io !exec)
+  (let* ((base (cat dir "/x64-pairs" opt)) (src (cat base ".aln")))
+    (write-file src (cat
+      "(def cmp-result () -> i64 (let* ((r i64 (linux-syscall 39)) (v i64 (if (= r 0) 1 0))) (return v)))\n"
+      "(def scan-result ((a i64) (b i64) (c i64)) -> i64\n"
+      "  (let* ((r i64 (linux-syscall 39)) (z1 i64 (clz r)) (z2 i64 (ctz (+ r a)))\n"
+      "         (z3 i64 (clz (+ r b))) (z4 i64 (ctz (+ r c)))) (return (+ (+ z1 z2) (+ z3 z4)))))\n"))
+    (s3-ok (cat "x86-64 " opt " post-syscall boolean and bit scans")
+      (list "build/alien" opt "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--verify-ir" "--file" src "--out-obj" (cat base ".o")) "")
+    t))
+
+;; The bare SVC does not read a static address in x4 or propagate it into the next trap's x0 input.
+(def- s3-a64-static-x4 ((dir str)) -> bool (!fs !io !exec)
+  (let* ((base (cat dir "/a64-two-svc")) (src (cat base ".aln")) (mir (cat base ".mir")))
+    (write-file src "(def probe () -> i64 (let* ((a i64 (a64-svc0 172 0 0 0 0))) (return (a64-svc0 172 a 0 0 0))))\n")
+    (s3-ok "compile AArch64 SVC provenance fixture"
+      (list "build/alien" "--target" "aarch64-none" "--allow-syscall" "--file" src "--emit-mir" mir "--out-obj" (cat base ".o")) "")
+    (let* ((orig (read-file mir)) (tag "(lbl \"probe\")") (text (s/replace-all orig tag (cat tag " (adr-lbl 4 \"probe\")"))))
+      (if (equal text orig) (error "could not inject static pointer into SVC fixture") (write-file mir text)))
+    (s3-ok "bare SVC ignores static address in x4 and returns an untainted x0" (s3-irv mir "aarch64-none" t) "")
+    (s3-ok "AArch64 bare triple alias authorizes independent MIR verification" (s3-irv mir "arm64-none" t) "")
+    (s3-fail "bare SVC dump rejected under Linux target" "does not match requested --target" (s3-irv mir "aarch64-linux" t))
+    (let ((lmir (cat base "-linux.mir")))
+      (write-file lmir (s/replace-all (read-file mir) "(syscall-abi \"a64-svc0\")" "(syscall-abi \"linux-syscall\")"))
+      (s3-fail "Linux SVC reads the static address in x4" "address passed to svc" (s3-irv lmir "aarch64-linux" t)))
+    t))
+
+;; x4 is a local buffer input to the leaf, but not to the bare-metal trap. Its known one-byte read is safe.
+(def- s3-a64-private-buf ((dir str)) -> bool (!fs !io !exec)
+  (let ((src (cat dir "/a64-private-buf.aln")))
+    (write-file src (cat
+      "(def- inner ((a i64) (b i64) (c i64) (d i64) (local (slice u8))) -> i64\n"
+      "  (let* ((v i64 (at local 0)) (r i64 (a64-svc0 172 a b c d))) (return (+ v r))))\n"
+      "(def probe () -> i64 (local-buf buf 16) (put! buf 0 42) (return (call-leaf inner 1 2 3 4 buf)))\n"))
+    (s3-ok "AArch64 x4 private buffer is not a bare SVC argument"
+      (list "build/alien" "-O1" "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" src "--out-obj" (cat dir "/buf.o")) "")
+    t))
+
+;; Build a straight-line, zero-relocation leaf. Results from six traps stay live across one another.
+(def- s3-poison-source ((a64 bool)) -> str
+  (let* ((call (if a64 "(a64-svc0 172 0 0 0 0)" "(x64-syscall0 39 0)"))
+         (start (if a64 "(a64-svc0 93 " "(x64-syscall0 60 ")) (end (if a64 " 0 0 0" "")))
+    (cat "(def probe () -> i64 (let* ((p0 i64 " call ") (p1 i64 " call ") (p2 i64 " call ")\n"
+      "  (p3 i64 " call ") (p4 i64 " call ") (p5 i64 " call "))\n"
+      "  (return " start "(bit-and (- (+ (+ (+ p0 p1) (+ p2 p3)) (+ p4 p5)) 42) 255)" end "))))\n")))
+
+;; Controlled trap emulator: return 7 in rax/x0 and overwrite every other GPR in the bare ABI with 19.
+;; Only full-width MOVs are used (mov r32, imm32 zero-extends on x86-64); neither flags nor the stack change.
+(def- s3-poison-code ((a64 bool) (regs (list i64)) (acc str)) -> str
+  (if (null regs) acc
+    (let* ((r (car regs)) (k (if (fx= r 0) 7 19))
+           (ins (if a64 (bytes-u32 (fxor 3531603968 (fxor (fxshl k 5) r)))
+                  (cat (if (fx>= r 8) (bytes-byte 65) "") (bytes-byte (fx+ 184 (fxand r 7))) (bytes-u32 k)))))
+      (s3-poison-code a64 (cdr regs) (cat acc ins)))))
+
+;; Substitute the six returning traps; leave the seventh (Linux exit) intact to report success or failure.
+(def- s3-poison-traps ((bin str) (trap str) (poison str) (pos i64) (left i64) (acc str)) -> str
+  (let* ((at-trap (string-find bin trap pos)) (width (len trap)))
+    (cond
+      ((or (< at-trap 0) (and (fx= width 4) (not (fx= (fxand at-trap 3) 0)))) (error "missing or misaligned trap in straight-line fixture"))
+      ((fx= left 0)
+       (if (< (string-find bin trap (fx+ at-trap width)) 0) (cat acc (sub bin pos (len bin)))
+         (error "unexpected extra trap in straight-line fixture")))
+      (t (s3-poison-traps bin trap poison (fx+ at-trap width) (fx- left 1) (cat acc (sub bin pos at-trap) poison))))))
+
+;; Run the compiler's actual allocated instructions with deterministic poisoning standing in for a trap handler.
+(def- s3-live-poison ((dir str) (target str) (opt str) (runner (list str)) (a64 bool)) -> bool (!fs !fs-ro !io !exec)
+  (let* ((name (cat target " " opt " full live syscall clobbers")) (base (cat dir "/poison-" target opt))
+         (src (cat base ".aln")) (bin (cat base ".bin")) (exe (cat base ".elf")))
+    (write-file src (s3-poison-source a64))
+    (s3-ok (cat name " compile") (list "build/alien" "--target" target "--allow-syscall" "--verify-ir" opt "--file" src "--out-bin" bin) "")
+    (let* ((refs (if a64 '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18) '(0 7 6 2 10 8 9 1 11)))
+           (trap (if a64 (bytes-u32 3556769793) (cat (bytes-byte 15) (bytes-byte 5))))
+           (code (s3-poison-traps (read-file bin) trap (s3-poison-code a64 refs "") 0 6 ""))
+           (n (len code)) (buf (u8-vec-copy-str (u8-vec-make n 0) 0 code)) (size (elf/elf64-encode-minimal-exec-size n))
+           (image (elf/elf64-encode-minimal-exec-into (if a64 183 62) 4194304 buf 0 n 0 (u8-vec-make size 0) 0)))
+      (write-file exe (bytes-from-tvec image 0 size))
+      (if (sh/chmod "+x" exe) nil (error (cat "could not make executable: " exe)))
+      (s3-ok name (append runner (list exe)) "")
+      t)))
+
+;; Finding #1: AArch64 atomic-cas-u64! + call-leaf + a64-svc0 and real OS modules must pass under --allow-syscall.
+(def- s3-r1-a64-dedicated-mask ((dir str) (opts (list str))) -> bool (!fs !io !exec)
+  (let ((cas-src (cat dir "/a64-cas-call-svc.aln")))
+    (write-file cas-src (cat
+      "(def- helper ((x i64)) -> i64 (return (+ x 7)))\n"
+      "(def cas_call_svc ((p (ptr u64 mut)) (exp i64) (des i64) (nr i64)) -> i64\n"
+      "  (let* ((a i64 (call-leaf helper exp)) (prev i64 (atomic-cas-u64! p 0 a des))\n"
+      "         (r i64 (a64-svc0 nr prev a exp des)))\n"
+      "    (return (+ (+ prev r) a))))\n"))
+    (s3-r1-a64-mask-loop dir cas-src opts)))
+
+;; Verify AArch64 dedicated syscall-killed mask across -O1/-O2/-Os on synthetic and AlienOS modules.
+(def- s3-r1-a64-mask-loop ((dir str) (cas-src str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let ((opt (car opts)))
+      (s3-ok (cat "AArch64 " opt " atomic-cas-u64! + call-leaf + a64-svc0")
+        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" cas-src "--out-obj" (cat dir "/cas" opt ".o")) "")
+      (s3-ok (cat "AArch64 " opt " t0_freestanding_leaves --allow-syscall --verify-ir")
+        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" "examples/alien_os/hal/t0_freestanding_leaves.aln" "--out-obj" (cat dir "/t0" opt ".o")) "")
+      (s3-ok (cat "AArch64 " opt " a64_os_ipc_leaves --allow-syscall --verify-ir")
+        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" "examples/alien_os/unified_a64/a64_os_ipc_leaves.aln" "--out-obj" (cat dir "/ipc" opt ".o")) "")
+      (s3-r1-a64-mask-loop dir cas-src (cdr opts)))))
+
+;; Finding #2: x86-64 call-leaf + syscall IPRA/NHR parity across Linux and bare-metal at -O1/-O2/-Os.
+(def- s3-r1-x64-ipra-nhr ((dir str) (opts (list str))) -> bool (!fs !io !exec)
+  (let ((lsrc (cat dir "/x64-ipra-linux.aln")) (nsrc (cat dir "/x64-ipra-none.aln")))
+    (write-file lsrc (cat
+      "(def- h ((a i64)) -> i64 (return (+ a 1)))\n"
+      "(def f ((p (slice u8 mut)) (a i64)) -> i64\n"
+      "  (let* ((x i64 (call-leaf h a)) (v i64 (at p 0)) (r i64 (linux-syscall 39))) (return (+ (+ x v) r))))\n"))
+    (write-file nsrc (cat
+      "(def- h ((a i64)) -> i64 (return (+ a 1)))\n"
+      "(def f ((p (slice u8 mut)) (a i64)) -> i64\n"
+      "  (let* ((x i64 (call-leaf h a)) (v i64 (at p 0)) (r i64 (x64-syscall0 39 0))) (return (+ (+ x v) r))))\n"))
+    (s3-r1-x64-ipra-loop dir lsrc nsrc opts)))
+
+;; Compile and verify x86-64 call-leaf + syscall leaves for each optimization level.
+(def- s3-r1-x64-ipra-loop ((dir str) (lsrc str) (nsrc str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let ((opt (car opts)))
+      (s3-ok (cat "x86-64-linux " opt " call-leaf + linux-syscall IPRA/NHR")
+        (list "build/alien" opt "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--verify-ir" "--file" lsrc "--out-obj" (cat dir "/ipra-l" opt ".o")) "")
+      (s3-ok (cat "x86-64-none " opt " call-leaf + x64-syscall0 IPRA/NHR")
+        (list "build/alien" opt "--target" "x86-64-none" "--allow-syscall" "--verify-ir" "--file" nsrc "--out-obj" (cat dir "/ipra-n" opt ".o")) "")
+      (s3-r1-x64-ipra-loop dir lsrc nsrc (cdr opts)))))
+
+;; Assert one compiler pass call returns the exact expected S-expression string.
+(def- s3-pass-eq ((label str) (fn str) (args str) (want str)) -> bool (!io !exec)
+  (let ((got (s/trim (s3-ok label (list "build/alien-compiler" "--call" fn "--args" args) ""))))
+    (if (equal got want) t (error (cat "[FAIL] " label ": expected " want ", got " got)))))
+
+;; Finding #5: pass-level checks for exact AArch64 and x86-64 peephole/DCE/frame-addr syscall masks.
+(def- s3-r1-pass-masks () -> bool (!io !exec)
+  (s3-pass-eq "AArch64 peep-live-ud Linux svc exact mask" "xa-be-a64-peep-live-ud" "((svc 0) 0 0 nil)" "171261821247")
+  (s3-pass-eq "AArch64 peep-live-ud bare a64-svc0 exact mask" "xa-be-a64-peep-live-ud" "((svc 0 a64-svc0) 0 0 nil)" "281474439840015")
+  (s3-pass-eq "AArch64 fpd-step Linux svc clears x0..x5,x8" "xa-be-a64-peep-fpd-step" "((svc 0) 524287 #(() 0 0 () \"\" nil) -1)" "523968")
+  (s3-pass-eq "AArch64 fpd-step bare a64-svc0 clears x0..x18" "xa-be-a64-peep-fpd-step" "((svc 0 a64-svc0) 1048575 #(() 0 0 () \"\" nil) -1)" "524288")
+  (s3-pass-eq "AArch64 fpd-step bare a64-svc0 escaped taints x0..x18" "xa-be-a64-peep-fpd-step" "((svc 0 a64-svc0) 0 #(() 0 0 () \"\" t) -1)" "524287")
+  (s3-pass-eq "AArch64 svc Linux non-removable by DCE" "xa-be-a64-peep-pure-dce-p" "((svc 0))" "nil")
+  (s3-pass-eq "AArch64 svc bare non-removable by DCE" "xa-be-a64-peep-pure-dce-p" "((svc 0 a64-svc0))" "nil")
+  (s3-pass-eq "x86-64 lv-step op 53 exact 9-reg+flags kill / 7-reg read" "xa-be-x64-lv-step" "((53) 131071 nil nil nil 61501)" "63485")
+  (s3-pass-eq "x86-64 lv-body-ud op 53 exact (u,k)" "xa-be-x64-lv-body-ud" "(((53)) 0 0 nil nil)" "9119336389")
+  (s3-pass-eq "x86-64 liveness-opt keeps op 53 and drops dead r11" "xa-be-x64-liveness-opt-r3"
+    "(((0 \"xfn_sys\") (4 0 39) (4 11 99) (53) (4 0 7) (21)) nil nil nil nil nil)"
+    "((0 \"xfn_sys\") (4 0 39) (53) (4 0 7) (21))")
+  t)
+
+;; Finding #6: hexadecimal literals work in syscall number and argument positions across all 3 forms.
+(def- s3-r1-hex-args ((dir str)) -> bool (!fs !io !exec)
+  (let ((lx (cat dir "/hex-linux.aln")) (ax (cat dir "/hex-a64.aln")) (nx (cat dir "/hex-x64n.aln")))
+    (write-file lx "(def f () -> i64 (return (linux-syscall 0x27 0x0 0x1 0xdead)))\n")
+    (write-file ax "(def f () -> i64 (return (a64-svc0 0xac 0x0 0x1 0x2 0x3)))\n")
+    (write-file nx "(def f () -> i64 (return (x64-syscall0 0x27 0x0 0x1 0x2)))\n")
+    (s3-ok "hex args linux-syscall x86-64" (list "build/alien" "-O2" "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--verify-ir" "--file" lx "--out-obj" (cat dir "/hlx.o")) "")
+    (s3-ok "hex args linux-syscall aarch64" (list "build/alien" "-O2" "--alien-s" "--target" "aarch64-linux" "--allow-syscall" "--verify-ir" "--file" lx "--out-obj" (cat dir "/hla.o")) "")
+    (s3-ok "hex args a64-svc0" (list "build/alien" "-O2" "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" ax "--out-obj" (cat dir "/ha.o")) "")
+    (s3-ok "hex args x64-syscall0" (list "build/alien" "-O2" "--target" "x86-64-none" "--allow-syscall" "--verify-ir" "--file" nx "--out-obj" (cat dir "/hn.o")) "")
+    t))
+
+;; R2 Fix 1: reject non-string symbol modes, unknown string modes, and standalone op 53 under alternate modes.
+(def- s3-r2-mode-negatives ((mir str) (target str) (a64 bool)) -> bool (!fs !fs-ro !io !exec)
+  (let* ((orig (read-file mir))
+         (from (if a64 "\"a64-alien-s\"" "\"x64-alien-s\""))
+         (sym-m (cat mir ".sym-mode"))
+         (unk-m (cat mir ".unk-mode"))
+         (o2-m (cat mir ".o2-mode"))
+         (air-m (cat mir ".air-mode")))
+    (write-file sym-m (s/replace-all orig from (if a64 "a64-alien-s" "x64-alien-s")))
+    (write-file unk-m (s/replace-all orig from "\"anything\""))
+    (write-file o2-m (s/replace-all orig from "\"-O2\""))
+    (write-file air-m (s/replace-all orig from (if a64 "\"a64-o2\"" "\"air-o2\"")))
+    (s3-fail (cat target " unquoted symbol mode rejected (with flags)") "must be a string" (s3-irv sym-m target t))
+    (s3-fail (cat target " unknown mode anything rejected (with flags)") "unknown MIR dump mode" (s3-irv unk-m target t))
+    (if a64 t
+      (let ((no-flags (if (equal target "x86-64-linux")
+                        (list "build/alien-ir-verify" "--target" target "--air-file")
+                        (list "build/alien-ir-verify" "--air-file"))))
+        (s3-fail (cat target " unquoted symbol mode rejected (no flags)") "must be a string" (append no-flags (list sym-m)))
+        (s3-fail (cat target " unknown mode anything rejected (no flags)") "unknown MIR dump mode" (append no-flags (list unk-m)))
+        (s3-fail (cat target " mode -O2 rejected (no flags)") "unknown MIR dump mode" (append no-flags (list o2-m)))
+        (s3-fail (cat target " mode air-o2 standalone op53 rejected (no flags)") "requires --strict-unpriv --allow-syscall"
+          (append no-flags (list air-m)))
+        t))))
+
+;; R2 Fix 2 + Fix 5: x86-64 condition-flag tracking across syscall and dead bsf/bsr handling.
+(def- s3-r2-x64-flags-and-bsx ((dir str)) -> bool (!fs !io !exec)
+  (let* ((mir (cat dir "/r2-x64-flags.mir"))
+         (pfx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) ")
+         (sfx " (21)) nil)) (syscall-abi \"linux-syscall\"))\n")
+         (cmd (s3-irv mir "x86-64-linux" t)))
+    (write-file mir (cat pfx "(10 0 0) (53) (140 \"e\" 0) (141 0)" sfx))
+    (s3-fail "x64 sete after syscall without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(10 0 0) (53) (140 \"b\" 0) (141 0)" sfx))
+    (s3-fail "x64 setb after syscall without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(10 0 39) (53) (5 \"e\" 77) (0 77)" sfx))
+    (s3-fail "x64 jcc after syscall without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(10 0 0) (53) (29 0 0)" sfx))
+    (s3-fail "x64 adc after syscall without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(10 0 0) (53) (30 0 0)" sfx))
+    (s3-fail "x64 sbb after syscall without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(10 0 0) (53) (76 \"e\" 0 0)" sfx))
+    (s3-fail "x64 cmove after syscall without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(10 0 0) (53) (10 0 0) (140 \"e\" 0) (141 0)" sfx))
+    (s3-ok "x64 recomputed flags before sete control" cmd "")
+    (write-file mir (cat pfx "(10 0 39) (53) (10 0 39) (5 \"e\" 77) (0 77)" sfx))
+    (s3-ok "x64 recomputed flags before jcc control" cmd "")
+    ;; Fix 5: dead bsf/bsr with DCE'd cmove passes; reading dst or non-ZF flags still fails.
+    (write-file mir (cat pfx "(53) (78 1 0)" sfx))
+    (s3-ok "x64 dead bsf after syscall with DCE'd cmove passes" cmd "")
+    (write-file mir (cat pfx "(53) (139 1 0)" sfx))
+    (s3-ok "x64 dead bsr after syscall with DCE'd cmove passes" cmd "")
+    (write-file mir (cat pfx "(53) (139 1 0) (1 0 1)" sfx))
+    (s3-fail "x64 standalone bsr keeps dst dead when src not proven nonzero" "read of syscall-clobbered GPR" cmd)
+    (write-file mir (cat pfx "(53) (139 1 0) (140 \"b\" 0) (141 0)" sfx))
+    (s3-fail "x64 bsr after syscall leaves non-ZF flags dead" "non-ZF syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(53) (28 0 0) (6 \"e\" 77) (139 1 0) (1 0 1) (0 77)" sfx))
+    (s3-ok "x64 bsr with proven nonzero src defines dst" cmd "")
+    t))
+
+;; R2 Fix 2: AArch64 condition-flag tracking across svc.
+(def- s3-r2-a64-flags ((dir str)) -> bool (!fs !io !exec)
+  (let* ((mir (cat dir "/r2-a64-flags.mir"))
+         (pfx "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) ")
+         (sfx " (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"a64-svc0\"))\n")
+         (cmd (s3-irv mir "aarch64-none" t)))
+    (write-file mir (cat pfx "(cmp-i 0 0) (svc 0) (cset 0 \"eq\")" sfx))
+    (s3-fail "a64 cset after svc without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(cmp-i 0 0) (svc 0) (adc 0 0 0)" sfx))
+    (s3-fail "a64 adc after svc without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(cmp-i 1 3) (svc 0) (bcond \"eq\" 77) (lbl 77)" sfx))
+    (s3-fail "a64 bcond after svc without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(cmp-i 0 0) (svc 0) (csel 0 0 0 \"eq\")" sfx))
+    (s3-fail "a64 csel after svc without recomputing flags" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(cmp-i 0 0) (svc 0) (cmp-i 0 0) (cset 0 \"eq\")" sfx))
+    (s3-ok "a64 recomputed flags before cset control" cmd "")
+    (write-file mir (cat pfx "(cmp-i 1 3) (svc 0) (cmp-i 0 3) (bcond \"eq\" 77) (lbl 77)" sfx))
+    (s3-ok "a64 recomputed flags before bcond control" cmd "")
+    t))
+
+;; R2 Fix 3: cross-call-leaf syscall-clobbered dead reads (1-hop & 2-hop) and AArch64 x8 live-in.
+(def- s3-r2-cross-call ((dir str)) -> bool (!fs !io !exec)
+  (let* ((xmir (cat dir "/r2-x64-xcall.mir"))
+         (xcmd (s3-irv xmir "x86-64-linux" t))
+         (xhelp "(\"xfn:h\" 0 0 t ((0 \"xfn:h\") (4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (21)) nil)")
+         (xmid "(\"xfn:mid\" 0 16 t ((0 \"xfn:mid\") (18 5) (1 5 4) (20 0) (9 \"xfn:h\") (1 4 5) (19 5) (21)) nil)"))
+    (write-file xmir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (" xhelp " (\"xfn:c\" 0 16 t ((0 \"xfn:c\") (18 5) (1 5 4) (20 0) (9 \"xfn:h\") (10 7 0) (140 \"e\" 0) (141 0) (1 4 5) (19 5) (21)) nil)) (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "x64 caller cmp dead rdi after syscall helper" "read of syscall-clobbered GPR" xcmd)
+    (write-file xmir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (" xhelp " (\"xfn:c\" 0 16 t ((0 \"xfn:c\") (18 5) (1 5 4) (20 0) (9 \"xfn:h\") (140 \"e\" 0) (141 0) (1 4 5) (19 5) (21)) nil)) (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "x64 caller reads dead flags after syscall helper" "syscall-clobbered flags" xcmd)
+    (write-file xmir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (" xhelp " " xmid " (\"xfn:c\" 0 16 t ((0 \"xfn:c\") (18 5) (1 5 4) (20 0) (9 \"xfn:mid\") (10 7 0) (140 \"e\" 0) (141 0) (1 4 5) (19 5) (21)) nil)) (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "x64 2-hop transitive syscall helper clobbers rdi" "read of syscall-clobbered GPR" xcmd)
+    (write-file xmir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (" xhelp " " xmid " (\"xfn:c\" 0 16 t ((0 \"xfn:c\") (18 5) (1 5 4) (20 0) (9 \"xfn:mid\") (4 7 5) (10 7 0) (140 \"e\" 0) (141 0) (1 4 5) (19 5) (21)) nil)) (syscall-abi \"linux-syscall\"))\n"))
+    (s3-ok "x64 2-hop caller redefines rdi before cmp control" xcmd ""))
+  (let* ((amir (cat dir "/r2-a64-xcall.mir"))
+         (acmd-l (s3-irv amir "aarch64-linux" t))
+         (acmd-b (s3-irv amir "aarch64-none" t))
+         (ev (lambda ((nm str) (ci str) (ct str)) -> str
+               (let ((csp (if (equal ci "") "" (cat " (" ci " (call \"" ct "\") 1)"))))
+                 (cat "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls" csp ")) (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))"))))
+         (ahelp (cat "(\"h\" 0 0 t ((lbl \"h\") (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (svc 0) (ret)) nil " (ev "h" "" "") ")"))
+         (amid (cat "(\"mid\" 0 16 t ((lbl \"mid\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "mid" "3" "h") ")"))
+         (ax8h (cat "(\"rx8\" 0 0 t ((lbl \"rx8\") (cmp-i 8 0) (cset 0 \"eq\") (ret)) nil " (ev "rx8" "" "") ")"))
+         (ax8m (cat "(\"midx8\" 0 16 t ((lbl \"midx8\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"rx8\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "midx8" "3" "rx8") ")"))
+         (ax1h (cat "(\"rx1\" 0 0 t ((lbl \"rx1\") (cmp-i 1 0) (cset 0 \"eq\") (ret)) nil " (ev "rx1" "" "") ")")))
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" ahelp " (\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (cmp-i 1 0) (cset 0 \"eq\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "3" "h") ")) (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "a64 caller cmp dead x1 after syscall helper" "read of syscall-clobbered GPR" acmd-l)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" ahelp " " amid " (\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"mid\") (cmp-i 1 0) (cset 0 \"eq\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "3" "mid") ")) (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "a64 2-hop transitive syscall helper clobbers x1" "read of syscall-clobbered GPR" acmd-l)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" ax8h " (\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (svc 0) (bl \"rx8\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "11" "rx8") ")) (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "a64-linux svc then call helper reading entry-dead x8" "read of syscall-clobbered GPR" acmd-l)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" ax8h " (\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (bl \"rx8\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "9" "rx8") ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64-none svc then call helper reading entry-dead x8" "read of syscall-clobbered GPR" acmd-b)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" ax8h " " ax8m " (\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (bl \"midx8\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "9" "midx8") ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 2-hop svc then call mid->rx8 reading entry-dead x8" "read of syscall-clobbered GPR" acmd-b)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" ax1h " (\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (bl \"rx1\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "9" "rx1") ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 svc then call helper reading dead arg x1" "passed in x1 to rx1" acmd-b)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" ax1h " (\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (movz 1 42 0) (bl \"rx1\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "10" "rx1") ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-ok "a64 svc then redefine x1 before calling rx1 control" acmd-b "")
+    t))
+
+;; R2 Fix 4: AArch64 a64-svc0 followed by checked RMW atomics (LL/SC + LSE, loops) and dead spill reload negative.
+(def- s3-r2-a64-rmw-atomics ((dir str) (opts (list str))) -> bool (!fs !fs-ro !io !exec)
+  (let ((src (cat dir "/r2-a64-rmw.aln"))
+        (mir (cat dir "/r2-a64-rmw.mir")))
+    (write-file src (cat
+      "(def rmw_xadd64 ((p (ptr u64 mut)) (nr i64)) -> i64\n"
+      "  (let* ((r i64 (a64-svc0 nr 0 0 0 0)) (old i64 (atomic-xadd-u64! p 0 1))) (return (+ r old))))\n"
+      "(def rmw_xadd32 ((p (ptr u32 mut)) (nr i64)) -> i64\n"
+      "  (let* ((r i64 (a64-svc0 nr 0 0 0 0)) (old i64 (atomic-xadd-u32! p 0 1))) (return (+ r old))))\n"
+      "(def rmw_cas64 ((p (ptr u64 mut)) (nr i64) (exp i64) (des i64)) -> i64\n"
+      "  (let* ((r i64 (a64-svc0 nr 0 0 0 0)) (old i64 (atomic-cas-u64! p 0 exp des))) (return (+ r old))))\n"
+      "(def rmw_cas32 ((p (ptr u32 mut)) (nr i64) (exp i64) (des i64)) -> i64\n"
+      "  (let* ((r i64 (a64-svc0 nr 0 0 0 0)) (old i64 (atomic-cas-u32! p 0 exp des))) (return (+ r old))))\n"
+      "(def rmw_or32 ((p (ptr u32 mut)) (nr i64) (m i64)) -> i64\n"
+      "  (let* ((r i64 (a64-svc0 nr 0 0 0 0)) (old i64 (atomic-fetch-or-u32! p 0 m))) (return (+ r old))))\n"
+      "(def rmw_and32 ((p (ptr u32 mut)) (nr i64) (m i64)) -> i64\n"
+      "  (let* ((r i64 (a64-svc0 nr 0 0 0 0)) (old i64 (atomic-fetch-and-u32! p 0 m))) (return (+ r old))))\n"
+      "(def rmw_loop ((p (ptr u64 mut)) (nr i64) (n i64)) -> i64\n"
+      "  (let ((i i64 0) (acc i64 0))\n"
+      "    (while (< i n)\n"
+      "      (let* ((r i64 (a64-svc0 nr i 0 0 0)) (old i64 (atomic-xadd-u64! p 0 1)))\n"
+      "        (set! acc (+ acc (+ r old))) (set! i (+ i 1))))\n"
+      "    (return acc)))\n"))
+    (s3-r2-a64-rmw-loop dir src opts)
+    ;; Negative mutant: spill syscall-dead x11 to own frame, reload, then consume it.
+    (write-file mir (cat
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (("
+      "\"sp_use\" 0 32 t ((lbl \"sp_use\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) "
+      "(movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) "
+      "(stur-x 11 29 -16) (movz 11 9 0) (ldur-x 11 29 -16) (add-r 0 0 11) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+      "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"sp_use\") "
+      "(tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 reload spilled dead x11 then consume" "read of syscall-clobbered GPR" (s3-irv mir "aarch64-none" t))
+    (write-file mir (cat
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (("
+      "\"sp_ret\" 0 32 t ((lbl \"sp_ret\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) "
+      "(movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) "
+      "(stur-x 11 29 -16) (ldur-x 0 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+      "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"sp_ret\") "
+      "(tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 reload spilled dead x11 into x0 then ret" "read of syscall-clobbered GPR" (s3-irv mir "aarch64-none" t))
+    t))
+
+;; Compile and verify all RMW atomic forms after a64-svc0 across -O1/-O2/-Os and LSE/LL-SC.
+(def- s3-r2-a64-rmw-loop ((dir str) (src str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let ((opt (car opts)))
+      (s3-ok (cat "AArch64 " opt " LL/SC a64-svc0 + RMW atomics + loop")
+        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--no-a64-lse" "--verify-ir"
+          "--file" src "--out-obj" (cat dir "/rmw-llsc" opt ".o")) "")
+      (s3-ok (cat "AArch64 " opt " LSE a64-svc0 + RMW atomics + loop")
+        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--a64-lse" "--verify-ir"
+          "--file" src "--out-obj" (cat dir "/rmw-lse" opt ".o")) "")
+      (s3-r2-a64-rmw-loop dir src (cdr opts)))))
+
+;; R3 Fix 1: x86-64 whole aligned frame spill of dead scratch GPR (atomic-fetch-or/and + pressure if) & forged reloads.
+(def- s3-r3-x64-dead-spill ((dir str) (opts (list str))) -> bool (!fs !io !exec)
+  (let ((lsrc (cat dir "/r3-x64-sp-linux.aln")) (nsrc (cat dir "/r3-x64-sp-none.aln")) (mir (cat dir "/r3-x64-sp.mir"))
+        (body (lambda ((call-s str)) -> str
+                (cat "(def- hp ((a i64)) -> i64 (return (+ (* a 3) 1)))\n"
+                  "(def f_or ((p (ptr u32 mut)) (m i64)) -> i64\n"
+                  "  (let* ((r i64 " call-s ") (o i64 (atomic-fetch-or-u32! p 0 m)) (q i64 (call-leaf hp o))) (return (+ r q))))\n"
+                  "(def f_and ((p (ptr u32 mut)) (m i64)) -> i64\n"
+                  "  (let* ((r i64 " call-s ") (o i64 (atomic-fetch-and-u32! p 0 m)) (q i64 (call-leaf hp o))) (return (+ r q))))\n"
+                  "(def f_if ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64)) -> i64\n"
+                  "  (let* ((r i64 " call-s ") (x i64 (if (> a b) (+ (+ c d) r) (+ (+ e g) r))) (q i64 (call-leaf hp x)))\n"
+                  "    (return (+ (+ r q) (+ (+ (+ a b) (+ c d)) (+ e g))))))\n"))))
+    (write-file lsrc (funcall body "(linux-syscall 39)"))
+    (write-file nsrc (funcall body "(x64-syscall0 39 0)"))
+    (s3-r3-x64-sp-loop dir lsrc nsrc opts)
+    (let* ((pfx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 40) (3 5 -16 3) (4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) ")
+           (sfx " (2 3 5 -16) (1 4 5) (19 5) (21)) nil)) (syscall-abi \"linux-syscall\"))\n")
+           (cmd (s3-irv mir "x86-64-linux" t)))
+      (write-file mir (cat pfx "(3 5 -32 1) (3 5 -40 2) (4 1 7) (4 2 8) (2 1 5 -32) (2 2 5 -40)" sfx))
+      (s3-ok "x64 spill/reload dead rcx (code-label) and rdx without reading" cmd "")
+      (write-file mir (cat pfx "(3 5 -40 2) (4 2 8) (2 2 5 -40) (24 0 2)" sfx))
+      (s3-fail "x64 forged reload dead rdx then add" "read of syscall-clobbered GPR" cmd)
+      (write-file mir (cat pfx "(3 5 -32 1) (4 1 8) (2 1 5 -32) (24 0 1)" sfx))
+      (s3-fail "x64 forged reload dead rcx then add" "read of syscall-clobbered GPR" cmd)
+      (write-file mir (cat pfx "(3 5 -40 2) (2 3 5 -40) (24 0 3)" sfx))
+      (s3-fail "x64 forged reload dead rdx into rbx then add" "read of syscall-clobbered GPR" cmd)
+      (write-file mir (cat pfx "(3 5 -40 2) (2 0 5 -40)" sfx))
+      (s3-fail "x64 forged reload dead rdx into rax then ret" "read of syscall-clobbered GPR" cmd)
+      (write-file mir (cat pfx "(3 5 -40 2) (135 0 5 -40)" sfx))
+      (s3-fail "x64 partial 32-bit reload of clob spill slot" "call-clobbered spill slot" cmd))
+    t))
+
+;; Loop over `-O1/-O2/-Os` verifying x86-64 dead-scratch spill fixtures on Linux and bare-metal.
+(def- s3-r3-x64-sp-loop ((dir str) (lsrc str) (nsrc str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let ((opt (car opts)))
+      (s3-ok (cat "x86-64-linux " opt " dead-spill atomic-or/and/if")
+        (list "build/alien" opt "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--verify-ir" "--file" lsrc "--out-obj" (cat dir "/r3xl" opt ".o")) "")
+      (s3-ok (cat "x86-64-none " opt " dead-spill atomic-or/and/if")
+        (list "build/alien" opt "--target" "x86-64-none" "--allow-syscall" "--verify-ir" "--file" nsrc "--out-obj" (cat dir "/r3xn" opt ".o")) "")
+      (s3-r3-x64-sp-loop dir lsrc nsrc (cdr opts)))))
+
+;; R3 Fix 2 + Fix 3: AArch64 entry-dead x8..x18 (CAS+branch, spin-loop, 2x xadd, forged reloads, adr-lbl) & bit-64 indirect reads.
+(def- s3-r3-a64-entry-and-indirect ((dir str) (opts (list str))) -> bool (!fs !io !exec)
+  (let* ((src (cat dir "/r3-a64-helpers.aln")) (mir (cat dir "/r3-a64-neg.mir"))
+         (cmd (s3-irv mir "aarch64-none" t))
+         (ev (lambda ((nm str) (ci str) (ct str)) -> str
+               (let ((csp (if (equal ci "") "" (cat " (" ci " (call \"" ct "\") 1)"))))
+                 (cat "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls" csp ")) (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))")))))
+    (write-file src (cat
+      "(def- h_cas_br ((p (ptr u64 mut)) (exp i64) (des i64)) -> i64\n"
+      "  (let ((o i64 (atomic-cas-u64! p 0 exp des))) (if (= o exp) (return (+ o 1)) (return (+ o 2)))))\n"
+      "(def- h_spin ((p (ptr u64 mut)) (n i64)) -> i64\n"
+      "  (let ((i i64 0) (acc i64 0))\n"
+      "    (while (< i n) (set! acc (+ acc (atomic-cas-u64! p 0 i (+ i 1)))) (set! i (+ i 1)))\n"
+      "    (return acc)))\n"
+      "(def- h_xadd2 ((p (ptr u64 mut))) -> i64\n"
+      "  (let* ((a i64 (atomic-xadd-u64! p 0 1)) (b i64 (atomic-xadd-u64! p 0 2))) (return (+ a b))))\n"
+      "(def top ((p (ptr u64 mut)) (n i64)) -> i64\n"
+      "  (let* ((r i64 (a64-svc0 172 0 0 0 0)) (a i64 (call-leaf h_cas_br p r (+ r 1)))\n"
+      "         (b i64 (call-leaf h_spin p n)) (c i64 (call-leaf h_xadd2 p)))\n"
+      "    (return (+ (+ r a) (+ b c)))))\n"))
+    (s3-r3-a64-hlp-loop dir src opts)
+    ;; Fix 2 negative mutants: SP reload, sub-word reload, misaligned reload, reload across branch, adr-lbl branch to x8/x1.
+    (let ((mk (lambda ((body str)) -> str
+                (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"h\" 0 32 t ((lbl \"h\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) "
+                  body " (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "h" "" "") ")) (syscall-abi \"a64-svc0\"))\n"))))
+      (write-file mir (funcall mk "(stur-x 11 29 -16) (movz 11 1 0) (ldr-x 11 31 0) (add-r 0 0 11)"))
+      (s3-fail "a64 callee saves x11 reloads via sp" "read of syscall-clobbered GPR" cmd)
+      (write-file mir (funcall mk "(stur-x 11 29 -16) (movz 11 1 0) (ldur-w 11 29 -16) (add-r 0 0 11)"))
+      (s3-fail "a64 callee saves x11 sub-word reload" "read of syscall-clobbered GPR" cmd)
+      (write-file mir (funcall mk "(stur-x 11 29 -16) (movz 11 1 0) (ldur-w 11 29 -14) (add-r 0 0 11)"))
+      (s3-fail "a64 callee saves x11 misaligned reload" "read of syscall-clobbered GPR" cmd)
+      (write-file mir (funcall mk "(stur-x 11 29 -16) (movz 11 1 0) (cbnz 0 77) (movz 11 2 0) (b 78) (lbl 77) (ldur-x 11 29 -16) (lbl 78) (add-r 0 0 11)"))
+      (s3-fail "a64 callee saves x11 reload across branch" "read of syscall-clobbered GPR" cmd)
+      (write-file mir (funcall mk "(adr-lbl 10 99) (b 99) (lbl 99) (add-r 0 0 8)"))
+      (s3-fail "a64 adr-lbl branch to x8 reader" "read of syscall-clobbered GPR" cmd))
+    (write-file mir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"hx1\" 0 0 t ((lbl \"hx1\") (adr-lbl 10 99) (b 99) (lbl 99) (add-r 0 0 1) (ret)) nil " (ev "hx1" "" "") ") "
+      "(\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (bl \"hx1\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "9" "hx1") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 adr-lbl branch to x1 reader not suppressed" "passed in x1 to hx1" cmd)
+    ;; Fix 3 negative mutants: indexed ldr-rx/ldr-rb and passing tainted frame slot pointer to callee.
+    (write-file mir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"idx\" 0 48 t "
+      "((lbl \"idx\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) "
+      "(stur-x 11 29 -32) (sub-i 2 29 32) (movz 3 0 0) (ldr-rx 0 2 3 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+      (ev "idx" "" "") ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 indexed ldr-rx of bit-64 dead spill" "forbidden indexed load through frame/stack pointer" cmd)
+    (write-file mir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"idxb\" 0 48 t "
+      "((lbl \"idxb\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) "
+      "(stur-x 11 29 -32) (sub-i 2 29 32) (movz 3 0 0) (ldr-rb 0 2 3 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+      (ev "idxb" "" "") ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 indexed ldr-rb of bit-64 dead spill" "forbidden indexed load through frame/stack pointer" cmd)
+    (write-file mir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"ldr_fn\" 0 0 t ((lbl \"ldr_fn\") (ldr-x 0 0 0) (ret)) nil " (ev "ldr_fn" "" "") ") "
+      "(\"pass\" 0 48 t ((lbl \"pass\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) "
+      "(stur-x 11 29 -32) (sub-i 0 29 32) (bl \"ldr_fn\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+      (ev "pass" "12" "ldr_fn") ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 passing bit-64 dead spill pointer to reading callee" "frame/stack/TC pointer passed in x0 to ldr_fn" cmd)
+    t))
+
+;; Loop over `-O1/-O2/-Os` x LL/SC & LSE for AArch64 call-leaf CAS+branch/spin-loop/2x-xadd helpers.
+(def- s3-r3-a64-hlp-loop ((dir str) (src str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let ((opt (car opts)))
+      (s3-ok (cat "AArch64 " opt " LL/SC a64-svc0 + call-leaf CAS/spin/2x-xadd")
+        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--no-a64-lse" "--verify-ir" "--file" src "--out-obj" (cat dir "/r3hl" opt ".o")) "")
+      (s3-ok (cat "AArch64 " opt " LSE a64-svc0 + call-leaf CAS/spin/2x-xadd")
+        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--a64-lse" "--verify-ir" "--file" src "--out-obj" (cat dir "/r3he" opt ".o")) "")
+      (s3-r3-a64-hlp-loop dir src (cdr opts)))))
+
+;; R3 Fix 4 + Fix 5 + Fix 6: op 53 embedded-AIR bypass, 1-hop & 4-hop entry-dead flags, partial flags / div / vmovq.
+(def- s3-r3-op53-flags-pflags ((dir str)) -> bool (!fs !fs-ro !io !exec)
+  ;; Fix 4: emitted syscall leaf switched to "air-o2" with unrelated valid identity AIR-H, verified without --allow-syscall.
+  (let* ((lsrc (cat dir "/r3-op53.aln")) (lmir (cat dir "/r3-op53.mir")) (mut (cat dir "/r3-op53-emb.mir")))
+    (write-file lsrc "(def s () -> i64 (return (linux-syscall 39)))\n")
+    (s3-ok "emit x64 syscall MIR for embedded-AIR test"
+      (list "build/alien" "-O2" "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--file" lsrc "--out-obj" (cat dir "/r3-op53.o") "--emit-mir" lmir) "")
+    (let* ((orig (read-file lmir))
+           (t1 (s/replace-all orig "(xa-air-mir-dump \"x64-alien-s\" nil nil"
+                 "(xa-air-mir-dump \"air-o2\" (air-module m (func id ((x val)) -> (val) (block b0 () (ret x)))) nil"))
+           (t2 (s/replace-all t1 " (syscall-abi \"linux-syscall\")" "")))
+      (write-file mut t2)
+      (s3-fail "embedded unrelated AIR-H cannot bypass op 53 auth (no flags)" "requires --strict-unpriv --allow-syscall"
+        (list "build/alien-ir-verify" "--air-file" mut))
+      (s3-fail "embedded unrelated AIR-H cannot bypass op 53 auth (strict)" "forbidden raw syscall"
+        (list "build/alien-ir-verify" "--air-file" mut "--strict-unpriv"))))
+  ;; Fix 5: direct (1-hop) and 4-hop dead condition-flag reads on x86-64 and AArch64.
+  (let* ((xmir (cat dir "/r3-x64-fl.mir")) (xcmd (s3-irv xmir "x86-64-linux" t))
+         (xfl "(\"xfn:fl\" 0 0 t ((0 \"xfn:fl\") (140 \"e\" 0) (141 0) (21)) nil)")
+         (xwrap (lambda ((nm str) (tgt str)) -> str
+                  (cat "(\"xfn:" nm "\" 0 16 t ((0 \"xfn:" nm "\") (18 5) (1 5 4) (20 0) (9 \"xfn:" tgt "\") (1 4 5) (19 5) (21)) nil)")))
+         (xtop (lambda ((tgt str)) -> str
+                 (cat "(\"xfn:c\" 0 16 t ((0 \"xfn:c\") (18 5) (1 5 4) (20 0) (4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (9 \"xfn:" tgt "\") (1 4 5) (19 5) (21)) nil)"))))
+    (write-file xmir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (" xfl " " (funcall xtop "fl") ") (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "x64 1-hop callee reads entry-dead flags" "syscall-clobbered flags" xcmd)
+    (write-file xmir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (" xfl " " (funcall xwrap "h3" "fl") " " (funcall xwrap "h2" "h3") " " (funcall xwrap "h1" "h2") " " (funcall xtop "h1") ") (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "x64 4-hop callee reads entry-dead flags" "syscall-clobbered flags" xcmd))
+  (let* ((amir (cat dir "/r3-a64-fl.mir")) (acmd (s3-irv amir "aarch64-none" t))
+         (ev (lambda ((nm str) (ci str) (ct str)) -> str
+               (let ((csp (if (equal ci "") "" (cat " (" ci " (call \"" ct "\") 1)"))))
+                 (cat "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls" csp ")) (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))"))))
+         (afl (cat "(\"fl\" 0 0 t ((lbl \"fl\") (cset 0 \"eq\") (ret)) nil " (ev "fl" "" "") ")"))
+         (awrap (lambda ((nm str) (tgt str)) -> str
+                  (cat "(\"" nm "\" 0 16 t ((lbl \"" nm "\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"" tgt "\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev nm "3" tgt) ")")))
+         (atop (lambda ((tgt str)) -> str
+                 (cat "(\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (bl \"" tgt "\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "9" tgt) ")"))))
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" afl " " (funcall atop "fl") ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 1-hop callee reads entry-dead flags" "syscall-clobbered flags" acmd)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" afl " " (funcall awrap "h3" "fl") " " (funcall awrap "h2" "h3") " " (funcall awrap "h1" "h2") " " (funcall atop "h1") ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 4-hop callee reads entry-dead flags" "syscall-clobbered flags" acmd))
+  ;; Fix 6: partial-flag tracking unification, div/idiv (65/66), and vmovq-rx (260) removal.
+  (let* ((mir (cat dir "/r3-x64-pf.mir"))
+         (pfx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) ")
+         (sfx " (21)) nil)) (syscall-abi \"linux-syscall\"))\n")
+         (cmd (s3-irv mir "x86-64-linux" t))
+         (cmd-fp (append cmd '("--allow-fp-simd"))))
+    (write-file mir (cat pfx "(53) (4 6 2) (263 0 6) (78 7 0) (140 \"b\" 0) (141 0)" sfx))
+    (s3-fail "x64 syscall->bt->bsf->setb rejected" "non-ZF" cmd)
+    (write-file mir (cat pfx "(53) (4 6 2) (263 0 6) (139 7 0) (29 0 6)" sfx))
+    (s3-fail "x64 syscall->bt->bsr->adc rejected" "non-ZF" cmd)
+    (write-file mir (cat pfx "(53) (4 6 3) (37 0 6) (78 7 0) (140 \"b\" 0) (141 0)" sfx))
+    (s3-fail "x64 syscall->imul->bsf->setb rejected" "non-ZF" cmd)
+    (write-file mir (cat pfx "(53) (4 6 3) (37 0 6) (139 7 0) (29 0 6)" sfx))
+    (s3-fail "x64 syscall->imul->bsr->adc rejected" "non-ZF" cmd)
+    (write-file mir (cat pfx "(263 0 6) (53) (78 7 0) (140 \"e\" 0) (141 0)" sfx))
+    (s3-ok "x64 bt->syscall->bsf->sete accepted" cmd "")
+    (write-file mir (cat pfx "(263 0 6) (53) (139 7 0) (140 \"e\" 0) (141 0)" sfx))
+    (s3-ok "x64 bt->syscall->bsr->sete accepted" cmd "")
+    (write-file mir (cat pfx "(4 2 0) (4 6 7) (10 0 0) (65 6) (140 \"e\" 0) (141 0)" sfx))
+    (s3-fail "x64 div (65) invalidates flags before sete" "syscall-clobbered flags" cmd)
+    (write-file mir (cat pfx "(4 2 0) (4 6 7) (10 0 0) (66 6) (5 \"e\" 77) (0 77)" sfx))
+    (s3-fail "x64 idiv (66) invalidates flags before jcc" "syscall-clobbered flags" cmd)
+    (write-file mir "(xa-air-mir-dump \"air-o2\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (4 2 0) (4 6 7) (10 0 0) (65 6) (260 0 0) (140 \"e\" 0) (141 0) (21)) nil)))\n")
+    (s3-fail "x64 vmovq-rx (260) does not define flags after div" "syscall-clobbered flags"
+      (list "build/alien-ir-verify" "--air-file" mir)))
+  t)
+
+;; R3 Fix 7 + Fix 8: AArch64 [A-CSP] svc->call-leaf->svc->call-leaf under pressure & O(V+E) reverse-order chain.
+(def- s3-r3-csp-and-linear ((dir str) (opts (list str))) -> bool (!fs !io !exec)
+  (let ((src (cat dir "/r3-a64-csp.aln")))
+    (write-file src (cat
+      "(def- h1 ((a i64) (b i64)) -> i64 (return (+ (* a 3) b)))\n"
+      "(def- h2 ((a i64) (b i64)) -> i64 (return (+ (* a 5) b)))\n"
+      "(def f ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (k i64)) -> i64\n"
+      "  (let* ((r1 i64 (a64-svc0 172 a b c d)) (q1 i64 (call-leaf h1 e g))\n"
+      "         (r2 i64 (a64-svc0 172 (+ q1 1) h k a)) (q2 i64 (call-leaf h2 r1 r2)))\n"
+      "    (return (+ (+ (+ q1 q2) (+ r1 r2)) (+ (+ (+ a b) (+ c d)) (+ (+ e g) (+ h k)))))))\n"))
+    (s3-r3-csp-loop dir src opts))
+  ;; Fix 8: reverse-order 400-function chain on x86-64 and AArch64 verifies linearly.
+  (let* ((xmir (cat dir "/r3-chain-x64.mir")) (amir (cat dir "/r3-chain-a64.mir"))
+         (xfns (s3-r3-build-x64-chain 0 400 nil))
+         (afns (s3-r3-build-a64-chain 0 400 nil)))
+    (write-file xmir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil (" xfns ") (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "x64 400-fn reverse-order syscall chain linear propagation" "read of syscall-clobbered GPR" (s3-irv xmir "x86-64-linux" t))
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (" afns ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "a64 400-fn reverse-order svc chain linear propagation" "read of syscall-clobbered GPR" (s3-irv amir "aarch64-none" t)))
+  t)
+
+;; Loop over `-O1/-O2/-Os` verifying AArch64 [A-CSP] register-pressure svc+call-leaf fixture.
+(def- s3-r3-csp-loop ((dir str) (src str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let ((opt (car opts)))
+      (s3-ok (cat "AArch64 " opt " [A-CSP] svc->call-leaf->svc->call-leaf under pressure")
+        (list "build/alien" opt "--target" "aarch64-none" "--allow-syscall" "--verify-ir" "--file" src "--out-obj" (cat dir "/r3csp" opt ".o")) "")
+      (s3-r3-csp-loop dir src (cdr opts)))))
+
+;; Build a reverse-order `n`-function x86-64 call chain `f0 -> f1 -> ... -> f_{n-1} (syscall)`.
+(def- s3-r3-build-x64-chain ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "\n")
+    (let ((s (cond
+               ((fx= i 0) "(\"xfn:f0\" 0 16 t ((0 \"xfn:f0\") (18 5) (1 5 4) (20 0) (9 \"xfn:f1\") (10 7 0) (140 \"e\" 0) (141 0) (1 4 5) (19 5) (21)) nil)")
+               ((fx= i (fx- n 1)) (cat "(\"xfn:f" (str i) "\" 0 0 t ((0 \"xfn:f" (str i) "\") (4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (21)) nil)"))
+               (t (cat "(\"xfn:f" (str i) "\" 0 16 t ((0 \"xfn:f" (str i) "\") (18 5) (1 5 4) (20 0) (9 \"xfn:f" (str (fx+ i 1)) "\") (1 4 5) (19 5) (21)) nil)")))))
+      (s3-r3-build-x64-chain (fx+ i 1) n (cons s acc)))))
+
+;; Build a reverse-order `n`-function AArch64 call chain `f0 -> f1 -> ... -> f_{n-1} (svc 0)`.
+(def- s3-r3-build-a64-chain ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "\n")
+    (let* ((nm (cat "f" (str i))) (nx (cat "f" (str (fx+ i 1))))
+           (ev (lambda ((ci str) (ct str)) -> str
+                 (let ((csp (if (equal ci "") "" (cat " (" ci " (call \"" ct "\") 1)"))))
+                   (cat "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls" csp ")) (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))"))))
+           (s (cond
+                ((fx= i 0) (cat "(\"f0\" 0 16 t ((lbl \"f0\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"f1\") (cmp-i 1 0) (cset 0 \"eq\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "3" "f1") ")"))
+                ((fx= i (fx- n 1)) (cat "(\"" nm "\" 0 0 t ((lbl \"" nm "\") (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (ret)) nil " (ev "" "") ")"))
+                (t (cat "(\"" nm "\" 0 16 t ((lbl \"" nm "\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"" nx "\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "3" nx) ")")))))
+      (s3-r3-build-a64-chain (fx+ i 1) n (cons s acc)))))
+
+;; R4 Fixes 1-3: x86-64 verifier regressions (clob spill in l.alloca, dead rbx cmp/test, shifts/div32/ror flags).
+(def- s3-r4-x64-regressions ((dir str) (opts (list str))) -> bool (!fs !fs-ro !io !exec)
+  ;; Fix 1: x86-64 indirect readback of `'clob` dead spill slots via `l.alloca` callee (fixed/slice AND `rel-ok` subslice).
+  (let* ((src1 (cat dir "/r4-fix1.aln")) (mir1 (cat dir "/r4-fix1.mir"))
+         (s1 (cat
+               "(def- hb_read ((s (slice u8)) (idx i64)) -> i64\n"
+               "  (if (or (< idx 0) (>= idx (len s))) (return 0))\n"
+               "  (return (at s idx)))\n"
+               "(def f_fixed ((i i64)) -> i64\n"
+               "  (local-buf buf 32)\n"
+               "  (put! buf 0 7)\n"
+               "  (let ((r i64 (linux-syscall 39)))\n"
+               "    (return (+ r (call-leaf hb_read buf i)))))\n"
+               "(def f_sub ((off i64) (n i64) (idx i64)) -> i64\n"
+               "  (local-buf buf 32)\n"
+               "  (put! buf 0 7)\n"
+               "  (let ((r i64 (linux-syscall 39)))\n"
+               "    (if (or (< off 0) (< n 0) (> n 32) (> off (- 32 n))) (return r)\n"
+               "      (progn (slice-sub sub buf off n) (return (+ r (call-leaf hb_read sub idx)))))))\n")))
+    (write-file src1 s1)
+    (s3-r4-compile-loop dir "r4f1" src1 "x86-64-linux" opts t)
+    (s3-ok "r4-fix1 emit x64 MIR"
+      (list "build/alien" "-O2" "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--file" src1
+        "--out-obj" (cat dir "/r4-fix1.o") "--emit-mir" mir1) "")
+    (let* ((orig (read-file mir1))
+           (p-sub (s/index-of orig "(\"xfn:f_sub\""))
+           (head (if (fx< p-sub 0) (error "missing xfn:f_sub in r4-fix1.mir") (sub orig 0 p-sub)))
+           (tail (sub orig p-sub (len orig)))
+           (find-boff (lambda ((chunk str)) -> str
+                        (let* ((k (s/index-of chunk "(12 4 "))
+                               (s0 (if (fx< k 0) (error "missing sub rsp in r4-fix1.mir") (sub chunk (fx+ k 6) (len chunk))))
+                               (e0 (s/index-of s0 ")"))
+                               (n (s/parse-int-strict (sub s0 0 e0))))
+                          (if (null n) (error "bad sub rsp imm") (str (fx- 0 (fx+ n 8)))))))
+           (boff-fix (funcall find-boff head))
+           (boff-sub (funcall find-boff tail))
+           (m-fix (cat dir "/r4-fix1-fixed.mir"))
+           (m-sub (cat dir "/r4-fix1-sub.mir")))
+      (write-file m-fix (cat (s/replace-all head "(53)" (cat "(53)\n(3 5 " boff-fix " 1)")) tail))
+      (s3-fail "r4-fix1 x64 clob spill in local-buf passed to reading callee (slice)" "overlaps clobbered spill slot"
+        (s3-irv m-fix "x86-64-linux" t))
+      (write-file m-sub (cat head (s/replace-all tail "(53)" (cat "(53)\n(3 5 " boff-sub " 1)"))))
+      (s3-fail "r4-fix1 x64 clob spill in local-buf passed to reading callee (rel-ok subslice)" "overlaps clobbered spill slot"
+        (s3-irv m-sub "x86-64-linux" t))))
+  ;; Fix 2: x86-64 `xav-amir-exec-blk` fast path on dead callee-saved `rbx` outside `4039`.
+  (let* ((mir2 (cat dir "/r4-fix2.mir")) (cmd2 (s3-irv mir2 "x86-64-linux" t))
+         (pfx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 32) (3 5 -16 3) (4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (3 5 -24 1) (2 3 5 -24) (4 1 0) (4 2 0) (4 6 0) (4 7 0) (4 8 0) (4 9 0) (4 10 0) (4 11 0) ")
+         (sfx " (2 3 5 -16) (1 4 5) (19 5) (21)) nil)) (syscall-abi \"linux-syscall\"))\n"))
+    (write-file mir2 (cat pfx "(4 3 1) (10 3 0) (28 3 3)" sfx))
+    (s3-ok "r4-fix2 x64 redefined rbx cmp/test accepted" cmd2 "")
+    (write-file mir2 (cat pfx "(10 3 0)" sfx))
+    (s3-fail "r4-fix2 x64 cmp on dead rbx after redefining 4039 regs rejected" "read of syscall-clobbered GPR" cmd2)
+    (write-file mir2 (cat pfx "(28 3 3)" sfx))
+    (s3-fail "r4-fix2 x64 test on dead rbx after redefining 4039 regs rejected" "read of syscall-clobbered GPR" cmd2))
+  ;; Fix 3: x86-64 `bt-rr -> ctz/clz`, `div32` (238), multi-bit / variable shifts & `ror` OF/flags.
+  (let* ((src3 (cat dir "/r4-fix3.aln")) (mir3 (cat dir "/r4-fix3.mir")) (cmd3 (s3-irv mir3 "x86-64-linux" t))
+         (pfx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) ")
+         (sfx " (21)) nil)) (syscall-abi \"linux-syscall\"))\n"))
+    (write-file src3 (cat
+      "(def bt_ctz ((x i64) (k i64)) -> i64\n"
+      "  (let ((r i64 (linux-syscall 39)))\n"
+      "    (if (!= (bit-and x (shl 1 (bit-and k 63))) 0) (return (+ r (ctz x))) (return (+ r (clz x))))))\n"))
+    (s3-r4-compile-loop dir "r4f3" src3 "x86-64-linux" opts t)
+    (write-file mir3 (cat pfx "(10 0 0) (34 0 1) (140 \"o\" 0) (141 0) (35 0 1) (140 \"l\" 0) (141 0) (36 0 1) (140 \"g\" 0) (141 0) (285 0 1) (140 \"o\" 0) (141 0) (183 0 1) (140 \"o\" 0) (141 0) (34 0 2) (140 \"e\" 0) (141 0)" sfx))
+    (s3-ok "r4-fix3 x64 1-bit shifts/ror->seto and 2-bit shift->sete accepted" cmd3 "")
+    (write-file mir3 (cat pfx "(4 2 0) (4 6 7) (10 0 0) (238 6) (140 \"e\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 div32 (238) invalidates flags before sete" "syscall-clobbered flags" cmd3)
+    (write-file mir3 (cat pfx "(10 0 0) (34 0 2) (140 \"o\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 shl r,2 -> seto rejected" "reads undefined OF flag" cmd3)
+    (write-file mir3 (cat pfx "(10 0 0) (35 0 2) (140 \"l\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 shr r,2 -> setl rejected" "reads undefined OF flag" cmd3)
+    (write-file mir3 (cat pfx "(10 0 0) (36 0 2) (140 \"g\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 sar r,2 -> setg rejected" "reads undefined OF flag" cmd3)
+    (write-file mir3 (cat pfx "(10 0 0) (285 0 2) (140 \"o\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 shl32 r,2 -> seto rejected" "reads undefined OF flag" cmd3)
+    (write-file mir3 (cat pfx "(10 0 0) (4 1 2) (57 0) (140 \"o\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 shl r,cl -> seto rejected" "reads undefined OF flag" cmd3)
+    (write-file mir3 (cat pfx "(10 0 0) (4 1 2) (58 0) (140 \"l\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 shr r,cl -> setl rejected" "reads undefined OF flag" cmd3)
+    (write-file mir3 (cat pfx "(10 0 0) (4 1 2) (67 0) (140 \"g\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 sar r,cl -> setg rejected" "reads undefined OF flag" cmd3)
+    (write-file mir3 (cat pfx "(53) (4 1 2) (57 0) (140 \"e\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 syscall -> shl r,cl -> sete rejected" "syscall-clobbered flags" cmd3)
+    (write-file mir3 (cat pfx "(10 0 0) (183 0 2) (140 \"o\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 ror r,2 -> seto rejected" "reads undefined OF flag" cmd3)
+    (write-file mir3 (cat pfx "(53) (183 0 2) (140 \"e\" 0) (141 0)" sfx))
+    (s3-fail "r4-fix3 x64 syscall -> ror r,2 -> sete rejected" "non-CF" cmd3))
+  t)
+
+;; R4 Fixes 4-7: AArch64 and nested-call verifier regressions.
+(def- s3-r4-a64-regressions ((dir str) (opts (list str))) -> bool (!fs !fs-ro !io !exec)
+  ;; Fix 4: AArch64 fallthrough block ending in `bl` (`aarch64-linux` and `aarch64-none` at `-O1/-O2/-Os`).
+  (let ((src4l (cat dir "/r4-fix4-l.aln")) (src4n (cat dir "/r4-fix4-n.aln"))
+        (mir4 (cat dir "/r4-fix4-neg.mir"))
+        (ev (lambda ((nm str) (ci str) (ct str)) -> str
+              (let ((csp (if (equal ci "") "" (cat " (" ci " (call \"" ct "\") 1)"))))
+                (cat "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls" csp ")) (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))")))))
+    (write-file src4l (cat
+      "(def- w ((fd i64) (n i64)) -> i64 (return (linux-syscall 64 fd n)))\n"
+      "(def f ((a i64) (b i64)) -> i64 (return (if (> a b) (call-leaf w a b) (call-leaf w b a))))\n"))
+    (write-file src4n (cat
+      "(def- w ((fd i64) (n i64)) -> i64 (return (a64-svc0 64 fd n 0 0)))\n"
+      "(def f ((a i64) (b i64)) -> i64 (return (if (> a b) (call-leaf w a b) (call-leaf w b a))))\n"))
+    (s3-r4-compile-loop dir "r4f4l" src4l "aarch64-linux" opts t)
+    (s3-r4-compile-loop dir "r4f4n" src4n "aarch64-none" opts nil)
+    (write-file mir4 (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"w\" 0 0 t ((lbl \"w\") (movz 8 64 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (ret)) nil " (ev "w" "" "") ") "
+      "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"w\") (cbz 1 \".Lz\") (movz 0 1 0) (lbl \".Lz\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "w") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r4-fix4 a64 real terminator cbz reading dead x1 after bl w still rejected" "read of syscall-clobbered GPR"
+      (s3-irv mir4 "aarch64-none" t)))
+  ;; Fix 5: AArch64 dynamic-indexed scalar loads from `local-buf` and `const-bytes` passed to `svc`.
+  (let ((src5l (cat dir "/r4-fix5-l.aln")) (src5n (cat dir "/r4-fix5-n.aln")) (mir5 (cat dir "/r4-fix5.mir")))
+    (write-file src5l (cat
+      "(const-bytes tbl \"abcd\")\n"
+      "(def f_buf ((i i64)) -> i64 (local-buf buf 32) (put! buf 1 3)\n"
+      "  (if (or (< i 0) (>= i 32)) (return 0) (return (linux-syscall 172 (at buf i)))))\n"
+      "(def f_tbl ((i i64)) -> i64\n"
+      "  (if (or (< i 0) (>= i 4)) (return 0) (return (linux-syscall 172 (at tbl i)))))\n"
+      "(def f_tbl_c () -> i64 (return (linux-syscall 172 (at tbl 1))))\n"))
+    (write-file src5n (cat
+      "(const-bytes tbl \"abcd\")\n"
+      "(def f_buf ((i i64)) -> i64 (local-buf buf 32) (put! buf 1 3)\n"
+      "  (if (or (< i 0) (>= i 32)) (return 0) (return (a64-svc0 172 (at buf i) 0 0 0))))\n"
+      "(def f_tbl ((i i64)) -> i64\n"
+      "  (if (or (< i 0) (>= i 4)) (return 0) (return (a64-svc0 172 (at tbl i) 0 0 0))))\n"
+      "(def f_tbl_c () -> i64 (return (a64-svc0 172 (at tbl 1) 0 0 0)))\n"))
+    (s3-r4-compile-loop dir "r4f5l" src5l "aarch64-linux" opts t)
+    (s3-r4-compile-loop dir "r4f5n" src5n "aarch64-none" opts nil)
+    (s3-ok "r4-fix5 emit a64 MIR"
+      (list "build/alien" "-O2" "--alien-s" "--target" "aarch64-linux" "--allow-syscall" "--file" src5l
+        "--out-obj" (cat dir "/r4-fix5.o") "--emit-mir" mir5) "")
+    (s3-mutant mir5 "aarch64-linux" "r4-fix5 a64 local-buf address passed to svc"
+      "(ldr-rb 0 1 0 0)" "(mov-rr 0 1)" "address passed to svc")
+    (s3-mutant mir5 "aarch64-linux" "r4-fix5 a64 const-bytes address passed to svc"
+      "(ldur-b 0 0 1)" "(mov-rr 0 0)" "address passed to svc")
+    (s3-mutant mir5 "aarch64-linux" "r4-fix5 a64 local-buf with stored static address loaded to svc"
+      "(stur-b 2 1 1)" "(adr-lbl 2 \"xbx_dr_fs_u_0\")\n(stur-x 2 1 0)" "address passed to svc"))
+  ;; Fix 6: AArch64 and x86-64 dead caller-saved register sneaking across a non-syscall nested `bl`/`call`.
+  (let* ((amir6 (cat dir "/r4-fix6-a64.mir")) (acmd6 (s3-irv amir6 "aarch64-none" t))
+         (xmir6 (cat dir "/r4-fix6-x64.mir")) (xcmd6 (s3-irv xmir6 "x86-64-linux" t))
+         (src6x (cat dir "/r4-fix6-ipra.aln"))
+         (ev (lambda ((nm str) (ci str) (ct str)) -> str
+               (let ((csp (if (equal ci "") "" (cat " (" ci " (call \"" ct "\") 1)"))))
+                 (cat "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls" csp ")) (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))")))))
+    (write-file amir6 (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"id\" 0 0 t ((lbl \"id\") (ret)) nil " (ev "id" "" "") ") "
+      "(\"h\" 0 16 t ((lbl \"h\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"id\") (add-i 0 0 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "h" "3" "id") ") "
+      "(\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (bl \"h\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "9" "h") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-ok "r4-fix6 a64 clean nested bl id reading live x0 accepted" acmd6 "")
+    (write-file amir6 (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"id\" 0 0 t ((lbl \"id\") (ret)) nil " (ev "id" "" "") ") "
+      "(\"h\" 0 16 t ((lbl \"h\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"id\") (cmp-i 1 0) (bcond \"eq\" \".Lz\") (movz 0 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl \".Lz\") (movz 0 2 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "h" "3" "id") ") "
+      "(\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (bl \"h\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "9" "h") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r4-fix6 a64 Astra repro: dead x1 sneaking across nested bl id rejected" "read of syscall-clobbered GPR" acmd6)
+    (write-file amir6 (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"id\" 0 0 t ((lbl \"id\") (ret)) nil " (ev "id" "" "") ") "
+      "(\"h\" 0 16 t ((lbl \"h\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"id\") (add-r 0 0 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "h" "3" "id") ") "
+      "(\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (bl \"h\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "c" "9" "h") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r4-fix6 a64 Astra add-r repro: dead x1 after bl id rejected" "read of syscall-clobbered GPR" acmd6)
+    (write-file src6x (cat
+      "(def- tiny ((x i64)) -> i64 (return (+ x 1)))\n"
+      "(def caller ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64\n"
+      "  (let* ((r i64 (linux-syscall 39)) (t1 i64 (call-leaf tiny a)))\n"
+      "    (return (+ (+ (+ r t1) (+ b c)) (+ (+ d e) f)))))\n"))
+    (s3-r4-compile-loop dir "r4f6x" src6x "x86-64-linux" opts t)
+    (write-file xmir6 (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil ("
+      "(\"xfn:id\" 0 0 t ((0 \"xfn:id\") (21)) nil) "
+      "(\"xfn:h\" 0 16 t ((0 \"xfn:h\") (18 5) (1 5 4) (20 0) (9 \"xfn:id\") (10 1 0) (5 \"e\" \".Lz\") (4 0 1) (1 4 5) (19 5) (21) (0 \".Lz\") (4 0 2) (1 4 5) (19 5) (21)) nil) "
+      "(\"xfn:c\" 0 16 t ((0 \"xfn:c\") (18 5) (1 5 4) (20 0) (4 0 39) (4 7 0) (4 6 0) (4 2 0) (4 10 0) (4 8 0) (4 9 0) (53) (9 \"xfn:h\") (1 4 5) (19 5) (21)) nil)"
+      ") (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "r4-fix6 x64 dead rcx sneaking across nested call id rejected" "rcx to xfn:h" xcmd6)
+    (write-file xmir6 (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil ("
+      "(\"xfn:id\" 0 0 t ((0 \"xfn:id\") (4 6 99) (21)) nil) "
+      "(\"xfn:h\" 0 16 t ((0 \"xfn:h\") (18 5) (1 5 4) (20 0) (9 \"xfn:id\") (10 6 0) (5 \"e\" \".Lz\") (4 0 1) (1 4 5) (19 5) (21) (0 \".Lz\") (4 0 2) (1 4 5) (19 5) (21)) nil) "
+      "(\"xfn:c\" 0 16 t ((0 \"xfn:c\") (18 5) (1 5 4) (20 0) (4 0 39) (4 7 0) (4 6 0) (4 2 0) (4 10 0) (4 8 0) (4 9 0) (53) (4 6 1) (9 \"xfn:h\") (1 4 5) (19 5) (21)) nil)"
+      ") (syscall-abi \"linux-syscall\"))\n"))
+    (s3-fail "r4-fix6 x64 callee clobbers rsi then non-syscall caller reads rsi rejected" "read of syscall-clobbered GPR" xcmd6))
+  ;; Fix 7: AArch64 `eslots` bit-64 spill preserved across conditional branch & reload.
+  (let* ((amir7 (cat dir "/r4-fix7.mir")) (acmd7 (s3-irv amir7 "aarch64-none" t))
+         (ev7 "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))"))
+    (write-file amir7 (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 32 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (stur-x 1 29 -16) (cmp-i 0 0) (bcond \"eq\" \".Le\") (movz 1 5 0) (lbl \".Le\") (ldur-x 1 29 -16) (movz 0 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " ev7 ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-ok "r4-fix7 a64 bit-64 dead spill reloaded without read accepted" acmd7 "")
+    (write-file amir7 (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 32 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (stur-x 1 29 -16) (cmp-i 0 0) (bcond \"eq\" \".Le\") (movz 1 5 0) (lbl \".Le\") (ldur-x 1 29 -16) (add-r 0 0 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " ev7 ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r4-fix7 a64 bit-64 dead spill reloaded after branch then read rejected" "read of syscall-clobbered GPR" acmd7))
+  t)
+
+;; R5 H2: x86-64 `ror` (op 183 r64 and op 137 r32) soundness across CFG flag joins and undefined OF.
+(def- s3-r5-x64-regressions ((dir str)) -> bool (!fs !io !exec)
+  (let* ((mir (cat dir "/r5-h2.mir")) (cmd (s3-irv mir "x86-64-linux" t))
+         (pfx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (10 7 0) (5 \"e\" \".Lb\") ")
+         (sfx " (0 \".Lt\") (4 0 1) (21)) nil)) (syscall-abi \"linux-syscall\"))\n"))
+    (write-file mir (cat pfx "(163 7 7) (53) (8 \".Lj\") (0 \".Lb\") (78 0 7) (0 \".Lj\") (183 0 5) (5 \"e\" \".Lt\") (4 0 2) (21)" sfx))
+    (s3-fail "r5-h2 probe1 x64 syscall+bsf join -> ror64 5 -> je rejected" "non-CF flag" cmd)
+    (write-file mir (cat pfx "(37 0 7) (8 \".Lj\") (0 \".Lb\") (78 0 7) (0 \".Lj\") (183 0 5) (5 \"e\" \".Lt\") (4 0 2) (21)" sfx))
+    (s3-fail "r5-h2 probe2 x64 imul+bsf join -> ror64 5 -> je rejected" "non-CF flag" cmd)
+    (write-file mir (cat pfx "(37 0 7) (8 \".Lj\") (0 \".Lb\") (34 0 2) (0 \".Lj\") (183 0 1) (5 \"e\" \".Lt\") (4 0 2) (21)" sfx))
+    (s3-fail "r5-h2 probe3 x64 imul+shl2 join -> ror64 1 -> je rejected" "non-CF/OF flag" cmd)
+    (write-file mir (cat pfx "(163 7 7) (53) (8 \".Lj\") (0 \".Lb\") (78 0 7) (0 \".Lj\") (183 0 1) (5 \"e\" \".Lt\") (4 0 2) (21)" sfx))
+    (s3-fail "r5-h2 probe3b x64 syscall+bsf join -> ror64 1 -> je rejected" "non-CF/OF flag" cmd)
+    (write-file mir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (10 7 0) (137 0 5) (5 \"l\" \".Lt\") (4 0 2) (21)" sfx))
+    (s3-fail "r5-h2 probe4 x64 cmp -> ror32 5 (op 137) -> jl rejected" "reads undefined OF flag" cmd)
+    (write-file mir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (137 0 0) (5 \"b\" \".Lt\") (4 0 2) (21)" sfx))
+    (s3-fail "r5-h2 probe4b x64 syscall -> ror32 0 (op 137) -> jb rejected" "syscall-clobbered flags" cmd)
+    (write-file mir (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (10 7 0) (137 0 1) (5 \"l\" \".Lt\") (137 0 5) (5 \"e\" \".Lt\") (4 0 2) (21)" sfx))
+    (s3-ok "r5-h2 pos x64 cmp -> ror32 1 -> jl and ror32 5 -> je accepted" cmd ""))
+  t)
+
+;; R5 H1, M1, and Opus b1n.aln: AArch64 dynamic `str-r*` sa-m, Linux entry `x9..x17` `sys-d`, and `const-bytes` helper.
+(def- s3-r5-a64-regressions ((dir str) (opts (list str))) -> bool (!fs !fs-ro !io !exec)
+  (let ((ev (lambda ((nm str) (ci str) (ct str)) -> str
+              (let ((csp (if (equal ci "") "" (cat " (" ci " (call \"" ct "\") 1)"))))
+                (cat "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls" csp ")) (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))")))))
+    ;; H1: dynamic-indexed `str-rx`/`str-rb` writing `sa-m` (code label `xfn_b1` and `.rodata` `xbx_dr_secret`) into `l.alloca`.
+    (let* ((mir1 (cat dir "/r5-h1.mir")) (cmd1 (s3-irv mir1 "aarch64-linux" t))
+           (mk-h1 (lambda ((val-ins str) (st-ins str) (ld-ins str)) -> str
+                    (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+                      "(\"xfn_b1\" 0 0 t ((lbl \"xfn_b1\") (movz 0 1 0) (ret)) nil " (ev "xfn_b1" "" "") ") "
+                      "(\"f\" 0 64 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) "
+                      "(sub-i 10 29 48) (movz 11 0 0) (stur-x 11 10 0) (stur-x 11 10 8) (stur-x 11 10 16) (stur-x 11 10 24) "
+                      "(and-bm 11 0 0 1) " val-ins " " st-ins " (movz 12 0 0) " ld-ins
+                      " (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) "
+                      "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "" "") ")"
+                      ") (syscall-abi \"linux-syscall\"))\n"))))
+      (write-file mir1 (funcall mk-h1 "(movz 12 7 0)" "(str-rx 12 10 11 1)" "(ldr-rx 0 10 11 1)"))
+      (s3-ok "r5-h1 pos a64 str-rx+ldr-rx clean scalar into svc accepted" cmd1 "")
+      (write-file mir1 (funcall mk-h1 "(adr-lbl 12 \"xfn_b1\")" "(str-rx 12 10 11 1)" "(ldr-rx 0 10 11 1)"))
+      (s3-fail "r5-h1 a64 str-rx+ldr-rx laundering code-label xfn_b1 into svc rejected" "address passed to svc" cmd1)
+      (write-file mir1 (funcall mk-h1 "(adr-lbl 12 \"xbx_dr_secret\")" "(str-rx 12 10 11 1)" "(ldr-rx 0 10 11 1)"))
+      (s3-fail "r5-h1 a64 str-rx+ldr-rx laundering rodata xbx_dr_secret into svc rejected" "address passed to svc" cmd1)
+      (write-file mir1 (funcall mk-h1 "(adr-lbl 12 \"xbx_dr_secret\")" "(str-rb 12 10 11 0)" "(ldur-x 0 10 0)"))
+      (s3-fail "r5-h1 a64 str-rb+ldur-x laundering rodata xbx_dr_secret into svc rejected" "address passed to svc" cmd1))
+    ;; M1: AArch64 Linux entry `sys-d` marks caller-saved scratch `x9..x17` dead (`svc 0 -> bl helper -> bl reader`).
+    (let* ((mir2 (cat dir "/r5-m1.mir")) (cmd2 (s3-irv mir2 "aarch64-linux" t))
+           (mk-m1 (lambda ((rbody str)) -> str
+                    (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+                      "(\"helper\" 0 0 t ((lbl \"helper\") (movz 10 42 0) (movz 0 0 0) (ret)) nil " (ev "helper" "" "") ") "
+                      "(\"reader\" 0 0 t ((lbl \"reader\") " rbody " (ret)) nil " (ev "reader" "" "") ") "
+                      "(\"c\" 0 16 t ((lbl \"c\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (bl \"helper\") (bl \"reader\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+                      "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (9 (call \"helper\") 1) (10 (call \"reader\") 1))) (air-fn \"c\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))"
+                      ") (syscall-abi \"linux-syscall\"))\n"))))
+      (write-file mir2 (funcall mk-m1 "(cmp-i 10 0) (cset 0 \"eq\")"))
+      (s3-fail "r5-m1 a64 linux callee reading dead entry scratch x10 rejected" "read of syscall-clobbered GPR" cmd2)
+      (write-file mir2 (funcall mk-m1 "(movz 10 7 0) (cmp-i 10 0) (cset 0 \"eq\")"))
+      (s3-ok "r5-m1 a64 linux callee defining x10 before read accepted" cmd2 ""))
+    ;; Opus b1n.aln: callee returning clean scalar byte from `const-bytes` passes; returning raw `adr-lbl` fails.
+    (let ((src-n (cat dir "/r5-b1n.aln")) (src-l (cat dir "/r5-b1l.aln"))
+          (mir-b (cat dir "/r5-b1n-neg.mir")))
+      (write-file src-n (cat
+        "(const-bytes tbl \"abcd\")\n"
+        "(def- h ((i i64)) -> i64 (return (at tbl (bit-and i 3))))\n"
+        "(def f ((i i64)) -> i64 (return (a64-svc0 172 (call-leaf h i) 0 0 0)))\n"))
+      (write-file src-l (cat
+        "(const-bytes tbl \"abcd\")\n"
+        "(def- h ((i i64)) -> i64 (return (at tbl (bit-and i 3))))\n"
+        "(def f ((i i64)) -> i64 (return (linux-syscall 172 (call-leaf h i))))\n"))
+      (s3-r4-compile-loop dir "r5b1n" src-n "aarch64-none" opts nil)
+      (s3-r4-compile-loop dir "r5b1l" src-l "aarch64-linux" opts t)
+      (write-file mir-b (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+        "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 0 \"xbx_dr_fs_u_0\") (ret)) nil " (ev "h" "" "") ") "
+        "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
+        ") (syscall-abi \"a64-svc0\"))\n"))
+      (s3-fail "r5-b1n a64 callee returning raw adr-lbl passed to svc rejected" "address passed to svc"
+        (s3-irv mir-b "aarch64-none" t))
+      (write-file mir-b (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+        "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 1 \"f\") (and-bm 0 0 0 1) (ldr-rb 0 1 0 0) (ret)) nil " (ev "h" "" "") ") "
+        "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
+        ") (syscall-abi \"a64-svc0\"))\n"))
+      (s3-fail "r5-b1n a64 callee loading from code-label adr-lbl passed to svc rejected" "address passed to svc"
+        (s3-irv mir-b "aarch64-none" t))))
+  t)
+
+;; R6 regressions: (1) AArch64 `xbx_dr_*` code/local-label exclusion; (2) x86-64 1-bit `ror` OF flag precision.
+(def- s3-r6-regressions ((dir str)) -> bool (!fs !io !exec)
+  (let* ((ev (lambda ((nm str) (ci str) (ct str)) -> str
+               (let ((csp (if (equal ci "") "" (cat " (" ci " (call \"" ct "\") 1)"))))
+                 (cat "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls" csp ")) (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))"))))
+         (amir (cat dir "/r6-a64-dr.mir")) (acmd (s3-irv amir "aarch64-none" t))
+         (xmir (cat dir "/r6-x64-ror.mir")) (xcmd (s3-irv xmir "x86-64-linux" t))
+         (tcmd (list "build/alien-ir-verify" "--air-file" xmir))
+         (xpfx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (10 7 0) ")
+         (jpfx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (10 7 0) (5 \"e\" \".Lb\") ")
+         (tpfx "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 t ((0 \"xfn_t\") (4 0 1) (16 10 \"rt_has_bmi2\") (28 10 10) (5 \"e\" \".Lt\") ")
+         (tjpfx "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 t ((0 \"xfn_t\") (4 0 1) (16 10 \"rt_has_bmi2\") (28 10 10) (5 \"e\" \".Lt\") (10 7 0) (5 \"e\" \".Lb\") ")
+         (xsfx " (0 \".Lt\") (4 0 1) (21)) nil)) (syscall-abi \"linux-syscall\"))\n")
+         (tsfx " (0 \".Lt\") (4 0 1) (21)) nil)))\n"))
+    ;; Catch 1: function or local block label named `xbx_dr_*` must NOT be classified as `.rodata`.
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"xbx_dr_code\" 0 0 t ((lbl \"xbx_dr_code\") (movz 0 1 0) (ret)) nil " (ev "xbx_dr_code" "" "") ") "
+      "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "" "") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r6-c1 a64 direct adr-lbl+ldr-rb of fn xbx_dr_code into svc rejected" "address passed to svc" acmd)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"xbx_dr_code\" 0 0 t ((lbl \"xbx_dr_code\") (movz 0 1 0) (ret)) nil " (ev "xbx_dr_code" "" "") ") "
+      "(\"h\" 0 0 t ((lbl \"h\") (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (ret)) nil " (ev "h" "" "") ") "
+      "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"h\") (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "3" "h") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r6-c1 a64 summary-pass callee loading fn xbx_dr_code into svc rejected" "address passed to svc" acmd)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"xbx_dr_code\" 0 16 t ((lbl \"xbx_dr_code\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 \"xbx_dr_code\") (movz 1 0 0) (ldr-rb 0 0 1 0) (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "xbx_dr_code" "" "") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r6-c1 a64 self-label xbx_dr_code loaded into svc rejected" "address passed to svc" acmd)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (b \".Lskip\") (lbl \"xbx_dr_lbl\") (movz 0 0 0) (lbl \".Lskip\") (adr-lbl 0 \"xbx_dr_lbl\") (movz 1 0 0) (ldr-rb 0 0 1 0) (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "" "") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r6-c1 a64 local block label xbx_dr_lbl rejected" "forbidden AArch64 label definition" acmd)
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ("
+      "(\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 \"xbx_dr_real_0\") (movz 1 0 0) (ldr-rb 0 0 1 0) (movz 8 172 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f" "" "") ")"
+      ") (syscall-abi \"a64-svc0\"))\n"))
+    (s3-ok "r6-c1 pos a64 true rodata xbx_dr_real_0 loaded into svc accepted" acmd "")
+    ;; Catch 2: x86-64 1-bit `ror` (op 183/137) defines CF+OF while preserving ZF/SF/PF; `cnt > 1` leaves OF undefined.
+    (write-file xmir (cat xpfx "(263 0 7) (183 0 1) (5 \"o\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-ok "r6-c2 pos x64 bt -> ror64 1 -> jo accepted" xcmd "")
+    (write-file xmir (cat xpfx "(78 0 7) (183 0 1) (5 \"o\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-ok "r6-c2 pos x64 bsf -> ror64 1 -> jo accepted" xcmd "")
+    (write-file xmir (cat tpfx "(189 0 7) (183 0 1) (5 \"o\" \".Lt\") (4 0 2) (21)" tsfx))
+    (s3-ok "r6-c2 pos x64 tzcnt -> ror64 1 -> jo accepted" tcmd "")
+    (write-file xmir (cat xpfx "(78 0 7) (137 0 1) (5 \"no\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-ok "r6-c2 pos x64 bsf -> ror32 1 -> jno accepted" xcmd "")
+    (write-file xmir (cat tpfx "(189 0 7) (137 0 1) (5 \"o\" \".Lt\") (4 0 2) (21)" tsfx))
+    (s3-ok "r6-c2 pos x64 tzcnt -> ror32 1 -> jo accepted" tcmd "")
+    (write-file xmir (cat xpfx "(34 0 2) (183 0 1) (5 \"o\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-ok "r6-c2 pos x64 shl 2 -> ror64 1 -> jo accepted" xcmd "")
+    (write-file xmir (cat xpfx "(183 0 2) (5 \"o\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-fail "r6-c2 neg x64 cmp -> ror64 2 -> jo rejected" "reads undefined OF flag" xcmd)
+    (write-file xmir (cat xpfx "(137 0 2) (5 \"no\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-fail "r6-c2 neg x64 cmp -> ror32 2 -> jno rejected" "reads undefined OF flag" xcmd)
+    (write-file xmir (cat tpfx "(189 0 7) (183 0 2) (5 \"o\" \".Lt\") (4 0 2) (21)" tsfx))
+    (s3-fail "r6-c2 neg x64 tzcnt -> ror64 2 -> jo rejected" "non-CF/ZF" tcmd)
+    (write-file xmir (cat jpfx "(263 0 7) (8 \".Lj\") (0 \".Lb\") (78 0 7) (0 \".Lj\") (183 0 1) (5 \"e\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-fail "r6-c2 neg x64 bt+bsf join -> ror64 1 -> je rejected" "non-CF/OF flag" xcmd)
+    (write-file xmir (cat tjpfx "(189 0 7) (8 \".Lj\") (0 \".Lb\") (10 7 0) (0 \".Lj\") (183 0 1) (5 \"s\" \".Lt\") (4 0 2) (21)" tsfx))
+    (s3-fail "r6-c2 neg x64 tzcnt+cmp join -> ror64 1 -> js rejected" "non-CF/OF/ZF" tcmd)
+    (write-file xmir (cat tpfx "(189 0 7) (183 0 1) (4 1 2) (57 0) (5 \"o\" \".Lt\") (4 0 2) (21)" tsfx))
+    (s3-fail "r6-c2 neg x64 tzcnt -> ror64 1 -> shl cl -> jo rejected" "non-CF/ZF" tcmd))
+  t)
+
+;; Compile standalone a64-rndr/rndrrs and post-a64-svc0 a64-rndr/rndrrs across all optimization levels.
+(def- s3-r7-rndr-loop ((dir str) (rsrc str) (ssrc str) (opts (list str))) -> bool (!io !exec)
+  (if (null opts) t
+    (let ((opt (car opts)))
+      (s3-ok (cat "r7-1 pos a64-rndr/rndrrs standalone " opt)
+        (list "build/alien" opt "--alien-s" "--target" "aarch64-none" "--allow-priv-isa" "--verify-ir"
+              "--file" rsrc "--out-obj" (cat dir "/r7-rndr" opt ".o")) "")
+      (s3-ok (cat "r7-1 pos a64-svc0 -> rndr/rndrrs " opt)
+        (list "build/alien" opt "--alien-s" "--target" "aarch64-none" "--allow-syscall" "--allow-priv-isa" "--verify-ir"
+              "--file" ssrc "--out-obj" (cat dir "/r7-srndr" opt ".o")) "")
+      (s3-r7-rndr-loop dir rsrc ssrc (cdr opts)))))
+
+;; R7 regressions: (1) AArch64 RNDR/RNDRRS (22816/22817) NZCV def; (2) AArch64 entry esys gating; (3) x64 ja/jbe/seta/cmovbe.
+(def- s3-r7-regressions ((dir str) (opts (list str))) -> bool (!fs !io !exec)
+  (let* ((ev (lambda ((nm str)) -> str
+               (cat "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"" nm "\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))")))
+         (rsrc (cat dir "/r7-rndr.aln"))
+         (ssrc (cat dir "/r7-svc-rndr.aln"))
+         (amir (cat dir "/r7-a64.mir"))
+         (xmir (cat dir "/r7-x64-cc.mir"))
+         (xcmd (s3-irv xmir "x86-64-linux" t))
+         (tcmd (list "build/alien-ir-verify" "--air-file" xmir))
+         (xpfx "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 39) (10 7 0) ")
+         (tpfx "(xa-air-mir-dump \"air\" nil nil ((\"xfn_t\" 0 0 t ((0 \"xfn_t\") (4 0 1) (16 10 \"rt_has_bmi2\") (28 10 10) (5 \"e\" \".Lt\") ")
+         (xsfx " (0 \".Lt\") (4 0 1) (21)) nil)) (syscall-abi \"linux-syscall\"))\n")
+         (tsfx " (0 \".Lt\") (4 0 1) (21)) nil)))\n"))
+    ;; 1. Standalone a64-rndr / a64-rndrrs (--allow-priv-isa) and immediately after a64-svc0 (--allow-syscall --allow-priv-isa).
+    (write-file rsrc (cat "(def f_rndr () -> i64 (let-mv ((v i64) (k i64)) (a64-rndr) (return (+ v k))))\n"
+                          "(def f_rndrrs () -> i64 (let-mv ((v i64) (k i64)) (a64-rndrrs) (return (+ v k))))\n"))
+    (write-file ssrc (cat "(def s_rndr ((nr i64)) -> i64 (let ((r i64 (a64-svc0 nr 0 0 0 0))) (let-mv ((v i64) (k i64)) (a64-rndr) (return (+ (+ r v) k)))))\n"
+                          "(def s_rndrrs ((nr i64)) -> i64 (let ((r i64 (a64-svc0 nr 0 0 0 0))) (let-mv ((v i64) (k i64)) (a64-rndrrs) (return (+ (+ r v) k)))))\n"))
+    (s3-r7-rndr-loop dir rsrc ssrc opts)
+    ;; Non-RNDR mrs-sysreg (24322 CNTVCT_EL0) after svc must keep NZCV dead!
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 16 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) "
+      "(movz 8 172 0) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (svc 0) (mrs-sysreg 0 24322) (cset 0 \"eq\") "
+      "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil " (ev "f") ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r7-1 neg a64 svc -> mrs-sysreg 24322 -> cset still rejected" "syscall-clobbered flags"
+      (append (s3-irv amir "aarch64-none" t) '("--allow-priv-isa")))
+    ;; 2. Entry esys gating: non-syscall a64-alien-s dump does not fail with syscall-clobbered flags; syscall-abi dump still rejects.
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (cset 0 \"eq\") (ret)) nil " (ev "f") ")))\n"))
+    (s3-ok "r7-2 pos non-syscall a64-alien-s entry cset accepted"
+      (list "build/alien-ir-verify" "--air-file" amir "--strict-unpriv" "--target" "aarch64-none") "")
+    (write-file amir (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (cset 0 \"eq\") (ret)) nil " (ev "f") ")) (syscall-abi \"a64-svc0\"))\n"))
+    (s3-fail "r7-2 neg syscall-abi a64-alien-s entry cset rejected" "syscall-clobbered flags"
+      (list "build/alien-ir-verify" "--air-file" amir "--strict-unpriv" "--target" "aarch64-none"))
+    ;; 3. x86-64 sf & 8 (CF+OF+ZF) and sf & 4 (CF+ZF) permit "a" and "be" (ja/jbe/seta/cmovbe) while rejecting js/jl.
+    (write-file xmir (cat xpfx "(78 0 7) (183 0 1) (5 \"a\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-ok "r7-3 pos x64 bsf -> ror64 1 -> ja accepted" xcmd "")
+    (write-file xmir (cat xpfx "(78 0 7) (183 0 1) (5 \"be\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-ok "r7-3 pos x64 bsf -> ror64 1 -> jbe accepted" xcmd "")
+    (write-file xmir (cat xpfx "(78 0 7) (137 0 1) (140 \"a\" 0) (141 0) (21)" xsfx))
+    (s3-ok "r7-3 pos x64 bsf -> ror32 1 -> seta accepted" xcmd "")
+    (write-file xmir (cat xpfx "(78 0 7) (137 0 1) (76 \"be\" 0 7) (21)" xsfx))
+    (s3-ok "r7-3 pos x64 bsf -> ror32 1 -> cmovbe accepted" xcmd "")
+    (write-file xmir (cat xpfx "(78 0 7) (183 0 2) (5 \"a\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-ok "r7-3 pos x64 bsf -> ror64 2 -> ja accepted" xcmd "")
+    (write-file xmir (cat xpfx "(78 0 7) (137 0 2) (5 \"be\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-ok "r7-3 pos x64 bsf -> ror32 2 -> jbe accepted" xcmd "")
+    (write-file xmir (cat tpfx "(189 0 7) (140 \"a\" 0) (141 0) (21)" tsfx))
+    (s3-ok "r7-3 pos x64 tzcnt -> seta accepted" tcmd "")
+    (write-file xmir (cat tpfx "(189 0 7) (76 \"be\" 0 7) (21)" tsfx))
+    (s3-ok "r7-3 pos x64 tzcnt -> cmovbe accepted" tcmd "")
+    (write-file xmir (cat xpfx "(78 0 7) (183 0 1) (5 \"s\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-fail "r7-3 neg x64 bsf -> ror64 1 -> js rejected" "non-CF/OF/ZF" xcmd)
+    (write-file xmir (cat xpfx "(78 0 7) (137 0 1) (5 \"l\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-fail "r7-3 neg x64 bsf -> ror32 1 -> jl rejected" "non-CF/OF/ZF" xcmd)
+    (write-file xmir (cat xpfx "(78 0 7) (183 0 2) (5 \"l\" \".Lt\") (4 0 2) (21)" xsfx))
+    (s3-fail "r7-3 neg x64 bsf -> ror64 2 -> jl rejected" "non-CF/ZF" xcmd)
+    (write-file xmir (cat tpfx "(189 0 7) (5 \"s\" \".Lt\") (4 0 2) (21)" tsfx))
+    (s3-fail "r7-3 neg x64 tzcnt -> js rejected" "non-CF/ZF" tcmd))
+  t)
+
+;; Compile and verify `src` across all `opts` on `target` (`alien-s-flag` adds `--alien-s`).
+(def- s3-r4-compile-loop ((dir str) (tag str) (src str) (target str) (opts (list str)) (alien-s-flag bool)) -> bool (!io !exec)
+  (if (null opts) t
+    (let* ((opt (car opts))
+           (base (list "build/alien" opt "--target" target "--allow-syscall" "--verify-ir"
+                   "--file" src "--out-obj" (cat dir "/" tag opt ".o")))
+           (cmd (if alien-s-flag (append base '("--alien-s")) base)))
+      (s3-ok (cat tag " " target " " opt " --verify-ir") cmd "")
+      (s3-r4-compile-loop dir tag src target (cdr opts) alien-s-flag))))
+
+;; Run all optimization levels for each ELF64 ABI and compile the hosted allowlist.
+(def- s3-suite ((dir str) (qemu (? str))) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((xs (cat dir "/x86.aln")) (as (cat dir "/arm.aln"))
+         (link (fx= (at (sys-exec '("ld.lld" "--version") "") 0) 0))
+         (has-nm (fx= (at (sys-exec '("nm" "--version") "") 0) 0))
+         (arch-r (sys-exec '("uname" "-m") ""))
+         (is-x64-host (and (fx= (at arch-r 0) 0) (equal (s/trim (at arch-r 1)) "x86_64")))
+         (opts '("-O1" "-O2" "-Os")))
+    (if link nil (print "[SKIP] ld.lld not found; hosted Linux live syscall execution"))
+    (if has-nm nil (print "[SKIP] nm not found; undefined-symbol check"))
+    (if is-x64-host nil (print "[SKIP] host arch is not x86_64; x86-64 live syscall execution"))
+    (write-file xs (s3-source nil))
+    (write-file as (s3-source t))
+    (s3-run-opts dir xs as qemu opts nil link has-nm is-x64-host)
+    (s3-hosted dir xs as '("x86-64-linux-android" "aarch64-linux-android"))
+    (write-file xs (s3-bare-source nil))
+    (write-file as (s3-bare-source t))
+    (s3-run-opts dir xs as qemu opts t link has-nm is-x64-host)
+    (s3-source-negatives dir)
+    (s3-air-gate dir)
+    (s3-call-gate dir)
+    (s3-fp-gate dir)
+    (s3-a64-private-buf dir)
+    (s3-a64-static-x4 dir)
+    (s3-r1-a64-dedicated-mask dir opts)
+    (s3-r1-x64-ipra-nhr dir opts)
+    (s3-r1-pass-masks)
+    (s3-r1-hex-args dir)
+    (s3-r2-x64-flags-and-bsx dir)
+    (s3-r2-a64-flags dir)
+    (s3-r2-cross-call dir)
+    (s3-r2-a64-rmw-atomics dir opts)
+    (s3-r3-x64-dead-spill dir opts)
+    (s3-r3-a64-entry-and-indirect dir opts)
+    (s3-r3-op53-flags-pflags dir)
+    (s3-r3-csp-and-linear dir opts)
+    (s3-r4-x64-regressions dir opts)
+    (s3-r4-a64-regressions dir opts)
+    (s3-r5-x64-regressions dir)
+    (s3-r5-a64-regressions dir opts)
+    (s3-r6-regressions dir)
+    (s3-r7-regressions dir opts)
+    (print "alien_s_s3_syscall_test: ALL PASSED")
+    0))
+
+;; Keep filesystem state isolated; QEMU absence only skips AArch64 execution.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu) (print "[SKIP] qemu-aarch64 not found; AArch64 live syscall execution") nil)
+    (sh/with-temp-dir "alien-s-s3-syscall" (lambda ((dir str)) (s3-suite dir qemu)))))

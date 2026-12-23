@@ -801,8 +801,8 @@
     (t nil)))
 
 ;; All per-entry site rules for the plan `ents` of the `bl` at `k` (`nn` the counted slot count): the save area matches
-;; the class and no saved register is overwritten before its reload.
-(def- xav-a64-csp-site-ents-err ((v vec) (sp vec) (k i64) (ents list) (nn i64)) -> (? str)
+;; the class and (outside closed zero-GC `a64-alien-s` ordinary `call-leaf` dumps) no saved register is overwritten before its reload.
+(def- xav-a64-csp-site-ents-err ((v vec) (sp vec) (k i64) (ents list) (nn i64) (s-mode-p bool)) -> (? str)
   (if (null ents)
     nil
     (let* ((e (car ents))
@@ -811,12 +811,12 @@
            (s (xav-a64-csp-run-start v (fx- k 1)))
            (ri (xav-a64-csp-save-reload v sp k s (list (nth 0 e) off)))
            (area-ok (if val-p (xav-a64-csp-in-fp-p off nn) (fx<= (fx+ off 8) (fx* -8 (fx+ nn 1)))))
-           (re (if (and area-ok (fx>= ri 0)) (xav-a64-csp-reload-err v (fx+ k 1) ri (nth 0 e)) nil)))
+           (re (if (and (not s-mode-p) area-ok (fx>= ri 0)) (xav-a64-csp-reload-err v (fx+ k 1) ri (nth 0 e)) nil)))
       (cond
         ((not area-ok) (cat "plan entry " (str e) " save slot does not match its class"))
         ((fx< ri 0) (cat "plan entry " (str e) " is not saved and reloaded around its call"))
         ((not (null re)) re)
-        (t (xav-a64-csp-site-ents-err v sp k (cdr ents) nn))))))
+        (t (xav-a64-csp-site-ents-err v sp k (cdr ents) nn s-mode-p))))))
 
 ;; Normalized `(rg class off)` of a parsed plan entry, or nil when its register name is invalid.
 (def- xav-a64-csp-norm-ent ((e list)) -> any
@@ -849,10 +849,10 @@
 ;; none), a claimed plan equals the recognized one and passes the entry rules, a recognized plan has its site record
 ;; (`k`: sites matched).
 
-(def- xav-a64-csp-sites-loop ((v vec) (sp vec) (i i64) (n i64) (nn i64) (sm map) (k i64) (cm map) (skip map)) -> (? str)
+(def- xav-a64-csp-sites-loop ((v vec) (sp vec) (i i64) (n i64) (nn i64) (sm map) (k i64) (cm map) (skip map) (s-mode-p bool)) -> (? str)
   (cond
     ((fx>= i n) (if (fx= k (map-len sm)) nil "site record names an instruction that is no bl"))
-    ((or (not (eq (car (at v i)) 'bl)) (and (has skip i) (not (has sm i)))) (xav-a64-csp-sites-loop v sp (fx+ i 1) n nn sm k cm skip))
+    ((or (not (eq (car (at v i)) 'bl)) (and (has skip i) (not (has sm i)))) (xav-a64-csp-sites-loop v sp (fx+ i 1) n nn sm k cm skip s-mode-p))
     (t
      (let* ((rr (xav-a64-csp-recognize v sp i nn))
             (rec (car rr))
@@ -862,14 +862,14 @@
          ((and (pairp (cdr rr)) (fx= (nth 2 (get-or cm i (list i '(none) 1))) 1)
                (or (not (null cl0)) (xav-a64-csp-cold-capable-p (nth 1 (get-or cm i (list i '(none) 1))))))
           (cat "@" (str i) ": GC slot saved and reloaded around the call without a nil scrub: " (str (cdr rr))))
-         ((and (null rec) (null cl0)) (xav-a64-csp-sites-loop v sp (fx+ i 1) n nn sm k cm skip))
+         ((and (null rec) (null cl0)) (xav-a64-csp-sites-loop v sp (fx+ i 1) n nn sm k cm skip s-mode-p))
          ((null cl0) (cat "@" (str i) ": bl saves and reloads caller-saved registers but has no site record"))
          ((fx= (cdr (xav-a64-csp-origin v i n)) 0) (cat "@" (str i) ": site record on a noreturn trap call"))
          ((not (xav-a64-csp-set-eq-p cl rec))
           (cat "@" (str i) ": site plan " (str cl) " differs from the machine saves and reloads " (str rec)))
          (t
-          (let ((ee (xav-a64-csp-site-ents-err v sp i cl nn)))
-            (if (stringp ee) (cat "@" (str i) ": " ee) (xav-a64-csp-sites-loop v sp (fx+ i 1) n nn sm (fx+ k 1) cm skip)))))))))
+          (let ((ee (xav-a64-csp-site-ents-err v sp i cl nn s-mode-p)))
+            (if (stringp ee) (cat "@" (str i) ": " ee) (xav-a64-csp-sites-loop v sp (fx+ i 1) n nn sm (fx+ k 1) cm skip s-mode-p)))))))))
 
 ;; Set of the call indices whose record is an `(air ...)` origin of an AIR call that is no eligible cold safepoint: an
 ;; ordinary call, whose frame stores and loads around it are spills, not a save plan.
@@ -1314,13 +1314,14 @@
          (ov (if (vecp b) (at b 0) (apply vec (xav-a64-csp-nils n nil)))))
     (bind (e2 bound) (xav-a64-csp-calls-loop prep af v 0 n cm ov 0 (map))
       (let* ((sp (xav-a64-csp-spans v 0 n nil nil nil nil))
+             (s-mode-p (and (fx>= (vec-len prep) 12) (not (null (at prep 11)))))
              (e2m (if (and (null e2) (vecp af)) (xav-a64-csp-missing-calls prep af v (at b 1) (at b 2) bound 0) nil)))
         (cond
           ((not (null e2)) e2)
           ((not (null e2m)) e2m)
           ((and (vecp af) (xav-a64-csp-elig-err prep af cm sm bound ov)) (xav-a64-csp-elig-err prep af cm sm bound ov))
-          ((xav-a64-csp-sites-loop v sp 0 n nn sm 0 cm (xav-a64-csp-ordinary prep af cm))
-           (xav-a64-csp-sites-loop v sp 0 n nn sm 0 cm (xav-a64-csp-ordinary prep af cm)))
+          ((xav-a64-csp-sites-loop v sp 0 n nn sm 0 cm (xav-a64-csp-ordinary prep af cm) s-mode-p)
+           (xav-a64-csp-sites-loop v sp 0 n nn sm 0 cm (xav-a64-csp-ordinary prep af cm) s-mode-p))
           ((null af) (xav-a64-csp-tokens prep nil v cm sm nil (map) (map) nn fent sp (map)))
           (t
            (bind (e3 dm al) (xav-a64-csp-defs-check af v ov bound sp ds (at b 1) cm)

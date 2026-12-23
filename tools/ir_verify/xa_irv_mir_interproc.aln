@@ -527,7 +527,7 @@
   -> (values bool xai-int-set i64)
   (if (null bids)
     (values t seen fuel)
-    (bind (ok s2 f2) (xav-amir-tsv-dead-p imap n lmap rb rret jctx (car (at (car jctx) (car bids))) seen fuel)
+    (bind (ok s2 f2) (xav-amir-tsv-dead-p imap n lmap rb rret jctx (car (at (at jctx 0) (car bids))) seen fuel)
       (if ok (xav-amir-tsv-dead-jtbl imap n lmap rb rret jctx (cdr bids) s2 f2) (values nil s2 f2)))))
 
 ;; True when GPR bit `rb` is dead on every path from `i`: each path fully rewrites it (never cmov, setcc or another
@@ -536,7 +536,7 @@
 ;; marker (xav-amir-tsv-mv-store-p) reads rdx/rcx/r8, a runtime call its argument mask and leaves `rb` as it was; a user
 ;; call or transfer, an unverified indirect transfer, any transfer to rt_unwind_return (which hands the unwind target
 ;; the multi-value registers too), an unknown label or running out of `fuel` fails closed. Verified jump-table
-;; dispatches (`op 60` resolving in `jctx` = `(bmap . jmap)` when `rb` is not the target register) check every arm.
+;; dispatches (`op 60` resolving in `jctx` = `(vec bmap jmap allow-sys)` when `rb` is not the target register) check every arm.
 ;; Labels already walked (`seen`) count as covered, which closes loops. Returns `(values dead seen fuel)`.
 (def- xav-amir-tsv-dead-p ((imap xai-inst-vec) (n i64) (lmap xai-str-int-map) (rb i64) (rret i64) jctx (i i64)
                            (seen xai-int-set) (fuel i64))
@@ -555,11 +555,11 @@
         ((or (fx= op 5) (fx= op 7) (fx= op 9)) (xav-amir-tsv-dead-xfer imap n lmap rb rret jctx i ins op seen fuel))
         ((fx= op 60)
          (let ((treg (xav-i1 ins)))
-           (if (or (null jctx) (not (fixnump treg)) (not (fx= (fxand rb (xav-bitm treg)) 0)))
+           (if (or (null jctx) (null (at jctx 0)) (not (fixnump treg)) (not (fx= (fxand rb (xav-bitm treg)) 0)))
              (values nil seen fuel)
              (bind (_jl tlbl) (xav-amir-jtbl-load-site imap 0 (fx- i 1) treg 3)
-               (if (and (stringp tlbl) (has (cdr jctx) tlbl))
-                 (xav-amir-tsv-dead-jtbl imap n lmap rb rret jctx (get (cdr jctx) tlbl) seen (fx- fuel 1))
+               (if (and (stringp tlbl) (has (at jctx 1) tlbl))
+                 (xav-amir-tsv-dead-jtbl imap n lmap rb rret jctx (get (at jctx 1) tlbl) seen (fx- fuel 1))
                  (values nil seen fuel))))))
         ((or (fx= op 6) (fx= op 8) (fx= op 59)) (values nil seen fuel))
         (t
@@ -749,39 +749,40 @@
 (def- xav-amir-blk-arg-xfer ((imap xai-inst-vec) (ins list) (idx i64) (end i64) (l2b xai-str-int-map) (is-jtbl bool)
                              (trap-succ bool) (entry-p bool) (ngc i64) jctx (used i64) (defd i64) (callees list) (avail i64))
   (bind (rm dm callee) (xav-amir-xfer-arg-use imap ins idx is-jtbl)
-    (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc jctx (fxor used (fxand rm avail))
-      (fxor defd (fxand dm 53199)) (if (null callee) callees (cons (cons callee avail) callees)))))
+    (let ((dm (if (and (fx= (car ins) 9) jctx (at jctx 2) (not (null callee))) (fxand dm 1) dm)))
+      (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc jctx (fxor used (fxand rm avail))
+        (fxor defd (fxand dm 53199)) (if (null callee) callees (cons (cons callee avail) callees))))))
 
-;; xav-amir-blk-arg-sum step for any other instruction: its GPR reads are uses, and only a full write (never cmov,
-;; setcc, bsf/bsr or syscall) defines its destination.
+;; Record all implicit syscall inputs on the callee edge. Only rax gets a usable result;
+;; cmov, setcc and bsf/bsr cannot be assumed to define their destination.
 (def- xav-amir-blk-arg-plain ((imap xai-inst-vec) (ins list) (op i64) (idx i64) (end i64) (l2b xai-str-int-map)
                               (is-jtbl bool) (trap-succ bool) (entry-p bool) (ngc i64) jctx (used i64) (defd i64) (callees list)
                               (avail i64))
   (bind (rm wm _xr _xw) (xav-amir-rw-masks ins)
-    (let ((full-w (not (or (fx= op 76) (fx= op 140) (fx= op 78) (fx= op 139) (fx= op 53)))))
+    (let* ((sys-p (and (fx= op 53) jctx (at jctx 2))) (rm (if sys-p (xav-amir-syscall-read-mask) rm))
+           (defs (cond (sys-p 1) ((or (fx= op 76) (fx= op 140) (fx= op 78) (fx= op 139) (fx= op 53)) 0) (t wm))))
       (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc jctx (fxor used (fxand rm avail))
-        (if full-w (fxor defd (fxand wm 53199)) defd) callees))))
+        (fxor defd (fxand defs 53199)) callees))))
 
 ;; Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`.
 (def- xav-amir-fn-arg-blks ((b i64) (nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map)
                             (fn-name str) (ngc i64) (has-jtbl bool) (jtbl-map xai-jtbl-map) (acc (!vec any)) (acyc bool)
-                            (cl list))
+                            (cl list) jctx)
   (if (fx>= b nb)
     (values t acc acyc cl)
     (bind (succs is-jtbl err _dt) (xav-amir-block-succs b nb bmap imap llist l2b fn-name has-jtbl jtbl-map)
       (if (not (null err))
         (xav-amir-fn-arg-blks (fx+ b 1) nb bmap imap llist l2b fn-name ngc has-jtbl jtbl-map
-          (put acc b (vec 53199 0 nil nil)) acyc cl)
+          (put acc b (vec 53199 0 nil nil)) acyc cl jctx)
         (let* ((br (at bmap b))
                (trap-succ (and (pairp succs) (null (cdr succs))
                                (let ((sbr (at bmap (car succs))))
-                                 (xav-amir-trap-leaf-blk-p imap (car sbr) (cdr sbr) nil))))
-               (jctx (if has-jtbl (cons bmap jtbl-map) nil)))
+                                 (xav-amir-trap-leaf-blk-p imap (car sbr) (cdr sbr) nil)))))
           (bind (u d cs) (xav-amir-blk-arg-sum imap (car br) (cdr br) l2b is-jtbl trap-succ (fx= b 0) ngc jctx 0 0 nil)
             (xav-amir-fn-arg-blks (fx+ b 1) nb bmap imap llist l2b fn-name ngc has-jtbl jtbl-map
               (put acc b (vec u d succs cs)) (and acyc (xav-amir-succs-after-p succs b))
               (let ((cl1 (if (null cs) cl (xav-amir-cs-tgts cs cl))))
-                (if (xav-amir-has-blk-p succs 0) (cons fn-name cl1) cl1)))))))))
+                (if (xav-amir-has-blk-p succs 0) (cons fn-name cl1) cl1)) jctx)))))))
 
 ;; True when block id `k` is in `succs`.
 (def- xav-amir-has-blk-p ((succs xai-int-list) (k i64)) -> bool
@@ -874,7 +875,7 @@
 ;; its references to other user functions (direct transfers, lea-rip entry addresses) and static closure records into
 ;; `xrefs` as `(fn callees erefs crefs)` (xav-amir-env-callers, xav-env-ungrounded, xav-sclo-roots).
 (def- xav-amir-interproc-fn (fe (masks xai-str-int-map) (cfgs list) (mvmap xai-str-int-map) (edges list) (icache map)
-                             (xrefs list))
+                             (xrefs list) (allow-sys bool))
   (let* ((fn-name (str (nth 0 fe)))
          (idx-res (xav-index-fn (nth 4 fe)))
          (n (nth 0 idx-res))
@@ -886,8 +887,9 @@
          (has-jtbl (fx= (xav-list-len fe) 6))
          (jmap (if has-jtbl
                  (bind (jok _je jm _cl) (xav-amir-build-jtbl-map (nth 5 fe) l2b fn-name (map) (map)) (if jok jm (map)))
-                 (map))))
-    (bind (ok-s bsum acyc cl) (xav-amir-fn-arg-blks 0 nb bmap imap llist l2b fn-name (nth 1 fe) has-jtbl jmap (vec-make nb nil) t nil)
+                 (map)))
+         (jctx (if (or has-jtbl allow-sys) (vec (if has-jtbl bmap nil) jmap allow-sys) nil)))
+    (bind (ok-s bsum acyc cl) (xav-amir-fn-arg-blks 0 nb bmap imap llist l2b fn-name (nth 1 fe) has-jtbl jmap (vec-make nb nil) t nil jctx)
       (bind (mk tcs) (xav-amir-fn-mv-scan imap 0 n l2b 5 nil)
         (let* ((m0 (if ok-s (xav-amir-fn-live-in nb bsum masks acyc) 53199))
                (init-k (cond ((fx<= mk 1) 1) ((fx> mk 4) 5) (t mk)))
@@ -908,11 +910,11 @@
                                (mvmap xai-str-int-map) (edges list) (icache map) (xrefs list))
   (if (null fents)
     (values nil masks cfgs mvmap edges icache xrefs)
-    (let ((berr (xav-amir-fn-bounds-err (car fents) (if (pairp llmaps) (car llmaps) nil) (nth 0 bx) (nth 1 bx) (nth 2 bx)
-                  (if (fx>= (xav-list-len bx) 4) (nth 3 bx) nil))))
+    (let* ((bopts (if (fx>= (xav-list-len bx) 4) (or (nth 3 bx) 0) 0))
+           (berr (xav-amir-fn-bounds-err (car fents) (if (pairp llmaps) (car llmaps) nil) (nth 0 bx) (nth 1 bx) (nth 2 bx) bopts)))
       (if (not (null berr))
         (values berr masks cfgs mvmap edges icache xrefs)
-        (bind (m1 c1 v1 e1 i1 x1) (xav-amir-interproc-fn (car fents) masks cfgs mvmap edges icache xrefs)
+        (bind (m1 c1 v1 e1 i1 x1) (xav-amir-interproc-fn (car fents) masks cfgs mvmap edges icache xrefs (not (fx= (fxand bopts 4) 0)))
           (xav-amir-interproc-init (cdr fents) (if (pairp llmaps) (cdr llmaps) nil) bx m1 c1 v1 e1 i1 x1))))))
 
 ;; One inter-procedural least-fixed-point pass of the argument masks over the summaries `cfgs`: (values masks chg).
@@ -1747,7 +1749,7 @@
 ;; tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one; a verified
 ;; `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`; pure ISR prologue saves of `x1..x7`
 ;; in block 0 restored only in epilogue tails do not count as argument reads).
-(def- xav-a64-arg-blk ((imap vec) (s i64) (i i64) (e i64) (bmap vec) (l2b xai-str-int-map) (entry-p bool) (use i64) (def i64) (cs list))
+(def- xav-a64-arg-blk ((imap vec) (s i64) (i i64) (e i64) (bmap vec) (l2b xai-str-int-map) (entry-p bool) (use i64) (def i64) (cs list) (sys-kill i64))
   -> (values i64 i64 list)
   (if (fx>= i e)
     (values use def cs)
@@ -1755,9 +1757,9 @@
            (op (car ins)))
       (cond
         ((and (eq op 'stp-pre) (xav-a64-arena-uw-bracket-p imap i e))
-         (xav-a64-arg-blk imap s (fx+ i 13) e bmap l2b entry-p use def cs))
+         (xav-a64-arg-blk imap s (fx+ i 13) e bmap l2b entry-p use def cs sys-kill))
         ((and (eq op 'stp-pre) (xav-a64-otel-catch-uw-bracket-p imap i e))
-         (xav-a64-arg-blk imap s (fx+ i 11) e bmap l2b entry-p use def cs))
+         (xav-a64-arg-blk imap s (fx+ i 11) e bmap l2b entry-p use def cs sys-kill))
         (t
          (let* ((avail (fxand 255 (fxxor def -1)))
                 (tgt (case op ((b bl) (xav-i1 ins)) ((bcond cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil)))
@@ -1767,11 +1769,12 @@
                 (tgu (and (stringp tg) (not (string-eq-at tg 0 "rt_"))))
                 (xu (if tgu 0 (xav-a64-arg-xfer-use imap s i ins op tgt rt)))
                 (pskip (if entry-p (xav-a64-arg-pro-skip imap i ins bmap l2b) 0))
-                (rm (fxand (fxand (xav-a64-arg-read-mask ins) 255) (fxxor pskip -1)))
+                (sys-p (and (eq op 'svc) (fx> sys-kill 0)))
+                (rm (if sys-p (xav-a64-syscall-read-mask sys-kill) (fxand (xav-a64-arg-read-mask ins) (fxxor pskip -1))))
+                (wm (cond (sys-p sys-kill) ((or (eq op 'bl) (eq op 'blr)) 255) (t (xav-a64-gpr-write-mask ins))))
                 (u1 (fxor use (fxand (fxor rm xu) avail))))
-           (xav-a64-arg-blk imap s (fx+ i 1) e bmap l2b entry-p u1
-             (if (or (eq op 'bl) (eq op 'blr)) (fxor def 255) (fxor def (fxand (xav-a64-gpr-write-mask ins) 255)))
-             (cond (tgu (cons (cons tg avail) cs)) ((and far (not rt)) (cons (cons tgt avail) cs)) (t cs)))))))))
+           (xav-a64-arg-blk imap s (fx+ i 1) e bmap l2b entry-p u1 (fxor def (fxand wm 255))
+             (cond (tgu (cons (cons tg avail) cs)) ((and far (not rt)) (cons (cons tgt avail) cs)) (t cs)) sys-kill)))))))
 
 ;; Block summaries `(vec use def succs callees)` of liveness CFG `cfg` (xav-a64-x9-cfg) from block `b` up, consed onto
 ;; `acc` in reverse block order.
@@ -1781,15 +1784,15 @@
     (let* ((imap (nth 0 cfg))
            (bmap (nth 1 cfg))
            (br (at bmap b)))
-      (bind (u d cs) (xav-a64-arg-blk imap (car br) (car br) (cdr br) bmap (nth 3 cfg) (fx= b 0) 0 0 nil)
+      (bind (u d cs) (xav-a64-arg-blk imap (car br) (car br) (cdr br) bmap (nth 3 cfg) (fx= b 0) 0 0 nil (nth 10 cfg))
         (xav-a64-arg-sums cfg (fx+ b 1)
-          (cons (vec u d (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) (nth 4 cfg) (nth 5 cfg)) cs) acc))))))
+          (cons (vec u d (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) nil (nth 5 cfg)) cs) acc))))))
 
-;; Union of the argument masks of successors `succs` in `lin` (catch handlers of `addr` excluded: the unwinder enters
-;; them with its own x0..x7) and of the `(callee . available)` contributions `cs` under the callee masks `masks`.
+;; Union of the argument masks of ordinary CFG successors `succs` in `lin` (synthetic catch-handler edges are omitted
+;; by passing `nil` for `addr` to `xav-a64-x9-succs`, so ordinary branches to `adr-lbl`-referenced blocks are kept)
+;; and of the `(callee . available)` contributions `cs` under the callee masks `masks`.
 (def- xav-a64-arg-out ((succs list) (addr list) (lin map) (cs list) (masks xai-str-int-map)) -> i64
-  (fxor (xav-list-fold (lambda ((acc i64) (sb i64)) -> i64 (if (xav-amir-has-blk-p addr sb) acc (fxor acc (get-or lin sb 0))))
-          0 succs)
+  (fxor (xav-list-fold (lambda ((acc i64) (sb i64)) -> i64 (fxor acc (get-or lin sb 0))) 0 succs)
         (xav-list-fold (lambda ((acc i64) c) -> i64 (fxor acc (fxand (get-or masks (car c) 255) (cdr c)))) 0 cs)))
 
 ;; One backward pass over the summaries `bs` (block `b` down to 0): (values lin changed).
@@ -2358,13 +2361,13 @@
 ;; fails the operand pre-check (xav-a64-verify-fn rejects it then); `tgts` the labels its transfers and `adr-lbl`s name
 ;; and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
 ;; xav-a64-verify-fn instead of indexing the function twice.
-(def- xav-a64-x9-cfg (fe (strict-p bool)) -> list
+(def- xav-a64-x9-cfg (fe (strict-p bool) (sys-kill i64)) -> list
   (if (not (and (pairp fe) (fx>= (xav-list-len fe) 5) (stringp (nth 0 fe)) (pairp (nth 4 fe))))
     nil
     (let* ((insts (nth 4 fe))
            (imap (apply vec insts))
            (n (vec-len imap)))
-      (bind (pe has-crc) (xav-a64-precheck-loop imap 0 n nil (nth 0 fe) strict-p)
+      (bind (pe has-crc) (xav-a64-precheck-loop-opts imap 0 n nil nil (nth 0 fe) strict-p nil (and (fx> sys-kill 0) (eq (nth 3 fe) t)))
         (if (not (equal pe ""))
           nil
           (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
@@ -2372,7 +2375,7 @@
                  (l2b (nth 1 ix)))
             (bind (addr tgts scl) (xav-a64-addr-tgts imap 0 n l2b (nth 0 fe) nil nil nil)
               (list imap bmap (vec-len bmap) l2b addr (xav-a64-jt-blks (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil) l2b nil (map))
-                    tgts (nth 2 ix) (reverse scl) has-crc))))))))
+                    tgts (nth 2 ix) (reverse scl) has-crc sys-kill))))))))
 
 ;; One walk over `imap[i..n)` (function `fn`): (values addr tgts scl), `addr` the blocks of the local labels that
 ;; `adr-lbl` / `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs), `tgts` the labels other than `fn`
@@ -2418,25 +2421,42 @@
         (xav-a64-env-round (cdr cfgs) env fresh added)
         (xav-a64-env-round (cdr cfgs) (put env (cat "\n" nm) t) fresh (put added nm t))))))
 
+;; Precheck the symbolic instruction stream and gather a CRC32C presence bit in one pass.
+(def xav-a64-precheck-loop-opts ((imap vec) (i i64) (n i64) (prev-trap-bl bool) (has-crc bool)
+                                 (fn-name str) (strict-p bool) (allow-priv bool) (allow-sys bool)) -> (values str bool)
+  (if (fx>= i n)
+    (values "" has-crc)
+    (let* ((ins (at imap i))
+           (e (xav-a64-check-inst-op ins fn-name i prev-trap-bl strict-p allow-priv allow-sys)))
+      (if (not (equal e ""))
+        (values e has-crc)
+        (let ((is-trap-bl (and (pairp ins) (eq (car ins) 'bl) (xav-a64-trap-lbl-p (xav-i1 ins))))
+              (hc1 (or has-crc (xav-a64-crc32-op-p (car ins)))))
+          (xav-a64-precheck-loop-opts imap (fx+ i 1) n is-trap-bl hc1 fn-name strict-p allow-priv allow-sys))))))
+
 ;; First round of the inter-procedural x9 summary fused with building the liveness CFGs, so each function's code is
 ;; walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
 ;; dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
 ;; (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
 (def xav-a64-env-cfgs (fents (env xai-str-set) (strict-p bool)) -> (values list xai-str-set xai-str-set)
-  (xav-a64-env-cfgs-loop (if (pairp fents) fents nil) nil env (map) strict-p))
+  (xav-a64-env-cfgs-opts fents env strict-p 0))
+
+;; Build liveness CFGs with the caller's raw Linux syscall policy.
+(def xav-a64-env-cfgs-opts (fents (env xai-str-set) (strict-p bool) (sys-kill i64)) -> (values list xai-str-set xai-str-set)
+  (xav-a64-env-cfgs-loop (if (pairp fents) fents nil) nil env (map) strict-p sys-kill))
 
 ;; Loop of xav-a64-env-cfgs over the remaining entries `fents`.
-(def- xav-a64-env-cfgs-loop ((fents list) (cfgs list) (env xai-str-set) (added xai-str-set) (strict-p bool))
+(def- xav-a64-env-cfgs-loop ((fents list) (cfgs list) (env xai-str-set) (added xai-str-set) (strict-p bool) (sys-kill i64))
   -> (values list xai-str-set xai-str-set)
   (if (not (pairp fents))
     (values cfgs env added)
     (let* ((fe (car fents))
            (nm (if (pairp fe) (car fe) nil))
-           (cfg (xav-a64-x9-cfg fe strict-p)))
+           (cfg (xav-a64-x9-cfg fe strict-p sys-kill)))
       (if (and (pairp cfg) (stringp nm) (not (xav-a64-env-fn-p nm env))
                (xav-a64-x9-live-in-p cfg env (map) (fx+ (nth 2 cfg) 2)))
-        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) (put env (cat "\n" nm) t) (put added nm t) strict-p)
-        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) env added strict-p)))))
+        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) (put env (cat "\n" nm) t) (put added nm t) strict-p sys-kill)
+        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) env added strict-p sys-kill)))))
 
 ;; Environment readers of an AArch64 dump with no verified producer (xav-env-ungrounded over the liveness CFGs `cfgs`,
 ;; whose targets are the labels each function transfers to or takes the address of; `env` the x9 readers of

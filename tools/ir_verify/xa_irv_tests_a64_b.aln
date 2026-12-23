@@ -2033,6 +2033,13 @@
                (not (fx= (at gst-ldp 14) b19))
                (not (fx= (map-len (at gst-ldp 15)) 0)))
            "gc ldp-post 29 30 31 unit: failed to update rr/nfx/am/pf/cs/om for x29/x30 while preserving x19")
+          ((let* ((st-sa (put (put (xav-a64-entry-st) 23 (put (put (map) -32 95) -40 66)) 25 3))
+                  (d1 (xav-a64-st-drop-sa-mask st-sa 1 -32))
+                  (d2 (xav-a64-st-drop-sa-mask d1 2 -40)))
+             (or (not (fx= (get-or (at d1 23) -32 0) 77))
+                 (not (fx= (get-or (at d2 23) -40 0) 64))
+                 (not (fx= (at d2 25) 0))))
+           "xav-a64-st-drop-sa-mask unit: failed to preserve eslots bit 64 while clearing sa bits")
           (t (xav-a64-rmv-unit-err)))))))))))
 
 ;; Build an AIR-bound `-v2` A-CSP dump with `ngc = 2`, saving `x19` and `x23..x25`, running `body` (on `val` args

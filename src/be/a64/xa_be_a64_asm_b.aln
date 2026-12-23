@@ -2024,7 +2024,8 @@
        (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
     ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr) (xa-be-a64-peep-gbit (nth 3 ins)))
     (blr (fxor (fxor bl-use (xa-be-a64-peep-gbit (cadr ins))) 140736951484416))
-    (svc 536871231)
+    ;; Bare-metal a64-svc0 uses x0..x3,x8 (271) and kills x0..x18 (524287); Linux svc uses/kills x0..x5,x8 (319).
+    (svc (if (and (pairp (cdr (cdr ins))) (eq (nth 2 ins) 'a64-svc0)) 281474439840015 171261821247))
     ((casal-x casal-w casal-h casal-b)
      (fxor (fxor (xa-be-a64-peep-gbit (cadr ins))
              (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))

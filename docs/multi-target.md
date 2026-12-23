@@ -140,6 +140,11 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   Mach-O targets (`aarch64-apple-none` and hosted `--alien-s --target aarch64-apple-{darwin,ios,ios-sim}`)
   emit Mach-O64 `.o` via `--out-obj` (rejecting `--out-elf`, and rejecting `--out-bin` on hosted `--alien-s`
   targets).
+- Raw syscalls are off by default. With `--allow-syscall`, `(linux-syscall ...)` is available only on
+  explicit `x86-64-linux`, `aarch64-linux`, `x86-64-linux-android`, and `aarch64-linux-android` targets.
+  Use `(x64-syscall0 ...)` for `x86-64-none` and `(a64-svc0 ...)` for `aarch64-none`. Apple, WebAssembly,
+  and Win64 reject the flag, and ISR leaves cannot issue these calls. See [Typed Alien-S](alien-s.md) for
+  register assignments and clobbers.
 - Enforce fail-closed safety by default: GPR-only integer baseline (`--allow-fp-simd` opts into non-ISR
   unboxed `f32`/`f64` scalars with up to 8 FP parameters uniformly across x86-64, AArch64, and
   `wasm32-none`, portable baseline SSE2/NEON/Wasm SIMD128 `v128` SIMD locals/computations only, and hardware
@@ -147,7 +152,7 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   `aarch64-none`, while Apple ARM64 targets enable ARMv8.1 CRC32 architecturally), unprivileged AIR/MIR
   (`--allow-priv-isa` opts into target-matching `l.isa` intrinsics), configurable `--leaf-align` and
   `--trap-mode inline|extern|sym:NAME`, and full Tier-B MIR verification via `--verify-ir`
-  (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32]`;
+  (`build/alien-ir-verify --target *-none --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-syscall]`;
   `wasm32-none` audits the staged object with `--verify-wasm-fs`; see
   [CLI & Tooling](cli-and-tooling.md#freestanding-typed-alien-s----lean---alien-s-flags)).
 

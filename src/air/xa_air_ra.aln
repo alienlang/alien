@@ -858,8 +858,7 @@
     (reverse acc)
     (let ((vid (xa-air-ra-vmap-get vmap (xa-air-v-dst-name (car dsts)))))
       (xa-air-ra-bridge-dst-vids (cdr dsts) vmap (if (null vid) acc (cons vid acc))))))
-
-;; Build uses preserving raw argument positions (handles closure arg0, call ABI regs, and x86-64 fixed div/mul/shift).
+;; Build raw-position uses for closure/call ABI, Linux syscall, and x86-64 fixed div/mul/shift.
 (def xa-air-ra-bridge-build-uses-raw (raw-args raw-idx vmap vrep-m opstr target call-p clo-call-p x64-p gidx fidx acc)
   (if (null raw-args)
     (if (or (null acc) (null (cdr acc))) acc (reverse acc))
@@ -882,6 +881,7 @@
                           ((eq rk 'simd) 'fp)
                           (t (let ((targs (xa-air-ra-tgt-args target)))
                                (if (fx< gidx (xa-list-len targs)) (list 'fixed (nth gidx targs)) 'any)))))
+                       ((and (equal opstr "raw-x64-syscall") (fx< raw-idx 7)) (list 'fixed (nth raw-idx '("rax" "rdi" "rsi" "rdx" "r10" "r8" "r9"))))
                        ((and x64-p (fx<= raw-idx 1) (fx>= (len opstr) 5) (fx= (char-code-at opstr 0) 108) (fx= (char-code-at opstr 1) 46))
                         (let ((c2 (char-code-at opstr 2)))
                           (cond
@@ -905,7 +905,6 @@
               (xa-air-ra-bridge-build-uses-raw
                 (cdr raw-args) (fx+ raw-idx 1) vmap vrep-m opstr target call-p clo-call-p x64-p gidx1 fidx1
                 (cons (xa-air-ra-mk-use vid con) acc)))))))))
-
 ;; Build defs separating GPR vs FP return regs and checking raw arg0 for tied0
 (def xa-air-ra-bridge-build-defs (dvids idx vrep-m opstr target call-p ret-p tied0-ok x64-p gidx fidx acc)
   (if (null dvids)
@@ -989,6 +988,7 @@
          (mul-clob-p (or (equal opstr "l.mulh") (equal opstr "l.umulh")
                          (equal opstr "l.mul.ovf") (equal opstr "h.fx.div") (equal opstr "h.fx.mod")))
          (sys-p (equal opstr "l.sys"))
+         (raw-x64-sys (and x64-p sys-p (not (eq (xa-air-v-op-tag (car raw-args)) 'imm-sym))))
          (isa-p (equal opstr "l.isa"))
          (isa-kind (if isa-p
                      (let ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa")))
@@ -1005,11 +1005,13 @@
              ((and isa-p (or (equal isa-kind "a64-rndr") (equal isa-kind "a64-rndrrs")))
               (cons "flags" (xa-air-ra-tgt-scratch target)))
              (isa-p (xa-air-ra-tgt-scratch target))
+             (raw-x64-sys '("rax" "rdi" "rsi" "rdx" "r10" "r8" "r9" "rcx" "r11" "flags"))
              ((and x64-p sys-p) (list "rax" "rcx" "r11"))
              (sys-p (xa-air-ra-tgt-scratch target))
              ((and x64-p (or sdiv-p mul-clob-p)) (list "rax" "rdx"))
              (t nil)))
-         (uses (xa-air-ra-bridge-build-uses-raw raw-args 0 vmap vrep-m opstr target (and call-p (not (equal opstr "call.ext.ind"))) clo-call-p x64-p 0 0 nil))
+         (uses (xa-air-ra-bridge-build-uses-raw raw-args 0 vmap vrep-m (if raw-x64-sys "raw-x64-syscall" opstr) target
+                 (and call-p (not (equal opstr "call.ext.ind"))) clo-call-p x64-p 0 0 nil))
          (tied0-ok (and x64-p
                         (xa-set-has opstr " l.add l.sub l.and l.or l.xor l.shl l.shr l.sar l.add.ovf l.sub.ovf l.add.c l.sub.c h.fx.add h.fx.sub h.fx.and h.fx.or h.fx.xor l.fadd l.fsub l.fmul l.fdiv l.fmin l.fmax ")
                         (xa-air-ra-bridge-raw-arg0-var-p raw-args)
