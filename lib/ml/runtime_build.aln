@@ -206,28 +206,25 @@
     (let ((dir (sub src-path 0 (fx- (len src-path) (len "alien_ml_rt.c")))))
       (list "-DALIEN_ML_WITH_VULKAN" (cat dir "rt_vulkan_dispatch.c") (cat dir "rt_vulkan_ops.c"))))
 
-  ;; Tries each compiler with native ISA flags first, then with portable flags, returning the last error.
+  ;; Tries every compiler in ccs with native ISA flags (native-p=t) or portable flags (native-p=nil).
   ;; On Darwin a failing rt_metal_ops.m compile is reported as that compiler's error, never skipped.
-  (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool)
-                            (ptx-flags (list str)) (last-err str)) -> (pair sym any) (!fs-ro !exec)
+  (def- try-compile-pass ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (native-p bool)
+                          (ptx-flags (list str)) (last-err str)) -> (pair sym any) (!fs-ro !exec)
     (if (null ccs)
       (cons 'err (cat "rt-build-daemon failed: " last-err))
-      (let* ((cc (car ccs))
-             (darwin (darwin-host-p))
+      (let* ((cc (car ccs)) (darwin (darwin-host-p))
              (mtl (darwin-metal-link-args cc src-path out-path asan-p darwin ptx-flags)))
         (if (not (eq (car mtl) 'ok))
-          (try-compile-daemon (cdr ccs) src-path out-path asan-p ptx-flags (cdr mtl))
+          (try-compile-pass (cdr ccs) src-path out-path asan-p native-p ptx-flags (cdr mtl))
           (let* ((flags (daemon-compile-flags src-path out-path asan-p
                           (append ptx-flags (vulkan-link-args src-path) (cdr mtl)) darwin))
-                 (native (if asan-p (list "-O1" "-g" "-march=native") (list "-O3" "-march=native")))
-                 (res (sh/exec-cmd (cons cc (cons "-std=c11" (append native flags))) "")))
-            (if (fx= (at res 0) 0)
-              (cons 'ok out-path)
-              (let* ((portable (if asan-p (list "-O1" "-g") (list "-O2")))
-                     (res-fb (sh/exec-cmd (cons cc (cons "-std=c11" (append portable flags))) "")))
-                (if (fx= (at res-fb 0) 0)
-                  (cons 'ok out-path)
-                  (try-compile-daemon (cdr ccs) src-path out-path asan-p ptx-flags (at res-fb 2))))))))))
+                 (opt (cond ((and asan-p native-p) (list "-O1" "-g" "-march=native"))
+                            (asan-p (list "-O1" "-g"))
+                            (native-p (list "-O3" "-march=native"))
+                            (t (list "-O2"))))
+                 (res (sh/exec-cmd (cons cc (cons "-std=c11" (append opt flags))) "")))
+            (if (fx= (at res 0) 0) (cons 'ok out-path)
+              (try-compile-pass (cdr ccs) src-path out-path asan-p native-p ptx-flags (at res 2))))))))
 
   ;; Resolves ALIEN_ML_SAN_CC like a command name (effective X_OK); nil when unset or unusable.
   (def- env-san-cc () -> (? str) (!fs-ro !exec)
@@ -463,7 +460,8 @@
                (tok (s/bytes-to-hex (sys-random-bytes 8)))
                (tmp-out (cat out-path ".tmp." tok))
                (tmp-obj (cat tmp-out ".rt_metal_ops.o"))
-               (res (try-compile-daemon ccs src-path tmp-out asan-p ptx-flags "no compiler succeeded"))
+               (r1 (try-compile-pass ccs src-path tmp-out asan-p t ptx-flags "no compiler succeeded"))
+               (res (if (eq (car r1) 'ok) r1 (try-compile-pass ccs src-path tmp-out asan-p nil ptx-flags "no compiler succeeded")))
                (_uo (sys-unlink tmp-obj))
                (_up (if (stringp ptx-dir) (sh/rm-rf ptx-dir) nil)))
           (cond
