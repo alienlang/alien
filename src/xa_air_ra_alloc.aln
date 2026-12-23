@@ -340,6 +340,8 @@
 (def xa-air-ra-res-ivinfo (r) (vec-ref r 16))
 ;; Accessor for the cold-safepoint save plan `((pos (reg save-loc rk) ...) ...)` (ascending positions; nil if none).
 (def xa-air-ra-res-save-plan (r) (if (fx> (vec-len r) 17) (vec-ref r 17) nil))
+;; Accessor for RA-confirmed profitable preserve-all cold soft-FMA sites (`ipos -> t`, or nil when 0 saves eliminated).
+(def xa-air-ra-res-pa-used (r) (if (fx> (vec-len r) 18) (vec-ref r 18) nil))
 
 ;; Returns true if a location is a GC-traced stack slot `(gc-slot idx)`.
 (def xa-air-ra-gc-slot-p (loc) (and (pairp loc) (eq (car loc) 'gc-slot)))
@@ -2122,42 +2124,33 @@
 (def- xa-air-ra-span-csps (csp-v s e)
   (if (fx< s 0) nil (xa-air-ra-span-csps-loop csp-v (xa-air-ra-vec-first-gt csp-v s 0 (vec-len csp-v)) e nil)))
 
-;; Adds save entry `ent` under each cold-safepoint position of `ps` (`csp-m`: set, or nil when all of `ps` qualify).
-(def- xa-air-ra-save-add (ps csp-m ent (m !map)) -> !map
+;; Adds save entry `ent` under each cold-safepoint position of `ps` (`csp-m`: set or nil); routes non-`xmm0..2`,
+;; non-`'simd` saves at `pa-m` positions into `pa-u` for `>= 4` profitability filtering, returning `(cons save-map pa-rem)`.
+(def- xa-air-ra-save-add (ps csp-m pa-m xmm012-p ent m pa-u)
   (cond
-    ((null ps) m)
-    ((or (null csp-m) (has csp-m (car ps)))
-     (xa-air-ra-save-add (cdr ps) csp-m ent (put m (car ps) (cons ent (get m (car ps))))))
-    (t (xa-air-ra-save-add (cdr ps) csp-m ent m))))
+    ((null ps) (cons m pa-u))
+    ((and (not (null csp-m)) (not (has csp-m (car ps)))) (xa-air-ra-save-add (cdr ps) csp-m pa-m xmm012-p ent m pa-u))
+    ((and (not xmm012-p) (not (eq (nth 2 ent) 'simd)) (not (null pa-m)) (has pa-m (car ps)))
+     (xa-air-ra-save-add (cdr ps) csp-m pa-m xmm012-p ent m (put (if (null pa-u) (map) pa-u) (car ps) (cons ent (if (null pa-u) nil (get pa-u (car ps)))))))
+    (t (xa-air-ra-save-add (cdr ps) csp-m pa-m xmm012-p ent (put m (car ps) (cons ent (get m (car ps)))) pa-u))))
 
-;; Groups the intervals held in caller-saved registers (scratch or FP class) by the cold-safepoint positions they are
-;; live across (hole-aware crossed positions, else the linear span, kept only inside a live range so a register shared
-;; through lifetime holes is saved for the one vreg it holds there): `pos -> ((vid loc rk) ...)`. Span and compact
-;; (`csp`) records draw their positions from `csp-v` itself; only an explicit crossed-position list needs the position
-;; set `csp-m` of `csps`, built on first use (nil until then).
-(def- xa-air-ra-save-group (ivs csps csp-m csp-v loc-map target (m !map)) -> !map
-  (if (null ivs)
-    m
-    (let* ((iv (car ivs))
-           (xp0 (xa-air-ra-iv-xp iv))
-           (xp (if (eq xp0 'crossed) nil xp0))
-           (vid (vec-ref iv 0))
-           (loc (if (null xp) nil (get loc-map vid))))
+;; Groups caller-saved register intervals by crossed cold-safepoint positions -> `(cons (pos -> ((vid loc rk) ...)) pa-u)`.
+(def- xa-air-ra-save-group (ivs csps csp-m csp-v pa-m loc-map target m pa-u)
+  (if (null ivs) (cons m pa-u)
+    (let* ((iv (car ivs)) (xp0 (xa-air-ra-iv-xp iv)) (xp (if (eq xp0 'crossed) nil xp0))
+           (vid (vec-ref iv 0)) (loc (if (null xp) nil (get loc-map vid))))
       (if (and (stringp loc) (or (xa-air-ra-tgt-is-scratch-p target loc) (xa-air-ra-tgt-is-fp-p target loc)))
         (let* ((list-p (and (not (eq xp 'span)) (not (eq xp 'csp))))
-               (cm (if (and list-p (null csp-m)) (xa-air-ra-wl-set-loop csps (map)) csp-m)))
-          (xa-air-ra-save-group (cdr ivs) csps cm csp-v loc-map target
-            (xa-air-ra-save-add
-              (xa-air-ra-ranges-keep-across
-                (cond
-                  ((eq xp 'span) (xa-air-ra-span-csps csp-v (vec-ref iv 2) (vec-ref iv 3)))
-                  ((eq xp 'csp) (xa-air-ra-xq-csps (xa-air-ra-iv-ranges iv) csp-v nil))
-                  (t xp))
-                (xa-air-ra-iv-ranges iv) nil)
-              (if list-p cm nil)
-              (list vid loc (xa-air-ra-rep-kind (vec-ref iv 1)))
-              m)))
-        (xa-air-ra-save-group (cdr ivs) csps csp-m csp-v loc-map target m)))))
+               (cm (if (and list-p (null csp-m)) (xa-air-ra-wl-set-loop csps (map)) csp-m))
+               (x012 (and (not (null pa-m)) (or (equal loc "xmm0") (equal loc "xmm1") (equal loc "xmm2"))))
+               (sr (xa-air-ra-save-add
+                     (xa-air-ra-ranges-keep-across
+                       (cond ((eq xp 'span) (xa-air-ra-span-csps csp-v (vec-ref iv 2) (vec-ref iv 3)))
+                             ((eq xp 'csp) (xa-air-ra-xq-csps (xa-air-ra-iv-ranges iv) csp-v nil)) (t xp))
+                       (xa-air-ra-iv-ranges iv) nil)
+                     (if list-p cm nil) pa-m x012 (list vid loc (xa-air-ra-rep-kind (vec-ref iv 1))) m pa-u)))
+          (xa-air-ra-save-group (cdr ivs) csps cm csp-v pa-m loc-map target (car sr) (cdr sr)))
+        (xa-air-ra-save-group (cdr ivs) csps csp-m csp-v pa-m loc-map target m pa-u)))))
 
 ;; The positions of ascending `ps` lying strictly inside some range of `rs`, in order.
 (def xa-air-ra-ranges-keep-across (ps rs acc)
@@ -2196,15 +2189,15 @@
             (xa-air-ra-max2 kg (nth 1 r)) (xa-air-ra-max2 kr (nth 2 r))
             (cons (cons (car poss) (nth 0 r)) acc)))))))
 
-;; Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
+;; Save plan of a finished allocation (`(plan k-gc k-raw pa-used)`, all empty without cold safepoints); `gc-base` is the
 ;; first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-(def- xa-air-ra-build-save-plan (csps ivs loc-map target counted-p gc-base raw-base)
-  (if (null csps)
-    (list nil 0 0)
-    (let ((grp (xa-air-ra-save-group ivs csps nil (xa-air-list-to-vec csps) loc-map target (map))))
-      (if (fx= (map-len grp) 0)
-        (list nil 0 0)
-        (xa-air-ra-save-plan-loop csps grp counted-p gc-base raw-base 0 0 nil)))))
+(def- xa-air-ra-build-save-plan (csps pa-m ivs loc-map target counted-p gc-base raw-base)
+  (if (null csps) (list nil 0 0 nil)
+    (let* ((gr (xa-air-ra-save-group ivs csps nil (xa-air-list-to-vec csps) pa-m loc-map target (map) nil))
+           (fg (xa-air-ra-save-filter-pa (car gr) (cdr gr))) (grp (car fg)) (pa-u (cdr fg)))
+      (if (fx= (map-len grp) 0) (list nil 0 0 pa-u)
+        (let ((sp (xa-air-ra-save-plan-loop csps grp counted-p gc-base raw-base 0 0 nil)))
+          (list (nth 0 sp) (nth 1 sp) (nth 2 sp) pa-u))))))
 
 ;; Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
 (def- xa-air-ra-filter-mask-used (regs idx-m mask acc)
@@ -2254,7 +2247,9 @@
          (k-roots (xa-list-len saved-root-names))
          (counted-p (not (null has-sp)))
          (k-shift (if counted-p k-roots 0))
-         (splan (xa-air-ra-build-save-plan (xa-air-ra-ivinfo-csps ivinfo) ivs loc-map target counted-p (fx+ k-shift gc-next) raw-next))
+         (csps (xa-air-ra-ivinfo-csps ivinfo))
+         (pa-m (if (null csps) nil (xa-air-ra-csp-pa-map mfn order (xa-air-ra-ivinfo-blk-spans ivinfo))))
+         (splan (xa-air-ra-build-save-plan csps pa-m ivs loc-map target counted-p (fx+ k-shift gc-next) raw-next))
          (_splan-ok (if (and (not counted-p) (fx> (nth 1 splan) 0))
                       (error "air-ra: cold-safepoint GC save slots need a counted frame")
                       nil))
@@ -2329,7 +2324,7 @@
       moves
       order
       ivinfo
-      (nth 0 splan))))
+      (nth 0 splan) (nth 3 splan))))
 
 ;; Accumulates 16-byte-aligned stack offsets for constant-sized `l.alloca` instructions in one AIR block.
 (def- xa-air-ra-scan-allocas-insts (insts i n tot offs-m)

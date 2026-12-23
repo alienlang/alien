@@ -794,7 +794,7 @@
       (equal tgt "rt_b_f64_vec_sum_u") (equal tgt "rt_b_f64_vec_dot_u")
       (equal tgt "rt_ext_bytes_f32_dot_at_u") (equal tgt "rt_ext_bytes_f32_l2_at_u")
       (equal tgt "rt_fma_soft_f64") (equal tgt "rt_fma_soft_f32")
-      (equal tgt "rt_fmsub_soft_f64") (equal tgt "rt_fmsub_soft_f32")
+      (equal tgt "rt_fmsub_soft_f64") (equal tgt "rt_fmsub_soft_f32") (xav-rt-fpx-pa-p tgt)
       (equal tgt "rt_soft_f64_floor") (equal tgt "rt_soft_f64_ceil")
       (equal tgt "rt_soft_f64_trunc") (equal tgt "rt_soft_f64_round")
       (equal tgt "rt_rem_slot") (equal tgt "rt_arena_enter") (equal tgt "rt_arena_unwind_to")
@@ -879,7 +879,7 @@
       "rt_fma_soft_v2f64" "rt_fma_soft_v4f32" "rt_f16_to_f32" "rt_f32_to_f16"
       "rt_f16_widen_v" "rt_f16_narrow_v"
       "rt_soft_f64_floor" "rt_soft_f64_ceil" "rt_soft_f64_trunc" "rt_soft_f64_round")
-    (map)))
+    (xav-rt-fpx-pa-put-set (xav-rt-fpx-pa-pairs) (map))))
 
 ;; Decode an uncounted no-heap-regs `[rbp - 8]` tag `0x5A5A5A00 | (q12 << 4) | q13` into its 8-bit `(q12<<4)|q13`
 ;; payload (with `q12`/`q13` in `{0, 2..6}`, at least one non-zero and distinct), or `0` for any other immediate.
@@ -1069,9 +1069,8 @@
        ;; Tail-apply staging: returns rax (0/1) with the callee closure left in r10 (bit 10 stays defined) and the
        ;; call's argument registers loaded; every other caller-saved GPR and all xmm are clobbered.
        (values 3014 1025 65535 0))
-      ((equal lbl "rt_x64_wr_slow")
-       ;; Out-of-line slow half of `rt_w1d_vec_writable`: takes `r10`, returns 0/1 in `r10`, clobbers only `r11` + RFLAGS.
-       (values 2048 1024 0 0))
+      ((equal lbl "rt_x64_wr_slow") (values 2048 1024 0 0)) ;; `rt_x64_wr_slow`: r10->0|1, clobbers r11 + RFLAGS.
+      ((xav-rt-fpx-pa-p lbl) (values 0 0 6 1)) ;; Preserve-all soft-FMA leaf: preserves all GPRs + xmm3..15, xmm0 ret, clobbers xmm1..2.
       ((has rax-only lbl)
        (values 0 1 0 0))
       ((has cca-set lbl)

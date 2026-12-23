@@ -2270,7 +2270,11 @@
         (fr (12 4 32) (14 7 5 -32) (98 7 0 0) (163 6 6) (9 "rt_f16_widen_v") (14 7 5 -32) (98 7 0 0) (4 8 1) (1 6 8) (9 "rt_f16_widen_v")
          (4 0 7)))
       ("rsp-base-fma" "xfn_vscrp5" (fr (12 4 48) (14 7 4 0) (98 7 0 0) (98 7 16 0) (98 7 32 0) (9 "rt_fma_soft_v2f64") (4 0 7)))
-      ("f32-to-f16-dead-rsi" "xfn_vscrp6" (fr (4 7 7) (14 6 5 -16) (9 "rt_b_f32_to_f16_bits")))) nil))
+      ("f32-to-f16-dead-rsi" "xfn_vscrp6" (fr (4 7 7) (14 6 5 -16) (9 "rt_b_f32_to_f16_bits")))
+      ("fma-pa-pres-gprs" "xfn_vscrp7"
+        (fr1 (20 7) (4 0 7) (4 10 7) (4 11 7)
+             (9 "rt_fma_soft_f32_pa") (9 "rt_fma_soft_f64_pa") (9 "rt_fmsub_soft_f32_pa") (9 "rt_fmsub_soft_f64_pa")
+             (3 5 -16 10) (4 7 16) (9 "rt_alloc") (1 0 11)))) nil))
 
 ;; Negative cases for raw-pointer vector helpers (forged ptr, retaddr/GC/soffs/rsp overlap, uninit/fx output, OOB/TC
 ;; half selector, unframed CFI taint), returning pseudo-trap `rt_err_i64_msg`, and 3-arg `rt_b_f64_fma`/`rt_b_f32_fma`.

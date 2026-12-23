@@ -1499,7 +1499,7 @@
          (9
           (let ((tgt (nth 1 ins)))
             (cond
-              ((xa-be-x64-noreturn-rt-p tgt) 0)
+              ((or (xa-be-x64-noreturn-rt-p tgt) (xa-be-x64-pa-rt-p tgt)) 0)
               ((or (equal tgt "rt_tail_guard") (equal tgt "rt_tail_guard_chk")) -1)
               (t 112))))
          ((27 163)
@@ -2636,6 +2636,8 @@
          (let ((tin (xa-be-x64-lv-tgt-in (cadr x) lbl-to-bid live-in-m)))
            (and (fx>= tin 0) (fx= (fxand tin rbit) 0))))
         ((xa-be-x64-lv-ovw-no-read-p x r) t)
+        ((and (fx= op 9) (xa-be-x64-pa-rt-p (nth 1 x)))
+         (xa-be-x64-ssc-dead-after (cdr xs) r rbit lbl-to-bid live-in-m (fx- lim 1)))
         ((and (fx= op 9) (fx= r 11)
               (not (equal (nth 1 x) "rt_tail_guard"))
               (not (equal (nth 1 x) "rt_tail_guard_chk")))
