@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import testkit :as tk)
 
 ;; Execute only a preflighted executable, preserving stdout and stderr for diagnostics.
 (def- dpt-run ((argv (list str))) -> (vec any) (!fs-ro !exec)
@@ -326,27 +327,22 @@
        "    (print (list empty value))\n"
        "    (if (fx= value 42) 0 1)))\n"))
 
+;; Read each source path in order and append trailer in one linear O(total_bytes) pass.
+(def- dpt-read-bundle ((paths (list str)) (trailer str) (acc (list str))) -> str !fs-ro
+  (if (null paths)
+    (string-join (reverse (cons trailer acc)) "\n")
+    (dpt-read-bundle (cdr paths) trailer (cons (read-file (car paths)) acc))))
+
 ;; Build compiler-level tests as a native program because the Darwin compiler dispatcher does not export them.
 (def- dpt-air ((cli str) (compiler str) (work str)) -> i64 (!io !fs !exec)
   (let* ((src (cat work "/air-selftest.aln"))
-         (bin (cat work "/air-selftest")))
-    (write-file src
-      (cat (read-file "build/xa_compiler_all.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_air_selftest.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_air_opt_selftest_a.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_air_opt_selftest_b.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_air_opt_selftest_c.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_air_opt_selftest_d.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_air_ra_rt_selftest.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_be_x64_selftest_a.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_be_x64_selftest_b.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_be_wasm_selftest.aln")
-           "\n" (read-file "tests/compiler/selftest/xa_be_misc_selftest.aln")
-           "\n;; Run pure compiler verifier and optimizer tests without Linux executables.\n"
-           "(def xa-cli-main () -> i64 !io\n"
-           "  (let ((v (xa-air-m4a-selftest)) (o (xa-air-opt-selftest)))\n"
-           "    (if (and (car v) (car o)) (progn (print \"DARWIN_AIR_OK\") 0)\n"
-           "      (progn (print (list v o)) 1))))\n"))
+         (bin (cat work "/air-selftest"))
+         (main-src (cat ";; Run pure compiler verifier and optimizer tests without Linux executables.\n"
+                        "(def xa-cli-main () -> i64 !io\n"
+                        "  (let ((v (xa-air-m4a-selftest)) (o (xa-air-opt-selftest)))\n"
+                        "    (if (and (car v) (car o)) (progn (print \"DARWIN_AIR_OK\") 0)\n"
+                        "      (progn (print (list v o)) 1))))\n")))
+    (write-file src (dpt-read-bundle (tk/selftest-source-files) main-src nil))
     (let ((built (dpt-build cli compiler src bin nil)))
       (if (fx= built 0) (dpt-expect bin "DARWIN_AIR_OK" "") built))))
 
@@ -428,7 +424,9 @@
                       (fx> (len (dpt-fd-io-acr-src "/tmp")) 0)
                       (fx> (len (dpt-generics-src)) 0)
                       (fx> (len (dpt-numeric-src)) 0) (fx> (len (dpt-macro-src)) 0)
-                      (fx> (len (dpt-actor-src)) 0)))
+                      (fx> (len (dpt-actor-src)) 0)
+                      (let ((sf (tk/selftest-source-files)))
+                        (and (fx>= (len sf) 2) (equal (car sf) "build/xa_compiler_all.aln")))))
          (c1 (dpt-check "Darwin portable subset registry and fixture builders" (and reg-ok src-ok) "registry or builder empty"))
          (uname (sh/which "uname"))
          (host (if uname (dpt-run (list uname "-sm")) (vec 127 "" "uname not found"))))

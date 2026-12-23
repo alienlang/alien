@@ -7,7 +7,7 @@
 (module testkit
   (import str :as s)
   (export check-assembled backend-entry compile-aln
-          resolve-selftest-compiler
+          resolve-selftest-compiler selftest-source-files
           skip-scan skip-tools
           fail! finish! skip! skip-suite! fail-lines has-skip-suite has-output-line
           expect-eq expect-contains expect-rc)
@@ -661,6 +661,10 @@
           "tests/compiler/selftest/xa_be_leaf_tests_c.aln"
           "tests/compiler/selftest/xa_be_leaf_tests_d.aln"
           "tests/compiler/selftest/xa_acr_selftest.aln"))
+
+  ;; Ordered compiler + selftest source paths matching Makefile COMPILER_SELFTEST_MODULES (Phase-0 synced).
+  (def selftest-source-files () -> StrList
+    (cdr (selftest-inputs)))
 
   ;; Return the mtime (seconds) of path via sys-stat, or -1 if absent.
   (def- path-mtime ((path str)) -> i64 !fs-ro
