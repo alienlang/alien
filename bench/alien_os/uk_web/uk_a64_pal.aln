@@ -1,0 +1,103 @@
+;;; Single-threaded Typed Alien-S PAL for the Linux-user execution fixture, not a production PAL.
+;;; Context: 17 metadata pages followed by 8192 heap pages, all initially zero (ELF .bss).
+;;; i64 slots 0..4: TC, monotonic tick, allocations, releases, recycled pages zeroed.
+;;; Allocation metadata starts at slot 512: 0=virgin, 1=live, 2=free after use.
+;;; Linux write and exit are supplied by the separate emulator launcher, not this object.
+
+;; Find the first consecutive run of free pages in one bounded pass over the fixture pool.
+(def- find_run ((ctx (ptr i64)) (want i64)) -> i64
+  (let ((p i64 0) (run i64 0))
+    (while (< p 8192)
+      (if (= (ptr-load-i64 ctx (+ 512 p)) 1) (set! run 0) (set! run (+ run 1)))
+      (if (= run want) (return (- (+ p 1) want)))
+      (set! p (+ p 1)))
+    (return -1)))
+
+;; Clear an entire recycled 4 KiB page before making it visible to the runtime.
+(def- zero_page ((ctx (ptr i64 mut)) (p i64)) -> i64
+  (let ((i i64 (* (+ p 17) 512)) (end i64 (* (+ p 18) 512)))
+    (while (< i end)
+      (ptr-put-i64! ctx i 0)
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Map anonymous zero-filled pages within the bounded pool.
+(def alienos_pal_mmap ((ctx (ptr i64 mut)) (size i64) (sp i64)) -> i64
+  (if (or (ptr-null? ctx) (= sp 0) (<= size 0) (> size 33554432)) (return -12))
+  (let* ((pages i64 (shr (+ size 4095) 12))
+         (first i64 (call-leaf find_run ctx pages))
+         (p i64 first))
+    (if (< first 0) (return -12))
+    (while (< p (+ first pages))
+      (if (= (ptr-load-i64 ctx (+ 512 p)) 2)
+        (progn
+          (call-leaf zero_page ctx p)
+          (ptr-put-i64! ctx 4 (+ (ptr-load-i64 ctx 4) 1))))
+      (ptr-put-i64! ctx (+ 512 p) 1)
+      (set! p (+ p 1)))
+    (ptr-put-i64! ctx 2 (+ (ptr-load-i64 ctx 2) 1))
+    (return (+ (ptr-addr ctx) (* (+ first 17) 4096)))))
+
+;; Release live whole pages, including partial tail unmaps; reject invalid ranges atomically.
+(def alienos_pal_munmap ((ctx (ptr i64 mut)) (addr i64) (size i64) (sp i64)) -> i64
+  (if (or (ptr-null? ctx) (= sp 0) (<= size 0) (> size 33554432)) (return -22))
+  (let* ((base i64 (+ (ptr-addr ctx) 69632))
+         (pages i64 (shr (+ size 4095) 12)))
+    (if (or (< addr base) (> addr (+ base (* (- 8192 pages) 4096))) (!= (bit-and addr 4095) 0))
+      (return -22))
+    (let* ((first i64 (shr (- addr base) 12))
+           (end i64 (+ first pages))
+           (p i64 first))
+      (while (< p end)
+        (if (!= (ptr-load-i64 ctx (+ 512 p)) 1) (return -22))
+        (set! p (+ p 1)))
+      (set! p first)
+      (while (< p end)
+        (ptr-put-i64! ctx (+ 512 p) 2)
+        (set! p (+ p 1)))
+      (ptr-put-i64! ctx 3 (+ (ptr-load-i64 ctx 3) 1))
+      (return 0))))
+
+;; This fixture cannot change page permissions and never grants execution.
+(def alienos_pal_mprotect ((ctx (ptr i64)) (addr i64) (size i64) (prot i64)) -> i64
+  (if (!= (bit-and prot 4) 0) (return -13))
+  (return -38))
+
+;; Deterministic logical time, with no architectural timer dependency in user mode.
+(def alienos_pal_clock_ns ((ctx (ptr i64 mut))) -> i64
+  (if (ptr-null? ctx) (return -22))
+  (let ((next i64 (+ (ptr-load-i64 ctx 1) 1000)))
+    (ptr-put-i64! ctx 1 next)
+    (return next)))
+
+;; The fixture has no wall-clock source.
+(def alienos_pal_realtime_ns ((ctx (ptr i64))) -> i64 (return -38))
+
+;; Deterministic fixture bytes for HAMT seeding only, never a production entropy source.
+(def alienos_pal_getrandom ((ctx (ptr i64)) (buf (ptr u8 mut)) (n i64) (sp i64)) -> i64
+  (if (or (ptr-null? ctx) (ptr-null? buf) (< n 0) (> n 65536) (= sp 0)) (return -22))
+  (let ((i i64 0))
+    (while (< i n)
+      (ptr-put-u8! buf i (bit-and (+ 91 (* i 17)) 255))
+      (set! i (+ i 1))))
+  (return n))
+
+;; There is no second worker to yield to.
+(def alienos_pal_yield ((ctx (ptr i64))) -> i64 (return 0))
+
+;; The single Linux-user thread owns the sole TC slot.
+(def alienos_pal_tid ((ctx (ptr i64)) (sp i64)) -> i64 (return 1))
+
+;; Linux owns the stack guard for the user-mode fixture.
+(def alienos_pal_stack_limit ((ctx (ptr i64)) (sp i64)) -> i64 (return 0))
+
+;; Return the attached TC, or zero before attachment.
+(def alienos_pal_tc_get ((ctx (ptr i64)) (sp i64)) -> i64
+  (if (ptr-null? ctx) (return 0))
+  (return (ptr-load-i64 ctx 0)))
+
+;; Attach or detach the single TC without using TPIDR_EL0.
+(def alienos_pal_tc_set ((ctx (ptr i64 mut)) (sp i64) (tc i64)) -> i64
+  (if (or (ptr-null? ctx) (= sp 0)) (return -22))
+  (ptr-put-i64! ctx 0 tc)
+  (return 0))
