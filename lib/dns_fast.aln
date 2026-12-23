@@ -9,9 +9,10 @@
           dns-ipv4-parse-fast dns-ipv4-format-fast dns-ipv6-parse-fast dns-ipv6-format-fast
           b64u-enc-loop b64u-dec-loop b64u-encode-wire b64u-decode-wire
           dec-txt-fast txt-list-len emit-txt-strs
-          dns-frame-tcp-fast dns-unframe-tcp-at-fast dns-unframe-tcp-all-fast enc-code-err
+          dns-frame-tcp-fast dns-unframe-tcp-at-fast dns-unframe-tcp-all-fast dns-unframe-tcp-fast dns-unframe-tcp-exact-fast enc-code-err
           dns-type-name-fast dns-class-name-fast dns-rcode-name-fast
           valid-wire-labels-fast? valid-wire-full? pack-edns-ttl caa-tag-valid? pack-hdr-w0 str-eq-mode? str-list-eq?
+          modeled-rtype? raw-txt-list-len check-txt-list clamp-u check-u dns-name-parse-wire
           CompTab comp-tab-new comp-plan-wire comp-record-wire emit-planned-name)
 
   ;; Appends a big-endian uint16 to sb inline (caller has checked room).
@@ -652,4 +653,58 @@
                   ((fx> pre wlen) wlen)
                   (t pre))
                 (fx- wlen 1))))
-        (comp-record ct w 0 stop base-off wlen hops)))))
+        (comp-record ct w 0 stop base-off wlen hops))))
+  ;; Clamps any value to [0, ceiling] (ceiling < 2^53): exact integers saturate, non-integers give 0.
+  (def (clamp-u a) ((v a) (ceiling i64)) -> i64
+    (cond
+      ((fixnump v) (let (((n i64) (cast v))) (cond ((fx<= n 0) 0) ((fx>= n ceiling) ceiling) (t n))))
+      ((numberp v) (let (((n int) (cast v))) (if (<= n 0) 0 ceiling)))
+      (t 0)))
+  ;; Returns v as i64 when it is an exact integer in [lo, hi] (0 <= lo <= hi < 2^53), else -1.
+  (def (check-u a) ((v a) (lo i64) (hi i64)) -> i64
+    (if (fixnump v)
+      (let (((n i64) (cast v))) (if (and (fx>= n lo) (fx<= n hi)) n -1))
+      -1))
+  ;; True when rt is one of the 14 RR types modeled by typed DnsRData variants (forbidden in DnsRaw).
+  (def modeled-rtype? ((rt i64)) -> bool
+    (or (fx= rt 1) (fx= rt 2) (fx= rt 5) (fx= rt 6) (fx= rt 12) (fx= rt 15) (fx= rt 16)
+        (fx= rt 28) (fx= rt 33) (fx= rt 41) (fx= rt 43) (fx= rt 46) (fx= rt 48) (fx= rt 257)))
+  ;; Returns total wire length (>= 1) of a proper non-empty list of <= 255 B TXT strings totaling <= 65535 B, else -1.
+  (def (raw-txt-list-len a) ((xs a) (tot i64) (seen bool)) -> i64
+    (cond
+      ((null xs) (if seen tot -1))
+      ((not (pairp xs)) -1)
+      (t (let ((h (pair-hd xs)))
+           (if (not (stringp h)) -1
+             (let* ((sl (len (str h))) (nt (fx+ tot (fx+ 1 sl))))
+               (if (and (fx<= sl 255) (fx<= nt 65535)) (raw-txt-list-len (pair-tl xs) nt t) -1)))))))
+  ;; Validates a proper list of TXT character-strings (each <= 255 B, total RDATA <= 65535 B, non-empty).
+  (def (check-txt-list a) ((xs a) (tot i64) (acc (list str))) -> (res/Result (list str) str)
+    (cond
+      ((null xs) (if (null acc) (res/Err "dns: TXT RDATA requires at least one string") (res/Ok (reverse acc))))
+      ((not (pairp xs)) (res/Err "dns: TXT strings must be a proper list"))
+      (t (let ((h (pair-hd xs)))
+           (if (not (stringp h)) (res/Err "dns: TXT entry must be a string")
+             (let* ((s (str h)) (sl (len s)))
+               (cond
+                 ((fx> sl 255) (res/Err "dns: TXT character-string exceeds 255 bytes"))
+                 ((fx> (fx+ tot (fx+ 1 sl)) 65535) (res/Err "dns: TXT RDATA exceeds 65535 bytes"))
+                 (t (check-txt-list (pair-tl xs) (fx+ tot (fx+ 1 sl)) (cons s acc))))))))))
+  ;; Parses an RFC 1035 / RFC 4343 presentation domain name (\., \\, \DDD) into validated wire bytes.
+  (def (dns-name-parse-wire a) ((raw a)) -> (res/Result str str)
+    (if (not (stringp raw)) (res/Err "dns: domain name must be a string")
+      (let* ((s (str raw)) (n (len s)))
+        (cond
+          ((fx= n 0) (res/Err "dns: empty domain name"))
+          ((fx> n 1024) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': exceeds 255 wire bytes")))
+          ((and (fx= n 1) (fx= (byte s 0) 46)) (res/Ok (bytes-byte 0)))
+          ((fx= (byte s 0) 46) (res/Err (cat "dns: invalid domain name '" (trunc-name s) "': empty leading label")))
+          (t (parse-name-wire-loop s 0 n (strbuf-new (fx+ n 2))))))))
+  ;; Extracts one TCP length-prefixed frame from buf (<= 64 MiB), returning (Ok (cons payload remainder)).
+  (def (dns-unframe-tcp-fast a) ((buf a)) -> (res/Result (pair str str) str)
+    (match (dns-unframe-tcp-at-fast buf 0) ((res/Err e) (res/Err e))
+      ((res/Ok pr) (let ((s (str buf))) (res/Ok (cons (car pr) (sub s (cdr pr) (len s))))))))
+  ;; Extracts one exact RFC 1035 TCP length-prefixed frame, rejecting trailing bytes.
+  (def (dns-unframe-tcp-exact-fast a) ((buf a)) -> (res/Result str str)
+    (match (dns-unframe-tcp-at-fast buf 0) ((res/Err e) (res/Err e))
+      ((res/Ok pr) (if (fx= (cdr pr) (len (str buf))) (res/Ok (car pr)) (res/Err "dns: trailing bytes after TCP frame"))))))

@@ -373,31 +373,31 @@
         (if (and (fx= b0 48) (let ((b1 (fxand (fxshr w 8) 255))) (and (fx>= b1 48) (fx<= b1 57))))
           (values nil (json-node "leading zero in JSON number") i)
           (bind ((acc i64) (pos i64) (nb i64))
-                (cond
-                  ((fx= b0 48) (values 0 (fx+ i 1) (fxand (fxshr w 8) 255)))
-                  ((fx= (fxand (fxor w (fxor (fx- w 808464432) (fx+ w 1179010630))) 2155905152) 0)
-                   (let* ((d (fx- w 808464432))
-                          (v1 (fxand (fxshr (fx* d 2561) 8) 16711935))
-                          (v4 (fxand (fxshr (fx* v1 6553601) 16) 65535))
-                          (p4 (fx+ i 4)))
-                     (if (fx>= p4 n)
-                       (values v4 p4 -1)
-                       (let ((b4 (byte s p4)))
-                         (if (or (fx< b4 48) (fx> b4 57))
-                           (values v4 p4 b4)
-                           (let* ((cap (fx+ i 18)) (lim (if (fx< cap n) cap n)))
-                             (bind ((a2 i64) (i2 i64)) (scan-int-fast s (fx+ i 5) lim (fx+ (fx* v4 10) (fx- b4 48)))
-                               (values a2 i2 (if (fx< i2 n) (byte s i2) -1)))))))))
-                  (t
-                   (let* ((d0 (fx- b0 48))
-                          (b1 (fxand (fxshr w 8) 255)))
-                     (if (or (fx< b1 48) (fx> b1 57))
-                       (values d0 (fx+ i 1) b1)
-                       (let ((acc1 (fx+ (fx* d0 10) (fx- b1 48)))
-                             (b2 (fxand (fxshr w 16) 255)))
-                         (if (or (fx< b2 48) (fx> b2 57))
-                           (values acc1 (fx+ i 2) b2)
-                           (values (fx+ (fx* acc1 10) (fx- b2 48)) (fx+ i 3) (fxshr w 24))))))))
+            (cond
+              ((fx= b0 48) (values 0 (fx+ i 1) (fxand (fxshr w 8) 255)))
+              ((fx= (fxand (fxor w (fxor (fx- w 808464432) (fx+ w 1179010630))) 2155905152) 0)
+               (let* ((d (fx- w 808464432))
+                      (v1 (fxand (fxshr (fx* d 2561) 8) 16711935))
+                      (v4 (fxand (fxshr (fx* v1 6553601) 16) 65535))
+                      (p4 (fx+ i 4)))
+                 (if (fx>= p4 n)
+                   (values v4 p4 -1)
+                   (let ((b4 (byte s p4)))
+                     (if (or (fx< b4 48) (fx> b4 57))
+                       (values v4 p4 b4)
+                       (let* ((cap (fx+ i 18)) (lim (if (fx< cap n) cap n)))
+                         (bind ((a2 i64) (i2 i64)) (scan-int-fast s (fx+ i 5) lim (fx+ (fx* v4 10) (fx- b4 48)))
+                           (values a2 i2 (if (fx< i2 n) (byte s i2) -1)))))))))
+              (t
+               (let* ((d0 (fx- b0 48))
+                      (b1 (fxand (fxshr w 8) 255)))
+                 (if (or (fx< b1 48) (fx> b1 57))
+                   (values d0 (fx+ i 1) b1)
+                   (let ((acc1 (fx+ (fx* d0 10) (fx- b1 48)))
+                         (b2 (fxand (fxshr w 16) 255)))
+                     (if (or (fx< b2 48) (fx> b2 57))
+                       (values acc1 (fx+ i 2) b2)
+                       (values (fx+ (fx* acc1 10) (fx- b2 48)) (fx+ i 3) (fxshr w 24))))))))
             (cond
               ((fx= nb 46) (parse-float-fast s i i pos acc n nil))
               ((or (fx= nb 101) (fx= nb 69) (and (fx>= nb 48) (fx<= nb 57)))
@@ -1930,15 +1930,12 @@
             ((fx>= n1 67108864) (fail-with o1 3))
             (t (strbuf-push-byte! o1 10)))))))
 
-  ;; Fast single-pass streaming line emitter for jsonl/filter-encode-lines with its own shape from stringify-shape:
-  ;; avoids the duplicate map-has pre-walk when well under 64 MiB (zero-copy rt_fbip_strbuf_to_str freeze on scratch
-  ;; line buffer), and falls back to try-stringify-line-into near 64 MiB so peak memory stays strictly bounded at 1x cap.
+  ;; Fast single-pass streaming line emitter for jsonl/filter-encode-lines with its own shape from stringify-shape.
   (def (try-stringify-line-trusted a sh) ((val a) (shape sh) (out !strbuf)) -> !strbuf
     (let ((start (strbuf-len out)))
       (if (fx>= start 66060288)
         (try-stringify-line-into val shape out)
-        (let* (((lb !strbuf) (write-val val 0 shape (strbuf-new 320)))
-               (n1 (strbuf-len lb)))
+        (let* (((lb !strbuf) (write-val val 0 shape (strbuf-new 320))) (n1 (strbuf-len lb)))
           (cond
             ((fx= n1 1)
              (let ((b (byte (strbuf-to-str lb) 0)))
@@ -1950,24 +1947,21 @@
             ((fx> (fx+ start (fx+ n1 1)) 67108864) (fail-with out 3))
             (t (strbuf-push-byte! (strbuf-push-str! out (strbuf-to-str lb)) 10)))))))
 
-  ;; Appends one compact JSON value followed by LF into unique builder out using shape hint, raising the exact
-  ;; stringify error on depth, integer-digit, or 64-MiB output limit failure.
+  ;; Appends one compact JSON value plus LF into out using shape hint, raising the exact stringify error on failure.
   (def (stringify-line-into a sh) ((val a) (shape sh) (out !strbuf)) -> !strbuf
     (let (((o1 !strbuf) (try-stringify-line-into val shape out)))
       (if (fx= (strbuf-len o1) 1)
         (let ((code (byte (strbuf-to-str o1) 0)))
-          (cond
-            ((fx= code 1) (error "json/stringify: nesting depth exceeds 128"))
-            ((fx= code 2) (error "json/stringify: integer exceeds 4300 digits"))
-            (t (error "String length limit exceeded (limit 67108864 bytes)\n"))))
+          (cond ((fx= code 1) (error "json/stringify: nesting depth exceeds 128"))
+                ((fx= code 2) (error "json/stringify: integer exceeds 4300 digits"))
+                (t (error "String length limit exceeded (limit 67108864 bytes)\n"))))
         o1)))
 
-  ;; Word-sized prefix emitter for shaped keys of length 6, 9, 10, 11, 12, or general fallback (inlined by -O2).
+  ;; Word-sized prefix emitter for 13..16B shaped keys and general fallback (inlined by -O2).
   (def- write-pref-long! ((out !strbuf) (pref str) (pn i64)) -> !strbuf
     (case pn
-      (6 (strbuf-push-u16! (strbuf-push-u32! out (bytes-u32-at pref 0)) (bytes-u16-at pref 4)))
-      (9 (strbuf-push-byte! (strbuf-push-u64! out (bytes-u64-at pref 0)) (byte pref 8)))
-      (10 (strbuf-push-u16! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u16-at pref 8)))
-      (11 (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u16-at pref 8)) (byte pref 10)))
-      (12 (strbuf-push-u32! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u32-at pref 8)))
+      (13 (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u32-at pref 8)) (byte pref 12)))
+      (14 (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u32-at pref 8)) (bytes-u16-at pref 12)))
+      (15 (strbuf-push-u56! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u56-at pref 8)))
+      (16 (strbuf-push-u64! (strbuf-push-u64! out (bytes-u64-at pref 0)) (bytes-u64-at pref 8)))
       (else (strbuf-push-str! out pref)))))
