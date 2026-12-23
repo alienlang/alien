@@ -1,0 +1,228 @@
+;;; Formatting preflight helpers and leading UTF-8 BOM collision planner for data.csv (O(1) stack, no extra allocations in planner).
+(module data.csv_bom
+  (export csv-formula? csv-escape-formula-impl csv-clamp-limit csv-clamp-fx csv-pack-parse-lim
+          csv-plan-row0 csv-q0-need csv-push-q0)
+  (import result :as res)
+
+  ;; Match the leading spreadsheet formula triggers (=, +, -, @, TAB, CR) via a 56-bit mask with zero branch chains.
+  (def csv-formula? ((s str)) -> bool
+    (and (fx> (string-length s) 0)
+         (let ((b (byte s 0)))
+           (and (fx>= b 9) (fx<= b 64)
+                (fx> (fxand (fxshr 40532482545680401 (fx- b 9)) 1) 0)))))
+
+  ;; Prefix a risky cell with an apostrophe, enforcing the 64 MiB checked string budget.
+  (def (csv-escape-formula-impl a) ((input a)) -> (res/Result str str)
+    (if (not (stringp input)) (res/Err "csv: cell must be a string")
+      (let* ((cell (str input)) (clen (string-length cell)))
+        (cond
+          ((fx> clen 67108864) (res/Err "csv: output exceeds max-bytes"))
+          ((not (csv-formula? cell)) (res/Ok cell))
+          ((fx= clen 67108864) (res/Err "csv: output exceeds max-bytes"))
+          (t (res/Ok (cat "'" cell)))))))
+
+  ;; Every hard cap is below 2^53, so rounding a wider integer cannot change the clamp.
+  (def (csv-clamp-limit a) ((n a) (ceiling i64)) -> i64
+    (if (and (numberp n) (not (f64p n)))
+      (let ((v (f64 n)))
+        (cond ((f64> v (f64 ceiling)) ceiling) ((f64> v 0.0) (f64->int v)) (t 0)))
+      0))
+
+  ;; Clamp a possibly forged fixnum limit to [0, cap] without pulling float/BigInt conversions into Wasm32 builds.
+  (def csv-clamp-fx ((n i64) (cap i64)) -> i64
+    (cond ((not (fixnump n)) 0) ((fx< n 0) 0) ((fx> n cap) cap) (t n)))
+
+  ;; Pack parser caps (max-rows:19, max-cols:13, max-field:21, strict:1 = 54 bits) into one fixnum after clamping.
+  (def csv-pack-parse-lim ((max-rows i64) (max-cols i64) (max-field i64) (strict bool)) -> i64
+    (let ((r (csv-clamp-fx max-rows 500000))
+          (c (csv-clamp-fx max-cols 4096))
+          (f (csv-clamp-fx max-field 1048576)))
+      (fxor r (fxor (fxshl c 19) (fxor (fxshl f 32) (if strict 9007199254740992 0))))))
+
+  ;; Count occurrences of quote byte q in s starting at offset i using SIMD byte search.
+  (def- count-q ((s str) (i i64) (q i64) (acc i64)) -> i64
+    (let ((j (bytes-find-byte s i q)))
+      (if (fx< j 0) acc (count-q s (fx+ j 1) q (fx+ acc 1)))))
+
+  ;; Emit a quoted cell body in whole runs, doubling each internal quote byte and closing with q.
+  (def- write-q-body ((s str) (i i64) (n i64) (q i64) (out !strbuf)) -> !strbuf
+    (let ((j (bytes-find-byte s i q)))
+      (if (fx< j 0)
+        (strbuf-push-byte! (strbuf-push-slice! out s i n) q)
+        (let ((next (fx+ j 1)))
+          (write-q-body s next n q (strbuf-push-byte! (strbuf-push-slice! out s i next) q))))))
+
+  ;; Compute exact encoded byte length of force-quoted Row 0 cell 0, or -1 if formula escaping exceeds max-field.
+  (def csv-q0-need ((cell str) (qb i64) (escf bool) (max-field i64)) -> i64
+    (let* ((clen (string-length cell)) (prefix (and escf (csv-formula? cell))))
+      (if (and prefix (fx= clen max-field))
+        -1
+        (fx+ clen (fx+ (if (and prefix (fx= qb 39)) 1 0)
+                       (fx+ (count-q cell 0 qb 0) (fx+ (if prefix 1 0) 2)))))))
+
+  ;; Emit force-quoted Row 0 cell 0 directly into out for leading UTF-8 BOM protection.
+  (def csv-push-q0 ((cell str) (qb i64) (escf bool) (out !strbuf)) -> !strbuf
+    (let* ((prefix (and escf (csv-formula? cell)))
+           ((o1 !strbuf) (strbuf-push-byte! out qb))
+           ((o2 !strbuf) (cond ((not prefix) o1)
+                               ((fx= qb 39) (strbuf-push-u16! o1 10023))
+                               (t (strbuf-push-byte! o1 39)))))
+      (write-q-body cell 0 (string-length cell) qb o2)))
+
+  ;; Test whether any byte in a 7-byte (56-bit) word is zero via SWAR subtraction.
+  (def- swar7-zero? ((x i64)) -> bool
+    (fx> (fxand (fxand (fx- x 282578800148737) (fxxor x -1)) 36170086419038336) 0))
+
+  ;; Single-pass SWAR7/byte scan checking sep, q, LF, and CR simultaneously so early hits return in O(1).
+  (def- cell-needs-q-loop ((s str) (i i64) (n i64) (sep i64) (q i64) (msep i64) (mq i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 7) n)
+       (let ((w (bytes-u56-at s i)))
+         (if (or (swar7-zero? (fxxor w msep))
+                 (swar7-zero? (fxxor w mq))
+                 (swar7-zero? (fxxor w 2825788001487370))
+                 (swar7-zero? (fxxor w 3673524401933581)))
+           t
+           (cell-needs-q-loop s (fx+ i 7) n sep q msep mq))))
+      ((fx>= i n) nil)
+      (t (let ((b (byte s i)))
+           (if (or (fx= b sep) (fx= b q) (fx= b 10) (fx= b 13))
+             t
+             (cell-needs-q-loop s (fx+ i 1) n sep q msep mq))))))
+
+  ;; True when cell s contains sep, q, LF, or CR and therefore requires quoting.
+  (def- cell-needs-q? ((s str) (sep i64) (q i64)) -> bool
+    (cell-needs-q-loop s 0 (string-length s) sep q (fx* sep 282578800148737) (fx* q 282578800148737)))
+
+  ;; Append one byte into a 3-byte accumulator packed as b0|(b1<<8)|(b2<<16)|(cnt<<24).
+  (def- push-b ((st i64) (b i64)) -> i64
+    (let ((cnt (fxshr st 24)))
+      (if (fx>= cnt 3) st
+        (fxor (fxand st 16777215)
+              (fxor (fxshl (fxand b 255) (fxshl cnt 3)) (fxshl (fx+ cnt 1) 24))))))
+
+  ;; Verify that all bytes accumulated so far in st still match the leading prefix of EF BB BF.
+  (def- bom-prefix-ok? ((st i64)) -> bool
+    (let ((cnt (fxshr st 24)))
+      (cond
+        ((fx= cnt 0) t)
+        ((fx= cnt 1) (fx= (fxand st 255) 239))
+        ((fx= cnt 2) (fx= (fxand st 65535) 48111))
+        (t (fx= st 62897135)))))
+
+  ;; O(1) guard: true only if emitting cell quoted at byte offset cnt can still complete EF BB BF.
+  (def- quoted-bom-ok? ((cell str) (clen i64) (q i64) (prefix bool) (cnt i64)) -> bool
+    (cond
+      ((fx= cnt 0)
+       (and (fx= q 239) (not prefix) (fx>= clen 2)
+            (fx= (byte cell 0) 187) (fx= (byte cell 1) 191)))
+      ((fx= cnt 1)
+       (and (fx= q 187) (not prefix) (fx> clen 0) (fx= (byte cell 0) 191)))
+      (t (fx= q 191))))
+
+  ;; O(1) guard: true only if emitting cell unquoted at byte offset cnt can still complete EF BB BF.
+  (def- unquoted-bom-ok? ((cell str) (clen i64) (sep i64) (k i64) (w i64) (prefix bool) (cnt i64)) -> bool
+    (cond
+      (prefix nil)
+      ((fx= clen 0)
+       (and (fx< (fx+ k 1) w)
+            (fx= sep (cond ((fx= cnt 0) 239) ((fx= cnt 1) 187) (t 191)))))
+      ((fx= cnt 0)
+       (and (fx= (byte cell 0) 239)
+            (or (fx< clen 2) (fx= (byte cell 1) 187))
+            (or (fx< clen 3) (fx= (byte cell 2) 191))))
+      ((fx= cnt 1)
+       (and (fx= (byte cell 0) 187)
+            (or (fx< clen 2) (fx= (byte cell 1) 191))))
+      (t (fx= (byte cell 0) 191))))
+
+  ;; Simulate up to 3 emitted bytes of one cell (doubling internal quotes when quoted and closing with q).
+  (def- push-cell ((s str) (i i64) (n i64) (q i64) (quoted bool) (st i64)) -> i64
+    (cond
+      ((fx>= (fxshr st 24) 3) st)
+      ((fx>= i n) (if quoted (push-b st q) st))
+      (t (let* ((b (byte s i))
+                (s1 (push-b st b))
+                (s2 (if (and quoted (fx= b q)) (push-b s1 b) s1)))
+           (push-cell s (fx+ i 1) n q quoted s2)))))
+
+  ;; Simulate the first 3 emitted bytes starting from caller prefix state st across cells 0..2 of Row 0.
+  (def- sim-row ((row (vec str)) (k i64) (w i64) (sep i64) (q i64) (qall bool) (escf bool)
+                 (mfb i64) (rrem i64) (force-q0 bool) (st i64)) -> i64
+    (cond
+      ((or (fx>= (fxshr st 24) 3) (fx>= k w)) st)
+      (t
+       (let ((st0 (if (fx= k 0) st (push-b st sep))))
+         (cond
+           ((not (bom-prefix-ok? st0)) 0)
+           ((fx>= (fxshr st0 24) 3) st0)
+           (t
+            (let ((cell (vec-ref row k)))
+              (if (not (stringp cell))
+                0
+                (let ((clen (string-length cell)))
+                  (if (or (fx> clen mfb) (fx> clen rrem))
+                    0
+                    (let ((prefix (and escf (csv-formula? cell))))
+                      (if (and prefix (or (fx= clen mfb) (fx= clen rrem)))
+                        0
+                        (let* ((cnt0 (fxshr st0 24))
+                               (init-bom (and (fx= k 0) (fx= cnt0 0) (fx>= clen 3)
+                                              (fx= (byte cell 0) 239) (fx= (byte cell 1) 187)
+                                              (fx= (byte cell 2) 191)))
+                               (must-q (or (and (fx= k 0) force-q0) qall
+                                           (and prefix (or (fx= sep 39) (fx= q 39)))
+                                           init-bom))
+                               (q-fits (fx<= (fx+ clen (fx+ (if prefix 1 0) 2)) rrem))
+                               (q-ok (and q-fits (quoted-bom-ok? cell clen q prefix cnt0)))
+                               (unq-ok (and (not must-q) (unquoted-bom-ok? cell clen sep k w prefix cnt0))))
+                          (if (and (not q-ok) (not unq-ok))
+                            0
+                            (let* ((quoted (or must-q (cell-needs-q? cell sep q)))
+                                   (used (fx+ clen (fx+ (if prefix 1 0) (if quoted 2 0)))))
+                              (if (fx> used rrem)
+                                0
+                                (let ((s1 (if quoted (push-b st0 q) st0)))
+                                  (->>
+                                    (if prefix
+                                      (if (and quoted (fx= q 39)) (push-b (push-b s1 39) 39) (push-b s1 39))
+                                      s1)
+                                    (push-cell cell 0 clen q quoted)
+                                    (sim-row row (fx+ k 1) w sep q qall escf mfb (fx- rrem used) force-q0)))))))))))))))))))
+
+  ;; Plan leading UTF-8 BOM protection for Row 0: 0=none, 1=force-quote cell 0, 2=prepend BOM, -1=prefix conflict.
+  (def- csv-bom-plan ((row (vec str)) (sep i64) (q i64) (qall bool) (escf bool)
+                      (mfb i64) (r0rem i64) (pfx str)) -> i64
+    (let ((w (vec-len row)) (plen (string-length pfx)))
+      (cond
+        ((or (fx= w 0) (fx>= plen 3)) 0)
+        ((and (fx= plen 1) (not (fx= (byte pfx 0) 239))) 0)
+        ((and (fx= plen 2) (or (not (fx= (byte pfx 0) 239)) (not (fx= (byte pfx 1) 187)))) 0)
+        (t (let ((c0 (vec-ref row 0)))
+             (if (not (stringp c0)) 0
+               (let ((c0len (string-length c0)))
+                 (if (and (fx= plen 0) (not (fx= q 239))
+                          (if (fx= c0len 0) (not (fx= sep 239)) (not (fx= (byte c0 0) 239))))
+                   0
+                   (let* ((st0 (cond
+                                 ((fx= plen 0) 0)
+                                 ((fx= plen 1) (push-b 0 239))
+                                 (t (push-b (push-b 0 239) 187))))
+                          (r0 (sim-row row 0 w sep q qall escf mfb r0rem nil st0)))
+                     (if (not (fx= r0 62897135))
+                       0
+                       (let ((r1 (sim-row row 0 w sep q qall escf mfb r0rem t st0)))
+                         (cond
+                           ((not (fx= r1 62897135)) 1)
+                           ((fx= plen 0) 2)
+                           (t -1)))))))))))))
+
+  ;; Check Row-0 structural/budget guards against packed clamped limits before invoking csv-bom-plan.
+  ;; Protection bytes are charged left-to-right during streaming (so max-bytes may trigger before later Row-0 cells).
+  (def csv-plan-row0 ((r0 (vec str)) (d i64) (qb i64) (qall bool) (escf bool) (pack i64)
+                      (budget i64) (rem i64) (pfx str)) -> i64
+    (let* ((w0 (if (vecp r0) (vec-len r0) 0))
+           (framing (fx+ (fx- w0 1) (if (fx> (fxand pack 262144) 0) 2 1))))
+      (if (and (fx> w0 0) (fx<= w0 (fxshr pack 42)) (fx<= w0 budget) (fx<= framing rem))
+        (csv-bom-plan r0 d qb qall escf (fxand (fxshr pack 21) 2097151) (fx- rem framing) pfx)
+        0))))
