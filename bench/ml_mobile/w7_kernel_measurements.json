@@ -3,169 +3,20 @@
   "status": "raw_measurements_only",
   "scope": "Wave 7 Alien-native Q8_0 Layout-0 dot product and GEMV kernels (lib/ml_mobile/kernels_q8.aln + tests/ml_mobile/w7_lib_entry.aln) vs C11 tiers",
   "reproduce_command": "./tests/ml_mobile/test_w7_kernels.aln --full /tmp/mlm-w7-full-test",
-  "environment": {
-    "host_os": "Linux",
-    "host_arch": "x86_64",
-    "c_compiler": "clang 23.1.3 (-O2 -fno-fast-math -ffp-contract=off)",
-    "node_version": "v24.19.0",
-    "bun_version": "1.3.11",
-    "aarch64_note": "AArch64 timings are emulated under qemu-aarch64 -cpu max and are integration evidence only, not physical hardware benchmarks"
-  },
-  "object_and_module_sizes_bytes": {
-    "executor_budget_bytes": 200000,
-    "alien_w7_lib_entry_x86_64_o": 151008,
-    "alien_w7_lib_entry_aarch64_o": 126328,
-    "alien_w7_lib_entry_aarch64_dotprod_o": 125880,
-    "alien_kernels_q8_app_obj_x86_64_o": 90896,
-    "alien_kernels_q8_app_obj_x86_64_text": 61229,
-    "alien_kernels_q8_x86_64_runtime_stub_no_export_c": 3312,
-    "alien_kernels_q8_aarch64_runtime_stub_no_export_c": 3720,
-    "alien_kernels_q8_wasm32_runtime_stub_no_export_c": 2794,
-    "alien_w7_lib_entry_wasm32_stripped": 48945,
-    "alien_w7_lib_entry_wasm32_named": 53645,
-    "c11_ampk_tier_wasm_simd128": 688
-  },
+  "environment": {"host_os":"Linux","host_arch":"x86_64","c_compiler":"clang 23.1.3 (-O2 -fno-fast-math -ffp-contract=off)","node_version":"v24.19.0","bun_version":"1.3.11","aarch64_note":"AArch64 timings are emulated under qemu-aarch64 -cpu max and are integration evidence only, not physical hardware benchmarks"},
+  "object_and_module_sizes_bytes": {"executor_budget_bytes":200000,"alien_w7_lib_entry_x86_64_o":151008,"alien_w7_lib_entry_aarch64_o":126328,"alien_w7_lib_entry_aarch64_dotprod_o":125880,"alien_kernels_q8_app_obj_x86_64_o":90896,"alien_kernels_q8_app_obj_x86_64_text":61229,"alien_kernels_q8_x86_64_runtime_stub_no_export_c":3312,"alien_kernels_q8_aarch64_runtime_stub_no_export_c":3720,"alien_kernels_q8_wasm32_runtime_stub_no_export_c":2794,"alien_w7_lib_entry_wasm32_stripped":48945,"alien_w7_lib_entry_wasm32_named":53645,"c11_ampk_tier_wasm_simd128":688},
   "instruction_audit": {
-    "air_l": {
-      "l_f16_widen": 19,
-      "v_mul": 1,
-      "v_add": 4,
-      "v_sdot": 14,
-      "gap_v_sdot": 12,
-      "fma": 0,
-      "compiler_gaps_verified": 6
-    },
-    "x86_64_lib_o": {
-      "vcvtph2ps": 23,
-      "pmuludq": 2,
-      "paddd": 39,
-      "pmaddwd": 28,
-      "fma": 0
-    },
-    "aarch64_lib_o": {
-      "fcvt_s_h": 23,
-      "mul_v4s": 1,
-      "add_v4s": 18,
-      "sdot_baseline": 0,
-      "sdot_dotprod": 14,
-      "smmla": 0,
-      "fma": 0
-    },
-    "wasm32_kernel_fn_block_isum_loop": {
-      "function": "ml_mobile.kernels_q8/block-isum-loop",
-      "total_simd128_ops": 29,
-      "relaxed_simd_ops": 0,
-      "i32x4_dot_i16x8_s": 4,
-      "i16x8_extend_low_i8x16_s": 4,
-      "i16x8_extend_high_i8x16_s": 4,
-      "i8x16_shuffle": 4,
-      "i32x4_add": 4,
-      "i32x4_extract_lane": 4,
-      "v128_load": 4,
-      "v128_const": 1
-    },
-    "wasm32_kernel_fn_isum_i32_loop": {
-      "function": "ml_mobile.kernels_q8/isum-i32-loop",
-      "total_simd128_ops": 35,
-      "relaxed_simd_ops": 0,
-      "i32x4_mul": 2,
-      "i32x4_add": 8,
-      "i32x4_extract_lane": 12,
-      "v128_load": 4,
-      "v128_const": 3,
-      "v128_or": 6
-    }
+    "air_l": {"l_f16_widen":19,"v_mul":1,"v_add":4,"v_sdot":14,"gap_v_sdot":12,"fma":0,"compiler_gaps_verified":6},
+    "x86_64_lib_o": {"vcvtph2ps":23,"pmuludq":2,"paddd":39,"pmaddwd":28,"fma":0},
+    "aarch64_lib_o": {"fcvt_s_h":23,"mul_v4s":1,"add_v4s":18,"sdot_baseline":0,"sdot_dotprod":14,"smmla":0,"fma":0},
+    "wasm32_kernel_fn_block_isum_loop": {"function":"ml_mobile.kernels_q8/block-isum-loop","total_simd128_ops":29,"relaxed_simd_ops":0,"i32x4_dot_i16x8_s":4,"i16x8_extend_low_i8x16_s":4,"i16x8_extend_high_i8x16_s":4,"i8x16_shuffle":4,"i32x4_add":4,"i32x4_extract_lane":4,"v128_load":4,"v128_const":1},
+    "wasm32_kernel_fn_isum_i32_loop": {"function":"ml_mobile.kernels_q8/isum-i32-loop","total_simd128_ops":35,"relaxed_simd_ops":0,"i32x4_mul":2,"i32x4_add":8,"i32x4_extract_lane":12,"v128_load":4,"v128_const":3,"v128_or":6}
   },
   "timings_ns_per_op": {
-    "x86_64_native_clang_o2": {
-      "emulated": false,
-      "k": 2048,
-      "nb": 64,
-      "gemv_rows": 64,
-      "dot_iters": 10000,
-      "gemv_iters": 200,
-      "call_crossing_noop": 2,
-      "copy_only_k2048": 141,
-      "c11_scalar_dot_k2048": 365,
-      "alien_resident_u8_dot_k2048": 412,
-      "alien_resident_i32_simd_dot_k2048": 1761,
-      "alien_e2e_copy_dot_k2048": 556,
-      "alien_e2e_nocopy_dot_k2048": 4545,
-      "c11_scalar_gemv_64x2048": 23058,
-      "alien_resident_gemv_64x2048": 25377,
-      "alien_e2e_copy_gemv_64x2048": 28866,
-      "alien_e2e_nocopy_gemv_64x2048": 281760
-    },
-    "aarch64_qemu_max_dotprod": {
-      "emulated": true,
-      "emulator": "qemu-aarch64 -cpu max (integration evidence only, not a hardware perf claim)",
-      "k": 2048,
-      "nb": 64,
-      "gemv_rows": 64,
-      "dot_iters": 500,
-      "gemv_iters": 10,
-      "call_crossing_noop": 31,
-      "copy_only_k2048": 1712,
-      "c11_dotprod_dot_k2048": 5617,
-      "alien_resident_u8_dot_k2048": 9329,
-      "alien_resident_i32_simd_dot_k2048": 16836,
-      "alien_e2e_copy_dot_k2048": 9297,
-      "alien_e2e_nocopy_dot_k2048": 16131,
-      "c11_dotprod_gemv_64x2048": 381804,
-      "alien_resident_gemv_64x2048": 599474,
-      "alien_e2e_copy_gemv_64x2048": 536278,
-      "alien_e2e_nocopy_gemv_64x2048": 1095951
-    },
-    "wasm32_node": {
-      "emulated": false,
-      "engine": "node v24.19.0",
-      "k": 2048,
-      "nb": 64,
-      "gemv_rows": 64,
-      "dot_iters": 2000,
-      "gemv_iters": 50,
-      "call_crossing_noop": 66,
-      "host_to_linear_copy_k2048": 274,
-      "alien_internal_copy_k2048": 707,
-      "c11_simd128_dot_k2048": 804,
-      "alien_resident_u8_dot_k2048": 843,
-      "alien_resident_i32_simd_dot_k2048": 2358,
-      "alien_e2e_copy_dot_k2048": 2010,
-      "alien_e2e_nocopy_dot_k2048": 5974,
-      "c11_simd128_gemv_64x2048": 33296,
-      "alien_resident_gemv_64x2048": 50661,
-      "alien_e2e_copy_gemv_64x2048": 56771
-    },
-    "wasm32_bun": {
-      "emulated": false,
-      "engine": "bun 1.3.11",
-      "k": 2048,
-      "nb": 64,
-      "gemv_rows": 64,
-      "dot_iters": 2000,
-      "gemv_iters": 50,
-      "call_crossing_noop": 119,
-      "host_to_linear_copy_k2048": 302,
-      "alien_internal_copy_k2048": 942,
-      "c11_simd128_dot_k2048": 747,
-      "alien_resident_u8_dot_k2048": 2008,
-      "alien_resident_i32_simd_dot_k2048": 2654,
-      "alien_e2e_copy_dot_k2048": 1776,
-      "alien_e2e_nocopy_dot_k2048": 6173,
-      "c11_simd128_gemv_64x2048": 34616,
-      "alien_resident_gemv_64x2048": 63843,
-      "alien_e2e_copy_gemv_64x2048": 74891
-    }
+    "x86_64_native_clang_o2": {"emulated":false,"k":2048,"nb":64,"gemv_rows":64,"dot_iters":10000,"gemv_iters":200,"call_crossing_noop":2,"copy_only_k2048":141,"c11_scalar_dot_k2048":365,"alien_resident_u8_dot_k2048":412,"alien_resident_i32_simd_dot_k2048":1761,"alien_e2e_copy_dot_k2048":556,"alien_e2e_nocopy_dot_k2048":4545,"c11_scalar_gemv_64x2048":23058,"alien_resident_gemv_64x2048":25377,"alien_e2e_copy_gemv_64x2048":28866,"alien_e2e_nocopy_gemv_64x2048":281760},
+    "aarch64_qemu_max_dotprod": {"emulated":true,"emulator":"qemu-aarch64 -cpu max (integration evidence only, not a hardware perf claim)","k":2048,"nb":64,"gemv_rows":64,"dot_iters":500,"gemv_iters":10,"call_crossing_noop":31,"copy_only_k2048":1712,"c11_dotprod_dot_k2048":5617,"alien_resident_u8_dot_k2048":9329,"alien_resident_i32_simd_dot_k2048":16836,"alien_e2e_copy_dot_k2048":9297,"alien_e2e_nocopy_dot_k2048":16131,"c11_dotprod_gemv_64x2048":381804,"alien_resident_gemv_64x2048":599474,"alien_e2e_copy_gemv_64x2048":536278,"alien_e2e_nocopy_gemv_64x2048":1095951},
+    "wasm32_node": {"emulated":false,"engine":"node v24.19.0","k":2048,"nb":64,"gemv_rows":64,"dot_iters":2000,"gemv_iters":50,"call_crossing_noop":66,"host_to_linear_copy_k2048":274,"alien_internal_copy_k2048":707,"c11_simd128_dot_k2048":804,"alien_resident_u8_dot_k2048":843,"alien_resident_i32_simd_dot_k2048":2358,"alien_e2e_copy_dot_k2048":2010,"alien_e2e_nocopy_dot_k2048":5974,"c11_simd128_gemv_64x2048":33296,"alien_resident_gemv_64x2048":50661,"alien_e2e_copy_gemv_64x2048":56771},
+    "wasm32_bun": {"emulated":false,"engine":"bun 1.3.11","k":2048,"nb":64,"gemv_rows":64,"dot_iters":2000,"gemv_iters":50,"call_crossing_noop":119,"host_to_linear_copy_k2048":302,"alien_internal_copy_k2048":942,"c11_simd128_dot_k2048":747,"alien_resident_u8_dot_k2048":2008,"alien_resident_i32_simd_dot_k2048":2654,"alien_e2e_copy_dot_k2048":1776,"alien_e2e_nocopy_dot_k2048":6173,"c11_simd128_gemv_64x2048":34616,"alien_resident_gemv_64x2048":63843,"alien_e2e_copy_gemv_64x2048":74891}
   },
-  "root_cause_analysis": {
-    "compute_gap_summary": "Median-of-3 quiet measurements after adopting unboxed IEEE-754 f32-round, inline f16-bits->f32 in pointer loops, fixed-trip v.sdot straight-line unrolling, and zero-alloc dot-row-bits-loop / ptr-dot-bits-loop with O(1) resident memory (zero Wasm linear memory growth across 200k mode 0/1/2 iterations and 1k no-copy GEMV calls): x86-64 native resident Q8_0 dot is 412 ns vs Clang -O2 C11 365 ns (+12.88%, Active WIP; 3.96x faster than prior 1,631 ns) and resident GEMV is 25,377 ns vs C11 23,058 ns (+10.06%, Active WIP; 4.12x faster than prior 104,625 ns; e2e copy dot 556 ns, e2e copy GEMV 28,866 ns, no-copy dot 4,545 ns, no-copy GEMV 281,760 ns); Wasm32 Node resident dot is 843 ns vs C11 SIMD128 804 ns (+4.85%, Active WIP; 1.87x faster than prior 1,575 ns) and resident GEMV is 50,661 ns vs C11 33,296 ns (Active WIP); Wasm32 Bun resident dot is 2,008 ns and GEMV 63,843 ns (Active WIP); AArch64 emulated dotprod resident dot is 9,329 ns and GEMV 599,474 ns (emulated under qemu-aarch64 -cpu max, integration evidence only). Kernel-bearing footprints: w7_lib.wasm stripped is 48,945 B (53,645 B named, code 44,954 B, 0 imports; down from 55,977 B), x86-64 --lib is 151,008 B (down from 163,104 B), AArch64 --lib is 126,328 B (125,880 B --a64-dotprod, down from 136,296 B), and the kernel-bearing pure kernels_q8.aln object (app_ml_mobile_x64.o) is 90,896 B with 61,229 B .text (-16.93%), 6,624 B .rela (-8.61%), 3,829 B .rodata (-2.05%), and 2,760 B .data (note: zero-export-c --lib builds of kernels_q8.aln strip all kernels and emit runtime-only ABI stubs of 3,312 B x86-64, 3,720 B AArch64, and 2,794 B Wasm32 vs 2,721 B prior).",
-    "primary_bottlenecks": [
-      "Active WIP (x86-64 412 ns vs C11 365 ns, +12.88% / 47 ns gap): objdump disassembly of dot-row-bits-loop shows 4 redundant per-2-block xa_has_f16c CPUID global loads+branches (128 loads+branches per K=2048 dot), 4 redundant inlined block-isum-loop fast-path bounds checks inside the already loop-versioned outer body, and baseline SSE2 punpcklbw+psraw+pmaddwd (12 insns/16B) vs Clang SSE4.1 pmovsxbd+pmulld.",
-      "Active WIP (Wasm32 Node 843 ns vs C11 804 ns, +4.85% / 39 ns gap; Bun 2,008 ns vs C11 747 ns): mode 0 calls q8-0-dot-row-into! to keep O(1) zero-allocation memory (paying one f32-vec-set write check per dot), while closed-world IPA f64 return unboxing on imported module defs is not yet active and inlined block-isum-loop still executes per-block bounds checks inside the versioned outer loop.",
-      "Remaining Wave 7 SIMD compiler gaps (tracked in tests/ml_mobile/w7_compiler_gaps.aln): Q4_0/Q4_K nibble lane shifts, ARMv8.6 +i8mm smmla, Wasm32 relaxed_dot_i8x16_i7x16_add_s, and AArch64 AT_HWCAP runtime multi-versioning.",
-      "Active WIP (freestanding --lib / Wasm32 embedded footprint): w7_lib_entry.aln carries 10 harness exports including arena-backed u8-vec/i32-vec copies (48,945 B stripped vs 688 B freestanding C11 wasm); P0 --lib --freestanding c-ptr + Wasm32 --wasm-embedded pure-leaf shaking is in progress on the compiler side."
-    ],
-    "compiler_gap_reproducers": "tests/ml_mobile/w7_compiler_gaps.aln",
-    "shipping_decision": "v_sdot_unroll_and_f32_round_landed_active_wip_near_c11_parity"
-  }
+  "root_cause_analysis": {"compute_gap_summary":"Median-of-3 quiet measurements after adopting unboxed IEEE-754 f32-round, inline f16-bits->f32 in pointer loops, fixed-trip v.sdot straight-line unrolling, and zero-alloc dot-row-bits-loop / ptr-dot-bits-loop with O(1) resident memory (zero Wasm linear memory growth across 200k mode 0/1/2 iterations and 1k no-copy GEMV calls): x86-64 native resident Q8_0 dot is 412 ns vs Clang -O2 C11 365 ns (+12.88%, Active WIP; 3.96x faster than prior 1,631 ns) and resident GEMV is 25,377 ns vs C11 23,058 ns (+10.06%, Active WIP; 4.12x faster than prior 104,625 ns; e2e copy dot 556 ns, e2e copy GEMV 28,866 ns, no-copy dot 4,545 ns, no-copy GEMV 281,760 ns); Wasm32 Node resident dot is 843 ns vs C11 SIMD128 804 ns (+4.85%, Active WIP; 1.87x faster than prior 1,575 ns) and resident GEMV is 50,661 ns vs C11 33,296 ns (Active WIP); Wasm32 Bun resident dot is 2,008 ns and GEMV 63,843 ns (Active WIP); AArch64 emulated dotprod resident dot is 9,329 ns and GEMV 599,474 ns (emulated under qemu-aarch64 -cpu max, integration evidence only). Kernel-bearing footprints: w7_lib.wasm stripped is 48,945 B (53,645 B named, code 44,954 B, 0 imports; down from 55,977 B), x86-64 --lib is 151,008 B (down from 163,104 B), AArch64 --lib is 126,328 B (125,880 B --a64-dotprod, down from 136,296 B), and the kernel-bearing pure kernels_q8.aln object (app_ml_mobile_x64.o) is 90,896 B with 61,229 B .text (-16.93%), 6,624 B .rela (-8.61%), 3,829 B .rodata (-2.05%), and 2,760 B .data (note: zero-export-c --lib builds of kernels_q8.aln strip all kernels and emit runtime-only ABI stubs of 3,312 B x86-64, 3,720 B AArch64, and 2,794 B Wasm32 vs 2,721 B prior).","primary_bottlenecks":["Active WIP (x86-64 412 ns vs C11 365 ns, +12.88% / 47 ns gap): objdump disassembly of dot-row-bits-loop shows 4 redundant per-2-block xa_has_f16c CPUID global loads+branches (128 loads+branches per K=2048 dot), 4 redundant inlined block-isum-loop fast-path bounds checks inside the already loop-versioned outer body, and baseline SSE2 punpcklbw+psraw+pmaddwd (12 insns/16B) vs Clang SSE4.1 pmovsxbd+pmulld.","Active WIP (Wasm32 Node 843 ns vs C11 804 ns, +4.85% / 39 ns gap; Bun 2,008 ns vs C11 747 ns): mode 0 calls q8-0-dot-row-into! to keep O(1) zero-allocation memory (paying one f32-vec-set write check per dot), while closed-world IPA f64 return unboxing on imported module defs is not yet active and inlined block-isum-loop still executes per-block bounds checks inside the versioned outer loop.","Remaining Wave 7 SIMD compiler gaps (tracked in tests/ml_mobile/w7_compiler_gaps.aln): Q4_0/Q4_K nibble lane shifts, ARMv8.6 +i8mm smmla, Wasm32 relaxed_dot_i8x16_i7x16_add_s, and AArch64 AT_HWCAP runtime multi-versioning.","Active WIP (freestanding --lib / Wasm32 embedded footprint): w7_lib_entry.aln carries 10 harness exports including arena-backed u8-vec/i32-vec copies (48,945 B stripped vs 688 B freestanding C11 wasm); P0 --lib --freestanding c-ptr + Wasm32 --wasm-embedded pure-leaf shaking is in progress on the compiler side."],"compiler_gap_reproducers":"tests/ml_mobile/w7_compiler_gaps.aln","shipping_decision":"v_sdot_unroll_and_f32_round_landed_active_wip_near_c11_parity"}
 }

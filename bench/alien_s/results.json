@@ -1,206 +1,18 @@
 {
   "freestanding_footprint": {
     "fixtures": {
-      "aarch64_none": {
-        "baseline": {
-          "bss_bytes": 0,
-          "data_bytes": 40,
-          "elf_sha256": "9531dcdb97b3d5976abf60b07200890357f2b284001c9966f0632a7891064376",
-          "load_file_bytes": 48,
-          "load_mem_bytes": 4144,
-          "map_sha256": "772e84dc5eac5e6968942b32c90d65f756cfa8abe636adc89b81e908f914c9b0",
-          "padding_bytes": 4088,
-          "rodata_bytes": 0,
-          "stack_bytes": 4096,
-          "static_stack_bytes": 0,
-          "text_bytes": 8
-        },
-        "execution": {
-          "reason": "qemu-system-aarch64 not found",
-          "status": "not-run"
-        },
-        "probe": {
-          "bss_bytes": 0,
-          "data_bytes": 40,
-          "elf_sha256": "23037d12d3724333a8ac0d5905629221af579edd647eae6871798e87768906e9",
-          "leaf_sha256": "f1366f3c31eee2cb106c4134e2cca6f9da7483e303b03212d01acc7005bd10ef",
-          "load_file_bytes": 72,
-          "load_mem_bytes": 4168,
-          "map_sha256": "b23487ae6d09b28c2a7ede736a758099a1661b04789effe7ef10b2815327e620",
-          "padding_bytes": 4064,
-          "rodata_bytes": 0,
-          "stack_bytes": 4096,
-          "static_stack_bytes": 0,
-          "text_bytes": 32
-        },
-        "status": "audited-fixtures",
-        "target": "aarch64-none"
-      },
-      "x86_64_none": {
-        "baseline": {
-          "bss_bytes": 0,
-          "data_bytes": 40,
-          "elf_sha256": "8d19f3ae090e15cef0e25a473e3ac791b9fab46ce292ccceab192b7282ef045e",
-          "load_file_bytes": 44,
-          "load_mem_bytes": 4140,
-          "map_sha256": "167e7dabe5557968f9e88c27761476df748f140b466b41d12a0416bf3ce32493",
-          "padding_bytes": 4092,
-          "rodata_bytes": 0,
-          "stack_bytes": 4096,
-          "static_stack_bytes": 0,
-          "text_bytes": 4
-        },
-        "execution": {
-          "reason": "qemu-system-x86_64 not found",
-          "status": "not-run"
-        },
-        "probe": {
-          "bss_bytes": 0,
-          "data_bytes": 40,
-          "elf_sha256": "e9d3d9467f3d3e6a0d8dc19b2dd7f39e79bba8f11ca6c5798fa6ea022c5ce2ee",
-          "leaf_sha256": "788e424ed107bdde05e80c2c9ca803bf6dcaa5562456f8d0a695128fa62a239d",
-          "load_file_bytes": 67,
-          "load_mem_bytes": 4163,
-          "map_sha256": "2bd0fc26c85ace12b9b7de5ddeea1c590a3ff1e017d9445a1433ea42c170e561",
-          "padding_bytes": 4069,
-          "rodata_bytes": 0,
-          "stack_bytes": 4096,
-          "static_stack_bytes": 8,
-          "text_bytes": 27
-        },
-        "status": "audited-fixtures",
-        "target": "x86_64-none"
-      }
+      "aarch64_none": {"baseline":{"bss_bytes":0,"data_bytes":40,"elf_sha256":"9531dcdb97b3d5976abf60b07200890357f2b284001c9966f0632a7891064376","load_file_bytes":48,"load_mem_bytes":4144,"map_sha256":"772e84dc5eac5e6968942b32c90d65f756cfa8abe636adc89b81e908f914c9b0","padding_bytes":4088,"rodata_bytes":0,"stack_bytes":4096,"static_stack_bytes":0,"text_bytes":8},"execution":{"reason":"qemu-system-aarch64 not found","status":"not-run"},"probe":{"bss_bytes":0,"data_bytes":40,"elf_sha256":"23037d12d3724333a8ac0d5905629221af579edd647eae6871798e87768906e9","leaf_sha256":"f1366f3c31eee2cb106c4134e2cca6f9da7483e303b03212d01acc7005bd10ef","load_file_bytes":72,"load_mem_bytes":4168,"map_sha256":"b23487ae6d09b28c2a7ede736a758099a1661b04789effe7ef10b2815327e620","padding_bytes":4064,"rodata_bytes":0,"stack_bytes":4096,"static_stack_bytes":0,"text_bytes":32},"status":"audited-fixtures","target":"aarch64-none"},
+      "x86_64_none": {"baseline":{"bss_bytes":0,"data_bytes":40,"elf_sha256":"8d19f3ae090e15cef0e25a473e3ac791b9fab46ce292ccceab192b7282ef045e","load_file_bytes":44,"load_mem_bytes":4140,"map_sha256":"167e7dabe5557968f9e88c27761476df748f140b466b41d12a0416bf3ce32493","padding_bytes":4092,"rodata_bytes":0,"stack_bytes":4096,"static_stack_bytes":0,"text_bytes":4},"execution":{"reason":"qemu-system-x86_64 not found","status":"not-run"},"probe":{"bss_bytes":0,"data_bytes":40,"elf_sha256":"e9d3d9467f3d3e6a0d8dc19b2dd7f39e79bba8f11ca6c5798fa6ea022c5ce2ee","leaf_sha256":"788e424ed107bdde05e80c2c9ca803bf6dcaa5562456f8d0a695128fa62a239d","load_file_bytes":67,"load_mem_bytes":4163,"map_sha256":"2bd0fc26c85ace12b9b7de5ddeea1c590a3ff1e017d9445a1433ea42c170e561","padding_bytes":4069,"rodata_bytes":0,"stack_bytes":4096,"static_stack_bytes":8,"text_bytes":27},"status":"audited-fixtures","target":"x86_64-none"}
     },
-    "layer1_t0": {
-      "aarch64_none": {
-        "bss_bytes": 0,
-        "data_bytes": 40,
-        "elf_sha256": "4d93f4dac16426b1c5767d103cf6d990af04f1d0f1afd894f580bc721ce4dd60",
-        "leaf_bin_bytes": 236,
-        "leaf_count": 4,
-        "leaf_sha256": "8582aa48e17594b9d198be904d5583bcb27c8b22ea41ca845bf4c38b77463aa9",
-        "load_file_bytes": 284,
-        "load_mem_bytes": 4380,
-        "no_libc_verified": true,
-        "rodata_bytes": 0,
-        "scope": "layer1_t0_audit_not_4profile_measured",
-        "stack_bytes": 4096,
-        "status": "layer1_t0_audited",
-        "target": "aarch64-none",
-        "text_bytes": 244
-      },
-      "schema": "layer1_t0_audit_v1",
-      "x86_64_none": {
-        "bss_bytes": 0,
-        "data_bytes": 40,
-        "elf_sha256": "2e709c3db746be33e300d14e3a7cafd0bbcd530768252b4c9ae4d38a2af49ca9",
-        "leaf_bin_bytes": 252,
-        "leaf_count": 4,
-        "leaf_sha256": "ffe3387adee99edea0b9566dd432b199b99c711505cb88cf5d10d78b2580c9a0",
-        "load_file_bytes": 296,
-        "load_mem_bytes": 4392,
-        "no_libc_verified": true,
-        "rodata_bytes": 0,
-        "scope": "layer1_t0_audit_not_4profile_measured",
-        "stack_bytes": 4096,
-        "status": "layer1_t0_audited",
-        "target": "x86_64-none",
-        "text_bytes": 256
-      }
-    }
+    "layer1_t0": {"aarch64_none":{"bss_bytes":0,"data_bytes":40,"elf_sha256":"4d93f4dac16426b1c5767d103cf6d990af04f1d0f1afd894f580bc721ce4dd60","leaf_bin_bytes":236,"leaf_count":4,"leaf_sha256":"8582aa48e17594b9d198be904d5583bcb27c8b22ea41ca845bf4c38b77463aa9","load_file_bytes":284,"load_mem_bytes":4380,"no_libc_verified":true,"rodata_bytes":0,"scope":"layer1_t0_audit_not_4profile_measured","stack_bytes":4096,"status":"layer1_t0_audited","target":"aarch64-none","text_bytes":244},"schema":"layer1_t0_audit_v1","x86_64_none":{"bss_bytes":0,"data_bytes":40,"elf_sha256":"2e709c3db746be33e300d14e3a7cafd0bbcd530768252b4c9ae4d38a2af49ca9","leaf_bin_bytes":252,"leaf_count":4,"leaf_sha256":"ffe3387adee99edea0b9566dd432b199b99c711505cb88cf5d10d78b2580c9a0","load_file_bytes":296,"load_mem_bytes":4392,"no_libc_verified":true,"rodata_bytes":0,"scope":"layer1_t0_audit_not_4profile_measured","stack_bytes":4096,"status":"layer1_t0_audited","target":"x86_64-none","text_bytes":256}}
   },
-  "host": {
-    "arch": "x86_64",
-    "cpu_model": "AMD EPYC-Genoa Processor",
-    "taskset_pinned": true
-  },
+  "host": {"arch":"x86_64","cpu_model":"AMD EPYC-Genoa Processor","taskset_pinned":true},
   "latency": {
-    "cmp_bytes": {
-      "alien_s_mb_s": 15446.811,
-      "alien_s_mcalls_s": 60.339,
-      "alien_s_ns": 16.573,
-      "alien_s_vs_clang_ns": 16.687,
-      "alien_s_vs_gcc_ns": 16.573,
-      "bytes_per_call": 256,
-      "clang_o3_mb_s": 14848.327,
-      "clang_o3_ns": 17.241,
-      "clang_over_alien_ratio": 1.033,
-      "gcc_o3_mb_s": 13018.714,
-      "gcc_o3_ns": 19.664,
-      "gcc_over_alien_ratio": 1.187,
-      "rust_no_std_o3_mb_s": 11307.92,
-      "rust_no_std_o3_ns": 22.639,
-      "rust_over_alien_ratio": 1.366
-    },
-    "crc32c_sw": {
-      "alien_s_mb_s": 190.355,
-      "alien_s_mcalls_s": 0.744,
-      "alien_s_ns": 1344.856,
-      "alien_s_vs_clang_ns": 1357.907,
-      "alien_s_vs_gcc_ns": 1344.856,
-      "bytes_per_call": 256,
-      "clang_o3_mb_s": 157.198,
-      "clang_o3_ns": 1628.515,
-      "clang_over_alien_ratio": 1.199,
-      "gcc_o3_mb_s": 85.201,
-      "gcc_o3_ns": 3004.647,
-      "gcc_over_alien_ratio": 2.234,
-      "rust_no_std_o3_mb_s": 168.545,
-      "rust_no_std_o3_ns": 1518.883,
-      "rust_over_alien_ratio": 1.129
-    },
-    "eq_bytes": {
-      "alien_s_mb_s": 22551.092,
-      "alien_s_mcalls_s": 88.09,
-      "alien_s_ns": 11.352,
-      "alien_s_vs_clang_ns": 11.519,
-      "alien_s_vs_gcc_ns": 11.352,
-      "bytes_per_call": 256,
-      "clang_o3_mb_s": 15828.851,
-      "clang_o3_ns": 16.173,
-      "clang_over_alien_ratio": 1.404,
-      "gcc_o3_mb_s": 15351.403,
-      "gcc_o3_ns": 16.676,
-      "gcc_over_alien_ratio": 1.469,
-      "rust_no_std_o3_mb_s": 12219.57,
-      "rust_no_std_o3_ns": 20.95,
-      "rust_over_alien_ratio": 1.845
-    },
-    "find_byte": {
-      "alien_s_mb_s": 10629.905,
-      "alien_s_mcalls_s": 41.523,
-      "alien_s_ns": 24.083,
-      "alien_s_vs_clang_ns": 24.255,
-      "alien_s_vs_gcc_ns": 24.083,
-      "bytes_per_call": 256,
-      "clang_o3_mb_s": 8455.822,
-      "clang_o3_ns": 30.275,
-      "clang_over_alien_ratio": 1.248,
-      "gcc_o3_mb_s": 8507.527,
-      "gcc_o3_ns": 30.091,
-      "gcc_over_alien_ratio": 1.249,
-      "rust_no_std_o3_mb_s": 8180.22,
-      "rust_no_std_o3_ns": 31.295,
-      "rust_over_alien_ratio": 1.299
-    },
-    "scan_dec_exp": {
-      "alien_s_mb_s": 1707.359,
-      "alien_s_mcalls_s": 170.736,
-      "alien_s_ns": 5.857,
-      "alien_s_vs_clang_ns": 6.056,
-      "alien_s_vs_gcc_ns": 5.857,
-      "bytes_per_call": 10,
-      "clang_o3_mb_s": 1390.627,
-      "clang_o3_ns": 7.191,
-      "clang_over_alien_ratio": 1.187,
-      "gcc_o3_mb_s": 1587.05,
-      "gcc_o3_ns": 6.301,
-      "gcc_over_alien_ratio": 1.076,
-      "rust_no_std_o3_mb_s": 1338.688,
-      "rust_no_std_o3_ns": 7.47,
-      "rust_over_alien_ratio": 1.275
-    }
+    "cmp_bytes": {"alien_s_mb_s":15446.811,"alien_s_mcalls_s":60.339,"alien_s_ns":16.573,"alien_s_vs_clang_ns":16.687,"alien_s_vs_gcc_ns":16.573,"bytes_per_call":256,"clang_o3_mb_s":14848.327,"clang_o3_ns":17.241,"clang_over_alien_ratio":1.033,"gcc_o3_mb_s":13018.714,"gcc_o3_ns":19.664,"gcc_over_alien_ratio":1.187,"rust_no_std_o3_mb_s":11307.92,"rust_no_std_o3_ns":22.639,"rust_over_alien_ratio":1.366},
+    "crc32c_sw": {"alien_s_mb_s":190.355,"alien_s_mcalls_s":0.744,"alien_s_ns":1344.856,"alien_s_vs_clang_ns":1357.907,"alien_s_vs_gcc_ns":1344.856,"bytes_per_call":256,"clang_o3_mb_s":157.198,"clang_o3_ns":1628.515,"clang_over_alien_ratio":1.199,"gcc_o3_mb_s":85.201,"gcc_o3_ns":3004.647,"gcc_over_alien_ratio":2.234,"rust_no_std_o3_mb_s":168.545,"rust_no_std_o3_ns":1518.883,"rust_over_alien_ratio":1.129},
+    "eq_bytes": {"alien_s_mb_s":22551.092,"alien_s_mcalls_s":88.09,"alien_s_ns":11.352,"alien_s_vs_clang_ns":11.519,"alien_s_vs_gcc_ns":11.352,"bytes_per_call":256,"clang_o3_mb_s":15828.851,"clang_o3_ns":16.173,"clang_over_alien_ratio":1.404,"gcc_o3_mb_s":15351.403,"gcc_o3_ns":16.676,"gcc_over_alien_ratio":1.469,"rust_no_std_o3_mb_s":12219.57,"rust_no_std_o3_ns":20.95,"rust_over_alien_ratio":1.845},
+    "find_byte": {"alien_s_mb_s":10629.905,"alien_s_mcalls_s":41.523,"alien_s_ns":24.083,"alien_s_vs_clang_ns":24.255,"alien_s_vs_gcc_ns":24.083,"bytes_per_call":256,"clang_o3_mb_s":8455.822,"clang_o3_ns":30.275,"clang_over_alien_ratio":1.248,"gcc_o3_mb_s":8507.527,"gcc_o3_ns":30.091,"gcc_over_alien_ratio":1.249,"rust_no_std_o3_mb_s":8180.22,"rust_no_std_o3_ns":31.295,"rust_over_alien_ratio":1.299},
+    "scan_dec_exp": {"alien_s_mb_s":1707.359,"alien_s_mcalls_s":170.736,"alien_s_ns":5.857,"alien_s_vs_clang_ns":6.056,"alien_s_vs_gcc_ns":5.857,"bytes_per_call":10,"clang_o3_mb_s":1390.627,"clang_o3_ns":7.191,"clang_over_alien_ratio":1.187,"gcc_o3_mb_s":1587.05,"gcc_o3_ns":6.301,"gcc_over_alien_ratio":1.076,"rust_no_std_o3_mb_s":1338.688,"rust_no_std_o3_ns":7.47,"rust_over_alien_ratio":1.275}
   },
   "parity_count": 5,
   "parity_verified": true,
@@ -208,78 +20,11 @@
   "schema": "alien_s_bench_v1",
   "summary_stat": "median_of_best_3_interleaved",
   "text_sizes": {
-    "alien_s_aarch64_o2": {
-      "leaves_sum_bytes": 1240,
-      "per_function_bytes": {
-        "cmp_bytes": 324,
-        "crc32c_sw": 204,
-        "eq_bytes": 304,
-        "find_byte": 220,
-        "scan_dec_exp": 188
-      },
-      "text_section_bytes": 1260,
-      "undefined_symbol_count": 0,
-      "undefined_symbols": []
-    },
-    "alien_s_x86_64_o2": {
-      "leaves_sum_bytes": 1270,
-      "per_function_bytes": {
-        "cmp_bytes": 301,
-        "crc32c_sw": 239,
-        "eq_bytes": 275,
-        "find_byte": 285,
-        "scan_dec_exp": 170
-      },
-      "text_section_bytes": 1295,
-      "undefined_symbol_count": 0,
-      "undefined_symbols": []
-    },
-    "clang_o3": {
-      "leaves_sum_bytes": 957,
-      "per_function_bytes": {
-        "cmp_bytes": 260,
-        "crc32c_sw": 227,
-        "eq_bytes": 135,
-        "find_byte": 184,
-        "scan_dec_exp": 151
-      },
-      "text_section_bytes": 995,
-      "undefined_symbol_count": 0,
-      "undefined_symbols": []
-    },
-    "gcc_o3": {
-      "leaves_sum_bytes": 1206,
-      "per_function_bytes": {
-        "cmp_bytes": 424,
-        "crc32c_sw": 219,
-        "eq_bytes": 169,
-        "find_byte": 231,
-        "scan_dec_exp": 163
-      },
-      "text_section_bytes": 1243,
-      "undefined_symbol_count": 0,
-      "undefined_symbols": []
-    },
-    "rust_no_std_o3": {
-      "leaves_sum_bytes": 1355,
-      "per_function_bytes": {
-        "cmp_bytes": 385,
-        "crc32c_sw": 229,
-        "eq_bytes": 314,
-        "find_byte": 224,
-        "scan_dec_exp": 203
-      },
-      "text_section_bytes": 1355,
-      "undefined_symbol_count": 2,
-      "undefined_symbols": [
-        "_RNvNtNtCshkfkvhTpWUS_4core5slice5index16slice_index_fail",
-        "_RNvNtCshkfkvhTpWUS_4core9panicking18panic_bounds_check"
-      ]
-    }
+    "alien_s_aarch64_o2": {"leaves_sum_bytes":1240,"per_function_bytes":{"cmp_bytes":324,"crc32c_sw":204,"eq_bytes":304,"find_byte":220,"scan_dec_exp":188},"text_section_bytes":1260,"undefined_symbol_count":0,"undefined_symbols":[]},
+    "alien_s_x86_64_o2": {"leaves_sum_bytes":1270,"per_function_bytes":{"cmp_bytes":301,"crc32c_sw":239,"eq_bytes":275,"find_byte":285,"scan_dec_exp":170},"text_section_bytes":1295,"undefined_symbol_count":0,"undefined_symbols":[]},
+    "clang_o3": {"leaves_sum_bytes":957,"per_function_bytes":{"cmp_bytes":260,"crc32c_sw":227,"eq_bytes":135,"find_byte":184,"scan_dec_exp":151},"text_section_bytes":995,"undefined_symbol_count":0,"undefined_symbols":[]},
+    "gcc_o3": {"leaves_sum_bytes":1206,"per_function_bytes":{"cmp_bytes":424,"crc32c_sw":219,"eq_bytes":169,"find_byte":231,"scan_dec_exp":163},"text_section_bytes":1243,"undefined_symbol_count":0,"undefined_symbols":[]},
+    "rust_no_std_o3": {"leaves_sum_bytes":1355,"per_function_bytes":{"cmp_bytes":385,"crc32c_sw":229,"eq_bytes":314,"find_byte":224,"scan_dec_exp":203},"text_section_bytes":1355,"undefined_symbol_count":2,"undefined_symbols":["_RNvNtNtCshkfkvhTpWUS_4core5slice5index16slice_index_fail","_RNvNtCshkfkvhTpWUS_4core9panicking18panic_bounds_check"]}
   },
-  "tools": {
-    "clang": "clang version 23.1.3 (CentOS 23.1.3-1.el9)",
-    "gcc": "gcc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)",
-    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)"
-  }
+  "tools": {"clang":"clang version 23.1.3 (CentOS 23.1.3-1.el9)","gcc":"gcc (GCC) 11.5.0 20240719 (Red Hat 11.5.0-17)","rustc":"rustc 1.99.1 (58cf8f9c3 2026-10-13) (Red Hat 1.99.1-1.el9)"}
 }

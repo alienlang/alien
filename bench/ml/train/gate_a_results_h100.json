@@ -1,78 +1,16 @@
 {
   "status": "PASS",
   "checks": {
-    "three_way_13_region_parity": [
-      "W1_1B_none",
-      "W4_8B_grpo"
-    ],
-    "three_way_17_region_fp8_parity": [
-      "W1_1B_none_fp8",
-      "W1_1B_full_fp8",
-      "W2_3B_full_fp8",
-      "W3_8B_lora_fp8",
-      "W4_8B_grpo_fp8"
-    ],
-    "negative_abi": [
-      "aligned_overlap_rejected(rc=-3)",
-      "grpo_g1_rejected(rc=-1)",
-      "oob_and_probe_fsm_passed"
-    ],
-    "pretrain_d64_untied": {
-      "cos": 0.999981,
-      "rel_l2": 0.00619,
-      "loss_rel": 3.8e-05
-    },
-    "pretrain_d128_tied_qknorm_llama3": {
-      "cos": 0.999956,
-      "rel_l2": 0.00937,
-      "loss_rel": 1.8e-05
-    },
-    "pretrain_d64_gradaccum2_unequal": {
-      "cos": 0.99998,
-      "rel_l2": 0.00635,
-      "loss_rel": 2.6e-05
-    },
-    "trajectory_100step": {
-      "max_loss_diff": 0.001728,
-      "det_replay_exact": true
-    },
-    "lora_ckpt_and_empty_skip": {
-      "full_vs_none_max_diff": 0.0,
-      "empty_window_bit_exact": true
-    },
-    "graph_vs_eager_step1": {
-      "bit_exact": true
-    },
-    "grpo_full": {
-      "loss": 0.02604,
-      "kl_mean": 0.0,
-      "clip_frac": 0.2676,
-      "a0_huge_delta_ok": true,
-      "pos_delta100_clip_commit": true,
-      "neg_delta100_atomic_skip": true
-    },
-    "fp8_hopper_parity": {
-      "grad_cosine": {
-        "fp8_pretrain_d64_none": {
-          "cos": 0.99442,
-          "rel_l2": 0.10569
-        },
-        "fp8_pretrain_d128_full_k2_qkn": {
-          "cos": 0.990108,
-          "rel_l2": 0.14057
-        }
-      },
-      "lora_full_vs_none_exact": true,
-      "grpo_k2_nonfinite_rollback_and_recovery": true,
-      "steps": 100,
-      "start_loss": 6.2595,
-      "end_loss": 0.00269,
-      "max_loss_diff_vs_bf16": 0.050052,
-      "torchao_float8_checked": true,
-      "torchao_converted_linears": 8,
-      "max_loss_diff_vs_torchao_fp8": 0.027526,
-      "det_replay_exact": true,
-      "graph_vs_eager_exact": true
-    }
+    "three_way_13_region_parity": ["W1_1B_none","W4_8B_grpo"],
+    "three_way_17_region_fp8_parity": ["W1_1B_none_fp8","W1_1B_full_fp8","W2_3B_full_fp8","W3_8B_lora_fp8","W4_8B_grpo_fp8"],
+    "negative_abi": ["aligned_overlap_rejected(rc=-3)","grpo_g1_rejected(rc=-1)","oob_and_probe_fsm_passed"],
+    "pretrain_d64_untied": {"cos":0.999981,"rel_l2":0.00619,"loss_rel":3.8e-05},
+    "pretrain_d128_tied_qknorm_llama3": {"cos":0.999956,"rel_l2":0.00937,"loss_rel":1.8e-05},
+    "pretrain_d64_gradaccum2_unequal": {"cos":0.99998,"rel_l2":0.00635,"loss_rel":2.6e-05},
+    "trajectory_100step": {"max_loss_diff":0.001728,"det_replay_exact":true},
+    "lora_ckpt_and_empty_skip": {"full_vs_none_max_diff":0.0,"empty_window_bit_exact":true},
+    "graph_vs_eager_step1": {"bit_exact":true},
+    "grpo_full": {"loss":0.02604,"kl_mean":0.0,"clip_frac":0.2676,"a0_huge_delta_ok":true,"pos_delta100_clip_commit":true,"neg_delta100_atomic_skip":true},
+    "fp8_hopper_parity": {"grad_cosine":{"fp8_pretrain_d64_none":{"cos":0.99442,"rel_l2":0.10569},"fp8_pretrain_d128_full_k2_qkn":{"cos":0.990108,"rel_l2":0.14057}},"lora_full_vs_none_exact":true,"grpo_k2_nonfinite_rollback_and_recovery":true,"steps":100,"start_loss":6.2595,"end_loss":0.00269,"max_loss_diff_vs_bf16":0.050052,"torchao_float8_checked":true,"torchao_converted_linears":8,"max_loss_diff_vs_torchao_fp8":0.027526,"det_replay_exact":true,"graph_vs_eager_exact":true}
   }
 }
