@@ -1,0 +1,428 @@
+;;; Fast-path regression tests for data.xml, data.yaml, toml, and doc.markdown optimizations.
+;;; Pins attr-0 tail caching (dup-key, max-attrs, max-nodes, ns-scope), self-closing/wide/non-ASCII XML DOM parity,
+;;; late root PI/mixed-text handoff, YAML 32B SWAR, block-scalar seq-item termination, max-depth enforcement,
+;;; TOML 32B SWAR & alternating array-of-tables linear scaling, and Markdown span-eq/fence memoization.
+
+(import data.xml :as xml)
+(import data.yaml :as yaml)
+(import toml :as toml)
+(import doc.markdown :as md)
+(import result :as res)
+
+;; Builds n repeated XML <svc> records with 5 attrs (exercising avt-hash, avt-hit, 4-value GPR returns, and handoff).
+(def- mk-xml-svcs ((i i64) (n i64) (extra str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-str! sb extra) "\n</root>"))
+    (let* ((tier (cond ((fx= (fxmod i 3) 0) "edge") ((fx= (fxmod i 3) 1) "core") (t "batch")))
+           (own (cat "team-" (str (fxmod i 8))))
+           (act (if (fx= (fxmod i 4) 0) "false" "true"))
+           (rep (str (fx+ 2 (fxmod i 8))))
+           (rec (cat "\n  <svc id=\"svc-" (str i) "\" tier=\"" tier "\" m:own=\"" own "\" active=\"" act "\" rep=\"" rep "\">"
+                     "\n    <nm>n-" (str i) "</nm>"
+                     "\n    <sm>a &amp; &#233; &#x2013; &#x1F600; &#65; " (str i) "</sm>"
+                     "\n    <cfg t=\"1\" r=\"2\" m:s=\"v2\">"
+                     "\n      <p k=\"ep\" v=\"u-" (str i) "&amp;x=&#233;\"/>"
+                     "\n      <p k=\"m\" v=\"fast\"/>"
+                     "\n      <p k=\"r\" v=\"us\"/>"
+                     "\n    </cfg>"
+                     "\n    <sc><![CDATA[x < " (str i) " & ok]]></sc>"
+                     "\n    <m:ts><m:t>" tier "</m:t></m:ts>"
+                     "\n  </svc>")))
+      (mk-xml-svcs (fx+ i 1) n extra (strbuf-push-str! sb rec)))))
+
+;; Appends scnt self-closing <b/> child elements (>256 B per row) into sb for self-closing sibling parity checks.
+(def- mk-xml-sc-row ((j i64) (scnt i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= j scnt) sb
+    (mk-xml-sc-row (fx+ j 1) scnt (strbuf-push-str! sb (cat "\n    <b k=\"item-" (str j) "\" v=\"payload-0123456789\"/>")))))
+
+;; Builds an XML document with rcnt <row> elements each containing scnt self-closing <b/> children.
+(def- mk-xml-sc-doc ((i i64) (rcnt i64) (scnt i64) (sb !strbuf)) -> str
+  (if (fx>= i rcnt)
+    (strbuf-to-str (strbuf-push-str! sb "\n</root>"))
+    (let (((s1 !strbuf) (mk-xml-sc-row 0 scnt (strbuf-push-str! sb (cat "\n  <row id=\"r-" (str i) "\">")))))
+      (mk-xml-sc-doc (fx+ i 1) rcnt scnt (strbuf-push-str! s1 "\n  </row>")))))
+
+;; Counts total grandchild elements across all root children.
+(def- count-grandkids ((rows (list xml/XmlNsElem)) (acc i64)) -> i64
+  (if (null rows) acc
+    (count-grandkids (cdr rows) (fx+ acc (len (xml/xmlnselem-children (car rows)))))))
+
+;; Builds wide flat XML with n self-closing siblings (verifies O(N) sibling handling).
+(def- mk-xml-wide ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb "</root>"))
+    (mk-xml-wide (fx+ i 1) n (strbuf-push-str! sb "<e/>"))))
+
+;; Builds n 5-attr self-closing elements (>1024 B when n>=30) + custom final element (tests max-nodes and avt string-eq-at).
+(def- mk-xml-5attr ((i i64) (n i64) (tail str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb tail))
+    (mk-xml-5attr (fx+ i 1) n tail (strbuf-push-str! sb (cat "\n  <a k=\"" (str i) "\" b=\"1111\" c=\"2222\" d=\"333333\" e=\"4444\"/>")))))
+
+;; Builds n 4-attr self-closing elements (>1024 B when n>=34) + 5-attr <x/> within 30 B of EOF so avt-hash hits full-tag av1.
+(def- mk-xml-4attr ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb "\n  <x k=\"0\" b=\"1\" c=\"2\" d=\"3\" e=\"4\"/></r>"))
+    (mk-xml-4attr (fx+ i 1) n (strbuf-push-str! sb "\n  <a b=\"1\" c=\"2\" d=\"3\" e=\"4\"/>"))))
+
+;; Builds n non-ASCII UTF-8 XML elements with 4 attrs each (verifies UTF-8 attr-0 byte lengths in train-a1/avt-hit).
+(def- mk-xml-u8 ((i i64) (n i64) (e2 str) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb (cat "\n</r" e2 ">")))
+    (mk-xml-u8 (fx+ i 1) n e2
+      (strbuf-push-str! sb (cat "\n  <s" e2 " k" e2 "=\"v" (str i) "\" a=\"1111\" b=\"2222\" c=\"3333\"><n" e2 ">ok</n" e2 "></s" e2 ">")))))
+
+;; Verifies exact 2-step xml-parse + xml-resolve-ns parity against fused xml-parse-ns and expected root child count.
+(def- xml-ns-parity? ((doc str) (want-kids i64)) -> bool
+  (match (xml/xml-parse doc)
+    ((res/Err _) nil)
+    ((res/Ok d)
+     (match (xml/xml-resolve-ns d)
+       ((res/Err _) nil)
+       ((res/Ok r2)
+        (match (xml/xml-parse-ns doc)
+          ((res/Err _) nil)
+          ((res/Ok r1) (and (fx= (len (xml/xmlnselem-children r1)) want-kids) (equal r1 r2)))))))))
+
+;; Verifies XML attr-0 tail cache (dup-key, max-attrs, max-nodes, ns-scope), 3 split zero-reparse handoffs, wide children, and UTF-8 tags.
+(def- test-xml-fast-paths () -> bool
+  (let* ((hdr "<?xml version=\"1.0\"?><root xmlns=\"urn:svc\" xmlns:m=\"urn:m\">")
+         ;; Rebound xmlns:m with open/close <svc ...></svc> matching cached kind=2 avt-src byte-for-byte
+         (rebind "\n  <wrap xmlns:m=\"urn:m2\">\n    <svc id=\"rb\" tier=\"edge\" m:own=\"team-0\" active=\"false\" rep=\"2\"></svc>\n  </wrap>")
+         (after-tail "\n  <svc id=\"after\" tier=\"core\" m:own=\"team-1\" active=\"true\" rep=\"3\"><nm>p</nm></svc>")
+         ;; 4 separate post-warmup (>=24 repeating records) docs so each hot-loop branch runs independently (PI, text, wide child, comment)
+         (ho-pi-doc (mk-xml-svcs 0 30 (cat "\n  <?pi ok?>" after-tail) (strbuf-push-str! (strbuf-new 32768) hdr)))
+         (ho-txt-doc (mk-xml-svcs 0 30 (cat "\n  late root text" after-tail) (strbuf-push-str! (strbuf-new 32768) hdr)))
+         (ho-cmt-doc (mk-xml-svcs 0 30 (cat "\n  <!-- hot root comment -->" after-tail) (strbuf-push-str! (strbuf-new 32768) hdr)))
+         (ho-wide-doc (mk-xml-svcs 0 30
+                        (cat "\n  <wide id=\"w\" a=\"1\" b=\"2\" c=\"3\">"
+                             "<c>0</c><c>1</c><c>2</c><c>3</c><c>4</c><c>5</c><c>6</c><c>7</c><c>8</c><c>9</c>"
+                             "<c>10</c><c>11</c><c>12</c><c>13</c><c>14</c><c>15</c><c>16</c><c>17</c><c>18</c><c>19</c></wide>"
+                             after-tail)
+                        (strbuf-push-str! (strbuf-new 32768) hdr)))
+         (doc (mk-xml-svcs 0 30 rebind (strbuf-push-str! (strbuf-new 32768) hdr)))
+         ;; Duplicate attr-0 colliding with cached attr tail ("tier" appears in cached tail -> must reject)
+         (dup-extra "\n  <svc tier=\"dup\" tier=\"edge\" m:own=\"team-0\" active=\"false\" rep=\"2\">\n    <nm>x</nm>\n  </svc>")
+         (dup-doc (mk-xml-svcs 0 30 dup-extra (strbuf-push-str! (strbuf-new 32768) hdr)))
+         ;; 34 4-attr <a .../> cached in av (acost=4), then 5-attr <x k="0" .../> within 30B of EOF hitting av1 under max-attrs=4
+         (ma-doc (mk-xml-4attr 0 34 (strbuf-push-str! (strbuf-new 4096) "<r>")))
+         ;; Same-length, same-avt-hash (+0,+8,+28) diff attr value at offset 33 ("9999" vs cached "4444")
+         (eq-doc (mk-xml-5attr 0 30 "\n  <x k=\"99\" b=\"1111\" c=\"2222\" d=\"333333\" e=\"9999\"/></root>" (strbuf-push-str! (strbuf-new 4096) "<root><rep id=\"same\" x=\"1234567890\"/><rep id=\"same\" x=\"1234567890\"/>")))
+         ;; Exact max-nodes boundary right on the final <x> avt-hit (1 + 2*3 + 30*7 + 7 = 224 -> 223 rejects, 224 accepts)
+         (mn-doc (mk-xml-5attr 0 30 "\n  <x k=\"99\" b=\"1111\" c=\"2222\" d=\"333333\" e=\"4444\"/></root>" (strbuf-push-str! (strbuf-new 4096) "<root><rep id=\"same\" x=\"1234567890\"/><rep id=\"same\" x=\"1234567890\"/>")))
+         ;; Non-ASCII UTF-8 tag and attribute names
+         (e2 (bytes-concat (list (bytes-byte 195) (bytes-byte 169))))
+         (u8-doc (mk-xml-u8 0 36 e2 (strbuf-push-str! (strbuf-new 4096) (cat "<r" e2 ">"))))
+         (p-ok (match (xml/xml-parse doc)
+                 ((res/Err _) nil)
+                 ((res/Ok d)
+                  (match (xml/xml-resolve-ns d)
+                    ((res/Err _) nil)
+                    ((res/Ok r2)
+                     (match (xml/xml-parse-ns doc)
+                       ((res/Err _) nil)
+                       ((res/Ok r1)
+                        (let* ((k1 (xml/xmlnselem-children r1))
+                               (s26 (nth 26 k1))
+                               (wrap (nth 30 k1))
+                               (rb-el (car (xml/xmlnselem-children wrap)))
+                               (rb-own (nth 2 (xml/xmlnselem-attrs rb-el)))
+                               (s26-attrs (xml/xmlnselem-attrs s26)))
+                          (and (fx= (len k1) 31)
+                               (equal r1 r2)
+                               (fx= (len s26-attrs) 5)
+                               (equal (xml/xmlnsattr-value (nth 1 s26-attrs)) "batch")
+                               (equal (xml/xmlnsattr-value (nth 2 s26-attrs)) "team-2")
+                               (equal (xml/xmlnsattr-value (nth 4 s26-attrs)) "4")
+                               (equal (xml/xmlname-uri (xml/xmlnsattr-name rb-own)) "urn:m2"))))))))))
+         (eq-ok (match (xml/xml-parse-ns eq-doc)
+                  ((res/Ok r)
+                   (let ((last-el (nth 32 (xml/xmlnselem-children r))))
+                     (equal (xml/xmlnsattr-value (nth 4 (xml/xmlnselem-attrs last-el))) "9999")))
+                  ((res/Err _) nil)))
+         (ho-ok (and (xml-ns-parity? ho-pi-doc 31)
+                     (xml-ns-parity? ho-txt-doc 31)
+                     (xml-ns-parity? ho-cmt-doc 31)
+                     (xml-ns-parity? ho-wide-doc 32)))
+         (u8-ok (xml-ns-parity? u8-doc 36))
+         (dup-rej (res/err-p (xml/xml-parse-ns dup-doc)))
+         (ma-rej (res/err-p (xml/xml-parse-ns-opts ma-doc (xml/xml-opts 67108864 64 500000 4 t t t))))
+         (ma-ok (res/ok-p (xml/xml-parse-ns-opts ma-doc (xml/xml-opts 67108864 64 500000 5 t t t))))
+         (mn-par (and (res/err-p (xml/xml-parse-ns-opts mn-doc (xml/xml-opts 67108864 64 223 16 t t t)))
+                      (res/ok-p (xml/xml-parse-ns-opts mn-doc (xml/xml-opts 67108864 64 224 16 t t t)))))
+         ;; 26 rows (>=24 warmup) x 20 self-closing <b> must have exactly 520 <b> elements and 2-step parity
+         (sc-doc (mk-xml-sc-doc 0 26 20 (strbuf-push-str! (strbuf-new 32768) "<root>")))
+         (sc-ok (match (xml/xml-parse sc-doc)
+                  ((res/Err _) nil)
+                  ((res/Ok d)
+                   (match (xml/xml-resolve-ns d)
+                     ((res/Err _) nil)
+                     ((res/Ok r2)
+                      (match (xml/xml-parse-ns sc-doc)
+                        ((res/Err _) nil)
+                        ((res/Ok r1)
+                         (and (fx= (count-grandkids (xml/xmlnselem-children r1) 0) 520)
+                              (equal r1 r2)))))))))
+         (wide-doc (mk-xml-wide 0 4000 (strbuf-push-str! (strbuf-new 20000) "<root>")))
+         (wide-ok (match (xml/xml-parse-ns wide-doc)
+                    ((res/Ok r) (fx= (len (xml/xmlnselem-children r)) 4000))
+                    ((res/Err _) nil))))
+    (and p-ok eq-ok ho-ok u8-ok dup-rej ma-rej ma-ok mn-par sc-ok wide-ok)))
+
+;; Builds n repeated YAML service items exercising 32B SWAR, flow scan-dq-swar, scan-fast-quoted-nl, and seq-item cache.
+(def- mk-yaml-svcs ((i i64) (n i64) (extra str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb extra))
+    (let* ((tier (cond ((fx= (fxmod i 3) 0) "edge") ((fx= (fxmod i 3) 1) "core") (t "batch")))
+           (rec (cat "  - name: s-" (str i) "\n"
+                     "    replicas: " (str (fx+ 1 (fxmod i 8))) "\n"
+                     "    desc: \"d-" (str i) "\\n\\\"ok\\\"\"\n"
+                     "    note: 'n''" (str i) "'\n"
+                     "    routing: {tier: \"" tier "\", esc: \"a\\\"b\", weight: " (str (fx+ 10 (fxmod i 5))) "}\n"
+                     "    script: |\n      line1-" (str i) "\n      line2\n"
+                     "    env:\n"
+                     "      - name: ID\n        value: \"s-" (str i) "\"\n"
+                     "      - name: LOG\n        value: info\n"
+                     "      - name: MAX\n        value: \"256\"\n"
+                     "    labels:\n"
+                     "      app: s-" (str i) "\n"
+                     "      tier: " tier "\n"
+                     "      team: infra\n"
+                     "      region: us-west-2\n")))
+      (mk-yaml-svcs (fx+ i 1) n extra (strbuf-push-str! sb rec)))))
+
+;; Builds n YAML rows with nested block-scalar sequence items testing trailing spaces, blank lines, and # content lines.
+(def- mk-yaml-bs-rows ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-yaml-bs-rows (fx+ i 1) n
+      (strbuf-push-str! sb
+        (cat "  - id: " (str i) "\n    items:\n"
+             "      - k: 1\n        body: |\n          line1\n"
+             "      - k: 1\n        body: |\n          line1\n          # content-hash\n"
+             "      - k: 1\n        body: |\n          line1\n            more-indented\n"
+             "      - k: 1\n        body: |\n          line1\n\n          after-blank\n")))))
+
+;; Builds n nested block-map sequence items under services -> deployment -> config -> instances (varying or identical).
+(def- mk-yaml-nested ((i i64) (n i64) (same? bool) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((nm (if same? "worker" (cat "worker-" (str i))))
+          (rep (if same? "3" (str (fx+ 3 (fxmod i 8))))))
+      (mk-yaml-nested (fx+ i 1) n same?
+        (strbuf-push-str! sb (cat "      - name: " nm "\n        replicas: " rep "\n        zone: east\n"))))))
+
+;; Appends n copies of item to sb and returns the completed YAML document string.
+(def- mk-yaml-rep ((i i64) (n i64) (item str) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-yaml-rep (fx+ i 1) n item (strbuf-push-str! sb item))))
+
+;; Verifies YAML 32B SWAR, flow scan-dq-swar, scan-fast-quoted-nl, nested block-seq parity, seq-item termination, dup/indent errors, and max-depth.
+(def- test-yaml-fast-paths () -> bool
+  (let* ((hdr "metadata:\n  annotations:\n    a: \"1\"\n    b: \"2\"\nservices:\n")
+         ;; Nested varying-value and identical-valued block sequences (fast path vs %YAML 1.2 trampoline parity)
+         (nhdr "services:\n  deployment:\n    config:\n      instances:\n")
+         (nv-doc (mk-yaml-nested 0 40 nil (strbuf-push-str! (strbuf-new 4096) nhdr)))
+         (ns-doc (mk-yaml-nested 0 40 t (strbuf-push-str! (strbuf-new 4096) nhdr)))
+         ;; Exact max-nodes (rn) and max-expanded-nodes (en) boundaries across 350 replayed nested items (5 + 350*4 = 1405)
+         (en-doc (mk-yaml-nested 0 350 t (strbuf-push-str! (strbuf-new 32768) nhdr)))
+         (rn-ok (and (res/err-p (yaml/yaml-parse-opts en-doc (yaml/yaml-opts 16777216 64 1404 100000 1024 t)))
+                     (res/ok-p (yaml/yaml-parse-opts en-doc (yaml/yaml-opts 16777216 64 1405 100000 1024 t)))))
+         (en-ok (and (res/err-p (yaml/yaml-parse-opts en-doc (yaml/yaml-opts 16777216 64 100000 1404 1024 t)))
+                     (res/ok-p (yaml/yaml-parse-opts en-doc (yaml/yaml-opts 16777216 64 100000 1405 1024 t)))))
+         ;; Prefix-extension pins: longer 2nd item (extra block-scalar line OR extra map key) must never promote shorter 1st item
+         (pfx-bs-item "      - k: 1\n        body: |\n          line1\n")
+         (pfx-bs-doc (mk-yaml-rep 0 12 pfx-bs-item
+                       (strbuf-push-str! (strbuf-new 2048)
+                         (cat nhdr pfx-bs-item "      - k: 1\n        body: |\n          line1\n          extra\n"))))
+         (pfx-map-item "      - a: 1\n        b: 2\n")
+         (pfx-map-doc (mk-yaml-rep 0 22 pfx-map-item
+                        (strbuf-push-str! (strbuf-new 2048)
+                          (cat nhdr pfx-map-item "      - a: 1\n        b: 2\n        y: 2\n"))))
+         (pfx-ok (and (equal (yaml/yaml-parse pfx-bs-doc) (yaml/yaml-parse (cat "%YAML 1.2\n---\n" pfx-bs-doc)))
+                      (equal (yaml/yaml-parse pfx-map-doc) (yaml/yaml-parse (cat "%YAML 1.2\n---\n" pfx-map-doc)))))
+         ;; 300-item alias replay pin: rn=909 != en=1809 (>1024 headroom) and eb=31639 (>24576 headroom >> len(src))
+         (a100 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (alias-hdr (cat "def: &a\n  p: \"" a100 "\"\n  q: 1\n  r: 2\n" nhdr))
+         (alias-doc (mk-yaml-rep 0 300 "      - k: 1\n        v: *a\n" (strbuf-push-str! (strbuf-new 10240) alias-hdr)))
+         (alias-ok (and (res/err-p (yaml/yaml-parse-opts alias-doc (yaml/yaml-opts 16777216 64 100000 1808 1024 t)))
+                        (res/ok-p (yaml/yaml-parse-opts alias-doc (yaml/yaml-opts 16777216 64 100000 1809 1024 t)))
+                        (res/err-p (yaml/yaml-parse-opts alias-doc (yaml/yaml-opts 31638 64 100000 100000 1024 t)))
+                        (res/ok-p (yaml/yaml-parse-opts alias-doc (yaml/yaml-opts 31639 64 100000 100000 1024 t)))))
+         ;; Anchor-definition guard pin: seq items defining anchors must never replay from cache (25 anchors > max-anchors 20)
+         (anc-doc (mk-yaml-rep 0 25 "      - k: 1\n        m: &a\n          x: 1\n" (strbuf-push-str! (strbuf-new 2048) nhdr)))
+         (anc-ok (and (res/err-p (yaml/yaml-parse-opts anc-doc (yaml/yaml-opts 16777216 64 100000 100000 20 t)))
+                      (res/ok-p (yaml/yaml-parse-opts anc-doc (yaml/yaml-opts 16777216 64 100000 100000 25 t)))))
+         (nest-ok (and rn-ok en-ok pfx-ok alias-ok anc-ok
+                       (equal (yaml/yaml-parse nv-doc) (yaml/yaml-parse (cat "%YAML 1.2\n---\n" nv-doc)))
+                       (equal (yaml/yaml-parse ns-doc) (yaml/yaml-parse (cat "%YAML 1.2\n---\n" ns-doc)))))
+         ;; Same-length, same-yblk-hash16 env item ("warn" vs cached "info") verifies exact string-eq-at on seq-item hit
+         (extra (cat "  - name: s-14\n    replicas: 7\n    desc: \"d-14\\n\\\"ok\\\"\"\n    note: 'n''14'\n"
+                     "    routing: {tier: \"core\", esc: \"a\\\"b\", weight: 12}\n"
+                     "    script: |\n      line1-14\n      line2\n"
+                     "    env:\n"
+                     "      - name: ID\n        value: \"s-0\"\n"
+                     "      - name: LOG\n        value: warn\n"
+                     "      - name: MAX\n        value: \"256\"\n"
+                     "    labels:\n      app: s-14\n      tier: edge\n      team: infra\n      region: eu-west-1\n"))
+         (doc (mk-yaml-svcs 0 14 extra (strbuf-push-str! (strbuf-new 8192) hdr)))
+         ;; Block-scalar seq-item cache boundary tests: # content line (isolated so fast-skip-lines cannot mask it), indented line, and blank line
+         (bs-hash-doc (cat "a:\n  b:\n    items:\n      - k: 1\n        body: |\n          line1\n"
+                           "rows:\n"
+                           "  - id: 0\n    items:\n      - k: 1\n        body: |\n          line1\n"
+                           "  - id: 1\n    items:\n      - k: 1\n        body: |\n          line1\n"
+                           "  - id: 2\n    items:\n      - k: 1\n        body: |\n          line1\n"
+                           "  - id: 3\n    items:\n      - k: 1\n        body: |\n          line1\n"
+                           "  - id: 4\n    items:\n      - k: 1\n        body: |\n          line1\n"
+                           "  - id: 5\n    items:\n      - k: 1\n        body: |\n          line1\n"
+                           "  - id: 6\n    items:\n      - k: 1\n        body: |\n          line1\n"
+                           "  - id: 7\n    items:\n      - k: 1\n        body: |\n          line1\n"
+                           "  - id: 8\n    items:\n      - k: 1\n        body: |\n          line1\n          # content-hash\n"))
+         (bs-hash-ok (match (yaml/yaml-parse bs-hash-doc)
+                       ((res/Err _) nil)
+                       ((res/Ok root)
+                        (match (yaml/yaml-get-seq root "rows")
+                          ((res/None) nil)
+                          ((res/Some rs)
+                           (match (yaml/yaml-get-seq (nth 8 rs) "items")
+                             ((res/None) nil)
+                             ((res/Some its)
+                              (and (fx= (len its) 1)
+                                   (equal (yaml/yaml-get-str (nth 0 its) "body") (res/Some "line1\n# content-hash\n"))))))))))
+         (bs-doc (mk-yaml-bs-rows 0 12
+                   (strbuf-push-str! (strbuf-new 8192)
+                     "a:\n  b:\n    items:\n      - k: 1\n        body: |\n          line1\n      - k: 1\n        body: |\n          line1\nrows:\n")))
+         (bs-ok (match (yaml/yaml-parse bs-doc)
+                  ((res/Err _) nil)
+                  ((res/Ok root)
+                   (match (yaml/yaml-get-seq root "rows")
+                     ((res/None) nil)
+                     ((res/Some rs)
+                      (match (yaml/yaml-get-seq (nth 11 rs) "items")
+                        ((res/None) nil)
+                        ((res/Some its)
+                         (and (fx= (len its) 4)
+                              (equal (yaml/yaml-get-str (nth 0 its) "body") (res/Some "line1\n"))
+                              (equal (yaml/yaml-get-str (nth 1 its) "body") (res/Some "line1\n# content-hash\n"))
+                              (equal (yaml/yaml-get-str (nth 2 its) "body") (res/Some "line1\n  more-indented\n"))
+                              (equal (yaml/yaml-get-str (nth 3 its) "body") (res/Some "line1\n\nafter-blank\n"))))))))))
+         ;; 32B validate-clean-lf-swar boundaries: control char 0x01 at offset 27 must reject; tab/CR/UTF-8 accepted
+         (ctrl-30 (cat "k: " (bytes-concat (list (bytes-byte 97) (bytes-byte 97) (bytes-byte 97) (bytes-byte 97)
+                                                 (bytes-byte 97) (bytes-byte 97) (bytes-byte 97) (bytes-byte 97)
+                                                 (bytes-byte 97) (bytes-byte 97) (bytes-byte 97) (bytes-byte 97)
+                                                 (bytes-byte 97) (bytes-byte 97) (bytes-byte 97) (bytes-byte 97)
+                                                 (bytes-byte 97) (bytes-byte 97) (bytes-byte 97) (bytes-byte 97)
+                                                 (bytes-byte 97) (bytes-byte 97) (bytes-byte 97) (bytes-byte 97)
+                                                 (bytes-byte 1) (bytes-byte 97) (bytes-byte 97) (bytes-byte 97)
+                                                 (bytes-byte 97) (bytes-byte 10)))))
+         (swar-ok (and (res/err-p (yaml/yaml-parse ctrl-30))
+                       (match (yaml/yaml-parse (cat "k1: aaaaaaaaaaaaaaaaaaaaaaaaaaaaa\t1\nk2: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\nk3: \"caf" (bytes-concat (list (bytes-byte 195) (bytes-byte 169))) "\"\n"))
+                         ((res/Ok v) (equal (yaml/yaml-get-str v "k3") (res/Some (cat "caf" (bytes-concat (list (bytes-byte 195) (bytes-byte 169)))))))
+                         ((res/Err _) nil))))
+         ;; Duplicate key inside repeated nested labels map must be rejected
+         (dup-extra (cat "  - name: s-dup\n    replicas: 1\n    desc: \"x\"\n    note: 'x'\n    routing: {tier: \"edge\", esc: \"x\", weight: 10}\n"
+                         "    script: |\n      a\n      b\n    env:\n      - name: ID\n        value: \"a\"\n"
+                         "    labels:\n      app: s-dup\n      tier: edge\n      team: infra\n      region: us-west-2\n      app: dup\n"))
+         (dup-rej (res/err-p (yaml/yaml-parse (mk-yaml-svcs 0 14 dup-extra (strbuf-push-str! (strbuf-new 8192) hdr)))))
+         ;; Multiline key-0 with invalid colon must be rejected
+         (ml-rej (res/err-p (yaml/yaml-parse "services:\n  - name: s0\n    labels:\n      app: line1\n        bad: colon\n      tier: edge\n")))
+         ;; Misindented key inside nested block mapping must be rejected
+         (bad-ind (cat "  - name: s-bi\n    replicas: 1\n    desc: \"x\"\n    note: 'x'\n    routing: {tier: \"edge\", esc: \"x\", weight: 10}\n"
+                       "    script: |\n      a\n      b\n    env:\n      - name: ID\n        value: \"a\"\n"
+                       "    labels:\n      app: s-bi\n        tier: edge\n      team: infra\n"))
+         (ind-rej (res/err-p (yaml/yaml-parse (mk-yaml-svcs 0 14 bad-ind (strbuf-push-str! (strbuf-new 8192) hdr)))))
+         ;; Height-2 seq item cached at depth 4 (total depth 6), replayed via 2-key sub fast-shape-map at depth 5 (total 7 > 6)
+         (depth-doc (let ((r (cat "  - k: 1\n    sub:\n      m: 1\n      c:\n        - x: 1\n          y: {z: 2}\n")))
+                      (cat "a:\n  b:\n    c:\n        - x: 1\n          y: {z: 2}\n        - x: 1\n          y: {z: 2}\n"
+                           "rows:\n"
+                           "  - k: 0\n    sub:\n      m: 1\n      c:\n        - x: 0\n          y: 0\n"
+                           "  - k: 1\n    sub:\n      m: 1\n      c:\n        - x: 0\n          y: 0\n"
+                           "  - k: 2\n    sub:\n      m: 1\n      c:\n        - x: 0\n          y: 0\n"
+                           "  - k: 3\n    sub:\n      m: 1\n      c:\n        - x: 0\n          y: 0\n"
+                           "  - k: 4\n    sub:\n      m: 1\n      c:\n        - x: 0\n          y: 0\n"
+                           "  - k: 5\n    sub:\n      m: 1\n      c:\n        - x: 0\n          y: 0\n"
+                           "  - k: 6\n    sub:\n      m: 1\n      c:\n        - x: 0\n          y: 0\n"
+                           "  - k: 7\n    sub:\n      m: 1\n      c:\n        - x: 0\n          y: 0\n"
+                           r)))
+         (md-rej (res/err-p (yaml/yaml-parse-opts depth-doc (yaml/yaml-opts 16777216 6 100000 100000 1024 t))))
+         (md-ok (res/ok-p (yaml/yaml-parse-opts depth-doc (yaml/yaml-opts 16777216 7 100000 100000 1024 t)))))
+    (and nest-ok bs-hash-ok bs-ok swar-ok dup-rej ml-rej ind-rej md-rej md-ok
+         (match (yaml/yaml-parse doc)
+           ((res/Err _) nil)
+           ((res/Ok root)
+            (match (yaml/yaml-get-seq root "services")
+              ((res/None) nil)
+              ((res/Some items)
+               (let* ((s12 (nth 12 items)) (s14 (nth 14 items))
+                      (env12 (yaml/yaml-get-seq s12 "env")) (env14 (yaml/yaml-get-seq s14 "env")))
+                 (and (fx= (len items) 15)
+                      (equal (yaml/yaml-get-int s12 "replicas") (res/Some 5))
+                      (equal (yaml/yaml-get-str s12 "desc") (res/Some "d-12\n\"ok\""))
+                      (equal (yaml/yaml-get-str s12 "note") (res/Some "n'12"))
+                      (equal (yaml/yaml-get-str s12 "script") (res/Some "line1-12\nline2\n"))
+                      (match (yaml/yaml-get-map s12 "routing")
+                        ((res/Some rt) (and (equal (yaml/yaml-get-str (yaml/YMap rt) "tier") (res/Some "edge"))
+                                            (equal (yaml/yaml-get-str (yaml/YMap rt) "esc") (res/Some "a\"b"))))
+                        ((res/None) nil))
+                      (match env12 ((res/Some es) (and (fx= (len es) 3) (equal (yaml/yaml-get-str (nth 1 es) "value") (res/Some "info")) (equal (yaml/yaml-get-str (nth 2 es) "value") (res/Some "256")))) ((res/None) nil))
+                      (match env14 ((res/Some es) (and (fx= (len es) 3) (equal (yaml/yaml-get-str (nth 0 es) "value") (res/Some "s-0")) (equal (yaml/yaml-get-str (nth 1 es) "value") (res/Some "warn")))) ((res/None) nil)))))))))))
+
+;; Builds n alternating-shape TOML [[items]] tables (verifies linear O(N) handling).
+(def- mk-toml-alt ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((rec (if (fx= (fxand i 1) 0)
+                 (cat "\n[[items]]\na = " (str i) "\nb = \"x\"\n")
+                 (cat "\n[[items]]\nc = " (str i) "\nd = true\ne = \"y\"\n"))))
+      (mk-toml-alt (fx+ i 1) n (strbuf-push-str! sb rec)))))
+
+;; Verifies TOML 32B scan-clean-lf-swar bare-CR boundaries in comments (>=256 B, offsets 16..31) and alternating [[items]].
+(def- test-toml-fast-paths () -> bool
+  (let* ((pad (cat "k0 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n"
+                   "k1 = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n"
+                   "k2 = \"cccccccccccccccccccccccccccccccccccccccc\"\n"
+                   "k3 = \"dddddddddddddddddddddddddddddddddddddddd\"\n"
+                   "k4 = \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"\n"
+                   "k5 = \"ffffffffffffffffffffffffffffffffffffffff\"\n"))
+         (bad-w2 (cat "# 2345678901234567" (bytes-byte 13) "9012345678901\n" pad))
+         (bad-w3 (cat "# 2345678901234567890123456" (bytes-byte 13) "8901\n" pad))
+         (ok-32 "a = \"123456789012345678901234567890\t1\"\nb = \"ok\"\r\n")
+         (alt-doc (mk-toml-alt 0 2000 (strbuf-push-str! (strbuf-new 65536) "title = \"alt\"\n"))))
+    (and (res/err-p (toml/toml-parse bad-w2))
+         (res/err-p (toml/toml-parse bad-w3))
+         (match (toml/toml-parse ok-32) ((res/Ok v) (equal (toml/toml-get-str v "b") (res/Some "ok"))) ((res/Err _) nil))
+         (match (toml/toml-parse alt-doc)
+           ((res/Err _) nil)
+           ((res/Ok root)
+            (match (toml/toml-get-array root "items")
+              ((res/Some xs) (fx= (len xs) 2000))
+              ((res/None) nil)))))))
+
+;; Verifies Markdown XOR-OR span-eq? (8..15B and 24..31B boundaries) and post-line-1 fenced code body memoization.
+(def- test-markdown-fast-paths () -> bool
+  (let* ((f1 "```rust\nfn f0(a: &[u8]) -> Result<Vec<u8>, &str> {\n    let x = a < b && c > d;\n    Ok(x)\n}\n```\n\n")
+         (f2 "```rust\nfn f1(a: &[u8]) -> Result<Vec<u8>, &str> {\n    let x = a < b && c > d;\n    Ok(x)\n}\n```\n\n")
+         (f3 "```rust\nfn f2(a: &[u8]) -> Result<Vec<u8>, &str> {\n    let x = a < b && c > z;\n    Ok(x)\n}\n```\n\n")
+         (p0 "Regular prose paragraph xyz7enough length to exercise 32-byte XOR-OR span-eq cleanly across blocks.\n\n")
+         (p2 "Regular prose paragraph xyzQenough length to exercise 32-byte XOR-OR span-eq cleanly across blocks.\n\n")
+         ;; 10B span differing only in bytes 8..9 (tests 8..15B overlapping tail word in span-eq?)
+         (s0 "abcdefgh12\n\n")
+         (s1 "abcdefgh12\n\n")
+         (s2 "abcdefgh99\n\n")
+         (src (cat f1 f2 f3 p0 p0 p2 s0 s1 s2)))
+    (match (md/md-to-html src)
+      ((res/Err _) nil)
+      ((res/Ok h)
+       (match (md/md-parse src)
+         ((res/Err _) nil)
+         ((res/Ok ast)
+          (match (md/md-render-html ast)
+            ((res/Err _) nil)
+            ((res/Ok h-ref)
+             (and (equal h h-ref)
+                  (fx>= (string-find h "xyzQenough" 0) 0)
+                  (fx>= (string-find h "<p>abcdefgh99</p>" 0) 0))))))))))
+
+;; Runs all fast-path regression suites across XML, YAML, TOML, and Markdown.
+(def main () -> str
+  (cond
+    ((not (test-xml-fast-paths)) "FAIL: xml fast-path regressions")
+    ((not (test-yaml-fast-paths)) "FAIL: yaml fast-path regressions")
+    ((not (test-toml-fast-paths)) "FAIL: toml fast-path regressions")
+    ((not (test-markdown-fast-paths)) "FAIL: markdown fast-path regressions")
+    (t "ALL_TESTS_PASSED")))
