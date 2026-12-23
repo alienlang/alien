@@ -1185,17 +1185,11 @@ fail:
     return st;
 }
 
-static int32_t engine_exec_and_read_alloc(AdmShell *sh, int64_t engine_handle,
-                                          const uint8_t *req, size_t req_len,
-                                          uint8_t **out_buf, size_t *out_len) {
-    return engine_exec_and_read_impl(sh, NULL, engine_handle, req, req_len, out_buf, out_len);
-}
-
 static int32_t engine_send_admq_raw(AdmShell *sh, int64_t engine_handle, const uint8_t *msg_data, size_t msg_len,
                                     uint8_t **out_resp, size_t *out_len, AdmMvCur *out_cur) {
     uint8_t *resp = NULL;
     size_t rlen = 0u;
-    int32_t st = engine_exec_and_read_alloc(sh, engine_handle, msg_data, msg_len, &resp, &rlen);
+    int32_t st = engine_exec_and_read_impl(sh, NULL, engine_handle, msg_data, msg_len, &resp, &rlen);
     if (st != ADM_OK) return st;
     uint32_t admr_st = 999u;
     if (!parse_admr_header(resp, rlen, &admr_st, out_cur)) { free(resp); return ADM_ERR_BAD_RECORD; }
@@ -1450,7 +1444,8 @@ _Static_assert(ADM_DEFAULT_MEM_BUDGET == 67108864u && ADM_DEFAULT_MAX_SLOTS == 8
                ADM_OP_CREATE == 1u && ADM_OP_OPEN_SELECT == 2u && ADM_OP_OPEN_BEGIN == 3u &&
                ADM_OP_INSPECT == 4u && ADM_OP_LOAD == 5u && ADM_OP_OPEN_END == 6u &&
                ADM_OP_LOAD_CHUNK == 9u && ADM_OP_OPEN_DEFS == 10u && ADM_OPEN_VERIFY_LAZY_BLOCK == 2 &&
-               ADM_OP_WRITE == 16u && ADM_OP_SYNC_CREATE_GROUP == 48u && ADM_OP_SYNC_JOIN == 49u &&
+               ADM_ADMR_STATUS_MAINT_REQ == 109u && ADM_OP_WRITE == 16u &&
+               ADM_OP_SYNC_CREATE_GROUP == 48u && ADM_OP_SYNC_JOIN == 49u &&
                ADM_OP_SYNC_PASS == 50u && ADM_OP_SYNC_STEP == 51u && ADM_OP_SYNC_ABORT == 52u &&
                ADM_OP_PERSISTED == 64u && ADM_OP_FLUSHED == 65u && ADM_OP_PERSIST_FAILED == 66u &&
                ADM_OP_WRITTEN == 67u && ADM_OP_MANIFEST_PUBLISHED == 68u &&
@@ -1727,7 +1722,7 @@ static int32_t adm_db_create_impl(AdmShell *shell, const char *db_name, int32_t 
 
     uint8_t *admr = NULL, *sealed_gen = NULL, *sealed_man0 = NULL, sealed_log1[ADM_ADME_LOG_HEADER_BYTES];
     size_t admr_len = 0u, sealed_gen_len = 0u;
-    st = engine_exec_and_read_alloc(shell, tmp_h, create_req, create_req_len, &admr, &admr_len);
+    st = engine_exec_and_read_impl(shell, NULL, tmp_h, create_req, create_req_len, &admr, &admr_len);
     (void)shell_call_cmd(shell, ADM_CMD_CLOSE, tmp_h, NULL, 0, false, NULL);
     if (st != ADM_OK) { admit_release(shell, 1u, charge); return st; }
 
@@ -2329,7 +2324,6 @@ static __attribute__((noinline)) int64_t open_list_send(AdmOpenCtx *oc, int64_t 
         if (fh != fhs) free(fh);
         fh = fhs;
         if ((k = adm_s_open_scan_walk(ws, rc, rq)) == 1 && rq[0] == 2) {
-            open_drop_reply(resp, rlen, cur);
             rc = engine_send_admq_crc(oc->shell, oc->eh, msg, rq[1], rq[2] != 0, resp, rlen, cur);
             ws[6] = (rc == ADM_OK) ? (int64_t)cur->len : 0;
             k = adm_s_open_scan_walk(ws, rc, rq);
@@ -2362,6 +2356,7 @@ static int32_t open_phase_run(AdmOpenCtx *oc, int32_t require_writable, const Ad
     AdmMvCur cur = { NULL, 0u, 0u };
     int32_t st = engine_send_enc_op(oc->shell, oc->eh, ADM_OP_OPEN_BEGIN, 0, bv, NULL, 0u, &resp, &rlen, &cur);
     if (st != ADM_OK) return st;
+    open_drop_reply(&resp, &rlen, &cur);
     char (*sn)[64] = NULL;
     int64_t act = (oc->active_log_seq > 0) ? oc->active_log_seq : 0;
     int64_t ws[96] = { 0, (sealed ? 1 : 0) | (defs ? 2 : 0) | (h->writable ? 4 : 0) | (require_writable ? 8 : 0),
@@ -2637,14 +2632,6 @@ int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap,
     return st;
 }
 
-static bool adm_admq_v1_valid(const uint8_t *buf, size_t len, uint32_t *out_op) {
-    if (buf == NULL || len < ADM_ADMP_MIN_BYTES || len > ADM_ADMQ_MAX_BYTES) { if (out_op != NULL) *out_op = 0u; return false; }
-    int64_t op64 = 0;
-    int64_t m = adm_s_admq_policy(0, buf, (int64_t)len, (int64_t)adm_crc32c(buf, len - 4u), &op64);
-    if (out_op != NULL) *out_op = (uint32_t)op64;
-    return m >= 0 && (m & 8) != 0;
-}
-
 static inline void db_maybe_promote_lazy_readahead(AdmDbHandle *h, bool immediate) {
     if (h == NULL || h->lazy_adapt_base == NULL || (!immediate && ++h->lazy_adapt_reads < 2u)) return;
 #if defined(MADV_NORMAL)
@@ -2830,7 +2817,7 @@ static void send_small_best_effort(AdmDbHandle *h, uint32_t op, int64_t kind, in
     (void)send_op_small_scratch(h, op, kind, a0, a1, &tmp, &tlen, &st, &cur);
 }
 
-static void notify_persist_failed(AdmDbHandle *h) {
+static __attribute__((noinline)) void notify_persist_failed(AdmDbHandle *h) {
     if (h == NULL || h->shell == NULL || h->engine_handle < 1) return;
     send_small_best_effort(h, ADM_OP_PERSIST_FAILED, 0, 0, 0);
 }
@@ -2849,8 +2836,8 @@ static int32_t db_flush_active_log(AdmDbHandle *h, int64_t cap_lsn, bool notify,
     return ADM_OK;
 }
 
-static int32_t pump_seal_frame_alloc(AdmDbHandle *h, int64_t lsn, const uint8_t *frame_p, size_t frame_n,
-                                     uint8_t **out_buf, size_t *out_len) {
+static __attribute__((noinline)) int32_t pump_seal_frame_alloc(AdmDbHandle *h, int64_t lsn, const uint8_t *frame_p,
+    size_t frame_n, uint8_t **out_buf, size_t *out_len) {
     if (frame_n < 24u) return ADM_ERR_BAD_RECORD;
     int64_t pv[3] = { (int64_t)frame_n, (int64_t)adm_get_le32(frame_p), 0 }, po[3] = {0}, sfrc = 0;
     uint8_t *req = NULL, *dst = NULL;
@@ -2865,11 +2852,30 @@ static int32_t pump_seal_frame_alloc(AdmDbHandle *h, int64_t lsn, const uint8_t 
     *out_buf = dst; *out_len = (size_t)sfrc; return ADM_OK;
 }
 
-static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint8_t *frame_p,
-                                         size_t frame_n, bool flush_before_publish,
-                                         bool explicit_flush, uint8_t **out_pub_resp,
-                                         size_t *out_pub_len) {
-    if (lsn < 1 || frame_p == NULL || frame_n == 0u) return ADM_ERR_BAD_RECORD;
+/* noinline keeps publication buffers off the WAL append stack. */
+static __attribute__((noinline)) int32_t pump_publish_lsn(AdmDbHandle *h, int64_t lsn, bool flush_before_publish,
+    bool explicit_flush, uint8_t **out_pub_resp, size_t *out_pub_len) {
+    uint8_t *pub_resp = NULL; size_t pub_len = 0u; uint32_t admr_st = 999u; AdmMvCur cur;
+    int32_t st = send_op_small_scratch(h, ADM_OP_PERSISTED, 1, lsn, 0, &pub_resp, &pub_len, &admr_st, &cur);
+    if (st != ADM_OK) return st;
+    int64_t dv0[7] = { 0, h->dur_mode, flush_before_publish, explicit_flush, lsn, (int64_t)h->flushed_lsn, 0 };
+    if (admr_st == ADM_ADMR_STATUS_OK && adm_s_core_lifecycle_plan(1, dv0, NULL) != 0) {
+        int64_t nfl = 0;
+        if ((st = db_flush_active_log(h, lsn, true, &nfl)) != ADM_OK) return st;
+        st = send_op_small_scratch(h, ADM_OP_FLUSHED, 1, lsn, 0, &pub_resp, &pub_len, &admr_st, &cur);
+        if (st != ADM_OK) return st;
+        if (admr_st == ADM_ADMR_STATUS_OK) h->flushed_lsn = (uint64_t)nfl;
+    }
+    if (out_pub_resp == NULL) return admr_st == ADM_ADMR_STATUS_OK ? ADM_OK : map_admr_status(admr_st);
+    *out_pub_resp = pub_resp;
+    *out_pub_len = pub_len;
+    return ADM_OK;
+}
+
+/* Keep publication buffers off the rotation path. The planner has already checked the LSN and frame span. */
+static __attribute__((noinline)) int32_t pump_append_and_flush_lsn(
+    AdmDbHandle *h, int64_t lsn, const uint8_t *frame_p, size_t frame_n, bool flush_before_publish,
+    bool explicit_flush, uint8_t **out_pub_resp, size_t *out_pub_len) {
     const uint8_t *write_ptr = frame_p; size_t write_len = frame_n; uint8_t *sealed_frame = NULL;
     int32_t st = h->sealed ? pump_seal_frame_alloc(h, lsn, frame_p, frame_n, &sealed_frame, &write_len) : ADM_OK;
     if (st == ADM_OK && sealed_frame != NULL) write_ptr = sealed_frame;
@@ -2883,24 +2889,7 @@ static int32_t pump_append_and_flush_lsn(AdmDbHandle *h, int64_t lsn, const uint
     if (h->sealed) h->active_log_offset += (uint64_t)write_len;
     if ((uint64_t)lsn > h->appended_lsn) h->appended_lsn = (uint64_t)lsn;
 
-    uint8_t *pub_resp = NULL; size_t pub_len = 0u; uint32_t admr_st = 999u; AdmMvCur cur;
-    st = send_op_small_scratch(h, ADM_OP_PERSISTED, 1, lsn, 0, &pub_resp, &pub_len, &admr_st, &cur);
-    if (st != ADM_OK) return st;
-    int64_t dv0[7] = { 0, h->dur_mode, flush_before_publish, explicit_flush, lsn, (int64_t)h->flushed_lsn, 0 };
-    if (admr_st == ADM_ADMR_STATUS_OK && adm_s_core_lifecycle_plan(1, dv0, NULL) != 0) {
-        int64_t nfl = 0;
-        if ((st = db_flush_active_log(h, lsn, true, &nfl)) != ADM_OK) return st;
-        st = send_op_small_scratch(h, ADM_OP_FLUSHED, 1, lsn, 0, &pub_resp, &pub_len, &admr_st, &cur);
-        if (st != ADM_OK) return st;
-        if (admr_st == ADM_ADMR_STATUS_OK) h->flushed_lsn = (uint64_t)nfl;
-    }
-    if (admr_st != ADM_ADMR_STATUS_OK && out_pub_resp != NULL && out_pub_len != NULL) { /* PERSISTED/FLUSHED refusal */
-        *out_pub_resp = pub_resp; *out_pub_len = pub_len; return ADM_OK;
-    }
-    if (admr_st != ADM_ADMR_STATUS_OK) return map_admr_status(admr_st);
-    if (out_pub_resp != NULL) *out_pub_resp = pub_resp;
-    if (out_pub_len != NULL) *out_pub_len = pub_len;
-    return ADM_OK;
+    return pump_publish_lsn(h, lsn, flush_before_publish, explicit_flush, out_pub_resp, out_pub_len);
 }
 
 static int32_t db_flush_locked(AdmDbHandle *h, uint64_t *out_flushed_lsn);
@@ -3074,69 +3063,66 @@ static int32_t pump_rotate_log_locked(AdmDbHandle *h) {
     return db_rotate_locked(h, 0, (int64_t)next_seq, NULL, NULL, NULL);
 }
 
-/* Shared locked enter + materialize + ADMQ exec + MAINT_REQ rotation retry for write & sync durable pumps.
- * Caller holds h->op_mu; sets *out_done=true when response was already delivered to resp_buf or error occurred. */
-static int32_t db_exec_durable_rot_locked(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, bool use_alloc,
-                                          uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len,
-                                          uint8_t **out_admr, size_t *out_alen, AdmMvCur *out_cur, bool *out_done) {
-    *out_admr = NULL; *out_alen = 0u; *out_done = true;
-    int32_t st = db_check_live(h);
+/* Sync owns the original reply across publication. Writes borrow scratch, copying only for a rotation attempt. */
+static int32_t db_exec_durable(AdmDbHandle *h, const uint8_t *req, size_t n, bool sync, bool flush, bool allow_wire,
+                               uint8_t *out, size_t cap, size_t *len) {
+    int32_t st = db_req_precheck(h, req, n, true, out, cap, len);
     if (st != ADM_OK) return st;
-    if (h->open_end_deferred && adm_admq_v1_valid(req_buf, req_len, NULL)) {
-        bool wrote_admr = false;
-        st = db_ensure_materialized_admr_locked(h, resp_buf, resp_cap, out_resp_len, &wrote_admr);
-        if (st != ADM_OK || wrote_admr) return st;
-    }
-    clear_pending_pump_resp(h);
-    uint8_t *rb = NULL; size_t rl = 0u; uint32_t admr_st = 999u;
-    st = use_alloc ? engine_exec_and_read_impl(h->shell, NULL, h->engine_handle, req_buf, req_len, &rb, &rl)
-                   : send_raw_scratch(h, req_buf, req_len, false, &rb, &rl, &admr_st, out_cur);
-    if (st != ADM_OK) return st;
-    if (use_alloc && !parse_admr_header(rb, rl, &admr_st, out_cur)) { *out_admr = rb; *out_alen = rl; return ADM_ERR_BAD_RECORD; }
-    if (admr_st == ADM_ADMR_STATUS_MAINT_REQ && active_log_needs_rotation(h)) {
-        uint8_t *saved = use_alloc ? rb : (uint8_t *)malloc(rl);
-        size_t slen = rl;
-        if (saved == NULL) return ADM_ERR_CAPACITY_EXCEEDED;
-        if (!use_alloc) memcpy(saved, rb, rl);
-        int32_t rot_st = pump_rotate_log_locked(h);
-        if (rot_st == ADM_OK) {
-            if (use_alloc && h->sealed) adm_seal_wipe_bytes(saved, slen);
-            free(saved); rb = NULL; rl = 0u;
-            st = use_alloc ? engine_exec_and_read_impl(h->shell, NULL, h->engine_handle, req_buf, req_len, &rb, &rl)
-                           : send_raw_scratch(h, req_buf, req_len, false, &rb, &rl, &admr_st, out_cur);
-            if (st != ADM_OK) return st;
-            if (use_alloc && !parse_admr_header(rb, rl, &admr_st, out_cur)) { *out_admr = rb; *out_alen = rl; return ADM_ERR_BAD_RECORD; }
-        } else if (adm_s_rotate_err_is_fatal((int64_t)rot_st) != 0) {
-            if (use_alloc) { *out_admr = saved; *out_alen = slen; } else free(saved);
-            return rot_st;
-        } else {
-            st = deliver_pump_resp(h, saved, slen, resp_buf, resp_cap, out_resp_len);
-            if (use_alloc) { *out_admr = saved; *out_alen = slen; } else free(saved);
-            return st;
-        }
-    }
-    *out_admr = rb; *out_alen = rl;
-    if (admr_st != ADM_ADMR_STATUS_OK) return deliver_pump_resp(h, rb, rl, resp_buf, resp_cap, out_resp_len);
-    *out_done = false;
-    return ADM_OK;
-}
-
-int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t write_req_len,
-                         int32_t explicit_flush, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
-    int32_t pst = db_req_precheck(h, write_req_buf, write_req_len, true, resp_buf, resp_cap, out_resp_len);
-    if (pst != ADM_OK) return pst;
-    if (adm_s_admq_check_op(write_req_buf, (int64_t)write_req_len, 0, 0, 0) != 0) return ADM_ERR_BAD_ARG;
+    int64_t op = adm_s_admq_check_op(req, (int64_t)n, sync, sync && h->sealed, allow_wire);
+    if (op < 0) return (int32_t)op;
     pthread_mutex_lock(&h->op_mu);
-    uint8_t *wresp = NULL, *pub_resp = NULL; size_t wlen = 0u, pub_len = 0u; AdmMvCur cur; bool done = false;
-    int32_t st = db_exec_durable_rot_locked(h, write_req_buf, write_req_len, false, resp_buf, resp_cap, out_resp_len, &wresp, &wlen, &cur, &done);
-    if (!done) {
-        int64_t wv[4] = {0};
-        if (adm_s_parse_write_resp(cur.p, (int64_t)cur.len, wv) == 0) st = ADM_ERR_BAD_RECORD;
-        else st = pump_append_and_flush_lsn(h, wv[0], cur.p + (size_t)wv[1], (size_t)wv[2], wv[3] != 0, explicit_flush != 0, &pub_resp, &pub_len);
-        if (st == ADM_OK) st = deliver_pump_resp(h, pub_resp, pub_len, resp_buf, resp_cap, out_resp_len);
+    bool wipe = sync && h->sealed;
+    bool delivered = false;
+    st = db_check_live(h);
+    if (st == ADM_OK && h->open_end_deferred &&
+        (adm_s_admq_policy(0, req, (int64_t)n, adm_crc32c(req, n - 4u), NULL) & 8) != 0)
+        st = db_ensure_materialized_admr_locked(h, out, cap, len, &delivered);
+    if (st == ADM_OK && !delivered) clear_pending_pump_resp(h);
+    for (int attempt = 0; st == ADM_OK && !delivered; attempt++) {
+        uint8_t *rb = NULL;
+        size_t rl = 0u;
+        uint32_t status = 0;
+        AdmMvCur cur;
+        st = send_raw_scratch(h, req, n, sync, &rb, &rl, &status, &cur);
+        uint8_t *owned = sync ? rb : NULL;
+        int64_t act = st == ADM_OK ? adm_s_durable_plan(op, attempt, status, 0, NULL) : st;
+        if (act == 1 && !active_log_needs_rotation(h)) act = 0;
+        if (act == 1) {
+            if (!sync) {
+                owned = malloc(rl);
+                if (owned == NULL) {
+                    st = ADM_ERR_CAPACITY_EXCEEDED;
+                    break;
+                }
+                rb = memcpy(owned, rb, rl);
+            }
+            act = adm_s_durable_plan(op, 2, pump_rotate_log_locked(h), 0, NULL);
+            if (act == 2) {
+                if (wipe) adm_seal_wipe_bytes(owned, rl);
+                free(owned);
+                continue;
+            }
+        } else if (act >= 3 && act <= 5) {
+            int64_t v[4] = {0};
+            int64_t ok = act == 3 ? adm_s_parse_write_resp(cur.p, (int64_t)cur.len, v)
+                                  : adm_s_parse_sync_resp(cur.p, (int64_t)cur.len, act - 4, v);
+            act = adm_s_durable_plan(op, 3, ok, (int64_t)cur.len, v);
+            if (act == 6)
+                act = pump_append_and_flush_lsn(h, v[0], cur.p + v[1], (size_t)v[2], v[3] != 0, flush,
+                                                sync ? NULL : &rb, sync ? NULL : &rl);
+        }
+        st = act == 0 ? deliver_pump_resp(h, rb, rl, out, cap, len) : act < 0 ? (int32_t)act : ADM_ERR_BAD_ARG;
+        if (wipe && owned != NULL) adm_seal_wipe_bytes(owned, rl);
+        free(owned);
+        break;
     }
     pthread_mutex_unlock(&h->op_mu);
     return st;
+}
+
+int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *req, size_t n, int32_t flush,
+                         uint8_t *out, size_t cap, size_t *len) {
+    return db_exec_durable(h, req, n, false, flush != 0, false, out, cap, len);
 }
 
 static int32_t db_flush_locked(AdmDbHandle *h, uint64_t *out_flushed_lsn) {
@@ -3495,35 +3481,8 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     return st;
 }
 
-static int32_t sync_step_durable_internal(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len,
-                                          bool allow_sealed_wire, uint8_t *resp_buf, size_t resp_cap,
-                                          size_t *out_resp_len) {
-    int32_t pst = db_req_precheck(h, req_buf, req_len, true, resp_buf, resp_cap, out_resp_len);
-    if (pst != ADM_OK) return pst;
-    int64_t opr = adm_s_admq_check_op(req_buf, (int64_t)req_len, 1, h->sealed ? 1 : 0, allow_sealed_wire ? 1 : 0);
-    if (opr < 0) return (int32_t)opr;
-    uint32_t op = (uint32_t)opr;
-    pthread_mutex_lock(&h->op_mu);
-    bool was_sealed = h->sealed, done = false;
-    uint8_t *orig_resp = NULL; size_t orig_len = 0u; AdmMvCur cur;
-    int32_t st = db_exec_durable_rot_locked(h, req_buf, req_len, true, resp_buf, resp_cap, out_resp_len, &orig_resp, &orig_len, &cur, &done);
-    if (!done) {
-        int64_t sv[4] = {0};
-        if (op >= ADM_OP_SYNC_CREATE_GROUP && op <= ADM_OP_SYNC_STEP) {
-            int64_t smode = (op == ADM_OP_SYNC_CREATE_GROUP || op == ADM_OP_SYNC_JOIN) ? 0 : 1;
-            if (adm_s_parse_sync_resp(cur.p, (int64_t)cur.len, smode, sv) == 0) st = ADM_ERR_BAD_RECORD;
-            else if (sv[0] > 0 && sv[2] > 0) st = pump_append_and_flush_lsn(h, sv[0], cur.p + (size_t)sv[1], (size_t)sv[2], sv[3] != 0, false, NULL, NULL);
-        }
-        if (st == ADM_OK) st = deliver_pump_resp(h, orig_resp, orig_len, resp_buf, resp_cap, out_resp_len);
-    }
-    if (was_sealed && orig_resp != NULL) adm_seal_wipe_bytes(orig_resp, orig_len);
-    free(orig_resp);
-    pthread_mutex_unlock(&h->op_mu);
-    return st;
-}
-
-int32_t adm_db_sync_step_durable(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
-    return sync_step_durable_internal(h, req_buf, req_len, false, resp_buf, resp_cap, out_resp_len);
+int32_t adm_db_sync_step_durable(AdmDbHandle *h, const uint8_t *req, size_t n, uint8_t *out, size_t cap, size_t *len) {
+    return db_exec_durable(h, req, n, true, false, false, out, cap, len);
 }
 
 static int32_t sync_seal_precheck(AdmDbHandle *h, int32_t dir, const uint8_t *in, size_t in_len,
@@ -3593,7 +3552,7 @@ static int32_t sync_exec_and_seal_out(AdmDbHandle *h, bool responder_shape, int3
         free(req_data); return ADM_ERR_CAPACITY_EXCEEDED;
     }
     pthread_mutex_lock(&h->op_mu);
-    int32_t st = sync_step_durable_internal(h, req_data, req_len, true, resp, ADM_ADMR_MAX_BYTES, &resp_len);
+    int32_t st = db_exec_durable(h, req_data, req_len, true, false, true, resp, ADM_ADMR_MAX_BYTES, &resp_len);
     if (wipe_req && req_data != NULL) adm_seal_wipe_bytes(req_data, req_len);
     free(req_data);
     if (st == ADM_OK) {
