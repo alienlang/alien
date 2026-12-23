@@ -1,4 +1,4 @@
-;;; tests/db_mobile/c_store_wrap_suite.aln -- Pure-Alien link-time wrapped fstatat/readdir/pread tests
+;;; tests/db_mobile/c_store_wrap_suite.aln -- Pure-Alien link-time wrapped fstatat/getdents64/pread tests
 ;;; for POSIX store delete guards, overlong dirent rejection, and short pread EOF loops.
 
 (import adm_test_ffi :as tf)
@@ -85,7 +85,7 @@
     (tf/xfree st) (tf/xfree eid)
     0))
 
-;; Test 2: wrapped readdir emulating >= 256-byte d_name in edition root and vec_staging.
+;; Test 2: wrapped getdents64 emulating >= 256-byte d_name in edition root and vec_staging.
 (def- test-wrapped-readdir ((chk int) (tmpdir str) (cf int)) -> i64 (!io !ffi)
   (let* ((root (cat tmpdir "/wrap_readdir"))
          (st (tf/xalloc (tf/sizeof-store)))
@@ -189,7 +189,7 @@
     (tf/xfree oo) (tf/xfree h) (tf/xfree osz) (tf/xfree ord) (tf/xfree dlen) (tf/xfree drec) (tf/xfree cls)
     0))
 
-;; Entrypoint: run wrapped fstatat, readdir, and short pread test suites and verify zero FD leaks.
+;; Entrypoint: run wrapped fstatat, getdents64, and short pread test suites and verify zero FD leaks.
 (def main () -> i64 (!io !fs-ro !ffi !try)
   (let* ((base-fds (tf/count-open-fds))
          (tmpdir (tf/mktemp-dir "adm_wrap_"))
