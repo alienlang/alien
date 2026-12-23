@@ -186,7 +186,7 @@ final class AlienReconcilerSupport {
     static AmProtocol.LongSet validateLazyListsInSet(AmProtocol.LongSet ids,
                                                      AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> baseNodes,
                                                      AmProtocol.LongObjMap<AlienViewReconciler.ShadowNode> stagedNodes,
-                                                     int displayScaleQ4, long sPhys,
+                                                     int displayScaleQ4,
                                                      AmProtocol.LongSet listFrameHChanged,
                                                      AmProtocol.LongSet listWindowUpdated,
                                                      AmProtocol.LongObjMap<long[]> scrollToTargets,
@@ -202,13 +202,14 @@ final class AlienReconcilerSupport {
                     && (listWindowUpdated == null || !listWindowUpdated.contains(node.id))) {
                 throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " changed frame height without OP_LIST_WINDOW");
             }
+            /* am_and_s_lazy_check: -1 span cap, -2 restore_scroll_y_q4 uncovered, else the live logical base. */
             long rowCount = node.endIdx - node.firstIdx;
-            long windowSpanQ4 = rowCount * (long) node.itemHQ4;
-            if (windowSpanQ4 * displayScaleQ4 > AmProtocol.AM_WINDOW_SPAN_MAX_PX * 256L) {
+            long liveBase = AlienJniBridge.leaf(AlienJniBridge.LEAF_LAZY_CHECK, rowCount, node.itemHQ4, displayScaleQ4,
+                node.windowOriginYQ4, node.contentHQ4, node.hQ4, node.restoreScrollYQ4);
+            if (liveBase == -1L) {
                 throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " window span exceeds 2,097,152 px");
             }
-            long liveBase = AmProtocol.lazyLogicalBaseQ4(node.windowOriginYQ4, windowSpanQ4, node.contentHQ4, displayScaleQ4);
-            if (liveBase != node.logicalBaseYQ4) {
+            if (liveBase >= 0L && liveBase != node.logicalBaseYQ4) {
                 node = requireOverlayNodeMut(baseNodes, stagedNodes, node.id, "LAZY_LIST rebase");
                 node.logicalBaseYQ4 = liveBase;
                 if (rebasedLists == null) rebasedLists = new AmProtocol.LongSet(4);
@@ -223,8 +224,7 @@ final class AlienReconcilerSupport {
                     throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " row slot " + k + " frame mismatch");
                 }
             }
-            if (!AmProtocol.lazyIsViewportCovered(node.restoreScrollYQ4, node.contentHQ4, node.hQ4,
-                    node.logicalBaseYQ4, sPhys, node.windowOriginYQ4, windowSpanQ4)) {
+            if (liveBase < 0L) {
                 throw new AlienViewReconciler.PatchValidationException("LAZY_LIST " + node.id + " restore_scroll_y_q4 not covered by window");
             }
             long[] st = (scrollToTargets != null) ? scrollToTargets.get(node.id) : null;
