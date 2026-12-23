@@ -2090,6 +2090,8 @@
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln") (list (cons "ALIEN_ML_SHM" "0")) "m15_msl_4gpu_70b_grpo_oss")
       (run-marker-check repo-dir "m20_rt_cpu_selftest_ffi_test (Pure-Alien CPU/whitebox rt_lib suites: DMA, cuBLASLt workspace, session/concurrency/OOM/fork)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m20_rt_cpu_selftest_ffi_test.aln") nil "[PASS] m20_rt_cpu_selftest:")
+      (run-marker-check repo-dir "m21_rt_cuda_selftest_ffi_test (Pure-Alien mock-CUDA rt_lib suites: M5 context binding, DLPack, guards, CUDA ext ownership, W31D capture)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m21_rt_cuda_selftest_ffi_test.aln") nil "[PASS] m21_rt_cuda_selftest:")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil "[PASS] m13_ffi_inproc_rt_test")
       (run-marker-check repo-dir "m13_bug_swarm_opus_rev2_r67_test (in-process lifecycle, runtime_ffi --link-exe driver)"
