@@ -35,12 +35,10 @@
   ;; Random Layout-0 weight buffer, byte size, and updated PRNG state.
   (struct RandBuf (ptr int) (sz i64) (rng i64))
 
-  ;; Memory & scalar C11 oracle FFI bindings from tests/ml_mobile/msl_tg_rt.h.
-  (extern-c x-calloc "msl_calloc" ((n u64)) -> c-ptr)
-  (extern-c x-free "msl_free" ((p c-ptr)) -> void)
-  (extern-c x-memset "msl_memset" ((p c-ptr) (v i32) (n u64)) -> void)
-  (extern-c x-memcpy "msl_memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> void)
-  (extern-c x-memcmp "msl_memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  ;; Standard C11 / libm / libampk direct FFI bindings plus minimal inline forwarders from msl_tg_rt.h.
+  (extern-c x-calloc "calloc" ((nm u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-c x-fmaf "msl_c_fmaf" ((a u32) (b u32) (c u32)) -> u32)
   (extern-c x-div-strict "msl_c_div_strict" ((a u32) (b u32)) -> u32)
   (extern-c x-sqrt-f32 "msl_c_sqrt_f32" ((x u32)) -> u32)
@@ -57,33 +55,33 @@
   (extern-c x-probe-p5 "msl_c_probe_p5" ((o c-ptr)) -> void)
   (extern-c x-probe-vecs "msl_c_probe_vecs" ((x c-ptr) (y c-ptr) (w c-ptr) (b c-ptr) (wq c-ptr) (ct c-ptr) (st c-ptr)) -> void)
   (extern-c x-probe-kv-row "msl_c_probe_kv_row" ((pos u32) (q8 i32) (kv c-ptr) (vv c-ptr)) -> void)
-  (extern-c x-quant-a8-32 "msl_c_quant_a8_32" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
-  (extern-c x-quant-a8-256 "msl_c_quant_a8_256" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
-  (extern-c x-dot-q4-0 "msl_c_dot_q4_0" ((w c-ptr) (a c-ptr) (nb u64)) -> u32)
-  (extern-c x-dot-q8-0 "msl_c_dot_q8_0" ((w c-ptr) (a c-ptr) (nb u64)) -> u32)
-  (extern-c x-dot-q4-k "msl_c_dot_q4_k" ((w c-ptr) (a c-ptr) (nb u64)) -> u32)
-  (extern-c x-dot-q6-k "msl_c_dot_q6_k" ((w c-ptr) (a c-ptr) (nb u64)) -> u32)
-  (extern-c x-cos-f32 "msl_c_cos_f32" ((u u32)) -> u32)
-  (extern-c x-sin-f32 "msl_c_sin_f32" ((u u32)) -> u32)
+  (extern-c x-quant-a8-32 "ampk_quant_a8_32_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
+  (extern-c x-quant-a8-256 "ampk_quant_a8_256_scalar" ((x c-ptr) (k u64) (o c-ptr)) -> i32)
+  (extern-c x-dot-q4-0 "ampk_dot_q4_0_a8_32_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+  (extern-c x-dot-q8-0 "ampk_dot_q8_0_a8_32_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+  (extern-c x-dot-q4-k "ampk_dot_q4_k_a8_256_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+  (extern-c x-dot-q6-k "ampk_dot_q6_k_a8_256_scalar" ((w c-ptr) (a c-ptr) (nb u64)) -> f32)
+  (extern-c x-cos-f32 "cosf" ((x f32)) -> f32)
+  (extern-c x-sin-f32 "sinf" ((x f32)) -> f32)
 
   ;; Allocate zero-initialized byte buffer of n bytes; fails closed (raises) on NULL so no caller writes through it.
   (def c-calloc ((n i64)) -> int !ffi
-    (let ((p (x-calloc n))) (if (= p 0) (error (cat "[FAIL] msl_calloc returned NULL for bytes=" (str n))) p)))
+    (let ((p (x-calloc 1 n))) (if (= p 0) (error (cat "[FAIL] calloc returned NULL for bytes=" (str n))) p)))
   ;; Free buffer allocated by c-calloc.
   (def c-free ((p int)) -> i64 !ffi (x-free p) 0)
   ;; Fill n bytes at p with byte value v.
-  (def c-memset ((p int) (v i64) (n i64)) -> i64 !ffi (x-memset p v n) 0)
+  (def c-memset ((p int) (v i64) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memset p v n) nil) 0)
   ;; Copy n bytes from s to d.
-  (def c-memcpy ((d int) (s int) (n i64)) -> i64 !ffi (x-memcpy d s n) 0)
+  (def c-memcpy ((d int) (s int) (n i64)) -> i64 !ffi (if (fx> n 0) (ffi-memcpy d s n) nil) 0)
   ;; Compare n bytes at a and b (0 when equal).
-  (def c-memcmp ((a int) (b int) (n i64)) -> i64 !ffi (x-memcmp a b n))
+  (def c-memcmp ((a int) (b int) (n i64)) -> i64 !ffi (if (fx> n 0) (x-memcmp a b n) 0))
   ;; Strict std::fmaf on binary32 bit patterns.
   (def c-fmaf ((a i64) (b i64) (c i64)) -> i64 !ffi (x-fmaf a b c))
   ;; Strict volatile binary32 division on bit patterns.
   (def c-div-strict ((a i64) (b i64)) -> i64 !ffi (x-div-strict a b))
   ;; Strict ampk_sqrt_f32 on binary32 bits.
   (def c-sqrt-f32 ((x i64)) -> i64 !ffi (x-sqrt-f32 x))
-  ;; Convert binary32 bits to IEEE binary16 bits.
+  ;; Convert binary32 bits to IEEE binary16 bits via production ampk_f32_to_f16.
   (def c-f32-to-f16 ((u i64)) -> i64 !ffi (x-f32-to-f16 u))
   ;; Convert IEEE binary16 bits to binary32 bits.
   (def c-f16-to-f32 ((h i64)) -> i64 !ffi (x-f16-to-f32 h))
@@ -116,17 +114,17 @@
   ;; Scalar ampk_quant_a8_256_scalar.
   (def c-quant-a8-256 ((x int) (k i64) (o int)) -> i64 !ffi (x-quant-a8-256 x k o))
   ;; Scalar ampk_dot_q4_0_a8_32_scalar returning binary32 bits.
-  (def c-dot-q4-0 ((w int) (a int) (nb i64)) -> i64 !ffi (x-dot-q4-0 w a nb))
+  (def c-dot-q4-0 ((w int) (a int) (nb i64)) -> i64 !ffi (f64->f32-bits (x-dot-q4-0 w a nb)))
   ;; Scalar ampk_dot_q8_0_a8_32_scalar returning binary32 bits.
-  (def c-dot-q8-0 ((w int) (a int) (nb i64)) -> i64 !ffi (x-dot-q8-0 w a nb))
+  (def c-dot-q8-0 ((w int) (a int) (nb i64)) -> i64 !ffi (f64->f32-bits (x-dot-q8-0 w a nb)))
   ;; Scalar ampk_dot_q4_k_a8_256_scalar returning binary32 bits.
-  (def c-dot-q4-k ((w int) (a int) (nb i64)) -> i64 !ffi (x-dot-q4-k w a nb))
+  (def c-dot-q4-k ((w int) (a int) (nb i64)) -> i64 !ffi (f64->f32-bits (x-dot-q4-k w a nb)))
   ;; Scalar ampk_dot_q6_k_a8_256_scalar returning binary32 bits.
-  (def c-dot-q6-k ((w int) (a int) (nb i64)) -> i64 !ffi (x-dot-q6-k w a nb))
-  ;; Host std::cos(float) returning binary32 bits.
-  (def c-cos-f32 ((u i64)) -> i64 !ffi (x-cos-f32 u))
-  ;; Host std::sin(float) returning binary32 bits.
-  (def c-sin-f32 ((u i64)) -> i64 !ffi (x-sin-f32 u))
+  (def c-dot-q6-k ((w int) (a int) (nb i64)) -> i64 !ffi (f64->f32-bits (x-dot-q6-k w a nb)))
+  ;; Host cosf returning binary32 bits.
+  (def c-cos-f32 ((u i64)) -> i64 !ffi (f64->f32-bits (x-cos-f32 (f32-bits->f64 u))))
+  ;; Host sinf returning binary32 bits.
+  (def c-sin-f32 ((u i64)) -> i64 !ffi (f64->f32-bits (x-sin-f32 (f32-bits->f64 u))))
 
   ;; AMPK error codes, op flags, ops, dtypes, layouts, probes, FTZ enums, and dispatcher kinds.
   (def k-err-nonfinite () -> i64 5)
@@ -252,7 +250,7 @@
   (def k-disp-div-canary () -> i64 11)
 
   ;; Zero 144-byte ampk_mtl_op_args buffer.
-  (def zero-op-args ((oa int)) -> i64 !ffi (x-memset oa 0 144) 0)
+  (def zero-op-args ((oa int)) -> i64 !ffi (c-memset oa 0 144) 0)
   ;; Write u64 field at byte offset off inside ampk_mtl_op_args.
   (def oa-set-u64 ((oa int) (off i64) (v i64)) -> i64 !ffi (ffi-write-i64 oa off v) 0)
   ;; Write u32 field at byte offset off inside ampk_mtl_op_args.
@@ -262,7 +260,7 @@
 
   ;; Populate 32-byte ampk_mtl_probe_args buffer.
   (def set-probe-args ((pa int) (mode i64) (cnt i64) (base i64) (ftg i64) (flane i64) (fcode i64)) -> i64 !ffi
-    (x-memset pa 0 32)
+    (c-memset pa 0 32)
     (ffi-write-i32 pa 0 mode)
     (ffi-write-i32 pa 4 cnt)
     (ffi-write-i32 pa 8 base)
@@ -386,11 +384,11 @@
       (progn
         (if is-q4k
           (progn
-            (x-memcpy (ffi-ptr-add ws (fx* s 16)) (ffi-ptr-add l0 (fx* s 144)) 16)
-            (x-memcpy (ffi-ptr-add wq (fx* s 128)) (ffi-ptr-add l0 (fx+ (fx* s 144) 16)) 128))
+            (c-memcpy (ffi-ptr-add ws (fx* s 16)) (ffi-ptr-add l0 (fx* s 144)) 16)
+            (c-memcpy (ffi-ptr-add wq (fx* s 128)) (ffi-ptr-add l0 (fx+ (fx* s 144) 16)) 128))
           (progn
-            (x-memcpy (ffi-ptr-add wq (fx* s 192)) (ffi-ptr-add l0 (fx* s 210)) 192)
-            (x-memcpy (ffi-ptr-add ws (fx* s 18)) (ffi-ptr-add l0 (fx+ (fx* s 210) 192)) 18)))
+            (c-memcpy (ffi-ptr-add wq (fx* s 192)) (ffi-ptr-add l0 (fx* s 210)) 192)
+            (c-memcpy (ffi-ptr-add ws (fx* s 18)) (ffi-ptr-add l0 (fx+ (fx* s 210) 192)) 18)))
         (pack-sk-loop l0 wq ws is-q4k (fx+ s 1) nsb))))
 
   ;; Pack Layout-0 Q4_K/Q6_K into split Layout-3 buffers.
@@ -420,7 +418,7 @@
              (bits (car p))
              (nr (cdr p)))
         (if is-f16
-          (ffi-write-u16 dst (fx* i 2) (x-f32-to-f16 bits))
+          (ffi-write-u16 dst (fx* i 2) (c-f32-to-f16 bits))
           (ffi-write-i32 dst (fx* i 4) bits))
         (fill-rand-fp dst (fx+ i 1) n is-f16 nr))))
 
@@ -430,7 +428,7 @@
       rng
       (let* ((off (fx* b bs))
              (p (rand-f32-bits rng 0.15))
-             (_ (ffi-write-u16 dst off (x-f32-to-f16 (car p))))
+             (_ (ffi-write-u16 dst off (c-f32-to-f16 (car p))))
              (nr (fill-rand-u8 dst (fx+ off 2) 0 (fx- bs 2) (cdr p))))
         (fill-rand-q32 dst (fx+ b 1) nblks bs nr))))
 
@@ -443,8 +441,8 @@
              (p1 (rand-f32-bits (cdr p0) 0.05))
              (b0 (fxand (car p0) 2147483647))
              (b1 (fxand (car p1) 2147483647))
-             (_ (ffi-write-u16 dst off (x-f32-to-f16 b0)))
-             (_ (ffi-write-u16 dst (fx+ off 2) (x-f32-to-f16 b1)))
+             (_ (ffi-write-u16 dst off (c-f32-to-f16 b0)))
+             (_ (ffi-write-u16 dst (fx+ off 2) (c-f32-to-f16 b1)))
              (nr (fill-rand-u8 dst (fx+ off 4) 0 140 (cdr p1))))
         (fill-rand-q4k dst (fx+ s 1) nsb nr))))
 
@@ -455,7 +453,7 @@
       (let* ((off (fx* s 210))
              (r1 (fill-rand-u8 dst off 0 208 rng))
              (p (rand-f32-bits r1 0.05))
-             (_ (ffi-write-u16 dst (fx+ off 208) (x-f32-to-f16 (car p)))))
+             (_ (ffi-write-u16 dst (fx+ off 208) (c-f32-to-f16 (car p)))))
         (fill-rand-q6k dst (fx+ s 1) nsb (cdr p)))))
 
   ;; Allocate and fill Layout-0 random weights for (rows, k, dt).
@@ -579,7 +577,7 @@
   ;; Dequantize Layout-0 row of dtype dt into f32 buffer dst[0..k).
   (def cpu-dequant-l0-row ((raw int) (row i64) (k i64) (dt i64) (dst int)) -> i64 !ffi
     (cond
-      ((fx= dt (k-dt-f32)) (x-memcpy dst (ffi-ptr-add raw (fx* (fx* row k) 4)) (fx* k 4)) 0)
+      ((fx= dt (k-dt-f32)) (c-memcpy dst (ffi-ptr-add raw (fx* (fx* row k) 4)) (fx* k 4)) 0)
       ((fx= dt (k-dt-f16)) (deq-f16-loop raw (fx* (fx* row k) 2) dst 0 k))
       ((or (fx= dt (k-dt-q4-0)) (fx= dt (k-dt-q8-0)))
        (let* ((nb (fx/ k 32)) (is-q4 (fx= dt (k-dt-q4-0))) (bs (if is-q4 18 34)))
