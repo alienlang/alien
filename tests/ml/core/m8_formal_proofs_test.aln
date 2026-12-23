@@ -20,6 +20,7 @@
 (import ml.tensor :as ten)
 (import ml.pytree_uniq :as ptu)
 (import ml.runtime_build :as rb)
+(import ml_core_test_helpers :only (assert-eq assert-ok lean-env-pairs))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and utility helpers
@@ -30,18 +31,6 @@
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Assert that expected equals actual structurally, raising a formatted error otherwise.
-(def assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
-
-;; Assert that result pair res is (ok . val) and return val.
-(def assert-ok ((name str) (res any)) -> any
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
 
 ;; Assert that result pair res is (err . payload) and return payload.
 (def assert-err ((name str) (res any)) -> any
@@ -59,14 +48,6 @@
 (def list-to-i64-vec ((xs (list i64))) -> i64-vec
   (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
     (fill-i64-vec v xs 0)))
-
-;; Build an environment pair list that ensures Lean 4 and build/alien are on PATH.
-(def lean-env-pairs () -> (list (pair str str)) !exec
-  (let* ((home (sh/getenv-or "HOME" "/tmp"))
-         (local-bin (sh/path-join home ".local/bin"))
-         (cur-path (sh/getenv-or "PATH" "/usr/bin:/bin"))
-         (new-path (cat local-bin ":build:" cur-path)))
-    (list (cons "PATH" new-path))))
 
 ;; Parse the last non-empty JSON line from tool stdout.
 (def decode-last-json ((name str) (stdout str)) -> any

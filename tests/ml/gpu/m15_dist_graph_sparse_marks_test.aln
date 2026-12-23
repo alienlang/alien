@@ -25,6 +25,7 @@
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_xform_ops :as xf)
+(import ml_gpu_test_helpers :only (cli-get))
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- must ((label str) (res (pair sym any))) -> any
@@ -33,12 +34,6 @@
 ;; Asserts cond-v is true, raising label otherwise.
 (def- check! ((label str) (cond-v bool)) -> bool
   (if cond-v t (error (cat "ASSERTION FAILED: " label))))
-
-;; Reads --flag value from argv list.
-(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
-  (cond ((or (null args) (null (cdr args))) dflt)
-        ((equal (car args) flag) (car (cdr args)))
-        (t (cli-get (cdr args) flag dflt))))
 
 ;; Returns t when flag appears anywhere in argv.
 (def- cli-has ((args (list str)) (flag str)) -> bool

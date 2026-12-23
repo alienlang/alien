@@ -5,13 +5,7 @@
 (import sh :as sh)
 (import testkit :as tk)
 (import ml.runtime_build :as rb)
-
-;; Runs a compiler or test case with a bounded runtime and preserves failure diagnostics.
-(def- checked! ((timer str) (seconds str) (args (list str))) -> bool !exec
-  (let ((result (sh/exec-cmd (cons timer (cons seconds args)) "")))
-    (if (fx= (at result 0) 0)
-      t
-      (error (cat (format-sexp args) " failed: " (at result 1) (at result 2))))))
+(import ml_gpu_test_helpers :only (checked! run-valgrind-cases!))
 
 ;; Runs one fault injection per process to keep its driver state isolated.
 (def- run-cases! ((exe str) (timer str) (cases (list str))) -> bool (!io !exec)
@@ -159,15 +153,6 @@
        "    default: return 0;\n"
        "  }\n"
        "}\n"))
-
-;; Runs every fault-injection case under Valgrind Memcheck (0 errors, 0 definite/indirect leaks).
-(def- run-valgrind-cases! ((vg str) (exe str) (timer str) (cases (list str))) -> bool (!io !exec)
-  (if (null cases)
-    t
-    (let ((test (car cases)))
-      (checked! timer "60" (list vg "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
-                                 "--error-exitcode=99" exe test))
-      (run-valgrind-cases! vg exe timer (cdr cases)))))
 
 ;; Builds the Pure-Alien driver against the thin mock-CUDA/NCCL shim, with and without NDEBUG.
 (def- run-fixture! ((dir str) (cc str) (timer str)) -> bool (!io !fs !fs-ro !exec)

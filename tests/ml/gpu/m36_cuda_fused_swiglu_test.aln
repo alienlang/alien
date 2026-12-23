@@ -19,6 +19,7 @@
 (import ml.cuda_fused_swiglu :as fsg)
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
+(import ml_gpu_test_helpers :only (det-f32))
 
 ;; Fail immediately with message if cond is nil.
 (def- assert-true ((msg str) (cond bool)) -> bool
@@ -35,17 +36,6 @@
 ;; Map key list to positional PLAN_CREATE input references "p:0", "p:1", ...
 (def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
   (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
-
-;; Deterministic pseudo-random f32-vec via LCG in [-scale, +scale].
-(def- det-f32-lp ((i i64) (n i64) (st i64) (sc f64) (v !f32-vec)) -> f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
-           (u (f64- (f64/ (f64 (fxand (fxshr nx 8) 65535)) 32768.0) 1.0)))
-      (det-f32-lp (fx+ i 1) n nx sc (f32-vec-set v i (f64* u sc))))))
-
-;; Construct a deterministic f32-vec of length n.
-(def- det-f32 ((n i64) (seed i64) (sc f64)) -> f32-vec
-  (det-f32-lp 0 n seed sc (f32-vec-make n 0.0)))
 
 ;; True when f64 value is finite (not NaN and not +/-Inf).
 (def- finite-p ((x f64)) -> bool

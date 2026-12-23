@@ -16,6 +16,7 @@
 (import ml.num :as num)
 (import sh :as sh)
 (import str :as s)
+(import ml_ffi_test_helpers :only (all-entries-seen? parse-entry-name ptx-lit-p signal-crash-rc?))
 
 ;; Fails closed with diagnostic msg when ok is false.
 (def- check! ((msg str) (ok bool)) -> bool !io
@@ -74,12 +75,6 @@
     (if (and (fx> n 0) (or (fx= (byte ln (fx- n 1)) 44) (fx= (byte ln (fx- n 1)) 59)))
       (s/trim (sub ln 0 (fx- n 1)))
       ln)))
-
-;; Parses kernel name from a trimmed line starting with ".visible .entry ".
-(def- parse-entry-name ((ln str)) -> str
-  (let* ((rest (s/trim (sub ln 16 (len ln))))
-         (lp (bytes-find-byte rest 0 40)))
-    (if (fx< lp 0) (s/trim rest) (s/trim (sub rest 0 lp)))))
 
 ;; Single-pass O(N) PTX entry indexer returning (order-list . entry-map).
 ;; Each entry-map record is #(idx params smems dirs body full-block).
@@ -494,18 +489,6 @@
     (check! (cat "rowwise_adagrad_param NaN wd must produce NaN out (got " (str p-val) ")") (not (= p-val p-val)))
     t))
 
-;; AST-based zero raw-PTX literal check for all 6 converted emitter files.
-(def- ptx-lit-p ((lit str)) -> bool
-  (or (s/contains lit ".version ") (s/contains lit ".target ") (s/contains lit ".entry")
-      (s/contains lit ".reg ") (s/contains lit ".param ")
-      (s/contains lit "ld.global") (s/contains lit "st.global")
-      (s/contains lit "ld.shared") (s/contains lit "st.shared")
-      (s/contains lit "fma.rn") (s/contains lit "mma.sync")
-      (s/contains lit "bar.sync") (s/contains lit "shfl.sync")
-      (s/contains lit "mov.u") (s/contains lit "add.s") (s/contains lit "add.u")
-      (s/contains lit "mad.lo") (s/contains lit "mul.wide")
-      (s/contains lit "setp.") (s/contains lit "bra ") (s/contains lit "ret;")))
-
 (def- push-vec-elts ((v any) (i i64) (n i64) (stk (list any))) -> (list any)
   (if (fx>= i n) stk (push-vec-elts v (fx+ i 1) n (cons (at v i) stk))))
 
@@ -574,10 +557,6 @@
            nil))
         (t (scan-ptxas-entries (cdr ls) cur pend seen cnt))))))
 
-;; Returns t iff every expected entry name in exp-names is present in HAMT seen.
-(def- all-entries-seen? ((exp-names (list str)) (seen any)) -> bool
-  (cond ((null exp-names) t) ((not (has seen (car exp-names))) nil) (t (all-entries-seen? (cdr exp-names) seen))))
-
 ;; Counts occurrences of needle in hay in O(N).
 (def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
   (let ((i (string-find hay needle pos)))
@@ -589,10 +568,6 @@
     nil
     (let ((res (scan-ptxas-entries (s/split-lines log) nil nil (map) 0)))
       (and (pairp res) (fx= (car res) (length exp-names)) (all-entries-seen? exp-names (cdr res))))))
-
-;; True when child exit code rc indicates a POSIX signal crash (negative -sig or shell 128+sig).
-(def- signal-crash-rc? ((rc i64)) -> bool
-  (or (fx< rc 0) (and (fx> rc 128) (fx<= rc 192))))
 
 ;; Classifies ptxas arch probe result: checks POSIX signal crashes BEFORE unsupported-arch messages.
 (def- classify-arch-probe ((rc i64) (msg str)) -> sym

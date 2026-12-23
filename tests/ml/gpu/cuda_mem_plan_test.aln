@@ -2,19 +2,13 @@
 ;;; Run with --caps none and --lib-dir lib.
 
 (import ml.cuda_mem_slots :as cmp)
+(import ml_gpu_test_helpers :only (assert-eq))
 
 ;; Assert cond-val is truthy, raising a contextual error otherwise.
 (def- assert-true ((name str) (cond-val any)) -> bool
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Assert structural equality of expected and actual.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
 
 ;; Check every pair that shares a slot using independent interval comparisons.
 (def- check-slot-pairs ((x cmp/TensorLifetime) (slot i64) (tail (list cmp/TensorLifetime))

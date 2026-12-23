@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (find-alien))
 
 ;; Finds a usable C11 host compiler on PATH.
 (def- find-cc () -> str (!io !fs-ro !exec)
@@ -16,15 +17,6 @@
     ((sh/which "gcc") "gcc")
     ((sh/which "clang") "clang")
     (t "")))
-
-;; Finds the Alien compiler binary (ALIEN_BIN, build/alien, or PATH).
-(def- find-alien () -> str (!io !fs-ro !exec)
-  (let ((env-bin (sh/getenv-or "ALIEN_BIN" "")))
-    (cond
-      ((and (fx> (len env-bin) 0) (sh/exec-p env-bin)) env-bin)
-      ((sh/exec-p "build/alien") "build/alien")
-      ((sh/which "alien") (let ((w (sh/which "alien"))) (if (stringp w) w "")))
-      (t ""))))
 
 ;; Finds the alien-run binary for PTX emission when building libalien_ml_rt.so locally.
 (def- find-alien-run () -> str (!io !fs-ro !exec)

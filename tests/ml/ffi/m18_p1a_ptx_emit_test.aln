@@ -11,10 +11,7 @@
 (import ml.ptx_verify_o2 :as o2)
 (import sh :as sh)
 (import str :as s)
-
-;; Signals error with msg if ok is false.
-(def- check! ((msg str) (ok bool)) -> bool !io
-  (if ok t (error (cat "FAIL: " msg))))
+(import ml_ffi_test_helpers :only (check!))
 
 ;; Unescapes C string literal chunks starting at pos until ';' into sb (O(N)).
 (def- unesc-c-array-loop! ((src str) (i i64) (n i64) (in-q bool) (sb !strbuf)) -> !strbuf

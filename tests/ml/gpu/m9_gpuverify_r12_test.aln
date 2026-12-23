@@ -16,6 +16,7 @@
 (import ml.ptx_parse :as pp)
 (import ml.ptx_interp :as pi)
 (import ml.air_ptx :as ap)
+(import ml_gpu_test_helpers :only (assert-eq))
 
 ;; ---------------------------------------------------------------------------
 ;; Test harness helpers
@@ -26,13 +27,6 @@
   (if cond-val
     t
     (error (cat "ASSERTION FAILED (expected true): " name))))
-
-;; Assert structural equality of expected and actual.
-(def- assert-eq ((name str) (expected any) (actual any)) -> bool
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
-                " got " (format-sexp actual)))))
 
 ;; Unwrap an ('ok . val) pair or raise an error.
 (def- assert-ok ((name str) (res (pair sym any))) -> any

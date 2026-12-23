@@ -12,6 +12,7 @@
 (import ml.cuda_graph :as cg)
 (import ml.cuda_cublaslt :as lt)
 (import ml.gemma4_nvfp4_serve :as g4)
+(import ml_llm_test_helpers :only (f64-abs))
 
 ;; Unwraps an (ok . val) pair or raises with context label.
 (def- ok! ((ctx str) (r (pair sym any))) -> any !try
@@ -26,10 +27,6 @@
   (if (eq (car r) 'err)
     nil
     (error (cat "EXPECTED ERR for " label ", got OK: " (str (cdr r))))))
-
-;; Returns absolute difference between two f64 numbers.
-(def- f64-abs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Rounds an f64 to IEEE BF16 precision (matching GPU cvt.rn.bf16.f32 on normal/zero values).
 (def- cpu-bf16-round ((x f64)) -> f64

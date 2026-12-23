@@ -19,22 +19,12 @@
 (import ml.bin_codec :as bc)
 (import sh :as sh)
 (import str :as s)
+(import ml_recsys_test_helpers :only (check legacy))
+(import ml_recsys_runtime_helpers :only (rpc!))
 
 ;; Prints one line to stdout.
 (def- say ((msg str)) -> any !io
   (print (cat msg "\n")))
-
-;; Raises with the failing invariant message.
-(def- check ((good bool) (msg str)) -> bool
-  (if good t (error (cat "ASSERT FAILED: " msg))))
-
-;; Unwraps (ok . v) or raises with the error payload.
-(def- legacy ((x (pair sym any))) -> any
-  (if (eq (car x) 'ok) (cdr x) (error (str (cdr x)))))
-
-;; Sends one V1 RPC command and returns its payload string.
-(def- rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
-  (str (legacy (rt/rt-rpc sess cmd))))
 
 ;; Parses a strict integer string or raises.
 (def- parse-i64! ((v str)) -> i64

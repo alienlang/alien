@@ -26,6 +26,7 @@
 (import ml.num :as num)
 (import sh :as sh)
 (import str :as s)
+(import ml_gpu_test_helpers :only (abs-f64 arg-after expect-ok fill-f32! fill-i64! info-field))
 
 ;; Resolves a ptxas binary without ANY hardcoded proprietary path. Callers may
 ;; point us at one via ALIEN_ML_PTXAS or PTXAS_BIN; otherwise we fall back to
@@ -45,10 +46,6 @@
 ;; Raises a tagged error when `ok` is false, leaving test output traceable.
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "M10: " label))))
-
-;; Unwraps (ok . v); raises with the original (err . msg) on failure.
-(def- expect-ok ((label str) (r (pair sym any))) -> any !io
-  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
 
 ;; Builds a tiny C extractor that prints the RT_CUDA_PLAN_OPS_PTX string literal.
 ;; The RT_CUDA_PLAN_OPS_PTX_ONLY guard skips the CUDA launch wrappers (which need
@@ -230,18 +227,6 @@
     (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
     bin-path))
 
-;; Returns the integer value of KEY=N in a PLAN_INFO payload, or -1 on miss.
-(def- info-field ((payload str) (key str)) -> i64
-  (let* ((kw (cat key "="))
-         (i (string-find payload kw 0)))
-    (if (fx< i 0)
-      -1
-      (let* ((start (fx+ i (len kw)))
-             (j (string-find payload " " start))
-             (end (if (fx< j 0) (len payload) j))
-             (v (s/parse-int-strict (sub payload start end))))
-        (if (null v) -1 v)))))
-
 ;; Builds a 1-op EmbeddingBag plan with 3 inputs (table/values/offsets) + 1 output.
 (def- emb-plan-lines ((v i64) (b i64) (d i64)) -> (list str)
   (list (cat "EMBEDDING_BAG p:0 p:1 p:2 none " (str v) " " (str b) " " (str d) " 0")))
@@ -283,10 +268,6 @@
 (def- list-append ((a (list any)) (b (list any))) -> (list any)
   (if (null a) b (cons (car a) (list-append (cdr a) b))))
 
-;; Absolute value of an f64.
-(def- abs-f64 ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Returns true iff every pair of elements in a/b differs by at most tol.
 (def- lists-close ((a (list f64)) (b (list f64)) (tol f64)) -> bool
   (cond
@@ -309,22 +290,10 @@
   (let (((fv !f32-vec) (f32-vec-make (length xs) 0.0)))
     (expect-ok "upload-f32-list" (rt/rt-upload-f32 sess (fill-f32! fv 0 xs)))))
 
-;; Writes xs into the unique f32-vec in place starting at index i.
-(def- fill-f32! ((fv !f32-vec) (i i64) (xs (list f64))) -> !f32-vec
-  (if (null xs) fv
-    (let (((fv1 !f32-vec) (put fv i (car xs))))
-      (fill-f32! fv1 (fx+ i 1) (cdr xs)))))
-
 ;; Uploads list of ints as an i64 GPU buffer; returns handle.
 (def- upload-i64-list ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
   (let (((iv !i64-vec) (i64-vec-make (length xs) 0)))
     (expect-ok "upload-i64-list" (rt/rt-upload-i64 sess (fill-i64! iv 0 xs)))))
-
-;; Writes xs into the unique i64-vec in place starting at index i.
-(def- fill-i64! ((iv !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
-  (if (null xs) iv
-    (let (((iv1 !i64-vec) (put iv i (car xs))))
-      (fill-i64! iv1 (fx+ i 1) (cdr xs)))))
 
 ;; Runs the CUDA EMBEDDING_BAG eager OP and verifies the result matches CPU < 1e-5.
 (def- cuda-emb-eager! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
@@ -1508,13 +1477,6 @@
          (_su (expect-ok "g4 stop cuda" (rt/rt-stop cuda))))
     (print "[M10] Gate 4 ptx_interp + mock-CUDA == CPU bit-exact PASS (bucketize, argsort, adagrad, embedding_bag)")
     t))
-
-;; Returns the value following flag in argv, or "" when absent.
-(def- arg-after ((argv (list str)) (flag str)) -> str
-  (cond
-    ((or (null argv) (null (cdr argv))) "")
-    ((equal (car argv) flag) (car (cdr argv)))
-    (t (arg-after (cdr argv) flag))))
 
 ;; Resolves the daemon under test: `--rt <bin>` when given, else one built from this tree's
 ;; ext/ml sources (never a stale prebuilt binary that may predate PLAN_INFO or the plan kernels).

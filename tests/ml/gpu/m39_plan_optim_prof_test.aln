@@ -37,6 +37,7 @@
 (import ml.ptx_emit :as ptx)
 (import ml.simt_sim :as sim)
 (import ml.ptx_interp :as pi)
+(import ml_gpu_test_helpers :only (det-f32))
 
 ;; ---------------------------------------------------------------------------
 ;; Common assertions, deterministic vectors, and Mock-CUDA launcher helpers
@@ -84,21 +85,9 @@
 (def- finite-p ((x f64)) -> bool
   (and (f64= x x) (f64= (f64- x x) 0.0)))
 
-;; Builds a deterministic f32-vec of length n with values in [-scale, +scale].
-(def- det-f32-lp ((i i64) (n i64) (st i64) (sc f64) (v !f32-vec)) -> f32-vec
-  (if (fx>= i n)
-    v
-    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
-           (u (f64- (f64/ (f64 (fxand (fxshr nx 8) 65535)) 32768.0) 1.0)))
-      (det-f32-lp (fx+ i 1) n nx sc (f32-vec-set v i (f64* u sc))))))
-
 ;; Creates a zero-filled immutable f32-vec of length n.
 (def- zeros-f32 ((n i64)) -> f32-vec
   (f32-vec-make n 0.0))
-
-;; Creates a deterministic f32-vec of length n seeded by seed.
-(def- det-f32 ((n i64) (seed i64) (sc f64)) -> f32-vec
-  (det-f32-lp 0 n seed sc (f32-vec-make n 0.0)))
 
 ;; Builds a sequential f32-vec [base, base+1, ..., base+n-1].
 (def- seq-f32-lp ((i i64) (n i64) (base f64) (v !f32-vec)) -> f32-vec

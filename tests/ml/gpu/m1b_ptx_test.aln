@@ -16,84 +16,20 @@
 (import ml.ptx_emit_sm80 :as sm80)
 (import ptx_emit_sm90a :as sm90a)
 (import ml.ptx_interp :as pi)
+(import ml_gpu_gir_helpers :only (parse-and-verify))
+(import ml_gpu_numeric_helpers :only (allclose-loop json-u32-vec-to-f32-list-loop))
+(import ml_gpu_ptx_helpers :only (emit-and-check-ptx emit-pair-spec))
+(import ml_gpu_test_helpers :only (assert-contains assert-err assert-ok assert-true div-ceil-pos get-out-buf json-f64-vec-to-list-loop list-to-pvec pvec-fill-n pvec-to-list-all run-nvdisasm-one))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion, fixture decoding, and bit-for-bit parity helpers
 ;; ---------------------------------------------------------------------------
-
-;; Assert that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Assert that expected equals actual structurally, raising a formatted error otherwise.
 (def assert-eq (name expected actual)
   (if (equal expected actual)
     t
     (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
-
-;; Assert that result pair res is (ok . val) and return val.
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
-
-;; Assert that result pair res is (err . msg) and return msg.
-(def assert-err (name res)
-  (if (and (pairp res) (eq (car res) 'err))
-    (cdr res)
-    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
-
-;; Assert that haystack string contains needle substring.
-(def assert-contains (name haystack needle)
-  (if (and (stringp haystack) (strx/contains haystack needle))
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected substring \"" needle "\" not found"))))
-
-;; Parse a quoted Alien-S-GPU kernel AST and run static verification, returning the verified GirKernel.
-(def parse-and-verify (name ast)
-  (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
-         (k1 (assert-ok (cat name " verify") (gv/verify-kernel k0))))
-    k1))
-
-;; Emit PTX for target ('sm_80 or 'sm_90), verify header directives and ptx-parse, and return the PTX string.
-(def emit-and-check-ptx (name k target)
-  (let* ((ptx (assert-ok (cat name " emit-ptx " (str target)) (pe/emit-ptx k target)))
-         (ver-str (if (eq target 'sm_80) ".version 7.0" ".version 7.8"))
-         (tgt-str (if (eq target 'sm_80) ".target sm_80" ".target sm_90")))
-    (assert-contains (cat name " header version") ptx ver-str)
-    (assert-contains (cat name " header target") ptx tgt-str)
-    (assert-ok (cat name " ptx-parse " (str target)) (pi/ptx-parse ptx))
-    ptx))
-
-;; Emit PTX for both sm_80 and sm_90, verify headers and ptx-parse, and return a (ident ptx-80 ptx-90) spec.
-(def emit-pair-spec (name k)
-  (let* ((p80 (emit-and-check-ptx name k 'sm_80))
-         (p90 (emit-and-check-ptx name k 'sm_90)))
-    (list (pe/ptx-ident name) p80 p90)))
-
-;; Fill a persistent vector with n copies of val.
-(def pvec-fill-n (n val pv)
-  (if (fx<= n 0)
-    pv
-    (pvec-fill-n (fx- n 1) val (pvec-push pv val))))
-
-;; Convert a list into a persistent vector.
-(def list-to-pvec (xs pv)
-  (if (null xs)
-    pv
-    (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
-
-;; Convert a persistent vector into a list in index order.
-(def pvec-to-list-rev (pv i acc)
-  (if (fx< i 0)
-    acc
-    (pvec-to-list-rev pv (fx- i 1) (cons (pvec-ref pv i) acc))))
-
-;; Convert a persistent vector to a list.
-(def pvec-to-list-all (pv)
-  (pvec-to-list-rev pv (fx- (pvec-len pv) 1) nil))
 
 ;; Allocate an f64 SimBuf of length n filled with val.
 (def buf-f64-make (n val)
@@ -170,47 +106,13 @@
     ys
     (cons (car xs) (list-concat (cdr xs) ys))))
 
-;; Compute positive integer ceiling division ceil(a / b) for grid dimension calculation.
-(def div-ceil-pos (a b)
-  (fx/ (fx+ a (fx- b 1)) b))
-
-;; Convert a JSON vector of u32 bit patterns into a list of f32-rounded f64 values.
-(def json-u32-vec-to-f32-list-loop (v i n acc)
-  (if (fx>= i n)
-    (reverse acc)
-    (json-u32-vec-to-f32-list-loop v (fx+ i 1) n (cons (bc/bits-to-f32 (at v i)) acc))))
-
 ;; Decode a JSON array of IEEE-754 f32 u32 bit integers into a list of f64 values.
 (def json-u32-vec-to-f32-list (v)
   (json-u32-vec-to-f32-list-loop v 0 (len v) nil))
 
-;; Convert a JSON vector of numbers into a list of f64 values.
-(def json-f64-vec-to-list-loop (v i n acc)
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((raw (at v i))
-           (fv (if (f64p raw) raw (f64 raw))))
-      (json-f64-vec-to-list-loop v (fx+ i 1) n (cons fv acc)))))
-
 ;; Decode a JSON array of floats or integers into a list of f64 values.
 (def json-f64-vec-to-list (v)
   (json-f64-vec-to-list-loop v 0 (len v) nil))
-
-;; Walk expected and actual f64 lists in lockstep, asserting |a - e| <= atol + rtol * |e| at each index.
-(def allclose-loop (name exp-xs act-xs i rtol atol)
-  (if (null exp-xs)
-    t
-    (let* ((e (car exp-xs))
-           (a (car act-xs))
-           (diff (num/f64-abs (f64- a e)))
-           (tol (f64+ atol (f64* rtol (num/f64-abs e)))))
-      (if (and (num/f64-finite-p e) (num/f64-finite-p a) (num/f64-le diff tol))
-        (allclose-loop name (cdr exp-xs) (cdr act-xs) (fx+ i 1) rtol atol)
-        (error (cat "ALLCLOSE FAILED in " name " at idx " (str i)
-                    ": expected=" (f64->str e)
-                    " actual=" (f64->str a)
-                    " diff=" (f64->str diff)
-                    " tol=" (f64->str tol)))))))
 
 ;; Assert that two f64 lists have equal length and satisfy elementwise allclose tolerances.
 (def assert-allclose (name exp-xs act-xs rtol atol)
@@ -263,12 +165,6 @@
 (def assert-i64-list-eq (name sim-xs ptx-xs)
   (assert-eq (cat name " i64 len") (len sim-xs) (len ptx-xs))
   (assert-i64-list-eq-loop name sim-xs ptx-xs 0))
-
-;; Extract a named output buffer from a launch out-bufs-map, failing if missing.
-(def get-out-buf (name out-map param-name)
-  (let ((b (map-get-or out-map param-name nil)))
-    (assert-true (cat name " has out buf " param-name) (not (null b)))
-    b))
 
 ;; Run sim-launch and ptx-launch-for-kernel (sm_80 and sm_90), checking err-flag == 0, bit-for-bit parity, and allclose.
 (def check-golden-parity (key k ptx-80 ptx-90 grid args out-param exp-out rtol atol)
@@ -1590,16 +1486,6 @@
     (progn
       (print (cat "[SKIP] ptxas (" label ") not found: " (if (stringp ptxas-bin) ptxas-bin "<nil>")))
       nil)))
-
-;; Disassemble one cubin with nvdisasm, asserting rc == 0 and returning the SASS stdout string.
-(def run-nvdisasm-one (nvdisasm-bin name cubin-path) !exec
-  (let* ((res (sh/exec-cmd (list nvdisasm-bin cubin-path) ""))
-         (rc (at res 0))
-         (out-s (at res 1))
-         (err-s (at res 2)))
-    (if (not (fx= rc 0))
-      (error (cat "nvdisasm FAILED for " name " (rc=" (str rc) "):\n" out-s "\n" err-s))
-      out-s)))
 
 ;; Verify nvdisasm SASS for tiled_matmul_f32 and reduce_sum_f32 contains FFMA, LDG, LDS, BAR, and SHFL.
 (def run-nvdisasm-suite (nvdisasm-bin label cubin-map) (!io !fs-ro !exec)

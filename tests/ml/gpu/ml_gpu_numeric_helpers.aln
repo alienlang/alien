@@ -1,0 +1,38 @@
+;;; ML gpu tests: numeric reference helpers.
+
+(module ml_gpu_numeric_helpers
+  (export
+    allclose-loop gen-f32-loop json-u32-vec-to-f32-list-loop)
+
+  (import ml.bin_codec :as bc)
+  (import ml.num :as num)
+
+  ;; Walk expected and actual f64 lists in lockstep, asserting |a - e| <= atol + rtol * |e| at each index.
+  (def allclose-loop (name exp-xs act-xs i rtol atol)
+    (if (null exp-xs)
+      t
+      (let* ((e (car exp-xs))
+             (a (car act-xs))
+             (diff (num/f64-abs (f64- a e)))
+             (tol (f64+ atol (f64* rtol (num/f64-abs e)))))
+        (if (and (num/f64-finite-p e) (num/f64-finite-p a) (num/f64-le diff tol))
+          (allclose-loop name (cdr exp-xs) (cdr act-xs) (fx+ i 1) rtol atol)
+          (error (cat "ALLCLOSE FAILED in " name " at idx " (str i)
+                      ": expected=" (f64->str e)
+                      " actual=" (f64->str a)
+                      " diff=" (f64->str diff)
+                      " tol=" (f64->str tol)))))))
+
+  ;; Deterministic pseudo-random f32 list of length n in [-scale, scale].
+  (def gen-f32-loop ((n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0)
+      (reverse acc)
+      (let* ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+             (u (f64- (f64* 2.0 (f64/ (f64 (fxmod ns 10007)) 10007.0)) 1.0)))
+        (gen-f32-loop (fx- n 1) ns scale (cons (num/f32-round (f64* u scale)) acc)))))
+
+  ;; Convert a JSON vector of u32 bit patterns into a list of f32-rounded f64 values.
+  (def json-u32-vec-to-f32-list-loop (v i n acc)
+    (if (fx>= i n)
+      (reverse acc)
+      (json-u32-vec-to-f32-list-loop v (fx+ i 1) n (cons (bc/bits-to-f32 (at v i)) acc)))))

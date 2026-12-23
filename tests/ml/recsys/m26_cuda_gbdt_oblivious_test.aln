@@ -17,9 +17,7 @@
 (import ml.gbdt :as gbdt)
 (import ml.cuda_gbdt_oblivious :as cg)
 (import ml.cuda_moe_route_fused :as mr)
-
-(def- unwrap ((lbl str) (r any)) -> any
-  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+(import ml_recsys_test_helpers :only (unwrap))
 
 (def- assert-true ((msg str) (ok bool)) -> i64
   (if ok 0 (error (cat "ASSERT_FAIL: " msg))))

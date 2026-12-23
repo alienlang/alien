@@ -24,6 +24,7 @@
 (import ml.qwen3_serve :as q3)
 (import ml.recsys_sharded_4gpu :as rs4)
 (import ml.ep8_moe_train :as ep8)
+(import ml_llm_test_helpers :only (after-dd int-or))
 
 ;; Unwraps (ok . v) or aborts with context.
 (def must ((label str) (r (pair sym any))) -> any !io
@@ -32,10 +33,6 @@
 ;; Asserts cond-val is truthy and prints PASS.
 (def check! ((label str) (cond-val bool)) -> bool !io
   (if cond-val (progn (print (cat "[PASS] " label)) t) (error (cat "ASSERTION FAILED: " label))))
-
-;; Arguments following "--" in argv.
-(def after-dd ((xs (list str))) -> (list str)
-  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
 
 ;; Value following flag in args, or fallback.
 (def cli-get ((args (list str)) (flag str) (dflt str)) -> str
@@ -46,10 +43,6 @@
 ;; True when flag is present in args.
 (def cli-has ((args (list str)) (flag str)) -> bool
   (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
-
-;; Parses integer or returns fallback.
-(def int-or ((x str) (dflt i64)) -> i64
-  (let ((v (s/parse-int-strict x))) (if (null v) dflt v)))
 
 ;; Absolute value of f64.
 (def f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))

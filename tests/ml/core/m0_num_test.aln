@@ -7,16 +7,11 @@
 (import ml.bin_codec :as bc)
 (import ml.math_pure :as mp)
 (import ml.philox :as ph)
+(import ml_core_test_helpers :only (assert-true))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
 ;; ---------------------------------------------------------------------------
-
-;; Assert that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Assert that cond-val is false/nil, raising a descriptive error otherwise.
 (def assert-false (name cond-val)
