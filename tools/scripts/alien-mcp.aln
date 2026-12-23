@@ -1,0 +1,1902 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/alien-mcp.aln -- Zero-dependency Alien MCP server (JSON-RPC 2.0 over stdio)
+;;;
+;;; Token-saving 2-tool surface over Alien's compiler and verification toolchain:
+;;;   alien_search   discover supported compiler/toolchain operations and compact schemas
+;;;   alien_execute  run one operation by name with structured JSON args (argv-only, no shell)
+;;;
+;;; Reuses lib/jtools/jsonrpc.aln (strict RFC 8259 duplicate-key rejection, error codes) and enforces
+;;; canonical path containment (repository root plus optional absolute ALIEN_MCP_ALLOWED_ROOTS),
+;;; build-output protection (blocks repo root files, .git/, .githooks/, .github/, build/, tools/,
+;;; src/, lib/, tests/, ext/, bench/, docs/, examples/, discovered tool binaries, and existing
+;;; executables), strict non-nullable JSON typing, safe-exe-p checks, bounded subprocess output
+;;; capture, and vetted Lean 4 discovery. Effectful execution (`run` and `mutate`) is disabled by
+;;; default and requires ALIEN_MCP_ALLOW_RUN=1 in a trusted local environment.
+;;; Note: alien-run gives interpreted scripts an empty stdin and buffers stdout; MCP clients
+;;; should invoke the compiled binary printed by:
+;;;   build/alien-run --build-only tools/scripts/alien-mcp.aln
+;;;
+;;; CLI modes:
+;;;   alien-mcp.aln [--stdio]               serve MCP over newline-delimited JSON-RPC stdio
+;;;   alien-mcp.aln --search [QUERY]        print compact catalog matches as JSON
+;;;   alien-mcp.aln --execute OP JSON_ARGS  run one operation once and print JSON result
+;;;   alien-mcp.aln --self-test             run pure, security, compiler, and Lean checks
+;;;   alien-mcp.aln --help                  show usage and exit 0
+
+(import json :as json)
+(import jtools.jsonrpc :as rpc)
+(import path :as path)
+(import sh :as sh)
+(import str :as s)
+
+;; Discovered Alien binaries, repository/library paths, allowed roots, vetted Lean 4 binary, and opt-in flags.
+(struct Env (alien str) (fmt str) (run-bin str) (irv str) (opt-bin str) (tv-bin str)
+            (repo str) (lib str) (lean str) (self-exe str) (roots (list str)) (allow-run bool))
+
+;; Static descriptor of one compiler or toolchain operation exposed through alien_execute.
+(struct OpSpec (name str) (cat str) (summary str) (args-json str) (cli str) (needs str))
+
+;; Upper bound on captured stdout or stderr returned inside one MCP response (64 KiB).
+(def- max-output-bytes () -> i64 65536)
+
+;; Server identity reported during MCP initialize.
+(def- mcp-server-name () -> str "alien-mcp")
+
+;; Semantic version reported during MCP initialize.
+(def- mcp-server-version () -> str "0.1.0")
+
+;; Default MCP protocol version negotiated when the client omits or sends an unsupported version.
+(def- mcp-default-proto () -> str "2025-06-18")
+
+;; Explicit allowlist of MCP protocol versions supported by this server.
+(def- mcp-supported-protos () -> (list str)
+  (list "2025-06-18" "2025-03-26" "2024-11-05"))
+
+;; Upper bound on bytes handled from one JSON request line (8 MiB, strictly below read-line's 16 MiB cap).
+(def- max-line-bytes () -> i64 8388608)
+
+;; Static fallback JSON-RPC internal error frame if frame encoding itself fails.
+(def- static-internal-err () -> str
+  "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal encoding error\"}}")
+
+;; ---------------------------------------------------------------------------
+;; Pure String, UTF-8 & Collection Helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns true when needle occurs anywhere inside hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Lowercases ASCII uppercase letters in text for case-insensitive catalog search.
+(def- ascii-lower ((text str)) -> str
+  (ascii-lower-loop text 0 (len text) (strbuf-new (len text))))
+
+;; Tail-recursive ASCII lowercasing loop into a linear !strbuf.
+(def- ascii-lower-loop ((text str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte text i))
+           (lb (if (and (>= b 65) (<= b 90)) (+ b 32) b)))
+      (ascii-lower-loop text (+ i 1) n (strbuf-push-byte! sb lb)))))
+
+;; Checks whether text contains any NUL byte using the vectorized byte scanner.
+(def- has-nul-p ((text str)) -> bool
+  (>= (bytes-find-byte text 0 0) 0))
+
+;; True when text is safe to pass as a non-flag argv token (non-empty, no leading '-', no NUL).
+(def- safe-arg-p ((text str)) -> bool
+  (and (> (len text) 0) (not (= (byte text 0) 45)) (not (has-nul-p text))))
+
+;; Steps backward past trailing UTF-8 continuation bytes so truncation never splits a code point.
+(def- utf8-safe-cut ((text str) (pos i64)) -> i64
+  (cond
+    ((<= pos 0) 0)
+    ((and (< pos (len text)) (= (fxand (byte text pos) 192) 128))
+     (utf8-safe-cut text (- pos 1)))
+    (t pos)))
+
+;; Caps text at max-output-bytes (including truncation notice) on a UTF-8 boundary, returning (text . truncated?).
+(def- cap-output ((text str)) -> (pair str bool)
+  (let ((lim (max-output-bytes)))
+    (if (<= (len text) lim)
+      (cons text nil)
+      (let* ((note "\n... [output truncated at 64 KiB]")
+             (budget (- lim (len note)))
+             (cut (utf8-safe-cut text (if (> budget 0) budget 0))))
+        (cons (cat (sub text 0 cut) note) t)))))
+
+;; True when needle equals any element of xs.
+(def- in-list-p ((needle str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal needle (car xs)) t)
+    (t (in-list-p needle (cdr xs)))))
+
+;; Checks that every string in xs belongs to allow.
+(def- all-in-list-p ((xs (list str)) (allow (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((in-list-p (car xs) allow) (all-in-list-p (cdr xs) allow))
+    (t nil)))
+
+;; Checks that every string in xs passes safe-arg-p.
+(def- all-safe-args-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((safe-arg-p (car xs)) (all-safe-args-p (cdr xs)))
+    (t nil)))
+
+;; Checks that no string in xs contains a NUL byte.
+(def- all-no-nul-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (has-nul-p (car xs))) (all-no-nul-p (cdr xs)))
+    (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; Strict JSON Field Readers (Zero Silent Type Coercion, Reject Explicit Null)
+;; ---------------------------------------------------------------------------
+
+;; Reads an optional non-nullable string field; returns (t . str) or (nil . error-msg).
+(def- opt-str ((m any) (k str) (default str)) -> (pair bool str)
+  (if (or (not (mapp m)) (not (has m k)))
+    (cons t default)
+    (let ((v (get m k)))
+      (cond
+        ((json/json-null-p v) (cons nil (cat "field '" k "' cannot be null")))
+        ((stringp v) (cons t (str v)))
+        (t (cons nil (cat "field '" k "' must be a string")))))))
+
+;; Reads an optional non-nullable boolean field; returns (ok . (present . value)).
+(def- opt-bool ((m any) (k str)) -> (pair bool (pair bool bool))
+  (if (or (not (mapp m)) (not (has m k)))
+    (cons t (cons nil nil))
+    (let ((v (get m k)))
+      (cond
+        ((json/json-true-p v) (cons t (cons t t)))
+        ((json/json-false-p v) (cons t (cons t nil)))
+        (t (cons nil (cons nil nil)))))))
+
+;; Unwraps opt-bool result into (ok . value), rejecting explicit null or non-boolean values.
+(def- opt-bool-val ((m any) (k str) (default bool)) -> (pair bool any)
+  (let ((r (opt-bool m k)))
+    (cond
+      ((null (car r))
+       (if (and (mapp m) (has m k) (json/json-null-p (get m k)))
+         (cons nil (cat "field '" k "' cannot be null"))
+         (cons nil (cat "field '" k "' must be a boolean"))))
+      ((car (cdr r)) (cons t (cdr (cdr r))))
+      (t (cons t default)))))
+
+;; Reads an optional non-nullable fixnum integer field; returns (t . i64) or (nil . error-msg).
+(def- opt-i64 ((m any) (k str) (default i64)) -> (pair bool any)
+  (if (or (not (mapp m)) (not (has m k)))
+    (cons t default)
+    (let ((v (get m k)))
+      (cond
+        ((json/json-null-p v) (cons nil (cat "field '" k "' cannot be null")))
+        ((fixnump v) (cons t (int v)))
+        (t (cons nil (cat "field '" k "' must be a fixnum integer")))))))
+
+;; Converts an optional non-nullable JSON array of strings into a list, rejecting null or non-strings.
+(def- opt-str-list ((m any) (k str)) -> (pair bool any)
+  (if (or (not (mapp m)) (not (has m k)))
+    (cons t nil)
+    (let ((v (get m k)))
+      (cond
+        ((json/json-null-p v) (cons nil (cat "field '" k "' cannot be null")))
+        ((vecp v) (vec-to-str-list v 0 (len v) k nil))
+        (t (cons nil (cat "field '" k "' must be an array of strings")))))))
+
+;; Tail-recursive string validation across a JSON array vector.
+(def- vec-to-str-list ((v any) (i i64) (n i64) (k str) (acc (list str))) -> (pair bool any)
+  (if (>= i n)
+    (cons t (reverse acc))
+    (let ((el (at v i)))
+      (if (stringp el)
+        (vec-to-str-list v (+ i 1) n k (cons (str el) acc))
+        (cons nil (cat "field '" k "' elements must be strings"))))))
+
+;; ---------------------------------------------------------------------------
+;; Pure Domain Validators
+;; ---------------------------------------------------------------------------
+
+;; Validates comma-separated --caps tokens matching CLI grammar (case-insensitive; none/all/* standalone only).
+(def- valid-caps-p ((caps str)) -> bool
+  (if (= (len caps) 0)
+    t
+    (let ((toks (s/split-char (ascii-lower caps) ",")))
+      (cond
+        ((or (in-list-p "none" toks) (in-list-p "all" toks) (in-list-p "*" toks))
+         (= (len toks) 1))
+        (t
+         (all-in-list-p toks
+           (list "io" "fs-ro" "fs-rw" "fs" "net" "exec" "actors" "jit" "try" "ffi" "trace")))))))
+
+;; Validates comma-separated --opt-notes-pass tokens against the compiler's 8 optimization passes.
+(def- valid-passes-p ((passes str)) -> bool
+  (if (= (len passes) 0)
+    t
+    (all-in-list-p (s/split-char passes ",")
+      (list "sroa" "ipa" "licm" "loop_vec" "loop_slp" "bw" "pwf" "wide_simd"))))
+
+;; Validates compiler optimization level flag value.
+(def- valid-opt-p ((opt str)) -> bool
+  (in-list-p opt (list "0" "1" "2" "s")))
+
+;; Validates alien-render target syntax language name.
+(def- valid-lang-p ((lang str)) -> bool
+  (in-list-p lang (list "alien-h" "ts" "js" "py" "rust" "go" "cpp" "kotlin" "swift" "erlang" "compact")))
+
+;; Validates alien-ir-verify target architecture.
+(def- valid-arch-p ((arch str)) -> bool
+  (in-list-p arch (list "x86-64" "aarch64")))
+
+;; Validates comma-separated string tokens against safe-arg-p.
+(def- valid-csv-safe-p ((csv str)) -> bool
+  (if (= (len csv) 0) t (all-safe-args-p (s/split-char csv ","))))
+
+;; Validates target triple characters (ASCII alnum, '-', '_') with no leading '-'.
+(def- valid-target-p ((tgt str)) -> bool
+  (and (safe-arg-p tgt) (<= (len tgt) 64) (target-chars-p tgt 0 (len tgt))))
+
+;; True when target triple selects a Wasm32 target (requires --out-obj under --verify-compile).
+(def- wasm-target-p ((tgt str)) -> bool
+  (s/starts-with tgt "wasm32"))
+
+;; Tail-recursive ASCII allowlist scan for target triples.
+(def- target-chars-p ((tstr str) (i i64) (n i64)) -> bool
+  (if (>= i n)
+    t
+    (let ((b (byte tstr i)))
+      (if (or (and (>= b 97) (<= b 122))
+              (and (>= b 65) (<= b 90))
+              (and (>= b 48) (<= b 57))
+              (= b 45)
+              (= b 95))
+        (target-chars-p tstr (+ i 1) n)
+        nil))))
+
+;; ---------------------------------------------------------------------------
+;; Pure Operation Catalog (19 Compiler & Toolchain Ops Behind 2 MCP Tools)
+;; ---------------------------------------------------------------------------
+
+;; Returns the full static catalog of Alien compiler and toolchain operations.
+(def- op-catalog () -> (list OpSpec)
+  (list
+    (make-OpSpec "status" "core" "Inspect repo paths, built binaries, daemon status, and Lean availability."
+      "{}" "alien --daemon-status --json" "alien")
+    (make-OpSpec "check" "check" "Static type, uniqueness, and capability check with zero emitted binary."
+      "{\"file_path\":\"str?\",\"code\":\"str?\",\"strict_types\":\"bool? (default true)\",\"no_typecheck\":\"bool=false\",\"caps\":\"str=none\",\"timeout\":\"int=90\"}"
+      "alien --check-only --json" "alien")
+    (make-OpSpec "compile" "build" "Compile .aln to ELF64 (--out-elf) or object/Wasm32 (--out-obj)."
+      "{\"file_path\":\"str?\",\"code\":\"str?\",\"out\":\"str\",\"out_kind\":\"elf|obj\",\"opt\":\"0|1|2|s\",\"target\":\"str?\",\"strict_types\":\"bool=true\",\"caps\":\"str?\",\"acr\":\"bool=false\",\"verify_ir\":\"bool=false\",\"verify_compile\":\"bool=false\",\"timeout\":\"int=90\"}"
+      "alien -O<opt> --json" "alien")
+    (make-OpSpec "run" "exec" "Run an .aln script via alien-run (opt-in: set ALIEN_MCP_ALLOW_RUN=1 in trusted local envs)."
+      "{\"file_path\":\"str\",\"args\":\"str[]?\",\"timeout\":\"int=90\"}"
+      "alien-run --lib-dir lib -- <file>" "alien-run")
+    (make-OpSpec "eval_fast" "exec" "Evaluate code snippet in warm AF_UNIX daemon W^X sandbox."
+      "{\"code\":\"str\",\"run_fn\":\"str=main\",\"strict_types\":\"bool=false\",\"no_typecheck\":\"bool=false\",\"daemon_dir\":\"str?\",\"timeout\":\"int=90\"}"
+      "alien --eval-fast <code> --run <fn>" "alien")
+    (make-OpSpec "opt_notes" "perf" "Structured -O2 optimization-bailout diagnostics across 8 passes."
+      "{\"file_path\":\"str?\",\"code\":\"str?\",\"fn\":\"str[]?\",\"pass\":\"str?\",\"fail_on_fallback\":\"bool=false\",\"timeout\":\"int=90\"}"
+      "alien -O2 --check-only --opt-notes --json" "alien")
+    (make-OpSpec "opt_egraph" "perf" "Run proof-carrying E-Graph AST optimizer (alien-opt) before check."
+      "{\"file_path\":\"str?\",\"code\":\"str?\",\"opt_laws\":\"str?\",\"timeout\":\"int=90\"}"
+      "alien --opt --opt-bin <alien-opt> --check-only --json" "alien,alien-opt")
+    (make-OpSpec "verify_native" "verify" "Verify pure contracts and termination with zero-dep native kernel."
+      "{\"file_path\":\"str?\",\"code\":\"str?\",\"strict_types\":\"bool=true\",\"timeout\":\"int=90\"}"
+      "alien --verify-native" "alien")
+    (make-OpSpec "verify_lean" "verify" "Formally verify extracted contracts in Lean 4 kernel."
+      "{\"file_path\":\"str?\",\"code\":\"str?\",\"timeout\":\"int=180\"}"
+      "alien --verify" "alien,lean")
+    (make-OpSpec "verify_ir" "verify" "Verify AIR/MIR CFG, SSA, GC rooting, and optional constant-time rules."
+      "{\"file_path\":\"str?\",\"code\":\"str?\",\"arch\":\"x86-64|aarch64\",\"strict_unpriv\":\"bool=false\",\"ct_check_all\":\"bool=false\",\"timeout\":\"int=90\"}"
+      "alien-ir-verify --file <file>" "alien-ir-verify")
+    (make-OpSpec "verify_compile" "verify" "Per-compile Lean 4.36.0 Translation Validation for native ELF64 or Wasm32."
+      "{\"file_path\":\"str?\",\"code\":\"str?\",\"out\":\"str\",\"out_kind\":\"elf|obj\",\"target\":\"str?\",\"opt\":\"1|2\",\"strict_types\":\"bool=true\",\"tv_emit_cert\":\"str?\",\"timeout\":\"int=180\"}"
+      "alien --verify-compile --tv-lean <lean>" "alien,alien-tv,lean")
+    (make-OpSpec "render" "review" "Render .aln into alien-h, ts, js, py, rust, go, cpp, kotlin, swift, erlang, or compact."
+      "{\"lang\":\"str\",\"file_path\":\"str?\",\"code\":\"str?\",\"timeout\":\"int=90\"}"
+      "alien --render <lang>" "alien")
+    (make-OpSpec "fmt" "review" "Check canonical formatting or format in place via alien-fmt."
+      "{\"file_path\":\"str\",\"in_place\":\"bool=false\",\"timeout\":\"int=90\"}"
+      "alien-fmt --check|-i -- <file>" "alien-fmt")
+    (make-OpSpec "mutate" "verify" "Run Lean mutation testing in trusted local mode (opt-in ALIEN_MCP_ALLOW_RUN=1; Lean & transitive imports run with local user perms)."
+      "{\"manifest_path\":\"str\",\"jobs\":\"int=2\",\"only\":\"str?\",\"timeout\":\"int=180\"}"
+      "alien-run tools/scripts/check_mutations.aln --manifest <m> --lean <lean> --json" "alien-run,lean")
+    (make-OpSpec "prop" "verify" "Run stdlib shrinking property tester (tools/scripts/alien-prop.aln --json)."
+      "{\"suite\":\"str[]?\",\"prop\":\"str?\",\"seed\":\"int?\",\"trials\":\"int?\",\"list\":\"bool=false\",\"self_test\":\"bool=false\",\"timeout\":\"int=90\"}"
+      "alien-run tools/scripts/alien-prop.aln --json" "alien-run")
+    (make-OpSpec "lsp_index" "review" "Return symbol index and compiler diagnostics JSON via alien-lsp."
+      "{\"file_path\":\"str\",\"timeout\":\"int=90\"}"
+      "alien-run tools/scripts/alien-lsp.aln --oneshot-index <file>" "alien-run")
+    (make-OpSpec "daemon_start" "daemon" "Start persistent background AF_UNIX compile daemon."
+      "{\"daemon_dir\":\"str?\",\"timeout\":\"int=90\"}"
+      "alien --daemon-start" "alien")
+    (make-OpSpec "daemon_stop" "daemon" "Stop persistent background AF_UNIX compile daemon."
+      "{\"daemon_dir\":\"str?\",\"timeout\":\"int=90\"}"
+      "alien --daemon-stop" "alien")
+    (make-OpSpec "daemon_status" "daemon" "Report warm AF_UNIX compile daemon status."
+      "{\"daemon_dir\":\"str?\",\"timeout\":\"int=90\"}"
+      "alien --daemon-status --json" "alien")))
+
+;; Finds an OpSpec by exact name, returning nil when unknown.
+(def- find-op ((name str) (ops (list OpSpec))) -> (? OpSpec)
+  (cond
+    ((null ops) nil)
+    ((equal name (OpSpec-name (car ops))) (car ops))
+    (t (find-op name (cdr ops)))))
+
+;; Filters catalog specs matching optional lowercase query and category tokens.
+(def- search-ops ((query str) (category str)) -> (list OpSpec)
+  (filter-ops (op-catalog) (ascii-lower (s/trim query)) (ascii-lower (s/trim category)) nil))
+
+;; Tail-recursive catalog matcher across name, category, summary, and CLI fields.
+(def- filter-ops ((ops (list OpSpec)) (q str) (c str) (acc (list OpSpec))) -> (list OpSpec)
+  (if (null ops)
+    (reverse acc)
+    (let* ((op (car ops))
+           (cat-ok (or (= (len c) 0) (equal (ascii-lower (OpSpec-cat op)) c)))
+           (hay (ascii-lower (cat (OpSpec-name op) " " (OpSpec-cat op) " " (OpSpec-summary op) " " (OpSpec-cli op))))
+           (q-ok (or (= (len q) 0) (has-sub hay q))))
+      (filter-ops (cdr ops) q c (if (and cat-ok q-ok) (cons op acc) acc)))))
+
+;; Encodes one OpSpec as compact or verbose JSON string.
+(def- op-to-json ((op OpSpec) (verbose bool)) -> str
+  (if verbose
+    (cat "{\"op\":" (json/quote-str (OpSpec-name op))
+         ",\"cat\":" (json/quote-str (OpSpec-cat op))
+         ",\"summary\":" (json/quote-str (OpSpec-summary op))
+         ",\"args\":" (OpSpec-args-json op)
+         ",\"cli\":" (json/quote-str (OpSpec-cli op))
+         ",\"needs\":" (json/quote-str (OpSpec-needs op)) "}")
+    (cat "{\"op\":" (json/quote-str (OpSpec-name op))
+         ",\"cat\":" (json/quote-str (OpSpec-cat op))
+         ",\"summary\":" (json/quote-str (OpSpec-summary op)) "}")))
+
+;; Joins encoded JSON op strings into a JSON array body in O(n).
+(def- ops-json-array ((ops (list OpSpec)) (verbose bool) (sb !strbuf) (first bool)) -> str
+  (if (null ops)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (op-to-json (car ops) verbose))))
+      (ops-json-array (cdr ops) verbose sb2 nil))))
+
+;; Builds the compact JSON response body for alien_search.
+(def- build-search-json ((query str) (category str) (verbose bool)) -> str
+  (let* ((matches (search-ops query category))
+         ((sb0 !strbuf) (strbuf-push-byte! (strbuf-new 256) 91))
+         (arr (ops-json-array matches verbose sb0 t)))
+    (cat "{\"ok\":true,\"count\":" (str (len matches))
+         ",\"total\":" (str (len (op-catalog)))
+         ",\"verbose\":" (if verbose "true" "false")
+         ",\"ops\":" arr "}")))
+
+;; Returns the 2-tool MCP tools/list structured result map (alien_search + alien_execute only).
+(def- mcp-tools-map () -> any
+  (map "tools"
+       (vec
+         (map "name" "alien_search"
+              "description" "Search Alien compiler and toolchain ops (19 ops). Omit query for compact index; pass query for full arg schemas and CLI flags."
+              "inputSchema" (map "type" "object"
+                                 "properties" (map "query" (map "type" "string")
+                                                   "category" (map "type" "string")
+                                                   "verbose" (map "type" "boolean"))))
+         (map "name" "alien_execute"
+              "description" "Execute one Alien compiler or toolchain op discovered via alien_search. Argv-only, root-contained, and honest on missing optional tools."
+              "inputSchema" (map "type" "object"
+                                 "properties" (map "op" (map "type" "string")
+                                                   "args" (map "type" "object"))
+                                 "required" (vec "op"))))))
+
+;; Encodes a structured execution result JSON object with UTF-8-safe bounded stdout/stderr.
+(def- exec-json ((op str) (status str) (ok bool) (executed bool) (rc i64) (out str) (err str)) -> str
+  (let* ((co (cap-output out))
+         (ce (cap-output err))
+         (trunc (or (cdr co) (cdr ce))))
+    (cat "{\"ok\":" (if ok "true" "false")
+         ",\"op\":" (json/quote-str op)
+         ",\"status\":" (json/quote-str status)
+         ",\"executed\":" (if executed "true" "false")
+         ",\"exit_code\":" (str rc)
+         ",\"truncated\":" (if trunc "true" "false")
+         ",\"stdout\":" (json/quote-str (car co))
+         ",\"stderr\":" (json/quote-str (car ce)) "}")))
+
+;; Builds an MCP tools/call result map directly without re-parsing JSON text.
+(def- tool-reply-map ((payload str) (is-err bool)) -> any
+  (map "content" (vec (map "type" "text" "text" payload))
+       "isError" (if is-err 'json-true 'json-false)))
+
+;; Encodes a JSON-RPC result safely, falling back to an id-preserving -32603 frame on encode errors.
+(def- safe-encode-result ((id any) (result any)) -> str
+  (let ((r (rpc/try-encode-result id result)))
+    (if (car r)
+      (str (cdr r))
+      (safe-encode-error id (rpc/err-internal) "Internal encoding error"))))
+
+;; Encodes a JSON-RPC error safely, falling back to a static -32603 frame on encode errors.
+(def- safe-encode-error ((id any) (code i64) (msg str)) -> str
+  (let ((r (rpc/try-encode-error id code msg)))
+    (if (car r) (str (cdr r)) (static-internal-err))))
+
+;; ---------------------------------------------------------------------------
+;; Path Containment, Output Protection & Argv Builders
+;; ---------------------------------------------------------------------------
+
+;; True when candidate path equals root or sits strictly inside root/ directory prefix.
+(def- path-under-root-p ((cand str) (root str)) -> bool
+  (cond
+    ((or (= (len cand) 0) (= (len root) 0) (equal root "/")) nil)
+    ((equal cand root) t)
+    (t (s/starts-with cand (cat root "/")))))
+
+;; True when cand sits under any canonicalized root in roots.
+(def- path-in-roots-p ((cand str) (roots (list str))) -> bool
+  (cond
+    ((null roots) nil)
+    ((path-under-root-p cand (car roots)) t)
+    (t (path-in-roots-p cand (cdr roots)))))
+
+;; Normalizes an absolute lexical path in O(N) time by dropping empty and '.' segments while preserving leading '/'.
+(def- normalize-lex-path ((p str)) -> str
+  (let ((segs (filter-lex-segs (path/split-segments p) nil)))
+    (if (null segs) "/" (cat "/" (string-join segs "/")))))
+
+;; Drops empty and '.' segments from split path list.
+(def- filter-lex-segs ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((or (= (len (car xs)) 0) (equal (car xs) ".")) (filter-lex-segs (cdr xs) acc))
+    (t (filter-lex-segs (cdr xs) (cons (car xs) acc)))))
+
+;; Resolves p relative to repo if needed, rejecting empty/oversized (>4096 B) paths, NUL, leading '-', '..', and relative paths with no repo.
+(def- resolve-candidate ((env Env) (p str)) -> (pair bool str)
+  (cond
+    ((not (safe-arg-p p)) (cons nil "invalid path argument"))
+    ((> (len p) 4096) (cons nil "path exceeds 4096-byte limit"))
+    ((in-list-p ".." (path/split-segments p)) (cons nil "path traversal '..' is not allowed"))
+    ((= (byte p 0) 47) (cons t (normalize-lex-path p)))
+    ((= (len (Env-repo env)) 0) (cons nil "relative path requires a discovered repository root"))
+    (t (cons t (normalize-lex-path (sh/path-join (Env-repo env) p))))))
+
+;; True when dir is an existing searchable directory (prevents EACCES directories from hiding symlinks).
+(def- searchable-dir-p ((dir str)) -> bool (!fs-ro !exec !try)
+  (let ((st-r (xa-try (lambda () (sys-lstat dir)))))
+    (if (and (eq (at st-r 0) 'ok) (not (null (at st-r 1))) (= (fxand (nth 2 (at st-r 1)) 61440) 16384))
+      (let ((ex (xa-try (lambda () (sys-exec (list "test" "-x" dir) "")))))
+        (and (eq (at ex 0) 'ok) (= (car (at ex 1)) 0)))
+      nil)))
+
+;; Canonicalizes an existing path or peels genuinely non-existent trailing segments, failing closed on dangling/ELOOP/EACCES symlinks.
+(def- canonicalize-path ((p str) (depth i64)) -> str (!fs-ro !exec !try)
+  (if (or (= (len p) 0) (> depth 32))
+    ""
+    (let ((rp (xa-try (lambda () (sh/realpath p)))))
+      (if (and (eq (at rp 0) 'ok) (stringp (at rp 1)) (> (len (str (at rp 1))) 0))
+        (str (at rp 1))
+        (let ((st-r (xa-try (lambda () (sys-lstat p)))))
+          (if (or (not (eq (at st-r 0) 'ok)) (not (null (at st-r 1))))
+            ""
+            (let ((parent (sh/dirname p))
+                  (base (sh/basename p)))
+              (if (or (equal parent p) (= (len base) 0) (equal base ".") (equal base "..")
+                      (>= (len p) 1024) (> (len base) 255))
+                ""
+                (let ((cp (canonicalize-path parent (+ depth 1))))
+                  (if (or (= (len cp) 0) (not (searchable-dir-p cp)))
+                    ""
+                    (let* ((joined (sh/path-join cp base))
+                           (jst (xa-try (lambda () (sys-lstat joined)))))
+                      (if (and (eq (at jst 0) 'ok) (null (at jst 1))) joined ""))))))))))))
+
+;; Verifies p resolves inside env allowed roots.
+(def- check-path-allowed ((env Env) (p str)) -> (pair bool str) (!fs-ro !exec !try)
+  (let ((rc (resolve-candidate env p)))
+    (if (null (car rc))
+      rc
+      (let ((cand (canonicalize-path (cdr rc) 0)))
+        (cond
+          ((= (len cand) 0) (cons nil "cannot resolve path"))
+          ((not (path-in-roots-p cand (Env-roots env))) (cons nil "path is outside allowed roots"))
+          (t (cons t cand)))))))
+
+;; Case-insensitive version of path-under-root-p for case-insensitive filesystems (macOS/APFS).
+(def- path-under-root-ci-p ((cand str) (root str)) -> bool
+  (path-under-root-p (ascii-lower cand) (ascii-lower root)))
+
+;; True when any path segment in p matches a case-insensitive protected VCS/CI/IDE directory name.
+(def- has-vcs-segment-p ((p str)) -> bool
+  (let ((segs (path/split-segments (ascii-lower p))))
+    (or (in-list-p ".git" segs) (in-list-p ".githooks" segs)
+        (in-list-p ".github" segs) (in-list-p ".vscode" segs))))
+
+;; True when p sits under a top-level dot-prefixed directory inside repo (e.g. .git, .vscode, .build_cache).
+(def- top-dot-dir-under-repo-p ((p str) (repo str)) -> bool
+  (let ((lp (ascii-lower p))
+        (lr (ascii-lower repo)))
+    (and (> (len lr) 0)
+         (s/starts-with lp (cat lr "/"))
+         (> (len lp) (+ (len lr) 1))
+         (= (byte lp (+ (len lr) 1)) 46))))
+
+;; True when path p falls inside any protected repo subtree (checking both lexical and canonical subtree targets).
+(def- under-protected-dir-p ((p str) (repo str) (dirs (list str))) -> bool (!fs-ro !exec !try)
+  (if (null dirs)
+    nil
+    (let* ((lex (sh/path-join repo (car dirs)))
+           (can (canonicalize-path lex 0)))
+      (if (or (path-under-root-ci-p p lex) (and (> (len can) 0) (path-under-root-ci-p p can)))
+        t
+        (under-protected-dir-p p repo (cdr dirs))))))
+
+;; True when p equals any canonicalized discovered executable binary (case-insensitive).
+(def- matches-bin-p ((p str) (bins (list str))) -> bool (!fs-ro !exec !try)
+  (if (null bins)
+    nil
+    (let* ((b (car bins))
+           (cb (if (> (len b) 0) (canonicalize-path b 0) "")))
+      (if (and (> (len b) 0)
+               (or (equal (ascii-lower p) (ascii-lower b))
+                   (and (> (len cb) 0) (equal (ascii-lower p) (ascii-lower cb)))))
+        t
+        (matches-bin-p p (cdr bins))))))
+
+;; True when lexical or canonical path targets repo root, a root-level repo file, a protected subtree, or a tool binary.
+(def- protected-write-path-p ((env Env) (lex str) (cand str)) -> bool (!fs-ro !exec !try)
+  (let ((repo (Env-repo env))
+        (bins (list (Env-alien env) (Env-fmt env) (Env-run-bin env) (Env-irv env)
+                    (Env-opt-bin env) (Env-tv-bin env) (Env-lean env) (Env-self-exe env)))
+        (dirs (list ".git" ".githooks" ".github" ".vscode" ".build_cache"
+                    "build" "tools" "src" "lib" "tests" "ext" "bench" "docs" "examples" "skills")))
+    (or
+      (has-vcs-segment-p lex)
+      (has-vcs-segment-p cand)
+      (matches-bin-p lex bins)
+      (matches-bin-p cand bins)
+      (and (> (len repo) 0)
+           (or (equal (ascii-lower cand) (ascii-lower repo))
+               (equal (ascii-lower lex) (ascii-lower repo))
+               (equal (ascii-lower (sh/dirname cand)) (ascii-lower repo))
+               (equal (ascii-lower (sh/dirname lex)) (ascii-lower repo))
+               (top-dot-dir-under-repo-p lex repo)
+               (top-dot-dir-under-repo-p cand repo)
+               (under-protected-dir-p lex repo dirs)
+               (under-protected-dir-p cand repo dirs))))))
+
+;; True when an open DOS/PE file fd carries a valid e_lfanew pointer to an exact 4-byte "PE\0\0" header.
+(def- valid-pe-header-p ((fd i64) (hdr str)) -> bool (!fs !try)
+  (if (< (len hdr) 64)
+    nil
+    (let ((off (+ (byte hdr 60)
+                  (+ (* (byte hdr 61) 256)
+                     (+ (* (byte hdr 62) 65536) (* (byte hdr 63) 16777216))))))
+      (if (or (< off 64) (> off 4096))
+        nil
+        (let ((pr (xa-try (lambda () (fd-pread fd 4 off)))))
+          (and (eq (at pr 0) 'ok) (stringp (at pr 1)) (= (len (str (at pr 1))) 4)
+               (let ((sig (str (at pr 1))))
+                 (and (= (byte sig 0) 80) (= (byte sig 1) 69)
+                      (= (byte sig 2) 0) (= (byte sig 3) 0)))))))))
+
+;; True when regular file p has an unambiguous compiled-artifact header (ELF, Wasm, Mach-O 32/64, ar, or verified PE).
+(def- compiled-artifact-magic-p ((p str)) -> bool (!fs !try)
+  (let ((fd-r (xa-try (lambda () (fd-open p 448 0)))))
+    (if (or (not (eq (at fd-r 0) 'ok)) (< (int (at fd-r 1)) 0))
+      nil
+      (let* ((fd (int (at fd-r 1)))
+             (rd-r (xa-try (lambda () (fd-pread fd 64 0))))
+             (ok
+               (if (or (not (eq (at rd-r 0) 'ok)) (not (stringp (at rd-r 1))) (< (len (str (at rd-r 1))) 4))
+                 nil
+                 (let* ((v (str (at rd-r 1)))
+                        (n (len v))
+                        (b0 (byte v 0))
+                        (b1 (byte v 1))
+                        (b2 (byte v 2))
+                        (b3 (byte v 3)))
+                   (or (and (= b0 127) (= b1 69) (= b2 76) (= b3 70))
+                       (and (= b0 0) (= b1 97) (= b2 115) (= b3 109))
+                       (and (= b0 207) (= b1 250) (= b2 237) (= b3 254))
+                       (and (= b0 254) (= b1 237) (= b2 250) (= b3 207))
+                       (and (= b0 206) (= b1 250) (= b2 237) (= b3 254))
+                       (and (= b0 254) (= b1 237) (= b2 250) (= b3 206))
+                       (and (>= n 8) (= b0 33) (= b1 60) (= b2 97) (= b3 114)
+                            (= (byte v 4) 99) (= (byte v 5) 104) (= (byte v 6) 62) (= (byte v 7) 10))
+                       (and (= b0 77) (= b1 90) (valid-pe-header-p fd v))))))
+             (_cl (xa-try (lambda () (fd-close fd)))))
+        ok))))
+
+;; Validates an output file path for compile/verify_compile (creates new files or overwrites only compiled artifacts).
+(def- check-write-out-allowed ((env Env) (p str)) -> (pair bool str) (!fs !exec !try)
+  (let ((rc (resolve-candidate env p)))
+    (if (null (car rc))
+      rc
+      (let ((chk (check-path-allowed env p)))
+        (if (null (car chk))
+          chk
+          (let ((cand (cdr chk)))
+            (if (protected-write-path-p env (cdr rc) cand)
+              (cons nil "output path targets a protected repo directory, root file, or tool binary")
+              (let ((st-r (xa-try (lambda () (sys-lstat cand)))))
+                (cond
+                  ((not (eq (at st-r 0) 'ok)) (cons nil "cannot inspect output path"))
+                  ((null (at st-r 1)) (cons t cand))
+                  ((not (= (fxand (nth 2 (at st-r 1)) 61440) 32768))
+                   (cons nil "output path already exists as a non-regular file"))
+                  ((not (compiled-artifact-magic-p cand))
+                   (cons nil "refusing to overwrite existing non-compiled file"))
+                  (t (cons t cand)))))))))))
+
+;; Validates a fresh (non-existing) certificate output directory path for verify_compile --tv-emit-cert.
+(def- check-cert-dir-allowed ((env Env) (p str)) -> (pair bool str) (!fs-ro !exec !try)
+  (let ((rc (resolve-candidate env p)))
+    (if (null (car rc))
+      rc
+      (let ((chk (check-path-allowed env p)))
+        (if (null (car chk))
+          chk
+          (let ((cand (cdr chk)))
+            (if (protected-write-path-p env (cdr rc) cand)
+              (cons nil "certificate path targets a protected repo directory, root file, or tool binary")
+              (let ((st-r (xa-try (lambda () (sys-lstat cand)))))
+                (cond
+                  ((not (eq (at st-r 0) 'ok)) (cons nil "cannot inspect certificate path"))
+                  ((not (null (at st-r 1)))
+                   (cons nil "certificate path already exists (verify_compile requires a fresh directory)"))
+                  (t (cons t cand)))))))))))
+
+;; Validates daemon_dir for daemon_* and eval_fast (root-contained, non-protected, and directory if already present).
+(def- check-daemon-dir-allowed ((env Env) (p str)) -> (pair bool str) (!fs-ro !exec !try)
+  (let ((rc (resolve-candidate env p)))
+    (if (null (car rc))
+      rc
+      (let ((chk (check-path-allowed env p)))
+        (if (null (car chk))
+          chk
+          (let ((cand (cdr chk)))
+            (if (protected-write-path-p env (cdr rc) cand)
+              (cons nil "daemon_dir targets a protected repo directory or root path")
+              (let ((st-r (xa-try (lambda () (sys-lstat cand)))))
+                (cond
+                  ((not (eq (at st-r 0) 'ok)) (cons nil "cannot inspect daemon_dir"))
+                  ((null (at st-r 1)) (cons t cand))
+                  ((= (fxand (nth 2 (at st-r 1)) 61440) 16384) (cons t cand))
+                  (t (cons nil "daemon_dir exists and is not a directory")))))))))))
+
+;; Validates fmt --in-place targets: existing regular .aln/.al file outside .git/.githooks/.github/build.
+(def- check-fmt-inplace-allowed ((env Env) (raw-p str) (cand str)) -> (? str) (!fs-ro !exec !try)
+  (let* ((rc (resolve-candidate env raw-p))
+         (lex (if (car rc) (cdr rc) raw-p))
+         (lc (ascii-lower cand))
+         (repo (Env-repo env))
+         (vcs-dirs (list ".git" ".githooks" ".github" "build")))
+    (cond
+      ((or (has-vcs-segment-p lex) (has-vcs-segment-p cand)
+           (and (> (len repo) 0)
+                (or (under-protected-dir-p lex repo vcs-dirs) (under-protected-dir-p cand repo vcs-dirs))))
+       "fmt in_place refuses VCS or build paths")
+      ((and (not (s/ends-with lc ".aln")) (not (s/ends-with lc ".al")))
+       "fmt in_place requires a .aln or .al source file")
+      (t
+       (let ((st-r (xa-try (lambda () (sys-lstat cand)))))
+         (cond
+           ((or (not (eq (at st-r 0) 'ok)) (null (at st-r 1)))
+            "fmt in_place target does not exist")
+           ((not (= (fxand (nth 2 (at st-r 1)) 61440) 32768))
+            "fmt in_place target must be a regular file")
+           (t nil)))))))
+
+;; Appends flag and value to argv when val is non-empty.
+(def- add-opt-flag ((argv (list str)) (flag str) (val str)) -> (list str)
+  (if (> (len val) 0) (append argv (list flag val)) argv))
+
+;; Collects repeated (flag val) pairs in O(k) via reverse-cons before one append.
+(def- add-rep-flag ((argv (list str)) (flag str) (vals (list str))) -> (list str)
+  (append argv (rep-flag-loop flag vals nil)))
+
+;; Tail-recursive O(k) builder for repeated flag-value pairs.
+(def- rep-flag-loop ((flag str) (vals (list str)) (acc (list str))) -> (list str)
+  (if (null vals)
+    (reverse acc)
+    (rep-flag-loop flag (cdr vals) (cons (car vals) (cons flag acc)))))
+
+;; Appends --lib-dir <lib> when lib directory is configured.
+(def- with-lib ((argv (list str)) (env Env)) -> (list str)
+  (add-opt-flag argv "--lib-dir" (Env-lib env)))
+
+;; Builds argv for check op, rejecting conflicting strict_types + no_typecheck.
+(def- argv-check ((env Env) (args any) (src str)) -> (pair bool any)
+  (let ((cr (opt-str args "caps" "none"))
+        (nr (opt-bool-val args "no_typecheck" nil)))
+    (cond
+      ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+      ((null (car cr)) cr)
+      ((null (car nr)) nr)
+      ((not (valid-caps-p (cdr cr))) (cons nil "invalid caps token"))
+      ((not (safe-arg-p src)) (cons nil "invalid source file path"))
+      (t
+       (let* ((notc (eq (cdr nr) t))
+              (sr (opt-bool-val args "strict_types" (not notc))))
+         (cond
+           ((null (car sr)) sr)
+           ((and (eq (cdr sr) t) notc)
+            (cons nil "strict_types cannot be combined with no_typecheck"))
+           (t
+            (let* ((a0 (list (Env-alien env) "--check-only" "--json"))
+                   (a1 (if (eq (cdr sr) t) (append a0 (list "--strict-types")) a0))
+                   (a2 (if notc (append a1 (list "--no-typecheck")) a1))
+                   (a3 (add-opt-flag a2 "--caps" (if (> (len (cdr cr)) 0) (cdr cr) "none"))))
+              (cons t (append (with-lib a3 env) (list "--file" src)))))))))))
+
+;; Builds validated argv for --verify-compile mode (validating flags before optional tool checks and normalizing caps).
+(def- build-tv-argv ((env Env) (src str) (out-p str) (out-kind str) (opt str) (tgt str)
+                     (strict-p bool) (caps str) (cert-p str) (tout i64)) -> (pair bool any)
+  (let ((is-wasm (and (> (len tgt) 0) (wasm-target-p tgt)))
+        (lcaps (ascii-lower caps))
+        (tv-sec (cond ((> tout 15) (- tout 10)) ((> tout 2) (- tout 1)) (t 1))))
+    (cond
+      ((not (in-list-p opt (list "1" "2")))
+       (cons nil "verify_compile only supports opt '1' or '2'"))
+      ((and (> (len lcaps) 0) (not (equal lcaps "none")))
+       (cons nil "verify_compile only permits caps 'none'"))
+      ((and is-wasm (not (equal out-kind "obj")))
+       (cons nil "wasm32 verify_compile requires out_kind 'obj'"))
+      ((and (not is-wasm) (equal out-kind "obj"))
+       (cons nil "native verify_compile requires out_kind 'elf'"))
+      ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+      ((= (len (Env-tv-bin env)) 0) (cons nil "SKIPPED_NO_BIN: alien-tv not found"))
+      ((= (len (Env-lean env)) 0) (cons nil "SKIPPED_NO_LEAN: lean binary not found"))
+      (t
+       (let* ((a0 (list (Env-alien env) "--verify-compile" (cat "-O" opt)
+                        "--tv-lean" (Env-lean env) "--tv-timeout" (str tv-sec)))
+              (a1 (if strict-p (append a0 (list "--strict-types")) a0))
+              (a2 (add-opt-flag a1 "--caps" lcaps))
+              (a3 (add-opt-flag a2 "--target" tgt))
+              (a4 (add-opt-flag a3 "--tv-emit-cert" cert-p))
+              (oflag (if (equal out-kind "obj") "--out-obj" "--out-elf")))
+         (cons t (append (with-lib a4 env) (list "--file" src oflag out-p))))))))
+
+;; Builds argv for compile op with output-path protection and --verify-compile flag fidelity.
+(def- argv-compile ((env Env) (args any) (src str) (tout i64)) -> (pair bool any) (!fs !exec !try)
+  (let ((outr (opt-str args "out" ""))
+        (kr (opt-str args "out_kind" "elf"))
+        (or_ (opt-str args "opt" "2"))
+        (tr (opt-str args "target" ""))
+        (cr (opt-str args "caps" ""))
+        (sr (opt-bool-val args "strict_types" t))
+        (acrr (opt-bool-val args "acr" nil))
+        (virr (opt-bool-val args "verify_ir" nil))
+        (vcr (opt-bool-val args "verify_compile" nil)))
+    (cond
+      ((null (car outr)) outr)
+      ((null (car kr)) kr)
+      ((null (car or_)) or_)
+      ((null (car tr)) tr)
+      ((null (car cr)) cr)
+      ((null (car sr)) sr)
+      ((null (car acrr)) acrr)
+      ((null (car virr)) virr)
+      ((null (car vcr)) vcr)
+      ((not (safe-arg-p src)) (cons nil "invalid source file path"))
+      ((not (in-list-p (cdr kr) (list "elf" "obj"))) (cons nil "out_kind must be 'elf' or 'obj'"))
+      ((not (valid-opt-p (cdr or_))) (cons nil "opt must be 0, 1, 2, or s"))
+      ((and (> (len (cdr tr)) 0) (not (valid-target-p (cdr tr)))) (cons nil "invalid target triple"))
+      ((not (valid-caps-p (cdr cr))) (cons nil "invalid caps token"))
+      ((and (eq (cdr vcr) t) (or (eq (cdr acrr) t) (eq (cdr virr) t)))
+       (cons nil "verify_compile cannot be combined with acr or verify_ir"))
+      (t
+       (let ((op-ok (check-write-out-allowed env (cdr outr))))
+         (cond
+           ((null (car op-ok)) op-ok)
+           ((eq (cdr vcr) t)
+            (build-tv-argv env src (cdr op-ok) (cdr kr) (cdr or_) (cdr tr) (eq (cdr sr) t) (cdr cr) "" tout))
+           ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+           (t
+            (let* ((a0 (list (Env-alien env) (cat "-O" (cdr or_)) "--json"))
+                   (a1 (if (eq (cdr sr) t) (append a0 (list "--strict-types")) a0))
+                   (a2 (add-opt-flag a1 "--caps" (cdr cr)))
+                   (a3 (add-opt-flag a2 "--target" (cdr tr)))
+                   (a4 (if (eq (cdr acrr) t) (append a3 (list "--acr")) a3))
+                   (a5 (if (eq (cdr virr) t) (append a4 (list "--verify-ir")) a4))
+                   (oflag (if (equal (cdr kr) "obj") "--out-obj" "--out-elf")))
+              (cons t (append (with-lib a5 env) (list "--file" src oflag (cdr op-ok))))))))))))
+
+;; Builds argv for opt_notes op with validated fn array and O(k) repeated flags.
+(def- argv-opt-notes ((env Env) (args any) (src str)) -> (pair bool any)
+  (let ((fr (opt-str-list args "fn"))
+        (pr (opt-str args "pass" ""))
+        (fbr (opt-bool-val args "fail_on_fallback" nil)))
+    (cond
+      ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+      ((null (car fr)) fr)
+      ((null (car pr)) pr)
+      ((null (car fbr)) fbr)
+      ((not (safe-arg-p src)) (cons nil "invalid source file path"))
+      ((not (all-safe-args-p (cdr fr))) (cons nil "fn entries must be non-empty without leading '-' or NUL"))
+      ((not (valid-passes-p (cdr pr))) (cons nil "invalid pass name"))
+      (t
+       (let* ((a0 (list (Env-alien env) "-O2" "--check-only" "--opt-notes" "--json"))
+              (a1 (add-rep-flag a0 "--opt-notes-fn" (cdr fr)))
+              (a2 (add-opt-flag a1 "--opt-notes-pass" (cdr pr)))
+              (a3 (if (eq (cdr fbr) t) (append a2 (list "--fail-on-opt-fallback")) a2)))
+         (cons t (append (with-lib a3 env) (list "--file" src))))))))
+
+;; Builds argv for verify_native, verify_lean, verify_compile, verify_ir, or opt_egraph.
+(def- argv-verify ((env Env) (op str) (args any) (src str) (tout i64)) -> (pair bool any) (!fs !exec !try)
+  (cond
+    ((not (safe-arg-p src)) (cons nil "invalid source file path"))
+    ((equal op "verify_native")
+     (let ((sr (opt-bool-val args "strict_types" t)))
+       (cond
+         ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+         ((null (car sr)) sr)
+         (t (let ((a0 (if (eq (cdr sr) t)
+                        (list (Env-alien env) "--verify-native" "--strict-types")
+                        (list (Env-alien env) "--verify-native"))))
+              (cons t (append (with-lib a0 env) (list "--file" src))))))))
+    ((equal op "verify_lean")
+     (cond
+       ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+       ((= (len (Env-lean env)) 0) (cons nil "SKIPPED_NO_LEAN: lean binary not found"))
+       (t (cons t (append (with-lib (list (Env-alien env) "--verify") env) (list "--file" src))))))
+    ((equal op "verify_compile") (argv-verify-compile env args src tout))
+    ((equal op "verify_ir") (argv-verify-ir env args src))
+    ((equal op "opt_egraph") (argv-opt-egraph env args src))
+    (t (cons nil (cat "unknown verify op: " op)))))
+
+;; Builds argv for verify_compile supporting native ELF64 and Wasm32 targets with protected output/cert paths.
+(def- argv-verify-compile ((env Env) (args any) (src str) (tout i64)) -> (pair bool any) (!fs !exec !try)
+  (let ((outr (opt-str args "out" ""))
+        (kr (opt-str args "out_kind" "elf"))
+        (tr (opt-str args "target" ""))
+        (or_ (opt-str args "opt" "2"))
+        (sr (opt-bool-val args "strict_types" t))
+        (cr (opt-str args "tv_emit_cert" "")))
+    (cond
+      ((null (car outr)) outr)
+      ((null (car kr)) kr)
+      ((null (car tr)) tr)
+      ((null (car or_)) or_)
+      ((null (car sr)) sr)
+      ((null (car cr)) cr)
+      ((not (in-list-p (cdr kr) (list "elf" "obj"))) (cons nil "out_kind must be 'elf' or 'obj'"))
+      ((and (> (len (cdr tr)) 0) (not (valid-target-p (cdr tr)))) (cons nil "invalid target triple"))
+      (t
+       (let ((op-ok (check-write-out-allowed env (cdr outr))))
+         (if (null (car op-ok))
+           op-ok
+           (let ((cp-ok (if (> (len (cdr cr)) 0) (check-cert-dir-allowed env (cdr cr)) (cons t ""))))
+             (if (null (car cp-ok))
+               cp-ok
+               (build-tv-argv env src (cdr op-ok) (cdr kr) (cdr or_) (cdr tr) (eq (cdr sr) t) "" (cdr cp-ok) tout)))))))))
+
+;; Builds argv for verify_ir with strict boolean and architecture validation.
+(def- argv-verify-ir ((env Env) (args any) (src str)) -> (pair bool any)
+  (let ((ar (opt-str args "arch" "x86-64"))
+        (ur (opt-bool-val args "strict_unpriv" nil))
+        (ctr (opt-bool-val args "ct_check_all" nil)))
+    (cond
+      ((= (len (Env-irv env)) 0) (cons nil "SKIPPED_NO_BIN: alien-ir-verify not found"))
+      ((null (car ar)) ar)
+      ((null (car ur)) ur)
+      ((null (car ctr)) ctr)
+      ((not (valid-arch-p (cdr ar))) (cons nil "arch must be x86-64 or aarch64"))
+      (t (let* ((a0 (list (Env-irv env) "--arch" (cdr ar)))
+                (a1 (if (eq (cdr ur) t) (append a0 (list "--strict-unpriv")) a0))
+                (a2 (if (eq (cdr ctr) t) (append a1 (list "--ct-check-all")) a1)))
+           (cons t (append (with-lib a2 env) (list "--file" src))))))))
+
+;; Builds argv for opt_egraph forwarding vetted --opt-bin and root-contained opt_laws.
+(def- argv-opt-egraph ((env Env) (args any) (src str)) -> (pair bool any) (!fs-ro !exec !try)
+  (let ((lr (opt-str args "opt_laws" "")))
+    (cond
+      ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+      ((= (len (Env-opt-bin env)) 0) (cons nil "SKIPPED_NO_BIN: alien-opt not found"))
+      ((null (car lr)) lr)
+      (t
+       (let ((lp-ok (if (> (len (cdr lr)) 0) (check-path-allowed env (cdr lr)) (cons t ""))))
+         (if (null (car lp-ok))
+           lp-ok
+           (let ((a0 (add-opt-flag
+                       (list (Env-alien env) "--opt" "--opt-bin" (Env-opt-bin env) "--check-only" "--json")
+                       "--opt-laws" (cdr lp-ok))))
+             (cons t (append (with-lib a0 env) (list "--file" src))))))))))
+
+;; Builds argv for render, fmt, eval_fast, daemon_*, run, mutate, prop, or lsp_index.
+(def- argv-misc ((env Env) (op str) (args any) (src str)) -> (pair bool any) (!fs-ro !exec !try)
+  (cond
+    ((equal op "render")
+     (let ((lr (opt-str args "lang" "")))
+       (cond
+         ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+         ((null (car lr)) lr)
+         ((not (valid-lang-p (cdr lr))) (cons nil "invalid render lang"))
+         ((not (safe-arg-p src)) (cons nil "invalid source file path"))
+         (t (cons t (append (with-lib (list (Env-alien env) "--render" (cdr lr)) env) (list "--file" src)))))))
+    ((equal op "fmt")
+     (let ((ipr (opt-bool-val args "in_place" nil))
+           (raw-fp (opt-str args "file_path" "")))
+       (cond
+         ((= (len (Env-fmt env)) 0) (cons nil "SKIPPED_NO_BIN: alien-fmt not found"))
+         ((null (car ipr)) ipr)
+         ((not (safe-arg-p src)) (cons nil "invalid source file path"))
+         ((eq (cdr ipr) t)
+          (let ((ferr (check-fmt-inplace-allowed env (if (car raw-fp) (cdr raw-fp) src) src)))
+            (if (not (null ferr))
+              (cons nil ferr)
+              (cons t (list (Env-fmt env) "-i" "--" src)))))
+         (t (cons t (list (Env-fmt env) "--check" "--" src))))))
+    ((equal op "eval_fast") (argv-eval-fast env args))
+    ((or (equal op "daemon_start") (equal op "daemon_stop") (equal op "daemon_status"))
+     (argv-daemon env op args))
+    (t (argv-scripts env op args src))))
+
+;; Builds argv for eval_fast rejecting NUL bytes, protected daemon_dir, and conflicting type flags.
+(def- argv-eval-fast ((env Env) (args any)) -> (pair bool any) (!fs-ro !exec !try)
+  (let ((cr (opt-str args "code" ""))
+        (fr (opt-str args "run_fn" "main"))
+        (dr (opt-str args "daemon_dir" ""))
+        (sr (opt-bool-val args "strict_types" nil))
+        (nr (opt-bool-val args "no_typecheck" nil)))
+    (cond
+      ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+      ((null (car cr)) cr)
+      ((null (car fr)) fr)
+      ((null (car dr)) dr)
+      ((null (car sr)) sr)
+      ((null (car nr)) nr)
+      ((= (len (cdr cr)) 0) (cons nil "code is required"))
+      ((has-nul-p (cdr cr)) (cons nil "code cannot contain NUL bytes"))
+      ((not (safe-arg-p (cdr fr))) (cons nil "invalid run_fn"))
+      ((and (eq (cdr sr) t) (eq (cdr nr) t)) (cons nil "strict_types cannot be combined with no_typecheck"))
+      (t
+       (let ((dp-ok (if (> (len (cdr dr)) 0) (check-daemon-dir-allowed env (cdr dr)) (cons t ""))))
+         (if (null (car dp-ok))
+           dp-ok
+           (let* ((a0 (list (Env-alien env) "--eval-fast" (cdr cr) "--run" (cdr fr)))
+                  (a1 (if (eq (cdr sr) t) (append a0 (list "--strict-types")) a0))
+                  (a2 (if (eq (cdr nr) t) (append a1 (list "--no-typecheck")) a1)))
+             (cons t (add-opt-flag a2 "--daemon-dir" (cdr dp-ok))))))))))
+
+;; Builds argv for daemon_start, daemon_stop, and daemon_status with write-protected daemon_dir.
+(def- argv-daemon ((env Env) (op str) (args any)) -> (pair bool any) (!fs-ro !exec !try)
+  (let ((dr (opt-str args "daemon_dir" ""))
+        (flag (cond ((equal op "daemon_start") "--daemon-start")
+                    ((equal op "daemon_stop") "--daemon-stop")
+                    (t "--daemon-status"))))
+    (cond
+      ((= (len (Env-alien env)) 0) (cons nil "SKIPPED_NO_BIN: alien CLI not found"))
+      ((null (car dr)) dr)
+      (t
+       (let ((dp-ok (if (> (len (cdr dr)) 0) (check-daemon-dir-allowed env (cdr dr)) (cons t ""))))
+         (if (null (car dp-ok))
+           dp-ok
+           (let ((base (if (equal op "daemon_status") (list (Env-alien env) flag "--json") (list (Env-alien env) flag))))
+             (cons t (add-opt-flag base "--daemon-dir" (cdr dp-ok))))))))))
+
+;; Builds argv for script-backed ops: run (opt-in), mutate, prop, and lsp_index.
+(def- argv-scripts ((env Env) (op str) (args any) (src str)) -> (pair bool any) (!fs-ro !exec !try)
+  (cond
+    ((= (len (Env-run-bin env)) 0) (cons nil "SKIPPED_NO_BIN: alien-run not found"))
+    ((= (len (Env-repo env)) 0) (cons nil "SKIPPED_NO_BIN: Alien repository not found"))
+    ((equal op "mutate") (argv-mutate env args))
+    ((equal op "prop") (argv-prop env args))
+    ((equal op "lsp_index")
+     (if (not (safe-arg-p src))
+       (cons nil "file_path is required")
+       (cons t (append (with-lib (list (Env-run-bin env)) env)
+                       (list (sh/path-join (Env-repo env) "tools/scripts/alien-lsp.aln") "--oneshot-index" src)))))
+    ((equal op "run")
+     (if (not (Env-allow-run env))
+       (cons nil "op 'run' is disabled by default (set ALIEN_MCP_ALLOW_RUN=1 in a trusted local environment to enable)")
+       (let ((er (opt-str-list args "args")))
+         (cond
+           ((not (safe-arg-p src)) (cons nil "file_path is required"))
+           ((null (car er)) er)
+           ((not (all-no-nul-p (cdr er))) (cons nil "args cannot contain NUL bytes"))
+           (t (cons t (append (with-lib (list (Env-run-bin env)) env) (append (list "--" src) (cdr er)))))))))
+    (t (cons nil (cat "unknown op: " op)))))
+
+;; Checks one candidate source directory for bare mutant/copy-libs entry f matching verify_mutants regular-file + lib/ order.
+(def- check-mutant-ref-one-dir ((env Env) (sdir str) (f str)) -> (? str) (!fs-ro !exec !try)
+  (let* ((sib (if (> (len sdir) 0) (sh/path-join sdir f) ""))
+         (sib-lst (if (> (len sib) 0) (xa-try (lambda () (sys-lstat sib))) (vec 'ok nil)))
+         (sib-present (and (eq (at sib-lst 0) 'ok) (not (null (at sib-lst 1)))))
+         (sib-reg (and (> (len sib) 0) (let ((r (xa-try (lambda () (sh/file-p sib)))))
+                                         (and (eq (at r 0) 'ok) (eq (at r 1) t)))))
+         (err1 (if sib-present
+                 (let ((chk (check-path-allowed env sib)))
+                   (if (null (car chk)) (cat "manifest referenced path rejected: " (cdr chk)) nil))
+                 nil)))
+    (cond
+      ((not (null err1)) err1)
+      (sib-reg nil)
+      (t
+       (let ((chk (check-path-allowed env (sh/path-join (sh/path-join (Env-repo env) "lib") f))))
+         (if (null (car chk)) (cat "manifest referenced path rejected: " (cdr chk)) nil))))))
+
+;; Validates one copy-libs or mutant edit file path across both lexical and canonical source dirs (matching verify_mutants.aln).
+(def- check-mutant-ref-path ((env Env) (src-dirs (pair str str)) (f str)) -> (? str) (!fs-ro !exec !try)
+  (cond
+    ((= (len f) 0) nil)
+    ((>= (bytes-find-byte f 0 47) 0)
+     (let ((chk (check-path-allowed env f)))
+       (if (null (car chk)) (cat "manifest referenced path rejected: " (cdr chk)) nil)))
+    (t
+     (let* ((lex-d (car src-dirs))
+            (can-d (cdr src-dirs))
+            (e1 (check-mutant-ref-one-dir env lex-d f)))
+       (cond
+         ((not (null e1)) e1)
+         ((and (> (len can-d) 0) (not (equal can-d lex-d)))
+          (check-mutant-ref-one-dir env can-d f))
+         (t nil))))))
+
+;; Validates every string path in xs using exact verify_mutants search order, returning nil or first error.
+(def- check-paths-list ((env Env) (src-dirs (pair str str)) (xs any)) -> (? str) (!fs-ro !exec !try)
+  (cond
+    ((null xs) nil)
+    ((not (pairp xs)) "manifest path list must be a proper list")
+    ((not (stringp (car xs))) "manifest path entry must be a string")
+    (t
+     (let ((err (check-mutant-ref-path env src-dirs (str (car xs)))))
+       (if (not (null err)) err (check-paths-list env src-dirs (cdr xs)))))))
+
+;; Extracts and validates the (source "...") clause first, returning (cons lex-dir can-dir) for sibling resolution.
+(def- find-manifest-src-dir ((env Env) (clauses any)) -> (pair bool any) (!fs-ro !exec !try)
+  (cond
+    ((null clauses) (cons t (cons "" "")))
+    ((not (pairp clauses)) (cons nil "invalid manifest suite body"))
+    (t
+     (let ((cl (car clauses)))
+       (if (and (pairp cl) (symbolp (car cl)) (equal (str (car cl)) "source")
+                (pairp (cdr cl)) (stringp (cadr cl)) (> (len (str (cadr cl))) 0))
+         (let* ((raw (str (cadr cl)))
+                (rc (resolve-candidate env raw))
+                (chk (check-path-allowed env raw)))
+           (cond
+             ((null (car rc)) (cons nil (cat "manifest 'source' rejected: " (cdr rc))))
+             ((null (car chk)) (cons nil (cat "manifest 'source' rejected: " (cdr chk))))
+             (t (cons t (cons (sh/dirname (cdr rc)) (sh/dirname (cdr chk)))))))
+         (find-manifest-src-dir env (cdr clauses)))))))
+
+;; Checks optional sibling Lean prelude files beside a custom manifest prelude path when present.
+(def- check-prelude-siblings ((env Env) (pdir str) (names (list str))) -> (? str) (!fs-ro !exec !try)
+  (if (or (null names) (= (len pdir) 0))
+    nil
+    (let* ((sib (sh/path-join pdir (car names)))
+           (st (xa-try (lambda () (sys-lstat sib)))))
+      (if (and (eq (at st 0) 'ok) (not (null (at st 1))))
+        (let ((chk (check-path-allowed env sib)))
+          (if (null (car chk))
+            (cat "manifest prelude sibling rejected: " (cdr chk))
+            (check-prelude-siblings env pdir (cdr names))))
+        (check-prelude-siblings env pdir (cdr names))))))
+
+;; Validates an (edits (("file" "needle" "repl") ...)) edit list against allowed roots.
+(def- check-mutant-edits ((env Env) (src-dirs (pair str str)) (es any)) -> (? str) (!fs-ro !exec !try)
+  (cond
+    ((null es) nil)
+    ((not (pairp es)) "mutant edits must be a proper list")
+    (t
+     (let* ((ed (car es))
+            (err (if (and (pairp ed) (stringp (car ed)) (= (len ed) 3))
+                   (check-mutant-ref-path env src-dirs (str (car ed)))
+                   nil)))
+       (if (not (null err)) err (check-mutant-edits env src-dirs (cdr es)))))))
+
+;; Validates path fields inside a (mutant ...) clause list (proof-file, file, edits).
+(def- check-mutant-clauses ((env Env) (src-dirs (pair str str)) (fs any)) -> (? str) (!fs-ro !exec !try)
+  (cond
+    ((null fs) nil)
+    ((not (pairp fs)) nil)
+    (t
+     (let ((f (car fs)))
+       (cond
+         ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "proof-file")
+               (pairp (cdr f)) (stringp (cadr f)) (> (len (str (cadr f))) 0))
+          (let ((chk (check-path-allowed env (str (cadr f)))))
+            (if (null (car chk)) (cat "mutant 'proof-file' rejected: " (cdr chk))
+              (check-mutant-clauses env src-dirs (cdr fs)))))
+         ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "file")
+               (pairp (cdr f)) (stringp (cadr f)) (> (len (str (cadr f))) 0))
+          (let ((err (check-mutant-ref-path env src-dirs (str (cadr f)))))
+            (if (not (null err)) err (check-mutant-clauses env src-dirs (cdr fs)))))
+         ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "edits"))
+          (let ((err (check-mutant-edits env src-dirs (cdr f))))
+            (if (not (null err)) err (check-mutant-clauses env src-dirs (cdr fs)))))
+         (t (check-mutant-clauses env src-dirs (cdr fs))))))))
+
+;; Validates one mutant entry across all 4 lib/verify_mutants.aln syntaxes.
+(def- check-one-mutant ((env Env) (src-dirs (pair str str)) (m any)) -> (? str) (!fs-ro !exec !try)
+  (cond
+    ((not (pairp m)) "invalid mutant entry")
+    ((and (symbolp (car m)) (equal (str (car m)) "mutant"))
+     (check-mutant-clauses env src-dirs (cdr m)))
+    ((and (stringp (car m)) (pairp (cdr m)) (stringp (cadr m)) (pairp (cddr m))
+          (pairp (nth 2 m)) (symbolp (car (nth 2 m))) (equal (str (car (nth 2 m))) "edits"))
+     (check-mutant-edits env src-dirs (cdr (nth 2 m))))
+    ((and (= (len m) 5) (stringp (cadr m)))
+     (check-mutant-ref-path env src-dirs (str (cadr m))))
+    (t nil)))
+
+;; Walks unwrapped mutant entries checking every per-mutant proof-file and edit target path.
+(def- check-manifest-mutants ((env Env) (src-dirs (pair str str)) (ms any)) -> (? str) (!fs-ro !exec !try)
+  (cond
+    ((null ms) nil)
+    ((not (pairp ms)) "mutants must be a proper list")
+    (t
+     (let ((err (check-one-mutant env src-dirs (car ms))))
+       (if (not (null err)) err (check-manifest-mutants env src-dirs (cdr ms)))))))
+
+;; Walks top-level (suite ...) clauses verifying every path-bearing field resolves inside allowed roots.
+(def- check-manifest-clauses ((env Env) (src-dirs (pair str str)) (clauses any)) -> (? str) (!fs-ro !exec !try)
+  (cond
+    ((null clauses) nil)
+    ((not (pairp clauses)) "invalid manifest suite body")
+    (t
+     (let ((cl (car clauses)))
+       (if (not (and (pairp cl) (symbolp (car cl))))
+         (check-manifest-clauses env src-dirs (cdr clauses))
+         (let ((k (str (car cl)))
+               (rest (cdr cl)))
+           (cond
+             ((in-list-p k (list "prelude" "source" "roots-file" "proof-file"))
+              (cond
+                ((and (pairp rest) (stringp (car rest)) (> (len (str (car rest))) 0))
+                 (let* ((raw (str (car rest)))
+                        (rc (resolve-candidate env raw))
+                        (chk (check-path-allowed env raw)))
+                   (cond
+                     ((null (car chk)) (cat "manifest '" k "' rejected: " (cdr chk)))
+                     ((equal k "prelude")
+                      (let* ((sibs (list "AlienTypedPrelude.lean" "AlienSimp.lean"))
+                             (e1 (if (car rc) (check-prelude-siblings env (sh/dirname (cdr rc)) sibs) nil))
+                             (e2 (if (null e1) (check-prelude-siblings env (sh/dirname (cdr chk)) sibs) e1)))
+                        (if (not (null e2)) e2 (check-manifest-clauses env src-dirs (cdr clauses)))))
+                     (t (check-manifest-clauses env src-dirs (cdr clauses))))))
+                ((and (equal k "prelude") (pairp rest) (pairp (car rest)))
+                 (let ((err (check-paths-list env (cons "" "") (car rest))))
+                   (if (not (null err)) err (check-manifest-clauses env src-dirs (cdr clauses)))))
+                (t (check-manifest-clauses env src-dirs (cdr clauses)))))
+             ((equal k "copy-libs")
+              (let* ((items (if (and (pairp rest) (null (cdr rest)) (or (null (car rest)) (pairp (car rest))))
+                              (car rest) rest))
+                     (err (check-paths-list env src-dirs items)))
+                (if (not (null err)) err (check-manifest-clauses env src-dirs (cdr clauses)))))
+             ((equal k "mutants")
+              (let* ((items (if (and (pairp rest) (null (cdr rest)) (or (null (car rest)) (pairp (car rest))))
+                              (car rest) rest))
+                     (err (check-manifest-mutants env src-dirs items)))
+                (if (not (null err)) err (check-manifest-clauses env src-dirs (cdr clauses)))))
+             (t (check-manifest-clauses env src-dirs (cdr clauses))))))))))
+
+;; Validates manifest_path is a bounded regular file (<= 1 MiB, never FIFO/device) and checks all referenced paths.
+(def- validate-manifest-paths ((env Env) (mpath str)) -> (? str) (!fs-ro !exec !try)
+  (let ((st-r (xa-try (lambda () (sys-stat mpath)))))
+    (cond
+      ((or (not (eq (at st-r 0) 'ok)) (null (at st-r 1))) "cannot stat mutation manifest")
+      ((not (= (fxand (nth 2 (at st-r 1)) 61440) 32768)) "mutation manifest must be a regular file")
+      ((> (nth 0 (at st-r 1)) 1048576) "mutation manifest exceeds 1 MiB limit")
+      (t
+       (let ((rd (xa-try (lambda () (read-file mpath)))))
+         (if (or (not (eq (at rd 0) 'ok)) (not (stringp (at rd 1))))
+           "cannot read mutation manifest"
+           (let ((parsed (try-parse-lisp (str (at rd 1)))))
+             (if (not (eq (at parsed 0) 'ok))
+               "invalid mutation manifest syntax"
+               (let ((forms (at parsed 1)))
+                 (if (or (null forms) (not (pairp forms)) (not (pairp (car forms)))
+                         (not (symbolp (car (car forms)))) (not (equal (str (car (car forms))) "suite")))
+                   "mutation manifest must contain a top-level (suite ...) form"
+                   (let* ((clauses (cdr (car forms)))
+                          (sdr (find-manifest-src-dir env clauses)))
+                     (if (null (car sdr)) (cdr sdr)
+                       (check-manifest-clauses env (cdr sdr) clauses)))))))))))))
+
+;; Builds argv for mutate (validating manifest paths before optional Lean checks; gated by ALIEN_MCP_ALLOW_RUN=1).
+(def- argv-mutate ((env Env) (args any)) -> (pair bool any) (!fs-ro !exec !try)
+  (let ((mr (opt-str args "manifest_path" ""))
+        (jr (opt-i64 args "jobs" 2))
+        (or_ (opt-str args "only" ""))
+        (scr (sh/path-join (Env-repo env) "tools/scripts/check_mutations.aln")))
+    (cond
+      ((not (Env-allow-run env))
+       (cons nil "op 'mutate' runs Lean proofs and is disabled by default (set ALIEN_MCP_ALLOW_RUN=1 in a trusted local environment to enable)"))
+      ((null (car mr)) mr)
+      ((null (car jr)) jr)
+      ((null (car or_)) or_)
+      ((not (valid-csv-safe-p (cdr or_))) (cons nil "invalid only list"))
+      (t
+       (let ((mp-ok (check-path-allowed env (cdr mr))))
+         (if (null (car mp-ok))
+           mp-ok
+           (let ((merr (validate-manifest-paths env (cdr mp-ok))))
+             (cond
+               ((not (null merr)) (cons nil merr))
+               ((= (len (Env-lean env)) 0) (cons nil "SKIPPED_NO_LEAN: lean binary not found"))
+               (t
+                (let* ((j0 (int (cdr jr)))
+                       (jn
+                         (cond
+                           ((< j0 1) 1)
+                           ((> j0 16) 16)
+                           (t j0)))
+                       (a0 (with-lib (list (Env-run-bin env)) env))
+                       (a1 (append a0 (list scr "--manifest" (cdr mp-ok) "--jobs" (str jn) "--lean" (Env-lean env) "--json"))))
+                  (cons t (add-opt-flag a1 "--only" (cdr or_)))))))))))))
+
+;; Builds argv for alien-prop.aln rejecting invalid trials and conflicting mode flags up front.
+(def- argv-prop ((env Env) (args any)) -> (pair bool any)
+  (let ((sr (opt-str-list args "suite"))
+        (pr (opt-str args "prop" ""))
+        (seedr (opt-i64 args "seed" -1))
+        (tr (opt-i64 args "trials" 0))
+        (lr (opt-bool-val args "list" nil))
+        (str_ (opt-bool-val args "self_test" nil))
+        (has-seed (and (mapp args) (has args "seed")))
+        (has-trials (and (mapp args) (has args "trials")))
+        (scr (sh/path-join (Env-repo env) "tools/scripts/alien-prop.aln")))
+    (cond
+      ((null (car sr)) sr)
+      ((null (car pr)) pr)
+      ((null (car seedr)) seedr)
+      ((null (car tr)) tr)
+      ((null (car lr)) lr)
+      ((null (car str_)) str_)
+      ((not (all-safe-args-p (cdr sr))) (cons nil "suite entries must be non-empty without leading '-' or NUL"))
+      ((and (> (len (cdr pr)) 0) (not (safe-arg-p (cdr pr)))) (cons nil "invalid prop name"))
+      ((and has-trials (<= (int (cdr tr)) 0)) (cons nil "trials must be a positive integer"))
+      ((and (eq (cdr lr) t) (eq (cdr str_) t)) (cons nil "list and self_test cannot be combined"))
+      ((and (or (eq (cdr lr) t) (eq (cdr str_) t))
+            (or (not (null (cdr sr))) (> (len (cdr pr)) 0) has-seed has-trials))
+       (cons nil "list/self_test cannot be combined with suite, prop, seed, or trials"))
+      (t
+       (let* ((list-p (eq (cdr lr) t))
+              (st-p (eq (cdr str_) t))
+              (a0 (append (with-lib (list (Env-run-bin env)) env) (list scr)))
+              (a0j (if (or list-p st-p) a0 (append a0 (list "--json"))))
+              (a1 (add-rep-flag a0j "--suite" (cdr sr)))
+              (a2 (add-opt-flag a1 "--prop" (cdr pr)))
+              (a3 (if has-seed (append a2 (list "--seed" (str (cdr seedr)))) a2))
+              (a4 (if has-trials (append a3 (list "--trials" (str (cdr tr)))) a3))
+              (a5 (if list-p (append a4 (list "--list")) a4))
+              (a6 (if st-p (append a5 (list "--self-test")) a5)))
+         (cons t a6))))))
+
+;; Maps an error string prefix to a structured status code.
+(def- err-status ((msg str)) -> str
+  (cond
+    ((s/starts-with msg "SKIPPED_NO_LEAN") "SKIPPED_NO_LEAN")
+    ((s/starts-with msg "SKIPPED_NO_BIN") "SKIPPED_NO_BIN")
+    (t "INVALID_INPUT")))
+
+;; ---------------------------------------------------------------------------
+;; Environment Discovery & Imperative Execution Shell
+;; ---------------------------------------------------------------------------
+
+;; Checks whether path passes sh/safe-exe-p (owned, not group/other writable, executable).
+(def- vetted-exe-ok ((p str)) -> bool (!fs-ro !exec !try)
+  (if (= (len p) 0)
+    nil
+    (let ((r (xa-try (lambda () (sh/safe-exe-p p)))))
+      (and (eq (at r 0) 'ok) (eq (at r 1) t)))))
+
+;; Returns the first vetted executable path among xs, or "".
+(def- first-exe ((xs (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null xs) "")
+    ((vetted-exe-ok (car xs)) (car xs))
+    (t (first-exe (cdr xs)))))
+
+;; Walks upward from dir to find the nearest ancestor holding lib/jtools/jsonrpc.aln.
+(def- find-repo-up ((dir str)) -> str (!fs-ro !exec !try)
+  (cond
+    ((= (len dir) 0) "")
+    ((let ((r (xa-try (lambda () (sh/file-p (sh/path-join dir "lib/jtools/jsonrpc.aln"))))))
+       (and (eq (at r 0) 'ok) (eq (at r 1) t)))
+     dir)
+    (t (let ((parent (sh/dirname dir))) (if (equal parent dir) "" (find-repo-up parent))))))
+
+;; Safely resolves abs-path, returning "" on failure.
+(def- abs-safe ((p str)) -> str (!fs-ro !exec !try)
+  (if (= (len p) 0)
+    ""
+    (let ((r (xa-try (lambda () (sh/abs-path p)))))
+      (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (str (at r 1)) ""))))
+
+;; Scans ver from pos for exact "version 4.36.0" terminated by comma, space, CR/LF, or end (matching lib/verify_mutants.aln).
+(def- exact-lean-436-scan ((ver str) (pos i64)) -> bool
+  (let* ((pat "version 4.36.0")
+         (idx (string-find ver pat pos)))
+    (if (< idx 0)
+      nil
+      (let ((k (+ idx (len pat))))
+        (if (or (>= k (len ver))
+                (let ((c (byte ver k))) (or (= c 44) (= c 32) (= c 10) (= c 13))))
+          t
+          (exact-lean-436-scan ver (+ idx 1)))))))
+
+;; True when lean candidate executable reports exact Lean 4.36.0 release (rejecting prereleases like 4.36.0-rc1).
+(def- lean-version-436-p ((cand str)) -> bool (!fs-ro !exec !try)
+  (if (= (len cand) 0)
+    nil
+    (let ((r (xa-try (lambda () (sh/exec-timeout 5 nil (list cand "--version") "")))))
+      (and (eq (at r 0) 'ok)
+           (= (at (at r 1) 0) 0)
+           (exact-lean-436-scan (str (at (at r 1) 1)) 0)))))
+
+;; Returns vetted Lean 4.36.0 executable from $HOME/.elan/toolchains or verified sh/find-lean fallback.
+(def- discover-lean () -> str (!fs-ro !exec !try)
+  (let* ((hm (sh/getenv "HOME"))
+         (pinned (if (and (stringp hm) (> (len (str hm)) 0))
+                   (sh/path-join (str hm) ".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean")
+                   "")))
+    (if (and (vetted-exe-ok pinned) (lean-version-436-p pinned))
+      pinned
+      (let* ((r (xa-try (lambda () (sh/find-lean))))
+             (cand (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (str (at r 1)) "")))
+        (if (lean-version-436-p cand) cand "")))))
+
+;; Returns the string value of key k from env map em, or "".
+(def- env-val ((em (map str str)) (k str)) -> str
+  (let ((v (get em k))) (if (stringp v) (str v) "")))
+
+;; Resolves tool binary from vetted env override or <repo>/build/<name>.
+(def- pick-tool ((env-b str) (repo str) (name str)) -> str (!fs-ro !exec !try)
+  (first-exe (list env-b (if (> (len repo) 0) (sh/path-join repo (cat "build/" name)) ""))))
+
+;; True when raw root entry is an absolute path without NUL or '..' segments.
+(def- valid-extra-root-p ((entry str)) -> bool
+  (and (> (len entry) 1)
+       (= (byte entry 0) 47)
+       (not (has-nul-p entry))
+       (not (in-list-p ".." (path/split-segments entry)))))
+
+;; Builds canonicalized allowed-root list from repo root plus absolute non-'/' ALIEN_MCP_ALLOWED_ROOTS entries.
+(def- build-allowed-roots ((repo str) (extra-env str)) -> (list str) (!fs-ro !exec !try)
+  (let* ((parts (if (> (len extra-env) 0) (s/split-char extra-env ":") nil))
+         (extras (canon-extra-roots parts nil))
+         (cr (if (> (len repo) 0) (canonicalize-path repo 0) "")))
+    (if (and (> (len cr) 0) (not (equal cr "/"))) (cons cr extras) extras)))
+
+;; Tail-recursive validator/canonicalizer for ALIEN_MCP_ALLOWED_ROOTS skipping relative, '..', or '/' entries.
+(def- canon-extra-roots ((xs (list str)) (acc (list str))) -> (list str) (!fs-ro !exec !try)
+  (if (null xs)
+    (reverse acc)
+    (let ((entry (car xs)))
+      (if (not (valid-extra-root-p entry))
+        (canon-extra-roots (cdr xs) acc)
+        (let ((c (canonicalize-path entry 0)))
+          (canon-extra-roots (cdr xs)
+            (if (and (> (len c) 0) (not (equal c "/"))) (cons c acc) acc)))))))
+
+;; Discovers Alien repo, lib/, native tool binaries, allowed roots, vetted Lean 4 binary, and opt-in flags.
+(def- discover () -> Env (!io !fs-ro !exec !try)
+  (let* ((em (sh/getenv-many
+               (list "ALIEN_MCP_REPO" "ALIEN_REPO" "ALIEN_SCRIPT_PATH" "ALIEN_BIN"
+                     "ALIEN_MCP_ALLOWED_ROOTS" "ALIEN_MCP_ALLOW_RUN")))
+         (r0 (find-repo-up (env-val em "ALIEN_MCP_REPO")))
+         (r1 (if (> (len r0) 0) r0 (find-repo-up (env-val em "ALIEN_REPO"))))
+         (sp (abs-safe (env-val em "ALIEN_SCRIPT_PATH")))
+         (r2
+           (cond
+             ((> (len r1) 0) r1)
+             ((> (len sp) 0) (find-repo-up (sh/dirname sp)))
+             (t "")))
+         (av (abs-safe (car (sys-argv))))
+         (r3
+           (cond
+             ((> (len r2) 0) r2)
+             ((> (len av) 0) (find-repo-up (sh/dirname av)))
+             (t "")))
+         (cw (let ((r (xa-try (lambda () (sh/cwd))))) (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (str (at r 1)) "")))
+         (repo (canonicalize-path (if (> (len r3) 0) r3 (find-repo-up cw)) 0))
+         (lib (if (> (len repo) 0) (sh/path-join repo "lib") ""))
+         (alien (pick-tool (env-val em "ALIEN_BIN") repo "alien"))
+         (fmt (pick-tool "" repo "alien-fmt"))
+         (run-bin (pick-tool "" repo "alien-run"))
+         (irv (pick-tool "" repo "alien-ir-verify"))
+         (opt-bin (pick-tool "" repo "alien-opt"))
+         (tv-bin (first-exe (list (if (> (len alien) 0) (sh/path-join (sh/dirname alien) "alien-tv") "")
+                                  (if (> (len repo) 0) (sh/path-join repo "build/alien-tv") ""))))
+         (lean (discover-lean))
+         (self-exe (if (> (len av) 0) (canonicalize-path av 0) ""))
+         (roots (build-allowed-roots repo (env-val em "ALIEN_MCP_ALLOWED_ROOTS")))
+         (allow-run (equal (env-val em "ALIEN_MCP_ALLOW_RUN") "1")))
+    (make-Env alien fmt run-bin irv opt-bin tv-bin repo lib lean self-exe roots allow-run)))
+
+;; Reports repository paths, tool binary availability, and bounded structured JSON daemon status.
+(def- exec-status ((env Env)) -> str (!fs !exec !try)
+  (let* ((has-alien (> (len (Env-alien env)) 0))
+         (dres (if has-alien
+                 (exec-subproc 10 "" nil (list (Env-alien env) "--daemon-status" "--json"))
+                 (vec nil 1 "" "alien binary not found" nil)))
+         (launched (eq (at dres 0) t))
+         (rc (int (at dres 1)))
+         (out-s (str (at dres 2)))
+         (err-s (str (at dres 3)))
+         (trunc (eq (at dres 4) t))
+         (dout-raw (s/trim (if (> (len out-s) 0) out-s err-s)))
+         (dout (car (cap-output dout-raw)))
+         (djp (if (and has-alien launched (= rc 0) (not trunc) (> (len dout-raw) 0))
+                (json/parse dout-raw)
+                (cons nil nil)))
+         (drun (and (car djp) (mapp (cdr djp)) (json/json-true-p (get (cdr djp) "running"))))
+         (jstr (lambda ((x str)) -> str (if (> (len x) 0) (json/quote-str x) "null"))))
+    (cat "{\"ok\":true,\"op\":\"status\",\"status\":\""
+         (if has-alien "READY" "NOT_BOOTSTRAPPED")
+         "\",\"executed\":" (if (and has-alien launched) "true" "false")
+         ",\"repo\":" (funcall jstr (Env-repo env))
+         ",\"allow_run\":" (if (Env-allow-run env) "true" "false")
+         ",\"binaries\":{\"alien\":" (funcall jstr (Env-alien env))
+         ",\"alien-fmt\":" (funcall jstr (Env-fmt env))
+         ",\"alien-run\":" (funcall jstr (Env-run-bin env))
+         ",\"alien-ir-verify\":" (funcall jstr (Env-irv env))
+         ",\"alien-opt\":" (funcall jstr (Env-opt-bin env))
+         ",\"alien-tv\":" (funcall jstr (Env-tv-bin env))
+         ",\"lean\":" (funcall jstr (Env-lean env))
+         "},\"daemon\":{\"running\":" (if drun "true" "false")
+         ",\"output\":" (json/quote-str dout) "}}")))
+
+;; Selects whether an op accepts inline `code` materialization into a temp file.
+(def- accepts-inline-code-p ((op str)) -> bool
+  (in-list-p op (list "check" "compile" "opt_notes" "opt_egraph" "verify_native" "verify_lean" "verify_ir" "verify_compile" "render")))
+
+;; Selects whether an op accepts only `file_path` (never `code`).
+(def- file-only-op-p ((op str)) -> bool
+  (in-list-p op (list "fmt" "run" "lsp_index")))
+
+;; Executes one catalog operation with guaranteed temp-dir cleanup and root containment.
+(def- run-op ((env Env) (op str) (args any)) -> (pair bool str) (!io !fs !exec !try)
+  (cond
+    ((equal op "status") (cons t (exec-status env)))
+    ((null (find-op op (op-catalog)))
+     (cons nil (exec-json op "INVALID_INPUT" nil nil 2 "" (cat "unknown op: " op))))
+    (t
+     (let ((fr (opt-str args "file_path" ""))
+           (cr (opt-str args "code" "")))
+       (cond
+         ((null (car fr)) (cons nil (exec-json op "INVALID_INPUT" nil nil 0 "" (cdr fr))))
+         ((null (car cr)) (cons nil (exec-json op "INVALID_INPUT" nil nil 0 "" (cdr cr))))
+         ((and (file-only-op-p op) (mapp args) (has args "code"))
+          (cons nil (exec-json op "INVALID_INPUT" nil nil 0 "" (cat "op '" op "' does not accept 'code'; provide 'file_path'"))))
+         ((and (accepts-inline-code-p op) (> (len (cdr fr)) 0) (> (len (cdr cr)) 0))
+          (cons nil (exec-json op "INVALID_INPUT" nil nil 0 "" "provide either 'file_path' or 'code', not both")))
+         (t (run-op-prepared env op args (cdr fr) (cdr cr))))))))
+
+;; Materializes inline code into a private temp dir (or validates file_path inside allowed roots) and cleans up on every exit.
+(def- run-op-prepared ((env Env) (op str) (args any) (fpath str) (code str)) -> (pair bool str) (!io !fs !exec !try)
+  (let ((need-tmp (and (= (len fpath) 0) (> (len code) 0) (accepts-inline-code-p op))))
+    (cond
+      (need-tmp
+       (let* ((tmp-r (xa-try (lambda () (sh/mktemp-dir "alien_mcp"))))
+              (tmp (if (and (eq (at tmp-r 0) 'ok) (stringp (at tmp-r 1))) (str (at tmp-r 1)) "")))
+         (if (= (len tmp) 0)
+           (cons nil (exec-json op "ERROR" nil nil 1 "" "failed to create temp directory"))
+           (let* ((src (sh/path-join tmp "input.aln"))
+                  (wr (xa-try (lambda () (sh/write-atomic src code 384))))
+                  (wrote (and (eq (at wr 0) 'ok) (eq (at wr 1) t)))
+                  (res (if (not wrote)
+                         (cons nil (exec-json op "ERROR" nil nil 1 "" "failed to write temp source file"))
+                         (let ((wrapped (xa-try (lambda () (run-op-with-src env op args src)))))
+                           (if (eq (at wrapped 0) 'ok)
+                             (at wrapped 1)
+                             (cons nil (exec-json op "ERROR" nil nil 1 "" (str (at wrapped 1))))))))
+                  (rm-r (xa-try (lambda () (sh/rm-rf tmp)))))
+             (if (and (eq (at rm-r 0) 'ok) (eq (at rm-r 1) t))
+               res
+               (progn (print-err (cat "alien-mcp: warning: failed to remove temp dir: " tmp)) res))))))
+      ((and (> (len fpath) 0) (not (equal op "eval_fast")))
+       (let ((chk (check-path-allowed env fpath)))
+         (if (null (car chk))
+           (cons nil (exec-json op "INVALID_INPUT" nil nil 0 "" (cdr chk)))
+           (run-op-with-src env op args (cdr chk)))))
+      (t (run-op-with-src env op args fpath)))))
+
+;; Runs argv via a POSIX FIFO wrapper with absolute helpers, FIFO open rendezvous, closed child fds 3/4, and immediate drainer error marking.
+(def- bounded-sh-script () -> str
+  (cat
+    "d=\"$1\"; mkf=\"$2\"; hd=\"$3\"; ct=\"$4\"; shift 4; "
+    "\"$mkf\" \"$d/o\" \"$d/e\" && : > \"$d/ob\" && : > \"$d/eb\" || exit 127; "
+    "p1=''; p2=''; cpid=''; "
+    "trap ': > \"$d/aborted\"; kill $cpid $p1 $p2 2>/dev/null; exit 143' TERM INT; "
+    "{ \"$hd\" -c 65537 > \"$d/ob\"; r=$?; "
+    "if [ \"$r\" -ne 0 ]; then [ \"$r\" -ne 143 ] && [ \"$r\" -ne 130 ] && [ ! -f \"$d/aborted\" ] && : > \"$d/cap_err\"; exit 127; fi; "
+    "\"$ct\" > /dev/null; r=$?; "
+    "if [ \"$r\" -ne 0 ]; then [ \"$r\" -ne 143 ] && [ \"$r\" -ne 130 ] && [ ! -f \"$d/aborted\" ] && : > \"$d/cap_err\"; exit 127; fi; } < \"$d/o\" & p1=$!; "
+    "{ \"$hd\" -c 65537 > \"$d/eb\"; r=$?; "
+    "if [ \"$r\" -ne 0 ]; then [ \"$r\" -ne 143 ] && [ \"$r\" -ne 130 ] && [ ! -f \"$d/aborted\" ] && : > \"$d/cap_err\"; exit 127; fi; "
+    "\"$ct\" > /dev/null; r=$?; "
+    "if [ \"$r\" -ne 0 ]; then [ \"$r\" -ne 143 ] && [ \"$r\" -ne 130 ] && [ ! -f \"$d/aborted\" ] && : > \"$d/cap_err\"; exit 127; fi; } < \"$d/e\" & p2=$!; "
+    "exec 3>\"$d/o\" 4>\"$d/e\" || { kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null; exit 127; }; "
+    ": > \"$d/started\" || { exec 3>&- 4>&-; wait $p1 $p2 2>/dev/null; exit 127; }; "
+    "\"$@\" >&3 2>&4 3>&- 4>&- & cpid=$!; "
+    "exec 3>&- 4>&-; "
+    "wait \"$cpid\"; rc=$?; "
+    "wait \"$p1\"; r1=$?; wait \"$p2\"; r2=$?; "
+    "if [ \"$r1\" -ne 0 ] || [ \"$r2\" -ne 0 ]; then : > \"$d/cap_err\"; exit 127; fi; "
+    "exit \"$rc\""))
+
+;; Executes argv under timeout with vetted absolute helpers and bounded stdout/stderr (<= 65537 B), returning #[launched rc out err trunc].
+(def- exec-subproc ((tout i64) (dir str) (env-pairs any) (argv (list str))) -> (vec any) (!fs !exec !try)
+  (let* ((mkf (sh/sys-which "mkfifo"))
+         (hd (sh/sys-which "head"))
+         (ct (sh/sys-which "cat")))
+    (if (or (null mkf) (null hd) (null ct))
+      (vec nil 127 "" "missing required system utility (mkfifo/head/cat)" nil)
+      (let* ((tmp-r (xa-try (lambda () (sh/mktemp-dir "alien_mcp_io"))))
+             (td (if (and (eq (at tmp-r 0) 'ok) (stringp (at tmp-r 1))) (str (at tmp-r 1)) "")))
+        (if (= (len td) 0)
+          (vec nil 1 "" "failed to create temp capture directory" nil)
+          (let* ((wrap-argv (append (list "/bin/sh" "-c" (bounded-sh-script) "_" td (str mkf) (str hd) (str ct)) argv))
+                 (raw (if (= (len dir) 0)
+                        (sh/exec-timeout tout env-pairs wrap-argv "")
+                        (let ((tbin (sh/sys-which "timeout")))
+                          (if (null tbin)
+                            (vec 127 "" "exec-timeout: timeout not found (refusing to run without a time limit)")
+                            (sh/exec-in-dir dir env-pairs
+                              (cons (str tbin) (cons "-k" (cons "2" (cons "--" (cons (str tout) wrap-argv))))) "")))))
+                 (rc (int (at raw 0)))
+                 (ob (sh/read-file-or (sh/path-join td "ob") ""))
+                 (eb (sh/read-file-or (sh/path-join td "eb") ""))
+                 (fb-err (if (> (len eb) 0) eb (str (at raw 2))))
+                 (no-timeout (and (= rc 127) (has-sub fb-err "exec-timeout: timeout not found")))
+                 (started-r (xa-try (lambda () (sh/file-p (sh/path-join td "started")))))
+                 (started (and (eq (at started-r 0) 'ok) (eq (at started-r 1) t)))
+                 (cap-err-r (xa-try (lambda () (sh/file-p (sh/path-join td "cap_err")))))
+                 (cap-err (and (eq (at cap-err-r 0) 'ok) (eq (at cap-err-r 1) t)))
+                 (err-out (if cap-err
+                            (if (> (len fb-err) 0) (cat "output capture drainer failed: " fb-err) "output capture drainer failed")
+                            fb-err))
+                 (trunc (or (> (len ob) (max-output-bytes)) (> (len eb) (max-output-bytes))))
+                 (_rm (xa-try (lambda () (sh/rm-rf td)))))
+            (vec (and (not no-timeout) started (not cap-err)) rc ob err-out trunc)))))))
+
+;; Selects default timeout seconds per op (180s for Lean-backed verification, 90s otherwise).
+(def- default-timeout-for ((op str) (args any)) -> i64
+  (if (or (in-list-p op (list "verify_compile" "verify_lean" "mutate"))
+          (and (equal op "compile") (mapp args) (json/json-true-p (get args "verify_compile"))))
+    180
+    90))
+
+;; True when op invokes Lean or repo-anchored tools that need working directory set to Env-repo.
+(def- needs-repo-dir-p ((op str) (args any)) -> bool
+  (or (in-list-p op (list "mutate" "verify_compile" "verify_lean"))
+      (and (equal op "compile") (mapp args) (json/json-true-p (get args "verify_compile")))))
+
+;; Dispatches argv building, bounded subprocess execution, and honest status mapping for one op.
+(def- run-op-with-src ((env Env) (op str) (args any) (src str)) -> (pair bool str) (!io !fs !exec !try)
+  (let ((tr (opt-i64 args "timeout" (default-timeout-for op args))))
+    (if (null (car tr))
+      (cons nil (exec-json op "INVALID_INPUT" nil nil 0 "" (str (cdr tr))))
+      (let* ((t0 (int (cdr tr)))
+             (tout
+               (cond
+                 ((< t0 1) 1)
+                 ((> t0 300) 300)
+                 (t t0)))
+             (built (cond
+                      ((equal op "check") (argv-check env args src))
+                      ((equal op "compile") (argv-compile env args src tout))
+                      ((equal op "opt_notes") (argv-opt-notes env args src))
+                      ((in-list-p op (list "verify_native" "verify_lean" "verify_compile" "verify_ir" "opt_egraph"))
+                       (argv-verify env op args src tout))
+                      (t (argv-misc env op args src)))))
+        (if (null (car built))
+          (let ((msg (str (cdr built))))
+            (cons nil (exec-json op (err-status msg) nil nil 0 "" msg)))
+          (let* ((dir (if (needs-repo-dir-p op args) (Env-repo env) ""))
+                 (env-pairs (if (and (equal op "verify_lean") (> (len (Env-lean env)) 0))
+                              (list (cons "PATH" (cat (sh/dirname (Env-lean env)) ":/usr/bin:/bin")))
+                              nil))
+                 (er (exec-subproc tout dir env-pairs (cdr built)))
+                 (launched (eq (at er 0) t))
+                 (rc (int (at er 1)))
+                 (out-s (str (at er 2)))
+                 (err-s (str (at er 3)))
+                 (no-timeout (and (not launched) (= rc 127) (has-sub err-s "exec-timeout: timeout not found")))
+                 (ok (and launched (= rc 0)))
+                 (st (cond
+                       (no-timeout "SKIPPED_NO_BIN")
+                       ((not launched) "ERROR")
+                       ((= rc 0)
+                        (cond
+                          ((equal op "verify_native") "PROVED_NATIVE")
+                          ((equal op "verify_lean") "PROVED_LEAN")
+                          ((or (equal op "verify_compile")
+                               (and (equal op "compile") (mapp args) (json/json-true-p (get args "verify_compile"))))
+                           "PROVED_TV")
+                          (t "PASS")))
+                       ((and (equal op "opt_notes") (= rc 2)) "FALLBACK_GATE_TRIPPED")
+                       ((= rc 124) "TIMEOUT")
+                       (t "FAIL"))))
+            (cons ok (exec-json op st ok launched rc out-s err-s))))))))
+
+;; ---------------------------------------------------------------------------
+;; MCP JSON-RPC 2.0 Handler & Stdio Loop
+;; ---------------------------------------------------------------------------
+
+;; Negotiates an MCP protocolVersion against the server's explicit supported allowlist.
+(def- negotiate-proto ((req-ver str)) -> str
+  (if (in-list-p req-ver (mcp-supported-protos)) req-ver (mcp-default-proto)))
+
+;; True when JSON-RPC params was omitted (has-params is nil) or is a JSON object map.
+(def- valid-obj-or-absent-p ((has-params bool) (params any)) -> bool
+  (or (not has-params) (mapp params)))
+
+;; Validates MCP 2025-06-18 initialize params (protocolVersion, capabilities object, clientInfo.name & version).
+(def- validate-init-params ((has-params bool) (params any)) -> (pair bool str)
+  (cond
+    ((or (not has-params) (not (mapp params)))
+     (cons nil "initialize requires a params JSON object"))
+    ((not (has params "protocolVersion"))
+     (cons nil "initialize requires protocolVersion"))
+    (t
+     (let ((pr (opt-str params "protocolVersion" "")))
+       (cond
+         ((or (null (car pr)) (= (len (cdr pr)) 0))
+          (cons nil "initialize protocolVersion must be a non-empty string"))
+         ((or (not (has params "capabilities")) (not (mapp (get params "capabilities"))))
+          (cons nil "initialize requires a capabilities JSON object"))
+         ((or (not (has params "clientInfo")) (not (mapp (get params "clientInfo"))))
+          (cons nil "initialize requires a clientInfo JSON object"))
+         (t
+          (let ((ci (get params "clientInfo")))
+            (cond
+              ((or (not (has ci "name")) (not (stringp (get ci "name"))) (= (len (str (get ci "name"))) 0))
+               (cons nil "initialize clientInfo.name must be a non-empty string"))
+              ((or (not (has ci "version")) (not (stringp (get ci "version"))) (= (len (str (get ci "version"))) 0))
+               (cons nil "initialize clientInfo.version must be a non-empty string"))
+              (t (cons t (cdr pr)))))))))))
+
+;; Validates optional tools/list cursor field when provided (must be a non-null string).
+(def- valid-tools-list-params-p ((has-params bool) (params any)) -> bool
+  (cond
+    ((not has-params) t)
+    ((not (mapp params)) nil)
+    ((not (has params "cursor")) t)
+    (t (stringp (get params "cursor")))))
+
+;; Dispatches one validated JSON-RPC 2.0 frame for MCP protocol methods.
+(def- handle-frame ((env Env) (frame any)) -> (? str) (!io !fs !exec !try)
+  (let ((kind (get frame "kind")))
+    (if (not (eq kind 'request))
+      nil
+      (let ((id (get frame "id"))
+            (method (str (get frame "method")))
+            (has-params (eq (get frame "has-params") t))
+            (params (get frame "params")))
+        (cond
+          ((or (null id) (json/json-null-p id))
+           (safe-encode-error 'json-null (rpc/err-invalid-request) "MCP request id cannot be null"))
+          ((equal method "initialize")
+           (let ((ivr (validate-init-params has-params params)))
+             (if (null (car ivr))
+               (safe-encode-error id (rpc/err-invalid-params) (cdr ivr))
+               (safe-encode-result id
+                 (map "protocolVersion" (negotiate-proto (cdr ivr))
+                      "capabilities" (map "tools" (map "listChanged" 'json-false))
+                      "serverInfo" (map "name" (mcp-server-name) "version" (mcp-server-version)))))))
+          ((equal method "ping")
+           (if (not (valid-obj-or-absent-p has-params params))
+             (safe-encode-error id (rpc/err-invalid-params) "ping params must be a JSON object")
+             (safe-encode-result id (map))))
+          ((equal method "tools/list")
+           (if (not (valid-tools-list-params-p has-params params))
+             (safe-encode-error id (rpc/err-invalid-params) "tools/list params must be a JSON object with optional string cursor")
+             (safe-encode-result id (mcp-tools-map))))
+          ((equal method "tools/call")
+           (handle-tool-call env id params))
+          (t
+           (safe-encode-error id (rpc/err-method-not-found) (cat "Method not found: " method))))))))
+
+;; Dispatches MCP tools/call for alien_search and alien_execute with strict non-nullable param typing.
+(def- handle-tool-call ((env Env) (id any) (params any)) -> str (!io !fs !exec !try)
+  (if (not (mapp params))
+    (safe-encode-error id (rpc/err-invalid-params) "tools/call params must be a JSON object")
+    (let ((nr (opt-str params "name" ""))
+          (has-args (has params "arguments"))
+          (raw-args (get params "arguments")))
+      (cond
+        ((null (car nr)) (safe-encode-error id (rpc/err-invalid-params) (cdr nr)))
+        ((and has-args (not (mapp raw-args)))
+         (safe-encode-error id (rpc/err-invalid-params) "tools/call arguments must be a JSON object"))
+        ((equal (cdr nr) "alien_search")
+         (handle-search-call id (if has-args raw-args (map))))
+        ((equal (cdr nr) "alien_execute")
+         (handle-execute-call env id (if has-args raw-args (map))))
+        (t
+         (safe-encode-error id (rpc/err-invalid-params) (cat "Unknown tool: " (cdr nr))))))))
+
+;; Validates alien_search arguments and encodes the compact or verbose catalog reply.
+(def- handle-search-call ((id any) (targs any)) -> str
+  (let ((qr (opt-str targs "query" ""))
+        (cr (opt-str targs "category" "")))
+    (cond
+      ((null (car qr)) (safe-encode-error id (rpc/err-invalid-params) (cdr qr)))
+      ((null (car cr)) (safe-encode-error id (rpc/err-invalid-params) (cdr cr)))
+      (t
+       (let ((vr (opt-bool-val targs "verbose" (> (len (cdr qr)) 0))))
+         (if (null (car vr))
+           (safe-encode-error id (rpc/err-invalid-params) (cdr vr))
+           (safe-encode-result id (tool-reply-map (build-search-json (cdr qr) (cdr cr) (eq (cdr vr) t)) nil))))))))
+
+;; Validates alien_execute arguments and runs the requested compiler/toolchain operation.
+(def- handle-execute-call ((env Env) (id any) (targs any)) -> str (!io !fs !exec !try)
+  (let ((opr (opt-str targs "op" ""))
+        (has-oargs (has targs "args"))
+        (raw-oargs (get targs "args")))
+    (cond
+      ((or (null (car opr)) (= (len (cdr opr)) 0))
+       (safe-encode-error id (rpc/err-invalid-params) "alien_execute requires non-empty string 'op'"))
+      ((and has-oargs (not (mapp raw-oargs)))
+       (safe-encode-error id (rpc/err-invalid-params) "alien_execute 'args' must be a JSON object"))
+      (t
+       (let* ((oargs (if has-oargs raw-oargs (map)))
+              (r (run-op env (cdr opr) oargs)))
+         (safe-encode-result id (tool-reply-map (cdr r) (not (car r)))))))))
+
+;; Writes one JSON-RPC line safely to stdout, returning true on success.
+(def- write-line-safe ((frame str)) -> bool (!io !try)
+  (let ((w (xa-try (lambda () (write-stdout (cat frame "\n"))))))
+    (eq (at w 0) 'ok)))
+
+;; Processes one newline-delimited JSON-RPC frame, preserving request id on unexpected internal errors.
+(def- process-line ((env Env) (line str)) -> bool (!io !fs !exec !try)
+  (cond
+    ((> (len line) (max-line-bytes))
+     (write-line-safe (safe-encode-error 'json-null (rpc/err-invalid-request) "request line exceeds 8 MiB limit")))
+    ((= (len (s/trim line)) 0) t)
+    (t
+     (let ((pr (rpc/parse-single-frame line)))
+       (if (null (car pr))
+         (let ((err (cdr pr)))
+           (write-line-safe (safe-encode-error (get err "id") (get err "code") (str (get err "message")))))
+         (let* ((frame (cdr pr))
+                (fid (if (eq (get frame "kind") 'request) (get frame "id") 'json-null))
+                (hr (xa-try (lambda () (handle-frame env frame)))))
+           (cond
+             ((not (eq (at hr 0) 'ok))
+              (write-line-safe (safe-encode-error fid (rpc/err-internal) "internal server error")))
+             ((stringp (at hr 1)) (write-line-safe (str (at hr 1))))
+             (t t))))))))
+
+;; Appends bytes chunk[i..end) into affine !strbuf in O(end - i).
+(def- push-u8-range! ((sb !strbuf) (chunk u8-vec) (i i64) (end i64)) -> !strbuf
+  (if (>= i end)
+    sb
+    (push-u8-range! (strbuf-push-byte! sb (u8-vec-ref chunk i)) chunk (+ i 1) end)))
+
+;; Processes all complete lines inside chunk starting at pos, discarding lines over 8 MiB in O(1) memory and recovering on LF.
+(def- stdio-consume-chunk ((env Env) (chunk u8-vec) (pos i64) (clen i64)
+                           (sb !strbuf) (discard bool)) -> i64 (!io !fs !exec !try)
+  (if (>= pos clen)
+    (stdio-read-loop env sb discard)
+    (let ((nl (u8-vec-find chunk 10 pos)))
+      (if (< nl 0)
+        (let ((rem (- clen pos)))
+          (if (or discard (> (+ (strbuf-len sb) rem) (max-line-bytes)))
+            (stdio-read-loop env (strbuf-clear! sb) t)
+            (stdio-read-loop env (push-u8-range! sb chunk pos clen) nil)))
+        (let ((seg-len (- nl pos)))
+          (if (or discard (> (+ (strbuf-len sb) seg-len) (max-line-bytes)))
+            (if (write-line-safe
+                  (safe-encode-error 'json-null (rpc/err-invalid-request) "request line exceeds 8 MiB limit"))
+              (stdio-consume-chunk env chunk (+ nl 1) clen (strbuf-clear! sb) nil)
+              1)
+            (let* (((sb1 !strbuf) (push-u8-range! sb chunk pos nl))
+                   (line (strbuf-to-str sb1))
+                   (ok (process-line env line)))
+              (if ok
+                (stdio-consume-chunk env chunk (+ nl 1) clen (strbuf-new 256) nil)
+                1))))))))
+
+;; Reads 64 KiB raw stdin chunks via sys-fd-read-bytes so arbitrarily large lines never OOM or terminate the session.
+(def- stdio-read-loop ((env Env) (sb !strbuf) (discard bool)) -> i64 (!io !fs !exec !try)
+  (let ((rr (xa-try (lambda () (sys-fd-read-bytes 0 65536)))))
+    (if (not (eq (at rr 0) 'ok))
+      (progn (write-line-safe (safe-encode-error 'json-null (rpc/err-internal) "stdin read error")) 1)
+      (let* ((chunk (at rr 1))
+             (clen (u8-vec-len chunk)))
+        (if (= clen 0)
+          (cond
+            (discard
+             (if (write-line-safe
+                   (safe-encode-error 'json-null (rpc/err-invalid-request) "request line exceeds 8 MiB limit"))
+               0
+               1))
+            ((> (strbuf-len sb) 0)
+             (if (process-line env (strbuf-to-str sb)) 0 1))
+            (t 0))
+          (stdio-consume-chunk env chunk 0 clen sb discard))))))
+
+;; Runs bounded chunked newline-delimited JSON-RPC MCP stdio loop with O(1)-memory oversized-line recovery.
+(def- serve-stdio ((env Env)) -> i64 (!io !fs !exec !try)
+  (stdio-read-loop env (strbuf-new 256) nil))
+
+;; ---------------------------------------------------------------------------
+;; Self-Test & CLI Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Records one self-test check as (pass . fail).
+(def- check ((tally (pair i64 i64)) (ok bool) (label str) (detail str)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) (cons (+ (car tally) 1) (cdr tally)))
+    (progn (print (cat "[FAIL] " label ": " detail)) (cons (car tally) (+ (cdr tally) 1)))))
+
+;; Runs pure catalog, validation, security, JSON-RPC, and live compiler/Lean checks.
+(def- self-test ((env Env)) -> i64 (!io !fs !exec !try)
+  (let* ((t0 (cons 0 0))
+         (t1 (check t0 (= (len (op-catalog)) 19) "catalog exposes 19 compiler/toolchain ops" (str (len (op-catalog)))))
+         (t2 (check t1 (has-sub (build-search-json "verify" "" t) "verify_native") "search finds verify_native" ""))
+         (t3 (check t2 (not (safe-arg-p "--evil")) "safe-arg-p blocks leading-dash flag injection" ""))
+         (t4 (check t3 (and (not (valid-caps-p "io,bogus")) (not (valid-caps-p "none,io")) (not (valid-caps-p "all,io")))
+                    "valid-caps-p blocks bogus and combined none/all capabilities" ""))
+         (t5 (check t4 (not (car (argv-check env (map "strict_types" 'json-true "no_typecheck" 'json-true) "a.aln")))
+                    "check rejects conflicting strict_types + no_typecheck" ""))
+         (t6 (let ((tl (handle-frame env (cdr (rpc/parse-single-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")))))
+               (check t5 (and (stringp tl) (has-sub (str tl) "\"alien_search\"") (has-sub (str tl) "\"alien_execute\""))
+                      "tools/list exposes alien_search and alien_execute" "")))
+         (t7 (check t6 (null (handle-frame env (cdr (rpc/parse-single-frame "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))))
+                    "notifications emit nil" ""))
+         (t8 (check t7 (null (handle-frame env (cdr (rpc/parse-single-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"))))
+                    "response frames emit nil" ""))
+         (t9 (check t8 (not (car (run-op env "execute_bad" (map)))) "unknown op fails cleanly" ""))
+         (t10 (check t9 (not (car (run-op env "check" (map "file_path" "/etc/passwd")))) "path outside allowed roots rejected" ""))
+         (t11 (check t10 (not (car (run-op env "compile" (map "code" "(def main () 0)" "out" "build/alien-fmt"))))
+                     "compile blocks writing into build/" ""))
+         (t12 (check t11 (not (car (run-op env "compile" (map "code" "(def main () 0)" "out" ".git/hooks/pre-commit"))))
+                     "compile blocks writing into .git/" "")))
+    (self-test-live env t12)))
+
+;; Runs live compiler and optional Lean checks inside self-test.
+(def- self-test-live ((env Env) (tally (pair i64 i64))) -> i64 (!io !fs !exec !try)
+  (let* ((snip "(def inc ((x i64)) -> i64 (requires (and (>= x 0) (< x 1000))) (ensures (= result (+ x 1))) (+ x 1)) (def main () -> i64 (inc 41))")
+         (t1 (let ((r (run-op env "status" (map))))
+               (check tally (and (car r) (has-sub (cdr r) "\"op\":\"status\"")) "status op runs" (cdr r))))
+         (t2 (if (= (len (Env-alien env)) 0)
+               (progn (print "[SKIP] live verify_native: alien CLI not found") t1)
+               (let ((r (run-op env "verify_native" (map "code" snip))))
+                 (check t1 (and (car r) (has-sub (cdr r) "PROVED_NATIVE")) "live verify_native proves inline code" (cdr r)))))
+         (t3 (if (or (= (len (Env-alien env)) 0) (= (len (Env-lean env)) 0))
+               (progn (print "[SKIP] live verify_lean: alien or lean not found") t2)
+               (let ((r (run-op env "verify_lean" (map "code" snip))))
+                 (check t2 (and (car r) (has-sub (cdr r) "PROVED_LEAN")) "live verify_lean proves inline code" (cdr r))))))
+    (print (cat "alien-mcp self-test: " (str (car t3)) " passed, " (str (cdr t3)) " failed"))
+    (if (= (cdr t3) 0) 0 1)))
+
+;; Prints CLI usage help.
+(def- usage () -> str
+  "Usage: alien-mcp.aln [--stdio | --search [QUERY] | --execute OP JSON_ARGS | --self-test | --help]
+  (no option), --stdio      serve MCP JSON-RPC 2.0 over stdin/stdout (compile with alien-run --build-only)
+  --search [QUERY]           search the 19 supported compiler/toolchain operations as JSON
+  --execute OP JSON_ARGS     execute one operation once with a strict JSON arguments object
+  --self-test                run pure, security, JSON-RPC, and live compiler/Lean checks
+Environment: ALIEN_MCP_REPO, ALIEN_REPO, ALIEN_BIN, ALIEN_MCP_ALLOWED_ROOTS, ALIEN_MCP_ALLOW_RUN=1")
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((or (null args) (and (equal (car args) "--stdio") (null (cdr args))))
+       (serve-stdio (discover)))
+      ((and (or (equal (car args) "--help") (equal (car args) "-h")) (null (cdr args)))
+       (progn (print (usage)) 0))
+      ((and (equal (car args) "--search") (or (null (cdr args)) (null (cddr args))))
+       (let ((q (if (pairp (cdr args)) (cadr args) "")))
+         (progn (print (build-search-json q "" (> (len q) 0))) 0)))
+      ((and (equal (car args) "--execute") (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args))))
+       (let* ((op (cadr args))
+              (raw (car (cddr args)))
+              (pr (json/parse-unique raw)))
+         (if (or (null (car pr)) (not (mapp (cdr pr))))
+           (progn (print-err "alien-mcp: JSON_ARGS must be a strict JSON object with unique keys") 2)
+           (let ((res (run-op (discover) op (cdr pr))))
+             (print (cdr res))
+             (if (car res) 0 1)))))
+      ((and (equal (car args) "--self-test") (null (cdr args)))
+       (self-test (discover)))
+      (t (progn (print-err (usage)) 2)))))

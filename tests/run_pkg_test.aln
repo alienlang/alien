@@ -25,6 +25,7 @@
 ;;;   fastpaths  cross-library regressions (tests/core/lib_fastpaths_test.aln), plus atomic writes with a 255-byte
 ;;;         basename and the fs_safe contract when CWD has been removed (-O1 and -O1 GC64K binaries).
 ;;;   lsp   live JSON-RPC sessions of tools/scripts/alien-lsp.aln over piped stdio (tests/stdlib/text/lsp_e2e_test.aln, -O1/-O2)
+;;;   mcp   live JSON-RPC MCP sessions of tools/scripts/alien-mcp.aln over piped stdio (tests/stdlib/text/mcp_e2e_test.aln, -O1/-O2)
 ;;;   prop  prop property-testing suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64),
 ;;;         compile checks of prop and its JSON/xa-try adapters, and the live tools/scripts/alien-prop.aln smoke
 ;;;         test (tests/tooling/prop_cli_test.aln).
@@ -3424,6 +3425,8 @@
       (rt run-deleted-cwd "o1" "-O1" (tmp "fastpaths_o1") nil) (rt run-deleted-cwd "o1gc" "-O1 GC64K" (tmp "fastpaths_o1") ("--gc-size" "65536"))))
     ;; Section lsp: live end-to-end sessions of tools/scripts/alien-lsp.aln over piped stdio, from -O1 and -O2 drivers.
     (sec "lsp" '((ra run-modes "lsp_e2e" "tests/stdlib/text/lsp_e2e_test.aln" nil "ALL_TESTS_PASSED" (o1 o2))))
+    ;; Section mcp: live end-to-end sessions of tools/scripts/alien-mcp.aln over piped stdio, from -O1 and -O2 drivers.
+    (sec "mcp" '((ra run-modes "mcp_e2e" "tests/stdlib/text/mcp_e2e_test.aln" nil "ALL_TESTS_PASSED" (o1 o2))))
     ;; Section prop: prop strict pure suite in every mode and on AArch64, compile checks of prop (zero caps,
     ;; strict types) and its JSON and xa-try adapters, and the live tools/scripts/alien-prop.aln smoke test.
     (sec "prop" '((rat run-pdf-compiles ("prop"))
@@ -4912,7 +4915,7 @@
 ;; Valid CLI section names accepted by run_pkg_test.aln.
 (def valid-sections ()
   (list
-    "all" "pkg" "fs" "pure" "eccqr" "os" "fastpaths" "lsp" "prop" "regex"
+    "all" "pkg" "fs" "pure" "eccqr" "os" "fastpaths" "lsp" "mcp" "prop" "regex"
     "deflate" "gzip_checked" "zstd" "lz4" "lz4_checked" "bzip2xz" "bzip2_checked" "xz_checked" "crypto" "cryptoproto"
     "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown"
     "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath"
@@ -4960,7 +4963,7 @@
 ;; Deduplicated ordered list of every individual library suite section for parallel `all` dispatch.
 (def- all-individual-sections () -> (list str)
   (list
-    "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "prop" "regex" "deflate"
+    "eccqr" "pkg" "fs" "pure" "os" "fastpaths" "lsp" "mcp" "prop" "regex" "deflate"
     "crypto" "wasm" "archive" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime"
     "markdown" "semver" "http1" "base64" "csv" "template" "glob" "cbor" "xml" "cidr"
     "jsonpath" "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch"
@@ -5172,7 +5175,7 @@
     (cond
       ((not (valid-sections-in-idx-p sections idx (fx= cid 0)))
        (progn
-         (print-err "usage: tests/run_pkg_test.aln [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth] ...")
+         (print-err "usage: tests/run_pkg_test.aln [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
