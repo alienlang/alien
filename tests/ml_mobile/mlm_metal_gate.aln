@@ -1,0 +1,300 @@
+;;; tests/ml_mobile/mlm_metal_gate.aln -- Builds, target audits, and mutants for the Step 4 and Step 9 Metal gates.
+;;; The oracles are in rt_metal_gate.aln. Fast runs execute them once; full runs add Valgrind, the seven native
+;;; targets, and every mutant of the Alien-S leaves, the table checker, and their C callers.
+
+(module mlm_metal_gate
+  (import sh :as sh)
+  (import str :as s)
+  (import mlm_test_common :as tc)
+  (export Sources make-sources run c-mutants)
+
+  ;; Run a build step; a failed build is an error, never a killed mutant.
+  (def- checked ((argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "metal gate: " (string-join argv " ") "\n" (at r 1) (at r 2))))))
+
+  ;; The Alien sources under test, from the suite's inputs: the plan gate and string match leaves, the admission
+  ;; ledger leaves, and the table checker.
+  (struct Sources (gate str) (ledger str) (table str))
+
+  ;; Build one freestanding leaf object for an ELF64 or Mach-O target.
+  (def- leaf ((src str) (qdef str) (arch str) (fmt (list str)) (obj str)) -> str !exec
+    (checked (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--src" src
+                           "--quoted-def" qdef "--target" arch "--visibility" "hidden" "--out" obj) fmt))
+    obj)
+
+  ;; Build a leaf module for this host.
+  (def- host-leaf ((src str) (qdef str) (obj str)) -> str (!io !exec)
+    (let ((h (tc/host-alien-target)))
+      (leaf src qdef (if (s/starts-with h "x86") "x86-64-none" "aarch64-none")
+            (if (s/contains h "apple") (list "--format" "macho64" "--platform" "macos" "--minos" "14.0")
+              (list "--format" "elf64"))
+            obj)))
+
+  ;; Compile the oracle binary's Alien object, taking ml_mobile.metal_qual from the first library root that has it.
+  (def- oracle-obj ((entry str) (roots (list str)) (obj str)) -> str (!io !exec)
+    (checked (append (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                           "--target" (tc/host-alien-target) "--file" entry "--out-obj" obj) roots))
+    obj)
+
+  ;; Link and run one oracle binary.
+  (def- oracle ((cc str) (objs (list str)) (bin str)) -> (vec any) (!io !exec)
+    (checked (append (cons cc objs) (append (list "-o" bin "-lm") (tc/host-link-libs))))
+    (sh/exec-cmd (list bin) ""))
+
+  ;; A mutant dies only by exit 1 with the oracle's own report.
+  (def- must-die ((what str) (r (vec any)) (report str)) -> i64
+    (if (and (fx= (at r 0) 1) (s/contains (cat (at r 1) (at r 2)) report)) 1
+      (error (cat "metal gate mutant not killed: " what "\nexit " (str (at r 0)) "\n" (at r 1) (at r 2)))))
+
+  ;; Replace exactly one occurrence of the mutated text.
+  (def- mutate ((src str) (m (pair str str))) -> str !fs-ro
+    (let ((text (tc/mutate-source (read-file src) (car m) (cdr m))))
+      (if (null text) (error (cat "metal gate mutation drift: " (car m))) text)))
+
+  ;; Mutants of ampk_mtl_plan_gate and ampk_mtl_str_op: every limit, cost, record offset, and reason.
+  (def- gate-mutations () -> (list (pair str str))
+    (list (cons "(!= (load-u32 meta 0) 1)" "(> (load-u32 meta 0) 2)")
+          (cons "(u> (- sc 1) 65535)" "(u> (- sc 1) 65536)")
+          (cons "(u> (- sc 1) 65535)" "(> (- sc 1) 65535)")
+          (cons "(> (load-u32 meta 44) 1048576)" "(>= (load-u32 meta 44) 1048576)")
+          (cons "(= hd 0)" "(= hd 8)")
+          (cons "(> hd 256)" "(>= hd 256)")
+          (cons "(> hd 256)" "(> hd 272)")
+          (cons "(bit-and hd 15)" "(bit-and hd 7)")
+          (cons "(bit-and hd 31)" "(bit-and hd 15)")
+          (cons "(u> eff 1048576)" "(u>= eff 1048576)")
+          (cons "(> (+ s0 sc) nops)" "(>= (+ s0 sc) nops)")
+          (cons "(< (len plan) (+ obase (shl nops 6)))" "(< (len plan) obase)")
+          (cons "(< (len tens) (+ 16 (shl nt 6)))" "(< (len tens) 16)")
+          (cons "(= op 17)) (set! nb 3))" "(= op 17)) (set! nb 2))")
+          (cons "(and (= op 3) (!= (bit-and fl 4) 0))" "(!= (bit-and fl 4) 0)")
+          (cons "(* pcap i0)" "pcap")
+          (cons "((= op 5) (if (> i0" "((= op 5) (if (>= i0")
+          (cons "(load-u32 plan (+ o 8))" "(load-u32 plan (+ o 12))")
+          (cons "(load-u32 plan (+ o 12))" "(load-u32 plan (+ o 8))")
+          (cons "(>= vid nv)" "(> vid nv)")
+          (cons "(>= tid nt)" "(> tid nt)")
+          (cons "(bit-and (load-u32 plan vo) 2147483647)" "(load-u32 plan vo)")
+          (cons "(> dt 31)" "(> dt 127)")
+          (cons "20740" "20736")
+          (cons "(> (load-u32 tens (+ to 16))" "(>= (load-u32 tens (+ to 16))")
+          (cons "(progn (set! nb (if (!= (bit-and fl 4) 0) 4 3))" "(progn (set! nb 3)")
+          (cons "(+ (load-u32 plan (+ vo 24)) 15)" "(load-u32 plan (+ vo 24))")
+          (cons "(set! disp (+ disp 1)) (set! nb 5)" "(set! nb 5)")
+          (cons "(+ voc 15)" "voc")
+          (cons "((= op 18) (set! nb 4))" "((= op 18) (set! nb 3))")
+          (cons "(bit-and fl 8)" "(bit-and fl 4)")
+          (cons "(* pcap (load-u32 meta 56))" "(* pcap (load-u32 meta 52))")
+          (cons "(* pcap (load-u32 meta 52))" "(* pcap (load-u32 meta 56))")
+          (cons "(!= (load-u32 plan (+ o 36)) 0)" "(> (load-u32 plan (+ o 36)) 1)")
+          (cons "(> op 11)" "(> op 12)")
+          (cons "(if (u> gx mgx)" "(if (u< gx mgx)")
+          (cons "(+ (load-u32 tens 4) 1)" "(load-u32 tens 4)")
+          (cons "(u>= wrapped cap48)" "(u> wrapped cap48)")
+          (cons "(put-u64! dem 24" "(put-u32! dem 24")
+          (cons "(if (u> mgx u32m) u32m mgx)" "mgx")
+          (cons "(if (u> mgx u32m) (return 14))" "(if (u> mgx u32m) (return 11))")
+          (cons "(put-u32! dem 40 12)" "(put-u32! dem 40 11)")
+          (cons "(> pcap (load-u32 env 0))" "(>= pcap (load-u32 env 0))")
+          (cons "(> disp (load-u32 env 4))" "(>= disp (load-u32 env 4))")
+          (cons "(> bind (load-u32 env 8))" "(>= bind (load-u32 env 8))")
+          (cons "(> mgx (load-u32 env 12))" "(>= mgx (load-u32 env 12))")
+          (cons "(u> r4 (load-u64 env 16))" "(u>= r4 (load-u64 env 16))")
+          (cons "(> sp1 (load-u32 env 24))" "(>= sp1 (load-u32 env 24))")
+          (cons "(u> wrapped (load-u64 env 32))" "(u>= wrapped (load-u64 env 32))")
+          (cons "(> 12 (load-u32 env 40))" "(>= 12 (load-u32 env 40))")
+          (cons "(> voc (load-u32 env 44))" "(>= voc (load-u32 env 44))")
+          (cons "(return (if (= cb 0) 1 0)))" "(return 1))")
+          (cons "(and (> i 1) (!= cb 0))" "(and (> i 0) (!= cb 0))")
+          (cons "(and (> i 1) (!= cb 0))" "(> i 1)")
+          (cons "(and (> i 0) (= cb 0))" "(= cb 0)")
+          (cons "(if (!= ca cb) (return 0))" "(if (< ca cb) (return 0))")
+          (cons "(= last 44)" "(= last 49)")))
+
+  ;; Mutants of ampk_open_admit and ampk_open_ledger_set: each limit, wrap guard, margin, total, and slot field.
+  (def- ledger-mutations () -> (list (pair str str))
+    (list (cons "(< flags 0)" "(< flags -1)")
+          (cons "(u> tot ceil)" "(u>= tot ceil)")
+          (cons "(!= ceil 0)" "(!= ceil 1)")
+          (cons "(u< s1 tot) " "")
+          (cons "(u< avail mrg) " "")
+          (cons "(u> s1 (- avail mrg))" "(u>= s1 (- avail mrg))")
+          (cons "(bit-and flags 1)" "(bit-and flags 2)")
+          (cons "(bit-and flags 2)" "(bit-and flags 1)")
+          (cons "(umulh cgb -3689348814741910323) 4)" "(umulh cgb -3689348814741910323) 5)")
+          (cons "33554432 q20)" "33554431 q20)")
+          (cons "(u> optm m0)" "(u< optm m0)")
+          (cons "(u< sc1 cgb) " "")
+          (cons "(u< cgh m1) " "")
+          (cons "(u> sc1 (- cgh m1))" "(u>= sc1 (- cgh m1))")
+          (cons "(while (<= off 1528)" "(while (<= off 1504)")
+          (cons "(put-u64! tab 0 s1)" "(put-u64! tab 0 tot)")
+          (cons "(put-u64! tab 8 sc1)" "(put-u64! tab 8 cgb)")
+          (cons "(put-u64! tab (+ off 16) cgb)" "(put-u64! tab (+ off 16) tot)")
+          (cons "(load-u64 opts 24)" "(load-u64 opts 16)")
+          (cons "(> slot 63)" "(> slot 62)")
+          (cons "(if (= (load-u64 tab off) 0) (return 0))" "(if (= (load-u64 tab off) 0) (return 1))")
+          (cons "(- (load-u64 tab 0) (load-u64 tab (+ off 8)))" "(load-u64 tab 0)")
+          (cons "(- (load-u64 tab 8) (load-u64 tab (+ off 16)))" "(load-u64 tab 8)")
+          (cons "(put-u64! tab off used)" "(put-u64! tab off 1)")))
+
+  ;; Mutants of the qualification table checker.
+  (def- table-mutations () -> (list (pair str str))
+    (list (cons "(byte d (fx- n 1)) 44)" "(byte d (fx- n 1)) 49)")
+          (cons "(fx= (qualrow-family a) (qualrow-family b))" "t")
+          (cons "(not (fx= (qualrow-profile a) (qualrow-profile b)))" "t")
+          (cons "(equal (qualrow-gpu a) (qualrow-gpu b))" "t")
+          (cons "(has (trie-pairs t0) node)" "nil")
+          (cons "(list (qualrow-msl r) nul" "(list nul")
+          (cons "(qualrow-os r) nul" "nul")
+          (cons "(qualrow-tag r) nul" "nul")
+          (cons "(prefix-p (qualrow-device r))" "t")
+          (cons "(and (not (null t0)) (all-unshadowed t0 rows))" "(not (null t0))")))
+
+  ;; Kill every mutant of one leaf module; the other objects stay as shipped.
+  (def- kill-leaf ((cc str) (dir str) (src str) (qdef str) (rest (list str)) (ms (list (pair str str))) (n i64))
+    -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) n
+      (let* ((base (cat dir "/leaf_mut" (str n))) (_ (write-file (cat base ".aln") (mutate src (car ms))))
+             (obj (host-leaf (cat base ".aln") qdef (cat base ".o"))))
+        (must-die (car (car ms)) (oracle cc (cons obj rest) base) "gate oracle mismatch")
+        (kill-leaf cc dir src qdef rest (cdr ms) (fx+ n 1)))))
+
+  ;; Kill every mutant of the table checker, compiled from a private library root.
+  (def- kill-table ((cc str) (dir str) (entry str) (src str) (rest (list str)) (ms (list (pair str str))) (n i64))
+    -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) n
+      (let* ((root (cat dir "/table_mut" (str n))) (_ (sh/mkdir-p (cat root "/ml_mobile")))
+             (_ (write-file (cat root "/ml_mobile/metal_qual.aln") (mutate src (car ms))))
+             (obj (oracle-obj entry (list "--lib-dir" root "--lib-dir" "lib") (cat root "/rt.o"))))
+        (must-die (car (car ms)) (oracle cc (cons obj rest) (cat root "/rt")) "gate oracle mismatch: table")
+        (kill-table cc dir entry src rest (cdr ms) (fx+ n 1)))))
+
+  ;; Mutants of the C callers: the model field behind each gate argument, and the admission order and hooks.
+  (def- c-mutations () -> (list (list str))
+    (let ((m "ext/ml_mobile/ampk_metal_meta.c") (o "ext/ml_mobile/ampk_open.c"))
+      (list (list m "(int64_t)m->lay.r4_size, (int64_t)m->lay.r5_off" "(int64_t)m->lay.r5_off, (int64_t)m->lay.r4_size")
+            (list m "m->eff_ctx, m->step_first_op" "1, m->step_first_op")
+            (list m "m->step_first_op, m->step_op_count," "m->step_first_op, 1,")
+            (list m "(int64_t)m->weights_size);" "0);")
+            (list m "out_demand, dem_len," "out_demand, 0,")
+            (list m "return r == AMPK_MTL_OK;\n}\n#if !defined(__APPLE__)" "return 1;\n}\n#if !defined(__APPLE__)")
+            (list o "mtl ? metal_bi : cpu_bi" "cpu_bi")
+            (list o "mtl >= req_metal" "mtl >= 0")
+            (list o "else if (mtl) *out_adm = 1;" "else if (mtl) *out_adm = 0;")
+            (list o "*out_mr = AMPK_MTL_REJ_BUDGET;" "*out_mr = AMPK_MTL_OK;")
+            (list o "? -1 : probe_cgroup_headroom" "? 0 : probe_cgroup_headroom")
+            (list o "opts ? (int64_t)sizeof(*opts) : 0" "0")
+            (list o "probe_cgroup_headroom(&cg_head) ? 3 : 1" "probe_cgroup_headroom(&cg_head) ? 1 : 1")
+            (list o "k_msg[-1 - r]" "k_msg[-2 - r]")
+            (list o "!opts->disable_avail_check" "opts->disable_avail_check")
+            (list o "(int64_t)ncg, mode == 1)" "(int64_t)nb, mode == 1)"))))
+
+  ;; objs with the object of C source src replaced by obj.
+  (def- swap ((objs (list str)) (src str) (obj str)) -> (list str)
+    (if (null objs) nil
+      (cons (if (s/ends-with (car objs) (cat "_" (sh/basename src) ".o")) obj (car objs)) (swap (cdr objs) src obj))))
+
+  ;; Kill each C mutant with the metal host suites; objs and flags come from the passing build.
+  (def- kill-c ((cc str) (dir str) (flags (list str)) (objs (list str)) (args (list str)) (ms (list (list str)))
+                (n i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) n
+      (let* ((m (car ms)) (base (cat dir "/c_mut" (str n)))
+             (_ (write-file (cat base ".c") (mutate (nth 0 m) (cons (nth 1 m) (nth 2 m)))))
+             (_ (checked (cons cc (append flags (list "-w" "-c" (cat base ".c") "-o" (cat base ".o"))))))
+             (linked (append (swap objs (nth 0 m) (cat base ".o")) (append (tc/host-link-libs) (list "-o" base))))
+             (_ (checked (cons cc linked))))
+        (must-die (nth 1 m) (sh/exec-cmd (cons base args) "") "[FAIL] rt_metal_host")
+        (kill-c cc dir flags objs args (cdr ms) (fx+ n 1)))))
+
+  ;; Run the C caller mutants against a passing rt_metal_host link.
+  (def c-mutants ((cc str) (dir str) (flags (list str)) (objs (list str)) (args (list str)))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let ((n (kill-c cc dir flags objs args (c-mutations) 0)))
+      (print (cat "[PASS] metal gate callers: " (str n) " C mutants killed by rt_metal_host"))
+      0))
+
+  ;; Whether decoded AArch64 code avoids the platform register x18 and the runtime's x28.
+  (def- regs-ok ((od str) (obj str)) -> bool !exec
+    (let ((dis (s/replace-all (checked (list od "-d" "--no-show-raw-insn" obj)) "0x" "#")))
+      (and (s/contains dis "ret")
+           (not (or (s/contains dis "x18") (s/contains dis "w18") (s/contains dis "x28") (s/contains dis "w28")
+                    (s/contains dis "<unknown>"))))))
+
+  ;; The ELF linker driver: a plain lld install needs an explicit flavor.
+  (def- elf-driver ((ld str)) -> (list str) !exec
+    (let ((real (or (sh/realpath ld) ld)))
+      (if (equal (sh/basename real) "lld") (list real "-flavor" "gnu") (list ld))))
+
+  ;; Link the C caller of the plan gate with its leaves into a shared image that must not export or import a leaf.
+  (def- shared-ok ((cc str) (ld str) (nm str) (triple str) (leaves (list str)) (base str)) -> bool !exec
+    (checked (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-fPIC" "-Oz" "-Wall" "-Wextra" "-Werror"
+                   "-Iext/ml_mobile" "-c" "ext/ml_mobile/ampk_metal_meta.c" "-o" (cat base ".caller.o")))
+    (checked (append (elf-driver ld) (append (list "-shared" (cat base ".caller.o") "-o" (cat base ".so")) leaves)))
+    (let ((dyn (checked (list nm "-D" (cat base ".so")))) (und (checked (list nm "-u" (cat base ".caller.o")))))
+      (and (s/contains und "ampk_mtl_plan_gate") (s/contains und "ampk_mtl_str_op")
+           (not (s/contains dyn "ampk_mtl_")))))
+
+  ;; Audit the leaf objects behind both C callers on one target. triple is "" for Mach-O, which the builds suite
+  ;; links with -dead_strip.
+  (def- target-ok ((srcs Sources) (cc str) (ld str) (nm str) (od str) (dir str) (name str) (arch str)
+                   (fmt (list str)) (triple str)) -> bool !exec
+    (let* ((base (cat dir "/" name))
+           (gate (leaf (sources-gate srcs) "xa-mlm-metal-meta-src" arch fmt (cat base ".gate.o")))
+           (ledger (leaf (sources-ledger srcs) "xa-mlm-open-fits-src" arch fmt (cat base ".ledger.o")))
+           (e3 (leaf "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" arch fmt (cat base ".e3.o"))))
+      (and (equal (s/trim (checked (list nm "-u" gate))) "") (equal (s/trim (checked (list nm "-u" ledger))) "")
+           (equal (s/trim (checked (list nm "-u" e3))) "")
+           (s/contains (checked (list nm gate)) "ampk_mtl_plan_gate")
+           (s/contains (checked (list nm ledger)) "ampk_open_admit")
+           (or (equal arch "x86-64-none") (and (regs-ok od gate) (regs-ok od ledger) (regs-ok od e3)))
+           (or (equal triple "") (shared-ok cc ld nm triple (list gate e3) base)))))
+
+  ;; All seven native targets.
+  (def- matrix ((srcs Sources) (cc str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let ((ld (tc/find-lld)) (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm"))
+          (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump")) (elf (list "--format" "elf64")))
+      (if (or (null ld) (null nm) (null od)) (tc/skip "metal gate targets: ld.lld, llvm-nm or llvm-objdump not found")
+        (let* ((mach (lambda ((p str) (v str)) -> (list str) (list "--format" "macho64" "--platform" p "--minos" v)))
+               (ok (lambda ((name str) (arch str) (fmt (list str)) (triple str)) -> bool
+                     (target-ok srcs cc (str ld) (str nm) (str od) dir name arch fmt triple))))
+          (if (and (ok "linux-x64" "x86-64-none" elf "x86_64-linux-gnu")
+                   (ok "linux-a64" "aarch64-none" elf "aarch64-linux-gnu")
+                   (ok "android-x64" "x86-64-none" elf "x86_64-linux-android29")
+                   (ok "android-a64" "aarch64-none" elf "aarch64-linux-android29")
+                   (ok "macos" "aarch64-none" (mach "macos" "14.0") "") (ok "ios" "aarch64-none" (mach "ios" "15.0") "")
+                   (ok "ios-sim" "aarch64-none" (mach "iossim" "15.0") ""))
+            (progn (print "[PASS] metal gate targets: 7 targets, no UND, x18/x28, or ELF dynamic leaf symbols") 0)
+            (error "metal gate target audit failed"))))))
+
+  ;; Run the oracle binary under Memcheck: every scenario buffer is an exact-size block.
+  (def- valgrind ((bin str)) -> i64 (!io !fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) (tc/skip "metal gate: valgrind not found")
+        (let ((r (sh/exec-cmd (list (str vg) "--error-exitcode=93" "--leak-check=full"
+                                    "--errors-for-leak-kinds=all" bin) "")))
+          (if (and (fx= (at r 0) 0) (s/contains (at r 2) "ERROR SUMMARY: 0 errors")
+                   (s/contains (at r 2) "in use at exit: 0 bytes"))
+            (progn (print "[PASS] metal gate oracles: Valgrind 0 errors, 0 bytes at exit") 0)
+            (error (cat (at r 1) (at r 2))))))))
+
+  ;; Run the oracles on the shipped leaves; full runs add the target audit, Valgrind, and the Alien mutants.
+  (def run ((srcs Sources) (dir str) (entry str) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (sh/which "clang")))
+      (if (or (null cc) (equal (tc/host-alien-target) "")) (tc/skip "metal gate: clang not found or unsupported host")
+        (let* ((_ (sh/mkdir-p dir)) (gate (host-leaf (sources-gate srcs) "xa-mlm-metal-meta-src" (cat dir "/gate.o")))
+               (ledger (host-leaf (sources-ledger srcs) "xa-mlm-open-fits-src" (cat dir "/ledger.o")))
+               (rt (oracle-obj entry (list "--lib-dir" "lib") (cat dir "/rt.o"))) (bin (cat dir "/oracle"))
+               (r (oracle (str cc) (list rt gate ledger) bin)))
+          (if (or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) "gate oracle passed")))
+            (error (cat "metal gate: " (at r 1) (at r 2))) nil)
+          (print "[PASS] metal gate oracles: 40000 plans, 6000 ledger steps, 29282 string pairs, 20000 tables")
+          (if (not full) 0
+            (let* ((n (kill-leaf (str cc) dir (sources-gate srcs) "xa-mlm-metal-meta-src" (list rt ledger)
+                                 (gate-mutations) 0))
+                   (n2 (kill-leaf (str cc) dir (sources-ledger srcs) "xa-mlm-open-fits-src" (list rt gate)
+                                  (ledger-mutations) n))
+                   (n3 (kill-table (str cc) dir entry (sources-table srcs) (list gate ledger) (table-mutations) 0)))
+              (print (cat "[PASS] metal gate mutants: " (str n2) " Alien-S and " (str n3) " Alien mutants killed"))
+              (fx+ (matrix srcs (str cc) dir) (valgrind bin)))))))))

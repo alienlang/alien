@@ -56,9 +56,6 @@ int pthread_set_qos_class_self_np(unsigned, int); long sysconf(int);
 #if defined(AMPK_USE_FUTEX)
 _Static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t) && _Alignof(_Atomic uint32_t) == _Alignof(uint32_t), "futex requires _Atomic uint32_t layout");
 #endif
-#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
-_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ml_mobile_host_native.aln assumes little-endian");
-#endif
 #if defined(__GNUC__) || defined(__clang__)
 #define POOL_NOINLINE static __attribute__((noinline))
 #define POOL_AINLINE static inline __attribute__((always_inline))

@@ -65,6 +65,8 @@ tests/ml_mobile/rt_msl_mxcsr_smoke.aln metal_emu,fmt,size
 tests/ml_mobile/test_metal_host.aln metal_host,fmt,size
 tests/ml_mobile/metal_host_test.c metal_host,size
 tests/ml_mobile/rt_metal_host_abi.aln metal_host,fmt,size
+tests/ml_mobile/mlm_metal_gate.aln metal_host,fmt,size
+tests/ml_mobile/rt_metal_gate.aln metal_host,fmt,size
 tests/ml_mobile/rt_metal_host_tests.aln metal_host,fmt,size
 tests/ml_mobile/rt_metal_host.aln metal_host,fmt,size
 tests/ml_mobile/test_speech.aln speech,fmt,size
@@ -132,6 +134,7 @@ lib/ml_mobile/packer_speech.aln pure,speech,mobile,metal_host,vision,fmt
 lib/ml_mobile/rt.aln pure,runtime,packer,speech,vision,fmt
 lib/ml_mobile/open_native.aln pure,builds,runtime,wasm,metal_host,speech,vision,fmt
 lib/ml_mobile/metal_native.aln pure,builds,runtime,wasm,metal_emu,metal_host,speech,vision,fmt
+lib/ml_mobile/metal_qual.aln pure,metal_host,fmt
 lib/ml_mobile/verify_quant.aln pure,fmt
 lib/ml_mobile/verify_layout.aln pure,fmt
 lib/ml_mobile/verify_plan.aln pure,fmt

@@ -44,8 +44,10 @@
 (extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-res c-ptr) (out-cg c-ptr)) -> void)
 (extern-c c-find-cg2-mount-fd "ampk_test_find_cgroup2_mount_fd"
   ((fd i32) (mnt c-ptr) (mnt-cap u64) (root c-ptr) (root-cap u64)) -> i32)
-(extern-c c-open-ledger-fits "ampk_open_ledger_fits"
-  ((bi c-ptr) (bi-len i64) (st c-ptr) (st-len i64) (flags i64)) -> i64)
+(extern-c c-open-admit "ampk_open_admit"
+  ((tab c-ptr) (tlen i64) (bi c-ptr) (blen i64) (opts c-ptr) (olen i64) (avail u64) (cgh u64) (flags i64)) -> i64)
+(extern-c c-open-ledger-set "ampk_open_ledger_set"
+  ((tab c-ptr) (tlen i64) (slot i64) (b u64) (bcg u64) (used i64)) -> i64)
 (extern-c c-open-parse-u64 "ampk_open_parse_u64"
   ((src c-ptr) (slen i64) (pos i64) (mode i64) (out c-ptr) (olen i64)) -> i64)
 (extern-c c-open-parse-meminfo "ampk_open_parse_meminfo"
@@ -76,8 +78,6 @@
   ((bits c-ptr) (blen i64) (out c-ptr) (olen i64) (lim i64) (maxc i64)) -> i64)
 (extern-c c-e3-select-tiers "ampk_pool_e3_select_big_tiers"
   ((cpus c-ptr) (clen i64) (freqs c-ptr) (flen i64) (mask c-ptr) (mlen i64)) -> i64)
-(extern-c c-e4-ledger-op "ampk_open_e4_ledger_op"
-  ((tab c-ptr) (tlen i64) (io c-ptr) (ilen i64) (slot i64) (mode i64)) -> i64)
 (extern-c c-e4-val-opts "ampk_open_e4_validate_opts"
   ((opts c-ptr) (olen i64) (flags i64) (ios i64)) -> i64)
 (extern-c c-e4-mem-zero "ampk_open_e4_mem_is_zero" ((buf c-ptr) (blen i64)) -> i64)
@@ -770,25 +770,43 @@
          (ok12 (fx= (c-open-find-cg0 sb n12) -1)))
     (and ok0 ok1 ok2 ok3 ok3b ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok10b ok11 ok12)))
 
-;; Direct boundary tests for freestanding Typed Alien-S ampk_open_ledger_fits including UINT64_MAX sum3 overflow.
-(def- check-open-fits-bounds ((bi int) (st int)) -> bool !ffi
-  (ffi-memset bi 0 88) (ffi-memset st 0 48)
+;; Claim the n free slots left in ledger tab; whether each claim returns the next slot in order.
+(def- fill-ledger ((tab int) (bi int) (i i64)) -> bool !ffi
+  (or (fx= i 64)
+      (and (fx= (c-open-admit tab 1552 bi 88 (ffi-null-ptr) 0 0 0 0) i) (fill-ledger tab bi (fx+ i 1)))))
+
+;; Direct boundary tests for freestanding Typed Alien-S ampk_open_admit and ampk_open_ledger_set: each reject
+;; reason, the exact host and cgroup limits, UINT64_MAX sums, a full ledger, resize, release, and slot reuse.
+(def- check-open-admit-bounds ((bi int) (tab int)) -> bool !ffi
+  (ffi-memset bi 0 88) (ffi-memset tab 0 1552)
   (wr-u64-lh bi 0 100 0) (wr-u64-lh bi 24 838860800 0) (wr-u64-lh bi 32 33554432 0)
-  (wr-u64-lh st 0 99 0)
-  (let* ((ok0 (fx= (c-open-ledger-fits bi 88 st 48 0) 1))
-         (_ (wr-u64-lh st 0 0 0))
-         (_ (wr-u64-lh st 16 4294967285 4294967295)) (_ (wr-u64-lh st 32 4294967295 4294967295))
-         (ok1 (fx= (c-open-ledger-fits bi 88 st 48 1) 2))
-         (_ (wr-u64-lh st 16 10 0)) (_ (wr-u64-lh st 32 33554542 0))
-         (ok2 (fx= (c-open-ledger-fits bi 88 st 48 1) 0))
-         (_ (wr-u64-lh st 40 880803839 0))
-         (ok3 (fx= (c-open-ledger-fits bi 88 st 48 3) 3))
-         (_ (wr-u64-lh st 40 880803840 0))
-         (ok4 (fx= (c-open-ledger-fits bi 88 st 48 3) 0))
-         (_ (wr-u64-lh st 8 50000000 0))
-         (ok5 (fx= (c-open-ledger-fits bi 88 st 48 3) 3))
-         (ok6 (fx= (c-open-ledger-fits bi 8 st 48 1) 2)))
-    (and ok0 ok1 ok2 ok3 ok4 ok5 ok6)))
+  (let* ((opts (fc/xalloc 64)) (nul (ffi-null-ptr)) (_ (ffi-memset opts 0 64))
+         (admit (lambda ((avail int) (cgh int) (fl i64)) -> i64 (c-open-admit tab 1552 bi 88 opts 64 avail cgh fl)))
+         (free-0 (lambda () -> bool (fx= (c-open-ledger-set tab 1552 0 0 0 0) 1)))
+         (_ (ffi-write-u64 opts 16 99))
+         (a0 (and (fx= (admit 0 0 0) -2) (fx= (c-open-admit tab 1551 bi 88 opts 64 0 0 0) -1)
+                  (fx= (c-open-admit tab 1552 bi 39 opts 64 0 0 0) -1) (fx= (admit 0 0 -1) -6)))
+         (_ (ffi-write-u64 opts 16 100))
+         (a1 (and a0 (fx= (admit 0 0 0) 0) (free-0)))
+         (_ (ffi-write-u64 opts 16 0))
+         (_ (wr-u64-lh tab 0 4294967285 4294967295))
+         (a2 (and a1 (fx= (admit (u64-or (u64-shl 1 63) (- (u64-shl 1 63) 1)) 0 1) -3)))
+         (_ (wr-u64-lh tab 0 10 0))
+         (a3 (and a2 (fx= (admit 33554541 0 1) -3) (fx= (admit 33554542 0 1) 0) (free-0)))
+         (a4 (and a3 (fx= (admit 33554542 880803839 3) -4) (fx= (admit 33554542 880803840 3) 0) (free-0)))
+         (_ (ffi-write-u64 opts 24 50000000))
+         (a5 (and a4 (fx= (admit 33554542 880803840 3) -4) (= (ffi-read-u64 tab 0) 10) (= (ffi-read-u64 tab 8) 0)))
+         (_ (wr-u64-lh tab 0 0 0))
+         (b0 (and a5 (fill-ledger tab bi 0) (fx= (c-open-admit tab 1552 bi 88 nul 0 0 0 0) -5)
+                  (= (ffi-read-u64 tab 0) 6400) (= (ffi-read-u64 tab 8) 53687091200)))
+         (b1 (and b0 (fx= (c-open-ledger-set tab 1552 5 350 500 1) 1) (= (ffi-read-u64 tab 0) 6650)
+                  (= (ffi-read-u64 tab 8) 52848230900) (fx= (c-open-ledger-set tab 1552 5 0 0 0) 1)
+                  (= (ffi-read-u64 tab 0) 6300) (= (ffi-read-u64 tab 8) 52848230400)
+                  (fx= (c-open-ledger-set tab 1552 5 9 9 1) 0) (fx= (c-open-ledger-set tab 1552 64 0 0 0) 0)
+                  (fx= (c-open-ledger-set tab 1552 -1 0 0 0) 0) (fx= (c-open-ledger-set tab 1551 6 0 0 0) 0)
+                  (fx= (c-open-admit tab 1552 bi 88 nul 0 0 0 0) 5) (= (ffi-read-u64 tab 0) 6400))))
+    (fc/xfree opts)
+    b1))
 
 ;; Verify Step 4 rechecks only avail-memory policy after custom reader callbacks (not backend/metal_profile_policy),
 ;; and verify ampk_budget preserves late backend selection after reader callbacks (CPU <-> METAL_REQUIRED).
@@ -837,12 +855,12 @@
 ;; Run all direct freestanding Typed Alien-S open_native.aln boundary tests.
 (def- check-open-native-bounds () -> bool (!io !ffi)
   (let* ((sb (fc/xalloc 256)) (db (fc/xalloc 128)) (rb (fc/xalloc 128))
-         (ob (fc/xalloc 16)) (bi (fc/xalloc 88)) (st (fc/xalloc 48))
+         (ob (fc/xalloc 16)) (bi (fc/xalloc 88)) (st (fc/xalloc 1552))
          (ok (if (or (= sb 0) (= db 0) (= rb 0) (= ob 0) (= bi 0) (= st 0))
                nil
                (and (check-open-num-bounds sb ob)
                     (check-open-cg-bounds sb db rb)
-                    (check-open-fits-bounds bi st)))))
+                    (check-open-admit-bounds bi st)))))
     (fc/xfree st) (fc/xfree bi) (fc/xfree ob) (fc/xfree rb) (fc/xfree db) (fc/xfree sb)
     (if ok t (progn (print-err "[FAIL] open_native.aln boundary checks failed") nil))))
 
@@ -1093,37 +1111,16 @@
                                           "O(1) ffi_last_err cache"))))
           (fc/xfree out16) (fc/xfree slots) k4)))))
 
-;; Direct Wave E4 leaf tests for host_e3_native.o (ledger_op, validate_opts, mem_is_zero, slab_align,
+;; Direct Wave E4 leaf tests for host_e3_native.o (validate_opts, mem_is_zero, slab_align,
 ;; pool_init_cfg, and sampling_bits f32->f64 packing).
-(def- fill-64-ledger ((tab int) (io int) (i i64)) -> bool (!ffi)
-  (if (fx>= i 64) t
-    (progn
-      (ffi-write-u64 io 16 100) (ffi-write-u64 io 24 200)
-      (if (fx= (c-e4-ledger-op tab 1536 io 32 0 0) i)
-        (fill-64-ledger tab io (fx+ i 1))
-        nil))))
-
 (def- check-e4-open-pool-ffi () -> bool (!io !ffi)
-  (let* ((tab (fc/xalloc 1536)) (io (fc/xalloc 64)) (opts (fc/xalloc 64)) (out (fc/xalloc 64)))
-    (if (or (= tab 0) (= io 0) (= opts 0) (= out 0))
-      (progn (fc/xfree out) (fc/xfree opts) (fc/xfree io) (fc/xfree tab) (e3-check-step nil "e4 alloc failed"))
+  (let* ((io (fc/xalloc 64)) (opts (fc/xalloc 64)) (out (fc/xalloc 64)))
+    (if (or (= io 0) (= opts 0) (= out 0))
+      (progn (fc/xfree out) (fc/xfree opts) (fc/xfree io) (e3-check-step nil "e4 alloc failed"))
       (progn
-        (ffi-memset tab 0 1536) (ffi-memset io 0 64) (ffi-memset opts 0 64) (ffi-memset out 0 64)
-        ;; 1) ledger_op: alloc 64 slots, full -> -1, update delta, release, double-release -> 0.
-        (let* ((k1 (e3-check-step (and (fill-64-ledger tab io 0)
-                                       (= (ffi-read-u64 io 0) 6400) (= (ffi-read-u64 io 8) 12800)
-                                       (fx= (c-e4-ledger-op tab 1536 io 32 0 0) -1))
-                                  "e4 ledger alloc+full"))
-               (_ (ffi-write-u64 io 16 350)) (_ (ffi-write-u64 io 24 500))
-               (k2 (and k1 (e3-check-step (and (fx= (c-e4-ledger-op tab 1536 io 32 5 1) 1)
-                                               (= (ffi-read-u64 io 0) 6650) (= (ffi-read-u64 io 8) 13100)
-                                               (fx= (c-e4-ledger-op tab 1536 io 32 5 2) 1)
-                                               (= (ffi-read-u64 io 0) 6300) (= (ffi-read-u64 io 8) 12600)
-                                               (fx= (c-e4-ledger-op tab 1536 io 32 5 2) 0)
-                                               (fx= (c-e4-ledger-op tab 1536 io 32 64 2) 0))
-                                          "e4 ledger update+release")))
-               ;; 2) validate_opts: short-slice fail-closed (-1), backend, policy, iOS disable, zero-ceiling, valid.
-               (_ (ffi-write-i32 opts 12 4))
+        (ffi-memset io 0 64) (ffi-memset opts 0 64) (ffi-memset out 0 64)
+        ;; 1) validate_opts: short-slice fail-closed (-1), backend, policy, iOS disable, zero-ceiling, valid.
+        (let* ((_ (ffi-write-i32 opts 12 4))
                (vo1 (and (fx= (c-e4-val-opts opts 63 7 0) -1) (fx= (c-e4-val-opts opts 64 2 0) 1)))
                (_ (ffi-write-i32 opts 12 3)) (_ (ffi-write-i32 opts 56 2))
                (vo2 (and vo1 (fx= (c-e4-val-opts opts 64 3 0) 2)))
@@ -1131,8 +1128,8 @@
                (vo3 (and vo2 (fx= (c-e4-val-opts opts 64 7 1) 3)
                          (fx= (c-e4-val-opts opts 64 7 0) 4)))
                (_ (ffi-write-u64 opts 16 1024))
-               (k3 (and k2 (e3-check-step (and vo3 (fx= (c-e4-val-opts opts 64 7 0) 0)) "e4 validate_opts")))
-               ;; 3) mem_is_zero + slab_align + pool_init_cfg (incl. huge stack_b >= 2^63 passthrough).
+               (k3 (e3-check-step (and vo3 (fx= (c-e4-val-opts opts 64 7 0) 0)) "e4 validate_opts"))
+               ;; 2) mem_is_zero + slab_align + pool_init_cfg (incl. huge stack_b >= 2^63 passthrough).
                (_ (ffi-memset opts 0 64))
                (mz1 (and (fx= (c-e4-mem-zero opts 0) 1) (fx= (c-e4-mem-zero opts 64) 1)))
                (_ (ffi-write-u8 opts 63 1))
@@ -1153,7 +1150,7 @@
                          (fx= (c-e4-pool-cfg 64 65 65536 8 out 16) 0)
                          (fx= (c-e4-pool-cfg 64 4 65535 8 out 16) 0)))
                (k4 (and k3 (e3-check-step pc1 "e4 mem_zero/slab_align/pool_cfg")))
-               ;; 4) sampling_bits: IEEE-754 f32->f64 edge cases (-0.0, 1.0, 2^-149, +Inf, +0.0, max-sub, sNaN, -Inf).
+               ;; 3) sampling_bits: IEEE-754 f32->f64 edge cases (-0.0, 1.0, 2^-149, +Inf, +0.0, max-sub, sNaN, -Inf).
                (_ (ffi-write-i32 io 0 2147483648)) (_ (ffi-write-i32 io 4 40))
                (_ (ffi-write-i32 io 8 1065353216)) (_ (ffi-write-i32 io 12 1))
                (_ (ffi-write-i32 io 16 2139095040)) (_ (ffi-write-i32 io 20 2596069104))
@@ -1173,7 +1170,7 @@
                                                (= (ffi-read-u64 out 24) 9221120237577961472)
                                                (= (ffi-read-u64 out 32) (u64-or (u64-shl 1 63) 9218868437227405312)))
                                           "e4 sampling_bits"))))
-          (fc/xfree out) (fc/xfree opts) (fc/xfree io) (fc/xfree tab) k5)))))
+          (fc/xfree out) (fc/xfree opts) (fc/xfree io) k5)))))
 
 ;; Direct Wave E5 leaf tests for ampk_ffi_e5_tok_slice modes 0..1 (positive, boundary, short-slice -1, unknown mode -1).
 (def- check-e5-host-leaves () -> bool (!io !ffi)

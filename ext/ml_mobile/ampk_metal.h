@@ -57,8 +57,8 @@ typedef void (*ampk_metal_create_cb_fn)(void *ctx); typedef int (*ampk_metal_foo
 #endif
 #define M_I AMPK_MTL_INTERNAL
 M_I const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
-M_I int ampk_metal_ftz_params_valid(const ampk_metal_ftz_params *p); M_I int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
-M_I int ampk_metal_qual_table_valid(const ampk_metal_qual_entry *tab, size_t cnt); M_I int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
+M_I int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
+M_I int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
 M_I int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int is_ios_on_mac, const ampk_budget_info *cpu_bi, const ampk_open_opts *opts, ampk_metal_qual_entry *out_qe, ampk_budget_info *out_metal_bi, uint32_t *out_reason);
 M_I int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env, ampk_metal_plan_demand *out_demand, uint32_t *out_reason);
 M_I int ampk_metal_open_stats_get(const ampk_model *m, ampk_metal_open_stats *out);
@@ -85,7 +85,7 @@ typedef struct { ampk_mtl_op_args pair[2]; uint64_t row_off, gpu_off, r4_off, lo
 #define M_C const void *, int64_t
 #define M_M void *, int64_t
 M_FN ampk_mtl_init_check_bufs(M_C, M_M, int64_t, int64_t); M_FN ampk_mtl_e3_fp_over_limit(int64_t, int64_t, int64_t, int64_t); M_FN ampk_mtl_e3_fill_stats_hdr(M_M, M_C, M_C);
-M_FN ampk_mtl_e3_argmax_f32_bits(M_C, M_M, int64_t);       M_FN ampk_mtl_e7_radix_step(M_M, M_M, M_M);                          M_FN ampk_mtl_e3_verify_ftz_probe(M_C, M_C);
+M_FN ampk_mtl_e3_argmax_f32_bits(M_C, M_M, int64_t);       M_FN ampk_mtl_e3_verify_ftz_probe(M_C, M_C);
 M_FN ampk_mtl_e3_verify_class2_mul(M_C, int64_t);          M_FN ampk_mtl_e3_prep_argmax_probe(M_M, M_M, int64_t, int64_t);      M_FN ampk_mtl_e3_verify_prims_probe(M_C, M_C);
 M_FN ampk_mtl_e3_resolve_buf_view(M_C, M_C, M_M);          M_FN ampk_mtl_e3_resolve_ten_view(M_C, M_C, M_M);                    M_FN ampk_mtl_e3_op_pass1(M_C, M_C, M_M);
 M_FN ampk_mtl_e3_op_pass2(M_C, M_C, M_M);                  M_FN ampk_mtl_e3_build_logits_args(M_C, M_M);                        M_FN ampk_mtl_e3_fill_probe_buf(M_M, int64_t);

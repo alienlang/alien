@@ -967,7 +967,7 @@
          (fx= (cdr (audit-disasm-line "  3c: 38626803\tldrb\tw3, [x0, x2]" nil)) 4)
          (fx= (cdr (audit-disasm-line "  40: f100a03f\tcmp\tx1, #0x28" nil)) 4)
          (fx= (cdr (audit-disasm-line "  44: 66 2e 0f 1f 84 00 00 00 00 00\tnopw\t%cs:(%rax,%rax)" t)) 10)
-         (fx= (cdr (audit-disasm-line "  4e: 74 02\tje\t0x52 <ampk_open_ledger_fits+0x52>" t)) 2)
+         (fx= (cdr (audit-disasm-line "  4e: 74 02\tje\t0x52 <ampk_open_admit+0x52>" t)) 2)
          (not (disasm-audit-ok-p (list "/tmp/foo.o:\tfile format elf64-x86-64") t 0 4))
          (not (disasm-audit-ok-p (list "   0: 31 c0\txorl\t%eax, %eax" "   4: c3\tretq") t 0 5))
          (disasm-audit-ok-p (list "   0: 31 c0\txorl\t%eax, %eax" "   2: c3\tretq") t 0 3)))
@@ -1219,14 +1219,12 @@
                      "int64_t entry(const uint8_t *p, void *o) { return ampk_open_parse_meminfo(p, 64, o, 24); }\n"))
               (write-file h-c
                 (cat "#include <stdint.h>\n"
-                     "int64_t ampk_open_e4_ledger_op(void*, int64_t, void*, int64_t, int64_t, int64_t);\n"
                      "int64_t ampk_open_e4_validate_opts(const void*, int64_t, int64_t, int64_t);\n"
                      "int64_t ampk_open_e4_mem_is_zero(const void*, int64_t);\n"
                      "int64_t ampk_open_e4_slab_align(int64_t, int64_t, void*, int64_t);\n"
                      "int64_t ampk_pool_e4_init_cfg(int64_t, int64_t, int64_t, int64_t, void*, int64_t);\n"
                      "int64_t entry(void *p) {\n"
-                     "  return ampk_open_e4_ledger_op(p, 1536, p, 32, 0, 0)\n"
-                     "       + ampk_open_e4_validate_opts(p, 64, 7, 0)\n"
+                     "  return ampk_open_e4_validate_opts(p, 64, 7, 0)\n"
                      "       + ampk_open_e4_mem_is_zero(p, 64)\n"
                      "       + ampk_open_e4_slab_align(64, 65536, p, 24)\n"
                      "       + ampk_pool_e4_init_cfg(64, 4, 65536, 8, p, 16);\n}\n"))
@@ -1263,7 +1261,6 @@
                                    (s/contains nmh0 "_ampk_pool_e3_collect_cpus")
                                    (s/contains nmh0 "_ampk_pool_e3_select_big_tiers")))
                      (h-ok (and h-in-ok (fx= (at cp2 0) 0) (fx= (at l2 0) 0) (fx= (at nm2r 0) 0)
-                                (s/contains nm2 "_ampk_open_e4_ledger_op")
                                 (s/contains nm2 "_ampk_open_e4_validate_opts")
                                 (s/contains nm2 "_ampk_open_e4_mem_is_zero")
                                 (s/contains nm2 "_ampk_open_e4_slab_align")

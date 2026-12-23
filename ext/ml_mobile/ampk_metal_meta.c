@@ -10,7 +10,7 @@ typedef int ampk_metal_meta_wasm_unused;
 #endif
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__ == 1 && !defined(AMPK_FREESTANDING)
 #if defined(__has_include)
-#if __has_include(<pthread.h>) && __has_include(<stdlib.h>)
+#if __has_include(<pthread.h>)
 #define AMPK_MTL_HOSTED 1
 #endif
 #else
@@ -18,7 +18,6 @@ typedef int ampk_metal_meta_wasm_unused;
 #endif
 #if defined(AMPK_MTL_HOSTED)
 #include <pthread.h>
-#include <stdlib.h>
 #endif
 #endif
 #if defined(__APPLE__)
@@ -44,13 +43,9 @@ MTL_NOINLINE void mtl_hunlock(void) { pthread_mutex_unlock(&g_mtl_hook_mu); }
 #endif
 typedef struct { uint64_t allowance, map_w, opt_margin; } mtl_budget_params;
 typedef struct { int64_t first_idx, best_idx; uint32_t best_prof, match_cnt, seen_bits, pad; } mtl_lookup_st;
-typedef struct { uint32_t eff_ctx, step_first_op, step_op_count, hd; uint64_t r4_size, r5_off, weights_size; uint32_t p_cap, heads, kvh, vocab; uint64_t dispatches, bindings, max_gx, wrapped; uint32_t nspans, pad2; } mtl_plan_io;
 typedef struct { uint64_t allowance, map_w; } mtl_lim_io;
 enum { MTL_LK_DEV = 1, MTL_LK_OS = 2, MTL_LK_MSL = 4, MTL_LK_VALID = 8, MTL_LK_PAIR_COMPAT = 16, MTL_LK_ALLOW_NZ = 32, MTL_LK_STRICT_ONLY = 64, MTL_LK_FINALIZE = 128 };
 /* Compile-time LP64 ABI & constant pins for metal_native.aln & ml_mobile_metal_native.aln. */
-#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
-_Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "metal_native.aln assumes little-endian");
-#endif
 #define P(T,f,o,s) (offsetof(T,f)==(o)&&sizeof(((const T*)0)->f)==(s))
 #define S(T,n) (sizeof(T)==(n))
 #define C(a,b) (AMPK_##a==(b))
@@ -58,10 +53,14 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "metal_native.aln assu
 #define R(a,b) (AMPK_MTL_REJ_##a==(b))
 #define O(a,b) (AMPK_OP_##a==(b))
 #define Q(a,b) (MTL_LK_##a==(b))
-typedef ampk_budget_info B0; typedef mtl_plan_io I0; typedef ampk_mtl_op_args A0; typedef ampk_mtl_e3_op_desc D0; typedef ampk_mtl_e6_logits_io L6; typedef ampk_metal_envelope E0; typedef ampk_metal_plan_demand M0; typedef ampk_metal_open_stats S0;
+typedef ampk_budget_info B0; typedef ampk_mtl_op_args A0; typedef ampk_mtl_e3_op_desc D0;
+typedef ampk_mtl_e6_logits_io L6; typedef ampk_metal_envelope E0; typedef ampk_metal_plan_demand M0;
+typedef ampk_metal_open_stats S0;
 typedef ampk_mtl_e3_logits_in L0; typedef ampk_mtl_e5_post_io P5; typedef ampk_metal_ftz_params F0; typedef ampk_metal_qual_entry Q0; typedef ampk_mtl_e4_probe_pkt K0; typedef mtl_budget_params BP; typedef mtl_lookup_st LK; typedef mtl_lim_io LM;
-_Static_assert(S(void*,8u)&&S(uint64_t[5+256],2088u)&&S(B0,88u)&&P(B0,total_bytes,0u,8u)&&P(B0,owned_bytes,8u,8u)&&P(B0,measured_bytes,16u,8u)&&P(B0,cgroup_bytes,24u,8u)&&P(B0,margin_bytes,32u,8u)&&P(B0,slab_bytes,40u,8u)&&P(B0,worker_stack_bytes,48u,8u)&&P(B0,mapped_weights_bytes,56u,8u)&&P(B0,eff_ctx,64u,4u)&&P(B0,eff_threads,68u,4u)&&P(B0,wasm_initial_extent,72u,8u)&&P(B0,wasm_retained_bytes,80u,8u)&&
-    S(I0,96u)&&P(I0,eff_ctx,0u,4u)&&P(I0,step_first_op,4u,4u)&&P(I0,step_op_count,8u,4u)&&P(I0,hd,12u,4u)&&P(I0,r4_size,16u,8u)&&P(I0,r5_off,24u,8u)&&P(I0,weights_size,32u,8u)&&P(I0,p_cap,40u,4u)&&P(I0,heads,44u,4u)&&P(I0,kvh,48u,4u)&&P(I0,vocab,52u,4u)&&P(I0,dispatches,56u,8u)&&P(I0,bindings,64u,8u)&&P(I0,max_gx,72u,8u)&&P(I0,wrapped,80u,8u)&&P(I0,nspans,88u,4u)&&
+_Static_assert(S(void*,8u)&&C(OP_COUNT_MAX,65536u)&&S(B0,88u)&&P(B0,total_bytes,0u,8u)&&P(B0,owned_bytes,8u,8u)&&
+    P(B0,measured_bytes,16u,8u)&&P(B0,cgroup_bytes,24u,8u)&&P(B0,margin_bytes,32u,8u)&&P(B0,slab_bytes,40u,8u)&&
+    P(B0,worker_stack_bytes,48u,8u)&&P(B0,mapped_weights_bytes,56u,8u)&&P(B0,eff_ctx,64u,4u)&&
+    P(B0,eff_threads,68u,4u)&&P(B0,wasm_initial_extent,72u,8u)&&P(B0,wasm_retained_bytes,80u,8u)&&
     S(A0,144u)&&P(A0,status_off,0u,8u)&&P(A0,in0_off,8u,8u)&&P(A0,in1_off,16u,8u)&&P(A0,out_off,24u,8u)&&P(A0,wq_off,32u,8u)&&P(A0,ws_off,40u,8u)&&P(A0,aux_off,48u,8u)&&P(A0,kv_base_off,56u,8u)&&P(A0,kv_side_stride,64u,8u)&&P(A0,kv_head_stride,72u,8u)&&P(A0,in0_stride,80u,4u)&&P(A0,in1_stride,84u,4u)&&P(A0,out_stride,88u,4u)&&P(A0,op,92u,4u)&&P(A0,flags,96u,4u)&&P(A0,n_rows,100u,4u)&&P(A0,pos,104u,4u)&&P(A0,dim0,108u,4u)&&P(A0,dim1,112u,4u)&&P(A0,dim2,116u,4u)&&P(A0,dt,120u,4u)&&P(A0,layout,124u,4u)&&P(A0,kv_row_bytes,128u,4u)&&P(A0,f0,132u,4u)&&
     S(D0,328u)&&P(D0,a,0u,144u)&&P(D0,r2_off,144u,8u)&&P(D0,r3_off,152u,8u)&&P(D0,r0_gpu_off,160u,8u)&&P(D0,kv_layer_stride,168u,8u)&&P(D0,kv_side_stride,176u,8u)&&P(D0,kv_head_stride,184u,8u)&&P(D0,kv_row_bytes,192u,4u)&&P(D0,emb,196u,4u)&&P(D0,heads,200u,4u)&&P(D0,kvh,204u,4u)&&P(D0,hd,208u,4u)&&P(D0,rope_mode,212u,4u)&&P(D0,kv_fmt,216u,4u)&&P(D0,pos,220u,4u)&&P(D0,n_rows,224u,4u)&&P(D0,pad_m,228u,4u)&&P(D0,pipe,232u,4u)&&P(D0,gx,236u,4u)&&P(D0,gy,240u,4u)&&P(D0,tx,244u,4u)&&P(D0,w_sp,248u,4u)&&P(D0,aux_sp,252u,4u)&&P(D0,w_vid,256u,4u)&&P(D0,aux_vid,260u,4u)&&P(D0,op64,264u,64u)&&
     S(L6,352u)&&P(L6,pair,0u,288u)&&P(L6,row_off,288u,8u)&&P(L6,gpu_off,296u,8u)&&P(L6,r4_off,304u,8u)&&P(L6,log_off,312u,8u)&&P(L6,row_str,320u,4u)&&P(L6,n,324u,4u)&&P(L6,v1_vid,328u,4u)&&P(L6,nspans,332u,4u)&&P(L6,w_sp_out,336u,4u)&&P(L6,gx_out,340u,4u)&&P(L6,pad0,344u,8u)&&S(E0,48u)&&P(E0,max_P,0u,4u)&&P(E0,max_dispatches,4u,4u)&&P(E0,max_bindings_per_cmd,8u,4u)&&P(E0,max_grid_x,12u,4u)&&P(E0,max_scratch_bytes,16u,8u)&&P(E0,max_spans,24u,4u)&&P(E0,max_wrapped_bytes,32u,8u)&&P(E0,max_pipelines,40u,4u)&&P(E0,max_vocab,44u,4u)&&
@@ -81,8 +80,10 @@ _Static_assert(C(META_PREFIX_BYTES,512u)&&C(TENSORS_HEADER,16u)&&C(TENSOR_ENTRY,
 #define M_FN AMPK_INTERNAL int64_t
 #define M_C const void *, int64_t
 #define M_M void *, int64_t
-M_FN ampk_mtl_str_op(M_C, M_C, int64_t); M_FN ampk_mtl_str_copy(M_M, M_C); M_FN ampk_mtl_ftz_valid(M_C); M_FN ampk_mtl_entry_valid(M_C, M_C, int64_t); M_FN ampk_mtl_lookup_op(M_M, int64_t, int64_t, int64_t);
-M_FN ampk_mtl_prefix_budget(M_C, M_M, M_C); M_FN ampk_mtl_plan_meta(M_C, M_M); M_FN ampk_mtl_plan_scan(M_C, M_C, M_M); M_FN ampk_mtl_plan_env(M_C, M_C, M_M);
+M_FN ampk_mtl_str_op(M_C, M_C, int64_t); M_FN ampk_mtl_str_copy(M_M, M_C);
+M_FN ampk_mtl_entry_valid(M_C, M_C, int64_t); M_FN ampk_mtl_lookup_op(M_M, int64_t, int64_t, int64_t);
+M_FN ampk_mtl_prefix_budget(M_C, M_M, M_C);
+M_FN ampk_mtl_plan_gate(M_C, M_C, M_C, M_C, M_M, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 #undef M_M
 #undef M_C
 #undef M_FN
@@ -93,7 +94,6 @@ static ampk_metal_create_cb_fn g_test_create_cb = NULL; static ampk_metal_footpr
 
 MTL_NOINLINE int mtl_sop(const char *a, const char *b, int mode) { return (int)ampk_mtl_str_op(a, a ? 2147483647 : 0, b, b ? 2147483647 : 0, mode); }
 MTL_NOINLINE void mtl_str_copy(char *d, size_t cap, const char *s) { (void)ampk_mtl_str_copy(d, d ? (int64_t)cap : 0, s, s ? 2147483647 : 0); }
-int ampk_metal_ftz_params_valid(const ampk_metal_ftz_params *p) { return p ? (int)ampk_mtl_ftz_valid(p, (int64_t)sizeof(*p)) : 0; }
 int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e) {
     if (!e) return 0;
     int64_t m = ((e->os_build && e->os_build[0]) ? 1 : 0) | ((e->compile_opts_tag && e->compile_opts_tag[0]) ? 2 : 0) | ((e->mtl_device_name && e->mtl_device_name[0]) ? 4 : 0);
@@ -101,41 +101,6 @@ int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e) {
 }
 static int mtl_pair_compatible(const ampk_metal_qual_entry *a, const ampk_metal_qual_entry *b) {
     return a->highest_apple_gpu_family == b->highest_apple_gpu_family && a->profile != b->profile && mtl_sop(a->device_model_prefix, b->device_model_prefix, 0) && mtl_sop(a->mtl_device_name, b->mtl_device_name, 0);
-}
-MTL_NOINLINE uint8_t mtl_qual_radix_key(const ampk_metal_qual_entry *e, uint8_t fld, size_t d) {
-    return fld == 0u ? (uint8_t)((e->msl_hash >> (56u - 8u * (uint32_t)d)) & 0xFFu) : (uint8_t)((fld == 1u ? e->os_build : fld == 2u ? e->compile_opts_tag : e->device_model_prefix)[d]);
-}
-/* Linear-time O(total key bytes) qualification-table validator using ampk_mtl_e7_radix_step (metal_e3_native.o). */
-int ampk_metal_qual_table_valid(const ampk_metal_qual_entry *tab, size_t cnt) {
-    if (cnt == 0u) { return 1; } if (!tab || cnt > 134217728u) return 0;
-    for (size_t i = 0u; i < cnt; i++) if (!ampk_metal_qual_entry_valid(&tab[i])) return 0;
-    if (cnt < 2u) return 1;
-    const ampk_metal_qual_entry *stk[64], **ord = stk; uint8_t kstk[64], *keys = kstk;
-    if (cnt > 64u) {
-#if defined(AMPK_MTL_HOSTED)
-        if (cnt > SIZE_MAX / (sizeof(*ord) + 1u) || !(ord = (const ampk_metal_qual_entry **)malloc(cnt * (sizeof(*ord) + 1u)))) return 0;
-        keys = (uint8_t *)(ord + cnt);
-#else
-        return 0;
-#endif
-    }
-    for (size_t i = 0u; i < cnt; i++) ord[i] = &tab[i];
-    uint64_t rbuf[5 + 256]; rbuf[0] = 0u; rbuf[1] = (uint64_t)cnt; rbuf[2] = 0u; rbuf[3] = 0u; rbuf[4] = 0u; int ok = 1;
-    for (;;) {
-        for (uint64_t i = rbuf[0]; i < rbuf[1]; i++) keys[i] = mtl_qual_radix_key(ord[i], (uint8_t)rbuf[3], (size_t)rbuf[2]);
-        int64_t step = ampk_mtl_e7_radix_step(ord, (int64_t)(cnt * sizeof(*ord)), keys, (int64_t)cnt, rbuf, (int64_t)sizeof(rbuf));
-        if (step <= 0) { if (step < 0) ok = 0; break; }
-    }
-    for (size_t i = 1u, run = 1u; ok && i < cnt; i++) {
-        const ampk_metal_qual_entry *p = ord[i - 1u], *c = ord[i];
-        if (p->msl_hash != c->msl_hash || !mtl_sop(p->os_build, c->os_build, 0) || !mtl_sop(p->compile_opts_tag, c->compile_opts_tag, 0)) { run = 1u; continue; }
-        if (mtl_sop(p->device_model_prefix, c->device_model_prefix, 0)) { if (++run > 2u || !mtl_pair_compatible(p, c)) ok = 0; }
-        else { run = 1u; if (mtl_sop(p->device_model_prefix, c->device_model_prefix, 2)) ok = 0; }
-    }
-#if defined(AMPK_MTL_HOSTED)
-    if (ord != stk) free(ord);
-#endif
-    return ok;
 }
 #if defined(__APPLE__)
 static void mtl_probe_host_ids(char *m_out, size_t mcap, char *o_out, size_t ocap) {
@@ -220,13 +185,18 @@ rej:
     if (out_reason) { *out_reason = reason; } return 0;
 }
 int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env, ampk_metal_plan_demand *out_demand, uint32_t *out_reason) {
+    int64_t r = AMPK_MTL_REJ_NOT_TEXT, dem_len = out_demand ? (int64_t)sizeof(*out_demand) : 0;
     if (out_demand) AMPK_MEMSET(out_demand, 0, sizeof(*out_demand));
-    if (!m || !env || !m->pi.meta || !m->tensors_sec || !m->plan_sec || !m->memplan_sec || (unsigned)m->pi.idx[AMPK_SEC_PLAN] >= AMPK_SLOTS || (unsigned)m->pi.idx[AMPK_SEC_TENSORS] >= AMPK_SLOTS) { if (out_reason) *out_reason = AMPK_MTL_REJ_NOT_TEXT; return 0; }
-    mtl_plan_io io; AMPK_MEMSET(&io, 0, sizeof(io)); io.eff_ctx = m->eff_ctx; io.step_first_op = m->step_first_op; io.step_op_count = m->step_op_count; io.r4_size = m->lay.r4_size; io.r5_off = m->lay.r5_off; io.weights_size = m->weights_size;
-    int64_t r = ampk_mtl_plan_meta(m->pi.meta, AMPK_META_PREFIX_BYTES, &io, (int64_t)sizeof(io));
-    if (!r) r = ampk_mtl_plan_scan(m->plan_sec, (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_PLAN]].size, m->tensors_sec, (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size, &io, (int64_t)sizeof(io));
-    if (!r) r = ampk_mtl_plan_env(env, (int64_t)sizeof(*env), &io, (int64_t)sizeof(io), out_demand, out_demand ? (int64_t)sizeof(*out_demand) : 0);
-    if (out_reason) { *out_reason = (uint32_t)r; } return r == AMPK_MTL_OK;
+    if (m && env && m->pi.meta && m->tensors_sec && m->plan_sec && m->memplan_sec &&
+        (unsigned)m->pi.idx[AMPK_SEC_PLAN] < AMPK_SLOTS && (unsigned)m->pi.idx[AMPK_SEC_TENSORS] < AMPK_SLOTS)
+        r = ampk_mtl_plan_gate(m->pi.meta, AMPK_META_PREFIX_BYTES,
+                               m->plan_sec, (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_PLAN]].size,
+                               m->tensors_sec, (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size,
+                               env, (int64_t)sizeof(*env), out_demand, dem_len,
+                               m->eff_ctx, m->step_first_op, m->step_op_count,
+                               (int64_t)m->lay.r4_size, (int64_t)m->lay.r5_off, (int64_t)m->weights_size);
+    if (out_reason) *out_reason = (uint32_t)r;
+    return r == AMPK_MTL_OK;
 }
 #if !defined(__APPLE__)
 int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj_created, ampk_err *e) {
