@@ -13,7 +13,6 @@
 ;;; ============================================================================
 ;;; 1. Overlapping-Lap Vector Tails (Path 1A Map & Path 1B Single-Latch SLP)
 ;;; ============================================================================
-
 ;; True when Path 1A map (`fn`, `iv`, `spec`) is eligible for 1-shot overlapping-lap vector tails (fail closed).
 (def xa-air-opt-lv-map-ovl-ok-p (fn iv spec)
   (let* ((attrs (xa-air-fn-attrs fn)) (ety (vec-ref spec 0)) (expr (vec-ref spec 7)) (tag (car expr)))
@@ -27,7 +26,6 @@
          (not (and (equal ety "i64") (eq tag 'bin) (equal (nth 1 expr) "v.mul")))
          (not (xa-air-dual-str-mem-p (vec-ref spec 4) (xa-air-opt-lv-expr-vecs expr)))
          (or (not (xa-air-v-has-attr-p attrs "tgt-wasm")) (not (or (equal ety "f32") (equal ety "f64")))))))
-
 ;; Emit exact 8-byte alignment guards `(ml & 7) == 0` and `(b0 & 7) == 0` for tagged IVs (`pval = t`).
 (def xa-air-opt-lv-ovl-align-chks (iv ml b0 ms conds fx)
   (if (not (vec-ref iv 2)) (cons conds ms)
@@ -36,7 +34,6 @@
            (ab (xa-air-opt-le2 (cdr cm) "lv_ab" "i64" "l.and" b0 '(imm-i 7) fx))
            (cb (xa-air-opt-le2 (cdr ab) "lv_cb" "b1" "l.eq" (car ab) '(imm-i 0) fx)))
       (cons (cons (car cm) (cons (car cb) conds)) (cdr cb)))))
-
 ;; Emit `lim >= 0` guard into `(conds . ms)` so negative constant overlap limits fold false and prune unreachable tails.
 (def xa-air-opt-lv-ovl-lim-ge0 (lim ms conds fx)
   (let ((c (xa-air-opt-le2 ms "lv_gn" "b1" "l.ge" lim '(imm-i 0) fx))) (cons (cons (car c) conds) (cdr c))))
@@ -534,11 +531,10 @@
   (if (or (fx<= left 0) (null (map-keys subst))) bv
     (let ((nv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) subst nil)))
       (if (equal nv bv) nv (xa-air-opt-cp-subst-fix nv subst (fx- left 1))))))
-
 ;; Rewrite cloned blocks `blks` for Mode RO (`rmw-p = nil`) or Mode RMW (`rmw-p = t`), applying fixed-point `subst`.
 (def- xa-air-opt-cp-rw-blks (blks rmw-p in-set cands unconds cdescs v0s matm fh-nm hnm fx taken subst acc wbs)
   (if (null blks)
-    (let ((v0 (xa-air-list-to-vec (append (reverse acc) wbs))))
+    (let ((v0 (xa-air-list-to-vec (xa-rev-prepend acc (reverse wbs)))))
       (if rmw-p (xa-air-opt-cp-subst-fix v0 subst 8) (xa-air-opt-apply-subst-blks v0 0 (vec-len v0) subst nil)))
     (let* ((blk (car blks)) (insts (xa-air-blk-insts blk)) (fh-p (equal (xa-air-blk-name blk) fh-nm)))
       (if (not rmw-p)
@@ -569,8 +565,7 @@
                (at (if fh-p (cons "lv-cp-fh" (if (xa-air-v-has-attr-p bat "lv-wfh") bat (cons "lv-wfh" bat))) bat)))
           (xa-air-opt-cp-rw-blks (cdr blks) t in-set cands unconds cdescs v0s matm fh-nm hnm fx (nth 2 r2) (nth 3 rw)
             (cons (xa-air-mk-blk -1 (xa-air-blk-name blk) (append (xa-air-blk-params blk) (nth 0 bp)) (nth 0 rw) nt at) acc)
-            (append wbs (nth 1 r2))))))))
-
+            (xa-rev-prepend (nth 1 r2) wbs)))))))
 ;; Small list/vector helper (`'pred`, `'set`, `'dirty`, or vector-to-list).
 (def- xa-air-opt-cp-util (xs mode aux acc)
   (cond
@@ -579,7 +574,6 @@
     ((eq mode 'set) (if (null xs) acc (xa-air-opt-cp-util (cdr xs) 'set nil (put acc (xa-air-blk-name (car xs)) t))))
     ((eq mode 'dirty) (if (null xs) (reverse acc) (xa-air-opt-cp-util (cdr xs) 'dirty nil (cons (if (car xs) nil '(imm-i 0)) acc))))
     (t (if (fx>= aux (vec-len xs)) (reverse acc) (xa-air-opt-cp-util xs nil (fx+ aux 1) (cons (vec-ref xs aux) acc))))))
-
 ;; Attempt cell register promotion across loop headers `hs` of `fn`: `(list new-fn done changed)` or nil.
 (def- xa-air-opt-cp-try-hdrs (hs fn fx done)
   (if (null hs) nil

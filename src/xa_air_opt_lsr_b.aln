@@ -1275,76 +1275,167 @@
                  (xa-air-r1-prepend-vec (list ains) fiv 0 (vec-len fiv) nil)
                  (xa-air-blk-term fblk) (xa-air-blk-attrs fblk)))))
 
-;; R17-9: Greatest-Fixed-Point Loop-Invariant Block-Parameter Elimination (`xa-air-opt-r17-inv-bparam-fn`).
+;; R17-9: Single-Pass Multi-Root Loop-Invariant Block-Parameter Elimination (`xa-air-opt-r17-inv-bparam-fn`).
 (def- xa-air-r17ip-fact-in-p (f fs) -> bool (cond ((null fs) nil) ((equal (car fs) f) t) (t (xa-air-r17ip-fact-in-p f (cdr fs)))))
 (def- xa-air-r17ip-facts-cover-p (pfs rfs) -> bool
   (cond ((null pfs) t) ((xa-air-r17ip-fact-in-p (car pfs) rfs) (xa-air-r17ip-facts-cover-p (cdr pfs) rfs)) (t nil)))
-(def- xa-air-r17ip-seed-ps (ps (rty str) rfs vt eq-m)
-  (if (null ps) eq-m
-    (let* ((p (car ps)) (pnm (xa-air-v-param-name p)) (pfs (xa-air-v-val-facts pnm vt))
-           (ok (and (equal (str (nth 1 p)) rty) (not (xa-air-v-has-fact-p pfs "unique")) (xa-air-r17ip-facts-cover-p pfs rfs))))
-      (xa-air-r17ip-seed-ps (cdr ps) rty rfs vt (if ok (put eq-m pnm t) eq-m)))))
-(def- xa-air-r17ip-seed-blks ((blks vec) (b i64) (nb i64) (rty str) rfs vt it eq-m)
-  (if (fx>= b nb) eq-m
-    (let* ((blk (vec-ref blks b)) (eq1 (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") (has it (str (xa-air-blk-name blk)))) eq-m (xa-air-r17ip-seed-ps (xa-air-blk-params blk) rty rfs vt eq-m))))
-      (xa-air-r17ip-seed-blks blks (fx+ b 1) nb rty rfs vt it eq1))))
-(def- xa-air-r17ip-drop-args (ps args eq-m chg)
-  (if (or (null ps) (null args)) (cons eq-m chg)
-    (let ((pnm (xa-air-v-param-name (car ps))) (a (car args)))
-      (if (and (has eq-m pnm) (not (and (eq (xa-air-v-op-tag a) 'var) (has eq-m (xa-air-v-op-arg1 a)))))
-        (xa-air-r17ip-drop-args (cdr ps) (cdr args) (del eq-m pnm) t)
-        (xa-air-r17ip-drop-args (cdr ps) (cdr args) eq-m chg)))))
-(def- xa-air-r17ip-drop-ops (ops (blks vec) bi eq-m chg)
-  (if (null ops) (cons eq-m chg)
+;; Collect eligible non-fix typed `val` entry-block roots into map `root -> rfs`.
+(def- xa-air-r17ip-collect-roots (rs vt rmap)
+  (if (null rs) rmap
+    (let* ((p (car rs)) (root (xa-air-v-param-name p)) (rty (str (nth 1 p))) (rfs (xa-air-v-val-facts root vt))
+           (ok (and (equal rty "val") (not (xa-air-v-has-fact-p rfs "fix")) (not (null rfs)))))
+      (xa-air-r17ip-collect-roots (cdr rs) vt (if ok (put rmap root rfs) rmap)))))
+;; Drop from `rmap` any entry root whose `b0` backedge argument differs from `(var root)`.
+(def- xa-air-r17ip-b0-prune-args (rs ea rmap)
+  (if (or (null rs) (fx= (map-len rmap) 0)) rmap
+    (let* ((pnm (xa-air-v-param-name (car rs)))
+           (rmap1 (if (and (has rmap pnm) (not (and (pairp ea) (equal (car ea) (xa-air-vop pnm))))) (del rmap pnm) rmap)))
+      (xa-air-r17ip-b0-prune-args (cdr rs) (if (pairp ea) (cdr ea) nil) rmap1))))
+;; Scan terminator operands `ops` for backedges targeting entry block `b0nm` and prune violated roots.
+(def- xa-air-r17ip-b0-prune-ops (ops (b0nm str) roots rmap)
+  (if (or (null ops) (fx= (map-len rmap) 0)) rmap
     (let ((a (car ops)))
-      (cond ((eq (xa-air-v-op-tag a) 'blk-ref)
-             (let* ((tid (get bi (str (xa-air-v-op-arg1 a))))
-                    (r (if (null tid) (cons eq-m chg) (xa-air-r17ip-drop-args (xa-air-blk-params (vec-ref blks tid)) (xa-air-v-op-arg2 a) eq-m chg))))
-               (xa-air-r17ip-drop-ops (cdr ops) blks bi (car r) (cdr r))))
-            ((eq (xa-air-v-op-tag a) 'sw-arm) (xa-air-r17ip-drop-ops (cons (nth 2 a) (cdr ops)) blks bi eq-m chg))
-            (t (xa-air-r17ip-drop-ops (cdr ops) blks bi eq-m chg))))))
-(def- xa-air-r17ip-fp-round ((blks vec) (b i64) (nb i64) bi eq-m chg)
-  (if (fx>= b nb) (cons eq-m chg)
+      (cond ((and (eq (xa-air-v-op-tag a) 'blk-ref) (equal (str (xa-air-v-op-arg1 a)) b0nm))
+             (xa-air-r17ip-b0-prune-ops (cdr ops) b0nm roots (xa-air-r17ip-b0-prune-args roots (xa-air-v-op-arg2 a) rmap)))
+            ((eq (xa-air-v-op-tag a) 'sw-arm) (xa-air-r17ip-b0-prune-ops (cons (nth 2 a) (cdr ops)) b0nm roots rmap))
+            (t (xa-air-r17ip-b0-prune-ops (cdr ops) b0nm roots rmap))))))
+;; Prune all entry roots violated on any backedge to `b0nm` in one O(B + E_b0) pass.
+(def- xa-air-r17ip-b0-prune-blks ((blks vec) (b i64) (nb i64) (b0nm str) roots rmap)
+  (if (or (fx>= b nb) (fx= (map-len rmap) 0)) rmap
+    (let ((tm (xa-air-blk-term (vec-ref blks b))))
+      (xa-air-r17ip-b0-prune-blks blks (fx+ b 1) nb b0nm roots
+        (if (null tm) rmap (xa-air-r17ip-b0-prune-ops (xa-air-term-args tm) b0nm roots rmap))))))
+;; Collect candidate non-unique `val` block params of one non-entry block into `pnm -> pfs`.
+(def- xa-air-r17ip-cand-ps (ps vt cand)
+  (if (null ps) cand
+    (let* ((p (car ps)) (pnm (xa-air-v-param-name p)) (pfs (xa-air-v-val-facts pnm vt))
+           (ok (and (equal (str (nth 1 p)) "val") (not (xa-air-v-has-fact-p pfs "unique")))))
+      (xa-air-r17ip-cand-ps (cdr ps) vt (if ok (put cand pnm pfs) cand)))))
+;; Collect all candidate block params across non-handler, non-inst-target blocks `1..nb-1`.
+(def- xa-air-r17ip-cand-blks ((blks vec) (b i64) (nb i64) vt it cand)
+  (if (fx>= b nb) cand
+    (let* ((blk (vec-ref blks b))
+           (c1 (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") (has it (str (xa-air-blk-name blk))))
+                 cand (xa-air-r17ip-cand-ps (xa-air-blk-params blk) vt cand))))
+      (xa-air-r17ip-cand-blks blks (fx+ b 1) nb vt it c1))))
+;; Flat-lattice meet of candidate `pnm` with incoming root string or `'bot`, enforcing `facts-cover-p`.
+(def- xa-air-r17ip-meet ((pnm str) v cand rmap st wl)
+  (let ((cur (get st pnm)))
+    (cond
+      ((eq cur 'bot) (cons st wl))
+      ((eq v 'bot) (cons (put st pnm 'bot) (cons pnm wl)))
+      ((null cur)
+       (let ((nv (if (xa-air-r17ip-facts-cover-p (get cand pnm) (get rmap v)) v 'bot)))
+         (cons (put st pnm nv) (cons pnm wl))))
+      ((equal cur v) (cons st wl))
+      (t (cons (put st pnm 'bot) (cons pnm wl))))))
+;; Record edge dependencies and initial lattice meets for one `blk-ref` argument list.
+(def- xa-air-r17ip-edge-args (ps args cand rmap deps st wl)
+  (if (or (null ps) (null args))
+    (list deps st wl)
+    (let ((pnm (xa-air-v-param-name (car ps)))
+          (a (car args)))
+      (cond
+        ((not (has cand pnm))
+         (xa-air-r17ip-edge-args (cdr ps) (cdr args) cand rmap deps st wl))
+        ((eq (xa-air-v-op-tag a) 'var)
+         (let ((w (xa-air-v-op-arg1 a)))
+           (cond
+             ((has rmap w)
+              (let ((r (xa-air-r17ip-meet pnm w cand rmap st wl)))
+                (xa-air-r17ip-edge-args (cdr ps) (cdr args) cand rmap deps (car r) (cdr r))))
+             ((has cand w)
+              (xa-air-r17ip-edge-args (cdr ps) (cdr args) cand rmap
+                (if (equal w pnm) deps (put deps w (cons pnm (get deps w)))) st wl))
+             (t (let ((r (xa-air-r17ip-meet pnm 'bot cand rmap st wl)))
+                  (xa-air-r17ip-edge-args (cdr ps) (cdr args) cand rmap deps (car r) (cdr r)))))))
+        (t
+         (let ((r (xa-air-r17ip-meet pnm 'bot cand rmap st wl)))
+           (xa-air-r17ip-edge-args (cdr ps) (cdr args) cand rmap deps (car r) (cdr r))))))))
+;; Scan terminator operands `ops` to populate candidate edge dependencies and initial meets.
+(def- xa-air-r17ip-edge-ops (ops (blks vec) bi cand rmap deps st wl)
+  (if (null ops) (list deps st wl)
+    (let ((a (car ops)))
+      (cond
+        ((eq (xa-air-v-op-tag a) 'blk-ref)
+         (let* ((tid (get bi (str (xa-air-v-op-arg1 a))))
+                (r (if (or (null tid) (fx= tid 0)) (list deps st wl)
+                     (xa-air-r17ip-edge-args (xa-air-blk-params (vec-ref blks tid)) (xa-air-v-op-arg2 a) cand rmap deps st wl))))
+           (xa-air-r17ip-edge-ops (cdr ops) blks bi cand rmap (nth 0 r) (nth 1 r) (nth 2 r))))
+        ((eq (xa-air-v-op-tag a) 'sw-arm)
+         (xa-air-r17ip-edge-ops (cons (nth 2 a) (cdr ops)) blks bi cand rmap deps st wl))
+        (t (xa-air-r17ip-edge-ops (cdr ops) blks bi cand rmap deps st wl))))))
+;; Scan all block terminators once to build `deps`, initial `st`, and worklist `wl`.
+(def- xa-air-r17ip-edge-blks ((blks vec) (b i64) (nb i64) bi cand rmap deps st wl)
+  (if (fx>= b nb) (list deps st wl)
     (let* ((tm (xa-air-blk-term (vec-ref blks b)))
-           (r (if (null tm) (cons eq-m chg) (xa-air-r17ip-drop-ops (xa-air-term-args tm) blks bi eq-m chg))))
-      (xa-air-r17ip-fp-round blks (fx+ b 1) nb bi (car r) (cdr r)))))
-(def- xa-air-r17ip-fp ((blks vec) (nb i64) bi eq-m (rem i64))
-  (if (fx<= rem 0) (map) (let ((r (xa-air-r17ip-fp-round blks 0 nb bi eq-m nil))) (if (not (cdr r)) (car r) (xa-air-r17ip-fp blks nb bi (car r) (fx- rem 1))))))
-(def- xa-air-r17ip-filter-ps (ps eq-m (root str) acc)
-  (if (null ps) (reverse acc) (let ((pnm (xa-air-v-param-name (car ps)))) (xa-air-r17ip-filter-ps (cdr ps) eq-m root (if (and (has eq-m pnm) (not (equal pnm root))) acc (cons (car ps) acc))))))
-(def- xa-air-r17ip-filter-args (ps args eq-m (root str) acc)
-  (if (or (null ps) (null args)) (reverse acc) (let ((pnm (xa-air-v-param-name (car ps)))) (xa-air-r17ip-filter-args (cdr ps) (cdr args) eq-m root (if (and (has eq-m pnm) (not (equal pnm root))) acc (cons (car args) acc))))))
-(def- xa-air-r17ip-rw-ops (ops (blks vec) bi eq-m (root str) acc)
+           (r (if (null tm) (list deps st wl) (xa-air-r17ip-edge-ops (xa-air-term-args tm) blks bi cand rmap deps st wl))))
+      (xa-air-r17ip-edge-blks blks (fx+ b 1) nb bi cand rmap (nth 0 r) (nth 1 r) (nth 2 r)))))
+;; Propagate lattice value `v` to dependent target params `qs`.
+(def- xa-air-r17ip-wl-edges (qs v cand rmap st wl)
+  (if (null qs) (cons st wl)
+    (let ((r (xa-air-r17ip-meet (car qs) v cand rmap st wl)))
+      (xa-air-r17ip-wl-edges (cdr qs) v cand rmap (car r) (cdr r)))))
+;; Linear O(C + E_args) worklist fixpoint (each candidate changes at most twice: nil -> root -> 'bot).
+(def- xa-air-r17ip-wl (wl deps cand rmap st)
+  (if (null wl) st
+    (let* ((u (car wl)) (v (get st u)) (qs (get deps u)))
+      (if (or (null qs) (null v))
+        (xa-air-r17ip-wl (cdr wl) deps cand rmap st)
+        (let ((r (xa-air-r17ip-wl-edges qs v cand rmap st (cdr wl))))
+          (xa-air-r17ip-wl (cdr r) deps cand rmap (car r)))))))
+;; Build merged substitution map `pnm -> (var root)` for all candidates that converged to a root string.
+(def- xa-air-r17ip-build-sm (ks st sm)
+  (if (null ks) sm
+    (let* ((k (car ks)) (v (get st k)))
+      (xa-air-r17ip-build-sm (cdr ks) st (if (stringp v) (put sm k (xa-air-vop v)) sm)))))
+;; Drop block params present in merged substitution map `sm`.
+(def- xa-air-r17ip-filter-ps (ps sm acc)
+  (if (null ps) (reverse acc)
+    (xa-air-r17ip-filter-ps (cdr ps) sm (if (has sm (xa-air-v-param-name (car ps))) acc (cons (car ps) acc)))))
+;; Drop `blk-ref` edge arguments corresponding to eliminated params in `sm`.
+(def- xa-air-r17ip-filter-args (ps args sm acc)
+  (if (or (null ps) (null args)) (reverse acc)
+    (xa-air-r17ip-filter-args (cdr ps) (cdr args) sm (if (has sm (xa-air-v-param-name (car ps))) acc (cons (car args) acc)))))
+;; Rewrite terminator `blk-ref` and `sw-arm` edge arguments for all eliminated params in `sm`.
+(def- xa-air-r17ip-rw-ops (ops (blks vec) bi sm acc)
   (if (null ops) (reverse acc)
     (let ((a (car ops)))
       (cond ((eq (xa-air-v-op-tag a) 'blk-ref)
              (let* ((tid (get bi (str (xa-air-v-op-arg1 a))))
-                    (na (if (or (null tid) (fx= tid 0)) a (xa-air-bref (xa-air-v-op-arg1 a) (xa-air-r17ip-filter-args (xa-air-blk-params (vec-ref blks tid)) (xa-air-v-op-arg2 a) eq-m root nil)))))
-               (xa-air-r17ip-rw-ops (cdr ops) blks bi eq-m root (cons na acc))))
+                    (na (if (or (null tid) (fx= tid 0)) a (xa-air-bref (xa-air-v-op-arg1 a) (xa-air-r17ip-filter-args (xa-air-blk-params (vec-ref blks tid)) (xa-air-v-op-arg2 a) sm nil)))))
+               (xa-air-r17ip-rw-ops (cdr ops) blks bi sm (cons na acc))))
             ((and (eq (xa-air-v-op-tag a) 'sw-arm) (eq (xa-air-v-op-tag (nth 2 a)) 'blk-ref))
              (let* ((r (nth 2 a)) (tid (get bi (str (xa-air-v-op-arg1 r))))
-                    (nr (if (or (null tid) (fx= tid 0)) r (xa-air-bref (xa-air-v-op-arg1 r) (xa-air-r17ip-filter-args (xa-air-blk-params (vec-ref blks tid)) (xa-air-v-op-arg2 r) eq-m root nil)))))
-               (xa-air-r17ip-rw-ops (cdr ops) blks bi eq-m root (cons (list 'sw-arm (nth 1 a) nr) acc))))
-            (t (xa-air-r17ip-rw-ops (cdr ops) blks bi eq-m root (cons a acc)))))))
-(def- xa-air-r17ip-rw-blks ((blks vec) (b i64) (nb i64) bi eq-m (root str) acc)
+                    (nr (if (or (null tid) (fx= tid 0)) r (xa-air-bref (xa-air-v-op-arg1 r) (xa-air-r17ip-filter-args (xa-air-blk-params (vec-ref blks tid)) (xa-air-v-op-arg2 r) sm nil)))))
+               (xa-air-r17ip-rw-ops (cdr ops) blks bi sm (cons (list 'sw-arm (nth 1 a) nr) acc))))
+            (t (xa-air-r17ip-rw-ops (cdr ops) blks bi sm (cons a acc)))))))
+;; Rewrite all block params and terminator edge args once for merged substitution map `sm`.
+(def- xa-air-r17ip-rw-blks ((blks vec) (b i64) (nb i64) bi sm acc)
   (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
     (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk))
-           (nps (if (fx= b 0) (xa-air-blk-params blk) (xa-air-r17ip-filter-ps (xa-air-blk-params blk) eq-m root nil)))
-           (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm) (xa-air-r17ip-rw-ops (xa-air-term-args tm) blks bi eq-m root nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
-      (xa-air-r17ip-rw-blks blks (fx+ b 1) nb bi eq-m root (cons (xa-air-mk-blk b (xa-air-blk-name blk) nps (xa-air-blk-insts blk) ntm (xa-air-blk-attrs blk)) acc)))))
-(def- xa-air-r17ip-mk-sub (ks (root str) m)
-  (if (null ks) m (xa-air-r17ip-mk-sub (cdr ks) root (if (equal (car ks) root) m (put m (car ks) (xa-air-vop root))))))
-(def- xa-air-r17ip-try-roots (fn roots (pidx i64))
+           (nps (if (fx= b 0) (xa-air-blk-params blk) (xa-air-r17ip-filter-ps (xa-air-blk-params blk) sm nil)))
+           (ntm (if (null tm) nil (xa-air-mk-term (xa-air-term-op tm) (xa-air-r17ip-rw-ops (xa-air-term-args tm) blks bi sm nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
+      (xa-air-r17ip-rw-blks blks (fx+ b 1) nb bi sm (cons (xa-air-mk-blk b (xa-air-blk-name blk) nps (xa-air-blk-insts blk) ntm (xa-air-blk-attrs blk)) acc)))))
+;; Eliminate all loop-invariant non-fix `val` block-param cycles across all entry roots in one O(B + I + P) pass.
+(def- xa-air-r17ip-try-roots (fn roots)
   (if (null roots) fn
-    (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-           (b0nm (str (xa-air-blk-name (vec-ref blks 0)))) (p (car roots)) (root (xa-air-v-param-name p)) (rty (str (nth 1 p)))
-           (rfs (xa-air-v-val-facts root vt)) (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
-           (eq0 (if (and (equal rty "val") (not (xa-air-v-has-fact-p rfs "fix")) (not (null rfs)) (xa-air-r17rp-b0-inv-p blks 0 nb b0nm pidx root))
-                  (xa-air-r17ip-seed-blks blks 1 nb rty rfs vt it (put (map) root t)) (map)))
-           (eq1 (if (fx<= (map-len eq0) 1) eq0 (xa-air-r17ip-fp blks nb bi eq0 16)))
-           (sm (if (fx<= (map-len eq1) 1) (map) (xa-air-r17ip-mk-sub (map-keys eq1) root (map)))))
-      (if (fx= (map-len sm) 0) (xa-air-r17ip-try-roots fn (cdr roots) (fx+ pidx 1))
-        (xa-air-r17ip-try-roots (xa-air-opt-rebuild-fn fn (xa-air-opt-apply-subst-blks (xa-air-r17ip-rw-blks blks 0 nb bi eq1 root nil) 0 nb sm nil)) (cdr roots) (fx+ pidx 1))))))
+    (let* ((vt (xa-air-fn-valtbl fn))
+           (rmap0 (xa-air-r17ip-collect-roots roots vt (map))))
+      (if (fx= (map-len rmap0) 0) fn
+        (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (bi (xa-air-fn-blkidx fn))
+               (b0nm (str (xa-air-blk-name (vec-ref blks 0))))
+               (rmap (xa-air-r17ip-b0-prune-blks blks 0 nb b0nm roots rmap0)))
+          (if (fx= (map-len rmap) 0) fn
+            (let* ((it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
+                   (cand (xa-air-r17ip-cand-blks blks 1 nb vt it (map))))
+              (if (fx= (map-len cand) 0) fn
+                (let* ((er (xa-air-r17ip-edge-blks blks 0 nb bi cand rmap (map) (map) nil))
+                       (st (xa-air-r17ip-wl (nth 2 er) (nth 0 er) cand rmap (nth 1 er)))
+                       (sm (xa-air-r17ip-build-sm (map-keys st) st (map))))
+                  (if (fx= (map-len sm) 0) fn
+                    (xa-air-opt-rebuild-fn fn
+                      (xa-air-opt-apply-subst-blks (xa-air-r17ip-rw-blks blks 0 nb bi sm nil) 0 nb sm nil))))))))))))
 ;; True when `blks` contains at least one backedge (`tid <= b`) (acyclic DAGs use `l-dead-bparam`).
 (def- xa-air-r17ip-ops-back-p (ops (b i64) bi) -> bool
   (if (null ops) nil
@@ -1364,7 +1455,7 @@
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
     (if (or (not (xa-air-opt-loop-enabled-p fn)) (fx< nb 3)
             (not (xa-air-r17ip-has-loop-p blks 0 nb (xa-air-fn-blkidx fn)))) fn
-      (xa-air-r17ip-try-roots fn (xa-air-blk-params (vec-ref blks 0)) 0))))
+      (xa-air-r17ip-try-roots fn (xa-air-blk-params (vec-ref blks 0))))))
 
 ;; R17-10: No-Alloc Leaf Return-Parameter Propagation (`xa-air-opt-r17-ret-param-fns`).
 (def- xa-air-r17rp-noalloc-iv ((iv vec) (i i64) (n i64)) -> bool

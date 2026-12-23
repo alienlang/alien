@@ -1678,19 +1678,21 @@
     (if (and (fx> n 0) (fx= (char-code-at s (fx- n 1)) 95))
       (xa-obj-strip-trail-us (sub s 0 (fx- n 1)))
       s)))
-;; Sanitize a filename stem into a valid Clang/Swift module identifier.
-(def- xa-obj-sanitize-modname-loop (s i n acc)
-  (if (fx>= i n)
-    acc
-    (let ((c (char-code-at s i)))
-      (cond
-        ((fx= c 46) acc)
-        ((or (and (fx>= c 65) (fx<= c 90))
-             (and (fx>= c 97) (fx<= c 122))
-             (and (fx>= c 48) (fx<= c 57))
-             (fx= c 95))
-         (xa-obj-sanitize-modname-loop s (fx+ i 1) n (cat acc (sub s i (fx+ i 1)))))
-        (t (xa-obj-sanitize-modname-loop s (fx+ i 1) n (cat acc "_")))))))
+;; Sanitize a filename stem into a valid Clang/Swift module identifier in O(L).
+(def- xa-obj-sanitize-modname-loop (s (i i64) (n i64) (seg i64) acc)
+  (let ((done (or (fx>= i n) (fx= (char-code-at s i) 46))))
+    (if done
+      (if (null acc)
+        (sub s 0 i)
+        (bytes-concat (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))))
+      (let ((c (char-code-at s i)))
+        (if (or (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122))
+                (and (fx>= c 48) (fx<= c 57))
+                (fx= c 95))
+          (xa-obj-sanitize-modname-loop s (fx+ i 1) n seg acc)
+          (xa-obj-sanitize-modname-loop s (fx+ i 1) n (fx+ i 1)
+            (cons "_" (if (fx> i seg) (cons (sub s seg i) acc) acc))))))))
 ;; Split a POSIX path into its non-empty, non-"." components (acc is the reversed component list so far).
 (def- xa-obj-path-comps-loop (p i seg acc)
   (cond
@@ -1706,15 +1708,9 @@
   (if (and (pairp a) (pairp b) (equal (car a) (car b)))
     (xa-obj-drop-common (cdr a) (cdr b))
     (cons a b)))
-;; Prepend one "../" per remaining modulemap-directory component onto the header suffix.
-(def- xa-obj-dotdot-loop (n acc)
-  (if (fx<= n 0) acc (xa-obj-dotdot-loop (fx- n 1) (cat "../" acc))))
-;; Join path components with "/".
-(def- xa-obj-join-comps (cs acc)
-  (cond
-    ((null cs) acc)
-    ((fx= (len acc) 0) (xa-obj-join-comps (cdr cs) (car cs)))
-    (t (xa-obj-join-comps (cdr cs) (cat acc (cat "/" (car cs)))))))
+;; Prepend one "../" per remaining modulemap-directory component onto chunk list `acc` and join in O(D + L).
+(def- xa-obj-dotdot-loop ((n i64) acc)
+  (if (fx<= n 0) (bytes-concat acc) (xa-obj-dotdot-loop (fx- n 1) (cons "../" acc))))
 ;; Return t when string s starts with "/".
 (def- xa-obj-abs-path-p (s)
   (and (fx> (len s) 0) (fx= (char-code-at s 0) 47)))
@@ -1743,8 +1739,8 @@
              (hc (xa-obj-abs-comps hdr-path cwd))
              (pr (xa-obj-drop-common mm-dir hc)))
         (if (pairp (cdr pr))
-          (xa-obj-dotdot-loop (xa-list-len (car pr)) (xa-obj-join-comps (cdr pr) ""))
-          (cat "/" (xa-obj-join-comps hc "")))))))
+          (xa-obj-dotdot-loop (xa-list-len (car pr)) (list (string-join (cdr pr) "/")))
+          (cat "/" (string-join hc "/")))))))
 ;; Current working directory for modulemap header references, or nil when getcwd fails (or under the Stage-0 VM).
 (def xa-obj-safe-cwd () (!fs-ro !try)
   (let ((r (xa-try (lambda () (sys-getcwd)))))
@@ -1755,7 +1751,7 @@
 ;; Derive the modulemap module name from the header file stem (Foo.h -> Foo), else lib-pfx, else AlienModule.
 (def xa-obj-modmap-name (lib-pfx hdr-path)
   (let* ((b (xa-obj-path-basename hdr-path))
-         (s0 (xa-obj-sanitize-modname-loop b 0 (len b) ""))
+         (s0 (xa-obj-sanitize-modname-loop b 0 (len b) 0 nil))
          (p0 (if (stringp lib-pfx) (xa-obj-strip-trail-us lib-pfx) "")))
     (cond
       ((xa-obj-modname-ok-p s0) s0)
@@ -2207,16 +2203,14 @@
 
 (def xa-cli-verify-ir-p () (!io !try)
   (xa-obj-has-arg-p (xa-cli-argv-after-dd) "--verify-ir"))
-;; Split a newline-delimited manifest string into trimmed non-empty file path lines.
-(def- xa-obj-split-lines-loop (s i n cur acc)
+;; Split a newline-delimited manifest string into non-empty file path lines in O(L).
+(def- xa-obj-split-lines-loop (s (i i64) (n i64) (seg i64) acc)
   (if (fx>= i n)
-    (reverse (if (fx> (len cur) 0) (cons cur acc) acc))
+    (reverse (if (fx> i seg) (cons (sub s seg i) acc) acc))
     (let ((c (char-code-at s i)))
-      (cond
-        ((or (fx= c 10) (fx= c 13))
-         (xa-obj-split-lines-loop s (fx+ i 1) n "" (if (fx> (len cur) 0) (cons cur acc) acc)))
-        (t
-         (xa-obj-split-lines-loop s (fx+ i 1) n (cat cur (sub s i (fx+ i 1))) acc))))))
+      (if (or (fx= c 10) (fx= c 13))
+        (xa-obj-split-lines-loop s (fx+ i 1) n (fx+ i 1) (if (fx> i seg) (cons (sub s seg i) acc) acc))
+        (xa-obj-split-lines-loop s (fx+ i 1) n seg acc)))))
 ;; Parse all .aln source files listed in paths and concatenate their S-expression forms in order.
 (def xa-obj-read-forms-loop (paths acc) !fs-ro
   (if (null paths)
@@ -2446,7 +2440,7 @@
          (paths (cond
                   (emit-rt-p nil)
                   ((and (stringp man) (fx> (len man) 0))
-                   (xa-obj-split-lines-loop (read-file man) 0 (len (read-file man)) "" nil))
+                   (let ((ms (read-file man))) (xa-obj-split-lines-loop ms 0 (len ms) 0 nil)))
                   ((and (stringp fpath) (fx> (len fpath) 0))
                    (list fpath))
                   (t (error "xa-compile-air-obj-cli: missing --file or --aln-manifest"))))

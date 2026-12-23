@@ -1,0 +1,126 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/src_big_o_sweep_test.aln -- Compiler src/ Big-O Sweep equivalence & linear-scaling gate.
+;;; Verifies:
+;;;   1. All 49 unit, edge-case, order-preservation, and AIR-verifier checks across the 10 src/ Big-O fixes
+;;;      (CORE-01, CORE-02, CORE-06..CORE-13) via `build/alien-compiler-selftest --call xa-src-bigo-sweep-selftest`.
+;;;   2. Empirical N -> 2N -> 4N linear scaling via `perf stat -x, -e instructions:u` for P0 #1 (`xa-obj-split-lines-loop`),
+;;;      P0 #2 (`xa-air-r17ip-try-roots`), and the combined all-kernels sweep (`xa-src-bigo-scale-n1/n2/n4`), proving
+;;;      `insns(2N)/insns(N) < 2.6` and `insns(4N)/insns(N) < 5.2` (eliminating O(N^2) 4x/16x cliffs).
+;;;   3. End-to-end `--aln-manifest` object + modulemap compilation exercising CRLF/LF manifests and modname sanitization.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label (if (fx> (len detail) 0) (cat " (" detail ")") ""))) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Parse a positive decimal ASCII integer string purely, returning -1 if empty or non-digit.
+(def- parse-pos-int ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx= n 0) -1)
+    ((fx>= i n) acc)
+    (t (let ((c (byte s i)))
+         (if (and (fx>= c 48) (fx<= c 57))
+           (parse-pos-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+           -1)))))
+
+;; Parse an integer from the first comma-separated field of a `perf stat -x, -e instructions:u` line, or -1.
+(def- parse-perf-insns-lines ((lines (list str))) -> i64
+  (if (null lines)
+    -1
+    (let ((ln (car lines)))
+      (if (fx>= (string-find ln "instructions:u" 0) 0)
+        (let ((c (string-find ln "," 0)))
+          (if (fx<= c 0)
+            -1
+            (let ((tok (s/trim (sub ln 0 c))))
+              (parse-pos-int tok 0 (len tok) 0))))
+        (parse-perf-insns-lines (cdr lines))))))
+
+;; Measure `instructions:u` for one `--call fn-name` invocation of `st-bin`, returning -1 if `perf` is unavailable.
+(def- measure-call-insns ((st-bin str) (fn-name str)) -> i64 !exec
+  (let* ((r (sh/exec-cmd (list "perf" "stat" "-x," "-e" "instructions:u" st-bin "--call" fn-name) ""))
+         (rc (at r 0)))
+    (if (not (fx= rc 0))
+      -1
+      (parse-perf-insns-lines (s/split-lines (cat (at r 1) "\n" (at r 2)))))))
+
+;; Format hundredths ratio `x100` as `"a.bb"` with zero-padded fractional digits.
+(def- fmt-x100 ((x100 i64)) -> str
+  (let ((q (fx/ x100 100))
+        (r (fxmod x100 100)))
+    (cat (str q) "." (if (fx< r 10) "0" "") (str r))))
+
+;; Check N -> 2N -> 4N linear scaling for one kernel triple `(f1, f2, f4)`.
+(def- check-scaling ((st-bin str) (label str) (f1 str) (f2 str) (f4 str)) -> i64 (!io !exec)
+  (let* ((n1 (measure-call-insns st-bin f1))
+         (n2 (if (fx> n1 0) (measure-call-insns st-bin f2) -1))
+         (n4 (if (fx> n2 0) (measure-call-insns st-bin f4) -1)))
+    (if (or (fx<= n1 0) (fx<= n2 0) (fx<= n4 0))
+      (let ((no-skip (equal (sh/getenv "ALIEN_NO_SKIP") "1")))
+        (if no-skip
+          (report nil (cat label " scaling") "perf stat -e instructions:u unavailable under ALIEN_NO_SKIP=1")
+          (progn (print (cat "[SKIP] " label " scaling: perf stat -e instructions:u unavailable")) 0)))
+      (let* ((r21-x100 (fx/ (fx* n2 100) n1))
+             (r41-x100 (fx/ (fx* n4 100) n1))
+             (ok (and (fx< r21-x100 260) (fx< r41-x100 520)))
+             (det (cat "N=" (str n1) " 2N=" (str n2) " (" (fmt-x100 r21-x100) "x) 4N=" (str n4) " ("
+                       (fmt-x100 r41-x100) "x)")))
+        (report ok (cat label " linear scaling") det)))))
+
+;; Verify end-to-end CRLF/LF `--aln-manifest` object + header + modulemap compilation via `comp-bin`.
+(def- check-manifest-e2e ((comp-bin str)) -> i64 (!io !fs !exec)
+  (let ((wd (sh/resolve-scratch-dir nil "alien_src_bigo9")))
+    (if (null wd)
+      (report nil "manifest e2e" "resolve-scratch-dir failed")
+      (let* ((dir (car wd))
+             (src-p (cat dir "/my-mod+v1.aln"))
+             (man-p (cat dir "/files.manifest"))
+             (obj-p (cat dir "/out.o"))
+             (hdr-p (cat dir "/my-mod+v1.h"))
+             (mm-p (cat dir "/module.modulemap"))
+             (_w1 (write-file src-p "(def add2 ((x i64)) -> i64 (fx+ x 2))\n(def main () -> i64 (add2 40))\n"))
+             (_w2 (write-file man-p (cat "\r\n" src-p "\r\n\n")))
+             (r (sh/exec-cmd (list comp-bin "--call" "xa-compile-air-obj-cli" "--"
+                               "--target" "x86-64-linux" "--aln-manifest" man-p
+                               "--out-obj" obj-p "--lib"
+                               "--emit-header" hdr-p "--emit-modulemap" mm-p) ""))
+             (mm (if (fx= (at r 0) 0) (read-file mm-p) ""))
+             (ok (and (fx= (at r 0) 0) (fx> (sh/file-size obj-p) 0)
+                      (fx>= (string-find mm "module my_mod_v1" 0) 0)))
+             (_rm (sh/rm-rf dir)))
+        (report ok "manifest CRLF + modmap sanitize e2e"
+          (if ok "obj + module my_mod_v1 OK" (cat "rc=" (str (at r 0)) " err=" (s/trunc (at r 2) 200 "..."))))))))
+
+;; Return non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Entrypoint: run unit selftests, empirical N -> 2N -> 4N linear scaling checks, and manifest e2e test.
+(def main () -> i64 (!io !fs !exec)
+  (let* ((comp-bin (env-or "COMPILER" "build/alien-compiler"))
+         (st-bin (env-or "SELFTEST" "build/alien-compiler-selftest"))
+         (r0 (sh/exec-cmd (list st-bin "--call" "xa-src-bigo-sweep-selftest") ""))
+         (out0 (s/trim (at r0 1)))
+         (f0 (report (and (fx= (at r0 0) 0) (equal out0 "(t \"xa-src-bigo-sweep-selftest\" 49)"))
+               "xa-src-bigo-sweep-selftest (49 unit/edge/verifier checks)"
+               (if (fx= (at r0 0) 0) out0 (cat "rc=" (str (at r0 0)) " " (at r0 2)))))
+         (f1 (check-scaling st-bin "P0 #1 xa-obj-split-lines-loop"
+               "xa-src-bigo-p0-split-n1" "xa-src-bigo-p0-split-n2" "xa-src-bigo-p0-split-n4"))
+         (f2 (check-scaling st-bin "P0 #2 xa-air-r17ip-try-roots"
+               "xa-src-bigo-p0-r17ip-n1" "xa-src-bigo-p0-r17ip-n2" "xa-src-bigo-p0-r17ip-n4"))
+         (f3 (check-scaling st-bin "All-kernels combined sweep"
+               "xa-src-bigo-scale-n1" "xa-src-bigo-scale-n2" "xa-src-bigo-scale-n4"))
+         (f4 (check-manifest-e2e comp-bin))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+    (if (fx= fails 0)
+      (progn (print "ALL src/ BIG-O SWEEP CHECKS PASSED") 0)
+      (progn (print (cat "src/ BIG-O SWEEP FAILED (" (str fails) " failures)")) 1))))
+
+;; Standalone alien-run CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (main))

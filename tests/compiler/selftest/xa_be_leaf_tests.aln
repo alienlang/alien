@@ -1457,3 +1457,333 @@
          (leaves (list (list "div_then_wrap" "div_then_wrap" (list (list "p" '(ptr u8)) (list "d" 'i64)) 2 nil nil 'i64))))
     (xa-obj-write-file (car av) (car (xa-fs-wasm-compile-mod m leaves nil 'sym "s7_trap" nil nil)))
     0))
+
+;;; ============================================================================
+;;; P1 Compiler src/ Big-O Sweep (9/10 Confirmed src/ Big-O Fixes):
+;;; Exact Equivalence, Edge-Case, and N -> 2N -> 4N Linear-Scaling Self-Tests
+;;; ============================================================================
+
+;; Repeat string `unit` `n` times in O(n) via reversed list + `bytes-concat`.
+(def- xa-bigo9-rep-str ((unit str) (n i64) acc) -> str
+  (if (fx<= n 0) (bytes-concat acc) (xa-bigo9-rep-str unit (fx- n 1) (cons unit acc))))
+
+;; Assert condition `ok`, aborting with `msg` on failure.
+(def- xa-bigo9-assert (ok (msg str)) -> bool
+  (if ok t (error (cat "xa-src-bigo-sweep-selftest FAIL: " msg))))
+
+;; Build `n` parameter declarations `((p0 val ((kind u8-vec))) ...)` for `r17ip` multi-root fixtures.
+(def- xa-bigo9-mk-r17-params ((i i64) (n i64) (pfx str) acc) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (xa-bigo9-mk-r17-params (fx+ i 1) n pfx
+      (cons (cat " (" pfx (str i) " val ((kind u8-vec)))") acc))))
+
+;; Build `n` space-separated operand names `pfx0 pfx1 ...` for `r17ip` edge args.
+(def- xa-bigo9-mk-r17-args ((i i64) (n i64) (pfx str) acc) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (xa-bigo9-mk-r17-args (fx+ i 1) n pfx (cons (cat " " pfx (str i)) acc))))
+
+;; Build `n` body load instructions reading each loop param `q0..q_{n-1}` so `apply-subst-blks` does O(I) work.
+(def- xa-bigo9-mk-r17-uses ((i i64) (n i64) (pfx str) acc) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (xa-bigo9-mk-r17-uses (fx+ i 1) n pfx
+      (cons (cat " (= (u" (str i) " i64) (l.load (type i64) " pfx (str i) " (i 3)))") acc))))
+
+;; Construct a valid AIR function with `p` invariant `val` roots carried around a 3-block loop.
+(def- xa-bigo9-mk-r17-fn ((p i64))
+  (let* ((rp (xa-bigo9-mk-r17-params 0 p "r" nil))
+         (hp (xa-bigo9-mk-r17-params 0 p "h" nil))
+         (ra (xa-bigo9-mk-r17-args 0 p "r" nil))
+         (ha (xa-bigo9-mk-r17-args 0 p "h" nil))
+         (us (xa-bigo9-mk-r17-uses 0 p "h" nil))
+         (src (cat "(air-module m (func f (" rp " (n i64)) -> (i64) (attrs (effects read div) loop-opt)"
+                   " (block b0 (" rp " (n i64)) (jump (hdr" ra " (i 0))))"
+                   " (block hdr (" hp " (iv i64)) (attrs loop-header) (= (c b1) (l.lt iv n)) (br c body done))"
+                   " (block body ()" us " (= (iv1 i64) (l.add iv (i 1))) (jump (hdr" ha " iv1)))"
+                   " (block done () (ret iv))))"))
+         (pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) (error (cat "bigo9 r17 parse failed: " (str (cdr pr))))
+      (car (xa-air-mod-funcs (cdr pr))))))
+
+;; Parse textual AIR module string `src` and return its first function, failing loudly on parse errors.
+(def- xa-bigo9-parse-fn ((src str) (tag str))
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) (error (cat "bigo9 parse " tag ": " (str (cdr pr))))
+      (car (xa-air-mod-funcs (cdr pr))))))
+
+;; Verify parsed AIR function `fn` passes `xa-air-verify-mod`.
+(def- xa-bigo9-verify-fn (fn (tag str)) -> bool
+  (let ((vr (xa-air-verify-mod (xa-air-mk-mod "m" nil (list fn) nil))))
+    (xa-bigo9-assert (car vr) (cat tag " verify: " (format-sexp (nth 1 vr))))))
+
+;; Test CORE-01 (`xa-obj-split-lines-loop`), CORE-06 (`xa-obj-sanitize-modname-loop` + `xa-obj-modmap-hdr-ref`),
+;; and CORE-07 (`xa-nt-strip-struct-pfx`) across edge cases and large inputs.
+(def- xa-bigo9-test-strings () -> i64
+  (let* ((big-line (xa-bigo9-rep-str "abcd" 2048 nil))
+         (big-mod (xa-bigo9-rep-str "Ab9-" 1024 nil))
+         (big-nt (xa-bigo9-rep-str "struct:T," 512 nil)))
+    (xa-bigo9-assert (null (xa-obj-split-lines-loop "" 0 0 0 nil)) "split empty")
+    (xa-bigo9-assert (null (xa-obj-split-lines-loop "\n\r\n\r" 0 4 0 nil)) "split only newlines")
+    (xa-bigo9-assert (equal (xa-obj-split-lines-loop "alpha" 0 5 0 nil) '("alpha")) "split single no-nl")
+    (xa-bigo9-assert (equal (xa-obj-split-lines-loop "alpha\n" 0 6 0 nil) '("alpha")) "split trailing lf")
+    (xa-bigo9-assert (equal (xa-obj-split-lines-loop "alpha\r\n" 0 7 0 nil) '("alpha")) "split trailing crlf")
+    (xa-bigo9-assert (equal (xa-obj-split-lines-loop "\n\ra.aln\r\n\nb.aln\rc.aln\n\n" 0 23 0 nil) '("a.aln" "b.aln" "c.aln")) "split mixed")
+    (xa-bigo9-assert (equal (xa-obj-split-lines-loop "  a b  \n" 0 8 0 nil) '("  a b  ")) "split keep spaces")
+    (xa-bigo9-assert (equal (xa-obj-split-lines-loop big-line 0 (len big-line) 0 nil) (list big-line)) "split big line")
+    (xa-bigo9-assert (equal (xa-obj-sanitize-modname-loop "" 0 0 0 nil) "") "san empty")
+    (xa-bigo9-assert (equal (xa-obj-sanitize-modname-loop ".h" 0 2 0 nil) "") "san leading dot")
+    (xa-bigo9-assert (equal (xa-obj-sanitize-modname-loop "Foo_Bar9.h" 0 10 0 nil) "Foo_Bar9") "san clean dot")
+    (xa-bigo9-assert (equal (xa-obj-sanitize-modname-loop "Alpha_123" 0 9 0 nil) "Alpha_123") "san clean nodot")
+    (xa-bigo9-assert (equal (xa-obj-sanitize-modname-loop "-a+b/c.h" 0 8 0 nil) "_a_b_c") "san invalid")
+    (xa-bigo9-assert (equal (xa-obj-sanitize-modname-loop "--a--" 0 5 0 nil) "__a__") "san consec invalid")
+    (xa-bigo9-assert (equal (xa-obj-sanitize-modname-loop "---" 0 3 0 nil) "___") "san all invalid")
+    (xa-bigo9-assert (fx= (len (xa-obj-sanitize-modname-loop big-mod 0 (len big-mod) 0 nil)) 4096) "san big len")
+    (xa-bigo9-assert (equal (xa-obj-modmap-hdr-ref "/a/b/c/module.modulemap" "/a/x/y.h" "/a") "../../x/y.h") "modmap rel")
+    (xa-bigo9-assert (equal (xa-obj-modmap-hdr-ref "/a/b/module.modulemap" "/a/b/foo.h" "/a") "foo.h") "modmap sib")
+    (xa-bigo9-assert (equal (xa-nt-strip-struct-pfx "" 0 nil) "") "nt empty")
+    (xa-bigo9-assert (equal (xa-nt-strip-struct-pfx "foo" 0 nil) "foo") "nt nomatch")
+    (xa-bigo9-assert (equal (xa-nt-strip-struct-pfx "struct:" 0 nil) "") "nt exact")
+    (xa-bigo9-assert (equal (xa-nt-strip-struct-pfx "struct:struct:" 0 nil) "") "nt double exact")
+    (xa-bigo9-assert (equal (xa-nt-strip-struct-pfx "struct:Foo" 0 nil) "Foo") "nt lead")
+    (xa-bigo9-assert (equal (xa-nt-strip-struct-pfx "Foo struct:" 0 nil) "Foo ") "nt trail")
+    (xa-bigo9-assert (equal (xa-nt-strip-struct-pfx "(pair struct:A (vec struct:B struct:C))" 0 nil) "(pair A (vec B C))") "nt nested")
+    (xa-bigo9-assert (fx= (len (xa-nt-strip-struct-pfx big-nt 0 nil)) 1024) "nt big")
+    26))
+
+;; Test CORE-02 (`xa-air-opt-r17-inv-bparam-fn` / `xa-air-r17ip-try-roots`): multi-root invariance, root swapping,
+;; root aliasing, facts mismatch, unique params, entry backedge violation, and switch `sw-arm` edges.
+(def- xa-bigo9-test-r17ip () -> i64
+  (let* ((f-swap (xa-bigo9-parse-fn
+           "(air-module m (func f ((r0 val ((kind u8-vec))) (r1 val ((kind u8-vec))) (n i64)) -> (val) (attrs (effects div) loop-opt)
+             (block b0 ((r0 val ((kind u8-vec))) (r1 val ((kind u8-vec))) (n i64)) (jump (hdr r0 r1 (i 0))))
+             (block hdr ((p0 val ((kind u8-vec))) (p1 val ((kind u8-vec))) (iv i64)) (attrs loop-header)
+               (= (c b1) (l.lt iv n)) (br c body done))
+             (block body () (= (iv1 i64) (l.add iv (i 1))) (jump (hdr p1 p0 iv1)))
+             (block done () (ret p0))))" "f-swap"))
+         (o-swap (xa-air-opt-r17-inv-bparam-fn f-swap))
+         (f-mix (xa-bigo9-parse-fn
+           "(air-module m (func f ((r0 val ((kind u8-vec))) (r1 val ((kind u8-vec))) (r2 val ((kind u8-vec))) (r3 val (fix)) (r4 val ((kind i64-vec))) (n i64)) -> (val) (attrs (effects write alloc move hp div) loop-opt)
+             (block b0 ((r0 val ((kind u8-vec))) (r1 val ((kind u8-vec))) (r2 val ((kind u8-vec))) (r3 val (fix)) (r4 val ((kind i64-vec))) (n i64))
+               (= (p3p ptr) (l.alloc (i 24) (i 6152))) (l.store (type val) p3p (i 8) r3) (l.store (type val) p3p (i 16) r3) (= (u3 val) (l.tag p3p (i 1)) (facts unique))
+               (jump (hdr r0 r1 r2 r3 u3 r4 (i 0))))
+             (block hdr ((p0 val ((kind u8-vec))) (p1 val ((kind u8-vec))) (p2 val ((kind u8-vec) immutable)) (p3 val (fix)) (p3u val (unique)) (p4 val ((kind i64-vec))) (iv i64)) (attrs loop-header)
+               (= (c b1) (l.lt iv n)) (br c body done))
+             (block body () (= (iv1 i64) (l.add iv (i 1))) (jump (hdr p0 r0 p2 p3 p3u p4 iv1)))
+             (block done () (ret p0))))" "f-mix"))
+         (o-mix (xa-air-opt-r17-inv-bparam-fn f-mix))
+         (f-b0 (xa-bigo9-parse-fn
+           "(air-module m (func f ((r0 val ((kind u8-vec))) (r1 val ((kind u8-vec))) (n i64)) -> (val) (attrs (effects div) loop-opt)
+             (block b0 ((r0 val ((kind u8-vec))) (r1 val ((kind u8-vec))) (n i64))
+               (= (c0 b1) (l.lt n (i 0))) (br c0 (b0 r1 r1 (i 1)) (hdr r0 r1 (i 0))))
+             (block hdr ((p0 val ((kind u8-vec))) (p1 val ((kind u8-vec))) (iv i64)) (attrs loop-header)
+               (= (c b1) (l.lt iv n)) (br c body done))
+             (block body () (= (iv1 i64) (l.add iv (i 1))) (jump (hdr p0 p1 iv1)))
+             (block done () (ret p1))))" "f-b0"))
+         (o-b0 (xa-air-opt-r17-inv-bparam-fn f-b0))
+         (f-sw (xa-bigo9-parse-fn
+           "(air-module m (func f ((r0 val ((kind u8-vec))) (n i64)) -> (val) (attrs (effects div) loop-opt)
+             (block b0 ((r0 val ((kind u8-vec))) (n i64)) (jump (hdr r0 (i 0))))
+             (block hdr ((p0 val ((kind u8-vec))) (iv i64)) (attrs loop-header)
+               (switch iv ((i 0) (body p0 (i 1))) (default done)))
+             (block body ((q0 val ((kind u8-vec))) (iv1 i64)) (jump (hdr q0 iv1)))
+             (block done () (ret p0))))" "f-sw"))
+         (o-sw (xa-air-opt-r17-inv-bparam-fn f-sw))
+         (f-16 (xa-bigo9-mk-r17-fn 16))
+         (o-16 (xa-air-opt-r17-inv-bparam-fn f-16)))
+    (xa-bigo9-assert (fx= (xa-list-len (xa-air-blk-params (vec-ref (xa-air-fn-blocks o-swap) 1))) 3) "r17 swap keeps both")
+    (xa-bigo9-assert (fx= (xa-list-len (xa-air-blk-params (vec-ref (xa-air-fn-blocks o-mix) 1))) 5) "r17 mix drops r0,r4 keeps p1,p2,p3,p3u,iv")
+    (xa-bigo9-verify-fn o-mix "r17-mix")
+    (xa-bigo9-assert (fx= (xa-list-len (xa-air-blk-params (vec-ref (xa-air-fn-blocks o-b0) 1))) 2) "r17 b0 violates r0 keeps p0,iv drops p1")
+    (xa-bigo9-verify-fn o-b0 "r17-b0")
+    (xa-bigo9-assert (and (fx= (xa-list-len (xa-air-blk-params (vec-ref (xa-air-fn-blocks o-sw) 1))) 1)
+                          (fx= (xa-list-len (xa-air-blk-params (vec-ref (xa-air-fn-blocks o-sw) 2))) 1)) "r17 sw-arm drops p0,q0")
+    (xa-bigo9-verify-fn o-sw "r17-sw")
+    (xa-bigo9-assert (fx= (xa-list-len (xa-air-blk-params (vec-ref (xa-air-fn-blocks o-16) 1))) 1) "r17 16-root drops all 16")
+    (xa-bigo9-verify-fn o-16 "r17-16")
+    9))
+
+;; Build `n` `h.case` instructions targeting distinct blocks `b0..b_{n-1}` for CORE-11 tests.
+(def- xa-bigo9-mk-hcases ((i i64) (n i64) bmap acc)
+  (if (fx>= i n) (cons (xa-air-list-to-vec (reverse acc)) bmap)
+    (let* ((bn (cat "b" (str i)))
+           (ins (xa-air-mk-inst nil 'h.case (list (xa-air-vop "x") (xa-air-bref bn (list (xa-air-vop "a")))) nil nil nil)))
+      (xa-bigo9-mk-hcases (fx+ i 1) n (put bmap bn i) (cons ins acc)))))
+
+;; Test CORE-08 (`xa-air-opt-l-sl-tl-scan`), CORE-09 (`xa-air-opt-loop-unroll-all`), CORE-10 (`xa-air-opt-cp-rw-blks`),
+;; and CORE-11 (`xa-air-ra-bridge-hcase-refs-insts`) for exact order preservation and AIR soundness.
+(def- xa-bigo9-test-air-passes () -> i64
+  (let* ((hc0 (xa-air-ra-bridge-hcase-refs-insts (vec) 0 0 (map) (vec) (map) nil nil))
+         (mk1 (xa-bigo9-mk-hcases 0 1 (map) nil))
+         (hc1 (xa-air-ra-bridge-hcase-refs-insts (car mk1) 0 1 (cdr mk1) (vec '(10)) (put (map) "a" 20) nil nil))
+         (mk5 (xa-bigo9-mk-hcases 0 5 (map) nil))
+         (bp5 (vec '(10) '(11) '(12) '(13) '(14)))
+         (hc5 (xa-air-ra-bridge-hcase-refs-insts (car mk5) 0 5 (cdr mk5) bp5 (put (map) "a" 99) nil nil))
+         (sl-pr (xa-air-parse-str
+           "(air-module m
+             (func lp1 ((i i64) (n i64) (s i64)) -> (i64) (attrs (effects div) loop-opt)
+               (block e ((i i64) (n i64) (s i64)) (jump (h i s)))
+               (block h ((k i64) (a i64)) (attrs loop-header) (= (c b1) (l.lt k n)) (br c b d))
+               (block b () (= (k1 i64) (l.add k (i 1))) (= (a1 i64) (l.add a k)) (jump (h k1 a1)))
+               (block d () (ret a)))
+             (func lp2 ((i i64) (n i64) (s i64)) -> (i64) (attrs (effects div) loop-opt)
+               (block e ((i i64) (n i64) (s i64)) (jump (h i s)))
+               (block h ((k i64) (a i64)) (attrs loop-header) (= (c b1) (l.lt k n)) (br c b d))
+               (block b () (= (k1 i64) (l.add k (i 1))) (= (a1 i64) (l.add a k)) (jump (h k1 a1)))
+               (block d () (ret a)))
+             (func lp3 ((i i64) (n i64) (s i64)) -> (i64) (attrs (effects div) loop-opt)
+               (block e ((i i64) (n i64) (s i64)) (jump (h i s)))
+               (block h ((k i64) (a i64)) (attrs loop-header) (= (c b1) (l.lt k n)) (br c b d))
+               (block b () (= (k1 i64) (l.add k (i 1))) (= (a1 i64) (l.add a k)) (jump (h k1 a1)))
+               (block d () (ret a)))
+             (func caller ((n i64)) -> (i64) (attrs (effects trap div) loop-opt)
+               (block b0 ((n i64)) (= (x i64) (call (sym lp1) (i 0) n (i 0))) (jump (b1 x)))
+               (block b1 ((x1 i64)) (= (y i64) (call (sym lp2) (i 0) n x1)) (jump (b2 y)))
+               (block b2 ((y1 i64)) (tailcall (sym lp3) (i 0) n y1))))"))
+         (_sl-ok (xa-bigo9-assert (not (xa-air-err-p sl-pr)) (cat "sl-m parse: " (str (cdr sl-pr)))))
+         (sl-fns (xa-air-opt-l-inline-straight-mod (xa-air-mod-funcs (cdr sl-pr))))
+         (sl-vr (xa-air-verify-mod (xa-air-mk-mod "m" nil sl-fns nil)))
+         (ul-f (xa-bigo9-parse-fn
+           "(air-module m (func u ((n i64)) -> (i64) (attrs (effects div) loop-opt)
+             (block e ((n i64)) (jump (h (i 0) (i 0))))
+             (block h ((i i64) (s i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c b d))
+             (block b () (= (s1 i64) (l.add s i)) (= (i1 i64) (l.add i (i 1))) (jump (h i1 s1)))
+             (block d () (ret s))))" "ul-f"))
+         (ul-o (xa-air-opt-loop-fn ul-f))
+         (cp-f (xa-bigo9-parse-fn
+           "(air-module m (func c ((a val ((kind i64-vec))) (b val ((kind i64-vec))) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt)
+             (block e ((a val ((kind i64-vec))) (b val ((kind i64-vec))) (n i64)) (jump (h (i 0))))
+             (block h ((i i64)) (attrs loop-header) (= (c b1) (l.lt i n)) (br c body done))
+             (block body () (= (v0 i64) (l.load (type i64) a (i 11))) (= (x i64) (l.loadx (type i64) b i (i 8) (i 11)))
+               (= (v1 i64) (l.add v0 x)) (l.store (type i64) a (i 11) v1) (= (i1 i64) (l.add i (i 1))) (jump (h i1)))
+             (block done () (= (r i64) (l.load (type i64) a (i 11))) (ret r))))" "cp-f"))
+         (cp-o (nth 0 (xa-air-opt-cp-phase cp-f (map) 0 4 nil)))
+         (sl-caller (nth 3 sl-fns)))
+    (xa-bigo9-assert (and (null (car hc0)) (null (cdr hc0))) "hcase 0")
+    (xa-bigo9-assert (and (equal (car hc1) '(0)) (equal (cdr hc1) '((0 ((10 . 20)))))) "hcase 1")
+    (xa-bigo9-assert (and (equal (car hc5) '(0 1 2 3 4))
+                          (equal (cdr hc5) '((0 ((10 . 99))) (1 ((11 . 99))) (2 ((12 . 99))) (3 ((13 . 99))) (4 ((14 . 99)))))) "hcase 5 order")
+    (xa-bigo9-assert (and (car sl-vr) (fx> (vec-len (xa-air-fn-blocks sl-caller)) 5))
+      (cat "tl-scan verify/fire nb=" (str (vec-len (xa-air-fn-blocks sl-caller))) " err=" (format-sexp (nth 1 sl-vr))))
+    (xa-bigo9-assert (fx> (vec-len (xa-air-fn-blocks ul-o)) 6)
+      (cat "loop-unroll fired nb=" (str (vec-len (xa-air-fn-blocks ul-o)))))
+    (xa-bigo9-verify-fn ul-o "loop-unroll")
+    (xa-bigo9-assert (fx> (vec-len (xa-air-fn-blocks cp-o)) 6)
+      (cat "cp-rw-blks fired nb=" (str (vec-len (xa-air-fn-blocks cp-o)))))
+    (xa-bigo9-verify-fn cp-o "cp-rw-blks")
+    8))
+
+;; Build a nested `(+ s0 (+ s1 ...))` symbol expression and `(set! ...)` worklist of size `n` for CORE-12 tests.
+(def- xa-bigo9-mk-sym-expr ((i i64) (n i64) acc)
+  (if (fx>= i n) acc (xa-bigo9-mk-sym-expr (fx+ i 1) n (list '+ (sym (cat "v" (str i))) acc))))
+
+;; Build `n` `(set! v_i 1)` statements + matching scan env for `xa-air-rt-scan-mut-loop`.
+(def- xa-bigo9-mk-mut-body ((i i64) (n i64) env acc)
+  (if (fx>= i n) (cons (reverse acc) env)
+    (let* ((nm (cat "v" (str i))) (sy (sym nm)))
+      (xa-bigo9-mk-mut-body (fx+ i 1) n (xa-sb-put nm i env) (cons (list 'set! sy 1) acc)))))
+
+;; Build an AIR module with `n` distinct cold fallback blocks (each with 2 `rt_b_u8_vec_ref` sites on `v`) for CORE-13.
+(def- xa-bigo9-mk-r5a-colds ((i i64) (n i64) acc) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (xa-bigo9-mk-r5a-colds (fx+ i 1) n
+      (cons (cat " (block c" (str i) " () (attrs cold)"
+                 " (= (r" (str i) "a val) (call.rt (sym rt_b_u8_vec_ref) v x))"
+                 " (= (r" (str i) "b val) (call.rt (sym rt_b_u8_vec_ref) v x)) (ret r" (str i) "b))") acc))))
+
+;; Construct leaf rewrite `ref` with `n` cold blocks referencing `v` twice each, for CORE-13 equivalence & scaling.
+(def- xa-bigo9-mk-r5a-ref ((n i64))
+  (let* ((cblks (xa-bigo9-mk-r5a-colds 0 n nil))
+         (src (cat "(air-module m (func f ((v val) (x val)) -> (val)"
+                   " (block entry ((v val) (x val)) (ret x))" cblks "))"))
+         (fn (xa-be-leaf-st-fn src "f")))
+    (xa-be-leaf-rw-of-fn fn '(("v" . "c-ptr") ("x" . "i64")) "i64")))
+
+;; Test CORE-12 (`xa-air-rt-s-flow-syms`, `xa-air-rt-s-value-syms`, `xa-air-rt-scan-mut-loop`) and CORE-13 (`xa-be-leaf-rw-r5a-classify`).
+(def- xa-bigo9-test-rt-and-leaf () -> i64
+  (let* ((f0 (xa-air-rt-s-flow-syms '((+ a (at buf idx) b (field-get s f) a)) nil))
+         (f1 (xa-air-rt-s-flow-syms '((+ a c)) '(a)))
+         (v0 (xa-air-rt-s-value-syms '((+ (len s) (+ (if c a (+ b a)) (unknown z)))) nil))
+         (v1 (xa-air-rt-s-value-syms '((+ a d)) '(a)))
+         (env0 (xa-sb-put "a" 1 (xa-sb-put "b" 2 (xa-sb-put "c" 3 (map)))))
+         (body0 '((set! a 1) (set! b 2) (set! a 3) (let ((a 0)) (set! a 9) (set! c 4)) (if t (set! b 5) (set! c 6))))
+         (m0 (xa-air-rt-scan-mut-loop (xa-air-rt-push-forms body0 env0 nil) nil (map)))
+         (ref5 (xa-bigo9-mk-r5a-ref 5))
+         (sp-u8 '("i8" 1 "rt_fbip_u8_vec_set" "rt_b_u8_vec_set" "rt_b_u8_vec_ref" "rt_b_u8_vec_len" 248))
+         (vset (put (map) "v" t))
+         (cl5 (xa-be-leaf-rw-r5a-classify (vec ref5 sp-u8 "i8" 1 16 vset '("v")) '("v") nil nil (map))))
+    (xa-bigo9-assert (equal f0 '(b a +)) (cat "flow-syms got " (format-sexp f0)))
+    (xa-bigo9-assert (equal f1 '(c + a)) (cat "flow-syms acc got " (format-sexp f1)))
+    (xa-bigo9-assert (equal v0 '(b a s)) (cat "value-syms got " (format-sexp v0)))
+    (xa-bigo9-assert (equal v1 '(d a)) (cat "value-syms acc got " (format-sexp v1)))
+    (xa-bigo9-assert (equal m0 '(1 2 3)) (cat "scan-mut-loop got " (format-sexp m0)))
+    (xa-bigo9-assert (and (not (eq cl5 'fail)) (equal (get cl5 3) '("c4" "c3" "c2" "c1" "c0")))
+      (cat "r5a-classify colds got " (format-sexp (if (eq cl5 'fail) 'fail (get cl5 3)))))
+    6))
+
+;; Unified unit & edge-case self-test for all P1 src/ Big-O fixes (CORE-01, CORE-02, CORE-06..CORE-13).
+(def xa-src-bigo-sweep-selftest ()
+  (let* ((n1 (xa-bigo9-test-strings))
+         (n2 (xa-bigo9-test-r17ip))
+         (n3 (xa-bigo9-test-air-passes))
+         (n4 (xa-bigo9-test-rt-and-leaf)))
+    (list t "xa-src-bigo-sweep-selftest" (fx+ (fx+ n1 n2) (fx+ n3 n4)))))
+
+;; Run all linear-scaling Big-O kernels at scale factor `k` (1, 2, 4) for `perf stat -e instructions:u` checks.
+(def- xa-bigo9-scale-run ((k i64)) -> i64
+  (let* ((s1 (xa-bigo9-rep-str "abcd" (fx* 8192 k) nil))
+         (r1 (xa-obj-split-lines-loop s1 0 (len s1) 0 nil))
+         (s2 (xa-bigo9-rep-str "Ab9-" (fx* 4096 k) nil))
+         (r2 (xa-obj-sanitize-modname-loop s2 0 (len s2) 0 nil))
+         (s3 (xa-bigo9-rep-str "struct:T," (fx* 4096 k) nil))
+         (r3 (xa-nt-strip-struct-pfx s3 0 nil))
+         (f4 (xa-bigo9-mk-r17-fn (fx* 48 k)))
+         (r4 (xa-air-opt-r17-inv-bparam-fn f4))
+         (nh (fx* 2000 k))
+         (mk5 (xa-bigo9-mk-hcases 0 nh (map) nil))
+         (r5 (xa-air-ra-bridge-hcase-refs-insts (car mk5) 0 nh (cdr mk5) (vec) (map) nil nil))
+         (ns (fx* 1500 k))
+         (ex6 (xa-bigo9-mk-sym-expr 0 ns 'z0))
+         (r6a (xa-air-rt-s-flow-syms (list ex6) nil))
+         (r6b (xa-air-rt-s-value-syms (list ex6) nil))
+         (mb7 (xa-bigo9-mk-mut-body 0 ns (map) nil))
+         (r7 (xa-air-rt-scan-mut-loop (xa-air-rt-push-forms (car mb7) (cdr mb7) nil) nil (map)))
+         (nc (fx* 300 k))
+         (ref8 (xa-bigo9-mk-r5a-ref nc))
+         (sp-u8 '("i8" 1 "rt_fbip_u8_vec_set" "rt_b_u8_vec_set" "rt_b_u8_vec_ref" "rt_b_u8_vec_len" 248))
+         (vset (put (map) "v" t))
+         (r8 (xa-be-leaf-rw-r5a-classify (vec ref8 sp-u8 "i8" 1 16 vset '("v")) '("v") nil nil (map))))
+    (fx+ (len (car r1))
+      (fx+ (len r2)
+        (fx+ (len r3)
+          (fx+ (xa-list-len (xa-air-blk-params (vec-ref (xa-air-fn-blocks r4) 1)))
+            (fx+ (xa-list-len (car r5))
+              (fx+ (xa-list-len r6a)
+                (fx+ (xa-list-len r6b)
+                  (fx+ (xa-list-len r7) (xa-list-len (get r8 3))))))))))))
+
+;; Scale-1 (N) combined linear-scaling benchmark entry for `perf stat -e instructions:u`.
+(def xa-src-bigo-scale-n1 () -> i64 (xa-bigo9-scale-run 1))
+;; Scale-2 (2N) combined linear-scaling benchmark entry for `perf stat -e instructions:u`.
+(def xa-src-bigo-scale-n2 () -> i64 (xa-bigo9-scale-run 2))
+;; Scale-4 (4N) combined linear-scaling benchmark entry for `perf stat -e instructions:u`.
+(def xa-src-bigo-scale-n4 () -> i64 (xa-bigo9-scale-run 4))
+;; P0 #1 (`xa-obj-split-lines-loop`) isolated scaling at scale `k` (L = 32768 * k).
+(def- xa-bigo9-p0-split-run ((k i64)) -> i64
+  (let ((s (xa-bigo9-rep-str "abcd" (fx* 8192 k) nil)))
+    (len (car (xa-obj-split-lines-loop s 0 (len s) 0 nil)))))
+;; P0 #1 isolated N / 2N / 4N entrypoints.
+(def xa-src-bigo-p0-split-n1 () -> i64 (xa-bigo9-p0-split-run 1))
+;; P0 #1 isolated 2N entrypoint.
+(def xa-src-bigo-p0-split-n2 () -> i64 (xa-bigo9-p0-split-run 2))
+;; P0 #1 isolated 4N entrypoint.
+(def xa-src-bigo-p0-split-n4 () -> i64 (xa-bigo9-p0-split-run 4))
+;; P0 #2 (`xa-air-r17ip-try-roots`) isolated scaling at scale `k` (P = 64 * k roots).
+(def- xa-bigo9-p0-r17ip-run ((k i64)) -> i64
+  (let* ((f (xa-bigo9-mk-r17-fn (fx* 64 k)))
+         (o (xa-air-opt-r17-inv-bparam-fn f)))
+    (xa-list-len (xa-air-blk-params (vec-ref (xa-air-fn-blocks o) 1)))))
+;; P0 #2 isolated N entrypoint.
+(def xa-src-bigo-p0-r17ip-n1 () -> i64 (xa-bigo9-p0-r17ip-run 1))
+;; P0 #2 isolated 2N entrypoint.
+(def xa-src-bigo-p0-r17ip-n2 () -> i64 (xa-bigo9-p0-r17ip-run 2))
+;; P0 #2 isolated 4N entrypoint.
+(def xa-src-bigo-p0-r17ip-n4 () -> i64 (xa-bigo9-p0-r17ip-run 4))

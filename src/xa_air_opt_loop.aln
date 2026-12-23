@@ -2226,13 +2226,13 @@
     (xa-air-opt-loop-with hb (xa-air-opt-licm-vec-append insts 0 (vec-len insts) (list ci) nil)
       (xa-air-mk-br cu tref (xa-air-bref (vec-ref lp 5) (xa-air-sroa-param-vars (xa-air-blk-params hb) nil))))))
 ;; Rewrites every copy (j = 0..f-1, `hs` the headers from copy j on, `h0` the header of copy 0) and concatenates
-;; their blocks.
+;; their blocks in O(F * B).
 (def- xa-air-opt-loop-unroll-all (cls hs h0 lp iv fx lm cu (j i64) acc)
   (if (null cls)
-    acc
+    (reverse acc)
     (let ((next (if (null (cdr hs)) h0 (nth 1 hs))))
       (xa-air-opt-loop-unroll-all (cdr cls) (cdr hs) h0 lp iv fx lm cu (fx+ j 1)
-        (append acc (xa-air-opt-loop-unroll-copy (car cls) next lp iv fx lm (if (fx= j 0) cu nil)))))))
+        (xa-rev-prepend (xa-air-opt-loop-unroll-copy (car cls) next lp iv fx lm (if (fx= j 0) cu nil)) acc)))))
 ;; Copy header names of the clone list.
 (def- xa-air-opt-loop-copy-hns (cls hn acc)
   (if (null cls) (reverse acc) (xa-air-opt-loop-copy-hns (cdr cls) hn (cons (get (vec-ref (car cls) 1) hn) acc))))
@@ -2755,7 +2755,6 @@
   (if (fx<= n 0) (xa-air-list-to-vec (reverse acc))
     (let ((nm (xa-air-opt-loop-fresh-blk pfx "" i tbl tk)))
       (xa-air-r2bs-fresh (fx- n 1) pfx (fx+ i 1) tbl (put tk nm t) (cons nm acc)))))
-
 ;; Substitute `sub-m` across every block dominated by `ebid` in O(B + I) using Euler-tour timestamps `tt`.
 (def- xa-air-r2bs-sub-exit ((blocks vec) (b i64) (nb i64) (ebid i64) tt sub-m edits)
   (cond
@@ -2768,11 +2767,8 @@
             (ntm (xa-air-opt-subst-term (xa-air-blk-term blk) sub-m)))
        (xa-air-r2bs-sub-exit blocks (fx+ b 1) nb ebid tt sub-m
          (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) niv ntm (xa-air-blk-attrs blk))))))))
-
-;; Build the 16-byte SIMD vector byte-count loop block (`v-blk`) using fresh names `vs[24..36)`.
 ;; Compact vector element accessor for `xa-air-r2bs-emit` / `xa-air-r2bs-mk-vblk` (avoids 45 inline bounds checks in `.text`).
 (def- xa-air-r2bs-vr ((v vec) (k i64)) (vec-ref v k))
-
 ;; Build the 16-byte SIMD loop block `v-blk` (`v.load -> v.cmpeq -> v.movemask -> l.popcnt`) for `xa-air-r2bs-emit`.
 (def- xa-air-r2bs-mk-vblk ((vs vec) vty (bufnm str) (vk str) (eff-disp i64) (is-ne bool) (step-raw i64) hi-op (v-nm str) (s-nm str))
   (let* ((si (xa-air-r2bs-vr vs 24)) (sa (xa-air-r2bs-vr vs 25)) (off (xa-air-r2bs-vr vs 26)) (vld (xa-air-r2bs-vr vs 27))
@@ -2908,7 +2904,6 @@
     ((fx>= b nb) nil)
     ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks b)) "loop-header") t)
     (t (xa-air-r2bs-has-lh-p blocks (fx+ b 1) nb))))
-
 ;; True when any attribute in `at` belongs to `toks`.
 (def- xa-air-r2bs-skip-attr-p (at) -> bool
   (cond
@@ -2916,7 +2911,6 @@
     ((and (stringp (car at))
           (xa-air-v-tok-in-p (car at) "|opt-size|wasm-compact|no-loop-vec|wproof-body|ffi-export|isr|no-tc|")) t)
     (t (xa-air-r2bs-skip-attr-p (cdr at)))))
-
 ;; Module map for post-IPA `r3-coal-i32-store`, `r3-sink-br-pure`, and index-set SIMD byte-count (runs on all targets).
 (def xa-air-opt-r2-simd-bytescan-fns (fns acc)
   (if (null fns) (reverse acc)
@@ -2933,31 +2927,26 @@
                             (hit (xa-air-r2bs-find f1 blocks 1 nb bi vt preds-m idom inst-tgts nil nil)))
                        (if (null hit) f1 (xa-air-r2bs-emit f1 blocks nb bi vt idom hit))))))))
       (xa-air-opt-r2-simd-bytescan-fns (cdr fns) (cons f2 acc)))))
-
 ;; Inserts block parameter entries for block `cur-b` into unique `!map` `valtbl`.
 (def xa-air-opt-rb-bp-m (bps (cur-b i64) (vid i64) (valtbl !map)) -> !map
   (if (null bps) valtbl
     (let ((p (car bps)))
       (xa-air-opt-rb-bp-m (cdr bps) cur-b (fx+ vid 1)
         (put valtbl (car p) (list vid (cadr p) (car (cddr p)) cur-b -1 "param"))))))
-
 ;; Appends block parameter names onto `valord-rev` and returns `(valord-rev . next-vid)`.
 (def xa-air-opt-rb-bp-ord (bps valord-rev (vid i64))
   (if (null bps) (cons valord-rev vid)
     (xa-air-opt-rb-bp-ord (cdr bps) (cons (car (car bps)) valord-rev) (fx+ vid 1))))
-
 ;; Inserts multi-destination instruction entries into unique `!map` `valtbl`.
 (def xa-air-opt-rb-dsts-m (ds iop ifacts (cur-b i64) (i i64) (vid i64) (valtbl !map)) -> !map
   (if (null ds) valtbl
     (let ((d (car ds)))
       (xa-air-opt-rb-dsts-m (cdr ds) iop ifacts cur-b i (fx+ vid 1)
         (put valtbl (car d) (list vid (cadr d) ifacts cur-b i iop))))))
-
 ;; Appends multi-destination names onto `valord-rev` and returns `(valord-rev . next-vid)`.
 (def xa-air-opt-rb-dsts-ord (ds valord-rev (vid i64))
   (if (null ds) (cons valord-rev vid)
     (xa-air-opt-rb-dsts-ord (cdr ds) (cons (car (car ds)) valord-rev) (fx+ vid 1))))
-
 ;; Builds `blkidx` in place and renumbers blocks only when some block's id differs from its index.
 (def xa-air-opt-rb-renum-blks ((blocks vec) (b i64) (nb i64) acc (blkidx !map) chg)
   (if (fx>= b nb)
@@ -2967,7 +2956,6 @@
            (nblk (if same blk0 (xa-air-mk-blk b bname (vec-ref blk0 3) (vec-ref blk0 4) (vec-ref blk0 5) (vec-ref blk0 6))))
            (nacc (cond (chg (cons nblk acc)) ((not same) (cons nblk (xa-air-opt-gvn-prefix blocks 0 b nil))) (t nil))))
       (xa-air-opt-rb-renum-blks blocks (fx+ b 1) nb nacc (put blkidx bname b) (or chg (not same))))))
-
 ;; Fast opcode-dispatched successor extraction for `jump`/`br`/no-succ terminators; returns `'slow` for `switch`/other.
 (def xa-air-opt-term-succs-fast (term blkidx)
   (if (not (vecp term))

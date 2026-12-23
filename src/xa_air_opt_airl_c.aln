@@ -1330,9 +1330,9 @@
 (def- xa-air-opt-l-sl-tail-loop-fn (fn lcands) (xa-air-opt-l-sl-tail-loop-fn-on fn lcands nil))
 
 ;; Scan blocks `b..nb-1` for single-site non-tail loop calls or plain/mutual tailcall loops; returns `(list upd-rev app-fwd cfns has-mut-call)`.
-(def- xa-air-opt-l-sl-tl-scan (caller-fn blks b nb lcands self-nm caller-vt caller-fm upred cret pfx0 next-id cnt bacc app-acc cfns has-mut)
+(def- xa-air-opt-l-sl-tl-scan (caller-fn blks b nb lcands self-nm caller-vt caller-fm upred cret pfx0 next-id cnt bacc app-rev cfns has-mut)
   (if (fx>= b nb)
-    (list bacc app-acc cfns has-mut)
+    (list bacc (reverse app-rev) cfns has-mut)
     (let* ((blk (vec-ref blks b))
            (insts (xa-air-blk-insts blk))
            (ni (vec-len insts))
@@ -1357,7 +1357,7 @@
                (b-cont (xa-air-mk-blk (fx+ next-id cnb) cont-nm (list cparam) (xa-air-opt-l-sl-slice-insts insts (fx+ ci 1) ni nil) (xa-air-blk-term blk)
                          (if (and (not (null ld)) (not (xa-air-v-has-attr-p ba0 "cold"))) (list (list "lv-bce-disp" (str (cdr ld)))) nil))))
           (xa-air-opt-l-sl-tl-scan caller-fn blks (fx+ b 1) nb lcands self-nm caller-vt caller-fm upred cret pfx0 (fx+ (fx+ next-id cnb) 1) (fx+ cnt 1)
-            (cons b-pre bacc) (xa-append-fast app-acc (xa-append-fast cloned (list b-cont))) (cons callee cfns) has-mut))
+            (cons b-pre bacc) (cons b-cont (xa-rev-prepend cloned app-rev)) (cons callee cfns) has-mut))
         (let* ((tm (xa-air-blk-term blk))
                (top (if (null tm) "" (let ((o (xa-air-term-op tm))) (if (stringp o) o (str o)))))
                (targs (if (null tm) nil (xa-air-term-args tm)))
@@ -1391,20 +1391,17 @@
                            (xa-air-mk-term "jump" (list (xa-air-bref b0-nm (cdr targs))) (xa-air-term-src tm) nil)
                            (let ((ba (xa-air-blk-attrs blk))) (if (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba)))) (xa-air-drop-attr-key ba "lv-bce-disp" nil) ba)))))
               (xa-air-opt-l-sl-tl-scan caller-fn blks (fx+ b 1) nb lcands self-nm caller-vt caller-fm upred cret pfx0 (fx+ next-id cnb) (fx+ cnt 1)
-                (cons nblk bacc) (xa-append-fast app-acc cloned) (cons callee cfns) (or has-mut (not (eq mut-tgt 'none)))))
-            (xa-air-opt-l-sl-tl-scan caller-fn blks (fx+ b 1) nb lcands self-nm caller-vt caller-fm upred cret pfx0 next-id cnt (cons blk bacc) app-acc cfns has-mut)))))))
-
+                (cons nblk bacc) (xa-rev-prepend cloned app-rev) (cons callee cfns) (or has-mut (not (eq mut-tgt 'none)))))
+            (xa-air-opt-l-sl-tl-scan caller-fn blks (fx+ b 1) nb lcands self-nm caller-vt caller-fm upred cret pfx0 next-id cnt (cons blk bacc) app-rev cfns has-mut)))))))
 ;; Post-PTW/loop-versioning/splice algebraic fold + unbox-tag-iv pass over `fns` (preserves `eq` on zero changes).
 (def xa-air-opt-l-sl-post-alg (fns0 fns acc chg)
   (if (null fns) (if chg (reverse acc) fns0)
     (let* ((f0 (car fns)) (f1 (xa-air-opt-l-alg-fold-fn f0)) (f2 (xa-air-opt-unbox-tag-iv-fn f1))
            (f3 (if (eq f2 f1) f2 (xa-air-opt-l-alg-fold-fn f2))))
       (xa-air-opt-l-sl-post-alg fns0 (cdr fns) (cons f3 acc) (or chg (not (eq f3 f0)))))))
-
 ;; Pre-splice tagged-IV unboxing pass over `fns` preserving `eq` on zero changes.
 (def xa-air-opt-l-sl-pre-uiv (fns0 fns acc chg)
   (if (null fns) (if chg (reverse acc) fns0) (let* ((f0 (car fns)) (f1 (xa-air-opt-unbox-tag-iv-fn f0))) (xa-air-opt-l-sl-pre-uiv fns0 (cdr fns) (cons f1 acc) (or chg (not (eq f1 f0)))))))
-
 ;; Module pass: inline pure-ALU straight-line helpers, pre-unbox tagged IVs, splice loops, and run post-LV/PTW algebraic folds (single implementation in `xa_opt_notes.aln`).
 (def xa-air-opt-l-inline-straight-mod (fns) (xa-air-opt-l-inline-straight-mod-on fns nil nil))
 
@@ -1415,19 +1412,16 @@
 ;; Whitelist of pure, trap-free, cheap scalar ALU opcodes safe to speculate across a branch into `l.select`.
 (def xa-air-opt-l-ic-op-ok-p (op)
   (xa-set-has op " h.const l.val.bits l.fix.word l.select l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.zext l.sext l.trunc "))
-
 ;; Scalar value types accepted by `l.select` across x86-64, AArch64, and Wasm32 backends.
 (def- xa-air-opt-l-ic-sel-ty-p (ty)
   (let ((ts (if (stringp ty) ty (str ty))))
     (or (equal ts "i64") (equal ts "i32") (equal ts "i16") (equal ts "i8")
         (equal ts "b1") (equal ts "val") (equal ts "ptr") (equal ts "f64") (equal ts "f32"))))
-
 ;; True when `op` is an integer comparison whose output fuses with an immediately following `l.select`.
 (def xa-air-opt-l-ic-cmp-op-p (op)
   (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
       (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
       (equal op "l.ugt") (equal op "l.uge")))
-
 ;; Verify all instructions `i..n-1` of a candidate arm are pure, single-dst, trap-free scalar ALU ops.
 (def- xa-air-opt-l-ic-arm-ok-p (insts i n)
   (if (fx>= i n)
@@ -1452,14 +1446,12 @@
              (xa-air-opt-l-ic-arm-ok-p insts (fx+ i 1) n)
              nil)))
         (t (xa-air-opt-l-ic-arm-ok-p insts (fx+ i 1) n))))))
-
 ;; Strip branch-predicated facts/attrs from hoisted instructions (except unconditional `h.const` facts).
 (def- xa-air-opt-l-ic-strip-inst (ins)
   (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
     (if (equal op "h.const")
       ins
       (xa-air-mk-inst (xa-air-inst-dsts ins) op0 (xa-air-inst-args ins) nil (xa-air-inst-src ins) nil))))
-
 ;; True when any instruction in `insts[i..n-1]` uses `(var nm)`.
 (def xa-air-opt-l-ic-vec-uses-p (insts i n nm)
   (cond

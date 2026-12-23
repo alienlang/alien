@@ -1280,13 +1280,15 @@
           (not (null (xa-nt-rep (nth 1 d) st))))
       (let ((f (xa-gtyp-fmt-eval d (car dyn) nil)) (c (xa-nt-code (nth 1 d) st)))
         (if (or (>= (string-find f "?" 0) 0) (>= (string-find f "any" 0) 0)) c
-          (xa-cat3 "nt:" (xa-nt-strip-struct-pfx f "") (sub c (- (len c) 2) (len c)))))
+          (xa-cat3 "nt:" (xa-nt-strip-struct-pfx f 0 nil) (sub c (- (len c) 2) (len c)))))
       (xa-nt-gcode t0 dyn st))))
 
-;; Display text with every `struct:` prefix removed.
-(def- xa-nt-strip-struct-pfx (s acc)
-  (let ((i (string-find s "struct:" 0)))
-    (if (< i 0) (cat acc s) (xa-nt-strip-struct-pfx (sub s (+ i 7) (len s)) (cat acc (sub s 0 i))))))
+;; Display text with every `struct:` prefix removed in O(N).
+(def- xa-nt-strip-struct-pfx (s (pos i64) acc)
+  (let ((i (string-find s "struct:" pos)))
+    (if (fx< i 0)
+      (if (fx= pos 0) s (let ((n (len s))) (bytes-concat (reverse (if (fx< pos n) (cons (sub s pos n) acc) acc)))))
+      (xa-nt-strip-struct-pfx s (fx+ i 7) (if (fx> i pos) (cons (sub s pos i) acc) acc)))))
 
 ;; Generic term of a cast's quoted raw type, in the scope of the enclosing generated helper: its own header
 ;; parameters read as their rigid skolems even where a declared nullary type shares one's name.

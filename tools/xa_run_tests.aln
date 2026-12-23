@@ -16,34 +16,25 @@
 
 ;; List of string tokens (argv, lines, file paths, tool names).
 (type xrt-str-list (list str))
-
 ;; Fixed-arity command result triple #(rc stdout stderr).
 (type xrt-cmd-res (tuple i64 str str))
-
 ;; Timed job execution result #(rc stdout stderr elapsed-ms).
 (type xrt-job-res (tuple i64 str str i64))
 
 ;; Immutable runner accounting state #(fails-rev skipped-rev skiplines-rev capture-p captured-rev).
 (type xrt-state (tuple xrt-str-list xrt-str-list xrt-str-list bool xrt-str-list))
-
 ;; Tagged job specification #(kind label log-save payload).
 (type xrt-job (tuple sym str str any))
-
 ;; Indexed actor-wave work item #(idx job).
 (type xrt-idx-job (tuple i64 xrt-job))
-
 ;; Map from string keys to boolean membership flags.
 (type xrt-str-set (map str bool))
-
 ;; Map from worker actor PID to boolean live-monitor membership.
 (type xrt-pid-set (map pid bool))
-
 ;; Map from worker actor PID to its active indexed job item.
 (type xrt-active-map (map pid xrt-idx-job))
-
 ;; Map from 0-based submission index to settled timed job result.
 (type xrt-res-map (map i64 xrt-job-res))
-
 ;; Immutable runner configuration map.
 (type xrt-cfg (map str any))
 
@@ -2111,6 +2102,7 @@
       #("o2-a64-w256-u64peel-r1w" "o2w256u64r1" "tests/multi_target/o2_a64_w256_u64peel_r1w_test.aln")
       #("r434-frontend-soundness-hygiene" "r434fe" "tests/compiler/r434_frontend_soundness_hygiene_test.aln")
       #("frontend-strict-refine-bigo" "fesrb" "tests/compiler/frontend_strict_refine_bigo_test.aln")
+      #("src-big-o-sweep" "srcbigo" "tests/compiler/src_big_o_sweep_test.aln")
       #("o0-target-gating" "o0tgt" "tests/compiler/o0_target_gating_test.aln")
       #("o1-mv-leaf-abi-r4" "o1mvleaf" "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln")
       #("ra-coalesce-loop-spills" "racoal" "tests/multi_target/ra_coalesce_loop_spills_test.aln")

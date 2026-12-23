@@ -1088,18 +1088,19 @@
                 (if (null pairs) ec-acc (cons (list sbid pairs) ec-acc))))))
         (xa-air-ra-bridge-blk-refs-loop (cdr xs) bmap bpvids vmap succs-acc ec-acc)))))
 
-;; Scans block body instructions for `h.case` dispatch ops to collect their target successors and edge copies.
+;; Scans block body instructions for `h.case` dispatch ops to collect their target successors and edge copies in O(I).
 (def xa-air-ra-bridge-hcase-refs-insts (insts (i i64) (n i64) bmap bpvids vmap succs-acc ec-acc)
   (if (fx>= i n)
-    (cons succs-acc ec-acc)
+    (cons (if (or (null succs-acc) (null (cdr succs-acc))) succs-acc (reverse succs-acc))
+          (if (or (null ec-acc) (null (cdr ec-acc))) ec-acc (reverse ec-acc)))
     (let* ((ins (xa-air-v-inst-at insts i))
            (op0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins))))
       (if (or (eq op0 'h.case) (and (stringp op0) (equal op0 "h.case")))
         (let ((refs (xa-air-ra-bridge-blk-refs-loop (xa-air-inst-args ins) bmap bpvids vmap nil nil)))
           (xa-air-ra-bridge-hcase-refs-insts
             insts (fx+ i 1) n bmap bpvids vmap
-            (xa-append-fast succs-acc (car refs))
-            (xa-append-fast ec-acc (cdr refs))))
+            (xa-rev-prepend (car refs) succs-acc)
+            (xa-rev-prepend (cdr refs) ec-acc)))
         (xa-air-ra-bridge-hcase-refs-insts insts (fx+ i 1) n bmap bpvids vmap succs-acc ec-acc)))))
 
 ;; Compute catch handler targets & active catch stack per block on air-fn

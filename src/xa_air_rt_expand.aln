@@ -387,32 +387,49 @@
 ;; Collects the symbols occurring anywhere in the forms of worklist stk onto acc.
 (def- xa-air-rt-s-syms (stk acc)
   (xa-air-rt-s-syms-map stk (if (null acc) (map) (xa-air-rt-s-sym-seen acc (map))) acc))
-;; Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
-;; slice/field loads yield loaded data, so neither their slice nor their index symbols count.
-(def- xa-air-rt-s-flow-syms (stk acc)
+;; Collects index-relevant symbols of worklist stk onto acc in O(S) using map seen.
+(def- xa-air-rt-s-flow-syms-map (stk seen acc)
   (cond
     ((null stk) acc)
     ((symbolp (car stk))
-     (xa-air-rt-s-flow-syms (cdr stk) (if (or (null (car stk)) (xa-air-rt-in-list-p (car stk) acc)) acc (cons (car stk) acc))))
+     (let ((s (car stk)))
+       (if (null s)
+         (xa-air-rt-s-flow-syms-map (cdr stk) seen acc)
+         (let ((nm (symbol-to-string s)))
+           (if (has seen nm)
+             (xa-air-rt-s-flow-syms-map (cdr stk) seen acc)
+             (xa-air-rt-s-flow-syms-map (cdr stk) (put seen nm t) (cons s acc)))))))
     ((and (pairp (car stk))
           (xa-air-rt-in-list-p (car (car stk)) '(at at-unchecked load-u16 load-u32 load-u64 field-get)))
-     (xa-air-rt-s-flow-syms (cdr stk) acc))
-    ((pairp (car stk)) (xa-air-rt-s-flow-syms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))
-    (t (xa-air-rt-s-flow-syms (cdr stk) acc))))
-;; Collects locals and slice lengths that can affect an index through a linear alias or a bounded ALU op.
-(def- xa-air-rt-s-value-syms (stk acc)
+     (xa-air-rt-s-flow-syms-map (cdr stk) seen acc))
+    ((pairp (car stk)) (xa-air-rt-s-flow-syms-map (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) seen acc))
+    (t (xa-air-rt-s-flow-syms-map (cdr stk) seen acc))))
+;; Collects the symbols of the forms in stk that can carry an index-relevant value onto acc: subforms headed by
+;; slice/field loads yield loaded data, so neither their slice nor their index symbols count.
+(def- xa-air-rt-s-flow-syms (stk acc)
+  (xa-air-rt-s-flow-syms-map stk (if (null acc) (map) (xa-air-rt-s-sym-seen acc (map))) acc))
+;; Collects locals and slice lengths affecting an index in O(S) using map seen.
+(def- xa-air-rt-s-value-syms-map (stk seen acc)
   (if (null stk)
     acc
     (let ((x (car stk)))
       (cond
         ((symbolp x)
-         (xa-air-rt-s-value-syms (cdr stk) (if (or (null x) (xa-air-rt-in-list-p x acc)) acc (cons x acc))))
-        ((and (xa-air-rt-s-form-p x 2) (eq (car x) 'len)) (xa-air-rt-s-value-syms (cons (nth 1 x) (cdr stk)) acc))
+         (if (null x)
+           (xa-air-rt-s-value-syms-map (cdr stk) seen acc)
+           (let ((nm (symbol-to-string x)))
+             (if (has seen nm)
+               (xa-air-rt-s-value-syms-map (cdr stk) seen acc)
+               (xa-air-rt-s-value-syms-map (cdr stk) (put seen nm t) (cons x acc))))))
+        ((and (xa-air-rt-s-form-p x 2) (eq (car x) 'len)) (xa-air-rt-s-value-syms-map (cons (nth 1 x) (cdr stk)) seen acc))
         ((and (xa-air-rt-s-form-p x 3) (xa-air-rt-in-list-p (car x) '(+ - * bit-and shr shl sar)))
-         (xa-air-rt-s-value-syms (cons (nth 1 x) (cons (nth 2 x) (cdr stk))) acc))
+         (xa-air-rt-s-value-syms-map (cons (nth 1 x) (cons (nth 2 x) (cdr stk))) seen acc))
         ((and (xa-air-rt-s-form-p x 4) (eq (car x) 'if))
-         (xa-air-rt-s-value-syms (cons (nth 2 x) (cons (nth 3 x) (cdr stk))) acc))
-        (t (xa-air-rt-s-value-syms (cdr stk) acc))))))
+         (xa-air-rt-s-value-syms-map (cons (nth 2 x) (cons (nth 3 x) (cdr stk))) seen acc))
+        (t (xa-air-rt-s-value-syms-map (cdr stk) seen acc))))))
+;; Collects locals and slice lengths that can affect an index through a linear alias or a bounded ALU op.
+(def- xa-air-rt-s-value-syms (stk acc)
+  (xa-air-rt-s-value-syms-map stk (if (null acc) (map) (xa-air-rt-s-sym-seen acc (map))) acc))
 ;; Adds the symbols of xs missing from rel; returns (changed . rel).
 (def- xa-air-rt-s-rel-add (xs rel changed)
   (cond

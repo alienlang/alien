@@ -2741,7 +2741,9 @@
                         (or (xa-be-x64-leaf-in-p rs (list (nth 2 spec) (nth 3 spec) (nth 4 spec) (nth 5 spec)))
                             (and (fx= eb 1) (or (xa-be-leaf-rw-r5a-u8-set-p rs) (xa-be-leaf-rw-r5a-u8-get-p rs))))
                         (xa-be-leaf-rw-var-p (nth 1 as) v))
-                   (if (member bn (get acc 3)) acc (put acc 3 (cons bn (get acc 3)))))
+                   (let ((cs (get acc 7)))
+                     (if (and (mapp cs) (has cs bn)) acc
+                       (put (put acc 7 (put (if (mapp cs) cs (map)) bn t)) 3 (cons bn (get acc 3))))))
                   (t 'fail))))
        (if (eq nx 'fail) 'fail (xa-be-leaf-rw-r5a-classify ctx ks (cdr ss) v nx))))
     ((null ks) acc)
