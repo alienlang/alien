@@ -224,39 +224,21 @@
 ;; Pure Comment Strippers for All 7 Languages
 ;; ---------------------------------------------------------------------------
 
-;; Strip Alien ';' line comments while preserving double-quoted strings and |...| symbols.
-(def strip-alien-loop (src i n seg acc)
+;; Strip line comments in Alien or Erlang without treating quoted text or $chars as comments.
+(def strip-simple-loop (src i n seg acc erlang)
   (if (fx>= i n)
     (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc)))
     (let ((c (byte src i)))
       (cond
-        ((fx= c 59)
+        ((fx= c (if erlang 37 59))
          (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
                (nxt (skip-to-nl src (fx+ i 1) n)))
-           (strip-alien-loop src nxt n nxt acc2)))
-        ((fx= c 34)
-         (strip-alien-loop src (scan-escaped-lit src (fx+ i 1) n 34) n seg acc))
-        ((fx= c 124)
-         (strip-alien-loop src (scan-escaped-lit src (fx+ i 1) n 124) n seg acc))
-        (t (strip-alien-loop src (fx+ i 1) n seg acc))))))
-
-;; Strip Erlang '%' line comments while preserving $char literals, strings, and quoted atoms.
-(def strip-erlang-loop (src i n seg acc)
-  (if (fx>= i n)
-    (bytes-concat (reverse (if (fx> i seg) (cons (sub src seg i) acc) acc)))
-    (let ((c (byte src i)))
-      (cond
-        ((fx= c 37)
-         (let ((acc2 (if (fx> i seg) (cons (sub src seg i) acc) acc))
-               (nxt (skip-to-nl src (fx+ i 1) n)))
-           (strip-erlang-loop src nxt n nxt acc2)))
-        ((fx= c 36)
-         (strip-erlang-loop src (scan-erl-char-lit src i n) n seg acc))
-        ((fx= c 34)
-         (strip-erlang-loop src (scan-escaped-lit src (fx+ i 1) n 34) n seg acc))
-        ((fx= c 39)
-         (strip-erlang-loop src (scan-escaped-lit src (fx+ i 1) n 39) n seg acc))
-        (t (strip-erlang-loop src (fx+ i 1) n seg acc))))))
+           (strip-simple-loop src nxt n nxt acc2 erlang)))
+        ((and erlang (fx= c 36))
+         (strip-simple-loop src (scan-erl-char-lit src i n) n seg acc erlang))
+        ((or (fx= c 34) (fx= c (if erlang 39 124)))
+         (strip-simple-loop src (scan-escaped-lit src (fx+ i 1) n c) n seg acc erlang))
+        (t (strip-simple-loop src (fx+ i 1) n seg acc erlang))))))
 
 ;; Strip C, Go, or JS '//' and '/* ... */' comments while preserving strings, chars, and backtick literals (bt-mode: 0=none, 1=raw, 2=escaped).
 (def strip-c-go-loop (src i n seg acc bt-mode)
@@ -424,9 +406,9 @@
 (def strip-comments (src lang)
   (let ((n (len src)))
     (cond
-      ((equal lang "alien") (strip-alien-loop src 0 n 0 nil))
+      ((equal lang "alien") (strip-simple-loop src 0 n 0 nil nil))
       ((equal lang "python") (strip-python-loop src 0 n 0 nil t nil 0 t))
-      ((equal lang "erlang") (strip-erlang-loop src 0 n 0 nil))
+      ((equal lang "erlang") (strip-simple-loop src 0 n 0 nil t))
       ((equal lang "rust") (strip-rust-loop src 0 n 0 nil))
       ((equal lang "go") (strip-c-go-loop src 0 n 0 nil 1))
       ((equal lang "node") (strip-c-go-loop src 0 n 0 nil 2))
@@ -565,37 +547,26 @@
                   p1)))
         (scan-num-exp src p2 n)))))
 
-;; Count Erlang lexical tokens matching _LEX_PATTERNS["erlang"].
-(def lex-erlang-loop (src i n ops cnt)
-  (if (fx>= i n)
-    cnt
-    (let ((c (byte src i)))
-      (cond
-        ((ws-p c) (lex-erlang-loop src (fx+ i 1) n ops cnt))
-        ((fx= c 36) (lex-erlang-loop src (scan-erl-char-lit src i n) n ops (fx+ cnt 1)))
-        ((fx= c 34) (lex-erlang-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
-        ((fx= c 39) (lex-erlang-loop src (scan-escaped-lit src (fx+ i 1) n 39) n ops (fx+ cnt 1)))
-        ((digit-p c) (lex-erlang-loop src (scan-erl-number src i n) n ops (fx+ cnt 1)))
-        ((ident-start-p c) (lex-erlang-loop src (scan-erl-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
-        (t
-         (let ((ol (match-op-list src i n ops)))
-           (lex-erlang-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
+;; Scan one token for the languages that need no nested lexer (C, Go, JavaScript, Erlang).
+(def lex-simple-end (src i n c ops lang)
+  (cond
+    ((or (fx= c 34) (fx= c 39)) (scan-escaped-lit src (fx+ i 1) n c))
+    ((and (fx= c 96) (equal lang "go")) (scan-raw-lit src (fx+ i 1) n c))
+    ((and (fx= c 96) (equal lang "node")) (scan-escaped-lit src (fx+ i 1) n c))
+    ((and (fx= c 36) (equal lang "erlang")) (scan-erl-char-lit src i n))
+    ((digit-p c) (if (equal lang "erlang") (scan-erl-number src i n) (scan-std-number src i n lang)))
+    ((or (ident-start-p c) (and (fx= c 36) (equal lang "node")))
+     (if (equal lang "erlang") (scan-erl-ident src (fx+ i 1) n) (scan-ident src (fx+ i 1) n)))
+    (t (let ((width (match-op-list src i n ops))) (fx+ i (if (fx> width 0) width 1))))))
 
-;; Count Go lexical tokens matching _LEX_PATTERNS["go"].
-(def lex-go-loop (src i n ops cnt)
+;; Count tokens in comment-stripped source; the language's operator list is longest-first.
+(def lex-simple-loop (src i n ops lang cnt)
   (if (fx>= i n)
     cnt
     (let ((c (byte src i)))
-      (cond
-        ((ws-p c) (lex-go-loop src (fx+ i 1) n ops cnt))
-        ((fx= c 96) (lex-go-loop src (scan-raw-lit src (fx+ i 1) n 96) n ops (fx+ cnt 1)))
-        ((fx= c 34) (lex-go-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
-        ((fx= c 39) (lex-go-loop src (scan-escaped-lit src (fx+ i 1) n 39) n ops (fx+ cnt 1)))
-        ((digit-p c) (lex-go-loop src (scan-std-number src i n "go") n ops (fx+ cnt 1)))
-        ((ident-start-p c) (lex-go-loop src (scan-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
-        (t
-         (let ((ol (match-op-list src i n ops)))
-           (lex-go-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
+      (if (ws-p c)
+        (lex-simple-loop src (fx+ i 1) n ops lang cnt)
+        (lex-simple-loop src (lex-simple-end src i n c ops lang) n ops lang (fx+ cnt 1))))))
 
 ;; Count Rust lexical tokens matching _LEX_PATTERNS["rust"].
 (def lex-rust-loop (src i n ops cnt)
@@ -624,21 +595,6 @@
         (t
          (let ((ol (match-op-list src i n ops)))
            (lex-rust-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
-
-;; Count C lexical tokens matching _LEX_PATTERNS["c"].
-(def lex-c-loop (src i n ops cnt)
-  (if (fx>= i n)
-    cnt
-    (let ((c (byte src i)))
-      (cond
-        ((ws-p c) (lex-c-loop src (fx+ i 1) n ops cnt))
-        ((fx= c 34) (lex-c-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
-        ((fx= c 39) (lex-c-loop src (scan-escaped-lit src (fx+ i 1) n 39) n ops (fx+ cnt 1)))
-        ((digit-p c) (lex-c-loop src (scan-std-number src i n "c") n ops (fx+ cnt 1)))
-        ((ident-start-p c) (lex-c-loop src (scan-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
-        (t
-         (let ((ol (match-op-list src i n ops)))
-           (lex-c-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
 
 ;; Detect a Python f-string opener at i, returning #(body-start quote-byte is-triple) or nil.
 (def py-fstr-open-info (src i n)
@@ -752,42 +708,26 @@
          (let ((ol (match-op-list src i n ops)))
            (lex-python-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
 
-;; Count JavaScript/Node.js lexical tokens across comment-stripped source text.
-(def lex-js-loop (src i n ops cnt)
-  (if (fx>= i n)
-    cnt
-    (let ((c (byte src i)))
-      (cond
-        ((ws-p c) (lex-js-loop src (fx+ i 1) n ops cnt))
-        ((fx= c 96) (lex-js-loop src (scan-escaped-lit src (fx+ i 1) n 96) n ops (fx+ cnt 1)))
-        ((fx= c 34) (lex-js-loop src (scan-escaped-lit src (fx+ i 1) n 34) n ops (fx+ cnt 1)))
-        ((fx= c 39) (lex-js-loop src (scan-escaped-lit src (fx+ i 1) n 39) n ops (fx+ cnt 1)))
-        ((digit-p c) (lex-js-loop src (scan-std-number src i n "node") n ops (fx+ cnt 1)))
-        ((or (ident-start-p c) (fx= c 36)) (lex-js-loop src (scan-ident src (fx+ i 1) n) n ops (fx+ cnt 1)))
-        (t
-         (let ((ol (match-op-list src i n ops)))
-           (lex-js-loop src (fx+ i (if (fx> ol 0) ol 1)) n ops (fx+ cnt 1))))))))
-
 ;; Dispatch pure-Alien lexical token counting for any of the 7 benchmark languages.
 (def count-lex-tokens (code-text lang)
   (let ((n (len code-text)))
     (cond
       ((equal lang "alien") (lex-alien-loop code-text 0 n 0))
       ((equal lang "erlang")
-       (lex-erlang-loop code-text 0 n
+       (lex-simple-loop code-text 0 n
          (list "=:=" "=/=" "==" "/=" "=<" ">=" "->" "<-" "<=" "=>" ":=" "<<" ">>" "++" "--" "||" "::" ".." "#{")
-         0))
+         lang 0))
       ((equal lang "go")
-       (lex-go-loop code-text 0 n
+       (lex-simple-loop code-text 0 n
          (list "&^=" "<<=" ">>=" "..." ":=" "<-" "&^" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "++" "--"
                "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=")
-         0))
+         lang 0))
       ((equal lang "node")
-       (lex-js-loop code-text 0 n
+       (lex-simple-loop code-text 0 n
          (list ">>>=" "===" "!==" "**=" "<<=" ">>=" ">>>" "..." "=>" "??=" "&&=" "||="
                "??" "**" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "++" "--"
                "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "?.")
-         0))
+         lang 0))
       ((equal lang "rust")
        (lex-rust-loop code-text 0 n
          (list "<<=" ">>=" "..=" ".." "::" "->" "=>" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>"
@@ -799,10 +739,10 @@
                "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "@=")
          0))
       (t
-       (lex-c-loop code-text 0 n
+       (lex-simple-loop code-text 0 n
          (list "<<=" ">>=" "->" "==" "!=" "<=" ">=" "&&" "||" "<<" ">>" "++" "--"
                "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=")
-         0)))))
+         "c" 0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Code Stats & Gzip Compression Size
@@ -852,17 +792,11 @@
              (code-bytes (len code-text))
              (code-lex (count-lex-tokens code-text lang))
              (code-gzip (gzip-size-bytes gzip-bin tmp-dir code-text)))
-        (put (put (put (put (put (put (put (put (put (put (map)
-                                                          "loc" loc)
-                                                     "nonblank" nonblank)
-                                                "bytes" raw-bytes)
-                                           "lex_tokens" code-lex)
-                                      "est_llm_tokens" (round-div4-even raw-bytes))
-                                 "code_loc" code-loc)
-                            "code_bytes" code-bytes)
-                       "code_est_llm_tokens" (round-div4-even code-bytes))
-                  "code_lex_tokens" code-lex)
-             "code_gzip_bytes" code-gzip)))))
+        (map "loc" loc "nonblank" nonblank
+             "bytes" raw-bytes "lex_tokens" code-lex
+             "est_llm_tokens" (round-div4-even raw-bytes) "code_loc" code-loc
+             "code_bytes" code-bytes "code_est_llm_tokens" (round-div4-even code-bytes)
+             "code_lex_tokens" code-lex "code_gzip_bytes" code-gzip)))))
 
 ;; Populate code_stats for every present language source file in specs into acc map.
 (def collect-all-code-stats (specs gzip-bin tmp-dir acc) (!fs !exec !try)
@@ -966,51 +900,48 @@
 (def- strip-build-meta (ver)
   (s/trim (strip-build-meta-loop ver 0 (len ver) 0 nil)))
 
-;; Query Python version label ("CPython X.Y.Z") from python3 --version, stripping vendor build suffixes.
+;; Normalize --version output, preferring nonempty stdout over stderr.
+(def- version-output (r)
+  (strip-build-meta (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2)))))
+
+;; Query Python version label ("CPython X.Y.Z") from python3 --version.
 (def query-py-label (py-bin) !exec
   (if (null py-bin)
     ""
-    (let* ((r (sh/exec-cmd (list py-bin "--version") ""))
-           (raw (strip-build-meta (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2))))))
+    (let* ((r (sh/exec-cmd (list py-bin "--version") "")) (raw (version-output r)))
       (cond
         ((not (fx= (at r 0) 0)) "CPython")
         ((s/starts-with raw "Python ") (cat "CPython " (sub raw 7 (len raw))))
         ((fx> (len raw) 0) raw)
         (t "CPython")))))
 
-;; Query raw Node.js version string (e.g. "v24.19.0") from `node --version`, stripping vendor build suffixes.
+;; Query raw Node.js version string (e.g. "v24.19.0").
 (def query-node-version (node-bin) !exec
   (if (null node-bin)
     ""
-    (let* ((r (sh/exec-cmd (list node-bin "--version") ""))
-           (raw (strip-build-meta (s/trim (if (fx> (len (s/trim (at r 1))) 0) (at r 1) (at r 2))))))
-      (if (and (fx= (at r 0) 0) (fx> (len raw) 0)) raw ""))))
+    (let ((r (sh/exec-cmd (list node-bin "--version") "")))
+      (if (fx= (at r 0) 0) (version-output r) ""))))
 
-;; Resolve Node.js process.execPath when node-bin is a wrapper script, validating ownership and permissions.
+;; Resolve the executable behind a launcher only when the reported path passes the ownership/permission check.
+(def- resolve-real-bin (bin probe) (!fs-ro !exec)
+  (if (null bin)
+    nil
+    (let* ((r (sh/exec-cmd (cons bin probe) ""))
+           (ep (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+      (if (and (fx> (len ep) 0) (s/starts-with ep "/") (not (equal ep bin)))
+        (let* ((script (cat (safe-path-chk-sh) "; if chk_hit \"$1\"; then printf '%s' \"$1\"; exit 0; fi; exit 1"))
+               (vr (sh/exec-cmd (list "/bin/sh" "-c" script "_" ep) ""))
+               (vout (s/trim (at vr 1))))
+          (if (and (fx= (at vr 0) 0) (fx> (len vout) 0)) vout bin))
+        bin))))
+
+;; Resolve Node.js process.execPath behind a launcher.
 (def resolve-real-node (node-bin) (!fs-ro !exec)
-  (if (null node-bin)
-    nil
-    (let* ((r (sh/exec-cmd (list node-bin "-p" "process.execPath") ""))
-           (ep (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
-      (if (and (fx> (len ep) 0) (s/starts-with ep "/") (not (equal ep node-bin)))
-        (let* ((script (cat (safe-path-chk-sh) "; if chk_hit \"$1\"; then printf '%s' \"$1\"; exit 0; fi; exit 1"))
-               (vr (sh/exec-cmd (list "/bin/sh" "-c" script "_" ep) ""))
-               (vout (s/trim (at vr 1))))
-          (if (and (fx= (at vr 0) 0) (fx> (len vout) 0)) vout node-bin))
-        node-bin))))
+  (resolve-real-bin node-bin (list "-p" "process.execPath")))
 
-;; Resolve Python sys.executable when py-bin is a launcher or telemetry wrapper, validating ownership and permissions.
+;; Resolve Python sys.executable behind a launcher.
 (def resolve-real-python (py-bin) (!fs-ro !exec)
-  (if (null py-bin)
-    nil
-    (let* ((r (sh/exec-cmd (list py-bin "-c" "import sys; print(sys.executable)") ""))
-           (ep (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
-      (if (and (fx> (len ep) 0) (s/starts-with ep "/") (not (equal ep py-bin)))
-        (let* ((script (cat (safe-path-chk-sh) "; if chk_hit \"$1\"; then printf '%s' \"$1\"; exit 0; fi; exit 1"))
-               (vr (sh/exec-cmd (list "/bin/sh" "-c" script "_" ep) ""))
-               (vout (s/trim (at vr 1))))
-          (if (and (fx= (at vr 0) 0) (fx> (len vout) 0)) vout py-bin))
-        py-bin))))
+  (resolve-real-bin py-bin (list "-c" "import sys; print(sys.executable)")))
 
 ;; Query Go version string via `go version`, stripping vendor build suffixes.
 (def query-go-version (go-bin) !exec
@@ -1128,106 +1059,67 @@
                         " B | " ld extra))
             (run-compile-specs (cdr specs) base-env ldd-bin erl-label go-ver (put acc name entry))))))))
 
-;; Build the list of enabled compile specs #(name argv bin-path env-pairs) from discovered host tools.
-(def build-compile-specs (tools paths)
-  (let* ((comp (get paths "comp"))
-         (s-aln (get paths "src_alien"))
-         (s-c (get paths "src_c"))
-         (s-rs (get paths "src_rs"))
-         (s-go (get paths "src_go"))
-         (s-erl (get paths "src_erl"))
-         (b-aln (get paths "bin_alien"))
-         (b-o2 (get paths "bin_alien_o2"))
-         (b-c0 (get paths "bin_c_o0"))
-         (b-c2 (get paths "bin_c_o2"))
-         (b-r0 (get paths "bin_rs_o0"))
-         (b-ro (get paths "bin_rs_o"))
-         (b-go (get paths "bin_go"))
-         (erl-ebin (get paths "erl_ebin"))
-         (b-erl (get paths "bin_erl"))
-         (gcc (get tools "gcc"))
-         (rustc (get tools "rustc"))
-         (go-bin (get tools "go"))
-         (erl (get tools "erl"))
-         (erlc (get tools "erlc"))
-         (sp0 (list
-                (vec "alien_pure" (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" s-aln "--out-elf" b-aln) b-aln nil)
-                (vec "alien_o2" (list comp "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" s-aln "--out-elf" b-o2) b-o2 nil)))
-         (sp1 (if (not (null gcc))
-                (append sp0 (list
-                              (vec "c_o0" (list gcc "-O0" "-std=c11" "-Wall" "-Wextra" "-pthread" s-c "-ldl" "-o" b-c0) b-c0 nil)
-                              (vec "c_o2" (list gcc "-O2" "-std=c11" "-Wall" "-Wextra" "-pthread" s-c "-ldl" "-o" b-c2) b-c2 nil)))
-                sp0))
-         (sp2 (if (not (null rustc))
-                (append sp1 (list
-                              (vec "rust_o0" (list rustc "-C" "opt-level=0" s-rs "-o" b-r0) b-r0 nil)
-                              (vec "rust_o" (list rustc "-O" s-rs "-o" b-ro) b-ro nil)))
-                sp1))
-         (sp3 (if (not (null go-bin))
-                (append sp2 (list (vec "go" (list go-bin "build" "-o" b-go s-go) b-go nil)))
-                sp2))
-         (sp4 (if (and (not (null erl)) (not (null erlc)))
-                (append sp3 (list (vec "erlang" (list erlc "-o" erl-ebin s-erl) b-erl (list (cons "ERL_AFLAGS" "+S 4:4")))))
-                sp3)))
-    sp4))
+;; Flatten enabled groups in their original order, without repeatedly copying the prefix.
+(def- enabled-specs (groups)
+  (if (null groups) nil
+    (append (car groups) (enabled-specs (cdr groups)))))
 
-;; Build the ordered list of enabled arms #(arm-name argv reps) for one workload.
+;; Build a compile spec for a tool that writes its output with -o.
+(def- compiler-spec (name bin tool args)
+  (vec name (cons tool (append args (list "-o" bin))) bin nil))
+
+;; Build the ordered list of #(name argv bin-path env-pairs) for available compilers.
+(def build-compile-specs (tools paths)
+  (let ((comp (get paths "comp")) (src (get paths "src_alien"))
+        (pure (get paths "bin_alien")) (o2 (get paths "bin_alien_o2"))
+        (gcc (get tools "gcc")) (rustc (get tools "rustc")) (go (get tools "go"))
+        (erl (get tools "erl")) (erlc (get tools "erlc")))
+    (enabled-specs
+      (list
+        (list (vec "alien_pure" (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src "--out-elf" pure) pure nil)
+              (vec "alien_o2" (list comp "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" src "--out-elf" o2) o2 nil))
+        (if gcc
+          (let ((args (list "-std=c11" "-Wall" "-Wextra" "-pthread" (get paths "src_c") "-ldl")))
+            (list (compiler-spec "c_o0" (get paths "bin_c_o0") gcc (cons "-O0" args))
+                  (compiler-spec "c_o2" (get paths "bin_c_o2") gcc (cons "-O2" args)))) nil)
+        (if rustc
+          (let ((src-rs (get paths "src_rs")))
+            (list (compiler-spec "rust_o0" (get paths "bin_rs_o0") rustc (list "-C" "opt-level=0" src-rs))
+                  (compiler-spec "rust_o" (get paths "bin_rs_o") rustc (list "-O" src-rs)))) nil)
+        (if go
+          (let ((bin (get paths "bin_go")))
+            (list (vec "go" (list go "build" "-o" bin (get paths "src_go")) bin nil))) nil)
+        (if (and erl erlc)
+          (list (vec "erlang" (list erlc "-o" (get paths "erl_ebin") (get paths "src_erl"))
+                     (get paths "bin_erl") (list (cons "ERL_AFLAGS" "+S 4:4")))) nil)))))
+
+;; Build a timed arm from a compiled binary, workload arguments, and repetition count.
+(def- binary-arm (paths name bin wargs reps)
+  (vec name (cons (get paths bin) wargs) reps))
+
+;; Build the ordered list of #(arm-name argv reps) for one workload.
 (def build-workload-arms (wname wargs default-reps tools paths)
-  (let* ((is-lc (equal wname "live_codegen"))
-         (comp (get paths "comp"))
-         (s-aln (get paths "src_alien"))
-         (s-py (get paths "src_py"))
-         (s-node (get paths "src_node"))
-         (b-aln (get paths "bin_alien"))
-         (b-o2 (get paths "bin_alien_o2"))
-         (b-jit (get paths "bin_alien_jit"))
-         (b-c0 (get paths "bin_c_o0"))
-         (b-c2 (get paths "bin_c_o2"))
-         (b-r0 (get paths "bin_rs_o0"))
-         (b-ro (get paths "bin_rs_o"))
-         (b-go (get paths "bin_go"))
-         (erl-ebin (get paths "erl_ebin"))
-         (gcc (get tools "gcc"))
-         (rustc (get tools "rustc"))
-         (go-bin (get tools "go"))
-         (erl (get tools "erl"))
-         (erlc (get tools "erlc"))
-         (node-bin (get tools "node"))
-         (py (get tools "python3"))
-         (a0 (list (vec "alien_pure" (cons (if is-lc b-jit b-aln) wargs) default-reps)))
-         (a1 (if (not is-lc)
-               (append a0 (list (vec "alien_o2" (cons b-o2 wargs) default-reps)))
-               a0))
-         (a2 (if is-lc
-               (append a1 (list (vec "alien_jit_1shot"
-                                     (list comp "--jit-aln" s-aln "--call" "bm-live-codegen" "--args" "(20 50000)" "--raw")
-                                     default-reps)))
-               a1))
-         (a3 (if (not (null gcc))
-               (append a2 (list
-                            (vec "c_o2" (cons b-c2 wargs) (if is-lc 2 default-reps))
-                            (vec "c_o0" (cons b-c0 wargs) (if is-lc 2 3))))
-               a2))
-         (a4 (if (not (null rustc))
-               (append a3 (list
-                            (vec "rust_o" (cons b-ro wargs) (if is-lc 2 default-reps))
-                            (vec "rust_o0" (cons b-r0 wargs) (if is-lc 1 3))))
-               a3))
-         (a5 (if (not (null go-bin))
-               (append a4 (list (vec "go" (cons b-go wargs) (if is-lc 1 default-reps))))
-               a4))
-         (a6 (if (and (not (null erl)) (not (null erlc)))
-               (append a5 (list (vec "erlang"
-                                     (append (list erl "+S" "4:4" "-noshell" "-pa" erl-ebin "-run" "mini_alien" "main") wargs)
-                                     (if is-lc 3 default-reps))))
-               a5))
-         (a7 (if (not (null node-bin))
-               (append a6 (list (vec "node" (cons node-bin (cons s-node wargs)) default-reps)))
-               a6))
-         (a8 (if (not (null py))
-               (append a7 (list (vec "python" (cons py (cons s-py wargs)) 3)))
-               a7)))
-    a8))
+  (let ((lc (equal wname "live_codegen")) (erl (get tools "erl"))
+        (node (get tools "node")) (py (get tools "python3")))
+    (enabled-specs
+      (list
+        (list (binary-arm paths "alien_pure" (if lc "bin_alien_jit" "bin_alien") wargs default-reps)
+              (if lc
+                (vec "alien_jit_1shot" (list (get paths "comp") "--jit-aln" (get paths "src_alien")
+                                             "--call" "bm-live-codegen" "--args" "(20 50000)" "--raw") default-reps)
+                (binary-arm paths "alien_o2" "bin_alien_o2" wargs default-reps)))
+        (if (get tools "gcc")
+          (list (binary-arm paths "c_o2" "bin_c_o2" wargs (if lc 2 default-reps))
+                (binary-arm paths "c_o0" "bin_c_o0" wargs (if lc 2 3))) nil)
+        (if (get tools "rustc")
+          (list (binary-arm paths "rust_o" "bin_rs_o" wargs (if lc 2 default-reps))
+                (binary-arm paths "rust_o0" "bin_rs_o0" wargs (if lc 1 3))) nil)
+        (if (get tools "go") (list (binary-arm paths "go" "bin_go" wargs (if lc 1 default-reps))) nil)
+        (if (and erl (get tools "erlc"))
+          (list (vec "erlang" (append (list erl "+S" "4:4" "-noshell" "-pa" (get paths "erl_ebin")
+                                           "-run" "mini_alien" "main") wargs) (if lc 3 default-reps))) nil)
+        (if node (list (vec "node" (cons node (cons (get paths "src_node") wargs)) default-reps)) nil)
+        (if py (list (vec "python" (cons py (cons (get paths "src_py") wargs)) 3)) nil)))))
 
 ;; Execute all arms of one workload with base-env, enforcing strict bit-for-bit output parity against the first arm.
 (def run-workload-arms-loop (wname arms base-env exp-out acc) (!io !exec)
@@ -1698,11 +1590,8 @@
                          (mn-j (at jr 2))
                          (sz-j-raw (sh/file-size b-jit))
                          (sz-j (if (null sz-j-raw) 0 sz-j-raw))
-                         (jit-entry (put (put (put (put (map)
-                                                        "med_ms" (round-f64-2 med-j))
-                                                   "min_ms" (round-f64-2 mn-j))
-                                              "bin_bytes" sz-j)
-                                         "ldd" (ldd-kind ldd-bin b-jit)))
+                         (jit-entry (map "med_ms" (round-f64-2 med-j) "min_ms" (round-f64-2 mn-j)
+                                         "bin_bytes" sz-j "ldd" (ldd-kind ldd-bin b-jit)))
                          (comp-map (put comp-map1 "alien_jit_linked" jit-entry)))
                     (progn
                       (print (cat "  "

@@ -1,0 +1,16 @@
+;;; Shared statistics for the media runner and report validator.
+(module report_stats
+  (export cv-of)
+
+  ;; The coefficient of variation of xs.
+  (def cv-of ((xs (list i64))) -> f64
+    (let* ((n (f64 (length xs))) (mean (f64/ (f64 (sum-i64 xs 0)) n)) (var (f64/ (sum-sq xs mean 0.0) n)))
+      (if (f64> mean 0.0) (f64/ (f64sqrt var) mean) 0.0)))
+
+  ;; The sum of xs.
+  (def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+  ;; The sum of squared deviations from mean.
+  (def- sum-sq ((xs (list i64)) (mean f64) (acc f64)) -> f64
+    (if (null xs) acc (sum-sq (cdr xs) mean (f64+ acc (f64* (f64- (f64 (car xs)) mean) (f64- (f64 (car xs)) mean)))))))

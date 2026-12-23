@@ -6,6 +6,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import report_stats :as stats)
 (import sjson :as j)
 (import w8_oracle :as w8o)
 (import w10_oracle :as w10o)
@@ -1209,11 +1210,10 @@
            (dec (telemetry-run alien path kind "decode"))
            (ctl (telemetry-run alien path kind "control")))
       (telemetry alien (cdr inputs)
-                 (cons (put (put (put (put (put (put (put (map) "input" name) "outcome" (nth 0 dec)) "gc_live_bytes" (nth 1 dec))
-                                          "alloc_bytes" (nth 2 dec))
-                                     "collections" (nth 3 dec))
-                                "vmhwm_kb" (nth 4 dec))
-                           "control_vmhwm_kb" (nth 4 ctl))
+                 (cons (map "input" name "outcome" (nth 0 dec)
+                            "gc_live_bytes" (nth 1 dec) "alloc_bytes" (nth 2 dec)
+                            "collections" (nth 3 dec) "vmhwm_kb" (nth 4 dec)
+                            "control_vmhwm_kb" (nth 4 ctl))
                        acc)))))
 
 ;; One telemetry process: (outcome live alloc collections vmhwm-kb).
@@ -1316,9 +1316,14 @@
         ((equal (nth 2 (car recs)) arm) (records-of arm (cdr recs) (cons (car recs) acc)))
         (t (records-of arm (cdr recs) acc))))
 
-;; Every raw sample of the records.
+;; Prepend a round's samples in reverse order to the accumulator.
+(def- prepend-samples ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (prepend-samples (cdr xs) (cons (car xs) acc))))
+
+;; Collect raw samples in original order with one final reversal, even for many rounds.
 (def- all-samples ((recs (list (list str))) (acc (list i64))) -> (list i64)
-  (if (null recs) acc (all-samples (cdr recs) (append acc (samples-of (nth 3 (car recs)))))))
+  (if (null recs) (reverse acc)
+    (all-samples (cdr recs) (prepend-samples (samples-of (nth 3 (car recs))) acc))))
 
 ;; The per-round medians of the records.
 (def- round-medians-of ((recs (list (list str))) (acc (list i64))) -> (list i64)
@@ -1338,14 +1343,12 @@
       ((not (fx= (length all) (fx* rounds reps))) (error (cat "bench/media: " arm " has " (str (length all)) " samples, expected " (str (fx* rounds reps)))))
       ((not (all-positive all)) (error (cat "bench/media: " arm " has a non-positive sample")))
       ((not (same-outputs mine (nth 4 (car mine)))) (error (cat "bench/media: " arm " produced outputs of different sizes across its samples")))
-      (t (put (put (put (put (put (put (put (put (put (map) "median_ns" (s/median-i64 rm)) "round_medians_ns" (apply vec rm))
-                                       "round_median_range_ns" (vec (s/min-i64 rm) (s/max-i64 rm)))
-                                  "sample_range_ns" (vec (s/min-i64 all) (s/max-i64 all)))
-                             "samples" (length all))
-                        "cv" (cv-of all))
-                   "samples_ns" (apply vec all))
-              "output_bytes" (s/parse-uint (nth 4 (car mine))))
-         "samples_per_round" (apply vec (round-counts mine nil)))))))
+      (t (map "median_ns" (s/median-i64 rm) "round_medians_ns" (apply vec rm)
+              "round_median_range_ns" (vec (s/min-i64 rm) (s/max-i64 rm))
+              "sample_range_ns" (vec (s/min-i64 all) (s/max-i64 all)) "samples" (length all)
+              "cv" (stats/cv-of all) "samples_ns" (apply vec all)
+              "output_bytes" (s/parse-uint (nth 4 (car mine)))
+              "samples_per_round" (apply vec (round-counts mine nil)))))))
 
 ;; True when every round (one invocation record) has exactly reps samples.
 (def- per-round-ok ((recs (list (list str))) (reps i64)) -> bool
@@ -1359,27 +1362,15 @@
 (def- same-outputs ((recs (list (list str))) (n str)) -> bool
   (cond ((null recs) t) ((equal (nth 4 (car recs)) n) (same-outputs (cdr recs) n)) (t nil)))
 
-;; The coefficient of variation of xs.
-(def- cv-of ((xs (list i64))) -> f64
-  (let* ((n (f64 (length xs))) (mean (f64/ (f64 (sum-i64 xs 0)) n)) (var (f64/ (sum-sq xs mean 0.0) n)))
-    (if (f64> mean 0.0) (f64/ (f64sqrt var) mean) 0.0)))
-
-;; The sum of xs.
-(def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
-  (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
-
-;; The sum of squared deviations from mean.
-(def- sum-sq ((xs (list i64)) (mean f64) (acc f64)) -> f64
-  (if (null xs) acc (sum-sq (cdr xs) mean (f64+ acc (f64* (f64- (f64 (car xs)) mean) (f64- (f64 (car xs)) mean))))))
-
 ;; The statistics of every arm of a row.
 (def- arms-json ((arms (list str)) (recs (list (list str))) (rounds i64) (reps i64) (acc (map str any))) -> (map str any) (!try)
   (if (null arms) acc (arms-json (cdr arms) recs rounds reps (put acc (car arms) (arm-json (car arms) recs rounds reps)))))
 
-;; The load of every round of a row, in round order (one entry per round, even when two rounds read the same load).
-(def- round-loads ((recs (list (list str))) (seen (list str)) (acc (list str))) -> (list str)
-  (cond ((null recs) (reverse acc)) ((member (nth 0 (car recs)) seen) (round-loads (cdr recs) seen acc))
-        (t (round-loads (cdr recs) (cons (nth 0 (car recs)) seen) (cons (nth 1 (car recs)) acc)))))
+;; run-rounds groups records by round. Emit one load per round, even when adjacent rounds read the same load.
+(def- round-loads ((recs (list (list str))) (last (? str)) (acc (list str))) -> (list str)
+  (if (null recs) (reverse acc)
+    (let* ((rec (car recs)) (round (car rec)))
+      (round-loads (cdr recs) round (if (equal round last) acc (cons (nth 1 rec) acc))))))
 
 ;; ------------------------------------------------------------------------------------------------ rows and results
 ;; Phase timing of one PNG decode row: raw samples of the whole decode, the exported inflate and reconstruction
@@ -1841,15 +1832,15 @@
 (def- oracle-doc ((t0 Tools) (deps str) (scc str) (audit str) (summaries (list str)) (notes (list (list str))) (labels str)
                   (faults (list str)) (tel (list (map str any)))) -> (map str any) (!fs-ro !exec !try)
   (let* ((root (tools-root t0))
-         (bind (put (put (put (put (put (put (map) "plain_stamp" (read-file-or-empty (sh/path-join deps "prefix/media-build.stamp")))
-                                    "san_stamp" (read-file-or-empty (sh/path-join deps "prefix-san/media-build.stamp")))
-                               "fault_stamp" (read-file-or-empty (sh/path-join deps "prefix-fault/media-build.stamp")))
-                          "libyuv_stamp" (read-file-or-empty (sh/path-join deps "yuv-b.stamp")))
-                          "fixtures_manifest" (file-sha (sh/path-join root "bench/media/fixtures.manifest")))
-                     "divergences_manifest" (file-sha (sh/path-join root "bench/media/divergences.manifest"))))
+         (bind (map "plain_stamp" (read-file-or-empty (sh/path-join deps "prefix/media-build.stamp"))
+                    "san_stamp" (read-file-or-empty (sh/path-join deps "prefix-san/media-build.stamp"))
+                    "fault_stamp" (read-file-or-empty (sh/path-join deps "prefix-fault/media-build.stamp"))
+                    "libyuv_stamp" (read-file-or-empty (sh/path-join deps "yuv-b.stamp"))
+                    "fixtures_manifest" (file-sha (sh/path-join root "bench/media/fixtures.manifest"))
+                    "divergences_manifest" (file-sha (sh/path-join root "bench/media/divergences.manifest"))))
          (m0 (put (put (put (map) "binding" bind) "source" (source-identity t0)) "sanitizer_cc" (short-version scc)))
-         (caps (put (put (put (put (map) "timeout_s" (s/parse-uint (sub-timeout))) "unsanitized_vmem_kib" (s/parse-uint (sub-vmem-kib)))
-                         "sanitized_hard_rss_mb" (s/parse-uint (san-rss-mb)))
+         (caps (map "timeout_s" (s/parse-uint (sub-timeout)) "unsanitized_vmem_kib" (s/parse-uint (sub-vmem-kib))
+                    "sanitized_hard_rss_mb" (s/parse-uint (san-rss-mb))
                     "sanitized_bound_mib" (bound-json (san-bound-mib) (map))))
          (m1 (put (put (put (put m0 "process_caps" caps) "sanitizer_flags" (s/join-nonempty (san-flags) " "))
                        "webp_max_allocable_memory" (s/parse-uint (webp-cap)))
