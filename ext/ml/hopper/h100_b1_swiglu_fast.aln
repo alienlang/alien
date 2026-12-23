@@ -1,0 +1,242 @@
+;;; ext/ml/hopper/h100_b1_swiglu_fast.aln -- Pure-Alien typed GIR Hopper sm_90a fast SwiGLU forward.
+;;;
+;;; 100% pure (--caps none, 0 B raw PTX literals, 0 .func, verify-cabi-ptx PASS).
+;;; Emits k_h100_swiglu_fwd_swi_b0_fast for act=0, has_bias=0 (128-bit coalesced v4.u32 loads and
+;;; streaming stores, branchless SFU ex2/rcp fast path for |g|<=20 & |u|<=1e18, and single-copy
+;;; exact IEEE-754 FP64 cold fallback loop for extreme/non-finite inputs).
+
+(module h100_b1_swiglu_fast
+  (import ptx_emit_cabi :as cg)
+  (import h100_b2_embed_fa_f64 :as faf)
+  (export h100-b1-swiglu-fast-ptx)
+
+  ;; Shorthand: signed 32-bit register reference.
+  (def- s32v ((nm str)) -> (list any) (cg/c-var 's32 nm))
+
+  ;; Shorthand: unsigned 32-bit register reference.
+  (def- u32v ((nm str)) -> (list any) (cg/c-var 'u32 nm))
+
+  ;; Shorthand: unsigned 64-bit register reference.
+  (def- u64v ((nm str)) -> (list any) (cg/c-var 'u64 nm))
+
+  ;; Shorthand: float32 register reference.
+  (def- f32v ((nm str)) -> (list any) (cg/c-var 'f32 nm))
+
+  ;; Shorthand: float64 register reference.
+  (def- f64v ((nm str)) -> (list any) (cg/c-var 'f64 nm))
+
+  ;; Shorthand: predicate register reference.
+  (def- bv ((nm str)) -> (list any) (cg/c-var 'bool nm))
+
+  ;; Shorthand: unsigned 32-bit literal.
+  (def- u32l ((n i64)) -> (list any) (cg/c-lit 'u32 n))
+
+  ;; Shorthand: float32 literal from IEEE-754 value.
+  (def- f32l ((v f64)) -> (list any) (cg/c-lit 'f32 v))
+
+  ;; Shorthand: float64 literal from IEEE-754 value.
+  (def- f64l ((v f64)) -> (list any) (cg/c-lit 'f64 v))
+
+  ;; Shorthand: float32 binary arithmetic op.
+  (def- f32op ((op sym) (a any) (b any)) -> (list any) (cg/c-binop 'f32 op a b))
+
+  ;; Shorthand: float64 binary arithmetic op.
+  (def- f64op ((op sym) (a any) (b any)) -> (list any) (cg/c-binop 'f64 op a b))
+
+  ;; Flattens a list of statement lists in O(N) total time.
+  (def- flatten-rev ((xs (list (list any))) (acc (list any))) -> (list any)
+    (if (null xs)
+      (reverse acc)
+      (flatten-rev (cdr xs) (append (reverse (car xs)) acc))))
+
+  ;; Tail-recursive helper mapping f over [i, hi) into reversed accumulator.
+  (def- map-rng-go ((i i64) (hi i64) (f (fn (i64) (list any))) (acc (list (list any)))) -> (list any)
+    (if (fx>= i hi)
+      (flatten-rev (reverse acc) nil)
+      (map-rng-go (fx+ i 1) hi f (cons (f i) acc))))
+
+  ;; Maps f over [lo, hi) in O(hi - lo) time.
+  (def- map-rng ((lo i64) (hi i64) (f (fn (i64) (list any)))) -> (list any)
+    (map-rng-go lo hi f nil))
+
+  ;; Emits single-copy cold exact IEEE-754 FP64 fallback loop over the 8 elements at gp-nm/up-nm -> yp-nm.
+  (def- emit-swi-cold-loop ((gp-nm str) (up-nm str) (yp-nm str)) -> (list any)
+    (list
+      (cg/c-for "ci" 'u32 (u32l 0) (u32l 8) (u32l 1)
+        (list
+          (cg/c-let "cb" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (u32v "ci")) (u32l 1)))
+          (cg/c-set "cg_v" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global-nc (cg/c-binop 'u64 'add (u64v gp-nm) (u64v "cb")))))
+          (cg/c-set "cu_v" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global-nc (cg/c-binop 'u64 'add (u64v up-nm) (u64v "cb")))))
+          (cg/c-set "p_hi" 'bool (cg/c-cmp 'gt 'f32 (f32v "cg_v") (f32l 90.0)))
+          (cg/c-if (bv "p_hi")
+            (list (cg/c-set "cy_v" 'f32 (f32op 'mul (f32v "cg_v") (f32v "cu_v"))))
+            (list
+              (cg/c-set "p_lo" 'bool (cg/c-cmp 'lt 'f32 (f32v "cg_v") (f32l -745.1332191019412)))
+              (cg/c-if (bv "p_lo")
+                (list
+                  (cg/c-set "cy_v" 'f32 (f32op 'mul (f32v "cu_v") (cg/c-bitcast 'f32 'u32 (u32l 2147483648)))))
+                (append
+                  (list
+                    (cg/c-set "dg" 'f64 (cg/c-cast 'f64 'f32 (f32v "cg_v")))
+                    (cg/c-set "du" 'f64 (cg/c-cast 'f64 'f32 (f32v "cu_v")))
+                    (cg/c-set "p_ng" 'bool (cg/c-cmp 'lt 'f64 (f64v "dg") (f64l 0.0)))
+                    (cg/c-set "dx" 'f64 (cg/c-select 'f64 (bv "p_ng") (f64v "dg") (cg/c-unop 'f64 'neg (f64v "dg")))))
+                  (faf/f64-exp-neg "dex" (f64v "dx"))
+                  (list
+                    (cg/c-set "dden" 'f64 (f64op 'add (f64v "dex") (f64l 1.0)))
+                    (cg/c-set "dnum" 'f64 (cg/c-select 'f64 (bv "p_ng") (f64v "dex") (f64l 1.0)))
+                    (cg/c-set "dsig" 'f64 (f64op 'div (f64v "dnum") (f64v "dden")))
+                    (cg/c-set "cy_v" 'f32 (cg/c-cast 'f32 'f64 (f64op 'mul (f64op 'mul (f64v "dg") (f64v "dsig")) (f64v "du")))))))))
+          (cg/c-st 'global 'u16 (cg/c-binop 'u64 'add (u64v yp-nm) (u64v "cb")) (cg/c-f32-to-bf16 (f32v "cy_v")))))))
+
+  ;; Emits fast branchless SFU SwiGLU for one BF16 pair word j (0..3) from rg-nm/ru-nm into ro[j].
+  (def- emit-swi-fast-pair ((rg-nm str) (ru-nm str) (j i64)) -> (list any)
+    (let ((gw (cg/c-ra-get 'u32 rg-nm j))
+          (uw (cg/c-ra-get 'u32 ru-nm j))
+          (fast-scalar
+            (lambda ((yn str) (ge any) (ue any) (first bool))
+              (list
+                (cg/c-set "cg_v" 'f32 ge)
+                (cg/c-set "cu_v" 'f32 ue)
+                (cg/c-set "ag" 'f32 (cg/c-unop 'f32 'abs (f32v "cg_v")))
+                (cg/c-set "au" 'f32 (cg/c-unop 'f32 'abs (f32v "cu_v")))
+                (cg/c-set "p_eok" 'bool
+                  (cg/c-binop 'bool 'bit-and
+                    (cg/c-binop 'bool 'bit-and
+                      (cg/c-cmp 'le 'f32 (f32v "ag") (f32l 20.0))
+                      (cg/c-cmp 'le 'f32 (f32v "au") (f32l 1.0e18)))
+                    (cg/c-binop 'bool 'bit-or
+                      (cg/c-cmp 'eq 'f32 (f32v "cu_v") (f32l 0.0))
+                      (cg/c-cmp 'ge 'f32 (f32v "au") (f32l 1.0e-18)))))
+                (cg/c-set "p_allok" 'bool
+                  (if first (bv "p_eok") (cg/c-binop 'bool 'bit-and (bv "p_allok") (bv "p_eok"))))
+                (cg/c-set "p_neg" 'bool (cg/c-cmp 'lt 'f32 (f32v "cg_v") (f32l 0.0)))
+                (cg/c-set "fe" 'f32 (cg/c-math 'ex2-ftz (f32op 'mul (f32v "ag") (f32l -1.4426950408889634))))
+                (cg/c-set "fden" 'f32 (f32op 'add (f32v "fe") (f32l 1.0)))
+                (cg/c-set "fnum" 'f32 (cg/c-select 'f32 (bv "p_neg") (f32v "fe") (f32l 1.0)))
+                (cg/c-set "fsig" 'f32 (f32op 'mul (f32v "fnum") (cg/c-math 'rcp-ftz (f32v "fden"))))
+                (cg/c-set yn 'f32 (f32op 'mul (f32op 'mul (f32v "cg_v") (f32v "fsig")) (f32v "cu_v")))))))
+      (append
+        (fast-scalar "fy0" (cg/c-bf16x2-lo-f32 gw) (cg/c-bf16x2-lo-f32 uw) (fx= j 0))
+        (fast-scalar "fy1" (cg/c-bf16x2-hi-f32 gw) (cg/c-bf16x2-hi-f32 uw) nil)
+        (list (cg/c-ra-set "ro" 'u32 j (cg/c-pack-bf16x2 (f32v "fy0") (f32v "fy1")))))))
+
+  ;; Declares all register arrays and scalar temporaries for k_h100_swiglu_fwd_swi_b0_fast.
+  (def- decl-temps () -> (list any)
+    (list (cg/c-reg-array "rg" 'u32 4) (cg/c-reg-array "ru" 'u32 4)
+          (cg/c-reg-array "rg2" 'u32 4) (cg/c-reg-array "ru2" 'u32 4)
+          (cg/c-reg-array "ro" 'u32 4)
+          (cg/c-let "cg_v" 'f32 (f32l 0.0)) (cg/c-let "cu_v" 'f32 (f32l 0.0))
+          (cg/c-let "cy_v" 'f32 (f32l 0.0)) (cg/c-let "fy0" 'f32 (f32l 0.0)) (cg/c-let "fy1" 'f32 (f32l 0.0))
+          (cg/c-let "ag" 'f32 (f32l 0.0)) (cg/c-let "au" 'f32 (f32l 0.0))
+          (cg/c-let "fe" 'f32 (f32l 0.0)) (cg/c-let "fden" 'f32 (f32l 0.0))
+          (cg/c-let "fnum" 'f32 (f32l 0.0)) (cg/c-let "fsig" 'f32 (f32l 0.0))
+          (cg/c-let "p_eok" 'bool (cg/c-lit 'bool nil)) (cg/c-let "p_allok" 'bool (cg/c-lit 'bool nil))
+          (cg/c-let "p_neg" 'bool (cg/c-lit 'bool nil)) (cg/c-let "p_hi" 'bool (cg/c-lit 'bool nil))
+          (cg/c-let "p_lo" 'bool (cg/c-lit 'bool nil)) (cg/c-let "p_ng" 'bool (cg/c-lit 'bool nil))
+          (cg/c-let "dg" 'f64 (f64l 0.0)) (cg/c-let "du" 'f64 (f64l 0.0))
+          (cg/c-let "dx" 'f64 (f64l 0.0)) (cg/c-let "dex" 'f64 (f64l 0.0))
+          (cg/c-let "dden" 'f64 (f64l 0.0)) (cg/c-let "dnum" 'f64 (f64l 0.0)) (cg/c-let "dsig" 'f64 (f64l 0.0))
+          (cg/c-let "ex_src" 'f64 (f64l 0.0)) (cg/c-let "ex_k" 'f64 (f64l 0.0))
+          (cg/c-let "ex_rk" 's32 (cg/c-lit 's32 0)) (cg/c-let "ex_r" 'f64 (f64l 0.0))
+          (cg/c-let "ex_p" 'f64 (f64l 0.0))))
+
+  ;; Builds the k_h100_swiglu_fwd_swi_b0_fast typed GIR C-ABI kernel.
+  (def- k-swiglu-fwd-fast () -> cg/CabiKernel
+    (let* ((ps (list (cg/cparam-ptr "p_gu") (cg/cparam-ptr "p_b") (cg/cparam-ptr "p_y")
+                     (cg/cparam-scalar "p_m" 's32) (cg/cparam-scalar "p_h" 's32)))
+           (rg-s (list (cg/c-ra-slot "rg" 0) (cg/c-ra-slot "rg" 1) (cg/c-ra-slot "rg" 2) (cg/c-ra-slot "rg" 3)))
+           (ru-s (list (cg/c-ra-slot "ru" 0) (cg/c-ra-slot "ru" 1) (cg/c-ra-slot "ru" 2) (cg/c-ra-slot "ru" 3)))
+           (rg2-s (list (cg/c-ra-slot "rg2" 0) (cg/c-ra-slot "rg2" 1) (cg/c-ra-slot "rg2" 2) (cg/c-ra-slot "rg2" 3)))
+           (ru2-s (list (cg/c-ra-slot "ru2" 0) (cg/c-ra-slot "ru2" 1) (cg/c-ra-slot "ru2" 2) (cg/c-ra-slot "ru2" 3)))
+           (ro-g (list (cg/c-ra-get 'u32 "ro" 0) (cg/c-ra-get 'u32 "ro" 1) (cg/c-ra-get 'u32 "ro" 2) (cg/c-ra-get 'u32 "ro" 3)))
+           (body
+             (append
+               (decl-temps)
+               (list
+                 (cg/c-let "h8" 'u32 (cg/c-binop 'u32 'shr (cg/c-bitcast 'u32 's32 (s32v "p_h")) (u32l 3)))
+                 (cg/c-let "h_bytes" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (u32v "h8")) (u32l 4)))
+                 (cg/c-let "row_stride" 'u64 (cg/c-binop 'u64 'shl (u64v "h_bytes") (u32l 1)))
+                 (cg/c-let "m64" 's64 (cg/c-cast 's64 's32 (s32v "p_m")))
+                 ;; Reverse row scheduling with L2 write-allocate keeps leading output rows hot for down-proj GEMM
+                 (cg/c-let "row" 's64
+                   (cg/c-binop 's64 'sub
+                     (cg/c-binop 's64 'sub (cg/c-var 's64 "m64") (cg/c-lit 's64 1))
+                     (cg/c-cast 's64 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-y)))))
+                 (cg/c-let "gy" 's64 (cg/c-cast 's64 'u64 (cg/c-cast 'u64 'u32 (cg/c-coord 'gdim-y))))
+                 (cg/c-let "cstart" 'u32 (cg/c-binop 'u32 'add (cg/c-binop 'u32 'shl (cg/c-coord 'bid-x) (u32l 7)) (cg/c-coord 'tid-x)))
+                 (cg/c-let "cstep" 'u32 (cg/c-binop 'u32 'shl (cg/c-coord 'gdim-x) (u32l 7)))
+                 (cg/c-let "cstep2" 'u32 (cg/c-binop 'u32 'shl (u32v "cstep") (u32l 1)))
+                 (cg/c-let "cstep_b" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (u32v "cstep")) (u32l 4)))
+                 (cg/c-let "cstep2_b" 'u64 (cg/c-binop 'u64 'shl (u64v "cstep_b") (u32l 1)))
+                 (cg/c-let "cstart_b" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (u32v "cstart")) (u32l 4)))
+                 (cg/c-let "gp" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "up" 'u64 (cg/c-lit 'u64 0))
+                 (cg/c-let "yp" 'u64 (cg/c-lit 'u64 0))
+                 (cg/c-let "gp2" 'u64 (cg/c-lit 'u64 0)) (cg/c-let "up2" 'u64 (cg/c-lit 'u64 0))
+                 (cg/c-let "yp2" 'u64 (cg/c-lit 'u64 0))
+                 (cg/c-let "col" 'u32 (u32l 0))
+                 (cg/c-let "p_hot" 'bool (cg/c-lit 'bool nil))
+                 (cg/c-while (cg/c-cmp 'ge 's64 (cg/c-var 's64 "row") (cg/c-lit 's64 0))
+                   (list
+                     (cg/c-set "p_hot" 'bool (cg/c-cmp 'lt 's64 (cg/c-var 's64 "row") (cg/c-lit 's64 4096)))
+                     (cg/c-let "ru64" 'u64 (cg/c-bitcast 'u64 's64 (cg/c-var 's64 "row")))
+                     (cg/c-set "gp" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'add (u64v "p_gu") (cg/c-binop 'u64 'mul (u64v "ru64") (u64v "row_stride"))) (u64v "cstart_b")))
+                     (cg/c-set "up" 'u64 (cg/c-binop 'u64 'add (u64v "gp") (u64v "h_bytes")))
+                     (cg/c-set "yp" 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'add (u64v "p_y") (cg/c-binop 'u64 'mul (u64v "ru64") (u64v "h_bytes"))) (u64v "cstart_b")))
+                     (cg/c-set "col" 'u32 (u32v "cstart"))
+                     ;; 2x-unrolled inner loop issues 4 concurrent 128-bit loads for 2x HBM MLP
+                     (cg/c-while (cg/c-binop 'bool 'bit-and
+                                   (cg/c-cmp 'lt 'u32 (u32v "col") (u32v "h8"))
+                                   (cg/c-cmp 'lt 'u32 (u32v "cstep") (cg/c-binop 'u32 'sub (u32v "h8") (u32v "col"))))
+                       (flatten-rev
+                         (list
+                           (list (cg/c-set "gp2" 'u64 (cg/c-binop 'u64 'add (u64v "gp") (u64v "cstep_b")))
+                                 (cg/c-set "up2" 'u64 (cg/c-binop 'u64 'add (u64v "up") (u64v "cstep_b")))
+                                 (cg/c-set "yp2" 'u64 (cg/c-binop 'u64 'add (u64v "yp") (u64v "cstep_b")))
+                                 (cg/c-ldv 'global-nc 'u32 4 rg-s (u64v "gp"))
+                                 (cg/c-ldv 'global-nc 'u32 4 ru-s (u64v "up"))
+                                 (cg/c-ldv 'global-nc 'u32 4 rg2-s (u64v "gp2"))
+                                 (cg/c-ldv 'global-nc 'u32 4 ru2-s (u64v "up2")))
+                           (map-rng 0 4 (lambda ((j i64)) (emit-swi-fast-pair "rg" "ru" j)))
+                           (list (cg/c-if (bv "p_allok")
+                                   (list (cg/c-if (bv "p_hot")
+                                           (list (cg/c-stv 'global 'u32 4 (u64v "yp") ro-g))
+                                           (list (cg/c-stv 'global-cs 'u32 4 (u64v "yp") ro-g))))
+                                   (emit-swi-cold-loop "gp" "up" "yp")))
+                           (map-rng 0 4 (lambda ((j i64)) (emit-swi-fast-pair "rg2" "ru2" j)))
+                           (list (cg/c-if (bv "p_allok")
+                                   (list (cg/c-if (bv "p_hot")
+                                           (list (cg/c-stv 'global 'u32 4 (u64v "yp2") ro-g))
+                                           (list (cg/c-stv 'global-cs 'u32 4 (u64v "yp2") ro-g))))
+                                   (emit-swi-cold-loop "gp2" "up2" "yp2"))
+                                 (cg/c-set "gp" 'u64 (cg/c-binop 'u64 'add (u64v "gp") (u64v "cstep2_b")))
+                                 (cg/c-set "up" 'u64 (cg/c-binop 'u64 'add (u64v "up") (u64v "cstep2_b")))
+                                 (cg/c-set "yp" 'u64 (cg/c-binop 'u64 'add (u64v "yp") (u64v "cstep2_b")))
+                                 (cg/c-set "col" 'u32 (cg/c-binop 'u32 'add (u32v "col") (u32v "cstep2")))))
+                         nil))
+                     (cg/c-if (cg/c-cmp 'lt 'u32 (u32v "col") (u32v "h8"))
+                       (flatten-rev
+                         (list
+                           (list (cg/c-ldv 'global-nc 'u32 4 rg-s (u64v "gp"))
+                                 (cg/c-ldv 'global-nc 'u32 4 ru-s (u64v "up")))
+                           (map-rng 0 4 (lambda ((j i64)) (emit-swi-fast-pair "rg" "ru" j)))
+                           (list (cg/c-if (bv "p_allok")
+                                   (list (cg/c-if (bv "p_hot")
+                                           (list (cg/c-stv 'global 'u32 4 (u64v "yp") ro-g))
+                                           (list (cg/c-stv 'global-cs 'u32 4 (u64v "yp") ro-g))))
+                                   (emit-swi-cold-loop "gp" "up" "yp"))))
+                         nil)
+                       nil)
+                     (cg/c-set "row" 's64 (cg/c-binop 's64 'sub (cg/c-var 's64 "row") (cg/c-var 's64 "gy")))))))))
+      (cg/with-minnctapersm (cg/make-cabikernel "k_h100_swiglu_fwd_swi_b0_fast" ps nil '(128 1 1) nil body) 4)))
+
+  ;; Emits and verifies the Pure-Alien sm_90a fast SwiGLU forward PTX 8.5 module.
+  (def h100-b1-swiglu-fast-ptx () -> str
+    (let ((r (cg/emit-cabi-module-ver 'sm_90a "8.5" (list (k-swiglu-fwd-fast)))))
+      (if (eq (car r) 'ok)
+        (let* ((ptx (cdr r))
+               (vr (cg/verify-cabi-ptx ptx)))
+          (if (eq (car vr) 'ok)
+            ptx
+            (error (cat "h100_b1_swiglu_fast verify failed: " (str (cdr vr))))))
+        (error (cat "h100_b1_swiglu_fast emit failed: " (str (cdr r))))))))

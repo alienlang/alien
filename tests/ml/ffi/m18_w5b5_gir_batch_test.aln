@@ -6,7 +6,7 @@
 ;;;   * ext/ml/kernels/emit_recsys.aln        (22 entries in RT_CUDA_RECSYS_PTX + 3 in RT_CUDA_TBE_D64_PTX)
 ;;;   * ext/ml/kernels/emit_cublaslt_silu.aln (12 entries in RT_CR9_SILU_GEMM_PTX)
 ;;;   * ext/ml/kernels/emit_8gpu_scale.aln    (8 entries in RT_CUDA_8GPU_SCALE_PTX)
-;;;   * ext/ml/hopper/h100_b2_w8a16_rms.aln   (7 entries in h100_b2_w8a16_rms.ptx)
+;;;   * ext/ml/hopper/h100_b2_w8a16_rms.aln   (9 entries in h100_b2_w8a16_rms.ptx)
 ;;;   * ext/ml/hopper/h100_b2_w4a16.aln       (5 entries in h100_b2_w4a16.ptx)
 ;;;   * ext/ml/hopper/hopper_rmsnorm.aln      (2 entries in rms_sm90a.ptx)
 ;;;
@@ -356,7 +356,9 @@
       (spec "k_h100_w8a16_dequant_bf16"
             '(("p_W_q" . ".u64") ("p_scales" . ".u64") ("p_W_out" . ".u64") ("p_N" . ".s32") ("p_K" . ".s32")) d256)
       (spec "k_h100_rmsnorm_bf16_add0" rp d256)
-      (spec "k_h100_rmsnorm_bf16_add1" rp d256))))
+      (spec "k_h100_rmsnorm_bf16_add1" rp d256)
+      (spec "k_h100_rmsnorm_bf16_w_add0" rp d256)
+      (spec "k_h100_rmsnorm_bf16_w_add1" rp d256))))
 
 ;; Expected C-ABI specs for Hopper Batch 2 W4A16 (5 entries) and Hopper RMSNorm (2 entries).
 (def- hopper-specs-w4 () -> (list any)

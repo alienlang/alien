@@ -1,5 +1,5 @@
 # Alien-ML Hopper sm_90a Pure-Alien Makefile (Batch 1 + Batch 2 + Hopper PTX 8.5).
-# Zero nvcc dependency: all 79 Hopper sm_90a kernels (6 Wave 1 + 43 Batch 1 + 30 Batch 2)
+# Zero nvcc dependency: all 82 Hopper sm_90a kernels (6 Wave 1 + 44 Batch 1 + 32 Batch 2)
 # are emitted from Pure .aln -> PTX 8.5 and linked with the shared CUDA 12+ CUlibrary driver shim.
 
 CC ?= cc
@@ -11,7 +11,8 @@ HOST_BUILD_DIR ?= ../../../build/ml-hopper-host
 
 B1_ALN_SRCS := ../../../lib/ml/h100_b1_common.aln ../../../lib/ml/h100_b1_banded_f64.aln ../../../lib/ml/h100_b1_flash_decode.aln \
                ../../../lib/ml/h100_b1_fp8_wgmma.aln ../../../lib/ml/h100_b1_fp8.aln ../../../lib/ml/h100_b1_qkv_rope.aln \
-               ../../../lib/ml/h100_b1_swiglu.aln ../../../lib/ml/h100_b1_kvq.aln h100_b1_host_util.aln \
+               ../../../lib/ml/h100_b1_swiglu.aln h100_b1_swiglu_fast.aln h100_b2_embed_fa_f64.aln \
+               ../../../lib/ml/h100_b1_kvq.aln h100_b1_host_util.aln \
                h100_b1_host_launch.aln h100_b1_host.aln h100_b2_host_util.aln
 
 B2_ALN_SRCS := ../../../lib/ml/h100_b1_common.aln h100_b2_common.aln h100_b2_moe.aln h100_b2_moe_perm.aln \
@@ -75,7 +76,7 @@ ptx-gen: ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../..
 	$(ALIEN_RUN) --lib-dir ../../../lib emit_h100_b1_ptx.aln --emit-ptx "$$d"; \
 	$(ALIEN_RUN) --lib-dir ../../../lib emit_h100_b2_ptx.aln --emit-ptx "$$d"; \
 	tot=0; \
-	for pair in rms_sm90a:2 sm90a:4 h100_b1_flash_decode:6 h100_b1_fp8:9 h100_b1_qkv_rope:11 h100_b1_swiglu:13 h100_b1_kvq:4 h100_b2_moe:11 h100_b2_embed:7 h100_b2_w4a16:5 h100_b2_w8a16_rms:7; do \
+	for pair in rms_sm90a:2 sm90a:4 h100_b1_flash_decode:6 h100_b1_fp8:9 h100_b1_qkv_rope:11 h100_b1_swiglu:13 h100_b1_swiglu_fast:1 h100_b1_kvq:4 h100_b2_moe:11 h100_b2_embed:7 h100_b2_w4a16:5 h100_b2_w8a16_rms:9; do \
 		base=$${pair%:*}; want=$${pair#*:}; \
 		$(PTXAS) -arch=sm_90a -v "$$d/$$base.ptx" -o "$$d/$$base.cubin" 2>"$$d/$$base.log"; \
 		cat "$$d/$$base.log"; \
@@ -84,6 +85,6 @@ ptx-gen: ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../..
 		awk -v w="$$want" '/stack frame|spill stores|spill loads/{tot++; if ($$0 !~ /(^|[^0-9])0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads/) bad++} END{if (tot < w || bad > 0) exit 1}' "$$d/$$base.log" || { echo "ERROR: non-zero spill/stack or missing stats in $$base"; exit 1; }; \
 		tot=$$((tot + got)); \
 	done; \
-	echo "[PASS] Pure-Alien Hopper PTX 8.5 ($$tot/79 sm_90a entries, 0 spills, 0 stack)"
+	echo "[PASS] Pure-Alien Hopper PTX 8.5 ($$tot/82 sm_90a entries, 0 spills, 0 stack)"
 
 .PHONY: all clean ptx-gen

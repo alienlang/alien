@@ -300,10 +300,10 @@
            (list ".u64:p_QKV" ".u64:p_cos_tab" ".u64:p_sin_tab" ".u64:p_pos_ids"
                  ".u64:p_Q_out" ".u64:p_K_out" ".u64:p_V_out"
                  ".s32:p_n_tok" ".s32:p_Hq" ".s32:p_Hkv" ".s32:p_max_pos") 256 4)
-      (vec "k_h100_embed_varlen_fa_bf16_d128_c0" fap 128 3)
-      (vec "k_h100_embed_varlen_fa_bf16_d128_c1" fap 128 3)
-      (vec "k_h100_embed_varlen_fa_bf16_d64_c0" fap 128 3)
-      (vec "k_h100_embed_varlen_fa_bf16_d64_c1" fap 128 3))))
+      (vec "k_h100_embed_varlen_fa_bf16_d128_c0" fap 128 2)
+      (vec "k_h100_embed_varlen_fa_bf16_d128_c1" fap 128 2)
+      (vec "k_h100_embed_varlen_fa_bf16_d64_c0" fap 256 2)
+      (vec "k_h100_embed_varlen_fa_bf16_d64_c1" fap 256 2))))
 
 ;; Extracts expected entry names from a list of spec vectors #(name params reqntid minn).
 (def- spec-names ((ss (list any)) (acc (list str))) -> (list str)
@@ -566,16 +566,18 @@
             (check-module-parity "RT_CUDA_SM89_WGMMA_FB_PTX" p89 "8.4" "sm_89" s89)
             (check-module-parity "h100_b2_moe.ptx" pmoe "8.5" "sm_90a" smoe)
             (check-module-parity "h100_b2_embed.ptx" pemb "8.5" "sm_90a" semb)
-            (check! "h100_b2_embed exact per-entry bar.red.or.pred & ld.volatile.shared.u16 counts with 0 sm_bad"
+            (check! "h100_b2_embed exact per-entry bar.red.or.pred & 0 ld.volatile.shared.u16 counts with 0 sm_bad + WGMMA"
                     (and (not (has? pemb "sm_bad"))
+                         (has? pemb "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16")
+                         (has? pemb "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16")
                          (check-embed-bar-counts pemb
                            '(("k_h100_embed_validate_cu" 1 0)
                              ("k_h100_embed_pool_l2norm_bf16" 1 0)
                              ("k_h100_qkv_rope_d64_bf16" 0 0)
                              ("k_h100_embed_varlen_fa_bf16_d128_c0" 1 0)
-                             ("k_h100_embed_varlen_fa_bf16_d128_c1" 3 256)
+                             ("k_h100_embed_varlen_fa_bf16_d128_c1" 3 0)
                              ("k_h100_embed_varlen_fa_bf16_d64_c0" 1 0)
-                             ("k_h100_embed_varlen_fa_bf16_d64_c1" 3 256)))))
+                             ("k_h100_embed_varlen_fa_bf16_d64_c1" 3 0)))))
             (check! "h100_b2_moe uses hardware O(1) match.any.sync.b32" (has? pmoe "match.any.sync.b32"))
             (check! "SM80 FP8 D=64/128/192/256 epilogue uses bank-conflict-free interleaved staging (BX*4 stride, shl 9/10)"
                     (check-sm80-interleaved-all p80
