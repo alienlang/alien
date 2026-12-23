@@ -1,13 +1,13 @@
-;;; lib/git_index.aln -- Pure Git Index v2 and v3 (DIRC) parser
+;;; lib/git/git_index.aln -- Pure Git Index v2 and v3 (DIRC) parser
 ;;;
 ;;; 100% pure (--caps none --strict-types). Validates DIRC magic, version 2/3, entry count caps,
 ;;; extended v3 flags, NUL padding alignment, extension framing, and the trailing SHA-1 checksum.
 
-(module git_index
+(module git.git_index
   (import result :as res)
   (import common_util :as _cu)
   (import crypto_hash :as ch)
-  (import git_obj :as obj)
+  (import git.git_obj :as obj)
   (export GitIndexEntry make-gitindexentry
           gitindexentry-ctime-sec gitindexentry-ctime-nsec gitindexentry-mtime-sec gitindexentry-mtime-nsec
           gitindexentry-dev gitindexentry-ino gitindexentry-mode gitindexentry-mode-str

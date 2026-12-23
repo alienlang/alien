@@ -1,6 +1,6 @@
 # Hybrid Search (BM25 + HNSW Vector ANN) Benchmark (`bench/search/`)
 
-Pinned, interleaved cross-language benchmark comparing Alien (`lib/text/bm25*.aln` and `lib/hnsw*.aln`, `-O2 --strict-types`) against C (`-O3 -march=native`, verified clean under ASan + UBSan + LSan, plus SQLite3 FTS5), Rust (`-C opt-level=3 -C target-cpu=native`), Go, and Python/NumPy:
+Pinned, interleaved cross-language benchmark comparing Alien (`lib/text/bm25*.aln` and `lib/ann/hnsw*.aln`, `-O2 --strict-types`) against C (`-O3 -march=native`, verified clean under ASan + UBSan + LSan, plus SQLite3 FTS5), Rust (`-C opt-level=3 -C target-cpu=native`), Go, and Python/NumPy:
 
 - **`bm25`:** 50,000 documents and 1,000 multi-term top-10 queries using Block-Max WAND, with exact top-10 checksum parity across Alien, Rust, Go, and Python.
 - **`hnsw`:** 20,000 x 128d `f32` vectors (`M=16`, `ef_c=128`, `ef_s=64`, 1,000 top-10 queries, Recall@10 = 0.9792) with exact checksum parity across Alien 1-core, Alien 8-core `pmap-vec`, C, Rust, and Go.
