@@ -1,0 +1,457 @@
+;;; ext/ml/dw_gpu/dw_state.aln -- AlienDW-GPU engine byte layout, accessors, fences, device context and kernel launch.
+;;;
+;;; A DwEngine is one flat calloc'd buffer (8-byte aligned fields) addressed by byte offsets; every field is
+;;; read/written through ffi-read/ffi-write so the C-ABI handle is simply the buffer pointer.
+
+(module dw_state
+  (import dw_cuda_ffi :as cu)
+  (export
+    rc-seq
+    E_MU E_CFG E_PLAN E_DEV E_SEED E_DTOT E_FREE0 E_FREE1 E_SLAB E_PIN_IN0 E_PIN_IN1 E_PIN_OUT0 E_PIN_OUT1
+    E_PIN_LEASE E_STAGING E_S_COMP E_S_H2D E_S_D2H E_EV_T0 E_EV_T1 E_CTX E_CUDEV E_RETAINED E_SCR E_KARG E_KPTR E_COLS
+    E_HASH E_VEC E_VPTR E_BYTES
+    CM_STATE CM_DTYPE CM_NROWS CM_HASV CM_DICT CM_SORTED CM_CARD CM_GEN CM_OWNER CM_TXGEN CM_TXROWS
+    CM_TXDTYPE CM_TXHASV CM_NEXTD CM_NEXTV CM_FENCE COL_EMPTY COL_UPLOADING COL_READY
+    HM_VALID HM_UNIQUE HM_DET HM_KDT HM_BCOL HM_NBUILD HM_CAPA HM_GEN HM_BGEN HM_BDICT HM_OFFR1 HM_SZ HM_FENCE
+    eu32 eu64 es32 es64 cfg32 cfg64 plan64 bucket-slots
+    dev-id sm-major sm-minor sm-count optin-smem poisoned? set-poisoned! quarantined? set-quarantined!
+    cm32 cm64 cm-set32! cm-set64! col-bump! cm-fence col-data-ptr col-valid-ptr col-has-valid-ptr
+    hm32 hm64 hm-set32! hm-set64! hm-fence
+    vm32 vm64 vm-set32! vm-set64! VM_BASE_FENCE VM_QUERY_FENCE VM_RESULT_FENCE VM_IVF_FENCE VM_GRAPH_FENCE
+    r0-ptr r1-ptr r2-ptr r3-ptr r4-ptr ctrl-err-word ctrl-null-slot
+    fence-init fence-destroy fence-wait-writer fence-record-writer fence-wait-reader fence-record-reader
+    eng-lock eng-unlock ctx-enter ctx-leave klaunch klaunch-on karg-set comp-stream with-op with-lock op-enter op-leave
+    lock-enter lock-leave metrics-begin metrics-fill! fail-cuda d2h-staged h2d-staged h2d-staged-2d ctx-pop-failed! drain-on-error vptr
+    CTRL_FARGS CTRL_AARGS dev-ptr-at)
+
+  ;; Evaluates rc expressions in order, stopping at (and returning) the first nonzero result.
+  (defmacro rc-seq (es)
+    (let ((go (lambda (self xs)
+                (if (null (cdr xs)) (car xs)
+                  `(let ((rc# ,(car xs))) (if (fx= rc# 0) ,(self self (cdr xs)) rc#))))))
+      (go go es)))
+
+  ;; ----- Engine byte layout -----
+  (def E_MU () -> i64 0)
+  ;; Byte offset of the copy of the caller DwConfig (176 B) inside the flat DwEngine buffer.
+  (def E_CFG () -> i64 48)
+  ;; Byte offset of the resolved DwArenaPlan (216 B) inside the flat DwEngine buffer.
+  (def E_PLAN () -> i64 224)
+  ;; Byte offset of the device property block (ordinal, sm major/minor, sm count, opt-in smem, L2 bytes, poisoned, quarantined) inside the flat DwEngine buffer.
+  (def E_DEV () -> i64 448)
+  ;; Byte offset of the per-engine hash seed (< 2^60, always an unboxed fixnum) inside the flat DwEngine buffer.
+  (def E_SEED () -> i64 480)
+  ;; Byte offset of the device total memory at creation inside the flat DwEngine buffer.
+  (def E_DTOT () -> i64 488)
+  ;; Byte offset of the device free memory before the slab allocation inside the flat DwEngine buffer.
+  (def E_FREE0 () -> i64 496)
+  ;; Byte offset of the device free memory after warmup inside the flat DwEngine buffer.
+  (def E_FREE1 () -> i64 504)
+  ;; Byte offset of the device slab base pointer inside the flat DwEngine buffer.
+  (def E_SLAB () -> i64 512)
+  ;; Byte offset of the pinned input staging buffer 0 inside the flat DwEngine buffer.
+  (def E_PIN_IN0 () -> i64 520)
+  ;; Byte offset of the pinned input staging buffer 1 inside the flat DwEngine buffer.
+  (def E_PIN_IN1 () -> i64 528)
+  ;; Byte offset of the pinned output staging buffer 0 inside the flat DwEngine buffer.
+  (def E_PIN_OUT0 () -> i64 536)
+  ;; Byte offset of the pinned output staging buffer 1 inside the flat DwEngine buffer.
+  (def E_PIN_OUT1 () -> i64 544)
+  ;; Byte offset of the pinned lease staging buffer inside the flat DwEngine buffer.
+  (def E_PIN_LEASE () -> i64 552)
+  ;; Byte offset of the staging buffer size in bytes inside the flat DwEngine buffer.
+  (def E_STAGING () -> i64 560)
+  ;; Byte offset of the compute stream handle inside the flat DwEngine buffer.
+  (def E_S_COMP () -> i64 568)
+  ;; Byte offset of the host-to-device stream handle inside the flat DwEngine buffer.
+  (def E_S_H2D () -> i64 576)
+  ;; Byte offset of the device-to-host stream handle inside the flat DwEngine buffer.
+  (def E_S_D2H () -> i64 584)
+  ;; Byte offset of the timing start event inside the flat DwEngine buffer.
+  (def E_EV_T0 () -> i64 592)
+  ;; Byte offset of the timing end event inside the flat DwEngine buffer.
+  (def E_EV_T1 () -> i64 600)
+  ;; Byte offset of the primary CUcontext inside the flat DwEngine buffer.
+  (def E_CTX () -> i64 608)
+  ;; Byte offset of the owning CUdevice handle (i32) inside the flat DwEngine buffer.
+  (def E_CUDEV () -> i64 616)
+  ;; Byte offset of the flag: the engine owns one primary-context retain inside the flat DwEngine buffer.
+  (def E_RETAINED () -> i64 620)
+  ;; Byte offset of the 128 B CUDA call scratch block inside the flat DwEngine buffer.
+  (def E_SCR () -> i64 656)
+  ;; Byte offset of the kernel parameter value slots (48 x u64 karg scratch) inside the flat DwEngine buffer.
+  (def E_KARG () -> i64 784)
+  ;; Byte offset of the pointer table into the karg slots (the cuLaunchKernel params array) inside the flat DwEngine buffer.
+  (def E_KPTR () -> i64 1168)
+  ;; Byte offset of the column meta array (120 B per slot) inside the flat DwEngine buffer.
+  (def E_COLS () -> i64 1552)
+  ;; Byte offset of the hash table meta array (104 B per table) inside the flat DwEngine buffer.
+  (def E_HASH () -> i64 32272)
+  ;; Byte offset of the vector meta block (index fields, generations, fences) inside the flat DwEngine buffer.
+  (def E_VEC () -> i64 32896)
+  ;; Byte offset of the precomputed R2 vector region pointer table (24 x u64) inside the flat DwEngine buffer.
+  (def E_VPTR () -> i64 33280)
+  ;; Byte offset of the total size of the flat engine buffer inside the flat DwEngine buffer.
+  (def E_BYTES () -> i64 33472)
+
+  ;; ----- Column / hash / vec meta field offsets -----
+  (def CM_STATE () -> i64 0)
+  ;; Byte offset of the physical dtype within a column meta record.
+  (def CM_DTYPE () -> i64 4)
+  ;; Byte offset of the row count within a column meta record.
+  (def CM_NROWS () -> i64 8)
+  ;; Byte offset of the has-validity-mask flag within a column meta record.
+  (def CM_HASV () -> i64 16)
+  ;; Byte offset of the dictionary id within a column meta record.
+  (def CM_DICT () -> i64 24)
+  ;; Byte offset of the sorted-dictionary flag within a column meta record.
+  (def CM_SORTED () -> i64 32)
+  ;; Byte offset of the dictionary cardinality within a column meta record.
+  (def CM_CARD () -> i64 36)
+  ;; Byte offset of the generation counter within a column meta record.
+  (def CM_GEN () -> i64 40)
+  ;; Byte offset of the owning lease token within a column meta record.
+  (def CM_OWNER () -> i64 48)
+  ;; Byte offset of the transaction start generation within a column meta record.
+  (def CM_TXGEN () -> i64 56)
+  ;; Byte offset of the transaction total rows within a column meta record.
+  (def CM_TXROWS () -> i64 64)
+  ;; Byte offset of the transaction dtype within a column meta record.
+  (def CM_TXDTYPE () -> i64 72)
+  ;; Byte offset of the transaction has-valid flag within a column meta record.
+  (def CM_TXHASV () -> i64 76)
+  ;; Byte offset of the next expected data row within a column meta record.
+  (def CM_NEXTD () -> i64 80)
+  ;; Byte offset of the next expected validity row within a column meta record.
+  (def CM_NEXTV () -> i64 88)
+  ;; Byte offset of the 3-event fence set within a column meta record.
+  (def CM_FENCE () -> i64 96)
+  ;; Column state value: empty.
+  (def COL_EMPTY () -> i64 0)
+  ;; Column state value: uploading.
+  (def COL_UPLOADING () -> i64 1)
+  ;; Column state value: ready.
+  (def COL_READY () -> i64 2)
+  ;; Byte offset of the valid flag within a hash table meta record.
+  (def HM_VALID () -> i64 0)
+  ;; Byte offset of the unique-keys flag within a hash table meta record.
+  (def HM_UNIQUE () -> i64 4)
+  ;; Byte offset of the deterministic flag within a hash table meta record.
+  (def HM_DET () -> i64 8)
+  ;; Byte offset of the key dtype within a hash table meta record.
+  (def HM_KDT () -> i64 12)
+  ;; Byte offset of the build column id within a hash table meta record.
+  (def HM_BCOL () -> i64 16)
+  ;; Byte offset of the build row count within a hash table meta record.
+  (def HM_NBUILD () -> i64 24)
+  ;; Byte offset of the bucket capacity within a hash table meta record.
+  (def HM_CAPA () -> i64 32)
+  ;; Byte offset of the generation counter within a hash table meta record.
+  (def HM_GEN () -> i64 40)
+  ;; Byte offset of the build column generation within a hash table meta record.
+  (def HM_BGEN () -> i64 48)
+  ;; Byte offset of the build dictionary id within a hash table meta record.
+  (def HM_BDICT () -> i64 56)
+  ;; Byte offset of the byte offset inside region R1 within a hash table meta record.
+  (def HM_OFFR1 () -> i64 64)
+  ;; Byte offset of the byte size within a hash table meta record.
+  (def HM_SZ () -> i64 72)
+  ;; Byte offset of the 3-event fence set within a hash table meta record.
+  (def HM_FENCE () -> i64 80)
+  ;; Byte offset of the base fence set inside the vector meta block.
+  (def VM_BASE_FENCE () -> i64 160)
+  ;; Byte offset of the query fence set inside the vector meta block.
+  (def VM_QUERY_FENCE () -> i64 184)
+  ;; Byte offset of the result fence set inside the vector meta block.
+  (def VM_RESULT_FENCE () -> i64 208)
+  ;; Byte offset of the ivf fence set inside the vector meta block.
+  (def VM_IVF_FENCE () -> i64 232)
+  ;; Byte offset of the graph fence set inside the vector meta block.
+  (def VM_GRAPH_FENCE () -> i64 256)
+  ;; Byte offset of the filter argument staging area inside the R3 control block.
+  (def CTRL_FARGS () -> i64 528)
+  ;; Byte offset of the aggregate argument staging area inside the R3 control block.
+  (def CTRL_AARGS () -> i64 280)
+
+  ;; ----- Raw accessors (e is a buffer pointer, off a byte offset) -----
+  (def eu32 ((e int) (off i64)) -> i64 !ffi (ffi-read-u32 e off))
+  ;; Reads the engine u64 at byte offset off.
+  (def eu64 ((e int) (off i64)) -> int !ffi (ffi-read-u64 e off))
+  ;; Writes an i32 into the engine at byte offset off.
+  (def es32 ((e int) (off i64) (v int)) -> i64 !ffi (progn (ffi-write-i32 e off v) 0))
+  ;; Writes a u64 into the engine at byte offset off.
+  (def es64 ((e int) (off i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 e off v) 0))
+  ;; Config u32 field by index (DwConfig fields 0..27 are consecutive u32).
+  (def cfg32 ((e int) (idx i64)) -> i64 !ffi (ffi-read-u32 e (fx+ (E_CFG) (fx* idx 4))))
+  ;; Config u64 field at byte offset (max_build_rows[t] = 112 + 8t, staging 160, vram budget 168).
+  (def cfg64 ((e int) (off i64)) -> int !ffi (ffi-read-u64 e (fx+ (E_CFG) off)))
+  ;; Plan u64 field at byte offset within DwArenaPlan.
+  (def plan64 ((e int) (off i64)) -> int !ffi (ffi-read-u64 e (fx+ (E_PLAN) off)))
+  ;; Hash bucket slot count of table t (plan offset 112 + 8t).
+  (def bucket-slots ((e int) (t i64)) -> int !ffi (plan64 e (fx+ 112 (fx* t 8))))
+  ;; Device ordinal.
+  (def dev-id ((e int)) -> i64 !ffi (ffi-read-i32 e (E_DEV)))
+  ;; Compute capability major.
+  (def sm-major ((e int)) -> i64 !ffi (ffi-read-i32 e (fx+ (E_DEV) 4)))
+  ;; Compute capability minor.
+  (def sm-minor ((e int)) -> i64 !ffi (ffi-read-i32 e (fx+ (E_DEV) 8)))
+  ;; Streaming multiprocessor count.
+  (def sm-count ((e int)) -> i64 !ffi (ffi-read-i32 e (fx+ (E_DEV) 12)))
+  ;; Opt-in shared memory per block in bytes.
+  (def optin-smem ((e int)) -> i64 !ffi (ffi-read-i32 e (fx+ (E_DEV) 16)))
+  ;; True once a device failure poisoned the engine.
+  (def poisoned? ((e int)) -> bool !ffi (not (fx= (ffi-read-i32 e (fx+ (E_DEV) 24)) 0)))
+  ;; Marks the engine poisoned.
+  (def set-poisoned! ((e int)) -> i64 !ffi (progn (ffi-write-i32 e (fx+ (E_DEV) 24) 1) 0))
+  ;; True when an undrainable DMA quarantined the engine.
+  (def quarantined? ((e int)) -> bool !ffi (not (fx= (ffi-read-i32 e (fx+ (E_DEV) 28)) 0)))
+  ;; Marks the engine quarantined (pinned buffers are never freed).
+  (def set-quarantined! ((e int)) -> i64 !ffi (progn (ffi-write-i32 e (fx+ (E_DEV) 28) 1) 0))
+
+  ;; Column meta accessors.
+  (def- cm-at ((col i64) (f i64)) -> i64 (fx+ (fx+ (E_COLS) (fx* col 120)) f))
+  ;; Reads u32 field f of column meta col.
+  (def cm32 ((e int) (col i64) (f i64)) -> i64 !ffi (ffi-read-u32 e (cm-at col f)))
+  ;; Reads u64 field f of column meta col.
+  (def cm64 ((e int) (col i64) (f i64)) -> int !ffi (ffi-read-u64 e (cm-at col f)))
+  ;; Writes i32 field f of column meta col.
+  (def cm-set32! ((e int) (col i64) (f i64) (v int)) -> i64 !ffi (progn (ffi-write-i32 e (cm-at col f) v) 0))
+  ;; Writes u64 field f of column meta col.
+  (def cm-set64! ((e int) (col i64) (f i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 e (cm-at col f) v) 0))
+  ;; Increments column generation.
+  (def col-bump! ((e int) (col i64)) -> i64 !ffi (cm-set64! e col (CM_GEN) (+ (cm64 e col (CM_GEN)) 1)))
+  ;; Byte offset of the column fence set.
+  (def cm-fence ((col i64)) -> i64 (cm-at col (CM_FENCE)))
+  ;; Hash meta accessors.
+  (def- hm-at ((t i64) (f i64)) -> i64 (fx+ (fx+ (E_HASH) (fx* t 104)) f))
+  ;; Reads u32 field f of hash meta t.
+  (def hm32 ((e int) (t i64) (f i64)) -> i64 !ffi (ffi-read-u32 e (hm-at t f)))
+  ;; Reads u64 field f of hash meta t.
+  (def hm64 ((e int) (t i64) (f i64)) -> int !ffi (ffi-read-u64 e (hm-at t f)))
+  ;; Writes i32 field f of hash meta t.
+  (def hm-set32! ((e int) (t i64) (f i64) (v int)) -> i64 !ffi (progn (ffi-write-i32 e (hm-at t f) v) 0))
+  ;; Writes u64 field f of hash meta t.
+  (def hm-set64! ((e int) (t i64) (f i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 e (hm-at t f) v) 0))
+  ;; Byte offset of the fence set of hash table t.
+  (def hm-fence ((t i64)) -> i64 (hm-at t (HM_FENCE)))
+  ;; Vec meta accessors: u32 index fields at idx*4, u64 generation fields at 96 + 8*idx.
+  (def vm32 ((e int) (idx i64)) -> i64 !ffi (ffi-read-u32 e (fx+ (E_VEC) (fx* idx 4))))
+  ;; Writes vec meta u32 index field idx.
+  (def vm-set32! ((e int) (idx i64) (v int)) -> i64 !ffi (progn (ffi-write-i32 e (fx+ (E_VEC) (fx* idx 4)) v) 0))
+  ;; Reads vec meta u64 generation field idx.
+  (def vm64 ((e int) (idx i64)) -> int !ffi (ffi-read-u64 e (fx+ (E_VEC) (fx+ 96 (fx* idx 8)))))
+  ;; Writes vec meta u64 generation field idx.
+  (def vm-set64! ((e int) (idx i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 e (fx+ (E_VEC) (fx+ 96 (fx* idx 8))) v) 0))
+
+  ;; ----- Region pointers (device addresses) -----
+  (def- slab ((e int)) -> int !ffi (ffi-read-u64 e (E_SLAB)))
+  ;; Device address of region R0 (column storage).
+  (def r0-ptr ((e int)) -> int !ffi (+ (slab e) (plan64 e 16)))
+  ;; Device address of region R1 (hash tables).
+  (def r1-ptr ((e int)) -> int !ffi (+ (slab e) (plan64 e 32)))
+  ;; Device address of region R2 (vector storage).
+  (def r2-ptr ((e int)) -> int !ffi (+ (slab e) (plan64 e 48)))
+  ;; Device address of region R3 (control block).
+  (def r3-ptr ((e int)) -> int !ffi (+ (slab e) (plan64 e 64)))
+  ;; Device address of region R4 (op scratch).
+  (def r4-ptr ((e int)) -> int !ffi (+ (slab e) (plan64 e 80)))
+  ;; Device address of the control block device_err_word (ctrl + 4).
+  (def ctrl-err-word ((e int)) -> int !ffi (+ (r3-ptr e) 4))
+  ;; Device address of the control block null group slot (ctrl + 16).
+  (def ctrl-null-slot ((e int)) -> int !ffi (+ (r3-ptr e) 16))
+  ;; Device address r3 + byte offset.
+  (def dev-ptr-at ((e int) (off i64)) -> int !ffi (+ (r3-ptr e) off))
+  ;; Column data / valid device pointers (slot stride = slot_data + slot_valid).
+  (def- col-base ((e int) (col i64)) -> int !ffi
+    (+ (r0-ptr e) (* col (+ (plan64 e 96) (plan64 e 104)))))
+  ;; Device address of the data buffer of column col.
+  (def col-data-ptr ((e int) (col i64)) -> int !ffi (col-base e col))
+  ;; Device address of the validity bitmap of column col.
+  (def col-valid-ptr ((e int) (col i64)) -> int !ffi (+ (col-base e col) (plan64 e 96)))
+  ;; Valid-mask pointer when the column has one, else 0.
+  (def col-has-valid-ptr ((e int) (col i64)) -> int !ffi
+    (if (fx= (cm32 e col (CM_HASV)) 0) 0 (col-valid-ptr e col)))
+
+  ;; ----- Fences (3 events per resource at fence-off: write_done, last_read_compute, last_read_d2h) -----
+  ;; Creates 3 disable-timing events at byte offset f and records them on the compute stream.
+  (def fence-init ((e int) (f i64)) -> i64 !ffi
+    (let* ((scr (+ e (E_SCR))) (st (ffi-read-u64 e (E_S_COMP))))
+      (rc-seq ((cu/cu-event-new scr 2)
+               (es64 e f (ffi-read-u64 scr 0))
+               (cu/cu-event-new scr 2)
+               (es64 e (fx+ f 8) (ffi-read-u64 scr 0))
+               (cu/cu-event-new scr 2)
+               (es64 e (fx+ f 16) (ffi-read-u64 scr 0))
+               (cu/cu-event-rec (ffi-read-u64 e f) st)
+               (cu/cu-event-rec (ffi-read-u64 e (fx+ f 8)) st)
+               (cu/cu-event-rec (ffi-read-u64 e (fx+ f 16)) st)))))
+  ;; Destroys the 3 events at f (null-safe) and zeroes them.
+  (def fence-destroy ((e int) (f i64)) -> i64 !ffi
+    (progn (cu/cu-event-del (ffi-read-u64 e f)) (cu/cu-event-del (ffi-read-u64 e (fx+ f 8)))
+           (cu/cu-event-del (ffi-read-u64 e (fx+ f 16)))
+           (es64 e f 0) (es64 e (fx+ f 8) 0) (es64 e (fx+ f 16) 0)))
+  ;; Makes stream st wait for the last writer and all readers of the resource (write-after-* hazard).
+  (def fence-wait-writer ((e int) (st int) (f i64)) -> i64 !ffi
+    (rc-seq ((cu/cu-stream-wait st (ffi-read-u64 e f))
+             (cu/cu-stream-wait st (ffi-read-u64 e (fx+ f 8)))
+             (cu/cu-stream-wait st (ffi-read-u64 e (fx+ f 16))))))
+  ;; Records the writer event on st.
+  (def fence-record-writer ((e int) (st int) (f i64)) -> i64 !ffi (cu/cu-event-rec (ffi-read-u64 e f) st))
+  ;; Makes stream st wait for the last writer only (read-after-write).
+  (def fence-wait-reader ((e int) (st int) (f i64)) -> i64 !ffi (cu/cu-stream-wait st (ffi-read-u64 e f)))
+  ;; Records a reader event on st (d2h = 1 selects the D2H reader event).
+  (def fence-record-reader ((e int) (st int) (f i64) (d2h i64)) -> i64 !ffi
+    (cu/cu-event-rec (ffi-read-u64 e (fx+ f (if (fx= d2h 0) 8 16))) st))
+
+  ;; ----- Locking, device context, error helpers -----
+  (def eng-lock ((e int)) -> i64 !ffi (cu/c-mu-lock (+ e (E_MU))))
+  ;; Unlocks the engine mutex.
+  (def eng-unlock ((e int)) -> i64 !ffi (cu/c-mu-unlock (+ e (E_MU))))
+  ;; Pushes the engine's primary CUDA context (rc 0 on success).
+  (def ctx-enter ((e int)) -> i64 !ffi (cu/cu-ctx-push (ffi-read-u64 e (E_CTX))))
+  ;; Pops the current CUDA context.
+  (def ctx-leave ((e int)) -> i64 !ffi (cu/cu-ctx-pop (+ e (E_SCR))))
+  ;; Stream sync that skips a never-created (0) stream handle instead of syncing the legacy default stream.
+  (def- sync-if ((stm int)) -> i64 !ffi (if (= stm 0) 0 (cu/cu-stream-sync stm)))
+  ;; Drains all three engine streams (never-created handles skipped); returns 0 only when every stream is idle.
+  (def- drain-all ((e int)) -> i64 !ffi
+    (let ((a (sync-if (ffi-read-u64 e (E_S_COMP)))) (b (sync-if (ffi-read-u64 e (E_S_H2D)))) (c (sync-if (ffi-read-u64 e (E_S_D2H)))))
+      (if (and (fx= a 0) (fx= b 0) (fx= c 0)) 0 1)))
+  ;; Marks the engine poisoned and returns DW_ERR_CUDA. Every stream is drained first so no earlier async copy of the failed
+  ;; sequence is left in flight; a failed drain quarantines the engine (pinned buffers are then never freed under a copy).
+  (def fail-cuda ((e int)) -> i64 !ffi
+    (progn (if (fx= (drain-all e) 0) 0 (set-quarantined! e)) (set-poisoned! e) (cu/DW_ERR_CUDA)))
+  ;; Copies nb bytes from device src into CALLER memory dst through the engine-owned pinned staging buffer (PIN_OUT1, sized
+  ;; E_STAGING, allocated once at create so the steady state stays allocation-free). The async DMA only ever targets the
+  ;; engine buffer: each chunk is synchronized first and copied to the caller afterwards, so a failed submit or sync can never
+  ;; leave an in-flight DMA writing into caller memory. A failed sync quarantines the engine. Returns 0 or the CUDA rc.
+  (def d2h-staged ((e int) (dst int) (src int) (nb int) (stm int) (off int)) -> i64 !ffi
+    (if (>= off nb) 0
+      (let* ((stg (ffi-read-u64 e (E_PIN_OUT1))) (cap (eu64 e (E_STAGING))) (n (if (> (- nb off) cap) cap (- nb off)))
+             (r (cu/cu-dtoh stg (+ src off) n stm)))
+        (if (not (fx= r 0)) (progn (if (fx= (cu/cu-stream-sync stm) 0) 0 (set-quarantined! e)) r)
+          (let ((se (cu/cu-stream-sync stm)))
+            (if (not (fx= se 0)) (progn (set-quarantined! e) se)
+              (progn (cu/c-memcpy (+ dst off) stg (cu/dw-narrow n)) (d2h-staged e dst src nb stm (+ off n)))))))))
+  ;; Copies nb bytes from CALLER memory src to device dst through the engine-owned pinned staging buffer PIN_IN1 (sized E_STAGING, allocated
+  ;; once at create so the steady state stays allocation-free; no other op uses PIN_IN1, and every chunk is synchronized before the next
+  ;; one overwrites it, so no in-flight DMA can alias it). Each chunk is copied from the caller into the pinned buffer first, then
+  ;; enqueued and synchronized: the async DMA only ever READS engine-owned memory, so a failed submit or sync can never leave a deferred
+  ;; copy that still references caller memory. A failed sync quarantines the engine. nb == 0 is a no-op. Returns 0 or the CUDA rc.
+  (def h2d-staged ((e int) (dst int) (src int) (nb int) (stm int) (off int)) -> i64 !ffi
+    (if (>= off nb) 0
+      (let* ((stg (ffi-read-u64 e (E_PIN_IN1))) (cap (eu64 e (E_STAGING))) (n (if (> (- nb off) cap) cap (- nb off))))
+        (cu/c-memcpy stg (+ src off) (cu/dw-narrow n))
+        (let ((r (cu/cu-htod (+ dst off) stg n stm)))
+          (if (not (fx= r 0)) (progn (if (fx= (cu/cu-stream-sync stm) 0) 0 (set-quarantined! e)) r)
+            (let ((se (cu/cu-stream-sync stm)))
+              (if (not (fx= se 0)) (progn (set-quarantined! e) se)
+                (h2d-staged e dst src nb stm (+ off n)))))))))
+  ;; Packs rows r0..r0+n-1 (width bytes each, host row pitch spitch) of caller memory src back to back into the staging buffer stg.
+  (def- pack-rows ((stg int) (src int) (spitch int) (width int) (r0 int) (n int) (i int)) -> i64 !ffi
+    (if (>= i n) 0
+      (progn (cu/c-memcpy (+ stg (* i width)) (+ src (* (+ r0 i) spitch)) (cu/dw-narrow width))
+             (pack-rows stg src spitch width r0 n (+ i 1)))))
+  ;; Row-chunked body of h2d-staged-2d for width <= staging size: per rows (floor(cap / width)) rows are packed into PIN_IN1, uploaded
+  ;; with one 2D copy (device row pitch dpitch) and synchronized before the buffer is reused.
+  (def- h2d-rows ((e int) (dst int) (dpitch int) (src int) (spitch int) (width int) (rows int) (stm int) (r0 int) (per int)) -> i64 !ffi
+    (if (>= r0 rows) 0
+      (let* ((stg (ffi-read-u64 e (E_PIN_IN1))) (n (if (> (- rows r0) per) per (- rows r0))))
+        (pack-rows stg src spitch width r0 n 0)
+        (let ((r (cu/cu-copy2d-htod (+ e (E_SCR)) (+ dst (* r0 dpitch)) dpitch stg width width n stm)))
+          (if (not (fx= r 0)) (progn (if (fx= (cu/cu-stream-sync stm) 0) 0 (set-quarantined! e)) r)
+            (let ((se (cu/cu-stream-sync stm)))
+              (if (not (fx= se 0)) (progn (set-quarantined! e) se)
+                (h2d-rows e dst dpitch src spitch width rows stm (+ r0 n) per))))))))
+  ;; Rows wider than the staging buffer: one chunked 1D staged copy per row.
+  (def- h2d-wide-rows ((e int) (dst int) (dpitch int) (src int) (spitch int) (width int) (rows int) (stm int) (r int)) -> i64 !ffi
+    (if (>= r rows) 0
+      (let ((rc (h2d-staged e (+ dst (* r dpitch)) (+ src (* r spitch)) width stm 0)))
+        (if (fx= rc 0) (h2d-wide-rows e dst dpitch src spitch width rows stm (+ r 1)) rc))))
+  ;; Strided variant of h2d-staged: uploads rows rows of width bytes from CALLER memory (host row pitch spitch) into device memory (row
+  ;; pitch dpitch) through the same engine-owned PIN_IN1 buffer, so strided vector / centroid uploads never hand caller pointers to a DMA.
+  (def h2d-staged-2d ((e int) (dst int) (dpitch int) (src int) (spitch int) (width int) (rows int) (stm int)) -> i64 !ffi
+    (let ((cap (eu64 e (E_STAGING))))
+      (cond ((or (<= width 0) (<= rows 0)) 0)
+            ((> width cap) (h2d-wide-rows e dst dpitch src spitch width rows stm 0))
+            (t (h2d-rows e dst dpitch src spitch width rows stm 0 (/ cap width))))))
+  ;; Drains stream stm after a failed async sequence that may have enqueued DMA touching caller memory; a failed drain
+  ;; quarantines the engine so pinned buffers are never freed under an in-flight copy. Returns rc unchanged.
+  (def drain-on-error ((e int) (stm int) (rc i64)) -> i64 !ffi
+    (progn (if (and (not (fx= rc 0)) (not (fx= (cu/cu-stream-sync stm) 0))) (set-quarantined! e) 0) rc))
+  ;; Locks the engine, rejects poisoned engines and pushes the primary context: 0 = entered (pair with op-leave), else the
+  ;; error code with the engine already unlocked.
+  (def op-enter ((e int)) -> i64 !ffi
+    (progn
+      (eng-lock e)
+      (cond
+        ((poisoned? e) (progn (eng-unlock e) (cu/DW_ERR_POISONED)))
+        ((not (fx= (ctx-enter e) 0)) (progn (set-poisoned! e) (eng-unlock e) (cu/DW_ERR_CUDA)))
+        (t 0))))
+  ;; Fails the engine closed after a cuCtxPopCurrent failure: the pushed primary context may still be current on this thread (an
+  ;; unbalanced context stack), so the engine is poisoned and quarantined AND its primary-context retain is forfeited (E_RETAINED = 0,
+  ;; exactly like create-finish, which never releases the retain of a failed pop). A later destroy, even one whose own push, sync and
+  ;; pop all succeed, therefore never calls cuDevicePrimaryCtxRelease: the retain is leaked on purpose. Returns 0.
+  (def ctx-pop-failed! ((e int)) -> i64 !ffi (progn (set-quarantined! e) (set-poisoned! e) (es32 e (E_RETAINED) 0)))
+  ;; Pops the context and unlocks the engine, passing rc through when the pop succeeded. A failed pop fails the engine closed
+  ;; (ctx-pop-failed!) and takes precedence over EVERY other result: the thread context stack is unbalanced, so DW_ERR_CUDA is returned
+  ;; even when the op itself had already failed with another code (for example a validation error or DW_ERR_UNSUPPORTED).
+  (def op-leave ((e int) (rc i64)) -> i64 !ffi
+    (let ((pr (ctx-leave e)))
+      (if (fx= pr 0) 0 (ctx-pop-failed! e))
+      (eng-unlock e)
+      (if (fx= pr 0) rc (cu/DW_ERR_CUDA))))
+  ;; Locks the engine without a context (metadata-only ops): 0 = locked, else DW_ERR_POISONED with the engine unlocked.
+  (def lock-enter ((e int)) -> i64 !ffi
+    (progn (eng-lock e) (if (poisoned? e) (progn (eng-unlock e) (cu/DW_ERR_POISONED)) 0)))
+  ;; Unlocks the engine locked by lock-enter, passing rc through.
+  (def lock-leave ((e int) (rc i64)) -> i64 !ffi (progn (eng-unlock e) rc))
+  ;; Runs body under the engine mutex with the primary CUDA context current (no closure: expanded inline).
+  (defmacro with-op (e body)
+    `(let ((dwoe ,e))
+       (let ((dwor (op-enter dwoe))) (if (fx= dwor 0) (op-leave dwoe ,body) dwor))))
+  ;; Runs body under the engine mutex only (no closure: expanded inline).
+  (defmacro with-lock (e body)
+    `(let ((dwle ,e))
+       (let ((dwlr (lock-enter dwle))) (if (fx= dwlr 0) (lock-leave dwle ,body) dwlr))))
+  ;; Reads precomputed R2 vector region pointer idx (carved once at engine creation; 0 when not carved).
+  (def vptr ((e int) (idx i64)) -> int !ffi (ffi-read-u64 e (fx+ (E_VPTR) (fx* idx 8))))
+
+  ;; Writes u64 value v into kernel parameter value slot i of the pre-allocated per-engine karg scratch (no allocation).
+  (def karg-set ((e int) (i i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 e (fx+ (E_KARG) (fx* i 8)) v) 0))
+  ;; Compute stream handle of engine e.
+  (def comp-stream ((e int)) -> int !ffi (ffi-read-u64 e (E_S_COMP)))
+  ;; Launches kernel fn of driver module mod on stream stm with grid (gx,gy,gz), 1-D block bx and the literal (list a0 a1 ...) form
+  ;; args, expanded inline into direct karg slot writes so a launch allocates nothing on the heap.
+  (defmacro klaunch-on (e stm mod fn gx gy gz bx smem args)
+    (let ((go (lambda (self xs i)
+                (if (null xs) nil
+                  (cons `(karg-set dwke ,i ,(car xs)) (self self (cdr xs) (+ i 1)))))))
+      `(let ((dwke ,e))
+         (progn ,@(go go (cdr args) 0)
+                (cu/dw-drv-launch ,mod ,fn ,gx ,gy ,gz ,bx ,smem ,stm (+ dwke (E_KPTR)))))))
+  ;; Launches on the compute stream (same inline karg expansion as klaunch-on, spelled out: macros cannot chain qualified macros).
+  (defmacro klaunch (e mod fn gx gy gz bx smem args)
+    (let ((go (lambda (self xs i)
+                (if (null xs) nil
+                  (cons `(karg-set dwke ,i ,(car xs)) (self self (cdr xs) (+ i 1)))))))
+      `(let ((dwke ,e))
+         (progn ,@(go go (cdr args) 0)
+                (cu/dw-drv-launch ,mod ,fn ,gx ,gy ,gz ,bx ,smem (comp-stream dwke) (+ dwke (E_KPTR)))))))
+
+  ;; Validates (abi_version, struct_size == 64) of a DwOpMetrics and zeroes it keeping the header; 0 = ok.
+  (def metrics-begin ((m int)) -> i64 !ffi
+    (cond
+      ((= m 0) 0)
+      ((or (not (fx= (ffi-read-u32 m 0) 1)) (not (fx= (ffi-read-u32 m 4) 64)))
+       (cu/DW_ERR_INVALID_ARG))
+      (t (progn (cu/c-memset (+ m 8) 0 56) 0))))
+  ;; Fills metrics from a timed event pair and counters (no-op for null metrics).
+  (def metrics-fill! ((e int) (m int) (rows-in int) (rows-out int)) -> i64 !ffi
+    (if (= m 0) 0
+      (let ((scr (+ e (E_SCR))))
+        (ffi-write-f32 scr 0 0.0)
+        (cu/cu-event-elapsed scr (ffi-read-u64 e (E_EV_T0)) (ffi-read-u64 e (E_EV_T1)))
+        (ffi-write-i32 m 8 (fx+ (fx* (sm-major e) 10) (sm-minor e)))
+        (ffi-write-f64 m 16 (ffi-read-f32 scr 0))
+        (ffi-write-u64 m 32 rows-in) (ffi-write-u64 m 40 rows-out) 0))))

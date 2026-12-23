@@ -1,0 +1,1034 @@
+;;; ext/ml/dw_gpu/dw_ptx_scan_sort.aln -- Pure-Alien GIR -> PTX emitters for scan, filter, and radix sort.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits all 18 kernels replacing
+;;; dw_par_scan.cuh, dw_scan_filter.cuh, dw_radix_sort.cuh, and scan/filter fast paths of dw_rel_fast.cuh.
+
+(module dw_ptx_scan_sort
+  (import ptx_emit_cabi :as p)
+  (import dw_ptx_common :as c)
+  (export scan-sort-kernels)
+
+  ;; IEEE-754 aware inequality: unordered setp.neu for f32/f64 (v != NaN is true), plain setp.ne for integers.
+  (def- ne-cmp ((ty sym) (a any) (b any)) -> (list any)
+    (if (or (eq ty 'f64) (eq ty 'f32)) (p/c-cmp-u 'neu ty a b) (p/c-cmp 'ne ty a b)))
+
+  ;; Evaluates a signed/unsigned 64-bit or f64 comparison op (1=EQ..7=BETWEEN) into dst u32 (0 or 1).
+  (def- eval-int-cmp ((dst str) (ty sym) (op-e any) (v-e any) (lo-e any) (hi-e any)) -> (list any)
+    (let ((b2u (lambda (pe) (p/c-select 'u32 pe (c/c-u32 1) (c/c-u32 0)))))
+      (list
+        (p/c-if (p/c-cmp 'eq 'u32 op-e (c/c-u32 1)) (list (p/c-set dst 'u32 (b2u (p/c-cmp 'eq ty v-e lo-e))))
+          (list (p/c-if (p/c-cmp 'eq 'u32 op-e (c/c-u32 2)) (list (p/c-set dst 'u32 (b2u (ne-cmp ty v-e lo-e))))
+            (list (p/c-if (p/c-cmp 'eq 'u32 op-e (c/c-u32 3)) (list (p/c-set dst 'u32 (b2u (p/c-cmp 'lt ty v-e lo-e))))
+              (list (p/c-if (p/c-cmp 'eq 'u32 op-e (c/c-u32 4)) (list (p/c-set dst 'u32 (b2u (p/c-cmp 'le ty v-e lo-e))))
+                (list (p/c-if (p/c-cmp 'eq 'u32 op-e (c/c-u32 5)) (list (p/c-set dst 'u32 (b2u (p/c-cmp 'gt ty v-e lo-e))))
+                  (list (p/c-if (p/c-cmp 'eq 'u32 op-e (c/c-u32 6)) (list (p/c-set dst 'u32 (b2u (p/c-cmp 'ge ty v-e lo-e))))
+                    (list (p/c-if (p/c-cmp 'eq 'u32 op-e (c/c-u32 7))
+                            (list (p/c-set dst 'u32 (b2u (p/c-binop 'bool 'bit-and (p/c-cmp 'ge ty v-e lo-e) (p/c-cmp 'le ty v-e hi-e)))))
+                            nil))))))))))))))))
+
+  ;; Evaluates one filter predicate leaf p on row from device DwFilterDevArgs buffer at args_ptr into dst u32 (0/1/2).
+  (def- eval-filter-leaf-stmts ((dst str) (args-e any) (p-e any) (row-e any)) -> (list any)
+    (let ((p4 (p/c-idx-u64 p-e 4)) (p8 (p/c-idx-u64 p-e 8)))
+      (list
+        (p/c-let dst 'u32 (c/c-u32 0))
+        (p/c-let "__fl_op" 'u32 (p/c-ld 'u32 'global (p/c-ptr-add args-e (p/c-binop 'u64 'add (c/c-u64 160) p4))))
+        (p/c-let "__fl_vp" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add args-e (p/c-binop 'u64 'add (c/c-u64 64) p8))))
+        (c/c-bit-valid "__fl_ok" (c/c-v64 "__fl_vp") row-e)
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_op") (c/c-u32 8))
+          (list (p/c-set dst 'u32 (p/c-select 'u32 (c/c-vb "__fl_ok") (c/c-u32 0) (c/c-u32 1))))
+          (list
+            (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_op") (c/c-u32 9))
+              (list (p/c-set dst 'u32 (p/c-select 'u32 (c/c-vb "__fl_ok") (c/c-u32 1) (c/c-u32 0))))
+              (list
+                (p/c-if (p/c-unop 'bool 'not (c/c-vb "__fl_ok"))
+                  (list (p/c-set dst 'u32 (c/c-u32 2)))
+                  (list
+                    (p/c-let "__fl_dp" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add args-e p8)))
+                    (p/c-let "__fl_dt" 'u32 (p/c-ld 'u32 'global (p/c-ptr-add args-e (p/c-binop 'u64 'add (c/c-u64 128) p4))))
+                    (p/c-if (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_dt") (c/c-u32 1))
+                                      (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_dt") (c/c-u32 3)))
+                      (append
+                        (list
+                          (p/c-let "__fl_si" 'i64 (c/c-i64 0))
+                          (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_dt") (c/c-u32 1))
+                            (list (p/c-set "__fl_si" 'i64
+                                    (p/c-cast 'i64 'i32 (p/c-ld 'i32 'global (p/c-ptr-add (c/c-v64 "__fl_dp") (p/c-binop 'u64 'shl row-e (c/c-u32 2)))))))
+                            (list (p/c-set "__fl_si" 'i64
+                                    (p/c-ld 'i64 'global (p/c-ptr-add (c/c-v64 "__fl_dp") (p/c-binop 'u64 'shl row-e (c/c-u32 3)))))))
+                          (p/c-let "__fl_slo" 'i64 (p/c-ld 'i64 'global (p/c-ptr-add args-e (p/c-binop 'u64 'add (c/c-u64 192) p8))))
+                          (p/c-let "__fl_shi" 'i64 (p/c-ld 'i64 'global (p/c-ptr-add args-e (p/c-binop 'u64 'add (c/c-u64 256) p8)))))
+                        (eval-int-cmp dst 'i64 (c/c-v32 "__fl_op") (c/c-vi64 "__fl_si") (c/c-vi64 "__fl_slo") (c/c-vi64 "__fl_shi")))
+                      (list
+                        (p/c-if (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_dt") (c/c-u32 2))
+                                          (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_dt") (c/c-u32 4)))
+                          (append
+                            (list
+                              (p/c-let "__fl_ui" 'u64 (c/c-u64 0))
+                              (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_dt") (c/c-u32 2))
+                                (list (p/c-set "__fl_ui" 'u64
+                                        (p/c-cast 'u64 'u32 (p/c-ld 'u32 'global (p/c-ptr-add (c/c-v64 "__fl_dp") (p/c-binop 'u64 'shl row-e (c/c-u32 2)))))))
+                                (list (p/c-set "__fl_ui" 'u64
+                                        (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "__fl_dp") (p/c-binop 'u64 'shl row-e (c/c-u32 3)))))))
+                              (p/c-let "__fl_ulo" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add args-e (p/c-binop 'u64 'add (c/c-u64 192) p8))))
+                              (p/c-let "__fl_uhi" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add args-e (p/c-binop 'u64 'add (c/c-u64 256) p8)))))
+                            (eval-int-cmp dst 'u64 (c/c-v32 "__fl_op") (c/c-v64 "__fl_ui") (c/c-v64 "__fl_ulo") (c/c-v64 "__fl_uhi")))
+                          (list
+                            (p/c-let "__fl_fv" 'f64 (c/c-f64 0.0))
+                            (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_dt") (c/c-u32 5))
+                              (list (p/c-set "__fl_fv" 'f64
+                                      (p/c-cast 'f64 'f32 (p/c-ld 'f32 'global (p/c-ptr-add (c/c-v64 "__fl_dp") (p/c-binop 'u64 'shl row-e (c/c-u32 2)))))))
+                              (list (p/c-set "__fl_fv" 'f64
+                                      (p/c-ld 'f64 'global (p/c-ptr-add (c/c-v64 "__fl_dp") (p/c-binop 'u64 'shl row-e (c/c-u32 3)))))))
+                            (p/c-let "__fl_flo" 'f64 (p/c-ld 'f64 'global (p/c-ptr-add args-e (p/c-binop 'u64 'add (c/c-u64 320) p8))))
+                            (p/c-let "__fl_fhi" 'f64 (p/c-ld 'f64 'global (p/c-ptr-add args-e (p/c-binop 'u64 'add (c/c-u64 384) p8))))
+                            (p/c-if (p/c-cmp-u 'nan 'f64 (c/c-vf64 "__fl_fv") (c/c-vf64 "__fl_fv"))
+                              (list (p/c-set dst 'u32 (p/c-select 'u32 (p/c-cmp 'eq 'u32 (c/c-v32 "__fl_op") (c/c-u32 2)) (c/c-u32 1) (c/c-u32 0))))
+                              (eval-int-cmp dst 'f64 (c/c-v32 "__fl_op") (c/c-vf64 "__fl_fv") (c/c-vf64 "__fl_flo") (c/c-vf64 "__fl_fhi"))))))))))))))))
+
+  ;; Evaluates full Kleene 3VL filter predicate array on row into dst-bool.
+  (def- eval-filter-row-stmts ((dst-bool str) (args-e any) (row-e any)) -> (list any)
+    (list
+      (p/c-let "__fr_np" 'u32 (p/c-ld 'u32 'global (p/c-ptr-add args-e (c/c-u64 448))))
+      (p/c-let "__fr_cm" 'u32 (p/c-ld 'u32 'global (p/c-ptr-add args-e (c/c-u64 452))))
+      (p/c-let dst-bool 'bool (p/c-lit 'bool t))
+      (p/c-if (p/c-cmp 'gt 'u32 (c/c-v32 "__fr_np") (c/c-u32 0))
+        (append
+          (eval-filter-leaf-stmts "__fr_acc" args-e (c/c-u32 0) row-e)
+          (list
+            (p/c-for "__fr_p" 'u32 (c/c-u32 1) (c/c-v32 "__fr_np") (c/c-u32 1)
+              (append
+                (eval-filter-leaf-stmts "__fr_cur" args-e (c/c-v32 "__fr_p") row-e)
+                (c/c-k3-combine-stmts "__fr_acc" (c/c-v32 "__fr_cur") (c/c-v32 "__fr_cm"))))
+            (p/c-set dst-bool 'bool (p/c-cmp 'eq 'u32 (c/c-v32 "__fr_acc") (c/c-u32 1)))))
+        nil)))
+
+  ;; Emits 16-chunk ascending order-preserving tile scatter into out_idx starting at base-out-var.
+  (def- filter-tile-scatter-stmts ((args-e any) (n-rows-e any) (tile-base-e any) (base-out-var str)
+                                    (out-idx-e any) (swcnt-e any) (swoff-e any)) -> (list any)
+    (list
+      (p/c-for "__sc_ch" 'u32 (c/c-u32 0) (c/c-u32 4096) (c/c-u32 256)
+        (append
+          (list
+            (p/c-let "__sc_r" 'u64
+              (p/c-binop 'u64 'add tile-base-e (p/c-cast 'u64 'u32 (p/c-binop 'u32 'add (c/c-v32 "__sc_ch") (c/c-v32 "tid")))))
+            (p/c-let "__sc_kp" 'bool (p/c-lit 'bool nil))
+            (p/c-if (p/c-cmp 'lt 'u64 (c/c-v64 "__sc_r") n-rows-e)
+              (append
+                (eval-filter-row-stmts "__sc_ev" args-e (c/c-v64 "__sc_r"))
+                (list (p/c-set "__sc_kp" 'bool (c/c-vb "__sc_ev"))))
+              nil)
+            (p/c-let "__sc_m" 'u32 (c/c-ballot (c/c-vb "__sc_kp")))
+            (p/c-let "__sc_lt" 'u32 (p/c-binop 'u32 'sub (p/c-binop 'u32 'shl (c/c-u32 1) (c/c-v32 "lane")) (c/c-u32 1)))
+            (p/c-let "__sc_rk" 'u32 (p/c-popc (p/c-binop 'u32 'bit-and (c/c-v32 "__sc_m") (c/c-v32 "__sc_lt"))))
+            (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+              (list (p/c-st 'shared 'u32 (p/c-binop 'u32 'add swcnt-e (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2)))
+                      (p/c-popc (c/c-v32 "__sc_m"))))
+              nil)
+            (p/c-sync 0)
+            (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+              (list
+                (p/c-let "__sc_run" 'u32 (c/c-u32 0))
+                (p/c-for "__sc_w" 'u32 (c/c-u32 0) (c/c-u32 8) (c/c-u32 1)
+                  (list
+                    (p/c-let "__sc_wo" 'u32 (p/c-binop 'u32 'shl (c/c-v32 "__sc_w") (c/c-u32 2)))
+                    (p/c-st 'shared 'u32 (p/c-binop 'u32 'add swoff-e (c/c-v32 "__sc_wo")) (c/c-v32 "__sc_run"))
+                    (p/c-set "__sc_run" 'u32
+                      (p/c-binop 'u32 'add (c/c-v32 "__sc_run") (p/c-ld 'u32 'shared (p/c-binop 'u32 'add swcnt-e (c/c-v32 "__sc_wo"))))))))
+              nil)
+            (p/c-sync 0)
+            (p/c-if (c/c-vb "__sc_kp")
+              (list
+                (p/c-let "__sc_wo" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add swoff-e (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2)))))
+                (p/c-let "__sc_dst" 'u64
+                  (p/c-binop 'u64 'add (c/c-v64 base-out-var)
+                    (p/c-cast 'u64 'u32 (p/c-binop 'u32 'add (c/c-v32 "__sc_wo") (c/c-v32 "__sc_rk")))))
+                (p/c-st 'global 'u32 (p/c-ptr-add out-idx-e (p/c-binop 'u64 'shl (c/c-v64 "__sc_dst") (c/c-u32 2)))
+                  (p/c-cast 'u32 'u64 (c/c-v64 "__sc_r"))))
+              nil)
+            (p/c-let "__sc_ct" 'u64
+              (p/c-cast 'u64 'u32
+                (p/c-binop 'u32 'add (p/c-ld 'u32 'shared (p/c-binop 'u32 'add swoff-e (c/c-u32 28)))
+                           (p/c-ld 'u32 'shared (p/c-binop 'u32 'add swcnt-e (c/c-u32 28))))))
+            (p/c-sync 0)
+            (p/c-set base-out-var 'u64 (p/c-binop 'u64 'add (c/c-v64 base-out-var) (c/c-v64 "__sc_ct"))))
+          nil))))
+
+  ;; Kernel 1: dw_wave_scan_local_kernel (dw_par_scan.cuh).
+  (def- k-wave-scan-local () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_wave_scan_local_kernel"
+      (list (p/cparam-ptr "in_arr") (p/cparam-ptr "out_arr") (p/cparam-scalar "base" 'u64)
+            (p/cparam-scalar "n" 'u64) (p/cparam-scalar "mode" 'u32) (p/cparam-ptr "blk_sums")
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil (list (p/csmem-static "s_buf" 8 2048))
+      (append
+        (list
+          (c/c-early-exit "early_exit_warmup")
+          (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+          (p/c-let "bid" 'u32 (p/c-coord 'bid-x))
+          (p/c-let "idx" 'u64
+            (p/c-binop 'u64 'add (c/c-v64 "base")
+              (p/c-binop 'u64 'add (p/c-idx-u64 (c/c-v32 "bid") 256) (p/c-cast 'u64 'u32 (c/c-v32 "tid")))))
+          (p/c-let "v" 'u64 (c/c-u64 0))
+          (p/c-if (p/c-cmp 'lt 'u64 (c/c-v64 "idx") (c/c-v64 "n"))
+            (list
+              (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "mode") (c/c-u32 0))
+                (list (p/c-set "v" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "in_arr") (p/c-binop 'u64 'shl (c/c-v64 "idx") (c/c-u32 3))))))
+                (list (p/c-set "v" 'u64 (p/c-cast 'u64 'u32 (p/c-ld 'u32 'global (p/c-ptr-add (c/c-v64 "in_arr") (p/c-binop 'u64 'shl (c/c-v64 "idx") (c/c-u32 2)))))))))
+            nil))
+        (append
+          (c/c-blk-excl-scan-256-stmts (p/c-smem-base "s_buf") (c/c-v32 "tid") (c/c-v64 "v") "ex" "tot")
+          (list
+            (p/c-if (p/c-cmp 'lt 'u64 (c/c-v64 "idx") (c/c-v64 "n"))
+              (list
+                (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "mode") (c/c-u32 1))
+                  (list (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "out_arr") (p/c-binop 'u64 'shl (c/c-v64 "idx") (c/c-u32 2)))
+                          (p/c-cast 'u32 'u64 (c/c-v64 "ex"))))
+                  (list (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "out_arr") (p/c-binop 'u64 'shl (c/c-v64 "idx") (c/c-u32 3)))
+                          (c/c-v64 "ex")))))
+              nil)
+            (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+              (list (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "blk_sums") (p/c-idx-u64 (c/c-v32 "bid") 8)) (c/c-v64 "tot")))
+              nil))))))
+
+  ;; Kernel 2: dw_wave_scan_blks_kernel (dw_par_scan.cuh).
+  (def- k-wave-scan-blks () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_wave_scan_blks_kernel"
+      (list (p/cparam-ptr "blk_sums") (p/cparam-scalar "n_blks" 'u32) (p/cparam-ptr "carry")
+            (p/cparam-ptr "final_tot_opt") (p/cparam-scalar "is_last_wave" 'u32)
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil (list (p/csmem-static "s_buf" 8 2048) (p/csmem-static "s_c0" 8 8))
+      (append
+        (list
+          (c/c-early-exit "early_exit_warmup")
+          (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+          (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+            (list (p/c-st 'shared 'u64 (p/c-smem-base "s_c0") (p/c-ld 'u64 'global (c/c-v64 "carry"))))
+            nil)
+          (p/c-let "v" 'u64 (c/c-u64 0))
+          (p/c-if (p/c-cmp 'lt 'u32 (c/c-v32 "tid") (c/c-v32 "n_blks"))
+            (list (p/c-set "v" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "blk_sums") (p/c-idx-u64 (c/c-v32 "tid") 8)))))
+            nil))
+        (append
+          (c/c-blk-excl-scan-256-stmts (p/c-smem-base "s_buf") (c/c-v32 "tid") (c/c-v64 "v") "ex" "tot")
+          (list
+            (p/c-let "c0" 'u64 (p/c-ld 'u64 'shared (p/c-smem-base "s_c0")))
+            (p/c-if (p/c-cmp 'lt 'u32 (c/c-v32 "tid") (c/c-v32 "n_blks"))
+              (list (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "blk_sums") (p/c-idx-u64 (c/c-v32 "tid") 8))
+                      (p/c-binop 'u64 'add (c/c-v64 "c0") (c/c-v64 "ex"))))
+              nil)
+            (p/c-sync 0)
+            (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+              (list
+                (p/c-let "nc" 'u64 (p/c-binop 'u64 'add (c/c-v64 "c0") (c/c-v64 "tot")))
+                (p/c-st 'global 'u64 (c/c-v64 "carry") (c/c-v64 "nc"))
+                (p/c-if (p/c-binop 'bool 'bit-and (p/c-cmp 'ne 'u32 (c/c-v32 "is_last_wave") (c/c-u32 0))
+                                  (p/c-cmp 'ne 'u64 (c/c-v64 "final_tot_opt") (c/c-u64 0)))
+                  (list (p/c-st 'global 'u64 (c/c-v64 "final_tot_opt") (c/c-v64 "nc")))
+                  nil))
+              nil))))))
+
+  ;; Kernel 3: dw_wave_scan_add_kernel (dw_par_scan.cuh).
+  (def- k-wave-scan-add () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_wave_scan_add_kernel"
+      (list (p/cparam-ptr "out_arr") (p/cparam-ptr "out2_opt") (p/cparam-scalar "base" 'u64)
+            (p/cparam-scalar "n" 'u64) (p/cparam-scalar "mode" 'u32) (p/cparam-ptr "blk_sums")
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil nil
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "bid" 'u32 (p/c-coord 'bid-x))
+        (p/c-let "idx" 'u64
+          (p/c-binop 'u64 'add (c/c-v64 "base")
+            (p/c-binop 'u64 'add (p/c-idx-u64 (c/c-v32 "bid") 256) (p/c-cast 'u64 'u32 (p/c-coord 'tid-x)))))
+        (p/c-if (p/c-cmp 'ge 'u64 (c/c-v64 "idx") (c/c-v64 "n")) (list (p/c-return)) nil)
+        (p/c-let "addv" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "blk_sums") (p/c-idx-u64 (c/c-v32 "bid") 8))))
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "mode") (c/c-u32 1))
+          (list
+            (p/c-let "a4" 'u64 (p/c-binop 'u64 'shl (c/c-v64 "idx") (c/c-u32 2)))
+            (p/c-let "val" 'u32
+              (p/c-binop 'u32 'add (p/c-ld 'u32 'global (p/c-ptr-add (c/c-v64 "out_arr") (c/c-v64 "a4")))
+                         (p/c-cast 'u32 'u64 (c/c-v64 "addv"))))
+            (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "out_arr") (c/c-v64 "a4")) (c/c-v32 "val"))
+            (p/c-if (p/c-cmp 'ne 'u64 (c/c-v64 "out2_opt") (c/c-u64 0))
+              (list (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "out2_opt") (c/c-v64 "a4")) (c/c-v32 "val")))
+              nil))
+          (list
+            (p/c-let "p8" 'u64 (p/c-ptr-add (c/c-v64 "out_arr") (p/c-binop 'u64 'shl (c/c-v64 "idx") (c/c-u32 3))))
+            (p/c-st 'global 'u64 (c/c-v64 "p8") (p/c-binop 'u64 'add (p/c-ld 'u64 'global (c/c-v64 "p8")) (c/c-v64 "addv"))))))))
+
+  ;; Kernel 4: dw_scan_cap_check_kernel (dw_par_scan.cuh).
+  (def- k-scan-cap-check () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_scan_cap_check_kernel"
+      (list (p/cparam-ptr "total_ptr") (p/cparam-scalar "out_cap" 'u64) (p/cparam-ptr "ctrl")
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      32 nil nil
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-if (p/c-binop 'bool 'bit-and (p/c-cmp 'eq 'u32 (p/c-coord 'bid-x) (c/c-u32 0))
+                          (p/c-cmp 'eq 'u32 (p/c-coord 'tid-x) (c/c-u32 0)))
+          (list
+            (p/c-let "tot" 'u64 (p/c-ld 'u64 'global (c/c-v64 "total_ptr")))
+            (p/c-if (p/c-cmp 'gt 'u64 (c/c-v64 "tot") (c/c-v64 "out_cap"))
+              (list
+                (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "ctrl") (c/c-u64 8)) (c/c-v64 "tot"))
+                (c/c-err-first (c/c-v64 "ctrl") 6))
+              nil))
+          nil))))
+
+  ;; Kernel 5: dw_filter_count_kernel (dw_scan_filter.cuh).
+  (def- k-filter-count () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_filter_count_kernel"
+      (list (p/cparam-ptr "args") (p/cparam-scalar "n_rows" 'u64) (p/cparam-ptr "tile_agg")
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil (list (p/csmem-static "s_warp" 4 32))
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "bid" 'u32 (p/c-coord 'bid-x))
+        (p/c-let "warp" 'u32 (p/c-binop 'u32 'shr (c/c-v32 "tid") (c/c-u32 5)))
+        (p/c-let "lane" 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "tid") (c/c-u32 31)))
+        (p/c-let "tbase" 'u64 (p/c-idx-u64 (c/c-v32 "bid") 4096))
+        (p/c-let "lcnt" 'u32 (c/c-u32 0))
+        (p/c-for "off" 'u32 (c/c-v32 "tid") (c/c-u32 4096) (c/c-u32 256)
+          (list
+            (p/c-let "r" 'u64 (p/c-binop 'u64 'add (c/c-v64 "tbase") (p/c-cast 'u64 'u32 (c/c-v32 "off"))))
+            (p/c-let "kp" 'bool (p/c-lit 'bool nil))
+            (p/c-if (p/c-cmp 'lt 'u64 (c/c-v64 "r") (c/c-v64 "n_rows"))
+              (append (eval-filter-row-stmts "ev" (c/c-v64 "args") (c/c-v64 "r"))
+                      (list (p/c-set "kp" 'bool (c/c-vb "ev"))))
+              nil)
+            (p/c-let "bm" 'u32 (c/c-ballot (c/c-vb "kp")))
+            (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+              (list (p/c-set "lcnt" 'u32 (p/c-binop 'u32 'add (c/c-v32 "lcnt") (p/c-popc (c/c-v32 "bm")))))
+              nil)))
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+          (list (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (p/c-smem-base "s_warp") (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2)))
+                  (c/c-v32 "lcnt")))
+          nil)
+        (p/c-sync 0)
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+          (list
+            (p/c-let "tot" 'u64 (c/c-u64 0))
+            (p/c-for "w" 'u32 (c/c-u32 0) (c/c-u32 8) (c/c-u32 1)
+              (list (p/c-set "tot" 'u64
+                      (p/c-binop 'u64 'add (c/c-v64 "tot")
+                        (p/c-cast 'u64 'u32 (p/c-ld 'u32 'shared
+                          (p/c-binop 'u32 'add (p/c-smem-base "s_warp") (p/c-binop 'u32 'shl (c/c-v32 "w") (c/c-u32 2)))))))))
+            (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "tile_agg") (p/c-idx-u64 (c/c-v32 "bid") 8)) (c/c-v64 "tot")))
+          nil))))
+
+  ;; Kernel 6: dw_filter_scatter_kernel (dw_scan_filter.cuh).
+  (def- k-filter-scatter () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_filter_scatter_kernel"
+      (list (p/cparam-ptr "args") (p/cparam-scalar "n_rows" 'u64) (p/cparam-ptr "tile_pref")
+            (p/cparam-ptr "out_idx") (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil (list (p/csmem-static "s_wcnt" 4 32) (p/csmem-static "s_woff" 4 32))
+      (append
+        (list
+          (c/c-early-exit "early_exit_warmup")
+          (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+          (p/c-let "bid" 'u32 (p/c-coord 'bid-x))
+          (p/c-let "warp" 'u32 (p/c-binop 'u32 'shr (c/c-v32 "tid") (c/c-u32 5)))
+          (p/c-let "lane" 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "tid") (c/c-u32 31)))
+          (p/c-let "tbase" 'u64 (p/c-idx-u64 (c/c-v32 "bid") 4096))
+          (p/c-let "bout" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "tile_pref") (p/c-idx-u64 (c/c-v32 "bid") 8)))))
+        (filter-tile-scatter-stmts (c/c-v64 "args") (c/c-v64 "n_rows") (c/c-v64 "tbase") "bout"
+                                   (c/c-v64 "out_idx") (p/c-smem-base "s_wcnt") (p/c-smem-base "s_woff")))))
+
+  ;; Emits warp-0 decoupled lookback loop for dw_filter_lookback_kernel with unchanged-cur retry rule.
+  (def- lookback-warp0-stmts () -> (list any)
+    (list
+      (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "warp") (c/c-u32 0))
+        (list
+          (p/c-let "excl" 'u64 (c/c-u64 0))
+          (p/c-let "cur" 'i64 (p/c-binop 'i64 'sub (p/c-cast 'i64 'u32 (c/c-v32 "tile_id")) (c/c-i64 1)))
+          (p/c-while (p/c-cmp 'ge 'i64 (c/c-vi64 "cur") (c/c-i64 0))
+            (list
+              (p/c-let "idx" 'i64 (p/c-binop 'i64 'sub (c/c-vi64 "cur") (p/c-cast 'i64 'u32 (c/c-v32 "lane"))))
+              (p/c-let "st" 'u32 (c/c-u32 2))
+              (p/c-if (p/c-cmp 'ge 'i64 (c/c-vi64 "idx") (c/c-i64 0))
+                (list (p/c-set "st" 'u32
+                        (p/c-ld 'u32 'global-acquire
+                          (p/c-ptr-add (c/c-v64 "status") (p/c-binop 'u64 'shl (p/c-bitcast 'u64 'i64 (c/c-vi64 "idx")) (c/c-u32 2))))))
+                nil)
+              (p/c-let "invm" 'u32 (c/c-ballot (p/c-cmp 'eq 'u32 (c/c-v32 "st") (c/c-u32 0))))
+              (p/c-let "prefm" 'u32 (c/c-ballot (p/c-cmp 'eq 'u32 (c/c-v32 "st") (c/c-u32 2))))
+              (p/c-let "retry" 'bool
+                (p/c-binop 'bool 'bit-and (p/c-cmp 'ne 'u32 (c/c-v32 "invm") (c/c-u32 0))
+                  (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 (c/c-v32 "prefm") (c/c-u32 0))
+                    (p/c-cmp 'lt 'u32 (c/c-ffs-u32 (c/c-v32 "invm")) (c/c-ffs-u32 (c/c-v32 "prefm"))))))
+              (p/c-if (p/c-unop 'bool 'not (c/c-vb "retry"))
+                (list
+                  (p/c-if (p/c-cmp 'ne 'u32 (c/c-v32 "prefm") (c/c-u32 0))
+                    (append
+                      (list
+                        (p/c-let "pp" 'u32 (c/c-ffs-u32 (c/c-v32 "prefm")))
+                        (p/c-let "wv" 'u64 (c/c-u64 0))
+                        (p/c-if (p/c-cmp 'ge 'i64 (c/c-vi64 "idx") (c/c-i64 0))
+                          (list
+                            (p/c-let "i8" 'u64 (p/c-binop 'u64 'shl (p/c-bitcast 'u64 'i64 (c/c-vi64 "idx")) (c/c-u32 3)))
+                            (p/c-if (p/c-cmp 'lt 'u32 (c/c-v32 "lane") (c/c-v32 "pp"))
+                              (list (p/c-set "wv" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "agg") (c/c-v64 "i8")))))
+                              (list (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-v32 "pp"))
+                                      (list (p/c-set "wv" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "pref") (c/c-v64 "i8")))))
+                                      nil))))
+                          nil))
+                      (append
+                        (c/c-warp-sum-u64-stmts "wv")
+                        (list
+                          (p/c-set "excl" 'u64 (p/c-binop 'u64 'add (c/c-v64 "excl") (c/c-v64 "wv")))
+                          (p/c-set "cur" 'i64 (c/c-i64 -1)))))
+                    (append
+                      (list
+                        (p/c-let "wv2" 'u64 (c/c-u64 0))
+                        (p/c-if (p/c-cmp 'ge 'i64 (c/c-vi64 "idx") (c/c-i64 0))
+                          (list (p/c-set "wv2" 'u64
+                                  (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "agg") (p/c-binop 'u64 'shl (p/c-bitcast 'u64 'i64 (c/c-vi64 "idx")) (c/c-u32 3))))))
+                          nil))
+                      (append
+                        (c/c-warp-sum-u64-stmts "wv2")
+                        (list
+                          (p/c-set "excl" 'u64 (p/c-binop 'u64 'add (c/c-v64 "excl") (c/c-v64 "wv2")))
+                          (p/c-set "cur" 'i64 (p/c-binop 'i64 'sub (c/c-vi64 "cur") (c/c-i64 32))))))))
+                nil)))
+          (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+            (list
+              (p/c-st 'shared 'u64 (p/c-smem-base "s_excl") (c/c-v64 "excl"))
+              (p/c-let "ag" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "agg") (p/c-idx-u64 (c/c-v32 "tile_id") 8))))
+              (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "pref") (p/c-idx-u64 (c/c-v32 "tile_id") 8))
+                (p/c-binop 'u64 'add (c/c-v64 "excl") (c/c-v64 "ag")))
+              (p/c-fence 'acq-rel 'gpu)
+              (p/c-st 'global-relaxed 'u32 (p/c-ptr-add (c/c-v64 "status") (p/c-idx-u64 (c/c-v32 "tile_id") 4)) (c/c-u32 2)))
+            nil))
+        nil)))
+
+  ;; Kernel 7: dw_filter_lookback_kernel (dw_scan_filter.cuh).
+  (def- k-filter-lookback () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_filter_lookback_kernel"
+      (list (p/cparam-ptr "args") (p/cparam-scalar "n_rows" 'u64) (p/cparam-scalar "num_tiles" 'u32)
+            (p/cparam-ptr "ctrl") (p/cparam-ptr "status") (p/cparam-ptr "agg")
+            (p/cparam-ptr "pref") (p/cparam-ptr "out_idx") (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil
+      (list (p/csmem-static "s_tid" 4 4) (p/csmem-static "s_wcnt" 4 32)
+            (p/csmem-static "s_woff" 4 32) (p/csmem-static "s_excl" 8 8))
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "warp" 'u32 (p/c-binop 'u32 'shr (c/c-v32 "tid") (c/c-u32 5)))
+        (p/c-let "lane" 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "tid") (c/c-u32 31)))
+        (p/c-let "go" 'bool (p/c-lit 'bool t))
+        (p/c-while (c/c-vb "go")
+          (append
+            (list
+              (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+                (list
+                  (p/c-let "tk" 'u32 (c/c-u32 0))
+                  (p/c-atom "tk" 'global 'add 'u32 (c/c-v64 "ctrl") (c/c-u32 1))
+                  (p/c-st 'shared 'u32 (p/c-smem-base "s_tid") (c/c-v32 "tk")))
+                nil)
+              (p/c-sync 0)
+              (p/c-let "tile_id" 'u32 (p/c-ld 'u32 'shared (p/c-smem-base "s_tid"))))
+            (list
+              (p/c-if (p/c-cmp 'ge 'u32 (c/c-v32 "tile_id") (c/c-v32 "num_tiles"))
+                (list (p/c-set "go" 'bool (p/c-lit 'bool nil)))
+                (append
+                  (list
+                    (p/c-let "tbase" 'u64 (p/c-idx-u64 (c/c-v32 "tile_id") 4096))
+                    (p/c-let "lcnt" 'u32 (c/c-u32 0))
+                    (p/c-for "off" 'u32 (c/c-v32 "tid") (c/c-u32 4096) (c/c-u32 256)
+                      (list
+                        (p/c-let "r" 'u64 (p/c-binop 'u64 'add (c/c-v64 "tbase") (p/c-cast 'u64 'u32 (c/c-v32 "off"))))
+                        (p/c-let "kp" 'bool (p/c-lit 'bool nil))
+                        (p/c-if (p/c-cmp 'lt 'u64 (c/c-v64 "r") (c/c-v64 "n_rows"))
+                          (append (eval-filter-row-stmts "ev" (c/c-v64 "args") (c/c-v64 "r"))
+                                  (list (p/c-set "kp" 'bool (c/c-vb "ev"))))
+                          nil)
+                        (p/c-let "bm" 'u32 (c/c-ballot (c/c-vb "kp")))
+                        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+                          (list (p/c-set "lcnt" 'u32 (p/c-binop 'u32 'add (c/c-v32 "lcnt") (p/c-popc (c/c-v32 "bm")))))
+                          nil)))
+                    (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+                      (list (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (p/c-smem-base "s_wcnt") (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2)))
+                              (c/c-v32 "lcnt")))
+                      nil)
+                    (p/c-sync 0)
+                    (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+                      (list
+                        (p/c-let "tot" 'u64 (c/c-u64 0))
+                        (p/c-for "w" 'u32 (c/c-u32 0) (c/c-u32 8) (c/c-u32 1)
+                          (list (p/c-set "tot" 'u64
+                                  (p/c-binop 'u64 'add (c/c-v64 "tot")
+                                    (p/c-cast 'u64 'u32 (p/c-ld 'u32 'shared
+                                      (p/c-binop 'u32 'add (p/c-smem-base "s_wcnt") (p/c-binop 'u32 'shl (c/c-v32 "w") (c/c-u32 2)))))))))
+                        (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "agg") (p/c-idx-u64 (c/c-v32 "tile_id") 8)) (c/c-v64 "tot"))
+                        (p/c-fence 'acq-rel 'gpu)
+                        (p/c-st 'global-relaxed 'u32 (p/c-ptr-add (c/c-v64 "status") (p/c-idx-u64 (c/c-v32 "tile_id") 4)) (c/c-u32 1)))
+                      nil))
+                  (append
+                    (lookback-warp0-stmts)
+                    (append
+                      (list
+                        (p/c-sync 0)
+                        (p/c-let "bout" 'u64 (p/c-ld 'u64 'shared (p/c-smem-base "s_excl"))))
+                      (filter-tile-scatter-stmts (c/c-v64 "args") (c/c-v64 "n_rows") (c/c-v64 "tbase") "bout"
+                                                 (c/c-v64 "out_idx") (p/c-smem-base "s_wcnt") (p/c-smem-base "s_woff"))))))))))))
+
+  ;; Encodes arbitrary relational sort key (U32/I32/F32/U64/I64/F64) into ascending u64 in dst.
+  (def- encode-sort-key-stmts ((dst str) (in-key-e any) (row-e any) (dt-e any) (flags-e any)) -> (list any)
+    (let ((desc-p (p/c-cmp 'ne 'u32 (p/c-binop 'u32 'bit-and flags-e (c/c-u32 4)) (c/c-u32 0)))
+          (sql-p (p/c-cmp 'ne 'u32 (p/c-binop 'u32 'bit-and flags-e (c/c-u32 1)) (c/c-u32 0))))
+      (list
+        (p/c-let dst 'u64 (c/c-u64 0))
+        (p/c-if (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 dt-e (c/c-u32 1))
+                          (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 dt-e (c/c-u32 2)) (p/c-cmp 'eq 'u32 dt-e (c/c-u32 5))))
+          (list
+            (p/c-let "__ek32" 'u32 (p/c-ld 'u32 'global (p/c-ptr-add in-key-e (p/c-binop 'u64 'shl row-e (c/c-u32 2)))))
+            (p/c-if (p/c-cmp 'eq 'u32 dt-e (c/c-u32 1))
+              (list (p/c-set "__ek32" 'u32 (p/c-binop 'u32 'bit-xor (c/c-v32 "__ek32") (c/c-u32 2147483648))))
+              (list (p/c-if (p/c-cmp 'eq 'u32 dt-e (c/c-u32 5))
+                      (list
+                        (p/c-if sql-p (c/c-canon-f32-stmts "__ek32") nil)
+                        (p/c-set "__ek32" 'u32 (c/c-enc-f32-ieee-expr (c/c-v32 "__ek32"))))
+                      nil)))
+            (p/c-set dst 'u64
+              (p/c-select 'u64 desc-p (p/c-binop 'u64 'sub (c/c-u64 4294967295) (p/c-cast 'u64 'u32 (c/c-v32 "__ek32")))
+                (p/c-cast 'u64 'u32 (c/c-v32 "__ek32")))))
+          (list
+            (p/c-let "__ek64" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add in-key-e (p/c-binop 'u64 'shl row-e (c/c-u32 3)))))
+            (p/c-if (p/c-cmp 'eq 'u32 dt-e (c/c-u32 3))
+              (list (p/c-set "__ek64" 'u64 (p/c-binop 'u64 'bit-xor (c/c-v64 "__ek64") (c/c-u64 (c/u64-sign64)))))
+              (list (p/c-if (p/c-cmp 'eq 'u32 dt-e (c/c-u32 6))
+                      (list
+                        (p/c-if sql-p (c/c-canon-f64-stmts "__ek64") nil)
+                        (p/c-set "__ek64" 'u64 (c/c-enc-f64-ieee-expr (c/c-v64 "__ek64"))))
+                      nil)))
+            (p/c-set dst 'u64 (p/c-select 'u64 desc-p (p/c-unop 'u64 'bit-not (c/c-v64 "__ek64")) (c/c-v64 "__ek64"))))))))
+
+  ;; Copies elem-bytes (4 or 8, fallback byte loop) from src[sidx] to dst[didx].
+  (def- copy-elem-stmts ((dst-e any) (didx-e any) (src-e any) (sidx-e any) (eb-e any)) -> (list any)
+    (list
+      (p/c-if (p/c-cmp 'eq 'u32 eb-e (c/c-u32 4))
+        (list (p/c-st 'global 'u32 (p/c-ptr-add dst-e (p/c-binop 'u64 'shl didx-e (c/c-u32 2)))
+                (p/c-ld 'u32 'global (p/c-ptr-add src-e (p/c-binop 'u64 'shl sidx-e (c/c-u32 2))))))
+        (list (p/c-if (p/c-cmp 'eq 'u32 eb-e (c/c-u32 8))
+                (list (p/c-st 'global 'u64 (p/c-ptr-add dst-e (p/c-binop 'u64 'shl didx-e (c/c-u32 3)))
+                        (p/c-ld 'u64 'global (p/c-ptr-add src-e (p/c-binop 'u64 'shl sidx-e (c/c-u32 3))))))
+                (list (p/c-for "__cb" 'u32 (c/c-u32 0) eb-e (c/c-u32 1)
+                        (list
+                          (p/c-let "__eb64" 'u64 (p/c-cast 'u64 'u32 eb-e))
+                          (p/c-let "__b64" 'u64 (p/c-cast 'u64 'u32 (c/c-v32 "__cb")))
+                          (p/c-st 'global 'u8 (p/c-ptr-add dst-e (p/c-binop 'u64 'add (p/c-binop 'u64 'mul didx-e (c/c-v64 "__eb64")) (c/c-v64 "__b64")))
+                            (p/c-ld 'u8 'global (p/c-ptr-add src-e (p/c-binop 'u64 'add (p/c-binop 'u64 'mul sidx-e (c/c-v64 "__eb64")) (c/c-v64 "__b64")))))))))))))
+
+  ;; Kernel 8: dw_radix_prep_nonnull_kernel (dw_radix_sort.cuh).
+  (def- k-radix-prep-nonnull () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_radix_prep_nonnull_kernel"
+      (list (p/cparam-ptr "in_key") (p/cparam-scalar "n_rows" 'u64) (p/cparam-scalar "key_dtype" 'u32)
+            (p/cparam-scalar "sort_flags" 'u32) (p/cparam-ptr "enc_keys") (p/cparam-ptr "perm_ids")
+            (p/cparam-ptr "out_n_valid") (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil nil
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "i" 'u64 (p/c-binop 'u64 'add (p/c-mul-wide 'u64 'u32 (p/c-coord 'bid-x) (p/c-coord 'bdim-x)) (p/c-cast 'u64 'u32 (p/c-coord 'tid-x))))
+        (p/c-if (p/c-cmp 'lt 'u64 (c/c-v64 "i") (c/c-v64 "n_rows"))
+          (append
+            (encode-sort-key-stmts "ek" (c/c-v64 "in_key") (c/c-v64 "i") (c/c-v32 "key_dtype") (c/c-v32 "sort_flags"))
+            (list
+              (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "enc_keys") (p/c-binop 'u64 'shl (c/c-v64 "i") (c/c-u32 3))) (c/c-v64 "ek"))
+              (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "perm_ids") (p/c-binop 'u64 'shl (c/c-v64 "i") (c/c-u32 2))) (p/c-cast 'u32 'u64 (c/c-v64 "i")))))
+          nil)
+        (p/c-if (p/c-binop 'bool 'bit-and (p/c-cmp 'eq 'u32 (p/c-coord 'bid-x) (c/c-u32 0)) (p/c-cmp 'eq 'u32 (p/c-coord 'tid-x) (c/c-u32 0)))
+          (list (p/c-st 'global 'u64 (c/c-v64 "out_n_valid") (c/c-v64 "n_rows")))
+          nil))))
+
+  ;; Kernel 9: dw_radix_null_count_kernel (dw_radix_sort.cuh).
+  (def- k-radix-null-count () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_radix_null_count_kernel"
+      (list (p/cparam-ptr "in_key_valid") (p/cparam-scalar "n_rows" 'u64) (p/cparam-ptr "blk_valid_cnt")
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil (list (p/csmem-static "s_w" 4 32))
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "bid" 'u32 (p/c-coord 'bid-x))
+        (p/c-let "lane" 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "tid") (c/c-u32 31)))
+        (p/c-let "warp" 'u32 (p/c-binop 'u32 'shr (c/c-v32 "tid") (c/c-u32 5)))
+        (p/c-let "i" 'u64 (p/c-binop 'u64 'add (p/c-idx-u64 (c/c-v32 "bid") 256) (p/c-cast 'u64 'u32 (c/c-v32 "tid"))))
+        (p/c-let "kv" 'bool (p/c-lit 'bool nil))
+        (p/c-if (p/c-cmp 'lt 'u64 (c/c-v64 "i") (c/c-v64 "n_rows"))
+          (list (c/c-bit-valid "bv" (c/c-v64 "in_key_valid") (c/c-v64 "i"))
+                (p/c-set "kv" 'bool (c/c-vb "bv")))
+          nil)
+        (p/c-let "bm" 'u32 (c/c-ballot (c/c-vb "kv")))
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+          (list (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (p/c-smem-base "s_w") (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2))) (p/c-popc (c/c-v32 "bm"))))
+          nil)
+        (p/c-sync 0)
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+          (list
+            (p/c-let "tot" 'u64 (c/c-u64 0))
+            (p/c-for "w" 'u32 (c/c-u32 0) (c/c-u32 8) (c/c-u32 1)
+              (list (p/c-set "tot" 'u64
+                      (p/c-binop 'u64 'add (c/c-v64 "tot")
+                        (p/c-cast 'u64 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (p/c-smem-base "s_w") (p/c-binop 'u32 'shl (c/c-v32 "w") (c/c-u32 2)))))))))
+            (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "blk_valid_cnt") (p/c-idx-u64 (c/c-v32 "bid") 8)) (c/c-v64 "tot")))
+          nil))))
+
+  ;; Kernel 10: dw_radix_null_scatter_kernel (dw_radix_sort.cuh).
+  (def- k-radix-null-scatter () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_radix_null_scatter_kernel"
+      (list (p/cparam-ptr "in_key") (p/cparam-ptr "in_key_valid") (p/cparam-ptr "in_val")
+            (p/cparam-ptr "in_val_valid") (p/cparam-scalar "n_rows" 'u64) (p/cparam-scalar "key_dtype" 'u32)
+            (p/cparam-scalar "val_bytes" 'u32) (p/cparam-scalar "has_val" 'u32) (p/cparam-scalar "sort_flags" 'u32)
+            (p/cparam-ptr "blk_valid_pref") (p/cparam-ptr "n_valid_ptr") (p/cparam-ptr "enc_keys")
+            (p/cparam-ptr "perm_ids") (p/cparam-ptr "out_key") (p/cparam-ptr "out_val")
+            (p/cparam-ptr "val_valid_bytes") (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil
+      (list (p/csmem-static "s_vcnt" 4 32) (p/csmem-static "s_voff" 4 32)
+            (p/csmem-static "s_ncnt" 4 32) (p/csmem-static "s_noff" 4 32))
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x)) (p/c-let "bid" 'u32 (p/c-coord 'bid-x))
+        (p/c-let "warp" 'u32 (p/c-binop 'u32 'shr (c/c-v32 "tid") (c/c-u32 5)))
+        (p/c-let "lane" 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "tid") (c/c-u32 31)))
+        (p/c-let "bbase" 'u64 (p/c-idx-u64 (c/c-v32 "bid") 256))
+        (p/c-let "i" 'u64 (p/c-binop 'u64 'add (c/c-v64 "bbase") (p/c-cast 'u64 'u32 (c/c-v32 "tid"))))
+        (p/c-let "inb" 'bool (p/c-cmp 'lt 'u64 (c/c-v64 "i") (c/c-v64 "n_rows")))
+        (p/c-let "kv" 'bool (p/c-lit 'bool nil))
+        (p/c-if (c/c-vb "inb")
+          (list (c/c-bit-valid "bv" (c/c-v64 "in_key_valid") (c/c-v64 "i")) (p/c-set "kv" 'bool (c/c-vb "bv")))
+          nil)
+        (p/c-let "kn" 'bool (p/c-binop 'bool 'bit-and (c/c-vb "inb") (p/c-unop 'bool 'not (c/c-vb "kv"))))
+        (p/c-let "mv" 'u32 (c/c-ballot (c/c-vb "kv"))) (p/c-let "mn" 'u32 (c/c-ballot (c/c-vb "kn")))
+        (p/c-let "ltm" 'u32 (p/c-binop 'u32 'sub (p/c-binop 'u32 'shl (c/c-u32 1) (c/c-v32 "lane")) (c/c-u32 1)))
+        (p/c-let "vr" 'u32 (p/c-popc (p/c-binop 'u32 'bit-and (c/c-v32 "mv") (c/c-v32 "ltm"))))
+        (p/c-let "nr" 'u32 (p/c-popc (p/c-binop 'u32 'bit-and (c/c-v32 "mn") (c/c-v32 "ltm"))))
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+          (list
+            (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (p/c-smem-base "s_vcnt") (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2))) (p/c-popc (c/c-v32 "mv")))
+            (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (p/c-smem-base "s_ncnt") (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2))) (p/c-popc (c/c-v32 "mn"))))
+          nil)
+        (p/c-sync 0)
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+          (list
+            (p/c-let "rv" 'u32 (c/c-u32 0)) (p/c-let "rn" 'u32 (c/c-u32 0))
+            (p/c-for "w" 'u32 (c/c-u32 0) (c/c-u32 8) (c/c-u32 1)
+              (list
+                (p/c-let "wo" 'u32 (p/c-binop 'u32 'shl (c/c-v32 "w") (c/c-u32 2)))
+                (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (p/c-smem-base "s_voff") (c/c-v32 "wo")) (c/c-v32 "rv"))
+                (p/c-set "rv" 'u32 (p/c-binop 'u32 'add (c/c-v32 "rv") (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (p/c-smem-base "s_vcnt") (c/c-v32 "wo")))))
+                (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (p/c-smem-base "s_noff") (c/c-v32 "wo")) (c/c-v32 "rn"))
+                (p/c-set "rn" 'u32 (p/c-binop 'u32 'add (c/c-v32 "rn") (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (p/c-smem-base "s_ncnt") (c/c-v32 "wo"))))))))
+          nil)
+        (p/c-sync 0)
+        (p/c-if (p/c-unop 'bool 'not (c/c-vb "inb")) (list (p/c-return)) nil)
+        (p/c-let "vbase" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "blk_valid_pref") (p/c-idx-u64 (c/c-v32 "bid") 8))))
+        (p/c-if (c/c-vb "kv")
+          (append
+            (list
+              (p/c-let "vo" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (p/c-smem-base "s_voff") (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2)))))
+              (p/c-let "vi" 'u64 (p/c-binop 'u64 'add (c/c-v64 "vbase") (p/c-cast 'u64 'u32 (p/c-binop 'u32 'add (c/c-v32 "vo") (c/c-v32 "vr"))))))
+            (append
+              (encode-sort-key-stmts "ek" (c/c-v64 "in_key") (c/c-v64 "i") (c/c-v32 "key_dtype") (c/c-v32 "sort_flags"))
+              (list
+                (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "enc_keys") (p/c-binop 'u64 'shl (c/c-v64 "vi") (c/c-u32 3))) (c/c-v64 "ek"))
+                (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "perm_ids") (p/c-binop 'u64 'shl (c/c-v64 "vi") (c/c-u32 2))) (p/c-cast 'u32 'u64 (c/c-v64 "i"))))))
+          (append
+            (list
+              (p/c-let "nbase" 'u64 (p/c-binop 'u64 'sub (c/c-v64 "bbase") (c/c-v64 "vbase")))
+              (p/c-let "ndst" 'u64 (p/c-select 'u64 (p/c-cmp 'ne 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "sort_flags") (c/c-u32 8)) (c/c-u32 0))
+                                     (c/c-u64 0) (p/c-ld 'u64 'global (c/c-v64 "n_valid_ptr"))))
+              (p/c-let "no" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (p/c-smem-base "s_noff") (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2)))))
+              (p/c-let "dst" 'u64 (p/c-binop 'u64 'add (c/c-v64 "ndst") (p/c-binop 'u64 'add (c/c-v64 "nbase") (p/c-cast 'u64 'u32 (p/c-binop 'u32 'add (c/c-v32 "no") (c/c-v32 "nr"))))))
+              (p/c-let "kb" 'u32 (p/c-select 'u32 (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 (c/c-v32 "key_dtype") (c/c-u32 3))
+                                                    (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 (c/c-v32 "key_dtype") (c/c-u32 4)) (p/c-cmp 'eq 'u32 (c/c-v32 "key_dtype") (c/c-u32 6))))
+                                   (c/c-u32 8) (c/c-u32 4))))
+            (append
+              (copy-elem-stmts (c/c-v64 "out_key") (c/c-v64 "dst") (c/c-v64 "in_key") (c/c-v64 "i") (c/c-v32 "kb"))
+              (list
+                (p/c-if (p/c-cmp 'ne 'u32 (c/c-v32 "has_val") (c/c-u32 0))
+                  (append
+                    (copy-elem-stmts (c/c-v64 "out_val") (c/c-v64 "dst") (c/c-v64 "in_val") (c/c-v64 "i") (c/c-v32 "val_bytes"))
+                    (list
+                      (p/c-if (p/c-cmp 'ne 'u64 (c/c-v64 "in_val_valid") (c/c-u64 0))
+                        (list
+                          (c/c-bit-valid "vv" (c/c-v64 "in_val_valid") (c/c-v64 "i"))
+                          (p/c-st 'global 'u8 (p/c-ptr-add (c/c-v64 "val_valid_bytes") (c/c-v64 "dst"))
+                            (p/c-cast 'u8 'u32 (p/c-select 'u32 (c/c-vb "vv") (c/c-u32 1) (c/c-u32 0)))))
+                        nil)))
+                  nil))))))))
+
+  ;; Kernel 11: dw_radix_write_valid_words_kernel (dw_radix_sort.cuh).
+  (def- k-radix-write-valid-words () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_radix_write_valid_words_kernel"
+      (list (p/cparam-scalar "n_rows" 'u64) (p/cparam-ptr "n_valid_ptr") (p/cparam-scalar "sort_flags" 'u32)
+            (p/cparam-ptr "out_key_valid") (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil nil
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "w" 'u64 (p/c-binop 'u64 'add (p/c-mul-wide 'u64 'u32 (p/c-coord 'bid-x) (p/c-coord 'bdim-x)) (p/c-cast 'u64 'u32 (p/c-coord 'tid-x))))
+        (p/c-let "nw" 'u64 (p/c-binop 'u64 'shr (p/c-binop 'u64 'add (c/c-v64 "n_rows") (c/c-u64 31)) (c/c-u32 5)))
+        (p/c-if (p/c-cmp 'ge 'u64 (c/c-v64 "w") (c/c-v64 "nw")) (list (p/c-return)) nil)
+        (p/c-let "nv" 'u64 (p/c-ld 'u64 'global (c/c-v64 "n_valid_ptr")))
+        (p/c-let "vlo" 'u64 (p/c-select 'u64 (p/c-cmp 'ne 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "sort_flags") (c/c-u32 8)) (c/c-u32 0))
+                              (p/c-binop 'u64 'sub (c/c-v64 "n_rows") (c/c-v64 "nv")) (c/c-u64 0)))
+        (p/c-let "vhi" 'u64 (p/c-binop 'u64 'add (c/c-v64 "vlo") (c/c-v64 "nv")))
+        (p/c-let "mask" 'u32 (c/c-u32 0))
+        (p/c-for "b" 'u32 (c/c-u32 0) (c/c-u32 32) (c/c-u32 1)
+          (list
+            (p/c-let "r" 'u64 (p/c-binop 'u64 'add (p/c-binop 'u64 'shl (c/c-v64 "w") (c/c-u32 5)) (p/c-cast 'u64 'u32 (c/c-v32 "b"))))
+            (p/c-if (p/c-binop 'bool 'bit-and (p/c-cmp 'lt 'u64 (c/c-v64 "r") (c/c-v64 "n_rows"))
+                      (p/c-binop 'bool 'bit-and (p/c-cmp 'ge 'u64 (c/c-v64 "r") (c/c-v64 "vlo")) (p/c-cmp 'lt 'u64 (c/c-v64 "r") (c/c-v64 "vhi"))))
+              (list (p/c-set "mask" 'u32 (p/c-binop 'u32 'bit-or (c/c-v32 "mask") (p/c-binop 'u32 'shl (c/c-u32 1) (c/c-v32 "b")))))
+              nil)))
+        (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "out_key_valid") (p/c-binop 'u64 'shl (c/c-v64 "w") (c/c-u32 2))) (c/c-v32 "mask")))))
+
+  ;; Kernel 12: dw_radix_tile_hist_8b_kernel (dw_radix_sort.cuh).
+  (def- k-radix-tile-hist-8b () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_radix_tile_hist_8b_kernel"
+      (list (p/cparam-ptr "keys") (p/cparam-scalar "n_valid" 'u64) (p/cparam-scalar "shift" 'u32)
+            (p/cparam-ptr "tile_hist") (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil (list (p/csmem-static "s_hist" 4 1024))
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x)) (p/c-let "bid" 'u32 (p/c-coord 'bid-x))
+        (p/c-let "shb" 'u32 (p/c-smem-base "s_hist"))
+        (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (c/c-v32 "shb") (p/c-binop 'u32 'shl (c/c-v32 "tid") (c/c-u32 2))) (c/c-u32 0))
+        (p/c-sync 0)
+        (p/c-let "base" 'u64 (p/c-idx-u64 (c/c-v32 "bid") 4096))
+        (p/c-for "off" 'u32 (c/c-v32 "tid") (c/c-u32 4096) (c/c-u32 256)
+          (list
+            (p/c-let "idx" 'u64 (p/c-binop 'u64 'add (c/c-v64 "base") (p/c-cast 'u64 'u32 (c/c-v32 "off"))))
+            (p/c-if (p/c-cmp 'lt 'u64 (c/c-v64 "idx") (c/c-v64 "n_valid"))
+              (list
+                (p/c-let "k" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "keys") (p/c-binop 'u64 'shl (c/c-v64 "idx") (c/c-u32 3)))))
+                (p/c-let "d" 'u32 (p/c-binop 'u32 'bit-and (p/c-cast 'u32 'u64 (p/c-binop 'u64 'shr (c/c-v64 "k") (c/c-v32 "shift"))) (c/c-u32 255)))
+                (p/c-atom "" 'shared 'add 'u32 (p/c-binop 'u32 'add (c/c-v32 "shb") (p/c-binop 'u32 'shl (c/c-v32 "d") (c/c-u32 2))) (c/c-u32 1)))
+              nil)))
+        (p/c-sync 0)
+        (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "tile_hist") (p/c-binop 'u64 'shl (p/c-binop 'u64 'add (p/c-idx-u64 (c/c-v32 "bid") 256) (p/c-cast 'u64 'u32 (c/c-v32 "tid"))) (c/c-u32 2)))
+          (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (c/c-v32 "shb") (p/c-binop 'u32 'shl (c/c-v32 "tid") (c/c-u32 2))))))))
+
+  ;; Kernel 13: dw_radix_scan_8b_kernel (dw_radix_sort.cuh).
+  (def- k-radix-scan-8b () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_radix_scan_8b_kernel"
+      (list (p/cparam-ptr "tile_hist") (p/cparam-ptr "tile_bin_off") (p/cparam-scalar "num_tiles" 'u32)
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil (list (p/csmem-static "s_tot" 8 2048) (p/csmem-static "s_base" 8 2048))
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "d" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "run" 'u64 (c/c-u64 0))
+        (p/c-for "t" 'u32 (c/c-u32 0) (c/c-v32 "num_tiles") (c/c-u32 1)
+          (list
+            (p/c-let "ti" 'u64 (p/c-binop 'u64 'add (p/c-idx-u64 (c/c-v32 "t") 256) (p/c-cast 'u64 'u32 (c/c-v32 "d"))))
+            (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "tile_bin_off") (p/c-binop 'u64 'shl (c/c-v64 "ti") (c/c-u32 3))) (c/c-v64 "run"))
+            (p/c-set "run" 'u64 (p/c-binop 'u64 'add (c/c-v64 "run")
+                                  (p/c-cast 'u64 'u32 (p/c-ld 'u32 'global (p/c-ptr-add (c/c-v64 "tile_hist") (p/c-binop 'u64 'shl (c/c-v64 "ti") (c/c-u32 2)))))))))
+        (p/c-st 'shared 'u64 (p/c-binop 'u32 'add (p/c-smem-base "s_tot") (p/c-binop 'u32 'shl (c/c-v32 "d") (c/c-u32 3))) (c/c-v64 "run"))
+        (p/c-sync 0)
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "d") (c/c-u32 0))
+          (list
+            (p/c-let "g" 'u64 (c/c-u64 0))
+            (p/c-for "b" 'u32 (c/c-u32 0) (c/c-u32 256) (c/c-u32 1)
+              (list
+                (p/c-let "bo" 'u32 (p/c-binop 'u32 'shl (c/c-v32 "b") (c/c-u32 3)))
+                (p/c-st 'shared 'u64 (p/c-binop 'u32 'add (p/c-smem-base "s_base") (c/c-v32 "bo")) (c/c-v64 "g"))
+                (p/c-set "g" 'u64 (p/c-binop 'u64 'add (c/c-v64 "g") (p/c-ld 'u64 'shared (p/c-binop 'u32 'add (p/c-smem-base "s_tot") (c/c-v32 "bo"))))))))
+          nil)
+        (p/c-sync 0)
+        (p/c-let "gb" 'u64 (p/c-ld 'u64 'shared (p/c-binop 'u32 'add (p/c-smem-base "s_base") (p/c-binop 'u32 'shl (c/c-v32 "d") (c/c-u32 3)))))
+        (p/c-for "t" 'u32 (c/c-u32 0) (c/c-v32 "num_tiles") (c/c-u32 1)
+          (list
+            (p/c-let "p8" 'u64 (p/c-ptr-add (c/c-v64 "tile_bin_off")
+                                 (p/c-binop 'u64 'shl (p/c-binop 'u64 'add (p/c-idx-u64 (c/c-v32 "t") 256) (p/c-cast 'u64 'u32 (c/c-v32 "d"))) (c/c-u32 3))))
+            (p/c-st 'global 'u64 (c/c-v64 "p8") (p/c-binop 'u64 'add (p/c-ld 'u64 'global (c/c-v64 "p8")) (c/c-v64 "gb"))))))))
+
+  ;; Kernel 14: dw_radix_scatter_8b_kernel (dw_radix_sort.cuh, 100% stable WLMS via ballot bit-match!).
+  (def- k-radix-scatter-8b () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_radix_scatter_8b_kernel"
+      (list (p/cparam-ptr "in_keys") (p/cparam-ptr "in_perm") (p/cparam-ptr "out_keys")
+            (p/cparam-ptr "out_perm") (p/cparam-ptr "tile_bin_off") (p/cparam-scalar "n_valid" 'u64)
+            (p/cparam-scalar "shift" 'u32) (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil (list (p/csmem-static "s_cur" 8 2048) (p/csmem-static "s_wbin" 4 4096))
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x)) (p/c-let "bid" 'u32 (p/c-coord 'bid-x))
+        (p/c-let "warp" 'u32 (p/c-binop 'u32 'shr (c/c-v32 "tid") (c/c-u32 5)))
+        (p/c-let "lane" 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "tid") (c/c-u32 31)))
+        (p/c-let "scur" 'u32 (p/c-smem-base "s_cur")) (p/c-let "swb" 'u32 (p/c-smem-base "s_wbin"))
+        (p/c-st 'shared 'u64 (p/c-binop 'u32 'add (c/c-v32 "scur") (p/c-binop 'u32 'shl (c/c-v32 "tid") (c/c-u32 3)))
+          (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "tile_bin_off")
+            (p/c-binop 'u64 'shl (p/c-binop 'u64 'add (p/c-idx-u64 (c/c-v32 "bid") 256) (p/c-cast 'u64 'u32 (c/c-v32 "tid"))) (c/c-u32 3)))))
+        (p/c-sync 0)
+        (p/c-let "tbase" 'u64 (p/c-idx-u64 (c/c-v32 "bid") 4096))
+        (p/c-for "ch" 'u32 (c/c-u32 0) (c/c-u32 4096) (c/c-u32 256)
+          (list
+            (p/c-for "b" 'u32 (c/c-u32 0) (c/c-u32 8) (c/c-u32 1)
+              (list (p/c-st 'shared 'u16
+                      (p/c-binop 'u32 'add (c/c-v32 "swb") (p/c-binop 'u32 'shl (p/c-binop 'u32 'add (p/c-binop 'u32 'shl (c/c-v32 "b") (c/c-u32 8)) (c/c-v32 "tid")) (c/c-u32 1)))
+                      (p/c-lit 'u16 0))))
+            (p/c-sync 0)
+            (p/c-let "idx" 'u64 (p/c-binop 'u64 'add (c/c-v64 "tbase") (p/c-cast 'u64 'u32 (p/c-binop 'u32 'add (c/c-v32 "ch") (c/c-v32 "tid")))))
+            (p/c-let "act" 'bool (p/c-cmp 'lt 'u64 (c/c-v64 "idx") (c/c-v64 "n_valid")))
+            (p/c-let "k" 'u64 (c/c-u64 0)) (p/c-let "pv" 'u32 (c/c-u32 0)) (p/c-let "d" 'u32 (c/c-u32 256))
+            (p/c-if (c/c-vb "act")
+              (list
+                (p/c-set "k" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "in_keys") (p/c-binop 'u64 'shl (c/c-v64 "idx") (c/c-u32 3)))))
+                (p/c-set "pv" 'u32 (p/c-ld 'u32 'global (p/c-ptr-add (c/c-v64 "in_perm") (p/c-binop 'u64 'shl (c/c-v64 "idx") (c/c-u32 2)))))
+                (p/c-set "d" 'u32 (p/c-binop 'u32 'bit-and (p/c-cast 'u32 'u64 (p/c-binop 'u64 'shr (c/c-v64 "k") (c/c-v32 "shift"))) (c/c-u32 255))))
+              nil)
+            ;; Exact 9-bit WLMS warp match via ballot across bits 0..8 (0 spills, works on all sm_80+/sm_90a).
+            (p/c-let "mm" 'u32 (c/c-u32 4294967295))
+            (p/c-for "bi" 'u32 (c/c-u32 0) (c/c-u32 9) (c/c-u32 1)
+              (list
+                (p/c-let "bp" 'bool (p/c-cmp 'ne 'u32 (p/c-binop 'u32 'bit-and (p/c-binop 'u32 'shr (c/c-v32 "d") (c/c-v32 "bi")) (c/c-u32 1)) (c/c-u32 0)))
+                (p/c-let "bm" 'u32 (c/c-ballot (c/c-vb "bp")))
+                (p/c-set "mm" 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "mm") (p/c-select 'u32 (c/c-vb "bp") (c/c-v32 "bm") (p/c-unop 'u32 'bit-not (c/c-v32 "bm")))))))
+            (p/c-let "lrk" 'u32 (p/c-popc (p/c-binop 'u32 'bit-and (c/c-v32 "mm") (p/c-binop 'u32 'sub (p/c-binop 'u32 'shl (c/c-u32 1) (c/c-v32 "lane")) (c/c-u32 1)))))
+            (p/c-let "wcnt" 'u32 (p/c-popc (c/c-v32 "mm")))
+            (p/c-if (p/c-binop 'bool 'bit-and (c/c-vb "act") (p/c-cmp 'eq 'u32 (c/c-v32 "lrk") (c/c-u32 0)))
+              (list (p/c-st 'shared 'u16
+                      (p/c-binop 'u32 'add (c/c-v32 "swb") (p/c-binop 'u32 'shl (p/c-binop 'u32 'add (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 8)) (c/c-v32 "d")) (c/c-u32 1)))
+                      (p/c-cast 'u16 'u32 (c/c-v32 "wcnt"))))
+              nil)
+            (p/c-sync 0)
+            (p/c-let "wsum" 'u32 (c/c-u32 0))
+            (p/c-for "w" 'u32 (c/c-u32 0) (c/c-u32 8) (c/c-u32 1)
+              (list
+                (p/c-let "so" 'u32 (p/c-binop 'u32 'add (c/c-v32 "swb") (p/c-binop 'u32 'shl (p/c-binop 'u32 'add (p/c-binop 'u32 'shl (c/c-v32 "w") (c/c-u32 8)) (c/c-v32 "tid")) (c/c-u32 1))))
+                (p/c-let "cv" 'u32 (p/c-cast 'u32 'u16 (p/c-ld 'u16 'shared (c/c-v32 "so"))))
+                (p/c-st 'shared 'u16 (c/c-v32 "so") (p/c-cast 'u16 'u32 (c/c-v32 "wsum")))
+                (p/c-set "wsum" 'u32 (p/c-binop 'u32 'add (c/c-v32 "wsum") (c/c-v32 "cv")))))
+            (p/c-sync 0)
+            (p/c-if (c/c-vb "act")
+              (list
+                (p/c-let "bc" 'u64 (p/c-ld 'u64 'shared (p/c-binop 'u32 'add (c/c-v32 "scur") (p/c-binop 'u32 'shl (c/c-v32 "d") (c/c-u32 3)))))
+                (p/c-let "wo" 'u32 (p/c-cast 'u32 'u16 (p/c-ld 'u16 'shared
+                  (p/c-binop 'u32 'add (c/c-v32 "swb") (p/c-binop 'u32 'shl (p/c-binop 'u32 'add (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 8)) (c/c-v32 "d")) (c/c-u32 1))))))
+                (p/c-let "dst" 'u64 (p/c-binop 'u64 'add (c/c-v64 "bc") (p/c-cast 'u64 'u32 (p/c-binop 'u32 'add (c/c-v32 "wo") (c/c-v32 "lrk")))))
+                (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "out_keys") (p/c-binop 'u64 'shl (c/c-v64 "dst") (c/c-u32 3))) (c/c-v64 "k"))
+                (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "out_perm") (p/c-binop 'u64 'shl (c/c-v64 "dst") (c/c-u32 2))) (c/c-v32 "pv")))
+              nil)
+            (p/c-sync 0)
+            (p/c-let "co" 'u32 (p/c-binop 'u32 'add (c/c-v32 "scur") (p/c-binop 'u32 'shl (c/c-v32 "tid") (c/c-u32 3))))
+            (p/c-st 'shared 'u64 (c/c-v32 "co") (p/c-binop 'u64 'add (p/c-ld 'u64 'shared (c/c-v32 "co")) (p/c-cast 'u64 'u32 (c/c-v32 "wsum"))))
+            (p/c-sync 0))))))
+
+  ;; Kernel 15: dw_radix_final_gather_kernel (dw_radix_sort.cuh).
+  (def- k-radix-final-gather () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_radix_final_gather_kernel"
+      (list (p/cparam-ptr "in_key") (p/cparam-ptr "in_val") (p/cparam-ptr "in_val_valid")
+            (p/cparam-ptr "perm") (p/cparam-scalar "n_valid" 'u64) (p/cparam-scalar "valid_off" 'u64)
+            (p/cparam-scalar "key_dtype" 'u32) (p/cparam-scalar "val_bytes" 'u32) (p/cparam-scalar "has_val" 'u32)
+            (p/cparam-scalar "sort_flags" 'u32) (p/cparam-ptr "out_key") (p/cparam-ptr "out_val")
+            (p/cparam-ptr "val_valid_bytes") (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil nil
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "i" 'u64 (p/c-binop 'u64 'add (p/c-mul-wide 'u64 'u32 (p/c-coord 'bid-x) (p/c-coord 'bdim-x)) (p/c-cast 'u64 'u32 (p/c-coord 'tid-x))))
+        (p/c-if (p/c-cmp 'ge 'u64 (c/c-v64 "i") (c/c-v64 "n_valid")) (list (p/c-return)) nil)
+        (p/c-let "src" 'u64 (p/c-cast 'u64 'u32 (p/c-ld 'u32 'global (p/c-ptr-add (c/c-v64 "perm") (p/c-binop 'u64 'shl (c/c-v64 "i") (c/c-u32 2))))))
+        (p/c-let "dst" 'u64 (p/c-binop 'u64 'add (c/c-v64 "valid_off") (c/c-v64 "i")))
+        (p/c-let "canon" 'bool (p/c-cmp 'ne 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "sort_flags") (c/c-u32 2)) (c/c-u32 0)))
+        (p/c-if (p/c-binop 'bool 'bit-and (c/c-vb "canon") (p/c-cmp 'eq 'u32 (c/c-v32 "key_dtype") (c/c-u32 5)))
+          (append
+            (list (p/c-let "b32" 'u32 (p/c-ld 'u32 'global (p/c-ptr-add (c/c-v64 "in_key") (p/c-binop 'u64 'shl (c/c-v64 "src") (c/c-u32 2))))))
+            (append (c/c-canon-f32-stmts "b32")
+                    (list (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "out_key") (p/c-binop 'u64 'shl (c/c-v64 "dst") (c/c-u32 2))) (c/c-v32 "b32")))))
+          (list
+            (p/c-if (p/c-binop 'bool 'bit-and (c/c-vb "canon") (p/c-cmp 'eq 'u32 (c/c-v32 "key_dtype") (c/c-u32 6)))
+              (append
+                (list (p/c-let "b64" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "in_key") (p/c-binop 'u64 'shl (c/c-v64 "src") (c/c-u32 3))))))
+                (append (c/c-canon-f64-stmts "b64")
+                        (list (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "out_key") (p/c-binop 'u64 'shl (c/c-v64 "dst") (c/c-u32 3))) (c/c-v64 "b64")))))
+              (append
+                (list (p/c-let "kb" 'u32 (p/c-select 'u32 (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 (c/c-v32 "key_dtype") (c/c-u32 3))
+                                                            (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 (c/c-v32 "key_dtype") (c/c-u32 4)) (p/c-cmp 'eq 'u32 (c/c-v32 "key_dtype") (c/c-u32 6))))
+                                           (c/c-u32 8) (c/c-u32 4))))
+                (copy-elem-stmts (c/c-v64 "out_key") (c/c-v64 "dst") (c/c-v64 "in_key") (c/c-v64 "src") (c/c-v32 "kb"))))))
+        (p/c-if (p/c-cmp 'ne 'u32 (c/c-v32 "has_val") (c/c-u32 0))
+          (append
+            (copy-elem-stmts (c/c-v64 "out_val") (c/c-v64 "dst") (c/c-v64 "in_val") (c/c-v64 "src") (c/c-v32 "val_bytes"))
+            (list
+              (p/c-if (p/c-cmp 'ne 'u64 (c/c-v64 "in_val_valid") (c/c-u64 0))
+                (list
+                  (c/c-bit-valid "vv" (c/c-v64 "in_val_valid") (c/c-v64 "src"))
+                  (p/c-st 'global 'u8 (p/c-ptr-add (c/c-v64 "val_valid_bytes") (c/c-v64 "dst"))
+                    (p/c-cast 'u8 'u32 (p/c-select 'u32 (c/c-vb "vv") (c/c-u32 1) (c/c-u32 0)))))
+                nil)))
+          nil))))
+
+  ;; Kernel 16: dw_pack_valid_bytes_kernel (dw_radix_sort.cuh).
+  (def- k-pack-valid-bytes () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_pack_valid_bytes_kernel"
+      (list (p/cparam-ptr "valid_bytes") (p/cparam-ptr "out_valid_words") (p/cparam-scalar "n_rows" 'u64)
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil nil
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "w" 'u64 (p/c-binop 'u64 'add (p/c-mul-wide 'u64 'u32 (p/c-coord 'bid-x) (p/c-binop 'u32 'shr (p/c-coord 'bdim-x) (c/c-u32 5)))
+                            (p/c-cast 'u64 'u32 (p/c-binop 'u32 'shr (c/c-v32 "tid") (c/c-u32 5)))))
+        (p/c-let "lane" 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "tid") (c/c-u32 31)))
+        (p/c-let "nw" 'u64 (p/c-binop 'u64 'shr (p/c-binop 'u64 'add (c/c-v64 "n_rows") (c/c-u64 31)) (c/c-u32 5)))
+        (p/c-if (p/c-cmp 'ge 'u64 (c/c-v64 "w") (c/c-v64 "nw")) (list (p/c-return)) nil)
+        (p/c-let "r" 'u64 (p/c-binop 'u64 'add (p/c-binop 'u64 'shl (c/c-v64 "w") (c/c-u32 5)) (p/c-cast 'u64 'u32 (c/c-v32 "lane"))))
+        (p/c-let "bit" 'bool (p/c-lit 'bool nil))
+        (p/c-if (p/c-cmp 'lt 'u64 (c/c-v64 "r") (c/c-v64 "n_rows"))
+          (list (p/c-set "bit" 'bool (p/c-cmp 'ne 'u32 (p/c-cast 'u32 'u8 (p/c-ld 'u8 'global (p/c-ptr-add (c/c-v64 "valid_bytes") (c/c-v64 "r")))) (c/c-u32 0))))
+          nil)
+        (p/c-let "word" 'u32 (c/c-ballot (c/c-vb "bit")))
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+          (list (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "out_valid_words") (p/c-binop 'u64 'shl (c/c-v64 "w") (c/c-u32 2))) (c/c-v32 "word")))
+          nil))))
+
+  ;; Kernel 17: dw_filter_reset_kernel (dw_rel_fast.cuh).
+  (def- k-filter-reset () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_filter_reset_kernel"
+      (list (p/cparam-ptr "tile_ctr") (p/cparam-ptr "desc") (p/cparam-scalar "ntiles" 'u32))
+      256 nil nil
+      (list
+        (p/c-let "i" 'u32 (p/c-binop 'u32 'add (p/c-binop 'u32 'mul (p/c-coord 'bid-x) (p/c-coord 'bdim-x)) (p/c-coord 'tid-x)))
+        (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "i") (c/c-u32 0)) (list (p/c-st 'global 'u32 (c/c-v64 "tile_ctr") (c/c-u32 0))) nil)
+        (p/c-if (p/c-cmp 'le 'u32 (c/c-v32 "i") (c/c-v32 "ntiles"))
+          (list (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "desc") (p/c-idx-u64 (c/c-v32 "i") 8)) (c/c-u64 0)))
+          nil))))
+
+  ;; Kernel 18: dw_filter_fast_i32_lookback_kernel (dw_rel_fast.cuh, packed 64b lookback + int4 loads + uint4 stores).
+  (def- k-filter-fast-i32-lookback () -> p/CabiKernel
+    (p/with-minnctapersm
+      (p/make-cabikernel
+        "dw_filter_fast_i32_lookback_kernel"
+        (list (p/cparam-ptr "col") (p/cparam-scalar "n_rows" 'u64) (p/cparam-scalar "lo" 'i32)
+              (p/cparam-scalar "hi" 'i32) (p/cparam-scalar "num_tiles" 'u32) (p/cparam-ptr "tile_ctr")
+              (p/cparam-ptr "desc") (p/cparam-ptr "out_idx"))
+        256 nil
+        (list (p/csmem-static "s_tid" 4 4) (p/csmem-static "s_wcnt" 4 32)
+              (p/csmem-static "s_woff" 4 32) (p/csmem-static "s_buf" 16 16384)
+              (p/csmem-static "s_excl" 8 8))
+        (list
+          (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+          (p/c-let "warp" 'u32 (p/c-binop 'u32 'shr (c/c-v32 "tid") (c/c-u32 5)))
+          (p/c-let "lane" 'u32 (p/c-binop 'u32 'bit-and (c/c-v32 "tid") (c/c-u32 31)))
+          (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+            (list (p/c-let "tk" 'u32 (c/c-u32 0))
+                  (p/c-atom "tk" 'global 'add 'u32 (c/c-v64 "tile_ctr") (c/c-u32 1))
+                  (p/c-st 'shared 'u32 (p/c-smem-base "s_tid") (c/c-v32 "tk")))
+            nil)
+          (p/c-sync 0)
+          (p/c-let "tile_id" 'u32 (p/c-ld 'u32 'shared (p/c-smem-base "s_tid")))
+          (p/c-if (p/c-cmp 'ge 'u32 (c/c-v32 "tile_id") (c/c-v32 "num_tiles")) (list (p/c-return)) nil)
+          (p/c-let "tbase" 'u64 (p/c-idx-u64 (c/c-v32 "tile_id") 4096))
+          (p/c-let "wtot" 'u32 (c/c-u32 0))
+          (p/c-let "ltm" 'u32 (p/c-binop 'u32 'sub (p/c-binop 'u32 'shl (c/c-u32 1) (c/c-v32 "lane")) (c/c-u32 1)))
+          (p/c-let "sbuf" 'u32 (p/c-smem-base "s_buf"))
+          (p/c-let "vx" 'i32 (c/c-i32 0)) (p/c-let "vy" 'i32 (c/c-i32 0))
+          (p/c-let "vz" 'i32 (c/c-i32 0)) (p/c-let "vw" 'i32 (c/c-i32 0))
+          (p/c-let "full" 'bool (p/c-cmp 'le 'u64 (p/c-binop 'u64 'add (c/c-v64 "tbase") (c/c-u64 4096)) (c/c-v64 "n_rows")))
+          (p/c-for "w" 'u32 (c/c-u32 0) (c/c-u32 4) (c/c-u32 1)
+            (list
+              (p/c-let "r" 'u64 (p/c-binop 'u64 'add (c/c-v64 "tbase")
+                                  (p/c-cast 'u64 'u32 (p/c-binop 'u32 'add (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 9))
+                                                        (p/c-binop 'u32 'add (p/c-binop 'u32 'shl (c/c-v32 "w") (c/c-u32 7))
+                                                          (p/c-binop 'u32 'shl (c/c-v32 "lane") (c/c-u32 2)))))))
+              (p/c-let "p0" 'bool (p/c-lit 'bool nil)) (p/c-let "p1" 'bool (p/c-lit 'bool nil))
+              (p/c-let "p2" 'bool (p/c-lit 'bool nil)) (p/c-let "p3" 'bool (p/c-lit 'bool nil))
+              (p/c-if (c/c-vb "full")
+                (list
+                  (p/c-ldv 'global-nc 'i32 4 (list "vx" "vy" "vz" "vw") (p/c-ptr-add (c/c-v64 "col") (p/c-binop 'u64 'shl (c/c-v64 "r") (c/c-u32 2))))
+                  (p/c-set "p0" 'bool (p/c-binop 'bool 'bit-and (p/c-cmp 'ge 'i32 (c/c-vi32 "vx") (c/c-vi32 "lo")) (p/c-cmp 'le 'i32 (c/c-vi32 "vx") (c/c-vi32 "hi"))))
+                  (p/c-set "p1" 'bool (p/c-binop 'bool 'bit-and (p/c-cmp 'ge 'i32 (c/c-vi32 "vy") (c/c-vi32 "lo")) (p/c-cmp 'le 'i32 (c/c-vi32 "vy") (c/c-vi32 "hi"))))
+                  (p/c-set "p2" 'bool (p/c-binop 'bool 'bit-and (p/c-cmp 'ge 'i32 (c/c-vi32 "vz") (c/c-vi32 "lo")) (p/c-cmp 'le 'i32 (c/c-vi32 "vz") (c/c-vi32 "hi"))))
+                  (p/c-set "p3" 'bool (p/c-binop 'bool 'bit-and (p/c-cmp 'ge 'i32 (c/c-vi32 "vw") (c/c-vi32 "lo")) (p/c-cmp 'le 'i32 (c/c-vi32 "vw") (c/c-vi32 "hi")))))
+                (let ((tail-lane (lambda (k vn pn)
+                                   (p/c-if (p/c-cmp 'lt 'u64 (p/c-binop 'u64 'add (c/c-v64 "r") (c/c-u64 k)) (c/c-v64 "n_rows"))
+                                     (list (p/c-set vn 'i32 (p/c-ld 'i32 'global-nc (p/c-ptr-add (c/c-v64 "col") (p/c-binop 'u64 'shl (p/c-binop 'u64 'add (c/c-v64 "r") (c/c-u64 k)) (c/c-u32 2)))))
+                                           (p/c-set pn 'bool (p/c-binop 'bool 'bit-and (p/c-cmp 'ge 'i32 (c/c-vi32 vn) (c/c-vi32 "lo")) (p/c-cmp 'le 'i32 (c/c-vi32 vn) (c/c-vi32 "hi")))))
+                                     nil))))
+                  (list (tail-lane 0 "vx" "p0") (tail-lane 1 "vy" "p1") (tail-lane 2 "vz" "p2") (tail-lane 3 "vw" "p3"))))
+              (p/c-let "m0" 'u32 (c/c-ballot (c/c-vb "p0"))) (p/c-let "m1" 'u32 (c/c-ballot (c/c-vb "p1")))
+              (p/c-let "m2" 'u32 (c/c-ballot (c/c-vb "p2"))) (p/c-let "m3" 'u32 (c/c-ballot (c/c-vb "p3")))
+              (p/c-let "wd" 'u32
+                (p/c-binop 'u32 'add (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 9))
+                  (p/c-binop 'u32 'add (c/c-v32 "wtot")
+                    (p/c-binop 'u32 'add (p/c-popc (p/c-binop 'u32 'bit-and (c/c-v32 "m0") (c/c-v32 "ltm")))
+                      (p/c-binop 'u32 'add (p/c-popc (p/c-binop 'u32 'bit-and (c/c-v32 "m1") (c/c-v32 "ltm")))
+                        (p/c-binop 'u32 'add (p/c-popc (p/c-binop 'u32 'bit-and (c/c-v32 "m2") (c/c-v32 "ltm")))
+                          (p/c-popc (p/c-binop 'u32 'bit-and (c/c-v32 "m3") (c/c-v32 "ltm")))))))))
+              (p/c-let "r32" 'u32 (p/c-cast 'u32 'u64 (c/c-v64 "r")))
+              (p/c-if (c/c-vb "p0") (list (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (c/c-v32 "sbuf") (p/c-binop 'u32 'shl (c/c-v32 "wd") (c/c-u32 2))) (c/c-v32 "r32")) (p/c-set "wd" 'u32 (p/c-binop 'u32 'add (c/c-v32 "wd") (c/c-u32 1)))) nil)
+              (p/c-if (c/c-vb "p1") (list (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (c/c-v32 "sbuf") (p/c-binop 'u32 'shl (c/c-v32 "wd") (c/c-u32 2))) (p/c-binop 'u32 'add (c/c-v32 "r32") (c/c-u32 1))) (p/c-set "wd" 'u32 (p/c-binop 'u32 'add (c/c-v32 "wd") (c/c-u32 1)))) nil)
+              (p/c-if (c/c-vb "p2") (list (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (c/c-v32 "sbuf") (p/c-binop 'u32 'shl (c/c-v32 "wd") (c/c-u32 2))) (p/c-binop 'u32 'add (c/c-v32 "r32") (c/c-u32 2))) (p/c-set "wd" 'u32 (p/c-binop 'u32 'add (c/c-v32 "wd") (c/c-u32 1)))) nil)
+              (p/c-if (c/c-vb "p3") (list (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (c/c-v32 "sbuf") (p/c-binop 'u32 'shl (c/c-v32 "wd") (c/c-u32 2))) (p/c-binop 'u32 'add (c/c-v32 "r32") (c/c-u32 3)))) nil)
+              (p/c-set "wtot" 'u32 (p/c-binop 'u32 'add (c/c-v32 "wtot")
+                                     (p/c-binop 'u32 'add (p/c-popc (c/c-v32 "m0"))
+                                       (p/c-binop 'u32 'add (p/c-popc (c/c-v32 "m1"))
+                                         (p/c-binop 'u32 'add (p/c-popc (c/c-v32 "m2")) (p/c-popc (c/c-v32 "m3")))))))))
+          (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "lane") (c/c-u32 0))
+            (list (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (p/c-smem-base "s_wcnt") (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2))) (c/c-v32 "wtot")))
+            nil)
+          (p/c-sync 0)
+          (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+            (list
+              (p/c-let "ctot" 'u32 (c/c-u32 0))
+              (p/c-for "w" 'u32 (c/c-u32 0) (c/c-u32 8) (c/c-u32 1)
+                (list
+                  (p/c-let "wo" 'u32 (p/c-binop 'u32 'shl (c/c-v32 "w") (c/c-u32 2)))
+                  (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (p/c-smem-base "s_woff") (c/c-v32 "wo")) (c/c-v32 "ctot"))
+                  (p/c-set "ctot" 'u32 (p/c-binop 'u32 'add (c/c-v32 "ctot") (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (p/c-smem-base "s_wcnt") (c/c-v32 "wo")))))))
+              (p/c-fence 'acq-rel 'gpu)
+              (p/c-st 'global-relaxed 'u64 (p/c-ptr-add (c/c-v64 "desc") (p/c-idx-u64 (c/c-v32 "tile_id") 8))
+                (p/c-binop 'u64 'bit-or (p/c-binop 'u64 'shl (c/c-u64 1) (c/c-u32 62)) (p/c-cast 'u64 'u32 (c/c-v32 "ctot"))))
+              (p/c-let "excl" 'u64 (c/c-u64 0))
+              (p/c-let "cur" 'i64 (p/c-binop 'i64 'sub (p/c-cast 'i64 'u32 (c/c-v32 "tile_id")) (c/c-i64 1)))
+              (p/c-while (p/c-cmp 'ge 'i64 (c/c-vi64 "cur") (c/c-i64 0))
+                (list
+                  (p/c-let "dw" 'u64 (p/c-ld 'u64 'global-acquire (p/c-ptr-add (c/c-v64 "desc") (p/c-binop 'u64 'shl (p/c-bitcast 'u64 'i64 (c/c-vi64 "cur")) (c/c-u32 3)))))
+                  (p/c-let "st" 'u32 (p/c-cast 'u32 'u64 (p/c-binop 'u64 'shr (c/c-v64 "dw") (c/c-u32 62))))
+                  (p/c-if (p/c-cmp 'ne 'u32 (c/c-v32 "st") (c/c-u32 0))
+                    (list
+                      (p/c-set "excl" 'u64 (p/c-binop 'u64 'add (c/c-v64 "excl") (p/c-binop 'u64 'bit-and (c/c-v64 "dw") (c/c-u64 (c/u64-mask62)))))
+                      (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "st") (c/c-u32 2))
+                        (list (p/c-set "cur" 'i64 (c/c-i64 -1)))
+                        (list (p/c-set "cur" 'i64 (p/c-binop 'i64 'sub (c/c-vi64 "cur") (c/c-i64 1))))))
+                    nil)))
+              (p/c-st 'shared 'u64 (p/c-smem-base "s_excl") (c/c-v64 "excl"))
+              (p/c-fence 'acq-rel 'gpu)
+              (p/c-st 'global-relaxed 'u64 (p/c-ptr-add (c/c-v64 "desc") (p/c-idx-u64 (c/c-v32 "tile_id") 8))
+                (p/c-binop 'u64 'bit-or (p/c-binop 'u64 'shl (c/c-u64 2) (c/c-u32 62)) (p/c-binop 'u64 'add (c/c-v64 "excl") (p/c-cast 'u64 'u32 (c/c-v32 "ctot"))))))
+            nil)
+          (p/c-sync 0)
+          (p/c-let "bout" 'u64 (p/c-ld 'u64 'shared (p/c-smem-base "s_excl")))
+          (p/c-let "woff" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (p/c-smem-base "s_woff") (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 2)))))
+          (p/c-for "i" 'u32 (c/c-v32 "lane") (c/c-v32 "wtot") (c/c-u32 32)
+            (list
+              (p/c-let "iv" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (c/c-v32 "sbuf") (p/c-binop 'u32 'shl (p/c-binop 'u32 'add (p/c-binop 'u32 'shl (c/c-v32 "warp") (c/c-u32 9)) (c/c-v32 "i")) (c/c-u32 2)))))
+              (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "out_idx") (p/c-binop 'u64 'shl (p/c-binop 'u64 'add (c/c-v64 "bout") (p/c-cast 'u64 'u32 (p/c-binop 'u32 'add (c/c-v32 "woff") (c/c-v32 "i")))) (c/c-u32 2))) (c/c-v32 "iv"))))))
+      4))
+
+  ;; Returns all 18 scan, filter, and radix-sort CabiKernels for module 1.
+  (def scan-sort-kernels () -> (list p/CabiKernel)
+    (list (k-wave-scan-local) (k-wave-scan-blks) (k-wave-scan-add) (k-scan-cap-check)
+          (k-filter-count) (k-filter-scatter) (k-filter-lookback)
+          (k-radix-prep-nonnull) (k-radix-null-count) (k-radix-null-scatter)
+          (k-radix-write-valid-words) (k-radix-tile-hist-8b) (k-radix-scan-8b)
+          (k-radix-scatter-8b) (k-radix-final-gather) (k-pack-valid-bytes)
+          (k-filter-reset) (k-filter-fast-i32-lookback))))

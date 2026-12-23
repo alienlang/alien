@@ -2697,7 +2697,7 @@
              (list "Pure-Alien GPU P2-W1 bridge suite (pure_aln_gpu_bridge_test)" '("tests/ml/gpu/pure_aln_gpu_bridge_test.aln") "PURE_ALN_GPU_BRIDGE_ALL_PASSED")
              (list "Pure-Alien GPU P2-W2 sm_90a bridge suite (pure_aln_gpu_sm90a_bridge_test)" '("tests/ml/pure_aln_gpu_sm90a_bridge_test.aln") "PURE_ALN_GPU_SM90A_BRIDGE_ALL_PASSED")
              (list "Pure-Alien diffusion Unicode 16.0 generator (gen_unicode_tables.aln --check)" '("ext/ml/diffusion/gen_unicode_tables.aln" "--check") "diff_unicode_tables.aln is up to date")
-             (list "Pure-Alien AlienDiffusion PTX + C11 ABI suite (m36)" '("tests/ml/llm/m36_diffusion_cuda_pure_aln_test.aln") "M36_DIFFUSION_CUDA_PURE_ALN_OK")
+             (list "Pure-Alien AlienDiffusion PTX + C11 ABI suite (m36)" '("tests/ml/llm/m36_diffusion_cuda_pure_aln_test.aln") "M36_DIFFUSION_CUDA_PURE_ALN_OK") (list "Pure-Alien AlienDW-GPU 47 GIR kernels + engine + mock-libcuda C11 ABI/E2E suite (m38)" '("tests/ml/llm/m38_dw_gpu_pure_aln_test.aln") "M38_DW_GPU_PURE_ALN_OK")
              (list "AMD ROCm 7.0 / HIP Pure-Alien + Alien-S suite (m35)" '("--lib-dir" "ext/ml/rocm" "tests/ml/gpu/m35_rocm_pure_aln_test.aln") "M35_ROCM_PURE_ALN_OK")
              (list "Wave 3A freestanding Alien-S safetensors + bulk I/O leaves (m18_w3a)" '("tests/ml/ffi/m18_w3a_safetensors_bulkio_fs_test.aln") "M18_W3A_SAFETENSORS_BULKIO_FS_OK")
              (list "Wave 3B freestanding Alien-S cuBLAS/cuBLASLt/FP8/FP4 leaves (m18_w3b)" '("tests/ml/ffi/m18_w3b_cublaslt_fs_test.aln") "M18_W3B_CUBLASLT_FS_OK")

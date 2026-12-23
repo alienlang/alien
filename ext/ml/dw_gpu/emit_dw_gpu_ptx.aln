@@ -1,0 +1,89 @@
+#!/usr/bin/env alien-run
+;;; ext/ml/dw_gpu/emit_dw_gpu_ptx.aln -- Build-time CLI emitting and verifying AlienDW-GPU PTX modules.
+;;;
+;;; Usage: emit_dw_gpu_ptx.aln (scan_sort|join_agg|vec|vec_fast|hopper|all|--verify-all|list) [out-path-or-dir]
+;;; Every module is emitted from structured GIR and verified (C-ABI structure, ISA, O2) before it is written. `all` and
+;;; `--verify-all` are aliases (with no output path they verify only). Files are published via a unique per-invocation sibling temp
+;;; file (created exclusively, so concurrent writers of the same output never share or truncate one) plus an atomic rename, and a
+;;; destination that is a symlink is refused so a build can never write through a link.
+
+(import dw_ptx_all :as da)
+(import str :as s)
+
+;; Returns the module id for a mode name or 0 when unknown.
+(def- mode->id ((m str)) -> i64
+  (cond ((equal m "scan_sort") 1) ((equal m "join_agg") 2) ((equal m "vec") 3)
+        ((equal m "vec_fast") 4) ((equal m "hopper") 5) (t 0)))
+
+;; True when path exists and is a symbolic link (lstat, never followed).
+(def- symlink? ((path str)) -> bool !fs
+  (let ((st (sys-lstat path))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 40960))))
+
+;; Creates a fresh temp file beside path, <path>.tmp.<32 hex digits of a 128-bit CSPRNG nonce>, with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (portable flags 1|4|8|64 = 77, mode 0644,
+;; O_CLOEXEC always): the name is never shared with a concurrent writer, an existing file or symlink is never opened, and a name collision (-17, EEXIST) retries with a new nonce, at most
+;; 16 times. Returns (fd . temp-path); fd < 0 (-errno) when no temp file could be created.
+(def- open-unique-tmp ((path str) (tries i64)) -> (pair i64 str) !fs
+  (let* ((tmp (cat path ".tmp." (s/bytes-to-hex (sys-random-bytes 16)))) (fd (fd-open tmp 77 420)))
+    (if (and (fx= fd -17) (fx< tries 16)) (open-unique-tmp path (fx+ tries 1)) (cons fd tmp))))
+
+;; Writes data to path through a unique per-invocation temp file (open-unique-tmp) renamed over path; returns 0 on success, 1 when path is a symlink, no temp file can be created, the write,
+;; fdatasync or close fails (a deferred write-back error, e.g. NFS or FUSE, surfaces only at close) or the rename fails. The temp file is unlinked on every failure, so concurrent writers of the same path each publish a complete file and the destination is never
+;; half-written or truncated.
+(def- publish-file ((path str) (data str)) -> i64 (!io !fs)
+  (if (symlink? path) (progn (print (cat "FAIL refusing symlink destination " path "\n")) 1)
+    (let* ((o (open-unique-tmp path 0)) (fd (car o)) (tmp (cdr o)))
+      (if (fx< fd 0) (progn (print (cat "FAIL cannot create a temp file for " path " (" (str fd) ")\n")) 1)
+        (let* ((ok (write-all fd data 0)) (sy (fd-fdatasync fd)) (cl (fd-close fd)))
+          (cond
+            ((not (and ok (fx>= sy 0) (fx= cl 0))) (progn (sys-unlink tmp) (print (cat "FAIL write, fdatasync or close failed " tmp "\n")) 1))
+            ((sys-rename tmp path) 0)
+            (t (progn (sys-unlink tmp) (print (cat "FAIL rename " tmp " -> " path " failed\n")) 1))))))))
+
+;; Writes all bytes of data at offset off through fd-pwrite; returns false on a short or failed write.
+(def- write-all ((fd i64) (data str) (off i64)) -> bool !fs
+  (let ((n (len data)))
+    (if (fx= n 0) t
+      (let ((w (fd-pwrite fd data off)))
+        (cond ((fx<= w 0) nil) ((fx= w n) t) (t (write-all fd (sub data w n) (fx+ off w))))))))
+
+;; Emits module id to path (empty path = verify only); returns 0 on success.
+(def- emit-one ((id i64) (path str)) -> i64 (!io !fs)
+  (let ((r (da/dw-ptx-module-str id)))
+    (if (eq (car r) 'err)
+      (progn (print (cat "FAIL " (da/dw-ptx-module-name id) ": " (cdr r) "\n")) 1)
+      (let ((wr (if (equal path "") 0 (publish-file path (cdr r)))))
+        (if (not (fx= wr 0)) 1
+          (progn
+            (print (cat "EMITTED " (da/dw-ptx-module-name id) " kernels=" (str (length (da/dw-ptx-module-kernels id)))
+                        " bytes=" (str (len (cdr r))) " verify=ok local=0\n"))
+            0))))))
+
+;; Emits modules from..5 into dir as mod<N>_<name>.ptx, accumulating failures.
+(def- emit-all ((id i64) (dir str) (fails i64)) -> i64 (!io !fs)
+  (if (fx> id (da/dw-ptx-module-count))
+    fails
+    (emit-all (fx+ id 1) dir
+              (fx+ fails (emit-one id (if (equal dir "") "" (cat dir "/mod" (str id) "_" (da/dw-ptx-module-name id) ".ptx")))))))
+
+;; Prints each name of ns prefixed by module name mn.
+(def- print-names ((mn str) (ns (list str))) -> i64 !io
+  (if (null ns) 0 (progn (print (cat mn " " (car ns) "\n")) (print-names mn (cdr ns)))))
+
+;; Prints every kernel name, one per line, prefixed by its module name.
+(def- list-names ((id i64)) -> i64 !io
+  (if (fx> id (da/dw-ptx-module-count)) 0
+    (progn (print-names (da/dw-ptx-module-name id) (da/dw-ptx-kernel-names id))
+           (list-names (fx+ id 1)))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let* ((args (sys-argv))
+         (mode (if (fx< (len args) 2) "all" (at args 1)))
+         (out (if (fx< (len args) 3) "" (at args 2))))
+    (cond
+      ((equal mode "list") (list-names 1) (print (cat "TOTAL kernels=" (str (da/dw-ptx-total-kernels)) "\n")) 0)
+      ((or (equal mode "all") (equal mode "--verify-all")) (let ((f (emit-all 1 out 0)))
+                            (print (cat "DW_PTX_ALL kernels=" (str (da/dw-ptx-total-kernels)) " failures=" (str f) "\n"))
+                            f))
+      ((fx> (mode->id mode) 0) (emit-one (mode->id mode) out))
+      (t (print "usage: emit_dw_gpu_ptx.aln (scan_sort|join_agg|vec|vec_fast|hopper|all|--verify-all|list) [out]\n") 2))))

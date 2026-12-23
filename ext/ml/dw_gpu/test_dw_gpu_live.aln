@@ -1,0 +1,910 @@
+;;; ext/ml/dw_gpu/test_dw_gpu_live.aln -- Pure-Alien live-GPU certification suite for the AlienDW-GPU C ABI.
+;;;
+;;; Links the real engine objects (build/dw_engine.o + build/drv.o, the exact code of libalien_dw_gpu.so), which resolve the REAL
+;;; libcuda.so.1 through dlopen. The only difference to the shipped library is the export map: the two 18-argument ivfpq/graph
+;;; loads are reached through their packed trampolines (dwa_*_packed) because (extern-c ...) is capped at 16 parameters; the other
+;;; 44 entry points are called through their public dw_* symbols. Modes (argv[1]):
+;;;   all     every operator (filter, sort, join, group-by, TPC-H Q6, exact vector search, IVF-PQ, graph search, int8 scales)
+;;;           checked against Pure-Alien CPU reference oracles (bit-exact for the exactly representable vector fixtures), plus
+;;;           the _aln FFI shims;
+;;;   gate-z  steady-state allocation gate over EVERY operator family (column upload/download, filter incl. lookback, sort, hash join
+;;;           build + probe, group-by, TPC-H Q6, query upload, exact / IVF-PQ / graph search, result download, FFI lease commit) plus
+;;;           capacity-overflow rejections: after a warm pass, 400 full passes must leave the host allocator untouched (metered
+;;;           by the LD_PRELOAD interposer ext/ml/diffusion/ad_malloc_interpose.c, built as build/libdw_gate_z_interpose.so; an
+;;;           armed malloc(64) + free positive control must register >= 1 hit first; DW_EXPECT_PRELOAD=1 fails the run when the
+;;;           interposer is not loaded), must not grow the resident set and must keep the engine arena / VRAM stats fixed;
+;;;   fault   every caller-triggerable error path on hardware (config/plan/VRAM rejection, hostile column ids, lease misuse,
+;;;           capacity errors). Driver-fault injection lives in the mock-libcuda suite (tests/ml/llm/m38_dw_gpu_pure_aln_test.aln)
+;;;           because a real driver cannot be told to fail on demand.
+;;; Skip policy (fail closed): the suite prints "[SKIP] no live CUDA GPU available" and exits 0 ONLY when dw_engine_create returns
+;;; DW_ERR_UNSUPPORTED (5), i.e. a confirmed absence of a CUDA driver or device (libcuda.so.1 confirmed absent by glibc, cuInit =
+;;; CUDA_ERROR_NO_DEVICE, zero devices) or an unsupported architecture (not sm_80 / sm_90a). Every operational bring-up failure (DW_ERR_CUDA 11:
+;;; an INSTALLED but unloadable libcuda.so.1 (malformed ELF, EACCES, missing dependency .so, dangling symlink), PTX load error, warmup, stream /
+;;; event / context failure) and every other non-zero code FAILS the suite and is never a skip. GPU CI sets
+;;; DW_REQUIRE_GPU=1 so that even rc == 5 exits non-zero (skipped=0 is then guaranteed).
+;;; Mock identification: DW_LIVE_MOCK_DRIVER=1 (set ONLY by tests/ml/llm/m38_dw_gpu_pure_aln_test.aln for its mock libcuda.so.1 runs) is the single
+;;; switch that lets the device-derived capacity-overflow checks accept the mock's 0; on hardware every such check demands exactly
+;;; DW_ERR_OUT_CAPACITY (6). Gate-z also fails closed when the engine arena / VRAM statistics cannot be read or /proc/self/statm is unreadable.
+;;; Certification status: the oracle checks and the gate-z host-allocator / arena metering are verified for call plumbing against a
+;;; mock driver (tests/ml/llm/m38_dw_gpu_pure_aln_test.aln); live A100 (sm_80) / H100 (sm_90a) results and the CUPTI / Compute Sanitizer
+;;; re-certification of the Pure-Alien engine remain pending GPU hardware.
+
+(import dw_cpu_model :as cm)
+
+(extern-c lv-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c lv-free "free" ((p c-ptr)) -> void)
+(extern-c lv-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c lv-getenv "getenv" ((n c-str)) -> c-ptr)
+;; Host-allocation guard bridge (dw_gate_z_guard.aln -> libdw_gate_z_guard.so): the LD_PRELOAD interposer's guard API, resolved lazily.
+(extern-c dwg-active "dwg_active" () -> i32)
+(extern-c dwg-arm "dwg_arm" () -> void)
+(extern-c dwg-disarm "dwg_disarm" () -> void)
+(extern-c dwg-hits "dwg_hits" ((fam i32)) -> u64)
+(extern-c dwl-create "dw_engine_create" ((cfg c-ptr) (out c-ptr)) -> i32)
+(extern-c dwl-destroy "dw_engine_destroy" ((e c-ptr)) -> void)
+(extern-c dwl-sync "dw_engine_sync" ((e c-ptr)) -> i32)
+(extern-c dwl-vram "dw_engine_get_vram_stats" ((e c-ptr) (out c-ptr)) -> i32)
+(extern-c dwl-invalidate "dw_graph_invalidate" ((e c-ptr)) -> i32)
+(extern-c dwl-upload "dw_col_upload"
+  ((e c-ptr) (col u32) (data c-ptr) (db u64) (valid c-ptr) (vb u64) (n u64) (dt u32)) -> i32)
+(extern-c dwl-download "dw_col_download"
+  ((e c-ptr) (col u32) (out c-ptr) (cap u64) (ov c-ptr) (vcap u64) (on c-ptr) (odt c-ptr)) -> i32)
+(extern-c dwl-filter "dw_op_filter_scan" ((e c-ptr) (spec c-ptr) (cnt c-ptr) (m c-ptr)) -> i32)
+(extern-c dwl-sort "dw_op_radix_sort" ((e c-ptr) (spec c-ptr) (m c-ptr)) -> i32)
+(extern-c dwl-jbuild "dw_op_hash_join_build" ((e c-ptr) (spec c-ptr) (m c-ptr)) -> i32)
+(extern-c dwl-jprobe "dw_op_hash_join_probe" ((e c-ptr) (spec c-ptr) (out c-ptr) (m c-ptr)) -> i32)
+(extern-c dwl-groupby "dw_op_hash_groupby" ((e c-ptr) (spec c-ptr) (out c-ptr) (m c-ptr)) -> i32)
+(extern-c dwl-tpch "dw_op_tpch_query" ((e c-ptr) (spec c-ptr) (out c-ptr) (m c-ptr)) -> i32)
+(extern-c dwl-vbase "dw_vec_upload_base"
+  ((e c-ptr) (h c-ptr) (hb u64) (n u32) (d u32) (s u32) (dt u32) (sc c-ptr) (scn u32)) -> i32)
+(extern-c dwl-vquery "dw_vec_upload_queries"
+  ((e c-ptr) (h c-ptr) (hb u64) (n u32) (d u32) (s u32) (dt u32) (sc c-ptr) (scn u32)) -> i32)
+(extern-c dwl-vdown "dw_vec_download_results"
+  ((e c-ptr) (hd c-ptr) (dc u64) (hi c-ptr) (ic u64) (oq c-ptr) (ok c-ptr)) -> i32)
+(extern-c dwl-vexact "dw_vec_exact_search" ((e c-ptr) (spec c-ptr) (m c-ptr)) -> i32)
+(extern-c dwl-ivf-load "dwa_ivf_load_packed" ((args c-ptr)) -> i32)
+(extern-c dwl-ivf-build "dw_vec_ivfpq_build"
+  ((e c-ptr) (nl u32) (ms u32) (mt u32) (pn u32) (md u32) (it u32) (seed u64) (m c-ptr)) -> i32)
+(extern-c dwl-ivf-search "dw_vec_ivfpq_search" ((e c-ptr) (spec c-ptr) (m c-ptr)) -> i32)
+(extern-c dwl-graph-load "dwa_graph_load_packed" ((args c-ptr)) -> i32)
+(extern-c dwl-graph-search "dw_vec_graph_search" ((e c-ptr) (spec c-ptr) (m c-ptr)) -> i32)
+(extern-c dwl-fcreate "dw_ffi_engine_create" ((cfg c-ptr) (out c-ptr)) -> i32)
+(extern-c dwl-fdestroy "dw_ffi_engine_destroy" ((h u64)) -> i32)
+(extern-c dwl-facquire "dw_ffi_stage_acquire_lease" ((h u64) (out c-ptr)) -> i32)
+(extern-c dwl-fabort "dw_ffi_stage_abort_lease" ((h u64) (tk u64)) -> i32)
+(extern-c dwl-fbegin "dw_ffi_stage_begin_col" ((h u64) (tk u64) (c u32) (rows u64) (dt u32) (hv u32)) -> i32)
+(extern-c dwl-fwrite "dw_ffi_stage_write" ((h u64) (tk u64) (off u64) (src c-ptr) (len u64)) -> i32)
+(extern-c dwl-fread "dw_ffi_stage_read" ((h u64) (tk u64) (off u64) (dst c-ptr) (len u64)) -> i32)
+(extern-c dwl-fcommit "dw_ffi_stage_commit_chunk" ((h u64) (tk u64) (c u32) (ro u64) (cr u64) (iv u32)) -> i32)
+(extern-c dwl-ffinal "dw_ffi_stage_finalize_col" ((h u64) (tk u64) (c u32)) -> i32)
+(extern-c dwl-a-create "dw_ffi_engine_create_rel_aln" ((d i64) (c i64) (r i64) (e i64)) -> i64)
+(extern-c dwl-a-destroy "dw_ffi_engine_destroy_aln" ((h i64)) -> i64)
+(extern-c dwl-a-acquire "dw_ffi_stage_acquire_lease_aln" ((h i64)) -> i64)
+(extern-c dwl-a-write "dw_ffi_stage_write_i32_aln" ((h i64) (tk i64) (o i64) (v i64)) -> i64)
+(extern-c dwl-a-read "dw_ffi_stage_read_i32_aln" ((h i64) (tk i64) (o i64)) -> i64)
+(extern-c dwl-a-abort "dw_ffi_stage_abort_lease_aln" ((h i64) (tk i64)) -> i64)
+(extern-c dwl-a-begin "dw_ffi_stage_begin_col_aln" ((h i64) (tk i64) (c i64) (r i64) (d i64) (v i64)) -> i64)
+(extern-c dwl-a-commit "dw_ffi_stage_commit_chunk_aln" ((h i64) (tk i64) (c i64) (ro i64) (cr i64) (v i64)) -> i64)
+(extern-c dwl-a-final "dw_ffi_stage_finalize_col_aln" ((h i64) (tk i64) (c i64)) -> i64)
+
+;; ----- result accounting: ctx cell = (checks, failures) as two off-heap i64 -----
+;; Zeroed off-heap allocation.
+(def- zalloc ((n i64)) -> int !ffi (lv-calloc 1 n))
+;; Records one check; returns 0 when ok, else prints the failing message and returns 1.
+(def- note ((ctx int) (ok bool) (msg str)) -> i64 (!io !ffi)
+  (progn
+    (ffi-write-i64 ctx 0 (+ (rd64 ctx 0) 1))
+    (if ok 0
+      (progn (print (cat "[FAIL] " msg "\n")) (ffi-write-i64 ctx 8 (+ (rd64 ctx 8) 1)) 1))))
+;; Boolean check with a static name (no string building on the passing path).
+(def- chk ((ctx int) (name str) (ok bool)) -> i64 (!io !ffi) (note ctx ok name))
+;; rc check: compares an engine return code and builds the message only on failure.
+(def- rc= ((ctx int) (name str) (got i64) (want i64)) -> i64 (!io !ffi)
+  (if (fx= got want) (note ctx t name) (note ctx nil (cat name ": rc=" (str got) " want " (str want)))))
+
+;; ----- raw memory helpers (little-endian host structs) -----
+;; Writes a u32 (or i32) field.
+(def- w32 ((p int) (off i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p off (if (> v 2147483647) (- v 4294967296) v)) 0))
+;; Writes a u64 field.
+(def- w64 ((p int) (off i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 p off v) 0))
+;; Reads an i64 field as a fixnum (all fixture values are small).
+(def- rd64 ((p int) (off i64)) -> i64 !ffi (ffi-read-i64-fx p off))
+;; Reads a u32 field.
+(def- r32 ((p int) (off i64)) -> i64 !ffi (ffi-read-u32 p off))
+;; New zeroed spec struct of n bytes with abi_version = 1 and struct_size = n.
+(def- spec-new ((n i64)) -> int !ffi (let ((p (zalloc n))) (progn (w32 p 0 1) (w32 p 4 n) p)))
+;; Packed 18-entry u64 argument block slot writer.
+(def- pk ((p int) (i i64) (v int)) -> i64 !ffi (w64 p (fx* i 8) v))
+;; Absolute value of an f64.
+(def- absf ((x f64)) -> f64 (if (< x 0.0) (- 0.0 x) x))
+
+;; DwConfig for a live engine (slots column slots x 8192 rows, 4 hash tables, vectors of dtype vd when vd != 0).
+(def- cfg-slots ((vd i64) (slots i64)) -> int !ffi
+  (let ((c (zalloc 176)))
+    (w32 c 0 1) (w32 c 4 176) (w32 c 12 slots) (w32 c 16 8192) (w32 c 20 8) (w32 c 24 4) (w32 c 28 16) (w32 c 32 4) (w32 c 36 1024)
+    (w64 c 112 4096) (w64 c 120 4096) (w32 c 48 vd)
+    (if (fx= vd 0) 0
+      (progn (w32 c 40 1024) (w32 c 44 128) (w32 c 52 16) (w32 c 56 16) (w32 c 60 32) (w32 c 64 16) (w32 c 68 16) (w32 c 72 32)
+             (w32 c 88 256) (w32 c 92 32) (w32 c 96 4)))
+    (w64 c 160 262144)
+    c))
+;; The default live config: 16 column slots.
+(def- cfg-new ((vd i64)) -> int !ffi (cfg-slots vd 16))
+;; True when environment variable name is exactly "1".
+(def- env-flag? ((name str)) -> bool (!io !ffi)
+  (let ((v (lv-getenv name))) (if (u64= v 0) nil (and (fx= (ffi-read-u8 v 0) 49) (fx= (ffi-read-u8 v 1) 0)))))
+;; Engine handle stored in a create cell.
+(def- eng-of ((cell int)) -> int !ffi (ffi-read-u64 cell 0))
+
+;; ----- deterministic fixtures -----
+;; i32 fixture value of pattern kind at row i.
+(def- gen ((kind i64) (i i64)) -> i64
+  (cond ((fx= kind 0) (fx- (mod i 100) 50))
+        ((fx= kind 1) (fx- (mod (fx* i 7919) 1009) 500))
+        ((fx= kind 2) i)
+        ((fx= kind 3) (mod (fx* i 3) 50))
+        ((fx= kind 4) (mod i 50))
+        ((fx= kind 5) (mod i 17))
+        (t (fx- (fx* i 3) 1000))))
+;; Fills an i32/u32 column buffer with pattern kind for rows i..n-1.
+(def- fill32 ((p int) (i i64) (n i64) (kind i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (w32 p (fx* i 4) (gen kind i)) (fill32 p (fx+ i 1) n kind))))
+;; Fills an i64 column buffer with pattern kind for rows i..n-1.
+(def- fill64 ((p int) (i i64) (n i64) (kind i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i64 p (fx* i 8) (gen kind i)) (fill64 p (fx+ i 1) n kind))))
+;; Validity bitmap: row i valid unless i % 7 == 0.
+(def- fill-valid ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (if (fx= (mod i 7) 0) 0 (w32 p (fx* (fx/ i 32) 4) (fxor (r32 p (fx* (fx/ i 32) 4)) (fxshl 1 (mod i 32)))))
+           (fill-valid p (fx+ i 1) n))))
+;; Uploads one 4-byte column of pattern kind (n rows, optional validity words) into slot col; returns the rc.
+(def- up32 ((e int) (col i64) (n i64) (kind i64) (valid int) (dt i64)) -> i64 !ffi
+  (let ((b (zalloc (fx* n 4))))
+    (fill32 b 0 n kind)
+    (let ((rc (dwl-upload e col b (fx* n 4) valid (if (= valid 0) 0 (fx* (fx/ (fx+ n 31) 32) 4)) n dt))) (lv-free b) rc)))
+;; Downloads a 4-byte column of n rows into a fresh buffer (caller frees); the download rc is stored at ctrl[0].
+(def- down32 ((e int) (col i64) (n i64) (ctrl int)) -> int !ffi
+  (let ((b (zalloc (fx+ (fx* n 4) 64))))
+    (w64 ctrl 0 (dwl-download e col b (fx* n 4) 0 0 (+ ctrl 8) (+ ctrl 16)))
+    b))
+
+;; ----- relational: filter + radix sort -----
+;; Expected BETWEEN(10, 30) matches among rows i..n-1 (null rows excluded).
+(def- exp-between ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (exp-between (fx+ i 1) n (if (and (not (fx= (mod i 7) 0)) (fx>= (gen 0 i) 10) (fx<= (gen 0 i) 30)) (fx+ acc 1) acc))))
+;; True when out[k..] equals the ascending row indices satisfying the filter.
+(def- idx-ok? ((out int) (i i64) (n i64) (k i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((and (not (fx= (mod i 7) 0)) (fx>= (gen 0 i) 10) (fx<= (gen 0 i) 30))
+         (and (fx= (r32 out (fx* k 4)) i) (idx-ok? out (fx+ i 1) n (fx+ k 1))))
+        (t (idx-ok? out (fx+ i 1) n k))))
+;; Filter suite on 5000 rows: out_cap overflow, exact count, ascending index column, lookback parity, metrics.
+(def- t-filter ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((n 5000) (nw (fx/ (fx+ n 31) 32)) (valid (zalloc (fx* nw 4))) (_f (fill-valid valid 0 n))
+         (up (up32 e 0 n 0 valid 1)) (want (exp-between 0 n 0))
+         (fs (spec-new 488)) (cnt (zalloc 8)) (met (spec-new 64)) (ctrl (zalloc 32)))
+    (w32 fs 8 1) (w32 fs 16 1) (w32 fs 24 0) (w32 fs 56 7) (w64 fs 152 n) (w64 fs 160 5)
+    (w64 fs 168 10) (w64 fs 232 30)
+    (let* ((a (rc= ctx "upload filter col" up 0))
+           (r1 (dwl-filter e fs cnt 0)) (b (rc= ctx "filter out_cap overflow" r1 6))
+           (c (chk ctx "filter overflow still reports the exact count" (fx= (rd64 cnt 0) want))))
+      (w64 fs 160 n)
+      (let* ((r2 (dwl-filter e fs cnt met)) (d (rc= ctx "filter" r2 0))
+             (f (chk ctx "filter count == CPU count" (fx= (rd64 cnt 0) want)))
+             (g (chk ctx "filter reports GPU event time" (> (ffi-read-f64 met 16) 0.0)))
+             (out (down32 e 1 want ctrl))
+             (h (rc= ctx "download filter indices" (rd64 ctrl 0) 0))
+             (k (chk ctx "filter indices == CPU row order" (idx-ok? out 0 n 0))))
+        (w32 fs 20 4)
+        (let* ((r3 (dwl-filter e fs cnt 0)) (l (rc= ctx "filter lookback" r3 0))
+               (m (chk ctx "lookback count parity" (fx= (rd64 cnt 0) want))))
+          (lv-free out) (lv-free valid) (lv-free fs) (lv-free cnt) (lv-free met) (lv-free ctrl)
+          (+ (+ a b) (+ (+ c d) (+ (+ f g) (+ (+ h k) (+ l m))))))))))
+;; True when keys ascend, every key came from input row val (gen 1 val), and ties keep ascending original rows (stability).
+(def- sorted-ok? ((ok int) (ov int) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((not (fx= (ffi-read-i32 ok (fx* i 4)) (gen 1 (r32 ov (fx* i 4))))) nil)
+        ((and (fx> i 0) (fx< (ffi-read-i32 ok (fx* i 4)) (ffi-read-i32 ok (fx* (fx- i 1) 4)))) nil)
+        ((and (fx> i 0) (fx= (ffi-read-i32 ok (fx* i 4)) (ffi-read-i32 ok (fx* (fx- i 1) 4)))
+              (fx<= (r32 ov (fx* i 4)) (r32 ov (fx* (fx- i 1) 4)))) nil)
+        (t (sorted-ok? ok ov (fx+ i 1) n))))
+;; Sum of val outputs (a permutation of 0..n-1 sums to n(n-1)/2).
+(def- vsum ((ov int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (vsum ov (fx+ i 1) n (fx+ acc (r32 ov (fx* i 4))))))
+;; i32 radix sort with payload over 2000 rows against the stable-sort properties.
+(def- t-sort ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((n 2000) (u1 (up32 e 0 n 1 0 1)) (u2 (up32 e 1 n 2 0 2)) (ss (spec-new 48)) (ctrl (zalloc 32)))
+    (w32 ss 8 0) (w32 ss 12 1) (w32 ss 16 2) (w32 ss 20 3) (w32 ss 24 1) (w32 ss 28 0) (w64 ss 40 n)
+    (let* ((a (rc= ctx "upload sort keys" u1 0)) (a2 (rc= ctx "upload sort vals" u2 0))
+           (b (rc= ctx "radix sort i32 + payload" (dwl-sort e ss 0) 0))
+           (ok (down32 e 2 n ctrl)) (c (rc= ctx "download sorted keys" (rd64 ctrl 0) 0))
+           (ov (down32 e 3 n ctrl)) (d (rc= ctx "download sorted vals" (rd64 ctrl 0) 0))
+           (f (chk ctx "sorted keys ascending, payload follows its key, ties stable" (sorted-ok? ok ov 0 n)))
+           (g (chk ctx "sorted payload is a permutation of the input rows" (fx= (vsum ov 0 n 0) (fx/ (fx* n (fx- n 1)) 2)))))
+      (lv-free ok) (lv-free ov) (lv-free ss) (lv-free ctrl)
+      (+ (+ a a2) (+ (+ b c) (+ d (+ f g)))))))
+;; SQL-canonical f32 sort: -0.0 canonicalized, NaN last, nullable payload, u32 canonical flag rejected.
+(def- t-sort-f32 ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((fk (zalloc 32)) (fv (zalloc 32)) (vv (zalloc 8)) (ss (spec-new 48)) (ctrl (zalloc 32)) (sk (zalloc 64)) (sv (zalloc 64)) (svv (zalloc 8)))
+    (w32 fk 0 1065353216) (w32 fk 4 2147483648) (w32 fk 8 0) (w32 fk 12 3223322624) (w32 fk 16 2143289344) (w32 fk 20 1077936128)
+    (w32 fk 24 2147483648) (w32 fk 28 1056964608)
+    (w32 fv 0 10) (w32 fv 4 20) (w32 fv 8 30) (w32 fv 12 40) (w32 fv 16 50) (w32 fv 20 60) (w32 fv 24 70) (w32 fv 28 80) (w32 vv 0 85)
+    (w32 ss 8 3) (w32 ss 16 4) (w32 ss 28 3) (w64 ss 40 8)
+    (let* ((a (rc= ctx "upload f32 keys" (dwl-upload e 2 fk 32 0 0 8 5) 0)) (b (rc= ctx "upload u32 payload" (dwl-upload e 3 fv 32 vv 4 8 2) 0))
+           (c (rc= ctx "u32 canonical sort flags rejected" (dwl-sort e ss 0) 1)))
+      (w32 ss 8 2) (w32 ss 12 3) (w32 ss 16 4) (w32 ss 20 5) (w32 ss 24 1)
+      (let* ((d (rc= ctx "f32 SQL-canonical sort" (dwl-sort e ss 0) 0))
+             (f (rc= ctx "download f32 sorted keys" (dwl-download e 4 sk 32 0 0 ctrl (+ ctrl 8)) 0))
+             (g (rc= ctx "download sorted payload" (dwl-download e 5 sv 32 svv 4 ctrl (+ ctrl 8)) 0))
+             (h (chk ctx "-2.5 first, +0.0 group in stable order (40, 20, 30, 70), NaN last (50)"
+                     (and (fx= (r32 sv 0) 40) (fx= (r32 sv 4) 20) (fx= (r32 sv 8) 30) (fx= (r32 sv 12) 70) (fx= (r32 sv 28) 50))))
+             (k (chk ctx "-0.0 canonicalized to +0.0 in the output keys" (and (fx= (r32 sk 4) 0) (fx= (r32 sk 12) 0)))))
+        (lv-free fk) (lv-free fv) (lv-free vv) (lv-free ss) (lv-free ctrl) (lv-free sk) (lv-free sv) (lv-free svv)
+        (+ (+ a b) (+ (+ c d) (+ (+ f g) (+ h k))))))))
+
+;; ----- relational: hash join -----
+;; Number of build rows j in [j, nb) whose key (gen 3) equals k.
+(def- exp-count-key ((k i64) (j i64) (nb i64) (acc i64)) -> i64
+  (if (fx>= j nb) acc (exp-count-key k (fx+ j 1) nb (if (fx= (gen 3 j) k) (fx+ acc 1) acc))))
+;; Expected inner-join match count of build keys (gen 3, nb rows) vs probe keys (gen 4, np rows).
+(def- exp-matches ((i i64) (np i64) (nb i64) (acc i64)) -> i64
+  (if (fx>= i np) acc (exp-matches (fx+ i 1) np nb (fx+ acc (exp-count-key (gen 4 i) 0 nb 0)))))
+;; True when every emitted (probe row, build row) pair has equal keys.
+(def- pairs-ok? ((pr int) (br int) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((not (fx= (gen 4 (r32 pr (fx* i 4))) (gen 3 (r32 br (fx* i 4))))) nil)
+        (t (pairs-ok? pr br (fx+ i 1) n))))
+;; Hash join: duplicate-key rejection and the sentinel / LEFT_OUTER corner cases.
+(def- t-join ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((bk (zalloc 16)) (pk4 (zalloc 16)) (jb (spec-new 32)) (jp (spec-new 48)) (nm (zalloc 8)) (ctrl (zalloc 32)))
+    (w32 bk 0 10) (w32 bk 4 4294967295) (w32 bk 8 20) (w32 bk 12 10)
+    (w32 pk4 0 4294967295) (w32 pk4 4 99) (w32 pk4 8 10) (w32 pk4 12 20)
+    (w32 jb 12 6) (w32 jb 16 1) (w64 jb 24 4)
+    (let* ((a (rc= ctx "upload build keys" (dwl-upload e 6 bk 16 0 0 4 2) 0)) (b (rc= ctx "upload probe keys" (dwl-upload e 7 pk4 16 0 0 4 2) 0))
+           (c (rc= ctx "unique-key build with a duplicate" (dwl-jbuild e jb 0) 7)))
+      (w32 jb 16 0) (w32 jb 20 1)
+      (w32 jp 12 7) (w32 jp 16 8) (w32 jp 20 9) (w32 jp 24 1) (w64 jp 32 4) (w64 jp 40 16)
+      (let* ((d (rc= ctx "join build (deterministic)" (dwl-jbuild e jb 0) 0)) (f (rc= ctx "left-outer probe" (dwl-jprobe e jp nm 0) 0))
+             (g (chk ctx "left-outer match count == 5" (fx= (rd64 nm 0) 5)))
+             (pr (down32 e 8 8 ctrl)) (br (down32 e 9 8 ctrl))
+             (h (chk ctx "left-outer rows (p0->b1, p1->NULL, p2->b0,b3, p3->b2)"
+                     (and (fx= (r32 pr 0) 0) (fx= (r32 br 0) 1) (fx= (r32 pr 4) 1) (fx= (r32 br 4) 4294967295)
+                          (fx= (r32 pr 8) 2) (fx= (r32 br 8) 0) (fx= (r32 pr 12) 2) (fx= (r32 br 12) 3)))))
+        (lv-free pr) (lv-free br) (lv-free bk) (lv-free pk4) (lv-free jb) (lv-free jp) (lv-free nm) (lv-free ctrl)
+        (+ (+ a b) (+ (+ c d) (+ (+ f g) h)))))))
+;; Large inner join (probe i % 50 over build (3 i) % 50) against the CPU nested-loop count and pair-key validity.
+(def- t-join-big ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((jb (spec-new 32)) (jp (spec-new 48)) (nm (zalloc 8)) (ctrl (zalloc 32)) (want (exp-matches 0 1000 200 0)))
+    (w32 jb 12 6) (w32 jb 20 1) (w64 jb 24 200)
+    (w32 jp 12 7) (w32 jp 16 8) (w32 jp 20 9) (w32 jp 24 0) (w64 jp 32 1000) (w64 jp 40 8192)
+    (let* ((a (rc= ctx "upload big build keys" (up32 e 6 200 3 0 2) 0)) (b (rc= ctx "upload big probe keys" (up32 e 7 1000 4 0 2) 0))
+           (c (rc= ctx "big join build" (dwl-jbuild e jb 0) 0)) (d (rc= ctx "big inner probe" (dwl-jprobe e jp nm 0) 0))
+           (f (chk ctx "big join match count == CPU nested loop" (fx= (rd64 nm 0) want)))
+           (pr (down32 e 8 want ctrl)) (br (down32 e 9 want ctrl))
+           (g (chk ctx "every emitted pair has equal keys" (pairs-ok? pr br 0 want))))
+      (lv-free pr) (lv-free br) (lv-free jb) (lv-free jp) (lv-free nm) (lv-free ctrl)
+      (+ (+ a b) (+ (+ c d) (+ f g))))))
+
+;; ----- relational: group-by and TPC-H Q6 -----
+;; CPU sum of (3 i - 1000) over rows with i % 17 == k.
+(def- exp-gsum ((k i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (exp-gsum k (fx+ i 1) n (if (fx= (mod i 17) k) (fx+ acc (gen 6 i)) acc))))
+;; CPU row count with i % 17 == k.
+(def- exp-gcnt ((k i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (exp-gcnt k (fx+ i 1) n (if (fx= (mod i 17) k) (fx+ acc 1) acc))))
+;; True when every output group g in [g, ng) matches the CPU sum/count of its key.
+(def- groups-ok? ((ok int) (os int) (oc int) (g i64) (ng i64) (n i64)) -> bool !ffi
+  (cond ((fx>= g ng) t)
+        ((not (and (fx< (r32 ok (fx* g 4)) 17) (fx= (rd64 os (fx* g 8)) (exp-gsum (r32 ok (fx* g 4)) 0 n 0))
+                   (fx= (rd64 oc (fx* g 8)) (exp-gcnt (r32 ok (fx* g 4)) 0 n 0)))) nil)
+        (t (groups-ok? ok os oc (fx+ g 1) ng n))))
+;; Group-by: i64 SUM overflow rejection and NULL-only group validity.
+(def- t-groupby ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((gk (zalloc 12)) (gv (zalloc 24)) (gvv (zalloc 8)) (asp (spec-new 160)) (ng (zalloc 8)) (ctrl (zalloc 32)))
+    (w32 gk 0 1) (w32 gk 4 1) (w32 gk 8 2) (ffi-write-i64 gv 0 9223372036854775807) (ffi-write-i64 gv 8 5) (ffi-write-i64 gv 16 42) (w32 gvv 0 3)
+    (w32 asp 8 10) (w32 asp 12 12) (w32 asp 16 2) (w32 asp 32 11) (w32 asp 64 13) (w32 asp 96 2) (w32 asp 36 11) (w32 asp 68 14) (w32 asp 100 1)
+    (w64 asp 128 3) (w64 asp 136 8)
+    (let* ((a (rc= ctx "upload group keys" (dwl-upload e 10 gk 12 0 0 3 2) 0)) (b (rc= ctx "upload group vals" (dwl-upload e 11 gv 24 gvv 4 3 3) 0))
+           (c (rc= ctx "SUM(i64) overflow rejected" (dwl-groupby e asp ng 0) 8)))
+      (ffi-write-i64 gv 0 100)
+      (let* ((d (rc= ctx "re-upload group vals" (dwl-upload e 11 gv 24 gvv 4 3 3) 0)) (f (rc= ctx "group-by" (dwl-groupby e asp ng 0) 0))
+             (g (chk ctx "2 groups" (fx= (rd64 ng 0) 2)))
+             (ok (zalloc 16)) (os (zalloc 32)) (ov (zalloc 8)) (oc (zalloc 32))
+             (h (rc= ctx "download group keys" (dwl-download e 12 ok 16 0 0 ctrl (+ ctrl 8)) 0))
+             (k (rc= ctx "download group sums" (dwl-download e 13 os 32 ov 4 ctrl (+ ctrl 8)) 0))
+             (l (rc= ctx "download group counts" (dwl-download e 14 oc 32 0 0 ctrl (+ ctrl 8)) 0))
+             (m (chk ctx "key 1: sum 105, count 2, valid; key 2: count 0, sum NULL"
+                     (if (fx= (r32 ok 0) 1)
+                       (and (fx= (rd64 os 0) 105) (fx= (rd64 oc 0) 2) (fx= (fxand (r32 ov 0) 3) 1)
+                            (fx= (r32 ok 4) 2) (fx= (rd64 oc 8) 0))
+                       (and (fx= (rd64 os 8) 105) (fx= (rd64 oc 8) 2) (fx= (fxand (r32 ov 0) 3) 2)
+                            (fx= (r32 ok 0) 2) (fx= (rd64 oc 0) 0))))))
+        (lv-free ok) (lv-free os) (lv-free ov) (lv-free oc) (lv-free gk) (lv-free gv) (lv-free gvv) (lv-free asp) (lv-free ng) (lv-free ctrl)
+        (+ (+ a b) (+ (+ c d) (+ (+ f g) (+ (+ h k) (+ l m)))))))))
+;; 3000-row group-by oracle (17 groups, SUM(i64) + COUNT(*)).
+(def- t-groupby-big ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((n 3000) (kb (zalloc (fx* n 4))) (vb (zalloc (fx* n 8))) (asp (spec-new 160)) (ng (zalloc 8)) (ctrl (zalloc 32))
+         (_a (fill32 kb 0 n 5)) (_b (fill64 vb 0 n 6)))
+    (w32 asp 8 10) (w32 asp 12 12) (w32 asp 16 2) (w32 asp 32 11) (w32 asp 64 13) (w32 asp 96 2) (w32 asp 68 14) (w32 asp 100 0)
+    (w64 asp 128 n) (w64 asp 136 64)
+    (let* ((a (rc= ctx "upload big group keys" (dwl-upload e 10 kb (fx* n 4) 0 0 n 2) 0))
+           (b (rc= ctx "upload big group vals" (dwl-upload e 11 vb (fx* n 8) 0 0 n 3) 0))
+           (c (rc= ctx "big group-by" (dwl-groupby e asp ng 0) 0)) (d (chk ctx "17 groups" (fx= (rd64 ng 0) 17)))
+           (ok (zalloc 128)) (os (zalloc 256)) (oc (zalloc 256))
+           (f (rc= ctx "download big keys" (dwl-download e 12 ok 128 0 0 ctrl (+ ctrl 8)) 0))
+           (g (rc= ctx "download big sums" (dwl-download e 13 os 256 0 0 ctrl (+ ctrl 8)) 0))
+           (h (rc= ctx "download big counts" (dwl-download e 14 oc 256 0 0 ctrl (+ ctrl 8)) 0))
+           (k (chk ctx "every group sum/count == CPU oracle" (groups-ok? ok os oc 0 17 n))))
+      (lv-free kb) (lv-free vb) (lv-free ok) (lv-free os) (lv-free oc) (lv-free asp) (lv-free ng) (lv-free ctrl)
+      (+ (+ a b) (+ (+ c d) (+ (+ f g) (+ h k)))))))
+;; TPC-H Q6 (4-row fixture): revenue = 100 * 0.06 + 50 * 0.05.
+(def- t-q6 ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((sd (zalloc 16)) (dc (zalloc 32)) (qt (zalloc 32)) (ep (zalloc 32)) (qs (spec-new 160)) (qr (zalloc 8)) (rev (zalloc 8)) (ctrl (zalloc 32)))
+    (w32 sd 0 8800) (w32 sd 4 8800) (w32 sd 8 9200) (w32 sd 12 8800)
+    (ffi-write-f64 dc 0 0.06) (ffi-write-f64 dc 8 0.08) (ffi-write-f64 dc 16 0.06) (ffi-write-f64 dc 24 0.05)
+    (ffi-write-f64 qt 0 10.0) (ffi-write-f64 qt 8 10.0) (ffi-write-f64 qt 16 10.0) (ffi-write-f64 qt 24 20.0)
+    (ffi-write-f64 ep 0 100.0) (ffi-write-f64 ep 8 200.0) (ffi-write-f64 ep 16 300.0) (ffi-write-f64 ep 24 50.0)
+    (w32 qs 8 1) (w32 qs 16 0) (w32 qs 20 1) (w32 qs 24 2) (w32 qs 28 3) (w32 qs 64 4) (w64 qs 144 4) (w64 qs 152 1)
+    (let* ((a (rc= ctx "upload q6 shipdate" (dwl-upload e 0 sd 16 0 0 4 1) 0)) (b (rc= ctx "upload q6 discount" (dwl-upload e 1 dc 32 0 0 4 6) 0))
+           (c (rc= ctx "upload q6 quantity" (dwl-upload e 2 qt 32 0 0 4 6) 0)) (d (rc= ctx "upload q6 price" (dwl-upload e 3 ep 32 0 0 4 6) 0))
+           (f (rc= ctx "tpch q6" (dwl-tpch e qs qr 0) 0)) (g (chk ctx "q6 returns one row" (fx= (rd64 qr 0) 1)))
+           (h (rc= ctx "download q6 revenue" (dwl-download e 4 rev 8 0 0 ctrl (+ ctrl 8)) 0))
+           (k (chk ctx "q6 revenue == CPU oracle" (< (absf (- (ffi-read-f64 rev 0) (+ (* 100.0 0.06) (* 50.0 0.05)))) 1e-12))))
+      (lv-free sd) (lv-free dc) (lv-free qt) (lv-free ep) (lv-free qs) (lv-free qr) (lv-free rev) (lv-free ctrl)
+      (+ (+ a b) (+ (+ c d) (+ (+ f g) (+ h k)))))))
+
+;; ----- vectors -----
+;; f32 fixture value of the base (kind 0) or query (kind 1) element at flat index i, a multiple of 0.25.
+(def- vgen ((kind i64) (i i64)) -> f64
+  (if (fx= kind 0) (* (f64 (fx- (mod (fx* i 17) 31) 15)) 0.25) (* (f64 (fx- (mod (fx* i 13) 29) 14)) 0.25)))
+;; Fills an f32 buffer with vector fixture kind for elements i..n-1.
+(def- fillf ((p int) (i i64) (n i64) (kind i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* i 4) (vgen kind i)) (fillf p (fx+ i 1) n kind))))
+;; Squared L2 distance between query row qi and base row bi (d dims); exact in f32 for the fixture values.
+(def- cpu-l2 ((qi i64) (bi i64) (d i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j d) acc
+    (let ((df (- (vgen 1 (fx+ (fx* qi d) j)) (vgen 0 (fx+ (fx* bi d) j))))) (cpu-l2 qi bi d (fx+ j 1) (+ acc (* df df))))))
+;; Index of the best not-yet-taken base row for query qi under (distance, id) order, or -1; taken[] marks chosen rows.
+(def- best-row ((qi i64) (n i64) (d i64) (taken int) (i i64) (bi i64) (bd f64)) -> i64 !ffi
+  (cond ((fx>= i n) bi)
+        ((not (fx= (ffi-read-i32 taken (fx* i 4)) 0)) (best-row qi n d taken (fx+ i 1) bi bd))
+        (t (let ((di (cpu-l2 qi i d 0 0.0)))
+             (if (or (fx< bi 0) (< di bd)) (best-row qi n d taken (fx+ i 1) i di) (best-row qi n d taken (fx+ i 1) bi bd))))))
+;; True when result row r..k-1 of query qi equals the CPU top-k (ids and bit-exact distances), consuming taken[].
+(def- topk-ok? ((hd int) (hi int) (qi i64) (n i64) (d i64) (k i64) (r i64) (taken int)) -> bool !ffi
+  (if (fx>= r k) t
+    (let ((b (best-row qi n d taken 0 -1 0.0)))
+      (progn (ffi-write-i32 taken (fx* b 4) 1)
+             (and (fx= (r32 hi (fx* (fx+ (fx* qi k) r) 4)) b) (f64= (ffi-read-f32 hd (fx* (fx+ (fx* qi k) r) 4)) (cpu-l2 qi b d 0 0.0))
+                  (topk-ok? hd hi qi n d k (fx+ r 1) taken))))))
+;; True when every query's top-k equals the CPU oracle.
+(def- all-topk-ok? ((hd int) (hi int) (qi i64) (q i64) (n i64) (d i64) (k i64)) -> bool !ffi
+  (if (fx>= qi q) t
+    (let* ((taken (zalloc (fx* n 4))) (ok (topk-ok? hd hi qi n d k 0 taken)))
+      (lv-free taken)
+      (and ok (all-topk-ok? hd hi (fx+ qi 1) q n d k)))))
+;; Uploads the 64 x 16 base and 2 x 16 query fixtures through the dtype-5 (f32) vector API.
+(def- vec-up ((e int) (base int) (qry int)) -> i64 !ffi
+  (let ((a (dwl-vbase e base 4096 64 16 16 5 0 0))) (if (fx= a 0) (dwl-vquery e qry 128 2 16 16 5 0 0) a)))
+;; Exact FP32 L2 search vs the CPU top-5 oracle (ids and bit-exact distances).
+(def- t-vec-exact ((ctx int) (e int) (base int) (qry int)) -> i64 (!io !ffi)
+  (let* ((a (rc= ctx "upload vectors" (vec-up e base qry) 0)) (vs (spec-new 48)) (hd (zalloc 40)) (hi (zalloc 40)) (oq (zalloc 8)) (ok (zalloc 8)))
+    (w32 vs 8 64) (w32 vs 12 2) (w32 vs 16 16) (w32 vs 20 5) (w32 vs 28 0)
+    (let* ((b (rc= ctx "exact search" (dwl-vexact e vs 0) 0)) (c (rc= ctx "download exact results" (dwl-vdown e hd 10 hi 10 oq ok) 0))
+           (d (chk ctx "exact result shape (2 queries x 5)" (and (fx= (r32 oq 0) 2) (fx= (r32 ok 0) 5))))
+           (f (chk ctx "exact top-5 == CPU oracle (ids, bit-exact distances)" (all-topk-ok? hd hi 0 2 64 16 5))))
+      (lv-free vs) (lv-free hd) (lv-free hi) (lv-free oq) (lv-free ok)
+      (+ (+ a b) (+ c (+ d f))))))
+;; Writes the 32 neighbors of ring row i from slot j.
+(def- fill-adj-row ((p int) (i i64) (j i64)) -> i64 !ffi
+  (if (fx>= j 32) 0 (progn (w32 p (fx* (fx+ (fx* i 32) j) 4) (mod (fx+ (fx+ i j) 1) 64)) (fill-adj-row p i (fx+ j 1)))))
+;; Fills the ring adjacency adj[i][d] = (i + d + 1) % 64 for rows i..63.
+(def- fill-adj ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64) 0 (progn (fill-adj-row p i 0) (fill-adj p (fx+ i 1)))))
+;; Deterministic 1-D graph fixture: base row i = (i, 0, ..., 0) (dim 16), so the squared L2 distance of a query whose first component is c to
+;; row i is exactly (i - c)^2 in f32 and the strict (distance, id) order is total. Rows i..63 are written.
+(def- fill-line-base ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 64) 0 (progn (ffi-write-f32 p (fx* (fx* i 16) 4) (f64 i)) (fill-line-base p (fx+ i 1)))))
+;; Expected top-5 ids of the 4 graph queries (centres 0, 32, 56, 63) in (distance, id) order, and their exact squared distances.
+(def- graph-exp-ids () -> (list i64) '(0 1 2 3 4 32 31 33 30 34 56 55 57 54 58 63 62 61 60 59))
+;; Exact squared L2 distances matching graph-exp-ids.
+(def- graph-exp-dists () -> (list i64) '(0 1 4 9 16 0 1 1 4 4 0 1 1 4 4 0 1 4 9 16))
+;; True when result slot ix of every query q.. matches the exact expected id and bit-exact distance.
+(def- graph-exact? ((hd int) (hi int) (ix i64) (n i64)) -> bool !ffi
+  (cond ((fx>= ix n) t)
+        ((and (fx= (r32 hi (fx* ix 4)) (nth ix (graph-exp-ids))) (f64= (ffi-read-f32 hd (fx* ix 4)) (f64 (nth ix (graph-exp-dists)))))
+         (graph-exact? hd hi (fx+ ix 1) n))
+        (t nil)))
+;; True when two of the 5 ids of one query row (slots base..base+4) are equal (pairs a < b).
+(def- row-dup? ((hi int) (base i64) (a i64) (b i64)) -> bool !ffi
+  (cond ((fx>= a 5) nil)
+        ((fx>= b 5) (row-dup? hi base (fx+ a 1) (fx+ a 2)))
+        ((fx= (r32 hi (fx* (fx+ base a) 4)) (r32 hi (fx* (fx+ base b) 4))) t)
+        (t (row-dup? hi base a (fx+ b 1)))))
+;; True when any query row q..nq-1 returned a duplicate id.
+(def- any-dup? ((hi int) (q i64) (nq i64)) -> bool !ffi
+  (if (fx>= q nq) nil (or (row-dup? hi (fx* q 5) 0 1) (any-dup? hi (fx+ q 1) nq))))
+;; Sort key of base row id for query centre c: squared L2 distance of the 1-D line fixture times 1024 plus the row id, so ascending keys are
+;; exactly the (distance, id) total order.
+(def- seed-key ((id i64) (c i64)) -> i64 (fx+ (fx* (fx* (fx- id c) (fx- id c)) 1024) id))
+;; Keys of every seed id for centre c.
+(def- seed-key-list ((ids (list i64)) (c i64)) -> (list i64)
+  (if (null ids) nil (cons (seed-key (car ids) c) (seed-key-list (cdr ids) c))))
+;; Inserts key k into the ascending list xs.
+(def- ins-key ((k i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list k)) ((fx< k (car xs)) (cons k xs)) (t (cons (car xs) (ins-key k (cdr xs))))))
+;; Ascending sort of xs (insertion sort; at most 16 keys).
+(def- sort-keys ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-keys (cdr xs) (ins-key (car xs) acc))))
+;; True when result slots r..k-1 of query q equal the expected sorted keys (row id and bit-exact squared distance).
+(def- seed-row-ok? ((hd int) (hi int) (q i64) (r i64) (k i64) (keys (list i64))) -> bool !ffi
+  (cond ((fx>= r k) t)
+        ((not (and (fx= (r32 hi (fx* (fx+ (fx* q k) r) 4)) (mod (car keys) 1024))
+                   (f64= (ffi-read-f32 hd (fx* (fx+ (fx* q k) r) 4)) (f64 (fx/ (car keys) 1024))))) nil)
+        (t (seed-row-ok? hd hi q (fx+ r 1) k (cdr keys)))))
+;; True when every query's top-5 equals the CPU model of the seed-only search (centres 0, 32, 56, 63; entry 0, itopk 16, 64 nodes, RNG seed rng).
+(def- seed-all-ok? ((hd int) (hi int) (q i64) (rng i64)) -> bool !ffi
+  (cond ((fx>= q 4) t)
+        ((not (seed-row-ok? hd hi q 0 5 (sort-keys (seed-key-list (cm/graph-seed-ids q rng 0 16 64) (nth q (list 0 32 56 63))) nil))) nil)
+        (t (seed-all-ok? hd hi (fx+ q 1) rng))))
+;; Seed-mode-1 search with max_steps = 0 and a fixed RNG seed: the result is exactly the top-5 of the seed batch (entry node plus the hash-drawn
+;; nodes), so the CTA-parallel phase 2b merge of a multi-candidate scored batch is checked against the CPU model (dw_cpu_model graph-seed-ids,
+;; proven equal to the emitted mixer PTX in test_dw_ptx_oracles.aln). Restores the beam parameters afterwards.
+(def- graph-seed-check ((ctx int) (e int) (gs int) (hd int) (hi int) (oq int) (ok int)) -> i64 (!io !ffi)
+  (progn
+    (w32 gs 36 0) (w32 gs 52 1) (w64 gs 64 12345)
+    (let* ((a (rc= ctx "graph seed-mode-1 search (max_steps = 0)" (dwl-graph-search e gs 0) 0))
+           (b (rc= ctx "download graph seed-only results" (dwl-vdown e hd 20 hi 20 oq ok) 0))
+           (c (chk ctx "graph seed-only top-5 == CPU seed-set model (fixed RNG: sorted ids and bit-exact distances)" (seed-all-ok? hd hi 0 12345))))
+      (w32 gs 36 8) (w32 gs 52 0) (w64 gs 64 0)
+      (+ a (+ b c)))))
+;; Flat degree-32 ring graph search (adj[i][d] = (i + d + 1) % 64, entry node 0) on a dedicated engine whose visited table has the minimum
+;; 64 slots, so the 64 nodes saturate it: revisits and duplicate candidates reach the CTA-parallel beam merge. Query centres 0 (every
+;; candidate arrives in rank order: tail inserts then rejections), 32 (every candidate improves on the list: head inserts with full tail
+;; shifts, equal-distance ties broken by id) and 56 / 63 (the list is flooded by repeat candidates, i.e. duplicate transitions, plus
+;; rejections and inserts). The top-5 ids must equal the exact expected sorted lists, carry bit-exact distances and contain no duplicate id.
+(def- t-vec-graph ((ctx int)) -> i64 (!io !ffi)
+  (let* ((cfg (cfg-new 5)) (cell (zalloc 8)) (_v (w32 cfg 88 64)) (rc (dwl-create cfg cell)))
+    (if (not (fx= rc 0)) (rc= ctx "graph engine create" rc 0)
+      (let* ((e (eng-of cell)) (base (zalloc 4096)) (qry (zalloc 256)) (adj (zalloc 8192)) (args (zalloc 144)) (gs (spec-new 72))
+             (hd (zalloc 80)) (hi (zalloc 80)) (oq (zalloc 8)) (ok (zalloc 8)) (_f (fill-line-base base 0)) (_a (fill-adj adj 0)))
+        (ffi-write-f32 qry 0 0.0) (ffi-write-f32 qry 64 32.0) (ffi-write-f32 qry 128 56.0) (ffi-write-f32 qry 192 63.0)
+        (pk args 0 e) (pk args 1 32) (pk args 5 0) (pk args 6 adj) (pk args 7 2048)
+        (w32 gs 8 64) (w32 gs 12 4) (w32 gs 16 16) (w32 gs 20 5) (w32 gs 28 16) (w32 gs 32 2) (w32 gs 36 8) (w32 gs 40 0) (w32 gs 52 0)
+        (let* ((a (rc= ctx "graph base upload" (dwl-vbase e base 4096 64 16 16 5 0 0) 0))
+               (a2 (rc= ctx "graph query upload" (dwl-vquery e qry 256 4 16 16 5 0 0) 0))
+               (b (rc= ctx "graph load (flat deg 32)" (dwl-graph-load args) 0)) (c (rc= ctx "graph search" (dwl-graph-search e gs 0) 0))
+               (d (rc= ctx "download graph results" (dwl-vdown e hd 20 hi 20 oq ok) 0))
+               (f (chk ctx "graph result shape (4 queries x 5)" (and (fx= (r32 oq 0) 4) (fx= (r32 ok 0) 5))))
+               (g (chk ctx "graph results contain no duplicate id" (not (any-dup? hi 0 4))))
+               (k (chk ctx "graph top-5 ids and distances == exact expected sorted lists (insert / reject / duplicate transitions)"
+                       (graph-exact? hd hi 0 20)))
+               (k2 (graph-seed-check ctx e gs hd hi oq ok))
+               (l (rc= ctx "graph invalidate" (dwl-invalidate e) 0))
+               (m (rc= ctx "graph search after invalidate rejected" (dwl-graph-search e gs 0) 1)))
+          (dwl-destroy e) (lv-free cfg) (lv-free cell) (lv-free base) (lv-free qry) (lv-free adj) (lv-free args) (lv-free gs)
+          (lv-free hd) (lv-free hi) (lv-free oq) (lv-free ok)
+          (+ (+ a a2) (+ (+ b c) (+ (+ d f) (+ (+ g k) (+ k2 (+ l m)))))))))))
+;; Marks every IVF posting id slot invalid (DW_NULL_ROW) for slots i..63.
+(def- fill-ones ((p int) (i i64)) -> i64 !ffi (if (fx>= i 64) 0 (progn (w32 p (fx* i 4) 4294967295) (fill-ones p (fx+ i 1)))))
+;; 2-list residual-IP IVF-PQ where <q, centroid> flips the global winner; import-only plans reject a build.
+(def- t-vec-ivf ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((cent (zalloc 128)) (cb (zalloc 16384)) (offs (zalloc 12)) (lens (zalloc 8)) (codes (zalloc 256)) (ids (zalloc 256)) (args (zalloc 144))
+         (qip (zalloc 64)) (iv (spec-new 56)) (hd (zalloc 40)) (hi (zalloc 40)) (oq (zalloc 8)) (ok (zalloc 8)))
+    (ffi-write-f32 cent 0 1.0) (ffi-write-f32 cent 64 10.0)
+    (w32 offs 4 32) (w32 offs 8 64) (w32 lens 0 1) (w32 lens 4 1)
+    (fill-ones ids 0) (w32 ids 0 0) (w32 ids 128 1) (ffi-write-f32 qip 0 1.0)
+    (pk args 0 e) (pk args 1 2) (pk args 2 4) (pk args 3 1) (pk args 4 0) (pk args 5 1) (pk args 6 cent) (pk args 7 32)
+    (pk args 8 cb) (pk args 9 4096) (pk args 10 offs) (pk args 11 3) (pk args 12 lens) (pk args 13 2) (pk args 14 codes) (pk args 15 256)
+    (pk args 16 ids) (pk args 17 64)
+    (w32 iv 8 64) (w32 iv 12 1) (w32 iv 16 16) (w32 iv 20 2) (w32 iv 24 2) (w32 iv 28 2) (w32 iv 32 1)
+    (let* ((a (rc= ctx "ivfpq load prebuilt (residual IP)" (dwl-ivf-load args) 0))
+           (b (rc= ctx "ivfpq build rejected on an import-only plan" (dwl-ivf-build e 2 4 1 0 1 5 1 0) 2))
+           (c (rc= ctx "upload ivf query" (dwl-vquery e qip 64 1 16 16 5 0 0) 0)) (d (rc= ctx "ivfpq search" (dwl-ivf-search e iv 0) 0))
+           (f (rc= ctx "download ivf results" (dwl-vdown e hd 10 hi 10 oq ok) 0))
+           (g (chk ctx "IVF-PQ residual-IP winner is list 1 (id 1, score 10), runner-up id 0"
+                   (and (fx= (r32 hi 0) 1) (< (absf (- (ffi-read-f32 hd 0) 10.0)) 1e-5) (fx= (r32 hi 4) 0)))))
+      (lv-free cent) (lv-free cb) (lv-free offs) (lv-free lens) (lv-free codes) (lv-free ids) (lv-free args) (lv-free qip) (lv-free iv)
+      (lv-free hd) (lv-free hi) (lv-free oq) (lv-free ok)
+      (+ (+ a b) (+ (+ c d) (+ f g))))))
+;; int8 vectors whose per-vector scales are adjacent f32 values: the identical decoded vector must score exactly 0.0 and win.
+(def- t-vec-int8 ((ctx int)) -> i64 (!io !ffi)
+  (let* ((cfg (cfg-new 9)) (cell (zalloc 8)) (rc (dwl-create cfg cell)))
+    (if (not (fx= rc 0)) (rc= ctx "int8 engine create" rc 0)
+      (let* ((e (eng-of cell)) (b (zalloc 8)) (q (zalloc 8)) (bsc (zalloc 8)) (qsc (zalloc 8)) (vs (spec-new 48)) (hd (zalloc 16)) (hi (zalloc 16))
+             (oq (zalloc 8)) (ok (zalloc 8)))
+        (w32 b 0 16843009) (w32 q 0 1) (w32 bsc 0 1399379109) (w32 bsc 4 1399379108) (w32 qsc 0 1399379109)
+        (w32 vs 8 2) (w32 vs 12 1) (w32 vs 16 1) (w32 vs 20 2) (w32 vs 28 0)
+        (let* ((a (rc= ctx "upload int8 base" (dwl-vbase e b 2 2 1 1 9 bsc 2) 0)) (c (rc= ctx "upload int8 query" (dwl-vquery e q 1 1 1 1 9 qsc 1) 0))
+               (d (rc= ctx "int8 exact search" (dwl-vexact e vs 0) 0)) (f (rc= ctx "download int8 results" (dwl-vdown e hd 2 hi 2 oq ok) 0))
+               (g (chk ctx "identical decoded vector scores exactly 0.0 and beats its neighbour"
+                       (and (fx= (r32 hi 0) 0) (f64= (ffi-read-f32 hd 0) 0.0) (fx= (r32 hi 4) 1) (> (ffi-read-f32 hd 4) 0.0)))))
+          (dwl-destroy e) (lv-free cfg) (lv-free cell) (lv-free b) (lv-free q) (lv-free bsc) (lv-free qsc) (lv-free vs)
+          (lv-free hd) (lv-free hi) (lv-free oq) (lv-free ok)
+          (+ (+ a c) (+ d (+ f g))))))))
+
+;; ----- FFI shims -----
+;; _aln scalar-ABI round trip and its disjoint negative error channel.
+(def- t-aln ((ctx int)) -> i64 (!io !ffi)
+  (let* ((a (chk ctx "aln create rejects a bad device with -DW_ERR_INVALID_ARG" (fx= (dwl-a-create -1 8 256 8) -1)))
+         (h (dwl-a-create 0 8 256 8)) (b (chk ctx "aln engine create" (fx>= h 1))))
+    (if (fx< h 1) (+ a b)
+      (let* ((tk (dwl-a-acquire h)) (c (chk ctx "aln acquire lease" (fx>= tk 1)))
+             (d (chk ctx "aln stage write/read round trip" (and (fx= (dwl-a-write h tk 0 42) 0) (fx= (dwl-a-read h tk 0) 42))))
+             (f (chk ctx "aln has_valid narrowing rejected" (fx= (dwl-a-begin h tk 0 1 1 4294967297) -1)))
+             (g (chk ctx "aln begin/commit/finalize"
+                     (and (fx= (dwl-a-begin h tk 0 1 1 0) 0) (fx= (dwl-a-commit h tk 0 0 1 0) 0) (fx= (dwl-a-final h tk 0) 0))))
+             (k (chk ctx "aln destroy" (fx= (dwl-a-destroy h) 0))))
+        (+ (+ a b) (+ (+ c d) (+ f (+ g k))))))))
+
+;; ----- suites -----
+;; All functional suites on one engine (relational + vectors), then the dedicated-engine graph, int8 dtype and FFI shim suites.
+(def- run-all ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((base (zalloc 4096)) (qry (zalloc 128)) (_a (fillf base 0 1024 0)) (_b (fillf qry 0 32 1))
+         (r1 (t-filter ctx e)) (r2 (t-sort ctx e)) (r3 (t-sort-f32 ctx e)) (r4 (t-join ctx e)) (r5 (t-join-big ctx e))
+         (r6 (t-groupby ctx e)) (r7 (t-groupby-big ctx e)) (r8 (t-q6 ctx e))
+         (r9 (t-vec-exact ctx e base qry)) (r10 (t-vec-graph ctx)) (r11 (t-vec-ivf ctx e))
+         (r12 (t-vec-int8 ctx)) (r13 (t-aln ctx)))
+    (lv-free base) (lv-free qry)
+    (+ (+ (+ r1 r2) (+ r3 r4)) (+ (+ (+ r5 r6) (+ r7 r8)) (+ (+ (+ r9 r10) (+ r11 r12)) r13)))))
+;; Parses the decimal digits of s[i..n) (stops at the first non-digit); -1 when there is no digit at all.
+(def- digits ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (or (fx>= i n) (fx< (byte s i) 48) (fx> (byte s i) 57)) (if seen acc -1)
+    (digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) t)))
+;; Resident set size in pages from /proc/self/statm; -1 (fail closed, never a silent 0) when the file is unreadable or has no resident field.
+(def- rss-pages () -> i64 !fs-ro
+  (if (null (sys-lstat "/proc/self/statm")) -1
+    (let* ((s (read-file "/proc/self/statm")) (a (string-find s " " 0)))
+      (if (fx< a 0) -1 (digits s (fx+ a 1) (len s) 0 nil)))))
+
+;; ----- gate-z: steady-state allocation gate over every operator family -----
+;; The fixture block is a zeroed array of u64 slots (spec structs, host buffers, the FFI lease engine) prepared OUTSIDE the metered window,
+;; so a steady-state pass only issues engine calls on already-allocated memory.
+(def- G_FS () -> i64 0)
+;; Fixture slot: filter spec with the lookback flag.
+(def- G_FSL () -> i64 1)
+;; Fixture slot: filter spec with out_cap = 1 (capacity-overflow path).
+(def- G_FSB () -> i64 2)
+;; Fixture slot: filter match count cell.
+(def- G_CNT () -> i64 3)
+;; Fixture slot: radix sort spec.
+(def- G_SS () -> i64 4)
+;; Fixture slot: hash join build spec.
+(def- G_JB () -> i64 5)
+;; Fixture slot: hash join probe spec.
+(def- G_JP () -> i64 6)
+;; Fixture slot: join match count cell.
+(def- G_NM () -> i64 7)
+;; Fixture slot: group-by spec.
+(def- G_AS () -> i64 8)
+;; Fixture slot: group count cell.
+(def- G_NG () -> i64 9)
+;; Fixture slot: TPC-H Q6 spec.
+(def- G_QS () -> i64 10)
+;; Fixture slot: TPC-H Q6 spec with out_cap = 0 (host-validated capacity rejection).
+(def- G_QSB () -> i64 11)
+;; Fixture slot: Q6 output row count cell.
+(def- G_QR () -> i64 12)
+;; Fixture slot: exact search spec.
+(def- G_VS () -> i64 13)
+;; Fixture slot: IVF-PQ search spec.
+(def- G_IV () -> i64 14)
+;; Fixture slot: graph search spec.
+(def- G_GS () -> i64 15)
+;; Fixture slot: vector result distance buffer.
+(def- G_HD () -> i64 16)
+;; Fixture slot: vector result id buffer.
+(def- G_HI () -> i64 17)
+;; Fixture slot: result shape cells (out_q at 0, out_k at 8).
+(def- G_OQ () -> i64 18)
+;; Fixture slot: second result shape cell block.
+(def- G_OK () -> i64 19)
+;; Fixture slot: query matrix (2 x 16 f32).
+(def- G_QRY () -> i64 20)
+;; Fixture slot: column upload data (2000 x i32).
+(def- G_UB () -> i64 21)
+;; Fixture slot: column upload validity words (63 x u32).
+(def- G_UV () -> i64 22)
+;; Fixture slot: column download data buffer.
+(def- G_DB () -> i64 23)
+;; Fixture slot: column download validity buffer.
+(def- G_DV () -> i64 24)
+;; Fixture slot: download control cells (rc at 0, n_rows at 8, dtype at 16).
+(def- G_CT () -> i64 25)
+;; Fixture slot: FFI engine handle cell.
+(def- G_FH () -> i64 26)
+;; Fixture slot: FFI lease token cell.
+(def- G_FT () -> i64 27)
+;; Fixture slot: FFI lease write source (64 x u32).
+(def- G_FW () -> i64 28)
+;; Fixture slot: 1 when the run is against an explicitly identified mock driver (DW_LIVE_MOCK_DRIVER=1), else 0 (hardware).
+(def- G_MOCK () -> i64 29)
+;; True when the fixture records an explicitly identified mock driver run.
+(def- mock-run? ((fx int)) -> bool !ffi (fx= (rd64 fx (fx* (G_MOCK) 8)) 1))
+;; Reads fixture slot i.
+(def- fxp ((fx int) (i i64)) -> int !ffi (ffi-read-u64 fx (fx* i 8)))
+;; Stores pointer p into fixture slot i.
+(def- fxset ((fx int) (i i64) (p int)) -> i64 !ffi (progn (ffi-write-u64 fx (fx* i 8) p) 0))
+;; Filter spec over 2000 rows of column 0 (BETWEEN 10 AND 30), output index column 1, with the given flags and output capacity.
+(def- set-filter ((fs int) (flags i64) (cap i64)) -> i64 !ffi
+  (progn (w32 fs 8 1) (w32 fs 16 1) (w32 fs 20 flags) (w32 fs 24 0) (w32 fs 56 7) (w64 fs 152 2000) (w64 fs 160 cap) (w64 fs 168 10) (w64 fs 232 30) 0))
+;; TPC-H Q6 spec over columns 15..18 (4 rows) writing column 19 with the given output capacity.
+(def- set-q6 ((qs int) (cap i64)) -> i64 !ffi
+  (progn (w32 qs 8 1) (w32 qs 16 15) (w32 qs 20 16) (w32 qs 24 17) (w32 qs 28 18) (w32 qs 64 19) (w64 qs 144 4) (w64 qs 152 cap) 0))
+;; Builds the relational operator specs of the fixture.
+(def- gz-rel-specs ((fx int)) -> i64 !ffi
+  (let ((ss (spec-new 48)) (jb (spec-new 32)) (jp (spec-new 48)) (asp (spec-new 160)))
+    (w32 ss 8 2) (w32 ss 12 3) (w32 ss 16 4) (w32 ss 20 5) (w32 ss 24 1) (w32 ss 28 0) (w64 ss 40 1000)
+    (w32 jb 12 6) (w32 jb 20 1) (w64 jb 24 200)
+    (w32 jp 12 7) (w32 jp 16 8) (w32 jp 20 9) (w32 jp 24 0) (w64 jp 32 1000) (w64 jp 40 8192)
+    (w32 asp 8 10) (w32 asp 12 12) (w32 asp 16 2) (w32 asp 32 11) (w32 asp 64 13) (w32 asp 96 2) (w32 asp 68 14) (w32 asp 100 0)
+    (w64 asp 128 1000) (w64 asp 136 64)
+    (fxset fx (G_SS) ss) (fxset fx (G_JB) jb) (fxset fx (G_JP) jp) (fxset fx (G_AS) asp)))
+;; Builds the filter, Q6 and vector search specs plus every host buffer and result cell of the fixture.
+(def- gz-fixture () -> int !ffi
+  (let ((fx (zalloc 256)) (fs (spec-new 488)) (fsl (spec-new 488)) (fsb (spec-new 488)) (qs (spec-new 160)) (qsb (spec-new 160))
+        (vs (spec-new 48)) (iv (spec-new 56)) (gs (spec-new 72)) (qry (zalloc 128)))
+    (set-filter fs 0 2000) (set-filter fsl 4 2000) (set-filter fsb 0 1) (set-q6 qs 1) (set-q6 qsb 0)
+    (w32 vs 8 64) (w32 vs 12 2) (w32 vs 16 16) (w32 vs 20 5) (w32 vs 28 0)
+    (w32 iv 8 64) (w32 iv 12 2) (w32 iv 16 16) (w32 iv 20 2) (w32 iv 24 2) (w32 iv 28 2) (w32 iv 32 1)
+    (w32 gs 8 64) (w32 gs 12 2) (w32 gs 16 16) (w32 gs 20 5) (w32 gs 28 16) (w32 gs 32 2) (w32 gs 36 8) (w32 gs 40 0) (w32 gs 52 0)
+    (fillf qry 0 32 1)
+    (fxset fx (G_FS) fs) (fxset fx (G_FSL) fsl) (fxset fx (G_FSB) fsb) (fxset fx (G_CNT) (zalloc 8))
+    (fxset fx (G_NM) (zalloc 8)) (fxset fx (G_NG) (zalloc 8)) (fxset fx (G_QS) qs) (fxset fx (G_QSB) qsb) (fxset fx (G_QR) (zalloc 8))
+    (fxset fx (G_VS) vs) (fxset fx (G_IV) iv) (fxset fx (G_GS) gs) (fxset fx (G_HD) (zalloc 40)) (fxset fx (G_HI) (zalloc 40))
+    (fxset fx (G_OQ) (zalloc 8)) (fxset fx (G_OK) (zalloc 8)) (fxset fx (G_QRY) qry)
+    (fxset fx (G_UB) (zalloc 8064)) (fxset fx (G_UV) (zalloc 256)) (fxset fx (G_DB) (zalloc 8064)) (fxset fx (G_DV) (zalloc 256))
+    (fxset fx (G_CT) (zalloc 32)) (fxset fx (G_FH) (zalloc 8)) (fxset fx (G_FT) (zalloc 8)) (fxset fx (G_FW) (zalloc 256))
+    (gz-rel-specs fx)
+    (fxset fx (G_MOCK) (if (env-flag? "DW_LIVE_MOCK_DRIVER") 1 0))
+    fx))
+;; Uploads every input column, the vector fixtures (base, queries, IVF-PQ postings, ring graph) and creates the FFI lease engine.
+(def- gz-setup ((ctx int) (e int) (fx int)) -> i64 (!io !ffi)
+  (let* ((valid (fxp fx (G_UV))) (ub (fxp fx (G_UB))) (_a (fill32 ub 0 2000 0)) (_b (fill-valid valid 0 2000))
+         (c0 (rc= ctx "gate-z warm upload col 0" (dwl-upload e 0 ub 8000 valid 252 2000 1) 0))
+         (c1 (rc= ctx "gate-z warm upload sort keys" (up32 e 2 1000 1 0 1) 0)) (c2 (rc= ctx "gate-z warm upload sort vals" (up32 e 3 1000 2 0 2) 0))
+         (c3 (rc= ctx "gate-z warm upload build keys" (up32 e 6 200 3 0 2) 0)) (c4 (rc= ctx "gate-z warm upload probe keys" (up32 e 7 1000 4 0 2) 0))
+         (c5 (rc= ctx "gate-z warm upload group keys" (up32 e 10 1000 5 0 2) 0))
+         (vb (zalloc 8000)) (_c (fill64 vb 0 1000 6))
+         (c6 (rc= ctx "gate-z warm upload group vals" (dwl-upload e 11 vb 8000 0 0 1000 3) 0))
+         (sd (zalloc 16)) (dc (zalloc 32)) (qt (zalloc 32)) (ep (zalloc 32))
+         (_d (progn (w32 sd 0 8800) (w32 sd 4 8800) (w32 sd 8 9200) (w32 sd 12 8800)
+                    (ffi-write-f64 dc 0 0.06) (ffi-write-f64 dc 8 0.08) (ffi-write-f64 dc 16 0.06) (ffi-write-f64 dc 24 0.05)
+                    (ffi-write-f64 qt 0 10.0) (ffi-write-f64 qt 8 10.0) (ffi-write-f64 qt 16 10.0) (ffi-write-f64 qt 24 20.0)
+                    (ffi-write-f64 ep 0 100.0) (ffi-write-f64 ep 8 200.0) (ffi-write-f64 ep 16 300.0) (ffi-write-f64 ep 24 50.0) 0))
+         (q0 (rc= ctx "gate-z warm upload q6 shipdate" (dwl-upload e 15 sd 16 0 0 4 1) 0))
+         (q1 (rc= ctx "gate-z warm upload q6 discount" (dwl-upload e 16 dc 32 0 0 4 6) 0))
+         (q2 (rc= ctx "gate-z warm upload q6 quantity" (dwl-upload e 17 qt 32 0 0 4 6) 0))
+         (q3 (rc= ctx "gate-z warm upload q6 price" (dwl-upload e 18 ep 32 0 0 4 6) 0))
+         (base (zalloc 4096)) (_e (fillf base 0 1024 0))
+         (v0 (rc= ctx "gate-z warm vector base upload" (dwl-vbase e base 4096 64 16 16 5 0 0) 0))
+         (v1 (rc= ctx "gate-z warm vector query upload" (dwl-vquery e (fxp fx (G_QRY)) 128 2 16 16 5 0 0) 0))
+         (v2 (gz-ivf-load ctx e)) (v3 (gz-graph-load ctx e))
+         (cfgf (cfg-new 0)) (r (dwl-fcreate cfgf (fxp fx (G_FH)))) (f0 (rc= ctx "gate-z warm ffi engine create" r 0)))
+    (lv-free vb) (lv-free sd) (lv-free dc) (lv-free qt) (lv-free ep) (lv-free base) (lv-free cfgf)
+    (+ (+ (+ c0 c1) (+ c2 c3)) (+ (+ (+ c4 c5) (+ c6 q0)) (+ (+ (+ q1 q2) (+ q3 v0)) (+ (+ v1 v2) (+ v3 f0)))))))
+;; Loads the 2-list IVF-PQ postings of the t-vec-ivf fixture.
+(def- gz-ivf-load ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((cent (zalloc 128)) (cb (zalloc 16384)) (offs (zalloc 12)) (lens (zalloc 8)) (codes (zalloc 256)) (ids (zalloc 256)) (args (zalloc 144)))
+    (ffi-write-f32 cent 0 1.0) (ffi-write-f32 cent 64 10.0)
+    (w32 offs 4 32) (w32 offs 8 64) (w32 lens 0 1) (w32 lens 4 1) (fill-ones ids 0) (w32 ids 0 0) (w32 ids 128 1)
+    (pk args 0 e) (pk args 1 2) (pk args 2 4) (pk args 3 1) (pk args 4 0) (pk args 5 1) (pk args 6 cent) (pk args 7 32)
+    (pk args 8 cb) (pk args 9 4096) (pk args 10 offs) (pk args 11 3) (pk args 12 lens) (pk args 13 2) (pk args 14 codes) (pk args 15 256)
+    (pk args 16 ids) (pk args 17 64)
+    (let ((rc (rc= ctx "gate-z warm ivfpq load" (dwl-ivf-load args) 0)))
+      (lv-free cent) (lv-free cb) (lv-free offs) (lv-free lens) (lv-free codes) (lv-free ids) (lv-free args)
+      rc)))
+;; Loads the flat degree-32 ring graph.
+(def- gz-graph-load ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((adj (zalloc 8192)) (args (zalloc 144)) (_a (fill-adj adj 0)))
+    (pk args 0 e) (pk args 1 32) (pk args 5 0) (pk args 6 adj) (pk args 7 2048)
+    (let ((rc (rc= ctx "gate-z warm graph load" (dwl-graph-load args) 0)))
+      (lv-free adj) (lv-free args)
+      rc)))
+;; rc check for a capacity-overflow path whose rejection is DEVICE-derived (the kernel counts the matches): a real GPU must report exactly
+;; DW_ERR_OUT_CAPACITY (6). Only a driver explicitly identified as the mock (fixture slot G_MOCK, DW_LIVE_MOCK_DRIVER=1), which cannot run
+;; kernels, may report 0 instead; every other code fails on every driver.
+(def- cap-path ((ctx int) (fx int) (name str) (rc i64)) -> i64 (!io !ffi)
+  (cond ((fx= rc 6) (note ctx t name))
+        ((and (fx= rc 0) (mock-run? fx)) (note ctx t name))
+        (t (note ctx nil (cat name ": rc=" (str rc) " want 6" (if (mock-run? fx) " (or 0 under the identified mock driver)" ""))))))
+;; One FFI lease commit round: acquire, write 256 B, begin column 1 (64 x u32), commit the chunk, finalize.
+(def- gz-lease ((ctx int) (fx int)) -> i64 (!io !ffi)
+  (let* ((h (rd64 (fxp fx (G_FH)) 0)) (tc (fxp fx (G_FT)))
+         (a (rc= ctx "gate-z lease acquire" (dwl-facquire h tc) 0)) (tk (rd64 tc 0))
+         (b (rc= ctx "gate-z lease write" (dwl-fwrite h tk 0 (fxp fx (G_FW)) 256) 0))
+         (c (rc= ctx "gate-z lease begin_col" (dwl-fbegin h tk 1 64 2 0) 0))
+         (d (rc= ctx "gate-z lease commit" (dwl-fcommit h tk 1 0 64 0) 0))
+         (f (rc= ctx "gate-z lease finalize" (dwl-ffinal h tk 1) 0)))
+    (+ (+ a b) (+ c (+ d f)))))
+;; One scalar-ABI lease round (dw_ffi_stage_*_aln): acquire, write + read back an i32, begin / commit / finalize a 1-row u32 column 2, then
+;; acquire and abort a second lease. The scalar ABI allocates nothing per call, so it is metered in the same window as the pointer ABI.
+(def- gz-lease-aln ((ctx int) (fx int)) -> i64 (!io !ffi)
+  (let* ((h (rd64 (fxp fx (G_FH)) 0)) (tk (dwl-a-acquire h)) (a (chk ctx "gate-z scalar lease acquire" (fx> tk 0)))
+         (b (rc= ctx "gate-z scalar lease write" (dwl-a-write h tk 0 42) 0))
+         (c (rc= ctx "gate-z scalar lease read" (dwl-a-read h tk 0) 42))
+         (d (rc= ctx "gate-z scalar lease begin_col" (dwl-a-begin h tk 2 1 2 0) 0))
+         (f (rc= ctx "gate-z scalar lease commit" (dwl-a-commit h tk 2 0 1 0) 0))
+         (g (rc= ctx "gate-z scalar lease finalize" (dwl-a-final h tk 2) 0))
+         (t2 (dwl-a-acquire h)) (k (chk ctx "gate-z scalar lease re-acquire" (fx> t2 0)))
+         (l (rc= ctx "gate-z scalar lease abort" (dwl-a-abort h t2) 0)))
+    (+ (+ a b) (+ (+ c d) (+ (+ f g) (+ k l))))))
+;; Relational half of one steady-state pass: column upload, filter (plain, lookback, overflow path), sort, join, group-by, Q6, download.
+(def- gz-rel-pass ((ctx int) (e int) (fx int)) -> i64 (!io !ffi)
+  (let* ((cnt (fxp fx (G_CNT))) (ct (fxp fx (G_CT)))
+         (a1 (rc= ctx "gate-z col upload" (dwl-upload e 0 (fxp fx (G_UB)) 8000 (fxp fx (G_UV)) 252 2000 1) 0))
+         (a2 (rc= ctx "gate-z filter" (dwl-filter e (fxp fx (G_FS)) cnt 0) 0))
+         (a3 (rc= ctx "gate-z filter lookback" (dwl-filter e (fxp fx (G_FSL)) cnt 0) 0))
+         (a4 (cap-path ctx fx "gate-z filter out_cap overflow path" (dwl-filter e (fxp fx (G_FSB)) cnt 0)))
+         (b1 (rc= ctx "gate-z sort" (dwl-sort e (fxp fx (G_SS)) 0) 0))
+         (c1 (rc= ctx "gate-z join build" (dwl-jbuild e (fxp fx (G_JB)) 0) 0))
+         (c2 (rc= ctx "gate-z join probe" (dwl-jprobe e (fxp fx (G_JP)) (fxp fx (G_NM)) 0) 0))
+         (d1 (rc= ctx "gate-z group-by" (dwl-groupby e (fxp fx (G_AS)) (fxp fx (G_NG)) 0) 0))
+         (d2 (rc= ctx "gate-z tpch q6" (dwl-tpch e (fxp fx (G_QS)) (fxp fx (G_QR)) 0) 0))
+         (e1 (rc= ctx "gate-z col download" (dwl-download e 0 (fxp fx (G_DB)) 8064 (fxp fx (G_DV)) 256 (+ ct 8) (+ ct 16)) 0)))
+    (+ (+ (+ a1 a2) (+ a3 a4)) (+ (+ (+ b1 c1) (+ c2 d1)) (+ d2 e1)))))
+;; Vector / lease / rejection half of one steady-state pass.
+(def- gz-vec-pass ((ctx int) (e int) (fx int)) -> i64 (!io !ffi)
+  (let* ((hd (fxp fx (G_HD))) (hi (fxp fx (G_HI))) (oq (fxp fx (G_OQ))) (ok (fxp fx (G_OK))) (ct (fxp fx (G_CT)))
+         (f1 (rc= ctx "gate-z query upload" (dwl-vquery e (fxp fx (G_QRY)) 128 2 16 16 5 0 0) 0))
+         (f2 (rc= ctx "gate-z exact search" (dwl-vexact e (fxp fx (G_VS)) 0) 0))
+         (f3 (rc= ctx "gate-z ivfpq search" (dwl-ivf-search e (fxp fx (G_IV)) 0) 0))
+         (f4 (rc= ctx "gate-z graph search" (dwl-graph-search e (fxp fx (G_GS)) 0) 0))
+         (f5 (rc= ctx "gate-z vec download" (dwl-vdown e hd 10 hi 10 oq ok) 0))
+         (g1 (+ (gz-lease ctx fx) (gz-lease-aln ctx fx)))
+         (h1 (rc= ctx "gate-z q6 out_cap=0 rejected" (dwl-tpch e (fxp fx (G_QSB)) (fxp fx (G_QR)) 0) 6))
+         (h2 (rc= ctx "gate-z col download too small rejected" (dwl-download e 0 (fxp fx (G_DB)) 8 (fxp fx (G_DV)) 256 (+ ct 8) (+ ct 16)) 6))
+         (h3 (rc= ctx "gate-z vec download too small rejected" (dwl-vdown e hd 1 hi 1 oq ok) 6))
+         (s1 (rc= ctx "gate-z sync" (dwl-sync e) 0)))
+    (+ (+ (+ f1 f2) (+ f3 f4)) (+ (+ (+ f5 g1) (+ h1 h2)) (+ h3 s1)))))
+;; Runs steady passes i..n-1 (each = relational half + vector half).
+(def- gz-passes ((ctx int) (e int) (fx int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0
+    (let ((r (+ (gz-rel-pass ctx e fx) (gz-vec-pass ctx e fx)))) (+ r (gz-passes ctx e fx (fx+ i 1) n)))))
+;; Positive control: an armed malloc(64) + free from this binary MUST register in the interposer (a dead or mis-resolved interposer would
+;; otherwise report a vacuous zero).
+(def- gz-positive-control ((ctx int)) -> i64 (!io !ffi)
+  (progn
+    (dwg-arm)
+    (let ((p (lv-malloc 64))) (ffi-write-i32 p 0 1) (lv-free p))
+    (dwg-disarm)
+    (let ((h (dwg-hits 7)))
+      (progn (print (cat "[GATE_Z] positive control: armed malloc(64) + free registered " (str h) " interposer hit(s)\n"))
+             (chk ctx "gate-z positive control: an armed malloc(64) + free must register >= 1 interposer hit" (>= h 1))))))
+;; True when the engine arena / VRAM statistics words (slab, staging, device total / free before / free after / used) are identical.
+(def- vram-same? ((a int) (b int) (off i64)) -> bool !ffi
+  (cond ((fx> off 64) t) ((not (= (rd64 a off) (rd64 b off))) nil) (t (vram-same? a b (fx+ off 8)))))
+;; Metered window result checks. Fail closed: both statm samples and both arena / VRAM statistics calls must succeed (a failed sample is
+;; never read as 0); then zero interposer hits (when active), bounded resident set growth and fixed arena statistics.
+(def- gz-verdict ((ctx int) (active bool) (hits int) (r0 i64) (r1 i64) (s0 i64) (s1 i64) (v0 int) (v1 int)) -> i64 (!io !ffi)
+  (let* ((sv (+ (rc= ctx "gate-z: engine arena / VRAM statistics readable before the window" s0 0)
+                (rc= ctx "gate-z: engine arena / VRAM statistics readable after the window" s1 0)))
+         (st (chk ctx "gate-z: /proc/self/statm readable and parseable at both window edges" (and (fx>= r0 0) (fx>= r1 0))))
+         (a (if active
+              (chk ctx "gate-z: zero host allocator hits (malloc/calloc/realloc/posix_memalign/aligned_alloc/mmap/sbrk) over the steady-state window" (= hits 0))
+              0))
+         (b (chk ctx "gate-z: resident set did not grow over the steady-state window" (and (fx>= r0 0) (fx>= r1 0) (fx<= (fx- r1 r0) 16))))
+         (same (and (fx= s0 0) (fx= s1 0) (vram-same? v0 v1 24)))
+         (c (chk ctx "gate-z: engine arena / VRAM statistics unchanged" same)))
+    (print (cat "[GATE_Z] window: passes=400 interposer_active=" (if active "1" "0") " host_alloc_hits=" (str hits) " rss_pages " (str r0) " -> "
+                (str r1) " (budget 16) arena_stats_equal=" (if same "1" "0") " abis=pointer+scalar\n"))
+    (+ (+ sv st) (+ a (+ b c)))))
+;; Frees fixture slots i..28 (every slot is a pointer returned by zalloc / spec-new).
+(def- gz-free-slots ((fx int) (i i64)) -> i64 !ffi
+  (if (fx>= i 29) 0 (progn (lv-free (fxp fx i)) (gz-free-slots fx (fx+ i 1)))))
+;; Destroys the secondary FFI lease engine created by gz-setup (handle 0 means its create already failed and was reported) and frees the
+;; whole fixture block; returns the number of failed checks.
+(def- gz-teardown ((ctx int) (fx int)) -> i64 (!io !ffi)
+  (let* ((h (rd64 (fxp fx (G_FH)) 0)) (r (if (fx= h 0) 0 (rc= ctx "gate-z ffi engine destroy" (dwl-fdestroy h) 0))))
+    (gz-free-slots fx 0)
+    (lv-free fx)
+    r))
+;; Prints the gate-z scope notes (interposer coverage, certification status).
+(def- gz-notes ((active bool)) -> i64 !io
+  (progn
+    (if active 0
+      (print "[GATE_Z NOTE] host allocation interposer not loaded: host-allocator hits were NOT metered (resident set and arena statistics still gated); set DW_EXPECT_PRELOAD=1 with LD_PRELOAD=build/libdw_gate_z_interpose.so to require it\n"))
+    (print "[GATE_Z NOTE] scope: host libc allocator hits (LD_PRELOAD interposer) over BOTH the pointer and the scalar lease ABI, resident set and engine arena / VRAM statistics, verified for plumbing against a mock driver in tests/ml/m38; the live A100 / H100 run and the CUPTI / Compute Sanitizer device-allocation re-certification remain pending GPU hardware\n")
+    0))
+;; gate-z: warm passes, then 400 metered passes over every operator family (pointer AND scalar lease ABI) plus capacity rejections.
+(def- run-gate-z ((ctx int) (e int)) -> i64 (!io !ffi !fs-ro)
+  (let* ((active (fx= (dwg-active) 1)) (expect (env-flag? "DW_EXPECT_PRELOAD")))
+    (if (and expect (not active))
+      (note ctx nil "gate-z: DW_EXPECT_PRELOAD=1 but the host allocation interposer is not loaded (run with LD_PRELOAD=build/libdw_gate_z_interpose.so)")
+      (let* ((pc (if active (gz-positive-control ctx) 0))
+             (fx (gz-fixture)) (su (gz-setup ctx e fx)) (w (gz-passes ctx e fx 0 2))
+             (v0 (spec-new 72)) (v1 (spec-new 72)) (s0 (dwl-vram e v0)) (r0 (rss-pages))
+             (_a (if active (progn (dwg-arm) 0) 0))
+             (d (gz-passes ctx e fx 0 400))
+             (_b (if active (progn (dwg-disarm) 0) 0))
+             (hits (if active (dwg-hits 7) 0))
+             (s1 (dwl-vram e v1)) (r1 (rss-pages))
+             (z (gz-verdict ctx active hits r0 r1 s0 s1 v0 v1))
+             (_n (gz-notes active))
+             (td (gz-teardown ctx fx)))
+        (lv-free v0) (lv-free v1)
+        (+ (+ pc su) (+ (+ w d) (+ z td)))))))
+
+;; ----- fault suite -----
+;; Hostile column ids (-1, n_cols, 1000000) on every lease operation.
+(def- fault-col-ids ((ctx int) (h int) (tk int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 3)
+    0
+    (let* ((c
+             (cond
+               ((fx= i 0) 4294967295)
+               ((fx= i 1) 16)
+               (t 1000000)))
+           (a (rc= ctx "begin_col hostile id" (dwl-fbegin h tk c 1 1 0) 1))
+           (b (rc= ctx "commit hostile id" (dwl-fcommit h tk c 0 1 0) 1))
+           (d (rc= ctx "finalize hostile id" (dwl-ffinal h tk c) 1)))
+      (+ (+ a b) (+ d (fault-col-ids ctx h tk (fx+ i 1)))))))
+;; Lease misuse: double acquire, wrong token, bounds, stale handle.
+(def- fault-lease ((ctx int)) -> i64 (!io !ffi)
+  (let* ((cfg (cfg-new 0)) (hc (zalloc 8)) (tc (zalloc 8)) (t2 (zalloc 8)) (buf (zalloc 8)) (rc (dwl-fcreate cfg hc)))
+    (if (not (fx= rc 0)) (rc= ctx "ffi engine create" rc 0)
+      (let* ((h (rd64 hc 0)) (a (rc= ctx "acquire lease" (dwl-facquire h tc) 0)) (tk (rd64 tc 0))
+             (b (rc= ctx "second acquire is BUSY" (dwl-facquire h t2) 9))
+             (c (rc= ctx "abort with a wrong token" (dwl-fabort h (+ tk 1)) 1))
+             (d (rc= ctx "write beyond the staging buffer" (dwl-fwrite h tk 4294967296 buf 4) 4))
+             (f (rc= ctx "read of unwritten staging" (dwl-fread h tk 0 buf 4) 4))
+             (g (fault-col-ids ctx h tk 0))
+             (k (rc= ctx "abort lease" (dwl-fabort h tk) 0)) (l (rc= ctx "destroy ffi engine" (dwl-fdestroy h) 0))
+             (m (rc= ctx "stale handle after destroy" (dwl-fdestroy h) 1)) (n (rc= ctx "stale handle acquire" (dwl-facquire h t2) 1)))
+        (lv-free cfg) (lv-free hc) (lv-free tc) (lv-free t2) (lv-free buf)
+        (+ (+ a b) (+ (+ c d) (+ (+ f g) (+ (+ k l) (+ m n)))))))))
+;; Config / plan / VRAM rejection paths of dw_engine_create (all fail before any device allocation).
+(def- fault-create ((ctx int)) -> i64 (!io !ffi)
+  (let* ((cfg (cfg-new 0)) (cell (zalloc 8)) (a (rc= ctx "create(NULL cfg)" (dwl-create 0 cell) 1)) (b (rc= ctx "create(NULL out)" (dwl-create cfg 0) 1)))
+    (w32 cfg 0 2)
+    (let ((c (rc= ctx "create abi_version 2" (dwl-create cfg cell) 1)))
+      (w32 cfg 0 1) (w32 cfg 28 3)
+      (let ((d (rc= ctx "create non-power-of-two hash partitions" (dwl-create cfg cell) 2)))
+        (w32 cfg 28 16) (w64 cfg 168 1)
+        (let ((f (rc= ctx "create vram_budget_bytes = 1" (dwl-create cfg cell) 3)))
+          (lv-free cfg) (lv-free cell)
+          (+ (+ a b) (+ c (+ d f))))))))
+;; Column API error paths on a live engine.
+(def- fault-cols ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((buf (zalloc 64)) (ctrl (zalloc 32)) (a (rc= ctx "upload to column 99" (dwl-upload e 99 buf 16 0 0 4 1) 1))
+         (b (rc= ctx "upload with a short data buffer" (dwl-upload e 0 buf 8 0 0 4 1) 1))
+         (c (rc= ctx "download of a never-uploaded column" (dwl-download e 5 buf 16 0 0 ctrl (+ ctrl 8)) 1))
+         (d (rc= ctx "upload column" (dwl-upload e 0 buf 16 0 0 4 1) 0))
+         (f (rc= ctx "download with too small a buffer" (dwl-download e 0 buf 8 0 0 ctrl (+ ctrl 8)) 6)))
+    (lv-free buf) (lv-free ctrl)
+    (+ (+ a b) (+ c (+ d f)))))
+;; Fault mode: caller-triggerable error paths.
+(def- run-fault ((ctx int) (e int)) -> i64 (!io !ffi)
+  (let* ((a (fault-create ctx)) (b (fault-lease ctx)) (c (fault-cols ctx e)) (d (rc= ctx "engine sync" (dwl-sync e) 0)))
+    (+ (+ a b) (+ c d))))
+
+;; ----- entry -----
+;; Runs the selected mode on a live engine, destroys it and returns the process exit code.
+(def- run-mode ((ctx int) (e int) (mode str)) -> i64 (!io !ffi !fs-ro)
+  (let* ((_r (cond ((equal mode "gate-z") (run-gate-z ctx e)) ((equal mode "fault") (run-fault ctx e)) (t (run-all ctx e))))
+         (n (rd64 ctx 0)) (bad (rd64 ctx 8)))
+    (dwl-destroy e)
+    (print (cat "DW_GPU_LIVE_DONE skipped=0 mode=" mode " checks=" (str n) " failures=" (str bad) "\n"))
+    (if (fx= bad 0) 0 1)))
+;; Releases the entry-point cells (result cell, create config and engine handle cell); returns rc unchanged.
+(def- main-free ((ctx int) (cfg int) (cell int) (rc i64)) -> i64 !ffi
+  (progn (lv-free ctx) (lv-free cfg) (lv-free cell) rc))
+;; CLI entry point: probes for a live GPU through dw_engine_create and runs the selected mode. Fail closed: ONLY DW_ERR_UNSUPPORTED (5,
+;; a confirmed absence of a driver / device or an unsupported architecture) may skip, and DW_REQUIRE_GPU=1 turns even that into a failure;
+;; DW_ERR_CUDA (11, an operational bring-up failure such as a PTX load error or a loaded driver without cuInit) and every other non-zero code
+;; fail the suite.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (let* ((args (sys-argv)) (mode (if (fx< (len args) 2) "all" (at args 1))) (ctx (zalloc 16))
+         (cfg (cfg-slots 5 (if (equal mode "gate-z") 32 16))) (cell (zalloc 8)) (rc (dwl-create cfg cell)))
+    (cond
+      ((fx= rc 5)
+       (if (env-flag? "DW_REQUIRE_GPU")
+         (progn (print "[FAIL] DW_REQUIRE_GPU=1 but no usable CUDA GPU (dw_engine_create rc=5 DW_ERR_UNSUPPORTED: no driver / device or an unsupported architecture)\n")
+                (print "DW_GPU_LIVE_DONE skipped=0 failures=1\n") (main-free ctx cfg cell 1))
+         (progn (print "[SKIP] no live CUDA GPU available (dw_engine_create rc=5 DW_ERR_UNSUPPORTED, needs an sm_80 or sm_90a device)\n")
+                (print "DW_GPU_LIVE_DONE skipped=1\n") (main-free ctx cfg cell 0))))
+      ((not (fx= rc 0))
+       (progn (print (cat "[FAIL] dw_engine_create rc=" (str rc) (if (fx= rc 11) " (DW_ERR_CUDA: operational bring-up failure on a present driver, never a skip)" "") "\n"))
+              (print "DW_GPU_LIVE_DONE skipped=0 failures=1\n") (main-free ctx cfg cell 1)))
+      (t (main-free ctx cfg cell (run-mode ctx (eng-of cell) mode))))))

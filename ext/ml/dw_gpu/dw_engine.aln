@@ -1,0 +1,74 @@
+;;; ext/ml/dw_gpu/dw_engine.aln -- Pure-Alien AlienDW-GPU engine: the 46 public dw_* C-ABI v1 exports of alien_dw_gpu_cuda.h (44 direct export-c entry points + 2 packed trampolines in h100_cu_driver.c).
+;;;
+;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Built with `alien --lib --strict-c-abi --lib-prefix dwa_` and linked with
+;;; ext/ml/hopper/h100_cu_driver.c (-DALIEN_H100_DRV_ONLY -DALIEN_DW_GPU_SHIM) into libalien_dw_gpu.so; all CUDA calls are
+;;; resolved from libcuda.so.1 at runtime via dlopen. The 2 extra dwa_*_packed export-c handlers are internal targets of the
+;;; shim trampolines (hidden by dw_exports.map); dw_engine_destroy is void at the C ABI, matching alien_dw_gpu_cuda.h.
+
+(module dw_engine
+  (import dw_ops_core :as oc)
+  (import dw_ops_rel :as rel)
+  (import dw_ops_vec :as vec)
+  (import dw_ops_ffi :as fx)
+
+  ;; Planning, lifecycle, statistics (7)
+  (export-c "dw_compute_plan" oc/exp-compute-plan ((cfg c-ptr) (out_plan c-ptr)) -> i32)
+  (export-c "dw_arena_plan_equal" oc/exp-plan-equal ((a c-ptr) (b c-ptr)) -> i32)
+  (export-c "dw_engine_create" oc/exp-engine-create ((cfg c-ptr) (out_eng c-ptr)) -> i32)
+  (export-c "dw_engine_destroy" oc/exp-engine-destroy ((eng c-ptr)) -> void)
+  (export-c "dw_engine_sync" oc/exp-engine-sync ((eng c-ptr)) -> i32)
+  (export-c "dw_engine_get_vram_stats" oc/exp-vram-stats ((eng c-ptr) (out_stats c-ptr)) -> i32)
+  (export-c "dw_graph_invalidate" oc/exp-graph-invalidate ((eng c-ptr)) -> i32)
+  ;; Column staging (4)
+  (export-c "dw_col_upload" oc/exp-col-upload
+            ((eng c-ptr) (col_id u32) (data c-ptr) (data_bytes u64) (valid_words c-ptr) (valid_bytes u64) (n_rows u64) (dtype u32)) -> i32)
+  (export-c "dw_col_download" oc/exp-col-download
+            ((eng c-ptr) (col_id u32) (out_data c-ptr) (data_cap u64) (out_valid c-ptr) (valid_cap u64) (out_n_rows c-ptr) (out_dtype c-ptr)) -> i32)
+  (export-c "dw_col_set_dict_meta" oc/exp-col-set-dict ((eng c-ptr) (col_id u32) (dict_id u64) (is_sorted u32) (card u32)) -> i32)
+  (export-c "dw_col_clear" oc/exp-col-clear ((eng c-ptr) (col_id u32)) -> i32)
+  ;; Relational operators (6)
+  (export-c "dw_op_filter_scan" rel/exp-filter-scan ((eng c-ptr) (spec c-ptr) (out_count c-ptr) (metrics c-ptr)) -> i32)
+  (export-c "dw_op_radix_sort" rel/exp-radix-sort ((eng c-ptr) (spec c-ptr) (metrics c-ptr)) -> i32)
+  (export-c "dw_op_hash_join_build" rel/exp-join-build ((eng c-ptr) (spec c-ptr) (metrics c-ptr)) -> i32)
+  (export-c "dw_op_hash_join_probe" rel/exp-join-probe ((eng c-ptr) (spec c-ptr) (out_matches c-ptr) (metrics c-ptr)) -> i32)
+  (export-c "dw_op_hash_groupby" rel/exp-groupby ((eng c-ptr) (spec c-ptr) (out_groups c-ptr) (metrics c-ptr)) -> i32)
+  (export-c "dw_op_tpch_query" rel/exp-tpch-query ((eng c-ptr) (spec c-ptr) (out_rows c-ptr) (metrics c-ptr)) -> i32)
+  ;; Vector APIs (11)
+  (export-c "dw_vec_upload_base" vec/exp-vec-upload-base
+            ((eng c-ptr) (host c-ptr) (host_bytes u64) (n u32) (dim u32) (stride u32) (dtype u32) (scales c-ptr) (scale_count u32)) -> i32)
+  (export-c "dw_vec_upload_queries" vec/exp-vec-upload-queries
+            ((eng c-ptr) (host c-ptr) (host_bytes u64) (q u32) (dim u32) (stride u32) (dtype u32) (scales c-ptr) (scale_count u32)) -> i32)
+  (export-c "dw_vec_upload_base_fp32" vec/exp-vec-upload-base-fp32
+            ((eng c-ptr) (host c-ptr) (host_bytes u64) (n u32) (dim u32) (stride u32)) -> i32)
+  (export-c "dw_vec_upload_queries_fp32" vec/exp-vec-upload-queries-fp32
+            ((eng c-ptr) (host c-ptr) (host_bytes u64) (q u32) (dim u32) (stride u32)) -> i32)
+  (export-c "dw_vec_download_results" vec/exp-vec-download
+            ((eng c-ptr) (dists c-ptr) (dist_cap u64) (ids c-ptr) (id_cap u64) (out_q c-ptr) (out_k c-ptr)) -> i32)
+  (export-c "dw_vec_exact_search" vec/exp-vec-exact ((eng c-ptr) (spec c-ptr) (metrics c-ptr)) -> i32)
+  ;; The 18-argument ivfpq_load / graph_load entry points exceed export-c's 16-parameter cap; h100_cu_driver.c packs the
+  ;; C-ABI arguments into a u64 array and forwards to these two packed Alien exports.
+  (export-c "dwa_ivf_load_packed" vec/exp-ivf-load-packed ((args c-ptr)) -> i32)
+  (export-c "dwa_graph_load_packed" vec/exp-graph-load-packed ((args c-ptr)) -> i32)
+  (export-c "dw_vec_ivfpq_build" vec/exp-ivf-build
+            ((eng c-ptr) (nlist u32) (m_sub u32) (metric u32) (prenorm u32) (mode u32) (iters u32) (seed u64) (metrics c-ptr)) -> i32)
+  (export-c "dw_vec_ivfpq_search" vec/exp-ivf-search ((eng c-ptr) (spec c-ptr) (metrics c-ptr)) -> i32)
+  (export-c "dw_vec_graph_search" vec/exp-graph-search ((eng c-ptr) (spec c-ptr) (metrics c-ptr)) -> i32)
+  ;; Safe FFI registry & lease staging (9) + Alien scalar-ABI wrappers (9)
+  (export-c "dw_ffi_engine_create" fx/exp-ffi-create ((cfg c-ptr) (out_handle c-ptr)) -> i32)
+  (export-c "dw_ffi_engine_destroy" fx/exp-ffi-destroy ((handle u64)) -> i32)
+  (export-c "dw_ffi_stage_acquire_lease" fx/exp-ffi-acquire ((handle u64) (out_token c-ptr)) -> i32)
+  (export-c "dw_ffi_stage_abort_lease" fx/exp-ffi-abort ((handle u64) (token u64)) -> i32)
+  (export-c "dw_ffi_stage_begin_col" fx/exp-ffi-begin-col ((handle u64) (token u64) (col_id u32) (total_rows u64) (dtype u32) (has_valid u32)) -> i32)
+  (export-c "dw_ffi_stage_write" fx/exp-ffi-write ((handle u64) (token u64) (offset u64) (src c-ptr) (len u64)) -> i32)
+  (export-c "dw_ffi_stage_read" fx/exp-ffi-read ((handle u64) (token u64) (offset u64) (dst c-ptr) (len u64)) -> i32)
+  (export-c "dw_ffi_stage_commit_chunk" fx/exp-ffi-commit ((handle u64) (token u64) (col_id u32) (row_offset u64) (chunk_rows u64) (is_valid u32)) -> i32)
+  (export-c "dw_ffi_stage_finalize_col" fx/exp-ffi-finalize ((handle u64) (token u64) (col_id u32)) -> i32)
+  (export-c "dw_ffi_engine_create_rel_aln" fx/aln-create-rel ((dev i64) (cols i64) (rows i64) (eb i64)) -> i64)
+  (export-c "dw_ffi_engine_destroy_aln" fx/aln-destroy ((h i64)) -> i64)
+  (export-c "dw_ffi_stage_acquire_lease_aln" fx/aln-acquire ((h i64)) -> i64)
+  (export-c "dw_ffi_stage_abort_lease_aln" fx/aln-abort ((h i64) (tok i64)) -> i64)
+  (export-c "dw_ffi_stage_write_i32_aln" fx/aln-write-i32 ((h i64) (tok i64) (off i64) (v i64)) -> i64)
+  (export-c "dw_ffi_stage_read_i32_aln" fx/aln-read-i32 ((h i64) (tok i64) (off i64)) -> i64)
+  (export-c "dw_ffi_stage_begin_col_aln" fx/aln-begin-col ((h i64) (tok i64) (col i64) (rows i64) (dt i64) (hv i64)) -> i64)
+  (export-c "dw_ffi_stage_commit_chunk_aln" fx/aln-commit-chunk ((h i64) (tok i64) (col i64) (roff i64) (chunk i64) (iv i64)) -> i64)
+  (export-c "dw_ffi_stage_finalize_col_aln" fx/aln-finalize-col ((h i64) (tok i64) (col i64)) -> i64))

@@ -1,0 +1,467 @@
+;;; ext/ml/dw_gpu/dw_ops_core.aln -- AlienDW-GPU engine lifecycle, planning, VRAM stats and column staging ops.
+;;;
+;;; Pure-Alien port of dw_engine_core.cu + dw_engine_cols.cu using the CUDA Driver API only (primary context,
+;;; 3 non-blocking streams, per-resource 3-event fences). Every op runs under the engine mutex with the primary
+;;; context pushed (dw_state with-op, no closures); device failures poison the engine exactly like the CUDA implementation.
+;;; Primary-context retains are balanced on every create failure and every destroy, but a retain is released ONLY after a proven
+;;; drain (streams synced, or a context-wide sync) AND a successful outer cuCtxPopCurrent; otherwise it is leaked on purpose.
+
+(module dw_ops_core
+  (import dw_cuda_ffi :as cu)
+  (import dw_state :as st)
+  (import dw_engine_leaves :as dl)
+  (import dw_ptx_all :as da)
+  (export read-cfg-vec exp-compute-plan exp-plan-equal exp-engine-create exp-engine-destroy
+          exp-engine-sync exp-vram-stats exp-graph-invalidate exp-col-upload exp-col-download
+          exp-col-set-dict exp-col-clear engine-destroy)
+
+  ;; ----- Planning -----
+  ;; Fills vector entries i..35 from the DwConfig struct at cfg (u32 fields 0..27, u64 fields 28..35).
+  (def- cfg-fill ((cfg int) (v any) (i i64)) -> any !ffi
+    (cond
+      ((fx>= i 36) v)
+      ((fx< i 28) (cfg-fill cfg (vec-set v i (ffi-read-u32 cfg (fx* i 4))) (fx+ i 1)))
+      (t (cfg-fill cfg (vec-set v i (ffi-read-u64 cfg (fx+ 112 (fx* (fx- i 28) 8)))) (fx+ i 1)))))
+  ;; Reads a DwConfig into the 36-entry leaf vector.
+  (def read-cfg-vec ((cfg int)) -> any !ffi (cfg-fill cfg (vec-make 36 0) 0))
+  ;; Writes plan vector pv (25 u64) plus header into the DwArenaPlan struct at out.
+  (def- write-plan ((out int) (pv any) (i i64)) -> i64 !ffi
+    (if (fx>= i 25) 0 (progn (ffi-write-u64 out (fx+ 16 (fx* i 8)) (at pv i)) (write-plan out pv (fx+ i 1)))))
+  ;; Writes the 216-byte DwArenaPlan header plus all 25 u64 fields to out.
+  (def- write-plan-full ((out int) (pv any)) -> i64 !ffi
+    (progn (cu/c-memset out 0 216) (ffi-write-i32 out 0 1) (ffi-write-i32 out 4 216) (write-plan out pv 0)))
+
+  ;; Guard-page-safe DwConfig header check: reads ONLY the 8-byte (abi_version, struct_size) prefix before any payload field,
+  ;; so a caller-supplied struct that ends right after the header is never over-read.
+  (def- cfg-header-ok? ((cfg int)) -> bool !ffi
+    (and (fx= (ffi-read-u32 cfg 0) 1) (fx>= (ffi-read-u32 cfg 4) 176)))
+
+  ;; dw_compute_plan(cfg, out_plan).
+  (def exp-compute-plan ((cfg int) (out int)) -> i64 !ffi
+    (if (or (= cfg 0) (= out 0) (not (cfg-header-ok? cfg))) (cu/DW_ERR_INVALID_ARG)
+      (let ((r (dl/dw-leaf-plan (read-cfg-vec cfg))))
+        (if (not (fx= (car r) 0)) (car r) (progn (write-plan-full out (cdr r)) 0)))))
+
+  ;; True when both plan structs agree on every field (header, regions, buckets, work sizes, total).
+  (def- plan-eq-from ((a int) (b int) (off i64)) -> bool !ffi
+    (cond ((fx>= off 216) t)
+          ((not (= (ffi-read-u64 a off) (ffi-read-u64 b off))) nil)
+          (t (plan-eq-from a b (fx+ off 8)))))
+  ;; dw_arena_plan_equal(a, b).
+  (def exp-plan-equal ((a int) (b int)) -> i64 !ffi
+    (cond
+      ((or (= a 0) (= b 0)) 0)
+      ((and (fx= (ffi-read-u32 a 0) (ffi-read-u32 b 0)) (fx= (ffi-read-u32 a 4) (ffi-read-u32 b 4))
+            (plan-eq-from a b 16))
+       1)
+      (t 0)))
+
+  ;; ----- Engine creation -----
+  ;; The hash seed is kept below 2^60 so every steady-state read of it is an unboxed fixnum (no bignum allocation).
+  ;; Fills DwConfig copy, plan struct and device-property fields of a freshly calloc'd engine.
+  (def- init-fields ((e int) (cfg int) (pv any) (maj i64) (min i64) (smc i64) (optin i64) (l2 i64) (total int) (freeb int)) -> i64 !ffi
+    (progn
+      (cu/c-mu-init (+ e (st/E_MU)))
+      (cu/c-memcpy (+ e (st/E_CFG)) cfg 176)
+      (write-plan-full (+ e (st/E_PLAN)) pv)
+      (ffi-write-i32 e (st/E_DEV) (ffi-read-u32 cfg 8))
+      (ffi-write-i32 e (fx+ (st/E_DEV) 4) maj) (ffi-write-i32 e (fx+ (st/E_DEV) 8) min)
+      (ffi-write-i32 e (fx+ (st/E_DEV) 12) smc) (ffi-write-i32 e (fx+ (st/E_DEV) 16) optin)
+      (ffi-write-i32 e (fx+ (st/E_DEV) 20) l2)
+      (ffi-write-u64 e (st/E_SEED) (mod (+ 11400714819323198485 (* e 2654435761)) 1152921504606846976))
+      (ffi-write-u64 e (st/E_DTOT) total) (ffi-write-u64 e (st/E_FREE0) freeb)
+      (ffi-write-u64 e (st/E_STAGING) (if (= (ffi-read-u64 cfg 160) 0) 4194304 (ffi-read-u64 cfg 160)))
+      (init-kptr e 0)))
+  ;; Initializes kernel parameter pointer table entry i..47 to point at value slot i.
+  (def- init-kptr ((e int) (i i64)) -> i64 !ffi
+    (if (fx>= i 48) 0
+      (progn (ffi-write-u64 e (fx+ (st/E_KPTR) (fx* i 8)) (+ e (fx+ (st/E_KARG) (fx* i 8)))) (init-kptr e (fx+ i 1)))))
+
+  ;; Allocates pinned staging buffers (2 in, 2 out, 1 lease); 0 on success.
+  (def- alloc-pinned ((e int)) -> i64 !ffi
+    (let ((scr (+ e (st/E_SCR))) (sb (ffi-read-u64 e (st/E_STAGING))))
+      (st/rc-seq ((cu/cu-alloc-host scr sb) (st/es64 e (st/E_PIN_IN0) (ffi-read-u64 scr 0))
+                  (cu/cu-alloc-host scr sb) (st/es64 e (st/E_PIN_IN1) (ffi-read-u64 scr 0))
+                  (cu/cu-alloc-host scr sb) (st/es64 e (st/E_PIN_OUT0) (ffi-read-u64 scr 0))
+                  (cu/cu-alloc-host scr sb) (st/es64 e (st/E_PIN_OUT1) (ffi-read-u64 scr 0))
+                  (cu/cu-alloc-host scr sb) (st/es64 e (st/E_PIN_LEASE) (ffi-read-u64 scr 0))))))
+  ;; Creates the 3 non-blocking streams and 2 timed events; 0 on success.
+  (def- make-streams ((e int)) -> i64 !ffi
+    (let ((scr (+ e (st/E_SCR))))
+      (st/rc-seq ((cu/cu-stream-new scr) (st/es64 e (st/E_S_COMP) (ffi-read-u64 scr 0))
+                  (cu/cu-stream-new scr) (st/es64 e (st/E_S_H2D) (ffi-read-u64 scr 0))
+                  (cu/cu-stream-new scr) (st/es64 e (st/E_S_D2H) (ffi-read-u64 scr 0))
+                  (cu/cu-event-new scr 0) (st/es64 e (st/E_EV_T0) (ffi-read-u64 scr 0))
+                  (cu/cu-event-new scr 0) (st/es64 e (st/E_EV_T1) (ffi-read-u64 scr 0))))))
+  ;; Initializes column fences for slots i..max_col_slots-1.
+  (def- init-col-fences ((e int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((rc (st/fence-init e (st/cm-fence i)))) (if (fx= rc 0) (init-col-fences e (fx+ i 1) n) rc))))
+  ;; Initializes hash table fences, byte offsets in R1 and sizes for tables t..max_hash_tables-1.
+  (def- init-hash ((e int) (t i64) (n i64) (r1off int)) -> i64 !ffi
+    (if (fx>= t n) 0
+      (let ((rc (st/fence-init e (st/hm-fence t))))
+        (if (not (fx= rc 0)) rc
+          (let* ((b (st/cfg64 e (fx+ 112 (fx* t 8)))) (sl (st/bucket-slots e t)) (p (st/cfg32 e 7)) (kb (st/cfg32 e 8))
+                 (sz (if (<= b 0) 0
+                       (+ (cu/dw-align256 (* sl kb)) (+ (* 2 (cu/dw-align256 (* sl 4)))
+                          (+ (cu/dw-align256 (* b 4)) (* 2 (cu/dw-align256 (* (+ p 1) 4)))))))))
+            (st/hm-set64! e t (st/HM_OFFR1) r1off) (st/hm-set64! e t (st/HM_SZ) sz)
+            (init-hash e (fx+ t 1) n (+ r1off sz)))))))
+  ;; Creates the vec fences; 0 on success.
+  (def- init-vec-fences ((e int)) -> i64 !ffi
+    (st/rc-seq ((st/fence-init e (+ (st/E_VEC) (st/VM_BASE_FENCE))) (st/fence-init e (+ (st/E_VEC) (st/VM_QUERY_FENCE)))
+                (st/fence-init e (+ (st/E_VEC) (st/VM_RESULT_FENCE))) (st/fence-init e (+ (st/E_VEC) (st/VM_IVF_FENCE)))
+                (st/fence-init e (+ (st/E_VEC) (st/VM_GRAPH_FENCE))))))
+  ;; Ordering handshake between the three streams and the control block zeroing (as in the CUDA engine).
+  (def- stream-handshake ((e int)) -> i64 !ffi
+    (let ((sc (ffi-read-u64 e (st/E_S_COMP))) (sh (ffi-read-u64 e (st/E_S_H2D))) (sd (ffi-read-u64 e (st/E_S_D2H)))
+          (t0 (ffi-read-u64 e (st/E_EV_T0))) (t1 (ffi-read-u64 e (st/E_EV_T1))))
+      (st/rc-seq ((cu/cu-memset (st/r3-ptr e) 0 (cu/DW_CTRL_BYTES) sc)
+                  (cu/cu-event-rec t0 sh) (cu/cu-stream-wait sc t0) (cu/cu-event-rec t1 sc)
+                  (cu/cu-stream-wait sh t1) (cu/cu-stream-wait sd t1) (cu/cu-event-rec t0 sd) (cu/cu-stream-wait sc t0)
+                  (cu/cu-dtoh (ffi-read-u64 e (st/E_PIN_OUT0)) (st/r3-ptr e) 8 sc)))))
+  ;; Loads the 3 engine PTX modules (scan/sort, join/agg, vector) once per process; 0 on success.
+  (def- pin-modules ((e int) (id i64)) -> i64 !ffi
+    (if (fx> id 3) 0
+      (let ((sc (ffi-read-u64 e (st/E_S_COMP))))
+        (if (fx= (cu/dw-pin-mod id "" sc) id)
+          (pin-modules e (fx+ id 1))
+          (let ((r (da/dw-ptx-module-str id)))
+            (if (or (eq (car r) 'err) (not (fx= (cu/dw-pin-mod id (cdr r) sc) id))) (cu/DW_ERR_CUDA)
+              (pin-modules e (fx+ id 1))))))))
+
+  ;; (module kernel block) of every production kernel launched by the engine; each carries a trailing early_exit_warmup parameter.
+  (def- warm-table () -> (list any)
+    '((1 "dw_wave_scan_local_kernel" 256) (1 "dw_wave_scan_blks_kernel" 256) (1 "dw_wave_scan_add_kernel" 256)
+      (1 "dw_scan_cap_check_kernel" 32) (1 "dw_filter_count_kernel" 256) (1 "dw_filter_scatter_kernel" 256)
+      (1 "dw_filter_lookback_kernel" 256) (1 "dw_radix_prep_nonnull_kernel" 256) (1 "dw_radix_null_count_kernel" 256)
+      (1 "dw_radix_null_scatter_kernel" 256) (1 "dw_radix_write_valid_words_kernel" 256) (1 "dw_radix_tile_hist_8b_kernel" 256)
+      (1 "dw_radix_scan_8b_kernel" 256) (1 "dw_radix_scatter_8b_kernel" 256) (1 "dw_radix_final_gather_kernel" 256)
+      (1 "dw_pack_valid_bytes_kernel" 256) (2 "dw_hash_init_kernel" 256) (2 "dw_join_build_p1_kernel" 256)
+      (2 "dw_join_build_csr_kernel" 256) (2 "dw_join_prep_det_radix_kernel" 256) (2 "dw_join_copy_det_csr_kernel" 256)
+      (2 "dw_join_probe_count_kernel" 256) (2 "dw_join_probe_emit_kernel" 256) (2 "dw_agg_init_slots_kernel" 256)
+      (2 "dw_agg_phase_a_kernel" 256) (2 "dw_agg_phase_b_validate_kernel" 256) (2 "dw_agg_phase_c_commit_kernel" 256)
+      (2 "dw_tpch_q6_partials_kernel" 256) (2 "dw_tpch_q6_finalize_kernel" 32) (3 "dw_compute_vec_norms_kernel" 256)
+      (3 "dw_vec_fill_empty_kernel" 256) (3 "dw_vec_exact_splitn_kernel" 256) (3 "dw_vec_merge_partials_kernel" 256)
+      (3 "dw_vec_rerank_fp32_kernel" 256) (3 "dw_ivf_validate_postings_kernel" 256) (3 "dw_ivf_coarse_kernel" 256)
+      (3 "dw_ivf_adc_probe_kernel" 256) (3 "dw_vec_graph_search_kernel" 256)))
+  ;; Fills all 48 kernel parameter value slots with 1 (every pointer/count unused, early_exit_warmup != 0).
+  (def- warm-args ((e int) (i i64)) -> i64 !ffi
+    (if (fx>= i 48) 0 (progn (st/karg-set e i 1) (warm-args e (fx+ i 1)))))
+  ;; Launches each table entry with grid 1 and early_exit_warmup = 1: resolves the kernel handle, applies the shared-memory
+  ;; opt-in and forces lazy module loading before the engine is READY; returns the first nonzero rc.
+  (def- warm-launch ((e int) (xs (list any)) (sc int)) -> i64 !ffi
+    (if (null xs) 0
+      (let* ((x (car xs))
+             (rc (cu/dw-drv-launch (car x) (car (cdr x)) 1 1 1 (car (cdr (cdr x))) 0 sc (+ e (st/E_KPTR)))))
+        (if (fx= rc 0) (warm-launch e (cdr xs) sc) rc))))
+  ;; Pre-READY kernel warmup (see warm-table); 0 on success.
+  (def- warmup-kernels ((e int)) -> i64 !ffi
+    (progn (warm-args e 0) (warm-launch e (warm-table) (ffi-read-u64 e (st/E_S_COMP)))))
+
+  ;; Writes R2 vector pointer slot i (device address or 0) into the engine's precomputed pointer table.
+  (def- vset ((e int) (i i64) (ok bool) (p int)) -> i64 !ffi
+    (progn (ffi-write-u64 e (fx+ (st/E_VPTR) (fx* i 8)) (if ok p 0)) 0))
+  ;; Advances cursor c by align256(bytes) when cnd holds.
+  (def- adv ((c int) (cnd bool) (bytes int)) -> int (if cnd (+ c (cu/dw-align256 bytes)) c))
+  ;; Carves region R2 once at creation (byte-for-byte dw_get_vec_ptrs) into the 24-entry pointer table (zeros when no vectors).
+  (def- carve-vec-ptrs! ((e int)) -> i64 !ffi
+    (if (fx= (st/cfg32 e 12) 0) 0
+      (let* ((dt (st/cfg32 e 12)) (eb (cu/dw-dtype-bytes dt)) (n (st/cfg32 e 10)) (d (st/cfg32 e 11)) (q (st/cfg32 e 13)) (k (st/cfg32 e 14))
+             (nl (st/cfg32 e 16)) (ms (st/cfg32 e 17)) (deg (st/cfg32 e 18)) (rr (not (fx= (st/cfg32 e 25) 0)))
+             (dpad (cu/dw-align-up64 d (fx/ 16 eb))) (df (cu/dw-align-up64 d 4)) (qk (and (fx> q 0) (fx> k 0))) (nn (fx> n 0))
+             (c0 (st/r2-ptr e))
+             (c1 (adv c0 qk (* (* q dpad) eb))) (c2 (adv c1 (and qk rr) (* (* q df) 4))) (c3 (adv c2 qk (* q 4))) (c4 (adv c3 qk (* q 4)))
+             (c5 (adv c4 qk (* q 8))) (c6 (adv c5 qk (* (* q k) 4))) (c7 (adv c6 qk (* (* q k) 4)))
+             (c8 (adv c7 nn (* (* n dpad) eb))) (c9 (adv c8 (and nn rr) (* (* n df) 4))) (c10 (adv c9 nn (* n 4))) (c11 (adv c10 nn (* n 4)))
+             (c12 (adv c11 nn (* n 8)))
+             (nivf (+ n (* 31 nl))) (hasl (fx> nl 0))
+             (c13 (adv c12 hasl (* (* nl df) 4))) (c14 (adv c13 hasl (* (* 256 d) 4))) (c15 (adv c14 hasl (* (+ nl 1) 4)))
+             (c16 (adv c15 hasl (* nl 4))) (c17 (adv c16 hasl (* nivf ms))) (c18 (adv c17 hasl (* nivf 4)))
+             (hasg (and (fx> deg 0) nn)) (up (and hasg (fx> (st/cfg32 e 20) 0))) (ul (st/cfg32 e 19)) (un (st/cfg32 e 20)) (ue (st/cfg32 e 21))
+             (c19 (adv c18 hasg (* (* n deg) 4))) (c20 (adv c19 up (* (+ ul 1) 4))) (c21 (adv c20 up (* (+ un 1) 4)))
+             (c22 (adv c21 up (* ue 4))) (c23 (adv c22 up (* un 4))))
+        (vset e 0 qk c0) (vset e 1 (and qk rr) c1) (vset e 2 qk c2) (vset e 3 qk c3) (vset e 4 qk c4) (vset e 5 qk c5) (vset e 6 qk c6)
+        (vset e 7 nn c7) (vset e 8 (and nn rr) c8) (vset e 9 nn c9) (vset e 10 nn c10) (vset e 11 nn c11)
+        (vset e 12 hasl c12) (vset e 13 hasl c13) (vset e 14 hasl c14) (vset e 15 hasl c15) (vset e 16 hasl c16) (vset e 17 hasl c17)
+        (vset e 18 hasg c18) (vset e 19 up c19) (vset e 20 up c20) (vset e 21 up c21) (vset e 22 up c22) (vset e 23 up c23))))
+
+  ;; Device memory + pinned staging allocation stage; 0 on success.
+  (def- alloc-stage ((e int)) -> i64 !ffi
+    (let ((scr (+ e (st/E_SCR))))
+      (st/rc-seq ((cu/cu-alloc scr (st/plan64 e 208)) (st/es64 e (st/E_SLAB) (ffi-read-u64 scr 0)) (alloc-pinned e)))))
+  ;; Streams, fences, control-block handshake, module pinning, kernel warmup and first sync; 0 on success.
+  (def- setup-stage ((e int)) -> i64 !ffi
+    (st/rc-seq ((make-streams e) (init-col-fences e 0 (st/cfg32 e 3)) (init-hash e 0 (st/cfg32 e 6) 0)
+                (init-vec-fences e) (stream-handshake e) (pin-modules e 1) (warmup-kernels e)
+                (cu/cu-stream-sync (ffi-read-u64 e (st/E_S_COMP))))))
+  ;; Everything after device selection; returns DW_OK, DW_ERR_VRAM_BUDGET (allocation) or DW_ERR_CUDA.
+  (def- build-device-state ((e int)) -> i64 !ffi
+    (cond
+      ((not (fx= (alloc-stage e) 0)) (cu/DW_ERR_VRAM_BUDGET))
+      ((not (fx= (carve-vec-ptrs! e) 0)) (cu/DW_ERR_CUDA))
+      ((not (fx= (setup-stage e) 0)) (cu/DW_ERR_CUDA))
+      (t 0)))
+
+  ;; Stream sync that skips a never-created (0) stream handle instead of syncing the legacy default stream.
+  (def- sync-if ((stm int)) -> i64 !ffi (if (= stm 0) 0 (cu/cu-stream-sync stm)))
+  ;; Device-side teardown with the context current: drains, destroys events/streams, frees pinned + slab memory.
+  ;; Returns true when the device was provably idle (pinned buffers freed); false = quarantined (buffers leaked on purpose).
+  (def- teardown-device ((e int)) -> bool !ffi
+    (let* ((sc (ffi-read-u64 e (st/E_S_COMP))) (sh (ffi-read-u64 e (st/E_S_H2D))) (sd (ffi-read-u64 e (st/E_S_D2H)))
+           (streams-ok (and (fx= (sync-if sc) 0) (fx= (sync-if sh) 0) (fx= (sync-if sd) 0)))
+           (need-dev (or (not streams-ok) (st/poisoned? e) (st/quarantined? e)))
+           (dev-sync-ok (and need-dev (fx= (cu/cu-ctx-sync) 0)))
+           (free-ok (or (not need-dev) dev-sync-ok)))
+      (destroy-fences e 0 (st/cfg32 e 3) 0)
+      (destroy-fences e 0 (st/cfg32 e 6) 1)
+      (st/fence-destroy e (+ (st/E_VEC) (st/VM_BASE_FENCE))) (st/fence-destroy e (+ (st/E_VEC) (st/VM_QUERY_FENCE)))
+      (st/fence-destroy e (+ (st/E_VEC) (st/VM_RESULT_FENCE))) (st/fence-destroy e (+ (st/E_VEC) (st/VM_IVF_FENCE)))
+      (st/fence-destroy e (+ (st/E_VEC) (st/VM_GRAPH_FENCE)))
+      (cu/cu-event-del (ffi-read-u64 e (st/E_EV_T0))) (cu/cu-event-del (ffi-read-u64 e (st/E_EV_T1)))
+      (cu/cu-stream-del sc) (cu/cu-stream-del sh) (cu/cu-stream-del sd)
+      (if free-ok
+        (progn (cu/cu-free-host (ffi-read-u64 e (st/E_PIN_IN0))) (cu/cu-free-host (ffi-read-u64 e (st/E_PIN_IN1)))
+               (cu/cu-free-host (ffi-read-u64 e (st/E_PIN_OUT0))) (cu/cu-free-host (ffi-read-u64 e (st/E_PIN_OUT1)))
+               (cu/cu-free-host (ffi-read-u64 e (st/E_PIN_LEASE))))
+        0)
+      (cu/cu-free (ffi-read-u64 e (st/E_SLAB)))
+      free-ok))
+  ;; True when the engine streams are idle without making the context current (a stream call binds to the stream's own context): the
+  ;; drain proof for a destroy whose cuCtxPushCurrent failed. A poisoned or quarantined engine is never idle by this proof.
+  (def- idle-no-ctx? ((e int)) -> bool !ffi
+    (and (not (st/poisoned? e)) (not (st/quarantined? e))
+         (fx= (sync-if (ffi-read-u64 e (st/E_S_COMP))) 0) (fx= (sync-if (ffi-read-u64 e (st/E_S_H2D))) 0)
+         (fx= (sync-if (ffi-read-u64 e (st/E_S_D2H))) 0)))
+  ;; Frees the host side of an engine whose device state is already torn down (mutex + flat buffer); returns 0.
+  (def- engine-free-host ((e int)) -> i64 !ffi (progn (cu/c-mu-destroy (+ e (st/E_MU))) (cu/c-free e) 0))
+  ;; Create-failure teardown in the context the CALLER already holds (no second push that could fail and skip the drain). Returns true only
+  ;; when the device was provably drained; false = quarantined (pinned buffers leaked on purpose, the caller must not release the retain).
+  (def- engine-teardown-held ((e int)) -> bool !ffi
+    (if (= e 0) t (let ((drained (teardown-device e))) (engine-free-host e) drained)))
+  ;; Teardown of an engine whose context is not current: pushes it, drains + frees under it, pops, and releases the retained primary
+  ;; context (when rel and the engine owns one) ONLY if the drain was proven AND the pop succeeded. A failed push frees nothing; the retain is
+  ;; then released only when a context-less stream drain proves the engine idle and clean. Returns 0 when releasable, 1 when quarantined.
+  (def- engine-teardown ((e int) (rel bool)) -> i64 !ffi
+    (if (= e 0) 0
+      (let* ((pushed (fx= (st/ctx-enter e) 0))
+             (drained (if pushed (teardown-device e) (idle-no-ctx? e)))
+             (popped (if pushed (fx= (st/ctx-leave e) 0) t))
+             (release-ok (and drained popped))
+             (owned (not (fx= (ffi-read-i32 e (st/E_RETAINED)) 0))))
+        (if (and rel owned release-ok) (cu/cu-prim-release (ffi-read-i32 e (st/E_CUDEV))) 0)
+        (engine-free-host e)
+        (if release-ok 0 1))))
+  ;; Public teardown: releases the retained primary context only after a proven drain and a successful outer pop.
+  (def engine-destroy ((e int)) -> i64 !ffi (progn (engine-teardown e t) 0))
+
+  ;; Destroys fences of cols (kind 0, n slots) or hashes (kind 1, n tables) from index i.
+  (def- destroy-fences ((e int) (i i64) (n i64) (kind i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (st/fence-destroy e (if (fx= kind 0) (st/cm-fence i) (st/hm-fence i))) (destroy-fences e (fx+ i 1) n kind))))
+
+  ;; Device selection + capability checks; returns rc and fills tmp scratch fields (maj,min,smc,optin,l2).
+  (def- probe-device ((tmp int) (dev i64)) -> i64 !ffi
+    (st/rc-seq ((cu/cu-dev-attr tmp 75 dev) (progn (ffi-write-i32 tmp 16 (ffi-read-i32 tmp 0)) 0)
+                (cu/cu-dev-attr tmp 76 dev) (progn (ffi-write-i32 tmp 20 (ffi-read-i32 tmp 0)) 0)
+                (cu/cu-dev-attr tmp 16 dev) (progn (ffi-write-i32 tmp 24 (ffi-read-i32 tmp 0)) 0)
+                (cu/cu-dev-attr tmp 97 dev) (progn (ffi-write-i32 tmp 28 (ffi-read-i32 tmp 0)) 0)
+                (cu/cu-dev-attr tmp 38 dev) (progn (ffi-write-i32 tmp 32 (ffi-read-i32 tmp 0)) 0))))
+  ;; True when (major, minor, optin smem) is a supported sm_80 or sm_90a part.
+  (def- arch-ok? ((maj i64) (min i64) (optin i64)) -> bool
+    (or (and (fx= maj 8) (fx= min 0) (fx>= optin 166912)) (and (fx= maj 9) (fx= min 0) (fx>= optin 232448))))
+
+  ;; Creates the engine for a validated plan pv; writes the handle to out. Every primary-context retain is released on each
+  ;; failure path (including a failed cuCtxPushCurrent_v2) so retain/release always balance. DW_ERR_UNSUPPORTED (5) means ONLY a
+  ;; confirmed absence of a driver or device (libcuda.so.1 CONFIRMED absent by glibc, cuInit = CUDA_ERROR_NO_DEVICE, cuDeviceGetCount = 0 or the requested
+  ;; ordinal missing) or an unsupported architecture (create-in-ctx: not sm_80 / sm_90a); every operational failure (an INSTALLED but unloadable libcuda.so.1
+  ;; (CU_ERR_NO_LOAD: malformed ELF, EACCES, missing dependency .so, dangling symlink), a loaded driver that lacks cuInit or any other entry point, any other
+  ;; cuInit or cuDeviceGetCount error, retain, push, failed outer pop, attribute query, stream/event/fence setup, PTX load or kernel warmup) is DW_ERR_CUDA (11).
+  (def- create-with-plan ((cfg int) (pv any) (out int) (tmp int)) -> i64 !ffi
+    (let* ((dev (ffi-read-u32 cfg 8))
+           (rc0 (cu/cu-init))
+           (rc1 (if (fx= rc0 0) (cu/cu-dev-count tmp) 1))
+           (ndev (if (fx= rc1 0) (ffi-read-i32 tmp 0) 0)))
+      (cond
+        ((or (fx= rc0 (cu/CU_ERR_NO_DEVICE)) (fx= rc0 (cu/CU_ERR_NO_LIB))) (cu/DW_ERR_UNSUPPORTED))
+        ((or (not (fx= rc0 0)) (not (fx= rc1 0))) (cu/DW_ERR_CUDA))
+        ((fx>= dev ndev) (cu/DW_ERR_UNSUPPORTED))
+        (t
+         (let ((rp (cu/cu-prim-retain tmp dev)))
+           (if (not (fx= rp 0)) (cu/DW_ERR_CUDA)
+             (let ((ctx (ffi-read-u64 tmp 0)) (cud (ffi-read-i32 tmp 8)))
+               (if (not (fx= (cu/cu-ctx-push ctx) 0))
+                 (progn (cu/cu-prim-release cud) (cu/DW_ERR_CUDA))
+                 (create-finish cfg pv out tmp dev ctx cud)))))))))
+  ;; Builds the engine with the context current, pops it (checked), and releases the retain only when the pop succeeded AND any partial
+  ;; engine was provably drained (tmp[40] flags an undrained teardown). A failed outer pop takes precedence over EVERY other result (including
+  ;; DW_ERR_UNSUPPORTED): the context may still be current on this thread, so the retain is quarantined and DW_ERR_CUDA is returned.
+  (def- create-finish ((cfg int) (pv any) (out int) (tmp int) (dev i64) (ctx int) (cud i64)) -> i64 !ffi
+    (let* ((rc (create-in-ctx cfg pv out tmp dev ctx cud))
+           (pr (cu/cu-ctx-pop tmp)))
+      (cond
+        ((and (fx= rc 0) (fx= pr 0)) 0)
+        ((fx= pr 0) (progn (if (fx= (ffi-read-i32 tmp 40) 0) (cu/cu-prim-release cud) 0) rc))
+        (t (progn (if (fx= rc 0) (drop-built-engine out) 0) (cu/DW_ERR_CUDA))))))
+  ;; Quarantines and tears down an engine create-in-ctx built but whose outer pop failed (its retain is never released); clears *out.
+  (def- drop-built-engine ((out int)) -> i64 !ffi
+    (let ((e (ffi-read-u64 out 0)))
+      (ffi-write-u64 out 0 0) (st/set-quarantined! e) (engine-teardown e nil) 0))
+  ;; Body of create with the primary context already current; on success the engine owns the retain (cud).
+  (def- create-in-ctx ((cfg int) (pv any) (out int) (tmp int) (dev i64) (ctx int) (cud i64)) -> i64 !ffi
+    (let ((rp (probe-device tmp dev)))
+      (if (not (fx= rp 0)) (cu/DW_ERR_CUDA)
+        (let ((maj (ffi-read-i32 tmp 16)) (min (ffi-read-i32 tmp 20)) (smc (ffi-read-i32 tmp 24))
+              (optin (ffi-read-i32 tmp 28)) (l2 (ffi-read-i32 tmp 32)))
+          (if (not (arch-ok? maj min optin)) (cu/DW_ERR_UNSUPPORTED)
+            (let ((rm (cu/cu-mem-info tmp)))
+              (if (not (fx= rm 0)) (cu/DW_ERR_CUDA)
+                (let* ((freeb (ffi-read-u64 tmp 0)) (total (ffi-read-u64 tmp 8))
+                       (vb (ffi-read-u64 cfg 168))
+                       (limit (if (> vb 0) vb (* (/ freeb 100) 85))))
+                  (if (> (at pv 24) limit) (cu/DW_ERR_VRAM_BUDGET)
+                    (let ((e (cu/c-calloc 1 (st/E_BYTES))))
+                      (if (= e 0) (cu/DW_ERR_VRAM_BUDGET)
+                        (progn
+                          (init-fields e cfg pv maj min smc optin l2 total freeb)
+                          (ffi-write-u64 e (st/E_CTX) ctx)
+                          (let ((rb (build-device-state e)))
+                            (if (not (fx= rb 0))
+                              (progn (if (engine-teardown-held e) 0 (ffi-write-i32 tmp 40 1)) rb)
+                              (let ((rf (cu/cu-mem-info tmp)))
+                                (if (fx= rf 0) (ffi-write-u64 e (st/E_FREE1) (ffi-read-u64 tmp 0)) 0)
+                                (ffi-write-i32 e (st/E_CUDEV) cud) (ffi-write-i32 e (st/E_RETAINED) 1)
+                                (ffi-write-u64 out 0 e) 0)))))))))))))))
+
+  ;; dw_engine_create(cfg, out_eng): header-only validation first, then plan, then device bring-up (zero heap leaks on OOM).
+  (def exp-engine-create ((cfg int) (out int)) -> i64 !ffi
+    (if (or (= cfg 0) (= out 0) (not (cfg-header-ok? cfg))) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (ffi-write-u64 out 0 0)
+        (let ((r (dl/dw-leaf-plan (read-cfg-vec cfg))))
+          (if (not (fx= (car r) 0)) (car r)
+            (let ((tmp (cu/c-calloc 1 64)))
+              (if (= tmp 0) (cu/DW_ERR_VRAM_BUDGET)
+                (let ((rc (create-with-plan cfg (cdr r) out tmp))) (cu/c-free tmp) rc))))))))
+
+  ;; dw_engine_destroy(eng): void at the C ABI (the Alien return value is ignored).
+  (def exp-engine-destroy ((e int)) -> i64 !ffi (engine-destroy e))
+
+  ;; dw_engine_sync(eng): drains all three streams.
+  (def exp-engine-sync ((e int)) -> i64 !ffi
+    (if (= e 0) (cu/DW_ERR_INVALID_ARG)
+      (st/with-op e
+        (let ((rc (st/rc-seq ((cu/cu-stream-sync (ffi-read-u64 e (st/E_S_COMP))) (cu/cu-stream-sync (ffi-read-u64 e (st/E_S_H2D)))
+                              (cu/cu-stream-sync (ffi-read-u64 e (st/E_S_D2H)))))))
+          (if (fx= rc 0) 0 (st/fail-cuda e))))))
+
+  ;; dw_engine_get_vram_stats(eng, out): validates abi/size header then fills the 72-byte struct.
+  (def exp-vram-stats ((e int) (out int)) -> i64 !ffi
+    (if (or (= e 0) (= out 0) (not (fx= (ffi-read-u32 out 0) 1)) (not (fx= (ffi-read-u32 out 4) 72)))
+      (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (st/eng-lock e)
+        (ffi-write-i32 out 8 (st/sm-major e)) (ffi-write-i32 out 12 (st/sm-minor e))
+        (ffi-write-i32 out 16 (st/optin-smem e)) (ffi-write-i32 out 20 (st/sm-count e))
+        (ffi-write-u64 out 24 (st/plan64 e 208)) (ffi-write-u64 out 32 (* 5 (st/eu64 e (st/E_STAGING))))
+        (ffi-write-u64 out 40 (st/eu64 e (st/E_DTOT))) (ffi-write-u64 out 48 (st/eu64 e (st/E_FREE0)))
+        (ffi-write-u64 out 56 (st/eu64 e (st/E_FREE1)))
+        (ffi-write-u64 out 64 (if (>= (st/eu64 e (st/E_FREE0)) (st/eu64 e (st/E_FREE1)))
+                                (- (st/eu64 e (st/E_FREE0)) (st/eu64 e (st/E_FREE1))) 0))
+        (st/eng-unlock e) 0)))
+
+  ;; dw_graph_invalidate(eng).
+  (def exp-graph-invalidate ((e int)) -> i64 !ffi
+    (if (= e 0) (cu/DW_ERR_INVALID_ARG)
+      (st/with-lock e
+        (progn (st/vm-set32! e 5 0) (st/vm-set64! e 6 (+ (st/vm64 e 6) 1)) 0))))
+
+  ;; ----- Column staging ops -----
+  ;; Uploads the data and validity words from CALLER memory through the engine-owned pinned staging buffer (st/h2d-staged: the DMA
+  ;; never references caller pointers), zero-pads, patches the masked tail validity word from engine-owned PIN_IN0 and records the
+  ;; writer fence; returns the first nonzero rc.
+  (def- upload-body ((e int) (col i64) (data int) (nrows int) (eb i64) (vwords int) (vneed int)) -> i64 !ffi
+    (let* ((sh (ffi-read-u64 e (st/E_S_H2D))) (ddata (st/col-data-ptr e col)) (dvalid (st/col-valid-ptr e col))
+           (copy-d (* nrows eb)) (pin (ffi-read-u64 e (st/E_PIN_IN0)))
+           (r1 (st/fence-wait-writer e sh (st/cm-fence col)))
+           (r2 (if (fx= r1 0) (st/h2d-staged e ddata data copy-d sh 0) r1))
+           (r3 (if (fx= r2 0) (cu/cu-memset (+ ddata copy-d) 0 64 sh) r2))
+           (r4 (if (and (fx= r3 0) (not (= vwords 0)) (> vneed 0)) (st/h2d-staged e dvalid vwords vneed sh 0) r3))
+           (nr (cu/dw-narrow nrows))
+           (r5 (if (and (fx= r4 0) (not (= vwords 0)) (> vneed 0) (fx>= nr 0) (not (fx= (fxand nr 31) 0)))
+                 (progn (ffi-write-i32 pin 0 (fxand (ffi-read-u32 vwords (fx* (fx/ nr 32) 4)) (fx- (fxshl 1 (fxand nr 31)) 1)))
+                        (cu/cu-htod (+ dvalid (* (/ nrows 32) 4)) pin 4 sh))
+                 r4))
+           (r6 (if (and (fx= r5 0) (not (= vwords 0)) (> vneed 0)) (cu/cu-memset (+ dvalid vneed) 0 64 sh) r5))
+           (r7 (if (fx= r6 0) (st/fence-record-writer e sh (st/cm-fence col)) r6)))
+      r7))
+
+  ;; dw_col_upload(eng, col_id, data, data_bytes, valid_words, valid_bytes, n_rows, dtype).
+  (def exp-col-upload ((e int) (col i64) (data int) (dbytes int) (vwords int) (vbytes int) (nrows int) (dtype i64)) -> i64 !ffi
+    (let ((eb (cu/dw-dtype-bytes dtype)))
+      (cond
+        ((or (= e 0) (fx>= col (st/cfg32 e 3))) (cu/DW_ERR_INVALID_ARG))
+        ((or (fx= eb 0) (fx> eb (st/cfg32 e 5)) (> nrows (st/cfg32 e 4))) (cu/DW_ERR_INVALID_ARG))
+        ((and (> nrows 0) (or (= data 0) (< dbytes (* nrows eb)))) (cu/DW_ERR_INVALID_ARG))
+        ((and (not (= vwords 0)) (< vbytes (* (/ (+ nrows 31) 32) 4))) (cu/DW_ERR_INVALID_ARG))
+        (t (st/with-op e
+             (if (or (fx= (st/cm32 e col (st/CM_STATE)) (st/COL_UPLOADING)) (not (= (st/cm64 e col (st/CM_OWNER)) 0)))
+               (cu/DW_ERR_BUSY)
+               (progn
+                 (st/cm-set32! e col (st/CM_STATE) 0) (st/cm-set64! e col (st/CM_DICT) 0)
+                 (st/cm-set32! e col (st/CM_SORTED) 0) (st/cm-set32! e col (st/CM_CARD) 0) (st/col-bump! e col)
+                 (let* ((vneed (* (/ (+ nrows 31) 32) 4))
+                        (rc (upload-body e col data nrows eb vwords vneed))
+                        (se (cu/cu-stream-sync (ffi-read-u64 e (st/E_S_H2D)))))
+                   (if (or (not (fx= rc 0)) (not (fx= se 0)))
+                     (progn (if (not (fx= se 0)) (st/set-quarantined! e) 0) (st/fail-cuda e))
+                     (progn
+                       (st/cm-set32! e col (st/CM_HASV) (if (and (not (= vwords 0)) (> vneed 0)) 1 0))
+                       (st/cm-set32! e col (st/CM_DTYPE) dtype) (st/cm-set64! e col (st/CM_NROWS) nrows)
+                       (st/cm-set32! e col (st/CM_STATE) (st/COL_READY)) (st/col-bump! e col) 0))))))))))
+
+  ;; dw_col_download(eng, col_id, out_data, data_cap, out_valid, valid_cap, out_n_rows, out_dtype).
+  (def exp-col-download ((e int) (col i64) (out int) (cap int) (ovalid int) (vcap int) (on int) (odt int)) -> i64 !ffi
+    (if (or (= e 0) (fx>= col (st/cfg32 e 3))) (cu/DW_ERR_INVALID_ARG)
+      (st/with-op e
+        (if (not (fx= (st/cm32 e col (st/CM_STATE)) (st/COL_READY))) (cu/DW_ERR_INVALID_ARG)
+          (let* ((eb (cu/dw-dtype-bytes (st/cm32 e col (st/CM_DTYPE)))) (nrows (st/cm64 e col (st/CM_NROWS)))
+                 (dneed (* nrows eb)) (vneed (* (/ (+ nrows 31) 32) 4)) (hv (st/cm32 e col (st/CM_HASV))))
+            (cond
+              ((and (> dneed 0) (or (= out 0) (< cap dneed))) (cu/DW_ERR_OUT_CAPACITY))
+              ((and (not (fx= hv 0)) (not (= ovalid 0)) (< vcap vneed)) (cu/DW_ERR_OUT_CAPACITY))
+              (t
+               (let* ((sd (ffi-read-u64 e (st/E_S_D2H)))
+                      (r1 (st/fence-wait-reader e sd (st/cm-fence col)))
+                      (r2 (if (fx= r1 0) (st/d2h-staged e out (st/col-data-ptr e col) dneed sd 0) r1))
+                      (r3 (if (and (fx= r2 0) (not (fx= hv 0)) (not (= ovalid 0)) (> vneed 0))
+                            (st/d2h-staged e ovalid (st/col-valid-ptr e col) vneed sd 0) r2))
+                      (r4 (if (fx= r3 0) (st/fence-record-reader e sd (st/cm-fence col) 1) r3))
+                      (se (cu/cu-stream-sync sd)))
+                 (if (or (not (fx= r4 0)) (not (fx= se 0)))
+                   (progn (if (not (fx= se 0)) (st/set-quarantined! e) 0) (st/fail-cuda e))
+                   (progn (if (not (= on 0)) (ffi-write-u64 on 0 nrows) 0)
+                          (if (not (= odt 0)) (ffi-write-i32 odt 0 (st/cm32 e col (st/CM_DTYPE))) 0) 0))))))))))
+
+  ;; dw_col_set_dict_meta(eng, col_id, dict_id, is_sorted_dict, dict_cardinality).
+  (def exp-col-set-dict ((e int) (col i64) (dict int) (sorted i64) (card i64)) -> i64 !ffi
+    (if (or (= e 0) (fx>= col (st/cfg32 e 3)) (not (or (fx= sorted 0) (fx= sorted 1))) (and (not (= dict 0)) (fx= card 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (st/with-lock e
+        (cond
+          ((or (fx= (st/cm32 e col (st/CM_STATE)) (st/COL_UPLOADING)) (not (= (st/cm64 e col (st/CM_OWNER)) 0))) (cu/DW_ERR_BUSY))
+          ((and (not (= dict 0)) (fx= (st/cm32 e col (st/CM_STATE)) (st/COL_READY)) (not (fx= (st/cm32 e col (st/CM_DTYPE)) 2)))
+           (cu/DW_ERR_INVALID_ARG))
+          (t (progn (st/cm-set64! e col (st/CM_DICT) dict) (st/cm-set32! e col (st/CM_SORTED) sorted)
+                    (st/cm-set32! e col (st/CM_CARD) card) (st/col-bump! e col) 0))))))
+
+  ;; dw_col_clear(eng, col_id).
+  (def exp-col-clear ((e int) (col i64)) -> i64 !ffi
+    (if (or (= e 0) (fx>= col (st/cfg32 e 3))) (cu/DW_ERR_INVALID_ARG)
+      (st/with-lock e
+        (if (or (fx= (st/cm32 e col (st/CM_STATE)) (st/COL_UPLOADING)) (not (= (st/cm64 e col (st/CM_OWNER)) 0)))
+          (cu/DW_ERR_BUSY)
+          (progn (st/cm-set32! e col (st/CM_STATE) 0) (st/cm-set64! e col (st/CM_NROWS) 0) (st/cm-set32! e col (st/CM_HASV) 0)
+                 (st/cm-set64! e col (st/CM_DICT) 0) (st/cm-set32! e col (st/CM_SORTED) 0) (st/cm-set32! e col (st/CM_CARD) 0)
+                 (st/col-bump! e col) 0))))))

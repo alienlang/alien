@@ -1,0 +1,580 @@
+;;; ext/ml/dw_gpu/dw_ptx_common.aln -- Shared Pure-Alien GIR helpers for AlienDW-GPU PTX kernels.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Shared by dw_ptx_scan_sort,
+;;; dw_ptx_join_agg, and dw_ptx_vec using lib/ptx_emit_cabi.aln structured GIR constructors.
+
+(module dw_ptx_common
+  (import ptx_emit_cabi :as p)
+  (export
+    u64-empty64 u64-sign64 u64-abs64 u64-exp64 u64-mant64 u64-qnan64 u64-ninf64 u64-mask62
+    c-u32 c-i32 c-u64 c-i64 c-f32 c-f64 c-v32 c-vi32 c-v64 c-vi64 c-vf32 c-vf64 c-vb
+    c-ballot c-ffs-u32 c-bit-valid c-early-exit c-err-first
+    c-mix64-stmts c-mix64-local-stmts c-warp-sum-f32-stmts c-warp-sum-f64-stmts c-warp-sum-u64-stmts
+    c-enc-f32-ieee-expr c-canon-f32-stmts c-enc-f64-ieee-expr c-canon-f64-stmts
+    c-load-vec-f32-stmts c-worst-score-expr c-cand-rank-stmts c-cand-better-stmts
+    c-topk-insert-smem-stmts c-topk-finish-smem-stmts c-topk-insert-sorted-smem-stmts c-blk-excl-scan-256-stmts c-k3-combine-stmts
+    k-compute-vec-norms k-hopper-mbar-sync)
+
+  ;; Canonical 64-bit constant limb pairs (lo32 . hi32).
+  (def u64-empty64 () -> (pair i64 i64) (cons 4294967295 4294967295))
+  ;; 0x8000000000000000ULL (IEEE-754 f64 sign bit / INT64_MIN).
+  (def u64-sign64 () -> (pair i64 i64) (cons 0 2147483648))
+  ;; 0x7FFFFFFFFFFFFFFFULL (f64 magnitude mask / INT64_MAX).
+  (def u64-abs64 () -> (pair i64 i64) (cons 4294967295 2147483647))
+  ;; 0x7FF0000000000000ULL (f64 +Inf / exponent mask).
+  (def u64-exp64 () -> (pair i64 i64) (cons 0 2146435072))
+  ;; 0x000FFFFFFFFFFFFFULL (f64 mantissa mask).
+  (def u64-mant64 () -> (pair i64 i64) (cons 4294967295 1048575))
+  ;; 0x7FF8000000000000ULL (canonical f64 quiet NaN).
+  (def u64-qnan64 () -> (pair i64 i64) (cons 0 2146959360))
+  ;; 0xFFF0000000000000ULL (f64 -Inf).
+  (def u64-ninf64 () -> (pair i64 i64) (cons 0 4293918720))
+  ;; 0x3FFFFFFFFFFFFFFFULL (62-bit packed lookback value mask).
+  (def u64-mask62 () -> (pair i64 i64) (cons 4294967295 1073741823))
+
+  ;; Typed literal shorthand helpers.
+  (def c-u32 ((v i64)) -> (list any) (p/c-lit 'u32 v))
+  ;; Signed 32-bit literal shorthand.
+  (def c-i32 ((v i64)) -> (list any) (p/c-lit 'i32 v))
+  ;; Unsigned 64-bit literal shorthand (fixnum or (lo . hi) pair).
+  (def c-u64 ((v any)) -> (list any) (p/c-lit 'u64 v))
+  ;; Signed 64-bit literal shorthand.
+  (def c-i64 ((v any)) -> (list any) (p/c-lit 'i64 v))
+  ;; Float32 literal shorthand.
+  (def c-f32 ((v any)) -> (list any) (p/c-lit 'f32 v))
+  ;; Float64 literal shorthand.
+  (def c-f64 ((v any)) -> (list any) (p/c-lit 'f64 v))
+  ;; Typed variable shorthand helpers.
+  (def c-v32 ((s str)) -> (list any) (p/c-var 'u32 s))
+  ;; Signed 32-bit variable reference.
+  (def c-vi32 ((s str)) -> (list any) (p/c-var 'i32 s))
+  ;; Unsigned 64-bit variable reference.
+  (def c-v64 ((s str)) -> (list any) (p/c-var 'u64 s))
+  ;; Signed 64-bit variable reference.
+  (def c-vi64 ((s str)) -> (list any) (p/c-var 'i64 s))
+  ;; Float32 variable reference.
+  (def c-vf32 ((s str)) -> (list any) (p/c-var 'f32 s))
+  ;; Float64 variable reference.
+  (def c-vf64 ((s str)) -> (list any) (p/c-var 'f64 s))
+  ;; Boolean predicate variable reference.
+  (def c-vb ((s str)) -> (list any) (p/c-var 'bool s))
+
+  ;; Emits warp-wide 32-bit ballot returning u32 mask across all 32 lanes.
+  (def c-ballot ((pred-e any)) -> (list any)
+    (p/c-bitcast 'u32 'b32 (p/c-vote 'b32 'ballot pred-e (c-u32 4294967295))))
+
+  ;; Computes 0-based lowest set bit index of nonzero u32 mask via popc((m & -m) - 1).
+  (def c-ffs-u32 ((m-e any)) -> (list any)
+    (let ((lsb (p/c-binop 'u32 'bit-and m-e (p/c-unop 'u32 'neg m-e))))
+      (p/c-popc (p/c-binop 'u32 'sub lsb (c-u32 1)))))
+
+  ;; Loads validity bit for row-e from valid-ptr-e (returns bool true when ptr == 0 or bit set).
+  (def c-bit-valid ((dst str) (vptr-e any) (row-e any)) -> (list any)
+    (p/c-seq
+      (list
+        (p/c-let dst 'bool (p/c-lit 'bool t))
+        (p/c-if (p/c-cmp 'ne 'u64 vptr-e (c-u64 0))
+          (list
+            (p/c-let "__bv_w" 'u32
+              (p/c-ld 'u32 'global
+                (p/c-ptr-add vptr-e (p/c-binop 'u64 'shl (p/c-binop 'u64 'shr row-e (c-u32 5)) (c-u32 2)))))
+            (p/c-let "__bv_sh" 'u32 (p/c-binop 'u32 'bit-and (p/c-cast 'u32 'u64 row-e) (c-u32 31)))
+            (p/c-set dst 'bool
+              (p/c-cmp 'ne 'u32 (p/c-binop 'u32 'bit-and (p/c-binop 'u32 'shr (c-v32 "__bv_w") (c-v32 "__bv_sh")) (c-u32 1))
+                       (c-u32 0))))
+          nil))))
+
+  ;; Early-exit warmup guard matching legacy early_exit_warmup parameter.
+  (def c-early-exit ((pname str)) -> (list any)
+    (p/c-if (p/c-cmp 'ne 'i32 (c-vi32 pname) (c-i32 0)) (list (p/c-return)) nil))
+
+  ;; Records first-error-wins device error code in ctrl[+4] via atom.global.cas.b32 [ctrl+4], 0, code.
+  (def c-err-first ((ctrl-e any) (code i64)) -> (list any)
+    (p/c-atom-cas "" 'global 'b32 (p/c-ptr-add ctrl-e (c-u64 4)) (p/c-lit 'b32 0) (p/c-lit 'b32 code)))
+
+  ;; Emits Murmur3 fmix64(k ^ seed) into dst u64 variable.
+  (def c-mix64-stmts ((dst str) (k-e any) (seed-e any)) -> (list any)
+    (let ((c1 (c-u64 (cons 3981806797 4283543511)))
+          (c2 (c-u64 (cons 444984403 3301882366))))
+      (list
+        (p/c-let dst 'u64 (p/c-binop 'u64 'bit-xor k-e seed-e))
+        (p/c-set dst 'u64 (p/c-binop 'u64 'bit-xor (c-v64 dst) (p/c-binop 'u64 'shr (c-v64 dst) (c-u32 33))))
+        (p/c-set dst 'u64 (p/c-binop 'u64 'mul (c-v64 dst) c1))
+        (p/c-set dst 'u64 (p/c-binop 'u64 'bit-xor (c-v64 dst) (p/c-binop 'u64 'shr (c-v64 dst) (c-u32 33))))
+        (p/c-set dst 'u64 (p/c-binop 'u64 'mul (c-v64 dst) c2))
+        (p/c-set dst 'u64 (p/c-binop 'u64 'bit-xor (c-v64 dst) (p/c-binop 'u64 'shr (c-v64 dst) (c-u32 33)))))))
+
+  ;; Emits SplitMix64 local hash matching dw_mix64_local into dst u64 variable.
+  (def c-mix64-local-stmts ((dst str) (k-e any) (seed-e any)) -> (list any)
+    (let ((g1 (c-u64 (cons 2135587861 2654435769)))
+          (m1 (c-u64 (cons 484763065 3210233709)))
+          (m2 (c-u64 (cons 321982955 2496678331))))
+      (list
+        (p/c-let dst 'u64 (p/c-binop 'u64 'add (p/c-binop 'u64 'bit-xor k-e (p/c-binop 'u64 'mul seed-e g1)) m1))
+        (p/c-set dst 'u64 (p/c-binop 'u64 'mul (p/c-binop 'u64 'bit-xor (c-v64 dst) (p/c-binop 'u64 'shr (c-v64 dst) (c-u32 30))) m1))
+        (p/c-set dst 'u64 (p/c-binop 'u64 'mul (p/c-binop 'u64 'bit-xor (c-v64 dst) (p/c-binop 'u64 'shr (c-v64 dst) (c-u32 27))) m2))
+        (p/c-set dst 'u64 (p/c-binop 'u64 'bit-xor (c-v64 dst) (p/c-binop 'u64 'shr (c-v64 dst) (c-u32 31)))))))
+
+  ;; Performs 5-step shfl.down warp sum on existing f32 variable vname.
+  (def c-warp-sum-f32-stmts ((vname str)) -> (list any)
+    (let ((step (lambda (off)
+                  (p/c-set vname 'f32
+                    (p/c-binop 'f32 'add (c-vf32 vname)
+                      (p/c-shfl 'f32 'down (c-vf32 vname) (c-u32 off) (c-u32 31) (c-u32 4294967295)))))))
+      (list (step 16) (step 8) (step 4) (step 2) (step 1))))
+
+  ;; Performs one 64-bit shfl.down step on a u64 bit-pattern variable into lo/hi temps.
+  (def- warp-shfl-u64-step ((dst-u64 str) (src-u64 str) (off i64)) -> (list any)
+    (list
+      (p/c-let "__wlo" 'u32 (p/c-cast 'u32 'u64 (c-v64 src-u64)))
+      (p/c-let "__whi" 'u32 (p/c-cast 'u32 'u64 (p/c-binop 'u64 'shr (c-v64 src-u64) (c-u32 32))))
+      (p/c-set "__wlo" 'u32 (p/c-shfl 'u32 'down (c-v32 "__wlo") (c-u32 off) (c-u32 31) (c-u32 4294967295)))
+      (p/c-set "__whi" 'u32 (p/c-shfl 'u32 'down (c-v32 "__whi") (c-u32 off) (c-u32 31) (c-u32 4294967295)))
+      (p/c-let dst-u64 'u64
+        (p/c-binop 'u64 'bit-or (p/c-cast 'u64 'u32 (c-v32 "__wlo"))
+                   (p/c-binop 'u64 'shl (p/c-cast 'u64 'u32 (c-v32 "__whi")) (c-u32 32))))))
+
+  ;; Performs 5-step shfl.down warp sum on existing f64 variable vname (exact IEEE f64 add).
+  (def c-warp-sum-f64-stmts ((vname str)) -> (list any)
+    (let ((one (lambda (off)
+                 (p/c-seq
+                   (append
+                     (list (p/c-let "__wb" 'u64 (p/c-bitcast 'u64 'f64 (c-vf64 vname))))
+                     (append
+                       (warp-shfl-u64-step "__wn" "__wb" off)
+                       (list (p/c-set vname 'f64
+                               (p/c-binop 'f64 'add (c-vf64 vname) (p/c-bitcast 'f64 'u64 (c-v64 "__wn")))))))))))
+      (list (one 16) (one 8) (one 4) (one 2) (one 1))))
+
+  ;; Performs 5-step shfl.down warp sum on existing u64 variable vname.
+  (def c-warp-sum-u64-stmts ((vname str)) -> (list any)
+    (let ((one (lambda (off)
+                 (p/c-seq
+                   (append
+                     (warp-shfl-u64-step "__wu" vname off)
+                     (list (p/c-set vname 'u64 (p/c-binop 'u64 'add (c-v64 vname) (c-v64 "__wu")))))))))
+      (list (one 16) (one 8) (one 4) (one 2) (one 1))))
+
+  ;; IEEE-754 total-order u32 encoding of f32 raw bits.
+  (def c-enc-f32-ieee-expr ((b-e any)) -> (list any)
+    (p/c-select 'u32 (p/c-cmp 'ne 'u32 (p/c-binop 'u32 'bit-and b-e (c-u32 2147483648)) (c-u32 0))
+      (p/c-unop 'u32 'bit-not b-e)
+      (p/c-binop 'u32 'bit-xor b-e (c-u32 2147483648))))
+
+  ;; Canonicalizes f32 bits in existing u32 var bname (-0.0 -> +0.0, NaN -> 0x7FC00000).
+  (def c-canon-f32-stmts ((bname str)) -> (list any)
+    (let ((b (c-v32 bname)))
+      (list
+        (p/c-if (p/c-cmp 'eq 'u32 (p/c-binop 'u32 'bit-and b (c-u32 2147483647)) (c-u32 0))
+          (list (p/c-set bname 'u32 (c-u32 0)))
+          (list
+            (p/c-if (p/c-binop 'bool 'bit-and
+                      (p/c-cmp 'eq 'u32 (p/c-binop 'u32 'bit-and b (c-u32 2139095040)) (c-u32 2139095040))
+                      (p/c-cmp 'ne 'u32 (p/c-binop 'u32 'bit-and b (c-u32 8388607)) (c-u32 0)))
+              (list (p/c-set bname 'u32 (c-u32 2143289344)))
+              nil))))))
+
+  ;; IEEE-754 total-order u64 encoding of f64 raw bits.
+  (def c-enc-f64-ieee-expr ((b-e any)) -> (list any)
+    (p/c-select 'u64 (p/c-cmp 'ne 'u64 (p/c-binop 'u64 'bit-and b-e (c-u64 (u64-sign64))) (c-u64 0))
+      (p/c-unop 'u64 'bit-not b-e)
+      (p/c-binop 'u64 'bit-xor b-e (c-u64 (u64-sign64)))))
+
+  ;; Canonicalizes f64 bits in existing u64 var bname (-0.0 -> +0.0, NaN -> 0x7FF8000000000000).
+  (def c-canon-f64-stmts ((bname str)) -> (list any)
+    (let ((b (c-v64 bname)))
+      (list
+        (p/c-if (p/c-cmp 'eq 'u64 (p/c-binop 'u64 'bit-and b (c-u64 (u64-abs64))) (c-u64 0))
+          (list (p/c-set bname 'u64 (c-u64 0)))
+          (list
+            (p/c-if (p/c-binop 'bool 'bit-and
+                      (p/c-cmp 'eq 'u64 (p/c-binop 'u64 'bit-and b (c-u64 (u64-exp64))) (c-u64 (u64-exp64)))
+                      (p/c-cmp 'ne 'u64 (p/c-binop 'u64 'bit-and b (c-u64 (u64-mant64))) (c-u64 0)))
+              (list (p/c-set bname 'u64 (c-u64 (u64-qnan64))))
+              nil))))))
+
+  ;; Decodes one vector element at base[idx] of vec-dtype (F32=5, F16=7, BF16=8, I8=9, FP8=11) into dst f32.
+  (def c-load-vec-f32-stmts ((dst str) (base-e any) (idx-e any) (dt-e any)) -> (list any)
+    (list
+      (p/c-let dst 'f32 (c-f32 0.0))
+      (p/c-if (p/c-cmp 'eq 'u32 dt-e (c-u32 5))
+        (list (p/c-set dst 'f32 (p/c-ld 'f32 'global (p/c-ptr-add base-e (p/c-binop 'u64 'shl idx-e (c-u32 2))))))
+        (list
+          (p/c-if (p/c-cmp 'eq 'u32 dt-e (c-u32 7))
+            (list (p/c-set dst 'f32
+                    (p/c-f16-to-f32 (p/c-ld 'u16 'global (p/c-ptr-add base-e (p/c-binop 'u64 'shl idx-e (c-u32 1)))))))
+            (list
+              (p/c-if (p/c-cmp 'eq 'u32 dt-e (c-u32 8))
+                (list (p/c-set dst 'f32
+                        (p/c-bf16-to-f32 (p/c-ld 'u16 'global (p/c-ptr-add base-e (p/c-binop 'u64 'shl idx-e (c-u32 1)))))))
+                (list
+                  (p/c-if (p/c-cmp 'eq 'u32 dt-e (c-u32 9))
+                    (list
+                      (p/c-let "__s8" 's8 (p/c-ld 's8 'global (p/c-ptr-add base-e idx-e)))
+                      (p/c-set dst 'f32 (p/c-cast 'f32 'i32 (p/c-cast 'i32 's8 (p/c-var 's8 "__s8")))))
+                    (list
+                      (p/c-if (p/c-cmp 'eq 'u32 dt-e (c-u32 11))
+                        (list
+                          (p/c-let "__u8" 'u32 (p/c-cast 'u32 'u8 (p/c-ld 'u8 'global (p/c-ptr-add base-e idx-e))))
+                          (p/c-let "__fs" 'u32 (p/c-binop 'u32 'shr (c-v32 "__u8") (c-u32 7)))
+                          (p/c-let "__fe" 'u32 (p/c-binop 'u32 'bit-and (p/c-binop 'u32 'shr (c-v32 "__u8") (c-u32 3)) (c-u32 15)))
+                          (p/c-let "__fm" 'u32 (p/c-binop 'u32 'bit-and (c-v32 "__u8") (c-u32 7)))
+                          (p/c-if (p/c-binop 'bool 'bit-and (p/c-cmp 'eq 'u32 (c-v32 "__fe") (c-u32 15))
+                                            (p/c-cmp 'eq 'u32 (c-v32 "__fm") (c-u32 7)))
+                            (list (p/c-set dst 'f32 (p/c-bitcast 'f32 'u32 (c-u32 2143289344))))
+                            (list
+                              (p/c-let "__fv" 'f32 (c-f32 0.0))
+                              (p/c-if (p/c-cmp 'eq 'u32 (c-v32 "__fe") (c-u32 0))
+                                (list (p/c-set "__fv" 'f32
+                                        (p/c-binop 'f32 'mul (p/c-cast 'f32 'u32 (c-v32 "__fm")) (c-f32 0.001953125))))
+                                (list
+                                  (p/c-let "__fbits" 'u32
+                                    (p/c-binop 'u32 'bit-or
+                                      (p/c-binop 'u32 'shl (p/c-binop 'u32 'add (c-v32 "__fe") (c-u32 120)) (c-u32 23))
+                                      (p/c-binop 'u32 'shl (c-v32 "__fm") (c-u32 20))))
+                                  (p/c-set "__fv" 'f32 (p/c-bitcast 'f32 'u32 (c-v32 "__fbits")))))
+                              (p/c-set dst 'f32
+                                (p/c-select 'f32 (p/c-cmp 'ne 'u32 (c-v32 "__fs") (c-u32 0))
+                                  (p/c-unop 'f32 'neg (c-vf32 "__fv")) (c-vf32 "__fv"))))))
+                        nil)))))))))))
+
+  ;; Returns worst f32 score (+Inf for L2=0, -Inf for IP/COSINE).
+  (def c-worst-score-expr ((metric-e any)) -> (list any)
+    (p/c-select 'f32 (p/c-cmp 'eq 'u32 metric-e (c-u32 0))
+      (p/c-bitcast 'f32 'u32 (c-u32 2139095040))
+      (p/c-bitcast 'f32 'u32 (c-u32 4286578688))))
+
+  ;; Computes 5-rank strict total comparator rank (0..4) for (score, id, metric) into dst u32.
+  (def c-cand-rank-stmts ((dst str) (s-e any) (id-e any) (metric-e any)) -> (list any)
+    (list
+      (p/c-let dst 'u32 (c-u32 1))
+      (p/c-if (p/c-cmp 'eq 'u32 id-e (c-u32 4294967295))
+        (list (p/c-set dst 'u32 (c-u32 4)))
+        (list
+          (p/c-if (p/c-cmp-u 'nan 'f32 s-e s-e)
+            (list (p/c-set dst 'u32 (c-u32 3)))
+            (list
+              (p/c-if (p/c-unop 'bool 'not (p/c-testp-finite s-e))
+                (list
+                  (p/c-if (p/c-cmp 'eq 'u32 metric-e (c-u32 0))
+                    (list (p/c-set dst 'u32 (p/c-select 'u32 (p/c-cmp 'lt 'f32 s-e (c-f32 0.0)) (c-u32 0) (c-u32 2))))
+                    (list (p/c-set dst 'u32 (p/c-select 'u32 (p/c-cmp 'gt 'f32 s-e (c-f32 0.0)) (c-u32 0) (c-u32 2))))))
+                nil)))))))
+
+  ;; Evaluates strict total comparator dw_cand_better((sa, ida), (sb, idb), metric) into dst bool.
+  (def c-cand-better-stmts ((dst str) (sa any) (ida any) (sb any) (idb any) (metric-e any)) -> (list any)
+    (append
+      (list (p/c-let dst 'bool (p/c-lit 'bool nil)))
+      (append
+        (c-cand-rank-stmts "__ra" sa ida metric-e)
+        (append
+          (c-cand-rank-stmts "__rb" sb idb metric-e)
+          (list
+            (p/c-if (p/c-cmp 'ne 'u32 (c-v32 "__ra") (c-v32 "__rb"))
+              (list (p/c-set dst 'bool (p/c-cmp 'lt 'u32 (c-v32 "__ra") (c-v32 "__rb"))))
+              (list
+                (p/c-if (p/c-cmp 'eq 'u32 (c-v32 "__ra") (c-u32 1))
+                  (list
+                    (p/c-let "__sa" 'f32 (p/c-select 'f32 (p/c-cmp 'eq 'f32 sa (c-f32 0.0)) (c-f32 0.0) sa))
+                    (p/c-let "__sb" 'f32 (p/c-select 'f32 (p/c-cmp 'eq 'f32 sb (c-f32 0.0)) (c-f32 0.0) sb))
+                    (p/c-if (p/c-cmp 'ne 'f32 (c-vf32 "__sa") (c-vf32 "__sb"))
+                      (list (p/c-set dst 'bool
+                              (p/c-select 'bool (p/c-cmp 'eq 'u32 metric-e (c-u32 0))
+                                (p/c-cmp 'lt 'f32 (c-vf32 "__sa") (c-vf32 "__sb"))
+                                (p/c-cmp 'gt 'f32 (c-vf32 "__sa") (c-vf32 "__sb")))))
+                      (list (p/c-set dst 'bool (p/c-cmp 'lt 'u32 ida idb)))))
+                  (list (p/c-set dst 'bool (p/c-cmp 'lt 'u32 ida idb)))))))))))
+
+  ;; Bounded-K (K <= 16, the 128 B per-thread / per-warp rows of the vec_fast kernels, so O(K) is a tiny constant) insert of (c-sc, c-id) into a
+  ;; SORTED best-first SMEM DwCand array (8 B per entry: f32 score + u32 id). Those kernels read the sorted tail as their register threshold,
+  ;; which a heap cannot provide; every large-K user (K up to 256) uses the O(log K) c-topk-insert-smem-stmts heap below instead.
+  (def c-topk-insert-sorted-smem-stmts ((smem-base-e any) (k-e any) (c-sc any) (c-id any) (metric-e any)) -> (list any)
+    (let ((tail-off (p/c-binop 'u32 'add smem-base-e (p/c-binop 'u32 'shl (p/c-binop 'u32 'sub k-e (c-u32 1)) (c-u32 3)))))
+      (append
+        (list
+          (p/c-let "__tk_ts" 'f32 (p/c-ld 'f32 'shared tail-off))
+          (p/c-let "__tk_ti" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add tail-off (c-u32 4)))))
+        (append
+          (c-cand-better-stmts "__tk_bt" c-sc c-id (c-vf32 "__tk_ts") (c-v32 "__tk_ti") metric-e)
+          (list
+            (p/c-if (c-vb "__tk_bt")
+              (list
+                (p/c-let "__tk_pos" 'u32 (p/c-binop 'u32 'sub k-e (c-u32 1)))
+                (p/c-let "__tk_go" 'bool (p/c-cmp 'gt 'u32 (c-v32 "__tk_pos") (c-u32 0)))
+                (p/c-while (c-vb "__tk_go")
+                  (append
+                    (list
+                      (p/c-let "__tk_po" 'u32
+                        (p/c-binop 'u32 'add smem-base-e
+                          (p/c-binop 'u32 'shl (p/c-binop 'u32 'sub (c-v32 "__tk_pos") (c-u32 1)) (c-u32 3))))
+                      (p/c-let "__tk_ps" 'f32 (p/c-ld 'f32 'shared (c-v32 "__tk_po")))
+                      (p/c-let "__tk_pi" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (c-v32 "__tk_po") (c-u32 4)))))
+                    (append
+                      (c-cand-better-stmts "__tk_pb" c-sc c-id (c-vf32 "__tk_ps") (c-v32 "__tk_pi") metric-e)
+                      (list
+                        (p/c-if (c-vb "__tk_pb")
+                          (list
+                            (p/c-let "__tk_co" 'u32
+                              (p/c-binop 'u32 'add smem-base-e (p/c-binop 'u32 'shl (c-v32 "__tk_pos") (c-u32 3))))
+                            (p/c-st 'shared 'f32 (c-v32 "__tk_co") (c-vf32 "__tk_ps"))
+                            (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (c-v32 "__tk_co") (c-u32 4)) (c-v32 "__tk_pi"))
+                            (p/c-set "__tk_pos" 'u32 (p/c-binop 'u32 'sub (c-v32 "__tk_pos") (c-u32 1)))
+                            (p/c-set "__tk_go" 'bool (p/c-cmp 'gt 'u32 (c-v32 "__tk_pos") (c-u32 0))))
+                          (list (p/c-set "__tk_go" 'bool (p/c-lit 'bool nil))))))))
+                (p/c-let "__tk_fo" 'u32
+                  (p/c-binop 'u32 'add smem-base-e (p/c-binop 'u32 'shl (c-v32 "__tk_pos") (c-u32 3))))
+                (p/c-st 'shared 'f32 (c-v32 "__tk_fo") c-sc)
+                (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (c-v32 "__tk_fo") (c-u32 4)) c-id))
+              nil))))))
+
+  ;; Shared byte address of entry idx-e of the 8 B (f32 score, u32 id) DwCand array at base-e.
+  (def- heap-ent ((base-e any) (idx-e any)) -> (list any)
+    (p/c-binop 'u32 'add base-e (p/c-binop 'u32 'shl idx-e (c-u32 3))))
+
+  ;; Statements storing (sc-e, id-e) into the heap entry whose byte address is the u32 expression addr-e.
+  (def- heap-put ((addr-e any) (sc-e any) (id-e any)) -> (list any)
+    (list (p/c-st 'shared 'f32 addr-e sc-e) (p/c-st 'shared 'u32 (p/c-binop 'u32 'add addr-e (c-u32 4)) id-e)))
+
+  ;; Right-child step of the sift-down: when the left child (var __hp_ws / __hp_wi at address __hp_a) is BETTER than its sibling, the sibling is
+  ;; the worse child and replaces it as the candidate mover. Runs only when the sibling index (__hp_l + 1) is inside the heap.
+  (def- heap-pick-worse-stmts ((metric-e any)) -> (list any)
+    (list
+      (p/c-let "__hp_ra" 'u32 (p/c-binop 'u32 'add (c-v32 "__hp_a") (c-u32 8)))
+      (p/c-let "__hp_rs" 'f32 (p/c-ld 'f32 'shared (c-v32 "__hp_ra")))
+      (p/c-let "__hp_ri" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (c-v32 "__hp_ra") (c-u32 4))))
+      (p/c-seq (c-cand-better-stmts "__hp_rl" (c-vf32 "__hp_ws") (c-v32 "__hp_wi") (c-vf32 "__hp_rs") (c-v32 "__hp_ri") metric-e))
+      (p/c-if (c-vb "__hp_rl")
+        (list
+          (p/c-set "__hp_w" 'u32 (p/c-binop 'u32 'add (c-v32 "__hp_l") (c-u32 1)))
+          (p/c-set "__hp_a" 'u32 (c-v32 "__hp_ra"))
+          (p/c-set "__hp_ws" 'f32 (c-vf32 "__hp_rs"))
+          (p/c-set "__hp_wi" 'u32 (c-v32 "__hp_ri")))
+        nil)))
+
+  ;; One level of the sift-down: loads the left child, picks the worse child, then either moves it up into the hole (candidate still better
+  ;; than it) or stops (the candidate belongs at the hole). Runs only when the left child index (__hp_l) is inside the heap of n-e entries.
+  (def- heap-level-stmts ((base-e any) (n-e any) (c-sc any) (c-id any) (metric-e any)) -> (list any)
+    (append
+      (list
+        (p/c-let "__hp_w" 'u32 (c-v32 "__hp_l"))
+        (p/c-let "__hp_a" 'u32 (heap-ent base-e (c-v32 "__hp_l")))
+        (p/c-let "__hp_ws" 'f32 (p/c-ld 'f32 'shared (c-v32 "__hp_a")))
+        (p/c-let "__hp_wi" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (c-v32 "__hp_a") (c-u32 4))))
+        (p/c-if (p/c-cmp 'lt 'u32 (p/c-binop 'u32 'add (c-v32 "__hp_l") (c-u32 1)) n-e) (heap-pick-worse-stmts metric-e) nil))
+      (append
+        (c-cand-better-stmts "__hp_cb" c-sc c-id (c-vf32 "__hp_ws") (c-v32 "__hp_wi") metric-e)
+        (list
+          (p/c-if (c-vb "__hp_cb")
+            (list
+              (p/c-seq (heap-put (heap-ent base-e (c-v32 "__hp_pos")) (c-vf32 "__hp_ws") (c-v32 "__hp_wi")))
+              (p/c-set "__hp_pos" 'u32 (c-v32 "__hp_w")))
+            (list (p/c-set "__hp_go" 'bool (p/c-lit 'bool nil))))))))
+
+  ;; Sift-down of candidate (c-sc, c-id) from the root of the worst-first heap of n-e entries at base-e: O(log n) levels, each moving the
+  ;; WORSE child up while the candidate is strictly better than it (deterministic: ties between equal scores break on the row id inside
+  ;; c-cand-better-stmts, the same strict total order as the sorted array); finally stores the candidate into the hole.
+  (def- heap-sift-down-stmts ((base-e any) (n-e any) (c-sc any) (c-id any) (metric-e any)) -> (list any)
+    (list
+      (p/c-let "__hp_pos" 'u32 (c-u32 0))
+      (p/c-let "__hp_go" 'bool (p/c-lit 'bool t))
+      (p/c-while (c-vb "__hp_go")
+        (list
+          (p/c-let "__hp_l" 'u32 (p/c-binop 'u32 'add (p/c-binop 'u32 'shl (c-v32 "__hp_pos") (c-u32 1)) (c-u32 1)))
+          (p/c-if (p/c-cmp 'lt 'u32 (c-v32 "__hp_l") n-e)
+            (heap-level-stmts base-e n-e c-sc c-id metric-e)
+            (list (p/c-set "__hp_go" 'bool (p/c-lit 'bool nil))))))
+      (p/c-seq (heap-put (heap-ent base-e (c-v32 "__hp_pos")) c-sc c-id))))
+
+  ;; O(log K) top-K insert of (c-sc, c-id) into the bounded WORST-FIRST binary heap of k-e DwCand entries at smem-base (8 B per entry: f32
+  ;; score + u32 id; root = the current worst). A candidate that is not strictly better than the root is rejected after one comparison; otherwise
+  ;; it replaces the root and sifts down. The array is NOT sorted until c-topk-finish-smem-stmts runs once per scan.
+  (def c-topk-insert-smem-stmts ((smem-base-e any) (k-e any) (c-sc any) (c-id any) (metric-e any)) -> (list any)
+    (append
+      (list
+        (p/c-let "__tk_ts" 'f32 (p/c-ld 'f32 'shared smem-base-e))
+        (p/c-let "__tk_ti" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add smem-base-e (c-u32 4)))))
+      (append
+        (c-cand-better-stmts "__tk_bt" c-sc c-id (c-vf32 "__tk_ts") (c-v32 "__tk_ti") metric-e)
+        (list (p/c-if (c-vb "__tk_bt") (heap-sift-down-stmts smem-base-e k-e c-sc c-id metric-e) nil)))))
+
+  ;; Converts the worst-first heap of k-e entries at smem-base into the sorted BEST-FIRST array every consumer (partials, probes, outputs)
+  ;; expects: an in-place heap sort (K - 1 rounds, each moving the root, the current worst, to the shrinking tail and re-sifting the old tail
+  ;; element, O(K log K) once per scan on the thread that owns the heap).
+  (def c-topk-finish-smem-stmts ((smem-base-e any) (k-e any) (metric-e any)) -> (list any)
+    (list
+      (p/c-let "__hf_end" 'u32 (p/c-binop 'u32 'sub k-e (c-u32 1)))
+      (p/c-while (p/c-cmp 'gt 'u32 (c-v32 "__hf_end") (c-u32 0))
+        (append
+          (list
+            (p/c-let "__hf_ea" 'u32 (heap-ent smem-base-e (c-v32 "__hf_end")))
+            (p/c-let "__hf_xs" 'f32 (p/c-ld 'f32 'shared (c-v32 "__hf_ea")))
+            (p/c-let "__hf_xi" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (c-v32 "__hf_ea") (c-u32 4))))
+            (p/c-let "__hf_rs" 'f32 (p/c-ld 'f32 'shared smem-base-e))
+            (p/c-let "__hf_ri" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add smem-base-e (c-u32 4))))
+            (p/c-seq (heap-put (c-v32 "__hf_ea") (c-vf32 "__hf_rs") (c-v32 "__hf_ri"))))
+          (append
+            (heap-sift-down-stmts smem-base-e (c-v32 "__hf_end") (c-vf32 "__hf_xs") (c-v32 "__hf_xi") metric-e)
+            (list (p/c-set "__hf_end" 'u32 (p/c-binop 'u32 'sub (c-v32 "__hf_end") (c-u32 1)))))))))
+
+  ;; Byte address of u64 slot idx-e of the shared scan scratch at sbuf-e.
+  (def- scan-slot ((sbuf-e any) (idx-e any)) -> (list any) (p/c-binop 'u32 'add sbuf-e (p/c-binop 'u32 'shl idx-e (c-u32 3))))
+
+  ;; One Kogge-Stone step of a warp-inclusive u64 scan of variable var: both 32-bit halves move with shfl.sync.up.b32 (clamp 0, full mask), and lanes at or above off add the value of lane - off.
+  (def- warp-scan-up-step ((var str) (lane-e any) (off i64)) -> (list any)
+    (p/c-seq
+      (list
+        (p/c-let "__su_lo" 'u32 (p/c-shfl 'u32 'up (p/c-cast 'u32 'u64 (c-v64 var)) (c-u32 off) (c-u32 0) (c-u32 4294967295)))
+        (p/c-let "__su_hi" 'u32 (p/c-shfl 'u32 'up (p/c-cast 'u32 'u64 (p/c-binop 'u64 'shr (c-v64 var) (c-u32 32))) (c-u32 off) (c-u32 0) (c-u32 4294967295)))
+        (p/c-set var 'u64
+          (p/c-select 'u64 (p/c-cmp 'ge 'u32 lane-e (c-u32 off))
+            (p/c-binop 'u64 'add (c-v64 var)
+              (p/c-binop 'u64 'bit-or (p/c-cast 'u64 'u32 (c-v32 "__su_lo")) (p/c-binop 'u64 'shl (p/c-cast 'u64 'u32 (c-v32 "__su_hi")) (c-u32 32))))
+            (c-v64 var))))))
+
+  ;; The warp-inclusive scan steps of var for every offset of offs.
+  (def- warp-scan-up-stmts ((var str) (lane-e any) (offs (list i64))) -> (list any)
+    (if (null offs) nil (cons (warp-scan-up-step var lane-e (car offs)) (warp-scan-up-stmts var lane-e (cdr offs)))))
+
+  ;; Work-efficient 256-thread exclusive prefix scan (modulo 2^64) of the u64 val-e, one value per thread, called by all 256 threads; writes the exclusive prefix to u64 dst-excl and the block
+  ;; total to u64 dst-tot. Each 32-lane warp runs a 5-step shfl.sync.up inclusive scan in registers, lane 31 stores the warp total to slot <warp> of the shared u64 scratch sbuf-e (slots 0..7),
+  ;; bar.sync, warp 0 scans the 8 warp totals in place (3 shfl.sync.up steps), bar.sync, and every thread adds the inclusive total of the warps before it: O(B) work (5 B + 24 adds) and exactly
+  ;; 2 CTA barriers, where the Hillis-Steele form it replaces did B log2 B = 2,048 adds behind 17 barriers. A caller that reuses sbuf-e afterwards must bar.sync first (the last reads follow
+  ;; the second barrier).
+  (def c-blk-excl-scan-256-stmts ((sbuf-e any) (tid-e any) (val-e any) (dst-excl str) (dst-tot str)) -> (list any)
+    (let ((lane (c-v32 "__bs_lane")) (wid (c-v32 "__bs_wid")))
+      (append
+        (list
+          (p/c-let "__bs_lane" 'u32 (p/c-binop 'u32 'bit-and tid-e (c-u32 31)))
+          (p/c-let "__bs_wid" 'u32 (p/c-binop 'u32 'shr tid-e (c-u32 5)))
+          (p/c-let "__bs_v" 'u64 val-e)
+          (p/c-let "__bs_x" 'u64 (c-v64 "__bs_v")))
+        (append
+          (warp-scan-up-stmts "__bs_x" lane (list 1 2 4 8 16))
+          (list
+            (p/c-if (p/c-cmp 'eq 'u32 lane (c-u32 31)) (list (p/c-st 'shared 'u64 (scan-slot sbuf-e wid) (c-v64 "__bs_x"))) nil)
+            (p/c-sync 0)
+            (p/c-if (p/c-cmp 'eq 'u32 wid (c-u32 0))
+              (append
+                (list
+                  (p/c-let "__bs_w" 'u64 (c-u64 0))
+                  (p/c-if (p/c-cmp 'lt 'u32 lane (c-u32 8)) (list (p/c-set "__bs_w" 'u64 (p/c-ld 'u64 'shared (scan-slot sbuf-e lane)))) nil))
+                (append
+                  (warp-scan-up-stmts "__bs_w" lane (list 1 2 4))
+                  (list (p/c-if (p/c-cmp 'lt 'u32 lane (c-u32 8)) (list (p/c-st 'shared 'u64 (scan-slot sbuf-e lane) (c-v64 "__bs_w"))) nil))))
+              nil)
+            (p/c-sync 0)
+            (p/c-let dst-tot 'u64 (p/c-ld 'u64 'shared (scan-slot sbuf-e (c-u32 7))))
+            (p/c-let dst-excl 'u64 (p/c-binop 'u64 'sub (c-v64 "__bs_x") (c-v64 "__bs_v")))
+            (p/c-if (p/c-cmp 'gt 'u32 wid (c-u32 0))
+              (list (p/c-set dst-excl 'u64
+                      (p/c-binop 'u64 'add (c-v64 dst-excl) (p/c-ld 'u64 'shared (scan-slot sbuf-e (p/c-binop 'u32 'sub wid (c-u32 1)))))))
+              nil))))))
+
+  ;; Kleene 3VL combine (mode 0=AND, 1=OR): updates u32 acc-var with cur-e (0=F, 1=T, 2=U).
+  (def c-k3-combine-stmts ((acc-var str) (cur-e any) (mode-e any)) -> (list any)
+    (let ((a (c-v32 acc-var)))
+      (list
+        (p/c-if (p/c-cmp 'eq 'u32 mode-e (c-u32 1))
+          (list
+            (p/c-set acc-var 'u32
+              (p/c-select 'u32 (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 a (c-u32 1)) (p/c-cmp 'eq 'u32 cur-e (c-u32 1)))
+                (c-u32 1)
+                (p/c-select 'u32 (p/c-binop 'bool 'bit-and (p/c-cmp 'eq 'u32 a (c-u32 0)) (p/c-cmp 'eq 'u32 cur-e (c-u32 0)))
+                  (c-u32 0) (c-u32 2)))))
+          (list
+            (p/c-set acc-var 'u32
+              (p/c-select 'u32 (p/c-binop 'bool 'bit-or (p/c-cmp 'eq 'u32 a (c-u32 0)) (p/c-cmp 'eq 'u32 cur-e (c-u32 0)))
+                (c-u32 0)
+                (p/c-select 'u32 (p/c-binop 'bool 'bit-and (p/c-cmp 'eq 'u32 a (c-u32 1)) (p/c-cmp 'eq 'u32 cur-e (c-u32 1)))
+                  (c-u32 1) (c-u32 2)))))))))
+
+  ;; Kernel: dw_compute_vec_norms_kernel (from dw_arch_common.cuh).
+  (def k-compute-vec-norms () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_compute_vec_norms_kernel"
+      (list (p/cparam-ptr "vecs") (p/cparam-ptr "scales") (p/cparam-ptr "out_norm")
+            (p/cparam-ptr "out_norm2") (p/cparam-scalar "n_vecs" 'u32) (p/cparam-scalar "dim" 'u32)
+            (p/cparam-scalar "d_pad" 'u32) (p/cparam-scalar "vec_dtype" 'u32)
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil nil
+      (list
+        (c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "row" 'u32
+          (p/c-binop 'u32 'add (p/c-binop 'u32 'mul (p/c-coord 'bid-x) (p/c-binop 'u32 'shr (p/c-coord 'bdim-x) (c-u32 5)))
+                     (p/c-binop 'u32 'shr (c-v32 "tid") (c-u32 5))))
+        (p/c-let "lane" 'u32 (p/c-binop 'u32 'bit-and (c-v32 "tid") (c-u32 31)))
+        (p/c-if (p/c-cmp 'ge 'u32 (c-v32 "row") (c-v32 "n_vecs")) (list (p/c-return)) nil)
+        (p/c-let "base" 'u64 (p/c-mul-wide 'u64 'u32 (c-v32 "row") (c-v32 "d_pad")))
+        (p/c-if (p/c-cmp 'eq 'u32 (c-v32 "vec_dtype") (c-u32 5))
+          (append
+            (list
+              (p/c-let "acc" 'f32 (c-f32 0.0))
+              (p/c-for "i" 'u32 (c-v32 "lane") (c-v32 "d_pad") (c-u32 32)
+                (list
+                  (p/c-let "x" 'f32 (c-f32 0.0))
+                  (p/c-if (p/c-cmp 'lt 'u32 (c-v32 "i") (c-v32 "dim"))
+                    (list (p/c-set "x" 'f32
+                            (p/c-ld 'f32 'global
+                              (p/c-ptr-add (c-v64 "vecs")
+                                (p/c-binop 'u64 'shl (p/c-binop 'u64 'add (c-v64 "base") (p/c-cast 'u64 'u32 (c-v32 "i"))) (c-u32 2))))))
+                    nil)
+                  (p/c-set "acc" 'f32 (p/c-fma 'f32 (c-vf32 "x") (c-vf32 "x") (c-vf32 "acc"))))))
+            (append
+              (c-warp-sum-f32-stmts "acc")
+              (list
+                (p/c-if (p/c-cmp 'eq 'u32 (c-v32 "lane") (c-u32 0))
+                  (list
+                    (p/c-st 'global 'f32 (p/c-ptr-add (c-v64 "out_norm") (p/c-idx-u64 (c-v32 "row") 4))
+                      (p/c-math 'sqrt-rn (c-vf32 "acc")))
+                    (p/c-st 'global 'f64 (p/c-ptr-add (c-v64 "out_norm2") (p/c-idx-u64 (c-v32 "row") 8))
+                      (p/c-cast 'f64 'f32 (c-vf32 "acc"))))
+                  nil))))
+          (append
+            (list
+              (p/c-let "sc" 'f64 (p/c-cast 'f64 'f32 (p/c-ld 'f32 'global (p/c-ptr-add (c-v64 "scales") (p/c-idx-u64 (c-v32 "row") 4)))))
+              (p/c-let "dacc" 'f64 (c-f64 0.0))
+              (p/c-for "i" 'u32 (c-v32 "lane") (c-v32 "dim") (c-u32 32)
+                (append
+                  (c-load-vec-f32-stmts "el" (c-v64 "vecs") (p/c-binop 'u64 'add (c-v64 "base") (p/c-cast 'u64 'u32 (c-v32 "i")))
+                                        (c-v32 "vec_dtype"))
+                  (list
+                    (p/c-let "xd" 'f64 (p/c-binop 'f64 'mul (c-vf64 "sc") (p/c-cast 'f64 'f32 (c-vf32 "el"))))
+                    (p/c-set "dacc" 'f64 (p/c-fma 'f64 (c-vf64 "xd") (c-vf64 "xd") (c-vf64 "dacc")))))))
+            (append
+              (c-warp-sum-f64-stmts "dacc")
+              (list
+                (p/c-if (p/c-cmp 'eq 'u32 (c-v32 "lane") (c-u32 0))
+                  (list
+                    (p/c-st 'global 'f64 (p/c-ptr-add (c-v64 "out_norm2") (p/c-idx-u64 (c-v32 "row") 8)) (c-vf64 "dacc"))
+                    (p/c-st 'global 'f32 (p/c-ptr-add (c-v64 "out_norm") (p/c-idx-u64 (c-v32 "row") 4))
+                      (p/c-cast 'f32 'f64 (p/c-math-f64 'sqrt-rn (c-vf64 "dacc")))))
+                  nil))))))))
+
+  ;; Kernel: dw_hopper_mbar_sync_kernel (sm_90a mbarrier + async proxy fence primitive replacing dw_hopper_sync.cuh).
+  (def k-hopper-mbar-sync () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_hopper_mbar_sync_kernel"
+      (list (p/cparam-ptr "src") (p/cparam-ptr "dst") (p/cparam-scalar "early_exit_warmup" 'i32))
+      32 nil
+      (list (p/csmem-static "s_mbar" 8 8) (p/csmem-static "s_buf" 16 512))
+      (list
+        (c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "mb" 'u32 (p/c-smem-base "s_mbar"))
+        (p/c-let "sb" 'u32 (p/c-smem-base "s_buf"))
+        (p/c-if (p/c-cmp 'eq 'u32 (c-v32 "tid") (c-u32 0))
+          (list
+            (p/c-mbar-init (c-v32 "mb") (c-u32 32))
+            (p/c-fence-proxy-async 'cta)
+            (p/c-fence-mbar-init))
+          nil)
+        (p/c-sync 0)
+        (p/c-cp-async 'cg 16 (p/c-binop 'u32 'add (c-v32 "sb") (p/c-binop 'u32 'shl (c-v32 "tid") (c-u32 4)))
+                      (p/c-ptr-add (c-v64 "src") (p/c-idx-u64 (c-v32 "tid") 16)) nil)
+        (p/c-cp-commit)
+        (p/c-cp-wait 0)
+        (p/c-mbar-arrive (c-v32 "mb"))
+        (p/c-mbar-wait (c-v32 "mb") (c-u32 0))
+        (p/c-let "v0" 'u32 (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (c-v32 "sb") (p/c-binop 'u32 'shl (c-v32 "tid") (c-u32 4)))))
+        (p/c-st 'global 'u32 (p/c-ptr-add (c-v64 "dst") (p/c-idx-u64 (c-v32 "tid") 4)) (c-v32 "v0"))))))

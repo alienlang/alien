@@ -4,6 +4,7 @@
 (import dw_gpu_vec :as dv)
 (import dw_gpu_ffi :as df)
 
+;; Standalone smoke: creates an engine through the safe FFI, stages and reads back one i32 and destroys it.
 (def dw-ffi-smoke () -> i64 !ffi
   (let* ((h (df/dw-ffi-create-rel 0 8 256 8)))
     (if (df/dw-ffi-is-err h)
@@ -25,6 +26,7 @@
               -1
               0)))))))
 
+;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let* ((p-rel (dp/dw-plan-arena (dp/preset-rel-only)))
          (p-hyb (dp/dw-plan-arena (dp/preset-hybrid-vec)))

@@ -322,7 +322,7 @@
     (let* ((tag (car op)))
       (cond
         ((eq tag 'reg) (reg-int-view (pvec-ref regs (cadr op)) ty)) ((eq tag 'imm-f32) (cadr op))
-        ((eq tag 'imm-f64) (cadr op))
+        ((eq tag 'imm-f64) (if (eq ty 'f32) (num/f32-round (cadr op)) (cadr op)))
         ((eq tag 'imm-int)
          (let* ((u64v (cadr op)))
            (cond
@@ -350,7 +350,8 @@
          (let* ((v (pvec-ref regs (cadr op)))
                 (rty (nth 2 op)))
            (if (eq rty 'f32) (f32-raw-bits v) (num/u32-mask v))))
-        ((eq tag 'imm-f32) (f32-raw-bits (cadr op))) (t (num/u32-mask (eval-op ctx tid regs op 'u32))))))
+        ((eq tag 'imm-f32) (f32-raw-bits (cadr op))) ((eq tag 'imm-f64) (bc/f32-to-bits (num/f32-round (cadr op))))
+        (t (num/u32-mask (eval-op ctx tid regs op 'u32))))))
 
   ;; Converts raw 32-bit unsigned bits to the representation of register type rty without canonicalizing f32 NaNs.
   (def- b32-to-reg ((bits i64) (rty sym)) -> any
@@ -544,17 +545,20 @@
        (cons 'ok (num/f32-round (bc/bits-to-f16 (fxand (eval-op ctx tid regs src 'b16) 65535)))))
       (t (eval-cvt-to-int op ctx tid regs src))))
 
+  ;; Source float type of a cvt.rzi.<int>.{f32,f64}: 'f32 narrows a decimal / 0d immediate to binary32 first (16777217.0 is 16777216), as ptxas 12.9.86 / 13.5.79 do.
+  (def- cvt-src-fty ((op str)) -> sym (if (str-ends-with op ".f32") 'f32 'f64))
+
   ;; Executes PTX cvt.* instructions targeting integer types.
   (def- eval-cvt-to-int ((op str) (ctx any) (tid i64) (regs any) (src any)) -> (pair sym any)
     (cond
       ((or (equal op "cvt.rzi.s32.f32") (equal op "cvt.rzi.s32.f64"))
-       (cons 'ok (f64-to-s32-sat (eval-op ctx tid regs src 'f64))))
+       (cons 'ok (f64-to-s32-sat (eval-op ctx tid regs src (cvt-src-fty op)))))
       ((or (equal op "cvt.rzi.u32.f32") (equal op "cvt.rzi.u32.f64"))
-       (cons 'ok (f64-to-u32-sat (eval-op ctx tid regs src 'f64))))
+       (cons 'ok (f64-to-u32-sat (eval-op ctx tid regs src (cvt-src-fty op)))))
       ((or (equal op "cvt.rzi.s64.f32") (equal op "cvt.rzi.s64.f64"))
-       (cons 'ok (f64-to-u64-trunc (eval-op ctx tid regs src 'f64) t)))
+       (cons 'ok (f64-to-u64-trunc (eval-op ctx tid regs src (cvt-src-fty op)) t)))
       ((or (equal op "cvt.rzi.u64.f32") (equal op "cvt.rzi.u64.f64"))
-       (cons 'ok (f64-to-u64-trunc (eval-op ctx tid regs src 'f64) nil)))
+       (cons 'ok (f64-to-u64-trunc (eval-op ctx tid regs src (cvt-src-fty op)) nil)))
       ((or (equal op "cvt.s64.s32") (equal op "cvt.u64.s32"))
        (let* ((v (eval-op ctx tid regs src 's32))
               (lo (num/i32-to-u32 v)) (hi (if (fx< v 0) 4294967295 0)))
@@ -731,6 +735,7 @@
         ((equal op "max.u32") (let ((x (eval-op ctx tid regs a 'u32)) (y (eval-op ctx tid regs b 'u32))) (cons 'ok (if (num/u32-lt y x) x y))))
         ((equal op "shr.u32") (let ((v (eval-op ctx tid regs a 'u32)) (sh (eval-op ctx tid regs b 'u32))) (cons 'ok (if (fx>= sh 32) 0 (num/u32-shr v sh)))))
         ((equal op "shl.b32") (let ((v (op-to-b32 ctx tid regs a)) (sh (eval-op ctx tid regs b 'u32))) (cons 'ok (if (fx>= sh 32) 0 (num/u32-shl v sh)))))
+        ((equal op "shr.b32") (let ((v (op-to-b32 ctx tid regs a)) (sh (eval-op ctx tid regs b 'u32))) (cons 'ok (if (fx>= sh 32) 0 (num/u32-shr v sh)))))
         ((equal op "and.b32") (cons 'ok (num/u32-and (op-to-b32 ctx tid regs a) (op-to-b32 ctx tid regs b))))
         ((equal op "or.b32") (cons 'ok (num/u32-or (op-to-b32 ctx tid regs a) (op-to-b32 ctx tid regs b))))
         ((equal op "xor.b32") (cons 'ok (num/u32-xor (op-to-b32 ctx tid regs a) (op-to-b32 ctx tid regs b))))
@@ -740,6 +745,7 @@
         ((equal op "xor.pred") (let ((pa (eval-op ctx tid regs a 'pred)) (pb (eval-op ctx tid regs b 'pred)))
                                  (cons 'ok (if pa (not pb) pb))))
         ((equal op "not.pred") (cons 'ok (not (eval-op ctx tid regs a 'pred))))
+        ((equal op "testp.finite.f32") (cons 'ok (not (fx= (fxand (fxshr (op-to-b32 ctx tid regs a) 23) 255) 255))))
         (t (exec-int64-op op ctx tid regs args)))))
 
   ;; Executes 64-bit integer and b64 bitwise instructions (zero closure allocation on fallback path).
@@ -763,6 +769,8 @@
         ((equal op "abs.s64") (let ((x (eval-op ctx tid regs a 's64))) (cons 'ok (if (fx>= (num/u64-hi x) 2147483648) (num/u64-neg x) x))))
         ((equal op "shl.b64") (let ((v (op-to-b64 ctx tid regs a)) (sh (eval-op ctx tid regs b 'u32)))
                                 (cons 'ok (if (fx>= sh 64) (num/u64-make 0 0) (num/u64-shl v sh)))))
+        ((equal op "shr.b64") (let ((v (op-to-b64 ctx tid regs a)) (sh (eval-op ctx tid regs b 'u32)))
+                                (cons 'ok (if (fx>= sh 64) (num/u64-make 0 0) (num/u64-shr v sh)))))
         ((equal op "shr.u64") (let ((v (eval-op ctx tid regs a 'u64)) (sh (eval-op ctx tid regs b 'u32)))
                                 (cons 'ok (if (fx>= sh 64) (num/u64-make 0 0) (num/u64-shr v sh)))))
         ((equal op "shr.s64") (let ((v (eval-op ctx tid regs a 's64)) (sh (eval-op ctx tid regs b 'u32)))
@@ -928,7 +936,16 @@
                pc regs dst val smem gmem))))
         ((str-starts-with op "cvt.")
          (exec-reg-result pc regs args (eval-cvt op ctx tid regs (cadr args)) smem gmem))
-        (t (exec-reg-result pc regs args (exec-int32-op op ctx tid regs args) smem gmem)))))
+        (t (exec-reg-result pc regs args (bits-dst op (car args) (exec-int32-op op ctx tid regs args)) smem gmem)))))
+
+  ;; A .b32 / .b64 shl / shr / and / or / xor / not result written to an .f32 / .f64 register holds those bits as the float (like mov.b32 / mov.b64; ptxas 12.9.86 / 13.5.79
+  ;; accept the bit-compatible float destination); integer destinations keep the value.
+  (def- bits-dst ((op str) (dst any) (res any)) -> any
+    (let ((rty (nth 2 dst)))
+      (if (or (eq (car res) 'err) (not (or (eq rty 'f32) (eq rty 'f64)))
+              (not (op-prefix-any-p op (list "shl.b" "shr.b" "and.b" "or.b" "xor.b" "not.b"))))
+        res
+        (cons 'ok (if (eq rty 'f32) (b32-to-reg (cdr res) 'f32) (b64-to-reg (cdr res) 'f64))))))
 
   ;; --- Lockstep block execution with warp shuffle and barrier synchronization ---
 
@@ -975,19 +992,51 @@
              (bits (op-to-b32 ctx i (lane-regs l) src-op)))
         (snapshot-warp-bits ctx lanes src-op (fx+ i 1) wend (pvec-push pv bits)))))
 
-  ;; Applies a warp shuffle (down or bfly) to all lanes in [wstart..wend-1].
-  (def- apply-warp-shfl ((ctx any) (lanes any) (inst any) (snap any) (wstart i64) (i i64) (wend i64)) -> any
-    (if (fx>= i wend) lanes
-      (let* ((op (pp/ptxinst-op inst))
-             (args (pp/ptxinst-args inst)) (dst (car args)) (delta-op (nth 2 args)) (l (pvec-ref lanes i))
-             (regs (lane-regs l)) (lid (fx- i wstart)) (wlen (fx- wend wstart))
-             (d (fxand (eval-op ctx i regs delta-op 'u32) 31))
-             (src-lid (if (equal op "shfl.sync.down.b32")
-                        (let* ((t-lid (fx+ lid d))) (if (or (fx>= t-lid 32) (fx>= t-lid wlen)) lid t-lid))
-                        (let* ((t-lid (fxxor lid d))) (if (fx>= t-lid wlen) lid t-lid))))
-             (bits (pvec-ref snap src-lid)) (regs1 (pvec-set regs (cadr dst) (b32-to-reg bits (nth 2 dst))))
-             (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil regs1)))
-        (apply-warp-shfl ctx (pvec-set lanes i l1) inst snap wstart (fx+ i 1) wend))))
+  ;; Applies a warp shuffle (up, down, bfly or idx) to the participating lanes grp (bit lid = lane wstart + lid) of [wstart..wend-1]; other lanes are untouched. PTX ISA
+  ;; shfl.sync: segmask = c[12:8], minLane = lane & segmask, maxLane = minLane | (c[4:0] & ~segmask), b = b[4:0]; up j = lane - b valid iff j >= maxLane, down j = lane + b,
+  ;; bfly j = lane ^ b, idx j = minLane | (b & ~segmask), each valid iff j <= maxLane; an invalid j reads the lane's own value. The clamp is applied FIRST, so only a valid
+  ;; source is checked: a valid source lane that is not participating (exited or outside membermask: undefined in PTX) is an error string; a valid source past the end of
+  ;; a partial last warp (a lane the launch never created) keeps the lane's own value. Returns the lanes or that error string.
+  (def- apply-warp-shfl ((ctx any) (lanes any) (inst any) (snap any) (grp i64) (wstart i64) (i i64) (wend i64)) -> any
+    (cond
+      ((fx>= i wend) lanes)
+      ((not (lane-bit-p grp (fx- i wstart))) (apply-warp-shfl ctx lanes inst snap grp wstart (fx+ i 1) wend))
+      (t
+       (let* ((op (pp/ptxinst-op inst))
+              (args (pp/ptxinst-args inst)) (dst (car args)) (delta-op (nth 2 args)) (l (pvec-ref lanes i))
+              (regs (lane-regs l)) (lid (fx- i wstart)) (wlen (fx- wend wstart))
+              (d (fxand (eval-op ctx i regs delta-op 'u32) 31)) (cv (eval-op ctx i regs (nth 3 args) 'u32)) (sm (fxand (fxshr cv 8) 31))
+              (mn (fxand lid sm)) (mx (fxor mn (fxand (fxand cv 31) (fxxor sm 31)))) (up-p (equal op "shfl.sync.up.b32"))
+              (j (cond (up-p (fx- lid d)) ((equal op "shfl.sync.down.b32") (fx+ lid d)) ((equal op "shfl.sync.bfly.b32") (fxxor lid d))
+                       (t (fxor mn (fxand d (fxxor sm 31))))))
+              (src-lid (if (and (if up-p (fx>= j mx) (fx<= j mx)) (fx< j wlen)) j lid)))
+         (if (not (lane-bit-p grp src-lid))
+           (cat "PTX warp shuffle reads lane " (str src-lid) " outside its participating lanes (exited or not in membermask)")
+           (let* ((bits (pvec-ref snap src-lid)) (regs1 (pvec-set regs (cadr dst) (b32-to-reg bits (nth 2 dst))))
+                  (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil regs1)))
+             (apply-warp-shfl ctx (pvec-set lanes i l1) inst snap grp wstart (fx+ i 1) wend)))))))
+
+  ;; Returns t iff bit k of the lane bitmask m is set.
+  (def- lane-bit-p ((m i64) (k i64)) -> bool (not (fx= (fxand (fxshr m k) 1) 0)))
+
+  ;; Returns lane tid's shfl.sync membermask (its fifth and last operand, evaluated as .u32 in that lane).
+  (def- shfl-lane-mask ((ctx any) (insts any) (lanes any) (tid i64)) -> i64
+    (let ((l (pvec-ref lanes tid)))
+      (eval-op ctx tid (lane-regs l) (nth 4 (pp/ptxinst-args (vec-ref insts (lane-pc l)))) 'u32)))
+
+  ;; Bitmask of the lanes in [i..wend-1] waiting at the shfl.sync at pc with membermask mask (bit lid = lane wstart + lid), or-ed into acc.
+  (def- shfl-group-bits ((ctx any) (insts any) (lanes any) (pc i64) (mask i64) (wstart i64) (i i64) (wend i64) (acc i64)) -> i64
+    (if (fx>= i wend) acc
+      (let ((l (pvec-ref lanes i)))
+        (shfl-group-bits ctx insts lanes pc mask wstart (fx+ i 1) wend
+                         (if (and (lane-wait-shfl-p l) (fx= (lane-pc l) pc) (fx= (shfl-lane-mask ctx insts lanes i) mask))
+                           (fxor acc (fxshl 1 (fx- i wstart))) acc)))))
+
+  ;; Bitmask of the non-exited lanes of [i..wend-1] named by membermask mask, or-ed into acc (lanes past the block's end do not exist and never block).
+  (def- live-member-bits ((lanes any) (mask i64) (wstart i64) (i i64) (wend i64) (acc i64)) -> i64
+    (if (fx>= i wend) acc
+      (live-member-bits lanes mask wstart (fx+ i 1) wend
+                        (if (and (lane-bit-p mask (fx- i wstart)) (not (lane-done-p (pvec-ref lanes i)))) (fxor acc (fxshl 1 (fx- i wstart))) acc))))
 
   ;; Decodes low 16 bits of u32 word w as bf16 rounded to f32.
   (def- mma-bf16-lo ((w i64)) -> f64 (num/f32-round (bc/bits-to-bf16 (fxand w 65535))))
@@ -1055,22 +1104,33 @@
            (mat-b (ptx-mma-assemble-b ctx lanes b-regs wstart 0 (pvec-fill 128 0.0 (pvec-empty)))))
       (ptx-mma-scatter ctx lanes mat-a mat-b c-regs d-regs wstart 0)))
 
-  ;; Checks and resolves any ready warp shuffles or warp MMA ops across all warps in the block.
+  ;; Checks and resolves any ready warp shuffles or warp MMA ops across all warps in the block; returns the lanes or an error string.
   (def- resolve-warp-shfls ((ctx any) (insts any) (lanes any) (wstart i64) (bdim i64)) -> any
     (if (fx>= wstart bdim) lanes
       (let* ((wend (let* ((e (fx+ wstart 32))) (if (fx< e bdim) e bdim)))
-             (l0 (pvec-ref lanes wstart))
-             (lanes1 (if (and (lane-wait-shfl-p l0)
-                              (warp-ready-shfl-p lanes wstart wend (lane-pc l0)))
-                       (let* ((inst (vec-ref insts (lane-pc l0)))
-                              (op (pp/ptxinst-op inst)))
-                         (if (equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
-                           (if (fx= (fx- wend wstart) 32) (apply-warp-mma ctx lanes inst wstart) lanes)
-                           (let* ((src-op (cadr (pp/ptxinst-args inst)))
-                                  (snap (snapshot-warp-bits ctx lanes src-op wstart wend (pvec-empty))))
-                             (apply-warp-shfl ctx lanes inst snap wstart wstart wend))))
+             (lanes1 (resolve-warp-groups ctx insts lanes wstart wstart wend 0)))
+        (if (stringp lanes1) lanes1 (resolve-warp-shfls ctx insts lanes1 (fx+ wstart 32) bdim)))))
+
+  ;; Resolves the ready synchronizing groups of warp [wstart..wend-1], taking each waiting lane i not yet in seen as a group leader. mma.sync.aligned needs all 32 lanes at one pc.
+  ;; A shfl.sync group is every lane waiting at the leader's pc with the leader's membermask (PTX: wait for all non-exited threads in membermask); it runs once it equals the
+  ;; non-exited members of that mask, so lanes outside the mask never block it, while members stuck at another pc or mask (divergence) or a leader outside its own mask never
+  ;; resolve and end as "PTX warp shuffle divergence" once no lane can run. Members at two DIFFERENT shfl.sync pcs with the same mask count as divergent on purpose: the PTX
+  ;; ISA (sm_70+) only asks for the same qualifiers and membermask, but the CUDA __shfl_sync rule (every non-exited lane in mask executes the same intrinsic) is stricter, and
+  ;; checking one pc per group follows it, so an oracle fails closed instead of guessing how hardware converges distinct shuffle instructions.
+  (def- resolve-warp-groups ((ctx any) (insts any) (lanes any) (wstart i64) (i i64) (wend i64) (seen i64)) -> any
+    (cond
+      ((fx>= i wend) lanes)
+      ((or (not (lane-wait-shfl-p (pvec-ref lanes i))) (lane-bit-p seen (fx- i wstart))) (resolve-warp-groups ctx insts lanes wstart (fx+ i 1) wend seen))
+      (t
+       (let* ((pc (lane-pc (pvec-ref lanes i))) (inst (vec-ref insts pc)))
+         (if (equal (pp/ptxinst-op inst) "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+           (if (and (fx= (fx- wend wstart) 32) (warp-ready-shfl-p lanes wstart wend pc)) (apply-warp-mma ctx lanes inst wstart)
+             (resolve-warp-groups ctx insts lanes wstart (fx+ i 1) wend (fxor seen (fxshl 1 (fx- i wstart)))))
+           (let* ((mask (shfl-lane-mask ctx insts lanes i)) (grp (shfl-group-bits ctx insts lanes pc mask wstart wstart wend 0))
+                  (r (if (fx= grp (live-member-bits lanes mask wstart wstart wend 0))
+                       (apply-warp-shfl ctx lanes inst (snapshot-warp-bits ctx lanes (cadr (pp/ptxinst-args inst)) wstart wend (pvec-empty)) grp wstart wstart wend)
                        lanes)))
-        (resolve-warp-shfls ctx insts lanes1 (fx+ wstart 32) bdim))))
+             (if (stringp r) r (resolve-warp-groups ctx insts r wstart (fx+ i 1) wend (fxor seen grp)))))))))
 
   ;; Steps all runnable lanes in tid = 0..bdim-1 order by one instruction.
   (def- step-lanes-loop ((ctx any) (insts any) (ninsts i64) (lanes any)
@@ -1096,8 +1156,8 @@
                          (if (fx> bid 15) (cons 'err (cat "PTX bar.sync barrier id outside 0..15: " (str bid)))
                            (step-lanes-loop ctx insts ninsts (pvec-set lanes i (lane-with-wait-bar-p l t))
                                             (fx+ i 1) bdim smem gmem))))
-                      ((or (equal op "shfl.sync.down.b32")
-                           (equal op "shfl.sync.bfly.b32")
+                      ((or (equal op "shfl.sync.down.b32") (equal op "shfl.sync.up.b32")
+                           (equal op "shfl.sync.bfly.b32") (equal op "shfl.sync.idx.b32")
                            (equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
                        (step-lanes-loop ctx insts ninsts (pvec-set lanes i (lane-with-wait-shfl-p l t))
                                         (fx+ i 1) bdim smem gmem))
@@ -1135,6 +1195,7 @@
                   (smem1 (cadr (cdr step-res))) (gmem1 (nth 2 (cdr step-res)))
                   (lanes2 (resolve-warp-shfls ctx insts lanes1 0 bdim)))
              (cond
+               ((stringp lanes2) (cons 'err lanes2))
                ((all-lanes-bar-p lanes2 0 bdim)
                 (let* ((pc0 (lane-pc (pvec-ref lanes2 0)))
                        (bar-op (car (pp/ptxinst-args (vec-ref insts pc0)))))
@@ -1285,7 +1346,7 @@
         ((equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
          (and (fx= n 4) (reg-vec-n-p (nth 0 args) 4) (reg-vec-n-p (nth 1 args) 4)
               (reg-vec-n-p (nth 2 args) 2) (reg-vec-n-p (nth 3 args) 4)))
-        ((str-starts-with op "shfl.sync.") (and (fx<= n 5) (dst-srcs-ok-p args 2)))
+        ((str-starts-with op "shfl.sync.") (and (fx= n 5) (dst-srcs-ok-p args 4)))
         ((str-starts-with op "ld.param.") (and (fx= n 2) (tag-op-p (car args) 'reg) (tag-op-p (cadr args) 'param)))
         ((or (str-starts-with op "ld.global.") (str-starts-with op "ld.shared."))
          (and (fx= n 2) (tag-op-p (car args) 'reg) (mem-op-p (cadr args))))
@@ -1296,7 +1357,7 @@
               (or (dst-srcs-ok-p args 1)
                   (and (reg32-vec2-p (car args)) (src-op-p (cadr args)))
                   (and (tag-op-p (car args) 'reg) (reg32-vec2-p (cadr args))))))
-        ((op-prefix-any-p op (list "mov." "cvt." "cvta." "abs." "neg." "not." "sqrt." "ex2." "lg2." "rsqrt."))
+        ((op-prefix-any-p op (list "mov." "cvt." "cvta." "abs." "neg." "not." "sqrt." "ex2." "lg2." "rsqrt." "testp."))
          (and (fx= n 2) (dst-srcs-ok-p args 1)))
         ((str-starts-with op "setp.") (and (fx= n 3) (dst-srcs-ok-p args 2)))
         ((or (str-starts-with op "selp.") (str-starts-with op "fma.") (str-starts-with op "mad."))
@@ -1322,10 +1383,12 @@
       (t 'n)))
 
   ;; Returns the register kinds an operand of instruction type ty-str may use; bits-p marks
-  ;; .b32 / .b64 operands decoded by op-to-b32 / op-to-b64 (which also accept float registers).
+  ;; .b32 / .b64 operands decoded by op-to-b32 / op-to-b64 (which also accept float registers). A .f32 operand also admits
+  ;; the pseudo-kind 'f4d, which no register has: an imm-f64 (0d or decimal literal) narrowed to IEEE-754 f32, as ptxas 12.9.86 /
+  ;; 13.5.79 accept it in every .f32 position (mov / st / add / fma / setp / selp / cvt / atom / red ...; never in .b32 / .u32).
   (def- ty-kinds ((ty-str str) (bits-p bool)) -> (list sym)
     (cond
-      ((equal ty-str "f32") (list 'f4)) ((equal ty-str "f64") (list 'f8))
+      ((equal ty-str "f32") (list 'f4 'f4d)) ((equal ty-str "f64") (list 'f8))
       ((or (equal ty-str "s64") (equal ty-str "u64")) (list 'w))
       ((equal ty-str "b64") (if bits-p (list 'w 'f8) (list 'w)))
       ((equal ty-str "b32") (if bits-p (list 'n 'f4) (list 'n))) ((equal ty-str "pred") (list 'p)) (t (list 'n))))
@@ -1358,9 +1421,8 @@
            ((tag-op-p (car args) 'reg-vec) (list (list 'n 'f4) kb))
            ((tag-op-p (cadr args) 'reg-vec) (list kb (list 'n 'f4)))
            (t (rep-list n kb))))
-        ((or (equal base "and") (equal base "or") (equal base "xor") (equal base "not"))
-         (if (equal ty "pred") (rep-list n k) (cons k (rep-list (fx- n 1) kb))))
-        ((equal base "shl") (list k kb nk)) ((equal base "shr") (list k k nk))
+        ((or (equal base "and") (equal base "or") (equal base "xor") (equal base "not")) (rep-list n (if (equal ty "pred") k kb)))
+        ((or (equal base "shl") (equal base "shr")) (list kb kb nk))
         ((or (equal base "mov") (equal base "selp"))
          (if (equal base "mov") (rep-list n kb) (list kb kb kb (list 'p))))
         ((equal base "cvta") (list (list 'w) (list 'w)))
@@ -1368,6 +1430,7 @@
          (if (fx< (length toks) 3) (list (list 'none)) (list (ty-kinds (nth (fx- (length toks) 2) toks) nil) k)))
         ((equal base "ld") (list k nil)) ((equal base "st") (list nil k))
         ((equal base "setp") (list (list 'p) kb kb))
+        ((equal base "testp") (list (list 'p) (cond ((equal op "testp.finite.f32") (list 'f4 'f8 'n)) ((equal ty "f32") (list 'f4 'n)) (t kb))))
         ((equal base "shfl") (cons (list 'n 'f4) (cons (list 'n 'f4) (rep-list (fx- n 2) nk))))
         ((equal base "atom") (list k nil k)) ((equal base "red") (list nil k))
         ((equal op "cp.async.ca.shared.global") (list nil nil nk))
@@ -1380,7 +1443,7 @@
       (cond
         ((null ks) t) ((eq tag 'reg) (kind-in-p (reg-kind (nth 2 o)) ks))
         ((eq tag 'reg-vec) (reg-vec-kind-ok-p (cadr o) ks)) ((eq tag 'imm-f32) (kind-in-p 'f4 ks))
-        ((eq tag 'imm-f64) (kind-in-p 'f8 ks))
+        ((eq tag 'imm-f64) (or (kind-in-p 'f8 ks) (kind-in-p 'f4d ks)))
         ((eq tag 'sreg) (if (eq (cadr o) 'globaltimer) (kind-in-p 'w ks) (kind-in-p 'n ks)))
         ((eq tag 'smem) (or (kind-in-p 'n ks) (kind-in-p 'w ks))) (t t))))
 
@@ -1401,6 +1464,11 @@
       ((eq k 'p) (or (eq v t) (null v))) ((eq k 'w) (pairp v)) ((or (eq k 'f4) (eq k 'f8)) (f64p v))
       (t (numberp v))))
 
+  ;; Returns t iff o is a testp.finite.f32 source ptxas 12.9 / 13.5 accept and this interpreter models: a register DECLARED .f32 or .b32 (the declared type, not the
+  ;; register kind, so .u32 / .s32 / .u16 / .b16 / .f64 are refused) or a float immediate (0f f32; 0d f64 or decimal, each optionally signed with unary +/- as ptxas reads them, narrowed to f32; integer immediates, -0f / +0f and out-of-range decimals are refused by ml.ptx_parse).
+  (def- testp-src-ok-p ((o any)) -> bool
+    (cond ((tag-op-p o 'reg) (or (eq (nth 2 o) 'f32) (eq (nth 2 o) 'b32))) ((or (tag-op-p o 'imm-f32) (tag-op-p o 'imm-f64)) t) (t nil)))
+
   ;; Returns nil when op's type suffixes, ld.param source, and immediate bar.sync id are well formed, else the
   ;; reason. ld.param must match the declared .param's register kind and bit width (signedness may differ).
   (def- op-form-err ((op str) (args (list any)) (ptys any)) -> (? str)
@@ -1419,6 +1487,8 @@
                 (and (fx= (ty-bits pty) (ty-bits ty)) (eq (reg-kind pty) (reg-kind ty))))
               nil)
              (t (cat "param " pname " is declared ." (str (get ptys pname)))))))
+        ((and (equal op "testp.finite.f32") (not (testp-src-ok-p (cadr args))))
+         "source must be an .f32 or .b32 register or a float immediate (ptxas rejects .u32 / .s32 / .u16 / .b16 / .f64 registers and integer immediates)")
         ((and (equal op "bar.sync") (tag-op-p (car args) 'imm-int)
               (not (and (fx= (num/u64-hi (cadr (car args))) 0) (fx<= (num/u64-lo (cadr (car args))) 15))))
          "barrier id outside 0..15")

@@ -6,17 +6,22 @@
           AqlAgg make-aqlagg aqlagg-op aqlagg-nan-policy
           aql-validate-sort-flags)
 
+  ;; Typed AQL filter descriptor.
   (struct AqlFilter
     (col i64) (op i64) (lo i64) (hi i64) (dict-id i64))
 
+  ;; Typed AQL hash join descriptor.
   (struct AqlJoin
     (mode i64) (table-slot i64) (unique bool) (deterministic bool))
 
+  ;; Typed AQL group-by descriptor.
   (struct AqlAgg
     (op i64) (nan-policy i64) (has-hint bool) (hint-min i64) (hint-max i64))
 
+  ;; Remainder of a / b for i64.
   (def- rem-i64 ((a i64) (b i64)) -> i64 (fx- a (fx* (fx/ a b) b)))
 
+  ;; True when sort flags are valid for the key dtype.
   (def aql-validate-sort-flags ((sort-flags i64) (dtype i64)) -> bool
     (let* ((is-sql (fx= (rem-i64 sort-flags 2) 1))
            (is-canon (fx= (rem-i64 (fx/ sort-flags 2) 2) 1))

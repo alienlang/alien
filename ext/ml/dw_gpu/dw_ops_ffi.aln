@@ -1,0 +1,425 @@
+;;; ext/ml/dw_gpu/dw_ops_ffi.aln -- AlienDW-GPU safe FFI: 64-slot generation-checked engine registry and exclusive lease staging.
+;;;
+;;; Pure-Alien port of dw_engine_ffi.cu and dw_engine_ffi_tx.cu. The registry lives in the shared zero-initialised
+;;; 8 KiB block of h100_cu_driver.c (64 B header + 64 slots x 64 B); handles are (generation << 8) | slot.
+
+(module dw_ops_ffi
+  (import dw_cuda_ffi :as cu)
+  (import dw_state :as st)
+  (import dw_ops_core :as oc)
+  (export exp-ffi-create exp-ffi-destroy exp-ffi-acquire exp-ffi-abort exp-ffi-begin-col exp-ffi-write exp-ffi-read
+          exp-ffi-commit exp-ffi-finalize aln-create-rel aln-destroy aln-acquire aln-abort aln-write-i32 aln-read-i32
+          aln-begin-col aln-commit-chunk aln-finalize-col)
+
+  ;; ----- Registry layout: header next_gen@0 next_tok@8; slot i at 64 + 64*i -----
+  (def- SL_ENG () -> i64 0)
+  ;; Byte offset of the gen field within a registry slot.
+  (def- SL_GEN () -> i64 8)
+  ;; Byte offset of the ref field within a registry slot.
+  (def- SL_REF () -> i64 16)
+  ;; Byte offset of the copy field within a registry slot.
+  (def- SL_COPY () -> i64 20)
+  ;; Byte offset of the lclose field within a registry slot.
+  (def- SL_LCLOSE () -> i64 24)
+  ;; Byte offset of the closing field within a registry slot.
+  (def- SL_CLOSING () -> i64 28)
+  ;; Byte offset of the tok field within a registry slot.
+  (def- SL_TOK () -> i64 32)
+  ;; Byte offset of the written field within a registry slot.
+  (def- SL_WRITTEN () -> i64 40)
+  ;; Byte offset of the col field within a registry slot.
+  (def- SL_COL () -> i64 48)
+  ;; Byte offset of registry slot i inside the shared registry block.
+  (def- slot-at ((i i64)) -> i64 (fx+ 64 (fx* i 64)))
+  ;; Locks the registry mutex.
+  (def- rlock () -> i64 !ffi (cu/c-mu-lock (cu/dw-reg-mu)))
+  ;; Unlocks the registry mutex.
+  (def- runlock () -> i64 !ffi (cu/c-mu-unlock (cu/dw-reg-mu)))
+  ;; Waits on the registry condition variable.
+  (def- rwait () -> i64 !ffi (cu/c-cv-wait (cu/dw-reg-cv) (cu/dw-reg-mu)))
+  ;; Wakes all registry waiters.
+  (def- rbroadcast () -> i64 !ffi (cu/c-cv-broadcast (cu/dw-reg-cv)))
+  ;; Reads a u64 from the registry block.
+  (def- rd64 ((off i64)) -> int !ffi (ffi-read-u64 (cu/dw-reg-buf) off))
+  ;; Writes a u64 into the registry block.
+  (def- wr64 ((off i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 (cu/dw-reg-buf) off v) 0))
+  ;; Reads a u32 from the registry block.
+  (def- rd32 ((off i64)) -> i64 !ffi (ffi-read-u32 (cu/dw-reg-buf) off))
+  ;; Writes an i32 into the registry block.
+  (def- wr32 ((off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 (cu/dw-reg-buf) off v) 0))
+  ;; Reads a signed i32 from the registry block.
+  (def- rdi32 ((off i64)) -> i64 !ffi (ffi-read-i32 (cu/dw-reg-buf) off))
+  ;; Returns the slot index of handle h or -1 (caller holds the registry lock).
+  (def- lookup ((h int)) -> i64 !ffi
+    (let ((idx (fxand (cu/dw-narrow (mod h 256)) 255)) (gen (/ h 256)))
+      (if (or (fx>= idx 64) (= gen 0)) -1
+        (let ((b (slot-at idx)))
+          (if (or (= (rd64 (fx+ b (SL_ENG))) 0) (not (= (rd64 (fx+ b (SL_GEN))) gen))) -1 idx)))))
+  ;; Field read/write on slot idx.
+  (def- sget64 ((i i64) (f i64)) -> int !ffi (rd64 (fx+ (slot-at i) f)))
+  ;; Writes u64 field f of slot i.
+  (def- sset64 ((i i64) (f i64) (v int)) -> i64 !ffi (wr64 (fx+ (slot-at i) f) v))
+  ;; Reads u32 field f of slot i.
+  (def- sget32 ((i i64) (f i64)) -> i64 !ffi (rd32 (fx+ (slot-at i) f)))
+  ;; Writes i32 field f of slot i.
+  (def- sset32 ((i i64) (f i64) (v i64)) -> i64 !ffi (wr32 (fx+ (slot-at i) f) v))
+  ;; Fails an op: unlocks registry and returns rc.
+  (def- ret ((rc i64)) -> i64 !ffi (progn (runlock) rc))
+  ;; True when the engine is poisoned or quarantined.
+  (def- bad-eng? ((eng int)) -> bool !ffi (or (= eng 0) (st/poisoned? eng) (st/quarantined? eng)))
+  ;; Next monotonically increasing generation/token (header counter at off).
+  (def- next-counter ((off i64)) -> int !ffi (let ((v (+ (rd64 off) 1))) (progn (wr64 off v) v)))
+  ;; First free slot index at or after i, or -1.
+  (def- find-free ((i i64)) -> i64 !ffi
+    (cond ((fx>= i 64) -1)
+          ((and (= (sget64 i (SL_ENG)) 0) (fx= (sget32 i (SL_CLOSING)) 0)) i)
+          (t (find-free (fx+ i 1)))))
+
+  ;; dw_ffi_engine_create(cfg, out_handle).
+  (def exp-ffi-create ((cfg int) (outh int)) -> i64 !ffi
+    (if (or (= cfg 0) (= outh 0)) (cu/DW_ERR_INVALID_ARG)
+      (let ((tmp (cu/c-calloc 1 16)))
+       (if (= tmp 0) (cu/DW_ERR_VRAM_BUDGET)
+        (progn
+        (ffi-write-u64 outh 0 0)
+        (let ((rc (oc/exp-engine-create cfg tmp)))
+          (if (not (fx= rc 0)) (progn (cu/c-free tmp) rc)
+            (let ((eng (ffi-read-u64 tmp 0)))
+              (cu/c-free tmp)
+              (rlock)
+              (let ((i (find-free 0)))
+                (if (fx< i 0) (progn (runlock) (oc/engine-destroy eng) (cu/DW_ERR_OUT_CAPACITY))
+                  (let ((gen (next-counter 0)))
+                    (sset64 i (SL_ENG) eng) (sset64 i (SL_GEN) gen) (sset32 i (SL_REF) 0) (sset32 i (SL_COPY) 0)
+                    (sset32 i (SL_LCLOSE) 0) (sset32 i (SL_CLOSING) 0) (sset64 i (SL_TOK) 0) (sset32 i (SL_COL) -1)
+                    (ffi-write-u64 outh 0 (+ (* gen 256) i)) (runlock) 0)))))))))))
+  ;; Waits until slot i has no refs/copies/closings.
+  (def- drain-slot ((i i64)) -> i64 !ffi
+    (if (or (fx> (sget32 i (SL_REF)) 0) (fx> (sget32 i (SL_COPY)) 0) (fx> (sget32 i (SL_LCLOSE)) 0))
+      (progn (rwait) (drain-slot i)) 0))
+  ;; dw_ffi_engine_destroy(handle).
+  (def exp-ffi-destroy ((h int)) -> i64 !ffi
+    (progn
+      (rlock)
+      (let ((i (lookup h)))
+        (if (or (fx< i 0) (not (fx= (sget32 i (SL_CLOSING)) 0))) (ret (cu/DW_ERR_INVALID_ARG))
+          (progn
+            (sset32 i (SL_CLOSING) 1) (drain-slot i)
+            (let ((eng (sget64 i (SL_ENG))))
+              (sset64 i (SL_ENG) 0) (sset64 i (SL_GEN) (+ (sget64 i (SL_GEN)) 1)) (sset64 i (SL_TOK) 0) (sset32 i (SL_COL) -1)
+              (sset32 i (SL_CLOSING) 0) (rbroadcast) (runlock)
+              (oc/engine-destroy eng) 0))))))
+  ;; Common token check: returns slot index or a negative error (-1 invalid arg) with registry lock held.
+  (def- slot-for ((h int) (tok int)) -> i64 !ffi
+    (let ((i (lookup h)))
+      (if (or (fx< i 0) (not (fx= (sget32 i (SL_CLOSING)) 0)) (not (= (sget64 i (SL_TOK)) tok)) (= tok 0)) -1 i)))
+
+  ;; Acquires the exclusive staging lease: returns the new token (> 0) or the NEGATED DW_ERR code. It needs no output cell, so the
+  ;; pointer and scalar ABIs share it and a steady-state acquire never touches the heap. The token is published after the lease buffer is zeroed.
+  (def- acquire-core ((h int)) -> i64 !ffi
+    (progn
+      (rlock)
+      (let ((i (lookup h)))
+        (cond
+          ((or (fx< i 0) (not (fx= (sget32 i (SL_CLOSING)) 0))) (ret (fx- 0 (cu/DW_ERR_INVALID_ARG))))
+          ((or (not (= (sget64 i (SL_TOK)) 0)) (not (fx= (sget32 i (SL_LCLOSE)) 0))) (ret (fx- 0 (cu/DW_ERR_BUSY))))
+          ((bad-eng? (sget64 i (SL_ENG))) (ret (fx- 0 (cu/DW_ERR_POISONED))))
+          (t
+           (let ((tok (next-counter 8)) (eng (sget64 i (SL_ENG))))
+             (sset64 i (SL_TOK) tok) (sset32 i (SL_COL) -1) (sset64 i (SL_WRITTEN) 0) (sset32 i (SL_COPY) 1) (runlock)
+             (cu/c-memset (st/eu64 eng (st/E_PIN_LEASE)) 0 (cu/dw-narrow (st/eu64 eng (st/E_STAGING))))
+             (rlock) (sset32 i (SL_COPY) 0) (rbroadcast) (runlock) (cu/dw-narrow tok)))))))
+  ;; dw_ffi_stage_acquire_lease(handle, out_token).
+  (def exp-ffi-acquire ((h int) (outt int)) -> i64 !ffi
+    (if (= outt 0) (cu/DW_ERR_INVALID_ARG)
+      (progn
+        (ffi-write-u64 outt 0 0)
+        (let ((tok (acquire-core h)))
+          (if (fx> tok 0) (progn (ffi-write-u64 outt 0 tok) 0) (fx- 0 tok))))))
+
+  ;; dw_ffi_stage_abort_lease(handle, token).
+  (def exp-ffi-abort ((h int) (tok int)) -> i64 !ffi
+    (progn
+      (rlock)
+      (let ((i (slot-for h tok)))
+        (cond
+          ((fx< i 0) (ret (cu/DW_ERR_INVALID_ARG)))
+          ((not (fx= (sget32 i (SL_LCLOSE)) 0)) (ret (cu/DW_ERR_BUSY)))
+          (t
+           (progn
+             (sset32 i (SL_LCLOSE) 1) (sset32 i (SL_REF) (fx+ (sget32 i (SL_REF)) 1)) (wait-copy i)
+             (let ((eng (sget64 i (SL_ENG))) (lcol (rdi32 (fx+ (slot-at i) (SL_COL)))))
+               (runlock)
+               (if (and (fx>= lcol 0) (fx< lcol (st/cfg32 eng 3)))
+                 (progn
+                   (st/eng-lock eng)
+                   (if (and (fx= (st/cm32 eng lcol (st/CM_STATE)) (st/COL_UPLOADING)) (= (st/cm64 eng lcol (st/CM_OWNER)) tok))
+                     (progn (st/cm-set32! eng lcol (st/CM_STATE) 0) (st/cm-set64! eng lcol (st/CM_OWNER) 0) (st/cm-set64! eng lcol (st/CM_NROWS) 0)
+                            (st/cm-set64! eng lcol (st/CM_DICT) 0) (st/cm-set32! eng lcol (st/CM_CARD) 0) (st/col-bump! eng lcol))
+                     0)
+                   (st/eng-unlock eng))
+                 0)
+               (rlock)
+               (sset64 i (SL_TOK) 0) (sset32 i (SL_COL) -1) (sset64 i (SL_WRITTEN) 0) (sset32 i (SL_LCLOSE) 0)
+               (sset32 i (SL_REF) (fx- (sget32 i (SL_REF)) 1)) (rbroadcast) (runlock) 0)))))))
+  ;; Waits (registry lock held) until no staging copy is active on slot i.
+  (def- wait-copy ((i i64)) -> i64 !ffi (if (fx> (sget32 i (SL_COPY)) 0) (progn (rwait) (wait-copy i)) 0))
+
+  ;; Shared staging copy prelude for write/read: returns the slot index, or the negated DW_ERR code (no pair allocation).
+  (def- copy-prelude ((h int) (tok int)) -> i64 !ffi
+    (let ((i (slot-for h tok)))
+      (cond
+        ((fx< i 0) (fx- 0 (cu/DW_ERR_INVALID_ARG)))
+        ((or (not (fx= (sget32 i (SL_LCLOSE)) 0)) (not (fx= (sget32 i (SL_COPY)) 0))) (fx- 0 (cu/DW_ERR_BUSY)))
+        ((bad-eng? (sget64 i (SL_ENG))) (fx- 0 (cu/DW_ERR_POISONED)))
+        (t i))))
+  ;; Host address of the engine-owned pinned lease buffer of slot i (stable while the slot is pinned by its copy flag).
+  (def- lease-buf ((i i64)) -> int !ffi (st/eu64 (sget64 i (SL_ENG)) (st/E_PIN_LEASE)))
+  ;; Begins a staging write of len bytes at off: validates the lease and bounds under the registry lock, pins the slot (copy flag) and drops
+  ;; the lock. Returns the slot index (>= 0, pair with write-end) or the NEGATED DW_ERR code. Allocation-free.
+  (def- write-begin ((h int) (tok int) (off int) (len int)) -> i64 !ffi
+    (progn
+      (rlock)
+      (let ((i (copy-prelude h tok)))
+        (if (fx< i 0) (ret i)
+          (let ((stg (st/eu64 (sget64 i (SL_ENG)) (st/E_STAGING))))
+            (if (or (> off (sget64 i (SL_WRITTEN))) (> off stg) (> len (- stg off))) (ret (fx- 0 (cu/DW_ERR_BOUNDS)))
+              (progn (sset32 i (SL_COPY) 1) (runlock) i)))))))
+  ;; Completes a staging write begun by write-begin: raises the written high-water mark and unpins the slot; returns 0.
+  (def- write-end ((i i64) (off int) (len int)) -> i64 !ffi
+    (progn
+      (rlock)
+      (if (and (> len 0) (> (+ off len) (sget64 i (SL_WRITTEN)))) (sset64 i (SL_WRITTEN) (+ off len)) 0)
+      (sset32 i (SL_COPY) 0) (rbroadcast) (runlock) 0))
+  ;; dw_ffi_stage_write(handle, token, offset, src, len).
+  (def exp-ffi-write ((h int) (tok int) (off int) (src int) (len int)) -> i64 !ffi
+    (if (and (= src 0) (> len 0)) (cu/DW_ERR_INVALID_ARG)
+      (let ((i (write-begin h tok off len)))
+        (if (fx< i 0) (fx- 0 i)
+          (progn
+            (if (> len 0) (cu/c-memcpy (+ (lease-buf i) off) src (cu/dw-narrow len)) 0)
+            (write-end i off len))))))
+  ;; Begins a staging read of len bytes at off (must lie inside the written prefix): same contract as write-begin, paired with read-end.
+  (def- read-begin ((h int) (tok int) (off int) (len int)) -> i64 !ffi
+    (progn
+      (rlock)
+      (let ((i (copy-prelude h tok)))
+        (if (fx< i 0) (ret i)
+          (let ((stg (st/eu64 (sget64 i (SL_ENG)) (st/E_STAGING))) (wr (sget64 i (SL_WRITTEN))))
+            (if (or (> off wr) (> len (- wr off)) (> off stg) (> len (- stg off))) (ret (fx- 0 (cu/DW_ERR_BOUNDS)))
+              (progn (sset32 i (SL_COPY) 1) (runlock) i)))))))
+  ;; Completes a staging read begun by read-begin: unpins the slot; returns 0.
+  (def- read-end ((i i64)) -> i64 !ffi (progn (rlock) (sset32 i (SL_COPY) 0) (rbroadcast) (runlock) 0))
+  ;; dw_ffi_stage_read(handle, token, offset, dst, len).
+  (def exp-ffi-read ((h int) (tok int) (off int) (dst int) (len int)) -> i64 !ffi
+    (if (and (= dst 0) (> len 0)) (cu/DW_ERR_INVALID_ARG)
+      (let ((i (read-begin h tok off len)))
+        (if (fx< i 0) (fx- 0 i)
+          (progn
+            (if (> len 0) (cu/c-memcpy dst (+ (lease-buf i) off) (cu/dw-narrow len)) 0)
+            (read-end i))))))
+
+  ;; Marks lease closing and waits for copies; returns the slot index (registry unlocked, engine via sget64 SL_ENG while
+  ;; lease_closing pins it) or the negated DW_ERR code (no pair allocation).
+  (def- tx-enter ((h int) (tok int) (need-no-col bool)) -> i64 !ffi
+    (progn
+      (rlock)
+      (let ((i (slot-for h tok)))
+        (cond
+          ((fx< i 0) (progn (runlock) (fx- 0 (cu/DW_ERR_INVALID_ARG))))
+          ((or (not (fx= (sget32 i (SL_LCLOSE)) 0)) (and need-no-col (not (fx= (rdi32 (fx+ (slot-at i) (SL_COL))) -1))))
+           (progn (runlock) (fx- 0 (cu/DW_ERR_BUSY))))
+          (t (progn (sset32 i (SL_LCLOSE) 1) (wait-copy i) (runlock) i))))))
+  ;; Clears lease_closing and wakes waiters (optionally recording the leased column / clearing the lease on success).
+  (def- tx-leave ((i i64) (rc i64) (col i64) (mode i64)) -> i64 !ffi
+    (progn
+      (rlock)
+      (if (and (fx= rc 0) (fx= mode 1)) (sset32 i (SL_COL) col) 0)
+      (if (and (fx= rc 0) (fx= mode 2)) (progn (sset64 i (SL_TOK) 0) (sset32 i (SL_COL) -1) (sset64 i (SL_WRITTEN) 0)) 0)
+      (sset32 i (SL_LCLOSE) 0) (rbroadcast) (runlock) rc))
+  ;; Engine-locked body without the device context (metadata only; the body re-checks poisoning), expanded inline.
+  (defmacro with-eng (eng body)
+    `(let ((dwee ,eng)) (progn (st/eng-lock dwee) (let ((dwer ,body)) (st/eng-unlock dwee) dwer))))
+
+  ;; dw_ffi_stage_begin_col(handle, token, col_id, total_rows, dtype, has_valid_mask).
+  (def exp-ffi-begin-col ((h int) (tok int) (col int) (rows int) (dtype int) (hv int)) -> i64 !ffi
+    (if (not (or (= hv 0) (= hv 1))) (cu/DW_ERR_INVALID_ARG)
+      (let ((i (tx-enter h tok t)))
+        (if (fx< i 0) (fx- 0 i)
+          (let* ((eng (sget64 i (SL_ENG))) (c (cu/dw-narrow col)) (dt (cu/dw-narrow dtype)) (eb (cu/dw-dtype-bytes dt))
+                 (rc (with-eng eng (cond
+                         ((bad-eng? eng) (cu/DW_ERR_POISONED))
+                         ((or (fx< c 0) (fx>= c (st/cfg32 eng 3)) (fx= eb 0) (fx> eb (st/cfg32 eng 5)) (> rows (st/cfg32 eng 4))) (cu/DW_ERR_INVALID_ARG))
+                         ((fx= (st/cm32 eng c (st/CM_STATE)) (st/COL_UPLOADING)) (cu/DW_ERR_BUSY))
+                         (t (progn
+                              (st/cm-set32! eng c (st/CM_STATE) (st/COL_UPLOADING)) (st/col-bump! eng c) (st/cm-set64! eng c (st/CM_OWNER) tok)
+                              (st/cm-set64! eng c (st/CM_TXGEN) (st/cm64 eng c (st/CM_GEN))) (st/cm-set64! eng c (st/CM_TXROWS) rows)
+                              (st/cm-set32! eng c (st/CM_TXDTYPE) dt) (st/cm-set32! eng c (st/CM_TXHASV) hv)
+                              (st/cm-set64! eng c (st/CM_NEXTD) 0) (st/cm-set64! eng c (st/CM_NEXTV) 0) 0))))))
+            (tx-leave i rc c 1))))))
+
+  ;; Drains the H2D stream; quarantines the engine when a DMA was enqueued but the drain failed. Returns merged rc.
+  (def- drain-h2d ((eng int) (ce i64) (dma bool)) -> i64 !ffi
+    (if (or (fx= ce 0) dma)
+      (let ((se (cu/cu-stream-sync (ffi-read-u64 eng (st/E_S_H2D)))))
+        (if (and (not (fx= se 0)) dma) (st/set-quarantined! eng) 0)
+        (if (fx= ce 0) se ce))
+      ce))
+  ;; Poison-on-failure wrapper: nonzero ce -> poisoned + DW_ERR_CUDA.
+  (def- check-cuda ((eng int) (ce i64)) -> i64 !ffi (if (fx= ce 0) 0 (progn (st/set-poisoned! eng) (cu/DW_ERR_CUDA))))
+  ;; Pops the pushed context and merges the result into rc. A failed pop leaves the thread context stack imbalanced, so the
+  ;; engine fails closed (st/ctx-pop-failed!): quarantined + poisoned (every later staging write is refused) AND its primary-context
+  ;; retain is forfeited, so even a later destroy whose own push/sync/pop succeed never releases it while this thread's stack is
+  ;; unbalanced; DW_ERR_CUDA is returned so no committed state is ever published for the failed call.
+  (def- leave-ctx ((eng int) (rc i64)) -> i64 !ffi
+    (if (fx= (st/ctx-leave eng) 0) rc (progn (st/ctx-pop-failed! eng) (cu/DW_ERR_CUDA))))
+  ;; Device stage for a data (not valid-mask) chunk copy: returns rc after poison handling.
+  (def- commit-data-dev ((eng int) (c i64) (roff int) (chunk int) (eb i64) (bytes int)) -> i64 !ffi
+    (if (not (fx= (st/ctx-enter eng) 0)) (check-cuda eng 1)
+      (let* ((sh (ffi-read-u64 eng (st/E_S_H2D))) (f (st/cm-fence c))
+             (w (st/fence-wait-writer eng sh f))
+             (cp (if (and (fx= w 0) (> bytes 0))
+                   (cu/cu-htod (+ (st/col-data-ptr eng c) (* roff eb)) (st/eu64 eng (st/E_PIN_LEASE)) bytes sh) w))
+             (dma (and (fx= w 0) (> bytes 0) (fx= cp 0)))
+             (rf (if (fx= cp 0) (st/fence-record-writer eng sh f) cp))
+             (rc (check-cuda eng (drain-h2d eng rf dma))))
+        (leave-ctx eng rc))))
+  ;; Device stage for a valid-mask chunk copy.
+  (def- commit-valid-dev ((eng int) (c i64) (roff int) (wb int)) -> i64 !ffi
+    (if (not (fx= (st/ctx-enter eng) 0)) (check-cuda eng 1)
+      (let* ((sh (ffi-read-u64 eng (st/E_S_H2D))) (f (st/cm-fence c))
+             (w (st/fence-wait-writer eng sh f))
+             (cp (if (and (fx= w 0) (> wb 0))
+                   (cu/cu-htod (+ (st/col-valid-ptr eng c) (* (/ roff 32) 4)) (st/eu64 eng (st/E_PIN_LEASE)) wb sh) w))
+             (dma (and (fx= w 0) (> wb 0) (fx= cp 0)))
+             (rf (if (fx= cp 0) (st/fence-record-writer eng sh f) cp))
+             (rc (check-cuda eng (drain-h2d eng rf dma))))
+        (leave-ctx eng rc))))
+  ;; True when col id c is outside [0, max_col_slots): checked BEFORE any column-metadata read so a hostile id never indexes past the table.
+  (def- col-oob? ((eng int) (c i64)) -> bool !ffi (or (fx< c 0) (fx>= c (st/cfg32 eng 3))))
+  ;; Validated body of commit_chunk under the engine lock; returns rc (col id bounds first, metadata reads only after).
+  (def- commit-body ((eng int) (c i64) (tok int) (roff int) (chunk int) (valid i64) (avail int)) -> i64 !ffi
+    (cond
+      ((bad-eng? eng) (cu/DW_ERR_POISONED))
+      ((col-oob? eng c) (cu/DW_ERR_INVALID_ARG))
+      (t (commit-checked eng c tok roff chunk valid avail))))
+  ;; commit_chunk after the engine and column id are known valid: state/owner checks then the data or valid-mask copy.
+  (def- commit-checked ((eng int) (c i64) (tok int) (roff int) (chunk int) (valid i64) (avail int)) -> i64 !ffi
+    (let ((tot (st/cm64 eng c (st/CM_TXROWS))) (stg (st/eu64 eng (st/E_STAGING))))
+      (cond
+        ((or (not (fx= (st/cm32 eng c (st/CM_STATE)) (st/COL_UPLOADING))) (not (= (st/cm64 eng c (st/CM_OWNER)) tok))
+             (not (= (st/cm64 eng c (st/CM_GEN)) (st/cm64 eng c (st/CM_TXGEN))))) (cu/DW_ERR_INVALID_ARG))
+        ((fx= valid 0)
+         (let* ((eb (cu/dw-dtype-bytes (st/cm32 eng c (st/CM_TXDTYPE)))) (bytes (* chunk eb)))
+           (if (or (not (= roff (st/cm64 eng c (st/CM_NEXTD)))) (> chunk (- tot roff)) (> bytes stg) (> bytes avail)) (cu/DW_ERR_INVALID_ARG)
+             (let ((rc (commit-data-dev eng c roff chunk eb bytes)))
+               (if (fx= rc 0) (st/cm-set64! eng c (st/CM_NEXTD) (+ (st/cm64 eng c (st/CM_NEXTD)) chunk)) 0) rc))))
+        (t
+         (let ((wb (* (/ (+ chunk 31) 32) 4)))
+           (if (or (fx= (st/cm32 eng c (st/CM_TXHASV)) 0) (not (= (mod roff 32) 0)) (not (= roff (st/cm64 eng c (st/CM_NEXTV))))
+                   (> chunk (- tot roff)) (and (< (+ roff chunk) tot) (not (= (mod chunk 32) 0))) (> wb stg) (> wb avail))
+             (cu/DW_ERR_INVALID_ARG)
+             (let ((rc (commit-valid-dev eng c roff wb)))
+               (if (fx= rc 0) (st/cm-set64! eng c (st/CM_NEXTV) (+ (st/cm64 eng c (st/CM_NEXTV)) chunk)) 0) rc)))))))
+  ;; dw_ffi_stage_commit_chunk(handle, token, col_id, row_offset, chunk_rows, is_valid_mask).
+  (def exp-ffi-commit ((h int) (tok int) (col int) (roff int) (chunk int) (valid int)) -> i64 !ffi
+    (if (not (or (= valid 0) (= valid 1))) (cu/DW_ERR_INVALID_ARG)
+      (let ((i (tx-enter h tok nil)))
+        (if (fx< i 0) (fx- 0 i)
+          (let* ((eng (sget64 i (SL_ENG))) (c (cu/dw-narrow col)) (avail (sget64 i (SL_WRITTEN)))
+                 (rc (with-eng eng (commit-body eng c tok roff chunk (cu/dw-narrow valid) avail))))
+            (tx-leave i rc c 0))))))
+
+  ;; Finalize device stage: zero tails, mask the last validity word, record fence and drain; returns rc.
+  (def- finalize-dev ((eng int) (c i64)) -> i64 !ffi
+    (if (not (fx= (st/ctx-enter eng) 0)) (check-cuda eng 1)
+      (let* ((sh (ffi-read-u64 eng (st/E_S_H2D))) (f (st/cm-fence c)) (tot (st/cm64 eng c (st/CM_TXROWS)))
+             (eb (cu/dw-dtype-bytes (st/cm32 eng c (st/CM_TXDTYPE)))) (hv (st/cm32 eng c (st/CM_TXHASV)))
+             (lease (st/eu64 eng (st/E_PIN_LEASE))) (vp (st/col-valid-ptr eng c)) (rem (cu/dw-narrow (mod tot 32)))
+             (w (st/fence-wait-writer eng sh f))
+             (m1 (if (fx= w 0) (cu/cu-memset (+ (st/col-data-ptr eng c) (* tot eb)) 0 64 sh) w))
+             (tail? (and (fx= m1 0) (fx= (st/cm32 eng c (st/CM_TXHASV)) 1) (> tot 0) (fx> rem 0)))
+             (t1 (if tail? (cu/cu-dtoh lease (+ vp (* (/ tot 32) 4)) 4 sh) m1))
+             (t2 (if (and tail? (fx= t1 0)) (cu/cu-stream-sync sh) t1))
+             (t3 (if (and tail? (fx= t2 0))
+                   (progn (ffi-write-i32 lease 0 (fxand (ffi-read-u32 lease 0) (fx- (fxshl 1 rem) 1)))
+                          (cu/cu-htod (+ vp (* (/ tot 32) 4)) lease 4 sh)) t2))
+             (lease-dma (and tail? (fx= t1 0)))
+             (t4 (if (and (fx= t3 0) (fx= hv 1) (> tot 0)) (cu/cu-memset (+ vp (* (/ (+ tot 31) 32) 4)) 0 64 sh) t3))
+             (rf (if (fx= t4 0) (st/fence-record-writer eng sh f) t4))
+             (se (cu/cu-stream-sync sh))
+             (rc (check-cuda eng (if (fx= rf 0) se rf))))
+        (if (and (not (fx= se 0)) (or lease-dma (and tail? (not (fx= t2 0))))) (st/set-quarantined! eng) 0)
+        (leave-ctx eng rc))))
+  ;; Finalize body under the engine lock.
+  (def- finalize-body ((eng int) (c i64) (tok int)) -> i64 !ffi
+    (cond
+      ((bad-eng? eng) (cu/DW_ERR_POISONED))
+      ((col-oob? eng c) (cu/DW_ERR_INVALID_ARG))
+      ((or (not (fx= (st/cm32 eng c (st/CM_STATE)) (st/COL_UPLOADING))) (not (= (st/cm64 eng c (st/CM_OWNER)) tok))
+           (not (= (st/cm64 eng c (st/CM_GEN)) (st/cm64 eng c (st/CM_TXGEN)))) (not (= (st/cm64 eng c (st/CM_NEXTD)) (st/cm64 eng c (st/CM_TXROWS)))))
+       (cu/DW_ERR_INVALID_ARG))
+      ((and (fx= (st/cm32 eng c (st/CM_TXHASV)) 1) (not (= (st/cm64 eng c (st/CM_NEXTV)) (st/cm64 eng c (st/CM_TXROWS))))) (cu/DW_ERR_INVALID_ARG))
+      (t
+       (let ((rc (finalize-dev eng c)))
+         (if (not (fx= rc 0)) rc
+           (progn
+             (st/cm-set32! eng c (st/CM_DTYPE) (st/cm32 eng c (st/CM_TXDTYPE))) (st/cm-set64! eng c (st/CM_NROWS) (st/cm64 eng c (st/CM_TXROWS)))
+             (st/cm-set32! eng c (st/CM_HASV) (st/cm32 eng c (st/CM_TXHASV))) (st/cm-set64! eng c (st/CM_DICT) 0)
+             (st/cm-set32! eng c (st/CM_CARD) 0) (st/cm-set32! eng c (st/CM_SORTED) 0) (st/cm-set64! eng c (st/CM_OWNER) 0)
+             (st/cm-set32! eng c (st/CM_STATE) (st/COL_READY)) (st/col-bump! eng c) 0))))))
+  ;; dw_ffi_stage_finalize_col(handle, token, col_id).
+  (def exp-ffi-finalize ((h int) (tok int) (col int)) -> i64 !ffi
+    (let ((i (tx-enter h tok nil)))
+      (if (fx< i 0) (fx- 0 i)
+        (let* ((eng (sget64 i (SL_ENG))) (c (cu/dw-narrow col))
+               (rc (with-eng eng (finalize-body eng c tok))))
+          (tx-leave i rc c 2)))))
+
+  ;; ----- Alien `_aln` scalar-ABI wrappers (error = -(rc); read_i32 error = INT32_MIN - rc) -----
+  (def- neg ((rc i64)) -> i64 (if (fx= rc 0) 0 (fx- 0 rc)))
+  ;; dw_ffi_engine_create_rel_aln(dev, max_cols, max_rows, elem_bytes).
+  (def aln-create-rel ((dev int) (cols int) (rows int) (eb int)) -> int !ffi
+    (if (or (< dev 0) (> dev 4294967295) (< cols 0) (> cols 4294967295) (< rows 0) (> rows 2147483646) (< eb 0) (> eb 16))
+      (- 0 (cu/DW_ERR_INVALID_ARG))
+      (let ((cfg (cu/c-calloc 1 176)) (outh (cu/c-calloc 1 8)))
+       (if (or (= cfg 0) (= outh 0)) (progn (cu/c-free cfg) (cu/c-free outh) (- 0 (cu/DW_ERR_VRAM_BUDGET)))
+        (progn
+        (ffi-write-i32 cfg 0 1) (ffi-write-i32 cfg 4 176) (ffi-write-i32 cfg 8 dev) (ffi-write-i32 cfg 12 cols) (ffi-write-i32 cfg 16 rows)
+        (ffi-write-i32 cfg 20 eb) (ffi-write-i32 cfg 24 1) (ffi-write-i32 cfg 28 16) (ffi-write-i32 cfg 32 8) (ffi-write-i32 cfg 36 1024)
+        (ffi-write-u64 cfg 112 1024)
+        (let* ((rc (exp-ffi-create cfg outh)) (h (ffi-read-u64 outh 0)))
+          (cu/c-free cfg) (cu/c-free outh)
+          (if (fx= rc 0) h (- 0 rc))))))))
+  ;; Scalar-ABI destroy: 0 or -(DW_ERR).
+  (def aln-destroy ((h int)) -> i64 !ffi (if (<= h 0) (fx- 0 (cu/DW_ERR_INVALID_ARG)) (neg (exp-ffi-destroy h))))
+  ;; Scalar-ABI lease acquire: token or -(DW_ERR). Zero host allocation (no scratch cell): shares acquire-core with the pointer ABI.
+  (def aln-acquire ((h int)) -> int !ffi
+    (if (<= h 0) (- 0 (cu/DW_ERR_INVALID_ARG)) (acquire-core h)))
+  ;; Scalar-ABI lease abort.
+  (def aln-abort ((h int) (tok int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0)) (fx- 0 (cu/DW_ERR_INVALID_ARG)) (neg (exp-ffi-abort h tok))))
+  ;; Scalar-ABI staged i32 write: the value is stored straight into the pinned lease buffer (no scratch allocation).
+  (def aln-write-i32 ((h int) (tok int) (off int) (v int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0) (< off 0) (< v -2147483648) (> v 2147483647)) (fx- 0 (cu/DW_ERR_INVALID_ARG))
+      (let ((i (write-begin h tok off 4)))
+        (if (fx< i 0) i
+          (progn (ffi-write-i32 (+ (lease-buf i) off) 0 v) (write-end i off 4))))))
+  ;; Scalar-ABI staged i32 read (INT32_MIN - DW_ERR on error): the value is read straight from the pinned lease buffer.
+  (def aln-read-i32 ((h int) (tok int) (off int)) -> int !ffi
+    (if (or (<= h 0) (<= tok 0) (< off 0)) (- -2147483648 (cu/DW_ERR_INVALID_ARG))
+      (let ((i (read-begin h tok off 4)))
+        (if (fx< i 0) (+ -2147483648 i)
+          (let ((v (ffi-read-i32 (+ (lease-buf i) off) 0))) (read-end i) v)))))
+  ;; Scalar-ABI begin-column.
+  (def aln-begin-col ((h int) (tok int) (col int) (rows int) (dt int) (hv int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0) (< col 0) (> col 4294967295) (< rows 0) (> rows 2147483646) (< dt 0) (> dt 4294967295)
+            (not (or (= hv 0) (= hv 1)))) (fx- 0 (cu/DW_ERR_INVALID_ARG))
+      (neg (exp-ffi-begin-col h tok col rows dt hv))))
+  ;; Scalar-ABI commit-chunk.
+  (def aln-commit-chunk ((h int) (tok int) (col int) (roff int) (chunk int) (iv int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0) (< col 0) (> col 4294967295) (< roff 0) (< chunk 0) (not (or (= iv 0) (= iv 1)))) (fx- 0 (cu/DW_ERR_INVALID_ARG))
+      (neg (exp-ffi-commit h tok col roff chunk iv))))
+  ;; Scalar-ABI finalize-column.
+  (def aln-finalize-col ((h int) (tok int) (col int)) -> i64 !ffi
+    (if (or (<= h 0) (<= tok 0) (< col 0) (> col 4294967295)) (fx- 0 (cu/DW_ERR_INVALID_ARG)) (neg (exp-ffi-finalize h tok col)))))

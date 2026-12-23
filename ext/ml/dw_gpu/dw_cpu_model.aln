@@ -1,0 +1,59 @@
+;;; ext/ml/dw_gpu/dw_cpu_model.aln -- Pure-Alien CPU models of the device-side AlienDW-GPU building blocks, shared by the test suites.
+;;;
+;;; 100% pure (--caps none). Mirrors, line for line, what the structured-GIR kernels compute: the dw_cand_better strict total order
+;;; (c-cand-rank-stmts / c-cand-better-stmts), the 64-bit key mixer (c-mix64-stmts) and the graph kernel's random seed-node draw (phase 2).
+;;; test_dw_ptx_oracles.aln proves the mixer and comparator models equal to the emitted PTX on the PTX interpreter, so test_dw_gpu_live.aln
+;;; can use them as hardware oracles.
+
+(module dw_cpu_model
+  (import ml.num :as num)
+  (export cand-rank cand-better? mix64 graph-seed-ids)
+
+  ;; Comparator rank class of (score, id) for the metric (0 = L2, else inner product / cosine): 4 = NULL id, 3 = NaN, 0 / 2 = infinity on the
+  ;; better / worse side of the metric, 1 = finite.
+  (def cand-rank ((sc f64) (id i64) (metric i64)) -> i64
+    (cond
+      ((fx= id 4294967295) 4)
+      ((num/f64-nan-p sc) 3)
+      ((not (num/f64-finite-p sc))
+       (cond
+         ((fx= metric 0) (if (< sc 0.0) 0 2))
+         ((> sc 0.0) 0)
+         (t 2)))
+      (t 1)))
+
+  ;; True when (sa, ia) strictly precedes (sb, ib): rank class first, then the zero-canonical score per metric, then the smaller row id.
+  (def cand-better? ((sa f64) (ia i64) (sb f64) (ib i64) (metric i64)) -> bool
+    (let ((ra (cand-rank sa ia metric)) (rb (cand-rank sb ib metric)))
+      (cond
+        ((not (fx= ra rb)) (fx< ra rb))
+        ((fx= ra 1)
+         (let ((a (if (f64= sa 0.0) 0.0 sa)) (b (if (f64= sb 0.0) 0.0 sb)))
+           (cond ((f64= a b) (fx< ia ib)) ((fx= metric 0) (< a b)) (t (> a b)))))
+        (t (fx< ia ib)))))
+
+  ;; 64-bit key mixer of the graph / hash kernels: (k ^ seed), then three xor-shift-33 rounds around two 64-bit odd multiplies. Takes and
+  ;; returns ml.num U64 limb pairs.
+  (def mix64 ((k any) (seed any)) -> any
+    (let* ((x0 (num/u64-xor k seed))
+           (x1 (num/u64-xor x0 (num/u64-shr x0 33)))
+           (x2 (num/u64-mul x1 (num/u64-make 3981806797 4283543511)))
+           (x3 (num/u64-xor x2 (num/u64-shr x2 33)))
+           (x4 (num/u64-mul x3 (num/u64-make 444984403 3301882366))))
+      (num/u64-xor x4 (num/u64-shr x4 33))))
+
+  ;; Membership test over a small id list.
+  (def- has-id? ((id i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= (car xs) id) t) (t (has-id? id (cdr xs)))))
+
+  ;; Seed-node set of graph query q (phase 2 of dw_vec_graph_search_kernel with seed_mode 1, q_base 0, a power-of-two node count n-nodes):
+  ;; the entry node first, then up to min(itopk, 32) hash-drawn nodes mix64(q * 131 + s, rng_seed) mod n-nodes, a duplicate draw being dropped
+  ;; but still consuming its draw, until itopk distinct nodes are held. Returns the ids in discovery order.
+  (def graph-seed-ids ((q i64) (rng-seed i64) (entry i64) (itopk i64) (n-nodes i64)) -> (list i64)
+    (graph-seed-loop q (num/u64-from-fixnum rng-seed) 0 (if (fx> itopk 32) 32 itopk) itopk n-nodes (list entry)))
+
+  ;; Draw loop of graph-seed-ids: draw s of n-extra while fewer than itopk nodes are held.
+  (def- graph-seed-loop ((q i64) (seed any) (s i64) (n-extra i64) (itopk i64) (n-nodes i64) (acc (list i64))) -> (list i64)
+    (if (or (fx>= s n-extra) (fx>= (length acc) itopk)) (reverse acc)
+      (let* ((h (mix64 (num/u64-from-fixnum (fx+ (fx* q 131) s)) seed)) (id (fxand (num/u64-lo h) (fx- n-nodes 1))))
+        (graph-seed-loop q seed (fx+ s 1) n-extra itopk n-nodes (if (has-id? id acc) acc (cons id acc)))))))

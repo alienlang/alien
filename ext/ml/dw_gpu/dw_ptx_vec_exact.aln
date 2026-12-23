@@ -1,0 +1,585 @@
+;;; ext/ml/dw_gpu/dw_ptx_vec_exact.aln -- Pure-Alien GIR -> PTX exact vector search kernels for AlienDW-GPU.
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits the split-N exact scorer, tournament
+;;; merge, FP32 rerank, and empty-fill kernels that replace dw_vec_exact.cuh, plus the shared scoring and
+;;; top-K helpers reused by dw_ptx_vec_ivf_graph.aln (IVF-PQ and graph search).
+
+(module dw_ptx_vec_exact
+  (import ptx_emit_cabi :as p)
+  (import dw_ptx_common :as c)
+  (export vx-u vx-v vx-v6 vx-vf vx-vd vx-vb vx-add vx-sub vx-mul vx-shl vx-shr vx-band vx-bor
+          vx-cu vx-land vx-lor vx-w vx-mulw vx-at vx-at6 vx-gl vx-sl vx-cand-at vx-cand-id
+          vx-put-cand vx-put-gcand vx-null vx-nan vx-score-fp32 vx-score-quant vx-ld-gcand
+          vx-better-stmts vx-guard-ptr
+          vec-exact-kernels)
+
+  ;; u32 literal shorthand.
+  (def vx-u ((n i64)) -> (list any) (c/c-u32 n))
+  ;; u32 variable shorthand.
+  (def vx-v ((s str)) -> (list any) (c/c-v32 s))
+  ;; u64 variable shorthand.
+  (def vx-v6 ((s str)) -> (list any) (c/c-v64 s))
+  ;; f32 variable shorthand.
+  (def vx-vf ((s str)) -> (list any) (c/c-vf32 s))
+  ;; f64 variable shorthand.
+  (def vx-vd ((s str)) -> (list any) (c/c-vf64 s))
+  ;; bool variable shorthand.
+  (def vx-vb ((s str)) -> (list any) (c/c-vb s))
+  ;; u32 add.
+  (def vx-add ((a any) (b any)) -> (list any) (p/c-binop 'u32 'add a b))
+  ;; u32 sub.
+  (def vx-sub ((a any) (b any)) -> (list any) (p/c-binop 'u32 'sub a b))
+  ;; u32 mul.lo.
+  (def vx-mul ((a any) (b any)) -> (list any) (p/c-binop 'u32 'mul a b))
+  ;; u32 shift left by constant.
+  (def vx-shl ((a any) (n i64)) -> (list any) (p/c-binop 'u32 'shl a (c/c-u32 n)))
+  ;; u32 shift right by constant.
+  (def vx-shr ((a any) (n i64)) -> (list any) (p/c-binop 'u32 'shr a (c/c-u32 n)))
+  ;; u32 bitwise and.
+  (def vx-band ((a any) (b any)) -> (list any) (p/c-binop 'u32 'bit-and a b))
+  ;; u32 bitwise or.
+  (def vx-bor ((a any) (b any)) -> (list any) (p/c-binop 'u32 'bit-or a b))
+  ;; u32 comparison (eq, ne, lt, le, gt, ge).
+  (def vx-cu ((op sym) (a any) (b any)) -> (list any) (p/c-cmp op 'u32 a b))
+  ;; Predicate and.
+  (def vx-land ((a any) (b any)) -> (list any) (p/c-binop 'bool 'bit-and a b))
+  ;; Predicate or.
+  (def vx-lor ((a any) (b any)) -> (list any) (p/c-binop 'bool 'bit-or a b))
+  ;; Zero-extends u32 to u64.
+  (def vx-w ((e any)) -> (list any) (p/c-cast 'u64 'u32 e))
+  ;; Widening u32 x u32 -> u64 multiply.
+  (def vx-mulw ((a any) (b any)) -> (list any) (p/c-mul-wide 'u64 'u32 a b))
+  ;; Pointer + u32 index * elem-bytes.
+  (def vx-at ((base any) (idx any) (eb i64)) -> any (p/c-ptr-add base (p/c-idx-u64 idx eb)))
+  ;; Pointer + u64 index << log2 elem bytes.
+  (def vx-at6 ((base any) (idx any) (sh i64)) -> any (p/c-ptr-add base (p/c-binop 'u64 'shl idx (c/c-u32 sh))))
+  ;; Global load shorthand.
+  (def vx-gl ((ty sym) (addr any)) -> (list any) (p/c-ld ty 'global addr))
+  ;; Shared load shorthand.
+  (def vx-sl ((ty sym) (addr any)) -> (list any) (p/c-ld ty 'shared addr))
+  ;; Shared address of DwCand element idx of array name (8 B per entry).
+  (def vx-cand-at ((name str) (idx any)) -> (list any) (vx-add (p/c-smem-base name) (vx-shl idx 3)))
+  ;; Shared id field address of a DwCand at addr.
+  (def vx-cand-id ((addr any)) -> (list any) (vx-add addr (vx-u 4)))
+  ;; Stores (score, id) into the shared DwCand at addr.
+  (def vx-put-cand ((addr any) (sc any) (id any)) -> (list any)
+    (p/c-seq (list (p/c-st 'shared 'f32 addr sc) (p/c-st 'shared 'u32 (vx-add addr (vx-u 4)) id))))
+  ;; Stores (score, id) into the global DwCand at u64 address addr.
+  (def vx-put-gcand ((addr any) (sc any) (id any)) -> (list any)
+    (p/c-seq (list (p/c-st 'global 'f32 addr sc) (p/c-st 'global 'u32 (p/c-ptr-add addr (c/c-u64 4)) id))))
+  ;; Declares f32 var dsc and u32 var did loaded from the global DwCand at u64 address addr.
+  (def vx-ld-gcand ((dsc str) (did str) (addr any)) -> (list any)
+    (p/c-seq (list (p/c-let dsc 'f32 (vx-gl 'f32 addr))
+                   (p/c-let did 'u32 (vx-gl 'u32 (p/c-ptr-add addr (c/c-u64 4)))))))
+  ;; DW_NULL_ROW literal.
+  (def vx-null () -> (list any) (c/c-u32 4294967295))
+  ;; Canonical quiet f32 NaN.
+  (def vx-nan () -> (list any) (p/c-bitcast 'f32 'u32 (c/c-u32 2143289344)))
+  ;; Evaluates dw_cand_better into bool var dst (wrapper keeping argument order explicit).
+  (def vx-better-stmts ((dst str) (sa any) (ida any) (sb any) (idb any) (metric any)) -> (list any)
+    (p/c-seq (c/c-cand-better-stmts dst sa ida sb idb metric)))
+  ;; Returns a statement that skips a store when pointer var pname is null: emits body only if pname != 0.
+  (def vx-guard-ptr ((pname str) (body (list any))) -> (list any)
+    (p/c-if (p/c-cmp 'ne 'u64 (c/c-v64 pname) (c/c-u64 0)) body nil))
+
+  ;; Canonical 32-lane strided fmaf + warp tree FP32 scorer writing f32 var dst (dw_score_fp32_canonical).
+  (def vx-score-fp32 ((dst str) (qrow any) (brow any) (nq any) (nx any) (dim any) (dpad any)
+                      (metric any) (prenorm any) (lane any)) -> (list any)
+    (let ((ld-q (vx-gl 'f32 (vx-at qrow (vx-v "__sf_i") 4)))
+          (ld-b (vx-gl 'f32 (vx-at brow (vx-v "__sf_i") 4)))
+          (in-dim (vx-cu 'lt (vx-v "__sf_i") dim)))
+      (list
+        (p/c-let "__sf_acc" 'f32 (c/c-f32 0.0))
+        (p/c-if (vx-cu 'eq metric (vx-u 0))
+          (append
+            (list
+              (p/c-for "__sf_i" 'u32 lane dpad (vx-u 32)
+                (list
+                  (p/c-let "__sf_d" 'f32 (c/c-f32 0.0))
+                  (p/c-if in-dim (list (p/c-set "__sf_d" 'f32 (p/c-binop 'f32 'sub ld-q ld-b))) nil)
+                  (p/c-set "__sf_acc" 'f32 (p/c-fma 'f32 (vx-vf "__sf_d") (vx-vf "__sf_d") (vx-vf "__sf_acc"))))))
+            (append
+              (c/c-warp-sum-f32-stmts "__sf_acc")
+              (list (p/c-set dst 'f32 (p/c-select 'f32 (p/c-cmp-u 'nan 'f32 (vx-vf "__sf_acc") (vx-vf "__sf_acc"))
+                                        (vx-nan) (vx-vf "__sf_acc"))))))
+          (append
+            (list
+              (p/c-for "__sf_i" 'u32 lane dpad (vx-u 32)
+                (list
+                  (p/c-let "__sf_qv" 'f32 (c/c-f32 0.0))
+                  (p/c-let "__sf_xv" 'f32 (c/c-f32 0.0))
+                  (p/c-if in-dim (list (p/c-set "__sf_qv" 'f32 ld-q) (p/c-set "__sf_xv" 'f32 ld-b)) nil)
+                  (p/c-set "__sf_acc" 'f32 (p/c-fma 'f32 (vx-vf "__sf_qv") (vx-vf "__sf_xv") (vx-vf "__sf_acc"))))))
+            (append
+              (c/c-warp-sum-f32-stmts "__sf_acc")
+              (list
+                (p/c-let "__sf_res" 'f32 (vx-vf "__sf_acc"))
+                (p/c-if (vx-land (vx-cu 'eq metric (vx-u 2)) (vx-cu 'eq prenorm (vx-u 0)))
+                  (list
+                    (p/c-let "__sf_den" 'f32 (p/c-binop 'f32 'max (p/c-binop 'f32 'mul nq nx) (c/c-f32 1e-12)))
+                    (p/c-set "__sf_res" 'f32 (p/c-binop 'f32 'div (vx-vf "__sf_acc") (vx-vf "__sf_den"))))
+                  nil)
+                (p/c-set dst 'f32 (p/c-select 'f32 (p/c-cmp-u 'nan 'f32 (vx-vf "__sf_res") (vx-vf "__sf_res"))
+                                    (vx-nan) (vx-vf "__sf_res"))))))))))
+
+  ;; Warp-sums u32-held i32 variable vname via 5 shfl.down steps (wrapping add).
+  (def- warp-sum-i32-stmts ((vname str)) -> (list any)
+    (let ((step (lambda (off)
+                  (p/c-set vname 'u32
+                    (p/c-binop 'u32 'add (vx-v vname)
+                      (p/c-shfl 'u32 'down (vx-v vname) (c/c-u32 off) (c/c-u32 31) (c/c-u32 4294967295)))))))
+      (list (step 16) (step 8) (step 4) (step 2) (step 1))))
+
+  ;; Computes raw (unscaled) dot product into f64 var __sq_raw for I8 (int32 dp) or float dtypes.
+  (def- quant-raw-dot-stmts ((qv any) (bv any) (qoff any) (boff any) (dim any) (dt any) (lane any)) -> (list any)
+    (list
+      (p/c-let "__sq_raw" 'f64 (c/c-f64 0.0))
+      (p/c-if (vx-cu 'eq dt (vx-u 9))
+        (append
+          (list
+            (p/c-let "__sq_ia" 'u32 (vx-u 0))
+            (p/c-for "__sq_i" 'u32 lane dim (vx-u 32)
+              (list
+                (p/c-let "__sq_q8" 's8 (p/c-ld 's8 'global (p/c-ptr-add qv (p/c-binop 'u64 'add qoff (vx-w (vx-v "__sq_i"))))))
+                (p/c-let "__sq_x8" 's8 (p/c-ld 's8 'global (p/c-ptr-add bv (p/c-binop 'u64 'add boff (vx-w (vx-v "__sq_i"))))))
+                (p/c-let "__sq_pr" 'i32
+                  (p/c-binop 'i32 'mul (p/c-cast 'i32 's8 (p/c-var 's8 "__sq_q8")) (p/c-cast 'i32 's8 (p/c-var 's8 "__sq_x8"))))
+                (p/c-set "__sq_ia" 'u32 (p/c-binop 'u32 'add (vx-v "__sq_ia") (p/c-bitcast 'u32 'i32 (p/c-var 'i32 "__sq_pr")))))))
+          (append
+            (warp-sum-i32-stmts "__sq_ia")
+            (list (p/c-set "__sq_raw" 'f64 (p/c-cast 'f64 'i32 (p/c-bitcast 'i32 'u32 (vx-v "__sq_ia")))))))
+        (append
+          (list
+            (p/c-let "__sq_fa" 'f32 (c/c-f32 0.0))
+            (p/c-for "__sq_i" 'u32 lane dim (vx-u 32)
+              (append
+                (c/c-load-vec-f32-stmts "__sq_qe" qv (p/c-binop 'u64 'add qoff (vx-w (vx-v "__sq_i"))) dt)
+                (append
+                  (c/c-load-vec-f32-stmts "__sq_xe" bv (p/c-binop 'u64 'add boff (vx-w (vx-v "__sq_i"))) dt)
+                  (list (p/c-set "__sq_fa" 'f32 (p/c-fma 'f32 (vx-vf "__sq_qe") (vx-vf "__sq_xe") (vx-vf "__sq_fa"))))))))
+          (append
+            (c/c-warp-sum-f32-stmts "__sq_fa")
+            (list (p/c-set "__sq_raw" 'f64 (p/c-cast 'f64 'f32 (vx-vf "__sq_fa")))))))))
+
+  ;; L2 fp64 direct-difference fallback accumulation into f64 var __sq_dd (warp-summed).
+  (def- quant-l2-fallback-stmts ((qv any) (bv any) (qoff any) (boff any) (scq any) (scx any) (dim any) (dt any) (lane any)) -> (list any)
+    (append
+      (list
+        (p/c-let "__sq_ex" 'f64 (c/c-f64 0.0))
+        (p/c-for "__sq_j" 'u32 lane dim (vx-u 32)
+          (append
+            (c/c-load-vec-f32-stmts "__sq_fq" qv (p/c-binop 'u64 'add qoff (vx-w (vx-v "__sq_j"))) dt)
+            (append
+              (c/c-load-vec-f32-stmts "__sq_fx" bv (p/c-binop 'u64 'add boff (vx-w (vx-v "__sq_j"))) dt)
+              (list
+                (p/c-let "__sq_qd" 'f64 (p/c-binop 'f64 'mul (p/c-cast 'f64 'f32 scq) (p/c-cast 'f64 'f32 (vx-vf "__sq_fq"))))
+                (p/c-let "__sq_xd" 'f64 (p/c-binop 'f64 'mul (p/c-cast 'f64 'f32 scx) (p/c-cast 'f64 'f32 (vx-vf "__sq_fx"))))
+                (p/c-let "__sq_df" 'f64 (p/c-binop 'f64 'sub (vx-vd "__sq_qd") (vx-vd "__sq_xd")))
+                (p/c-set "__sq_ex" 'f64 (p/c-binop 'f64 'add (vx-vd "__sq_ex")
+                                          (p/c-binop 'f64 'mul (vx-vd "__sq_df") (vx-vd "__sq_df"))))))))
+        (p/c-set "__sq_dd" 'f64 (vx-vd "__sq_ex")))
+      (c/c-warp-sum-f64-stmts "__sq_dd")))
+
+  ;; L2 epsilon term (f64) for the tile-aware fallback test, per vector dtype.
+  (def- quant-eps-expr ((dim any) (dt any)) -> (list any)
+    (let ((dimd (p/c-cast 'f64 'u32 dim))
+          (fe (c/c-f64 1.1920928955078125e-07)))
+      (p/c-select 'f64 (vx-cu 'eq dt (vx-u 9))
+        (p/c-binop 'f64 'mul (p/c-binop 'f64 'mul (c/c-f64 8.0) dimd) (c/c-f64 2.220446049250313e-16))
+        (p/c-select 'f64 (vx-cu 'eq dt (vx-u 11))
+          (p/c-binop 'f64 'mul (c/c-f64 2.0)
+            (p/c-binop 'f64 'add
+              (p/c-binop 'f64 'mul (p/c-cast 'f64 'u32 (p/c-binop 'u32 'min dim (vx-u 128))) (c/c-f64 0.0001220703125))
+              (p/c-binop 'f64 'mul
+                (p/c-cast 'f64 'u32 (vx-add (vx-shr (vx-add dim (vx-u 127)) 7) (vx-u 6))) fe)))
+          (p/c-binop 'f64 'mul (p/c-binop 'f64 'mul (c/c-f64 2.0) dimd) fe)))))
+
+  ;; Range- and cancellation-safe quantized scorer writing f32 var dst (dw_score_quant_safe).
+  (def vx-score-quant ((dst str) (qv any) (bv any) (qoff any) (boff any) (scq any) (scx any) (nq any) (nx any)
+                       (n2q any) (n2x any) (dim any) (dt any) (metric any) (prenorm any) (lane any) (fbc any)) -> (list any)
+    (append
+      (quant-raw-dot-stmts qv bv qoff boff dim dt lane)
+      (list
+        (p/c-let "__sq_dot" 'f64
+          (p/c-binop 'f64 'mul (p/c-binop 'f64 'mul (p/c-cast 'f64 'f32 scq) (p/c-cast 'f64 'f32 scx)) (vx-vd "__sq_raw")))
+        (p/c-if (vx-cu 'eq metric (vx-u 1))
+          (list (p/c-set dst 'f32 (p/c-cast 'f32 'f64 (vx-vd "__sq_dot"))))
+          (list
+            (p/c-if (vx-cu 'eq metric (vx-u 2))
+              (list
+                (p/c-if (vx-cu 'ne prenorm (vx-u 0))
+                  (list (p/c-set dst 'f32 (p/c-cast 'f32 'f64 (vx-vd "__sq_dot"))))
+                  (list
+                    (p/c-if (vx-lor (p/c-cmp 'eq 'f32 nq (c/c-f32 0.0)) (p/c-cmp 'eq 'f32 nx (c/c-f32 0.0)))
+                      (list (p/c-set dst 'f32 (c/c-f32 0.0)))
+                      (list (p/c-set dst 'f32
+                              (p/c-cast 'f32 'f64
+                                (p/c-binop 'f64 'div (vx-vd "__sq_dot")
+                                  (p/c-binop 'f64 'mul (p/c-cast 'f64 'f32 nq) (p/c-cast 'f64 'f32 nx))))))))))
+              (append
+                (list
+                  (p/c-let "__sq_dd" 'f64
+                    (p/c-binop 'f64 'sub (p/c-binop 'f64 'add n2q n2x) (p/c-binop 'f64 'mul (c/c-f64 2.0) (vx-vd "__sq_dot"))))
+                  (p/c-let "__sq_fb" 'u32
+                    (p/c-shfl 'u32 'idx
+                      (p/c-select 'u32 (p/c-cmp 'lt 'f64 (vx-vd "__sq_dd")
+                                         (p/c-binop 'f64 'mul (quant-eps-expr dim dt) (p/c-binop 'f64 'add n2q n2x)))
+                        (vx-u 1) (vx-u 0))
+                      (vx-u 0) (vx-u 31) (c/c-u32 4294967295)))
+                  (p/c-if (vx-cu 'ne (vx-v "__sq_fb") (vx-u 0))
+                    (append
+                      (list
+                        (p/c-if (vx-land (vx-cu 'eq lane (vx-u 0)) (p/c-cmp 'ne 'u64 fbc (c/c-u64 0)))
+                          (list (p/c-red 'add 'u64 fbc (c/c-u64 1))) nil))
+                      (quant-l2-fallback-stmts qv bv qoff boff scq scx dim dt lane))
+                    nil))
+                (list
+                  (p/c-let "__sq_df32" 'f32 (p/c-cast 'f32 'f64 (vx-vd "__sq_dd")))
+                  (p/c-set dst 'f32
+                    (p/c-select 'f32 (p/c-cmp-u 'nan 'f64 (vx-vd "__sq_dd") (vx-vd "__sq_dd")) (vx-nan)
+                      (p/c-select 'f32 (p/c-cmp 'le 'f64 (vx-vd "__sq_dd") (c/c-f64 0.0)) (c/c-f32 0.0)
+                        (p/c-select 'f32 (p/c-cmp 'lt 'f32 (vx-vf "__sq_df32") (p/c-bitcast 'f32 'u32 (vx-u 1)))
+                          (p/c-bitcast 'f32 'u32 (vx-u 1)) (vx-vf "__sq_df32")))))))))))))
+
+  ;; Kernel: dw_vec_exact_splitn_kernel (grid.x = Q, grid.y = split_n, 256 threads; 8 warps score the database).
+  (def- k-vec-exact-splitn () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_vec_exact_splitn_kernel"
+      (list (p/cparam-ptr "q_vecs") (p/cparam-ptr "q_norm") (p/cparam-ptr "q_scale") (p/cparam-ptr "q_norm2")
+            (p/cparam-ptr "b_vecs") (p/cparam-ptr "b_norm") (p/cparam-ptr "b_scale") (p/cparam-ptr "b_norm2")
+            (p/cparam-scalar "n_vecs" 'u32) (p/cparam-scalar "q_cnt" 'u32) (p/cparam-scalar "dim" 'u32)
+            (p/cparam-scalar "d_pad" 'u32) (p/cparam-scalar "k_eff" 'u32) (p/cparam-scalar "vec_dtype" 'u32)
+            (p/cparam-scalar "metric" 'u32) (p/cparam-scalar "prenorm" 'u32) (p/cparam-scalar "split_n" 'u32)
+            (p/cparam-ptr "partials") (p/cparam-ptr "fb_cnt") (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil
+      (list (p/csmem-static "s_topk" 8 2048) (p/csmem-static "s_warp_cand" 8 64))
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "q" 'u32 (p/c-coord 'bid-x))
+        (p/c-let "sp" 'u32 (p/c-coord 'bid-y))
+        (p/c-if (vx-lor (vx-cu 'ge (vx-v "q") (vx-v "q_cnt")) (vx-cu 'ge (vx-v "sp") (vx-v "split_n")))
+          (list (p/c-return)) nil)
+        (p/c-let "warp" 'u32 (vx-shr (vx-v "tid") 5))
+        (p/c-let "lane" 'u32 (vx-band (vx-v "tid") (vx-u 31)))
+        (p/c-let "worst" 'f32 (c/c-worst-score-expr (vx-v "metric")))
+        (p/c-if (vx-cu 'lt (vx-v "tid") (vx-v "k_eff"))
+          (list (vx-put-cand (vx-cand-at "s_topk" (vx-v "tid")) (vx-vf "worst") (vx-null))) nil)
+        (p/c-sync 0)
+        (p/c-let "chunk" 'u32 (p/c-binop 'u32 'div (vx-sub (vx-add (vx-v "n_vecs") (vx-v "split_n")) (vx-u 1)) (vx-v "split_n")))
+        (p/c-let "db_lo" 'u32 (vx-mul (vx-v "sp") (vx-v "chunk")))
+        (p/c-let "db_hi" 'u32 (p/c-binop 'u32 'min (vx-add (vx-v "db_lo") (vx-v "chunk")) (vx-v "n_vecs")))
+        (p/c-let "q_off" 'u64 (vx-mulw (vx-v "q") (vx-v "d_pad")))
+        (p/c-let "nq" 'f32 (vx-gl 'f32 (vx-at (vx-v6 "q_norm") (vx-v "q") 4)))
+        (p/c-let "sq" 'f32 (vx-gl 'f32 (vx-at (vx-v6 "q_scale") (vx-v "q") 4)))
+        (p/c-let "n2q" 'f64 (vx-gl 'f64 (vx-at (vx-v6 "q_norm2") (vx-v "q") 8)))
+        (p/c-for "base" 'u32 (vx-v "db_lo") (vx-v "db_hi") (vx-u 8)
+          (list
+            (p/c-let "db" 'u32 (vx-add (vx-v "base") (vx-v "warp")))
+            (p/c-let "sc" 'f32 (vx-vf "worst"))
+            (p/c-let "cid" 'u32 (vx-null))
+            (p/c-if (vx-cu 'lt (vx-v "db") (vx-v "db_hi"))
+              (list
+                (p/c-let "b_off" 'u64 (vx-mulw (vx-v "db") (vx-v "d_pad")))
+                (p/c-let "nx" 'f32 (vx-gl 'f32 (vx-at (vx-v6 "b_norm") (vx-v "db") 4)))
+                (p/c-if (vx-cu 'eq (vx-v "vec_dtype") (vx-u 5))
+                  (vx-score-fp32 "sc" (vx-at6 (vx-v6 "q_vecs") (vx-v6 "q_off") 2) (vx-at6 (vx-v6 "b_vecs") (vx-v6 "b_off") 2)
+                                 (vx-vf "nq") (vx-vf "nx") (vx-v "dim") (vx-v "d_pad") (vx-v "metric") (vx-v "prenorm") (vx-v "lane"))
+                  (list
+                    (p/c-let "sx" 'f32 (vx-gl 'f32 (vx-at (vx-v6 "b_scale") (vx-v "db") 4)))
+                    (p/c-let "n2x" 'f64 (vx-gl 'f64 (vx-at (vx-v6 "b_norm2") (vx-v "db") 8)))
+                    (p/c-seq
+                      (vx-score-quant "sc" (vx-v6 "q_vecs") (vx-v6 "b_vecs") (vx-v6 "q_off") (vx-v6 "b_off")
+                                      (vx-vf "sq") (vx-vf "sx") (vx-vf "nq") (vx-vf "nx") (vx-vd "n2q") (vx-vd "n2x")
+                                      (vx-v "dim") (vx-v "vec_dtype") (vx-v "metric") (vx-v "prenorm") (vx-v "lane")
+                                      (vx-v6 "fb_cnt")))))
+                (p/c-set "cid" 'u32 (vx-v "db")))
+              nil)
+            (p/c-if (vx-cu 'eq (vx-v "lane") (vx-u 0))
+              (list (vx-put-cand (vx-cand-at "s_warp_cand" (vx-v "warp")) (vx-vf "sc") (vx-v "cid"))) nil)
+            (p/c-sync 0)
+            (p/c-if (vx-cu 'eq (vx-v "tid") (vx-u 0))
+              (list
+                (p/c-for "w" 'u32 (vx-u 0) (vx-u 8) (vx-u 1)
+                  (list
+                    (p/c-let "wa" 'u32 (vx-cand-at "s_warp_cand" (vx-v "w")))
+                    (p/c-let "wid" 'u32 (vx-sl 'u32 (vx-cand-id (vx-v "wa"))))
+                    (p/c-if (vx-cu 'ne (vx-v "wid") (vx-null))
+                      (list
+                        (p/c-let "wsc" 'f32 (vx-sl 'f32 (vx-v "wa")))
+                        (p/c-seq (c/c-topk-insert-smem-stmts (p/c-smem-base "s_topk") (vx-v "k_eff") (vx-vf "wsc") (vx-v "wid") (vx-v "metric"))))
+                      nil))))
+              nil)
+            (p/c-sync 0)))
+        (p/c-if (vx-cu 'eq (vx-v "tid") (vx-u 0))
+          (list (p/c-seq (c/c-topk-finish-smem-stmts (p/c-smem-base "s_topk") (vx-v "k_eff") (vx-v "metric")))) nil)
+        (p/c-sync 0)
+        (p/c-if (vx-cu 'lt (vx-v "tid") (vx-v "k_eff"))
+          (list
+            (p/c-let "dst" 'u64
+              (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (vx-w (vx-v "q")) (vx-w (vx-v "split_n"))) (vx-w (vx-v "sp")))
+                                     (vx-w (vx-v "k_eff"))) (vx-w (vx-v "tid"))))
+            (p/c-let "ta" 'u32 (vx-cand-at "s_topk" (vx-v "tid")))
+            (vx-put-gcand (vx-at6 (vx-v6 "partials") (vx-v6 "dst") 3) (vx-sl 'f32 (vx-v "ta")) (vx-sl 'u32 (vx-cand-id (vx-v "ta")))))
+          nil))))
+
+  ;; Kernel: dw_vec_fill_empty_kernel (device-side empty-dataset fill, 1 thread per output slot).
+  (def- k-vec-fill-empty () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_vec_fill_empty_kernel"
+      (list (p/cparam-ptr "out_dists") (p/cparam-ptr "out_ids") (p/cparam-scalar "qk" 'u64)
+            (p/cparam-scalar "worst" 'f32) (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil nil
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "i" 'u64 (p/c-binop 'u64 'add (vx-mulw (p/c-coord 'bid-x) (p/c-coord 'bdim-x)) (vx-w (p/c-coord 'tid-x))))
+        (p/c-if (p/c-cmp 'ge 'u64 (vx-v6 "i") (vx-v6 "qk")) (list (p/c-return)) nil)
+        (p/c-st 'global 'f32 (vx-at6 (vx-v6 "out_dists") (vx-v6 "i") 2) (vx-vf "worst"))
+        (p/c-st 'global 'u32 (vx-at6 (vx-v6 "out_ids") (vx-v6 "i") 2) (vx-null)))))
+
+  ;; Emits one tournament-tree node combine for node index idx-e (u32 expr) over shared s_tree / s_grp.
+  (def- merge-combine-stmts ((idx-e any)) -> (list any)
+    (list
+      (p/c-let "mc_l" 'u32 (vx-shl idx-e 1))
+      (p/c-let "mc_r" 'u32 (vx-bor (vx-v "mc_l") (vx-u 1)))
+      (p/c-let "mc_la" 'u32 (vx-cand-at "s_tree" (vx-v "mc_l")))
+      (p/c-let "mc_ra" 'u32 (vx-cand-at "s_tree" (vx-v "mc_r")))
+      (p/c-let "mc_gl" 'u32 (vx-sl 'u32 (vx-add (p/c-smem-base "s_grp") (vx-shl (vx-v "mc_l") 2))))
+      (p/c-let "mc_gr" 'u32 (vx-sl 'u32 (vx-add (p/c-smem-base "s_grp") (vx-shl (vx-v "mc_r") 2))))
+      (p/c-let "mc_ls" 'f32 (vx-sl 'f32 (vx-v "mc_la")))
+      (p/c-let "mc_li" 'u32 (vx-sl 'u32 (vx-cand-id (vx-v "mc_la"))))
+      (p/c-let "mc_rs" 'f32 (vx-sl 'f32 (vx-v "mc_ra")))
+      (p/c-let "mc_ri" 'u32 (vx-sl 'u32 (vx-cand-id (vx-v "mc_ra"))))
+      (vx-better-stmts "mc_bt" (vx-vf "mc_rs") (vx-v "mc_ri") (vx-vf "mc_ls") (vx-v "mc_li") (vx-v "metric"))
+      (p/c-let "mc_win" 'bool
+        (vx-land (vx-cu 'ne (vx-v "mc_gr") (vx-null))
+                 (vx-lor (vx-cu 'eq (vx-v "mc_gl") (vx-null)) (vx-vb "mc_bt"))))
+      (vx-put-cand (vx-cand-at "s_tree" idx-e)
+                   (p/c-select 'f32 (vx-vb "mc_win") (vx-vf "mc_rs") (vx-vf "mc_ls"))
+                   (p/c-select 'u32 (vx-vb "mc_win") (vx-v "mc_ri") (vx-v "mc_li")))
+      (p/c-st 'shared 'u32 (vx-add (p/c-smem-base "s_grp") (vx-shl idx-e 2))
+        (p/c-select 'u32 (vx-vb "mc_win") (vx-v "mc_gr") (vx-v "mc_gl")))))
+
+  ;; Stores a merged candidate (score f32 var sc-v, id u32 var id-v) to the requested optional outputs at u64 dst var.
+  (def- merge-emit-stmts ((sc-v any) (id-v any)) -> (list any)
+    (list
+      (vx-guard-ptr "out_cands_opt" (list (vx-put-gcand (vx-at6 (vx-v6 "out_cands_opt") (vx-v6 "dst") 3) sc-v id-v)))
+      (vx-guard-ptr "out_dists_opt" (list (p/c-st 'global 'f32 (vx-at6 (vx-v6 "out_dists_opt") (vx-v6 "dst") 2) sc-v)))
+      (vx-guard-ptr "out_ids_opt" (list (p/c-st 'global 'u32 (vx-at6 (vx-v6 "out_ids_opt") (vx-v6 "dst") 2) id-v)))))
+
+  ;; Trivial ng <= 1 merge path: cooperative copy (or worst fill) of the single group's first k_out entries.
+  (def- merge-single-group-stmts () -> (list any)
+    (list
+      (p/c-if (vx-cu 'lt (vx-v "tid") (vx-v "k_out"))
+        (append
+          (list
+            (p/c-let "sc" 'f32 (vx-vf "worst"))
+            (p/c-let "cid" 'u32 (vx-null))
+            (p/c-if (vx-land (vx-cu 'eq (vx-v "ng") (vx-u 1)) (vx-cu 'lt (vx-v "tid") (vx-v "k_in")))
+              (list
+                (p/c-let "ga" 'u64 (vx-at6 (vx-v6 "partials") (p/c-binop 'u64 'add (vx-v6 "base") (vx-w (vx-v "tid"))) 3))
+                (p/c-set "sc" 'f32 (vx-gl 'f32 (vx-v6 "ga")))
+                (p/c-set "cid" 'u32 (vx-gl 'u32 (p/c-ptr-add (vx-v6 "ga") (c/c-u64 4)))))
+              nil)
+            (p/c-let "dst" 'u64 (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (vx-w (vx-v "q")) (vx-w (vx-v "k_out"))) (vx-w (vx-v "tid")))))
+          (merge-emit-stmts (vx-vf "sc") (vx-v "cid")))
+        nil)
+      (p/c-return)))
+
+  ;; Serial tid-0 extraction of k_out winners from the tournament tree with leaf refill from partials.
+  (def- merge-extract-stmts () -> (list any)
+    (list
+      (p/c-let "rank" 'u32 (vx-u 0))
+      (p/c-let "go" 'bool (p/c-lit 'bool t))
+      (p/c-while (vx-land (vx-vb "go") (vx-cu 'lt (vx-v "rank") (vx-v "k_out")))
+        (list
+          (p/c-let "bg" 'u32 (vx-sl 'u32 (vx-add (p/c-smem-base "s_grp") (vx-u 4))))
+          (p/c-if (vx-cu 'eq (vx-v "bg") (vx-null))
+            (list (p/c-set "go" 'bool (p/c-lit 'bool nil)))
+            (list
+              (p/c-let "ra" 'u32 (vx-cand-at "s_tree" (vx-u 1)))
+              (vx-put-cand (vx-cand-at "s_top" (vx-v "rank")) (vx-sl 'f32 (vx-v "ra")) (vx-sl 'u32 (vx-cand-id (vx-v "ra"))))
+              (p/c-let "pa" 'u32 (vx-add (p/c-smem-base "s_ptr") (vx-shl (vx-v "bg") 2)))
+              (p/c-let "np" 'u32 (vx-add (vx-sl 'u32 (vx-v "pa")) (vx-u 1)))
+              (p/c-st 'shared 'u32 (vx-v "pa") (vx-v "np"))
+              (p/c-let "nsc" 'f32 (vx-vf "worst"))
+              (p/c-let "nid" 'u32 (vx-null))
+              (p/c-let "ngr" 'u32 (vx-null))
+              (p/c-if (vx-cu 'lt (vx-v "np") (vx-v "k_in"))
+                (list
+                  (p/c-let "na" 'u64 (vx-at6 (vx-v6 "partials")
+                                       (p/c-binop 'u64 'add (p/c-binop 'u64 'add (vx-v6 "base") (p/c-binop 'u64 'mul (vx-w (vx-v "bg")) (vx-v6 "stride_g"))) (vx-w (vx-v "np"))) 3))
+                  (p/c-set "nsc" 'f32 (vx-gl 'f32 (vx-v6 "na")))
+                  (p/c-set "nid" 'u32 (vx-gl 'u32 (p/c-ptr-add (vx-v6 "na") (c/c-u64 4))))
+                  (p/c-if (vx-cu 'ne (vx-v "nid") (vx-null)) (list (p/c-set "ngr" 'u32 (vx-v "bg"))) nil))
+                nil)
+              (p/c-let "node" 'u32 (vx-add (vx-v "P") (vx-v "bg")))
+              (vx-put-cand (vx-cand-at "s_tree" (vx-v "node")) (vx-vf "nsc") (vx-v "nid"))
+              (p/c-st 'shared 'u32 (vx-add (p/c-smem-base "s_grp") (vx-shl (vx-v "node") 2)) (vx-v "ngr"))
+              (p/c-set "node" 'u32 (vx-shr (vx-v "node") 1))
+              (p/c-while (vx-cu 'ge (vx-v "node") (vx-u 1))
+                (append (merge-combine-stmts (vx-v "node"))
+                        (list (p/c-set "node" 'u32 (vx-shr (vx-v "node") 1)))))
+              (p/c-set "rank" 'u32 (vx-add (vx-v "rank") (vx-u 1)))))))))
+
+  ;; Kernel: dw_vec_merge_partials_kernel (CTA-per-query tournament merge of n_groups sorted partial lists).
+  (def- k-vec-merge-partials () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_vec_merge_partials_kernel"
+      (list (p/cparam-ptr "partials") (p/cparam-scalar "q_cnt" 'u32) (p/cparam-scalar "n_groups" 'u32)
+            (p/cparam-scalar "k_in" 'u32) (p/cparam-scalar "k_out" 'u32) (p/cparam-scalar "metric" 'u32)
+            (p/cparam-ptr "out_cands_opt") (p/cparam-ptr "out_dists_opt") (p/cparam-ptr "out_ids_opt")
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil
+      (list (p/csmem-static "s_ptr" 4 2048) (p/csmem-static "s_tree" 8 8192)
+            (p/csmem-static "s_grp" 4 4096) (p/csmem-static "s_top" 8 2048))
+      (append
+        (list
+          (c/c-early-exit "early_exit_warmup")
+          (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+          (p/c-let "q" 'u32 (p/c-coord 'bid-x))
+          (p/c-if (vx-cu 'ge (vx-v "q") (vx-v "q_cnt")) (list (p/c-return)) nil)
+          (p/c-let "worst" 'f32 (c/c-worst-score-expr (vx-v "metric")))
+          (p/c-let "ng" 'u32 (p/c-binop 'u32 'min (vx-v "n_groups") (vx-u 512)))
+          (p/c-let "stride_g" 'u64 (vx-w (vx-v "k_in")))
+          (p/c-let "base" 'u64 (p/c-binop 'u64 'mul (p/c-binop 'u64 'mul (vx-w (vx-v "q")) (vx-w (vx-v "n_groups"))) (vx-v6 "stride_g")))
+          (p/c-if (vx-cu 'le (vx-v "ng") (vx-u 1)) (merge-single-group-stmts) nil)
+          (p/c-let "P" 'u32 (vx-u 2))
+          (p/c-while (vx-cu 'lt (vx-v "P") (vx-v "ng")) (list (p/c-set "P" 'u32 (vx-shl (vx-v "P") 1))))
+          (p/c-if (vx-cu 'lt (vx-v "tid") (vx-v "k_out"))
+            (list (vx-put-cand (vx-cand-at "s_top" (vx-v "tid")) (vx-vf "worst") (vx-null))) nil)
+          (p/c-for "g" 'u32 (vx-v "tid") (vx-v "P") (vx-u 256)
+            (list
+              (p/c-st 'shared 'u32 (vx-add (p/c-smem-base "s_ptr") (vx-shl (vx-v "g") 2)) (vx-u 0))
+              (p/c-let "lsc" 'f32 (vx-vf "worst"))
+              (p/c-let "lid" 'u32 (vx-null))
+              (p/c-let "lgr" 'u32 (vx-null))
+              (p/c-if (vx-land (vx-cu 'lt (vx-v "g") (vx-v "ng")) (vx-cu 'gt (vx-v "k_in") (vx-u 0)))
+                (list
+                  (p/c-let "la" 'u64 (vx-at6 (vx-v6 "partials") (p/c-binop 'u64 'add (vx-v6 "base") (p/c-binop 'u64 'mul (vx-w (vx-v "g")) (vx-v6 "stride_g"))) 3))
+                  (p/c-set "lsc" 'f32 (vx-gl 'f32 (vx-v6 "la")))
+                  (p/c-set "lid" 'u32 (vx-gl 'u32 (p/c-ptr-add (vx-v6 "la") (c/c-u64 4))))
+                  (p/c-if (vx-cu 'ne (vx-v "lid") (vx-null)) (list (p/c-set "lgr" 'u32 (vx-v "g"))) nil))
+                nil)
+              (vx-put-cand (vx-cand-at "s_tree" (vx-add (vx-v "P") (vx-v "g"))) (vx-vf "lsc") (vx-v "lid"))
+              (p/c-st 'shared 'u32 (vx-add (p/c-smem-base "s_grp") (vx-shl (vx-add (vx-v "P") (vx-v "g")) 2)) (vx-v "lgr"))))
+          (p/c-sync 0)
+          (p/c-let "lvl" 'u32 (vx-shr (vx-v "P") 1))
+          (p/c-while (vx-cu 'ge (vx-v "lvl") (vx-u 1))
+            (list
+              (p/c-if (vx-cu 'lt (vx-v "tid") (vx-v "lvl"))
+                (merge-combine-stmts (vx-add (vx-v "lvl") (vx-v "tid"))) nil)
+              (p/c-sync 0)
+              (p/c-set "lvl" 'u32 (vx-shr (vx-v "lvl") 1))))
+          (p/c-if (vx-cu 'eq (vx-v "tid") (vx-u 0)) (merge-extract-stmts) nil)
+          (p/c-sync 0)
+          (p/c-if (vx-cu 'lt (vx-v "tid") (vx-v "k_out"))
+            (append
+              (list
+                (p/c-let "dst" 'u64 (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (vx-w (vx-v "q")) (vx-w (vx-v "k_out"))) (vx-w (vx-v "tid"))))
+                (p/c-let "ta" 'u32 (vx-cand-at "s_top" (vx-v "tid")))
+                (p/c-let "tsc" 'f32 (vx-sl 'f32 (vx-v "ta")))
+                (p/c-let "tid2" 'u32 (vx-sl 'u32 (vx-cand-id (vx-v "ta")))))
+              (merge-emit-stmts (vx-vf "tsc") (vx-v "tid2")))
+            nil)))))
+
+  ;; Scores candidate idx of in_r with FP32 canonical scorer into shared s_scored (warp idx % 8 owns idx).
+  (def- rerank-score-stmts () -> (list any)
+    (list
+      (p/c-let "ca" 'u64 (vx-at6 (vx-v6 "in_r")
+                           (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (vx-w (vx-v "q")) (vx-w (vx-v "r_cnt"))) (vx-w (vx-v "idx"))) 3))
+      (p/c-let "cid" 'u32 (vx-gl 'u32 (p/c-ptr-add (vx-v6 "ca") (c/c-u64 4))))
+      (p/c-if (vx-cu 'eq (vx-v "cid") (vx-null))
+        (list (p/c-if (vx-cu 'eq (vx-v "lane") (vx-u 0))
+                (list (vx-put-cand (vx-cand-at "s_scored" (vx-v "idx")) (vx-vf "worst") (vx-null))) nil))
+        (append
+          (list
+            (p/c-let "xv" 'u64 (vx-at6 (vx-v6 "b_fp32") (vx-mulw (vx-v "cid") (vx-v "d_f32")) 2))
+            (p/c-let "nx" 'f32 (c/c-f32 1.0))
+            (p/c-if (vx-land (vx-cu 'eq (vx-v "metric") (vx-u 2)) (vx-cu 'eq (vx-v "prenorm") (vx-u 0)))
+              (append
+                (list
+                  (p/c-let "nacc" 'f32 (c/c-f32 0.0))
+                  (p/c-for "ni" 'u32 (vx-v "lane") (vx-v "d_f32") (vx-u 32)
+                    (list
+                      (p/c-let "nv" 'f32 (c/c-f32 0.0))
+                      (p/c-if (vx-cu 'lt (vx-v "ni") (vx-v "dim"))
+                        (list (p/c-set "nv" 'f32 (vx-gl 'f32 (vx-at (vx-v6 "xv") (vx-v "ni") 4)))) nil)
+                      (p/c-set "nacc" 'f32 (p/c-fma 'f32 (vx-vf "nv") (vx-vf "nv") (vx-vf "nacc"))))))
+                (append (c/c-warp-sum-f32-stmts "nacc")
+                        (list (p/c-set "nx" 'f32 (p/c-math 'sqrt-rn (vx-vf "nacc"))))))
+              nil)
+            (p/c-let "sc" 'f32 (c/c-f32 0.0)))
+          (append
+            (vx-score-fp32 "sc" (vx-v6 "qv") (vx-v6 "xv") (vx-vf "nq_s") (vx-vf "nx") (vx-v "dim") (vx-v "d_f32")
+                           (vx-v "metric") (vx-v "prenorm") (vx-v "lane"))
+            (list
+              (p/c-if (vx-cu 'eq (vx-v "lane") (vx-u 0))
+                (list (vx-put-cand (vx-cand-at "s_scored" (vx-v "idx")) (vx-vf "sc") (vx-v "cid"))) nil)))))))
+
+  ;; Kernel: dw_vec_rerank_fp32_kernel (exact FP32 Top-R -> Top-K rerank, CTA per query).
+  (def- k-vec-rerank-fp32 () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_vec_rerank_fp32_kernel"
+      (list (p/cparam-ptr "q_fp32") (p/cparam-ptr "b_fp32") (p/cparam-ptr "in_r")
+            (p/cparam-scalar "q_cnt" 'u32) (p/cparam-scalar "dim" 'u32) (p/cparam-scalar "d_f32" 'u32)
+            (p/cparam-scalar "r_cnt" 'u32) (p/cparam-scalar "k_out" 'u32) (p/cparam-scalar "metric" 'u32)
+            (p/cparam-scalar "prenorm" 'u32) (p/cparam-ptr "out_dists") (p/cparam-ptr "out_ids")
+            (p/cparam-scalar "early_exit_warmup" 'i32))
+      256 nil
+      (list (p/csmem-static "s_top" 8 2048) (p/csmem-static "s_scored" 8 2048) (p/csmem-static "s_nq" 4 16))
+      (list
+        (c/c-early-exit "early_exit_warmup")
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "q" 'u32 (p/c-coord 'bid-x))
+        (p/c-let "warp" 'u32 (vx-shr (vx-v "tid") 5))
+        (p/c-let "lane" 'u32 (vx-band (vx-v "tid") (vx-u 31)))
+        (p/c-if (vx-cu 'ge (vx-v "q") (vx-v "q_cnt")) (list (p/c-return)) nil)
+        (p/c-let "worst" 'f32 (c/c-worst-score-expr (vx-v "metric")))
+        (p/c-if (vx-cu 'lt (vx-v "tid") (vx-v "k_out"))
+          (list (vx-put-cand (vx-cand-at "s_top" (vx-v "tid")) (vx-vf "worst") (vx-null))) nil)
+        (p/c-let "qv" 'u64 (vx-at6 (vx-v6 "q_fp32") (vx-mulw (vx-v "q") (vx-v "d_f32")) 2))
+        (p/c-if (vx-cu 'eq (vx-v "warp") (vx-u 0))
+          (append
+            (list
+              (p/c-let "acc" 'f32 (c/c-f32 0.0))
+              (p/c-for "i" 'u32 (vx-v "lane") (vx-v "d_f32") (vx-u 32)
+                (list
+                  (p/c-let "v" 'f32 (c/c-f32 0.0))
+                  (p/c-if (vx-cu 'lt (vx-v "i") (vx-v "dim"))
+                    (list (p/c-set "v" 'f32 (vx-gl 'f32 (vx-at (vx-v6 "qv") (vx-v "i") 4)))) nil)
+                  (p/c-set "acc" 'f32 (p/c-fma 'f32 (vx-vf "v") (vx-vf "v") (vx-vf "acc"))))))
+            (append (c/c-warp-sum-f32-stmts "acc")
+                    (list (p/c-if (vx-cu 'eq (vx-v "lane") (vx-u 0))
+                            (list (p/c-st 'shared 'f32 (p/c-smem-base "s_nq") (p/c-math 'sqrt-rn (vx-vf "acc")))) nil))))
+          nil)
+        (p/c-sync 0)
+        (p/c-let "nq_s" 'f32 (vx-sl 'f32 (p/c-smem-base "s_nq")))
+        (p/c-for "idx" 'u32 (vx-v "warp") (vx-v "r_cnt") (vx-u 8) (rerank-score-stmts))
+        (p/c-sync 0)
+        (p/c-if (vx-cu 'eq (vx-v "tid") (vx-u 0))
+          (list
+            (p/c-for "ix" 'u32 (vx-u 0) (vx-v "r_cnt") (vx-u 1)
+              (list
+                (p/c-let "sa" 'u32 (vx-cand-at "s_scored" (vx-v "ix")))
+                (p/c-let "sid" 'u32 (vx-sl 'u32 (vx-cand-id (vx-v "sa"))))
+                (p/c-if (vx-cu 'ne (vx-v "sid") (vx-null))
+                  (list
+                    (p/c-let "ssc" 'f32 (vx-sl 'f32 (vx-v "sa")))
+                    (p/c-seq (c/c-topk-insert-smem-stmts (p/c-smem-base "s_top") (vx-v "k_out") (vx-vf "ssc") (vx-v "sid") (vx-v "metric"))))
+                  nil)))
+            (p/c-seq (c/c-topk-finish-smem-stmts (p/c-smem-base "s_top") (vx-v "k_out") (vx-v "metric"))))
+          nil)
+        (p/c-sync 0)
+        (p/c-if (vx-cu 'lt (vx-v "tid") (vx-v "k_out"))
+          (list
+            (p/c-let "dst" 'u64 (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (vx-w (vx-v "q")) (vx-w (vx-v "k_out"))) (vx-w (vx-v "tid"))))
+            (p/c-let "ta" 'u32 (vx-cand-at "s_top" (vx-v "tid")))
+            (p/c-st 'global 'f32 (vx-at6 (vx-v6 "out_dists") (vx-v6 "dst") 2) (vx-sl 'f32 (vx-v "ta")))
+            (p/c-st 'global 'u32 (vx-at6 (vx-v6 "out_ids") (vx-v6 "dst") 2) (vx-sl 'u32 (vx-cand-id (vx-v "ta")))))
+          nil))))
+
+  ;; Returns the 4 exact-search CabiKernels (splitn, fill-empty, merge-partials, rerank-fp32) plus vec norms.
+  (def vec-exact-kernels () -> (list p/CabiKernel)
+    (list (c/k-compute-vec-norms) (k-vec-fill-empty) (k-vec-exact-splitn)
+          (k-vec-merge-partials) (k-vec-rerank-fp32))))

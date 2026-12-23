@@ -209,7 +209,7 @@ static void test_tsan_destroy_drain(void) {
   pthread_mutex_destroy(&s.mu);
 }
 
-/* Host-only state-machine contract mirror (real CUDA-boundary production fault injection runs in test_dw_fault_inject.cu) */
+/* Host-only state-machine contract mirror (real driver-boundary production fault injection runs in tests/ml/llm/m38_dw_gpu_pure_aln_test.aln via mock libcuda.so.1) */
 typedef struct {
   int poisoned;
   uint32_t lease_quarantined;

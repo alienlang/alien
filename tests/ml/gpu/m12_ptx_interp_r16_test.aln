@@ -8,7 +8,19 @@
 ;;;   HIGH-3    a bare `cvt` crashed register-kind validation with (nth -1 ...).
 ;;;   MEDIUM-4  setp lacked equ/ltu/leu/gtu/geu, mov/selp accepted unknown type suffixes, and bar.sync ids
 ;;;             were never range checked or compared across threads.
-;;; plus a ptx_emit -> ptx_interp == simt_sim parity check over every emitted scalar parameter type.
+;;; plus a ptx_emit -> ptx_interp == simt_sim parity check over every emitted scalar parameter type, and the operand forms both ptxas 12.9 and
+;;; 13.5 accept for testp.finite.f32 (.f32 / .b32 sources over NaN, +-Inf, +-0.0 and finite bit patterns) and shr.b64 (.f64 source, bit-exact over NaN sign and
+;;; payload, and an .f64 destination), the 0d hex-double and decimal float immediates of testp.finite.f32 (narrowed to f32), bit-exact st.global.f64 of NaN payloads, plus the
+;;; forms both assemblers REJECT for testp.finite.f32 (.u32 / .s32 / .u16 / .b16 / .f64 registers, integer immediates) and testp.finite.f64 (an unsupported op here), and the
+;;; exact float-literal grammar of both assemblers: unary signs on 0d and decimal literals (-0d3FF0000000000000 is -1.0; -0f... is a syntax error) and "Constant overflow" for decimal
+;;; literals that round to +-Inf or that glibc strtod flags ERANGE for underflow (tiny after rounding AND inexact: 1e-310, 4.9e-324, 1e-400, 2.2250738585072012e-308) while exact
+;;; subnormals written in full (2^-1074 as 751 digits), exact zeros and DBL_MIN - 2^-1076 and above stay valid; decimal / 0d immediates in ordinary .f32 instruction contexts (mov.f32,
+;;; st.global.f32, add.f32, setp.lt.f32, cvt.f64.f32, narrowed to IEEE-754 f32 with ptxas's decimal -> f64 -> f32 rounding) while .b32 / .u32 contexts and f64 / u32 registers in .f32
+;;; contexts stay rejected; and shfl.sync.up.b32 (c = 0: lanes below the offset keep their own value) plus a logical shr.b32. R10 closures: partial-warp shfl.sync.up.b32
+;;; scheduled by its membermask (low half 0x0000ffff, high half 0xffff0000 without lane 0, two groups at one pc, non-members at a barrier or exited), with divergent members,
+;;; a lane outside its own mask and a non-participating source lane failing cleanly; .b32 / .b64 shl / shr / and / or / xor / not into .f32 / .f64 destinations (bits kept);
+;;; and cvt.rzi.{s32,u32,s64,u64}.f32 narrowing decimal immediates to binary32 first, every value byte-checked against ptxas 12.9.86 and 13.5.79 cubins. R12 closure: the PTX ISA
+;;; shfl.sync operand c (clamp c[4:0], segmask c[12:8]) for .up / .down / .bfly / .idx is applied before the participation check (Sol's down c = 15 and bfly c = 0x101f repros).
 
 (import ml.num :as num)
 (import ml.bin_codec :as bc)
@@ -67,6 +79,11 @@
 (def- run2 ((params str) (scalars (list any)) (body str)) -> (list any)
   (let ((xs (run-out params scalars body)))
     (list (car xs) (cadr xs))))
+
+;; Launches body on a 32-thread block with a 32-slot i32 out slice; returns the slots as signed i32 values, or the raw (err . msg) result.
+(def- run-warp ((body str)) -> any
+  (let ((r (pi/ptx-launch (src "" "32, 1, 1" body) (list 1 1 1) (list 32 1 1) (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 32 0))) 100000)))
+    (if (eq (car r) 'ok) (sim/buf-i32-to-list (map-get (nth 1 (cdr r)) "out")) r)))
 
 ;; Returns the signed i32 view of an unsigned 32-bit bit pattern, as an i32 out slot stores it.
 (def- s32 ((u i64)) -> i64
@@ -431,6 +448,432 @@
     t))
 
 ;; ---------------------------------------------------------------------------
+;; testp.finite.f32 and shr.b64 operand forms (accepted by ptxas 12.9 and 13.5)
+;; ---------------------------------------------------------------------------
+
+;; Returns the f32 bit patterns (hex) paired with their testp.finite.f32 result (1 = finite): quiet NaN, negative NaN, signaling NaN, +Inf, -Inf,
+;; +0.0, -0.0, 1.5, the smallest subnormal, and the largest positive and negative finite values.
+(def- finite-cases () -> (list any)
+  (list (cons "7FC00000" 0) (cons "FFC00000" 0) (cons "7F800001" 0) (cons "7F800000" 0) (cons "FF800000" 0)
+        (cons "00000000" 1) (cons "80000000" 1) (cons "3FC00000" 1) (cons "00000001" 1) (cons "7F7FFFFF" 1) (cons "FF7FFFFF" 1)))
+
+;; Returns the expected testp.finite.f32 result of every (bits . want) case of cs, in order.
+(def- case-wants ((cs (list any))) -> (list any)
+  (if (null cs) nil (cons (cdr (car cs)) (case-wants (cdr cs)))))
+
+;; Returns the PTX loading the f32 bit pattern bits into a register of form (f32 or b32) and applying testp.finite.f32 to it (a .u32 register is rejected by ptxas 12.9 and 13.5).
+(def- testp-body ((form str) (bits str)) -> str
+  (if (equal form "f32") (cat "    mov.b32 %f0, 0x" bits ";\n    testp.finite.f32 %p0, %f0;\n")
+    (cat "    .reg .b32 %b<2>;\n    mov.b32 %b0, 0x" bits ";\n    testp.finite.f32 %p0, %b0;\n")))
+
+;; Returns the testp.finite.f32 results (1 / 0) of every pattern of cs through source form, in order.
+(def- testp-results ((form str) (cs (list any))) -> (list any)
+  (if (null cs) nil
+    (cons (run1 "" nil (cat (testp-body form (car (car cs))) "    selp.u32 %r2, 1, 0, %p0;\n    st.global.u32 [%rd0], %r2;\n"))
+          (testp-results form (cdr cs)))))
+
+;; Returns the signed limbs (lo hi) of (the 64-bit pattern hi:lo given as 16 hex digits, read as an .f64 register) >> sh through shr.b64.
+(def- shr-b64-f64 ((hex str) (sh i64)) -> (list any)
+  (run2 "" nil (cat "    mov.b64 %rd1, 0x" hex ";\n    mov.b64 %fd0, %rd1;\n    shr.b64 %rd2, %fd0, " (str sh) ";\n    st.global.u64 [%rd0], %rd2;\n")))
+
+;; Returns the signed limbs (lo hi) of the 64-bit pattern hex (16 hex digits, loaded through an .u64 register) >> sh through shr.b64 into an .f64 register read back with mov.b64.
+(def- shr-b64-to-f64 ((hex str) (sh i64)) -> (list any)
+  (run2 "" nil (cat "    mov.b64 %rd1, 0x" hex ";\n    shr.b64 %fd0, %rd1, " (str sh) ";\n    mov.b64 %rd2, %fd0;\n    st.global.u64 [%rd0], %rd2;\n")))
+
+;; Returns the PTX applying testp.finite.f32 to the source operand src (after the declarations decl) and storing the predicate as 1 / 0.
+(def- testp-with ((decl str) (src str)) -> str
+  (cat decl "    testp.finite.f32 %p0, " src ";\n    selp.u32 %r2, 1, 0, %p0;\n    st.global.u32 [%rd0], %r2;\n"))
+
+;; Verifies testp.finite.f32 decodes .f32 and .b32 sources as bit patterns (NaN / +-Inf false; +-0.0, subnormals and finite values true) and that shr.b64 takes an .f64 source.
+;; A testp.finite.f32 that always returns true fails the NaN / Inf rows; the previous kind validation rejected the .b32 and .f64 forms outright.
+(def- test-testp-shr-forms () -> bool !io
+  (let ((want (case-wants (finite-cases))))
+    (assert-eq "testp.finite.f32 on .f32 registers" want (testp-results "f32" (finite-cases)))
+    (assert-eq "testp.finite.f32 on .b32 registers" want (testp-results "b32" (finite-cases)))
+    (assert-eq "shr.b64 of an .f64 register: 4.0 >> 52 is the biased exponent" (list 1025 0) (shr-b64-f64 "4010000000000000" 52))
+    (assert-eq "shr.b64 of an .f64 register: -2.0 >> 52 keeps the sign bit" (list 3072 0) (shr-b64-f64 "C000000000000000" 52))
+    (assert-eq "shr.b64 of an .f64 register: NaN >> 52" (list 2047 0) (shr-b64-f64 "7FF8000000000000" 52))
+    (assert-eq "shr.b64 of an .f64 register: -Inf >> 1 is logical" (list 0 (s32 2146959360)) (shr-b64-f64 "FFF0000000000000" 1))
+    (assert-eq "shr.b64 of an .f64 register: shift 0 is the identity" (list 0 (s32 1074790400)) (shr-b64-f64 "4010000000000000" 0))
+    (assert-eq "shr.b64 of an .f64 register: shift 63" (list 1 0) (shr-b64-f64 "C000000000000000" 63))
+    (assert-eq "shr.b64 of an .f64 register: shift >= 64 is zero" (list 0 0) (shr-b64-f64 "4010000000000000" 64))
+    (assert-eq ".f64 is NOT a valid shr.u64 source" 'err
+               (car (launch "" 1 nil "    mov.b64 %rd1, 0x4010000000000000;\n    mov.b64 %fd0, %rd1;\n    shr.u64 %rd2, %fd0, 4;\n")))
+    (print "  [OK] testp.finite.f32 .f32/.b32 sources (NaN, +-Inf, +-0.0, subnormal, finite) and shr.b64 on an .f64 source")
+    t))
+
+;; shr.b64 reads an .f64 source as its raw IEEE-754 bit pattern (never a numeric float->int cast, never a canonicalized NaN) and may write an .f64 destination
+;; (both ptxas 12.9 and 13.5 accept the .f64 destination for shr.b64, and reject it for shr.u64 / shr.s64).
+(def- test-shr-b64-bit-exact () -> bool !io
+  (assert-eq "shr.b64 of the .f64 register 0xFFF8000000001234 (negative NaN with payload) >> 63 is 1" (list 1 0) (shr-b64-f64 "FFF8000000001234" 63))
+  (assert-eq "shr.b64 of the .f64 register 0xFFF8000000000000 (negative qNaN) >> 63 is 1" (list 1 0) (shr-b64-f64 "FFF8000000000000" 63))
+  (assert-eq "shr.b64 of the .f64 register -0.0 >> 63 is 1" (list 1 0) (shr-b64-f64 "8000000000000000" 63))
+  (assert-eq "shr.b64 of the .f64 register 0x7FF8000000001234 (positive NaN with payload) >> 63 is 0" (list 0 0) (shr-b64-f64 "7FF8000000001234" 63))
+  (assert-eq "shr.b64 of the .f64 register 0xFFF8000000001234 >> 0 keeps every payload bit" (list 4660 (s32 4294443008)) (shr-b64-f64 "FFF8000000001234" 0))
+  (assert-eq "shr.b64 of the .f64 register 0xFFF8000000001234 >> 1 is 0x7FFC00000000091A" (list 2330 2147221504) (shr-b64-f64 "FFF8000000001234" 1))
+  (assert-eq "shr.b64 into an .f64 destination: shift 0 of a negative payload NaN keeps every bit" (list 4660 (s32 4294443008)) (shr-b64-to-f64 "FFF8000000001234" 0))
+  (assert-eq "shr.b64 into an .f64 destination: 4.0 >> 12 is the raw pattern 0x0004010000000000" (list 0 262400) (shr-b64-to-f64 "4010000000000000" 12))
+  (assert-eq "shr.b64 into an .f64 destination: shift >= 64 is +0.0" (list 0 0) (shr-b64-to-f64 "4010000000000000" 64))
+  (assert-eq "shr.b64 .f64 source into an .f64 destination: -0.0 >> 63 is 1" (list 1 0)
+             (run2 "" nil (cat "    mov.b64 %rd1, 0x8000000000000000;\n    mov.b64 %fd1, %rd1;\n    shr.b64 %fd0, %fd1, 63;\n"
+                               "    mov.b64 %rd2, %fd0;\n    st.global.u64 [%rd0], %rd2;\n")))
+  (assert-eq "shr.b64 into an .f64 destination is a real f64 value: 4.0 >> 0 doubled is 8.0" (list 0 1075838976)
+             (run2 "" nil (cat "    mov.b64 %rd1, 0x4010000000000000;\n    shr.b64 %fd0, %rd1, 0;\n    add.rn.f64 %fd1, %fd0, %fd0;\n"
+                               "    mov.b64 %rd2, %fd1;\n    st.global.u64 [%rd0], %rd2;\n")))
+  (assert-eq ".f64 is NOT a valid shr.u64 destination" 'err
+             (car (launch "" 1 nil "    mov.b64 %rd1, 0x4010000000000000;\n    shr.u64 %fd0, %rd1, 4;\n")))
+  (assert-eq ".f64 is NOT a valid shr.s64 destination" 'err
+             (car (launch "" 1 nil "    mov.b64 %rd1, 0x4010000000000000;\n    shr.s64 %fd0, %rd1, 4;\n")))
+  (print "  [OK] shr.b64 reads an .f64 source as raw bits (negative NaN payload, -0.0) and writes an .f64 destination bit-exactly; shr.u64 / shr.s64 keep rejecting it")
+  t)
+
+;; testp.finite.f32 takes ONLY an .f32 or .b32 register (by DECLARED type) or a 0f f32 immediate; ptxas 12.9 and 13.5 both fail with "Arguments mismatch" for .u32, .s32,
+;; .u16, .b16 and .f64 registers and for integer immediates, so none of them may pass here (ptxas accepts the 0f immediate, so that form stays accepted).
+(def- test-testp-strict-sources () -> bool !io
+  (let ((why "source must be an .f32 or .b32 register"))
+    (assert-err-has "testp.finite.f32 on a .u32 register" (launch "" 1 nil (testp-with "    mov.b32 %r0, 0x7F800000;\n" "%r0")) why)
+    (assert-err-has "testp.finite.f32 on an .s32 register" (launch "" 1 nil (testp-with "    mov.b32 %s0, 0x7F800000;\n" "%s0")) why)
+    (assert-err-has "testp.finite.f32 on a .u16 register" (launch "" 1 nil (testp-with "    mov.b16 %h0, 0x7F80;\n" "%h0")) why)
+    (assert-err-has "testp.finite.f32 on a .b16 register" (launch "" 1 nil (testp-with "    .reg .b16 %bh<2>;\n    mov.b16 %bh0, 0x7F80;\n" "%bh0")) why)
+    (assert-err-has "testp.finite.f32 on an .f64 register" (launch "" 1 nil (testp-with "    mov.f64 %fd0, 0d7FF0000000000000;\n" "%fd0")) why)
+    (assert-err-has "testp.finite.f32 on a hex integer immediate" (launch "" 1 nil (testp-with "" "0x7F800000")) why)
+    (assert-err-has "testp.finite.f32 on a decimal integer immediate" (launch "" 1 nil (testp-with "" "2139095040")) why)
+    (assert-err-has "testp.finite.f32 on a zero integer immediate" (launch "" 1 nil (testp-with "" "0")) why)
+    (assert-eq "testp.finite.f32 on the 0f7F800000 (+Inf) immediate is 0" 0 (run1 "" nil (testp-with "" "0f7F800000")))
+    (assert-eq "testp.finite.f32 on the 0f3F800000 (1.0) immediate is 1" 1 (run1 "" nil (testp-with "" "0f3F800000")))
+    (assert-eq "testp.finite.f32 on a .b32 register still works" 0 (run1 "" nil (testp-with "    .reg .b32 %b<2>;\n    mov.b32 %b0, 0x7FC00000;\n" "%b0")))
+    (assert-eq "testp.finite.f32 on an .f32 register still works" 1 (run1 "" nil (testp-with "    mov.b32 %f0, 0x3FC00000;\n" "%f0")))
+    (print "  [OK] testp.finite.f32 rejects .u32 / .s32 / .u16 / .b16 / .f64 registers and integer immediates; .f32 / .b32 registers and 0f immediates pass")
+    t))
+
+;; Verifies a PTX float immediate (hex-double 0d or decimal, narrowed to f32) is a valid testp.finite.f32 source with the expected result: want is 1 (finite) or 0 (Inf / NaN).
+(def- testp-imm-case ((imm str) (want i64)) -> bool !io
+  (assert-eq (cat "testp.finite.f32 on the float immediate " imm) want (run1 "" nil (testp-with "" imm))))
+
+;; testp.finite.f32 accepts the float immediates ptxas 12.9.86 and 13.5.79 accept: 0d hex doubles and decimal literals (both narrowed to f32, overflow gives +-Inf), while integer immediates,
+;; a trailing f suffix and the other testp.finite widths keep failing; testp.finite.f64 is no longer swept into the f32 operand check and reports an unsupported op.
+(def- test-testp-float-immediates () -> bool !io
+  (let ((why "source must be an .f32 or .b32 register"))
+    (testp-imm-case "0d7FF0000000000000" 0) (testp-imm-case "0dFFF8000000000000" 0) (testp-imm-case "0d47F0000000000000" 0)
+    (testp-imm-case "0d47EFFFFFE0000000" 1) (testp-imm-case "0d3FF8000000000000" 1) (testp-imm-case "0D8000000000000000" 1) (testp-imm-case "0d0000000000000001" 1)
+    (testp-imm-case "1.5" 1) (testp-imm-case "-0.0" 1) (testp-imm-case ".5" 1) (testp-imm-case "1." 1) (testp-imm-case "1e3" 1) (testp-imm-case "+1.5" 1) (testp-imm-case "-1.5E-2" 1)
+    (testp-imm-case "3.4028234e38" 1) (testp-imm-case "1e39" 0) (testp-imm-case "-1.0e39" 0) (testp-imm-case "1e-60" 1)
+    (assert-err-has "testp.finite.f32 on the integer immediate 0" (launch "" 1 nil (testp-with "" "0")) why)
+    (assert-err-has "testp.finite.f32 on the integer immediate 42" (launch "" 1 nil (testp-with "" "42")) why)
+    (assert-err-has "testp.finite.f32 on the hex integer immediate 0x10" (launch "" 1 nil (testp-with "" "0x10")) why)
+    (assert-err-has "testp.finite.f32 on the hex integer immediate 0x1e3 (not a float exponent)" (launch "" 1 nil (testp-with "" "0x1e3")) why)
+    (assert-eq "testp.finite.f32 on 1.5f is a parse error" 'err (car (launch "" 1 nil (testp-with "" "1.5f"))))
+    (assert-eq "testp.finite.f32 on a bare exponent e5 is an error" 'err (car (launch "" 1 nil (testp-with "" "e5"))))
+    (assert-eq "testp.finite.f32 on 1e is an error" 'err (car (launch "" 1 nil (testp-with "" "1e"))))
+    (assert-err-has "testp.finite.f64 on an .f64 register reports an unsupported op, not the f32 operand check"
+                    (launch "" 1 nil "    mov.f64 %fd0, 0d3FF8000000000000;\n    testp.finite.f64 %p0, %fd0;\n") "PTX unsupported op")
+    (print "  [OK] testp.finite.f32 float immediates (0d hex doubles and decimal literals narrowed to f32, overflow to Inf) accepted; integer immediates / 1.5f rejected; testp.finite.f64 is an unsupported op")
+    t))
+
+;; Asserts the float literal lit is rejected with "Constant overflow" (ptxas 12.9.86 and 13.5.79 say so in EVERY instruction context): as a testp.finite.f32 source, as an .f64 move
+;; source and as an .f32 add operand.
+(def- overflow-lit-case ((lit str)) -> bool !io
+  (assert-err-has (cat "testp.finite.f32 on the out-of-range literal " lit) (launch "" 1 nil (testp-with "" lit)) "Constant overflow")
+  (assert-err-has (cat "mov.f64 of the out-of-range literal " lit) (launch "" 1 nil (cat "    mov.f64 %fd0, " lit ";\n")) "Constant overflow")
+  (assert-err-has (cat "add.f32 with the out-of-range literal " lit) (launch "" 1 nil (cat "    mov.f32 %f0, 0f3F800000;\n    add.f32 %f1, %f0, " lit ";\n")) "Constant overflow"))
+
+;; Returns 1 when setp.lt.f64 reports a < 0.0 for the float literal a (the sign of the folded literal decides), else 0.
+(def- lt-zero ((a str)) -> i64 !io
+  (run1 "" nil (cat "    setp.lt.f64 %p0, " a ", 0d0000000000000000;\n    selp.u32 %r2, 1, 0, %p0;\n    st.global.u32 [%rd0], %r2;\n")))
+
+;; Float literal parity with ptxas 12.9.86 and 13.5.79 (each form below was assembled by BOTH and its folded predicate or constant compared with a reference kernel):
+;; (1) a unary sign (any count, optionally spaced) applies to 0d hex doubles and decimal literals: -0d3FF0000000000000 is -1.0 (testp.finite.f32 = true, setp.lt 0.0 = true), the sign
+;; bit of a NaN flips with its payload kept, -0f3F800000 / +0f3F800000 are syntax errors; (2) a decimal literal whose correctly rounded binary64 is +-Inf, or is zero / subnormal
+;; while the mantissa has a non-zero digit, is "Constant overflow" (1e309, 1.7976931348623159e308, 1e400, 1e-310, 4.9e-324, 1e-400, 2.2250738585072011e-308), exact zeros (0.0, -0.0,
+;; 0e-400, 0e400) and every normal double (2.2250738585072014e-308 .. 1.7976931348623158e308) stay valid and narrow to f32 as before.
+(def- test-float-literal-ptxas-parity () -> bool !io
+  (testp-imm-case "-0d3FF0000000000000" 1) (testp-imm-case "+0d3FF0000000000000" 1) (testp-imm-case "-0D3FF0000000000000" 1) (testp-imm-case "- 0d3FF0000000000000" 1)
+  (testp-imm-case "--0d3FF0000000000000" 1) (testp-imm-case "-0d0000000000000001" 1) (testp-imm-case "-0d7FF0000000000000" 0) (testp-imm-case "-0d7FF8000000000000" 0)
+  (testp-imm-case "0d0000000000000001" 1) (testp-imm-case "0d7FEFFFFFFFFFFFFF" 0)
+  (testp-imm-case "--1.5" 1) (testp-imm-case "- 1.5" 1) (testp-imm-case "+-1.5E-2" 1) (testp-imm-case "-1e39" 0) (testp-imm-case "3.4e38" 1)
+  (testp-imm-case "0.0" 1) (testp-imm-case "-0.0" 1) (testp-imm-case "0e-400" 1) (testp-imm-case "0e400" 1) (testp-imm-case "00.000e-999" 1) (testp-imm-case "-0e-400" 1)
+  (testp-imm-case "2.2250738585072014e-308" 1) (testp-imm-case "2.2250738585072013e-308" 1) (testp-imm-case "-2.2250738585072014e-308" 1)
+  (testp-imm-case "1.7976931348623157e308" 0) (testp-imm-case "1.7976931348623158e308" 0) (testp-imm-case "1e39" 0) (testp-imm-case "1.5" 1)
+  (assert-eq "setp.lt.f64 on -0d3FF0000000000000 (-1.0) < 0.0" 1 (lt-zero "-0d3FF0000000000000"))
+  (assert-eq "setp.lt.f64 on 0d3FF0000000000000 (1.0) < 0.0" 0 (lt-zero "0d3FF0000000000000"))
+  (assert-eq "setp.lt.f64 on +0d3FF0000000000000 < 0.0" 0 (lt-zero "+0d3FF0000000000000"))
+  (assert-eq "setp.lt.f64 on --0d3FF0000000000000 (double negation) < 0.0" 0 (lt-zero "--0d3FF0000000000000"))
+  (assert-eq "setp.lt.f64 on ---0d3FF0000000000000 < 0.0" 1 (lt-zero "---0d3FF0000000000000"))
+  (assert-eq "setp.lt.f64 on '- 0d3FF0000000000000' (spaced sign) < 0.0" 1 (lt-zero "- 0d3FF0000000000000"))
+  (assert-eq "setp.lt.f64 on +-0d3FF0000000000000 < 0.0" 1 (lt-zero "+-0d3FF0000000000000"))
+  (assert-eq "setp.lt.f64 on -0d7FF0000000000000 (-Inf) < 0.0" 1 (lt-zero "-0d7FF0000000000000"))
+  (assert-eq "setp.lt.f64 on -1.5 < 0.0" 1 (lt-zero "-1.5"))
+  (assert-eq "setp.lt.f64 on --1.5 < 0.0" 0 (lt-zero "--1.5"))
+  (assert-eq "setp.lt.f64 on -0d0000000000000000 (-0.0) < 0.0 is false" 0 (lt-zero "-0d0000000000000000"))
+  (assert-eq "-0d3FF0000000000000 moves the bits of -1.0" (list 0 (s32 3220176896)) (run2 "" nil "    mov.b64 %rd1, -0d3FF0000000000000;\n    st.global.u64 [%rd0], %rd1;\n"))
+  (assert-eq "-0d0000000000000000 moves the bits of -0.0" (list 0 (s32 2147483648)) (run2 "" nil "    mov.b64 %rd1, -0d0000000000000000;\n    st.global.u64 [%rd0], %rd1;\n"))
+  (assert-eq "-0d7FF8000000001234 flips only the NaN sign bit (payload kept)" (list 4660 (s32 4294443008)) (run2 "" nil "    mov.b64 %rd1, -0d7FF8000000001234;\n    st.global.u64 [%rd0], %rd1;\n"))
+  (assert-eq "-0dFFF8000000001234 flips a negative NaN to a positive one (payload kept)" (list 4660 2146959360) (run2 "" nil "    mov.b64 %rd1, -0dFFF8000000001234;\n    st.global.u64 [%rd0], %rd1;\n"))
+  (assert-eq "-1.5 moves the bits of -1.5" (list 0 (s32 3220701184)) (run2 "" nil "    mov.b64 %rd1, -1.5;\n    st.global.u64 [%rd0], %rd1;\n"))
+  (assert-eq "testp.finite.f32 on -0f3F800000 is a parse error (ptxas: syntax error)" 'err (car (launch "" 1 nil (testp-with "" "-0f3F800000"))))
+  (assert-eq "testp.finite.f32 on +0f3F800000 is a parse error" 'err (car (launch "" 1 nil (testp-with "" "+0f3F800000"))))
+  (assert-eq "testp.finite.f32 on a 15-digit signed hex double is a parse error" 'err (car (launch "" 1 nil (testp-with "" "-0d3FF000000000000"))))
+  (assert-eq "testp.finite.f32 on a non-hex signed hex double is a parse error" 'err (car (launch "" 1 nil (testp-with "" "-0dG000000000000000"))))
+  (overflow-lit-case "1e309") (overflow-lit-case "-1e309") (overflow-lit-case "1.7976931348623159e308") (overflow-lit-case "1e400") (overflow-lit-case "1e-310")
+  (overflow-lit-case "-1e-310") (overflow-lit-case "4.9e-324") (overflow-lit-case "1e-400") (overflow-lit-case "1e-320") (overflow-lit-case "2.2250738585072011e-308")
+  (overflow-lit-case "2.225073858507201e-308") (overflow-lit-case "2.4703282292062327e-324") (overflow-lit-case "2.4703282292062328e-324") (overflow-lit-case "--1e309")
+  (assert-eq "mov.f64 of 2.2250738585072014e-308 (the smallest normal double) keeps its exact bits" (list 0 1048576) (run2 "" nil "    mov.f64 %fd0, 2.2250738585072014e-308;\n    st.global.f64 [%rd0], %fd0;\n"))
+  (assert-eq "mov.f64 of 0e-400 is +0.0" (list 0 0) (run2 "" nil "    mov.f64 %fd0, 0e-400;\n    st.global.f64 [%rd0], %fd0;\n"))
+  (assert-eq "mov.f64 of -0.0 keeps the sign bit" (list 0 (s32 2147483648)) (run2 "" nil "    mov.f64 %fd0, -0.0;\n    st.global.f64 [%rd0], %fd0;\n"))
+  (assert-eq "mov.f64 of 1.7976931348623158e308 is DBL_MAX (rounds to nearest)" (list -1 2146435071) (run2 "" nil "    mov.f64 %fd0, 1.7976931348623158e308;\n    st.global.f64 [%rd0], %fd0;\n"))
+  (print "  [OK] float literals match ptxas 12.9.86 / 13.5.79: unary signs on 0d and decimal literals (-0d..., +-1.5, - 1.5), -0f / +0f rejected, Constant overflow for Inf / subnormal / underflowed decimals, exact zeros and DBL_MIN / DBL_MAX accepted")
+  t)
+
+;; Decimal and 0d float immediates in ordinary .f32 instruction contexts: ptxas 12.9.86 and 13.5.79 accept them in every .f32 operand position and fold the exact f32 the decimal ->
+;; binary64 -> binary32 conversion gives (st.global.f32 [a], 1.5 and mov.f32 %f, 1.5 both give 0f3FC00000; 1.0000000596046447753906250001 double-rounds to 0f3F800000 exactly as
+;; ptxas does; 1e39 -> +Inf, 1e-45 -> the smallest subnormal, 1e-50 -> +0.0), while .b32 / .u32 contexts reject them, and an .f64 or .u32 register stays rejected in a .f32 position
+;; (only immediates are narrowed; the allowed register kinds are unchanged).
+(def- test-f32-decimal-immediates () -> bool !io
+  (let ((why "PTX register kind mismatch") (f1 "    mov.f32 %f0, 0f3F800000;\n"))
+    (assert-eq "st.global.f32 [a], 1.5 stores 0f3FC00000" (s32 1069547520) (run1 "" nil "    st.global.f32 [%rd0], 1.5;\n"))
+    (assert-eq "mov.f32 %f, 1.5 is 0f3FC00000" (s32 1069547520) (run1 "" nil "    mov.f32 %f1, 1.5;\n    st.global.f32 [%rd0], %f1;\n"))
+    (assert-eq "mov.f32 %f, 0d3FF8000000000000 is 0f3FC00000" (s32 1069547520) (run1 "" nil "    mov.f32 %f1, 0d3FF8000000000000;\n    st.global.f32 [%rd0], %f1;\n"))
+    (assert-eq "mov.f32 %f, -1.5 is 0fBFC00000" (s32 3217031168) (run1 "" nil "    mov.f32 %f1, -1.5;\n    st.global.f32 [%rd0], %f1;\n"))
+    (assert-eq "add.rn.f32 1.0 + 0.1 adds the f32 nearest 0.1 (0f3F8CCCCD)" (s32 1066192077) (run1 "" nil (cat f1 "    add.rn.f32 %f1, %f0, 0.1;\n    st.global.f32 [%rd0], %f1;\n")))
+    (assert-eq "1.0000000596046447753906250001 double-rounds (decimal -> f64 -> f32) to 0f3F800000 as ptxas does" (s32 1065353216)
+               (run1 "" nil "    mov.f32 %f1, 1.0000000596046447753906250001;\n    st.global.f32 [%rd0], %f1;\n"))
+    (assert-eq "mov.f32 %f, 1e39 narrows to +Inf" (s32 2139095040) (run1 "" nil "    mov.f32 %f1, 1e39;\n    st.global.f32 [%rd0], %f1;\n"))
+    (assert-eq "mov.f32 %f, 1e-45 narrows to the smallest f32 subnormal" 1 (run1 "" nil "    mov.f32 %f1, 1e-45;\n    st.global.f32 [%rd0], %f1;\n"))
+    (assert-eq "mov.f32 %f, 1e-50 narrows to +0.0" 0 (run1 "" nil "    mov.f32 %f1, 1e-50;\n    st.global.f32 [%rd0], %f1;\n"))
+    (assert-eq "setp.lt.f32 1.0 < 1.5" 1 (run1 "" nil (cat f1 "    setp.lt.f32 %p0, %f0, 1.5;\n    selp.u32 %r2, 1, 0, %p0;\n    st.global.u32 [%rd0], %r2;\n")))
+    (assert-eq "cvt.f64.f32 of the f32 source 1.5 is the f64 1.5" (list 0 1073217536) (run2 "" nil "    cvt.f64.f32 %fd1, 1.5;\n    st.global.f64 [%rd0], %fd1;\n"))
+    (assert-err-has "mov.b32 %r, 1.5 (a .b32 context) stays rejected" (launch "" 1 nil "    mov.b32 %r1, 1.5;\n    st.global.u32 [%rd0], %r1;\n") why)
+    (assert-err-has "st.global.u32 [a], 1.5 (a .u32 context) stays rejected" (launch "" 1 nil "    st.global.u32 [%rd0], 1.5;\n") why)
+    (assert-err-has "st.global.b32 [a], 0d3FF8000000000000 stays rejected" (launch "" 1 nil "    st.global.b32 [%rd0], 0d3FF8000000000000;\n") why)
+    (assert-err-has "mov.f32 %f, %fd (an .f64 register in a .f32 context) stays rejected" (launch "" 1 nil "    mov.f32 %f1, %fd0;\n") why)
+    (assert-err-has "mov.f32 %f, %r (a .u32 register in a .f32 context) stays rejected" (launch "" 1 nil "    mov.f32 %f1, %r0;\n") why)
+    (overflow-lit-case "1e-310") (overflow-lit-case "1e309")
+    (print "  [OK] decimal / 0d immediates in .f32 contexts narrow to f32 exactly as ptxas (mov / st / add / setp / cvt, overflow Inf, double rounding); .b32 / .u32 contexts and f64 / u32 registers stay rejected")
+    t))
+
+;; Returns b^k (k >= 0) for exact integers.
+(def- ipow ((b int) (k i64)) -> int (if (fx= k 0) 1 (* b (ipow b (fx- k 1)))))
+
+;; Returns k zero bytes.
+(def- zeros ((k i64)) -> str (if (fx<= k 0) "" (cat "0" (zeros (fx- k 1)))))
+
+;; The exact decimal expansion "0.<k digits>" of num * 10^-k (0 <= num < 10^k).
+(def- dec-frac ((num int) (k i64)) -> str
+  (let ((d (str num))) (cat "0." (zeros (fx- k (len d))) d)))
+
+;; Asserts mov.f64 of the valid literal lit stores the binary64 limbs want (lo hi as signed i32).
+(def- lit-bits-case ((what str) (lit str) (want (list any))) -> bool !io
+  (assert-eq (cat "mov.f64 of " what " is valid with the bits " (format-sexp want)) want (run2 "" nil (cat "    mov.f64 %fd0, " lit ";\n    st.global.f64 [%rd0], %fd0;\n"))))
+
+;; glibc strtod ERANGE parity with ptxas 12.9.86 and 13.5.79 (every literal below was assembled by BOTH): a decimal literal is rejected only when it overflows to +-Inf or is TINY after
+;; rounding (53 bits, unbounded exponent: below DBL_MIN - 2^-1076, which itself ties up to DBL_MIN) AND inexact. Exact subnormals written in full (2^-1074 as its 1,074 fraction digits and
+;; as 751 significant digits with an exponent, the largest subnormal), DBL_MIN, DBL_MIN - 2^-1076 and anything just above it are VALID with their exact bits; 2.2250738585072012e-308
+;; (rounds up to DBL_MIN but is tiny), DBL_MIN - 2^-1075 (exact at 53 bits but a subnormal tie), DBL_MIN - 2^-1076 - 10^-1100, 2^-1074 + 10^-1100, 4.9406564584124654e-324 and the R8 set
+;; stay "Constant overflow".
+(def- test-strtod-erange-parity () -> bool !io
+  (let* ((p5 (ipow 5 1074)) (t-num (* 18014398509481983 (ipow 5 1076))) (d5 (str p5))
+         (sub-min (dec-frac p5 1074)) (sub-max (dec-frac (* 4503599627370495 p5) 1074)) (dbl-min (dec-frac (ipow 5 1022) 1022))
+         (tie (dec-frac t-num 1076)) (tie-up (dec-frac (+ (* t-num (ipow 10 24)) 1) 1100)) (tie-dn (dec-frac (- (* t-num (ipow 10 24)) 1) 1100))
+         (half-sub (dec-frac (* 9007199254740991 (ipow 5 1075)) 1075)) (sub-up (dec-frac (+ (* p5 (ipow 10 26)) 1) 1100))
+         (sci (cat (sub d5 0 1) "." (sub d5 1 (len d5)) "e-324")))
+    (assert-true "2^-1074 has 751 significant digits (757-byte scientific form)" (and (fx= (len d5) 751) (fx= (len sci) 757)))
+    (lit-bits-case "2^-1074 written out exactly" sub-min (list 1 0)) (lit-bits-case "2^-1074 as 751 digits with an exponent" sci (list 1 0))
+    (lit-bits-case "the largest subnormal written out exactly" sub-max (list -1 1048575)) (lit-bits-case "DBL_MIN written out exactly" dbl-min (list 0 1048576))
+    (lit-bits-case "DBL_MIN - 2^-1076 (ties to even, up to DBL_MIN: not tiny)" tie (list 0 1048576))
+    (lit-bits-case "DBL_MIN - 2^-1076 + 10^-1100" tie-up (list 0 1048576)) (lit-bits-case "2.2250738585072014e-308" "2.2250738585072014e-308" (list 0 1048576))
+    (lit-bits-case "0.0" "0.0" (list 0 0)) (lit-bits-case "-0.0" "-0.0" (list 0 (s32 2147483648))) (lit-bits-case "0e-400" "0e-400" (list 0 0))
+    (lit-bits-case "1.7976931348623158e308" "1.7976931348623158e308" (list -1 2146435071))
+    (overflow-lit-case "2.2250738585072012e-308") (overflow-lit-case "2.2250738585072011e-308") (overflow-lit-case tie-dn) (overflow-lit-case half-sub)
+    (overflow-lit-case sub-up) (overflow-lit-case "4.9406564584124654e-324") (overflow-lit-case "1e-310") (overflow-lit-case "4.9e-324")
+    (overflow-lit-case "1e-400") (overflow-lit-case "1e309")
+    (print "  [OK] decimal literals follow glibc strtod ERANGE like ptxas 12.9.86 / 13.5.79: exact subnormals, DBL_MIN - 2^-1076 and above valid; tiny AND inexact (incl. 2.2250738585072012e-308) or Inf rejected")
+    t))
+
+;; shfl.sync.up.b32 with c = 0 (the full-warp __shfl_up_sync form): lane i >= d reads lane i - d, lanes below d keep their own value; shr.b32 is a logical (zero-filling) shift.
+(def- test-shfl-up-shr-b32 () -> bool !io
+  (let ((r (launch "" 32 nil (cat "    mov.u32 %r0, %tid.x;\n    shfl.sync.up.b32 %r1, %r0, 3, 0, -1;\n    setp.lt.u32 %p0, %r0, 16;\n    @!%p0 bra DONE;\n"
+                                  "    cvt.u64.u32 %rd1, %r0;\n    shl.b64 %rd1, %rd1, 2;\n    add.u64 %rd2, %rd0, %rd1;\n    st.global.u32 [%rd2], %r1;\nDONE:\n"))))
+    (assert-eq "shfl.sync.up.b32 by 3 (c = 0) over lanes 0..15" (list 0 1 2 0 1 2 3 4 5 6 7 8 9 10 11 12)
+               (if (eq (car r) 'ok) (sim/buf-i32-to-list (map-get (nth 1 (cdr r)) "out")) r))
+    (assert-eq "shr.b32 is a logical shift (0x80000000 >> 4 = 0x08000000)" 134217728
+               (run1 "" nil "    mov.b32 %r0, 0x80000000;\n    shr.b32 %r1, %r0, 4;\n    st.global.u32 [%rd0], %r1;\n"))
+    (print "  [OK] shfl.sync.up.b32 (lanes below the offset keep their value) and logical shr.b32")
+    t))
+
+;; Returns the list lo, lo + 1, ..., hi - 1.
+(def- iota-from ((lo i64) (hi i64)) -> (list any) (if (fx>= lo hi) nil (cons lo (iota-from (fx+ lo 1) hi))))
+
+;; Returns n copies of v.
+(def- rep-n ((n i64) (v any)) -> (list any) (if (fx<= n 0) nil (cons v (rep-n (fx- n 1) v))))
+
+;; Stores %r1 into out[%r2].
+(def- st-slot () -> str "    cvt.u64.u32 %rd1, %r2;\n    shl.b64 %rd1, %rd1, 2;\n    add.u64 %rd2, %rd0, %rd1;\n    st.global.u32 [%rd2], %r1;\n")
+
+;; Partial-warp shfl.sync.up.b32 is scheduled by its membermask, never by lane 0 or the whole warp (all kernels assemble with ptxas 12.9.86 and 13.5.79): lanes 0..15 with
+;; 0x0000ffff while lanes 16..31 wait at bar.sync or have exited; lanes 16..31 with 0xffff0000 and c = 0x1000 (16-lane segments, so lane 16 keeps its value) while lane 0 does
+;; not participate; both halves at ONE pc with per-lane masks (two groups); a member that exited first never blocks the others. Divergent members (lanes 0..7 and 8..15 at two
+;; different shfl.sync pcs of one mask: one pc per group is the stricter CUDA __shfl_sync rule, so the oracle fails closed), a lane outside its own membermask and a source lane outside the participants (high half with c = 0 reads lane 15) fail cleanly.
+(def- test-shfl-sync-partial-warp () -> bool !io
+  (let* ((head "    mov.u32 %r0, %tid.x;\n")
+         (lo-up (cat "    shfl.sync.up.b32 %r1, %r0, 1, 0, 0x0000ffff;\n    mov.u32 %r2, %r0;\n" (st-slot)))
+         (lo-want (append (cons 0 (iota-from 0 15)) (rep-n 16 0)))
+         (hi-want (append (cons 16 (iota-from 16 31)) (rep-n 16 0))))
+    (assert-eq "low half-warp (0x0000ffff) while lanes 16..31 wait at bar.sync" lo-want
+               (run-warp (cat head "    setp.lt.u32 %p0, %r0, 16;\n    @!%p0 bra SKIP;\n" lo-up "SKIP:\n    bar.sync 0;\n")))
+    (assert-eq "low half-warp (0x0000ffff) while lanes 16..31 have exited" lo-want
+               (run-warp (cat head "    setp.ge.u32 %p0, %r0, 16;\n    @%p0 bra DONE;\n" lo-up "DONE:\n")))
+    (assert-eq "high half-warp (0xffff0000, c = 0x1000) without lane 0, lanes 0..15 at bar.sync" hi-want
+               (run-warp (cat head "    setp.ge.u32 %p0, %r0, 16;\n    @!%p0 bra SKIP;\n    shfl.sync.up.b32 %r1, %r0, 1, 0x1000, 0xffff0000;\n    and.b32 %r2, %r0, 15;\n"
+                              (st-slot) "SKIP:\n    bar.sync 0;\n")))
+    (assert-eq "both halves at one pc with per-lane masks 0x0000ffff / 0xffff0000 (two groups, up by 2, c = 0x1000)"
+               (append (list 0 1) (append (iota-from 0 14) (append (list 16 17) (iota-from 16 30))))
+               (run-warp (cat head "    setp.lt.u32 %p0, %r0, 16;\n    selp.b32 %r3, 0x0000ffff, 0xffff0000, %p0;\n    shfl.sync.up.b32 %r1, %r0, 2, 0x1000, %r3;\n"
+                              "    mov.u32 %r2, %r0;\n" (st-slot))))
+    (assert-eq "member lane 15 exits before the 0x0000ffff shuffle of lanes 0..14" (append (cons 0 (iota-from 0 14)) (rep-n 17 0))
+               (run-warp (cat head "    setp.ge.u32 %p0, %r0, 15;\n    @%p0 bra DONE;\n" lo-up "DONE:\n")))
+    (assert-err-has "members 0..7 and 8..15 at two different shfl.sync pcs of one mask (single-pc groups follow the stricter CUDA __shfl_sync rule: fail closed)"
+                    (run-warp (cat head "    setp.ge.u32 %p0, %r0, 16;\n    @%p0 bra DONE;\n    setp.lt.u32 %p1, %r0, 8;\n    @%p1 bra A;\n"
+                                   "    shfl.sync.up.b32 %r1, %r0, 1, 0, 0x0000ffff;\n    bra DONE;\nA:\n    shfl.sync.up.b32 %r1, %r0, 1, 0, 0x0000ffff;\nDONE:\n"))
+                    "PTX warp shuffle divergence")
+    (assert-err-has "lane 0 executing with membermask 0x0000fffe (outside its own mask)"
+                    (run-warp (cat head "    setp.ge.u32 %p0, %r0, 16;\n    @%p0 bra DONE;\n    shfl.sync.up.b32 %r1, %r0, 1, 0, 0x0000fffe;\nDONE:\n"))
+                    "PTX warp shuffle divergence")
+    (assert-err-has "high half with c = 0: lane 16 reads non-participating lane 15"
+                    (run-warp (cat head "    setp.ge.u32 %p0, %r0, 16;\n    @!%p0 bra SKIP;\n    shfl.sync.up.b32 %r1, %r0, 1, 0, 0xffff0000;\nSKIP:\n    bar.sync 0;\n"))
+                    "reads lane 15 outside its participating lanes")
+    (print "  [OK] partial-warp shfl.sync.up.b32 by membermask (0x0000ffff, 0xffff0000 without lane 0, two groups at one pc, non-members at bar.sync / exited, exited member); divergent members, a lane outside its mask and a non-participating source fail cleanly")
+    t))
+
+;; Returns, for lanes i..31, (f lane) when (ok lane) holds and the lane's own id otherwise (the expected out of a 32-lane shuffle of %tid.x).
+(def- lanes-map ((ok (fn (i64) bool)) (f (fn (i64) i64)) (i i64)) -> (list any)
+  (if (fx>= i 32) nil (cons (if (funcall ok i) (funcall f i) i) (lanes-map ok f (fx+ i 1)))))
+
+;; Runs `ins` (a shfl.sync.<mode>.b32 %r1, %r0, b, c, mask with %r0 = %tid.x) on all 32 lanes after pre and returns out[lane] = %r1.
+(def- shfl-all ((pre str) (ins str)) -> any
+  (run-warp (cat "    mov.u32 %r0, %tid.x;\n" pre "    " ins ";\n    mov.u32 %r2, %r0;\n" (st-slot))))
+
+;; Runs ins on lanes 0..15 with membermask 0x0000ffff while lanes 16..31 have exited (Sol's R12 setting) and returns out[lane] = %r1.
+(def- shfl-low-half ((ins str)) -> any
+  (run-warp (cat "    mov.u32 %r0, %tid.x;\n    setp.ge.u32 %p0, %r0, 16;\n    @%p0 bra DONE;\n    " ins ";\n    mov.u32 %r2, %r0;\n" (st-slot) "DONE:\n")))
+
+;; PTX ISA shfl.sync operand c in all four modes, applied BEFORE the participation check (every kernel assembles with ptxas 12.9.86 and 13.5.79 on sm_80 and sm_90a):
+;; segmask = c[12:8], minLane = lane & segmask, maxLane = minLane | (c[4:0] & ~segmask); up j = lane - b (valid iff j >= maxLane), down j = lane + b, bfly j = lane ^ b,
+;; idx j = minLane | (b[4:0] & ~segmask) (valid iff j <= maxLane); an invalid j reads the lane's own value. Sol's two R12 repros (lanes 16..31 exited, membermask 0x0000ffff):
+;; down by 1 with c = 15 clamps lane 15 to itself and bfly by 16 with c = 0x101f (16-lane segments) stays in 0..15, where the R12 interpreter read lane 16 and failed. A VALID
+;; source outside the participants still fails (c = 31, c = 0x1f, idx b = 20 without a segment), and a partial last warp keeps the own value for a lane never launched.
+(def- test-shfl-sync-clamp () -> bool !io
+  (let ((low-own (append (iota-from 0 16) (rep-n 16 0))) (err16 "reads lane 16 outside its participating lanes"))
+    (assert-eq "Sol repro 1: down by 1, c = 15, mask 0x0000ffff, lanes 16..31 exited: lane 15 clamps to itself" (append (iota-from 1 16) (cons 15 (rep-n 16 0)))
+               (shfl-low-half "shfl.sync.down.b32 %r1, %r0, 1, 15, 0x0000ffff"))
+    (assert-eq "Sol repro 2: bfly by 16, c = 0x101f, mask 0x0000ffff, lanes 16..31 exited: every j leaves 0..15, own value" low-own
+               (shfl-low-half "shfl.sync.bfly.b32 %r1, %r0, 16, 0x101f, 0x0000ffff"))
+    (assert-eq "bfly by 17, c = 0x101f, lanes 16..31 exited: own value" low-own (shfl-low-half "shfl.sync.bfly.b32 %r1, %r0, 17, 0x101f, 0x0000ffff"))
+    (assert-eq "bfly by 1, c = 0x101f, lanes 16..31 exited: pairs swap inside 0..15" (append (list 1 0 3 2 5 4 7 6 9 8 11 10 13 12 15 14) (rep-n 16 0))
+               (shfl-low-half "shfl.sync.bfly.b32 %r1, %r0, 1, 0x101f, 0x0000ffff"))
+    (assert-eq "up by 1, c = 0x1000, lanes 16..31 exited: lane 0 keeps its value" (append (cons 0 (iota-from 0 15)) (rep-n 16 0))
+               (shfl-low-half "shfl.sync.up.b32 %r1, %r0, 1, 0x1000, 0x0000ffff"))
+    (assert-eq "idx b = 20, c = 0x101f, lanes 16..31 exited: j = minLane | (20 & 15) = 4" (append (rep-n 16 4) (rep-n 16 0))
+               (shfl-low-half "shfl.sync.idx.b32 %r1, %r0, 20, 0x101f, 0x0000ffff"))
+    (assert-err-has "down by 1, c = 31, lanes 16..31 exited: lane 15's VALID source lane 16 has exited" (shfl-low-half "shfl.sync.down.b32 %r1, %r0, 1, 31, 0x0000ffff") err16)
+    (assert-err-has "bfly by 16, c = 0x1f, lanes 16..31 exited: lane 0's VALID source lane 16 has exited" (shfl-low-half "shfl.sync.bfly.b32 %r1, %r0, 16, 0x1f, 0x0000ffff") err16)
+    (assert-err-has "idx b = 20, c = 0x1f, lanes 16..31 exited: VALID source lane 20 has exited" (shfl-low-half "shfl.sync.idx.b32 %r1, %r0, 20, 0x1f, 0x0000ffff")
+                    "reads lane 20 outside its participating lanes")
+    (assert-eq "full warp down by 1, c = 15: lanes 15..31 keep their value (maxLane = 15)" (lanes-map (lambda ((i i64)) (fx< i 15)) (lambda ((i i64)) (fx+ i 1)) 0)
+               (shfl-all "" "shfl.sync.down.b32 %r1, %r0, 1, 15, 0xffffffff"))
+    (assert-eq "down by 3, c = 0x181f (8-lane segments)" (lanes-map (lambda ((i i64)) (fx<= (fx+ (fxand i 7) 3) 7)) (lambda ((i i64)) (fx+ i 3)) 0)
+               (shfl-all "" "shfl.sync.down.b32 %r1, %r0, 3, 0x181f, 0xffffffff"))
+    (assert-eq "bfly by 2, c = 0x1c1f (4-lane segments)" (lanes-map (lambda ((i i64)) t) (lambda ((i i64)) (fxxor i 2)) 0)
+               (shfl-all "" "shfl.sync.bfly.b32 %r1, %r0, 2, 0x1c1f, 0xffffffff"))
+    (assert-eq "bfly by 4, c = 0x1c1f (4-lane segments): j <= maxLane only, so a lane reads the EARLIER segment and keeps its value for the later one"
+               (lanes-map (lambda ((i i64)) (fx= (fxand i 4) 4)) (lambda ((i i64)) (fxxor i 4)) 0) (shfl-all "" "shfl.sync.bfly.b32 %r1, %r0, 4, 0x1c1f, 0xffffffff"))
+    (assert-eq "bfly by 1, c = 0x0006 (clamp 6, no segment): only j <= 6 is valid" (lanes-map (lambda ((i i64)) (fx<= (fxxor i 1) 6)) (lambda ((i i64)) (fxxor i 1)) 0)
+               (shfl-all "" "shfl.sync.bfly.b32 %r1, %r0, 1, 0x0006, 0xffffffff"))
+    (assert-eq "up by 2, c = 0x1800 (8-lane segments)" (lanes-map (lambda ((i i64)) (fx>= (fxand i 7) 2)) (lambda ((i i64)) (fx- i 2)) 0)
+               (shfl-all "" "shfl.sync.up.b32 %r1, %r0, 2, 0x1800, 0xffffffff"))
+    (assert-eq "up by 1, c = 0x0005 (clamp 5, no segment): only j >= 5 is valid" (lanes-map (lambda ((i i64)) (fx>= i 6)) (lambda ((i i64)) (fx- i 1)) 0)
+               (shfl-all "" "shfl.sync.up.b32 %r1, %r0, 1, 0x0005, 0xffffffff"))
+    (assert-eq "idx b = 3, c = 0x1f: every lane reads lane 3" (rep-n 32 3) (shfl-all "" "shfl.sync.idx.b32 %r1, %r0, 3, 0x1f, 0xffffffff"))
+    (assert-eq "idx b = 11, c = 0x181f (8-lane segments): j = (lane & 24) | 3" (lanes-map (lambda ((i i64)) t) (lambda ((i i64)) (fxor (fxand i 24) 3)) 0)
+               (shfl-all "" "shfl.sync.idx.b32 %r1, %r0, 11, 0x181f, 0xffffffff"))
+    (assert-eq "idx b = 31 - lane (register), c = 0x000f (clamp 15): lanes 16..31 read 31 - lane, lanes 0..15 keep their value"
+               (lanes-map (lambda ((i i64)) (fx>= i 16)) (lambda ((i i64)) (fx- 31 i)) 0)
+               (shfl-all "    sub.u32 %r3, 31, %r0;\n" "shfl.sync.idx.b32 %r1, %r0, %r3, 0x000f, 0xffffffff"))
+    (assert-eq "partial last warp (16-thread block), down by 1, c = 31: lane 15 keeps its value (lane 16 was never launched)" (append (iota-from 1 16) (list 15))
+               (let ((r (launch "" 16 nil (cat "    mov.u32 %r0, %tid.x;\n    shfl.sync.down.b32 %r1, %r0, 1, 31, 0xffffffff;\n    mov.u32 %r2, %r0;\n" (st-slot)))))
+                 (if (eq (car r) 'ok) (sim/buf-i32-to-list (map-get (nth 1 (cdr r)) "out")) r)))
+    (print "  [OK] shfl.sync operand c (clamp + segmask) for up / down / bfly / idx before the participation check: Sol's down c = 15 and bfly c = 0x101f repros stay in lanes 0..15; valid non-participating sources still fail")
+    t))
+
+;; .b32 / .b64 shl / shr / and / or / xor / not into an .f32 / .f64 register keep the bits (ptxas 12.9.86 and 13.5.79 accept every form below and fold each to a cubin
+;; byte-identical to mov.f32 0f40000000 / mov.f64 0d4000000000000000 / mov.f32 0f40800000 / mov.b32 0xFF802468); shr.u32 / shr.s32 into .f32 and an .f32 shift amount stay rejected.
+(def- test-bits-float-dst () -> bool !io
+  (let ((two (s32 1073741824)) (st "    st.global.f32 [%rd0], %f0;\n") (m2 "    mov.f32 %f1, 0fC0000000;\n") (why "PTX register kind mismatch"))
+    (assert-eq "shr.b32 %f0, 0x80000000, 1 is 0f40000000" two (run1 "" nil (cat "    shr.b32 %f0, 0x80000000, 1;\n" st)))
+    (assert-eq "shr.b32 into .f32 holds the float 2.0 (2.0 + 2.0 = 0f40800000)" (s32 1082130432)
+               (run1 "" nil "    shr.b32 %f0, 0x80000000, 1;\n    add.rn.f32 %f1, %f0, %f0;\n    st.global.f32 [%rd0], %f1;\n"))
+    (assert-eq "shl.b32 %f0, 0x20000000, 1 is 0f40000000" two (run1 "" nil (cat "    shl.b32 %f0, 0x20000000, 1;\n" st)))
+    (assert-eq "and.b32 %f0, -2.0, 0x7FFFFFFF is 0f40000000" two (run1 "" nil (cat m2 "    and.b32 %f0, %f1, 0x7FFFFFFF;\n" st)))
+    (assert-eq "xor.b32 %f0, -2.0, 0x80000000 is 0f40000000" two (run1 "" nil (cat m2 "    xor.b32 %f0, %f1, 0x80000000;\n" st)))
+    (assert-eq "or.b32 %f0, 0x40000000, 0 is 0f40000000" two (run1 "" nil (cat "    mov.u32 %r1, 0x40000000;\n    or.b32 %f0, %r1, 0;\n" st)))
+    (assert-eq "not.b32 %f0, 0xBFFFFFFF is 0f40000000" two (run1 "" nil (cat "    not.b32 %f0, 0xBFFFFFFF;\n" st)))
+    (assert-eq "shr.b32 %f0, 0xFF802468, 0 keeps the signaling NaN payload" (s32 4286588008) (run1 "" nil (cat "    shr.b32 %f0, 0xFF802468, 0;\n" st)))
+    (assert-eq "shl.b64 %fd0, 0x2000000000000000, 1 is 0d4000000000000000" (list 0 1073741824)
+               (run2 "" nil "    shl.b64 %fd0, 0x2000000000000000, 1;\n    st.global.f64 [%rd0], %fd0;\n"))
+    (assert-eq "and.b64 %fd0, -2.0, 0x7FFFFFFFFFFFFFFF is 0d4000000000000000" (list 0 1073741824)
+               (run2 "" nil "    mov.f64 %fd1, 0dC000000000000000;\n    and.b64 %fd0, %fd1, 0x7FFFFFFFFFFFFFFF;\n    st.global.f64 [%rd0], %fd0;\n"))
+    (assert-err-has "shr.u32 into .f32 stays rejected" (launch "" 1 nil (cat "    mov.u32 %r1, 4;\n    shr.u32 %f0, %r1, 1;\n" st)) why)
+    (assert-err-has "shr.s32 into .f32 stays rejected" (launch "" 1 nil (cat "    mov.u32 %r1, 4;\n    shr.s32 %f0, %r1, 1;\n" st)) why)
+    (assert-err-has "shr.b32 with an .f32 shift amount stays rejected" (launch "" 1 nil (cat "    mov.u32 %r1, 4;\n    mov.f32 %f1, 0f3F800000;\n    shr.b32 %f0, %r1, %f1;\n" st)) why)
+    (assert-err-has "shl.b32 with an .f32 shift amount stays rejected" (launch "" 1 nil (cat "    mov.u32 %r1, 4;\n    mov.f32 %f1, 0f3F800000;\n    shl.b32 %f0, %r1, %f1;\n" st)) why)
+    (print "  [OK] .b32 / .b64 shl / shr / and / or / xor / not into .f32 / .f64 destinations keep the bits (incl. a NaN payload); shr.u32 / shr.s32 into .f32 and .f32 shift amounts stay rejected")
+    t))
+
+;; Runs `ins %r0, lit` and returns the stored 32-bit result (signed view).
+(def- c32 ((ins str) (lit str)) -> any (run1 "" nil (cat "    " ins " %r0, " lit ";\n    st.global.u32 [%rd0], %r0;\n")))
+
+;; Runs `ins %rd1, lit` and returns the stored 64-bit result as (lo hi) signed limbs.
+(def- c64 ((ins str) (lit str)) -> (list any) (run2 "" nil (cat "    " ins " %rd1, " lit ";\n    st.global.u64 [%rd0], %rd1;\n")))
+
+;; cvt.rzi.{s32,u32,s64,u64}.f32 narrow a decimal immediate to binary32 before truncating (ptxas 12.9.86 and 13.5.79 fold each to a cubin byte-identical to a mov of the value
+;; below): 16777217.0 -> 16777216, 2147483584.0 -> 2^31 (s32 saturates to 2147483647), 1000000000000.0 -> 999999995904 (s32 / u32 saturate); the .f64 form keeps 16777217.
+(def- test-cvt-rzi-f32-narrowing () -> bool !io
+  (let ((a "16777217.0") (b "2147483584.0") (c "1000000000000.0") (two31 (list (s32 2147483648) 0)) (tera (list (s32 3567583232) 232)))
+    (assert-eq "cvt.rzi.s32.f32 16777217.0" 16777216 (c32 "cvt.rzi.s32.f32" a))
+    (assert-eq "cvt.rzi.s32.f32 2147483584.0 saturates" 2147483647 (c32 "cvt.rzi.s32.f32" b))
+    (assert-eq "cvt.rzi.s32.f32 1000000000000.0 saturates" 2147483647 (c32 "cvt.rzi.s32.f32" c))
+    (assert-eq "cvt.rzi.u32.f32 16777217.0" 16777216 (c32 "cvt.rzi.u32.f32" a))
+    (assert-eq "cvt.rzi.u32.f32 2147483584.0 is 2^31" (s32 2147483648) (c32 "cvt.rzi.u32.f32" b))
+    (assert-eq "cvt.rzi.u32.f32 1000000000000.0 saturates" -1 (c32 "cvt.rzi.u32.f32" c))
+    (assert-eq "cvt.rzi.s64.f32 16777217.0" (list 16777216 0) (c64 "cvt.rzi.s64.f32" a))
+    (assert-eq "cvt.rzi.s64.f32 2147483584.0 is 2^31" two31 (c64 "cvt.rzi.s64.f32" b))
+    (assert-eq "cvt.rzi.s64.f32 1000000000000.0 is 999999995904" tera (c64 "cvt.rzi.s64.f32" c))
+    (assert-eq "cvt.rzi.u64.f32 16777217.0" (list 16777216 0) (c64 "cvt.rzi.u64.f32" a))
+    (assert-eq "cvt.rzi.u64.f32 2147483584.0 is 2^31" two31 (c64 "cvt.rzi.u64.f32" b))
+    (assert-eq "cvt.rzi.u64.f32 1000000000000.0 is 999999995904" tera (c64 "cvt.rzi.u64.f32" c))
+    (assert-eq "cvt.rzi.s64.f64 16777217.0 keeps 16777217" (list 16777217 0) (c64 "cvt.rzi.s64.f64" a))
+    (print "  [OK] cvt.rzi.{s32,u32,s64,u64}.f32 narrow decimal immediates to binary32 (16777217.0, 2147483584.0, 1000000000000.0) as ptxas folds them; .f64 keeps binary64")
+    t))
+
+;; st.global.f64 stores the exact IEEE-754 bits of an .f64 register: a negative NaN with payload (0xFFF8000000001234) and -0.0 survive a direct store (the canonicalizing
+;; bc/f64-to-bits writer gave 0x7FF8000000000000), matching an integer store of the same bits, and an arithmetic f64 value still stores as its numeric bits.
+(def- test-st-global-f64-bit-exact () -> bool !io
+  (let ((nan-lim (list 4660 (s32 4294443008))))
+    (assert-eq "st.global.f64 of a shr.b64-written .f64 negative NaN keeps sign and payload" nan-lim
+               (run2 "" nil "    mov.b64 %rd1, 0xFFF8000000001234;\n    shr.b64 %fd0, %rd1, 0;\n    st.global.f64 [%rd0], %fd0;\n"))
+    (assert-eq "st.global.f64 of a mov.b64-written .f64 negative NaN keeps sign and payload" nan-lim
+               (run2 "" nil "    mov.b64 %rd1, 0xFFF8000000001234;\n    mov.b64 %fd0, %rd1;\n    st.global.f64 [%rd0], %fd0;\n"))
+    (assert-eq "st.global.f64 of a 0d immediate negative NaN keeps sign and payload" nan-lim
+               (run2 "" nil "    st.global.f64 [%rd0], 0dFFF8000000001234;\n"))
+    (assert-eq "st.global.f64 of a positive NaN with payload keeps every bit" (list 4660 2146959360)
+               (run2 "" nil "    mov.b64 %rd1, 0x7FF8000000001234;\n    mov.b64 %fd0, %rd1;\n    st.global.f64 [%rd0], %fd0;\n"))
+    (assert-eq "st.global.f64 of -0.0 keeps the sign bit" (list 0 (s32 2147483648))
+               (run2 "" nil "    st.global.f64 [%rd0], 0d8000000000000000;\n"))
+    (assert-eq "st.global.f64 of 1.5 + 1.5 is 3.0" (list 0 1074266112)
+               (run2 "" nil "    mov.f64 %fd0, 0d3FF8000000000000;\n    add.rn.f64 %fd1, %fd0, %fd0;\n    st.global.f64 [%rd0], %fd1;\n"))
+    (print "  [OK] st.global.f64 stores raw IEEE-754 bits (negative NaN payload, positive NaN payload, -0.0) and ordinary values")
+    t))
+
+;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
@@ -446,5 +889,18 @@
   (test-mov-selp-suffixes)
   (test-bar-sync-ids)
   (test-emit-param-parity)
+  (test-testp-shr-forms)
+  (test-shr-b64-bit-exact)
+  (test-testp-strict-sources)
+  (test-testp-float-immediates)
+  (test-float-literal-ptxas-parity)
+  (test-st-global-f64-bit-exact)
+  (test-f32-decimal-immediates)
+  (test-strtod-erange-parity)
+  (test-shfl-up-shr-b32)
+  (test-shfl-sync-partial-warp)
+  (test-shfl-sync-clamp)
+  (test-bits-float-dst)
+  (test-cvt-rzi-f32-narrowing)
   (print "M12_PTX_INTERP_R16_ALL_PASSED")
   0)

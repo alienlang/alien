@@ -1,0 +1,145 @@
+;;; ext/ml/dw_gpu/dw_engine_leaves.aln -- Pure (--caps none) AlienDW-GPU config validation and arena plan leaves.
+;;;
+;;; Mirrors dw_validate_config / dw_compute_plan_inline in dw_arena_manifest.h + dw_guards.h byte-for-byte
+;;; (the Lean-verified closed-form planner lives in dw_gpu_planner.aln). Inputs are a 36-entry config vector:
+;;; [0..27] u32 fields of DwConfig in declaration order, [28..33] max_build_rows[6], [34] staging, [35] vram budget.
+
+(module dw_engine_leaves
+  (import dw_gpu_planner :as dp)
+  (export dw-leaf-validate dw-leaf-plan dw-leaf-plan-rc)
+
+  ;; Config field indices (DwConfig u32 order).
+  (def- F_ABI () -> i64 0)
+  ;; Config vector index of field size.
+  (def- F_SIZE () -> i64 1)
+  ;; Config vector index of field slots.
+  (def- F_SLOTS () -> i64 3)
+  ;; Config vector index of field rows.
+  (def- F_ROWS () -> i64 4)
+  ;; Config vector index of field eb.
+  (def- F_EB () -> i64 5)
+  ;; Config vector index of field ht.
+  (def- F_HT () -> i64 6)
+  ;; Config vector index of field hp.
+  (def- F_HP () -> i64 7)
+  ;; Config vector index of field hkb.
+  (def- F_HKB () -> i64 8)
+  ;; Config vector index of field groups.
+  (def- F_GROUPS () -> i64 9)
+  ;; Config vector index of field vn.
+  (def- F_VN () -> i64 10)
+  ;; Config vector index of field vd.
+  (def- F_VD () -> i64 11)
+  ;; Config vector index of field vdt.
+  (def- F_VDT () -> i64 12)
+  ;; Config vector index of field q.
+  (def- F_Q () -> i64 13)
+  ;; Config vector index of field k.
+  (def- F_K () -> i64 14)
+  ;; Config vector index of field r.
+  (def- F_R () -> i64 15)
+  ;; Config vector index of field nl.
+  (def- F_NL () -> i64 16)
+  ;; Config vector index of field ms.
+  (def- F_MS () -> i64 17)
+  ;; Config vector index of field deg.
+  (def- F_DEG () -> i64 18)
+  ;; Config vector index of field ul.
+  (def- F_UL () -> i64 19)
+  ;; Config vector index of field un.
+  (def- F_UN () -> i64 20)
+  ;; Config vector index of field ue.
+  (def- F_UE () -> i64 21)
+  ;; Config vector index of field vis.
+  (def- F_VIS () -> i64 22)
+  ;; Config vector index of field itopk.
+  (def- F_ITOPK () -> i64 23)
+  ;; Config vector index of field sw.
+  (def- F_SW () -> i64 24)
+  ;; Config vector index of field rr.
+  (def- F_RR () -> i64 25)
+  ;; Config vector index of field bld.
+  (def- F_BLD () -> i64 26)
+
+  ;; True when v is 0 or 1.
+  (def- bool01 ((v i64)) -> bool (or (fx= v 0) (fx= v 1)))
+  ;; True when v is a non-zero power of two.
+  (def- pow2? ((v i64)) -> bool (and (fx> v 0) (fx= (fxand v (fx- v 1)) 0)))
+  ;; True when any entry of rows[i..n) exceeds cap.
+  (def- rows-over? ((c (vec any)) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((> (at c (fx+ 28 i)) 536870911) t) (t (rows-over? c (fx+ i 1) n))))
+  ;; True when every vec-related field except dtype is zero (vec_dtype == NONE requirement).
+  (def- no-vec-fields? ((c (vec any))) -> bool
+    (and (fx= (at c (F_VN)) 0) (fx= (at c (F_Q)) 0) (fx= (at c (F_VD)) 0) (fx= (at c (F_K)) 0)
+         (fx= (at c (F_R)) 0) (fx= (at c (F_NL)) 0) (fx= (at c (F_MS)) 0) (fx= (at c (F_DEG)) 0)
+         (fx= (at c (F_UL)) 0) (fx= (at c (F_UN)) 0) (fx= (at c (F_UE)) 0)
+         (fx= (at c (F_RR)) 0) (fx= (at c (F_BLD)) 0)))
+  ;; Validates the vector-engine portion of the config (vec_dtype != NONE); returns 0 or DW_ERR_PLAN_INVALID.
+  (def- validate-vec ((c (vec any))) -> i64
+    (let ((vd (at c (F_VD))) (q (at c (F_Q))) (k (at c (F_K))) (r (at c (F_R))) (deg (at c (F_DEG)))
+          (dt (at c (F_VDT))))
+      (cond
+        ((not (or (fx= dt 5) (fx= dt 7) (fx= dt 8) (fx= dt 9) (fx= dt 11))) 2)
+        ((fx> (at c (F_VN)) 2147483646) 2)
+        ((or (fx< vd 1) (fx> vd 4096)) 2)
+        ((not (or (and (fx= q 0) (fx= k 0)) (and (fx>= q 1) (fx<= q 65536) (fx>= k 1) (fx<= k 256)))) 2)
+        ((and (fx> k 0) (or (fx< r k) (fx> r 256))) 2)
+        ((and (fx= k 0) (fx> r 256)) 2)
+        ((or (fx> (at c (F_NL)) 65536) (fx> (at c (F_MS)) 256)) 2)
+        ((not (or (fx= deg 0) (fx= deg 32) (fx= deg 64))) 2)
+        ((and (fx> deg 0)
+              (or (fx< (at c (F_VIS)) 64) (fx> (at c (F_VIS)) 1048576) (fx< (at c (F_ITOPK)) 1)
+                  (fx> (at c (F_ITOPK)) 256) (fx< (at c (F_SW)) 1) (fx> (at c (F_SW)) 16))) 2)
+        ((fx> (at c (F_UL)) 32) 2)
+        (t 0))))
+  ;; Validates a config vector; returns 0, DW_ERR_INVALID_ARG (1) or DW_ERR_PLAN_INVALID (2).
+  (def dw-leaf-validate ((c (vec any))) -> i64
+    (let ((eb (at c (F_EB))) (st (at c (F_SIZE))) (stg (at c 34)))
+      (cond
+        ((or (not (fx= (at c (F_ABI)) 1)) (not (fx= st 176))) 1)
+        ((or (not (bool01 (at c (F_RR)))) (not (bool01 (at c (F_BLD))))) 1)
+        ((or (fx< (at c (F_SLOTS)) 1) (fx> (at c (F_SLOTS)) 256)) 2)
+        ((fx> (at c (F_ROWS)) 2147483646) 2)
+        ((not (or (fx= eb 1) (fx= eb 2) (fx= eb 4) (fx= eb 8))) 2)
+        ((fx> (at c (F_GROUPS)) 536870912) 2)
+        ((and (not (= stg 0)) (or (< stg 4096) (not (= (mod stg 16) 0)) (> stg 268435456))) 2)
+        ((fx> (at c (F_HT)) 6) 2)
+        ((not (or (fx= (at c (F_HKB)) 4) (fx= (at c (F_HKB)) 8))) 2)
+        ((or (fx< (at c (F_HP)) 1) (fx> (at c (F_HP)) 512) (not (pow2? (at c (F_HP))))) 2)
+        ((rows-over? c 0 (at c (F_HT))) 2)
+        ((fx= (at c (F_VDT)) 0) (if (no-vec-fields? c) 0 2))
+        (t (validate-vec c)))))
+
+  ;; Builds the planner config struct from the config vector.
+  (def- to-plan-cfg ((c (vec any))) -> dp/DwPlanCfg
+    (dp/make-dwplancfg (at c (F_SLOTS)) (at c (F_ROWS)) (at c (F_EB)) (at c (F_HT)) (at c (F_HP)) (at c (F_HKB))
+                       (at c (F_GROUPS)) (at c (F_VN)) (at c (F_VD)) (at c (F_VDT)) (at c (F_Q)) (at c (F_K))
+                       (at c (F_R)) (at c (F_NL)) (at c (F_MS)) (at c (F_DEG)) (at c (F_UL)) (at c (F_UN))
+                       (at c (F_UE)) (at c (F_VIS)) (at c (F_ITOPK)) (at c (F_SW)) (at c (F_RR)) (at c (F_BLD))
+                       (at c 28) (at c 29) (at c 30) (at c 31) (at c 32) (at c 33)))
+
+  ;; Bucket slot count of hash table t: 4*b + 17*P when b > 0 and t < max_hash_tables, else 0.
+  (def- bucket-slot ((c (vec any)) (t i64)) -> i64
+    (let ((b (at c (fx+ 28 t))))
+      (if (or (fx>= t (at c (F_HT))) (fx<= b 0)) 0 (fx+ (fx* 4 b) (fx* 17 (at c (F_HP)))))))
+
+  ;; Computes the plan vector (25 u64 values in DwArenaPlan field order) for a validated config.
+  (def- plan-vec ((c (vec any))) -> (vec i64)
+    (let ((r (dp/dw-plan-arena (to-plan-cfg c))))
+      (vec (dp/dwarenaresult-off-r0 r) (dp/dwarenaresult-sz-r0 r) (dp/dwarenaresult-off-r1 r) (dp/dwarenaresult-sz-r1 r)
+           (dp/dwarenaresult-off-r2 r) (dp/dwarenaresult-sz-r2 r) (dp/dwarenaresult-off-r3 r) (dp/dwarenaresult-sz-r3 r)
+           (dp/dwarenaresult-off-r4 r) (dp/dwarenaresult-sz-r4 r) (dp/dwarenaresult-slot-data r) (dp/dwarenaresult-slot-valid r)
+           (bucket-slot c 0) (bucket-slot c 1) (bucket-slot c 2) (bucket-slot c 3) (bucket-slot c 4) (bucket-slot c 5)
+           (dp/dwarenaresult-sz-filter r) (dp/dwarenaresult-sz-sort r) (dp/dwarenaresult-sz-join r)
+           (dp/dwarenaresult-sz-agg r) (dp/dwarenaresult-sz-tpch r) (dp/dwarenaresult-sz-vec r)
+           (dp/dwarenaresult-total-slab r))))
+
+  ;; Validates config then returns (rc . plan-vec): rc 0, validation error, or DW_ERR_VRAM_BUDGET (3).
+  (def dw-leaf-plan ((c (vec any))) -> (pair i64 any)
+    (let ((vr (dw-leaf-validate c)))
+      (if (not (fx= vr 0)) (cons vr (vec))
+        (let* ((p (plan-vec c)) (total (at p 24)) (budget (at c 35)))
+          (if (and (> budget 0) (> total budget)) (cons 3 (vec)) (cons 0 p))))))
+
+  ;; Return code of dw-leaf-plan only.
+  (def dw-leaf-plan-rc ((c (vec any))) -> i64 (car (dw-leaf-plan c))))

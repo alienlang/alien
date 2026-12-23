@@ -1,0 +1,64 @@
+;;; ext/ml/dw_gpu/dw_ptx_all.aln -- Pure-Alien AlienDW-GPU PTX module aggregator (5 modules, 47 kernels).
+;;;
+;;; 100% pure (--caps none). Groups every structured GIR kernel into the driver module ids used by the
+;;; Pure-Alien host engine (1 scan/sort, 2 join/agg, 3 vector exact/IVF-PQ/graph, 4 fast exact L2, 5 Hopper),
+;;; emits each module through ptx_emit_cabi, and verifies it with the strict C-ABI + ISA + O2 verifier.
+
+(module dw_ptx_all
+  (import ptx_emit_cabi :as p)
+  (import dw_ptx_common :as c)
+  (import dw_ptx_scan_sort :as ss)
+  (import dw_ptx_join_agg :as ja)
+  (import dw_ptx_vec_exact :as vx)
+  (import dw_ptx_vec_ivf_graph :as ig)
+  (import dw_ptx_vec_fast :as vf)
+  (export dw-ptx-module-count dw-ptx-module-name dw-ptx-module-target dw-ptx-module-version
+          dw-ptx-module-kernels dw-ptx-module-str dw-ptx-kernel-names dw-ptx-total-kernels)
+
+  ;; Number of driver modules (ids 1..5).
+  (def dw-ptx-module-count () -> i64 5)
+
+  ;; Human-readable module name for id (1-based).
+  (def dw-ptx-module-name ((id i64)) -> str
+    (cond ((fx= id 1) "scan_sort") ((fx= id 2) "join_agg") ((fx= id 3) "vec")
+          ((fx= id 4) "vec_fast") ((fx= id 5) "hopper") (t "")))
+
+  ;; PTX target for module id (Hopper-only primitives use sm_90a, everything else sm_80).
+  (def dw-ptx-module-target ((id i64)) -> sym (if (fx= id 5) 'sm_90a 'sm_80))
+
+  ;; PTX ISA version string for module id.
+  (def dw-ptx-module-version ((id i64)) -> str (if (fx= id 5) "8.0" "7.0"))
+
+  ;; Structured CabiKernels belonging to module id.
+  (def dw-ptx-module-kernels ((id i64)) -> (list p/CabiKernel)
+    (cond ((fx= id 1) (ss/scan-sort-kernels))
+          ((fx= id 2) (ja/join-agg-kernels))
+          ((fx= id 3) (append (vx/vec-exact-kernels) (ig/ivf-graph-kernels)))
+          ((fx= id 4) (vf/vec-fast-kernels))
+          ((fx= id 5) (list (c/k-hopper-mbar-sync)))
+          (t nil)))
+
+  ;; Emits and verifies module id, returning (ok . ptx-text) or (err . message).
+  (def dw-ptx-module-str ((id i64)) -> (pair sym any)
+    (let ((ks (dw-ptx-module-kernels id)))
+      (if (null ks)
+        (cons 'err (cat "unknown DW PTX module id " (str id)))
+        (let ((r (p/emit-cabi-module-ver (dw-ptx-module-target id) (dw-ptx-module-version id) ks)))
+          (if (eq (car r) 'err)
+            r
+            (let ((v (p/verify-cabi-ptx (cdr r))))
+              (if (eq (car v) 'err) (cons 'err (cat "module " (dw-ptx-module-name id) ": " (cdr v))) r)))))))
+
+  ;; Kernel entry names of module id in declaration order.
+  (def dw-ptx-kernel-names ((id i64)) -> (list str)
+    (map-names (dw-ptx-module-kernels id) nil))
+
+  ;; Collects kernel names (accumulator form).
+  (def- map-names ((ks (list p/CabiKernel)) (acc (list str))) -> (list str)
+    (if (null ks) (reverse acc) (map-names (cdr ks) (cons (p/cabikernel-name (car ks)) acc))))
+
+  ;; Total kernel count across all modules.
+  (def dw-ptx-total-kernels () -> i64
+    (fx+ (fx+ (length (dw-ptx-module-kernels 1)) (length (dw-ptx-module-kernels 2)))
+         (fx+ (fx+ (length (dw-ptx-module-kernels 3)) (length (dw-ptx-module-kernels 4)))
+              (length (dw-ptx-module-kernels 5))))))

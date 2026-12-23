@@ -1,0 +1,273 @@
+;;; ext/ml/dw_gpu/test_dw_ptx_oracles.aln -- Functional PTX tests of the AlienDW-GPU top-K heap and the CPU oracle models used by the live suite.
+;;;
+;;; Usage: alien-run --lib-dir <repo>/lib ext/ml/dw_gpu/test_dw_ptx_oracles.aln   (prints DW_PTX_ORACLES_OK on success)
+;;; 1. O(log K) worst-first top-K heap: builds one tiny C-ABI kernel from the SAME dw_ptx_common helpers the exact / rerank / IVF-PQ kernels
+;;;    expand (c-topk-insert-smem-stmts for every candidate, then c-topk-finish-smem-stmts once), emits real PTX through ptx_emit_cabi and runs it
+;;;    on the ml.ptx_interp PTX interpreter, comparing ids and scores with the CPU dw_cand_better model (finite scores, signed zeros, +-Inf, NaN,
+;;;    NULL ids, L2 and inner-product metrics, ties broken on the row id). K = 1, 2, 5, 16, 33, 64 over four streams: random with heavy score
+;;;    ties, strictly improving (every candidate replaces the root: the O(N*K) worst case of a sorted array), strictly worsening (every candidate
+;;;    rejected) and a non-finite mix.
+;;; 2. The CPU 64-bit key mixer (dw_cpu_model mix64) equals the emitted c-mix64-stmts PTX bit for bit, so the graph seed-node oracle of
+;;;    test_dw_gpu_live.aln (dw_cpu_model graph-seed-ids) rests on a proven model.
+;;; 3. The work-efficient 256-thread exclusive block scan (c-blk-excl-scan-256-stmts: shfl.sync.up warp scans + 2 bar.sync) shared by
+;;;    dw_wave_scan_local_kernel and dw_wave_scan_blks_kernel: a 256-thread unit kernel built the way both callers use it (a carry stored to
+;;;    shared memory by thread 0 BEFORE the scan and read by every thread after it, so the caller's reliance on the scan's barriers is
+;;;    exercised) runs on ml.ptx_interp and must equal the CPU exclusive prefix sum and block total modulo 2^64 bit for bit (full 64-bit random
+;;;    values that wrap, all-ones, zeros, single non-zero values at warp edges, small integers).
+
+(import ptx_emit_cabi :as p)
+(import dw_ptx_common :as c)
+(import dw_cpu_model :as cm)
+(import ml.num :as num)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+
+;; Worst score of the metric (+Inf for L2, -Inf for inner product), the initial value of every empty heap slot.
+(def- worst-score ((metric i64)) -> f64 (if (fx= metric 0) (num/f64-inf) (num/f64-ninf)))
+;; Inserts (sc . id) into the best-first sorted list lst.
+(def- ref-insert ((lst (list any)) (sc f64) (id i64) (metric i64)) -> (list any)
+  (cond ((null lst) (list (cons sc id)))
+        ((cm/cand-better? sc id (car (car lst)) (cdr (car lst)) metric) (cons (cons sc id) lst))
+        (t (cons (car lst) (ref-insert (cdr lst) sc id metric)))))
+;; Sorted best-first reference of all candidates (sc list, id list) for metric.
+(def- ref-sorted ((scs (list any)) (ids (list any)) (metric i64) (acc (list any))) -> (list any)
+  (if (null scs) acc (ref-sorted (cdr scs) (cdr ids) metric (ref-insert acc (car scs) (car ids) metric))))
+;; First k entries of the sorted reference, padded with the (worst, NULL) empty slot up to k entries.
+(def- ref-topk ((sorted (list any)) (k i64) (metric i64)) -> (list any)
+  (cond ((fx<= k 0) nil)
+        ((null sorted) (cons (cons (worst-score metric) 4294967295) (ref-topk nil (fx- k 1) metric)))
+        (t (cons (car sorted) (ref-topk (cdr sorted) (fx- k 1) metric)))))
+
+;; ----- the unit kernel -----
+;; Byte address of shared top-K entry idx-e (8 B per entry).
+(def- ent ((idx-e any)) -> (list any)
+  (p/c-binop 'u32 'add (p/c-smem-base "s_top") (p/c-binop 'u32 'shl idx-e (c/c-u32 3))))
+;; Statements of thread 0: fill k empty slots, insert n candidates, finish (heap sort), copy the k sorted entries to the outputs.
+(def- unit-body () -> (list any)
+  (list
+    (p/c-let "worst" 'f32 (c/c-worst-score-expr (c/c-v32 "metric")))
+    (p/c-for "i" 'u32 (c/c-u32 0) (c/c-v32 "k") (c/c-u32 1)
+      (list (p/c-st 'shared 'f32 (ent (c/c-v32 "i")) (c/c-vf32 "worst"))
+            (p/c-st 'shared 'u32 (p/c-binop 'u32 'add (ent (c/c-v32 "i")) (c/c-u32 4)) (c/c-u32 4294967295))))
+    (p/c-for "j" 'u32 (c/c-u32 0) (c/c-v32 "n") (c/c-u32 1)
+      (list
+        (p/c-let "sc" 'f32 (p/c-ld 'f32 'global (p/c-ptr-add (c/c-v64 "in_sc") (p/c-binop 'u64 'shl (p/c-cast 'u64 'u32 (c/c-v32 "j")) (c/c-u32 2)))))
+        (p/c-let "id" 'u32 (p/c-ld 'u32 'global (p/c-ptr-add (c/c-v64 "in_id") (p/c-binop 'u64 'shl (p/c-cast 'u64 'u32 (c/c-v32 "j")) (c/c-u32 2)))))
+        (p/c-seq (c/c-topk-insert-smem-stmts (p/c-smem-base "s_top") (c/c-v32 "k") (c/c-vf32 "sc") (c/c-v32 "id") (c/c-v32 "metric")))))
+    (p/c-seq (c/c-topk-finish-smem-stmts (p/c-smem-base "s_top") (c/c-v32 "k") (c/c-v32 "metric")))
+    (p/c-for "m" 'u32 (c/c-u32 0) (c/c-v32 "k") (c/c-u32 1)
+      (list
+        (p/c-st 'global 'f32 (p/c-ptr-add (c/c-v64 "out_sc") (p/c-binop 'u64 'shl (p/c-cast 'u64 'u32 (c/c-v32 "m")) (c/c-u32 2)))
+                (p/c-ld 'f32 'shared (ent (c/c-v32 "m"))))
+        (p/c-st 'global 'u32 (p/c-ptr-add (c/c-v64 "out_id") (p/c-binop 'u64 'shl (p/c-cast 'u64 'u32 (c/c-v32 "m")) (c/c-u32 2)))
+                (p/c-ld 'u32 'shared (p/c-binop 'u32 'add (ent (c/c-v32 "m")) (c/c-u32 4))))))))
+;; The unit kernel: every pointer parameter is followed by its u64 length (the PTX interpreter slice convention).
+(def- unit-kernel () -> p/CabiKernel
+  (p/make-cabikernel
+    "topk_heap_unit"
+    (list (p/cparam-ptr "in_sc") (p/cparam-scalar "in_sc_len" 'u64) (p/cparam-ptr "in_id") (p/cparam-scalar "in_id_len" 'u64)
+          (p/cparam-scalar "n" 'u32) (p/cparam-scalar "k" 'u32) (p/cparam-scalar "metric" 'u32)
+          (p/cparam-ptr "out_sc") (p/cparam-scalar "out_sc_len" 'u64) (p/cparam-ptr "out_id") (p/cparam-scalar "out_id_len" 'u64))
+    32 nil
+    (list (p/csmem-static "s_top" 8 512))
+    (list (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+          (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0)) (unit-body) nil))))
+
+;; ----- streams -----
+;; Deterministic LCG step.
+(def- lcg ((s i64)) -> i64 (mod (fx+ (fx* s 1103515245) 12345) 2147483648))
+;; Unique pseudo-random row id for candidate index i (7919 is prime, so i -> id is injective for i < 100003).
+(def- id-of ((i i64)) -> i64 (mod (fx* (fx+ i 1) 7919) 100003))
+;; Random stream: scores are multiples of 0.25 in [-2, 2] (many exact ties), ids unique.
+(def- gen-random ((i i64) (n i64) (s i64) (scs (list any)) (ids (list any))) -> (pair any any)
+  (if (fx>= i n) (cons (reverse scs) (reverse ids))
+    (let ((s2 (lcg s)))
+      (gen-random (fx+ i 1) n s2 (cons (* 0.25 (f64 (fx- (mod (fx/ s2 65536) 17) 8))) scs) (cons (id-of i) ids)))))
+;; Strictly improving (dir 1) or strictly worsening (dir 0) stream for the metric: every candidate beats (or loses to) all earlier ones.
+(def- gen-mono ((i i64) (n i64) (better-up bool) (scs (list any)) (ids (list any))) -> (pair any any)
+  (if (fx>= i n) (cons (reverse scs) (reverse ids))
+    (gen-mono (fx+ i 1) n better-up (cons (* 0.5 (f64 (if better-up i (fx- n i)))) scs) (cons (id-of i) ids))))
+;; Non-finite and signed-zero mix: NaN, +Inf, -Inf, -0.0, +0.0 and finite scores with unique ids.
+(def- special-score ((i i64)) -> f64
+  (cond ((fx= (mod i 11) 0) (num/f64-nan)) ((fx= (mod i 13) 0) (num/f64-inf)) ((fx= (mod i 17) 0) (num/f64-ninf))
+        ((fx= (mod i 19) 0) (num/f64-neg-zero)) ((fx= (mod i 23) 0) 0.0) (t (* 0.25 (f64 (fx- (mod (fx* i 5) 9) 4))))))
+;; Builds the special-value stream of n candidates.
+(def- gen-special ((i i64) (n i64) (scs (list any)) (ids (list any))) -> (pair any any)
+  (if (fx>= i n) (cons (reverse scs) (reverse ids))
+    (gen-special (fx+ i 1) n (cons (special-score i) scs) (cons (id-of i) ids))))
+;; Stream of kind (0 random, 1 improving, 2 worsening, 3 special) for metric: improving means better under the metric.
+(def- gen-stream ((kind i64) (n i64) (metric i64)) -> (pair any any)
+  (cond ((fx= kind 0) (gen-random 0 n (fx+ 17 n) nil nil))
+        ((fx= kind 3) (gen-special 0 n nil nil))
+        (t (gen-mono 0 n (if (fx= kind 1) (fx= metric 1) (fx= metric 0)) nil nil))))
+
+;; ----- launch + compare -----
+;; Pushes the wrapped signed 32-bit form of every id of ids into a persistent vector.
+(def- ids->pvec ((ids (list any)) (pv any)) -> any
+  (if (null ids) pv (ids->pvec (cdr ids) (pvec-push pv (num/u32-to-i32 (car ids))))))
+;; Launch arguments: input scores / ids, n, k, metric, and zeroed output buffers of k entries.
+(def- launch-args ((scs (list any)) (ids (list any)) (k i64) (metric i64)) -> (list any)
+  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list scs)) (sim/sim-arg-slice 'i32 (sim/make-simbuf -1 'i32 (ids->pvec ids (pvec-empty))))
+        (sim/sim-arg-scalar 'u32 (length scs)) (sim/sim-arg-scalar 'u32 k) (sim/sim-arg-scalar 'u32 metric)
+        (sim/sim-arg-slice 'f32 (sim/buf-f32-make k 0.0)) (sim/sim-arg-slice 'i32 (sim/buf-i32-make k 0))))
+;; True when the interpreter score got matches the expected one (NaN matches NaN, otherwise exact equality).
+(def- score-eq? ((got f64) (want f64)) -> bool
+  (if (num/f64-nan-p want) (num/f64-nan-p got) (f64= got want)))
+;; True when the got (scores, ids) equal the expected (sc . id) list entry by entry.
+(def- same? ((gs (list any)) (gi (list any)) (want (list any))) -> bool
+  (cond ((null want) t)
+        ((not (and (score-eq? (car gs) (car (car want))) (fx= (num/i32-to-u32 (car gi)) (cdr (car want))))) nil)
+        (t (same? (cdr gs) (cdr gi) (cdr want)))))
+;; Runs one (k, metric, kind) case and fails with a diagnostic unless the heap output equals the CPU sorted top-K.
+(def- run-case ((ptx str) (k i64) (metric i64) (kind i64) (n i64)) -> i64 !io
+  (let* ((st (gen-stream kind n metric)) (want (ref-topk (ref-sorted (car st) (cdr st) metric nil) k metric))
+         (r (pi/ptx-launch ptx (list 1 1 1) (list 32 1 1) (launch-args (car st) (cdr st) k metric) 100000000)))
+    (if (not (eq (car r) 'ok))
+      (error (cat "topk heap PTX launch failed (k=" (str k) " metric=" (str metric) " kind=" (str kind) "): " (format-sexp r)))
+      (let* ((outs (nth 1 (cdr r))) (gs (sim/buf-f32-to-list (map-get outs "out_sc"))) (gi (sim/buf-i32-to-list (map-get outs "out_id"))))
+        (if (same? gs gi want) 1
+          (error (cat "topk heap mismatch k=" (str k) " metric=" (str metric) " kind=" (str kind) " got " (format-sexp gs) " " (format-sexp gi)
+                      " want " (format-sexp want))))))))
+;; Runs every stream kind for (k, metric); returns the number of cases run.
+(def- run-kinds ((ptx str) (k i64) (metric i64) (kind i64)) -> i64 !io
+  (if (fx> kind 3) 0 (fx+ (run-case ptx k metric kind 70) (run-kinds ptx k metric (fx+ kind 1)))))
+;; Runs both metrics for k.
+(def- run-k ((ptx str) (k i64)) -> i64 !io (fx+ (run-kinds ptx k 0 0) (run-kinds ptx k 1 0)))
+;; Runs every k of ks.
+(def- run-ks ((ptx str) (ks (list i64))) -> i64 !io
+  (if (null ks) 0 (fx+ (run-k ptx (car ks)) (run-ks ptx (cdr ks)))))
+
+;; ----- 64-bit key mixer parity -----
+;; Kernel computing c-mix64-stmts(kk, sd) on thread 0 into out[0] (u64).
+(def- mix-kernel () -> p/CabiKernel
+  (p/make-cabikernel
+    "mix64_unit"
+    (list (p/cparam-scalar "kk" 'u64) (p/cparam-scalar "sd" 'u64) (p/cparam-ptr "out") (p/cparam-scalar "out_len" 'u64))
+    32 nil nil
+    (list (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+          (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0))
+            (append (c/c-mix64-stmts "h" (c/c-v64 "kk") (c/c-v64 "sd"))
+                    (list (p/c-st 'global 'u64 (c/c-v64 "out") (c/c-v64 "h"))))
+            nil))))
+;; Runs the mixer kernel on (k, seed) and returns the u64 limb pair it stored.
+(def- run-mix ((ptx str) (k any) (seed any)) -> any !io
+  (let ((r (pi/ptx-launch ptx (list 1 1 1) (list 32 1 1)
+             (list (sim/sim-arg-scalar 'u64 k) (sim/sim-arg-scalar 'u64 seed) (sim/sim-arg-slice 'i64 (sim/buf-i64-make 1 (num/u64-make 0 0))))
+             1000000)))
+    (if (eq (car r) 'ok) (car (sim/buf-i64-to-list (map-get (nth 1 (cdr r)) "out")))
+      (error (cat "mix64 PTX launch failed: " (format-sexp r))))))
+;; Fails unless the emitted mixer equals dw_cpu_model mix64 for (k, seed); returns 1.
+(def- mix-case ((ptx str) (k any) (seed any)) -> i64 !io
+  (let ((got (run-mix ptx k seed)) (want (cm/mix64 k seed)))
+    (if (and (fx= (num/u64-lo got) (num/u64-lo want)) (fx= (num/u64-hi got) (num/u64-hi want))) 1
+      (error (cat "mix64 PTX != CPU model for k=" (format-sexp k) " seed=" (format-sexp seed) ": " (format-sexp got) " vs " (format-sexp want))))))
+;; Runs the mixer parity vectors, including the graph-kernel key shape q * 131 + s with the live suite seed; returns the case count.
+(def- run-mix-cases ((ptx str)) -> i64 !io
+  (+ (mix-case ptx (num/u64-make 0 0) (num/u64-make 0 0)) (mix-case ptx (num/u64-make 1 0) (num/u64-make 12345 0))
+     (mix-case ptx (num/u64-make 136 0) (num/u64-make 12345 0)) (mix-case ptx (num/u64-make 4294967295 4294967295) (num/u64-make 7 0))
+     (mix-case ptx (num/u64-make 3 2) (num/u64-make 4294967295 2147483648))))
+;; True when every seed set of the live suite (4 queries, entry 0, itopk 16, 64 nodes) holds at least k distinct nodes, so the top-k is never padded.
+(def- seed-sets-ok? ((q i64) (k i64)) -> bool
+  (cond ((fx>= q 4) t)
+        ((fx< (length (cm/graph-seed-ids q 12345 0 16 64)) k) nil)
+        (t (seed-sets-ok? (fx+ q 1) k))))
+
+;; ----- work-efficient block scan -----
+;; 256-thread kernel: v = in[tid]; tid 0 stores carry to s_c0 before the scan; after c-blk-excl-scan-256-stmts every thread writes out_ex[tid] = s_c0 + ex and tid 0 writes the total to out_tot[0].
+(def- scan-kernel () -> p/CabiKernel
+  (p/make-cabikernel
+    "blk_scan_unit"
+    (list (p/cparam-ptr "in_v") (p/cparam-scalar "in_v_len" 'u64) (p/cparam-scalar "carry" 'u64)
+          (p/cparam-ptr "out_ex") (p/cparam-scalar "out_ex_len" 'u64) (p/cparam-ptr "out_tot") (p/cparam-scalar "out_tot_len" 'u64))
+    256 nil
+    (list (p/csmem-static "s_buf" 8 2048) (p/csmem-static "s_c0" 8 8))
+    (append
+      (list (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+            (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0)) (list (p/c-st 'shared 'u64 (p/c-smem-base "s_c0") (c/c-v64 "carry"))) nil)
+            (p/c-let "v" 'u64 (p/c-ld 'u64 'global (p/c-ptr-add (c/c-v64 "in_v") (p/c-binop 'u64 'shl (p/c-cast 'u64 'u32 (c/c-v32 "tid")) (c/c-u32 3))))))
+      (append
+        (c/c-blk-excl-scan-256-stmts (p/c-smem-base "s_buf") (c/c-v32 "tid") (c/c-v64 "v") "ex" "tot")
+        (list
+          (p/c-st 'global 'u64 (p/c-ptr-add (c/c-v64 "out_ex") (p/c-binop 'u64 'shl (p/c-cast 'u64 'u32 (c/c-v32 "tid")) (c/c-u32 3)))
+                  (p/c-binop 'u64 'add (p/c-ld 'u64 'shared (p/c-smem-base "s_c0")) (c/c-v64 "ex")))
+          (p/c-if (p/c-cmp 'eq 'u32 (c/c-v32 "tid") (c/c-u32 0)) (list (p/c-st 'global 'u64 (c/c-v64 "out_tot") (c/c-v64 "tot"))) nil))))))
+;; Pushes every U64 of xs into a persistent vector.
+(def- u64s->pvec ((xs (list any)) (pv any)) -> any (if (null xs) pv (u64s->pvec (cdr xs) (pvec-push pv (car xs)))))
+;; CPU reference: (carry + exclusive prefix) for every element plus the total, all modulo 2^64; returns (ex-list . total).
+(def- ref-scan ((xs (list any)) (carry any) (acc any) (out (list any))) -> (pair any any)
+  (if (null xs) (cons (reverse out) acc)
+    (ref-scan (cdr xs) carry (num/u64-add acc (car xs)) (cons (num/u64-add carry acc) out))))
+;; True when the U64 lists a and b are equal element by element.
+(def- u64s-eq? ((a (list any)) (b (list any))) -> bool
+  (cond ((and (null a) (null b)) t) ((or (null a) (null b)) nil)
+        ((and (fx= (num/u64-lo (car a)) (num/u64-lo (car b))) (fx= (num/u64-hi (car a)) (num/u64-hi (car b)))) (u64s-eq? (cdr a) (cdr b)))
+        (t nil)))
+;; Runs the scan kernel on the 256 values xs with carry and fails unless every prefix and the total equal the CPU reference; returns 1.
+(def- scan-case ((ptx str) (tag str) (xs (list any)) (carry any)) -> i64 !io
+  (let* ((want (ref-scan xs (num/u64-make 0 0) (num/u64-make 0 0) nil)) (want-ex (add-all carry (car want) nil))
+         (r (pi/ptx-launch ptx (list 1 1 1) (list 256 1 1)
+              (list (sim/sim-arg-slice 'i64 (sim/make-simbuf -1 'i64 (u64s->pvec xs (pvec-empty)))) (sim/sim-arg-scalar 'u64 carry)
+                    (sim/sim-arg-slice 'i64 (sim/buf-i64-make 256 (num/u64-make 0 0))) (sim/sim-arg-slice 'i64 (sim/buf-i64-make 1 (num/u64-make 0 0))))
+              200000000)))
+    (if (not (eq (car r) 'ok)) (error (cat "block scan PTX launch failed (" tag "): " (format-sexp r)))
+      (let* ((outs (nth 1 (cdr r))) (gex (sim/buf-i64-to-list (map-get outs "out_ex"))) (gtot (sim/buf-i64-to-list (map-get outs "out_tot"))))
+        (if (and (u64s-eq? gex want-ex) (u64s-eq? gtot (list (cdr want)))) 1
+          (error (cat "block scan mismatch (" tag "): got tot " (format-sexp gtot) " want " (format-sexp (cdr want)))))))))
+;; 64-bit LCG step on U64 limb pairs (Knuth MMIX constants), the source of full-width random scan inputs.
+(def- lcg64 ((x any)) -> any (num/u64-add (num/u64-mul x (num/u64-make 1284865837 1481765933)) (num/u64-make 4150755663 335903614)))
+;; n successive lcg64 values after seed.
+(def- rand-u64s ((n i64) (x any) (acc (list any))) -> (list any) (if (fx<= n 0) (reverse acc) (let ((y (lcg64 x))) (rand-u64s (fx- n 1) y (cons y acc)))))
+;; carry + e (modulo 2^64) for every U64 e of xs, in order.
+(def- add-all ((carry any) (xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (add-all carry (cdr xs) (cons (num/u64-add carry (car xs)) acc))))
+;; The 256 values f(i) for i = 255 down to 0 consed onto acc, i.e. (f 0) .. (f 255) in index order; f is selected by kind: 0 = v at index k and zero elsewhere, 1 = v everywhere,
+;; 2 = the small integer i + 1.
+(def- gen-256 ((kind i64) (k i64) (v any) (i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) acc
+    (gen-256 kind k v (fx- i 1)
+             (cons (cond ((fx= kind 1) v) ((fx= kind 2) (num/u64-make (fx+ i 1) 0)) ((fx= i k) v) (t (num/u64-make 0 0))) acc))))
+;; 256 values: v at index k, zero elsewhere.
+(def- one-hot ((k i64) (v any)) -> (list any) (gen-256 0 k v 255 nil))
+;; Runs every scan case (both caller shapes: carry 0 as dw_wave_scan_local_kernel, a non-zero carry as dw_wave_scan_blks_kernel); returns the case count.
+(def- run-scan-cases ((ptx str)) -> i64 !io
+  (let ((z (num/u64-make 0 0)) (big (num/u64-make 4294967295 4294967295)) (c1 (num/u64-make 123456789 2271560481)))
+    (+ (scan-case ptx "random 64-bit, carry 0" (rand-u64s 256 (num/u64-make 7 0) nil) z)
+       (scan-case ptx "random 64-bit, wrapping carry" (rand-u64s 256 (num/u64-make 99 1) nil) c1)
+       (scan-case ptx "all ones (wraps every step)" (gen-256 1 0 big 255 nil) big)
+       (scan-case ptx "zeros" (gen-256 1 0 z 255 nil) z)
+       (scan-case ptx "small integers" (gen-256 2 0 z 255 nil) z)
+       (scan-case ptx "one-hot lane 0" (one-hot 0 big) z) (scan-case ptx "one-hot lane 31" (one-hot 31 c1) z)
+       (scan-case ptx "one-hot lane 32" (one-hot 32 c1) c1) (scan-case ptx "one-hot lane 224" (one-hot 224 big) z)
+       (scan-case ptx "one-hot lane 255" (one-hot 255 c1) z))))
+
+;; ----- compare-and-swap emission -----
+;; Kernel with a b32 and a b64 c-atom-cas (the first-error-wins device error word and the 64-bit claim paths of the engine kernels).
+(def- cas-kernel () -> p/CabiKernel
+  (p/make-cabikernel
+    "cas_unit"
+    (list (p/cparam-ptr "outp"))
+    32 nil nil
+    (list (p/c-atom-cas "" 'global 'b32 (c/c-v64 "outp") (p/c-lit 'b32 0) (p/c-lit 'b32 6))
+          (p/c-let "casold" 'b64 (p/c-lit 'b64 0))
+          (p/c-atom-cas "casold" 'global 'b64 (c/c-v64 "outp") (p/c-lit 'b64 0) (p/c-lit 'b64 7)))))
+;; True when text contains sub.
+(def- contains? ((text str) (sub str)) -> bool (fx>= (string-find text sub 0) 0))
+;; Fails unless c-atom-cas emits the two-operand atom.global.cas.b32 / .b64 forms; returns the number of forms (2).
+(def- cas-check () -> i64 !io
+  (let ((r (p/emit-cabi-module-ver 'sm_80 "7.0" (list (cas-kernel)))))
+    (cond
+      ((eq (car r) 'err) (error (cat "c-atom-cas kernel emit failed: " (cdr r))))
+      ((and (contains? (cdr r) "atom.global.cas.b32 ") (contains? (cdr r) "atom.global.cas.b64 ")) 2)
+      (t (error "c-atom-cas must emit atom.global.cas.b32 and atom.global.cas.b64")))))
+
+;; Emits both unit kernels, runs the heap and mixer cases and checks the seed-set model.
+(let ((m (p/emit-cabi-module-ver 'sm_80 "7.0" (list (unit-kernel))))
+      (x (p/emit-cabi-module-ver 'sm_80 "7.0" (list (mix-kernel))))
+      (sc (p/emit-cabi-module-ver 'sm_80 "7.0" (list (scan-kernel)))))
+  (cond
+    ((eq (car m) 'err) (error (cat "topk heap unit kernel emit failed: " (cdr m))))
+    ((eq (car x) 'err) (error (cat "mix64 unit kernel emit failed: " (cdr x))))
+    ((eq (car sc) 'err) (error (cat "block scan unit kernel emit failed: " (cdr sc))))
+    ((not (seed-sets-ok? 0 5)) (error "graph seed model yields fewer than 5 distinct seeds for a live-suite query"))
+    (t (print (cat "DW_PTX_ORACLES_OK heap_cases=" (str (run-ks (cdr m) (list 1 2 5 16 33 64))) " mix_cases=" (str (run-mix-cases (cdr x)))
+                " cas_forms=" (str (cas-check)) " scan_cases=" (str (run-scan-cases (cdr sc))) "\n")))))

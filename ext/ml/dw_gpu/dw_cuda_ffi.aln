@@ -1,0 +1,309 @@
+;;; ext/ml/dw_gpu/dw_cuda_ffi.aln -- CUDA Driver API (via the h100_cu_driver.c -DALIEN_DW_GPU_SHIM dlopen trampoline), libc, and h100 launch FFI.
+;;;
+;;; Zero nvcc, zero libcudart, zero CUDA SDK headers. CUDA calls go through one 6-integer-argument gate
+;;; (dw_cu_call) resolved against libcuda.so.1 at first use; kernels are pinned and launched through the shared
+;;; ext/ml/hopper/h100_cu_driver.c CUlibrary shim (+0 C LOC). Also hosts the public C-ABI constants.
+
+(module dw_cuda_ffi
+  (export
+    DW_ABI DW_OK DW_ERR_INVALID_ARG DW_ERR_PLAN_INVALID DW_ERR_VRAM_BUDGET DW_ERR_BOUNDS DW_ERR_UNSUPPORTED
+    DW_ERR_OUT_CAPACITY DW_ERR_DUPLICATE_KEY DW_ERR_OVERFLOW DW_ERR_BUSY DW_ERR_POISONED DW_ERR_CUDA
+    DW_NULL_ROW DW_MAX_ROWS DW_MAX_CTAS DW_MAX_GRAPH_CTAS DW_FILTER_TILE DW_SORT_TILE_MIN DW_CTRL_BYTES
+    DW_T_I32 DW_T_U32 DW_T_I64 DW_T_U64 DW_T_F32 DW_T_F64 DW_T_F16 DW_T_BF16 DW_T_I8 DW_T_U8 DW_T_FP8
+    dw-dtype-bytes dw-align-up dw-align-up64 dw-align256 dw-next-pow2
+    c-calloc c-free c-memcpy c-memset c-mu-init c-mu-destroy c-mu-lock c-mu-unlock c-cv-wait c-cv-broadcast
+    CU_INIT CU_DEV_COUNT CU_DEV_GET CU_DEV_ATTR CU_PRIM_RETAIN CU_PRIM_RELEASE CU_CTX_PUSH CU_CTX_POP
+    CU_MEM_INFO CU_MEM_ALLOC CU_MEM_FREE CU_MEM_ALLOC_HOST CU_MEM_FREE_HOST CU_MEMSET8 CU_HTOD CU_DTOH
+    CU_MEMCPY2D CU_STREAM_NEW CU_STREAM_DEL CU_STREAM_SYNC CU_STREAM_WAIT CU_EVENT_NEW CU_EVENT_DEL
+    CU_EVENT_REC CU_EVENT_SYNC CU_EVENT_ELAPSED CU_CTX_SYNC CU_MEMSET32
+    CU_ERR_NO_DEVICE CU_ERR_NO_LIB CU_ERR_NO_SYM CU_ERR_NO_LOAD cu cu-init cu-dev-count cu-dev-attr cu-prim-retain cu-prim-release cu-ctx-push cu-ctx-pop cu-mem-info cu-alloc cu-free
+    cu-alloc-host cu-free-host cu-memset cu-htod cu-dtoh cu-copy2d-htod cu-stream-new cu-stream-del
+    cu-stream-sync cu-stream-wait cu-event-new cu-event-del cu-event-rec cu-event-sync cu-event-elapsed
+    cu-ctx-sync dw-pin-mod dw-drv-launch f32-bits dw-narrow dw-reg-mu dw-reg-cv dw-reg-buf)
+
+  ;; ----- Public C-ABI v1 constants (match dw_abi_types.h) -----
+  (def DW_ABI () -> i64 1)
+  ;; Public C-ABI v1 constant DW_OK.
+  (def DW_OK () -> i64 0)
+  ;; Public C-ABI v1 error code DW_ERR_INVALID_ARG.
+  (def DW_ERR_INVALID_ARG () -> i64 1)
+  ;; Public C-ABI v1 error code DW_ERR_PLAN_INVALID.
+  (def DW_ERR_PLAN_INVALID () -> i64 2)
+  ;; Public C-ABI v1 error code DW_ERR_VRAM_BUDGET.
+  (def DW_ERR_VRAM_BUDGET () -> i64 3)
+  ;; Public C-ABI v1 error code DW_ERR_BOUNDS.
+  (def DW_ERR_BOUNDS () -> i64 4)
+  ;; Public C-ABI v1 error code DW_ERR_UNSUPPORTED.
+  (def DW_ERR_UNSUPPORTED () -> i64 5)
+  ;; Public C-ABI v1 error code DW_ERR_OUT_CAPACITY.
+  (def DW_ERR_OUT_CAPACITY () -> i64 6)
+  ;; Public C-ABI v1 error code DW_ERR_DUPLICATE_KEY.
+  (def DW_ERR_DUPLICATE_KEY () -> i64 7)
+  ;; Public C-ABI v1 error code DW_ERR_OVERFLOW.
+  (def DW_ERR_OVERFLOW () -> i64 8)
+  ;; Public C-ABI v1 error code DW_ERR_BUSY.
+  (def DW_ERR_BUSY () -> i64 9)
+  ;; Public C-ABI v1 error code DW_ERR_POISONED.
+  (def DW_ERR_POISONED () -> i64 10)
+  ;; Public C-ABI v1 error code DW_ERR_CUDA.
+  (def DW_ERR_CUDA () -> i64 11)
+  ;; Public C-ABI v1 constant DW_NULL_ROW.
+  (def DW_NULL_ROW () -> i64 4294967295)
+  ;; Public C-ABI v1 constant DW_MAX_ROWS.
+  (def DW_MAX_ROWS () -> i64 2147483646)
+  ;; Public C-ABI v1 constant DW_MAX_CTAS.
+  (def DW_MAX_CTAS () -> i64 512)
+  ;; Public C-ABI v1 constant DW_MAX_GRAPH_CTAS.
+  (def DW_MAX_GRAPH_CTAS () -> i64 512)
+  ;; Public C-ABI v1 constant DW_FILTER_TILE.
+  (def DW_FILTER_TILE () -> i64 4096)
+  ;; Public C-ABI v1 constant DW_SORT_TILE_MIN.
+  (def DW_SORT_TILE_MIN () -> i64 4096)
+  ;; Public C-ABI v1 constant DW_CTRL_BYTES.
+  (def DW_CTRL_BYTES () -> i64 2048)
+  ;; Physical dtype enum value DW_TYPE_I32.
+  (def DW_T_I32 () -> i64 1)
+  ;; Physical dtype enum value DW_TYPE_U32.
+  (def DW_T_U32 () -> i64 2)
+  ;; Physical dtype enum value DW_TYPE_I64.
+  (def DW_T_I64 () -> i64 3)
+  ;; Physical dtype enum value DW_TYPE_U64.
+  (def DW_T_U64 () -> i64 4)
+  ;; Physical dtype enum value DW_TYPE_F32.
+  (def DW_T_F32 () -> i64 5)
+  ;; Physical dtype enum value DW_TYPE_F64.
+  (def DW_T_F64 () -> i64 6)
+  ;; Physical dtype enum value DW_TYPE_F16.
+  (def DW_T_F16 () -> i64 7)
+  ;; Physical dtype enum value DW_TYPE_BF16.
+  (def DW_T_BF16 () -> i64 8)
+  ;; Physical dtype enum value DW_TYPE_I8.
+  (def DW_T_I8 () -> i64 9)
+  ;; Physical dtype enum value DW_TYPE_U8.
+  (def DW_T_U8 () -> i64 10)
+  ;; Physical dtype enum value DW_TYPE_FP8.
+  (def DW_T_FP8 () -> i64 11)
+
+  ;; Element byte width of a physical dtype (0 for none/unknown).
+  (def dw-dtype-bytes ((dt i64)) -> i64
+    (cond ((or (fx= dt 9) (fx= dt 10) (fx= dt 11)) 1)
+          ((or (fx= dt 7) (fx= dt 8)) 2)
+          ((or (fx= dt 1) (fx= dt 2) (fx= dt 5)) 4)
+          ((or (fx= dt 3) (fx= dt 4) (fx= dt 6)) 8)
+          (t 0)))
+
+  ;; Aligns non-negative x up to power-of-two a (0 when a <= 0).
+  (def dw-align-up ((x int) (a i64)) -> int
+    (if (<= a 0) 0 (* (/ (+ x (- a 1)) a) a)))
+
+  ;; i64 variant of dw-align-up for bounded values (fixnum arithmetic).
+  (def dw-align-up64 ((x i64) (a i64)) -> i64 (if (fx<= a 0) 0 (fx* (fx/ (fx+ x (fx- a 1)) a) a)))
+
+  ;; Aligns x up to 256 bytes.
+  (def dw-align256 ((x int)) -> int (dw-align-up x 256))
+
+  ;; Smallest power of two >= x (1 for x <= 1).
+  (def dw-next-pow2 ((x int)) -> int (np2-go x 1))
+
+  ;; Doubling loop for dw-next-pow2.
+  (def- np2-go ((x int) (p int)) -> int (if (>= p x) p (np2-go x (* p 2))))
+
+  ;; ----- libc / pthread -----
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-mu-init "pthread_mutex_init" ((m c-ptr) (a c-ptr)) -> i32)
+  (extern-c x-mu-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+  (extern-c x-mu-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c x-mu-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c x-cv-wait "pthread_cond_wait" ((cv c-ptr) (m c-ptr)) -> i32)
+  (extern-c x-cv-broadcast "pthread_cond_broadcast" ((cv c-ptr)) -> i32)
+
+  ;; ----- CUDA driver gate and kernel launch shim (both in h100_cu_driver.c) -----
+  (extern-c x-cu-call "dw_cu_call" ((id i32) (a u64) (b u64) (c u64) (d u64) (e u64) (f u64)) -> i64)
+  (extern-c x-pin-mod "h100_cu_pin_mod" ((mid i32) (ptx c-str) (st c-ptr)) -> i64)
+  (extern-c x-launch "h100_cu_launch"
+    ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (st c-ptr) (pp c-ptr)) -> i32)
+
+  ;; Shared 8 KiB zero-initialised registry block + mutex/condvar exported (hidden) by h100_cu_driver.c.
+  (extern-c x-reg-mu "h100_cu_reg_mu" () -> c-ptr)
+  (extern-c x-reg-cv "h100_cu_reg_cv" () -> c-ptr)
+  (extern-c x-reg-buf "h100_cu_reg_buf" () -> c-ptr)
+  ;; Address of the shared registry mutex exported by the h100 driver shim.
+  (def dw-reg-mu () -> int !ffi (x-reg-mu))
+  ;; Address of the shared registry condition variable exported by the h100 driver shim.
+  (def dw-reg-cv () -> int !ffi (x-reg-cv))
+  ;; Address of the shared zero-initialised 8 KiB registry block.
+  (def dw-reg-buf () -> int !ffi (x-reg-buf))
+
+  ;; Zeroed host allocation.
+  (def c-calloc ((n i64) (sz i64)) -> int !ffi (x-calloc n sz))
+  ;; Host free (null-safe).
+  (def c-free ((p int)) -> i64 !ffi (if (= p 0) 0 (progn (x-free p) 0)))
+  ;; Host memcpy (no-op for n <= 0).
+  (def c-memcpy ((d int) (s int) (n i64)) -> int !ffi (if (fx<= n 0) d (x-memcpy d s n)))
+  ;; Host memset (no-op for n <= 0).
+  (def c-memset ((d int) (v i64) (n i64)) -> int !ffi (if (fx<= n 0) d (x-memset d v n)))
+  ;; pthread mutex init/destroy/lock/unlock and condvar helpers.
+  (def c-mu-init ((m int)) -> i64 !ffi (x-mu-init m 0))
+  ;; pthread_mutex_destroy.
+  (def c-mu-destroy ((m int)) -> i64 !ffi (x-mu-destroy m))
+  ;; pthread_mutex_lock.
+  (def c-mu-lock ((m int)) -> i64 !ffi (x-mu-lock m))
+  ;; pthread_mutex_unlock.
+  (def c-mu-unlock ((m int)) -> i64 !ffi (x-mu-unlock m))
+  ;; pthread_cond_wait.
+  (def c-cv-wait ((cv int) (m int)) -> i64 !ffi (x-cv-wait cv m))
+  ;; pthread_cond_broadcast.
+  (def c-cv-broadcast ((cv int)) -> i64 !ffi (x-cv-broadcast cv))
+
+  ;; CUDA call-gate ids (order must match g_dw_names in h100_cu_driver.c).
+  (def CU_INIT () -> i64 0)
+  ;; Call-gate id of the dev count driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_DEV_COUNT () -> i64 1)
+  ;; Call-gate id of the dev get driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_DEV_GET () -> i64 2)
+  ;; Call-gate id of the dev attr driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_DEV_ATTR () -> i64 3)
+  ;; Call-gate id of the prim retain driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_PRIM_RETAIN () -> i64 4)
+  ;; Call-gate id of the prim release driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_PRIM_RELEASE () -> i64 5)
+  ;; Call-gate id of the ctx push driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_CTX_PUSH () -> i64 6)
+  ;; Call-gate id of the ctx pop driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_CTX_POP () -> i64 7)
+  ;; Call-gate id of the mem info driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_MEM_INFO () -> i64 8)
+  ;; Call-gate id of the mem alloc driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_MEM_ALLOC () -> i64 9)
+  ;; Call-gate id of the mem free driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_MEM_FREE () -> i64 10)
+  ;; Call-gate id of the mem alloc host driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_MEM_ALLOC_HOST () -> i64 11)
+  ;; Call-gate id of the mem free host driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_MEM_FREE_HOST () -> i64 12)
+  ;; Call-gate id of the memset8 driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_MEMSET8 () -> i64 13)
+  ;; Call-gate id of the htod driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_HTOD () -> i64 14)
+  ;; Call-gate id of the dtoh driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_DTOH () -> i64 15)
+  ;; Call-gate id of the memcpy2d driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_MEMCPY2D () -> i64 16)
+  ;; Call-gate id of the stream new driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_STREAM_NEW () -> i64 17)
+  ;; Call-gate id of the stream del driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_STREAM_DEL () -> i64 18)
+  ;; Call-gate id of the stream sync driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_STREAM_SYNC () -> i64 19)
+  ;; Call-gate id of the stream wait driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_STREAM_WAIT () -> i64 20)
+  ;; Call-gate id of the event new driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_EVENT_NEW () -> i64 21)
+  ;; Call-gate id of the event del driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_EVENT_DEL () -> i64 22)
+  ;; Call-gate id of the event rec driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_EVENT_REC () -> i64 23)
+  ;; Call-gate id of the event sync driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_EVENT_SYNC () -> i64 24)
+  ;; Call-gate id of the event elapsed driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_EVENT_ELAPSED () -> i64 25)
+  ;; Call-gate id of the ctx sync driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_CTX_SYNC () -> i64 26)
+  ;; Call-gate id of the memset32 driver entry point (index into g_dw_names in h100_cu_driver.c).
+  (def CU_MEMSET32 () -> i64 27)
+
+  ;; CUDA_ERROR_NO_DEVICE (100): a real driver status meaning "no CUDA-capable device"; with CU_ERR_NO_LIB it is the only cuInit outcome
+  ;; reported as DW_ERR_UNSUPPORTED (a confirmed absence of driver or device).
+  (def CU_ERR_NO_DEVICE () -> i64 100)
+  ;; Call-gate sentinel (outside the CUresult range): libcuda.so.1 is CONFIRMED absent (glibc's exact "cannot open shared object file: No such file or directory" for that very
+  ;; SONAME and no dangling libcuda.so.1 symlink on the search path), i.e. a confirmed absence of a CUDA driver.
+  (def CU_ERR_NO_LIB () -> i64 -1)
+  ;; Call-gate sentinel: libcuda.so.1 is installed but cannot be loaded (malformed ELF, EACCES, a missing dependency .so, a dangling symlink): a broken driver, DW_ERR_CUDA, never a skip.
+  (def CU_ERR_NO_LOAD () -> i64 -3)
+  ;; Call-gate sentinel: libcuda.so.1 loaded but the requested entry point (for example cuInit) is missing, a broken driver: DW_ERR_CUDA, never a skip.
+  (def CU_ERR_NO_SYM () -> i64 -2)
+  ;; Raw call gate: returns the CUresult (0 = success).
+  (def cu ((id i64) (a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-cu-call id a b c d e f))
+  ;; cuInit(0).
+  (def cu-init () -> i64 !ffi (cu (CU_INIT) 0 0 0 0 0 0))
+  ;; cuDeviceGetCount into scratch scr; returns rc (count at scr[0] i32).
+  (def cu-dev-count ((scr int)) -> i64 !ffi (cu (CU_DEV_COUNT) scr 0 0 0 0 0))
+  ;; Reads CUdevice attribute attr of device ordinal dev into scr[0] (i32); returns rc.
+  (def cu-dev-attr ((scr int) (attr i64) (dev i64)) -> i64 !ffi (cu (CU_DEV_ATTR) scr attr dev 0 0 0))
+  ;; Retains the primary context of device dev into scr[0] (u64); returns rc (also does cuDeviceGet).
+  (def cu-prim-retain ((scr int) (dev i64)) -> i64 !ffi
+    (let ((rc (cu (CU_DEV_GET) (+ scr 8) dev 0 0 0 0)))
+      (if (not (fx= rc 0)) rc (cu (CU_PRIM_RETAIN) scr (ffi-read-i32 scr 8) 0 0 0 0))))
+  ;; Releases one primary-context retain of CUdevice dev (the handle cu-prim-retain left at scr[8]); returns rc.
+  (def cu-prim-release ((dev i64)) -> i64 !ffi (cu (CU_PRIM_RELEASE) dev 0 0 0 0 0))
+  ;; Pushes / pops a CUDA context (pop writes the popped ctx into scr[0]).
+  (def cu-ctx-push ((ctx int)) -> i64 !ffi (cu (CU_CTX_PUSH) ctx 0 0 0 0 0))
+  ;; Pops the current CUDA context (popped context written to scr[0]).
+  (def cu-ctx-pop ((scr int)) -> i64 !ffi (cu (CU_CTX_POP) scr 0 0 0 0 0))
+  ;; cuMemGetInfo_v2: free bytes at scr[0], total bytes at scr[8].
+  (def cu-mem-info ((scr int)) -> i64 !ffi (cu (CU_MEM_INFO) scr (+ scr 8) 0 0 0 0))
+  ;; Device allocate nb bytes: pointer at scr[0] (u64); returns rc.
+  (def cu-alloc ((scr int) (nb int)) -> i64 !ffi (cu (CU_MEM_ALLOC) scr nb 0 0 0 0))
+  ;; cuMemFree_v2 (null-safe).
+  (def cu-free ((p int)) -> i64 !ffi (if (= p 0) 0 (cu (CU_MEM_FREE) p 0 0 0 0 0)))
+  ;; cuMemAllocHost_v2: pinned allocation, pointer at scr[0].
+  (def cu-alloc-host ((scr int) (nb int)) -> i64 !ffi (cu (CU_MEM_ALLOC_HOST) scr nb 0 0 0 0))
+  ;; cuMemFreeHost (null-safe).
+  (def cu-free-host ((p int)) -> i64 !ffi (if (= p 0) 0 (cu (CU_MEM_FREE_HOST) p 0 0 0 0 0)))
+  ;; Async byte memset of device pointer p to byte v on stream st (no-op for nb <= 0).
+  (def cu-memset ((p int) (v i64) (nb int) (st int)) -> i64 !ffi
+    (if (<= nb 0) 0 (cu (CU_MEMSET8) p v nb st 0 0)))
+  ;; Async host->device / device->host copies on stream st (no-op for nb <= 0).
+  (def cu-htod ((d int) (s int) (nb int) (st int)) -> i64 !ffi
+    (if (<= nb 0) 0 (cu (CU_HTOD) d s nb st 0 0)))
+  ;; Async device-to-host copy of nb bytes on stream st (no-op for nb <= 0).
+  (def cu-dtoh ((d int) (s int) (nb int) (st int)) -> i64 !ffi
+    (if (<= nb 0) 0 (cu (CU_DTOH) d s nb st 0 0)))
+  ;; Strided host->device 2D copy (CUDA_MEMCPY2D built in the 128 B scratch block m2d).
+  (def cu-copy2d-htod ((m2d int) (dst int) (dpitch int) (src int) (spitch int) (width int) (rows int) (st int)) -> i64 !ffi
+    (progn
+      (c-memset m2d 0 128)
+      (ffi-write-i32 m2d 16 1) (ffi-write-u64 m2d 24 src) (ffi-write-u64 m2d 48 spitch)
+      (ffi-write-i32 m2d 72 2) (ffi-write-u64 m2d 88 dst) (ffi-write-u64 m2d 104 dpitch)
+      (ffi-write-u64 m2d 112 width) (ffi-write-u64 m2d 120 rows)
+      (if (or (<= width 0) (<= rows 0)) 0 (cu (CU_MEMCPY2D) m2d st 0 0 0 0))))
+  ;; Streams (flags 1 = non-blocking) and events (flags 2 = disable timing, 0 = timed); handle at scr[0].
+  (def cu-stream-new ((scr int)) -> i64 !ffi (cu (CU_STREAM_NEW) scr 1 0 0 0 0))
+  ;; cuStreamDestroy_v2 (null-safe).
+  (def cu-stream-del ((st int)) -> i64 !ffi (if (= st 0) 0 (cu (CU_STREAM_DEL) st 0 0 0 0 0)))
+  ;; cuStreamSynchronize.
+  (def cu-stream-sync ((st int)) -> i64 !ffi (cu (CU_STREAM_SYNC) st 0 0 0 0 0))
+  ;; cuStreamWaitEvent.
+  (def cu-stream-wait ((st int) (ev int)) -> i64 !ffi (cu (CU_STREAM_WAIT) st ev 0 0 0 0))
+  ;; cuEventCreate with the given flags; handle at scr[0].
+  (def cu-event-new ((scr int) (flags i64)) -> i64 !ffi (cu (CU_EVENT_NEW) scr flags 0 0 0 0))
+  ;; cuEventDestroy_v2 (null-safe).
+  (def cu-event-del ((ev int)) -> i64 !ffi (if (= ev 0) 0 (cu (CU_EVENT_DEL) ev 0 0 0 0 0)))
+  ;; cuEventRecord on stream st.
+  (def cu-event-rec ((ev int) (st int)) -> i64 !ffi (cu (CU_EVENT_REC) ev st 0 0 0 0))
+  ;; cuEventSynchronize.
+  (def cu-event-sync ((ev int)) -> i64 !ffi (cu (CU_EVENT_SYNC) ev 0 0 0 0 0))
+  ;; Elapsed ms between two events (f32 at scr[0]); returns rc.
+  (def cu-event-elapsed ((scr int) (e0 int) (e1 int)) -> i64 !ffi (cu (CU_EVENT_ELAPSED) scr e0 e1 0 0 0))
+  ;; cuCtxSynchronize.
+  (def cu-ctx-sync () -> i64 !ffi (cu (CU_CTX_SYNC) 0 0 0 0 0 0))
+
+  ;; Pins PTX text as driver module id mid (1..7) on the context of stream st.
+  (def dw-pin-mod ((mid i64) (ptx str) (st int)) -> i64 !ffi (x-pin-mod mid ptx st))
+  ;; Launches kernel fn of module tok with grid (gx,gy,gz), block bx, dynamic smem, params array pp.
+  (def dw-drv-launch ((tok i64) (fn str) (gx i64) (gy i64) (gz i64) (bx i64) (smem i64) (st int) (pp int)) -> i64 !ffi
+    (x-launch tok fn gx gy gz bx 1 1 smem st pp))
+
+  ;; IEEE-754 binary32 bit pattern of an f64 value (rounded to f32), as u32.
+  (def f32-bits ((v f64)) -> i64 (fxand (f64->f32-bits v) 4294967295))
+
+  ;; Narrows a bounded non-negative int (< 2^60) to fixnum i64; returns -1 when out of range.
+  (def dw-narrow ((v int)) -> i64
+    (cond ((< v 0) -1)
+          ((> v 1152921504606846976) -1)
+          ((< v 1073741824) (f64->int (f64 v)))
+          (t (let* ((lo (mod v 1073741824)) (hi (/ (- v lo) 1073741824)))
+               (fx+ (fx* (f64->int (f64 hi)) 1073741824) (f64->int (f64 lo))))))))

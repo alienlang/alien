@@ -1428,7 +1428,7 @@
     (assert-err "ptx-parse rejects >64-bit hex literal" (pi/ptx-parse p-big-hex))
     (assert-err "ptx-parse rejects >64-bit dec literal" (pi/ptx-parse p-big-dec))))
 
-;; Verify negative ptx-interp tests reject divergence, budget exhaustion, misalignment, bad atomics, and invalid dims.
+;; Verify negative ptx-interp tests reject divergence, budget exhaustion, misalignment, bad atomics, and invalid dims (an exited lane never blocks shfl.sync).
 (def test-ptx-interp-negative ()
   (let* ((p-bar-div (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
                          ".visible .entry k_bar_div()\n.maxntid 32, 1, 1\n{\n"
@@ -1438,15 +1438,33 @@
                          "    @%p0 bra L_done;\n"
                          "    bar.sync 0;\n"
                          "L_done:\n    ret;\n}\n"))
-         (p-shfl-div (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                          ".visible .entry k_shfl_div()\n.maxntid 32, 1, 1\n{\n"
-                          "    .reg .u32 %r0;\n    .reg .b32 %rb0;\n    .reg .b32 %rb1;\n    .reg .pred %p0;\n"
-                          "    mov.u32 %r0, %tid.x;\n"
-                          "    mov.b32 %rb0, %r0;\n"
-                          "    setp.eq.u32 %p0, %r0, 0;\n"
-                          "    @%p0 bra L_done;\n"
-                          "    shfl.sync.down.b32 %rb1, %rb0, 1, 31, 0xffffffff;\n"
-                          "L_done:\n    ret;\n}\n"))
+         ;; Genuine shuffle divergence (a deadlock on hardware): lanes 1..31 shuffle on 0xffffffff while member lane 0, which never exits,
+         ;; waits at the instruction at L_lane0, and lanes 1..31 then fall through into that SAME instruction. With bar.sync 0 there, the
+         ;; shuffle must keep waiting for lane 0 and the block ends as "PTX barrier divergence" (a scheduler that ran the shuffle without the
+         ;; bar-waiting lane 0 would release the barrier and pass). With a second shfl.sync of the same mask there, ml.ptx_interp groups one
+         ;; pc at a time (the stricter CUDA __shfl_sync rule) and fails closed with "PTX warp shuffle divergence".
+         (shfl-div-src (lambda (lane0) (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                                         ".visible .entry k_shfl_div()\n.maxntid 32, 1, 1\n{\n"
+                                         "    .reg .u32 %r0;\n    .reg .b32 %rb0;\n    .reg .b32 %rb1;\n    .reg .pred %p0;\n"
+                                         "    mov.u32 %r0, %tid.x;\n"
+                                         "    mov.b32 %rb0, %r0;\n"
+                                         "    setp.eq.u32 %p0, %r0, 0;\n"
+                                         "    @%p0 bra L_lane0;\n"
+                                         "    shfl.sync.down.b32 %rb1, %rb0, 1, 31, 0xffffffff;\n"
+                                         "L_lane0:\n" lane0
+                                         "    ret;\n}\n")))
+         ;; PTX ISA: shfl.sync waits only for the NON-EXITED threads of membermask, so lane 0 exiting first never blocks lanes 1..31.
+         (p-shfl-exit (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+                           ".visible .entry k_shfl_exit(\n    .param .u64 p_out_ptr,\n    .param .u64 p_out_len\n)\n.maxntid 32, 1, 1\n{\n"
+                           "    .reg .u32 %r0;\n    .reg .b32 %rb0;\n    .reg .b32 %rb1;\n    .reg .pred %p0;\n    .reg .u64 %rd<4>;\n"
+                           "    mov.u32 %r0, %tid.x;\n"
+                           "    mov.b32 %rb0, %r0;\n"
+                           "    setp.eq.u32 %p0, %r0, 0;\n"
+                           "    @%p0 bra L_done;\n"
+                           "    shfl.sync.down.b32 %rb1, %rb0, 1, 31, 0xffffffff;\n"
+                           "    ld.param.u64 %rd0, [p_out_ptr];\n    cvt.u64.u32 %rd1, %r0;\n    shl.b64 %rd1, %rd1, 2;\n"
+                           "    add.u64 %rd2, %rd0, %rd1;\n    st.global.u32 [%rd2], %rb1;\n"
+                           "L_done:\n    ret;\n}\n"))
          (p-inf-loop (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
                           ".visible .entry k_inf()\n.maxntid 1, 1, 1\n{\n"
                           "L_inf:\n    bra L_inf;\n    ret;\n}\n"))
@@ -1492,8 +1510,18 @@
          (x-i32-args (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 4 0)))))
     (assert-err "ptx-interp rejects barrier divergence"
       (pi/ptx-launch p-bar-div (list 1 1 1) (list 32 1 1) nil 10000))
-    (assert-err "ptx-interp rejects shuffle divergence"
-      (pi/ptx-launch p-shfl-div (list 1 1 1) (list 32 1 1) nil 10000))
+    (assert-contains "ptx-interp rejects shuffle divergence (member lane 0 at the bar.sync 0 lanes 1..31 fall through into)"
+      (assert-err "shfl.sync vs bar.sync" (pi/ptx-launch (shfl-div-src "    bar.sync 0;\n") (list 1 1 1) (list 32 1 1) nil 10000))
+      "PTX barrier divergence")
+    (assert-contains "ptx-interp rejects shuffle divergence (member lane 0 at the second shfl.sync of the same mask lanes 1..31 fall through into)"
+      (assert-err "two shfl.sync pcs"
+        (pi/ptx-launch (shfl-div-src "    shfl.sync.down.b32 %rb1, %rb0, 1, 31, 0xffffffff;\n") (list 1 1 1) (list 32 1 1) nil 10000))
+      "PTX warp shuffle divergence")
+    (let ((r (assert-ok "exited lane 0 does not block shfl.sync"
+               (pi/ptx-launch p-shfl-exit (list 1 1 1) (list 32 1 1) (list (sim/sim-arg-slice 'u32 (buf-u32-make 32 99))) 10000))))
+      (assert-eq "shfl.sync.down 0xffffffff after lane 0 exited: lane i reads i + 1, lane 31 keeps 31, out[0] untouched"
+        '(99 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 31)
+        (buf-u32-to-list (get-out-buf "shfl exit" (cadr r) "out"))))
     (assert-err "ptx-interp rejects step-budget exhaustion"
       (pi/ptx-launch p-inf-loop (list 1 1 1) (list 1 1 1) nil 50))
     (assert-err "ptx-interp rejects misaligned ld.global.f32"

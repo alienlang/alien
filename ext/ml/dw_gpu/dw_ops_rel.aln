@@ -1,0 +1,585 @@
+;;; ext/ml/dw_gpu/dw_ops_rel.aln -- AlienDW-GPU relational ops: filter scan, radix sort, hash join, group-by, TPC-H Q6.
+;;;
+;;; Pure-Alien port of dw_engine_ops_filter_sort.cu, dw_engine_ops_join.cu and dw_engine_ops_agg.cu. Kernel
+;;; launches use the structured-GIR PTX modules (1 = scan/sort, 2 = join/agg); filter/agg argument structs are
+;;; staged through pinned memory into reserved R3 control-block space (the PTX kernels read them from device memory).
+;;; The steady-state op path is allocation-free: kernel arguments are written straight into the engine's karg scratch by the
+;;; inline klaunch expansion, column sets are walked by index, and with-op expands inline (no closures, lists or pairs).
+
+(module dw_ops_rel
+  (import dw_cuda_ffi :as cu)
+  (import dw_state :as st)
+  (export exp-filter-scan exp-radix-sort exp-join-build exp-join-probe exp-groupby exp-tpch-query)
+
+  ;; ----- Shared helpers -----
+  ;; Launches a 1-D kernel (grid gx, block bx, no dynamic smem) of driver module mod.
+  (defmacro lk (e mod name gx bx args)
+    (let ((go (lambda (self xs i)
+                (if (null xs) nil
+                  (cons `(st/karg-set dwke ,i ,(car xs)) (self self (cdr xs) (+ i 1)))))))
+      `(let ((dwke ,e))
+         (progn ,@(go go (cdr args) 0)
+                (cu/dw-drv-launch ,mod ,name (cu/dw-narrow ,gx) 1 1 ,bx 0 (st/comp-stream dwke) (+ dwke (st/E_KPTR)))))))
+  ;; Interprets rc as a poisoning CUDA failure (nonzero) else returns 0.
+  (def- chk ((e int) (rc i64)) -> i64 !ffi (if (fx= rc 0) 0 (st/fail-cuda e)))
+  ;; Records the start timing event on the compute stream when metrics are requested.
+  (def- t0 ((e int) (m int)) -> i64 !ffi (if (= m 0) 0 (cu/cu-event-rec (ffi-read-u64 e (st/E_EV_T0)) (ffi-read-u64 e (st/E_S_COMP)))))
+  ;; Records the end timing event.
+  (def- t1 ((e int) (m int)) -> i64 !ffi (if (= m 0) 0 (cu/cu-event-rec (ffi-read-u64 e (st/E_EV_T1)) (ffi-read-u64 e (st/E_S_COMP)))))
+  ;; Output-column admissibility: bounds, element-width plan check, busy state.
+  (def- out-ok ((e int) (col i64) (req-eb i64)) -> i64 !ffi
+    (cond ((fx>= col (st/cfg32 e 3)) (cu/DW_ERR_INVALID_ARG))
+          ((fx< (st/cfg32 e 5) req-eb) (cu/DW_ERR_PLAN_INVALID))
+          ((or (fx= (st/cm32 e col (st/CM_STATE)) (st/COL_UPLOADING)) (not (= (st/cm64 e col (st/CM_OWNER)) 0))) (cu/DW_ERR_BUSY))
+          (t 0)))
+  ;; True for dtypes supported by relational ops (i32,u32,i64,u64,f32,f64).
+  (def- rel-dtype? ((dt i64)) -> bool (and (fx>= dt 1) (fx<= dt 6)))
+  ;; Marks out column ready with the given dtype/rows/valid flag, clearing dictionary metadata.
+  (def- publish-col! ((e int) (col i64) (dt i64) (rows int) (hv i64)) -> i64 !ffi
+    (progn (st/cm-set32! e col (st/CM_DTYPE) dt) (st/cm-set64! e col (st/CM_NROWS) rows) (st/cm-set32! e col (st/CM_HASV) hv)
+           (st/cm-set64! e col (st/CM_DICT) 0) (st/cm-set32! e col (st/CM_CARD) 0)
+           (st/cm-set32! e col (st/CM_STATE) (st/COL_READY)) (st/col-bump! e col) 0))
+  ;; Copies dictionary metadata from src column to dst column.
+  (def- copy-dict! ((e int) (dst i64) (src i64)) -> i64 !ffi
+    (progn (st/cm-set64! e dst (st/CM_DICT) (st/cm64 e src (st/CM_DICT))) (st/cm-set32! e dst (st/CM_SORTED) (st/cm32 e src (st/CM_SORTED)))
+           (st/cm-set32! e dst (st/CM_CARD) (st/cm32 e src (st/CM_CARD))) 0))
+  ;; Fence helpers for one column (a negative column id is a no-op): wait for readers / writers and record reader / writer events.
+  (def- wait-r ((e int) (st int) (c i64)) -> i64 !ffi (if (fx< c 0) 0 (st/fence-wait-reader e st (st/cm-fence c))))
+  ;; Makes stream st wait for the last writer and readers of column c (negative c = none).
+  (def- wait-w ((e int) (st int) (c i64)) -> i64 !ffi (if (fx< c 0) 0 (st/fence-wait-writer e st (st/cm-fence c))))
+  ;; Records a reader event for column c on stream st (negative c = none).
+  (def- rec-r ((e int) (st int) (c i64)) -> i64 !ffi (if (fx< c 0) 0 (st/fence-record-reader e st (st/cm-fence c) 0)))
+  ;; Records the writer event for column c on stream st (negative c = none).
+  (def- rec-w ((e int) (st int) (c i64)) -> i64 !ffi (if (fx< c 0) 0 (st/fence-record-writer e st (st/cm-fence c))))
+  ;; Reads the u32 spec array element arr[i] at base + 4*i.
+  (def- sp32 ((spec int) (off i64)) -> i64 !ffi (ffi-read-u32 spec off))
+  ;; Header check shared by all specs: abi_version == 1 and struct_size == sz.
+  (def- spec-ok? ((spec int) (sz i64)) -> bool !ffi
+    (and (fx= (ffi-read-u32 spec 0) 1) (fx= (ffi-read-u32 spec 4) sz)))
+  ;; Min of two ints.
+  (def- imin ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Ceiling division of non-negative ints.
+  (def- cdiv ((a int) (b i64)) -> int (/ (+ a (- b 1)) b))
+  ;; Wave-chunked 2-level parallel exclusive prefix scan (dw_par_scan_launch): mode 0 u64->u64, 1 u32->u32 (+out2), 2 u32->u64.
+  (def- par-scan-wave ((e int) (in int) (out int) (out2 int) (n int) (mode i64) (final-tot int) (base int)) -> i64 !ffi
+    (if (>= base n) 0
+      (let* ((r3 (st/r3-ptr e)) (carry (+ r3 512)) (sums (+ r3 1024))
+             (rem (- n base)) (chunk (imin rem 32768)) (nb (cdiv chunk 256))
+             (last (if (>= (+ base chunk) n) 1 0))
+             (r (st/rc-seq ((lk e 1 "dw_wave_scan_local_kernel" nb 256 (list in out base n mode sums 0))
+                            (lk e 1 "dw_wave_scan_blks_kernel" 1 256 (list sums nb carry final-tot last 0))
+                            (lk e 1 "dw_wave_scan_add_kernel" nb 256 (list out out2 base n mode sums 0))))))
+        (if (fx= r 0) (par-scan-wave e in out out2 n mode final-tot (+ base 32768)) r))))
+  ;; Parallel exclusive prefix scan of n elements (zeroes the carry, then runs the wave-chunked scan).
+  (def- par-scan ((e int) (in int) (out int) (out2 int) (n int) (mode i64) (final-tot int)) -> i64 !ffi
+    (let* ((sc (ffi-read-u64 e (st/E_S_COMP))) (r (cu/cu-memset (+ (st/r3-ptr e) 512) 0 8 sc)))
+      (cond ((not (fx= r 0)) r)
+            ((<= n 0) (if (= final-tot 0) 0 (cu/cu-memset final-tot 0 8 sc)))
+            (t (par-scan-wave e in out out2 n mode final-tot 0)))))
+  ;; Internal-only "output capacity exceeded" result of filter-kernels. It lies outside both the CUresult range (0..999) and the negated
+  ;; shim range (-999..-1), so a raw driver status can never be mistaken for it (a driver status of 6 must not become DW_ERR_OUT_CAPACITY).
+  (def- CAP_HIT () -> i64 1000006)
+  ;; Match total the last fetch-sync left in pinned_out[0]; valid ONLY after that fetch returned 0 (never read after a failed D2H / sync).
+  (def- pin-total ((e int)) -> int !ffi (ffi-read-u64 (ffi-read-u64 e (st/E_PIN_OUT0)) 0))
+  ;; D2H copy of nb bytes from device d into pinned_out[0]+poff, then drains the compute stream.
+  (def- fetch-sync ((e int) (d int) (nb i64)) -> i64 !ffi
+    (let ((sc (ffi-read-u64 e (st/E_S_COMP))))
+      (st/rc-seq ((cu/cu-dtoh (ffi-read-u64 e (st/E_PIN_OUT0)) d nb sc) (cu/cu-stream-sync sc)))))
+
+  ;; ----- Filter scan -----
+  ;; Validates predicate p..n-1 and fills the host-staged DwFilterDevArgs; returns 0 or an error code.
+  (def- filter-preds ((e int) (spec int) (da int) (p i64) (n i64) (oc i64) (nrows int)) -> i64 !ffi
+    (if (fx>= p n) 0
+      (let* ((cid (sp32 spec (fx+ 24 (fx* p 4)))) (op (sp32 spec (fx+ 56 (fx* p 4)))))
+        (cond
+          ((or (fx>= cid (st/cfg32 e 3)) (fx= cid oc) (not (fx= (st/cm32 e cid (st/CM_STATE)) (st/COL_READY)))
+               (< (st/cm64 e cid (st/CM_NROWS)) nrows) (not (= (ffi-read-u64 spec (fx+ 296 (fx* p 8))) (st/cm64 e cid (st/CM_DICT))))
+               (fx< op 1) (fx> op 9)) (cu/DW_ERR_INVALID_ARG))
+          ((not (rel-dtype? (st/cm32 e cid (st/CM_DTYPE)))) (cu/DW_ERR_UNSUPPORTED))
+          ((and (not (= (st/cm64 e cid (st/CM_DICT)) 0))
+                (or (and (fx>= op 3) (fx<= op 7) (fx= (st/cm32 e cid (st/CM_SORTED)) 0))
+                    (and (fx> (st/cm32 e cid (st/CM_CARD)) 0) (fx<= op 7)
+                         (or (>= (ffi-read-u64 spec (fx+ 168 (fx* p 8))) (st/cm32 e cid (st/CM_CARD)))
+                             (and (fx= op 7) (>= (ffi-read-u64 spec (fx+ 232 (fx* p 8))) (st/cm32 e cid (st/CM_CARD))))))))
+           (cu/DW_ERR_INVALID_ARG))
+          (t (progn
+               (ffi-write-u64 da (fx* p 8) (st/col-data-ptr e cid))
+               (ffi-write-u64 da (fx+ 64 (fx* p 8)) (st/col-has-valid-ptr e cid))
+               (ffi-write-i32 da (fx+ 128 (fx* p 4)) (st/cm32 e cid (st/CM_DTYPE)))
+               (ffi-write-i32 da (fx+ 160 (fx* p 4)) op)
+               (ffi-write-u64 da (fx+ 192 (fx* p 8)) (ffi-read-u64 spec (fx+ 168 (fx* p 8))))
+               (ffi-write-u64 da (fx+ 256 (fx* p 8)) (ffi-read-u64 spec (fx+ 232 (fx* p 8))))
+               (ffi-write-u64 da (fx+ 320 (fx* p 8)) (ffi-read-u64 spec (fx+ 360 (fx* p 8))))
+               (ffi-write-u64 da (fx+ 384 (fx* p 8)) (ffi-read-u64 spec (fx+ 424 (fx* p 8))))
+               (filter-preds e spec da (fx+ p 1) n oc nrows)))))))
+  ;; Waits (mode 0 readers / mode 1 writers) or records (mode 2 readers) predicate columns p..n-1 of the filter spec on stream st.
+  (def- pred-fences ((e int) (st int) (spec int) (p i64) (n i64) (mode i64)) -> i64 !ffi
+    (if (fx>= p n) 0
+      (let* ((c (sp32 spec (fx+ 24 (fx* p 4))))
+             (rc (cond ((fx= mode 0) (wait-r e st c)) ((fx= mode 1) (wait-w e st c)) (t (rec-r e st c)))))
+        (if (fx= rc 0) (pred-fences e st spec (fx+ p 1) n mode) rc))))
+  ;; Lookback (single pass) filter path; returns rc, writes total into pinned_out[0].
+  (def- filter-lookback ((e int) (spec int) (nt i64) (nrows int) (grid i64) (status int) (agg int) (pref int) (oidx int)) -> i64 !ffi
+    (let ((sc (ffi-read-u64 e (st/E_S_COMP))) (r3 (st/r3-ptr e)))
+      (st/rc-seq ((cu/cu-memset r3 0 4 sc) (cu/cu-memset status 0 (* (+ nt 1) 4) sc)
+                  (lk e 1 "dw_filter_lookback_kernel" grid 256 (list (+ r3 (st/CTRL_FARGS)) nrows nt r3 status agg pref oidx 0))
+                  (fetch-sync e (+ pref (* (- nt 1) 8)) 8)))))
+  ;; Executes the filter kernels; the match total is left in pinned_out[0] once the fetch succeeded. Returns 0, CAP_HIT (the fetched total
+  ;; exceeds the output capacity) or a raw CUDA / shim status (the pinned total must then NOT be read).
+  (def- filter-kernels ((e int) (spec int) (nt i64) (nrows int) (eff-cap int) (use-lb bool) (status int) (agg int) (pref int) (oidx int)) -> i64 !ffi
+    (let* ((sc (ffi-read-u64 e (st/E_S_COMP)))
+           (r3 (st/r3-ptr e))
+           (fargs (+ r3 (st/CTRL_FARGS)))
+           (pin (ffi-read-u64 e (st/E_PIN_OUT0)))
+           (grid (imin nt (imax 1 (st/sm-count e)))))
+      (if use-lb
+        (filter-lookback e spec nt nrows (cu/dw-narrow grid) status agg pref oidx)
+        (let ((rc (st/rc-seq ((lk e 1 "dw_filter_count_kernel" nt 256 (list fargs nrows agg 0))
+                              (par-scan e agg pref 0 nt 0 (+ pref (* nt 8)))
+                              (fetch-sync e (+ pref (* nt 8)) 8)))))
+          (cond
+            ((not (fx= rc 0)) rc)
+            ((> (ffi-read-u64 pin 0) eff-cap) (CAP_HIT))
+            (t
+             (lk e 1 "dw_filter_scatter_kernel" nt 256 (list fargs nrows pref oidx 0))))))))
+  ;; Larger of two ints.
+  (def- imax ((a int) (b int)) -> int (if (> a b) a b))
+  ;; Core of dw_op_filter_scan under the engine lock/context; spec fields validated by the caller.
+  (def- filter-run ((e int) (spec int) (outc int) (metrics int)) -> i64 !ffi
+    (let* ((n (sp32 spec 8)) (oi (sp32 spec 16)) (nrows (ffi-read-u64 spec 152)) (wrc (out-ok e oi 4))
+           (da (ffi-read-u64 e (st/E_PIN_IN0))))
+      (if (not (fx= wrc 0)) wrc
+        (let ((vr (progn (cu/c-memset da 0 456) (ffi-write-i32 da 448 n) (ffi-write-i32 da 452 (sp32 spec 12))
+                         (filter-preds e spec da 0 n oi nrows))))
+          (if (not (fx= vr 0)) vr
+            (filter-exec e spec n oi nrows outc metrics))))))
+  ;; Execution phase of filter scan (waits, staging, kernels, fences, publish).
+  (def- filter-exec ((e int) (spec int) (n i64) (oi i64) (nrows int) (outc int) (metrics int)) -> i64 !ffi
+    (let* ((sc (ffi-read-u64 e (st/E_S_COMP))) (da (ffi-read-u64 e (st/E_PIN_IN0)))
+           (wr (st/rc-seq ((pred-fences e sc spec 0 n 0) (st/fence-wait-writer e sc (st/cm-fence oi))))))
+      (cond
+        ((not (fx= wr 0)) (st/fail-cuda e))
+        ((<= nrows 0)
+         (let ((rc (st/fence-record-writer e sc (st/cm-fence oi))))
+           (if (not (fx= rc 0)) (st/fail-cuda e)
+             (progn (ffi-write-u64 outc 0 0) (publish-col! e oi 2 0 0) 0))))
+        (t
+         (let* ((nt (cdiv nrows 4096)) (work (st/r4-ptr e))
+                (al0 (cu/dw-align256 (* (+ nt 1) 4))) (al1 (cu/dw-align256 (* (+ nt 1) 8)))
+                (status work) (agg (+ work al0)) (pref (+ work (+ al0 al1)))
+                (oidx (st/col-data-ptr e oi))
+                (eff-cap (imin (ffi-read-u64 spec 160) (st/cfg32 e 4)))
+                (flags (sp32 spec 20))
+                (use-lb (and (not (fx= (fxand flags 4) 0)) (fx= (fxand flags 2) 0) (>= eff-cap nrows) (fx>= (st/sm-count e) 1)))
+                (rs (st/rc-seq ((cu/cu-htod (+ (st/r3-ptr e) (st/CTRL_FARGS)) da 456 sc) (t0 e metrics))))
+                (kr (if (fx= rs 0) (filter-kernels e spec (cu/dw-narrow nt) nrows eff-cap use-lb status agg pref oidx) rs)))
+           (cond
+             ((fx= kr (CAP_HIT)) (progn (ffi-write-u64 outc 0 (pin-total e)) (cu/DW_ERR_OUT_CAPACITY)))
+             ((not (fx= kr 0)) (st/fail-cuda e))
+             (t
+              (let* ((total (pin-total e))
+                     (fr (st/rc-seq ((t1 e metrics) (pred-fences e sc spec 0 n 2) (st/fence-record-writer e sc (st/cm-fence oi))
+                                     (cu/cu-stream-sync sc)))))
+                (if (not (fx= fr 0)) (st/fail-cuda e)
+                  (progn (ffi-write-u64 outc 0 total) (publish-col! e oi 2 total 0)
+                         (st/metrics-fill! e metrics nrows total) 0))))))))))
+
+  ;; dw_op_filter_scan(eng, spec, out_count, metrics).
+  (def exp-filter-scan ((e int) (spec int) (outc int) (metrics int)) -> i64 !ffi
+    (cond
+      ((or (= e 0) (= spec 0) (= outc 0) (not (spec-ok? spec 488)) (fx= (sp32 spec 8) 0) (fx> (sp32 spec 8) 8)
+           (> (ffi-read-u64 spec 152) (st/cfg32 e 4)) (not (fx= (st/metrics-begin metrics) 0))) (cu/DW_ERR_INVALID_ARG))
+      ((fx= (sp32 spec 12) 2) (cu/DW_ERR_UNSUPPORTED))
+      ((not (or (fx= (sp32 spec 12) 0) (fx= (sp32 spec 12) 1))) (cu/DW_ERR_INVALID_ARG))
+      (t (st/with-op e (filter-run e spec outc metrics)))))
+
+  ;; ----- Radix sort -----
+  ;; Sort-spec validation under lock; returns 0 or error. Spec fields: in_key 8, in_val 12, out_key 16, out_val 20, has_val 24, flags 28.
+  (def- sort-validate ((e int) (spec int)) -> i64 !ffi
+    (let* ((ik (sp32 spec 8)) (iv (sp32 spec 12)) (ok (sp32 spec 16)) (ov (sp32 spec 20)) (hv (sp32 spec 24))
+           (flags (sp32 spec 28)) (n (ffi-read-u64 spec 40)) (nslots (st/cfg32 e 3)))
+      (cond
+        ((or (fx>= ik nslots) (not (fx= (st/cm32 e ik (st/CM_STATE)) (st/COL_READY))) (< (st/cm64 e ik (st/CM_NROWS)) n) (fx= ok ik))
+         (cu/DW_ERR_INVALID_ARG))
+        ((not (rel-dtype? (st/cm32 e ik (st/CM_DTYPE)))) (cu/DW_ERR_UNSUPPORTED))
+        (t
+         (let* ((kdt (st/cm32 e ik (st/CM_DTYPE))) (rk (out-ok e ok (cu/dw-dtype-bytes kdt))))
+           (cond
+             ((not (fx= rk 0)) rk)
+             ((and (fx= hv 1)
+                   (or (fx>= iv nslots) (not (fx= (st/cm32 e iv (st/CM_STATE)) (st/COL_READY))) (< (st/cm64 e iv (st/CM_NROWS)) n)
+                       (fx= ov ik) (fx= ov iv) (fx= ov ok) (fx= ok iv))) (cu/DW_ERR_INVALID_ARG))
+             ((and (fx= hv 1) (not (fx= (out-ok e ov (cu/dw-dtype-bytes (st/cm32 e iv (st/CM_DTYPE)))) 0)))
+              (out-ok e ov (cu/dw-dtype-bytes (st/cm32 e iv (st/CM_DTYPE)))))
+             ((or (and (not (fx= (fxand flags 2) 0)) (or (fx= (fxand flags 1) 0) (not (or (fx= kdt 5) (fx= kdt 6)))))
+                  (and (not (= (st/cm64 e ik (st/CM_DICT)) 0)) (fx= (st/cm32 e ik (st/CM_SORTED)) 0))) (cu/DW_ERR_INVALID_ARG))
+             (t 0)))))))
+  ;; Radix passes p..passes-1 over (keys, perm) ping-pong buffers; returns rc.
+  (def- sort-passes ((e int) (p i64) (passes i64) (nt int) (nv int) (ka0 int) (kb0 int) (pa0 int) (pb0 int) (th int) (to int)) -> i64 !ffi
+    (if (fx>= p passes) 0
+      (let* ((odd (fx= (fxand p 1) 1)) (ka (if odd kb0 ka0)) (kbp (if odd ka0 kb0)) (pa (if odd pb0 pa0)) (pb (if odd pa0 pb0))
+             (r (st/rc-seq ((lk e 1 "dw_radix_tile_hist_8b_kernel" nt 256 (list ka nv (fx* p 8) th 0))
+                            (lk e 1 "dw_radix_scan_8b_kernel" 1 256 (list th to nt 0))
+                            (lk e 1 "dw_radix_scatter_8b_kernel" nt 256 (list ka pa kbp pb to nv (fx* p 8) 0))))))
+        (if (fx= r 0) (sort-passes e (fx+ p 1) passes nt nv ka0 kb0 pa0 pb0 th to) r))))
+  ;; Null-aware first stage: produces enc keys/perm and the valid count; returns rc.
+  (def- sort-prep ((e int) (spec int) (n int) (kdt i64) (vb i64) (vnull bool) (keys-a int) (keys-b int) (perm-a int) (nvalid int) (vbytes int)) -> i64 !ffi
+    (let* ((ik (sp32 spec 8)) (iv (sp32 spec 12)) (ok (sp32 spec 16)) (ov (sp32 spec 20)) (hv (sp32 spec 24)) (flags (sp32 spec 28))
+           (grid (cdiv n 256)) (kdata (st/col-data-ptr e ik)))
+      (if (fx= (st/cm32 e ik (st/CM_HASV)) 0)
+        (lk e 1 "dw_radix_prep_nonnull_kernel" grid 256 (list kdata n kdt flags keys-a perm-a nvalid 0))
+        (let ((kvp (st/col-valid-ptr e ik)) (bpref (+ keys-b (* (+ grid 1) 8))) (nw (/ (+ n 31) 32)))
+          (st/rc-seq ((lk e 1 "dw_radix_null_count_kernel" grid 256 (list kvp n keys-b 0))
+                      (par-scan e keys-b bpref 0 grid 0 nvalid)
+                      (lk e 1 "dw_radix_null_scatter_kernel" grid 256
+                          (list kdata kvp (if (fx= hv 1) (st/col-data-ptr e iv) 0) (if vnull (st/col-valid-ptr e iv) 0)
+                                n kdt vb hv flags bpref nvalid keys-a perm-a (st/col-data-ptr e ok)
+                                (if (fx= hv 1) (st/col-data-ptr e ov) 0) vbytes 0))
+                      (lk e 1 "dw_radix_write_valid_words_kernel" (cdiv nw 256) 256 (list n nvalid flags (st/col-valid-ptr e ok) 0))))))))
+  ;; Sorting kernels after the valid count is known; returns rc.
+  (def- sort-body ((e int) (spec int) (n int) (kdt i64) (kb i64) (vb i64) (vnull bool) (work int) (mr8 int)) -> i64 !ffi
+    (let* ((ik (sp32 spec 8)) (iv (sp32 spec 12)) (ok (sp32 spec 16)) (ov (sp32 spec 20)) (hv (sp32 spec 24)) (flags (sp32 spec 28))
+           (keys-a work) (keys-b (+ work mr8)) (perm-a (+ work (* 2 mr8))) (perm-b (+ work (* 3 mr8)))
+           (vbytes (+ work (* 4 mr8))) (nvalid (+ work (* 5 mr8))) (th (+ work (+ (* 5 mr8) 256)))
+           (sttiles (imax 1 (cdiv n 4096))) (hist-al (cu/dw-align256 (* sttiles 1024))) (to (+ th hist-al))
+           (r1 (sort-prep e spec n kdt vb vnull keys-a keys-b perm-a nvalid vbytes))
+           (r2 (if (fx= r1 0) (fetch-sync e nvalid 8) r1)))
+      (if (not (fx= r2 0)) r2
+        (let* ((nv (ffi-read-u64 (ffi-read-u64 e (st/E_PIN_OUT0)) 0))
+               (voff (if (not (fx= (fxand flags 8) 0)) (- n nv) 0))
+               (r3 (if (> nv 0)
+                     (let ((nt (cdiv nv 4096)))
+                       (st/rc-seq ((sort-passes e 0 (if (fx= kb 4) 4 8) nt nv keys-a keys-b perm-a perm-b th to)
+                                   (lk e 1 "dw_radix_final_gather_kernel" (cdiv nv 256) 256
+                                       (list (st/col-data-ptr e ik) (if (fx= hv 1) (st/col-data-ptr e iv) 0)
+                                             (if vnull (st/col-valid-ptr e iv) 0) perm-a nv voff kdt vb hv flags
+                                             (st/col-data-ptr e ok) (if (fx= hv 1) (st/col-data-ptr e ov) 0) vbytes 0)))))
+                     0)))
+          (if (and (fx= r3 0) vnull)
+            (lk e 1 "dw_pack_valid_bytes_kernel" (cdiv (/ (+ n 31) 32) 8) 256 (list vbytes (st/col-valid-ptr e ov) n 0))
+            r3)))))
+  ;; Core of dw_op_radix_sort under lock/context.
+  (def- sort-run ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (let ((vr (sort-validate e spec)))
+      (if (not (fx= vr 0)) vr
+        (let* ((ik (sp32 spec 8)) (iv (sp32 spec 12)) (ok (sp32 spec 16)) (ov (sp32 spec 20)) (hv (sp32 spec 24))
+               (n (ffi-read-u64 spec 40)) (sc (ffi-read-u64 e (st/E_S_COMP))) (kdt (st/cm32 e ik (st/CM_DTYPE)))
+               (kb (cu/dw-dtype-bytes kdt)) (vb (if (fx= hv 1) (cu/dw-dtype-bytes (st/cm32 e iv (st/CM_DTYPE))) 0))
+               (vnull (and (fx= hv 1) (not (fx= (st/cm32 e iv (st/CM_HASV)) 0))))
+               (ivx (if (fx= hv 1) iv -1)) (ovx (if (fx= hv 1) ov -1))
+               (wr (st/rc-seq ((wait-r e sc ik) (wait-r e sc ivx) (wait-w e sc ok) (wait-w e sc ovx) (t0 e metrics)))))
+          (if (not (fx= wr 0)) (st/fail-cuda e)
+            (let* ((mr8 (cu/dw-align256 (* (st/cfg32 e 4) 8)))
+                   (br (if (> n 0) (sort-body e spec n kdt kb vb vnull (st/r4-ptr e) mr8) 0))
+                   (fr (if (fx= br 0) (st/rc-seq ((t1 e metrics) (rec-r e sc ik) (rec-r e sc ivx) (rec-w e sc ok) (rec-w e sc ovx) (cu/cu-stream-sync sc))) br)))
+              (if (not (fx= fr 0)) (st/fail-cuda e)
+                (progn
+                  (publish-col! e ok kdt n (st/cm32 e ik (st/CM_HASV))) (copy-dict! e ok ik)
+                  (st/cm-set32! e ok (st/CM_SORTED) (st/cm32 e ik (st/CM_SORTED)))
+                  (if (fx= hv 1)
+                    (progn (publish-col! e ov (st/cm32 e iv (st/CM_DTYPE)) n (if vnull 1 0)) (copy-dict! e ov iv)) 0)
+                  (st/metrics-fill! e metrics n n) 0))))))))
+  ;; dw_op_radix_sort(eng, spec, metrics).
+  (def exp-radix-sort ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (if (or (= e 0) (= spec 0) (not (spec-ok? spec 48)) (not (or (fx= (sp32 spec 24) 0) (fx= (sp32 spec 24) 1)))
+            (not (fx= (st/metrics-begin metrics) 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (st/with-op e (sort-run e spec metrics))))
+
+  ;; ----- Hash join -----
+  ;; R1 region pointers of hash table t (keys, counts, offsets, csr), computed on demand without allocating a pointer list.
+  (def- ht-keys ((e int) (t i64)) -> int !ffi (+ (st/r1-ptr e) (st/hm64 e t (st/HM_OFFR1))))
+  ;; R1 address of the bucket-counts array of hash table t.
+  (def- ht-counts ((e int) (t i64) (kb i64)) -> int !ffi (+ (ht-keys e t) (cu/dw-align256 (* (st/bucket-slots e t) kb))))
+  ;; R1 address of the bucket-offsets array of hash table t.
+  (def- ht-offs ((e int) (t i64) (kb i64)) -> int !ffi (+ (ht-counts e t kb) (cu/dw-align256 (* (st/bucket-slots e t) 4))))
+  ;; R1 address of the CSR row array of hash table t.
+  (def- ht-csr ((e int) (t i64) (kb i64)) -> int !ffi (+ (ht-offs e t kb) (cu/dw-align256 (* (st/bucket-slots e t) 4))))
+  ;; Deterministic stable 4-pass radix grouping of (slot, row) pairs followed by the CSR copy; returns rc.
+  (def- join-det-csr ((e int) (nb int) (row-slots int) (csr int) (gb int)) -> i64 !ffi
+    (let* ((nt (cdiv nb 4096)) (off-s (cu/dw-align256 (+ (* nb 4) 256)))
+           (ak (cu/dw-align256 (* nb 8))) (av (cu/dw-align256 (* nb 4))) (ah (cu/dw-align256 (* nt 1024)))
+           (sb (+ (st/r4-ptr e) off-s)) (k0 sb) (k1 (+ sb ak)) (v0 (+ sb (* 2 ak))) (v1 (+ sb (+ (* 2 ak) av)))
+           (th (+ sb (+ (* 2 ak) (* 2 av)))) (to (+ th ah)))
+      (st/rc-seq ((lk e 2 "dw_join_prep_det_radix_kernel" gb 256 (list row-slots nb k0 v0 0))
+                  (sort-passes e 0 4 nt nb k0 k1 v0 v1 th to)
+                  (lk e 2 "dw_join_copy_det_csr_kernel" gb 256 (list k0 v0 nb csr 0))))))
+  ;; Build kernels after the hash table was initialized; returns rc.
+  (def- join-build-kernels ((e int) (spec int) (cid i64) (kdt i64) (kb i64) (cap int) (nb int) (t i64)) -> i64 !ffi
+    (let* ((bkeys (ht-keys e t)) (bcnts (ht-counts e t kb)) (boffs (ht-offs e t kb)) (csr (ht-csr e t kb))
+           (rs (st/r4-ptr e)) (rs-al (cu/dw-align256 (+ (* nb 4) 256))) (cursors (+ rs rs-al)) (gb (cdiv nb 256))
+           (uniq (sp32 spec 16)) (det (not (fx= (fxand (sp32 spec 20) 1) 0))) (nbk (+ cap 1)))
+      (st/rc-seq ((lk e 2 "dw_hash_init_kernel" (cdiv nbk 256) 256 (list bkeys bcnts nbk kb 0))
+                  (if (> nb 0)
+                    (st/rc-seq ((lk e 2 "dw_join_build_p1_kernel" gb 256
+                                    (list (st/col-data-ptr e cid) (st/col-has-valid-ptr e cid) nb kdt kb cap (st/eu64 e (st/E_SEED)) uniq
+                                          bkeys bcnts rs (st/r3-ptr e) 0))
+                                (par-scan e bcnts boffs cursors nbk 1 0)
+                                (if (and det (fx= uniq 0))
+                                  (join-det-csr e nb rs csr gb)
+                                  (lk e 2 "dw_join_build_csr_kernel" gb 256 (list rs nb cursors csr 0)))))
+                    0)))))
+  ;; Core of dw_op_hash_join_build under lock/context.
+  (def- join-build-run ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (let* ((t (sp32 spec 8)) (cid (sp32 spec 12)) (nb (ffi-read-u64 spec 24)) (sc (ffi-read-u64 e (st/E_S_COMP))))
+      (cond
+        ((or (fx>= t (st/cfg32 e 6)) (fx>= cid (st/cfg32 e 3)) (not (fx= (st/cm32 e cid (st/CM_STATE)) (st/COL_READY)))
+             (> nb (st/cm64 e cid (st/CM_NROWS)))) (cu/DW_ERR_INVALID_ARG))
+        ((or (= (st/cfg64 e (fx+ 112 (fx* t 8))) 0) (= (st/bucket-slots e t) 0) (> nb (st/cfg64 e (fx+ 112 (fx* t 8)))))
+         (cu/DW_ERR_PLAN_INVALID))
+        ((not (fx= (cu/dw-dtype-bytes (st/cm32 e cid (st/CM_DTYPE))) (st/cfg32 e 8))) (cu/DW_ERR_INVALID_ARG))
+        (t
+         (let* ((kdt (st/cm32 e cid (st/CM_DTYPE))) (kb (cu/dw-dtype-bytes kdt))
+                (cap (cu/dw-next-pow2 (imax 16 (* 2 nb)))))
+           (st/hm-set32! e t (st/HM_VALID) 0) (st/hm-set64! e t (st/HM_GEN) (+ (st/hm64 e t (st/HM_GEN)) 1))
+           (if (> (+ cap 1) (st/bucket-slots e t)) (cu/DW_ERR_PLAN_INVALID)
+             (let* ((wr (st/rc-seq ((st/fence-wait-reader e sc (st/cm-fence cid)) (st/fence-wait-writer e sc (st/hm-fence t))
+                                    (cu/cu-memset (st/ctrl-err-word e) 0 4 sc) (t0 e metrics))))
+                    (kr (if (fx= wr 0) (join-build-kernels e spec cid kdt kb cap nb t) wr))
+                    (fr (st/rc-seq ((if (fx= kr 0) 0 kr) (t1 e metrics)
+                                    (cu/cu-dtoh (ffi-read-u64 e (st/E_PIN_OUT0)) (st/ctrl-err-word e) 4 sc)
+                                    (st/fence-record-reader e sc (st/cm-fence cid) 0) (st/fence-record-writer e sc (st/hm-fence t))
+                                    (cu/cu-stream-sync sc)))))
+               (if (not (fx= fr 0)) (st/fail-cuda e)
+                 (let ((derr (ffi-read-u32 (ffi-read-u64 e (st/E_PIN_OUT0)) 0)))
+                   (if (not (fx= derr 0))
+                     (progn (cu/cu-memset (st/ctrl-err-word e) 0 4 sc) derr)
+                     (progn
+                       (st/hm-set32! e t (st/HM_VALID) 1) (st/hm-set32! e t (st/HM_UNIQUE) (sp32 spec 16))
+                       (st/hm-set32! e t (st/HM_DET) (if (or (not (fx= (fxand (sp32 spec 20) 1) 0)) (not (fx= (sp32 spec 16) 0))) 1 0))
+                       (st/hm-set32! e t (st/HM_KDT) kdt) (st/hm-set32! e t (st/HM_BCOL) cid)
+                       (st/hm-set64! e t (st/HM_NBUILD) nb) (st/hm-set64! e t (st/HM_CAPA) cap)
+                       (st/hm-set64! e t (st/HM_BGEN) (st/cm64 e cid (st/CM_GEN))) (st/hm-set64! e t (st/HM_BDICT) (st/cm64 e cid (st/CM_DICT)))
+                       (st/metrics-fill! e metrics nb 0) 0)))))))))))
+  ;; dw_op_hash_join_build(eng, spec, metrics).
+  (def exp-join-build ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (if (or (= e 0) (= spec 0) (not (spec-ok? spec 32)) (not (or (fx= (sp32 spec 16) 0) (fx= (sp32 spec 16) 1)))
+            (not (fx= (st/metrics-begin metrics) 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (st/with-op e (join-build-run e spec metrics))))
+
+  ;; Probe-side validation; returns 0 or error code. Spec: table 8, probe col 12, out probe 16, out build 20, mode 24, flags 28, n 32.
+  (def- probe-validate ((e int) (spec int)) -> i64 !ffi
+    (let* ((t (sp32 spec 8)) (pc (sp32 spec 12)) (opc (sp32 spec 16)) (obc (sp32 spec 20)) (mode (sp32 spec 24))
+           (hb (or (fx= mode 0) (fx= mode 1))) (n (ffi-read-u64 spec 32)) (nslots (st/cfg32 e 3))
+           (r1 (out-ok e opc 4)) (r2 (if (and (fx= r1 0) hb) (out-ok e obc 4) r1)))
+      (cond
+        ((not (fx= r2 0)) r2)
+        ((or (fx>= t (st/cfg32 e 6)) (fx= (st/hm32 e t (st/HM_VALID)) 0)
+             (not (= (st/hm64 e t (st/HM_BGEN)) (st/cm64 e (st/hm32 e t (st/HM_BCOL)) (st/CM_GEN))))
+             (fx>= pc nslots) (not (fx= (st/cm32 e pc (st/CM_STATE)) (st/COL_READY))) (> n (st/cm64 e pc (st/CM_NROWS)))
+             (not (fx= (st/cm32 e pc (st/CM_DTYPE)) (st/hm32 e t (st/HM_KDT))))
+             (not (= (st/cm64 e pc (st/CM_DICT)) (st/hm64 e t (st/HM_BDICT))))
+             (and (not (fx= (fxand (sp32 spec 28) 1) 0)) (fx= (st/hm32 e t (st/HM_DET)) 0) hb)
+             (fx= opc pc) (and hb (or (fx= obc pc) (fx= obc opc)))) (cu/DW_ERR_INVALID_ARG))
+        (t 0))))
+  ;; Probe kernels; returns rc or sets (via pinned_out) total/derr. Left-outer valid-bit clearing included.
+  (def- probe-kernels ((e int) (spec int) (t i64) (kb i64) (eff-cap int) (mcnt int) (ooff int)) -> i64 !ffi
+    (let* ((pc (sp32 spec 12)) (opc (sp32 spec 16)) (obc (sp32 spec 20)) (mode (sp32 spec 24)) (n (ffi-read-u64 spec 32))
+           (gp (cdiv n 256)) (kdt (st/hm32 e t (st/HM_KDT))) (cap (st/hm64 e t (st/HM_CAPA))) (seed (st/eu64 e (st/E_SEED)))
+           (pdata (st/col-data-ptr e pc)) (pvalid (st/col-has-valid-ptr e pc)) (hb (or (fx= mode 0) (fx= mode 1)))
+           (sc (ffi-read-u64 e (st/E_S_COMP))) (pin (ffi-read-u64 e (st/E_PIN_OUT0))) (r3 (st/r3-ptr e)))
+      (st/rc-seq ((lk e 2 "dw_join_probe_count_kernel" gp 256 (list pdata pvalid n kdt kb cap seed mode (ht-keys e t) (ht-counts e t kb) mcnt 0))
+                  (par-scan e mcnt ooff 0 n 2 (+ ooff (* n 8)))
+                  (lk e 1 "dw_scan_cap_check_kernel" 1 32 (list (+ ooff (* n 8)) eff-cap r3 0))
+                  (cu/cu-dtoh pin (+ ooff (* n 8)) 8 sc) (cu/cu-dtoh (+ pin 8) (st/ctrl-err-word e) 4 sc)
+                  (cu/cu-stream-sync sc)))))
+  ;; Emit kernel for matches (after total/derr checked); returns rc.
+  (def- probe-emit ((e int) (spec int) (t i64) (kb i64) (total int) (ooff int)) -> i64 !ffi
+    (let* ((pc (sp32 spec 12)) (opc (sp32 spec 16)) (obc (sp32 spec 20)) (mode (sp32 spec 24)) (n (ffi-read-u64 spec 32))
+           (hb (or (fx= mode 0) (fx= mode 1))) (sc (ffi-read-u64 e (st/E_S_COMP)))
+           (obval (if (and (fx= mode 1) (> total 0)) (st/col-valid-ptr e obc) 0))
+           (rc (if (= obval 0) 0 (cu/cu-memset obval 0 (+ (* (/ (+ total 31) 32) 4) 64) sc))))
+      (if (not (fx= rc 0)) rc
+        (lk e 2 "dw_join_probe_emit_kernel" (cdiv n 256) 256
+            (list (st/col-data-ptr e pc) (st/col-has-valid-ptr e pc) n (st/hm32 e t (st/HM_KDT)) kb (st/hm64 e t (st/HM_CAPA))
+                  (st/eu64 e (st/E_SEED)) mode (ht-keys e t) (ht-counts e t kb) (ht-offs e t kb) (ht-csr e t kb) ooff
+                  (st/col-data-ptr e opc) (if hb (st/col-data-ptr e obc) 0) obval 0)))))
+  ;; Core of dw_op_hash_join_probe under lock/context.
+  (def- probe-run ((e int) (spec int) (outm int) (metrics int)) -> i64 !ffi
+    (let ((vr (probe-validate e spec)))
+      (if (not (fx= vr 0)) vr
+        (let* ((t (sp32 spec 8)) (pc (sp32 spec 12)) (opc (sp32 spec 16)) (obc (sp32 spec 20)) (mode (sp32 spec 24))
+               (hb (or (fx= mode 0) (fx= mode 1))) (n (ffi-read-u64 spec 32)) (sc (ffi-read-u64 e (st/E_S_COMP)))
+               (kb (cu/dw-dtype-bytes (st/hm32 e t (st/HM_KDT)))) (pin (ffi-read-u64 e (st/E_PIN_OUT0)))
+               (mcnt (st/r4-ptr e)) (ooff (+ mcnt (cu/dw-align256 (* (+ n 1) 4))))
+               (eff-cap (imin (ffi-read-u64 spec 40) (st/cfg32 e 4)))
+               (obx (if hb obc -1))
+               (wr (st/rc-seq ((st/fence-wait-reader e sc (st/hm-fence t)) (st/fence-wait-reader e sc (st/cm-fence pc))
+                               (wait-w e sc opc) (wait-w e sc obx) (cu/cu-memset (st/ctrl-err-word e) 0 4 sc) (t0 e metrics))))
+               (kr (if (and (fx= wr 0) (> n 0)) (probe-kernels e spec t kb eff-cap mcnt ooff) wr)))
+          (if (not (fx= kr 0)) (st/fail-cuda e)
+            (let* ((total (if (> n 0) (ffi-read-u64 pin 0) 0)) (derr (if (> n 0) (ffi-read-u32 pin 8) 0)))
+              (if (not (fx= derr 0))
+                (progn (cu/cu-memset (st/ctrl-err-word e) 0 4 sc) (ffi-write-u64 outm 0 total) derr)
+                (let* ((er (if (> n 0) (probe-emit e spec t kb total ooff) 0))
+                       (fr (if (fx= er 0)
+                             (st/rc-seq ((t1 e metrics) (st/fence-record-reader e sc (st/hm-fence t) 0)
+                                         (st/fence-record-reader e sc (st/cm-fence pc) 0) (rec-w e sc opc) (rec-w e sc obx) (cu/cu-stream-sync sc)))
+                             er)))
+                  (if (not (fx= fr 0)) (st/fail-cuda e)
+                    (progn
+                      (publish-col! e opc 2 total 0)
+                      (if hb (publish-col! e obc 2 total (if (fx= mode 1) 1 0)) 0)
+                      (ffi-write-u64 outm 0 total) (st/metrics-fill! e metrics n total) 0))))))))))
+  ;; dw_op_hash_join_probe(eng, spec, out_matches, metrics).
+  (def exp-join-probe ((e int) (spec int) (outm int) (metrics int)) -> i64 !ffi
+    (if (or (= e 0) (= spec 0) (= outm 0) (not (spec-ok? spec 48)) (fx> (sp32 spec 24) 3) (not (fx= (st/metrics-begin metrics) 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (st/with-op e (probe-run e spec outm metrics))))
+
+  ;; ----- Hash group-by -----
+  ;; Validates aggregate a..n-1 and fills DwAggDevArgs (da) plus the staged op/dtype/out-pointer tables (blk).
+  (def- agg-entries ((e int) (spec int) (da int) (blk int) (a i64) (n i64) (kcol i64) (okc i64) (nrows int)) -> i64 !ffi
+    (if (fx>= a n) 0
+      (let* ((op (sp32 spec (fx+ 96 (fx* a 4)))) (ocol (sp32 spec (fx+ 64 (fx* a 4)))) (vc (sp32 spec (fx+ 32 (fx* a 4))))
+             (ro (if (fx> op 5) (cu/DW_ERR_INVALID_ARG) (out-ok e ocol 8))))
+        (cond
+          ((not (fx= ro 0)) ro)
+          ((or (fx= ocol kcol) (fx= ocol okc) (agg-dup-out? spec ocol 0 a)) (cu/DW_ERR_INVALID_ARG))
+          (t
+           (progn
+             (ffi-write-i32 blk (fx* a 4) op) (ffi-write-i32 da (fx+ 192 (fx* a 4)) op)
+             (ffi-write-u64 blk (fx+ 256 (fx* a 8)) (st/col-data-ptr e ocol)) (ffi-write-u64 blk (fx+ 384 (fx* a 8)) (st/col-valid-ptr e ocol))
+             (if (fx= op 0)
+               (progn (ffi-write-i32 da (fx+ 160 (fx* a 4)) 3) (ffi-write-i32 blk (fx+ 32 (fx* a 4)) 3)
+                      (agg-entries e spec da blk (fx+ a 1) n kcol okc nrows))
+               (let ((vdt (if (fx< vc (st/cfg32 e 3)) (st/cm32 e vc (st/CM_DTYPE)) 0)))
+                 (cond
+                   ((or (fx>= vc (st/cfg32 e 3)) (not (fx= (st/cm32 e vc (st/CM_STATE)) (st/COL_READY))) (< (st/cm64 e vc (st/CM_NROWS)) nrows)
+                        (fx= vc okc)) (cu/DW_ERR_INVALID_ARG))
+                   ((and (not (fx= op 1)) (not (or (fx= vdt 1) (fx= vdt 3) (fx= vdt 5) (fx= vdt 6)))) (cu/DW_ERR_UNSUPPORTED))
+                   ((agg-val-is-out? spec vc 0 n) (cu/DW_ERR_INVALID_ARG))
+                   (t (progn
+                        (ffi-write-u64 da (fx+ 32 (fx* a 8)) (st/col-data-ptr e vc)) (ffi-write-u64 da (fx+ 96 (fx* a 8)) (st/col-has-valid-ptr e vc))
+                        (ffi-write-i32 da (fx+ 160 (fx* a 4)) vdt) (ffi-write-i32 blk (fx+ 32 (fx* a 4)) vdt)
+                        (agg-entries e spec da blk (fx+ a 1) n kcol okc nrows))))))))))))
+  ;; True when output column ocol equals an earlier out_val_cols[j] (j < a).
+  (def- agg-dup-out? ((spec int) (ocol i64) (j i64) (a i64)) -> bool !ffi
+    (cond ((fx>= j a) nil) ((fx= (sp32 spec (fx+ 64 (fx* j 4))) ocol) t) (t (agg-dup-out? spec ocol (fx+ j 1) a))))
+  ;; True when value column vc equals any out_val_cols[j] (j < n).
+  (def- agg-val-is-out? ((spec int) (vc i64) (j i64) (n i64)) -> bool !ffi
+    (cond ((fx>= j n) nil) ((fx= (sp32 spec (fx+ 64 (fx* j 4))) vc) t) (t (agg-val-is-out? spec vc (fx+ j 1) n))))
+  ;; Fence walk over aggregates a..n-1 on stream st: mode 0 waits value-column readers, 1 waits out-column writers,
+  ;; 2 records value-column readers, 3 records out-column writers (COUNT_STAR has no value column).
+  (def- agg-fences ((e int) (st int) (spec int) (a i64) (n i64) (mode i64)) -> i64 !ffi
+    (if (fx>= a n) 0
+      (let* ((op (sp32 spec (fx+ 96 (fx* a 4)))) (vc (sp32 spec (fx+ 32 (fx* a 4)))) (ocl (sp32 spec (fx+ 64 (fx* a 4))))
+             (rc (cond ((fx= mode 0) (if (fx= op 0) 0 (wait-r e st vc)))
+                       ((fx= mode 1) (wait-w e st ocl))
+                       ((fx= mode 2) (if (fx= op 0) 0 (rec-r e st vc)))
+                       (t (rec-w e st ocl)))))
+        (if (fx= rc 0) (agg-fences e st spec (fx+ a 1) n mode) rc))))
+  ;; Zeroes the valid-bit words of the key and every out value column for total_g groups.
+  (def- agg-clear-valids ((e int) (spec int) (a i64) (n i64) (vbytes int) (sc int)) -> i64 !ffi
+    (if (fx>= a n) 0
+      (let ((rc (cu/cu-memset (st/col-valid-ptr e (sp32 spec (fx+ 64 (fx* a 4)))) 0 vbytes sc)))
+        (if (fx= rc 0) (agg-clear-valids e spec (fx+ a 1) n vbytes sc) rc))))
+  ;; Publishes aggregate output column metadata for aggregates a..n-1.
+  (def- agg-publish ((e int) (spec int) (blk int) (a i64) (n i64) (total int)) -> i64 !ffi
+    (if (fx>= a n) 0
+      (let* ((op (sp32 spec (fx+ 96 (fx* a 4)))) (idt (ffi-read-u32 blk (fx+ 32 (fx* a 4)))) (ocol (sp32 spec (fx+ 64 (fx* a 4)))))
+        (publish-col! e ocol (if (or (fx= op 0) (fx= op 1)) 3 (if (or (fx= op 5) (fx= idt 5) (fx= idt 6)) 6 3)) total 1)
+        (agg-publish e spec blk (fx+ a 1) n total))))
+  ;; Group-by kernels phase A/B (insert + validate); returns rc, leaving derr/total in pinned_out[0].
+  (def- agg-phase-ab ((e int) (spec int) (cap int) (slots int) (dops int) (nrows int) (eff-cap int) (g-slots int)) -> i64 !ffi
+    (let* ((kcol (sp32 spec 8)) (kb (cu/dw-dtype-bytes (st/cm32 e kcol (st/CM_DTYPE)))) (n (sp32 spec 16)) (r3 (st/r3-ptr e))
+           (ddts (+ dops 32)) (dtot (+ dops 128)) (null-slot (st/ctrl-null-slot e)) (sc (ffi-read-u64 e (st/E_S_COMP)))
+           (pin (ffi-read-u64 e (st/E_PIN_OUT0))) (nslots (+ cap 1)))
+      (st/rc-seq ((lk e 2 "dw_agg_init_slots_kernel" (cdiv nslots 256) 256 (list slots nslots kb n dops ddts 0))
+                  (lk e 2 "dw_agg_init_slots_kernel" 1 32 (list null-slot 1 kb n dops ddts 0))
+                  (if (> nrows 0)
+                    (lk e 2 "dw_agg_phase_a_kernel" (cdiv nrows 256) 256
+                        (list (+ r3 (st/CTRL_AARGS)) nrows cap (st/eu64 e (st/E_SEED)) slots null-slot r3 0)) 0)
+                  (cu/cu-memset dtot 0 16 sc)
+                  (lk e 2 "dw_agg_phase_b_validate_kernel" g-slots 256 (list slots cap null-slot n dops ddts r3 dtot 0))
+                  (lk e 1 "dw_scan_cap_check_kernel" 1 32 (list dtot eff-cap r3 0))
+                  (cu/cu-dtoh pin (st/ctrl-err-word e) 4 sc) (cu/cu-dtoh (+ pin 8) dtot 8 sc) (cu/cu-stream-sync sc)))))
+  ;; Core of dw_op_hash_groupby under lock/context.
+  (def- groupby-run ((e int) (spec int) (outg int) (metrics int)) -> i64 !ffi
+    (let* ((kcol (sp32 spec 8)) (okc (sp32 spec 12)) (n (sp32 spec 16)) (nrows (ffi-read-u64 spec 128)) (nslots (st/cfg32 e 3))
+           (da (+ (ffi-read-u64 e (st/E_PIN_IN0)) 1024)) (blk (ffi-read-u64 e (st/E_PIN_IN0))))
+      (cond
+        ((or (fx>= kcol nslots) (not (fx= (st/cm32 e kcol (st/CM_STATE)) (st/COL_READY))) (< (st/cm64 e kcol (st/CM_NROWS)) nrows) (fx= okc kcol))
+         (cu/DW_ERR_INVALID_ARG))
+        ((not (or (fx= (cu/dw-dtype-bytes (st/cm32 e kcol (st/CM_DTYPE))) 4) (fx= (cu/dw-dtype-bytes (st/cm32 e kcol (st/CM_DTYPE))) 8)))
+         (cu/DW_ERR_UNSUPPORTED))
+        (t
+         (let* ((kdt (st/cm32 e kcol (st/CM_DTYPE))) (kb (cu/dw-dtype-bytes kdt)) (rk (out-ok e okc kb)))
+           (if (not (fx= rk 0)) rk
+             (let ((vr (progn (cu/c-memset da 0 224) (cu/c-memset blk 0 448)
+                              (ffi-write-u64 da 0 (st/col-data-ptr e kcol)) (ffi-write-u64 da 8 (st/col-has-valid-ptr e kcol))
+                              (ffi-write-i32 da 16 kdt) (ffi-write-i32 da 20 kb) (ffi-write-i32 da 24 n) (ffi-write-i32 da 28 (sp32 spec 24))
+                              (agg-entries e spec da blk 0 n kcol okc nrows))))
+               (if (not (fx= vr 0)) vr (groupby-exec e spec outg metrics kdt kb)))))))))
+  ;; Execution phase of group-by: staging, kernels, validation, commit, publish.
+  (def- groupby-exec ((e int) (spec int) (outg int) (metrics int) (kdt i64) (kb i64)) -> i64 !ffi
+    (let* ((kcol (sp32 spec 8)) (okc (sp32 spec 12)) (n (sp32 spec 16)) (nrows (ffi-read-u64 spec 128)) (sc (ffi-read-u64 e (st/E_S_COMP)))
+           (cap (cu/dw-next-pow2 (imax 16 (* 2 (st/cfg32 e 9))))) (work (st/r4-ptr e)) (slots-al (cu/dw-align256 (* (+ cap 1) 224)))
+           (slots work) (dops (+ work slots-al)) (r3 (st/r3-ptr e)) (pin (ffi-read-u64 e (st/E_PIN_OUT0)))
+           (eff-cap (imin (ffi-read-u64 spec 136) (st/cfg32 e 4))) (g-slots (imin 512 (cu/dw-narrow (cdiv (+ cap 2) 256))))
+           (blk (ffi-read-u64 e (st/E_PIN_IN0)))
+           (sr (st/rc-seq ((wait-r e sc kcol) (agg-fences e sc spec 0 n 0) (wait-w e sc okc) (agg-fences e sc spec 0 n 1)
+                           (cu/cu-htod dops blk 448 sc) (cu/cu-htod (+ r3 (st/CTRL_AARGS)) (+ blk 1024) 224 sc)
+                           (cu/cu-memset (st/ctrl-err-word e) 0 4 sc) (t0 e metrics))))
+           (kr (if (fx= sr 0) (agg-phase-ab e spec cap slots dops nrows eff-cap g-slots) sr)))
+      (if (not (fx= kr 0)) (st/fail-cuda e)
+        (let ((derr (ffi-read-u32 pin 0)) (total (ffi-read-u64 pin 8)))
+          (if (not (fx= derr 0))
+            (progn (cu/cu-memset (st/ctrl-err-word e) 0 4 sc) (ffi-write-u64 outg 0 total) derr)
+            (let* ((vbytes (+ (* (/ (+ total 31) 32) 4) 64)) (dtot (+ dops 128))
+                   (cr (st/rc-seq ((cu/cu-memset (st/col-valid-ptr e okc) 0 vbytes sc) (agg-clear-valids e spec 0 n vbytes sc)
+                                   (lk e 2 "dw_agg_phase_c_commit_kernel" g-slots 256
+                                       (list slots cap (st/ctrl-null-slot e) kb n (sp32 spec 24) dops (+ dops 32) (+ dtot 8)
+                                             (st/col-data-ptr e okc) (st/col-valid-ptr e okc) (+ dops 256) (+ dops 384) 0))
+                                   (t1 e metrics) (rec-r e sc kcol) (agg-fences e sc spec 0 n 2) (rec-w e sc okc) (agg-fences e sc spec 0 n 3) (cu/cu-stream-sync sc)))))
+              (if (not (fx= cr 0)) (st/fail-cuda e)
+                (progn
+                  (publish-col! e okc kdt total 1) (copy-dict! e okc kcol)
+                  (agg-publish e spec blk 0 n total)
+                  (ffi-write-u64 outg 0 total) (st/metrics-fill! e metrics nrows total) 0))))))))
+  ;; dw_op_hash_groupby(eng, spec, out_groups, metrics).
+  (def exp-groupby ((e int) (spec int) (outg int) (metrics int)) -> i64 !ffi
+    (cond
+      ((or (= e 0) (= spec 0) (= outg 0) (not (spec-ok? spec 160)) (fx= (sp32 spec 16) 0) (fx> (sp32 spec 16) 8)
+           (fx> (sp32 spec 24) 1) (not (fx= (st/metrics-begin metrics) 0))) (cu/DW_ERR_INVALID_ARG))
+      ((not (fx= (fxand (sp32 spec 28) 1) 0)) (cu/DW_ERR_UNSUPPORTED))
+      (t (st/with-op e (groupby-run e spec outg metrics)))))
+
+  ;; ----- Fused TPC-H queries -----
+  ;; Validates the 4 Q6 input columns i..3 (dtypes I32, F64, F64, F64) against output column outc.
+  (def- q6-validate-cols ((e int) (spec int) (i i64) (outc i64) (nrows int)) -> i64 !ffi
+    (if (fx>= i 4) 0
+      (let ((ic (sp32 spec (fx+ 16 (fx* i 4)))) (want (if (fx= i 0) 1 6)))
+        (if (or (fx>= ic (st/cfg32 e 3)) (fx= ic outc) (not (fx= (st/cm32 e ic (st/CM_STATE)) (st/COL_READY)))
+                (< (st/cm64 e ic (st/CM_NROWS)) nrows) (not (fx= (st/cm32 e ic (st/CM_DTYPE)) want)))
+          (cu/DW_ERR_INVALID_ARG)
+          (q6-validate-cols e spec (fx+ i 1) outc nrows)))))
+  ;; Executes TPC-H Q6 (partials + finalize); under lock/context.
+  (def- q6-run ((e int) (spec int) (outr int) (metrics int)) -> i64 !ffi
+    (let* ((outc (sp32 spec 64)) (nrows (ffi-read-u64 spec 144)) (sc (ffi-read-u64 e (st/E_S_COMP))))
+      (cond
+        ((< (st/cfg32 e 4) 1) (cu/DW_ERR_PLAN_INVALID))
+        ((< (ffi-read-u64 spec 152) 1) (cu/DW_ERR_OUT_CAPACITY))
+        ((not (fx= (out-ok e outc 8) 0)) (out-ok e outc 8))
+        ((not (fx= (q6-validate-cols e spec 0 outc nrows) 0)) (q6-validate-cols e spec 0 outc nrows))
+        (t
+         (let* ((grid (imax 1 (imin 512 (* 2 (st/sm-count e))))) (ic0 (sp32 spec 16)) (ic1 (sp32 spec 20)) (ic2 (sp32 spec 24)) (ic3 (sp32 spec 28))
+                (partials (st/r4-ptr e))
+                (kr (st/rc-seq ((wait-r e sc ic0) (wait-r e sc ic1) (wait-r e sc ic2) (wait-r e sc ic3)
+                                (st/fence-wait-writer e sc (st/cm-fence outc)) (t0 e metrics)
+                                (lk e 2 "dw_tpch_q6_partials_kernel" grid 256
+                                    (list (st/col-data-ptr e ic0) (st/col-has-valid-ptr e ic0) (st/col-data-ptr e ic1) (st/col-has-valid-ptr e ic1)
+                                          (st/col-data-ptr e ic2) (st/col-has-valid-ptr e ic2) (st/col-data-ptr e ic3) (st/col-has-valid-ptr e ic3)
+                                          nrows partials 0))
+                                (lk e 2 "dw_tpch_q6_finalize_kernel" 1 32 (list partials grid (st/col-data-ptr e outc) 0))
+                                (t1 e metrics) (rec-r e sc ic0) (rec-r e sc ic1) (rec-r e sc ic2) (rec-r e sc ic3) (st/fence-record-writer e sc (st/cm-fence outc))
+                                (cu/cu-stream-sync sc)))))
+           (if (not (fx= kr 0)) (st/fail-cuda e)
+             (progn (publish-col! e outc 6 1 0) (ffi-write-u64 outr 0 1) (st/metrics-fill! e metrics nrows 1) 0)))))))
+  ;; dw_op_tpch_query(eng, spec, out_rows, metrics): only DW_QUERY_TPCH_Q6 is executed on device.
+  (def exp-tpch-query ((e int) (spec int) (outr int) (metrics int)) -> i64 !ffi
+    (if (or (= e 0) (= spec 0) (= outr 0) (not (spec-ok? spec 160)) (not (fx= (st/metrics-begin metrics) 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (st/with-op e
+        (if (fx= (sp32 spec 8) 1) (q6-run e spec outr metrics) (cu/DW_ERR_UNSUPPORTED))))))

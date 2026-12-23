@@ -4,9 +4,11 @@
   (export AqlVecSearch make-aqlvecsearch aqlvecsearch-metric aqlvecsearch-k aqlvecsearch-r
           aql-validate-ivf-shape)
 
+  ;; Typed AQL vector search descriptor.
   (struct AqlVecSearch
     (metric i64) (k i64) (r i64) (nprobe i64) (rerank bool) (prenormalized bool))
 
+  ;; True when an IVF-PQ shape (dim, m_sub, nlist, nprobe) is admissible.
   (def aql-validate-ivf-shape ((dim i64) (m-sub i64) (nlist i64) (nprobe i64) (k i64) (r i64)) -> bool
     (and (fx> dim 0)
          (fx> m-sub 0)

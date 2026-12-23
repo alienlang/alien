@@ -710,10 +710,102 @@
                 ((not (check-coord-vec-elems (cdr er)))
                  (err (cat "tmap coordinate vector must contain only registers or integer immediates: " s)))
                 (t (ok (list 'reg-vec (cdr er)))))))))))
+
+  ;; Returns the index just past the run of ASCII decimal digits of s that starts at i (n = (len s)).
+  (def- skip-digits-p ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i))) (skip-digits-p s (fx+ i 1) n) i))
+
+  ;; Returns the index just past the run of blanks (space or tab) of s that starts at i (n = (len s)).
+  (def- skip-blanks-p ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-blanks-p s (fx+ i 1) n) i))
+
+  ;; Returns (i . neg): i is the index of the first byte of s after its leading unary '+' / '-' signs, each followed by optional blanks, and neg is t when an odd number of them is '-'.
+  ;; ptxas 12.9.86 / 13.5.79 read every such sign as a unary operator, so "-0d3FF0000000000000", "+1.5", "- 1.5", "--1.5" and "+-0d3FF0000000000000" are all float constants
+  ;; (while "-0f3F800000" and "+0f3F800000" are syntax errors: only 0d and decimal literals take a sign).
+  (def- unary-signs ((s str) (i i64) (n i64) (neg bool)) -> (pair i64 bool)
+    (if (and (fx< i n) (or (fx= (byte s i) 43) (fx= (byte s i) 45)))
+      (unary-signs s (skip-blanks-p s (fx+ i 1) n) n (if (fx= (byte s i) 45) (not neg) neg))
+      (cons i neg)))
+
+  ;; Returns t iff s is an unsigned PTX decimal floating-point literal, (D+ [. D*] | . D+) [(e|E) [+-] D+], that has a decimal point or an exponent (a bare digit run is an
+  ;; integer literal; ptxas 12.9 / 13.5 read 1.5, .5, 1. and 1e3 as 64-bit float constants and reject 1.5f and C99 hex floats).
+  (def- dec-float-lit-p ((s str)) -> bool
+    (let* ((n (len s)) (d1 (skip-digits-p s 0 n)) (dot (and (fx< d1 n) (fx= (byte s d1) 46)))
+           (d2 (if dot (skip-digits-p s (fx+ d1 1) n) d1))
+           (nd (fx+ d1 (if dot (fx- d2 (fx+ d1 1)) 0)))
+           (ex (and (fx< d2 n) (or (fx= (byte s d2) 101) (fx= (byte s d2) 69))))
+           (e0 (if (and ex (fx< (fx+ d2 1) n) (or (fx= (byte s (fx+ d2 1)) 43) (fx= (byte s (fx+ d2 1)) 45))) (fx+ d2 2) (fx+ d2 1)))
+           (e2 (if ex (skip-digits-p s e0 n) d2)))
+      (and (fx> nd 0) (or dot ex) (fx= e2 n) (or (not ex) (fx> e2 e0)))))
+
+  ;; Returns t iff the mantissa of the decimal float literal s (every digit before the exponent letter) has a non-zero digit, from index i (n = (len s)).
+  (def- dec-mant-nz-p ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((or (fx= (byte s i) 101) (fx= (byte s i) 69)) nil)
+          ((and (fx>= (byte s i) 49) (fx<= (byte s i) 57)) t) (t (dec-mant-nz-p s (fx+ i 1) n))))
+
+  ;; Returns the index of the first byte of s in [i, n) that is not the ASCII digit '0', or n.
+  (def- skip-zeros-p ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (fx= (byte s i) 48)) (skip-zeros-p s (fx+ i 1) n) i))
+
+  ;; Returns the index just past the last byte of s in [lo, n) that is not '0' (lo when every byte is '0').
+  (def- trim-zeros-end ((s str) (lo i64) (n i64)) -> i64 (if (and (fx> n lo) (fx= (byte s (fx- n 1)) 48)) (trim-zeros-end s lo (fx- n 1)) n))
+
+  ;; Returns acc extended by the decimal digits of s in [i, n).
+  (def- digits-val ((s str) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (digits-val s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Returns b^k (k >= 0) by square-and-multiply on exact integers (BigInt results).
+  (def- ipow ((b int) (k i64)) -> int
+    (cond ((fx= k 0) 1) ((fx= (fxand k 1) 1) (* b (ipow b (fx- k 1)))) (t (let ((h (ipow b (fxshr k 1)))) (* h h)))))
+
+  ;; Decomposes the unsigned decimal float literal s (dec-float-lit-p) as x = c * 10^q: c is the exact integer of its first <= 800 significant digits (leading and trailing zeros
+  ;; dropped), and the result is (c q cut) with cut = t when non-zero digits beyond those 800 were dropped; nil when the mantissa is zero or the exponent has more than 15
+  ;; significant digits. 800 digits suffice: every binary64 value has at most 767 significant decimal digits, so a cut literal is never exact and compares with any binary64
+  ;; threshold exactly as its cut prefix does (the first differing digit lies within the threshold's digits). Linear in (len s); the BigInts stay below 4,000 bits.
+  (def- dec-decompose ((s str)) -> any
+    (let* ((n (len s)) (d1 (skip-digits-p s 0 n)) (dot (and (fx< d1 n) (fx= (byte s d1) 46)))
+           (d2 (if dot (skip-digits-p s (fx+ d1 1) n) d1))
+           (m (if dot (cat (sub s 0 d1) (sub s (fx+ d1 1) d2)) (sub s 0 d1)))
+           (fr (if dot (fx- d2 (fx+ d1 1)) 0)) (ex (fx< d2 n))
+           (neg (and ex (fx= (byte s (fx+ d2 1)) 45)))
+           (e0 (if (and ex (or neg (fx= (byte s (fx+ d2 1)) 43))) (fx+ d2 2) (fx+ d2 1)))
+           (ez (if ex (skip-zeros-p s e0 n) n))
+           (mn (len m)) (lo (skip-zeros-p m 0 mn)) (hi (trim-zeros-end m lo mn)) (k (fx- hi lo)))
+      (if (or (fx= k 0) (fx> (fx- n ez) 15)) nil
+        (let* ((ev (digits-val s ez n 0)) (kk (if (fx> k 800) 800 k))
+               (q (fx+ (fx- (if neg (fx- 0 ev) ev) fr) (fx+ (fx- mn hi) (fx- k kk)))))
+          (list (int (sub m lo (fx+ lo kk))) q (fx> k 800))))))
+
+  ;; Returns t iff the literal s is below T = DBL_MIN - 2^-1076 = (2^54 - 1) * 2^-1076, i.e. TINY under glibc's tininess-after-rounding rule: rounded to 53 bits with an unbounded
+  ;; exponent it stays below DBL_MIN (T itself ties to even, up to DBL_MIN, and is not tiny). x = c * 10^q < T  <=>  c * 2^1076 < (2^54 - 1) * 10^-q (q < 0 for every x < 1).
+  (def- dec-tiny-p ((s str)) -> bool
+    (let ((d (dec-decompose s)))
+      (cond ((null d) t) ((fx>= (nth 1 d) 0) nil)
+            (t (< (* (car d) (ipow 2 1076)) (* 18014398509481983 (ipow 10 (fx- 0 (nth 1 d)))))))))
+
+  ;; Returns t iff the literal s equals the subnormal binary64 m * 2^-1074 exactly: c * 10^q = m * 2^-1074  <=>  c * 2^1074 = m * 10^-q (and no digit was cut).
+  (def- dec-exact-sub-p ((s str) (m int)) -> bool
+    (let ((d (dec-decompose s)))
+      (and (not (null d)) (not (nth 2 d)) (fx< (nth 1 d) 0) (= (* (car d) (ipow 2 1074)) (* m (ipow 10 (fx- 0 (nth 1 d))))))))
+
+  ;; Returns t iff ptxas 12.9.86 and 13.5.79 reject the unsigned decimal float literal s (whose correctly rounded binary64 value is v) with "Constant overflow" in every instruction
+  ;; context. Both follow glibc strtod's ERANGE rule: the literal overflows to +-Inf (1e309, 1.7976931348623159e308, 1e400), or it is TINY (below DBL_MIN after rounding to 53 bits
+  ;; with an unbounded exponent, see dec-tiny-p) AND INEXACT. So exact subnormals written out in full (2^-1074 as its 751 significant digits, the largest subnormal) are VALID, an
+  ;; inexact literal that rounds UP to DBL_MIN while tiny (2.2250738585072012e-308) is REJECTED, and 1e-310, 4.9e-324, 1e-400, 2.2250738585072011e-308 stay rejected; exact zeros
+  ;; (0.0, 0e-400), DBL_MIN - 2^-1076 itself (ties up) and every literal at or above it, up to 1.7976931348623158e308, stay valid.
+  (def- dec-float-range-bad-p ((s str) (v f64)) -> bool
+    (let* ((b (f64->bits v)) (ex (u64-and b 9218868437227405312)))
+      (cond
+        ((u64= ex 9218868437227405312) t)
+        ((not (u64= ex 0)) (and (u64= b 4503599627370496) (dec-tiny-p s)))
+        ((u64= b 0) (dec-mant-nz-p s 0 (len s)))
+        (t (not (dec-exact-sub-p s b))))))
+
   ;; Parses one PTX operand string into a tagged operand list.
   (def- parse-operand ((raw str) (rmap any) (smem-map any) (lmap any) (pmap any) (allow-label bool)) -> (pair sym any)
     (let* ((s (trim-str raw))
-           (n (len s)))
+           (n (len s))
+           (sg (unary-signs s 0 n nil))
+           (core (if (fx= (car sg) 0) s (sub s (car sg) n)))
+           (cn (fx- n (car sg))))
       (cond
         ((fx= n 0) (err "empty operand"))
         ((and (fx>= n 2) (fx= (byte s 0) 123) (fx= (byte s (fx- n 1)) 125))
@@ -791,9 +883,14 @@
         ((and (fx= n 10) (or (starts-with-p s "0f") (starts-with-p s "0F")))
          (with-ok (hr (parse-u64-hex-loop s 2 10 (num/u64-make 0 0)))
            (ok (list 'imm-f32 (bc/bits-to-f32 (num/u64-lo (cdr hr)))))))
-        ((and (fx= n 18) (or (starts-with-p s "0d") (starts-with-p s "0D")))
-         (with-ok (hr (parse-u64-hex-loop s 2 18 (num/u64-make 0 0)))
-           (ok (list 'imm-f64 (bc/bits-to-f64 (cdr hr))))))
+        ((and (fx= cn 18) (or (starts-with-p core "0d") (starts-with-p core "0D")))
+         (with-ok (hr (parse-u64-hex-loop core 2 18 (num/u64-make 0 0)))
+           (ok (list 'imm-f64 (bc/bits-to-f64 (if (cdr sg) (num/u64-xor (cdr hr) (num/u64-make 0 2147483648)) (cdr hr)))))))
+        ((dec-float-lit-p core)
+         (let ((v (f64 core)))
+           (if (dec-float-range-bad-p core v)
+             (err (cat "Constant overflow: " s))
+             (ok (list 'imm-f64 (if (cdr sg) (f64 (cat "-" core)) v))))))
         ((and allow-label (has lmap s))
          (ok (list 'label (get lmap s))))
         ((and (fx>= n 2) (fx= (byte s 0) 33) (fx= (byte s 1) 37))

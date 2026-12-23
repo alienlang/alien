@@ -1,4 +1,4 @@
-;;; dw_gpu_ffi.aln -- Typed In-Process C-ABI FFI Bindings to libalien_dw_gpu_cuda.a
+;;; dw_gpu_ffi.aln -- Typed In-Process C-ABI FFI Bindings to libalien_dw_gpu.so (Pure-Alien engine, ext/ml/dw_gpu/dw_engine.aln)
 ;;; Bounded in-call staging copies under exclusive leases (zero escaping raw c-ptr).
 ;;; Error channel convention:
 ;;; - create-rel / acquire-lease: valid handle/token >= 1; error < 0 (-DW_ERR_*).
@@ -27,20 +27,31 @@
   (extern-c c-dw-finalize-col "dw_ffi_stage_finalize_col_aln"
             ((h i64) (tok i64) (col-id i64)) -> i64)
 
+  ;; Creates an engine through the safe registry with a minimal relational config; returns a handle or a negative DW_ERR code.
   (def dw-ffi-create-rel ((dev-id i64) (max-cols i64) (max-rows i64) (elem-bytes i64)) -> i64 !ffi
     (c-dw-create-rel dev-id max-cols max-rows elem-bytes))
+  ;; Destroys a registry engine handle.
   (def dw-ffi-destroy ((h i64)) -> i64 !ffi (c-dw-destroy h))
+  ;; Acquires the exclusive staging lease; returns a token or a negative error.
   (def dw-ffi-acquire-lease ((h i64)) -> i64 !ffi (c-dw-acquire h))
+  ;; Aborts the lease identified by token.
   (def dw-ffi-abort-lease ((h i64) (tok i64)) -> i64 !ffi (c-dw-abort h tok))
+  ;; Writes one i32 into the lease staging buffer at a byte offset.
   (def dw-ffi-write-i32 ((h i64) (tok i64) (off i64) (val i64)) -> i64 !ffi
     (c-dw-write-i32 h tok off val))
+  ;; Reads one i32 from the lease staging buffer (error values are below INT32_MIN).
   (def dw-ffi-read-i32 ((h i64) (tok i64) (off i64)) -> i64 !ffi
     (c-dw-read-i32 h tok off))
+  ;; Begins a chunked column upload under the lease.
   (def dw-ffi-begin-col ((h i64) (tok i64) (col-id i64) (total-rows i64) (dtype i64) (has-valid i64)) -> i64 !ffi
     (c-dw-begin-col h tok col-id total-rows dtype has-valid))
+  ;; Commits one staged chunk of the column being uploaded.
   (def dw-ffi-commit-chunk ((h i64) (tok i64) (col-id i64) (row-off i64) (chunk-rows i64) (is-valid i64)) -> i64 !ffi
     (c-dw-commit-chunk h tok col-id row-off chunk-rows is-valid))
+  ;; Finalizes the column upload and releases the lease.
   (def dw-ffi-finalize-col ((h i64) (tok i64) (col-id i64)) -> i64 !ffi
     (c-dw-finalize-col h tok col-id))
+  ;; True when an FFI return value encodes an error.
   (def dw-ffi-is-err ((rc i64)) -> bool (< rc 0))
+  ;; True when a read-i32 result encodes an error rather than a value.
   (def dw-ffi-read-i32-is-err ((v i64)) -> bool (< v -2147483648)))

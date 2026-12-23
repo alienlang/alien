@@ -1,0 +1,580 @@
+;;; ext/ml/dw_gpu/dw_ops_vec.aln -- AlienDW-GPU vector ops: resident R2 uploads, exact search, IVF-PQ and graph search.
+;;;
+;;; Pure-Alien port of dw_engine_ops_vec.cu, dw_engine_ops_ivf.cu and dw_engine_ops_graph.cu. Kernels come from PTX
+;;; module 3 (dw_ptx_vec_exact / dw_ptx_vec_ivf_graph); host validation, generation binding and fences match the CUDA engine.
+;;; R2 region pointers are carved once at engine creation (dw_ops_core) and read from the engine; every launch writes its
+;;; arguments inline into the karg scratch and every op runs under the closure-free st/with-op, so the steady state never
+;;; allocates. A failed async sequence always drains its stream (or quarantines the engine) before returning to the caller.
+
+(module dw_ops_vec
+  (import dw_cuda_ffi :as cu)
+  (import dw_state :as st)
+  (export exp-vec-upload-base exp-vec-upload-queries exp-vec-upload-base-fp32 exp-vec-upload-queries-fp32
+          exp-vec-download exp-vec-exact exp-ivf-load exp-ivf-load-packed exp-graph-load-packed exp-ivf-build exp-ivf-search exp-graph-load exp-graph-search)
+
+  ;; ----- R2 pointer table (carved once at creation) -----
+  ;; Pointer index names (positions in the engine's precomputed vec pointer table).
+  (def- P_QV () -> i64 0)
+  ;; Index of the qf region in the precomputed R2 pointer table.
+  (def- P_QF () -> i64 1)
+  ;; Index of the qn region in the precomputed R2 pointer table.
+  (def- P_QN () -> i64 2)
+  ;; Index of the qs region in the precomputed R2 pointer table.
+  (def- P_QS () -> i64 3)
+  ;; Index of the qn2 region in the precomputed R2 pointer table.
+  (def- P_QN2 () -> i64 4)
+  ;; Index of the od region in the precomputed R2 pointer table.
+  (def- P_OD () -> i64 5)
+  ;; Index of the oi region in the precomputed R2 pointer table.
+  (def- P_OI () -> i64 6)
+  ;; Index of the bv region in the precomputed R2 pointer table.
+  (def- P_BV () -> i64 7)
+  ;; Index of the bf region in the precomputed R2 pointer table.
+  (def- P_BF () -> i64 8)
+  ;; Index of the bn region in the precomputed R2 pointer table.
+  (def- P_BN () -> i64 9)
+  ;; Index of the bs region in the precomputed R2 pointer table.
+  (def- P_BS () -> i64 10)
+  ;; Index of the bn2 region in the precomputed R2 pointer table.
+  (def- P_BN2 () -> i64 11)
+  ;; Index of the ic region in the precomputed R2 pointer table.
+  (def- P_IC () -> i64 12)
+  ;; Index of the ib region in the precomputed R2 pointer table.
+  (def- P_IB () -> i64 13)
+  ;; Index of the io region in the precomputed R2 pointer table.
+  (def- P_IO () -> i64 14)
+  ;; Index of the il region in the precomputed R2 pointer table.
+  (def- P_IL () -> i64 15)
+  ;; Index of the icd region in the precomputed R2 pointer table.
+  (def- P_ICD () -> i64 16)
+  ;; Index of the ii region in the precomputed R2 pointer table.
+  (def- P_II () -> i64 17)
+  ;; Index of the ga region in the precomputed R2 pointer table.
+  (def- P_GA () -> i64 18)
+  ;; Index of the gl region in the precomputed R2 pointer table.
+  (def- P_GL () -> i64 19)
+  ;; Index of the gr region in the precomputed R2 pointer table.
+  (def- P_GR () -> i64 20)
+  ;; Index of the gc region in the precomputed R2 pointer table.
+  (def- P_GC () -> i64 21)
+  ;; Index of the gn region in the precomputed R2 pointer table.
+  (def- P_GN () -> i64 22)
+  ;; Index of the gd region in the precomputed R2 pointer table.
+  (def- P_GD () -> i64 23)
+  ;; The pointer table lives in the engine itself, so the "vector of pointers" handle is the engine pointer (no allocation).
+  (def- vec-ptrs ((e int)) -> int e)
+  ;; Reads pointer idx of the engine's precomputed R2 pointer table (0 when a region is not carved).
+  (def- vp ((v int) (i i64)) -> int !ffi (st/vptr v i))
+
+  ;; ----- Host-side element validation (finite / range checks) -----
+  ;; f32 constants rounded to binary32 (1e-12f and 1e12f).
+  (def- F32_LO () -> f64 (f32-bits->f64 (f64->f32-bits 1e-12)))
+  ;; Upper bound 1e12 rounded to binary32 for scale/range validation.
+  (def- F32_HI () -> f64 (f32-bits->f64 (f64->f32-bits 1e12)))
+  ;; Absolute value of an f64.
+  (def- fabs1 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; True when scale s (f32 value as f64) is finite and within [1e-12f, 1e12f].
+  (def- scale-ok? ((s f64)) -> bool (and (f64= s s) (not (f64< s (F32_LO))) (not (f64< (F32_HI) s))))
+  ;; Validates scale entries i..n-1 read from f32 array sc.
+  (def- scales-ok? ((sc int) (i i64) (n i64)) -> bool !ffi
+    (cond ((fx>= i n) t) ((not (scale-ok? (ffi-read-f32 sc (fx* i 4)))) nil) (t (scales-ok? sc (fx+ i 1) n))))
+  ;; Validates one quantized element at byte offset off of host buffer p; dtype F16(7)/BF16(8)/FP8(11).
+  (def- elem-ok? ((p int) (off i64) (dt i64)) -> bool !ffi
+    (cond
+      ((fx= dt 7) (not (fx= (fxand (fxshr (ffi-read-u16 p off) 10) 31) 31)))
+      ((fx= dt 8) (let ((f (fabs1 (f32-bits->f64 (fxshl (ffi-read-u16 p off) 16)))))
+                    (and (f64= (f64- f f) 0.0) (or (f64= f 0.0) (and (not (f64< f (F32_LO))) (not (f64< (F32_HI) f)))))))
+      ((fx= dt 11) (not (fx= (fxand (ffi-read-u8 p off) 127) 127)))
+      (t t)))
+  ;; Validates row r..cnt-1 columns 0..dim-1 of a quantized host matrix.
+  (def- rows-ok? ((p int) (r i64) (cnt i64) (dim i64) (stride i64) (eb i64) (dt i64)) -> bool !ffi
+    (cond
+      ((fx>= r cnt) t)
+      ((cols-ok? p (fx* (fx* r stride) eb) 0 dim eb dt)
+       (rows-ok? p (fx+ r 1) cnt dim stride eb dt))
+      (t nil)))
+  ;; Validates columns c..dim-1 of one quantized host row.
+  (def- cols-ok? ((p int) (base i64) (c i64) (dim i64) (eb i64) (dt i64)) -> bool !ffi
+    (cond ((fx>= c dim) t) ((not (elem-ok? p (fx+ base (fx* c eb)) dt)) nil) (t (cols-ok? p base (fx+ c 1) dim eb dt))))
+  ;; Quantization-aware host validation (F32/I8 always pass).
+  (def- quant-host-ok? ((p int) (cnt i64) (dim i64) (stride i64) (dt i64)) -> bool !ffi
+    (if (or (fx= dt 5) (fx= dt 9)) t (rows-ok? p 0 cnt dim stride (cu/dw-dtype-bytes dt) dt)))
+
+  ;; Fills pinned f32 scale staging for scales i..i+chunk-1 (broadcast when sc_count == 1, 1.0 when no scaling).
+  (def- fill-scales ((pin int) (sc int) (needs bool) (scount i64) (done i64) (i i64) (chunk i64)) -> i64 !ffi
+    (if (fx>= i chunk) 0
+      (progn
+        (ffi-write-f32 pin (fx* i 4) (if needs (ffi-read-f32 sc (fx* (if (fx= scount 1) 0 (fx+ done i)) 4)) 1.0))
+        (fill-scales pin sc needs scount done (fx+ i 1) chunk))))
+  ;; Streams per-row scale factors to device in staging-sized chunks; returns rc.
+  (def- upload-scales ((e int) (dst int) (sc int) (needs bool) (scount i64) (cnt i64) (done i64)) -> i64 !ffi
+    (if (fx>= done cnt) 0
+      (let* ((capf (cu/dw-narrow (/ (st/eu64 e (st/E_STAGING)) 4))) (chunk (imin2 (fx- cnt done) capf)) (pin (ffi-read-u64 e (st/E_PIN_IN0)))
+             (sh (ffi-read-u64 e (st/E_S_H2D))))
+        (fill-scales pin sc needs scount done 0 chunk)
+        (let ((rc (st/rc-seq ((cu/cu-htod (+ dst (* done 4)) pin (* chunk 4) sh) (cu/cu-stream-sync sh)))))
+          (if (fx= rc 0) (upload-scales e dst sc needs scount cnt (fx+ done chunk)) rc)))))
+  ;; Smaller of two i64 values.
+  (def- imin2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Device portion of dw_upload_vec_common; returns rc.
+  (def- upload-device ((e int) (queries bool) (hp int) (cnt i64) (dim i64) (stride i64) (dtype i64) (sc int) (scount i64) (needs bool)) -> i64 !ffi
+    (let* ((v (vec-ptrs e)) (eb (cu/dw-dtype-bytes dtype)) (dpad (cu/dw-align-up64 dim (fx/ 16 eb))) (sh (ffi-read-u64 e (st/E_S_H2D)))
+           (f (+ (st/E_VEC) (if queries (st/VM_QUERY_FENCE) (st/VM_BASE_FENCE))))
+           (dv (vp v (if queries (P_QV) (P_BV)))) (dn (vp v (if queries (P_QN) (P_BN)))) (ds (vp v (if queries (P_QS) (P_BS))))
+           (dn2 (vp v (if queries (P_QN2) (P_BN2)))) (drow (* dpad eb)) (srow (* stride eb)))
+      (if (fx= cnt 0)
+        (st/rc-seq ((st/fence-wait-writer e sh f) (st/fence-record-writer e sh f) (cu/cu-stream-sync sh)))
+        (st/rc-seq ((st/fence-wait-writer e sh f) (cu/cu-memset dv 0 (* cnt drow) sh)
+                    (if (and (= drow srow) (fx= dim dpad))
+                      (st/h2d-staged e dv hp (* cnt drow) sh 0)
+                      (st/h2d-staged-2d e dv drow hp srow (* dim eb) cnt sh))
+                    (upload-scales e ds sc needs scount cnt 0)
+                    (st/klaunch-on e sh 3 "dw_compute_vec_norms_kernel" (fx/ (fx+ cnt 7) 8) 1 1 256 0
+                                   (list dv ds dn dn2 cnt dim dpad dtype 0))
+                    (st/fence-record-writer e sh f) (cu/cu-stream-sync sh))))))
+  ;; Pre-mutation invalidation + generation bump, then device upload, then publish.
+  (def- upload-run ((e int) (queries bool) (hp int) (cnt i64) (dim i64) (stride i64) (dtype i64) (sc int) (scount i64) (needs bool)) -> i64 !ffi
+    (progn
+      (if queries
+        (progn (st/vm-set32! e 1 0) (st/vm-set32! e 3 0) (st/vm-set64! e 1 (+ (st/vm64 e 1) 1)))
+        (progn (st/vm-set32! e 0 0) (st/vm-set32! e 2 0) (st/vm-set32! e 4 0) (st/vm-set32! e 5 0) (st/vm-set64! e 0 (+ (st/vm64 e 0) 1))))
+      (let ((rc (st/drain-on-error e (ffi-read-u64 e (st/E_S_H2D)) (upload-device e queries hp cnt dim stride dtype sc scount needs))))
+        (if (not (fx= rc 0)) (st/fail-cuda e)
+          (progn
+            (if queries
+              (progn (st/vm-set32! e 1 1) (st/vm-set32! e 9 cnt) (st/vm-set32! e 10 dim))
+              (progn (st/vm-set32! e 0 1) (st/vm-set32! e 7 cnt) (st/vm-set32! e 8 dim)))
+            0)))))
+  ;; Shared validation + dispatch for base / query uploads (dw_upload_vec_common).
+  (def- upload-common ((e int) (queries bool) (hp int) (hbytes int) (cnt int) (dim int) (stride int) (dtype int) (sc int) (scount int)) -> i64 !ffi
+    (let* ((c (cu/dw-narrow cnt)) (d (cu/dw-narrow dim)) (s (cu/dw-narrow stride)) (dt (cu/dw-narrow dtype)) (scn (cu/dw-narrow scount))
+           (needs (or (fx= dt 9) (fx= dt 11))) (eb (cu/dw-dtype-bytes dt))
+           (maxc (if queries (st/cfg32 e 13) (st/cfg32 e 10))))
+      (cond
+        ((or (fx= (st/cfg32 e 12) 0) (fx< c 0) (fx< d 0) (fx< s 0) (fx< dt 0) (fx< scn 0)) (cu/DW_ERR_INVALID_ARG))
+        ((or (not (fx= dt (st/cfg32 e 12))) (fx< d 1) (fx> d (st/cfg32 e 11)) (fx< s d)) (cu/DW_ERR_INVALID_ARG))
+        ((or (fx= maxc 0) (fx> c maxc)) (cu/DW_ERR_INVALID_ARG))
+        ((and (fx> c 0) (or (= hp 0) (< hbytes (* (* c s) eb)))) (cu/DW_ERR_INVALID_ARG))
+        ((and needs (fx> c 0) (or (= sc 0) (and (not (fx= scn c)) (not (fx= scn 1))))) (cu/DW_ERR_INVALID_ARG))
+        ((and needs (fx> c 0) (not (scales-ok? sc 0 scn))) (cu/DW_ERR_INVALID_ARG))
+        ((and (not needs) (not (= sc 0))) (cu/DW_ERR_INVALID_ARG))
+        ((not (quant-host-ok? hp c d s dt)) (cu/DW_ERR_INVALID_ARG))
+        (t (st/with-op e (upload-run e queries hp c d s dt sc scn needs))))))
+  ;; dw_vec_upload_base(...).
+  (def exp-vec-upload-base ((e int) (hp int) (hb int) (n int) (dim int) (stride int) (dtype int) (sc int) (scount int)) -> i64 !ffi
+    (if (= e 0) (cu/DW_ERR_INVALID_ARG) (upload-common e nil hp hb n dim stride dtype sc scount)))
+  ;; dw_vec_upload_queries(...).
+  (def exp-vec-upload-queries ((e int) (hp int) (hb int) (q int) (dim int) (stride int) (dtype int) (sc int) (scount int)) -> i64 !ffi
+    (if (= e 0) (cu/DW_ERR_INVALID_ARG) (upload-common e t hp hb q dim stride dtype sc scount)))
+
+  ;; True when host f32 matrix has any non-finite entry in rows r..cnt-1 (cols < dim).
+  (def- fp32-nonfinite? ((p int) (r i64) (cnt i64) (dim i64) (stride i64)) -> bool !ffi
+    (cond
+      ((fx>= r cnt) nil)
+      ((fp32-row-bad? p (fx* (fx* r stride) 4) 0 dim) t)
+      (t (fp32-nonfinite? p (fx+ r 1) cnt dim stride))))
+  ;; True when any f32 element of one host row is non-finite.
+  (def- fp32-row-bad? ((p int) (base i64) (c i64) (dim i64)) -> bool !ffi
+    (cond ((fx>= c dim) nil)
+          ((let ((v (ffi-read-f32 p (fx+ base (fx* c 4))))) (not (f64= (f64- v v) 0.0))) t)
+          (t (fp32-row-bad? p base (fx+ c 1) dim))))
+  ;; Aux FP32 upload (rerank source) for base or queries; binds to the current generation.
+  (def- aux-run ((e int) (queries bool) (hp int) (cnt i64) (dim i64) (stride i64)) -> i64 !ffi
+    (let* ((expc (st/vm32 e (if queries 9 7))) (expd (st/vm32 e (if queries 10 8))) (parent (st/vm32 e (if queries 1 0))))
+      (cond
+        ((or (fx= parent 0) (not (fx= cnt expc)) (not (fx= dim expd))) (cu/DW_ERR_INVALID_ARG))
+        ((and (not (fx= (st/cfg32 e 12) 5)) (fp32-nonfinite? hp 0 cnt dim stride)) (cu/DW_ERR_INVALID_ARG))
+        (t
+         (let* ((v (vec-ptrs e)) (df (cu/dw-align-up64 dim 4)) (dst (vp v (if queries (P_QF) (P_BF)))) (sh (ffi-read-u64 e (st/E_S_H2D)))
+                (f (+ (st/E_VEC) (if queries (st/VM_QUERY_FENCE) (st/VM_BASE_FENCE))))
+                (rc (if (fx= cnt 0)
+                      (st/rc-seq ((st/fence-wait-writer e sh f) (st/fence-record-writer e sh f) (cu/cu-stream-sync sh)))
+                      (st/rc-seq ((st/fence-wait-writer e sh f) (cu/cu-memset dst 0 (* (* cnt df) 4) sh)
+                                  (st/h2d-staged-2d e dst (* df 4) hp (* stride 4) (* dim 4) cnt sh)
+                                  (st/fence-record-writer e sh f) (cu/cu-stream-sync sh))))))
+           (if (not (fx= (st/drain-on-error e sh rc) 0)) (st/fail-cuda e)
+             (progn
+               (if queries (progn (st/vm-set32! e 3 1) (st/vm-set64! e 3 (st/vm64 e 1)))
+                           (progn (st/vm-set32! e 2 1) (st/vm-set64! e 2 (st/vm64 e 0))))
+               0)))))))
+  ;; Shared validation + dispatch of the FP32 aux uploads.
+  (def- aux-common ((e int) (queries bool) (hp int) (hb int) (cnt int) (dim int) (stride int)) -> i64 !ffi
+    (let ((c (cu/dw-narrow cnt)) (d (cu/dw-narrow dim)) (s (cu/dw-narrow stride)))
+      (if (or (= e 0) (fx= (st/cfg32 e 25) 0) (fx< c 0) (fx< d 0) (fx< s d) (and (fx> c 0) (or (= hp 0) (< hb (* (* c s) 4)))))
+        (cu/DW_ERR_INVALID_ARG)
+        (st/with-op e (aux-run e queries hp c d s)))))
+  ;; dw_vec_upload_base_fp32(...).
+  (def exp-vec-upload-base-fp32 ((e int) (hp int) (hb int) (n int) (dim int) (stride int)) -> i64 !ffi
+    (aux-common e nil hp hb n dim stride))
+  ;; dw_vec_upload_queries_fp32(...).
+  (def exp-vec-upload-queries-fp32 ((e int) (hp int) (hb int) (q int) (dim int) (stride int)) -> i64 !ffi
+    (aux-common e t hp hb q dim stride))
+
+  ;; dw_vec_download_results(eng, host_dists, dist_cap, host_ids, id_cap, out_q, out_k).
+  (def exp-vec-download ((e int) (hd int) (dcap int) (hi int) (icap int) (oq int) (ok int)) -> i64 !ffi
+    (if (or (= e 0) (= hd 0) (= hi 0)) (cu/DW_ERR_INVALID_ARG)
+      (st/with-op e (if (fx= (st/vm32 e 6) 0) (cu/DW_ERR_INVALID_ARG)
+          (let ((need (* (st/vm32 e 11) (st/vm32 e 12))))
+            (if (or (< dcap need) (< icap need)) (cu/DW_ERR_OUT_CAPACITY)
+              (let* ((v (vec-ptrs e)) (sd (ffi-read-u64 e (st/E_S_D2H))) (f (+ (st/E_VEC) (st/VM_RESULT_FENCE)))
+                     (rc (st/rc-seq ((st/fence-wait-reader e sd f) (st/d2h-staged e hd (vp v (P_OD)) (* need 4) sd 0)
+                                     (st/d2h-staged e hi (vp v (P_OI)) (* need 4) sd 0) (st/fence-record-reader e sd f 1)
+                                     (cu/cu-stream-sync sd)))))
+                (if (not (fx= (st/drain-on-error e sd rc) 0)) (st/fail-cuda e)
+                  (progn (if (not (= oq 0)) (ffi-write-i32 oq 0 (st/vm32 e 11)) 0)
+                         (if (not (= ok 0)) (ffi-write-i32 ok 0 (st/vm32 e 12)) 0) 0)))))))))
+
+  ;; Max of two i64.
+  (def- imax2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; ----- Search helpers -----
+  ;; f32 bit pattern of the worst score (+Inf for L2, -Inf for IP/COSINE).
+  (def- worst-bits ((metric i64)) -> i64 (if (fx= metric 0) 2139095040 4286578688))
+  ;; Common base/query/binding preconditions for search ops; returns 0 or error code. (rerank rules per index/graph variants)
+  (def- rerank-bound-ok? ((e int)) -> bool !ffi
+    (or (fx= (st/cfg32 e 12) 5)
+        (and (not (fx= (st/vm32 e 2) 0)) (= (st/vm64 e 2) (st/vm64 e 0)) (not (fx= (st/vm32 e 3) 0)) (= (st/vm64 e 3) (st/vm64 e 1)))))
+  ;; Source fp32 pointers for rerank: native vectors when dtype is F32 else the aux fp32 copies.
+  (def- rerank-q ((e int) (v any)) -> int !ffi (if (fx= (st/cfg32 e 12) 5) (vp v (P_QV)) (vp v (P_QF))))
+  ;; Source fp32 base pointer for rerank (native vectors when dtype is F32 else the aux copy).
+  (def- rerank-b ((e int) (v any)) -> int !ffi (if (fx= (st/cfg32 e 12) 5) (vp v (P_BV)) (vp v (P_BF))))
+  ;; Launches merge-partials: (partials q ngroups k_in k_out metric cands dists ids).
+  (def- merge-launch ((e int) (part int) (q i64) (ng i64) (kin i64) (kout i64) (metric i64) (cands int) (od int) (oi int)) -> i64 !ffi
+    (st/klaunch e 3 "dw_vec_merge_partials_kernel" q 1 1 256 0 (list part q ng kin kout metric cands od oi 0)))
+  ;; Launches the FP32 rerank kernel for q queries.
+  (def- rerank-launch ((e int) (qf int) (bf int) (cands int) (q i64) (dim i64) (df i64) (r i64) (k i64) (metric i64) (prenorm i64) (od int) (oi int)) -> i64 !ffi
+    (st/klaunch e 3 "dw_vec_rerank_fp32_kernel" q 1 1 256 0 (list qf bf cands q dim df r k metric prenorm od oi 0)))
+  ;; Waits compute stream for readers base/query (+ optional index fence) and the result writer.
+  (def- search-waits ((e int) (sc int) (extra i64)) -> i64 !ffi
+    (let ((ev (st/E_VEC)))
+      (st/rc-seq ((st/fence-wait-reader e sc (+ ev (st/VM_BASE_FENCE))) (st/fence-wait-reader e sc (+ ev (st/VM_QUERY_FENCE)))
+                  (if (fx= extra 0) 0 (st/fence-wait-reader e sc (+ ev extra)))
+                  (st/fence-wait-writer e sc (+ ev (st/VM_RESULT_FENCE)))))))
+  ;; Records the reader fences and result writer fence and drains the compute stream.
+  (def- search-finish ((e int) (sc int) (extra i64)) -> i64 !ffi
+    (let ((ev (st/E_VEC)))
+      (st/rc-seq ((st/fence-record-reader e sc (+ ev (st/VM_BASE_FENCE)) 0) (st/fence-record-reader e sc (+ ev (st/VM_QUERY_FENCE)) 0)
+                  (if (fx= extra 0) 0 (st/fence-record-reader e sc (+ ev extra) 0))
+                  (st/fence-record-writer e sc (+ ev (st/VM_RESULT_FENCE))) (cu/cu-stream-sync sc)))))
+  ;; Marks the last search result shape.
+  (def- mark-search! ((e int) (q i64) (k i64)) -> i64 !ffi
+    (progn (st/vm-set32! e 6 1) (st/vm-set32! e 11 q) (st/vm-set32! e 12 k) 0))
+  ;; Reads the u32 spec field at byte offset off.
+  (def- sp32 ((spec int) (off i64)) -> i64 !ffi (ffi-read-u32 spec off))
+
+  ;; ----- Exact search -----
+  ;; Preconditions for exact search; returns 0 or error code.
+  (def- exact-validate ((e int) (spec int)) -> i64 !ffi
+    (let ((n (sp32 spec 8)) (q (sp32 spec 12)) (dim (sp32 spec 16)) (k (sp32 spec 20)) (r (sp32 spec 24)) (rr (sp32 spec 36)))
+      (cond
+        ((or (fx= (st/vm32 e 0) 0) (fx= (st/vm32 e 1) 0) (not (fx= (st/vm32 e 8) (st/vm32 e 10))) (not (fx= dim (st/vm32 e 8)))
+             (fx< q 1) (fx> q (st/vm32 e 9)) (fx> n (st/vm32 e 7)) (fx< k 1) (fx> k (st/cfg32 e 14))) (cu/DW_ERR_INVALID_ARG))
+        ((and (fx= rr 1) (or (fx= (st/cfg32 e 25) 0) (fx< r k) (fx> r (st/cfg32 e 15)))) (cu/DW_ERR_PLAN_INVALID))
+        ((and (fx= rr 1) (not (rerank-bound-ok? e))) (cu/DW_ERR_INVALID_ARG))
+        (t 0))))
+  ;; Exact search kernels; returns rc.
+  (def- exact-kernels ((e int) (spec int)) -> i64 !ffi
+    (let* ((v (vec-ptrs e)) (n (sp32 spec 8)) (q (sp32 spec 12)) (dim (sp32 spec 16)) (k (sp32 spec 20)) (r (sp32 spec 24))
+           (metric (sp32 spec 28)) (prenorm (sp32 spec 32)) (rr (sp32 spec 36)) (eb (cu/dw-dtype-bytes (st/cfg32 e 12)))
+           (dpad (cu/dw-align-up64 dim (fx/ 16 eb))) (df (cu/dw-align-up64 dim 4)) (kf (if (fx= rr 1) r k)))
+      (if (fx= n 0)
+        (let ((qk (* q k)))
+          (st/klaunch e 3 "dw_vec_fill_empty_kernel" (cu/dw-narrow (/ (+ qk 255) 256)) 1 1 256 0
+                      (list (vp v (P_OD)) (vp v (P_OI)) qk (worst-bits metric) 0)))
+        (let* ((sn (imax2 1 (imin2 64 (fx/ (fx+ n 1023) 1024)))) (part (st/r4-ptr e))
+               (merged (+ part (cu/dw-align256 (* (* (* q sn) kf) 8)))))
+          (st/rc-seq ((st/klaunch e 3 "dw_vec_exact_splitn_kernel" q sn 1 256 0
+                                  (list (vp v (P_QV)) (vp v (P_QN)) (vp v (P_QS)) (vp v (P_QN2)) (vp v (P_BV)) (vp v (P_BN)) (vp v (P_BS)) (vp v (P_BN2))
+                                        n q dim dpad kf (st/cfg32 e 12) metric prenorm sn part 0 0))
+                      (if (fx= rr 0)
+                        (merge-launch e part q sn kf k metric 0 (vp v (P_OD)) (vp v (P_OI)))
+                        (st/rc-seq ((merge-launch e part q sn kf kf metric merged 0 0)
+                                    (rerank-launch e (rerank-q e v) (rerank-b e v) merged q dim df kf k metric prenorm (vp v (P_OD)) (vp v (P_OI))))))))))))
+  ;; Core of dw_vec_exact_search under lock/context.
+  (def- exact-run ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (let ((vr (exact-validate e spec)))
+      (if (not (fx= vr 0)) vr
+        (let* ((sc (ffi-read-u64 e (st/E_S_COMP))) (q (sp32 spec 12)) (n (sp32 spec 8)) (k (sp32 spec 20))
+               (wr (st/rc-seq ((search-waits e sc 0) (t0v e metrics))))
+               (kr (if (fx= wr 0) (exact-kernels e spec) wr))
+               (fr (if (fx= kr 0) (st/rc-seq ((t1v e metrics) (search-finish e sc 0))) kr)))
+          (if (not (fx= fr 0)) (st/fail-cuda e)
+            (progn (mark-search! e q k) (st/metrics-fill! e metrics (* q n) (* q k)) 0))))))
+  ;; Timing events on the compute stream when metrics are requested.
+  (def- t0v ((e int) (m int)) -> i64 !ffi (if (= m 0) 0 (cu/cu-event-rec (ffi-read-u64 e (st/E_EV_T0)) (ffi-read-u64 e (st/E_S_COMP)))))
+  ;; Records the end timing event on the compute stream when metrics are requested.
+  (def- t1v ((e int) (m int)) -> i64 !ffi (if (= m 0) 0 (cu/cu-event-rec (ffi-read-u64 e (st/E_EV_T1)) (ffi-read-u64 e (st/E_S_COMP)))))
+  ;; dw_vec_exact_search(eng, spec, metrics).
+  (def exp-vec-exact ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (if (or (= e 0) (= spec 0) (not (fx= (ffi-read-u32 spec 0) 1)) (not (fx= (ffi-read-u32 spec 4) 48)) (fx> (sp32 spec 28) 2)
+            (fx> (sp32 spec 32) 1) (fx> (sp32 spec 36) 1) (not (fx= (st/metrics-begin metrics) 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (st/with-op e (exact-run e spec metrics))))
+
+  ;; ----- IVF-PQ -----
+  ;; Validates per-list padding: offsets[c+1]-offsets[c] == pad32(lengths[c]) (full 64-bit ~31 mask, no u32 wrap), lengths[c] <= span
+  ;; and monotone offsets, for c in [i, nlist).
+  (def- ivf-lists-ok? ((offs int) (lens int) (i i64) (nlist i64)) -> bool !ffi
+    (if (fx>= i nlist) t
+      (let ((o0 (ffi-read-u32 offs (fx* i 4))) (o1 (ffi-read-u32 offs (fx* (fx+ i 1) 4))) (len (ffi-read-u32 lens (fx* i 4))))
+        (and (fx>= o1 o0) (fx<= len (fx- o1 o0)) (fx= (fx- o1 o0) (fxand (fx+ len 31) -32)) (ivf-lists-ok? offs lens (fx+ i 1) nlist)))))
+  ;; Validates IVF load arguments (host side + preconditions); returns 0 or error; tot-padded checked in caller via out.
+  (def- ivf-load-validate ((e int) (nlist i64) (ms i64) (metric i64) (prenorm i64) (mode i64) (cl int) (cb int) (offs int) (offl int)
+                           (lens int) (lenl int) (codes int) (codel int) (ids int) (idl int)) -> i64 !ffi
+    (let ((n (st/vm32 e 7)) (d (st/vm32 e 8)))
+      (cond
+        ((fx= (st/vm32 e 0) 0) (cu/DW_ERR_INVALID_ARG))
+        ((or (fx< nlist 1) (fx> nlist (st/cfg32 e 16)) (fx< ms 1) (fx> ms (st/cfg32 e 17)) (not (fx= (fxmod d ms) 0))) (cu/DW_ERR_INVALID_ARG))
+        ((or (not (= offl (+ nlist 1))) (not (= lenl nlist)) (not (fx= (ffi-read-u32 offs 0) 0))) (cu/DW_ERR_INVALID_ARG))
+        ((not (ivf-lists-ok? offs lens 0 nlist)) (cu/DW_ERR_INVALID_ARG))
+        (t 0))))
+  ;; Device portion of IVF load; returns rc (derr read from pinned_out[0] by caller).
+  (def- ivf-load-device ((e int) (nlist i64) (ms i64) (cl int) (cb int) (offs int) (lens int) (codes int) (ids int) (tot int)) -> i64 !ffi
+    (let* ((v (vec-ptrs e)) (sc (ffi-read-u64 e (st/E_S_COMP))) (n (st/vm32 e 7)) (d (st/vm32 e 8)) (df (cu/dw-align-up64 d 4))
+           (bits (+ (* (/ (+ n 31) 32) 4) 64)) (bitset (st/r4-ptr e)) (r3 (st/r3-ptr e)) (ev (st/E_VEC)))
+      (st/rc-seq ((st/fence-wait-writer e sc (+ ev (st/VM_IVF_FENCE)))
+                  (cu/cu-memset (vp v (P_IC)) 0 (* (* nlist df) 4) sc)
+                  (st/h2d-staged-2d e (vp v (P_IC)) (* df 4) cl (* d 4) (* d 4) nlist sc)
+                  (st/h2d-staged e (vp v (P_IB)) cb (* (* 256 d) 4) sc 0) (st/h2d-staged e (vp v (P_IO)) offs (* (+ nlist 1) 4) sc 0)
+                  (st/h2d-staged e (vp v (P_IL)) lens (* nlist 4) sc 0)
+                  (if (> tot 0) (st/rc-seq ((st/h2d-staged e (vp v (P_ICD)) codes (* tot ms) sc 0) (st/h2d-staged e (vp v (P_II)) ids (* tot 4) sc 0))) 0)
+                  (cu/cu-memset bitset 0 bits sc) (cu/cu-memset (st/ctrl-err-word e) 0 4 sc)
+                  (st/klaunch e 3 "dw_ivf_validate_postings_kernel" nlist 1 1 256 0
+                              (list (vp v (P_IO)) (vp v (P_IL)) (vp v (P_II)) nlist n bitset r3 0))
+                  (cu/cu-dtoh (ffi-read-u64 e (st/E_PIN_OUT0)) (st/ctrl-err-word e) 4 sc)
+                  (st/fence-record-writer e sc (+ ev (st/VM_IVF_FENCE))) (cu/cu-stream-sync sc)))))
+  ;; dw_vec_ivfpq_load_prebuilt(...): validates the posting layout, uploads it, and runs the device uniqueness check.
+  (def exp-ivf-load ((e int) (nlist int) (msub int) (metric int) (prenorm int) (mode int) (cl int) (cll int) (cb int) (cbl int)
+                     (offs int) (offl int) (lens int) (lenl int) (codes int) (codel int) (ids int) (idl int)) -> i64 !ffi
+    (let ((nl (cu/dw-narrow nlist)) (ms (cu/dw-narrow msub)) (mt (cu/dw-narrow metric)) (pn (cu/dw-narrow prenorm)) (md (cu/dw-narrow mode)))
+      (if (or (= e 0) (fx< nl 0) (fx< ms 0) (fx< mt 0) (fx< pn 0) (fx< md 0) (fx> mt 2) (not (or (fx= pn 0) (fx= pn 1)))
+              (and (fx= mt 2) (fx= pn 0)) (not (or (fx= md 0) (fx= md 1))) (= cl 0) (= cb 0) (= offs 0) (= lens 0))
+        (cu/DW_ERR_INVALID_ARG)
+        (st/with-op e (let ((vr (ivf-load-validate e nl ms mt pn md cl cb offs offl lens lenl codes codel ids idl)))
+            (if (not (fx= vr 0)) vr
+              (let* ((tot (ffi-read-u32 offs (fx* nl 4))) (n (st/vm32 e 7)) (bits (+ (* (/ (+ n 31) 32) 4) 64)))
+                (cond
+                  ((or (> tot (+ n (* 31 nl))) (not (= codel (* tot ms))) (not (= idl tot)) (and (> tot 0) (or (= codes 0) (= ids 0)))
+                       (not (= cll (* nl (st/vm32 e 8)))) (not (= cbl (* 256 (st/vm32 e 8))))) (cu/DW_ERR_INVALID_ARG))
+                  ((> bits (st/plan64 e 88)) (cu/DW_ERR_PLAN_INVALID))
+                  (t
+                   (progn
+                     (st/vm-set32! e 4 0) (st/vm-set64! e 4 (+ (st/vm64 e 4) 1))
+                     (let ((rc (ivf-load-device e nl ms cl cb offs lens codes ids tot)))
+                       (if (not (fx= (st/drain-on-error e (ffi-read-u64 e (st/E_S_COMP)) rc) 0)) (st/fail-cuda e)
+                         (let ((derr (ffi-read-u32 (ffi-read-u64 e (st/E_PIN_OUT0)) 0)))
+                           (if (not (fx= derr 0))
+                             (progn (cu/cu-memset (st/ctrl-err-word e) 0 4 (ffi-read-u64 e (st/E_S_COMP))) derr)
+                             (progn
+                               (st/vm-set32! e 4 1) (st/vm-set32! e 13 nl) (st/vm-set32! e 14 ms) (st/vm-set32! e 15 mt)
+                               (st/vm-set32! e 16 pn) (st/vm-set32! e 17 md) (st/vm-set64! e 5 (st/vm64 e 0)) 0)))))))))))))))
+  ;; dw_vec_ivfpq_build(...): build is not offloaded; performs the same preflight as the CUDA engine then reports UNSUPPORTED.
+  (def exp-ivf-build ((e int) (nlist int) (msub int) (metric int) (prenorm int) (mode int) (iters int) (seed int) (metrics int)) -> i64 !ffi
+    (let ((nl (cu/dw-narrow nlist)) (ms (cu/dw-narrow msub)) (pn (cu/dw-narrow prenorm)))
+      (if (or (= e 0) (fx< nl 0) (fx< ms 0) (not (or (fx= pn 0) (fx= pn 1)))) (cu/DW_ERR_INVALID_ARG)
+        (st/with-lock e (cond
+            ((fx= (st/cfg32 e 26) 0) (cu/DW_ERR_PLAN_INVALID))
+            ((or (fx= (st/vm32 e 0) 0) (fx< nl 1) (fx> nl (st/cfg32 e 16)) (fx< ms 1) (fx> ms (st/cfg32 e 17))
+                 (not (fx= (fxmod (st/vm32 e 8) (imax2 ms 1)) 0))) (cu/DW_ERR_INVALID_ARG))
+            (t (cu/DW_ERR_UNSUPPORTED)))))))
+  ;; IVF search preconditions; returns 0 or error.
+  (def- ivf-search-validate ((e int) (spec int)) -> i64 !ffi
+    (let ((n (sp32 spec 8)) (q (sp32 spec 12)) (dim (sp32 spec 16)) (k (sp32 spec 20)) (r (sp32 spec 24)) (np (sp32 spec 28))
+          (metric (sp32 spec 32)) (pn (sp32 spec 36)) (rr (sp32 spec 40)))
+      (cond
+        ((or (fx= (st/vm32 e 0) 0) (fx= (st/vm32 e 1) 0) (fx= (st/vm32 e 4) 0) (not (= (st/vm64 e 5) (st/vm64 e 0)))
+             (not (fx= metric (st/vm32 e 15))) (not (fx= pn (st/vm32 e 16))) (and (fx= metric 2) (fx= pn 0))
+             (not (fx= (st/vm32 e 8) (st/vm32 e 10))) (not (fx= dim (st/vm32 e 8))) (not (fx= n (st/vm32 e 7)))
+             (fx< q 1) (fx> q (st/vm32 e 9)) (fx< k 1) (fx> k (st/cfg32 e 14)) (fx< r k) (fx> r (st/cfg32 e 15))
+             (fx< np 1) (fx> np 256) (fx> np (st/vm32 e 13))) (cu/DW_ERR_INVALID_ARG))
+        ((and (fx= rr 1) (fx= (st/cfg32 e 25) 0)) (cu/DW_ERR_PLAN_INVALID))
+        ((and (fx= rr 1) (not (rerank-bound-ok? e))) (cu/DW_ERR_INVALID_ARG))
+        (t 0))))
+  ;; IVF coarse + ADC + merge/rerank kernels; returns rc.
+  (def- ivf-kernels ((e int) (spec int)) -> i64 !ffi
+    (let* ((v (vec-ptrs e)) (q (sp32 spec 12)) (dim (sp32 spec 16)) (k (sp32 spec 20)) (r (sp32 spec 24)) (np (sp32 spec 28))
+           (metric (sp32 spec 32)) (pn (sp32 spec 36)) (rr (sp32 spec 40)) (eb (cu/dw-dtype-bytes (st/cfg32 e 12)))
+           (dpad (cu/dw-align-up64 dim (fx/ 16 eb))) (df (cu/dw-align-up64 dim 4)) (work (st/r4-ptr e))
+           (a0 (cu/dw-align256 (* (* q 256) 8))) (a1 (cu/dw-align256 (* (* (* q np) r) 8))) (a2 (cu/dw-align256 (* (* q r) 8)))
+           (probes work) (part (+ work a0)) (merged (+ work (+ a0 a1))) (luts (+ work (+ a0 (+ a1 a2))))
+           (grid (imin2 (fx* q np) 512)) (dt (st/cfg32 e 12)))
+      (st/rc-seq ((st/klaunch e 3 "dw_ivf_coarse_kernel" q 1 1 256 0
+                              (list (vp v (P_QV)) (vp v (P_QS)) (vp v (P_IC)) q (st/vm32 e 13) dim dpad df np dt metric pn probes 0))
+                  (st/klaunch e 3 "dw_ivf_adc_probe_kernel" grid 1 1 256 0
+                              (list (vp v (P_QV)) (vp v (P_QS)) (vp v (P_IC)) (vp v (P_IB)) (vp v (P_IO)) (vp v (P_IL)) (vp v (P_ICD))
+                                    (vp v (P_II)) probes q np dim dpad df (st/vm32 e 14) r dt metric (st/vm32 e 17) luts part 0))
+                  (if (fx= rr 0)
+                    (merge-launch e part q np r k metric 0 (vp v (P_OD)) (vp v (P_OI)))
+                    (st/rc-seq ((merge-launch e part q np r r metric merged 0 0)
+                                (rerank-launch e (rerank-q e v) (rerank-b e v) merged q dim df r k metric pn (vp v (P_OD)) (vp v (P_OI))))))))))
+  ;; Core of dw_vec_ivfpq_search under lock/context.
+  (def- ivf-run ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (let ((vr (ivf-search-validate e spec)))
+      (if (not (fx= vr 0)) vr
+        (let* ((sc (ffi-read-u64 e (st/E_S_COMP))) (q (sp32 spec 12)) (np (sp32 spec 28)) (k (sp32 spec 20))
+               (wr (st/rc-seq ((search-waits e sc (st/VM_IVF_FENCE)) (t0v e metrics))))
+               (kr (if (fx= wr 0) (ivf-kernels e spec) wr))
+               (fr (if (fx= kr 0) (st/rc-seq ((t1v e metrics) (search-finish e sc (st/VM_IVF_FENCE)))) kr)))
+          (if (not (fx= fr 0)) (st/fail-cuda e)
+            (progn (mark-search! e q k) (st/metrics-fill! e metrics (* q np) (* q k)) 0))))))
+  ;; dw_vec_ivfpq_search(eng, spec, metrics).
+  (def exp-ivf-search ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (cond
+      ((or (= e 0) (= spec 0) (not (fx= (ffi-read-u32 spec 0) 1)) (not (fx= (ffi-read-u32 spec 4) 56)) (fx> (sp32 spec 32) 2)
+           (fx> (sp32 spec 36) 1) (fx> (sp32 spec 40) 1) (fx> (sp32 spec 44) 1) (not (fx= (st/metrics-begin metrics) 0)))
+       (cu/DW_ERR_INVALID_ARG))
+      ((not (fx= (sp32 spec 44) 0)) (cu/DW_ERR_UNSUPPORTED))
+      (t (st/with-op e (ivf-run e spec metrics)))))
+
+  ;; ----- Graph (CAGRA flat / HNSW layered) -----
+  ;; True when adj[i..n) are all DW_NULL_ROW or < nv.
+  (def- adj-ok? ((adj int) (i i64) (n i64) (nv i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (let ((v (ffi-read-u32 adj (fx* i 4)))) (and (or (fx= v 4294967295) (fx< v nv)) (adj-ok? adj (fx+ i 1) n nv)))))
+  ;; Reads u32 element i of host array p.
+  (def- h32 ((p int) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+  ;; Level offsets monotone and bounded by n_upper for levels ul..lmax-1.
+  (def- levels-ok? ((lo int) (ul i64) (lmax i64) (nu i64)) -> bool !ffi
+    (cond ((fx>= ul lmax) t)
+          ((or (fx> (h32 lo ul) (h32 lo (fx+ ul 1))) (fx> (h32 lo (fx+ ul 1)) nu)) nil)
+          (t (levels-ok? lo (fx+ ul 1) lmax nu))))
+  ;; Row pointers monotone/bounded and node ids < nv for upper nodes u..nu-1.
+  (def- rows-bounds-ok? ((rp int) (ni int) (u i64) (nu i64) (ne i64) (nv i64)) -> bool !ffi
+    (cond ((fx>= u nu) t)
+          ((or (fx> (h32 rp u) (h32 rp (fx+ u 1))) (fx> (h32 rp (fx+ u 1)) ne) (fx>= (h32 ni u) nv)) nil)
+          (t (rows-bounds-ok? rp ni (fx+ u 1) nu ne nv))))
+  ;; Edges ei..end of node u stay inside [lo, hi).
+  (def- edges-ok? ((ci int) (ei i64) (end i64) (lo i64) (hi i64)) -> bool !ffi
+    (cond ((fx>= ei end) t) ((or (fx< (h32 ci ei) lo) (fx>= (h32 ci ei) hi)) nil) (t (edges-ok? ci (fx+ ei 1) end lo hi))))
+  ;; Down-pointer consistency for node u on layer ul.
+  (def- down-ok? ((lo int) (ni int) (dp int) (ul i64) (u i64)) -> bool !ffi
+    (if (fx>= ul 1)
+      (let ((d (h32 dp u))) (and (fx>= d (h32 lo (fx- ul 1))) (fx< d (h32 lo ul)) (fx= (h32 ni d) (h32 ni u))))
+      (fx= (h32 dp u) (h32 ni u))))
+  ;; Per-node checks for nodes u..hi-1 of layer ul.
+  (def- layer-nodes-ok? ((lo int) (rp int) (ci int) (ni int) (dp int) (ul i64) (u i64) (l0 i64) (l1 i64)) -> bool !ffi
+    (cond ((fx>= u l1) t)
+          ((not (edges-ok? ci (h32 rp u) (h32 rp (fx+ u 1)) l0 l1)) nil)
+          ((not (down-ok? lo ni dp ul u)) nil)
+          (t (layer-nodes-ok? lo rp ci ni dp ul (fx+ u 1) l0 l1))))
+  ;; Per-layer structure checks for upper layers ul..lmax-1.
+  (def- layers-ok? ((lo int) (rp int) (ci int) (ni int) (dp int) (ul i64) (lmax i64)) -> bool !ffi
+    (cond ((fx>= ul lmax) t)
+          ((not (layer-nodes-ok? lo rp ci ni dp ul (h32 lo ul) (h32 lo ul) (h32 lo (fx+ ul 1)))) nil)
+          (t (layers-ok? lo rp ci ni dp (fx+ ul 1) lmax))))
+  ;; Validates the upper-level HNSW arrays; returns 0 or DW_ERR_INVALID_ARG.
+  (def- upper-validate ((e int) (lmax i64) (nu i64) (ne i64) (entry i64) (nv i64) (lo int) (lol i64) (rp int) (rpl i64) (ci int) (cil i64)
+                        (ni int) (nil_ i64) (dp int) (dpl i64)) -> i64 !ffi
+    (cond
+      ((or (fx= (st/cfg32 e 20) 0) (= lo 0) (= rp 0) (= ni 0) (= dp 0) (and (fx> ne 0) (= ci 0))
+           (not (fx= lol (fx+ lmax 1))) (not (fx= rpl (fx+ nu 1))) (not (fx= cil ne)) (not (fx= nil_ nu)) (not (fx= dpl nu))
+           (not (fx= (h32 lo 0) 0)) (not (fx= (h32 lo lmax) nu)) (not (fx= (h32 rp 0) 0)) (not (fx= (h32 rp nu) ne))) (cu/DW_ERR_INVALID_ARG))
+      ((not (levels-ok? lo 0 lmax nu)) (cu/DW_ERR_INVALID_ARG))
+      ((or (fx< entry (h32 lo (fx- lmax 1))) (fx>= entry (h32 lo lmax))) (cu/DW_ERR_INVALID_ARG))
+      ((not (rows-bounds-ok? rp ni 0 nu ne nv)) (cu/DW_ERR_INVALID_ARG))
+      ((not (layers-ok? lo rp ci ni dp 0 lmax)) (cu/DW_ERR_INVALID_ARG))
+      (t 0)))
+  ;; Host->device graph upload on the H2D stream; every caller array is staged through the engine-owned PIN_IN1 buffer; returns rc.
+  (def- graph-upload ((e int) (lmax i64) (ne i64) (adj int) (adjl i64) (lo int) (lol i64) (rp int) (rpl i64) (ci int) (cil i64)
+                      (ni int) (nil_ i64) (dp int) (dpl i64)) -> i64 !ffi
+    (let* ((v (vec-ptrs e)) (sh (ffi-read-u64 e (st/E_S_H2D))) (f (+ (st/E_VEC) (st/VM_GRAPH_FENCE))))
+      (st/rc-seq ((st/fence-wait-writer e sh f) (st/h2d-staged e (vp v (P_GA)) adj (* adjl 4) sh 0)
+                  (if (fx> lmax 0)
+                    (st/rc-seq ((st/h2d-staged e (vp v (P_GL)) lo (* lol 4) sh 0) (st/h2d-staged e (vp v (P_GR)) rp (* rpl 4) sh 0)
+                                (if (fx> ne 0) (st/h2d-staged e (vp v (P_GC)) ci (* cil 4) sh 0) 0)
+                                (st/h2d-staged e (vp v (P_GN)) ni (* nil_ 4) sh 0) (st/h2d-staged e (vp v (P_GD)) dp (* dpl 4) sh 0)))
+                    0)
+                  (st/fence-record-writer e sh f) (cu/cu-stream-sync sh)))))
+  ;; dw_vec_graph_load(...).
+  (def exp-graph-load ((e int) (deg int) (lmax int) (nup int) (ned int) (entry int) (adj int) (adjl int) (lo int) (lol int)
+                       (rp int) (rpl int) (ci int) (cil int) (ni int) (nil_ int) (dp int) (dpl int)) -> i64 !ffi
+    (let ((dg (cu/dw-narrow deg)) (lm (cu/dw-narrow lmax)) (nu (cu/dw-narrow nup)) (ne (cu/dw-narrow ned)) (en (cu/dw-narrow entry))
+          (al (cu/dw-narrow adjl)) (lol2 (cu/dw-narrow lol)) (rpl2 (cu/dw-narrow rpl)) (cil2 (cu/dw-narrow cil))
+          (nil2 (cu/dw-narrow nil_)) (dpl2 (cu/dw-narrow dpl)))
+      (if (or (= e 0) (= adj 0) (fx< dg 0) (fx< lm 0) (fx< nu 0) (fx< ne 0) (fx< en 0) (fx< al 0) (fx< lol2 0) (fx< rpl2 0) (fx< cil2 0)
+              (fx< nil2 0) (fx< dpl2 0))
+        (cu/DW_ERR_INVALID_ARG)
+        (st/with-op e (let ((nv (st/vm32 e 7)))
+            (cond
+              ((or (fx= (st/vm32 e 0) 0) (fx= nv 0) (not (fx= dg (st/cfg32 e 18))) (not (or (fx= dg 32) (fx= dg 64)))
+                   (fx> lm (st/cfg32 e 19)) (fx> nu (st/cfg32 e 20)) (fx> ne (st/cfg32 e 21)) (not (fx= al (fx* nv dg)))
+                   (not (adj-ok? adj 0 al nv))) (cu/DW_ERR_INVALID_ARG))
+              ((and (fx= lm 0) (or (not (fx= nu 0)) (not (fx= ne 0)) (fx>= en nv) (not (= lo 0)) (not (= rp 0)) (not (= ci 0))
+                                   (not (= ni 0)) (not (= dp 0)))) (cu/DW_ERR_INVALID_ARG))
+              ((and (fx> lm 0) (not (fx= (upper-validate e lm nu ne en nv lo lol2 rp rpl2 ci cil2 ni nil2 dp dpl2) 0)))
+               (cu/DW_ERR_INVALID_ARG))
+              (t
+               (progn
+                 (st/vm-set32! e 5 0) (st/vm-set64! e 6 (+ (st/vm64 e 6) 1))
+                 (let ((rc (graph-upload e lm ne adj al lo lol2 rp rpl2 ci cil2 ni nil2 dp dpl2)))
+                   (if (not (fx= (st/drain-on-error e (ffi-read-u64 e (st/E_S_H2D)) rc) 0)) (st/fail-cuda e)
+                     (progn
+                       (st/vm-set32! e 5 1) (st/vm-set32! e 18 dg) (st/vm-set32! e 19 lm) (st/vm-set32! e 20 nu)
+                       (st/vm-set32! e 21 ne) (st/vm-set32! e 22 en) (st/vm-set64! e 7 (st/vm64 e 0)) 0)))))))))))
+
+  ;; Graph search preconditions; returns 0 or error.
+  (def- graph-validate ((e int) (spec int)) -> i64 !ffi
+    (let ((n (sp32 spec 8)) (q (sp32 spec 12)) (dim (sp32 spec 16)) (k (sp32 spec 20)) (r (sp32 spec 24)) (it (sp32 spec 28))
+          (sw (sp32 spec 32)) (rr (sp32 spec 48)))
+      (cond
+        ((or (fx= (st/vm32 e 0) 0) (fx= (st/vm32 e 1) 0) (fx= (st/vm32 e 5) 0) (not (= (st/vm64 e 7) (st/vm64 e 0)))
+             (not (fx= (st/vm32 e 8) (st/vm32 e 10))) (not (fx= dim (st/vm32 e 8))) (not (fx= n (st/vm32 e 7)))
+             (fx< q 1) (fx> q (st/vm32 e 9)) (fx< k 1) (fx> k (st/cfg32 e 14)) (fx< it k) (fx> it (st/cfg32 e 23)) (fx> it 256)
+             (fx< sw 1) (fx> sw (st/cfg32 e 24)) (fx> sw 16) (fx> (fx* sw (st/vm32 e 18)) 512) (fx< (st/cfg32 e 22) 64)) (cu/DW_ERR_INVALID_ARG))
+        ((and (fx= rr 1) (or (fx= (st/cfg32 e 25) 0) (fx< r k) (fx> r (st/cfg32 e 15)) (fx> r it))) (cu/DW_ERR_PLAN_INVALID))
+        ((and (fx= rr 1) (not (rerank-bound-ok? e))) (cu/DW_ERR_INVALID_ARG))
+        (t 0))))
+  ;; One persistent-CTA graph kernel launch over queries [q0, q0+qc) writing k_out entries per query.
+  (def- graph-launch ((e int) (spec int) (v any) (q0 i64) (qc i64) (grid i64) (kout i64) (p2 i64) (vis int) (cands int) (od int) (oi int)) -> i64 !ffi
+    (let* ((dim (sp32 spec 16)) (eb (cu/dw-dtype-bytes (st/cfg32 e 12))) (dpad (cu/dw-align-up64 dim (fx/ 16 eb))))
+      (st/klaunch e 3 "dw_vec_graph_search_kernel" grid 1 1 256 0
+                  (list (+ (vp v (P_QV)) (* (* q0 dpad) eb)) (+ (vp v (P_QN)) (* q0 4)) (+ (vp v (P_QS)) (* q0 4)) (+ (vp v (P_QN2)) (* q0 8))
+                        (vp v (P_BV)) (vp v (P_BN)) (vp v (P_BS)) (vp v (P_BN2)) (vp v (P_GA)) (vp v (P_GL)) (vp v (P_GR)) (vp v (P_GC))
+                        (vp v (P_GN)) (vp v (P_GD)) (sp32 spec 8) qc dim dpad (st/vm32 e 18) (st/vm32 e 19) (st/vm32 e 22) kout
+                        (sp32 spec 28) (sp32 spec 32) (sp32 spec 36) (st/cfg32 e 12) (sp32 spec 40) (sp32 spec 44) (sp32 spec 52)
+                        (ffi-read-u64 spec 64) q0 vis p2 cands od oi 0))))
+  ;; Rerank chunks of at most 512 queries: graph kernel to cands then exact FP32 rerank into the output rows.
+  (def- graph-rerank-chunks ((e int) (spec int) (v any) (q0 i64) (p2 i64) (vis int) (cands int)) -> i64 !ffi
+    (let ((q (sp32 spec 12)))
+      (if (fx>= q0 q) 0
+        (let* ((qc (imin2 (fx- q q0) 512)) (dim (sp32 spec 16)) (df (cu/dw-align-up64 dim 4)) (k (sp32 spec 20)) (r (sp32 spec 24))
+               (rc (st/rc-seq ((graph-launch e spec v q0 qc qc r p2 vis cands 0 0)
+                               (rerank-launch e (+ (rerank-q e v) (* (* q0 df) 4)) (rerank-b e v) cands qc dim df r k (sp32 spec 40) (sp32 spec 44)
+                                              (+ (vp v (P_OD)) (* (* q0 k) 4)) (+ (vp v (P_OI)) (* (* q0 k) 4)))))))
+          (if (fx= rc 0) (graph-rerank-chunks e spec v (fx+ q0 512) p2 vis cands) rc)))))
+  ;; Graph kernels; returns rc.
+  (def- graph-kernels ((e int) (spec int)) -> i64 !ffi
+    (let* ((v (vec-ptrs e)) (q (sp32 spec 12)) (k (sp32 spec 20)) (cap (st/cfg32 e 22)) (p2 (visited-p2 64 cap))
+           (vis (st/r4-ptr e)) (cands (+ vis (cu/dw-align256 (* (* 512 cap) 8)))))
+      (if (fx= (sp32 spec 48) 0)
+        (graph-launch e spec v 0 q (imin2 q 512) k p2 vis 0 (vp v (P_OD)) (vp v (P_OI)))
+        (graph-rerank-chunks e spec v 0 p2 vis cands))))
+  ;; Largest power of two p2 (>= 64) with p2 <= cap.
+  (def- visited-p2 ((p i64) (cap i64)) -> i64 (if (fx<= (fx* p 2) cap) (visited-p2 (fx* p 2) cap) p))
+  ;; Core of dw_vec_graph_search under lock/context.
+  (def- graph-run ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (let ((vr (graph-validate e spec)))
+      (if (not (fx= vr 0)) vr
+        (let* ((sc (ffi-read-u64 e (st/E_S_COMP))) (q (sp32 spec 12)) (k (sp32 spec 20))
+               (wr (st/rc-seq ((search-waits e sc (st/VM_GRAPH_FENCE)) (t0v e metrics))))
+               (kr (if (fx= wr 0) (graph-kernels e spec) wr))
+               (fr (if (fx= kr 0) (st/rc-seq ((t1v e metrics) (search-finish e sc (st/VM_GRAPH_FENCE)))) kr)))
+          (if (not (fx= fr 0)) (st/fail-cuda e)
+            (progn (mark-search! e q k) (st/metrics-fill! e metrics q (* q k)) 0))))))
+  ;; dw_vec_graph_search(eng, spec, metrics).
+  (def exp-graph-search ((e int) (spec int) (metrics int)) -> i64 !ffi
+    (if (or (= e 0) (= spec 0) (not (fx= (ffi-read-u32 spec 0) 1)) (not (fx= (ffi-read-u32 spec 4) 72)) (fx> (sp32 spec 40) 2)
+            (fx> (sp32 spec 52) 1) (fx> (sp32 spec 44) 1) (fx> (sp32 spec 48) 1) (not (fx= (st/metrics-begin metrics) 0)))
+      (cu/DW_ERR_INVALID_ARG)
+      (st/with-op e (graph-run e spec metrics))))
+
+  ;; Reads packed u64 argument i.
+  (def- pa ((a int) (i i64)) -> int !ffi (ffi-read-u64 a (fx* i 8)))
+  ;; Packed trampoline target for dw_vec_ivfpq_load_prebuilt (18 u64 words in C argument order).
+  (def exp-ivf-load-packed ((a int)) -> i64 !ffi
+    (exp-ivf-load (pa a 0) (pa a 1) (pa a 2) (pa a 3) (pa a 4) (pa a 5) (pa a 6) (pa a 7) (pa a 8) (pa a 9)
+                  (pa a 10) (pa a 11) (pa a 12) (pa a 13) (pa a 14) (pa a 15) (pa a 16) (pa a 17)))
+  ;; Packed trampoline target for dw_vec_graph_load (18 u64 words in C argument order).
+  (def exp-graph-load-packed ((a int)) -> i64 !ffi
+    (exp-graph-load (pa a 0) (pa a 1) (pa a 2) (pa a 3) (pa a 4) (pa a 5) (pa a 6) (pa a 7) (pa a 8) (pa a 9)
+                    (pa a 10) (pa a 11) (pa a 12) (pa a 13) (pa a 14) (pa a 15) (pa a 16) (pa a 17))))

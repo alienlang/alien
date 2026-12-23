@@ -1,0 +1,28 @@
+;;; ext/ml/dw_gpu/dw_gate_z_guard.aln -- Pure-Alien bridge between the gate-z mode of test_dw_gpu_live.aln and the LD_PRELOAD host
+;;; allocation interposer ext/ml/diffusion/ad_malloc_interpose.c (built here as build/libdw_gate_z_interpose.so, zero new C).
+;;;
+;;; The live suite binary must also run WITHOUT the interposer (all / fault modes, CPU-only hosts), so it cannot link the guard API
+;;; (ad_host_alloc_guard_*) directly. This tiny --lib module is linked into build/libdw_gate_z_guard.so, whose undefined guard symbols
+;;; bind to the preloaded interposer when it is present; dwg_active() probes for the interposer with dlsym(RTLD_DEFAULT, ...) and the other three
+;;; entry points are only ever called after it reported 1. The three guard references are WEAK undefined symbols (the Makefile runs
+;;; `objcopy -W` over this object), so the live binary also loads and runs without the interposer under eager binding (LD_BIND_NOW=1).
+
+(extern-c gz-dlsym "dlsym" ((h c-ptr) (n c-str)) -> c-ptr)
+(extern-c gz-arm "ad_host_alloc_guard_reset_and_arm" () -> void)
+(extern-c gz-disarm "ad_host_alloc_guard_disarm" () -> void)
+(extern-c gz-hits "ad_host_alloc_guard_hits" ((fam i32)) -> u64)
+
+;; 1 when the interposer's guard API is present in the global symbol scope (LD_PRELOAD=libdw_gate_z_interpose.so), else 0.
+(def guard-active () -> i64 !ffi
+  (if (u64= (gz-dlsym 0 "ad_host_alloc_guard_hits") 0) 0 1))
+;; Zeroes the per-family hit counters and arms the audit window (interposer must be active).
+(def guard-arm () -> i64 !ffi (progn (gz-arm) 0))
+;; Disarms the audit window (the counters stay readable).
+(def guard-disarm () -> i64 !ffi (progn (gz-disarm) 0))
+;; Hit count of allocation family fam in [0, 7), or the sum over all 7 families for any other fam.
+(def guard-hits ((fam i64)) -> int !ffi (gz-hits fam))
+
+(export-c "dwg_active" guard-active () -> i32)
+(export-c "dwg_arm" guard-arm () -> void)
+(export-c "dwg_disarm" guard-disarm () -> void)
+(export-c "dwg_hits" guard-hits ((fam i32)) -> u64)

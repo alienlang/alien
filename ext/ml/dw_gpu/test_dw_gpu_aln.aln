@@ -3,11 +3,13 @@
 (import dw_gpu_query :as dq)
 (import dw_gpu_vec :as dv)
 
+;; Prints PASS/FAIL for one named check and returns 0 or 1.
 (def- check ((name str) (ok bool)) -> i64 !io
   (if ok
     (progn (print (cat "[PASS] " name "\n")) 0)
     (progn (print (cat "[FAIL] " name "\n")) 1)))
 
+;; CLI entry point.
 (def xa-cli-main () -> i64 !io
   (let* ((p-rel (dp/dw-plan-arena (dp/preset-rel-only)))
          (p-hyb (dp/dw-plan-arena (dp/preset-hybrid-vec)))

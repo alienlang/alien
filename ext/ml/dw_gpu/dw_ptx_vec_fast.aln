@@ -1,0 +1,448 @@
+;;; ext/ml/dw_gpu/dw_ptx_vec_fast.aln -- Pure-Alien GIR -> PTX small-batch fast exact L2 kernels (GEMV, unfused, tensor-core).
+;;;
+;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Replaces dw_vec_fast.cuh: float4 streaming
+;;; GEMV Top-K with register threshold skip, the unfused L2 distance materializer, and the Q-resident
+;;; 2-stage cp.async FP16 tensor-core (mma.sync m16n8k16) fused Top-K kernel.
+
+(module dw_ptx_vec_fast
+  (import ptx_emit_cabi :as p)
+  (import dw_ptx_common :as c)
+  (import dw_ptx_vec_exact :as x)
+  (export vec-fast-kernels)
+
+  ;; f32 +Inf literal.
+  (def- inf-f32 () -> (list any) (p/c-bitcast 'f32 'u32 (x/vx-u 2139095040)))
+
+  ;; Loads 4 consecutive f32 from global address addr-e into the already-declared f32 vars n0..n3.
+  (def- ldg4 ((n0 str) (n1 str) (n2 str) (n3 str) (addr-e any)) -> (list any)
+    (p/c-ldv 'global 'f32 4 (list n0 n1 n2 n3) addr-e))
+
+  ;; Declares four f32 vars (zero) named <pre>0..<pre>3.
+  (def- decl4 ((pre str)) -> (list any)
+    (p/c-seq (list (p/c-let (cat pre "0") 'f32 (c/c-f32 0.0)) (p/c-let (cat pre "1") 'f32 (c/c-f32 0.0))
+                   (p/c-let (cat pre "2") 'f32 (c/c-f32 0.0)) (p/c-let (cat pre "3") 'f32 (c/c-f32 0.0)))))
+
+  ;; (q - x) differences for 4 lanes: declares d0..d3 from vars <q>0..3 and <x>0..3.
+  (def- diff4 ((qp str) (xp str)) -> (list any)
+    (p/c-seq
+      (list (p/c-let "d0" 'f32 (p/c-binop 'f32 'sub (x/vx-vf (cat qp "0")) (x/vx-vf (cat xp "0"))))
+            (p/c-let "d1" 'f32 (p/c-binop 'f32 'sub (x/vx-vf (cat qp "1")) (x/vx-vf (cat xp "1"))))
+            (p/c-let "d2" 'f32 (p/c-binop 'f32 'sub (x/vx-vf (cat qp "2")) (x/vx-vf (cat xp "2"))))
+            (p/c-let "d3" 'f32 (p/c-binop 'f32 'sub (x/vx-vf (cat qp "3")) (x/vx-vf (cat xp "3")))))))
+
+  ;; fma chain fma(d0,d0,fma(d1,d1,fma(d2,d2,tail))) as an expression where tail is the innermost addend.
+  (def- fma3 ((tail any)) -> (list any)
+    (p/c-fma 'f32 (x/vx-vf "d0") (x/vx-vf "d0")
+      (p/c-fma 'f32 (x/vx-vf "d1") (x/vx-vf "d1")
+        (p/c-fma 'f32 (x/vx-vf "d2") (x/vx-vf "d2") tail))))
+
+  ;; Candidate-insert into this warp's s_wtop row if lane 0's dist beats the register threshold.
+  (def- gemv-candidate-stmts () -> (list any)
+    (list
+      (p/c-if (x/vx-land (x/vx-cu 'eq (x/vx-v "lane") (x/vx-u 0)) (p/c-cmp 'le 'f32 (x/vx-vf "dist") (x/vx-vf "worst_reg")))
+        (list
+          (p/c-seq (c/c-topk-insert-sorted-smem-stmts (x/vx-v "my_top") (x/vx-v "k") (x/vx-vf "dist") (x/vx-v "db") (x/vx-u 0)))
+          (p/c-set "worst_reg" 'f32
+            (x/vx-sl 'f32 (x/vx-add (x/vx-v "my_top") (x/vx-shl (x/vx-sub (x/vx-v "k") (x/vx-u 1)) 3)))))
+        nil)))
+
+  ;; dim == 128 main loop: one float4 per lane per database vector.
+  (def- gemv-d128-stmts () -> (list any)
+    (list
+      (decl4 "qa")
+      (ldg4-shared)
+      (p/c-for "db" 'u32 (x/vx-add (x/vx-v "lo") (x/vx-v "warp")) (x/vx-v "hi") (x/vx-u 8)
+        (list
+          (decl4 "xa")
+          (ldg4 "xa0" "xa1" "xa2" "xa3" (x/vx-at6 (x/vx-v6 "b_vecs") (p/c-binop 'u64 'add (p/c-binop 'u64 'shl (x/vx-w (x/vx-v "db")) (x/vx-u 7)) (x/vx-w (x/vx-shl (x/vx-v "lane") 2))) 2))
+          (diff4 "qa" "xa")
+          (p/c-let "acc" 'f32 (fma3 (p/c-binop 'f32 'mul (x/vx-vf "d3") (x/vx-vf "d3"))))
+          (p/c-seq (c/c-warp-sum-f32-stmts "acc"))
+          (p/c-let "dist" 'f32 (x/vx-vf "acc"))
+          (p/c-seq (gemv-candidate-stmts))))))
+
+  ;; Loads this lane's 4 query floats from shared s_q into vars qa0..qa3 (dim == 128 fast path).
+  (def- ldg4-shared () -> (list any)
+    (p/c-ldv 'shared 'f32 4 (list "qa0" "qa1" "qa2" "qa3") (x/vx-add (p/c-smem-base "s_q") (x/vx-shl (x/vx-v "lane") 4))))
+
+  ;; Generic-dim loop: float4 chunks when (dim & 3) == 0, otherwise scalar strided FMA.
+  (def- gemv-generic-stmts () -> (list any)
+    (list
+      (p/c-for "db" 'u32 (x/vx-add (x/vx-v "lo") (x/vx-v "warp")) (x/vx-v "hi") (x/vx-u 8)
+        (list
+          (p/c-let "xb" 'u64 (x/vx-at6 (x/vx-v6 "b_vecs") (x/vx-mulw (x/vx-v "db") (x/vx-v "dim")) 2))
+          (p/c-let "acc" 'f32 (c/c-f32 0.0))
+          (p/c-if (x/vx-cu 'eq (x/vx-band (x/vx-v "dim") (x/vx-u 3)) (x/vx-u 0))
+            (list
+              (p/c-for "i" 'u32 (x/vx-v "lane") (x/vx-shr (x/vx-v "dim") 2) (x/vx-u 32)
+                (list
+                  (decl4 "qa")
+                  (decl4 "xa")
+                  (p/c-ldv 'shared 'f32 4 (list "qa0" "qa1" "qa2" "qa3") (x/vx-add (p/c-smem-base "s_q") (x/vx-shl (x/vx-v "i") 4)))
+                  (ldg4 "xa0" "xa1" "xa2" "xa3" (x/vx-at (x/vx-v6 "xb") (x/vx-shl (x/vx-v "i") 2) 4))
+                  (diff4 "qa" "xa")
+                  (p/c-set "acc" 'f32 (fma3 (p/c-fma 'f32 (x/vx-vf "d3") (x/vx-vf "d3") (x/vx-vf "acc")))))))
+            (list
+              (p/c-for "i" 'u32 (x/vx-v "lane") (x/vx-v "dim") (x/vx-u 32)
+                (list
+                  (p/c-let "dt" 'f32 (p/c-binop 'f32 'sub (x/vx-sl 'f32 (x/vx-add (p/c-smem-base "s_q") (x/vx-shl (x/vx-v "i") 2)))
+                                       (x/vx-gl 'f32 (x/vx-at (x/vx-v6 "xb") (x/vx-v "i") 4))))
+                  (p/c-set "acc" 'f32 (p/c-fma 'f32 (x/vx-vf "dt") (x/vx-vf "dt") (x/vx-vf "acc")))))))
+          (p/c-seq (c/c-warp-sum-f32-stmts "acc"))
+          (p/c-let "dist" 'f32 (x/vx-vf "acc"))
+          (p/c-seq (gemv-candidate-stmts))))))
+
+  ;; Warp-0 style serial merge of the 8 per-warp top-k rows into s_ft and the partials write-out (tid 0).
+  (def- gemv-final-merge-stmts () -> (list any)
+    (list
+      (p/c-for "fi" 'u32 (x/vx-u 0) (x/vx-v "k") (x/vx-u 1)
+        (list
+          (p/c-let "fa" 'u32 (x/vx-cand-at "s_wtop" (x/vx-v "fi")))
+          (x/vx-put-cand (x/vx-cand-at "s_ft" (x/vx-v "fi")) (x/vx-sl 'f32 (x/vx-v "fa")) (x/vx-sl 'u32 (x/vx-cand-id (x/vx-v "fa"))))))
+      (p/c-for "w" 'u32 (x/vx-u 1) (x/vx-u 8) (x/vx-u 1)
+        (list
+          (p/c-for "i" 'u32 (x/vx-u 0) (x/vx-v "k") (x/vx-u 1)
+            (list
+              (p/c-let "wa" 'u32 (x/vx-cand-at "s_wtop" (x/vx-add (x/vx-shl (x/vx-v "w") 4) (x/vx-v "i"))))
+              (p/c-let "wid" 'u32 (x/vx-sl 'u32 (x/vx-cand-id (x/vx-v "wa"))))
+              (p/c-if (x/vx-cu 'ne (x/vx-v "wid") (x/vx-null))
+                (list
+                  (p/c-let "wsc" 'f32 (x/vx-sl 'f32 (x/vx-v "wa")))
+                  (p/c-seq (c/c-topk-insert-sorted-smem-stmts (p/c-smem-base "s_ft") (x/vx-v "k") (x/vx-vf "wsc") (x/vx-v "wid") (x/vx-u 0))))
+                nil)))))
+      (p/c-let "dst0" 'u64 (p/c-binop 'u64 'mul (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (x/vx-w (x/vx-v "q")) (x/vx-w (x/vx-v "split_n"))) (x/vx-w (x/vx-v "sp")))
+                             (x/vx-w (x/vx-v "k"))))
+      (p/c-for "wi" 'u32 (x/vx-u 0) (x/vx-v "k") (x/vx-u 1)
+        (list
+          (p/c-let "oa" 'u32 (x/vx-cand-at "s_ft" (x/vx-v "wi")))
+          (x/vx-put-gcand (x/vx-at6 (x/vx-v6 "partials") (p/c-binop 'u64 'add (x/vx-v6 "dst0") (x/vx-w (x/vx-v "wi"))) 3)
+                          (x/vx-sl 'f32 (x/vx-v "oa")) (x/vx-sl 'u32 (x/vx-cand-id (x/vx-v "oa"))))))))
+
+  ;; Kernel: dw_vec_exact_gemv_fp32_fast_kernel (Q <= 16 streaming GEMV exact L2 Top-K, grid (Q, split_n)).
+  (def- k-vec-gemv-fast () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_vec_exact_gemv_fp32_fast_kernel"
+      (list (p/cparam-ptr "q_vecs") (p/cparam-ptr "b_vecs") (p/cparam-scalar "n_vecs" 'u32)
+            (p/cparam-scalar "q_cnt" 'u32) (p/cparam-scalar "dim" 'u32) (p/cparam-scalar "k" 'u32)
+            (p/cparam-scalar "split_n" 'u32) (p/cparam-ptr "partials"))
+      256 nil
+      (list (p/csmem-static "s_q" 16 4096) (p/csmem-static "s_wtop" 8 1024) (p/csmem-static "s_ft" 8 128))
+      (list
+        (p/c-let "q" 'u32 (p/c-coord 'bid-x))
+        (p/c-let "sp" 'u32 (p/c-coord 'bid-y))
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "warp" 'u32 (x/vx-shr (x/vx-v "tid") 5))
+        (p/c-let "lane" 'u32 (x/vx-band (x/vx-v "tid") (x/vx-u 31)))
+        (p/c-if (x/vx-lor (x/vx-cu 'ge (x/vx-v "q") (x/vx-v "q_cnt")) (x/vx-cu 'ge (x/vx-v "sp") (x/vx-v "split_n")))
+          (list (p/c-return)) nil)
+        (p/c-if (x/vx-lor (x/vx-cu 'gt (x/vx-v "dim") (x/vx-u 1024))
+                          (x/vx-lor (x/vx-cu 'lt (x/vx-v "k") (x/vx-u 1)) (x/vx-cu 'gt (x/vx-v "k") (x/vx-u 16))))
+          (list
+            (p/c-if (x/vx-cu 'lt (x/vx-v "tid") (x/vx-v "k"))
+              (list
+                (x/vx-put-gcand
+                  (x/vx-at6 (x/vx-v6 "partials")
+                    (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (x/vx-w (x/vx-v "q")) (x/vx-w (x/vx-v "split_n"))) (x/vx-w (x/vx-v "sp")))
+                                          (x/vx-w (x/vx-v "k"))) (x/vx-w (x/vx-v "tid"))) 3)
+                  (inf-f32) (x/vx-null)))
+              nil)
+            (p/c-return))
+          nil)
+        (p/c-let "q_ptr" 'u64 (x/vx-at6 (x/vx-v6 "q_vecs") (x/vx-mulw (x/vx-v "q") (x/vx-v "dim")) 2))
+        (p/c-for "i" 'u32 (x/vx-v "tid") (x/vx-v "dim") (x/vx-u 256)
+          (list (p/c-st 'shared 'f32 (x/vx-add (p/c-smem-base "s_q") (x/vx-shl (x/vx-v "i") 2)) (x/vx-gl 'f32 (x/vx-at (x/vx-v6 "q_ptr") (x/vx-v "i") 4)))))
+        (p/c-if (x/vx-cu 'lt (x/vx-v "tid") (x/vx-u 128))
+          (list (x/vx-put-cand (x/vx-cand-at "s_wtop" (x/vx-v "tid")) (inf-f32) (x/vx-null))) nil)
+        (p/c-sync 0)
+        (p/c-let "chunk" 'u32 (p/c-binop 'u32 'div (x/vx-sub (x/vx-add (x/vx-v "n_vecs") (x/vx-v "split_n")) (x/vx-u 1)) (x/vx-v "split_n")))
+        (p/c-let "lo" 'u32 (x/vx-mul (x/vx-v "sp") (x/vx-v "chunk")))
+        (p/c-let "hi" 'u32 (p/c-binop 'u32 'min (x/vx-add (x/vx-v "lo") (x/vx-v "chunk")) (x/vx-v "n_vecs")))
+        (p/c-let "my_top" 'u32 (x/vx-cand-at "s_wtop" (x/vx-shl (x/vx-v "warp") 4)))
+        (p/c-let "worst_reg" 'f32 (inf-f32))
+        (p/c-if (x/vx-cu 'eq (x/vx-v "dim") (x/vx-u 128)) (gemv-d128-stmts) (gemv-generic-stmts))
+        (p/c-sync 0)
+        (p/c-if (x/vx-cu 'eq (x/vx-v "tid") (x/vx-u 0)) (gemv-final-merge-stmts) nil))))
+
+  ;; Kernel: dw_unfused_l2_dist_fp32_kernel (materializes per-vector L2 distance and id for a single query).
+  (def- k-unfused-l2 () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_unfused_l2_dist_fp32_kernel"
+      (list (p/cparam-ptr "q_vec") (p/cparam-ptr "b_vecs") (p/cparam-scalar "n_vecs" 'u32)
+            (p/cparam-scalar "dim" 'u32) (p/cparam-ptr "out_dist") (p/cparam-ptr "out_id"))
+      256 nil
+      (list (p/csmem-static "s_q" 16 4096))
+      (list
+        (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+        (p/c-let "warp" 'u32 (x/vx-shr (x/vx-v "tid") 5))
+        (p/c-let "lane" 'u32 (x/vx-band (x/vx-v "tid") (x/vx-u 31)))
+        (p/c-for "i" 'u32 (x/vx-v "tid") (x/vx-v "dim") (x/vx-u 256)
+          (list (p/c-st 'shared 'f32 (x/vx-add (p/c-smem-base "s_q") (x/vx-shl (x/vx-v "i") 2)) (x/vx-gl 'f32 (x/vx-at (x/vx-v6 "q_vec") (x/vx-v "i") 4)))))
+        (p/c-sync 0)
+        (p/c-let "db" 'u32 (x/vx-add (x/vx-shl (p/c-coord 'bid-x) 3) (x/vx-v "warp")))
+        (p/c-if (x/vx-cu 'ge (x/vx-v "db") (x/vx-v "n_vecs")) (list (p/c-return)) nil)
+        (p/c-let "xb" 'u64 (x/vx-at6 (x/vx-v6 "b_vecs") (x/vx-mulw (x/vx-v "db") (x/vx-v "dim")) 2))
+        (p/c-let "acc" 'f32 (c/c-f32 0.0))
+        (p/c-for "i" 'u32 (x/vx-v "lane") (x/vx-shr (x/vx-v "dim") 2) (x/vx-u 32)
+          (list
+            (decl4 "qa")
+            (decl4 "xa")
+            (p/c-ldv 'shared 'f32 4 (list "qa0" "qa1" "qa2" "qa3") (x/vx-add (p/c-smem-base "s_q") (x/vx-shl (x/vx-v "i") 4)))
+            (ldg4 "xa0" "xa1" "xa2" "xa3" (x/vx-at (x/vx-v6 "xb") (x/vx-shl (x/vx-v "i") 2) 4))
+            (diff4 "qa" "xa")
+            (p/c-set "acc" 'f32 (fma3 (p/c-fma 'f32 (x/vx-vf "d3") (x/vx-vf "d3") (x/vx-vf "acc"))))))
+        (p/c-seq (c/c-warp-sum-f32-stmts "acc"))
+        (p/c-if (x/vx-cu 'eq (x/vx-v "lane") (x/vx-u 0))
+          (list (p/c-st 'global 'f32 (x/vx-at (x/vx-v6 "out_dist") (x/vx-v "db") 4) (x/vx-vf "acc"))
+                (p/c-st 'global 'u32 (x/vx-at (x/vx-v6 "out_id") (x/vx-v "db") 4) (x/vx-v "db")))
+          nil))))
+
+  ;; Applies statement generator f to indices 0 .. n-1 and splices the results into one c-seq node.
+  (def- unroll ((n i64) (f any)) -> (list any)
+    (p/c-seq (unroll-go 0 n f nil)))
+
+  ;; Builds the statement list [f(0) .. f(n-1)] (accumulator form).
+  (def- unroll-go ((i i64) (n i64) (f any) (acc (list any))) -> (list any)
+    (if (fx>= i n) (reverse acc) (unroll-go (fx+ i 1) n f (cons (f i) acc))))
+
+  ;; u32 literal helper for dynamic shared byte offsets.
+  (def- dyn-at ((off i64)) -> (list any) (x/vx-add (p/c-smem-base "s_dyn") (x/vx-u off)))
+
+  ;; Issues one B stage (128 db rows x 32 k halves) via 16-byte cp.async into smem address dst-e (zfill out of range).
+  (def- issue-b-stage-stmts ((dst-e any) (kk-e any)) -> (list any)
+    (list
+      (p/c-for "ib_it" 'u32 (x/vx-v "tid") (x/vx-u 512) (x/vx-u 256)
+        (list
+          (p/c-let "ib_row" 'u32 (x/vx-shr (x/vx-v "ib_it") 2))
+          (p/c-let "ib_col" 'u32 (x/vx-shl (x/vx-band (x/vx-v "ib_it") (x/vx-u 3)) 3))
+          (p/c-let "ib_bg" 'u32 (x/vx-add (x/vx-v "db_base") (x/vx-v "ib_row")))
+          (p/c-let "ib_ok" 'bool (x/vx-land (x/vx-cu 'lt (x/vx-v "ib_bg") (x/vx-v "db_hi"))
+                                            (x/vx-cu 'lt (x/vx-add kk-e (x/vx-v "ib_col")) (x/vx-v "dim"))))
+          (p/c-let "ib_src" 'u64
+            (p/c-select 'u64 (x/vx-vb "ib_ok")
+              (x/vx-at6 (x/vx-v6 "b_vecs") (p/c-binop 'u64 'add (x/vx-mulw (x/vx-v "ib_bg") (x/vx-v "dim")) (x/vx-w (x/vx-add kk-e (x/vx-v "ib_col")))) 1)
+              (x/vx-v6 "b_vecs")))
+          (p/c-cp-async 'cg 16 (x/vx-add dst-e (x/vx-shl (x/vx-add (x/vx-mul (x/vx-v "ib_row") (x/vx-u 40)) (x/vx-v "ib_col")) 1))
+                        (x/vx-v6 "ib_src") (p/c-select 'u32 (x/vx-vb "ib_ok") (x/vx-u 16) (x/vx-u 0)))))
+      (p/c-cp-commit)))
+
+  ;; Loads Q[128, 128] once into the resident s_q_full tile (row stride 136 halves; zfill rows >= q_cnt).
+  (def- load-q-tile-stmts () -> (list any)
+    (list
+      (p/c-for "lq_it" 'u32 (x/vx-v "tid") (x/vx-u 2048) (x/vx-u 256)
+        (list
+          (p/c-let "lq_row" 'u32 (x/vx-shr (x/vx-v "lq_it") 4))
+          (p/c-let "lq_col" 'u32 (x/vx-shl (x/vx-band (x/vx-v "lq_it") (x/vx-u 15)) 3))
+          (p/c-let "lq_qg" 'u32 (x/vx-add (x/vx-v "q_tile") (x/vx-v "lq_row")))
+          (p/c-let "lq_ok" 'bool (x/vx-cu 'lt (x/vx-v "lq_qg") (x/vx-v "q_cnt")))
+          (p/c-let "lq_src" 'u64
+            (p/c-select 'u64 (x/vx-vb "lq_ok")
+              (x/vx-at6 (x/vx-v6 "q_vecs") (p/c-binop 'u64 'add (p/c-binop 'u64 'shl (x/vx-w (x/vx-v "lq_qg")) (x/vx-u 7)) (x/vx-w (x/vx-v "lq_col"))) 1)
+              (x/vx-v6 "q_vecs")))
+          (p/c-cp-async 'cg 16 (x/vx-add (dyn-at 65536) (x/vx-shl (x/vx-add (x/vx-mul (x/vx-v "lq_row") (x/vx-u 136)) (x/vx-v "lq_col")) 1))
+                        (x/vx-v6 "lq_src") (p/c-select 'u32 (x/vx-vb "lq_ok") (x/vx-u 16) (x/vx-u 0)))))
+      (p/c-cp-commit)
+      (p/c-cp-wait 0)))
+
+  ;; One 16-wide k-step of the warp tile: ldmatrix A (2 m-tiles, resident Q column kcol), ldmatrix B (4 x4 loads = 8 n-tiles at
+  ;; stage column ks = 0 or 16), 16 MMAs.
+  (def- mma-kstep-stmts ((cur-b any) (kcol any) (ks i64)) -> (list any)
+    (list
+      (unroll 2
+        (lambda ((m i64))
+          (p/c-ldmatrix 'x4 nil
+            (x/vx-add (dyn-at 65536)
+              (x/vx-shl (x/vx-add (x/vx-mul (x/vx-add (x/vx-add (x/vx-shl (x/vx-v "wm") 5) (x/vx-u (fx* m 16))) (x/vx-band (x/vx-v "lane") (x/vx-u 15))) (x/vx-u 136))
+                                  (x/vx-add kcol (x/vx-shl (x/vx-shr (x/vx-v "lane") 4) 3))) 1))
+            (list (cat "fa" (str m) "_0") (cat "fa" (str m) "_1") (cat "fa" (str m) "_2") (cat "fa" (str m) "_3")))))
+      (unroll 4
+        (lambda ((nn i64))
+          (p/c-ldmatrix 'x4 nil
+            (x/vx-add cur-b
+              (x/vx-shl (x/vx-add (x/vx-mul (x/vx-add (x/vx-add (x/vx-shl (x/vx-v "wn") 6) (x/vx-u (fx* nn 16)))
+                                                      (x/vx-add (x/vx-band (x/vx-v "lane") (x/vx-u 7)) (x/vx-shl (x/vx-band (x/vx-shr (x/vx-v "lane") 4) (x/vx-u 1)) 3)))
+                                  (x/vx-u 40))
+                                  (x/vx-add (x/vx-u ks) (x/vx-shl (x/vx-band (x/vx-shr (x/vx-v "lane") 3) (x/vx-u 1)) 3))) 1))
+            (list (cat "fb" (str nn) "_0") (cat "fb" (str nn) "_1") (cat "fb" (str nn) "_2") (cat "fb" (str nn) "_3")))))
+      (unroll 2
+        (lambda ((m i64))
+          (unroll 8
+            (lambda ((n i64))
+              (let* ((base (fx* (fx+ (fx* m 8) n) 4))
+                     (nn (fx/ n 2)) (odd (fxmod n 2))
+                     (bn (cat "fb" (str nn) "_")))
+                (p/c-mma 'm16n8k16 'f16 'f16 'f32 'f32
+                  (list (x/vx-v (cat "fa" (str m) "_0")) (x/vx-v (cat "fa" (str m) "_1"))
+                        (x/vx-v (cat "fa" (str m) "_2")) (x/vx-v (cat "fa" (str m) "_3")))
+                  (list (x/vx-v (cat bn (str (fx* odd 2)))) (x/vx-v (cat bn (str (fx+ (fx* odd 2) 1)))))
+                  (list (p/c-ra-get 'f32 "acc" base) (p/c-ra-get 'f32 "acc" (fx+ base 1))
+                        (p/c-ra-get 'f32 "acc" (fx+ base 2)) (p/c-ra-get 'f32 "acc" (fx+ base 3)))
+                  (list (p/c-ra-slot "acc" base) (p/c-ra-slot "acc" (fx+ base 1))
+                        (p/c-ra-slot "acc" (fx+ base 2)) (p/c-ra-slot "acc" (fx+ base 3)))))))))))
+
+  ;; Declares the A/B fragment registers and zeroes the 64-element accumulator register array.
+  (def- frag-decl-stmts () -> (list any)
+    (append
+      (list (p/c-reg-array "acc" 'f32 64))
+      (append
+        (unroll-go 0 2 (lambda ((m i64)) (unroll 4 (lambda ((j i64)) (p/c-let (cat "fa" (str m) "_" (str j)) 'u32 (x/vx-u 0))))) nil)
+        (unroll-go 0 4 (lambda ((n i64)) (unroll 4 (lambda ((j i64)) (p/c-let (cat "fb" (str n) "_" (str j)) 'u32 (x/vx-u 0))))) nil))))
+
+  ;; Zeroes the 64 accumulators for the current 128 x 128 tile.
+  (def- zero-acc-stmts () -> (list any)
+    (list (unroll 64 (lambda ((i i64)) (p/c-ra-set "acc" 'f32 i (c/c-f32 0.0))))))
+
+  ;; Stores accumulators to s_scores_flat[128][128] f32 (row = wm*32 + m*16 + g (+8), col = wn*64 + n*8 + 2t (+1)).
+  (def- store-scores-stmts () -> (list any)
+    (list
+      (p/c-let "g_id" 'u32 (x/vx-shr (x/vx-v "lane") 2))
+      (p/c-let "t_id" 'u32 (x/vx-band (x/vx-v "lane") (x/vx-u 3)))
+      (unroll 2
+        (lambda ((m i64))
+          (unroll 8
+            (lambda ((n i64))
+              (let* ((base (fx* (fx+ (fx* m 8) n) 4))
+                     (row0 (x/vx-add (x/vx-add (x/vx-shl (x/vx-v "wm") 5) (x/vx-u (fx* m 16))) (x/vx-v "g_id")))
+                     (col0 (x/vx-add (x/vx-add (x/vx-shl (x/vx-v "wn") 6) (x/vx-u (fx* n 8))) (x/vx-shl (x/vx-v "t_id") 1)))
+                     (addr (lambda (r cdelta)
+                             (x/vx-add (dyn-at 0) (x/vx-shl (x/vx-add (x/vx-shl r 7) (x/vx-add col0 (x/vx-u cdelta))) 2)))))
+                (p/c-seq
+                  (list
+                    (p/c-st 'shared 'f32 (addr row0 0) (p/c-ra-get 'f32 "acc" base))
+                    (p/c-st 'shared 'f32 (addr row0 1) (p/c-ra-get 'f32 "acc" (fx+ base 1)))
+                    (p/c-st 'shared 'f32 (addr (x/vx-add row0 (x/vx-u 8)) 0) (p/c-ra-get 'f32 "acc" (fx+ base 2)))
+                    (p/c-st 'shared 'f32 (addr (x/vx-add row0 (x/vx-u 8)) 1) (p/c-ra-get 'f32 "acc" (fx+ base 3))))))))))))
+
+  ;; Per-row epilogue (tid < 128): scans 128 scores, inserting qn2 + bn2 - 2*dot candidates into the row Top-K.
+  (def- wmma-epilogue-stmts () -> (list any)
+    (list
+      (p/c-let "qn2" 'f32 (x/vx-sl 'f32 (x/vx-add (p/c-smem-base "s_qn2") (x/vx-shl (x/vx-v "tid") 2))))
+      (p/c-let "row_top" 'u32 (x/vx-add (p/c-smem-base "s_topk") (x/vx-shl (x/vx-v "tid") 7)))
+      (p/c-let "worst_cur" 'f32 (x/vx-sl 'f32 (x/vx-add (x/vx-v "row_top") (x/vx-shl (x/vx-sub (x/vx-v "k") (x/vx-u 1)) 3))))
+      (p/c-let "n_valid" 'u32 (p/c-binop 'u32 'min (x/vx-sub (x/vx-v "db_hi") (x/vx-v "db_base")) (x/vx-u 128)))
+      (p/c-for "ej" 'u32 (x/vx-u 0) (x/vx-v "n_valid") (x/vx-u 1)
+        (list
+          (p/c-let "e_dot" 'f32 (x/vx-sl 'f32 (x/vx-add (dyn-at 0) (x/vx-shl (x/vx-add (x/vx-shl (x/vx-v "tid") 7) (x/vx-v "ej")) 2))))
+          (p/c-let "e_bn" 'f32 (x/vx-sl 'f32 (x/vx-add (p/c-smem-base "s_bn2") (x/vx-shl (x/vx-v "ej") 2))))
+          (p/c-let "ds" 'f32 (p/c-fma 'f32 (c/c-f32 -2.0) (x/vx-vf "e_dot") (p/c-binop 'f32 'add (x/vx-vf "qn2") (x/vx-vf "e_bn"))))
+          (p/c-if (p/c-cmp 'le 'f32 (x/vx-vf "ds") (x/vx-vf "worst_cur"))
+            (list
+              (p/c-let "df" 'f32 (p/c-select 'f32 (p/c-cmp 'lt 'f32 (x/vx-vf "ds") (c/c-f32 0.0)) (c/c-f32 0.0) (x/vx-vf "ds")))
+              (p/c-let "e_id" 'u32 (x/vx-add (x/vx-v "db_base") (x/vx-v "ej")))
+              (p/c-seq (c/c-topk-insert-sorted-smem-stmts (x/vx-v "row_top") (x/vx-v "k") (x/vx-vf "df") (x/vx-v "e_id") (x/vx-u 0)))
+              (p/c-set "worst_cur" 'f32 (x/vx-sl 'f32 (x/vx-add (x/vx-v "row_top") (x/vx-shl (x/vx-sub (x/vx-v "k") (x/vx-u 1)) 3)))))
+            nil)))))
+
+  ;; One 128-vector database tile: norms, k-loop with 2-stage cp.async, score store, epilogue.
+  (def- wmma-db-tile-stmts () -> (list any)
+    (append
+      (list
+        (p/c-if (x/vx-cu 'lt (x/vx-v "tid") (x/vx-u 128))
+          (list (p/c-let "bg0" 'u32 (x/vx-add (x/vx-v "db_base") (x/vx-v "tid")))
+                (p/c-let "bn0" 'f32 (c/c-f32 0.0))
+                (p/c-if (x/vx-cu 'lt (x/vx-v "bg0") (x/vx-v "db_hi"))
+                  (list (p/c-set "bn0" 'f32 (x/vx-gl 'f32 (x/vx-at (x/vx-v6 "b_norm2_f32") (x/vx-v "bg0") 4)))) nil)
+                (p/c-st 'shared 'f32 (x/vx-add (p/c-smem-base "s_bn2") (x/vx-shl (x/vx-v "tid") 2)) (x/vx-vf "bn0")))
+          nil))
+      (append
+        (zero-acc-stmts)
+        (append
+          (issue-b-stage-stmts (dyn-at 100352) (x/vx-u 0))
+          (list
+            (p/c-let "n_k" 'u32 (x/vx-shr (x/vx-v "dim") 5))
+            (p/c-for "ki" 'u32 (x/vx-u 0) (x/vx-v "n_k") (x/vx-u 1)
+              (append
+                (list
+                  (p/c-let "cur_b" 'u32 (p/c-select 'u32 (x/vx-cu 'ne (x/vx-band (x/vx-v "ki") (x/vx-u 1)) (x/vx-u 0)) (dyn-at 110592) (dyn-at 100352)))
+                  (p/c-let "nxt_b" 'u32 (p/c-select 'u32 (x/vx-cu 'ne (x/vx-band (x/vx-v "ki") (x/vx-u 1)) (x/vx-u 0)) (dyn-at 100352) (dyn-at 110592)))
+                  (p/c-if (x/vx-cu 'lt (x/vx-add (x/vx-v "ki") (x/vx-u 1)) (x/vx-v "n_k"))
+                    (append (issue-b-stage-stmts (x/vx-v "nxt_b") (x/vx-shl (x/vx-add (x/vx-v "ki") (x/vx-u 1)) 5))
+                            (list (p/c-cp-wait 1)))
+                    (list (p/c-cp-wait 0)))
+                  (p/c-sync 0)
+                  (p/c-let "kk" 'u32 (x/vx-shl (x/vx-v "ki") 5)))
+                (append (mma-kstep-stmts (x/vx-v "cur_b") (x/vx-v "kk") 0)
+                        (append (mma-kstep-stmts (x/vx-v "cur_b") (x/vx-add (x/vx-v "kk") (x/vx-u 16)) 16)
+                                (list (p/c-sync 0)))))))
+          (append
+            (store-scores-stmts)
+            (list
+              (p/c-sync 0)
+              (p/c-if (x/vx-land (x/vx-cu 'lt (x/vx-v "tid") (x/vx-u 128))
+                                 (x/vx-cu 'lt (x/vx-add (x/vx-v "q_tile") (x/vx-v "tid")) (x/vx-v "q_cnt")))
+                (wmma-epilogue-stmts) nil)
+              (p/c-sync 0)))))))
+
+  ;; Kernel: dw_vec_exact_wmma_fp16_fast_kernel (Q-resident FP16 tensor-core tiled GEMM + fused split-N Top-K).
+  (def- k-vec-wmma-fast () -> p/CabiKernel
+    (p/make-cabikernel
+      "dw_vec_exact_wmma_fp16_fast_kernel"
+      (list (p/cparam-ptr "q_vecs") (p/cparam-ptr "q_norm2_f32") (p/cparam-ptr "b_vecs") (p/cparam-ptr "b_norm2_f32")
+            (p/cparam-scalar "n_vecs" 'u32) (p/cparam-scalar "q_cnt" 'u32) (p/cparam-scalar "dim" 'u32)
+            (p/cparam-scalar "k" 'u32) (p/cparam-scalar "split_n" 'u32) (p/cparam-ptr "partials"))
+      256 nil
+      (list (p/csmem-extern "s_dyn" 16) (p/csmem-static "s_topk" 8 16384)
+            (p/csmem-static "s_qn2" 4 512) (p/csmem-static "s_bn2" 16 512))
+      (append
+        (list
+          (p/c-let "tid" 'u32 (p/c-coord 'tid-x))
+          (p/c-let "q_tile" 'u32 (x/vx-shl (p/c-coord 'bid-x) 7))
+          (p/c-let "sp" 'u32 (p/c-coord 'bid-y))
+          (p/c-let "warp" 'u32 (x/vx-shr (x/vx-v "tid") 5))
+          (p/c-let "lane" 'u32 (x/vx-band (x/vx-v "tid") (x/vx-u 31)))
+          (p/c-if (x/vx-lor (x/vx-cu 'ge (x/vx-v "q_tile") (x/vx-v "q_cnt")) (x/vx-cu 'ge (x/vx-v "sp") (x/vx-v "split_n")))
+            (list (p/c-return)) nil)
+          (p/c-if (x/vx-lor (x/vx-cu 'ne (x/vx-v "dim") (x/vx-u 128))
+                            (x/vx-lor (x/vx-cu 'lt (x/vx-v "k") (x/vx-u 1)) (x/vx-cu 'gt (x/vx-v "k") (x/vx-u 16))))
+            (list
+              (p/c-if (x/vx-land (x/vx-cu 'lt (x/vx-v "tid") (x/vx-u 128))
+                                 (x/vx-cu 'lt (x/vx-add (x/vx-v "q_tile") (x/vx-v "tid")) (x/vx-v "q_cnt")))
+                (list
+                  (p/c-let "fb_base" 'u64
+                    (p/c-binop 'u64 'mul (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (x/vx-w (x/vx-add (x/vx-v "q_tile") (x/vx-v "tid"))) (x/vx-w (x/vx-v "split_n"))) (x/vx-w (x/vx-v "sp")))
+                               (x/vx-w (x/vx-v "k"))))
+                  (p/c-for "fi" 'u32 (x/vx-u 0) (x/vx-v "k") (x/vx-u 1)
+                    (list (x/vx-put-gcand (x/vx-at6 (x/vx-v6 "partials") (p/c-binop 'u64 'add (x/vx-v6 "fb_base") (x/vx-w (x/vx-v "fi"))) 3)
+                                          (inf-f32) (x/vx-null)))))
+                nil)
+              (p/c-return))
+            nil)
+          (p/c-if (x/vx-cu 'lt (x/vx-v "tid") (x/vx-u 128))
+            (list
+              (p/c-let "qg" 'u32 (x/vx-add (x/vx-v "q_tile") (x/vx-v "tid")))
+              (p/c-let "qn0" 'f32 (c/c-f32 0.0))
+              (p/c-if (x/vx-cu 'lt (x/vx-v "qg") (x/vx-v "q_cnt"))
+                (list (p/c-set "qn0" 'f32 (x/vx-gl 'f32 (x/vx-at (x/vx-v6 "q_norm2_f32") (x/vx-v "qg") 4)))) nil)
+              (p/c-st 'shared 'f32 (x/vx-add (p/c-smem-base "s_qn2") (x/vx-shl (x/vx-v "tid") 2)) (x/vx-vf "qn0"))
+              (p/c-for "ti" 'u32 (x/vx-u 0) (x/vx-v "k") (x/vx-u 1)
+                (list (x/vx-put-cand (x/vx-add (p/c-smem-base "s_topk") (x/vx-add (x/vx-shl (x/vx-v "tid") 7) (x/vx-shl (x/vx-v "ti") 3)))
+                                     (inf-f32) (x/vx-null)))))
+            nil))
+        (append
+          (frag-decl-stmts)
+          (append
+            (load-q-tile-stmts)
+            (list
+              (p/c-sync 0)
+              (p/c-let "chunk" 'u32 (p/c-binop 'u32 'div (x/vx-sub (x/vx-add (x/vx-v "n_vecs") (x/vx-v "split_n")) (x/vx-u 1)) (x/vx-v "split_n")))
+              (p/c-let "db_lo" 'u32 (x/vx-mul (x/vx-v "sp") (x/vx-v "chunk")))
+              (p/c-let "db_hi" 'u32 (p/c-binop 'u32 'min (x/vx-add (x/vx-v "db_lo") (x/vx-v "chunk")) (x/vx-v "n_vecs")))
+              (p/c-let "wm" 'u32 (x/vx-shr (x/vx-v "warp") 1))
+              (p/c-let "wn" 'u32 (x/vx-band (x/vx-v "warp") (x/vx-u 1)))
+              (p/c-for "db_base" 'u32 (x/vx-v "db_lo") (x/vx-v "db_hi") (x/vx-u 128) (wmma-db-tile-stmts))
+              (p/c-cp-wait-all)
+              (p/c-if (x/vx-land (x/vx-cu 'lt (x/vx-v "tid") (x/vx-u 128))
+                                 (x/vx-cu 'lt (x/vx-add (x/vx-v "q_tile") (x/vx-v "tid")) (x/vx-v "q_cnt")))
+                (list
+                  (p/c-let "o_base" 'u64
+                    (p/c-binop 'u64 'mul (p/c-binop 'u64 'add (p/c-binop 'u64 'mul (x/vx-w (x/vx-add (x/vx-v "q_tile") (x/vx-v "tid"))) (x/vx-w (x/vx-v "split_n"))) (x/vx-w (x/vx-v "sp")))
+                               (x/vx-w (x/vx-v "k"))))
+                  (p/c-for "oi" 'u32 (x/vx-u 0) (x/vx-v "k") (x/vx-u 1)
+                    (list
+                      (p/c-let "oa" 'u32 (x/vx-add (p/c-smem-base "s_topk") (x/vx-add (x/vx-shl (x/vx-v "tid") 7) (x/vx-shl (x/vx-v "oi") 3))))
+                      (x/vx-put-gcand (x/vx-at6 (x/vx-v6 "partials") (p/c-binop 'u64 'add (x/vx-v6 "o_base") (x/vx-w (x/vx-v "oi"))) 3)
+                                      (x/vx-sl 'f32 (x/vx-v "oa")) (x/vx-sl 'u32 (x/vx-cand-id (x/vx-v "oa")))))))
+                nil)))))))
+
+  ;; Returns the fast exact-search CabiKernels (GEMV, unfused L2, tensor-core FP16 fused Top-K).
+  (def vec-fast-kernels () -> (list p/CabiKernel)
+    (list (k-vec-gemv-fast) (k-unfused-l2) (k-vec-wmma-fast))))
