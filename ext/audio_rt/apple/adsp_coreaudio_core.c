@@ -1,9 +1,8 @@
 /* ext/audio_rt/apple/adsp_coreaudio_core.c -- Thin C11 CoreAudio RT render & lifecycle boundary
- * delegating config/buffer-list checks, validity-bus fill, silence zeroing, and slab reuse checks
- * to Typed Alien-S (`ext/audio_rt/native/adsp_shim_leaf_s.aln`). */
+ * delegating config/buffer-list checks, validity-bus fill, silence zeroing, slab reuse, and f64 sample-time
+ * jumps to Typed Alien-S (`ext/audio_rt/native/adsp_shim_leaf_s.aln`). */
 #include "adsp_coreaudio.h"
 #include "../native/adsp_shim_leaf_s.h"
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -108,16 +107,10 @@ int32_t adsp_ca_render_callback(struct adsp_ca_ctx *ctx, uint32_t *action_flags,
 
   if (ctx->stats) adsp_stat_inc(&ctx->stats->callbacks_admitted);
   ca_hook(ctx, ADSP_CA_HOOK_AFTER_ADMIT);
-  int ts_jump = 0;
-  if (ts && (ts->flags & ADSP_CA_TS_SAMPLE_TIME_VALID) != 0u && isfinite(ts->sample_time)) {
-    if (ctx->ts_baseline_valid && ts->sample_time != (ctx->last_sample_time + (double)ctx->last_frames)) {
-      ts_jump = 1;
-      if (ctx->stats) adsp_stat_inc(&ctx->stats->ts_discontinuities);
-    }
-    ctx->last_sample_time = ts->sample_time; ctx->last_frames = frames; ctx->ts_baseline_valid = 1u;
-  } else {
-    ctx->ts_baseline_valid = 0u;
-  }
+  int64_t ts_ok = ts ? (int64_t)(ts->flags & ADSP_CA_TS_SAMPLE_TIME_VALID) : 0;
+  int ts_jump = (int)adsp_s_sh_ca_ts_step(&ctx->last_sample_time, &ctx->last_frames, &ctx->ts_baseline_valid, ts_ok,
+                                              ts_ok ? ts->sample_time : 0.0, (int64_t)frames);
+  if (ts_jump && ctx->stats) adsp_stat_inc(&ctx->stats->ts_discontinuities);
   if (val_err != ADSP_CA_OK) {
     if (ctx->stats) adsp_stat_inc(oversized ? &ctx->stats->callbacks_oversized : &ctx->stats->callbacks_bad_buffers);
     if (!oversized) ca_zero_valid(io_data, frames, ctx->speaker_chans);

@@ -1139,7 +1139,7 @@
                (_ (write-file src (unit-c-source hdr au-tbl)))
                (obj (sh/path-join wd (cat "adsp_leaf_" htgt ".o")))
                (plg-obj (sh/path-join wd (cat "adsp_plugin_leaf_" htgt ".o")))
-               (r-plg (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" htgt
+               (r-plg (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" htgt
                                          "--file" (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
                                          "--out-obj" plg-obj) ""))
                (cfiles (list src
