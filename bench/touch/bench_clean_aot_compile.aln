@@ -1914,6 +1914,7 @@
           (core-o (cat work-dir "/am_core_leaf_s_ios_arm64.o"))
           (aot-o (cat work-dir "/am_core_aot_leaf_s_ios_arm64.o"))
           (rl-o (cat work-dir "/am_core_reload_leaf_s_ios_arm64.o"))
+          (an-o (cat work-dir "/am_anim_leaf_s_ios_arm64.o"))
           (uk-o (cat work-dir "/am_uikit_leaf_s_ios_arm64.o")))
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o)
@@ -1930,12 +1931,15 @@
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)
                  "alien-s am_core_reload_leaf_s ios arm64")
+      (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                       "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" an-o)
+                 "alien-s am_anim_leaf_s ios arm64")
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
         d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
-        (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o uk-o core-o aot-o rl-o))
+        (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o uk-o core-o aot-o an-o rl-o))
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
         d-rel "c_" (len (core-ios-uikit-aot-srcs))
-        (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o uk-o core-o aot-o)))
+        (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o uk-o core-o aot-o an-o)))
     0))
 
 ;; Common iOS UIKit link frameworks.
@@ -1966,8 +1970,9 @@
          (aot-o (cat d "/am_core_aot_leaf_s.o"))
          (rl-o (cat d "/am_core_reload_leaf_s.o"))
          (uk-o (cat d "/am_uikit_leaf_s.o"))
-         (dbg-leaf-objs (list leaf-o uk-o core-o aot-o rl-o))
-         (rel-leaf-objs (list leaf-o uk-o core-o aot-o))
+         (an-o (cat d "/am_anim_leaf_s.o"))
+         (dbg-leaf-objs (list leaf-o uk-o core-o aot-o an-o rl-o))
+         (rel-leaf-objs (list leaf-o uk-o core-o aot-o an-o))
          (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
          (uk-cmd (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-apple-ios" "--minos"
@@ -1978,6 +1983,8 @@
                         "-O2" "--verify-ir" "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o))
          (rl-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
+         (an-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                       "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" an-o))
          (c-file (cat d "/fs_app.c"))
          (b-arm-o1 (cat d "/fs_arm_o1"))
          (b-arm-os (cat d "/fs_arm_os"))
@@ -1985,21 +1992,21 @@
          (b-c-o2 (cat d "/fs_c_o2"))
          (arm (list emit-arm64 src ios-o "app" "ios" "wave3"))
          (c11 (list emit-aot src c-file "app"))
-         (st-arm-o1 (measure-steps (list ios-o leaf-o uk-o core-o aot-o rl-o b-arm-o1)
-                      (list arm leaf-cmd uk-cmd core-cmd aot-cmd rl-cmd
+         (st-arm-o1 (measure-steps (list ios-o leaf-o uk-o core-o aot-o an-o rl-o b-arm-o1)
+                      (list arm leaf-cmd uk-cmd core-cmd aot-cmd an-cmd rl-cmd
                             (ios-full-link "-O1" ios-o main-m b-arm-o1 nil dbg-leaf-objs))
                       b-arm-o1 warm reps (cat id " full arm64 -O1")))
-         (st-arm-os (measure-macho-release (list ios-o leaf-o uk-o core-o aot-o b-arm-os)
-                      (list arm leaf-cmd uk-cmd core-cmd aot-cmd
+         (st-arm-os (measure-macho-release (list ios-o leaf-o uk-o core-o aot-o an-o b-arm-os)
+                      (list arm leaf-cmd uk-cmd core-cmd aot-cmd an-cmd
                             (ios-full-link "-Os" ios-o main-m b-arm-os t rel-leaf-objs))
                       b-arm-os warm reps (cat id " full arm64 -Os")))
          (tx-arm-os (macho-text-bytes b-arm-os (cat id " full arm64 -Os")))
-         (st-c-o0 (measure-steps (list c-file leaf-o uk-o core-o aot-o rl-o b-c-o0)
-                    (list c11 leaf-cmd uk-cmd core-cmd aot-cmd rl-cmd
+         (st-c-o0 (measure-steps (list c-file leaf-o uk-o core-o aot-o an-o rl-o b-c-o0)
+                    (list c11 leaf-cmd uk-cmd core-cmd aot-cmd an-cmd rl-cmd
                           (ios-full-link "-O0" c-file main-m b-c-o0 nil dbg-leaf-objs))
                     b-c-o0 warm reps (cat id " full C11 -O0")))
-         (st-c-o2 (measure-macho-release (list c-file leaf-o uk-o core-o aot-o b-c-o2)
-                    (list c11 leaf-cmd uk-cmd core-cmd aot-cmd
+         (st-c-o2 (measure-macho-release (list c-file leaf-o uk-o core-o aot-o an-o b-c-o2)
+                    (list c11 leaf-cmd uk-cmd core-cmd aot-cmd an-cmd
                           (ios-full-link "-O2" c-file main-m b-c-o2 t rel-leaf-objs))
                     b-c-o2 warm reps (cat id " full C11 -O2")))
          (tx-c-o2 (macho-text-bytes b-c-o2 (cat id " full c11 -O2"))))
