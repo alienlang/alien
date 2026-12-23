@@ -1,6 +1,6 @@
 crypto_hash
-http1
-http1_lex
+http.http1
+http.http1_lex
 os.access
 os.net_abi
 os.net_access

@@ -5,7 +5,7 @@
 ;;; 45+ HTTP Request Smuggling and CRLF injection vectors, chunked codec round-trips with extensions
 ;;; and trailers, structured header helpers, and non-raising resource caps.
 
-(import http1 :as http)
+(import http.http1 :as http)
 (import result :as res)
 (import net_test_helpers :as th)
 

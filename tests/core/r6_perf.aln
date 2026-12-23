@@ -6,7 +6,7 @@
 (import json :as j)
 (import jtools.jsonrpc :as rpc)
 (import sjson :as sj)
-(import sse :as sse)
+(import http.sse :as sse)
 (import str :as s)
 (import testkit :as tk)
 
