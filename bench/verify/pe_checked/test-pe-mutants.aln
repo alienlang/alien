@@ -991,22 +991,61 @@
     ((equal (car args) flag) t)
     (t (has-flag? (cdr args) flag))))
 
-;; Build AlienPrelude.olean + unmutated PeCheckedExtracted.olean and verify PeCheckedProof.lean passes.
+;; Lowercase ASCII uppercase letters [A-Z] in O(n) via affine !strbuf.
+(def- ascii-lower-loop ((text str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte text i)))
+      (ascii-lower-loop text (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+(def- ascii-lower ((text str)) -> str
+  (ascii-lower-loop text 0 (len text) (strbuf-new (len text))))
+
+;; True when positive-control Lean output contains sorry or warning diagnostics.
+(def- ctrl-has-sorry-or-warn? ((out str)) -> bool
+  (let ((lo (ascii-lower out)))
+    (or (s/contains lo "declaration uses") (s/contains lo "uses `sorry`")
+        (s/contains lo "uses 'sorry'") (s/contains lo "sorryax")
+        (s/starts-with lo "warning:") (s/contains lo "\nwarning:")
+        (s/starts-with lo "warning(") (s/contains lo "\nwarning(")
+        (s/contains lo ": warning:") (s/contains lo ": warning("))))
+
+;; Compile shared Lean support modules (AlienPrelude, AlienTypedPrelude, AlienSimp) in dependency order into base-dir.
+(def- compile-prelude-mods ((lean-bin str) (pdir str) (base-dir str) (mods (list (pair str str)))) -> (values bool str) (!fs-ro !exec !try)
+  (if (null mods)
+    (values t "")
+    (let* ((nm (car (car mods)))
+           (src (cdr (car mods)))
+           (r (sh/exec-timeout 180 (list (cons "LEAN_PATH" base-dir))
+                (list lean-bin "-R" pdir "-DwarningAsError=true"
+                      "-o" (sh/path-join base-dir (cat nm ".olean")) src) "")))
+      (if (and (fx= (at r 0) 0)
+               (not (or (ctrl-has-sorry-or-warn? (at r 1)) (ctrl-has-sorry-or-warn? (at r 2)))))
+        (compile-prelude-mods lean-bin pdir base-dir (cdr mods))
+        (values nil (cat "positive control " nm " failed (rc=" (str (at r 0)) "): " (at r 1) "\n" (at r 2)))))))
+
+;; Build AlienPrelude/AlienTypedPrelude/AlienSimp + unmutated PeCheckedExtracted.olean and verify PeCheckedProof.lean passes.
 (def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "PeCheckedExtracted.olean")
-                                  "bench/verify/pe_checked/PeCheckedExtracted.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r1)))
-    (if (fx= (at r2 0) 0)
-      (progn (print "[PASS] positive control: unmutated PeCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+  (let* ((pdir "bench/verify")
+         (ext-file "bench/verify/pe_checked/PeCheckedExtracted.lean")
+         (pmods (list (cons "AlienPrelude" (sh/path-join pdir "AlienPrelude.lean"))
+                      (cons "AlienTypedPrelude" (sh/path-join pdir "AlienTypedPrelude.lean"))
+                      (cons "AlienSimp" (sh/path-join pdir "AlienSimp.lean")))))
+    (bind ((pok bool) (perr str)) (compile-prelude-mods lean-bin pdir base-dir pmods)
+      (if (not pok)
+        (progn (print-err (cat "[FAIL] " perr)) nil)
+        (let* ((r1 (sh/exec-timeout 180 (list (cons "LEAN_PATH" base-dir))
+                     (list lean-bin "-DwarningAsError=true"
+                           "-o" (sh/path-join base-dir "PeCheckedExtracted.olean") ext-file) ""))
+               (r2 (if (and (fx= (at r1 0) 0)
+                            (not (or (ctrl-has-sorry-or-warn? (at r1 1)) (ctrl-has-sorry-or-warn? (at r1 2)))))
+                     (sh/exec-timeout 240 (list (cons "LEAN_PATH" base-dir))
+                       (list lean-bin "-DwarningAsError=true" proof-file) "")
+                     r1)))
+          (if (and (fx= (at r2 0) 0)
+                   (not (or (ctrl-has-sorry-or-warn? (at r2 1)) (ctrl-has-sorry-or-warn? (at r2 2)))))
+            (progn (print "[PASS] positive control: unmutated PeCheckedProof.lean compiles cleanly") t)
+            (progn (print-err (cat "[FAIL] positive control failed (rc=" (str (at r2 0)) "): " (at r2 1) "\n" (at r2 2))) nil)))))))
 
 ;; Prepare one mutant scratch workspace (copy lib/pe_checked.aln, inject unique fault).
 (def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
