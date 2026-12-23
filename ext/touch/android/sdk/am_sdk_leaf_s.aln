@@ -403,6 +403,44 @@
           (ptr-put-i64! out 4 bc)
           (return 3))))))
 
+;; Scalar text writes: b40 valid, bits 32..39 typography op 12..15 or input type (16) / IME (17),
+;; low word Android int payload. Only input type inherits the current multiline bit. Unknown IDs return zero.
+(def am_sdk_s_text_prop_plan ((prop_id i64) (val i64) (input i64)) -> i64
+  (let ((action i64 0)
+        (payload i64 0))
+    (cond
+      ((= prop_id 2)
+       (set! action 12)
+       (set! payload (call-leaf am_sdk_s_color_math_op 0 val 0)))
+      ((= prop_id 4)
+       (set! action 13)
+       (set! payload (call-leaf am_sdk_s_color_math_op 7 val 0)))
+      ((= prop_id 14)
+       (set! action 14)
+       (set! payload (call-leaf am_sdk_s_color_math_op 8 val 0)))
+      ((= prop_id 15)
+       (set! action 15)
+       (set! payload (call-leaf am_sdk_s_color_math_op 9 val 0)))
+      ((= prop_id 30)
+       (set! action 16)
+       (set! payload
+         (cond
+           ((= val 1) 33)
+           ((= val 2) 2)
+           ((= val 4) 129)
+           (t (bit-or 1 (bit-and input 131072))))))
+      ((= prop_id 31)
+       (set! action 17)
+       (set! payload
+         (cond
+           ((= val 1) 6)
+           ((= val 2) 5)
+           ((= val 3) 3)
+           ((= val 4) 4)
+           (t 0))))
+      (t (return 0)))
+    (return (bit-or (shl (+ 256 action) 32) (bit-and payload 4294967295)))))
+
 ;; Decode and update NodeRecord state for setPropInt (prop_id > 0) and unsetProp (prop_id < 0).
 ;; extra carries q4ToPx(val) / floatToRawIntBits(rPx) / currentInputType as needed.
 ;; Returns action bitmask: b0=markBgDirty, b1=syncRootTheme(out[1]=dark), b2=applyTransform,
@@ -537,15 +575,8 @@
     (if (= prop_id 27) (progn (ptr-put-i64! st 22 val) (return 0)))
     (if (= prop_id 28) (progn (ptr-put-i64! st 23 val) (return 0)))
     (if (= prop_id 29) (progn (ptr-put-i64! st 27 val) (return 0)))
-    (if (= prop_id 30)
-      (let* ((multi i64 (bit-and extra 131072))
-             (it i64 (if (= val 1) 33 (if (= val 2) 2 (if (= val 4) 129 (bit-or 1 multi))))))
-        (ptr-put-i64! out 0 it)
-        (return 0)))
-    (if (= prop_id 31)
-      (let ((ime i64 (if (= val 1) 6 (if (= val 2) 5 (if (= val 3) 3 (if (= val 4) 4 0))))))
-        (ptr-put-i64! out 0 ime)
-        (return 0)))
+    (if (or (= prop_id 30) (= prop_id 31))
+      (ptr-put-i64! out 0 (bit-and (call-leaf am_sdk_s_text_prop_plan prop_id val extra) 4294967295)))
     (return 0)))
 
 ;; Exact IEEE-754 float32 multiply (round-to-nearest-even) for non-negative finite easing operands
@@ -1268,7 +1299,7 @@
 ;; 3=chromeBorderPx(a0 quarter-dp) `max(1, (int) round(q * (double) d))`, 4=chromeRadiusBits(a0 dp) `bits(a0 * d)`,
 ;; 5=assetBucketPx(a0=wQ4, a1=hQ4), 6=scrollVelQ4(a0=dyPx, a1=dtNs), 7=refreshDensityBits(a0=densityDpi,
 ;; a1=dmDensityBits, d=current), 8=scrollPhysPx(a0=logicalYQ4, a1=windowBaseYQ4) `q4ToPx(clampQ4Long(max(0,
-;; a0 - a1)))` with a saturating difference (the replaced Java `long` subtraction wrapped on overflow).
+;; a0 - a1)))` with a saturating difference. Op 9 uses a0=property, a1=value and db=current input type.
 (def am_sdk_s_scalar_plan ((op i64) (a0 i64) (a1 i64) (db i64)) -> i64
   (if (= op 0)
     (let ((v f32 (f32* (f32* (i64->f32 a0) 0.0625) (bits->f32 db))))
@@ -1311,6 +1342,7 @@
         (t (let ((d i64 (- a0 a1))) (if (< d 536870911) (set! dq d)))))
       (let ((v f32 (f32* (f32* (i64->f32 (if (< dq 0) 0 dq)) 0.0625) (bits->f32 db))))
         (return (call-leaf am_sdk_s_f32_round (f32->bits v))))))
+  (if (= op 9) (return (call-leaf am_sdk_s_text_prop_plan a0 a1 db)))
   (return 0))
 
 ;; stateOp 4: extra's high word 1 selects style dispatch with raw density bits below. Untagged signed int extras
