@@ -35,6 +35,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import (
+    bytes_to_unicode as _bytes_to_unicode,
+    st_save as st_write,
+    write_compact_json,
+)
+
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
 try:
@@ -48,7 +55,6 @@ except AttributeError:
 
 _ST_DT = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "I32": torch.int32,
           "I64": torch.int64}
-_ST_NAME = {v: k for k, v in _ST_DT.items()}
 
 
 def st_read(path, device="cpu", want=None):
@@ -69,23 +75,6 @@ def st_read(path, device="cpu", want=None):
     return out
 
 
-def st_write(path, tensors):
-    hdr, blobs, off = {}, [], 0
-    for k, t in tensors.items():
-        t = t.detach().contiguous().cpu()
-        raw = t.view(torch.uint8).numpy().tobytes() if t.dtype == torch.bfloat16 else t.numpy().tobytes()
-        hdr[k] = {"dtype": _ST_NAME[t.dtype], "shape": list(t.shape), "data_offsets": [off, off + len(raw)]}
-        blobs.append(raw)
-        off += len(raw)
-    h = json.dumps(hdr).encode()
-    h += b" " * ((8 - len(h) % 8) % 8)
-    with open(path, "wb") as f:
-        f.write(struct.pack("<Q", len(h)))
-        f.write(h)
-        for b in blobs:
-            f.write(b)
-
-
 def write_wav(path, pcm, sr=24000):
     x = np.clip(np.asarray(pcm, dtype=np.float64), -1.0, 1.0)
     s16 = np.round(x * 32767.0).astype("<i2")
@@ -99,19 +88,6 @@ def write_wav(path, pcm, sr=24000):
 # ---------------------------------------------------------------------------
 # Qwen2 byte-level BPE (vocab.json + merges.txt)
 # ---------------------------------------------------------------------------
-
-
-def _bytes_to_unicode():
-    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("\xa1"), ord("\xac") + 1)) + \
-        list(range(ord("\xae"), ord("\xff") + 1))
-    cs = bs[:]
-    n = 0
-    for b in range(256):
-        if b not in bs:
-            bs.append(b)
-            cs.append(256 + n)
-            n += 1
-    return dict(zip(bs, [chr(c) for c in cs]))
 
 
 class Qwen2Tokenizer:
@@ -610,7 +586,7 @@ def cmd_synth(a):
         meta.append(dict(speaker=spk, text=text, ids=ids, n_frames=len(frames), prefill=P,
                          audio_s=len(pcm) / 24000.0, gen_s=t1 - t0, dec_s=t2 - t1, wav=str(p)))
         print(json.dumps(meta[-1]))
-    (out / "pt_synth_meta.json").write_text(json.dumps(meta, indent=1))
+    write_compact_json(out / "pt_synth_meta.json", meta)
 
 
 def cmd_dump(a):
@@ -813,7 +789,7 @@ def cmd_bench(a):
                  peak_vram_gib=torch.cuda.max_memory_allocated() / 2 ** 30, all_e2e_ms=tot, all_ttfa_ms=ttfa)
         res[name] = r
         print(name, json.dumps(r), flush=True)
-    Path(a.out_json or "pt_tts_bench.json").write_text(json.dumps(res, indent=1))
+    write_compact_json(Path(a.out_json or "pt_tts_bench.json"), res)
 
 
 def _cos(a, b):
@@ -868,7 +844,7 @@ def cmd_check(a):
     r["pass"] = ok
     print("PARITY " + json.dumps(r))
     if a.out_json:
-        Path(a.out_json).write_text(json.dumps(r, indent=1))
+        write_compact_json(Path(a.out_json), r)
     if a.pt_wav_out:
         write_wav(a.pt_wav_out, wv.cpu().numpy())
     if not ok:  # return normally on success (some launchers map any SystemExit, even 0, to status 1)
@@ -936,7 +912,7 @@ def cmd_wer(a):
     res = dict(utterances=rows, wer=tot_err / max(1, tot_n))
     print("WER " + json.dumps(res))
     if a.out_json:
-        Path(a.out_json).write_text(json.dumps(res, indent=1))
+        write_compact_json(Path(a.out_json), res)
 
 
 def _read_wav(path):

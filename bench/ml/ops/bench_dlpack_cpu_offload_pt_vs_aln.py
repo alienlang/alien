@@ -23,18 +23,21 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import json
 import os
 import re
 import statistics
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.dlpack as dlpack
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import format_compact_json, write_compact_json
 
 RT_FFI_F32 = 0
 RT_FFI_I32 = 2
@@ -623,11 +626,9 @@ def main() -> int:
     finally:
         rt.destroy()
 
-    print(json.dumps(res, indent=2))
+    print(format_compact_json(res), end="")
     if args.out_json:
-        with open(args.out_json, "w", encoding="utf-8") as f:
-            json.dump(res, f, indent=2)
-            f.write("\n")
+        write_compact_json(args.out_json, res)
     return 0
 
 

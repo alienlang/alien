@@ -1,11 +1,11 @@
 ;;; bench/ml/recsys/bench_a100_gbdt_multitask.aln -- Reproducible A100 benchmark for ml.cuda_gbdt_multitask (m38)
 ;;; (Multi-Task Vector-Leaf GPU GBDT: 1-Graph Joint Multi-Task Training + Single-Traversal Multi-Task Inference).
 
-(import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.cuda_gbdt_oblivious :as go)
 (import ml.cuda_gbdt_multitask :as mt)
+(import bench_ml_recsys_common :as bmc)
 
 (def- unwrap ((who str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat who ": " (format-sexp r)))))
@@ -14,17 +14,6 @@
   (cond ((null args) defv)
         ((and (equal (car args) key) (not (null (cdr args)))) (cadr args))
         (t (arg-get (cdr args) key defv))))
-
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0) (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err) ra
-          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
 
 (def- run-iters! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (i i64) (n i64)) -> (list i64) (!io !net !try)
   (if (fx>= i n) prev (run-iters! sess pid in-hs (unwrap "prun" (rt/rt-plan-run sess pid in-hs prev)) (fx+ i 1) n)))
@@ -42,7 +31,7 @@
          (h-cm (unwrap "cm" (rt/rt-upload-i32 sess (i32-vec-make nf 1))))
          (refs (put (put (put (put (put (put (map) "x_bin" "p:0") "f_raw" "p:1") "y" "p:2") "row_w" "p:3") "task_w" "p:4") "col_mask" "p:5"))
          (hp (unwrap "cp" (mt/mtgbdt-tree-train-plan-compile!
-                            (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                            (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
                             (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
                             cfg refs 6)))
          (pid (mt/mtgbdthandle-pid hp))
@@ -72,7 +61,7 @@
          (h-bs (unwrap "bs" (rt/rt-fill sess 'f32 nt 0.0)))
          (irefs (put (put (put (put (put (map) "x_bin" "p:0") "tree_feats" "p:1") "tree_bins" "p:2") "leaf_vals" "p:3") "base" "p:4"))
          (hi (unwrap "ci" (mt/mtgbdt-infer-plan-compile!
-                            (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                            (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
                             (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
                             nr nf ntrees d nt irefs 5)))
          (pid (mt/mtgbdthandle-pid hi))

@@ -1,0 +1,25 @@
+;;; bench/ml/recsys/bench_ml_recsys_common.aln -- Shared helpers for bench/ml/recsys/*.aln benchmark entry files.
+;;; Usage: (import bench_ml_recsys_common :as bmc), compiled with --lib-dir lib.
+;;; Alien resolves imports only from the entry file's directory plus --lib-dir, so each bench/ml subdirectory
+;;; with shared helpers keeps one sibling bench_ml_<dir>_common.aln (bench/ml/bench_ml_common.aln is the root).
+
+(module bench_ml_recsys_common
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (export load-ptx!)
+
+  ;; Loads or reuses PTX module `nm` in sess via BLOB_ALLOC + KERNEL_LOAD; returns (ok . kernel-id) or the RPC error.
+  (def load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((kl (rt/rt-kernel-list sess))
+           (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+      (if (fx> dhit 0)
+        (cons 'ok dhit)
+        (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+          (if (eq (car ra) 'err)
+            ra
+            (let* ((sra (str (cdr ra)))
+                   (sp (s/index-of sra " "))
+                   (bid (sub sra 0 sp))
+                   (path (sub sra (fx+ sp 1) (len sra)))
+                   (_w (write-file path ptx)))
+              (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload"))))))))

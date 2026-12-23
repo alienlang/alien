@@ -30,18 +30,11 @@
 (import sjson :as sj)
 (import ml.runtime :as rt)
 (import ml.llama3_70b_tp4 :as l3)
+(import bench_ml_w6_common :as bmc)
 
 ;; Unwraps an (ok . v) reply or raises with the phase name.
 (def- must ((what str) (answer (pair sym any))) -> any
   (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
-
-;; Value after `flag`, or `default`.
-(def- option ((args (list str)) (flag str) (default str)) -> str
-  (cond
-    ((null args) default)
-    ((equal (car args) flag)
-     (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
-    (t (option (cdr args) flag default))))
 
 ;; Strict integer in [lo, hi].
 (def- number ((text str) (lo i64) (hi i64)) -> i64
@@ -89,7 +82,7 @@
 
 ;; W7 R2: true with --pp 1 (the --pf R twin is the pipeline-parallel prefill twin instead of the share twin).
 (def- pp-mode () -> bool !io
-  (equal (option (cdr (sys-argv)) "--pp" "0") "1"))
+  (equal (bmc/option (cdr (sys-argv)) "--pp" "0") "1"))
 
 ;; Chunked prefill on the parked twin: the share twin's spec chunks, or (--pp 1) one LLAMA3_PP_FILL through the layer
 ;; pipeline plus its KV hand-off (rank 0 prints L70_PP ctx pipeline_us handoff_us). Returns the first token.
@@ -143,7 +136,7 @@
 
 ;; INIT options of every engine: "am=local" with --am local, else the defaults.
 (def- am-opts () -> str !io
-  (if (equal (option (cdr (sys-argv)) "--am" "full") "local") "am=local" ""))
+  (if (equal (bmc/option (cdr (sys-argv)) "--am" "full") "local") "am=local" ""))
 
 ;; Joins two INIT option lists (either may be empty).
 (def- join-opts ((a str) (b str)) -> str
@@ -154,7 +147,7 @@
 ;; +31% and B = 64 +43%).
 (def- batch-opts ((b i64) (w i64)) -> str !io
   (join-opts (am-opts)
-             (if (and (equal (option (cdr (sys-argv)) "--mb" "1") "2") (fx= (fxmod b 2) 0)
+             (if (and (equal (bmc/option (cdr (sys-argv)) "--mb" "1") "2") (fx= (fxmod b 2) 0)
                       (or (fx>= b 16) (and (fx>= b 8) (fx>= w 8))))
                "mb=2"
                "")))
@@ -313,35 +306,26 @@
 
 ;; One rank: starts its daemon, joins the NCCL group, runs the requested mode.
 (def- rank-main ((args (list str)) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((rt-bin (option args "--rt" "build/alien-ml-rt"))
-         (mode (option args "--mode" "bench"))
-         (weights (option args "--weights" "fixture"))
+  (let* ((rt-bin (bmc/option args "--rt" "build/alien-ml-rt"))
+         (mode (bmc/option args "--mode" "bench"))
+         (weights (bmc/option args "--weights" "fixture"))
          (sess (must "start CUDA rank" (rt/rt-start-device rt-bin "cuda" rank)))
          (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port
                                                 (cat "w6-l70-" (str port)) 600000)))
          (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
-         (pf (number (option args "--pf" "0") 0 64))
+         (pf (number (bmc/option args "--pf" "0") 0 64))
          (rc (cond
                ((equal mode "gen")
-                (gen-rank! sess pg rank weights (option args "--spec" "") (option args "--out" "/tmp/w6_l70_gen.json")
-                           (option args "--dir" "/tmp") pf))
+                (gen-rank! sess pg rank weights (bmc/option args "--spec" "") (bmc/option args "--out" "/tmp/w6_l70_gen.json")
+                           (bmc/option args "--dir" "/tmp") pf))
                ((equal mode "prefill")
-                (prefill-rank! sess pg rank weights (int-list (option args "--contexts" "512,2048") 1 32000) pf))
-               (t (bench-rank! sess pg rank world weights (int-list (option args "--batches" "1,4,16") 1 64)
-                            (int-list (option args "--contexts" "512,2048") 0 32760)
-                            (number (option args "--steps" "20") 1 128) (number (option args "--warmup" "5") 1 128)
-                            (number (option args "--kv-gib" "60") 1 75))))))
+                (prefill-rank! sess pg rank weights (int-list (bmc/option args "--contexts" "512,2048") 1 32000) pf))
+               (t (bench-rank! sess pg rank world weights (int-list (bmc/option args "--batches" "1,4,16") 1 64)
+                            (int-list (bmc/option args "--contexts" "512,2048") 0 32760)
+                            (number (bmc/option args "--steps" "20") 1 128) (number (bmc/option args "--warmup" "5") 1 128)
+                            (number (bmc/option args "--kv-gib" "60") 1 75))))))
     (must "destroy" (rt/rt-dist-destroy sess pg))
     (if (fx= (must "stop" (rt/rt-stop sess)) 0) rc (error "daemon shutdown failed"))))
-
-;; Spawns `world` rank processes.
-(def- spawn! ((exe str) (args (list str)) (world i64) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) !exec
-  (if (fx= rank world)
-    (reverse out)
-    (spawn! exe args world port dir (fx+ rank 1)
-            (cons (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--dir" dir)
-                                      args))
-                  out))))
 
 ;; Relays a worker's output and returns its exit status.
 (def- relay! ((p i64)) -> i64 (!io !exec)
@@ -364,10 +348,10 @@
 (def- coordinator ((args (list str)) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (sh/with-temp-dir "w6-l70"
     (lambda (dir)
-      (let ((ps (spawn! (car (sys-argv)) args world port dir 0 nil)))
+      (let ((ps (bmc/spawn! (car (sys-argv)) args world port dir 0 nil)))
         (print "LLAMA3_TP8_COLUMNS rank batch context steps wall_us gpu_us comm_us peak_bytes oneshot_colls oneshot_req twoshot_bytes")
         (if (not (collect! ps nil)) (error "a CUDA rank failed") nil)
-        (if (equal (option args "--mode" "bench") "gen")
+        (if (equal (bmc/option args "--mode" "bench") "gen")
           (if (consensus dir 1 world)
             (print (cat "W6_L70_CONSENSUS PASS ranks=" (str world) " (sampled IDs bit-identical)"))
             (error "W6_L70_CONSENSUS FAIL: ranks sampled different IDs"))
@@ -378,9 +362,9 @@
 ;; Entry: coordinator without --rank, else one rank.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (world (number (option args "--world" "8") 2 8))
-         (rank (number (option args "--rank" "-1") -1 7))
-         (port (number (option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
+         (world (number (bmc/option args "--world" "8") 2 8))
+         (rank (number (bmc/option args "--rank" "-1") -1 7))
+         (port (number (bmc/option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
     (if (fx>= rank 0)
       (rank-main args rank world port)
       (coordinator args world port))))

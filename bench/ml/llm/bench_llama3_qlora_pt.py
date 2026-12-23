@@ -94,7 +94,7 @@ class RealProj(nn.Module):
         n, k = w_bf16.shape
         self.mode = mode
         if mode == "w4":
-            packed, scales = quant_w4_sym_gpu(w_bf16)
+            packed, scales = quant_w4_sym_gpu(w_bf16, group=GROUP)
             self.register_buffer("packed", packed)
             self.register_buffer("scales", scales)
             self.shifts = shifts
@@ -142,13 +142,13 @@ class RealBlock(nn.Module):
             setattr(self, sub.replace(".", "_"), RealProj(w, mode, shifts, a0, b0))
 
     def forward(self, x, cos, sin):
-        z1 = rms_norm(x, self.attn_norm)
+        z1 = rms_norm(x, self.attn_norm, eps=EPS)
         q = apply_rope(self.self_attn_q_proj(z1).unflatten(-1, (self.heads, self.dh)).transpose(1, 2), cos, sin)
         k = apply_rope(self.self_attn_k_proj(z1).unflatten(-1, (self.kv_heads, self.dh)).transpose(1, 2), cos, sin)
         v = self.self_attn_v_proj(z1).unflatten(-1, (self.kv_heads, self.dh)).transpose(1, 2)
         attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
         x = x + self.self_attn_o_proj(attn.transpose(1, 2).flatten(2))
-        z2 = rms_norm(x, self.ffn_norm)
+        z2 = rms_norm(x, self.ffn_norm, eps=EPS)
         act = (F.silu(self.mlp_gate_proj(z2).float()) * self.mlp_up_proj(z2).float()).to(z2.dtype)
         return x + self.mlp_down_proj(act)
 
@@ -175,7 +175,7 @@ class RealLlama8B(nn.Module):
         x = F.embedding(tokens, self.embed)
         for blk in self.layers:
             x = checkpoint(blk, x, cos, sin, use_reentrant=False, preserve_rng_state=False)
-        return F.linear(rms_norm(x, self.final_norm), self.lm_head)
+        return F.linear(rms_norm(x, self.final_norm, eps=EPS), self.lm_head)
 
 
 def prep_corpus(args):

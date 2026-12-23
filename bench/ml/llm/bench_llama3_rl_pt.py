@@ -137,7 +137,7 @@ class RealProj(nn.Module):
         n, k = w_bf16.shape
         self.mode = mode
         if mode == "w4":
-            packed, scales = quant_w4_sym_gpu(w_bf16)
+            packed, scales = quant_w4_sym_gpu(w_bf16, group=GROUP)
             self.register_buffer("packed", packed)
             self.register_buffer("scales", scales)
             self.shifts = shifts
@@ -178,18 +178,18 @@ class RealBlock(nn.Module):
             setattr(self, sub.replace(".", "_"), RealProj(ckpt.get(f"{pfx}.{sub}.weight"), mode, shifts))
 
     def forward(self, x, cos, sin, bypass_lora=False):
-        z1 = rms_norm(x, self.attn_norm)
+        z1 = rms_norm(x, self.attn_norm, eps=EPS)
         q = apply_rope(self.self_attn_q_proj(z1, bypass_lora).unflatten(-1, (self.heads, self.dh)).transpose(1, 2), cos, sin)
         k = apply_rope(self.self_attn_k_proj(z1, bypass_lora).unflatten(-1, (self.kv_heads, self.dh)).transpose(1, 2), cos, sin)
         v = self.self_attn_v_proj(z1, bypass_lora).unflatten(-1, (self.kv_heads, self.dh)).transpose(1, 2)
         attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
         x = x + self.self_attn_o_proj(attn.transpose(1, 2).flatten(2), bypass_lora)
-        z2 = rms_norm(x, self.ffn_norm)
+        z2 = rms_norm(x, self.ffn_norm, eps=EPS)
         act = (F.silu(self.mlp_gate_proj(z2, bypass_lora).float()) * self.mlp_up_proj(z2, bypass_lora).float()).to(z2.dtype)
         return x + self.mlp_down_proj(act, bypass_lora)
 
     def decode_step(self, x, cos_pos, sin_pos, kcache, vcache, pos):
-        z1 = rms_norm(x, self.attn_norm)
+        z1 = rms_norm(x, self.attn_norm, eps=EPS)
         q = apply_rope(self.self_attn_q_proj(z1).unflatten(-1, (self.heads, self.dh)).transpose(1, 2), cos_pos, sin_pos)
         k = apply_rope(self.self_attn_k_proj(z1).unflatten(-1, (self.kv_heads, self.dh)).transpose(1, 2), cos_pos, sin_pos)
         v = self.self_attn_v_proj(z1).unflatten(-1, (self.kv_heads, self.dh)).transpose(1, 2)
@@ -199,7 +199,7 @@ class RealBlock(nn.Module):
             q, kcache[:, :, : pos + 1, :], vcache[:, :, : pos + 1, :], is_causal=False, enable_gqa=True
         )
         x = x + self.self_attn_o_proj(attn.transpose(1, 2).flatten(2))
-        z2 = rms_norm(x, self.ffn_norm)
+        z2 = rms_norm(x, self.ffn_norm, eps=EPS)
         act = (F.silu(self.mlp_gate_proj(z2).float()) * self.mlp_up_proj(z2).float()).to(z2.dtype)
         return x + self.mlp_down_proj(act)
 
@@ -227,7 +227,7 @@ class RealLlama8B(nn.Module):
                 x = checkpoint(blk, x, cos, sin, False, use_reentrant=False)
             else:
                 x = blk(x, cos, sin, bypass_lora)
-        z = rms_norm(x, self.final_norm)
+        z = rms_norm(x, self.final_norm, eps=EPS)
         # Chunked LM head logprobs (chunk=1024 tokens) for fair low-VRAM comparison.
         b, s, d = z.shape
         zf = z.reshape(b * s, d)
@@ -258,7 +258,7 @@ class RealLlama8B(nn.Module):
         cos_p, sin_p = self.cos[:plen], self.sin[:plen]
         x = F.embedding(prompts, self.embed)
         for l, blk in enumerate(self.layers):
-            z1 = rms_norm(x, blk.attn_norm)
+            z1 = rms_norm(x, blk.attn_norm, eps=EPS)
             q = apply_rope(blk.self_attn_q_proj(z1).unflatten(-1, (blk.heads, dh)).transpose(1, 2), cos_p, sin_p)
             k = apply_rope(blk.self_attn_k_proj(z1).unflatten(-1, (hkv, dh)).transpose(1, 2), cos_p, sin_p)
             v = blk.self_attn_v_proj(z1).unflatten(-1, (hkv, dh)).transpose(1, 2)
@@ -266,13 +266,13 @@ class RealLlama8B(nn.Module):
             vcs[l][:, :, :plen, :] = v.repeat_interleave(g_size, dim=0)
             attn = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
             x = x + blk.self_attn_o_proj(attn.transpose(1, 2).flatten(2))
-            z2 = rms_norm(x, blk.ffn_norm)
+            z2 = rms_norm(x, blk.ffn_norm, eps=EPS)
             act = (F.silu(blk.mlp_gate_proj(z2).float()) * blk.mlp_up_proj(z2).float()).to(z2.dtype)
             x = x + blk.mlp_down_proj(act)
         x_cur = x[:, -1:, :].repeat_interleave(g_size, dim=0)
         gens = []
         for t in range(max_new):
-            logits = F.linear(rms_norm(x_cur[:, 0, :], self.final_norm), self.lm_head).float()
+            logits = F.linear(rms_norm(x_cur[:, 0, :], self.final_norm, eps=EPS), self.lm_head).float()
             if temp > 0:
                 probs = F.softmax(logits / temp, dim=-1)
                 sorted_p, sorted_i = torch.sort(probs, descending=True, dim=-1)

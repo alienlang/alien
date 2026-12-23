@@ -16,11 +16,16 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 import urllib.request
+from pathlib import Path
 import aiohttp
 import numpy as np
 from transformers import AutoTokenizer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 def wait_ready(port, proc, timeout_s=300):
     t0 = time.perf_counter()
@@ -184,8 +189,7 @@ async def main():
         rmt = await run_multiturn(url, mid, pmt, 16, 4, 96)
         rep["workloads"]["MultiTurn_4t_c16"] = rmt
         print(f"  [{args.engine:20s} MultiTurn_4t  ] out={rmt['out_tok_s']:6.1f} tok/s | TTFT p50={rmt['ttft_p50_ms']:6.1f} turn2+={rmt['turn2plus_ttft_p50_ms']:5.1f} ms | hit={rmt['cache_hit_pct']:5.1f}%")
-        with open(args.out, "w") as f:
-            json.dump(rep, f, indent=2)
+        write_compact_json(args.out, rep)
         print(f"Saved {args.out}")
     finally:
         try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)

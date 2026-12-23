@@ -8,11 +8,14 @@ same libcublasLt.so.13 library file, plus PyTorch-only BF16 and FP32 beta=1.0 re
 from __future__ import annotations
 
 import argparse
-import ctypes
-import json
 import os
 import subprocess
+import sys
+from pathlib import Path
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import format_compact_json
 
 
 SHAPES = [
@@ -117,7 +120,7 @@ def main():
             "bf16_vs_fp32_max_err": round(bf16_err, 4),
             "fp32_beta1_max_err": round(fp32_beta1_err, 6),
         }
-    print(json.dumps(out, indent=2))
+    print(format_compact_json(out), end="")
 
 
 if __name__ == "__main__":
