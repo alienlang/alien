@@ -1330,8 +1330,9 @@
                (nfn (xa-air-opt-rebuild-fn fn b2)))
           (if (xa-air-opt-loop-fn-ok-p nfn) (xa-air-opt-l-fn-core nfn) nil))))))
 
-;; Thread one unconditional `(jump (t args...))` past a constant-decided header compare in `t`.
-(def- xa-air-vsu-thread-const (fn (b i64) (nb i64) (blocks vec) bi vt)
+;; Thread one unconditional `(jump (t args...))` past a constant-decided header compare in `t`,
+;; reusing header/region cache `cc = (cons dm rm)` across rejected candidates in unchanged CFG.
+(def- xa-air-vsu-thread-const-go (fn (b i64) (nb i64) (blocks vec) bi vt cc)
   (if (fx>= b nb) nil
     (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk))
            (tas (if (and (not (null tm)) (null (xa-air-term-attrs tm)) (equal (str (xa-air-term-op tm)) "jump")) (xa-air-term-args tm) nil))
@@ -1344,28 +1345,48 @@
            (res (cond ((not (and (numberp iv0) (not (f64p iv0)))) nil)
                       ((equal op "l.lt") (if (< iv0 cl) 't 'f)) ((equal op "l.le") (if (<= iv0 cl) 't 'f))
                       ((equal op "l.gt") (if (> iv0 cl) 't 'f)) ((equal op "l.ge") (if (>= iv0 cl) 't 'f)) (t nil))))
-      (if (null res) (xa-air-vsu-thread-const fn (fx+ b 1) nb blocks bi vt)
+      (if (null res) (xa-air-vsu-thread-const-go fn (fx+ b 1) nb blocks bi vt cc)
         (let* ((ttas (nth 6 hc)) (arm (if (eq res 't) (nth 1 ttas) (nth 2 ttas)))
                (sm0 (xa-air-vsum-bind-map tps pargs (map)))
                (sm (if (and (nth 0 hc) (xa-air-l-fixnum-fits iv0)) (put sm0 (nth 2 hc) (xa-air-iop iv0)) sm0))
                (aid (if (xa-air-opt-loop-ref-p arm) (get bi (nth 1 arm)) -1))
                (ablk (if (and (numberp aid) (fx>= aid 0)) (vec-ref blocks aid) nil)) (atm (if (null ablk) nil (xa-air-blk-term ablk)))
                (atas (if (null atm) nil (xa-air-term-args atm)))
-               (ntm (cond
-                      ((and (not (null ablk)) (null (xa-air-blk-params ablk)) (fx= (vec-len (xa-air-blk-insts ablk)) 0)
-                            (not (null atm)) (null (xa-air-term-attrs atm)) (equal (str (xa-air-term-op atm)) "ret")
-                            (fx= (xa-list-len atas) 1) (xa-air-opt-licm-var-p (car atas)) (has sm (nth 1 (car atas))))
-                       (xa-air-mk-term "ret" (list (get sm (nth 1 (car atas)))) (xa-air-term-src tm) nil))
-                      ((xa-air-opt-loop-ref-p arm)
-                       (xa-air-mk-term "jump" (list (xa-air-bref (nth 1 arm) (xa-air-opt-subst-ops (nth 2 arm) sm nil))) (xa-air-term-src tm) nil))
-                      (t nil)))
+               (ret-p (and (not (null ablk)) (null (xa-air-blk-params ablk))
+                           (fx= (vec-len (xa-air-blk-insts ablk)) 0)
+                           (not (null atm)) (null (xa-air-term-attrs atm))
+                           (equal (str (xa-air-term-op atm)) "ret")
+                           (fx= (xa-list-len atas) 1) (xa-air-opt-licm-var-p (car atas))
+                           (has sm (nth 1 (car atas)))))
+               (step (cond
+                       (ret-p
+                        (cons (xa-air-mk-term "ret" (list (get sm (nth 1 (car atas))))
+                                (xa-air-term-src tm) nil)
+                              cc))
+                       ((not (null ablk))
+                        (let ((chk (xa-air-vsu-tc-arm-check
+                                     aid tid b blocks bi tblk tps arm sm cc)))
+                          (cons (if (car chk)
+                                  (xa-air-mk-term "jump"
+                                    (list (xa-air-bref (nth 1 arm)
+                                            (xa-air-rgp-sub-ops (nth 2 arm) sm nil)))
+                                    (xa-air-term-src tm) nil)
+                                  nil)
+                                (cdr chk))))
+                       (t (cons nil cc))))
+               (ntm (car step))
+               (cc1 (cdr step))
                (nfn (if (null ntm) nil
                       (xa-air-opt-rebuild-fn fn
                         (xa-air-list-to-vec (xa-air-opt-loop-blk-list blocks 0 nb
                           (put (map) b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) ntm (xa-air-blk-attrs blk)))
                           nil nil))))))
           (if (and (not (null nfn)) (xa-air-opt-loop-fn-ok-p nfn)) (xa-air-opt-l-fn-core nfn)
-            (xa-air-vsu-thread-const fn (fx+ b 1) nb blocks bi vt)))))))
+            (xa-air-vsu-thread-const-go fn (fx+ b 1) nb blocks bi vt cc1)))))))
+
+;; Thread one unconditional `(jump (t args...))` past a constant-decided header compare in `t`.
+(def- xa-air-vsu-thread-const (fn (b i64) (nb i64) (blocks vec) bi vt)
+  (xa-air-vsu-thread-const-go fn b nb blocks bi vt (cons (map) (map))))
 
 ;; True when `vn` (`(vec i32 4)`) is defined by `1..rem` `i8x16` `v.sdot` ops rooted at `v.broadcast (vec i32 4) 0`.
 (def- xa-air-vsu-sdot-zero-p (vn dm vt (rem i64) seen-sdot)
