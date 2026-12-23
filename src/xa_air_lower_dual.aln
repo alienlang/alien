@@ -2360,7 +2360,7 @@
   (cond
     ((or (null hps) (null pas)) nil)
     ((and (equal (car pas) (list 'var vname))
-          (let ((f (xa-air-opt-licm-facts-of (nth 0 (car hps)) valtbl)))
+          (let ((f (xa-air-val-facts (nth 0 (car hps)) valtbl)))
             (if (fx= off 3) (xa-air-opt-licm-pvec-kind-p f) (xa-air-opt-loop-kind-p f "string"))))
      t)
     (t (xa-air-opt-loop-pre-kind-p vname off (cdr hps) (cdr pas) valtbl))))

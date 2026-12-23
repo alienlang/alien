@@ -1563,7 +1563,7 @@
         (if (and (fx= (xa-list-len as) 3) (equal (nth 0 as) (xa-air-top "i64")) (equal (nth 2 as) (xa-air-iop 3)))
           (let ((v (xa-lvf-res (nth 1 as) phi-m 0)))
             (if (and (xa-air-opt-licm-var-p v) (xa-lvf-inv-p v lp fx hinv)
-                     (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of (nth 1 v) (vec-ref fx 2))))
+                     (xa-air-opt-licm-pvec-kind-p (xa-air-val-facts (nth 1 v) (vec-ref fx 2))))
               v nil))
           nil))
       nil)))
@@ -2268,7 +2268,9 @@
 ;; Map block-0 immutable packed-vec (`+3`) / string (`+6`) params to `(idx . off)` and block-0 length loads to `(idx . off)`.
 (def xa-air-pcb-ep-idx (ps (j i64) m)
   (if (null ps) m
-    (let* ((p (car ps)) (fs (xa-air-v-param-facts p)) (off (cond ((xa-air-opt-licm-pvec-kind-p fs) 3) ((xa-air-opt-licm-str-kind-p fs) 6) (t 0))))
+    (let* ((p (car ps)) (fs (xa-air-pval-facts p))
+           (off (cond ((xa-air-opt-licm-pvec-kind-p fs) 3)
+                      ((xa-air-opt-licm-str-kind-p fs) 6) (t 0))))
       (xa-air-pcb-ep-idx (cdr ps) (fx+ j 1) (if (fx> off 0) (put m (xa-air-v-param-name p) (cons j off)) m)))))
 (def xa-air-pcb-b0-lens ((iv vec) (i i64) (n i64) ep-m lm)
   (if (fx>= i n) lm

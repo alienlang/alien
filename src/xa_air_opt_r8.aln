@@ -173,14 +173,22 @@
     (t (xa-air-r22-facts-i32len (cdr fs) has-k n))))
 ;; Find `(kind i32-vec) (len-is N)` in parameter list `ps` for `base`, else -1.
 (def- xa-air-r22-param-i32len (ps (base str)) -> i64
-  (cond ((null ps) -1) ((equal (xa-air-v-param-name (car ps)) base) (xa-air-r22-facts-i32len (xa-air-v-param-facts (car ps)) nil -1))
+  (cond ((null ps) -1)
+        ((equal (xa-air-v-param-name (car ps)) base)
+         (xa-air-r22-facts-i32len (xa-air-pval-facts (car ps)) nil -1))
         (t (xa-air-r22-param-i32len (cdr ps) base))))
 ;; Proven `i32-vec` length of `base` dominating block `b1`, or -1.
 (def- xa-air-r22-i32v-len (fn (blks vec) (base str) (b1 i64) vt def-m idom (nb i64)) -> i64
-  (let ((pl (xa-air-r22-param-i32len (xa-air-fn-params fn) base))) (if (fx> pl 0) pl (let* ((ve (get vt base)) (db (if (null ve) -1 (nth 3 ve))))
-        (if (or (not (numberp db)) (fx< db 0) (not (or (fx= db b1) (xa-air-r1-dom-p db b1 idom nb)))) -1
-          (let ((bpl (xa-air-r22-param-i32len (xa-air-blk-params (vec-ref blks db)) base))) (if (fx> bpl 0) bpl
-              (let ((ins (get def-m base))) (if (null ins) -1 (xa-air-r22-facts-i32len (xa-air-inst-facts ins) nil -1))))))))))
+  (let ((pl (xa-air-r22-param-i32len (xa-air-fn-params fn) base)))
+    (if (fx> pl 0) pl
+      (let* ((ve (get vt base)) (db (if (null ve) -1 (nth 3 ve))))
+        (if (or (not (numberp db)) (fx< db 0)
+                (not (or (fx= db b1) (xa-air-r1-dom-p db b1 idom nb)))) -1
+          (let ((bpl (xa-air-r22-param-i32len (xa-air-blk-params (vec-ref blks db)) base)))
+            (if (fx> bpl 0) bpl
+              (let ((ins (get def-m base)))
+                (if (null ins) -1
+                  (xa-air-r22-facts-i32len (xa-air-pval-facts ve) nil -1))))))))))
 ;; True when instruction `ins` in `B2` is safe to speculate into `B1` (pure non-trapping ALU/cast or proven-in-bounds `i32-vec` load).
 (def- xa-air-r22-za-inst-ok-p (ins fn (blks vec) (b1 i64) vt def-m idom (nb i64) rm) -> bool
   (let* ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))) (cond
@@ -2622,7 +2630,7 @@
 ;; Collect entry params `p -> expected_len_off (6 for string, 3 for pvec)` and match `(l.load i64 p off)`.
 (def- xa-air-r8hl-eparams (ps m)
   (if (null ps) m
-    (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
+    (let* ((p (car ps)) (fs (xa-air-pval-facts p))
            (off (cond ((xa-air-opt-loop-kind-p fs "string") 6) ((xa-air-opt-licm-pvec-kind-p fs) 3) (t 0))))
       (xa-air-r8hl-eparams (cdr ps) (if (fx> off 0) (put m (xa-air-v-param-name p) off) m)))))
 (def- xa-air-r8hl-match-ld (ins pm)
@@ -2847,7 +2855,7 @@
             ((and (or (eq top 'ret) (and (stringp top) (equal top "ret")))
                   (fx= (xa-list-len tas) 1) (eq (xa-air-v-op-tag (car tas)) 'var))
              (let ((vn (xa-air-v-op-arg1 (car tas))))
-               (cond ((xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of vn vt)) 2)
+               (cond ((xa-air-opt-licm-pvec-kind-p (xa-air-val-facts vn vt)) 2)
                      ((and (fx= st 0) (fx> b 0) (fx>= (xa-air-opt-loop-param-idx (xa-air-blk-params blk) vn 0) 0)
                            (equal (str (xa-air-v-val-type vn vt)) "val") (null (xa-air-opt-licm-facts-of vn vt)))
                       (xa-air-r8ml-ret-cand-lp blks (fx+ b 1) nb vt ret-lb 1))
