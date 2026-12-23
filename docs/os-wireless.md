@@ -47,7 +47,7 @@ Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in
     - `SAE-H2E G20 PT`: **148.89 us** vs OpenSSL `203.84 us` (**1.37x faster**)
   - **Reference baselines:** Wire-compatible C11 `-O3` ([`aliennet_wireless_c_ref.c`](../bench/alien_os/rivals/aliennet_wireless_c_ref.c), [`aliennet_wireless_v4_c_ref.c`](../bench/alien_os/rivals/aliennet_wireless_v4_c_ref.c)) and Rust `-C opt-level=3` ([`aliennet_wireless_rs_ref.rs`](../bench/alien_os/rivals/aliennet_wireless_rs_ref.rs), [`aliennet_wireless_v4_rs_ref.rs`](../bench/alien_os/rivals/aliennet_wireless_v4_rs_ref.rs)) recorded in both JSONs match all v3 (18/18) and v4 (4/4) checksums with identical workspace reuse on the same host.
   - **Zero wired leakage:** `0` wireless modules in `t1`, `t1_tls`, `t2_host`, and `t3_wasm_prod` closure fixtures (`CRYPTO_HITS = 0`).
-  - **Constant-time & multi-target parity:** **64/64** dual-ISA (`32/32` x86-64 + `32/32` AArch64, `-O1` and `-O2`, Level A AIR-L + Level B post-RA MIR) `--ct-check-all` checks passing on [`lib/crypto_wl.aln`](../lib/crypto_wl.aln) (both ISAs wired into `make verify-aliennet`), plus **60/60** dual-ISA (`30/30` x86-64 + `30/30` AArch64) `--ct-check-all` P-256 and P-384 VM checks passing on [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln) (and covered in [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln)), plus **15/15** multi-target parity runs passing across x86-64 `-O1`, `-O2`, `-O2 GC64K`, AArch64 `-O2` HW and portable fallback (`ALIEN_NO_HW_AEAD=1` / `ALIEN_NO_HW_ECC=1` under `qemu-aarch64`), and the P-256 scalar/scratch/SSWU/rejection wipe & forged-key probe in [`tests/run_os_net_wl_parity_test.aln`](../tests/run_os_net_wl_parity_test.aln).
+  - **Constant-time & multi-target parity:** **64/64** dual-ISA (`32/32` x86-64 + `32/32` AArch64, `-O1` and `-O2`, Level A AIR-L + Level B post-RA MIR) `--ct-check-all` checks passing on [`lib/crypto_wl.aln`](../lib/crypto_wl.aln) (both ISAs wired into `make verify-aliennet`), plus **60/60** dual-ISA (`30/30` x86-64 + `30/30` AArch64) `--ct-check-all` P-256 and P-384 VM checks passing on [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln) (and covered in [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln)), plus **15/15** multi-target parity runs passing across x86-64 `-O1`, `-O2`, `-O2 GC64K`, AArch64 `-O2` HW and portable fallback (`ALIEN_NO_HW_AEAD=1` / `ALIEN_NO_HW_ECC=1` under `qemu-aarch64`), and the P-256 scalar/scratch/SSWU/rejection wipe & forged-key probe in [`tests/os/net/run_os_net_wl_parity_test.aln`](../tests/os/net/run_os_net_wl_parity_test.aln).
 - **Lean 4.36.0 Formal Proofs (`203` public / `294` total, `0 sorry`, `0 axiom`):**
   - [`OsNetWlExtracted.lean`](../bench/verify/os/OsNetWlExtracted.lean): mechanical `alien-lean` extraction of all 23 v3 roots of [`lib/os_net_wl_access.aln`](../lib/os_net_wl_access.aln).
   - [`OsNetWlSafety.lean`](../bench/verify/os/OsNetWlSafety.lean) & [`OsNetWlObligations.lean`](../bench/verify/os/OsNetWlObligations.lean): universal `WL1..WL12` safety theorems + 46 executable root witnesses + 14 killed core mutants.
@@ -76,8 +76,8 @@ Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in
   - Every published scan entry carries `CLS-SENSITIVE` provenance confinement so location-revealing BSSID/BLE advertisement lists cannot leak to untrusted sinks.
 - **Zero Inline Cryptography (`CRYPTO_HITS = 0`):**
   - All wireless modules contain zero inline cryptographic primitives. Secret key material stays inside opaque, port-bound locked `SecretBuf` handles (`KeySlotId`) mediated by [`lib/os_net_wl_crypto_port.aln`](../lib/os_net_wl_crypto_port.aln).
-  - **Live `C-WL1..C-WL6` cryptography (`lib/crypto_wl.aln` + `lib/crypto_wl_ecc.aln`):** Pure `--caps none --strict-types` constant-time RFC 4493 AES-128-CMAC, Bluetooth Core 5.4 LESC (`f4`/`f5`/`f6`/`g2`/`ah`/RPA), RFC 3610 AES-128-CCM*, hardware-accelerated AES-NI / ARMv8 AES ECB/CBC-MAC/CTR32BE (with portable CT fallback) + RFC 3394 AES-128/256 Key Wrap, RFC 4231 HMAC-SHA-384 / HKDF-SHA-384, IEEE 802.11 KDF-SHA-256/384, NIST P-256 & P-384 ECDH (`i64-vec-ecc` VM), and IEEE 802.11 SAE-H2E Group 19 & Group 20 (`L=72 B`) wired into locked-`SecretBuf` `WlCryptoPort` (`lib/os_net_wl_crypto_port.aln`) and verified against official vectors + live OpenSSL ([`tests/run_crypto_wl_test.aln`](../tests/run_crypto_wl_test.aln), [`tests/run_os_net_wl_e2e_test.aln`](../tests/run_os_net_wl_e2e_test.aln), [`tools/scripts/alien_wl_hwsim_interop.aln`](../tools/scripts/alien_wl_hwsim_interop.aln)).
-  - **OS composition & hardware boundary:** Additive `PREREQ-BLE-BOND` (`VLT-KIND-OS-BLE-BOND = 12` in [`lib/os_vault_ui_abi.aln`](../lib/os_vault_ui_abi.aln) + [`lib/os_vault_ble_bridge.aln`](../lib/os_vault_ble_bridge.aln)), `AOSW3` whole-OS wireless v4 roots ([`lib/os_whole_wl_v4_access.aln`](../lib/os_whole_wl_v4_access.aln)), and joint `AOSWL1` v2 + `AOSN1POL` v7 boot validation ([`lib/os_boot_wl_v4_policy.aln`](../lib/os_boot_wl_v4_policy.aln)) are landed and verified ([`tests/run_os_net_wl_v4_composition_test.aln`](../tests/run_os_net_wl_v4_composition_test.aln)); live physical radio boot entrypoints fail closed (`ERR_NOSYS`) until `AOSH1` v6 hardware bindings and live `vaultd` IPC storage are attached.
+  - **Live `C-WL1..C-WL6` cryptography (`lib/crypto_wl.aln` + `lib/crypto_wl_ecc.aln`):** Pure `--caps none --strict-types` constant-time RFC 4493 AES-128-CMAC, Bluetooth Core 5.4 LESC (`f4`/`f5`/`f6`/`g2`/`ah`/RPA), RFC 3610 AES-128-CCM*, hardware-accelerated AES-NI / ARMv8 AES ECB/CBC-MAC/CTR32BE (with portable CT fallback) + RFC 3394 AES-128/256 Key Wrap, RFC 4231 HMAC-SHA-384 / HKDF-SHA-384, IEEE 802.11 KDF-SHA-256/384, NIST P-256 & P-384 ECDH (`i64-vec-ecc` VM), and IEEE 802.11 SAE-H2E Group 19 & Group 20 (`L=72 B`) wired into locked-`SecretBuf` `WlCryptoPort` (`lib/os_net_wl_crypto_port.aln`) and verified against official vectors + live OpenSSL ([`tests/run_crypto_wl_test.aln`](../tests/run_crypto_wl_test.aln), [`tests/os/net/run_os_net_wl_e2e_test.aln`](../tests/os/net/run_os_net_wl_e2e_test.aln), [`tools/scripts/alien_wl_hwsim_interop.aln`](../tools/scripts/alien_wl_hwsim_interop.aln)).
+  - **OS composition & hardware boundary:** Additive `PREREQ-BLE-BOND` (`VLT-KIND-OS-BLE-BOND = 12` in [`lib/os_vault_ui_abi.aln`](../lib/os_vault_ui_abi.aln) + [`lib/os_vault_ble_bridge.aln`](../lib/os_vault_ble_bridge.aln)), `AOSW3` whole-OS wireless v4 roots ([`lib/os_whole_wl_v4_access.aln`](../lib/os_whole_wl_v4_access.aln)), and joint `AOSWL1` v2 + `AOSN1POL` v7 boot validation ([`lib/os_boot_wl_v4_policy.aln`](../lib/os_boot_wl_v4_policy.aln)) are landed and verified ([`tests/os/net/run_os_net_wl_v4_composition_test.aln`](../tests/os/net/run_os_net_wl_v4_composition_test.aln)); live physical radio boot entrypoints fail closed (`ERR_NOSYS`) until `AOSH1` v6 hardware bindings and live `vaultd` IPC storage are attached.
 
 ---
 
@@ -121,16 +121,16 @@ Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in
 
 ```bash
 # Run all wireless unit, adversarial & 1,000-trial property fuzz suites
-./build/alien-run --lib-dir lib tests/run_os_net_wl_access_test.aln --require-lean
-./build/alien-run --lib-dir lib tests/run_os_net_wpa3_test.aln
-./build/alien-run --lib-dir lib tests/run_os_net_ble_test.aln
-./build/alien-run --lib-dir lib tests/run_os_net_wpan_test.aln
-./build/alien-run --lib-dir lib tests/run_os_net_wwan_test.aln
-./build/alien-run --lib-dir lib tests/run_os_net_wl_fuzz_test.aln
-./build/alien-run --lib-dir lib tests/run_os_net_wl_lab_test.aln
+./build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_access_test.aln --require-lean
+./build/alien-run --lib-dir lib tests/os/net/run_os_net_wpa3_test.aln
+./build/alien-run --lib-dir lib tests/os/net/run_os_net_ble_test.aln
+./build/alien-run --lib-dir lib tests/os/net/run_os_net_wpan_test.aln
+./build/alien-run --lib-dir lib tests/os/net/run_os_net_wwan_test.aln
+./build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_fuzz_test.aln
+./build/alien-run --lib-dir lib tests/os/net/run_os_net_wl_lab_test.aln
 
 # Verify 0 B wireless closure across wired/Wasm profiles and CRYPTO_HITS = 0
-./build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln
+./build/alien-run --lib-dir lib tests/os/net/run_os_net_modularity_test.aln
 
 # Run the compiled -O2 wireless benchmark and check Light/Dark SVG freshness
 ./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_wireless_bench.aln --bin /tmp/aliennet_wl_bench

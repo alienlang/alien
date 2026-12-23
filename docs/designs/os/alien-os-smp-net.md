@@ -2,7 +2,7 @@
 
 This guide covers the multi-vCPU AlienOS guest in [`examples/alien_os/smp_net_x64/`](../../../examples/alien_os/smp_net_x64/README.md): INIT-SIPI-SIPI bring-up of 1, 2, or 4 vCPUs, preemptive LAPIC-timer round-robin scheduling, cross-vCPU TLB shootdown IPIs, and a Typed Alien-S virtio-mmio v2 driver with Ethernet/ARP/IPv4/UDP, echo, HTTP/1.0, and framed RPC.
 
-It also documents [`tests/run_os_smp_net_test.aln`](../../../tests/run_os_smp_net_test.aln) and [`bench/alien_os/run_smp_net_bench.aln`](../../../bench/alien_os/run_smp_net_bench.aln). See [`alien-os-design.md`](alien-os-design.md), [`os-boot.md`](../../os-boot.md), and [`alien-s.md`](../../alien-s.md).
+It also documents [`tests/os/run_os_smp_net_test.aln`](../../../tests/os/run_os_smp_net_test.aln) and [`bench/alien_os/run_smp_net_bench.aln`](../../../bench/alien_os/run_smp_net_bench.aln). See [`alien-os-design.md`](alien-os-design.md), [`os-boot.md`](../../os-boot.md), and [`alien-s.md`](../../alien-s.md).
 
 <p align="center"><img src="../../assets/charts/bench-os-smp-net.svg" alt="AlienOS SMP and virtio-net benchmark: UDP echo round trips, per-frame leaf cost, preemptive scheduling and TLB shootdown latency" width="420"></p>
 
@@ -10,7 +10,7 @@ It also documents [`tests/run_os_smp_net_test.aln`](../../../tests/run_os_smp_ne
 
 ```sh
 export PATH="$PWD/build:$PATH"
-build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln            # 69 checks
+build/alien-run --lib-dir lib tests/os/run_os_smp_net_test.aln            # 69 checks
 WORK=$(mktemp -d)
 build/alien-run --lib-dir lib examples/alien_os/smp_net_x64/build_smp_net.aln "$WORK"
 "$WORK/kvm_smp_net" --kernel "$WORK/smpnet-aos.elf" --cpus 4 --script-text $'smp\nsched 300 6 1000\nshoot 32\nhalt\n'
@@ -114,7 +114,7 @@ Its three-phase suite validates ARP edge cases, nine echo sizes (up to 1,472 B),
 
 ## 7. Verification
 
-`tests/run_os_smp_net_test.aln` (accepting `--require-kvm` to fail closed on non-host skips) builds everything and runs **69 checks** (`69/69` passing on `/dev/kvm`):
+`tests/os/run_os_smp_net_test.aln` (accepting `--require-kvm` to fail closed on non-host skips) builds everything and runs **69 checks** (`69/69` passing on `/dev/kvm`):
 
 - **VirtIO 1.2 & DMA aperture unit tests (`vnet_unit_test.aln`):**
   - Tests invalid status transitions, `FEATURES_OK`/`DRIVER_OK` gating, queue mutations while ready, ring overlaps, `QueueReady` cursor resets, TX `EAGAIN` retry, oversized/empty RX drops, and cyclic/chained/invalid TX descriptors.

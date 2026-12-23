@@ -1,0 +1,948 @@
+#!/usr/bin/env alien-run
+;;; tests/os/run_os_whole_audit_test.aln -- Track wos-2: the Whole-OS AOSW1 auditor and certificate emitter
+;;;
+;;; Verifies docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 7 item 7 and the wos-2 acceptance: the canonical
+;;; tables of all five tiers pass; every negative fixture under tests/fixtures/os_whole/ reports exactly its one
+;;; ERR_WOS_* code; the canonical bind join refuses a T2 policy against the T1 AOSP1 digest; the HW-HAL trust maps
+;;; equal the literal maps of the landed HW-HAL tests; the UI ceiling formula reproduces os-ui-caps-mint-allowed-p on
+;;; every canonical row; a cap-field exchange changes the AOSW1 digest; the certificate emits byte-identically twice,
+;;; is byte-exact against the checked-in file, and a one-byte mutation fails --check with ERR_WOS_CERT; plus the
+;;; Round 1 regressions: signed literals, an omitted ui-row, escaped and control host bytes, empty digests, sealed
+;;; flows, trusted holder claims, AOSWS1 validation and routing, strict options, per-app emission, LOC cap and imports.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import os_ui_access :as ui)
+(import os_ui_profiles :as uprof)
+(import os_ui_caps :as caps)
+(import os_whole_access :as wc)
+(import os_whole_ceilings :as ceil)
+(import os_whole_audit_v2 :as v2)
+(import os_whole_audit_v3 :as v3)
+(import os_whole_audit_v4 :as v4)
+(import os_net_wl_profiles :as wlp)
+
+;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_whole_audit: " msg)) nil)))
+
+;; Run the auditor with custom lib-dir and args; returns (exit stdout).
+(def- audit-lib ((root str) (lib-dir str) (args (list str))) -> (list any) !exec
+  (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" lib-dir
+                                      (sh/path-join root "tools/os_whole_audit.aln"))
+                                args)
+                        "")))
+    (list (at r 0) (at r 1))))
+
+;; Run the auditor with args; returns (exit stdout).
+(def- audit ((root str) (args (list str))) -> (list any) !exec
+  (audit-lib root (sh/path-join root "lib") args))
+
+;; The sorted distinct ERR_WOS_* codes printed in out.
+(def- codes ((out str)) -> (list str)
+  (s/uniq-sorted (s/sort-strings (codes-loop (s/split-lines out) nil))))
+
+;; Collect the code of every [FAIL] line.
+(def- codes-loop ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    acc
+    (let ((l (car ls)))
+      (if (s/starts-with l "[FAIL] ERR_WOS_")
+        (codes-loop (cdr ls) (cons (car (s/split-ws (sub l 7 (len l)))) acc))
+        (codes-loop (cdr ls) acc)))))
+
+;; The value of the first "aosw1_digest=" token in out ("" when absent).
+(def- digest-of ((out str)) -> str
+  (let ((i (s/index-of out "aosw1_digest=")))
+    (if (fx< i 0) "" (sub out (fx+ i 13) (fx+ i 77)))))
+
+;; The fixtures and the single code each must report.
+(def- fixtures () -> (list (pair str str))
+  (list (cons "bad_scalar" "ERR_WOS_ARG") (cons "empty" "ERR_WOS_ARG") (cons "bare_digest" "ERR_WOS_ARG")
+        (cons "dup_cap_id" "ERR_WOS_ARG") (cons "net_redir_negative" "ERR_WOS_ARG")
+        (cons "net_ceil_redir_negative" "ERR_WOS_ARG") (cons "bind_mismatch" "ERR_WOS_BIND")
+        (cons "dup_dom" "ERR_WOS_DOM") (cons "claims_dom2" "ERR_WOS_DOM") (cons "principal_dom5" "ERR_WOS_DOM")
+        (cons "refused_dom" "ERR_WOS_DOM") (cons "unsigned_launch" "ERR_WOS_LAUNCH")
+        (cons "untrusted_write" "ERR_WOS_UNTRUSTED") (cons "untrusted_net_zone" "ERR_WOS_UNTRUSTED")
+        (cons "untrusted_net_wildcard" "ERR_WOS_UNTRUSTED") (cons "fs_over_ceiling" "ERR_WOS_FS_CEIL")
+        (cons "fs_wrong_space" "ERR_WOS_FS_CEIL") (cons "net_zone_widen" "ERR_WOS_NET_CEIL")
+        (cons "net_transport_change" "ERR_WOS_NET_CEIL") (cons "net_listen_cap" "ERR_WOS_NET_CEIL")
+        (cons "ui_derive_sub_right" "ERR_WOS_UI_CEIL") (cons "ui_secure_layer" "ERR_WOS_UI_CEIL")
+        (cons "ui_ceil_wider_than_row" "ERR_WOS_UI_CEIL") (cons "dev_window_escape" "ERR_WOS_DEV_CEIL")
+        (cons "dev_wrong_class" "ERR_WOS_DEV_CEIL") (cons "principal_ks_admin" "ERR_WOS_KS_CEIL")
+        (cons "browser_holds_dma" "ERR_WOS_CONTAIN") (cons "app_holds_ks_priv" "ERR_WOS_CONTAIN")
+        (cons "app_holds_net_admin" "ERR_WOS_CONTAIN") (cons "sensitive_to_net_expected_allow" "ERR_WOS_FLOW")
+        (cons "loopback_foreign_expected_allow" "ERR_WOS_FLOW") (cons "flow_cap_permute" "ERR_WOS_FLOW")
+        (cons "empty_digest" "ERR_WOS_BIND") (cons "flow_sealed" "ERR_WOS_ARG") (cons "app_trusted_holder" "ERR_WOS_DOM")
+        (cons "host_control" "ERR_WOS_ARG")))
+
+;; Snapshot fixtures that must report exactly ERR_WOS_ARG (version, expectation mix, single form, entry shape).
+(def- bad-snapshots () -> (list str)
+  (list "snap_version2" "snap_no_deny" "snap_empty" "snap_trailing" "snap_short_frozen"))
+
+;; Argument vectors that are usage errors (exit 2): missing or empty operand, unknown switch, conflicting modes,
+;; --tier without --canonical, a duplicate, --emit-lean with --check, an absent --app, invalid cert basenames, a
+;; bind check with another option, and no mode at all.
+(def- usage-errors ((fx str) (tdir str)) -> (list (list str))
+  (list (list "--canonical" "--tier" "t1" "--check") (list "--canonical" "--bogus") (list "--canonical" "--manifest" (sh/path-join fx "base.aosw1"))
+        (list "--tier" "t1") (list "--canonical" "--tier" "t1" "--tier" "t2")
+        (list "--canonical" "--emit-lean" (sh/path-join tdir "x.lean") "--check" (sh/path-join tdir "y.lean"))
+        (list "--canonical" "--tier" "t3-wasm" "--app" "nope" "--emit-lean" (sh/path-join tdir "z.lean"))
+        (list "--manifest" (sh/path-join fx "base.aosw1") "--emit-lean" (sh/path-join tdir "bad-name.lean"))
+        (list "--manifest" (sh/path-join fx "base.aosw1") "--emit-lean" (sh/path-join tdir "_.lean"))
+        (list "--canonical" "--tier" "t1" "--check" "") (list "--canonical" "--tier" "t1" "--snapshot" "")
+        (list "--snapshot" "") (list "--canonical" "--tier" "t1" "--emit-lean" "")
+        (list "--manifest" "") (list "--canonical" "--tier" "") (list "--canonical" "--tier" "t3-wasm" "--app" "")
+        (list "--hal-trust" "") (list "--canonical-bind-check" "" "t1")
+        (list "--hal-trust" "t3-hw" "--canonical") nil))
+
+;; Every usage error exits 2.
+(def- usage-loop ((root str) (vs (list (list str))) (ok bool)) -> bool (!io !exec)
+  (if (null vs)
+    ok
+    (usage-loop root (cdr vs) (chk (fx= (at (audit root (car vs)) 0) 2) (cat "usage error exits 2: " (string-join (car vs) " ")) ok))))
+
+;; Every bad snapshot reports exactly ERR_WOS_ARG.
+(def- snap-loop ((root str) (fx str) (ns (list str)) (ok bool)) -> bool (!io !exec)
+  (if (null ns)
+    ok
+    (let ((r (audit root (list "--snapshot" (sh/path-join fx (cat (car ns) ".aosws1"))))))
+      (snap-loop root fx (cdr ns) (chk (and (fx= (at r 0) 1) (equal (codes (at r 1)) (list "ERR_WOS_ARG")))
+                                       (cat (car ns) ".aosws1 reports exactly ERR_WOS_ARG") ok)))))
+
+;; The regressions of the Round 1 review: passing fixtures (signed literals keep the digest, an omitted ui-row,
+;; escaped host bytes), snapshot validation, snapshot routing after item 1, strict options, per-app emission scoping,
+;; the auditor LOC cap and import boundary.
+(def- test-regressions ((root str)) -> bool (!io !fs !exec !try)
+  (let* ((fx (sh/path-join root "tests/fixtures/os_whole")) (tdir (sh/mktemp-dir "os_whole_audit_reg"))
+         (d0 (digest-of (at (audit root (list "--manifest" (sh/path-join fx "base.aosw1"))) 1)))
+         (pi (audit root (list "--manifest" (sh/path-join fx "plus_int.aosw1"))))
+         (ok (chk (and (fx= (at pi 0) 0) (equal (digest-of (at pi 1)) d0)) "plus_int.aosw1 (+5, +7) passes with the digest of base.aosw1" t))
+         (ok (chk (fx= (at (audit root (list "--manifest" (sh/path-join fx "ui_row_omitted.aosw1"))) 0) 0)
+                  "ui_row_omitted.aosw1 passes (the ui-row derivation bound applies only with a ui-row)" ok))
+         (ok (chk (fx= (at (audit root (list "--manifest" (sh/path-join fx "host_escape.aosw1"))) 0) 0)
+                  "host_escape.aosw1 (a host with a quote and a backslash) passes" ok))
+         (ok (snap-loop root fx (bad-snapshots) ok))
+         (c1 (audit root (list "--manifest" (sh/path-join fx "bad_scalar.aosw1") "--snapshot" (sh/path-join fx "stale_gen_snapshot.aosws1"))))
+         (ok (chk (and (fx= (at c1 0) 1) (equal (codes (at c1 1)) (list "ERR_WOS_ARG")))
+                  "bad_scalar.aosw1 with the stale snapshot reports only the manifest's ERR_WOS_ARG (item 9 runs after item 1)" ok))
+         (c2 (audit root (list "--manifest" (sh/path-join fx "base.aosw1") "--snapshot" (sh/path-join fx "stale_gen_snapshot.aosws1"))))
+         (ok (chk (and (fx= (at c2 0) 1) (equal (codes (at c2 1)) (list "ERR_WOS_EPOCH"))) "base.aosw1 with the stale snapshot reports ERR_WOS_EPOCH" ok))
+         (ok (chk (fx= (at (audit root (list "--manifest" (sh/path-join fx "base.aosw1") "--snapshot" (sh/path-join fx "reboot_reset_step.aosws1"))) 0) 0)
+                  "base.aosw1 with reboot_reset_step.aosws1 passes" ok))
+         (ok (usage-loop root (usage-errors fx tdir) ok))
+         (fp (sh/path-join tdir "AlienOsWholeSystemCert_files.lean")) (pp (sh/path-join tdir "AlienOsWholeSystemCert_alien_pic.lean"))
+         (rf (audit root (list "--canonical" "--tier" "t3-wasm" "--app" "files" "--emit-lean" fp)))
+         (rp (audit root (list "--canonical" "--tier" "t3-wasm" "--app" "alien-pic" "--emit-lean" pp)))
+         (tf (read-file fp)) (tp (read-file pp))
+         (ok (chk (and (fx= (at rf 0) 0) (s/contains tf "namespace AlienOsWholeSystemCert_files") (s/contains tf "theorem wos_files_picker_mint :")
+                       (not (s/contains tf "wos_alienpic_")) (not (s/contains tf "wos_browser_")) (not (s/contains tf "wos_inspector_"))
+                       (fx= (at rp 0) 0) (s/contains tp "theorem wos_alienpic_contained :") (not (s/contains tp "wos_files_")))
+                  "--app emits exactly the selected app's theorems (files, alien-pic)" ok))
+         (src (read-file (sh/path-join root "tools/os_whole_audit.aln"))) (n (len (s/split-lines src)))
+         (ok (chk (fx<= n 2000) (cat "tools/os_whole_audit.aln is within its 2,000-line hard cap (" (str n) ")") ok))
+         (ok (chk (imports-ok (parse-lisp src)) "tools/os_whole_audit.aln imports only the Section 2.1 allowlist (no crypto)" ok))
+         (ok (test-r2-regressions root fx tdir d0 ok))
+         (_ (sh/rm-rf tdir)))
+    ok))
+
+;; Round 2/3 regressions: keyword-proof WosCert_ namespace prefix, leading-zero +int literals, valid vs malformed
+;; non-participating flow cap references, mic-sinks locality validation, colliding mic theorem names, canonical
+;; duplicate launch row rejection, and ceiling-only trusted principal preservation.
+(def- test-r2-regressions ((root str) (fx str) (tdir str) (d0 str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((kw-names (list "end" "sorry" "termination_by" "nonrec" "Type"))
+         (ok (kw-ns-loop root (sh/path-join fx "base.aosw1") tdir kw-names ok))
+         (base-src (read-file (sh/path-join fx "base.aosw1")))
+         (lz-path (sh/path-join tdir "plus_lz.aosw1"))
+         (_ (write-file lz-path (s/replace-all base-src "(version 1)" "(version +0000000000000000001)")))
+         (lz (audit root (list "--manifest" lz-path)))
+         (ok (chk (and (fx= (at lz 0) 0) (equal (digest-of (at lz 1)) d0))
+                  "+0000000000000000001 parses as 1 with base.aosw1 digest" ok))
+         (bs1-path (sh/path-join tdir "bad_surf_neg.aosw1"))
+         (_ (write-file bs1-path (s/replace-all base-src "(flow (path 3) (read-cap 2) (egress-cap 3)"
+                                                "(flow (path 3) (read-cap 2) (egress-cap 3) (surface-cap -1)")))
+         (bs1 (audit root (list "--manifest" bs1-path)))
+         (ok (chk (and (fx= (at bs1 0) 1) (equal (codes (at bs1 1)) (list "ERR_WOS_ARG")))
+                  "(surface-cap -1) on a path-3 transfer flow fails item 1 with ERR_WOS_ARG" ok))
+         (r-ok-path (sh/path-join tdir "render_egress_ok.aosw1"))
+         (_ (write-file r-ok-path (s/replace-all base-src "(flow (path 3) (read-cap 2) (egress-cap 3)"
+                                                 "(flow (path 1) (read-cap 1) (egress-cap 3) (surface-cap 1)")))
+         (r-ok (audit root (list "--manifest" r-ok-path)))
+         (ok (chk (fx= (at r-ok 0) 0) "render flow with valid existing (egress-cap 3) passes item 1" ok))
+         (r-bad-path (sh/path-join tdir "render_egress_bad.aosw1"))
+         (_ (write-file r-bad-path (s/replace-all base-src "(flow (path 3) (read-cap 2) (egress-cap 3)"
+                                                  "(flow (path 1) (read-cap 1) (egress-cap 999) (surface-cap 1)")))
+         (r-bad (audit root (list "--manifest" r-bad-path)))
+         (ok (chk (and (fx= (at r-bad 0) 1) (equal (codes (at r-bad 1)) (list "ERR_WOS_ARG")))
+                  "render flow with nonexistent (egress-cap 999) fails item 1 with ERR_WOS_ARG" ok))
+         (mic-src (read-file (sh/path-join fx "mic_fixture.aosw1")))
+         (m19-path (sh/path-join tdir "mic19.aosw1")) (m19-out (sh/path-join tdir "Mic19Cert.lean"))
+         (_ (write-file m19-path (s/replace-all mic-src "(mic-sinks 3)" "(mic-sinks 19)")))
+         (m19 (audit root (list "--manifest" m19-path "--emit-lean" m19-out)))
+         (ok (chk (and (fx= (at m19 0) 1) (equal (codes (at m19 1)) (list "ERR_WOS_CERT")) (not (sh/file-p m19-out)))
+                  "mic-sinks 19 refuses unprovable audio_stays_local emission with ERR_WOS_CERT" ok))
+         (mc-path (sh/path-join tdir "mic_collide.aosw1")) (mc-out (sh/path-join tdir "MicCollideCert.lean"))
+         (app2 (cat "  (app (name \"micfixture\") (dom 65) (trust-class 2) (untrusted 0) (holder 3)\n"
+                    "       (ui-row (consent-mask 4) (owner-mask 0) (media-mask 6) (cam-sinks 0) (mic-sinks 3) (sub-mode 0))\n"
+                    "       (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+                    "               (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127)\n"
+                    "               (install-classes 15))\n"
+                    "       (ceil (ui (kinds 55) (surf-rights 5) (in-mask 31) (cam-rights 3)))\n"
+                    "       (caps (ui (id 1) (cap-kind 4) (rights 1) (surf-kind 0) (layer 0))\n"
+                    "             (ui (id 2) (cap-kind 1) (rights 1) (surf-kind 0) (layer 1)))))\n"))
+         (_ (write-file mc-path (s/replace-all mic-src "(layer 1)))))" (cat "(layer 1))))\n" app2))))
+         (mc (audit root (list "--manifest" mc-path "--emit-lean" mc-out)))
+         (mct (if (fx= (at mc 0) 0) (read-file mc-out) ""))
+         (ok (chk (and (fx= (at mc 0) 0) (s/contains mct "theorem wos_micfixture_d64_audio_stays_local :")
+                       (s/contains mct "theorem wos_micfixture_d65_audio_stays_local :"))
+                  "colliding mic names (mic-fixture, micfixture) emit collision-free _d<dom> theorems" ok))
+         (ok (test-canonical-mat root tdir ok)))
+    ok))
+
+;; Keyword-named output paths emit keyword-proof WosCert_<name> namespaces cleanly.
+(def- kw-ns-loop ((root str) (man str) (tdir str) (ns (list str)) (ok bool)) -> bool (!io !fs-ro !exec !try)
+  (if (null ns)
+    ok
+    (let* ((nm (car ns)) (p (sh/path-join tdir (cat nm ".lean")))
+           (r (audit root (list "--manifest" man "--emit-lean" p)))
+           (txt (if (fx= (at r 0) 0) (read-file p) "")))
+      (kw-ns-loop root man tdir (cdr ns)
+                  (chk (and (fx= (at r 0) 0) (s/contains txt (cat "namespace WosCert_" nm))
+                            (s/contains txt (cat "end WosCert_" nm)))
+                       (cat "keyword basename " nm ".lean emits keyword-proof WosCert_" nm " namespace") ok)))))
+
+;; Canonical materialization regressions: duplicate launch rows fail with ERR_WOS_ARG, and ceiling-only trusted
+;; principals are preserved in the materialized certificate rather than dropped.
+(def- test-canonical-mat ((root str) (tdir str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((l1 (sh/path-join tdir "lib_dup")) (l2 (sh/path-join tdir "lib_cp"))
+         (_ (sh/exec-cmd (list "cp" "-R" (sh/path-join root "lib") l1) ""))
+         (_ (sh/exec-cmd (list "cp" "-R" (sh/path-join root "lib") l2) ""))
+         (cs (read-file (sh/path-join root "lib/os_whole_ceilings.aln")))
+         (_ (write-file (sh/path-join l1 "os_whole_ceilings.aln") (s/replace-all cs "(list 3 6 9)" "(list 3 3 6 9)")))
+         (r1 (audit-lib root l1 (list "--canonical" "--tier" "t1")))
+         (ok (chk (and (fx= (at r1 0) 1) (equal (codes (at r1 1)) (list "ERR_WOS_ARG")))
+                  "canonical duplicate launch row is rejected with ERR_WOS_ARG" ok))
+         (_ (write-file (sh/path-join l2 "os_whole_ceilings.aln")
+                        (s/replace-all cs "(list (list 2 8))" "(list (list 2 8) (list 14 7))")))
+         (cp-out (sh/path-join tdir "CeilPrinCert.lean"))
+         (r2 (audit-lib root l2 (list "--canonical" "--tier" "t1" "--emit-lean" cp-out)))
+         (cpt (if (fx= (at r2 0) 0) (read-file cp-out) "")))
+    (chk (and (fx= (at r2 0) 0) (s/contains cpt "def principalDoms : List Int := [\n  2,\n  14\n]")
+              (s/contains cpt "{ dom := 14, ops := 7 }"))
+         "ceiling-only trusted principal (dom 14) is materialized, never dropped" ok)))
+
+;; The auditor's top-level imports are within the Section 2.1 allowlist.
+(def- imports-ok ((fs any)) -> bool
+  (or (null fs)
+      (and (or (not (and (pairp (car fs)) (symbolp (car (car fs))) (equal (str (car (car fs))) "import")))
+               (not (null (member (str (car (cdr (car fs))))
+                                  (list "result" "str" "os_access" "os_net_access" "os_ui_access" "os_dev_access" "os_boot_access" "os_whole_access" "os_whole_audit_v2" "os_whole_audit_v3" "os_whole_audit_v4"
+                                        "os_whole_ceilings" "os_access_profiles" "os_access_cert" "os_net_profiles" "os_net_url" "os_ui_profiles"
+                                        "os_dev_profiles" "os_dev_cert")))))
+           (imports-ok (cdr fs)))))
+
+;; Every fixture reports exactly its listed singleton code (and exits 1).
+(def- fixture-loop ((root str) (fs (list (pair str str))) (ok bool)) -> bool (!io !exec)
+  (if (null fs)
+    ok
+    (let* ((f (car fs)) (path (sh/path-join root (cat "tests/fixtures/os_whole/" (car f) ".aosw1")))
+           (r (audit root (list "--manifest" path))) (got (codes (at r 1))))
+      (fixture-loop root (cdr fs)
+                    (chk (and (fx= (at r 0) 1) (equal got (list (cdr f))))
+                         (cat (car f) ".aosw1 reports exactly " (cdr f) " (got " (string-join got ",") ")") ok)))))
+
+;; Section 7 item 7: canonical tiers, every negative fixture, the bind join, the passing fixtures and snapshots.
+(def- test-verdicts ((root str)) -> bool (!io !exec)
+  (let* ((fx (sh/path-join root "tests/fixtures/os_whole"))
+         (ok (chk (fx= (at (audit root (list "--canonical")) 0) 0) "the canonical tables of all five tiers pass" t))
+         (ok (tier-loop root (list "t1" "t1-enc" "t2" "t3-wasm" "t3-hw") ok))
+         (ok (fixture-loop root (fixtures) ok))
+         (bc (audit root (list "--canonical-bind-check" "t2" "t1")))
+         (ok (chk (and (fx= (at bc 0) 1) (equal (codes (at bc 1)) (list "ERR_WOS_BIND")))
+                  "os-net-demo-policy-t2h against the AOSP1 digest computed for t1 is ERR_WOS_BIND" ok))
+         (ok (chk (fx= (at (audit root (list "--canonical-bind-check" "t2" "t3-wasm")) 0) 0)
+                  "os-net-demo-policy-t2h binds to the AOSP1 digest computed for t3" ok))
+         (ok (chk (fx= (at (audit root (list "--manifest" (sh/path-join fx "base.aosw1"))) 0) 0) "base.aosw1 passes" ok))
+         (ok (chk (fx= (at (audit root (list "--manifest" (sh/path-join fx "mic_fixture.aosw1"))) 0) 0)
+                  "mic_fixture.aosw1 passes in consistency mode" ok))
+         (st (audit root (list "--snapshot" (sh/path-join fx "stale_gen_snapshot.aosws1"))))
+         (ok (chk (and (fx= (at st 0) 1) (equal (codes (at st 1)) (list "ERR_WOS_EPOCH")))
+                  "stale_gen_snapshot.aosws1 reports exactly ERR_WOS_EPOCH" ok))
+         (ok (chk (fx= (at (audit root (list "--snapshot" (sh/path-join fx "reboot_reset_step.aosws1"))) 0) 0)
+                  "reboot_reset_step.aosws1 (an expected pass) passes" ok)))
+    ok))
+
+;; Each canonical tier passes on its own.
+(def- tier-loop ((root str) (ts (list str)) (ok bool)) -> bool (!io !exec)
+  (if (null ts)
+    ok
+    (tier-loop root (cdr ts) (chk (fx= (at (audit root (list "--canonical" "--tier" (car ts))) 0) 0)
+                                  (cat "canonical tier " (car ts) " passes") ok))))
+
+;; The HW-HAL trust maps equal the literal maps of tests/os/run_os_dev_access_test.aln (aosp1-t3, aosp1-t1).
+(def- test-trust-maps ((root str)) -> bool (!io !exec)
+  (let ((t3 (s/trim (at (audit root (list "--hal-trust" "t3-hw")) 1)))
+        (t1 (s/trim (at (audit root (list "--hal-trust" "t1-enc")) 1))))
+    (chk (and (equal t3 "2:nil 3:nil 5:nil 6:nil 14:nil 33:nil 34:nil 35:nil 36:nil 40:t 41:t") (equal t1 "2:nil 6:nil"))
+         (cat "HW-HAL trust maps are {2,3,5,6,14,33..36 -> nil; 40,41 -> t} and {2,6 -> nil} (got " t3 " | " t1 ")") t)))
+
+;; The Section 6.2 UI ceiling formula for a demo row: (kinds surf in cam), kinds 0 outside APP rows.
+(def- formula ((r uprof/UiDomRow)) -> (list i64)
+  (if (or (not (fx= (uprof/uidomrow-holder r) 3)) (fx= (uprof/uidomrow-untrusted r) 1) (fx= (uprof/uidomrow-dom-id r) 17))
+    (list 0 0 0 0)
+    (let ((mm (if (fx= (uprof/uidomrow-dom-id r) 11) 0 (uprof/uidomrow-media-mask r))))
+      (list (fxor 7 (fxor (if (fx= (fxand mm 1) 1) 8 0) (fxor (if (fx= (fxand mm 2) 2) 16 0) (if (fx= (fxand mm 4) 4) 32 0))))
+            (fxor 5 (fxor (if (fx= (uprof/uidomrow-sub-mode r) 1) 2 0) (if (fx= (fxand (uprof/uidomrow-consent-mask r) 2) 2) 8 0)))
+            31 3))))
+
+;; Over every (kind, rights) pair, Root 19 against the formula's ceiling agrees with the mint allowlist.
+(def- formula-agrees ((r uprof/UiDomRow) (k i64) (rt i64)) -> bool
+  (cond
+    ((fx> k 5) t)
+    ((fx> rt 31) (formula-agrees r (fx+ k 1) 0))
+    (t (let ((f (formula r)))
+         (and (eq (and (fx> (at f 0) 0) (wc/os-wc-ui-within-p k rt (at f 0) (at f 1) (at f 2) (at f 3)))
+                  (caps/os-ui-caps-mint-allowed-p r k rt))
+              (formula-agrees r k (fx+ rt 1)))))))
+
+;; Every canonical row: the formula reproduces os-ui-caps-mint-allowed-p, and the certificate's uiCeils equal it.
+(def- test-ui-formula ((root str)) -> bool (!io !fs-ro !try)
+  (let* ((rows (uprof/os-ui-prof-demo-rows))
+         (cert (read-file (sh/path-join root "bench/verify/os/AlienOsWholeSystemCert.lean")))
+         (ok (chk (rows-agree rows) "the UI ceiling formula reproduces os-ui-caps-mint-allowed-p on every canonical row" t)))
+    (chk (cert-ceils-ok rows cert) "the certificate's T3Wasm uiCeils rows equal the formula on every APP row" ok)))
+
+;; Formula agreement over every row.
+(def- rows-agree ((rows (list uprof/UiDomRow))) -> bool
+  (or (null rows) (and (formula-agrees (car rows) 0 0) (rows-agree (cdr rows)))))
+
+;; Each APP row with a non-empty formula ceiling appears verbatim among the certificate's uiCeils rows.
+(def- cert-ceils-ok ((rows (list uprof/UiDomRow)) (cert str)) -> bool
+  (or (null rows)
+      (let* ((r (car rows)) (f (formula r))
+             (txt (cat "{ dom := " (str (uprof/uidomrow-dom-id r)) ", kinds := " (str (at f 0)) ", surf_rights := "
+                       (str (at f 1)) ", in_mask := " (str (at f 2)) ", cam_rights := " (str (at f 3)) " }")))
+        (and (or (fx= (at f 0) 0) (s/contains cert txt)) (cert-ceils-ok (cdr rows) cert)))))
+
+;; Exchanging cap fields changes the digest; certificates are byte-stable and byte-exact; a mutation fails --check.
+(def- test-digest-and-cert ((root str)) -> bool (!io !fs !exec !try)
+  (let* ((fx (sh/path-join root "tests/fixtures/os_whole"))
+         (d0 (digest-of (at (audit root (list "--manifest" (sh/path-join fx "base.aosw1"))) 1)))
+         (d1 (digest-of (at (audit root (list "--manifest" (sh/path-join fx "flow_cap_permute.aosw1"))) 1)))
+         (ok (chk (and (fx= (len d0) 64) (fx= (len d1) 64) (not (equal d0 d1)))
+                  "flow_cap_permute.aosw1 changes the AOSW1 digest of base.aosw1" t))
+         (tdir (sh/mktemp-dir "os_whole_audit_test")))
+    (if (null tdir)
+      (chk nil "temporary directory" ok)
+      (let* ((a (sh/path-join tdir "a.lean")) (b (sh/path-join tdir "b.lean")) (m (sh/path-join tdir "m.lean"))
+             (ra (audit root (list "--canonical" "--emit-lean" a)))
+             (rb (audit root (list "--canonical" "--emit-lean" b)))
+             (ta (read-file a)) (tb (read-file b))
+             (ok (chk (and (fx= (at ra 0) 0) (equal ta tb) (equal (s/replace-all (at ra 1) a b) (at rb 1)))
+                      "the certificate and the audit output are byte-identical across two runs" ok))
+             (ok (chk (fx= (at (audit root (list "--canonical" "--check" (sh/path-join root "bench/verify/os/AlienOsWholeSystemCert.lean"))) 0) 0)
+                      "the checked-in AlienOsWholeSystemCert.lean is byte-exact" ok))
+             (_ (write-file m (cat (sub ta 0 100) (if (equal (sub ta 100 101) "x") "y" "x") (sub ta 101 (len ta)))))
+             (rm (audit root (list "--canonical" "--check" m)))
+             (ok (chk (and (fx= (at rm 0) 1) (s/contains (at rm 1) "ERR_WOS_CERT")) "a one-byte mutated certificate is ERR_WOS_CERT" ok))
+             (ascii (ascii-p ta 0))
+             (ok (chk ascii "the certificate is pure ASCII" ok))
+             (ok (chk (and (not (s/contains ta "c.kind == 2 ||")) (fx= (count-sub ta "theorem wos_held_matches_rows :") 5))
+                      "wos_all_caps_within_ceilings has no ADMIN exemption and every tier pins held to its rows" ok))
+             (_ (sh/rm-rf tdir)))
+        ok))))
+
+;; The number of occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str)) -> i64
+  (let ((i (s/index-of hay needle))) (if (fx< i 0) 0 (fx+ 1 (count-sub (sub hay (fx+ i (len needle)) (len hay)) needle)))))
+
+;; Every byte of s from i on is ASCII.
+(def- ascii-p ((x str) (i i64)) -> bool
+  (or (fx>= i (len x)) (and (fx< (byte x i) 128) (ascii-p x (fx+ i 1)))))
+
+;; Build one AOSW2 consistency manifest text for V2 negative/positive auditor probes.
+(def- mk-aosw2 ((tier i64) (binds str) (v2-body str) (apps str)) -> str
+  (cat "(aosw2 (version 2) (mode consistency) (tier-code " (str tier) ") (live (boot 1) (os-svn 1) (arch-bit 1))\n"
+       (if (equal binds "") "" (cat "  (bind " binds ")\n"))
+       v2-body "\n" apps ")\n"))
+
+;; Minimal valid app row (dom 6, alien-pic) for AOSW2 probes.
+(def- aosw2-app6 ((extra-caps str) (extra-ceils str)) -> str
+  (cat "  (app (name \"alien-pic\") (dom 6) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps " extra-caps ") (ceil " extra-ceils "))\n"))
+
+;; Minimal vaultd (dom 18) and alien-key (dom 19) app rows for AOSW2 Vault probes.
+(def- aosw2-vault-apps ((extra18-caps str) (extra18-ceils str) (extra19-caps str)) -> str
+  (cat "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps (fs (id 1) (kind 0) (space 4) (ops 63) (types 4095) (sinks 1) (meta 0) (flags 0) (max-cls 3)) " extra18-caps ")\n"
+       "    (ceil (fs (space 4) (kinds 1) (ops 63) (types 4095) (sinks 1) (meta 0) (max-cls 3) (req-flags 0)) " extra18-ceils "))\n"
+       "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps " extra19-caps ") (ceil ))\n"))
+
+;; Minimal wireless driver (dom 42) app row for AOSW2 Wireless probes.
+(def- aosw2-wldrv-app ((extra-caps str)) -> str
+  (cat "  (app (name \"wl_drv\") (dom 42) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps " extra-caps ") (ceil ))\n"))
+
+;; Run one AOSW2 manifest text through tools/os_whole_audit.aln and verify expected exit code & error substring.
+(def- run-v2-probe ((root str) (tdir str) (name str) (txt str) (extra-args (list str))
+                    (want-rc i64) (want-sub str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((p (sh/path-join tdir (cat name ".aosw2")))
+         (_ (write-file p txt))
+         (r (audit root (append (list "--manifest" p) extra-args)))
+         (out (at r 1))
+         (pass (and (fx= (at r 0) want-rc) (or (equal want-sub "") (s/contains out want-sub)))))
+    (chk pass (cat "AOSW2 probe " name " (rc=" (str (at r 0)) " want=" (str want-rc) " sub=" want-sub "): " out) ok)))
+
+;; Verify zero transitive crypto imports in tools/os_whole_audit.aln -> lib/os_whole_audit_v2.aln.
+(def- check-audit-zero-crypto ((root str) (ok bool)) -> bool (!io !fs-ro !try)
+  (let* ((f1 (read-file (sh/path-join root "tools/os_whole_audit.aln")))
+         (f2 (read-file (sh/path-join root "lib/os_whole_audit_v2.aln")))
+         (f3 (read-file (sh/path-join root "lib/os_vault_profiles.aln")))
+         (f4 (read-file (sh/path-join root "lib/os_whole_audit_v3.aln")))
+         (f5 (read-file (sh/path-join root "lib/os_whole_audit_v4.aln")))
+         (f6 (read-file (sh/path-join root "lib/os_whole_v4_access.aln")))
+         (bad (or (s/contains f1 "(import crypto") (s/contains f1 "(import os_net_wl_profiles")
+                  (s/contains f2 "(import crypto") (s/contains f2 "(import os_net_wl_profiles")
+                  (s/contains f3 "(import crypto")
+                  (s/contains f4 "(import crypto") (s/contains f4 "(import os_net_wl_profiles")
+                  (s/contains f5 "(import crypto") (s/contains f5 "(import os_net_wl_profiles")
+                  (s/contains f6 "(import crypto") (s/contains f6 "(import os_net_wl_profiles"))))
+    (chk (not bad) "tools/os_whole_audit.aln & lib/os_whole_audit_v{2,3,4}.aln + os_whole_v4_access.aln have zero crypto imports" ok)))
+
+;; Comprehensive AOSW2 positive & negative manifest probes + AOSWL1 digest parity + zero-crypto check.
+(def- test-aosw2-probes ((root str)) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "os_whole_aosw2_probes")))
+    (if (null tdir)
+      (chk nil "temporary directory for AOSW2 probes" t)
+      (let* ((dig-wl (let ((r (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-wlan))))
+                       (if (res/ok-p r) (wlp/os-wl-policy-digest-hex (res/ok-val r)) "")))
+             (dig-vp "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7")
+             (ok (chk (equal (ceil/os-whole-aoswl1-t3hw-digest) dig-wl)
+                      "os-whole-aoswl1-t3hw-digest matches os_net_wl_profiles byte-for-byte" t))
+             (ok (check-audit-zero-crypto root ok))
+             (r-req (audit root (list "--manifest" (sh/path-join root "tests/fixtures/os_whole/base.aosw1") "--require-v2")))
+             (ok (chk (and (fx= (at r-req 0) 1) (s/contains (at r-req 1) "--require-v2 rejects AOSW1"))
+                      "--require-v2 rejects AOSW1 manifest" ok))
+             (m-t1-ok (mk-aosw2 1 "" "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))" (aosw2-app6 "" "")))
+             (ok (run-v2-probe root tdir "t1_ok" m-t1-ok (list "--require-v2") 0 "" ok))
+             (m-t3hw-ok (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                                  (cat "  (wl-profile (wl-flags 1))\n"
+                                       "  (wlcap (dom 42) (bit 262144)) (wlcap (dom 6) (bit 524288))\n"
+                                       "  (wl-driver (dom 42) (net-recv-ok 0) (single-iso-grp 1))\n"
+                                       "  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n"
+                                       "  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304)) (vltcap (dom 6) (bit 8388608))\n"
+                                       "  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1))\n"
+                                       "  (vault-ui (dom 19))")
+                                  (cat (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" ""))))
+             (ok (run-v2-probe root tdir "t3hw_ok" m-t3hw-ok (list "--require-v2") 0 "" ok))
+             (ok (run-v2-probe root tdir "t1_wl_bad" (mk-aosw2 1 (cat "(aoswl1 \"" dig-wl "\")") "  (wl-profile (wl-flags 1))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))" (aosw2-app6 "" "")) nil 1 "ERR_WOS_WL_MATRIX" ok))
+             (ok (run-v2-probe root tdir "t3w_wl_bad" (mk-aosw2 5 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")") "  (wl-profile (wl-flags 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 1))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))" (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_MATRIX" ok))
+             (ok (run-v2-probe root tdir "wl_partial_ble" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 6) (bit 1048576))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_CAP" ok))
+             (ok (run-v2-probe root tdir "wl_omit_drv" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 42) (bit 262144))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_DRIVER" ok))
+             (ok (run-v2-probe root tdir "wl_drv_fs" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 42) (bit 262144)) (wl-driver (dom 42) (net-recv-ok 0) (single-iso-grp 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-wldrv-app "(fs (id 1) (kind 0) (space 1) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 0))") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_DRIVER" ok))
+             (ok (run-v2-probe root tdir "wl_nobind" (mk-aosw2 6 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_BIND" ok))
+             (ok (run-v2-probe root tdir "vlt_t1_bad" (mk-aosw2 1 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_MATRIX" ok))
+             (ok (run-v2-probe root tdir "vlt_d18_net" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "(net (id 1) (kind 0) (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (flags 0) (pmin 443) (pmax 443) (conns 1) (redir 0) (req 1024) (resp 1024) (flow 0) (host \"x.example\") (path \"\"))" "" ""))) nil 1 "ERR_WOS_VLT_MATRIX" ok))
+             (ok (run-v2-probe root tdir "vlt_lease_d17" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304)) (vltcap (dom 17) (bit 8388608))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_CAP" ok))
+             (ok (run-v2-probe root tdir "vlt_lease_dev" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304)) (vltcap (dom 6) (bit 8388608))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "(dev (id 1) (kind 0) (class 1) (ops 1) (off 0) (len 4096) (irqs 0))" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_CAP" ok))
+             (ok (run-v2-probe root tdir "vlt_sp4_dis" (mk-aosw2 1 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))"
+                   (aosw2-app6 "(fs (id 1) (kind 0) (space 4) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 3))" "")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_sp4_other" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "(fs (id 1) (kind 0) (space 4) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 3))" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_d18_sp1_en" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "(fs (id 2) (kind 0) (space 1) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 0))" "" ""))) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_d18_sp1_dis" (mk-aosw2 1 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))"
+                   (cat (aosw2-app6 "" "") "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps (fs (id 2) (kind 0) (space 1) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 0))) (ceil ))\n")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_d18_kspriv" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "(ks (id 1) (classes 1) (ops 8))" "" ""))) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_d19_dev" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" "(dev (id 1) (kind 2) (class 1) (ops 8) (off 0) (len 0) (irqs 1))"))) nil 1 "ERR_WOS_VLT_UI" ok))
+             (ok (run-v2-probe root tdir "vlt_d19_dis" (mk-aosw2 1 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))"
+                   (cat (aosw2-app6 "" "") "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps (fs (id 1) (kind 0) (space 1) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 0))) (ceil ))\n")) nil 1 "ERR_WOS_VLT_UI" ok))
+             ;; 15. Missing aosvp1 bind when vault enabled -> ERR_WOS_VLT_BIND
+             (ok (run-v2-probe root tdir "vlt_nobind" (mk-aosw2 4 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_BIND" ok))
+             ;; 16. H1: non-driver app dom 6 holding WL-RADIO (262144) -> ERR_WOS_WL_CAP
+             (ok (run-v2-probe root tdir "wl_radio_nondrv" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 6) (bit 262144)) (wl-driver (dom 6) (net-recv-ok 0) (single-iso-grp 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_CAP" ok))
+             ;; 17. M2: dom 18 Space 4 FSCAP with sinks=3 (widened beyond Root 27 SINK-LOCAL=1) -> ERR_WOS_VLT_SPACE
+             (ok (run-v2-probe root tdir "vlt_sp4_sinks3" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "")
+                        "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps (fs (id 1) (kind 0) (space 4) (ops 63) (types 4095) (sinks 3) (meta 0) (flags 0) (max-cls 3))) (ceil (fs (space 4) (kinds 1) (ops 63) (types 4095) (sinks 3) (meta 0) (max-cls 3) (req-flags 0))))\n"
+                        "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps ) (ceil ))\n")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             ;; 18. L4: (vault-ui (dom 0)) when has_vault_mod=0 must fail ERR_WOS_VLT_UI (never confused with absent!)
+             (ok (run-v2-probe root tdir "vlt_ui_dom0" (mk-aosw2 1 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vault-ui (dom 0))"
+                   (aosw2-app6 "" "")) nil 1 "ERR_WOS_VLT_UI" ok))
+             ;; 19. Opus R2 MEDIUM Trigger 1: vltcap targeting undeclared dom 70 -> ERR_WOS_VLT_CAP
+             (ok (run-v2-probe root tdir "vltcap_undecl" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304)) (vltcap (dom 70) (bit 8388608))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_CAP" ok))
+             ;; 20. Opus R2 MEDIUM Trigger 2: wl-driver + wlcap targeting undeclared dom 47 -> ERR_WOS_WL_CAP
+             (ok (run-v2-probe root tdir "wl_drv_undecl" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 47) (bit 262144)) (wl-driver (dom 47) (net-recv-ok 0) (single-iso-grp 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_CAP" ok))
+             ;; 21. Opus R2 MEDIUM Trigger 3: has_vault_mod=1 with dom 18 omitted from manifest -> ERR_WOS_VLT_SPACE
+             (ok (run-v2-probe root tdir "vlt_d18_undecl" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "")
+                        "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps ) (ceil ))\n")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             ;; 22. Opus R2 L-a: dom 18 Space 4 FS-CEIL with sinks=63 (while FSCAP has sinks=1) -> ERR_WOS_VLT_SPACE
+             (ok (run-v2-probe root tdir "vlt_sp4_ceil63" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "")
+                        "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps (fs (id 1) (kind 0) (space 4) (ops 63) (types 4095) (sinks 1) (meta 0) (flags 0) (max-cls 3))) (ceil (fs (space 4) (kinds 1) (ops 63) (types 4095) (sinks 63) (meta 0) (max-cls 3) (req-flags 0))))\n"
+                        "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps ) (ceil ))\n")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             ;; 23. Opus R2 L-b: retired/daemon dom 43 remains refused in AOSW2 (only live radio drivers 42/44/47/48 + vault 18/19 admitted)
+             (ok (run-v2-probe root tdir "v2_dom43_refused" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" "")
+                        "  (app (name \"wl_mgr\") (dom 43) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps ) (ceil ))\n")) nil 1 "ERR_WOS_DOM" ok))
+             (_ (sh/rm-rf tdir)))
+        ok))))
+
+;; Extract aosw3_digest=<hex> from tools/os_whole_audit.aln stdout.
+(def- extract-aosw3-dig ((out str)) -> str
+  (let ((ls (s/split-lines out))) (extract-aosw3-loop ls)))
+
+(def- extract-aosw3-loop ((ls (list str))) -> str
+  (cond
+    ((null ls) "")
+    ((s/starts-with (car ls) "[INFO] aosw3_digest=") (sub (car ls) 20 (len (car ls))))
+    (t (extract-aosw3-loop (cdr ls)))))
+
+;; Build a complete AOSW3 manifest text with customizable V2/V3 directives & app blocks.
+(def- mk-aosw3 ((tier i64) (extra-binds str) (v2-body str) (v3-body str) (apps-body str)) -> str
+  (cat "(aosw3\n  (version 3)\n  (mode consistency)\n  (tier-code " (str tier) ")\n"
+       "  (live (boot 1) (os-svn 1) (arch-bit 1))\n"
+       "  (bind (aosp1 \"1b14b8d9433c23dfe6ed08f77e7dbc4fac727626f48e7267eea9e0cddc71dfb9\") " extra-binds ")\n"
+       v2-body "\n" v3-body "\n" apps-body ")\n"))
+
+;; App 3 (files) + App 5 (browser, with optional LISTEN netcap) + App 64 (TC-STORE app) helpers for AOSW3 probes.
+(def- aosw3-app-files () -> str
+  (cat "  (app (name \"files\") (dom 3) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (ui-row (consent-mask 0) (owner-mask 1) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)))\n"
+       "    (ceil (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3))))\n"))
+
+(def- aosw3-app-browser ((extra-net str)) -> str
+  (cat "  (app (name \"alien-browser\") (dom 5) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps (net (id 1) (kind 0) (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (flags 0) (pmin 443) (pmax 443) (conns 4) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\")) " extra-net ")\n"
+       "    (ceil (net (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (pmin 443) (pmax 443) (conns 4) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))))\n"))
+
+(def- aosw3-app-store ((dom i64) (extra-caps str)) -> str
+  (cat "  (app (name \"calc-store\") (dom " (str dom) ") (trust-class 2) (untrusted 0) (holder 3)\n"
+       "    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)) " extra-caps ")\n"
+       "    (ceil (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3))))\n"))
+
+;; Run one AOSW3 manifest text through tools/os_whole_audit.aln and verify exit code & exact singleton ERR_WOS_* list.
+(def- run-v3-probe ((root str) (tdir str) (name str) (txt str) (extra-args (list str))
+                    (want-rc i64) (want-code str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((p (sh/path-join tdir (cat name ".aosw3")))
+         (_ (write-file p txt))
+         (r (audit root (append (list "--manifest" p) extra-args)))
+         (out (at r 1))
+         (got (codes out))
+         (pass (and (fx= (at r 0) want-rc) (if (equal want-code "") (null got) (equal got (list want-code))))))
+    (chk pass (cat "AOSW3 probe " name " (rc=" (str (at r 0)) " want=" (str want-rc) " want-code=" want-code
+                   " got=" (string-join got ",") "): " out) ok)))
+
+;; AOSW3 probes: T-V3-DIGEST-CANON (multi-row permutation invariance + field sensitivity + per-app digest scope),
+;; T-V3-ERR-CODES (exact singleton codes, Pass-2 precedence, LISTEN grant zone check, grant-only transit, AOSWS1 binding).
+(def- test-aosw3-probes ((root str)) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "os_whole_aosw3_probes")))
+    (if (null tdir)
+      (chk nil "temporary directory for AOSW3 probes" t)
+      (let* ((dig-wl (ceil/os-whole-aoswl1-t3hw-digest))
+             (dig-vp "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7")
+             (dig-anc "1111111111111111111111111111111111111111111111111111111111111111")
+             (dig-anc2 "2222222222222222222222222222222222222222222222222222222222222222")
+             (v2-en (cat "  (wl-profile (wl-flags 1))\n"
+                         "  (wlcap (dom 42) (bit 262144))\n  (wl-driver (dom 42) (net-recv-ok 0) (single-iso-grp 1))\n"
+                         "  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n"
+                         "  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n"
+                         "  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1))\n"
+                         "  (vault-ui (dom 19))"))
+             (v2-dis "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))")
+             (binds-en (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")"))
+             (lcap "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+             (lcap-lo "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 1) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+             (app6-srv (aosw2-app6 lcap-lo ""))
+             (apps-base (cat (aosw3-app-files) (aosw3-app-browser lcap) app6-srv (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+             (apps-no-srv6 (cat (aosw3-app-files) (aosw3-app-browser lcap) (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+             ;; Multi-row tcp-srv-cap permutation (dom 5 + dom 6 in both orders) + single-field sensitivity
+             (v3-a (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (tcp-srv-cap (dom 6) (family-mask 1) (bind-zone 1) (max-listeners 2) (max-backlog 8))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" dig-anc "\"))"))
+             (v3-b (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 6) (family-mask 1) (bind-zone 1) (max-listeners 2) (max-backlog 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (65 64)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" dig-anc "\"))"))
+             (v3-c (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (tcp-srv-cap (dom 6) (family-mask 1) (bind-zone 1) (max-listeners 2) (max-backlog 8))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" dig-anc2 "\"))"))
+             (pa (sh/path-join tdir "canon_a.aosw3")) (pb (sh/path-join tdir "canon_b.aosw3")) (pc (sh/path-join tdir "canon_c.aosw3"))
+             (cert-p (sh/path-join tdir "WosV3TestCert.lean")) (cert-app (sh/path-join tdir "AlienOsWholeSystemCert_files.lean"))
+             (_ (write-file pa (mk-aosw3 6 binds-en v2-en v3-a apps-base)))
+             (_ (write-file pb (mk-aosw3 6 binds-en v2-en v3-b apps-base)))
+             (_ (write-file pc (mk-aosw3 6 binds-en v2-en v3-c apps-base)))
+             (ra (audit root (list "--manifest" pa "--require-v3" "--emit-lean" cert-p)))
+             (ra-app (audit root (list "--manifest" pa "--require-v3" "--app" "files" "--emit-lean" cert-app)))
+             (rb (audit root (list "--manifest" pb "--require-v3")))
+             (rc (audit root (list "--manifest" pc "--require-v3")))
+             (da (extract-aosw3-dig (at ra 1))) (db (extract-aosw3-dig (at rb 1))) (dc (extract-aosw3-dig (at rc 1)))
+             (ok (chk (and (fx= (at ra 0) 0) (fx= (at ra-app 0) 0) (fx= (at rb 0) 0) (fx= (at rc 0) 0)
+                           (fx= (len da) 64) (equal da db) (not (equal da dc))
+                           (s/contains (read-file cert-p) "wos_v3_digest_and_anchor_pinned")
+                           (s/contains (read-file cert-p) "wos_v3_tcp_srv_policy_sound")
+                           (s/contains (read-file cert-app) (cat "aosw3Digest : String := \"" da "\"")))
+                      (cat "T-V3-DIGEST-CANON: multi-row permutation invariant, field sensitive & per-app cert pins whole-manifest digest (" da ")") t))
+             ;; AOSWS1 policy-digest binding for V3: matching digest passes; missing or mismatched digest -> ERR_WOS_BIND
+             (snap-base (read-file (sh/path-join root "tests/fixtures/os_whole/reboot_reset_step.aosws1")))
+             (snap-bound (s/replace-all snap-base "(version 1)" (cat "(version 1)\n  (policy-digest \"" da "\")")))
+             (sp-ok (sh/path-join tdir "v3_bound.aosws1")) (sp-unb (sh/path-join tdir "v3_unbound.aosws1"))
+             (_ (write-file sp-ok snap-bound)) (_ (write-file sp-unb snap-base))
+             (rs-ok (audit root (list "--manifest" pa "--require-v3" "--snapshot" sp-ok)))
+             (rs-mis (audit root (list "--manifest" pc "--require-v3" "--snapshot" sp-ok)))
+             (rs-unb (audit root (list "--manifest" pa "--require-v3" "--snapshot" sp-unb)))
+             (ok (chk (and (fx= (at rs-ok 0) 0)
+                           (fx= (at rs-mis 0) 1) (equal (codes (at rs-mis 1)) (list "ERR_WOS_BIND"))
+                           (fx= (at rs-unb 0) 1) (equal (codes (at rs-unb 1)) (list "ERR_WOS_BIND")))
+                      "AOSWS1 policy-digest binding: matching passes; changed V3 policy or missing digest -> ERR_WOS_BIND" ok))
+             ;; T-V3-ERR-CODES: --require-v3 rejects AOSW1 with ERR_WOS_VERSION, while malformed (aosw2 (version 1)) -> ERR_WOS_ARG
+             (r-v1 (audit root (list "--manifest" (sh/path-join root "tests/fixtures/os_whole/base.aosw1") "--require-v3")))
+             (ok (chk (and (fx= (at r-v1 0) 1) (equal (codes (at r-v1 1)) (list "ERR_WOS_VERSION")))
+                      "T-V3-ERR-CODES: --require-v3 rejects AOSW1 with singleton ERR_WOS_VERSION" ok))
+             (ok (run-v3-probe root tdir "bad_tag_ver"
+                   (cat "(aosw2\n  (version 1)\n  (mode consistency)\n  (tier-code 1)\n  (live (boot 1) (os-svn 1) (arch-bit 1))\n"
+                        "  (bind (aosp1 \"1b14b8d9433c23dfe6ed08f77e7dbc4fac727626f48e7267eea9e0cddc71dfb9\"))\n"
+                        v2-dis "\n" (aosw3-app-files) ")\n")
+                   (list "--require-v3") 1 "ERR_WOS_ARG" ok))
+             ;; HIGH-3 regression: LAN tcp-srv-cap (bind-zone 2) backed only by loopback LISTEN grant (zones 1) -> ERR_WOS_V3_TCP_SRV
+             (ok (run-v3-probe root tdir "srv_lo_only_for_lan" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))")
+                   (cat (aosw3-app-files) (aosw3-app-browser lcap-lo) (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+                   (list "--require-v3") 1 "ERR_WOS_V3_TCP_SRV" ok))
+             ;; MEDIUM-1 regression: transit-dom with net CEILING only (no NET-ENDPOINT cap row) -> ERR_WOS_V3_VAULT_SYNC
+             (ok (run-v3-probe root tdir "sync_ceil_only_transit" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 1) (transit-dom 6))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))")
+                   (cat (aosw3-app-files) (aosw2-app6 "" "(net (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (pmin 443) (pmax 443) (conns 4) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+                        (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+                   (list "--require-v3") 1 "ERR_WOS_V3_VAULT_SYNC" ok))
+             ;; Structural missing boot-anchor -> ERR_WOS_ARG
+             (ok (run-v3-probe root tdir "missing_anc" (mk-aosw3 6 binds-en v2-en
+                   "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))" apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_ARG" ok))
+             ;; Pass-2 precedence: dom 19 in clipboard-doms with vault-v2.enabled=1 -> singleton ERR_WOS_V3_VAULT_SYNC
+             (ok (run-v3-probe root tdir "prec_d19_en" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (19)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_V3_VAULT_SYNC" ok))
+             ;; Pass-2 precedence: dom 19 in clipboard-doms with vault-v2.enabled=0 -> singleton ERR_WOS_V3_CLIPBOARD
+             (ok (run-v3-probe root tdir "prec_d19_dis" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 0) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (19)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_V3_CLIPBOARD" ok))
+             ;; Cross-section overlap: dom 5 in BOTH tcp-srv-cap AND clipboard-doms -> singleton ERR_WOS_V3_TCP_SRV
+             (ok (run-v3-probe root tdir "overlap_srv_clip" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (5)) (store-doms (64 65)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_V3_TCP_SRV" ok))
+             ;; Omitted TC-STORE app (dom 65 omitted from store-doms) -> singleton ERR_WOS_V3_STORE
+             (ok (run-v3-probe root tdir "store_omit" (mk-aosw3 6 binds-en v2-en
+                   (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                        "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                        "  (vault-v2 (enabled 1) (hw-required 0) (sync-enabled 0) (transit-dom 0))\n"
+                        "  (ui-v2 (clipboard-doms (3)) (store-doms (64)) (media-slots 1))\n"
+                        "  (boot-anchor (mode 0) (aoshf-agg1-digest \"\"))") apps-no-srv6)
+                   (list "--require-v3") 1 "ERR_WOS_V3_STORE" ok))
+             (ok (test-aosw3-hardening root tdir binds-en v2-en apps-no-srv6 pa dig-anc ok))
+             (_ (sh/rm-rf tdir)))
+        ok))))
+
+;; Hardening regressions: ceiling confinement in V3 FORBID/store/media checks, LISTEN grant TCP-only/zero-meta/flags,
+;; symlink & traversal refusal in --emit-lean, --app slash namespace-prefix stripping refusal, V3 IPv6 cert conjuncts &
+;; anchor value pinning, and visible V3 failure diagnostics under --app.
+(def- test-aosw3-hardening ((root str) (tdir str) (binds-en str) (v2-en str) (apps-no-srv6 str)
+                            (pa str) (dig-anc str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((v3-std (cat "  (ipv6-policy (enabled 1) (pmtu-floor 1280) (mss-floor 1220) (ndp-max 64) (ndp-pending 8))\n"
+                      "  (tcp-srv-cap (dom 5) (family-mask 3) (bind-zone 2) (max-listeners 4) (max-backlog 16))\n"
+                      "  (vault-v2 (enabled 1) (hw-required 1) (sync-enabled 1) (transit-dom 42))\n"
+                      "  (ui-v2 (clipboard-doms (3)) (store-doms (64 65)) (media-slots 1))\n"
+                      "  (boot-anchor (mode 2) (aoshf-agg1-digest \"" dig-anc "\"))"))
+         ;; 1. TC-STORE app (dom 64) smuggling FS/NET/KS/media CEILINGS (zero non-UI caps) -> ERR_WOS_V3_STORE
+         (store64-ceil
+           (cat "  (app (name \"calc-store\") (dom 64) (trust-class 2) (untrusted 0) (holder 3)\n"
+                "    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+                "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+                "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+                "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)))\n"
+                "    (ceil (fs (space 2) (kinds 1) (ops 1) (types 1) (sinks 1) (meta 0) (max-cls 0) (req-flags 0))\n"
+                "          (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3))))\n"))
+         (apps-sc (cat (aosw3-app-files)
+                       (aosw3-app-browser "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+                       (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") store64-ceil (aosw3-app-store 65 "")))
+         (ok (run-v3-probe root tdir "store_ceil_smuggle" (mk-aosw3 6 binds-en v2-en v3-std apps-sc) (list "--require-v3") 1 "ERR_WOS_V3_STORE" ok))
+         ;; 2. media-slots=0 with app declaring Camera UI CEILING (no boot cap) -> ERR_WOS_V3_MEDIA
+         (v3-m0 (s/replace-all v3-std "(media-slots 1)" "(media-slots 0)"))
+         (app6-cam-ceil
+           (cat "  (app (name \"alien-pic\") (dom 6) (trust-class 1) (untrusted 0) (holder 3)\n"
+                "    (ui-row (consent-mask 0) (owner-mask 0) (media-mask 1) (cam-sinks 27) (mic-sinks 0) (sub-mode 0))\n"
+                "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+                "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+                "    (caps (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0)))\n"
+                "    (ceil (ui (kinds 15) (surf-rights 5) (in-mask 31) (cam-rights 3))))\n"))
+         (apps-m0 (cat (aosw3-app-files)
+                       (aosw3-app-browser "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+                       app6-cam-ceil (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+         (ok (run-v3-probe root tdir "media0_ceil_smuggle" (mk-aosw3 6 binds-en v2-en v3-m0 apps-m0) (list "--require-v3") 1 "ERR_WOS_V3_MEDIA" ok))
+         ;; 3. tcp-srv-cap LISTEN grant with UDP scheme (32) or non-zero meta/flags -> ERR_WOS_V3_TCP_SRV
+         (lcap-udp "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 32) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+         (lcap-meta "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 3) (flags 1) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+         (apps-udp (cat (aosw3-app-files) (aosw3-app-browser lcap-udp) (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+         (apps-meta (cat (aosw3-app-files) (aosw3-app-browser lcap-meta) (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") (aosw3-app-store 65 "")))
+         (ok (run-v3-probe root tdir "listen_udp_smuggle" (mk-aosw3 6 binds-en v2-en v3-std apps-udp) (list "--require-v3") 1 "ERR_WOS_V3_TCP_SRV" ok))
+         (ok (run-v3-probe root tdir "listen_meta_flags" (mk-aosw3 6 binds-en v2-en v3-std apps-meta) (list "--require-v3") 1 "ERR_WOS_V3_TCP_SRV" ok))
+         ;; 4. Symlink target & .. traversal in --emit-lean refused with exit 2 without touching victim
+         (vic (sh/path-join tdir "victim.txt")) (lnk (sh/path-join tdir "LinkCert.lean"))
+         (_ (write-file vic "UNTOUCHED"))
+         (_ (sh/exec-cmd (list "ln" "-s" vic lnk) ""))
+         (r-lnk (audit root (list "--manifest" pa "--require-v3" "--emit-lean" lnk)))
+         (r-dot (audit root (list "--manifest" pa "--require-v3" "--emit-lean" (cat tdir "/../EscapeCert.lean"))))
+         (ok (chk (and (fx= (at r-lnk 0) 2) (equal (read-file vic) "UNTOUCHED") (fx= (at r-dot 0) 2))
+                  "--emit-lean refuses symlink target (victim untouched) and .. traversal with exit 2" ok))
+         ;; 5. --app with '/' (e.g. "a/end") cannot strip AlienOsWholeSystemCert_ prefix to emit a Lean keyword
+         (p-slash (sh/path-join tdir "app_slash.aosw3"))
+         (app-slash (s/replace-all (aosw3-app-store 65 "") "\"calc-store\"" "\"a/end\""))
+         (_ (write-file p-slash (mk-aosw3 6 binds-en v2-en v3-std
+                                  (cat (aosw3-app-files)
+                                       (aosw3-app-browser "(net (id 2) (kind 1) (ops 12) (sinks 8) (zones 3) (schemes 16) (tls 0) (meta 0) (flags 0) (pmin 8080) (pmax 8080) (conns 8) (redir 0) (req 4096) (resp 4096) (flow 0) (host \"*\") (path \"\"))")
+                                       (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" "") (aosw3-app-store 64 "") app-slash))))
+         (r-sl (audit root (list "--manifest" p-slash "--require-v3" "--app" "a/end" "--emit-lean" (sh/path-join tdir "SlashOut.lean"))))
+         (ok (chk (fx= (at r-sl 0) 2) "--app with slash (a/end) refuses Lean namespace prefix stripping with exit 2" ok))
+         ;; 6. V3 cert pins aosw3AnchorDigest value AND both IPv4/IPv6 Root 35 conjuncts for family-mask=3; --app prints V3 FAIL
+         (c-v6 (sh/path-join tdir "V3BothFam.lean"))
+         (r-c6 (audit root (list "--manifest" pa "--require-v3" "--emit-lean" c-v6)))
+         (ct6 (if (fx= (at r-c6 0) 0) (read-file c-v6) ""))
+         (ok (chk (and (fx= (at r-c6 0) 0)
+                       (s/contains ct6 (cat "aosw3AnchorDigest = \"" dig-anc "\""))
+                       (s/contains ct6 "os_whole_access_os_wc_tcp_srv_op_ok_typed 1 1 5 16777232 1 3 1 2")
+                       (s/contains ct6 "os_whole_access_os_wc_tcp_srv_op_ok_typed 1 1 5 16777232 1 3 2 2"))
+                  "V3 Lean cert pins exact aosw3AnchorDigest value and both IPv4/IPv6 Root 35 conjuncts" ok))
+         (r-appf (audit root (list "--manifest" (sh/path-join tdir "store_ceil_smuggle.aosw3") "--require-v3" "--app" "files")))
+         (ok (chk (and (fx= (at r-appf 0) 1) (equal (codes (at r-appf 1)) (list "ERR_WOS_V3_STORE")))
+                  "--app still prints AOSW3 V3 [FAIL] diagnostics instead of silent exit 1" ok)))
+    ok))
+
+;; AOSW4 probes: golden aosw4_digest, V4 domain/cap permutation invariance, principal KS grant projection,
+;; --require-v4 downgrade rejection, static V4 Lean cert emission + byte-exact --check + row-deletion rejection.
+(def- test-aosw4-probes ((root str)) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "os_whole_v4_audit")))
+    (if (null tdir) nil
+      (let* ((ok t)
+             (f4 (sh/path-join root "tests/fixtures/os_whole/v4_full_os.aosw4"))
+             (f3 (sh/path-join root "tests/fixtures/os_whole/v3_tcp_srv.aosw3"))
+             (cert (sh/path-join tdir "AlienOsWholeSystemCert_v4.lean"))
+             (r-ok (audit root (list "--manifest" f4 "--require-v4" "--emit-lean" cert)))
+             (r-chk (audit root (list "--manifest" f4 "--require-v4" "--check" cert)))
+             (ct (if (sh/file-p cert) (read-file cert) ""))
+             (cert-del (sh/path-join tdir "AlienOsWholeSystemCert_v4_del.lean"))
+             (_ (write-file cert-del (s/replace-all ct "    os_whole_v4_access_os_whole_v4_manifest_domain_ok_typed 64 134217792 2 0 0 0 0 15 0 = true" "    True")))
+             (r-del (audit root (list "--manifest" f4 "--require-v4" "--check" cert-del)))
+             (r-v3 (audit root (list "--manifest" f3 "--require-v4")))
+             (raw4 (read-file f4))
+             (perm4 (s/replace-all
+                      (s/replace-all raw4 "(v4-caps (boot-m5-agg boot-m5-unlock))" "(v4-caps (boot-m5-unlock boot-m5-agg))")
+                      "(v4-caps (vlt-pq-propose vlt-pq-quorum))" "(v4-caps (vlt-pq-quorum vlt-pq-propose))"))
+             (fp4 (sh/path-join tdir "v4_perm.aosw4"))
+             (_ (write-file fp4 perm4))
+             (r-perm (audit root (list "--manifest" fp4 "--require-v4")))
+             (gold "8f7d02bbf795046aafd17b7f6beb1f949076001710dea05158fd0fbc77041fa6")
+             (ok (chk (and (fx= (at r-ok 0) 0) (fx= (at r-chk 0) 0)
+                           (s/contains (at r-ok 1) (cat "aosw4_digest=" gold))
+                           (s/contains (at r-chk 1) "is byte-exact")
+                           (s/contains ct "wos_v4_digest_pinned")
+                           (s/contains ct "wos_v4_domains_all_closed")
+                           (s/contains ct "os_whole_v4_access_os_whole_v4_manifest_domain_ok_typed 2 103079346176 0 0 0 0 1 15 320 = true"))
+                      "AOSW4 golden digest, principal KS projection & byte-exact static Lean cert OK" ok))
+             (ok (chk (and (fx= (at r-perm 0) 0) (s/contains (at r-perm 1) (cat "aosw4_digest=" gold)))
+                      "AOSW4 v4-caps token-order permutation invariance preserves aosw4_digest" ok))
+             (ok (chk (and (not (fx= (at r-del 0) 0)) (s/contains (at r-del 1) "ERR_WOS_CERT"))
+                      "AOSW4 row-deleted certificate rejected by --check with ERR_WOS_CERT" ok))
+             (ok (chk (and (not (fx= (at r-v3 0) 0)) (s/contains (at r-v3 1) "ERR_WOS_VERSION"))
+                      "AOSW4 --require-v4 rejects AOSW3 manifest with ERR_WOS_VERSION" ok))
+             ;; Exact 2^52 - 1 boot-pair CLI ceiling: 4503599627370494:4503599627370495 passes host-bound audit & emits cert;
+             ;; 2^52 (4503599627370496), multi-digit overflow, 0:1, equal, descending, and leading-zero pairs reject with ERR_WOS_BIND.
+             (anc "1111111111111111111111111111111111111111111111111111111111111111")
+             (f-max (sh/path-join tdir "v4_max52.aosw4"))
+             (_ (write-file f-max (s/replace-all raw4 "(live (boot 2)" "(live (boot 4503599627370495)")))
+             (r-m0 (audit root (list "--manifest" f-max "--require-v4")))
+             (out-m0 (at r-m0 1))
+             (k-dig (s/index-of out-m0 "aosw4_digest="))
+             (d-max (if (and (fx>= k-dig 0) (fx<= (fx+ k-dig 77) (len out-m0))) (sub out-m0 (fx+ k-dig 13) (fx+ k-dig 77)) ""))
+             (o14-s "4503599627370494 1 1 1 1 1 1 1 1 1 1 1 1 1")
+             (n14-s "4503599627370495 1 2 1 1 2 1 1 2 1 1 2 1 1")
+             (s-sha (s/bytes-to-hex (sha256 (cat "AOSW4-STEP-V1|" (s/replace-all o14-s " " ",") "|" (s/replace-all n14-s " " ",")))))
+             (sn-max (sh/path-join tdir "v4_max52.aosws1"))
+             (_ (write-file sn-max (cat "(aosws1 (version 1) (policy-digest \"" d-max "\")\n"
+                                        "  (step (old " o14-s ") (new " n14-s ") (expect pass))\n"
+                                        "  (step (old 7 3 9 5 1 7 2 1 7 4 1 7 1 1) (new 7 2 9 5 1 7 2 1 7 4 1 7 1 1) (expect deny)))\n")))
+             (c-max (sh/path-join tdir "AlienOsWholeSystemCert_v4_max52.lean"))
+             (r-max-ok (audit root (list "--manifest" f-max "--require-v4" "--expect-policy-digest" d-max
+                                         "--expect-anchor" anc "--expect-boot-pair" "4503599627370494:4503599627370495"
+                                         "--expect-step-sha256" s-sha "--snapshot" sn-max "--emit-lean" c-max)))
+             (r-max-chk (audit root (list "--manifest" f-max "--require-v4" "--expect-policy-digest" d-max
+                                          "--expect-anchor" anc "--expect-boot-pair" "4503599627370494:4503599627370495"
+                                          "--expect-step-sha256" s-sha "--snapshot" sn-max "--check" c-max)))
+             (ct-max (if (sh/file-p c-max) (read-file c-max) ""))
+             (ok (chk (and (fx= (at r-m0 0) 0) (fx= (len d-max) 64)
+                           (fx= (at r-max-ok 0) 0) (fx= (at r-max-chk 0) 0)
+                           (s/contains ct-max "manifest_live_boot : Int := 4503599627370495")
+                           (s/contains ct-max "(4503599627370495 : Int) > 4503599627370494"))
+                      (cat "AOSW4 --expect-boot-pair accepts exact 2^52-1 ceiling: rc0=" (str (at r-m0 0))
+                           " dlen=" (str (len d-max)) " rc1=" (str (at r-max-ok 0)) " rc2=" (str (at r-max-chk 0))
+                           " out1=" (at r-max-ok 1)) ok))
+             (bad-pairs (list "0:4503599627370495" "4503599627370495:4503599627370495"
+                              "4503599627370496:4503599627370495" "04503599627370494:4503599627370495"
+                              "01:4503599627370495" "4503599627370495:4503599627370496"
+                              "1:4503599627370496" "1:99999999999999999999"))
+             (ok (check-bad-boot-pairs root f-max d-max anc s-sha sn-max bad-pairs ok))
+             ;; Contrast probe: valid syntax with mismatched b2 ("1:2") passes parse-boot-pair and hits distinct manifest-mismatch error.
+             (r-mis (audit root (list "--manifest" f-max "--require-v4" "--expect-policy-digest" d-max
+                                      "--expect-anchor" anc "--expect-boot-pair" "1:2"
+                                      "--expect-step-sha256" s-sha "--snapshot" sn-max)))
+             (ok (chk (and (not (fx= (at r-mis 0) 0))
+                           (s/contains (at r-mis 1) "ERR_WOS_BIND:")
+                           (not (s/contains (at r-mis 1) "requires integers 1 <= b1 < b2")))
+                      "AOSW4 valid pair 1:2 bypasses parser rejection and hits distinct manifest-boot mismatch diagnostic" ok))
+             (_ (sh/rm-rf tdir)))
+        ok))))
+
+;; Verify every invalid or > 2^52-1 --expect-boot-pair CLI argument fails specifically in parse-boot-pair / parse-pos-int.
+(def- check-bad-boot-pairs ((root str) (mf str) (dig str) (anc str) (ssha str) (sn str)
+                            (ps (list str)) (ok bool)) -> bool (!io !exec)
+  (if (null ps)
+    ok
+    (let* ((bp (car ps))
+           (r (audit root (list "--manifest" mf "--require-v4" "--expect-policy-digest" dig
+                                "--expect-anchor" anc "--expect-boot-pair" bp
+                                "--expect-step-sha256" ssha "--snapshot" sn)))
+           (ok1 (chk (and (not (fx= (at r 0) 0))
+                          (s/contains (at r 1) "ERR_WOS_BIND: --expect-boot-pair requires integers 1 <= b1 < b2"))
+                     (cat "AOSW4 parse-boot-pair rejects invalid/overflow pair '" bp "' with exact parser diagnostic") ok)))
+      (check-bad-boot-pairs root mf dig anc ssha sn (cdr ps) ok1))))
+
+;; Build a nested S-expression string of depth n for O(1)-stack render-sexp regression testing.
+(def- mk-deep-sexp ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (mk-deep-sexp (fx- n 1) (cat "(" acc ")"))))
+
+;; Build n synthetic V4Row entries for O(1)-stack v4-digest-hex regression testing.
+(def- mk-v4-rows-n ((n i64) (acc (list v4/V4Row))) -> (list v4/V4Row)
+  (if (fx<= n 0) acc (mk-v4-rows-n (fx- n 1) (cons (v4/make-v4row n 1 0 0 0 0 0 0 0 0 nil) acc))))
+
+;; Build n descending integers for O(1)-stack V2/V3 serializer regression testing.
+(def- mk-ints-n ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (mk-ints-n (fx- n 1) (cons n acc))))
+
+;; Verify os_whole_audit_v4 fails closed on malformed S-expressions (no uncaught parse-lisp crash)
+;; and handles deep S-expression rendering and 500-row V2/V3/V4 serialization in O(1) stack.
+(def- test-v4-parser-and-o1-stack () -> bool !io
+  (let* ((bad-is (v4/v4-raw-is-v4-p "\"unclosed"))
+         (bad-sp (v4/v4-split-manifest ")"))
+         (bad-hb (v4/v4-check-host-binding "00" 1 0 "" "" "" "" "" "\"unclosed"))
+         (deep-sp (v4/v4-split-manifest (cat "(aosw4 (version 4) (extra " (mk-deep-sexp 400 "1") "))")))
+         (d4-500 (v4/v4-digest-hex "00" 0 (mk-v4-rows-n 500 nil)))
+         (d2-500 (v2/v2-spec-digest-hex "00" (v2/make-v2spec 0 nil nil (mk-ints-n 500 nil) nil nil nil nil nil)))
+         (c3-500 (v3/v3-canonical-spec (v3/make-v3spec nil nil nil (mk-ints-n 500 nil) nil 0 0 ""))))
+    (chk (and (not bad-is) (res/err-p bad-sp) (res/err-p bad-hb) (res/ok-p deep-sp)
+              (fx= (len d4-500) 64) (fx= (len d2-500) 64) (fx> (len c3-500) 1000))
+         "AOSW2/3/4 safe try-parse-lisp fail-closed + O(1)-stack render-sexp/sort/digest" t)))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (ok1 (test-verdicts root))
+         (ok2 (test-trust-maps root))
+         (ok3 (test-ui-formula root))
+         (ok4 (test-digest-and-cert root))
+         (ok5 (test-regressions root))
+         (ok6 (test-aosw2-probes root))
+         (ok7 (test-aosw3-probes root))
+         (ok8 (test-aosw4-probes root))
+         (ok9 (test-v4-parser-and-o1-stack)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9)
+      (progn (print (cat "[PASS] run_os_whole_audit_test: 5 canonical tiers, " (str (len (fixtures))) " single-code fixtures, "
+                         (str (len (bad-snapshots))) " snapshot fixtures, AOSW2+AOSW3+AOSW4 probes, T-V3-DIGEST-CANON, T-V3-ERR-CODES, bind join, trust maps, UI formula, digest, certificate, "
+                         "strict CLI and per-app emission OK"))
+             0)
+      1)))
