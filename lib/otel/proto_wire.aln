@@ -51,7 +51,7 @@
 
   (import result :as res)
   (import json_scan :as scan)
-  (import protobuf_wire :as pw)
+  (import data.protobuf_wire :as pw)
   (import otel.context :as ctx)
 
   ;; Fixed OTEL_RAW_V1 header byte length.

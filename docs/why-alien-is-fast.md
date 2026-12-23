@@ -239,7 +239,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 - **ASN.1/DER ([`asn1.aln`](../lib/asn1.aln)):** Two-pass `Plan` computes exact lengths and DER SET sort order before emitting into one pre-sized `!strbuf`.
 - **Cron ([`cron.aln`](../lib/cron.aln)):** Compiles schedules into 5 raw 6-field `i64` bitmask structs for O(1) `fxand`/`fxshl` matching.
 - **CDCL SAT ([`sat.aln`](../lib/sat.aln), [`sat_arena.aln`](../lib/sat_arena.aln)):** Packs the entire solver state (watch lists, trail, EVSIDS heap, clauses, DRAT log) into one flat affine `!i32-vec` with zero bytes allocated between conflicts.
-- **TSDB, Protobuf, DNS, HTTP/2, Raft & SQLite ([`tsdb.aln`](../lib/tsdb.aln), [`protobuf.aln`](../lib/protobuf.aln), [`dns.aln`](../lib/dns.aln), [`http2.aln`](../lib/http2.aln), [`raft.aln`](../lib/raft.aln), [`sqlite.aln`](../lib/sqlite.aln)):** 56-bit word-packed Gorilla bitstreams, bounded 16-entry `FieldOrder` spines, 61-bit wire fixnums, streaming zero-materialization B-tree cursor folds, and O(1) `!i64-vec` visited-page bitmaps.
+- **TSDB, Protobuf, DNS, HTTP/2, Raft & SQLite ([`tsdb.aln`](../lib/tsdb.aln), [`protobuf.aln`](../lib/data/protobuf.aln), [`dns.aln`](../lib/dns.aln), [`http2.aln`](../lib/http2.aln), [`raft.aln`](../lib/raft.aln), [`sqlite.aln`](../lib/sqlite.aln)):** 56-bit word-packed Gorilla bitstreams, bounded 16-entry `FieldOrder` spines, 61-bit wire fixnums, streaming zero-materialization B-tree cursor folds, and O(1) `!i64-vec` visited-page bitmaps.
 
 ### Built-In Constant-Time SIMD Cryptography ([`cryptography.md`](cryptography.md))
 

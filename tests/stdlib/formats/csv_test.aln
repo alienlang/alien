@@ -1,5 +1,5 @@
 ;;; Zero-capability CSV grammar, limits, serialization and table regressions.
-(import csv :as csv)
+(import data.csv :as csv)
 (import result :as res)
 
 ;; Check both Result success and exact value equality.

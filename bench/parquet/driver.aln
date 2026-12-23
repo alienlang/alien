@@ -1,5 +1,5 @@
 ;;; Parquet timed worker. Canonical full-column SHA-256 is outside the measured interval.
-(import parquet :as pq)
+(import data.parquet :as pq)
 (import crypto :as crypto)
 (import result :as r)
 

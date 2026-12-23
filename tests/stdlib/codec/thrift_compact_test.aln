@@ -1,8 +1,8 @@
 ;;; thrift_compact suite: exact wire decoding (inline bools, delta and explicit field ids, ZigZag widths),
 ;;; encoder/decoder round trips over every value type, both historical bool-element encodings, and bounded
 ;;; rejection of malformed headers, duplicate ids, overlong varints, depth and node-budget bombs and the string cap.
-(import thrift_compact :as c)
-(import columnar_wire :as w)
+(import data.thrift_compact :as c)
+(import data.columnar_wire :as w)
 (import result :as r)
 
 ;; A byte string from a list of byte values.

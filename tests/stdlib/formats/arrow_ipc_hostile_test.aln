@@ -8,12 +8,12 @@
 ;;; per-input bound (args: [iterations [seed [bound-ms]]], default 1,500 mutants, 25 ms so emulated runs stay stable;
 ;;; campaigns pass 10).
 ;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/stdlib/formats/arrow_ipc_hostile_test.aln --run main
-(import arrow_ipc :as a)
-(import arrow_ipc_meta :as m)
-(import arrow_ipc_read :as rd)
-(import arrow_ipc_write :as w)
-(import arrow_ipc_lz4 :as z4)
-(import flatbuffers :as fb)
+(import data.arrow_ipc :as a)
+(import data.arrow_ipc_meta :as m)
+(import data.arrow_ipc_read :as rd)
+(import data.arrow_ipc_write :as w)
+(import data.arrow_ipc_lz4 :as z4)
+(import data.flatbuffers :as fb)
 (import result :as r)
 
 ;; A nullable field.

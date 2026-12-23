@@ -12,7 +12,7 @@
 ;;; and balanced braces in skipped enum options and reserved statements. Runs with `--strict-types --caps none` at
 ;;; -O1, -O2, GC64K and aarch64-linux.
 
-(import protobuf :as pb)
+(import data.protobuf :as pb)
 (import result :as res)
 
 ;; Executed check count and reversed failure labels.

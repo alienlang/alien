@@ -3,7 +3,7 @@
 ;;; Compile & run: build/alien --caps none --strict-types --lib-dir lib -O2 --file tests/stdlib/formats/yaml_r41_test.aln --run main
 ;;; Every case below failed on 127abfa (yaml #304) and is drawn from the official YAML Test Suite.
 
-(import yaml :as y)
+(import data.yaml :as y)
 (import result :as res)
 
 ;; Verifies a Result is Ok and equal under yaml-equal?.

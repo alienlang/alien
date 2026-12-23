@@ -1,5 +1,5 @@
 ;;; Zero-capability XML 1.0 grammar, DOM, namespace and resource regressions.
-(import xml :as xml)
+(import data.xml :as xml)
 (import result :as res)
 
 ;; Distinguish present empty strings from absent values.
