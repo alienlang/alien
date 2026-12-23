@@ -17,15 +17,7 @@
           validate-table validate-table-full validate-dict-chunks file? stream-schema-only
           valid? null-count int-at uint-at float-at float-bits bool-at bytes-at bytes-span decimal-at list-span
           child dict-index dict-value float-column)
-
-  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs) body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
+  (import macros :only (let-result))
 
   ;; Data model re-exported for annotations (constructors and accessors live in arrow_ipc_meta).
   (type Limits m/Limits)
@@ -62,18 +54,18 @@
 
   ;; Decodes the Schema message that must open a stream.
   (def- schema-frame ((s str) (lim m/Limits)) -> (r/Result (pair m/Schema i64) str)
-    (ok-let ((fr (rd/read-frame s 0 (len s) lim)))
+    (let-result ((fr (rd/read-frame s 0 (len s) lim)))
       (match fr
         ((rd/EndOfStream _n) (r/Err "arrow: stream has no schema message"))
         ((rd/Framed msg _b next)
          (cond ((not (fx= (m/message-kind msg) 1)) (r/Err "arrow: stream does not start with a schema message"))
                ((not (fx= (m/message-body msg) 0)) (r/Err "arrow: schema message must have zero body length"))
-               (t (ok-let ((sc (m/parse-schema (m/message-header msg) lim))) (r/Ok (cons sc next)))))))))
+               (t (let-result ((sc (m/parse-schema (m/message-header msg) lim))) (r/Ok (cons sc next)))))))))
 
   ;; Opens a stream under explicit limits, reading only its schema.
   (def stream-open-limited ((s str) (lim m/Limits)) -> (r/Result Stream str)
     (if (not (limits-ok? lim)) (r/Err "arrow: invalid limits")
-      (ok-let ((x (schema-frame s lim)))
+      (let-result ((x (schema-frame s lim)))
         (r/Ok (make-stream s (car x) (cdr x) (rd/empty-dicts) (rd/dict-fields (m/schema-fields (car x)) 0 (map)) lim 0 0 nil)))))
 
   ;; Opens a stream under the default limits.
@@ -81,7 +73,7 @@
 
   ;; Decodes only the schema of a stream.
   (def stream-schema-only ((s str)) -> (r/Result m/Schema str)
-    (ok-let ((x (schema-frame s (m/default-limits)))) (r/Ok (car x))))
+    (let-result ((x (schema-frame s (m/default-limits)))) (r/Ok (car x))))
 
   ;; Field indices 0 .. n - 1.
   (def- all-indices ((n i64) (acc (list i64))) -> (vec i64)
@@ -101,7 +93,7 @@
   ;; Decompresses planned jobs (in parallel when worthwhile) after charging their declared sizes to the byte
   ;; budget; returns the results in job order and the updated byte count.
   (def- run-planned ((js (list (pair i64 rd/Job))) (used i64) (lim m/Limits)) -> (r/Result (pair (vec (r/Result m/Buf str)) i64) str)
-    (ok-let ((total (jobs-cost js 0 (fx- (m/limits-bytes lim) used)))) (r/Ok (cons (rd/run-jobs (job-vec js nil)) (fx+ used total)))))
+    (let-result ((total (jobs-cost js 0 (fx- (m/limits-bytes lim) used)))) (r/Ok (cons (rd/run-jobs (job-vec js nil)) (fx+ used total)))))
 
   ;; Files results k .. k + len(js) - 1 under the buffer indices of js; returns the map and the next result index.
   (def- buffers-of ((js (list (pair i64 rd/Job))) (rs (vec (r/Result m/Buf str))) (k i64) (out (map i64 m/Buf)))
@@ -114,11 +106,11 @@
   ;; Decompresses the jobs of one message ahead of loading it.
   (def- predecompress ((js (list (pair i64 rd/Job))) (used i64) (lim m/Limits)) -> (r/Result (pair (map i64 m/Buf) i64) str)
     (if (null js) (r/Ok (cons (map) used))
-      (ok-let ((x (run-planned js used lim)) (m (buffers-of js (car x) 0 (map)))) (r/Ok (cons (car m) (cdr x))))))
+      (let-result ((x (run-planned js used lim)) (bm (buffers-of js (car x) 0 (map)))) (r/Ok (cons (car bm) (cdr x))))))
 
   ;; Applies a dictionary batch to the stream state.
   (def- stream-dict ((st Stream) (msg m/Message) (body i64) (next i64) (pre (map i64 m/Buf)) (used i64)) -> (r/Result Stream str)
-    (ok-let ((d (m/parse-dictionary-batch (m/message-header msg) (stream-lim st)))
+    (let-result ((d (m/parse-dictionary-batch (m/message-header msg) (stream-lim st)))
              (x (rd/load-dictionary (stream-src st) body (m/message-body msg) d (stream-fields st) (stream-dicts st) nil
                                     (stream-lim st) used pre)))
       (r/Ok (make-stream (stream-src st) (stream-schema st) next (car x) (stream-fields st) (stream-lim st) (cdr x)
@@ -128,9 +120,9 @@
   (def- message-jobs ((st Stream) (msg m/Message) (body i64) (sel (vec i64))) -> (r/Result (list (pair i64 rd/Job)) str)
     (let ((sc (stream-schema st)) (lim (stream-lim st)))
       (case (m/message-kind msg)
-        ((2) (ok-let ((d (m/parse-dictionary-batch (m/message-header msg) lim)))
+        ((2) (let-result ((d (m/parse-dictionary-batch (m/message-header msg) lim)))
                (rd/plan-dictionary (stream-src st) body (m/message-body msg) d (stream-fields st) lim)))
-        ((3) (ok-let ((h (m/parse-record-batch (m/message-header msg) lim)))
+        ((3) (let-result ((h (m/parse-record-batch (m/message-header msg) lim)))
                (rd/plan-batch (stream-src st) body (m/message-body msg) h sc sel lim)))
         (else (r/Ok nil)))))
 
@@ -142,14 +134,14 @@
                                                       (stream-lim st) used (stream-count st) t))))
       ((rd/Framed msg body next)
        (case (m/message-kind msg)
-         ((2) (ok-let ((st2 (stream-dict st msg body next pre used))) (r/Ok (cons nil st2))))
+         ((2) (let-result ((st2 (stream-dict st msg body next pre used))) (r/Ok (cons nil st2))))
          ((3) (stream-batch st msg body next pre used sel))
          (else (r/Err "arrow: unexpected schema message inside a stream"))))))
 
   ;; Reads the next frame of a stream, refusing a message past the message limit (the end of the stream is not a
   ;; message, so a stream of exactly the limit reads to its end).
   (def- next-frame ((st Stream)) -> (r/Result rd/Frame str)
-    (ok-let ((fr (rd/read-frame (stream-src st) (stream-pos st) (len (stream-src st)) (stream-lim st))))
+    (let-result ((fr (rd/read-frame (stream-src st) (stream-pos st) (len (stream-src st)) (stream-lim st))))
       (match fr
         ((rd/Framed _m _b _n) (if (fx>= (stream-count st) (m/limits-batches (stream-lim st))) (r/Err "arrow: stream exceeds the batch limit") (r/Ok fr)))
         (_ (r/Ok fr)))))
@@ -157,7 +149,7 @@
   ;; Advances stream cursor reusing precomputed all-column selection vector sel.
   (def- stream-next-sel ((st Stream) (sel (vec i64))) -> (r/Result (pair (? m/Batch) Stream) str)
     (if (stream-done st) (r/Ok (cons nil st))
-      (ok-let ((fr (next-frame st))
+      (let-result ((fr (next-frame st))
                (js (match fr ((rd/Framed msg body _n) (message-jobs st msg body sel)) (_ (r/Ok nil))))
                (pre (predecompress js (stream-used st) (stream-lim st)))
                (x (stream-step st fr (car pre) (cdr pre) sel)))
@@ -173,7 +165,7 @@
   (def- stream-batch ((st Stream) (msg m/Message) (body i64) (next i64) (pre (map i64 m/Buf)) (used i64) (sel (vec i64)))
     -> (r/Result (pair (? m/Batch) Stream) str)
     (let ((sc (stream-schema st)))
-      (ok-let ((h (m/parse-record-batch (m/message-header msg) (stream-lim st)))
+      (let-result ((h (m/parse-record-batch (m/message-header msg) (stream-lim st)))
                (x (rd/load-batch (stream-src st) body (m/message-body msg) h sc sel
                                  (stream-dicts st) (stream-lim st) used pre)))
         (r/Ok (cons (car x) (make-stream (stream-src st) sc next (stream-dicts st) (stream-fields st) (stream-lim st) (cdr x)
@@ -182,12 +174,12 @@
   ;; Scans every frame of a stream (up to the message limit) with its decompression jobs, without loading any.
   (def- scan ((st Stream) (pos i64) (count i64) (sel (vec i64)) (acc (list (pair rd/Frame (list (pair i64 rd/Job))))))
     -> (r/Result (list (pair rd/Frame (list (pair i64 rd/Job)))) str)
-    (ok-let ((fr (rd/read-frame (stream-src st) pos (len (stream-src st)) (stream-lim st))))
+    (let-result ((fr (rd/read-frame (stream-src st) pos (len (stream-src st)) (stream-lim st))))
       (match fr
         ((rd/EndOfStream _n) (r/Ok (reverse (cons (cons fr nil) acc))))
         ((rd/Framed msg body next)
          (if (fx>= count (m/limits-batches (stream-lim st))) (r/Err "arrow: stream exceeds the batch limit")
-           (ok-let ((js (message-jobs st msg body sel))) (scan st next (fx+ count 1) sel (cons (cons fr js) acc))))))))
+           (let-result ((js (message-jobs st msg body sel))) (scan st next (fx+ count 1) sel (cons (cons fr js) acc))))))))
 
   ;; All jobs of scanned frames, in order: each frame's jobs are prepended in reverse and the result reversed once,
   ;; so collecting is linear in the number of jobs.
@@ -202,16 +194,16 @@
   (def- replay ((st Stream) (fs (list (pair rd/Frame (list (pair i64 rd/Job))))) (rs (vec (r/Result m/Buf str))) (k i64) (used i64)
                 (sel (vec i64)) (acc (list m/Batch))) -> (r/Result Table str)
     (if (null fs) (r/Ok (make-table (stream-schema st) (reverse acc) nil))
-      (ok-let ((pre (buffers-of (cdr (car fs)) rs k (map))) (x (stream-step st (car (car fs)) (car pre) used sel)))
+      (let-result ((pre (buffers-of (cdr (car fs)) rs k (map))) (x (stream-step st (car (car fs)) (car pre) used sel)))
         (let ((b (car x)))
           (replay (cdr x) (cdr fs) rs (cdr pre) (stream-used (cdr x)) sel (if (null b) acc (cons b acc)))))))
 
   ;; Reads a whole stream under explicit limits: one scan plans every message, all compressed buffers are
   ;; decompressed together in parallel (their declared sizes charged first), then the messages are applied in order.
   (def read-stream-limited ((s str) (lim m/Limits)) -> (r/Result Table str)
-    (ok-let ((st (stream-open-limited s lim)))
+    (let-result ((st (stream-open-limited s lim)))
       (let ((sel (all-indices (len (m/schema-fields (stream-schema st))) nil)))
-        (ok-let ((fs (scan st (stream-pos st) 0 sel nil)) (x (run-planned (all-jobs fs nil) 0 lim)))
+        (let-result ((fs (scan st (stream-pos st) 0 sel nil)) (x (run-planned (all-jobs fs nil) 0 lim)))
           (replay st fs (car x) 0 (cdr x) sel nil)))))
 
   ;; Reads a whole stream under the default limits.
@@ -247,12 +239,12 @@
   (def- load-file-dicts ((s str) (ft m/Footer) (limit i64) (lim m/Limits) (i i64) (ds rd/Dicts) (used i64)
                          (fields (map int m/Field))) -> (r/Result (pair rd/Dicts i64) str)
     (if (fx= i (m/block-count (m/footer-dicts ft))) (r/Ok (cons ds used))
-      (ok-let ((b (m/block-at (m/footer-dicts ft) i)) (fr (rd/block-frame s b limit lim)))
+      (let-result ((b (m/block-at (m/footer-dicts ft) i)) (fr (rd/block-frame s b limit lim)))
         (match fr
           ((rd/EndOfStream _n) (r/Err "arrow: empty dictionary block"))
           ((rd/Framed msg body _next)
            (if (not (fx= (m/message-kind msg) 2)) (r/Err "arrow: dictionary block does not hold a dictionary batch")
-             (ok-let ((d (m/parse-dictionary-batch (m/message-header msg) lim))
+             (let-result ((d (m/parse-dictionary-batch (m/message-header msg) lim))
                       (js (rd/plan-dictionary s body (m/message-body msg) d fields lim))
                       (pre (predecompress js used lim))
                       (x (rd/load-dictionary s body (m/message-body msg) d fields ds t lim (cdr pre) (car pre))))
@@ -266,7 +258,7 @@
             ((or (fx< n 18) (not (string-eq-at s 0 "ARROW1")) (not (string-eq-at s (fx- n 6) "ARROW1"))) (r/Err "arrow: not an Arrow IPC file"))
             (t (let* ((fl (bytes-u32-at s (fx- n 10))) (fs (fx- (fx- n 10) fl)))
                  (if (or (fx>= fl 2147483648) (fx> fl (m/limits-metadata lim)) (fx< fs 8)) (r/Err "arrow: invalid footer length")
-                   (ok-let ((ft (m/parse-footer s fs (fx- n 10) lim)) (_b (m/check-blocks ft fs))
+                   (let-result ((ft (m/parse-footer s fs (fx- n 10) lim)) (_b (m/check-blocks ft fs))
                             (x (load-file-dicts s ft fs lim 0 (rd/empty-dicts) 0 (rd/dict-fields (m/schema-fields (m/footer-schema ft)) 0 (map)))))
                      (r/Ok (make-file s ft fs (car x) lim (cdr x))))))))))
 
@@ -278,12 +270,12 @@
 
   ;; Locates record batch i: its block, frame and RecordBatch header.
   (def- locate ((f File) (i i64)) -> (r/Result Loc str)
-    (ok-let ((b (m/block-at (m/footer-batches (file-footer f)) i)) (fr (rd/block-frame (file-src f) b (file-limit f) (file-lim f))))
+    (let-result ((b (m/block-at (m/footer-batches (file-footer f)) i)) (fr (rd/block-frame (file-src f) b (file-limit f) (file-lim f))))
       (match fr
         ((rd/EndOfStream _n) (r/Err "arrow: empty record batch block"))
         ((rd/Framed msg body _next)
          (if (not (fx= (m/message-kind msg) 3)) (r/Err "arrow: record batch block does not hold a record batch")
-           (ok-let ((h (m/parse-record-batch (m/message-header msg) (file-lim f)))) (r/Ok (make-loc h body (m/message-body msg)))))))))
+           (let-result ((h (m/parse-record-batch (m/message-header msg) (file-lim f)))) (r/Ok (make-loc h body (m/message-body msg)))))))))
 
   ;; The projection as a vector (nil selects every column).
   (def- selection-of ((f File) (sel (list i64))) -> (vec i64)
@@ -301,7 +293,7 @@
 
   ;; Reads record batch i with the selected columns, decompressing its buffers in parallel.
   (def- batch-at ((f File) (i i64) (sel (vec i64)) (used i64)) -> (r/Result (pair m/Batch i64) str)
-    (ok-let ((l (locate f i)) (js (loc-jobs f l sel)) (pre (predecompress js used (file-lim f)))) (loc-load-mode f l sel (car pre) (cdr pre) t)))
+    (let-result ((l (locate f i)) (js (loc-jobs f l sel)) (pre (predecompress js used (file-lim f)))) (loc-load-mode f l sel (car pre) (cdr pre) t)))
 
   ;; The dictionaries of an open file.
   (def- file-dicts-of ((f File)) -> rd/Dicts (file-dicts f))
@@ -309,17 +301,17 @@
   ;; Random access: record batch i with a column projection (top-level field indices in output order; nil selects
   ;; every column). Unselected columns are skipped without reading or decompressing their buffers.
   (def file-batch ((f File) (i i64) (sel (list i64))) -> (r/Result m/Batch str)
-    (ok-let ((x (batch-at f i (selection-of f sel) (file-used f)))) (r/Ok (car x))))
+    (let-result ((x (batch-at f i (selection-of f sel) (file-used f)))) (r/Ok (car x))))
 
   ;; Like file-batch, with the projection given as a vector.
   (def file-batch-limited ((f File) (i i64) (sel (vec i64))) -> (r/Result m/Batch str)
-    (ok-let ((x (batch-at f i sel (file-used f)))) (r/Ok (car x))))
+    (let-result ((x (batch-at f i sel (file-used f)))) (r/Ok (car x))))
 
   ;; Locates and plans batches i .. count - 1.
   (def- plan-all ((f File) (i i64) (sel (vec i64)) (acc (list (pair Loc (list (pair i64 rd/Job))))))
     -> (r/Result (list (pair Loc (list (pair i64 rd/Job)))) str)
     (if (fx= i (file-batch-count f)) (r/Ok (reverse acc))
-      (ok-let ((l (locate f i)) (js (loc-jobs f l sel))) (plan-all f (fx+ i 1) sel (cons (cons l js) acc)))))
+      (let-result ((l (locate f i)) (js (loc-jobs f l sel))) (plan-all f (fx+ i 1) sel (cons (cons l js) acc)))))
 
   ;; All jobs of planned batches, in order, collected in linear time and O(1) stack.
   (def- plan-jobs ((ps (list (pair Loc (list (pair i64 rd/Job))))) (acc (list (pair i64 rd/Job)))) -> (list (pair i64 rd/Job))
@@ -332,9 +324,9 @@
     (if (null ps)
       (let ((bs (reverse acc)))
         (if full?
-          (ok-let ((_v (rd/validate-batches-parallel bs nil))) (r/Ok (make-table (file-schema f) bs (file-meta f))))
+          (let-result ((_v (rd/validate-batches-parallel bs nil))) (r/Ok (make-table (file-schema f) bs (file-meta f))))
           (r/Ok (make-table (file-schema f) bs (file-meta f)))))
-      (ok-let ((pre (buffers-of (cdr (car ps)) rs k (map))) (x (loc-load-mode f (car (car ps)) sel (car pre) used nil)))
+      (let-result ((pre (buffers-of (cdr (car ps)) rs k (map))) (x (loc-load-mode f (car (car ps)) sel (car pre) used nil)))
         (load-all f (cdr ps) sel rs (cdr pre) (cdr x) full? (cons (car x) acc)))))
 
   ;; Single-pass direct loader for uncompressed files: locates and loads batches without plan-all/run-planned/buffers-of
@@ -344,13 +336,13 @@
     (if (fx= i cnt)
       (let ((bs (reverse acc)))
         (if (and full? (not inline-val?))
-          (ok-let ((_v (rd/validate-batches-parallel bs nil))) (r/Ok (make-table (file-schema f) bs (file-meta f))))
+          (let-result ((_v (rd/validate-batches-parallel bs nil))) (r/Ok (make-table (file-schema f) bs (file-meta f))))
           (r/Ok (make-table (file-schema f) bs (file-meta f)))))
-      (ok-let ((l (locate f i)))
+      (let-result ((l (locate f i)))
         (if (fx< (m/rbheader-codec (loc-hdr l)) 0)
-          (ok-let ((x (loc-load-mode f l sel empty-pre used inline-val?)))
+          (let-result ((x (loc-load-mode f l sel empty-pre used inline-val?)))
             (file-table-direct f (fx+ i 1) cnt sel (cdr x) empty-pre full? inline-val? (cons (car x) acc)))
-          (ok-let ((js0 (loc-jobs f l sel))
+          (let-result ((js0 (loc-jobs f l sel))
                    (ps-rest (plan-all f (fx+ i 1) sel (list (cons l js0))))
                    (x (run-planned (plan-jobs ps-rest nil) used (file-lim f))))
             (load-all f ps-rest sel (car x) 0 (cdr x) full? acc))))))
@@ -392,7 +384,7 @@
              (r/Err (cat "arrow: array type does not match field " (m/field-name f))))
             ((null de)
              (if (not (null d)) (r/Err "arrow: dictionary array for a plain field")
-               (ok-let ((_s (cond ((and inside-dict? utf8-full?) (rd/validate-array-full a))
+               (let-result ((_s (cond ((and inside-dict? utf8-full?) (rd/validate-array-full a))
                                   (inside-dict? (rd/validate-array a))
                                   (t (rd/validate-array-structural a)))))
                  (r/Ok (cons (cons (TCKids (m/field-children f) (m/array-children a) 0 nd inside-dict?) rest) seen)))))
@@ -405,7 +397,7 @@
                       (start (at ck 0)) (tot (at ck 1)) (hit? (at ck 2)))
                  (if (fx< tot 0)
                    (r/Err "arrow: invalid dictionary chunk count")
-                   (ok-let ((_s (cond ((and inside-dict? utf8-full?) (rd/validate-array-full-nodict a))
+                   (let-result ((_s (cond ((and inside-dict? utf8-full?) (rd/validate-array-full-nodict a))
                                       (inside-dict? (rd/validate-array-nodict a))
                                       (t (rd/validate-array-structural-nodict a)))))
                      (let ((seen1 (if hit? seen (put seen id (rd/dict-cache-update prev cs tot vf)))))
@@ -423,13 +415,13 @@
            (cond ((not (fx= (len fs) (len as))) (r/Err "arrow: child array count does not match the field"))
                  ((fx= i (len fs)) (tbl-check-loop tail utf8-full? seen))
                  (t (let ((t1 (if (fx< (fx+ i 1) (len fs)) (cons (TCKids fs as (fx+ i 1) depth inside-dict?) tail) tail)))
-                      (ok-let ((nxt (tbl-check-one (at fs i) (at as i) (fx+ depth 1) inside-dict? utf8-full? t1 seen)))
+                      (let-result ((nxt (tbl-check-one (at fs i) (at as i) (fx+ depth 1) inside-dict? utf8-full? t1 seen)))
                         (tbl-check-loop (car nxt) utf8-full? (cdr nxt)))))))
           ((TCChunks vf cs i depth)
            (if (fx= i (len cs))
              (tbl-check-loop tail utf8-full? seen)
              (let ((t1 (if (fx< (fx+ i 1) (len cs)) (cons (TCChunks vf cs (fx+ i 1) depth) tail) tail)))
-               (ok-let ((nxt (tbl-check-one vf (at cs i) (fx+ depth 1) t utf8-full? t1 seen)))
+               (let-result ((nxt (tbl-check-one vf (at cs i) (fx+ depth 1) t utf8-full? t1 seen)))
                  (tbl-check-loop (car nxt) utf8-full? (cdr nxt))))))))))
 
   ;; True when flds is the identity permutation [0, 1, ..., len(flds) - 1] (zero-alloc fast path).
@@ -475,14 +467,14 @@
                (r/Err "arrow: batch field indices do not match the schema"))
               ((or (fx< n 0) (not (tbl-lengths-ok? cs 0 n))) (r/Err "arrow: column length differs from the batch length"))
               (t (let ((efs (if id? fs (tbl-fields-select fs flds 0 nil))))
-                   (ok-let ((seen1 (tbl-check-loop (list (TCKids efs cs 0 0 nil)) utf8-full? seen)))
+                   (let-result ((seen1 (tbl-check-loop (list (TCKids efs cs 0 0 nil)) utf8-full? seen)))
                      (validate-batch-trees sc (cdr bs) utf8-full? seen1))))))))
 
   ;; Runs full validation (schema validity, schema match, batch/column lengths, structural invariants, deduplicated
   ;; dictionary chunks, monotonic offsets, and dictionary index bounds) over every batch of a Table.
   (def validate-table ((tb Table)) -> (r/Result bool str)
     (let ((sc (table-schema tb)) (bs (table-batches tb)))
-      (ok-let ((_sc (m/validate-schema sc))
+      (let-result ((_sc (m/validate-schema sc))
                (_s (validate-batch-trees sc bs nil (map))))
         (rd/validate-batches-parallel bs nil))))
 
@@ -490,20 +482,20 @@
   ;; and verifying exact validity bitmap null counts via hardware popcnt (matching PyArrow Table.validate(full=True)).
   (def validate-table-full ((tb Table)) -> (r/Result bool str)
     (let ((sc (table-schema tb)) (bs (table-batches tb)))
-      (ok-let ((_sc (m/validate-schema sc))
+      (let-result ((_sc (m/validate-schema sc))
                (_s (validate-batch-trees sc bs t (map))))
         (rd/validate-batches-parallel-full bs nil))))
 
   ;; Reads a whole file or stream (told apart by the file magic) under explicit limits with full validation.
   (def read-ipc-limited ((s str) (lim m/Limits)) -> (r/Result Table str)
-    (if (file? s) (ok-let ((f (open-file-limited s lim))) (file-table f)) (read-stream-limited s lim)))
+    (if (file? s) (let-result ((f (open-file-limited s lim))) (file-table f)) (read-stream-limited s lim)))
 
   ;; Reads a whole file or stream under the default limits with full validation.
   (def read-ipc ((s str)) -> (r/Result Table str) (read-ipc-limited s (m/default-limits)))
 
   ;; Reads a whole file or stream under explicit limits with O(1) structural validation (streams validate fully).
   (def read-ipc-structural-limited ((s str) (lim m/Limits)) -> (r/Result Table str)
-    (if (file? s) (ok-let ((f (open-file-limited s lim))) (file-table-structural f)) (read-stream-limited s lim)))
+    (if (file? s) (let-result ((f (open-file-limited s lim))) (file-table-structural f)) (read-stream-limited s lim)))
 
   ;; Reads a whole file or stream under the default limits with O(1) structural validation.
   (def read-ipc-structural ((s str)) -> (r/Result Table str) (read-ipc-structural-limited s (m/default-limits)))

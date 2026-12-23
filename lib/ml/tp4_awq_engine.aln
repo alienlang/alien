@@ -26,6 +26,7 @@
           tp4-batch-empty tp4-batch-add4 tp4-batch-compile tp4-batch-run! tp4-batch-dma-ar-add
           tp4-sv-prep-cmd tp4-head-batch-add tp4-head-rr-list tp4-run-head-map!
           tp4-dma-warmup! tp4-upload-dec-half! tp4-upload-dec-pair! tp4-upload-meta-half! tp4-upload-meta-pair!)
+  (import internal_util :only (cmds4))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure helpers & wire formatting
@@ -189,14 +190,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Parallel 4-GPU Pipelined AF_UNIX Daemon Transport
   ;; ---------------------------------------------------------------------------
-
-  ;; Expands body for ranks 0..3 into a 4-element command list without closure allocation.
-  (defmacro cmds4 (r body)
-    (list 'list
-          (list 'let (list (list r 0)) body)
-          (list 'let (list (list r 1)) body)
-          (list 'let (list (list r 2)) body)
-          (list 'let (list (list r 3)) body)))
 
   ;; Monotonic-ish positive request id.
   (def- next-rid () -> str !io

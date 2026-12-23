@@ -23,15 +23,7 @@
           column-float-bits column-null-count null-bitmap column-type
           RowCursor rows-start rows-next Repeated NullList Entries flatten-list flatten-map
           stats-min stats-max stats-null-count decimal-unscaled int96-nanos logical-int double-bits single-bits)
-
-  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs) body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
+  (import macros :only (let-result))
 
   ;; Footer-level types re-exported so callers can annotate them without importing parquet_meta.
   (type File m/File)
@@ -150,7 +142,7 @@
   (def- prep-all ((ps (list p/Page)) (ty i64) (wd i64) (defs i64-vec) (mx i64) (dn i64) (out (list v/Prep)))
     -> (r/Result (list v/Prep) str)
     (if (null ps) (r/Ok (reverse out))
-      (ok-let ((pr (v/validate-page (car ps) ty wd defs mx dn)))
+      (let-result ((pr (v/validate-page (car ps) ty wd defs mx dn)))
         (prep-all (cdr ps) ty wd defs mx dn (cons pr out)))))
 
   ;; The dictionary as a byte segment (for byte-array columns), else nil.
@@ -563,7 +555,7 @@
                (r/Ok (make-built (v/Floats fv (v/nan-map (v/float-nans pr ty (v/dict-nan-map dv) defs mx nil) (map))) 0))))))
         ((and (not (null dv)) (not (null (p/scan-pages sc))) (dict-pages? (p/scan-pages sc)))
          (r/Ok (make-built (v/Dict (v/fill-index pr defs mx (i64-vec-make n 0)) dv) 0)))
-        (t (ok-let ((gs (v/byte-segs pr ty wd (dict-seg dv) defs mx room 0 nil)))
+        (t (let-result ((gs (v/byte-segs pr ty wd (dict-seg dv) defs mx room 0 nil)))
              (r/Ok (make-built (v/Bytes (car gs)) (cdr gs))))))))
 
   ;; True when some page holds dictionary indices or RLE booleans, which validation decodes into side vectors.
@@ -751,16 +743,16 @@
   ;; Full scan-chunk decoder for columns not handled by the required-PLAIN fast path (dictionary, nullable, delta, etc.).
   (def- decode-step-slow ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec)) -> (r/Result Step str)
     (let ((leaf (m/chunk-leaf c)))
-      (ok-let ((sck (p/scan-chunk s c bg))
+      (let-result ((sck (p/scan-chunk s c bg))
                (bg1 (p/charge (p/scan-budget sck) (chunk-cost sck leaf)))
                (defs (chunk-defs sck (m/leaf-def leaf)))
                (reps (chunk-reps sck (m/leaf-rep leaf) rows))
                (dv (chunk-dict sck leaf tab)))
         (let ((fast (fast-dict-built sck leaf dv defs)))
           (if (not (null fast))
-            (ok-let ((bt fast) (bg2 (p/charge bg1 (built-used bt))))
+            (let-result ((bt fast) (bg2 (p/charge bg1 (built-used bt))))
               (r/Ok (make-step (make-column leaf g (p/scan-entries sck) defs reps (built-vals bt) (m/chunk-stats c) rows tab) bg2)))
-            (ok-let ((pr (prep-all (p/scan-pages sck) (m/leaf-type leaf) (m/leaf-width leaf) defs (m/leaf-def leaf)
+            (let-result ((pr (prep-all (p/scan-pages sck) (m/leaf-type leaf) (m/leaf-width leaf) defs (m/leaf-def leaf)
                                    (if (null dv) 0 (v/vals-count dv)) nil))
                      (bt (chunk-values sck pr leaf dv defs tab (p/budget-raw bg1)))
                      (bg2 (p/charge bg1 (built-used bt))))
@@ -776,7 +768,7 @@
   ;; Decodes one local column chunk under the read budget, returning the column and the remaining budget.
   (def decode-chunk ((s str) (c m/Chunk) (g i64) (rows i64) (bg p/Budget) (tab f64-vec))
     -> (r/Result (pair Column p/Budget) str)
-    (ok-let ((st (decode-step s c g rows bg tab)))
+    (let-result ((st (decode-step s c g rows bg tab)))
       (r/Ok (cons (step-column st) (step-budget st)))))
 
   ;; Exact path component match over the leaf vector; returns the leaf index or -1.
@@ -909,13 +901,13 @@
         ((not (and (fx>= (limits-bytes lim) 0) (fx>= (limits-pages lim) 0) (fx>= (limits-values lim) 0)))
          (r/Err "parquet: invalid read limits"))
         ((not (valid-groups? groups n seen)) (r/Err "parquet: invalid or duplicate row group"))
-        (t (ok-let ((want (if (null paths) (r/Ok (vec-make nl t)) (projection (m/file-leaves f) paths (vec-make nl nil)))))
+        (t (let-result ((want (if (null paths) (r/Ok (vec-make nl t)) (projection (m/file-leaves f) paths (vec-make nl nil)))))
              (r/Ok (cons want (if (null groups) (all-groups (fx- n 1) nil) groups))))))))
 
   ;; Reads the projected leaves (exact path component lists) of the selected row groups under explicit limits;
   ;; empty projection and group lists select everything.
   (def read-limited ((f m/File) (paths (list (list str))) (groups (list i64)) (lim Limits)) -> (r/Result (list Batch) str)
-    (ok-let ((sel (selection f paths groups lim)))
+    (let-result ((sel (selection f paths groups lim)))
       (read-all-sc f (cdr sel) (car sel) 0 (p/make-budget (limits-bytes lim) (limits-pages lim) (limits-values lim))
                    nil nil (u8-vec-make 0 0) 0 nil (i64-vec-make 0 0) (f64-vec-make 0 0.0))))
 
@@ -930,7 +922,7 @@
   (def read-column ((f m/File) (g i64) (leaf i64)) -> (r/Result Column str)
     (let ((c (chunk-of f g leaf)) (lim (default-limits)))
       (if (null c) (r/Err "parquet: row group or leaf out of range")
-        (ok-let ((x (decode-chunk (m/file-bytes f) c g (group-rows f g)
+        (let-result ((x (decode-chunk (m/file-bytes f) c g (group-rows f g)
                                   (p/make-budget (limits-bytes lim) (limits-pages lim) (limits-values lim)) (m/file-pow2 f))))
           (r/Ok (car x))))))
 
@@ -977,7 +969,7 @@
   ;; run out on a file the whole limits admit (pages or byte arrays skewed toward one chunk); any such budget error
   ;; falls back to read-limited, so read-parallel accepts exactly the files read-limited accepts.
   (def read-parallel ((f m/File) (paths (list (list str))) (groups (list i64)) (lim Limits)) -> (r/Result (list Batch) str)
-    (ok-let ((sel (selection f paths groups lim)))
+    (let-result ((sel (selection f paths groups lim)))
       (let* ((ts (task-list f (cdr sel) (car sel) 0 nil)) (n (len ts)) (total (entries-total ts 0)))
         (cond
           ((fx= n 0) (r/Ok (map-empty f (cdr sel) nil)))
@@ -1343,12 +1335,12 @@
            ((NullList) (match (car vs) ((NullList) (map-rows (cdr ks) (cdr vs) (cons (r/None) out)))
                          (_ (r/Err "parquet: mismatched map validity"))))
            ((Entries a) (match (car vs)
-                          ((Entries b) (ok-let ((x (map-row a b nil))) (map-rows (cdr ks) (cdr vs) (cons (r/Some x) out))))
+                          ((Entries b) (let-result ((x (map-row a b nil))) (map-rows (cdr ks) (cdr vs) (cons (r/Some x) out))))
                           (_ (r/Err "parquet: mismatched map validity"))))))))
 
   ;; Reconstructs one-level MAP rows from the key and value leaves of the same map.
   (def flatten-map ((keys Column) (values Column)) -> (r/Result (list (r/Option (list (pair Cell Cell)))) str)
-    (ok-let ((ks (flatten-list keys)) (vs (flatten-list values))) (map-rows ks vs nil)))
+    (let-result ((ks (flatten-list keys)) (vs (flatten-list values))) (map-rows ks vs nil)))
 
   ;; Decodes a PLAIN-encoded statistics bound for the leaf's physical type (nil when absent or malformed).
   ;; Uses direct zero-allocation inline IEEE-754 loads (bytes-f32-at / bytes-f64-at).

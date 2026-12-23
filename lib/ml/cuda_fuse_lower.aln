@@ -31,6 +31,7 @@
           fz-use-counts fz-alias-fold fz-view-plan fz-plan-group fz-kernel-budget-ok-p
           FzPlan fzplan-p fzplan-name fzplan-out-dt fzplan-numel fzplan-block fzplan-leaves fzplan-stored fzplan-vq
           fz-plan-launch-args fz-plan-nthreads fz-build-kernel fz-kernel-ast)
+  (import internal_util :as _iu)
   ;; Environment switches (read once per ml-run! from /proc/self/environ, zero fork)
   ;; Reads the raw NUL-separated process environment block, or "" when /proc is unavailable (switches default).
   (def fz-env-read () -> str (!fs-ro !try)
@@ -483,16 +484,6 @@
         (or (and (not (null op)) (view-op-p op))
             (and (not (null op)) (eq op 'fill))
             (any-const-or-view-p (cdr ins))))))
-  ;; Returns the lowercase hexadecimal digit for a 4-bit nibble.
-  (def- hex-nibble ((v i64)) -> str
-    (string-ref "0123456789abcdef" (fxand v 15)))
-  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
-  (def- u32-to-hex8 ((v i64)) -> str
-    (let ((u (num/u32-mask v)))
-      (cat (hex-nibble (fxshr u 28)) (hex-nibble (fxshr u 24))
-           (hex-nibble (fxshr u 20)) (hex-nibble (fxshr u 16))
-           (hex-nibble (fxshr u 12)) (hex-nibble (fxshr u 8))
-           (hex-nibble (fxshr u 4)) (hex-nibble u))))
   ;; Converts a numeric or boolean fill value to f64.
   (def- to-f64 ((v any)) -> f64
     (cond
@@ -503,12 +494,12 @@
   ;; Formats a constant as a KERNEL_LAUNCH scalar token value (bit-identical to exec_rt's FILL scalars).
   (def- fmt-const-val ((dt sym) (v any)) -> str
     (cond
-      ((eq dt 'f32) (cat "0x" (u32-to-hex8 (bc/f32-to-bits (to-f64 v)))))
-      ((eq dt 'bf16) (cat "0x" (u32-to-hex8 (bc/f32-to-bits (bc/bits-to-bf16 (bc/bf16-to-bits (to-f64 v)))))))
-      ((eq dt 'f16) (cat "0x" (u32-to-hex8 (bc/f32-to-bits (bc/bits-to-f16 (bc/f16-to-bits (to-f64 v)))))))
+      ((eq dt 'f32) (cat "0x" (_iu/u32-to-hex8 (bc/f32-to-bits (to-f64 v)))))
+      ((eq dt 'bf16) (cat "0x" (_iu/u32-to-hex8 (bc/f32-to-bits (bc/bits-to-bf16 (bc/bf16-to-bits (to-f64 v)))))))
+      ((eq dt 'f16) (cat "0x" (_iu/u32-to-hex8 (bc/f32-to-bits (bc/bits-to-f16 (bc/f16-to-bits (to-f64 v)))))))
       ((eq dt 'f64)
        (let ((bits (bc/f64-to-bits (to-f64 v))))
-         (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))
+         (cat "0x" (_iu/u32-to-hex8 (cdr bits)) (_iu/u32-to-hex8 (car bits)))))
       ((numberp v) (str v))
       ((f64p v) (str (f64->int v)))
       (t "0")))

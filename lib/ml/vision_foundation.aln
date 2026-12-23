@@ -40,18 +40,11 @@
           VisIvfIndex visivfindex-n visivfindex-d visivfindex-nlist visivfindex-vram-bytes
           vitf-ivf-build-1m! vitf-ivf-search! vitf-ivf-search-bench! vitf-ivf-free!
           vitf-e2e-text-search-bench! vitf-bicubic-interp!)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal RPC and allocation helpers
   ;; ---------------------------------------------------------------------------
-
-  ;; Joins command tokens with single spaces.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
-
-  ;; Converts list items to strings.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
 
   ;; Unwraps an (ok . v) pair or raises with module context.
   (def- ok! ((what str) (r (pair sym any))) -> any
@@ -64,9 +57,9 @@
   ;; Allocates and zeroes a device slot (supports f32, f16, bf16, i32).
   (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
     (if (equal dt "f16")
-      (s/parse-int-strict (l3/l3-call! sess (j (list "FILL" "f16" n "0"))))
+      (s/parse-int-strict (l3/l3-call! sess (_iu/join-any (list "FILL" "f16" n "0"))))
       (let ((h (l3/l3-alloc! sess dt n)))
-        (l3/l3-call! sess (j (list "XFORM_ZERO" h n)))
+        (l3/l3-call! sess (_iu/join-any (list "XFORM_ZERO" h n)))
         h)))
 
   ;; Loads a safetensors tensor into a fresh GPU slot of dtype.
@@ -248,7 +241,7 @@
                                (k-pad (align-up k-raw 16))
                                (pw-raw (st-get! sess fid "vision_model.embeddings.patch_embedding.weight" dt))
                                (pw (l3/l3-alloc! sess dt (fx* d k-pad)))
-                               (_pd (l3/l3-call! sess (j (list "VITF_PAD_ROWS" pw-raw pw d k-raw k-pad))))
+                               (_pd (l3/l3-call! sess (_iu/join-any (list "VITF_PAD_ROWS" pw-raw pw d k-raw k-pad))))
                                (_fr (l3/l3-call! sess (cat "FREE " (str pw-raw))))
                                (cls (st-get! sess fid "vision_model.embeddings.class_embedding" dt))
                                (pos (st-get! sess fid "vision_model.embeddings.position_embedding.weight" dt))
@@ -314,7 +307,7 @@
                                (k-pad (align-up k-raw 16))
                                (pw-raw (st-get! sess fid "patch_embed.proj.weight" dt))
                                (pw (l3/l3-alloc! sess dt (fx* d k-pad)))
-                               (_pd (l3/l3-call! sess (j (list "VITF_PAD_ROWS" pw-raw pw d k-raw k-pad))))
+                               (_pd (l3/l3-call! sess (_iu/join-any (list "VITF_PAD_ROWS" pw-raw pw d k-raw k-pad))))
                                (_fr (l3/l3-call! sess (cat "FREE " (str pw-raw))))
                                (pb (st-get! sess fid "patch_embed.proj.bias" dt))
                                (cls (st-get! sess fid "cls_token" dt))
@@ -348,12 +341,12 @@
            (dst-f32 (if (and (fx= gh0 gh) (fx= gw0 gw))
                       src-f32
                       (let ((tmp (l3/l3-alloc! sess "f32" (fx* np d))))
-                        (l3/l3-call! sess (j (list "VITF_BICUBIC_POS" src-f32 tmp gh0 gw0 gh gw d)))
+                        (l3/l3-call! sess (_iu/join-any (list "VITF_BICUBIC_POS" src-f32 tmp gh0 gw0 gh gw d)))
                         tmp)))
            (out (if (equal out-dt "f32")
                   dst-f32
                   (let ((c (l3/l3-alloc! sess out-dt (fx* np d))))
-                    (l3/l3-call! sess (j (list "VITF_CAST" dst-f32 c (fx* np d))))
+                    (l3/l3-call! sess (_iu/join-any (list "VITF_CAST" dst-f32 c (fx* np d))))
                     c))))
       (if (and (not (fx= dst-f32 src-f32)) (not (fx= dst-f32 out)))
         (l3/l3-call! sess (cat "FREE " (str dst-f32)))
@@ -391,18 +384,18 @@
              (nxt-lb (if has-nxt (vitlayer-ln1-b (car nxt)) final-ln-b))
              (nxt-ho (if has-nxt h final-out)))
         (ok! "qkv" (lt/lt-gemm-bias! sess h (vitlayer-qkv-w ly) qkv bs (fx* 3 d) d nil t (vitlayer-qkv-b ly)))
-        (l3/l3-call! sess (j (list "VITF_FA2_QKV" qkv attn b s nh hd causal scale)))
+        (l3/l3-call! sess (_iu/join-any (list "VITF_FA2_QKV" qkv attn b s nh hd causal scale)))
         (ok! "oproj" (lt/lt-gemm! sess attn (vitlayer-o-w ly) tmp bs d d nil t))
-        (l3/l3-call! sess (j (list "VITF_RES_BIAS_LS_LN" x tmp (vitlayer-o-b ly) (vitlayer-ls1 ly)
+        (l3/l3-call! sess (_iu/join-any (list "VITF_RES_BIAS_LS_LN" x tmp (vitlayer-o-b ly) (vitlayer-ls1 ly)
                                    (vitlayer-ln2-w ly) (vitlayer-ln2-b ly) h bs d eps)))
         (if exact-gelu
           (progn
             (ok! "fc1" (lt/lt-gemm! sess h (vitlayer-fc1-w ly) mlp-h bs mlp d nil t))
-            (l3/l3-call! sess (j (list "VITF_BIAS_ACT" mlp-h (vitlayer-fc1-b ly) mlp-h bs mlp 0))))
+            (l3/l3-call! sess (_iu/join-any (list "VITF_BIAS_ACT" mlp-h (vitlayer-fc1-b ly) mlp-h bs mlp 0))))
           (ok! "fc1g" (lt/lt-gemm-bias-gelu! sess h (vitlayer-fc1-w ly) mlp-h bs mlp d nil t (vitlayer-fc1-b ly))))
         (ok! "fc2" (lt/lt-gemm! sess mlp-h (vitlayer-fc2-w ly) tmp bs d mlp nil t))
         (if (or has-nxt (fx> final-ln-w 0))
-          (l3/l3-call! sess (j (list "VITF_RES_BIAS_LS_LN" x tmp (vitlayer-fc2-b ly) (vitlayer-ls2 ly)
+          (l3/l3-call! sess (_iu/join-any (list "VITF_RES_BIAS_LS_LN" x tmp (vitlayer-fc2-b ly) (vitlayer-ls2 ly)
                                      nxt-lw nxt-lb nxt-ho bs d eps)))
           nil)
         (emit-blocks! sess nxt bs b s nh hd d mlp causal scale eps exact-gelu
@@ -425,23 +418,23 @@
                 (np (fx- s 1))
                 (ly0 (car (clipvismodel-layers md)))
                 (last-ly (nth (fx- (clipviscfg-n-layers c) 1) (clipvismodel-layers md))))
-           (l3/l3-call! sess (j (list "VITF_PATCHIFY" (vitrunner-in-slot rn) (vitrunner-pat-pad rn)
+           (l3/l3-call! sess (_iu/join-any (list "VITF_PATCHIFY" (vitrunner-in-slot rn) (vitrunner-pat-pad rn)
                                       b (vitrunner-img-h rn) (vitrunner-img-w rn) pt (clipvismodel-k-pad md))))
            (ok! "patch gemm" (lt/lt-gemm! sess (vitrunner-pat-pad rn) (clipvismodel-patch-w md)
                                           (vitrunner-pat-emb rn) (fx* b np) d (clipvismodel-k-pad md) nil t))
-           (l3/l3-call! sess (j (list "VITF_EMBED_VIS" (vitrunner-pat-emb rn) (clipvismodel-cls-tok md) 0
+           (l3/l3-call! sess (_iu/join-any (list "VITF_EMBED_VIS" (vitrunner-pat-emb rn) (clipvismodel-cls-tok md) 0
                                       (clipvismodel-pos-emb md) (clipvismodel-pre-ln-w md) (clipvismodel-pre-ln-b md)
                                       (vitlayer-ln1-w ly0) (vitlayer-ln1-b ly0)
                                       (vitrunner-x rn) (vitrunner-h rn) b np 0 d 1 eps eps)))
            (emit-blocks! sess (clipvismodel-layers md) bs b s nh hd d mlp 0 (f64/ 1.0 (f64sqrt (f64 hd))) eps eg
                          0 0 0 (vitrunner-x rn) (vitrunner-h rn) (vitrunner-qkv rn) (vitrunner-attn rn)
                          (vitrunner-tmp rn) (vitrunner-mlp-h rn))
-           (l3/l3-call! sess (j (list "VITF_CLIP_POOL_LN" (vitrunner-x rn) (vitrunner-tmp rn) (vitlayer-fc2-b last-ly)
+           (l3/l3-call! sess (_iu/join-any (list "VITF_CLIP_POOL_LN" (vitrunner-x rn) (vitrunner-tmp rn) (vitlayer-fc2-b last-ly)
                                       0 (clipvismodel-post-ln-w md) (clipvismodel-post-ln-b md)
                                       (vitrunner-pooled rn) b s d eps)))
            (ok! "vproj" (lt/lt-gemm! sess (vitrunner-pooled rn) (clipvismodel-vis-proj md)
                                      (vitrunner-proj-out rn) b proj d nil t))
-           (l3/l3-call! sess (j (list "VITF_L2NORM" (vitrunner-proj-out rn) (vitrunner-out-f32 rn)
+           (l3/l3-call! sess (_iu/join-any (list "VITF_L2NORM" (vitrunner-proj-out rn) (vitrunner-out-f32 rn)
                                       (vitrunner-out-bf16 rn) b proj 0.000000000001)))
            t))
         ((eq k 'clip-txt)
@@ -451,19 +444,19 @@
                 (mlp (cliptxtcfg-mlp c)) (proj (cliptxtcfg-proj c)) (eps (cliptxtcfg-eps c))
                 (ly0 (car (cliptxtmodel-layers md)))
                 (last-ly (nth (fx- (cliptxtcfg-n-layers c) 1) (cliptxtmodel-layers md))))
-           (l3/l3-call! sess (j (list "VITF_EMBED_TXT" (vitrunner-in-slot rn) (cliptxtmodel-tok-emb md)
+           (l3/l3-call! sess (_iu/join-any (list "VITF_EMBED_TXT" (vitrunner-in-slot rn) (cliptxtmodel-tok-emb md)
                                       (cliptxtmodel-pos-emb md) (vitlayer-ln1-w ly0) (vitlayer-ln1-b ly0)
                                       (vitrunner-x rn) (vitrunner-h rn) (vitrunner-eos rn)
                                       b s (cliptxtcfg-vocab c) d eps)))
            (emit-blocks! sess (cliptxtmodel-layers md) bs b s nh hd d mlp 1 (f64/ 1.0 (f64sqrt (f64 hd))) eps eg
                          0 0 0 (vitrunner-x rn) (vitrunner-h rn) (vitrunner-qkv rn) (vitrunner-attn rn)
                          (vitrunner-tmp rn) (vitrunner-mlp-h rn))
-           (l3/l3-call! sess (j (list "VITF_CLIP_POOL_LN" (vitrunner-x rn) (vitrunner-tmp rn) (vitlayer-fc2-b last-ly)
+           (l3/l3-call! sess (_iu/join-any (list "VITF_CLIP_POOL_LN" (vitrunner-x rn) (vitrunner-tmp rn) (vitlayer-fc2-b last-ly)
                                       (vitrunner-eos rn) (cliptxtmodel-final-ln-w md) (cliptxtmodel-final-ln-b md)
                                       (vitrunner-pooled rn) b s d eps)))
            (ok! "tproj" (lt/lt-gemm! sess (vitrunner-pooled rn) (cliptxtmodel-txt-proj md)
                                      (vitrunner-proj-out rn) b proj d nil t))
-           (l3/l3-call! sess (j (list "VITF_L2NORM" (vitrunner-proj-out rn) (vitrunner-out-f32 rn)
+           (l3/l3-call! sess (_iu/join-any (list "VITF_L2NORM" (vitrunner-proj-out rn) (vitrunner-out-f32 rn)
                                       (vitrunner-out-bf16 rn) b proj 0.000000000001)))
            t))
         (t
@@ -473,12 +466,12 @@
                 (mlp (dinocfg-mlp c)) (nreg (dinocfg-n-reg c)) (pt (dinocfg-patch c)) (eps (dinocfg-eps c))
                 (np (fx- s (fx+ 1 nreg)))
                 (ly0 (car (dinomodel-layers md))))
-           (l3/l3-call! sess (j (list "VITF_PATCHIFY" (vitrunner-in-slot rn) (vitrunner-pat-pad rn)
+           (l3/l3-call! sess (_iu/join-any (list "VITF_PATCHIFY" (vitrunner-in-slot rn) (vitrunner-pat-pad rn)
                                       b (vitrunner-img-h rn) (vitrunner-img-w rn) pt (dinomodel-k-pad md))))
            (ok! "dino patch" (lt/lt-gemm-bias! sess (vitrunner-pat-pad rn) (dinomodel-patch-w md)
                                                (vitrunner-pat-emb rn) (fx* b np) d (dinomodel-k-pad md)
                                                nil t (dinomodel-patch-b md)))
-           (l3/l3-call! sess (j (list "VITF_EMBED_VIS" (vitrunner-pat-emb rn) (dinomodel-cls-tok md)
+           (l3/l3-call! sess (_iu/join-any (list "VITF_EMBED_VIS" (vitrunner-pat-emb rn) (dinomodel-cls-tok md)
                                       (dinomodel-reg-tok md) (vitrunner-pos-dt rn) 0 0
                                       (vitlayer-ln1-w ly0) (vitlayer-ln1-b ly0)
                                       (vitrunner-x rn) (vitrunner-h rn) b np nreg d 0 eps eps)))
@@ -487,7 +480,7 @@
                          (vitrunner-x rn) (vitrunner-h rn) (vitrunner-qkv rn) (vitrunner-attn rn)
                          (vitrunner-tmp rn) (vitrunner-mlp-h rn))
            (if (fx> (vitrunner-out-f32 rn) 0)
-             (l3/l3-call! sess (j (list "VITF_CAST" (vitrunner-out-tokens rn) (vitrunner-out-f32 rn) (fx* bs d))))
+             (l3/l3-call! sess (_iu/join-any (list "VITF_CAST" (vitrunner-out-tokens rn) (vitrunner-out-f32 rn) (fx* bs d))))
              nil)
            t)))))
 
@@ -661,8 +654,8 @@
     (if (fx>= off n)
       t
       (let* ((rem (fx- n off)) (cur (if (fx< rem ck) rem ck)))
-        (l3/l3-call! sess (j (list "ANN_GEN_CLUSTERED_BF16" cent tmp-v tmp-a off cur nbg d sigma seed)))
-        (l3/l3-call! sess (j (list "ANN_IVF_COUNT" tmp-a counts cur nl)))
+        (l3/l3-call! sess (_iu/join-any (list "ANN_GEN_CLUSTERED_BF16" cent tmp-v tmp-a off cur nbg d sigma seed)))
+        (l3/l3-call! sess (_iu/join-any (list "ANN_IVF_COUNT" tmp-a counts cur nl)))
         (ivf-count-stream! sess cent tmp-v tmp-a counts (fx+ off cur) n d nl nbg sigma seed ck))))
 
   ;; Streaming pass 2: regenerates and scatter-quantizes background vectors into SQ8 lists.
@@ -672,8 +665,8 @@
     (if (fx>= off n)
       t
       (let* ((rem (fx- n off)) (cur (if (fx< rem ck) rem ck)))
-        (l3/l3-call! sess (j (list "ANN_GEN_CLUSTERED_BF16" cent tmp-v tmp-a off cur nbg d sigma seed)))
-        (l3/l3-call! sess (j (list "ANN_IVF_SCATTER_SQ8" tmp-v tmp-a cursors codes scales ids cur d nl off)))
+        (l3/l3-call! sess (_iu/join-any (list "ANN_GEN_CLUSTERED_BF16" cent tmp-v tmp-a off cur nbg d sigma seed)))
+        (l3/l3-call! sess (_iu/join-any (list "ANN_IVF_SCATTER_SQ8" tmp-v tmp-a cursors codes scales ids cur d nl off)))
         (ivf-scatter-stream! sess cent tmp-v tmp-a cursors codes scales ids (fx+ off cur) n d nl nbg
                              sigma seed ck))))
 
@@ -701,15 +694,15 @@
                                    (ov (l3/l3-alloc! sess "f32" extra-n)))
                               (ok! "ex gemm" (xf/xf-gemm! sess extra-bf16 cent sc 1 extra-n nl d nil t
                                                           -1 -1 -1 -1 -1 -1 1.0 0.0))
-                              (l3/l3-call! sess (j (list "ANN_TOPK_F32" sc ov ex-a 0 0 extra-n nl 1)))
-                              (l3/l3-call! sess (j (list "ANN_IVF_COUNT" ex-a counts extra-n nl))))
+                              (l3/l3-call! sess (_iu/join-any (list "ANN_TOPK_F32" sc ov ex-a 0 0 extra-n nl 1)))
+                              (l3/l3-call! sess (_iu/join-any (list "ANN_IVF_COUNT" ex-a counts extra-n nl))))
                             nil)
                           (let ((nbg (if (and (fx> extra-n 0) (fx< extra-n nl)) (fx- nl extra-n) nl)))
                             (ivf-count-stream! sess cent tmp-v tmp-a counts extra-n n d nl nbg sigma seed ck)
-                            (l3/l3-call! sess (j (list "ANN_IVF_PREFIX_SUM" counts loffs nl)))
-                            (l3/l3-call! sess (j (list "SV_COPY" cursors loffs nl)))
+                            (l3/l3-call! sess (_iu/join-any (list "ANN_IVF_PREFIX_SUM" counts loffs nl)))
+                            (l3/l3-call! sess (_iu/join-any (list "SV_COPY" cursors loffs nl)))
                             (if (fx> extra-n 0)
-                              (l3/l3-call! sess (j (list "ANN_IVF_SCATTER_SQ8" extra-bf16 ex-a cursors codes
+                              (l3/l3-call! sess (_iu/join-any (list "ANN_IVF_SCATTER_SQ8" extra-bf16 ex-a cursors codes
                                                          scales ids extra-n d nl 0)))
                               nil)
                             (ivf-scatter-stream! sess cent tmp-v tmp-a cursors codes scales ids extra-n n d nl nbg
@@ -726,9 +719,9 @@
   ;; Allocates reusable workspace slots for GPU IVF-SQ8 search.
   (def- alloc-ivf-ws! ((sess rt/RtSession) (q i64) (d i64) (nl i64) (nprobe i64) (k i64))
     -> (list i64) (!io !net !try)
-    (let* ((cplan (s/split-ws (l3/l3-call! sess (j (list "ANN_TOPK_PLAN" q nl nprobe)))))
+    (let* ((cplan (s/split-ws (l3/l3-call! sess (_iu/join-any (list "ANN_TOPK_PLAN" q nl nprobe)))))
            (cpe (s/parse-int-strict (nth 1 cplan)))
-           (iplan (s/split-ws (l3/l3-call! sess (j (list "ANN_IVF_PLAN" q nl nprobe k)))))
+           (iplan (s/split-ws (l3/l3-call! sess (_iu/join-any (list "ANN_IVF_PLAN" q nl nprobe k)))))
            (ipe (s/parse-int-strict (nth 2 iplan))))
       (list (l3/l3-alloc! sess "f32" (fx* q nl))
             (l3/l3-alloc! sess "f32" cpe)
@@ -749,9 +742,9 @@
     (let ((d (visivfindex-d idx)) (nl (visivfindex-nlist idx)))
       (ok! "ivf coarse" (xf/xf-gemm! sess q-bf16 (visivfindex-centroids idx) (nth 0 ws)
                                      1 q nl d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
-      (l3/l3-call! sess (j (list "ANN_TOPK_F32" (nth 0 ws) (nth 3 ws) (nth 4 ws) (nth 1 ws) (nth 2 ws) q nl nprobe)))
-      (l3/l3-call! sess (j (list "ANN_QUANT_QUERY_SQ8" q-bf16 (nth 5 ws) (nth 6 ws) q d)))
-      (l3/l3-call! sess (j (list "ANN_IVF_SEARCH_SQ8" (nth 5 ws) (nth 6 ws) (nth 4 ws) (visivfindex-list-offs idx)
+      (l3/l3-call! sess (_iu/join-any (list "ANN_TOPK_F32" (nth 0 ws) (nth 3 ws) (nth 4 ws) (nth 1 ws) (nth 2 ws) q nl nprobe)))
+      (l3/l3-call! sess (_iu/join-any (list "ANN_QUANT_QUERY_SQ8" q-bf16 (nth 5 ws) (nth 6 ws) q d)))
+      (l3/l3-call! sess (_iu/join-any (list "ANN_IVF_SEARCH_SQ8" (nth 5 ws) (nth 6 ws) (nth 4 ws) (visivfindex-list-offs idx)
                                  (visivfindex-codes idx) (visivfindex-scales idx) (visivfindex-ids idx)
                                  (nth 7 ws) (nth 8 ws) out-val out-idx (nth 9 ws) (nth 10 ws) (nth 11 ws)
                                  q d nl nprobe k)))

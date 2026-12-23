@@ -18,6 +18,7 @@
           pa-blocks-needed pa-bm-new pa-bm-free-count pa-bm-alloc pa-bm-release
           pa-seq-ensure pa-slot pa-slots-onto pa-block-table-flat pa-slot-mapping pa-decode-slots
           pa-context-lens-next)
+  (import internal_util :as _iu)
 
   (def- next-id () -> i64 !io
     (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
@@ -86,13 +87,10 @@
               (cons 'err (cat "PAGED_ATTN_PLAN: bad payload: " (cdr r)))
               (cons 'ok vals)))))))
 
-  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
   ;; Uploads a list of ints as a fresh i32 device buffer (block tables, context lens, slot mappings).
   (def pa-upload-i32! ((sess rt/RtSession) (xs (list i64))) -> (pair sym any) (!io !fs !net !try)
     (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
-      (rt/rt-upload-i32 sess (fill-i32 xs v 0))))
+      (rt/rt-upload-i32 sess (_iu/fill-i32 xs v 0))))
 
   ;; Rewrites an existing i32 buffer in place (stream-ordered D2D copy), keeping its device address
   ;; stable so captured CUDA Graphs replay against the new values without re-capture.

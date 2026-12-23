@@ -25,15 +25,7 @@
           check-blocks max-precision type-ok?
           node-at buffer-at count-nodes count-buffers fixed-width type-name
           schema-fb message-fb record-batch-fb dictionary-batch-fb footer-fb)
-
-  ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
-  (defmacro ok-let (bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs) body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'r/Err 'ok-let-err) (list 'r/Err 'ok-let-err))
-                        (list (list 'r/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
+  (import macros :only (let-result))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared data model
@@ -168,22 +160,22 @@
   (def- parse-kv ((v fb/Span) (i i64) (bytes i64) (acc (list (pair str str)))) -> (r/Result Kv str)
     (cond ((fx= i (fb/span-count v)) (r/Ok (make-kv (reverse acc) bytes)))
           ((fx< bytes 16) (r/Err "arrow: metadata exceeds the byte budget"))
-          (t (ok-let ((t0 (fb/vec-table v i)) (k (fb/get-string-capped t0 0 (fx- bytes 16))))
+          (t (let-result ((t0 (fb/vec-table v i)) (k (fb/get-string-capped t0 0 (fx- bytes 16))))
                (if (null k) (r/Err "arrow: custom metadata key missing")
-                 (ok-let ((x (fb/get-string-capped t0 1 (fx- (fx- bytes 16) (len k)))))
+                 (let-result ((x (fb/get-string-capped t0 1 (fx- (fx- bytes 16) (len k)))))
                    (let ((xv (if (null x) "" x)))
                      (parse-kv v (fx+ i 1) (fx- (fx- (fx- bytes 16) (len k)) (len xv)) (cons (cons k xv) acc)))))))))
 
   ;; Decodes custom metadata from slot id of a table under a byte budget.
   (def- table-kv ((t0 fb/Table) (id i64) (bytes i64)) -> (r/Result Kv str)
-    (ok-let ((v (fb/get-vector t0 id 4))) (parse-kv v 0 bytes nil)))
+    (let-result ((v (fb/get-vector t0 id 4))) (parse-kv v 0 bytes nil)))
 
   ;; Validates a time unit (0 to 3).
   (def- unit-ok? ((u i64)) -> bool (and (fx>= u 0) (fx<= u 3)))
 
   ;; Decodes an Int type table.
   (def- int-type ((t0 fb/Table)) -> (r/Result DType str)
-    (ok-let ((bits (fb/get-i32 t0 0 0)) (signed (fb/get-bool t0 1 nil)))
+    (let-result ((bits (fb/get-i32 t0 0 0)) (signed (fb/get-bool t0 1 nil)))
       (if (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64))
         (r/Ok (TInt bits signed))
         (r/Err "arrow: invalid Int bit width"))))
@@ -191,13 +183,13 @@
   ;; Decodes temporal type tables (Date 8, Time 9, Timestamp 10, Duration 18); a timezone has at most cap bytes.
   (def- temporal-type ((k i64) (t0 fb/Table) (cap i64)) -> (r/Result DType str)
     (case k
-      ((8) (ok-let ((u (fb/get-i16 t0 0 1))) (if (or (fx= u 0) (fx= u 1)) (r/Ok (TDate u)) (r/Err "arrow: invalid Date unit"))))
-      ((9) (ok-let ((u (fb/get-i16 t0 0 1)) (bits (fb/get-i32 t0 1 32)))
+      ((8) (let-result ((u (fb/get-i16 t0 0 1))) (if (or (fx= u 0) (fx= u 1)) (r/Ok (TDate u)) (r/Err "arrow: invalid Date unit"))))
+      ((9) (let-result ((u (fb/get-i16 t0 0 1)) (bits (fb/get-i32 t0 1 32)))
              (if (or (and (fx= bits 32) (fx>= u 0) (fx<= u 1)) (and (fx= bits 64) (fx>= u 2) (fx<= u 3))) (r/Ok (TTime u bits))
                (r/Err "arrow: invalid Time unit or bit width"))))
-      ((10) (ok-let ((u (fb/get-i16 t0 0 0)) (tz (fb/get-string-capped t0 1 cap)))
+      ((10) (let-result ((u (fb/get-i16 t0 0 0)) (tz (fb/get-string-capped t0 1 cap)))
               (if (unit-ok? u) (r/Ok (TTimestamp u tz)) (r/Err "arrow: invalid Timestamp unit"))))
-      (else (ok-let ((u (fb/get-i16 t0 0 1))) (if (unit-ok? u) (r/Ok (TDuration u)) (r/Err "arrow: invalid Duration unit"))))))
+      (else (let-result ((u (fb/get-i16 t0 0 1))) (if (unit-ok? u) (r/Ok (TDuration u)) (r/Err "arrow: invalid Duration unit"))))))
 
   ;; Largest decimal precision of a bit width (Arrow's limits: 9, 18, 38 and 76 digits; 0 for other widths).
   (def max-precision ((bits i64)) -> i64 (case bits ((32) 9) ((64) 18) ((128) 38) ((256) 76) (else 0)))
@@ -221,13 +213,13 @@
   ;; Decodes the parameterized type tables other than Int and temporal types.
   (def- param-type ((k i64) (t0 fb/Table)) -> (r/Result DType str)
     (case k
-      ((3) (ok-let ((p (fb/get-i16 t0 0 0))) (if (and (fx>= p 0) (fx<= p 2)) (r/Ok (TFloat p)) (r/Err "arrow: invalid FloatingPoint precision"))))
-      ((7) (ok-let ((p (fb/get-i32 t0 0 0)) (s (fb/get-i32 t0 1 0)) (bits (fb/get-i32 t0 2 128)))
+      ((3) (let-result ((p (fb/get-i16 t0 0 0))) (if (and (fx>= p 0) (fx<= p 2)) (r/Ok (TFloat p)) (r/Err "arrow: invalid FloatingPoint precision"))))
+      ((7) (let-result ((p (fb/get-i32 t0 0 0)) (s (fb/get-i32 t0 1 0)) (bits (fb/get-i32 t0 2 128)))
              (if (and (fx>= p 1) (fx<= p (max-precision bits))) (r/Ok (TDecimal p s bits))
                (r/Err "arrow: invalid Decimal precision or bit width"))))
-      ((15) (ok-let ((w (fb/get-i32 t0 0 0))) (if (fx>= w 0) (r/Ok (TFixedBinary w)) (r/Err "arrow: invalid FixedSizeBinary width"))))
-      ((16) (ok-let ((n (fb/get-i32 t0 0 0))) (if (fx>= n 0) (r/Ok (TFixedList n)) (r/Err "arrow: invalid FixedSizeList size"))))
-      ((17) (ok-let ((b (fb/get-bool t0 0 nil))) (r/Ok (TMap b))))
+      ((15) (let-result ((w (fb/get-i32 t0 0 0))) (if (fx>= w 0) (r/Ok (TFixedBinary w)) (r/Err "arrow: invalid FixedSizeBinary width"))))
+      ((16) (let-result ((n (fb/get-i32 t0 0 0))) (if (fx>= n 0) (r/Ok (TFixedList n)) (r/Err "arrow: invalid FixedSizeList size"))))
+      ((17) (let-result ((b (fb/get-bool t0 0 nil))) (r/Ok (TMap b))))
       (else (r/Err (cat "arrow: unsupported type " (str k))))))
 
   ;; Decodes the Type union of a Field (strings inside it limited to cap bytes).
@@ -249,10 +241,10 @@
   ;; Decodes a DictionaryEncoding table (a missing index type means signed 32-bit).
   (def- parse-dict ((d (? fb/Table))) -> (r/Result (? DictEnc) str)
     (if (null d) (r/Ok nil)
-      (ok-let ((id (fb/get-i64 d 0 0)) (ix (fb/get-table d 1)) (ordered (fb/get-bool d 2 nil)) (kind (fb/get-i16 d 3 0)))
+      (let-result ((id (fb/get-i64 d 0 0)) (ix (fb/get-table d 1)) (ordered (fb/get-bool d 2 nil)) (kind (fb/get-i16 d 3 0)))
         (cond ((not (fx= kind 0)) (r/Err "arrow: unsupported dictionary kind"))
               ((null ix) (r/Ok (make-dictenc id (TInt 32 t) ordered)))
-              (t (ok-let ((ity (int-type ix))) (r/Ok (make-dictenc id ity ordered))))))))
+              (t (let-result ((ity (int-type ix))) (r/Ok (make-dictenc id ity ordered))))))))
 
   ;; Remaining schema budgets: fields to decode and string bytes to copy (names, timezones, metadata).
   (struct Bud (fields i64) (bytes i64))
@@ -269,17 +261,17 @@
     -> (r/Result (tuple str bool DType (? DictEnc) (list (pair str str)) fb/Span Bud) str)
     (cond ((fx> depth max) (r/Err "arrow: schema nesting exceeds the depth limit"))
           ((fx<= (bud-fields bud) 0) (r/Err "arrow: schema exceeds the field limit"))
-          (t (ok-let ((name (fb/get-string-capped t0 0 (bud-bytes bud))) (nullable (fb/get-bool t0 1 nil)) (u (fb/get-union t0 2))
-                      (dict (parse-dict-slot t0)) (cv (fb/get-vector t0 5 4)))
+          (t (let-result ((name (fb/get-string-capped t0 0 (bud-bytes bud))) (nullable (fb/get-bool t0 1 nil)) (u (fb/get-union t0 2))
+                      (denc (parse-dict-slot t0)) (cv (fb/get-vector t0 5 4)))
                (let ((tt (cdr u)) (b1 (fx- (bud-bytes bud) (if (null name) 0 (len name)))))
                  (if (null tt) (r/Err "arrow: field without a type")
-                   (ok-let ((ty (parse-type (car u) tt b1)) (kv (table-kv t0 6 (fx- b1 (type-bytes ty)))))
-                     (r/Ok (vec (if (null name) "" name) nullable ty dict (kv-items kv) cv
-                                (make-bud (fx- (bud-fields bud) 1) (kv-bytes kv)))))))))))
+                   (let-result ((ty (parse-type (car u) tt b1)) (kvs (table-kv t0 6 (fx- b1 (type-bytes ty)))))
+                     (r/Ok (vec (if (null name) "" name) nullable ty denc (kv-items kvs) cv
+                                (make-bud (fx- (bud-fields bud) 1) (kv-bytes kvs)))))))))))
 
   ;; Decodes the dictionary slot of a Field.
   (def- parse-dict-slot ((t0 fb/Table)) -> (r/Result (? DictEnc) str)
-    (ok-let ((d (fb/get-table t0 4))) (parse-dict d)))
+    (let-result ((d (fb/get-table t0 4))) (parse-dict d)))
 
   ;; Strictly self-tail-recursive schema field decoder (O(1) Wasm32 stack under --wasm-no-tail-call).
   (def- parse-fields-loop ((v fb/Span) (i i64) (depth i64) (max i64) (bud Bud)
@@ -295,7 +287,7 @@
                                      (parsefrm-dict fr) cs (parsefrm-meta fr))))
                 (parse-fields-loop (parsefrm-pv fr) (parsefrm-pi fr) (parsefrm-depth fr) max bud
                                    (cons fld (parsefrm-pacc fr)) (cdr stk)))))))
-      (ok-let ((t0 (fb/vec-table v i)) (hd (parse-field-head t0 depth max bud)))
+      (let-result ((t0 (fb/vec-table v i)) (hd (parse-field-head t0 depth max bud)))
         (let* ((nm (at hd 0)) (nu (at hd 1)) (ty (at hd 2)) (di (at hd 3))
                (mt (at hd 4)) (cv (at hd 5)) (b2 (at hd 6)))
           (if (fx= (fb/span-count cv) 0)
@@ -347,18 +339,18 @@
   ;; Validates a constructed Schema's field types, child shapes, dictionary encodings, depth, and duplicate dict ids.
   (def validate-schema ((sc Schema)) -> (r/Result bool str)
     (let ((fs (schema-fields sc)))
-      (ok-let ((_f (schema-fields-valid? fs 0 1 nil))
+      (let-result ((_f (schema-fields-valid? fs 0 1 nil))
                (_d (dict-ids fs 0 (map) nil)))
         (r/Ok t))))
 
   ;; Decodes a Schema table: little-endian only, fields under the field and depth limits, copied strings under
   ;; the metadata byte limit, custom metadata.
   (def parse-schema ((t0 fb/Table) (lim Limits)) -> (r/Result Schema str)
-    (ok-let ((endian (fb/get-i16 t0 0 0)) (fv (fb/get-vector t0 1 4)) (kv (table-kv t0 2 (limits-metadata lim))))
+    (let-result ((endian (fb/get-i16 t0 0 0)) (fv (fb/get-vector t0 1 4)) (kvs (table-kv t0 2 (limits-metadata lim))))
       (if (not (fx= endian 0)) (r/Err "arrow: big-endian data is not supported")
-        (ok-let ((kids (parse-fields-loop fv 0 1 (limits-depth lim) (make-bud (limits-fields lim) (kv-bytes kv)) nil nil)))
+        (let-result ((kids (parse-fields-loop fv 0 1 (limits-depth lim) (make-bud (limits-fields lim) (kv-bytes kvs)) nil nil)))
           (let ((fs (apply vec (car kids))))
-            (ok-let ((_ids (dict-ids fs 0 (map) nil))) (r/Ok (make-schema fs (kv-items kv)))))))))
+            (let-result ((_ids (dict-ids fs 0 (map) nil))) (r/Ok (make-schema fs (kv-items kvs)))))))))
 
   ;; A decoded Message: metadata version, header type (1 Schema, 2 DictionaryBatch, 3 RecordBatch), header table,
   ;; body length and custom metadata.
@@ -366,14 +358,14 @@
 
   ;; Decodes the Message table of a metadata block [lo, hi) of s; only V4 and V5 metadata are accepted.
   (def parse-message ((s str) (lo i64) (hi i64) (lim Limits)) -> (r/Result Message str)
-    (ok-let ((t0 (fb/root s lo hi)) (v (fb/get-i16 t0 0 0)) (u (fb/get-union t0 1)) (body (fb/get-i64 t0 3 0))
-             (kv (table-kv t0 4 (limits-metadata lim))))
+    (let-result ((t0 (fb/root s lo hi)) (v (fb/get-i16 t0 0 0)) (u (fb/get-union t0 1)) (body (fb/get-i64 t0 3 0))
+             (kvs (table-kv t0 4 (limits-metadata lim))))
       (let ((h (cdr u)))
         (cond ((or (fx< v 3) (fx> v 4)) (r/Err "arrow: unsupported metadata version"))
               ((null h) (r/Err "arrow: message without a header"))
               ((not (and (fixnump body) (fx>= body 0))) (r/Err "arrow: invalid body length"))
               ((or (fx< (car u) 1) (fx> (car u) 3)) (r/Err (cat "arrow: unsupported message type " (str (car u)))))
-              (t (r/Ok (make-message v (car u) h body (kv-items kv))))))))
+              (t (r/Ok (make-message v (car u) h body (kv-items kvs))))))))
 
   ;; A RecordBatch header: rows, the FieldNode and Buffer struct vectors and the body codec (-1 none, 0 LZ4_FRAME,
   ;; 1 ZSTD).
@@ -388,14 +380,14 @@
   ;; Decodes the body compression of a RecordBatch (only per-buffer compression exists).
   (def- parse-codec ((c (? fb/Table))) -> (r/Result i64 str)
     (if (null c) (r/Ok -1)
-      (ok-let ((codec (fb/get-u8 c 0 0)) (method (fb/get-u8 c 1 0)))
+      (let-result ((codec (fb/get-u8 c 0 0)) (method (fb/get-u8 c 1 0)))
         (cond ((not (fx= method 0)) (r/Err "arrow: unsupported body compression method"))
               ((fx> codec 1) (r/Err "arrow: unsupported compression codec"))
               (t (r/Ok codec))))))
 
   ;; Decodes a RecordBatch table; the row count must fit the rows limit.
   (def parse-record-batch ((t0 fb/Table) (lim Limits)) -> (r/Result RbHeader str)
-    (ok-let ((n (fb/get-i64 t0 0 0)) (nodes (fb/get-vector t0 1 16)) (bufs (fb/get-vector t0 2 16)) (c (fb/get-table t0 3))
+    (let-result ((n (fb/get-i64 t0 0 0)) (nodes (fb/get-vector t0 1 16)) (bufs (fb/get-vector t0 2 16)) (c (fb/get-table t0 3))
              (codec (parse-codec c)) (vc (fb/get-vector t0 4 8)))
       (cond ((not (and (fixnump n) (fx>= n 0))) (r/Err "arrow: invalid record batch length"))
             ((fx> n (limits-rows lim)) (r/Err "arrow: record batch exceeds the row limit"))
@@ -407,9 +399,9 @@
 
   ;; Decodes a DictionaryBatch table.
   (def parse-dictionary-batch ((t0 fb/Table) (lim Limits)) -> (r/Result DbHeader str)
-    (ok-let ((id (fb/get-i64 t0 0 0)) (d (fb/get-table t0 1)) (delta (fb/get-bool t0 2 nil)))
+    (let-result ((id (fb/get-i64 t0 0 0)) (d (fb/get-table t0 1)) (delta (fb/get-bool t0 2 nil)))
       (if (null d) (r/Err "arrow: dictionary batch without data")
-        (ok-let ((h (parse-record-batch d lim))) (r/Ok (make-dbheader id h delta))))))
+        (let-result ((h (parse-record-batch d lim))) (r/Ok (make-dbheader id h delta))))))
 
   ;; FieldNode i of a header: (length . null count), each -1 when invalid or out of range.
   (def node-at ((h RbHeader) (i i64)) -> (pair i64 i64)
@@ -444,12 +436,12 @@
 
   ;; Decodes the Footer table of a file; the batch vectors are counted against the message limit.
   (def parse-footer ((s str) (lo i64) (hi i64) (lim Limits)) -> (r/Result Footer str)
-    (ok-let ((t0 (fb/root s lo hi)) (v (fb/get-i16 t0 0 0)) (st (fb/get-table t0 1)) (dv (fb/get-vector t0 2 24))
-             (bv (fb/get-vector t0 3 24)) (kv (table-kv t0 4 (limits-metadata lim))))
+    (let-result ((t0 (fb/root s lo hi)) (v (fb/get-i16 t0 0 0)) (st (fb/get-table t0 1)) (dv (fb/get-vector t0 2 24))
+             (bv (fb/get-vector t0 3 24)) (kvs (table-kv t0 4 (limits-metadata lim))))
       (cond ((or (fx< v 3) (fx> v 4)) (r/Err "arrow: unsupported metadata version"))
             ((null st) (r/Err "arrow: footer without a schema"))
             ((fx> (fx+ (block-count dv) (block-count bv)) (limits-batches lim)) (r/Err "arrow: file exceeds the batch limit"))
-            (t (ok-let ((sc (parse-schema st lim))) (r/Ok (make-footer v sc dv bv (kv-items kv))))))))
+            (t (let-result ((sc (parse-schema st lim))) (r/Ok (make-footer v sc dv bv (kv-items kvs))))))))
 
   ;; True when blocks i.. lie in file order without overlapping, each starting at or after prev-end with metadata of
   ;; at least 8 bytes and ending before limit.

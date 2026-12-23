@@ -15,6 +15,7 @@
           ptxprog-bx ptxprog-by ptxprog-bz ptxprog-smem ptxprog-smem-total
           ptxprog-nregs ptxprog-reg-tys ptxprog-insts
           ptx-parse)
+  (import common_util :as _cu)
   (struct PtxParam (name str) (ty sym))
   (struct PtxSmem (name str) (base i64) (bytes i64))
   (struct PtxInst (pred i64) (pred-neg bool) (op str) (args (list any)))
@@ -109,13 +110,6 @@
              (and (label-start-p c0)
                   (or (not (or (fx= c0 95) (fx= c0 36) (fx= c0 37))) (fx> n 1))
                   (valid-label-cont-loop s 1 n))))))
-  ;; Converts an ASCII hex digit byte to 0..15, or -1 if invalid.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      (t -1)))
   ;; Strips // comments from a single line of PTX text.
   (def- strip-comment-loop ((s str) (i i64) (n i64)) -> str
     (cond
@@ -274,7 +268,7 @@
   (def- parse-u64-hex-loop ((s str) (i i64) (n i64) (acc (pair i64 i64))) -> (pair sym any)
     (if (fx>= i n)
       (ok acc)
-      (let ((hv (hex-val (byte s i))))
+      (let ((hv (_cu/hex-val (byte s i))))
         (cond
           ((fx< hv 0) (err (cat "invalid hex literal: " s)))
           ((fx>= (num/u64-hi acc) 268435456)

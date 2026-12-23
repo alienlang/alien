@@ -34,18 +34,11 @@
   (export KimiCkpt kimickpt-cfg kimickpt-fp8 kimickpt-model-type kimi-parse-config-json kimi-read-config
           KimiPlan kimiplan-routed kimiplan-dense kimiplan-total kimiplan-kv-per-token kimiplan-kv8-per-token kimi-plan
           kimi-load! kimi-load-dir! kimi-max-ctx kimi-max-ctx-kv kimi-layer-name)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Helpers
   ;; ---------------------------------------------------------------------------
-
-  ;; Formats each element with str.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
-
-  ;; Joins command tokens with spaces.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
 
   ;; Unwraps an (ok . v) result or raises with context.
   (def- ok! ((what str) (r (pair sym any))) -> any
@@ -144,7 +137,7 @@
   ;; KIMI_LOAD_WINDOW of rows [r0, r0 + nr) x columns [c0, c0 + nc) of tensor name into dst at element offset off.
   (def- window! ((sess rt/RtSession) (fid i64) (name str) (r0 i64) (nr i64) (c0 i64) (nc i64) (dst i64) (off i64))
     -> bool (!io !net !try)
-    (l3/l3-call! sess (j (list "KIMI_LOAD_WINDOW" fid (cat (st/st-pct-encode name) "@" (str r0) ":" (str nr) ":"
+    (l3/l3-call! sess (_iu/join-any (list "KIMI_LOAD_WINDOW" fid (cat (st/st-pct-encode name) "@" (str r0) ":" (str nr) ":"
                                                            (str c0) ":" (str nc))
                                dst off)))
     t)
@@ -205,7 +198,7 @@
            (gus (l3/l3-alloc! sess "f32" (fx* el (fx* (fx* 2 il) (fx/ d 128)))))
            (dnp (l3/l3-alloc! sess "u32" (fx* el (w4t/w4t-packed-numel d il))))
            (dns (l3/l3-alloc! sess "f32" (fx* el (fx* d (fx/ il 128))))))
-      (l3/l3-call! sess (j (list "KIMI_LOAD_MOE_FP8_W4" fid l el (ds/dsshard-e0 sh) il (ds/dsshard-i0 sh)
+      (l3/l3-call! sess (_iu/join-any (list "KIMI_LOAD_MOE_FP8_W4" fid l el (ds/dsshard-e0 sh) il (ds/dsshard-i0 sh)
                                  (ds/dsconfig-moe-ffn c) d gup gus dnp dns)))
       (list gup gus dnp dns)))
 
