@@ -172,8 +172,8 @@ make check-pre-push
 - **Non-optimization exemption** (Gate 1 only, never masks Gate 2; `Perf-Exempt-Confirmed:` must match the commit's `Reviewed-By:` tier):
   ```text
   Perf-Exempt: size.hello_o1_x64.bytes correctness: bounds check added for malformed input header (+24 B)
-  Perf-Exempt-Confirmed: size.hello_o1_x64.bytes gemini-4-neon, claude-opus-5-5, gpt-6.2-sol
-  Reviewed-By: gemini-4-neon, claude-opus-5-5, gpt-6.2-sol (0C/0H/0M)
+  Perf-Exempt-Confirmed: size.hello_o1_x64.bytes gemini-4-neon, claude-opus-5-6, gpt-6.3-astra
+  Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)
   ```
 
 ## Full Normative Specification & Implementation

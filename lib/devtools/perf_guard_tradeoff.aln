@@ -936,13 +936,13 @@
     (let* ((tr (s/trim r))
            (tk (ascii-lower-tf tr 0 (len tr) (strbuf-new (len tr)))))
       (cond
-        ((mem-str-p tk (list "gemini-4-neon" "neon")) "gemini-4-neon")
-        ((mem-str-p tk (list "claude-opus-5-5" "opus")) "claude-opus-5-5")
-        ((mem-str-p tk (list "gpt-6.2-sol" "sol")) "gpt-6.2-sol")
+        ((equal tk "neon") "gemini-4-neon")
+        ((equal tk "opus") "claude-opus-5-6")
+        ((equal tk "sol") "gpt-6.2-sol")
+        ((fx> (designated-panel-bit tk) 0) tk)
         ((mem-str-p tk (list "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash"
                              "claude-opus-5" "claude-opus-4-8" "claude-opus-4-7"
-                             "claude-sonnet-5-5" "claude-sonnet-5" "gpt-6.3-astra"
-                             "gpt-6-luna" "gpt-6.1-sol" "gpt-5.6-sol")) tk)
+                             "claude-sonnet-5-5" "claude-sonnet-5" "gpt-5.6-sol")) tk)
         (t ""))))
   ;; Maps canonical reviewer ID `c` to its designated 3-LLM panel family through
   ;; the shared `designated-panel-bit` seat rule, or "" when it fills no seat.
@@ -985,11 +985,11 @@
   (def- check-orphan-confirms ((cf-map (map str any)) (used (map str bool)) (errs (list str))) -> (list str)
     (map-fold (lambda ((cur (list str)) (tgt str) (_v any)) -> (list str)
                 (if (has used tgt) cur (cons (cat "orphan Perf-Exempt-Confirmed: for non-exempt target: " tgt) cur))) errs cf-map))
-  ;; Designated 3-LLM panel bit of reviewer token `r`, the AGENTS.md rule shared with `check_pre_push.aln` (case-insensitive): `gemini-4-neon`/`neon` 1,
-  ;; `claude-opus-5-5`/`opus` 2, `gpt-6.2-sol`/`sol` or OpenAI sibling fallback `gpt-6.3-astra`/`gpt-6-luna`/`gpt-6.1-sol` 4, else 0 (`claude-sonnet-5-5`).
+  ;; Shared with check_pre_push.aln: each family's primary, aliases and fallbacks fill one seat, never multiple seats.
   (def designated-panel-bit ((r str)) -> i64 (let ((tk (string-downcase (s/trim r))))
-      (cond ((mem-str-p tk (list "gemini-4-neon" "neon")) 1) ((mem-str-p tk (list "claude-opus-5-5" "opus")) 2)
-            ((mem-str-p tk (list "gpt-6.2-sol" "sol" "gpt-6.3-astra" "gpt-6-luna" "gpt-6.1-sol")) 4) (t 0))))
+      (cond ((mem-str-p tk (list "gemini-4-neon" "neon")) 1)
+            ((mem-str-p tk (list "claude-opus-5-6" "opus" "claude-opus-5-5")) 2)
+            ((mem-str-p tk (list "gpt-6.3-astra" "gpt-6.3-astra-aws" "gpt-6.2-sol" "sol" "gpt-6-luna" "gpt-6.1-sol")) 4) (t 0))))
   ;; True when reviewer set `rs` names all three designated panel seats (panel mask 7); a same-family substitute fills no seat.
   (def designated-panel-p ((rs (map str bool))) -> bool
     (fx= (map-fold (lambda ((m i64) (r str) (_v bool)) -> i64 (fxor m (designated-panel-bit r))) 0 rs) 7))
