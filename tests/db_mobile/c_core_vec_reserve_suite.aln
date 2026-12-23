@@ -5,6 +5,7 @@
 (extern-c release "free" ((p c-ptr)) -> void)
 (extern-c heap "adm_s_vec_heap_need" ((p c-ptr) (n i64) (cnt i64) (cap i64) (sid i64) (mapped i64)) -> i64)
 (extern-c step "adm_s_vec_export_next" ((attempt i64) (cls i64) (need i64) (held i64) (extra c-ptr)) -> i64)
+(extern-c commit "adm_s_vec_commit" ((mode i64) (tok i64) (held i64) (rv c-ptr)) -> i64)
 
 ;; Heap edge scripts: allocated bytes, count, capacity, SID, mmap, expected growth. A final zero passes NULL.
 (def- heap-edges () -> (list (vec int))
@@ -102,15 +103,76 @@
       (ffi-write-i64 rows (fx+ (fx* i 16) 8) (fx- 447 i))
       (seed rows (fx+ i 1)))))
 
-;; Run both matrices against the same freestanding object linked by the engine.
+;; Model the resource effects independently. On failure only the new backing is accounted for.
+(def- expected-actions ((mode int) (tok int) (held int) (a int) (b int) (n int)) -> int
+  (let* ((mapped (and (> tok 0) (= held 0))) (heap-backed (and (= tok 0) (> held 0)))
+         (plain (and (= tok 0) (= held 0)))
+         (valid (and (>= n 0) (< n 96) (>= a 0) (>= b 0)
+                     (cond ((= mode 0) (and (or mapped heap-backed) (or (= b 1) (= (+ a b) 0))))
+                           ((= mode 1) (and plain (< a 4294967296)))
+                           ((= mode 2) (and plain (= a 1) (= b 0)))
+                           (t nil)))))
+    (if valid
+      (+ (if (= n 0) 0 64)
+         (+ (if (and heap-backed (= b 1)) 16 8)
+            (cond (mapped (if (= b 1) 2 4)) ((and heap-backed (= b 0)) 32) (t 0))))
+      (+ 1 (+ (if (> tok 0) 2 0) (if (> held 0) 32 0))))))
+
+;; Check the action mask, normalized counters and untouched retired span, including rejected receipts.
+(def- commit-ok ((p int) (mode int) (tok int) (held int) (a int) (b int) (n int)) -> bool !ffi
+  (ffi-write-i64 p 0 a)
+  (ffi-write-i64 p 8 b)
+  (ffi-write-i64 p 16 28)
+  (ffi-write-i64 p 24 n)
+  (let* ((want (expected-actions mode tok held a b n)) (swap (and (= mode 1) (or (= want 8) (= want 72)))))
+    (and (= (commit mode tok held p) want)
+         (= (ffi-read-i64 p 0) (if swap b a)) (= (ffi-read-i64 p 8) (if swap a b))
+         (= (ffi-read-i64 p 16) 28) (= (ffi-read-i64 p 24) n))))
+
+;; Diagnostic order: malformed, mapped, heap, rebuild, drop, then independent guard boundaries.
+(def- commit-edges () -> (list (vec int))
+  (list (vec 0 5 0 3) (vec 0 0 9 33) (vec 0 5 9 35) (vec 2 0 0 1)
+        (vec 0 5 0 42 1 0) (vec 0 5 0 0 0 1) (vec 0 0 9 42 1 95) (vec 0 0 9 0 0 0)
+        (vec 1 0 0 4294967295 7 1) (vec 2 0 0 1 0 0)
+        (vec 0 5 0 1 2 0) (vec 0 0 0 1 1 0) (vec 0 5 9 1 1 0)
+        (vec 1 0 0 4294967296 1 0) (vec 2 0 0 0 0 0) (vec 2 0 0 1 1 0)
+        (vec 1 1 0 2 1 0) (vec 1 0 1 2 1 0) (vec 3 0 0 1 0 0) (vec -1 0 0 1 0 0)
+        (vec 0 -1 9 2 1 0) (vec 0 1 -1 2 1 0) (vec 0 1 0 -1 1 0) (vec 1 0 0 1 -1 0)
+        (vec 0 1 0 0 1 -1) (vec 0 1 0 0 1 96) (vec 0 5 0 42 0 0) (vec 0 0 9 42 0 0)))
+
+;; A four-field edge passes NULL rather than an initialized receipt.
+(def- check-commit-edges ((p int) (xs (list (vec int))) (i i64)) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((x (car xs)) (m (at x 0)) (tok (at x 1)) (held (at x 2))
+           (ok (if (fx= (len x) 4)
+                 (= (commit m tok held 0) (at x 3))
+                 (commit-ok p m tok held (at x 3) (at x 4) (at x 5)))))
+      (if ok
+        (check-commit-edges p (cdr xs) (fx+ i 1))
+        (progn (print (cat "[FAIL] core_s vector commit edge " (str i))) nil)))))
+
+;; Five opcodes x four token and hold classes each x six values per counter x every ID length -1..96.
+(def- commit-sweep ((p int) (values (vec int)) (i i64)) -> bool (!io !ffi)
+  (if (fx= i 282240)
+    t
+    (let ((m (fx- (fxmod i 5) 1)) (tok (at values (fxmod (fx/ i 5) 4))) (held (at values (fxmod (fx/ i 20) 4)))
+          (a (at values (fxmod (fx/ i 80) 6))) (b (at values (fxmod (fx/ i 480) 6))) (n (fx- (fx/ i 2880) 1)))
+      (if (commit-ok p m tok held a b n)
+        (commit-sweep p values (fx+ i 1))
+        (progn (print (cat "[FAIL] core_s vector commit case " (str i))) nil)))))
+
+;; Run all matrices against the same freestanding object linked by the engine.
 (def main () -> i64 (!io !ffi)
   (let ((p (alloc 449 16)) (hs (heap-edges)) (es (export-edges)))
     (if (= p 0)
       1
-      (let ((ok (and (checks (seed p 0) hs 1 t) (heap-sweep p 0 0 449)
-                     (checks p es 1 nil) (export-sweep p (vec -1 0 1 84 4194304 67108863 67108864 67108865) 0))))
+      (let ((ok (and (check-commit-edges p (commit-edges) 1)
+                     (checks (seed p 0) hs 1 t) (heap-sweep p 0 0 449)
+                     (checks p es 1 nil) (export-sweep p (vec -1 0 1 84 4194304 67108863 67108864 67108865) 0)
+                     (commit-sweep p (vec -1 0 1 9223372036854775807 4294967295 4294967296) 0))))
         (release p)
         (if ok
-          (progn (print (cat "[PASS] adm_core_s vector differential (202948 heap, 2944 export, "
-                             (str (fx+ (len hs) (len es))) " edges)")) 0)
+          (progn (print (cat "[PASS] adm_core_s vector differential (202948 heap, 2944 export, 282240 commit, "
+                             (str (fx+ (len (commit-edges)) (fx+ (len hs) (len es)))) " edges)")) 0)
           1)))))
