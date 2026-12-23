@@ -6,6 +6,7 @@
 (import touch.aot_direct_native :as dn)
 (import touch.aot_swift :as sw)
 (import touch.native_project :as np)
+(import native_eject_fs_core :as nefs)
 (import sh :as sh)
 (import str :as s)
 
@@ -60,15 +61,6 @@
       ((fx= idx 0) "/")
       (t (sub p 0 idx)))))
 
-;; Ensure native_eject_fs helper binary is compiled into scratch-bin.
-(def- ensure-eject-helper ((helper-bin str)) -> bool (!exec !fs-ro !io)
-  (let* ((cc (let ((c (sh/which "cc"))) (if (null c) "clang" c)))
-         (r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                               "examples/touch/native_eject_fs.c" "-o" helper-bin) "")))
-    (if (= (at r 0) 0)
-      t
-      (progn (print-err (at r 2)) nil))))
-
 ;; Write all ProjectFile entries cleanly under stage-dir.
 (def- write-staged-files ((stage-dir str) (files (list np/ProjectFile))) -> bool (!exec !fs !io)
   (if (null files)
@@ -92,64 +84,59 @@
   (let ((r (sh/exec-cmd (list "mktemp" "-d" tmpl) "")))
     (if (= (at r 0) 0) (s/trim (at r 1)) "")))
 
-;; Resolve temporary base directory from $TMPDIR (default /tmp), trimming trailing slash.
-(def- tmp-base-dir () -> str !exec
-  (let* ((raw (sh/getenv-or "TMPDIR" "/tmp"))
-         (t1 (if (equal raw "") "/tmp" raw)))
-    (trim-slash t1)))
-
 ;; Stage generated project files, optionally copy assets safely, and publish atomically.
 (def- publish-project ((out-dir str) (files (list np/ProjectFile)) (assets-dir str)
-                       (force bool) (app-name str)) -> i64 (!io !fs !fs-ro !exec)
+                       (force bool) (app-name str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((pdir (parent-dir out-dir))
          (mk (sh/exec-cmd (list "mkdir" "-p" pdir) ""))
-         (stage-dir (if (= (at mk 0) 0) (mktemp-dir (cat pdir "/.alien-swift-stage-XXXXXX")) ""))
-         (helper-dir (mktemp-dir (cat (tmp-base-dir) "/alien-eject-bin-XXXXXX")))
-         (helper-bin (cat helper-dir "/native_eject_fs")))
-    (cond
-      ((not (and (not (equal stage-dir ""))
-                 (not (equal helper-dir ""))
-                 (ensure-eject-helper helper-bin)))
-       (progn (if (not (equal stage-dir "")) (rm-rf stage-dir) 0)
-              (if (not (equal helper-dir "")) (rm-rf helper-dir) 0)
-              (print-err "emit_swift: helper build failed") 1))
-      ((not (write-staged-files stage-dir files))
-       (progn (rm-rf stage-dir) (rm-rf helper-dir) (print-err "emit_swift: staging write failed") 1))
-      (t
-        (let ((assets-ok
-                (if (equal assets-dir "")
-                  t
-                  (let* ((dst-assets (cat stage-dir "/Sources/" app-name "/Resources/assets"))
-                         (mk-a (sh/exec-cmd (list "mkdir" "-p" (cat stage-dir "/Sources/" app-name "/Resources")) ""))
-                         (cp (if (= (at mk-a 0) 0)
-                               (sh/exec-cmd (list helper-bin "copy-assets" assets-dir dst-assets) "")
-                               mk-a)))
-                    (if (= (at cp 0) 0) t (progn (print-err (at cp 2)) nil))))))
-         (if (not assets-ok)
-           (progn (rm-rf stage-dir) (rm-rf helper-dir) 1)
-           (let* ((pub-argv (if force
-                              (list helper-bin "publish" stage-dir out-dir "--force")
-                              (list helper-bin "publish" stage-dir out-dir)))
-                  (pub (sh/exec-cmd pub-argv "")))
-             (rm-rf helper-dir)
-             (if (= (at pub 0) 0)
-               (progn
-                 (print (cat "[PASS] emit_swift (" app-name "): published " out-dir))
-                 0)
-               (progn
-                 (rm-rf stage-dir)
-                 (print-err (at pub 2))
-                 1)))))))))
+         (stage-dir (if (= (at mk 0) 0) (mktemp-dir (cat pdir "/.alien-swift-stage-XXXXXX")) "")))
+    (if (equal stage-dir "")
+      (progn (print-err "emit_swift: failed to create staging directory") 1)
+      (let ((res
+              (xa-try
+                (lambda ()
+                  (if (not (write-staged-files stage-dir files))
+                    (progn (rm-rf stage-dir) (print-err "emit_swift: staging write failed") 1)
+                    (let ((assets-ok
+                            (if (equal assets-dir "")
+                              t
+                              (let* ((dst-assets (cat stage-dir "/Sources/" app-name "/Resources/assets"))
+                                     (mk-a (sh/exec-cmd (list "mkdir" "-p"
+                                                              (cat stage-dir "/Sources/" app-name "/Resources"))
+                                                        "")))
+                                (and (= (at mk-a 0) 0)
+                                     (= (nefs/copy-assets assets-dir dst-assets) 0))))))
+                      (if (not assets-ok)
+                        (progn (rm-rf stage-dir) 1)
+                        (let ((pub-rc (nefs/publish stage-dir out-dir force)))
+                          (if (= pub-rc 0)
+                            (progn
+                              (print (cat "[PASS] emit_swift (" app-name "): published " out-dir))
+                              0)
+                            (progn
+                              (if (not (= pub-rc 3)) (rm-rf stage-dir) 0)
+                              1))))))))))
+        (if (eq (at res 0) 'ok)
+          (at res 1)
+          (progn
+            (rm-rf stage-dir)
+            (print-err (cat "emit_swift: staging failed: " (str (at res 1))))
+            1))))))
 
-;; Trim trailing slash from output path.
+;; Scan backward to find exclusive end index without trailing slashes.
+(def- trim-slash-end ((p str) (end i64)) -> i64
+  (if (and (fx> end 1) (fx= (byte p (fx- end 1)) 47))
+    (trim-slash-end p (fx- end 1))
+    end))
+
+;; Trim trailing slashes from output path in O(N).
 (def- trim-slash ((p str)) -> str
-  (let ((n (len p)))
-    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
-      (trim-slash (sub p 0 (fx- n 1)))
-      p)))
+  (let* ((n (len p))
+         (end (trim-slash-end p n)))
+    (if (fx= end n) p (sub p 0 end))))
 
 ;; CLI entrypoint for emit_swift.aln.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((opts (parse-args (cdr (sys-argv)) (map))))
     (if (or (null opts) (not (has opts "src")) (not (has opts "--out")))
       (usage 2)
@@ -187,22 +174,13 @@
                ((sw/SwiftOk swift-src)
                 (if (and (equal mode "codegen") (s/ends-with out-path ".swift"))
                   (let* ((pdir (parent-dir out-path))
-                         (mk (sh/exec-cmd (list "mkdir" "-p" pdir) ""))
-                         (helper-dir (mktemp-dir (cat (tmp-base-dir) "/alien-eject-bin-XXXXXX")))
-                         (helper-bin (cat helper-dir "/native_eject_fs")))
-                    (if (not (and (= (at mk 0) 0)
-                                  (not (equal helper-dir ""))
-                                  (ensure-eject-helper helper-bin)))
-                      (progn (if (not (equal helper-dir "")) (rm-rf helper-dir) 0)
-                             (print-err "emit_swift: helper build failed") 1)
-                      (let* ((argv (if force
-                                     (list helper-bin "write-file-atomic" out-path "--force")
-                                     (list helper-bin "write-file-atomic" out-path)))
-                             (pub (sh/exec-cmd argv swift-src)))
-                        (rm-rf helper-dir)
-                        (if (= (at pub 0) 0)
+                         (mk (sh/exec-cmd (list "mkdir" "-p" pdir) "")))
+                    (if (not (= (at mk 0) 0))
+                      (progn (print-err (cat "emit_swift: cannot create parent dir: " pdir)) 1)
+                      (let ((pub-rc (nefs/write-file-atomic-str out-path swift-src force)))
+                        (if (= pub-rc 0)
                           (progn (print (cat "[PASS] emit_swift (" app-name "): wrote " out-path)) 0)
-                          (progn (print-err (at pub 2)) 1)))))
+                          1))))
                   (match (np/emit-swift-project-ex app-name swift-src (equal mode "eject") headless release (not (null direct-sw)))
                     ((np/ProjErr c m)
                      (progn (print-err (cat "emit_swift manifest error (" (str c) "): " m)) 1))

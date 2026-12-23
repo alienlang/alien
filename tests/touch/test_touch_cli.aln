@@ -1153,6 +1153,208 @@
     (result "touch_dev_host VM & reload: O(N) verify, OP_EQ DAG/70-list/depth, STR_OP cap/UTF-8, i59 arith, frame_seq 1->2->3 & migrate"
             r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_R2_VM_HOST")))))
 
+;; Check whether any directory entry starts with the given prefix.
+(def- dir-has-prefix-p ((ents (list str)) (pfx str)) -> bool
+  (cond
+    ((null ents) nil)
+    ((s/starts-with (car ents) pfx) t)
+    (t (dir-has-prefix-p (cdr ents) pfx))))
+
+;; Verify native_eject_fs CLI error codes, copy-assets containment, symlink/FIFO defense, and self/nested rejection.
+(def- nefs-copy-and-cli-checks ((bin str) (d str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat d "/src_assets"))
+         (dst (cat d "/dst_assets"))
+         (_ (sh/mkdir-p (cat src "/nested")))
+         (bin-data (bytes-concat (list "AB" (bytes-byte 0) (bytes-byte 255) "Z")))
+         (_ (write-file (cat src "/nested/blob.bin") bin-data))
+         (_ (write-file (cat src "/.hidden") "skip-me"))
+         (r-use (sh/exec-cmd (list bin) ""))
+         (r-opt (sh/exec-cmd (list bin "publish" src dst "--bad") ""))
+         (r-par (sh/exec-cmd (list bin "publish" (cat src "/nested") dst) ""))
+         (r-cp (sh/exec-cmd (list bin "copy-assets" src dst) ""))
+         (r-cp-sl (sh/exec-cmd (list bin "copy-assets" (cat src "///") (cat d "/dst_sl///")) ""))
+         (r-dot (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && \"$2\" copy-assets . \"$3\""
+                                   "_" src bin (cat d "/dot_dst"))
+                             ""))
+         (mk-sr (sh/exec-cmd (list "ln" "-s" src (cat d "/sym_src")) ""))
+         (r-sr1 (sh/exec-cmd (list bin "copy-assets" (cat d "/sym_src") (cat d "/bad1")) ""))
+         (r-sr2 (sh/exec-cmd (list bin "copy-assets" (cat d "/sym_src/") (cat d "/bad2")) ""))
+         (r-sr3 (sh/exec-cmd (list bin "copy-assets" (cat d "/sym_src/.") (cat d "/bad3")) ""))
+         (r-self (sh/exec-cmd (list bin "copy-assets" src src) ""))
+         (r-nest (sh/exec-cmd (list bin "copy-assets" src (cat src "/sub_out")) ""))
+         (mk-lnk (sh/exec-cmd (list "ln" "-s" "/etc/hosts" (cat src "/bad_link")) ""))
+         (r-lnk (sh/exec-cmd (list bin "copy-assets" src (cat d "/bad_lnk")) ""))
+         (_ (sh/exec-cmd (list "rm" "-f" (cat src "/bad_link")) ""))
+         (mk-fif (sh/exec-cmd (list "mkfifo" (cat src "/bad_fifo")) ""))
+         (r-fif (sh/exec-cmd (list timeout "3" bin "copy-assets" src (cat d "/bad_fif")) ""))
+         (_ (sh/exec-cmd (list "rm" "-f" (cat src "/bad_fifo")) "")))
+    (+
+      (check (and (= (at r-use 0) 2) (= (at r-opt 0) 2) (= (at r-par 0) 2))
+             "native_eject_fs CLI usage, unknown flag, and parent mismatch exit 2")
+      (check (and (= (at r-cp 0) 0) (= (at r-cp-sl 0) 0) (= (at r-dot 0) 0)
+                  (equal (read-file (cat dst "/nested/blob.bin")) bin-data)
+                  (equal (read-file (cat d "/dst_sl/nested/blob.bin")) bin-data)
+                  (equal (read-file (cat d "/dot_dst/nested/blob.bin")) bin-data)
+                  (not (sh/exists-p (cat dst "/.hidden"))))
+             "native_eject_fs copy-assets binary fidelity, trailing slashes, dotfile skip, and copy-assets .")
+      (check
+        (and (= (at mk-sr 0) 0) (= (at mk-lnk 0) 0) (= (at mk-fif 0) 0)
+             (= (at r-sr1 0) 1) (= (at r-sr2 0) 1) (= (at r-sr3 0) 1)
+             (= (at r-self 0) 1) (= (at r-nest 0) 1) (= (at r-lnk 0) 1) (= (at r-fif 0) 1))
+        "native_eject_fs copy-assets rejects symlink roots, self/nested, inner symlinks, and FIFOs (exact rc=1)"))))
+
+;; Verify publish dir atomic no-replace, --force RENAME_EXCHANGE, self-publish, mode 0300,
+;; symlink/FIFO refusal, and lock contention.
+(def- nefs-publish-dir-checks ((bin str) (d str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((pd (cat d "/pub")) (s1 (cat pd "/s1")) (s2 (cat pd "/s2")) (tgt (cat pd "/tgt"))
+         (_ (sh/mkdir-p s1)) (_ (sh/mkdir-p s2))
+         (_ (write-file (cat s1 "/v.txt") "v1")) (_ (write-file (cat s2 "/v.txt") "v2"))
+         (r1 (sh/exec-cmd (list bin "publish" (cat s1 "/") (cat tgt "/")) ""))
+         (r-dup (sh/exec-cmd (list bin "publish" s2 tgt) ""))
+         (dup-ok (and (= (at r-dup 0) 1) (equal (read-file (cat tgt "/v.txt")) "v1") (sh/dir-p s2)))
+         (r-sw (sh/exec-cmd (list bin "publish" s2 tgt "--force") ""))
+         (sw-ok (and (= (at r-sw 0) 0) (equal (read-file (cat tgt "/v.txt")) "v2")
+                     (not (sh/exists-p s2)) (not (sh/exists-p (cat pd "/.tgt.eject.lock")))))
+         (r-self (sh/exec-cmd (list bin "publish" tgt tgt "--force") ""))
+         (self-ok (and (= (at r-self 0) 2) (equal (read-file (cat tgt "/v.txt")) "v2")))
+         ;; Nested --force exchange: fd-readdir recursive staged fsync and swapped-backup removal via dirfds only
+         (n1 (cat pd "/n1")) (n2 (cat pd "/n2")) (ntgt (cat pd "/ntgt"))
+         (_ (sh/mkdir-p (cat n1 "/a/b/c"))) (_ (sh/mkdir-p (cat n2 "/x/y")))
+         (_ (write-file (cat n1 "/a/b/c/old.txt") "old")) (_ (write-file (cat n1 "/a/top.txt") "t"))
+         (_ (write-file (cat n2 "/x/y/new.txt") "new"))
+         (r-n1 (sh/exec-cmd (list bin "publish" n1 ntgt) ""))
+         (r-n2 (sh/exec-cmd (list bin "publish" n2 ntgt "--force") ""))
+         (nest-ok (and (= (at r-n1 0) 0) (= (at r-n2 0) 0)
+                       (equal (read-file (cat ntgt "/x/y/new.txt")) "new")
+                       (not (sh/exists-p (cat ntgt "/a"))) (not (sh/exists-p n1)) (not (sh/exists-p n2))))
+         ;; Mode 0300 (non-readable, write+exec) target directory must pass pinned lstat & --force exchange
+         (m300 (cat pd "/m300")) (sm300 (cat pd "/s_m300"))
+         (_ (sh/mkdir-p m300)) (_ (sh/mkdir-p sm300)) (_ (write-file (cat sm300 "/ok.txt") "300-ok"))
+         (mk-300 (sh/exec-cmd (list "chmod" "0300" m300) ""))
+         (r-300 (sh/exec-cmd (list bin "publish" sm300 m300 "--force") ""))
+         (_ (if (sh/exists-p sm300) (sh/exec-cmd (list "chmod" "0700" sm300) "") (vec 0 "" "")))
+         (m300-ok (and (= (at mk-300 0) 0) (= (at r-300 0) 0) (equal (read-file (cat m300 "/ok.txt")) "300-ok")))
+         (mk-sym (sh/exec-cmd (list "ln" "-s" tgt (cat pd "/sym_tgt")) ""))
+         (s3 (cat pd "/s3")) (_ (sh/mkdir-p s3)) (_ (write-file (cat s3 "/v.txt") "v3"))
+         (r-sym (sh/exec-cmd (list bin "publish" s3 (cat pd "/sym_tgt") "--force") ""))
+         (mk-isym (sh/exec-cmd (list "ln" "-s" "/etc/passwd" (cat s3 "/evil")) ""))
+         (r-isym (sh/exec-cmd (list bin "publish" s3 (cat pd "/tgt_sym")) ""))
+         (s4 (cat pd "/s4")) (_ (sh/mkdir-p s4))
+         (mk-ifif (sh/exec-cmd (list "mkfifo" (cat s4 "/fifo")) ""))
+         (r-ifif (sh/exec-cmd (list timeout "3" bin "publish" s4 (cat pd "/tgt_fif")) ""))
+         ;; Pure-Alien flock holder (zero C compiler) to test .eject.lock contention
+         (lk-aln (cat d "/hold_lock.aln")) (lk-bin (cat d "/hold_lock"))
+         (_ (write-file lk-aln
+              (cat "(def- spin ((t0 i64)) -> i64 !io\n"
+                   "  (if (< (- (sys-time-ns) t0) 3000000000) (spin t0) 0))\n"
+                   "(def xa-cli-main () -> i64 (!io !fs !fs-ro)\n"
+                   "  (let* ((args (cdr (sys-argv)))\n"
+                   "         (fd (fd-openat -100 (nth 0 args) (+ 2 4 64) 384))\n"
+                   "         (rc (if (>= fd 0) (fd-flock fd 6) -1)))\n"
+                   "    (if (not (= rc 0)) 3\n"
+                   "      (progn (write-file (nth 1 args) \"L\") (spin (sys-time-ns))\n"
+                   "             (fd-flock fd 8) (fd-close fd) 0))))\n")))
+         (lb (sh/exec-cmd (list "./build/alien" "-O1" "--file" lk-aln "--bin" lk-bin) ""))
+         (s5 (cat pd "/s5")) (_ (sh/mkdir-p s5)) (_ (write-file (cat s5 "/v.txt") "v5"))
+         (r-lk (if (not (= (at lb 0) 0)) lb
+                 (sh/exec-cmd
+                   (list "sh" "-c"
+                         (cat "\"$1\" \"$3\" \"$4\" & pid=$!; "
+                              "i=0; while [ ! -f \"$4\" ] && [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; "
+                              "\"$2\" publish \"$5\" \"$6\" >/dev/null 2>&1; rc=$?; "
+                              "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; exit $rc")
+                         "_" lk-bin bin (cat pd "/.lk_tgt.eject.lock") (cat pd "/lk_rdy") s5 (cat pd "/lk_tgt"))
+                   ""))))
+    (+ (check (and (= (at r1 0) 0) dup-ok sw-ok self-ok m300-ok)
+              (cat "native_eject_fs publish no-replace, --force RENAME_EXCHANGE, self-publish rc=2, "
+                   "and mode 0300 target"))
+       (check nest-ok "native_eject_fs publish --force nested tree: recursive fd-readdir sync and backup removal")
+       (check (and (= (at mk-sym 0) 0) (= (at mk-isym 0) 0) (= (at mk-ifif 0) 0)
+                   (= (at r-sym 0) 1) (= (at r-isym 0) 1) (not (sh/exists-p (cat pd "/tgt_sym")))
+                   (= (at r-ifif 0) 1) (not (sh/exists-p (cat pd "/tgt_fif"))))
+              "native_eject_fs publish refuses symlink target and symlink/FIFO inside staged_dir (exact rc=1)")
+       (check (and (= (at lb 0) 0) (= (at r-lk 0) 1) (not (sh/exists-p (cat pd "/lk_tgt"))))
+              "native_eject_fs publish refuses contended .eject.lock (pure-Alien flock holder)"))))
+
+;; Verify publish-file and write-file-atomic no-replace, --force, self-publish, symlink/FIFO/dir
+;; refusal, and stage rollback.
+(def- nefs-file-atomic-checks ((bin str) (d str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((fd (cat d "/files")) (_ (sh/mkdir-p fd))
+         (_ (write-file (cat fd "/f1") "one")) (_ (write-file (cat fd "/f2") "two"))
+         (r-pf1 (sh/exec-cmd (list bin "publish-file" (cat fd "/f1") (cat fd "/out.txt")) ""))
+         (r-pf2 (sh/exec-cmd (list bin "publish-file" (cat fd "/f2") (cat fd "/out.txt")) ""))
+         (r-pf3 (sh/exec-cmd (list bin "publish-file" (cat fd "/f2") (cat fd "/out.txt") "--force") ""))
+         (r-pf-self (sh/exec-cmd (list bin "publish-file" (cat fd "/out.txt") (cat fd "/out.txt") "--force") ""))
+         (mk-sf (sh/exec-cmd (list "mkfifo" (cat fd "/sfifo")) ""))
+         (r-pff (sh/exec-cmd (list timeout "3" bin "publish-file" (cat fd "/sfifo") (cat fd "/ofifo")) ""))
+         (_ (sh/mkdir-p (cat fd "/sdir")))
+         (r-pfd (sh/exec-cmd (list bin "publish-file" (cat fd "/sdir") (cat fd "/odir")) ""))
+         (r-wa1 (sh/exec-cmd (list bin "write-file-atomic" (cat fd "/at.txt")) "hello-atomic"))
+         (r-wa2 (sh/exec-cmd (list bin "write-file-atomic" (cat fd "/at.txt")) "overwrite-denied"))
+         (ents-after-deny (sys-readdir fd))
+         (r-wa3 (sh/exec-cmd (list bin "write-file-atomic" (cat fd "/at.txt") "--force") "v2-atomic"))
+         (_ (write-file (cat fd "/victim.txt") "SAFE"))
+         (mk-sym (sh/exec-cmd (list "ln" "-s" (cat fd "/victim.txt") (cat fd "/sym.txt")) ""))
+         (r-was (sh/exec-cmd (list bin "write-file-atomic" (cat fd "/sym.txt") "--force") "EVIL"))
+         (r-wad (sh/exec-cmd (list bin "write-file-atomic" (cat fd "/sdir") "--force") "EVIL"))
+         (ents-final (sys-readdir fd)))
+    (+ (check (and (= (at mk-sf 0) 0) (= (at r-pf1 0) 0) (= (at r-pf2 0) 1) (= (at r-pf3 0) 0)
+                   (= (at r-pf-self 0) 2) (equal (read-file (cat fd "/out.txt")) "two")
+                   (= (at r-pff 0) 1) (= (at r-pfd 0) 1))
+              (cat "native_eject_fs publish-file no-replace, --force, self-publish rc=2, "
+                   "and FIFO/dir rejection (exact rc=1)"))
+       (check (and (= (at mk-sym 0) 0) (= (at r-wa1 0) 0) (= (at r-wa2 0) 1) (= (at r-wa3 0) 0)
+                   (equal (read-file (cat fd "/at.txt")) "v2-atomic")
+                   (= (at r-was 0) 1) (equal (read-file (cat fd "/victim.txt")) "SAFE")
+                   (= (at r-wad 0) 1)
+                   (not (dir-has-prefix-p ents-after-deny ".at.txt.stage."))
+                   (not (dir-has-prefix-p ents-final ".sym.txt.stage."))
+                   (not (dir-has-prefix-p ents-final ".sdir.stage.")))
+              "native_eject_fs write-file-atomic stdin, rollback cleanup, and symlink/dir refusal"))))
+
+;; Verify native_eject_fs_core.aln uses only dirfd-relative syscalls (zero procfs or path re-resolution fallbacks).
+(def- nefs-dirfd-source-check () -> i64 (!io !fs-ro)
+  (let ((src (read-file "examples/touch/native_eject_fs_core.aln")))
+    (check (and (not (s/contains src "/proc/self/fd")) (not (s/contains src "/proc/"))
+                (not (s/contains src "(sys-readdir ")) (not (s/contains src "(sys-lstat "))
+                (not (s/contains src "(sys-mkdir ")) (not (s/contains src "(sys-rename"))
+                (not (s/contains src "(fd-fsync-dir "))
+                (s/contains src "(fd-fstatat ") (s/contains src "(fd-mkdirat ") (s/contains src "(fd-readdir ")
+                (s/contains src "(fd-renameat2 ") (s/contains src "(fd-fsync "))
+           (cat "native_eject_fs_core.aln: zero /proc/self/fd, "
+                "only fd-fstatat/fd-mkdirat/fd-readdir/fd-renameat2/fd-fsync"))))
+
+;; Verify C-helper parity for long basenames (238-byte stage name fits, 244-byte lock name
+;; fails with rc=1 + ENAMETOOLONG text) and the missing-staged-file diagnostic.
+(def- nefs-long-name-checks ((bin str) (d str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ld (cat d "/longnames")) (_ (sh/mkdir-p (cat ld "/st")))
+         (b238 (cat ld "/" (s/repeat "a" 238)))
+         (r-238 (sh/exec-cmd (list bin "write-file-atomic" b238) "long-ok"))
+         (r-244 (sh/exec-cmd (list bin "publish" (cat ld "/st") (cat ld "/" (s/repeat "b" 244))) ""))
+         (r-miss (sh/exec-cmd (list bin "publish-file" (cat ld "/missing") (cat ld "/out")) "")))
+    (+ (check (and (= (at r-238 0) 0) (equal (read-file b238) "long-ok")
+                   (not (dir-has-prefix-p (sys-readdir ld) (cat "." (s/repeat "a" 238) ".stage."))))
+              "native_eject_fs write-file-atomic accepts a 238-byte basename (C stage-name parity)")
+       (check (and (= (at r-244 0) 1) (s/contains (at r-244 2) "failed: File name too long")
+                   (sh/dir-p (cat ld "/st")))
+              "native_eject_fs publish 244-byte target: rc=1 + lock ENAMETOOLONG stderr (C parity)")
+       (check (and (= (at r-miss 0) 1) (s/contains (at r-miss 2) "cannot open staged file"))
+              "native_eject_fs publish-file missing staged file: rc=1 + cannot open staged file"))))
+
+;; Compile pure-Alien native_eject_fs.aln (zero C compiler) and run full atomic/security checks.
+(def- native-eject-fs-checks ((out str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((d (cat out "/nefs_checks")) (bin (cat d "/native_eject_fs"))
+         (_ (sh/mkdir-p d))
+         (b (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--file"
+                               "examples/touch/native_eject_fs.aln" "--bin" bin) "")))
+    (if (not (= (at b 0) 0))
+      (result "compile native_eject_fs.aln" b nil)
+      (+ (nefs-dirfd-source-check)
+         (nefs-copy-and-cli-checks bin d timeout)
+         (nefs-publish-dir-checks bin d timeout)
+         (nefs-file-atomic-checks bin d timeout)
+         (nefs-long-name-checks bin d)))))
+
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
@@ -1170,13 +1372,14 @@
              (j (if (null cc) (android-push-client-check out nil timeout) 0))
              (w (web-diag-hud-check))
              (vh (if (= b 0) (dev-host-vm-checks out (cat product "/reference.ambc")) 1))
+             (ne (native-eject-fs-checks out timeout))
              (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
                   (+ (reload-app cli app out timeout) (reload-app-multi cli app out timeout)
                      (failed-host cli app timeout)
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c wa dbr ao ipd k a j w vh d) 0) 0 1)))))
+        (if (= (+ b c wa dbr ao ipd k a j w vh ne d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
