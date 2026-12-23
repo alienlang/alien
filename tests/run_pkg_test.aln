@@ -4645,10 +4645,10 @@
         "--opt-notes-fn"
         "stats.dist_evt/likelihood-gev,stats.dist_evt/likelihood-gpd,stats.dist_evt/likelihood-gev0,stats.dist_evt/likelihood-gpd0,stats.dist_evt/score-hess-gev!,stats.dist_evt/score-hess-gpd!,stats.dist_evt/score-hess-gev0!,stats.dist_evt/score-hess-gpd0!")
       nil nil)
-    (run-marker-check repo-dir "dist_copula evt_mle hot kernels --fail-on-opt-fallback"
+    (run-marker-check repo-dir "dist_copula hot kernels --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib"
         "--file" "bench/dist_copula/alien_arm.aln"
-        "--opt-notes-fn" "b_evt_loss,series.quant_math/qk-log1p,ml.math_pure/exp-k")
+        "--opt-notes-fn" "b_evt_loss,b_points,b_cop_loss,series.quant_math/qk-log1p,series.quant_math/qk-max-f,series.quant_math/qk-clamp-f,ml.math_pure/exp-k")
       nil nil)
     (transcript-parity repo-dir alien tmp-dir "dist_copula" "tests/dist_copula_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "distributed probability and EVT 51,200 edge cases"
