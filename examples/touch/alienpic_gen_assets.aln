@@ -150,6 +150,16 @@
         (dy (f64- py (f64+ ay (f64* t (f64- by ay))))))
     (f64sqrt (f64+ (f64* dx dx) (f64* dy dy)))))
 
+;; Emit a specialized inclusive-Y scan loop without a per-row closure call.
+(defmacro def-scan-rows (name row &rest params)
+  (let* ((names (lambda (self ps acc)
+                  (if (null ps) (reverse acc) (self self (cdr ps) (cons (caar ps) acc)))))
+         (args (names names params nil)))
+    `(def- ,name ((buf !u8-vec) (y i64) (y-end i64) (x-start i64) (x-end i64) ,@params) -> !u8-vec
+       (if (fx> y y-end) buf
+         (let (((next !u8-vec) (,row buf x-start x-end y ,@args)))
+           (,name next (fx+ y 1) y-end x-start x-end ,@args))))))
+
 ;; Render one row of a glowing gradient capsule primitive.
 (def- capsule-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (x0 f64) (y0 f64) (x1 f64) (y1 f64)
                    (rad f64) (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
@@ -173,15 +183,11 @@
                              buf1)))
       (capsule-row buf2 (fx+ x 1) ix1 y x0 y0 x1 y1 rad r0 g0 b0 r1 g1 b1 glow-rad glow-a))))
 
-;; Render all rows of a glowing gradient capsule primitive.
-(def- capsule-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64)
-                    (x0 f64) (y0 f64) (x1 f64) (y1 f64) (rad f64)
-                    (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
-                    (glow-rad f64) (glow-a f64)) -> !u8-vec
-  (if (fx> y iy1)
-    buf
-    (let (((next !u8-vec) (capsule-row buf ix0 ix1 y x0 y0 x1 y1 rad r0 g0 b0 r1 g1 b1 glow-rad glow-a)))
-      (capsule-rows next (fx+ y 1) iy1 ix0 ix1 x0 y0 x1 y1 rad r0 g0 b0 r1 g1 b1 glow-rad glow-a))))
+;; Rasterize the capsule across its clipped scan rows.
+(def-scan-rows capsule-rows capsule-row
+  (x0 f64) (y0 f64) (x1 f64) (y1 f64) (rad f64)
+  (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
+  (glow-rad f64) (glow-a f64))
 
 ;; Draw a gradient capsule with optional additive outer glow.
 (def- draw-capsule ((buf !u8-vec) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (rad f64)
@@ -206,13 +212,10 @@
                              buf)))
       (disc-row next (fx+ x 1) ix1 y cx cy rad r g b alpha))))
 
-;; Render all rows of an antialiased filled disc.
-(def- disc-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64)
-                 (rad f64) (r f64) (g f64) (b f64) (alpha f64)) -> !u8-vec
-  (if (fx> y iy1)
-    buf
-    (let (((next !u8-vec) (disc-row buf ix0 ix1 y cx cy rad r g b alpha)))
-      (disc-rows next (fx+ y 1) iy1 ix0 ix1 cx cy rad r g b alpha))))
+;; Rasterize the disc across its clipped scan rows.
+(def-scan-rows disc-rows disc-row
+  (cx f64) (cy f64)
+  (rad f64) (r f64) (g f64) (b f64) (alpha f64))
 
 ;; Draw an antialiased filled disc centered at (cx, cy).
 (def- draw-disc ((buf !u8-vec) (cx f64) (cy f64) (rad f64)
@@ -234,13 +237,10 @@
                              buf)))
       (glow-row next (fx+ x 1) ix1 y cx cy rad r g b alpha))))
 
-;; Render all rows of a radial additive glow.
-(def- glow-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64)
-                 (rad f64) (r f64) (g f64) (b f64) (alpha f64)) -> !u8-vec
-  (if (fx> y iy1)
-    buf
-    (let (((next !u8-vec) (glow-row buf ix0 ix1 y cx cy rad r g b alpha)))
-      (glow-rows next (fx+ y 1) iy1 ix0 ix1 cx cy rad r g b alpha))))
+;; Apply the glow falloff on each clipped scan row.
+(def-scan-rows glow-rows glow-row
+  (cx f64) (cy f64)
+  (rad f64) (r f64) (g f64) (b f64) (alpha f64))
 
 ;; Draw a radial additive glow centered at (cx, cy).
 (def- draw-glow ((buf !u8-vec) (cx f64) (cy f64) (rad f64)
@@ -263,28 +263,33 @@
         (ly (f64* (f64- sy 64.0) (xform-scale xf))))
     (f64+ (xform-cy xf) (f64+ (f64* lx (xform-sin-t xf)) (f64* ly (xform-cos-t xf))))))
 
+;; Store transformed coordinates as one interleaved polyline point.
+(def- store-point ((pts !f64-vec) (i i64) (xf Xform) (sx f64) (sy f64)) -> !f64-vec
+  (let* ((off (fx* i 2)) ((next !f64-vec) (f64-vec-set pts off (xform-x xf sx sy))))
+    (f64-vec-set next (fx+ off 1) (xform-y xf sx sy))))
+
 ;; Compute minimum distance and normalized arc parameter across polyline segments.
-(def- poly-min-dist ((xs f64-vec) (ys f64-vec) (i i64) (nseg i64) (px f64) (py f64)
+(def- poly-min-dist ((pts f64-vec) (i i64) (nseg i64) (px f64) (py f64)
                      (best-d f64) (best-t f64)) -> (pair f64 f64)
   (if (fx>= i nseg)
     (cons best-d best-t)
-    (let* ((ax (f64-vec-ref xs i))
-           (ay (f64-vec-ref ys i))
-           (bx (f64-vec-ref xs (fx+ i 1)))
-           (by (f64-vec-ref ys (fx+ i 1)))
+    (let* ((ax (f64-vec-ref pts (fx* i 2)))
+           (ay (f64-vec-ref pts (fx+ (fx* i 2) 1)))
+           (bx (f64-vec-ref pts (fx+ (fx* i 2) 2)))
+           (by (f64-vec-ref pts (fx+ (fx* i 2) 3)))
            (lt (seg-t px py ax ay bx by))
            (d (seg-d-at px py ax ay bx by lt)))
       (if (f64< d best-d)
-        (poly-min-dist xs ys (fx+ i 1) nseg px py d (f64/ (f64+ (f64 i) lt) (f64 nseg)))
-        (poly-min-dist xs ys (fx+ i 1) nseg px py best-d best-t)))))
+        (poly-min-dist pts (fx+ i 1) nseg px py d (f64/ (f64+ (f64 i) lt) (f64 nseg)))
+        (poly-min-dist pts (fx+ i 1) nseg px py best-d best-t)))))
 
 ;; Render one row of a single-pass polyline SDF stroke.
-(def- poly-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (xs f64-vec) (ys f64-vec) (nseg i64)
+(def- poly-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (pts f64-vec) (nseg i64)
                 (pad f64) (rad f64) (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
                 (glow-rad f64) (glow-a f64)) -> !u8-vec
   (if (fx> x ix1)
     buf
-    (let* ((res (poly-min-dist xs ys 0 nseg (f64+ (f64 x) 0.5) (f64+ (f64 y) 0.5) 1e9 0.0))
+    (let* ((res (poly-min-dist pts 0 nseg (f64+ (f64 x) 0.5) (f64+ (f64 y) 0.5) 1e9 0.0))
            (bd (car res))
            (bt (cdr res))
            ((next !u8-vec)
@@ -301,43 +306,39 @@
                  (if (f64< bd (f64+ rad 1.1))
                    (blend-px buf1 x y cr cg cb (f64- 1.0 (smoothstep (f64- rad 0.7) (f64+ rad 0.7) bd)))
                    buf1)))))
-      (poly-row next (fx+ x 1) ix1 y xs ys nseg pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a))))
+      (poly-row next (fx+ x 1) ix1 y pts nseg pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a))))
 
-;; Render all rows of a single-pass polyline SDF stroke.
-(def- poly-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (xs f64-vec) (ys f64-vec)
-                 (nseg i64) (pad f64) (rad f64) (r0 f64) (g0 f64) (b0 f64)
-                 (r1 f64) (g1 f64) (b1 f64) (glow-rad f64) (glow-a f64)) -> !u8-vec
-  (if (fx> y iy1)
-    buf
-    (let (((next !u8-vec) (poly-row buf ix0 ix1 y xs ys nseg pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a)))
-      (poly-rows next (fx+ y 1) iy1 ix0 ix1 xs ys nseg pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a))))
+;; Draw the polyline distance field across its clipped rows.
+(def-scan-rows poly-rows poly-row
+  (pts f64-vec)
+  (nseg i64) (pad f64) (rad f64) (r0 f64) (g0 f64) (b0 f64)
+  (r1 f64) (g1 f64) (b1 f64) (glow-rad f64) (glow-a f64))
 
 ;; Compute bounding box of polyline points in (xlo, xhi, ylo, yhi).
-(def- poly-bbox ((xs f64-vec) (ys f64-vec) (i i64) (n i64) (xlo f64) (xhi f64) (ylo f64) (yhi f64)) -> (vec f64)
+(def- poly-bbox ((pts f64-vec) (i i64) (n i64) (xlo f64) (xhi f64) (ylo f64) (yhi f64)) -> (vec f64)
   (if (fx>= i n)
     (vec xlo xhi ylo yhi)
-    (let ((vx (f64-vec-ref xs i))
-          (vy (f64-vec-ref ys i)))
-      (poly-bbox xs ys (fx+ i 1) n (minf xlo vx) (maxf xhi vx) (minf ylo vy) (maxf yhi vy)))))
+    (let ((vx (f64-vec-ref pts (fx* i 2)))
+          (vy (f64-vec-ref pts (fx+ (fx* i 2) 1))))
+      (poly-bbox pts (fx+ i 1) n (minf xlo vx) (maxf xhi vx) (minf ylo vy) (maxf yhi vy)))))
 
 ;; Draw a single-pass polyline signed-distance field stroke.
-(def- draw-polyline-sdf ((buf !u8-vec) (xs f64-vec) (ys f64-vec) (npts i64)
+(def- draw-polyline-sdf ((buf !u8-vec) (pts f64-vec) (npts i64)
                          (rad f64) (r0 f64) (g0 f64) (b0 f64)
                          (r1 f64) (g1 f64) (b1 f64) (glow-rad f64) (glow-a f64)) -> !u8-vec
-  (let* ((bb (poly-bbox xs ys 1 npts (f64-vec-ref xs 0) (f64-vec-ref xs 0)
-                        (f64-vec-ref ys 0) (f64-vec-ref ys 0)))
+  (let* ((bb (poly-bbox pts 1 npts (f64-vec-ref pts 0) (f64-vec-ref pts 0)
+                        (f64-vec-ref pts 1) (f64-vec-ref pts 1)))
          (pad (f64+ (f64+ rad glow-rad) 2.0))
          (ix0 (clampi (f64->int (f64-floor (f64- (at bb 0) pad))) 0 639))
          (ix1 (clampi (f64->int (f64-ceil (f64+ (at bb 1) pad))) 0 639))
          (iy0 (clampi (f64->int (f64-floor (f64- (at bb 2) pad))) 0 479))
          (iy1 (clampi (f64->int (f64-ceil (f64+ (at bb 3) pad))) 0 479)))
-    (poly-rows buf iy0 iy1 ix0 ix1 xs ys (fx- npts 1) pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a)))
+    (poly-rows buf iy0 iy1 ix0 ix1 pts (fx- npts 1) pad rad r0 g0 b0 r1 g1 b1 glow-rad glow-a)))
 
-;; Sample cubic Bezier segment into !f64-vec arrays at offset base..base+24.
-(def- sample-cubic-x ((xf Xform) (xs !f64-vec) (i i64) (start i64) (base i64)
+;; Sample each Bezier point once, storing interleaved transformed X and Y.
+(def- sample-cubic ((xf Xform) (pts !f64-vec) (i i64) (base i64)
                       (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64)) -> !f64-vec
-  (if (fx> i 24)
-    xs
+  (if (fx> i 24) pts
     (let* ((t (f64/ (f64 i) 24.0))
            (u (f64- 1.0 t))
            (u2 (f64* u u))
@@ -346,24 +347,7 @@
                      (f64+ (f64* (f64* (f64* 3.0 u) t2) x2) (f64* (f64* t2 t) x3))))
            (sy (f64+ (f64+ (f64* (f64* u2 u) y0) (f64* (f64* (f64* 3.0 u2) t) y1))
                      (f64+ (f64* (f64* (f64* 3.0 u) t2) y2) (f64* (f64* t2 t) y3)))))
-      (sample-cubic-x xf (f64-vec-set xs (fx+ base i) (xform-x xf sx sy))
-                      (fx+ i 1) start base x0 y0 x1 y1 x2 y2 x3 y3))))
-
-;; Sample cubic Bezier Y coordinates into !f64-vec arrays at offset base..base+24.
-(def- sample-cubic-y ((xf Xform) (ys !f64-vec) (i i64) (start i64) (base i64)
-                      (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64)) -> !f64-vec
-  (if (fx> i 24)
-    ys
-    (let* ((t (f64/ (f64 i) 24.0))
-           (u (f64- 1.0 t))
-           (u2 (f64* u u))
-           (t2 (f64* t t))
-           (sx (f64+ (f64+ (f64* (f64* u2 u) x0) (f64* (f64* (f64* 3.0 u2) t) x1))
-                     (f64+ (f64* (f64* (f64* 3.0 u) t2) x2) (f64* (f64* t2 t) x3))))
-           (sy (f64+ (f64+ (f64* (f64* u2 u) y0) (f64* (f64* (f64* 3.0 u2) t) y1))
-                     (f64+ (f64* (f64* (f64* 3.0 u) t2) y2) (f64* (f64* t2 t) y3)))))
-      (sample-cubic-y xf (f64-vec-set ys (fx+ base i) (xform-y xf sx sy))
-                      (fx+ i 1) start base x0 y0 x1 y1 x2 y2 x3 y3))))
+      (sample-cubic xf (store-point pts (fx+ base i) xf sx sy) (fx+ i 1) base x0 y0 x1 y1 x2 y2 x3 y3))))
 
 ;; Render a 2-segment cubic SVG Bezier stroke via 49-point polyline SDF.
 (def- draw-2cubic-svg ((buf !u8-vec) (xf Xform)
@@ -371,42 +355,27 @@
                        (x4 f64) (y4 f64) (x5 f64) (y5 f64) (x6 f64) (y6 f64)
                        (sw f64) (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)
                        (glow-r f64) (glow-a f64)) -> !u8-vec
-  (let* (((xs0 !f64-vec) (sample-cubic-x xf (f64-vec-make 49 0.0) 0 0 0 x0 y0 x1 y1 x2 y2 x3 y3))
-         (xs (sample-cubic-x xf xs0 1 1 24 x3 y3 x4 y4 x5 y5 x6 y6))
-         ((ys0 !f64-vec) (sample-cubic-y xf (f64-vec-make 49 0.0) 0 0 0 x0 y0 x1 y1 x2 y2 x3 y3))
-         (ys (sample-cubic-y xf ys0 1 1 24 x3 y3 x4 y4 x5 y5 x6 y6)))
-    (draw-polyline-sdf buf xs ys 49 (f64* (f64* sw (xform-scale xf)) 0.5)
+  (let* (((p0 !f64-vec) (sample-cubic xf (f64-vec-make 98 0.0) 0 0 x0 y0 x1 y1 x2 y2 x3 y3))
+         (pts (sample-cubic xf p0 1 24 x3 y3 x4 y4 x5 y5 x6 y6)))
+    (draw-polyline-sdf buf pts 49 (f64* (f64* sw (xform-scale xf)) 0.5)
                        r0 g0 b0 r1 g1 b1 (f64* glow-r (xform-scale xf)) glow-a)))
 
-;; Sample quadratic Bezier X coordinates into 17-entry !f64-vec.
-(def- sample-quad-x ((xf Xform) (xs !f64-vec) (i i64)
+;; Sample each Bezier point once, storing interleaved transformed X and Y.
+(def- sample-quad ((xf Xform) (pts !f64-vec) (i i64)
                      (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64)) -> !f64-vec
-  (if (fx> i 16)
-    xs
+  (if (fx> i 16) pts
     (let* ((t (f64/ (f64 i) 16.0))
            (u (f64- 1.0 t))
            (sx (f64+ (f64+ (f64* (f64* u u) x0) (f64* (f64* (f64* 2.0 u) t) x1)) (f64* (f64* t t) x2)))
            (sy (f64+ (f64+ (f64* (f64* u u) y0) (f64* (f64* (f64* 2.0 u) t) y1)) (f64* (f64* t t) y2))))
-      (sample-quad-x xf (f64-vec-set xs i (xform-x xf sx sy)) (fx+ i 1) x0 y0 x1 y1 x2 y2))))
-
-;; Sample quadratic Bezier Y coordinates into 17-entry !f64-vec.
-(def- sample-quad-y ((xf Xform) (ys !f64-vec) (i i64)
-                     (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64)) -> !f64-vec
-  (if (fx> i 16)
-    ys
-    (let* ((t (f64/ (f64 i) 16.0))
-           (u (f64- 1.0 t))
-           (sx (f64+ (f64+ (f64* (f64* u u) x0) (f64* (f64* (f64* 2.0 u) t) x1)) (f64* (f64* t t) x2)))
-           (sy (f64+ (f64+ (f64* (f64* u u) y0) (f64* (f64* (f64* 2.0 u) t) y1)) (f64* (f64* t t) y2))))
-      (sample-quad-y xf (f64-vec-set ys i (xform-y xf sx sy)) (fx+ i 1) x0 y0 x1 y1 x2 y2))))
+      (sample-quad xf (store-point pts i xf sx sy) (fx+ i 1) x0 y0 x1 y1 x2 y2))))
 
 ;; Render a quadratic SVG Bezier stroke via 17-point polyline SDF.
 (def- draw-quad-svg ((buf !u8-vec) (xf Xform)
                      (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64)
                      (sw f64) (r f64) (g f64) (b f64) (glow-r f64) (glow-a f64)) -> !u8-vec
-  (let ((xs (sample-quad-x xf (f64-vec-make 17 0.0) 0 x0 y0 x1 y1 x2 y2))
-        (ys (sample-quad-y xf (f64-vec-make 17 0.0) 0 x0 y0 x1 y1 x2 y2)))
-    (draw-polyline-sdf buf xs ys 17 (f64* (f64* sw (xform-scale xf)) 0.5)
+  (let ((pts (sample-quad xf (f64-vec-make 34 0.0) 0 x0 y0 x1 y1 x2 y2)))
+    (draw-polyline-sdf buf pts 17 (f64* (f64* sw (xform-scale xf)) 0.5)
                        r g b r g b (f64* glow-r (xform-scale xf)) glow-a)))
 
 ;; Render one row of the dark obsidian-teal alien head core.
@@ -439,13 +408,9 @@
                    buf)))))
       (head-core-row next (fx+ x 1) px1 y cx cy s ct st))))
 
-;; Render all rows of the alien head core.
-(def- head-core-rows ((buf !u8-vec) (y i64) (py1 i64) (px0 i64) (px1 i64)
-                      (cx f64) (cy f64) (s f64) (ct f64) (st f64)) -> !u8-vec
-  (if (fx> y py1)
-    buf
-    (let (((next !u8-vec) (head-core-row buf px0 px1 y cx cy s ct st)))
-      (head-core-rows next (fx+ y 1) py1 px0 px1 cx cy s ct st))))
+;; Shade the head core across its clipped scan rows.
+(def-scan-rows head-core-rows head-core-row
+  (cx f64) (cy f64) (s f64) (ct f64) (st f64))
 
 ;; Render one row of the pose-5 bubble helmet glass sphere.
 (def- helmet-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (cx f64) (cy f64) (hr f64)) -> !u8-vec
@@ -460,12 +425,9 @@
                (t buf))))
       (helmet-row next (fx+ x 1) ix1 y cx cy hr))))
 
-;; Render all rows of the pose-5 bubble helmet.
-(def- helmet-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64) (hr f64)) -> !u8-vec
-  (if (fx> y iy1)
-    buf
-    (let (((next !u8-vec) (helmet-row buf ix0 ix1 y cx cy hr)))
-      (helmet-rows next (fx+ y 1) iy1 ix0 ix1 cx cy hr))))
+;; Shade the helmet across its clipped scan rows.
+(def-scan-rows helmet-rows helmet-row
+  (cx f64) (cy f64) (hr f64))
 
 ;; Draw alien body, skiff/legs, arms, torso, and held props.
 (def- draw-alien-body ((buf !u8-vec) (xf Xform) (s f64) (pose i64)
@@ -610,13 +572,10 @@
                buf)))
       (planet-body-row next (fx+ x 1) ix1 y cx cy rad r0 g0 b0 r1 g1 b1))))
 
-;; Render all rows of a gas-giant planet disc.
-(def- planet-body-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64) (rad f64)
-                        (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64)) -> !u8-vec
-  (if (fx> y iy1)
-    buf
-    (let (((next !u8-vec) (planet-body-row buf ix0 ix1 y cx cy rad r0 g0 b0 r1 g1 b1)))
-      (planet-body-rows next (fx+ y 1) iy1 ix0 ix1 cx cy rad r0 g0 b0 r1 g1 b1))))
+;; Render the shaded planet body row by row.
+(def-scan-rows planet-body-rows planet-body-row
+  (cx f64) (cy f64) (rad f64)
+  (r0 f64) (g0 f64) (b0 f64) (r1 f64) (g1 f64) (b1 f64))
 
 ;; Render one row of planetary rings with back-side occlusion.
 (def- planet-ring-row ((buf !u8-vec) (x i64) (ix1 i64) (y i64) (cx f64) (cy f64) (rad f64)
@@ -638,13 +597,10 @@
                buf)))
       (planet-ring-row next (fx+ x 1) ix1 y cx cy rad ct st))))
 
-;; Render all rows of planetary rings.
-(def- planet-ring-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (cx f64) (cy f64) (rad f64)
-                        (ct f64) (st f64)) -> !u8-vec
-  (if (fx> y iy1)
-    buf
-    (let (((next !u8-vec) (planet-ring-row buf ix0 ix1 y cx cy rad ct st)))
-      (planet-ring-rows next (fx+ y 1) iy1 ix0 ix1 cx cy rad ct st))))
+;; Render the tilted ring across its scan rows with the far side occluded.
+(def-scan-rows planet-ring-rows planet-ring-row
+  (cx f64) (cy f64) (rad f64)
+  (ct f64) (st f64))
 
 ;; Draw a tilted ringed gas giant planet.
 (def- draw-ringed-planet ((buf !u8-vec) (cx f64) (cy f64) (rad f64) (tilt f64)
@@ -978,13 +934,10 @@
                buf)))
       (mush-cap-row next (fx+ x 1) ix1 y mx my mr cr cg cb))))
 
-;; Render all rows of a bioluminescent mushroom cap.
-(def- mush-cap-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (mx f64) (my f64) (mr f64)
-                     (cr f64) (cg f64) (cb f64)) -> !u8-vec
-  (if (fx> y iy1)
-    buf
-    (let (((next !u8-vec) (mush-cap-row buf ix0 ix1 y mx my mr cr cg cb)))
-      (mush-cap-rows next (fx+ y 1) iy1 ix0 ix1 mx my mr cr cg cb))))
+;; Shade the mushroom cap across its clipped scan rows.
+(def-scan-rows mush-cap-rows mush-cap-row
+  (mx f64) (my f64) (mr f64)
+  (cr f64) (cg f64) (cb f64))
 
 ;; Draw one glowing Pandora mushroom (stem, halo, cap).
 (def- draw-mushroom ((buf !u8-vec) (mx f64) (my f64) (mr f64) (alt bool)) -> !u8-vec
@@ -1068,12 +1021,9 @@
                buf)))
       (citadel-row next (fx+ x 1) ix1 y ix iy ir))))
 
-;; Render all rows of a floating diamond sky-citadel.
-(def- citadel-rows ((buf !u8-vec) (y i64) (iy1 i64) (ix0 i64) (ix1 i64) (ix f64) (iy f64) (ir f64)) -> !u8-vec
-  (if (fx> y iy1)
-    buf
-    (let (((next !u8-vec) (citadel-row buf ix0 ix1 y ix iy ir)))
-      (citadel-rows next (fx+ y 1) iy1 ix0 ix1 ix iy ir))))
+;; Draw the citadel silhouette across its clipped scan rows.
+(def-scan-rows citadel-rows citadel-row
+  (ix f64) (iy f64) (ir f64))
 
 ;; Draw one floating diamond sky-citadel with anti-gravity ring and spire beacon.
 (def- draw-citadel ((buf !u8-vec) (ix f64) (iy f64) (ir f64)) -> !u8-vec

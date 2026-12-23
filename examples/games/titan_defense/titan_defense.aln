@@ -80,6 +80,23 @@
     (sc i32-vec) (pf f64-vec) (grid u8-vec) (turrets f64-vec) (enemies f64-vec)
     (bolts f64-vec) (sfx f64-vec) (hap f64-vec) (params f64-vec))
 
+  ;; Update named state fields in one allocation and reject unknown keys during expansion.
+  (defmacro tdstate-update (st &rest fields)
+    (let* ((keys '((sc . tdstate-sc) (pf . tdstate-pf) (grid . tdstate-grid) (turrets . tdstate-turrets)
+                   (enemies . tdstate-enemies) (bolts . tdstate-bolts) (sfx . tdstate-sfx) (hap . tdstate-hap) (params . tdstate-params)))
+           (check (lambda (self xs)
+                    (if (null xs) t
+                      (let ((key (caar xs)))
+                        (if (assoc key keys) (self self (cdr xs))
+                          (error (cat "unknown field: " (format-sexp key))))))))
+           (args (lambda (self entries)
+                   (if (null entries) nil
+                     (let* ((entry (car entries)) (replacement (assoc (car entry) fields)))
+                       (cons (if (null replacement) (list (cdr entry) st) (cadr replacement))
+                             (self self (cdr entries))))))))
+      (check check fields)
+      (cons 'make-tdstate (args args keys))))
+
   (def td-state-tick ((st TdState)) -> i64 (u32-at (tdstate-sc st) 0))
   (def td-state-score ((st TdState)) -> i64 (i32-vec-ref (tdstate-sc st) 1))
 
@@ -122,23 +139,23 @@
            (t2 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set t1 4 4.0) 5 8.0) 6 4.0) 7 0.0)))
       t2))
 
+  ;; Queue one sound cue if the frame's sound buffer has room.
   (def- add-sfx ((st TdState) (id i64) (pitch f64) (gain f64) (pan f64)) -> TdState
     (let* ((sc (tdstate-sc st)) (cnt (i32-vec-ref sc 19)))
       (if (fx>= cnt 8) st
         (let* ((base (fx* cnt 4))
                (v1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (tdstate-sfx st)
                      base (gcore/ag-i64->f64 id)) (fx+ base 1) pitch) (fx+ base 2) gain) (fx+ base 3) pan)))
-          (make-tdstate (i32-vec-set sc 19 (fx+ cnt 1)) (tdstate-pf st) (tdstate-grid st) (tdstate-turrets st)
-                        (tdstate-enemies st) (tdstate-bolts st) v1 (tdstate-hap st) (tdstate-params st))))))
+          (tdstate-update st (sc (i32-vec-set sc 19 (fx+ cnt 1))) (sfx v1))))))
 
+  ;; Queue one haptic cue if the frame's haptic buffer has room.
   (def- add-hap ((st TdState) (kind i64) (ms i64) (mag f64)) -> TdState
     (let* ((sc (tdstate-sc st)) (cnt (i32-vec-ref sc 20)))
       (if (fx>= cnt 4) st
         (let* ((base (fx* cnt 4))
                (v1 (f64-vec-set (f64-vec-set (f64-vec-set (tdstate-hap st)
                      base (gcore/ag-i64->f64 kind)) (fx+ base 1) (gcore/ag-i64->f64 ms)) (fx+ base 2) mag)))
-          (make-tdstate (i32-vec-set sc 20 (fx+ cnt 1)) (tdstate-pf st) (tdstate-grid st) (tdstate-turrets st)
-                        (tdstate-enemies st) (tdstate-bolts st) (tdstate-sfx st) v1 (tdstate-params st))))))
+          (tdstate-update st (sc (i32-vec-set sc 20 (fx+ cnt 1))) (hap v1))))))
 
   (def td-init ((seed i64) (vw i64) (vh i64)) -> TdState
     (let* ((s0 (if (fx= seed 0) 55555 seed))
@@ -197,6 +214,7 @@
       (and (gp/grid-bfs-reachable? 9 13 pfg 4 0 4 12)
            (enemies-can-reach-core? pfg es 0))))
 
+  ;; Place the selected turret only if cost, occupancy and path checks pass.
   (def- try-place-turret ((st TdState) (col i64) (row i64)) -> TdState
     (let* ((sc (tdstate-sc st)) (g (tdstate-grid st)) (ts (tdstate-turrets st))
            (es (tdstate-enemies st))
@@ -220,10 +238,10 @@
                            (fx+ base 2) (gcore/ag-i64->f64 kind)) (fx+ base 3) 0.0))
                     (next-kind (if (fx>= kind 4) 2 (fx+ kind 1)))
                     (sc1 (i32-vec-set (i32-vec-set sc 7 (fx- shards cost)) 8 next-kind))
-                    (st1 (make-tdstate sc1 (tdstate-pf st) g1 ts1 es
-                                       (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) (tdstate-params st))))
+                    (st1 (tdstate-update st (sc sc1) (grid g1) (turrets ts1) (enemies es))))
                (add-hap (add-sfx st1 (gsfx/SFX_POWERUP) 1.2 0.45 0.0) 0 12 0.4))))))))
 
+  ;; Fill a free enemy slot, scaling health by wave and boss status.
   (def- spawn-enemy ((st TdState)) -> TdState
     (let* ((es (tdstate-enemies st)) (slot (find-free-enemy es 0)))
       (if (fx< slot 0) st
@@ -235,21 +253,20 @@
                (es1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set es
                       base (cell-cx 4)) (fx+ base 1) (cell-cy 0)) (fx+ base 2) hp) (fx+ base 3) hp) (fx+ base 4) 0.0))
                (sc1 (i32-vec-set sc 22 (if (fx> rem 0) (fx- rem 1) 0))))
-          (make-tdstate sc1 (tdstate-pf st) (tdstate-grid st) (tdstate-turrets st)
-                        es1 (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) (tdstate-params st))))))
+          (tdstate-update st (sc sc1) (enemies es1))))))
 
+  ;; Apply override events that award shards or spawn enemies.
   (def- apply-spawns ((st TdState) (sps (list gcore/AgSpawn))) -> TdState
     (if (null sps) st
       (let* ((sp (car sps)) (k (gcore/agspawn-kind sp)))
         (if (fx= k 1)
           (let ((sc (tdstate-sc st)))
             (apply-spawns
-              (make-tdstate (i32-vec-set sc 7 (sat-i32-add (i32-vec-ref sc 7) 30)) (tdstate-pf st) (tdstate-grid st)
-                            (tdstate-turrets st) (tdstate-enemies st) (tdstate-bolts st)
-                            (tdstate-sfx st) (tdstate-hap st) (tdstate-params st))
+              (tdstate-update st (sc (i32-vec-set sc 7 (sat-i32-add (i32-vec-ref sc 7) 30))))
               (cdr sps)))
           (apply-spawns (spawn-enemy st) (cdr sps))))))
 
+  ;; Advance enemies along the path and account for those reaching the core.
   (def- step-enemies ((st TdState) (pfg u8-vec) (dt f64) (i i64)) -> TdState
     (if (fx>= i 32) st
       (let* ((es (tdstate-enemies st)) (b (fx* i 5)) (hp (f64-vec-ref es (fx+ b 2))))
@@ -280,13 +297,11 @@
                          (hp1 (if shielded (i32-vec-ref sc 6) (fx- (i32-vec-ref sc 6) 1)))
                          (go (if (fx<= hp1 0) 1 0))
                          (sc1 (i32-vec-set (i32-vec-set sc 6 (if (fx< hp1 0) 0 hp1)) 10 go))
-                         (st1 (make-tdstate sc1 (tdstate-pf st) (tdstate-grid st) (tdstate-turrets st)
-                                            es1 (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) (tdstate-params st))))
+                         (st1 (tdstate-update st (sc sc1) (enemies es1))))
                     (step-enemies (add-hap (add-sfx st1 (if (fx> go 0) (gsfx/SFX_GAME_OVER) (gsfx/SFX_ORB_DROP)) 0.75 0.55 0.0) 0 28 0.8)
                                   pfg dt (fx+ i 1)))
                   (let* ((es1 (f64-vec-set (f64-vec-set (f64-vec-set es b nx) (fx+ b 1) ny) (fx+ b 4) sl1))
-                         (st1 (make-tdstate (tdstate-sc st) (tdstate-pf st) (tdstate-grid st) (tdstate-turrets st)
-                                            es1 (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) (tdstate-params st))))
+                         (st1 (tdstate-update st (enemies es1))))
                     (step-enemies st1 pfg dt (fx+ i 1)))))))))
 
   (def- find-target ((es f64-vec) (tx f64) (ty f64) (r2 f64) (i i64) (best i64) (best-d2 f64) (skip i64)) -> i64
@@ -305,6 +320,7 @@
       (let ((b (fx* slot 4)))
         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set bolts b x0) (fx+ b 1) y0) (fx+ b 2) x1) (fx+ b 3) y1))))
 
+  ;; Apply damage and slow effects, awarding points and shards on a kill.
   (def- damage-enemy ((st TdState) (ei i64) (dmg f64) (slow f64)) -> TdState
     (let* ((es (tdstate-enemies st)) (b (fx* ei 5)) (hp (f64-vec-ref es (fx+ b 2))))
       (if (not (f64> hp 0.0)) st
@@ -317,12 +333,11 @@
                           1 (sat-i32-add (i32-vec-ref sc 1) (f64->int (f64* 25.0 (f64-vec-ref p 11)))))
                           7 (sat-i32-add (i32-vec-ref sc 7) (f64->int (f64-vec-ref p 7))))
                           9 (sat-i32-add (i32-vec-ref sc 9) 1))))
-              (add-sfx (make-tdstate sc1 (tdstate-pf st) (tdstate-grid st) (tdstate-turrets st)
-                                     es1 (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) p)
+              (add-sfx (tdstate-update st (sc sc1) (enemies es1) (params p))
                        (gsfx/SFX_BRICK_BREAK) 1.35 0.35 0.0))
-            (make-tdstate (tdstate-sc st) (tdstate-pf st) (tdstate-grid st) (tdstate-turrets st)
-                          es1 (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) (tdstate-params st)))))))
+            (tdstate-update st (enemies es1)))))))
 
+  ;; Advance turret cooldowns and resolve fire against in-range enemies.
   (def- step-turrets ((st TdState) (dt f64) (i i64) (bslot i64)) -> TdState
     (if (fx>= i 15) st
       (let* ((ts (tdstate-turrets st)) (b (fx* i 4)) (kind (f64->int (f64-vec-ref ts (fx+ b 2)))))
@@ -331,8 +346,7 @@
           (let* ((cd0 (f64- (f64-vec-ref ts (fx+ b 3)) dt))
                  (cd (if (f64< cd0 0.0) 0.0 cd0)))
             (if (f64> cd 0.0)
-              (let ((st1 (make-tdstate (tdstate-sc st) (tdstate-pf st) (tdstate-grid st) (f64-vec-set ts (fx+ b 3) cd)
-                                       (tdstate-enemies st) (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) (tdstate-params st))))
+              (let ((st1 (tdstate-update st (turrets (f64-vec-set ts (fx+ b 3) cd)))))
                 (step-turrets st1 dt (fx+ i 1) bslot))
               (let* ((p (tdstate-params st))
                      (tx (cell-cx (f64->int (f64-vec-ref ts b))))
@@ -340,8 +354,7 @@
                      (rng (f64-vec-ref p 1))
                      (tgt (find-target (tdstate-enemies st) tx ty (f64* rng rng) 0 -1 1.0e18 -1)))
                 (if (fx< tgt 0)
-                  (let ((st1 (make-tdstate (tdstate-sc st) (tdstate-pf st) (tdstate-grid st) (f64-vec-set ts (fx+ b 3) 0.0)
-                                           (tdstate-enemies st) (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) p)))
+                  (let ((st1 (tdstate-update st (turrets (f64-vec-set ts (fx+ b 3) 0.0)) (params p))))
                     (step-turrets st1 dt (fx+ i 1) bslot))
                   (let* ((es (tdstate-enemies st)) (eb (fx* tgt 5))
                          (ex (f64-vec-ref es eb)) (ey (f64-vec-ref es (fx+ eb 1)))
@@ -350,8 +363,7 @@
                          (fire-cd (f64/ 1.0 (f64-vec-ref p 0)))
                          (ts1 (f64-vec-set ts (fx+ b 3) (if (fx= kind 4) (f64* fire-cd 1.25) fire-cd)))
                          (bolts1 (push-bolt (tdstate-bolts st) bslot tx ty ex ey))
-                         (st1 (make-tdstate (tdstate-sc st) (tdstate-pf st) (tdstate-grid st) ts1
-                                            es bolts1 (tdstate-sfx st) (tdstate-hap st) p))
+                         (st1 (tdstate-update st (turrets ts1) (enemies es) (bolts bolts1) (params p)))
                          (st2 (damage-enemy st1 tgt (if (fx= kind 2) (f64* dmg 1.15) dmg) slow))
                          (st3 (if (and (fx= kind 4) (not (f64< (f64-vec-ref p 4) 2.0)))
                                 (let ((t2 (find-target (tdstate-enemies st2) ex ey (f64* rng rng) 0 -1 1.0e18 tgt)))
@@ -360,14 +372,14 @@
                                            (bolts2 (push-bolt (tdstate-bolts st2) (fx+ bslot 1)
                                                               ex ey (f64-vec-ref es2 eb2) (f64-vec-ref es2 (fx+ eb2 1)))))
                                       (damage-enemy
-                                        (make-tdstate (tdstate-sc st2) (tdstate-pf st2) (tdstate-grid st2) (tdstate-turrets st2)
-                                                      es2 bolts2 (tdstate-sfx st2) (tdstate-hap st2) p)
+                                        (tdstate-update st2 (enemies es2) (bolts bolts2) (params p))
                                         t2 (f64* dmg 0.85) 0.0))
                                     st2))
                                 st2)))
                     (step-turrets (add-sfx st3 (gsfx/SFX_SAUCER_ZAP) (if (fx= kind 4) 1.5 1.1) 0.25 0.0)
                                   dt (fx+ i 1) (fx+ bslot 2)))))))))))
 
+  ;; Advance wave, input and combat state by one fixed tick.
   (def- step-one-tick ((st TdState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride))) -> TdState
     (let* ((sc0 (tdstate-sc st))
            (params (match ov-opt ((r/None) (tdstate-params st)) ((r/Some ov) (gcore/agoverride-params ov))))
@@ -386,16 +398,13 @@
       (if (fx> (i32-vec-ref sc1 10) 0)
         (if (or (not (fx= (fxand kp 16) 0)) tap)
           (td-init (gcore/ag-rng-next (u32-at sc1 4)) vw vh)
-          (make-tdstate sc1 (tdstate-pf st) (tdstate-grid st) (tdstate-turrets st)
-                        (tdstate-enemies st) (f64-vec-make 64 0.0) (tdstate-sfx st) (tdstate-hap st) params))
+          (tdstate-update st (sc sc1) (bolts (f64-vec-make 64 0.0)) (params params)))
         (let* ((dt 0.016666666666666666)
                (pf0 (tdstate-pf st))
                (kind0 (i32-vec-ref sc1 8))
                (kind1 (if (not (fx= (fxand kp 16) 0)) (if (fx>= kind0 4) 2 (fx+ kind0 1)) kind0))
                (sc2 (i32-vec-set sc1 8 kind1))
-               (st-base (make-tdstate sc2 pf0 (tdstate-grid st) (tdstate-turrets st)
-                                      (tdstate-enemies st) (f64-vec-make 64 0.0)
-                                      (tdstate-sfx st) (tdstate-hap st) params))
+               (st-base (tdstate-update st (sc sc2) (pf pf0) (bolts (f64-vec-make 64 0.0)) (params params)))
                (st-tap (if tap
                          (let* ((t0 (car ts))
                                 (tx (gcore/agtouch-x t0))
@@ -416,9 +425,7 @@
                    ((f64< scd 0.0) 0.0)
                    (t scd)))
                (pf1 (f64-vec-set (f64-vec-set (tdstate-pf st-sp) 0 scd1) 3 (f64+ (f64-vec-ref pf0 3) dt)))
-               (st-p (make-tdstate (tdstate-sc st-sp) pf1 (tdstate-grid st-sp) (tdstate-turrets st-sp)
-                                   (tdstate-enemies st-sp) (tdstate-bolts st-sp)
-                                   (tdstate-sfx st-sp) (tdstate-hap st-sp) params))
+               (st-p (tdstate-update st-sp (pf pf1) (params params)))
                (pfg (grid-to-pf (tdstate-grid st-p) 0 (u8-vec-make 117 0)))
                (st-mv (step-enemies st-p pfg dt 0))
                (st-fi (step-turrets st-mv dt 0 0))
@@ -431,9 +438,7 @@
                            5 w1) 22 next-rem)
                            7 (sat-i32-add (i32-vec-ref scw 7) 35))
                            1 (sat-i32-add (i32-vec-ref scw 1) (fx* w1 150)))))
-              (add-hap (add-sfx (make-tdstate scw1 (tdstate-pf st-fi) (tdstate-grid st-fi) (tdstate-turrets st-fi)
-                                              (tdstate-enemies st-fi) (tdstate-bolts st-fi)
-                                              (tdstate-sfx st-fi) (tdstate-hap st-fi) params)
+              (add-hap (add-sfx (tdstate-update st-fi (sc scw1) (params params))
                                 (gsfx/SFX_WORLD_CLEAR) 1.15 0.6 0.0) 0 24 0.8))
             st-fi)))))
 
@@ -441,14 +446,14 @@
     (if (fx<= n 0) st
       (step-loop (step-one-tick st in ov-opt) (gcore/ag-agin-continuation in) (r/None) (fx- n 1))))
 
+  ;; Schedule fixed ticks for decoded input and return the step status.
   (def- step-with-parsed ((st TdState) (in gcore/AgInput) (ov-opt (r/Option gcore/AgOverride)) (dt-us i64)) -> (pair i64 TdState)
     (if (not (gstep/ag-valid-dt? dt-us))
       (cons (gcore/ag-err-bad-input) st)
       (let* ((sc0 (tdstate-sc st))
              (keep-sfx (gcore/aginput-keep-sfx in))
              (sc-c (if keep-sfx sc0 (i32-vec-set (i32-vec-set sc0 19 0) 20 0)))
-             (st-c (make-tdstate sc-c (tdstate-pf st) (tdstate-grid st) (tdstate-turrets st)
-                                 (tdstate-enemies st) (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) (tdstate-params st)))
+             (st-c (tdstate-update st (sc sc-c)))
              (single (gcore/aginput-single-tick in))
              (fdt (td-fixed-dt-us))
              (msub (gstep/ag-max-substeps))
@@ -460,8 +465,7 @@
              (sc1 (tdstate-sc st1))
              (pend1 (if (fx= n 0) (gstep/ag-latch-edges (i32-vec-ref sc1 15) (gcore/aginput-keys-pressed in)) 0))
              (sc2 (i32-vec-set (i32-vec-set sc1 13 acc1) 15 pend1))
-             (st2 (make-tdstate sc2 (tdstate-pf st1) (tdstate-grid st1) (tdstate-turrets st1)
-                                (tdstate-enemies st1) (tdstate-bolts st1) (tdstate-sfx st1) (tdstate-hap st1) (tdstate-params st1))))
+             (st2 (tdstate-update st1 (sc sc2))))
         (cons (gstep/ag-step-return-code 0 (if single 1 0) dt-us n) st2))))
 
   (def td-step ((st TdState) (in-buf str) (ovr-buf str) (dt-us i64)) -> (pair i64 TdState)
@@ -578,9 +582,7 @@
            (d13 (emit-hap st d12 0 (i32-vec-ref sc 20))))
       (gdraw/agdl-finish d13)))
 
-  (def- push-zero-f64s ((sb !strbuf) (k i64)) -> str
-    (if (fx<= k 0) (strbuf-to-str sb) (push-zero-f64s (strbuf-push-f64! sb 0.0) (fx- k 1))))
-
+  ;; Pack wave, core and combat state into the telemetry frame.
   (def td-telemetry ((st TdState)) -> str
     (let* ((sc (tdstate-sc st))
            ((sb !strbuf) (strbuf-new 512))
@@ -592,7 +594,7 @@
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 9))))
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (count-active-enemies (tdstate-enemies st) 0 0))))
            ((sb !strbuf) (strbuf-push-f64! sb (gcore/ag-i64->f64 (i32-vec-ref sc 8)))))
-      (push-zero-f64s sb 56)))
+      (strbuf-to-str (push-f64-zeros sb 56))))
 
   ;; AGST v1 snapshot & fail-closed restore
   ;; Body: 12 u32 (48 B) + 4 f64 (32 B) + 120 u8 (117 grid + 3 pad) + 60 f64 (480 B) + 160 f64 (1280 B) = 1960 B
