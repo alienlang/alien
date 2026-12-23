@@ -1839,14 +1839,20 @@ static bool db_revoke_delete_credit(AdmDbHandle *h, const char *name, bool check
     return (dst == ADM_ERR_NOT_FOUND);
 }
 
+/* Unlink obsolete nm unless adm_s_obs_name rejects it (active WAL / not an engine file); true = needs no retry. */
+static bool obs_try_delete(AdmDbHandle *h, const char *nm, uint64_t *deleted_bytes) {
+    return adm_s_obs_name(0, (const uint8_t *)nm, (int64_t)strnlen(nm, 64u), (const uint8_t *)h->active_log_name,
+                          (int64_t)sizeof(h->active_log_name), NULL, 0, NULL) != 1 ||
+           db_revoke_delete_credit(h, nm, true, deleted_bytes);
+}
+
 /* Retry deleting any obsolete files retained in h->retry_obs from earlier failed unlink attempts. */
 static void db_retry_pending_obsolete(AdmDbHandle *h, uint64_t *deleted_bytes, bool *any_failed) {
     if (h == NULL || h->retry_obs.items == NULL || h->retry_obs.cnt == 0u) return;
     uint32_t old_cnt = h->retry_obs.cnt, keep = 0u;
     for (uint32_t i = 0u; i < old_cnt; i++) {
         const char *nm = h->retry_obs.items[i];
-        if (strcmp(nm, h->active_log_name) == 0) continue;
-        if (eng_name(0, nm) == 1 && db_revoke_delete_credit(h, nm, true, deleted_bytes)) continue;
+        if (obs_try_delete(h, nm, deleted_bytes)) continue;
         if (keep != i) memcpy(h->retry_obs.items[keep], nm, 64u);
         keep++; *any_failed = true;
     }
@@ -1858,9 +1864,7 @@ static void db_retry_pending_obsolete(AdmDbHandle *h, uint64_t *deleted_bytes, b
 /* Delete one valid non-active obsolete file, or retain it in h->retry_obs and mark *any_failed. */
 static void db_delete_or_retry_obsolete(AdmDbHandle *h, const char *name, size_t nlen,
                                         uint64_t *deleted_bytes, bool *any_failed) {
-    if (h == NULL || name == NULL || nlen == 0u || nlen >= 64u ||
-        strcmp(name, h->active_log_name) == 0 || eng_name(0, name) != 1) return;
-    if (db_revoke_delete_credit(h, name, true, deleted_bytes)) return;
+    if (h == NULL || name == NULL || nlen >= 64u || obs_try_delete(h, name, deleted_bytes)) return;
     *any_failed = true;
     (void)obs_set_add(&h->retry_obs, name, nlen);
 }
@@ -2159,12 +2163,11 @@ static int32_t open_inspect_suspect_batch(AdmOpenCtx *oc, char susp_names[][64],
 }
 
 static int32_t obs_set_add_mv_list(AdmObsSet *s, const AdmMvCur *cur, int64_t pos, int64_t cnt, bool strict) {
-    for (int64_t i = 0; i < cnt; i++) {
-        int64_t sp[2] = {0};
-        pos = adm_s_rd_span_into(cur->p, (int64_t)cur->len, pos, 5, sp, 0);
-        if (pos < 0) return strict ? ADM_ERR_BAD_RECORD : ADM_OK;
-        if (!strict && sp[1] >= 64) break;
-        if (sp[1] > 0 && !obs_set_add(s, (const char *)(cur->p + (size_t)sp[0]), (size_t)sp[1]) && strict) return ADM_ERR_CAPACITY_EXCEEDED;
+    char nm[64];
+    for (int64_t i = 0, n = 0; i < cnt; i++) {
+        n = adm_s_obs_name(1, cur->p, (int64_t)cur->len, NULL, 0, (uint8_t *)nm, 64, &pos);
+        if (n == -1 || (n == -2 && !strict)) return (n == -1 && strict) ? ADM_ERR_BAD_RECORD : ADM_OK;
+        if (n > 0 && !obs_set_add(s, nm, (size_t)n) && strict) return ADM_ERR_CAPACITY_EXCEEDED;
     }
     return ADM_OK;
 }
@@ -3053,16 +3056,10 @@ static void db_drain_pub_obsolete_locked(AdmDbHandle *h, AdmMvCur *cur, bool ret
     if (obs_cnt == 0 && (!retry_prev || (h->retry_obs.cnt == 0u && !h->has_more_obsolete))) return;
     bool any_del_failed = false;
     if (retry_prev) db_retry_pending_obsolete(h, &deleted_bytes, &any_del_failed);
-    for (int64_t i = 0; i < obs_cnt; i++) {
-        int64_t sp[2] = {0};
-        pos = adm_s_rd_span_into(cur->p, (int64_t)cur->len, pos, 5, sp, 0);
-        if (pos < 0 || sp[1] >= 64) break;
-        if (sp[1] == 0) continue;
-        char obs_name[64];
-        memcpy(obs_name, cur->p + (size_t)sp[0], (size_t)sp[1]);
-        obs_name[(size_t)sp[1]] = '\0';
-        db_delete_or_retry_obsolete(h, obs_name, (size_t)sp[1], &deleted_bytes, &any_del_failed);
-    }
+    char nm[64];
+    for (int64_t i = 0, n = 0; i < obs_cnt &&
+         (n = adm_s_obs_name(1, cur->p, (int64_t)cur->len, NULL, 0, (uint8_t *)nm, 64, &pos)) >= 0; i++)
+        db_delete_or_retry_obsolete(h, nm, (size_t)n, &deleted_bytes, &any_del_failed);
     if (obs_cnt > 0 || h->has_more_obsolete || deleted_bytes > 0u || (retry_prev && h->retry_obs.cnt > 0u)) {
         bool still_more = any_del_failed || (h->retry_obs.cnt > 0u);
         h->has_more_obsolete = still_more;
@@ -3189,30 +3186,26 @@ static int32_t pump_rotate_log_locked(AdmDbHandle *h) {
     if (h->dur_mode != (int32_t)ADM_DUR_MODE_NONE && h->appended_lsn > h->flushed_lsn && (st = db_flush_locked(h, NULL)) != ADM_OK) return st;
     uint64_t next_seq = (h->next_log_seq > h->active_log_seq) ? h->next_log_seq : (h->active_log_seq + 1u);
     h->next_log_seq = next_seq + 1u;
-    uint8_t nsalt8[8], *lhdr_copy = NULL, *mb_copy = NULL, *rresp = NULL;
+    uint8_t nsalt8[8], *rresp = NULL;
     if ((st = adm_shell_random_bytes(nsalt8, sizeof(nsalt8))) != ADM_OK || (st = db_ensure_scratch_cap(h, 73728u)) != ADM_OK) return st;
-    if (!seal_alloc_pair(256u, ADM_ADMN_SLOT_BYTES, &lhdr_copy, &mb_copy)) return ADM_ERR_CAPACITY_EXCEEDED;
     size_t rlen = 0u; uint32_t admr_st = 999u; AdmMvCur cur;
     int64_t rot_v[1] = { (int64_t)next_seq }, rv[8] = {0};
     st = send_enc_op_scratch(h, ADM_OP_MAINTAIN, 2, rot_v, nsalt8, sizeof(nsalt8), &rresp, &rlen, &admr_st, &cur);
     if (st != ADM_OK || admr_st != ADM_ADMR_STATUS_OK) {
-        free(lhdr_copy); free(mb_copy);
         if (st == ADM_OK) return map_admr_status(admr_st);
         return adm_s_rotate_err_is_fatal((int64_t)st) ? st : db_poison_rc(h, false, ADM_ERR_POISONED);
     }
+    /* Bounds-checked reply spans stay in h->scratch_buf (unused until publish); name must be log-<next_seq>.adml. */
+    char lstr[64];
     int64_t rok = adm_s_parse_rotate_resp(cur.p, (int64_t)cur.len, rv);
+    if (rok == 1 && (adm_s_eng_name(1, cur.p + rv[0], rv[1], (uint8_t *)lstr, 64) != (int64_t)next_seq ||
+                     strlen(lstr) != (size_t)rv[1])) rok = -2;
     if (rok != 1) {
-        free(lhdr_copy); free(mb_copy);
         db_send_manifest_failed_locked(h, (rok == -2) ? rv[5] : (int64_t)(h->manifest_gen + 1u));
         return db_poison_rc(h, false, ADM_ERR_POISONED);
     }
-    char lstr[64];
-    memcpy(lstr, cur.p + (size_t)rv[0], (size_t)rv[1]); lstr[(size_t)rv[1]] = '\0';
-    if (rv[3] > 0) memcpy(lhdr_copy, cur.p + (size_t)rv[2], (size_t)rv[3]);
-    memcpy(mb_copy, cur.p + (size_t)rv[6], ADM_ADMN_SLOT_BYTES);
-    st = rotate_write_log_and_manifest_locked(h, next_seq, lstr, lhdr_copy, (size_t)rv[3], mb_copy, (int)rv[4]);
-    adm_seal_wipe_bytes(lhdr_copy, (size_t)rv[3]); adm_seal_wipe_bytes(mb_copy, ADM_ADMN_SLOT_BYTES);
-    free(lhdr_copy); free(mb_copy);
+    st = rotate_write_log_and_manifest_locked(h, next_seq, lstr, cur.p + (size_t)rv[2], (size_t)rv[3],
+                                              cur.p + (size_t)rv[6], (int)rv[4]);
     if (st != ADM_OK) {
         db_send_manifest_failed_locked(h, rv[5]);
         return adm_s_rotate_err_is_fatal((int64_t)st) ? st : db_poison_rc(h, false, ADM_ERR_POISONED);
@@ -3391,26 +3384,23 @@ static bool pread_exact_fd(int fd, uint8_t *buf, size_t n, uint64_t off) {
     return true;
 }
 
-/* Execute one adm_s_ckpt_rb_walk request rq[0..7) (adm_core_s.aln) over fd and slots sl[0..4) = {hdr[80],
- * chunk[64 KiB], footer[4116], tail[4]}, re-checking every span against its slot capacity. */
+/* Execute one adm_s_ckpt_rb_walk request rq[0..7) over fd and slots sl[0..4) = {hdr[80], chunk[64 KiB],
+ * footer[4116], tail[4]}; the walker (adm_core_s.aln) re-validates every span against its slot capacity. */
 static int64_t ckpt_rb_exec(int fd, const int64_t *rq, uint8_t *const *sl, int64_t *ws) {
-    static const int64_t cap[4] = { 80, (int64_t)ADM_ADRS_CHUNK_CAP, 4116, 4 };
     int64_t op = rq[0], s = rq[1], a = rq[2], n = rq[3];
-    if (op == 5) { /* EOF probe at file offset a (slot unused). */
+    if (op == 5) { /* EOF probe at file offset a >= 0 (slot unused). */
         uint8_t extra = 0u; ssize_t er = 0;
-        do { er = (a < 0) ? 1 : pread(fd, &extra, 1u, (off_t)a); } while (er < 0 && errno == EINTR);
+        do { er = pread(fd, &extra, 1u, (off_t)a); } while (er < 0 && errno == EINTR);
         return (er == 0) ? 1 : 0;
     }
-    if (s < 0 || s > 3 || sl[s] == NULL) return -1;
+    if ((uint64_t)s > 3u || sl[s] == NULL) return -1;
     if (op == 4) /* ADRS v2 step in slot 1: rq[2..7) = {mode, off, n0, n1, io}, io span ws[io..io+6) of ws[0..32). */
-        return (s == 1 && n >= 0 && rq[4] >= 0 && rq[5] >= 0 && rq[4] <= cap[1] && rq[5] <= cap[1] - rq[4] &&
-                rq[6] >= 0 && rq[6] <= 26 && pread_exact_fd(fd, sl[1], (size_t)(rq[4] + rq[5]), (uint64_t)n) &&
+        return (pread_exact_fd(fd, sl[1], (size_t)(rq[4] + rq[5]), (uint64_t)n) &&
                 adm_s_adrs_verify_step(a, sl[1], rq[4], sl[1] + rq[4], rq[5], ws + rq[6]) == 1) ? 1 : 0;
-    if (a < 0 || n < 0 || n > cap[s] || (op == 1 && a > cap[s] - n)) return -1;
     if (op == 0) return pread_exact_fd(fd, sl[s], (size_t)n, (uint64_t)a) ? 1 : 0;
     if (op == 1) return (int64_t)adm_crc32c_update((uint32_t)rq[4], sl[s] + a, (size_t)n);
-    if (op == 2) return (s == 0) ? adm_s_validate_adms_hdr(sl[0], 80, rq[4], rq[5], rq[6], (uint64_t *)&ws[39]) : -1;
-    return (op == 3 && s == 2) ? adm_s_validate_adms_v2_footer(sl[2], n, rq[4]) : -1;
+    return (op == 2) ? adm_s_validate_adms_hdr(sl[0], 80, rq[4], rq[5], rq[6], (uint64_t *)&ws[39])
+                     : adm_s_validate_adms_v2_footer(sl[2], n, rq[4]);
 }
 
 /* Unsealed checkpoint readback over a fresh O_NOFOLLOW fd: the Typed Alien-S walker adm_s_ckpt_rb_walk owns the
@@ -4465,10 +4455,9 @@ int32_t adm_hc_find_manifest_seg_meta(const uint8_t *slot, uint64_t slen, const 
 }
 int32_t adm_hc_verify_adrs_step(int32_t m, const uint8_t *p0, uint64_t il, const uint8_t *p1,
                                 uint64_t a0, uint32_t a1, uint32_t a2, uint32_t f, void *io) {
-    if (!p0 || !io || il > ADM_ADMS_MAX_FILE_BYTES || a0 > ADM_ADMS_MAX_FILE_BYTES || m < 0 || m > 3) return 0;
-    int64_t v[6] = { 0 }, ab[4] = { (int64_t)a0, (int64_t)a1, (int64_t)a2, (int64_t)f };
-    int64_t ilen = (m == 0) ? 24 : ((m == 1) ? 48 : ((m == 2) ? 8 : 4));
-    if (!adm_s_hc_adrs_io(0, m, (uint8_t *)io, ilen, ab, v) ||
+    int64_t v[6] = { 0 }, ab[5] = { (int64_t)a0, (int64_t)a1, (int64_t)a2, (int64_t)f, (int64_t)il };
+    int64_t ilen = (p0 != NULL && io != NULL) ? adm_s_hc_adrs_io(2, m, NULL, 0, ab, NULL) : 0;
+    if (ilen == 0 || !adm_s_hc_adrs_io(0, m, (uint8_t *)io, ilen, ab, v) ||
         !adm_s_adrs_verify_step(m, p0, (int64_t)il, p1, (m == 0) ? (int64_t)a1 : 0, v)) return 0;
     return (int32_t)adm_s_hc_adrs_io(1, m, (uint8_t *)io, ilen, ab, v);
 }
