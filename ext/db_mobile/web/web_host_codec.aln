@@ -1,7 +1,8 @@
 ;;; Pure-Alien Wasm32 host binary codecs, CRC32C, ADMP/ADMK/ADMT/ADMD/ADMF/ADMN/ADML/ADMS/ADMB/ADRS
 ;;; validators, and error/option classifiers for the AlienDB Mobile Web SDK.
 (module web_host_codec
-  (export write-u32-le! web-crc32c-update web-error-code-id web-abi-err-id web-seal-err-id web-err-str
+  (export write-u32-le! copy-b! canon-i61-ok-p canon-i61-val
+          web-crc32c-update web-error-code-id web-abi-err-id web-seal-err-id web-err-str
           web-proto-query web-parse-opt web-admp-validate web-admp-frame web-check-str
           web-encode-name web-is-protected-file web-parse-log-seq web-seg-kind web-check-adml-frame
           web-rec-encode web-rec-decode web-admn-slot-header web-admn-is-sealed web-admn-find-seg-meta
@@ -35,13 +36,20 @@
     (ffi-write-u8 ptr (fx+ off 3) (fxand (fxshr v 24) 255))
     0)
 
+  ;; Copy n bytes from src+soff into dst+doff (shared by the ctl, OPFS and segment modules).
+  (def copy-b! ((dst int) (doff i64) (src int) (soff i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-u8 dst (fx+ doff i) (ffi-read-u8 src (fx+ soff i)))
+             (copy-b! dst doff src soff (fx+ i 1) n))))
+
   ;; True iff the 8-byte LE word at ptr+off has canonical signed 61-bit top 4 bits (0x0 or 0xf).
-  (def- canon-i61-ok-p ((ptr int) (off i64)) -> bool !ffi
+  (def canon-i61-ok-p ((ptr int) (off i64)) -> bool !ffi
     (let ((top4 (fxand (ffi-read-u32 ptr (fx+ off 4)) 4026531840)))
       (or (fx= top4 0) (fx= top4 4026531840))))
 
   ;; Decode a canonical signed 61-bit LE integer at ptr+off (caller verified canon-i61-ok-p).
-  (def- canon-i61-val ((ptr int) (off i64)) -> i64 !ffi
+  (def canon-i61-val ((ptr int) (off i64)) -> i64 !ffi
     (let ((lo (ffi-read-u32 ptr off)) (hi (ffi-read-u32 ptr (fx+ off 4))))
       (if (fx= (fxand hi 4026531840) 0)
         (fxor lo (fxshl hi 32))
