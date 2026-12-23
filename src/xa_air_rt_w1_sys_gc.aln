@@ -124,7 +124,8 @@
         (list 'let '((hdr i64 (load i64 (i64->ptr scan) 0))) (list 'if '(!= hdr 6152) gen-br pair-br)))
       '(ret (ptr->i64 to_p) 0))))
 
-;; Builds `rt_w1s_gc_scan_major_fast` (zero-spill 2x-MLP pair + generic scanner) and its `rt_w1s_gc_scan_major_loop` driver.
+;; Builds `rt_w1s_gc_scan_major_fast` (zero-spill 2x-MLP pair + generic scanner), its `rt_w1s_gc_scan_major_loop`
+;; driver, and the compact `-O0` `rt_w1s_gc_scan_major_loop_diet` driver reusing `rt_w1s_gc_scan_obj_2gen`.
 (def- xa-air-rt-w1s-rt-w1s-gc-scan-major-loop-forms ()
   (list
     (xa-air-rt-w1s-gc-wrap-major-fast "rt_w1s_gc_scan_major_fast"
@@ -137,6 +138,14 @@
             (if (== pause 0) (ret tp)) (store i64 tmp 0 tp)
             (set! scan (call "rt_w1s_gc_scan_obj_2gen" pause ns (+ ns nsz) os (+ os osz) (ptr->i64 tmp) 1))
             (set! to_p (load i64 tmp 0))))
+        (ret to_p)))
+    '(routine "rt_w1s_gc_scan_major_loop_diet" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64))
+      -> (i64) (attrs noguard)
+      (let ((scan i64 scan_s) (to_p i64 to_p_in) (tmp ptr (alloca 8)))
+        (while (u< scan to_p)
+          (store i64 tmp 0 to_p)
+          (set! scan (call "rt_w1s_gc_scan_obj_2gen" scan ns (+ ns nsz) os (+ os osz) (ptr->i64 tmp) 1))
+          (set! to_p (load i64 tmp 0)))
         (ret to_p)))))
 
 
