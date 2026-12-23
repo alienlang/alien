@@ -21,18 +21,18 @@
 ;;;      closing timeout tombstones, live lease expiry & sweep invalidators, tcp_gen bump & retirement).
 ;;;   7. HalEntropyStateV2 (128-bit restore ID, seqlock retries <= 8, unqualified ERR_NOSYS, health
 ;;;      fault without restore, invalidation between SYN and SYN retx, TLS ClientHello dep stub).
-;;;   8. Differential agreement between os_net_tcp and zero-import os_net_tcp_access, plus
-;;;      os_net_l2l3 IPv4 proto 6 & EtherType 0x86dd seam, and LAN HTTP/1.1 codec over os_net_tcp.
+;;;   8. Differential agreement between os.net_tcp and zero-import os.net_tcp_access, plus
+;;;      os.net_l2l3 IPv4 proto 6 & EtherType 0x86dd seam, and LAN HTTP/1.1 codec over os.net_tcp.
 
 (import result :as res)
-(import os_net_abi :as abi)
-(import os_net_access :as acc)
-(import os_net_tcp_access :as ta)
-(import os_net_l2l3 :as l2)
-(import os_net_tcp :as tcp)
-(import os_net_entropy_hal :as ent)
-(import os_net_url :as url)
-(import os_net_http1_codec :as h1c)
+(import os.net_abi :as abi)
+(import os.net_access :as acc)
+(import os.net_tcp_access :as ta)
+(import os.net_l2l3 :as l2)
+(import os.net_tcp :as tcp)
+(import os.net_entropy_hal :as ent)
+(import os.net_url :as url)
+(import os.net_http1_codec :as h1c)
 
 ;; True iff Result r is Err with exact error string want.
 (def- res-err-is ((r (res/Result any str)) (want str)) -> bool
@@ -423,7 +423,7 @@
          (ok (chk (and (match disp-tcp ((l2/L2L3V2TcpDeliver _) t) (_ nil))
                        (match disp-v6 ((l2/L2L3V2Ipv6Frame _) t) (_ nil)))
                   "os_net_l2l3 v2 delivers IPv4 proto 6 TCP and EtherType 0x86dd IPv6 frame seam" ok))
-         ;; LAN HTTP/1.1 request codec over os_net_tcp.
+         ;; LAN HTTP/1.1 request codec over os.net_tcp.
          (p-http (open-to-est nil 9000 12000 8192 1460))
          (pu (res/ok-val (url/os-net-url-parse "http://app.lan/health")))
          (req-wire (h1c/http1codecrequest-raw
@@ -600,7 +600,7 @@
 (def- rng-next ((s i64)) -> i64
   (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
 
-;; Assert every emitted command's permit matches os_net_tcp_access/os-net-tcp-classify-permit.
+;; Assert every emitted command's permit matches os.net_tcp_access/os-net-tcp-classify-permit.
 (def- check-cmds-permits ((cmds (list tcp/TcpOutCmd))) -> bool
   (if (null cmds)
     t
@@ -612,7 +612,7 @@
       (and ok1 (check-cmds-permits (cdr cmds))))))
 
 ;; Run n randomized state x event x sequence-wrap transitions verifying 100% agreement between
-;; os_net_tcp and zero-import os_net_tcp_access (H1).
+;; os.net_tcp and zero-import os.net_tcp_access (H1).
 (def- diff-harness-loop ((i i64) (n i64) (seed i64) (c tcp/TcpConn) (tbl tcp/TcpTwTable)
                          (lip str) (pip str) (ok bool)) -> bool !io
   (if (or (fx>= i n) (not ok))
@@ -685,7 +685,7 @@
       (diff-harness-loop (fx+ i 1) n s3 c2 (tcp/os-net-tcp-tw-sweep tbl2 now) lip pip
                          (chk step-ok (cat "H1 diff harness iter " (str i)) ok)))))
 
-;; Group 6: Randomized >= 1,000-iteration differential harness (os_net_tcp == os_net_tcp_access).
+;; Group 6: Randomized >= 1,000-iteration differential harness (os.net_tcp == os.net_tcp_access).
 (def- test-differential-harness () -> bool !io
   (let* ((lip (l2/l2l3-ipv4-bytes 192 168 1 10))
          (pip (l2/l2l3-ipv4-bytes 192 168 1 20))
