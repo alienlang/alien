@@ -380,6 +380,7 @@
       ((xa-be-x64-leaf-in-p op '(3 39 136 144)) (or (equal (nth 1 ins) r) (equal (nth 3 ins) r)))
       ((xa-be-x64-leaf-in-p op '(96 115 128 142 340)) (equal (nth 1 ins) r))
       ((xa-be-x64-leaf-in-p op '(40 42 44 120 148 187 196 197 210 246 247 287)) (or (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
+      ((equal op 419) (xa-op419-uses-gpr-p ins r))
       ((xa-be-x64-leaf-in-p op '(41 43 45 188 248)) (or (equal (nth 1 ins) r) (equal (nth 2 ins) r) (equal (nth 3 ins) r)))
       ((equal op 52) (equal r 0))
       ((xa-be-x64-leaf-in-p op '(63 64)) (or (equal (nth 1 ins) r) (equal r 0)))
@@ -1689,7 +1690,6 @@
 ;; Convert rep list `xs` into printable strings.
 (def- xa-be-t2-str-list (xs acc)
   (if (null xs) (reverse acc) (xa-be-t2-str-list (cdr xs) (cons (xa-air-fmt-type (car xs)) acc))))
-
 ;; Collect all RIP-relative rodata labels referenced by `movdqu xmm, [rip+lbl]` (op 180) in `ninsts`.
 (def- xa-be-x64-t2-collect-ro-lbls (insts acc)
   (if (null insts)
