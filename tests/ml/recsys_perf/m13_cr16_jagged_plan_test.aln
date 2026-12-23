@@ -28,6 +28,7 @@
 (import ml.math_pure :as mp)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -49,48 +50,25 @@
                (and (fx> (len resp) n) (fx= (byte resp n) 32) (string-eq-at resp 0 ack))))
     resp))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; Tail loop filling an f32-vec with pseudo-random values in (base - scale, base + scale).
 (def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (base f64) (scale f64)) -> !f32-vec
   (if (fx>= i n)
     v
     (let* ((val (f64+ base (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0))))
            ((v1 !f32-vec) (put v i val)))
-      (rnd-fill! v1 (fx+ i 1) n (lcg x) base scale))))
+      (rnd-fill! v1 (fx+ i 1) n (mh/lcg x) base scale))))
 
 ;; Builds an f32-vec of n pseudo-random values in (-scale, scale).
 (def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
-  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 23)) 0.0 scale))
+  (rnd-fill! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 23)) 0.0 scale))
 
 ;; Builds an f32-vec of n pseudo-random values centered at base in (base - scale, base + scale).
 (def- rnd-at ((seed i64) (n i64) (base f64) (scale f64)) -> f32-vec
-  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 29)) base scale))
-
-;; Uploads an f32-vec as dt (f32, bf16, or f16).
-(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
-  (ok (cat "upload " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v))
-            ((eq dt 'f16) (rt/rt-upload-f16 sess v))
-            (t (rt/rt-upload-f32 sess v)))))
-
-;; Downloads a dt handle widened to f32.
-(def- dn! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
-  (ok (cat "download " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
-            ((eq dt 'f16) (rt/rt-download-f16 sess h))
-            (t (rt/rt-download-f32 sess h)))))
+  (rnd-fill! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 29)) base scale))
 
 ;; Frees a list of daemon handles.
 (def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
   (if (null hs) t (let ((_f (if (fx> (car hs) 0) (rt/rt-free sess (car hs)) nil))) (free-all! sess (cdr hs)))))
-
-;; Active handle count from daemon INFO.
-(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles"))))
-    (if (null v) -1 v)))
 
 ;; Largest relative error |a[i] - b[i]| / max(1, |b[i]|) over [0, n); 1e30 on NaN.
 (def- max-rel-n ((a f32-vec) (b f32-vec) (n i64) (i i64) (m f64)) -> f64
@@ -128,11 +106,6 @@
   (if (eq ot 'i32)
     (ok "up offs i32" (rt/rt-upload-i32 sess (i64v->i32v offs (i32-vec-make (len offs) 0) 0 (len offs))))
     (ok "up offs i64" (rt/rt-upload-i64 sess offs))))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Splits total-l across b buckets as evenly as possible (all lengths <= ceil(total-l / b)).
 (def- balanced-lens ((b i64) (tl i64) (i i64) (acc (list i64))) -> (list i64)
@@ -175,7 +148,7 @@
            (emit-arch (if (or (equal arch "sm_90") (equal arch "sm_100")) 'sm_90 'sm_80))
            (gk (ok (cat "verify " tag) (pw/jagged-wired-gir ast)))
            (ptx (ok (cat "ptx " tag " " arch) (pe/emit-ptx gk emit-arch)))
-           (_bu (check (cat "ptx " arch " " tag " must have 0 bra.uni") (fx= (count-sub ptx "bra.uni" 0 0) 0)))
+           (_bu (check (cat "ptx " arch " " tag " must have 0 bra.uni") (fx= (mh/count-sub ptx "bra.uni" 0 0) 0)))
            (pfile (sh/path-join dir (cat tag "_" arch ".ptx")))
            (cfile (sh/path-join dir (cat tag "_" arch ".cubin")))
            (_w (check (cat "write " pfile) (sh/write-atomic pfile ptx 420)))
@@ -296,28 +269,28 @@
 ;; Tests jagged-dense-bmm-plan-compile! + plan-run! + cgraph-run! vs pure FP64 reference.
 (def- test-jd-plan! ((gpu rt/RtSession) (dt sym) (ot sym) (lens (list i64)) (k i64) (n i64)
                      (has-bias bool) (seed i64) (kcache any)) -> any (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu))
+  (let* ((h0 (mh/live-handles gpu))
          (b (length lens)) (offs (lens->offs-i64 lens)) (tl (at offs b))
          (lab (cat "jd-plan " (str dt) " " (str ot) " B=" (str b) " L=" (str tl) " K=" (str k) " N=" (str n)))
          (cfg (pw/make-jaggeddensebmmcfg dt ot b tl k n has-bias))
          (cp (ok (cat "compile " lab) (jp/jagged-dense-bmm-plan-compile! gpu cfg kcache)))
          (pl (car cp)) (kc1 (cdr cp))
-         (hj (up! gpu dt (rnd seed (fx* tl k) 0.5)))
-         (hd (up! gpu dt (rnd (fx+ seed 1) (fx* (fx* b k) n) 0.5)))
-         (hb (if has-bias (up! gpu dt (rnd (fx+ seed 2) (fx* b n) 0.5)) 0))
+         (hj (mh/up! gpu dt (rnd seed (fx* tl k) 0.5)))
+         (hd (mh/up! gpu dt (rnd (fx+ seed 1) (fx* (fx* b k) n) 0.5)))
+         (hb (if has-bias (mh/up! gpu dt (rnd (fx+ seed 2) (fx* b n) 0.5)) 0))
          (ho (up-offs! gpu ot offs))
-         (jq (if (fx> tl 0) (dn! gpu dt hj) (f32-vec-make 0 0.0)))
-         (dq (dn! gpu dt hd))
-         (bq (if has-bias (dn! gpu dt hb) (f32-vec-make 0 0.0)))
+         (jq (if (fx> tl 0) (mh/down! gpu dt hj) (f32-vec-make 0 0.0)))
+         (dq (mh/down! gpu dt hd))
+         (bq (if has-bias (mh/down! gpu dt hb) (f32-vec-make 0 0.0)))
          (ref (jb/jagged-dense-bmm-ref jq dq bq has-bias offs k n))
          (ins (if has-bias (list hj hd hb ho) (list hj hd ho)))
          (hout (ok (cat "run " lab) (jp/jagged-bmm-plan-run! gpu pl ins)))
-         (got (if (fx> tl 0) (dn! gpu dt hout) (f32-vec-make 0 0.0)))
+         (got (if (fx> tl 0) (mh/down! gpu dt hout) (f32-vec-make 0 0.0)))
          (err1 (if (fx> tl 0) (max-rel-n got ref (fx* tl n) 0 0.0) 0.0))
          (_c1 (check (cat lab " plan-run err=" (str err1)) (f64< err1 (tol-bmm dt))))
          (gr (ok (cat "cgraph " lab) (jp/jagged-bmm-cgraph-compile! gpu pl ins)))
          (_r2 (ok (cat "cgraph-run " lab) (jp/jagged-bmm-cgraph-run! gpu gr t 2)))
-         (got2 (if (fx> tl 0) (dn! gpu dt (jp/jaggedbmmgraph-out-h gr)) (f32-vec-make 0 0.0)))
+         (got2 (if (fx> tl 0) (mh/down! gpu dt (jp/jaggedbmmgraph-out-h gr)) (f32-vec-make 0 0.0)))
          (err2 (if (fx> tl 0) (max-rel-n got2 ref (fx* tl n) 0 0.0) 0.0))
          (_c2 (check (cat lab " cgraph-run err=" (str err2)) (f64< err2 (tol-bmm dt))))
          (_can (if (and (fx> tl 0) (jb/jagged-bmm-odd-half-p dt n))
@@ -326,33 +299,33 @@
          (_fg (ok "free gr" (jp/jagged-bmm-cgraph-free! gpu gr)))
          (_fp (ok "free pl" (jp/jagged-bmm-plan-free! gpu pl))))
     (free-all! gpu (list hj hd hb ho hout))
-    (check (cat lab " handle leak") (fx= h0 (live gpu)))
+    (check (cat lab " handle leak") (fx= h0 (mh/live-handles gpu)))
     kc1))
 
 ;; Tests jagged-jagged-bmm-plan-compile! + plan-run! + cgraph-run! vs pure FP64 reference.
 (def- test-jj-plan! ((gpu rt/RtSession) (dt sym) (ot sym) (lens (list i64)) (d1 i64) (d2 i64)
                      (seed i64) (kcache any)) -> any (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu))
+  (let* ((h0 (mh/live-handles gpu))
          (b (length lens)) (offs (lens->offs-i64 lens)) (tl (at offs b))
          (lab (cat "jj-plan " (str dt) " " (str ot) " B=" (str b) " L=" (str tl) " D1=" (str d1) " D2=" (str d2)))
          (cfg (pw/make-jaggedjaggedbmmcfg dt ot b tl d1 d2))
          (cp (ok (cat "compile " lab) (jp/jagged-jagged-bmm-plan-compile! gpu cfg kcache)))
          (pl (car cp)) (kc1 (cdr cp))
-         (ha (up! gpu dt (rnd seed (fx* tl d1) 0.4)))
-         (hb (up! gpu dt (rnd (fx+ seed 1) (fx* tl d2) 0.4)))
+         (ha (mh/up! gpu dt (rnd seed (fx* tl d1) 0.4)))
+         (hb (mh/up! gpu dt (rnd (fx+ seed 1) (fx* tl d2) 0.4)))
          (ho (up-offs! gpu ot offs))
-         (aq (if (fx> tl 0) (dn! gpu dt ha) (f32-vec-make 0 0.0)))
-         (bq (if (fx> tl 0) (dn! gpu dt hb) (f32-vec-make 0 0.0)))
+         (aq (if (fx> tl 0) (mh/down! gpu dt ha) (f32-vec-make 0 0.0)))
+         (bq (if (fx> tl 0) (mh/down! gpu dt hb) (f32-vec-make 0 0.0)))
          (ref (jb/jagged-jagged-bmm-ref aq bq offs d1 d2))
          (ins (list ha hb ho))
          (hout (ok (cat "run " lab) (jp/jagged-bmm-plan-run! gpu pl ins)))
-         (got (dn! gpu dt hout))
+         (got (mh/down! gpu dt hout))
          (out-n (fx* (fx* b d1) d2))
          (err1 (max-rel-n got ref out-n 0 0.0))
          (_c1 (check (cat lab " plan-run err=" (str err1)) (f64< err1 (tol-bmm dt))))
          (gr (ok (cat "cgraph " lab) (jp/jagged-bmm-cgraph-compile! gpu pl ins)))
          (_r2 (ok (cat "cgraph-run " lab) (jp/jagged-bmm-cgraph-run! gpu gr t 2)))
-         (got2 (dn! gpu dt (jp/jaggedbmmgraph-out-h gr)))
+         (got2 (mh/down! gpu dt (jp/jaggedbmmgraph-out-h gr)))
          (err2 (max-rel-n got2 ref out-n 0 0.0))
          (_c2 (check (cat lab " cgraph-run err=" (str err2)) (f64< err2 (tol-bmm dt))))
          (_can (if (jb/jagged-bmm-odd-half-p dt d2)
@@ -361,13 +334,13 @@
          (_fg (ok "free gr" (jp/jagged-bmm-cgraph-free! gpu gr)))
          (_fp (ok "free pl" (jp/jagged-bmm-plan-free! gpu pl))))
     (free-all! gpu (list ha hb ho hout))
-    (check (cat lab " handle leak") (fx= h0 (live gpu)))
+    (check (cat lab " handle leak") (fx= h0 (mh/live-handles gpu)))
     kc1))
 
 ;; Runs H1 hostile probes (ok, oob 0 8 4000, nonmono 0 20 4, small handle) on jagged-dense and jagged-jagged BMM.
 ;; Every probe must complete with 0 OOB device faults and leave the CUDA session healthy.
 (def- test-h1-hostile-bmm! ((gpu rt/RtSession) (kcache any)) -> any (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu))
+  (let* ((h0 (mh/live-handles gpu))
          (cfg-jd (pw/make-jaggeddensebmmcfg 'f32 'i32 2 16 8 16 nil))
          (cp-jd (ok "h1 jd" (jp/jagged-dense-bmm-plan-compile! gpu cfg-jd kcache)))
          (pl-jd (car cp-jd)) (kc1 (cdr cp-jd))
@@ -380,10 +353,10 @@
          (cfg-jjo (pw/make-jaggedjaggedbmmcfg 'bf16 'i32 2 16 8 15))
          (cp-jjo (ok "h1 jjo" (jp/jagged-jagged-bmm-plan-compile! gpu cfg-jjo kc3)))
          (pl-jjo (car cp-jjo)) (kc4 (cdr cp-jjo))
-         (hj (up! gpu 'f32 (rnd 701 128 0.5))) (hjs (up! gpu 'f32 (rnd 702 8 0.5)))
-         (hd (up! gpu 'f32 (rnd 703 256 0.5))) (hb (up! gpu 'f32 (rnd 704 256 0.5)))
-         (hj16 (up! gpu 'bf16 (rnd 705 128 0.5))) (hjs16 (up! gpu 'bf16 (rnd 706 8 0.5)))
-         (hd16 (up! gpu 'bf16 (rnd 707 240 0.5))) (hb16 (up! gpu 'bf16 (rnd 708 240 0.5)))
+         (hj (mh/up! gpu 'f32 (rnd 701 128 0.5))) (hjs (mh/up! gpu 'f32 (rnd 702 8 0.5)))
+         (hd (mh/up! gpu 'f32 (rnd 703 256 0.5))) (hb (mh/up! gpu 'f32 (rnd 704 256 0.5)))
+         (hj16 (mh/up! gpu 'bf16 (rnd 705 128 0.5))) (hjs16 (mh/up! gpu 'bf16 (rnd 706 8 0.5)))
+         (hd16 (mh/up! gpu 'bf16 (rnd 707 240 0.5))) (hb16 (mh/up! gpu 'bf16 (rnd 708 240 0.5)))
          (ho-ok (up-offs! gpu 'i32 (list->i64v '(0 8 16))))
          (ho-oob (up-offs! gpu 'i32 (list->i64v '(0 8 4000))))
          (ho-nm (up-offs! gpu 'i32 (list->i64v '(0 20 4))))
@@ -414,7 +387,7 @@
     (ok "free h1 jjo" (jp/jagged-bmm-plan-free! gpu pl-jjo))
     (free-all! gpu (list hj hjs hd hb hj16 hjs16 hd16 hb16 ho-ok ho-oob ho-nm
                          r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13))
-    (check "h1 hostile handle leak" (fx= h0 (live gpu)))
+    (check "h1 hostile handle leak" (fx= h0 (mh/live-handles gpu)))
     kc4))
 
 ;; Runs all Gate 2 Jagged BMM compiled-plan & CUDA-Graph parity cases, H1 hostile probes, and kernel dedup.
@@ -586,13 +559,13 @@
          (h (pw/jaggedhstucfg-num-heads cfg))
          (dm (pw/jagged-hstu-d-model cfg))
          (p (pw/jaggedhstucfg-pos-bias-len cfg))
-         (wq (up! gpu dt (rnd seed (fx* (fx* 4 dm) dm) 0.08)))
-         (bq (if (pw/jaggedhstucfg-has-qkvu-bias cfg) (up! gpu dt (rnd (fx+ seed 1) (fx* 4 dm) 0.05)) 0))
-         (pw-h (if (fx> p 0) (up! gpu 'f32 (rnd (fx+ seed 2) (fx* h (fx- (fx* 2 p) 1)) 0.1)) 0))
-         (gam (up! gpu 'f32 (rnd-at (fx+ seed 5) dm 1.0 0.3)))
-         (bet (up! gpu 'f32 (rnd (fx+ seed 6) dm 0.2)))
-         (wo (up! gpu dt (rnd (fx+ seed 3) (fx* dm dm) 0.08)))
-         (bo (if (pw/jaggedhstucfg-has-o-bias cfg) (up! gpu dt (rnd (fx+ seed 4) dm 0.05)) 0)))
+         (wq (mh/up! gpu dt (rnd seed (fx* (fx* 4 dm) dm) 0.08)))
+         (bq (if (pw/jaggedhstucfg-has-qkvu-bias cfg) (mh/up! gpu dt (rnd (fx+ seed 1) (fx* 4 dm) 0.05)) 0))
+         (pw-h (if (fx> p 0) (mh/up! gpu 'f32 (rnd (fx+ seed 2) (fx* h (fx- (fx* 2 p) 1)) 0.1)) 0))
+         (gam (mh/up! gpu 'f32 (rnd-at (fx+ seed 5) dm 1.0 0.3)))
+         (bet (mh/up! gpu 'f32 (rnd (fx+ seed 6) dm 0.2)))
+         (wo (mh/up! gpu dt (rnd (fx+ seed 3) (fx* dm dm) 0.08)))
+         (bo (if (pw/jaggedhstucfg-has-o-bias cfg) (mh/up! gpu dt (rnd (fx+ seed 4) dm 0.05)) 0)))
     (cons (jp/make-jaggedhstulayerweights wq bq pw-h gam bet wo bo)
           (list wq bq pw-h gam bet wo bo))))
 
@@ -678,44 +651,44 @@
          (v (ok "e v" (cg/cg-alloc! gpu ds n1))) (u (ok "e u" (cg/cg-alloc! gpu ds n1)))
          (attn (ok "e attn" (cg/cg-alloc! gpu ds n1))) (gated (ok "e gated" (cg/cg-alloc! gpu ds n1)))
          (res (eager-hstu-loop! gpu cfg layers qkvu q k v u attn gated split-kid o-pid x-in cu-in nil))
-         (out-v (dn! gpu (pw/jaggedhstucfg-dt cfg) (car res))))
+         (out-v (mh/down! gpu (pw/jaggedhstucfg-dt cfg) (car res))))
     (free-all! gpu (append (cdr res) (list qkvu q k v u attn gated)))
     out-v))
 
 ;; Compares 1-layer compiled Jagged HSTU CUDA Graph against the independent CPU FP64 reference (M2).
 (def- test-hstu-cpu-ref! ((gpu rt/RtSession) (dt sym) (seed i64) (kcache any)) -> any (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu))
+  (let* ((h0 (mh/live-handles gpu))
          (lens '(3 4 5)) (offs (lens->offs-i64 lens)) (tl 12) (h 2) (d 64) (dm 128) (p 8) (max-seq 8)
          (lab (cat "hstu-cpu-fp64-ref " (str dt)))
          (cfg (pw/make-jaggedhstucfg dt tl h d 1 max-seq t p 1.0e-5 t t))
          (lx (make-hstu-layers! gpu cfg 1 seed nil nil))
          (lw (car (car lx))) (whs (cdr lx))
-         (hx (up! gpu dt (rnd (fx+ seed 50) (fx* tl dm) 0.4)))
+         (hx (mh/up! gpu dt (rnd (fx+ seed 50) (fx* tl dm) 0.4)))
          (hcu (ok "ref cu" (ja/ja-upload-cu! gpu lens)))
          (cs (ok (cat "compile " lab) (jp/jagged-hstu-stack-compile! gpu cfg (list lw) hx hcu kcache)))
          (st (car cs)) (kc1 (cdr cs))
          (_r1 (ok (cat "run " lab) (jp/jagged-hstu-stack-run! gpu st t 1)))
-         (got (dn! gpu dt (jp/jaggedhstustack-x-out st)))
-         (ref (cpu-hstu-layer-ref (dn! gpu dt hx) offs h d max-seq t p 1.0e-5
-                                  (dn! gpu dt (jp/jaggedhstulayerweights-w-qkvu lw))
-                                  (dn! gpu dt (jp/jaggedhstulayerweights-b-qkvu lw))
-                                  (dn! gpu 'f32 (jp/jaggedhstulayerweights-pos-w lw))
-                                  (dn! gpu 'f32 (jp/jaggedhstulayerweights-gamma lw))
-                                  (dn! gpu 'f32 (jp/jaggedhstulayerweights-beta lw))
-                                  (dn! gpu dt (jp/jaggedhstulayerweights-w-o lw))
-                                  (dn! gpu dt (jp/jaggedhstulayerweights-b-o lw))))
+         (got (mh/down! gpu dt (jp/jaggedhstustack-x-out st)))
+         (ref (cpu-hstu-layer-ref (mh/down! gpu dt hx) offs h d max-seq t p 1.0e-5
+                                  (mh/down! gpu dt (jp/jaggedhstulayerweights-w-qkvu lw))
+                                  (mh/down! gpu dt (jp/jaggedhstulayerweights-b-qkvu lw))
+                                  (mh/down! gpu 'f32 (jp/jaggedhstulayerweights-pos-w lw))
+                                  (mh/down! gpu 'f32 (jp/jaggedhstulayerweights-gamma lw))
+                                  (mh/down! gpu 'f32 (jp/jaggedhstulayerweights-beta lw))
+                                  (mh/down! gpu dt (jp/jaggedhstulayerweights-w-o lw))
+                                  (mh/down! gpu dt (jp/jaggedhstulayerweights-b-o lw))))
          (err (max-rel-n got ref (fx* tl dm) 0 0.0))
          (tol (if (eq dt 'bf16) 2.0e-2 1.0e-4)))
     (check (cat lab " vs CPU FP64 err=" (str err)) (f64< err tol))
     (ok "free ref st" (jp/jagged-hstu-stack-free! gpu st))
     (free-all! gpu (cons hx (cons hcu whs)))
-    (check (cat lab " handle leak") (fx= h0 (live gpu)))
+    (check (cat lab " handle leak") (fx= h0 (mh/live-handles gpu)))
     kc1))
 
 ;; Tests compiled Jagged HSTU Stack CUDA-Graph parity + dynamic cu_seqlens replay (valid max_seq_len) + zero leaks.
 (def- test-hstu-stack! ((gpu rt/RtSession) (dt sym) (num-layers i64) (pos-p i64)
                         (has-bias bool) (seed i64) (kcache any)) -> any (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu))
+  (let* ((h0 (mh/live-handles gpu))
          (lens1 (ja/ja-zipf-lens 16 24 96 seed))
          (tl (ja/ja-total lens1))
          (h 4) (d 64) (dm (fx* h d))
@@ -723,7 +696,7 @@
          (cfg (pw/make-jaggedhstucfg dt tl h d num-layers 96 t pos-p 1.0e-5 has-bias has-bias))
          (lx (make-hstu-layers! gpu cfg num-layers (fx+ seed 100) nil nil))
          (layers (car lx)) (whs (cdr lx))
-         (hx (up! gpu dt (rnd (fx+ seed 500) (fx* tl dm) 0.5)))
+         (hx (mh/up! gpu dt (rnd (fx+ seed 500) (fx* tl dm) 0.5)))
          (hcu (ok "up cu1" (ja/ja-upload-cu! gpu lens1)))
          (cs (ok (cat "compile " lab) (jp/jagged-hstu-stack-compile! gpu cfg layers hx hcu kcache)))
          (st (car cs)) (kc1 (cdr cs))
@@ -742,7 +715,7 @@
          (_prep (if (pw/jagged-hstu-fast-p cfg) (ok "prep ref" (ja/ja-prepare-dt! gpu (str dt) d)) nil))
          (tol (if (and (pw/jagged-hstu-fast-p cfg) (eq dt 'bf16)) 3.0e-2 1.0e-5))
          (_r1 (ok (cat "run1 " lab) (jp/jagged-hstu-stack-run! gpu st t 1)))
-         (got1 (dn! gpu dt (jp/jaggedhstustack-x-out st)))
+         (got1 (mh/down! gpu dt (jp/jaggedhstustack-x-out st)))
          (ref1 (eager-hstu-stack! gpu cfg layers hx hcu sp-kid (jp/jaggedhstustack-o-plan-id st)))
          (err1 (max-rel-n got1 ref1 (fx* tl dm) 0 0.0))
          (_c1 (check (cat lab " replay1 err=" (str err1)) (f64< err1 tol)))
@@ -751,30 +724,30 @@
          (_vl2 (ok "validate lens2" (jp/jagged-validate-cu-seqlens lens2 tl 96)))
          (_uc (ok "update cu2" (ja/ja-update-cu! gpu hcu lens2)))
          (_r2 (ok (cat "run2 " lab) (jp/jagged-hstu-stack-run! gpu st t 2)))
-         (got2 (dn! gpu dt (jp/jaggedhstustack-x-out st)))
+         (got2 (mh/down! gpu dt (jp/jaggedhstustack-x-out st)))
          (ref2 (eager-hstu-stack! gpu cfg layers hx hcu sp-kid (jp/jaggedhstustack-o-plan-id st)))
          (err2 (max-rel-n got2 ref2 (fx* tl dm) 0 0.0))
          (_c2 (check (cat lab " dynamic-cu replay2 err=" (str err2)) (f64< err2 tol)))
          (_fs (ok "free stack" (jp/jagged-hstu-stack-free! gpu st))))
     (free-all! gpu (cons hx (cons hcu whs)))
-    (check (cat lab " handle leak") (fx= h0 (live gpu)))
+    (check (cat lab " handle leak") (fx= h0 (mh/live-handles gpu)))
     kc1))
 
 ;; Tests compiled Jagged HSTU Backward CUDA-Graph parity vs eager across ALL 7 gradient outputs (L4, L6).
 (def- test-hstu-bwd-graph! ((gpu rt/RtSession) (dt sym) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu))
+  (let* ((h0 (mh/live-handles gpu))
          (lens (ja/ja-zipf-lens 12 16 64 seed))
          (tl (ja/ja-total lens)) (h 4) (d 64) (dm (fx* h d)) (p 16) (n (fx* tl dm))
          (npw (fx* h (fx- (fx* 2 p) 1)))
          (lab (cat "hstu-bwd-cg " (str dt)))
          (cfg (pw/make-jaggedhstucfg dt tl h d 1 64 t p 1.0e-5 t t))
-         (hq (up! gpu dt (rnd seed n 0.4))) (hk (up! gpu dt (rnd (fx+ seed 1) n 0.4)))
-         (hv (up! gpu dt (rnd (fx+ seed 2) n 0.4))) (hu (up! gpu dt (rnd (fx+ seed 3) n 0.4)))
-         (hdy (up! gpu dt (rnd (fx+ seed 4) n 0.4)))
+         (hq (mh/up! gpu dt (rnd seed n 0.4))) (hk (mh/up! gpu dt (rnd (fx+ seed 1) n 0.4)))
+         (hv (mh/up! gpu dt (rnd (fx+ seed 2) n 0.4))) (hu (mh/up! gpu dt (rnd (fx+ seed 3) n 0.4)))
+         (hdy (mh/up! gpu dt (rnd (fx+ seed 4) n 0.4)))
          (hcu (ok "bwd cu" (ja/ja-upload-cu! gpu lens)))
-         (hpw (up! gpu 'f32 (rnd (fx+ seed 5) npw 0.1)))
-         (hgam (up! gpu 'f32 (rnd-at (fx+ seed 6) dm 1.0 0.3)))
-         (hbet (up! gpu 'f32 (rnd (fx+ seed 7) dm 0.2)))
+         (hpw (mh/up! gpu 'f32 (rnd (fx+ seed 5) npw 0.1)))
+         (hgam (mh/up! gpu 'f32 (rnd-at (fx+ seed 6) dm 1.0 0.3)))
+         (hbet (mh/up! gpu 'f32 (rnd (fx+ seed 7) dm 0.2)))
          (hattn (ok "attn" (cg/cg-alloc! gpu (str dt) n))) (hy (ok "y" (cg/cg-alloc! gpu (str dt) n)))
          (hmean (ok "mean" (cg/cg-alloc! gpu "f32" tl))) (hrstd (ok "rstd" (cg/cg-alloc! gpu "f32" tl)))
          (hdout (ok "dout" (cg/cg-alloc! gpu (str dt) n)))
@@ -787,14 +760,14 @@
          (bopts (pw/jagged-hstu-bwd-opts hdy hattn hu hdu hmean hrstd hgam hbet hdgam hdbet hpw p hdpw))
          (_eb (eager-ext-hstu-bwd! gpu hq hk hv hcu hdout hdq hdk hdv h d
                                    (ja/ja-hstu-alpha d) (ja/ja-hstu-inv-n 64) t bopts))
-         (ref-dq (dn! gpu dt hdq)) (ref-dk (dn! gpu dt hdk)) (ref-dv (dn! gpu dt hdv)) (ref-du (dn! gpu dt hdu))
-         (ref-dg (dn! gpu 'f32 hdgam)) (ref-db (dn! gpu 'f32 hdbet)) (ref-dp (dn! gpu 'f32 hdpw))
+         (ref-dq (mh/down! gpu dt hdq)) (ref-dk (mh/down! gpu dt hdk)) (ref-dv (mh/down! gpu dt hdv)) (ref-du (mh/down! gpu dt hdu))
+         (ref-dg (mh/down! gpu 'f32 hdgam)) (ref-db (mh/down! gpu 'f32 hdbet)) (ref-dp (mh/down! gpu 'f32 hdpw))
          (bg (ok (cat "compile " lab)
                  (jp/jagged-hstu-bwd-compile! gpu cfg hq hk hv hcu hdout hdq hdk hdv
                                               hdy hattn hu hdu hmean hrstd hgam hbet hdgam hdbet hpw hdpw)))
          (_rb (ok (cat "run " lab) (jp/jagged-hstu-bwd-run! gpu bg t 2)))
-         (got-dq (dn! gpu dt hdq)) (got-dk (dn! gpu dt hdk)) (got-dv (dn! gpu dt hdv)) (got-du (dn! gpu dt hdu))
-         (got-dg (dn! gpu 'f32 hdgam)) (got-db (dn! gpu 'f32 hdbet)) (got-dp (dn! gpu 'f32 hdpw)))
+         (got-dq (mh/down! gpu dt hdq)) (got-dk (mh/down! gpu dt hdk)) (got-dv (mh/down! gpu dt hdv)) (got-du (mh/down! gpu dt hdu))
+         (got-dg (mh/down! gpu 'f32 hdgam)) (got-db (mh/down! gpu 'f32 hdbet)) (got-dp (mh/down! gpu 'f32 hdpw)))
     (check (cat lab " dq err") (f64< (max-rel-n got-dq ref-dq n 0 0.0) 1.0e-5))
     (check (cat lab " dk err") (f64< (max-rel-n got-dk ref-dk n 0 0.0) 1.0e-5))
     (check (cat lab " dv err") (f64< (max-rel-n got-dv ref-dv n 0 0.0) 1.0e-5))
@@ -805,12 +778,12 @@
     (ok "free bwd bg" (jp/jagged-hstu-bwd-free! gpu bg))
     (free-all! gpu (list hq hk hv hu hdy hcu hpw hgam hbet hattn hy hmean hrstd
                          hdout hdq hdk hdv hdu hdgam hdbet hdpw))
-    (check (cat lab " handle leak") (fx= h0 (live gpu)))
+    (check (cat lab " handle leak") (fx= h0 (mh/live-handles gpu)))
     t))
 
 ;; Runs all Gate 3 HSTU CPU-FP64 ref, multi-layer stack (bias + no-bias), backward (7 grads), and rollback checks.
 (def- gate-3-hstu! ((gpu rt/RtSession) (kcache any)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live gpu))
+  (let* ((h0 (mh/live-handles gpu))
          (kc1 (test-hstu-cpu-ref! gpu 'f32 251 kcache))
          (kc2 (test-hstu-cpu-ref! gpu 'bf16 252 kc1))
          (kc3 (test-hstu-stack! gpu 'f32 2 32 t 301 kc2))
@@ -833,7 +806,7 @@
     (check "hstu has-o-bias=t with b-o=0 rejected" (eq (car bad-bo) 'err))
     (check "hstu stale-handle rollback fails cleanly" (eq (car bad-rb) 'err))
     (check "hstu rollback leaks 0 kernel slots" (fx= kl0 kl1))
-    (check "gate-3 handle leak" (fx= h0 (live gpu)))
+    (check "gate-3 handle leak" (fx= h0 (mh/live-handles gpu)))
     (print "[PASS] Gate 3: CPU FP64 HSTU ref + multi-layer Stack (bias & no-bias) + 7-grad Backward CUDA-Graph parity")
     t))
 
@@ -895,18 +868,10 @@
 ;; Daemon resolution & entrypoint (CPU-CI safe)
 ;; ---------------------------------------------------------------------------
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
-(def- resolve-daemon! () -> (pair sym any) (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (rt/rt-build-daemon "." nil))
-      ((sh/exec-p bin) (cons 'ok bin))
-      (t (cons 'err "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Runs live GPU gates, skipping cleanly on CPU-only hosts unless ALIEN_ML_REQUIRE_CUDA=1.
 (def- run-gpu-gates! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))
-        (bin-r (resolve-daemon!)))
+        (bin-r (mh/resolve-daemon-res!)))
     (if (not (and (pairp bin-r) (eq (car bin-r) 'ok)))
       (if req-cuda
         (progn (ok "rt-build-daemon" bin-r) t)

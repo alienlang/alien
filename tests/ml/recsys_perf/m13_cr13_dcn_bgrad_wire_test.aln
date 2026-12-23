@@ -34,6 +34,7 @@
 (import ml.math_pure :as mp)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -43,28 +44,17 @@
 (def- ok ((label str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr13_dcn_bgrad_wire_test " label ": " (format-sexp r)))))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; n f32 values in (-scale, scale).
 (def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
-  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 13)) scale))
-
-;; Tail loop of rnd.
-(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n)
-    v
-    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
-      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+  (mh/rnd-fill! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 13)) scale))
 
 ;; n labels in {0, 1}.
 (def- labels ((seed i64) (n i64)) -> f32-vec
-  (labels-fill! (f32-vec-make n 0.0) 0 n (lcg seed)))
+  (labels-fill! (f32-vec-make n 0.0) 0 n (mh/lcg seed)))
 
 ;; Tail loop of labels.
 (def- labels-fill! ((v !f32-vec) (i i64) (n i64) (x i64)) -> !f32-vec
-  (if (fx>= i n) v (labels-fill! (put v i (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0)) (fx+ i 1) n (lcg x))))
+  (if (fx>= i n) v (labels-fill! (put v i (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0)) (fx+ i 1) n (mh/lcg x))))
 
 ;; Count of non-overlapping occurrences of needle in hay.
 (def- count-sub ((hay str) (needle str) (i i64) (acc i64)) -> i64
@@ -301,20 +291,6 @@
 (def- rep-sym ((x sym) (n i64) (acc (list sym))) -> (list sym)
   (if (fx<= n 0) acc (rep-sym x (fx- n 1) (cons x acc))))
 
-;; Uploads f32-vec as dt.
-(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
-  (ok (cat "upload " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v)) ((eq dt 'f16) (rt/rt-upload-f16 sess v)) (t (rt/rt-upload-f32 sess v)))))
-
-;; Downloads a dt handle widened to f32.
-(def- dn! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
-  (ok (cat "download " (str dt))
-      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h)) ((eq dt 'f16) (rt/rt-download-f16 sess h)) (t (rt/rt-download-f32 sess h)))))
-
-;; Frees handles.
-(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
-
 ;; Runs single-output plan lines once on handles and returns the output handle.
 (def- run-lines! ((sess rt/RtSession) (nin i64) (outs (list i64)) (lines (list str)) (ins (list i64))) -> (list i64)
   (!io !fs !net !try)
@@ -337,7 +313,7 @@
 ;; CPU daemon parity of rewritten lines against the original lines (f32 ACC bit-exact, bf16 / bgradb tolerance).
 (def- cpu-parity! ((cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((m 24) (n 40) (k 32)
-         (a (up! cpu 'f32 (rnd 1 (fx* m k) 0.5))) (b (up! cpu 'f32 (rnd 2 (fx* k n) 0.5))) (c (up! cpu 'f32 (rnd 3 (fx* m n) 0.5)))
+         (a (mh/up! cpu 'f32 (rnd 1 (fx* m k) 0.5))) (b (mh/up! cpu 'f32 (rnd 2 (fx* k n) 0.5))) (c (mh/up! cpu 'f32 (rnd 3 (fx* m n) 0.5)))
          (dts (list (cons "p:0" "f32") (cons "p:1" "f32") (cons "p:2" "f32")))
          (nels (list (cons "p:2" (fx* m n))))
          (orig (list (cat "GEMM p:0 p:1 " (str m) " " (str n) " " (str k) " 0 0") "EW_BINARY add r:0 p:2"))
@@ -347,15 +323,15 @@
          (borig (list (cat "GEMM p:0 p:1 " (str m) " " (str n) " " (str k) " 1 0") (cat "REDUCE_AXIS sum p:1 1 " (str k) " " (str n))))
          (bdts (list (cons "p:0" "f32") (cons "p:1" "f32")))
          (bf (pdf/fuse-acc-bgrad-lines borig '(0 1) bdts nil t t nil nil))
-         (a2 (up! cpu 'f32 (rnd 4 (fx* m k) 0.5)))
+         (a2 (mh/up! cpu 'f32 (rnd 4 (fx* m k) 0.5)))
          (r0 (run-lines! cpu 2 '(0 1) borig (list a2 b)))
          (r1 (run-lines! cpu 2 (pdf/pdfused-out-regs bf) (pdf/pdfused-lines bf) (list a2 b))))
     (check "cpu ACC rewrite formed" (fx= (pdf/pdfused-n-acc f) 1))
-    (check "cpu ACC f32 bit-exact" (equal (dn! cpu 'f32 y0) (dn! cpu 'f32 y1)))
+    (check "cpu ACC f32 bit-exact" (equal (mh/down! cpu 'f32 y0) (mh/down! cpu 'f32 y1)))
     (check "cpu bgradb rewrite formed" (fx= (pdf/pdfused-n-bgrad bf) 1))
-    (check "cpu bgradb D exact" (equal (dn! cpu 'f32 (car r0)) (dn! cpu 'f32 (car r1))))
-    (check "cpu bgradb dbias" (f64< (max-rel (dn! cpu 'f32 (cadr r1)) (dn! cpu 'f32 (cadr r0))) 1.0e-5))
-    (free-all! cpu (append (list a b c y0 y1 a2) (append r0 r1)))
+    (check "cpu bgradb D exact" (equal (mh/down! cpu 'f32 (car r0)) (mh/down! cpu 'f32 (car r1))))
+    (check "cpu bgradb dbias" (f64< (max-rel (mh/down! cpu 'f32 (cadr r1)) (mh/down! cpu 'f32 (cadr r0))) 1.0e-5))
+    (mh/free-all! cpu (append (list a b c y0 y1 a2) (append r0 r1)))
     (print "[PASS] Gate 1f: CPU daemon parity: LT_GEMM_ACC f32 bit-exact, bgradb D exact + dbias <= 1e-5")
     t))
 
@@ -500,7 +476,7 @@
 ;; Uploads a list of vectors as dt tensors of shape sh.
 (def- up-ts! ((sess rt/RtSession) (dt sym) (vs (list f32-vec)) (sh (list i64)) (acc (list ten/Tensor))) -> (list ten/Tensor)
   (!io !fs !net !try)
-  (if (null vs) (reverse acc) (up-ts! sess dt (cdr vs) sh (cons (ten/tensor-from-rt-handle (up! sess dt (car vs)) dt sh) acc))))
+  (if (null vs) (reverse acc) (up-ts! sess dt (cdr vs) sh (cons (ten/tensor-from-rt-handle (mh/up! sess dt (car vs)) dt sh) acc))))
 
 ;; Device-rounded copies (dt round trip) of vectors, widened to f64 for the reference.
 (def- q64-all! ((sess rt/RtSession) (dt sym) (vs (list f32-vec)) (acc (list f64-vec))) -> (list f64-vec) (!io !fs !fs-ro !net !try)
@@ -508,7 +484,7 @@
 
 ;; dt round trip of one vector, widened to f64.
 (def- q64! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> f64-vec (!io !fs !fs-ro !net !try)
-  (let* ((h (up! sess dt v)) (r (dn! sess dt h))) (rt/rt-free sess h) (w64 r)))
+  (let* ((h (mh/up! sess dt v)) (r (mh/down! sess dt h))) (rt/rt-free sess h) (w64 r)))
 
 ;; Handles of tensors.
 (def- hs-of ((ts (list ten/Tensor))) -> (list i64)
@@ -516,7 +492,7 @@
 
 ;; Downloads output tensors widened to f32.
 (def- dn-ts! ((sess rt/RtSession) (ts (list ten/Tensor)) (acc (list f32-vec))) -> (list f32-vec) (!io !fs-ro !net !try)
-  (if (null ts) (reverse acc) (dn-ts! sess (cdr ts) (cons (dn! sess (ten/tensor-dtype (car ts)) (ten/tensor-rt-handle (car ts))) acc))))
+  (if (null ts) (reverse acc) (dn-ts! sess (cdr ts) (cons (mh/down! sess (ten/tensor-dtype (car ts)) (ten/tensor-rt-handle (car ts))) acc))))
 
 ;; Integer field of PLAN_INFO.
 (def- plan-field ((sess rt/RtSession) (plan i64) (field str)) -> i64 (!io !net !try)
@@ -524,10 +500,6 @@
     (if (fx< i 0) -1
       (let ((v (s/parse-int-strict (car (s/split-ws (sub info (fx+ i (fx+ (len field) 1)) (len info)))))))
         (if (null v) -1 v)))))
-
-;; Active handle count of the daemon.
-(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
 
 ;; Checks each output against its reference within tol; reports the worst error.
 (def- cmp-all ((label str) (got (list f32-vec)) (want (list f64-vec)) (tol-first f64) (tol f64) (i i64) (worst f64)) -> f64
@@ -541,12 +513,12 @@
 (def- prob-inputs! ((sess rt/RtSession) (pb Prob) (dt sym) (bdt sym) (kn bool) (train bool)) -> (list ten/Tensor)
   (!io !fs !net !try)
   (let ((n (prob-n pb)))
-    (append (list (ten/tensor-from-rt-handle (up! sess 'f32 (prob-x pb)) 'f32 (list (prob-m pb) n)))
+    (append (list (ten/tensor-from-rt-handle (mh/up! sess 'f32 (prob-x pb)) 'f32 (list (prob-m pb) n)))
             (append (up-ts! sess dt (if kn (tr-list (prob-ws pb) n nil) (prob-ws pb)) (list n n) nil)
                     (append (up-ts! sess bdt (prob-bs pb) (list n) nil)
-                            (append (list (ten/tensor-from-rt-handle (up! sess dt (prob-hw pb)) dt (list 1 n))
-                                          (ten/tensor-from-rt-handle (up! sess bdt (prob-hb pb)) bdt (list 1)))
-                                    (if train (list (ten/tensor-from-rt-handle (up! sess 'f32 (prob-y pb)) 'f32 (list (prob-m pb) 1)))
+                            (append (list (ten/tensor-from-rt-handle (mh/up! sess dt (prob-hw pb)) dt (list 1 n))
+                                          (ten/tensor-from-rt-handle (mh/up! sess bdt (prob-hb pb)) bdt (list 1)))
+                                    (if train (list (ten/tensor-from-rt-handle (mh/up! sess 'f32 (prob-y pb)) 'f32 (list (prob-m pb) 1)))
                                       nil)))))))
 
 ;; Host transposes of square weights.
@@ -578,7 +550,7 @@
 
 ;; One explicit dcn-fused-plan-compile! case: f64 parity, CUDA Graph capture, bit-identical replays, 0 leaks.
 (def- explicit-case! ((cg rt/RtSession) (pb Prob) (dt sym) (train bool) (kn bool)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live cg))
+  (let* ((h0 (mh/live-handles cg))
          (bdt (if train dt 'f32))
          (ins0 (prob-inputs! cg pb dt bdt (and kn train) train))
          (pk (and kn (not train)))
@@ -599,8 +571,8 @@
     (check (cat lbl " fused DCN cross launches") (fx= (at (xr/rtplan-fused-ops pl) 2) (prob-l pb)))
     (check (cat lbl " LT_GEMM_ACC dX") (fx= (at (xr/rtplan-fused-ops pl) 0) (if train (fx- (prob-l pb) 1) 0)))
     (ok "free plan" (xr/ml-plan-free! cg pl))
-    (free-all! cg (append (hs-of ins) (append (hs-of o1) (append (hs-of o2) (append (hs-of o3) (if pk (hs-of (sub-list ins0 1 (prob-l pb))) nil))))))
-    (check (cat lbl " handle leak " (str h0) " -> " (str (live cg))) (fx= h0 (live cg)))
+    (mh/free-all! cg (append (hs-of ins) (append (hs-of o1) (append (hs-of o2) (append (hs-of o3) (if pk (hs-of (sub-list ins0 1 (prob-l pb))) nil))))))
+    (check (cat lbl " handle leak " (str h0) " -> " (str (mh/live-handles cg))) (fx= h0 (mh/live-handles cg)))
     (print (cat "[PASS] " lbl ": worst rel_l2 vs float64 = " (str worst) " (CUDA Graph, 3 bit-identical replays, 0 leaks)"))
     t))
 
@@ -632,13 +604,13 @@
          (e (cmp-all (cat label " lt=nil") (dn-ts! cg on nil) ref tol tol 0 0.0)))
     (check (cat label " lt=nil fused ops " (format-sexp (xr/rtplan-fused-ops pn))) (equal (xr/rtplan-fused-ops pn) (list 0 0 0)))
     (ok "free" (xr/ml-plan-free! cg pn))
-    (free-all! cg (hs-of on))
+    (mh/free-all! cg (hs-of on))
     e))
 
 ;; Automatic ml-plan-compile! DCN cross fusion on a small DCN graph against the unfused lowering and float64;
 ;; dcn-on is the expected ALIEN_ML_PLAN_DCN_FUSE gate.
 (def- auto-dcn-case! ((cg rt/RtSession) (pb Prob) (dt sym) (dcn-on bool)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live cg))
+  (let* ((h0 (mh/live-handles cg))
          (ins (prob-inputs! cg pb dt 'f32 nil nil))
          (l (prob-l pb))
          (out (dcn-forward dt (car ins) (sub-list ins 1 l) (sub-list ins (fx+ 1 l) l) (at ins (fx+ 1 (fx* 2 l)))
@@ -657,8 +629,8 @@
     (check (cat "auto DCN " (str dt) " unfused has no fused cross") (fx= (at (xr/rtplan-fused-ops pu) 2) 0))
     (ok "free" (xr/ml-plan-free! cg pf))
     (ok "free" (xr/ml-plan-free! cg pu))
-    (free-all! cg (append (hs-of ins) (append (hs-of of) (hs-of ou))))
-    (check (cat "auto DCN " (str dt) " handle leak") (fx= h0 (live cg)))
+    (mh/free-all! cg (append (hs-of ins) (append (hs-of of) (hs-of ou))))
+    (check (cat "auto DCN " (str dt) " handle leak") (fx= h0 (mh/live-handles cg)))
     (print (cat "[PASS] auto ml-plan-compile! DCN " (str dt) ": " (str (at (xr/rtplan-fused-ops pf) 2)) " of " (str l)
                 " cross layers fused, rel_l2 fused=" (str ef) " unfused=" (str eu) " lt=nil=" (str en)))
     t))
@@ -666,7 +638,7 @@
 ;; Compiles outs fused, unfused and with lt = nil, checks the fused-op counts and float64 parity, frees everything.
 (def- auto-pair! ((cg rt/RtSession) (label str) (ins (list ten/Tensor)) (outs (list ten/Tensor)) (ref (list f64-vec))
                   (tol f64) (idx i64) (want i64)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live cg))
+  (let* ((h0 (mh/live-handles cg))
          (pf (ok "fused compile" (xr/ml-plan-compile! cg ins outs)))
          (pu (ok "unfused compile" (xr/ml-plan-compile-opts! cg ins outs nil nil)))
          (of (ok "fused run" (xr/ml-plan-run! cg pf ins nil)))
@@ -681,8 +653,8 @@
     (check (cat label " replay identical") (equal vf (dn-ts! cg of2 nil)))
     (ok "free" (xr/ml-plan-free! cg pf))
     (ok "free" (xr/ml-plan-free! cg pu))
-    (free-all! cg (append (hs-of of) (append (hs-of of2) (hs-of ou))))
-    (check (cat label " handle leak") (fx= h0 (live cg)))
+    (mh/free-all! cg (append (hs-of of) (append (hs-of of2) (hs-of ou))))
+    (check (cat label " handle leak") (fx= h0 (mh/live-handles cg)))
     (print (cat "[PASS] auto " label ": rel_l2 fused=" (str ef) " unfused=" (str eu) " lt=nil=" (str en)))
     t))
 
@@ -695,10 +667,10 @@
 (def- auto-acc-bg-case! ((cg rt/RtSession) (dt sym) (gs (list bool))) -> bool (!io !fs !fs-ro !net !try)
   (let* ((m 64) (k 96) (n 128)
          (av (rnd 11 (fx* m k) 0.5)) (bv (rnd 12 (fx* k n) 0.5)) (cv (rnd 13 (fx* m n) 0.5)) (dv (rnd 14 (fx* m n) 0.5))
-         (a (ten/tensor-from-rt-handle (up! cg dt av) dt (list m k)))
-         (b (ten/tensor-from-rt-handle (up! cg dt bv) dt (list k n)))
-         (c (ten/tensor-from-rt-handle (up! cg dt cv) dt (list m n)))
-         (dz (ten/tensor-from-rt-handle (up! cg dt dv) dt (list m n)))
+         (a (ten/tensor-from-rt-handle (mh/up! cg dt av) dt (list m k)))
+         (b (ten/tensor-from-rt-handle (mh/up! cg dt bv) dt (list k n)))
+         (c (ten/tensor-from-rt-handle (mh/up! cg dt cv) dt (list m n)))
+         (dz (ten/tensor-from-rt-handle (mh/up! cg dt dv) dt (list m n)))
          (tol (if (eq dt 'f32) 1.0e-5 1.0e-2))
          (aq (q! cg dt av)) (bq (q! cg dt bv)) (cq (q! cg dt cv)) (dq (q! cg dt dv))
          (acc-ref (add64 (mm64 aq bq m n k k 1 n 1) cq))
@@ -708,7 +680,7 @@
     (auto-pair! cg (cat "LT_GEMM bgradb " (str dt)) (list a dz)
                 (list (ops/t-matmul (ten/t-transpose a -2 -1) dz) (ops/t-sum dz 0 nil)) (list dw-ref (colsum64 dq m n)) tol 1
                 (if (at gs 3) 1 0))
-    (free-all! cg (hs-of (list a b c dz)))
+    (mh/free-all! cg (hs-of (list a b c dz)))
     t))
 
 ;; Writes a launcher wrapper exporting env (or wrapping a tool) before execing the daemon binary.
@@ -756,7 +728,7 @@
          (o (ok "run" (xr/ml-plan-run! sess pl ins nil)))
          (e (cmp-all "memcheck" (dn-ts! sess o nil) (prob-ref! sess pb dt bdt nil train) 3.0e-2 5.0e-2 0 0.0)))
     (ok "free" (xr/ml-plan-free! sess pl))
-    (free-all! sess (append (hs-of ins) (hs-of o)))
+    (mh/free-all! sess (append (hs-of ins) (hs-of o)))
     t))
 
 ;; Reads the memcheck log once its ERROR SUMMARY line is written (polls up to tries x 100 ms).
@@ -788,7 +760,7 @@
   (if (fx<= n 0)
     acc
     (let* ((t0 (sys-time-ns)) (o (ok "bench run" (xr/ml-plan-run! sess pl ins nil))) (t1 (sys-time-ns)))
-      (free-all! sess (hs-of o))
+      (mh/free-all! sess (hs-of o))
       (time-runs! sess pl ins (fx- n 1) (cons (fx/ (fx- t1 t0) 1000) acc)))))
 
 ;; Runs the plan until t-end (steady-state heat).
@@ -816,7 +788,7 @@
 
 ;; One DCN-16L [2048, 4096] x 16 cell: median wall microseconds of dcn-fused-plan-compile! plans.
 (def- bench-cell! ((cg rt/RtSession) (hs (list i64)) (dt sym) (train bool) (iters i64)) -> i64 (!io !fs !fs-ro !net !try)
-  (let* ((h0 (live cg))
+  (let* ((h0 (mh/live-handles cg))
          (bdt (if train dt 'f32))
          (kn (and (eq dt 'f32) (not train)))
          (ins0 (bench-inputs! cg hs dt bdt train))
@@ -827,8 +799,8 @@
          (_h (heat! cg pl ins (fx+ (sys-time-ns) 1000000000)))
          (us (median (time-runs! cg pl ins iters nil))))
     (ok "free" (xr/ml-plan-free! cg pl))
-    (free-all! cg (append (hs-of ins) (if kn (hs-of (sub-list ins0 1 16)) nil)))
-    (check "bench handle leak" (fx= h0 (live cg)))
+    (mh/free-all! cg (append (hs-of ins) (if kn (hs-of (sub-list ins0 1 16)) nil)))
+    (check "bench handle leak" (fx= h0 (mh/live-handles cg)))
     us))
 
 ;; Prints one head-to-head line against the recorded PyTorch baseline.
@@ -840,13 +812,13 @@
 
 ;; DCN-16L infer / train across bf16, f16 and strict f32 (every layer a device copy of one random weight).
 (def- bench! ((cg rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((hs (list (up! cg 'f32 (rnd 101 (fx* 2048 4096) 1.0)) (up! cg 'f32 (rnd 200 (fx* 4096 4096) (f64/ 0.43 64.0)))
-                   (up! cg 'f32 (rnd 300 4096 0.05)) (up! cg 'f32 (rnd 401 4096 (f64/ 1.7 64.0))) (up! cg 'f32 (rnd 402 1 0.1))
-                   (up! cg 'f32 (labels 403 2048))))
+  (let* ((hs (list (mh/up! cg 'f32 (rnd 101 (fx* 2048 4096) 1.0)) (mh/up! cg 'f32 (rnd 200 (fx* 4096 4096) (f64/ 0.43 64.0)))
+                   (mh/up! cg 'f32 (rnd 300 4096 0.05)) (mh/up! cg 'f32 (rnd 401 4096 (f64/ 1.7 64.0))) (mh/up! cg 'f32 (rnd 402 1 0.1))
+                   (mh/up! cg 'f32 (labels 403 2048))))
          (bi (bench-cell! cg hs 'bf16 nil 30)) (fi (bench-cell! cg hs 'f16 nil 30))
          (bt (bench-cell! cg hs 'bf16 t 20)) (ft (bench-cell! cg hs 'f16 t 20))
          (si (bench-cell! cg hs 'f32 nil 5)) (st (bench-cell! cg hs 'f32 t 3)))
-    (free-all! cg hs)
+    (mh/free-all! cg hs)
     (report "infer bf16" bi 5171 5000)
     (report "infer f16" fi 5171 5000)
     (report "train bf16" bt 16451 15800)
@@ -863,7 +835,7 @@
 (def- gate-gpu! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((wrap (launcher! dir "cuda-cgraph" (cat "export ALIEN_ML_PLAN_CGRAPH=1\nexec " (shq bin) " \"$@\"")))
          (cg (ok "cgraph daemon" (rt/rt-start wrap "cuda")))
-         (h0 (live cg))
+         (h0 (mh/live-handles cg))
          (pb (new-prob 64 128 3)))
     (explicit-case! cg pb 'f32 nil nil)
     (explicit-case! cg pb 'f32 nil t)
@@ -882,7 +854,7 @@
       (auto-acc-bg-case! cg 'f32 gs)
       (auto-acc-bg-case! cg 'bf16 gs)
       (auto-acc-bg-case! cg 'f16 gs))
-    (check (cat "Gate 2 handle leak " (str h0) " -> " (str (live cg))) (fx= h0 (live cg)))
+    (check (cat "Gate 2 handle leak " (str h0) " -> " (str (mh/live-handles cg))) (fx= h0 (mh/live-handles cg)))
     (print "[PASS] Gate 2: explicit + automatic DCN / LT_GEMM_ACC / bgradb plans match float64, 0 leaked handles")
     (if (equal (sh/getenv-or "ALIEN_ML_CR13_BENCH" "") "1")
       (bench! cg)
@@ -893,14 +865,6 @@
       (memcheck! dir bin))
     t))
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Main entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr13-dcn"))
@@ -910,7 +874,7 @@
          (_3g (gate-cases!))
          (_4 (dag-cases!))
          (_5 (builder-cases!))
-         (bin (resolve-daemon!))
+         (bin (mh/resolve-daemon!))
          (cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))
          (_6 (cpu-parity! cpu))
          (req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))

@@ -22,6 +22,7 @@
 (import ml.recsys :as rec)
 (import ml.cuda_dlrm_fused :as dl)
 (import ml.recsys_serve_pool :as sp)
+(import ml_common_helpers :as mh)
 
 ;; Fails the test with a descriptive message.
 (def- check ((label str) (pass bool)) -> bool
@@ -39,10 +40,6 @@
 (def- near-p ((a f64) (b f64) (tol f64)) -> bool
   (and (f64= a a) (f64= b b) (not (f64> (f64-abs (f64- a b)) tol))))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
 ;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
 (def- cuda-required-p () -> bool (!exec)
   (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
@@ -53,28 +50,14 @@
   (let ((v (sh/getenv-or "CUDA_VISIBLE_DEVICES" "__UNSET__")))
     (not (equal v ""))))
 
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; Strips ; comment tails from source lines before code-only checks.
-(def- strip-comments ((lines (list str)) (acc (list str))) -> str
-  (if (null lines)
-    (string-join (reverse acc) "\n")
-    (let* ((ln (car lines))
-           (i (string-find ln ";" 0))
-           (clean (if (fx< i 0) ln (sub ln 0 i))))
-      (strip-comments (cdr lines) (cons clean acc)))))
-
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, 0 !dyn, Routing, Rollback LRU, Fuzz, Stats, Pad
 ;; ---------------------------------------------------------------------------
 
 ;; Verifies lib/ml/recsys_serve_pool.aln compiles under --caps none with 0 !dyn.
 (def- gate1-caps! () -> bool (!io !fs-ro !exec !try)
-  (let* ((code (strip-comments (s/split-lines (read-file "lib/ml/recsys_serve_pool.aln")) nil))
-         (_nd (check "0 !dyn in recsys_serve_pool.aln" (fx= 0 (count-sub code "!dyn" 0 0))))
+  (let* ((code (mh/strip-comments (s/split-lines (read-file "lib/ml/recsys_serve_pool.aln")) nil))
+         (_nd (check "0 !dyn in recsys_serve_pool.aln" (fx= 0 (mh/count-sub code "!dyn" 0 0))))
          (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
          (r (sh/exec-cmd (list alien "--file" "lib/ml/recsys_serve_pool.aln"
                                "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
@@ -208,7 +191,7 @@
                      (ref (list (pair i64 i64))) (next-h i64) (ev-cnt i64)) -> sp/ServePool
   (if (fx>= step n)
     pool
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            (bidx (fxmod (fxshr nx 4) 8))
            (lo (if (fx= bidx 0) 1 (fx+ (fxshl 1 (fx- bidx 1)) 1)))
            (hi (fxshl 1 bidx))
@@ -393,7 +376,7 @@
 ;; Fills an f32-vec with deterministic values in (-scale, scale).
 (def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> f32-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
            ((v1 !f32-vec) (put v i (f64* scale u))))
       (fill-f32! v1 (fx+ i 1) n nx scale))))
@@ -401,7 +384,7 @@
 ;; Generates n deterministic f32 values.
 (def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
   (let (((v0 !f32-vec) (f32-vec-make n 0.0)))
-    (fill-f32! v0 0 n (lcg (fx+ seed 17)) scale)))
+    (fill-f32! v0 0 n (mh/lcg (fx+ seed 17)) scale)))
 
 ;; Fills an i64-vec ramp i * step.
 (def- fill-ramp! ((v !i64-vec) (i i64) (n i64) (step i64)) -> i64-vec
@@ -417,7 +400,7 @@
 ;; Fills an i64-vec with deterministic embedding indices in [0, vocab).
 (def- fill-ids! ((v !i64-vec) (i i64) (n i64) (seed i64) (vocab i64)) -> i64-vec
   (if (fx>= i n) v
-    (let* ((nx (lcg seed))
+    (let* ((nx (mh/lcg seed))
            ((v1 !i64-vec) (put v i (fxmod (fxshr nx 5) vocab))))
       (fill-ids! v1 (fx+ i 1) n nx vocab))))
 
@@ -712,14 +695,6 @@
          (_f4 (free-hs! sess (list rhx rhidx rhbo))))
     p3))
 
-;; Resolves the CUDA daemon binary via ALIEN_ML_RT_BIN or rt-build-daemon.
-(def- find-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "__UNSET__")))
-    (if (not (equal env "__UNSET__"))
-      env
-      (let ((r (rt/rt-build-daemon "." nil)))
-        (if (and (pairp r) (eq (car r) 'ok)) (cdr r) "")))))
-
 ;; Reads an integer counter from rt-info map.
 (def- info-int! ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
   (let* ((info (ok "info" (rt/rt-info sess)))
@@ -733,7 +708,7 @@
     (if (cuda-required-p)
       (error "m13_cr19_serve_pool_test: ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
       (progn (print "[SKIP] Gate 2: CUDA_VISIBLE_DEVICES is empty") t))
-    (let ((bin (find-daemon!)))
+    (let ((bin (mh/find-daemon!)))
       (if (equal bin "")
         (if (cuda-required-p)
           (error "m13_cr19_serve_pool_test: ALIEN_ML_REQUIRE_CUDA=1 but CUDA daemon unavailable")

@@ -27,6 +27,7 @@
 (import ml.cuda_moe_route_fused :as mr)
 (import sh :as sh)
 (import str :as s)
+(import ml_common_helpers :as mh)
 
 ;; Aborts the test with a descriptive message when pass is nil.
 (def- check ((label str) (pass bool)) -> bool
@@ -37,30 +38,9 @@
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
     (error (cat "m13_cr17_moe_route_fused_test " label ": " (format-sexp r)))))
 
-;; Deterministic LCG step.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
-
-;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
-(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
-  (if (fx>= i n) v
-    (let* ((nx (lcg seed))
-           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
-           ((v1 !f32-vec) (put v i (f64* scale u))))
-      (fill-f32! v1 (fx+ i 1) n nx scale))))
-
 ;; Generates n deterministic f32 values in (-scale, scale).
 (def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
-  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 19)) scale))
-
-;; Counts non-overlapping occurrences of needle in hay.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
-;; True when thunk raises an error.
-(def- fails-p ((thunk (fn () any))) -> bool !try
-  (eq (at (xa-try thunk) 0) 'err))
+  (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 19)) scale))
 
 ;; Positive f64 square root via ml.math_pure/rsqrt.
 (def- my-sqrt ((x f64)) -> f64
@@ -72,12 +52,6 @@
     (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
     (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
       (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
-
-;; True when two f32-vecs are bit-equal over [0, n).
-(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (f64= (at a i) (at b i))) nil)
-        (t (f32-bit-eq a b (fx+ i 1) n))))
 
 ;; True when two i32-vecs are equal over [0, n).
 (def- i32-eq ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
@@ -96,19 +70,11 @@
 ;; Gate 1: --caps none, 0 !dyn, 0 bra.uni, fail-closed, ptxas -v
 ;; ---------------------------------------------------------------------------
 
-;; Strips ; comments from source lines.
-(def- strip-comments ((lines (list str)) (acc (list str))) -> str
-  (if (null lines) (string-join (reverse acc) "\n")
-    (let* ((ln (car lines))
-           (i (string-find ln ";" 0))
-           (clean (if (fx< i 0) ln (sub ln 0 i))))
-      (strip-comments (cdr lines) (cons clean acc)))))
-
 ;; Verifies ml.cuda_moe_route_fused compiles under --caps none with 0 !dyn and 0 bra.uni.
 (def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
-  (let* ((code (strip-comments (s/split-lines (read-file "lib/ml/cuda_moe_route_fused.aln")) nil))
-         (_nd (check "zero !dyn in cuda_moe_route_fused.aln" (fx= 0 (count-sub code "!dyn" 0 0))))
-         (_nb (check "zero bra.uni in cuda_moe_route_fused.aln" (fx= 0 (count-sub code "bra.uni" 0 0))))
+  (let* ((code (mh/strip-comments (s/split-lines (read-file "lib/ml/cuda_moe_route_fused.aln")) nil))
+         (_nd (check "zero !dyn in cuda_moe_route_fused.aln" (fx= 0 (mh/count-sub code "!dyn" 0 0))))
+         (_nb (check "zero bra.uni in cuda_moe_route_fused.aln" (fx= 0 (mh/count-sub code "bra.uni" 0 0))))
          (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
          (r (sh/exec-cmd (list alien "--file" "lib/ml/cuda_moe_route_fused.aln"
                                "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
@@ -148,8 +114,8 @@
     (check "ceil-div b=0 returns 0" (fx= (mr/ceil-div 10 0) 0))
     (check "ceil-div b<0 returns 0" (fx= (mr/ceil-div 10 -3) 0))
     (check "ceil-div a=0 returns 0" (fx= (mr/ceil-div 0 4) 0))
-    (check "missing kid fails" (fails-p (lambda () (mr/moe-route-plan-build good (map) refs))))
-    (check "missing ref fails" (fails-p (lambda () (mr/moe-route-plan-build good kids (map)))))
+    (check "missing kid fails" (mh/fails-p (lambda () (mr/moe-route-plan-build good (map) refs))))
+    (check "missing ref fails" (mh/fails-p (lambda () (mr/moe-route-plan-build good kids (map)))))
     (let* ((r-badc (mr/moe-route-plan-compile!
                      (lambda ((nm str) (ptx str) (bx i64)) (error "should not load on bad cfg"))
                      (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
@@ -454,15 +420,6 @@
 ;; GPU runtime helpers
 ;; ---------------------------------------------------------------------------
 
-;; Returns current live handle count on sess via INFO.
-(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
-  (let* ((info (ok "INFO" (rt/rt-rpc sess "INFO")))
-         (i (string-find info "live_handles=" 0)))
-    (if (fx< i 0) -1
-      (let* ((s0 (sub info (fx+ i 13) (len info)))
-             (j (string-find s0 " " 0)))
-        (int (if (fx< j 0) s0 (sub s0 0 j)))))))
-
 ;; Uploads f32-vec to device and casts to dt when dt != 'f32.
 (def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
   (let ((hf (ok "upload-f32" (rt/rt-upload-f32 sess v))))
@@ -485,26 +442,12 @@
     (progn (if (fx> (car hs) 0) (ok "free" (rt/rt-free sess (car hs))) nil)
            (free-all! sess (cdr hs)))))
 
-;; Loads or reuses a PTX kernel on sess via BLOB_ALLOC + KERNEL_LOAD ptx.
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0) (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err) ra
-          (let* ((sra (str (cdr ra)))
-                 (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp))
-                 (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
-
 ;; Compiles a MoeRouteHandle against sess with input refs p:0..p:3.
 (def- compile-plan! ((sess rt/RtSession) (c mr/MoeRouteCfg)) -> mr/MoeRouteHandle (!io !fs !net !try)
   (let ((refs (put (put (put (put (map) "x" "p:0") "router_logits" "p:1") "w_up" "p:2") "w_down" "p:3")))
     (ok "compile-plan"
         (mr/moe-route-plan-compile!
-          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
           (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
           c refs 4))))
 
@@ -531,7 +474,7 @@
   (let* ((dt (mr/moeroutecfg-dt c))
          (tt (mr/moeroutecfg-t-tok c)) (dd (mr/moeroutecfg-d-dim c))
          (ee (mr/moeroutecfg-n-exp c)) (kk (mr/moeroutecfg-top-k c))
-         (h0 (live-handles sess))
+         (h0 (mh/live-handles-rpc sess))
          (ref (cpu-moe-fwd-ref c x logits wu wd))
          (ry (car ref)) (rids (car (cdr ref))) (rws (car (cdr (cdr ref))))
          (rcnts (car (cdr (cdr (cdr ref))))) (roffs (car (cdr (cdr (cdr (cdr ref))))))
@@ -553,7 +496,7 @@
          (_f1 (free-all! sess outs))
          (_f2 (free-plan! sess ph))
          (_f3 (free-all! sess (list hx hlog hwu hwd)))
-         (h1 (live-handles sess)))
+         (h1 (mh/live-handles-rpc sess)))
     (check (cat label " topk_ids exact") (i32-eq gids rids 0 (fx* tt kk)))
     (check (cat label " counts exact") (i32-eq gcnts rcnts 0 ee))
     (check (cat label " expert_offsets exact") (i32-eq goffs roffs 0 (fx+ ee 1)))
@@ -634,11 +577,11 @@
 (def- test-route-counts-cell! ((sess rt/RtSession) (label str) (tt i64) (ee i64) (kk i64) (seed i64))
   -> bool (!io !fs !net !try)
   (let* ((tk (fx* tt kk))
-         (h0 (live-handles sess))
+         (h0 (mh/live-handles-rpc sess))
          (logits (gen-f32 (fx* tt ee) seed 1.5))
          (ref (cpu-route-ref logits tt ee kk 0))
          (rids (car ref)) (rws (car (cdr ref))) (rcnts (car (cdr (cdr ref))))
-         (k-rt (ok "krt" (load-ptx! sess (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-ptx) 256)))
+         (k-rt (ok "krt" (mh/load-ptx-blob! sess (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-ptx) 256)))
          (rtg (mr/moe-topk-softmax-route-grid tt))
          (lines (list
                   (cat "ALLOC i32 " (str tk) " UNINIT")
@@ -655,7 +598,7 @@
          (_f1 (free-all! sess outs))
          (_f2 (ok "rc-free" (rt/rt-plan-free sess pid)))
          (_f3 (free-all! sess (list hlog)))
-         (h1 (live-handles sess)))
+         (h1 (mh/live-handles-rpc sess)))
     (check (cat label " exact ids") (i32-eq gids rids 0 tk))
     (check (cat label " exact counts") (i32-eq gcnts rcnts 0 ee))
     (check (cat label " weights rel_l2=" (str ew)) (f64<= ew 1e-5))
@@ -710,7 +653,7 @@
 ;; exercising contiguous cap=0 permute + unpermute backward.
 (def- test-bwd-cell! ((sess rt/RtSession) (label str) (dt sym) (tt i64) (dd i64) (ee i64) (kk i64)) -> bool (!io !fs !net !try)
   (let* ((tk (fx* tt kk)) (dts (str dt))
-         (h0 (live-handles sess))
+         (h0 (mh/live-handles-rpc sess))
          (logits (gen-f32 (fx* tt ee) 71 1.5))
          (dy (gen-f32 (fx* tt dd) 83 0.5))
          (yp (gen-f32 (fx* tk dd) 97 0.5))
@@ -718,10 +661,10 @@
          (rids (car rr)) (rws (car (cdr rr))) (rsidx (car (cdr (cdr (cdr (cdr rr))))))
          (bref (cpu-moe-bwd-ref dy yp rids rws rsidx tt dd ee kk tk))
          (rdyp (car bref)) (rdw (car (cdr bref))) (rdlog (car (cdr (cdr bref))))
-         (k-rt (ok "krt" (load-ptx! sess (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-ptx) 256)))
-         (k-sc (ok "ksc" (load-ptx! sess (mr/moe-prefix-scan-slots-name) (mr/moe-prefix-scan-slots-ptx) 256)))
-         (k-ub (ok "kub" (load-ptx! sess (mr/moe-unpermute-bwd-name dt) (mr/moe-unpermute-bwd-ptx dt) 256)))
-         (k-rb (ok "krb" (load-ptx! sess (mr/moe-topk-softmax-bwd-name) (mr/moe-topk-softmax-bwd-ptx) 256)))
+         (k-rt (ok "krt" (mh/load-ptx-blob! sess (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-ptx) 256)))
+         (k-sc (ok "ksc" (mh/load-ptx-blob! sess (mr/moe-prefix-scan-slots-name) (mr/moe-prefix-scan-slots-ptx) 256)))
+         (k-ub (ok "kub" (mh/load-ptx-blob! sess (mr/moe-unpermute-bwd-name dt) (mr/moe-unpermute-bwd-ptx dt) 256)))
+         (k-rb (ok "krb" (mh/load-ptx-blob! sess (mr/moe-topk-softmax-bwd-name) (mr/moe-topk-softmax-bwd-ptx) 256)))
          (rtg (mr/moe-topk-softmax-route-grid tt))
          (ubg (mr/moe-unpermute-bwd-grid tt kk))
          (rbg (mr/moe-topk-softmax-bwd-grid tt))
@@ -752,7 +695,7 @@
          (_f1 (free-all! sess outs))
          (_f2 (ok "bwd-free" (rt/rt-plan-free sess pid)))
          (_f3 (free-all! sess (list hlog hdy hyp)))
-         (h1 (live-handles sess)))
+         (h1 (mh/live-handles-rpc sess)))
     (check (cat label " dY_perm rel_l2=" (str edyp)) (f64<= edyp (dt-tol dt)))
     (check (cat label " dw rel_l2=" (str edw)) (f64<= edw (dt-tol dt)))
     (check (cat label " d_logits rel_l2=" (str edlog)) (f64<= edlog (dt-tol dt)))
@@ -774,7 +717,7 @@
 (def- test-aba-replay! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((c (mr/make-moeroutecfg 'bf16 'swiglu 32 64 8 2 128 0))
          (tt 32) (dd 64) (ee 8) (kk 2) (ff 128) (tk 64)
-         (h0 (live-handles sess))
+         (h0 (mh/live-handles-rpc sess))
          (ph (compile-plan! sess c))
          (hxa (upload-dt! sess (gen-f32 (fx* tt dd) 101 0.5) 'bf16))
          (hla (upload-dt! sess (gen-f32 (fx* tt ee) 103 1.5) 'f32))
@@ -802,10 +745,10 @@
          (_fa2 (free-all! sess oa2))
          (_fp (free-plan! sess ph))
          (_fi (free-all! sess (list hxa hla hxb hlb hwu hwd)))
-         (h1 (live-handles sess)))
-    (check "A2==A1 y bit-identical" (f32-bit-eq ya1 ya2 0 (fx* tt dd)))
+         (h1 (mh/live-handles-rpc sess)))
+    (check "A2==A1 y bit-identical" (mh/f32-eq-p ya1 ya2 0 (fx* tt dd)))
     (check "A2==A1 topk_ids exact" (i32-eq ia1 ia2 0 tk))
-    (check "A2==A1 topk_w bit-identical" (f32-bit-eq wa1 wa2 0 tk))
+    (check "A2==A1 topk_w bit-identical" (mh/f32-eq-p wa1 wa2 0 tk))
     (check "A2==A1 counts exact" (i32-eq ca1 ca2 0 ee))
     (check "A2==A1 expert_offsets exact" (i32-eq fa1 fa2 0 (fx+ ee 1)))
     (check "A2==A1 scatter_idx exact" (i32-eq sa1 sa2 0 tk))
@@ -818,14 +761,14 @@
                   (mk-ins (fn (rt/RtSession) (list i64) (!io !fs !net !try)))
                   (ok-line (fn (i64) str)) (bad-line (fn (i64) str))) -> bool (!io !fs !net !exec !try)
   (let* ((s1 (ok (cat label "-s1") (rt/rt-start launcher "cuda")))
-         (k1 (ok (cat label "-k1") (load-ptx! s1 nm ptx 256)))
+         (k1 (ok (cat label "-k1") (mh/load-ptx-blob! s1 nm ptx 256)))
          (in1 (funcall mk-ins s1))
          (p1 (ok (cat label "-p1") (rt/rt-plan-create s1 n-in '() (list (funcall ok-line k1)))))
          (r1 (rt/rt-plan-run s1 p1 in1 nil))
          (_c1 (check (cat label " control OK: " (format-sexp r1)) (eq (car r1) 'ok)))
          (_s1 (rt/rt-stop s1))
          (s2 (ok (cat label "-s2") (rt/rt-start launcher "cuda")))
-         (k2 (ok (cat label "-k2") (load-ptx! s2 nm ptx 256)))
+         (k2 (ok (cat label "-k2") (mh/load-ptx-blob! s2 nm ptx 256)))
          (in2 (funcall mk-ins s2))
          (p2 (ok (cat label "-p2") (rt/rt-plan-create s2 n-in '() (list (funcall bad-line k2)))))
          (r2 (rt/rt-plan-run s2 p2 in2 nil))
@@ -1049,24 +992,6 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; True when CUDA is explicitly disabled via CUDA_VISIBLE_DEVICES="".
-(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
-  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
-    (and (stringp cvd) (equal cvd ""))))
-
-;; Returns ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
-(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
-
-;; Writes a launcher wrapper enabling CUDA Graph plan replay.
-(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
-  (let ((path (sh/path-join dir "cuda-cg-daemon")))
-    (check "write launcher"
-           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '"
-                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
-    path))
-
 ;; Parses a non-negative decimal string into i64.
 (def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc
@@ -1216,10 +1141,10 @@
          (_g1b (gate1b-fail-closed!))
          (_g1c (gate1c-ptxas! dir))
          (_g1d (gate1d-ptx-guard-eval!)))
-    (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+    (if (and (mh/cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
       (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
-      (let* ((bin (daemon-bin))
-             (launcher (cg-launcher! dir bin))
+      (let* ((bin (mh/daemon-bin))
+             (launcher (mh/cg-launcher! dir bin))
              (gpu-r (rt/rt-start launcher "cuda")))
         (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
           (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
