@@ -32,12 +32,9 @@ static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n) {
   UIFont *f = measureAttrsFor(vc, 0, PS_VAL(n, AM_PROP_FONT_WEIGHT),
                               PS_VAL(n, AM_PROP_FONT_SIZE_Q4))[NSFontAttributeName];
   int64_t s = am_uikit_s_view_slot(n.kind, 0, 3); /* Typed Alien-S: 1 button title label, 2 label, 3 text field */
-  UILabel *lb = s == 2 ? (UILabel *)n.view : s == 1 ? ((UIButton *)n.view).titleLabel : nil;
-  UITextField *tf = s == 3 ? (UITextField *)n.view : nil;
+  UILabel *lb = s == 1 ? ((UIButton *)n.view).titleLabel : s ? (UILabel *)n.view : nil; /* a field has font too */
   if (lb && lb.font != f)
     lb.font = f;
-  if (tf && tf.font != f)
-    tf.font = f;
 }
 
 static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
@@ -78,18 +75,6 @@ static UIImage *sfTemplate(NSString *icon, BOOL burst) {
   return tmpl;
 }
 
-static NSOperationQueue *photoDecodeQueue(void) {
-  static NSOperationQueue *q = nil;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    q = [NSOperationQueue new];
-    q.name = @"com.alien.touch.photo_decode";
-    q.qualityOfService = NSQualityOfServiceUserInitiated;
-    q.maxConcurrentOperationCount = 4;
-  });
-  return q;
-}
-
 /* photoAssetCache() insert costed by the Typed Alien-S decoded-bitmap size (w * h * scale^2 * 4 B, >= 1). */
 static void cachePhoto(UIImage *img, NSString *key) {
   int64_t cost = am_uikit_s_img_cost(img.size.width, img.size.height, img.scale);
@@ -103,17 +88,6 @@ static UIImage *preparedForDisplay(UIImage *raw) {
     if (prep) return prep;
   }
   return raw;
-}
-
-static dispatch_queue_t photoPrefetchQueue(void) {
-  static dispatch_queue_t q = nil;
-  static dispatch_once_t once;
-  dispatch_once(&once, ^{
-    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
-        DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
-    q = dispatch_queue_create("com.alien.touch.photo_prefetch", attr);
-  });
-  return q;
 }
 
 /* Pre-decode upcoming bundled photo_NNN assets off the main thread on image transitions/cache misses
@@ -131,7 +105,11 @@ static void prefetchBundledPhotoSiblings(NSString *assetId) {
   lastPrefetchedBase = baseIdx;
   NSCache<NSString *, UIImage *> *cache = photoAssetCache();
   static NSMutableSet<NSString *> *missingKeys = nil;
-  dispatch_async(photoPrefetchQueue(), ^{
+  static dispatch_queue_t q = nil; /* main thread only, like lastPrefetchedBase; missingKeys lives on q */
+  if (!q)
+    q = dispatch_queue_create("com.alien.touch.photo_prefetch",
+                              dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+  dispatch_async(q, ^{
     if (!missingKeys) missingKeys = [NSMutableSet setWithCapacity:16];
     for (int64_t off = 1; off <= 3; ++off) {
       uint8_t kb[24]; /* Typed Alien-S: photo_<base + off>, keeping the zero-padded digit count of assetId */
@@ -170,10 +148,8 @@ static int64_t setNodeFg(AMUIKitNode *n, UIColor *c, int64_t mode) {
   c = mode == 0 && (s == 1 || s == 2 || s == 4) ? activeTintedChromeColorForNode(n) ?: n.fgColor : c;
   if (s == 1)
     [(UIButton *)n.view setTitleColor:c forState:UIControlStateNormal];
-  else if (s == 2)
-    ((UILabel *)n.view).textColor = c;
-  else if (s == 3)
-    ((UITextField *)n.view).textColor = n.fgColor;
+  else if (s == 2 || s == 3) /* a text field takes the same selector */
+    ((UILabel *)n.view).textColor = s == 2 ? c : n.fgColor;
   else if (s == 4 || s == 5)
     ((UIImageView *)n.view).tintColor = s == 4 ? c : nil;
   return s;
@@ -184,14 +160,15 @@ static BOOL restoreNodeColor(AMUIKitNode *n) {
   return setNodeFg(n, PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor, 2) != 0;
 }
 
-/* Tints (c) or restores v's subview tree; Typed Alien-S step: 1 title, 2 tint, 3 text, 4 restore | 8 skip subtree. */
+/* Tints (c) or restores v's subview tree; Typed Alien-S step: 1 title, 2 tint, 3 text, 4 restore | 8 skip subtree.
+ * Only a tint of a view outside nested tinted chrome reads the UIView class. */
 static void walkDescendantColors(AMUIKitViewController *vc, UIView *v, UIColor *c, BOOL restore) {
   for (UIView *sub in v.subviews) {
     AMUIKitNode *cn = nodeForView(vc, sub);
-    int64_t cls = [sub isKindOfClass:UIButton.class] ? 1 : [sub isKindOfClass:UIImageView.class] ? 2
-                  : [sub isKindOfClass:UILabel.class] ? 3 : 0;
     int64_t nf = !cn ? 0 : 1 | ((cn.chromeBits & AMC_TINTED) ? 2 : 0) | (cn.isIcon ? 4 : 0) |
                            (cn.kind == AM_VIEW_BUTTON ? 8 : 0);
+    int64_t cls = restore || (nf & 2) ? 0 : [sub isKindOfClass:UIButton.class] ? 1
+                  : [sub isKindOfClass:UIImageView.class] ? 2 : [sub isKindOfClass:UILabel.class] ? 3 : 0;
     int64_t st = am_uikit_s_tint_step(cls, nf, restore ? 1 : 0);
     if ((st & 7) == 1)
       [(UIButton *)sub setTitleColor:c forState:UIControlStateNormal];
