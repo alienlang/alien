@@ -395,7 +395,7 @@ Every `-O2` optimization has **zero impact on pure-by-default semantics or Lean 
 
 - Differentially verified for exact value and error parity (`-O1 == -O2 == GC64K`) across the `alien-test` regression phases, on x86-64 and AArch64.
 - Continuously checked by the pure-Alien differential fuzzer with live Lean 4 oracle (`alien-fuzz --lean-oracle`) and by the AIR interpreter (`alien-air-eval`).
-- Collection-heavy paths are stress-tested by [`tests/opus1_r5_air_gc_fuzz.aln`](../tests/opus1_r5_air_gc_fuzz.aln), which generates random allocation-heavy programs and requires byte-identical output at `-O1` and `-O2` on x86-64 and AArch64 (AArch64 through `qemu-aarch64` when present), each at the default heap and again under `--gc-size 65536`; the `opus1_r5_gc64k_*` regress cases re-run themselves under `--gc-size 65536`.
+- Collection-heavy paths are stress-tested by [`tests/air/opus1_r5_air_gc_fuzz.aln`](../tests/air/opus1_r5_air_gc_fuzz.aln), which generates random allocation-heavy programs and requires byte-identical output at `-O1` and `-O2` on x86-64 and AArch64 (AArch64 through `qemu-aarch64` when present), each at the default heap and again under `--gc-size 65536`; the `opus1_r5_gc64k_*` regress cases re-run themselves under `--gc-size 65536`.
 
 ---
 

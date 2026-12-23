@@ -1,0 +1,1685 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/llm/m39_moe_cuda_pure_aln_test.aln -- GPU-free Pure-Alien AlienMoE PTX + C11 ABI + Real h100_cu_driver.c E2E Suite.
+;;;
+;;; Verifies:
+;;; 1. Zero .cu/.cuh and zero nvcc in ext/ml/moe/ (libalien_moe.so/.a never link libcudart; only the live-GPU test harnesses
+;;;    do, guarded by verify-harness-cudart below), strict C11 header check, symlink refusal in emit_moe_ptx.
+;;; 2. All 9 PTX emitter modules under ext/ml/moe/moe_ptx_*.aln are --caps none pure.
+;;; 3. All 62 MoE kernels (53 sm_80 + 9 sm_90a 4-stage Hopper TMA+WGMMA) pass static CABI + Oracle 2 + ISA + ptx_parse
+;;;    with zero .local, zero bra.uni, 4-stage setmaxnreg/wgmma.wait_group 1, compensated fma expf_det, total_tasks bound,
+;;;    NaN-propagating amax + 0x7F E4M3 poison, and 64-bit u64 global addressing.
+;;; 4. The REAL Makefile (`make all`, run on a private copy): libalien_moe.so/.a aliases published by same-directory temp +
+;;;    atomic rename (never through destination symlinks), exactly the 12 public alien_moe_* symbols in BOTH artifacts (nm),
+;;;    parser-aware transitive .aln import-closure rebuild tracking (ext/ml/moe/moe_deps.aln: multiline `(import\n  mod)`
+;;;    edges, local-only and lib-only transitive files, comment/string/quote decoys ignored, loud failure when the walk
+;;;    cannot run or prints nothing, 4,000- and 32,000-file chains and fan-in ladders in linear time, loader parity with
+;;;    `alien --check-only` for symlinked modules/directories, dangling-link and directory shadowing, and the full
+;;;    `(import ...)` option grammar, Make-unsafe paths rejected), the split engine / ptx-check closures with the
+;;;    content-stable .moe_eng_deps.stamp (a real C-ABI object rebuilds when a local override is deleted, a second make is a
+;;;    strict no-op that keeps every alias, product, stamp, and directory mtime AND ctime and creates no temp file, and
+;;;    `make -n` / `make -q` on a cold tree with an unusable script cache plan correctly and write nothing), and the
+;;;    per-kernel ptxas gate (fake ptxas: complete records pass; repeated data-less entry lines, spills, stack, extra/missing
+;;;    entries and wrong counts fail).
+;;; 5. Strict mock libcuda.so.1 + Clang UBSan against the REAL ext/ml/hopper/h100_cu_driver.c shim: the mock REJECTS invented
+;;;    module/kernel names, non-PTX, bad attributes, grid/block/.reqntid/stream/context violations, and malformed CUtensorMaps
+;;;    (dtype, rank, dims, strides, box, swizzle, L2); the engine must trigger zero rejections across guard-page short config,
+;;;    caller-context preservation on success (foreign AND no current context), zero-alloc warm forward, foreign-stream
+;;;    rejection, primary-ctx balance, B=1 Split-K GEMV/reduce consistency on two geometries, mixed-device sm_90a fallback,
+;;;    pinned fault readback + drain/poison, caller-stream-only drain failure quarantine, and all 12 exports.
+
+(import sh :as sh)
+(import str :as sx)
+
+;; Counts non-overlapping occurrences of sub in s starting at pos.
+(def- count-sub ((s str) (sub str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find s sub pos)))
+    (if (fx< idx 0) acc (count-sub s sub (fx+ idx (len sub)) (fx+ acc 1)))))
+
+;; True iff sub occurs in s.
+(def- has? ((s str) (sub str)) -> bool (fx>= (string-find s sub 0) 0))
+
+;; Fails closed with msg when ok is false.
+(def- check! ((msg str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL: " msg)) (error msg))))
+
+;; Resolves the first executable candidate path from cands.
+(def- resolve-cands ((cands (list str))) -> str (!fs-ro !exec)
+  (if (null cands) ""
+    (let ((c (car cands)))
+      (cond
+        ((sh/exec-p c) c)
+        ((not (null (sh/which c))) (or (sh/which c) ""))
+        (t (resolve-cands (cdr cands)))))))
+
+;; Resolves a host tool from env override or fallback candidates.
+(def- resolve-tool ((env-k str) (cands (list str))) -> str (!fs-ro !exec)
+  (let ((ev (sh/getenv env-k)))
+    (if (and (not (null ev)) (not (equal ev "")) (sh/exec-p ev)) ev
+      (let ((w (resolve-cands cands)))
+        (if (equal w "") (car cands) w)))))
+
+;; Checks --caps none purity on every Pure-Alien PTX emitter module in files.
+(def- check-caps-none ((alien str) (files (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null files) 0
+    (let* ((f (car files))
+           (res (sh/exec-timeout 90 nil
+                  (list alien "--lib-dir" "lib" "--caps" "none" "--check-only" "--file" f) "")))
+      (check! (cat "--caps none failed on " f ": " (at res 2)) (fx= (at res 0) 0))
+      (check-caps-none alien (cdr files)))))
+
+;; Emits one PTX module via emit_moe_ptx.aln, verifying entry count, zero .local, and zero bra.uni.
+(def- emit-and-check-mod ((mode str) (out-p str) (want-n i64)) -> str (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 180 nil
+              (list "build/alien-run" "--lib-dir" "lib" "ext/ml/moe/emit_moe_ptx.aln" mode out-p) "")))
+    (check! (cat "emit_moe_ptx " mode " failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (let ((ptx (read-file out-p)))
+      (check! (cat mode " expected " (str want-n) " entries, got " (str (count-sub ptx ".visible .entry " 0 0)))
+              (fx= (count-sub ptx ".visible .entry " 0 0) want-n))
+      (check! (cat mode " must have zero .local") (not (has? ptx ".local")))
+      (check! (cat mode " must have zero bra.uni") (not (has? ptx "bra.uni")))
+      ptx)))
+
+;; First part of real mock libcuda.so.1: strict state, stream registry, PTX entry parser, and test control accessors.
+(def- mock-libcuda-c-part1 () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdint.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdatomic.h>\n"
+    "#define MAX_K 128\n"
+    "#define MAX_DEV 4\n"
+    "#define MAX_LIB 8\n"
+    "#define MAX_STR 64\n"
+    "typedef struct { char name[80]; int lib; uint32_t static_smem, reqntid, nparams, tm_mask;\n"
+    "                 uint32_t max_dyn[MAX_DEV]; int carveout[MAX_DEV]; } MKern;\n"
+    "typedef struct { int id; int sm90a; } MLib;\n"
+    "static MKern g_kerns[MAX_K]; static int g_nkerns = 0; static MLib g_libs[MAX_LIB]; static int g_nlibs = 0;\n"
+    "static void *g_streams[MAX_STR];\n"
+    "static int g_sm_maj[MAX_DEV] = {9, 8, 9, 7}; static int g_sm_min[MAX_DEV] = {0, 0, 1, 5};\n"
+    "static atomic_int g_retain[MAX_DEV], g_release[MAX_DEV], g_fail_sync = 0, g_fail_memset = 0, g_fail_init = 0;\n"
+    "static atomic_int g_fail_ctx_sync = 0, g_bad = 0, g_ctx_sync_calls = 0;\n"
+    "static atomic_int g_capturing = 0, g_live_dev = 0, g_live_host = 0, g_launches = 0, g_tma_enc = 0;\n"
+    "static atomic_int g_sm90_launches = 0, g_b1_launches = 0, g_shared_launches = 0, g_q_launches = 0, g_pack_launches = 0;\n"
+    "static atomic_int g_sync_calls = 0, g_carveout_100 = 0, g_l2_256b = 0;\n"
+    "static atomic_int g_b1_gu_sk = 0, g_red_sw_sk = 0, g_b1_dn_sk = 0, g_red_dn_sk = 0;\n"
+    "static void *g_cur_ctx = NULL; static int g_cur_dev = 0;\n"
+    "static atomic_int g_fail_get_ctx = 0; static void *g_fail_set_to = NULL; static atomic_int g_set_fail_hits = 0;\n"
+    "static atomic_int g_attr16_calls = 0;\n"
+    "static void *g_ctx_stack[32]; static int g_ctx_sp = 0;\n"
+    "static void *g_foreign_stream = (void*)0x999000; static void *g_fail_stream = NULL;\n"
+    "static void bad(const char *why){ atomic_fetch_add(&g_bad, 1); fprintf(stderr, \"MOCK_CUDA REJECT: %s\\n\", why); }\n"
+    "void amoe_mock_set_dev_cc(int d,int mj,int mn){if(d>=0&&d<MAX_DEV){g_sm_maj[d]=mj;g_sm_min[d]=mn;}}\n"
+    "void amoe_mock_set_fail_sync(int v){atomic_store(&g_fail_sync,v);}\n"
+    "void amoe_mock_set_fail_stream(void *s){g_fail_stream=s;}\n"
+    "void amoe_mock_set_fail_ctx_sync(int v){atomic_store(&g_fail_ctx_sync,v);}\n"
+    "void amoe_mock_set_fail_memset(int v){atomic_store(&g_fail_memset,v);}\n"
+    "void amoe_mock_set_fail_init(int v){atomic_store(&g_fail_init,v);}\n"
+    "void amoe_mock_set_capturing(int v){atomic_store(&g_capturing,v);}\n"
+    "void amoe_mock_set_cur_ctx(void *c,int d){g_cur_ctx=c;g_cur_dev=d;}\n"
+    "void amoe_mock_inject_fail_get_ctx(int v){atomic_store(&g_fail_get_ctx,v);}\n"
+    "void amoe_mock_inject_fail_set_to(void *c){g_fail_set_to=c;}\n"
+    "int amoe_mock_set_fail_hits(void){return atomic_load(&g_set_fail_hits);}\n"
+    "int amoe_mock_attr16_calls(void){return atomic_load(&g_attr16_calls);}\n"
+    "void *amoe_mock_get_cur_ctx(void){return g_cur_ctx;}\n"
+    "void *amoe_mock_primary(int d){return (void*)(uintptr_t)(0x2000u+(unsigned)d*0x100u);}\n"
+    "void *amoe_mock_foreign_stream(void){return g_foreign_stream;}\n"
+    "int amoe_mock_bad_calls(void){return atomic_load(&g_bad);}\n"
+    "int amoe_mock_retains(int d){return atomic_load(&g_retain[d]);}\n"
+    "int amoe_mock_releases(int d){return atomic_load(&g_release[d]);}\n"
+    "int amoe_mock_live_dev(void){return atomic_load(&g_live_dev);}\n"
+    "int amoe_mock_live_host(void){return atomic_load(&g_live_host);}\n"
+    "int amoe_mock_launches(void){return atomic_load(&g_launches);}\n"
+    "int amoe_mock_tma_enc(void){return atomic_load(&g_tma_enc);}\n"
+    "int amoe_mock_l2_256b(void){return atomic_load(&g_l2_256b);}\n"
+    "int amoe_mock_sm90_launches(void){return atomic_load(&g_sm90_launches);}\n"
+    "int amoe_mock_b1_launches(void){return atomic_load(&g_b1_launches);}\n"
+    "int amoe_mock_shared_launches(void){return atomic_load(&g_shared_launches);}\n"
+    "int amoe_mock_q_launches(void){return atomic_load(&g_q_launches);}\n"
+    "int amoe_mock_pack_launches(void){return atomic_load(&g_pack_launches);}\n"
+    "int amoe_mock_sync_calls(void){return atomic_load(&g_sync_calls);}\n"
+    "int amoe_mock_ctx_sync_calls(void){return atomic_load(&g_ctx_sync_calls);}\n"
+    "int amoe_mock_carveout_100(void){return atomic_load(&g_carveout_100);}\n"
+    "int amoe_mock_b1_gu_sk(void){return atomic_load(&g_b1_gu_sk);}\n"
+    "int amoe_mock_red_sw_sk(void){return atomic_load(&g_red_sw_sk);}\n"
+    "int amoe_mock_b1_dn_sk(void){return atomic_load(&g_b1_dn_sk);}\n"
+    "int amoe_mock_red_dn_sk(void){return atomic_load(&g_red_dn_sk);}\n"
+    "static int find_kern(const char *nm, int lib){\n"
+    "  for(int i=0;i<g_nkerns;++i) if(g_kerns[i].lib==lib && !strcmp(g_kerns[i].name,nm)) return i;\n"
+    "  return -1;\n"
+    "}\n"
+    "static int kern_ok(const MKern *k){ return k && k>=g_kerns && k<g_kerns+g_nkerns; }\n"
+    "static int stream_ok(void *s){\n"
+    "  if((uintptr_t)s<=2u) return 1;\n"
+    "  for(int i=0;i<MAX_STR;++i) if(g_streams[i]==s) return 1;\n"
+    "  return 0;\n"
+    "}\n"
+    "/* Registers every `.visible .entry` of one PTX module: name, .reqntid, .param count, 64B-aligned CUtensorMap params, static SMEM. */\n"
+    "static void parse_ptx(const char *ptx, int lib){\n"
+    "  const char *p=ptx;\n"
+    "  while((p=strstr(p,\".visible .entry \"))!=NULL){\n"
+    "    p+=16; char nm[80]={0}; int ni=0;\n"
+    "    while(*p && *p!='(' && *p!=' ' && *p!='\\n' && ni<79) nm[ni++]=*p++;\n"
+    "    const char *lp=strchr(p,'('); const char *rp=lp?strchr(lp,')'):NULL; if(!lp||!rp) break;\n"
+    "    const char *lb=strchr(rp,'{'); if(!lb) break;\n"
+    "    if(g_nkerns>=MAX_K || find_kern(nm,lib)>=0){ p=lb; continue; }\n"
+    "    MKern *k=&g_kerns[g_nkerns++]; memset(k,0,sizeof(*k)); strncpy(k->name,nm,79); k->lib=lib;\n"
+    "    const char *q=lp;\n"
+    "    while((q=strstr(q,\".param \"))!=NULL && q<rp){\n"
+    "      if(!strncmp(q,\".param .align 64 .b8 \",21) && k->nparams<32) k->tm_mask|=1u<<k->nparams;\n"
+    "      k->nparams++; q+=7;\n"
+    "    }\n"
+    "    const char *rq=strstr(rp,\".reqntid \"); if(rq && rq<lb) k->reqntid=(uint32_t)strtoul(rq+9,NULL,10);\n"
+    "    const char *rb=strchr(lb,'}'); if(!rb) break;\n"
+    "    uint32_t ssz=0; q=lb;\n"
+    "    while(q<rb && (q=strstr(q,\".shared \"))!=NULL && q<rb){\n"
+    "      const char *bk=strchr(q,'['); const char *eb=bk?strchr(bk,']'):NULL;\n"
+    "      if(bk && eb && eb<rb){ unsigned long nb=strtoul(bk+1,NULL,10); ssz+=(uint32_t)nb; }\n"
+    "      q+=8;\n"
+    "    }\n"
+    "    k->static_smem=ssz; p=rb+1;\n"
+    "  }\n"
+    "}\n"))
+;; Second part of real mock libcuda.so.1: context, stream, event, and memory Driver API exports with context/stream ownership checks.
+(def- mock-libcuda-c-part2 () -> str
+  (cat
+    "int cuInit(unsigned f){(void)f;return atomic_load(&g_fail_init)?3:0;}\n"
+    "int cuDriverGetVersion(int *v){*v=12080;return 0;}\n"
+    "int cuDeviceGetCount(int *n){*n=MAX_DEV;return 0;}\n"
+    "int cuDeviceGet(int *d,int o){if(o<0||o>=MAX_DEV)return 101;*d=o;return 0;}\n"
+    "int cuDeviceGetAttribute(int *v,int a,int d){\n"
+    "  if(d<0||d>=MAX_DEV)return 101;\n"
+    "  if(a==16)atomic_fetch_add(&g_attr16_calls,1);\n"
+    "  *v=(a==75)?g_sm_maj[d]:(a==76)?g_sm_min[d]:108; return 0;\n"
+    "}\n"
+    "int cuDevicePrimaryCtxRetain(void **c,int d){\n"
+    "  if(d<0||d>=MAX_DEV)return 101;\n"
+    "  atomic_fetch_add(&g_retain[d],1); *c=amoe_mock_primary(d); return 0;\n"
+    "}\n"
+    "int cuDevicePrimaryCtxRelease_v2(int d){if(d<0||d>=MAX_DEV)return 101;atomic_fetch_add(&g_release[d],1);return 0;}\n"
+    "int cuDevicePrimaryCtxRelease(int d){return cuDevicePrimaryCtxRelease_v2(d);}\n"
+    "static int dev_from_ctx(void *c){\n"
+    "  uintptr_t v=(uintptr_t)c; if(v>=0x2000u&&v<0x2000u+MAX_DEV*0x100u) return (int)((v-0x2000u)/0x100u); return 0;\n"
+    "}\n"
+    "int cuCtxGetCurrent(void **c){if(atomic_exchange(&g_fail_get_ctx,0)){*c=NULL;return 999;}*c=g_cur_ctx;return 0;}\n"
+    "int cuCtxSetCurrent(void *c){\n"
+    "  if(g_fail_set_to&&c==g_fail_set_to){g_fail_set_to=NULL;atomic_fetch_add(&g_set_fail_hits,1);return 999;}\n"
+    "  g_cur_ctx=c;if(c)g_cur_dev=dev_from_ctx(c);return 0;\n"
+    "}\n"
+    "int cuCtxPushCurrent_v2(void *c){if(g_ctx_sp<32)g_ctx_stack[g_ctx_sp++]=g_cur_ctx;g_cur_ctx=c;if(c)g_cur_dev=dev_from_ctx(c);return 0;}\n"
+    "int cuCtxPopCurrent_v2(void **o){if(o)*o=g_cur_ctx;g_cur_ctx=(g_ctx_sp>0)?g_ctx_stack[--g_ctx_sp]:NULL;if(g_cur_ctx)g_cur_dev=dev_from_ctx(g_cur_ctx);return 0;}\n"
+    "int cuCtxGetDevice(int *d){if(!g_cur_ctx)return 201;*d=g_cur_dev;return 0;}\n"
+    "int cuCtxGetId(void *c,unsigned long long *id){*id=(unsigned long long)(uintptr_t)(c?c:g_cur_ctx);return 0;}\n"
+    "int cuCtxSynchronize(void){atomic_fetch_add(&g_ctx_sync_calls,1);return atomic_load(&g_fail_ctx_sync)?700:0;}\n"
+    "int cuStreamCreate(void **s,unsigned f){\n"
+    "  (void)f;void **slot=calloc(1,sizeof(void*));*slot=g_cur_ctx;\n"
+    "  for(int i=0;i<MAX_STR;++i) if(!g_streams[i]){g_streams[i]=slot;*s=slot;return 0;}\n"
+    "  free(slot);return 2;\n"
+    "}\n"
+    "int cuStreamDestroy_v2(void *s){\n"
+    "  for(int i=0;i<MAX_STR;++i) if(g_streams[i]==s){g_streams[i]=NULL;free(s);return 0;}\n"
+    "  bad(\"cuStreamDestroy on unknown stream\"); return 400;\n"
+    "}\n"
+    "int cuStreamGetCtx(void *s,void **c){\n"
+    "  if(s==g_foreign_stream){*c=(void*)0x999000;return 0;}\n"
+    "  if((uintptr_t)s<=2u){*c=g_cur_ctx;return 0;}\n"
+    "  if(!stream_ok(s)){bad(\"cuStreamGetCtx on unknown stream\");return 400;}\n"
+    "  *c=*(void**)s; return 0;\n"
+    "}\n"
+    "int cuStreamSynchronize(void *s){\n"
+    "  atomic_fetch_add(&g_sync_calls,1);\n"
+    "  if(s!=g_foreign_stream && !stream_ok(s)){bad(\"cuStreamSynchronize on unknown stream\");return 400;}\n"
+    "  return (atomic_load(&g_fail_sync) || (g_fail_stream && s==g_fail_stream))?700:0;\n"
+    "}\n"
+    "int cuStreamWaitEvent(void *s,void *e,unsigned f){(void)e;(void)f;if(!stream_ok(s)){bad(\"cuStreamWaitEvent on unknown stream\");return 400;}return 0;}\n"
+    "int cuStreamIsCapturing(void *s,int *o){(void)s;*o=atomic_load(&g_capturing);return 0;}\n"
+    "int cuEventCreate(void **e,unsigned f){(void)f;*e=calloc(1,8);return 0;}\n"
+    "int cuEventDestroy_v2(void *e){free(e);return 0;}\n"
+    "int cuEventRecord(void *e,void *s){(void)e;if(!stream_ok(s)){bad(\"cuEventRecord on unknown stream\");return 400;}return 0;}\n"
+    "int cuMemAlloc_v2(uint64_t *p,size_t n){void *m=NULL;if(posix_memalign(&m,256,n?n:256)!=0)return 2;memset(m,0,n?n:256);*p=(uint64_t)(uintptr_t)m;atomic_fetch_add(&g_live_dev,1);return 0;}\n"
+    "int cuMemFree_v2(uint64_t p){if(p){atomic_fetch_sub(&g_live_dev,1);free((void*)(uintptr_t)p);}return 0;}\n"
+    "int cuMemHostAlloc(void **p,size_t n,unsigned f){(void)f;*p=calloc(1,n?n:16);if(!*p)return 2;atomic_fetch_add(&g_live_host,1);return 0;}\n"
+    "int cuMemFreeHost(void *p){if(p){atomic_fetch_sub(&g_live_host,1);free(p);}return 0;}\n"
+    "int cuMemsetD8Async(uint64_t p,unsigned char v,size_t n,void *s){\n"
+    "  if(!stream_ok(s)){bad(\"cuMemsetD8Async on unknown stream\");return 400;}\n"
+    "  if(atomic_load(&g_fail_memset))return 1;if(p&&n)memset((void*)(uintptr_t)p,v,n);return 0;\n"
+    "}\n"
+    "int cuMemcpyDtoHAsync_v2(void *d,uint64_t s,size_t n,void *st){\n"
+    "  if(!stream_ok(st)){bad(\"cuMemcpyDtoHAsync on unknown stream\");return 400;}\n"
+    "  if(d&&s&&n)memcpy(d,(const void*)(uintptr_t)s,n);return 0;\n"
+    "}\n"))
+;; Third part of real mock libcuda.so.1: strict module/kernel/attribute/launch/CUtensorMap validation (rejects invented names).
+(def- mock-libcuda-c-part3 () -> str
+  (cat
+    "/* Strict module API: only real PTX for a compatible device loads, and only names declared in THAT module resolve. */\n"
+    "int cuLibraryLoadData(void **lib,const void *code,int *jo,void **jv,unsigned nj,int *lo,void **lv,unsigned nl){\n"
+    "  (void)jo;(void)jv;(void)nj;(void)lo;(void)lv;(void)nl;\n"
+    "  const char *c=(const char*)code; const char *tg=c?strstr(c,\".target \"):NULL;\n"
+    "  if(!c||strncmp(c,\".version \",9)||!strstr(c,\".address_size 64\")||!tg){bad(\"cuLibraryLoadData: not PTX\");return 200;}\n"
+    "  int s90=!strncmp(tg+8,\"sm_90a\",6), s80=!strncmp(tg+8,\"sm_80\",5);\n"
+    "  if(!s90&&!s80){bad(\"cuLibraryLoadData: unknown .target\");return 200;}\n"
+    "  if(!g_cur_ctx){bad(\"cuLibraryLoadData: no current context\");return 201;}\n"
+    "  if((s90&&!(g_sm_maj[g_cur_dev]==9&&g_sm_min[g_cur_dev]==0))||(s80&&g_sm_maj[g_cur_dev]<8)){bad(\"cuLibraryLoadData: no binary for GPU\");return 209;}\n"
+    "  if(g_nlibs>=MAX_LIB){bad(\"cuLibraryLoadData: module table full\");return 2;}\n"
+    "  int id=g_nlibs++; g_libs[id].id=id+1; g_libs[id].sm90a=s90; parse_ptx(c,id+1); *lib=&g_libs[id]; return 0;\n"
+    "}\n"
+    "int cuLibraryGetKernel(void **k,void *lib,const char *nm){\n"
+    "  MLib *l=(MLib*)lib; if(!l||l<g_libs||l>=g_libs+g_nlibs||!nm){bad(\"cuLibraryGetKernel: unknown module\");return 1;}\n"
+    "  int ki=find_kern(nm,l->id); if(ki<0){bad(\"cuLibraryGetKernel: unknown kernel name (never invented)\");return 500;}\n"
+    "  *k=&g_kerns[ki]; return 0;\n"
+    "}\n"
+    "int cuKernelSetAttribute(int attr,int val,void *k,int dev){\n"
+    "  MKern *mk=(MKern*)k; if(!kern_ok(mk)||dev<0||dev>=MAX_DEV){bad(\"cuKernelSetAttribute: bad kernel/device\");return 1;}\n"
+    "  uint32_t cap=(g_sm_maj[dev]>=9)?232448u:166912u;\n"
+    "  if(attr==8){\n"
+    "    if(val<0||(uint32_t)val>cap||mk->static_smem+(uint32_t)val>cap){bad(\"cuKernelSetAttribute: max dynamic SMEM above device opt-in limit\");return 1;}\n"
+    "    mk->max_dyn[dev]=(uint32_t)val; return 0;\n"
+    "  }\n"
+    "  if(attr==9){\n"
+    "    if(val<0||val>100){bad(\"cuKernelSetAttribute: carveout outside 0..100\");return 1;}\n"
+    "    mk->carveout[dev]=val; if(val==100) atomic_fetch_add(&g_carveout_100,1); return 0;\n"
+    "  }\n"
+    "  bad(\"cuKernelSetAttribute: unknown CUfunction_attribute\"); return 1;\n"
+    "}\n"
+    "int cuLaunchKernel(void *f,unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm,void *st,void **pp,void **ex){\n"
+    "  MKern *mk=(MKern*)f; (void)ex;\n"
+    "  if(!kern_ok(mk)||!pp){bad(\"cuLaunchKernel: bad kernel or params array\");return 1;}\n"
+    "  if(!g_cur_ctx){bad(\"cuLaunchKernel: no current context\");return 201;}\n"
+    "  int dev=g_cur_dev;\n"
+    "  if(!gx||!gy||!gz||gx>2147483647u||gy>65535u||gz>65535u){bad(\"cuLaunchKernel: invalid grid\");return 1;}\n"
+    "  if(!bx||!by||!bz||bx>1024u||by>1024u||bz>64u||bx*by*bz>1024u){bad(\"cuLaunchKernel: invalid block\");return 1;}\n"
+    "  if(mk->reqntid&&(bx!=mk->reqntid||by!=1u||bz!=1u)){bad(\"cuLaunchKernel: block != .reqntid\");return 1;}\n"
+    "  if(!stream_ok(st)){bad(\"cuLaunchKernel: unknown or destroyed stream\");return 400;}\n"
+    "  if((uintptr_t)st>2u&&*(void**)st!=g_cur_ctx){bad(\"cuLaunchKernel: stream belongs to another context\");return 1;}\n"
+    "  if((mk->static_smem+sm)>49152u && (mk->max_dyn[dev]==0u || sm>mk->max_dyn[dev])){\n"
+    "    bad(\"cuLaunchKernel: SMEM_LIMIT_VIOLATION (>48KB without opt-in)\"); return 1;\n"
+    "  }\n"
+    "  for(unsigned i=0;i<mk->nparams;++i){\n"
+    "    if(!pp[i]){bad(\"cuLaunchKernel: null kernel param slot\");return 1;}\n"
+    "    if(mk->tm_mask&(1u<<i)){\n"
+    "      const unsigned char *t=(const unsigned char*)pp[i];\n"
+    "      if(((uintptr_t)t&63u)||t[0]!=0xA5||t[127]!=0xA5){bad(\"cuLaunchKernel: CUtensorMap param is not an encoded 64B-aligned map\");return 1;}\n"
+    "    }\n"
+    "  }\n"
+    "  atomic_fetch_add(&g_launches,1);\n"
+    "  if(strstr(mk->name,\"sm90_\")) atomic_fetch_add(&g_sm90_launches,1);\n"
+    "  if(strstr(mk->name,\"gemv_b1\")) atomic_fetch_add(&g_b1_launches,1);\n"
+    "  if(strstr(mk->name,\"shared_\")) atomic_fetch_add(&g_shared_launches,1);\n"
+    "  if(strstr(mk->name,\"quant_\")) atomic_fetch_add(&g_q_launches,1);\n"
+    "  if(strstr(mk->name,\"pack_w4\")) atomic_fetch_add(&g_pack_launches,1);\n"
+    "  if(!strcmp(mk->name,\"amoe_sm80_gemv_b1_gate_up_kernel\")&&mk->nparams>16) atomic_store(&g_b1_gu_sk,*(int32_t*)pp[16]);\n"
+    "  if(!strcmp(mk->name,\"amoe_splitk_reduce_swiglu_kernel\")&&mk->nparams>15) atomic_store(&g_red_sw_sk,*(int32_t*)pp[15]);\n"
+    "  if(!strcmp(mk->name,\"amoe_sm80_gemv_b1_down_kernel\")&&mk->nparams>14) atomic_store(&g_b1_dn_sk,*(int32_t*)pp[14]);\n"
+    "  if(!strcmp(mk->name,\"amoe_splitk_reduce_down_kernel\")&&mk->nparams>9) atomic_store(&g_red_dn_sk,*(int32_t*)pp[9]);\n"
+    "  return 0;\n"
+    "}\n"
+    "/* Validates every CUtensorMap field the engine sets: dtype, rank, dims, strides, box, element strides, swizzle, L2 promotion. */\n"
+    "int cuTensorMapEncodeTiled(void *tm,int dt,uint32_t rk,void *gp,const uint64_t *gd,const uint64_t *gs,const uint32_t *bd,const uint32_t *es,int il,int sw,int l2,int oob){\n"
+    "  uint64_t eb=(dt==0)?1u:(dt==9)?2u:0u;\n"
+    "  if(!tm||((uintptr_t)tm&63u)||!eb||(rk!=2u&&rk!=3u)||!gp||((uintptr_t)gp&15u)||!gd||!gs||!bd||!es){bad(\"tensormap: dtype/rank/null/alignment\");return 1;}\n"
+    "  if(il!=0||sw!=3||l2!=3||oob!=0){bad(\"tensormap: interleave/swizzle/l2/oob (want NONE/128B/256B/NONE)\");return 1;}\n"
+    "  for(uint32_t i=0;i<rk;++i){\n"
+    "    if(gd[i]<1u||gd[i]>4294967296ull||bd[i]<1u||bd[i]>256u||es[i]!=1u){bad(\"tensormap: global dim/box dim/element stride\");return 1;}\n"
+    "  }\n"
+    "  if(((uint64_t)bd[0]*eb)>128u||(((uint64_t)bd[0]*eb)&15u)){bad(\"tensormap: 128B-swizzle inner box bytes must be <=128 and 16B multiple\");return 1;}\n"
+    "  for(uint32_t i=0;i+1<rk;++i){\n"
+    "    uint64_t min_s=(i==0)?gd[0]*eb:gs[i-1]*gd[i];\n"
+    "    if((gs[i]&15u)||gs[i]>=(1ull<<40)||gs[i]<min_s){bad(\"tensormap: global stride alignment/range/monotonicity\");return 1;}\n"
+    "  }\n"
+    "  memset(tm,0xA5,128); atomic_fetch_add(&g_tma_enc,1); atomic_fetch_add(&g_l2_256b,1); return 0;\n"
+    "}\n"))
+
+;; Returns complete mock libcuda.so.1 C source.
+(def- mock-libcuda-c-src () -> str (cat (mock-libcuda-c-part1) (mock-libcuda-c-part2) (mock-libcuda-c-part3)))
+
+;; First part of C11 E2E ABI test: allocator counter, guard-page probe, ctx preservation, sm_80/B=1 Split-K, foreign stream, and fault drain.
+(def- abi-test-c-head () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "#include <math.h>\n"
+    "#include <dlfcn.h>\n"
+    "#include <sys/mman.h>\n"
+    "#include <unistd.h>\n"
+    "#include <stdatomic.h>\n"
+    "#include \"alien_moe_cuda.h\"\n"
+    "static atomic_int g_alloc_watch = 0, g_alloc_hits = 0;\n"
+    "extern int amoe_mock_attr16_calls(void);\n"
+    "static atomic_int g_oom_armed = 0, g_oom_base = 0, g_oom_hits = 0;\n"
+    "static void oom_arm(void){atomic_store(&g_oom_base,amoe_mock_attr16_calls());atomic_store(&g_oom_armed,1);}\n"
+    "extern void *__libc_malloc(size_t); extern void *__libc_calloc(size_t,size_t); extern void *__libc_realloc(void*,size_t);\n"
+    "void *malloc(size_t n){if(atomic_load(&g_alloc_watch))atomic_fetch_add(&g_alloc_hits,1);return __libc_malloc(n);}\n"
+    "void *calloc(size_t a,size_t b){\n"
+    "  if(atomic_load(&g_alloc_watch))atomic_fetch_add(&g_alloc_hits,1);\n"
+    "  /* One-shot OOM for the first calloc(1,8) scratch cell after the cuDeviceGetAttribute(16) query of a create == cu-ctx-get */\n"
+    "  if(a==1&&b==8&&atomic_load(&g_oom_armed)&&amoe_mock_attr16_calls()>atomic_load(&g_oom_base)){atomic_store(&g_oom_armed,0);atomic_fetch_add(&g_oom_hits,1);return NULL;}\n"
+    "  return __libc_calloc(a,b);\n"
+    "}\n"
+    "void *realloc(void *p,size_t n){if(atomic_load(&g_alloc_watch))atomic_fetch_add(&g_alloc_hits,1);return __libc_realloc(p,n);}\n"
+    "extern void amoe_mock_set_dev_cc(int,int,int); extern void amoe_mock_set_fail_sync(int);\n"
+    "extern void amoe_mock_set_fail_memset(int); extern void amoe_mock_set_fail_init(int);\n"
+    "extern void amoe_mock_set_capturing(int); extern void amoe_mock_set_cur_ctx(void*,int);\n"
+    "extern void *amoe_mock_get_cur_ctx(void); extern void *amoe_mock_foreign_stream(void);\n"
+    "extern int amoe_mock_retains(int); extern int amoe_mock_releases(int);\n"
+    "extern void amoe_mock_inject_fail_get_ctx(int); extern void amoe_mock_inject_fail_set_to(void*); extern int amoe_mock_set_fail_hits(void);\n"
+    "extern int amoe_mock_live_dev(void); extern int amoe_mock_live_host(void);\n"
+    "extern int amoe_mock_tma_enc(void); extern int amoe_mock_l2_256b(void);\n"
+    "extern int amoe_mock_sm90_launches(void); extern int amoe_mock_b1_launches(void);\n"
+    "extern int amoe_mock_shared_launches(void); extern int amoe_mock_q_launches(void);\n"
+    "extern int amoe_mock_pack_launches(void); extern int amoe_mock_sync_calls(void);\n"
+    "extern int amoe_mock_carveout_100(void);\n"
+    "extern void amoe_mock_set_fail_stream(void*); extern void amoe_mock_set_fail_ctx_sync(int);\n"
+    "extern void *amoe_mock_primary(int); extern int amoe_mock_bad_calls(void); extern int amoe_mock_ctx_sync_calls(void);\n"
+    "extern int cuStreamCreate(void**,unsigned); extern int cuStreamDestroy_v2(void*); extern int cuDevicePrimaryCtxRelease_v2(int);\n"
+    "extern int cuLibraryLoadData(void**,const void*,int*,void**,unsigned,int*,void**,unsigned);\n"
+    "extern int cuLibraryGetKernel(void**,void*,const char*); extern int cuKernelSetAttribute(int,int,void*,int);\n"
+    "extern int cuLaunchKernel(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);\n"
+    "extern int amoe_mock_b1_gu_sk(void); extern int amoe_mock_red_sw_sk(void);\n"
+    "extern int amoe_mock_b1_dn_sk(void); extern int amoe_mock_red_dn_sk(void);\n"
+    "#define C(cond,msg) do{if(!(cond)){fprintf(stderr,\"MOE_ABI_FAIL: %s (line %d)\\n\",msg,__LINE__);return 1;}}while(0)\n"
+    "static void use(int d){amoe_mock_set_cur_ctx(amoe_mock_primary(d),d);}\n"
+    "static void *a256(size_t n){void *p=NULL;if(posix_memalign(&p,256,n?n:256)!=0)abort();memset(p,0,n?n:256);return p;}\n"
+    "static void fill_cfg(AlienMoeConfig *c,int dev,int B,int E,int K,int D,int I,int Is,int dt,int rm,int sm,int ng,int tkg,int disp){\n"
+    "  memset(c,0,sizeof(*c)); c->struct_size=sizeof(*c); c->abi_version=ALIEN_MOE_ABI_VERSION;\n"
+    "  c->device_id=dev; c->max_tokens=B; c->num_experts=E; c->top_k=K; c->hidden_dim=D;\n"
+    "  c->moe_inter_dim=I; c->shared_inter_dim=Is; c->dtype=dt; c->router_mode=rm;\n"
+    "  c->fp8_scale_mode=sm; c->renorm=1; c->n_group=ng; c->topk_group=tkg; c->dispatch_only=disp;\n"
+    "  c->routed_scaling_factor=1.0f; c->norm_eps=1e-6f;\n"
+    "}\n"
+    "static void fill_w(AlienMoeWeights *w,void *wgu,size_t wgub,void *sgu,size_t sgub,void *wd,size_t wdb,void *sd,size_t sdb,void *wsgu,size_t wsgub,void *ssgu,size_t ssgub,void *wsd,size_t wsdb,void *ssd,size_t ssdb,void *rb,size_t rbb){\n"
+    "  memset(w,0,sizeof(*w)); w->struct_size=sizeof(*w); w->abi_version=ALIEN_MOE_ABI_VERSION;\n"
+    "  w->w_gate_up=wgu; w->w_gate_up_bytes=wgub; w->s_gate_up=sgu; w->s_gate_up_bytes=sgub;\n"
+    "  w->w_down=wd; w->w_down_bytes=wdb; w->s_down=sd; w->s_down_bytes=sdb;\n"
+    "  w->w_shared_gu=wsgu; w->w_shared_gu_bytes=wsgub; w->s_shared_gu=ssgu; w->s_shared_gu_bytes=ssgub;\n"
+    "  w->w_shared_down=wsd; w->w_shared_down_bytes=wsdb; w->s_shared_down=ssd; w->s_shared_down_bytes=ssdb;\n"
+    "  w->router_bias=rb; w->router_bias_bytes=rbb;\n"
+    "}\n"
+    "int main(void){\n"
+    "  /* 1. Guard-page short config header test (mmap + mprotect PROT_NONE) */\n"
+    "  long pgsz=sysconf(_SC_PAGESIZE); size_t ws=0, w4w=0, w4s=0;\n"
+    "  uint8_t *gp=(uint8_t*)mmap(NULL,(size_t)pgsz*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);\n"
+    "  C(gp!=MAP_FAILED,\"mmap guard pages\");\n"
+    "  C(mprotect(gp+pgsz,(size_t)pgsz,PROT_NONE)==0,\"mprotect PROT_NONE\");\n"
+    "  uint32_t *short_hdr=(uint32_t*)(gp+pgsz-8); short_hdr[0]=8u; short_hdr[1]=ALIEN_MOE_ABI_VERSION;\n"
+    "  AlienMoeEngine *eng=NULL;\n"
+    "  C(alien_moe_workspace_bytes((const AlienMoeConfig*)short_hdr,&ws)==AMOE_ERR_INVALID_ARG,\"guard-page workspace_bytes\");\n"
+    "  C(alien_moe_create((const AlienMoeConfig*)short_hdr,NULL,0,&eng)==AMOE_ERR_INVALID_ARG && eng==NULL,\"guard-page create\");\n"
+    "  munmap(gp,(size_t)pgsz*2);\n"
+    "  /* 2. Sizing, cuInit/dev-range AMOE_ERR_CUDA, unsupported arch, and primary-ctx rollback balance */\n"
+    "  AlienMoeConfig cfg;\n"
+    "  fill_cfg(&cfg,1,64,8,2,512,256,128,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
+    "  C(alien_moe_workspace_bytes(&cfg,&ws)==AMOE_OK && ws>0 && (ws%256)==0,\"workspace_bytes\");\n"
+    "  C(alien_moe_w4t_bytes(8,512,256,&w4w,&w4s)==AMOE_OK && w4w==8*512*128 && w4s==8*512*2*4,\"w4t_bytes\");\n"
+    "  amoe_mock_set_fail_init(1); C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_CUDA,\"cuInit fail -> AMOE_ERR_CUDA\"); amoe_mock_set_fail_init(0);\n"
+    "  cfg.device_id=99; C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_CUDA,\"dev_id>=count -> AMOE_ERR_CUDA\");\n"
+    "  cfg.device_id=3; C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_UNSUPPORTED_ARCH,\"sm_75 unsupported\");\n"
+    "  void *caller_ctx=(void*)0x7777; amoe_mock_set_cur_ctx(caller_ctx,0);\n"
+    "  cfg.device_id=1; void *tiny=a256(256);\n"
+    "  C(alien_moe_create(&cfg,tiny,256,&eng)==AMOE_ERR_INVALID_ARG,\"small ext_ws rollback\");\n"
+    "  C(amoe_mock_retains(1)==amoe_mock_releases(1),\"rollback releases primary ctx\");\n"
+    "  C(amoe_mock_get_cur_ctx()==caller_ctx,\"rollback restores caller ctx\"); free(tiny);\n"
+    "  /* 2b. One-shot cuCtxGetCurrent failure: error BEFORE any ctx switch, no engine, caller ctx never cleared, no retain */\n"
+    "  { int r0=amoe_mock_retains(1), l0=amoe_mock_live_dev();\n"
+    "    amoe_mock_set_cur_ctx(caller_ctx,0); eng=(AlienMoeEngine*)0x1; amoe_mock_inject_fail_get_ctx(1);\n"
+    "    C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_CUDA,\"cuCtxGetCurrent failure -> AMOE_ERR_CUDA\");\n"
+    "    C(eng==NULL,\"cuCtxGetCurrent failure leaves out_engine NULL\");\n"
+    "    C(amoe_mock_get_cur_ctx()==caller_ctx,\"cuCtxGetCurrent failure never clears caller ctx\");\n"
+    "    C(amoe_mock_retains(1)==r0 && amoe_mock_live_dev()==l0,\"cuCtxGetCurrent failure retains nothing\"); }\n"
+    "  /* 2c. One-shot cuCtxSetCurrent failure on the caller-ctx restore: never AMOE_OK, no engine, no leak */\n"
+    "  { int r0=amoe_mock_retains(1), x0=amoe_mock_releases(1), l0=amoe_mock_live_dev(), h0=amoe_mock_live_host();\n"
+    "    amoe_mock_set_cur_ctx(caller_ctx,0); eng=(AlienMoeEngine*)0x1; amoe_mock_inject_fail_set_to(caller_ctx);\n"
+    "    int rc=alien_moe_create(&cfg,NULL,0,&eng);\n"
+    "    C(amoe_mock_set_fail_hits()==1,\"restore fault was injected exactly once\");\n"
+    "    C(rc==AMOE_ERR_CUDA,\"cuCtxSetCurrent restore failure -> AMOE_ERR_CUDA (never AMOE_OK)\");\n"
+    "    C(eng==NULL,\"restore failure leaves out_engine NULL\");\n"
+    "    C(amoe_mock_retains(1)-r0==amoe_mock_releases(1)-x0,\"restore failure releases primary ctx\");\n"
+    "    C(amoe_mock_live_dev()==l0 && amoe_mock_live_host()==h0,\"restore failure frees all device+host resources\");\n"
+    "    amoe_mock_set_cur_ctx(caller_ctx,0); }\n"
+    "  /* 2d. Rollback (undersized ext ws -> INVALID_ARG) whose caller-ctx restore ALSO fails: AMOE_ERR_CUDA, and the primary ctx is\n"
+    "   * NOT released while it may still be current on this thread (leaked on purpose; the test rebalances the mock afterwards). */\n"
+    "  { int r0=amoe_mock_retains(1), x0=amoe_mock_releases(1), l0=amoe_mock_live_dev(), h0=amoe_mock_live_host(), f0=amoe_mock_set_fail_hits();\n"
+    "    void *small=a256(256); amoe_mock_set_cur_ctx(caller_ctx,0); eng=(AlienMoeEngine*)0x1; amoe_mock_inject_fail_set_to(caller_ctx);\n"
+    "    int rc=alien_moe_create(&cfg,small,256,&eng);\n"
+    "    C(amoe_mock_set_fail_hits()==f0+1,\"rollback restore fault was injected exactly once\");\n"
+    "    C(rc==AMOE_ERR_CUDA,\"rollback + failed restore -> AMOE_ERR_CUDA (not INVALID_ARG)\");\n"
+    "    C(eng==NULL,\"rollback + failed restore leaves out_engine NULL\");\n"
+    "    C(amoe_mock_get_cur_ctx()==amoe_mock_primary(1),\"failed restore leaves the primary ctx current\");\n"
+    "    C(amoe_mock_retains(1)-r0==1 && amoe_mock_releases(1)==x0,\"primary ctx NOT released while still current\");\n"
+    "    C(amoe_mock_live_dev()==l0 && amoe_mock_live_host()==h0,\"rollback frees device+host resources\");\n"
+    "    C(cuDevicePrimaryCtxRelease_v2(1)==0 && amoe_mock_retains(1)==amoe_mock_releases(1),\"mock primary-ctx balance restored\");\n"
+    "    amoe_mock_set_cur_ctx(caller_ctx,0); free(small); }\n"
+    "  /* 2e. calloc(1,8) OOM inside cu-ctx-get (first scratch cell after the device queries): AMOE_ERR_OOM, ctx untouched, nothing retained */\n"
+    "  { int r0=amoe_mock_retains(1), x0=amoe_mock_releases(1), l0=amoe_mock_live_dev(), o0=atomic_load(&g_oom_hits);\n"
+    "    int s0=amoe_mock_set_fail_hits(); amoe_mock_set_cur_ctx(caller_ctx,0); eng=(AlienMoeEngine*)0x1; oom_arm();\n"
+    "    int rc=alien_moe_create(&cfg,NULL,0,&eng);\n"
+    "    C(atomic_load(&g_oom_hits)==o0+1,\"scratch-cell OOM was injected exactly once\");\n"
+    "    C(rc==AMOE_ERR_OOM,\"cu-ctx-get calloc OOM -> AMOE_ERR_OOM\");\n"
+    "    C(eng==NULL,\"cu-ctx-get OOM leaves out_engine NULL\");\n"
+    "    C(amoe_mock_get_cur_ctx()==caller_ctx && amoe_mock_set_fail_hits()==s0,\"cu-ctx-get OOM leaves caller ctx untouched\");\n"
+    "    C(amoe_mock_retains(1)==r0 && amoe_mock_releases(1)==x0 && amoe_mock_live_dev()==l0,\"cu-ctx-get OOM retains nothing\"); }\n"))
+;; Second part of C11 E2E ABI test: ctx preservation, sm_80 BF16+shared, B=1 Split-K consistency (two geometries), zero-alloc warm forward, foreign stream, query_fault, gate_dispatch.
+(def- abi-test-c-mid () -> str
+  (cat
+    "  /* 3. sm_80 (dev 1) BF16 + shared: carveout=100, B=1 Split-K boost propagation, warm zero-alloc, foreign stream, fault drain */\n"
+    "  fill_cfg(&cfg,1,64,8,2,512,256,128,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
+    "  /* 3a. create preserves the caller's current ctx on SUCCESS: foreign ctx, and no current ctx at all */\n"
+    "  AlienMoeEngine *eng2=NULL;\n"
+    "  C(alien_moe_create(&cfg,NULL,0,&eng2)==AMOE_OK && eng2!=NULL,\"create with foreign current ctx\");\n"
+    "  C(amoe_mock_get_cur_ctx()==caller_ctx,\"create success preserves foreign current ctx\");\n"
+    "  alien_moe_destroy(eng2); C(amoe_mock_get_cur_ctx()==caller_ctx,\"destroy preserves foreign current ctx\");\n"
+    "  amoe_mock_set_cur_ctx(NULL,0); eng2=NULL;\n"
+    "  C(alien_moe_create(&cfg,NULL,0,&eng2)==AMOE_OK && eng2!=NULL,\"create with NO current ctx\");\n"
+    "  C(amoe_mock_get_cur_ctx()==NULL,\"create success leaves no current ctx when caller had none\");\n"
+    "  alien_moe_destroy(eng2); C(amoe_mock_get_cur_ctx()==NULL,\"destroy leaves no current ctx when caller had none\");\n"
+    "  amoe_mock_set_cur_ctx(caller_ctx,0);\n"
+    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK && eng!=NULL,\"sm_80 create BF16+shared\");\n"
+    "  C(amoe_mock_get_cur_ctx()==caller_ctx,\"create success preserves foreign current ctx (main engine)\");\n"
+    "  C(amoe_mock_carveout_100()>=2,\"BF16 TM16 PreferredSharedMemoryCarveout=100\");\n"
+    "  void *x=a256(64*512*2), *y=a256(64*512*2), *lg=a256(64*8*4), *ti=a256(64*2*4), *tw=a256(64*2*4);\n"
+    "  void *wgu=a256(8*512*512*2), *wd=a256(8*512*256*2), *wsgu=a256(256*512*2), *wsd=a256(512*128*2);\n"
+    "  AlienMoeWeights w; fill_w(&w,wgu,8*512*512*2,NULL,0,wd,8*512*256*2,NULL,0,wsgu,256*512*2,NULL,0,wsd,512*128*2,NULL,0,NULL,0);\n"
+    "  C(alien_moe_set_weights(eng,&w)==AMOE_ERR_DEVICE_MISMATCH,\"foreign current ctx -> DEVICE_MISMATCH\");\n"
+    "  amoe_mock_set_cur_ctx(NULL,0);\n"
+    "  C(alien_moe_set_weights(eng,&w)==AMOE_ERR_DEVICE_MISMATCH,\"no current ctx -> DEVICE_MISMATCH (not AMOE_ERR_CUDA)\");\n"
+    "  use(1);\n"
+    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK,\"set_weights BF16+shared\");\n"
+    "  /* Foreign stream rejection before launch */\n"
+    "  amoe_stream_t fst=(amoe_stream_t)amoe_mock_foreign_stream();\n"
+    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,1,fst)==AMOE_ERR_DEVICE_MISMATCH,\"foreign stream forward\");\n"
+    "  int32_t ff=-1;\n"
+    "  C(alien_moe_query_fault(eng,&ff,fst)==AMOE_ERR_DEVICE_MISMATCH,\"foreign stream query_fault\");\n"
+    "  /* B=1 boosted Split-K propagation: GEMV and Split-K reduce receive IDENTICAL boosted sk */\n"
+    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,1,NULL)==AMOE_OK && amoe_mock_b1_launches()>=2 && amoe_mock_shared_launches()>=2,\"B=1 GEMV + shared\");\n"
+    "  C(amoe_mock_b1_gu_sk()==4 && amoe_mock_red_sw_sk()==4,\"B=1 boosted sk_gu==4 propagated to splitk_reduce_swiglu\");\n"
+    "  C(amoe_mock_b1_dn_sk()==2 && amoe_mock_red_dn_sk()==2,\"B=1 boosted sk_dn==2 propagated to splitk_reduce_down\");\n"
+    "  /* Warm-forward zero malloc/calloc/realloc check */\n"
+    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,8,NULL)==AMOE_OK,\"warmup decode\");\n"
+    "  atomic_store(&g_alloc_hits,0); atomic_store(&g_alloc_watch,1);\n"
+    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,8,NULL)==AMOE_OK,\"warm forward decode\");\n"
+    "  C(alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,64,NULL)==AMOE_OK,\"warm forward prefill\");\n"
+    "  C(alien_moe_forward_routed(eng,x,64*512*2,(int32_t*)ti,64*2*4,(float*)tw,64*2*4,y,64*512*2,8,NULL)==AMOE_OK,\"warm forward_routed\");\n"
+    "  atomic_store(&g_alloc_watch,0);\n"
+    "  C(atomic_load(&g_alloc_hits)==0,\"zero malloc/calloc/realloc on warm forward\");\n"
+    "  /* query_fault pinned host buffer + mandatory drain when cuMemsetD8Async fails */\n"
+    "  C(alien_moe_query_fault(eng,&ff,NULL)==AMOE_OK && ff==0,\"query_fault ok\");\n"
+    "  int sync_before=amoe_mock_sync_calls();\n"
+    "  amoe_mock_set_fail_memset(1);\n"
+    "  C(alien_moe_query_fault(eng,&ff,NULL)==AMOE_ERR_CUDA,\"query_fault memset fail -> AMOE_ERR_CUDA\");\n"
+    "  C(amoe_mock_sync_calls()==sync_before+1,\"query_fault drained stream despite memset failure\");\n"
+    "  amoe_mock_set_fail_memset(0);\n"
+    "  /* 25-arg gate_dispatch + aux_loss */\n"
+    "  void *oc=a256(8*4), *oo=a256(9*4), *osm=a256(64*2*4), *owp=a256(64*2*4), *oxp=a256(64*2*512*2), *oax=a256(16);\n"
+    "  C(alien_moe_gate_dispatch(eng,x,64*512*2,lg,64*8*4,0,64,0.01f,(int32_t*)ti,64*2*4,(float*)tw,64*2*4,(int32_t*)oc,8*4,(int32_t*)oo,9*4,(int32_t*)osm,64*2*4,(float*)owp,64*2*4,oxp,64*2*512*2,(float*)oax,4,NULL)==AMOE_OK,\"25-arg gate_dispatch\");\n"
+    "  C(alien_moe_gate_dispatch(eng,x,64*512*2,lg,64*8*4,0,64,0.01f,(int32_t*)ti,64*2*4,(float*)tw,64*2*4,(int32_t*)oc,8*4,(int32_t*)oo,9*4,(int32_t*)osm,64*2*4,(float*)owp,64*2*4,oxp,64*2*512*2,(float*)oax,4,fst)==AMOE_ERR_DEVICE_MISMATCH,\"foreign stream gate_dispatch\");\n"
+    "  alien_moe_destroy(eng);\n"
+    "  /* 3b. Second B=1 geometry (D=256, I=512): sk_gu==2 (capped by D/128), sk_dn==4; GEMV and Split-K reduce must agree exactly.\n"
+    "   * (boost-b1-split-k provably never changes sk for legal configs: it needs sk0 < min(4, K/128) AND n_blks*top_k < 2*nsms,\n"
+    "   * and I,D,E multiples force sk0 >= bn/8 whenever the second term holds, so exact consistency is the observable contract.) */\n"
+    "  use(1); fill_cfg(&cfg,1,64,8,2,256,512,0,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
+    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"B=1 sk geometry create\"); use(1);\n"
+    "  void *wgu2=a256(8*1024*256*2), *wd2=a256(8*256*512*2);\n"
+    "  fill_w(&w,wgu2,8*1024*256*2,NULL,0,wd2,8*256*512*2,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
+    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,x,64*512*2,lg,64*8*4,0,y,64*512*2,1,NULL)==AMOE_OK,\"B=1 sk geometry forward\");\n"
+    "  C(amoe_mock_b1_gu_sk()==2 && amoe_mock_red_sw_sk()==2,\"B=1 sk_gu==2 identical in GEMV and splitk_reduce_swiglu\");\n"
+    "  C(amoe_mock_b1_dn_sk()==4 && amoe_mock_red_dn_sk()==4,\"B=1 sk_dn==4 identical in GEMV and splitk_reduce_down\");\n"
+    "  alien_moe_destroy(eng); free(wgu2); free(wd2);\n"
+    "  C(amoe_mock_retains(1)==amoe_mock_releases(1),\"dev 1 retain==release after destroy\");\n"
+    "  C(amoe_mock_live_host()==0 && amoe_mock_live_dev()==0,\"zero leaked host/dev buffers\");\n"
+    "  free(wgu); free(wd); free(wsgu); free(wsd); free(oc); free(oo); free(osm); free(owp); free(oxp); free(oax);\n"))
+;; Third part of C11 E2E ABI test: FP8-B128, W4A16 pack, Hopper 1WG/2WG, mixed-device fallback, poison, caller-stream fault quarantine, strict-mock probes.
+(def- abi-test-c-tail () -> str
+  (cat
+    "  /* 4. sm_80 (dev 1) FP8-B128 Prefill64 (>48KB static+dynamic SMEM opt-in) + W4A16 + pack_w4 */\n"
+    "  use(1);\n"
+    "  void *ri=a256(8*512*128), *rs=a256(8*512*2*4), *ow=a256(8*512*128), *os=a256(8*512*2*4);\n"
+    "  C(alien_moe_pack_w4((uint8_t*)ri,8*512*128,(float*)rs,8*512*2*4,ow,8*512*128,(float*)os,8*512*2*4,8,512,256,NULL)==AMOE_OK && amoe_mock_pack_launches()>=1,\"pack_w4\");\n"
+    "  fill_cfg(&cfg,1,128,8,2,256,256,0,AMOE_DTYPE_FP8_E4M3,AMOE_ROUTER_SOFTMAX,AMOE_FP8_SCALE_BLOCK_128,0,0,0);\n"
+    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"sm_80 create FP8 B128\"); use(1);\n"
+    "  void *fgu=a256(8*512*256), *fsgu=a256(8*4*2*4), *fdn=a256(8*256*256), *fsdn=a256(8*2*2*4);\n"
+    "  void *hx=a256(128*256*2), *hy=a256(128*256*2), *hlg=a256(128*8*4);\n"
+    "  fill_w(&w,fgu,8*512*256,fsgu,8*4*2*4,fdn,8*256*256,fsdn,8*2*2*4,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
+    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,hx,128*256*2,hlg,128*8*4,0,hy,128*256*2,128,NULL)==AMOE_OK && amoe_mock_q_launches()>=2,\"sm_80 FP8-B128 tm64 >48KB total SMEM opt-in\");\n"
+    "  uint32_t fl=99; C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_OK && fl==0,\"sm_80 dev 1 flags==0\");\n"
+    "  alien_moe_destroy(eng); free(ri); free(rs); free(ow); free(os);\n"
+    "  /* 5. Hopper sm_90a (dev 0, CC 9.0) BF16 2-WG + FP8 B128 2-WG + FP8 1-WG (D=128) + L2_256B + warm zero-alloc */\n"
+    "  fill_cfg(&cfg,0,128,8,2,256,256,0,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
+    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK && amoe_mock_tma_enc()>=2 && amoe_mock_l2_256b()==amoe_mock_tma_enc(),\"sm_90a create BF16 + L2_256B\"); use(0);\n"
+    "  void *hgu=a256(8*512*256*2), *hdn=a256(8*256*256*2);\n"
+    "  fill_w(&w,hgu,8*512*256*2,NULL,0,hdn,8*256*256*2,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
+    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,hx,128*256*2,hlg,128*8*4,0,hy,128*256*2,128,NULL)==AMOE_OK,\"sm_90a BF16 2-WG\");\n"
+    "  C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_OK && fl==(AMOE_DISPATCH_SM90_GU|AMOE_DISPATCH_SM90_DOWN|AMOE_DISPATCH_SM90_DOWN_2WG),\"sm_90a BF16 2-WG flags\");\n"
+    "  atomic_store(&g_alloc_hits,0); atomic_store(&g_alloc_watch,1);\n"
+    "  C(alien_moe_forward(eng,hx,128*256*2,hlg,128*8*4,0,hy,128*256*2,128,NULL)==AMOE_OK,\"sm_90a warm forward\");\n"
+    "  atomic_store(&g_alloc_watch,0); C(atomic_load(&g_alloc_hits)==0,\"sm_90a warm forward zero alloc\");\n"
+    "  alien_moe_destroy(eng); free(hgu); free(hdn);\n"
+    "  fill_cfg(&cfg,0,128,8,2,128,128,0,AMOE_DTYPE_FP8_E4M3,AMOE_ROUTER_SOFTMAX,AMOE_FP8_SCALE_PER_CHANNEL,0,0,0);\n"
+    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"sm_90a create FP8 1-WG D=128\"); use(0);\n"
+    "  void *fgu1=a256(8*256*128), *fsgu1=a256(8*256*4), *fdn1=a256(8*128*128), *fsdn1=a256(8*128*4);\n"
+    "  fill_w(&w,fgu1,8*256*128,fsgu1,8*256*4,fdn1,8*128*128,fsdn1,8*128*4,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
+    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,hx,128*128*2,hlg,128*8*4,0,hy,128*128*2,128,NULL)==AMOE_OK,\"sm_90a FP8 1-WG (99,328B SMEM)\");\n"
+    "  C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_OK && fl==(AMOE_DISPATCH_SM90_GU|AMOE_DISPATCH_SM90_DOWN),\"sm_90a 1-WG flags\");\n"
+    "  alien_moe_destroy(eng); free(fgu1); free(fsgu1); free(fdn1); free(fsdn1);\n"
+    "  C(amoe_mock_retains(0)==amoe_mock_releases(0),\"dev 0 retain==release\");\n"
+    "  /* 6. Mixed-device fallback: dev 2 (CC 9.1, non-sm_90a) MUST NOT use sm_90a even after dev 0 pinned mod 4 */\n"
+    "  int s90_before=amoe_mock_sm90_launches();\n"
+    "  fill_cfg(&cfg,2,128,8,2,256,256,0,AMOE_DTYPE_FP8_E4M3,AMOE_ROUTER_SOFTMAX,AMOE_FP8_SCALE_BLOCK_128,0,0,0);\n"
+    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"dev 2 (9.1) create\"); use(2);\n"
+    "  fill_w(&w,fgu,8*512*256,fsgu,8*4*2*4,fdn,8*256*256,fsdn,8*2*2*4,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0);\n"
+    "  C(alien_moe_set_weights(eng,&w)==AMOE_OK && alien_moe_forward(eng,hx,128*256*2,hlg,128*8*4,0,hy,128*256*2,128,NULL)==AMOE_OK,\"dev 2 (9.1) fallback forward\");\n"
+    "  C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_OK && fl==0 && amoe_mock_sm90_launches()==s90_before,\"dev 2 (9.1) did not dispatch sm_90a\");\n"
+    "  alien_moe_destroy(eng); C(amoe_mock_retains(2)==amoe_mock_releases(2),\"dev 2 retain==release\");\n"
+    "  /* 7. Create init-drain failure returns AMOE_ERR_POISONED and quarantines device & primary ctx */\n"
+    "  int live_before=amoe_mock_live_dev();\n"
+    "  amoe_mock_set_fail_sync(1);\n"
+    "  fill_cfg(&cfg,1,64,8,2,256,256,0,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
+    "  C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_ERR_POISONED && eng==NULL,\"create drain fail -> POISONED\");\n"
+    "  C(amoe_mock_live_dev()==live_before+1,\"quarantined arena not freed on poison\");\n"
+    "  amoe_mock_set_fail_sync(0);\n"
+    "  /* 8. A caller-stream fault readback that cannot be drained quarantines the pinned buffer + arena unless cuCtxSynchronize\n"
+    "   * proves quiescence (mode 0: ctx sync OK -> freed; mode 1: ctx sync fails -> leaked on purpose, primary ctx kept). */\n"
+    "  fill_cfg(&cfg,1,64,8,2,256,256,0,AMOE_DTYPE_BF16,AMOE_ROUTER_SOFTMAX,0,0,0,0);\n"
+    "  for(int mode=0;mode<2;++mode){\n"
+    "    int rb=amoe_mock_retains(1), rl=amoe_mock_releases(1), lh=amoe_mock_live_host(), ld=amoe_mock_live_dev();\n"
+    "    use(1); C(alien_moe_create(&cfg,NULL,0,&eng)==AMOE_OK,\"fault-quarantine fixture create\"); use(1);\n"
+    "    void *cs=NULL; C(cuStreamCreate(&cs,1)==0,\"caller stream\");\n"
+    "    amoe_mock_set_fail_stream(cs); amoe_mock_set_fail_ctx_sync(mode);\n"
+    "    C(alien_moe_query_fault(eng,&ff,cs)==AMOE_ERR_POISONED,\"caller-stream drain failure -> POISONED (shared stream healthy)\");\n"
+    "    C(alien_moe_last_dispatch_flags(eng,&fl)==AMOE_ERR_POISONED,\"engine poisoned after caller-stream drain failure\");\n"
+    "    int cs0=amoe_mock_ctx_sync_calls();\n"
+    "    alien_moe_destroy(eng);\n"
+    "    C(amoe_mock_ctx_sync_calls()==cs0+1,\"destroy attempts cuCtxSynchronize on unquiesced caller-stream readback\");\n"
+    "    amoe_mock_set_fail_stream(NULL); amoe_mock_set_fail_ctx_sync(0); cuStreamDestroy_v2(cs);\n"
+    "    if(mode==0){\n"
+    "      C(amoe_mock_live_host()==lh && amoe_mock_live_dev()==ld,\"ctx sync proves quiescence: pinned buffer + arena freed\");\n"
+    "      C(amoe_mock_retains(1)-rb==amoe_mock_releases(1)-rl,\"quiesced destroy releases primary ctx\");\n"
+    "    } else {\n"
+    "      C(amoe_mock_live_host()==lh+1 && amoe_mock_live_dev()==ld+1,\"ctx sync failure: pinned buffer + arena quarantined (leaked, never freed)\");\n"
+    "      C(amoe_mock_retains(1)-rb==amoe_mock_releases(1)-rl+1,\"quarantined destroy keeps primary ctx retained\");\n"
+    "    }\n"
+    "  }\n"
+    "  /* 8b. destroy with cuCtxGetCurrent failure: never switches ctx, quarantines (keeps primary ctx retained, leaks device+host buffers) */\n"
+    "  { int rb=amoe_mock_retains(1), rl=amoe_mock_releases(1), lh=amoe_mock_live_host(), ld=amoe_mock_live_dev(), s0=amoe_mock_set_fail_hits();\n"
+    "    use(1); AlienMoeEngine *e3=NULL; C(alien_moe_create(&cfg,NULL,0,&e3)==AMOE_OK && e3!=NULL,\"destroy-quarantine fixture create\");\n"
+    "    amoe_mock_set_cur_ctx(caller_ctx,0); amoe_mock_inject_fail_set_to(amoe_mock_primary(1)); amoe_mock_inject_fail_get_ctx(1);\n"
+    "    alien_moe_destroy(e3);\n"
+    "    C(amoe_mock_set_fail_hits()==s0,\"destroy with cuCtxGetCurrent failure never binds the engine ctx\");\n"
+    "    C(amoe_mock_get_cur_ctx()==caller_ctx,\"destroy with cuCtxGetCurrent failure leaves caller ctx current\");\n"
+    "    C(amoe_mock_live_host()==lh+1 && amoe_mock_live_dev()==ld+1,\"destroy with cuCtxGetCurrent failure quarantines (never frees) device+host buffers\");\n"
+    "    C(amoe_mock_retains(1)-rb==amoe_mock_releases(1)-rl+1,\"destroy with cuCtxGetCurrent failure keeps primary ctx retained\");\n"
+    "    amoe_mock_inject_fail_set_to(NULL); }\n"
+    "  /* 9. The strict mock rejects invented modules/kernels/attributes/launch geometry, and the engine never triggered a rejection. */\n"
+    "  C(amoe_mock_bad_calls()==0,\"engine issued zero calls the strict mock rejects (names, attrs, grid/block/stream, tensor maps)\");\n"
+    "  use(1);\n"
+    "  { const char *tiny_ptx=\".version 7.4\\n.target sm_80\\n.address_size 64\\n.visible .entry only_one()\\n.reqntid 128, 1, 1\\n{\\nret;\\n}\\n\";\n"
+    "    void *lib=NULL,*lib2=NULL,*k=NULL,*pp[1]={NULL};\n"
+    "    C(cuLibraryLoadData(&lib,tiny_ptx,NULL,NULL,0,NULL,NULL,0)==0 && cuLibraryGetKernel(&k,lib,\"only_one\")==0,\"mock resolves declared kernel\");\n"
+    "    C(cuLibraryGetKernel(&k,lib,\"invented_kernel\")==500,\"mock rejects invented kernel name\");\n"
+    "    C(cuLibraryLoadData(&lib2,\"not ptx\",NULL,NULL,0,NULL,NULL,0)==200,\"mock rejects non-PTX module\");\n"
+    "    C(cuLibraryGetKernel(&k,lib,\"only_one\")==0 && cuLaunchKernel(k,1,1,1,64,1,1,0,NULL,pp,NULL)!=0,\"mock rejects block != .reqntid\");\n"
+    "    C(cuLaunchKernel(k,0,1,1,128,1,1,0,NULL,pp,NULL)!=0,\"mock rejects zero grid\");\n"
+    "    C(cuLaunchKernel(k,1,1,1,128,1,1,0,(void*)0x4242,pp,NULL)!=0,\"mock rejects unknown stream\");\n"
+    "    C(cuKernelSetAttribute(8,1<<24,k,1)!=0 && cuKernelSetAttribute(77,1,k,1)!=0,\"mock rejects over-limit SMEM opt-in and unknown attribute\");\n"
+    "    C(amoe_mock_bad_calls()==7,\"all 7 deliberate probes were counted as rejections\"); }\n"
+    "  free(fgu); free(fsgu); free(fdn); free(fsdn); free(hx); free(hy); free(hlg);\n"
+    "  free(x); free(y); free(lg); free(ti); free(tw); return 0;\n"
+    "}\n"))
+;; Returns complete C11 E2E ABI test source.
+(def- abi-test-c-src () -> str (cat (abi-test-c-head) (abi-test-c-mid) (abi-test-c-tail)))
+
+;; The exact 12 public C11 ABI symbols exported by libalien_moe.so and libalien_moe.a (sorted).
+(def- expected-exports () -> (list str)
+  (list "alien_moe_create" "alien_moe_destroy" "alien_moe_forward" "alien_moe_forward_routed"
+        "alien_moe_gate_dispatch" "alien_moe_gate_dispatch_args" "alien_moe_last_dispatch_flags"
+        "alien_moe_pack_w4" "alien_moe_query_fault" "alien_moe_set_weights" "alien_moe_w4t_bytes"
+        "alien_moe_workspace_bytes"))
+
+;; Collects defined-symbol names (3-token `addr type name` lines of nm output) into a sorted list.
+(def- nm-defined-names ((nm-out str)) -> (list str)
+  (sx/sort-strings (filter-defined (map-names (sx/split-lines nm-out)))))
+
+;; Extracts the symbol-name token of every 3-token nm line, "" for headers and blanks.
+(def- map-names ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((toks (sx/split-ws (car lines))))
+      (cons (if (fx= (len toks) 3) (at toks 2) "") (map-names (cdr lines))))))
+
+;; Drops empty names.
+(def- filter-defined ((names (list str))) -> (list str)
+  (cond ((null names) nil)
+        ((equal (car names) "") (filter-defined (cdr names)))
+        (t (cons (car names) (filter-defined (cdr names))))))
+
+;; Joins names with spaces for diagnostics.
+(def- join-names ((xs (list str))) -> str (if (null xs) "" (cat (car xs) " " (join-names (cdr xs)))))
+
+;; Fails unless the nm output defines EXACTLY the 12 public alien_moe_* symbols and nothing else.
+(def- check-exact-exports ((what str) (nm-out str)) -> i64 !io
+  (let ((got (nm-defined-names nm-out)))
+    (check! (cat what " must define exactly the 12 public alien_moe_* symbols, got: " (join-names got))
+            (equal got (expected-exports)))))
+
+;; Builds Pure-Alien libalien_moe.so & libalien_moe.a with REAL h100_cu_driver.c and runs hardened mock-libcuda.so.1 E2E.
+(def- verify-dso ((alien str) (cc str) (ubsan-cc str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((eng-o (sh/path-join dir "amoe_host_engine.o"))
+         (leaves-o (sh/path-join dir "moe_plan_leaves.o"))
+         (drv-prod-o (sh/path-join dir "amoe_cu_drv_prod.o"))
+         (gate-c (sh/path-join dir "amoe_gate_abi.c"))
+         (gate-o (sh/path-join dir "amoe_gate_abi.o"))
+         (mock-c (sh/path-join dir "mock_libcuda.c"))
+         (mock-so (sh/path-join dir "libcuda.so.1"))
+         (so-p (sh/path-join dir "libalien_moe.so"))
+         (ar-all-o (sh/path-join dir "alien_moe_all.o"))
+         (ar-pub-o (sh/path-join dir "alien_moe_pub.o"))
+         (ar-syms (sh/path-join dir "keep.syms"))
+         (ar-p (sh/path-join dir "libalien_moe.a"))
+         (c-src (sh/path-join dir "test_moe_abi.c"))
+         (c-bin (sh/path-join dir "test_moe_abi"))
+         (alien-abs (if (and (fx> (len alien) 0) (equal (slice alien 0 1) "/")) alien (sh/path-join (sh/cwd) alien)))
+         (ver-abs (sh/path-join (sh/cwd) "build/alien-ir-verify"))
+         (r1 (sh/exec-timeout 180 nil
+               (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "amoe_"
+                     "--lib-dir" "ext/ml/moe" "--lib-dir" "lib"
+                     "--out-obj" eng-o "--file" "ext/ml/moe/amoe_host_engine.aln") ""))
+         (r1b (sh/exec-timeout 120 nil
+                (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                      "--src" "ext/ml/moe/moe_plan_leaves.aln" "--quoted-def" "xa-amoe-plan-leaves-src"
+                      "--visibility" "hidden" "--out" leaves-o "--alien" alien-abs "--verifier" ver-abs) ""))
+         (use-ubsan (and (not (equal ubsan-cc "")) (sh/exec-p ubsan-cc)))
+         (c-cc (if use-ubsan ubsan-cc cc))
+         (ub-flags (if use-ubsan (list "-fsanitize=undefined" "-fsanitize-trap=undefined") nil))
+         (r1c (sh/exec-timeout 60 nil
+                (append (list c-cc "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror")
+                        (append ub-flags (list "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-prod-o))) "")))
+    (check! (cat "build amoe_host_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
+    (check! (cat "build moe_plan_leaves.o: " (at r1b 2)) (fx= (at r1b 0) 0))
+    (check! (cat "build prod h100_cu_driver.c: " (at r1c 2)) (fx= (at r1c 0) 0))
+    (write-file gate-c
+      (cat "#include \"alien_moe_cuda.h\"\n"
+           "__attribute__((visibility(\"default\"))) int32_t alien_moe_gate_dispatch("
+           "AlienMoeEngine *e,const void *x,size_t xb,const void *l,size_t lb,int32_t bf,int32_t nt,float aa,"
+           "int32_t *ti,size_t tib,float *tw,size_t twb,int32_t *c,size_t cb,int32_t *o,size_t ob,"
+           "int32_t *sm,size_t smb,float *wp,size_t wpb,void *xp,size_t xpb,float *ax,size_t axb,amoe_stream_t st){\n"
+           "AlienMoeGateDispatchArgs a={x,xb,l,lb,bf,nt,aa,0,ti,tib,tw,twb,c,cb,o,ob,sm,smb,wp,wpb,xp,xpb,ax,axb};\n"
+           "return alien_moe_gate_dispatch_args(e,&a,st);}\n"))
+    (write-file mock-c (mock-libcuda-c-src))
+    (write-file ar-syms
+      (cat "alien_moe_workspace_bytes\nalien_moe_w4t_bytes\nalien_moe_create\nalien_moe_set_weights\n"
+           "alien_moe_last_dispatch_flags\nalien_moe_forward\nalien_moe_forward_routed\nalien_moe_query_fault\n"
+           "alien_moe_gate_dispatch\nalien_moe_gate_dispatch_args\nalien_moe_pack_w4\nalien_moe_destroy\n"))
+    (let* ((r-gt (sh/exec-timeout 60 nil
+                   (append (list c-cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pedantic")
+                           (append ub-flags (list "-Iext/ml/moe" "-c" gate-c "-o" gate-o))) ""))
+           (r-mk (sh/exec-timeout 60 nil
+                   (append (list c-cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wl,-soname,libcuda.so.1" "-Wall" "-Wextra")
+                           (append ub-flags (list mock-c "-lpthread" "-o" mock-so))) ""))
+           (r-so (sh/exec-timeout 60 nil
+                   (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_moe.so"
+                         "-Wl,--version-script=ext/ml/moe/amoe_exports.map"
+                         eng-o leaves-o drv-prod-o gate-o mock-so (cat "-Wl,-rpath," dir)
+                         "-lpthread" "-ldl" "-lm" "-o" so-p) ""))
+           (r-ld (sh/exec-timeout 60 nil (list "ld" "-r" eng-o leaves-o drv-prod-o gate-o "-o" ar-all-o) ""))
+           (r-oc (sh/exec-timeout 60 nil (list "objcopy" (cat "--keep-global-symbols=" ar-syms) ar-all-o ar-pub-o) ""))
+           (r-ar (sh/exec-timeout 60 nil (list "ar" "rcs" ar-p ar-pub-o) "")))
+      (check! (cat "build amoe_gate_abi.o: " (at r-gt 2)) (fx= (at r-gt 0) 0))
+      (check! (cat "build mock libcuda.so.1: " (at r-mk 2)) (fx= (at r-mk 0) 0))
+      (check! (cat "link libalien_moe.so with real h100_cu_driver.c: " (at r-so 2)) (fx= (at r-so 0) 0))
+      (check! (cat "ld -r libalien_moe.a: " (at r-ld 2)) (fx= (at r-ld 0) 0))
+      (check! (cat "objcopy hide internals: " (at r-oc 2)) (fx= (at r-oc 0) 0))
+      (check! (cat "ar rcs libalien_moe.a: " (at r-ar 2)) (fx= (at r-ar 0) 0))
+      (let* ((r-nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))
+             (r-nma (sh/exec-timeout 30 nil (list "nm" "-g" "--defined-only" ar-p) ""))
+             (r-re (sh/exec-timeout 30 nil (list "readelf" "-d" so-p) ""))
+             (nm-out (at r-nm 1)) (nma-out (at r-nma 1)) (re-out (at r-re 1)))
+        (check-exact-exports "libalien_moe.so (nm -D)" nm-out)
+        (check-exact-exports "libalien_moe.a (nm -g)" nma-out)
+        (check! "zero leaked h100_cu_* globals in libalien_moe.a" (not (has? nma-out "h100_cu_")))
+        (check! "DF_1_NODELETE required on libalien_moe.so" (has? re-out "NODELETE"))
+        (check! "zero libcudart on libalien_moe.so" (not (has? re-out "libcudart"))))
+      (write-file c-src (abi-test-c-src))
+      (let* ((cmd (append (list c-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra")
+                          (append ub-flags
+                                  (list "-Iext/ml/moe" c-src so-p mock-so (cat "-Wl,-rpath," dir)
+                                        "-lpthread" "-ldl" "-lm" "-o" c-bin))))
+             (r-bn (sh/exec-timeout 60 nil cmd ""))
+             (_ (check! (cat "build test_moe_abi: " (at r-bn 2)) (fx= (at r-bn 0) 0)))
+             (rr (sh/exec-timeout 60 (list (cons "LD_LIBRARY_PATH" dir)) (list c-bin) "")))
+        (check! (cat "dynamic DSO ABI run failed rc=" (str (at rr 0)) " err=" (at rr 2)) (fx= (at rr 0) 0))
+        (if use-ubsan (print "[PASS] Clang UBSan + real h100_cu_driver.c + SMEM/ctx/stream/guard-page/zero-alloc E2E suite (12/12 exports)")
+          (print "[SKIP] Clang UBSan: clang not found; ran standard C11 E2E ABI suite"))
+        0))))
+
+;; Fake ptxas script (written by the test): prints realistic `-v` per-kernel records for every `.visible .entry` in its input PTX.
+;; FAKE_PTXAS_MODE: good | dup (entry 3's record replaced by a repeated entry-2 line with NO resource data; total entry lines stay 62) | spill.
+(def- fake-ptxas-script () -> str
+  (cat
+    "#!/bin/sh\n"
+    "in=''; out=''\n"
+    "while [ $# -gt 0 ]; do case \"$1\" in -o) out=\"$2\"; shift;; -*) ;; *) in=\"$1\";; esac; shift; done\n"
+    ": > \"$out\"\n"
+    "awk -v mode=\"${FAKE_PTXAS_MODE:-good}\" '\n"
+    "/^\\.visible \\.entry /{ nm=$3; sub(/\\(.*/,\"\",nm); n++\n"
+    "  if (mode==\"dup\" && n==3) { printf \"ptxas info    : Compiling entry function \\047%s\\047 for \\047sm_80\\047\\n\", prev; next }\n"
+    "  printf \"ptxas info    : Compiling entry function \\047%s\\047 for \\047sm_80\\047\\n\", nm\n"
+    "  printf \"ptxas info    : Function properties for %s\\n\", nm\n"
+    "  sp=(mode==\"spill\" && n==5) ? 16 : 0\n"
+    "  printf \"    0 bytes stack frame, %d bytes spill stores, 0 bytes spill loads\\n\", sp\n"
+    "  printf \"ptxas info    : Used 32 registers, 360 bytes cmem[0]\\n\"\n"
+    "  prev=nm }' \"$in\" >&2\n"
+    "exit 0\n"))
+
+;; Runs `make -C mk-dir ptx-check` with the fake ptxas in mode; returns the exec result (rc stdout stderr).
+(def- run-fake-ptx-check ((mk-dir str) (ptxas str) (mode str)) -> any (!io !fs-ro !exec)
+  (sh/exec-timeout 240 (list (cons "FAKE_PTXAS_MODE" mode))
+    (append (list "make" "-s" "-C" mk-dir "ptx-check" (cat "PTXAS=" ptxas)) (make-overrides)) ""))
+
+;; Fixture PTX with two entries for direct ptxas_check.aln gate tests.
+(def- gate-fixture-ptx () -> str
+  (cat ".version 7.4\n.visible .entry k_one(\n.param .u64 p\n)\n{\nret;\n}\n.visible .entry k_two(\n.param .u64 p\n)\n{\nret;\n}\n"))
+
+;; One ptxas -v kernel record for kernel nm whose `Function properties for` header names hdr ("" omits the header line).
+(def- gate-rec-h ((nm str) (hdr str) (stack i64) (sst i64)) -> str
+  (cat "ptxas info    : Compiling entry function '" nm "' for 'sm_80'\n"
+       (if (equal hdr "") "" (cat "ptxas info    : Function properties for " hdr "\n"))
+       "    " (str stack) " bytes stack frame, " (str sst) " bytes spill stores, 0 bytes spill loads\n"
+       "ptxas info    : Used 40 registers, 360 bytes cmem[0]\n"))
+
+;; One well-formed ptxas -v kernel record (stack, spill stores) for kernel nm.
+(def- gate-rec ((nm str) (stack i64) (sst i64)) -> str (gate-rec-h nm nm stack sst))
+
+;; Runs ptxas_check.aln on the fixture PTX with log text and expected count; returns exit code.
+(def- run-gate ((dir str) (tag str) (log str) (want i64)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((pf (sh/path-join dir (cat tag ".ptx"))) (lf (sh/path-join dir (cat tag ".log")))
+         (_ (write-file pf (gate-fixture-ptx))) (_2 (write-file lf log)))
+    (at (sh/exec-timeout 90 nil (list "build/alien-run" "--lib-dir" "lib" "ext/ml/moe/ptxas_check.aln" (str want) pf lf) "") 0)))
+
+;; Unit-tests the per-kernel ptxas gate: accepts complete records, rejects fake repeated/data-less/spilling/miscounted logs.
+(def- check-ptxas-gate ((dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((good (cat (gate-rec "k_one" 0 0) (gate-rec "k_two" 0 0)))
+         (fake (cat (gate-rec "k_one" 0 0) "ptxas info    : Compiling entry function 'k_one' for 'sm_80'\nptxas info    : Compiling entry function 'k_two' for 'sm_80'\n"))
+         (nodata (cat (gate-rec "k_one" 0 0) "ptxas info    : Compiling entry function 'k_two' for 'sm_80'\nptxas info    : Used 40 registers, 360 bytes cmem[0]\n"))
+         (spill (cat (gate-rec "k_one" 0 0) (gate-rec "k_two" 0 8)))
+         (stack (cat (gate-rec "k_one" 24 0) (gate-rec "k_two" 0 0)))
+         (extra (cat good (gate-rec "k_ghost" 0 0)))
+         (mislabel (cat (gate-rec "k_one" 0 0) (gate-rec-h "k_two" "other_fn" 0 0)))
+         (nohdr (cat (gate-rec "k_one" 0 0) (gate-rec-h "k_two" "" 0 0)))
+         (swapped (cat (gate-rec-h "k_one" "k_two" 0 0) (gate-rec-h "k_two" "k_one" 0 0)))
+         (orphan (cat "ptxas info    : Function properties for orphan_fn\n" good)))
+    (check! "ptxas gate accepts 2 complete zero-spill records" (fx= (run-gate dir "g_good" good 2) 0))
+    (check! "ptxas gate rejects fake repeated entry lines without resource data" (not (fx= (run-gate dir "g_fake" fake 2) 0)))
+    (check! "ptxas gate rejects an entry whose own resource line is missing" (not (fx= (run-gate dir "g_nodata" nodata 2) 0)))
+    (check! "ptxas gate rejects non-zero spill stores" (not (fx= (run-gate dir "g_spill" spill 2) 0)))
+    (check! "ptxas gate rejects non-zero stack frame" (not (fx= (run-gate dir "g_stack" stack 2) 0)))
+    (check! "ptxas gate rejects unknown extra log entries" (not (fx= (run-gate dir "g_extra" extra 2) 0)))
+    (check! "ptxas gate rejects a `Function properties for` header naming an unrelated function"
+            (not (fx= (run-gate dir "g_mislabel" mislabel 2) 0)))
+    (check! "ptxas gate rejects a resource line with no `Function properties for` header"
+            (not (fx= (run-gate dir "g_nohdr" nohdr 2) 0)))
+    (check! "ptxas gate rejects headers that swap owners between two real entries"
+            (not (fx= (run-gate dir "g_swapped" swapped 2) 0)))
+    (check! "ptxas gate rejects an orphan `Function properties for` header before any `Compiling entry function` record"
+            (not (fx= (run-gate dir "g_orphan" orphan 2) 0)))
+    (check! "ptxas gate rejects a wrong expected kernel count" (not (fx= (run-gate dir "g_count" good 3) 0)))
+    0))
+
+;; Absolute-path make overrides so the staged private Makefile copy uses the repo's toolchain, libs, shim, and leaf builder.
+(def- make-overrides () -> (list str) (!fs-ro)
+  (let ((cwd (sh/cwd)))
+    (list (cat "ALIEN=" (sh/path-join cwd "build/alien")) (cat "ALIEN_RUN=" (sh/path-join cwd "build/alien-run"))
+          (cat "ALIEN_IR_VERIFY=" (sh/path-join cwd "build/alien-ir-verify")) (cat "ALIEN_LIB_DIR=" (sh/path-join cwd "lib"))
+          (cat "LEAF_BUILDER=" (sh/path-join cwd "ext/ml/kernels/build_fs_leaf_obj.aln"))
+          (cat "HOPPER_DRV=" (sh/path-join cwd "ext/ml/hopper/h100_cu_driver.c")) "CUDA_LIBS=")))
+
+;; Tiny local fixture module (formatter-clean) named nm that only an import edge in the staged tree can reach.
+(def- fixture-module-src ((nm str)) -> str
+  (cat ";;; Fixture local module reachable only through a multiline import.\n"
+       "(module " nm "\n  (export zz-id)\n\n  ;; Returns a constant.\n  (def zz-id () -> i64 7))\n"))
+
+;; Formatter-clean local module that imports zz_dep through a multiline `(import\n    zz_dep\n    :as zz)` form and uses it.
+(def- fixture-importer-src () -> str
+  (cat ";;; Fixture importer whose only dependency edge is a multiline import.\n"
+       "(module zz_importer\n  (import\n    zz_dep\n    :as zz)\n  (export zz-two)\n\n"
+       "  ;; Returns twice the imported constant.\n  (def zz-two () -> i64 (fx* 2 (zz/zz-id))))\n"))
+
+;; Rewrites the staged sources so two REAL import edges are multiline `(import\n    mod\n    :as a)` forms: a new local-only
+;; module (zz_dep) and the lib chain below gpu_verify_sm90a, reachable ONLY through them. Also mentions a decoy module solely
+;; inside a comment. Fails closed when an anchor line moved, so this test can never silently weaken.
+(def- inject-multiline-fixtures ((moe str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((launch (sh/path-join moe "amoe_launch.aln")) (sm90 (sh/path-join moe "moe_ptx_sm90.aln"))
+         (ffi (sh/path-join moe "amoe_cuda_ffi.aln"))
+         (l0 (read-file launch)) (s0 (read-file sm90)) (f0 (read-file ffi))
+         (lk "  (import amoe_cuda_ffi :as cu)\n") (sk "  (import gpu_verify_sm90a :as gv90)\n"))
+    (check! "staged amoe_launch.aln keeps its amoe_cuda_ffi import anchor" (has? l0 lk))
+    (check! "staged moe_ptx_sm90.aln keeps its gpu_verify_sm90a import anchor" (has? s0 sk))
+    (progn
+      (write-file launch (sx/replace-all l0 lk (cat lk "  (import\n    zz_dep\n    :as zz)\n")))
+      (write-file sm90 (sx/replace-all s0 sk "  (import\n    gpu_verify_sm90a\n    :as gv90)\n"))
+      (write-file ffi (cat f0 "\n;; (import zz_decoy) appears only in this comment and must never become a dependency edge.\n"))
+      (write-file (sh/path-join moe "zz_dep.aln") (fixture-module-src "zz_dep"))
+      (write-file (sh/path-join moe "zz_decoy.aln") (fixture-module-src "zz_decoy"))
+      0)))
+
+;; Both `alien --check-only` and `alien-fmt --check` accept the staged multiline-import fixtures (valid syntax, canonical
+;; format). amoe_launch.aln (extern-c, needs --out-obj) is format-checked here and compiled by the real `make all` that follows.
+(def- check-fixture-syntax ((moe str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((cwd (sh/cwd)) (alien (sh/path-join cwd "build/alien")) (lib (sh/path-join cwd "lib"))
+         (_w (write-file (sh/path-join moe "zz_importer.aln") (fixture-importer-src)))
+         (standalone (list (sh/path-join moe "zz_dep.aln") (sh/path-join moe "zz_importer.aln")
+                           (sh/path-join moe "moe_ptx_sm90.aln")))
+         (fm (sh/exec-timeout 60 nil
+               (cons (sh/path-join cwd "build/alien-fmt") (cons "--check" (cons (sh/path-join moe "amoe_launch.aln") standalone))) "")))
+    (check! (cat "alien-fmt --check rejects a multiline-import fixture: " (at fm 1) (at fm 2)) (fx= (at fm 0) 0))
+    (check-only-all alien lib standalone)))
+
+;; Runs `alien --check-only` on each file (local imports resolve next to it, then lib).
+(def- check-only-all ((alien str) (lib str) (files (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null files) 0
+    (let ((r (sh/exec-timeout 120 nil (list alien "--lib-dir" lib "--check-only" "--file" (car files)) "")))
+      (check! (cat "alien --check-only rejects multiline-import fixture " (car files) ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+      (check-only-all alien lib (cdr files)))))
+
+;; True when `make -n` (extra goals/flags in what, then amoe_host_engine.o) schedules an engine rebuild in the staged tree.
+(def- dry-run-rebuilds-p ((moe str) (what (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 120 nil
+             (append (list "make" "-n" "-C" moe) what (list "amoe_host_engine.o") (make-overrides)) "")))
+    (check! (cat "make -n amoe_host_engine.o failed: " (at r 2)) (fx= (at r 0) 0))
+    (has? (at r 1) "--out-obj")))
+
+;; After the real build: the parser-aware closure tracks multiline-only edges (local AND lib), ignores comment decoys, and
+;; fails loudly (never silently drops edges) when the walker cannot run, while `clean` still works without alien-run.
+(def- verify-closure-rebuilds ((moe str)) -> i64 (!io !fs-ro !exec)
+  (let* ((lib (sh/path-join (sh/cwd) "lib"))
+         (bad-run (sh/exec-timeout 60 nil (list "make" "-n" "-C" moe "amoe_host_engine.o" "ALIEN_RUN=/nonexistent/alien-run") ""))
+         (clean (sh/exec-timeout 60 nil (list "make" "-n" "-C" moe "clean" "ALIEN_RUN=/nonexistent/alien-run") "")))
+    (check! "up-to-date build does not rebuild amoe_host_engine.o" (not (dry-run-rebuilds-p moe nil)))
+    (check! "editing lib/ml/ptx_emit_sm80.aln (single-line transitive import) rebuilds amoe_host_engine.o"
+            (dry-run-rebuilds-p moe (list "-W" (sh/path-join lib "ml/ptx_emit_sm80.aln"))))
+    (check! "touching local zz_dep.aln, reached only via a MULTILINE (import\n zz_dep) in amoe_launch.aln, rebuilds amoe_host_engine.o"
+            (dry-run-rebuilds-p moe (list "-W" "zz_dep.aln")))
+    (check! "touching lib/gpu_bank_sm90a.aln, reached only via the MULTILINE gpu_verify_sm90a import, rebuilds amoe_host_engine.o"
+            (dry-run-rebuilds-p moe (list "-W" (sh/path-join lib "gpu_bank_sm90a.aln"))))
+    (check! "a module named only inside a comment (zz_decoy.aln) is NOT a dependency"
+            (not (dry-run-rebuilds-p moe (list "-W" "zz_decoy.aln"))))
+    (check! "a build goal fails LOUDLY when the closure walker cannot run (no silently dropped deps)"
+            (and (not (fx= (at bad-run 0) 0)) (has? (at bad-run 2) "cannot compute the AlienMoE .aln import closure")))
+    (check! (cat "`make clean` needs no alien-run: " (at clean 2)) (fx= (at clean 0) 0))
+    (verify-closure-split moe lib)
+    (verify-closure-loud-failures moe)
+    0))
+
+;; Value of the Makefile variable `var` as dumped by `make -pn <goal>` (both closures are computed at parse time).
+(def- make-db-var ((moe str) (goal str) (var str)) -> str (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 120 nil (append (list "make" "-pn" "-C" moe goal) (make-overrides)) ""))
+         (pfx (cat "\n" var " := ")) (i (string-find (at r 1) pfx 0)))
+    (check! (cat "make -pn " goal " failed or lacks " var ": " (at r 2)) (and (fx= (at r 0) 0) (fx>= i 0)))
+    (let ((st (fx+ i (len pfx)))) (sub (at r 1) st (string-find (at r 1) "\n" st)))))
+
+;; Sol M1 (split closures): lib/sh.aln and lib/str.aln are reached only by the PTX gate and the walker, so they sit in
+;; MOE_PTX_CLOSURE (ptx-check) but never in MOE_ENG_CLOSURE and never rebuild amoe_host_engine.o; the engine closure still
+;; carries the real local and lib edges.
+(def- verify-closure-split ((moe str) (lib str)) -> i64 (!io !fs-ro !exec)
+  (let ((ptx (make-db-var moe "ptx-check" "MOE_PTX_CLOSURE")) (eng (make-db-var moe "amoe_host_engine.o" "MOE_ENG_CLOSURE"))
+        (eng-in-ptx (make-db-var moe "ptx-check" "MOE_ENG_CLOSURE")))
+    (check! (cat "MOE_PTX_CLOSURE (emit_moe_ptx.aln + ptxas_check.aln) contains lib/sh.aln and lib/str.aln: " ptx)
+            (and (has? ptx "emit_moe_ptx.aln") (has? ptx (sh/path-join lib "sh.aln")) (has? ptx (sh/path-join lib "str.aln"))))
+    (check! (cat "MOE_ENG_CLOSURE walks the engine edges (local and lib): " eng)
+            (and (has? eng "amoe_launch.aln") (has? eng "zz_dep.aln") (has? eng (sh/path-join lib "ml/ptx_emit_sm80.aln"))))
+    (check! "MOE_ENG_CLOSURE never contains lib/sh.aln or lib/str.aln"
+            (and (not (has? eng (sh/path-join lib "sh.aln"))) (not (has? eng (sh/path-join lib "str.aln")))))
+    (check! "a ptx-check-only invocation skips the engine walk" (equal eng-in-ptx ""))
+    (check! "touching lib/sh.aln does NOT rebuild amoe_host_engine.o" (not (dry-run-rebuilds-p moe (list "-W" (sh/path-join lib "sh.aln")))))
+    (check! "touching lib/str.aln does NOT rebuild amoe_host_engine.o" (not (dry-run-rebuilds-p moe (list "-W" (sh/path-join lib "str.aln")))))
+    (check! "the engine stamp is published by the walk" (sh/file-p (sh/path-join moe ".moe_eng_deps.stamp")))
+    0))
+
+;; Sol M1 (loud failures): an exact leading MOE_DEPS_OK marker plus at least one path is required, so a walker that prints
+;; nothing (rc 0, empty stdout) and a shell syntax error (empty `$(shell)` output) both fail the build loudly instead of
+;; silently dropping every dependency edge.
+(def- verify-closure-loud-failures ((moe str)) -> i64 (!io !fs-ro !exec)
+  (let ((empty (sh/exec-timeout 60 nil (list "make" "-n" "-C" moe "amoe_host_engine.o" "ALIEN_RUN=/bin/true") ""))
+        (syn (sh/exec-timeout 60 nil (list "make" "-n" "-C" moe "amoe_host_engine.o" "ALIEN_RUN=/bin/true\"") ""))
+        (ptx (sh/exec-timeout 60 nil (list "make" "-n" "-C" moe "ptx-check" "ALIEN_RUN=/bin/true") "")))
+    (check! "a walker that exits 0 but prints no paths fails the engine build loudly"
+            (and (not (fx= (at empty 0) 0)) (has? (at empty 2) "cannot compute the AlienMoE .aln import closure")))
+    (check! "a shell syntax error in the walk (empty output) fails the engine build loudly"
+            (and (not (fx= (at syn 0) 0)) (has? (at syn 2) "cannot compute the AlienMoE .aln import closure")))
+    (check! "a walker that prints no paths fails ptx-check loudly"
+            (and (not (fx= (at ptx 0) 0)) (has? (at ptx 2) "cannot compute the AlienMoE .aln import closure")))
+    0))
+
+;; Writes `text` to fx/rel, creating parent directories first.
+(def- put-file! ((fx str) (rel str) (text str)) -> bool (!fs-ro !fs-rw !exec)
+  (let ((p (sh/path-join fx rel)))
+    (progn (sh/exec-timeout 15 nil (list "mkdir" "-p" (sh/dirname p)) "") (write-file p text))))
+
+;; Runs moe_deps.aln with cwd = fx (the entry directory) against lib dir `lib` for the given roots; returns (rc stdout stderr).
+(def- run-deps ((fx str) (lib str) (roots (list str))) -> any (!io !fs-ro !exec)
+  (let ((cwd (sh/cwd)))
+    (sh/exec-in-dir fx nil
+      (append (list "timeout" "-k" "2" "60" (sh/path-join cwd "build/alien-run") "--lib-dir" (sh/path-join cwd "lib")
+                    (sh/path-join cwd "ext/ml/moe/moe_deps.aln") lib)
+              roots) "")))
+
+;; Adds every string of xs to the hash set acc (O(n)).
+(def- str-set ((xs (list str)) (acc any)) -> any
+  (if (null xs) acc (str-set (cdr xs) (put acc (car xs) t))))
+
+;; True when every element of want is a member of the hash set st (one O(1) lookup each).
+(def- all-in-set-p ((want (list str)) (st any)) -> bool
+  (cond ((null want) t) ((not (has st (car want))) nil) (t (all-in-set-p (cdr want) st))))
+
+;; True when lines holds exactly the (distinct) paths in want, each once, in any order: O(n) through a hash set, so the
+;; assertion itself stays linear on the 32,000-file scaling fixtures.
+(def- same-set-p ((lines (list str)) (want (list str))) -> bool
+  (and (fx= (len lines) (len want)) (all-in-set-p want (str-set lines (map)))))
+
+;; Fixture root exercising the whole reader grammar: comment/string/escape/quote/nested decoys and real edges.
+(def- walker-root-src () -> str
+  (cat "#!/usr/bin/env alien-run\n"
+       ";; (import fake.comment) is a comment\n"
+       "(def- doc () -> str \"(import fake.string)\")\n"
+       "(def- esc () -> str \"quote \\\" then (import fake.escaped) is still inside the string\")\n"
+       "(import\n  multi.line)\n"
+       "(import   spaced  :as sp :only (a b))   ; trailing (import fake.trailing)\n"
+       "'(import fake.quoted)\n"
+       "(def- nested () -> i64 (progn (import fake.nested) 1))\n"
+       "(IMPORT Upper)\n"
+       "(module inl (export q))\n"
+       "(module top\n  (import inl)\n  (import\n    in.module)\n  (def- g () -> str \"(import fake.in.module)\"))\n"))
+
+;; (b): comments, strings with escapes, quoted and nested forms are ignored; every real (multiline, spaced, case-folded,
+;; module-body, lib) edge is found; inline-module imports stay in the file.
+(def- check-walker-grammar ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((_a (put-file! fx "root.aln" (walker-root-src)))
+         (_b (put-file! fx "multi/line.aln" "(module multi.line)\n"))
+         (_c (put-file! fx "spaced.aln" "(module spaced)\n"))
+         (_d (put-file! fx "upper.aln" "(module upper)\n"))
+         (_e (put-file! fx "in/module.aln" "(module in.module\n  (import\n    libonly))\n"))
+         (_f (put-file! fx "libfx/libonly.aln" "(module libonly)\n"))
+         (r (run-deps fx "libfx" (list "root.aln")))
+         (lines (sx/split-lines (at r 1))))
+    (check! (cat "moe_deps.aln fixture run failed: " (at r 2)) (fx= (at r 0) 0))
+    (check! (cat "walker finds exactly the real edges and ignores comment/string/quote/nested decoys, got: " (at r 1))
+            (same-set-p lines (list "root.aln" "multi/line.aln" "spaced.aln" "upper.aln" "in/module.aln" "libfx/libonly.aln")))
+    (check! "no `fake` module is ever reported" (not (has? (at r 1) "fake")))
+    0))
+
+;; Fixture file text for a failing walk: writes it and asserts rc != 0, empty stdout, and a diagnostic naming the file.
+(def- check-walker-fails ((fx str) (nm str) (text str) (why str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((_w (put-file! fx nm text)) (r (run-deps fx "libfx" (list nm))))
+    (check! (cat "walker must fail closed on " why) (not (fx= (at r 0) 0)))
+    (check! (cat "walker prints nothing on stdout when failing (" why ")") (equal (at r 1) ""))
+    (check! (cat "walker diagnostic names " nm " (" why "): " (at r 2)) (has? (at r 2) nm))
+    0))
+
+;; Fail-closed paths: unresolvable module, non-symbol module (`(import (a b))`), invalid/traversal name, unbalanced input, missing root.
+(def- check-walker-failures ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let ((_a (check-walker-fails fx "bad_missing.aln" "(import nope.mod)\n" "an unresolvable module"))
+        (_b (check-walker-fails fx "bad_list.aln" "(import (foo bar))\n" "a list module spec"))
+        (_c (check-walker-fails fx "bad_name.aln" "(import ..x)\n" "a traversal-looking module name"))
+        (_d (check-walker-fails fx "bad_parse.aln" "(import foo\n" "an unbalanced form"))
+        (r (run-deps fx "libfx" (list "no_such_root.aln"))))
+    (check! "walker fails closed on a missing root" (not (fx= (at r 0) 0)))
+    0))
+
+;; Writes the files chain_i.aln .. chain_n.aln into the existing dir fx; file i imports chain_(i+1) (and chain_(i+2) when fan
+;; is 2) with multiline forms.
+(def- write-chain ((fx str) (i i64) (n i64) (fan i64)) -> i64 (!fs-ro !fs-rw !exec)
+  (if (fx> i n) 0
+    (let* ((imp (lambda ((k i64)) (if (fx<= k n) (cat "  (import\n    chain_" (str k) ")\n") "")))
+           (_w (write-file (sh/path-join fx (cat "chain_" (str i) ".aln"))
+                 (cat "(module chain_" (str i) "\n" (imp (fx+ i 1)) (if (fx= fan 2) (imp (fx+ i 2)) "") "  (export x))\n"))))
+      (write-chain fx (fx+ i 1) n fan))))
+
+;; Returns the names "chain_i.aln" .. "chain_n.aln" in order (acc collects them reversed), for set comparison with walker output.
+(def- chain-names ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx> i n) (reverse acc) (chain-names (fx+ i 1) n (cons (cat "chain_" (str i) ".aln") acc))))
+
+;; Stages base/<tag>_<n>: n files chain_0..chain_<n-1> (fan 1 = chain, fan 2 = fan-in ladder with 2n edges) plus chain_root.aln
+;; importing chain_0, all with multiline import forms; returns the directory.
+(def- stage-graph ((base str) (tag str) (n i64) (fan i64)) -> str (!io !fs-ro !fs-rw !exec)
+  (let* ((fx (sh/path-join base (cat tag "_" (str n))))
+         (_m (sh/exec-timeout 30 nil (list "mkdir" "-p" fx) ""))
+         (_c (write-chain fx 0 (fx- n 1) fan))
+         (_r (write-file (sh/path-join fx "chain_root.aln") "(import chain_0)\n")))
+    fx))
+
+;; One untimed walk of a staged n-file graph: every file is reported exactly once (root first; a chain also ends at its deepest file).
+(def- check-graph-output ((fx str) (n i64) (fan i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (run-deps fx "libfx" (list "chain_root.aln"))) (lines (sx/split-lines (at r 1))))
+    (check! (cat (str n) "-file graph walk failed: " (at r 2)) (fx= (at r 0) 0))
+    (check! (cat (str n) "-file graph lists root + " (str n) " files once each, got " (str (len lines))) (fx= (len lines) (fx+ n 1)))
+    (check! (cat (str n) "-file graph reports exactly root + chain_0 .. chain_" (str (fx- n 1)))
+            (same-set-p lines (cons "chain_root.aln" (chain-names 0 (fx- n 1) nil))))
+    (check! "the walk starts at the root and, for a chain, ends at the deepest file"
+            (and (equal (at lines 0) "chain_root.aln")
+                 (or (fx= fan 2) (equal (at lines n) (cat "chain_" (str (fx- n 1)) ".aln")))))
+    0))
+
+;; Inserts x into the ascending list xs.
+(def- ins-asc ((x i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (ins-asc x (cdr xs))))))
+
+;; Sorts a handful of timing samples ascending by insertion.
+(def- sort-asc ((xs (list i64))) -> (list i64) (if (null xs) nil (ins-asc (car xs) (sort-asc (cdr xs)))))
+
+;; Wall-clock microseconds of one moe_deps.aln run; fails unless it exits 0 and prints want-lines lines (checked after the timer stops).
+(def- timed-walk-us ((fx str) (lib str) (roots (list str)) (want-lines i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((t0 (sys-time-ns)) (r (run-deps fx lib roots)) (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+    (check! (cat "timed walk failed or listed the wrong number of paths: " (at r 2))
+            (and (fx= (at r 0) 0) (fx= (len (sx/split-lines (at r 1))) want-lines)))
+    us))
+
+;; Median wall-clock microseconds of k (odd) timed walks; acc collects the samples.
+(def- median-walk-us ((fx str) (lib str) (roots (list str)) (want-lines i64) (k i64) (acc (list i64))) -> i64 (!io !fs-ro !exec)
+  (if (fx<= k 0)
+    (at (sort-asc acc) (fx/ (len acc) 2))
+    (median-walk-us fx lib roots want-lines (fx- k 1) (cons (timed-walk-us fx lib roots want-lines) acc))))
+
+;; Asserts linear growth from warm medians: the marginal cost (median minus the fixed process startup base-us) of the big input
+;; must stay below slack * size-ratio times that of the small input (linear work scales by about size-ratio, a quadratic walk
+;; by about size-ratio squared), and the big run must also finish under the ceil-us hang guard.
+(def- check-scaling! ((what str) (small-us i64) (big-us i64) (base-us i64) (size-ratio i64) (slack i64) (ceil-us i64)) -> i64 !io
+  (let* ((ms (let ((d (fx- small-us base-us))) (if (fx> d 1000) d 1000))) (mb (fx- big-us base-us)))
+    (check! (cat what ": marginal cost grew " (str mb) " us vs " (str ms) " us for " (str size-ratio)
+                 "x the input (limit " (str (fx* (fx* slack size-ratio) ms)) " us): super-linear")
+            (fx< mb (fx* (fx* slack size-ratio) ms)))
+    (check! (cat what ": the big run took " (str big-us) " us (hang guard " (str ceil-us) " us)") (fx< big-us ceil-us))
+    0))
+
+;; Sol M2: walks n-small and n-big file graphs (fan 1 = multiline chain, fan 2 = fan-in ladder with duplicate edges). Each is
+;; checked for exact output once, then timed over 3 warm runs against a 2-file baseline. An 8x larger graph must cost at most
+;; ~16x the marginal time: linear work measures about 8x, while one extra scan of the growing discovered-path list per popped
+;; file (the O(V^2) mutant) measures about 30x, so an absolute ceiling alone could not catch it.
+(def- check-linear-n ((base str) (n-small i64) (n-big i64) (fan i64)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((tag (if (fx= fan 2) "ladder" "chain"))
+         (d0 (stage-graph base tag 1 fan)) (ds (stage-graph base tag n-small fan)) (db (stage-graph base tag n-big fan))
+         (_cs (check-graph-output ds n-small fan)) (_cb (check-graph-output db n-big fan))
+         (us0 (median-walk-us d0 "libfx" (list "chain_root.aln") 2 3 nil))
+         (uss (median-walk-us ds "libfx" (list "chain_root.aln") (fx+ n-small 1) 3 nil))
+         (usb (median-walk-us db "libfx" (list "chain_root.aln") (fx+ n-big 1) 3 nil)))
+    (check-scaling! (cat tag " walk " (str n-small) " -> " (str n-big) " files") uss usb us0 (fx/ n-big n-small) 2 15000000)))
+
+;; (c): 4,000- vs 32,000-file multiline import chains and fan-in ladders (O(V + E)): every file once, linear scaling.
+(def- check-walker-linear ((base str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (progn (check-linear-n base 4000 32000 1) (check-linear-n base 4000 32000 2) 0))
+
+;; Sol M3: `trim-slashes` scans trailing `/` bytes of --lib-dir once and slices once. With 32,768 vs 65,536 trailing slashes the
+;; graph is unchanged, the marginal cost over the zero-slash run stays tiny (the old per-slash prefix copy measured ~15 ms and
+;; ~85 ms, about 5.5x for 2x the slashes) and doubling the slashes at most doubles it (plus a 10 ms noise allowance).
+(def- check-trim-slashes-linear ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((_a (put-file! fx "root.aln" "(import libmod)\n")) (_b (put-file! fx "libfx/libmod.aln" "(module libmod)\n"))
+         (lib32 (cat "libfx" (sx/repeat "/" 32768))) (lib64 (cat "libfx" (sx/repeat "/" 65536)))
+         (want (list "root.aln" "libfx/libmod.aln")) (roots (list "root.aln"))
+         (r (run-deps fx lib64 roots))
+         (t0 (median-walk-us fx "libfx" roots 2 5 nil)) (t32 (median-walk-us fx lib32 roots 2 5 nil))
+         (t64 (median-walk-us fx lib64 roots 2 5 nil))
+         (m32 (let ((d (fx- t32 t0))) (if (fx> d 0) d 0))) (m64 (fx- t64 t0)))
+    (check! (cat "65,536 trailing slashes on --lib-dir walk to the same graph, got: " (at r 1) (at r 2))
+            (and (fx= (at r 0) 0) (equal (sx/split-lines (at r 1)) want)))
+    (check! (cat "trim-slashes is linear: 65,536 slashes cost " (str m64) " us over baseline, 32,768 cost " (str m32) " us")
+            (and (fx< m64 30000) (fx<= m64 (fx+ (fx* 2 m32) 10000))))
+    0))
+
+;; Runs `alien --check-only --file root` with cwd = d against `--lib-dir libfx`: the compiler's own verdict on the same fixture.
+(def- alien-check ((d str) (root str)) -> any (!io !fs-ro !exec)
+  (sh/exec-in-dir d nil (list (sh/path-join (sh/cwd) "build/alien") "--lib-dir" "libfx" "--check-only" "--file" root) ""))
+
+;; Runs argv with cwd = d and fails closed unless it exits 0 (fixture setup such as `ln -s`).
+(def- run-in ((d str) (argv (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-in-dir d nil argv "")))
+    (check! (cat "fixture setup " (car argv) " failed: " (at r 2)) (fx= (at r 0) 0))))
+
+;; True when s is exactly one `moe_deps:` diagnostic line (no backtrace, no continuation lines).
+(def- one-diag-p ((s str)) -> bool
+  (and (sx/starts-with s "moe_deps: ") (fx= (count-sub s "\n" 0 0) 1) (not (has? s "Backtrace"))))
+
+;; Stages fixture dir fx/name holding root.aln = the import form imp plus a main, and an empty libfx; returns the dir.
+(def- stage-case ((fx str) (name str) (imp str)) -> str (!io !fs-ro !fs-rw !exec)
+  (let ((d (sh/path-join fx name)))
+    (progn
+      (put-file! d "root.aln" (cat imp "\n(def xa-cli-main () -> i64 0)\n"))
+      (sh/exec-timeout 15 nil (list "mkdir" "-p" (sh/path-join d "libfx")) "")
+      d)))
+
+;; Writes the valid fixture module nm (exports zz-id) to d/rel.
+(def- put-mod! ((d str) (rel str) (nm str)) -> bool (!fs-ro !fs-rw !exec) (put-file! d rel (fixture-module-src nm)))
+
+;; Asserts moe_deps.aln rejects root (rc != 0, empty stdout, ONE `moe_deps:` line) AND `alien --check-only` rejects it too.
+(def- check-both-reject ((d str) (root str) (why str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (run-deps d "libfx" (list root))) (a (alien-check d root)))
+    (check! (cat "moe_deps.aln must fail closed on " why) (not (fx= (at r 0) 0)))
+    (check! (cat "moe_deps.aln prints nothing on stdout for " why ", got: " (at r 1)) (equal (at r 1) ""))
+    (check! (cat "moe_deps.aln diagnostic for " why " is one clean `moe_deps: <path>: ...` line: " (at r 2)) (one-diag-p (at r 2)))
+    (check! (cat "alien --check-only must also reject " why) (not (fx= (at a 0) 0)))
+    0))
+
+;; Asserts moe_deps.aln lists exactly want (in order) for root AND `alien --check-only` accepts the same fixture.
+(def- check-both-accept ((d str) (root str) (want (list str)) (why str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (run-deps d "libfx" (list root))) (a (alien-check d root)))
+    (check! (cat "moe_deps.aln must accept " why ": " (at r 2)) (fx= (at r 0) 0))
+    (check! (cat "moe_deps.aln lists exactly the expected files for " why ", got: " (at r 1)) (equal (sx/split-lines (at r 1)) want))
+    (check! (cat "alien --check-only must accept " why ": " (at a 1) (at a 2)) (fx= (at a 0) 0))
+    0))
+
+;; Sol M2: module resolution matches the loader segment by segment: symlinked module files and symlinked dotted-path
+;; directories, a dangling local symlink or a local DIRECTORY named dep.aln shadowing a valid lib module, and a symlinked lib
+;; module all fail closed (never falling through to lib); an ABSENT local candidate (or a non-directory intermediate segment)
+;; falls through to lib; and a regular local file shadows lib.
+(def- check-walker-loader-parity ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((c1 (stage-case fx "sym_file" "(import dep :as d)"))
+         (_1 (progn (put-mod! c1 "real_dep.aln" "dep") (put-mod! c1 "libfx/dep.aln" "dep")
+                    (run-in c1 (list "ln" "-s" "real_dep.aln" "dep.aln"))))
+         (c2 (stage-case fx "sym_dir" "(import a.b :as ab)"))
+         (_2 (progn (put-mod! c2 "realdir/b.aln" "a.b") (put-mod! c2 "libfx/a/b.aln" "a.b")
+                    (run-in c2 (list "ln" "-s" "realdir" "a"))))
+         (c3 (stage-case fx "dangling" "(import dep :as d)"))
+         (_3 (progn (put-mod! c3 "libfx/dep.aln" "dep") (run-in c3 (list "ln" "-s" "nowhere.aln" "dep.aln"))))
+         (c4 (stage-case fx "dir_named" "(import dep :as d)"))
+         (_4 (progn (put-mod! c4 "libfx/dep.aln" "dep") (run-in c4 (list "mkdir" "dep.aln"))))
+         (c5 (stage-case fx "sym_lib" "(import dep :as d)"))
+         (_5 (progn (put-mod! c5 "libfx/real_dep.aln" "dep") (run-in c5 (list "ln" "-s" "real_dep.aln" "libfx/dep.aln"))))
+         (c6 (stage-case fx "absent" "(import dep :as d)"))
+         (_6 (put-mod! c6 "libfx/dep.aln" "dep"))
+         (c7 (stage-case fx "shadow" "(import dep :as d)"))
+         (_7 (progn (put-mod! c7 "dep.aln" "dep") (put-mod! c7 "libfx/dep.aln" "dep")))
+         (c8 (stage-case fx "not_dir" "(import a.b :as ab)"))
+         (_8 (progn (put-file! c8 "a" "plain file, not a directory\n") (put-mod! c8 "libfx/a/b.aln" "a.b"))))
+    (check-both-reject c1 "root.aln" "a symlinked module file (even with a valid lib module of the same name)")
+    (check-both-reject c2 "root.aln" "a symlinked intermediate directory in a dotted module path")
+    (check-both-reject c3 "root.aln" "a dangling local symlink shadowing a lib module (no fall-through to lib)")
+    (check-both-reject c4 "root.aln" "a local directory named dep.aln shadowing a lib module")
+    (check-both-reject c5 "root.aln" "a symlinked module file under --lib-dir")
+    (check-both-accept c6 "root.aln" (list "root.aln" "libfx/dep.aln") "an absent local module falling back to lib")
+    (check-both-accept c7 "root.aln" (list "root.aln" "dep.aln") "a regular local module shadowing lib")
+    (check-both-accept c8 "root.aln" (list "root.aln" "libfx/a/b.aln") "a non-directory intermediate segment falling back to lib")
+    (check-walker-eacces fx)
+    (check-walker-eloop fx)))
+
+;; An unsearchable local directory makes lstat of acc/b.aln fail with EACCES even though a VALID lib fallback libfx/acc/b.aln
+;; exists: moe_deps.aln fails closed with one clean line (skipped when running as root, which bypasses permission checks).
+;; This is a deliberate, documented difference: `alien --check-only` maps the failed lstat to "absent" and falls through to
+;; the lib module (asserted here so a compiler change is noticed), whereas a build rule must never record a dependency list
+;; for a module it could not examine. The mode is restored before any assertion.
+(def- check-walker-eacces ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((c (stage-case fx "eacces" "(import acc.b :as ab)"))
+         (uid (sx/trim (at (sh/exec-timeout 15 nil (list "id" "-u") "") 1))))
+    (if (equal uid "0") 0
+      (let* ((_1 (put-mod! c "acc/b.aln" "acc.b")) (_1b (put-mod! c "libfx/acc/b.aln" "acc.b"))
+             (_2 (run-in c (list "chmod" "000" "acc")))
+             (r (run-deps c "libfx" (list "root.aln"))) (a (alien-check c "root.aln"))
+             (_3 (run-in c (list "chmod" "755" "acc"))))
+        (check! "moe_deps.aln fails closed when lstat hits EACCES, even with a valid lib fallback" (not (fx= (at r 0) 0)))
+        (check! (cat "EACCES failure prints nothing on stdout and one clean diagnostic line: " (at r 1) (at r 2))
+                (and (equal (at r 1) "") (one-diag-p (at r 2))))
+        (check! (cat "documented difference: alien --check-only falls through to the lib module after a failed lstat: " (at a 1) (at a 2))
+                (fx= (at a 0) 0))
+        0))))
+
+;; A real ELOOP: --lib-dir `a` is a symlink cycle (a -> b, b -> a), so after the absent local candidate falls through to lib,
+;; lstat of a/dep.aln fails with ELOOP. moe_deps.aln fails closed (empty stdout, ONE `moe_deps:` line) and never treats it as absent.
+(def- check-walker-eloop ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((c (stage-case fx "eloop" "(import dep :as d)"))
+         (_1 (run-in c (list "ln" "-s" "b" "a"))) (_2 (run-in c (list "ln" "-s" "a" "b")))
+         (pre (sh/exec-in-dir c nil (list "env" "LC_ALL=C" "ls" "a/dep.aln") ""))
+         (r (run-deps c "a" (list "root.aln"))))
+    (check! (cat "fixture precondition: a/dep.aln really fails with ELOOP, got: " (at pre 2))
+            (and (not (fx= (at pre 0) 0)) (has? (at pre 2) "Too many levels of symbolic links")))
+    (check! "moe_deps.aln fails closed on an ELOOP lstat" (not (fx= (at r 0) 0)))
+    (check! (cat "ELOOP failure prints nothing on stdout and one clean `moe_deps:` line: " (at r 1) (at r 2))
+            (and (equal (at r 1) "") (one-diag-p (at r 2)) (has? (at r 2) "cannot lstat")))
+    0))
+
+;; The import-syntax cases (text, why): each is validated BEFORE inline-module names are filtered and must fail closed.
+(def- bad-import-cases () -> (list (pair str str))
+  (list (cons "(import dep :as)" "a missing :as value")
+        (cons "(import dep :as :kw)" "a keyword :as value")
+        (cons "(import dep :as (x))" "a list :as value")
+        (cons "(import dep :as a :as b)" "a duplicate :as option")
+        (cons "(import dep :only zz-id)" "a non-list :only value")
+        (cons "(import dep :only (zz-id . x))" "a dotted :only list")
+        (cons "(import dep :only (a/b))" "a slashed :only symbol")
+        (cons "(import dep :only (zz-id) :only (zz-id))" "a duplicate :only option")
+        (cons "(import dep :bogus x)" "an unknown option")
+        (cons "(import dep . x)" "an improper import list")
+        (cons "(module foo (import foo) (def x () -> i64 1))" "an inline self-import")
+        (cons "(module foo (def x () -> i64 1))\n(module bar (import foo :bogus x))" "a bad option on an inline-module import")))
+
+;; Runs check-both-reject over every bad import form i (numbered from k) in cases, each in its own root file.
+(def- check-bad-imports ((d str) (cases (list (pair str str))) (k i64)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (if (null cases) 0
+    (let* ((nm (cat "bad_imp_" (str k) ".aln"))
+           (_w (put-file! d nm (cat (car (car cases)) "\n(def xa-cli-main () -> i64 0)\n"))))
+      (check-both-reject d nm (cdr (car cases)))
+      (check-bad-imports d (cdr cases) (fx+ k 1)))))
+
+;; Sol L3: the full `(import mod [:as alias] [:only (sym ...)])` grammar is enforced like the compiler does, including on
+;; imports of modules declared inline, and a fully valid import passes both tools.
+(def- check-walker-import-syntax ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((d (stage-case fx "syntax" "(import dep :as d :only (zz-id))")) (_m (put-mod! d "libfx/dep.aln" "dep")))
+    (check-both-accept d "root.aln" (list "root.aln" "libfx/dep.aln") "a valid (import dep :as d :only (zz-id))")
+    (check-bad-imports d (bad-import-cases) 1)))
+
+;; Paths Make would split or expand (whitespace, newline, tab, `$`, `:`) are rejected up front with ONE diagnostic line and
+;; nothing on stdout, for roots and for --lib-dir, even though the files themselves exist.
+(def- check-walker-unsafe-paths ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let ((names (list "has space.aln" "new\nline.aln" "tab\tx.aln" "dollar$x.aln" "colon:x.aln")))
+    (progn
+      (put-file! fx "ok_root.aln" "(module ok_root)\n")
+      (check-unsafe-roots fx names)
+      (let ((r (run-deps fx "lib fx" (list "ok_root.aln"))))
+        (check! "moe_deps.aln rejects a --lib-dir containing whitespace" (not (fx= (at r 0) 0)))
+        (check! (cat "unsafe --lib-dir: empty stdout and one clean line: " (at r 1) (at r 2)) (and (equal (at r 1) "") (one-diag-p (at r 2)))))
+      0)))
+
+;; Writes each name under fx and asserts moe_deps.aln refuses it as a root cleanly.
+(def- check-unsafe-roots ((fx str) (names (list str))) -> i64 (!io !fs-ro !fs-rw !exec)
+  (if (null names) 0
+    (let* ((_w (put-file! fx (car names) "(module unsafe_root)\n")) (r (run-deps fx "libfx" (list (car names)))))
+      (check! (cat "moe_deps.aln rejects the Make-unsafe root " (car names)) (not (fx= (at r 0) 0)))
+      (check! (cat "unsafe root: empty stdout and ONE clean diagnostic line: " (at r 1) (at r 2)) (and (equal (at r 1) "") (one-diag-p (at r 2))))
+      (check-unsafe-roots fx (cdr names)))))
+
+;; Unit-tests moe_deps.aln itself in a throwaway fixture tree: grammar (b), fail-closed paths, and linear time (c).
+(def- check-walker ((dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let ((fx (sh/path-join dir "deps_fx")))
+    (progn (check-walker-grammar fx) (check-walker-failures fx) (check-walker-unsafe-paths fx)
+           (check-walker-loader-parity (sh/path-join dir "deps_loader")) (check-walker-import-syntax (sh/path-join dir "deps_syntax"))
+           (check-walker-linear (sh/path-join dir "deps_chain")) (check-trim-slashes-linear (sh/path-join dir "deps_trim")) 0)))
+
+;; Fixture engine whose only dependency is the module zz_val, exported through a real C-ABI symbol.
+(def- stamp-engine-src () -> str
+  (cat "(module amoe_host_engine\n  (import zz_val :as zv)\n\n  ;; Returns the imported constant to C.\n"
+       "  (def- probe () -> i64 (zv/zz-val))\n\n  (export-c \"amoe_fx_value\" probe () -> i32))\n"))
+
+;; Fixture module zz_val returning v (11 for the local override, 22 for the older lib copy).
+(def- stamp-val-src ((v i64)) -> str
+  (cat "(module zz_val\n  (export zz-val)\n\n  ;; Returns " (str v) ".\n  (def zz-val () -> i64 " (str v) "))\n"))
+
+;; Runs the shipped Makefile copy in fx against the fixture lib dir lib with the flags/goals in pre ahead of the goal
+;; amoe_host_engine.o (for example "-n" or "-j1" "clean"); returns the exec result.
+(def- stamp-make-with ((fx str) (lib str) (pre (list str))) -> any (!io !fs-ro !exec)
+  (let ((cwd (sh/cwd)))
+    (sh/exec-timeout 120 nil
+      (append (list "make" "-C" fx) pre
+              (list "amoe_host_engine.o" (cat "ALIEN=" (sh/path-join cwd "build/alien"))
+                    (cat "ALIEN_RUN=" (sh/path-join cwd "build/alien-run")) (cat "ALIEN_LIB_DIR=" lib)
+                    "MOE_ENG_SRCS=amoe_host_engine.aln" "MOE_PTX_SRCS=" "CUDA_LIBS=")) "")))
+
+;; Runs the shipped Makefile copy in fx for amoe_host_engine.o against the fixture lib dir lib; returns the exec result.
+(def- stamp-make ((fx str) (lib str)) -> any (!io !fs-ro !exec) (stamp-make-with fx lib nil))
+
+;; Links the C probe against the fixture engine object and returns what amoe_fx_value() printed.
+(def- stamp-probe ((fx str) (cc str)) -> str (!io !fs-ro !fs-rw !exec)
+  (let* ((bin (sh/path-join fx "fx_probe"))
+         (lk (sh/exec-timeout 60 nil (list cc (sh/path-join fx "main.c") (sh/path-join fx "amoe_host_engine.o") "-o" bin "-lpthread" "-ldl" "-lm") ""))
+         (run (sh/exec-timeout 30 nil (list bin) "")))
+    (check! (cat "link the fixture engine object: " (at lk 2)) (fx= (at lk 0) 0))
+    (sx/trim (at run 1))))
+
+;; Sets the mtime of every path in ps to year 2001, far older than any build product.
+(def- backdate! ((ps (list str))) -> i64 (!io !fs-ro !exec)
+  (check! "backdate fixture inputs" (fx= (at (sh/exec-timeout 30 nil (append (list "touch" "-t" "200101010000") ps) "") 0) 0)))
+
+;; Sol M1 end to end: the shipped Makefile builds a REAL C-ABI engine object whose local module zz_val returns 11 while an
+;; older lib copy returns 22 (the lib dir name embeds MOE_DEPS_FAILED, which must never trigger a false failure). After
+;; deleting the local override, resolution falls back to the lib file: no remaining prerequisite is newer than the object,
+;; so only the content-stable .moe_eng_deps.stamp forces the rebuild, and the object then returns 22. Unchanged builds are
+;; no-ops and never touch the stamp's mtime; `make clean` removes it without alien-run.
+(def- verify-stamp-rebuild ((dir str) (cc str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((fx (sh/path-join dir "stamp_fx")) (lib (sh/path-join fx "lib_MOE_DEPS_FAILED"))
+         (stamp (sh/path-join fx ".moe_eng_deps.stamp")) (cwd (sh/cwd))
+         (_m (put-file! fx "lib_MOE_DEPS_FAILED/zz_val.aln" (stamp-val-src 22)))
+         (_c (check! "stage the stamp fixture"
+               (and (fx= (at (sh/exec-timeout 30 nil (list "cp" (sh/path-join cwd "ext/ml/moe/Makefile") (sh/path-join cwd "ext/ml/moe/moe_deps.aln")
+                                                           (sh/path-join cwd "ext/ml/moe/amoe_exports.map") fx) "") 0) 0)
+                    (fx= (at (sh/exec-timeout 30 nil (list "cp" (sh/path-join cwd "lib/sh.aln") (sh/path-join cwd "lib/str.aln") lib) "") 0) 0))))
+         (_w (progn (write-file (sh/path-join fx "amoe_host_engine.aln") (stamp-engine-src))
+                    (write-file (sh/path-join fx "zz_val.aln") (stamp-val-src 11))
+                    (write-file (sh/path-join fx "main.c")
+                      "#include <stdint.h>\n#include <stdio.h>\nint32_t amoe_fx_value(void);\nint main(void) { printf(\"%d\\n\", (int)amoe_fx_value()); return 0; }\n")))
+         (b1 (stamp-make fx lib)) (v1 (stamp-probe fx cc))
+         (_o (backdate! (list (sh/path-join fx "Makefile") (sh/path-join fx "moe_deps.aln") (sh/path-join fx "amoe_exports.map")
+                              (sh/path-join fx "amoe_host_engine.aln") (sh/path-join fx "zz_val.aln") (sh/path-join lib "zz_val.aln")
+                              (sh/path-join lib "sh.aln") (sh/path-join lib "str.aln") stamp)))
+         (b2 (stamp-make fx lib)) (m2 (nth 1 (sys-stat stamp)))
+         (_d (sys-unlink (sh/path-join fx "zz_val.aln")))
+         (b3 (stamp-make fx lib)) (v3 (stamp-probe fx cc)) (m3 (nth 1 (sys-stat stamp)))
+         (b4 (stamp-make fx lib))
+         (cl (sh/exec-timeout 60 nil (list "make" "-C" fx "clean" "ALIEN_RUN=/nonexistent/alien-run") "")))
+    (check! (cat "first build of the stamp fixture failed (a MOE_DEPS_FAILED path must not false-fail): " (at b1 1) (at b1 2))
+            (and (fx= (at b1 0) 0) (has? (at b1 1) "--out-obj")))
+    (check! (cat "fixture engine built against the LOCAL module returns 11, got " v1) (equal v1 "11"))
+    (check! (cat "an unchanged second make is a no-op: " (at b2 1) (at b2 2)) (and (fx= (at b2 0) 0) (not (has? (at b2 1) "--out-obj"))))
+    (check! "an unchanged build never touches .moe_eng_deps.stamp (mtime stays in 2001)" (fx< m2 1000000000))
+    (check! (cat "deleting the local override (resolution falls back to an older lib file) REBUILDS amoe_host_engine.o: " (at b3 1) (at b3 2))
+            (and (fx= (at b3 0) 0) (has? (at b3 1) "--out-obj")))
+    (check! (cat "the rebuilt engine object now returns the lib module's 22, got " v3) (equal v3 "22"))
+    (check! "the stamp is rewritten when the resolved path list changes" (fx> m3 1000000000))
+    (check! (cat "after the fallback rebuild, a further make is a no-op again: " (at b4 1) (at b4 2))
+            (and (fx= (at b4 0) 0) (not (has? (at b4 1) "--out-obj"))))
+    (check! (cat "make clean works without alien-run: " (at cl 2)) (fx= (at cl 0) 0))
+    (check! "make clean removes .moe_eng_deps.stamp" (not (sh/exists-p stamp)))
+    (verify-stamp-dry-run fx lib cc)))
+
+;; True when the directory listing of fx shows the stamp or one of its mktemp files (`.moe_eng_deps.stamp.XXXXXX`).
+(def- stamp-listed-p ((fx str)) -> bool (!io !fs-ro !exec)
+  (has? (at (sh/exec-timeout 15 nil (list "ls" "-A" fx) "") 1) "moe_eng_deps.stamp"))
+
+;; True when the directory listing of fx shows a stamp temp file (`.moe_eng_deps.stamp.XXXXXX`).
+(def- stamp-temp-listed-p ((fx str)) -> bool (!io !fs-ro !exec)
+  (has? (at (sh/exec-timeout 15 nil (list "ls" "-A" fx) "") 1) "moe_eng_deps.stamp."))
+
+;; Sol M1 (clean + dry run): the stamp fixture right after `make clean` (the lib fallback is the only zz_val left).
+;; `make -n` must not create the stamp or any temp file; `make -j1 clean amoe_host_engine.o` in ONE invocation must succeed,
+;; recreate the stamp and rebuild the object (the parse-time publish is deleted by clean, so the stamp has its own recipe);
+;; `make -n` on a fresh stamp touches nothing and plans no rebuild; on a stale stamp it PLANS the rebuild yet leaves the stamp
+;; bytes and mtime alone, `make -q` agrees (exit 1), and a real make then repairs it.
+(def- verify-stamp-dry-run ((fx str) (lib str) (cc str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((stamp (sh/path-join fx ".moe_eng_deps.stamp"))
+         (n0 (stamp-make-with fx lib (list "-n"))) (listed0 (stamp-listed-p fx))
+         (ca (stamp-make-with fx lib (list "-j1" "clean")))
+         (_ck (check! (cat "`make -j1 clean amoe_host_engine.o` in one invocation succeeds: " (at ca 1) (at ca 2))
+                      (and (fx= (at ca 0) 0) (has? (at ca 1) "--out-obj"))))
+         (v-ca (stamp-probe fx cc))
+         (_o (backdate! (list stamp)))
+         (n1 (stamp-make-with fx lib (list "-n"))) (m1 (nth 1 (sys-stat stamp))) (tmp1 (stamp-temp-listed-p fx))
+         (_w (progn (write-file stamp "stale_module.aln\n") (backdate! (list stamp))))
+         (n2 (stamp-make-with fx lib (list "-n"))) (q2 (stamp-make-with fx lib (list "-q")))
+         (m2 (nth 1 (sys-stat stamp))) (body2 (read-file stamp)) (tmp2 (stamp-temp-listed-p fx))
+         (fix (stamp-make fx lib)) (q3 (stamp-make-with fx lib (list "-q"))))
+    (check! (cat "make -n after clean plans the build: " (at n0 2)) (and (fx= (at n0 0) 0) (has? (at n0 1) "--out-obj")))
+    (check! "make -n after clean does NOT create .moe_eng_deps.stamp or any temp file" (not listed0))
+    (check! "that single clean + build recreated .moe_eng_deps.stamp" (sh/file-p stamp))
+    (check! (cat "the object built after clean returns the lib module's 22, got " v-ca) (equal v-ca "22"))
+    (check! (cat "make -n on an up-to-date tree plans no rebuild: " (at n1 1)) (and (fx= (at n1 0) 0) (not (has? (at n1 1) "--out-obj"))))
+    (check! "make -n leaves an existing stamp's mtime alone and creates no temp file" (and (fx< m1 1000000000) (not tmp1)))
+    (check! (cat "make -n with a stale stamp plans the engine rebuild: " (at n2 2)) (and (fx= (at n2 0) 0) (has? (at n2 1) "--out-obj")))
+    (check! "make -q reports a stale stamp as out of date (exit 1)" (fx= (at q2 0) 1))
+    (check! "make -n / make -q never rewrite a stale stamp (bytes and mtime untouched, no temp file)"
+            (and (equal body2 "stale_module.aln\n") (fx< m2 1000000000) (not tmp2)))
+    (check! (cat "a real make repairs the stale stamp and rebuilds: " (at fix 2))
+            (and (fx= (at fix 0) 0) (has? (at fix 1) "--out-obj") (not (equal (read-file stamp) "stale_module.aln\n"))))
+    (check! "make -q is clean again after the repair" (fx= (at q3 0) 0))
+    0))
+
+;; Builds a private copy of ext/ml/moe so the REAL Makefile runs without touching the checked-out tree.
+(def- stage-makefile-tree ((dir str)) -> str (!io !fs-ro !fs-rw !exec)
+  (let* ((moe (sh/path-join dir "mk/ext/ml/moe"))
+         (r0 (sh/exec-timeout 30 nil (list "mkdir" "-p" moe) ""))
+         (r1 (sh/exec-timeout 30 nil (list "sh" "-c" (cat "cp ext/ml/moe/*.aln ext/ml/moe/*.h ext/ml/moe/*.map ext/ml/moe/Makefile '" moe "/'")) "")))
+    (check! "stage Makefile tree" (and (fx= (at r0 0) 0) (fx= (at r1 0) 0)))
+    (inject-multiline-fixtures moe)
+    (check-fixture-syntax moe)
+    moe))
+
+;; "path mtime ctime" lines (nanoseconds, GNU stat) for ps: a rewrite, rename, or chmod of an unchanged file, or a temp file created
+;; and removed inside a watched directory, changes at least one of these numbers.
+(def- stat-mc ((ps (list str))) -> str (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 15 nil (append (list "stat" "-c" "%n %.9Y %.9Z") ps) "")))
+    (progn (check! (cat "stat failed: " (at r 2)) (fx= (at r 0) 0)) (at r 1))))
+
+;; Names in directory d (`ls -A`, dotfiles included), as one string.
+(def- ls-a ((d str)) -> str (!io !fs-ro !exec) (at (sh/exec-timeout 15 nil (list "ls" "-A" d) "") 1))
+
+;; Creates directory d (and parents) and returns d.
+(def- mk-dir! ((d str)) -> str (!io !fs-ro !exec)
+  (progn (check! (cat "mkdir " d) (fx= (at (sh/exec-timeout 15 nil (list "mkdir" "-p" d) "") 0) 0)) d))
+
+;; Sol M1 on the staged real tree: `make -j1 clean all` in ONE invocation exits 0 and recreates .moe_eng_deps.stamp (the parse-time
+;; publish is deleted by clean); a second `make all` is a STRICT no-op (Sol L1): no recompile or relink, no temp file anywhere
+;; (the private TMPDIR and the tree directory keep their mtime and ctime), and the aliases, products, and stamp keep both mtime and
+;; ctime; `make -n all` neither modifies the stamp nor leaves a temp file. Leaves the tree fully built for the checks that follow.
+(def- verify-clean-all ((moe str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((stamp (sh/path-join moe ".moe_eng_deps.stamp"))
+         (ca (sh/exec-timeout 600 nil (append (list "make" "-j1" "-C" moe "clean" "all") (make-overrides)) ""))
+         (_ck (check! (cat "`make -j1 clean all` exits 0 in one invocation: " (at ca 1) (at ca 2)) (fx= (at ca 0) 0)))
+         (built (sh/file-p stamp)) (_o (backdate! (list stamp)))
+         (tmpd (mk-dir! (sh/path-join (sh/dirname moe) "noop_tmp")))
+         (watch (list moe tmpd stamp (sh/path-join moe "amoe_host_engine.o") (sh/path-join moe "libalien_moe.so")
+                      (sh/path-join moe "libalien_moe.a") (sh/path-join moe "libalien_moe_dual.so")
+                      (sh/path-join moe "libalien_moe_dual.a")))
+         (s0 (stat-mc watch)) (_z (sh/exec-timeout 5 nil (list "sleep" "0.1") ""))
+         (again (sh/exec-timeout 120 (list (cons "TMPDIR" tmpd)) (append (list "make" "-C" moe "all") (make-overrides)) ""))
+         (s1 (stat-mc watch))
+         (m-again (nth 1 (sys-stat stamp)))
+         (dry (sh/exec-timeout 120 nil (append (list "make" "-n" "-C" moe "all") (make-overrides)) ""))
+         (m-dry (nth 1 (sys-stat stamp))))
+    (check! "`make -j1 clean all` recreates .moe_eng_deps.stamp" built)
+    (check! (cat "a second `make all` is a strict no-op: " (at again 1) (at again 2))
+            (and (fx= (at again 0) 0) (not (has? (at again 1) "--out-obj")) (not (has? (at again 1) "-shared"))))
+    (check! (cat "a second `make all` creates no temp file and keeps mtime AND ctime of the aliases, products, stamp, and directories:\n"
+                 s0 "\nvs\n" s1)
+            (and (equal s0 s1) (equal (ls-a tmpd) "")))
+    (check! "a no-op `make all` keeps the stamp's mtime" (fx< m-again 1000000000))
+    (check! (cat "`make -n all` succeeds: " (at dry 2)) (fx= (at dry 0) 0))
+    (check! "`make -n all` neither modifies the stamp nor leaves a temp file" (and (fx< m-dry 1000000000) (not (stamp-temp-listed-p moe))))
+    0))
+
+;; Runs `make` with the flags/goals in what in dir d (the staged Makefile plus real toolchain overrides), the script cache at
+;; cache, the compiler module cache (ALIEN_MOD_CACHE) at modc, and a private TMPDIR; returns the exec result.
+(def- cold-make ((d str) (cache str) (modc str) (scratch str) (what (list str))) -> any (!io !fs-ro !exec)
+  (sh/exec-timeout 120 (list (cons "ALIEN_SCRIPT_CACHE" cache) (cons "ALIEN_MOD_CACHE" modc) (cons "TMPDIR" scratch))
+                   (append (list "make" "-C" d) what (make-overrides)) ""))
+
+;; Sol M1 (cold read-only caches): the parse-time walk of `make -n` / `make -q` must neither need nor touch ANY cache. The walker runs
+;; with `alien-run --no-cache` (the runner's script cache) AND ALIEN_SCRIPT_NO_CACHE=1 (the child compiler's ALIEN_MOD_CACHE module
+;; cache, which `--no-cache` alone leaves enabled), so with UNUSABLE caches -n exits 0 with the same plan as an ordinary run and -q
+;; exits 1 (cold) or 0 (built), while the tree and every cache gain no entry (the walker's own compile scratch lives in the private
+;; TMPDIR and is removed at once: nothing may remain there). Script caches: an existing EMPTY mode-555 directory (the cached runner
+;; would chmod it back to 0700 and populate it) and a path below a mode-555 parent (the cached runner cannot create it and fails).
+;; Module caches: an empty mode-555 directory, a path below a mode-555 parent, and (the one that discriminates, since the compiler
+;; would populate it) a fresh WRITABLE mode-0700 directory that must stay empty. Modes are restored before any assertion.
+(def- verify-cold-dry-run ((dir str) (built str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((cold (mk-dir! (sh/path-join dir "cold/ext/ml/moe")))
+         (_s (check! "stage the cold tree"
+               (fx= (at (sh/exec-timeout 30 nil (list "sh" "-c" (cat "cp ext/ml/moe/*.aln ext/ml/moe/*.h ext/ml/moe/*.map ext/ml/moe/Makefile '" cold "/'")) "") 0) 0)))
+         (ro1 (mk-dir! (sh/path-join dir "ro_cache"))) (par (mk-dir! (sh/path-join dir "ro_parent")))
+         (ro2 (sh/path-join par "scripts")) (scratch (mk-dir! (sh/path-join dir "dry_tmp")))
+         (mo1 (mk-dir! (sh/path-join dir "ro_mod"))) (mo2 (sh/path-join par "mods"))
+         (mw (mk-dir! (sh/path-join dir "wr_mod"))) (cmod (mk-dir! (sh/path-join dir "ctl_mod")))
+         (uid (sx/trim (at (sh/exec-timeout 15 nil (list "id" "-u") "") 1)))
+         (_m (sh/exec-timeout 15 nil (list "chmod" "555" ro1 par mo1) ""))
+         (_w (sh/exec-timeout 15 nil (list "chmod" "700" mw cmod) ""))
+         (watch (list cold ro1 par mo1 mw))
+         (s0 (stat-mc watch)) (l0 (ls-a cold)) (l1 (ls-a ro1)) (lp (ls-a par)) (lm1 (ls-a mo1)) (lmw (ls-a mw))
+         (rcache (sh/path-join dir "ref_cache")) (rmod (sh/path-join dir "ref_mod"))
+         (ref (cold-make cold rcache rmod scratch (list "-n" "all"))) (refp (cold-make cold rcache rmod scratch (list "-n" "ptx-check")))
+         (n1 (cold-make cold ro1 mo1 scratch (list "-n" "all"))) (q1 (cold-make cold ro1 mo1 scratch (list "-q" "amoe_host_engine.o")))
+         (p1 (cold-make cold ro1 mo1 scratch (list "-n" "ptx-check")))
+         (n2 (cold-make cold ro2 mo2 scratch (list "-n" "all"))) (q2 (cold-make cold ro2 mo2 scratch (list "-q" "amoe_host_engine.o")))
+         (p2 (cold-make cold ro2 mo2 scratch (list "-n" "ptx-check")))
+         (nw (cold-make cold ro1 mw scratch (list "-n" "all"))) (qw (cold-make cold ro1 mw scratch (list "-q" "amoe_host_engine.o")))
+         (pw (cold-make cold ro1 mw scratch (list "-n" "ptx-check")))
+         (nb (cold-make built ro1 mw scratch (list "-n" "amoe_host_engine.o"))) (qb (cold-make built ro2 mw scratch (list "-q" "amoe_host_engine.o")))
+         (s1 (stat-mc watch)) (m1 (at (sh/exec-timeout 15 nil (list "stat" "-c" "%a" ro1) "") 1))
+         (mm1 (at (sh/exec-timeout 15 nil (list "stat" "-c" "%a" mo1) "") 1))
+         (same (and (equal s0 s1) (equal (ls-a cold) l0) (equal (ls-a ro1) l1) (equal (ls-a par) lp) (equal (ls-a mo1) lm1)
+                    (equal (ls-a mw) lmw) (equal (ls-a scratch) "")))
+         (top (ls-a dir))
+         (ctl (sh/exec-in-dir cold (list (cons "ALIEN_SCRIPT_CACHE" ro2) (cons "TMPDIR" scratch))
+                (list (sh/path-join (sh/cwd) "build/alien-run") "--lib-dir" (sh/path-join (sh/cwd) "lib") "moe_deps.aln"
+                      (sh/path-join (sh/cwd) "lib") "amoe_host_engine.aln") ""))
+         (ctl2 (sh/exec-in-dir cold (list (cons "ALIEN_SCRIPT_CACHE" ro2) (cons "ALIEN_MOD_CACHE" cmod) (cons "TMPDIR" scratch))
+                 (list (sh/path-join (sh/cwd) "build/alien-run") "--no-cache" "--lib-dir" (sh/path-join (sh/cwd) "lib") "moe_deps.aln"
+                       (sh/path-join (sh/cwd) "lib") "amoe_host_engine.aln") ""))
+         (_r (sh/exec-timeout 15 nil (list "chmod" "755" ro1 par mo1) "")))
+    (check! (cat "reference `make -n all` on the cold tree plans the engine build: " (at ref 2))
+            (and (fx= (at ref 0) 0) (has? (at ref 1) "--out-obj \"amoe_host_engine.o\"") (has? (at ref 1) "-shared")
+                 (has? (at ref 1) "ar rcs \"libalien_moe_dual.a\"") (has? (at ref 1) "dst=\"libalien_moe.so\"")))
+    (check! (cat "reference `make -n ptx-check` on the cold tree plans the PTX gate: " (at refp 2))
+            (and (fx= (at refp 0) 0) (has? (at refp 1) "emit_moe_ptx.aln --verify-all") (has? (at refp 1) "ptxas_check.aln 62")))
+    (check! "the reference dry runs created neither pinned cache (script cache or module cache)"
+            (and (not (has? top "ref_cache")) (not (has? top "ref_mod"))))
+    (check! (cat "`make -n all` with an empty read-only script cache and module cache prints the exact ordinary plan and exits 0: " (at n1 2))
+            (and (fx= (at n1 0) 0) (equal (at n1 1) (at ref 1))))
+    (check! (cat "`make -n all` with uncreatable script and module cache paths prints the exact ordinary plan and exits 0: " (at n2 2))
+            (and (fx= (at n2 0) 0) (equal (at n2 1) (at ref 1))))
+    (check! (cat "`make -n all` with a fresh writable module cache prints the exact ordinary plan and exits 0: " (at nw 2))
+            (and (fx= (at nw 0) 0) (equal (at nw 1) (at ref 1))))
+    (check! (cat "`make -n ptx-check` with each unusable or writable module cache prints the exact ordinary plan and exits 0: "
+                 (at p1 2) (at p2 2) (at pw 2))
+            (and (fx= (at p1 0) 0) (fx= (at p2 0) 0) (fx= (at pw 0) 0)
+                 (equal (at p1 1) (at refp 1)) (equal (at p2 1) (at refp 1)) (equal (at pw 1) (at refp 1))))
+    (check! "`make -q` on the cold tree reports the engine object out of date (exit 1) with every unusable or writable cache"
+            (and (fx= (at q1 0) 1) (fx= (at q2 0) 1) (fx= (at qw 0) 1)))
+    (check! (cat "`make -n` on the built tree plans no engine rebuild: " (at nb 2)) (and (fx= (at nb 0) 0) (not (has? (at nb 1) "--out-obj"))))
+    (check! (cat "`make -q` on the built tree exits 0 with unusable caches: " (at qb 2)) (fx= (at qb 0) 0))
+    (check! (cat "cold `make -n` / `make -q` create nothing in the tree or any cache (mtime and ctime of all five directories) and "
+                 "leave nothing behind in TMPDIR:\n"
+                 s0 "\nvs\n" s1)
+            same)
+    (check! (cat "the empty cache directory stayed empty and mode 555, got `" m1 "` `" (ls-a ro1) "`")
+            (and (equal (sx/trim m1) "555") (equal l1 "")))
+    (check! (cat "the empty read-only module cache stayed empty and mode 555, got `" mm1 "` `" (ls-a mo1) "`")
+            (and (equal (sx/trim mm1) "555") (equal lm1 "")))
+    (check! (cat "the fresh writable ALIEN_MOD_CACHE stayed empty after every `make -n` / `make -q` above, got `" (ls-a mw) "`")
+            (and (equal lmw "") (equal (ls-a mw) "")))
+    (check! "negative control: the cached runner cannot use the uncreatable script cache path (or it would write there)"
+            (or (equal uid "0") (not (fx= (at ctl 0) 0)) (not (equal (ls-a par) lp))))
+    (check! (cat "negative control: `alien-run --no-cache` ALONE still lets the compiler populate a fresh writable ALIEN_MOD_CACHE "
+                 "(so ALIEN_SCRIPT_NO_CACHE=1 is what keeps the dry runs clean): " (at ctl2 2) "`" (ls-a cmod) "`")
+            (or (equal uid "0") (not (equal (ls-a cmod) ""))))
+    0))
+
+;; `make clean` after a real build removes every product, including the leaf builder's `moe_plan_leaves.o.sha256` sidecar (an untracked
+;; leftover would dirty the checkout): the staged tree must list no object, library, sidecar, stamp, or hidden temp afterwards.
+(def- verify-clean-products ((moe str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((side (sh/path-join moe "moe_plan_leaves.o.sha256")) (had (sh/file-p side))
+         (cl (sh/exec-timeout 60 nil (list "make" "-C" moe "clean") ""))
+         (left (sh/exec-timeout 15 nil (list "find" moe "-maxdepth" "1" "(" "-name" "*.o" "-o" "-name" "*.so" "-o" "-name" "*.a" "-o" "-name" "*.sha256"
+                                             "-o" "-name" ".moe_*" "-o" "-name" ".libalien_moe.*" ")") "")))
+    (check! "the real build published the leaf object's .sha256 sidecar (so the clean check below is not vacuous)" had)
+    (check! (cat "`make clean` succeeds: " (at cl 2)) (fx= (at cl 0) 0))
+    (check! (cat "`make clean` leaves no object, library, .sha256 sidecar, stamp, or hidden temp behind: " (at left 1)) (equal (at left 1) ""))
+    0))
+
+;; Real `make all` build: symlink-safe alias publication, exact exports, transitive import-closure rebuild, per-kernel ptxas gate.
+(def- verify-makefile ((dir str) (cc str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((moe (stage-makefile-tree dir))
+         (victim-so (sh/path-join moe "victim_so.txt")) (victim-a (sh/path-join moe "victim_a.txt"))
+         (so-alias (sh/path-join moe "libalien_moe.so")) (a-alias (sh/path-join moe "libalien_moe.a"))
+         (_1 (write-file victim-so "KEEP-SO")) (_2 (write-file victim-a "KEEP-A"))
+         (l1 (sh/exec-timeout 15 nil (list "ln" "-s" "victim_so.txt" so-alias) ""))
+         (l2 (sh/exec-timeout 15 nil (list "ln" "-s" "victim_a.txt" a-alias) ""))
+         (_3 (check! "create alias symlink fixtures" (and (fx= (at l1 0) 0) (fx= (at l2 0) 0))))
+         (mk (sh/exec-timeout 600 nil (append (list "make" "-s" "-C" moe "all") (make-overrides)) "")))
+    (check! (cat "real `make -C ext/ml/moe all` failed: " (at mk 1) (at mk 2)) (fx= (at mk 0) 0))
+    (check! "aliases never written THROUGH destination symlinks (victims untouched)"
+            (and (equal (read-file victim-so) "KEEP-SO") (equal (read-file victim-a) "KEEP-A")))
+    (check! "aliases replaced by regular files (atomic rename, not symlinks)"
+            (and (not (sh/symlink-p so-alias)) (not (sh/symlink-p a-alias)) (fx> (len (read-file a-alias)) 1000)))
+    (let* ((r-nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-alias) ""))
+           (r-nma (sh/exec-timeout 30 nil (list "nm" "-g" "--defined-only" a-alias) "")))
+      (check-exact-exports "Makefile libalien_moe.so" (at r-nm 1))
+      (check-exact-exports "Makefile libalien_moe.a" (at r-nma 1)))
+    (verify-closure-rebuilds moe)
+    (verify-stamp-rebuild dir cc)
+    (verify-clean-all moe)
+    (verify-cold-dry-run dir moe)
+    (let* ((fp (sh/path-join dir "fake_ptxas")) (_w (write-file fp (fake-ptxas-script)))
+           (_c (sh/exec-timeout 15 nil (list "chmod" "755" fp) ""))
+           (good (run-fake-ptx-check moe fp "good"))
+           (dup (run-fake-ptx-check moe fp "dup")))
+      (check! (cat "ptx-check accepts 62 complete fake ptxas records: " (at good 1) (at good 2)) (and (fx= (at good 0) 0) (has? (at good 1) "[PASS] ptxas verified all 62")))
+      (check! "ptx-check rejects 62 entry lines where one record is a repeated data-less entry line" (not (fx= (at dup 0) 0)))
+      (verify-harness-cudart dir moe cc)
+      (verify-clean-products moe)
+      0)))
+
+;; Stub libcudart.so source defining the runtime entry points the zero-alloc harness calls directly.
+(def- stub-cudart-src () -> str
+  (cat "int cudaFree(void *p){(void)p;return 0;}\n"
+       "int cudaStreamCreateWithFlags(void **s,unsigned f){(void)s;(void)f;return 0;}\n"))
+
+;; Probe harness referencing the same cudart symbols as test_zero_alloc.c (cudaFree, cudaStreamCreateWithFlags).
+(def- cudart-probe-src () -> str
+  (cat "int cudaFree(void *); int cudaStreamCreateWithFlags(void **, unsigned);\n"
+       "int main(void){void *s=0; cudaFree(0); return cudaStreamCreateWithFlags(&s,1);}\n"))
+
+;; Proves test_zero_alloc links libcudart (flags come from the REAL Makefile variable) while libalien_moe.so/.a never do.
+(def- verify-harness-cudart ((dir str) (moe str) (cc str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((sd (sh/path-join dir "stub_cudart")) (_m (sh/exec-timeout 15 nil (list "mkdir" "-p" sd) ""))
+         (stub-c (sh/path-join sd "stub.c")) (probe-c (sh/path-join sd "probe.c"))
+         (_w1 (write-file stub-c (stub-cudart-src))) (_w2 (write-file probe-c (cudart-probe-src)))
+         (r-st (sh/exec-timeout 60 nil (list cc "-shared" "-fPIC" "-Wl,-soname,libcudart.so" stub-c "-o" (sh/path-join sd "libcudart.so")) ""))
+         (mk-za (sh/exec-timeout 60 nil (list "make" "-s" "-C" moe "print-var-ZERO_ALLOC_LDLIBS" (cat "CUDA_LIB=" sd) "CUDA_LIBS=") ""))
+         (mk-gl (sh/exec-timeout 60 nil (list "make" "-s" "-C" moe "print-var-GPU_LDLIBS" (cat "CUDA_LIB=" sd) "CUDA_LIBS=") ""))
+         (mk-src (read-file (sh/path-join moe "Makefile")))
+         (za-flags (sx/trim (at mk-za 1))) (gl-flags (sx/trim (at mk-gl 1))))
+    (check! (cat "build stub libcudart.so: " (at r-st 2)) (fx= (at r-st 0) 0))
+    (check! "Makefile links test_zero_alloc with $(ZERO_ALLOC_LDLIBS)" (has? mk-src "-o \"$$td/test_zero_alloc\" $(ZERO_ALLOC_LDLIBS)"))
+    (check! "ZERO_ALLOC_LDLIBS carries -lcudart plus the CUDA_LIB search path" (and (has? za-flags "-lcudart") (has? za-flags sd)))
+    (check! "plain GPU_LDLIBS (driver only) has no -lcudart" (not (has? gl-flags "-lcudart")))
+    (let* ((ok (sh/exec-timeout 60 nil (list "sh" "-c" (cat "'" cc "' -o '" sd "/probe_ok' '" probe-c "' " za-flags)) ""))
+           (bad (sh/exec-timeout 60 nil (list "sh" "-c" (cat "'" cc "' -o '" sd "/probe_bad' '" probe-c "' " gl-flags)) ""))
+           (rd (sh/exec-timeout 30 nil (list "readelf" "-d" (sh/path-join sd "probe_ok")) "")))
+      (check! (cat "test_zero_alloc link flags resolve cudaFree/cudaStreamCreateWithFlags: " (at ok 2)) (fx= (at ok 0) 0))
+      (check! "probe without -lcudart has unresolved cudaFree (negative control)"
+              (and (not (fx= (at bad 0) 0)) (has? (at bad 2) "cudaFree")))
+      (check! "linked harness records a libcudart.so DT_NEEDED" (has? (at rd 1) "libcudart.so")))
+    (let ((so-n (sh/exec-timeout 60 nil (append (list "make" "-n" "-B" "-C" moe "libalien_moe_dual.so") (make-overrides)) "")))
+      (check! "libalien_moe.so link recipe never mentions cudart" (and (has? (at so-n 1) "-shared") (not (has? (at so-n 1) "cudart")))))
+    0))
+
+;; Verifies emit_moe_ptx.aln refuses to overwrite symlink targets.
+(def- check-symlink-refusal ((dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((tgt (sh/path-join dir "real_tgt.ptx"))
+         (lnk (sh/path-join dir "sym_tgt.ptx"))
+         (_ (write-file tgt "KEEP"))
+         (r-ln (sh/exec-timeout 15 nil (list "ln" "-s" tgt lnk) ""))
+         (_ (check! "create symlink fixture" (fx= (at r-ln 0) 0)))
+         (r-em (sh/exec-timeout 60 nil
+                 (list "build/alien-run" "--lib-dir" "lib" "ext/ml/moe/emit_moe_ptx.aln" "core" lnk) "")))
+    (check! "emit_moe_ptx must fail on symlink target" (not (fx= (at r-em 0) 0)))
+    (check! "symlink target content untouched" (equal (read-file tgt) "KEEP"))
+    0))
+
+;; Main test entrypoint running all 5 AlienMoE Pure-Alien verification phases.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((alien (resolve-tool "ALIEN" (list "build/alien" "./build/alien" "alien")))
+         (cc (resolve-tool "CC" (list "cc" "gcc" "clang")))
+         (clang-bin (resolve-cands (list "clang"))))
+    (let ((r-cu (sh/exec-timeout 30 nil (list "find" "ext/ml/moe" "-maxdepth" "2" "(" "-name" "*.cu" "-o" "-name" "*.cuh" ")") "")))
+      (check! (cat "stray .cu/.cuh files in ext/ml/moe/: " (at r-cu 1)) (equal (at r-cu 1) "")))
+    (let ((r-ch (sh/exec-timeout 30 nil (list "make" "-s" "-C" "ext/ml/moe" "check-headers") "")))
+      (check! (cat "ext/ml/moe check-headers failed: " (at r-ch 2)) (fx= (at r-ch 0) 0)))
+    (check-caps-none alien
+      (list "ext/ml/moe/moe_ptx_common.aln" "ext/ml/moe/moe_ptx_router.aln"
+            "ext/ml/moe/moe_ptx_dispatch.aln" "ext/ml/moe/moe_ptx_perm_comb.aln"
+            "ext/ml/moe/moe_ptx_sm80_bf16.aln" "ext/ml/moe/moe_ptx_sm80_gemv_shared.aln"
+            "ext/ml/moe/moe_ptx_sm80_quant.aln" "ext/ml/moe/moe_ptx_sm90.aln"
+            "ext/ml/moe/moe_ptx_all.aln"))
+    (sh/with-temp-dir "m39_moe_"
+      (lambda ((dir str))
+        (check-symlink-refusal dir)
+        (check-ptxas-gate dir)
+        (check-walker dir)
+        (let* ((m1 (emit-and-check-mod "core" (sh/path-join dir "m1.ptx") 18))
+               (m2 (emit-and-check-mod "sm80_bf16" (sh/path-join dir "m2.ptx") 14))
+               (m3 (emit-and-check-mod "sm80_quant" (sh/path-join dir "m3.ptx") 21))
+               (m4 (emit-and-check-mod "sm90_hopper" (sh/path-join dir "m4.ptx") 9)))
+          (check! "m1 uses compensated fma.rn.f32 expf_det" (has? m1 "fma.rn.f32"))
+          (check! "m2 uses sm_80 mma.sync.aligned.m16n8k16" (has? m2 "mma.sync.aligned.m16n8k16"))
+          (check! "m3 uses sm_80 cp.async.cg" (has? m3 "cp.async.cg"))
+          (check! "m4 uses sm_90a 4-stage TMA .tile., setmaxnreg 40/232, wgmma.wait_group 1, compensated fma, zero ex2.approx"
+                  (and (has? m4 "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier")
+                       (has? m4 "cp.async.bulk.tensor.3d.shared::cluster.global.tile.mbarrier")
+                       (has? m4 "setmaxnreg.dec.sync.aligned.u32 40;")
+                       (has? m4 "setmaxnreg.inc.sync.aligned.u32 232;")
+                       (has? m4 "wgmma.wait_group.sync.aligned 1;")
+                       (has? m4 "wgmma.mma_async.sync.aligned.m64n64k16")
+                       (has? m4 "wgmma.mma_async.sync.aligned.m64n128k32")
+                       (has? m4 "fma.rn.f32")
+                       (not (has? m4 "ex2.approx"))
+                       (not (has? m4 "p_max_tasks"))
+                       (has? m4 "mul.lo.u64")))
+          (check! "m4 has only small tile-grid mul.lo.s32 (zero 32-bit global addr overflow)"
+                  (fx<= (count-sub m4 "mul.lo.s32" 0 0) 63))
+          (verify-dso alien cc clang-bin dir)
+          (verify-makefile dir cc)
+          0)))
+    (print "M39_MOE_CUDA_PURE_ALN_OK")
+    0))

@@ -109,7 +109,7 @@ Related specifications: [AIR](../../air.md) (the IR contract this program extend
   `src/xa_air_opt_loop_bw.aln` (straight-line bounds-check window coalescing, called from `xa-air-opt-l-fn`).
   Parity is enforced with `xat-compiler-modules` (`tools/self_test/xa_st_core.aln`), `xac-compiler-modules` (`tools/xa_cli.aln`, entries spelled
   `"xa_be_wasm_isel.aln"`), `xrt-compiler-modules` (`tools/xa_run_tests.aln`, entries spelled
-  `"src/xa_be_wasm_isel.aln"`), `tests/run_air_m5b_selftest.aln` and `tests/run_alien_s_num_selftest.aln`. Caps in
+  `"src/xa_be_wasm_isel.aln"`), `tests/air/run_air_m5b_selftest.aln` and `tests/alien_s/run_alien_s_num_selftest.aln`. Caps in
   `tools/size_ratchet.sexp`: `(src-file 3000) (tools-file 3000) (fn 150)`, `(max-waivers 0)`.
 
 ### 1.2 Cold safepoints today
@@ -985,7 +985,7 @@ definition with its before and after length.
 - **`tools/self_test/xa_st_core.aln`, `tools/xa_cli.aln`, `tools/xa_run_tests.aln`:**
   - **Owners:** W13-0
   - **Now -> projected:** +0..1 each (module lists)
-- **`tests/run_air_m5b_selftest.aln`, `tests/run_alien_s_num_selftest.aln`:**
+- **`tests/air/run_air_m5b_selftest.aln`, `tests/alien_s/run_alien_s_num_selftest.aln`:**
   - **Owners:** W13-0
   - **Now -> projected:** +1 each
 - **`tools/alien_cli/xa_cli_core.aln`:**
@@ -1076,7 +1076,7 @@ definition with its before and after length.
   `"v.fma"` dispatch arm and `xa-be-wasm-emit-vfma`) verbatim and adds the new ops there. Registration (W13-0): insert
   `be_wasm_vec.aln` immediately after `be_wasm_isel.aln` in `COMPILER_MODULES`, and at the same position in
   `xat-compiler-modules` (`"xa_be_wasm_vec"`), `xac-compiler-modules` (`"xa_be_wasm_vec.aln"`), `xrt-compiler-modules`
-  (`"src/xa_be_wasm_vec.aln"`), `tests/run_air_m5b_selftest.aln` and `tests/run_alien_s_num_selftest.aln`. Counts:
+  (`"src/xa_be_wasm_vec.aln"`), `tests/air/run_air_m5b_selftest.aln` and `tests/alien_s/run_alien_s_num_selftest.aln`. Counts:
   185 -> 186 (166 core + 20 ACR); Wave-T21 Pillar C's two modules and `#621`'s `src/xa_air_opt_loop_bw.aln` are
   already counted. If T21 Pillar A lands first, its two modules keep their T21 positions and the counts become 188
   (168 core + 20 ACR); W13-0 rebases its insertion

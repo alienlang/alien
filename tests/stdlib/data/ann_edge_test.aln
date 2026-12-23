@@ -1,0 +1,737 @@
+;;; tests/stdlib/data/ann_edge_test.aln -- Hostile binary fuzzing, wide-int guards & 60,000 mutated trials (0 raises, 0 hangs).
+(import result :as res)
+(import ann :as ann)
+(import ann_hnsw :as annh)
+
+;; Deterministic 60-bit PRNG step.
+(def- rng-step ((s i64)) -> (pair i64 i64)
+  (let* ((s1 (fxand (fx+ s 704602925438635313) 1152921504606846975))
+         (z1 (fxand (fx* (fxxor s1 (fxshr s1 30)) 692096980949156205) 1152921504606846975))
+         (z2 (fxand (fx* (fxxor z1 (fxshr z1 27)) 965449036638838211) 1152921504606846975)))
+    (cons s1 (fxand (fxxor z2 (fxshr z2 31)) 1152921504606846975))))
+
+;; Asserts ok or aborts immediately.
+(def- check! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "EDGE ASSERT FAILED: " msg))))
+
+;; Quiet NaN, +Inf, -Inf constants without division.
+(def- f64-qnan () -> f64 (bits->f64 9221120237041090560))
+;; Positive infinity constant.
+(def- f64-pinf () -> f64 (bits->f64 9218868437227405312))
+;; Negative infinity constant.
+(def- f64-ninf () -> f64 (bits->f64 18442240474082181120))
+
+;; Replaces 4 little-endian bytes at byte offset off in blob and optionally reseals trailing CRC32C.
+(def- patch-u32 ((blob str) (off i64) (val i64) (reseal bool)) -> str
+  (let* ((blen (len blob))
+         (body-end (if reseal (fx- blen 4) blen))
+         ((sb0 !strbuf) (strbuf-new blen))
+         ((sb1 !strbuf) (strbuf-push-slice! sb0 blob 0 off))
+         ((sb2 !strbuf) (strbuf-push-u32! sb1 val))
+         ((sb3 !strbuf) (strbuf-push-slice! sb2 blob (fx+ off 4) body-end))
+         (body (strbuf-to-str sb3)))
+    (if (not reseal)
+      body
+      (let* ((crc (bytes-crc32c body 0 (len body)))
+             ((sbf !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new blen) body) crc)))
+        (strbuf-to-str sbf)))))
+
+;; Replaces 1 byte at byte offset off in blob and optionally reseals trailing CRC32C.
+(def- patch-u8 ((blob str) (off i64) (val i64) (reseal bool)) -> str
+  (let* ((blen (len blob))
+         (body-end (if reseal (fx- blen 4) blen))
+         ((sb0 !strbuf) (strbuf-new blen))
+         ((sb1 !strbuf) (strbuf-push-slice! sb0 blob 0 off))
+         ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxand val 255)))
+         ((sb3 !strbuf) (strbuf-push-slice! sb2 blob (fx+ off 1) body-end))
+         (body (strbuf-to-str sb3)))
+    (if (not reseal)
+      body
+      (let* ((crc (bytes-crc32c body 0 (len body)))
+             ((sbf !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new blen) body) crc)))
+        (strbuf-to-str sbf)))))
+
+;; Zeroes nwords consecutive u32 slots starting at byte offset off and reseals trailing CRC32C.
+(def- zero-u32-span ((blob str) (off i64) (i i64) (nwords i64)) -> str
+  (if (fx>= i nwords)
+    blob
+    (zero-u32-span (patch-u32 blob (fx+ off (fx* i 4)) 0 t) off (fx+ i 1) nwords)))
+
+;; Builds a small valid fixture dataset (16 x 8-dim) for crafted attack tests.
+(def- make-fixture-data () -> f32-vec
+  (fill-fix 0 128 (f32-vec-make 128 0.0)))
+
+;; Deterministic fixture coordinate filler.
+(def- fill-fix ((i i64) (tot i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i tot)
+    out
+    (fill-fix (fx+ i 1) tot (f32-vec-set out i (f64/ (f64 (fx- (fxmod (fx* i 37) 101) 50)) 10.0)))))
+
+;; Unwraps an Ok result or aborts.
+(def- (must-ok a) ((tag str) (r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+;; Finds the first node at level 0 in lvls[0..n).
+(def- find-lvl0 ((lv i32-vec) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (i32-vec-ref lv i) 0) i) (t (find-lvl0 lv (fx+ i 1) n))))
+
+;; Tests wide 64-bit / BigInt integers (2^60, 2^62, -2^63, 10^30) across all public structs and APIs.
+(def- test-wide-ints ((idx ann/HnswIndex) (pqi ann/PqIndex) (ivf ann/IvfPqIndex)
+                      (data f32-vec) (q8 f32-vec) (blob str)) -> bool
+  (let* ((w60 1152921504606846976)
+         (w62 4611686018427387904)
+         (wn63 -9223372036854775808)
+         (wbig 1000000000000000000000000000000)
+         (lim (ann/default-ann-limits))
+         (bl1 (ann/make-annlimits w60 4096 33554432 64 4096 67108864))
+         (bl2 (ann/make-annlimits 100 w62 33554432 64 4096 67108864))
+         (bl3 (ann/make-annlimits 100 4096 wn63 64 4096 67108864))
+         (bl4 (ann/make-annlimits 100 4096 33554432 wbig 4096 67108864))
+         (bl5 (ann/make-annlimits 100 4096 33554432 64 w62 67108864))
+         (bl6 (ann/make-annlimits 100 4096 33554432 64 4096 w60))
+         (cs (ann/pqindex-centroids pqi))
+         (ks (ann/pqindex-codes pqi))
+         (empty-h (vec)))
+    (and (check! (not (ann/ann-limits-valid? bl1)) "wide lim1")
+         (check! (not (ann/ann-limits-valid? bl2)) "wide lim2")
+         (check! (not (ann/ann-limits-valid? bl3)) "wide lim3")
+         (check! (not (ann/ann-limits-valid? bl4)) "wide lim4")
+         (check! (not (ann/ann-limits-valid? bl5)) "wide lim5")
+         (check! (not (ann/ann-limits-valid? bl6)) "wide lim6")
+         (check! (res/err-p (ann/hnsw-build data w60 (ann/default-hnsw-config))) "wide hnsw dim")
+         (check! (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config 'l2 w62 16 16 1))) "wide hnsw M")
+         (check! (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config 'l2 4 wn63 16 1))) "wide hnsw efc")
+         (check! (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config 'l2 4 16 wbig 1))) "wide hnsw efs")
+         (check! (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config 'l2 4 16 16 w60))) "wide hnsw seed")
+         (check! (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config-limits 'l2 4 16 16 1 bl1))) "wide hnsw lim")
+         (check! (res/err-p (ann/hnsw-search idx q8 w60)) "wide hnsw k")
+         (check! (res/err-p (ann/hnsw-search-ef idx q8 4 w62)) "wide hnsw ef")
+         (check! (res/err-p (ann/hnsw-search-where idx q8 wn63 16 (lambda ((_x int)) -> bool t))) "wide where k")
+         (check! (res/err-p (ann/hnsw-search-batch-par idx q8 4 16 w60)) "wide par threads")
+         (check! (res/err-p (ann/hnsw-delete idx w62)) "wide del id")
+         (check! (res/err-p (ann/hnsw-delete idx wn63)) "wide del neg id")
+         (check! (res/err-p (ann/hnsw-deleted? idx wbig)) "wide deleted? id")
+         (check! (res/err-p (ann/hnsw-decode blob bl6)) "wide decode limits")
+         (check! (res/err-p (ann/pq-build data w60 (ann/pq-config 4 4 4 1))) "wide pq dim")
+         (check! (res/err-p (ann/pq-build data 8 (ann/pq-config w62 4 4 1))) "wide pq M")
+         (check! (res/err-p (ann/pq-build data 8 (ann/pq-config 4 wn63 4 1))) "wide pq ksub")
+         (check! (res/err-p (ann/pq-build data 8 (ann/pq-config 4 4 wbig 1))) "wide pq iters")
+         (check! (res/err-p (ann/pq-from-codes w62 8 4 4 cs ks lim)) "wide pq-from-codes n")
+         (check! (res/err-p (ann/pq-from-codes 16 w60 4 4 cs ks lim)) "wide pq-from-codes dim")
+         (check! (res/err-p (ann/pq-from-codes 16 8 wn63 4 cs ks lim)) "wide pq-from-codes m")
+         (check! (res/err-p (ann/pq-from-codes 16 8 4 wbig cs ks lim)) "wide pq-from-codes ksub")
+         (check! (res/err-p (ann/pq-search pqi q8 w60 0)) "wide pq k")
+         (check! (res/err-p (ann/pq-search pqi q8 4 w62)) "wide pq rerank")
+         (check! (res/err-p (ann/pq-reconstruct pqi wn63)) "wide pq recon")
+         (check! (res/err-p (ann/ivfpq-build data 8 (ann/ivfpq-config w60 4 4 4 4 1))) "wide ivf nlist")
+         (check! (res/err-p (ann/ivfpq-search ivf q8 4 w62 0)) "wide ivf nprobe")
+         (check! (res/err-p (ann/ivfpq-reconstruct ivf wbig)) "wide ivf recon")
+         (check! (res/err-p (ann/ann-exact-topk data w60 q8 4 'l2 lim)) "wide exact dim")
+         (check! (res/err-p (ann/ann-exact-topk data 8 q8 wn63 'l2 lim)) "wide exact k")
+         (check! (res/err-p (ann/ann-exact-topk-batch-par data 8 q8 4 'l2 lim w62)) "wide exact threads")
+         (check! (res/err-p (ann/ann-query-recall-at-k empty-h empty-h w60)) "wide qrecall k")
+         (check! (res/err-p (ann/ann-recall-at-k (vec) (vec) wn63)) "wide recall k"))))
+
+;; Exact H2 regression: CRC-resealed level-0 neighbor in layer-1 block and non-zero trailing padding slots.
+(def- test-h2-upper-and-padding () -> bool
+  (let* ((lim (ann/default-ann-limits))
+         (d64 (fill-fix 0 (fx* 64 4) (f32-vec-make (fx* 64 4) 0.0)))
+         (idx (must-ok "h2-build" (ann/hnsw-build d64 4 (ann/hnsw-config 'l2 16 32 16 42))))
+         (ep0 (ann/hnswindex-entry-point idx))
+         (ep (if (fixnump ep0) ep0 0))
+         (v0 (find-lvl0 (ann/hnswindex-levels idx) 0 64))
+         (ep-up (i32-vec-ref (ann/hnswindex-up-off idx) ep))
+         (blob (must-ok "h2-enc" (ann/hnsw-encode idx)))
+         ;; n=64, d=4, clen=0, m=16, m0=32, b0=33, bu=17:
+         ;; header=68, vecs=1024, norms2=512, del=64, lvls=256, uoff=256 -> graph starts at 2180!
+         (goff 2180)
+         (ep-blk (fx+ (fx* 64 33) (fx* ep-up 17)))
+         ;; 1. Exact reproducer: inject level-0 v0 into ep's layer-1 block + 0x7FFFFFFF into last padding slot.
+         (b-lvl0 (zero-u32-span (patch-u32 (patch-u32 blob (fx+ goff (fx* ep-blk 4)) 1 t)
+                                  (fx+ goff (fx* (fx+ ep-blk 1) 4)) v0 t)
+                   (fx+ goff (fx* (fx+ ep-blk 2) 4)) 0 15))
+         (b-combo (patch-u32 (patch-u32 b-lvl0 (fx+ goff (fx* 2079 4)) 0 t)
+                    (fx+ goff (fx* (fx+ 2079 16) 4)) 2147483647 t))
+         ;; 2. Padding-only corruption: set node 63's layer-0 count to 0 but leave non-zero trailing slot.
+         (b-pad (patch-u32 (patch-u32 blob (fx+ goff (fx* 2079 4)) 0 t)
+                  (fx+ goff (fx* (fx+ 2079 16) 4)) 1 t)))
+    (and (check! (and (fx>= ep-up 0) (fx>= v0 0)) "h2 fixture has upper layer & level-0 node")
+         (check! (res/err-p (ann/hnsw-decode b-combo lim)) "H2 reproducer: level-0 neighbor + huge pad rejected")
+         (check! (res/err-p (ann/hnsw-decode b-lvl0 lim)) "H2 level-0 neighbor in layer-1 block rejected")
+         (check! (res/err-p (ann/hnsw-decode b-pad lim)) "H2 non-zero trailing padding slot rejected"))))
+
+;; Tests crafted hostile AHN1 v2 binary blobs (valid CRC32C attacks + valid cyclic graph no-hang test).
+(def- test-crafted-blobs ((blob str) (q8 f32-vec)) -> bool
+  (let* ((lim (ann/default-ann-limits))
+         ;; Fixture: n=16, dim=8, clen=0, m=4, m0=8, b0=9, bu=5.
+         ;; v2 offsets: header=68, vecs=512 (68..580), norms2=128 (580..708),
+         ;;             del=16 (708..724), lvls=64 (724..788), uoff=64 (788..852), graph starts at 852!
+         (off-v 68)
+         (off-n 580)
+         (off-del 708)
+         (off-lvl 724)
+         (off-g 852)
+         ;; 1. Bad magic, bad version, bad CRC32C, bad metric, bad slab-mode/scale (resealed).
+         (b-magic (patch-u32 blob 0 12345678 t))
+         (b-ver (patch-u32 blob 4 1 t))
+         (b-crc (patch-u8 blob 70 (fxxor (byte blob 70) 1) nil))
+         (b-met (patch-u32 blob 8 99 t))
+         (b-smc (patch-u32 blob 52 9 t))
+         (b-clen (patch-u32 blob 56 3 t))
+         (b-scale (patch-u32 (patch-u32 blob 60 0 t) 64 0 t))
+         ;; 2. Oversized header n/dim/M/up_slots (rejected BEFORE allocation!).
+         (b-bign (patch-u32 blob 12 30000000 t))
+         (b-bigd (patch-u32 blob 16 100000 t))
+         (b-bigm (patch-u32 blob 20 500 t))
+         (b-bigu (patch-u32 blob 40 30000000 t))
+         ;; 3. OOB neighbor id (slot 0 neighbor 0 = 16 = n, and -1).
+         (b-oob1 (patch-u32 (patch-u32 blob off-g 1 t) (fx+ off-g 4) 16 t))
+         (b-oob2 (patch-u32 (patch-u32 blob off-g 1 t) (fx+ off-g 4) 4294967295 t))
+         ;; 4. Self-loop (slot 0 neighbor 0 = 0).
+         (b-self (patch-u32 (patch-u32 blob off-g 1 t) (fx+ off-g 4) 0 t))
+         ;; 5. Duplicate neighbor (slot 0 neighbors = [1, 1]).
+         (b-dup (patch-u32 (patch-u32 (patch-u32 blob off-g 2 t) (fx+ off-g 4) 1 t) (fx+ off-g 8) 1 t))
+         ;; 6. Invalid degree count > m0 (cnt = 9 > 8).
+         (b-deg (patch-u32 blob off-g 9 t))
+         ;; 7. Invalid tombstone byte (2).
+         (b-del (patch-u8 blob off-del 2 t))
+         ;; 8. NaN vector lane & NaN norm2.
+         (b-nanv (patch-u32 blob off-v 2143289344 t))
+         (b-nann (patch-u32 blob (fx+ off-n 4) 2146959360 t))
+         ;; 9. Entry-point level mismatch (corrupt ep).
+         (b-ep (patch-u32 blob 44 100 t))
+         ;; 10. Levels / up-off mismatch.
+         (b-lvl (patch-u32 blob off-lvl 5 t))
+         ;; 11. Valid dense directed cycle graph with canonical zeroed padding -> MUST decode & NOT hang!
+         (c0 (zero-u32-span (patch-u32 (patch-u32 (patch-u32 blob off-g 2 t) (fx+ off-g 4) 1 t) (fx+ off-g 8) 3 t)
+               (fx+ off-g 12) 0 6))
+         (c1 (zero-u32-span (patch-u32 (patch-u32 (patch-u32 c0 (fx+ off-g 36) 2 t) (fx+ off-g 40) 2 t) (fx+ off-g 44) 0 t)
+               (fx+ off-g 48) 0 6))
+         (c2 (zero-u32-span (patch-u32 (patch-u32 (patch-u32 c1 (fx+ off-g 72) 2 t) (fx+ off-g 76) 3 t) (fx+ off-g 80) 1 t)
+               (fx+ off-g 84) 0 6))
+         (c3 (zero-u32-span (patch-u32 (patch-u32 (patch-u32 c2 (fx+ off-g 108) 2 t) (fx+ off-g 112) 0 t) (fx+ off-g 116) 2 t)
+               (fx+ off-g 120) 0 6))
+         (cyc-idx (must-ok "valid-cycle-decode" (ann/hnsw-decode c3 lim)))
+         (cyc-res (must-ok "valid-cycle-search" (ann/hnsw-search cyc-idx q8 4)))
+         (cyc-w (must-ok "valid-cycle-where" (ann/hnsw-search-where cyc-idx q8 4 16 (lambda ((x int)) -> bool (= (mod x 2) 0))))))
+    (and (check! (res/err-p (ann/hnsw-decode "" lim)) "empty blob")
+         (check! (res/err-p (ann/hnsw-decode (sub blob 0 71) lim)) "trunc 71")
+         (check! (res/err-p (ann/hnsw-decode (sub blob 0 (fx- (len blob) 1)) lim)) "trunc -1")
+         (check! (res/err-p (ann/hnsw-decode b-magic lim)) "bad magic")
+         (check! (res/err-p (ann/hnsw-decode b-ver lim)) "bad ver")
+         (check! (res/err-p (ann/hnsw-decode b-crc lim)) "bad crc")
+         (check! (res/err-p (ann/hnsw-decode b-met lim)) "bad metric")
+         (check! (res/err-p (ann/hnsw-decode b-smc lim)) "bad slab-mc")
+         (check! (res/err-p (ann/hnsw-decode b-clen lim)) "bad center len")
+         (check! (res/err-p (ann/hnsw-decode b-scale lim)) "zero scale")
+         (check! (res/err-p (ann/hnsw-decode b-bign lim)) "big n")
+         (check! (res/err-p (ann/hnsw-decode b-bigd lim)) "big dim")
+         (check! (res/err-p (ann/hnsw-decode b-bigm lim)) "big M")
+         (check! (res/err-p (ann/hnsw-decode b-bigu lim)) "big up_slots")
+         (check! (res/err-p (ann/hnsw-decode b-oob1 lim)) "oob neighbor n")
+         (check! (res/err-p (ann/hnsw-decode b-oob2 lim)) "oob neighbor -1")
+         (check! (res/err-p (ann/hnsw-decode b-self lim)) "self-loop")
+         (check! (res/err-p (ann/hnsw-decode b-dup lim)) "dup neighbor")
+         (check! (res/err-p (ann/hnsw-decode b-deg lim)) "deg > m0")
+         (check! (res/err-p (ann/hnsw-decode b-del lim)) "bad tombstone")
+         (check! (res/err-p (ann/hnsw-decode b-nanv lim)) "nan vec")
+         (check! (res/err-p (ann/hnsw-decode b-nann lim)) "nan norm2")
+         (check! (res/err-p (ann/hnsw-decode b-ep lim)) "bad ep")
+         (check! (res/err-p (ann/hnsw-decode b-lvl lim)) "bad lvl/uoff")
+         (check! (test-h2-upper-and-padding) "H2 upper-layer & padding validation")
+         (check! (fx> (len cyc-res) 0) "cyclic search returned")
+         (check! (fx> (len cyc-w) 0) "cyclic filtered returned"))))
+
+;; Tests NaN/Inf, dim=0, M=0, D%M!=0, k=0, M5 pq-from-codes validation, oversized limits, and empty index errors.
+(def- test-domain-errors ((idx ann/HnswIndex) (pqi ann/PqIndex) (ivf ann/IvfPqIndex)
+                          (data f32-vec) (q8 f32-vec)) -> bool
+  (let* ((lim (ann/default-ann-limits))
+         (qnan (f32-vec-set q8 3 (f64-qnan)))
+         (qinf (f32-vec-set q8 5 (f64-pinf)))
+         (qninf (f32-vec-set q8 1 (f64-ninf)))
+         (dnan (f32-vec-set data 11 (f64-qnan)))
+         (dinf (f32-vec-set data 17 (f64-pinf)))
+         (over-lim (ann/make-annlimits 33554433 4096 33554432 64 4096 67108864))
+         (tiny-lim (ann/make-annlimits 4 4 16 4 8 64))
+         (e-hnsw (must-ok "eh" (ann/hnsw-build-empty 8 (ann/hnsw-config 'l2 4 16 16 1))))
+         (e-pq (must-ok "epq" (ann/pq-build (f32-vec-make 0 0.0) 8 (ann/pq-config 4 4 4 1))))
+         (e-ivf (must-ok "eivf" (ann/ivfpq-build (f32-vec-make 0 0.0) 8 (ann/ivfpq-config 2 4 4 4 4 1))))
+         ;; M5: pq-from-codes rejects code byte >= ksub (both sub 0 and sub m-1), NaN centroid, bad lengths.
+         (cs (ann/pqindex-centroids pqi))
+         (ks (ann/pqindex-codes pqi))
+         (ks-bad0 (u8-vec-set ks 0 4))
+         (ks-badlast (u8-vec-set ks 3 255))
+         (cs-nan (f64-vec-set cs 0 (f64-qnan)))
+         (pq-ok (must-ok "pq-from-ok" (ann/pq-from-codes 16 8 4 4 cs ks lim))))
+    (and (check! (res/err-p (ann/hnsw-build data 0 (ann/default-hnsw-config))) "hnsw dim=0")
+         (check! (res/err-p (ann/hnsw-build data -1 (ann/default-hnsw-config))) "hnsw dim=-1")
+         (check! (res/err-p (ann/hnsw-build data 7 (ann/default-hnsw-config))) "hnsw data%dim!=0")
+         (check! (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config 'l2 0 16 16 1))) "hnsw M=0")
+         (check! (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config 'l2 1 16 16 1))) "hnsw M=1")
+         (check! (res/err-p (ann/hnsw-build dnan 8 (ann/hnsw-config 'l2 4 16 16 1))) "hnsw NaN data")
+         (check! (res/err-p (ann/hnsw-build dinf 8 (ann/hnsw-config 'l2 4 16 16 1))) "hnsw Inf data")
+         (check! (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config-limits 'l2 4 16 16 1 over-lim))) "hnsw over lim")
+         (check! (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config-limits 'l2 4 16 16 1 tiny-lim))) "hnsw tiny lim")
+         (check! (res/err-p (ann/hnsw-search idx q8 0)) "hnsw k=0")
+         (check! (res/err-p (ann/hnsw-search idx q8 -3)) "hnsw k=-3")
+         (check! (res/err-p (ann/hnsw-search-ef idx q8 4 0)) "hnsw ef=0")
+         (check! (res/err-p (ann/hnsw-search idx qnan 4)) "hnsw NaN query")
+         (check! (res/err-p (ann/hnsw-search idx qinf 4)) "hnsw +Inf query")
+         (check! (res/err-p (ann/hnsw-search idx qninf 4)) "hnsw -Inf query")
+         (check! (res/err-p (ann/hnsw-search idx (f32-vec-make 5 0.0) 4)) "hnsw query dim mismatch")
+         (check! (fx= (len (must-ok "eh-s" (ann/hnsw-search e-hnsw q8 4))) 0) "empty hnsw search ok")
+         (check! (res/err-p (ann/hnsw-search e-hnsw qnan 4)) "empty hnsw NaN query err")
+         (check! (res/err-p (ann/hnsw-delete e-hnsw 0)) "empty hnsw delete err")
+         (check! (res/err-p (ann/pq-build data 0 (ann/pq-config 4 4 4 1))) "pq dim=0")
+         (check! (res/err-p (ann/pq-build data 8 (ann/pq-config 0 4 4 1))) "pq M=0")
+         (check! (res/err-p (ann/pq-build data 8 (ann/pq-config 3 4 4 1))) "pq D%M!=0")
+         (check! (res/err-p (ann/pq-build data 8 (ann/pq-config 4 0 4 1))) "pq K=0")
+         (check! (res/err-p (ann/pq-build data 8 (ann/pq-config 4 257 4 1))) "pq K=257")
+         (check! (res/err-p (ann/pq-build dnan 8 (ann/pq-config 4 4 4 1))) "pq NaN data")
+         (check! (res/err-p (ann/pq-from-codes 16 8 4 4 cs ks-bad0 lim)) "M5 pq-from-codes code>=ksub sub0")
+         (check! (res/err-p (ann/pq-from-codes 16 8 4 4 cs ks-badlast lim)) "M5 pq-from-codes code>=ksub last")
+         (check! (res/err-p (ann/pq-from-codes 16 8 4 4 cs-nan ks lim)) "M5 pq-from-codes NaN centroid")
+         (check! (res/err-p (ann/pq-from-codes 16 8 4 4 (f64-vec-make 4 0.0) ks lim)) "M5 pq-from-codes bad cents len")
+         (check! (res/err-p (ann/pq-from-codes 16 8 4 4 cs (u8-vec-make 4 0) lim)) "M5 pq-from-codes bad codes len")
+         (check! (res/ok-p (ann/pq-search pq-ok q8 4 0)) "M5 pq-from-codes pure ADC search ok")
+         (check! (res/err-p (ann/pq-search pq-ok q8 4 8)) "M5 pq-from-codes rerank without raw err")
+         (check! (res/err-p (ann/pq-search pqi q8 0 0)) "pq k=0")
+         (check! (res/err-p (ann/pq-search pqi qnan 4 0)) "pq NaN query")
+         (check! (res/err-p (ann/pq-search pqi qinf 4 0)) "pq Inf query")
+         (check! (fx= (len (must-ok "epq-s" (ann/pq-search e-pq q8 4 0))) 0) "empty pq search ok")
+         (check! (res/err-p (ann/ivfpq-build data 8 (ann/ivfpq-config 0 4 4 4 4 1))) "ivf nlist=0")
+         (check! (res/err-p (ann/ivfpq-build data 8 (ann/ivfpq-config 2 3 4 4 4 1))) "ivf D%M!=0")
+         (check! (res/err-p (ann/ivfpq-build dinf 8 (ann/ivfpq-config 2 4 4 4 4 1))) "ivf Inf data")
+         (check! (res/err-p (ann/ivfpq-search ivf q8 4 0 0)) "ivf nprobe=0")
+         (check! (res/err-p (ann/ivfpq-search ivf q8 0 2 0)) "ivf k=0")
+         (check! (res/err-p (ann/ivfpq-search ivf qnan 4 2 0)) "ivf NaN query")
+         (check! (fx= (len (must-ok "eivf-s" (ann/ivfpq-search e-ivf q8 4 2 0))) 0) "empty ivf search ok")
+         (check! (res/err-p (ann/ann-exact-topk data 0 q8 4 'l2 lim)) "exact dim=0")
+         (check! (res/err-p (ann/ann-exact-topk data 8 q8 0 'l2 lim)) "exact k=0")
+         (check! (res/err-p (ann/ann-exact-topk data 8 qnan 4 'l2 lim)) "exact NaN query")
+         (check! (res/err-p (ann/ann-exact-topk dnan 8 q8 4 'l2 lim)) "exact NaN data")
+         (check! (res/err-p (ann/ann-exact-topk data 8 (f32-vec-make 3 0.0) 4 'l2 lim)) "exact query dim mismatch")
+         (check! (res/err-p (ann/ann-exact-topk-batch-par data 8 q8 4 'l2 lim 0)) "exact threads=0"))))
+
+;; Runs one deterministic hostile fuzz mutation trial across 15 attack classes (must never raise or hang).
+(def- fuzz-one ((tag i64) (r i64) (idx ann/HnswIndex) (pqi ann/PqIndex) (ivf ann/IvfPqIndex)
+                (data f32-vec) (q8 f32-vec) (blob str) (lim ann/AnnLimits)) -> bool
+  (let* ((blen (len blob))
+         (gwords (fx/ (fx- (fx- blen 4) 852) 4)))
+    (case tag
+      ((0)
+       ;; Random truncation of AHN1 v2 blob.
+       (res/err-p (ann/hnsw-decode (sub blob 0 (fxmod r blen)) lim)))
+      ((1)
+       ;; Random single-byte flip without resealing CRC32C.
+       (let ((pos (fxmod r blen))
+             (delta (fx+ 1 (fxmod (fxshr r 16) 255))))
+         (res/err-p (ann/hnsw-decode (patch-u8 blob pos (fxxor (byte blob pos) delta) nil) lim))))
+      ((2)
+       ;; Random header u32 corruption (all 17 header words incl. slab-mc, clen, scale) WITH resealed CRC32C.
+       (let* ((word (fx* (fxmod r 17) 4))
+              (val (fxand (fxshr r 8) 4294967295))
+              (res (ann/hnsw-decode (patch-u32 blob word val t) lim)))
+         (match res
+           ((res/Err _) t)
+           ((res/Ok dec)
+            (match (ann/hnsw-search dec q8 3)
+              ((res/Ok _) t)
+              ((res/Err _) (fx>= word 60)))))))
+      ((3)
+       ;; Random graph region u32 corruption across BOTH layer-0, upper layers & padding slots WITH resealed CRC32C.
+       (let* ((off (fx+ 852 (fx* (fxmod r gwords) 4)))
+              (val (if (fx= (fxand r 3) 0) 2147483647 (fxmod (fxshr r 12) 64)))
+              (res (ann/hnsw-decode (patch-u32 blob off val t) lim)))
+         (match res
+           ((res/Err _) t)
+           ((res/Ok dec) (res/ok-p (ann/hnsw-search dec q8 3))))))
+      ((4)
+       ;; Random vector/norm2 bit corruption WITH resealed valid CRC32C (injects NaN/Inf/subnormals).
+       (let* ((off (fx+ 68 (fx* (fxmod r 128) 4)))
+              (val (if (fx= (fxand r 1) 0) 2143289344 (fxand (fxshr r 8) 4294967295)))
+              (res (ann/hnsw-decode (patch-u32 blob off val t) lim)))
+         (match res
+           ((res/Err _) t)
+           ((res/Ok dec) (res/ok-p (ann/hnsw-search dec q8 3))))))
+      ((5)
+       ;; Random tombstone byte mutation WITH resealed valid CRC32C.
+       (let* ((off (fx+ 708 (fxmod r 16)))
+              (val (fxmod (fxshr r 8) 256))
+              (res (ann/hnsw-decode (patch-u8 blob off val t) lim)))
+         (match res
+           ((res/Err _) t)
+           ((res/Ok dec) (res/ok-p (ann/hnsw-search dec q8 3))))))
+      ((6)
+       ;; Wide 64-bit / BigInt k and ef on HNSW search.
+       (let ((w (+ 1152921504606846976 r)))
+         (and (res/err-p (ann/hnsw-search idx q8 w))
+              (res/err-p (ann/hnsw-search-ef idx q8 4 (- 0 w))))))
+      ((7)
+       ;; Wide 64-bit / BigInt limits on HNSW/PQ/Exact.
+       (let ((bl (ann/make-annlimits (+ 4611686018427387904 r) 4096 33554432 64 4096 67108864)))
+         (and (res/err-p (ann/hnsw-decode blob bl))
+              (res/err-p (ann/ann-exact-topk data 8 q8 4 'l2 bl)))))
+      ((8)
+       ;; NaN / +Inf / -Inf injected at random lane in query across all engines.
+       (let* ((lane (fxmod r 8))
+              (bad (case (fxmod (fxshr r 8) 3) ((0) (f64-qnan)) ((1) (f64-pinf)) (else (f64-ninf))))
+              (bq (f32-vec-set q8 lane bad)))
+         (and (res/err-p (ann/hnsw-search idx bq 4))
+              (res/err-p (ann/pq-search pqi bq 4 0))
+              (res/err-p (ann/ivfpq-search ivf bq 4 2 0))
+              (res/err-p (ann/ann-exact-topk data 8 bq 4 'l2 lim)))))
+      ((9)
+       ;; Bad PQ / IVF-PQ dimensions & subspace counts (D % M != 0, M=0, K=0/257) + bad pq-from-codes bytes.
+       (let ((bad-m (if (fx= (fxand r 1) 0) 0 3))
+             (bad-k (if (fx= (fxand r 2) 0) 0 (fx+ 257 (fxmod r 100))))
+             (bad-c (u8-vec-set (ann/pqindex-codes pqi) (fxmod r 64) (fx+ 4 (fxmod (fxshr r 8) 252)))))
+         (and (res/err-p (ann/pq-build data 8 (ann/pq-config bad-m 4 4 1)))
+              (res/err-p (ann/pq-build data 8 (ann/pq-config 4 bad-k 4 1)))
+              (res/err-p (ann/pq-from-codes 16 8 4 4 (ann/pqindex-centroids pqi) bad-c lim))
+              (res/err-p (ann/ivfpq-build data 8 (ann/ivfpq-config 2 bad-m 4 4 4 1))))))
+      ((10)
+       ;; Bad k <= 0 / ef <= 0 / nprobe <= 0 across all search functions.
+       (let ((neg (fx- 0 (fxmod r 1000))))
+         (and (res/err-p (ann/hnsw-search idx q8 neg))
+              (res/err-p (ann/hnsw-search-ef idx q8 4 neg))
+              (res/err-p (ann/pq-search pqi q8 neg 0))
+              (res/err-p (ann/ivfpq-search ivf q8 4 neg 0))
+              (res/err-p (ann/ann-exact-topk data 8 q8 neg 'cosine lim)))))
+      ((11)
+       ;; Random out-of-range delete / deleted? / reconstruct ids (negative, >= n, wide BigInt).
+       (let ((bad-id (case (fxmod r 3) ((0) (fx- -1 (fxmod (fxshr r 4) 100)))
+                       ((1) (fx+ 16 (fxmod (fxshr r 4) 1000)))
+                       (else (+ 4611686018427387904 r)))))
+         (and (res/err-p (ann/hnsw-delete idx bad-id))
+              (res/err-p (ann/hnsw-deleted? idx bad-id))
+              (res/err-p (ann/pq-reconstruct pqi bad-id))
+              (res/err-p (ann/ivfpq-reconstruct ivf bad-id)))))
+      ((12)
+       ;; Random mismatched query lengths across all engines.
+       (let* ((qlen (if (fx= (fxmod r 15) 8) 7 (fxmod r 15)))
+              (mq (f32-vec-make qlen 0.5)))
+         (and (res/err-p (ann/hnsw-search idx mq 4))
+              (res/err-p (ann/pq-search pqi mq 4 0))
+              (res/err-p (ann/ivfpq-search ivf mq 4 2 0))
+              (res/err-p (ann/ann-exact-topk data 8 mq 4 'dot lim)))))
+      ((13)
+       ;; Random short garbage strings into hnsw-decode.
+       (let* ((nbytes (fxmod r 72))
+              ((sb !strbuf) (strbuf-new nbytes))
+              (s (fill-rand-str! 0 nbytes r sb)))
+         (res/err-p (ann/hnsw-decode s lim))))
+      (else
+       ;; Random valid tiny limits rejecting oversized allocations before allocating.
+       (let ((sl (ann/make-annlimits 2 8 16 4 8 128)))
+         (and (res/err-p (ann/hnsw-decode blob sl))
+              (res/err-p (ann/hnsw-build data 8 (ann/hnsw-config-limits 'l2 4 8 8 1 sl)))
+              (res/err-p (ann/pq-build data 8 (ann/pq-config-limits 4 4 4 1 sl)))))))))
+
+;; Fills nbytes deterministic pseudo-random bytes into sb.
+(def- fill-rand-str! ((i i64) (n i64) (s i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((st (rng-step s)))
+      (fill-rand-str! (fx+ i 1) n (car st) (strbuf-push-byte! sb (fxand (cdr st) 255))))))
+
+;; Runs rem hostile randomized mutation trials.
+(def- fuzz-loop ((rem i64) (seed i64) (idx ann/HnswIndex) (pqi ann/PqIndex) (ivf ann/IvfPqIndex)
+                 (data f32-vec) (q8 f32-vec) (blob str) (lim ann/AnnLimits)) -> bool
+  (if (fx<= rem 0)
+    t
+    (let* ((st (rng-step seed))
+           (r (cdr st))
+           (tag (fxmod rem 15)))
+      (if (fuzz-one tag r idx pqi ivf data q8 blob lim)
+        (fuzz-loop (fx- rem 1) (car st) idx pqi ivf data q8 blob lim)
+        (error (cat "FUZZ FAILURE tag=" (str tag) " r=" (str r)))))))
+
+;; Patches 8-byte f64 at off in blob and reseals trailing CRC32C.
+(def- patch-f64-crc ((blob str) (off i64) (val f64)) -> str
+  (let* ((body (cat (sub blob 0 off)
+                    (cat (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) val))
+                         (sub blob (fx+ off 8) (fx- (len blob) 4)))))
+         (crc (bytes-crc32c body 0 (len body))))
+    (cat body (bytes-u32 crc))))
+
+;; Verifies 'dot hnsw-insert scale bounds, centered-cosine subnormal-spread queries, and hostile AHN1 scale/center rejection.
+(def- test-scale-and-center-hardening ((l2-blob str)) -> bool
+  (let* ((d-tiny (f32-vec-set (f32-vec-make 4 0.0) 0 1.0e-25))
+         (dot-idx (must-ok "dot-tiny" (ann/hnsw-build d-tiny 4 (ann/hnsw-config 'dot 4 16 16 42))))
+         (v-big (f32-vec-set (f32-vec-make 4 0.0) 0 1.0e15))
+         (e-dot (must-ok "dot-empty" (ann/hnsw-build-empty 4 (ann/hnsw-config 'dot 4 16 16 42))))
+         (v-max (f32-vec-set (f32-vec-make 4 0.0) 0 3.0e38))
+         (dc0 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 8 0.0) 0 1.0) 1 1.0e-44) 4 1.0) 5 2.0e-44))
+         (c-idx (must-ok "cos-sub" (ann/hnsw-build dc0 4 (ann/hnsw-config 'cosine 4 16 16 42))))
+         (q-opp (f32-vec-set (f32-vec-make 4 0.0) 0 -1.0))
+         (c-hits (must-ok "cos-search" (ann/hnsw-search c-idx q-opp 2)))
+         (c-blob (must-ok "cos-enc" (ann/hnsw-encode c-idx)))
+         (b-big-sc (patch-f64-crc c-blob 60 1.0e40))
+         (b-bad-ctr (patch-f64-crc c-blob 68 10.0))
+         (b-tiny-sc (patch-f64-crc l2-blob 60 1.0e-154)))
+    (and (check! (res/err-p (ann/hnsw-insert dot-idx v-big)) "dot insert refuses f32 slab overflow")
+         (check! (match (ann/hnsw-insert e-dot v-max)
+                   ((res/Ok idx1) (match (ann/hnsw-encode idx1) ((res/Ok b) (res/ok-p (ann/hnsw-decode-default b))) (_ nil)))
+                   (_ nil))
+                 "empty dot insert of 3e38 vector succeeds and round-trips")
+         (check! (and (fx= (len c-hits) 2)
+                      (f64= (f64- (ann/annhit-dist (vec-ref c-hits 0)) (ann/annhit-dist (vec-ref c-hits 0))) 0.0)
+                      (f64= (f64- (ann/annhit-dist (vec-ref c-hits 1)) (ann/annhit-dist (vec-ref c-hits 1))) 0.0))
+                 "centered cosine subnormal-spread query returns all 2 finite hits")
+         (check! (res/err-p (ann/hnsw-decode-default b-big-sc)) "hostile centered cosine scale=1e40 rejected")
+         (check! (res/err-p (ann/hnsw-decode-default b-bad-ctr)) "hostile centered cosine center norm>1 rejected")
+         (check! (res/err-p (ann/hnsw-decode-default b-tiny-sc)) "hostile L2 tiny scale=1e-154 rejected"))))
+
+;; Fills n * d deterministic f32 coordinates for deep O(1)-stack Wasm32 --wasm-no-tail-call HNSW build stress.
+(def- fill-hnsw-stress ((v !f32-vec) (i i64) (tot i64) (st i64)) -> f32-vec
+  (if (fx>= i tot) v
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (val (f64/ (f64 (fx- (fxmod nx 2001) 1000)) 1000.0)))
+      (fill-hnsw-stress (f32-vec-set v i val) (fx+ i 1) tot nx))))
+
+;; Verifies HNSW builder inserts 600 vectors in O(1) stack on Wasm32 --wasm-no-tail-call and returns 5 finite hits.
+(def- test-hnsw-deep-stack ((q8 f32-vec)) -> bool
+  (let* ((d600 (fill-hnsw-stress (f32-vec-make 4800 0.0) 0 4800 424242))
+         (idx (must-ok "hnsw-600" (ann/hnsw-build d600 8 (ann/hnsw-config 'l2 8 16 16 42))))
+         (hits (must-ok "hnsw-600-q" (ann/hnsw-search idx q8 5))))
+    (and (fx= (len hits) 5)
+         (f64= (f64- (ann/annhit-dist (vec-ref hits 0)) (ann/annhit-dist (vec-ref hits 0))) 0.0))))
+
+;; Verifies exact-tiled-chunk respects AnnLimits max-lanes when k and nq are large.
+(def- test-exact-tiled-cap () -> bool
+  (let* ((d1000 (fill-hnsw-stress (f32-vec-make 1000 0.0) 0 1000 13579))
+         (q64 (fill-hnsw-stress (f32-vec-make 64 0.0) 0 64 24680))
+         (tight (ann/ann-limits 4096 64 4096 16 1024 67108864))
+         (batch (must-ok "exact-tiled-cap" (ann/ann-exact-topk-batch d1000 1 q64 1000 'l2 tight))))
+    (and (fx= (len batch) 64)
+         (fx= (len (vec-ref batch 0)) 1000)
+         (fx= (len (vec-ref batch 63)) 1000))))
+
+;; Generates a clustered low-rank + tie-vector f32 matrix (n=300, d=64) to exercise MGS subspace pruning & seed masking.
+(def- fill-clustered-64 ((v !f32-vec) (i i64) (n i64) (d i64) (st i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((c (fxmod i 6)) (base (fx* i d))
+           ((v1 !f32-vec) (fill-clustered-row v base 0 d c (fx+ st (fx* i 97)))))
+      (fill-clustered-64 v1 (fx+ i 1) n d (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))))
+
+;; Fills one d-dimensional row concentrated on 8 basis coordinates plus small noise so MGS captures high energy.
+(def- fill-clustered-row ((v !f32-vec) (base i64) (j i64) (d i64) (c i64) (st i64)) -> !f32-vec
+  (if (fx>= j d) v
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (noise (f64* (f64/ (f64 (fx- (fxmod nx 201) 100)) 1000.0) 0.25))
+           (sig (if (fx< j 8) (f64* (f64 (fx- (fxmod (fx+ (fx* c 3) j) 7) 3)) 2.0) 0.0)))
+      (fill-clustered-row (f32-vec-set v (fx+ base j) (f64+ sig noise)) base (fx+ j 1) d c nx))))
+
+;; Copies row src into row dst of a flat d-column f32 matrix to inject exact distance ties.
+(def- copy-row-f32 ((v !f32-vec) (src i64) (dst i64) (j i64) (d i64)) -> f32-vec
+  (if (fx>= j d) v
+    (let ((val (f32-vec-ref v (fx+ src j))))
+      (copy-row-f32 (f32-vec-set v (fx+ dst j) val) src dst (fx+ j 1) d))))
+
+;; Checks exact ID, distance, and uniqueness parity between two sorted top-k AnnHit vectors.
+(def- hits-exact-eq ((a (vec ann/AnnHit)) (b (vec ann/AnnHit)) (i i64) (k i64)) -> bool
+  (if (fx>= i k) t
+    (let* ((ha (vec-ref a i)) (hb (vec-ref b i))
+           (ia (ann/annhit-id ha)) (ib (ann/annhit-id hb))
+           (da (ann/annhit-dist ha)) (db (ann/annhit-dist hb))
+           (dd (f64- da db)) (ad (if (f64< dd 0.0) (f64- 0.0 dd) dd))
+           (prev-ok (if (fx= i 0) t (not (= ia (ann/annhit-id (vec-ref a (fx- i 1))))))))
+      (if (and prev-ok (= ia ib) (f64< ad 1.0e-9))
+        (hits-exact-eq a b (fx+ i 1) k)
+        nil))))
+
+;; Compares batched exact top-k results against brute-force single-query exact top-k for every query 0..nq-1.
+(def- verify-batch-vs-single ((data f32-vec) (d i64) (qs f32-vec) (batch (vec (vec ann/AnnHit)))
+                              (k i64) (metric (or 'l2 'cosine 'dot)) (q i64) (nq i64)) -> bool
+  (if (fx>= q nq) t
+    (let* ((qrow (vec-sub qs (fx* q d) (fx* (fx+ q 1) d)))
+           (ref (must-ok "ref-exact" (ann/ann-exact-topk data d qrow k metric (ann/default-ann-limits))))
+           (got (vec-ref batch q)))
+      (if (and (fx= (len got) k) (fx= (len ref) k) (hits-exact-eq got ref 0 k))
+        (verify-batch-vs-single data d qs batch k metric (fx+ q 1) nq)
+        nil))))
+
+;; Regression: verifies MGS subspace pruning (low-rank clustered + exact ties), isotropic fallback, and parallel batch
+;; exact parity for L2, cosine, and dot metrics at n=300, d=64, k=10.
+(def- test-subspace-exact-parity () -> bool
+  (let* ((n 300) (d 64) (nq 8) (k 10) (lim (ann/default-ann-limits))
+         ((c0 !f32-vec) (fill-clustered-64 (f32-vec-make (fx* n d) 0.0) 0 n d 777123))
+         (c1 (copy-row-f32 c0 (fx* 5 d) (fx* 270 d) 0 d))
+         ((qc !f32-vec) (fill-clustered-64 (f32-vec-make (fx* nq d) 0.0) 0 nq d 999321))
+         (qc1 (copy-row-f32 qc 0 0 0 d))
+         (iso (fill-hnsw-stress (f32-vec-make (fx* n d) 0.0) 0 (fx* n d) 515151))
+         (qiso (fill-hnsw-stress (f32-vec-make (fx* nq d) 0.0) 0 (fx* nq d) 616161))
+         (b-l2 (must-ok "sub-l2" (ann/ann-exact-topk-batch c1 d qc1 k 'l2 lim)))
+         (b-l2p (must-ok "sub-l2p" (ann/ann-exact-topk-batch-par c1 d qc1 k 'l2 lim 4)))
+         (b-cos (must-ok "sub-cos" (ann/ann-exact-topk-batch c1 d qc1 k 'cosine lim)))
+         (b-dot (must-ok "sub-dot" (ann/ann-exact-topk-batch c1 d qc1 k 'dot lim)))
+         (b-iso (must-ok "sub-iso" (ann/ann-exact-topk-batch iso d qiso k 'l2 lim))))
+    (and (verify-batch-vs-single c1 d qc1 b-l2 k 'l2 0 nq)
+         (verify-batch-vs-single c1 d qc1 b-l2p k 'l2 0 nq)
+         (verify-batch-vs-single c1 d qc1 b-cos k 'cosine 0 nq)
+         (verify-batch-vs-single c1 d qc1 b-dot k 'dot 0 nq)
+         (verify-batch-vs-single iso d qiso b-iso k 'l2 0 nq))))
+
+;; Deterministic hash in [-1, 1) for (a, b).
+(def- h11 ((a i64) (b i64)) -> f64
+  (let* ((x (fxand (fx+ (fx* a 1103515245) (fx* b 12345)) 2147483647))
+         (y (fxand (fx* (fxxor x (fxshr x 13)) 1274126177) 2147483647))
+         (z (fxxor y (fxshr y 16))))
+    (f64- (f64/ (f64 (fxand z 2147483647)) 1073741824.0) 1.0)))
+
+;; Rank-8 cluster center coordinate j of cluster c.
+(def- clu-ctr ((c i64) (j i64) (r i64) (acc f64)) -> f64
+  (if (fx>= r 8) acc (clu-ctr c j (fx+ r 1) (f64+ acc (f64* (h11 (fx+ (fx* c 8) r) 17) (h11 r (fx+ j 1000)))))))
+
+;; Fills an id-ordered clustered matrix: rows i..i+15 share a rank-8 cluster center (sorted-by-cluster corpora).
+(def- fill-sorted-clusters ((v !f32-vec) (i i64) (n i64) (d i64) (j i64)) -> !f32-vec
+  (cond
+    ((fx>= i n) v)
+    ((fx>= j d) (fill-sorted-clusters v (fx+ i 1) n d 0))
+    (t (fill-sorted-clusters (f32-vec-set v (fx+ (fx* i d) j) (f64+ (f64* 10.0 (clu-ctr (fx/ i 16) j 0 0.0)) (f64* 0.5 (h11 (fx+ i 7) (fx+ j 3)))))
+                             i n d (fx+ j 1)))))
+
+;; Queries: data row (q * 37 mod n) plus 0.01 jitter.
+(def- fill-cluster-queries ((v !f32-vec) (data f32-vec) (q i64) (nq i64) (n i64) (d i64) (j i64)) -> !f32-vec
+  (cond
+    ((fx>= q nq) v)
+    ((fx>= j d) (fill-cluster-queries v data (fx+ q 1) nq n d 0))
+    (t (let ((x (f64+ (f32-vec-ref data (fx+ (fx* (fxmod (fx* q 37) n) d) j)) (f64* 0.01 (h11 (fx+ q 99) j)))))
+         (fill-cluster-queries (f32-vec-set v (fx+ (fx* q d) j) x) data q nq n d (fx+ j 1))))))
+
+;; Regression: ProjChunk pruning must not use the worst key of a partially filled beam (threads > n / kcand makes
+;; chunk 0 smaller than kcand); threads 64 and 256 must return exactly the threads=1 top-k on sorted clusters.
+(def- test-proj-partial-beam () -> bool
+  (let* ((n 2048) (d 64) (nq 32) (lim (ann/default-ann-limits))
+         (data (fill-sorted-clusters (f32-vec-make (fx* n d) 0.0) 0 n d 0))
+         (qs (fill-cluster-queries (f32-vec-make (fx* nq d) 0.0) data 0 nq n d 0))
+         (b1 (must-ok "pb-1" (ann/ann-exact-topk-batch-par data d qs 20 'l2 lim 1)))
+         (b64 (must-ok "pb-64" (ann/ann-exact-topk-batch-par data d qs 20 'l2 lim 64)))
+         (b256 (must-ok "pb-256" (ann/ann-exact-topk-batch-par data d qs 20 'l2 lim 256))))
+    (and (batch-same? b1 b64 0 nq) (batch-same? b1 b256 0 nq))))
+
+;; True when two batches hold identical (id, dist) hits for queries [q..nq).
+(def- batch-same? ((a (vec (vec ann/AnnHit))) (b (vec (vec ann/AnnHit))) (q i64) (nq i64)) -> bool
+  (cond
+    ((fx>= q nq) t)
+    ((not (fx= (len (vec-ref a q)) (len (vec-ref b q)))) nil)
+    ((not (hits-exact-eq (vec-ref a q) (vec-ref b q) 0 (len (vec-ref a q)))) nil)
+    (t (batch-same? a b (fx+ q 1) nq))))
+
+;; Regression: ann-ln must terminate cleanly on 0, negative, NaN, +Inf, -Inf, and subnormal inputs (no hang in ln-reduce).
+(def- test-ann-ln-domain () -> bool
+  (let* ((l0 (annh/ann-ln 0.0))
+         (ln1 (annh/ann-ln -1.0))
+         (lnan (annh/ann-ln (f64-qnan)))
+         (lpinf (annh/ann-ln (f64-pinf)))
+         (lninf (annh/ann-ln (f64-ninf)))
+         (l1 (annh/ann-ln 1.0))
+         (lsub (annh/ann-ln 4.9406564584124654e-324)))
+    (and (f64= l0 (f64-ninf))
+      (not (f64= ln1 ln1))
+      (not (f64= lnan lnan))
+      (f64= lpinf (f64-pinf))
+      (not (f64= lninf lninf))
+      (f64< (if (f64< l1 0.0) (f64- 0.0 l1) l1) 1.0e-12)
+      (f64< lsub -740.0)
+      (f64> lsub -750.0))))
+
+
+;; Fills an n x d matrix with group-size gs exact duplicate copies per low-rank cluster prototype (triggers H2 beam retry).
+(def- fill-dup-subspace ((v !f32-vec) (i i64) (n i64) (d i64) (gs i64)) -> f32-vec
+  (if (fx>= i n) v
+    (fill-dup-subspace (fill-dup-sub-row v (fx* i d) 0 d (fx/ i gs)) (fx+ i 1) n d gs)))
+
+;; Fills one row of a low-rank duplicate-group matrix (strong signal on dims 0..11, small jitter on 12..d-1).
+(def- fill-dup-sub-row ((v !f32-vec) (base i64) (j i64) (d i64) (grp i64)) -> !f32-vec
+  (if (fx>= j d) v
+    (let* ((h (fxand (fx+ (fx* (fx+ grp 1) 2654435761) (fx* (fx+ j 1) 40503)) 65535))
+           (val (if (fx< j 12) (f64 (fx- (fxmod h 7) 3)) (f64* 0.05 (f64 (fx- (fxmod h 5) 2))))))
+      (fill-dup-sub-row (f32-vec-set v (fx+ base j) val) base (fx+ j 1) d grp))))
+
+;; Fills an n x d tie-heavy integer grid on dims 0..7 in {-2,-1,0,1,2} (zeros on 8..d-1) for H2 subspace tie retry.
+(def- fill-int-grid64 ((v !f32-vec) (i i64) (n i64) (d i64)) -> f32-vec
+  (if (fx>= i n) v
+    (fill-int-grid64 (fill-int-grid-row v (fx* i d) 0 d (fx+ (fx* i 1315423911) 17)) (fx+ i 1) n d)))
+
+;; Fills one row of the tie-heavy integer grid.
+(def- fill-int-grid-row ((v !f32-vec) (base i64) (j i64) (d i64) (st i64)) -> !f32-vec
+  (if (fx>= j d) v
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (val (if (fx< j 8) (f64 (fx- (fxmod nx 5) 2)) 0.0)))
+      (fill-int-grid-row (f32-vec-set v (fx+ base j) val) base (fx+ j 1) d nx))))
+
+;; Regression: exercises the actual MGS subspace path (n=2048, d=64, 32 queries) plus two-tier H2 wider-beam retry
+;; on 25-way duplicates, tie-heavy integer grids, and 64-way overflow duplicates (falling back to exact f64), across L2/cosine/dot.
+(def- test-subspace-m3-h2-retry () -> bool
+  (let* ((n 2048) (d 64) (nq 32) (k 10) (lim (ann/default-ann-limits))
+         (dup25 (fill-dup-subspace (f32-vec-make (fx* n d) 0.0) 0 n d 25))
+         (q25 (vec-sub dup25 0 (fx* nq d)))
+         (b-l2 (must-ok "m3-l2" (ann/ann-exact-topk-batch dup25 d q25 k 'l2 lim)))
+         (b-l2p (must-ok "m3-l2p" (ann/ann-exact-topk-batch-par dup25 d q25 k 'l2 lim 4)))
+         (b-cos (must-ok "m3-cos" (ann/ann-exact-topk-batch dup25 d q25 k 'cosine lim)))
+         (b-dot (must-ok "m3-dot" (ann/ann-exact-topk-batch dup25 d q25 k 'dot lim)))
+         (grid (fill-int-grid64 (f32-vec-make (fx* n d) 0.0) 0 n d))
+         (qgrid (vec-sub grid 0 (fx* nq d)))
+         (g-1c (must-ok "m3-g1" (ann/ann-exact-topk-batch grid d qgrid k 'l2 lim)))
+         (g-4c (must-ok "m3-g4" (ann/ann-exact-topk-batch-par grid d qgrid k 'l2 lim 4)))
+         (dup64 (fill-dup-subspace (f32-vec-make (fx* n d) 0.0) 0 n d 64))
+         (q64 (vec-sub dup64 0 (fx* nq d)))
+         (o-1c (must-ok "m3-o1" (ann/ann-exact-topk-batch dup64 d q64 k 'l2 lim))))
+    (and (verify-batch-vs-single dup25 d q25 b-l2 k 'l2 0 nq)
+         (batch-same? b-l2 b-l2p 0 nq)
+         (verify-batch-vs-single dup25 d q25 b-cos k 'cosine 0 nq)
+         (verify-batch-vs-single dup25 d q25 b-dot k 'dot 0 nq)
+         (verify-batch-vs-single grid d qgrid g-1c k 'l2 0 nq)
+         (batch-same? g-1c g-4c 0 nq)
+         (verify-batch-vs-single dup64 d q64 o-1c k 'l2 0 nq))))
+
+;; Verifies ann-build-slab rejects 61-bit wrapped, negative, oversized, and truncated dimensions with Err (0 raises).
+(def- test-slab-61b-wrap () -> bool
+  (let ((buf (f32-vec-make 4 1.0)))
+    (and (res/err-p (annh/ann-build-slab 0 buf 1073741824 2147483648))
+         (res/err-p (annh/ann-build-slab 0 buf 2 576460752303423488))
+         (res/err-p (annh/ann-build-slab 0 buf -1 4))
+         (res/err-p (annh/ann-build-slab 0 buf 4 0))
+         (res/err-p (annh/ann-build-slab 0 buf 4 33554425))
+         (res/err-p (annh/ann-build-slab 0 buf 2 4))
+         (res/ok-p (annh/ann-build-slab 0 buf 1 4)))))
+
+;; Fills a deterministic synthetic point cloud for the 1024-centroid IVF-PQ k-means++ O(1)-stack regression.
+(def- fill-kmpp-pts ((v !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v
+    (fill-kmpp-pts (f32-vec-set v i (f64+ (f64 (fxmod i 97)) (f64* 0.01 (f64 i)))) (fx+ i 1) n)))
+
+;; Verifies IVF-PQ k-means++ seeding with nlist=1024 stays O(1) stack on Wasm32 --wasm-no-tail-call.
+(def- test-ivfpq-kmpp-o1-stack () -> bool
+  (let* ((n 1500) (d 4)
+         (pts (fill-kmpp-pts (f32-vec-make (fx* n d) 0.0) 0 (fx* n d)))
+         (cfg (ann/ivfpq-config 1024 2 4 1 1 42)))
+    (match (ann/ivfpq-build pts d cfg)
+      ((res/Ok _) t)
+      ((res/Err _) nil))))
+
+;; Executes all crafted wide-int, binary-attack, H2/M3/M5 regression, domain-error, and 60,000 randomized fuzz checks.
+(def main () -> str
+  (let* ((lim (ann/default-ann-limits))
+         (data (make-fixture-data))
+         (q8 (f32-vec-from-list (list 0.1 -0.2 0.3 -0.4 0.5 -0.6 0.7 -0.8)))
+         (idx (must-ok "fix-hnsw" (ann/hnsw-build data 8 (ann/hnsw-config 'l2 4 16 16 42))))
+         (pqi (must-ok "fix-pq" (ann/pq-build data 8 (ann/pq-config 4 4 6 42))))
+         (ivf (must-ok "fix-ivf" (ann/ivfpq-build data 8 (ann/ivfpq-config 2 4 4 6 6 42))))
+         (blob (must-ok "fix-enc" (ann/hnsw-encode idx)))
+         (_1 (check! (test-wide-ints idx pqi ivf data q8 blob) "wide ints"))
+         (_2 (check! (test-crafted-blobs blob q8) "crafted blobs"))
+         (_3 (check! (test-domain-errors idx pqi ivf data q8) "domain errors"))
+         (_3b (check! (test-scale-and-center-hardening blob) "scale and center hardening"))
+         (_3c (check! (test-hnsw-deep-stack q8) "hnsw 600-vec O(1) Wasm32 stack"))
+         (_3d (check! (test-exact-tiled-cap) "exact-tiled-chunk AnnLimits max-lanes cap"))
+         (_3e (check! (test-subspace-exact-parity) "MGS subspace pruning & tie exact parity"))
+         (_3f (check! (test-proj-partial-beam) "ProjChunk pruning with a partial beam (threads 64/256)"))
+         (_3g (check! (test-ann-ln-domain) "ann-ln IEEE-754 edge domains terminate cleanly"))
+         (_3h (check! (test-subspace-m3-h2-retry) "MGS subspace n=2048 d=64 32q & H2 two-tier beam retry"))
+         (_3i (check! (test-slab-61b-wrap) "ann-build-slab 61-bit dimension wraparound fail-closed"))
+         (_3j (check! (test-ivfpq-kmpp-o1-stack) "ivfpq nlist=1024 k-means++ O(1) Wasm32 stack"))
+         (_4 (check! (fuzz-loop 60000 20261206 idx pqi ivf data q8 blob lim) "60000 fuzz trials")))
+    "ANN_EDGE_OK 60000_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED"))

@@ -249,7 +249,7 @@
     (and (equal m "x86_64") (sh/file-p "/proc/cpuinfo") (s/contains (read-file "/proc/cpuinfo") " fma"))))
 
 ;; Entry: [--fast|--full] [DIR] runs the suite; --valgrind VG DIR runs only the Memcheck tier for
-;; tests/run_sanitizers_test.aln.
+;; tests/tooling/run_sanitizers_test.aln.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let ((args (cdr (sys-argv))))
     (if (and (pairp args) (equal (car args) "--valgrind") (pairp (cdr args)) (pairp (cdr (cdr args))))

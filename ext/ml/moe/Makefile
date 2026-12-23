@@ -199,7 +199,7 @@ ptx-check: emit_moe_ptx.aln ptxas_check.aln moe_deps.aln $(MOE_PTX_SRCS) $(MOE_P
 	echo "[PASS] ptxas verified all 62 Pure-Alien MoE kernels, each with its own resource line (0 warnings, 0 stack, 0 spills, sm_80 + sm_90a)"
 
 test-moe: check-headers ptx-check
-	@set -eu; arun="$(ALIEN_RUN_ABS)"; cd ../../.. && "$$arun" --lib-dir lib tests/ml/m39_moe_cuda_pure_aln_test.aln
+	@set -eu; arun="$(ALIEN_RUN_ABS)"; cd ../../.. && "$$arun" --lib-dir lib tests/ml/llm/m39_moe_cuda_pure_aln_test.aln
 
 GENCODE_dual  := -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,code=sm_90a
 GENCODE_sm_80 := -gencode arch=compute_80,code=sm_80

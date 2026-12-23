@@ -1415,10 +1415,10 @@ prefix, no sibling collisions), carry a banner plus a 1 to 2 line `;;` docblock 
   - **File:** `tools/xa_run_tests.aln`
 - **5:**
   - **List:** module list
-  - **File:** `tests/run_air_m5b_selftest.aln`
+  - **File:** `tests/air/run_air_m5b_selftest.aln`
 - **6:**
   - **List:** module list
-  - **File:** `tests/run_alien_s_num_selftest.aln`
+  - **File:** `tests/alien_s/run_alien_s_num_selftest.aln`
 
 Phase 0 (`xat-phase0-modlist-sync`) checks exact ordered parity. Result: 163 entries (143 core + 20 ACR). Then
 `make -B assemble`, `make templates-check` (expected clean), Stage-2 == Stage-3.

@@ -2103,7 +2103,7 @@
           (or (xal-st-reader-parity) (xal-st-name-escape) (xal-st-cache-checks) (xal-st-a64-tests) (xal-st-dbg-parity) (xal-st-cgroup-workers) (xal-st-comp-err-order) (xal-st-cli-hardening))))
     (progn
       (if (null (xal-rc-corpus-path))
-        (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
+        (print "[SKIP] reader-corpus: tests/tooling/reader_corpus.aln not found (run from the repo root)")
         nil)
       (print (cat (if (null rerr) "[PASS] " "[FAIL] ") "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers"
                   (if (null rerr) "" (cat ": " rerr))))

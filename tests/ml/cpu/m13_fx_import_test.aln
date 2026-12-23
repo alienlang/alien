@@ -1,0 +1,1322 @@
+;;; tests/ml/cpu/m13_fx_import_test.aln -- FX graph import compiler tests.
+;;;
+;;; Pure unit tests cover malformed JSON, duplicate keys/ids, cycles, forward
+;;; and missing references, bad shapes and weight extents, unsupported ops,
+;;; weight-id path traversal, NaN/Inf weights, and GEMM_EPI fusion with a
+;;; safe-fanout rule. The E2E section exercises native Alien bundles through
+;;; the CPU daemon and the alien-fx-import.aln CLI without Python or PyTorch.
+;;;
+;;; Run from the repo root:
+;;;   build/alien --lib-dir lib --file tests/ml/cpu/m13_fx_import_test.aln --run main
+
+(import str :as strx)
+(import sjson :as j)
+(import sh :as sh)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.fx_import :as fx)
+
+;; Asserts cond-val is truthy, raising a descriptive error otherwise.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts structural equality between expected and actual values.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Asserts res is (ok . val) and returns val.
+(def- assert-ok ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts res is (err . msg) and returns t.
+(def- assert-err ((name str) (res (pair sym any))) -> bool
+  (if (and (pairp res) (eq (car res) 'err))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+;; Asserts fx-compile rejects graph/weights and returns t.
+(def- bad-compile ((label str) (graph str) (weights str)) -> bool !try
+  (assert-err label (fx/fx-compile graph weights)))
+
+;; Returns |x| for f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; ---------------------------------------------------------------------------
+;; JSON and safetensors fixture builders
+;; ---------------------------------------------------------------------------
+
+;; Renders a list of strings as a JSON string array.
+(def- json-str-list ((xs (list str)) (acc str)) -> str
+  (if (null xs)
+    (cat "[" acc "]")
+    (json-str-list (cdr xs)
+                   (cat acc (if (equal acc "") "" ", ") "\"" (car xs) "\""))))
+
+;; Renders a list of dimensions as a JSON number array.
+(def- shape-json ((dims (list i64)) (acc str)) -> str
+  (if (null dims)
+    (cat "[" acc "]")
+    (shape-json (cdr dims)
+                (cat acc (if (equal acc "") "" ", ") (str (car dims))))))
+
+;; Renders one typed tensor descriptor {id, dtype, shape}.
+(def- desc-json ((id str) (dtype str) (dims (list i64))) -> str
+  (cat "{\"id\":\"" id "\",\"dtype\":\"" dtype "\",\"shape\":" (shape-json dims "") "}"))
+
+;; Renders one graph node with id, dtype, shape, op, args and attrs.
+(def- node-json ((id str) (dtype str) (dims (list i64)) (op str)
+                 (args (list str)) (attrs str)) -> str
+  (cat "{\"id\":\"" id "\",\"dtype\":\"" dtype "\",\"shape\":" (shape-json dims "")
+       ",\"op\":\"" op "\",\"args\":" (json-str-list args "")
+       ",\"attrs\":" attrs "}"))
+
+;; Renders a full graph document from descriptor/node JSON fragments.
+(def- graph-json ((inputs str) (weights str) (nodes str) (outputs str)) -> str
+  (cat "{\"version\":1,\"inputs\":[" inputs "],\"weights\":[" weights
+       "],\"nodes\":[" nodes "],\"outputs\":[" outputs "]}"))
+
+;; Renders a graph document with an explicit version fragment.
+(def- graph-json-ver ((ver str) (inputs str) (weights str) (nodes str) (outputs str)) -> str
+  (cat "{\"version\":" ver ",\"inputs\":[" inputs "],\"weights\":[" weights
+       "],\"nodes\":[" nodes "],\"outputs\":[" outputs "]}"))
+
+;; Encodes n as an 8-byte little-endian unsigned header length.
+(def- encode-u64-le ((n i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand n 255))
+                      (bytes-byte (fxand (fxshr n 8) 255))
+                      (bytes-byte (fxand (fxshr n 16) 255))
+                      (bytes-byte (fxand (fxshr n 24) 255))
+                      (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+
+;; Builds a raw safetensors byte string from a header JSON string and payload.
+(def- make-st ((hdr str) (payload str)) -> str
+  (cat (encode-u64-le (len hdr)) hdr payload))
+
+;; Encodes f64 values as little-endian f32 bytes.
+(def- f32-bytes-loop ((vals (list f64)) (acc (list str))) -> str
+  (if (null vals)
+    (bytes-concat (reverse acc))
+    (f32-bytes-loop (cdr vals) (cons (bytes-u32 (bc/f32-to-bits (car vals))) acc))))
+
+;; Encodes a list of f64 values as little-endian f32 bytes.
+(def- f32-bytes ((vals (list f64))) -> str
+  (f32-bytes-loop vals nil))
+
+;; Encodes raw f32 bit patterns as little-endian bytes.
+(def- f32-bits-loop ((bits (list i64)) (acc (list str))) -> str
+  (if (null bits)
+    (bytes-concat (reverse acc))
+    (f32-bits-loop (cdr bits) (cons (bytes-u32 (car bits)) acc))))
+
+;; Encodes a list of raw f32 bit patterns as little-endian bytes.
+(def- f32-bits ((bits (list i64))) -> str
+  (f32-bits-loop bits nil))
+
+;; Renders one safetensors header entry for name with dtype, shape and offsets.
+(def- st-entry ((name str) (dtype str) (dims (list i64)) (lo i64) (hi i64)) -> str
+  (cat "\"" name "\":{\"dtype\":\"" dtype "\",\"shape\":" (shape-json dims "")
+       ",\"data_offsets\":[" (str lo) ", " (str hi) "]}"))
+
+;; Builds the standard 2x2 identity weight file used by the valid graphs.
+(def- valid-weights () -> str
+  (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) "}")
+           (f32-bytes (list 1.0 0.0 0.0 1.0))))
+
+;; Builds the linear graph: y = linear(x, w) with 2x2 f32 tensors.
+(def- linear-graph () -> str
+  (graph-json (desc-json "x" "f32" (list 2 2))
+              (desc-json "w" "f32" (list 2 2))
+              (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+              (desc-json "y" "f32" (list 2 2))))
+
+;; Builds a graph applying activation op to the linear output.
+(def- fused-graph ((op str) (out str)) -> str
+  (graph-json (desc-json "x" "f32" (list 2 2))
+              (desc-json "w" "f32" (list 2 2))
+              (cat (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+                   ","
+                   (node-json out "f32" (list 2 2) op (list "y") "{}"))
+              (desc-json out "f32" (list 2 2))))
+
+;; Checks an epilogue residual without a separate addition or a broadcast.
+(def- residual-graph ((reversed-order bool)) -> str
+  (graph-json (desc-json "x" "f32" (list 2 2))
+              (desc-json "w" "f32" (list 2 2))
+              (cat (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}") ","
+                   (node-json "z" "f32" (list 2 2) "add" (if reversed-order (list "x" "y") (list "y" "x")) "{}"))
+              (desc-json "z" "f32" (list 2 2))))
+
+;; Builds a graph whose linear output fans out to two consumers.
+(def- fanout-graph () -> str
+  (graph-json (desc-json "x" "f32" (list 2 2))
+              (desc-json "w" "f32" (list 2 2))
+              (cat (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+                   ","
+                   (node-json "z" "f32" (list 2 2) "silu" (list "y") "{}")
+                   ","
+                   (node-json "a" "f32" (list 2 2) "add" (list "y" "z") "{}"))
+              (desc-json "a" "f32" (list 2 2))))
+
+;; ---------------------------------------------------------------------------
+;; Plan-line inspection helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns the plan lines containing needle, preserving order.
+(def- lines-with-loop ((lines (list str)) (needle str) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (lines-with-loop (cdr lines) needle
+                     (if (strx/contains (car lines) needle) (cons (car lines) acc) acc))))
+
+;; Returns the plan lines containing needle.
+(def- lines-with ((lines (list str)) (needle str)) -> (list str)
+  (lines-with-loop lines needle nil))
+
+;; Returns the whitespace-separated fields of one plan line.
+(def- line-fields ((line str)) -> (list str)
+  (strx/split-ws line))
+
+;; Returns t iff line is a GEMM_EPI line whose epilogue token equals epi.
+(def- gemm-epi-kind-p ((line str) (epi str)) -> bool
+  (let ((fields (line-fields line)))
+    (and (fx>= (len fields) 2)
+         (equal (nth 0 fields) "GEMM_EPI")
+         (equal (nth 1 fields) epi))))
+
+;; Returns t iff any plan line is a GEMM_EPI line with the given epilogue.
+(def- has-gemm-epi-loop ((lines (list str)) (epi str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((gemm-epi-kind-p (car lines) epi) t)
+    (t (has-gemm-epi-loop (cdr lines) epi))))
+
+;; Returns t iff any plan line is a GEMM_EPI line with the given epilogue.
+(def- has-gemm-epi ((lines (list str)) (epi str)) -> bool
+  (has-gemm-epi-loop lines epi))
+
+;; Counts GEMM_EPI lines in the plan.
+(def- count-gemm-epi-loop ((lines (list str)) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((fields (line-fields (car lines))))
+      (count-gemm-epi-loop (cdr lines)
+                           (if (and (fx> (len fields) 0) (equal (nth 0 fields) "GEMM_EPI"))
+                             (fx+ acc 1)
+                             acc)))))
+
+;; Counts GEMM_EPI lines in the plan.
+(def- count-gemm-epi ((lines (list str))) -> i64
+  (count-gemm-epi-loop lines 0))
+
+;; ---------------------------------------------------------------------------
+;; Pure unit tests: malformed JSON and schema validation
+;; ---------------------------------------------------------------------------
+
+;; Rejects every malformed JSON document in cases.
+(def- bad-json-loop ((cases (list str)) (weights str)) -> bool !try
+  (if (null cases)
+    t
+    (let ((_ (bad-compile "malformed JSON" (car cases) weights)))
+      (bad-json-loop (cdr cases) weights))))
+
+;; Verifies malformed JSON, wrong top-level types and bad version fields fail.
+(def- test-malformed-json! () -> bool (!io !try)
+  (let ((weights (valid-weights)))
+    (bad-json-loop (list "" "{" "{\"version\":1" "[]" "null" "123" "\"x\""
+                         "{\"version\":1,\"inputs\":[],\"weights\":[],\"nodes\":[],\"outputs\":[]} trailing"
+                         "{\"version\":1,\"inputs\":[],\"weights\":[],\"nodes\":[],\"outputs\":[],}"
+                         "{'version':1}")
+                   weights)
+    (bad-compile "top level must be an object" "{\"version\":1}" weights)
+    (bad-compile "inputs must be an array"
+                 "{\"version\":1,\"inputs\":{},\"weights\":[],\"nodes\":[],\"outputs\":[]}" weights)
+    (bad-compile "version 2 rejected"
+                 (graph-json-ver "2" (desc-json "x" "f32" (list 2 2))
+                                 (desc-json "w" "f32" (list 2 2))
+                                 (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+                                 (desc-json "y" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "version 0 rejected"
+                 (graph-json-ver "0" (desc-json "x" "f32" (list 2 2))
+                                 (desc-json "w" "f32" (list 2 2))
+                                 (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+                                 (desc-json "y" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "string version rejected"
+                 (graph-json-ver "\"1\"" (desc-json "x" "f32" (list 2 2))
+                                 (desc-json "w" "f32" (list 2 2))
+                                 (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+                                 (desc-json "y" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "missing version rejected"
+                 "{\"inputs\":[],\"weights\":[],\"nodes\":[],\"outputs\":[]}" weights)
+    (bad-compile "missing outputs rejected"
+                 "{\"version\":1,\"inputs\":[],\"weights\":[],\"nodes\":[]}" weights)
+    (print "  [OK] malformed JSON and schema version checks")
+    t))
+
+;; Verifies bad ids, dtypes, shapes and descriptor fields are rejected.
+(def- test-schema! () -> bool (!io !try)
+  (let ((weights (valid-weights))
+        (good-node (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}"))
+        (good-out (desc-json "y" "f32" (list 2 2))))
+    (bad-compile "empty id rejected"
+                 (graph-json (desc-json "" "f32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "id starting with digit rejected"
+                 (graph-json (desc-json "9x" "f32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "id with space rejected"
+                 (graph-json (desc-json "bad id" "f32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "id with dash rejected"
+                 (graph-json (desc-json "bad-id" "f32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "id with dot rejected"
+                 (graph-json (desc-json "bad.id" "f32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "uppercase dtype rejected"
+                 (graph-json (desc-json "x" "F32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "unknown dtype rejected"
+                 (graph-json (desc-json "x" "f16" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "missing dtype rejected"
+                 (graph-json "{\"id\":\"x\",\"shape\":[2,2]}" (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "missing shape rejected"
+                 (graph-json "{\"id\":\"x\",\"dtype\":\"f32\"}" (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "shape must be an array"
+                 (graph-json "{\"id\":\"x\",\"dtype\":\"f32\",\"shape\":\"2\"}"
+                             (desc-json "w" "f32" (list 2 2)) good-node good-out)
+                 weights)
+    (bad-compile "duplicate JSON key rejected"
+                 (cat "{\"version\":1,\"version\":1,\"inputs\":["
+                      (desc-json "x" "f32" (list 2 2)) "],\"weights\":["
+                      (desc-json "w" "f32" (list 2 2)) "],\"nodes\":["
+                      good-node "],\"outputs\":[" good-out "]}")
+                 weights)
+    (print "  [OK] id, dtype and descriptor schema checks")
+    t))
+
+;; Verifies duplicate ids across inputs, weights, nodes and outputs fail.
+(def- test-duplicates! () -> bool (!io !try)
+  (let ((weights (valid-weights))
+        (good-node (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}"))
+        (good-out (desc-json "y" "f32" (list 2 2))))
+    (bad-compile "duplicate input ids rejected"
+                 (graph-json (cat (desc-json "x" "f32" (list 2 2)) "," (desc-json "x" "f32" (list 2 2)))
+                             (desc-json "w" "f32" (list 2 2)) good-node good-out)
+                 weights)
+    (bad-compile "duplicate weight ids rejected"
+                 (graph-json (desc-json "x" "f32" (list 2 2))
+                             (cat (desc-json "w" "f32" (list 2 2)) "," (desc-json "w" "f32" (list 2 2)))
+                             good-node good-out)
+                 weights)
+    (bad-compile "input id colliding with weight id rejected"
+                 (graph-json (desc-json "w" "f32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             good-node good-out)
+                 weights)
+    (bad-compile "duplicate node ids rejected"
+                 (graph-json (desc-json "x" "f32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             (cat good-node "," good-node) good-out)
+                 weights)
+    (bad-compile "node id colliding with input id rejected"
+                 (graph-json (desc-json "x" "f32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             (node-json "x" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+                             good-out)
+                 weights)
+    (bad-compile "duplicate output ids rejected"
+                 (graph-json (desc-json "x" "f32" (list 2 2)) (desc-json "w" "f32" (list 2 2))
+                             good-node (cat good-out "," good-out))
+                 weights)
+    (print "  [OK] duplicate id checks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Pure unit tests: references, shapes, extents, ops, traversal, NaN/Inf
+;; ---------------------------------------------------------------------------
+
+;; Verifies cycles, forward references and missing references are rejected.
+(def- test-references! () -> bool (!io !try)
+  (let ((weights (valid-weights))
+        (x (desc-json "x" "f32" (list 2 2)))
+        (w (desc-json "w" "f32" (list 2 2))))
+    (bad-compile "self cycle rejected"
+                 (graph-json x w
+                             (node-json "y" "f32" (list 2 2) "relu" (list "y") "{}")
+                             (desc-json "y" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "two-node cycle rejected"
+                 (graph-json x w
+                             (cat (node-json "y" "f32" (list 2 2) "relu" (list "z") "{}")
+                                  ","
+                                  (node-json "z" "f32" (list 2 2) "relu" (list "y") "{}"))
+                             (desc-json "z" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "forward reference rejected"
+                 (graph-json x w
+                             (cat (node-json "z" "f32" (list 2 2) "relu" (list "y") "{}")
+                                  ","
+                                  (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}"))
+                             (desc-json "z" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "missing node argument rejected"
+                 (graph-json x w
+                             (node-json "y" "f32" (list 2 2) "relu" (list "nope") "{}")
+                             (desc-json "y" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "missing output rejected"
+                 (graph-json x w
+                             (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+                             (desc-json "nope" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "output before its node rejected"
+                 (graph-json x w
+                             (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+                             (desc-json "z" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "empty args for relu rejected"
+                 (graph-json x w
+                             (node-json "y" "f32" (list 2 2) "relu" nil "{}")
+                             (desc-json "y" "f32" (list 2 2)))
+                 weights)
+    (bad-compile "args must be an array"
+                 (graph-json x w
+                             "{\"id\":\"y\",\"dtype\":\"f32\",\"shape\":[2,2],\"op\":\"relu\",\"args\":\"y\",\"attrs\":{}}"
+                             (desc-json "y" "f32" (list 2 2)))
+                 weights)
+    (print "  [OK] cycle, forward and missing reference checks")
+    t))
+
+;; Verifies bad shapes, overflowed extents and truncated weights are rejected.
+(def- test-shape-extent! () -> bool (!io !try)
+  (let ((weights (valid-weights))
+        (x (desc-json "x" "f32" (list 2 2)))
+        (w (desc-json "w" "f32" (list 2 2)))
+        (node (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}"))
+        (out (desc-json "y" "f32" (list 2 2))))
+    (bad-compile "zero dimension rejected"
+                 (graph-json (desc-json "x" "f32" (list 0 2)) w node out) weights)
+    (bad-compile "negative dimension rejected"
+                 (graph-json (desc-json "x" "f32" (list 2 -1)) w node out) weights)
+    (bad-compile "fractional dimension rejected"
+                 (graph-json "{\"id\":\"x\",\"dtype\":\"f32\",\"shape\":[2.5,2]}" w node out) weights)
+    (bad-compile "rank above 8 rejected"
+                 (graph-json (desc-json "x" "f32" (list 1 1 1 1 1 1 1 1 1)) w node out) weights)
+    (bad-compile "huge dimension rejected"
+                 (graph-json (desc-json "x" "f32" (list 4611686018427387904 2)) w node out) weights)
+    (bad-compile "shape product overflow rejected"
+                 (graph-json (desc-json "x" "f32" (list 16777216 2)) w node out) weights)
+    (bad-compile "node shape mismatch with linear rejected"
+                 (graph-json x w
+                             (node-json "y" "f32" (list 3 2) "linear" (list "x" "w") "{}")
+                             (desc-json "y" "f32" (list 3 2)))
+                 weights)
+    (bad-compile "output shape mismatch rejected"
+                 (graph-json x w node (desc-json "y" "f32" (list 2 3))) weights)
+    (bad-compile "empty weights bytes rejected" (linear-graph) "")
+    (bad-compile "truncated safetensors header rejected" (linear-graph) "abc")
+    (bad-compile "non-space safetensors padding rejected" (linear-graph)
+                 (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) "}\t")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0))))
+    (bad-compile "weight extent beyond payload rejected"
+                 (linear-graph)
+                 (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) "}")
+                          (f32-bytes (list 1.0 0.0))))
+    (bad-compile "weight extent longer than payload rejected"
+                 (linear-graph)
+                 (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 32) "}")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0))))
+    (bad-compile "weight shape numel mismatches extent rejected"
+                 (linear-graph)
+                 (make-st (cat "{" (st-entry "w" "F32" (list 2 3) 0 16) "}")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0))))
+    (bad-compile "weight missing from safetensors rejected"
+                 (linear-graph)
+                 (make-st (cat "{" (st-entry "other" "F32" (list 2 2) 0 16) "}")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0))))
+    (bad-compile "overlapping weight extents rejected"
+                 (linear-graph)
+                 (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) ","
+                               (st-entry "extra" "F32" (list 2 2) 8 24) "}")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0 0.0 0.0))))
+    (bad-compile "reversed weight offsets rejected"
+                 (linear-graph)
+                 (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 16 0) "}")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0))))
+    (bad-compile "safetensors dtype mismatch with graph rejected"
+                 (linear-graph)
+                 (make-st (cat "{" (st-entry "w" "I64" (list 2 2) 0 32) "}")
+                          (bytes-concat (list (bytes-u32 1) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
+                                              (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)))))
+    (print "  [OK] bad shape and weight extent checks")
+    t))
+
+;; Verifies unsupported ops, bad attrs and weight-id traversal are rejected.
+(def- test-ops-traversal! () -> bool (!io !try)
+  (let ((weights (valid-weights))
+        (x (desc-json "x" "f32" (list 2 2)))
+        (w (desc-json "w" "f32" (list 2 2)))
+        (out (desc-json "y" "f32" (list 2 2))))
+    (bad-compile "conv2d unsupported"
+                 (graph-json x w (node-json "y" "f32" (list 2 2) "conv2d" (list "x" "w") "{}") out)
+                 weights)
+    (bad-compile "einsum unsupported"
+                 (graph-json x w (node-json "y" "f32" (list 2 2) "einsum" (list "x" "w") "{}") out)
+                 weights)
+    (bad-compile "empty op unsupported"
+                 (graph-json x w (node-json "y" "f32" (list 2 2) "" (list "x" "w") "{}") out)
+                 weights)
+    (bad-compile "attrs must be an object for linear"
+                 (graph-json x w (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "[]") out)
+                 weights)
+    (bad-compile "attrs must be an object for activation"
+                 (graph-json x w (node-json "y" "f32" (list 2 2) "relu" (list "x") "\"x\"") out)
+                 weights)
+    (bad-compile "weight id dot-dot traversal rejected"
+                 (graph-json x (desc-json "../evil" "f32" (list 2 2))
+                             (node-json "y" "f32" (list 2 2) "linear" (list "x" "../evil") "{}") out)
+                 (make-st (cat "{" (st-entry "../evil" "F32" (list 2 2) 0 16) "}")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0))))
+    (bad-compile "weight id slash traversal rejected"
+                 (graph-json x (desc-json "a/b" "f32" (list 2 2))
+                             (node-json "y" "f32" (list 2 2) "linear" (list "x" "a/b") "{}") out)
+                 (make-st (cat "{" (st-entry "a/b" "F32" (list 2 2) 0 16) "}")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0))))
+    (bad-compile "weight id absolute path rejected"
+                 (graph-json x (desc-json "/tmp/evil" "f32" (list 2 2))
+                             (node-json "y" "f32" (list 2 2) "linear" (list "x" "/tmp/evil") "{}") out)
+                 (make-st (cat "{" (st-entry "/tmp/evil" "F32" (list 2 2) 0 16) "}")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0))))
+    (bad-compile "weight id backslash traversal rejected"
+                 (graph-json x (desc-json "a\\b" "f32" (list 2 2))
+                             (node-json "y" "f32" (list 2 2) "linear" (list "x" "a\\b") "{}") out)
+                 (make-st (cat "{" (st-entry "a\\b" "F32" (list 2 2) 0 16) "}")
+                          (f32-bytes (list 1.0 0.0 0.0 1.0))))
+    (bad-compile "safetensors traversal key rejected"
+                 (linear-graph)
+                 (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) ","
+                               (st-entry "../evil" "F32" (list 1) 16 20) "}")
+                          (cat (f32-bytes (list 1.0 0.0 0.0 1.0)) (f32-bytes (list 9.0)))))
+    (print "  [OK] unsupported op, attrs and path traversal checks")
+    t))
+
+;; Verifies NaN and infinite weights are rejected while finite weights pass.
+(def- test-nan-inf! () -> bool (!io !try)
+  (let ((nan-st (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) "}")
+                         (f32-bits (list 2143289344 0 0 1065353216))))
+        (inf-st (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) "}")
+                         (f32-bits (list 2139095040 0 0 1065353216))))
+        (neg-inf-st (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) "}")
+                             (f32-bits (list 4288675840 0 0 1065353216))))
+        (nan-i64-st (make-st (cat "{" (st-entry "w" "I64" (list 2 2) 0 32) "}")
+                             (bytes-concat (list (bytes-u32 1) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
+                                                 (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0))))))
+    (bad-compile "NaN f32 weight rejected" (linear-graph) nan-st)
+    (bad-compile "positive Inf f32 weight rejected" (linear-graph) inf-st)
+    (bad-compile "negative Inf f32 weight rejected" (linear-graph) neg-inf-st)
+    (assert-ok "finite weights compile" (fx/fx-compile (linear-graph) (valid-weights)))
+    (assert-err "i64 weight dtype mismatch rejected" (fx/fx-compile (linear-graph) nan-i64-st))
+    (print "  [OK] NaN/Inf weight checks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Pure unit tests: valid plans, scalar shapes and GEMM_EPI fusion
+;; ---------------------------------------------------------------------------
+
+;; Verifies valid compiles, scalar shapes and fx-lines for a plain plan.
+(def- test-valid-plans! () -> bool (!io !try)
+  (let* ((plan (assert-ok "linear compiles" (fx/fx-compile (linear-graph) (valid-weights))))
+         (lines (fx/fx-lines plan)))
+    (assert-true "linear plan has lines" (fx> (len lines) 0))
+    (assert-true "linear plan has no GEMM_EPI epilogue" (not (has-gemm-epi lines "silu")))
+    (let* ((scalar-graph
+             (graph-json (desc-json "x" "f32" nil) (desc-json "w" "f32" nil)
+                         (node-json "y" "f32" nil "add" (list "x" "w") "{}")
+                         (desc-json "y" "f32" nil)))
+           (scalar-weights
+             (make-st (cat "{" (st-entry "w" "F32" nil 0 4) "}")
+                      (f32-bytes (list 2.0)))))
+      (assert-ok "scalar add compiles" (fx/fx-compile scalar-graph scalar-weights)))
+    (let* ((i64-graph
+             (graph-json (desc-json "x" "i64" (list 2)) ""
+                         (node-json "y" "i64" (list 2) "reshape" (list "x") "{}")
+                         (desc-json "y" "i64" (list 2))))
+           (i64-weights (make-st "{}" "")))
+      (assert-ok "i64 reshape compiles" (fx/fx-compile i64-graph i64-weights)))
+    (let* ((rank8-graph
+             (graph-json (desc-json "x" "f32" (list 1 1 1 1 1 1 1 1))
+                         (desc-json "w" "f32" (list 1 1 1 1 1 1 1 1))
+                         (node-json "y" "f32" (list 1 1 1 1 1 1 1 1) "add" (list "x" "w") "{}")
+                         (desc-json "y" "f32" (list 1 1 1 1 1 1 1 1))))
+           (rank8-weights
+             (make-st (cat "{" (st-entry "w" "F32" (list 1 1 1 1 1 1 1 1) 0 4) "}")
+                      (f32-bytes (list 1.0)))))
+      (assert-ok "rank 8 add compiles" (fx/fx-compile rank8-graph rank8-weights)))
+    (print "  [OK] valid, scalar, i64 and rank-8 plan checks")
+    t))
+
+;; Verifies linear+activation fuses into one GEMM_EPI and fanout does not fuse.
+(def- test-fusion! () -> bool (!io !try)
+  (let* ((silu-plan (assert-ok "silu fusion graph compiles"
+                      (fx/fx-compile (fused-graph "silu" "z") (valid-weights))))
+         (silu-lines (fx/fx-lines silu-plan))
+         (relu-plan (assert-ok "relu fusion graph compiles"
+                      (fx/fx-compile (fused-graph "relu" "z") (valid-weights))))
+         (relu-lines (fx/fx-lines relu-plan))
+         (gelu-plan (assert-ok "gelu fusion graph compiles"
+                      (fx/fx-compile (fused-graph "gelu" "z") (valid-weights))))
+         (gelu-lines (fx/fx-lines gelu-plan))
+         (fan-plan (assert-ok "fanout graph compiles" (fx/fx-compile (fanout-graph) (valid-weights))))
+         (fan-lines (fx/fx-lines fan-plan))
+         (res-plan (assert-ok "residual graph compiles" (fx/fx-compile (residual-graph nil) (valid-weights))))
+         (rev-plan (assert-ok "reversed add compiles" (fx/fx-compile (residual-graph t) (valid-weights)))))
+    (assert-eq "reversed add keeps ordered operands"
+               (list "GEMM_EPI none p:0 p:1 none none 2 2 2 0 1" "EW_BINARY add p:0 r:0") (fx/fx-lines rev-plan))
+    (assert-eq "residual folds to the GEMM_EPI residual operand"
+               (list "GEMM_EPI none p:0 p:1 none p:0 2 2 2 0 1") (fx/fx-lines res-plan))
+    (assert-eq "silu fusion emits one GEMM_EPI" 1 (count-gemm-epi silu-lines))
+    (assert-true "silu fusion carries silu epilogue" (has-gemm-epi silu-lines "silu"))
+    (assert-eq "relu fusion emits one GEMM_EPI" 1 (count-gemm-epi relu-lines))
+    (assert-true "relu fusion carries relu epilogue" (has-gemm-epi relu-lines "relu"))
+    (assert-eq "gelu fusion emits one GEMM_EPI" 1 (count-gemm-epi gelu-lines))
+    (assert-true "gelu fusion carries gelu epilogue" (has-gemm-epi gelu-lines "gelu"))
+    (assert-true "fanout never fuses silu into GEMM_EPI" (not (has-gemm-epi fan-lines "silu")))
+    (assert-true "fanout keeps a silu line" (fx> (len (lines-with fan-lines "silu")) 0))
+    (assert-true "fanout keeps an add line" (fx> (len (lines-with fan-lines "add")) 0))
+    (print "  [OK] GEMM_EPI fusion and safe-fanout checks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Pure unit tests: fx-verify gate, fx-load and fx-load-data errors
+;; ---------------------------------------------------------------------------
+
+;; Writes raw bytes as golden.safetensors in dir and returns the loaded Blobs.
+(def- load-golden! ((dir str) (raw str)) -> any (!fs !fs-ro !try)
+  (let ((_ (write-file (sh/path-join dir "golden.safetensors") raw)))
+    (assert-ok "load golden blobs" (fx/fx-load-data dir "golden"))))
+
+;; Wraps 2x2 FP32 test values in a safetensors file for fixture input or golden data.
+(def- fixture-f32 ((id str) (vals (list f64))) -> str
+  (make-st (cat "{" (st-entry id "F32" (list 2 2) 0 16) "}") (f32-bytes vals)))
+
+;; Checks fx-verify tolerance, malformed tensors and output tuple validation.
+(def- test-verify-gate! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dir (sh/path-join tmpdir "fx-verify-dir"))
+         (_mk (sh/mkdir-p dir))
+         (plan (assert-ok "verify plan compiles" (fx/fx-compile (linear-graph) (valid-weights))))
+         (golden (load-golden! dir (fixture-f32 "y" (list 1.0 2.0 3.0 4.0))))
+         (exact (f32-bytes (list 1.0 2.0 3.0 4.0)))
+         (within (f32-bytes (list 1.000015 2.0 3.0 4.0)))
+         (nan-out (f32-bits (list 2143289344 1073741824 1077936128 1082130432))))
+    (assert-ok "exact output verifies" (fx/fx-verify plan (list exact) golden))
+    (assert-ok "1.5e-5 output error within elementwise and L2 tolerances" (fx/fx-verify plan (list within) golden))
+    (assert-err "NaN output rejected" (fx/fx-verify plan (list nan-out) golden))
+    (assert-err "empty output list rejected" (fx/fx-verify plan nil golden))
+    (assert-err "elementwise pass does not override relative L2 failure"
+                (fx/fx-verify plan (list (f32-bytes (list 0.000105 0.0001 0.0001 0.0001)))
+                              (load-golden! dir (fixture-f32 "y" (list 0.0001 0.0001 0.0001 0.0001)))))
+    (assert-ok "zero reference uses absolute tolerance"
+               (fx/fx-verify plan (list (f32-bytes (list 0.000005 0.0 0.0 0.0)))
+                             (load-golden! dir (fixture-f32 "y" (list 0.0 0.0 0.0 0.0)))))
+    (assert-err "extra output rejected" (fx/fx-verify plan (list exact exact) golden))
+    (assert-err "short output rejected"
+                (fx/fx-verify plan (list (f32-bytes (list 1.0 2.0))) golden))
+    (assert-err "missing golden rejected"
+                (fx/fx-verify plan (list exact) (load-golden! dir (make-st "{}" ""))))
+    (assert-err "golden shape mismatch rejected"
+                (fx/fx-verify plan (list exact)
+                              (load-golden! dir
+                                            (make-st (cat "{" (st-entry "y" "F32" (list 4) 0 16) "}")
+                                                     (f32-bytes (list 1.0 2.0 3.0 4.0))))))
+    (assert-err "golden dtype mismatch rejected"
+                (fx/fx-verify plan (list exact)
+                              (load-golden! dir
+                                            (make-st (cat "{" (st-entry "y" "I64" (list 2 2) 0 32) "}")
+                                                     (bytes-concat (list (bytes-u32 1) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
+                                                                         (bytes-u32 2) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)))))))
+    (print "  [OK] fx-verify tolerances and payload checks")
+    t))
+
+;; Separates large-magnitude rounding from gain errors and offset-masked pattern errors.
+(def- test-verify-scale! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dir (sh/path-join tmpdir "fx-verify-scale"))
+         (_mk (sh/mkdir-p dir))
+         (plan (assert-ok "scale plan compiles" (fx/fx-compile (linear-graph) (valid-weights))))
+         (large (load-golden! dir (fixture-f32 "y" (list 1000.0 -950.0 1200.0 -1.5))))
+         (offset (load-golden! dir (fixture-f32 "y" (list 999.999 1000.001 999.999 1000.001))))
+         (constant (load-golden! dir (fixture-f32 "y" (list 1000.0 1000.0 1000.0 1000.0)))))
+    (assert-ok "FP32 rounding at |y| ~ 1e3 passes"
+               (fx/fx-verify plan (list (f32-bytes (list 1000.0002 -949.9998 1200.0002 -1.5001))) large))
+    (assert-err "1e-3 relative gain error rejected even with perfect Pearson correlation"
+                (fx/fx-verify plan (list (f32-bytes (list 1001.0 -950.95 1201.2 -1.5015))) large))
+    (assert-ok "the scaled floor allows cancellation error at a small element"
+               (fx/fx-verify plan (list (f32-bytes (list 1000.0 -950.0 1200.0 -1.5002))) large))
+    (assert-err "small element still has a local bound even when relative L2 passes"
+                (fx/fx-verify plan (list (f32-bytes (list 1000.0 -950.0 1200.0 -1.516))) large))
+    (assert-err "common offset cannot hide reversed centered signal"
+                (fx/fx-verify plan (list (f32-bytes (list 1000.001 999.999 1000.001 999.999))) offset))
+    (assert-err "common offset cannot hide unrelated centered signal"
+                (fx/fx-verify plan (list (f32-bytes (list 999.999 999.999 1000.001 1000.001))) offset))
+    (assert-ok "constant reference skips undefined correlation"
+               (fx/fx-verify plan (list (f32-bytes (list 1000.001 999.999 1000.001 999.999))) constant))
+    (print "  [OK] large FP32 values, relative perturbations, and centered correlation")
+    t))
+
+;; Real bundle directories work with a slash; a symlink must not work with either spelling.
+(def- test-bundle-symlink! ((tmpdir str) (dir str)) -> bool (!io !fs-ro !exec !try)
+  (let ((ln (sh/sys-which "ln")) (link (sh/path-join tmpdir "fx-load-link")))
+    (assert-ok "fx-load real directory with trailing slash" (fx/fx-load (cat dir "/")))
+    (if (null ln)
+      (progn (print "[SKIP] bundle symlink check: ln not found") t)
+      (let ((r (sh/exec-cmd (list ln "-s" dir link) "")))
+        (assert-eq "create bundle directory symlink" 0 (at r 0))
+        (assert-err "symlinked bundle directory rejected" (fx/fx-load link))
+        (assert-err "symlinked bundle directory with trailing slashes rejected" (fx/fx-load (cat link "//")))))))
+
+;; Verifies fx-load round-trips a directory and bad load inputs fail cleanly.
+(def- test-load! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dir (sh/path-join tmpdir "fx-load-dir"))
+         (_mk (sh/mkdir-p dir))
+         (_g (write-file (sh/path-join dir "fx_graph.json") (linear-graph)))
+         (_w (write-file (sh/path-join dir "weights.safetensors") (valid-weights)))
+         (loaded (assert-ok "fx-load round-trips directory" (fx/fx-load dir)))
+         (direct (assert-ok "direct compile for comparison" (fx/fx-compile (linear-graph) (valid-weights)))))
+    (assert-eq "fx-load lines match fx-compile lines" (fx/fx-lines direct) (fx/fx-lines loaded))
+    (assert-eq "artifact records SHA-256 of original safetensors bytes"
+               (strx/bytes-to-hex (sha256 (valid-weights)))
+               (get (assert-ok "artifact JSON decodes" (j/decode (fx/fx-artifact loaded))) "weights_sha256"))
+    (test-bundle-symlink! tmpdir dir)
+    (assert-err "fx-load missing directory rejected" (fx/fx-load (sh/path-join tmpdir "no-such-dir")))
+    (assert-err "fx-load empty directory rejected" (fx/fx-load tmpdir))
+    (assert-err "fx-load-data bad kind rejected" (fx/fx-load-data dir "bogus"))
+    (assert-err "fx-load-data empty kind rejected" (fx/fx-load-data dir ""))
+    (assert-err "fx-load-data missing directory rejected" (fx/fx-load-data (sh/path-join tmpdir "no-such-dir") "inputs"))
+    (assert-err "fx-load-data missing inputs rejected" (fx/fx-load-data dir "inputs"))
+    (assert-err "fx-load-data missing golden rejected" (fx/fx-load-data dir "golden"))
+    (print "  [OK] fx-load and fx-load-data error checks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; E2E: Native Alien FX bundle and CLI verification on the CPU daemon
+;; ---------------------------------------------------------------------------
+
+;; A real daemon that reports failed process teardown must not leave a verified recipe.
+(def- test-cli-daemon-exit! ((runner str) (daemon str) (dir str) (dst str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((ln (sh/sys-which "ln")))
+    (if (null ln)
+      (progn (print "[SKIP] FX CLI daemon exit status: ln not found") t)
+      (let* ((wrap (sh/path-join dir "failed-daemon"))
+             (link (sh/path-join dir "real-daemon")))
+        (assert-eq "link real daemon" 0 (at (sh/exec-cmd (list ln "-s" "--" (sh/abs-path daemon) link) "") 0))
+        (write-file wrap "#!/bin/sh\n\"${0%/*}/real-daemon\" \"$@\" || exit $?\nexit 23\n")
+        (assert-true "chmod test daemon wrapper" (sh/chmod 448 wrap))
+        (let ((r (sh/exec-timeout 120 nil
+                   (list runner "--lib-dir" "lib" "tools/scripts/alien-fx-import.aln" "--daemon" wrap "--verify" dir) "")))
+          (assert-eq "nonzero daemon exit rejects recipe" 1 (at r 0))
+          (assert-true (cat "daemon exit status diagnosed: " (at r 2))
+                       (strx/contains (at r 2) "daemon exited with status 23"))
+          (assert-true "nonzero daemon exit removes stale default recipe" (null (sys-lstat dst))))))))
+
+;; Exercises the CLI's verify-before-publish and stale default recipe cleanup paths.
+(def- test-cli-verification! ((runner str) (daemon str) (tmpdir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmpdir "fx-cli"))
+         (dst (sh/path-join dir "fx_plan.json"))
+         (gold (sh/path-join dir "golden.safetensors"))
+         (argv (list runner "--lib-dir" "lib" "tools/scripts/alien-fx-import.aln" "--daemon" daemon "--verify"))
+         (vals (list 1000.0 -950.0 1200.0 -1100.0)))
+    (sh/mkdir-p dir)
+    (write-file (sh/path-join dir "fx_graph.json") (linear-graph))
+    (write-file (sh/path-join dir "weights.safetensors") (valid-weights))
+    (write-file (sh/path-join dir "inputs.safetensors") (fixture-f32 "x" vals))
+    (write-file gold (fixture-f32 "y" vals))
+    (let ((r (sh/exec-timeout 120 nil (append argv (list "--bench" "2" dir)) "")))
+      (assert-eq (cat "verified CLI --bench publishes recipe: " (at r 2)) 0 (at r 0))
+      (assert-true (cat "CLI --bench reports warm timing: " (at r 1))
+                   (strx/contains (at r 1) "Warm PLAN_RUN completion"))
+      (assert-true "successful run writes default recipe" (sh/file-p dst)))
+    (let ((r1 (sh/exec-timeout 120 nil
+                (list runner "--lib-dir" "lib" "tools/scripts/alien-fx-import.aln"
+                      "--daemon" "/no/such/daemon" "--bench" "2" "--torch-factory" "m:f" dir) ""))
+          (r2 (sh/exec-timeout 120 nil
+                (list runner "--lib-dir" "lib" "tools/scripts/alien-fx-import.aln"
+                      "--daemon" "/no/such/daemon" "--bench" "2" "--exporter" "x.py" dir) ""))
+          (r3 (sh/exec-timeout 120 nil
+                (list runner "--lib-dir" "lib" "tools/scripts/alien-fx-import.aln"
+                      "--daemon" "/no/such/daemon" "--bench" "2" "--python" "python3" dir) "")))
+      (assert-eq "removed --torch-factory rejected before daemon startup" 2 (at r1 0))
+      (assert-true "removed --torch-factory reports unknown option" (strx/contains (at r1 2) "unknown option"))
+      (assert-eq "removed --exporter rejected before daemon startup" 2 (at r2 0))
+      (assert-true "removed --exporter reports unknown option" (strx/contains (at r2 2) "unknown option"))
+      (assert-eq "removed --python rejected before daemon startup" 2 (at r3 0))
+      (assert-true "removed --python reports unknown option" (strx/contains (at r3 2) "unknown option")))
+    (test-cli-daemon-exit! runner daemon dir dst)
+    (let ((r (sh/exec-timeout 120 nil (append argv (list dir)) "")))
+      (assert-eq "restore verified recipe before parity rejection" 0 (at r 0)))
+    (write-file gold (fixture-f32 "y" (list 1001.0 -950.95 1201.2 -1101.1)))
+    (let ((ln (sh/sys-which "ln")))
+      (if (null ln)
+        (print "  [SKIP] FX CLI symlink invalidation guard: ln not found")
+        (let* ((sym-par (sh/path-join tmpdir "fx-cli-sym-parent"))
+               (_lk (assert-eq "link parent for invalidation check" 0
+                               (at (sh/exec-cmd (list ln "-s" "--" tmpdir sym-par) "") 0)))
+               (r-sym (sh/exec-timeout 120 nil (append argv (list (sh/path-join sym-par "fx-cli"))) "")))
+          (assert-eq "symlinked ancestor bundle fails verification" 1 (at r-sym 0))
+          (assert-true "symlinked ancestor never unlinks target default recipe" (sh/file-p dst)))))
+    (let* ((custom (sh/path-join tmpdir "custom-plan.json"))
+           (_ (write-file custom "preserve custom output\n"))
+           (r (sh/exec-timeout 120 nil (append argv (list "--out" custom (cat dir "/"))) "")))
+      (assert-eq "failed verification returns 1" 1 (at r 0))
+      (assert-true (cat "failed verification reports parity: " (at r 2))
+                   (strx/contains (at r 2) "golden parity failed for y"))
+      (assert-true "failed verification removes stale default recipe" (null (sys-lstat dst)))
+      (assert-eq "failed verification leaves custom recipe untouched" "preserve custom output\n" (read-file custom)))
+    (print "  [OK] CLI --bench, removed-flag rejection, symlink invalidation guard, and stale recipe cleanup")
+    t))
+
+;; Returns the active_handles count from rt-info, or -1 when unavailable.
+(def- active-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((info (rt/rt-info sess)))
+    (if (eq (car info) 'ok)
+      (let ((v (strx/parse-int-strict (get (cdr info) "active_handles"))))
+        (if (null v) -1 v))
+      -1)))
+
+;; Encodes non-negative i64 values as 8-byte little-endian integers.
+(def- i64-bytes-loop ((vals (list i64)) (acc (list str))) -> str
+  (if (null vals)
+    (bytes-concat (reverse acc))
+    (i64-bytes-loop (cdr vals) (cons (encode-u64-le (car vals)) acc))))
+
+;; Encodes a list of non-negative i64 values as little-endian bytes.
+(def- i64-bytes ((vals (list i64))) -> str
+  (i64-bytes-loop vals nil))
+
+;; Pushes the same 32-bit f32 bit pattern four times into sb.
+(def- push-f32-x4 ((sb !strbuf) (u i64)) -> !strbuf
+  (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb u) u) u) u))
+
+;; Pushes a repeated 16-element f32 block (4x a, 4x b, 4x c, 4x d) reps times in O(reps) via strbuf.
+(def- block16-f32-loop ((sb !strbuf) (reps i64) (a i64) (b i64) (c i64) (d i64)) -> !strbuf
+  (if (fx<= reps 0) sb
+    (block16-f32-loop (push-f32-x4 (push-f32-x4 (push-f32-x4 (push-f32-x4 sb a) b) c) d)
+                      (fx- reps 1) a b c d)))
+
+;; Encodes 16*reps f32 values repeating (4x a, 4x b, 4x c, 4x d) in O(reps) time.
+(def- block16-f32-bytes ((reps i64) (a f64) (b f64) (c f64) (d f64)) -> str
+  (strbuf-to-str (block16-f32-loop (strbuf-new (fx* reps 64)) reps
+                                   (bc/f32-to-bits a) (bc/f32-to-bits b)
+                                   (bc/f32-to-bits c) (bc/f32-to-bits d))))
+
+;; Pushes two alternating 16-element f32 blocks reps times in O(reps) via strbuf.
+(def- block32-f32-loop ((sb !strbuf) (reps i64) (a1 i64) (b1 i64) (c1 i64) (d1 i64)
+                        (a2 i64) (b2 i64) (c2 i64) (d2 i64)) -> !strbuf
+  (if (fx<= reps 0) sb
+    (block32-f32-loop
+      (push-f32-x4 (push-f32-x4 (push-f32-x4 (push-f32-x4
+        (push-f32-x4 (push-f32-x4 (push-f32-x4 (push-f32-x4 sb a1) b1) c1) d1)
+        a2) b2) c2) d2)
+      (fx- reps 1) a1 b1 c1 d1 a2 b2 c2 d2)))
+
+;; Encodes 32*reps f32 values alternating two 16-element blocks in O(reps) time.
+(def- block32-f32-bytes ((reps i64) (a1 f64) (b1 f64) (c1 f64) (d1 f64)
+                         (a2 f64) (b2 f64) (c2 f64) (d2 f64)) -> str
+  (strbuf-to-str (block32-f32-loop (strbuf-new (fx* reps 128)) reps
+                                   (bc/f32-to-bits a1) (bc/f32-to-bits b1)
+                                   (bc/f32-to-bits c1) (bc/f32-to-bits d1)
+                                   (bc/f32-to-bits a2) (bc/f32-to-bits b2)
+                                   (bc/f32-to-bits c2) (bc/f32-to-bits d2))))
+
+;; Returns the FP64-computed dot product for row pattern rp in [0,3] and weight pattern wp in [0,3].
+(def- pooled-base-dot ((rp i64) (wp i64)) -> f64
+  (cond
+    ((fx= rp 0) (cond ((fx= wp 0) -5.7855952) ((fx= wp 1) 3.9935971) ((fx= wp 2) 5.5296051) (t 2.1504039)))
+    ((fx= rp 1) (cond ((fx= wp 0) 4.5567986) ((fx= wp 1) 0.3072075) ((fx= wp 2) -3.686402) (t 3.3791922)))
+    ((fx= rp 2) (cond ((fx= wp 0) 5.7856025) ((fx= wp 1) -2.4575992) ((fx= wp 2) -3.3792029) (t -8.6015966)))
+    (t (cond ((fx= wp 0) -2.6111951) ((fx= wp 1) 9.5232014) ((fx= wp 2) -7.9871997) (t -5.2223984)))))
+
+;; Returns the exact signed power-of-two multiplier in [-1, 1] for pooled weight group g in [0,15] (0 ULP rounding in F32).
+(def- pooled-group-mult ((g i64)) -> f64
+  (cond
+    ((fx= g 0) 1.0)
+    ((fx= g 1) -1.0)
+    ((fx= g 2) 0.5)
+    ((fx= g 3) -0.5)
+    ((fx= g 4) 0.25)
+    ((fx= g 5) -0.25)
+    ((fx= g 6) 0.125)
+    ((fx= g 7) -0.125)
+    ((fx= g 8) 0.0625)
+    ((fx= g 9) -0.0625)
+    ((fx= g 10) 0.03125)
+    ((fx= g 11) -0.03125)
+    ((fx= g 12) 0.015625)
+    ((fx= g 13) -0.015625)
+    ((fx= g 14) 0.0078125)
+    (t -0.0078125)))
+
+;; Builds one scaled 4-row weight group (each row has blocks*32 elements) with distinct dot-product signatures.
+(def- pooled-w-group ((blocks i64) (s f64)) -> str
+  (bytes-concat
+    (list (block32-f32-bytes blocks (f64* s 0.73) (f64* s 0.91) (f64* s -0.53) (f64* s 0.37)
+                             (f64* s -0.70) (f64* s -0.89) (f64* s 0.50) (f64* s -0.34))
+          (block32-f32-bytes blocks (f64* s -0.29) (f64* s 0.61) (f64* s 0.43) (f64* s -0.83)
+                             (f64* s 0.26) (f64* s -0.58) (f64* s -0.40) (f64* s 0.80))
+          (block32-f32-bytes blocks (f64* s 0.41) (f64* s -0.37) (f64* s 0.67) (f64* s 0.19)
+                             (f64* s -0.38) (f64* s 0.34) (f64* s -0.64) (f64* s -0.16))
+          (block32-f32-bytes blocks (f64* s -0.59) (f64* s -0.17) (f64* s 0.29) (f64* s 0.71)
+                             (f64* s 0.56) (f64* s 0.14) (f64* s -0.26) (f64* s -0.68)))))
+
+;; Builds all 16 scaled 4-row weight groups (N=64, 2 full 32-column F32 shards) for blocks*32 wide K.
+(def- pooled-w64-loop ((blocks i64) (w-scale f64) (g i64) (acc (list str))) -> (list str)
+  (if (fx>= g 16) (reverse acc)
+    (pooled-w64-loop blocks w-scale (fx+ g 1)
+                     (cons (pooled-w-group blocks (f64* w-scale (pooled-group-mult g))) acc))))
+
+;; Builds 64 distinct bias values crossing the 32-column shard boundary.
+(def- pooled-bias64-loop ((c i64) (acc (list f64))) -> (list f64)
+  (if (fx>= c 64) (reverse acc)
+    (pooled-bias64-loop (fx+ c 1) (cons (f64* (f64- (f64 c) 31.5) 0.125) acc))))
+
+;; Pushes one row of 64 f32 golden values (dot * k-scale * group_mult + bias[c]) into sb.
+(def- pooled-row-loop ((sb !strbuf) (rp i64) (k-scale f64) (c i64) (bs (list f64))) -> !strbuf
+  (if (null bs) sb
+    (pooled-row-loop
+      (strbuf-push-u32! sb (bc/f32-to-bits
+                             (f64+ (f64* (f64* (pooled-base-dot rp (fxand c 3)) k-scale)
+                                         (pooled-group-mult (fx/ c 4)))
+                                   (car bs))))
+      rp k-scale (fx+ c 1) (cdr bs))))
+
+;; Pushes all nrows of the nrows x 64 pooled wide-K golden into sb.
+(def- pooled-rows-loop ((sb !strbuf) (r i64) (nrows i64) (k-scale f64) (bs (list f64))) -> !strbuf
+  (if (fx>= r nrows) sb
+    (pooled-rows-loop (pooled-row-loop sb (fxand r 3) k-scale 0 bs) (fx+ r 1) nrows k-scale bs)))
+
+;; Builds the nrows x 64 FP64-derived golden payload for column-sharded wide-K pooled bundles in O(M*N).
+(def- pooled-golden-bytes ((nrows i64) (k-scale f64) (bs (list f64))) -> str
+  (strbuf-to-str (pooled-rows-loop (strbuf-new (fx* nrows 256)) 0 nrows k-scale bs)))
+
+;; Parses a strict integer field from an rt-info map, returning -1 if missing or malformed.
+(def- info-int ((info any) (key str)) -> i64
+  (let ((v (strx/parse-int-strict (get info key))))
+    (if (null v) -1 v)))
+
+;; Runs one native FX bundle end to end, optionally probing sparse OOB cleanup or reversed multi-output rejection.
+(def- e2e-body! ((sess rt/RtSession) (live fx/FxLive) (dir str) (plan fx/FxPlan) (mode sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((inputs (assert-ok "fx-load-data inputs" (fx/fx-load-data dir "inputs")))
+         (golden (assert-ok "fx-load-data golden" (fx/fx-load-data dir "golden")))
+         (outputs (assert-ok "fx-run" (fx/fx-run live inputs))))
+    (assert-eq "fx-run returns expected number of outputs" (if (or (eq mode 'multi-out) (eq mode 'two-out)) 2 1) (len outputs))
+    (assert-ok "fx-verify parity" (fx/fx-verify plan outputs golden))
+    (assert-ok "warm benchmark frees its handles" (fx/fx-benchmark live inputs 2))
+    (cond
+      ((eq mode 'sparse)
+       (let* ((before-h (active-handles sess))
+              (bad-idx (i64-bytes (list 99999 2 1)))
+              (bad (put inputs "idx" (fx/make-blob "i64" (list 3) bad-idx))))
+         (assert-err "invalid bag index returns error" (fx/fx-run live bad))
+         (assert-eq "failed sparse run leaks zero handles" before-h (active-handles sess))
+         (let ((after-out (assert-ok "valid sparse run succeeds after OOB error" (fx/fx-run live inputs))))
+           (assert-ok "valid sparse run keeps golden parity after OOB error" (fx/fx-verify plan after-out golden)))))
+      ((eq mode 'multi-out)
+       (assert-err "reversed multi-output tuple fails fx-verify"
+                   (fx/fx-verify plan (list (cadr outputs) (car outputs)) golden)))
+      ((eq mode 'pooled)
+       (let* ((info (assert-ok "rt-info pooled" (rt/rt-info sess)))
+              (cpus (info-int info "cpu_threads"))
+              (pool (info-int info "pool_threads")))
+         (assert-true "pooled mode reports positive cpu_threads" (fx>= cpus 1))
+         (assert-true "pooled mode enables multi-worker pool when host has >=2 CPUs"
+                      (or (fx< cpus 2) (fx>= pool 2)))))
+      (t t))
+    t))
+
+;; Writes, loads, executes, and verifies one native FX bundle, always stopping the daemon with exit status 0.
+(def- e2e-bundle! ((tmpdir str) (daemon str) (label str) (graph str) (weights str)
+                   (inputs str) (golden str) (mode sym)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((dir (sh/path-join tmpdir (cat "fx-e2e-" label))))
+    (sh/mkdir-p dir)
+    (write-file (sh/path-join dir "fx_graph.json") graph)
+    (write-file (sh/path-join dir "weights.safetensors") weights)
+    (write-file (sh/path-join dir "inputs.safetensors") inputs)
+    (write-file (sh/path-join dir "golden.safetensors") golden)
+    (let* ((plan (assert-ok (cat "fx-load " label) (fx/fx-load dir)))
+           (sess-res (rt/rt-start daemon "cpu")))
+      (if (eq (car sess-res) 'err)
+        (error (cat "rt-start failed (" label "): " (format-sexp (cdr sess-res))))
+        (let* ((sess (cdr sess-res))
+               (run-res
+                 (xa-try
+                   (lambda () -> (pair sym any)
+                     (let ((open-res (fx/fx-open sess plan)))
+                       (if (eq (car open-res) 'err)
+                         (cons 'err (cat "fx-open failed: " (format-sexp (cdr open-res))))
+                         (let* ((live (cdr open-res))
+                                (body (xa-try (lambda () (e2e-body! sess live dir plan mode))))
+                                (closed (xa-try (lambda () (fx/fx-close live))))
+                                (handles (active-handles sess)))
+                           (cond
+                             ((not (eq (at body 0) 'ok)) (cons 'err (str (at body 1))))
+                             ((not (eq (at closed 0) 'ok)) (cons 'err (str (at closed 1))))
+                             ((eq (car (at closed 1)) 'err) (at closed 1))
+                             ((not (fx= handles 0)) (cons 'err (cat "active_handles=" (str handles))))
+                             (t (cons 'ok t)))))))))
+               (stop (rt/rt-stop sess)))
+          (assert-eq (cat "rt-stop exit 0 (" label ")") 0 (assert-ok (cat "rt-stop (" label ")") stop))
+          (cond
+            ((not (eq (at run-res 0) 'ok))
+             (error (cat "native bundle " label " failed: " (str (at run-res 1)))))
+            ((eq (car (at run-res 1)) 'err)
+             (error (cat "native bundle " label " failed: " (str (cdr (at run-res 1))))))
+            (t
+             (print (cat "  [OK] E2E native bundle " label ": golden parity, active_handles=0"))
+             t)))))))
+
+;; Exercises non-symmetric linear+bias, fused ReLU/SiLU, sparse OOB recovery, multi-output ordering, and wide-K cancel.
+(def- test-daemon-e2e-part1! ((tmpdir str) (daemon str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  ;; 1. Non-symmetric linear + bias: y = x @ W^T + b (catches identity bypass and W-transpose bugs).
+  (let* ((lin-g (graph-json (desc-json "x" "f32" (list 2 2))
+                            (cat (desc-json "w" "f32" (list 2 2)) "," (desc-json "b" "f32" (list 2)))
+                            (node-json "y" "f32" (list 2 2) "linear" (list "x" "w" "b") "{}")
+                            (desc-json "y" "f32" (list 2 2))))
+         (lin-w (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) ","
+                              (st-entry "b" "F32" (list 2) 16 24) "}")
+                         (bytes-concat (list (f32-bytes (list 1.0 2.0 3.0 4.0))
+                                             (f32-bytes (list 0.5 -1.5))))))
+         (lin-in (fixture-f32 "x" (list 1.0 2.0 3.0 -1.0)))
+         (lin-go (fixture-f32 "y" (list 5.5 9.5 1.5 3.5)))
+         ;; 2. Fused GEMM_EPI ReLU with mixed positive/negative pre-activations.
+         (relu-g (graph-json (desc-json "x" "f32" (list 2 2))
+                             (cat (desc-json "w" "f32" (list 2 2)) "," (desc-json "b" "f32" (list 2)))
+                             (cat (node-json "y" "f32" (list 2 2) "linear" (list "x" "w" "b") "{}") ","
+                                  (node-json "z" "f32" (list 2 2) "relu" (list "y") "{}"))
+                             (desc-json "z" "f32" (list 2 2))))
+         (relu-w (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) ","
+                               (st-entry "b" "F32" (list 2) 16 24) "}")
+                          (bytes-concat (list (f32-bytes (list 1.0 2.0 -3.0 4.0))
+                                              (f32-bytes (list -4.0 2.0))))))
+         (relu-in (fixture-f32 "x" (list 1.0 2.0 -2.0 -1.0)))
+         (relu-go (fixture-f32 "z" (list 1.0 7.0 0.0 4.0)))
+         ;; 3. Fused GEMM_EPI SiLU (swish) activation.
+         (silu-g (fused-graph "silu" "z"))
+         (silu-w (make-st (cat "{" (st-entry "w" "F32" (list 2 2) 0 16) "}")
+                          (f32-bytes (list 1.0 2.0 -2.0 1.0))))
+         (silu-in (fixture-f32 "x" (list 0.0 1.0 -1.0 0.0)))
+         (silu-go (fixture-f32 "z" (list 1.76159416 0.73105858 -0.26894142 1.76159416)))
+         ;; 4. Sparse embedding_bag + invalid index OOB cleanup and recovery regression.
+         (sp-g (graph-json (cat (desc-json "idx" "i64" (list 3)) "," (desc-json "off" "i64" (list 2)))
+                           (desc-json "w" "f32" (list 4 2))
+                           (node-json "y" "f32" (list 2 2) "embedding_bag" (list "w" "idx" "off")
+                                      "{\"mode\":\"sum\",\"last\":0}")
+                           (desc-json "y" "f32" (list 2 2))))
+         (sp-w (make-st (cat "{" (st-entry "w" "F32" (list 4 2) 0 32) "}")
+                        (f32-bytes (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0))))
+         (sp-in (make-st (cat "{" (st-entry "idx" "I64" (list 3) 0 24) ","
+                              (st-entry "off" "I64" (list 2) 24 40) "}")
+                         (bytes-concat (list (i64-bytes (list 0 2 1))
+                                             (i64-bytes (list 0 2))))))
+         (sp-go (fixture-f32 "y" (list 6.0 8.0 3.0 4.0)))
+         ;; 5. Branched two-output graph checking strict output-tuple ordering (reversed outputs must fail).
+         (mo-g (graph-json (desc-json "x" "f32" (list 2 2))
+                           (cat (desc-json "w1" "f32" (list 2 2)) "," (desc-json "w2" "f32" (list 2 2)))
+                           (cat (node-json "y1" "f32" (list 2 2) "linear" (list "x" "w1") "{}") ","
+                                (node-json "y2" "f32" (list 2 2) "linear" (list "x" "w2") "{}"))
+                           (cat (desc-json "y1" "f32" (list 2 2)) "," (desc-json "y2" "f32" (list 2 2)))))
+         (mo-w (make-st (cat "{" (st-entry "w1" "F32" (list 2 2) 0 16) ","
+                             (st-entry "w2" "F32" (list 2 2) 16 32) "}")
+                        (bytes-concat (list (f32-bytes (list 1.0 2.0 3.0 4.0))
+                                            (f32-bytes (list -2.0 1.0 0.5 -1.5))))))
+         (mo-in (fixture-f32 "x" (list 1.0 2.0 3.0 -1.0)))
+         (mo-go (make-st (cat "{" (st-entry "y1" "F32" (list 2 2) 0 16) ","
+                              (st-entry "y2" "F32" (list 2 2) 16 32) "}")
+                         (bytes-concat (list (f32-bytes (list 5.0 11.0 1.0 5.0))
+                                             (f32-bytes (list 0.0 -2.5 -7.0 3.0))))))
+         ;; 6. Batched wide-K cancellation GEMM (M=4, N=3, K=4096): 256 blocks of 16 with +/-256 cancellation.
+         (wk-g (graph-json (desc-json "x" "f32" (list 4 4096))
+                           (desc-json "w" "f32" (list 3 4096))
+                           (node-json "y" "f32" (list 4 3) "linear" (list "x" "w") "{}")
+                           (desc-json "y" "f32" (list 4 3))))
+         (wk-w (make-st (cat "{" (st-entry "w" "F32" (list 3 4096) 0 49152) "}")
+                        (bytes-concat (list (block16-f32-bytes 256 1.0 1.0 1.0 1.0)
+                                            (block16-f32-bytes 256 0.5 0.5 2.0 -2.0)
+                                            (block16-f32-bytes 256 -0.25 -0.25 -1.0 1.0)))))
+         (wk-in (make-st (cat "{" (st-entry "x" "F32" (list 4 4096) 0 65536) "}")
+                         (bytes-concat (list (block16-f32-bytes 256 256.0 -256.0 0.25 -0.125)
+                                             (block16-f32-bytes 256 256.0 -256.0 0.5 -0.25)
+                                             (block16-f32-bytes 256 256.0 -256.0 0.75 -0.375)
+                                             (block16-f32-bytes 256 256.0 -256.0 1.0 -0.5)))))
+         (wk-go (make-st (cat "{" (st-entry "y" "F32" (list 4 3) 0 48) "}")
+                         (f32-bytes (list 128.0 768.0 -384.0
+                                          256.0 1536.0 -768.0
+                                          384.0 2304.0 -1152.0
+                                          512.0 3072.0 -1536.0))))
+         ;; 7. Composite graph: softmax -> slice -> permute -> bmm -> sum & mean reductions.
+         (cp-g (graph-json (desc-json "x" "f32" (list 2 2 3))
+                           (desc-json "w" "f32" (list 2 2 2))
+                           (cat (node-json "sm" "f32" (list 2 2 3) "softmax" (list "x") "{\"axis\":2}") ","
+                                (node-json "sl" "f32" (list 2 2 2) "slice" (list "sm")
+                                           "{\"axis\":2,\"start\":0,\"end\":2,\"step\":1}") ","
+                                (node-json "pm" "f32" (list 2 2 2) "permute" (list "sl") "{\"axes\":[0,2,1]}") ","
+                                (node-json "bm" "f32" (list 2 2 2) "bmm" (list "pm" "w") "{}") ","
+                                (node-json "ys" "f32" (list 2 2) "sum" (list "bm") "{\"axes\":[2],\"keepdim\":0}") ","
+                                (node-json "ym" "f32" (list 2) "mean" (list "ys") "{\"axes\":[1],\"keepdim\":0}"))
+                           (cat (desc-json "ys" "f32" (list 2 2)) "," (desc-json "ym" "f32" (list 2)))))
+         (cp-w (make-st (cat "{" (st-entry "w" "F32" (list 2 2 2) 0 32) "}")
+                        (f32-bytes (list 1.0 -0.5 0.5 2.0 -1.0 1.5 2.0 -0.5))))
+         (cp-in (make-st (cat "{" (st-entry "x" "F32" (list 2 2 3) 0 48) "}")
+                         (f32-bytes (list 0.0 1.0 2.0 1.0 0.0 -1.0 2.0 2.0 0.0 -1.0 1.0 0.0))))
+         (cp-go (make-st (cat "{" (st-entry "ys" "F32" (list 2 2) 0 16) ","
+                              (st-entry "ym" "F32" (list 2) 16 24) "}")
+                         (bytes-concat (list (f32-bytes (list 1.7081177 0.7341854 0.3692011 1.2320167))
+                                             (f32-bytes (list 1.2211515 0.8006089))))))
+         ;; 8. Weighted sum + mean embedding_bag modes with explicit terminal offset (last:1).
+         (sw-g (graph-json (cat (desc-json "idx" "i64" (list 3)) "," (desc-json "off" "i64" (list 3)) ","
+                                (desc-json "sw" "f32" (list 3)))
+                           (desc-json "w" "f32" (list 4 2))
+                           (cat (node-json "yw" "f32" (list 2 2) "embedding_bag" (list "w" "idx" "off" "sw")
+                                           "{\"mode\":\"sum\",\"last\":1}") ","
+                                (node-json "ym" "f32" (list 2 2) "embedding_bag" (list "w" "idx" "off")
+                                           "{\"mode\":\"mean\",\"last\":1}"))
+                           (cat (desc-json "yw" "f32" (list 2 2)) "," (desc-json "ym" "f32" (list 2 2)))))
+         (sw-in (make-st (cat "{" (st-entry "idx" "I64" (list 3) 0 24) ","
+                              (st-entry "off" "I64" (list 3) 24 48) ","
+                              (st-entry "sw" "F32" (list 3) 48 60) "}")
+                         (bytes-concat (list (i64-bytes (list 0 2 1))
+                                             (i64-bytes (list 0 2 3))
+                                             (f32-bytes (list 0.5 1.5 2.0))))))
+         (sw-go (make-st (cat "{" (st-entry "yw" "F32" (list 2 2) 0 16) ","
+                              (st-entry "ym" "F32" (list 2 2) 16 32) "}")
+                         (bytes-concat (list (f32-bytes (list 8.0 10.0 6.0 8.0))
+                                             (f32-bytes (list 3.0 4.0 3.0 4.0))))))
+         ;; 9. Wide K=8192 GEMM (M=2, N=2, K=8192) with 95% per-block cancellation against FP64 golden.
+         (r8-g (graph-json (desc-json "x" "f32" (list 2 8192))
+                           (desc-json "w" "f32" (list 2 8192))
+                           (node-json "y" "f32" (list 2 2) "linear" (list "x" "w") "{}")
+                           (desc-json "y" "f32" (list 2 2))))
+         (r8-w (make-st (cat "{" (st-entry "w" "F32" (list 2 8192) 0 65536) "}")
+                        (bytes-concat (list (block32-f32-bytes 256 0.73 0.91 -0.53 0.37 -0.70 -0.89 0.50 -0.34)
+                                            (block32-f32-bytes 256 -0.29 0.61 0.43 -0.83 0.26 -0.58 -0.40 0.80)))))
+         (r8-in (make-st (cat "{" (st-entry "x" "F32" (list 2 8192) 0 65536) "}")
+                         (bytes-concat (list (block32-f32-bytes 256 0.11 -0.07 0.31 -0.13 0.11 -0.07 0.31 -0.13)
+                                             (block32-f32-bytes 256 -0.23 0.19 -0.11 0.29 -0.23 0.19 -0.11 0.29)))))
+         (r8-go (fixture-f32 "y" (list -11.57119 7.987194 9.113597 0.614415))))
+    (e2e-bundle! tmpdir daemon "linear-nonsym" lin-g lin-w lin-in lin-go 'plain)
+    (e2e-bundle! tmpdir daemon "fused-relu" relu-g relu-w relu-in relu-go 'plain)
+    (e2e-bundle! tmpdir daemon "fused-silu" silu-g silu-w silu-in silu-go 'plain)
+    (e2e-bundle! tmpdir daemon "sparse-emb-bag" sp-g sp-w sp-in sp-go 'sparse)
+    (e2e-bundle! tmpdir daemon "multi-out" mo-g mo-w mo-in mo-go 'multi-out)
+    (e2e-bundle! tmpdir daemon "wide-k-cancel" wk-g wk-w wk-in wk-go 'plain)
+    (e2e-bundle! tmpdir daemon "composite-ops" cp-g cp-w cp-in cp-go 'two-out)
+    (e2e-bundle! tmpdir daemon "sparse-weighted-mean" sw-g sp-w sw-in sw-go 'two-out)
+    (e2e-bundle! tmpdir daemon "wide-k-round-8192" r8-g r8-w r8-in r8-go 'plain)
+    t))
+
+;; Runs the second half of daemon E2E FX-import tests (pooled wide-K GEMM, residual/add, attention, and activation graphs).
+(def- test-daemon-e2e-part2! ((tmpdir str) (daemon str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  ;; 10a. Column-sharded pooled wide-K GEMM with bias (M=8, N=64, K=4096 -> 2,097,152 MACs, 2 full 32-col shards).
+  ;; All 64 weight rows have distinct dot-product signatures crossing the c=31|32 shard boundary.
+  (let* ((xp0 (block32-f32-bytes 128 0.11 -0.07 0.31 -0.13 0.11 -0.07 0.31 -0.13))
+         (xp1 (block32-f32-bytes 128 -0.23 0.19 -0.11 0.29 -0.23 0.19 -0.11 0.29))
+         (xp2 (block32-f32-bytes 128 0.17 0.13 -0.19 -0.07 0.17 0.13 -0.19 -0.07))
+         (xp3 (block32-f32-bytes 128 -0.09 0.27 0.05 -0.21 -0.09 0.27 0.05 -0.21))
+         (wp64-4k (bytes-concat (pooled-w64-loop 128 1.0 0 nil)))
+         (pb-vals (pooled-bias64-loop 0 nil))
+         (pl-g (graph-json (desc-json "x" "f32" (list 8 4096))
+                           (cat (desc-json "w" "f32" (list 64 4096)) "," (desc-json "b" "f32" (list 64)))
+                           (node-json "y" "f32" (list 8 64) "linear" (list "x" "w" "b") "{}")
+                           (desc-json "y" "f32" (list 8 64))))
+         (pl-w (make-st (cat "{" (st-entry "w" "F32" (list 64 4096) 0 1048576) ","
+                             (st-entry "b" "F32" (list 64) 1048576 1048832) "}")
+                        (bytes-concat (list wp64-4k (f32-bytes pb-vals)))))
+         (pl-in (make-st (cat "{" (st-entry "x" "F32" (list 8 4096) 0 131072) "}")
+                         (bytes-concat (list xp0 xp1 xp2 xp3 xp0 xp1 xp2 xp3))))
+         (pl-go (make-st (cat "{" (st-entry "y" "F32" (list 8 64) 0 2048) "}")
+                         (pooled-golden-bytes 8 1.0 pb-vals)))
+         ;; 10b. Column-sharded pooled wide-K=8192 GEMM with bias (M=4, N=64, K=8192 -> 2,097,152 MACs, 2 full 32-col shards).
+         (wp64-8k (bytes-concat (pooled-w64-loop 256 0.0625 0 nil)))
+         (pl8-g (graph-json (desc-json "x" "f32" (list 4 8192))
+                            (cat (desc-json "w" "f32" (list 64 8192)) "," (desc-json "b" "f32" (list 64)))
+                            (node-json "y" "f32" (list 4 64) "linear" (list "x" "w" "b") "{}")
+                            (desc-json "y" "f32" (list 4 64))))
+         (pl8-w (make-st (cat "{" (st-entry "w" "F32" (list 64 8192) 0 2097152) ","
+                              (st-entry "b" "F32" (list 64) 2097152 2097408) "}")
+                         (bytes-concat (list wp64-8k (f32-bytes pb-vals)))))
+         (pl8-in (make-st (cat "{" (st-entry "x" "F32" (list 4 8192) 0 131072) "}")
+                          (bytes-concat (list xp0 xp0 xp1 xp1 xp2 xp2 xp3 xp3))))
+         (pl8-go (make-st (cat "{" (st-entry "y" "F32" (list 4 64) 0 1024) "}")
+                          (pooled-golden-bytes 4 0.125 pb-vals)))
+         ;; 11. Composite cat + layer_norm + addmm bundle against independent FP64 golden.
+         (lc-g (graph-json (cat (desc-json "x1" "f32" (list 2 2)) "," (desc-json "x2" "f32" (list 2 2)))
+                           (cat (desc-json "g" "f32" (list 4)) "," (desc-json "bt" "f32" (list 4)) ","
+                                (desc-json "w" "f32" (list 4 2)) "," (desc-json "b" "f32" (list 2 2)))
+                           (cat (node-json "xc" "f32" (list 2 4) "cat" (list "x1" "x2") "{\"axis\":1}") ","
+                                (node-json "ln" "f32" (list 2 4) "layer_norm" (list "xc" "g" "bt")
+                                           "{\"normalized_shape\":[4],\"eps\":1.0e-5}") ","
+                                (node-json "y" "f32" (list 2 2) "addmm" (list "b" "ln" "w") "{}"))
+                           (desc-json "y" "f32" (list 2 2))))
+         (lc-w (make-st (cat "{" (st-entry "g" "F32" (list 4) 0 16) ","
+                             (st-entry "bt" "F32" (list 4) 16 32) ","
+                             (st-entry "w" "F32" (list 4 2) 32 64) ","
+                             (st-entry "b" "F32" (list 2 2) 64 80) "}")
+                        (bytes-concat (list (f32-bytes (list 1.0 0.5 1.5 2.0))
+                                            (f32-bytes (list 0.25 -0.5 0.1 0.0))
+                                            (f32-bytes (list 1.0 -0.5 0.5 1.5 -1.0 0.25 0.75 -1.0))
+                                            (f32-bytes (list 0.5 -0.25 1.0 0.75))))))
+         (lc-in (make-st (cat "{" (st-entry "x1" "F32" (list 2 2) 0 16) ","
+                              (st-entry "x2" "F32" (list 2 2) 16 32) "}")
+                         (bytes-concat (list (f32-bytes (list 1.0 2.0 -1.0 3.0))
+                                             (f32-bytes (list 3.0 6.0 5.0 1.0))))))
+         (lc-go (fixture-f32 "y" (list 1.6026739 -4.1734999 -3.013115 2.3037707)))
+         ;; 12. Broadcast gate multiply: softmax -> slice [2,1] -> broadcast mul [2,4] -> add bias [4].
+         (bg-g (graph-json (cat (desc-json "x" "f32" (list 2 3)) "," (desc-json "v" "f32" (list 2 4)))
+                           (desc-json "b" "f32" (list 4))
+                           (cat (node-json "sm" "f32" (list 2 3) "softmax" (list "x") "{\"axis\":1}") ","
+                                (node-json "g" "f32" (list 2 1) "slice" (list "sm")
+                                           "{\"axis\":1,\"start\":0,\"end\":1,\"step\":1}") ","
+                                (node-json "m" "f32" (list 2 4) "mul" (list "g" "v") "{}") ","
+                                (node-json "y" "f32" (list 2 4) "add" (list "m" "b") "{}"))
+                           (desc-json "y" "f32" (list 2 4))))
+         (bg-w (make-st (cat "{" (st-entry "b" "F32" (list 4) 0 16) "}")
+                        (f32-bytes (list 0.5 -1.0 0.25 2.0))))
+         (bg-in (make-st (cat "{" (st-entry "x" "F32" (list 2 3) 0 24) ","
+                              (st-entry "v" "F32" (list 2 4) 24 56) "}")
+                         (bytes-concat (list (f32-bytes (list 0.0 1.0 2.0 2.0 0.0 -1.0))
+                                             (f32-bytes (list 1.0 -2.0 3.0 -4.0 2.0 5.0 -1.0 0.5))))))
+         (bg-go (make-st (cat "{" (st-entry "y" "F32" (list 2 4) 0 32) "}")
+                         (f32-bytes (list 0.5900306 -1.1800611 0.5200917 1.6398777
+                                          2.1875895 3.2189737 -0.5937947 2.4218974))))
+         ;; 13. F32 reshape -> fused linear+GELU -> sigmoid gate multiply against independent FP64 golden.
+         (gs-g (graph-json (cat (desc-json "x" "f32" (list 2 2 2)) "," (desc-json "g" "f32" (list 2 4)))
+                           (cat (desc-json "w" "f32" (list 4 4)) "," (desc-json "b" "f32" (list 4)))
+                           (cat (node-json "xr" "f32" (list 2 4) "reshape" (list "x") "{}") ","
+                                (node-json "lin" "f32" (list 2 4) "linear" (list "xr" "w" "b") "{}") ","
+                                (node-json "h" "f32" (list 2 4) "gelu" (list "lin") "{}") ","
+                                (node-json "sg" "f32" (list 2 4) "sigmoid" (list "g") "{}") ","
+                                (node-json "y" "f32" (list 2 4) "mul" (list "h" "sg") "{}"))
+                           (desc-json "y" "f32" (list 2 4))))
+         (gs-w (make-st (cat "{" (st-entry "w" "F32" (list 4 4) 0 64) ","
+                             (st-entry "b" "F32" (list 4) 64 80) "}")
+                        (bytes-concat (list (f32-bytes (list 1.0 -0.5 0.25 0.75
+                                                             -0.5 1.25 0.5 -0.25
+                                                             0.25 0.5 -1.0 1.5
+                                                             -1.0 0.25 0.75 0.5))
+                                            (f32-bytes (list 0.25 -0.5 0.1 0.75))))))
+         (gs-in (make-st (cat "{" (st-entry "x" "F32" (list 2 2 2) 0 32) ","
+                              (st-entry "g" "F32" (list 2 4) 32 64) "}")
+                         (bytes-concat (list (f32-bytes (list 0.5 -1.0 2.0 -0.5 -1.5 0.25 1.0 0.75))
+                                             (f32-bytes (list 0.0 1.0 -1.0 2.0 -2.0 0.5 -0.5 1.5))))))
+         (gs-go (make-st (cat "{" (st-entry "y" "F32" (list 2 4) 0 32) "}")
+                         (f32-bytes (list 0.6293611 -0.1220419 -0.0010114 0.9846763
+                                          -0.0192363 0.4407394 -0.0046251 2.8095873)))))
+    (e2e-bundle! tmpdir daemon "wide-k-pooled" pl-g pl-w pl-in pl-go 'pooled)
+    (e2e-bundle! tmpdir daemon "wide-k-pooled-8192" pl8-g pl8-w pl8-in pl8-go 'pooled)
+    (e2e-bundle! tmpdir daemon "ln-cat-addmm" lc-g lc-w lc-in lc-go 'plain)
+    (e2e-bundle! tmpdir daemon "broadcast-gate" bg-g bg-w bg-in bg-go 'plain)
+    (e2e-bundle! tmpdir daemon "gelu-sigmoid-reshape" gs-g gs-w gs-in gs-go 'plain)
+    t))
+
+;; Runs both halves of the end-to-end FX-import daemon verification suite.
+(def- test-daemon-e2e! ((tmpdir str) (daemon str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (and (test-daemon-e2e-part1! tmpdir daemon)
+       (test-daemon-e2e-part2! tmpdir daemon)))
+
+;; Honors explicit overrides; otherwise resolves the daemon through the source-hash cache.
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec)
+  (let* ((fx-bin (sh/getenv-or "ALIEN_FX_TEST_DAEMON" ""))
+         (override (if (equal fx-bin "")
+                     (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/getenv-or "ALIEN_M13_RT_BIN" "")) fx-bin)))
+    (cond
+      ((equal override "")
+       (let ((r (rt/rt-build-daemon "." nil)))
+         (cond ((eq (car r) 'ok) (cdr r))
+               ((equal (cdr r) "rt-build-daemon: no C11 compiler found")
+                (print "[SKIP] M13 FX import E2E: C11 compiler not found")
+                "")
+               (t (error (str (cdr r)))))))
+      ((sh/exec-p override) override)
+      (t
+       (progn (print (cat "[SKIP] M13 FX import E2E: " override " not found or not executable")) "")))))
+
+;; Runs native FX bundle E2E and CLI verification when the CPU daemon is available.
+;; Returns (ok-daemon . ok-cli) where each flag is t iff EVERY subcheck in that leg executed and passed (never silently treated as full pass).
+(def- test-e2e! ((tmpdir str)) -> (pair bool bool) (!io !fs !fs-ro !net !exec !try)
+  (let ((daemon (daemon-bin)))
+    (if (equal daemon "")
+      (cons nil nil)
+      (progn
+        (test-daemon-e2e! tmpdir daemon)
+        (cond
+          ((not (sh/exec-p "build/alien-run"))
+           (print "[SKIP] FX CLI verification: build/alien-run not found")
+           (cons t nil))
+          ((not (sh/sys-which "timeout"))
+           (print "[SKIP] FX CLI verification: timeout not found")
+           (cons t nil))
+          ((not (sh/sys-which "ln"))
+           (print "[SKIP] FX CLI verification: ln not found")
+           (cons t nil))
+          (t
+           (test-cli-verification! "build/alien-run" daemon tmpdir)
+           (cons t t)))))))
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Runs the pure unit tests and native CPU daemon E2E checks. Emits M13_FX_IMPORT_ALL_PASSED
+;; ONLY when both the daemon E2E leg and every CLI subcheck executed and passed; emits
+;; [SKIP-SUITE] + M13_FX_IMPORT_PARTIAL_SKIPPED (so run_ml_tests.aln records an honest skip)
+;; or fails loudly when ALIEN_FX_REQUIRE_E2E=1 if any prerequisite was missing.
+(def- run-suite ((tmpdir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== M13 FX Import Test Suite ===")
+  (test-malformed-json!)
+  (test-schema!)
+  (test-duplicates!)
+  (test-references!)
+  (test-shape-extent!)
+  (test-ops-traversal!)
+  (test-nan-inf!)
+  (test-valid-plans!)
+  (test-fusion!)
+  (test-verify-gate! tmpdir)
+  (test-verify-scale! tmpdir)
+  (test-load! tmpdir)
+  (let* ((e2e (test-e2e! tmpdir))
+         (ok-daemon (car e2e))
+         (ok-cli (cdr e2e))
+         (req (equal (sh/getenv-or "ALIEN_FX_REQUIRE_E2E" "") "1")))
+    (cond
+      ((and ok-daemon ok-cli)
+       (print "M13_FX_IMPORT_ALL_PASSED")
+       0)
+      (req
+       (error (cat "M13 FX import required full E2E+CLI completion (daemon="
+                   (if ok-daemon "ok" "skipped") ", cli=" (if ok-cli "ok" "skipped") ")")))
+      (t
+       (print (cat "[SKIP-SUITE] m13_fx_import_test E2E: daemon="
+                   (if ok-daemon "ok" "skipped") ", cli=" (if ok-cli "ok" "skipped")))
+       (print (cat "M13_FX_IMPORT_PARTIAL_SKIPPED (daemon="
+                   (if ok-daemon "ok" "skipped") ", cli=" (if ok-cli "ok" "skipped") ")"))
+       0))))
+
+;; Removes fixtures and intermediate files even on an assertion failure.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "m13-fx-import" run-suite))

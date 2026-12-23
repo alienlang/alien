@@ -1,0 +1,419 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/llm/m33_fsm_cuda_pure_aln_test.aln -- Wave 3A (P2-W5) Pure-Alien AlienFSM CUDA test suite.
+;;;
+;;; Verifies:
+;;;   1. --caps none purity on lib/ml/cuda_fsm_mask.aln.
+;;;   2. All 4 emitted sm_80 PTX 7.0 kernels structurally (zero .local, zero bra.uni, 128-bit
+;;;      v4.u32 vectorized loads/stores, ld.global.nc.u64, exact IEEE -Inf bit patterns
+;;;      0xFF800000 / 0xFC00 / 0xFF80, bounds guards, strict > argmax tie-breaking).
+;;;   3. Anchored per-function ptxas -O3 -v audit (0 stack, 0 spills) across sm_80..sm_120.
+;;;   4. Production Makefile build of libalien_fsm_cuda.so + bench_gpu_a100 against mock
+;;;      libcuda.so.1 + libcublas.so, exercising all 4 exported C-ABI symbols, grid sizing,
+;;;      fail-closed guards, CUlibrary once-load caching, context push/pop, fault propagation,
+;;;      exact nm(4) symbol export surface, DF_1_NODELETE, and unlinked pthread dlclose.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the test immediately with msg when cond-val is nil.
+(def- check! ((msg str) (cond-val bool)) -> bool !io
+  (if cond-val t (error (cat "FAIL: " msg))))
+
+;; Returns true iff sub occurs inside text.
+(def- has? ((text str) (sub-s str)) -> bool
+  (fx>= (string-find text sub-s 0) 0))
+
+;; Verifies every kernel name in names appears as a .visible .entry in ptx.
+(def- check-entries ((ptx str) (names (list str))) -> bool !io
+  (if (null names)
+    t
+    (progn
+      (check! (cat "missing .visible .entry " (car names))
+              (has? ptx (cat ".visible .entry " (car names) "(")))
+      (check-entries ptx (cdr names)))))
+
+;; Verifies structural invariants across all 4 emitted sm_80 PTX 7.0 kernels.
+(def- check-ptx-invariants ((ptx str)) -> bool !io
+  (check! ".version 7.0" (has? ptx ".version 7.0"))
+  (check! ".target sm_80" (has? ptx ".target sm_80"))
+  (check! "zero .local" (not (has? ptx ".local")))
+  (check! "zero bra.uni" (not (has? ptx "bra.uni")))
+  (check-entries ptx
+    (list "alien_fsm_apply_mask_fp32_kernel"
+          "alien_fsm_apply_mask_fp16_kernel"
+          "alien_fsm_apply_mask_bf16_kernel"
+          "alien_fsm_argmax_fp16_kernel"))
+  (check! "128-bit v4.u32 vectorized load/store"
+          (and (has? ptx "ld.global.v4.u32") (has? ptx "st.global.v4.u32")))
+  (check! "read-only ld.global.nc.u64 bitmask" (has? ptx "ld.global.nc.u64"))
+  (check! "IEEE -Inf constants (fp32/fp16/bf16)"
+          (and (has? ptx "0xFF800000") (has? ptx "0xFC00") (has? ptx "0xFF80")))
+  (check! "vectorized bounds guards (+4 / +8)"
+          (and (has? ptx "add.s32 %r_end, %r_base, 4") (has? ptx "add.s32 %r_end, %r_base, 8")))
+  (check! "argmax lowest-index tie-break (ov > cv || (ov == cv && oi < ci)) and bar.sync"
+          (and (has? ptx "setp.gt.f32 %p_gt, %f_ov, %f_cv")
+               (has? ptx "setp.eq.f32 %p_eq, %f_ov, %f_cv")
+               (has? ptx "setp.lt.s32 %p_lt, %r_oi, %r_ci")
+               (has? ptx "and.pred %p_tie, %p_eq, %p_lt")
+               (has? ptx "or.pred %p0, %p_gt, %p_tie")
+               (has? ptx "bar.sync 0")))
+  t)
+
+;; Parses decimal integer starting at idx in text (returns -1 if none).
+(def- parse-dec-at ((text str) (idx i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= idx n)
+    (if seen acc -1)
+    (let ((ch (byte text idx)))
+      (cond
+        ((and (fx>= ch 48) (fx<= ch 57))
+         (parse-dec-at text (fx+ idx 1) n (fx+ (fx* acc 10) (fx- ch 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; Walks backward from idx while preceding byte is an ASCII digit.
+(def- scan-back-digits ((line str) (i i64)) -> i64
+  (if (and (fx> i 0) (fx>= (byte line (fx- i 1)) 48) (fx<= (byte line (fx- i 1)) 57))
+    (scan-back-digits line (fx- i 1))
+    i))
+
+;; Returns non-zero byte count right before needle, or 0 if exact zero / absent.
+(def- nonzero-before ((line str) (needle str)) -> i64
+  (let ((pos (string-find line needle 0)))
+    (if (fx<= pos 0)
+      0
+      (let* ((end pos)
+             (s0 (let ((k (fx- end 1))) (if (and (fx>= k 0) (fx= (byte line k) 32)) k end)))
+             (i0 (scan-back-digits line s0))
+             (v (parse-dec-at line i0 s0 0 nil)))
+        (if (fx> v 0) v 0)))))
+
+;; O(N) cursor scan of ptxas -v output counting entries, property records, and nonzero stack/spills.
+(def- scan-ptxas-log ((log str) (pos i64) (n i64) (ne i64) (np i64) (bad i64)) -> (list i64)
+  (if (fx>= pos n)
+    (list ne np bad)
+    (let* ((nl (string-find log "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (ln (sub log pos end))
+           (is-e (has? ln "Compiling entry function "))
+           (is-p (has? ln "Function properties for "))
+           (has-b (or (fx> (nonzero-before ln "bytes stack frame") 0)
+                      (fx> (nonzero-before ln "bytes spill stores") 0)
+                      (fx> (nonzero-before ln "bytes spill loads") 0))))
+      (scan-ptxas-log log
+                      (if (fx< nl 0) n (fx+ nl 1))
+                      n
+                      (if is-e (fx+ ne 1) ne)
+                      (if is-p (fx+ np 1) np)
+                      (if has-b (fx+ bad 1) bad)))))
+
+;; Audits ptxas -O3 -arch=<arch> -v for exact 4 entries, 0 stack, 0 spills.
+(def- verify-ptxas-arch ((ptxas str) (ptx-p str) (dir str) (arch str)) -> bool (!io !exec !try)
+  (let* ((cub (sh/path-join dir (cat arch ".cubin")))
+         (r (sh/exec-cmd (list ptxas "-O3" (cat "-arch=" arch) "-v" ptx-p "-o" cub) nil))
+         (log (cat (at r 1) "\n" (at r 2)))
+         (st (scan-ptxas-log log 0 (len log) 0 0 0)))
+    (check! (cat "ptxas failed on " arch ": " log) (fx= (at r 0) 0))
+    (check! (cat arch " entry count == 4") (fx= (at st 0) 4))
+    (check! (cat arch " property count == 4") (fx= (at st 1) 4))
+    (check! (cat arch " zero stack/spills") (fx= (at st 2) 0))
+    t))
+
+;; Audits ptxas -O3 -arch=<arch> -v across a list of targets.
+(def- verify-ptxas-arches ((ptxas str) (ptx-p str) (dir str) (arches (list str))) -> bool (!io !exec !try)
+  (if (null arches)
+    t
+    (progn
+      (verify-ptxas-arch ptxas ptx-p dir (car arches))
+      (verify-ptxas-arches ptxas ptx-p dir (cdr arches)))))
+
+;; Returns true iff ptxas supports arch target using a minimal probe PTX independent of production PTX.
+;; Fails immediately on unexpected probe errors (only skips when ptxas explicitly rejects the arch name).
+(def- ptxas-has-arch? ((ptxas str) (dir str) (arch str)) -> bool (!io !fs !exec !try)
+  (let* ((probe-p (sh/path-join dir "probe_arch.ptx"))
+         (cub (sh/path-join dir (cat "probe_" arch ".cubin"))))
+    (write-file probe-p ".version 7.0\n.target sm_80\n.address_size 64\n")
+    (let* ((r (sh/exec-cmd (list ptxas "-O3" (cat "-arch=" arch) probe-p "-o" cub) nil))
+           (rc (at r 0))
+           (msg (cat (at r 1) "\n" (at r 2))))
+      (cond
+        ((fx= rc 0) t)
+        ((or (has? msg "is not defined for option 'gpu-name'")
+             (has? msg "Unsupported .target"))
+         nil)
+        (t (error (cat "ptxas probe failed unexpectedly on " arch " (rc=" (str rc) "): " msg)))))))
+
+;; Audits optional newer architectures (sm_100..sm_120), explicitly logging [SKIP] when toolkit lacks an arch.
+(def- verify-opt-ptxas-arches ((ptxas str) (ptx-p str) (dir str) (arches (list str)) (acc i64)) -> i64 (!io !fs !exec !try)
+  (if (null arches)
+    acc
+    (let ((arch (car arches)))
+      (if (ptxas-has-arch? ptxas dir arch)
+        (progn
+          (verify-ptxas-arch ptxas ptx-p dir arch)
+          (verify-opt-ptxas-arches ptxas ptx-p dir (cdr arches) (fx+ acc 1)))
+        (progn
+          (print (cat "[SKIP] m33 ptxas arch " arch " unsupported by installed toolkit"))
+          (verify-opt-ptxas-arches ptxas ptx-p dir (cdr arches) acc))))))
+
+;; Fake libcuda.so.1 C source exercising CUlibrary load, kernel lookup, launch capture, context stack, faults.
+(def- fake-libcuda-c () -> str
+  (cat "#define _GNU_SOURCE\n#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+       "typedef int CUresult, CUdevice; typedef void *CUcontext, *CUlibrary, *CUkernel, *CUfunction, *CUstream;\n"
+       "static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;\n"
+       "static int g_loads=0, g_launches=0, g_load_rc=0, g_launch_rc=0, g_pop_fail=0;\n"
+       "static unsigned g_gx=0, g_gy=0, g_gz=0, g_bx=0, g_smem=0;\n"
+       "static char g_fn[64]; static _Thread_local CUcontext t_stk[8]; static _Thread_local int t_top=0;\n"
+       "static void t_init(void) { if (!t_top) { t_stk[0]=(CUcontext)(uintptr_t)0x20000ULL; t_top=1; } }\n"
+       "void fake_fsm_cfg(int lrc, int krc, int popf) { pthread_mutex_lock(&g_mu); g_load_rc=lrc; g_launch_rc=krc; g_pop_fail=popf; pthread_mutex_unlock(&g_mu); }\n"
+       "int fake_fsm_stat(int k) { pthread_mutex_lock(&g_mu); int v=k==0?g_loads:k==1?g_launches:k==2?(int)g_gx:k==3?(int)g_gy:k==4?(int)g_bx:(int)g_smem; pthread_mutex_unlock(&g_mu); return v; }\n"
+       "int fake_fsm_depth(void) { t_init(); return t_top; }\n"
+       "const char *fake_fsm_last_fn(void) { return g_fn; }\n"
+       "CUresult cuInit(unsigned f) { (void)f; return 0; }\n"
+       "CUresult cuDriverGetVersion(int *v) { *v = 12080; return 0; }\n"
+       "CUresult cuDeviceGet(CUdevice *d, int o) { *d = o; return 0; }\n"
+       "CUresult cuDeviceGetName(char *b, int n, CUdevice d) { (void)d; snprintf(b, (size_t)n, \"Mock A100\"); return 0; }\n"
+       "CUresult cuDeviceGetAttribute(int *v, int a, CUdevice d) { (void)d; *v = (a==75)?8:0; return 0; }\n"
+       "CUresult cuDeviceTotalMem_v2(size_t *b, CUdevice d) { (void)d; *b = 80ULL<<30; return 0; }\n"
+       "CUresult cuDevicePrimaryCtxRetain(CUcontext *c, CUdevice d) { (void)d; *c=(CUcontext)(uintptr_t)0x30000ULL; return 0; }\n"
+       "CUresult cuCtxSetCurrent(CUcontext c) { t_init(); t_stk[t_top-1]=c; return 0; }\n"
+       "CUresult cuCtxGetCurrent(CUcontext *c) { t_init(); *c=t_stk[t_top-1]; return 0; }\n"
+       "CUresult cuCtxPushCurrent_v2(CUcontext c) { t_init(); if (t_top>=8) return 1; t_stk[t_top++]=c; return 0; }\n"
+       "CUresult cuCtxPopCurrent_v2(CUcontext *c) { t_init(); *c=(t_top>1)?t_stk[--t_top]:NULL; return g_pop_fail?201:0; }\n"
+       "CUresult cuCtxGetId(CUcontext c, unsigned long long *id) { *id=(unsigned long long)(uintptr_t)c; return 0; }\n"
+       "CUresult cuStreamGetCtx(CUstream s, CUcontext *c) { *c=(CUcontext)((uintptr_t)0x40000ULL+((uintptr_t)s&0xFFULL)*16ULL); return 0; }\n"
+       "CUresult cuCtxSynchronize(void) { return 0; }\n"
+       "CUresult cuMemAlloc_v2(uint64_t *p, size_t n) { (void)n; *p=0x100000ULL; return 0; }\n"
+       "CUresult cuMemFree_v2(uint64_t p) { (void)p; return 0; }\n"
+       "CUresult cuMemAllocHost_v2(void **p, size_t n) { (void)n; *p=(void*)0x200000ULL; return 0; }\n"
+       "CUresult cuMemFreeHost(void *p) { (void)p; return 0; }\n"
+       "CUresult cuMemcpyHtoD_v2(uint64_t d, const void *s, size_t n) { (void)d;(void)s;(void)n; return 0; }\n"
+       "CUresult cuMemcpyDtoH_v2(void *d, uint64_t s, size_t n) { (void)s; memset(d,0,n); return 0; }\n"
+       "CUresult cuMemcpyHtoDAsync_v2(uint64_t d, const void *s, size_t n, CUstream st) { (void)d;(void)s;(void)n;(void)st; return 0; }\n"
+       "CUresult cuMemcpyDtoHAsync_v2(void *d, uint64_t s, size_t n, CUstream st) { (void)s;(void)st; memset(d,0,n); return 0; }\n"
+       "CUresult cuMemsetD8_v2(uint64_t d, unsigned char v, size_t n) { (void)d;(void)v;(void)n; return 0; }\n"
+       "CUresult cuStreamCreate(CUstream *s, unsigned f) { (void)f; *s=(CUstream)0x50000ULL; return 0; }\n"
+       "CUresult cuStreamDestroy_v2(CUstream s) { (void)s; return 0; }\n"
+       "CUresult cuStreamSynchronize(CUstream s) { (void)s; return 0; }\n"
+       "CUresult cuStreamWaitEvent(CUstream s, void *e, unsigned f) { (void)s;(void)e;(void)f; return 0; }\n"
+       "CUresult cuEventCreate(void **e, unsigned f) { (void)f; *e=(void*)0x60000ULL; return 0; }\n"
+       "CUresult cuEventDestroy_v2(void *e) { (void)e; return 0; }\n"
+       "CUresult cuEventRecord(void *e, CUstream s) { (void)e;(void)s; return 0; }\n"
+       "CUresult cuEventSynchronize(void *e) { (void)e; return 0; }\n"
+       "CUresult cuEventElapsedTime(float *ms, void *a, void *b) { (void)a;(void)b; *ms=1.0f; return 0; }\n"
+       "CUresult cuStreamBeginCapture_v2(CUstream s, int m) { (void)s;(void)m; return 0; }\n"
+       "CUresult cuStreamEndCapture(CUstream s, void **g) { (void)s; *g=(void*)0x70000ULL; return 0; }\n"
+       "CUresult cuGraphInstantiateWithFlags(void **ge, void *g, unsigned long long f) { (void)g;(void)f; *ge=(void*)0x80000ULL; return 0; }\n"
+       "CUresult cuGraphLaunch(void *ge, CUstream s) { (void)ge;(void)s; return 0; }\n"
+       "CUresult cuGraphExecDestroy(void *ge) { (void)ge; return 0; }\n"
+       "CUresult cuGraphDestroy(void *g) { (void)g; return 0; }\n"
+       "CUresult cuLibraryLoadData(CUlibrary *lib, const void *code, int *o, void **v, unsigned n, int *lo, void **lv, unsigned ln) {\n"
+       "  (void)o;(void)v;(void)n;(void)lo;(void)lv;(void)ln;\n"
+       "  if (g_load_rc) return g_load_rc;\n"
+       "  if (!code || !strstr((const char*)code, \".target sm_80\")) return 209;\n"
+       "  pthread_mutex_lock(&g_mu); g_loads++; *lib=(CUlibrary)strdup((const char*)code); pthread_mutex_unlock(&g_mu); return 0;\n"
+       "}\n"
+       "CUresult cuLibraryGetKernel(CUkernel *k, CUlibrary lib, const char *name) {\n"
+       "  char pat[96]; snprintf(pat, sizeof(pat), \".visible .entry %s\", name);\n"
+       "  if (!lib || !strstr((const char*)lib, pat)) return 500;\n"
+       "  *k=(CUkernel)strdup(name); return 0;\n"
+       "}\n"
+       "CUresult cuLaunchKernel(CUfunction fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream st, void **pp, void **ex) {\n"
+       "  (void)gz;(void)by;(void)bz;(void)st;(void)pp;(void)ex;\n"
+       "  if (g_launch_rc) return g_launch_rc;\n"
+       "  pthread_mutex_lock(&g_mu); g_launches++; g_gx=gx; g_gy=gy; g_gz=gz; g_bx=bx; g_smem=sm;\n"
+       "  strncpy(g_fn, (const char*)fn, 63); g_fn[63]=0; pthread_mutex_unlock(&g_mu); return 0;\n"
+       "}\n"))
+
+;; Minimal mock libcublas.so C source for linking bench_gpu_a100 offline.
+(def- fake-cublas-c () -> str
+  (cat "int cublasCreate_v2(void **h) { *h=(void*)1; return 0; }\n"
+       "int cublasDestroy_v2(void *h) { (void)h; return 0; }\n"
+       "int cublasSetStream_v2(void *h, void *s) { (void)h;(void)s; return 0; }\n"
+       "int cublasHgemm(void *h,int ta,int tb,int m,int n,int k,const void *al,const void *a,int lda,const void *b,int ldb,const void *be,void *c,int ldc) {\n"
+       "  (void)h;(void)ta;(void)tb;(void)m;(void)n;(void)k;(void)al;(void)a;(void)lda;(void)b;(void)ldb;(void)be;(void)c;(void)ldc; return 0; }\n"))
+
+;; Host C-ABI test harness exercising all 4 exports, guards, grid math, caching, and fault propagation.
+(def- host-abi-c () -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+       "extern int alien_fsm_cuda_apply_mask_fp32(void*, const uint64_t*, int32_t, int32_t, void*);\n"
+       "extern int alien_fsm_cuda_apply_mask_fp16(void*, const uint64_t*, int32_t, int32_t, void*);\n"
+       "extern int alien_fsm_cuda_apply_mask_bf16(void*, const uint64_t*, int32_t, int32_t, void*);\n"
+       "extern int alien_fsm_cuda_argmax_fp16(const void*, int32_t, int32_t*, void*);\n"
+       "extern void fake_fsm_cfg(int, int, int); extern int fake_fsm_stat(int); extern int fake_fsm_depth(void); extern const char *fake_fsm_last_fn(void);\n"
+       "#define CHK(c,id) do { if (!(c)) { fprintf(stderr, \"M33_ABI_FAIL %d\\n\", (id)); return (id); } } while(0)\n"
+       "int main(void) {\n"
+       "  void *L=(void*)0x100000ULL, *st=(void*)0x40010ULL; const uint64_t *M=(const uint64_t*)0x200000ULL; int32_t *O=(int32_t*)0x300000ULL;\n"
+       "  /* 1. Fail-closed invalid-arg guards incl. sub-element d_logits alignment (zero launches) */\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp32(NULL, M, 1, 128, st) == 1, 1);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp16(L, NULL, 1, 128, st) == 1, 2);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_bf16(L, (const uint64_t*)((char*)M+4), 1, 128, st) == 1, 3);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp32((char*)L+2, M, 1, 128, st) == 1, 31);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp16((char*)L+1, M, 1, 128, st) == 1, 32);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_bf16((char*)L+1, M, 1, 128, st) == 1, 33);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp16(L, M, 0, 128, st) == 1, 4);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp16(L, M, 65536, 128, st) == 1, 5);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp16(L, M, 1, 0, st) == 1, 6);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp16(L, M, 1, 262145, st) == 1, 7);\n"
+       "  CHK(alien_fsm_cuda_argmax_fp16(NULL, 128, O, st) == 1, 8);\n"
+       "  CHK(alien_fsm_cuda_argmax_fp16((char*)L+1, 128, O, st) == 1, 9);\n"
+       "  CHK(alien_fsm_cuda_argmax_fp16(L, 128, (int32_t*)((char*)O+2), st) == 1, 10);\n"
+       "  CHK(fake_fsm_stat(1) == 0, 11);\n"
+       "  /* 2. OOM on cuLibraryLoadData propagates exact CUresult=2 (retry later succeeds) */\n"
+       "  fake_fsm_cfg(2, 0, 0);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp32(L, M, 1, 128, st) == 2, 12);\n"
+       "  fake_fsm_cfg(0, 0, 0);\n"
+       "  /* 3. Exact grid math & kernel names across all 4 exports (incl. scalar-aligned non-16B rows) */\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp32((char*)L+4, M, 8, 50257, st) == 0 && !strcmp(fake_fsm_last_fn(), \"alien_fsm_apply_mask_fp32_kernel\") && fake_fsm_stat(2)==50 && fake_fsm_stat(3)==8 && fake_fsm_stat(4)==256, 13);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_fp16(L, M, 8, 151936, st) == 0 && !strcmp(fake_fsm_last_fn(), \"alien_fsm_apply_mask_fp16_kernel\") && fake_fsm_stat(2)==75 && fake_fsm_stat(3)==8, 14);\n"
+       "  CHK(alien_fsm_cuda_apply_mask_bf16((char*)L+2, M, 1, 262144, NULL) == 0 && !strcmp(fake_fsm_last_fn(), \"alien_fsm_apply_mask_bf16_kernel\") && fake_fsm_stat(2)==128 && fake_fsm_stat(3)==1, 15);\n"
+       "  CHK(alien_fsm_cuda_argmax_fp16(L, 151936, O, st) == 0 && !strcmp(fake_fsm_last_fn(), \"alien_fsm_argmax_fp16_kernel\") && fake_fsm_stat(2)==1 && fake_fsm_stat(3)==1, 16);\n"
+       "  /* 4. Repeated calls reuse single CUlibrary load (CUDA Graph capture safe after warmup) */\n"
+       "  for (int i=0; i<50; ++i) CHK(alien_fsm_cuda_apply_mask_fp16(L, M, 1, 151936, st) == 0, 17);\n"
+       "  CHK(fake_fsm_stat(0) == 1 && fake_fsm_stat(1) == 54, 18);\n"
+       "  /* 5. Launch and pop fault propagation + context stack depth balance */\n"
+       "  fake_fsm_cfg(0, 700, 0); CHK(alien_fsm_cuda_apply_mask_fp16(L, M, 1, 128, st) == 700, 19);\n"
+       "  fake_fsm_cfg(0, 0, 1); CHK(alien_fsm_cuda_apply_mask_fp16(L, M, 1, 128, st) == 201, 20);\n"
+       "  fake_fsm_cfg(0, 0, 0); CHK(fake_fsm_depth() == 1, 21);\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Unlinked pthread dlopen/dlclose residency test.
+(def- dlclose-c () -> str
+  (cat "#include <dlfcn.h>\n#include <pthread.h>\n#include <stdint.h>\n"
+       "typedef int (*fn_t)(void*, const uint64_t*, int32_t, int32_t, void*);\n"
+       "static void *worker(void *a) {\n"
+       "  void *h = dlopen((const char*)a, RTLD_NOW | RTLD_LOCAL); if (!h) return (void*)1;\n"
+       "  fn_t f = (fn_t)(uintptr_t)dlsym(h, \"alien_fsm_cuda_apply_mask_fp16\");\n"
+       "  if (!f || f(NULL, NULL, 0, 0, NULL) != 1) return (void*)2;\n"
+       "  dlclose(h); return NULL;\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc < 2) return 9;\n"
+       "  pthread_t t; void *r = NULL;\n"
+       "  return (pthread_create(&t, NULL, worker, argv[1]) == 0 && pthread_join(t, &r) == 0 && !r) ? 0 : 3;\n"
+       "}\n"))
+
+;; Counts total " T " symbols and " T alien_fsm_cuda_" symbols in nm -D --defined-only output.
+(def- count-nm-syms ((out str) (pos i64) (n i64) (tot i64) (ok i64)) -> (list i64)
+  (if (fx>= pos n)
+    (list tot ok)
+    (let* ((nl (string-find out "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (ln (sub out pos end))
+           (is-t (has? ln " T "))
+           (is-ok (has? ln " T alien_fsm_cuda_")))
+      (count-nm-syms out
+                     (if (fx< nl 0) n (fx+ nl 1))
+                     n
+                     (if is-t (fx+ tot 1) tot)
+                     (if is-ok (fx+ ok 1) ok)))))
+
+;; Locates alien binary via $ALIEN, build/alien, or PATH.
+(def- find-alien () -> str (!io !fs-ro !exec !try)
+  (let* ((raw (sh/getenv-or "ALIEN" "build/alien"))
+         (cand (if (and (fx> (len raw) 0) (equal (sub raw 0 1) "/")) raw (sh/path-join (sh/cwd) raw))))
+    (if (sh/file-p cand) cand (or (sh/which "alien") ""))))
+
+;; Locates alien-run via $ALIEN_RUN, build/alien-run, or PATH.
+(def- find-alien-run () -> str (!io !fs-ro !exec !try)
+  (let* ((raw (sh/getenv-or "ALIEN_RUN" "build/alien-run"))
+         (cand (if (and (fx> (len raw) 0) (equal (sub raw 0 1) "/")) raw (sh/path-join (sh/cwd) raw))))
+    (if (sh/file-p cand) cand (or (sh/which "alien-run") "alien-run"))))
+
+;; Locates ptxas via $PTXAS or PATH.
+(def- find-ptxas () -> str (!io !fs-ro !exec !try)
+  (let ((env-p (sh/getenv-or "PTXAS" "")))
+    (if (and (fx> (len env-p) 0) (sh/file-p env-p)) env-p (or (sh/which "ptxas") ""))))
+
+;; Builds libalien_fsm_cuda.so + bench_gpu_a100 via Makefile and verifies ABI, nm(4), NODELETE, dlclose.
+(def- verify-host-abi ((alien-bin str) (cc-bin str) (make-bin str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((b-dir (sh/path-join dir "build"))
+         (so-p (sh/path-join b-dir "libalien_fsm_cuda.so"))
+         (fake-c (sh/path-join dir "fake_cuda.c"))
+         (fake-so (sh/path-join dir "libcuda.so.1"))
+         (fake-so0 (sh/path-join dir "libcuda.so"))
+         (cb-c (sh/path-join dir "fake_cublas.c"))
+         (cb-so (sh/path-join dir "libcublas.so"))
+         (host-c (sh/path-join dir "host_abi.c"))
+         (host-exe (sh/path-join dir "host_abi"))
+         (dlc-c (sh/path-join dir "dlc.c"))
+         (dlc-exe (sh/path-join dir "dlc")))
+    (write-file fake-c (fake-libcuda-c))
+    (write-file cb-c (fake-cublas-c))
+    (write-file host-c (host-abi-c))
+    (write-file dlc-c (dlclose-c))
+    (let ((r1 (sh/exec-cmd (list cc-bin "-shared" "-fPIC" "-O2" "-pthread" "-Wl,-soname,libcuda.so.1" fake-c "-o" fake-so) nil)))
+      (check! (cat "fake libcuda build: " (at r1 2)) (fx= (at r1 0) 0)))
+    (let ((r1b (sh/exec-cmd (list "ln" "-sf" "libcuda.so.1" fake-so0) nil)))
+      (check! "libcuda.so symlink" (fx= (at r1b 0) 0)))
+    (let ((r1c (sh/exec-cmd (list cc-bin "-shared" "-fPIC" "-O2" cb-c "-o" cb-so) nil)))
+      (check! (cat "fake libcublas build: " (at r1c 2)) (fx= (at r1c 0) 0)))
+    (let ((rm (sh/exec-cmd (list make-bin "-C" "ext/ml/fsm" (cat "BUILD_DIR=" b-dir)
+                                 (cat "ALIEN=" alien-bin) (cat "EXTRA_LDFLAGS=-L" dir) "lib" "cuda") nil)))
+      (check! (cat "make ext/ml/fsm cuda failed: " (at rm 2)) (fx= (at rm 0) 0)))
+    (let* ((nm-bin (sh/which "nm"))
+           (re-bin (sh/which "readelf"))
+           (nm-tag (if nm-bin
+                     (let* ((rn (sh/exec-cmd (list nm-bin "-D" "--defined-only" so-p) nil))
+                            (cnt (count-nm-syms (at rn 1) 0 (len (at rn 1)) 0 0)))
+                       (check! "nm exit 0" (fx= (at rn 0) 0))
+                       (check! "exactly 4 exported T symbols" (fx= (at cnt 0) 4))
+                       (check! "all 4 symbols are alien_fsm_cuda_*" (fx= (at cnt 1) 4))
+                       " + nm(4)")
+                     (progn (print "[SKIP] m33 nm not found; skipping ELF export count check") "")))
+           (re-tag (if re-bin
+                     (let ((rr (sh/exec-cmd (list re-bin "-d" so-p) nil)))
+                       (check! "readelf exit 0" (fx= (at rr 0) 0))
+                       (check! "DF_1_NODELETE present" (has? (at rr 1) "NODELETE"))
+                       " + readelf(NODELETE)")
+                     (progn (print "[SKIP] m33 readelf not found; skipping DF_1_NODELETE check") ""))))
+      (let ((rc1 (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-pthread" host-c fake-so so-p
+                                    (cat "-Wl,-rpath," dir) (cat "-Wl,-rpath," b-dir) "-o" host-exe) nil)))
+        (check! (cat "host_abi build: " (at rc1 2)) (fx= (at rc1 0) 0)))
+      (let ((rr1 (sh/exec-cmd (list "sh" "-c" (cat "LD_LIBRARY_PATH='" dir ":" b-dir "' timeout 30 '" host-exe "'")) nil)))
+        (check! (cat "host_abi run: " (at rr1 2)) (fx= (at rr1 0) 0)))
+      (let ((rc2 (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-pthread" dlc-c "-ldl" "-o" dlc-exe) nil)))
+        (check! (cat "dlclose build: " (at rc2 2)) (fx= (at rc2 0) 0)))
+      (let ((rr2 (sh/exec-cmd (list "sh" "-c" (cat "LD_LIBRARY_PATH='" dir ":" b-dir "' timeout 30 '" dlc-exe "' '" so-p "'")) nil)))
+        (check! (cat "dlclose run: " (at rr2 2)) (fx= (at rr2 0) 0)))
+      (print (cat "[PASS] m33 Makefile libalien_fsm_cuda.so + bench_gpu_a100 + 4/4 ABI checks + dlclose" nm-tag re-tag)))
+    t))
+
+;; Runs all m33 checks inside checked temporary directory d.
+(def- run-m33-in ((alien-bin str) (alien-run str) (ptxas str) (d str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (fx> (len alien-bin) 0)
+    (let ((r (sh/exec-cmd (list alien-bin "--check-only" "--caps" "none" "--lib-dir" "lib"
+                                "--file" "lib/ml/cuda_fsm_mask.aln") nil)))
+      (check! (cat "--caps none failed on lib/ml/cuda_fsm_mask.aln: " (at r 2)) (fx= (at r 0) 0))
+      (print "[PASS] m33 --caps none verified on lib/ml/cuda_fsm_mask.aln"))
+    (print "[SKIP] m33 alien binary not found; skipping --caps none check"))
+  (let ((re (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/fsm/emit_fsm_ptx.aln" "--emit-ptx" d) nil)))
+    (check! (cat "emit_fsm_ptx failed: " (at re 2)) (fx= (at re 0) 0)))
+  (let* ((ptx-p (sh/path-join d "alien_fsm_mask.ptx"))
+         (ptx (read-file ptx-p)))
+    (check-ptx-invariants ptx)
+    (print "[PASS] m33 4/4 AlienFSM Pure-Alien sm_80 PTX 7.0 structural invariants")
+    (if (fx> (len ptxas) 0)
+      (let* ((base-arches (list "sm_80" "sm_86" "sm_89" "sm_90" "sm_90a"))
+             (opt-arches (list "sm_100" "sm_100a" "sm_103" "sm_103a" "sm_120")))
+        (verify-ptxas-arches ptxas ptx-p d base-arches)
+        (let ((ntgt (verify-opt-ptxas-arches ptxas ptx-p d opt-arches 5)))
+          (print (cat "[PASS] m33 ptxas -O3 -v on " (str ntgt) " targets (4/4 entries, 0 spills, 0 stack)"))))
+      (print "[SKIP] m33 ptxas not found; skipping cubin audit")))
+  (let ((cc-bin (sh/which "cc"))
+        (make-bin (sh/which "make")))
+    (if (and (fx> (len alien-bin) 0) cc-bin make-bin)
+      (verify-host-abi alien-bin cc-bin make-bin d)
+      (print "[SKIP] m33 alien/cc/make not found; skipping host ABI test")))
+  0)
+
+;; Test suite entrypoint using sh/with-temp-dir for checked creation and guaranteed cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien-bin (find-alien))
+        (alien-run (find-alien-run))
+        (ptxas (find-ptxas)))
+    (sh/with-temp-dir "m33-fsm"
+      (lambda ((d str))
+        (run-m33-in alien-bin alien-run ptxas d)))
+    (print "M33_FSM_CUDA_PURE_ALN_OK")
+    0))

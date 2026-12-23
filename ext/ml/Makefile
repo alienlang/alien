@@ -31,7 +31,7 @@ test-bmm-ex:
 		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcublas.c "$$d/mock_libcublas_fs.o" -o "$$d/libmock_cublas.so" -lm $(LDLIBS); \
-	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/m15_bmm_ex_ffi_test.aln \
+	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/ffi/m15_bmm_ex_ffi_test.aln \
 		--out-obj "$$d/test_rt_bmm_ex.o"; \
 	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_bmm_ex.o" -L"$$d" -Wl,-rpath,"$$d" \
 		-lalien_ml_rt -lmock_cublas -pthread -ldl -lm $(LDLIBS) -o "$$d/test_rt_bmm_ex"; \
@@ -47,7 +47,7 @@ test-jagged-bmm-attn:
 		JBA_LDFLAGS='$(subst ','\'',$(LDFLAGS))' \
 		JBA_LDLIBS='$(subst ','\'',$(LDLIBS))' \
 		ALIEN_BIN="$(ALIEN)" ALIEN_RUN_BIN="$(ALIEN_RUN)" \
-		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/m17_jagged_bmm_attn_ffi_test.aln
+		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m17_jagged_bmm_attn_ffi_test.aln
 
 test-pinned-async-lt:
 	@set -eu; \
@@ -70,7 +70,7 @@ test-pinned-async-lt:
 		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/libmock_cuda.so" -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcublas.c "$$d/mock_libcublas_fs.o" -o "$$d/mock_libcublas.so" -lm $(LDLIBS); \
-	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/m15_pinned_async_lt_ffi_test.aln \
+	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/ffi/m15_pinned_async_lt_ffi_test.aln \
 		--out-obj "$$d/test_rt_pinned_async_lt.o"; \
 	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_pinned_async_lt.o" -L"$$d" -Wl,-rpath,"$$d" \
 		-lalien_ml_rt -lmock_cuda -pthread -ldl -lm $(LDLIBS) -o "$$d/test_rt_pinned_async_lt"; \
@@ -96,7 +96,7 @@ test-sm90a-wgmma:
 		alien_ml_rt_lib.c rt_cuda_hopper_soc.c "$$d/rt_dlpack_leaves.o" "$$d/rt_dw_stream_leaves.o" "$$d/rt_hopper_soc_leaves.o" $$w2f "$$d/libml_w4.a" -Wl,--exclude-libs,libml_w4.a -o "$$d/libalien_ml_rt.so" -pthread -ldl -lm $(LDLIBS); \
 	$(CC) $(CPPFLAGS) $(CFLAGS) $$flags -fPIC -shared $(LDFLAGS) \
 		mock_libcuda.c "$$d/mock_libcuda_fs.o" -o "$$d/mock_libcuda.so" -ldl -lm $(LDLIBS); \
-	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/m17_sm90a_wgmma_cabi_test.aln \
+	"$(ALIEN)" -O2 --lib-dir ../../lib --file ../../tests/ml/ffi/m17_sm90a_wgmma_cabi_test.aln \
 		--out-obj "$$d/test_rt_sm90a_wgmma.o"; \
 	$(CC) $(CFLAGS) $(LDFLAGS) "$$d/test_rt_sm90a_wgmma.o" \
 		-L"$$d" -lalien_ml_rt -Wl,-rpath,"$$d" -o "$$d/test_rt_sm90a_wgmma" -pthread -ldl -lm $(LDLIBS); \
@@ -108,7 +108,7 @@ test-sm90a-wgmma:
 		WGMMA_LDFLAGS='$(subst ','\'',$(LDFLAGS))' \
 		WGMMA_LDLIBS='$(subst ','\'',$(LDLIBS))' \
 		WGMMA_DENSE_PROBE_DIR="$$d" \
-		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/m17_sm90a_wgmma_ffi_test.aln
+		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln
 
 test-hopper-soc:
 	@set -eu; \
@@ -119,4 +119,4 @@ test-hopper-soc:
 		HSOC_LDFLAGS='$(subst ','\'',$(LDFLAGS))' \
 		HSOC_LDLIBS='$(subst ','\'',$(LDLIBS))' \
 		ALIEN_BIN="$(ALIEN)" ALIEN_RUN_BIN="$(ALIEN_RUN)" \
-		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/m30_hopper_soc_ffi_test.aln
+		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m30_hopper_soc_ffi_test.aln

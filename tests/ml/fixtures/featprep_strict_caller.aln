@@ -1,5 +1,5 @@
 ;;; tests/ml/fixtures/featprep_strict_caller.aln -- --strict-types external caller of ml.featprep dense fitting
-;;; Built and run by tests/ml/m10_ptx_hygiene_test.aln gate 3, which requires FEATPREP_STRICT_CALLER_OK.
+;;; Built and run by tests/ml/gpu/m10_ptx_hygiene_test.aln gate 3, which requires FEATPREP_STRICT_CALLER_OK.
 
 (import ml.featprep :as fp)
 

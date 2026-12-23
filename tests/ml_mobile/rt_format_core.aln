@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/rt_format_core.aln -- Shared Pure-Alien structural format & plan validator
-;;; harness core (tests/ml_mobile/test_format.aln, test_plan.aln, tests/run_sanitizers_test.aln).
+;;; harness core (tests/ml_mobile/test_format.aln, test_plan.aln, tests/tooling/run_sanitizers_test.aln).
 ;;; Runs identically on hosted x86-64, freestanding AArch64, and Wasm32 via format_bridge.c.
 
 (module rt_format_core

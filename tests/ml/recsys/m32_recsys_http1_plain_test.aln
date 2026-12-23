@@ -1,0 +1,848 @@
+;;; tests/ml/recsys/m32_recsys_http1_plain_test.aln -- Unit + live loopback RFC 9112 hardening tests
+;;; for lib/ml/recsys_http1_plain.aln (anti-smuggling, caps, Slowloris timeout, keep-alive, 0 FD leaks).
+;;;
+;;; Run:
+;;;   ./build/alien --acr -O1 --lib-dir lib --file tests/ml/recsys/m32_recsys_http1_plain_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import acr_net :as net)
+(import ml.recsys_http1_plain :as h1)
+(import ml.recsys_serve_cli :as scli)
+(import ml.recsys_serve_fs :as sfs)
+(import ml.recsys_serve_core :as rsc)
+(import ml.serve_quant :as sq)
+
+;; Fails with a contextual error if ok is false.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "ASSERTION FAILED: " label))))
+
+;; Builds a default test Http1Cfg with tight caps for parser unit tests.
+(def- test-cfg () -> h1/Http1Cfg
+  (h1/make-http1cfg 500 500 2000 1024 128 8 512 32 100))
+
+;; Helper asserting parse-request-head returns (err . code).
+(def- check-head-err ((label str) (raw str) (code i64)) -> bool
+  (let ((r (h1/parse-request-head raw (test-cfg))))
+    (check (cat label " expected err " (str code) ", got " (str r))
+           (and (eq (car r) 'err) (fx= (cdr r) code)))))
+
+;; Gate 1: Pure RFC 9112 request-head, Content-Length, and chunk-size parser hardening checks.
+(def- gate1-parser-unit! () -> bool !io
+  (let* ((cfg (test-cfg))
+         (ok1 (h1/parse-request-head "GET /v1/predict?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Foo:  Bar \r\n\r\n" cfg)))
+    (check "valid GET parsed" (eq (car ok1) 'ok))
+    (let ((h (cdr ok1)))
+      (check "method GET" (equal (get h ':method) "GET"))
+      (check "path /v1/predict" (equal (get h ':path) "/v1/predict"))
+      (check "query x=1" (equal (get h ':query) "x=1"))
+      (check "lowercased header" (equal (get (get h ':headers) "x-foo") "Bar"))))
+  ;; Anti-smuggling: CL + TE and TE + CL
+  (check-head-err "CL+TE smuggling"
+    "POST /v1/predict HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n" 400)
+  (check-head-err "TE+CL smuggling"
+    "POST /v1/predict HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n" 400)
+  ;; Duplicate Content-Length (same value and differing values)
+  (check-head-err "dup CL same"
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n" 400)
+  (check-head-err "dup CL diff"
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n" 400)
+  ;; Duplicate / unsupported Transfer-Encoding & HTTP/1.0 + Transfer-Encoding (RFC 9112 §6.1)
+  (check-head-err "dup TE"
+    "POST /p HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n" 400)
+  (check-head-err "unsupported TE"
+    "POST /p HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n" 400)
+  (check-head-err "HTTP/1.0 + TE smuggling -> 400"
+    "POST /h10 HTTP/1.0\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n" 400)
+  ;; Malformed / negative / overflow / oversized Content-Length
+  (check-head-err "negative CL"
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n" 400)
+  (check-head-err "alpha CL"
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 12abc\r\n\r\n" 400)
+  (check-head-err "overflow CL"
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999999\r\n\r\n" 400)
+  (check-head-err "oversized CL -> 413"
+    "POST /p HTTP/1.1\r\nHost: a\r\nContent-Length: 2048\r\n\r\n" 413)
+  ;; Missing / duplicate Host on HTTP/1.1
+  (check-head-err "missing Host HTTP/1.1" "GET / HTTP/1.1\r\n\r\n" 400)
+  (check-head-err "dup Host" "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n" 400)
+  ;; Bare LF, bare CR, NUL, obs-fold, whitespace before colon
+  (check-head-err "bare LF in req line" "GET / HTTP/1.1\nHost: a\r\n\r\n" 400)
+  (check-head-err "bare CR in hdr" "GET / HTTP/1.1\r\nHost: a\rX: 1\r\n\r\n" 400)
+  (check-head-err "NUL in hdr value" (cat "GET / HTTP/1.1\r\nHost: a\r\nX-A: " (bytes-byte 0) "\r\n\r\n") 400)
+  (check-head-err "space before colon" "GET / HTTP/1.1\r\nHost : a\r\n\r\n" 400)
+  (check-head-err "obs-fold" "GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n" 400)
+  ;; Caps & version
+  (check-head-err "req line too long -> 414"
+    (cat "GET /" (s/repeat "a" 140) " HTTP/1.1\r\nHost: a\r\n\r\n") 414)
+  (check-head-err "too many headers -> 431"
+    "GET / HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 2\r\nC: 3\r\nD: 4\r\nE: 5\r\nF: 6\r\nG: 7\r\nH: 8\r\n\r\n" 431)
+  (check-head-err "header bytes too large -> 431"
+    (cat "GET / HTTP/1.1\r\nHost: a\r\nX-Big: " (s/repeat "z" 520) "\r\n\r\n") 431)
+  (check-head-err "HTTP/2.0 -> 505" "GET / HTTP/2.0\r\nHost: a\r\n\r\n" 505)
+  ;; Chunk-size parser checks
+  (check "chunk hex valid" (equal (h1/parse-chunk-size-line "1a;ext=1") (cons 'ok 26)))
+  (check "chunk hex quoted ext valid" (equal (h1/parse-chunk-size-line "5 ;a=\"hi\\\"x\";flag") (cons 'ok 5)))
+  (check "chunk hex empty" (equal (h1/parse-chunk-size-line "") (cons 'err 400)))
+  (check "chunk hex junk" (equal (h1/parse-chunk-size-line "1g") (cons 'err 400)))
+  (check "chunk hex overflow" (equal (h1/parse-chunk-size-line "ffffffffffffffff") (cons 'err 400)))
+  (check "chunk hex bare semi rejected" (equal (h1/parse-chunk-size-line "5;") (cons 'err 400)))
+  (check "chunk hex trailing ws rejected" (equal (h1/parse-chunk-size-line "5 ") (cons 'err 400)))
+  (check "chunk hex space in ext rejected" (equal (h1/parse-chunk-size-line "5;foo bar") (cons 'err 400)))
+  (check "chunk hex missing ext val rejected" (equal (h1/parse-chunk-size-line "5;a=") (cons 'err 400)))
+  (check "chunk hex unterm quote rejected" (equal (h1/parse-chunk-size-line "5;a=\"unterm") (cons 'err 400)))
+  (check "chunk hex signed rejected" (equal (h1/parse-chunk-size-line "+5") (cons 'err 400)))
+  (check "chunk hex neg rejected" (equal (h1/parse-chunk-size-line "-5") (cons 'err 400)))
+  ;; Strict Content-Length edge cases (leading '+', leading zero, comma, 60-bit max vs 61-bit overflow)
+  (check "CL zero ok" (equal (h1/parse-content-length "0" 1024) (cons 'ok 0)))
+  (check "CL leading + rejected" (equal (h1/parse-content-length "+5" 1024) (cons 'err 400)))
+  (check "CL leading zero rejected" (equal (h1/parse-content-length "05" 1024) (cons 'err 400)))
+  (check "CL double zero rejected" (equal (h1/parse-content-length "00" 1024) (cons 'err 400)))
+  (check "CL comma list rejected" (equal (h1/parse-content-length "5, 5" 1024) (cons 'err 400)))
+  (check "CL 60-bit max -> 413" (equal (h1/parse-content-length "1152921504606846975" 1024) (cons 'err 413)))
+  (check "CL 61-bit overflow -> 400" (equal (h1/parse-content-length "1152921504606846976" 1024) (cons 'err 400)))
+  ;; Transfer-Encoding variants, Expect, Host RFC 9110 §7.2, target forms, split-CRLF boundary
+  (check-head-err "TE chunked, chunked" "POST /p HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n" 400)
+  (check-head-err "TE xchunked" "POST /p HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n" 400)
+  (check "TE mixed-case ChUnKeD ok"
+         (eq (car (h1/parse-request-head "POST /p HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ChUnKeD\r\n\r\n" (test-cfg))) 'ok))
+  (check-head-err "Expect unknown -> 417" "POST /p HTTP/1.1\r\nHost: a\r\nExpect: foo\r\n\r\n" 417)
+  (let ((e11 (h1/parse-request-head "POST /p HTTP/1.1\r\nHost: a\r\nExpect: 100-Continue\r\nContent-Length: 5\r\n\r\n" (test-cfg)))
+        (e10 (h1/parse-request-head "POST /p HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n" (test-cfg))))
+    (check "Expect 100-continue HTTP/1.1 sets flag" (and (eq (car e11) 'ok) (get (cdr e11) ':expect-100)))
+    (check "Expect 100-continue HTTP/1.0 omits 100" (and (eq (car e10) 'ok) (not (get (cdr e10) ':expect-100)))))
+  (check "Host IPv6+port ok" (eq (car (h1/parse-request-head "GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n" (test-cfg))) 'ok))
+  (check-head-err "Host with slash" "GET / HTTP/1.1\r\nHost: evil.com/x\r\n\r\n" 400)
+  (check-head-err "Host with userinfo @" "GET / HTTP/1.1\r\nHost: u@evil.com\r\n\r\n" 400)
+  (check-head-err "Host with space" "GET / HTTP/1.1\r\nHost: a b\r\n\r\n" 400)
+  (check-head-err "Host port > 65535" "GET / HTTP/1.1\r\nHost: a:99999\r\n\r\n" 400)
+  (check-head-err "Host unclosed IPv6" "GET / HTTP/1.1\r\nHost: [::1\r\n\r\n" 400)
+  (check "OPTIONS * ok" (eq (car (h1/parse-request-head "OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n" (test-cfg))) 'ok))
+  (check-head-err "GET * rejected" "GET * HTTP/1.1\r\nHost: a\r\n\r\n" 400)
+  (check-head-err "relative target rejected" "GET foo HTTP/1.1\r\nHost: a\r\n\r\n" 400)
+  (check-head-err "fragment # rejected" "GET /a#b HTTP/1.1\r\nHost: a\r\n\r\n" 400)
+  (let* ((rl128-cr (cat "GET /" (s/repeat "a" 114) " HTTP/1.1\r"))
+         (rl129 (cat "GET /" (s/repeat "a" 115) " HTTP/1.1")))
+    (check "exact rl-cap + CR split returns need" (equal (h1/parse-request-head rl128-cr (test-cfg)) (cons 'need 0)))
+    (check-head-err "rl-cap + 1 non-CR returns 414" rl129 414))
+  (print "  [OK] Gate 1: RFC 9112 parser unit checks (smuggling, dup CL/TE/Host, Expect, chunk-ext, split-CRLF)")
+  t)
+
+;; Reads until EOF or timeout on fd, returning accumulated bytes.
+(def- read-all-loop! ((fd i64) (acc (list str)) (tmo i64)) -> str !io
+  (let ((c (net/acr-tcp-read-opt fd 8192 tmo)))
+    (if (or (null c) (fx= (len c) 0))
+      (bytes-concat (reverse acc))
+      (read-all-loop! fd (cons c acc) tmo))))
+
+;; Sends raw bytes to 127.0.0.1:port, reads full response until close, and closes fd.
+(def- send-raw-once! ((port i64) (payload str) (tmo i64)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (not (fixnump fd))
+      (error "ASSERTION FAILED: tcp connect succeeded")
+      (let ((w (net/acr-tcp-write-opt fd payload 2000)))
+        (check "tcp write succeeded" (and (fixnump w) (fx> w 0)))
+        (let ((resp (read-all-loop! fd nil tmo)))
+          (net/acr-tcp-close fd)
+          resp)))))
+
+;; Reads one complete response (headers + Content-Length body) on a persistent keep-alive socket.
+(def- read-one-ka-resp! ((fd i64) (buf str) (tmo i64)) -> (pair str str) !io
+  (let ((sep (s/index-of buf "\r\n\r\n")))
+    (if (fx< sep 0)
+      (let ((c (net/acr-tcp-read-opt fd 4096 tmo)))
+        (if (and (stringp c) (fx> (len c) 0))
+          (read-one-ka-resp! fd (cat buf c) tmo)
+          (error "ASSERTION FAILED: keep-alive socket stayed open")))
+      (let* ((head (sub buf 0 sep))
+             (rest (sub buf (fx+ sep 4) (len buf)))
+             (cl-idx (s/index-of head "Content-Length: "))
+             (cl-eol (if (fx>= cl-idx 0) (s/index-of (sub head cl-idx (len head)) "\r\n") -1))
+             (cl-str (if (fx>= cl-idx 0)
+                       (sub head (fx+ cl-idx 16) (if (fx>= cl-eol 0) (fx+ cl-idx cl-eol) (len head)))
+                       "0"))
+             (cl (let ((p (s/parse-int-strict (s/trim cl-str)))) (if (fixnump p) p 0))))
+        (read-ka-body! fd head rest cl tmo)))))
+
+;; Finishes reading cl body bytes on a keep-alive socket.
+(def- read-ka-body! ((fd i64) (head str) (buf str) (cl i64) (tmo i64)) -> (pair str str) !io
+  (if (fx>= (len buf) cl)
+    (cons (cat head "\r\n\r\n" (sub buf 0 cl)) (sub buf cl (len buf)))
+    (let ((c (net/acr-tcp-read-opt fd 4096 tmo)))
+      (if (and (stringp c) (fx> (len c) 0))
+        (read-ka-body! fd head (cat buf c) cl tmo)
+        (error "ASSERTION FAILED: keep-alive body read succeeded")))))
+
+;; Sends n keep-alive requests sequentially on one socket and asserts each gets 200 OK.
+(def- run-ka-reqs! ((fd i64) (buf str) (n i64)) -> bool !io
+  (if (fx<= n 0)
+    t
+    (let* ((req "GET /echo?k=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+           (w (net/acr-tcp-write-opt fd req 2000)))
+      (check "ka write ok" (and (not (null w)) (fx> w 0)))
+      (let ((rr (read-one-ka-resp! fd buf 2000)))
+        (check "ka 200 OK" (s/starts-with (car rr) "HTTP/1.1 200 OK\r\n"))
+        (check "ka Connection: keep-alive" (s/contains (car rr) "Connection: keep-alive\r\n"))
+        (run-ka-reqs! fd (cdr rr) (fx- n 1))))))
+
+;; Runs n rapid sequential error+valid connections to verify zero FD leaks.
+(def- churn-conns! ((port i64) (n i64)) -> bool !io
+  (if (fx<= n 0)
+    t
+    (let* ((bad (fx= (fxmod n 2) 0))
+           (req (if bad
+                  "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n"
+                  "GET /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"))
+           (resp (send-raw-once! port req 2000)))
+      (check (cat "churn iter " (str n))
+             (s/starts-with resp (if bad "HTTP/1.1 400 " "HTTP/1.1 200 ")))
+      (churn-conns! port (fx- n 1)))))
+
+;; Counts non-overlapping occurrences of needle in haystack.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((nl (len needle))
+        (hl (len hay)))
+    (if (or (fx<= nl 0) (fx>= pos hl))
+      acc
+      (let ((idx (s/index-of (sub hay pos hl) needle)))
+        (if (fx< idx 0)
+          acc
+          (count-sub hay needle (fx+ (fx+ pos idx) nl) (fx+ acc 1)))))))
+
+;; Returns the number of currently open file descriptors in /proc/self/fd.
+(def- count-open-fds! () -> i64 !fs-ro
+  (let ((entries (sys-readdir "/proc/self/fd")))
+    (if (pairp entries) (len entries) -1)))
+
+;; Drips payload 1 byte every 100 ms until n bytes sent (or write fails), then reads full response.
+(def- drip-slowloris-loop! ((fd i64) (payload str) (i i64) (limit i64)) -> bool (!io !actors)
+  (if (or (fx>= i limit) (fx>= i (len payload)))
+    t
+    (let ((w (net/acr-tcp-write-opt fd (sub payload i (fx+ i 1)) 500)))
+      (if (or (null w) (fx<= w 0))
+        t
+        (progn
+          (recv-match ((:after 100) t))
+          (drip-slowloris-loop! fd payload (fx+ i 1) limit))))))
+
+;; Runs a live Slowloris 1-byte-per-100ms drip attack and returns the server's raw response.
+(def- send-slowloris-drip! ((port i64) (payload str) (max-bytes i64)) -> str (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (not (fixnump fd))
+      (error "ASSERTION FAILED: slowloris drip connect succeeded")
+      (progn
+        (drip-slowloris-loop! fd payload 0 max-bytes)
+        (let ((resp (read-all-loop! fd nil 2000)))
+          (net/acr-tcp-close fd)
+          resp)))))
+
+;; Runs live loopback anti-smuggling, trailer validation, pipelining, drip Slowloris, and status checks.
+(def- gate2-extra-checks! ((port i64)) -> bool (!io !actors)
+  ;; HTTP/1.0 + Transfer-Encoding smuggling exploit -> 400 + close + ZERO 2nd response
+  (let ((r-h10 (send-raw-once! port
+                 "POST /echo HTTP/1.0\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n2\r\nzz\r\n0\r\n\r\nGET /smuggled HTTP/1.0\r\n\r\n"
+                 2000)))
+    (check "live HTTP/1.0+TE -> 400" (s/starts-with r-h10 "HTTP/1.1 400 Bad Request\r\n"))
+    (check "live HTTP/1.0+TE closes" (s/contains r-h10 "Connection: close\r\n"))
+    (check "live HTTP/1.0+TE zero smuggled 2nd resp" (fx= (count-sub r-h10 "HTTP/1." 0 0) 1)))
+  ;; Malformed chunked trailers (missing colon, obs-fold, space before colon) -> 400 + close
+  (let ((r-tr1 (send-raw-once! port
+                 "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nnot a header line\r\n\r\n"
+                 2000))
+        (r-tr2 (send-raw-once! port
+                 "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n folded: 1\r\n\r\n"
+                 2000))
+        (r-tr3 (send-raw-once! port
+                 "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Bad : 1\r\n\r\n"
+                 2000)))
+    (check "malformed trailer no-colon -> 400" (s/starts-with r-tr1 "HTTP/1.1 400 Bad Request\r\n"))
+    (check "malformed trailer obs-fold -> 400" (s/starts-with r-tr2 "HTTP/1.1 400 Bad Request\r\n"))
+    (check "malformed trailer space-before-colon -> 400" (s/starts-with r-tr3 "HTTP/1.1 400 Bad Request\r\n")))
+  ;; 3-request HTTP/1.1 pipelining (Content-Length + chunked + close in one TCP write)
+  (let* ((pipe-req (cat "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\np1"
+                        "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\np2\r\n0\r\n\r\n"
+                        "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nConnection: close\r\n\r\np3"))
+         (r-pipe (send-raw-once! port pipe-req 2000)))
+    (check "pipelined 3 responses received" (fx= (count-sub r-pipe "HTTP/1.1 200 OK\r\n" 0 0) 3))
+    (check "pipelined body 1" (s/contains r-pipe "\"body\":\"p1\""))
+    (check "pipelined body 2" (s/contains r-pipe "\"body\":\"p2\""))
+    (check "pipelined body 3" (s/contains r-pipe "\"body\":\"p3\"")))
+  ;; Slowloris 1-byte-every-100ms drip test (read-timeout-ms=250 -> must 408)
+  (let ((r-drip (send-slowloris-drip! port "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" 6)))
+    (check "live Slowloris 1B/100ms drip -> 408" (s/starts-with r-drip "HTTP/1.1 408 Request Timeout\r\n"))
+    (check "live Slowloris drip closes" (s/contains r-drip "Connection: close\r\n")))
+  ;; Status reason phrase checks (403 Forbidden, 415 Unsupported Media Type, 417 Expectation Failed, unknown 499 Status)
+  (let ((r-403 (send-raw-once! port "GET /st403 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" 2000))
+        (r-415 (send-raw-once! port "GET /st415 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" 2000))
+        (r-417 (send-raw-once! port "POST /echo HTTP/1.1\r\nHost: a\r\nExpect: foo\r\n\r\n" 2000))
+        (r-499 (send-raw-once! port "GET /st499 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" 2000)))
+    (check "403 Forbidden reason" (s/starts-with r-403 "HTTP/1.1 403 Forbidden\r\n"))
+    (check "415 Unsupported Media Type reason" (s/starts-with r-415 "HTTP/1.1 415 Unsupported Media Type\r\n"))
+    (check "417 Expectation Failed" (s/starts-with r-417 "HTTP/1.1 417 Expectation Failed\r\n"))
+    (check "unknown 499 neutral Status reason" (s/starts-with r-499 "HTTP/1.1 499 Status\r\n")))
+  t)
+
+;; Runs live Expect: 100-continue, forbidden/oversized trailers, chunk-ext cap, HTTP/1.0 KA, and split-CRLF tests.
+(def- gate2-r469-hardening! ((port i64)) -> bool (!io !actors)
+  ;; 1. Live Expect: 100-continue handshake
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (not (fixnump fd))
+      (error "ASSERTION FAILED: 100-continue connect")
+      (progn
+        (net/acr-tcp-write-opt fd "POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n" 2000)
+        (let ((r100 (net/acr-tcp-read-opt fd 256 1000)))
+          (check "live 100 Continue sent" (and (stringp r100) (equal r100 "HTTP/1.1 100 Continue\r\n\r\n")))
+          (net/acr-tcp-write-opt fd "hello" 2000)
+          (let ((rf (read-all-loop! fd nil 2000)))
+            (net/acr-tcp-close fd)
+            (check "live 100-continue final 200" (s/starts-with rf "HTTP/1.1 200 OK\r\n"))
+            (check "live 100-continue body ok" (s/contains rf "\"body\":\"hello\"")))))))
+  ;; 2. Forbidden framing trailers (RFC 9110 §6.5.1) -> 400 + close
+  (let ((r-tr-cl (send-raw-once! port "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nContent-Length: 99\r\n\r\n" 2000))
+        (r-tr-te (send-raw-once! port "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nTransfer-Encoding: chunked\r\n\r\n" 2000))
+        (r-tr-ho (send-raw-once! port "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nHost: evil\r\n\r\n" 2000)))
+    (check "forbidden trailer Content-Length -> 400" (s/starts-with r-tr-cl "HTTP/1.1 400 Bad Request\r\n"))
+    (check "forbidden trailer Transfer-Encoding -> 400" (s/starts-with r-tr-te "HTTP/1.1 400 Bad Request\r\n"))
+    (check "forbidden trailer Host -> 400" (s/starts-with r-tr-ho "HTTP/1.1 400 Bad Request\r\n")))
+  ;; 3. Oversized trailers (> max-header-bytes=512) -> 431, chunk-ext flood (> 512) -> 400
+  (let ((r-tr-big (send-raw-once! port (cat "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-A: " (s/repeat "a" 300) "\r\nX-B: " (s/repeat "b" 300) "\r\n\r\n") 2000))
+        (r-ext-big (send-raw-once! port (cat "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1;e=" (s/repeat "z" 600) "\r\na\r\n0\r\n\r\n") 2000)))
+    (check "oversized trailers -> 431" (s/starts-with r-tr-big "HTTP/1.1 431 "))
+    (check "oversized chunk-ext -> 400" (s/starts-with r-ext-big "HTTP/1.1 400 Bad Request\r\n")))
+  ;; 4. HTTP/1.0 default close vs Connection: keep-alive reuse
+  (let ((r-h10-cl (send-raw-once! port "GET /echo HTTP/1.0\r\n\r\n" 2000)))
+    (check "HTTP/1.0 default 200" (s/starts-with r-h10-cl "HTTP/1.1 200 OK\r\n"))
+    (check "HTTP/1.0 default close" (s/contains r-h10-cl "Connection: close\r\n")))
+  (let ((kfd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (not (fixnump kfd))
+      (error "ASSERTION FAILED: HTTP/1.0 ka connect")
+      (progn
+        (net/acr-tcp-write-opt kfd "GET /echo HTTP/1.0\r\nConnection: keep-alive\r\n\r\n" 2000)
+        (let ((r1 (read-one-ka-resp! kfd "" 2000)))
+          (check "HTTP/1.0 KA resp 1" (s/contains (car r1) "Connection: keep-alive\r\n"))
+          (net/acr-tcp-write-opt kfd "GET /echo HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n" 2000)
+          (let ((r2 (read-one-ka-resp! kfd (cdr r1) 2000)))
+            (net/acr-tcp-close kfd)
+            (check "HTTP/1.0 KA+close closes" (s/contains (car r2) "Connection: close\r\n")))))))
+  ;; 5. Split CRLF at exact max-req-line-bytes (default 8192 is too big; use a valid split request-line)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (not (fixnump fd))
+      (error "ASSERTION FAILED: split-crlf connect")
+      (progn
+        (net/acr-tcp-write-opt fd (cat "GET /echo?" (s/repeat "a" 109) " HTTP/1.1\r") 2000)
+        (recv-match ((:after 20) t))
+        (net/acr-tcp-write-opt fd "\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" 2000)
+        (let ((r (read-all-loop! fd nil 2000)))
+          (net/acr-tcp-close fd)
+          (check "split CRLF exact 128B req-line -> 200" (s/starts-with r "HTTP/1.1 200 OK\r\n"))))))
+  t)
+
+;; Tests max-conns bounded rejectors, first-request idle timeout, and concurrent double http1-stop.
+(def- gate2-conn-limits-and-stop! () -> bool (!io !actors !try !dyn)
+  (let* ((handler (lambda ((req map)) -> map (h1/http1-json 200 "{\"ok\":true}")))
+         (srv (h1/http1-start 0 handler
+                (map ':read-timeout-ms 200 ':keep-alive-timeout-ms 2500
+                     ':write-timeout-ms 1000 ':max-conns 2)))
+         (port (h1/http1-port srv)))
+    ;; 1. First-request 0-byte idle connection closes near read-timeout-ms (200ms), not keep-alive-timeout-ms (2500ms)
+    (let* ((t0 (net/acr-monotonic-ns))
+           (sfd (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+      (if (not (fixnump sfd))
+        (error "ASSERTION FAILED: idle-1st connect")
+        (let ((_r (read-all-loop! sfd nil 1500))
+              (dt-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+          (net/acr-tcp-close sfd)
+          (check (cat "1st-req idle closed within 1000ms (got " (str dt-ms) "ms)") (fx< dt-ms 1000)))))
+    ;; 2. Hold max-conns=2 open, send 1 extra -> receives 503 Service Unavailable, then concurrent double http1-stop
+    (let ((h1fd (net/acr-tcp-connect-opt "127.0.0.1" port 1000))
+          (h2fd (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+      (if (or (not (fixnump h1fd)) (not (fixnump h2fd)))
+        (error "ASSERTION FAILED: hold max-conns")
+        (progn
+          (net/acr-tcp-write-opt h1fd "GET /" 500)
+          (net/acr-tcp-write-opt h2fd "GET /" 500)
+          (recv-match ((:after 30) t))
+          (let ((r503 (send-raw-once! port "GET / HTTP/1.1\r\nHost: a\r\n\r\n" 1000)))
+            (check "over max-conns -> 503 or closed"
+                   (or (fx= (len r503) 0) (s/starts-with r503 "HTTP/1.1 503 Service Unavailable\r\n"))))
+          (let ((me (self)))
+            (spawn (lambda () (send me (list 's2 (h1/http1-stop srv))) 'ok) nil)
+            (let ((ok1 (h1/http1-stop srv))
+                  (ok2 (recv-match ((list 's2 v) v) ((:after 3000) nil))))
+              (net/acr-tcp-close h1fd)
+              (net/acr-tcp-close h2fd)
+              (check "concurrent double http1-stop both succeed" (and ok1 ok2)))))))
+    t))
+
+;; Spawns n concurrent connect-and-close attempts against port during forced shutdown and notifies parent when done.
+(def- storm-connect-loop! ((port i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 150)))
+      (if (fixnump fd)
+        (progn (net/acr-tcp-close fd) t)
+        nil)
+      (recv-match ((:after 10) t))
+      (storm-connect-loop! port (fx- n 1)))))
+
+;; Regressions for Sol R2 MED-2 (forced shutdown + concurrent accepts -> 0 FD leak) and MED-3 (stalled "HE" -> bodyless 503).
+(def- gate2-sol-r2-checks! () -> bool (!io !fs-ro !actors !try !dyn)
+  (let* ((handler (lambda ((req map)) -> map (h1/http1-json 200 "{\"ok\":true}")))
+         ;; 1. MED-3: stalled "HE" prefix on overloaded server (max-conns=1) -> 503 with 0 body bytes
+         (srv1 (h1/http1-start 0 handler
+                 (map ':read-timeout-ms 2000 ':write-timeout-ms 1000 ':max-conns 1)))
+         (p1 (h1/http1-port srv1))
+         (hold1 (net/acr-tcp-connect-opt "127.0.0.1" p1 1000)))
+    (if (not (fixnump hold1))
+      (error "ASSERTION FAILED: med3 hold connect")
+      (progn
+        (net/acr-tcp-write-opt hold1 "GET /" 500)
+        (recv-match ((:after 30) t))
+        (let ((he-fd (net/acr-tcp-connect-opt "127.0.0.1" p1 1000)))
+          (if (not (fixnump he-fd))
+            (error "ASSERTION FAILED: med3 stalled-HE connect")
+            (progn
+              (net/acr-tcp-write-opt he-fd "HE" 500)
+              (let* ((r-he (read-all-loop! he-fd nil 1500))
+                     (sep (s/index-of r-he "\r\n\r\n")))
+                (net/acr-tcp-close he-fd)
+                (check "med3 stalled HE -> 503" (s/starts-with r-he "HTTP/1.1 503 Service Unavailable\r\n"))
+                (check "med3 stalled HE -> 0 body bytes" (and (fx> sep 0) (fx= (fx+ sep 4) (len r-he))))))))
+        (let* ((r-get (send-raw-once! p1 "GET / HTTP/1.1\r\nHost: a\r\n\r\n" 1500))
+               (sep2 (s/index-of r-get "\r\n\r\n")))
+          (check "med3 confirmed GET -> 503" (s/starts-with r-get "HTTP/1.1 503 Service Unavailable\r\n"))
+          (check "med3 confirmed GET -> non-empty body" (and (fx> sep2 0) (fx> (len r-get) (fx+ sep2 4)))))
+        (net/acr-tcp-close hold1)))
+    (check "med3 server stop" (h1/http1-stop srv1))
+    ;; 2. MED-2: forced shutdown (2s drain expiry) with held open conn + concurrent connect attempts -> 0 FD leaks
+    (recv-match ((:after 60) t))
+    (let* ((fds-before (count-open-fds!))
+           (srv2 (h1/http1-start 0 handler
+                   (map ':read-timeout-ms 10000 ':write-timeout-ms 1000 ':max-conns 4)))
+           (p2 (h1/http1-port srv2))
+           (hold2 (net/acr-tcp-connect-opt "127.0.0.1" p2 1000))
+           (me (self)))
+      (if (not (fixnump hold2))
+        (error "ASSERTION FAILED: med2 hold connect")
+        (progn
+          (net/acr-tcp-write-opt hold2 "GET /" 500)
+          (recv-match ((:after 30) t))
+          (spawn (lambda () (storm-connect-loop! p2 25) (send me (list 'storm-done 1)) 'ok) nil)
+          (spawn (lambda () (storm-connect-loop! p2 25) (send me (list 'storm-done 2)) 'ok) nil)
+          (let ((stopped (h1/http1-stop srv2)))
+            (net/acr-tcp-close hold2)
+            (recv-match ((list 'storm-done _) t) ((:after 3000) nil))
+            (recv-match ((list 'storm-done _) t) ((:after 3000) nil))
+            (recv-match ((:after 100) t))
+            (let ((fds-after (count-open-fds!)))
+              (check "med2 forced http1-stop succeeded" stopped)
+              (check (cat "med2 forced shutdown 0 FD leaks: before=" (str fds-before) " after=" (str fds-after))
+                     (fx<= fds-after fds-before)))))))
+    t))
+
+;; Gate 2: Live loopback TCP tests (keep-alive, HEAD, chunked, smuggling, caps, Slowloris 408, FD churn, stop).
+(def- gate2-live-loopback! () -> bool (!io !fs-ro !actors !try !dyn)
+  (let* ((handler
+           (lambda ((req map)) -> map
+             (let ((p (get req ':path))
+                   (b (get req ':body))
+                   (q (get req ':query)))
+               (cond
+                 ((equal p "/echo")
+                  (h1/http1-json 200 (cat "{\"q\":\"" q "\",\"body\":\"" b "\"}")))
+                 ((equal p "/st403") (h1/http1-json 403 "{\"error\":\"denied\"}"))
+                 ((equal p "/st415") (h1/http1-json 415 "{\"error\":\"media\"}"))
+                 ((equal p "/st499") (h1/http1-json 499 "{\"error\":\"custom\"}"))
+                 (t (h1/http1-json 404 "{\"error\":\"not found\"}"))))))
+         (srv (h1/http1-start 0 handler
+                (map ':read-timeout-ms 250 ':keep-alive-timeout-ms 1500
+                     ':write-timeout-ms 2000 ':max-body-bytes 64
+                     ':max-req-line-bytes 128 ':max-headers 8
+                     ':max-header-bytes 512 ':max-conns 32))))
+    (check "server started on ephemeral port" (not (null srv)))
+    (let ((port (h1/http1-port srv)))
+      (check "bound port > 0" (fx> port 0))
+      ;; 1. Keep-alive reuse (3 requests on 1 TCP connection)
+      (let ((kfd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+        (if (not (fixnump kfd))
+          (error "ASSERTION FAILED: ka connect ok")
+          (progn
+            (run-ka-reqs! kfd "" 3)
+            (net/acr-tcp-close kfd))))
+      ;; 2. HEAD returns Content-Length with empty body
+      (let* ((r-head (send-raw-once! port "HEAD /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" 2000))
+             (sep (s/index-of r-head "\r\n\r\n")))
+        (check "HEAD 200 OK" (s/starts-with r-head "HTTP/1.1 200 OK\r\n"))
+        (check "HEAD empty body" (and (fx> sep 0) (fx= (fx+ sep 4) (len r-head)))))
+      ;; 3. Valid chunked POST with extension + trailer
+      (let ((r-ch (send-raw-once! port
+                    "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n6\r\n-world\r\n0\r\nX-Tr: 1\r\n\r\n"
+                    2000)))
+        (check "chunked POST 200" (s/starts-with r-ch "HTTP/1.1 200 OK\r\n"))
+        (check "chunked body assembled" (s/contains r-ch "\"body\":\"hello-world\"")))
+      ;; 4. Live CL+TE smuggling -> 400 + close
+      (let ((r-sm (send-raw-once! port
+                    "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+                    2000)))
+        (check "live CL+TE -> 400" (s/starts-with r-sm "HTTP/1.1 400 Bad Request\r\n"))
+        (check "live CL+TE closes" (s/contains r-sm "Connection: close\r\n")))
+      ;; 5. Live duplicate Content-Length -> 400 + close
+      (let ((r-dup (send-raw-once! port
+                     "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi"
+                     2000)))
+        (check "live dup CL -> 400" (s/starts-with r-dup "HTTP/1.1 400 Bad Request\r\n")))
+      ;; 6. Live malformed chunked framing (missing CRLF after chunk) -> 400 + close
+      (let ((r-mch (send-raw-once! port
+                     "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n"
+                     2000)))
+        (check "live malformed chunk -> 400" (s/starts-with r-mch "HTTP/1.1 400 Bad Request\r\n")))
+      ;; 7. Live oversized chunked body (> 64B) -> 413 + close
+      (let ((r-bigch (send-raw-once! port
+                       (cat "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n50\r\n"
+                            (s/repeat "x" 80) "\r\n0\r\n\r\n")
+                       2000)))
+        (check "live oversized chunked -> 413" (s/starts-with r-bigch "HTTP/1.1 413 Payload Too Large\r\n")))
+      ;; 8. Live oversized headers -> 431 + close
+      (let ((r-hdr (send-raw-once! port
+                     (cat "GET /echo HTTP/1.1\r\nHost: a\r\nX-Big: " (s/repeat "z" 520) "\r\n\r\n")
+                     2000)))
+        (check "live oversized headers -> 431" (s/starts-with r-hdr "HTTP/1.1 431 ")))
+      ;; 9. Live oversized Content-Length -> 413 + close
+      (let ((r-cl (send-raw-once! port
+                    (cat "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n" (s/repeat "a" 100))
+                    2000)))
+        (check "live oversized body -> 413" (s/starts-with r-cl "HTTP/1.1 413 Payload Too Large\r\n")))
+      ;; 10. Live Slowloris partial headers timeout -> 408 + close
+      (let ((r-slow (send-raw-once! port "GET /echo HTTP/1.1\r\nHost: 127.0.0.1\r\n" 2000)))
+        (check "live Slowloris -> 408" (s/starts-with r-slow "HTTP/1.1 408 Request Timeout\r\n"))
+        (check "live Slowloris closes" (s/contains r-slow "Connection: close\r\n")))
+      ;; 11. HTTP/1.0+TE smuggling, malformed trailers, 3-req pipelining, Slowloris drip, status reasons
+      (gate2-extra-checks! port)
+      ;; 11b. Expect: 100-continue, forbidden/oversized trailers, chunk-ext cap, HTTP/1.0 KA, split CRLF
+      (gate2-r469-hardening! port)
+      ;; 11c. R1 audit regressions: chunk whitespace budget, HEAD error empty body, absolute-form & IPv6/percent-escape
+      (gate2-r1-audit-checks! port)
+      ;; 12. Connection churn (60 rapid error + valid connections) + live /proc/self/fd zero-growth check
+      (recv-match ((:after 80) t))
+      (let ((fds-before (count-open-fds!)))
+        (check "/proc/self/fd readable" (fx> fds-before 0))
+        (churn-conns! port 60)
+        (recv-match ((:after 120) t))
+        (let ((fds-after (count-open-fds!)))
+          (check (cat "zero FD growth after 60-conn burst: before=" (str fds-before) " after=" (str fds-after))
+                 (fx<= fds-after fds-before))))
+      ;; 13. Clean graceful stop + max-conns/idle/concurrent-stop + Sol R2 MED-2/MED-3 checks
+      (check "http1-stop succeeded" (h1/http1-stop srv))
+      (gate2-conn-limits-and-stop!)
+      (gate2-sol-r2-checks!)
+      (print "  [OK] Gate 2: Live loopback HTTP/1.1 (keep-alive, HEAD, chunked, trailers, pipelining, HTTP/1.0+TE, 100-continue, 413/431/408 drip, 0 FD growth, stop)")
+      t)))
+
+;; Gate 2 R1 audit regressions: chunk whitespace metadata budget, HEAD error empty body, absolute-form, %XX & IPv6.
+(def- gate2-r1-audit-checks! ((port i64)) -> bool (!io !actors)
+  ;; 1. Whitespace-padded chunk lines exceeding max-header-bytes=512 framing budget -> 400
+  (let* ((pad-line (cat "1" (s/repeat " " 80) ";a=1\r\nx\r\n"))
+         (r-ws (send-raw-once! port
+                 (cat "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+                      (s/repeat pad-line 7) "0\r\n\r\n")
+                 2000)))
+    (check "whitespace-padded chunk lines > budget -> 400"
+           (s/starts-with r-ws "HTTP/1.1 400 Bad Request\r\n")))
+  ;; 2. HEAD body-read failure (malformed chunked body) -> 400 with ZERO body bytes
+  (let* ((r-hb (send-raw-once! port
+                 "HEAD /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX0\r\n\r\n"
+                 2000))
+         (sep (s/index-of r-hb "\r\n\r\n")))
+    (check "HEAD malformed chunked body -> 400" (s/starts-with r-hb "HTTP/1.1 400 Bad Request\r\n"))
+    (check "HEAD 400 emits ZERO body" (and (fx> sep 0) (fx= (fx+ sep 4) (len r-hb)))))
+  ;; 3. HEAD oversized Content-Length -> 413 with ZERO body bytes
+  (let* ((r-h413 (send-raw-once! port
+                   "HEAD /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n"
+                   2000))
+         (sep2 (s/index-of r-h413 "\r\n\r\n")))
+    (check "HEAD oversized CL -> 413" (s/starts-with r-h413 "HTTP/1.1 413 Payload Too Large\r\n"))
+    (check "HEAD 413 emits ZERO body" (and (fx> sep2 0) (fx= (fx+ sep2 4) (len r-h413)))))
+  ;; 3b. Fragmented HEAD ("HEA" + "D ...") header error -> 400 with ZERO body bytes
+  (let ((fd-fh (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (not (fixnump fd-fh))
+      (error "fragmented HEAD connect failed")
+      (progn
+        (net/acr-tcp-write-opt fd-fh "HEA" 1000)
+        (recv-timeout 20)
+        (net/acr-tcp-write-opt fd-fh "D /bad HTTP/1.1\r\nHost: x\r\nBad Header\r\n\r\n" 1000)
+        (let* ((r-fh (read-all-loop! fd-fh nil 2000))
+               (sep3 (s/index-of r-fh "\r\n\r\n")))
+          (net/acr-tcp-close fd-fh)
+          (check "fragmented HEAD header err -> 400" (s/starts-with r-fh "HTTP/1.1 400 Bad Request\r\n"))
+          (check "fragmented HEAD 400 emits ZERO body" (and (fx> sep3 0) (fx= (fx+ sep3 4) (len r-fh))))))))
+  ;; 4. Valid absolute-form request -> 200 routed to normalized path+query
+  (let ((r-abs (send-raw-once! port
+                 "GET http://127.0.0.1:8080/echo?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n\r\n"
+                 2000)))
+    (check "absolute-form valid -> 200" (s/starts-with r-abs "HTTP/1.1 200 OK\r\n"))
+    (check "absolute-form normalized query" (s/contains r-abs "\"q\":\"x=1\"")))
+  ;; 5. RFC 9112 §3.2.2: absolute-form with different valid Host succeeds (Host ignored), missing/bad Host -> 400
+  (let ((r-absm (send-raw-once! port
+                  "GET http://example.com/echo HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\n\r\n"
+                  2000))
+        (r-abs-nohost (send-raw-once! port
+                        "GET http://example.com/echo HTTP/1.1\r\nConnection: close\r\n\r\n"
+                        2000))
+        (r-abs-badauth (send-raw-once! port
+                         "GET http://bad host/echo HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+                         2000)))
+    (check "absolute-form RFC 9112 §3.2.2 different valid Host -> 200" (s/starts-with r-absm "HTTP/1.1 200 OK\r\n"))
+    (check "absolute-form missing Host -> 400" (s/starts-with r-abs-nohost "HTTP/1.1 400 Bad Request\r\n"))
+    (check "absolute-form invalid authority -> 400" (s/starts-with r-abs-badauth "HTTP/1.1 400 Bad Request\r\n")))
+  ;; 6. Invalid %XX percent-escapes in request-target -> 400
+  (let ((r-p1 (send-raw-once! port "GET /echo%ZZ HTTP/1.1\r\nHost: a\r\n\r\n" 2000))
+        (r-p2 (send-raw-once! port "GET /echo%2 HTTP/1.1\r\nHost: a\r\n\r\n" 2000)))
+    (check "invalid %ZZ escape -> 400" (s/starts-with r-p1 "HTTP/1.1 400 Bad Request\r\n"))
+    (check "truncated %2 escape -> 400" (s/starts-with r-p2 "HTTP/1.1 400 Bad Request\r\n")))
+  ;; 7. Valid and invalid bracketed IPv6 Host literals
+  (let ((r-v6ok1 (send-raw-once! port "GET /echo HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\n\r\n" 2000))
+        (r-v6ok2 (send-raw-once! port "GET /echo HTTP/1.1\r\nHost: [::ffff:127.0.0.1]\r\nConnection: close\r\n\r\n" 2000))
+        (r-v6b1 (send-raw-once! port "GET /echo HTTP/1.1\r\nHost: [not-an-ip]\r\n\r\n" 2000))
+        (r-v6b2 (send-raw-once! port "GET /echo HTTP/1.1\r\nHost: [1:2:3]\r\n\r\n" 2000))
+        (r-v6b3 (send-raw-once! port "GET /echo HTTP/1.1\r\nHost: [1::2::3]\r\n\r\n" 2000))
+        (r-v6b4 (send-raw-once! port "GET /echo HTTP/1.1\r\nHost: [::ffff:999.0.0.1]\r\n\r\n" 2000)))
+    (check "IPv6 [::1]:8080 -> 200" (s/starts-with r-v6ok1 "HTTP/1.1 200 OK\r\n"))
+    (check "IPv6 [::ffff:127.0.0.1] -> 200" (s/starts-with r-v6ok2 "HTTP/1.1 200 OK\r\n"))
+    (check "bogus IPv6 [not-an-ip] -> 400" (s/starts-with r-v6b1 "HTTP/1.1 400 Bad Request\r\n"))
+    (check "short IPv6 [1:2:3] -> 400" (s/starts-with r-v6b2 "HTTP/1.1 400 Bad Request\r\n"))
+    (check "double :: IPv6 [1::2::3] -> 400" (s/starts-with r-v6b3 "HTTP/1.1 400 Bad Request\r\n"))
+    (check "bad IPv4-in-IPv6 [::ffff:999.0.0.1] -> 400" (s/starts-with r-v6b4 "HTTP/1.1 400 Bad Request\r\n")))
+  t)
+
+;; Gate 3: Inline CLI parser parity, recsys_serve_fs, serve_quant, and recsys_serve_core hardening checks.
+(def- gate3-cli-parser-unit! () -> bool (!io !fs-ro !exec !try)
+  (let* ((specs (scli/cli-specs))
+         (r1 (scli/parse-cli-args (list "-p8080" "--bundle" "/tmp/b") specs))
+         (r2 (scli/parse-cli-args (list "-p=9090" "--health-interval-ms" "-1") specs))
+         (r3 (scli/parse-cli-args (list "--port" "7070" "--" "--bundle" "-p") specs))
+         (r4 (scli/parse-cli-args (list "--bundle=") specs))
+         (r5 (scli/parse-cli-args (list "-p=") specs))
+         (r6 (scli/parse-cli-args (list "--bundle" "--port" "8080") specs))
+         (r7 (scli/parse-cli-args (list "-p" "--bundle" "x") specs))
+         (r8 (scli/parse-cli-args (list "--bundle" "--help=1") specs))
+         (r9 (scli/parse-cli-args (list "--bundle" "-hfoo") specs))
+         (r10 (scli/parse-cli-args (list "-h=1") specs)))
+    (check "CLI -p8080 ok" (and (eq (car r1) 'ok) (fx= (get (cdr r1) "port") 8080)))
+    (check "CLI -p=9090 & negative int -1 ok"
+           (and (eq (car r2) 'ok) (fx= (get (cdr r2) "port") 9090) (fx= (get (cdr r2) "health-interval-ms") -1)))
+    (check "CLI -- terminator preserves positional args"
+           (and (eq (car r3) 'ok)
+                (fx= (get (cdr r3) "port") 7070)
+                (equal (get (cdr r3) "_pos") (list "--bundle" "-p"))))
+    (check "CLI rejects empty --bundle=" (eq (car r4) 'err))
+    (check "CLI rejects empty -p=" (eq (car r5) 'err))
+    (check "CLI rejects --bundle --port (option-token-p)" (eq (car r6) 'err))
+    (check "CLI rejects -p --bundle (option-token-p)" (eq (car r7) 'err))
+    (check "CLI rejects --bundle --help=1" (eq (car r8) 'err))
+    (check "CLI rejects --bundle -hfoo" (eq (car r9) 'err))
+    (check "CLI rejects -h=1 as flag error"
+           (and (eq (car r10) 'err) (s/contains (str (cdr r10)) "does not take a value")))
+    (check "safe-manifest-rel-path-p rejects NUL" (not (scli/safe-manifest-rel-path-p (cat "a" (bytes-byte 0) "b"))))
+    (check "safe-manifest-rel-path-p rejects LF" (not (scli/safe-manifest-rel-path-p "a\nb")))
+    (check "rm-rf rejects //" (not (sfs/rm-rf "//")))
+    (check "rm-rf rejects ./" (not (sfs/rm-rf "./")))
+    (check "rm-rf rejects ../" (not (sfs/rm-rf "../")))
+    (check "rm-rf rejects /." (not (sfs/rm-rf "/.")))
+    (check "rm-rf rejects /.." (not (sfs/rm-rf "/..")))
+    (check "getenv rejects =" (null (sfs/getenv "PATH=x")))
+    (check "exec-p rejects /tmp dir" (not (sfs/exec-p "/tmp")))
+    (check "read-regular-file-checked rejects NUL path"
+           (eq (car (sq/read-regular-file-checked! (cat "/tmp/a" (bytes-byte 0) "b") "f" 64)) 'err))
+    (check "read-regular-file-checked rejects oversized /proc/self/maps"
+           (eq (car (sq/read-regular-file-checked! "/proc/self/maps" "maps" 16)) 'err))
+    (check "parse-recommend-request rejects CTL in request_id"
+           (eq (car (rsc/parse-recommend-request "{\"request_id\":\"a\\nb\",\"query\":[1.0]}" 1 10)) 'err))
+    (check "parse-recommend-request rejects d<=0"
+           (eq (car (rsc/parse-recommend-request "{\"query\":[1.0]}" 0 10)) 'err))
+    (check "parse-recommend-request rejects >256 sparse tables"
+           (eq (car (rsc/parse-recommend-request
+                      (cat "{\"query\":[1.0],\"sparse\":[" (s/repeat "[]," 257) "[]]}") 1 10)) 'err))
+    (check "parse-model-manifest-meta enforces 4 MiB cap"
+           (eq (car (rsc/parse-model-manifest-meta (s/repeat " " 4194305))) 'err))
+    (check "unpack-f32-prefix rejects negative n"
+           (not (eq (at (xa-try (lambda () (rsc/unpack-f32-prefix "1234" -1))) 0) 'ok)))
+    (check "unpack-f32-prefix rejects 61-bit overflow n"
+           (not (eq (at (xa-try (lambda () (rsc/unpack-f32-prefix "1234" 288230376151711744))) 0) 'ok)))
+    ;; Safetensors fail-fast: overlapping intervals pointing at NaN payload MUST fail with overlap error, NOT NaN!
+    (let* ((hdr "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}")
+           (nan4 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 192) (bytes-byte 127)))
+           (st-bytes (cat (bytes-u64 (len hdr)) hdr nan4))
+           (sha (s/bytes-to-hex (sha256 st-bytes)))
+           (dec (rsc/decode-safetensors-raw-shard st-bytes sha)))
+      (check "safetensors overlap fails before NaN scan"
+             (and (eq (car dec) 'err) (s/contains (str (cdr dec)) "overlapping"))))
+    (print "  [OK] Gate 3: CLI parity, recsys_serve_fs, serve_quant, and recsys_serve_core hardening")
+    t))
+
+;; Checks R1 audit FS confinement (symlink rejection, bounded FD read) and atomic write-port-file! failure cleanup.
+(def- gate4-confined-and-port-file! ((td str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bdir (sfs/path-join td "bundle"))
+         (other-root (sfs/path-join td "other_root"))
+         (outside (sfs/path-join td "outside.txt"))
+         (dst-dir (sfs/path-join td "existing_dir"))
+         (ok-port (sfs/path-join td "good.port"))
+         (_m1 (sfs/mkdir-p bdir))
+         (_m1b (sfs/mkdir-p other-root))
+         (_m2 (sfs/mkdir-p dst-dir))
+         (_w1 (sfs/write-atomic outside "secret-outside" nil))
+         (_w2 (sfs/write-atomic (sfs/path-join bdir "inside.bin") "0123456789abcdef" nil))
+         (sym-out (sfs/path-join bdir "escape.bin"))
+         (_ln (sfs/exec-cmd (list "ln" "-s" outside sym-out) ""))
+         (td-c (cdr (sfs/canonical-path td)))
+         (other-c (cdr (sfs/canonical-path other-root)))
+         (r-ok (sfs/read-confined-file! bdir "inside.bin" 16))
+         (r-under-ok (sfs/read-confined-file-under! td-c bdir "inside.bin" 16))
+         (r-under-deny (sfs/read-confined-file-under! other-c bdir "inside.bin" 16))
+         (r-under-rel (sfs/read-confined-file-under! "relative/root" bdir "inside.bin" 16))
+         (r-cap (sfs/read-confined-file! bdir "inside.bin" 8))
+         (r-sym (sfs/read-confined-file! bdir "escape.bin" 64))
+         (r-reg-sym (sfs/read-regular-file! sym-out 64))
+         (r-pf-ok (scli/write-port-file! ok-port 12345))
+         (r-pf-dir (scli/write-port-file! dst-dir 12345))
+         (entries (sys-readdir td)))
+    (check "read-confined-file! ok on regular inside file"
+           (and (eq (car r-ok) 'ok) (equal (cdr r-ok) "0123456789abcdef")))
+    (check "read-confined-file-under! ok when authorized root contains bundle"
+           (and (eq (car r-under-ok) 'ok) (equal (cdr r-under-ok) "0123456789abcdef")))
+    (check "read-confined-file-under! fails closed when authorized root does not contain bundle"
+           (and (eq (car r-under-deny) 'err) (s/contains (str (cdr r-under-deny)) "escapes authorized bundle-root")))
+    (check "read-confined-file-under! fails closed on non-canonical authorized root"
+           (eq (car r-under-rel) 'err))
+    (check "read-confined-file! rejects oversized without reading past cap+1"
+           (eq (car r-cap) 'err))
+    (check "read-confined-file! rejects bundle-relative symlink to outside file"
+           (and (eq (car r-sym) 'err) (s/contains (str (cdr r-sym)) "symlink")))
+    (check "read-regular-file! follows symlink to regular file (general ML loader parity)"
+           (and (eq (car r-reg-sym) 'ok) (equal (cdr r-reg-sym) "secret-outside")))
+    (check "write-port-file! succeeds on regular destination"
+           (and (eq (car r-pf-ok) 'ok) (equal (read-file ok-port) "12345")))
+    (check "write-port-file! fails on existing directory destination"
+           (eq (car r-pf-dir) 'err))
+    (check "write-port-file! leaves zero stray .port.tmp files"
+           (not (any-starts-with-p entries ".port.tmp."))))
+  t)
+
+;; Returns t iff any string in xs starts with prefix pfx.
+(def- any-starts-with-p ((xs (list str)) (pfx str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((s/starts-with (car xs) pfx) t)
+    (t (any-starts-with-p (cdr xs) pfx))))
+
+;; Gate 4: ACR-safe recsys_serve_fs helpers (dirname, rand-hex, mktemp-dir, write-atomic, read-regular-file!).
+(def- gate4-fs-acr-unit! () -> bool (!io !fs !fs-ro !exec !try)
+  (check "dirname a/b/c" (equal (sfs/dirname "a/b/c") "a/b"))
+  (check "dirname /a" (equal (sfs/dirname "/a") "/"))
+  (check "dirname bare" (equal (sfs/dirname "file.txt") "."))
+  (check "dirname root" (equal (sfs/dirname "/") "/"))
+  (check "dirname trailing slash" (equal (sfs/dirname "a/b/") "a"))
+  (check "rand-hex 8 -> 16 chars" (fx= (len (sfs/rand-hex 8)) 16))
+  (let ((td (sfs/mktemp-dir "m32-sfs-acr")))
+    (check "mktemp-dir returns dir" (and (stringp td) (sfs/dir-p td) (sfs/exists-p td)))
+    (if (stringp td)
+      (let* ((res (xa-try
+                    (lambda ()
+                      (let* ((fp (sfs/path-join td "ok.bin"))
+                             (ep (sfs/path-join td "empty.bin"))
+                             (sp (sfs/path-join td "link.bin"))
+                             (_ln (sfs/exec-cmd (list "ln" "-s" fp sp) "")))
+                        (check "write-atomic ok" (sfs/write-atomic fp "hello-acr" nil))
+                        (check "write-atomic empty" (sfs/write-atomic ep "" 384))
+                        (check "write-atomic rejects dir" (not (sfs/write-atomic td "x" nil)))
+                        (check "write-atomic rejects symlink" (not (sfs/write-atomic sp "x" nil)))
+                        (check "write-atomic rejects trailing slash" (not (sfs/write-atomic (cat fp "/") "x" nil)))
+                        (check "write-atomic rejects bad mode" (not (sfs/write-atomic fp "x" 512)))
+                        (check "symlink-p true on link" (sfs/symlink-p sp))
+                        (check "symlink-p false on regular" (not (sfs/symlink-p fp)))
+                        (let ((r1 (sfs/read-regular-file! fp 64))
+                              (r2 (sfs/read-regular-file! ep 64))
+                              (r3 (sfs/read-regular-file! fp 4))
+                              (r4 (sfs/read-regular-file! td 64))
+                              (r5 (sfs/read-regular-file! (sfs/path-join td "missing") 64))
+                              (r6 (sfs/read-regular-file! (cat fp (bytes-byte 0) "x") 64))
+                              (r7 (sfs/read-regular-file! "/proc/self/maps" 16)))
+                          (check "read-regular-file! ok" (and (eq (car r1) 'ok) (equal (cdr r1) "hello-acr")))
+                          (check "read-regular-file! empty ok" (and (eq (car r2) 'ok) (equal (cdr r2) "")))
+                          (check "read-regular-file! enforces cap" (eq (car r3) 'err))
+                          (check "read-regular-file! rejects dir" (eq (car r4) 'err))
+                          (check "read-regular-file! rejects missing" (eq (car r5) 'err))
+                          (check "read-regular-file! rejects NUL" (eq (car r6) 'err))
+                          (check "read-regular-file! rejects /proc bypass" (eq (car r7) 'err)))
+                        (gate4-confined-and-port-file! td)
+                        t))))
+             (_rm (sfs/rm-rf td)))
+        (check (cat "gate4 cleanup: " (str res)) (and (eq (at res 0) 'ok) (at res 1))))
+      nil))
+  (print "  [OK] Gate 4: ACR-safe recsys_serve_fs (dirname, rand-hex, mktemp-dir, write-atomic, read-regular-file!)")
+  t)
+
+;; Appends n copies of unit into sb.
+(def- rep-str-sb ((unit str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-sb unit (fx- n 1) (strbuf-push-str! sb unit))))
+
+;; Builds a list of t0 single-element sparse bags '(1) for coalesce linearity tests.
+(def- mk-sparse-bags ((t0 i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx<= t0 0) acc (mk-sparse-bags (fx- t0 1) (cons '(1) acc))))
+
+;; Builds b PredictItems sharing dense '(1.0) and sparse bags.
+(def- mk-predict-items ((b i64) (bags (list (list i64))) (acc (list rsc/PredictItem))) -> (list rsc/PredictItem)
+  (if (fx<= b 0) acc (mk-predict-items (fx- b 1) bags (cons (rsc/make-predictitem '(1.0) bags) acc))))
+
+;; Gate 5: O(N) duplicate HTTP headers, pipelined multi-chunk loopback, O(B*T) coalesce, and forged ServeTelemetry checks.
+(def- gate5-dos-and-core-hardening! () -> bool (!io !actors !try !dyn)
+  ;; 1. O(N) duplicate header merging preserves exact wire order across 2000 duplicates.
+  (let* ((cfg (h1/make-http1cfg 1000 1000 1000 65536 8192 4096 131072 32 100))
+         (raw (cat "GET / HTTP/1.1\r\nHost: a\r\nX-Dup: first\r\n"
+                   (rep-str-sb "X-Dup: mid\r\n" 1998 (strbuf-new 26000))
+                   "X-Dup: last\r\n\r\n"))
+         (hr (h1/parse-request-head raw cfg)))
+    (check "2000 duplicate headers parsed ok" (eq (car hr) 'ok))
+    (let ((hv (get (get (cdr hr) ':headers) "x-dup")))
+      (check "duplicate header starts with first" (s/starts-with hv "first, mid, "))
+      (check "duplicate header ends with last" (equal (sub hv (fx- (len hv) 6) (len hv)) ", last"))))
+  ;; 2. Live loopback 400-chunk pipelined body in one TCP write (O(N) cursor decode).
+  (let* ((handler (lambda ((req map)) -> map (h1/http1-json 200 (str (len (get req ':body))))))
+         (srv (h1/http1-start 0 handler
+                (map ':read-timeout-ms 1000 ':keep-alive-timeout-ms 1000 ':write-timeout-ms 2000
+                     ':max-body-bytes 4096 ':max-req-line-bytes 128 ':max-headers 16
+                     ':max-header-bytes 8192 ':max-conns 16))))
+    (check "gate5 server started" (not (null srv)))
+    (let* ((port (h1/http1-port srv))
+           (wire (cat "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                      (rep-str-sb "1\r\na\r\n" 400 (strbuf-new 3000)) "0\r\n\r\n"))
+           (resp (send-raw-once! port wire 2000)))
+      (h1/http1-stop srv)
+      (check "400-chunk pipelined POST 200" (s/starts-with resp "HTTP/1.1 200 OK\r\n"))
+      (check "400-chunk pipelined body length == 400" (s/contains resp "\r\n\r\n400"))))
+  ;; 3. O(B*T) coalesce-predict-requests-raw correctness across 500 tables x 20 items.
+  (let* ((bags (mk-sparse-bags 500 nil))
+         (req (list (rsc/make-predictrequest (mk-predict-items 20 bags nil) "")))
+         (cb (rsc/coalesce-predict-requests-raw req 1 500)))
+    (check "coalesce 500 tables batch==20" (fx= (rsc/rawcoalescedbatch-batch-size cb) 20))
+    (check "coalesce 500 tables bag count==500" (fx= (len (rsc/rawcoalescedbatch-raw-bags cb)) 500))
+    (check "coalesce first table nnz==20" (fx= (len (car (car (rsc/rawcoalescedbatch-raw-bags cb)))) 20))
+    (check "coalesce first table offs len==21" (fx= (len (cdr (car (rsc/rawcoalescedbatch-raw-bags cb)))) 21)))
+  ;; 4. Forged ServeTelemetry fails closed without div-by-zero or pvec OOB.
+  (let* ((bad-cap (rsc/make-servetelemetry 0 0 0 0 0 0 0 1 (pvec-empty) 0 0 0))
+         (bad-cnt (rsc/make-servetelemetry 0 0 0 0 0 0 0 1 (pvec-empty) 512 0 10))
+         (r1 (xa-try (lambda () (rsc/telemetry-record-batch bad-cap 1 1 (list 10)))))
+         (r2 (xa-try (lambda () (rsc/telemetry-percentiles bad-cnt)))))
+    (check "forged lat-cap=0 rejected" (and (eq (at r1 0) 'err) (fx>= (string-find (str (at r1 1)) "ServeTelemetry" 0) 0)))
+    (check "forged lat-count>len rejected" (and (eq (at r2 0) 'err) (fx>= (string-find (str (at r2 1)) "ServeTelemetry" 0) 0))))
+  (print "  [OK] Gate 5: HTTP/1.1 O(N) dup-headers/chunked + O(B*T) coalesce + forged ServeTelemetry hardening")
+  t)
+
+;; Runs all RFC 9112 unit, live loopback hardening, and CLI/FS/core hardening tests.
+(def main () -> i64 (!io !fs !fs-ro !actors !exec !try !dyn)
+  (gate1-parser-unit!)
+  (gate2-live-loopback!)
+  (gate3-cli-parser-unit!)
+  (gate4-fs-acr-unit!)
+  (gate5-dos-and-core-hardening!)
+  (print "M32_RECSYS_HTTP1_PLAIN_TEST_OK")
+  0)

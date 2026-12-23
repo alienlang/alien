@@ -6,7 +6,7 @@ stage of recommendation pipelines. It mirrors the open-source FAISS index family
 from Alien through [`lib/ml/ann_rt.aln`](../../../lib/ml/ann_rt.aln). Pure references
 live in [`lib/ml/ann.aln`](../../../lib/ml/ann.aln) (`--caps none`), the engine in
 [`ext/ml/rt_ann_ops.h`](../../../ext/ml/rt_ann_ops.h), the tests in
-[`tests/ml/m11_ann_test.aln`](../../../tests/ml/m11_ann_test.aln), and a full retrieve-then-rank
+[`tests/ml/recsys/m11_ann_test.aln`](../../../tests/ml/recsys/m11_ann_test.aln), and a full retrieve-then-rank
 demo in [`examples/ml/two_stage_retrieval.aln`](../../../examples/ml/two_stage_retrieval.aln).
 
 ## Index types

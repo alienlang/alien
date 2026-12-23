@@ -1485,7 +1485,7 @@
   (let ((rd (sh/resolve-scratch-dir base "run")))
     (if (null rd) (error (cat "[FAIL] could not create a fresh per-invocation scratch dir under " base)) (car rd))))
 
-;; Valgrind Memcheck tier for tests/run_sanitizers_test.aln: builds the native Pure-Alien rt_kernels_harness
+;; Valgrind Memcheck tier for tests/tooling/run_sanitizers_test.aln: builds the native Pure-Alien rt_kernels_harness
 ;; (-O1 -g, no sanitizer runtime) in a fresh per-invocation dir, replays every valid KHV1 vector and every malformed
 ;; KHV1 canary (exit 2, exact stderr) under Memcheck; returns the failure count.
 (def- run-valgrind-kernels ((vg str) (base str)) -> i64 (!io !exec !fs !fs-ro)

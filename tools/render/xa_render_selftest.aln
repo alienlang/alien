@@ -1576,7 +1576,7 @@
 
 ;; ---- Reader parity: the renderer reads source with the compiler's own reader (vector literals only re-shaped to the
 ;; renderer's (__xa_vec_lit ...) convention) and keeps its raw-text scanners (decl-case scan, compact rewrite) in step
-;; with |...| tokens. tests/reader_corpus.aln is rendered to every target and syntax-checked where python3/node exist.
+;; with |...| tokens. tests/tooling/reader_corpus.aln is rendered to every target and syntax-checked where python3/node exist.
 ;; Corpus of tricky reader edge cases (`|...|` escaped symbols, dotted pairs, floats, strings,
 ;; comments, and malformed inputs) for reader-parity testing.
 (def xar-rc-snippets ()
@@ -1615,11 +1615,11 @@
         (xar-rc-check-all (cdr items) (fx+ i 1))
         (cat "snippet " (str i) ": " e)))))
 
-;; Locate `tests/reader_corpus.aln` relative to either the repo root or a subdirectory.
+;; Locate `tests/tooling/reader_corpus.aln` relative to either the repo root or a subdirectory.
 (def xar-rc-corpus-path () !fs-ro
   (cond
-    ((not (null (sys-stat "tests/reader_corpus.aln"))) "tests/reader_corpus.aln")
-    ((not (null (sys-stat "../tests/reader_corpus.aln"))) "../tests/reader_corpus.aln")
+    ((not (null (sys-stat "tests/tooling/reader_corpus.aln"))) "tests/tooling/reader_corpus.aln")
+    ((not (null (sys-stat "../tests/tooling/reader_corpus.aln"))) "../tests/tooling/reader_corpus.aln")
     (t nil)))
 
 ;; names defined by "def NAME(" lines of a python rendering
@@ -1639,7 +1639,7 @@
     ((has seen (car names)) nil)
     (t (xar-rc-distinct-p (cdr names) (put seen (car names) t)))))
 
-;; Self-test checking reader parity on snippets and `tests/reader_corpus.aln`, distinct mangling of
+;; Self-test checking reader parity on snippets and `tests/tooling/reader_corpus.aln`, distinct mangling of
 ;; `|a b|`/`a_b`/`|a-b|`/`|a;b|`, and compact AST roundtrip.
 (def xar-st-reader-parity (td) (!io !fs !exec !try)
   (let* ((e1 (xar-rc-check-all (xar-rc-snippets) 0))
@@ -1652,7 +1652,7 @@
          (cres (xar-parse-lisp clash-src)))
     (progn
       (if (null cp)
-        (xar-skip "tests/reader_corpus.aln" "reader-corpus" (cat td "/x"))
+        (xar-skip "tests/tooling/reader_corpus.aln" "reader-corpus" (cat td "/x"))
         (print (cat (if (null e2) "[PASS] " "[FAIL] ") "reader-corpus " cp (if (null e2) "" (cat ": " e2)))))
       (let ((ok1 (null e1))
             (ok2 (null e2)))

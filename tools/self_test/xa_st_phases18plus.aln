@@ -610,7 +610,7 @@
            (cli (get cfg "cli"))
            (comp (get cfg "compiler"))
            (src-dir (get cfg "dir"))
-           (lp (xat-path-join (if (equal src-dir "src") "." (xat-dirname src-dir)) "tests/n4_unique_contract_order.aln"))
+           (lp (xat-path-join (if (equal src-dir "src") "." (xat-dirname src-dir)) "tests/tooling/n4_unique_contract_order.aln"))
            (bp (xat-path-join td (cat "n4_contract_" (car mode))))
            (label (cat "Phase18B unique contract order " (car mode))))
       (or (xat-expect-ok-tokens

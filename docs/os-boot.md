@@ -42,7 +42,7 @@ The bootable x86-64 image separates verified Typed Alien-S Layer-0 leaves from m
 
 ### Verified Typed Alien-S Leaves
 
-The probe shell's capabilities, object epochs, frame bitmap, IPC ring, PTE codec, and shared VirtIO-MMIO transport execute machine code emitted by `kernel_emit.aln` from [`tests/alien_s_os_selftest.aln`](../tests/alien_s_os_selftest.aln) and [`tests/run_alien_s_s2_mmio_test.aln`](../tests/run_alien_s_s2_mmio_test.aln).
+The probe shell's capabilities, object epochs, frame bitmap, IPC ring, PTE codec, and shared VirtIO-MMIO transport execute machine code emitted by `kernel_emit.aln` from [`tests/alien_s_os_selftest.aln`](../tests/alien_s_os_selftest.aln) and [`tests/alien_s/run_alien_s_s2_mmio_test.aln`](../tests/alien_s/run_alien_s_s2_mmio_test.aln).
 
 - **Dual-target MIR verification:** All **33/33** kernel leaves (12 exported S1/S2 entrypoints plus 21 internal helper leaves) and **3/3** user leaves (`user_word`, `user_pattern`, `user_key`) pass `alien-ir-verify --strict-unpriv` on **both x86-64 and AArch64** with zero exclusions.
 - **Frameless inlining & build gates:** `kernel_emit.aln` inlines scalar `obj_get_epoch` into `cap_check` (`xa-boot-inline-cap`) so `cap_check` stays frameless. `build_boot.aln` checks function counts, name parity, `.globl` exports, and alias bounds, failing closed if `build/alien-ir-verify` is absent.
