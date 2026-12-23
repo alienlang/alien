@@ -40,29 +40,20 @@ set_option maxRecDepth 65536
 def posAdd3Src : AirMod :=
   { funcs := [{ name := "add3", params := [0, 1], blks := [{
       blkId := 0, params := [0, 1],
-      insts := [{ dst := 2, op := .const64 3 },
-                { dst := 3, op := .bin .mul 0 2 },
-                { dst := 4, op := .bin .add 3 1 }],
+      insts := [{ dst := 2, op := .const64 3 }, { dst := 3, op := .bin .mul 0 2 }, { dst := 4, op := .bin .add 3 1 }],
       term := .ret [4] }] }] }
-
 def posAdd3Opt : AirMod :=
   { funcs := [{ name := "add3", params := [10, 11], blks := [{
       blkId := 0, params := [10, 11],
       insts := [{ dst := 12, op := .const64 2 },
-                { dst := 13, op := .bin .shl 10 12 },
-                { dst := 14, op := .bin .sub 13 10 },
+                { dst := 13, op := .bin .shl 10 12 }, { dst := 14, op := .bin .sub 13 10 },
                 { dst := 15, op := .bin .add 14 11 }],
       term := .ret [15] }] }] }
-
 def posAdd3Mir : MirMod :=
   { funcs := [{ name := "add3", paramRegs := [7, 6], frameBytes := 8, savedCalleeRegs := [], blks := [{
       blkId := 0, paramRegs := [7, 6],
-      insts := [.movReg 0 7,
-                .aluImm .shl 0 0 2 true,
-                .aluBin .sub 0 0 7 true,
-                .aluBin .add 0 0 6 true],
+      insts := [.movReg 0 7, .aluImm .shl 0 0 2 true, .aluBin .sub 0 0 7 true, .aluBin .add 0 0 6 true],
       term := .ret 0 }] }] }
-
 theorem closed_native_pipeline_refines :
     RefinesModH2Mir posAdd3Src posAdd3Mir x64Abi ∧
     MirBehav x64Abi posAdd3Mir "add3" [10, 12] (.fin (.ret [42] [])) := by
@@ -74,23 +65,16 @@ theorem closed_native_pipeline_refines :
 
 /-- Positive 2 (Wasm32): Real encoded Wasm32 module for `add2(x, y) = x + y`! -/
 def posWasmLayout : WasmLayoutBounds :=
-  { tcSize := 65536, shadowLo := 135168, shadowHi := 1183744,
-    outbuf := 1183744, outbufCap := 1048576, lasterr := 2232320, scratch := 2236416,
-    dataBase := 2240512, imageEnd := 2240512, ffiBase := 2240512, ffiSize := 4096,
-    hpInit := 2244608, memlim := 8388608,
-    staticRootsLo := 2240512, staticRootsHi := 2240512,
-    mutGlobalsLo := 2240512, mutGlobalsHi := 2240512,
-    constGlobalsLo := 2240512, constGlobalsHi := 2240512,
+  { tcSize := 65536, shadowLo := 135168, shadowHi := 1183744, outbuf := 1183744, outbufCap := 1048576,
+    lasterr := 2232320, scratch := 2236416, dataBase := 2240512, imageEnd := 2240512, ffiBase := 2240512,
+    ffiSize := 4096, hpInit := 2244608, memlim := 8388608, staticRootsLo := 2240512, staticRootsHi := 2240512,
+    mutGlobalsLo := 2240512, mutGlobalsHi := 2240512, constGlobalsLo := 2240512, constGlobalsHi := 2240512,
     constFrozenLo := 2240512, constFrozenHi := 2240512 }
-
 def posWasmRoles : GlobalRoleMap :=
-  { gHp := 0, gMemlim := 4, gShSp := 3, gInited := 5, gLeafErr := none,
-    gOutLen := 15, gGcStress := 6, gGcStressCount := 7, gPromoted := [],
-    gFp := 2, gInEntry := 8, gMemlim1 := 10, gMemlim8 := 13 }
-
+  { gHp := 0, gMemlim := 4, gShSp := 3, gInited := 5, gLeafErr := none, gOutLen := 15, gGcStress := 6,
+    gGcStressCount := 7, gPromoted := [], gFp := 2, gInEntry := 8, gMemlim1 := 10, gMemlim8 := 13 }
 private def ulebBytes (n : Nat) : List UInt8 :=
-  if n < 128 then [UInt8.ofNat n]
-  else [UInt8.ofNat ((n % 128) ||| 0x80), UInt8.ofNat (n / 128)]
+  if n < 128 then [UInt8.ofNat n] else [UInt8.ofNat ((n % 128) ||| 0x80), UInt8.ofNat (n / 128)]
 
 /-- Build a complete real-wrapped Wasm32 module with 16 Section 6 globals matching `posWasmRoles` & `posWasmLayout`,
     verified `sync_memlim` (fn 0), `reset_state` (fn 1), `restore_state` (fn 2), `__wasm_rt_init` (fn 3),
@@ -98,70 +82,49 @@ private def ulebBytes (n : Nat) : List UInt8 :=
     and `add2 (i64, i64) -> i64` (fn 6 = `bodyBytes`). ZERO direct-export bypass! -/
 def mkMinimalWasmBinary (bodyBytes : List UInt8) : List UInt8 :=
   let prefixBytes : List UInt8 :=
-    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-     0x01, 0x1b, 0x05, 0x60, 0x00, 0x00, 0x60, 0x06, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x7e, 0x00,
-       0x60, 0x00, 0x01, 0x7e, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x02, 0x7e, 0x7e, 0x01, 0x7e,
-     0x03, 0x08, 0x07, 0x00, 0x00, 0x01, 0x00, 0x02, 0x03, 0x04,
-     0x05, 0x04, 0x01, 0x00, 0x80, 0x01,
-     0x06, 0x66, 0x10,
-       0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b,
-       0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x80, 0xa0, 0xc8, 0x00, 0x0b,
-       0x7e, 0x01, 0x42, 0x80, 0xe0, 0xff, 0x03, 0x0b, 0x7f, 0x01, 0x41, 0x00, 0x0b,
-       0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b,
-       0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b,
-       0x7e, 0x01, 0x42, 0xff, 0xdf, 0xff, 0x03, 0x0b, 0x7e, 0x01, 0x42, 0xfe, 0xdf, 0xff, 0x03, 0x0b,
-       0x7e, 0x01, 0x42, 0xfc, 0xdf, 0xff, 0x03, 0x0b, 0x7e, 0x01, 0x42, 0xf8, 0xdf, 0xff, 0x03, 0x0b,
-       0x7e, 0x01, 0x42, 0xf0, 0xdf, 0xff, 0x03, 0x0b, 0x7f, 0x01, 0x41, 0x00, 0x0b,
-     0x07, 0x08, 0x01, 0x04, 0x6d, 0x61, 0x69, 0x6e, 0x00, 0x05]
+    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x1b, 0x05, 0x60, 0x00, 0x00, 0x60, 0x06, 0x7e, 0x7e, 0x7e,
+      0x7e, 0x7e, 0x7e, 0x00, 0x60, 0x00, 0x01, 0x7e, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x02, 0x7e, 0x7e, 0x01, 0x7e, 0x03,
+      0x08, 0x07, 0x00, 0x00, 0x01, 0x00, 0x02, 0x03, 0x04, 0x05, 0x04, 0x01, 0x00, 0x80, 0x01, 0x06, 0x66, 0x10, 0x7e,
+      0x01, 0x42, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x80, 0xa0,
+      0xc8, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x80, 0xe0, 0xff, 0x03, 0x0b, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7f, 0x01, 0x41,
+      0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7f, 0x01, 0x41, 0x00, 0x0b, 0x7e, 0x01, 0x42, 0x00, 0x0b, 0x7e, 0x01,
+      0x42, 0xff, 0xdf, 0xff, 0x03, 0x0b, 0x7e, 0x01, 0x42, 0xfe, 0xdf, 0xff, 0x03, 0x0b, 0x7e, 0x01, 0x42, 0xfc, 0xdf,
+      0xff, 0x03, 0x0b, 0x7e, 0x01, 0x42, 0xf8, 0xdf, 0xff, 0x03, 0x0b, 0x7e, 0x01, 0x42, 0xf0, 0xdf, 0xff, 0x03, 0x0b,
+      0x7f, 0x01, 0x41, 0x00, 0x0b, 0x07, 0x08, 0x01, 0x04, 0x6d, 0x61, 0x69, 0x6e, 0x00, 0x05]
   let f03 : List UInt8 :=
-    [0x3d, 0x01, 0x01, 0x7e, 0x3f, 0x00, 0xad, 0x42, 0x10, 0x86, 0x42, 0x80, 0x20, 0x7d, 0x22, 0x00,
-     0x23, 0x04, 0x52, 0x04, 0x40, 0x20, 0x00, 0x24, 0x04, 0x23, 0x04, 0x42, 0x01, 0x7d, 0x24, 0x0a,
-     0x23, 0x04, 0x42, 0x02, 0x7d, 0x24, 0x0b, 0x23, 0x04, 0x42, 0x04, 0x7d, 0x24, 0x0c,
-     0x23, 0x04, 0x42, 0x08, 0x7d, 0x24, 0x0d, 0x23, 0x04, 0x42, 0x10, 0x7d, 0x24, 0x0e, 0x0b, 0x0b,
-     0x15, 0x00, 0x42, 0x80, 0xa0, 0xc8, 0x00, 0x24, 0x03, 0x42, 0x00, 0x24, 0x02, 0x41, 0x00, 0x24, 0x0f, 0x41, 0x00, 0x24, 0x08, 0x0b,
-     0x2b, 0x01, 0x01, 0x7f, 0x20, 0x00, 0x24, 0x03, 0x20, 0x01, 0x24, 0x02, 0x23, 0x02, 0xa7, 0x22, 0x06,
-       0x04, 0x40, 0x20, 0x06, 0x41, 0x08, 0x6b, 0x22, 0x06, 0x20, 0x06, 0x28, 0x02, 0x00, 0x41, 0x03, 0x74, 0x6b, 0x24, 0x0f,
-       0x05, 0x41, 0x00, 0x24, 0x0f, 0x0b, 0x0b,
-     0x19, 0x00, 0x23, 0x05, 0x41, 0x02, 0x4e, 0x04, 0x40, 0x0f, 0x0b, 0x23, 0x05, 0x04, 0x40, 0x00, 0x0b,
-       0x41, 0x01, 0x24, 0x05, 0x41, 0x02, 0x24, 0x05, 0x0b]
+    [0x3d, 0x01, 0x01, 0x7e, 0x3f, 0x00, 0xad, 0x42, 0x10, 0x86, 0x42, 0x80, 0x20, 0x7d, 0x22, 0x00, 0x23, 0x04, 0x52,
+      0x04, 0x40, 0x20, 0x00, 0x24, 0x04, 0x23, 0x04, 0x42, 0x01, 0x7d, 0x24, 0x0a, 0x23, 0x04, 0x42, 0x02, 0x7d, 0x24,
+      0x0b, 0x23, 0x04, 0x42, 0x04, 0x7d, 0x24, 0x0c, 0x23, 0x04, 0x42, 0x08, 0x7d, 0x24, 0x0d, 0x23, 0x04, 0x42, 0x10,
+      0x7d, 0x24, 0x0e, 0x0b, 0x0b, 0x15, 0x00, 0x42, 0x80, 0xa0, 0xc8, 0x00, 0x24, 0x03, 0x42, 0x00, 0x24, 0x02, 0x41,
+      0x00, 0x24, 0x0f, 0x41, 0x00, 0x24, 0x08, 0x0b, 0x2b, 0x01, 0x01, 0x7f, 0x20, 0x00, 0x24, 0x03, 0x20, 0x01, 0x24,
+      0x02, 0x23, 0x02, 0xa7, 0x22, 0x06, 0x04, 0x40, 0x20, 0x06, 0x41, 0x08, 0x6b, 0x22, 0x06, 0x20, 0x06, 0x28, 0x02,
+      0x00, 0x41, 0x03, 0x74, 0x6b, 0x24, 0x0f, 0x05, 0x41, 0x00, 0x24, 0x0f, 0x0b, 0x0b, 0x19, 0x00, 0x23, 0x05, 0x41,
+      0x02, 0x4e, 0x04, 0x40, 0x0f, 0x0b, 0x23, 0x05, 0x04, 0x40, 0x00, 0x0b, 0x41, 0x01, 0x24, 0x05, 0x41, 0x02, 0x24,
+      0x05, 0x0b]
   let f4 : List UInt8 := [0x08, 0x00, 0x42, 0x13, 0x42, 0x17, 0x10, 0x06, 0x0b]
   let f5 : List UInt8 :=
-    [0x56, 0x07, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e,
-     0x10, 0x00, 0x23, 0x08, 0x04, 0x40, 0x10, 0x01, 0x0b, 0x41, 0x01, 0x24, 0x08,
-     0x23, 0x03, 0x21, 0x00, 0x23, 0x02, 0x21, 0x01, 0x41, 0xc0, 0xc3, 0x04, 0x29, 0x03, 0x00, 0x21, 0x02,
-     0x10, 0x03, 0x10, 0x04, 0x22, 0x06, 0x42, 0x07, 0x83, 0x50, 0x04, 0x7f,
-       0x20, 0x06, 0x42, 0x03, 0x87, 0xa7, 0x05, 0x41, 0x00, 0x0b,
-     0x20, 0x00, 0x20, 0x01, 0x20, 0x03, 0x20, 0x04, 0x20, 0x02, 0x20, 0x05, 0x10, 0x02, 0x41, 0x00, 0x24, 0x08, 0x0b]
-  let f6 := ulebBytes bodyBytes.length ++ bodyBytes
-  let codeBody := [0x07] ++ f03 ++ f4 ++ f5 ++ f6
+    [0x56, 0x07, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e, 0x01, 0x7e, 0x10, 0x00, 0x23,
+      0x08, 0x04, 0x40, 0x10, 0x01, 0x0b, 0x41, 0x01, 0x24, 0x08, 0x23, 0x03, 0x21, 0x00, 0x23, 0x02, 0x21, 0x01, 0x41,
+      0xc0, 0xc3, 0x04, 0x29, 0x03, 0x00, 0x21, 0x02, 0x10, 0x03, 0x10, 0x04, 0x22, 0x06, 0x42, 0x07, 0x83, 0x50, 0x04,
+      0x7f, 0x20, 0x06, 0x42, 0x03, 0x87, 0xa7, 0x05, 0x41, 0x00, 0x0b, 0x20, 0x00, 0x20, 0x01, 0x20, 0x03, 0x20, 0x04,
+      0x20, 0x02, 0x20, 0x05, 0x10, 0x02, 0x41, 0x00, 0x24, 0x08, 0x0b]
+  let f6 := ulebBytes bodyBytes.length ++ bodyBytes; let codeBody := [0x07] ++ f03 ++ f4 ++ f5 ++ f6
   prefixBytes ++ [0x0a] ++ ulebBytes codeBody.length ++ codeBody
-
 private def posMainAirFn : AirFn :=
-  { name := "main", params := [], blks := [{
-      blkId := 0, params := [],
-      insts := [{ dst := 0, op := .const64 19 }, { dst := 1, op := .const64 23 }, { dst := 2, op := .call "add2" [0, 1] }],
-      term := .ret [2] }] }
-
+  { name := "main", params := [], blks := [{ blkId := 0, params := [], insts := [{ dst := 0, op := .const64 19 },
+  { dst := 1, op := .const64 23 }, { dst := 2, op := .call "add2" [0, 1] }], term := .ret [2] }] }
 def posAdd2Air : AirMod :=
   { funcs := [posMainAirFn,
       { name := "add2", params := [0, 1], blks := [{
-        blkId := 0, params := [0, 1],
-        insts := [{ dst := 2, op := .bin .add 0 1 }],
-        term := .ret [2] }] }] }
-
+        blkId := 0, params := [0, 1], insts := [{ dst := 2, op := .bin .add 0 1 }], term := .ret [2] }] }] }
 def posAdd2WasmBytes : List UInt8 :=
   mkMinimalWasmBinary [0x00, 0x20, 0x00, 0x20, 0x01, 0x7c, 0x0b] -- 0 locals, local.get 0, local.get 1, i64.add, end
-
 def posAdd2BT : ByteTree := ByteTree.ofByteList posAdd2WasmBytes
-
 def posAdd2Manifest : TvManifest :=
   { roots := ["main"], needsRuntimeInit := false, initRoot := none,
     allExports := [{ name := "main", kind := 0, funcIdx := 5, paramTypes := [], retTypes := [0x7f] }],
-    certifiedExports := [("main", 5, "main")],
-    userFnMap := [("main", 4), ("add2", 6)],
-    lastErrExportIdx := 0, exitCodeExportIdx := 0, useLe := false, reuseP := false,
-    transcript := [], wasmLayout := posWasmLayout }
-
+    certifiedExports := [("main", 5, "main")], userFnMap := [("main", 4), ("add2", 6)], lastErrExportIdx := 0,
+    exitCodeExportIdx := 0, useLe := false, reuseP := false, transcript := [], wasmLayout := posWasmLayout }
 theorem closed_wasm_pipeline_refines :
     WasmRefinesAirH posAdd2Air posAdd2BT posAdd2WasmBytes.length posAdd2Manifest posWasmRoles ∧
     WasmBehav posAdd2BT posAdd2WasmBytes.length 6 [19, 23] (.fin (.ret [42] [])) [] posWasmRoles.gShSp := by
@@ -189,22 +152,17 @@ theorem closed_wasm_pipeline_refines :
 -- B. ALL 12 Exact Section 6.2 Universal Whole-Checker Negative Mutant Theorems
 -- ============================================================================
 
-private theorem evalAirFn_det_obs (mod : AirMod) (nm : String) (args : List Int64) (o1 o2 : Obs)
-    (f1 f2 : Nat)
-    (h1 : evalAirFn mod nm args {} f1 = .done o1)
-    (h2 : evalAirFn mod nm args {} f2 = .done o2) : o1 = o2 := by
+private theorem evalAirFn_det_obs (mod : AirMod) (nm : String) (args : List Int64) (o1 o2 : Obs) (f1 f2 : Nat)
+    (h1 : evalAirFn mod nm args {} f1 = .done o1) (h2 : evalAirFn mod nm args {} f2 = .done o2) : o1 = o2 := by
   have h1' := evalAirFn_mono mod nm args {} o1 f1 (Nat.max f1 f2) (Nat.le_max_left _ _) h1
   have h2' := evalAirFn_mono mod nm args {} o2 f2 (Nat.max f1 f2) (Nat.le_max_right _ _) h2
   rw [h1'] at h2'; cases h2'; rfl
-
 private theorem evalMirFnSt_det_obs (abi : TargetAbi) (mod : MirMod) (nm : String) (args : List Int64)
-    (o1 o2 : Obs) (f1 f2 : Nat)
-    (h1 : evalMirFnSt abi mod nm args {} f1 = .done o1)
+    (o1 o2 : Obs) (f1 f2 : Nat) (h1 : evalMirFnSt abi mod nm args {} f1 = .done o1)
     (h2 : evalMirFnSt abi mod nm args {} f2 = .done o2) : o1 = o2 := by
   have h1' := (evalMir_mono_aux abi mod f1).2 nm args {} o1 (Nat.max f1 f2) (Nat.le_max_left _ _) h1
   have h2' := (evalMir_mono_aux abi mod f2).2 nm args {} o2 (Nat.max f1 f2) (Nat.le_max_right _ _) h2
   rw [h1'] at h2'; cases h2'; rfl
-
 private theorem evalWasmFuncSt_det_obs (bt : ByteTree) (idx : WasmModuleIndex) (stubs : List (Nat × WasmStubRole))
     (gShSp : Nat) (fidx : Nat) (args : List Int64) (o1 o2 : Obs) (f1 f2 : Nat)
     (h1 : evalWasmFuncSt bt idx stubs gShSp fidx args {} f1 = .done o1)
@@ -212,23 +170,41 @@ private theorem evalWasmFuncSt_det_obs (bt : ByteTree) (idx : WasmModuleIndex) (
   have h1' := (evalWasm_mono_aux bt idx stubs gShSp f1).2 fidx args {} o1 (Nat.max f1 f2) (Nat.le_max_left _ _) h1
   have h2' := (evalWasm_mono_aux bt idx stubs gShSp f2).2 fidx args {} o2 (Nat.max f1 f2) (Nat.le_max_right _ _) h2
   rw [h1'] at h2'; cases h2'; rfl
-
 private theorem stage1_reject_of_witness (src bad : AirMod) (nm : String) (args : List Int64) (o1 o2 : Obs)
     (hne : o1 ≠ o2) (f1 f2 : Nat)
-    (h1 : evalAirFn src nm args {} f1 = .done o1)
-    (h2 : evalAirFn bad nm args {} f2 = .done o2)
+    (h1 : evalAirFn src nm args {} f1 = .done o1) (h2 : evalAirFn bad nm args {} f2 = .done o2)
     (hnotub : o1 ≠ .ub := by decide) :
     ∀ wit : Stage1Witness, checkStage1Mod src bad wit = false := by
-  intro wit
-  cases hc : checkStage1Mod src bad wit with
-  | false => rfl
-  | true =>
-      have hsrc : ∃ f, findFn? src nm = some f := by
-        cases hf : findFn? src nm with
-        | some f => exact ⟨f, rfl⟩
-        | none => simp [evalAirFn, hf] at h1; exact absurd h1.symm hnotub
-      obtain ⟨f', hf'⟩ := (checkStage1Mod_eval_eq src bad wit hc nm args {} o1 hsrc).mp ⟨f1, h1⟩
-      exact absurd (evalAirFn_det_obs bad nm args o1 o2 f' f2 hf' h2) hne
+  intro wit; cases hc : checkStage1Mod src bad wit with | false => rfl | true => ?_
+  have hsrc : exists f, findFn? src nm = some f := by
+    cases hf : findFn? src nm with
+    | some f => exact Exists.intro f rfl
+    | none => simp [evalAirFn, hf] at h1; exact absurd h1.symm hnotub
+  cases (checkStage1Mod_eval_eq src bad wit hc nm args {} o1 hsrc).mp (Exists.intro f1 h1) with
+  | intro f' hf' => exact absurd (evalAirFn_det_obs bad nm args o1 o2 f' f2 hf' h2) hne
+
+/-- Stage 2 rejection from one concrete run whose MIR outcome differs from the AIR-L outcome. -/
+private theorem stage2_reject_of_witness (opt : AirMod) (bad : MirMod) (abi : TargetAbi) (nm : String)
+    (args : List Int64) (o1 o2 : Obs) (hne : Ne o1 o2) (f1 f2 : Nat) (h1 : evalAirFn opt nm args {} f1 = .done o1)
+    (h2 : evalMirFnSt abi bad nm args {} f2 = .done o2) : forall wit, checkStage2Mod opt bad abi wit = false := by
+  intro wit; cases hc : checkStage2Mod opt bad abi wit with | false => rfl | true => ?_
+  cases (checkStage2Mod_eval_eq opt bad abi wit hc nm args {} o1).mp (Exists.intro f1 h1) with
+  | intro f' hf' => exact absurd (evalMirFnSt_det_obs abi bad nm args o1 o2 f' f2 hf' h2) hne
+
+/-- Stage 3 rejection from one concrete run of user function `fidx` whose decoded Wasm32 outcome differs
+    from the AIR-L outcome. -/
+private theorem stage3_reject_of_witness (opt : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest)
+    (g : GlobalRoleMap) (nm : String) (fidx : Nat) (hmem : Membership.mem m.userFnMap (nm, fidx))
+    (args : List Int64) (o1 o2 : Obs) (hne : Ne o1 o2) (f1 f2 : Nat)
+    (hsome : (decodeWasmModuleOnce bt len).isSome = true) (h1 : evalAirFn opt nm args {} f1 = .done o1)
+    (h2 : forall idx, decodeWasmModuleOnce bt len = some idx ->
+      evalWasmFuncSt bt idx m.stubRoles g.gShSp fidx args {} f2 = .done o2) :
+    forall wit, checkWasmMod opt bt len m g wit = false := by
+  intro wit; cases hc : checkWasmMod opt bt len m g wit with | false => rfl | true => ?_
+  cases hdec : decodeWasmModuleOnce bt len with | none => rw [hdec] at hsome; cases hsome | some idx => ?_
+  cases (checkWasmMod_eval_eq opt bt len m g wit idx hdec hc nm fidx hmem args {} o1).mp (Exists.intro f1 h1) with
+  | intro f' hf' => ?_
+  exact absurd (evalWasmFuncSt_det_obs bt idx m.stubRoles g.gShSp fidx args o1 o2 f' f2 hf' (h2 idx hdec)) hne
 
 -- M1 (Stage 1): Wrong constant fold `10 + 12` folded to `23` instead of `22`.
 def m1Src : AirMod :=
@@ -236,13 +212,9 @@ def m1Src : AirMod :=
       blkId := 0, params := [],
       insts := [{ dst := 0, op := .const64 10 }, { dst := 1, op := .const64 12 }, { dst := 2, op := .bin .add 0 1 }],
       term := .ret [2] }] }] }
-
 def m1BadOpt : AirMod :=
   { funcs := [{ name := "f", params := [], blks := [{
-      blkId := 0, params := [],
-      insts := [{ dst := 0, op := .const64 23 }],
-      term := .ret [0] }] }] }
-
+      blkId := 0, params := [], insts := [{ dst := 0, op := .const64 23 }], term := .ret [0] }] }] }
 theorem m1_const_fold_bug_universal :
     ∀ wit : Stage1Witness, checkStage1Mod m1Src m1BadOpt wit = false :=
   stage1_reject_of_witness m1Src m1BadOpt "f" [] (.ret [22] []) (.ret [23] []) (by decide) 1 1
@@ -252,16 +224,12 @@ theorem m1_const_fold_bug_universal :
 -- M2 (Stage 1): Unsigned shift `shrU` replaced by signed shift `shrS`.
 def m2Src : AirMod :=
   { funcs := [{ name := "f", params := [0], blks := [{
-      blkId := 0, params := [0],
-      insts := [{ dst := 1, op := .const64 1 }, { dst := 2, op := .bin .shrU 0 1 }],
+      blkId := 0, params := [0], insts := [{ dst := 1, op := .const64 1 }, { dst := 2, op := .bin .shrU 0 1 }],
       term := .ret [2] }] }] }
-
 def m2BadOpt : AirMod :=
   { funcs := [{ name := "f", params := [0], blks := [{
-      blkId := 0, params := [0],
-      insts := [{ dst := 1, op := .const64 1 }, { dst := 2, op := .bin .shrS 0 1 }],
+      blkId := 0, params := [0], insts := [{ dst := 1, op := .const64 1 }, { dst := 2, op := .bin .shrS 0 1 }],
       term := .ret [2] }] }] }
-
 theorem m2_shr_sign_bug_universal :
     ∀ wit : Stage1Witness, checkStage1Mod m2Src m2BadOpt wit = false :=
   stage1_reject_of_witness m2Src m2BadOpt "f" [-2] (.ret [tvShrU64 (-2) 1] []) (.ret [tvShrS64 (-2) 1] [])
@@ -272,16 +240,10 @@ theorem m2_shr_sign_bug_universal :
 -- M3 (Stage 1): Unsound bounds-check elimination on unknown index `x` and length `n`.
 def m3Src : AirMod :=
   { funcs := [{ name := "f", params := [0, 1], blks := [{
-      blkId := 0, params := [0, 1],
-      insts := [{ dst := 2, op := .checkBounds 0 1 }],
-      term := .ret [2] }] }] }
-
+      blkId := 0, params := [0, 1], insts := [{ dst := 2, op := .checkBounds 0 1 }], term := .ret [2] }] }] }
 def m3BadOpt : AirMod :=
   { funcs := [{ name := "f", params := [0, 1], blks := [{
-      blkId := 0, params := [0, 1],
-      insts := [],
-      term := .ret [0] }] }] }
-
+      blkId := 0, params := [0, 1], insts := [], term := .ret [0] }] }] }
 theorem m3_bce_unsound_universal :
     ∀ wit : Stage1Witness, checkStage1Mod m3Src m3BadOpt wit = false :=
   stage1_reject_of_witness m3Src m3BadOpt "f" [5, 3] (.trap .boundsFail []) (.ret [5] [])
@@ -292,16 +254,9 @@ theorem m3_bce_unsound_universal :
 -- M4 (Stage 1): Unsound tag-check elimination on unknown value `x`.
 def m4Src : AirMod :=
   { funcs := [{ name := "f", params := [0], blks := [{
-      blkId := 0, params := [0],
-      insts := [{ dst := 1, op := .checkTag 0 0 }],
-      term := .ret [1] }] }] }
-
+      blkId := 0, params := [0], insts := [{ dst := 1, op := .checkTag 0 0 }], term := .ret [1] }] }] }
 def m4BadOpt : AirMod :=
-  { funcs := [{ name := "f", params := [0], blks := [{
-      blkId := 0, params := [0],
-      insts := [],
-      term := .ret [0] }] }] }
-
+  { funcs := [{ name := "f", params := [0], blks := [{ blkId := 0, params := [0], insts := [], term := .ret [0] }] }] }
 theorem m4_tag_check_dropped_universal :
     ∀ wit : Stage1Witness, checkStage1Mod m4Src m4BadOpt wit = false :=
   stage1_reject_of_witness m4Src m4BadOpt "f" [1] (.trap .tagFail []) (.ret [1] [])
@@ -312,16 +267,9 @@ theorem m4_tag_check_dropped_universal :
 -- M5 (Stage 1): Side-effecting instruction (`printI64`) dropped by bogus CSE/DCE.
 def m5Src : AirMod :=
   { funcs := [{ name := "f", params := [0], blks := [{
-      blkId := 0, params := [0],
-      insts := [{ dst := 1, op := .printI64 0 }],
-      term := .ret [1] }] }] }
-
+      blkId := 0, params := [0], insts := [{ dst := 1, op := .printI64 0 }], term := .ret [1] }] }] }
 def m5BadOpt : AirMod :=
-  { funcs := [{ name := "f", params := [0], blks := [{
-      blkId := 0, params := [0],
-      insts := [],
-      term := .ret [0] }] }] }
-
+  { funcs := [{ name := "f", params := [0], blks := [{ blkId := 0, params := [0], insts := [], term := .ret [0] }] }] }
 theorem m5_cse_clobber_universal :
     ∀ wit : Stage1Witness, checkStage1Mod m5Src m5BadOpt wit = false :=
   stage1_reject_of_witness m5Src m5BadOpt "f" [7] (.ret [7] [7]) (.ret [7] [])
@@ -333,11 +281,8 @@ theorem m5_cse_clobber_universal :
 def m6Src : AirMod :=
   { funcs := [{ name := "f", params := [0], blks := [{
       blkId := 0, params := [0],
-      insts := [{ dst := 1, op := .allocFresh 0 },
-                { dst := 2, op := .copy 1 },
-                { dst := 3, op := .reuseInPlace 1 0 }],
+      insts := [{ dst := 1, op := .allocFresh 0 }, { dst := 2, op := .copy 1 }, { dst := 3, op := .reuseInPlace 1 0 }],
       term := .ret [3] }] }] }
-
 theorem m6_fbip_alias_universal :
     ∀ wit : Stage1Witness, checkStage1Mod m6Src m6Src wit = false := by
   intro wit
@@ -345,24 +290,19 @@ theorem m6_fbip_alias_universal :
       { name := "f", params := [0], blks := [{
           blkId := 0, params := [0],
           insts := [{ dst := 1, op := .allocFresh 0 },
-                    { dst := 2, op := .copy 1 },
-                    { dst := 3, op := .reuseInPlace 1 0 }],
+                    { dst := 2, op := .copy 1 }, { dst := 3, op := .reuseInPlace 1 0 }],
           term := .ret [3] }] } = false := by decide
   simp [checkStage1Mod, checkModFnsRefinesFast, checkFnRefinesFast, checkStage1WithWorkersFast, checkFnRefinesWFast, buildAirFnMap_find?, m6Src, hown]
 
 -- M10 (Stage 1): Inverted branch polarity (`br c 1 2` mutated to `br c 2 1`).
 def m10Src : AirMod :=
-  { funcs := [{ name := "f", params := [0], blks := [
-      { blkId := 0, params := [0], insts := [], term := .br 0 1 2 },
-      { blkId := 1, params := [], insts := [{ dst := 1, op := .const64 11 }], term := .ret [1] },
-      { blkId := 2, params := [], insts := [{ dst := 2, op := .const64 22 }], term := .ret [2] }] }] }
-
+  { funcs := [{ name := "f", params := [0], blks := [{ blkId := 0, params := [0], insts := [], term := .br 0 1 2 },
+    { blkId := 1, params := [], insts := [{ dst := 1, op := .const64 11 }], term := .ret [1] },
+    { blkId := 2, params := [], insts := [{ dst := 2, op := .const64 22 }], term := .ret [2] }] }] }
 def m10BadOpt : AirMod :=
-  { funcs := [{ name := "f", params := [0], blks := [
-      { blkId := 0, params := [0], insts := [], term := .br 0 2 1 },
-      { blkId := 1, params := [], insts := [{ dst := 1, op := .const64 11 }], term := .ret [1] },
-      { blkId := 2, params := [], insts := [{ dst := 2, op := .const64 22 }], term := .ret [2] }] }] }
-
+  { funcs := [{ name := "f", params := [0], blks := [{ blkId := 0, params := [0], insts := [], term := .br 0 2 1 },
+    { blkId := 1, params := [], insts := [{ dst := 1, op := .const64 11 }], term := .ret [1] },
+    { blkId := 2, params := [], insts := [{ dst := 2, op := .const64 22 }], term := .ret [2] }] }] }
 theorem m10_wrong_branch_pol_universal :
     ∀ wit : Stage1Witness, checkStage1Mod m10Src m10BadOpt wit = false :=
   stage1_reject_of_witness m10Src m10BadOpt "f" [1] (.ret [11] []) (.ret [22] [])
@@ -373,14 +313,10 @@ theorem m10_wrong_branch_pol_universal :
 -- M12b (Stage 1): Indirect/closure call escaping direct-only v1 scope!
 def m12bBad : AirMod :=
   { funcs := [{ name := "f", params := [0], blks := [{
-      blkId := 0, params := [0],
-      insts := [{ dst := 1, op := .callIndirect 0 [] }],
-      term := .ret [1] }] }] }
-
+      blkId := 0, params := [0], insts := [{ dst := 1, op := .callIndirect 0 [] }], term := .ret [1] }] }] }
 theorem m12b_direct_call_escape_universal :
     ∀ wit : Stage1Witness, checkStage1Mod m12bBad m12bBad wit = false := by
-  intro wit
-  have hd : opIsDirectOnly (AirOp.callIndirect 0 []) = false := rfl
+  intro wit; have hd : opIsDirectOnly (AirOp.callIndirect 0 []) = false := rfl
   simp [checkStage1Mod, checkDirectOnlyMod, checkDirectOnlyFn, m12bBad, hd]
 
 -- M13 (Stage 2): Flag-clobbering ALU inserted between `cmpReg` and `jcc`!
@@ -389,7 +325,6 @@ def m13Opt : AirMod :=
       { blkId := 0, params := [0, 1], insts := [{ dst := 2, op := .bin .ltS 0 1 }], term := .br 2 1 2 },
       { blkId := 1, params := [], insts := [{ dst := 3, op := .const64 1 }], term := .ret [3] },
       { blkId := 2, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] }] }] }
-
 def m13BadMir : MirMod :=
   { funcs := [{ name := "f", paramRegs := [7, 6], frameBytes := 8, savedCalleeRegs := [], blks := [
       { blkId := 0, paramRegs := [7, 6],
@@ -397,180 +332,120 @@ def m13BadMir : MirMod :=
         term := .jcc .ltS 1 2 },
       { blkId := 1, paramRegs := [], insts := [.movImm 0 1], term := .ret 0 },
       { blkId := 2, paramRegs := [], insts := [.movImm 0 0], term := .ret 0 }] }] }
-
 theorem m13_flag_clobber_universal :
     ∀ wit : Stage2Witness, checkStage2Mod m13Opt m13BadMir x64Abi wit = false := by
-  intro wit
-  cases hc : checkStage2Mod m13Opt m13BadMir x64Abi wit with
-  | false => rfl
-  | true =>
-      have h1 : evalAirFn m13Opt "f" [1, 2] {} 2 = .done (.ret [1] []) := by
-        simp [evalAirFn, m13Opt, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, tvLtS64, findBlk?, evalVars]
-      have h2 : evalMirFnSt x64Abi m13BadMir "f" [1, 2] {} 2 = .done .ub := by
-        simp [evalMirFnSt, m13BadMir, findMirFn?, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet, evalMirInsts, x64Abi, evalPureBin, tvAdd64]
-      obtain ⟨f', hf'⟩ := (checkStage2Mod_eval_eq m13Opt m13BadMir x64Abi wit hc "f" [1, 2] {} (.ret [1] [])).mp ⟨2, h1⟩
-      exact absurd (evalMirFnSt_det_obs x64Abi m13BadMir "f" [1, 2] (.ret [1] []) .ub f' 2 hf' h2) (by decide)
+  exact stage2_reject_of_witness m13Opt m13BadMir x64Abi "f" [1, 2] (.ret [1] []) .ub (by decide) 2 2
+    (by simp [evalAirFn, m13Opt, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, tvLtS64, findBlk?, evalVars])
+    (by simp [evalMirFnSt, m13BadMir, findMirFn?, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet,
+      evalMirInsts, x64Abi, evalPureBin, tvAdd64])
 
 -- M16 (Stage 2): Cyclic parallel-copy swap clobber `[(7, 6), (6, 7)]`!
 def m16Opt : AirMod :=
   { funcs := [{ name := "f", params := [0, 1], blks := [{
-      blkId := 0, params := [0, 1],
-      insts := [{ dst := 2, op := .bin .sub 1 0 }],
-      term := .ret [2] }] }] }
-
+      blkId := 0, params := [0, 1], insts := [{ dst := 2, op := .bin .sub 1 0 }], term := .ret [2] }] }] }
 def m16BadMir : MirMod :=
   { funcs := [{ name := "f", paramRegs := [7, 6], frameBytes := 8, savedCalleeRegs := [], blks := [{
-      blkId := 0, paramRegs := [7, 6],
-      insts := [.parCopy [(7, 6), (6, 7)], .aluBin .sub 0 7 6 true],
+      blkId := 0, paramRegs := [7, 6], insts := [.parCopy [(7, 6), (6, 7)], .aluBin .sub 0 7 6 true],
       term := .ret 0 }] }] }
-
 theorem m16_parcopy_swap_clobber_universal :
     ∀ wit : Stage2Witness, checkStage2Mod m16Opt m16BadMir x64Abi wit = false := by
-  intro wit
-  cases hc : checkStage2Mod m16Opt m16BadMir x64Abi wit with
-  | false => rfl
-  | true =>
-      have h1 : evalAirFn m16Opt "f" [10, 30] {} 1 = .done (.ret [20] []) := by
-        simp [evalAirFn, m16Opt, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, tvSub64, evalVars]
-      have h2 : evalMirFnSt x64Abi m16BadMir "f" [10, 30] {} 1 = .done (.ret [0] []) := by
-        simp [evalMirFnSt, m16BadMir, findMirFn?, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet, evalMirInsts, execParCopy, x64Abi, evalPureBin, tvSub64]
-      obtain ⟨f', hf'⟩ := (checkStage2Mod_eval_eq m16Opt m16BadMir x64Abi wit hc "f" [10, 30] {} (.ret [20] [])).mp ⟨1, h1⟩
-      exact absurd (evalMirFnSt_det_obs x64Abi m16BadMir "f" [10, 30] (.ret [20] []) (.ret [0] []) f' 1 hf' h2) (by decide)
+  exact stage2_reject_of_witness m16Opt m16BadMir x64Abi "f" [10, 30] (.ret [20] []) (.ret [0] []) (by decide) 1 1
+    (by simp [evalAirFn, m16Opt, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, tvSub64, evalVars])
+    (by simp [evalMirFnSt, m16BadMir, findMirFn?, regBindList, seedCalleeRegs, seedCalleeRegsWith, regSet,
+      evalMirInsts, execParCopy, x64Abi, evalPureBin, tvSub64])
 
 -- M19a (Stage 3 Wasm32): `i64.shr_u` (`0x88`) mutated to `i64.shr_s` (`0x87`) in real Wasm32 binary!
 def m19aOpt : AirMod :=
   { funcs := [posMainAirFn,
       { name := "add2", params := [0, 1], blks := [{
-        blkId := 0, params := [0, 1],
-        insts := [{ dst := 2, op := .bin .shrU 0 1 }],
-        term := .ret [2] }] }] }
-
+        blkId := 0, params := [0, 1], insts := [{ dst := 2, op := .bin .shrU 0 1 }], term := .ret [2] }] }] }
 def m19aBadBytes : List UInt8 :=
   mkMinimalWasmBinary [0x00, 0x20, 0x00, 0x20, 0x01, 0x87, 0x0b] -- 0x87 = i64.shr_s (BUG!)
-
 def m19aBadBT : ByteTree := ByteTree.ofByteList m19aBadBytes
-
 theorem m19a_wasm_shr_sign_universal :
     ∀ wit : Stage3Witness,
       checkWasmMod m19aOpt m19aBadBT m19aBadBytes.length posAdd2Manifest posWasmRoles wit = false := by
-  intro wit
-  cases hc : checkWasmMod m19aOpt m19aBadBT m19aBadBytes.length posAdd2Manifest posWasmRoles wit with
-  | false => rfl
-  | true =>
-      cases hdec : decodeWasmModuleOnce m19aBadBT m19aBadBytes.length with
-      | none =>
-          have hs : (decodeWasmModuleOnce m19aBadBT m19aBadBytes.length).isSome = true := by decide
-          rw [hdec] at hs; cases hs
-      | some idx =>
-          have h1 : evalAirFn m19aOpt "add2" [-2, 1] {} 1 = .done (.ret [tvShrU64 (-2) 1] []) := by
-            simp [evalAirFn, m19aOpt, posMainAirFn, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, evalVars]
-          have hft : (idx.funcTypes[6]? >>= fun ti => idx.types[ti]?) = some { params := [126, 126], rets := [126] } := by
-            have hok : (match decodeWasmModuleOnce m19aBadBT m19aBadBytes.length with
-              | some i => decide ((i.funcTypes[6]? >>= fun ti => i.types[ti]?) = some { params := [126, 126], rets := [126] })
-              | none => false) = true := by decide
-            rw [hdec] at hok; exact of_decide_eq_true hok
-          have hbd : (idx.codes[6]? >>= decodeWasmFuncBody m19aBadBT) =
-              some { localTypes := [], insts := [.localGet 0, .localGet 1, .arithOp 0x87, .endOp] } := by
-            have hok : (match decodeWasmModuleOnce m19aBadBT m19aBadBytes.length with
-              | some i => decide ((i.codes[6]? >>= decodeWasmFuncBody m19aBadBT) =
-                  some { localTypes := [], insts := [.localGet 0, .localGet 1, .arithOp 0x87, .endOp] })
-              | none => false) = true := by decide
-            rw [hdec] at hok; exact of_decide_eq_true hok
-          have h2 : evalWasmFuncSt m19aBadBT idx posAdd2Manifest.stubRoles posWasmRoles.gShSp 6 [-2, 1] {} 1 =
-              .done (.ret [tvShrS64 (-2) 1] []) := by
-            simp [evalWasmFuncSt, hft, hbd, initLocals, evalWasmInsts, wasmI32Cmp?, wasmI32Bin?, wasmOpToPureBin?, evalPureBin]
-          obtain ⟨f', hf'⟩ := (checkWasmMod_eval_eq m19aOpt m19aBadBT m19aBadBytes.length posAdd2Manifest
-            posWasmRoles wit idx hdec hc "add2" 6 (by simp [posAdd2Manifest]) [-2, 1] {} (.ret [tvShrU64 (-2) 1] [])).mp ⟨1, h1⟩
-          exact absurd (evalWasmFuncSt_det_obs m19aBadBT idx posAdd2Manifest.stubRoles posWasmRoles.gShSp 6 [-2, 1]
-            (.ret [tvShrU64 (-2) 1] []) (.ret [tvShrS64 (-2) 1] []) f' 1 hf' h2) (by decide)
+  refine stage3_reject_of_witness m19aOpt m19aBadBT m19aBadBytes.length posAdd2Manifest posWasmRoles "add2" 6
+    (by simp [posAdd2Manifest]) [-2, 1] (.ret [tvShrU64 (-2) 1] []) (.ret [tvShrS64 (-2) 1] []) (by decide) 1 1
+    (by decide) (by simp [evalAirFn, m19aOpt, posMainAirFn, findFn?, envBindList, evalAirInsts, envSet, evalPureBin,
+      evalVars]) fun idx hdec => ?_
+  have hft : (idx.funcTypes[6]? >>= fun ti => idx.types[ti]?) = some { params := [126, 126], rets := [126] } := by
+    have hok : (match decodeWasmModuleOnce m19aBadBT m19aBadBytes.length with
+      | some i => decide ((i.funcTypes[6]? >>= fun ti => i.types[ti]?) = some { params := [126, 126], rets := [126] })
+      | none => false) = true := by decide
+    rw [hdec] at hok; exact of_decide_eq_true hok
+  have hbd : (idx.codes[6]? >>= decodeWasmFuncBody m19aBadBT) =
+      some { localTypes := [], insts := [.localGet 0, .localGet 1, .arithOp 0x87, .endOp] } := by
+    have hok : (match decodeWasmModuleOnce m19aBadBT m19aBadBytes.length with
+      | some i => decide ((i.codes[6]? >>= decodeWasmFuncBody m19aBadBT) =
+          some { localTypes := [], insts := [.localGet 0, .localGet 1, .arithOp 0x87, .endOp] })
+      | none => false) = true := by decide
+    rw [hdec] at hok; exact of_decide_eq_true hok
+  simp [evalWasmFuncSt, hft, hbd, initLocals, evalWasmInsts, wasmI32Cmp?, wasmI32Bin?, wasmOpToPureBin?, evalPureBin]
 
 -- M25 (Stage 3 Wasm32): Export wrapper returns constant `0` instead of user `add2` result!
-def m25BadBytes : List UInt8 :=
-  mkMinimalWasmBinary [0x00, 0x42, 0x00, 0x0b] -- 0 locals, i64.const 0, end (BUG!)
-
+def m25BadBytes : List UInt8 := mkMinimalWasmBinary [0x00, 0x42, 0x00, 0x0b] -- 0 locals, i64.const 0, end (BUG!)
 def m25BadBT : ByteTree := ByteTree.ofByteList m25BadBytes
-
 theorem m25_wasm_export_ret0_universal :
     ∀ wit : Stage3Witness,
       checkWasmMod posAdd2Air m25BadBT m25BadBytes.length posAdd2Manifest posWasmRoles wit = false := by
-  intro wit
-  cases hc : checkWasmMod posAdd2Air m25BadBT m25BadBytes.length posAdd2Manifest posWasmRoles wit with
-  | false => rfl
-  | true =>
-      cases hdec : decodeWasmModuleOnce m25BadBT m25BadBytes.length with
-      | none =>
-          have hs : (decodeWasmModuleOnce m25BadBT m25BadBytes.length).isSome = true := by decide
-          rw [hdec] at hs; cases hs
-      | some idx =>
-          have h1 : evalAirFn posAdd2Air "add2" [19, 23] {} 1 = .done (.ret [42] []) := by
-            simp [evalAirFn, posAdd2Air, posMainAirFn, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, tvAdd64, evalVars]
-          have hft : (idx.funcTypes[6]? >>= fun ti => idx.types[ti]?) = some { params := [126, 126], rets := [126] } := by
-            have hok : (match decodeWasmModuleOnce m25BadBT m25BadBytes.length with
-              | some i => decide ((i.funcTypes[6]? >>= fun ti => i.types[ti]?) = some { params := [126, 126], rets := [126] })
-              | none => false) = true := by decide
-            rw [hdec] at hok; exact of_decide_eq_true hok
-          have hbd : (idx.codes[6]? >>= decodeWasmFuncBody m25BadBT) =
-              some { localTypes := [], insts := [.i64Const 0, .endOp] } := by
-            have hok : (match decodeWasmModuleOnce m25BadBT m25BadBytes.length with
-              | some i => decide ((i.codes[6]? >>= decodeWasmFuncBody m25BadBT) =
-                  some { localTypes := [], insts := [.i64Const 0, .endOp] })
-              | none => false) = true := by decide
-            rw [hdec] at hok; exact of_decide_eq_true hok
-          have h2 : evalWasmFuncSt m25BadBT idx posAdd2Manifest.stubRoles posWasmRoles.gShSp 6 [19, 23] {} 1 =
-              .done (.ret [0] []) := by
-            simp [evalWasmFuncSt, hft, hbd, evalWasmInsts]
-          obtain ⟨f', hf'⟩ := (checkWasmMod_eval_eq posAdd2Air m25BadBT m25BadBytes.length posAdd2Manifest
-            posWasmRoles wit idx hdec hc "add2" 6 (by simp [posAdd2Manifest]) [19, 23] {} (.ret [42] [])).mp ⟨1, h1⟩
-          exact absurd (evalWasmFuncSt_det_obs m25BadBT idx posAdd2Manifest.stubRoles posWasmRoles.gShSp 6 [19, 23]
-            (.ret [42] []) (.ret [0] []) f' 1 hf' h2) (by decide)
+  refine stage3_reject_of_witness posAdd2Air m25BadBT m25BadBytes.length posAdd2Manifest posWasmRoles "add2" 6
+    (by simp [posAdd2Manifest]) [19, 23] (.ret [42] []) (.ret [0] []) (by decide) 1 1 (by decide)
+    (by simp [evalAirFn, posAdd2Air, posMainAirFn, findFn?, envBindList, evalAirInsts, envSet, evalPureBin, tvAdd64,
+      evalVars]) fun idx hdec => ?_
+  have hft : (idx.funcTypes[6]? >>= fun ti => idx.types[ti]?) = some { params := [126, 126], rets := [126] } := by
+    have hok : (match decodeWasmModuleOnce m25BadBT m25BadBytes.length with
+      | some i => decide ((i.funcTypes[6]? >>= fun ti => i.types[ti]?) = some { params := [126, 126], rets := [126] })
+      | none => false) = true := by decide
+    rw [hdec] at hok; exact of_decide_eq_true hok
+  have hbd : (idx.codes[6]? >>= decodeWasmFuncBody m25BadBT) =
+      some { localTypes := [], insts := [.i64Const 0, .endOp] } := by
+    have hok : (match decodeWasmModuleOnce m25BadBT m25BadBytes.length with
+      | some i => decide ((i.codes[6]? >>= decodeWasmFuncBody m25BadBT) =
+          some { localTypes := [], insts := [.i64Const 0, .endOp] })
+      | none => false) = true := by decide
+    rw [hdec] at hok; exact of_decide_eq_true hok
+  simp [evalWasmFuncSt, hft, hbd, evalWasmInsts]
 
 -- ============================================================================
 -- C. Mode-Pinned Exact `checkWasmLastErrorBody` Negative Proofs (v19 Shapes a/b/c)
 -- ============================================================================
 
-theorem lasterr_mode_a_rejects_unconditional :
-    checkWasmLastErrorBody { localTypes := [], insts := [.i32Const 2232320, .endOp] }
-      posAdd2Manifest posWasmRoles = false := rfl
-
+theorem lasterr_mode_a_rejects_unconditional : checkWasmLastErrorBody
+  { localTypes := [], insts := [.i32Const 2232320, .endOp] } posAdd2Manifest posWasmRoles = false := rfl
 theorem lasterr_mode_b_rejects_wrong_ovf_addr :
     let mB := { posAdd2Manifest with useLe := true, reuseP := false, ovfMsgAddr := 2240600 }
     let gB := { posWasmRoles with gLeafErr := some 7 }
     checkWasmLastErrorBody { localTypes := [], insts := [
-      .globalGet 7, .i64Const (-1), .arithOp 0x51, .ifOp (-1),
-      .i32Const 2240608, -- wrong overflow string address!
+      .globalGet 7, .i64Const (-1), .arithOp 0x51, .ifOp (-1), .i32Const 2240608, -- wrong overflow string address!
       .elseOp, .globalGet 7, .i64Const (-3), .arithOp 0x51, .ifOp (-1),
       .i32Const 2232320, .memLoad 0x2d 0 0, .ifOp (-1), .i32Const 2232320, .elseOp, .i32Const 0, .endOp,
       .elseOp, .i32Const 0, .endOp, .endOp, .endOp] } mB gB = false := rfl
-
 theorem lasterr_mode_c_rejects_dead_code_spoof :
     let mC := { posAdd2Manifest with useLe := true, reuseP := true, pfxAddr := 2240600, ovfRawAddr := 2240620, ovfRawLen := 32 }
     let gC := { posWasmRoles with gLeafErr := some 7 }
     checkWasmLastErrorBody { localTypes := [], insts := [
-      .i32Const 0, .returnOp,
-      .globalGet 7, .i64Const (-3), .arithOp 0x51, .memCopy, .endOp] } mC gC = false := rfl
+      .i32Const 0, .returnOp, .globalGet 7, .i64Const (-3), .arithOp 0x51, .memCopy, .endOp] } mC gC = false := rfl
 
 -- Round 4 Panel A C-C: `br` excess stack values MUST be unwound (cannot smuggle lower stack value!)
 theorem r4_br_excess_stack_rejected :
     -- `(block (result i64) (i64.const 999) (i64.const 42) (br 0))` MUST evaluate to `42`, NEVER leaving `999` on stack!
     -- Specifically, `(i64.const 100) (block (result i64) (i64.const 999) (i64.const 42) (br 0)) (i64.add)` = 142 (drops 999)!
     let body := [0x00, 0x42, 0xe4, 0x00, 0x02, 0x7e, 0x42, 0xe7, 0x07, 0x42, 0x2a, 0x0c, 0x00, 0x0b, 0x7c, 0x0b]
-    let wasm := mkMinimalWasmBinary body
-    let bt := ByteTree.ofByteList wasm
+    let wasm := mkMinimalWasmBinary body; let bt := ByteTree.ofByteList wasm
     let wrongAir : AirMod := { funcs := [{ name := "add2", params := [0, 1], blks := [{
       blkId := 0, params := [0, 1], insts := [{ dst := 2, op := .const64 1041 }], term := .ret [2] }] }] }
     checkWasmMod wrongAir bt wasm.length posAdd2Manifest posWasmRoles {} = false := by decide
 
 -- Round 4 Panel A H-A: reading caller's uninitialized callee-saved reg `rbx` as if `0` MUST be rejected!
-theorem r4_seed_callee_zero_rejected :
-    let optM : AirMod := { funcs := [{ name := "f", params := [0], blks := [{
+theorem r4_seed_callee_zero_rejected : let optM : AirMod := { funcs := [{ name := "f", params := [0], blks := [{
       blkId := 0, params := [0], insts := [{ dst := 1, op := .const64 0 }], term := .ret [1] }] }] }
     let badMir : MirMod := { funcs := [{ name := "f", paramRegs := [7], frameBytes := 0, savedCalleeRegs := [3], blks := [{
       blkId := 0, paramRegs := [7], insts := [.movReg 0 3], term := .ret 0 }] }] }
     checkStage2Mod optM badMir x64Abi {} = false := by decide
 
 -- Round 4 Panel B R4-H1: 10-block reverse-order loop CFG clobbering callee-saved `rbx` MUST be rejected by fixpoint check!
-theorem r4_nonfixpoint_callee_loop_rejected :
-    let fn : MirFn := {
+theorem r4_nonfixpoint_callee_loop_rejected : let fn : MirFn := {
       name := "f", paramRegs := [7], frameBytes := 0, savedCalleeRegs := [3],
       blks := [
         { blkId := 0, paramRegs := [7], insts := [], term := .jmp 1 [] },
@@ -589,18 +464,15 @@ theorem r4_nonfixpoint_callee_loop_rejected :
 -- Round 4 Panel B R4-M1: unbounded `Int` `shSpDelta` + `<= 0` guard rejects positive `gShSp` advance / wraparound!
 theorem r4_shsp_wraparound_rejected :
     let body := [0x00, 0x23, 0x03, 0x42, 0x80, 0x80, 0x04, 0x7c, 0x24, 0x03, 0x42, 0x00, 0x0b]
-    let wasm := mkMinimalWasmBinary body
-    let bt := ByteTree.ofByteList wasm
+    let wasm := mkMinimalWasmBinary body; let bt := ByteTree.ofByteList wasm
     checkWasmMod posAdd2Air bt wasm.length posAdd2Manifest posWasmRoles {} = false := by decide
 
 -- Round 5 Panel A C1: direct export pointing at tagged user body (`ce.2.1 == userIdx`) MUST be rejected!
-theorem r5_direct_export_bypass_rejected :
-    (match decodeWasmModuleOnce posAdd2BT posAdd2WasmBytes.length with
+theorem r5_direct_export_bypass_rejected : (match decodeWasmModuleOnce posAdd2BT posAdd2WasmBytes.length with
      | some idx =>
          checkWasmExportWrapper posAdd2BT idx.types.toArray idx.funcTypes.toArray (decodeAllWasmBodies posAdd2BT idx.codes) idx.datas
            posAdd2Manifest posWasmRoles (TvStrMap.ofList posAdd2Manifest.userFnMap)
-           (buildWasmToAirMap posAdd2Manifest.userFnMap) ("main", 4, "main")
-     | none => true) = false := by decide
+           (buildWasmToAirMap posAdd2Manifest.userFnMap) ("main", 4, "main") | none => true) = false := by decide
 
 -- Round 5 Panel A H1: `alien_exit_code` reading `scratch + 0` (`alien_out_len`) MUST be rejected!
 theorem r5_exit_code_scratch0_rejected :
@@ -615,8 +487,7 @@ theorem r5_trap_msg_keyword_spoof_rejected :
 
 -- Round 5 Panel C High #1 (M14): raw untagged `1` in a GC-counted slot (even NOT feeding return value!) is REJECTED,
 -- while tagged `8` in the exact same slot is ACCEPTED!
-theorem r5_m14_raw_gc_slot_rejected :
-    let optM : AirMod := { funcs := [{ name := "f", params := [0], blks := [{
+theorem r5_m14_raw_gc_slot_rejected : let optM : AirMod := { funcs := [{ name := "f", params := [0], blks := [{
       blkId := 0, params := [0], insts := [], term := .ret [0] }] }] }
     let mirRaw : MirMod := { funcs := [{ name := "f", paramRegs := [7], frameBytes := 8, savedCalleeRegs := [], blks := [{
       blkId := 0, paramRegs := [7],
@@ -629,8 +500,7 @@ theorem r5_m14_raw_gc_slot_rejected :
     checkStage2Mod optM mirRaw x64Abi {} = false ∧ checkStage2Mod optM mirTag x64Abi {} = true := ⟨by decide, by decide⟩
 
 -- Round 6 Panel A C-2: AArch64 `tst` clears Carry (`C = 0`), so `b.lo` (`.ltU`) is ALWAYS taken (diverging from `x * 2`)!
-theorem r6_a64_tst_lo_rejected :
-    let optM : AirMod := { funcs := [{ name := "dbl", params := [0], blks := [{
+theorem r6_a64_tst_lo_rejected : let optM : AirMod := { funcs := [{ name := "dbl", params := [0], blks := [{
       blkId := 0, params := [0], insts := [{ dst := 1, op := .bin .add 0 0 }], term := .ret [1] }] }] }
     let badA64 : MirMod := { funcs := [{ name := "dbl", paramRegs := [0], frameBytes := 0, savedCalleeRegs := [], blks := [
       { blkId := 0, paramRegs := [0], insts := [.movImm 9 2 false, .testImm 9 1], term := .jcc .ltU 1 2 },
@@ -639,13 +509,11 @@ theorem r6_a64_tst_lo_rejected :
     checkStage2Mod optM badA64 a64Abi {} = false := by decide
 
 -- Round 6 Panel B R6-H2: compact-TC layout (`tcSize = 4096`) rejects `addrSafeForInit` on high TC address `74176` (= `scratch + 8`)!
-theorem r6_compact_tc_init_exitcode_rejected :
-    let badLay : WasmLayoutBounds :=
-      { tcSize := 4096, shadowLo := 8192, shadowHi := 36864, outbuf := 36864, outbufCap := 4096,
-        lasterr := 70072, scratch := 74168, dataBase := 78264, imageEnd := 78264, ffiBase := 78264,
-        ffiSize := 0, hpInit := 78264, memlim := 131072, staticRootsLo := 78264, staticRootsHi := 78264,
-        mutGlobalsLo := 78264, mutGlobalsHi := 78264, constGlobalsLo := 78264, constGlobalsHi := 78264,
-        constFrozenLo := 78264, constFrozenHi := 78264 }
+theorem r6_compact_tc_init_exitcode_rejected : let badLay : WasmLayoutBounds :=
+      { tcSize := 4096, shadowLo := 8192, shadowHi := 36864, outbuf := 36864, outbufCap := 4096, lasterr := 70072,
+        scratch := 74168, dataBase := 78264, imageEnd := 78264, ffiBase := 78264, ffiSize := 0, hpInit := 78264,
+        memlim := 131072, staticRootsLo := 78264, staticRootsHi := 78264, mutGlobalsLo := 78264, mutGlobalsHi := 78264,
+        constGlobalsLo := 78264, constGlobalsHi := 78264, constFrozenLo := 78264, constFrozenHi := 78264 }
     addrSafeForInit { posAdd2Manifest with wasmLayout := badLay } 74176 8 = false := by decide
 
 -- Round 6 Panel B R6-H3: `checkHostWriteFn` rejects BOTH no-op suppression AND `memStore`/`memCopy` corruption!
@@ -656,17 +524,14 @@ theorem r6_host_write_tamper_rejected :
       { localTypes := [0x7f, 0x7f, 0x7f],
         insts := [.localGet 0, .i64Const 2, .arithOp 0x51, .ifOp (-64), .endOp, .i64Const 0, .endOp] }
     let corruptBody : WasmFuncBody :=
-      { localTypes := [0x7f, 0x7f, 0x7f],
-        insts := [.localGet 0, .i64Const 2, .arithOp 0x51, .ifOp (-64),
-                  .i32Const (Int.ofNat posWasmLayout.scratch), .i64Const 0, .memStore 0x37 3 8,
-                  .endOp, .i64Const 0, .endOp] }
+      { localTypes := [0x7f, 0x7f, 0x7f], insts := [.localGet 0, .i64Const 2, .arithOp 0x51, .ifOp (-64),
+        .i32Const (Int.ofNat posWasmLayout.scratch), .i64Const 0, .memStore 0x37 3 8, .endOp, .i64Const 0, .endOp] }
     checkHostWriteFn typesArr funcTypesArr #[some noopBody] posWasmRoles posWasmLayout 0 = false ∧
     checkHostWriteFn typesArr funcTypesArr #[some corruptBody] posWasmRoles posWasmLayout 0 = false :=
   ⟨by decide, by decide⟩
 
 -- Round 6 Panel A H-1 & L-1: `-O2` inline box loop rejects `tl1 ∈ savedLocs` AND accepts dead-param reuse `tl1 ≤ k`!
-theorem r6_o2_box_saved_slot_clobber_rejected :
-    let boxBody : WasmFuncBody :=
+theorem r6_o2_box_saved_slot_clobber_rejected : let boxBody : WasmFuncBody :=
       { localTypes := [], insts := [.localGet 0, .i64Const 3, .arithOp 0x86, .endOp] }
     let typesArr : Array WasmFuncType := #[{ params := [0x7e], rets := [0x7e] }]
     let funcTypesArr : Array Nat := #[0]
@@ -683,24 +548,19 @@ theorem r6_o2_box_saved_slot_clobber_rejected :
   ⟨by decide, by decide⟩
 
 -- Round 6 Panel A L-2 / Panel B R6-L2: tampered overflow message text at `ovfMsgAddr` MUST be rejected!
-theorem r6_ovf_msg_tamper_rejected :
-    let fakeBytes := "i64 OVERFLOW\n\x00".toList.map (fun c => UInt8.ofNat c.toNat)
+theorem r6_ovf_msg_tamper_rejected : let fakeBytes := "i64 OVERFLOW\n\x00".toList.map (fun c => UInt8.ofNat c.toNat)
     let bt := ByteTree.ofByteList fakeBytes
     let seg : WasmDataSeg := { memOff := 2240600, dataStart := 0, dataLen := fakeBytes.length }
     let m : TvManifest := { posAdd2Manifest with useLe := true, reuseP := false, ovfMsgAddr := 2240600 }
-    let g : GlobalRoleMap := { posWasmRoles with gLeafErr := some 16 }
-    let le : Int := Int.ofNat m.wasmLayout.lasterr
+    let g : GlobalRoleMap := { posWasmRoles with gLeafErr := some 16 }; let le : Int := Int.ofNat m.wasmLayout.lasterr
     let body : WasmFuncBody :=
-      { localTypes := [], insts :=
-          [.globalGet 16, .i64Const (-1), .arithOp 0x51, .ifOp (-1), .i32Const 2240600,
-           .elseOp, .globalGet 16, .i64Const (-3), .arithOp 0x51, .ifOp (-1),
-           .i32Const le, .memLoad 0x2d 0 0, .ifOp (-1), .i32Const le, .elseOp, .i32Const 0, .endOp,
-           .elseOp, .i32Const 0, .endOp, .endOp, .endOp] }
+      { localTypes := [], insts := [.globalGet 16, .i64Const (-1), .arithOp 0x51, .ifOp (-1), .i32Const 2240600,
+        .elseOp, .globalGet 16, .i64Const (-3), .arithOp 0x51, .ifOp (-1), .i32Const le, .memLoad 0x2d 0 0, .ifOp (-1),
+        .i32Const le, .elseOp, .i32Const 0, .endOp, .elseOp, .i32Const 0, .endOp, .endOp, .endOp] }
     checkWasmLastErrorFull bt [seg] body m g = false := by decide
 
 -- Round 7 Panel A C-1 & Panel B H-2: stack check clobbers flags + scratch reg (`r11`/`x16`), and `add/sub rsp` clobbers RFLAGS!
-theorem r7_stack_check_clobbers_flags_and_reg :
-    let optM : AirMod := { funcs := [{ name := "f", params := [0], blks := [
+theorem r7_stack_check_clobbers_flags_and_reg : let optM : AirMod := { funcs := [{ name := "f", params := [0], blks := [
       { blkId := 0, params := [0], insts := [{ dst := 1, op := .const64 0 }, { dst := 2, op := .bin .eq 0 1 }], term := .br 2 1 2 [] [] },
       { blkId := 1, params := [], insts := [{ dst := 3, op := .const64 1 }], term := .ret [3] },
       { blkId := 2, params := [], insts := [{ dst := 4, op := .const64 2 }], term := .ret [4] }] }] }
@@ -721,14 +581,12 @@ theorem r7_stack_check_clobbers_flags_and_reg :
     checkStage2Mod optM badA64Reg a64Abi {} = false := ⟨by decide, by decide, by decide⟩
 
 -- Round 7 Panel A C-2: unbound `.constSym` MUST be rejected fail-closed by `checkDirectOnlyMod` / `checkStage1Mod`!
-theorem r7_constsym_rejected :
-    let m : AirMod := { funcs := [{ name := "s", params := [], blks := [{
+theorem r7_constsym_rejected : let m : AirMod := { funcs := [{ name := "s", params := [], blks := [{
       blkId := 0, params := [], insts := [{ dst := 0, op := .constSym "str_0" }], term := .ret [0] }] }] }
     checkDirectOnlyMod m = false ∧ checkStage1Mod m m {} = false := ⟨by decide, by decide⟩
 
 -- Round 7 Panel A C-3: init store overwriting an immutable string fails EVEN WHEN `mutGlobals` is widened, and transcript gaps fail!
-theorem r7_init_immutable_overlap_and_gap_rejected :
-    let lay : WasmLayoutBounds := { posWasmLayout with
+theorem r7_init_immutable_overlap_and_gap_rejected : let lay : WasmLayoutBounds := { posWasmLayout with
       dataBase := 2240512, imageEnd := 2240624,
       mutGlobalsLo := 2240592, mutGlobalsHi := 2240624 }
     let tr : List StaticInterval :=
@@ -743,8 +601,7 @@ theorem r7_init_immutable_overlap_and_gap_rejected :
     checkTranscriptDisjoint 2240512 2240624 trGap = false := ⟨by decide, by decide, by decide⟩
 
 -- Round 7 Panel B H-1: `checkWriteAllFn`, `checkFatalNlFn`, and `checkErrI64MsgFn` reject no-op, infinite loop, implicit `.endOp`, and `.nop`!
-theorem r7_writeall_fatalnl_erri64msg_tampers_rejected :
-    let typesArr : Array WasmFuncType := #[
+theorem r7_writeall_fatalnl_erri64msg_tampers_rejected : let typesArr : Array WasmFuncType := #[
       { params := [0x7e, 0x7e, 0x7e], rets := [] },
       { params := [0x7e], rets := [] },
       { params := [0x7e], rets := [0x7e] }]
@@ -766,8 +623,7 @@ theorem r7_writeall_fatalnl_erri64msg_tampers_rejected :
 -- Round 7 Panel B M-1: `validateWasmModuleFull` rejects global const-expr type mismatch, Sec 9 with 0 tables, and Sec 9 OOB funcIdx!
 theorem r7_wasm_decode_constexpr_and_sec9_rejected :
     -- (a) Global declared i64 (0x7e) initialized by i32.const 0 (0x41 0x00 0x0b)
-    let badGlob : List UInt8 :=
-      [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    let badGlob : List UInt8 := [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
        0x06, 0x06, 0x01, 0x7e, 0x01, 0x41, 0x00, 0x0b]
     -- (b) Active Section 9 element segment with 0 tables
     let badElemNoTbl : List UInt8 :=
@@ -784,8 +640,7 @@ theorem r7_wasm_decode_constexpr_and_sec9_rejected :
   ⟨by decide, by decide, by decide⟩
 
 -- Round 8 Panel B H-1: mismatched or unpaired `proF`/`epiF` shadow-stack frame sizes MUST be rejected in `.chkTag` and `checkFfiUnboxFn`!
-theorem r8_pro_epi_mismatch_rejected :
-    let typesArr : Array WasmFuncType := #[
+theorem r8_pro_epi_mismatch_rejected : let typesArr : Array WasmFuncType := #[
       { params := [], rets := [] },
       { params := [0x7e], rets := [] },
       { params := [0x7e], rets := [0x7e] }]
@@ -817,10 +672,8 @@ theorem r8_pro_epi_mismatch_rejected :
   ⟨by decide, by decide, by decide⟩
 
 -- Round 8 Panel C H-1 & Panel B L-2: Wasm32 Section 5 enforces the exact 65,536-page ceiling (rejects 65,537, accepts 65,536)!
-theorem r8_wasm_mem_limit_65536_enforced :
-    -- Section 5: 1 memory, limKind=1 (min=1, max=65537 = LEB [0x81, 0x80, 0x04])
-    let badMemMax : List UInt8 :=
-      [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+theorem r8_wasm_mem_limit_65536_enforced : -- Section 5: 1 memory, limKind=1 (min=1, max=65537 = LEB [0x81, 0x80, 0x04])
+    let badMemMax : List UInt8 := [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
        0x05, 0x06, 0x01, 0x01, 0x01, 0x81, 0x80, 0x04]
     -- Section 5: 1 memory, limKind=0 (min=65537)
     let badMemMin : List UInt8 :=
@@ -906,26 +759,22 @@ theorem r11_mir_dup_blkid_and_param_clobber_rejected :
     let airId : AirMod := { funcs := [{ name := "f", params := [0], blks := [{ blkId := 0, params := [0], insts := [], term := .ret [0] }] }] }
     let mirDupDense : MirFn :=
       { name := "f", paramRegs := [7], frameBytes := 0, savedCalleeRegs := [3],
-        blks := [
-          { blkId := 0, paramRegs := [], insts := [.movImm 3 99], term := .jmp 1 [] },
-          { blkId := 1, paramRegs := [], insts := [], term := .jmp 2 [] },
-          { blkId := 1, paramRegs := [], insts := [], term := .trap .tagFail },
-          { blkId := 2, paramRegs := [], insts := [.movReg 0 7], term := .ret 0 }] }
+        blks := [{ blkId := 0, paramRegs := [], insts := [.movImm 3 99], term := .jmp 1 [] },
+        { blkId := 1, paramRegs := [], insts := [], term := .jmp 2 [] },
+        { blkId := 1, paramRegs := [], insts := [], term := .trap .tagFail },
+        { blkId := 2, paramRegs := [], insts := [.movReg 0 7], term := .ret 0 }] }
     let mirParamClobber : MirFn :=
       { name := "f", paramRegs := [7], frameBytes := 8, savedCalleeRegs := [],
-        blks := [
-          { blkId := 0, paramRegs := [], insts := [], term := .jmp 1 [7] },
-          { blkId := 1, paramRegs := [3], insts := [.movReg 0 3], term := .ret 0 }] }
+        blks := [{ blkId := 0, paramRegs := [], insts := [], term := .jmp 1 [7] },
+        { blkId := 1, paramRegs := [3], insts := [.movReg 0 3], term := .ret 0 }] }
     let mirParamClobberSaved : MirFn :=
       { name := "f", paramRegs := [7], frameBytes := 0, savedCalleeRegs := [3],
-        blks := [
-          { blkId := 0, paramRegs := [], insts := [], term := .jmp 1 [7] },
-          { blkId := 1, paramRegs := [3], insts := [.movReg 0 3], term := .ret 0 }] }
+        blks := [{ blkId := 0, paramRegs := [], insts := [], term := .jmp 1 [7] },
+        { blkId := 1, paramRegs := [3], insts := [.movReg 0 3], term := .ret 0 }] }
     let mirDupNoSaved : MirFn :=
       { name := "f", paramRegs := [7], frameBytes := 8, savedCalleeRegs := [],
-        blks := [
-          { blkId := 0, paramRegs := [], insts := [.movReg 0 7], term := .ret 0 },
-          { blkId := 0, paramRegs := [], insts := [], term := .trap .tagFail }] }
+        blks := [{ blkId := 0, paramRegs := [], insts := [.movReg 0 7], term := .ret 0 },
+        { blkId := 0, paramRegs := [], insts := [], term := .trap .tagFail }] }
     checkMirCalleeSaveRestore x64Abi mirDupDense = false ∧
     checkMirFnAbi x64Abi mirDupDense = false ∧
     checkStage2Mod airId { funcs := [mirDupDense] } x64Abi {} = false ∧
@@ -938,8 +787,7 @@ theorem r11_mir_dup_blkid_and_param_clobber_rejected :
 -- Pin all 5 trusted `--wasm-no-eh --lib` inlined-leaf strip guards (tee src, tee dst,
 -- `kl >= arity` on `local.tee`, and exact `i32.wrap_i64` `0xa7` in arity-1 and multi-arg
 -- overflow checks) alongside both honest positive shapes.
-theorem inlined_leaf_strip_guards_pinned :
-    let g : GlobalRoleMap := { posWasmRoles with gLeafErr := some 16 }
+theorem inlined_leaf_strip_guards_pinned : let g : GlobalRoleMap := { posWasmRoles with gLeafErr := some 16 }
     let typesArr : Array WasmFuncType := #[
       { params := [0x7e], rets := [0x7e] },
       { params := [0x7e, 0x7e], rets := [0x7e] }]
@@ -1030,8 +878,7 @@ theorem wasm_validator_mem_table_export_guards_pinned :
     -- Memory export index (missing memory, OOB memory index, and valid 0-page memory export)
     chk [0,97,115,109,1,0,0,0,7,5,1,1,109,2,0] = false ∧
     chk [0,97,115,109,1,0,0,0,5,3,1,0,1,7,5,1,1,109,2,1] = false ∧
-    chk [0,97,115,109,1,0,0,0,5,3,1,0,0,7,5,1,1,109,2,0] = true :=
-  by decide
+    chk [0,97,115,109,1,0,0,0,5,3,1,0,0,7,5,1,1,109,2,0] = true := by decide
 
 -- Pin multi-byte negative blocktype rejection (block/loop/if/try) and externref unannotated select.
 theorem wasm_validator_blocktype_and_select_pinned :
@@ -1055,8 +902,7 @@ theorem wasm_validator_blocktype_and_select_pinned :
 
 -- Pin Stage 1 fixnum-worker (`Stage1FxWorker`) call-site `low3Zero` check, extra-fn coverage,
 -- and deterministic base-case leaf-bypass return value check (positive + 3 negatives).
-theorem fx_worker_and_bypass_guards_pinned :
-    let srcF : AirFn := { name := "sumr", params := [0], blks := [
+theorem fx_worker_and_bypass_guards_pinned : let srcF : AirFn := { name := "sumr", params := [0], blks := [
       { blkId := 0, params := [0], insts := [{ dst := 1, op := .checkTag 0 0 }, { dst := 2, op := .const64 0 },
           { dst := 3, op := .bin .leS 1 2 }], term := .br 3 1 2 [] [] },
       { blkId := 1, params := [], insts := [{ dst := 4, op := .const64 0 }], term := .ret [4] },
@@ -1112,9 +958,7 @@ set_option maxRecDepth 131072
 set_option maxHeartbeats 1600000
 
 private def mkChainedCalls (k : Nat) (initArg : VarId) : List AirInst :=
-  (List.range k).map fun i =>
-    { dst := 100 + i, op := .call "g" [if i == 0 then initArg else 99 + i] }
-
+  (List.range k).map fun i => { dst := 100 + i, op := .call "g" [if i == 0 then initArg else 99 + i] }
 theorem symTreeEqModBypass_linear_scaling_pinned :
     let srcM : AirMod := { funcs := [{ name := "sumr", params := [0], blks := [
       { blkId := 0, params := [0], insts := [{ dst := 1, op := .checkTag 0 0 }, { dst := 2, op := .const64 0 },
@@ -1141,8 +985,7 @@ theorem symTreeEqModBypass_linear_scaling_pinned :
       { blkId := 4, params := [], insts := [{ dst := 7, op := .call "sumr__fx" [6] },
           { dst := 8, op := .bin .add 0 7 }], term := .ret [8] }] }
     let wit : Stage1Witness := { fxWorkers := [{ workerName := "sumr__fx", ownerName := "sumr", fixParams := [0] }] }
-    checkStage1Mod srcM { funcs := [wrapOk, wrkOk] } wit = true :=
-  by decide
+    checkStage1Mod srcM { funcs := [wrapOk, wrkOk] } wit = true := by decide
 
 /-- Gap 3 (`h.check` subtags `i32-vec`=184 + `rt_b_i32_vec_len`):
     - Positive: `checkSubtag v 184` followed by `callRt "rt_b_i32_vec_len" [v]` lowers to a single
@@ -1168,8 +1011,7 @@ theorem gap3_checksubtag_positive_and_mutants :
       { blkId := 3, params := [], insts := [], term := .trap .tagFail }] }] }
     checkStage1Mod srcM (mkOpt 184 false) {} = true ∧
     checkStage1Mod srcM (mkOpt 136 false) {} = false ∧
-    checkStage1Mod srcM (mkOpt 184 true) {} = false :=
-  by decide
+    checkStage1Mod srcM (mkOpt 184 true) {} = false := by decide
 
 /-- Gap 4 (`l.clz`, `h.is`, and x86-64 sign-flag `sfSet`/`sfClr` for `cmovs`/`cmovns`/`js`/`jns`):
     - Exact `tvClz64` boundary values (`0 -> 64`, `1 -> 63`, `16 -> 59`, `-1 -> 0`, `INT64_MIN -> 0`).
@@ -1231,8 +1073,7 @@ theorem gap4_clz_is_signflag_positive_and_mutants :
     checkStage2Mod sgnOpt (mkSgnMir .sfSet 6 0) x64Abi {} = true ∧
     checkStage2Mod sgnOpt (mkSgnMir .sfClr 0 6) x64Abi {} = true ∧
     checkStage2Mod sgnOpt (mkSgnMir .sfClr 6 0) x64Abi {} = false ∧
-    checkStage2Mod cmpLtOpt cmpSfBadMir x64Abi {} = false :=
-  by decide
+    checkStage2Mod cmpLtOpt cmpSfBadMir x64Abi {} = false := by decide
 
 /-- Gap 5 (Multi-branch `cond` folding -> chained `l.select` + `l.shl` in Stage 1):
     - Positive: 4-branch `cond` (`x == 0 -> 10`, `x == 1 -> 20`, `x < 10 -> 50`, else `60`) folded to
@@ -1260,23 +1101,19 @@ theorem gap5_multibranch_cond_positive_and_mutants :
           { dst := 14, op := .const64 3 }, { dst := 15, op := .bin .shl 13 14 }], term := .ret [15] }] }] }
     checkStage1Mod srcM (mkOpt 0 8 50) {} = true ∧
     checkStage1Mod srcM (mkOpt 0 8 51) {} = false ∧
-    checkStage1Mod srcM (mkOpt 8 0 50) {} = false :=
-  by decide
-
+    checkStage1Mod srcM (mkOpt 8 0 50) {} = false := by decide
 private def mkIsSubtagChain : Nat → VarId → VarId → Nat → List AirInst
   | 0, _, _, _ => []
   | n + 1, nxt, acc, st =>
       { dst := nxt, op := .isSubtag 0 st } ::
       { dst := nxt + 1, op := .bin .add acc nxt } ::
       mkIsSubtagChain n (nxt + 2) (nxt + 1) st
-
 private def mkTvecLenChain : Nat → VarId → VarId → String → List AirInst
   | 0, _, _, _ => []
   | n + 1, nxt, acc, sym =>
       { dst := nxt, op := .callRt sym [0] } ::
       { dst := nxt + 1, op := .bin .add acc nxt } ::
       mkTvecLenChain n (nxt + 2) (nxt + 1) sym
-
 private def mkDistinctLoadChain : Nat → Nat → VarId → VarId → List AirInst
   | 0, _, _, _ => []
   | n + 1, off, nxt, acc =>
@@ -1295,8 +1132,7 @@ theorem r4_m2_isSubtag_tvecLen_linear_scaling :
     checkStage1Mod (mkIsMod 184) (mkIsMod 184) {} = true ∧
     checkStage1Mod (mkIsMod 184) (mkIsMod 136) {} = false ∧
     checkStage1Mod (mkLenMod "rt_b_i32_vec_len") (mkLenMod "rt_b_i32_vec_len") {} = true ∧
-    checkStage1Mod (mkLenMod "rt_b_i32_vec_len") (mkLenMod "rt_b_i64_vec_len") {} = false :=
-  by decide
+    checkStage1Mod (mkLenMod "rt_b_i32_vec_len") (mkLenMod "rt_b_i64_vec_len") {} = false := by decide
 
 /-- Round 4 MEDIUM-3 (`O(N log N)` `NatTrie` + deferred `substH`, zero `shiftDropTree`):
     1,024 distinct loads followed by 1 redundant repeat of load #0 in `tH` (eliminated in `tL`),
@@ -1313,22 +1149,16 @@ theorem r4_m3_redundant_load_1024_scaling :
         insts := baseInsts ++ [{ dst := 2051, op := .bin .add lastAcc reuseVar }],
         term := .ret [2051] }] }] }
     checkStage1Mod srcM (mkOpt 2) {} = true ∧
-    checkStage1Mod srcM (mkOpt 4) {} = false :=
-  by decide
-
+    checkStage1Mod srcM (mkOpt 4) {} = false := by decide
 private def mkBranchChainH : Nat → Nat → Int64 → Int64 → Int64 → SymTree
   | 0, _, _, _, defVal => .ret [.const defVal]
   | n + 1, i, k0, k1, defVal =>
       let ki := if i == 0 then k0 else if i == 1 then k1 else Int64.ofNat i
-      .branch (.bin .eq (.slot 0) (.const ki)) (.ret [.const (Int64.ofNat i)])
-        (mkBranchChainH n (i + 1) k0 k1 defVal)
-
+      .branch (.bin .eq (.slot 0) (.const ki)) (.ret [.const (Int64.ofNat i)]) (mkBranchChainH n (i + 1) k0 k1 defVal)
 private def mkSelectChainL : Nat → Nat → Int64 → SymExpr
   | 0, _, defVal => .const defVal
   | n + 1, i, defVal =>
-      .select (.bin .eq (.slot 0) (.const (Int64.ofNat i))) (.const (Int64.ofNat i))
-        (mkSelectChainL n (i + 1) defVal)
-
+      .select (.bin .eq (.slot 0) (.const (Int64.ofNat i))) (.const (Int64.ofNat i)) (mkSelectChainL n (i + 1) defVal)
 private def mkBranchSelectChain (n : Nat) (k0 k1 badLeaf : Int64) : SymTree × SymTree :=
   (mkBranchChainH n 0 k0 k1 (Int64.ofNat (n + 1)), .ret [mkSelectChainL n 0 badLeaf])
 
@@ -1357,16 +1187,14 @@ theorem r5_m1_i64Clz_linear_scaling :
     checkStage1Mod (mkClzMod "rt_b_i64_clz") (mkClzMod "rt_b_i64_clz") {} = true ∧
     checkStage1Mod (mkClzMod "rt_b_i64_clz") (mkClzMod "rt_b_len") {} = false ∧
     checkStage1Mod outerSrc (mkOuterOpt 3) {} = true ∧
-    checkStage1Mod outerSrc (mkOuterOpt 2) {} = false :=
-  by decide
+    checkStage1Mod outerSrc (mkOuterOpt 2) {} = false := by decide
 
 /-- Round 5 MEDIUM-2 (`O(n)` branch-vs-nested-select chain via `peelSelectTop` + one-time `leafDef` caching):
     - 1,024-branch `cond` tree vs 1,024-deep nested `.select` leaf passes in linear time.
     - Negative mutant 1: corrupting the 1,024th fallback leaf (`1025 -> 1026`) is rejected.
     - Negative mutant 2: swapping conditions `0` and `1` is rejected.
     - Reordered conditions (`branch c1 (branch c0 ...)`) vs `select c0 (select c1 ...)` accepted, wrong arm rejected. -/
-theorem r5_m2_branch_vs_select_1024_scaling :
-    let (hPos, lPos) := mkBranchSelectChain 1024 0 1 1025
+theorem r5_m2_branch_vs_select_1024_scaling : let (hPos, lPos) := mkBranchSelectChain 1024 0 1 1025
     let (_, lBadLeaf) := mkBranchSelectChain 1024 0 1 1026
     let (hSwap, _) := mkBranchSelectChain 128 1 0 129
     let (_, lNorm128) := mkBranchSelectChain 128 0 1 129
@@ -1382,8 +1210,7 @@ theorem r5_m2_branch_vs_select_1024_scaling :
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hPos lBadLeaf = false ∧
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hSwap lNorm128 = false ∧
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hReord (lReord 30) = true ∧
-    symTreeEqModBypass emptyMod emptyFns 1 0 [] hReord (lReord 31) = false :=
-  by decide
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hReord (lReord 31) = false := by decide
 
 /-- Build a 256-branch reordered tree where an unmatched outer `.select cu L R` wraps two `n`-branch
     `.select` chains (`L` and `R`) while `tH` tests `c_0..c_{n-1}` first and `cu` at every leaf. -/
@@ -1392,14 +1219,12 @@ private def mkOuterReordChain (n : Nat) (badTail : Bool) : SymTree × SymTree :=
   let rec goH : Nat → SymTree
     | 0 => .branch cu (.ret [.const 9000]) (.ret [.const 9001])
     | k + 1 =>
-      let idx := n - (k + 1)
-      let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt idx))
+      let idx := n - (k + 1); let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt idx))
       .branch ci (.branch cu (.ret [.const (Int64.ofInt idx)]) (.ret [.const (Int64.ofInt (idx + 1000))])) (goH k)
   let rec goL (off : Int) (tail : Int) : Nat → SymExpr
     | 0 => .const (Int64.ofInt tail)
     | k + 1 =>
-      let idx := n - (k + 1)
-      let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt idx))
+      let idx := n - (k + 1); let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt idx))
       .select ci (.const (Int64.ofInt (idx + off))) (goL off tail k)
   (goH n, .ret [.select cu (goL 0 9000 n) (goL 1000 (if badTail then 9002 else 9001) n)])
 
@@ -1408,21 +1233,18 @@ private def mkRevConjChain (n : Nat) (badLeaf : Bool) (flipLast : Bool) : SymTre
   let rec goH : Nat → SymTree
     | 0 => .ret [.const 42]
     | k + 1 =>
-      let idx := n - (k + 1)
-      let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt idx))
+      let idx := n - (k + 1); let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt idx))
       .branch ci (goH k) (.ret [.const 0])
   let rec goL : Nat → SymExpr
     | 0 => .const (if badLeaf then 43 else 42)
     | k + 1 =>
       let ci := SymExpr.bin .eq (.slot 0) (.const (Int64.ofInt k))
-      if flipLast && k == 0 then .select ci (.const 0) (goL k)
-      else .select ci (goL k) (.const 0)
+      if flipLast && k == 0 then .select ci (.const 0) (goL k) else .select ci (goL k) (.const 0)
   (goH n, .ret [goL n])
 
 /-- Helper for Round 7 MEDIUM-1: shared outer condition `c_s` above an `n`-branch reversed conjunction chain. -/
 private def mkSharedPrefixRevChain (n : Nat) (corruptLeaf : Bool) (outerDef : Int64) : SymTree × SymTree :=
-  let (hInner, lInner) := mkRevConjChain n corruptLeaf false
-  let cs : SymExpr := .bin .eq (.slot 1) (.const 777)
+  let (hInner, lInner) := mkRevConjChain n corruptLeaf false; let cs : SymExpr := .bin .eq (.slot 1) (.const 777)
   let lExpr : SymExpr := match lInner with | .ret [e] => e | _ => .const 0
   (.branch cs hInner (.ret [.const outerDef]), .ret [.select cs lExpr (.const outerDef)])
 
@@ -1440,10 +1262,8 @@ private def mkZextWrappedOuterChain (n : Nat) (diffFinal corruptLast : Bool) : S
   let rec goL : Nat → Nat → SymExpr
     | 0, off => leaf (if corruptLast then off + 999 else off)
     | k + 1, off =>
-        let c : SymExpr := .bin .eq (.slot 0) (.const (Int64.ofNat (k + 1)))
-        .select c (leaf (k * 3 + 1)) (goL k off)
-  let lA := SymExpr.un .zext32 (goL n 0)
-  let lB := SymExpr.un .zext32 (goL n (if diffFinal then 10000 else 0))
+        let c : SymExpr := .bin .eq (.slot 0) (.const (Int64.ofNat (k + 1))); .select c (leaf (k * 3 + 1)) (goL k off)
+  let lA := SymExpr.un .zext32 (goL n 0); let lB := SymExpr.un .zext32 (goL n (if diffFinal then 10000 else 0))
   (goH n, .ret [.select cu lA lB])
 
 /-- Round 6 MEDIUM-1 (`O(n)` / `O(n log n)` reordered branch-vs-select chains):
@@ -1451,8 +1271,7 @@ private def mkZextWrappedOuterChain (n : Nat) (diffFinal corruptLast : Bool) : S
       + O(1) `normSelectPeel` (and rejects corrupted 256th leaf).
     - 256-branch completely reversed conjunction chain (`c_0..c_255` vs `c_255..c_0`) passes via `checkFlatCondChain`
       (and rejects corrupted body leaf AND flipped condition polarity). -/
-theorem r6_m1_reordered_branch_vs_select_256_scaling :
-    let (hOut, lOutPos) := mkOuterReordChain 256 false
+theorem r6_m1_reordered_branch_vs_select_256_scaling : let (hOut, lOutPos) := mkOuterReordChain 256 false
     let (_, lOutBad) := mkOuterReordChain 256 true
     let (hRev, lRevPos) := mkRevConjChain 256 false false
     let (_, lRevBadLeaf) := mkRevConjChain 256 true false
@@ -1463,35 +1282,30 @@ theorem r6_m1_reordered_branch_vs_select_256_scaling :
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hOut lOutBad = false ∧
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevPos = true ∧
     symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevBadLeaf = false ∧
-    symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevFlip = false :=
-  by decide
+    symTreeEqModBypass emptyMod emptyFns 1 0 [] hRev lRevFlip = false := by decide
 
 /-- Round 7 MEDIUM-1: shared outer prefix condition(s) above a 128-branch completely reversed conjunction chain
     peel in O(1) and trigger one-shot O(n log n) `checkFlatCondChain` at first divergence (same or distinct outer default,
     and corrupted leaf rejects in O(n log n)). -/
-theorem r7_m1_shared_prefix_reversed_chain_128_scaling :
-    let (hPos, lPos) := mkSharedPrefixRevChain 128 false 0
+theorem r7_m1_shared_prefix_reversed_chain_128_scaling : let (hPos, lPos) := mkSharedPrefixRevChain 128 false 0
     let (_, lBad) := mkSharedPrefixRevChain 128 true 0
     let (hDiff, lDiff) := mkSharedPrefixRevChain 128 false 999
     let emptyMod : AirMod := { funcs := [] }
     let emptyFns := buildAirFnMap []
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hPos lPos = true ∧
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hPos lBad = false ∧
-    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiff = true :=
-  by decide
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiff = true := by decide
 
 /-- Round 7 MEDIUM-2: `.un .zext32`-wrapped `.select` arms under an unmatched outer `.select cu`
     peel in strict O(n) via `isSmallExpr 4`-guarded `normSelectPeel` (same-arm, distinct-final-leaf, and corrupted-leaf mutant). -/
-theorem r7_m2_zext_wrapped_outer_select_128_scaling :
-    let (hSame, lSamePos) := mkZextWrappedOuterChain 128 false false
+theorem r7_m2_zext_wrapped_outer_select_128_scaling : let (hSame, lSamePos) := mkZextWrappedOuterChain 128 false false
     let (_, lSameBad) := mkZextWrappedOuterChain 128 false true
     let (hDiff, lDiffPos) := mkZextWrappedOuterChain 128 true false
     let emptyMod : AirMod := { funcs := [] }
     let emptyFns := buildAirFnMap []
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hSame lSamePos = true ∧
     symTreeEqModBypass emptyMod emptyFns 2 0 [] hSame lSameBad = false ∧
-    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiffPos = true :=
-  by decide
+    symTreeEqModBypass emptyMod emptyFns 2 0 [] hDiff lDiffPos = true := by decide
 
 end
 

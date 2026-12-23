@@ -67,110 +67,80 @@ def WasmRefinesAirH (srcMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifes
            WasmInlinedBehavAt ast bt len innerInsts body.localTypes.length kl? initKl args tgtObs m.stubRoles g.gShSp →
            ∃ srcObs, AirBehavAt ast srcMod ce.2.2 args srcObs ∧ ObsRefines tgtObs srcObs))
 
+/-- A diverging run transports back along `done`-equivalent fuel-indexed evaluators. -/
+private theorem diverge_of_done_iff {E1 E2 : Nat -> EvalRes}
+    (heq : forall o, (exists f, E1 f = .done o) <-> exists f, E2 f = .done o) (h : forall f, E2 f = .timeout) :
+    forall f, E1 f = .timeout := by
+  intro f1; cases hr : E1 f1 with
+  | timeout => rfl
+  | done o => cases (heq o).mp (Exists.intro f1 hr) with | intro f2 hf2 => cases hf2.symm.trans (h f2)
+
+/-- Every target observation other than `.fin .ub` refines itself. -/
+private theorem obsRefines_self (obs : ExtObs) (h : Ne obs (.fin .ub)) : ObsRefines obs obs := by
+  cases obs with
+  | diverge => trivial
+  | fin o => cases o with
+    | ub => exact absurd rfl h
+    | ret _ _ => exact And.intro rfl rfl
+    | trap _ _ => exact And.intro rfl rfl
+
+/-- A source run that is not `ub` names an existing function. -/
+private theorem findFn_of_not_ub {ast : AirState} {mod : AirMod} {fn : String} {args : List Int64}
+    (h : Not (AirBehavAt ast mod fn args (.fin .ub))) : exists f, findFn? mod fn = some f := by
+  cases hf : findFn? mod fn with
+  | some f => exact Exists.intro f rfl
+  | none => exact absurd (Exists.intro 0 (by simp [evalAirFn, hf])) h
+
 /-- End-to-End Native Translation Validation Theorem (`Source AIR-H -> Opt AIR-L -> Physical MIR`). -/
-theorem source_to_mir_sound
-    (srcMod optMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
-    (w1 : Stage1Witness) (w2 : Stage2Witness)
-    (h1 : checkStage1Mod srcMod optMod w1 = true)
-    (h2 : checkStage2Mod optMod mirMod abi w2 = true) :
-    RefinesModH2Mir srcMod mirMod abi := by
+theorem source_to_mir_sound (srcMod optMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
+    (w1 : Stage1Witness) (w2 : Stage2Witness) (h1 : checkStage1Mod srcMod optMod w1 = true)
+    (h2 : checkStage2Mod optMod mirMod abi w2 = true) : RefinesModH2Mir srcMod mirMod abi := by
   intro ast fnName args tgtObs hsrc hNotUb hTgt
-  have heq : ∀ o, (∃ f1, evalAirFn srcMod fnName args ast f1 = .done o) ↔
-                  (∃ f2, evalMirFnSt abi mirMod fnName args ast f2 = .done o) := fun o =>
+  have heq : forall o, (exists f1, evalAirFn srcMod fnName args ast f1 = .done o) <->
+      (exists f2, evalMirFnSt abi mirMod fnName args ast f2 = .done o) := fun o =>
     (checkStage1Mod_eval_eq srcMod optMod w1 h1 fnName args ast o hsrc).trans
-    (checkStage2Mod_eval_eq optMod mirMod abi w2 h2 fnName args ast o)
-  refine ⟨tgtObs, ?_, ?_⟩
-  · cases tgtObs with
+      (checkStage2Mod_eval_eq optMod mirMod abi w2 h2 fnName args ast o)
+  refine Exists.intro tgtObs (And.intro ?_ (obsRefines_self tgtObs fun hu => ?_))
+  . cases tgtObs with
     | fin o => exact (heq o).mpr hTgt
-    | diverge =>
-        intro f1
-        cases hr : evalAirFn srcMod fnName args ast f1 with
-        | timeout => rfl
-        | done o =>
-            obtain ⟨f2, hf2⟩ := (heq o).mp ⟨f1, hr⟩
-            have := hTgt f2; rw [hf2] at this; contradiction
-  · cases tgtObs with
-    | diverge => trivial
-    | fin o =>
-        cases o with
-        | ub => exact absurd ((heq .ub).mpr hTgt) hNotUb
-        | ret _ _ => exact ⟨rfl, rfl⟩
-        | trap _ _ => exact ⟨rfl, rfl⟩
+    | diverge => exact diverge_of_done_iff heq hTgt
+  subst hu; exact hNotUb ((heq .ub).mpr hTgt)
 
 /-- Unconditional End-to-End Wasm32 Translation Validation Theorem (`Source AIR-H -> Opt AIR-L -> Wasm32 Binary`,
     ZERO `WasmRuntimeSpec` premise!). -/
-theorem source_to_wasm_sound
-    (srcMod optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest) (g : GlobalRoleMap)
-    (w1 : Stage1Witness) (w3 : Stage3Witness)
-    (hValid : validateWasmModuleFull bt len = true)
-    (h1 : checkStage1Mod srcMod optMod w1 = true)
-    (h3 : checkWasmMod optMod bt len m g w3 = true) :
+theorem source_to_wasm_sound (srcMod optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest) (g : GlobalRoleMap)
+    (w1 : Stage1Witness) (w3 : Stage3Witness) (hValid : validateWasmModuleFull bt len = true)
+    (h1 : checkStage1Mod srcMod optMod w1 = true) (h3 : checkWasmMod optMod bt len m g w3 = true) :
     WasmRefinesAirH srcMod bt len m g := by
   have hCert3 := checkWasmMod_sound optMod bt len m g w3 hValid h3
   obtain ⟨hVal, idx, hDec, hLay, hExp, hAllUsr, hGlob, hStat, hStubs, hUserL, hWrapL⟩ := hCert3
-  have liftRef : ∀ fnName fidx ast args tgtObs,
-      (¬ AirBehavAt ast optMod fnName args (.fin .ub) →
-        WasmBehavAt ast bt len fidx args tgtObs m.stubRoles g.gShSp →
-        ∃ midObs, AirBehavAt ast optMod fnName args midObs ∧ ObsRefines tgtObs midObs) →
-      ¬ AirBehavAt ast srcMod fnName args (.fin .ub) →
-      WasmBehavAt ast bt len fidx args tgtObs m.stubRoles g.gShSp →
-      ∃ srcObs, AirBehavAt ast srcMod fnName args srcObs ∧ ObsRefines tgtObs srcObs := by
-    intro fnName fidx ast args tgtObs hL hNotUbH hTgt
-    have hsrc : ∃ f, findFn? srcMod fnName = some f := by
-      cases hf : findFn? srcMod fnName with
-      | some f => exact ⟨f, rfl⟩
-      | none => exact absurd ⟨0, by simp [evalAirFn, hf]⟩ hNotUbH
-    have heq1 : ∀ o, (∃ f1, evalAirFn srcMod fnName args ast f1 = .done o) ↔
-                     (∃ f2, evalAirFn optMod fnName args ast f2 = .done o) := fun o =>
-      checkStage1Mod_eval_eq srcMod optMod w1 h1 fnName args ast o hsrc
-    have hNotUbL : ¬ AirBehavAt ast optMod fnName args (.fin .ub) := fun hub => hNotUbH ((heq1 .ub).mpr hub)
-    obtain ⟨midObs, hMid, hObs⟩ := hL hNotUbL hTgt
-    refine ⟨midObs, ?_, hObs⟩
+  have liftRef : forall fnName ast args (tgtObs : ExtObs), Not (AirBehavAt ast srcMod fnName args (.fin .ub)) ->
+      (Not (AirBehavAt ast optMod fnName args (.fin .ub)) ->
+        exists midObs, AirBehavAt ast optMod fnName args midObs /\ ObsRefines tgtObs midObs) ->
+      exists srcObs, AirBehavAt ast srcMod fnName args srcObs /\ ObsRefines tgtObs srcObs := by
+    intro fnName ast args tgtObs hNotUbH hL
+    have heq1 := fun o => checkStage1Mod_eval_eq srcMod optMod w1 h1 fnName args ast o (findFn_of_not_ub hNotUbH)
+    cases hL (fun hub => hNotUbH ((heq1 .ub).mpr hub)) with | intro midObs hm => ?_
+    refine Exists.intro midObs (And.intro ?_ hm.2)
     cases midObs with
-    | fin o => exact (heq1 o).mpr hMid
-    | diverge =>
-        intro f1
-        cases hr : evalAirFn srcMod fnName args ast f1 with
-        | timeout => rfl
-        | done o =>
-            obtain ⟨f2, hf2⟩ := (heq1 o).mp ⟨f1, hr⟩
-            have := hMid f2; rw [hf2] at this; contradiction
+    | fin o => exact (heq1 o).mpr hm.1
+    | diverge => exact diverge_of_done_iff heq1 hm.1
   refine ⟨hVal, idx, hDec, hLay, hExp, hAllUsr, hGlob, hStat, hStubs, ?_, ?_⟩
-  · intro fnName userIdx hmem ast args tgtObs hNotUbH hTgt
-    exact liftRef fnName userIdx ast args tgtObs (hUserL fnName userIdx hmem ast args tgtObs) hNotUbH hTgt
-  · intro ce hce
+  . intro fnName userIdx hmem ast args tgtObs hNotUbH hTgt
+    exact liftRef fnName ast args tgtObs hNotUbH fun h => hUserL fnName userIdx hmem ast args tgtObs h hTgt
+  . intro ce hce
     rcases hWrapL ce hce with ⟨hW, userIdx, hmu, hRef⟩ | ⟨body, kl?, innerInsts, ar, hbod, hStr, hPure, hInlRef⟩
-    · exact Or.inl ⟨hW, userIdx, hmu, fun ast args tgtObs hNotUbH hTgt =>
-        liftRef ce.2.2 userIdx ast args tgtObs (hRef ast args tgtObs) hNotUbH hTgt⟩
+    . exact Or.inl (And.intro hW (Exists.intro userIdx (And.intro hmu fun ast args tgtObs hNotUbH hTgt =>
+        liftRef ce.2.2 ast args tgtObs hNotUbH fun h => hRef ast args tgtObs h hTgt)))
     · refine Or.inr ⟨body, kl?, innerInsts, ar, hbod, hStr, hPure, ?_⟩
       intro ast args initKl tgtObs hAr hLow3 hNotUbH hTgt
-      have hsrc : ∃ f, findFn? srcMod ce.2.2 = some f := by
-        cases hf : findFn? srcMod ce.2.2 with
-        | some f => exact ⟨f, rfl⟩
-        | none => exact absurd ⟨0, by simp [evalAirFn, hf]⟩ hNotUbH
-      have heq1 : ∀ o, (∃ f1, evalAirFn srcMod ce.2.2 args ast f1 = .done o) ↔
-                       (∃ f2, evalAirFn optMod ce.2.2 args ast f2 = .done o) := fun o =>
-        checkStage1Mod_eval_eq srcMod optMod w1 h1 ce.2.2 args ast o hsrc
-      have hNotUbL : ¬ AirBehavAt ast optMod ce.2.2 args (.fin .ub) := fun hub => hNotUbH ((heq1 .ub).mpr hub)
-      obtain ⟨midObs, hMid, hObs⟩ := hInlRef ast args initKl tgtObs hAr hLow3 hNotUbL hTgt
-      refine ⟨midObs, ?_, hObs⟩
-      cases midObs with
-      | fin o => exact (heq1 o).mpr hMid
-      | diverge =>
-          intro f1
-          cases hr : evalAirFn srcMod ce.2.2 args ast f1 with
-          | timeout => rfl
-          | done o =>
-              obtain ⟨f2, hf2⟩ := (heq1 o).mp ⟨f1, hr⟩
-              have := hMid f2; rw [hf2] at this; contradiction
+      exact liftRef ce.2.2 ast args tgtObs hNotUbH fun h => hInlRef ast args initKl tgtObs hAr hLow3 h hTgt
 
 /-- Per-export end-to-end corollary directly invoked by per-compile Wasm32 certificates (ZERO `WasmRuntimeSpec`!). -/
 theorem source_to_wasm_export_refines
     (srcMod optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest) (g : GlobalRoleMap)
-    (w1 : Stage1Witness) (w3 : Stage3Witness)
-    (hValid : validateWasmModuleFull bt len = true)
-    (h1 : checkStage1Mod srcMod optMod w1 = true)
-    (h3 : checkWasmMod optMod bt len m g w3 = true)
+    (w1 : Stage1Witness) (w3 : Stage3Witness) (hValid : validateWasmModuleFull bt len = true)
+    (h1 : checkStage1Mod srcMod optMod w1 = true) (h3 : checkWasmMod optMod bt len m g w3 = true)
     (ce : String × Nat × String) (hce : ce ∈ m.certifiedExports) :
     ∃ idx,
       decodeWasmModuleOnce bt len = some idx ∧
@@ -205,8 +175,7 @@ theorem source_to_wasm_export_refines
     - Trust boundary: machine-code correspondence between `mirMod` and `spec.expectedTextBT`/`.data`/`.rodata`/
       export stubs is independently verified by the TCB binary binder (`tv_elf_obj_bind.aln` + `tv_elf_obj_arch.aln`
       + GNU binutils / AArch64 word verifier) prior to constructing `spec`. -/
-def MirRefinesAirH_ElfCommitted
-    (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
+def MirRefinesAirH_ElfCommitted (srcMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
     (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) : Prop :=
   checkElf64ObjBind srcMod mirMod abi bt len spec = true ∧
   (∃ dec, decodeElf64RelObj bt len = some dec ∧ dec.eMachine = spec.eMachine) ∧
@@ -223,7 +192,6 @@ def MirRefinesAirH_ElfCommitted
       ¬ AirBehavAt ast srcMod ce.airFn args (.fin .ub) →
       MirBehavAt ast abi mirMod ce.airFn args tgtObs →
       ∃ srcObs, AirBehavAt ast srcMod ce.airFn args srcObs ∧ ObsRefines tgtObs srcObs))
-
 private theorem checkModMirRefinesFast_findMir_imp_findAir
     (optMod : AirMod) (abi : TargetAbi) (fnMapL : TvStrMap AirFn) (witMap : TvStrMap Stage2FnWitness)
     (fsL : List AirFn) (fsM : List MirFn) (nm : String)
@@ -241,25 +209,20 @@ private theorem checkModMirRefinesFast_findMir_imp_findAir
       | cons fM rM =>
           simp only [checkModMirRefinesFast, Bool.and_eq_true] at h
           have hnm : fL.name = fM.name := by
-            have hf := h.1
-            simp only [checkMirFnRefinesFast, Bool.and_eq_true, beq_iff_eq] at hf
+            have hf := h.1; simp only [checkMirFnRefinesFast, Bool.and_eq_true, beq_iff_eq] at hf
             exact hf.1.1.1.1.1.1.1
           intro ⟨g, hg⟩
-          simp only [List.find?_cons] at hg ⊢
-          cases heq : (fM.name == nm) with
+          simp only [List.find?_cons] at hg |-; cases heq : (fM.name == nm) with
           | true =>
               have heqL : (fL.name == nm) = true := by rw [hnm]; exact heq
               exact ⟨fL, by simp [heqL]⟩
           | false =>
-              simp only [heq] at hg
-              have heqL : (fL.name == nm) = false := by rw [hnm]; exact heq
+              simp only [heq] at hg; have heqL : (fL.name == nm) = false := by rw [hnm]; exact heq
               simp only [heqL]
               exact ih rM h.2 ⟨g, hg⟩
-
 private theorem checkStage2Mod_findMir_imp_findAir
     (optMod : AirMod) (mirMod : MirMod) (abi : TargetAbi) (w2 : Stage2Witness) (nm : String)
-    (h2 : checkStage2Mod optMod mirMod abi w2 = true)
-    (hM : ∃ fM, findMirFn? mirMod nm = some fM) :
+    (h2 : checkStage2Mod optMod mirMod abi w2 = true) (hM : exists fM, findMirFn? mirMod nm = some fM) :
     ∃ fL, findFn? optMod nm = some fL := by
   simp only [checkStage2Mod, Bool.and_eq_true] at h2
   exact checkModMirRefinesFast_findMir_imp_findAir optMod abi _ _ optMod.funcs mirMod.funcs nm h2.2 hM
@@ -267,43 +230,26 @@ private theorem checkStage2Mod_findMir_imp_findAir
 /-- Composed ELF64 `.o` Translation Validation Theorem:
     proves Source AIR-H -> Shaken AIR-L -> Physical MIR semantic refinement together with
     strict ELF64 `ET_REL` structural and byte-level commitment (`checkElf64ObjBind`). -/
-theorem source_to_mir_elf_committed_sound
-    (srcMod optMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
-    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec)
-    (w1 : Stage1Witness) (w2 : Stage2Witness)
-    (h1 : checkStage1ModSubset srcMod optMod w1 = true)
-    (h2 : checkStage2Mod optMod mirMod abi w2 = true)
+theorem source_to_mir_elf_committed_sound (srcMod optMod : AirMod) (mirMod : MirMod) (abi : TargetAbi)
+    (bt : ByteTree) (len : Nat) (spec : Elf64ObjSpec) (w1 : Stage1Witness) (w2 : Stage2Witness)
+    (h1 : checkStage1ModSubset srcMod optMod w1 = true) (h2 : checkStage2Mod optMod mirMod abi w2 = true)
     (hObj : checkElf64ObjBind srcMod mirMod abi bt len spec = true) :
     MirRefinesAirH_ElfCommitted srcMod mirMod abi bt len spec := by
-  have hRefFn : ∀ ast fnName args tgtObs,
-      (∃ fH, findFn? srcMod fnName = some fH) →
-      (∃ fM, findMirFn? mirMod fnName = some fM) →
-      ¬ AirBehavAt ast srcMod fnName args (.fin .ub) →
-      MirBehavAt ast abi mirMod fnName args tgtObs →
-      ∃ srcObs, AirBehavAt ast srcMod fnName args srcObs ∧ ObsRefines tgtObs srcObs := by
+  have hRefFn : forall ast fnName args tgtObs, (exists fH, findFn? srcMod fnName = some fH) ->
+      (exists fM, findMirFn? mirMod fnName = some fM) -> Not (AirBehavAt ast srcMod fnName args (.fin .ub)) ->
+      MirBehavAt ast abi mirMod fnName args tgtObs ->
+      exists srcObs, AirBehavAt ast srcMod fnName args srcObs /\ ObsRefines tgtObs srcObs := by
     intro ast fnName args tgtObs hsrc hmir hNotUb hTgt
     have hopt := checkStage2Mod_findMir_imp_findAir optMod mirMod abi w2 fnName h2 hmir
-    have heq : ∀ o, (∃ f1, evalAirFn srcMod fnName args ast f1 = .done o) ↔
-                    (∃ f2, evalMirFnSt abi mirMod fnName args ast f2 = .done o) := fun o =>
+    have heq : forall o, (exists f1, evalAirFn srcMod fnName args ast f1 = .done o) <->
+        (exists f2, evalMirFnSt abi mirMod fnName args ast f2 = .done o) := fun o =>
       (checkStage1ModSubset_eval_eq srcMod optMod w1 h1 fnName args ast o hsrc hopt).trans
-      (checkStage2Mod_eval_eq optMod mirMod abi w2 h2 fnName args ast o)
-    refine ⟨tgtObs, ?_, ?_⟩
-    · cases tgtObs with
+        (checkStage2Mod_eval_eq optMod mirMod abi w2 h2 fnName args ast o)
+    refine Exists.intro tgtObs (And.intro ?_ (obsRefines_self tgtObs fun hu => ?_))
+    . cases tgtObs with
       | fin o => exact (heq o).mpr hTgt
-      | diverge =>
-          intro f1
-          cases hr : evalAirFn srcMod fnName args ast f1 with
-          | timeout => rfl
-          | done o =>
-              obtain ⟨f2, hf2⟩ := (heq o).mp ⟨f1, hr⟩
-              have := hTgt f2; rw [hf2] at this; contradiction
-    · cases tgtObs with
-      | diverge => trivial
-      | fin o =>
-          cases o with
-          | ub => exact absurd ((heq .ub).mpr hTgt) hNotUb
-          | ret _ _ => exact ⟨rfl, rfl⟩
-          | trap _ _ => exact ⟨rfl, rfl⟩
+      | diverge => exact diverge_of_done_iff heq hTgt
+    subst hu; exact hNotUb ((heq .ub).mpr hTgt)
   refine ⟨hObj, checkElf64ObjBind_decoded srcMod mirMod abi bt len spec hObj, hRefFn, ?_⟩
   intro ce hce
   obtain ⟨hsrc, hmir⟩ := checkElf64ObjBind_export_in_mods srcMod mirMod abi bt len spec hObj ce hce
