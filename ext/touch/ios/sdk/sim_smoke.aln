@@ -79,6 +79,7 @@
          (uikit-leaf-o (cat (Tools-out ctx) "/am_uikit_leaf_s_" tag ".o"))
          (core-leaf-o (cat (Tools-out ctx) "/am_core_leaf_s_" tag ".o"))
          (aot-leaf-o (cat (Tools-out ctx) "/am_core_aot_leaf_s_" tag ".o"))
+         (anim-leaf-o (cat (Tools-out ctx) "/am_anim_leaf_s_" tag ".o"))
          (rl-leaf-o (cat (Tools-out ctx) "/am_core_reload_leaf_s_" tag ".o"))
          (rec-o (cat (Tools-out ctx) "/am_ios_reconciler_" tag ".o"))
          (comb-o (cat (Tools-out ctx) "/am_ios_reconciler_combined_" tag ".o"))
@@ -96,6 +97,10 @@
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                              "-O2" "--verify-ir" "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-leaf-o))))
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                             "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln"
+                             "--out-obj" anim-leaf-o))))
          (_ (if release nil
               (checked (timed-command (Tools-timeout-bin ctx) "60"
                          (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
@@ -115,7 +120,7 @@
                             "ext/touch/core/am_reconcile.c")
                       (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o))
                       (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
-                            core-leaf-o aot-leaf-o comb-o uikit-leaf-o "ext/touch/ios/AMUIKitHost.m"
+                            core-leaf-o aot-leaf-o anim-leaf-o comb-o uikit-leaf-o "ext/touch/ios/AMUIKitHost.m"
                             "ext/touch/ios/sdk/main.m"))))
     (checked (timed-command (Tools-timeout-bin ctx) "180"
       (append (compiler-env ctx)
