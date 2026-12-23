@@ -1330,6 +1330,37 @@
                (str (list jt-neg mv-neg mv8-neg unw-neg trp-pos w127-pos w128-neg and-ok bt-pos bt-neg
                           bt-tf-neg bt-ex-neg nc-tf-neg nc-190-neg gcd-rax-ok xor0-ok enc-ok)))))))
 
+;; In-place scans have no separate clear to protect them from an unsafe retarget.
+;; Exercise adjacent, nonadjacent and read-modify-write copy folds with the same inputs.
+(def- xa-be-x64-bitscan-copy-ok-p (op partial)
+  (let* ((scan (list op 7 7)) (to-ax (list op 0 7))
+         (copy (list scan '(1 11 7) '(33 11 63) '(23 0 11) '(21)))
+         (gap (list scan '(11 1 8) '(1 0 7) '(23 0 1) '(21)))
+         (rmw (list scan '(33 7 63) '(1 0 7) '(21))))
+    (and (fx= (xa-be-x64-lv-prod-dst scan) (if partial -1 7))
+         (equal (xa-be-x64-liveness-opt copy)
+           (if partial copy (list (list op 11 7) '(33 11 63) '(23 0 11) '(21))))
+         (equal (xa-be-x64-liveness-opt gap)
+           (if partial gap (list to-ax '(11 1 8) '(23 0 1) '(21))))
+         (equal (xa-be-x64-liveness-opt rmw)
+           (if partial rmw (list to-ax '(33 0 63) '(21)))))))
+
+;; A taken nonzero edge uses a different rewrite from the fall-through case.
+(def- xa-be-x64-bitscan-taken-ok-p (op src)
+  (let* ((head (list (list 28 src src) '(5 "ne" 31) '(4 0 64) '(21) '(0 31)))
+         (scan (list op 7 src)) (tail (list scan '(1 0 7) '(21)))
+         (guard (list '(4 11 64) scan '(76 "e" 7 11) '(1 0 7) '(21))))
+    (equal (xa-be-x64-liveness-opt (append head guard))
+      (append head (if (fx= src 7) tail (cons '(163 7 7) tail))))))
+
+;; Keep full-write popcnt and tzcnt eligible for all three folds.
+(def xa-be-x64-bitscan-copy-selftest ()
+  (if (and (xa-be-x64-bitscan-copy-ok-p 78 t) (xa-be-x64-bitscan-copy-ok-p 139 t)
+           (xa-be-x64-bitscan-copy-ok-p 69 nil) (xa-be-x64-bitscan-copy-ok-p 189 nil)
+           (xa-be-x64-bitscan-taken-ok-p 78 6) (xa-be-x64-bitscan-taken-ok-p 78 7)
+           (xa-be-x64-bitscan-taken-ok-p 139 6) (xa-be-x64-bitscan-taken-ok-p 139 7))
+    t (error "x64 selftest: bit scan copy fold or taken guard regression")))
+
 ;; Comprehensive built-in self-test covering runtime ABIs, full/fast RA codegen, SIMD/FP/atomics,
 ;; arenas/catches, privileged ops, SIB addressing, branch fusion, jump tables, and frameless retry.
 ;; Main entry point of x86-64 backend selftest: parses an AIR-L test module and cascades check batches.
@@ -1347,6 +1378,7 @@
          (_nz-clz-check (xa-be-x64-nz-clz-selftest))
          (_vsib-sc-check (xa-be-x64-vsib-scalar-selftest))
          (_lea11-inv-check (xa-be-x64-lea11-inv-selftest))
+         (_bs-copy (xa-be-x64-bitscan-copy-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
          (_mmio-check (xa-be-x64-mmio-selftest))
          (_crf-demote-check (xa-be-x64-crf-demote-selftest))
