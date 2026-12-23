@@ -87,19 +87,20 @@
       (t i)))
 
   ;; Sequential 1-branch 4x run-skipping MTF + RUNA/RUNB over packed sa[i] = (bwt_byte << 20) | j (orig pre-stored at sa[dlen]).
+  ;; Zero store-forwarding stall on run==0 and disjoint-AVX2 512-byte mtf scratch for rank >= 4!
   (def- mtf-from-packed-sa ((sa &i32-vec) (i i64) (dlen i64) (q i64) (run i64)
                             (eob i64) (mtf !u8-vec) (syms !i32-vec)) -> !i32-vec
     (if (fx= i dlen)
-      (let* (((s1 !i32-vec) (if (fx= run 0) (i32-vec-set syms 0 q) (run-symbols syms q run)))
-             (j (i32-vec-ref s1 0)))
+      (let* (((s1 !i32-vec) (if (fx= run 0) syms (run-symbols syms q run)))
+             (j (if (fx= run 0) q (i32-vec-ref s1 0))))
         (i32-vec-set (i32-vec-set (i32-vec-set s1 j eob) 0 j) (fx+ dlen 2) (i32-vec-ref sa dlen)))
       (let* ((v0 (i32-vec-ref sa i)) (b (fxshr v0 20))
              (w4 (u8-vec-u32-at mtf 0)) (f0 (fxand w4 255)))
         (if (fx= b f0)
           (let ((ni (skip-run-sa sa (fx+ i 1) dlen (fxshl f0 20))))
             (mtf-from-packed-sa sa ni dlen q (fx+ run (fx- ni i)) eob mtf syms))
-          (let* (((s1 !i32-vec) (if (fx= run 0) (i32-vec-set syms 0 q) (run-symbols syms q run)))
-                 (j (i32-vec-ref s1 0))
+          (let* (((s1 !i32-vec) (if (fx= run 0) syms (run-symbols syms q run)))
+                 (j (if (fx= run 0) q (i32-vec-ref s1 0)))
                  (m1 (fxand (fxshr w4 8) 255))
                  (m2 (fxand (fxshr w4 16) 255))
                  (m3 (fxshr w4 24)))
@@ -118,7 +119,13 @@
                                    (i32-vec-set s1 j 4)))
               (t
                (let* ((rank (u8-vec-find mtf b 4))
-                      ((mf !u8-vec) (u8-vec-set (u8-vec-copy mtf 1 mtf 0 rank) 0 b)))
+                      ((mf !u8-vec)
+                       (if (fx<= rank 7)
+                         (let* ((hi (u8-vec-u32-at mtf (fx- rank 4)))
+                                ((a1 !u8-vec) (u8-vec-set-u32 mtf (fx- rank 3) hi)))
+                           (u8-vec-set (u8-vec-set-u32 a1 1 w4) 0 b))
+                         (let (((t1 !u8-vec) (u8-vec-copy mtf 256 mtf 0 rank)))
+                           (u8-vec-set (u8-vec-copy t1 1 t1 256 rank) 0 b)))))
                  (mtf-from-packed-sa sa (fx+ i 1) dlen (fx+ j 1) 0 eob mf
                                      (i32-vec-set s1 j (fx+ rank 1)))))))))))
 
@@ -308,8 +315,7 @@
               ((sa1 !i32-vec) (sort/bwt-order-into rle-data sa))
               (used (copy-used sa1 (fx+ dlen 1) 0 (i32-vec-make 17 0)))
               (letters (count-used used 1 0))
-              (mtf-cap (if (fx< letters 4) 4 letters))
-              ((mtf !u8-vec) (init-mtf used 0 0 (u8-vec-make mtf-cap 0)))
+              ((mtf !u8-vec) (init-mtf used 0 0 (u8-vec-make 512 0)))
               (need-s (fx+ dlen 3))
               ((syms0 !i32-vec) (if (fx< (i32-vec-len syms) need-s) (i32-vec-make need-s 0) syms))
               ((syms1 !i32-vec)
