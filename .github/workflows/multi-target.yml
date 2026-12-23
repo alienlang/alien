@@ -229,7 +229,7 @@ jobs:
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
         with:
           path: .ci-seed-cache
-          key: alien-seed-linux-x64-${{ hashFiles('src/xa_*.aln', 'Makefile') }}
+          key: alien-seed-linux-x64-${{ hashFiles('src/**/*.aln', 'Makefile') }}
           restore-keys: |
             alien-seed-linux-x64-
 
