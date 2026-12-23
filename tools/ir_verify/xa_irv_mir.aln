@@ -1538,12 +1538,7 @@
     (t
      (or (xav-rs-word-bad-p (car rslots) 0 19 nslots nslots)
          (and (fx> nslots 19) (xav-rs-word-bad-p (car (cdr rslots)) 19 19 nslots nslots))
-         (let ((ov (cdr (cdr rslots))))
-           (and (fx> (map-len ov) 0)
-                (map-fold (lambda ((hit bool) (k i64) v) -> bool
-                            (or hit (and (not (eq v 'nfx)) (not (eq v 'nfx-nil)) (not (eq v 'fx))
-                                         (xav-amir-is-gc-slot-p framed has-pushi nslots k))))
-                  nil ov)))))))
+         (xav-rs-ov-bad-p (cdr (cdr rslots)) nslots nslots)))))
 
 ;; Map a callee-saved register (`3, 12, 13, 14, 15`) to its slot index `0..4` in the compact `soffs` vector, or `-1`.
 (def- xav-amir-soffs-idx ((r i64)) -> i64
@@ -1747,15 +1742,7 @@
       (t
        (or (xav-rs-word-bad-p (car rslots) 0 19 lo h)
            (and (fx> h 19) (xav-rs-word-bad-p (car (cdr rslots)) 19 19 lo h))
-           (let ((ov (cdr (cdr rslots))))
-             (and (fx> (map-len ov) 0)
-                  (map-fold (lambda ((hit bool) (k i64) v) -> bool
-                              (or hit
-                                  (cond
-                                    ((or (eq v 'nfx) (eq v 'nfx-nil) (eq v 'fx)) nil)
-                                    ((eq v 'uninit) (xav-amir-is-gc-slot-p framed has-pushi lo k))
-                                    (t (xav-amir-is-gc-slot-p framed has-pushi h k)))))
-                    nil ov))))))))
+           (xav-rs-ov-bad-p (cdr (cdr rslots)) lo h))))))
 
 ;; AIR running GC slot count store (142 rbp -8 c): only in a running-count frame body (bit 1024, prologue done), never
 ;; below its saved callee roots, within the allocated stack, and never covering a raw/uninit slot (all slots below the
