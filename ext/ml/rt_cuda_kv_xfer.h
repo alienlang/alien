@@ -2,29 +2,21 @@
 #define ALIEN_ML_RT_CUDA_KV_XFER_H
 
 /* rt_cuda_kv_xfer.h -- Disaggregated Prefill/Decode (PD) GPU-to-GPU KV-Cache Transfer
- * and Layer-Pipelined Async Prefill Migration for the TP=4 Llama-3 engine.
- *
- * Features:
- *   - 4-lane parallel shard-local GPU-to-GPU KV transfer over NCCL P2P sub-communicators
- *     (rank r -> rank r+4, zero cross-shard shuffle).
- *   - Zero-spill PTX 7.1 (sm_80 & sm_90, 0 stack, 64-bit addressing, 128-bit vectorized)
- *     multi-segment pack/unpack plus on-the-fly BF16 <-> OCP FP8-E4M3FN wire compression.
- *   - Dedicated non-blocking high-priority CUDA stream (kv_stream) with bounded waits and
- *     per-communicator abort isolation so a lane fault never corrupts prefill/decode groups.
- *   - Transfer modes:
- *       1. Bulk packed (LLAMA3_KV_SEND / LLAMA3_KV_RECV, mode=bulk | bulk_fp8)
- *       2. Layer-by-layer quad-buffered (mode=layer)
- *       3. Non-blocking async background receive (LLAMA3_KV_RECV_ASYNC / POLL / COMMIT)
- *       4. Layer-pipelined async prefill+transfer (LLAMA3_KV_PREFILL_PIPE / LLAMA3_KV_RECV_PIPE):
- *          overlaps layer L's KV migration on kv_stream with layer L's FFN + layer L+1's
- *          Attention on the compute stream, using the exact same One-Shot/Two-Shot/NCCL
- *          reductions as the whole-step graph for 100% bit-exact token parity.
- */
+ * and Layer-Pipelined Async Prefill Migration for TP=4 Llama-3 (4-lane NCCL P2P,
+ * zero-spill BF16/FP8-E4M3FN wire pack/unpack, bounded kv_stream waits, bulk/layer/async/pipe). */
 
 #include "rt_cuda_llama3_tp4.h"
 #ifndef ALIEN_ML_HAVE_CUDA_KV_LEAVES
 #error "ext/ml/rt_cuda_kv_xfer.h requires -DALIEN_ML_HAVE_CUDA_KV_LEAVES + rt_cuda_kv_leaves.o"
 #endif
+#ifndef ALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES
+#error "ext/ml/rt_cuda_kv_xfer.h requires -DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES + rt_w11_fp8_kv_graph_leaves.o"
+#endif
+extern int64_t w11_fk_kvx_bounded_len(const uint8_t *, int64_t), w11_fk_kvx_nblocks(int64_t, int64_t),
+    w11_fk_kvx_wait_step(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t),
+    w11_fk_kvx_commit_hdr_ok(int64_t, int64_t, int64_t, int64_t),
+    w11_fk_kvx_parse_int_batch(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, uint8_t *, int64_t),
+    w11_fk_kvx_geom_err_idx(int64_t), w11_fk_kvx_hdr_err_idx(int64_t);
 
 #define RT_KVX_HDR_MAGIC  0x4B565831u /* "KVX1" */
 #define RT_KVX_FTR_MAGIC  0x4B564631u /* "KVF1" */
@@ -190,10 +182,8 @@ static void rt_kvx_cleanup(RtState *st) {
     memset(&g_kvx, 0, sizeof(g_kvx));
 }
 
-static bool rt_kvx_fail(char *errcode, const char *code, char *errbuf, size_t errsz, const char *msg) {
-    strcpy(errcode, code);
-    snprintf(errbuf, errsz, "%s", msg);
-    return false;
+static bool rt_kvx_fail(char *ec, const char *c, char *eb, size_t es, const char *m) {
+    return rt_op_errf(ec, eb, es, c, "%s", m);
 }
 
 static bool rt_kvx_p2p(RtDistGroup *pg, CUdeviceptr ptr, size_t nbytes, int peer, CUstream stream, bool is_recv,
@@ -205,10 +195,8 @@ static bool rt_kvx_p2p(RtDistGroup *pg, CUdeviceptr ptr, size_t nbytes, int peer
               g_nccl_p2p.ncclGroupEnd() == ncclSuccess;
     if (!ok) {
         rt_nccl_abort_comm(pg);
-        strcpy(errcode, "ERR_DIST_NCCL");
-        if (layer >= 0) snprintf(errbuf, errsz, "%s (layer %d)", msg, layer);
-        else snprintf(errbuf, errsz, "%s", msg);
-        return false;
+        return layer >= 0 ? rt_op_errf(errcode, errbuf, errsz, "ERR_DIST_NCCL", "%s (layer %d)", msg, layer)
+                          : rt_kvx_fail(errcode, "ERR_DIST_NCCL", errbuf, errsz, msg);
     }
     return true;
 }
@@ -246,18 +234,12 @@ static bool rt_kvx_ensure_init(RtState *st, char *errcode, char *errbuf, size_t 
     int prio_lo = 0, prio_hi = 0;
     if (g_kvx.cuCtxGetStreamPriorityRange) (void)g_kvx.cuCtxGetStreamPriorityRange(&prio_lo, &prio_hi);
 #ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    (void)prio_lo;
-    (void)prio_hi;
-    strcpy(errcode, "ERR_NO_CUDA");
-    snprintf(errbuf, errsz, "KV transfer built without generated PTX overlay");
-    return false;
+    (void)prio_lo; (void)prio_hi;
+    return rt_kvx_fail(errcode, "ERR_NO_CUDA", errbuf, errsz, "KV transfer built without generated PTX overlay");
 #else
     CUresult cr = st->cu.cuModuleLoadDataEx(&g_kvx.mod, RT_KVX_PTX, 0, NULL, NULL);
-    if (cr != CUDA_SUCCESS || !g_kvx.mod) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "KV transfer PTX module load failed: %d", (int)cr);
-        return false;
-    }
+    if (cr != CUDA_SUCCESS || !g_kvx.mod)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "KV transfer PTX module load failed: %d", (int)cr);
 #endif
     g_kvx.owner = st;
     if (st->cu.cuModuleGetFunction(&g_kvx.fn_copy_segs, g_kvx.mod, "alien_kvx_copy_segs") != CUDA_SUCCESS ||
@@ -314,11 +296,8 @@ static bool rt_kvx_ensure_stage(RtState *st, size_t need, char *errcode, char *e
         g_kvx.stage_cap = 0;
     }
     if (st->cu.cuMemAlloc_v2(&g_kvx.stage_buf, aligned) != CUDA_SUCCESS || !g_kvx.stage_buf) {
-        g_kvx.stage_buf = 0;
-        g_kvx.stage_cap = 0;
-        strcpy(errcode, "ERR_OOM");
-        snprintf(errbuf, errsz, "KV staging allocation failed (%zu bytes)", aligned);
-        return false;
+        g_kvx.stage_buf = 0; g_kvx.stage_cap = 0;
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_OOM", "KV staging allocation failed (%zu bytes)", aligned);
     }
     g_kvx.stage_cap = aligned;
     return true;
@@ -338,9 +317,7 @@ static bool rt_kvx_wait_stream(RtState *st, RtDistGroup *pg, CUstream stream, co
         if (r != RT_CUDA_ERROR_NOT_READY) {
             st->poisoned = true;
             rt_nccl_abort_comm(pg);
-            strcpy(errcode, "ERR_SESSION_POISONED");
-            snprintf(errbuf, errsz, "CUDA fault (%d) during %s", (int)r, what);
-            return false;
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA fault (%d) during %s", (int)r, what);
         }
         if ((it & 63u) != 63u) {
             if (it > 2048u) {
@@ -353,11 +330,9 @@ static bool rt_kvx_wait_stream(RtState *st, RtDistGroup *pg, CUstream stream, co
         bool async_err = pg && pg->nccl_comm && g_nccl_p2p.ncclCommGetAsyncError &&
                          g_nccl_p2p.ncclCommGetAsyncError(pg->nccl_comm, &ae) == ncclSuccess &&
                          ae != ncclSuccess;
-        int64_t now = dist_now_ms();
-        bool expired = timeout > 0 && now >= deadline;
-        if (async_err && err_since < 0) err_since = now;
-        if (async_err && now - err_since < 1000 && !expired) async_err = false;
-        if (!async_err && !expired) continue;
+        int64_t ws = w11_fk_kvx_wait_step(async_err ? 1 : 0, dist_now_ms(), deadline, timeout, err_since, (uint8_t *)&err_since, 8);
+        if (ws == 0) continue;
+        async_err = (ws == 1);
         rt_nccl_abort_comm(pg);
         int64_t drain_dl = dist_now_ms() + 10000;
         CUresult dr = RT_CUDA_ERROR_NOT_READY;
@@ -366,11 +341,10 @@ static bool rt_kvx_wait_stream(RtState *st, RtDistGroup *pg, CUstream stream, co
             nanosleep(&sl, NULL);
         }
         if (dr != CUDA_SUCCESS) st->poisoned = true;
-        strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED"
-                                     : (async_err ? "ERR_DIST_NCCL" : "ERR_DIST_TIMEOUT"));
-        snprintf(errbuf, errsz, "%s %s after %" PRId64 " ms; transfer lane aborted",
-                 what, async_err ? "hit NCCL async error" : "timed out (peer unreachable)", timeout);
-        return false;
+        return rt_op_errf(errcode, errbuf, errsz,
+                          st->poisoned ? "ERR_SESSION_POISONED" : (async_err ? "ERR_DIST_NCCL" : "ERR_DIST_TIMEOUT"),
+                          "%s %s after %" PRId64 " ms; transfer lane aborted",
+                          what, async_err ? "hit NCCL async error" : "timed out (peer unreachable)", timeout);
     }
 }
 
@@ -379,9 +353,8 @@ static RtDistGroup *rt_kvx_group(RtState *st, int pg_id, int peer, char *errcode
     RtDistGroup *pg = rt_p2p_group(st, pg_id, errcode, errbuf, errsz);
     if (!pg) return NULL;
     if (kv_as_kvx_check_peer(peer, pg->rank, pg->world_size) != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "KV transfer peer %d invalid for pg %d (rank %d, world %d)",
-                 peer, pg_id, pg->rank, pg->world_size);
+        rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                   "KV transfer peer %d invalid for pg %d (rank %d, world %d)", peer, pg_id, pg->rank, pg->world_size);
         return NULL;
     }
     return pg;
@@ -397,16 +370,17 @@ static bool rt_kvx_geom(const RtLlama3Model *m, int seq, int n_blocks, int wire_
     int64_t rc = kv_as_kvx_geom((const uint8_t *)cfg, (int64_t)sizeof(cfg),
                                 (const uint8_t *)pools, (int64_t)sizeof(pools), (uint8_t *)out, (int64_t)sizeof(*out));
     if (rc == 0) return true;
-    strcpy(errcode, "ERR_INVALID_ARG");
-    if (rc == -1) snprintf(errbuf, errsz, "KV transfer seq=%d or n_blocks=%d out of range (seqs=%d blocks=%d)",
-                           seq, n_blocks, m->spec ? 1 : m->batch, m->blocks);
-    else if (rc == -2) snprintf(errbuf, errsz, "KV transfer unsupported wire dtype %d", wire_kv);
-    else if (rc == -3) snprintf(errbuf, errsz, "KV transfer invalid TP world %d", m->world);
-    else if (rc == -4) snprintf(errbuf, errsz, "KV transfer slice is not 16-byte aligned");
-    else if (rc == -5) snprintf(errbuf, errsz, "KV transfer exceeds layer KV pool bounds");
-    else if (rc == -6) snprintf(errbuf, errsz, "KV transfer exceeds layer scale pool bounds");
-    else snprintf(errbuf, errsz, "KV transfer byte size overflow");
-    return false;
+    int64_t idx = w11_fk_kvx_geom_err_idx(rc);
+    static const char *const k_ge[4] = {
+        "KV transfer slice is not 16-byte aligned", "KV transfer exceeds layer KV pool bounds",
+        "KV transfer exceeds layer scale pool bounds", "KV transfer byte size overflow"
+    };
+#define KVX_INV(...) rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", __VA_ARGS__)
+    if (idx == 0) return KVX_INV("KV transfer seq=%d or n_blocks=%d out of range (seqs=%d blocks=%d)",
+                                 seq, n_blocks, m->spec ? 1 : m->batch, m->blocks);
+    if (idx == 1) return KVX_INV("KV transfer unsupported wire dtype %d", wire_kv);
+    if (idx == 2) return KVX_INV("KV transfer invalid TP world %d", m->world);
+    return KVX_INV("%s", k_ge[idx - 3]);
 }
 
 /* Pre-uploads per-layer segment tables for all m->shape.layers once (zero HtoD in layer loops).
@@ -430,11 +404,9 @@ static bool rt_kvx_upload_tables(RtState *st, const RtLlama3Model *m, int seq, i
                                          (uint8_t *)h_ptrs, (int64_t)sizeof(h_ptrs),
                                          (uint8_t *)h_offs, (int64_t)sizeof(h_offs),
                                          (uint8_t *)h_lens, (int64_t)sizeof(h_lens));
-    if (spl <= 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "KV transfer dtype mismatch: local=%d wire=%d", m->kv_dtype, wire_kv);
-        return false;
-    }
+    if (spl <= 0)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                          "KV transfer dtype mismatch: local=%d wire=%d", m->kv_dtype, wire_kv);
     *out_spl = (uint32_t)spl;
     size_t mb = (size_t)m->shape.layers * (size_t)spl * sizeof(uint64_t);
     if (st->cu.cuMemcpyHtoD_v2(g_kvx.dev_ptrs, h_ptrs, mb) != CUDA_SUCCESS ||
@@ -452,11 +424,9 @@ static bool rt_kvx_launch_layers(RtState *st, const RtLlama3Model *m, int n_bloc
     int64_t cfg[10] = { m->shape.layers, l0, nlayers, (int64_t)spl, n_blocks,
                         m->world, m->shape.kv, m->shape.dh, m->kv_dtype, wire_kv };
     RtKvxLaunchOut lp;
-    if (kv_as_kvx_launch_plan((const uint8_t *)cfg, (int64_t)sizeof(cfg), (uint8_t *)&lp, (int64_t)sizeof(lp)) != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "KV transfer layer range [%d, %d) out of bounds", l0, l0 + nlayers);
-        return false;
-    }
+    if (kv_as_kvx_launch_plan((const uint8_t *)cfg, (int64_t)sizeof(cfg), (uint8_t *)&lp, (int64_t)sizeof(lp)) != 0)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                          "KV transfer layer range [%d, %d) out of bounds", l0, l0 + nlayers);
     CUdeviceptr p_ptrs = g_kvx.dev_ptrs + lp.meta_off;
     CUdeviceptr p_offs = g_kvx.dev_offs + lp.meta_off;
     CUdeviceptr p_lens = g_kvx.dev_lens + lp.meta_off;
@@ -473,12 +443,9 @@ static bool rt_kvx_launch_layers(RtState *st, const RtLlama3Model *m, int n_bloc
         cr = st->cu.cuLaunchKernel(is_unpack ? g_kvx.fn_fp8_to_bf16 : g_kvx.fn_bf16_to_fp8, nsegs, (uint32_t)lp.tiles,
                                    1u, (uint32_t)lp.threads, 1u, 1u, 0, stream, params, NULL);
     }
-    if (cr != CUDA_SUCCESS) {
-        strcpy(errcode, "ERR_CUDA");
-        snprintf(errbuf, errsz, "%s launch failed: %d",
-                 wire_kv == m->kv_dtype ? "alien_kvx_copy_segs" : "KV wire-FP8 kernel", (int)cr);
-        return false;
-    }
+    if (cr != CUDA_SUCCESS)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "%s launch failed: %d",
+                          wire_kv == m->kv_dtype ? "alien_kvx_copy_segs" : "KV wire-FP8 kernel", (int)cr);
     st->cuda_launches++;
     return true;
 }
@@ -490,34 +457,51 @@ static bool rt_kvx_check_hdr(const RtLlama3Model *m, const RtKvXferHdr *h, bool 
                                      m->shape.kv, m->shape.dh, m->capacity, m->blocks, m->shape.vocab,
                                      allow_zero_tok ? 1 : 0);
     if (rc == 0) return true;
-    strcpy(errcode, "ERR_INVALID_ARG");
-    if (rc == -1) snprintf(errbuf, errsz, "KV header mismatch (magic=%08x layers=%u hkv=%u dh=%u)",
-                           h->magic, h->layers, h->hkv_local, h->dh);
-    else if (rc == -2) snprintf(errbuf, errsz, "KV header n_tokens=%u outside capacity %d", h->n_tokens, m->capacity);
-    else if (rc == -3) snprintf(errbuf, errsz, "KV header n_blocks=%u inconsistent (expected %u, cap %d)",
-                                h->n_blocks, (h->n_tokens + (uint32_t)RT_PA_BLOCK - 1u) / (uint32_t)RT_PA_BLOCK, m->blocks);
-    else if (rc == -4) snprintf(errbuf, errsz, "KV header first_tok=%u outside vocab %d", h->first_tok, m->shape.vocab);
-    else if (rc == -5) snprintf(errbuf, errsz, "KV header unsupported wire_kv=%u", h->wire_kv);
-    else snprintf(errbuf, errsz, "KV header invalid");
-    return false;
+    int64_t idx = w11_fk_kvx_hdr_err_idx(rc);
+    if (idx == 0) return KVX_INV("KV header mismatch (magic=%08x layers=%u hkv=%u dh=%u)",
+                                 h->magic, h->layers, h->hkv_local, h->dh);
+    if (idx == 1) return KVX_INV("KV header n_tokens=%u outside capacity %d", h->n_tokens, m->capacity);
+    if (idx == 2) return KVX_INV("KV header n_blocks=%u inconsistent (expected %u, cap %d)", h->n_blocks,
+                                 (h->n_tokens + (uint32_t)RT_PA_BLOCK - 1u) / (uint32_t)RT_PA_BLOCK, m->blocks);
+    if (idx == 3) return KVX_INV("KV header first_tok=%u outside vocab %d", h->first_tok, m->shape.vocab);
+    if (idx == 4) return KVX_INV("KV header unsupported wire_kv=%u", h->wire_kv);
+    return KVX_INV("%s", "KV header invalid");
+#undef KVX_INV
 }
 
 static inline int64_t rt_kvx_bounded_len(const char *s, int64_t cap) {
-    int64_t n = 0;
-    while (n < cap && s[n]) ++n;
-    return n;
+    return w11_fk_kvx_bounded_len((const uint8_t *)s, cap);
+}
+
+static bool rt_kvx_parse_ints(char **args, const int64_t *bd, int n, int32_t *out) {
+    uint8_t tb[256]; uint32_t sp[16] = { 0 }; size_t tl = 0;
+    for (int i = 0; i < n; ++i) {
+        const char *p = args[i];
+        if (!p || !*p) return false;
+        size_t st0 = tl;
+        if (*p == '-') { if (tl + 1 >= sizeof(tb)) return false; tb[tl++] = '-'; ++p; if (!*p) return false; }
+        while (p[0] == '0' && p[1] >= '0' && p[1] <= '9') ++p;
+        size_t l = (size_t)w11_fk_kvx_bounded_len((const uint8_t *)p, 20);
+        if (l == 0 || l > 16 || p[l] != '\0' || tl + l > sizeof(tb)) return false;
+        memcpy(tb + tl, p, l); tl += l;
+        sp[2 * i] = (uint32_t)st0; sp[2 * i + 1] = (uint32_t)(tl - st0);
+    }
+    return w11_fk_kvx_parse_int_batch(tb, (int64_t)tl, (const uint8_t *)sp, n * 8,
+                                      (const uint8_t *)bd, n * 16, n, (uint8_t *)out, n * 4) == 1;
+}
+
+static bool rt_kvx_parse_recv4(char **args, int32_t *iv) {
+    const int64_t bd[8] = { 0, RT_MAX_DIST_GROUPS - 1, 0, RT_DIST_MAX_WORLD - 1, 0, LLAMA3_MAX_BATCH - 1, 0, 1 };
+    return rt_kvx_parse_ints(args, bd, 4, iv);
 }
 
 /* Updates Decode model step & pending input token after receiving KV into dst_seq. */
 static bool rt_kvx_apply_step(RtState *st, RtLlama3Model *m, int dst_seq, int n_tokens, int first_tok,
                               char *errcode, char *errbuf, size_t errsz) {
     int64_t tbytes = kv_as_kvx_apply_step_plan(dst_seq, n_tokens, first_tok, m->batch, m->shape.vocab, m->capacity);
-    if (tbytes < 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "KV apply_step invalid dst_seq=%d n_tokens=%d first_tok=%d",
-                 dst_seq, n_tokens, first_tok);
-        return false;
-    }
+    if (tbytes < 0)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                          "KV apply_step invalid dst_seq=%d n_tokens=%d first_tok=%d", dst_seq, n_tokens, first_tok);
     m->input_tokens[dst_seq] = (int32_t)first_tok;
     if (st->cu.cuMemcpyHtoD_v2(m->tokens.dev_ptr, m->input_tokens, (size_t)tbytes) != CUDA_SUCCESS)
         return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV apply_step token upload failed");
@@ -537,13 +521,12 @@ static bool rt_kvx_send(RtState *st, RtLlama3Model *m, char **args, char *reply,
     if (g_kvx.async_pending)
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                            "KV transfer cannot send while an async receive is pending");
-    int pg_id = -1, peer = -1, src_seq = -1, n_tokens = 0, first_tok = 0;
-    if (!rt_xf_int(args[0], 0, RT_MAX_DIST_GROUPS - 1, &pg_id) ||
-        !rt_xf_int(args[1], 0, RT_DIST_MAX_WORLD - 1, &peer) ||
-        !rt_xf_int(args[2], 0, LLAMA3_MAX_BATCH - 1, &src_seq) ||
-        !rt_xf_int(args[3], 1, m->capacity, &n_tokens) ||
-        !rt_xf_int(args[4], 0, m->shape.vocab - 1, &first_tok))
+    int32_t iv[5];
+    const int64_t bd[10] = { 0, RT_MAX_DIST_GROUPS - 1, 0, RT_DIST_MAX_WORLD - 1, 0, LLAMA3_MAX_BATCH - 1,
+                             1, m->capacity, 0, m->shape.vocab - 1 };
+    if (!rt_kvx_parse_ints(args, bd, 5, iv))
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "invalid LLAMA3_KV_SEND arguments");
+    int pg_id = iv[0], peer = iv[1], src_seq = iv[2], n_tokens = iv[3], first_tok = iv[4];
     int64_t mp = kv_as_kvx_mode_plan((const uint8_t *)args[5], rt_kvx_bounded_len(args[5], 9), m->kv_dtype, 1);
     if (mp < 0)
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
@@ -554,7 +537,7 @@ static bool rt_kvx_send(RtState *st, RtLlama3Model *m, char **args, char *reply,
     RtDistGroup *pg = rt_kvx_group(st, pg_id, peer, errcode, errbuf, errsz);
     if (!pg || !rt_kvx_ensure_init(st, errcode, errbuf, errsz)) return false;
 
-    int n_blocks = (n_tokens + RT_PA_BLOCK - 1) / RT_PA_BLOCK;
+    int n_blocks = (int)w11_fk_kvx_nblocks(n_tokens, RT_PA_BLOCK);
     RtKvxGeomOut g;
     uint32_t spl = 0;
     if (!rt_kvx_geom(m, src_seq, n_blocks, wire_kv, &g, errcode, errbuf, errsz) ||
@@ -610,12 +593,10 @@ static bool rt_kvx_recv(RtState *st, RtLlama3Model *m, char **args, char *reply,
     if (g_kvx.async_pending)
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                            "KV transfer cannot recv while an async receive is pending");
-    int pg_id = -1, peer = -1, dst_seq = -1, set_step = 0;
-    if (!rt_xf_int(args[0], 0, RT_MAX_DIST_GROUPS - 1, &pg_id) ||
-        !rt_xf_int(args[1], 0, RT_DIST_MAX_WORLD - 1, &peer) ||
-        !rt_xf_int(args[2], 0, LLAMA3_MAX_BATCH - 1, &dst_seq) ||
-        !rt_xf_int(args[3], 0, 1, &set_step))
+    int32_t iv[4];
+    if (!rt_kvx_parse_recv4(args, iv))
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "invalid LLAMA3_KV_RECV arguments");
+    int pg_id = iv[0], peer = iv[1], dst_seq = iv[2], set_step = iv[3];
     int64_t mp = kv_as_kvx_mode_plan((const uint8_t *)args[4], rt_kvx_bounded_len(args[4], 9), m->kv_dtype, 0);
     if (mp < 0) return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "LLAMA3_KV_RECV mode must be bulk or layer");
     bool is_layer = (mp >> 4) != 0;
@@ -678,16 +659,14 @@ static bool rt_kvx_recv_async(RtState *st, RtLlama3Model *m, char **args, char *
                               char *errcode, char *errbuf, size_t errsz) {
     if (g_kvx.async_pending)
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "an async KV receive is already pending");
-    int pg_id = -1, peer = -1, n_tokens = 0, wire_kv = 0;
-    if (!rt_xf_int(args[0], 0, RT_MAX_DIST_GROUPS - 1, &pg_id) ||
-        !rt_xf_int(args[1], 0, RT_DIST_MAX_WORLD - 1, &peer) ||
-        !rt_xf_int(args[2], 1, m->capacity, &n_tokens) ||
-        !rt_xf_int(args[3], 0, 2, &wire_kv))
+    int32_t iv[4];
+    if (!rt_kvx_parse_ints(args, (const int64_t[]){ 0, RT_MAX_DIST_GROUPS - 1, 0, RT_DIST_MAX_WORLD - 1, 1, m->capacity, 0, 2 }, 4, iv))
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "invalid LLAMA3_KV_RECV_ASYNC arguments");
+    int pg_id = iv[0], peer = iv[1], n_tokens = iv[2], wire_kv = iv[3];
     RtDistGroup *pg = rt_kvx_group(st, pg_id, peer, errcode, errbuf, errsz);
     if (!pg || !rt_kvx_ensure_init(st, errcode, errbuf, errsz)) return false;
 
-    int n_blocks = (n_tokens + RT_PA_BLOCK - 1) / RT_PA_BLOCK;
+    int n_blocks = (int)w11_fk_kvx_nblocks(n_tokens, RT_PA_BLOCK);
     RtKvxGeomOut g;
     if (!rt_kvx_geom(m, 0, n_blocks, wire_kv, &g, errcode, errbuf, errsz) ||
         !rt_kvx_ensure_stage(st, (size_t)g.payload_bytes, errcode, errbuf, errsz))
@@ -723,9 +702,7 @@ static bool rt_kvx_recv_poll(RtState *st, char *reply, size_t rsz, char *errcode
     }
     st->poisoned = true;
     g_kvx.async_pending = false;
-    strcpy(errcode, "ERR_SESSION_POISONED");
-    snprintf(errbuf, errsz, "CUDA fault (%d) polling async KV receive", (int)r);
-    return false;
+    return rt_op_errf(errcode, errbuf, errsz, "ERR_SESSION_POISONED", "CUDA fault (%d) polling async KV receive", (int)r);
 }
 
 static bool rt_kvx_recv_commit(RtState *st, RtLlama3Model *m, char **args, char *reply, size_t rsz,
@@ -733,9 +710,10 @@ static bool rt_kvx_recv_commit(RtState *st, RtLlama3Model *m, char **args, char 
     if (!rt_kvx_check_owner(st, errcode, errbuf, errsz)) return false;
     if (!g_kvx.async_pending)
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "no pending async KV receive to commit");
-    int dst_seq = -1, set_step = 0;
-    if (!rt_xf_int(args[0], 0, LLAMA3_MAX_BATCH - 1, &dst_seq) || !rt_xf_int(args[1], 0, 1, &set_step))
+    int32_t iv[2];
+    if (!rt_kvx_parse_ints(args, (const int64_t[]){ 0, LLAMA3_MAX_BATCH - 1, 0, 1 }, 2, iv))
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "invalid LLAMA3_KV_RECV_COMMIT arguments");
+    int dst_seq = iv[0], set_step = iv[1];
     RtDistGroup *pg = rt_dist_get_group(g_kvx.async_pg, errcode, errbuf, errsz);
     g_kvx.async_pending = false;
     if (!pg || !rt_kvx_wait_stream(st, pg, g_kvx.kv_stream, "LLAMA3_KV_RECV_COMMIT", errcode, errbuf, errsz))
@@ -746,12 +724,10 @@ static bool rt_kvx_recv_commit(RtState *st, RtLlama3Model *m, char **args, char 
     if (st->cu.cuMemcpyDtoH_v2(&hdr, g_kvx.dev_hdr, sizeof(hdr)) != CUDA_SUCCESS)
         return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "KV commit header readback failed");
     if (!rt_kvx_check_hdr(m, &hdr, false, errcode, errbuf, errsz)) return false;
-    if ((int)hdr.n_blocks != g_kvx.async_nblocks || (int)hdr.wire_kv != g_kvx.async_wire_kv) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "KV async commit header (%u blocks, kv=%u) differs from posted (%d, %d)",
-                 hdr.n_blocks, hdr.wire_kv, g_kvx.async_nblocks, g_kvx.async_wire_kv);
-        return false;
-    }
+    if (!w11_fk_kvx_commit_hdr_ok((int64_t)hdr.n_blocks, (int64_t)hdr.wire_kv, g_kvx.async_nblocks, g_kvx.async_wire_kv))
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                          "KV async commit header (%u blocks, kv=%u) differs from posted (%d, %d)",
+                          hdr.n_blocks, hdr.wire_kv, g_kvx.async_nblocks, g_kvx.async_wire_kv);
     uint64_t u0 = rt_llama3_time_us();
     uint32_t spl = 0;
     if (!rt_kvx_upload_tables(st, m, dst_seq, (int)hdr.n_blocks, (int)hdr.wire_kv, false, &spl,
@@ -798,26 +774,20 @@ static bool rt_kvx_prefill_pipe(RtState *st, RtLlama3Model *m, char **args, int 
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                            "cannot run pipelined prefill while async receive is pending");
     int B = m->spec ? m->spec : m->batch;
-    if ((!m->spec && m->batch != 1) || B <= 0 || B > L3T_MAX_SPEC || argc != 5 + B) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "LLAMA3_KV_PREFILL_PIPE requires B=1 or spec=R and %d args", 5 + B);
-        return false;
-    }
-    int pg_id = -1, peer = -1, src_seq = -1, p = 0, valid_cnt = 0;
-    if (!rt_xf_int(args[0], 0, RT_MAX_DIST_GROUPS - 1, &pg_id) ||
-        !rt_xf_int(args[1], 0, RT_DIST_MAX_WORLD - 1, &peer) ||
-        !rt_xf_int(args[2], 0, 0, &src_seq) ||
-        !rt_xf_int(args[3], 0, m->capacity - B, &p) ||
-        !rt_xf_int(args[4], 1, B, &valid_cnt))
+    if ((!m->spec && m->batch != 1) || B <= 0 || B > L3T_MAX_SPEC || argc != 5 + B)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                          "LLAMA3_KV_PREFILL_PIPE requires B=1 or spec=R and %d args", 5 + B);
+    int32_t iv[5];
+    const int64_t bd[10] = { 0, RT_MAX_DIST_GROUPS - 1, 0, RT_DIST_MAX_WORLD - 1, 0, 0, 0, m->capacity - B, 1, B };
+    if (!rt_kvx_parse_ints(args, bd, 5, iv))
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "invalid LLAMA3_KV_PREFILL_PIPE arguments");
+    int pg_id = iv[0], peer = iv[1], src_seq = iv[2], p = iv[3], valid_cnt = iv[4];
     int32_t toks[L3T_MAX_SPEC];
     for (int j = 0; j < B; ++j) {
         int tv = 0;
-        if (!rt_xf_int(args[5 + j], 0, m->shape.vocab - 1, &tv)) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "LLAMA3_KV_PREFILL_PIPE token %d outside vocabulary", j);
-            return false;
-        }
+        if (!rt_xf_int(args[5 + j], 0, m->shape.vocab - 1, &tv))
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                              "LLAMA3_KV_PREFILL_PIPE token %d outside vocabulary", j);
         toks[j] = (int32_t)tv;
     }
     int64_t pcfg[11] = { m->spec, m->batch, m->capacity, m->shape.vocab, (int64_t)m->input_signature,
@@ -827,11 +797,9 @@ static bool rt_kvx_prefill_pipe(RtState *st, RtLlama3Model *m, char **args, int 
                                       (const uint8_t *)toks, (int64_t)((size_t)B * sizeof(int32_t)),
                                       (uint8_t *)&po, (int64_t)sizeof(po));
     if (prc != 0) {
-        if (prc <= -1000) {
-            strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "LLAMA3_KV_PREFILL_PIPE token %d outside vocabulary", (int)(-1000 - prc));
-            return false;
-        }
+        if (prc <= -1000)
+            return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                              "LLAMA3_KV_PREFILL_PIPE token %d outside vocabulary", (int)(-1000 - prc));
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "invalid LLAMA3_KV_PREFILL_PIPE arguments");
     }
     RtDistGroup *tp = rt_dist_get_group(m->pg_id, errcode, errbuf, errsz);
@@ -982,12 +950,10 @@ static bool rt_kvx_recv_pipe(RtState *st, RtLlama3Model *m, char **args, char *r
     if (g_kvx.async_pending)
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                            "cannot run pipelined recv while async receive is pending");
-    int pg_id = -1, peer = -1, dst_seq = -1, set_step = 0;
-    if (!rt_xf_int(args[0], 0, RT_MAX_DIST_GROUPS - 1, &pg_id) ||
-        !rt_xf_int(args[1], 0, RT_DIST_MAX_WORLD - 1, &peer) ||
-        !rt_xf_int(args[2], 0, LLAMA3_MAX_BATCH - 1, &dst_seq) ||
-        !rt_xf_int(args[3], 0, 1, &set_step))
+    int32_t iv[4];
+    if (!rt_kvx_parse_recv4(args, iv))
         return rt_kvx_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "invalid LLAMA3_KV_RECV_PIPE arguments");
+    int pg_id = iv[0], peer = iv[1], dst_seq = iv[2], set_step = iv[3];
     RtDistGroup *pg = rt_kvx_group(st, pg_id, peer, errcode, errbuf, errsz);
     if (!pg || !rt_kvx_ensure_init(st, errcode, errbuf, errsz)) return false;
 
@@ -1025,12 +991,10 @@ static bool rt_kvx_recv_pipe(RtState *st, RtLlama3Model *m, char **args, char *r
         return false;
     if (st->cu.cuMemcpyDtoH_v2(&ftr, g_kvx.dev_hdr + 32u, sizeof(ftr)) != CUDA_SUCCESS)
         return rt_kvx_fail(errcode, "ERR_CUDA", errbuf, errsz, "pipelined recv footer DtoH failed");
-    if (kv_as_kvx_check_ftr((const uint8_t *)&ftr, (int64_t)sizeof(ftr), hdr.n_tokens, m->shape.vocab) != 0) {
-        strcpy(errcode, "ERR_INVALID_ARG");
-        snprintf(errbuf, errsz, "pipelined KV footer invalid (magic=%08x n_tok=%u first=%u)",
-                 ftr.magic, ftr.n_tokens, ftr.first_tok);
-        return false;
-    }
+    if (kv_as_kvx_check_ftr((const uint8_t *)&ftr, (int64_t)sizeof(ftr), hdr.n_tokens, m->shape.vocab) != 0)
+        return rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                          "pipelined KV footer invalid (magic=%08x n_tok=%u first=%u)",
+                          ftr.magic, ftr.n_tokens, ftr.first_tok);
     if (set_step && !rt_kvx_apply_step(st, m, dst_seq, (int)hdr.n_tokens, (int)ftr.first_tok, errcode, errbuf, errsz))
         return false;
 
