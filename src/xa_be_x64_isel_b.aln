@@ -669,10 +669,11 @@
            (->> st0 (xa-be-x64-emit (list 4 r-d 127)) (xa-be-x64-emit (list 139 11 11))
              (xa-be-x64-emit (list 76 "ne" r-d 11)) (xa-be-x64-emit (list 33 r-d 63)) (xa-be-x64-store-gpr dst-xloc r-d)))
           (t
-           (->> st0 (xa-be-x64-emit (list 28 src-r src-r)) (xa-be-x64-emit (list 5 "e" lzero))
-             (xa-be-x64-emit (list 139 r-d src-r)) (xa-be-x64-emit (list 33 r-d 63)) (xa-be-x64-emit (list 7 ldn))
-             (xa-be-x64-emit (list 0 lzero)) (xa-be-x64-emit (list 4 r-d 64)) (xa-be-x64-emit (list 0 ldn))
-             (xa-be-x64-store-gpr dst-xloc r-d))))))))
+           (let ((s1 (->> st0 (xa-be-x64-emit (list 28 src-r src-r)) (xa-be-x64-emit (list 5 "e" lzero)))))
+             (->> (if (fx= r-d src-r) s1 (xa-be-x64-emit (list 163 r-d r-d) s1))
+               (xa-be-x64-emit (list 139 r-d src-r)) (xa-be-x64-emit (list 33 r-d 63)) (xa-be-x64-emit (list 7 ldn))
+               (xa-be-x64-emit (list 0 lzero)) (xa-be-x64-emit (list 4 r-d 64)) (xa-be-x64-emit (list 0 ldn))
+               (xa-be-x64-store-gpr dst-xloc r-d)))))))))
 ;; Lower l.clz via `bsr` + `xor 63` with zero guard returning 64 (baseline x86-64, no LZCNT required).
 (def xa-be-x64-emit-clz-clean (dst-xloc op-a loc-map vmap fr data-map st)
   (xa-be-x64-emit-clz-ex dst-xloc op-a nil loc-map vmap fr data-map st))
