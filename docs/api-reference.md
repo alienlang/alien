@@ -3001,35 +3001,35 @@ Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). Wh
 
 Pure lexical path manipulation and directory confinement (`100% pure`, `--caps none`, mechanically extractable to Lean 4).
 
-- **[`strip-trailing-slash`](../lib/path.aln#L74):**
+- **[`strip-trailing-slash`](../lib/path.aln#L83):**
   - **Signature:** `(strip-trailing-slash p)`
   - **Cap:** `pure`
   - **Description:** Strip trailing slashes, preserving root `"/"` or returning `""` for empty string.
-- **[`split-segments`](../lib/path.aln#L93):**
+- **[`split-segments`](../lib/path.aln#L109):**
   - **Signature:** `(split-segments p)`
   - **Cap:** `pure`
   - **Description:** Split path on `'/'` into a list of non-empty segment strings.
-- **[`normalize-lexical`](../lib/path.aln#L121):**
+- **[`normalize-lexical`](../lib/path.aln#L206):**
   - **Signature:** `(normalize-lexical p)`
   - **Cap:** `pure`
   - **Description:** Canonicalize path lexically without filesystem access, collapsing `.` and `..` and preserving absolute/relative roots.
-- **[`segs-safe-p`](../lib/path.aln#L152):**
+- **[`segs-safe-p`](../lib/path.aln#L232):**
   - **Signature:** `(segs-safe-p segs depth)`
   - **Cap:** `pure`
   - **Description:** Check whether relative path segments never traverse above starting depth.
-- **[`segs-safe-root-p`](../lib/path.aln#L156):**
+- **[`segs-safe-root-p`](../lib/path.aln#L236):**
   - **Signature:** `(segs-safe-root-p segs)`
   - **Cap:** `pure`
   - **Description:** Check whether segments never escape root depth 0 (`(segs-safe-p segs 0)`).
-- **[`resolve-lexical`](../lib/path.aln#L176):**
+- **[`resolve-lexical`](../lib/path.aln#L269):**
   - **Signature:** `(resolve-lexical workspace raw-path)`
   - **Cap:** `pure`
   - **Description:** Normalize the joined path and require the result to equal or lie beneath `workspace`, returning `(cons t clean-path)` or `(cons nil err-msg)`. Rejects empty input, embedded NUL bytes, and results outside the workspace. Does not resolve symlinks.
-- **[`starts-with-p`](../lib/path.aln#L39):**
+- **[`starts-with-p`](../lib/path.aln#L56):**
   - **Signature:** `(starts-with-p s prefix)`
   - **Cap:** `pure`
   - **Description:** Test whether string `s` starts with `prefix`.
-- **[`has-nul-p`](../lib/path.aln#L35):**
+- **[`has-nul-p`](../lib/path.aln#L40):**
   - **Signature:** `(has-nul-p s)`
   - **Cap:** `pure`
   - **Description:** Scan string `s` for embedded NUL bytes (`0x00`) to prevent path truncation attacks.

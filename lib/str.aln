@@ -72,12 +72,27 @@
   (def index-of ((s str) (needle str)) -> i64
     (string-find s needle 0))
 
-  ;; Scans backwards for a single byte b in s[0..i], returning its offset or -1 if absent.
-  (def- last-byte-loop ((s str) (b i64) (i i64)) -> i64
+  ;; Scans backwards for a single byte b in s[lo..i], returning its offset or -1 if absent.
+  (def- last-byte-scalar ((s str) (b i64) (i i64) (lo i64)) -> i64
     (cond
-      ((fx< i 0) -1)
+      ((fx< i lo) -1)
       ((fx= (byte s i) b) i)
-      (t (last-byte-loop s b (fx- i 1)))))
+      (t (last-byte-scalar s b (fx- i 1) lo))))
+
+  ;; Scans backwards 8 bytes per step via u64 SWAR for byte b in s[lo..i], returning its offset or -1.
+  (def- last-byte-swar ((s str) (b i64) (i i64) (lo i64)) -> i64
+    (cond
+      ((fx< i lo) -1)
+      ((fx= (byte s i) b) i)
+      ((fx>= (fx- i 8) lo)
+       (let* ((j (fx- i 8))
+              (pat (u64* (u64 b) 72340172838076673))
+              (x (u64-xor (bytes-u64-at s j) pat))
+              (m (u64-and (u64-and (u64- x 72340172838076673) (u64-not x)) (u64 9259542123273814144))))
+         (if (u64= m 0)
+           (last-byte-swar s b (fx- j 1) lo)
+           (last-byte-scalar s b (fx- i 1) j))))
+      (t (last-byte-scalar s b (fx- i 1) lo))))
 
   ;; Computes maximal suffix (ms, period) of reversed needle N'[k] = needle[nn - 1 - k] under order rev-ord.
   (def- rtw-max-suf ((needle str) (nn i64) (rev-ord bool) (ms i64) (j i64) (k i64) (p i64)) -> (values i64 i64)
@@ -116,31 +131,42 @@
       j
       (rtw-scan-left s ns needle nn pos (fx- j 1) mem)))
 
-  ;; Periodic Crochemore-Perrin Two-Way loop over reversed indices (O(n + m) time, O(1) space).
+  ;; Periodic Crochemore-Perrin Two-Way loop over reversed indices with SWAR skip on mem <= ell (O(n + m) time).
   (def- rtw-search-per ((s str) (ns i64) (needle str) (nn i64) (ell i64) (per i64) (lim i64)
-                        (pos i64) (mem i64)) -> i64
+                        (b-ell i64) (base i64) (min-idx i64) (pos i64) (mem i64)) -> i64
     (if (fx> pos lim)
       -1
-      (let* ((start (if (fx> ell mem) ell mem))
-             (i (rtw-scan-right s ns needle nn pos start)))
-        (if (fx< i nn)
-          (rtw-search-per s ns needle nn ell per lim (fx+ pos (fx+ (fx- i ell) 1)) 0)
-          (let ((j (rtw-scan-left s ns needle nn pos (fx- ell 1) mem)))
-            (if (fx< j mem)
-              (fx- lim pos)
-              (rtw-search-per s ns needle nn ell per lim (fx+ pos per) (fx- nn per))))))))
+      (let* ((skip (fx<= mem ell))
+             (idx (if skip (last-byte-swar s b-ell (fx- base pos) min-idx) min-idx)))
+        (if (fx< idx min-idx)
+          -1
+          (let* ((pos2 (if skip (fx- base idx) pos))
+                 (mem2 (if (or (not skip) (fx= pos2 pos)) mem 0))
+                 (start (if skip (fx+ ell 1) mem))
+                 (i (rtw-scan-right s ns needle nn pos2 start)))
+            (if (fx< i nn)
+              (rtw-search-per s ns needle nn ell per lim b-ell base min-idx (fx+ pos2 (fx+ (fx- i ell) 1)) 0)
+              (let ((j (rtw-scan-left s ns needle nn pos2 (fx- ell 1) mem2)))
+                (if (fx< j mem2)
+                  (fx- lim pos2)
+                  (rtw-search-per s ns needle nn ell per lim b-ell base min-idx (fx+ pos2 per) (fx- nn per))))))))))
 
-  ;; Non-periodic Crochemore-Perrin Two-Way loop over reversed indices (O(n + m) time, O(1) space).
-  (def- rtw-search-aper ((s str) (ns i64) (needle str) (nn i64) (ell i64) (q i64) (lim i64) (pos i64)) -> i64
+  ;; Non-periodic Crochemore-Perrin Two-Way loop over reversed indices with SWAR skip on N'[ell] (O(n + m) time).
+  (def- rtw-search-aper ((s str) (ns i64) (needle str) (nn i64) (ell i64) (q i64) (lim i64)
+                         (b-ell i64) (base i64) (min-idx i64) (pos i64)) -> i64
     (if (fx> pos lim)
       -1
-      (let ((i (rtw-scan-right s ns needle nn pos ell)))
-        (if (fx< i nn)
-          (rtw-search-aper s ns needle nn ell q lim (fx+ pos (fx+ (fx- i ell) 1)))
-          (let ((j (rtw-scan-left s ns needle nn pos (fx- ell 1) 0)))
-            (if (fx< j 0)
-              (fx- lim pos)
-              (rtw-search-aper s ns needle nn ell q lim (fx+ pos q))))))))
+      (let ((idx (last-byte-swar s b-ell (fx- base pos) min-idx)))
+        (if (fx< idx min-idx)
+          -1
+          (let* ((pos2 (fx- base idx))
+                 (i (rtw-scan-right s ns needle nn pos2 (fx+ ell 1))))
+            (if (fx< i nn)
+              (rtw-search-aper s ns needle nn ell q lim b-ell base min-idx (fx+ pos2 (fx+ (fx- i ell) 1)))
+              (let ((j (rtw-scan-left s ns needle nn pos2 (fx- ell 1) 0)))
+                (if (fx< j 0)
+                  (fx- lim pos2)
+                  (rtw-search-aper s ns needle nn ell q lim b-ell base min-idx (fx+ pos2 q))))))))))
 
   ;; Runs O(n + m) time, O(1) space reverse Two-Way search for nn >= 2.
   (def- last-index-of-tw ((s str) (ns i64) (needle str) (nn i64)) -> i64
@@ -149,12 +175,15 @@
         (let* ((use1 (fx>= ms1 ms2))
                (ell (fx+ (if use1 ms1 ms2) 1))
                (per (if use1 p1 p2))
-               (lim (fx- ns nn)))
+               (lim (fx- ns nn))
+               (b-ell (byte needle (fx- (fx- nn 1) ell)))
+               (base (fx- (fx- ns 1) ell))
+               (min-idx (fx- base lim)))
           (if (and (fx>= per ell) (fx<= (fx+ per ell) nn) (rtw-eq-prefix needle nn per 0 ell))
-            (rtw-search-per s ns needle nn ell per lim 0 0)
+            (rtw-search-per s ns needle nn ell per lim b-ell base min-idx 0 0)
             (let* ((rlen (fx- nn ell))
                    (q (fx+ (if (fx> ell rlen) ell rlen) 1)))
-              (rtw-search-aper s ns needle nn ell q lim 0)))))))
+              (rtw-search-aper s ns needle nn ell q lim b-ell base min-idx 0)))))))
 
   ;; Returns the byte offset of the last occurrence of needle in s, or -1 if absent (O(n + m) time, O(1) space).
   (def last-index-of ((s str) (needle str)) -> i64
@@ -163,16 +192,22 @@
       (cond
         ((fx= nn 0) ns)
         ((fx> nn ns) -1)
-        ((fx= nn 1) (last-byte-loop s (byte needle 0) (fx- ns 1)))
+        ((fx= nn 1) (last-byte-swar s (byte needle 0) (fx- ns 1) 0))
         (t (last-index-of-tw s ns needle nn)))))
 
   ;; Returns t iff s is empty or contains only ASCII whitespace bytes.
   (def blank-p ((s str)) -> bool
     (fx= (trim-left-idx s 0 (len s)) (len s)))
 
-  ;; Scans forward to check whether all bytes in s[i..n) are ASCII decimal digits.
+  ;; Scans forward 8 bytes per step via u64 SWAR to check whether all bytes in s[i..n) are ASCII decimal digits.
   (def- digits-loop ((s str) (i i64) (n i64)) -> bool
     (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((w (bytes-u64-at s i)))
+         (if (u64= (u64-and (u64-or w (u64-or (u64- w 3472328296227680304) (u64+ w 5063812098665367110)))
+                            (u64 9259542123273814144)) 0)
+           (digits-loop s (fx+ i 8) n)
+           nil)))
       ((fx>= i n) t)
       ((digit-byte-p (byte s i)) (digits-loop s (fx+ i 1) n))
       (t nil)))
@@ -184,13 +219,15 @@
 
   ;; ---- Trimming ----
 
-  ;; Advances past both JSON whitespace and the extra vertical-tab/form-feed bytes accepted by str.
+  ;; Advances past ASCII whitespace with an inline 1-byte fast reject before SIMD bytes-skip-ws.
   (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
-    (let ((j (bytes-skip-ws s i)))
-      (if (and (fx< j n)
-               (let ((b (byte s j))) (or (fx= b 11) (fx= b 12))))
-        (trim-left-idx s (fx+ j 1) n)
-        j)))
+    (if (or (fx>= i n) (not (ws-byte-p (byte s i))))
+      i
+      (let ((j (bytes-skip-ws s i)))
+        (if (and (fx< j n)
+                 (let ((b (byte s j))) (or (fx= b 11) (fx= b 12))))
+          (trim-left-idx s (fx+ j 1) n)
+          j))))
 
   ;; Scalar trailing-whitespace scan over s[lo..hi).
   (def- trim-right-scalar ((s str) (lo i64) (hi i64)) -> i64
@@ -198,36 +235,18 @@
       (trim-right-scalar s lo (fx- hi 1))
       hi))
 
-  ;; Scans trailing ASCII whitespace 8 bytes per branch using two inlined 32-bit SWAR masks, then 4 bytes and scalar.
-  ;; Low-seven-bit lane sums stay <= 254, so carries never cross lanes.
+  ;; Scans trailing ASCII whitespace 8 bytes per step via u64 SWAR, then scalar.
   (def- trim-right-words ((s str) (lo i64) (hi i64)) -> i64
-    (cond
-      ((fx>= (fx- hi lo) 8)
-       (let* ((w0 (bytes-u32-at s (fx- hi 8)))
-              (w1 (bytes-u32-at s (fx- hi 4)))
-              (low0 (fxand w0 2139062143))
-              (tabs0 (fxxor (fx+ low0 2004318071) (fx+ low0 1920103026)))
-              (ns0 (fx+ (fxxor low0 538976288) 2139062143))
-              (m0 (fxor w0 (fxand ns0 (fxxor tabs0 2155905152))))
-              (low1 (fxand w1 2139062143))
-              (tabs1 (fxxor (fx+ low1 2004318071) (fx+ low1 1920103026)))
-              (ns1 (fx+ (fxxor low1 538976288) 2139062143))
-              (m1 (fxor w1 (fxand ns1 (fxxor tabs1 2155905152)))))
-         (cond
-           ((fx= (fxand (fxor m0 m1) 2155905152) 0)
-            (trim-right-words s lo (fx- hi 8)))
-           ((fx= (fxand m1 2155905152) 0) (trim-right-scalar s lo (fx- hi 4)))
-           (t (trim-right-scalar s lo hi)))))
-      ((fx>= (fx- hi lo) 4)
-       (let* ((w (bytes-u32-at s (fx- hi 4)))
-              (low (fxand w 2139062143))
-              (tabs (fxxor (fx+ low 2004318071) (fx+ low 1920103026)))
-              (ns (fx+ (fxxor low 538976288) 2139062143))
-              (m (fxor w (fxand ns (fxxor tabs 2155905152)))))
-         (if (fx= (fxand m 2155905152) 0)
-           (trim-right-scalar s lo (fx- hi 4))
-           (trim-right-scalar s lo hi))))
-      (t (trim-right-scalar s lo hi))))
+    (if (fx>= (fx- hi lo) 8)
+      (let* ((w (bytes-u64-at s (fx- hi 8)))
+             (lo7 (u64-and w (u64 9187201950435737471)))
+             (tabs (u64-xor (u64+ lo7 (u64 8608480567731124087)) (u64+ lo7 (u64 8246779703540740722))))
+             (ns (u64+ (u64-xor lo7 (u64 2314885530818453536)) (u64 9187201950435737471)))
+             (m (u64-or w (u64-and ns (u64-not tabs)))))
+        (if (u64= (u64-and m (u64 9259542123273814144)) 0)
+          (trim-right-words s lo (fx- hi 8))
+          (trim-right-scalar s lo hi)))
+      (trim-right-scalar s lo hi)))
 
   ;; Finds the end index before any trailing ASCII whitespace; exits in one byte check when already trimmed.
   (def- trim-right-idx ((s str) (lo i64) (hi i64)) -> i64
@@ -502,21 +521,54 @@
           ((<= nsuf max-len) (cat (sub s 0 (utf8-cut s (fx- max-len nsuf))) suffix))
           (t (sub s 0 (utf8-cut s max-len)))))))
 
-  ;; Groups an unsigned digit string into 3-digit comma chunks from right to left.
-  (def- comma-groups ((d str) (end i64) (acc StrList)) -> StrList
-    (if (fx<= end 3)
-      (cons (sub d 0 end) acc)
-      (comma-groups d (fx- end 3) (cons (sub d (fx- end 3) end) acc))))
+  ;; Pushes 1 to 3 leading decimal digits of u (0..999) into sb.
+  (def- push-commas-head ((sb !strbuf) (u i64)) -> !strbuf
+    (cond
+      ((fx>= u 100)
+       (let* ((d2 (fx/ u 100)) (r2 (fx- u (fx* d2 100))) (d1 (fx/ r2 10)) (d0 (fx- r2 (fx* d1 10))))
+         (strbuf-push-byte! (strbuf-push-u16! sb (fxor (fx+ d2 48) (fxshl (fx+ d1 48) 8))) (fx+ d0 48))))
+      ((fx>= u 10)
+       (let* ((d1 (fx/ u 10)) (d0 (fx- u (fx* d1 10))))
+         (strbuf-push-u16! sb (fxor (fx+ d1 48) (fxshl (fx+ d0 48) 8)))))
+      (t (strbuf-push-byte! sb (fx+ u 48)))))
+
+  ;; Formats non-negative fixnum u with comma groups into one pre-sized !strbuf (recursion depth <= 7).
+  (def- push-commas-fx ((u i64) (neg bool)) -> !strbuf
+    (if (fx< u 1000)
+      (let (((sb !strbuf) (strbuf-new 26)))
+        (push-commas-head (if neg (strbuf-push-byte! sb 45) sb) u))
+      (let* ((q (fx/ u 1000))
+             (r (fx- u (fx* q 1000)))
+             (d2 (fx/ r 100)) (r2 (fx- r (fx* d2 100))) (d1 (fx/ r2 10)) (d0 (fx- r2 (fx* d1 10)))
+             ((sb !strbuf) (push-commas-fx q neg)))
+        (strbuf-push-u32! sb (fxor 44 (fxor (fxshl (fx+ d2 48) 8)
+                                            (fxor (fxshl (fx+ d1 48) 16) (fxshl (fx+ d0 48) 24))))))))
+
+  ;; Appends remaining 3-digit comma groups from raw[i..n) into one !strbuf (BigInt path).
+  (def- push-commas-str ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (push-commas-str raw (fx+ i 3) n (strbuf-push-slice! (strbuf-push-byte! sb 44) raw i (fx+ i 3)))))
 
   ;; Formats any exact integer (fixnum or BigInt, negative or positive) with comma thousand separators.
   (def fmt-commas (n) -> str
-    (if (not (numberp n))
-      (error "str/fmt-commas: expected exact integer")
-      (let* ((raw (str n))
-             (neg (starts-with raw "-"))
-             (digits (if neg (sub raw 1 (len raw)) raw))
-             (grouped (string-join (comma-groups digits (len digits) nil) ",")))
-        (if neg (cat "-" grouped) grouped))))
+    (cond
+      ((fixnump n)
+       (cond
+         ((and (fx> n -1000) (fx< n 1000)) (number-to-string n))
+         ((fx= n -1152921504606846976) "-1,152,921,504,606,846,976")
+         (t (strbuf-to-str (push-commas-fx (if (fx< n 0) (fx- 0 n) n) (fx< n 0))))))
+      ((not (numberp n)) (error "str/fmt-commas: expected exact integer"))
+      (t
+       (let* ((raw (str n))
+              (rn (len raw))
+              (start (if (fx= (byte raw 0) 45) 1 0))
+              (dlen (fx- rn start))
+              (g (fxmod dlen 3))
+              (g0 (if (fx= g 0) 3 g))
+              (cut (fx+ start g0))
+              ((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ rn (fx/ dlen 3))) raw 0 cut)))
+         (push-commas-str raw cut rn sb)))))
 
   ;; Returns acc * 10^p for a small non-negative digit count p.
   (def- pow10-loop ((p i64) (acc i64)) -> i64
@@ -667,9 +719,10 @@
 
   ;; Finds one past the last non-space byte of s (only ASCII 0x20 is trimmed).
   (def- rtrim-space-idx ((s str) (hi i64)) -> i64
-    (if (and (fx> hi 0) (fx= (byte s (fx- hi 1)) 32))
-      (rtrim-space-idx s (fx- hi 1))
-      hi))
+    (cond
+      ((fx<= hi 0) 0)
+      ((fx= (byte s (fx- hi 1)) 32) (rtrim-space-idx s (fx- hi 1)))
+      (t hi)))
 
   ;; Removes trailing alignment spaces from a rendered table line but preserves its interior columns.
   (def- trim-table-line ((line str)) -> str
@@ -703,17 +756,49 @@
 
   ;; ---- Strict integer parsing ----
 
+  ;; Single-pass 8-digit u64 SWAR parser for unsigned 1..18-digit decimal substrings s[i..n), or -1 if invalid.
+  (def- parse-fixnum-u ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let* ((w (bytes-u64-at s i))
+              (d (u64- w 3472328296227680304))
+              (bad (u64-and (u64-or w (u64-or d (u64+ w 5063812098665367110))) (u64 9259542123273814144))))
+         (if (not (u64= bad 0))
+           -1
+           (let* ((v1 (u64-and (u64-shr (u64* d 2561) 8) 71777214294589695))
+                  (v2 (u64-and (u64-shr (u64* v1 6553601) 16) 281470681808895))
+                  (v8-raw (u64-shr (u64* v2 42949672960001) 32))
+                  (v8 (if (fixnump v8-raw) v8-raw 0)))
+             (parse-fixnum-u s (fx+ i 8) n (fx+ (fx* acc 100000000) v8))))))
+      ((fx>= i n) acc)
+      (t
+       (let ((d (fx- (byte s i) 48)))
+         (if (and (fx>= d 0) (fx<= d 9))
+           (parse-fixnum-u s (fx+ i 1) n (fx+ (fx* acc 10) d))
+           -1)))))
+
   ;; Parses an unsigned base-10 integer (ASCII digits only, supports BigInt up to 4300 digits so the quadratic
   ;; BigInt conversion stays bounded), returning nil on invalid or over-long input.
   (def parse-uint (s)
-    (if (and (stringp s) (fx<= (len s) 4300) (digits-p s))
-      (string-to-number s)
-      nil))
+    (if (not (stringp s))
+      nil
+      (let ((n (len s)))
+        (cond
+          ((or (fx= n 0) (fx> n 4300)) nil)
+          ((fx<= n 18) (let ((v (parse-fixnum-u s 0 n 0))) (if (fx>= v 0) v nil)))
+          ((digits-loop s 0 n) (string-to-number s))
+          (t nil)))))
 
   ;; Parses a strictly positive base-10 integer (>= 1, supports BigInt), returning nil on zero or invalid input.
   (def parse-pos-int (s)
-    (let ((v (parse-uint s)))
-      (if (and v (>= v 1)) v nil)))
+    (if (not (stringp s))
+      nil
+      (let ((n (len s)))
+        (cond
+          ((or (fx= n 0) (fx> n 4300)) nil)
+          ((fx<= n 18) (let ((v (parse-fixnum-u s 0 n 0))) (if (fx>= v 1) v nil)))
+          ((digits-loop s 0 n) (let ((v (string-to-number s))) (if (>= v 1) v nil)))
+          (t nil)))))
 
   ;; Parses a base-10 integer with optional leading '-' and ASCII digits only (BigInt up to 4300 digits), returning
   ;; nil if invalid or over-long.
@@ -721,16 +806,21 @@
     (if (not (stringp s))
       nil
       (let ((n (len s)))
-        (cond
-          ((fx= n 0) nil)
-          ((fx> n 4301) nil)
-          ((and (fx= n 4301) (not (fx= (byte s 0) 45))) nil)
-          ((fx= (byte s 0) 45)
-           (if (and (fx> n 1) (digits-loop s 1 n))
-             (string-to-number s)
-             nil))
-          ((digits-loop s 0 n) (string-to-number s))
-          (t nil)))))
+        (if (or (fx= n 0) (fx> n 4301))
+          nil
+          (let* ((neg (fx= (byte s 0) 45))
+                 (start (if neg 1 0))
+                 (dlen (fx- n start)))
+            (cond
+              ((or (fx= dlen 0) (fx> dlen 4300)) nil)
+              ((fx<= dlen 18)
+               (let ((v (parse-fixnum-u s start n 0)))
+                 (cond
+                   ((fx< v 0) nil)
+                   (neg (fx- 0 v))
+                   (t v))))
+              ((digits-loop s start n) (string-to-number s))
+              (t nil)))))))
 
   ;; ---- O(n log n) tail-recursive bottom-up merge sort & stats ----
 
@@ -823,30 +913,46 @@
       xs
       (drop-run (cdr xs) (fx- n 1))))
 
-  ;; Merges two adjacent runs of at most nx and ny elements, taking the left element on ties to stay stable.
-  (def- (merge-run (a Ord)) ((xs (list a)) (ys (list a)) (nx i64) (ny i64) (acc (list a))) -> (list a)
+  ;; Merges two adjacent runs (ascending when asc, descending right/left when nil) into reversed acc (stable on ties).
+  (def- (merge-run (a Ord)) ((xs (list a)) (ys (list a)) (nx i64) (ny i64) (asc bool) (acc (list a))) -> (list a)
     (cond
       ((or (fx<= nx 0) (null xs)) (push-run ys ny acc))
       ((or (fx<= ny 0) (null ys)) (push-run xs nx acc))
-      ((fx<= (cmp (car xs) (car ys)) 0) (merge-run (cdr xs) ys (fx- nx 1) ny (cons (car xs) acc)))
-      (t (merge-run xs (cdr ys) nx (fx- ny 1) (cons (car ys) acc)))))
+      (t
+       (let ((c (cmp (car xs) (car ys))))
+         (if (if asc (fx<= c 0) (fx>= c 0))
+           (merge-run (cdr xs) ys (fx- nx 1) ny asc (cons (car xs) acc))
+           (merge-run xs (cdr ys) nx (fx- ny 1) asc (cons (car ys) acc)))))))
 
-  ;; Runs one bottom-up pass merging adjacent width-w runs, leaving the pass output reversed in acc.
-  (def- (merge-pass (a Ord)) ((xs (list a)) (w i64) (acc (list a))) -> (list a)
+  ;; Merges consecutive width-w pairs in direction asc into reversed acc.
+  (def- (merge-pass (a Ord)) ((xs (list a)) (w i64) (asc bool) (acc (list a))) -> (list a)
     (if (null xs)
       acc
       (let ((ys (drop-run xs w)))
-        (merge-pass (drop-run ys w) w (merge-run xs ys w w acc)))))
+        (merge-pass (drop-run ys w) w asc (merge-run xs ys w w asc acc)))))
 
-  ;; Doubles the run width until one run spans the list, undoing each pass reversal as it goes.
-  (def- (merge-rounds (a Ord)) ((xs (list a)) (w i64) (n i64)) -> (list a)
+  ;; Runs one bottom-up pass: ascending merges straight through; descending peels the leading partial run (n mod 2w).
+  (def- (merge-step (a Ord)) ((xs (list a)) (w i64) (n i64) (asc bool)) -> (list a)
+    (if asc
+      (merge-pass xs w t nil)
+      (let ((rem (fxand n (fx- (fxshl w 1) 1))))
+        (cond
+          ((fx= rem 0) (merge-pass xs w nil nil))
+          ((fx<= rem w) (merge-pass (drop-run xs rem) w nil (push-run xs rem nil)))
+          (t (let* ((rlen (fx- rem w))
+                    (ys (drop-run xs rlen)))
+               (merge-pass (drop-run ys w) w nil (merge-run xs ys rlen w nil nil))))))))
+
+  ;; Alternates ascending and descending merge passes (eliminating log2(n) full list reversals).
+  (def- (merge-rounds (a Ord)) ((xs (list a)) (w i64) (n i64) (asc bool)) -> (list a)
     (if (fx>= w n)
-      xs
-      (merge-rounds (rev-append (merge-pass xs w nil) nil) (fx* w 2) n)))
+      (if asc xs (rev-append xs nil))
+      (merge-rounds (merge-step xs w n asc) (fxshl w 1) n (not asc))))
 
   ;; Stably sorts any Ord list in ascending order in O(n log n) time and O(1) stack, monomorphized per type.
   (def (sort-ord (a Ord)) ((xs (list a))) -> (list a)
-    (merge-rounds xs 1 (length xs)))
+    (let ((n (length xs)))
+      (if (fx<= n 1) xs (merge-rounds xs 1 n t))))
 
   ;; Copies strings from xs into a flat mutable (!vec str) for zero-cons cache-local stable mergesort.
   (def- fill-str-vec ((xs StrList) (v (!vec str)) (i i64)) -> (!vec str)
@@ -1370,23 +1476,27 @@
 
   ;; ---- Hex encoding & decoding ----
 
-  ;; Lowercase hex alphabet table for branchless nibble lookup.
-  (def- hex-digits () -> str "0123456789abcdef")
+  ;; Encodes one 4-bit nibble (0..15) as its lowercase ASCII hex byte without a lookup table.
+  (def- hex-nib-char ((nib i64)) -> i64
+    (fx+ nib (if (fx< nib 10) 48 87)))
 
-  ;; Writes 2x-unrolled lowercase hex pairs for s[i..n) into pre-sized out via branchless LUT.
+  ;; Writes zero-LUT branchless u64 SWAR lowercase hex (4B->8B per step, then 1B->2B tail) into pre-sized out.
   (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
-    (let ((hd (hex-digits)))
-      (cond
-        ((fx<= (fx+ i 2) n)
-         (let* ((b0 (byte s i)) (b1 (byte s (fx+ i 1)))
-                ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! out (byte hd (fxshr b0 4))) (byte hd (fxand b0 15))))
-                ((o2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! o1 (byte hd (fxshr b1 4))) (byte hd (fxand b1 15)))))
-           (bytes-to-hex-loop s (fx+ i 2) n o2)))
-        ((fx>= i n) (strbuf-to-str out))
-        (t
-         (let ((b (byte s i)))
-           (bytes-to-hex-loop s (fx+ i 1) n
-                              (strbuf-push-byte! (strbuf-push-byte! out (byte hd (fxshr b 4))) (byte hd (fxand b 15)))))))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((x (u64 (bytes-u32-at s i)))
+              (t1 (u64-or (u64-and x 65535) (u64-shl (u64-and x 4294901760) 16)))
+              (t2 (u64-or (u64-and t1 1095216660735) (u64-shl (u64-and t1 280375465148160) 8)))
+              (nib (u64-or (u64-and (u64-shr t2 4) 4222189076152335)
+                           (u64-shl (u64-and t2 4222189076152335) 8)))
+              (ge10 (u64-shr (u64-and (u64+ nib 434041037028460038) 1157442765409226768) 4))
+              (enc (u64+ (u64+ nib 3472328296227680304) (u64* ge10 39))))
+         (bytes-to-hex-loop s (fx+ i 4) n (strbuf-push-u64! out enc))))
+      ((fx>= i n) (strbuf-to-str out))
+      (t
+       (let ((b (byte s i)))
+         (bytes-to-hex-loop s (fx+ i 1) n
+           (strbuf-push-u16! out (fxor (hex-nib-char (fxshr b 4)) (fxshl (hex-nib-char (fxand b 15)) 8))))))))
 
   ;; Encodes an arbitrary byte string (such as a sha256 digest) as lowercase hexadecimal.
   (def bytes-to-hex ((s str)) -> str
@@ -1404,15 +1514,40 @@
       ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
       (t -1)))
 
-  ;; Decodes consecutive hex character pairs in s[i..n) into out (one byte per pair), returning nil on any invalid digit.
+  ;; Decodes hex pairs via zero-LUT branchless 4-constant u64 SWAR (16B->8B, then 2B->1B tail), returning nil on invalid input.
   (def- hex-to-bytes-loop ((s str) (i i64) (n i64) (out !strbuf)) -> (? str)
-    (if (fx>= i n)
-      (strbuf-to-str out)
-      (let ((hi (hex-val (byte s i)))
-            (lo (hex-val (byte s (fx+ i 1)))))
-        (if (or (fx< hi 0) (fx< lo 0))
-          nil
-          (hex-to-bytes-loop s (fx+ i 2) n (strbuf-push-byte! out (fxor (fxshl hi 4) lo)))))))
+    (cond
+      ((fx<= (fx+ i 16) n)
+       (let* ((w0 (bytes-u64-at s i))
+              (w1 (bytes-u64-at s (fx+ i 8)))
+              (g0 (u64-and w0 4629771061636907072))
+              (l0 (u64-and w0 1085102592571150095))
+              (g02 (u64-shr g0 2))
+              (n0 (u64+ l0 (u64-or (u64-shr g0 3) (u64-shr g0 6))))
+              (h0 (u64-xor (u64-or (u64-xor w0 l0) (u64-shr g0 1)) (u64-xor (u64-xor 3472328296227680304 g0) g02)))
+              (r0 (u64-and (u64-or n0 (u64-xor (u64+ n0 434041037028460038) g02)) 1157442765409226768))
+              (g1 (u64-and w1 4629771061636907072))
+              (l1 (u64-and w1 1085102592571150095))
+              (g12 (u64-shr g1 2))
+              (n1 (u64+ l1 (u64-or (u64-shr g1 3) (u64-shr g1 6))))
+              (h1 (u64-xor (u64-or (u64-xor w1 l1) (u64-shr g1 1)) (u64-xor (u64-xor 3472328296227680304 g1) g12)))
+              (r1 (u64-and (u64-or n1 (u64-xor (u64+ n1 434041037028460038) g12)) 1157442765409226768)))
+         (if (not (u64= (u64-or (u64-or h0 r0) (u64-or h1 r1)) 0))
+           nil
+           (let* ((p0 (u64-and (u64-or (u64-shl n0 4) (u64-shr n0 8)) 71777214294589695))
+                  (q0 (u64-and (u64-or p0 (u64-shr p0 8)) 281470681808895))
+                  (o0 (u64-and (u64-or q0 (u64-shr q0 16)) 4294967295))
+                  (p1 (u64-and (u64-or (u64-shl n1 4) (u64-shr n1 8)) 71777214294589695))
+                  (q1 (u64-and (u64-or p1 (u64-shr p1 8)) 281470681808895))
+                  (o1 (u64-shl (u64-or q1 (u64-shr q1 16)) 32)))
+             (hex-to-bytes-loop s (fx+ i 16) n (strbuf-push-u64! out (u64-or o0 o1)))))))
+      ((fx>= i n) (strbuf-to-str out))
+      (t
+       (let ((hi (hex-val (byte s i)))
+             (lo (hex-val (byte s (fx+ i 1)))))
+         (if (or (fx< hi 0) (fx< lo 0))
+           nil
+           (hex-to-bytes-loop s (fx+ i 2) n (strbuf-push-byte! out (fxor (fxshl hi 4) lo))))))))
 
   ;; True when every byte of s[i..n) is an ASCII hex digit, so an oversized decode fails exactly as it used to.
   (def- all-hex? ((s str) (i i64) (n i64)) -> bool
