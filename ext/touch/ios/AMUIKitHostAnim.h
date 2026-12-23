@@ -30,67 +30,45 @@
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (uint32_t i = 0U; i < n; ++i) {
-      uint8_t si = outs[i].slot_index;
-      BOOL isHero = (si < AM_ANIM_MAX_SLOTS) && ((_animHeroMask & (1ULL << si)) != 0ULL);
-      AmAnimHandle slotHandle = (si < AM_ANIM_MAX_SLOTS) ? _animSlotHandles[si] : AM_ANIM_INVALID_HANDLE;
-      if (outs[i].settled && si < AM_ANIM_MAX_SLOTS) {
-        _animSlotHandles[si] = AM_ANIM_INVALID_HANDLE;
-        _animHeroMask &= ~(1ULL << si);
-      }
       AMUIKitNode *node = node_map_get(&_nodes, outs[i].node_id);
+      /* Typed Alien-S tick plan: retires settled slots (handle + hero bit), then 1 alpha / 2 corner radius in dv,
+       * 3 transform fields in xf, 4 hero progress in dv with st[1] = the pre-settle slot handle. */
+      int32_t xf[4] = {node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8};
+      int64_t st[2] = {(int64_t)_animHeroMask, 0};
+      double dv = 0.0;
+      int64_t act = am_uikit_s_anim_out((const uint32_t *)(const void *)&outs[i], (uint16_t *)(void *)_animSlotHandles,
+                                        st, (uint32_t *)(void *)xf, &dv);
+      _animHeroMask = (uint64_t)st[0];
       if (!node || !node.view) continue;
       UIView *v = node.view;
-      switch (outs[i].prop_kind) {
-        case AM_ANIM_PROP_OPACITY_Q8:
-          v.alpha = am_uikit_s_clamp_finite((CGFloat)outs[i].value / 256.0, 0.0, 1.0, 0.0);
-          node.hasOpacityQ8 = NO;
-          break;
-        case AM_ANIM_PROP_RADIUS_Q4:
-          v.layer.cornerRadius = am_uikit_s_clamp_finite((CGFloat)outs[i].value / 16.0, 0.0, INFINITY, 0.0);
-          node.hasRadiusQ4 = NO;
-          break;
-        case AM_ANIM_PROP_SCALE_Q8: {
-          int32_t sc = outs[i].value;
-          node.scaleQ8 = (sc < 1) ? 1 : sc;
-          v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
-          break;
-        }
-        case AM_ANIM_PROP_TRANSLATE_X_Q4:
-          node.translateXQ4 = outs[i].value;
-          v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
-          break;
-        case AM_ANIM_PROP_TRANSLATE_Y_Q4:
-          node.translateYQ4 = outs[i].value;
-          v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
-          break;
-        case AM_ANIM_PROP_ROTATE_Q4:
-          node.rotateQ4 = outs[i].value;
-          v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
-          break;
-        case AM_ANIM_PROP_HERO_PROGRESS_Q8: {
-          if (isHero) {
-            AmHeroRect hr;
-            /* Mid-flight: am_anim_hero_get_rect populates hr and returns true.
-             * Settled tick: am_anim_tick already retired the slot, so fallback
-             * evaluates the final clamped geometry via am_anim_hero_eval. */
-            BOOL midFlight = am_anim_hero_get_rect(&_animEngine, slotHandle, &hr);
-            if (!midFlight) {
-              double p = (double)outs[i].value / 256.0;
-              hr = am_anim_hero_eval(&_animHeroFrom[si], &_animHeroTo[si], p);
-            }
-            double g[6]; /* Typed Alien-S: {bounds w, h, center x, y, radius, alpha}, MAX(0, .) clamped */
-            (void)am_uikit_s_hero_geom((const float *)(const void *)&hr, g);
-            v.bounds = CGRectMake(0.0, 0.0, g[0], g[1]);
-            v.center = CGPointMake(g[2], g[3]);
-            v.layer.cornerRadius = g[4];
-            v.alpha = g[5];
-            node.hasRadiusQ4 = NO;
-            node.hasOpacityQ8 = NO;
-          }
-          break;
-        }
-        default:
-          break;
+      if (act == 1) {
+        v.alpha = dv;
+        node.hasOpacityQ8 = NO;
+      } else if (act == 2) {
+        v.layer.cornerRadius = dv;
+        node.hasRadiusQ4 = NO;
+      } else if (act == 3) {
+        node.translateXQ4 = xf[0];
+        node.translateYQ4 = xf[1];
+        node.rotateQ4 = xf[2];
+        node.scaleQ8 = xf[3];
+        v.transform = am_uikit_build_transform(xf[0], xf[1], xf[2], xf[3]);
+      } else if (act == 4) {
+        uint8_t si = outs[i].slot_index;
+        AmAnimHandle slotHandle = {(uint16_t)st[1], (uint16_t)(st[1] >> 16)};
+        AmHeroRect hr;
+        /* Mid-flight: am_anim_hero_get_rect populates hr. Settled tick: am_anim_tick already retired the slot,
+         * so am_anim_hero_eval evaluates the final clamped geometry at progress dv. */
+        if (!am_anim_hero_get_rect(&_animEngine, slotHandle, &hr))
+          hr = am_anim_hero_eval(&_animHeroFrom[si], &_animHeroTo[si], dv);
+        double g[6]; /* Typed Alien-S: {bounds w, h, center x, y, radius, alpha}, MAX(0, .) clamped */
+        (void)am_uikit_s_hero_geom((const float *)(const void *)&hr, g);
+        v.bounds = CGRectMake(0.0, 0.0, g[0], g[1]);
+        v.center = CGPointMake(g[2], g[3]);
+        v.layer.cornerRadius = g[4];
+        v.alpha = g[5];
+        node.hasRadiusQ4 = NO;
+        node.hasOpacityQ8 = NO;
       }
     }
     [CATransaction commit];

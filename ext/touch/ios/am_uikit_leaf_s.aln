@@ -265,7 +265,8 @@
 ;; UIKit enum plans (values pinned by AMUIKitHost.m _Static_asserts). sel 0: AM text align -> NSTextAlignment;
 ;; 1: AM image fit -> UIViewContentMode; 2: AM_INPUT_* -> UIKeyboardType | secure << 8 | no-autocorrect << 9;
 ;; 3: AM_RETURN_* -> UIReturnKeyType; 4: UIGestureRecognizerState -> AM_GEST_PHASE_*;
-;; 5: UISwipeGestureRecognizerDirection -> dir | (u16 dx) << 8 | (u16 dy) << 24. Unknown sel -> -1.
+;; 5: UISwipeGestureRecognizerDirection -> dir | (u16 dx) << 8 | (u16 dy) << 24;
+;; 6: AM_SHEET_DETENT_* -> 1 medium | 2 large | 4 select medium (unknown -> large). Unknown sel -> -1.
 (def am_uikit_s_ui_enum ((sel i64) (x i64)) -> i64
   (cond
     ((= sel 0) (return (cond ((= x 1) 1) ((= x 2) 2) (t 0))))
@@ -280,6 +281,7 @@
                    ((= x 4) (bit-or 3 (shl 64512 24)))
                    ((= x 8) (bit-or 4 (shl 1024 24)))
                    (t (bit-or 2 (shl 1024 8))))))
+    ((= sel 6) (return (cond ((= x 1) 1) ((= x 2) 7) (t 2))))
     (t (return -1))))
 
 ;; UITextField edit revision: base = max(text_rev, local_rev) as u32. base >= AM_ROLLOVER_LIMIT - 2 -> -1 (reset);
@@ -537,3 +539,110 @@
         (ptr-put-f64! out k (f64/ (i64->f64 (bit-and (shr u (- 24 (shl k 3))) 255)) 255.0))
         (set! k (+ k 1))))
     (return (bit-and (bit-xor (bit-xor u (shr u 8)) (bit-xor (shr u 16) (shr u 24))) 63))))
+
+;; Semantic `chrome:*` style spec for role id 1 root .. 11 heart_burst (dark 0/1 picks the card variant). Fills
+;; out[7] = {bg alpha, border w, border alpha, shadow opacity, shadow radius, shadow offset y, corner radius} (unused
+;; slots 0, bg alpha 1). Returns color codes bg | border << 3 | shadow << 6 (0 untouched, 1 clear, 2 systemBlue,
+;; 3 secondarySystemFill, 4 white, 5 separator, 6 black) | blur << 9 (1 system, 2 chrome, 3 ultra-thin dark material)
+;; | 0x800 border w | 0x1000 shadow opacity | 0x2000 radius | 0x4000 continuous curve | 0x8000 no clip | 0x10000
+;; sync blur layout. A shadow color also applies the radius and offset. Bad id / dark flag or NULL out -> -1.
+(def am_uikit_s_chrome_style ((id i64) (dark i64) (out (ptr f64 mut))) -> i64
+  (if (or (ptr-null? out) (< id 1) (> id 11) (< dark 0) (> dark 1)) (return -1))
+  (let ((k i64 1))
+    (while (< k 7)
+      (ptr-put-f64! out k 0.0)
+      (set! k (+ k 1)))
+    (ptr-put-f64! out 0 (if (= id 5) 0.15 1.0))
+    (cond
+      ((= id 1) (return 32768))
+      ((= id 2) (return (bit-or (bit-or 1 (shl 2 9)) (bit-or 32768 65536))))
+      ((= id 4)
+       (ptr-put-f64! out 1 0.5)
+       (ptr-put-f64! out 2 0.26)
+       (return (bit-or (bit-or 1 (shl 4 3)) (bit-or (shl 3 9) (bit-or 2048 65536)))))
+      ((= id 5)
+       (ptr-put-f64! out 6 18.0)
+       (return (bit-or 2 (bit-or 8192 16384))))
+      ((= id 6)
+       (ptr-put-f64! out 1 0.5)
+       (ptr-put-f64! out 2 0.22)
+       (return (bit-or (bit-or 3 (shl 5 3)) (bit-or 2048 16384))))
+      ((= id 7) (return (bit-or 2 (bit-or 2048 16384))))
+      ((= id 8) (return (bit-or 3 16384)))
+      ((and (= id 10) (= dark 1))
+       (ptr-put-f64! out 1 0.5)
+       (ptr-put-f64! out 2 0.10)
+       (return (bit-or (shl 4 3) (bit-or 2048 (bit-or 4096 16384)))))
+      (t
+       ;; Shadowed: 3 tabbar (black .14 / 14 / 4), 9 fab (systemBlue .30 / 10 / 4), 10 light card (black .06 / 10 / 3,
+       ;; border w 0), 11 heart_burst (black .42 / 10 / 4).
+       (ptr-put-f64! out 3 (cond ((= id 3) 0.14) ((= id 9) 0.30) ((= id 10) 0.06) (t 0.42)))
+       (ptr-put-f64! out 4 (if (= id 3) 14.0 10.0))
+       (ptr-put-f64! out 5 (if (= id 10) 3.0 4.0))
+       (return
+         (cond
+           ((= id 3) (bit-or (bit-or 1 (shl 6 6)) (bit-or (shl 1 9) (bit-or 4096 (bit-or 32768 65536)))))
+           ((= id 9) (bit-or (bit-or 2 (shl 2 6)) (bit-or 4096 16384)))
+           ((= id 10) (bit-or (shl 6 6) (bit-or 2048 (bit-or 4096 16384))))
+           (t (bit-or (shl 6 6) 4096))))))))
+
+;; am_anim_tick output plan. rec = AmAnimOut as u32[3] {node_id, kind | fmt << 8 | settled << 16 | slot << 24,
+;; value}; hs = AmAnimHandle[64] as u16[128] {u16 slot, u16 gen}; st[2] = {hero slot mask, out: pre-settle handle};
+;; xf[4] = {tx Q4, ty Q4, rot Q4, scale Q8}. A settled slot < 64 retires (handle {0xFFFF, 0}, hero bit cleared).
+;; Returns 1 alpha clamp(v / 256, 0, 1) or 2 corner radius max(0, v / 16) in dv[0], 3 transform field set in xf
+;; (scale >= 1), 4 hero progress v / 256 in dv[0] (hero slots only), 0 ignore, -1 on a NULL pointer.
+(def am_uikit_s_anim_out ((rec (ptr u32)) (hs (ptr u16 mut)) (st (ptr i64 mut)) (xf (ptr u32 mut))
+                          (dv (ptr f64 mut))) -> i64
+  (if (or (ptr-null? rec) (ptr-null? hs) (ptr-null? st) (ptr-null? xf) (ptr-null? dv)) (return -1))
+  (let* ((w i64 (ptr-load-u32 rec 1))
+         (kind i64 (bit-and w 255))
+         (si i64 (bit-and (shr w 24) 255))
+         (hi i64 (shl si 1))
+         (v i64 (ptr-load-u32 rec 2))
+         (sv i64 (if (>= v 2147483648) (- v 4294967296) v))
+         (mask i64 (ptr-load-i64 st 0))
+         (bit i64 (if (< si 64) (shl 1 si) 0))
+         (hero i64 (if (= (bit-and mask bit) 0) 0 1)))
+    (ptr-put-i64! st 1
+      (if (< si 64) (bit-or (ptr-load-u16 hs hi) (shl (ptr-load-u16 hs (+ hi 1)) 16)) 65535))
+    (if (and (!= (bit-and (shr w 16) 255) 0) (< si 64))
+      (progn
+        (ptr-put-u16! hs hi 65535)
+        (ptr-put-u16! hs (+ hi 1) 0)
+        (ptr-put-i64! st 0 (bit-and mask (bit-xor bit -1)))))
+    (cond
+      ((= kind 8)
+       (let ((a f64 (f64/ (i64->f64 sv) 256.0)))
+         (ptr-put-f64! dv 0 (cond ((= (f64-lt a 0.0) 1) 0.0) ((= (f64-gt a 1.0) 1) 1.0) (t a)))
+         (return 1)))
+      ((= kind 5)
+       (let ((r f64 (f64/ (i64->f64 sv) 16.0)))
+         (ptr-put-f64! dv 0 (if (= (f64-lt r 0.0) 1) 0.0 r))
+         (return 2)))
+      ((= kind 23) (ptr-put-u32! xf 3 (if (< sv 1) 1 v)) (return 3))
+      ((and (>= kind 24) (<= kind 26)) (ptr-put-u32! xf (- kind 24) v) (return 3))
+      ((and (= kind 32) (= hero 1)) (ptr-put-f64! dv 0 (f64/ (i64->f64 sv) 256.0)) (return 4))
+      (t (return 0)))))
+
+;; AmViewKind traits (values pinned by AMUIKitHost.m _Static_asserts): 1 font-bearing (text, button, text field) |
+;; reuse pool << 1 (1 UILabel text, 2 UIImageView image, 3 plain UIView box / v-h-z stack / spacer) | 8 tap
+;; gesture (box .. text, image). Scroll view, lazy list, toggle, native and kinds outside 0..12 -> 0.
+(def am_uikit_s_kind_bits ((k i64)) -> i64
+  (cond
+    ((or (< k 0) (> k 12)) (return 0))
+    ((<= k 3) (return 14))
+    ((= k 4) (return 11))
+    ((or (= k 5) (= k 6)) (return 1))
+    ((= k 7) (return 12))
+    ((= k 11) (return 6))
+    (t (return 0))))
+
+;; Remote image admission. mode 0 (a = HTTP status): status 200, a 1..4 MiB body and am_uikit_s_img_magic_ok -> 1;
+;; mode 1 (a, b = decoded pixel w, h): 1..4096 each and w * h <= 2^24 -> NSCache cost w * h * 4. Otherwise 0.
+(def am_uikit_s_img_gate ((d (slice u8)) (mode i64) (a i64) (b i64)) -> i64
+  (if (= mode 1)
+    (progn
+      (if (or (< a 1) (> a 4096) (< b 1) (> b 4096)) (return 0))
+      (return (if (> (* a b) 16777216) 0 (* (* a b) 4)))))
+  (if (or (!= mode 0) (!= a 200) (slice-null? d) (< (len d) 1) (> (len d) 4194304)) (return 0))
+  (return (call-leaf am_uikit_s_img_magic_ok d)))

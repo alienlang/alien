@@ -39,10 +39,30 @@ _Static_assert(NSTextAlignmentLeft == 0 && NSTextAlignmentCenter == 1 && NSTextA
                AM_GEST_PHASE_END == 2 && AM_GEST_PHASE_CANCEL == 3 && AM_PRES_SHEET == 2 && AM_PRES_ALERT == 3 &&
                AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_EVENT_BUF_MAX_BYTES - AM_AMEV_HDR_SIZE - AM_AMEV_REC_HDR_SIZE ==
                1048512U, "am_uikit_s_* mirrored UIKit enums");
-/* am_uikit_s_hero_geom reads AmHeroRect as float[6] {x, y, w, h, radius, opacity}. */
-#define AMH_F(f, o) (offsetof(AmHeroRect, f) == (o) && _Generic(((AmHeroRect *)0)->f, float: 1, default: 0))
-_Static_assert(sizeof(AmHeroRect) == 24U && AMH_F(x, 0U) && AMH_F(y, 4U) && AMH_F(w, 8U) && AMH_F(h, 12U) &&
-               AMH_F(radius, 16U) && AMH_F(opacity, 20U), "am_uikit_s_hero_geom AmHeroRect ABI");
+/* am_uikit_s_hero_geom reads AmHeroRect as float[6] {x, y, w, h, radius, opacity}; am_uikit_s_anim_out reads
+ * AmAnimOut as u32[3] {node_id, kind | fmt << 8 | settled << 16 | slot << 24, i32 value} and AmAnimHandle as u32. */
+#define AMH_F(T, f, o, ty) (offsetof(T, f) == (o) && _Generic(((T *)0)->f, ty: 1, default: 0))
+_Static_assert(sizeof(AmHeroRect) == 24U && AMH_F(AmHeroRect, x, 0U, float) && AMH_F(AmHeroRect, y, 4U, float) &&
+               AMH_F(AmHeroRect, w, 8U, float) && AMH_F(AmHeroRect, h, 12U, float) &&
+               AMH_F(AmHeroRect, radius, 16U, float) && AMH_F(AmHeroRect, opacity, 20U, float),
+               "am_uikit_s_hero_geom AmHeroRect ABI");
+_Static_assert(sizeof(AmAnimOut) == 12U && _Alignof(AmAnimOut) >= _Alignof(uint32_t) &&
+               AMH_F(AmAnimOut, node_id, 0U, uint32_t) && AMH_F(AmAnimOut, prop_kind, 4U, uint8_t) &&
+               AMH_F(AmAnimOut, value_format, 5U, uint8_t) && AMH_F(AmAnimOut, settled, 6U, uint8_t) &&
+               AMH_F(AmAnimOut, slot_index, 7U, uint8_t) && AMH_F(AmAnimOut, value, 8U, int32_t) &&
+               sizeof(AmAnimHandle) == 4U && _Alignof(AmAnimHandle) >= _Alignof(uint16_t) &&
+               AMH_F(AmAnimHandle, slot, 0U, uint16_t) && AMH_F(AmAnimHandle, generation, 2U, uint16_t) &&
+               AM_ANIM_MAX_SLOTS == 64U && AM_ANIM_INVALID_SLOT == 0xFFFFU && AM_ANIM_PROP_RADIUS_Q4 == 5 &&
+               AM_ANIM_PROP_OPACITY_Q8 == 8 && AM_ANIM_PROP_SCALE_Q8 == 23 && AM_ANIM_PROP_TRANSLATE_X_Q4 == 24 &&
+               AM_ANIM_PROP_TRANSLATE_Y_Q4 == 25 && AM_ANIM_PROP_ROTATE_Q4 == 26 &&
+               AM_ANIM_PROP_HERO_PROGRESS_Q8 == 32, "am_uikit_s_anim_out AmAnimOut / AmAnimHandle ABI");
+#undef AMH_F
+/* am_uikit_s_kind_bits and am_uikit_s_ui_enum(6) mirror AmViewKind and AM_SHEET_DETENT_*. */
+_Static_assert(AM_VIEW_BOX == 0 && AM_VIEW_VSTACK == 1 && AM_VIEW_HSTACK == 2 && AM_VIEW_ZSTACK == 3 &&
+               AM_VIEW_TEXT == 4 && AM_VIEW_BUTTON == 5 && AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_IMAGE == 7 &&
+               AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 && AM_VIEW_TOGGLE == 10 && AM_VIEW_SPACER == 11 &&
+               AM_VIEW_NATIVE == 12 && AM_SHEET_DETENT_LARGE == 0 && AM_SHEET_DETENT_MEDIUM == 1 &&
+               AM_SHEET_DETENT_MEDIUM_AND_LARGE == 2, "am_uikit_s_kind_bits / ui_enum(6) mirrored enums");
 
 CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
                                            int32_t rotQ4, int32_t scaleQ8) {
@@ -337,9 +357,6 @@ static AMUIKitNode *nodeForView(AMUIKitViewController *vc, UIView *v) {
 }
 static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n);
 static void applyTextFieldFormProp(AMUIKitNode *n, uint16_t p, int32_t x);
-static bool supportsGestureTap(AmViewKind kind) {
-  return kind <= AM_VIEW_TEXT || kind == AM_VIEW_IMAGE;
-}
 static void applyPendingText(AMUIKitViewController *vc, AMUIKitNode *n) {
   if (n.kind != AM_VIEW_TEXT_FIELD || n.pendingText == nil ||
       n.pendingTextRev == 0)
@@ -561,6 +578,12 @@ static void resetPooledView(UIView *v) {
     [v setNeedsDisplay];
   }
 }
+/* Reuse the newest pooled view (ui_destroy refills each pool up to 64), else allocate a fresh cls instance. */
+static id popPooled(NSMutableArray *pool, Class cls) {
+  id x = pool.lastObject;
+  if (x) [pool removeLastObject];
+  return x ?: [cls new];
+}
 static int ui_create(void *c, uint32_t id, AmViewKind k) {
   AMUIKitViewController *vc = VC(c);
   if (!id || N(vc, id))
@@ -568,21 +591,14 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   if (!node_map_reserve_insert(&vc->_nodes))
     return AM_ERR_OOM;
   UIView *v = nil;
-  BOOL needsFont = NO;
   switch (k) {
   case AM_VIEW_TEXT: {
-    UILabel *x = vc.labelPool.lastObject;
-    if (x) {
-      [vc.labelPool removeLastObject];
-    } else {
-      x = [UILabel new];
-    }
+    UILabel *x = popPooled(vc.labelPool, UILabel.class);
     x.numberOfLines = 0;
     x.text = nil;
     x.textColor = UIColor.labelColor;
     x.textAlignment = NSTextAlignmentNatural;
     v = x;
-    needsFont = YES;
     break;
   }
   case AM_VIEW_BUTTON: {
@@ -598,7 +614,6 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
                          UIControlEventTouchUpOutside |
                          UIControlEventTouchCancel];
     v = btn;
-    needsFont = YES;
     break;
   }
   case AM_VIEW_TEXT_FIELD: {
@@ -612,7 +627,6 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
                   action:@selector(textSubmitted:)
         forControlEvents:UIControlEventEditingDidEndOnExit];
     v = x;
-    needsFont = YES;
     break;
   }
   case AM_VIEW_TOGGLE: {
@@ -624,12 +638,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     break;
   }
   case AM_VIEW_IMAGE: {
-    UIImageView *x = vc.imagePool.lastObject;
-    if (x) {
-      [vc.imagePool removeLastObject];
-    } else {
-      x = [UIImageView new];
-    }
+    UIImageView *x = popPooled(vc.imagePool, UIImageView.class);
     x.image = nil;
     x.tintColor = nil;
     x.contentMode = UIViewContentModeScaleAspectFit;
@@ -644,16 +653,9 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     v = x;
     break;
   }
-  default: {
-    UIView *x = vc.boxPool.lastObject;
-    if (x) {
-      [vc.boxPool removeLastObject];
-    } else {
-      x = [UIView new];
-    }
-    v = x;
+  default:
+    v = popPooled(vc.boxPool, UIView.class);
     break;
-  }
   }
   AMUIKitNode *n = [AMUIKitNode new];
   n.nodeId = id;
@@ -668,9 +670,8 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
   n.committedText = @"";
   node_map_add(&vc->_nodes, id, n);
   objc_setAssociatedObject(v, &nodeIdKey, @(id), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-  if (needsFont) {
+  if (am_uikit_s_kind_bits(k) & 1) /* Typed Alien-S: text, button and text field carry a font */
     applyFont(vc, n);
-  }
   return AM_OK;
 }
 static int ui_destroy(void *c, uint32_t id) {
@@ -687,19 +688,18 @@ static int ui_destroy(void *c, uint32_t id) {
   [n.view removeFromSuperview];
   if (v.rootNodeView == n.view) v.rootNodeView = nil;
   objc_setAssociatedObject(n.view, &nodeIdKey, nil, OBJC_ASSOCIATION_ASSIGN);
+  int64_t pool = (am_uikit_s_kind_bits(n.kind) >> 1) & 3; /* Typed Alien-S: 1 label, 2 image, 3 box reuse pool */
   if (n.view.subviews.count == 0 && n.chromeRole.length == 0) {
-    if (n.kind == AM_VIEW_TEXT && [n.view isKindOfClass:UILabel.class] && v.labelPool.count < 64) {
+    if (pool == 1 && [n.view isKindOfClass:UILabel.class] && v.labelPool.count < 64) {
       resetPooledView(n.view);
       ((UILabel *)n.view).attributedText = nil;
       ((UILabel *)n.view).text = nil;
       [v.labelPool addObject:(UILabel *)n.view];
-    } else if (n.kind == AM_VIEW_IMAGE && [n.view isKindOfClass:UIImageView.class] && v.imagePool.count < 64) {
+    } else if (pool == 2 && [n.view isKindOfClass:UIImageView.class] && v.imagePool.count < 64) {
       resetPooledView(n.view);
       ((UIImageView *)n.view).image = nil;
       [v.imagePool addObject:(UIImageView *)n.view];
-    } else if ((n.kind == AM_VIEW_BOX || n.kind == AM_VIEW_VSTACK || n.kind == AM_VIEW_HSTACK ||
-                n.kind == AM_VIEW_ZSTACK || n.kind == AM_VIEW_SPACER) &&
-               [n.view isMemberOfClass:UIView.class] && v.boxPool.count < 64) {
+    } else if (pool == 3 && [n.view isMemberOfClass:UIView.class] && v.boxPool.count < 64) {
       resetPooledView(n.view);
       [v.boxPool addObject:n.view];
     }
@@ -1240,18 +1240,18 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s,
     __weak AMUIKitNode *wn = n;
     NSURLSessionDataTask *task = [vc.imageSession dataTaskWithURL:url
         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-          if (err || ![resp isKindOfClass:[NSHTTPURLResponse class]] ||
-              ((NSHTTPURLResponse *)resp).statusCode != 200) return;
-          if (!data || data.length == 0 || data.length > (4U * 1024U * 1024U)) return;
-          if (!am_uikit_s_img_magic_ok(data.bytes, (int64_t)data.length)) return;
+          /* Typed Alien-S: check status/length before data.bytes (avoids O(n) NSData flatten on reject). */
+          NSInteger sc = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+          NSUInteger dl = data.length;
+          if (err || sc != 200 || dl == 0 || dl > (4U << 20) || !am_uikit_s_img_gate(data.bytes, (int64_t)dl, 0, sc, 0))
+            return;
           UIImage *decoded = [UIImage imageWithData:data];
-          if (!decoded || !decoded.CGImage) return;
-          size_t pw = CGImageGetWidth(decoded.CGImage);
-          size_t ph = CGImageGetHeight(decoded.CGImage);
-          if (pw == 0 || ph == 0 || pw > 4096U || ph > 4096U ||
-              (uint64_t)pw * (uint64_t)ph > 16777216ULL) return;
+          CGImageRef cg = decoded.CGImage;
+          int64_t cost = cg ? am_uikit_s_img_gate(NULL, 0, 1, (int64_t)CGImageGetWidth(cg),
+                                                  (int64_t)CGImageGetHeight(cg)) : 0;
+          if (cost <= 0) return;
           UIImage *ready = preparedForDisplay(decoded);
-          [photoAssetCache() setObject:ready forKey:x cost:(NSUInteger)(pw * ph * 4U)];
+          [photoAssetCache() setObject:ready forKey:x cost:(NSUInteger)cost];
           dispatch_async(dispatch_get_main_queue(), ^{
             AMUIKitViewController *svc = wvc;
             AMUIKitNode *sn = wn;
@@ -1317,7 +1317,7 @@ static int ui_unset(void *c, uint32_t id, uint16_t p) {
   return ui_str(c, id, p, e, 0);
 }
 /* Swap one per-event recognizer slot: detach `old`, attach `g` (nil unbinds) under the node's enabled flag. */
-static id rebindGesture(AMUIKitNode *n, UIGestureRecognizer *old, UIGestureRecognizer *g) {
+static __kindof UIGestureRecognizer *rebindGesture(AMUIKitNode *n, UIGestureRecognizer *old, UIGestureRecognizer *g) {
   if (old) [n.view removeGestureRecognizer:old];
   if (g) {
     n.view.userInteractionEnabled = n.enabled;
@@ -1350,7 +1350,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
         [b addTarget:vc
                       action:@selector(buttonTap:)
             forControlEvents:UIControlEventTouchUpInside];
-    } else if (supportsGestureTap(n.kind)) {
+    } else if (am_uikit_s_kind_bits(n.kind) & 8) {
       UITapGestureRecognizer *tg =
           hd ? [[UITapGestureRecognizer alloc] initWithTarget:vc action:@selector(gestureTap:)] : nil;
       if (tg && n.doubleTapGesture) [tg requireGestureRecognizerToFail:n.doubleTapGesture];
