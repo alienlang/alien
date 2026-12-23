@@ -1,6 +1,5 @@
 // examples/alienpic/playground/web/playground_app.mjs
-// Thin browser DOM/Worker orchestrator backed by Pure-Alien pg_wh_app_core.aln
-// (Profile B CSP + Trusted Types compliant, zero innerHTML).
+// Thin browser DOM/Worker orchestrator over Pure-Alien pg_wh_app_core.aln (CSP + Trusted Types, zero innerHTML).
 
 import {
   RELOAD_FLAG_AUTO_MIGRATE, RELOAD_FLAG_DIFF, applyDeltaAmdp, gestureTapeCount,
@@ -54,7 +53,7 @@ const runHostScript = (name, args, steps, live) => pgRunScript("host_script", na
 const settle = async (f) => { try { return await f(); } catch (e) { return { err: String(e?.message || e) }; } };
 /** Throw an AlienOS gate denial g so the surrounding flow step reports it. */
 const mustOk = (g) => { if (!g.ok) throw new Error(g.error || "ERR_CAP_DENIED"); };
-/** runHostScript resolving to its failure reason (null on success) for a rejected, malformed, or failed flow. */
+/** runHostScript resolving to its failure reason (null on success) for a rejected / malformed / failed flow. */
 const flowErr = (...a) => settle(() => runHostScript(...a))
   .then((r) => (r?.ok === true ? null : r?.err || r?.error || "Flow error"));
 /** Pure-Alien pg_host_script Workbench button flow (a rejected or malformed flow re-enables the 50K button). */
@@ -126,13 +125,12 @@ function createMlManager(ctx) {
   function evalAndDisplayMl({ rpc, packB64, bootId, wGen, ckptRev, catRev, prefix, seedHistory = false, preGate = null,
     onDone = null, showStatus = false, rows = ctx.cachedMlSplitCatalogRev === catRev ? ctx.cachedMlSplit?.val : null,
   }) {
-    // Pure-Alien pg_app_script "ml_eval": publish only while still live (rows default: the cached split of catRev)
+    // Pure-Alien "ml_eval": publish only while still live
     const live = () => ({ same: ctx.activeCheckpointRev === ckptRev && ctx.mlRpc === rpc
       && ctx.osHost.getBootId() === bootId && ctx.osHost.getDomainGen("alienml") === wGen
       && ctx.whClient.getState().catalogRev === catRev });
-    const args = { prefix, seed: Boolean(seedHistory), rows: rows?.length || 0, preGate,
-      showStatus: Boolean(showStatus) };
-    let ev = null; // the worker reply object is kept in JS (onDone prints it verbatim)
+    const args = { prefix, seed: !!seedHistory, rows: rows?.length || 0, preGate, showStatus: !!showStatus };
+    let ev = null; // the worker reply stays in JS (printed verbatim)
     return runAppScript("ml_eval", args, { ...uiSteps,
       rpc: async (p) => (ev = await rpc.call({ ...p, packB64, expectBootId: bootId, expectWorkerGen: wGen, rows })
         .catch(() => null)),
@@ -148,7 +146,7 @@ function createMlManager(ctx) {
     } catch (e) { rpc.terminate(); return { ok: false, error: String(e?.message || e) }; }
     finally { if (ctx.mlPendingRpc === rpc) ctx.mlPendingRpc = null; }
   }
-  /** Publish a spawned worker on its boot + alienml gen, then evaluate it (Pure-Alien pg_host_script "ml_publish");
+  /** Publish a spawned worker on its boot + alienml gen, then evaluate it (Pure-Alien "ml_publish");
    *  gate marks a crash respawn (respawn_eval pre-gate, unawaited eval), fresh a boot (split extracted first). */
   async function publishMl(rpc, bootId, wGen, prefix, { fresh = false, gate = false } = {}) {
     let preGate = null;
@@ -186,7 +184,7 @@ function createMlManager(ctx) {
     return { split: ctx.cachedMlSplit, catRev: rev };
   }
   async function rankFeedCandidates(posts, _feedData, callerDomain = "alienpic-ui", modeOverride = null) {
-    let scoreRpc = null, scoreCkptRev = -1; // Pure-Alien pg_host_script "rank_feed": OS gates, candidate filter, fences
+    let scoreRpc = null, scoreCkptRev = -1; // Pure-Alien "rank_feed": OS gates, candidate filter, fences
     const r = await runHostScript("rank_feed", { posts, mode: modeOverride ?? ctx.mlRankMode }, {
       gate: (l) => ctx.osHost.checkMlRead(l, callerDomain), cands: () => ctx.engine.getFeedCandidates({ callerDomain }),
       score: (p) => {
@@ -206,7 +204,7 @@ function createMlManager(ctx) {
   const uiSteps = { // shared Pure-Alien pg_app_script ML UI host steps
     gate: (kind, label) => ({ MlRead: ctx.osHost.checkMlRead, MlWrite: ctx.osHost.checkMlWrite })[kind](label),
     log: (t) => { mlLog.textContent = t; }, status: (kind, msg, ms) => ui.setStatus(kind, msg, ms),
-    metrics: (t, chart, reset) => { // reset: drop the published eval/history and clear the chart before the banner
+    metrics: (t, chart, reset) => { // reset: drop the published eval/history + chart before the banner
       if (reset) { ctx.mlLastEval = null; ctx.mlTrainHistory = []; mlChart.replaceChildren(); }
       mlMetricsEl.textContent = t; if (chart && !reset) mlChart.replaceChildren();
     },
@@ -254,7 +252,7 @@ function bindMlAndWhControls(ctx) {
     const live = () => ({ ready: Boolean(ctx.mlReady && rpc && ctx.whReady), boot: ctx.osHost.getBootId(),
       gen: ctx.osHost.getDomainGen("alienml"), ckpt: ctx.activeCheckpointRev, cat: ctx.whClient.getState().catalogRev,
       same: ctx.mlRpc === rpc, hasEval: Boolean(ctx.mlLastEval) });
-    const steps = { // Pure-Alien pg_app_script "ml_train" host steps (rows stay in JS; the flow logic runs in Alien)
+    const steps = { // Pure-Alien "ml_train" host steps (rows stay in JS)
       ...ml.uiSteps, rpc: (p) => rpc.call(p), rpcBg: (p) => void rpc.call(p).catch(() => {}),
       rows: (p, key, a, b) => rpc.call(key === "val" ? { ...p, rows: (split.val || []).slice(a, b) }
         : { ...p, batch: (split.train || []).slice(a, b) }),
@@ -304,8 +302,8 @@ function bindMlAndWhControls(ctx) {
     let rec, imp = null;
     try { mustOk(ctx.osHost.checkMlWrite("import_alnm")); rec = await ctx.packs.readLocalImportFile(f, "alnm"); }
     catch (e) { reject(e); return; }
-    const steps = { ...ml.uiSteps, // Pure-Alien pg_host_script "ml_import": write gates, fences, commit + eval order
-      xfer: () => { // snapshot the live worker, OS boot, and alienml gen, then stage over AlienOS linear IPC
+    const steps = { ...ml.uiSteps, // Pure-Alien "ml_import": write gates, fences, commit + eval order
+      xfer: () => { // snapshot the live worker, OS boot + alienml gen, then stage over AlienOS linear IPC
         const rpc = ctx.mlRpc, b64 = bytesToBase64(rec.bytes), post = (type) => (xid) => rpc.call({ type, xid });
         imp = { rpc, boot: ctx.osHost.getBootId(), gen: ctx.osHost.getDomainGen("alienml"), b64 };
         return osTransfer(ctx.osHost, { src: "workbench", dst: "alienml", label: f.name, bytes: rec.bytes,
@@ -336,7 +334,7 @@ function createAiManager(ctx) {
     ctx.llmLoaded = false; aiStatus.textContent = "AlienAI Mini-GPT (2L RoPE SwiGLU, INT8 q8_row, 153 KiB) -- Unloaded";
     aiLoadBtn.classList.remove("pg-hidden"); aiUnloadBtn.classList.add("pg-hidden"); aiSendBtn.disabled = true; aiStopBtn.classList.add("pg-hidden");
   }
-  async function executeAgentReadOnly(validated) { // Pure-Alien pg_app_script "agent_ro" (dom:alienai, gated)
+  async function executeAgentReadOnly(validated) { // Pure-Alien "agent_ro" (dom:alienai, gated)
     const os = ctx.osHost, gateFns = { DbRead: os.checkDbRead, DwRead: os.checkDwRead, MlRead: os.checkMlRead };
     const gates = (list) => list.reduce((r, [k, l]) => (r.ok ? gateFns[k](l, "alienai") : r), { ok: true });
     const onCommit = (oc) => {
@@ -361,7 +359,7 @@ function createAiManager(ctx) {
     const tok = ctx.engine.createPendingConfirmToken({ action: validated.action, normalizedArgs: validated.normalizedArgs, llmGenId: genId, aiGen: ctx.osHost.getDomainGen("alienai"), uiGen: ctx.osHost.getDomainGen("alienpic-ui"), osBootId: ctx.osHost.getBootId() });
     const cc = pgCoreCall("app_confirm_card", { summary: validated.summary, args: validated.normalizedArgs });
     const refs = {}, card = buildTree(doc, cc.tree, null, refs), { okBtn, cancelBtn } = refs;
-    okBtn.addEventListener("click", async () => { // Pure-Alien pg_app_script "confirm" (one-shot AlienOS capability)
+    okBtn.addEventListener("click", async () => { // Pure-Alien "confirm" (one-shot AlienOS capability)
       okBtn.disabled = cancelBtn.disabled = true;
       const { action, normalizedArgs: args } = validated, gen = (d) => ctx.osHost.getDomainGen(d);
       try {
@@ -425,7 +423,7 @@ export function createEditorAndTabs(ctx) {
   const { doc, win, $, framed, ui } = ctx, autoChk = $("pg-auto-reload");
   /** Pure-Alien "ui_apply" hot-reload ladder; the host keeps the AMBC bytes and runs each reload step. */
   async function applyUiSource(source, mapSnap = null) {
-    ctx.diagSnap = mapSnap; // this compile request's immutable ALMAP1 snapshot (null: S-expr / unmapped)
+    ctx.diagSnap = mapSnap; // this request's immutable ALMAP1 snapshot (null: S-expr / unmapped)
     const prev = { ambc: ctx.currentAmbc, src: ctx.lastAppliedUiSrc, hash: ctx.currentSchemaHash }, host = ctx.host;
     const flags = RELOAD_FLAG_DIFF | RELOAD_FLAG_AUTO_MIGRATE;
     const reloads = { tape: hotReloadReplayTape, live: hotReloadLive };
@@ -459,10 +457,7 @@ export function createEditorAndTabs(ctx) {
     const next = ctx.applyChain.then(async () => {
       if (ctx.tabRev[tab] !== scheduledRev) return;
       ctx.diagSnap = mapSnap;
-      const tm = pgCoreCall("app_tab_meta", { tab, framedReadOnly: framed });
-      if (tm.roBlocked) { ui.setStatus("err", "Framed read-only preview: code edits and live reloads are disabled inside an iframe."); return; }
-      ctx.files[tab] = source;
-      if ((await runAppScript("apply_tab", { tab, framed }, { // Pure-Alien pg_app_script "apply_tab"
+      if ((await runAppScript("apply_tab", { tab, framed }, { // Pure-Alien framed lockout, then save + "apply_tab"
         status: (k, m, x) => ui.setStatus(k, m, x ?? undefined), insp: switchInsp,
         push: () => ctx.host?.pushFeedToVm?.(), ui: () => applyUiSource(source, mapSnap),
         vfs: (p) => (p ? ctx.osHost.vfsWrite("workbench", p, source) : { ok: true }), // "": framed / no path
@@ -473,16 +468,18 @@ export function createEditorAndTabs(ctx) {
           body: JSON.stringify({ aql: source.trim() }) }),
         wh: () => settle(async () => ({ res: await ctx.whClient.queryAql(source.trim()) })), // table step renders it
         gate: (k, l) => ctx.osHost.checkMlRead(l),
+        save: () => { ctx.files[tab] = source; },
         mlCheck: () => ctx.mlRpc.call({ type: "CHECK_CONFIG", modelSrc: source }),
         log: (t) => { $("pg-ml-log").textContent = t; },
       }, () => ({ whReady: ctx.whReady, mlReady: Boolean(ctx.mlReady && ctx.mlRpc),
         rank: ctx.mlRankMode }))).scriptFailed) {
-        ui.setStatus("err", `${tm.label} apply failed (fail-closed Pure-Alien flow error).`);
+        const { label } = pgCoreCall("app_tab_meta", { tab }); // ui.aln, ...
+        ui.setStatus("err", `${label} apply failed (fail-closed Pure-Alien flow error).`);
       }
     });
     ctx.applyChain = next.catch(() => {}); return next;
   }
-  const saveCur = () => { // canonical .aln only; an invalid Alien-H buffer stays behind as an editor-side tab draft
+  const saveCur = () => { // canonical .aln only; an invalid Alien-H buffer stays an editor-side tab draft
     const cur = ctx.editor.tryGetValue(), t = ctx.activeTab;
     if (cur.ok && cur.value !== ctx.files[t]) { ctx.tabRev[t]++; ctx.files[t] = cur.value; }
   };
@@ -546,7 +543,7 @@ export function createEditorAndTabs(ctx) {
     if (ui.denyFramed("Presets")) return;
     const p = ctx.presets[ev.target.value]; if (!p) return;
     ctx.editor.clearDrafts(); for (const k of Object.keys(ctx.files)) { ctx.tabRev[k]++; ctx.files[k] = p[k]; }
-    switchTab(p.tab, { saveCurrent: false }); // replace the editor before any await so no stale draft can be re-saved
+    switchTab(p.tab, { saveCurrent: false }); // replace the editor before any await: no stale draft is re-saved
     const pSrc = ctx.files[p.tab], pRev = ctx.tabRev[p.tab];
     ctx.engine.setBackendSrc(ctx.files.backend); if (p.mlMode) { ctx.mlRankMode = p.mlMode; ctx.ml.updateMlPill(); }
     if (p.tab !== "ui" && ctx.files.ui !== ctx.lastAppliedUiSrc) await applyActiveTab(ctx.files.ui, "ui"); // rev-gated

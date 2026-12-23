@@ -1,35 +1,55 @@
 // examples/alienpic/playground/web/playground_core_bridge.mjs
-// Thin browser/Node bridge loading the Pure-Alien playground_core.wasm Wasm32 library.
+// Thin browser/Node bridge to the Pure-Alien playground_core.wasm library.
 
-import { compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
+import { compileWasmModule, createStatelessWasmCaller, plain } from "./playground_wasm_rt.mjs";
 
-const TE = new TextEncoder();
-const TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const wellFormed = (s) => (typeof s.toWellFormed === "function" ? s.toWellFormed() : TD.decode(TE.encode(s)));
 
-function normalizeWellFormed(v) {
-  if (typeof v === "string") return wellFormed(v);
-  if (typeof v === "function") return undefined;
-  if (Array.isArray(v)) {
-    const out = new Array(v.length);
-    for (let i = 0; i < v.length; i++) out[i] = normalizeWellFormed(v[i]);
-    return out;
-  }
-  if (ArrayBuffer.isView(v)) throw new TypeError("TypedArray not allowed in JSON RPC params");
-  if (v && typeof v === "object") {
-    const out = Object.create(null);
-    for (const [k, val] of Object.entries(v)) {
-      if (k === "toJSON" || typeof val === "function") continue;
-      Object.defineProperty(out, wellFormed(k), {
-        value: normalizeWellFormed(val), enumerable: true, configurable: true, writable: true,
-      });
+/** Exact JSON UTF-8 bytes of well-formed s. */
+const jsonStrBytes = (s, n = (re) => s.length - s.replace(re, "").length) => 2 + TE.encode(s).length
+  + n(/["\\\0-\x1f]/g) + 4 * n(/[\0-\x07\v\x0e-\x1f]/g);
+const jsonW = (c, m) => (typeof c === "string" ? jsonStrBytes(c) : typeof c === "object" && c ? m.get(c)
+  : typeof c === "boolean" || Number.isFinite(c) ? String(c).length : 4);
+
+/** Copy raw own JSON RPC data in O(V + E), or throw; chk only validates. m: active 0, chk null, copy, bytes. */
+export function rpcCopy(v, cap = 8 << 20, m = new Map(), chk, skip) {
+  if (!m.size && jsonW(v, m) > cap) throw new RangeError("JSON RPC params exceed 8 MiB"); // a primitive root
+  if (typeof v === "string") return chk ? v : wellFormed(v);
+  if (typeof v === "function" || typeof v === "symbol") return undefined;
+  if (typeof v === "bigint" || ArrayBuffer.isView(v) || m.get(v) === 0) throw new TypeError("Unsafe JSON RPC params");
+  if (!v || typeof v !== "object") return v;
+  if (m.get(v) || (chk && m.has(v))) return m.get(v); // shared DAG nodes copy once
+  const tj = v.toJSON, at = (k) => (k === "toJSON" ? tj : v[k]); // toJSON is read once
+  if (typeof tj === "function") throw new TypeError("Unsafe JSON RPC params");
+  m.set(v, 0); // active: a repeat is a cycle
+  const arr = Array.isArray(v), n = arr ? v.length : 0, out = Object.setPrototypeOf(arr ? [] : {}, null);
+  if (chk) { // present own slots, uncapped
+    for (const k of arr ? Object.getOwnPropertyNames(v) : Object.keys(v)) {
+      if ((!arr || (k === String(k >>> 0) && k < n)) && Object.hasOwn(v, k)) rpcCopy(at(k), cap, m, chk);
     }
-    return out;
+    return void m.set(v, null);
   }
-  return v;
+  let w = 1 + 2 * n; // [a,b]: 1 + sum(w + 1); {"k":v}: 1 + sum(k + 2 + w)
+  const set = (k, c) => {
+    w += !arr && c === undefined ? 0 : (arr ? -1 : jsonStrBytes(k) + 2) + jsonW(c, m);
+    out[k] = c;
+  };
+  for (let i = 0; i < n && w <= cap; i++) set(i, Object.hasOwn(v, i) ? rpcCopy(v[i], cap, m) : undefined);
+  const keys = arr ? [] : Object.keys(v).filter((k) => k !== skip), nk = keys.map(wellFormed), held = new Map();
+  for (let j = 0, last = new Map(nk.map((k, i) => [k, i])); j < keys.length && w <= cap; j++) {
+    if (!Object.hasOwn(v, keys[j])) continue; // deleted: keep an earlier twin
+    const x = at(keys[j]), keep = last.get(nk[j]) === j;
+    set(nk[j], keep ? rpcCopy(x, cap, m) : void rpcCopy(x, cap, m, true)); // twin: check, hold
+    if (keep) held.delete(nk[j]); else held.set(nk[j], x);
+  }
+  for (const [k, x] of held) if (w <= cap) set(k, rpcCopy(x, cap, m)); // later twin deleted
+  if (w > cap || (cap < 2 && !skip)) throw new RangeError("JSON RPC params exceed 8 MiB"); // a 2 B {} / [] too
+  m.set(v, out).set(out, Math.max(2, w));
+  return out;
 }
 
-/** Fetch (or read under Node) a same-directory Pure-Alien Wasm32 module as a fail-closed stateless caller. */
+/** Fetch (or read under Node) a same-directory Pure-Alien Wasm32 module as a stateless caller. */
 export async function loadWasm(name, label) {
   const url = new URL(`./${name}.wasm`, import.meta.url), resp = url.protocol === "file:" ? null : await fetch(url);
   if (resp && !resp.ok) throw new Error(`HTTP ${resp.status} fetching ${name}.wasm`);
@@ -40,16 +60,14 @@ export async function loadWasm(name, label) {
 const coreCaller = await loadWasm("playground_core", "pg_core");
 
 export function pgCoreCall(op, params = {}, initCap = 65536) {
-  const req = params && typeof params === "object" ? normalizeWellFormed(params) : Object.create(null);
-  Object.defineProperty(req, "op", { value: wellFormed(String(op)), enumerable: true, configurable: true, writable: true });
+  const o = wellFormed(String(op)), p = params && typeof params === "object" ? params : {};
+  const req = rpcCopy(p, (8 << 20) - 6 - jsonStrBytes(o), new Map(), false, "op"); // p.op is replaced
+  req.op = o;
   return coreCaller.callJson("pg_core_call", TE.encode(JSON.stringify(req)), { initCap });
 }
 
-/** Pure-Alien step-machine protocol (op = app_script | os_script | ...): start {name, args, live}, then resume
- *  {k, res, live} with each yielded host step's result. Every response must be exactly one of a well-formed step
- *  {ok, step: [name, ...args], k} or a terminal {ok, done, result: object}; anything else fails closed with
- *  {ok: false, scriptFailed: true, error}. */
-const plain = (o) => Boolean(o) && typeof o === "object" && !Array.isArray(o);
+/** Pure-Alien step machine (op = app_script | os_script | ...): start {name, args, live}, resume {k, res, live}.
+ *  Replies are a step {ok, step: [name, ...args], k} or a terminal {ok, done, result}; else {scriptFailed, error}. */
 const isStep = (s) => s?.ok === true && Array.isArray(s.step) && s.step.length > 0 && typeof s.step[0] === "string"
   && plain(s.k) && s.done === undefined && s.result === undefined;
 const isDone = (s) => s?.ok === true && s.done === true && s.step === undefined && s.k === undefined && plain(s.result);
@@ -80,10 +98,10 @@ export function pgRunScriptThen(op, name, args, steps, live = () => ({}), call =
   };
   return run(g.next());
 }
-/** Promise-returning pgRunScriptThen (synchronous host steps + effects still share one turn). */
+/** Promise-returning pgRunScriptThen (sync host steps + effects still share one turn). */
 export async function pgRunScript(...a) { return pgRunScriptThen(...a); }
 
-/** Synchronous pgRunScript for flows whose host steps are all synchronous. */
+/** Synchronous pgRunScript (every host step is synchronous). */
 export function pgRunScriptSync(op, name, args, steps, live = () => ({}), call = pgCoreCall) {
   const g = scriptSteps(op, name, args, live, call);
   for (let r = g.next(); ; r = g.next(hostStep(op, steps, r.value))) if (r.done) return r.value;
@@ -92,40 +110,33 @@ export function pgRunScriptSync(op, name, args, steps, live = () => ({}), call =
 export function pgB64uEncode(bytes) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
   const r = coreCaller.callBytes("pg_b64u_encode", u8, { initCap: Math.max(64, Math.ceil((u8.length * 4) / 3) + 16) });
-  if (!r.ok) throw new Error(r.error || "pg_b64u_encode failed");
+  if (!r.ok) throw new Error(r.error);
   return TD.decode(r.bytes);
 }
 
 export function pgB64uDecode(b64u, maxBytes) {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > 0x7fffffff) {
-    throw new Error(`Invalid maxBytes for pgB64uDecode: ${maxBytes}`);
-  }
-  const ascii = TE.encode(String(b64u ?? ""));
-  const inp = new Uint8Array(4 + ascii.length);
+  const okMax = Number.isInteger(maxBytes) && maxBytes >= 0 && maxBytes <= 0x7fffffff;
+  if (!okMax) throw new Error(`Invalid maxBytes for pgB64uDecode: ${maxBytes}`);
+  const ascii = TE.encode(String(b64u ?? "")), inp = new Uint8Array(4 + ascii.length);
   new DataView(inp.buffer).setUint32(0, maxBytes, true);
   inp.set(ascii, 4);
   const initCap = Math.min(Math.max(64, maxBytes + 64), 65536);
-  const r = coreCaller.callBytes("pg_b64u_decode", inp, { initCap, hasErrSentinel: false });
-  if (!r.ok || r.bytes.length < 1) throw new Error(r.error || "Invalid base64url share payload");
-  const payload = r.bytes.subarray(1);
-  if (r.bytes[0] !== 0) throw new Error(payload.length ? TD.decode(payload) : "Invalid base64url share payload");
+  const r = coreCaller.callBytes("pg_b64u_decode", inp, { initCap });
+  const payload = r.bytes.subarray(1), why = r.error || (r.bytes[0] ? TD.decode(payload) : "");
+  if (!r.ok || r.bytes[0] !== 0) throw new Error(why || "Invalid base64url share payload");
   return payload.slice();
 }
 
 export function pgBuildMultipart(meta, photoBytes) {
-  const metaBytes = TE.encode(JSON.stringify(normalizeWellFormed(meta)));
-  const ph = photoBytes && photoBytes.length > 0 ? photoBytes : new Uint8Array(0);
+  const metaBytes = TE.encode(JSON.stringify(rpcCopy(meta))), ph = photoBytes?.length > 0 ? photoBytes : [];
   const inp = new Uint8Array(4 + metaBytes.length + ph.length);
   new DataView(inp.buffer).setUint32(0, metaBytes.length, true);
   inp.set(metaBytes, 4);
-  if (ph.length > 0) inp.set(ph, 4 + metaBytes.length);
+  inp.set(ph, 4 + metaBytes.length);
   const r = coreCaller.callBytes("pg_build_multipart", inp, { initCap: inp.length + 1024 });
   if (!r.ok || r.bytes.length < 4) throw new Error(r.error || "pg_build_multipart failed");
   const ctLen = new DataView(r.bytes.buffer, r.bytes.byteOffset, 4).getUint32(0, true);
-  return {
-    contentType: TD.decode(r.bytes.subarray(4, 4 + ctLen)),
-    bodyBytes: r.bytes.slice(4 + ctLen),
-  };
+  return { contentType: TD.decode(r.bytes.subarray(4, 4 + ctLen)), bodyBytes: r.bytes.slice(4 + ctLen) };
 }
 
 const VT_HTML = "div span pre button table thead tbody tr th td ul li details summary input label select option img";
