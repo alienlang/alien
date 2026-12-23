@@ -1,6 +1,6 @@
 # XLSX Spreadsheet & Formula DAG Benchmark (`bench/xlsx/`)
 
-Pinned, interleaved head-to-head benchmark comparing Alien's pure-stdlib OOXML `.xlsx` writer, reader, and topological formula DAG evaluator (`lib/xlsx*.aln`, `-O2 --strict-types`) against Python `openpyxl` (3.1.5, default and streaming `write_only`/`read_only` modes) on a 50,000-row x 12-column financial workbook (600,018 cells, 100,006 formulas), verified bit-exact by SHA-256.
+Pinned, interleaved head-to-head benchmark comparing Alien's pure-stdlib OOXML `.xlsx` writer, reader, and topological formula DAG evaluator (`lib/doc/xlsx*.aln`, `-O2 --strict-types`) against Python `openpyxl` (3.1.5, default and streaming `write_only`/`read_only` modes) on a 50,000-row x 12-column financial workbook (600,018 cells, 100,006 formulas), verified bit-exact by SHA-256.
 
 ## Reproducing
 

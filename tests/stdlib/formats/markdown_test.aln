@@ -1,10 +1,10 @@
-;;; tests/stdlib/formats/markdown_test.aln -- Pure --caps none --strict-types suite for lib/markdown.aln
+;;; tests/stdlib/formats/markdown_test.aln -- Pure --caps none --strict-types suite for lib/doc/markdown.aln
 ;;; Covers CommonMark + GFM blocks & inlines, typed AST inspection, 35+ XSS attack payloads,
 ;;; anti-ReDoS adversarial inputs, resource caps (max-bytes, max-depth, max-output-bytes),
 ;;; heading slugification / TOC extraction, plain text extraction, and HTML well-formedness.
 
-(import markdown :as md)
-(import markdown_text :as mdt)
+(import doc.markdown :as md)
+(import doc.markdown_text :as mdt)
 (import result :as r)
 
 ;; Asserts a boolean condition and halts with a clear label on failure.

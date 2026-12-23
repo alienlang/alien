@@ -138,7 +138,7 @@
 ;;;   graph_comm Pure graph analytics oracles, exact SHA-256 parity and 51,200 malformed cases per native heap mode.
 ;;;   diff  text.diff pure Myers/Patience diff, strict unified patch, and 3-way merge suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and 10k-line scale check.
 ;;;   datetime datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
-;;;   markdown markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/stdlib/formats/markdown_tight_test.aln), unclosed-fence list item regressions (tests/stdlib/formats/markdown_open_fence_test.aln), block quote and list lazy continuation regressions (tests/stdlib/formats/markdown_lazy_test.aln, also on AArch64), and the 16 MB inline-syntax bound (tests/stdlib/formats/markdown_mem_test.aln).
+;;;   markdown doc.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/stdlib/formats/markdown_tight_test.aln), unclosed-fence list item regressions (tests/stdlib/formats/markdown_open_fence_test.aln), block quote and list lazy continuation regressions (tests/stdlib/formats/markdown_lazy_test.aln, also on AArch64), and the 16 MB inline-syntax bound (tests/stdlib/formats/markdown_mem_test.aln).
 ;;;   semver   semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
 ;;;   http1    http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the tiny-chunk and 500k-trailer format heap bounds (tests/stdlib/net/http1_mem_test.aln), and http1_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   csv      csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
@@ -318,7 +318,7 @@
 ;;;   ssm     Gaussian filter, smoother, diffuse, forecast and fit oracles with 51,200 bounded edge trials per heap size,
 ;;;           plus R77/R79 diffuse-rank, noiseless-residue and residue-settling regressions in every mode and on AArch64.
 
-;;;   xlsx  xlsx, xlsx_write and xlsx_formula pure OOXML .xlsx reader/writer and formula DAG evaluator:
+;;;   xlsx  doc.xlsx, doc.xlsx_write and doc.xlsx_formula pure OOXML .xlsx reader/writer and formula DAG evaluator:
 ;;;         zero-caps strict compile checks, pure unit/round-trip/formula suite (tests/stdlib/formats/xlsx_test.aln, --strict-types
 ;;;         --caps none) across all modes and AArch64 -O2 under qemu-aarch64, review regression suite
 ;;;         (tests/stdlib/formats/xlsx_regress_test.aln, all modes + AArch64), the R65 shared-formula/aliased-sheet budget and
@@ -2696,13 +2696,13 @@
             (list qemu a64 "--call" "main") nil "ALL_TESTS_PASSED" t4)
           t4)))))
 
-;; Section markdown: zero-caps compile check of markdown, pure suite in every mode and on AArch64, ReDoS timing guard,
+;; Section markdown: zero-caps compile check of doc.markdown, pure suite in every mode and on AArch64, ReDoS timing guard,
 ;; the CommonMark list tightness, tight-item paragraph and unclosed-fence list item regressions in every mode, the lazy
 ;; continuation regressions in every mode and on AArch64, and the 16 MB inline-syntax heap bound (each
 ;; tests/stdlib/formats/markdown_mem_test.aln case in its own process).
 (def run-markdown (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
-    (run-pdf-compiles repo-dir alien tmp-dir (list "markdown"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "doc.markdown"))
     (run-modes repo-dir alien "markdown --strict-types --caps none" "tests/stdlib/formats/markdown_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "markdown" "tests/stdlib/formats/markdown_test.aln")
@@ -5314,9 +5314,9 @@
 ;; Section xlsx: zero-caps compile checks, pure unit/formula suite, review regressions, hostile + 55k-mutant suite, and openpyxl oracle.
 (def run-xlsx ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
-    (xlsx-core-check repo-dir alien tmp-dir "xlsx")
-    (xlsx-core-check repo-dir alien tmp-dir "xlsx_write")
-    (xlsx-core-check repo-dir alien tmp-dir "xlsx_formula")
+    (xlsx-core-check repo-dir alien tmp-dir "doc.xlsx")
+    (xlsx-core-check repo-dir alien tmp-dir "doc.xlsx_write")
+    (xlsx-core-check repo-dir alien tmp-dir "doc.xlsx_formula")
     (run-modes repo-dir alien "xlsx --strict-types --caps none" "tests/stdlib/formats/xlsx_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "xlsx" "tests/stdlib/formats/xlsx_test.aln")

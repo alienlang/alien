@@ -1,10 +1,10 @@
 ;;; bench/xlsx/worker.aln -- Compiled -O2 benchmark worker for xlsx (50,000 rows x 12 cols = 600,000+ cells)
 ;;; Usage: worker <write|write-l6|read|eval> <xlsx-path> <rows>
 
-(import xlsx :as xlsx)
-(import xlsx_types :as xt)
-(import xlsx_write :as xw)
-(import xlsx_formula :as xf)
+(import doc.xlsx :as xlsx)
+(import doc.xlsx_types :as xt)
+(import doc.xlsx_write :as xw)
+(import doc.xlsx_formula :as xf)
 (import crypto :as cr)
 (import result :as r)
 

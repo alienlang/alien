@@ -15,7 +15,7 @@
 ;;; level too few (64 at most). Both md-to-html and md-parse + md-render-html are checked.
 ;;; tests/run_pkg_test.aln runs this file with `--strict-types --caps none` in every mode and on AArch64.
 
-(import markdown :as md)
+(import doc.markdown :as md)
 (import result :as r)
 
 ;; Default options with max-depth depth.
