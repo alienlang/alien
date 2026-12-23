@@ -187,7 +187,7 @@
   ;; - 1 single latch (i + 1) -> unlocks AIR-L Loop BCE + __pwf writable elimination!
   ;; ---------------------------------------------------------------------------
 
-  ;; Branchless append of width w (1..63) low bits of u64 val into (out, bp, bbu), binding (out2, bp2, bbu2).
+  ;; Branchless append of width w (0..63; width 0 requires val == 0 as a no-op append) low bits of u64 val into (out, bp, bbu), binding (out2, bp2, bbu2).
   ;; Uses pos2 == pos0 to detect 64-bit boundary crossing -> single use of w# (zero duplicate cmov!), shares pos2!
   (defmacro u8w-put (out bp bbu val width out2 bp2 bbu2 body)
     `(let* ((v# ,val) (bp0# ,bp)
@@ -200,6 +200,17 @@
             (rem# (u64-shr v# (fxand (fx- 0 bc0#) 63)))
             (,bbu2 (if (fx= pos2# pos0#) b# rem#)))
        ,body))
+
+  ;; Ultra-compact zero-bit append for 2x identical-sample runs (dd==0 & x==0):
+  ;; Splits boundary crossing without an !u8-vec if-phi -> skips store & keeps full __pwf zero-overhead!
+  (defmacro u8w-put-zero (out bp bbu width out2 bp2 bbu2 body)
+    `(let* ((bp0# ,bp)
+            (pos0# (fxand (fxshr bp0# 3) -8))
+            (,bp2 (fx+ bp0# ,width))
+            (pos2# (fxand (fxshr ,bp2 3) -8)))
+       (if (fx= pos2# pos0#)
+         (let (((,out2 !u8-vec) ,out) (,bbu2 ,bbu)) ,body)
+         (let (((,out2 !u8-vec) (u8-vec-set-u64 ,out pos0# ,bbu)) (,bbu2 (u64 0))) ,body))))
 
   ;; Finalizes !u8-vec bitstream at bitpos bp with pending bits bb: writes tail qword if needed and freezes zero-copy
   ;; via bytes-from-tvec for <= 64 MiB chunks, or <= 4 direct 64 MiB slices into !strbuf for > 64 MiB up to 256 MiB
@@ -240,205 +251,190 @@
         (let (((dst !u8-vec) (u8-vec-make ncap 0)))
           (u8-vec-copy dst 0 out 0 pos0)))))
 
-  ;; Single unified value emitter for cold !u8-vec encoder paths (6 GPR + 6 XMM unboxed ABI, tailcalls loop).
-  ;; Always passes the true forbidden-bit mask fm to the hot loop (so sig = 61..64 stay in-loop too!).
-  (defmacro enc64-u8-val-body (loop out ts src i1 n bp bb xf cf pred2 pd2 wm)
-    `(let* ((x# (f64->bits ,xf))
-            (bbu# (f64->bits ,bb))
+  ;; Inline 100% call-free cold sample encoder (ZERO non-tail calls -> preserves __pwf, leaf RA, & BMI2!).
+  ;; Expanded ONLY ONCE at (fx< i 0) in enc64-u8-hot-body -> zero mutual recursion on data samples (<= 7 frames total!).
+  (defmacro enc64-u8-cold-step (loop out ts src i n bp bb pv fm pred pd wm load-at)
+    `(let* ((pu# (f64->bits ,pred)) (pdu# (f64->bits ,pd)) (pvu# (f64->bits ,pv))
+            (tr# (u64 (i64-vec-ref ,ts ,i)))
+            (cu# (,load-at ,src ,i (fxshl ,i 3))) (cf# (bits->f64 cu#))
+            (x# (u64-xor cu# pvu#))
+            (dd# (u64- tr# pu#)) (d# (u64+ pdu# dd#))
+            (pred2# (bits->f64 (u64+ tr# d#))) (pd2# (bits->f64 d#))
             (wmu# (f64->bits ,wm))
             (ptz0# (u64->fx (u64-and wmu# 63)))
             (m0# (fx- (u64->fx (u64-shr wmu# 6)) 3))
-            (rfm# (if (fx<= m0# 0) 18446744073709551615
-                    (u64-not (u64-shl (u64-shr 18446744073709551615 (fx- 64 m0#)) ptz0#))))
-            (hfm# (bits->f64 rfm#)))
-       (cond
-         ((u64= x# 0)
-          (u8w-put ,out ,bp bbu# (u64 0) 1 o2 bp2 b2
-            (,loop o2 ,ts ,src ,i1 ,n bp2 (bits->f64 b2) ,cf hfm# ,pred2 ,pd2 ,wm)))
-         ((u64= (u64-and x# rfm#) 0)
-          (let ((sh# (u64-shr x# ptz0#)))
-            (if (fx<= m0# 61)
-              (u8w-put ,out ,bp bbu# (u64-or (u64 1) (u64-shl sh# 2)) (fx+ m0# 2) o2 bp2 b2
-                (,loop o2 ,ts ,src ,i1 ,n bp2 (bits->f64 b2) ,cf hfm# ,pred2 ,pd2 ,wm))
-              (u8w-put ,out ,bp bbu# (u64-or (u64 1) (u64-shl (u64-and sh# 4294967295) 2)) 34 o1 bp1 b1
-                (u8w-put o1 bp1 b1 (u64-shr sh# 32) (fx- m0# 32) o2 bp2 b2
-                  (,loop o2 ,ts ,src ,i1 ,n bp2 (bits->f64 b2) ,cf hfm# ,pred2 ,pd2 ,wm))))))
-         (t
-          (let* ((lz# (i64-clz x#)) (tz# (i64-ctz x#))
-                 (l2# (if (fx> lz# 31) 31 lz#)) (sig# (fx- 64 (fx+ l2# tz#))) (sh# (u64-shr x# tz#))
-                 (hb# (u64 (fxor 3 (fxor (fxshl l2# 2) (fxshl (fxand sig# 63) 7)))))
-                 (wm2# (bits->f64 (u64 (fxor tz# (fxshl (fx+ sig# 3) 6)))))
-                 (fm2# (bits->f64 (u64-not (u64-shl (u64-shr 18446744073709551615 (fx+ l2# tz#)) tz#)))))
-            (if (fx<= sig# 50)
-              (u8w-put ,out ,bp bbu# (u64-or hb# (u64-shl sh# 13)) (fx+ sig# 13) o2 bp2 b2
-                (,loop o2 ,ts ,src ,i1 ,n bp2 (bits->f64 b2) ,cf fm2# ,pred2 ,pd2 wm2#))
-              (u8w-put ,out ,bp bbu# (u64-or hb# (u64-shl (u64-and sh# 4294967295) 13)) 45 o1 bp1 b1
-                (u8w-put o1 bp1 b1 (u64-shr sh# 32) (fx- sig# 32) o2 bp2 b2
-                  (,loop o2 ,ts ,src ,i1 ,n bp2 (bits->f64 b2) ,cf fm2# ,pred2 ,pd2 wm2#)))))))))
+            (rfm# (f64->bits ,fm))
+            (is-new# (not (u64= (u64-and x# rfm#) 0)))
+            (lz# (i64-clz x#)) (tz# (i64-ctz x#))
+            (l2# (if (fx> lz# 31) 31 lz#)) (sig# (fx- 64 (fx+ l2# tz#)))
+            (wm2# (if is-new# (bits->f64 (u64 (fxor tz# (fxshl (fx+ sig# 3) 6)))) ,wm))
+            (fm2# (if is-new# (bits->f64 (u64-not (u64-shl (u64-shr 18446744073709551615 (fx+ l2# tz#)) tz#))) ,fm)))
+       (bind ((t1# f64) (tws# i64) (t2# f64))
+           (cond
+             ((u64= dd# 0) (values (bits->f64 (u64 0)) 1 (bits->f64 (u64 0))))
+             ((u64<= (u64+ dd# 63) 127) (values (bits->f64 (u64-or (u64 1) (u64-shl (u64-and dd# 127) 2))) 9 (bits->f64 (u64 0))))
+             ((u64<= (u64+ dd# 255) 511) (values (bits->f64 (u64-or (u64 3) (u64-shl (u64-and dd# 511) 3))) 12 (bits->f64 (u64 0))))
+             ((u64<= (u64+ dd# 2047) 4095) (values (bits->f64 (u64-or (u64 7) (u64-shl (u64-and dd# 4095) 4))) 16 (bits->f64 (u64 0))))
+             ((u64<= (u64+ dd# 2147483647) 4294967295)
+              (values (bits->f64 (u64-or (u64 15) (u64-shl (u64-and dd# 4294967295) 4))) 36 (bits->f64 (u64 0))))
+             (t (values (bits->f64 (u64-or (u64 15) (u64-shl (u64-and dd# 1048575) 36))) 11320 (bits->f64 (u64-shr dd# 20)))))
+         (bind ((v1# f64) (vws# i64) (v2# f64))
+             (cond
+               ((u64= x# 0) (values (bits->f64 (u64 0)) 1 (bits->f64 (u64 0))))
+               (is-new#
+                (let* ((hb# (u64 (fxor 3 (fxor (fxshl l2# 2) (fxshl (fxand sig# 63) 7)))))
+                       (sh# (u64-shr x# tz#))
+                       (lo# (if (fx> sig# 32) 32 sig#)))
+                  (values (bits->f64 (u64-or hb# (u64-shl (u64-and sh# 4294967295) 13)))
+                          (fxor (fx+ 13 lo#) (fxshl (fx- sig# lo#) 8)) (bits->f64 (u64-shr sh# 32)))))
+               (t
+                (let* ((sh# (u64-shr x# ptz0#))
+                       (lo# (if (fx> m0# 32) 32 m0#)))
+                  (values (bits->f64 (u64-or (u64 1) (u64-shl (u64-and sh# 4294967295) 2)))
+                          (fxor (fx+ 2 lo#) (fxshl (fx- m0# lo#) 8)) (bits->f64 (u64-shr sh# 32))))))
+           (u8w-put ,out ,bp (f64->bits ,bb) (f64->bits t1#) (fxand tws# 255) o1 bp1 b1
+             (u8w-put o1 bp1 b1 (f64->bits t2#) (fxshr tws# 8) o2 bp2 b2
+               (u8w-put o2 bp2 b2 (f64->bits v1#) (fxand vws# 255) o3 bp3 b3
+                 (u8w-put o3 bp3 b3 (f64->bits v2#) (fxshr vws# 8) o4 bp4 b4
+                   (,loop o4 ,ts ,src (fx+ ,i 1) ,n bp4 (bits->f64 b4) cf# fm2# pred2# pd2# wm2#)))))))))
 
-  ;; Cold helper body for !u8-vec encoder: grows !u8-vec in-place via grow-u8-vec! on capacity threshold (up to 256 MiB),
-  ;; otherwise emits the timestamp token and tailcalls val-fn (zero value-code duplication!).
-  (defmacro enc64-u8-cold-body (loop val-fn out ts src i n bp bb pv fm pred pd wm cur-u)
-    `(if (fx> (fx+ (fxshr ,bp 3) 40) (u8-vec-len ,out))
-       (let (((o2# !u8-vec) (grow-u8-vec! ,out ,bp ,i ,n)))
-         (if (fx> (u8-vec-len o2#) (fx+ (fxshr ,bp 3) 40))
-           (,loop o2# ,ts ,src ,i ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm)
-           ""))
-       (let* ((pu# (f64->bits ,pred)) (pdu# (f64->bits ,pd)) (pvu# (f64->bits ,pv))
-              (bbu# (f64->bits ,bb)) (tr# (u64 (i64-vec-ref ,ts ,i)))
-              (cu# ,cur-u) (cf# (bits->f64 cu#)) (x# (u64-xor cu# pvu#))
-              (dd# (u64- tr# pu#)) (d# (u64+ pdu# dd#))
-              (pred2# (bits->f64 (u64+ tr# d#))) (pd2# (bits->f64 d#))
-              (i1# (fx+ ,i 1)))
-         (cond
-           ((u64= dd# 0)
-            (u8w-put ,out ,bp bbu# (u64 0) 1 o0 bp0 b0
-              (,val-fn o0 ,ts ,src i1# ,n bp0 (bits->f64 b0) (bits->f64 x#) cf# pred2# pd2# ,wm)))
-           ((not (u64<= (u64+ dd# 2147483647) 4294967295))
-            (u8w-put ,out ,bp bbu# (u64 15) 36 o0a bp0a b0a
-              (u8w-put o0a bp0a b0a (u64-and dd# 4294967295) 32 o0b bp0b b0b
-                (u8w-put o0b bp0b b0b (u64-shr dd# 32) 32 o0 bp0 b0
-                  (,val-fn o0 ,ts ,src i1# ,n bp0 (bits->f64 b0) (bits->f64 x#) cf# pred2# pd2# ,wm)))))
-           (t
-            (bind ((tb2# i64) (tw# i64))
-                (cond
-                  ((u64<= (u64+ dd# 63) 127) (values (fxor 1 (fxshl (u64->fx (u64-and dd# 127)) 2)) 9))
-                  ((u64<= (u64+ dd# 255) 511) (values (fxor 3 (fxshl (u64->fx (u64-and dd# 511)) 3)) 12))
-                  ((u64<= (u64+ dd# 2047) 4095) (values (fxor 7 (fxshl (u64->fx (u64-and dd# 4095)) 4)) 16))
-                  (t (values (fxor 15 (fxshl (u64->fx (u64-and dd# 4294967295)) 4)) 36)))
-              (u8w-put ,out ,bp bbu# (u64 tb2#) tw# o0 bp0 b0
-                (,val-fn o0 ,ts ,src i1# ,n bp0 (bits->f64 b0) (bits->f64 x#) cf# pred2# pd2# ,wm))))))))
+  ;; Ultra-tight __pwf 2x-paired + branchless-value Gorilla encoder body (strict <= 7 stack frames on Wasm32!):
+  ;; - Negative i encodes cold sample dispatch (-1 - i) with ONE inline call-free cold-step expansion.
+  ;; - Rare buffer growth (>=2x per step -> <= 3 growths max ever!) tail-calls grow-fn so hot loop stays nogc + __pwf.
+  ;; - Fast 2x identical-sample (dd==0 & x==0) runs emit zero bits via split-continuation u8w-put-zero.
+  ;; - Single-put mixed-zero fast paths for m3<=31 and m3<=61, constant-width (37/35) m3>63 mixed-zero arms,
+  ;;   3-put nonzero m3>63 pair arm, and totw<=74 9-bit dd inline path (both raw & vec stay <= 400 BBs for BMI2!).
+  (defmacro enc64-u8-hot-body (loop grow-fn out ts src i n bp bb pv fm pred pd wm load-at)
+    `(cond
+       ((fx< ,i 0)
+        (enc64-u8-cold-step ,loop ,out ,ts ,src (fx- -1 ,i) ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm ,load-at))
+       ((fx>= ,i ,n)
+        (u8w-finish ,out ,bp ,bb))
+       ((fx> ,bp (fxshl (fx- (u8-vec-len ,out) 40) 3))
+        (,grow-fn ,out ,ts ,src ,i ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm))
+       (t
+        (let* ((pu# (f64->bits ,pred))
+               (pdu# (f64->bits ,pd))
+               (pvu# (f64->bits ,pv))
+               (o# (fxshl ,i 3))
+               (tr# (u64 (i64-vec-ref ,ts ,i)))
+               (cu# (,load-at ,src ,i o#))
+               (x# (u64-xor cu# pvu#)))
+          (if (u64= tr# pu#)
+            (let ((p1# (u64+ pu# pdu#))
+                  (i1# (fx+ ,i 1)))
+              (if (and (fx< i1# ,n) (u64= (u64 (i64-vec-ref ,ts i1#)) p1#))
+                (let* ((cu1# (,load-at ,src i1# (fxshl i1# 3)))
+                       (x1# (u64-xor cu1# cu#))
+                       (orx# (u64-or x# x1#)))
+                  (if (u64= (u64-and orx# (f64->bits ,fm)) 0)
+                    (let* ((wmu# (f64->bits ,wm))
+                           (ptz# (u64->fx (u64-and wmu# 63)))
+                           (m3# (u64->fx (u64-shr wmu# 6)))
+                           (p2# (bits->f64 (u64+ p1# pdu#))))
+                      (if (fx<= m3# 31)
+                        (if (u64= orx# 0)
+                          (u8w-put-zero ,out ,bp (f64->bits ,bb) 4 o2 bp2 b2
+                            (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2 (bits->f64 b2) ,pv ,fm p2# ,pd ,wm))
+                          (bind ((tok# f64) (w01# i64))
+                              (cond
+                                ((u64= x# 0) (values (bits->f64 (u64-shl (u64-or (u64 2) (u64-shl (u64-shr x1# ptz#) 3)) 2)) (fx+ m3# 2)))
+                                ((u64= x1# 0) (values (bits->f64 (u64-or (u64 2) (u64-shl (u64-shr x# ptz#) 3))) (fx+ m3# 2)))
+                                (t (let ((vt0# (u64-or (u64 2) (u64-shl (u64-shr x# ptz#) 3)))
+                                         (vt1# (u64-or (u64 2) (u64-shl (u64-shr x1# ptz#) 3))))
+                                     (values (bits->f64 (u64-or vt0# (u64-shl vt1# m3#))) (fxshl m3# 1)))))
+                            (u8w-put ,out ,bp (f64->bits ,bb) (f64->bits tok#) w01# o2 bp2 b2
+                              (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2
+                                     (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm))))
+                        (if (fx<= m3# 63)
+                          (cond
+                            ((u64= orx# 0)
+                             (u8w-put-zero ,out ,bp (f64->bits ,bb) 4 o2 bp2 b2
+                               (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2 (bits->f64 b2) ,pv ,fm p2# ,pd ,wm)))
+                            ((and (fx<= m3# 61) (or (u64= x# 0) (u64= x1# 0)))
+                             (let ((tok# (if (u64= x# 0)
+                                           (u64-shl (u64-or (u64 2) (u64-shl (u64-shr x1# ptz#) 3)) 2)
+                                           (u64-or (u64 2) (u64-shl (u64-shr x# ptz#) 3)))))
+                               (u8w-put ,out ,bp (f64->bits ,bb) tok# (fx+ m3# 2) o2 bp2 b2
+                                 (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2 (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm))))
+                            (t
+                             (let* ((vt0# (u64-or (u64 2) (u64-shl (u64-shr x# ptz#) 3)))
+                                    (tok0# (if (u64= x# 0) (u64 0) vt0#))
+                                    (w0# (if (u64= x# 0) 2 m3#)))
+                               (u8w-put ,out ,bp (f64->bits ,bb) tok0# w0# o1 bp1 b1
+                                 (let* ((vt1# (u64-or (u64 2) (u64-shl (u64-shr x1# ptz#) 3)))
+                                        (tok1# (if (u64= x1# 0) (u64 0) vt1#))
+                                        (w1# (if (u64= x1# 0) 2 m3#)))
+                                   (u8w-put o1 bp1 b1 tok1# w1# o2 bp2 b2
+                                     (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2
+                                            (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))))))
+                          (cond
+                            ((and (u64= x# 0) (u64= x1# 0))
+                             (u8w-put-zero ,out ,bp (f64->bits ,bb) 4 o2 bp2 b2
+                               (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2 (bits->f64 b2) ,pv ,fm p2# ,pd ,wm)))
+                            ((u64= x# 0)
+                             (let ((sh1# (u64-shr x1# ptz#)) (hiw# (fx- m3# 35)))
+                               (u8w-put ,out ,bp (f64->bits ,bb) (u64-or (u64 8) (u64-shl (u64-and sh1# 4294967295) 5)) 37 o1 bp1 b1
+                                 (u8w-put o1 bp1 b1 (u64-shr sh1# 32) hiw# o2 bp2 b2
+                                   (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2 (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))))
+                            ((u64= x1# 0)
+                             (let ((sh0# (u64-shr x# ptz#)) (hiw# (fx- m3# 33)))
+                               (u8w-put ,out ,bp (f64->bits ,bb) (u64-or (u64 2) (u64-shl (u64-and sh0# 4294967295) 3)) 35 o1 bp1 b1
+                                 (u8w-put o1 bp1 b1 (u64-shr sh0# 32) hiw# o2 bp2 b2
+                                   (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2 (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))))
+                            (t
+                             (let ((sh0# (u64-shr x# ptz#)) (h0# (fx- m3# 35)))
+                               (u8w-put ,out ,bp (f64->bits ,bb) (u64-or (u64 2) (u64-shl (u64-and sh0# 4294967295) 3)) 35 o0a bp0a b0a
+                                 (let* ((sh1# (u64-shr x1# ptz#))
+                                        (s1lo# (u64-or (u64 2) (u64-shl (u64-and sh1# 268435455) 3))))
+                                   (u8w-put o0a bp0a b0a (u64-or (u64-shr sh0# 32) (u64-shl s1lo# h0#)) (fx+ h0# 31) o1 bp1 b1
+                                     (u8w-put o1 bp1 b1 (u64-shr sh1# 28) (fx- m3# 31) o2 bp2 b2
+                                       (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2
+                                              (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))))))))))
+                    (,loop ,out ,ts ,src (fx- -1 ,i) ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm)))
+                (if (and (u64= (u64-and x# (f64->bits ,fm)) 0)
+                         (or (u64= x# 0) (fx<= (u64->fx (u64-shr (f64->bits ,wm) 6)) 63)))
+                  (let* ((wmu# (f64->bits ,wm))
+                         (ptz# (u64->fx (u64-and wmu# 63)))
+                         (m3# (u64->fx (u64-shr wmu# 6)))
+                         (vt0# (u64-or (u64 2) (u64-shl (u64-shr x# ptz#) 3)))
+                         (tok# (if (u64= x# 0) (u64 0) vt0#))
+                         (totw# (if (u64= x# 0) 2 m3#)))
+                    (u8w-put ,out ,bp (f64->bits ,bb) tok# totw# o2 bp2 b2
+                      (,loop o2 ,ts ,src i1# ,n bp2 (bits->f64 b2) (bits->f64 cu#) ,fm (bits->f64 p1#) ,pd ,wm)))
+                  (,loop ,out ,ts ,src (fx- -1 ,i) ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm))))
+            (let ((dd# (u64- tr# pu#)))
+              (if (and (u64<= (u64+ dd# 63) 127)
+                       (u64= (u64-and x# (f64->bits ,fm)) 0))
+                (let* ((wmu# (f64->bits ,wm))
+                       (ptz# (u64->fx (u64-and wmu# 63)))
+                       (m11# (fx+ (u64->fx (u64-shr wmu# 6)) 8))
+                       (totw# (if (u64= x# 0) 10 m11#)))
+                  (if (fx> totw# 74)
+                    (,loop ,out ,ts ,src (fx- -1 ,i) ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm)
+                    (let* ((tb# (u64-or (u64 1) (u64-shl (u64-and dd# 127) 2)))
+                           (d2# (u64+ pdu# dd#))
+                           (pred2# (bits->f64 (u64+ tr# d2#)))
+                           (pd2# (bits->f64 d2#)))
+                      (if (fx<= totw# 63)
+                        (let* ((vt0# (u64-or (u64 1) (u64-shl (u64-shr x# ptz#) 2)))
+                               (vtok# (if (u64= x# 0) (u64 0) vt0#)))
+                          (u8w-put ,out ,bp (f64->bits ,bb) (u64-or tb# (u64-shl vtok# 9)) totw# o2 bp2 b2
+                            (,loop o2 ,ts ,src (fx+ ,i 1) ,n bp2 (bits->f64 b2) (bits->f64 cu#) ,fm pred2# pd2# ,wm)))
+                        (u8w-put ,out ,bp (f64->bits ,bb) (u64-or tb# (u64 512)) 11 o1 bp1 b1
+                          (u8w-put o1 bp1 b1 (u64-shr x# ptz#) (fx- totw# 11) o2 bp2 b2
+                            (,loop o2 ,ts ,src (fx+ ,i 1) ,n bp2 (bits->f64 b2) (bits->f64 cu#) ,fm pred2# pd2# ,wm)))))))
+                (,loop ,out ,ts ,src (fx- -1 ,i) ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm))))))))
 
-  ;; Ultra-tight __pwf 2x-paired + branchless-value Gorilla encoder body:
-  ;; - Fast pair path (~80% of pairs): when i+2<=n, dd0==0 && dd1==0, and (x0|x1)&fm==0, computes both branchless
-  ;;   tokens and merges them into ONE u8-vec-set-u64 whenever w0+w1<=63 (76% of pairs!), cutting stores/shifts/loops 2x!
-  ;; - Single fallback path handles dd0==0 (when dd1!=0), 9-bit dd (-63..64), and tail sample i==n-1 inline.
-  ;; - Cold tailcall handles capacity growth (grow-u8-vec!) and rare ~1.2% cases (new-win, 12/16/36/100b dd, sig>60).
-  (defmacro enc64-u8-hot-body (loop cold-fn out ts src i n bp bb pv fm pred pd wm load-at)
-    `(if (fx>= ,i ,n)
-       (u8w-finish ,out ,bp ,bb)
-       (if (fx> ,bp (fxshl (fx- (u8-vec-len ,out) 40) 3))
-         (,cold-fn ,out ,ts ,src ,i ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm)
-         (let* ((pu# (f64->bits ,pred))
-                (pdu# (f64->bits ,pd))
-                (pvu# (f64->bits ,pv))
-                (o# (fxshl ,i 3))
-                (tr# (u64 (i64-vec-ref ,ts ,i)))
-                (cu# (,load-at ,src ,i o#))
-                (x# (u64-xor cu# pvu#)))
-           (if (u64= tr# pu#)
-             (let ((p1# (u64+ pu# pdu#))
-                   (i1# (fx+ ,i 1)))
-               (if (and (fx< i1# ,n) (u64= (u64 (i64-vec-ref ,ts i1#)) p1#))
-                 (let* ((cu1# (,load-at ,src i1# (fxshl i1# 3)))
-                        (x1# (u64-xor cu1# cu#)))
-                   (if (u64= (u64-and (u64-or x# x1#) (f64->bits ,fm)) 0)
-                     (let* ((wmu# (f64->bits ,wm))
-                            (ptz# (u64->fx (u64-and wmu# 63)))
-                            (m3# (u64->fx (u64-shr wmu# 6)))
-                            (p2# (bits->f64 (u64+ p1# pdu#))))
-                       (if (fx<= m3# 31)
-                         (let* ((vt0# (u64-or (u64 2) (u64-shl (u64-shr x# ptz#) 3)))
-                                (tok0# (if (u64= x# 0) (u64 0) vt0#))
-                                (w0# (if (u64= x# 0) 2 m3#))
-                                (vt1# (u64-or (u64 2) (u64-shl (u64-shr x1# ptz#) 3)))
-                                (tok1# (if (u64= x1# 0) (u64 0) vt1#))
-                                (w1# (if (u64= x1# 0) 2 m3#))
-                                (tok# (u64-or tok0# (u64-shl tok1# w0#)))
-                                (w01# (fx+ w0# w1#)))
-                           (u8w-put ,out ,bp (f64->bits ,bb) tok# w01# o2 bp2 b2
-                             (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2
-                                    (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))
-                         (if (fx<= m3# 63)
-                           (let* ((vt0# (u64-or (u64 2) (u64-shl (u64-shr x# ptz#) 3)))
-                                  (tok0# (if (u64= x# 0) (u64 0) vt0#))
-                                  (w0# (if (u64= x# 0) 2 m3#)))
-                             (u8w-put ,out ,bp (f64->bits ,bb) tok0# w0# o1 bp1 b1
-                               (let* ((vt1# (u64-or (u64 2) (u64-shl (u64-shr x1# ptz#) 3)))
-                                      (tok1# (if (u64= x1# 0) (u64 0) vt1#))
-                                      (w1# (if (u64= x1# 0) 2 m3#)))
-                                 (u8w-put o1 bp1 b1 tok1# w1# o2 bp2 b2
-                                   (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2
-                                          (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))))
-                           (cond
-                             ((and (u64= x# 0) (u64= x1# 0))
-                              (u8w-put ,out ,bp (f64->bits ,bb) (u64 0) 4 o2 bp2 b2
-                                (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2 (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))
-                             ((u64= x# 0)
-                              (let ((sh1# (u64-shr x1# ptz#)) (hiw# (fx- m3# 35)))
-                                (u8w-put ,out ,bp (f64->bits ,bb) (u64-or (u64 8) (u64-shl (u64-and sh1# 4294967295) 5)) 37 o1 bp1 b1
-                                  (u8w-put o1 bp1 b1 (u64-shr sh1# 32) hiw# o2 bp2 b2
-                                    (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2 (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))))
-                             ((u64= x1# 0)
-                              (let ((sh0# (u64-shr x# ptz#)) (hiw# (fx- m3# 33)))
-                                (u8w-put ,out ,bp (f64->bits ,bb) (u64-or (u64 2) (u64-shl (u64-and sh0# 4294967295) 3)) 35 o1 bp1 b1
-                                  (u8w-put o1 bp1 b1 (u64-shr sh0# 32) hiw# o2 bp2 b2
-                                    (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2 (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))))
-                             (t
-                              (let ((sh0# (u64-shr x# ptz#)) (sh1# (u64-shr x1# ptz#)) (hiw# (fx- m3# 35)))
-                                (u8w-put ,out ,bp (f64->bits ,bb) (u64-or (u64 2) (u64-shl (u64-and sh0# 4294967295) 3)) 35 o0a bp0a b0a
-                                  (u8w-put o0a bp0a b0a (u64-shr sh0# 32) hiw# o0b bp0b b0b
-                                    (u8w-put o0b bp0b b0b (u64-or (u64 2) (u64-shl (u64-and sh1# 4294967295) 3)) 35 o1 bp1 b1
-                                      (u8w-put o1 bp1 b1 (u64-shr sh1# 32) hiw# o2 bp2 b2
-                                        (,loop o2 ,ts ,src (fx+ ,i 2) ,n bp2
-                                               (bits->f64 b2) (bits->f64 cu1#) ,fm p2# ,pd ,wm)))))))))))
-                     (if (u64= (u64-and x# (f64->bits ,fm)) 0)
-                       (let* ((wmu# (f64->bits ,wm))
-                              (ptz# (u64->fx (u64-and wmu# 63)))
-                              (m3# (u64->fx (u64-shr wmu# 6))))
-                         (if (or (u64= x# 0) (fx<= m3# 63))
-                           (let* ((vt0# (u64-or (u64 2) (u64-shl (u64-shr x# ptz#) 3)))
-                                  (tok# (if (u64= x# 0) (u64 0) vt0#))
-                                  (totw# (if (u64= x# 0) 2 m3#)))
-                             (u8w-put ,out ,bp (f64->bits ,bb) tok# totw# o2 bp2 b2
-                               (,loop o2 ,ts ,src i1# ,n bp2 (bits->f64 b2) (bits->f64 cu#) ,fm (bits->f64 p1#) ,pd ,wm)))
-                           (,cold-fn ,out ,ts ,src ,i ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm)))
-                       (,cold-fn ,out ,ts ,src ,i ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm))))
-                 (if (u64= (u64-and x# (f64->bits ,fm)) 0)
-                   (let* ((wmu# (f64->bits ,wm))
-                          (ptz# (u64->fx (u64-and wmu# 63)))
-                          (m3# (u64->fx (u64-shr wmu# 6))))
-                     (if (or (u64= x# 0) (fx<= m3# 63))
-                       (let* ((vt0# (u64-or (u64 2) (u64-shl (u64-shr x# ptz#) 3)))
-                              (tok# (if (u64= x# 0) (u64 0) vt0#))
-                              (totw# (if (u64= x# 0) 2 m3#)))
-                         (u8w-put ,out ,bp (f64->bits ,bb) tok# totw# o2 bp2 b2
-                           (,loop o2 ,ts ,src i1# ,n bp2 (bits->f64 b2) (bits->f64 cu#) ,fm (bits->f64 p1#) ,pd ,wm)))
-                       (,cold-fn ,out ,ts ,src ,i ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm)))
-                   (,cold-fn ,out ,ts ,src ,i ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm))))
-             (let ((dd# (u64- tr# pu#)))
-               (if (and (u64<= (u64+ dd# 63) 127)
-                        (u64= (u64-and x# (f64->bits ,fm)) 0))
-                 (let* ((wmu# (f64->bits ,wm))
-                        (ptz# (u64->fx (u64-and wmu# 63)))
-                        (m11# (fx+ (u64->fx (u64-shr wmu# 6)) 8))
-                        (totw# (if (u64= x# 0) 10 m11#)))
-                   (if (fx> totw# 72)
-                     (,cold-fn ,out ,ts ,src ,i ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm)
-                     (let* ((tb# (u64-or (u64 1) (u64-shl (u64-and dd# 127) 2)))
-                            (vt0# (u64-or (u64 1) (u64-shl (u64-shr x# ptz#) 2)))
-                            (vtok# (if (u64= x# 0) (u64 0) vt0#))
-                            (d2# (u64+ pdu# dd#))
-                            (pred2# (bits->f64 (u64+ tr# d2#)))
-                            (pd2# (bits->f64 d2#)))
-                       (if (fx<= totw# 63)
-                         (u8w-put ,out ,bp (f64->bits ,bb) (u64-or tb# (u64-shl vtok# 9)) totw# o2 bp2 b2
-                           (,loop o2 ,ts ,src (fx+ ,i 1) ,n bp2 (bits->f64 b2) (bits->f64 cu#) ,fm pred2# pd2# ,wm))
-                         (u8w-put ,out ,bp (f64->bits ,bb) tb# 9 o1 bp1 b1
-                           (u8w-put o1 bp1 b1 vtok# (fx- totw# 9) o2 bp2 b2
-                             (,loop o2 ,ts ,src (fx+ ,i 1) ,n bp2 (bits->f64 b2) (bits->f64 cu#) ,fm pred2# pd2# ,wm)))))))
-                 (,cold-fn ,out ,ts ,src ,i ,n ,bp ,bb ,pv ,fm ,pred ,pd ,wm))))))))
-
-  ;; Cold XOR-value emitter for branchless !u8-vec raw-bytes Gorilla encoder.
-  (def- gorilla-enc-raw-u8-val ((out !u8-vec) (ts i64-vec) (raw str) (i1 i64) (n i64) (bp i64)
-                                 (bb f64) (xf f64) (cf f64) (pred2 f64) (pd2 f64) (wm f64)) -> str
-    (enc64-u8-val-body gorilla-enc-raw-u8-loop out ts raw i1 n bp bb xf cf pred2 pd2 wm))
-
-  ;; Cold helper for branchless !u8-vec raw-bytes Gorilla encoder (buffer growth + timestamp dd token).
+  ;; Rare <= 3-growth trampoline for raw-bytes Gorilla encoder (keeps hot loop 100% nogc + __pwf + <= 7 Wasm32 frames!).
   (def- gorilla-enc-raw-u8-cold ((out !u8-vec) (ts i64-vec) (raw str) (i i64) (n i64) (bp i64)
                                   (bb f64) (pv f64) (fm f64) (pred f64) (pd f64) (wm f64)) -> str
-    (enc64-u8-cold-body gorilla-enc-raw-u8-loop gorilla-enc-raw-u8-val
-                        out ts raw i n bp bb pv fm pred pd wm (bytes-u64-at raw (fxshl i 3))))
+    (let (((o2 !u8-vec) (grow-u8-vec! out bp i n)))
+      (if (fx> (u8-vec-len o2) (fx+ (fxshr bp 3) 40))
+        (gorilla-enc-raw-u8-loop o2 ts raw i n bp (bits->f64 (f64->bits bb)) (bits->f64 (f64->bits pv))
+                                 (bits->f64 (f64->bits fm)) (bits->f64 (f64->bits pred))
+                                 (bits->f64 (f64->bits pd)) (bits->f64 (f64->bits wm)))
+        "")))
 
   ;; Branchless 1-latch __pwf Gorilla encoder for raw value bytes (out at param 0 -> __pwf + Loop BCE!).
   (def- gorilla-enc-raw-u8-loop ((out !u8-vec) (ts i64-vec) (raw str) (i i64) (n i64) (bp i64)
@@ -462,16 +458,15 @@
                                    (bits->f64 18446744073709551615) (bits->f64 t0u)
                                    (bits->f64 (u64 0)) (bits->f64 (u64 0)))))))
 
-  ;; Cold XOR-value emitter for branchless !u8-vec f64-vec Gorilla encoder.
-  (def- gorilla-enc-vec-u8-val ((out !u8-vec) (ts i64-vec) (vs f64-vec) (i1 i64) (n i64) (bp i64)
-                                 (bb f64) (xf f64) (cf f64) (pred2 f64) (pd2 f64) (wm f64)) -> str
-    (enc64-u8-val-body gorilla-enc-vec-u8-loop out ts vs i1 n bp bb xf cf pred2 pd2 wm))
-
-  ;; Cold helper for branchless !u8-vec f64-vec Gorilla encoder (buffer growth + timestamp dd token).
+  ;; Rare <= 3-growth trampoline for f64-vec Gorilla encoder (keeps hot loop 100% nogc + __pwf + <= 7 Wasm32 frames!).
   (def- gorilla-enc-vec-u8-cold ((out !u8-vec) (ts i64-vec) (vs f64-vec) (i i64) (n i64) (bp i64)
                                   (bb f64) (pv f64) (fm f64) (pred f64) (pd f64) (wm f64)) -> str
-    (enc64-u8-cold-body gorilla-enc-vec-u8-loop gorilla-enc-vec-u8-val
-                        out ts vs i n bp bb pv fm pred pd wm (canon-f64-bits (f64-vec-ref vs i))))
+    (let (((o2 !u8-vec) (grow-u8-vec! out bp i n)))
+      (if (fx> (u8-vec-len o2) (fx+ (fxshr bp 3) 40))
+        (gorilla-enc-vec-u8-loop o2 ts vs i n bp (bits->f64 (f64->bits bb)) (bits->f64 (f64->bits pv))
+                                 (bits->f64 (f64->bits fm)) (bits->f64 (f64->bits pred))
+                                 (bits->f64 (f64->bits pd)) (bits->f64 (f64->bits wm)))
+        "")))
 
   ;; Branchless 1-latch __pwf Gorilla encoder for f64-vec values (out at param 0 -> __pwf + Loop BCE!).
   (def- gorilla-enc-vec-u8-loop ((out !u8-vec) (ts i64-vec) (vs f64-vec) (i i64) (n i64) (bp i64)
@@ -663,13 +658,16 @@
                               (max-safe (fx- (fxshl (fx- sz 24) 3) 64))
                               ((v1 !f64-vec) (f64-vec-set vso i v0))
                               ((t1 !i64-vec) (i64-vec-set tso i t0f)))
-                         (if (or (fx< max-safe 0) (fx>= sz 536870912)
-                                 (not (fx= (fxshr (fx+ t0f 72057594037927936) 57) 0)))
-                           (finish-tail v1 t1 c n (fx+ i 1) 192 t0f 0 -1 stop-n chunks (fx+ ci 1))
-                           (gorilla-dec-go v1 t1 c n (fx+ i 1) 192 t0f 0 chunks v0
-                                           (bits->f64 (u64 0)) (bits->f64 (u64 0))
-                                           (bits->f64 (u64 (fx+ max-safe 192)))
-                                           (pack-stopci stop-n (fx+ ci 1)))))
+                         (cond
+                           ((fx= cnt 1)
+                            (if (fx= sz 24) (dec-chunk-at v1 t1 n stop-n chunks (fx+ ci 1)) (dec-err -3)))
+                           ((or (fx< max-safe 0) (fx>= sz 536870912)
+                                (not (fx= (fxshr (fx+ t0f 72057594037927936) 57) 0)))
+                            (finish-tail v1 t1 c n (fx+ i 1) 192 t0f 0 -1 stop-n chunks (fx+ ci 1)))
+                           (t (gorilla-dec-go v1 t1 c n (fx+ i 1) 192 t0f 0 chunks v0
+                                              (bits->f64 (u64 0)) (bits->f64 (u64 0))
+                                              (bits->f64 (u64 (fx+ max-safe 192)))
+                                              (pack-stopci stop-n (fx+ ci 1))))))
                        (dec-err 0)))))))))))
 
   ;; Zero-alloc fixnum tail decoder reading directly from chunk at absolute bit cursor p-abs (zero strbuf alloc!).
@@ -798,10 +796,13 @@
                       (dec-go-exit vso tso chunk n i p tv d chunks winf stopci))
                      (t
                       (let* ((t1 (fx+ tv d))
-                             (q2 (fx+ p 35))
-                             (hi (u64-and (u64-shr (bytes-u64-at chunk (fxshr q2 3)) (fxand q2 7))
-                                          (u64-shr 18446744073709551615 (fx- 96 m))))
-                             (pay (u64-or (u64-and (u64-shr w0 3) 4294967295) (u64-shl hi 32)))
+                             (pay (if (fx<= m 57)
+                                    (let ((q1 (fx+ p 3)))
+                                      (u64-and (u64-shr (bytes-u64-at chunk (fxshr q1 3)) (fxand q1 7)) (f64->bits maskf)))
+                                    (let* ((q2 (fx+ p 35))
+                                           (hi (u64-and (u64-shr (bytes-u64-at chunk (fxshr q2 3)) (fxand q2 7))
+                                                        (u64-shr 18446744073709551615 (fx- 96 m)))))
+                                      (u64-or (u64-and (u64-shr w0 3) 4294967295) (u64-shl hi 32)))))
                              (nv (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay pt)))))
                         (gorilla-dec-go (f64-vec-set vso i nv) (i64-vec-set tso i t1)
                                         chunk n (fx+ i 1) (fx+ p step) t1 d chunks nv maskf winf slimf stopci))))))))
