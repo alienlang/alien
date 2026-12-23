@@ -45,7 +45,7 @@
 
   ;; Construct an ok=false tool validation response.
   (def- tool-err ((kind str) (msg str)) -> (map str any)
-    (put (put (put (map) "ok" (j/json-false)) "kind" kind) "error" msg))
+    (put (put (sk/fail-map) "kind" kind) "error" msg))
 
   ;; Construct an ok=true tool validation response.
   (def- tool-ok ((kind str) (action str) (args (map str any)) (summary str)) -> (map str any)
@@ -222,7 +222,7 @@
                            (equal path "/api/aql")
                            (is-readonly-aql (extract-aql-text payload))))
            (req-write (and is-mut (not is-ro-aql) (not is-internal))))
-      (put (put (put (put (map) "ok" (j/json-true))
+      (put (put (sk/ok1
                      "isMutVerb" (j/json-bool is-mut))
                 "isReadAql" (j/json-bool is-ro-aql))
            "requiresWrite" (j/json-bool req-write))))
@@ -347,7 +347,7 @@
                     (eq-int-field rec live "backendRev")
                     (has-map-p live "normalizedArgs")
                     (equal (j/encode r-args) (j/encode (get live "normalizedArgs"))))
-             (put (map) "ok" (j/json-true))
+             (sk/ok-map)
              (confirm-err "Confirmation token mismatch (arguments, OS boot, or DB state changed since preview).")))
           ((equal mode "like")
            (if (and (has-str-p rec "action")
@@ -359,7 +359,7 @@
                     (eq-int-field rec live "dbTx")
                     (eq-int-field rec live "dbIncarnation")
                     (eq-int-field rec live "backendRev"))
-             (put (map) "ok" (j/json-true))
+             (sk/ok-map)
              (confirm-err "Confirmation invalidated: state, OS boot, explorer, or generation changed before commit.")))
           ((equal mode "draft")
            (if (and (has-str-p rec "action")
@@ -372,7 +372,7 @@
                     (equal (str (get r-args "caption")) (str (get live "caption")))
                     (eq-int-field rec live "aiGen")
                     (eq-int-field rec live "uiGen"))
-             (put (map) "ok" (j/json-true))
+             (sk/ok-map)
              (confirm-err "Confirmation mismatch (arguments, OS boot, or UI generation changed).")))
           (t (confirm-err "Unknown confirmation verification mode."))))))
 
@@ -446,7 +446,7 @@
        (confirm-err "Confirmation token already consumed (replay blocked)."))
       ((or (j/jget-bool rec "cancelled" nil) (not (equal (j/jget-str rec "state" "") "PENDING")))
        (confirm-err "Confirmation token was cancelled or is already executing."))
-      (t (put (map) "ok" (j/json-true)))))
+      (t (sk/ok-map))))
 
   ;; Format AMBC compiler JSON error payload into "[code] msg" or plain fallback string.
   (def engine-format-compile-err ((raw str) (rc i64)) -> str

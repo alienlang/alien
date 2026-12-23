@@ -27,7 +27,8 @@ const fetchBytes = async (u) => { const r = await fetch(u); if (!r.ok) throw new
 const fetchText = async (u) => { const r = await fetch(u); if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${u}`); return r.text(); };
 const prettyJson = (s) => { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } };
 
-function makeWorkerRpc(worker) {
+function makeWorkerRpc(relUrl) {
+  const worker = new Worker(createTrustedWorkerUrl(relUrl, import.meta.url), { type: "module" });
   let nextId = 1, closed = false;
   const inflight = new Map();
   const rejectAll = (msg) => { for (const [, p] of inflight) p.reject(new Error(msg)); inflight.clear(); };
@@ -49,6 +50,19 @@ function makeWorkerRpc(worker) {
 
 const runAppScript = (name, args, steps, live) => pgRunScript("app_script", name, args, steps, live);
 const runHostScript = (name, args, steps, live) => pgRunScript("host_script", name, args, steps, live);
+/** Await f(); a throw resolves to {err: message} for the Pure-Alien flow to report. */
+const settle = async (f) => { try { return await f(); } catch (e) { return { err: String(e?.message || e) }; } };
+/** Throw an AlienOS gate denial g so the surrounding flow step reports it. */
+const mustOk = (g) => { if (!g.ok) throw new Error(g.error || "ERR_CAP_DENIED"); };
+/** runHostScript resolving to its failure reason (null on success) for a rejected, malformed, or failed flow. */
+const flowErr = (...a) => settle(() => runHostScript(...a))
+  .then((r) => (r?.ok === true ? null : r?.err || r?.error || "Flow error"));
+/** Pure-Alien pg_host_script Workbench button flow (a rejected or malformed flow re-enables the 50K button). */
+const wbFlow = (ctx, name, args, run, more = {}) => {
+  const steps = { status: ctx.ui.setStatus, gate: (l) => ctx.osHost.checkDwWrite(l), run: () => settle(run), ...more };
+  return flowErr(name, { framed: ctx.framed, ...args }, steps)
+    .then((e) => { if (e) { steps.btn?.(false, ""); steps.status("err", `Workbench ${name} failed: ${e}`); } });
+};
 
 /** AlienOS 2-phase linear IPC handoff of bytes to a staging Worker; resolves to the Worker's release reply. */
 async function osTransfer(osHost, { src, dst, label, bytes, stagePost, releasePost, discardPost }) {
@@ -93,8 +107,8 @@ function createUiRenderers(ctx) {
     netList.prepend(row); while (netList.children.length > 40) netList.lastChild.remove();
     if (entry.stats) renderDbCards(entry.stats);
   }
-  const renderWhSummary = (sum) => {
-    if (!sum) return;
+  const renderWhSummary = (sum) => { // records the summary as ctx.whSummary, then renders it
+    ctx.whSummary = sum; if (!sum) return;
     const st = ctx.whClient.getState();
     $("pg-wh-stats").textContent = pgCoreCall("app_wh_stats_line", { sum, deltaCount: st.deltaCount, resetEpoch: st.resetEpoch }).text;
     renderFunnelChartSvg(doc, $("pg-wh-chart"), sum.funnel || []);
@@ -120,14 +134,12 @@ function createMlManager(ctx) {
       showStatus: Boolean(showStatus) };
     let ev = null; // the worker reply object is kept in JS (onDone prints it verbatim)
     return runAppScript("ml_eval", args, { ...uiSteps,
-      rpc: async (p) => {
-        ev = await rpc.call({ ...p, packB64, expectBootId: bootId, expectWorkerGen: wGen, rows }).catch(() => null);
-        return ev;
-      },
+      rpc: async (p) => (ev = await rpc.call({ ...p, packB64, expectBootId: bootId, expectWorkerGen: wGen, rows })
+        .catch(() => null)),
       done: () => onDone?.(ev) }, live);
   }
   async function spawnMlWorker(packB64, bootId, wGen) {
-    const rpc = makeWorkerRpc(new Worker(createTrustedWorkerUrl("./playground_ml_worker.mjs", import.meta.url), { type: "module" }));
+    const rpc = makeWorkerRpc("./playground_ml_worker.mjs");
     ctx.mlPendingRpc = rpc;
     try {
       const ir = await rpc.call({ type: "INIT", wasmUrl: meta("ap-ml-wasm") || "./alienpic_ml.wasm", packB64, bootId, workerGen: wGen });
@@ -156,11 +168,13 @@ function createMlManager(ctx) {
       }, () => ({ boot: ctx.osHost.getBootId(), gen: ctx.osHost.getDomainGen("alienml"), same: ctx.mlRpc === rpc }));
     } finally { if (ctx.mlRpc !== rpc) rpc.terminate(); } // never leak an unpublished replacement worker
   }
+  /** Spawn a worker on the live OS boot + alienml gen, then publish it (boot and reboot). */
+  const spawnPublish = (prefix, opts) => { const b = ctx.osHost.getBootId(), g = ctx.osHost.getDomainGen("alienml");
+    return spawnMlWorker(ctx.mlLastPackB64, b, g).then((sr) => sr.ok && publishMl(sr.rpc, b, g, prefix, opts)); };
   function resetMlState(bannerText) {
     ctx.mlReady = false; ctx.mlLastEval = null; ctx.mlTrainHistory = [];
     mlMetricsEl.textContent = bannerText; mlChart.replaceChildren(); mlLog.textContent = "";
-    if (ctx.mlRpc) { ctx.mlRpc.terminate(); ctx.mlRpc = null; }
-    if (ctx.mlPendingRpc) { ctx.mlPendingRpc.terminate(); ctx.mlPendingRpc = null; }
+    for (const k of ["mlRpc", "mlPendingRpc"]) { ctx[k]?.terminate(); ctx[k] = null; }
     if (ctx.mlRankMode !== "off") ctx.host?.pushFeedToVm?.().catch(() => {});
   }
   async function ensureSplit(maxTr, maxVa) {
@@ -207,41 +221,34 @@ function createMlManager(ctx) {
     push: () => { if (ctx.mlRankMode !== "off") ctx.host?.pushFeedToVm?.().catch(() => {}); },
   };
   return { withMlCheckpointLock, renderMlEval, updateMlPill, evalAndDisplayMl, spawnMlWorker, publishMl, resetMlState,
-    ensureSplit, rankFeedCandidates, uiSteps };
+    spawnPublish, ensureSplit, rankFeedCandidates, uiSteps };
 }
 
 function bindMlAndWhControls(ctx) {
-  const { doc, $, ui, ml } = ctx, mlLog = $("pg-ml-log"), mlRankSelect = $("pg-ml-rank-select");
-  $("pg-wh-dl50k-btn").addEventListener("click", async (ev) => {
-    if (ui.denyFramed("Optional pack downloads")) return;
-    const pre = ctx.osHost.checkDwWrite("wh_dl_50k_preflight"); if (!pre.ok) { ui.setStatus("err", `AlienOS denied 50K Warehouse pack load: ${pre.error}`); return; }
-    const btn = ev.currentTarget; btn.disabled = true;
-    try {
-      ui.setStatus("busy", "Downloading & SHA-256 verifying 50K AlienDW packs (692 KiB)...");
-      const gate = () => { const g = ctx.osHost.checkDwWrite("wh_dl_50k_cache"); if (!g.ok) throw new Error(g.error || "ERR_CAP_DENIED"); };
-      const [a10k, e40k] = await Promise.all([ctx.packs.loadPack("account_events_10k", { optional: true, preCacheCheck: gate }), ctx.packs.loadPack("engagement_events_40k", { optional: true, preCacheCheck: gate })]);
-      ctx.whSummary = await ctx.whClient.loadPacks({ accountBytes: a10k.bytes, engagementBytes: e40k.bytes }); ui.renderWhSummary(ctx.whSummary);
-      await ml.ensureSplit(480, 160); btn.textContent = "50K Pack Active";
-      ui.setStatus("ok", `Loaded 50K AlienDW pack (${ctx.whSummary.engagement_rows} engagement + ${ctx.whSummary.account_rows} account rows, SHA-256 verified)`);
-    } catch (e) { btn.disabled = false; ui.setStatus("err", `50K pack download failed: ${e?.message || e}`); }
+  const { doc, $, ui, ml } = ctx, mlLog = $("pg-ml-log"), mlRankSelect = $("pg-ml-rank-select"); let mlRankSeq = 0;
+  $("pg-wh-dl50k-btn").addEventListener("click", (ev) => { // Pure-Alien "wh_dl50k" (+ per-pack cache write gate)
+    const btn = ev.currentTarget, gate = () => mustOk(ctx.osHost.checkDwWrite("wh_dl_50k_cache"));
+    return wbFlow(ctx, "wh_dl50k", {}, async () => {
+      const [a, e] = await Promise.all(["account_events_10k", "engagement_events_40k"]
+        .map((k) => ctx.packs.loadPack(k, { optional: true, preCacheCheck: gate })));
+      ui.renderWhSummary(await ctx.whClient.loadPacks({ accountBytes: a.bytes, engagementBytes: e.bytes }));
+      await ml.ensureSplit(480, 160); return { eng: ctx.whSummary.engagement_rows, acc: ctx.whSummary.account_rows };
+    }, { btn: (off, text) => { btn.disabled = off; if (text) btn.textContent = text; } });
   });
-  $("pg-wh-import-input").addEventListener("change", async (ev) => {
-    const f = ev.target.files?.[0]; ev.target.value = ""; if (!f || ui.denyFramed("Local ALNDW1 imports")) return;
-    const pre = ctx.osHost.checkDwWrite("wh_import_preflight"); if (!pre.ok) { ui.setStatus("err", `AlienOS denied ALNDW1 import: ${pre.error}`); return; }
-    try {
-      ui.setStatus("busy", `Validating local ALNDW1 pack ${f.name} (TrustUntrusted)...`);
-      const { validation, summary } = await ctx.whClient.validateAndImportPack((await ctx.packs.readLocalImportFile(f, "alndw")).bytes);
-      ctx.whSummary = summary; ctx.cachedMlSplit = null; ctx.cachedMlSplitCatalogRev = -1; ctx.cachedMlSplitMaxTrain = ctx.cachedMlSplitMaxVal = 0;
-      ui.renderWhSummary(ctx.whSummary); ui.setStatus("ok", `Imported ${f.name} -> ${validation.table} (${validation.rows} rows, CRC32C verified)`);
-    } catch (e) { ui.setStatus("err", `ALNDW1 import rejected: ${e?.message || e}`); }
+  $("pg-wh-import-input").addEventListener("change", (ev) => { // Pure-Alien "wh_import"
+    const f = ev.target.files?.[0]; ev.target.value = ""; if (!f) return;
+    return wbFlow(ctx, "wh_import", { name: f.name }, async () => {
+      const r = await ctx.whClient.validateAndImportPack((await ctx.packs.readLocalImportFile(f, "alndw")).bytes);
+      ctx.cachedMlSplit = null; ctx.cachedMlSplitCatalogRev = -1; // a null split always re-extracts
+      ui.renderWhSummary(r.summary); return { table: r.validation.table, rows: r.validation.rows };
+    });
   });
-  $("pg-wh-reset-btn").addEventListener("click", async () => {
-    if (ui.denyFramed("Reset")) return;
-    ctx.whSummary = await ctx.whClient.resetDeltas(); ui.renderWhSummary(ctx.whSummary); ui.setStatus("ok", "Warehouse deltas cleared (durable resetEpoch bumped)");
-  });
-  mlRankSelect.addEventListener("change", async () => {
-    ctx.mlRankMode = mlRankSelect.value; ml.updateMlPill(); await ctx.host?.pushFeedToVm?.();
-    ui.setStatus("ok", ctx.mlRankMode === "off" ? "Live ML feed ranking turned off" : `Live AlienPic feed re-ranked via Alien-ML (${ctx.mlRankMode})`);
+  $("pg-wh-reset-btn").addEventListener("click", () =>
+    wbFlow(ctx, "wh_reset", {}, async () => ui.renderWhSummary(await ctx.whClient.resetDeltas())));
+  mlRankSelect.addEventListener("change", () => { // Pure-Alien "ml_rank" status line (silent once superseded)
+    const mode = ctx.mlRankMode = mlRankSelect.value, seq = ++mlRankSeq; ml.updateMlPill();
+    return wbFlow(ctx, "ml_rank", { mode }, () => ctx.host?.pushFeedToVm?.(),
+      { status: (...a) => { if (seq === mlRankSeq && ctx.mlRankMode === mode) ui.setStatus(...a); } });
   });
   $("pg-ml-train-btn").addEventListener("click", async (ev) => {
     if (ui.denyFramed("Training writes")) return;
@@ -278,15 +285,15 @@ function bindMlAndWhControls(ctx) {
   });
   $("pg-ml-eval-btn").addEventListener("click", () => runHostScript("ml_eval_btn", {}, { // Pure-Alien gate + status
     ...ml.uiSteps,
-    run: async () => { // the checkpoint fences are taken once the eval_split gate admitted
+    run: () => { // the checkpoint fences are taken once the eval_split gate admitted
       const rpc = ctx.mlRpc, bootId = ctx.osHost.getBootId(), wGen = ctx.osHost.getDomainGen("alienml");
       const ckptRev = ctx.activeCheckpointRev, show = (ev) => { mlLog.textContent = JSON.stringify(ev.data, null, 2); };
       ctx.tabs.switchInsp("ml");
-      try {
+      return settle(async () => {
         const { split, catRev } = await ml.ensureSplit(220, 130);
-        return await ml.evalAndDisplayMl({ rpc, packB64: ctx.mlLastPackB64, bootId, wGen, ckptRev, catRev,
+        return ml.evalAndDisplayMl({ rpc, packB64: ctx.mlLastPackB64, bootId, wGen, ckptRev, catRev,
           rows: split.val || [], prefix: "eval_split", onDone: show, showStatus: true });
-      } catch (e) { return { thrown: String(e?.message || e) }; }
+      });
     },
   }, () => ({ ready: Boolean(ctx.mlReady && ctx.mlRpc && ctx.whReady) })));
   $("pg-ml-export-btn").addEventListener("click", () => runHostScript("ml_export", {}, { ...ml.uiSteps, save: () => {
@@ -298,7 +305,7 @@ function bindMlAndWhControls(ctx) {
     const f = ev.target.files?.[0]; ev.target.value = ""; if (!f || !ctx.mlReady || !ctx.mlRpc) return;
     const reject = (e) => ui.setStatus("err", `ALNM1 import rejected: ${e?.message || e}`);
     let rec, imp = null;
-    try { const g = ctx.osHost.checkMlWrite("import_alnm"); if (!g.ok) throw new Error(g.error || "ERR_CAP_DENIED"); rec = await ctx.packs.readLocalImportFile(f, "alnm"); }
+    try { mustOk(ctx.osHost.checkMlWrite("import_alnm")); rec = await ctx.packs.readLocalImportFile(f, "alnm"); }
     catch (e) { reject(e); return; }
     const steps = { ...ml.uiSteps, // Pure-Alien pg_host_script "ml_import": write gates, fences, commit + eval order
       xfer: () => { // snapshot the live worker, OS boot, and alienml gen, then stage over AlienOS linear IPC
@@ -346,11 +353,8 @@ function createAiManager(ctx) {
       feed: (query, rankMode, commitGates, oc) => ctx.host?.pushFeedToVm?.(query ?? undefined, {
         callerDomain: "alienai", ...(rankMode ? { rankMode } : {}), beforeCommit: () => gates(commitGates),
         onCommit: () => onCommit(oc) }),
-      wh: async (preset) => {
-        const aql = WAREHOUSE_PRESETS[preset] || WAREHOUSE_PRESETS.funnel;
-        try { return { res: await ctx.whClient.queryAql(aql, { callerDomain: "alienai" }) }; }
-        catch (e) { return { err: String(e?.message || e) }; }
-      },
+      wh: (preset) => settle(async () => ({ res: await ctx.whClient.queryAql(WAREHOUSE_PRESETS[preset]
+        || WAREHOUSE_PRESETS.funnel, { callerDomain: "alienai" }) })),
       db: async (preset) => {
         const r = await ctx.engine.request({ method: "POST", path: "/api/aql", callerDomain: "alienai",
           body: JSON.stringify({ aql: DB_PRESETS[preset] || DB_PRESETS.summary }) });
@@ -394,18 +398,25 @@ function createAiManager(ctx) {
     finally { if (genId === ctx.llmGenSeq) { ctx.llmGenerating = false; aiSendBtn.disabled = !ctx.llmLoaded; aiStopBtn.classList.add("pg-hidden"); } }
   }
   function bindAiControls() {
-    aiLoadBtn.addEventListener("click", async () => {
-      aiLoadBtn.disabled = true;
-      try {
-        aiStatus.textContent = "Downloading & SHA-256 verifying Mini-GPT INT8 pack (153 KiB)...";
-        const pk = await ctx.packs.loadPack("alienpic_agent_llm_q8", { optional: true });
-        ctx.llmRpc = makeWorkerRpc(new Worker(createTrustedWorkerUrl("./playground_llm_worker.mjs", import.meta.url), { type: "module" }));
-        const ir = await ctx.llmRpc.call({ type: "INIT", wasmUrl: meta("ap-llm-wasm") || "./alienpic_llm.wasm", packBytes: pk.bytes, packB64: bytesToBase64(pk.bytes) });
-        if (!ir.ok) throw new Error(ir.error || "LLM init failed");
-        ctx.llmLoaded = true; aiStatus.textContent = `AlienAI Mini-GPT Ready (2L d=64, vocab=${ir.data?.vocab_size}, q8_row, CRC32C verified)`;
-        aiLoadBtn.classList.add("pg-hidden"); aiUnloadBtn.classList.remove("pg-hidden"); aiSendBtn.disabled = false;
-        ctx.osUi?.refresh(); appendAiMsg("AlienAI Mini-GPT loaded inside dedicated unloadable Web Worker (dom:alienai, strictly read-only).");
-      } catch (e) { aiStatus.textContent = `Failed to load AlienAI: ${e?.message || e}`; unloadLlm(); } finally { aiLoadBtn.disabled = false; }
+    aiLoadBtn.addEventListener("click", () => { // Pure-Alien "ai_load": status lines + OS boot / alienai gen fences
+      const seq = ctx.llmGenSeq, os = ctx.osHost, d = "alienai";
+      const fence = () => ({ boot: os.getPrincipal?.(d) ? os.getBootId() : 0, gen: os.getDomainGen(d) });
+      let rpc = null, pk = null, published = false; aiLoadBtn.disabled = true;
+      return flowErr("ai_load", fence(), {
+        unload: () => { if (ctx.llmRpc === rpc) unloadLlm(); }, msg: appendAiMsg,
+        text: (t) => { aiStatus.textContent = t; },
+        pack: () => settle(async () => { pk = await ctx.packs.loadPack("alienpic_agent_llm_q8", { optional: true }); }),
+        spawn: () => settle(() => { // only once the flow re-fenced boot + gen + live principal after pack download
+          ctx.llmRpc = rpc = makeWorkerRpc("./playground_llm_worker.mjs");
+          return rpc.call({ type: "INIT", wasmUrl: meta("ap-llm-wasm") || "./alienpic_llm.wasm",
+            packBytes: pk.bytes, packB64: bytesToBase64(pk.bytes) });
+        }),
+        ready: () => { ctx.llmLoaded = true; aiSendBtn.disabled = false; ctx.osUi?.refresh();
+          aiLoadBtn.classList.add("pg-hidden"); aiUnloadBtn.classList.remove("pg-hidden"); published = true; },
+      }, () => ({ ...fence(), cur: ctx.llmRpc === rpc && seq === ctx.llmGenSeq })).then((e) => {
+        if (rpc && !(published && ctx.llmRpc === rpc)) { if (ctx.llmRpc === rpc) unloadLlm(); rpc.terminate(); }
+        aiLoadBtn.disabled = false; if (e) aiStatus.textContent = `Failed to load AlienAI: ${e}`;
+      });
     });
     aiUnloadBtn.addEventListener("click", () => { unloadLlm(); appendAiMsg("Mini-GPT Worker terminated and Wasm heap freed."); });
     aiStopBtn.addEventListener("click", () => { ctx.llmGenSeq++; ctx.llmGenerating = false; clearPendingConfirmCards(); aiStopBtn.classList.add("pg-hidden"); aiSendBtn.disabled = !ctx.llmLoaded; appendAiMsg("Generation cancelled (no tool actions executed)."); });
@@ -457,11 +468,9 @@ export function createEditorAndTabs(ctx) {
       const tm = pgCoreCall("app_tab_meta", { tab, framedReadOnly: framed });
       if (tm.roBlocked) { ui.setStatus("err", "Framed read-only preview: code edits and live reloads are disabled inside an iframe."); return; }
       ctx.files[tab] = source;
-      const writeVfsStrict = () => { if (framed || !tm.vfsPath) return true; const w = ctx.osHost.vfsWrite("workbench", tm.vfsPath, source); if (!w.ok) { ui.setStatus("err", `AlienOS VFS denied ${tm.label} write: ${w.error}`); return false; } return true; };
-      if (tab === "ui") { if (writeVfsStrict()) await applyUiSource(source, mapSnap); }
-      else if ((await runAppScript("apply_tab", { tab, framed }, { // Pure-Alien pg_app_script "apply_tab"
+      if ((await runAppScript("apply_tab", { tab, framed }, { // Pure-Alien pg_app_script "apply_tab"
         status: (k, m, x) => ui.setStatus(k, m, x ?? undefined), insp: switchInsp,
-        push: () => ctx.host?.pushFeedToVm?.(),
+        push: () => ctx.host?.pushFeedToVm?.(), ui: () => applyUiSource(source, mapSnap),
         vfs: (strict) => {
           if (framed || !tm.vfsPath) return { ok: true };
           const w = ctx.osHost.vfsWrite("workbench", tm.vfsPath, source);
@@ -474,12 +483,10 @@ export function createEditorAndTabs(ctx) {
           const r = await ctx.engine.request({ method: "POST", path: "/api/aql", body });
           return { ms: r.ms, txId: r.txId, sse: Boolean(r.sseEvent), parsed: JSON.parse(r.body) };
         },
-        wh: async () => {
-          try {
-            const res = await ctx.whClient.queryAql(source.trim());
-            ui.renderTableInto($("pg-wh-out"), res); return { res };
-          } catch (e) { return { err: String(e?.message || e) }; }
-        },
+        wh: () => settle(async () => {
+          const res = await ctx.whClient.queryAql(source.trim());
+          ui.renderTableInto($("pg-wh-out"), res); return { res };
+        }),
         gate: (k, l) => ctx.osHost.checkMlRead(l),
         mlCheck: () => ctx.mlRpc.call({ type: "CHECK_CONFIG", modelSrc: source }),
         log: (t) => { $("pg-ml-log").textContent = t; },
@@ -515,8 +522,9 @@ export function createEditorAndTabs(ctx) {
     if (saveCurrent && tab === ctx.activeTab) return; // reselecting never replaces (or discards) the buffer
     ctx.editor.cancelPending();
     if (saveCurrent) saveCur();
-    ctx.activeTab = tab; ctx.activeStack = pgCoreCall("app_tab_stack", { tab }).stack;
-    for (const [id, st] of [["pg-web-subtabs", "web"], ["pg-db-subtabs", "db"], ["pg-wh-subtabs", "warehouse"], ["pg-ml-subtabs", "ml"]]) $(id).classList.toggle("pg-hidden", ctx.activeStack !== st);
+    const ts = pgCoreCall("app_tab_stack", { tab }); // Pure-Alien stack + subtab toolbar visibility
+    ctx.activeTab = tab; ctx.activeStack = ts.stack;
+    for (const [id, hide] of ts.subtabs) $(id).classList.toggle("pg-hidden", hide);
     ui.syncBtns(".pg-stack-tabs .pg-tab", "stack", ctx.activeStack, "pg-tab-active", "aria-selected");
     ui.syncBtns("#pg-web-subtabs .pg-subtab", "tab", ctx.activeTab, "pg-subtab-active");
     ctx.editor.setValue(ctx.files[tab], "aln", { nav: saveCurrent });
@@ -536,15 +544,17 @@ export function createEditorAndTabs(ctx) {
     },
   });
   for (const b of doc.querySelectorAll(".pg-stack-tabs .pg-tab")) b.addEventListener("click", () => {
-    const s = b.dataset.stack, m = { db: ["aql", "db"], warehouse: ["wh", "wh"], ml: ["ml", "ml"] }[s];
-    if (m) { switchTab(m[0]); switchInsp(m[1]); } else switchTab(ctx.activeTab === "backend" ? "backend" : "ui");
+    const m = pgCoreCall("app_stack_open", { stack: b.dataset.stack, cur: ctx.activeTab }); // Pure-Alien tab + panel
+    switchTab(m.tab); if (m.insp) switchInsp(m.insp);
   });
   const loadQuery = (t, q) => { if (q) { switchTab(t); ctx.editor.setValue(q, "aln"); enqueueRun(q, null); } };
   const acts = { insp: (n) => switchInsp(n.arg), tab: (n) => switchTab(n.arg), os: (n) => ctx.setPlatform?.(n.arg),
     db: (n) => loadQuery("aql", DB_PRESETS[n.arg]), wh: (n) => loadQuery("wh", WAREHOUSE_PRESETS[n.arg]) };
-  for (const m of pgCoreCall("app_static_ui").mounts || []) { // Pure-Alien mount plan
+  const sui = pgCoreCall("app_static_ui"); // Pure-Alien mount plan + framed read-only disabled controls
+  for (const m of sui.mounts || []) {
     $(m.host)[m.at === "prepend" ? "prepend" : "append"](...m.kids.map((n) => buildTree(doc, n, acts[m.act])));
   }
+  if (framed) for (const id of sui.framedOff) { const el = $(id); if (el) el.disabled = true; }
   $("pg-run-btn").addEventListener("click", runActive);
   $("pg-revert-tab-btn").addEventListener("click", () => { if (!ui.denyFramed("Revert")) { ctx.tabRev[ctx.activeTab]++; ctx.files[ctx.activeTab] = ctx.presets.default[ctx.activeTab]; ctx.editor.setValue(ctx.files[ctx.activeTab], "aln"); applyActiveTab(ctx.files[ctx.activeTab], ctx.activeTab); } });
   $("pg-preset").addEventListener("change", async (ev) => {
@@ -579,7 +589,7 @@ function createDomainCrashHandler(ctx) {
     }
     if (dom === "aliendw") {
       const r = await ctx.osHost.crashDomain("aliendw", async ({ phase }) => { if (phase === "crash" && ctx.whReady) await ctx.whClient.forceCrashAndRespawn(); });
-      if (r.ok && ctx.whReady) { ctx.whSummary = await ctx.whClient.summaryFast(); ui.renderWhSummary(ctx.whSummary); }
+      if (r.ok && ctx.whReady) ui.renderWhSummary(await ctx.whClient.summaryFast());
       return r;
     }
     if (dom === "alienml") {
@@ -612,8 +622,7 @@ export function bindShellControlsAndShare(ctx) {
   if (!framed) try { const sv = win.localStorage?.getItem("alienpic_pg_theme"); if (sv === "light" || sv === "dark") setTheme(sv); } catch {}
   function setPlatform(os) {
     const mode = os === "android" ? "android" : "ios";
-    if ($("pg-phone-shell")) $("pg-phone-shell").dataset.amPlatform = mode;
-    if ($("app")) $("app").dataset.amPlatform = mode;
+    for (const id of ["pg-phone-shell", "app"]) if ($(id)) $(id).dataset.amPlatform = mode;
     ui.syncBtns(".pg-os-btn", "os", mode, "pg-os-active", "aria-pressed"); ctx.host?.viewport();
   }
   ctx.setPlatform = setPlatform;
@@ -624,12 +633,10 @@ export function bindShellControlsAndShare(ctx) {
     const r = await ctx.engine.request({ method: "GET", path: rt.path, query: rt.query }); ctx.tabs.switchInsp("net");
     $("pg-net-detail").textContent = `GET ${rt.raw}  [${r.status}]  route=${r.route}  (${r.ms.toFixed(1)} ms)\n\n${prettyJson(r.body)}`;
   });
-  $("pg-reset-db-btn").addEventListener("click", async () => {
-    if (ui.denyFramed("Reset")) return;
-    ui.renderDbCards(await ctx.engine.resetDb()); if (ctx.whReady) { ctx.whSummary = await ctx.whClient.resetDeltas(); ui.renderWhSummary(ctx.whSummary); }
+  $("pg-reset-db-btn").addEventListener("click", () => wbFlow(ctx, "db_reset", {}, async () => { // Pure-Alien status
+    ui.renderDbCards(await ctx.engine.resetDb()); if (ctx.whReady) ui.renderWhSummary(await ctx.whClient.resetDeltas());
     await ctx.packs.clearCache(); await ctx.host?.pushFeedToVm?.(); await ctx.refreshSsr(24);
-    ui.setStatus("ok", "Reset complete (AlienDB seeded, Warehouse epoch bumped, pack cache cleared)");
-  });
+  }));
   async function createSharePermalink() {
     ctx.files[ctx.activeTab] = ctx.editor.getValue();
     const t = ctx.activeTab, ws = $("pg-root")?.dataset?.osMode || "playground", syn = ctx.editor.getSyntax();
@@ -662,7 +669,7 @@ export async function bootPlayground() {
     files: { ui: presets.default.ui, backend: presets.default.backend, aql: presets.default.aql, wh: presets.default.wh, ml: presets.default.ml },
     tabRev: { ui: 0, backend: 0, aql: 0, wh: 0, ml: 0 }, activeStack: "web", activeTab: "ui",
     currentAmbc: initAmbc, currentSchemaHash: "", lastAppliedUiSrc: presets.default.ui, applyChain: Promise.resolve(), lastSsrPostId: 24,
-    whReady: false, whSummary: null, mlRpc: null, mlPendingRpc: null, mlEverInitialized: false, mlReady: false, mlLastPackB64: "",
+    whReady: false, whSummary: null, mlRpc: null, mlPendingRpc: null, mlReady: false, mlLastPackB64: "",
     activeCheckpointRev: 0, mlCheckpointLock: Promise.resolve(), mlRankMode: "off", mlLastEval: null, mlTrainHistory: [],
     cachedMlSplit: null, cachedMlSplitCatalogRev: -1, cachedMlSplitMaxTrain: 0, cachedMlSplitMaxVal: 0,
     llmRpc: null, llmLoaded: false, llmGenerating: false, llmGenSeq: 0, uploadComposer: null, osUi: null, host: null,
@@ -675,16 +682,11 @@ export async function bootPlayground() {
     initialFiles: { ...pgCoreCall("app_vfs_files", { def: presets.default }).files,
       "/data/packs/manifest.json": packsManifestText },
     onStateChange: (snap) => ctx.osUi?.refresh(snap),
-    onBootChange: ({ bootId: nextBootId, faulted = false } = {}) => {
+    onBootChange: ({ faulted = false } = {}) => { // live boots only: always invalidate, then reload any checkpoint
       try { ctx.ai.clearPendingConfirmCards(); } catch {}
-      try {
-        ctx.ml.resetMlState(faulted ? "AlienOS kernel faulted (halted fail-closed)." : "AlienOS rebooted; reloading ML checkpoint...");
-        if (!faulted && ctx.mlEverInitialized && ctx.mlLastPackB64) {
-          const bId = Number(nextBootId || ctx.osHost.getBootId()), wGen = ctx.osHost.getDomainGen("alienml");
-          ctx.ml.spawnMlWorker(ctx.mlLastPackB64, bId, wGen)
-            .then((sr) => sr.ok && ctx.ml.publishMl(sr.rpc, bId, wGen, "Alien-ML reloaded")).catch(() => {});
-        }
-      } catch {}
+      ctx.ml.resetMlState(faulted ? "AlienOS kernel faulted (halted fail-closed)."
+        : "AlienOS rebooted; reloading ML checkpoint...");
+      if (!faulted && ctx.mlLastPackB64) ctx.ml.spawnPublish("Alien-ML reloaded").catch(() => {});
     },
     onDomainCrashRequest: handleCrashDomain,
     isDomainLazyIdle: (dom) => (dom === "alienai" ? !ctx.llmLoaded : dom === "aliendw" ? !ctx.whReady : dom === "alienml" ? !ctx.mlReady : false),
@@ -700,7 +702,8 @@ export async function bootPlayground() {
   ctx.engine = await createPlaygroundEngine({
     compilerWasmBytes: compBytes, backendWasmBytes: backBytes, framedReadOnly: framed,
     onNetwork: ctx.ui.recordNet, onCdc: () => ctx.host?.pushFeedToVm?.(),
-    onWarehouseDelta: (t, row) => { if (ctx.whReady) ctx.whClient.appendDeltaEvent(t, row).then(async () => { ctx.whSummary = await ctx.whClient.summaryFast(); ctx.ui.renderWhSummary(ctx.whSummary); }).catch(() => {}); },
+    onWarehouseDelta: (t, row) => { if (ctx.whReady) ctx.whClient.appendDeltaEvent(t, row)
+      .then(async () => ctx.ui.renderWhSummary(await ctx.whClient.summaryFast())).catch(() => {}); },
     osGate: {
       getDomainGen: (d) => ctx.osHost.getDomainGen(d), probeDbWrite: (d) => ctx.osHost.probeDbWrite(d),
       getBootId: () => ctx.osHost.getBootId(), checkDbRead: (l, d = "workbench") => ctx.osHost.checkDbRead(l, d), checkDbWrite: (l, d = "workbench") => ctx.osHost.checkDbWrite(l, d),
@@ -730,7 +733,6 @@ export async function bootPlayground() {
   win.addEventListener("resize", () => ctx.host?.viewport()); await ctx.refreshSsr(24);
   ctx.tabs = createEditorAndTabs(ctx); bindMlAndWhControls(ctx); ctx.ai.bindAiControls();
   const shell = bindShellControlsAndShare(ctx);
-  if (framed) for (const id of ["pg-preset", "pg-revert-tab-btn", "pg-reset-db-btn", "pg-wh-dl50k-btn", "pg-wh-import-input", "pg-wh-reset-btn", "pg-ml-train-btn", "pg-ml-import-input", "pg-auto-reload"]) { const el = $(id); if (el) el.disabled = true; }
   ctx.editor.setValue(ctx.files.ui, "aln");
   ctx.ui.setStatus("ok", "Ready: edit Web, DB, Warehouse, or ML tabs live in WebAssembly!", `${initAmbc.length} B AMBC \u00b7 schema ${ctx.currentSchemaHash.slice(0, 8)}`);
 
@@ -745,27 +747,23 @@ export async function bootPlayground() {
 
   (async function bootAnalyticsAndMl() {
     try {
-      const [uPack, aPack, ePack, recPack] = await Promise.all(["users_dim_200", "account_events_500", "engagement_events_1500", "recsys_pretrained"].map((k) => ctx.packs.loadPack(k)));
-      ctx.whSummary = await ctx.whClient.init({ usersBytes: uPack.bytes, accountBytes: aPack.bytes, engagementBytes: ePack.bytes });
-      ctx.whReady = true; ctx.ui.renderWhSummary(ctx.whSummary); ctx.mlLastPackB64 = bytesToBase64(recPack.bytes); ctx.mlEverInitialized = true;
-      const bootBId = ctx.osHost.getBootId(), bootGen = ctx.osHost.getDomainGen("alienml"), sr = await ctx.ml.spawnMlWorker(ctx.mlLastPackB64, bootBId, bootGen);
-      if (sr.ok) await ctx.ml.publishMl(sr.rpc, bootBId, bootGen, "Alien-ML ready", { fresh: true });
+      const [usersBytes, accountBytes, engagementBytes, rec] = await Promise.all(["users_dim_200", "account_events_500",
+        "engagement_events_1500", "recsys_pretrained"].map((k) => ctx.packs.loadPack(k).then((p) => p.bytes)));
+      const sum = await ctx.whClient.init({ usersBytes, accountBytes, engagementBytes });
+      ctx.whReady = true; ctx.ui.renderWhSummary(sum); ctx.mlLastPackB64 = bytesToBase64(rec);
+      await ctx.ml.spawnPublish("Alien-ML ready", { fresh: true });
     } catch (e) { $("pg-wh-stats").textContent = `Warehouse/ML init note: ${e?.message || e}`; }
   })();
 
-  if (win.location?.hash && (win.location.hash.startsWith("#pg1=") || win.location.hash.startsWith("#pg1z="))) {
-    try {
-      const shared = await decodeShareHash(win.location.hash);
-      if (shared) {
-        for (const k of ["ui", "backend", "aql", "wh", "ml"]) if (typeof shared[k] === "string") ctx.files[k] = shared[k];
-        ctx.editor.clearDrafts(); ctx.editor.setValue(ctx.files[ctx.activeTab], "aln");
-        const rp = pgCoreCall("app_share_restore", { shared });
-        if (rp.ws) { if ($("pg-root")) $("pg-root").dataset.osMode = rp.ws; ctx.ui.syncBtns(".pg-ws-mode-btn", "wsMode", rp.ws, "pg-ws-active", "aria-pressed"); ctx.host?.viewport(); }
-        if (rp.tab) { ctx.tabs.switchTab(rp.tab); if (rp.insp) ctx.tabs.switchInsp(rp.insp); }
-        const synOk = rp.syn !== "al" || await ctx.editor.setSyntax("al", true).catch(() => false);
-        if (synOk) ctx.ui.setStatus("ok", "Loaded shared workspace link (review code and click Run)");
-      }
-    } catch (e) { ctx.ui.setStatus("err", `Ignored invalid shared link: ${e?.message || e}`); }
+  if (["#pg1=", "#pg1z="].some((p) => win.location?.hash?.startsWith(p))) { // O(1) gate before "share_restore"
+    const ed = ctx.editor, root = $("pg-root"), e = await flowErr("share_restore", {}, {
+      decode: () => decodeShareHash(win.location.hash), status: ctx.ui.setStatus,
+      files: (f) => { Object.assign(ctx.files, f); ed.clearDrafts(); ed.setValue(ctx.files[ctx.activeTab], "aln"); },
+      ws: (ws) => { if (root) root.dataset.osMode = ws;
+        ctx.ui.syncBtns(".pg-ws-mode-btn", "wsMode", ws, "pg-ws-active", "aria-pressed"); ctx.host?.viewport(); },
+      tab: (t) => ctx.tabs.switchTab(t), insp: (n) => ctx.tabs.switchInsp(n),
+      syn: () => ed.setSyntax("al", true).catch(() => false) });
+    if (e) ctx.ui.setStatus("err", `Ignored invalid shared link: ${e}`);
   }
   win.__alienPicPlayground = { engine: ctx.engine, whClient: ctx.whClient, packs: ctx.packs, osHost: ctx.osHost, osUi: ctx.osUi, crashDomain: handleCrashDomain, getHost: () => ctx.host, applyActiveTab: ctx.tabs.applyActiveTab, switchTab: ctx.tabs.switchTab, switchInsp: ctx.tabs.switchInsp, setTheme: shell.setTheme, setPlatform: shell.setPlatform, createSharePermalink: shell.createSharePermalink, encodeShareHash, decodeShareHash };
 }
