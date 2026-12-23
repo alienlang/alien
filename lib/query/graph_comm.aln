@@ -1,5 +1,5 @@
 ;;; Packed sparse graph construction, community detection, triangles and cores.
-(module graph_comm
+(module query.graph_comm
   (import result :as r)
   (export GraphAnalyticsLimits graph-analytics-limits graph-default-limits
     graphanalyticslimits-max-vertices graphanalyticslimits-max-arcs graphanalyticslimits-max-cells

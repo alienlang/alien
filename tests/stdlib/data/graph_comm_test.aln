@@ -1,9 +1,9 @@
 ;;; Independent graph analytics oracles and bit-exact output digest. No I/O capability is required.
 (import result :as r)
 (import crypto :as crypto)
-(import graph_comm :as g)
-(import graph_cent :as c)
-(import graph_spectral :as s)
+(import query.graph_comm :as g)
+(import query.graph_cent :as c)
+(import query.graph_spectral :as s)
 
 ;; Turns an unexpected library error into a failing test process.
 (def- (ok a) ((v (r/Result a str))) -> a

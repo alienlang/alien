@@ -1,8 +1,8 @@
 ;; GraphQL string codecs, layout primitives and single-pass cap-checked canonical & compact printers.
-(module graphql_print
+(module query.graphql_print
   (import result :as res)
-  (import graphql_lex :only (hex4-str peek-at cont?))
-  (import graphql_ast :as ast)
+  (import query.graphql_lex :only (hex4-str peek-at cont?))
+  (import query.graphql_ast :as ast)
   (export op-word e-defs c-defs)
 
   ;; Keyword spelling of an operation kind.

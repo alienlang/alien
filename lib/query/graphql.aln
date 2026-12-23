@@ -1,7 +1,7 @@
-;;; lib/graphql.aln -- Zero-dependency pure GraphQL (October 2021) lexer, query and SDL parser, canonical
+;;; lib/query/graphql.aln -- Zero-dependency pure GraphQL (October 2021) lexer, query and SDL parser, canonical
 ;;; printer, static validator, and DoS-hardened depth and cost analyzer
 ;;; Usage:
-;;;   (import graphql :as gql)
+;;;   (import query.graphql :as gql)
 ;;;   (gql/gql-parse "{ user(id: 4) { name } }")  ; (res/Ok GqlDoc) | (res/Err "graphql: ...")
 ;;;   (gql/gql-print doc)                        ; (res/Ok "{\n  user(id: 4) {\n    name\n  }\n}")
 ;;;   (gql/gql-validate doc)                     ; nil when valid, else ("graphql: [RuleName] ..." ...)
@@ -14,12 +14,12 @@
 ;;; reparse), and every resource limit (bytes, tokens, bracket nesting, AST nodes, aliases, directives per
 ;;; location, cost) is enforced while parsing or analyzing, so hostile input fails fast with (res/Err "graphql: ...").
 
-(module graphql
+(module query.graphql
   (import result :as res)
   (import common_util :as _cu)
-  (import graphql_ast :as ast)
-  (import graphql_print :only (op-word e-defs c-defs))
-  (import graphql_validate :only (verr qn validate-core spreads-of op-spreads last-frags))
+  (import query.graphql_ast :as ast)
+  (import query.graphql_print :only (op-word e-defs c-defs))
+  (import query.graphql_validate :only (verr qn validate-core spreads-of op-spreads last-frags))
   (export GqlDoc gqldoc-p GqlOpts gqlopts-p GqlAnalysis gqlanalysis-p
           gql-default-opts gql-opts
           gqlopts-with-max-bytes gqlopts-with-max-tokens gqlopts-with-max-depth gqlopts-with-max-nodes

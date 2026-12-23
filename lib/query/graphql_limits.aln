@@ -1,5 +1,5 @@
 ;; GraphQL resource-limit clamping and saturating metric arithmetic.
-(module graphql_limits
+(module query.graphql_limits
   (export sat-cap imin clamp-limit s+ s* imax int-sat)
 
   ;; Saturation ceiling of every counter and metric (2^53 - 1, exact in f64 and in JavaScript).

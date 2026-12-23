@@ -31,7 +31,7 @@ Follows **Functional Core, Thin Frozen Host** ([`docs/touch.md`](../../touch.md)
 - **Pure SDK layout (`lib/game/`, `--caps none --strict-types`, `<= 2,000` LOC/file, `<= 150` LOC/fn):**
   - First-order float-free Lean proof-root leaves: `core_step.aln`, `agin_frame.aln`, `agdl_frame.aln`, `agst_frame.aln`, `agmp_guard.aln`.
   - Simulation & tooling: `core.aln`, `rng.aln` (pinned 32-bit Mulberry32 via 16-bit split `imul32` + Lemire unbiased `rng-range-u32` with golden JS parity vectors), `input.aln` (`TickInput`), `agdl.aln`, `draw.aln`, `snapshot.aln` (`FieldSpec`-driven `AGST1` ), `live_{ast,compile}.aln` + `agmp_{eval,audit}.aln`, `collide.aln`, `sfx.aln`, opt-in `physics.aln`, `soa.aln`, `procgen.aln` (distinct from crypto
-    [`lib/noise.aln`](../../../lib/noise.aln) ; reuses [`lib/pathfind.aln`](../../../lib/pathfind.aln) ).
+    [`lib/noise.aln`](../../../lib/noise.aln) ; reuses [`lib/query/pathfind.aln`](../../../lib/query/pathfind.aln) ).
   - Thin `!ffi` shells: `ffi_wasm.aln` (12 `ag_*` exports via `ffi-state-get/set`) and `ffi_native.aln` (dedicated-thread tail-recursive serve loop mirroring [`ffi_serve_native.aln`](../../../lib/db_mobile/ffi_serve_native.aln)).
 - **Pillar reuse (zero duplication):** [`lib/audio_rt/`](../../../lib/audio_rt/graph.aln) + [`emit_wasm.aln`](../../../lib/audio_rt/emit_wasm.aln) + [`ext/audio_rt/web/`](../../../ext/audio_rt/web/README.md) (lazy audio), opt-in [`lib/png.aln`](../../../lib/png.aln) /[`lib/webp_lossless.aln`](../../../lib/webp_lossless.aln), lazy [`ext/db_mobile/web/index.mjs`](../../../ext/db_mobile/web/index.mjs) , lazy
   [`ext/ml_mobile/ampk_wasm_loader.js`](../../../ext/ml_mobile/ampk_wasm_loader.js) , and one-way Desktop adapter via [`lib/raster.aln`](../../../lib/raster.aln) + [`app_ui.aln`](../../../examples/alien_os/desktop/apps/app_ui.aln) .
@@ -77,7 +77,7 @@ Unified light/dark SVG brand assets (`docs/assets/alien-games-*.svg`) + 4 playab
 1. ***Saucer Breaker* (`examples/games/saucer_breaker/`, W1):** Cosmic breakout across 6 Alien worlds.
 2. ***Nebula Drop* (`examples/games/nebula_drop/`, W3):** Suika-style 10-tier Alien orbital gravity merger (`collide.aln`, `audio_rt`, `db_mobile`).
 3. ***Swarm of Gliese* (`examples/games/swarm_gliese/`, W4):** 2,000-5,000 entity survivor (`soa.aln`, `CMD_SPRITE_BATCH`).
-4. ***Kepler Dash* (`examples/games/kepler_dash/`, W5):** Procedural one-thumb swipe roguelite (`procgen.aln`, `pathfind.aln`).
+4. ***Kepler Dash* (`examples/games/kepler_dash/`, W5):** Procedural one-thumb swipe roguelite (`procgen.aln`, `query/pathfind.aln`).
 
 ---
 

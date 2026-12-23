@@ -1,7 +1,7 @@
 ;;; Dedicated Wasm32 --wasm-compact --wasm-no-tail-call O(1)-stack graph_cent regression suite.
 (import result :as r)
-(import graph_comm :as g)
-(import graph_cent :as c)
+(import query.graph_comm :as g)
+(import query.graph_cent :as c)
 
 ;; Unwraps an Ok Result or aborts with its error message.
 (def- (ok a) ((p (r/Result a str))) -> a

@@ -6,7 +6,7 @@
 ;;; input and keeps the best of several runs (9 for the sub-millisecond bombs, so one preempted run cannot fail a gate);
 ;;; run with `--strict-types --caps io`; prints GQL_DOS_OK.
 
-(import graphql :as g)
+(import query.graphql :as g)
 (import result :as res)
 
 ;; Doubles s up to k copies.

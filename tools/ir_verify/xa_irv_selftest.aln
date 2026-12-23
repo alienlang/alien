@@ -2867,7 +2867,7 @@
                      (vec 'air "air:reg_gql:air" gql-lp "reg_gql_air" nil)
                      (vec 'air "air:reg_gql:m4b" gql-lp "reg_gql_m4b" t)
                      ;; reg_gql at -O2 is skipped while upstream -O2 helper inlining exposes non-exact MV nil fallback
-                     ;; flowing into `(fix)` loop header `graphql/p-enum-vals` (`reg_cr_loop`/`reg_arena_hnd` cover -O2).
+                     ;; flowing into `(fix)` loop header `query.graphql/p-enum-vals` (`reg_cr_loop`/`reg_arena_hnd` cover -O2).
                      (vec 'enc "enc")
                      (vec 'air "air:hello_pure:air" "examples/hello_pure.aln" "hello_pure_air" nil)
                      (vec 'air "air:multicore_actors:air" "examples/multicore_actors.aln" "multicore_actors_air" nil)
