@@ -511,6 +511,7 @@ static int32_t ffi_fail(int32_t code, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(g_ffi_err, sizeof(g_ffi_err), fmt, ap);
     va_end(ap);
+    if (code == RT_FFI_E_POISONED) rt_cublas_pin_dso_if_stuck();
     return code;
 }
 
@@ -2502,7 +2503,8 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     if (!(cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured &&
           rt_plan_ref_handles_live(st, pl) &&
           rt_plan_cg_bind_gate(st, pl, in_slots, (int)n_in, &cg_bind_cap))) return 0;
-    { char oec[64] = {0}, oeb[256] = {0}; int orc = rt_plan_optim_rounds_step(st, pl, false, oec, oeb, sizeof(oeb));
+    RtPlanOptimTxn optim_txn = {0};
+    { char oec[64] = {0}, oeb[256] = {0}; int orc = rt_plan_optim_rounds_prepare(st, pl, &optim_txn, oec, oeb, sizeof(oeb));
       if (orc == 0) { *rc_out = ffi_fail(RT_FFI_E_INVAL, "%s %s", oec[0] ? oec : "ERR_INVALID_ARG", oeb); return 1; }
       if (orc < 0) return 0; }
     bool reuse = (flags & RT_FFI_PLAN_REUSE_OUTS) != 0u;
@@ -2545,7 +2547,7 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     if (!rt_plan_cg_stage_io(st, pl, in_slots, patch_dst)) goto cg_fail;
     launched = true;
     if (st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) != CUDA_SUCCESS) goto cg_fail;
-    { char oec[64] = {0}, oeb[256] = {0}; (void)rt_plan_optim_rounds_step(st, pl, true, oec, oeb, sizeof(oeb)); }
+    rt_plan_optim_rounds_apply(&optim_txn);
     if (!rt_plan_cg_copy_outputs_to(st, pl, copy_dst)) goto cg_fail;
     if (do_async) {
         if (!skip_async_mark) rt_plan_async_mark(st, pl);

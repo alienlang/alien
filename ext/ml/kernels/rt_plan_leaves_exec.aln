@@ -1,0 +1,1150 @@
+;;; ext/ml/kernels/rt_plan_leaves_exec.aln -- Freestanding Typed Alien-S leaves for
+;;; zero-copy direct RtPlanOp / RtCompiledPlan / RtSlot execution-time planning,
+;;; ref-spec table resolution, KERNEL_LAUNCH arg packing, POP_CPU_VERB parsing,
+;;; and CUDA Graph / CPU arena direct in-place state transitions.
+;;;
+;;; All struct sizes and field offsets are pinned by _Static_assert in ext/ml/rt_plan.h.
+;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
+;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+
+;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_plan.h.
+(def xa-w6e-layout-src ()
+  '(
+    ;; Token span (8 B).
+    (struct-layout W6eSpan
+      (off u32) (slen u32))
+
+    ;; Exact ABI mirror of RtPlanRef (16 B).
+    (struct-layout W6eRef
+      (kind u8) (p0 u8) (p1 u16) (idx u32) (handle u64))
+
+    ;; Compact resolved slot info for signature matching (24 B, DLPack-safe).
+    (struct-layout W6eSlotInfo
+      (ptr u64) (len i64) (dtype u32) (flags u32))
+
+    ;; Exact ABI mirror of AlienArg (32 B).
+    (struct-layout W6eAlienArg
+      (kind u32) (dtype u32) (ptr u64) (len i64) (val u64))
+
+    ;; Exact ABI mirror of RtCudaCopy (24 B).
+    (struct-layout W6eCopy
+      (dst u64) (src u64) (nbytes u64))))
+
+;; Execution ref-spec table, KERNEL_LAUNCH arg packer, GEMM/BMM dim guard, and POP_CPU_VERB parser.
+(def xa-w6e-exec-src ()
+  '(
+    ;; Returns packed ref specification for RtPlanOpKind k (1..56):
+    ;; bits 0..7 = required ref mask, bits 8..15 = optional ref mask, bits 16..23 = readonly-forbid mask.
+    (def w6e_op_ref_spec ((k i64)) -> i64
+      (if (or (= k 3) (= k 6) (= k 7) (= k 12) (= k 21) (= k 23) (= k 35)) (return 1))
+      (if (or (= k 4) (= k 8) (= k 9) (= k 10) (= k 11) (= k 13) (= k 14)
+              (= k 19) (= k 20) (= k 22) (= k 29) (= k 41))
+        (return 3))
+      (if (or (= k 5) (= k 17) (= k 18) (= k 30) (= k 31) (= k 34) (= k 42)) (return 7))
+      (if (or (= k 15) (= k 16)) (return 2055))
+      (if (or (= k 24) (= k 26)) (return 4111))
+      (if (or (= k 25) (= k 28)) (return 8223))
+      (if (= k 27) (return 213055))
+      (if (= k 32) (return 3075))
+      (if (= k 33) (return 1027))
+      (if (= k 39) (return 255))
+      (if (= k 43) (return 7171))
+      (if (= k 44) (return 65537))
+      (if (or (= k 45) (= k 48)) (return 131075))
+      (if (= k 46) (return 876575))
+      (if (= k 47) (return 331791))
+      (if (= k 49) (return 6151))
+      (return 0))
+
+    ;; Copies W6pOpIo.out@80 (kind, dtype, refs, dims, shape, in_st, out_st) directly into RtPlanOp (552 B).
+    (def w6e_apply_op_out ((op_io (slice u8)) (op (slice u8 mut))) -> i64
+      (if (or (< (len op_io) 624) (< (len op) 552)) (return 0))
+      (put-u32! op 0 (load-u32 op_io 80))
+      (put-u32! op 4 (load-u32 op_io 84))
+      (let ((i i64 0))
+        (while (< i 128) (put-u64! op (+ 32 i) (load-u64 op_io (+ 88 i))) (set! i (+ i 8))))
+      (let ((j i64 0))
+        (while (< j 256) (put-u64! op (+ 192 j) (load-u64 op_io (+ 216 j))) (set! j (+ j 8))))
+      (return 1))
+
+    ;; Copies W6pOpIo.out@584..624 directly into RtPlanKernelLaunch header (3112 B).
+    (def w6e_init_klaunch_hdr ((op_io (slice u8)) (kl (slice u8 mut))) -> i64
+      (if (or (< (len op_io) 624) (< (len kl) 3112)) (return 0))
+      (put-u32! kl 0 (load-u32 op_io 588))
+      (put-u32! kl 4 (load-u32 op_io 592)) (put-u32! kl 8 (load-u32 op_io 596))
+      (put-u32! kl 12 (load-u32 op_io 600)) (put-u32! kl 16 (load-u32 op_io 604))
+      (put-u32! kl 20 (load-u32 op_io 608)) (put-u32! kl 24 (load-u32 op_io 612))
+      (put-u32! kl 28 (load-u32 op_io 584))
+      (put! kl 32 (if (!= (load-u32 op_io 616) 0) 1 0))
+      (put-u32! kl 36 (load-u32 op_io 620))
+      (return 1))
+
+    ;; Packs KERNEL_LAUNCH args directly from RtPlanKernelLaunch (3112 B) + RtSlot[48] (stride 224 B) into AlienArg[48].
+    ;; Returns 1 ok (no ext write), 2 ok (writes_ext), -1 stale handle, -2 dtype mismatch, 0 invalid bounds.
+    (def w6e_klaunch_pack_args ((kl (slice u8)) (slots (slice u8)) (kargs_out (slice u8 mut))) -> i64
+      (let ((kn i64 (len kl)) (sn i64 (len slots)) (on i64 (len kargs_out)))
+        (if (or (< kn 3112) (< sn 0) (< on 1536)) (return 0))
+        (let ((nargs i64 (sar (shl (load-u32 kl 36) 32) 32)))
+          (if (or (< nargs 0) (> nargs 48) (> (* nargs 224) sn)) (return 0))
+          (let ((zi i64 0))
+            (while (< zi 1536) (put-u64! kargs_out zi 0) (set! zi (+ zi 8))))
+          (let ((wext i64 0) (a i64 0))
+            (while (< a nargs)
+              (let* ((ao i64 (+ 40 (shl a 6)))
+                     (ko i64 (shl a 5))
+                     (ak i64 (at kl ao))
+                     (dt i64 (load-u32 kl (+ ao 4))))
+                (if (= ak 3)
+                  (progn
+                    (put-u64! kargs_out ko (load-u64 kl (+ ao 24)))
+                    (put-u64! kargs_out (+ ko 8) (load-u64 kl (+ ao 32)))
+                    (put-u64! kargs_out (+ ko 16) (load-u64 kl (+ ao 40)))
+                    (put-u64! kargs_out (+ ko 24) (load-u64 kl (+ ao 48))))
+                  (let* ((so i64 (* a 224))
+                         (sdt i64 (load-u32 slots (+ so 20)))
+                         (isc i64 (at slots (+ so 48))))
+                    (if (= (at slots so) 0) (return -1))
+                    (if (!= sdt dt) (return -2))
+                    (field-put! W6eAlienArg kind kargs_out ko ak)
+                    (field-put! W6eAlienArg dtype kargs_out ko dt)
+                    (field-put! W6eAlienArg ptr kargs_out ko (load-u64 slots (+ so (if (!= isc 0) 104 96))))
+                    (field-put! W6eAlienArg len kargs_out ko (load-u64 slots (+ so 24)))
+                    (if (!= (at kl (+ ao 56)) 0) (set! wext 1)))))
+              (set! a (+ a 1)))
+            (return (if (!= wext 0) 2 1))))))
+
+    ;; Validates GEMM (is_bmm=0) or BMM (is_bmm=1) non-negative dims and overflow-safe output numel
+    ;; directly from RtPlanOp (552 B, dims@192). Writes out_numel[0..8); returns 1 ok, 0 invalid.
+    (def w6e_gemm_bmm_dims ((op (slice u8)) (is_bmm i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len op) 552) (< (len out) 8)) (return 0))
+      (if (= is_bmm 0)
+        (let ((m i64 (load-u64 op 192)) (n i64 (load-u64 op 200)) (k i64 (load-u64 op 208)))
+          (if (or (< m 0) (< n 0) (< k 0) (!= (umulh m n) 0) (u> (* m n) 9223372036854775807)) (return 0))
+          (put-u64! out 0 (* m n))
+          (return 1))
+        (let ((b i64 (load-u64 op 192)) (m i64 (load-u64 op 200))
+              (n i64 (load-u64 op 208)) (k i64 (load-u64 op 216)))
+          (if (or (< b 0) (< m 0) (< n 0) (< k 0)
+                  (!= (umulh m n) 0) (u> (* m n) 9223372036854775807))
+            (return 0))
+          (let ((mn i64 (* m n)))
+            (if (or (!= (umulh b mn) 0) (u> (* b mn) 9223372036854775807)) (return 0))
+            (put-u64! out 0 (* b mn))
+            (return 1)))))
+
+    ;; Parses one u64 decimal at buf[off..off+k) (off_k packed) into out[out_off..out_off+8); returns 1 ok, 0 fail.
+    (def- w6e_parse_u64 ((buf (slice u8)) (off_k i64) (out (slice u8 mut)) (out_off i64)) -> i64
+      (let ((n i64 (len buf)) (on i64 (len out))
+            (off i64 (sar off_k 32)) (k i64 (sar (shl off_k 32) 32)))
+        (if (or (< n 0) (< on 8) (< off 0) (<= k 0) (> k n) (> off (- n k))
+                (< out_off 0) (> out_off (- on 8)))
+          (return 0))
+        (let ((v i64 0) (i i64 0) (max_d10 i64 1844674407370955161))
+          (while (< i k)
+            (let ((d i64 (- (at buf (+ off i)) 48)))
+              (if (or (< d 0) (> d 9)) (return 0))
+              (if (or (u> v max_d10) (and (= v max_d10) (> d 5))) (return 0))
+              (set! v (+ (* v 10) d))
+              (set! i (+ i 1))))
+          (put-u64! out out_off v)
+          (return 1))))
+
+    ;; Parses POP_CPU_VERB directly into RtCpuVerbOp (1168 B) + RtPlanRef[8] (128 B).
+    ;; io (1544 B): [0]=ntoks, [8]=n_inputs, [16]=cur_op, [24]=pad, [32..160) refs[8],
+    ;;   [160..1328) RtCpuVerbOp (ntoks@160, nrefs@164, ref_pos@168, toks[24][48]@176),
+    ;;   [1328..1520) W6eSpan spans[24], [1520..1544) scratch.
+    ;; Returns 1 ok, -1 bad token count, -2 token too long, -3 bad ref.
+    (def w6e_cpu_verb_parse ((line (slice u8)) (last_use (slice u8 mut)) (io (slice u8 mut))) -> i64
+      (let ((ln i64 (len line)) (lun i64 (len last_use)) (ion i64 (len io)))
+        (if (or (< ln 0) (> ln 2147483647) (< lun 0) (< ion 1544)) (return -1))
+        (let ((ntoks i64 (load-u64 io 0)) (ni i64 (load-u64 io 8)) (cop i64 (load-u64 io 16)))
+          (if (or (< ntoks 2) (> ntoks 24) (< ni 0) (> ni 4096) (< cop 0) (> cop 16384)) (return -1))
+          (let ((zi i64 32))
+            (while (< zi 1328) (put-u64! io zi 0) (set! zi (+ zi 8))))
+          (put-u32! io 160 (bit-and ntoks 4294967295))
+          (let ((nrefs i64 0) (ti i64 0))
+            (while (< ti ntoks)
+              (let* ((so i64 (+ 1328 (shl ti 3)))
+                     (o i64 (field-get W6eSpan off io so))
+                     (tl i64 (field-get W6eSpan slen io so)))
+                (if (or (> tl ln) (> o (- ln tl)) (>= tl 48)) (return -2))
+                (let ((is_ref i64 0))
+                  (if (and (> ti 0) (>= tl 2) (= (at line (+ o 1)) 58))
+                    (let ((c0 i64 (at line o)))
+                      (if (or (= c0 112) (= c0 114) (= c0 104)) (set! is_ref 1))))
+                  (if (!= is_ref 0)
+                    (progn
+                      (if (or (>= nrefs 8) (< tl 3)) (return -3))
+                      (let ((ro i64 (+ 32 (shl nrefs 4))) (c0 i64 (at line o))
+                            (pk i64 (bit-or (shl (+ o 2) 32) (bit-and (- tl 2) 4294967295))))
+                        (if (= (call-leaf w6e_parse_u64 line pk io 1520) 0) (return -3))
+                        (let ((v i64 (load-u64 io 1520)))
+                          (if (= c0 114)
+                            (progn
+                              (if (u>= v cop) (return -3))
+                              (field-put! W6eRef kind io ro 1)
+                              (field-put! W6eRef idx io ro (bit-and v 4294967295))
+                              (if (u< v (shr lun 2))
+                                (let* ((lo i64 (shl v 2)) (old i64 (sar (shl (load-u32 last_use lo) 32) 32)))
+                                  (if (> cop old) (put-u32! last_use lo (bit-and cop 4294967295))))))
+                            (if (= c0 112)
+                              (progn
+                                (if (u>= v ni) (return -3))
+                                (field-put! W6eRef kind io ro 2)
+                                (field-put! W6eRef idx io ro (bit-and v 4294967295)))
+                              (progn
+                                (field-put! W6eRef kind io ro 3)
+                                (field-put! W6eRef handle io ro v))))))
+                      (put! io (+ 168 nrefs) (bit-and ti 255))
+                      (set! nrefs (+ nrefs 1)))
+                    (let ((dst i64 (+ 176 (* ti 48))) (ci i64 0))
+                      (while (< ci tl)
+                        (put! io (+ dst ci) (at line (+ o ci)))
+                        (set! ci (+ ci 1)))
+                      (put! io (+ dst tl) 0)))))
+              (set! ti (+ ti 1)))
+            (put-u32! io 164 (bit-and nrefs 4294967295))
+            (return 1)))))))
+
+;; Direct RtPlanOp[n_ops] (stride 552 B) graph/safety/expiry/preload/cgp leaves.
+(def xa-w6e-ops-src ()
+  '(
+    ;; Helper: returns 1 iff sub_op at ops[oo + 8] starts with NUL-terminated "fp8", "e4m3", or "e4m3fn".
+    (def- w6e_subop_is_fp8 ((ops (slice u8)) (oo i64)) -> i64
+      (if (or (< (len ops) 16) (< oo 0) (> oo (- (len ops) 16))) (return 0))
+      (let ((c0 i64 (at ops (+ oo 8))) (c1 i64 (at ops (+ oo 9)))
+            (c2 i64 (at ops (+ oo 10))) (c3 i64 (at ops (+ oo 11))))
+        (if (and (= c0 102) (= c1 112) (= c2 56) (= c3 0)) (return 1))
+        (if (and (= c0 101) (= c1 52) (= c2 109) (= c3 51))
+          (let ((c4 i64 (at ops (+ oo 12))))
+            (if (= c4 0) (return 1))
+            (if (and (= c4 102) (= (at ops (+ oo 13)) 110) (= (at ops (+ oo 14)) 0)) (return 1))))
+        (return 0)))
+
+    ;; Direct mirror of rt_plan_is_arena_safe over RtPlanOp[n_ops] (stride 552 B).
+    (def w6e_pl_arena_safe ((ops (slice u8)) (n_ops i64)) -> i64
+      (let ((on i64 (len ops)))
+        (if (or (< on 0) (<= n_ops 0) (> n_ops 16384) (> (* n_ops 552) on)) (return 0))
+        (let ((i i64 0))
+          (while (< i n_ops)
+            (let ((k i64 (load-u32 ops (* i 552))))
+              (if (or (= k 23) (= k 20) (= k 53)) (return 0)))
+            (set! i (+ i 1)))
+          (return 1))))
+
+    ;; Direct mirror of rt_plan_is_cgraph_safe over RtPlanOp[n_ops] (stride 552 B).
+    ;; Returns 1 safe, 0 unsafe, 2 safe-except-caller-must-check-klaunch-args.
+    (def w6e_pl_cgraph_safe ((ops (slice u8)) (n_ops i64)) -> i64
+      (let ((on i64 (len ops)))
+        (if (or (< on 0) (< n_ops 0) (> n_ops 16384) (> (* n_ops 552) on)) (return 0))
+        (let ((has_kl i64 0) (i i64 0))
+          (while (< i n_ops)
+            (let* ((oo i64 (* i 552)) (k i64 (load-u32 ops oo)))
+              (if (or (= k 23) (= k 33) (= k 34) (= k 35) (= k 37) (= k 38) (= k 39) (= k 42)) (return 0))
+              (if (and (= k 31) (= (call-leaf w6e_subop_is_fp8 ops oo) 0)) (return 0))
+              (if (and (= k 49) (= (load-u64 ops (+ oo 216)) 2)) (return 0))
+              ;; The in-place TBE backward replays against its weight / accumulator buffers, so they
+              ;; must be plan handles or registers: a plan input is copied into a capture-private
+              ;; buffer and the update would never reach the caller's tensor. Stochastic rounding
+              ;; derives its key from the run counter on the host, which a replay cannot advance.
+              (if (= k 27)
+                (if (or (= (at ops (+ oo 32)) 2) (= (at ops (+ oo 48)) 2)
+                        (!= (load-u64 ops (+ oo 232)) 0) (!= (at ops (+ oo 144)) 0)
+                        (= (load-u64 ops (+ oo 520)) 0))
+                  (return 0)))
+              (if (or (= k 50) (= k 51) (= k 52) (= k 54) (= k 55) (= k 56))
+                (if (or (= (load-u64 ops (+ oo 544)) 0) (= (load-u64 ops (+ oo 520)) 0)) (return 0)))
+              (if (= k 36)
+                (if (= (load-u64 ops (+ oo 480)) 0) (return 0) (set! has_kl 1))))
+            (set! i (+ i 1)))
+          (return (if (!= has_kl 0) 2 1)))))
+
+    ;; Direct 6-bit PTX module preload mask over RtPlanOp[n_ops] (stride 552 B).
+    (def w6e_pl_cg_preload_mask ((ops (slice u8)) (n_ops i64)) -> i64
+      (let ((on i64 (len ops)))
+        (if (or (< on 0) (< n_ops 0) (> n_ops 16384) (> (* n_ops 552) on)) (return 0))
+        (let ((mask i64 0) (i i64 0))
+          (while (< i n_ops)
+            (let ((k i64 (load-u32 ops (* i 552))))
+              (if (or (= k 15) (= k 16) (= k 17) (= k 18) (= k 54) (= k 55) (= k 56)
+                      (= k 19) (= k 22) (= k 21))
+                (set! mask (bit-or mask 1)))
+              (if (or (= k 41) (= k 26) (= k 27) (= k 28) (= k 24) (= k 25)
+                      (= k 29) (= k 30) (= k 32) (= k 20) (= k 43))
+                (set! mask (bit-or mask 2)))
+              (if (= k 11) (set! mask (bit-or mask 4)))
+              (if (= k 49) (set! mask (bit-or mask 8)))
+              (if (and (>= k 44) (<= k 48)) (set! mask (bit-or mask 16)))
+              (if (or (= k 50) (= k 51) (= k 52)) (set! mask (bit-or mask 32))))
+            (set! i (+ i 1)))
+          (return mask))))
+
+    ;; Direct ZERO_ONCE check + POP_VIEW lifetime propagation + expiry bucket lists + optim_ops over RtPlanOp[k].
+    ;; work (>= 32 + 18*k B): [0]=k(in), [8]=has_zo(out), [16]=fail_at(out), [24]=n_optim(out),
+    ;;   [32..32+4k) last_use(i32,in/out), [32+4k..32+8k) expire_head, [32+8k..32+12k) expire_next,
+    ;;   [32+12k..32+16k) optim_ops, [32+16k..32+17k) dead_kl(u8), [32+17k..32+18k) scratch(u8).
+    ;; Returns 1 ok, 0 ZERO_ONCE output violation (fail_at set), -1 invalid bounds.
+    (def w6e_pl_post_graph ((ops (slice u8)) (is_out (slice u8)) (work (slice u8 mut))) -> i64
+      (let ((on i64 (len ops)) (ion i64 (len is_out)) (wn i64 (len work)))
+        (if (or (< on 0) (< ion 0) (< wn 32)) (return -1))
+        (let ((k i64 (load-u64 work 0)))
+          (if (or (< k 0) (> k 16384) (> (* k 552) on) (> k ion) (> (+ 32 (* k 18)) wn)) (return -1))
+          (let* ((o_lu i64 32) (o_eh i64 (+ 32 (shl k 2))) (o_en i64 (+ o_eh (shl k 2)))
+                 (o_opt i64 (+ o_en (shl k 2))) (o_dk i64 (+ o_opt (shl k 2)))
+                 (o_sc i64 (+ o_dk k)) (has_zo i64 0) (nop i64 0) (i i64 0))
+            (while (< i k)
+              (let* ((oo i64 (* i 552)) (kind i64 (load-u32 ops oo)))
+                (put! work (+ o_sc i) 0)
+                (if (and (= kind 40) (= (load-u64 ops (+ oo 200)) 2))
+                  (progn (put! work (+ o_sc i) 1) (if (!= (load-u64 ops (+ oo 520)) 0) (set! has_zo 1)))
+                  (if (and (= kind 53) (= (at ops (+ oo 32)) 1))
+                    (let ((sr i64 (sar (shl (load-u32 ops (+ oo 36)) 32) 32)))
+                      (if (and (>= sr 0) (< sr i)) (put! work (+ o_sc i) (at work (+ o_sc sr)))))))
+                (if (and (!= (at work (+ o_sc i)) 0) (!= (at is_out i) 0))
+                  (progn (put-u64! work 16 i) (return 0)))
+                (put-u32! work (+ o_eh (shl i 2)) 4294967295)
+                (put-u32! work (+ o_en (shl i 2)) 4294967295)
+                (put! work (+ o_dk i) 0)
+                (if (and (or (= kind 50) (= kind 51) (= kind 52)) (!= (load-u64 ops (+ oo 544)) 0))
+                  (progn (put-u32! work (+ o_opt (shl nop 2)) (bit-and i 4294967295)) (set! nop (+ nop 1)))))
+              (set! i (+ i 1)))
+            (put-u64! work 8 has_zo) (put-u64! work 24 nop)
+            (set! i 0)
+            (while (< i k) (put! work (+ o_sc i) (if (!= (at is_out i) 0) 1 0)) (set! i (+ i 1)))
+            (set! i (- k 1))
+            (while (>= i 0)
+              (let ((oo i64 (* i 552)))
+                (if (and (= (load-u32 ops oo) 53) (= (at ops (+ oo 32)) 1))
+                  (let ((sr i64 (sar (shl (load-u32 ops (+ oo 36)) 32) 32)))
+                    (if (and (>= sr 0) (< sr k))
+                      (let* ((ki i64 (at work (+ o_sc i)))
+                             (lui i64 (sar (shl (load-u32 work (+ o_lu (shl i 2))) 32) 32))
+                             (need i64 (if (!= ki 0) (- k 1) lui))
+                             (lusr i64 (sar (shl (load-u32 work (+ o_lu (shl sr 2))) 32) 32)))
+                        (if (!= ki 0) (put! work (+ o_sc sr) 1))
+                        (if (> need lusr) (put-u32! work (+ o_lu (shl sr 2)) (bit-and need 4294967295))))))))
+              (set! i (- i 1)))
+            (set! i (- k 1))
+            (while (>= i 0)
+              (if (= (at work (+ o_sc i)) 0)
+                (let ((lu i64 (sar (shl (load-u32 work (+ o_lu (shl i 2))) 32) 32)))
+                  (if (or (< lu 0) (>= lu k)) (return -1))
+                  (put-u32! work (+ o_en (shl i 2)) (load-u32 work (+ o_eh (shl lu 2))))
+                  (put-u32! work (+ o_eh (shl lu 2)) (bit-and i 4294967295))
+                  (if (and (= (load-u32 ops (* i 552)) 36) (!= (load-u64 ops (+ (* i 552) 480)) 0) (= lu i))
+                    (put! work (+ o_dk i) 1))))
+              (set! i (- i 1)))
+            (return 1)))))
+
+    ;; Direct CGP static clean proof over RtPlanOp[n_ops] (stride 552 B).
+    ;; io: [0]=n_ops, [8]=n_inputs, [16..32)=pad, [32..32+ni) in_ok(u8), [32+ni..32+ni+n_ops) reg_ok(u8).
+    (def w6e_pl_cgp_clean ((ops (slice u8)) (io (slice u8 mut))) -> i64
+      (let ((on i64 (len ops)) (ion i64 (len io)))
+        (if (or (< on 0) (< ion 32)) (return 0))
+        (let ((n_ops i64 (load-u64 io 0)) (ni i64 (load-u64 io 8)))
+          (if (or (< n_ops 0) (> n_ops 16384) (< ni 0) (> ni 4096)
+                  (> (* n_ops 552) on) (> (+ 32 (+ ni n_ops)) ion))
+            (return 0))
+          (let ((i i64 0)) (while (< i ni) (put! io (+ 32 i) 1) (set! i (+ i 1))))
+          (let ((r i64 0)) (while (< r n_ops) (put! io (+ 32 (+ ni r)) 1) (set! r (+ r 1))))
+          (let ((i i64 0))
+            (while (< i n_ops)
+              (let* ((oo i64 (* i 552)) (k i64 (load-u32 ops oo)))
+                (if (or (!= (load-u64 ops (+ oo 496)) 0) (!= (load-u64 ops (+ oo 504)) 0)
+                        (and (or (= k 50) (= k 51) (= k 52) (= k 54) (= k 55) (= k 56))
+                             (!= (load-u64 ops (+ oo 544)) 0)))
+                  (return 0))
+                (if (not (or (= k 1) (= k 40) (= k 3) (= k 4) (= k 6) (= k 7) (= k 36) (= k 26) (= k 28)))
+                  (progn
+                    (put! io (+ 32 (+ ni i)) 0)
+                    (let ((r i64 0))
+                      (while (< r 8)
+                        (let* ((ro i64 (+ oo (+ 32 (shl r 4))))
+                               (rk i64 (at ops ro))
+                               (ri i64 (sar (shl (load-u32 ops (+ ro 4)) 32) 32)))
+                          (if (and (= rk 2) (>= ri 0) (< ri ni)) (put! io (+ 32 ri) 0))
+                          (if (and (= rk 1) (>= ri 0) (< ri n_ops)) (put! io (+ 32 (+ ni ri)) 0)))
+                        (set! r (+ r 1)))))))
+              (set! i (+ i 1)))
+            (return 1)))))))
+
+;; Direct in-place RtCompiledPlan (905648 B) signature, bind, stage/copy, synth-slot, and arena leaves.
+(def xa-w6e-plan-src ()
+  '(
+    ;; Direct signature check against RtCompiledPlan (DLPack-safe, zero st->slots dependency):
+    ;; mode_ni = (mode << 32) | ni. mode 0=arena_sig, 1=arena_last_sig, 2=cg_sig.
+    ;; in_info: W6eSlotInfo[ni] (ptr=nbytes, len=numel, dtype=dtype, flags=bit0:is_cuda|bit1:valid).
+    (def w6e_pl_sig_match ((in_info (slice u8)) (pl (slice u8)) (mode_ni i64)) -> i64
+      (let ((in_n i64 (len in_info)) (pn i64 (len pl))
+            (mode i64 (sar mode_ni 32)) (ni i64 (sar (shl mode_ni 32) 32)))
+        (if (or (< in_n 0) (< pn 905648) (< ni 0) (> ni 4096) (> (* ni 24) in_n)) (return 0))
+        (let ((o_nb i64 0) (o_nm i64 0) (o_dt i64 0) (want_c i64 0))
+          (if (= mode 0)
+            (progn
+              (if (or (= (at pl 741705) 0) (!= (sar (shl (load-u32 pl 741744) 32) 32) ni)) (return 0))
+              (set! o_nb 741752) (set! o_nm 774520) (set! o_dt 807288) (set! want_c 0))
+            (if (= mode 1)
+              (progn
+                (if (!= (sar (shl (load-u32 pl 823720) 32) 32) ni) (return 0))
+                (set! o_nb 823728) (set! o_nm 856496) (set! o_dt 889264) (set! want_c 0))
+              (if (= mode 2)
+                (progn
+                  (if (or (= (at pl 89) 0) (!= (sar (shl (load-u32 pl 168) 32) 32) ni)) (return 0))
+                  (set! o_nb 65712) (set! o_nm 98480) (set! o_dt 131248) (set! want_c 1))
+                (return 0))))
+          (let ((i i64 0))
+            (while (< i ni)
+              (let* ((so i64 (* i 24))
+                     (fl i64 (field-get W6eSlotInfo flags in_info so)))
+                (if (or (= (bit-and fl 2) 0) (!= (bit-and fl 1) want_c)
+                        (!= (field-get W6eSlotInfo ptr in_info so) (load-u64 pl (+ o_nb (shl i 3))))
+                        (!= (field-get W6eSlotInfo len in_info so) (load-u64 pl (+ o_nm (shl i 3))))
+                        (!= (field-get W6eSlotInfo dtype in_info so) (load-u32 pl (+ o_dt (shl i 2)))))
+                  (return 0)))
+              (set! i (+ i 1)))
+            (return 1)))))
+
+    ;; Direct in-place move bookkeeping on RtCompiledPlan (rt_plan_cg_bind_moves).
+    (def w6e_pl_cg_bind_moves ((in_ptrs (slice u8)) (pl (slice u8 mut)) (ni i64)) -> i64
+      (let ((ipn i64 (len in_ptrs)) (pn i64 (len pl)))
+        (if (or (< ipn 0) (< pn 905648) (< ni 0) (> ni 4096) (> ni (shr ipn 3))) (return 0))
+        (let* ((cg_ni i64 (sar (shl (load-u32 pl 168) 32) 32))
+               (lim i64 (if (< ni cg_ni) ni cg_ni)))
+          (if (or (< lim 0) (> lim 4096)) (return 0))
+          (let ((moved i64 0) (i i64 0))
+            (while (< i lim)
+              (if (and (!= (at pl (+ 655552 i)) 0)
+                       (!= (load-u64 in_ptrs (shl i 3)) (load-u64 pl (+ 622784 (shl i 3)))))
+                (progn
+                  (set! moved 1)
+                  (put! pl (+ 659648 i) 0)
+                  (put! pl (+ 663744 i) 1)
+                  (put-u32! pl (+ 700608 (shl i 2)) 0)))
+              (set! i (+ i 1)))
+            (if (= moved 0) (return 0))
+            ;; Two moves in one plan: its callers re-allocate inputs, so stop binding (bounds recaptures).
+            (let ((unb i64 (+ (load-u64 pl 717008) 1)))
+              (put-u64! pl 717008 unb)
+              (if (u>= unb 2)
+                (progn
+                  (put! pl 716992 0) (put! pl 716993 0)
+                  (let ((j i64 0))
+                    (while (< j 4096) (put-u64! pl (+ 659648 j) 0) (set! j (+ j 8)))))))
+            (return 1)))))
+
+    ;; Direct in-place replay bind gate on RtCompiledPlan (rt_plan_cg_bind_gate).
+    ;; Returns 1 allow replay, 0 trigger bind recapture.
+    (def w6e_pl_cg_bind_gate ((in_ptrs (slice u8)) (pl (slice u8 mut)) (ni i64)) -> i64
+      (let ((ipn i64 (len in_ptrs)) (pn i64 (len pl)))
+        (if (or (< ipn 0) (< pn 905648) (< ni 0) (> ni 4096) (> ni (shr ipn 3))) (return 1))
+        (if (= (at pl 716993) 0) (return 1))
+        (let* ((cg_ni i64 (sar (shl (load-u32 pl 168) 32) 32))
+               (lim i64 (if (< ni cg_ni) ni cg_ni))
+               (en i64 (at pl 716992)))
+          (if (or (< lim 0) (> lim 4096)) (return 1))
+          (let ((any i64 0) (i i64 0))
+            (while (and (< i lim) (= any 0))
+              (let ((p i64 (load-u64 in_ptrs (shl i 3))))
+                (if (and (!= en 0) (!= (at pl (+ 659648 i)) 0) (= (at pl (+ 663744 i)) 0)
+                         (!= p 0) (= p (load-u64 pl (+ 667840 (shl i 3))))
+                         (u>= (load-u32 pl (+ 700608 (shl i 2))) 16))
+                  (set! any 1)))
+              (set! i (+ i 1)))
+            (if (= any 0)
+              (progn
+                (put! pl 716993 0)
+                (let ((j i64 0)) (while (< j 4096) (put-u64! pl (+ 659648 j) 0) (set! j (+ j 8))))
+                (return 1)))
+            (return 0)))))
+
+    ;; Direct in-place caller pointer tracking on RtCompiledPlan (rt_plan_cg_track_ptrs).
+    (def w6e_pl_cg_track_ptrs ((in_ptrs (slice u8)) (pl (slice u8 mut)) (ni i64)) -> i64
+      (let ((ipn i64 (len in_ptrs)) (pn i64 (len pl)))
+        (if (or (< ipn 0) (< pn 905648) (< ni 0) (> ni 4096) (> ni (shr ipn 3))) (return 0))
+        (let* ((may_arm i64 (if (and (!= (at pl 716992) 0) (= (load-u64 pl 717000) 0)
+                                     (= (load-u64 pl 717008) 0) (= (at pl 716993) 0)) 1 0))
+               (arm i64 0) (i i64 0))
+          (while (< i ni)
+            (let ((p i64 (load-u64 in_ptrs (shl i 3))) (st i64 (load-u32 pl (+ 700608 (shl i 2)))))
+              (if (= p (load-u64 pl (+ 667840 (shl i 3))))
+                (if (u< st 4294967295) (progn (set! st (+ st 1)) (put-u32! pl (+ 700608 (shl i 2)) st)))
+                (progn (put-u64! pl (+ 667840 (shl i 3)) p) (set! st 1) (put-u32! pl (+ 700608 (shl i 2)) 1)))
+              (if (and (!= may_arm 0) (= (at pl (+ 663744 i)) 0) (u>= st 16)) (set! arm 1)))
+            (set! i (+ i 1)))
+          (if (= arm 0) (return 0))
+          (set! i 0)
+          (while (< i ni)
+            (put! pl (+ 659648 i)
+                  (if (and (= (at pl (+ 663744 i)) 0) (u>= (load-u32 pl (+ 700608 (shl i 2))) 16)) 1 0))
+            (set! i (+ i 1)))
+          (put! pl 716993 1)
+          (return 1))))
+
+    ;; Direct in-place input staging copy planner on RtCompiledPlan (rt_plan_cg_stage_io).
+    ;; Updates pl->cg_in_skipped/copies/patch_hits/fallbacks/d2d_bytes_saved; returns copy count or -1.
+    (def w6e_pl_cg_stage_plan ((in_ptrs (slice u8)) (pl (slice u8 mut)) (copies_out (slice u8 mut))) -> i64
+      (let ((ipn i64 (len in_ptrs)) (pn i64 (len pl)) (cn i64 (len copies_out)))
+        (if (or (< ipn 0) (< pn 905648) (< cn 0)) (return -1))
+        (let ((ni i64 (sar (shl (load-u32 pl 168) 32) 32)) (pen i64 (at pl 733448)))
+          (if (or (< ni 0) (> ni 4096) (> ni (shr ipn 3)) (> (* ni 24) cn)) (return -1))
+          (let ((nc i64 0) (i i64 0))
+            (while (< i ni)
+              (let ((nb i64 (load-u64 pl (+ 65712 (shl i 3))))
+                    (bd i64 (at pl (+ 655552 i))) (zc i64 (at pl (+ 733450 i))))
+                (if (or (!= bd 0) (= nb 0) (!= zc 0))
+                  (progn
+                    (put-u64! pl 717024 (+ (load-u64 pl 717024) 1))
+                    (if (!= zc 0)
+                      (progn
+                        (put-u64! pl 741656 (+ (load-u64 pl 741656) 1))
+                        (put-u64! pl 741672 (+ (load-u64 pl 741672) nb)))))
+                  (let ((bp i64 (load-u64 pl (+ 176 (shl i 4)))))
+                    (if (= bp 0) (return -1))
+                    (put-u64! pl 717016 (+ (load-u64 pl 717016) 1))
+                    (if (!= pen 0) (put-u64! pl 741664 (+ (load-u64 pl 741664) 1)))
+                    (let ((co i64 (* nc 24)))
+                      (field-put! W6eCopy dst copies_out co bp)
+                      (field-put! W6eCopy src copies_out co (load-u64 in_ptrs (shl i 3)))
+                      (field-put! W6eCopy nbytes copies_out co nb))
+                    (set! nc (+ nc 1)))))
+              (set! i (+ i 1)))
+            (return nc)))))
+
+    ;; Direct in-place output copy planner on RtCompiledPlan (rt_plan_cg_copy_outputs_to).
+    (def w6e_pl_cg_out_copy_plan ((dst_ptrs (slice u8)) (pl (slice u8 mut)) (copies_out (slice u8 mut))) -> i64
+      (let ((dpn i64 (len dst_ptrs)) (pn i64 (len pl)) (cn i64 (len copies_out)))
+        (if (or (< dpn 0) (< pn 905648) (< cn 0)) (return -1))
+        (let ((no i64 (sar (shl (load-u32 pl 147632) 32) 32)) (pen i64 (at pl 733448)))
+          (if (or (< no 0) (> no 4096) (> no (shr dpn 3)) (> (* no 24) cn)) (return -1))
+          (let ((nc i64 0) (j i64 0))
+            (while (< j no)
+              (let ((nb i64 (load-u64 pl (+ 213176 (shl j 3)))) (zc i64 (at pl (+ 737546 j))))
+                (if (!= nb 0)
+                  (if (!= zc 0)
+                    (progn
+                      (put-u64! pl 741656 (+ (load-u64 pl 741656) 1))
+                      (put-u64! pl 741672 (+ (load-u64 pl 741672) nb)))
+                    (let ((s i64 (sar (shl (load-u32 pl (+ 717040 (shl j 2))) 32) 32)))
+                      (if (or (< s 0) (> s j) (>= s no)) (return -1))
+                      (let ((src i64 (if (!= (at pl (+ 737546 s)) 0)
+                                       (load-u64 dst_ptrs (shl s 3))
+                                       (load-u64 pl (+ 147640 (shl s 4)))))
+                            (dst i64 (load-u64 dst_ptrs (shl j 3))))
+                        (if (or (= src 0) (= dst 0)) (return -1))
+                        (if (!= src dst)
+                          (progn
+                            (if (!= pen 0) (put-u64! pl 741664 (+ (load-u64 pl 741664) 1)))
+                            (let ((co i64 (* nc 24)))
+                              (field-put! W6eCopy dst copies_out co dst)
+                              (field-put! W6eCopy src copies_out co src)
+                              (field-put! W6eCopy nbytes copies_out co nb))
+                            (set! nc (+ nc 1)))))))))
+              (set! j (+ j 1)))
+            (return nc)))))
+
+    ;; Direct in-place CPU arena pre-run transition on RtCompiledPlan.
+    ;; match_flags: bit0=sig_match, bit1=last_sig_match. Returns act: bit0=destroy, bit1=use, bit2=rec.
+    (def w6e_pl_arena_pre_step ((pl (slice u8 mut)) (match_flags i64)) -> i64
+      (if (< (len pl) 905648) (return 0))
+      (let ((built i64 (at pl 741705)) (paused i64 (at pl 823704))
+            (sm i64 (bit-and match_flags 1)) (lsm i64 (bit-and (shr match_flags 1) 1))
+            (mm i64 (load-u64 pl 823696)) (st i64 (load-u64 pl 823712)) (act i64 0))
+        (if (!= paused 0)
+          (if (and (!= lsm 0) (u>= st 2)) (set! act 4))
+          (progn
+            (if (and (!= built 0) (= sm 0))
+              (progn
+                (set! act (bit-or act 1)) (set! built 0) (set! mm (+ mm 1))
+                (put-u64! pl 823696 mm)
+                (if (u>= mm 4)
+                  (progn
+                    (set! paused 1) (put! pl 823704 1)
+                    (put-u64! pl 823712 0) (put-u32! pl 823720 4294967295)))))
+            (if (= paused 0) (set! act (bit-or act (if (!= built 0) 2 4))))))
+        (return act)))
+
+    ;; Direct in-place CPU arena post-run transition on RtCompiledPlan.
+    ;; flags: bit0=use_cpu_arena, bit1=rec_cpu_arena, bit2=last_sig_match.
+    ;; Returns act: bit0=poison_arena, bit1=build_arena, bit2=save_last_sig.
+    (def w6e_pl_arena_post_step ((pl (slice u8 mut)) (flags i64)) -> i64
+      (if (< (len pl) 905648) (return 0))
+      (let ((use i64 (bit-and flags 1)) (rec i64 (bit-and (shr flags 1) 1))
+            (lsm i64 (bit-and (shr flags 2) 1)) (paused i64 (at pl 823704))
+            (st i64 (load-u64 pl 823712)))
+        (if (!= use 0)
+          (progn
+            (put-u64! pl 823672 (+ (load-u64 pl 823672) 1))
+            (put-u64! pl 823696 0)
+            (return 1)))
+        (if (!= paused 0)
+          (if (!= lsm 0)
+            (progn
+              (set! st (+ st 1)) (put-u64! pl 823712 st)
+              (if (and (!= rec 0) (u>= st 3))
+                (progn
+                  (put! pl 823704 0) (put-u64! pl 823696 0)
+                  (put-u64! pl 823712 0) (put-u32! pl 823720 4294967295)
+                  (return 2)))
+              (return 0))
+            (progn (put-u64! pl 823712 1) (return 4))))
+        (return (if (!= rec 0) 2 0))))
+
+    ;; Patches capture synthetic RtSlot[0..ni) (stride 224 B) directly from RtCompiledPlan.
+    (def w6e_pl_patch_synth_slots ((pl (slice u8)) (synth (slice u8 mut)) (ni i64)) -> i64
+      (let ((pn i64 (len pl)) (sn i64 (len synth)))
+        (if (or (< pn 905648) (< sn 0) (< ni 0) (> ni 4096) (> (* ni 224) sn)) (return 0))
+        (let ((i i64 0))
+          (while (< i ni)
+            (let ((so i64 (* i 224)))
+              (put-u64! synth (+ so 104) (load-u64 pl (+ 622784 (shl i 3))))
+              (if (= (at pl (+ 655552 i)) 0)
+                (put-u64! synth (+ so 40) (load-u64 pl (+ 184 (shl i 4)))))
+              (put-u64! synth (+ so 96) 0)
+              (put! synth (+ so 48) 1)
+              (put! synth so 1))
+            (set! i (+ i 1)))
+          (return 1))))
+
+    ;; Direct REF_HANDLE liveness scan across RtPlanOp[0..n_ops).refs[0..7] against st->slots[32768].
+    ;; Stamps last_use_epoch = comp_epoch on every live is_cuda resident slot when comp_epoch != 0.
+    ;; Returns 1 all live (no multi/kl), 2 live so far (caller checks multi/kl), 0 stale handle.
+    (def w6e_pl_ref_handles_live ((ops (slice u8)) (st_slots (slice u8 mut)) (n_ops i64) (comp_epoch i64)) -> i64
+      (let ((on i64 (len ops)) (sn i64 (len st_slots)))
+        (if (or (< on 0) (< sn 7340032) (< n_ops 0) (> n_ops 16384) (> (* n_ops 552) on)) (return 0))
+        (let ((need_ex i64 0) (i i64 0))
+          (while (< i n_ops)
+            (let* ((oo i64 (* i 552)) (k i64 (load-u32 ops oo)))
+              (if (or (= k 36) (= k 50) (= k 51) (= k 52) (= k 54) (= k 55) (= k 56)) (set! need_ex 1))
+              (let ((r i64 0))
+                (while (< r 8)
+                  (let ((ro i64 (+ oo (+ 32 (shl r 4)))))
+                    (if (= (at ops ro) 3)
+                      (let* ((h i64 (load-u64 ops (+ ro 8)))
+                             (sl i64 (bit-and h 32767)) (gn i64 (shr h 15)))
+                        (if (or (<= sl 0) (= gn 0)) (return 0))
+                        (let ((so i64 (* sl 224)))
+                          (if (or (= (at st_slots so) 0) (!= (load-u64 st_slots (+ so 8)) gn)
+                                  (!= (at st_slots (+ so 56)) 0))
+                            (return 0))
+                          (if (and (!= comp_epoch 0) (!= (at st_slots (+ so 48)) 0))
+                            (put-u64! st_slots (+ so 160) comp_epoch))))))
+                  (set! r (+ r 1)))))
+            (set! i (+ i 1)))
+          (return (if (!= need_ex 0) 2 1)))))
+
+    ;; Unconditionally clears all CUDA Graph capture/buffer/signature metadata in RtCompiledPlan
+    ;; without heap allocation (even when max_f == 0). Caller resets cg_exec via rt_plan_cg_set_exec.
+    (def w6e_pl_cg_reset ((pl (slice u8 mut))) -> i64
+      (if (< (len pl) 905648) (return 0))
+      (put! pl 89 0)
+      (put! pl 91 0)
+      (let ((o i64 168))
+        (while (< o 659648) (put-u64! pl o 0) (set! o (+ o 8))))
+      (let ((o2 i64 717040))
+        (while (< o2 733424) (put-u64! pl o2 0) (set! o2 (+ o2 8))))
+      (let ((o3 i64 0))
+        (while (< o3 8192) (put-u64! pl (+ 733450 o3) 0) (set! o3 (+ o3 8))))
+      (put-u32! pl 741644 0)
+      (put-u32! pl 741648 0)
+      (return 1))
+
+    ;; Chunked zero-alloc collector of idle patched staging buffers for rt_plan_cgp_release.
+    ;; free_pairs[0..16): [0]=cursor(in/out, 0..ni+no), [8]=nf_out(out); [16..): up to cap (dev_ptr, alloc_bytes) pairs.
+    ;; Returns 1 when complete (cursor == ni+no), 0 when chunk full (caller frees & repeats), -1 on invalid bounds.
+    (def w6e_pl_cgp_release_collect ((pl (slice u8 mut)) (free_pairs (slice u8 mut))) -> i64
+      (let ((pn i64 (len pl)) (fn i64 (len free_pairs)))
+        (if (or (< pn 905648) (< fn 32)) (return -1))
+        (let ((ni i64 (sar (shl (load-u32 pl 168) 32) 32))
+              (no i64 (sar (shl (load-u32 pl 147632) 32) 32))
+              (rel i64 (at pl 733449)) (cap i64 (- (shr fn 4) 1))
+              (pos i64 (load-u64 free_pairs 0)))
+          (if (or (< ni 0) (> ni 4096) (< no 0) (> no 4096)) (return -1))
+          (let ((tot i64 (+ ni no)) (nf i64 0) (full i64 0))
+            (if (or (< pos 0) (> pos tot)) (return -1))
+            (while (and (< pos tot) (= full 0))
+              (if (< pos ni)
+                (if (!= (at pl (+ 733450 pos)) 0)
+                  (let* ((bo i64 (+ 176 (shl pos 4))) (dp i64 (load-u64 pl bo)) (ab i64 (load-u64 pl (+ bo 8))))
+                    (if (and (!= rel 0) (!= dp 0))
+                      (if (>= nf cap)
+                        (set! full 1)
+                        (let ((fo i64 (shl (+ 1 nf) 4)))
+                          (put-u64! free_pairs fo dp) (put-u64! free_pairs (+ fo 8) ab)
+                          (set! nf (+ nf 1))
+                          (put-u64! pl 741680 (+ (load-u64 pl 741680) ab))
+                          (put-u64! pl bo 0) (put-u64! pl (+ bo 8) 0)
+                          (put-u64! pl 741656 (+ (load-u64 pl 741656) 1))
+                          (put-u64! pl 741672 (+ (load-u64 pl 741672) (load-u64 pl (+ 65712 (shl pos 3)))))
+                          (set! pos (+ pos 1))))
+                      (progn
+                        (put-u64! pl 741656 (+ (load-u64 pl 741656) 1))
+                        (put-u64! pl 741672 (+ (load-u64 pl 741672) (load-u64 pl (+ 65712 (shl pos 3)))))
+                        (set! pos (+ pos 1)))))
+                  (set! pos (+ pos 1)))
+                (let ((j i64 (- pos ni)))
+                  (if (and (!= rel 0) (!= (at pl (+ 737546 j)) 0))
+                    (let* ((bo i64 (+ 147640 (shl j 4))) (dp i64 (load-u64 pl bo)) (ab i64 (load-u64 pl (+ bo 8))))
+                      (if (!= dp 0)
+                        (if (>= nf cap)
+                          (set! full 1)
+                          (let ((fo i64 (shl (+ 1 nf) 4)))
+                            (put-u64! free_pairs fo dp) (put-u64! free_pairs (+ fo 8) ab)
+                            (set! nf (+ nf 1))
+                            (put-u64! pl 741680 (+ (load-u64 pl 741680) ab))
+                            (put-u64! pl bo 0) (put-u64! pl (+ bo 8) 0)
+                            (set! pos (+ pos 1))))
+                        (set! pos (+ pos 1))))
+                    (set! pos (+ pos 1))))))
+            (put-u64! free_pairs 0 pos)
+            (put-u64! free_pairs 8 nf)
+            (return (if (= pos tot) 1 0))))))
+
+    ;; Performs post-capture output/duplicate-output/scratch detach directly on st->slots and pl.
+    ;; work: [0]=n_ops(in), [8]=n_outputs(in), [16]=n_free_out(out), [24]=overflow_out(out),
+    ;;   [32..32+4*no) out_regs(i32,in), [o_rh..o_rh+8*n_ops) reg_h(u64,in/out),
+    ;;   [o_fh..o_fh+8*n_ops) free_handles_out(u64,out), [o_det..o_det+4*n_ops) scratch, [o_iso..o_iso+n_ops) scratch.
+    (def w6e_pl_cg_apply_detach ((st_slots (slice u8 mut)) (pl (slice u8 mut)) (work (slice u8 mut))) -> i64
+      (let ((sn i64 (len st_slots)) (pn i64 (len pl)) (wn i64 (len work)))
+        (if (or (< sn 7340032) (< pn 905648) (< wn 32)) (return 0))
+        (let ((n_ops i64 (load-u64 work 0)) (no i64 (load-u64 work 8))
+              (ns0 i64 (sar (shl (load-u32 pl 295096) 32) 32)))
+          (if (or (< n_ops 0) (> n_ops 16384) (< no 0) (> no 4096) (< ns0 0) (> ns0 20480)) (return 0))
+          (let* ((o_or i64 32) (o_rh i64 (bit-and (+ (+ o_or (shl no 2)) 7) -8))
+                 (o_fh i64 (+ o_rh (shl n_ops 3))) (o_det i64 (+ o_fh (shl n_ops 3)))
+                 (o_iso i64 (+ o_det (shl n_ops 2))))
+            (if (> (+ o_iso n_ops) wn) (return 0))
+            (let ((i i64 0))
+              (while (< i n_ops)
+                (put-u32! work (+ o_det (shl i 2)) 4294967295) (put! work (+ o_iso i) 0)
+                (set! i (+ i 1))))
+            (let ((j i64 0))
+              (while (< j no)
+                (let ((ri i64 (sar (shl (load-u32 work (+ o_or (shl j 2))) 32) 32)))
+                  (if (or (< ri 0) (>= ri n_ops)) (return 0))
+                  (put! work (+ o_iso ri) 1))
+                (set! j (+ j 1))))
+            (let ((nf i64 0) (ovf i64 0) (j i64 0))
+              (while (< j no)
+                (let ((ri i64 (sar (shl (load-u32 work (+ o_or (shl j 2))) 32) 32)))
+                  (put-u32! pl (+ 717040 (shl j 2)) (bit-and j 4294967295))
+                  (let ((prev i64 (sar (shl (load-u32 work (+ o_det (shl ri 2))) 32) 32)))
+                    (if (>= prev 0)
+                      (progn
+                        (put-u32! pl (+ 717040 (shl j 2)) (bit-and prev 4294967295))
+                        (put-u64! pl (+ 213176 (shl j 3)) (load-u64 pl (+ 213176 (shl prev 3))))
+                        (put-u64! pl (+ 245944 (shl j 3)) (load-u64 pl (+ 245944 (shl prev 3))))
+                        (put-u32! pl (+ 278712 (shl j 2)) (load-u32 pl (+ 278712 (shl prev 2))))
+                        (put-u64! pl (+ 147640 (shl j 4)) 0) (put-u64! pl (+ 147648 (shl j 4)) 0))
+                      (let* ((oh i64 (load-u64 work (+ o_rh (shl ri 3))))
+                             (sl i64 (bit-and oh 32767)) (gn i64 (shr oh 15)))
+                        (if (and (> sl 0) (!= gn 0))
+                          (let ((so i64 (* sl 224)))
+                            (if (and (!= (at st_slots so) 0) (= (load-u64 st_slots (+ so 8)) gn)
+                                     (= (at st_slots (+ so 56)) 0))
+                              (let ((ext i64 (at st_slots (+ so 128))))
+                                (put-u64! pl (+ 147640 (shl j 4)) (load-u64 st_slots (+ so 104)))
+                                (put-u64! pl (+ 147648 (shl j 4)) (if (!= ext 0) 0 (load-u64 st_slots (+ so 40))))
+                                (put-u64! pl (+ 213176 (shl j 3)) (load-u64 st_slots (+ so 32)))
+                                (put-u64! pl (+ 245944 (shl j 3)) (load-u64 st_slots (+ so 24)))
+                                (put-u32! pl (+ 278712 (shl j 2)) (load-u32 st_slots (+ so 20)))
+                                (if (= ext 0)
+                                  (progn
+                                    (put-u64! st_slots (+ so 104) 0) (put-u64! st_slots (+ so 40) 0)
+                                    (put-u64! st_slots (+ so 32) 0)))
+                                (put-u64! work (+ o_fh (shl nf 3)) oh) (set! nf (+ nf 1))
+                                (put-u32! work (+ o_det (shl ri 2)) (bit-and j 4294967295))
+                                (put-u64! work (+ o_rh (shl ri 3)) 0)))))))))
+                (set! j (+ j 1)))
+              (put-u32! pl 147632 (bit-and no 4294967295))
+              (let ((ns i64 ns0) (i i64 0))
+                (while (< i n_ops)
+                  (let ((rh i64 (load-u64 work (+ o_rh (shl i 3)))))
+                    (if (and (= (at work (+ o_iso i)) 0) (!= rh 0))
+                      (let ((sl i64 (bit-and rh 32767)) (gn i64 (shr rh 15)))
+                        (if (and (> sl 0) (!= gn 0))
+                          (let ((so i64 (* sl 224)))
+                            (if (and (!= (at st_slots so) 0) (= (load-u64 st_slots (+ so 8)) gn)
+                                     (= (at st_slots (+ so 56)) 0))
+                              (progn
+                                (if (and (= (at st_slots (+ so 128)) 0) (!= (load-u64 st_slots (+ so 104)) 0))
+                                  (if (< ns 20480)
+                                    (progn
+                                      (put-u64! pl (+ 295104 (shl ns 4)) (load-u64 st_slots (+ so 104)))
+                                      (put-u64! pl (+ 295112 (shl ns 4)) (load-u64 st_slots (+ so 40)))
+                                      (set! ns (+ ns 1))
+                                      (put-u64! st_slots (+ so 104) 0) (put-u64! st_slots (+ so 40) 0)
+                                      (put-u64! st_slots (+ so 32) 0))
+                                    (set! ovf 1)))
+                                (put-u64! work (+ o_fh (shl nf 3)) rh) (set! nf (+ nf 1))))))
+                        (put-u64! work (+ o_rh (shl i 3)) 0))))
+                  (set! i (+ i 1)))
+                (put-u32! pl 295096 (bit-and ns 4294967295))
+                (put-u64! work 16 nf) (put-u64! work 24 ovf)
+                (return 1)))))))
+
+    ;; Direct KV preflight over RtPlanOp[n_ops] + st->slots[32768] + io.
+    ;; io: [0]=n_ops, [8]=n_inputs, [16]=has_undo, [24]=undo_entry_sz, [32]=fail_at(out),
+    ;;   [40]=undo_count(out), [48]=alloc_bytes(out), [56]=pad,
+    ;;   [64..4160) paged_bits(4096 B,out), [4160..4160+4*ni) in_slot_idx(i32,in).
+    (def w6e_pl_kv_preflight_direct ((ops (slice u8)) (st_slots (slice u8)) (io (slice u8 mut))) -> i64
+      (let ((on i64 (len ops)) (sn i64 (len st_slots)) (ion i64 (len io)))
+        (if (or (< on 0) (< sn 7340032) (< ion 4160)) (return 0))
+        (let ((n_ops i64 (load-u64 io 0)) (ni i64 (load-u64 io 8))
+              (has_u i64 (load-u64 io 16)) (uesz i64 (load-u64 io 24)))
+          (if (or (< n_ops 0) (> n_ops 16384) (< ni 0) (> ni 4096) (< uesz 0)
+                  (> (* n_ops 552) on) (> (+ 4160 (shl ni 2)) ion))
+            (return 0))
+          (let ((zi i64 64)) (while (< zi 4160) (put-u64! io zi 0) (set! zi (+ zi 8))))
+          (put-u64! io 32 0) (put-u64! io 40 0) (put-u64! io 48 0)
+          (let ((blocks i64 0) (ucnt i64 0) (ubytes i64 0) (i i64 0))
+            (while (< i n_ops)
+              (let ((oo i64 (* i 552)))
+                (if (= (load-u32 ops oo) 39)
+                  (let* ((d1 i64 (load-u64 ops (+ oo 200))) (d3 i64 (load-u64 ops (+ oo 216)))
+                         (d4 i64 (load-u64 ops (+ oo 224)))
+                         (kk i64 (at ops (+ oo 80))) (vk i64 (at ops (+ oo 96)))
+                         (ks i64 -1) (vs i64 -1))
+                    (if (= kk 2)
+                      (let ((idx i64 (sar (shl (load-u32 ops (+ oo 84)) 32) 32)))
+                        (if (and (>= idx 0) (< idx ni)) (set! ks (sar (shl (load-u32 io (+ 4160 (shl idx 2))) 32) 32))))
+                      (if (= kk 3)
+                        (let* ((h i64 (load-u64 ops (+ oo 88))) (sl i64 (bit-and h 32767)) (gn i64 (shr h 15)))
+                          (if (and (> sl 0) (!= gn 0) (!= (at st_slots (* sl 224)) 0)
+                                   (= (load-u64 st_slots (+ (* sl 224) 8)) gn) (= (at st_slots (+ (* sl 224) 56)) 0))
+                            (set! ks sl)))))
+                    (if (= vk 2)
+                      (let ((idx i64 (sar (shl (load-u32 ops (+ oo 100)) 32) 32)))
+                        (if (and (>= idx 0) (< idx ni)) (set! vs (sar (shl (load-u32 io (+ 4160 (shl idx 2))) 32) 32))))
+                      (if (= vk 3)
+                        (let* ((h i64 (load-u64 ops (+ oo 104))) (sl i64 (bit-and h 32767)) (gn i64 (shr h 15)))
+                          (if (and (> sl 0) (!= gn 0) (!= (at st_slots (* sl 224)) 0)
+                                   (= (load-u64 st_slots (+ (* sl 224) 8)) gn) (= (at st_slots (+ (* sl 224) 56)) 0))
+                            (set! vs sl)))))
+                    (if (or (<= ks 0) (>= ks 32768) (<= vs 0) (>= vs 32768) (= ks vs))
+                      (progn (put-u64! io 32 i) (return -1)))
+                    (let* ((kso i64 (* ks 224)) (vso i64 (* vs 224))
+                           (knb i64 (load-u64 st_slots (+ kso 64))) (vnb i64 (load-u64 st_slots (+ vso 64))))
+                      (if (or (= (at st_slots (+ kso 49)) 0) (= (at st_slots (+ vso 49)) 0)
+                              (!= (load-u32 st_slots (+ kso 20)) 0) (!= (load-u32 st_slots (+ vso 20)) 0)
+                              (!= (at st_slots (+ kso 48)) 0) (!= (at st_slots (+ vso 48)) 0)
+                              (!= knb vnb) (and (!= blocks 0) (!= knb blocks))
+                              (!= (load-u64 st_slots (+ kso 80)) d3) (!= (load-u64 st_slots (+ vso 80)) d3)
+                              (!= (load-u64 st_slots (+ kso 88)) d4) (!= (load-u64 st_slots (+ vso 88)) d4)
+                              (!= (load-u64 st_slots (+ kso 72)) d1) (!= (load-u64 st_slots (+ vso 72)) d1))
+                        (progn (put-u64! io 32 i) (return -1)))
+                      (set! blocks knb)
+                      (let* ((ko i64 (+ 64 (shl (shr ks 6) 3))) (kb i64 (shl 1 (bit-and ks 63)))
+                             (vo i64 (+ 64 (shl (shr vs 6) 3))) (vb i64 (shl 1 (bit-and vs 63))))
+                        (if (or (!= (bit-and (load-u64 io ko) kb) 0) (!= (bit-and (load-u64 io vo) vb) 0))
+                          (progn (put-u64! io 32 i) (return -2)))
+                        (put-u64! io ko (bit-or (load-u64 io ko) kb))
+                        (put-u64! io vo (bit-or (load-u64 io vo) vb)))
+                      (if (= has_u 0)
+                        (progn
+                          (if (or (< d1 0) (< d4 0) (!= (umulh d1 d4) 0)) (progn (put-u64! io 32 i) (return -3)))
+                          (let ((p1 i64 (* d1 d4)))
+                            (if (!= (umulh p1 4) 0) (progn (put-u64! io 32 i) (return -3)))
+                            (let ((rb i64 (* p1 4)))
+                              (if (u> rb (- -1 ubytes)) (progn (put-u64! io 32 i) (return -3)))
+                              (set! ubytes (+ ubytes rb))
+                              (if (u> rb (- -1 ubytes)) (progn (put-u64! io 32 i) (return -3)))
+                              (set! ubytes (+ ubytes rb))
+                              (set! ucnt (+ ucnt 1))))))))))
+              (set! i (+ i 1)))
+            (if (> ucnt 0)
+              (progn
+                (if (!= (umulh ucnt uesz) 0) (return -4))
+                (let ((eb i64 (* ucnt uesz)))
+                  (if (u> ubytes (- -1 eb)) (return -4))
+                  (put-u64! io 40 ucnt) (put-u64! io 48 (+ eb ubytes)))))
+            (return 1)))))
+
+    ;; Commits rt_cgp_create ok[] bits into RtCompiledPlan (counts cg_patch_n_in/out, clears bind on patched inputs).
+    (def w6e_pl_cgp_commit_ok ((pl (slice u8 mut)) (ok_bytes (slice u8))) -> i64
+      (let ((pn i64 (len pl)) (on i64 (len ok_bytes)))
+        (if (or (< pn 905648) (< on 0)) (return 0))
+        (let ((ni i64 (sar (shl (load-u32 pl 168) 32) 32))
+              (no i64 (sar (shl (load-u32 pl 147632) 32) 32)))
+          (if (or (< ni 0) (> ni 4096) (< no 0) (> no 4096) (> (+ ni no) on)) (return 0))
+          (let ((pin i64 0) (pout i64 0) (i i64 0) (j i64 0))
+            (while (< i ni)
+              (if (!= (at ok_bytes i) 0)
+                (progn (set! pin (+ pin 1)) (put! pl (+ 659648 i) 0) (put! pl (+ 663744 i) 1)))
+              (set! i (+ i 1)))
+            (while (< j no)
+              (if (!= (at ok_bytes (+ ni j)) 0) (set! pout (+ pout 1)))
+              (set! j (+ j 1)))
+            (put-u32! pl 741644 (bit-and pin 4294967295))
+            (put-u32! pl 741648 (bit-and pout 4294967295))
+            (return 1)))))
+
+    ;; Computes ALLOC byte size and odd-half zero-fill padded size (out[0]=nbytes, out[1]=zbytes).
+    ;; Returns 1 ok, 0 invalid dtype / negative numel / overflow / > 64 GiB.
+    (def w6e_alloc_zbytes ((dt i64) (numel i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 16) (< numel 0)) (return 0))
+      (let ((es i64 (if (or (= dt 0) (= dt 2) (= dt 3)) 4
+                      (if (or (= dt 1) (= dt 4) (= dt 5)) 8
+                        (if (or (= dt 7) (= dt 8)) 2
+                          (if (or (= dt 6) (= dt 9)) 1 0))))))
+        (if (or (= es 0) (!= (umulh numel es) 0)) (return 0))
+        (let ((nb i64 (* numel es)))
+          (if (u> nb 68719476736) (return 0))
+          (let ((odd_h i64 (if (and (or (= dt 7) (= dt 8)) (!= (bit-and numel 1) 0)) 2 0)))
+            (put-u64! out 0 nb) (put-u64! out 8 (+ nb odd_h))
+            (return 1)))))
+
+    ;; Extracts literal 64-bit POP_FILL scalars directly from RtPlanOp[0..n_ops) into sc_out.
+    ;; Returns count >= 0, or -1 on insufficient output capacity.
+    (def w6e_pl_cgp_fill_scalars ((ops (slice u8)) (sc_out (slice u8 mut)) (n_ops i64)) -> i64
+      (let ((on i64 (len ops)) (sn i64 (len sc_out)))
+        (if (or (< on 0) (< sn 0) (< n_ops 0) (> n_ops 16384) (> (* n_ops 552) on)) (return -1))
+        (let ((cap i64 (shr sn 3)) (ns i64 0) (i i64 0))
+          (while (< i n_ops)
+            (let ((oo i64 (* i 552)))
+              (if (= (load-u32 ops oo) 1)
+                (progn
+                  (if (>= ns cap) (return -1))
+                  (put-u64! sc_out (shl ns 3) (load-u64 ops (+ oo 184)))
+                  (set! ns (+ ns 1)))))
+            (set! i (+ i 1)))
+          (return ns))))
+
+    ;; Builds RtCgpBufDesc[0..ni+no) directly from RtCompiledPlan + ok_in_out (in_ok[ni], out_ok[no]).
+    (def w6e_pl_cgp_build_descs ((pl (slice u8)) (ok_flags (slice u8)) (desc_out (slice u8 mut))) -> i64
+      (let ((pn i64 (len pl)) (fn i64 (len ok_flags)) (dn i64 (len desc_out)))
+        (if (or (< pn 905648) (< fn 0) (< dn 0)) (return 0))
+        (let ((ni i64 (sar (shl (load-u32 pl 168) 32) 32))
+              (no i64 (sar (shl (load-u32 pl 147632) 32) 32)))
+          (if (or (< ni 0) (> ni 4096) (< no 0) (> no 4096)
+                  (> (+ ni no) fn) (> (+ ni no) (shr dn 5)))
+            (return 0))
+          (let ((i i64 0))
+            (while (< i ni)
+              (let* ((do i64 (shl i 5)) (bo i64 (+ 176 (shl i 4)))
+                     (nb i64 (load-u64 pl (+ 65712 (shl i 3))))
+                     (c i64 (if (and (!= (at ok_flags i) 0) (= (at pl (+ 655552 i)) 0) (!= nb 0)) 1 0)))
+                (put-u64! desc_out do (load-u64 pl bo))
+                (put-u64! desc_out (+ do 8) (load-u64 pl (+ bo 8)))
+                (put-u64! desc_out (+ do 16) nb)
+                (put-u64! desc_out (+ do 24) c))
+              (set! i (+ i 1))))
+          (let ((j i64 0))
+            (while (< j no)
+              (let* ((do i64 (shl (+ ni j) 5)) (bo i64 (+ 147640 (shl j 4)))
+                     (dp i64 (load-u64 pl bo)) (ab i64 (load-u64 pl (+ bo 8)))
+                     (nb i64 (load-u64 pl (+ 213176 (shl j 3))))
+                     (own i64 (if (and (= (sar (shl (load-u32 pl (+ 717040 (shl j 2))) 32) 32) j) (!= dp 0)) 1 0))
+                     (c i64 (if (and (!= own 0) (!= (at ok_flags (+ ni j)) 0) (!= nb 0)) 1 0)))
+                (put-u64! desc_out do dp) (put-u64! desc_out (+ do 8) ab)
+                (put-u64! desc_out (+ do 16) nb) (put-u64! desc_out (+ do 24) c))
+              (set! j (+ j 1))))
+          (return 1))))
+
+    ;; Verifies eager CPU outputs are live and NOT arena_owned against st->slots[32768].
+    ;; out_h: uint64_t[n_outputs]. Returns 1 ok, 0 invalid/arena_owned output.
+    (def w6e_pl_eager_cpu_outs_ok ((out_h (slice u8)) (st_slots (slice u8)) (n_out i64)) -> i64
+      (let ((on i64 (len out_h)) (sn i64 (len st_slots)))
+        (if (or (< on 0) (< sn 7340032) (< n_out 0) (> n_out 4096) (> n_out (shr on 3))) (return 0))
+        (let ((i i64 0))
+          (while (< i n_out)
+            (let* ((h i64 (load-u64 out_h (shl i 3)))
+                   (sl i64 (bit-and h 32767)) (gn i64 (shr h 15)))
+              (if (or (<= sl 0) (= gn 0)) (return 0))
+              (let ((so i64 (* sl 224)))
+                (if (or (= (at st_slots so) 0) (!= (load-u64 st_slots (+ so 8)) gn)
+                        (!= (at st_slots (+ so 56)) 0) (!= (at st_slots (+ so 51)) 0))
+                  (return 0))))
+            (set! i (+ i 1)))
+          (return 1))))
+
+    ;; Chunked zero-alloc collector of resident REF_HANDLE slot indices mutated in place by non-multi ops.
+    ;; wr_io (>= 48 B): [0]=start_op(i64 in/out), [8]=n_written(i64 out), [16..]=int32 slot_idx[] (cap >= 8).
+    ;; Returns 1 when all ops scanned, 2 when more ops remain (caller flushes batch and resumes), -1 on error.
+    (def w6e_pl_collect_wr_slots ((ops (slice u8)) (st_slots (slice u8)) (wr_io (slice u8 mut))) -> i64
+      (let ((on i64 (len ops)) (sn i64 (len st_slots)) (wn_b i64 (len wr_io)))
+        (if (or (< on 0) (> on 9043968) (< sn 7340032) (< wn_b 48)) (return -1))
+        (let ((n_ops i64 0) (rem i64 on) (sh i64 (if (>= on 552) (- (clz 552) (clz on)) -1)))
+          (if (u>= on 552)
+            (while (>= sh 0)
+              (let ((dv i64 (shl 552 sh))) (if (u>= rem dv) (progn (set! rem (- rem dv)) (set! n_ops (bit-or n_ops (shl 1 sh))))))
+              (set! sh (- sh 1))))
+          (if (or (!= rem 0) (> n_ops 16384)) (return -1))
+          (let ((cap i64 (shr (- wn_b 16) 2)) (i i64 (load-u64 wr_io 0)) (wn i64 0))
+            (if (or (< cap 8) (< i 0) (> i n_ops)) (return -1))
+            (while (< i n_ops)
+              (if (> (+ wn 8) cap)
+                (progn (put-u64! wr_io 0 i) (put-u64! wr_io 8 wn) (return 2)))
+              (let* ((oo i64 (* i 552)) (k i64 (load-u32 ops oo))
+                     (mask i64 (if (= k 27) 3
+                                 (if (= k 44) 1
+                                   (if (or (= k 45) (= k 48)) 2
+                                     (if (= k 46) 13
+                                       (if (= k 47) 5 0)))))))
+                (if (and (= k 43) (or (= (load-u64 ops (+ oo 232)) 256) (= (load-u64 ops (+ oo 232)) 152)))
+                  (set! mask (bit-or mask 4)))
+                (if (!= mask 0)
+                  (let ((r i64 0))
+                    (while (< r 8)
+                      (let ((ro i64 (+ oo (+ 32 (shl r 4)))))
+                        (if (and (!= (bit-and mask (shl 1 r)) 0) (= (at ops ro) 3))
+                          (let* ((h i64 (load-u64 ops (+ ro 8)))
+                                 (sl i64 (bit-and h 32767)) (gn i64 (shr h 15)))
+                            (if (and (> sl 0) (!= gn 0))
+                              (let ((so i64 (* sl 224)))
+                                (if (and (!= (at st_slots so) 0) (= (load-u64 st_slots (+ so 8)) gn)
+                                         (= (at st_slots (+ so 56)) 0))
+                                  (progn
+                                    (put-u32! wr_io (+ 16 (shl wn 2)) (bit-and sl 4294967295))
+                                    (set! wn (+ wn 1)))))))))
+                      (set! r (+ r 1))))))
+              (set! i (+ i 1)))
+            (put-u64! wr_io 0 n_ops) (put-u64! wr_io 8 wn)
+            (return 1)))))
+
+    ;; Zero-initializes a borrowed CUDA RtSlot (224 B) from args[0..56):
+    ;; [0]=gen, [8]=epoch, [16]=dtype, [24]=numel, [32]=nbytes, [40]=dev_ptr, [48]=last_use_epoch.
+    (def w6e_init_borrowed_slot ((slot_buf (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (< (len slot_buf) 224) (< (len args) 56)) (return 0))
+      (let ((zi i64 0))
+        (while (< zi 224) (put-u64! slot_buf zi 0) (set! zi (+ zi 8))))
+      (put! slot_buf 0 1)
+      (put-u64! slot_buf 8 (load-u64 args 0))
+      (put-u32! slot_buf 16 (bit-and (load-u64 args 8) 4294967295))
+      (put-u32! slot_buf 20 (bit-and (load-u64 args 16) 4294967295))
+      (put-u64! slot_buf 24 (load-u64 args 24))
+      (put-u64! slot_buf 32 (load-u64 args 32))
+      (put! slot_buf 48 1)
+      (put-u64! slot_buf 104 (load-u64 args 40))
+      (put! slot_buf 128 1)
+      (put-u64! slot_buf 160 (load-u64 args 48))
+      (return 1))
+
+    ;; Returns 1 iff RtCompiledPlan holds any CUDA graph/event/async-pending/buffer/patch resource
+    ;; (2 if ops need dscratch check).
+    (def w6e_pl_holds_cuda ((pl (slice u8)) (ops (slice u8)) (n_ops i64)) -> i64
+      (let ((pn i64 (len pl)) (on i64 (len ops)))
+        (if (or (< pn 905648) (< on 0) (< n_ops 0) (> n_ops 16384) (> (* n_ops 552) on)) (return 0))
+        (if (or (!= (load-u64 pl 160) 0) (!= (load-u64 pl 112) 0) (!= (at pl 121) 0)
+                (!= (load-u32 pl 168) 0) (!= (load-u32 pl 147632) 0)
+                (!= (load-u32 pl 295096) 0) (!= (load-u64 pl 733440) 0))
+          (return 1))
+        (let ((i i64 0))
+          (while (< i n_ops)
+            (let ((oo i64 (* i 552)))
+              (if (or (!= (load-u64 ops (+ oo 520)) 0) (!= (load-u64 ops (+ oo 544)) 0)) (return 2)))
+            (set! i (+ i 1)))
+          (return 0))))
+
+    ;; Validates CUDA COPY_STRIDED directly from RtPlanOp (552 B) + source RtSlot (224 B).
+    ;; Writes cover_out to out[0..8). Returns 1 ok, -1 bad rank/shape, -2 bad src/unit strides.
+    (def w6e_cuda_strided_direct ((op (slice u8)) (s0 (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len op) 552) (< (len s0) 224) (< (len out) 8)) (return -1))
+      (let ((rk i64 (load-u64 op 192)) (onum i64 (load-u64 op 208)) (ooff i64 (load-u64 op 216)))
+        (if (or (< rk 1) (> rk 8)) (return -1))
+        (let ((li i64 (shl (- rk 1) 3)))
+          (if (or (= (at s0 48) 0) (!= (load-u32 s0 20) 0)
+                  (!= (load-u64 op (+ 320 li)) 1) (!= (load-u64 op (+ 384 li)) 1))
+            (return -2)))
+        (let ((it i64 1) (d i64 0))
+          (while (< d rk)
+            (let ((sd i64 (load-u64 op (+ 256 (shl d 3)))))
+              (if (or (< sd 0) (!= (umulh it sd) 0) (u> (* it sd) 9223372036854775807)) (return -1))
+              (set! it (* it sd)))
+            (set! d (+ d 1)))
+          (let ((cov i64 0))
+            (if (and (= ooff 0) (= it onum))
+              (if (= onum 0) (set! cov 1)
+                (let ((ex i64 1) (ok i64 1) (di i64 (- rk 1)))
+                  (while (>= di 0)
+                    (let ((sd i64 (load-u64 op (+ 256 (shl di 3))))
+                          (os i64 (load-u64 op (+ 384 (shl di 3)))))
+                      (if (> sd 1) (progn (if (!= os ex) (set! ok 0)) (set! ex (* ex sd)))))
+                    (set! di (- di 1)))
+                  (set! cov ok))))
+            (put-u64! out 0 cov)
+            (return 1)))))
+
+    ;; Collects all non-output non-zero reg_h[0..n_ops) handles into out_fh[] and zeroes reg_h[i],
+    ;; preserving live output handles in reg_h[] for error rollback. Returns n_free >= 0 or -1.
+    (def w6e_pl_collect_free_regs ((is_out (slice u8)) (reg_h (slice u8 mut)) (out_fh (slice u8 mut))) -> i64
+      (let ((ion i64 (len is_out)) (rn i64 (len reg_h)) (fn i64 (len out_fh)))
+        (if (or (< ion 0) (< rn 0) (< fn 0) (> ion 16384) (> ion (shr rn 3)) (> ion (shr fn 3))) (return -1))
+        (let ((nf i64 0) (i i64 0))
+          (while (< i ion)
+            (let ((h i64 (load-u64 reg_h (shl i 3))))
+              (if (and (= (at is_out i) 0) (!= h 0))
+                (progn
+                  (put-u64! out_fh (shl nf 3) h) (set! nf (+ nf 1))
+                  (put-u64! reg_h (shl i 3) 0))))
+            (set! i (+ i 1)))
+          (return nf))))
+
+    ;; Returns 1 iff single RtPlanOp (552 B) mutates an external (non-register) tensor.
+    ;; am_meta: for multi-op with adamw_multi!=NULL, pass (k | (is_gnorm<<16) | (zg<<17) | (state_kind<<20)),
+    ;;   and am_refs holds am->refs[0..nrefs); for non-multi op, am_meta = 0.
+    (def w6e_op_mutates_ext ((op (slice u8)) (am_refs (slice u8)) (am_meta i64)) -> i64
+      (if (or (< (len op) 552) (< (len am_refs) 0)) (return 0))
+      (let ((k i64 (load-u32 op 0)))
+        (if (and (or (= k 50) (= k 51) (= k 52) (= k 54) (= k 55) (= k 56)) (!= (load-u64 op 544) 0))
+          (let ((ak i64 (bit-and am_meta 65535)) (ign i64 (bit-and (shr am_meta 16) 1))
+                (zg i64 (bit-and (shr am_meta 17) 1)) (sk i64 (bit-and (shr am_meta 20) 15))
+                (nr_cap i64 (shr (len am_refs) 4)))
+            (if (or (= k 54) (= k 55))
+              (let ((ti i64 0))
+                (while (< ti ak)
+                  (let ((ri i64 (+ (* ti 5) 4)))
+                    (if (and (< ri nr_cap) (!= (at am_refs (shl ri 4)) 1)) (return 1)))
+                  (set! ti (+ ti 1)))
+                (return 0)))
+            (if (= k 56)
+              (let ((ti i64 0))
+                (while (< ti ak)
+                  (let ((r0 i64 (* ti 3)) (r2 i64 (+ (* ti 3) 2)))
+                    (if (and (< r2 nr_cap) (or (!= (at am_refs (shl r0 4)) 1) (!= (at am_refs (shl r2 4)) 1)))
+                      (return 1)))
+                  (set! ti (+ ti 1)))
+                (return 0)))
+            (if (!= sk 1) (return 1))
+            (if (!= ign 0) (return 0))
+            (let ((arity i64 (if (= k 51) 5 4)) (ti i64 0))
+              (while (< ti ak)
+                (let ((r0 i64 (* ti arity)))
+                  (if (and (< (+ r0 (- arity 1)) nr_cap)
+                           (or (!= (at am_refs (shl r0 4)) 1)
+                               (!= (at am_refs (shl (+ r0 2) 4)) 1)
+                               (!= (at am_refs (shl (+ r0 3) 4)) 1)
+                               (and (= k 51) (!= (at am_refs (shl (+ r0 4) 4)) 1))
+                               (and (!= zg 0) (!= (at am_refs (shl (+ r0 1) 4)) 1))))
+                    (return 1)))
+                (set! ti (+ ti 1)))
+              (return 0))))
+        (let ((mask i64 (if (= k 27) 3
+                          (if (= k 44) 1
+                            (if (or (= k 45) (= k 48)) 2
+                              (if (= k 46) 13
+                                (if (= k 47) 5 0)))))))
+          (if (and (= k 43) (or (= (load-u64 op 232) 256) (= (load-u64 op 232) 152))) (set! mask (bit-or mask 4)))
+          (let ((r i64 0))
+            (while (< r 8)
+              (if (and (!= (bit-and mask (shl 1 r)) 0) (!= (at op (+ 32 (shl r 4))) 1)) (return 1))
+              (set! r (+ r 1)))
+            (return 0)))))
+
+    ;; Resolves ni input handles (u64) against st->slots[32768] into int32 slot indices.
+    ;; Returns 1 all valid (non-optim-state), 0 on stale/invalid handle.
+    (def w6e_resolve_in_handles ((in_h (slice u8)) (st_slots (slice u8)) (idx_out (slice u8 mut))) -> i64
+      (let ((ihn i64 (len in_h)) (sn i64 (len st_slots)) (on i64 (len idx_out)))
+        (if (or (< ihn 0) (< sn 7340032) (< on 0) (!= (bit-and ihn 7) 0)) (return 0))
+        (let ((ni i64 (shr ihn 3)))
+          (if (or (> ni 4096) (> ni (shr on 2))) (return 0))
+          (let ((i i64 0))
+            (while (< i ni)
+              (let* ((h i64 (load-u64 in_h (shl i 3))) (sl i64 (bit-and h 32767)) (gn i64 (shr h 15)))
+                (if (or (<= sl 0) (= gn 0)) (return 0))
+                (let ((so i64 (* sl 224)))
+                  (if (or (= (at st_slots so) 0) (!= (load-u64 st_slots (+ so 8)) gn)
+                          (!= (at st_slots (+ so 56)) 0))
+                    (return 0))
+                  (put-u32! idx_out (shl i 2) (bit-and sl 4294967295))))
+              (set! i (+ i 1)))
+            (return 1)))))))

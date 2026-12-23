@@ -73,23 +73,33 @@ static inline bool rt_cublas_driver_supports_v13(RtState *st) {
 
 /* Process-lifetime deferred owner for handles abandoned while CUDA Graph capture exit was unconfirmed
  * (is_capturing || capture_stuck): cuBLAS/cuBLASLt handles cannot safely be destroyed while capture state
- * is unknown. Pins our DSO once (without holding g_cublas_stuck_mu across dladdr/dlopen) so dlclose()
- * cannot unmap deferred slots. On host OOM during overflow growth, increments drop counter and returns false. */
+ * is unknown. The first 256 handles live in a zero-allocation static inline chunk; additional handles spill
+ * into linked heap chunks rooted at process lifetime (0 Valgrind/LSan lost bytes). On host OOM during
+ * overflow growth, increments drop counter and returns false. */
+typedef struct RtCublasStuckChunk {
+    struct RtCublasStuckChunk *next;
+    size_t len;
+    size_t cap;
+    void *volatile *items;
+} RtCublasStuckChunk;
+
 #define RT_CUBLAS_STUCK_INLINE_CAP 256u
 static pthread_mutex_t g_cublas_stuck_mu = PTHREAD_MUTEX_INITIALIZER;
-static void *volatile g_cublas_stuck_inline[RT_CUBLAS_STUCK_INLINE_CAP];
-static size_t g_cublas_stuck_inline_len = 0;
-static void *volatile *volatile g_cublas_stuck_heap = NULL;
-static size_t g_cublas_stuck_heap_len = 0;
-static size_t g_cublas_stuck_heap_cap = 0;
-static size_t g_cublas_stuck_dropped = 0;
+static void *volatile g_cublas_stuck_inline_buf[RT_CUBLAS_STUCK_INLINE_CAP];
+static RtCublasStuckChunk g_cublas_stuck_inline_chunk = {
+    NULL, 0u, RT_CUBLAS_STUCK_INLINE_CAP, g_cublas_stuck_inline_buf
+};
+static RtCublasStuckChunk *volatile g_cublas_stuck_head = &g_cublas_stuck_inline_chunk;
+static RtCublasStuckChunk *volatile g_cublas_stuck_tail = &g_cublas_stuck_inline_chunk;
+static size_t g_cublas_stuck_total = 0u;
+static size_t g_cublas_stuck_dropped = 0u;
 #if !defined(_WIN32)
 static pthread_mutex_t g_cublas_dso_pin_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_cublas_stuck_dso_pinned = 0;
 
 /* Pins our DSO in process memory once (without holding g_cublas_stuck_mu across dladdr/dlopen)
- * so a subsequent dlclose() cannot unmap g_cublas_stuck_inline / g_cublas_stuck_heap and there is
- * zero lock-order inversion with the dynamic loader lock. */
+ * so a subsequent dlclose() cannot unmap g_cublas_stuck_inline_chunk / g_cublas_stuck_head and
+ * there is zero lock-order inversion with the dynamic loader lock. */
 static void rt_cublas_pin_self_dso_once(void) {
     if (__atomic_load_n(&g_cublas_stuck_dso_pinned, __ATOMIC_ACQUIRE) != 0) return;
     pthread_mutex_lock(&g_cublas_dso_pin_mu);
@@ -110,6 +120,64 @@ static void rt_cublas_pin_self_dso_once(void) {
 }
 #endif
 
+/* Pre-allocates a quarantine chunk outside teardown so poisoned/stuck teardown transfers all
+ * parked handles in O(1) with zero malloc/realloc and zero loader pinning. Clean sessions that
+ * free the chunk without committing never pin the DSO, so dlclose() unloads cleanly. */
+static inline RtCublasStuckChunk *rt_cublas_stuck_chunk_alloc(size_t cap) {
+    if (cap == 0u) cap = 1u;
+    if (cap > (SIZE_MAX - sizeof(RtCublasStuckChunk)) / sizeof(void *)) return NULL;
+    RtCublasStuckChunk *c = (RtCublasStuckChunk *)malloc(sizeof(RtCublasStuckChunk) + cap * sizeof(void *));
+    if (!c) return NULL;
+    c->next = NULL;
+    c->len = 0u;
+    c->cap = cap;
+    c->items = (void *volatile *)(c + 1);
+    return c;
+}
+
+static inline bool rt_cublas_stuck_chunk_grow(RtCublasStuckChunk **chunkp, size_t need) {
+    if (!chunkp) return false;
+    if (need == 0u) return true;
+    if (*chunkp && (*chunkp)->cap >= need) return true;
+    size_t cap = (*chunkp && (*chunkp)->cap > 0u) ? (*chunkp)->cap : 16u;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2u) {
+            cap = need;
+            break;
+        }
+        cap *= 2u;
+    }
+    RtCublasStuckChunk *nc = rt_cublas_stuck_chunk_alloc(cap);
+    if (!nc) return false;
+    if (*chunkp) {
+        RtCublasStuckChunk *old = *chunkp;
+        for (size_t i = 0; i < old->len; ++i) nc->items[i] = old->items[i];
+        nc->len = old->len;
+        free(old);
+    }
+    *chunkp = nc;
+    return true;
+}
+
+/* Transfers ownership of a pre-allocated quarantine chunk to process-lifetime storage in O(1),
+ * strictly preserving chronological insertion order. Allocation-free and zero loader calls. */
+static inline void rt_cublas_stuck_chunk_commit(RtCublasStuckChunk **chunkp) {
+    if (!chunkp || !*chunkp) return;
+    RtCublasStuckChunk *c = *chunkp;
+    *chunkp = NULL;
+    if (c->len == 0u) {
+        free(c);
+        return;
+    }
+    c->next = NULL;
+    pthread_mutex_lock(&g_cublas_stuck_mu);
+    RtCublasStuckChunk *tail = g_cublas_stuck_tail;
+    tail->next = c;
+    g_cublas_stuck_tail = c;
+    g_cublas_stuck_total += c->len;
+    pthread_mutex_unlock(&g_cublas_stuck_mu);
+}
+
 #define RT_HAVE_CUBLAS_DEFER_STUCK_HANDLE 1
 static bool rt_cublas_defer_stuck_handle(void *h) {
     if (!h) return true;
@@ -118,23 +186,23 @@ static bool rt_cublas_defer_stuck_handle(void *h) {
 #endif
     bool ok = true;
     pthread_mutex_lock(&g_cublas_stuck_mu);
-    if (g_cublas_stuck_inline_len < RT_CUBLAS_STUCK_INLINE_CAP) {
-        g_cublas_stuck_inline[g_cublas_stuck_inline_len++] = h;
+    RtCublasStuckChunk *tail = g_cublas_stuck_tail;
+    if (tail->len < tail->cap) {
+        tail->items[tail->len++] = h;
+        g_cublas_stuck_total++;
     } else {
-        if (g_cublas_stuck_heap_len >= g_cublas_stuck_heap_cap) {
-            size_t new_cap = g_cublas_stuck_heap_cap ? g_cublas_stuck_heap_cap * 2u : 256u;
-            void *volatile *grown = NULL;
-            if (new_cap > g_cublas_stuck_heap_cap && new_cap <= SIZE_MAX / sizeof(void *))
-                grown = (void *volatile *)realloc((void *)(uintptr_t)g_cublas_stuck_heap, new_cap * sizeof(void *));
-            if (!grown) {
-                g_cublas_stuck_dropped++;
-                ok = false;
-            } else {
-                g_cublas_stuck_heap = grown;
-                g_cublas_stuck_heap_cap = new_cap;
-            }
+        size_t new_cap = tail->cap >= 256u && tail->cap <= SIZE_MAX / 2u ? tail->cap * 2u : 256u;
+        RtCublasStuckChunk *nc = rt_cublas_stuck_chunk_alloc(new_cap);
+        if (!nc) {
+            g_cublas_stuck_dropped++;
+            ok = false;
+        } else {
+            nc->items[0] = h;
+            nc->len = 1u;
+            tail->next = nc;
+            g_cublas_stuck_tail = nc;
+            g_cublas_stuck_total++;
         }
-        if (ok) g_cublas_stuck_heap[g_cublas_stuck_heap_len++] = h;
     }
     pthread_mutex_unlock(&g_cublas_stuck_mu);
     return ok;
@@ -142,19 +210,28 @@ static bool rt_cublas_defer_stuck_handle(void *h) {
 
 static inline size_t rt_cublas_stuck_handle_count(void) {
     pthread_mutex_lock(&g_cublas_stuck_mu);
-    size_t n = g_cublas_stuck_inline_len + g_cublas_stuck_heap_len;
+    size_t n = g_cublas_stuck_total;
     pthread_mutex_unlock(&g_cublas_stuck_mu);
     return n;
+}
+
+static inline void rt_cublas_pin_dso_if_stuck(void) {
+#if !defined(_WIN32)
+    if (rt_cublas_stuck_handle_count() > 0u) rt_cublas_pin_self_dso_once();
+#endif
 }
 
 static inline void *rt_cublas_stuck_handle_at(size_t idx) {
     void *h = NULL;
     pthread_mutex_lock(&g_cublas_stuck_mu);
-    if (idx < g_cublas_stuck_inline_len)
-        h = g_cublas_stuck_inline[idx];
-    else {
-        size_t eidx = idx - g_cublas_stuck_inline_len;
-        if (eidx < g_cublas_stuck_heap_len && g_cublas_stuck_heap) h = g_cublas_stuck_heap[eidx];
+    RtCublasStuckChunk *c = g_cublas_stuck_head;
+    while (c) {
+        if (idx < c->len) {
+            h = c->items[idx];
+            break;
+        }
+        idx -= c->len;
+        c = c->next;
     }
     pthread_mutex_unlock(&g_cublas_stuck_mu);
     return h;

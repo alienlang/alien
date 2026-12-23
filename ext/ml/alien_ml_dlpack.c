@@ -378,7 +378,8 @@ static int32_t dlp_cg_replay(RtState *st, RtCompiledPlan *pl, CUstream caller_st
     if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, caller_stream)) return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async join before replay failed");
     CUstream saved = st->cu.stream;
     st->cu.stream = caller_stream;
-    int o_rc = rt_plan_optim_rounds_step(st, pl, false, errcode, errbuf, sizeof(errbuf));
+    RtPlanOptimTxn optim_txn = {0};
+    int o_rc = rt_plan_optim_rounds_prepare(st, pl, &optim_txn, errcode, errbuf, sizeof(errbuf));
     if (o_rc == 0) { st->cu.stream = saved; return ffi_fail(RT_FFI_E_INVAL, "%s %s", errcode[0] ? errcode : "ERR_INVALID_ARG", errbuf); }
     if (o_rc < 0) { st->cu.stream = saved; *fallback_eager = true; return RT_FFI_OK; }
     bool launched = false;
@@ -388,7 +389,7 @@ static int32_t dlp_cg_replay(RtState *st, RtCompiledPlan *pl, CUstream caller_st
         goto replay_fail;
     launched = true;
     if (st->cu.cuGraphLaunch(pl->cg_exec, caller_stream) != CUDA_SUCCESS) goto replay_fail;
-    (void)rt_plan_optim_rounds_step(st, pl, true, errcode, errbuf, sizeof(errbuf));
+    rt_plan_optim_rounds_apply(&optim_txn);
     if (!dlp_cg_copy_outputs_to_ptrs(st, pl, n_out, outputs, out_nbytes, errbuf, sizeof(errbuf))) goto replay_fail;
     st->cu.stream = saved;
     if (async) {
@@ -590,12 +591,14 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
     }
 
     if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, cap_stream)) { (void)dlp_switch_stream(st, saved_stream); return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async join before capture failed"); }
-    { int o_rc = rt_plan_optim_rounds_step(st, pl, false, ec, eb, sizeof(eb));
+    RtPlanOptimTxn cap_optim_txn = {0};
+    { int o_rc = rt_plan_optim_rounds_prepare(st, pl, &cap_optim_txn, ec, eb, sizeof(eb));
       if (o_rc == 0) { (void)dlp_switch_stream(st, saved_stream); return ffi_fail(RT_FFI_E_INVAL, "%s %s", ec[0] ? ec : "ERR_INVALID_ARG", eb); }
       if (o_rc < 0) { (void)dlp_switch_stream(st, saved_stream); *fallback_eager = true; return RT_FFI_OK; } }
     if (!rt_plan_cg_destroy(st, pl) || st->poisoned) { (void)dlp_switch_stream(st, saved_stream); pl->cg_disabled = true; return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED destroy prior graph before capture failed"); }
     dlp_prearm_static_inputs(ds, pl, n_in, inputs, in_slots, n_out, outputs, out_nbytes);
-    bool prep_ok = rt_streams_drain_all(st, false);
+    bool prep_ok = rt_plan_cg_reserve_quarantine(pl, 3u + (size_t)n_in + (size_t)pl->n_outputs + (size_t)pl->n_ops) &&
+                   rt_streams_drain_all(st, false);
     for (int i = 0; i < n_in && prep_ok; ++i) prep_ok = rt_plan_cg_prepare_input(st, pl, i, in_ptrs[i]);
     if (prep_ok && rt_cuda_sync(st) != CUDA_SUCCESS) prep_ok = false;
 
@@ -729,6 +732,9 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
         }
     }
     dlp_restore_pool(st, saved_pool, saved_pool_len, saved_pool_bytes, scratch_overflow);
+    if (!scratch_overflow &&
+        !rt_plan_cg_reserve_quarantine(pl, 3u + (size_t)pl->cg_n_in + (size_t)pl->cg_n_out + (size_t)pl->cg_n_scratch))
+        scratch_overflow = true;
     if (scratch_overflow) {
         (void)rt_plan_cg_destroy(st, pl);
         pl->cg_disabled = true;
@@ -753,7 +759,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
     }
     bool launched = rt_plan_cgp_bind(st, pl, in_ptrs, dlp_cg_patch_dsts(st, pl, n_in, in_ptrs, n_out, outputs, out_nbytes)) &&
                     st->cu.cuGraphLaunch(pl->cg_exec, cap_stream) == CUDA_SUCCESS;
-    if (launched) (void)rt_plan_optim_rounds_step(st, pl, true, ec, eb, sizeof(eb));
+    if (launched) rt_plan_optim_rounds_apply(&cap_optim_txn);
     bool run_ok = launched && dlp_cg_copy_outputs_to_ptrs(st, pl, n_out, outputs, out_nbytes, eb, sizeof(eb)) && rt_cuda_sync(st) == CUDA_SUCCESS;
     if (run_ok) rt_plan_cgp_release(st, pl); /* CR11-W5 */
     (void)dlp_switch_stream(st, saved_stream);

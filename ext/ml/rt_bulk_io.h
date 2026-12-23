@@ -2095,7 +2095,8 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     if (osz < 0) return false;
     ob->count = nout;
     ob->size = (size_t)osz;
-    { char oec[64] = {0}, oeb[256] = {0}; if (rt_plan_optim_rounds_step(st, pl, false, oec, oeb, sizeof(oeb)) <= 0) return false; }
+    RtPlanOptimTxn optim_txn = {0};
+    { char oec[64] = {0}, oeb[256] = {0}; if (rt_plan_optim_rounds_prepare(st, pl, &optim_txn, oec, oeb, sizeof(oeb)) <= 0) return false; }
     if (!rt_bulk_arena_pin(st, ob->size, false)) return false;
     uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
     for (uint64_t i = 0; i < ni; ++i) in_slots[i]->last_use_epoch = ep;
@@ -2113,7 +2114,7 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     }
     bool staged = rt_plan_cg_stage_inputs(st, pl, in_slots);
     bool launched = staged && st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) == CUDA_SUCCESS;
-    if (launched) { char oec[64] = {0}, oeb[256] = {0}; (void)rt_plan_optim_rounds_step(st, pl, true, oec, oeb, sizeof(oeb)); }
+    if (launched) rt_plan_optim_rounds_apply(&optim_txn);
     uint8_t *dst = launched ? rt_bulk_dl_begin(ob) : NULL;
     bool d2h_q = false;
     CUresult drc = launched ? rt_bulk_dma_enqueue(st, ob, dst, false, st->cu.stream, &d2h_q) : CUDA_SUCCESS;
