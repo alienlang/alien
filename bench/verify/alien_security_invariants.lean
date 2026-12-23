@@ -153,17 +153,9 @@ theorem decodeFix_encodeFix (n : Int) : decodeFix (encodeFix n) = fxWrap61 n := 
   have hcast : Int.ofNat (Int.emod n FX_MOD).toNat = Int.emod n FX_MOD :=
     Int.toNat_of_nonneg hnonneg
   have hlt : (Int.emod n FX_MOD).toNat < 2 ^ 61 := by
-    have hmod_val : FX_MOD = Int.ofNat (2 ^ 61) := by decide
-    rw [← hcast] at hltInt
-    rw [hmod_val] at hltInt
-    exact Int.ofNat_lt.mp hltInt
+    simp_all
   have hsh : ((UInt64.ofNat (Int.emod n FX_MOD).toNat <<< 3) >>> 3).toNat = (Int.emod n FX_MOD).toNat := by
-    change (((BitVec.ofNat 64 (Int.emod n FX_MOD).toNat) <<< 3) >>> 3).toNat = (Int.emod n FX_MOD).toNat
-    rw [BitVec.toNat_ushiftRight, BitVec.toNat_shiftLeft, BitVec.toNat_ofNat]
-    have h64 : (Int.emod n FX_MOD).toNat < 2 ^ 64 := by omega
-    rw [Nat.mod_eq_of_lt h64]
-    have hmul : (Int.emod n FX_MOD).toNat * 2 ^ 3 < 2 ^ 64 := by omega
-    rw [Nat.shiftLeft_eq, Nat.mod_eq_of_lt hmul, Nat.shiftRight_eq_div_pow, Nat.mul_div_cancel _ (by decide)]
+    grind
   dsimp only
   rw [hsh, hcast]
 
@@ -196,8 +188,7 @@ theorem rawFxSub_preserves_fixnum (a b : UInt64) (ha : isFixnum a) (hb : isFixnu
     isFixnum (rawFxSub a b) := by
   rw [isFixnum_iff_mod8] at *
   have hsub : (a - b).toNat = (2 ^ 64 - b.toNat + a.toNat) % 2 ^ 64 := by
-    change (a.toBitVec - b.toBitVec).toNat = (2 ^ 64 - b.toBitVec.toNat + a.toBitVec.toNat) % 2 ^ 64
-    exact BitVec.toNat_sub a.toBitVec b.toBitVec
+    grind
   rw [rawFxSub, hsub, Nat.mod_mod_of_dvd _ (by decide : 8 ∣ 2 ^ 64)]
   have hblt : b.toNat < 2 ^ 64 := b.toBitVec.isLt
   omega
@@ -1330,11 +1321,7 @@ theorem fbip_vec_never_mutates_readonly_or_oldgen
         simp only [hidx, hreg, nurseryCheck, Bool.and_true, ↓reduceIte] at hupd
         cases hupd
         have hne : q ≠ p := by
-          intro heq
-          subst heq
-          rw [hlp] at hlq
-          cases hlq
-          simp [hreg] at hnon
+          grind
         rw [FlatHeap.mutateEntry_lookup_ne hne idx v, hlq]
       · have hguard : (linearlyOwned && nurseryCheck ep.region) = false := by
           cases linearlyOwned
@@ -1508,8 +1495,7 @@ theorem fbip_axpy_preserves_inputs
   split at hupd
   · rename_i hshape
     have hyk : ey.kind = .f64Vec := by
-      simp only [Bool.and_eq_true, beq_iff_eq] at hshape
-      exact hshape.1.2
+      simp_all
     split at hupd
     · rename_i hfast
       simp only [Bool.and_eq_true] at hfast
@@ -1573,8 +1559,7 @@ theorem fbip_axpy_linear_matches_functional
       · rename_i hshape
         simp only [hshape, ↓reduceIte] at hcw
         have hyk : ey.kind = .f64Vec := by
-          simp only [Bool.and_eq_true, beq_iff_eq] at hshape
-          exact hshape.1.2
+          simp_all
         split at hfb
         · rename_i hfast
           simp only [Bool.and_eq_true] at hfast
@@ -1925,10 +1910,7 @@ theorem stack_guard_u64_traps_at_or_below_floor (floor rsp : UInt64)
   unfold stackGuardSafeU64
   have hf : (floor == 0) = false := beq_false_of_ne hact
   have hng : ¬ (rsp > floor) := by
-    intro hgt
-    have hleN : rsp.toNat ≤ floor.toNat := hovf
-    have hltN : floor.toNat < rsp.toNat := hgt
-    omega
+    simp_all
   simp [hf, hng]
 
 /-- Non-underflowing `Int` stack-frame-push guard: even when `frameBytes > rsp` (where `Nat`
@@ -2421,6 +2403,91 @@ private theorem finishNodeReplace_getNode_self
       { nd with slots := slotReplace nd.slots k lp' },
       mutateNode_getNode_self hnd _, rfl⟩
 
+/-- `finishMapUpdate` success always yields the updated wrapper with the requested count and root. -/
+private theorem finishMapUpdate_self'
+    {H : HamtHeap} {mp : HPtr} {m : HamtMapObj} {lin : Bool} {cnt np mp' : Nat} {h' : HamtHeap}
+    (hf : finishMapUpdate H mp lin cnt np = some (mp', h')) (hm : H.getMap mp = some m) :
+    exists m', h'.getMap mp' = some m' /\ m'.count = cnt /\ m'.root = some np := by
+  have he := finishMapUpdate_getMap_self hm lin cnt np
+  cases he; rename_i a he; cases he; rename_i b he
+  rw [hf] at he; cases he.1; exact he.2
+
+/-- `finishNodeReplace` success always yields a node whose slots are the requested replacement. -/
+private theorem finishNodeReplace_self'
+    {H : HamtHeap} {np : HPtr} {nd : HamtNodeObj} {lin : Bool} {k lp np2 : Nat} {h2 : HamtHeap}
+    (hf : finishNodeReplace H np lin k lp = some (np2, h2)) (hnd : H.getNode np = some nd) :
+    exists nd', h2.getNode np2 = some nd' /\ nd'.slots = slotReplace nd.slots k lp := by
+  have he := finishNodeReplace_getNode_self hnd lin k lp
+  cases he; rename_i a he; cases he; rename_i b he
+  rw [hf] at he; cases he.1; exact he.2
+
+/-- Case analysis on a successful `fbipMapPut`: every result arises from exactly one of six paths
+    (fresh root, fresh slot, unchanged value, in-place leaf mutation, or copy-on-write leaf whose
+    node replacement either keeps the root pointer or re-roots the map wrapper). -/
+private theorem fbipMapPut_cases {P : HPtr -> HamtHeap -> Prop} {h h' : HamtHeap} {mp mp' : HPtr} {lin : Bool}
+    {k v : Nat} (hupd : fbipMapPut h mp lin k v = some (mp', h'))
+    (c1 : forall m, h.getMap mp = some m -> m.root = none ->
+      finishMapUpdate ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).2 mp lin (m.count + 1)
+        ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).1 = some (mp', h') -> P mp' h')
+    (c2 : forall m np nd, h.getMap mp = some m -> m.root = some np -> h.getNode np = some nd ->
+      slotLookup nd.slots k = none -> finishMapUpdate
+        ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).2 mp lin (m.count + 1)
+        ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).1 = some (mp', h') ->
+      P mp' h')
+    (c3 : forall m np nd lp lf, h.getMap mp = some m -> m.root = some np -> h.getNode np = some nd ->
+      slotLookup nd.slots k = some lp -> h.getLeaf lp = some lf -> lf.val = v -> P mp h)
+    (c4 : forall m np nd lp lf, h.getMap mp = some m -> m.root = some np -> h.getNode np = some nd ->
+      slotLookup nd.slots k = some lp -> h.getLeaf lp = some lf -> (lin && nurseryCheck lf.region) = true ->
+      P mp (h.mutateLeaf lp v))
+    (c5 : forall m np nd lp lf h2, h.getMap mp = some m -> m.root = some np -> h.getNode np = some nd ->
+      slotLookup nd.slots k = some lp -> h.getLeaf lp = some lf -> (lin && nurseryCheck lf.region) = false ->
+      finishNodeReplace (h.allocLeaf k v).2 np lin k (h.allocLeaf k v).1 = some (np, h2) -> P mp h2)
+    (c6 : forall m np nd lp lf np2 h2, h.getMap mp = some m -> m.root = some np -> h.getNode np = some nd ->
+      slotLookup nd.slots k = some lp -> h.getLeaf lp = some lf -> (lin && nurseryCheck lf.region) = false ->
+      finishNodeReplace (h.allocLeaf k v).2 np lin k (h.allocLeaf k v).1 = some (np2, h2) -> Not (np2 = np) ->
+      finishMapUpdate h2 mp lin m.count np2 = some (mp', h') -> P mp' h') :
+    P mp' h' := by
+  unfold fbipMapPut at hupd
+  cases hm : h.getMap mp with
+  | none => simp [hm] at hupd
+  | some m =>
+    simp only [hm] at hupd
+    cases hrt : m.root with
+    | none => simp only [hrt] at hupd; exact c1 m hm hrt hupd
+    | some np =>
+      simp only [hrt] at hupd
+      cases hnd : h.getNode np with
+      | none => simp [hnd] at hupd
+      | some nd =>
+        simp only [hnd] at hupd
+        cases hsl : slotLookup nd.slots k with
+        | none => simp only [hsl] at hupd; exact c2 m np nd hm hrt hnd hsl hupd
+        | some lp =>
+          simp only [hsl] at hupd
+          cases hlf : h.getLeaf lp with
+          | none => simp [hlf] at hupd
+          | some lf =>
+            simp only [hlf] at hupd
+            by_cases hv : lf.val = v
+            . simp only [hv, beq_self_eq_true, reduceIte, Option.some.injEq, Prod.mk.injEq] at hupd
+              rw [<- hupd.1, <- hupd.2]; exact c3 m np nd lp lf hm hrt hnd hsl hlf hv
+            . simp only [beq_false_of_ne hv, Bool.false_eq_true, reduceIte] at hupd
+              cases hfl : (lin && nurseryCheck lf.region)
+              . simp only [hfl, Bool.false_eq_true, reduceIte] at hupd
+                cases hnr : finishNodeReplace (h.allocLeaf k v).2 np lin k (h.allocLeaf k v).1 with
+                | none => simp [hnr] at hupd
+                | some pair =>
+                  cases pair; rename_i np2 h2
+                  simp only [hnr] at hupd
+                  by_cases he : np2 = np
+                  . rw [he] at hnr hupd
+                    simp only [beq_self_eq_true, reduceIte, Option.some.injEq, Prod.mk.injEq] at hupd
+                    rw [<- hupd.1, <- hupd.2]; exact c5 m np nd lp lf h2 hm hrt hnd hsl hlf hfl hnr
+                  . simp only [beq_false_of_ne he, Bool.false_eq_true, reduceIte] at hupd
+                    exact c6 m np nd lp lf np2 h2 hm hrt hnd hsl hlf hfl hnr he hupd
+              . simp only [hfl, reduceIte, Option.some.injEq, Prod.mk.injEq] at hupd
+                rw [<- hupd.1, <- hupd.2]; exact c4 m np nd lp lf hm hrt hnd hsl hlf hfl
+
 private theorem finishMapUpdate_preserves_ne_map
     {h : HamtHeap} {mp : HPtr} {lin : Bool} {cnt np mp' : Nat} {h' : HamtHeap}
     (hf : finishMapUpdate h mp lin cnt np = some (mp', h'))
@@ -2461,49 +2528,16 @@ theorem hamt_fbip_never_mutates_const_or_oldgen_maps
     {q : HPtr} {m0 : HamtMapObj} (hq : h.getMap q = some m0)
     (hnon : m0.region = .oldGen ∨ m0.region = .constFrozen ∨ m0.region = .mmapRo) :
     h'.getMap q = some m0 := by
-  unfold fbipMapPut at hupd
-  cases hm : h.getMap mp with
-  | none => simp only [hm] at hupd; cases hupd
-  | some m =>
-    simp only [hm] at hupd
-    cases hrt : m.root with
-    | none =>
-      simp only [hrt] at hupd
-      exact finishMapUpdate_preserves_non_nursery_map hupd hq hnon
-    | some np =>
-      simp only [hrt] at hupd
-      cases hnd : h.getNode np with
-      | none => simp only [hnd] at hupd; cases hupd
-      | some nd =>
-        simp only [hnd] at hupd
-        cases hsl : slotLookup nd.slots k with
-        | none =>
-          simp only [hsl] at hupd
-          exact finishMapUpdate_preserves_non_nursery_map hupd hq hnon
-        | some lp =>
-          simp only [hsl] at hupd
-          cases hlf : h.getLeaf lp with
-          | none => simp only [hlf] at hupd; cases hupd
-          | some lf =>
-            simp only [hlf] at hupd
-            cases hsame : (lf.val == v)
-            · simp only [hsame, Bool.false_eq_true, ↓reduceIte] at hupd
-              cases hfl : (lin && nurseryCheck lf.region)
-              · simp only [hfl, Bool.false_eq_true, ↓reduceIte] at hupd
-                cases hnr : finishNodeReplace (h.allocLeaf k v).2 np lin k (h.allocLeaf k v).1 with
-                | none => simp only [hnr] at hupd; cases hupd
-                | some pair =>
-                  rcases pair with ⟨np', h2⟩
-                  simp only [hnr] at hupd
-                  have hml := finishNodeReplace_preserves_maps_leaves hnr
-                  have hq2 : h2.getMap q = some m0 := by rw [hml.1 q]; exact hq
-                  cases heq : (np' == np)
-                  · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hupd
-                    exact finishMapUpdate_preserves_non_nursery_map hupd hq2 hnon
-                  · simp only [heq, ↓reduceIte] at hupd; cases hupd; exact hq2
-              · simp only [hfl, ↓reduceIte] at hupd; cases hupd
-                rw [mutateLeaf_getMap hlf, hq]
-            · simp only [hsame, ↓reduceIte] at hupd; cases hupd; exact hq
+  refine fbipMapPut_cases (P := fun _ h2 => h2.getMap q = some m0) hupd ?_ ?_ ?_ ?_ ?_ ?_
+  . intro _ _ _ hf; exact finishMapUpdate_preserves_non_nursery_map hf hq hnon
+  . intro _ _ _ _ _ _ _ hf; exact finishMapUpdate_preserves_non_nursery_map hf hq hnon
+  . intros; exact hq
+  . intro _ _ _ _ _ _ _ _ _ hlf _; rw [mutateLeaf_getMap hlf, hq]
+  . intro _ _ _ _ _ _ _ _ _ _ _ _ hnr; rw [(finishNodeReplace_preserves_maps_leaves hnr).1 q]; exact hq
+  . intro _ _ _ _ _ _ _ _ _ _ _ _ _ hnr _ hf
+    exact finishMapUpdate_preserves_non_nursery_map hf
+      (by rw [(finishNodeReplace_preserves_maps_leaves hnr).1 q]; exact hq) hnon
+
 
 /-- Theorem 7.2: `fbipMapPut` NEVER mutates any `.oldGen`, `.constFrozen`, or `.mmapRo`
     `HNODE` (preventing old-gen -> nursery spine writes without remembered-set entries). -/
@@ -2514,51 +2548,19 @@ theorem hamt_fbip_never_mutates_const_or_oldgen_nodes
     (hnon : nd0.region = .oldGen ∨ nd0.region = .constFrozen ∨ nd0.region = .mmapRo) :
     h'.getNode q = some nd0 := by
   have hlt := getNode_lt hq
-  unfold fbipMapPut at hupd
-  cases hm : h.getMap mp with
-  | none => simp only [hm] at hupd; cases hupd
-  | some m =>
-    simp only [hm] at hupd
-    cases hrt : m.root with
-    | none =>
-      simp only [hrt] at hupd
-      have hpn := (finishMapUpdate_preserves_nodes_leaves hupd).1 q
-      rw [hpn, allocNode_getNode_old (h := (h.allocLeaf k v).2) hlt, allocLeaf_getNode, hq]
-    | some np =>
-      simp only [hrt] at hupd
-      cases hnd : h.getNode np with
-      | none => simp only [hnd] at hupd; cases hupd
-      | some nd =>
-        simp only [hnd] at hupd
-        cases hsl : slotLookup nd.slots k with
-        | none =>
-          simp only [hsl] at hupd
-          have hpn := (finishMapUpdate_preserves_nodes_leaves hupd).1 q
-          rw [hpn, allocNode_getNode_old (h := (h.allocLeaf k v).2) hlt, allocLeaf_getNode, hq]
-        | some lp =>
-          simp only [hsl] at hupd
-          cases hlf : h.getLeaf lp with
-          | none => simp only [hlf] at hupd; cases hupd
-          | some lf =>
-            simp only [hlf] at hupd
-            cases hsame : (lf.val == v)
-            · simp only [hsame, Bool.false_eq_true, ↓reduceIte] at hupd
-              cases hfl : (lin && nurseryCheck lf.region)
-              · simp only [hfl, Bool.false_eq_true, ↓reduceIte] at hupd
-                cases hnr : finishNodeReplace (h.allocLeaf k v).2 np lin k (h.allocLeaf k v).1 with
-                | none => simp only [hnr] at hupd; cases hupd
-                | some pair =>
-                  rcases pair with ⟨np', h2⟩
-                  simp only [hnr] at hupd
-                  have hq2 : h2.getNode q = some nd0 :=
-                    finishNodeReplace_preserves_non_nursery_node hnr hq hnon
-                  cases heq : (np' == np)
-                  · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hupd
-                    rw [(finishMapUpdate_preserves_nodes_leaves hupd).1 q, hq2]
-                  · simp only [heq, ↓reduceIte] at hupd; cases hupd; exact hq2
-              · simp only [hfl, ↓reduceIte] at hupd; cases hupd
-                rw [mutateLeaf_getNode hlf, hq]
-            · simp only [hsame, ↓reduceIte] at hupd; cases hupd; exact hq
+  refine fbipMapPut_cases (P := fun _ h2 => h2.getNode q = some nd0) hupd ?_ ?_ ?_ ?_ ?_ ?_
+  . intro _ _ _ hf
+    rw [(finishMapUpdate_preserves_nodes_leaves hf).1 q, allocNode_getNode_old (h := (h.allocLeaf k v).2) hlt,
+      allocLeaf_getNode, hq]
+  . intro _ _ _ _ _ _ _ hf
+    rw [(finishMapUpdate_preserves_nodes_leaves hf).1 q, allocNode_getNode_old (h := (h.allocLeaf k v).2) hlt,
+      allocLeaf_getNode, hq]
+  . intros; exact hq
+  . intro _ _ _ _ _ _ _ _ _ hlf _; rw [mutateLeaf_getNode hlf, hq]
+  . intro _ _ _ _ _ _ _ _ _ _ _ _ hnr; exact finishNodeReplace_preserves_non_nursery_node hnr hq hnon
+  . intro _ _ _ _ _ _ _ _ _ _ _ _ _ hnr _ hf
+    rw [(finishMapUpdate_preserves_nodes_leaves hf).1 q, finishNodeReplace_preserves_non_nursery_node hnr hq hnon]
+
 
 /-- Theorem 7.3: `fbipMapPut` NEVER mutates any `.oldGen`, `.constFrozen`, or `.mmapRo`
     leaf `(k . v)` cons cell. -/
@@ -2569,53 +2571,24 @@ theorem hamt_fbip_never_mutates_const_or_oldgen_leaves
     (hnon : lf0.region = .oldGen ∨ lf0.region = .constFrozen ∨ lf0.region = .mmapRo) :
     h'.getLeaf q = some lf0 := by
   have hlt := getLeaf_lt hq
-  unfold fbipMapPut at hupd
-  cases hm : h.getMap mp with
-  | none => simp only [hm] at hupd; cases hupd
-  | some m =>
-    simp only [hm] at hupd
-    cases hrt : m.root with
-    | none =>
-      simp only [hrt] at hupd
-      rw [(finishMapUpdate_preserves_nodes_leaves hupd).2 q, allocNode_getLeaf, allocLeaf_getLeaf_old hlt, hq]
-    | some np =>
-      simp only [hrt] at hupd
-      cases hnd : h.getNode np with
-      | none => simp only [hnd] at hupd; cases hupd
-      | some nd =>
-        simp only [hnd] at hupd
-        cases hsl : slotLookup nd.slots k with
-        | none =>
-          simp only [hsl] at hupd
-          rw [(finishMapUpdate_preserves_nodes_leaves hupd).2 q, allocNode_getLeaf, allocLeaf_getLeaf_old hlt, hq]
-        | some lp =>
-          simp only [hsl] at hupd
-          cases hlf : h.getLeaf lp with
-          | none => simp only [hlf] at hupd; cases hupd
-          | some lf =>
-            simp only [hlf] at hupd
-            cases hsame : (lf.val == v)
-            · simp only [hsame, Bool.false_eq_true, ↓reduceIte] at hupd
-              cases hfl : (lin && nurseryCheck lf.region)
-              · simp only [hfl, Bool.false_eq_true, ↓reduceIte] at hupd
-                cases hnr : finishNodeReplace (h.allocLeaf k v).2 np lin k (h.allocLeaf k v).1 with
-                | none => simp only [hnr] at hupd; cases hupd
-                | some pair =>
-                  rcases pair with ⟨np', h2⟩
-                  simp only [hnr] at hupd
-                  have hq2 : h2.getLeaf q = some lf0 := by
-                    rw [(finishNodeReplace_preserves_maps_leaves hnr).2.1 q, allocLeaf_getLeaf_old hlt, hq]
-                  cases heq : (np' == np)
-                  · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hupd
-                    rw [(finishMapUpdate_preserves_nodes_leaves hupd).2 q, hq2]
-                  · simp only [heq, ↓reduceIte] at hupd; cases hupd; exact hq2
-              · simp only [hfl, ↓reduceIte] at hupd; cases hupd
-                have hreg : lf.region = .nursery := by
-                  cases lin <;> cases hlf_r : lf.region <;> simp_all [nurseryCheck]
-                have hne : q ≠ lp := by
-                  intro heq; subst heq; rw [hlf] at hq; cases hq; simp [hreg] at hnon
-                rw [mutateLeaf_getLeaf_ne hne, hq]
-            · simp only [hsame, ↓reduceIte] at hupd; cases hupd; exact hq
+  refine fbipMapPut_cases (P := fun _ h2 => h2.getLeaf q = some lf0) hupd ?_ ?_ ?_ ?_ ?_ ?_
+  . intro _ _ _ hf
+    rw [(finishMapUpdate_preserves_nodes_leaves hf).2 q, allocNode_getLeaf, allocLeaf_getLeaf_old hlt, hq]
+  . intro _ _ _ _ _ _ _ hf
+    rw [(finishMapUpdate_preserves_nodes_leaves hf).2 q, allocNode_getLeaf, allocLeaf_getLeaf_old hlt, hq]
+  . intros; exact hq
+  . intro _ _ _ lp lf _ _ _ _ hlf hfl
+    have hreg : lf.region = .nursery := by
+      cases lin <;> cases hlf_r : lf.region <;> simp_all [nurseryCheck]
+    have hne : Not (q = lp) := by
+      intro heq; subst heq; rw [hlf] at hq; cases hq; simp [hreg] at hnon
+    rw [mutateLeaf_getLeaf_ne hne, hq]
+  . intro _ _ _ _ _ _ _ _ _ _ _ _ hnr
+    rw [(finishNodeReplace_preserves_maps_leaves hnr).2.1 q, allocLeaf_getLeaf_old hlt, hq]
+  . intro _ _ _ _ _ _ _ _ _ _ _ _ _ hnr _ hf
+    rw [(finishMapUpdate_preserves_nodes_leaves hf).2 q, (finishNodeReplace_preserves_maps_leaves hnr).2.1 q,
+      allocLeaf_getLeaf_old hlt, hq]
+
 
 /-- Theorem 7.4: Inserting into `.constFrozen` `rt_val_empty_map` ALWAYS allocates a fresh
     `MAP` wrapper (`mp' ≠ mp`) in `.nursery` and leaves `rt_val_empty_map` untouched. -/
@@ -2653,67 +2626,38 @@ theorem hamt_fbip_get_self
     {h : HamtHeap} {mp : HPtr} {lin : Bool} {k v : Nat} {mp' : HPtr} {h' : HamtHeap}
     (hupd : fbipMapPut h mp lin k v = some (mp', h')) :
     hamtGet h' mp' k = some v := by
-  unfold fbipMapPut at hupd
-  cases hm : h.getMap mp with
-  | none => simp only [hm] at hupd; cases hupd
-  | some m =>
-    simp only [hm] at hupd
-    cases hrt : m.root with
-    | none =>
-      simp only [hrt] at hupd
-      have hm2 : ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).2.getMap mp = some m := hm
-      rcases finishMapUpdate_getMap_self hm2 lin (m.count + 1) ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).1
-        with ⟨mp1, h1, hf, m1, hm1, _, hrt1⟩
-      rw [hf] at hupd; cases hupd
-      have hpn := finishMapUpdate_preserves_nodes_leaves hf
-      simp only [hamtGet, hm1, hrt1, hpn.1, allocNode_getNode_self, slotLookup, beq_self_eq_true, ↓reduceIte, hpn.2, allocNode_getLeaf, allocLeaf_getLeaf_self]
-    | some np =>
-      simp only [hrt] at hupd
-      cases hnd : h.getNode np with
-      | none => simp only [hnd] at hupd; cases hupd
-      | some nd =>
-        simp only [hnd] at hupd
-        cases hsl : slotLookup nd.slots k with
-        | none =>
-          simp only [hsl] at hupd
-          have hm2 : ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).2.getMap mp = some m := hm
-          rcases finishMapUpdate_getMap_self hm2 lin (m.count + 1)
-              ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).1
-            with ⟨mp1, h1, hf, m1, hm1, _, hrt1⟩
-          rw [hf] at hupd; cases hupd
-          have hpn := finishMapUpdate_preserves_nodes_leaves hf
-          simp only [hamtGet, hm1, hrt1, hpn.1, allocNode_getNode_self, slotInsert, slotLookup, beq_self_eq_true, ↓reduceIte, hpn.2, allocNode_getLeaf, allocLeaf_getLeaf_self]
-        | some lp =>
-          simp only [hsl] at hupd
-          cases hlf : h.getLeaf lp with
-          | none => simp only [hlf] at hupd; cases hupd
-          | some lf =>
-            simp only [hlf] at hupd
-            cases hsame : (lf.val == v)
-            · simp only [hsame, Bool.false_eq_true, ↓reduceIte] at hupd
-              cases hfl : (lin && nurseryCheck lf.region)
-              · simp only [hfl, Bool.false_eq_true, ↓reduceIte] at hupd
-                have hnd1 : (h.allocLeaf k v).2.getNode np = some nd := hnd
-                rcases finishNodeReplace_getNode_self hnd1 lin k (h.allocLeaf k v).1
-                  with ⟨np1, h2, hnr, nd1, hnd2, hsl2⟩
-                simp only [hnr] at hupd
-                have hml := finishNodeReplace_preserves_maps_leaves hnr
-                cases heq : (np1 == np)
-                · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hupd
-                  have hm2 : h2.getMap mp = some m := by rw [hml.1 mp]; exact hm
-                  rcases finishMapUpdate_getMap_self hm2 lin m.count np1 with ⟨mp1, h3, hf, m1, hm1, _, hrt1⟩
-                  rw [hf] at hupd; cases hupd
-                  have hpn := finishMapUpdate_preserves_nodes_leaves hf
-                  simp only [hamtGet, hm1, hrt1, hpn.1, hnd2, hsl2, slotLookup_replace_self hsl, hpn.2, hml.2.1, allocLeaf_getLeaf_self]
-                · simp only [heq, ↓reduceIte] at hupd; cases hupd
-                  have hnp : np1 = np := beq_iff_eq.mp heq
-                  subst hnp
-                  simp only [hamtGet, hml.1 mp, allocLeaf_getMap, hm, hrt, hnd2, hsl2, slotLookup_replace_self hsl, hml.2.1, allocLeaf_getLeaf_self]
-              · simp only [hfl, ↓reduceIte] at hupd; cases hupd
-                simp only [hamtGet, mutateLeaf_getMap hlf, hm, hrt, mutateLeaf_getNode hlf, hnd, hsl, mutateLeaf_getLeaf_self hlf]
-            · simp only [hsame, ↓reduceIte] at hupd; cases hupd
-              have hv : lf.val = v := beq_iff_eq.mp hsame
-              simp only [hamtGet, hm, hrt, hnd, hsl, hlf, hv]
+  refine fbipMapPut_cases (P := fun mp2 h2 => hamtGet h2 mp2 k = some v) hupd ?_ ?_ ?_ ?_ ?_ ?_
+  . intro m hm _ hf
+    have hm1 := finishMapUpdate_self' hf hm
+    cases hm1; rename_i m1 hm1
+    have hpn := finishMapUpdate_preserves_nodes_leaves hf
+    simp only [hamtGet, hm1.1, hm1.2.2, hpn.1, allocNode_getNode_self, slotLookup, beq_self_eq_true, reduceIte,
+      hpn.2, allocNode_getLeaf, allocLeaf_getLeaf_self]
+  . intro m _ _ hm _ _ _ hf
+    have hm1 := finishMapUpdate_self' hf hm
+    cases hm1; rename_i m1 hm1
+    have hpn := finishMapUpdate_preserves_nodes_leaves hf
+    simp only [hamtGet, hm1.1, hm1.2.2, hpn.1, allocNode_getNode_self, slotInsert, slotLookup, beq_self_eq_true,
+      reduceIte, hpn.2, allocNode_getLeaf, allocLeaf_getLeaf_self]
+  . intro _ _ _ _ _ hm hrt hnd hsl hlf hv; simp only [hamtGet, hm, hrt, hnd, hsl, hlf, hv]
+  . intro _ _ _ _ _ hm hrt hnd hsl hlf _
+    simp only [hamtGet, mutateLeaf_getMap hlf, hm, hrt, mutateLeaf_getNode hlf, hnd, hsl, mutateLeaf_getLeaf_self hlf]
+  . intro _ _ _ _ _ _ hm hrt hnd hsl _ _ hnr
+    have hn := finishNodeReplace_self' hnr hnd
+    cases hn; rename_i nd1 hn
+    have hml := finishNodeReplace_preserves_maps_leaves hnr
+    simp only [hamtGet, hml.1 mp, allocLeaf_getMap, hm, hrt, hn.1, hn.2, slotLookup_replace_self hsl, hml.2.1,
+      allocLeaf_getLeaf_self]
+  . intro _ _ _ _ _ _ _ hm _ hnd hsl _ _ hnr _ hf
+    have hn := finishNodeReplace_self' hnr hnd
+    cases hn; rename_i nd1 hn
+    have hml := finishNodeReplace_preserves_maps_leaves hnr
+    have hm1 := finishMapUpdate_self' hf ((hml.1 mp).trans hm)
+    cases hm1; rename_i m1 hm1
+    have hpn := finishMapUpdate_preserves_nodes_leaves hf
+    simp only [hamtGet, hm1.1, hm1.2.2, hpn.1, hn.1, hn.2, slotLookup_replace_self hsl, hpn.2, hml.2.1,
+      allocLeaf_getLeaf_self]
+
 
 /-- Theorem 7.6: Exact post-update lookup for any other key (`k' ≠ k → get (fbipPut m k v) k' = get m k'`). -/
 theorem hamt_fbip_get_other
@@ -2725,82 +2669,69 @@ theorem hamt_fbip_get_other
       slotLookup nd.slots k' = some lp2 → lp2 ≠ lp1)
     (hupd : fbipMapPut h mp lin k v = some (mp', h')) :
     hamtGet h' mp' k' = hamtGet h mp k' := by
-  rcases hwf with ⟨mw, hmw, hwf_root⟩
-  unfold fbipMapPut at hupd
-  simp only [hmw] at hupd
-  cases hrt : mw.root with
-  | none =>
-    simp only [hrt] at hupd
-    have hm2 : ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).2.getMap mp = some mw := hmw
-    rcases finishMapUpdate_getMap_self hm2 lin (mw.count + 1)
-        ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).1
-      with ⟨mp1, h1, hf, m1, hm1, _, hrt1⟩
-    rw [hf] at hupd; cases hupd
+  cases hwf; rename_i mw hwf
+  have key : forall m np nd, h.getMap mp = some m -> m.root = some np -> h.getNode np = some nd ->
+      forall k lp, slotLookup nd.slots k = some lp -> exists lf, h.getLeaf lp = some lf := by
+    intro m np nd hm hrt hnd
+    have hmw : mw = m := Option.some.inj (hwf.1.symm.trans hm)
+    subst hmw
+    have hr := hwf.2 np hrt
+    cases hr; rename_i nd' hr
+    have hnd' : nd' = nd := Option.some.inj (hr.1.symm.trans hnd)
+    subst hnd'
+    exact hr.2
+  have hkf : (k == k') = false := beq_false_of_ne (Ne.symm hne)
+  refine fbipMapPut_cases (P := fun mp2 h2 => hamtGet h2 mp2 k' = hamtGet h mp k') hupd ?_ ?_ ?_ ?_ ?_ ?_
+  . intro m hm hrt hf
+    have hm1 := finishMapUpdate_self' hf hm
+    cases hm1; rename_i m1 hm1
     have hpn := finishMapUpdate_preserves_nodes_leaves hf
-    have hkf : (k == k') = false := beq_false_of_ne (Ne.symm hne)
-    simp only [hamtGet, hmw, hrt, hm1, hrt1, hpn.1, allocNode_getNode_self, slotLookup, hkf, Bool.false_eq_true, ↓reduceIte]
-  | some np =>
-    simp only [hrt] at hupd
-    rcases hwf_root np hrt with ⟨nd, hnd, hwf_slots⟩
-    simp only [hnd] at hupd
-    cases hsl : slotLookup nd.slots k with
-    | none =>
-      simp only [hsl] at hupd
-      have hm2 : ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).2.getMap mp = some mw := hmw
-      rcases finishMapUpdate_getMap_self hm2 lin (mw.count + 1)
-          ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).1
-        with ⟨mp1, h1, hf, m1, hm1, _, hrt1⟩
-      rw [hf] at hupd; cases hupd
-      have hpn := finishMapUpdate_preserves_nodes_leaves hf
-      have hkf : (k == k') = false := beq_false_of_ne (Ne.symm hne)
-      simp only [hamtGet, hmw, hrt, hnd, hm1, hrt1, hpn.1, allocNode_getNode_self, slotInsert, slotLookup, hkf, Bool.false_eq_true, ↓reduceIte]
-      cases hsl' : slotLookup nd.slots k' with
-      | none => rfl
-      | some lp' =>
-        rcases hwf_slots k' lp' hsl' with ⟨lf', hlf'⟩
-        simp only [hpn.2, allocNode_getLeaf, allocLeaf_getLeaf_old (getLeaf_lt hlf'), hlf']
-    | some lp =>
-      simp only [hsl] at hupd
-      rcases hwf_slots k lp hsl with ⟨lf, hlf⟩
-      simp only [hlf] at hupd
-      cases hsame : (lf.val == v)
-      · simp only [hsame, Bool.false_eq_true, ↓reduceIte] at hupd
-        cases hfl : (lin && nurseryCheck lf.region)
-        · simp only [hfl, Bool.false_eq_true, ↓reduceIte] at hupd
-          have hnd1 : (h.allocLeaf k v).2.getNode np = some nd := hnd
-          rcases finishNodeReplace_getNode_self hnd1 lin k (h.allocLeaf k v).1
-            with ⟨np1, h2, hnr, nd1, hnd2, hsl2⟩
-          simp only [hnr] at hupd
-          have hml := finishNodeReplace_preserves_maps_leaves hnr
-          cases heq : (np1 == np)
-          · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hupd
-            have hm2 : h2.getMap mp = some mw := by rw [hml.1 mp]; exact hmw
-            rcases finishMapUpdate_getMap_self hm2 lin mw.count np1 with ⟨mp1, h3, hf, m1, hm1, _, hrt1⟩
-            rw [hf] at hupd; cases hupd
-            have hpn := finishMapUpdate_preserves_nodes_leaves hf
-            simp only [hamtGet, hmw, hrt, hnd, hm1, hrt1, hpn.1, hnd2, hsl2, slotLookup_replace_ne hne]
-            cases hsl' : slotLookup nd.slots k' with
-            | none => rfl
-            | some lp' =>
-              rcases hwf_slots k' lp' hsl' with ⟨lf', hlf'⟩
-              simp only [hpn.2, hml.2.1, allocLeaf_getLeaf_old (getLeaf_lt hlf'), hlf']
-          · simp only [heq, ↓reduceIte] at hupd; cases hupd
-            have hnp : np1 = np := beq_iff_eq.mp heq
-            subst hnp
-            simp only [hamtGet, hml.1 mp, allocLeaf_getMap, hmw, hrt, hnd, hnd2, hsl2, slotLookup_replace_ne hne]
-            cases hsl' : slotLookup nd.slots k' with
-            | none => rfl
-            | some lp' =>
-              rcases hwf_slots k' lp' hsl' with ⟨lf', hlf'⟩
-              simp only [hml.2.1, allocLeaf_getLeaf_old (getLeaf_lt hlf'), hlf']
-        · simp only [hfl, ↓reduceIte] at hupd; cases hupd
-          simp only [hamtGet, mutateLeaf_getMap hlf, hmw, hrt, mutateLeaf_getNode hlf, hnd]
-          cases hsl' : slotLookup nd.slots k' with
-          | none => rfl
-          | some lp' =>
-            have hne_lp : lp' ≠ lp := hnodup mw np nd lp lp' hmw hrt hnd hsl hsl'
-            simp only [mutateLeaf_getLeaf_ne hne_lp]
-      · simp only [hsame, ↓reduceIte] at hupd; cases hupd; rfl
+    simp only [hamtGet, hm, hrt, hm1.1, hm1.2.2, hpn.1, allocNode_getNode_self, slotLookup, hkf, Bool.false_eq_true,
+      reduceIte]
+  . intro m np nd hm hrt hnd _ hf
+    have hm1 := finishMapUpdate_self' hf hm
+    cases hm1; rename_i m1 hm1
+    have hpn := finishMapUpdate_preserves_nodes_leaves hf
+    simp only [hamtGet, hm, hrt, hnd, hm1.1, hm1.2.2, hpn.1, allocNode_getNode_self, slotInsert, slotLookup, hkf,
+      Bool.false_eq_true, reduceIte]
+    cases hsl' : slotLookup nd.slots k' with
+    | none => rfl
+    | some lp' =>
+      have hlf' := key m np nd hm hrt hnd k' lp' hsl'
+      cases hlf'; rename_i lf' hlf'
+      simp only [hpn.2, allocNode_getLeaf, allocLeaf_getLeaf_old (getLeaf_lt hlf'), hlf']
+  . intros; rfl
+  . intro m np nd lp _ hm hrt hnd hsl hlf _
+    simp only [hamtGet, mutateLeaf_getMap hlf, hm, hrt, mutateLeaf_getNode hlf, hnd]
+    cases hsl' : slotLookup nd.slots k' with
+    | none => rfl
+    | some lp' => simp only [mutateLeaf_getLeaf_ne (hnodup m np nd lp lp' hm hrt hnd hsl hsl')]
+  . intro m np nd _ _ _ hm hrt hnd _ _ _ hnr
+    have hn := finishNodeReplace_self' hnr hnd
+    cases hn; rename_i nd1 hn
+    have hml := finishNodeReplace_preserves_maps_leaves hnr
+    simp only [hamtGet, hml.1 mp, allocLeaf_getMap, hm, hrt, hnd, hn.1, hn.2, slotLookup_replace_ne hne]
+    cases hsl' : slotLookup nd.slots k' with
+    | none => rfl
+    | some lp' =>
+      have hlf' := key m np nd hm hrt hnd k' lp' hsl'
+      cases hlf'; rename_i lf' hlf'
+      simp only [hml.2.1, allocLeaf_getLeaf_old (getLeaf_lt hlf'), hlf']
+  . intro m np nd _ _ _ _ hm hrt hnd _ _ _ hnr _ hf
+    have hn := finishNodeReplace_self' hnr hnd
+    cases hn; rename_i nd1 hn
+    have hml := finishNodeReplace_preserves_maps_leaves hnr
+    have hm1 := finishMapUpdate_self' hf ((hml.1 mp).trans hm)
+    cases hm1; rename_i m1 hm1
+    have hpn := finishMapUpdate_preserves_nodes_leaves hf
+    simp only [hamtGet, hm, hrt, hnd, hm1.1, hm1.2.2, hpn.1, hn.1, hn.2, slotLookup_replace_ne hne]
+    cases hsl' : slotLookup nd.slots k' with
+    | none => rfl
+    | some lp' =>
+      have hlf' := key m np nd hm hrt hnd k' lp' hsl'
+      cases hlf'; rename_i lf' hlf'
+      simp only [hpn.2, hml.2.1, allocLeaf_getLeaf_old (getLeaf_lt hlf'), hlf']
+
 
 /-- Theorem 7.7: Exact `MAP.count` accounting (`count + 1` on fresh insert, `count` on overwrite/noop). -/
 theorem hamt_fbip_count_accounting
@@ -2809,107 +2740,66 @@ theorem hamt_fbip_count_accounting
     (hupd : fbipMapPut h mp lin k v = some (mp', h')) :
     ∃ m', h'.getMap mp' = some m' ∧
       m'.count = if (hamtGet h mp k).isNone then m.count + 1 else m.count := by
-  unfold fbipMapPut at hupd
-  simp only [hm] at hupd
-  cases hrt : m.root with
-  | none =>
-    simp only [hrt] at hupd
-    have hm2 : ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).2.getMap mp = some m := hm
-    rcases finishMapUpdate_getMap_self hm2 lin (m.count + 1)
-        ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).1
-      with ⟨mp1, h1, hf, m1, hm1, hc1, _⟩
-    rw [hf] at hupd; cases hupd
-    refine ⟨m1, hm1, ?_⟩
-    simp [hc1, hamtGet, hm, hrt]
-  | some np =>
-    simp only [hrt] at hupd
-    cases hnd : h.getNode np with
-    | none => simp only [hnd] at hupd; cases hupd
-    | some nd =>
-      simp only [hnd] at hupd
-      cases hsl : slotLookup nd.slots k with
-      | none =>
-        simp only [hsl] at hupd
-        have hm2 : ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).2.getMap mp = some m := hm
-        rcases finishMapUpdate_getMap_self hm2 lin (m.count + 1)
-            ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).1
-          with ⟨mp1, h1, hf, m1, hm1, hc1, _⟩
-        rw [hf] at hupd; cases hupd
-        refine ⟨m1, hm1, ?_⟩
-        simp [hc1, hamtGet, hm, hrt, hnd, hsl]
-      | some lp =>
-        simp only [hsl] at hupd
-        cases hlf : h.getLeaf lp with
-        | none => simp only [hlf] at hupd; cases hupd
-        | some lf =>
-          simp only [hlf] at hupd
-          have hget : hamtGet h mp k = some lf.val := by simp [hamtGet, hm, hrt, hnd, hsl, hlf]
-          cases hsame : (lf.val == v)
-          · simp only [hsame, Bool.false_eq_true, ↓reduceIte] at hupd
-            cases hfl : (lin && nurseryCheck lf.region)
-            · simp only [hfl, Bool.false_eq_true, ↓reduceIte] at hupd
-              have hnd1 : (h.allocLeaf k v).2.getNode np = some nd := hnd
-              rcases finishNodeReplace_getNode_self hnd1 lin k (h.allocLeaf k v).1
-                with ⟨np1, h2, hnr, _, _, _⟩
-              simp only [hnr] at hupd
-              have hml := finishNodeReplace_preserves_maps_leaves hnr
-              have hm2 : h2.getMap mp = some m := by rw [hml.1 mp]; exact hm
-              cases heq : (np1 == np)
-              · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hupd
-                rcases finishMapUpdate_getMap_self hm2 lin m.count np1 with ⟨mp1, h3, hf, m1, hm1, hc1, _⟩
-                rw [hf] at hupd; cases hupd
-                exact ⟨m1, hm1, by simp [hc1, hget]⟩
-              · simp only [heq, ↓reduceIte] at hupd; cases hupd
-                exact ⟨m, hm2, by simp [hget]⟩
-            · simp only [hfl, ↓reduceIte] at hupd; cases hupd
-              exact ⟨m, (mutateLeaf_getMap hlf v mp).trans hm, by simp [hget]⟩
-          · simp only [hsame, ↓reduceIte] at hupd; cases hupd
-            exact ⟨m, hm, by simp [hget]⟩
+  refine fbipMapPut_cases (P := fun mp2 h2 => exists m', h2.getMap mp2 = some m' /\
+    m'.count = if (hamtGet h mp k).isNone then m.count + 1 else m.count) hupd ?_ ?_ ?_ ?_ ?_ ?_
+  . intro m0 hm0 hrt hf
+    have hmm : m0 = m := Option.some.inj (hm0.symm.trans hm)
+    subst hmm
+    have hm1 := finishMapUpdate_self' hf hm0
+    cases hm1; rename_i m1 hm1
+    exact .intro m1 (And.intro hm1.1 (by simp [hm1.2.1, hamtGet, hm0, hrt]))
+  . intro m0 _ _ hm0 hrt hnd hsl hf
+    have hmm : m0 = m := Option.some.inj (hm0.symm.trans hm)
+    subst hmm
+    have hm1 := finishMapUpdate_self' hf hm0
+    cases hm1; rename_i m1 hm1
+    exact .intro m1 (And.intro hm1.1 (by simp [hm1.2.1, hamtGet, hm0, hrt, hnd, hsl]))
+  all_goals intro m0 np nd lp lf
+  all_goals intros
+  all_goals have hmm : m0 = m := Option.some.inj ((by assumption : h.getMap mp = some m0).symm.trans hm)
+  all_goals subst hmm
+  all_goals have hget : hamtGet h mp k = some lf.val := by simp [hamtGet, *]
+  . exact .intro m0 (And.intro hm (by simp [hget]))
+  . exact .intro m0 (And.intro ((mutateLeaf_getMap (by assumption) v mp).trans hm) (by simp [hget]))
+  . rename_i hnr
+    exact .intro m0 (And.intro (((finishNodeReplace_preserves_maps_leaves hnr).1 mp).trans hm) (by simp [hget]))
+  . rename_i hnr _ hf
+    have hm1 := finishMapUpdate_self' hf (((finishNodeReplace_preserves_maps_leaves hnr).1 mp).trans hm)
+    cases hm1; rename_i m1 hm1
+    exact .intro m1 (And.intro hm1.1 (by simp [hm1.2.1, hget]))
+
 
 private theorem fbipMapPut_some_of_wf
     {h : HamtHeap} {mp : HPtr} (hwf : MapWf h mp) (lin : Bool) (k v : Nat) :
     ∃ mp' h', fbipMapPut h mp lin k v = some (mp', h') := by
-  rcases hwf with ⟨m, hm, hwf_root⟩
+  cases hwf; rename_i m hwf
+  have fin : forall {H : HamtHeap} {cnt np : Nat}, H.getMap mp = some m ->
+      exists mp' h', finishMapUpdate H mp lin cnt np = some (mp', h') := fun {_} {cnt} {np} hm' => by
+    have he := finishMapUpdate_getMap_self hm' lin cnt np
+    cases he; rename_i a he; cases he; rename_i b he
+    exact .intro a (.intro b he.1)
   unfold fbipMapPut
-  simp only [hm]
+  simp only [hwf.1]
   cases hrt : m.root with
-  | none =>
-    simp only []
-    have hm2 : ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).2.getMap mp = some m := hm
-    rcases finishMapUpdate_getMap_self hm2 lin (m.count + 1)
-        ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).1
-      with ⟨mp1, h1, hf, _⟩
-    exact ⟨mp1, h1, hf⟩
+  | none => exact fin hwf.1
   | some np =>
-    rcases hwf_root np hrt with ⟨nd, hnd, hwf_slots⟩
-    simp only [hnd]
+    have hr := hwf.2 np hrt
+    cases hr; rename_i nd hr
+    simp only [hr.1]
     cases hsl : slotLookup nd.slots k with
-    | none =>
-      have hm2 : ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).2.getMap mp = some m := hm
-      rcases finishMapUpdate_getMap_self hm2 lin (m.count + 1)
-          ((h.allocLeaf k v).2.allocNode (slotInsert nd.slots k (h.allocLeaf k v).1)).1
-        with ⟨mp1, h1, hf, _⟩
-      exact ⟨mp1, h1, hf⟩
+    | none => exact fin hwf.1
     | some lp =>
-      rcases hwf_slots k lp hsl with ⟨lf, hlf⟩
+      have hl := hr.2 k lp hsl
+      cases hl; rename_i lf hlf
       simp only [hlf]
-      cases hsame : (lf.val == v)
-      · simp only [Bool.false_eq_true, ↓reduceIte]
-        cases hfl : (lin && nurseryCheck lf.region)
-        · simp only [Bool.false_eq_true, ↓reduceIte]
-          have hnd1 : (h.allocLeaf k v).2.getNode np = some nd := hnd
-          rcases finishNodeReplace_getNode_self hnd1 lin k (h.allocLeaf k v).1
-            with ⟨np1, h2, hnr, _⟩
-          simp only [hnr]
-          have hml := finishNodeReplace_preserves_maps_leaves hnr
-          cases heq : (np1 == np)
-          · simp only [Bool.false_eq_true, ↓reduceIte]
-            have hm2 : h2.getMap mp = some m := by rw [hml.1 mp]; exact hm
-            rcases finishMapUpdate_getMap_self hm2 lin m.count np1 with ⟨mp1, h3, hf, _⟩
-            exact ⟨mp1, h3, hf⟩
-          · exact ⟨mp, h2, rfl⟩
-        · exact ⟨mp, h.mutateLeaf lp v, rfl⟩
-      · exact ⟨mp, h, rfl⟩
+      split; . exact .intro _ (.intro _ rfl)
+      split; . exact .intro _ (.intro _ rfl)
+      have hg := finishNodeReplace_getNode_self (h := (h.allocLeaf k v).2) hr.1 lin k (h.allocLeaf k v).1
+      cases hg; rename_i np1 hg; cases hg; rename_i h2 hg
+      simp only [hg.1]
+      split; . exact .intro _ (.intro _ rfl)
+      exact fin ((finishNodeReplace_preserves_maps_leaves hg.1).1 mp |>.trans hwf.1)
+
 
 /-- Theorem 7.8: Full observational equivalence between `fbipMapPut` and pure copy-on-write
     `persistentMapPut` across ALL regions (`.nursery`, `.oldGen`, `.constFrozen`, `.mmapRo`):
@@ -2954,121 +2844,79 @@ theorem hamt_fbip_frame_isolation
     (hupd : fbipMapPut h mp lin k v = some (mp', h')) :
     h'.getMap other = h.getMap other ∧
     (∀ k', hamtGet h' other k' = hamtGet h other k') := by
-  rcases hwf_o with ⟨mo, hmo, hwf_o_root⟩
-  rcases hdisj with ⟨hne_mp, hdisj_inner⟩
+  cases hwf_o; rename_i mo hwf_o
+  have hmo := hwf_o.1
   have hlto := getMap_lt hmo
-  unfold fbipMapPut at hupd
-  cases hm : h.getMap mp with
-  | none => simp only [hm] at hupd; cases hupd
-  | some m =>
-    simp only [hm] at hupd
-    cases hrt : m.root with
-    | none =>
-      simp only [hrt] at hupd
-      have hmap : h'.getMap other = h.getMap other :=
-        finishMapUpdate_preserves_ne_map hupd hne_mp hlto
-      have hpn := finishMapUpdate_preserves_nodes_leaves hupd
-      refine ⟨hmap, fun k' => ?_⟩
-      simp only [hamtGet, hmap, hmo]
-      cases hro : mo.root with
+  -- Any heap keeping `other`'s wrapper, root node and reachable leaves keeps every lookup through `other`.
+  have key : forall h2 : HamtHeap, h2.getMap other = h.getMap other ->
+      (forall nq, mo.root = some nq -> h2.getNode nq = h.getNode nq) ->
+      (forall nq nd k2 lp, mo.root = some nq -> h.getNode nq = some nd -> slotLookup nd.slots k2 = some lp ->
+        h2.getLeaf lp = h.getLeaf lp) ->
+      h2.getMap other = h.getMap other /\ forall k2, hamtGet h2 other k2 = hamtGet h other k2 := by
+    intro h2 hmap hnode hleaf
+    refine And.intro hmap fun k2 => ?_
+    simp only [hamtGet, hmap, hmo]
+    cases hro : mo.root with
+    | none => rfl
+    | some nqo =>
+      dsimp only; rw [hnode nqo hro]
+      cases hndo : h.getNode nqo with
       | none => rfl
-      | some nqo =>
-        rcases hwf_o_root nqo hro with ⟨ndo, hndo, hwf_os⟩
-        simp only [hpn.1 nqo, allocNode_getNode_old (h := (h.allocLeaf k v).2) (getNode_lt hndo), allocLeaf_getNode, hndo]
-        cases hso : slotLookup ndo.slots k' with
+      | some ndo =>
+        simp only []
+        cases hso : slotLookup ndo.slots k2 with
         | none => rfl
-        | some lpo =>
-          rcases hwf_os k' lpo hso with ⟨lfo, hlfo⟩
-          simp only [hpn.2 lpo, allocNode_getLeaf, allocLeaf_getLeaf_old (getLeaf_lt hlfo), hlfo]
-    | some np =>
-      simp only [hrt] at hupd
-      cases hnd : h.getNode np with
-      | none => simp only [hnd] at hupd; cases hupd
-      | some nd =>
-        simp only [hnd] at hupd
-        cases hsl : slotLookup nd.slots k with
-        | none =>
-          simp only [hsl] at hupd
-          have hmap : h'.getMap other = h.getMap other :=
-            finishMapUpdate_preserves_ne_map hupd hne_mp hlto
-          have hpn := finishMapUpdate_preserves_nodes_leaves hupd
-          refine ⟨hmap, fun k' => ?_⟩
-          simp only [hamtGet, hmap, hmo]
-          cases hro : mo.root with
-          | none => rfl
-          | some nqo =>
-            rcases hwf_o_root nqo hro with ⟨ndo, hndo, hwf_os⟩
-            simp only [hpn.1 nqo, allocNode_getNode_old (h := (h.allocLeaf k v).2) (getNode_lt hndo), allocLeaf_getNode, hndo]
-            cases hso : slotLookup ndo.slots k' with
-            | none => rfl
-            | some lpo =>
-              rcases hwf_os k' lpo hso with ⟨lfo, hlfo⟩
-              simp only [hpn.2 lpo, allocNode_getLeaf, allocLeaf_getLeaf_old (getLeaf_lt hlfo), hlfo]
-        | some lp =>
-          simp only [hsl] at hupd
-          cases hlf : h.getLeaf lp with
-          | none => simp only [hlf] at hupd; cases hupd
-          | some lf =>
-            simp only [hlf] at hupd
-            cases hsame : (lf.val == v)
-            · simp only [hsame, Bool.false_eq_true, ↓reduceIte] at hupd
-              cases hfl : (lin && nurseryCheck lf.region)
-              · simp only [hfl, Bool.false_eq_true, ↓reduceIte] at hupd
-                cases hnr : finishNodeReplace (h.allocLeaf k v).2 np lin k (h.allocLeaf k v).1 with
-                | none => simp only [hnr] at hupd; cases hupd
-                | some pair =>
-                  rcases pair with ⟨np', h2⟩
-                  simp only [hnr] at hupd
-                  have hml := finishNodeReplace_preserves_maps_leaves hnr
-                  have hmap2 : h2.getMap other = h.getMap other := hml.1 other
-                  have hlen2 : other < h2.maps.length := by rw [hml.2.2]; exact hlto
-                  cases heq : (np' == np)
-                  · simp only [heq, Bool.false_eq_true, ↓reduceIte] at hupd
-                    have hmap3 : h'.getMap other = h.getMap other :=
-                      (finishMapUpdate_preserves_ne_map hupd hne_mp hlen2).trans hmap2
-                    have hpn := finishMapUpdate_preserves_nodes_leaves hupd
-                    refine ⟨hmap3, fun k' => ?_⟩
-                    simp only [hamtGet, hmap3, hmo]
-                    cases hro : mo.root with
-                    | none => rfl
-                    | some nqo =>
-                      rcases hwf_o_root nqo hro with ⟨ndo, hndo, hwf_os⟩
-                      have hne_nq : nqo ≠ np := (hdisj_inner m mo hm hmo np nqo hrt hro).1
-                      simp only [hpn.1 nqo, finishNodeReplace_preserves_ne_node hnr hne_nq (h := (h.allocLeaf k v).2) (getNode_lt hndo), allocLeaf_getNode, hndo]
-                      cases hso : slotLookup ndo.slots k' with
-                      | none => rfl
-                      | some lpo =>
-                        rcases hwf_os k' lpo hso with ⟨lfo, hlfo⟩
-                        simp only [hpn.2 lpo, hml.2.1 lpo, allocLeaf_getLeaf_old (getLeaf_lt hlfo), hlfo]
-                  · simp only [heq, ↓reduceIte] at hupd; cases hupd
-                    refine ⟨hmap2, fun k' => ?_⟩
-                    simp only [hamtGet, hmap2, hmo]
-                    cases hro : mo.root with
-                    | none => rfl
-                    | some nqo =>
-                      rcases hwf_o_root nqo hro with ⟨ndo, hndo, hwf_os⟩
-                      have hne_nq : nqo ≠ np := (hdisj_inner m mo hm hmo np nqo hrt hro).1
-                      simp only [finishNodeReplace_preserves_ne_node hnr hne_nq (h := (h.allocLeaf k v).2) (getNode_lt hndo), allocLeaf_getNode, hndo]
-                      cases hso : slotLookup ndo.slots k' with
-                      | none => rfl
-                      | some lpo =>
-                        rcases hwf_os k' lpo hso with ⟨lfo, hlfo⟩
-                        simp only [hml.2.1 lpo, allocLeaf_getLeaf_old (getLeaf_lt hlfo), hlfo]
-              · simp only [hfl, ↓reduceIte] at hupd; cases hupd
-                have hmap : (h.mutateLeaf lp v).getMap other = h.getMap other := mutateLeaf_getMap hlf v other
-                refine ⟨hmap, fun k' => ?_⟩
-                simp only [hamtGet, hmap, hmo]
-                cases hro : mo.root with
-                | none => rfl
-                | some nqo =>
-                  rcases hwf_o_root nqo hro with ⟨ndo, hndo, _⟩
-                  have hne_nd := (hdisj_inner m mo hm hmo np nqo hrt hro).2 nd ndo hnd hndo
-                  simp only [mutateLeaf_getNode hlf v nqo, hndo]
-                  cases hso : slotLookup ndo.slots k' with
-                  | none => rfl
-                  | some lpo =>
-                    simp only [mutateLeaf_getLeaf_ne (hne_nd k k' lp lpo hsl hso)]
-            · simp only [hsame, ↓reduceIte] at hupd; cases hupd; exact ⟨rfl, fun _ => rfl⟩
+        | some lpo => simp only [hleaf nqo ndo k2 lpo hro hndo hso]
+  -- Leaves under `other`'s root survive any heap that only appends (`allocLeaf`).
+  have hleafA : forall nq nd k2 lp, mo.root = some nq -> h.getNode nq = some nd -> slotLookup nd.slots k2 = some lp ->
+      (h.allocLeaf k v).2.getLeaf lp = h.getLeaf lp := fun nq nd k2 lp hro hn hs => by
+    have hw := hwf_o.2 nq hro
+    cases hw; rename_i ndo hw
+    rw [hw.1] at hn; cases hn
+    have hl := hw.2 k2 lp hs
+    cases hl; rename_i lfo hlfo
+    exact allocLeaf_getLeaf_old (getLeaf_lt hlfo) k v
+  have hnodeA : forall nq, mo.root = some nq ->
+      ((h.allocLeaf k v).2.allocNode [(k, (h.allocLeaf k v).1)]).2.getNode nq = h.getNode nq := fun nq hro => by
+    have hw := hwf_o.2 nq hro
+    cases hw; rename_i ndo hw
+    rw [allocNode_getNode_old (h := (h.allocLeaf k v).2) (getNode_lt hw.1), allocLeaf_getNode]
+  have hnodeR : forall m np h2 np2, h.getMap mp = some m -> m.root = some np ->
+      finishNodeReplace (h.allocLeaf k v).2 np lin k (h.allocLeaf k v).1 = some (np2, h2) ->
+      forall nq, mo.root = some nq -> h2.getNode nq = h.getNode nq := fun m np h2 np2 hm hrt hnr nq hro => by
+    have hw := hwf_o.2 nq hro
+    cases hw; rename_i ndo hw
+    exact (finishNodeReplace_preserves_ne_node hnr (hdisj.2 m mo hm hmo np nq hrt hro).1 (getNode_lt hw.1)).trans
+      (allocLeaf_getNode h k v nq)
+  refine fbipMapPut_cases (P := fun _ h2 => h2.getMap other = h.getMap other /\
+    forall k2, hamtGet h2 other k2 = hamtGet h other k2) hupd ?_ ?_ ?_ ?_ ?_ ?_
+  . intro _ _ _ hf
+    have hpn := finishMapUpdate_preserves_nodes_leaves hf
+    exact key _ (finishMapUpdate_preserves_ne_map hf hdisj.1 hlto) (fun nq hro => (hpn.1 nq).trans (hnodeA nq hro))
+      (fun nq nd k2 lp hro hn hs => by rw [hpn.2 lp, allocNode_getLeaf, hleafA nq nd k2 lp hro hn hs])
+  . intro _ _ nd _ _ _ _ hf
+    have hpn := finishMapUpdate_preserves_nodes_leaves hf
+    refine key _ (finishMapUpdate_preserves_ne_map hf hdisj.1 hlto) (fun nq hro => ?_)
+      (fun nq nd k2 lp hro hn hs => by rw [hpn.2 lp, allocNode_getLeaf, hleafA nq nd k2 lp hro hn hs])
+    have hw := hwf_o.2 nq hro
+    cases hw; rename_i ndo hw
+    rw [hpn.1 nq, allocNode_getNode_old (h := (h.allocLeaf k v).2) (getNode_lt hw.1), allocLeaf_getNode]
+  . intros; exact And.intro rfl fun _ => rfl
+  . intro m np nd lp _ hm hrt hnd hsl hlf _
+    refine key _ (mutateLeaf_getMap hlf v other) (fun nq _ => mutateLeaf_getNode hlf v nq) ?_
+    intro nq ndo k2 lpo hro hndo hso
+    exact mutateLeaf_getLeaf_ne ((hdisj.2 m mo hm hmo np nq hrt hro).2 nd ndo hnd hndo k k2 lp lpo hsl hso) v
+  . intro m np _ _ _ h2 hm hrt _ _ _ _ hnr
+    have hml := finishNodeReplace_preserves_maps_leaves hnr
+    exact key _ (hml.1 other) (hnodeR m np h2 np hm hrt hnr)
+      (fun nq nd k2 lp hro hn hs => (hml.2.1 lp).trans (hleafA nq nd k2 lp hro hn hs))
+  . intro m np _ _ _ np2 h2 hm hrt _ _ _ _ hnr _ hf
+    have hml := finishNodeReplace_preserves_maps_leaves hnr
+    have hpn := finishMapUpdate_preserves_nodes_leaves hf
+    exact key _ ((finishMapUpdate_preserves_ne_map hf hdisj.1 (by rw [hml.2.2]; exact hlto)).trans (hml.1 other))
+      (fun nq hro => (hpn.1 nq).trans (hnodeR m np h2 np2 hm hrt hnr nq hro))
+      (fun nq nd k2 lp hro hn hs => (hpn.2 lp).trans ((hml.2.1 lp).trans (hleafA nq nd k2 lp hro hn hs)))
+
 
 /-- Theorem 7.10: Minor GC promotion (`gcPromote`) preserves logical `hamtGet` for every map
     and key, AND promotes every object out of `.nursery` (`nurseryCheck = false`), forcing
@@ -3662,13 +3510,9 @@ theorem seccomp_kills_x32_syscalls (d : SeccompData) (rawNr : Nat)
     (hx32 : d.nr = rawNr ||| 0x40000000) :
     evalBpf alienSeccompBpf d = SECCOMP_RET_KILL_PROCESS := by
   have hbit30 : d.nr.testBit 30 = true := by
-    rw [hx32, Nat.testBit_or]
-    have hconst : (0x40000000 : Nat).testBit 30 = true := by decide
-    simp [hconst]
+    grind
   have hne_all : ∀ k : Nat, k.testBit 30 = false → d.nr ≠ k := by
-    intro k hk heq
-    rw [heq, hk] at hbit30
-    cases hbit30
+    grind
   have b0 : (d.nr == SYS_READ) = false := beq_false_of_ne (hne_all 0 (by decide))
   have b1 : (d.nr == SYS_WRITE) = false := beq_false_of_ne (hne_all 1 (by decide))
   have b9 : (d.nr == SYS_MMAP) = false := beq_false_of_ne (hne_all 9 (by decide))
@@ -4012,9 +3856,7 @@ private theorem HasList.mono_allocCell {h : RHeap} {v : RVal} {addrs : List Nat}
   | nil => exact HasList.nil
   | @cons a' hd' tl' restAddrs restXs ha hno htl ih =>
     have hne : a' ≠ h.bump := by
-      intro heq
-      rw [heq, hunalloc] at ha
-      cases ha
+      grind
     exact HasList.cons ((RHeap.read_allocCell_ne h hne hd tl).trans ha) hno ih
 
 private theorem HasList.readList_eq {h : RHeap} {v : RVal} {addrs : List Nat} {xs : List RVal}
@@ -4398,8 +4240,7 @@ theorem swar_ascii_lower_case_invariant (b : UInt8) (hlo : 65 ≤ b.toNat) (hhi 
     swarLowerByte b = swarLowerByte (b + 32) := by
   have hlt : b.toNat < 128 := by omega
   have hlt2 : (b + 32).toNat < 128 := by
-    have : (b + 32).toNat = (b.toNat + 32) % 256 := rfl
-    omega
+    grind
   rw [swar_ascii_lower_byte_exact b hlt, swar_ascii_lower_byte_exact (b + 32) hlt2]
   simp only [refAsciiLower]
   have h1 : (65 ≤ b.toNat && b.toNat ≤ 90) = true := by simp [hlo, hhi]
@@ -4457,16 +4298,10 @@ theorem symcase_key3_fits_fixnum
     symcaseKey3 n b1 b2 b3 * mult < 2 ^ 58 ∧
     symcaseKey3 n b1 b2 b3 * mult < FX_HALF.toNat := by
   have h1 : n <<< 18 < 2 ^ 27 := by
-    rw [Nat.shiftLeft_eq]
-    have : n * 2 ^ 18 < 2 ^ 9 * 2 ^ 18 := Nat.mul_lt_mul_of_pos_right hn (by decide)
     omega
   have h2 : b1 <<< 11 < 2 ^ 27 := by
-    rw [Nat.shiftLeft_eq]
-    have : b1 * 2 ^ 11 < 2 ^ 8 * 2 ^ 11 := Nat.mul_lt_mul_of_pos_right hb1 (by decide)
     omega
   have h3 : b2 <<< 5 < 2 ^ 27 := by
-    rw [Nat.shiftLeft_eq]
-    have : b2 * 2 ^ 5 < 2 ^ 8 * 2 ^ 5 := Nat.mul_lt_mul_of_pos_right hb2 (by decide)
     omega
   have h4 : b3 < 2 ^ 27 := by omega
   have hkey : symcaseKey3 n b1 b2 b3 < 2 ^ 27 := by
@@ -4601,10 +4436,7 @@ theorem arena_dirty_flag_prevents_unsafe_reset (flags : Nat) :
     (newFlags &&& 1) = 1 ∧ (decide ((newFlags &&& 1) == 0)) = false := by
   dsimp only
   have hbit : ((flags ||| 1) &&& 1) = 1 := by
-    rw [Nat.and_or_distrib_right, Nat.and_one_is_mod]
-    rcases Nat.mod_two_eq_zero_or_one flags with h0 | h1
-    · rw [h0]; rfl
-    · rw [h1]; rfl
+    simp_all
   refine ⟨hbit, ?_⟩
   simp [hbit]
 
@@ -4891,11 +4723,9 @@ private theorem i32WrapAdd_eq_scalar (a b : Int) :
   have hbm : b % I32_MOD < I32_MOD := Int.emod_lt_of_pos b (by decide)
   dsimp only [I32_MOD] at ha0 hb0 ham hbm ⊢
   have hua : (UInt32.ofNat (a % 4294967296).toNat).toNat = (a % 4294967296).toNat := by
-    change ((a % 4294967296).toNat % 4294967296) = (a % 4294967296).toNat
-    exact Nat.mod_eq_of_lt (by omega)
+    simp_all
   have hub : (UInt32.ofNat (b % 4294967296).toNat).toNat = (b % 4294967296).toNat := by
-    change ((b % 4294967296).toNat % 4294967296) = (b % 4294967296).toNat
-    exact Nat.mod_eq_of_lt (by omega)
+    simp_all
   rw [hua, hub, Int.add_emod a b 4294967296]
   have haux : ∀ x y : Int, 0 ≤ x → x < 4294967296 → 0 ≤ y → y < 4294967296 →
       (x.toNat + y.toNat) % 4294967296 = ((x + y) % 4294967296).toNat := by
@@ -4987,9 +4817,7 @@ private theorem u8FindChunk32Fuel_eq (needle : UInt8) (fuel : Nat) :
       · have hmiss : chunkHasByte needle ((x :: rest).take 32) = false := Bool.eq_false_iff.mpr hhit
         simp only [hmiss, Bool.false_eq_true, ↓reduceIte]
         have hdrop : ((x :: rest).drop 32).length ≤ f := by
-          rw [List.length_drop]
-          simp only [List.length_cons] at hle ⊢
-          omega
+          grind
         rw [ih ((x :: rest).drop 32) (idx + ((x :: rest).take 32).length) hdrop]
         have hr := u8FindScalar_append_miss needle ((x :: rest).take 32) ((x :: rest).drop 32) idx hmiss
         exact Eq.trans hr.symm (congrArg (fun l => u8FindScalar needle l idx) hsplit)
@@ -5059,16 +4887,13 @@ private theorem modValidLoop_safe (cs : List Char) :
     · have hcd : c = '.' := beq_iff_eq.mp hdot
       subst hcd
       have hguard : (segStart || decide (segCnt ≥ 8)) = false := by
-        cases hg : (segStart || decide (segCnt ≥ 8))
-        · rfl
-        · simp [hg] at hok
+        simp_all
       simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not] at hguard
       have hssF : segStart = false := hguard.1
       simp only [hdot, hssF, Bool.false_or, decide_eq_false_iff_not.mpr hguard.2, ↓reduceIte] at hok
       have hrec := ih true (segCnt + 1) hok
       have hcnt : segCnt + ('.' :: rest).count '.' ≤ 8 := by
-        rw [List.count_cons_self]
-        omega
+        grind
       refine ⟨hcnt, by simp [hrec.2.1], by simp [hrec.2.2.1], by simp [hrec.2.2.2.1], ?_, ?_⟩
       · intro _ _; exact hssF
       · intro pre xs hpe
@@ -5094,8 +4919,7 @@ private theorem modValidLoop_safe (cs : List Char) :
           have hbad := modAlpha_not_bad c ha
           have hrec := ih false segCnt hok
           have hcnt : segCnt + (c :: rest).count '.' ≤ 8 := by
-            rw [List.count_cons_of_ne hne_dot]
-            exact hrec.1
+            simp_all
           refine ⟨hcnt, by simp [hbad.2.1.symm, hrec.2.1], by simp [hbad.2.2.1.symm, hrec.2.2.1], by simp [hbad.2.2.2.symm, hrec.2.2.2.1], ?_, ?_⟩
           · intro _ hc; exact False.elim (hne_dot (List.cons.inj hc).1)
           · intro pre xs hpe
@@ -5113,8 +4937,7 @@ private theorem modValidLoop_safe (cs : List Char) :
           have hbad := modRest_not_bad c hr
           have hrec := ih false segCnt hok
           have hcnt : segCnt + (c :: rest).count '.' ≤ 8 := by
-            rw [List.count_cons_of_ne hne_dot]
-            exact hrec.1
+            simp_all
           refine ⟨hcnt, by simp [hbad.2.1.symm, hrec.2.1], by simp [hbad.2.2.1.symm, hrec.2.2.1], by simp [hbad.2.2.2.symm, hrec.2.2.2.1], ?_, ?_⟩
           · intro _ hc; exact False.elim (hne_dot (List.cons.inj hc).1)
           · intro pre xs hpe
