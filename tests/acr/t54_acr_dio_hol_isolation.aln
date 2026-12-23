@@ -7,18 +7,13 @@
 ;;;      without stalling fast-lane reads, deliver full bytes to a 300 ms late reader, and cancel cleanly on kill
 
 (import acr_supervisor :as sup)
+(import acr_pure_helpers :only (repeat-to))
 
 ;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
 (def- assert-ok ((label str) (cond-ok bool)) -> bool
   (if cond-ok
     t
     (error (cat "t54 FAIL: " label))))
-
-;; Build a string of exact length n by doubling seed.
-(def- repeat-to ((acc str) (n i64)) -> str
-  (if (fx>= (len acc) n)
-    (sub acc 0 n)
-    (repeat-to (cat acc acc) n)))
 
 ;; Slow-lane actor running /bin/sleep 0.4 via sys-exec and reporting its exit code.
 (def- slow-exec-actor ((parent pid) (idx i64)) (!exec !actors)

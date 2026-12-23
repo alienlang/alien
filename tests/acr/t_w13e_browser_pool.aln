@@ -22,14 +22,11 @@
 (import acr_http_client :as hc)
 (import pem :as pem)
 (import result :as r)
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Fail loudly with a diagnostic message when ok is nil.
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok t (error (cat "FAIL " label))))
-
-;; Sleep ms milliseconds without consuming mailbox messages.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
 
 ;; Counter actor messages for server-side accept, handshake and request telemetry.
 (data CntMsg
@@ -98,16 +95,20 @@
         (net/acr-tcp-write-opt fd (http1-ok-wire (h1-echo-body req)) 2000)
         (h1-conn-loop fd cnt)))))
 
-;; Accept loop for the plain HTTP/1.1 echo server until its listener closes.
-(def- h1-accept-loop ((lfd i64) (cnt (pid CntMsg))) -> sym (!io !actors)
+;; Accept connections on lfd until its listener closes, handing each accepted fd to on-fd.
+(def- (accept-each !e) ((lfd i64) (on-fd (fn (i64) bool (!io !actors !e)))) -> sym (!io !actors !e)
   (let ((fd (net/acr-tcp-accept-opt lfd 200)))
     (cond
-      ((not (null fd))
-       (send cnt (CntInc 'accepts))
-       (spawn (lambda () (h1-conn-loop fd cnt)) nil)
-       (h1-accept-loop lfd cnt))
+      ((not (null fd)) (on-fd fd) (accept-each lfd on-fd))
       ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (h1-accept-loop lfd cnt)))))
+      (t (accept-each lfd on-fd)))))
+
+;; Accept loop for the plain HTTP/1.1 echo server until its listener closes.
+(def- h1-accept-loop ((lfd i64) (cnt (pid CntMsg))) -> sym (!io !actors)
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (send cnt (CntInc 'accepts))
+                     (spawn (lambda () (h1-conn-loop fd cnt)) nil)
+                     t)))
 
 ;; Serve keep-alive HTTPS echo requests on one TLS connection until EOF.
 (def- https-conn-loop ((conn tls/TLSConnection) (cnt (pid CntMsg))) -> sym (!io !actors !try)
@@ -120,19 +121,15 @@
 
 ;; Accept loop for the HTTPS echo server, counting accepts and failed TLS handshakes.
 (def- https-accept-loop ((lfd i64) (cfg tls/TLSServerCfg) (cnt (pid CntMsg))) -> sym (!io !fs-ro !actors !try)
-  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
-    (cond
-      ((not (null fd))
-       (send cnt (CntInc 'accepts))
-       (spawn (lambda ()
-                (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
-                  (if (null conn)
-                    (progn (send cnt (CntInc 'hs-fail)) 'hs-fail)
-                    (https-conn-loop conn cnt))))
-         nil)
-       (https-accept-loop lfd cfg cnt))
-      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (https-accept-loop lfd cfg cnt)))))
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (send cnt (CntInc 'accepts))
+                     (spawn (lambda ()
+                              (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
+                                (if (null conn)
+                                  (progn (send cnt (CntInc 'hs-fail)) 'hs-fail)
+                                  (https-conn-loop conn cnt))))
+                       nil)
+                     t)))
 
 ;; H2 echo response "authority|host-header|path", counting every served stream.
 (def- h2-echo ((cnt (pid CntMsg)) (req h2/H2ReqMap)) -> h2/H2RespMap !actors
@@ -143,23 +140,19 @@
 
 ;; Accept loop for h2c (tls-cfg nil) or h2 over TLS 1.3 servers, counting accepts and failed handshakes.
 (def- h2-accept-loop ((lfd i64) (cfg (? tls/TLSServerCfg)) (cnt (pid CntMsg))) -> sym (!io !fs-ro !actors !try)
-  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
-    (cond
-      ((not (null fd))
-       (send cnt (CntInc 'accepts))
-       (spawn (lambda ()
-                (if (null cfg)
-                  (h2/acr-h2-serve-transport (h2/H2TcpTransport fd) (lambda (r) (h2-echo cnt r)))
-                  (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
-                    (if (null conn)
-                      (progn (send cnt (CntInc 'hs-fail)) 'hs-fail)
-                      (let ((sp (gt/tls-split conn)))
-                        (if (null sp) 'split-fail
-                          (h2/acr-h2-serve-transport (car sp) (lambda (r) (h2-echo cnt r)))))))))
-         nil)
-       (h2-accept-loop lfd cfg cnt))
-      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (h2-accept-loop lfd cfg cnt)))))
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (send cnt (CntInc 'accepts))
+                     (spawn (lambda ()
+                              (if (null cfg)
+                                (h2/acr-h2-serve-transport (h2/H2TcpTransport fd) (lambda (r) (h2-echo cnt r)))
+                                (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
+                                  (if (null conn)
+                                    (progn (send cnt (CntInc 'hs-fail)) 'hs-fail)
+                                    (let ((sp (gt/tls-split conn)))
+                                      (if (null sp) 'split-fail
+                                        (h2/acr-h2-serve-transport (car sp) (lambda (r) (h2-echo cnt r)))))))))
+                       nil)
+                     t)))
 
 ;; Convert non-negative integer to uppercase hexadecimal.
 (def- int->hex ((n i64)) -> str
@@ -188,10 +181,15 @@
     ((fx<= ms 0) nil)
     (t (progn (sleep-ms 20) (wait-port-clear port (fx- ms 20))))))
 
-;; Close pool, then assert it acked and that no ESTABLISHED socket remains on the server port.
-(def- close-and-check ((label str) (pool hpool/HttpPool) (port i64)) -> bool (!io !fs-ro !actors !try)
+;; Close pool, assert it acked and that no ESTABLISHED socket remains on the server port, then stop the
+;; listener lfd and the counter actor cnt.
+(def- finish ((label str) (pool hpool/HttpPool) (port i64) (lfd i64) (cnt (pid CntMsg))) -> bool
+    (!io !fs-ro !actors !try)
   (check (cat label " pool close") (hpool/http-pool-close pool))
-  (check (cat label " zero ESTABLISHED sockets after close") (wait-port-clear port 3000)))
+  (check (cat label " zero ESTABLISHED sockets after close") (wait-port-clear port 3000))
+  (net/acr-tcp-close lfd)
+  (send cnt (CntStop))
+  t)
 
 ;; Open a loopback listener, failing the test when none is available.
 (def- listen-or-fail ((label str)) -> (pair i64 i64) !io
@@ -250,10 +248,7 @@
       (null (hpool/http-pool-request-pinned pool "http" (hpool/make-httppooldial "127.0.0.1" auth "https://site-a.test"
                                                            (map) 4)
               port "GET" "/cap" (map) "" 3000)))
-    (close-and-check "http" pool port)
-    (net/acr-tcp-close (car lp))
-    (send cnt (CntStop))
-    t))
+    (finish "http" pool port (car lp) cnt)))
 
 ;; Spawn n concurrent pinned GETs on /mux/<i>, each sending t when its body equals want-pfx + path.
 (def- spawn-mux ((pool hpool/HttpPool) (scheme str) (d hpool/HttpPoolDial) (port i64) (want-pfx str)
@@ -307,10 +302,7 @@
         (check "h2c capped conn reused after body overflow"
           (and (fx= (cnt-read cnt 'accepts) 4)
                (fx= (hpool/httppoolstats-h2-conns-opened (hpool/http-pool-stats pool)) 4)))))
-    (close-and-check "h2c" pool port)
-    (net/acr-tcp-close (car lp))
-    (send cnt (CntStop))
-    t))
+    (finish "h2c" pool port (car lp) cnt)))
 
 ;; Pin bytes or "" when the certificate public key is unavailable.
 (def- or-pin ((p (? str))) -> str
@@ -325,6 +317,10 @@
 ;; Pinned dial for tls.example.test on site-a with TLS options o.
 (def- tls-dial ((o (map sym str))) -> hpool/HttpPoolDial
   (hpool/http-pool-dial "127.0.0.1" "tls.example.test" "https://site-a.test" o))
+
+;; http-pool-dial-error code for an https tls-dial with TLS options o (no network I/O).
+(def- tls-dial-error ((pool hpool/HttpPool) (o (map sym str)) (port i64)) -> str !io
+  (hpool/http-pool-dial-error pool "https" (tls-dial o) port))
 
 ;; Part 3 + 5: pooled https with SNI/authority + pin, reuse, fail-closed trust probes, and TLS-scope isolation.
 (def- test-https-pinned () -> bool (!io !fs-ro !actors !try)
@@ -363,29 +359,25 @@
       (check "https partition b opened new conn" (fx= (cnt-read cnt 'accepts) 5))
       (check "https partition a still reused" (get-reused pool "https" da port))
       ;; Policy failures never touch the network.
-      (check "https insecure rejected" (equal (hpool/http-pool-dial-error pool "https"
-                                                (tls-dial (map 'insecure-skip-verify "true")) port) "ERR_POOL_TLS_INSECURE"))
-      (check "https no trust rejected" (equal (hpool/http-pool-dial-error pool "https" (tls-dial (map)) port)
-                                              "ERR_POOL_TLS_TRUST"))
-      (check "https short pin rejected" (equal (hpool/http-pool-dial-error pool "https" (tls-dial (map 'pin "short")) port)
-                                               "ERR_POOL_TLS_TRUST"))
-;; Every non-"false" insecure spelling, short pins and bracketed IPv6 SNI fail closed.
+      (check "https insecure rejected"
+        (equal (tls-dial-error pool (map 'insecure-skip-verify "true") port) "ERR_POOL_TLS_INSECURE"))
+      (check "https no trust rejected" (equal (tls-dial-error pool (map) port) "ERR_POOL_TLS_TRUST"))
+      (check "https short pin rejected" (equal (tls-dial-error pool (map 'pin "short") port) "ERR_POOL_TLS_TRUST"))
+      ;; Every non-"false" insecure spelling, short pins and bracketed IPv6 SNI fail closed.
       (check "https insecure variants rejected"
-        (and (equal (hpool/http-pool-dial-error pool "https" (tls-dial (map 'pin pin 'insecure-skip-verify "TRUE")) port)
-                    "ERR_POOL_TLS_INSECURE")
-             (equal (hpool/http-pool-dial-error pool "https" (tls-dial (map 'pin pin 'insecure-skip-verify "1")) port)
-                    "ERR_POOL_TLS_INSECURE")))
+        (and (equal (tls-dial-error pool (map 'pin pin 'insecure-skip-verify "TRUE") port) "ERR_POOL_TLS_INSECURE")
+             (equal (tls-dial-error pool (map 'pin pin 'insecure-skip-verify "1") port) "ERR_POOL_TLS_INSECURE")))
       (check "https short pin with CA rejected"
-        (equal (hpool/http-pool-dial-error pool "https" (tls-dial (map 'pin "short" 'ca-pem "x")) port) "ERR_POOL_TLS_TRUST"))
+        (equal (tls-dial-error pool (map 'pin "short" 'ca-pem "x") port) "ERR_POOL_TLS_TRUST"))
       (check "https IPv6 SNI rejected"
         (equal (hpool/http-pool-dial-error pool "h2" (hpool/http-pool-dial "127.0.0.1" "[::1]" "p" (map 'pin pin)) port)
                "ERR_POOL_SNI"))
       (let ((ipool (hpool/http-pool-new (hpool/make-httppoolopts 8 30000 10000 100 (map 'insecure-skip-verify "true")))))
         (check "https pool-default insecure rejected"
-          (equal (hpool/http-pool-dial-error ipool "https" (tls-dial good) port) "ERR_POOL_TLS_INSECURE"))
+          (equal (tls-dial-error ipool good port) "ERR_POOL_TLS_INSECURE"))
         (hpool/http-pool-close ipool))
-      (check "https sni mismatch rejected" (equal (hpool/http-pool-dial-error pool "https"
-                                                    (tls-dial (map 'pin pin 'sni "other.test")) port) "ERR_POOL_SNI"))
+      (check "https sni mismatch rejected"
+        (equal (tls-dial-error pool (map 'pin pin 'sni "other.test") port) "ERR_POOL_SNI"))
       (check "https insecure request nil" (null (hpool/http-pool-request-pinned pool "https"
                                                   (tls-dial (map 'insecure-skip-verify "true")) port "GET" "/" (map) "" 2000)))
       (check "https policy failures made no connection" (fx= (cnt-read cnt 'accepts) 5))
@@ -399,10 +391,7 @@
                  port "/cap" (map))
                "tls.example.test|1|/cap|clean"))
       (check "https caps left zero active conns" (fx= (active-conns pool) 0)))
-    (close-and-check "https" pool port)
-    (net/acr-tcp-close (car lp))
-    (send cnt (CntStop))
-    t))
+    (finish "https" pool port (car lp) cnt)))
 
 ;; acr_http_client one-shot dial: pinned HTTPS to dial-ip with real SNI/Host, wrong pin and insecure fail closed.
 (def- test-client-dial ((port i64) (pin str) (cnt (pid CntMsg))) -> bool (!io !fs-ro !actors !try)
@@ -462,24 +451,17 @@
     (let ((dc (hpool/make-httppooldial "127.0.0.1" auth "https://site-a.test" (map 'pin pin) 4)))
       (check "h2-tls max-response-bytes cap -> nil" (equal (get-body pool "h2" dc port "/cap" (map)) "<nil>"))
       (check "h2-tls capped dial opened its own conn" (wait-cnt cnt 'accepts 4 3000)))
-    (close-and-check "h2-tls" pool port)
-    (net/acr-tcp-close (car lp))
-    (send cnt (CntStop))
-    t))
+    (finish "h2-tls" pool port (car lp) cnt)))
 
 ;; Raw TCP sink counting ClientHellos whose bytes carry SNI name (and never the dial IP as server name).
 (def- sni-sink-loop ((lfd i64) (name str) (cnt (pid CntMsg))) -> sym (!io !actors)
-  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
-    (cond
-      ((not (null fd))
-       (let ((d (net/acr-tcp-read-opt fd 16384 3000)))
-         (if (and (not (null d)) (fx>= (string-find d name 0) 0) (fx< (string-find d "127.0.0.1" 0) 0))
-           (send cnt (CntInc 'sni-ok))
-           nil)
-         (net/acr-tcp-close fd)
-         (sni-sink-loop lfd name cnt)))
-      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (sni-sink-loop lfd name cnt)))))
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (let ((d (net/acr-tcp-read-opt fd 16384 3000)))
+                       (if (and (not (null d)) (fx>= (string-find d name 0) 0) (fx< (string-find d "127.0.0.1" 0) 0))
+                         (send cnt (CntInc 'sni-ok))
+                         nil)
+                       (net/acr-tcp-close fd)
+                       t))))
 
 ;; Wire proof that pooled https and h2 send the authority host (not the dial IP) as TLS SNI.
 (def- test-sni-wire () -> bool (!io !fs-ro !actors !try)
@@ -493,10 +475,7 @@
     (check "sni https sink -> nil" (null (hpool/http-pool-request-pinned pool "https" d port "GET" "/" (map) "" 2000)))
     (check "sni h2 sink -> nil" (null (hpool/http-pool-request-pinned pool "h2" d port "GET" "/" (map) "" 2000)))
     (check "sni both ClientHellos carried the authority host" (wait-cnt cnt 'sni-ok 2 3000))
-    (close-and-check "sni" pool port)
-    (net/acr-tcp-close (car lp))
-    (send cnt (CntStop))
-    t))
+    (finish "sni" pool port (car lp) cnt)))
 
 ;; Assert http-pool-dial-error returns want for (scheme, dial-ip, authority, partition, port) and the request is nil.
 (def- probe ((pool hpool/HttpPool) (scheme str) (ip str) (auth str) (part str) (port i64) (want str))
@@ -505,6 +484,16 @@
     (check (cat "probe " want" got " (hpool/http-pool-dial-error pool scheme d port) " " (str (len auth)) "/" (str (len ip)) "/" (str (len part)))
       (and (equal (hpool/http-pool-dial-error pool scheme d port) want)
            (or (equal want "") (null (hpool/http-pool-request-pinned pool scheme d port "GET" "/" (map) "" 500)))))))
+
+;; Probe each value in vals as the dial-ip, authority or partition key (by which) of an otherwise valid http dial.
+(def- probe-vals ((pool hpool/HttpPool) (which sym) (port i64) (want str) (vals (list str))) -> bool
+    (!io !fs-ro !actors !try)
+  (if (null vals)
+    t
+    (let ((v (car vals)))
+      (probe pool "http" (if (eq which 'ip) v "127.0.0.1") (if (eq which 'auth) v "a.test")
+        (if (eq which 'part) v "https://site-a.test") port want)
+      (probe-vals pool which port want (cdr vals)))))
 
 ;; Part 6: CRLF/NUL/whitespace injection and malformed dial targets fail closed without touching the network.
 (def- test-injection () -> bool (!io !fs-ro !actors !try)
@@ -515,34 +504,14 @@
          (ok-a "a.test")
          (pk "https://site-a.test"))
     (spawn (lambda () (h1-accept-loop (car lp) cnt)) nil)
-    (probe pool "http" "127.0.0.1\r\n" ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" (cat "127.0.0.1" (bytes-byte 0)) ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" " 127.0.0.1" ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" "" ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" "localhost" ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" "127.0.0.01" ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" "256.0.0.1" ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" "1.2.3" ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" "1.2.3.4.5" ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" "1.2.3.4." ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" "::1" ok-a pk p "ERR_POOL_DIAL_IP")
-    (probe pool "http" "127.0.0.1" "a.test\r\nX-Evil: 1" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" (cat "a.test" (bytes-byte 0)) pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "a b.test" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "a.test:0" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "a.test:65536" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "a.test:8x" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "a.test:" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" (cat "a.test:" (str (fx+ p 1))) pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "user@a.test" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "a.test/x" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "[::1" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "[]:80" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" "[::1]x" pk p "ERR_POOL_AUTHORITY")
-    (probe pool "http" "127.0.0.1" ok-a "site\r\nx" p "ERR_POOL_PARTITION")
-    (probe pool "http" "127.0.0.1" ok-a "site a" p "ERR_POOL_PARTITION")
-    (probe pool "http" "127.0.0.1" ok-a (cat "site" (bytes-byte 0)) p "ERR_POOL_PARTITION")
+    (probe-vals pool 'ip p "ERR_POOL_DIAL_IP"
+      (list "127.0.0.1\r\n" (cat "127.0.0.1" (bytes-byte 0)) " 127.0.0.1" "" "localhost" "127.0.0.01" "256.0.0.1"
+            "1.2.3" "1.2.3.4.5" "1.2.3.4." "::1"))
+    (probe-vals pool 'auth p "ERR_POOL_AUTHORITY"
+      (list "a.test\r\nX-Evil: 1" (cat "a.test" (bytes-byte 0)) "a b.test" "" "a.test:0" "a.test:65536" "a.test:8x"
+            "a.test:" (cat "a.test:" (str (fx+ p 1))) "user@a.test" "a.test/x" "[::1" "[]:80" "[::1]x"))
+    (probe-vals pool 'part p "ERR_POOL_PARTITION"
+      (list "site\r\nx" "site a" (cat "site" (bytes-byte 0))))
     (probe pool "ftp" "127.0.0.1" ok-a pk p "ERR_POOL_SCHEME")
     (probe pool "http" "127.0.0.1" ok-a pk 0 "ERR_POOL_PORT")
     (probe pool "http" "127.0.0.1" ok-a pk 70000 "ERR_POOL_PORT")
@@ -562,10 +531,7 @@
                   (cat "[::1]:" (str p) "|1|/v6|clean"))
            (equal (get-body pool "http" (hpool/http-pool-dial "127.0.0.1" "a-b_c.test" pk (map)) p "/rn" (map))
                   "a-b_c.test|1|/rn|clean")))
-    (close-and-check "inj" pool p)
-    (net/acr-tcp-close (car lp))
-    (send cnt (CntStop))
-    t))
+    (finish "inj" pool p (car lp) cnt)))
 
 ;; Current active-conns of pool.
 (def- active-conns ((pool hpool/HttpPool)) -> i64 (!io !actors)
@@ -601,32 +567,26 @@
            (null (hc/https-fetch-dial-impl "127.0.0.1" port "tls.example.test" "GET" "/" (map) "" bad-id 2000))
            (null (hc/https-fetch-dial-impl "127.0.0.1" port "" "GET" "/" (map) "" (map 'pin (sha256 "any")) 2000))))
     (check "bad trust made zero network connects" (fx= (cnt-read cnt 'accepts) 0))
-    (close-and-check "bad-trust" pool port)
-    (net/acr-tcp-close (car lp))
-    (send cnt (CntStop))
-    t))
+    (finish "bad-trust" pool port (car lp) cnt)))
 
 ;; Serve one HTTPS request with Connection: close, so each pooled request needs a fresh (possibly resumed) handshake.
 (def- psk-accept-loop ((lfd i64) (cfg tls/TLSServerCfg) (cnt (pid CntMsg))) -> sym (!io !fs-ro !actors !try)
-  (let ((fd (net/acr-tcp-accept-opt lfd 200)))
-    (cond
-      ((not (null fd))
-       (spawn (lambda ()
-                (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
-                  (if (null conn)
-                    (progn (send cnt (CntInc 'hs-fail)) 'hs-fail)
-                    (let ((rd (progn (send cnt (CntInc (if (tls/acr-tls-resumed conn) 'resumed 'full)))
-                                     (tls/acr-tls-read conn 3000))))
-                      (if (or (null rd) (not (stringp (cdr rd))))
-                        (progn (xa-try (lambda () -> bool (tls/acr-tls-close conn))) 'eof)
-                        (let ((c2 (tls/acr-tls-write (car rd)
-                                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")))
-                          (xa-try (lambda () -> bool (tls/acr-tls-close (if (null c2) (car rd) c2))))
-                          'done))))))
-         nil)
-       (psk-accept-loop lfd cfg cnt))
-      ((null (net/acr-tcp-read-opt lfd 0 0)) 'stopped)
-      (t (psk-accept-loop lfd cfg cnt)))))
+  (accept-each lfd (lambda ((fd i64)) -> bool
+                     (spawn (lambda () (psk-serve-one fd cfg cnt)) nil)
+                     t)))
+
+;; Handshake and answer one PSK-probe connection, counting full vs resumed handshakes and failures.
+(def- psk-serve-one ((fd i64) (cfg tls/TLSServerCfg) (cnt (pid CntMsg))) -> sym (!io !fs-ro !actors !try)
+  (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
+    (if (null conn)
+      (progn (send cnt (CntInc 'hs-fail)) 'hs-fail)
+      (let ((rd (progn (send cnt (CntInc (if (tls/acr-tls-resumed conn) 'resumed 'full)))
+                       (tls/acr-tls-read conn 3000))))
+        (if (or (null rd) (not (stringp (cdr rd))))
+          (progn (xa-try (lambda () -> bool (tls/acr-tls-close conn))) 'eof)
+          (let ((c2 (tls/acr-tls-write (car rd) "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")))
+            (xa-try (lambda () -> bool (tls/acr-tls-close (if (null c2) (car rd) c2))))
+            'done))))))
 
 ;; Pinned GET returning 'resumed, 'full, or 'fail from the client-side PSK resumption flag.
 (def- psk-get ((pool hpool/HttpPool) (part str) (o (map sym str)) (port i64)) -> sym (!io !fs-ro !actors !try)

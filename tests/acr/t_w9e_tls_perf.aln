@@ -10,6 +10,8 @@
 
 (import acr_tls :as tls)
 (import acr_net :as net)
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_pure_helpers :only (hex))
 
 ;; Abort with a focused label when ok is false.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -18,22 +20,6 @@
 ;; Convert an expected success into a checked, nonnullable test value.
 (def- (need v) ((label str) (value (? v))) -> v
   (if (null value) (error (cat "t_w9e_tls_perf FAIL (nil): " label)) value))
-
-;; Convert one hexadecimal digit to a nibble.
-(def- hex-digit ((c i64)) -> i64
-  (cond
-    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-    (t 0)))
-
-;; Decode a hexadecimal fixture from right to left.
-(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
-  (if (fx< i 0) (bytes-concat acc)
-    (hex-loop s (fx- i 2)
-      (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4) (hex-digit (byte s (fx+ i 1))))) acc))))
-
-;; Decode an even-length lowercase hexadecimal fixture.
-(def- hex ((s str)) -> str (hex-loop s (fx- (len s) 2) nil))
 
 ;; The scalar or field element 9 (the X25519 base point u-coordinate).
 (def- nine () -> str (cat (bytes-byte 9) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) (sub (bytes-u64 0) 0 7)))
@@ -124,11 +110,6 @@
 ;; (c) Record read-ahead over loopback
 ;; ============================================================================
 
-;; Block the calling actor for ms milliseconds without consuming mailbox messages.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match
-    ((:after ms) t)))
-
 ;; Message i of the queued burst: a distinct small payload.
 (def- burst-msg ((i i64)) -> str (cat "m" (str i) ":" (sub (sha256 (str i)) 0 (fxmod i 23))))
 
@@ -196,9 +177,9 @@
 (def- read-ahead-server ((lfd i64) (cert (pair str str)) (parent (pid (list sym)))) -> bool (!io !fs-ro !actors)
   (let ((conn (tls/acr-tls-accept lfd (car cert) (cdr cert) 15000)))
     (if (null conn) (progn (send parent (list 'srv 'accept-failed)) nil)
-      (let* ((total (fold-sizes (sizes) 0))
-             (r2 (read-exact conn total 10000 nil 0))
-             (ok2 (and (not (null r2)) (equal (cdr r2) (bytes-concat (map-payloads (sizes))))))
+      (let* ((want (bytes-concat (map-payloads (sizes))))
+             (r2 (read-exact conn (len want) 10000 nil 0))
+             (ok2 (and (not (null r2)) (equal (cdr r2) want)))
              (_r2 (send parent (list 'srv (if ok2 'sizes-ok 'sizes-failed))))
              (r3 (if ok2 (read-exact (car (need "r2" r2)) 12 10000 nil 0) nil))
              (ok3 (and (not (null r3)) (equal (cdr r3) "before-after")))
@@ -216,10 +197,6 @@
          (ok (and (null p) (fx< (fx- t1 t0) 100000000))))
     (send parent (list 'srv (if ok 'poll-ok 'poll-failed)))
     (tls/acr-tls-close c)))
-
-;; Sum of the payload sizes.
-(def- fold-sizes ((xs (list i64)) (acc i64)) -> i64
-  (if (null xs) acc (fold-sizes (cdr xs) (fx+ acc (car xs)))))
 
 ;; The payloads for a size list, in order.
 (def- map-payloads ((xs (list i64))) -> (list str)

@@ -13,6 +13,7 @@
 
 (import acr_linear :as lin)
 (import acr_supervisor :as sup)
+(import acr_test_helpers :only (exec-file-p))
 
 (type IntPid (pid i64))
 (type IntPidList (list (pid i64)))
@@ -49,14 +50,8 @@
     ((list 'down who reason) :when (equal who p) reason)
     ((:after 30000) 'timeout)))
 
-;; Wait for (down who reason) for a packed-vector receiver target p.
-(def- down-reason-i64v ((p (pid i64-vec))) -> sym !actors
-  (recv-match
-    ((list 'down who reason) :when (equal who p) reason)
-    ((:after 30000) 'timeout)))
-
-;; Wait for (down who reason) for an f64-vec receiver target p.
-(def- down-reason-f64v ((p (pid f64-vec))) -> sym !actors
+;; Wait for (down who reason) for a vector receiver target p (any mailbox type m), returning reason or 'timeout.
+(def- (down-reason-v m) ((p (pid m))) -> sym !actors
   (recv-match
     ((list 'down who reason) :when (equal who p) reason)
     ((:after 30000) 'timeout)))
@@ -305,15 +300,9 @@
     (send parent 1)
     0))
 
-;; Wait for either an immediate integer ack or (down target reason), returning 'ack on integer or reason on DOWN.
-(def- await-int-or-down-int ((p IntPid)) -> sym !actors
-  (recv-match
-    (x :when (numberp x) 'ack)
-    ((list 'down who reason) :when (equal who p) reason)
-    ((:after 30000) 'timeout)))
-
-;; Wait for either an immediate integer ack or (down target reason) for a packed i64-vec receiver.
-(def- await-int-or-down-i64v ((p (pid i64-vec))) -> sym !actors
+;; Wait for either an immediate integer ack or (down target reason) for target p (any mailbox type m), returning
+;; 'ack on integer or reason on DOWN.
+(def- (await-int-or-down m) ((p (pid m))) -> sym !actors
   (recv-match
     (x :when (numberp x) 'ack)
     ((list 'down who reason) :when (equal who p) reason)
@@ -327,33 +316,40 @@
     (let (((v !i64-vec) (lin/recv-i64-vec 10000)))
       (fx+ (len v) (u8-vec-ref keep 0)))))
 
+;; Spawn a sender staging one 64 MiB linear vector to dst and require its ack and normal exit (who names the case).
+(def- stage-64m-send ((me IntPid) (dst (pid i64-vec)) (who str)) -> bool !actors
+  (let ((s (spawn lin-sender-i64 (list me dst 8388608 42))))
+    (monitor s)
+    (let ((s-st (await-int-or-down s)))
+      (assert-ok (cat "setup-oom: " who " sender failed to stage 64 MiB vector: " (str s-st)) (eq s-st 'ack)))
+    (assert-ok (cat "setup-oom: " who " sender exited abnormally") (eq (down-reason s) 'normal))))
+
 ;; Run n consecutive uncaught-OOM rounds, separating setup OOMs from adopt OOMs, and require flat RSS.
 (def- drive-w4g-oom-crash ((me IntPid) (r i64) (n i64)) -> bool !actors
   (if (fx>= r n)
     t
     (let ((c (spawn w4g-oom-crash-child (list me))))
       (monitor c)
-      (let ((c-st (await-int-or-down-i64v c)))
+      (let ((c-st (await-int-or-down c)))
         (assert-ok (cat "setup-oom: crash-child failed before adopt: " (str c-st)) (eq c-st 'ack)))
-      (let ((s (spawn lin-sender-i64 (list me c 8388608 42))))
-        (monitor s)
-        (let ((s-st (await-int-or-down-int s)))
-          (assert-ok (cat "setup-oom: crash sender failed to stage 64 MiB vector: " (str s-st)) (eq s-st 'ack)))
-        (assert-ok "setup-oom: crash sender exited abnormally" (eq (down-reason s) 'normal)))
-      (assert-ok "adopt-oom: crash-child did not exit with OOM error" (eq (down-reason-i64v c) 'error))
+      (stage-64m-send me c "crash")
+      (assert-ok "adopt-oom: crash-child did not exit with OOM error" (eq (down-reason-v c) 'error))
       (drive-w4g-oom-crash me (fx+ r 1) n))))
+
+;; After a 50 ms settle, require VmRSS to sit less than 16 MiB above rss0 (label names the leak); returns the delta.
+(def- rss-leak-kb ((label str) (rss0 i64)) -> i64 (!fs-ro !actors)
+  (recv-timeout 50)
+  (let ((delta (fx- (status-kb "VmRSS:") rss0)))
+    (assert-ok (cat label " leaked " (str delta) " KiB") (fx< delta 16384))
+    delta))
 
 ;; Mode --w4g-oom-crash: 3 x 64 MiB uncaught OOM adopts must leak < 16 MiB total RSS (0 MiB leaked).
 (def- run-w4g-oom-crash () -> i64 (!io !fs-ro !actors)
   (let ((me (self))
         (rss0 (status-kb "VmRSS:")))
     (drive-w4g-oom-crash me 0 3)
-    (recv-timeout 50)
-    (let* ((rss1 (status-kb "VmRSS:"))
-           (delta (fx- rss1 rss0)))
-      (assert-ok (cat "w4g oom-crash leaked " (str delta) " KiB") (fx< delta 16384))
-      (print (cat "W4G-OOM-CRASH-OK delta_rss_kb=" (str delta)))
-      0)))
+    (print (cat "W4G-OOM-CRASH-OK delta_rss_kb=" (str (rss-leak-kb "w4g oom-crash" rss0))))
+    0))
 
 ;; Caught-OOM receiver loop: catches OOM in xa-try, then churns heap to prove is-major is not poisoned.
 (def- w4g-oom-try-loop ((parent IntPid) (keep u8-vec) (rem i64) (caught i64)) -> i64 (!actors !try)
@@ -380,12 +376,9 @@
 (def- drive-w4g-oom-try ((me IntPid) (r (pid i64-vec)) (i i64) (n i64)) -> bool !actors
   (if (fx>= i n)
     t
-    (let ((s (spawn lin-sender-i64 (list me r 8388608 42))))
-      (monitor s)
-      (let ((s-st (await-int-or-down-int s)))
-        (assert-ok (cat "setup-oom: try sender failed to stage 64 MiB vector: " (str s-st)) (eq s-st 'ack)))
-      (assert-ok "setup-oom: try sender exited abnormally" (eq (down-reason s) 'normal))
-      (let ((r-st (await-int-or-down-i64v r)))
+    (progn
+      (stage-64m-send me r "try")
+      (let ((r-st (await-int-or-down r)))
         (assert-ok (cat "adopt-oom: try receiver died instead of catching OOM: " (str r-st)) (eq r-st 'ack)))
       (drive-w4g-oom-try me r (fx+ i 1) n))))
 
@@ -395,17 +388,13 @@
          (rss-base (status-kb "VmRSS:"))
          (r (spawn w4g-oom-try-actor (list me 5))))
     (monitor r)
-    (let ((r-st (await-int-or-down-i64v r)))
+    (let ((r-st (await-int-or-down r)))
       (assert-ok (cat "setup-oom: try actor failed to allocate 100 MiB keep: " (str r-st)) (eq r-st 'ack)))
     (drive-w4g-oom-try me r 0 5)
     (assert-ok "try actor caught all 5" (fx= (recv-n-ints 1 0) 5))
-    (assert-ok "try actor normal exit" (eq (down-reason-i64v r) 'normal))
-    (recv-timeout 50)
-    (let* ((rss-end (status-kb "VmRSS:"))
-           (delta (fx- rss-end rss-base)))
-      (assert-ok (cat "w4g oom-try leaked " (str delta) " KiB") (fx< delta 16384))
-      (print (cat "W4G-OOM-TRY-OK delta_rss_kb=" (str delta)))
-      0)))
+    (assert-ok "try actor normal exit" (eq (down-reason-v r) 'normal))
+    (print (cat "W4G-OOM-TRY-OK delta_rss_kb=" (str (rss-leak-kb "w4g oom-try" rss-base))))
+    0))
 
 ;; Hold a 100 MiB old-gen u8-vec until stopped so --w4g-oom-probe can measure exact setup VmPeak and staged VmSize.
 (def- w4g-probe-holder ((parent IntPid)) -> i64 !actors
@@ -433,7 +422,7 @@
     (let ((vm-peak (status-kb "VmPeak:"))
           (vm-staged (status-kb "VmSize:")))
       (sup/exit-actor sink 'kill)
-      (assert-ok "probe sink killed" (eq (down-reason-i64v sink) 'error))
+      (assert-ok "probe sink killed" (eq (down-reason-v sink) 'error))
       (send h 0)
       (assert-ok "probe holder normal" (eq (down-reason h) 'normal))
       (print (cat "W4G-PROBE-OK vm_peak=" (str vm-peak) " vm_staged=" (str vm-staged)))
@@ -488,10 +477,10 @@
     (monitor rf)
     (send ri vi)
     (assert-ok "i64 copy-fallback ack" (fx= (recv-n-ints 1 0) 1))
-    (assert-ok "copy-fallback i64 receiver normal" (eq (down-reason-i64v ri) 'normal))
+    (assert-ok "copy-fallback i64 receiver normal" (eq (down-reason-v ri) 'normal))
     (send rf vf)
     (assert-ok "f64 copy-fallback ack" (fx= (recv-n-ints 1 0) 2))
-    (assert-ok "copy-fallback f64 receiver normal" (eq (down-reason-f64v rf) 'normal))
+    (assert-ok "copy-fallback f64 receiver normal" (eq (down-reason-v rf) 'normal))
     (send b 7)
     (assert-ok "bystander survived copy fallback" (fx= (recv-n-ints 1 0) 107))
     (assert-ok "bystander normal" (eq (down-reason b) 'normal))
@@ -536,26 +525,18 @@
     (monitor rt)
     (drive-enomem-rounds rt 0 4)
     (assert-ok "enomem try final ack" (fx= (recv-n-ints 1 0) 9))
-    (assert-ok "enomem try actor normal" (eq (down-reason-i64v rt) 'normal))
+    (assert-ok "enomem try actor normal" (eq (down-reason-v rt) 'normal))
     (let ((rc (spawn seccomp-enomem-crash-recv nil))
           ((v2 !i64-vec) (i64-vec-make 524288 33)))
       (monitor rc)
       (send rc v2)
-      (assert-ok "enomem crash actor isolated down" (eq (down-reason-i64v rc) 'error)))
-    (recv-timeout 50)
-    (let* ((rss1 (status-kb "VmRSS:"))
-           (delta (fx- rss1 rss0)))
-      (assert-ok (cat "enomem leaked " (str delta) " KiB") (fx< delta 16384))
+      (assert-ok "enomem crash actor isolated down" (eq (down-reason-v rc) 'error)))
+    (let ((delta (rss-leak-kb "enomem" rss0)))
       (send b 5)
       (assert-ok "bystander survived enomem" (fx= (recv-n-ints 1 0) 105))
       (assert-ok "bystander normal" (eq (down-reason b) 'normal))
       (print (cat "W4G-SECCOMP-ENOMEM-OK delta_rss_kb=" (str delta)))
       0)))
-
-;; True when path is an executable regular file.
-(def- exec-file-p ((path str)) -> bool !fs-ro
-  (let ((st (sys-stat path)))
-    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
 
 ;; Locate an executable by searching PATH via /bin/sh when present, falling back to standard directories.
 (def- find-exec ((name str) (fallbacks (list str))) -> str (!fs-ro !exec)
@@ -753,6 +734,10 @@
     ((equal mode "--w4g-seccomp-enomem") (run-w4g-seccomp-enomem))
     (t (error (cat "t_r16: unknown mode " mode)))))
 
+;; Run mode --remset-single under env, labeled "remset <tag> TC_CACHE=0", requiring REMSET-SINGLE-OK.
+(def- assert-remset-single ((tag str) (pre str) (exe str) (env (list str))) -> bool !exec
+  (assert-mode-run (cat "remset " tag " TC_CACHE=0") pre exe env "--remset-single" "REMSET-SINGLE-OK"))
+
 ;; Orchestrate all Wave 4I and Wave 4G regression modes natively and under qemu-aarch64.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cli-args)))
@@ -763,19 +748,14 @@
         (if (equal pre "skip")
           (progn (print "[SKIP] t_r16: cannot re-execute this binary") 0)
           (let ((native-p (and (fx= (len pre) 0) (native-arch-p exe))))
-            (assert-mode-run "remset W=1 TC_CACHE=0" pre exe
-              (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0") "--remset-single" "REMSET-SINGLE-OK")
-            (assert-mode-run "remset W=4 TC_CACHE=0" pre exe
-              (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=0") "--remset-single" "REMSET-SINGLE-OK")
-            (assert-mode-run "remset W=8 TC_CACHE=0" pre exe
-              (list "ALIEN_ACR_WORKERS=8" "ALIEN_ACR_TC_CACHE=0") "--remset-single" "REMSET-SINGLE-OK")
-            (assert-mode-run "remset W=4 BUDGET=1 TC_CACHE=0" pre exe
-              (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_BUDGET=1")
-              "--remset-single" "REMSET-SINGLE-OK")
+            (assert-remset-single "W=1" pre exe (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0"))
+            (assert-remset-single "W=4" pre exe (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=0"))
+            (assert-remset-single "W=8" pre exe (list "ALIEN_ACR_WORKERS=8" "ALIEN_ACR_TC_CACHE=0"))
+            (assert-remset-single "W=4 BUDGET=1" pre exe
+              (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_BUDGET=1"))
             (if native-p
-              (assert-mode-run "remset W=4 IO_URING=1 TC_CACHE=0" pre exe
-                (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_IO_URING=1")
-                "--remset-single" "REMSET-SINGLE-OK")
+              (assert-remset-single "W=4 IO_URING=1" pre exe
+                (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_IO_URING=1"))
               t)
             (assert-mode-run "remset default env 1300 pins" pre exe
               (list "ALIEN_ACR_WORKERS=4") "--remset-default-pins" "REMSET-DEFAULT-PINS-OK")

@@ -366,12 +366,7 @@
                          " -tls1_3 -sigalgs mldsa" lv " -CAfile " pemf " -verify_return_error -servername localhost")
               (cat dir "/oml" lv ".txt") (list (cons "hello-mldsa" "echo:hello-mldsa"))))
          (tags (finish-echo (car lr))))
-    (check (cat "PKCS #8 ML-DSA-" lv " key parses as mldsa" lv)
-      (eq (car key)
-        (cond
-          ((equal lv "44") 'mldsa44)
-          ((equal lv "65") 'mldsa65)
-          (t 'mldsa87))))
+    (check (cat "PKCS #8 ML-DSA-" lv " key parses as mldsa" lv) (eq (car key) (sym (cat "mldsa" lv))))
     (check (cat "s_client -> Alien ML-DSA-" lv " CertificateVerify verified")
       (and (has-sub (cdr o) (cat "Peer signature type: mldsa" lv)) (has-sub (cdr o) "Verification: OK")
            (has-sub (cdr o) "echo:hello-mldsa")))

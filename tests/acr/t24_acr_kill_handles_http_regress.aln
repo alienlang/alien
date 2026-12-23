@@ -13,16 +13,13 @@
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_supervisor :as sup)
+(import acr_pure_helpers :only (has-sub))
 
 ;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
 (def- assert-ok ((label str) cond-ok)
   (if cond-ok
     t
     (error (cat "t24 FAIL: " label))))
-
-;; Return t if needle occurs in s.
-(def- has-sub ((s str) (needle str)) -> bool
-  (fx>= (string-find s needle 0) 0))
 
 ;; Count the occurrences of needle in s from pos.
 (def- count-sub ((s str) (needle str) (pos i64) (acc i64)) -> i64

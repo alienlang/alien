@@ -5,6 +5,7 @@
 
 (import acr_net :as net)
 (import acr_supervisor :as sup)
+(import acr_pure_helpers :only (sum-list))
 
 ;; Fail immediately with a clear label when ok is false.
 (def- assert-ok ((label str) (ok bool)) -> bool
@@ -57,16 +58,17 @@
       (let ((e (skip-tok raw s n)))
         (if (fx= k 0) (sub raw s e) (nth-tok raw e n (fx- k 1)))))))
 
+;; Return the k-th (0-based) token after the comm field's closing ')' in /proc/self/stat text raw, or "".
+(def- stat-tok ((raw (? str)) (k i64)) -> str
+  (if (or (null raw) (fx= (len raw) 0))
+    ""
+    (let ((rp (find-last-byte raw 41 (fx- (len raw) 1))))
+      (if (fx< rp 0) "" (nth-tok raw (fx+ rp 1) (len raw) k)))))
+
 ;; Read minor page faults (field 10) from /proc/self/stat, or -1 if unavailable.
 (def- self-minflt () -> i64 !fs-ro
-  (let ((raw (read-file "/proc/self/stat")))
-    (if (or (null raw) (fx= (len raw) 0))
-      -1
-      (let ((rp (find-last-byte raw 41 (fx- (len raw) 1))))
-        (if (fx< rp 0)
-          -1
-          (let ((tok (nth-tok raw (fx+ rp 1) (len raw) 7)))
-            (if (fx> (len tok) 0) (int tok) -1)))))))
+  (let ((tok (stat-tok (read-file "/proc/self/stat") 7)))
+    (if (fx> (len tok) 0) (int tok) -1)))
 
 ;; Read VmRSS in KiB from /proc/self/status, or -1 if unavailable.
 (def- self-vmrss-kb () -> i64 !fs-ro
@@ -81,15 +83,10 @@
 
 ;; Read process CPU jiffies (utime + stime, fields 14+15) from /proc/self/stat, or -1.
 (def- self-cpu-jiffies () -> i64 !fs-ro
-  (let ((raw (read-file "/proc/self/stat")))
-    (if (or (null raw) (fx= (len raw) 0))
-      -1
-      (let ((rp (find-last-byte raw 41 (fx- (len raw) 1))))
-        (if (fx< rp 0)
-          -1
-          (let ((u (nth-tok raw (fx+ rp 1) (len raw) 11))
-                (s (nth-tok raw (fx+ rp 1) (len raw) 12)))
-            (if (and (fx> (len u) 0) (fx> (len s) 0)) (fx+ (int u) (int s)) -1)))))))
+  (let* ((raw (read-file "/proc/self/stat"))
+         (u (stat-tok raw 11))
+         (s (stat-tok raw 12)))
+    (if (and (fx> (len u) 0) (fx> (len s) 0)) (fx+ (int u) (int s)) -1)))
 
 ;; Sleep ms milliseconds without consuming real mailbox messages.
 (def- sleep-ms ((ms i64)) -> bool !actors
@@ -218,10 +215,6 @@
   (if (fx<= n 0)
     (sum-list acc 0)
     (build-list-sum (fx- n 1) (cons n acc))))
-
-;; Sum an i64 list tail-recursively.
-(def- sum-list ((xs (list i64)) (acc i64)) -> i64
-  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
 
 ;; Leaf actor combining grown string nursery (>16 KiB), cons-list growth, and a capturing closure.
 (def- churn-leaf ((parent pid) (id i64) (heavy bool)) -> i64 !actors

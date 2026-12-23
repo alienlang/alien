@@ -16,38 +16,12 @@
 ;;; Build: build/alien --acr --lib-dir lib --file tests/acr/t_r16_iouring_shutwr_udp_rebind.aln --bin <out>
 
 (import acr_net :as net)
+(import acr_test_helpers :only (env-get))
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
 (def- assert-ok ((label str) cond-ok)
-  (if cond-ok
-    t
-    (error (cat "t_r16_iouring_shutwr_udp_rebind FAIL: " label))))
-
-;; Sleeps ms milliseconds inside the current actor without consuming messages.
-(def- nap ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
-
-;; Index of the first NUL byte at or after i in s, or n when none remains.
-(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (fx= (byte s i) 0))
-    i
-    (env-nul-at s (fx+ i 1) n)))
-
-;; Value of the NUL-separated KEY=VALUE record with the exact prefix pfx, or nil.
-(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
-  (if (fx>= i n)
-    nil
-    (let ((e (env-nul-at env i n)))
-      (if (string-eq-at env i pfx)
-        (sub env (fx+ i (len pfx)) e)
-        (env-scan env pfx (fx+ e 1) n)))))
-
-;; Value of environment variable name, or nil when unset or /proc is unavailable.
-(def- env-get ((name str)) -> (? str) !fs-ro
-  (if (null (sys-stat "/proc/self/environ"))
-    nil
-    (let ((env (read-file "/proc/self/environ")))
-      (env-scan env (cat name "=") 0 (len env)))))
+  (if cond-ok t (error (cat "t_r16_iouring_shutwr_udp_rebind FAIL: " label))))
 
 ;; Local test hook rewritten by the ACR pass to the socket transfer op dispatcher (op 5 counters, op 6 SHUT_WR).
 (def- __acr_rt_tcp_write ((fd i64) (spec (vec any)) (timeout-ms i64)) -> (? i64) !io
@@ -133,7 +107,7 @@
          (_h (assert-ok "shutwr-half-close" (not (null (half-close fd)))))
          (t0 (cpu-ticks))
          (a0 (uring-stat 1))
-         (_n (nap 250))
+         (_n (sleep-ms 250))
          (t1 (cpu-ticks))
          (a1 (uring-stat 1))
          (got (drain fd 0)))
@@ -242,7 +216,7 @@
     (if (null fd)
       nil
       (progn
-        (nap 200)
+        (sleep-ms 200)
         (net/acr-tcp-write fd "ping" 1500)
         (net/acr-tcp-read fd 64 1500)
         (net/acr-tcp-close fd)))))
@@ -295,11 +269,7 @@
          (_dv (assert-ok (cat "future-vma-leak delta=" (str dv)) (fx<= dv 4)))
          (stall (if (fx>= (env-workers) 2) (cat (str (run-stalled-owner)) "/16") "skip(W<2)"))
          (backend (cond ((fx> multi 0) "uring-multishot") (requested "epoll-fallback") (t "epoll"))))
-    (print (cat "PASS t_r16_iouring_shutwr_udp_rebind: backend=" backend
-                " shutwr_pause_ticks=" (str (nth 0 shut))
-                " shutwr_pause_adds=" (str (nth 1 shut))
-                " shutwr_write_ms=" (str (nth 2 shut))
-                " udp_rebind=" (str rb) "/20"
-                " future_vma_delta=" (str dv)
-                " stalled_owner=" stall))
+    (print (cat "PASS t_r16_iouring_shutwr_udp_rebind: backend=" backend " shutwr_pause_ticks=" (str (nth 0 shut))
+                " shutwr_pause_adds=" (str (nth 1 shut)) " shutwr_write_ms=" (str (nth 2 shut))
+                " udp_rebind=" (str rb) "/20 future_vma_delta=" (str dv) " stalled_owner=" stall))
     0))

@@ -10,20 +10,15 @@
 (import acr_h2 :as h2)
 (import acr_tls :as tls)
 (import acr_http :as http)
+(import acr_https_helpers :only (tls-fd tls-c-key-slot tls-c-iv tls-s-key-slot tls-s-iv rec-nonce rec-header read-record-tag))
+(import acr_test_helpers :only (now-ms))
+(import acr_actor_helpers :only (sleep-ms))
 
 ;; Abort the fixture with a diagnostic when ok is false.
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok
     (progn (print (cat "  [ok] " label)) t)
     (error (cat "t_r15_acr_h2_tls_https_sec FAIL: " label))))
-
-;; Current monotonic time in milliseconds.
-(def- now-ms () -> i64 !io
-  (fx/ (sys-time-ns) 1000000))
-
-;; Sleep the calling actor for ms milliseconds.
-(def- sleep-ms ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
 
 ;; Repeat chunk k times.
 (def- rep-str ((chunk str) (k i64) (acc (list str))) -> str
@@ -45,19 +40,15 @@
     (if (fx< at 0)
       -1
       (let ((nl (bytes-find-byte st at 10)))
-        (int (string-filter-digits (sub st (fx+ at 6) (if (fx< nl 0) (len st) nl))))))))
+        (int (string-filter-digits (sub st (fx+ at 6) (if (fx< nl 0) (len st) nl)) 0 nil))))))
 
-;; Keep only ASCII digits of s (the VmHWM line carries a unit suffix and padding).
-(def- string-filter-digits ((s str)) -> str
-  (digits-loop s 0 (len s) nil))
-
-;; Collect ASCII digit bytes of s[i..n) in order.
-(def- digits-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n)
+;; Keep only the ASCII digits of s[i..] after the reversed digits in acc (the VmHWM line carries a unit suffix
+;; and padding).
+(def- string-filter-digits ((s str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len s))
     (bytes-concat (reverse acc))
     (let ((c (byte s i)))
-      (digits-loop s (fx+ i 1) n
-        (if (and (fx>= c 48) (fx<= c 57)) (cons (bytes-byte c) acc) acc)))))
+      (string-filter-digits s (fx+ i 1) (if (and (fx>= c 48) (fx<= c 57)) (cons (bytes-byte c) acc) acc)))))
 
 ;; ---------------------------------------------------------------------------
 ;; H1: HPACK decoded header-list bomb
@@ -85,10 +76,13 @@
 ;; Smallest of three decode timings: this devserver is shared, so a single sample can be stretched by
 ;; unrelated load while the work itself is microseconds.
 (def- best-decode-ms ((block str)) -> i64 !io
-  (let ((a (time-decode block))
-        (b (time-decode block))
-        (c (time-decode block)))
-    (fx-min3 a b c)))
+  (fx-min3 (time-decode block) (time-decode block) (time-decode block)))
+
+;; Decode block with a fresh 4096-byte table: the decoded field count, or -1 when the decoder rejects it.
+(def- hpack-count ((block str)) -> i64
+  (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) block)
+    ((h2/HpackOk pairs _c) (len pairs))
+    (_ -1)))
 
 ;; Smallest of three fixnums.
 (def- fx-min3 ((a i64) (b i64) (c i64)) -> i64
@@ -99,30 +93,16 @@
 ;; header values, and must do it in well under 50 ms.
 (def- test-h1-decoder-bomb () -> bool !io
   (let* ((block (cat (bomb-seed 4000) (bomb-refs 12000)))
-         (res (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) block))
+         (res (hpack-count block))
          (ms (best-decode-ms block)))
-    (check (cat "H1 12k-reference HPACK bomb rejected (block=" (str (len block)) " B)")
-      (match res
-        ((h2/HpackErr _d) t)
-        (_ nil)))
+    (check (cat "H1 12k-reference HPACK bomb rejected (block=" (str (len block)) " B)") (fx< res 0))
     (check (cat "H1 bomb rejected in " (str ms) " ms (best of 3, < 50 ms)") (fx< ms 50))
     ;; A header list inside the advertised bounds still decodes.
     (check "H1 ordinary header list still decodes"
-      (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096)
-               (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
-                      (list (cons ":method" "GET") (cons ":path" "/") (cons ":scheme" "http")
-                            (cons ":authority" "raw") (cons "cookie" "a=1"))
-                      nil)))
-        ((h2/HpackOk pairs _c) (fx= (len pairs) 5))
-        (_ nil)))
+      (fx= (hpack-count (enc-req-with "GET" "/" (list (cons "cookie" "a=1")))) 5))
     (check "H1 header-list budget also bounds a flood of tiny indexed fields"
-      (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) (cat (bomb-seed 1) (bomb-refs 2000)))
-        ((h2/HpackErr _d2) t)
-        (_ nil)))
-    (check "H1 a few hundred tiny fields still decode"
-      (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 4096) (cat (bomb-seed 1) (bomb-refs 300)))
-        ((h2/HpackOk pairs2 _c2) (fx= (len pairs2) 301))
-        (_ nil)))
+      (fx< (hpack-count (cat (bomb-seed 1) (bomb-refs 2000))) 0))
+    (check "H1 a few hundred tiny fields still decode" (fx= (hpack-count (cat (bomb-seed 1) (bomb-refs 300))) 301))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -138,14 +118,19 @@
         (net/acr-tcp-write-opt fd (cat (h2/acr-h2-preface) settings bytes) 5000)
         fd))))
 
-;; Connect to an h2c server and send the preface plus bytes.
+;; Connect to an h2c server and send the preface, default SETTINGS, then bytes.
 (def- raw-connect ((port i64) (bytes str)) -> i64 !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
-    (if (null fd)
-      (error "t_r15 FAIL: raw connect")
-      (progn
-        (net/acr-tcp-write-opt fd (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil) bytes) 5000)
-        fd))))
+  (raw-connect-settings port (h2/acr-h2-frame-settings nil) bytes))
+
+;; buf plus whatever one read (waiting up to ms) brings, or nil once the deadline passed or the peer closed.
+(def- read-more ((fd i64) (buf str) (ms i64) (deadline i64)) -> (? str) !io
+  (if (fx<= (fx- deadline (now-ms)) 0)
+    nil
+    (let ((chunk (net/acr-tcp-read-opt fd 262144 ms)))
+      (cond
+        ((null chunk) buf)
+        ((fx= (len chunk) 0) nil)
+        (t (cat buf chunk))))))
 
 ;; Scan buffered frames for a GOAWAY, returning (cons error-code leftover) or (cons -1 leftover).
 (def- scan-goaway ((buf str)) -> (pair i64 str)
@@ -156,19 +141,6 @@
        (scan-goaway rest)))
     (_ (cons -1 buf))))
 
-;; Read until a GOAWAY arrives or the deadline passes, returning its error code or -1.
-(def- await-goaway ((fd i64) (buf str) (deadline i64)) -> i64 !io
-  (let ((hit (scan-goaway buf)))
-    (cond
-      ((fx>= (car hit) 0) (car hit))
-      ((fx<= (fx- deadline (now-ms)) 0) -1)
-      (t
-       (let ((chunk (net/acr-tcp-read-opt fd 65536 300)))
-         (cond
-           ((null chunk) (await-goaway fd buf deadline))
-           ((fx= (len chunk) 0) -1)
-           (t (await-goaway fd (cat buf chunk) deadline))))))))
-
 ;; Handler used by every raw HTTP/2 phase.
 (def- r15-h2-handler ((req h2/H2ReqMap)) -> h2/H2RespMap
   (h2/acr-h2-response 200 (map "content-type" "text/plain") (cat "ok:" (h2/acr-h2-req-path req))))
@@ -177,19 +149,24 @@
 (def- hdr-frame ((sid i64) (flags i64) (block str)) -> str
   (h2/acr-h2-encode-frame 1 flags sid block))
 
+;; HPACK-encode one request header list followed by extra fields with a fresh encoder.
+(def- enc-req-with ((method str) (path str) (extra (list (pair str str)))) -> str
+  (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+         (append (list (cons ":method" method) (cons ":path" path) (cons ":scheme" "http")
+                       (cons ":authority" "raw"))
+                 extra)
+         nil)))
+
 ;; HPACK-encode one request header list with a fresh encoder.
 (def- enc-req ((method str) (path str)) -> str
-  (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
-         (list (cons ":method" method) (cons ":path" path) (cons ":scheme" "http")
-               (cons ":authority" "raw"))
-         nil)))
+  (enc-req-with method path nil))
 
 ;; The server must answer the same bomb with a GOAWAY instead of decoding it.
 (def- test-h1-server-bomb ((port i64)) -> bool !io
   (let* ((block (cat (enc-req "GET" "/bomb") (bomb-seed 4000) (bomb-refs 12000)))
          (t0 (now-ms))
          (fd (raw-connect port (hdr-frame 1 5 block)))
-         (code (await-goaway fd "" (fx+ (now-ms) 5000)))
+         (code (car (collect-until-goaway fd "" 0 (fx+ (now-ms) 5000))))
          (ms (fx- (now-ms) t0)))
     (net/acr-tcp-close fd)
     (check (cat "H1 server answers header bomb with GOAWAY COMPRESSION_ERROR (code=" (str code)
@@ -198,17 +175,10 @@
 
 ;; Repeated fields are joined once: 200 cookies must come back as one "; "-joined value.
 (def- test-h1-dup-join ((port i64)) -> bool !io
-  (let* ((cookies (cookie-pairs 200 nil))
-         (block (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
-                       (append (list (cons ":method" "GET") (cons ":path" "/dups")
-                                     (cons ":scheme" "http") (cons ":authority" "raw"))
-                               cookies)
-                       nil)))
+  (let* ((block (enc-req-with "GET" "/dups" (cookie-pairs 200 nil)))
          (t0 (now-ms))
-         (fd (raw-connect port (hdr-frame 1 5 block)))
-         (ok (await-status-ok fd "" (fx+ (now-ms) 5000)))
+         (ok (await-done-close (raw-connect port (hdr-frame 1 5 block)) "" 1 5000))
          (ms (fx- (now-ms) t0)))
-    (net/acr-tcp-close fd)
     (check (cat "H1 200 repeated cookie fields served in " (str ms) " ms (O(N) join)") (and ok (fx< ms 5000)))))
 
 ;; n distinct cookie fields.
@@ -226,18 +196,14 @@
        ((and (fx= (h2/h2frame-stream-id f) sid)
              (not (fx= (fxand (h2/h2frame-flags f) 1) 0))) t)
        (t (await-stream-done fd rest sid deadline))))
-    (_
-     (if (fx<= (fx- deadline (now-ms)) 0)
-       nil
-       (let ((chunk (net/acr-tcp-read-opt fd 65536 300)))
-         (cond
-           ((null chunk) (await-stream-done fd buf sid deadline))
-           ((fx= (len chunk) 0) nil)
-           (t (await-stream-done fd (cat buf chunk) sid deadline))))))))
+    (_ (let ((more (read-more fd buf 300 deadline)))
+         (if (null more) nil (await-stream-done fd more sid deadline))))))
 
-;; Wait for stream 1 to complete.
-(def- await-status-ok ((fd i64) (buf str) (deadline i64)) -> bool !io
-  (await-stream-done fd buf 1 deadline))
+;; Wait up to ms for stream sid on fd to complete (buf holds bytes already read), then close fd.
+(def- await-done-close ((fd i64) (buf str) (sid i64) (ms i64)) -> bool !io
+  (let ((ok (await-stream-done fd buf sid (fx+ (now-ms) ms))))
+    (net/acr-tcp-close fd)
+    ok))
 
 ;; ---------------------------------------------------------------------------
 ;; H2: PING / SETTINGS control-frame flood
@@ -278,13 +244,8 @@
 
 ;; Read whatever the peer still has buffered for us until EOF or the deadline.
 (def- drain-rest ((fd i64) (buf str) (deadline i64)) -> str !io
-  (if (fx<= (fx- deadline (now-ms)) 0)
-    buf
-    (let ((chunk (net/acr-tcp-read-opt fd 262144 100)))
-      (cond
-        ((null chunk) (drain-rest fd buf deadline))
-        ((fx= (len chunk) 0) buf)
-        (t (drain-rest fd (cat buf chunk) deadline))))))
+  (let ((more (read-more fd buf 100 deadline)))
+    (if (null more) buf (drain-rest fd more deadline))))
 
 ;; A 100k PING flood must end with GOAWAY ENHANCE_YOUR_CALM and must not grow process memory.
 (def- test-h2-ping-flood ((port i64)) -> bool (!io !fs-ro !actors)
@@ -304,10 +265,8 @@
     (check (cat "H2 PING flood grew peak RSS by " (str grew) " KiB (< 50 MiB)")
       (and (fx>= rss0 0) (fx< grew 51200)))
     ;; The listener keeps serving new connections after shedding the flood.
-    (let* ((fd2 (raw-connect port (hdr-frame 1 5 (enc-req "GET" "/after-flood"))))
-           (ok (await-status-ok fd2 "" (fx+ (now-ms) 5000))))
-      (net/acr-tcp-close fd2)
-      (check "H2 server still serves new connections after the flood" ok))))
+    (check "H2 server still serves new connections after the flood"
+      (await-done-close (raw-connect port (hdr-frame 1 5 (enc-req "GET" "/after-flood"))) "" 1 5000))))
 
 ;; ---------------------------------------------------------------------------
 ;; M1: per-connection DATA buffering budget
@@ -401,24 +360,23 @@
                   -> (pair (list (pair i64 i64)) str) !io
   (let ((live (next-live-sid dead sid last-sid 32)))
     (cond
-      ((or (fx>= sent cap) (fx< live 0) (fx>= idle 10))
-       (let ((sc (poll-frames fd buf 300)))
-         (cons (append evs (scanres-events sc)) (scanres-rest sc))))
+      ((or (fx>= sent cap) (fx< live 0) (fx>= idle 10)) (push-finish fd buf evs))
       ((fx< win 16384)
        (let ((sc (poll-frames fd buf 200)))
          (push-rounds fd (scanres-rest sc) chunk (fx+ win (scanres-credit sc)) sent sid last-sid cap
            (if (fx= (scanres-credit sc) 0) (fx+ idle 1) 0)
            (mark-dead dead (scanres-events sc)) (append evs (scanres-events sc)))))
+      ((null (net/acr-tcp-write-opt fd (h2/acr-h2-encode-frame 0 0 live chunk) 5000)) (push-finish fd buf evs))
       (t
-       (let ((w (net/acr-tcp-write-opt fd
-                  (h2/acr-h2-encode-frame 0 0 live chunk) 5000)))
-         (if (null w)
-           (let ((sc (poll-frames fd buf 300)))
-             (cons (append evs (scanres-events sc)) (scanres-rest sc)))
-           (let ((sc (poll-frames fd buf 0)))
-             (push-rounds fd (scanres-rest sc) chunk (fx+ (fx- win 16384) (scanres-credit sc))
-               (fx+ sent 16384) (fx+ live 2) last-sid cap 0
-               (mark-dead dead (scanres-events sc)) (append evs (scanres-events sc))))))))))
+       (let ((sc (poll-frames fd buf 0)))
+         (push-rounds fd (scanres-rest sc) chunk (fx+ (fx- win 16384) (scanres-credit sc))
+           (fx+ sent 16384) (fx+ live 2) last-sid cap 0
+           (mark-dead dead (scanres-events sc)) (append evs (scanres-events sc))))))))
+
+;; End a push: every event so far plus those arriving within 300 ms, and the bytes left over.
+(def- push-finish ((fd i64) (buf str) (evs (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) str) !io
+  (let ((sc (poll-frames fd buf 300)))
+    (cons (append evs (scanres-events sc)) (scanres-rest sc))))
 
 ;; Unread request bodies are capped per connection: streams past the budget are shed with
 ;; ENHANCE_YOUR_CALM while the connection keeps serving, and process memory stays bounded.
@@ -442,9 +400,7 @@
       (and (fx>= rss0 0) (fx< (fx- rss1 rss0) 65536)))
     ;; The connection is still healthy: a fresh stream completes normally.
     (net/acr-tcp-write-opt fd (hdr-frame 101 5 (enc-req "GET" "/after-shed")) 5000)
-    (let ((ok (await-stream-done fd (cdr res) 101 (fx+ (now-ms) 5000))))
-      (net/acr-tcp-close fd)
-      (check "M1 connection keeps serving after shedding a stream" ok))))
+    (check "M1 connection keeps serving after shedding a stream" (await-done-close fd (cdr res) 101 5000))))
 
 ;; Write n DATA frames of chunk on sid without END_STREAM, replenishing from the connection window the
 ;; server grants so the push never violates flow control.
@@ -463,26 +419,24 @@
          (let ((sc (poll-frames fd "" 0)))
            (push-body fd sid chunk (fx- n 1) (fx+ (fx- win (len chunk)) (scanres-credit sc)) 0)))))))
 
-;; HPACK-encode one trailer field list with a fresh encoder.
-(def- enc-trailers () -> str
-  (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) (list (cons "x-trailer" "done")) nil)))
+;; Upload 64 x 16 KiB chunk on stream sid, then end the body with a trailer field list (x-trailer: done).
+(def- trailer-upload ((fd i64) (sid i64) (chunk str)) -> (? i64) !io
+  (net/acr-tcp-write-opt fd (hdr-frame sid 4 (enc-req "POST" "/upload")) 5000)
+  (push-body fd sid chunk 64 65535 0)
+  (net/acr-tcp-write-opt fd (hdr-frame sid 5 (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+                                                   (list (cons "x-trailer" "done")) nil)))
+    5000))
 
 ;; A body completed by trailers must release its buffered bytes, so the connection keeps flowing and a
 ;; second upload of the same size still completes (a leaked budget would stall it).
 (def- test-m1-trailer-release ((port i64)) -> bool !io
   (let* ((fd (raw-connect port ""))
          (chunk (rep-str "t" 16384 nil)))
-    (net/acr-tcp-write-opt fd (hdr-frame 1 4 (enc-req "POST" "/upload")) 5000)
-    (push-body fd 1 chunk 64 65535 0)
-    (net/acr-tcp-write-opt fd (hdr-frame 1 5 (enc-trailers)) 5000)
-    (let ((ok1 (await-status-ok fd "" (fx+ (now-ms) 10000))))
-      (check "M1 trailers complete a buffered body" ok1)
-      (net/acr-tcp-write-opt fd (hdr-frame 3 4 (enc-req "POST" "/upload")) 5000)
-      (push-body fd 3 chunk 64 65535 0)
-      (net/acr-tcp-write-opt fd (hdr-frame 3 5 (enc-trailers)) 5000)
-      (let ((ok2 (await-stream-done fd "" 3 (fx+ (now-ms) 10000))))
-        (net/acr-tcp-close fd)
-        (check "M1 a second trailer-terminated upload still completes (budget released)" ok2)))))
+    (trailer-upload fd 1 chunk)
+    (check "M1 trailers complete a buffered body" (await-stream-done fd "" 1 (fx+ (now-ms) 10000)))
+    (trailer-upload fd 3 chunk)
+    (check "M1 a second trailer-terminated upload still completes (budget released)"
+      (await-done-close fd "" 3 10000))))
 
 ;; Poll frames until both s1 and s2 are marked dead (completed or reset), GOAWAY, EOF, or deadline.
 (def- poll-until-answered ((fd i64) (buf str) (dead (map i64 bool)) (evs (list (pair i64 i64)))
@@ -492,15 +446,10 @@
          (dead1 (mark-dead dead (scanres-events sc0)))
          (buf1 (scanres-rest sc0))
          (rem (fx- deadline (now-ms))))
-    (cond
-      ((or (and (has dead1 s1) (has dead1 s2)) (has dead1 0)) (cons evs1 buf1))
-      ((fx<= rem 0) (cons evs1 buf1))
-      (t
-       (let ((chunk (net/acr-tcp-read-opt fd 262144 (if (fx< rem 300) rem 300))))
-         (cond
-           ((null chunk) (poll-until-answered fd buf1 dead1 evs1 s1 s2 deadline))
-           ((fx= (len chunk) 0) (cons evs1 buf1))
-           (t (poll-until-answered fd (cat buf1 chunk) dead1 evs1 s1 s2 deadline))))))))
+    (if (or (and (has dead1 s1) (has dead1 s2)) (has dead1 0))
+      (cons evs1 buf1)
+      (let ((more (read-more fd buf1 (if (fx< rem 300) rem 300) deadline)))
+        (if (null more) (cons evs1 buf1) (poll-until-answered fd more dead1 evs1 s1 s2 deadline))))))
 
 ;; Two concurrent 9 MiB uploads cross the 16 MiB connection budget. Neither may deadlock: each stream
 ;; must end with an answer, either completing or shed with ENHANCE_YOUR_CALM, and the connection must
@@ -528,9 +477,7 @@
                 (str calm) " shed, " (str other) " unexpected [" codes "], " (str ms) " ms)")
       (and (fx>= (fx+ done calm) 2) (fx= other 0) (fx< ms 30000)))
     (net/acr-tcp-write-opt fd (hdr-frame 11 5 (enc-req "GET" "/after-uploads")) 5000)
-    (let ((ok (await-stream-done fd (cdr ans) 11 (fx+ (now-ms) 5000))))
-      (net/acr-tcp-close fd)
-      (check "H3-regression connection still serves after the budget bit" ok))))
+    (check "H3-regression connection still serves after the budget bit" (await-done-close fd (cdr ans) 11 5000))))
 
 ;; A SETTINGS frame whose INITIAL_WINDOW_SIZE overflows an open stream window must answer
 ;; GOAWAY(FLOW_CONTROL_ERROR) and never acknowledge settings it did not apply (RFC 9113 Section 6.5).
@@ -560,14 +507,8 @@
          ((and (fx= ft 4) (not (fx= (fxand (h2/h2frame-flags f) 1) 0)))
           (collect-until-goaway fd rest (fx+ acks 1) deadline))
          (t (collect-until-goaway fd rest acks deadline)))))
-    (_
-     (if (fx<= (fx- deadline (now-ms)) 0)
-       (cons -1 acks)
-       (let ((chunk (net/acr-tcp-read-opt fd 262144 300)))
-         (cond
-           ((null chunk) (collect-until-goaway fd buf acks deadline))
-           ((fx= (len chunk) 0) (cons -1 acks))
-           (t (collect-until-goaway fd (cat buf chunk) acks deadline))))))))
+    (_ (let ((more (read-more fd buf 300 deadline)))
+         (if (null more) (cons -1 acks) (collect-until-goaway fd more acks deadline))))))
 
 ;; A client GOAWAY ends the connection promptly (the coordinator stops its reader instead of leaving it
 ;; parked on credit), and the listener keeps serving.
@@ -579,10 +520,8 @@
     (net/acr-tcp-close fd)
     (check (cat "M5 client GOAWAY after a burst closes the connection promptly (" (str ms) " ms)")
       (and closed (fx< ms 3000)))
-    (let* ((fd2 (raw-connect port (hdr-frame 1 5 (enc-req "GET" "/after-goaway"))))
-           (ok (await-status-ok fd2 "" (fx+ (now-ms) 5000))))
-      (net/acr-tcp-close fd2)
-      (check "M5 server still serves after a reader-stopping exit" ok))))
+    (check "M5 server still serves after a reader-stopping exit"
+      (await-done-close (raw-connect port (hdr-frame 1 5 (enc-req "GET" "/after-goaway"))) "" 1 5000))))
 
 ;; n PING frames back to back.
 (def- ping-burst ((n i64)) -> str
@@ -599,46 +538,6 @@
 ;; ---------------------------------------------------------------------------
 ;; H4 / LOW: HTTPS stream hand-off, zero-length records, non-blocking accepts
 ;; ---------------------------------------------------------------------------
-
-;; Raw TCP descriptor behind a TLSConnection (all 11 positions, fd first).
-(def- tls-fd ((conn tls/TLSConnection)) -> i64
-  (match conn
-    ((tls/TLSConnection fd _c _ck _civ _sk _siv _cs _ss _csec _ssec _m) fd)))
-
-;; Client write key SecretSlot of a TLSConnection.
-(def- tls-c-key-slot ((conn tls/TLSConnection)) -> i64
-  (at (tls/acr-tls-dir-slots conn) 1))
-
-;; Client write IV of a TLSConnection.
-(def- tls-c-iv ((conn tls/TLSConnection)) -> str
-  (match conn
-    ((tls/TLSConnection _fd _c _ck civ _sk _siv _cs _ss _csec _ssec _m) civ)))
-
-;; Server write key SecretSlot of a TLSConnection.
-(def- tls-s-key-slot ((conn tls/TLSConnection)) -> i64
-  (at (tls/acr-tls-dir-slots conn) 2))
-
-;; Server write IV of a TLSConnection.
-(def- tls-s-iv ((conn tls/TLSConnection)) -> str
-  (match conn
-    ((tls/TLSConnection _fd _c _ck _civ _sk siv _cs _ss _csec _ssec _m) siv)))
-
-;; XOR the right-aligned 8-byte record sequence number into a 12-byte IV (RFC 8446 5.3).
-(def- rec-nonce ((iv str) (seq i64)) -> str
-  (nonce-loop iv seq 0 nil))
-
-;; Build the nonce byte by byte, XORing the sequence number into the last 8 positions.
-(def- nonce-loop ((iv str) (seq i64) (i i64) (acc (list str))) -> str
-  (if (fx>= i 12)
-    (bytes-concat (reverse acc))
-    (let* ((shift (fx* (fx- 11 i) 8))
-           (sb (if (fx< i 4) 0 (fxand (fxshr seq shift) 255))))
-      (nonce-loop iv seq (fx+ i 1) (cons (bytes-byte (fxxor (byte iv i) sb)) acc)))))
-
-;; TLS 1.3 record header for an application data record of clen ciphertext bytes.
-(def- rec-header ((clen i64)) -> str
-  (bytes-concat (list (bytes-byte 23) (bytes-byte 3) (bytes-byte 3)
-                      (bytes-byte (fxand (fxshr clen 8) 255)) (bytes-byte (fxand clen 255)))))
 
 ;; Map TLS 1.3 cipher suite to SecretSlot AEAD alg ID (1=AES-128-GCM, 2=AES-256-GCM, 3=ChaCha20-Poly1305).
 (def- rec-slot-alg ((cipher i64)) -> i64
@@ -660,33 +559,13 @@
       nil
       (sub pt 0 (fx- (len pt) 1)))))
 
-;; Read one complete TLS record from fd starting with buf, tagging the result as 'ok, 'eof, or 'timeout
-;; so callers can distinguish an immediate peer close (TCP FIN) from a stalled socket hitting the deadline.
-(def- read-record-tag ((fd i64) (buf str) (deadline i64)) -> (pair sym (? (pair str str))) !io
-  (if (and (fx>= (len buf) 5)
-           (fx>= (len buf) (fx+ 5 (fxor (fxshl (byte buf 3) 8) (byte buf 4)))))
-    (let ((end (fx+ 5 (fxor (fxshl (byte buf 3) 8) (byte buf 4)))))
-      (cons 'ok (cons (sub buf 0 end) (sub buf end (len buf)))))
-    (let ((rem (fx- deadline (now-ms))))
-      (if (fx<= rem 0)
-        (cons 'timeout nil)
-        (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx< rem 500) rem 500))))
-          (cond
-            ((null chunk) (read-record-tag fd buf deadline))
-            ((fx= (len chunk) 0) (cons 'eof nil))
-            (t (read-record-tag fd (cat buf chunk) deadline))))))))
-
-;; Read one complete TLS record from fd starting with buf, returning (cons record leftover) or nil.
-(def- read-record ((fd i64) (buf str) (deadline i64)) -> (? (pair str str)) !io
-  (cdr (read-record-tag fd buf deadline)))
-
 ;; Decrypt consecutive server application data records until the body of an HTTP response is complete,
 ;; returning (cons response leftover) or nil. Counts records through seq.
 (def- read-http-records ((fd i64) (cipher i64) (key-slot i64) (iv str) (seq i64) (buf str) (acc str)
                          (deadline i64)) -> (? (pair str str)) !io
   (if (and (fx> (len acc) 0) (fx>= (string-find acc "\r\n\r\n" 0) 0) (http-body-complete acc))
     (cons acc buf)
-    (let ((rd (read-record fd buf deadline)))
+    (let ((rd (cdr (read-record-tag fd buf deadline))))
       (if (null rd)
         nil
         (let* ((rec (car rd))
@@ -706,15 +585,8 @@
       ((fx< cl 0) t)
       (t
        (let* ((nl (bytes-find-byte resp cl 13))
-              (n (int (string-filter-digits (sub resp (fx+ cl 16) (if (fx< nl 0) (len resp) nl))))))
+              (n (int (string-filter-digits (sub resp (fx+ cl 16) (if (fx< nl 0) (len resp) nl)) 0 nil))))
          (fx>= (fx- (len resp) (fx+ hdr-end 4)) n))))))
-
-;; Count TLS records still arriving on fd until EOF or the deadline.
-(def- count-records ((fd i64) (buf str) (acc i64) (deadline i64)) -> i64 !io
-  (let ((rd (read-record fd buf deadline)))
-    (if (null rd)
-      acc
-      (count-records fd (cdr rd) (fx+ acc 1) deadline))))
 
 ;; Count and discard every (down pid reason) notice already queued in this actor's mailbox.
 (def- count-downs ((n i64)) -> i64 !actors
@@ -755,30 +627,54 @@
      (stream-numbered st (fx+ i 1) k))
     (t nil)))
 
+;; Producer side of a cross-actor end: end st and send to the result with its latency.
+(def- end-and-report ((st http/HttpStreamHandle) (to (pid ProdAns))) -> bool (!io !actors)
+  (let* ((t0 (now-ms))
+         (r1 (http/acr-http-stream-end st))
+         (ms (fx- (now-ms) t0)))
+    (send to (ProdDone r1 ms))))
+
+;; Producer side on an exited writer: chunk then end st, sending to whether both failed and each latency.
+(def- dead-writer-report ((st http/HttpStreamHandle) (to (pid ProdAns))) -> bool (!io !actors)
+  (let* ((t0 (now-ms))
+         (ok-c (http/acr-http-stream-chunk st "after-exit"))
+         (ms-c (fx- (now-ms) t0))
+         (t1 (now-ms))
+         (r2 (http/acr-http-stream-end st))
+         (ms-e (fx- (now-ms) t1)))
+    (send to (ProdDead (and (not ok-c) (not (get r2 ':ok))) ms-c ms-e))))
+
+;; Handler side of a cross-actor end: the producer's stream-end result when it took under 1 s, else a 500
+;; whose body names tag.
+(def- await-prod-done ((tag str)) -> http/HttpHandlerOut !actors
+  (recv-match
+    ((ProdDone r1 ms) (if (fx< ms 1000) r1 (http/acr-http-text 500 (cat tag "-slow:" (str ms)))))
+    ((:after 5000) (http/acr-http-text 500 (cat tag "-timeout")))))
+
+;; Handler side on an exited writer: r1 when the producer's chunk and end both failed within 1 s each, else a
+;; 500 whose body names tag.
+(def- await-prod-dead ((tag str) (r1 http/HttpStreamDone)) -> http/HttpHandlerOut !actors
+  (recv-match
+    ((ProdDead ok-dead ms-c ms-e)
+     (if (and ok-dead (fx< ms-c 1000) (fx< ms-e 1000))
+       r1
+       (http/acr-http-text 500 (cat tag "-bad:" (str ms-c) "," (str ms-e)))))
+    ((:after 5000) (http/acr-http-text 500 (cat tag "-timeout")))))
+
 ;; Long-lived SSE hub producer: writes chunks (and optionally ends streams) handed to it by connection
 ;; actors, then reports any stale down notices left in its mailbox.
 (def- hub-actor-loop () -> sym (!io !actors)
   (recv-match
     ((HubEnd st k to)
-     (let* ((_ok (stream-numbered st 1 k))
-            (t0 (now-ms))
-            (r1 (http/acr-http-stream-end st))
-            (ms (fx- (now-ms) t0)))
-       (send to (ProdDone r1 ms))
-       (hub-actor-loop)))
+     (stream-numbered st 1 k)
+     (end-and-report st to)
+     (hub-actor-loop))
     ((HubChunksOnly st k to)
-     (let ((ok (stream-numbered st 1 k)))
-       (send to (ProdChunksDone ok))
-       (hub-actor-loop)))
+     (send to (ProdChunksDone (stream-numbered st 1 k)))
+     (hub-actor-loop))
     ((HubDead st to)
-     (let* ((t0 (now-ms))
-            (ok-c (http/acr-http-stream-chunk st "after-exit"))
-            (ms-c (fx- (now-ms) t0))
-            (t1 (now-ms))
-            (r2 (http/acr-http-stream-end st))
-            (ms-e (fx- (now-ms) t1)))
-       (send to (ProdDead (and (not ok-c) (not (get r2 ':ok))) ms-c ms-e))
-       (hub-actor-loop)))
+     (dead-writer-report st to)
+     (hub-actor-loop))
     ((HubCount to)
      (send to (HubDowns (count-downs 0)))
      (hub-actor-loop))
@@ -870,43 +766,21 @@
               (_c (spawn (lambda ()
                            (http/acr-http-stream-chunk s1 "c1")
                            (http/acr-http-stream-chunk s1 "c2")
-                           (let* ((t0 (now-ms))
-                                  (r1 (http/acr-http-stream-end s1))
-                                  (ms (fx- (now-ms) t0)))
-                             (send me (ProdDone r1 ms))))
+                           (end-and-report s1 me))
                          nil)))
-         (recv-match
-           ((ProdDone r1 ms)
-            (if (fx< ms 1000) r1 (http/acr-http-text 500 (cat "child-end-slow:" (str ms)))))
-           ((:after 5000) (http/acr-http-text 500 "child-end-timeout")))))
+         (await-prod-done "child-end")))
       ((equal path "/child-end-exited")
        (let* (((me (pid ProdAns)) (self))
               (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain")))
               (_c1 (http/acr-http-stream-chunk s1 "before-exit"))
               (r1 (http/acr-http-stream-end s1))
-              (_c (spawn (lambda ()
-                           (let* ((t0 (now-ms))
-                                  (ok-c (http/acr-http-stream-chunk s1 "after-exit"))
-                                  (ms-c (fx- (now-ms) t0))
-                                  (t1 (now-ms))
-                                  (r2 (http/acr-http-stream-end s1))
-                                  (ms-e (fx- (now-ms) t1)))
-                             (send me (ProdDead (and (not ok-c) (not (get r2 ':ok))) ms-c ms-e))))
-                         nil)))
-         (recv-match
-           ((ProdDead ok-dead ms-c ms-e)
-            (if (and ok-dead (fx< ms-c 1000) (fx< ms-e 1000))
-              r1
-              (http/acr-http-text 500 (cat "child-exited-bad:" (str ms-c) "," (str ms-e)))))
-           ((:after 5000) (http/acr-http-text 500 "child-exited-timeout")))))
+              (_c (spawn (lambda () (dead-writer-report s1 me)) nil)))
+         (await-prod-dead "child-exited" r1)))
       ((equal path "/hub-end")
        (let* (((me (pid ProdAns)) (self))
               (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
          (send hub (HubEnd s1 5 me))
-         (recv-match
-           ((ProdDone r1 ms)
-            (if (fx< ms 1000) r1 (http/acr-http-text 500 (cat "hub-end-slow:" (str ms)))))
-           ((:after 5000) (http/acr-http-text 500 "hub-end-timeout")))))
+         (await-prod-done "hub-end")))
       ((equal path "/hub-chunk")
        (let* (((me (pid ProdAns)) (self))
               (s1 (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
@@ -921,12 +795,7 @@
               (_c1 (http/acr-http-stream-chunk s1 "before-exit"))
               (r1 (http/acr-http-stream-end s1)))
          (send hub (HubDead s1 me))
-         (recv-match
-           ((ProdDead ok-dead ms-c ms-e)
-            (if (and ok-dead (fx< ms-c 1000) (fx< ms-e 1000))
-              r1
-              (http/acr-http-text 500 (cat "hub-dead-bad:" (str ms-c) "," (str ms-e)))))
-           ((:after 5000) (http/acr-http-text 500 "hub-dead-timeout")))))
+         (await-prod-dead "hub-dead" r1)))
       ((equal path "/stream")
        (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
          (stream-n st 200)
@@ -937,18 +806,12 @@
 ;; A handler that starts a stream and then returns a normal response must produce exactly one
 ;; application data record on the wire: a second one would repeat an AES-GCM nonce.
 (def- test-h4-stream-handoff ((port i64) (pub str)) -> bool (!io !fs-ro)
-  (let ((conn (tls/acr-tls-connect-pinned "127.0.0.1" port pub 10000)))
-    (check "H4 pinned TLS connect" (not (null conn)))
-    (if (null conn)
+  (let ((r (probe-https-wire port pub "/evil-stream" "keep-alive")))
+    (check "H4 pinned TLS connect" (not (null r)))
+    (if (null r)
       nil
-      (let* ((fd (tls-fd conn))
-             (cipher (tls/acr-tls-cipher conn))
-             (req (cat "GET /evil-stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"))
-             (_w (net/acr-tcp-write-opt fd (rec-seal cipher (tls-c-key-slot conn) (tls-c-iv conn) 0 req) 5000))
-             (n (count-records fd "" 0 (fx+ (now-ms) 5000))))
-        (tls/acr-tls-close-scrub conn)
-        (check (cat "H4 stream hand-off then normal return emits exactly 1 TLS record (got " (str n) ")")
-          (fx= n 1))))))
+      (check (cat "H4 stream hand-off then normal return emits exactly 1 TLS record (got " (str (at r 0)) ")")
+        (fx= (at r 0) 1)))))
 
 ;; First sequence number below limit under which a record body opens, or -1.
 (def- find-seq ((cipher i64) (key-slot i64) (iv str) (hdr str) (body str) (sq i64) (limit i64)) -> i64
@@ -992,6 +855,23 @@
       (probe-wire-burst port pub path (fx- n 1)
         (if (and (not (null r)) (fx= (at r 1) 0) (fx= (at r 2) 1)) (fx+ ok 1) ok)))))
 
+;; Probe path over the wire and check label: 0 nonce reuses, prompt EOF, and at least lo and (unless hi is
+;; negative) at most hi server records.
+(def- check-wire ((port i64) (pub str) (path str) (conn-hdr str) (lo i64) (hi i64) (label str)) -> bool (!io !fs-ro)
+  (let ((r (probe-https-wire port pub path conn-hdr)))
+    (check label (and (not (null r)) (fx= (at r 1) 0) (fx>= (at r 0) lo) (or (fx< hi 0) (fx<= (at r 0) hi))
+                      (fx= (at r 2) 1)))))
+
+;; A pinned keep-alive HTTPS session, checked under label.
+(def- pinned-session ((port i64) (pub str) (label str)) -> (? http/HttpsSession) (!io !fs-ro)
+  (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pub 10000)))
+    (check label (not (null sess)))
+    sess))
+
+;; GET path on sess (nil once an earlier step failed), returning (cons next-session response) or nil.
+(def- sess-get ((sess (? http/HttpsSession)) (path str)) -> (? (pair http/HttpsSession http/HttpClientResp)) !io
+  (if (null sess) nil (http/acr-https-session-request sess "GET" path (map) "" 10000)))
+
 ;; A handler that streams twice, discards a finished stream for a plain reply, or leaves a first stream open
 ;; must neither reuse an AEAD nonce nor leak the accepted server TCP fd (clients must observe prompt TCP EOF).
 (def- test-twice-stream ((port i64) (pub str)) -> bool (!io !fs-ro)
@@ -1002,42 +882,25 @@
                   (str (at r1 1)) " nonce reuses, eof=" (str (at r1 2)))
         (and (fx= (at r1 1) 0) (fx>= (at r1 0) 3) (fx= (at r1 2) 1)))
       nil))
-  (let ((r2 (probe-https-wire port pub "/twice-no-end" "keep-alive")))
-    (check "TWICE-NO-END refused with prompt EOF and 0 nonce reuses"
-      (and (not (null r2)) (fx= (at r2 1) 0) (fx>= (at r2 0) 2) (fx= (at r2 2) 1))))
-  (let ((r3 (probe-https-wire port pub "/end-then-plain" "keep-alive")))
-    (check "END-THEN-PLAIN closed with prompt EOF and 0 nonce reuses"
-      (and (not (null r3)) (fx= (at r3 1) 0) (fx>= (at r3 0) 3) (fx= (at r3 2) 1))))
+  (check-wire port pub "/twice-no-end" "keep-alive" 2 -1 "TWICE-NO-END refused with prompt EOF and 0 nonce reuses")
+  (check-wire port pub "/end-then-plain" "keep-alive" 3 -1 "END-THEN-PLAIN closed with prompt EOF and 0 nonce reuses")
   ;; Returning the first stream's completion after a refused second start keeps the keep-alive session usable.
-  (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pub 10000)))
-    (check "TWICE-RET-R1 pinned session" (not (null sess)))
-    (if (null sess)
-      nil
-      (let ((k1 (http/acr-https-session-request sess "GET" "/twice-ret-r1" (map) "" 10000)))
-        (check "TWICE-RET-R1 first stream response received"
-          (and (not (null k1)) (equal (get (cdr k1) ':body) "first-ok")))
-        (if (null k1)
-          nil
-          (let ((k2 (http/acr-https-session-request (car k1) "GET" "/ping" (map) "" 10000)))
-            (check "TWICE-RET-R1 keep-alive follow-up served"
-              (and (not (null k2)) (equal (get (cdr k2) ':body) "pong")))
-            (if (null k2) nil (http/acr-https-session-close (car k2))))))))
+  (let* ((k1 (sess-get (pinned-session port pub "TWICE-RET-R1 pinned session") "/twice-ret-r1"))
+         (_c1 (check "TWICE-RET-R1 first stream response received"
+                (and (not (null k1)) (equal (get (cdr k1) ':body) "first-ok"))))
+         (k2 (sess-get (if (null k1) nil (car k1)) "/ping")))
+    (check "TWICE-RET-R1 keep-alive follow-up served" (and (not (null k2)) (equal (get (cdr k2) ':body) "pong")))
+    (if (null k2) nil (http/acr-https-session-close (car k2))))
   ;; Cross-actor acr-http-stream-start must be refused without writing so parent and child never reuse nonces.
-  (let ((rs1 (probe-https-wire port pub "/spawn-then-plain" "close")))
-    (check "SPAWN-THEN-PLAIN child refused with 0 nonce reuses"
-      (and (not (null rs1)) (fx= (at rs1 1) 0) (fx<= (at rs1 0) 2) (fx= (at rs1 2) 1))))
-  (let ((rs2 (probe-https-wire port pub "/spawn-twice" "close")))
-    (check "SPAWN-TWICE both children refused with 0 nonce reuses"
-      (and (not (null rs2)) (fx= (at rs2 1) 0) (fx<= (at rs2 0) 2) (fx= (at rs2 2) 1))))
+  (check-wire port pub "/spawn-then-plain" "close" 0 2 "SPAWN-THEN-PLAIN child refused with 0 nonce reuses")
+  (check-wire port pub "/spawn-twice" "close" 0 2 "SPAWN-TWICE both children refused with 0 nonce reuses")
   (let ((body1 (tls/acr-https-get-pinned "127.0.0.1" port "/spawn-then-plain" pub))
         (body2 (tls/acr-https-get-pinned "127.0.0.1" port "/spawn-twice" pub)))
     (check (cat "SPAWN-THEN-PLAIN body confirms refusal (got " (str body1) ")") (equal body1 "child-refused"))
     (check (cat "SPAWN-TWICE body confirms both refused (got " (str body2) ")") (equal body2 "both-refused")))
   ;; Missing :tls-owner must also fail closed without writing (both in child actors and in the owner actor).
-  (let ((rd (probe-https-wire port pub "/del-owner" "close"))
-        (body-d (tls/acr-https-get-pinned "127.0.0.1" port "/del-owner" pub)))
-    (check "DEL-OWNER missing :tls-owner refused with 0 nonce reuses"
-      (and (not (null rd)) (fx= (at rd 1) 0) (fx<= (at rd 0) 2) (fx= (at rd 2) 1)))
+  (check-wire port pub "/del-owner" "close" 0 2 "DEL-OWNER missing :tls-owner refused with 0 nonce reuses")
+  (let ((body-d (tls/acr-https-get-pinned "127.0.0.1" port "/del-owner" pub)))
     (check (cat "DEL-OWNER body confirms fail-closed refusal (got " (str body-d) ")")
       (equal body-d "del-owner-refused")))
   ;; Burst of aborted/twice-streamed connections must not leak server TCP fds.
@@ -1050,51 +913,50 @@
     (check (cat "FD-HYGIENE server open FDs bounded (before=" (str fd0) " after=" (str fd1) ")")
       (fx<= fd1 (fx+ fd0 4)))))
 
-;; Issue n sequential keep-alive requests to path, returning (cons next-sess max-ms) or (cons nil -1) on error.
-(def- ka-repeat-path ((sess http/HttpsSession) (path str) (want-body str) (n i64) (max-ms i64))
+;; Issue n sequential keep-alive requests to path, returning (cons next-sess max-ms), or (cons nil -1) on error
+;; or when sess is already nil.
+(def- ka-repeat-path ((sess (? http/HttpsSession)) (path str) (want-body str) (n i64) (max-ms i64))
                      -> (pair (? http/HttpsSession) i64) !io
-  (if (fx<= n 0)
-    (cons sess max-ms)
-    (let* ((t0 (now-ms))
-           (r (http/acr-https-session-request sess "GET" path (map) "" 10000))
-           (ms (fx- (now-ms) t0)))
-      (if (or (null r) (not (equal (get (cdr r) ':body) want-body)))
-        (cons nil -1)
-        (ka-repeat-path (car r) path want-body (fx- n 1) (if (fx> ms max-ms) ms max-ms))))))
+  (cond
+    ((null sess) (cons nil -1))
+    ((fx<= n 0) (cons sess max-ms))
+    (t
+     (let* ((t0 (now-ms))
+            (r (http/acr-https-session-request sess "GET" path (map) "" 10000))
+            (ms (fx- (now-ms) t0)))
+       (if (or (null r) (not (equal (get (cdr r) ':body) want-body)))
+         (cons nil -1)
+         (ka-repeat-path (car r) path want-body (fx- n 1) (if (fx> ms max-ms) ms max-ms)))))))
+
+;; Run n keep-alive GETs of path on sess expecting want-body, check the slowest took under 1000 ms (label, then
+;; the max), and return the next session or nil.
+(def- ka-step ((sess (? http/HttpsSession)) (label str) (path str) (want-body str) (n i64))
+              -> (? http/HttpsSession) !io
+  (let ((r (ka-repeat-path sess path want-body n 0)))
+    (check (cat label " max=" (str (cdr r)) " ms (< 1000 ms)")
+      (and (not (null (car r))) (fx>= (cdr r) 0) (fx< (cdr r) 1000)))
+    (car r)))
+
+;; GET /stale on sess, check it was served (served-label), close the session, and check the connection actor
+;; holds no down notice (zero-label, then the count it reported).
+(def- check-stale-zero ((sess (? http/HttpsSession)) (served-label str) (zero-label str)) -> bool !io
+  (let ((rs (sess-get sess "/stale")))
+    (check served-label (not (null rs)))
+    (if (null rs)
+      nil
+      (progn
+        (http/acr-https-session-close (car rs))
+        (check (cat zero-label " (got " (get (cdr rs) ':body) ")") (equal (get (cdr rs) ':body) "0"))))))
 
 ;; A producer actor that did not start an HTTPS stream must complete acr-http-stream-end promptly on both
 ;; a live writer and an already-exited writer, with 0 AEAD nonce reuse, 0 FD leak, and 0 stale down notices.
 (def- test-cross-actor-stream-end ((port i64) (pub str)) -> bool (!io !fs-ro)
-  (let ((rw (probe-https-wire port pub "/child-end" "close")))
-    (check "CROSS-END wire probe saw 0 nonce reuses and prompt EOF"
-      (and (not (null rw)) (fx= (at rw 1) 0) (fx>= (at rw 0) 3) (fx= (at rw 2) 1))))
-  (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pub 10000)))
-    (check "CROSS-END pinned session" (not (null sess)))
-    (if (null sess)
-      nil
-      (let* ((live (ka-repeat-path sess "/child-end" "c1c2" 5 0))
-             (s1 (car live))
-             (live-max (cdr live)))
-        (check (cat "CROSS-END 5x live-writer producer stream-end max=" (str live-max) " ms (< 1000 ms)")
-          (and (not (null s1)) (fx>= live-max 0) (fx< live-max 1000)))
-        (if (null s1)
-          nil
-          (let* ((dead (ka-repeat-path s1 "/child-end-exited" "before-exit" 3 0))
-                 (s2 (car dead))
-                 (dead-max (cdr dead)))
-            (check (cat "CROSS-END 3x exited-writer producer chunk+end max=" (str dead-max) " ms (< 1000 ms)")
-              (and (not (null s2)) (fx>= dead-max 0) (fx< dead-max 1000)))
-            (if (null s2)
-              nil
-              (let ((rs (http/acr-https-session-request s2 "GET" "/stale" (map) "" 10000)))
-                (check "CROSS-END keep-alive /stale follow-up served" (not (null rs)))
-                (if (null rs)
-                  nil
-                  (progn
-                    (http/acr-https-session-close (car rs))
-                    (check (cat "CROSS-END 0 stale down notices left in connection actor (got "
-                                (get (cdr rs) ':body) ")")
-                      (equal (get (cdr rs) ':body) "0")))))))))))
+  (check-wire port pub "/child-end" "close" 3 -1 "CROSS-END wire probe saw 0 nonce reuses and prompt EOF")
+  (let* ((s0 (pinned-session port pub "CROSS-END pinned session"))
+         (s1 (ka-step s0 "CROSS-END 5x live-writer producer stream-end" "/child-end" "c1c2" 5))
+         (s2 (ka-step s1 "CROSS-END 3x exited-writer producer chunk+end" "/child-end-exited" "before-exit" 3)))
+    (check-stale-zero s2 "CROSS-END keep-alive /stale follow-up served"
+      "CROSS-END 0 stale down notices left in connection actor"))
   (let* ((fd0 (len (sys-readdir "/proc/self/fd")))
          (ok-c (probe-wire-burst port pub "/child-end" 10 0))
          (fd1 (len (sys-readdir "/proc/self/fd"))))
@@ -1105,61 +967,20 @@
 ;; A streamed HTTPS response must leave no down notice behind in the connection actor (the stream writer is
 ;; monitored once and that notice consumed), or a keep-alive connection would pile up one per chunk.
 (def- test-stream-down-hygiene ((port i64) (pub str)) -> bool (!io !fs-ro)
-  (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pub 10000)))
-    (check "STREAM-DOWNS pinned session" (not (null sess)))
-    (if (null sess)
-      nil
-      (let ((r1 (http/acr-https-session-request sess "GET" "/stream" (map) "" 10000)))
-        (check "STREAM-DOWNS 200-chunk stream served" (not (null r1)))
-        (if (null r1)
-          nil
-          (let ((r2 (http/acr-https-session-request (car r1) "GET" "/stale" (map) "" 10000)))
-            (check "STREAM-DOWNS keep-alive follow-up served" (not (null r2)))
-            (if (null r2)
-              nil
-              (progn
-                (http/acr-https-session-close (car r2))
-                (check (cat "STREAM-DOWNS no down notice left by a 200-chunk stream (got "
-                            (get (cdr r2) ':body) ")")
-                  (equal (get (cdr r2) ':body) "0"))))))))))
+  (let ((r1 (sess-get (pinned-session port pub "STREAM-DOWNS pinned session") "/stream")))
+    (check "STREAM-DOWNS 200-chunk stream served" (not (null r1)))
+    (check-stale-zero (if (null r1) nil (car r1)) "STREAM-DOWNS keep-alive follow-up served"
+      "STREAM-DOWNS no down notice left by a 200-chunk stream")))
 
 ;; A long-lived non-starter producer actor (SSE hub) writing chunks to and ending HTTPS streams started by
 ;; connection actors must leave 0 stale down notices in its own mailbox and 0 in the connection actor.
 (def- test-hub-producer-down-hygiene ((port i64) (pub str) (hub (pid HubCmd))) -> bool (!io !fs-ro !actors)
-  (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pub 10000)))
-    (check "HUB-DOWNS pinned session" (not (null sess)))
-    (if (null sess)
-      nil
-      (let* ((r-end (ka-repeat-path sess "/hub-end" "c1c2c3c4c5" 20 0))
-             (s1 (car r-end))
-             (ms-end (cdr r-end)))
-        (check (cat "HUB-DOWNS 20x hub chunk(5)+end max=" (str ms-end) " ms (< 1000 ms)")
-          (and (not (null s1)) (fx>= ms-end 0) (fx< ms-end 1000)))
-        (if (null s1)
-          nil
-          (let* ((r-chk (ka-repeat-path s1 "/hub-chunk" "c1c2c3c4c5" 5 0))
-                 (s2 (car r-chk))
-                 (ms-chk (cdr r-chk)))
-            (check (cat "HUB-DOWNS 5x hub chunk(5)+starter-end max=" (str ms-chk) " ms (< 1000 ms)")
-              (and (not (null s2)) (fx>= ms-chk 0) (fx< ms-chk 1000)))
-            (if (null s2)
-              nil
-              (let* ((r-dead (ka-repeat-path s2 "/hub-dead" "before-exit" 5 0))
-                     (s3 (car r-dead))
-                     (ms-dead (cdr r-dead)))
-                (check (cat "HUB-DOWNS 5x hub chunk+end on exited writer max=" (str ms-dead) " ms (< 1000 ms)")
-                  (and (not (null s3)) (fx>= ms-dead 0) (fx< ms-dead 1000)))
-                (if (null s3)
-                  nil
-                  (let ((rs (http/acr-https-session-request s3 "GET" "/stale" (map) "" 10000)))
-                    (check "HUB-DOWNS keep-alive /stale follow-up served" (not (null rs)))
-                    (if (null rs)
-                      nil
-                      (progn
-                        (http/acr-https-session-close (car rs))
-                        (check (cat "HUB-DOWNS 0 stale down notices in connection actor (got "
-                                    (get (cdr rs) ':body) ")")
-                          (equal (get (cdr rs) ':body) "0")))))))))))))
+  (let* ((s0 (pinned-session port pub "HUB-DOWNS pinned session"))
+         (s1 (ka-step s0 "HUB-DOWNS 20x hub chunk(5)+end" "/hub-end" "c1c2c3c4c5" 20))
+         (s2 (ka-step s1 "HUB-DOWNS 5x hub chunk(5)+starter-end" "/hub-chunk" "c1c2c3c4c5" 5))
+         (s3 (ka-step s2 "HUB-DOWNS 5x hub chunk+end on exited writer" "/hub-dead" "before-exit" 5)))
+    (check-stale-zero s3 "HUB-DOWNS keep-alive /stale follow-up served"
+      "HUB-DOWNS 0 stale down notices in connection actor"))
   (sleep-ms 200)
   (let (((me (pid HubStat)) (self)))
     (send hub (HubCount me))
@@ -1268,22 +1089,32 @@
          (_v (tls/ecdsa-p256-verify pub msg sig)))
     (fx- (now-ms) t0)))
 
-;; A 10-certificate colliding "CN=Evil CA" chain must be rejected quickly, not explored factorially.
-(def- test-h3-path-budget () -> bool (!io !fs-ro !exec)
+;; A fresh /tmp/acr-r15-<tag>.XXXXXXXX directory when openssl, timeout and mktemp exist, else nil after
+;; printing "[SKIP] <what>: openssl/timeout/mktemp not found".
+(def- openssl-dir ((what str) (tag str)) -> (? str) (!io !exec)
   (let ((avail (sys-exec (list "/bin/sh" "-c"
                   "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp") "")))
     (if (not (fx= (car avail) 0))
-      (progn (print "[SKIP] H3 X.509 path budget: openssl/timeout/mktemp not found") t)
-      (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/acr-r15-evil.XXXXXXXX") ""))
-             (line (nth 1 mk))
-             (dir (sub line 0 (fx- (len line) 1)))
-             (gen (sys-exec (list "/bin/sh" "-c" (evil-chain-script dir 10)) ""))
+      (progn (print (cat "[SKIP] " what ": openssl/timeout/mktemp not found")) nil)
+      (let ((line (nth 1 (sys-exec (list "/usr/bin/mktemp" "-d" (cat "/tmp/acr-r15-" tag ".XXXXXXXX")) ""))))
+        (sub line 0 (fx- (len line) 1))))))
+
+;; One-shot TLS 1.3 openssl s_server (30 s cap) presenting dir's leaf.pem/leaf.key with dir's chain-file.
+(def- spawn-s-server ((dir str) (chain-file str)) -> i64 !exec
+  (proc-spawn (list "/usr/bin/timeout" "30" "/usr/bin/openssl" "s_server"
+                    "-accept" "127.0.0.1:0" "-cert" (cat dir "/leaf.pem")
+                    "-key" (cat dir "/leaf.key") "-cert_chain" (cat dir "/" chain-file)
+                    "-tls1_3" "-naccept" "1" "-www")))
+
+;; A 10-certificate colliding "CN=Evil CA" chain must be rejected quickly, not explored factorially.
+(def- test-h3-path-budget () -> bool (!io !fs-ro !exec)
+  (let ((dir (openssl-dir "H3 X.509 path budget" "evil")))
+    (if (null dir)
+      t
+      (let* ((gen (sys-exec (list "/bin/sh" "-c" (evil-chain-script dir 10)) ""))
              (v0 (p256-verify-ms)))
         (check "H3 colliding CN=Evil CA chain generated" (fx= (car gen) 0))
-        (let* ((srv (proc-spawn (list "/usr/bin/timeout" "30" "/usr/bin/openssl" "s_server"
-                                      "-accept" "127.0.0.1:0" "-cert" (cat dir "/leaf.pem")
-                                      "-key" (cat dir "/leaf.key") "-cert_chain" (cat dir "/chain.pem")
-                                      "-tls1_3" "-naccept" "1" "-www")))
+        (let* ((srv (spawn-s-server dir "chain.pem"))
                (port (server-port srv 12))
                (t0 (now-ms))
                (conn (tls/acr-tls-connect-ca "127.0.0.1" port "evil.example" (cat dir "/good_root.pem")))
@@ -1337,10 +1168,7 @@
 
 ;; Serve leaf.pem with chain-file and report whether the client trusts it against ca-file.
 (def- connect-with-chain ((dir str) (chain-file str) (ca-file str)) -> bool (!io !fs-ro !exec)
-  (let* ((srv (proc-spawn (list "/usr/bin/timeout" "30" "/usr/bin/openssl" "s_server"
-                                "-accept" "127.0.0.1:0" "-cert" (cat dir "/leaf.pem")
-                                "-key" (cat dir "/leaf.key") "-cert_chain" (cat dir "/" chain-file)
-                                "-tls1_3" "-naccept" "1" "-www")))
+  (let* ((srv (spawn-s-server dir chain-file))
          (port (server-port srv 12))
          (conn (tls/acr-tls-connect-ca "127.0.0.1" port "cross.example" (cat dir "/" ca-file))))
     (if (not (null conn)) (tls/acr-tls-close conn) nil)
@@ -1350,14 +1178,10 @@
 ;; A chain whose first candidate intermediate fails (wrong issuer, or not a CA) must still validate
 ;; through the cross-signed certificate that shares its subject and key.
 (def- test-h1-cross-signed () -> bool (!io !fs-ro !exec)
-  (let ((avail (sys-exec (list "/bin/sh" "-c"
-                  "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp") "")))
-    (if (not (fx= (car avail) 0))
-      (progn (print "[SKIP] H1 cross-signed path building: openssl/timeout/mktemp not found") t)
-      (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/acr-r15-cross.XXXXXXXX") ""))
-             (line (nth 1 mk))
-             (dir (sub line 0 (fx- (len line) 1)))
-             (gen (sys-exec (list "/bin/sh" "-c" (cross-chain-script dir)) "")))
+  (let ((dir (openssl-dir "H1 cross-signed path building" "cross")))
+    (if (null dir)
+      t
+      (let ((gen (sys-exec (list "/bin/sh" "-c" (cross-chain-script dir)) "")))
         (check "H1 cross-signed chain generated" (fx= (car gen) 0))
         (check "H1 [Leaf, Inter_Old, Inter_New] validates through the cross-signed intermediate"
           (connect-with-chain dir "chain_cross.pem" "root_new.pem"))

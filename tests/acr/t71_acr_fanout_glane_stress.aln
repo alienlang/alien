@@ -3,6 +3,7 @@
 ;;; glane, varied-heap direct park evac eq preservation, and exact ALIEN_ACR_MAX_LIVE credit reclamation.
 
 (import acr_supervisor :as sup)
+(import acr_test_helpers :only (env-get-direct))
 
 ;; Fail loudly with label when condition ok is false.
 (def- assert-true ((ok any) (label str)) -> bool !io
@@ -17,28 +18,9 @@
         (parse-pos-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
         -1))))
 
-;; Find the next NUL byte in s starting at i.
-(def- env-nul-at ((s str) (i i64) (n i64)) -> i64
-  (if (or (fx>= i n) (fx= (byte s i) 0)) i (env-nul-at s (fx+ i 1) n)))
-
-;; Scan NUL-separated /proc/self/environ entries for prefix pfx ("KEY=").
-(def- env-scan ((env str) (pfx str) (i i64) (n i64)) -> (? str)
-  (if (fx>= i n)
-    nil
-    (let ((e (env-nul-at env i n))
-          (plen (len pfx)))
-      (if (and (fx>= (fx- e i) plen) (string-eq-at env i pfx))
-        (sub env (fx+ i plen) e)
-        (env-scan env pfx (fx+ e 1) n)))))
-
-;; Look up environment variable name from /proc/self/environ.
-(def- env-get ((name str)) -> (? str) !fs-ro
-  (let ((env (read-file "/proc/self/environ")))
-    (env-scan env (cat name "=") 0 (len env))))
-
 ;; Return a positive integer override from environment variable name, or fallback when unset/invalid.
 (def- env-i64 ((name str) (fallback i64)) -> i64 !fs-ro
-  (let ((v (env-get name)))
+  (let ((v (env-get-direct name)))
     (if (or (null v) (fx= (len v) 0))
       fallback
       (let ((n (parse-pos-loop v 0 (len v) 0)))
@@ -58,38 +40,31 @@
     acc
     (p1-spawn-all parent (fx+ i 1) n (cons (spawn p1-worker (list parent i)) acc))))
 
-;; Drain rem 'ready barrier acknowledgements from Phase 1 workers.
-(def- p1-recv-ready ((rem i64)) -> bool (!actors)
-  (if (fx<= rem 0)
-    t
-    (let ((r (recv-timeout 30000)))
-      (if (and (pairp r) (eq (cdr r) 'ready)) (p1-recv-ready (fx- rem 1)) nil))))
-
 ;; Broadcast msg to every pid in ps.
-(def- p1-broadcast ((ps (list pid)) (msg sym)) -> bool (!actors)
+(def- p1-broadcast ((ps (list pid)) (msg any)) -> bool (!actors)
   (if (null ps)
     t
     (progn
       (send (car ps) msg)
       (p1-broadcast (cdr ps) msg))))
 
-;; Sum rem integer replies from Phase 1 workers (returning -1 on timeout or bad reply).
-(def- p1-recv-sum ((rem i64) (acc i64)) -> i64 (!actors)
+;; Sum rem non-negative integer replies, waiting up to ms for each (returning -1 on timeout or a bad/negative reply).
+(def- recv-int-sum ((rem i64) (acc i64) (ms i64)) -> i64 (!actors)
   (if (fx<= rem 0)
     acc
-    (let ((r (recv-timeout 30000)))
+    (let ((r (recv-timeout ms)))
       (if (and (pairp r) (numberp (cdr r)))
         (let ((m (cdr r)))
-          (if (fx< m 0) -1 (p1-recv-sum (fx- rem 1) (fx+ acc m))))
+          (if (fx< m 0) -1 (recv-int-sum (fx- rem 1) (fx+ acc m) ms)))
         -1))))
 
 ;; Run Phase 1 inside a green driver actor so glane arming, sticky placement, and live credits all engage.
 (def- p1-driver ((parent pid) (n i64)) -> bool (!actors)
   (let* ((me (self))
          (pids (p1-spawn-all me 1 n nil))
-         (ok-rdy (p1-recv-ready n))
+         (ok-rdy (p5-wait-tag n 'ready))
          (_go (p1-broadcast pids 'go))
-         (total (p1-recv-sum n 0)))
+         (total (recv-int-sum n 0 30000)))
     (send parent (list 'p1-done ok-rdy total))
     t))
 
@@ -120,20 +95,14 @@
         (fx+ bad rem)
         (let ((m (cdr r)))
           (cond
-            ((numberp m)
-             (let* ((sid (fx/ m 1024))
-                    (seq (fx- m (fx* sid 1024)))
-                    (ok (and (fx>= sid 0) (fx< sid nsenders) (fx= (get-or expect sid 0) seq)))
-                    (exp2 (if ok (put expect sid (fx+ seq 1)) expect)))
-               (p2-drain (fx- rem 1) nsenders exp2 (if ok bad (fx+ bad 1)))))
-            ((and (pairp m) (eq (car m) 'box))
-             (let* ((sid (car (cdr m)))
-                    (seq (car (cdr (cdr m))))
-                    (ok (and (fx>= sid 0) (fx< sid nsenders) (fx= (get-or expect sid 0) seq)))
-                    (exp2 (if ok (put expect sid (fx+ seq 1)) expect)))
-               (p2-drain (fx- rem 1) nsenders exp2 (if ok bad (fx+ bad 1)))))
-            (t
-             (p2-drain (fx- rem 1) nsenders expect (fx+ bad 1)))))))))
+            ((numberp m) (p2-step rem nsenders expect bad (fx/ m 1024) (fx- m (fx* (fx/ m 1024) 1024))))
+            ((and (pairp m) (eq (car m) 'box)) (p2-step rem nsenders expect bad (car (cdr m)) (car (cdr (cdr m)))))
+            (t (p2-drain (fx- rem 1) nsenders expect (fx+ bad 1)))))))))
+
+;; Account one Phase 2 message (sender sid, sequence seq) against the per-sender FIFO expectation, then keep draining.
+(def- p2-step ((rem i64) (nsenders i64) (expect (map i64 i64)) (bad i64) (sid i64) (seq i64)) -> i64 (!actors)
+  (let ((ok (and (fx>= sid 0) (fx< sid nsenders) (fx= (get-or expect sid 0) seq))))
+    (p2-drain (fx- rem 1) nsenders (if ok (put expect sid (fx+ seq 1)) expect) (if ok bad (fx+ bad 1)))))
 
 ;; Phase 2 green hub actor: drains mixed immediate/heap fan-in and reports FIFO error count to parent.
 (def- p2-hub ((parent pid) (nsenders i64) (per-sender i64)) -> bool (!actors)
@@ -344,22 +313,13 @@
       ((list 'pick k) (p6-recv-picks (fx- rem 1) (fx+ acc k)))
       ((:after 20000) -1))))
 
-;; Drain rem remaining immediate ints after recv-match completes.
-(def- p6-recv-ints ((rem i64) (acc i64)) -> i64 (!actors)
-  (if (fx<= rem 0)
-    acc
-    (let ((r (recv-timeout 20000)))
-      (if (and (pairp r) (numberp (cdr r)))
-        (p6-recv-ints (fx- rem 1) (fx+ acc (cdr r)))
-        -1))))
-
 ;; Phase 6a green receiver verifying recv-match selective receive over armed glane.
 (def- p6-rm-driver ((parent pid) (ns i64) (per i64)) -> bool (!actors)
   (let* ((me (self))
          (tot (fx* ns per))
          (_sp (p6-spawn-senders me 0 ns per))
          (spick (p6-recv-picks tot 0))
-         (sint (p6-recv-ints tot 0)))
+         (sint (recv-int-sum tot 0 20000)))
     (send parent (list 'p6a-done spick sint))
     t))
 
@@ -402,14 +362,14 @@
       (assert-true (fx= (car (cdr d6)) exp) (cat "p6a pick sum got=" (str (car (cdr d6)))))
       (assert-true (fx= (car (cdr (cdr d6))) exp) (cat "p6a int sum got=" (str (car (cdr (cdr d6))))))
       (p1-broadcast bg 'go)
-      (let ((ok-cnt (p1-recv-sum n-bg 0)))
+      (let ((ok-cnt (recv-int-sum n-bg 0 30000)))
         (assert-true (fx= ok-cnt n-bg) (cat "p6b heap evac ok=" (str ok-cnt) " exp=" (str n-bg)))
         ok-cnt))))
 
 ;; Re-exec this binary with env-kvs and mode flag (supporting QEMU_AARCH64 transparently).
 (def- reexec-sub ((env-kvs (list str)) (mode str)) -> (list any) (!io !fs-ro !exec)
   (let* ((exe (car (sys-argv)))
-         (q (env-get "QEMU_AARCH64"))
+         (q (env-get-direct "QEMU_AARCH64"))
          (pre (append (list "/usr/bin/timeout" "120" "/usr/bin/env") env-kvs))
          (cmd (if (or (null q) (fx= (len q) 0))
                 (append pre (list exe "--" mode))
@@ -440,17 +400,13 @@
     acc
     (p5-spawn-hammers (fx- k 1) iters (cons (spawn p5-lookup-hammer (list iters)) acc))))
 
-;; Send msg to every hammer actor in hs.
-(def- p5-bcast-any ((hs (list pid)) (m any)) -> bool (!actors)
-  (if (null hs) t (progn (send (car hs) m) (p5-bcast-any (cdr hs) m))))
-
 ;; Local-spawn churn loop evicting cur_w+104 while hammers race lock-free tbl_lookup on each spawned pid; at most
 ;; 256 children are in flight (drained via their acks) so starved workers cannot push the run past MAX_LIVE=1024.
 (def- p5-local-churn ((hs (list pid)) (n i64) (inflight i64)) -> i64 (!actors)
   (if (fx<= n 0)
     (progn (p5-drain-byes inflight) 0)
     (let ((c1 (spawn p5-quick-child (list (self)))))
-      (p5-bcast-any hs c1)
+      (p1-broadcast hs c1)
       (let ((_c2 (spawn p5-quick-child (list (self)))))
         (if (fx>= inflight 254)
           (progn (p5-drain-byes (fx+ inflight 2)) (p5-local-churn hs (fx- n 1) 0))
@@ -467,7 +423,7 @@
          (hs (p5-spawn-hammers 3 32 nil))
          (_ch (spawn p5-churner (list me hs 1500)))
          (_w (assert-true (p5-wait-tag 1 'churn-done) "p5 churner done")))
-    (p5-bcast-any hs (cons 'stop me))
+    (p1-broadcast hs (cons 'stop me))
     (assert-true (p5-wait-tag 3 'h-stopped) "p5 hammers stopped")
     (let* ((r (par-let ((a (fx+ 20 22))
                         (b (fx* 6 7)))
@@ -475,24 +431,20 @@
       (assert-true (fx= r 84) (cat "p5 par-let got=" (str r)))
       (run-max-live-child 1024 t))))
 
+;; Re-exec one max-live sub-mode under env-kvs and require exit 0 with stdout starting "PASS t71_max_live_<target>".
+(def- expect-max-live ((env-kvs (list str)) (mode str) (target i64) (label str)) -> bool (!io !fs-ro !exec)
+  (let* ((r (reexec-sub env-kvs mode))
+         (rc (car r))
+         (out (car (cdr r))))
+    (assert-true (and (fx= rc 0) (string-eq-at out 0 (cat "PASS t71_max_live_" (str target))))
+                 (cat "p5 max_live=" label " rc=" (str rc) " out=" out))))
+
 ;; Run Phase 5 exact ALIEN_ACR_MAX_LIVE hoarder + exit-credit + credit-batch/par-let child checks.
 (def- run-phase5 () -> i64 (!io !fs-ro !exec)
-  (let* ((r1 (reexec-sub (list "ALIEN_ACR_MAX_LIVE=1024" "ALIEN_ACR_WORKERS=8") "max-live-1024"))
-         (rc1 (car r1))
-         (out1 (car (cdr r1)))
-         (r2 (reexec-sub (list "ALIEN_ACR_MAX_LIVE=4096" "ALIEN_ACR_WORKERS=8") "max-live-4096"))
-         (rc2 (car r2))
-         (out2 (car (cdr r2)))
-         (r3 (reexec-sub (list "ALIEN_ACR_MAX_LIVE=1024" "ALIEN_ACR_WORKERS=4") "max-live-1024-w4"))
-         (rc3 (car r3))
-         (out3 (car (cdr r3))))
-    (assert-true (and (fx= rc1 0) (string-eq-at out1 0 "PASS t71_max_live_1024"))
-                 (cat "p5 max_live=1024 rc=" (str rc1) " out=" out1))
-    (assert-true (and (fx= rc2 0) (string-eq-at out2 0 "PASS t71_max_live_4096"))
-                 (cat "p5 max_live=4096 rc=" (str rc2) " out=" out2))
-    (assert-true (and (fx= rc3 0) (string-eq-at out3 0 "PASS t71_max_live_1024"))
-                 (cat "p5 max_live=1024-w4 rc=" (str rc3) " out=" out3))
-    4096))
+  (expect-max-live (list "ALIEN_ACR_MAX_LIVE=1024" "ALIEN_ACR_WORKERS=8") "max-live-1024" 1024 "1024")
+  (expect-max-live (list "ALIEN_ACR_MAX_LIVE=4096" "ALIEN_ACR_WORKERS=8") "max-live-4096" 4096 "4096")
+  (expect-max-live (list "ALIEN_ACR_MAX_LIVE=1024" "ALIEN_ACR_WORKERS=4") "max-live-1024-w4" 1024 "1024-w4")
+  4096)
 
 ;; Return the first user argument after "--" if present, or "".
 (def- cli-mode () -> str !io
