@@ -171,23 +171,6 @@
 ;; 3. Records from a bundle
 ;; ---------------------------------------------------------------------------------------------------------------
 
-;; Offset of the text symbol named nm among ObjBundle symbol records defs, or -1.
-(def xa-be-leaf-md-off (defs nm)
-  (cond
-    ((null defs) -1)
-    ((and (equal (xa-obj-sym-name (car defs)) nm) (eq (xa-obj-sym-sec (car defs)) 'text)) (xa-obj-sym-off (car defs)))
-    (t (xa-be-leaf-md-off (cdr defs) nm))))
-
-;; Smallest offset > off of a non-dot text symbol of defs (the next owner), else lim.
-(def xa-be-leaf-md-next (defs off lim)
-  (cond
-    ((null defs) lim)
-    ((let ((d (car defs)))
-       (and (eq (xa-obj-sym-sec d) 'text) (fx> (xa-obj-sym-off d) off) (fx< (xa-obj-sym-off d) lim)
-            (stringp (xa-obj-sym-name d)) (not (xa-obj-dot-lbl-p (xa-obj-sym-name d)))))
-     (xa-be-leaf-md-next (cdr defs) off (xa-obj-sym-off (car defs))))
-    (t (xa-be-leaf-md-next (cdr defs) off lim))))
-
 ;; x86-64 instruction end offsets (relative to fast-off) of every MIR instruction of insts, read from the ENCODED
 ;; bytes of text (the assembler may shorten branches, so MIR sizes are not used): each non-label instruction consumes
 ;; one decoded instruction, alignment padding verifies canonical NOP fill up to the exact 16/32/64-byte boundary (or
@@ -218,46 +201,64 @@
     (t -1)))
 
 ;; One record `#(c-sym c-off fast-off slow-off slow-end isa abi tier desc pro-ends epis)` or nil.
-(def- xa-be-leaf-md-record (c-sym insts defs text-sz isa abi text)
-  (let* ((c-off (xa-be-leaf-md-off defs c-sym))
-         (fast-off (xa-be-leaf-md-off defs (xa-be-leaf-fast-lbl c-sym)))
-         (slow-off (xa-be-leaf-md-off defs (xa-be-leaf-slow-lbl c-sym)))
-         (dt (if (or (fx< c-off 0) (fx< fast-off 0) (fx< slow-off 0) (null insts)) nil (xa-be-leaf-md-desc insts c-sym isa abi))))
+(def- xa-be-leaf-md-record (c-sym insts dmap nvec text-sz isa abi text)
+  (let* ((c-off (xa-be-leaf-md-off-get dmap c-sym))
+         (fast-off (xa-be-leaf-md-off-get dmap (xa-be-leaf-fast-lbl c-sym)))
+         (slow-off (xa-be-leaf-md-off-get dmap (xa-be-leaf-slow-lbl c-sym)))
+         (dt (if (or (fx< c-off 0) (fx< fast-off 0) (fx< slow-off 0) (null insts)) nil
+               (xa-be-leaf-md-desc insts c-sym isa abi))))
     (if (null dt)
       nil
       (let* ((d (vec-ref dt 0)) (code (xa-air-list-to-vec insts))
-             (ends (if (equal isa "x86-64") (xa-be-leaf-md-x64-ends insts text fast-off fast-off slow-off nil)
+             (ends (if (equal isa "x86-64")
+                     (xa-be-leaf-md-x64-ends insts text fast-off fast-off slow-off nil)
                      (xa-be-leaf-md-ends insts isa fast-off fast-off nil)))
-             (total (if (and (vecp ends) (fx> (vec-len ends) 0)) (vec-ref ends (fx- (vec-len ends) 1)) -1)))
+             (total (if (and (vecp ends) (fx> (vec-len ends) 0))
+                      (vec-ref ends (fx- (vec-len ends) 1)) -1)))
         (if (or (null ends) (not (fx= (fx+ fast-off total) slow-off)) (fx> c-off fast-off))
           nil
-          (vec c-sym c-off fast-off slow-off (xa-be-leaf-md-next defs slow-off text-sz) isa abi (vec-ref dt 1) d
+          (vec c-sym c-off fast-off slow-off
+            (xa-be-leaf-md-next-bs nvec 0 (vec-len nvec) slow-off text-sz)
+            isa abi (vec-ref dt 1) d
             (xa-air-w13b-vec-to-list ends 0 (xa-be-leaf-md-npro d) nil)
-            (if (xa-be-leaf-desc-framed-p d) (xa-be-leaf-md-epis code ends 0 d (xa-be-leaf-slow-lbl c-sym) nil) nil)))))))
+            (if (xa-be-leaf-desc-framed-p d)
+              (xa-be-leaf-md-epis code ends 0 d (xa-be-leaf-slow-lbl c-sym) nil) nil)))))))
 
 ;; Records of every fast body of code in a bundle (isa "x86-64" or "aarch64").
-(def- xa-be-leaf-md-records (bodies defs text-sz isa abi text acc)
+(def- xa-be-leaf-md-records (bodies dmap nvec text-sz isa abi text acc)
   (if (null bodies)
     (reverse acc)
-    (let ((r (xa-be-leaf-md-record (car (car bodies)) (cdr (car bodies)) defs text-sz isa abi text)))
-      (xa-be-leaf-md-records (cdr bodies) defs text-sz isa abi text (if (null r) acc (cons r acc))))))
+    (let ((r (xa-be-leaf-md-record (car (car bodies)) (cdr (car bodies))
+               dmap nvec text-sz isa abi text)))
+      (xa-be-leaf-md-records (cdr bodies) dmap nvec text-sz isa abi text
+        (if (null r) acc (cons r acc))))))
 
 ;; Byte length of an ObjBundle text payload.
 (def- xa-be-leaf-md-text-len (p)
   (cond ((stringp p) (string-length p)) (t (xa-obj-elf-payload-len p))))
 
-;; Attach the leaf metadata of the final code: ObjBundle field 16 gets the Section 6.3 gate payload (one record per
-;; export of exps, see `src/be/xa_be_leaf_meta.aln`) and field 17 the per-PC unwind descriptors of the accepted fast
-;; bodies (read only by the `-g` post-passes). A bundle with neither is returned unchanged, so its bytes do not change.
+;; Attach leaf metadata of final code: ObjBundle field 16 gets Section 6.3 gate payload
+;; (`src/be/xa_be_leaf_meta.aln`) and field 17 gets per-PC unwind descriptors. Unchanged
+;; when neither is present.
 (def xa-obj-leaf-attach (bundle code isa exps)
-  (let* ((bodies (xa-be-leaf-md-bodies code isa nil))
-         (abi (cond ((not (equal isa "x86-64")) "aapcs64") ((equal (xa-obj-b-fmt bundle) "coff64") "win64") (t "sysv")))
-         (recs (if (null bodies) nil
-                 (xa-be-leaf-md-records bodies (xa-append-fast (xa-obj-b-locals bundle) (xa-obj-b-globals bundle))
-                   (xa-be-leaf-md-text-len (xa-obj-b-text bundle)) isa abi (if (equal isa "x86-64") (xa-obj-elf-payload-str (xa-obj-b-text bundle)) "") nil)))
-         (unw (if (null recs) nil (xa-be-leaf-md-encode recs)))
-         (gate (xa-be-leaf-gm-payload bundle code isa exps)))
-    (if (and (null unw) (null gate)) bundle (xa-be-leaf-gm-set bundle gate unw))))
+  (let ((bodies (xa-be-leaf-md-bodies code isa nil)))
+    (if (and (null bodies) (null exps)) bundle
+      (let* ((locals (xa-obj-b-locals bundle)) (globals (xa-obj-b-globals bundle))
+             (gmap (xa-be-leaf-md-off-map globals (map)))
+             (dmap (xa-be-leaf-md-off-map globals (xa-be-leaf-md-off-map locals (map))))
+             (nvec (xa-be-leaf-md-next-vec locals globals))
+             (need-t (or (pairp exps) (equal isa "x86-64")))
+             (text (if need-t (xa-obj-elf-payload-str (xa-obj-b-text bundle)) ""))
+             (tsz (if need-t (string-length text)
+                    (xa-be-leaf-md-text-len (xa-obj-b-text bundle))))
+             (abi (cond ((not (equal isa "x86-64")) "aapcs64")
+                        ((equal (xa-obj-b-fmt bundle) "coff64") "win64") (t "sysv")))
+             (recs (if (null bodies) nil
+                     (xa-be-leaf-md-records bodies dmap nvec tsz isa abi text nil)))
+             (unw (if (null recs) nil (xa-be-leaf-md-encode recs)))
+             (gate (if (null exps) nil
+                     (xa-be-leaf-gm-payload-idx exps bodies dmap gmap nvec text isa))))
+        (if (and (null unw) (null gate)) bundle (xa-be-leaf-gm-set bundle gate unw))))))
 
 ;; List xs with element n replaced by v.
 (def xa-be-leaf-md-set-nth (xs n v i acc)

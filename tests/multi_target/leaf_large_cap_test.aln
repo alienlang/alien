@@ -162,12 +162,473 @@
       "x86-64 -O2: live C parity across all arms/bounds plus fast/slow stack-canary probe"
       (cat (at r 1) (at r 2)))))
 
+;; Chained 250-fn + 84-export `--lib` fixture (built in O(N) via reversed fragment join).
+(def- chain-lib-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let* ((d (if (fx= i 0) "(def cf0 ((x i64)) -> i64 (fx+ x 1))\n"
+                (cat "(def cf" (str i) " ((x i64)) -> i64 (fx+ (cf"
+                     (str (fx- i 1)) " x) 1))\n")))
+           (e (if (fx= (fxmod i 3) 0)
+                (cat "(export-c \"c_cf" (str i) "\" cf" (str i) " ((x i64)) -> i64)\n")
+                "")))
+      (chain-lib-loop (fx+ i 1) n (cons e (cons d acc))))))
+
+;; C host verifying live parity on representative spliced (0, 30, 150) and declined (249).
+(def- chain-host-c () -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\n"
+       "int32_t alien_lib_init(void);\n"
+       "int64_t c_cf0(int64_t); int64_t c_cf30(int64_t);\n"
+       "int64_t c_cf150(int64_t); int64_t c_cf249(int64_t);\n"
+       "int main(void) {\n"
+       "  if (alien_lib_init() != 0) return 2;\n"
+       "  long bad = (c_cf0(10) != 11) + (c_cf30(10) != 41)\n"
+       "           + (c_cf150(10) != 161) + (c_cf249(10) != 260);\n"
+       "  printf(\"CHAIN BAD %ld\\n\", bad);\n"
+       "  return bad != 0;\n"
+       "}\n"))
+
+;; Verify 250-fn + 84-export chained `--lib` builds cleanly on `tgt` with expected leaf/slow.
+(def- chain-obj-case
+  ((wd str) (st (pair i64 i64)) (tgt str) (opt str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd (cat "chain_" tgt opt ".o")))
+         (r (sh/exec-cmd (list "build/alien" "--lib" opt "--target" tgt
+                               "--file" (sh/path-join wd "chain.aln") "--out-obj" o) ""))
+         (ls (if (fx= (at r 0) 0) (syms-llvm-nm o) "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (check st nil (cat "chain250 " tgt " " opt " builds") (at r 2)))
+      ((equal ls "") (progn (print (cat "[SKIP] chain250 " tgt ": no nm tool")) st))
+      (t (check st (and (s/contains ls "xa_lf_fast_c_cf0")
+                        (s/contains ls "xa_lf_fast_c_cf150")
+                        (not (s/contains ls "xa_lf_fast_c_cf249")))
+           (cat "chain250 " tgt " " opt ": c_cf0/c_cf150 leaf-spliced, c_cf249 declined")
+           ls)))))
+
+;; Compile and run the 250-fn chained `--lib` C host parity check on x86-64.
+(def- chain-run-case
+  ((wd str) (st (pair i64 i64)) (gcc str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd "chain_x86-64-linux-O1.o"))
+         (exe (sh/path-join wd "chain_rt"))
+         (c (sh/exec-cmd (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               (sh/path-join wd "chain_host.c") o "-lpthread" "-lm" "-o" exe)
+              ""))
+         (r (if (fx= (at c 0) 0) (sh/exec-cmd (list exe) "") c)))
+    (check st (and (fx= (at r 0) 0) (s/contains (at r 1) "CHAIN BAD 0"))
+      "chain250 x86-64 -O1: live C parity across spliced and declined exports"
+      (cat (at r 1) (at r 2)))))
+
+;; Mutual-recursion non-tail call + join-ordinal module shared by 7 export-c roots.
+(def- cyc-lib-src () -> str
+  (cat "(def leaf-ok ((x i64)) -> i64 (fx+ (fx* x 3) 1))\n"
+       "(def cyc-a ((n i64) (x i64)) -> i64\n"
+       "  (if (fx<= n 0) (leaf-ok x) (fx+ (cyc-b (fx- n 1) x) 2)))\n"
+       "(def cyc-b ((n i64) (x i64)) -> i64\n"
+       "  (if (fx<= n 0) (fx+ x 5) (fx+ (cyc-a (fx- n 1) x) 3)))\n"
+       "(def mid-c ((n i64) (x i64)) -> i64\n"
+       "  (if (fx<= n 0) (leaf-ok x) (fx+ (leaf-ok x) (cyc-a n x))))\n"
+       "(def root-leaf ((x i64)) -> i64 (fx+ (leaf-ok x) 11))\n"
+       "(def root-a ((n i64) (x i64)) -> i64 (cyc-a n x))\n"
+       "(def root-b ((n i64) (x i64)) -> i64 (cyc-b n x))\n"
+       "(def root-m ((n i64) (x i64)) -> i64 (mid-c n x))\n"
+       "(export-c \"c_ra1\" root-a ((n i64) (x i64)) -> i64)\n"
+       "(export-c \"c_rb1\" root-b ((n i64) (x i64)) -> i64)\n"
+       "(export-c \"c_rm1\" root-m ((n i64) (x i64)) -> i64)\n"
+       "(export-c \"c_rl1\" root-leaf ((x i64)) -> i64)\n"
+       "(export-c \"c_ca\" cyc-a ((n i64) (x i64)) -> i64)\n"
+       "(export-c \"c_cb\" cyc-b ((n i64) (x i64)) -> i64)\n"
+       "(export-c \"c_cm\" mid-c ((n i64) (x i64)) -> i64)\n"))
+
+;; Export-c module with zero fast bodies (Tier-0 only), pinning gate payload attachment.
+(def- t0-only-src () -> str
+  (cat "(def t0-only ((s str)) -> i64 (len s))\n"
+       "(export-c \"c_t0_only\" t0-only ((s c-str)) -> i64)\n"))
+
+;; Generate `n`-export tail-wrapper chain ending in a 2-fn mutual tail cycle in O(N).
+(def- cyc-chain-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let* ((d (cat "(def cw" (str i) " ((x i64)) -> i64 ("
+                   (if (fx= i 0) "cc0" (cat "cw" (str (fx- i 1)))) " x))\n"))
+           (e (cat "(export-c \"c_cw" (str i) "\" cw" (str i) " ((x i64)) -> i64)\n")))
+      (cyc-chain-loop (fx+ i 1) n (cons e (cons d acc))))))
+(def- cyc-chain-src ((n i64)) -> str
+  (cyc-chain-loop 0 (fx- n 2)
+    (list "(export-c \"c_cc1\" cc1 ((x i64)) -> i64)\n"
+          "(export-c \"c_cc0\" cc0 ((x i64)) -> i64)\n"
+          "(def cc1 ((x i64)) -> i64 (cc0 x))\n"
+          "(def cc0 ((x i64)) -> i64 (cc1 x))\n")))
+
+;; Verify 200-vs-800 cyclic-export chain compiles in linear/sub-quadratic time (0 fast bodies).
+(def- cyc-scale-case ((wd str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o200 (sh/path-join wd "cyc200.o")) (o800 (sh/path-join wd "cyc800.o"))
+         (t0 (sys-time-ns))
+         (r200 (sh/exec-cmd
+                 (list "build/alien" "--lib" "-O1" "--target" "x86-64-linux"
+                       "--file" (sh/path-join wd "cyc200.aln") "--out-obj" o200) ""))
+         (t1 (sys-time-ns))
+         (r800 (sh/exec-cmd
+                 (list "build/alien" "--lib" "-O1" "--target" "x86-64-linux"
+                       "--file" (sh/path-join wd "cyc800.aln") "--out-obj" o800) ""))
+         (t2 (sys-time-ns))
+         (d200 (fx- t1 t0)) (d800 (fx- t2 t1))
+         (ls (if (fx= (at r800 0) 0) (syms-llvm-nm o800) ""))
+         (base (if (fx> d200 100000000) d200 100000000)))
+    (check st (and (fx= (at r200 0) 0) (fx= (at r800 0) 0)
+                   (not (s/contains ls "xa_lf_fast_"))
+                   (fx<= d800 (fx* base 9)))
+      (cat "cyc-chain scaling 200->800 exports (-O1 x86-64): linear ("
+           (str (fx/ d200 1000000)) "ms -> " (str (fx/ d800 1000000)) "ms)")
+      (cat (at r200 2) (at r800 2)))))
+
+;; Generate `n` dependent `(fxxor (fx+ v 1) x)` bindings in chunks of 100 in O(N).
+(def- ord-adds-blk ((i i64) (end i64) (acc (list str))) -> (list str)
+  (if (fx>= i end) acc
+    (let ((s (cat " (v" (str (fx+ i 1)) " (fxxor (fx+ v" (str i) " 1) x))")))
+      (ord-adds-blk (fx+ i 1) end (cons s acc)))))
+(def- ord-adds-chunks ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let ((end (if (fx< (fx+ i 100) n) (fx+ i 100) n)))
+      (->> acc
+        (cons "(let* (")
+        (ord-adds-blk i end)
+        (cons (cat ") " (if (fx>= end n) (cat "v" (str end)) "")))
+        (ord-adds-chunks end n)))))
+(def- ord-close-parens ((k i64) (acc (list str))) -> str
+  (if (fx<= k 0) (string-join acc "") (ord-close-parens (fx- k 1) (cons ")" acc))))
+(def- ord-adds-expr ((init-expr str) (n i64)) -> str
+  (cat "(let ((v0 " init-expr ")) " (ord-adds-chunks 0 n nil)
+       (ord-close-parens (fx/ (fx+ n 99) 100) nil) ")"))
+
+;; Export-order determinism module: >4096-inst shrinking helper + wrapper in either order.
+(def- ord-lib-src ((hlp-first bool)) -> str
+  (let ((eh "(export-c \"c_hlp\" shrink-hlp ((x i64)) -> i64)\n")
+        (ew "(export-c \"c_wrap\" wrap-hlp ((x i64)) -> i64)\n"))
+    (cat "(def big-leaf ((x i64)) -> i64 " (ord-adds-expr "x" 2100) ")\n"
+         "(def shrink-hlp ((x i64)) -> i64\n"
+         "  (if (fx= x 0) 0 " (ord-adds-expr "(big-leaf x)" 2100) "))\n"
+         "(def wrap-hlp ((x i64)) -> i64 (shrink-hlp x))\n"
+         (if hlp-first (cat eh ew) (cat ew eh)))))
+
+;; Verify export-order swap emits identical fast-symbol admission on `tgt` at `-O1`.
+(def- ord-obj-case
+  ((wd str) (st (pair i64 i64)) (tgt str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o1 (sh/path-join wd (cat "ord_hw_" tgt ".o")))
+         (o2 (sh/path-join wd (cat "ord_wh_" tgt ".o")))
+         (r1 (sh/exec-cmd (list "build/alien" "--lib" "-O1" "--target" tgt
+                                "--file" (sh/path-join wd "ord_hw.aln") "--out-obj" o1) ""))
+         (r2 (sh/exec-cmd (list "build/alien" "--lib" "-O1" "--target" tgt
+                                "--file" (sh/path-join wd "ord_wh.aln") "--out-obj" o2) ""))
+         (l1 (if (fx= (at r1 0) 0) (syms-llvm-nm o1) ""))
+         (l2 (if (fx= (at r2 0) 0) (syms-llvm-nm o2) "")))
+    (cond
+      ((or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)))
+       (check st nil (cat "ord-swap " tgt " -O1 builds") (cat (at r1 2) (at r2 2))))
+      ((or (equal l1 "") (equal l2 ""))
+       (progn (print (cat "[SKIP] ord-swap " tgt ": no nm tool")) st))
+      (t (check st (and (s/contains l1 "xa_lf_fast_c_hlp")
+                        (not (s/contains l1 "xa_lf_fast_c_wrap"))
+                        (s/contains l2 "xa_lf_fast_c_hlp")
+                        (not (s/contains l2 "xa_lf_fast_c_wrap")))
+           (cat "ord-swap " tgt " -O1: helper fast & wrapper declined in both export orders")
+           (cat l1 "\n---\n" l2))))))
+
+;; C host verifying live parity of both export-order objects across -16..16.
+(def- ord-host-c () -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\n"
+       "int32_t alien_lib_init(void);\n"
+       "int64_t c_hlp(int64_t); int64_t c_wrap(int64_t);\n"
+       "static int64_t ref_hlp(int64_t x) {\n"
+       "  if (x == 0) return 0;\n"
+       "  int64_t a = x;\n"
+       "  for (int i = 0; i < 4200; i++) a = (a + 1) ^ x;\n"
+       "  return a;\n"
+       "}\n"
+       "int main(void) {\n"
+       "  if (alien_lib_init() != 0) return 2;\n"
+       "  long bad = 0;\n"
+       "  for (int64_t x = -16; x <= 16; x++) {\n"
+       "    int64_t w = ref_hlp(x);\n"
+       "    bad += (c_hlp(x) != w) + (c_wrap(x) != w);\n"
+       "  }\n"
+       "  printf(\"ORD BAD %ld\\n\", bad);\n"
+       "  return bad != 0;\n"
+       "}\n"))
+(def- ord-run-case
+  ((wd str) (st (pair i64 i64)) (gcc str) (tag str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd (cat "ord_" tag "_x86-64-linux.o")))
+         (exe (sh/path-join wd (cat "ord_" tag "_rt")))
+         (c (sh/exec-cmd
+              (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                    (sh/path-join wd "ord_host.c") o "-lpthread" "-lm" "-o" exe) ""))
+         (r (if (fx= (at c 0) 0) (sh/exec-cmd (list exe) "") c)))
+    (check st (and (fx= (at r 0) 0) (s/contains (at r 1) "ORD BAD 0"))
+      (cat "ord-swap " tag " x86-64 -O1: live C parity across -16..16")
+      (cat (at r 1) (at r 2)))))
+
+;; C host verifying live parity across all 7 cyclic + leaf exports at base & recursive n.
+(def- cyc-host-c () -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\n"
+       "int32_t alien_lib_init(void);\n"
+       "int64_t c_ra1(int64_t, int64_t); int64_t c_rb1(int64_t, int64_t);\n"
+       "int64_t c_rm1(int64_t, int64_t); int64_t c_rl1(int64_t);\n"
+       "int64_t c_ca(int64_t, int64_t); int64_t c_cb(int64_t, int64_t);\n"
+       "int64_t c_cm(int64_t, int64_t);\n"
+       "static int64_t ref_b(int64_t n, int64_t x);\n"
+       "static int64_t ref_a(int64_t n, int64_t x) {\n"
+       "  return n <= 0 ? (x * 3 + 1) : (ref_b(n - 1, x) + 2);\n"
+       "}\n"
+       "static int64_t ref_b(int64_t n, int64_t x) {\n"
+       "  return n <= 0 ? (x + 5) : (ref_a(n - 1, x) + 3);\n"
+       "}\n"
+       "static int64_t ref_m(int64_t n, int64_t x) {\n"
+       "  int64_t lf = x * 3 + 1;\n"
+       "  return n <= 0 ? lf : (lf + ref_a(n, x));\n"
+       "}\n"
+       "int main(void) {\n"
+       "  if (alien_lib_init() != 0) return 2;\n"
+       "  long bad = 0;\n"
+       "  for (int64_t x = -3; x <= 7; x += 2) {\n"
+       "    bad += (c_rl1(x) != (x * 3 + 12));\n"
+       "    for (int64_t n = 0; n <= 5; n++) {\n"
+       "      bad += (c_ra1(n, x) != ref_a(n, x));\n"
+       "      bad += (c_rb1(n, x) != ref_b(n, x));\n"
+       "      bad += (c_rm1(n, x) != ref_m(n, x));\n"
+       "      bad += (c_ca(n, x) != ref_a(n, x));\n"
+       "      bad += (c_cb(n, x) != ref_b(n, x));\n"
+       "      bad += (c_cm(n, x) != ref_m(n, x));\n"
+       "    }\n"
+       "  }\n"
+       "  printf(\"CYC BAD %ld\\n\", bad);\n"
+       "  return bad != 0;\n"
+       "}\n"))
+
+;; Verify mutual-recursion non-tail call module builds cleanly and emits expected fast clones.
+(def- cyc-obj-case
+  ((wd str) (st (pair i64 i64)) (tgt str) (opt str) (all7 bool)) -> (pair i64 i64)
+  (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd (cat "cyc_" tgt opt ".o")))
+         (r (sh/exec-cmd (list "build/alien" "--lib" opt "--target" tgt
+                               "--file" (sh/path-join wd "cyc.aln") "--out-obj" o) ""))
+         (ls (if (fx= (at r 0) 0) (syms-llvm-nm o) "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (check st nil (cat "cyc " tgt " " opt " builds") (at r 2)))
+      ((equal ls "") (progn (print (cat "[SKIP] cyc " tgt ": no nm tool")) st))
+      (all7 (check st (and (s/contains ls "xa_lf_fast_c_rl1")
+                           (s/contains ls "xa_lf_fast_c_ra1")
+                           (s/contains ls "xa_lf_fast_c_rb1")
+                           (s/contains ls "xa_lf_fast_c_rm1")
+                           (s/contains ls "xa_lf_fast_c_ca")
+                           (s/contains ls "xa_lf_fast_c_cb")
+                           (s/contains ls "xa_lf_fast_c_cm"))
+              (cat "cyc " tgt " " opt ": all 7 cyclic/leaf exports emit xa_lf_fast_*") ls))
+      (t (check st (and (s/contains ls "xa_lf_fast_c_rl1")
+                        (s/contains ls "T c_ra1") (s/contains ls "T c_rb1")
+                        (s/contains ls "T c_rm1") (s/contains ls "T c_ca")
+                        (s/contains ls "T c_cb") (s/contains ls "T c_cm"))
+           (cat "cyc " tgt " " opt ": Tier-1 leaf fast clone + all 7 Win64 exports emit")
+           ls)))))
+
+;; Verify Tier-0-only export module still attaches the ALNLEAF1 gate payload on `tgt`.
+(def- t0-obj-case
+  ((wd str) (st (pair i64 i64)) (tgt str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd (cat "t0_" tgt ".o")))
+         (r (sh/exec-cmd (list "build/alien" "--lib" "-O1" "--target" tgt
+                               "--file" (sh/path-join wd "t0.aln") "--out-obj" o) ""))
+         (raw (if (fx= (at r 0) 0) (read-file o) "")))
+    (if (not (fx= (at r 0) 0))
+      (check st nil (cat "t0-only " tgt " builds") (at r 2))
+      (check st (and (s/contains raw "ALNLEAF1") (s/contains raw "c_t0_only"))
+        (cat "t0-only " tgt ": ALNLEAF1 gate payload present with zero fast bodies")
+        "missing ALNLEAF1 or c_t0_only in object bytes"))))
+
+;; Compile and run the 7-export mutual-recursion C host parity check on x86-64.
+(def- cyc-run-case
+  ((wd str) (st (pair i64 i64)) (gcc str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd "cyc_x86-64-linux-O1.o"))
+         (exe (sh/path-join wd "cyc_rt"))
+         (c (sh/exec-cmd (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               (sh/path-join wd "cyc_host.c") o "-lpthread" "-lm" "-o" exe)
+              ""))
+         (r (if (fx= (at c 0) 0) (sh/exec-cmd (list exe) "") c)))
+    (check st (and (fx= (at r 0) 0) (s/contains (at r 1) "CYC BAD 0"))
+      "cyc x86-64 -O1: live C parity across all 7 mutual-recursion and leaf exports"
+      (cat (at r 1) (at r 2)))))
+
+;; Generate `n`-fn returning ring exporting every `stride`-th fn (O(N) string join).
+(def- ring-ret-loop ((i i64) (n i64) (stride i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let* ((nx (fxmod (fx+ i 1) n))
+           (d (cat "(def rg" (str i) " ((x i64)) -> i64 (if (fx<= x 0) (fx+ x " (str i)
+                   ") (rg" (str nx) " (fx- x 1))))\n"))
+           (e (if (fx= (fxmod i stride) 0)
+                (cat "(export-c \"c_rg" (str i) "\" rg" (str i) " ((x i64)) -> i64)\n")
+                "")))
+      (ring-ret-loop (fx+ i 1) n stride (cons e (cons d acc))))))
+
+;; Verify returning-ring scaling 800(80 exp)->1600(160 exp) stays linear with fast clones.
+(def- ring-scale-case
+  ((wd str) (st (pair i64 i64)) (tgt str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o1 (sh/path-join wd (cat "ring800_" tgt ".o")))
+         (o2 (sh/path-join wd (cat "ring1600_" tgt ".o")))
+         (t0 (sys-time-ns))
+         (r1 (sh/exec-cmd (list "build/alien" "--lib" "-O1" "--target" tgt
+                                "--file" (sh/path-join wd "ring800.aln") "--out-obj" o1) ""))
+         (t1 (sys-time-ns))
+         (r2 (sh/exec-cmd (list "build/alien" "--lib" "-O1" "--target" tgt
+                                "--file" (sh/path-join wd "ring1600.aln") "--out-obj" o2) ""))
+         (t2 (sys-time-ns))
+         (d1 (fx- t1 t0)) (d2 (fx- t2 t1))
+         (l2 (if (fx= (at r2 0) 0) (syms-llvm-nm o2) ""))
+         (base (if (fx> d1 200000000) d1 200000000)))
+    (check st (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                   (s/contains l2 "xa_lf_fast_c_rg0")
+                   (s/contains l2 "xa_lf_fast_c_rg1590")
+                   (fx<= d2 (fx* base 4)))
+      (cat "ret-ring scaling 800->1600 (-O1 " tgt "): linear ("
+           (str (fx/ d1 1000000)) "ms -> " (str (fx/ d2 1000000)) "ms)")
+      (cat (at r1 2) (at r2 2)))))
+
+;; Multi-entry SCC fast-path parity module: `root-ab` and `cond-me` call both `a` and `b`.
+(def- me-scc-src () -> str
+  (cat "(def ma ((n i64) (x i64)) -> i64\n"
+       "  (if (fx<= n 0) (fx+ x 1) (mb (fx- n 1) (fx+ x 2))))\n"
+       "(def mb ((n i64) (x i64)) -> i64\n"
+       "  (if (fx<= n 0) (fx+ x 3) (ma (fx- n 1) (fx+ x 4))))\n"
+       "(def r-ab ((n i64) (x i64)) -> i64\n"
+       "  (if (fx= (fxand n 1) 0) (ma n x) (mb n x)))\n"
+       "(def r-seq ((n i64) (x i64)) -> i64 (fx+ (ma n x) (mb n x)))\n"
+       "(export-c \"c_rab\" r-ab ((n i64) (x i64)) -> i64)\n"
+       "(export-c \"c_rseq\" r-seq ((n i64) (x i64)) -> i64)\n"))
+
+(def- me-scc-obj-case
+  ((wd str) (st (pair i64 i64)) (tgt str) (opt str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd (cat "me_" tgt opt ".o")))
+         (r (sh/exec-cmd (list "build/alien" "--lib" opt "--target" tgt
+                               "--file" (sh/path-join wd "me.aln") "--out-obj" o) ""))
+         (ls (if (fx= (at r 0) 0) (syms-llvm-nm o) "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (check st nil (cat "me-scc " tgt " " opt " builds") (at r 2)))
+      ((equal ls "") (progn (print (cat "[SKIP] me-scc " tgt ": no nm tool")) st))
+      (t (check st (and (s/contains ls "xa_lf_fast_c_rab")
+                        (s/contains ls "xa_lf_fast_c_rseq"))
+           (cat "me-scc " tgt " " opt ": multi-entry SCC roots emit xa_lf_fast_*") ls)))))
+
+(def- me-scc-host-c () -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\n"
+       "int32_t alien_lib_init(void);\n"
+       "int64_t c_rab(int64_t, int64_t); int64_t c_rseq(int64_t, int64_t);\n"
+       "static int64_t rb(int64_t n, int64_t x);\n"
+       "static int64_t ra(int64_t n, int64_t x) {\n"
+       "  return n <= 0 ? x + 1 : rb(n - 1, x + 2);\n}\n"
+       "static int64_t rb(int64_t n, int64_t x) {\n"
+       "  return n <= 0 ? x + 3 : ra(n - 1, x + 4);\n}\n"
+       "int main(void) {\n"
+       "  if (alien_lib_init() != 0) return 2;\n"
+       "  long bad = 0;\n"
+       "  for (int64_t n = 0; n <= 6; n++) for (int64_t x = -3; x <= 5; x += 2) {\n"
+       "    int64_t w1 = (n & 1) == 0 ? ra(n, x) : rb(n, x);\n"
+       "    bad += (c_rab(n, x) != w1) + (c_rseq(n, x) != ra(n, x) + rb(n, x));\n"
+       "  }\n"
+       "  printf(\"ME BAD %ld\\n\", bad); return bad != 0;\n"
+       "}\n"))
+
+(def- me-scc-run-case
+  ((wd str) (st (pair i64 i64)) (gcc str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd "me_x86-64-linux-O2.o"))
+         (exe (sh/path-join wd "me_rt"))
+         (c (sh/exec-cmd (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               (sh/path-join wd "me_host.c") o "-lpthread" "-lm" "-o" exe) ""))
+         (r (if (fx= (at c 0) 0) (sh/exec-cmd (list exe) "") c)))
+    (check st (and (fx= (at r 0) 0) (s/contains (at r 1) "ME BAD 0"))
+      "me-scc x86-64 -O2: live C parity across multi-entry SCC roots"
+      (cat (at r 1) (at r 2)))))
+
+;; Generate 780-node acyclic cold chain (dist=0 on every node) + hot helper `hot-l`.
+(def- acyc-cold-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "")
+    (let ((d (if (fx= (fx+ i 1) n)
+               (cat "(def cc" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n")
+               (cat "(def cc" (str i) " ((x i64)) -> i64 (if (fx<= x 0) (fx+ x "
+                    (str i) ") (cc" (str (fx+ i 1)) " (fx- x 1))))\n"))))
+      (acyc-cold-loop (fx+ i 1) n (cons d acc)))))
+
+(def- acyc-cold-src ((n i64)) -> str
+  (cat (acyc-cold-loop 0 n nil)
+       "(def hot-l ((x i64)) -> i64 (fx+ (fx* x 3) 7))\n"
+       "(def ra ((x i64)) -> i64 (hot-l x))\n"
+       "(def rb ((fl i64) (x i64)) -> i64 (if (fx= fl 0) (hot-l x) (cc0 x)))\n"
+       "(export-c \"c_ra\" ra ((x i64)) -> i64)\n"
+       "(export-c \"c_rb\" rb ((fl i64) (x i64)) -> i64)\n"))
+
+(def- acyc-cold-obj-case
+  ((wd str) (st (pair i64 i64)) (tgt str) (opt str) (mode str)) -> (pair i64 i64)
+  (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd (cat "acold_" tgt opt ".o")))
+         (r (sh/exec-cmd (list "build/alien" "--lib" opt "--target" tgt
+                               "--file" (sh/path-join wd "acold.aln") "--out-obj" o) ""))
+         (ls (if (fx= (at r 0) 0) (syms-llvm-nm o) "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (check st nil (cat "acyc-cold " tgt " " opt " builds") (at r 2)))
+      ((equal mode "macho")
+       (let ((raw (read-file o)))
+         (check st (and (s/contains raw "ALNLEAF1") (s/contains raw "c_rb")
+                        (s/contains raw "c_ra"))
+           (cat "acyc-cold 780+hot " tgt " " opt ": Mach-O ALNLEAF1 + c_ra/c_rb present")
+           "missing ALNLEAF1 or exports")))
+      ((equal ls "") (progn (print (cat "[SKIP] acyc-cold " tgt ": no nm tool")) st))
+      ((equal mode "win64")
+       (check st (and (s/contains ls "xa_lf_fast_c_ra") (s/contains ls "T c_rb"))
+         (cat "acyc-cold 780+hot " tgt " " opt ": Win64 keeps xa_lf_fast_c_ra + T c_rb") ls))
+      (t (check st (and (s/contains ls "xa_lf_fast_c_ra") (s/contains ls "xa_lf_fast_c_rb"))
+           (cat "acyc-cold 780+hot " tgt " " opt ": c_ra & c_rb keep xa_lf_fast_*") ls)))))
+
+(def- acyc-cold-host-c () -> str
+  (cat "#include <stdint.h>\n#include <stdio.h>\n"
+       "int32_t alien_lib_init(void);\n"
+       "int64_t c_rb(int64_t, int64_t);\n"
+       "int main(void) {\n"
+       "  if (alien_lib_init() != 0) return 2;\n"
+       "  long bad = 0;\n"
+       "  for (int64_t x = -3; x <= 7; x++) {\n"
+       "    bad += (c_rb(0, x) != (x * 3 + 7));\n"
+       "  }\n"
+       "  bad += (c_rb(1, 0) != 0) + (c_rb(1, 5) != 5);\n"
+       "  printf(\"ACOLD BAD %ld\\n\", bad); return bad != 0;\n"
+       "}\n"))
+
+(def- acyc-cold-run-case
+  ((wd str) (st (pair i64 i64)) (gcc str)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (let* ((o (sh/path-join wd "acold_x86-64-linux-O1.o"))
+         (exe (sh/path-join wd "acold_rt"))
+         (c (sh/exec-cmd (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               (sh/path-join wd "acold_host.c") o "-lpthread" "-lm"
+                               "-o" exe) ""))
+         (r (if (fx= (at c 0) 0) (sh/exec-cmd (list exe) "") c)))
+    (check st (and (fx= (at r 0) 0) (s/contains (at r 1) "ACOLD BAD 0"))
+      "acyc-cold 780+hot x86-64 -O1: live C parity for hot and cold branches"
+      (cat (at r 1) (at r 2)))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let ((wd (sh/mktemp-dir "leaf_large_cap")))
     (if (null wd)
       (error "leaf_large_cap_test: mktemp-dir failed")
       (let* ((_w1 (write-file (sh/path-join wd "cap.aln") (fixture-src)))
              (_w2 (write-file (sh/path-join wd "host.c") (host-c)))
+             (_w3 (write-file (sh/path-join wd "chain.aln") (chain-lib-loop 0 250 nil)))
+             (_w4 (write-file (sh/path-join wd "chain_host.c") (chain-host-c)))
+             (_w5 (write-file (sh/path-join wd "cyc.aln") (cyc-lib-src)))
+             (_w6 (write-file (sh/path-join wd "cyc_host.c") (cyc-host-c)))
+             (_w7 (write-file (sh/path-join wd "t0.aln") (t0-only-src)))
+             (_w8 (write-file (sh/path-join wd "cyc200.aln") (cyc-chain-src 200)))
+             (_w9 (write-file (sh/path-join wd "cyc800.aln") (cyc-chain-src 800)))
+             (_w10 (write-file (sh/path-join wd "ord_hw.aln") (ord-lib-src t)))
+             (_w11 (write-file (sh/path-join wd "ord_wh.aln") (ord-lib-src nil)))
+             (_w12 (write-file (sh/path-join wd "ord_host.c") (ord-host-c)))
+             (_w13 (write-file (sh/path-join wd "ring800.aln") (ring-ret-loop 0 800 10 nil)))
+             (_w14 (write-file (sh/path-join wd "ring1600.aln") (ring-ret-loop 0 1600 10 nil)))
+             (_w15 (write-file (sh/path-join wd "me.aln") (me-scc-src)))
+             (_w16 (write-file (sh/path-join wd "me_host.c") (me-scc-host-c)))
+             (_w17 (write-file (sh/path-join wd "acold.aln") (acyc-cold-src 780)))
+             (_w18 (write-file (sh/path-join wd "acold_host.c") (acyc-cold-host-c)))
              (st0 (cons 0 0))
              (st1 (obj-case wd st0 "x86-64-linux -O2" (list "-O2" "--target" "x86-64-linux")))
              (st2 (obj-case wd st1 "x86-64-linux -O2 --verify-ir" (list "-O2" "--verify-ir" "--target" "x86-64-linux")))
@@ -175,11 +636,41 @@
              (st4 (obj-case wd st3 "aarch64-linux -O2 --verify-ir" (list "-O2" "--verify-ir" "--target" "aarch64-linux")))
              (st5 (obj-case wd st4 "x86-64-linux-android -O2" (list "-O2" "--target" "x86-64-linux-android")))
              (st6 (obj-case wd st5 "x86-64-pc-windows-msvc -O2" (list "-O2" "--target" "x86-64-pc-windows-msvc")))
+             (st6a (chain-obj-case wd st6 "x86-64-linux" "-O1"))
+             (st6b (chain-obj-case wd st6a "aarch64-linux" "-O1"))
+             (st6c (cyc-obj-case wd st6b "x86-64-linux" "-O1" t))
+             (st6d (cyc-obj-case wd st6c "x86-64-linux" "-O2" t))
+             (st6e (cyc-obj-case wd st6d "aarch64-linux" "-O1" t))
+             (st6f (cyc-obj-case wd st6e "aarch64-linux" "-O2" t))
+             (st6g (cyc-obj-case wd st6f "x86-64-pc-windows-msvc" "-O1" nil))
+             (st6h (t0-obj-case wd st6g "x86-64-linux"))
+             (st6i (t0-obj-case wd st6h "aarch64-linux"))
+             (st6j (t0-obj-case wd st6i "x86-64-pc-windows-msvc"))
+             (st6k (cyc-scale-case wd st6j))
+             (st6l (ord-obj-case wd st6k "x86-64-linux"))
+             (st6m (ord-obj-case wd st6l "aarch64-linux"))
+             (st6n (ring-scale-case wd st6m "x86-64-linux"))
+             (st6o (ring-scale-case wd st6n "aarch64-linux"))
+             (st6p (me-scc-obj-case wd st6o "x86-64-linux" "-O2"))
+             (st6q (me-scc-obj-case wd st6p "aarch64-linux" "-O2"))
+             (st6r (acyc-cold-obj-case wd st6q "x86-64-linux" "-O1" "elf"))
+             (st6s (acyc-cold-obj-case wd st6r "x86-64-linux" "-O2" "elf"))
+             (st6t (acyc-cold-obj-case wd st6s "aarch64-linux" "-O2" "elf"))
+             (st6u (acyc-cold-obj-case wd st6t "x86-64-pc-windows-msvc" "-O1" "win64"))
+             (st6v (acyc-cold-obj-case wd st6u "x86-64-pc-windows-msvc" "-O2" "win64"))
+             (st6w (acyc-cold-obj-case wd st6v "aarch64-apple-darwin" "-O2" "macho"))
              (gcc (sh/which "gcc"))
              (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
              (st7 (if (or (null gcc) (not (equal arch "x86_64")))
-                    (progn (print "[SKIP] x86-64 runtime parity: needs gcc on a Linux x86-64 host") st6)
-                    (run-case wd st6 gcc)))
+                    (progn (print "[SKIP] x86-64 runtime parity: needs gcc on Linux x86_64")
+                      st6w)
+                    (let ((s0 (cyc-run-case wd (chain-run-case wd
+                                (run-case wd st6w gcc) gcc) gcc)))
+                      (acyc-cold-run-case wd
+                        (me-scc-run-case wd
+                          (ord-run-case wd (ord-run-case wd s0 gcc "hw") gcc "wh")
+                          gcc)
+                        gcc))))
              (_rm (sh/rm-rf wd)))
         (print (cat "=== leaf_large_cap_test: PASS=" (str (car st7)) " FAIL=" (str (cdr st7)) " ==="))
         (if (fx= (cdr st7) 0) 0 (error "leaf_large_cap_test failed"))))))
