@@ -1,6 +1,6 @@
 # AlienOS Wireless Networking & Proven Radio Access Specification (v3)
 
-- **Status:** Shipped / Archived Historical Design Record (v34.0 converged and landed across Waves `awl-0..4` on `main`; extended by [AlienOS Wireless Networking v4](alien-os-wireless-v4-design.md); see canonical live guide in [`docs/os-wireless.md`](../../os-wireless.md)).
+- **Status:** Shipped / Archived Historical Design Record (landed across Waves `awl-0..4` on `main`; extended by [AlienOS Wireless Networking v4](alien-os-wireless-v4-design.md); see canonical live guide in [`docs/os-wireless.md`](../../os-wireless.md)).
 - **Scope:** Capability-addressed, fault-isolated, formally verified wireless networking for AlienOS across four radio families: (1) FullMAC Wi-Fi (`802.11` + WPA3-SAE-H2E / IPv6 OWE + 802.11w PMF), (2) Bluetooth Low Energy (`BLE 5.x` HCI / L2CAP / ATT-GATT / LESC Numeric Comparison), (3) Embedded Wireless (`IEEE 802.15.4 + 6LoWPAN`), and (4) Cellular (`LTE / 5G` USB MBIM 1.0/2.0).
 - **Companions:**
   - [`docs/designs/os/alien-os-networking-design.md`](alien-os-networking-design.md) (`NetBroker`, `os.net_access`, `AOSN1` v3, `G1..G8`, `K1..K18`)
@@ -138,7 +138,8 @@ Canonical little-endian binary format (`"AOSWL1\0"`, `version = 1`, `<= 65,536 B
 <a id="71-exact-23-root-extraction-manifest-libos_net_wl_accessaln-all-inputs-in-infix61"></a>
 ### 7.1 Exact 23-Root Extraction Manifest (`lib/os/net_wl_access.aln`, All Inputs in `inFix61`)
 
-Zero-import pure 23-root decision kernel mechanically extracted into `bench/verify/os/OsNetWlExtracted.lean` covering Wi-Fi suite/EAPOL/KRACK/firmware/MAC (`os-wl-fw-stage-ok`, `os-wl-eapol-rx-ok`, `os-wl-key-install-ok`, `os-wl-mac-priv-ok`), BLE pairing/RPA/ATT/handle promotion (`os-wl-ble-pair-ok`, `os-wl-ble-rpa-ok`, `os-wl-ble-att-ok`), 802.15.4/6LoWPAN (`os-wl-wpan-tx-ok`, `os-wl-wpan-rx-ok`, `os-wl-6lo-frag-ok`), WWAN PDN/roaming/metering (`os-wl-wwan-pdn-ok`), and scan permits (`os-wl-scan-admit-ok`, `os-wl-scan-deliver-ok`).
+Zero-import pure 23-root decision kernel mechanically extracted into `bench/verify/os/OsNetWlExtracted.lean` covering Wi-Fi suite/EAPOL/KRACK/firmware/MAC (`os-wl-fw-stage-ok`, `os-wl-eapol-rx-ok`, `os-wl-key-install-ok`, `os-wl-mac-priv-ok`),
+BLE pairing/RPA/ATT/handle promotion (`os-wl-ble-pair-ok`, `os-wl-ble-rpa-ok`, `os-wl-ble-att-ok`), 802.15.4/6LoWPAN (`os-wl-wpan-tx-ok`, `os-wl-wpan-rx-ok`, `os-wl-6lo-frag-ok`), WWAN PDN/roaming/metering (`os-wl-wwan-pdn-ok`), and scan permits (`os-wl-scan-admit-ok`, `os-wl-scan-deliver-ok`).
 
 ### 7.2 Lean 4 Safety Theorems (`WL1..WL12`), Wrapper Obligations & Mutation Gate
 
