@@ -306,31 +306,24 @@
   ;; Emit x64_kcore_shims.o exporting 29 Ring-0 hardware/entrypoint shims for kernel/kdomain/kdev.
   (def emit-kcore-shims-obj ((out-path str)) -> bool !fs
     (let* ((eb 31)
-           (items (append (kern-prims-a eb)
-                          (append (kern-prims-b eb)
-                                  (append (kdom-shims eb)
-                                          (append (kdev-shims-clean eb) (list (a/lbl "kc_end")))))))
-           (lnk (a/asm-link items))
-           (text (str (at lnk 0)))
-           (r-tx (str (at lnk 1)))
+           (lnk (a/asm-link (a/x-concat (list (kern-prims-a eb) (kern-prims-b eb) (kdom-shims eb)
+                                             (kdev-shims-clean eb) (list (a/lbl "kc_end"))))))
            (lbls (at lnk 2))
-           (rodata (cat "kernel panic: " (bytes-byte 0) "\n" (bytes-byte 0)))
+           (rodata (a/ro-cstrs (list "kernel panic: " "\n")))
            (exp-names (list "memset" "memcpy" "cpu_id" "spin_lock" "spin_lock_irqsave"
                             "spin_unlock_irqrestore" "clock_ns" "fpu_scrub" "check_entry_flags"
                             "uart_write" "print" "num" "kv" "poweroff" "panic" "stage1_par_run"
                             "trap_dispatch" "ap_main" "kernel_main" "dom_pt" "kdom_dir"
                             "dom_elf_plan" "dom_user_word" "domain_fault" "syscall_dispatch"
-                            "kdev_dir" "blk_xfer" "capstone_gpu_commit_user" "capstone_blk_io"))
-           (ext-ps (list (cons "kglob" t) (cons "fpu_area" t) (cons "flag_leaks" t)
-                         (cons "print_lock" t) (cons "doms" t)
-                         (cons "uk_in8" nil) (cons "uk_out16" nil) (cons "uk_rdtsc" nil)
-                         (cons "kc6_leaf_call" nil) (cons "fs_cstr_len" nil)
-                         (cons "emit_fmt" nil) (cons "kern_exec" nil) (cons "kdom_run" nil)
-                         (cons "upt_lookup" nil) (cons "capstone_cut1_fault" nil)
-                         (cons "kdev_exec" nil)
-                         (cons "g_s1_par_fn" t) (cons "g_s1_par_ctx" t)))
-           (fn-syms (a/fn-syms-from-lbls (append exp-names (list "kc_end")) lbls nil))
-           (ext-syms (a/build-ext-syms ext-ps nil))
+                            "kdev_dir" "blk_xfer" "capstone_gpu_commit_user" "capstone_blk_io"
+                            "kc_end"))
+           (ext-ps (append (a/ext-pairs
+                             (list "kglob" "fpu_area" "flag_leaks" "print_lock" "doms")
+                             (list "uk_in8" "uk_out16" "uk_rdtsc" "kc6_leaf_call" "fs_cstr_len"
+                                   "emit_fmt" "kern_exec" "kdom_run" "upt_lookup"
+                                   "capstone_cut1_fault" "kdev_exec"))
+                           (a/tag-syms (list "g_s1_par_fn" "g_s1_par_ctx") t)))
            (syms (append (list (vec "" 0 0 0 0 0) (vec "" 0 3 2 0 0))
-                         (append fn-syms ext-syms))))
-      (a/write-elf-obj-ro out-path text rodata r-tx syms 2))))
+                         (a/fn-syms-from-lbls exp-names lbls nil)
+                         (a/build-ext-syms ext-ps nil))))
+      (a/write-elf-obj-ro out-path (str (at lnk 0)) rodata (str (at lnk 1)) syms 2))))

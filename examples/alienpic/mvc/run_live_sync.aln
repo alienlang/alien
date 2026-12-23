@@ -26,6 +26,7 @@
 (import touch.layout :as mlay)
 (import alienpic_schema :as aps)
 (import alienpic_store :as apdb)
+(import sync_demo_common :only (attach-sync-sub unesc-span publish-delta))
 
 (data DeviceEv
   (DEv (cid i64) (ev ms/StreamSubEvent)))
@@ -60,14 +61,7 @@
 
 (def- attach-device ((brk ms/StreamBroker) (tok str) (uid i64) (sid str)
                      (after-seq i64) (pid (pid ms/StreamSubEvent))) -> i64 (!io !actors !try)
-  (match (ms/stream-grant-make tok uid 1 sid (aps/AP-SYNC-CHANNEL) after-seq 100 60)
-    ((res/Err e) (error (cat "grant: " e)))
-    ((res/Ok g)
-     (let ((_m (ms/stream-grant-mint brk g 100)))
-       (match (ms/stream-attach brk
-                (ms/make-streamattachreq tok uid 1 sid (aps/AP-SYNC-CHANNEL) 100) pid)
-         ((res/Err e) (error (cat "attach: " e)))
-         ((res/Ok id) id))))))
+  (attach-sync-sub brk tok uid sid after-seq pid))
 
 (def- init-client ((cid i64) (label str) (w i64) (h i64) (snap st/DbSnap)
                    (brk ms/StreamBroker) (tok str) (uid i64) (sid str)
@@ -79,41 +73,6 @@
          (pid (spawn-device cid))
          (_id (attach-device brk tok uid sid after-seq pid)))
     (make-deviceclient cid label w h eng cur)))
-
-(def- unesc-span ((s str)) -> str
-  (let* ((n (len s))
-         (inner (if (and (>= n 13) (equal (sub s 0 6) "<span>") (equal (sub s (- n 7) n) "</span>"))
-                  (sub s 6 (- n 7))
-                  s)))
-    (unesc-loop inner 0 (len inner) (strbuf-new (len inner)))))
-
-(def- unesc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (cond
-    ((>= i n) (strbuf-to-str sb))
-    ((and (<= (+ i 6) n) (equal (sub s i (+ i 6)) "&quot;"))
-     (unesc-loop s (+ i 6) n (strbuf-push-byte! sb 34)))
-    ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "&amp;"))
-     (unesc-loop s (+ i 5) n (strbuf-push-byte! sb 38)))
-    ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&lt;"))
-     (unesc-loop s (+ i 4) n (strbuf-push-byte! sb 60)))
-    ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&gt;"))
-     (unesc-loop s (+ i 4) n (strbuf-push-byte! sb 62)))
-    (t (unesc-loop s (+ i 1) n (strbuf-push-byte! sb (byte s i))))))
-
-(def- publish-delta ((brk ms/StreamBroker) (d sy/SyncDelta)) -> bool (!io !actors !try)
-  (let* ((sse (match (sy/sync-delta->sse d) ((res/Ok s) s) ((res/Err e) (error e))))
-         (frag (match (html/safehtml-to-fragment
-                        (html/html-sb-finish
-                          (html/html-sb-close
-                            (html/html-sb-text
-                              (html/html-sb-open (html/html-builder-new) 'span) sse))))
-                 ((res/Ok f) f)
-                 ((res/Err e) (error e))))
-         (op (match (mt/stream-op-make (aps/AP-SYNC-CHANNEL) (sy/syncdelta-seq d)
-                      (mt/StreamUpdate) (cat "u-photo-" (str (sy/syncdelta-pk d))) frag)
-               ((res/Ok o) o)
-               ((res/Err e) (error e)))))
-    (ms/stream-publish brk op)))
 
 (def- next-device-sse ((cid i64)) -> str !actors
   (recv-match

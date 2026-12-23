@@ -16,41 +16,11 @@
 (import os_boot_sig :as sg)
 (import os_boot_blob :as bb)
 (import os_ui_profiles :as prof)
+(import desktop_wire_util :only (qstr leb-u32))
 
 ;; Abort build when ok is false.
 (def- need ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "build_store_pkg: " msg))))
-
-;; Lowercase hex digit byte for nibble 0..15.
-(def- hex-ch ((v i64)) -> i64
-  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
-
-;; Encode a single byte as a JSON \u00XX escape.
-(def- json-u00xx ((c i64)) -> str
-  (cat "\\u00"
-       (bytes-byte (hex-ch (fxand (fxshr c 4) 15)))
-       (bytes-byte (hex-ch (fxand c 15)))))
-
-;; Minimal JSON string literal quoting escaping quotes, backslashes, control (< 0x20), and non-ASCII (>= 0x7f).
-(def- qstr-loop ((s0 str) (i i64) (n i64) (acc (list str))) -> str
-  (if (fx>= i n) (bytes-concat (reverse (cons "\"" acc)))
-    (let ((ch (byte s0 i)))
-      (cond ((fx= ch 34) (qstr-loop s0 (fx+ i 1) n (cons "\\\"" acc)))
-            ((fx= ch 92) (qstr-loop s0 (fx+ i 1) n (cons "\\\\" acc)))
-            ((or (fx< ch 32) (fx>= ch 127)) (qstr-loop s0 (fx+ i 1) n (cons (json-u00xx ch) acc)))
-            (t (qstr-loop s0 (fx+ i 1) n (cons (bytes-byte ch) acc)))))))
-
-;; Quote string s0 as a JSON string literal.
-(def- qstr ((s0 str)) -> str
-  (qstr-loop s0 0 (len s0) (list "\"")))
-
-;; Decode unsigned LEB128 u32 at byte i in b[0..end); returns (vec val next).
-(def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
-  (if (or (fx>= i end) (fx> shift 28)) (vec -1 i)
-    (let ((x (byte b i)))
-      (if (and (fx= shift 28) (not (fx= (fxand x 240) 0))) (vec -1 i)
-        (let ((v (fxor acc (fxshl (fxand x 127) shift))))
-          (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))))
 
 ;; Accumulated pre-sign TC1 Wasm inspection state.
 (struct Tc1Check

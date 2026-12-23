@@ -6,7 +6,9 @@
   (export RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15
           u16le u32le u64le bs zero-bytes align8
           lbl rel32 sym-rel sym-rel-bs x-lea-rip-bs x-mov-imm32 asm-link
-          fn-syms-from-lbls build-ext-syms build-ext-or-def-syms pair-names
+          fn-syms-from-lbls loc-fn-syms-from-lbls build-ext-syms build-ext-or-def-syms pair-names
+          tag-syms ext-pairs ro-cstrs bss-def-map x-concat
+          x-cmp-je-tbl x-lea-st64-run x-copy-qwords x-idx-lea-chain
           write-elf-obj write-elf-obj-data write-elf-obj-ro write-elf-obj-bss
           write-elf-obj-ro-bss16 write-elf-obj-ctrl
           x-push x-pop x-ret x-nop x-cli x-sti x-hlt x-pause x-lfence x-rdtsc
@@ -376,14 +378,115 @@
            (res (asm-pass2 items 0 lbls nil nil)))
       (vec (car res) (encode-relas (cdr res) nil) lbls)))
 
-  ;; Build exact non-overlapping ELF64 function symbol entries from ordered label names and pass-1 map.
-  (def fn-syms-from-lbls ((names (list str)) (lbls (map str i64)) (acc (list (vec any)))) -> (list (vec any))
+  ;; Build exact non-overlapping ELF64 function symbol entries with binding `bind` (0=LOCAL, 1=GLOBAL).
+  (def- fn-syms-bind ((names (list str)) (lbls (map str i64)) (bind i64)
+                      (acc (list (vec any)))) -> (list (vec any))
     (if (or (null names) (null (cdr names))) (reverse acc)
       (let* ((nm (car names))
              (nx (car (cdr names)))
              (off (get lbls nm))
              (sz (fx- (get lbls nx) off)))
-        (fn-syms-from-lbls (cdr names) lbls (cons (vec nm 1 2 1 off sz) acc)))))
+        (fn-syms-bind (cdr names) lbls bind (cons (vec nm bind 2 1 off sz) acc)))))
+
+  ;; Build exact non-overlapping global ELF64 function symbol entries from ordered label names and pass-1 map.
+  (def fn-syms-from-lbls ((names (list str)) (lbls (map str i64)) (acc (list (vec any)))) -> (list (vec any))
+    (fn-syms-bind names lbls 1 acc))
+
+  ;; Build exact non-overlapping local ELF64 function symbol entries from ordered label names and pass-1 map.
+  (def loc-fn-syms-from-lbls ((names (list str)) (lbls (map str i64))) -> (list (vec any))
+    (fn-syms-bind names lbls 0 nil))
+
+  ;; Prepend reversed items from xs onto acc in O(|xs|).
+  (def- rev-prepend ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+  ;; Flatten a list of instruction-item lists into one list in O(total items).
+  (def- x-concat-loop ((chunks (list (list any))) (acc (list any))) -> (list any)
+    (if (null chunks) (reverse acc)
+      (x-concat-loop (cdr chunks) (rev-prepend (car chunks) acc))))
+
+  ;; Concatenate multiple assembly item lists in O(N).
+  (def x-concat ((chunks (list (list any)))) -> (list any)
+    (x-concat-loop chunks nil))
+
+  ;; Tag each symbol name in `names` with `is-obj` into `(name . is-obj)` pairs.
+  (def- tag-syms-loop ((names (list str)) (is-obj bool) (acc (list (pair str bool)))) -> (list (pair str bool))
+    (if (null names) (reverse acc)
+      (tag-syms-loop (cdr names) is-obj (cons (cons (car names) is-obj) acc))))
+
+  ;; Build `(name . is-obj)` pairs for a homogeneous symbol list.
+  (def tag-syms ((names (list str)) (is-obj bool)) -> (list (pair str bool))
+    (tag-syms-loop names is-obj nil))
+
+  ;; Build `(name . is-obj)` extern pairs from data-object names followed by function names.
+  (def ext-pairs ((objs (list str)) (fns (list str))) -> (list (pair str bool))
+    (append (tag-syms-loop objs t nil) (tag-syms-loop fns nil nil)))
+
+  ;; Build NUL-terminated .rodata string pool from a list of C strings.
+  (def- ro-cstrs-loop ((strs (list str)) (acc (list str))) -> str
+    (if (null strs) (bytes-concat (reverse acc))
+      (ro-cstrs-loop (cdr strs) (cons (bytes-byte 0) (cons (car strs) acc)))))
+
+  ;; Concatenate NUL-terminated C strings into raw .rodata bytes.
+  (def ro-cstrs ((strs (list str))) -> str (ro-cstrs-loop strs nil))
+
+  ;; Build a name -> #(shndx off sz) symbol definition map from #(name shndx off sz) specs.
+  (def- bss-def-map-loop ((specs (list (vec any))) (m (map str (vec i64)))) -> (map str (vec i64))
+    (if (null specs) m
+      (let ((s (car specs)))
+        (bss-def-map-loop (cdr specs)
+          (put m (str (at s 0)) (vec (int (at s 1)) (int (at s 2)) (int (at s 3))))))))
+
+  ;; Build a name -> #(shndx off sz) map for build-ext-or-def-syms.
+  (def bss-def-map ((specs (list (vec any)))) -> (map str (vec i64))
+    (bss-def-map-loop specs (map)))
+
+  ;; Emit sequential `(x-cmp-ri reg val) (x-je (cat pfx (str val)))` dispatch pairs in O(N).
+  (def- x-cmp-je-loop ((reg i64) (pfx str) (vals (list i64)) (acc (list any))) -> (list any)
+    (if (null vals) (reverse acc)
+      (let ((v (car vals)))
+        (x-cmp-je-loop reg pfx (cdr vals)
+          (cons (x-je (cat pfx (str v))) (cons (x-cmp-ri reg v) acc))))))
+
+  ;; Emit a cmp-ri + je dispatch table for register `reg` with label prefix `pfx`.
+  (def x-cmp-je-tbl ((reg i64) (pfx str) (vals (list i64))) -> (list any)
+    (x-cmp-je-loop reg pfx vals nil))
+
+  ;; Emit sequential `(x-lea-rip RAX (fx+ eb idx) 0) (x-st64 base off RAX)` pairs, advancing `off` by 8.
+  (def- x-lea-st64-loop ((base i64) (off i64) (eb i64) (idxs (list i64)) (acc (list any))) -> (list any)
+    (if (null idxs) (reverse acc)
+      (x-lea-st64-loop base (fx+ off 8) eb (cdr idxs)
+        (cons (x-st64 base off (RAX)) (cons (x-lea-rip (RAX) (fx+ eb (car idxs)) 0) acc)))))
+
+  ;; Populate a contiguous table of RIP-relative symbol pointers at `[base + off]`.
+  (def x-lea-st64-run ((base i64) (off i64) (eb i64) (idxs (list i64))) -> (list any)
+    (x-lea-st64-loop base off eb idxs nil))
+
+  ;; Emit `n` sequential `(x-ld64 RAX src soff) (x-st64 dst doff RAX)` qword copies advancing by 8.
+  (def- x-copy-qwords-loop ((dst i64) (doff i64) (src i64) (soff i64) (n i64)
+                            (acc (list any))) -> (list any)
+    (if (fx<= n 0) (reverse acc)
+      (x-copy-qwords-loop dst (fx+ doff 8) src (fx+ soff 8) (fx- n 1)
+        (cons (x-st64 dst doff (RAX)) (cons (x-ld64 (RAX) src soff) acc)))))
+
+  ;; Emit an unrolled `n`-qword copy via RAX from `[src + soff]` to `[dst + doff]`.
+  (def x-copy-qwords ((dst i64) (doff i64) (src i64) (soff i64) (n i64)) -> (list any)
+    (x-copy-qwords-loop dst doff src soff n nil))
+
+  ;; Generate sequential cmp-ri / jne / lea-rip dispatch chain for register r from idx..end in O(n-i).
+  (def- x-idx-lea-loop ((r i64) (pfx str) (i i64) (n i64) (eb i64)
+                        (tail (list any)) (acc (list any))) -> (list any)
+    (if (fx> i n) (reverse acc)
+      (let* ((nxt (cat pfx (str (fx+ i 1))))
+             (a1 (cons (x-lea-rip (RAX) (fx+ eb i) 0)
+                   (cons (x-jne nxt)
+                     (cons (x-cmp-ri r i)
+                       (cons (lbl (cat pfx (str i))) acc))))))
+        (x-idx-lea-loop r pfx (fx+ i 1) n eb tail (rev-prepend tail a1)))))
+
+  ;; Emit sequential `lbl -> cmp-ri -> jne next -> lea-rip RAX -> tail` chain for indices `lo..hi`.
+  (def x-idx-lea-chain ((r i64) (pfx str) (lo i64) (hi i64) (eb i64) (tail (list any))) -> (list any)
+    (x-idx-lea-loop r pfx lo hi eb tail nil))
 
   ;; Build external or locally defined ELF64 symbol tuples from (name . is-obj) pairs and a map
   ;; name -> #(shndx off sz) of defined data/BSS symbols (preserving exact symbol indices).

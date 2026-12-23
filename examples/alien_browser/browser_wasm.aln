@@ -5,6 +5,7 @@
 ;;;          --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj alien_browser.wasm
 
 (import result :as res)
+(import macros :only (let-result))
 (import json :as json)
 (import raster :as r)
 (import browser.verify_sec :as vs)
@@ -1092,9 +1093,9 @@
           (let* ((obj (cdr pr)) (bms (get-or obj "bookmarks" nil)) (hs (get-or obj "history" nil)))
             (if (or (and (not (null bms)) (not (vecp bms))) (and (not (null hs)) (not (vecp hs)))) -1
               (res-out-neg1
-                (match (wal-add-opt bms t (wal/browser-wal-empty))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok st1) (match (wal-add-opt hs nil st1) ((res/Err e) (res/Err e)) ((res/Ok st2) (wal/browser-wal-encode st2 salt)))))
+                (let-result ((st1 (wal-add-opt bms t (wal/browser-wal-empty)))
+                             (st2 (wal-add-opt hs nil st1)))
+                  (wal/browser-wal-encode st2 salt))
                 out-buf out-cap))))))))
 
 ;; CRC32C and salt verify raw ADML v1 WAL bytes and serialize recovered state to JSON (-1 on tamper).
@@ -1258,30 +1259,16 @@
 
 ;; Pure ADMC v2 2-replica sync demo returning snapshot JSON or error.
 (def- sync-admc-core () -> (res/Result str str)
-  (match (bsync/browser-sync-new-v2 1 nil)
-    ((res/Err e) (res/Err e))
-    ((res/Ok r1a)
-     (match (bsync/browser-sync-new-v2 2 nil)
-       ((res/Err e) (res/Err e))
-       ((res/Ok r2a)
-        (match (bsync/browser-sync-create-group r1a 77)
-          ((res/Err e) (res/Err e))
-          ((res/Ok r1b)
-           (match (bsync/browser-sync-join-group r2a 77)
-             ((res/Err e) (res/Err e))
-             ((res/Ok r2b)
-              (match (bsync/browser-sync-confirm-group r1b)
-                ((res/Err e) (res/Err e))
-                ((res/Ok r1c)
-                 (match (bsync/browser-sync-confirm-group r2b)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok r2c)
-                    (match (bsync/browser-sync-upsert-reading-item r1c 1 "https://alienlang.org/v15" "AlienBrowser V15" "Sub-700 KiB Wasm32" 1000)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok r1d)
-                       (match (bsync/browser-sync-step-admc-one r2c r1d 1005 t)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok sr) (res/Ok (bsync/browser-sync-export-snapshot-json (bsync/browsersyncstepresult-requester sr))))))))))))))))))))
+  (let-result
+    ((r1a (bsync/browser-sync-new-v2 1 nil))
+     (r2a (bsync/browser-sync-new-v2 2 nil))
+     (r1b (bsync/browser-sync-create-group r1a 77))
+     (r2b (bsync/browser-sync-join-group r2a 77))
+     (r1c (bsync/browser-sync-confirm-group r1b))
+     (r2c (bsync/browser-sync-confirm-group r2b))
+     (r1d (bsync/browser-sync-upsert-reading-item r1c 1 "https://alienlang.org/v15" "AlienBrowser V15" "Sub-700 KiB Wasm32" 1000))
+     (sr (bsync/browser-sync-step-admc-one r2c r1d 1005 t)))
+    (res/Ok (bsync/browser-sync-export-snapshot-json (bsync/browsersyncstepresult-requester sr)))))
 
 ;; Run live ADMC v2 3-table encrypted sync demo -> JSON.
 (def browser-sync-admc-demo-json ((out-buf any) (out-cap i64)) -> i64 !ffi

@@ -19,18 +19,9 @@
 (import ml.gpu_verify :as gv)
 (import ml.ptx_emit :as pe)
 (import ml.ptx_parse :as pi)
-
-;; Asserts that res is (ok . val) and returns val, raising an error otherwise.
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAILED in " name ": " (format-sexp res)))))
-
-;; Asserts that cond-val is truthy, raising an error with name otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED: " name))))
+(import ml_demo_common :only (assert-ok assert-true cli-get-opt valid-backend-p parse-int-flag
+                              map-vals-by-keys map-from-keys-vals upload-list! upload-param-map!
+                              free-tensor-list!))
 
 ;; Returns t if path is a non-empty string pointing to an existing file.
 (def exe-path-p (p) !fs-ro
@@ -38,13 +29,7 @@
 
 ;; Launch arguments default only when the option is absent, not when its value is missing.
 (def- cli-get ((args (list str)) (flag str)) -> (? str)
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag)
-     (if (null (cdr args))
-       (error (cat "Missing value for " flag))
-       (car (cdr args))))
-    (t (cli-get (cdr args) flag))))
+  (cli-get-opt args flag))
 
 ;; Returns t if flag is present anywhere in args.
 (def cli-has-p (args flag)
@@ -53,47 +38,9 @@
     ((equal (car args) flag) t)
     (t (cli-has-p (cdr args) flag))))
 
-;; Returns t if backend is one of "cpu", "cuda", or "auto".
-(def valid-backend-p (b)
-  (or (equal b "cpu") (equal b "cuda") (equal b "auto")))
-
 ;; Returns t if transport is one of "tcp" or "nccl".
 (def valid-transport-p (tr)
   (or (equal tr "tcp") (equal tr "nccl")))
-
-;; Parses a strict base-10 integer CLI flag and enforces a minimum bound min-val.
-(def parse-int-flag (flag raw min-val)
-  (let ((v (strx/parse-int-strict raw)))
-    (if (and (not (null v)) (fx>= v min-val))
-      v
-      (error (cat "Invalid " flag " value (expected integer >= " (str min-val) "): " raw)))))
-
-;; Collects values from map m in the exact order of key list ks.
-(def map-vals-by-keys (m ks)
-  (if (null ks)
-    nil
-    (cons (get m (car ks)) (map-vals-by-keys m (cdr ks)))))
-
-;; Builds a string-keyed map from parallel key list ks and value list vs.
-(def map-from-keys-vals-loop (ks vs acc)
-  (if (null ks)
-    acc
-    (map-from-keys-vals-loop (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
-
-;; Builds a map from key list ks and value list vs.
-(def map-from-keys-vals (ks vs)
-  (map-from-keys-vals-loop ks vs (make-map)))
-
-;; Uploads every Tensor in list ts to sess and returns the list of rt-backed Tensors.
-(def upload-list! (sess ts) (!io !fs !fs-ro !net !try)
-  (if (null ts)
-    nil
-    (let ((rt-t (assert-ok "ml-upload-tensor!" (xrt/ml-upload-tensor! sess (car ts)))))
-      (cons rt-t (upload-list! sess (cdr ts))))))
-
-;; Uploads a string-keyed map of Tensors to sess preserving keys ks.
-(def upload-param-map! (sess m ks) (!io !fs !fs-ro !net !try)
-  (map-from-keys-vals ks (upload-list! sess (map-vals-by-keys m ks))))
 
 ;; Downloads a list of rt-backed Tensors into a flat list of f32 value lists.
 (def download-vals-list! (sess ts) (!io !fs !fs-ro !net !try)
@@ -101,16 +48,6 @@
     nil
     (let ((vals (assert-ok "ml-to-host-list!" (xrt/ml-to-host-list! sess (car ts)))))
       (cons vals (download-vals-list! sess (cdr ts))))))
-
-;; Frees every rt-backed Tensor in list ts on sess.
-(def free-tensor-list! (sess ts) (!io !net !try)
-  (if (null ts)
-    t
-    (let* ((t (car ts))
-           (_f (if (ten/tensor-is-rt-p t)
-                 (assert-ok "rt-free" (rt/rt-free sess (ten/tensor-rt-handle t)))
-                 t)))
-      (free-tensor-list! sess (cdr ts)))))
 
 ;; Builds a synthetic MiniGPT batch for rank with deliberate unequal valid-token padding.
 (def make-rank-batch (rank batch-size seq-len vocab-size)

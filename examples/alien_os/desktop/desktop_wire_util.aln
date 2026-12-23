@@ -1,0 +1,98 @@
+;;; examples/alien_os/desktop/desktop_wire_util.aln -- Zero-import shared decimal, hex, JSON escape,
+;;; LEB128 u32, and bounded linear-memory write helpers for AlienOS Desktop Wasm & build tools.
+
+(module desktop_wire_util
+  (export i64-str hex-ch bytes-to-hex json-esc qstr jbool write-out-1m err-json-1m leb-u32)
+
+  ;; Pure positive i64 to decimal string (avoids pulling big-digit formatters into slim Wasm).
+  (def- i64-pos-loop ((n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc)
+      (i64-pos-loop (fx/ n 10) (cons (bytes-byte (fx+ 48 (fxmod n 10))) acc))))
+
+  ;; Render decimal i64 safely, including 61-bit FIXNUM_MIN without negation overflow.
+  (def i64-str ((n i64)) -> str
+    (cond ((fx= n 0) "0")
+          ((fx= n -1152921504606846976) "-1152921504606846976")
+          ((fx< n 0) (cat "-" (i64-pos-loop (fx- 0 n) nil)))
+          (t (i64-pos-loop n nil))))
+
+  ;; Lowercase ASCII hex digit byte for nibble 0..15.
+  (def hex-ch ((v i64)) -> i64
+    (byte "0123456789abcdef" (fxand v 15)))
+
+  ;; Encode raw byte string into lowercase hex via !strbuf in O(N).
+  (def- hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((v (byte b i)))
+        (hex-loop b (fx+ i 1) n
+          (strbuf-push-byte! (strbuf-push-byte! sb (hex-ch (fxshr v 4))) (hex-ch v))))))
+
+  ;; Encode raw byte string to lowercase hex.
+  (def bytes-to-hex ((b str)) -> str
+    (hex-loop b 0 (len b) (strbuf-new (fx* (len b) 2))))
+
+  ;; Push `\u00XX` JSON escape for byte `c` onto `!strbuf`.
+  (def- push-u00xx! ((sb !strbuf) (c i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte!
+            (strbuf-push-byte! (strbuf-push-byte! sb 92) 117) 48) 48)
+        (hex-ch (fxshr c 4)))
+      (hex-ch c)))
+
+  ;; Escape JSON string bytes faithfully (control bytes -> \n/\r/\t/\u00XX).
+  (def- json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (json-esc-loop s (fx+ i 1) n
+          (cond
+            ((or (fx= c 34) (fx= c 92)) (strbuf-push-byte! (strbuf-push-byte! sb 92) c))
+            ((fx= c 10) (strbuf-push-byte! (strbuf-push-byte! sb 92) 110))
+            ((fx= c 13) (strbuf-push-byte! (strbuf-push-byte! sb 92) 114))
+            ((fx= c 9)  (strbuf-push-byte! (strbuf-push-byte! sb 92) 116))
+            ((or (fx< c 32) (fx= c 127)) (push-u00xx! sb c))
+            (t (strbuf-push-byte! sb c)))))))
+
+  ;; Return a JSON-safe escaped copy of s (without outer quotes).
+  (def json-esc ((s str)) -> str
+    (json-esc-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Minimal JSON string quoting escaping quotes, backslashes, control (< 0x20), and non-ASCII (>= 0x7f).
+  (def- qstr-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 34))
+      (let ((c (byte s i)))
+        (qstr-loop s (fx+ i 1) n
+          (cond
+            ((or (fx= c 34) (fx= c 92)) (strbuf-push-byte! (strbuf-push-byte! sb 92) c))
+            ((or (fx< c 32) (fx>= c 127)) (push-u00xx! sb c))
+            (t (strbuf-push-byte! sb c)))))))
+
+  ;; Quote string s as a JSON string literal.
+  (def qstr ((s str)) -> str
+    (qstr-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 2)) 34)))
+
+  ;; Render boolean as JSON literal `"true"` or `"false"`.
+  (def jbool ((b bool)) -> str (if b "true" "false"))
+
+  ;; Write byte string s into host linear memory (clamping cap to 1 MiB); returns len or (-1 - len).
+  (def write-out-1m ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+    (let ((n (len s))
+          (cap (if (fx> out-cap 1048576) 1048576 out-cap)))
+      (if (or (ffi-ptr-null? out-buf) (fx< cap n))
+        (fx- -1 n)
+        (progn (ffi-write-bytes out-buf cap s) n))))
+
+  ;; Write `{"ok":false,"error":"<escaped>"}` into host linear memory (1 MiB cap).
+  (def err-json-1m ((msg str) (out-ptr any) (out-cap i64)) -> i64 !ffi
+    (write-out-1m (cat "{\"ok\":false,\"error\":\"" (json-esc msg) "\"}") out-ptr out-cap))
+
+  ;; Decode unsigned LEB128 u32 at byte i in b[0..end); returns (vec val next) with val=-1 on error.
+  (def leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
+    (if (or (fx>= i end) (fx> shift 28)) (vec -1 i)
+      (let ((x (byte b i)))
+        (if (and (fx= shift 28) (not (fx= (fxand x 240) 0)))
+          (vec -1 i)
+          (let ((v (fxor acc (fxshl (fxand x 127) shift))))
+            (if (fx< x 128) (vec v (fx+ i 1))
+              (leb-u32 b (fx+ i 1) end (fx+ shift 7) v))))))))
