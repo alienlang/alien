@@ -39,7 +39,7 @@
     (kcache-synced bool)
     (fz any) ;; CUDA use-counts, 'cpu-fused for negotiated eager CPU lowering, or nil.
     (plan-memory any) ;; nil = BATCH_RUN, 'plan = PLAN_CREATE (VIEW ok), t = alias-ready memory plan.
-    (ln-warp-row bool)) ;; Cached ALIEN_ML_LN_WARP_ROW=1 opt-in gate (read once per batch/plan).
+    (ln-warp-row bool)) ;; Cached ALIEN_ML_LN_WARP_ROW default-on gate (opt-out via 0; read once per batch/plan).
   ;; True iff LowerState targets PLAN_CREATE lowering.
   (def lowerstate-plan-p ((st LowerState)) -> bool
     (eq (lowerstate-plan-memory st) 'plan))
