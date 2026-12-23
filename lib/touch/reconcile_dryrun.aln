@@ -21,19 +21,19 @@
 
   ;; Reject a reset budget that requires the exact encoder to decide the error.
   (def reset-cost-fits? ((cost i64)) -> bool
-    (and (>= cost 0)
-         (<= (fxand cost 1048575) (p/AM-MAX-PATCH-OPS))
-         (<= (fxshr cost 20) 4194304)))
+    (and (fx>= cost 0)
+         (fx<= (fxand cost 1048575) (p/AM-MAX-PATCH-OPS))
+         (fx<= (fxshr cost 20) 4194304)))
 
   ;; Count and validate i32 props that would survive default-value filtering.
   (def- dry-run-props-i32 ((profile i64) (ps (list ui/PropI32)) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
+    (if (or (null ps) (fx< acc 0))
       acc
       (let* ((x (car ps))
              (pid (ui/propi32-prop-id x)))
-        (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
-                (= pid (p/AM-PROP-NAV-TRANSITION))
-                (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
+        (if (or (fx= pid (p/AM-PROP-SCROLL-CONTENT-H))
+                (fx= pid (p/AM-PROP-NAV-TRANSITION))
+                (not (fx= (ui/propi32-val x) (p/am-prop-i32-default pid))))
           (if (not (p/am-profile-prop-i32-p profile pid))
             -1
             (let ((na (fx+ acc (reset-cost 11 1))))
@@ -43,14 +43,14 @@
   ;; Dry-run count and validate string props into packed (bytes << 20 | ops), or -1 on fallback; their UTF-8
   ;; was already admitted (validate-profile-all, or layout's view admission).
   (def- dry-run-props-str ((profile i64) (ps (list ui/PropStr)) (is-tf bool) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
+    (if (or (null ps) (fx< acc 0))
       acc
       (let* ((x (car ps))
              (pid (ui/propstr-prop-id x))
              (val (ui/propstr-val x))
              (slen (len val)))
-        (if (or (and is-tf (= pid (p/AM-PROP-TEXT))) (> slen 0))
-          (if (or (not (p/am-profile-prop-str-p profile pid)) (> slen 65535))
+        (if (or (and is-tf (fx= pid (p/AM-PROP-TEXT))) (fx> slen 0))
+          (if (or (not (p/am-profile-prop-str-p profile pid)) (fx> slen 65535))
             -1
             (let ((na (fx+ acc (reset-cost (fx+ 9 slen) 1))))
               (if (reset-cost-fits? na) (dry-run-props-str profile (cdr ps) is-tf na) -1)))
@@ -60,8 +60,8 @@
   ;; costs nothing, as am_rt_mk_vnode drops it (sort-binds) before any OP_BIND_EVENT.
   (def- dry-run-binds ((profile i64) (bs (list ui/EventBind)) (acc i64)) -> i64
     (cond
-      ((or (null bs) (< acc 0)) acc)
-      ((= (ui/eventbind-handler-id (car bs)) 0) (dry-run-binds profile (cdr bs) acc))
+      ((or (null bs) (fx< acc 0)) acc)
+      ((fx= (ui/eventbind-handler-id (car bs)) 0) (dry-run-binds profile (cdr bs) acc))
       ((not (p/am-profile-event-admitted-p profile (ui/eventbind-ev-kind (car bs)))) -1)
       (t (let ((na (fx+ acc (reset-cost 10 1))))
            (if (reset-cost-fits? na) (dry-run-binds profile (cdr bs) na) -1)))))
@@ -71,7 +71,7 @@
   (def- dry-run-loop ((profile i64) (is-child bool) (xs (list lay/LayoutNode))
                       (stk (list (pair bool (list lay/LayoutNode)))) (acc i64)) -> i64
     (cond
-      ((< acc 0) -1)
+      ((fx< acc 0) -1)
       ((null xs)
        (if (null stk)
          acc
@@ -87,12 +87,12 @@
               (fw (lay/frame-w-q4 fr))
               (fh (lay/frame-h-q4 fr)))
          (if (or (not (p/am-profile-view-admitted-p profile kind))
-                 (< fw 0) (< fh 0)
-                 (< fx (p/AM-Q4-COORD-MIN)) (> fx (p/AM-Q4-COORD-MAX))
-                 (< fy (p/AM-Q4-COORD-MIN)) (> fy (p/AM-Q4-COORD-MAX))
-                 (> fw (p/AM-Q4-COORD-MAX)) (> fh (p/AM-Q4-COORD-MAX)))
+                 (fx< fw 0) (fx< fh 0)
+                 (fx< fx (p/AM-Q4-COORD-MIN)) (fx> fx (p/AM-Q4-COORD-MAX))
+                 (fx< fy (p/AM-Q4-COORD-MIN)) (fx> fy (p/AM-Q4-COORD-MAX))
+                 (fx> fw (p/AM-Q4-COORD-MAX)) (fx> fh (p/AM-Q4-COORD-MAX)))
            -1
-           (let* ((is-tf (= kind (p/AM-VIEW-TEXT-FIELD)))
+           (let* ((is-tf (fx= kind (p/AM-VIEW-TEXT-FIELD)))
                   ;; CREATE (6) and SET_FRAME (21), plus INSERT_CHILD (13).
                   ;; Budget both synthetic TEXT_REV (11) and empty TEXT (9) on
                   ;; fields; duplicate prop IDs can only reduce the wire cost.
@@ -108,7 +108,7 @@
                   (a5 (match (lay/layoutnode-list-window ln)
                         ((res/None) a4)
                         ((res/Some lw)
-                         (if (< a4 0)
+                         (if (fx< a4 0)
                            -1
                            (let ((lid (lay/listwindowinfo-list-id lw))
                                  (fi (lay/listwindowinfo-first-idx lw))
@@ -116,15 +116,15 @@
                                  (rsy (lay/listwindowinfo-restore-scroll-y-q4 lw))
                                  (ch (lay/listwindowinfo-content-h-q4 lw))
                                  (woy (lay/listwindowinfo-window-origin-y-q4 lw)))
-                             (if (or (= lid 0) (< fi 0) (< ei fi)
-                                     (> (fx- ei fi) (p/AM-MAX-LAZY-ROWS))
-                                     (< rsy 0) (< ch 0) (< woy 0))
+                             (if (or (fx= lid 0) (fx< fi 0) (fx< ei fi)
+                                     (fx> (fx- ei fi) (p/AM-MAX-LAZY-ROWS))
+                                     (fx< rsy 0) (fx< ch 0) (fx< woy 0))
                                -1
                                (fx+ a4 (reset-cost 57 1))))))))
                   (a6 (match (lay/layoutnode-scroll-info ln)
                         ((res/None) a5)
                         ((res/Some si)
-                         (if (or (< a5 0) (< (lay/scrollviewinfo-restore-scroll-y-q4 si) 0))
+                         (if (or (fx< a5 0) (fx< (lay/scrollviewinfo-restore-scroll-y-q4 si) 0))
                            -1
                            (fx+ a5 (reset-cost 17 1)))))))
              (if (reset-cost-fits? a6)
@@ -142,43 +142,43 @@
   ;; Dry-run count and validate presentation entries and their subtrees into packed (bytes << 20 | ops); titles
   ;; were already admitted as UTF-8 (validate-profile-all, or layout's view admission).
   (def- dry-run-pres ((profile i64) (ps (list (tuple i64 lay/LayoutNode i64 str))) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
+    (if (or (null ps) (fx< acc 0))
       acc
       (let* ((e (car ps))
              (pk (at e 2))
              (title (at e 3))
              (tlen (len title)))
-        (if (or (< pk 1) (> pk 3) (> tlen 65535))
+        (if (or (fx< pk 1) (fx> pk 3) (fx> tlen 65535))
           -1
           (dry-run-pres profile (cdr ps) (dry-run-node profile (at e 1) nil (fx+ acc (reset-cost (fx+ 11 tlen) 0))))))))
 
   ;; Inline reset-cost-fits? check matching AM_MAX_PATCH_OPS = 65536 and 4 MiB byte cap.
   (def cost-fits-fast? ((cost i64)) -> bool
-    (and (>= cost 0)
-         (<= (fxand cost 1048575) 65536)
-         (<= (fxshr cost 20) 4194304)))
+    (and (fx>= cost 0)
+         (fx<= (fxand cost 1048575) 65536)
+         (fx<= (fxshr cost 20) 4194304)))
 
   ;; Add conservative FULL_RESET dry-run cost for i32 props of an already-admitted node.
   (def dryrun-props-i32-fast ((ps (list ui/PropI32)) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
+    (if (or (null ps) (fx< acc 0))
       acc
       (let* ((x (car ps))
              (pid (ui/propi32-prop-id x)))
-        (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
-                (= pid (p/AM-PROP-NAV-TRANSITION))
-                (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
+        (if (or (fx= pid (p/AM-PROP-SCROLL-CONTENT-H))
+                (fx= pid (p/AM-PROP-NAV-TRANSITION))
+                (not (fx= (ui/propi32-val x) (p/am-prop-i32-default pid))))
           (let ((na (fx+ acc 11534337)))
             (if (cost-fits-fast? na) (dryrun-props-i32-fast (cdr ps) na) -1))
           (dryrun-props-i32-fast (cdr ps) acc)))))
 
   ;; Add conservative FULL_RESET dry-run cost for string props of an already-admitted node.
   (def dryrun-props-str-fast ((ps (list ui/PropStr)) (acc i64)) -> i64
-    (if (or (null ps) (< acc 0))
+    (if (or (null ps) (fx< acc 0))
       acc
       (let ((slen (len (ui/propstr-val (car ps)))))
         (cond
-          ((> slen 65535) -1)
-          ((> slen 0)
+          ((fx> slen 65535) -1)
+          ((fx> slen 0)
            (let ((na (fx+ acc (fx+ (fxshl (fx+ 9 slen) 20) 1))))
              (if (cost-fits-fast? na) (dryrun-props-str-fast (cdr ps) na) -1)))
           (t (dryrun-props-str-fast (cdr ps) acc))))))
@@ -186,8 +186,8 @@
   ;; Add conservative FULL_RESET dry-run cost for event binds of an already-admitted node.
   (def dryrun-binds-fast ((bs (list ui/EventBind)) (acc i64)) -> i64
     (cond
-      ((or (null bs) (< acc 0)) acc)
-      ((= (ui/eventbind-handler-id (car bs)) 0) (dryrun-binds-fast (cdr bs) acc))
+      ((or (null bs) (fx< acc 0)) acc)
+      ((fx= (ui/eventbind-handler-id (car bs)) 0) (dryrun-binds-fast (cdr bs) acc))
       (t (let ((na (fx+ acc 10485761)))
            (if (cost-fits-fast? na) (dryrun-binds-fast (cdr bs) na) -1)))))
 
@@ -197,16 +197,16 @@
     (let* ((vn (lay/layoutnode-vnode ln))
            (kind (ui/vnode-kind vn)))
       (cond
-        ((or (= kind 6) (= kind 9)) -2)
-        ((< c0 0) -1)
-        ((and (= kind 4) (null (ui/vnode-props-i32 vn)) (null (ui/vnode-binds vn))
+        ((or (fx= kind 6) (fx= kind 9)) -2)
+        ((fx< c0 0) -1)
+        ((and (fx= kind 4) (null (ui/vnode-props-i32 vn)) (null (ui/vnode-binds vn))
               (res/none-p (lay/layoutnode-scroll-info ln)))
          (let ((vn-ps (ui/vnode-props-str vn)))
            (if (and (not (null vn-ps)) (null (cdr vn-ps)))
              (let ((sl (len (ui/propstr-val (car vn-ps)))))
-               (if (> sl 65535)
+               (if (fx> sl 65535)
                  -1
-                 (let ((c5 (if (> sl 0) (fx+ c0 (fx+ 51380228 (fxshl sl 20))) (fx+ c0 41943043))))
+                 (let ((c5 (if (fx> sl 0) (fx+ c0 (fx+ 51380228 (fxshl sl 20))) (fx+ c0 41943043))))
                    (if (cost-fits-fast? c5) c5 -1))))
              (let* ((c1 (fx+ c0 41943043))
                     (c3 (if (null vn-ps) c1 (dryrun-props-str-fast vn-ps c1))))
@@ -218,21 +218,21 @@
                 (vn-bs (ui/vnode-binds vn))
                 (c2 (if (null vn-pi) c1 (dryrun-props-i32-fast vn-pi c1)))
                 (c3 (cond
-                      ((or (< c2 0) (null vn-ps)) c2)
+                      ((or (fx< c2 0) (null vn-ps)) c2)
                       ((null (cdr vn-ps))
                        (let ((sl (len (ui/propstr-val (car vn-ps)))))
                          (cond
-                           ((> sl 65535) -1)
-                           ((> sl 0)
+                           ((fx> sl 65535) -1)
+                           ((fx> sl 0)
                             (let ((na (fx+ c2 (fx+ (fxshl (fx+ 9 sl) 20) 1))))
                               (if (cost-fits-fast? na) na -1)))
                            (t c2))))
                       (t (dryrun-props-str-fast vn-ps c2))))
-                (c4 (if (or (< c3 0) (null vn-bs)) c3 (dryrun-binds-fast vn-bs c3)))
+                (c4 (if (or (fx< c3 0) (null vn-bs)) c3 (dryrun-binds-fast vn-bs c3)))
                 (c5 (match (lay/layoutnode-scroll-info ln)
                       ((res/None) c4)
                       ((res/Some si)
-                       (if (or (< c4 0) (< (lay/scrollviewinfo-restore-scroll-y-q4 si) 0))
+                       (if (or (fx< c4 0) (fx< (lay/scrollviewinfo-restore-scroll-y-q4 si) 0))
                          -1
                          (fx+ c4 17825793))))))
            (if (cost-fits-fast? c5) c5 -1))))))
@@ -241,7 +241,7 @@
   ;; uses conservative bounds; an inconclusive result defers to the encoder.
   (def dry-run-reset-fits? ((profile i64) (root (res/Option lay/LayoutNode))
                             (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> bool
-    (if (> (len pres) (p/AM-MAX-PRESENT-DEPTH))
+    (if (fx> (len pres) (p/AM-MAX-PRESENT-DEPTH))
       nil
       (let* ((has-root (res/some-p root))
              (a0 (reset-cost (fx+ (p/AM-AMBP-HDR-SIZE) (if has-root 7 2)) (if has-root 2 1)))

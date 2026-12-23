@@ -139,17 +139,21 @@
           (t
            (scan-pipe-sym s (fx+ pos 1) n (cons (bytes-byte b) acc)))))))
 
-  ;; Scan raw atom end offset until whitespace or delimiter; packs `end | (has-up << 58)` (lowercase/digit fast path).
+  ;; Scan raw atom end offset until whitespace or delimiter; packs `end | (has-up << 58)` (1-compare >96 fast path).
   (def- scan-atom-end-pk ((s str) (pos i64) (n i64) (up i64)) -> i64
     (if (fx>= pos n)
       (fxor pos up)
       (let ((b (byte s pos)))
         (cond
-          ((and (fx>= b 97) (fx<= b 122)) (scan-atom-end-pk s (fx+ pos 1) n up))
-          ((and (fx>= b 45) (fx<= b 58)) (scan-atom-end-pk s (fx+ pos 1) n up))
-          ((delim-byte? b) (fxor pos up))
-          (t (scan-atom-end-pk s (fx+ pos 1) n
-               (if (and (fx>= b 65) (fx<= b 90)) 288230376151711744 up)))))))
+          ((fx> b 96) (scan-atom-end-pk s (fx+ pos 1) n up))
+          ((fx>= b 60)
+           (if (fx= b 96)
+             (fxor pos up)
+             (scan-atom-end-pk s (fx+ pos 1) n
+               (if (and (fx>= b 65) (fx<= b 90)) 288230376151711744 up))))
+          ((fx= (fxand (fxshr 576482214255011328 b) 1) 0)
+           (scan-atom-end-pk s (fx+ pos 1) n up))
+          (t (fxor pos up))))))
 
   ;; Scan consecutive ASCII decimal digits starting at i, returning end index.
   (def- scan-digits-end ((tok str) (i i64) (n i64)) -> i64

@@ -132,13 +132,14 @@
   (def- abs-i64 ((x i64)) -> i64
     (if (fx< x 0) (fx- 0 x) x))
 
-  ;; Deterministic monospace text measurer (8*font_size/16 per codepoint, 5/4 line height).
+  ;; Deterministic monospace text measurer (8*font_size/16 per codepoint, 5/4 line height; bit-exact shift fast path).
   (def default-measure-text ((text str) (font-id i64) (font-weight i64)
                              (font-size-q4 i64) (max-w-q4 i64)) -> (pair i64 i64)
     (let* ((cp (cod/utf8-codepoints text))
-           (raw-cw (fx/ (fx* 8 font-size-q4) 16))
+           (in-rng (and (fx>= font-size-q4 0) (fx< font-size-q4 144115188075855872)))
+           (raw-cw (if in-rng (fxshr font-size-q4 1) (fx/ (fx* 8 font-size-q4) 16)))
            (char-w (if (and (fx> font-size-q4 0) (fx<= raw-cw 0)) 1 raw-cw))
-           (line-h (fx/ (fx* font-size-q4 5) 4))
+           (line-h (if in-rng (fxshr (fx* font-size-q4 5) 2) (fx/ (fx* font-size-q4 5) 4)))
            (raw-w (fx* cp char-w)))
       (if (or (fx<= max-w-q4 0) (fx<= raw-w max-w-q4) (fx= cp 0))
         (cons (p/am-clamp-i64 raw-w 0 (p/AM-Q4-COORD-MAX))
@@ -653,27 +654,29 @@
     (let ((r (view-admit-meta-impl profile vt "")))
       (if (fx< r 0) r 0)))
 
-  ;; Single-pass check for a VSTACK of plain non-flex leaves (no children, h >= 0, grow=0, shrink=0, basis < 0,
-  ;; not LAZY_LIST/SCROLL_VIEW/NATIVE). Returns (values max-w clamped-h-sum raw-h-sum cnt) where max-w >= 0 means
-  ;; deferred fast VSTACK succeeded, -1 means fall back to general width-plan, and <= -2 is AM_ERR_OVERFLOW.
-  ;; Eliminates BOTH WidthPlan/NodePlan allocation AND the separate height/count scans!
-  (def- vstack-fast-leaf-scan ((cs (list ui/VNode)) (ctx LayoutCtx) (max-w i64)
-                               (raw-h i64) (cl-h i64) (cnt i64)) -> (values i64 i64 i64 i64)
+  ;; Single-pass check for a VSTACK of plain non-flex leaves returning finished WidthPlan directly (zero values/lambda).
+  ;; Returns nil to bail to general width-plan, or WidthPlan with basis < 0 on AM_ERR_OVERFLOW.
+  (def- vstack-fast-leaf-scan ((parent ui/VNode) (pst ui/Style) (cs (list ui/VNode)) (ctx LayoutCtx)
+                               (max-w i64) (raw-h i64) (cl-h i64) (cnt i64)) -> (? WidthPlan)
     (if (null cs)
-      (values max-w cl-h raw-h cnt)
+      (let* ((pw (ui/style-w-q4 pst))
+             (pb (if (fx>= pw 0) pw (fx+ (fx+ max-w (ui/style-pad-left-q4 pst)) (ui/style-pad-right-q4 pst)))))
+        (if (or (fx< pb 0) (fx> pb (p/AM-Q4-COORD-MAX)))
+          (make-widthplan parent (p/AM-ERR-OVERFLOW) 0 0 nil)
+          (make-widthplan parent pb cl-h cnt nil)))
       (let* ((c (car cs))
              (ck (ui/vnode-kind c)))
         (if (or (not (null (ui/vnode-children c)))
                 (fx= ck (p/AM-VIEW-LAZY-LIST))
                 (fx= ck (p/AM-VIEW-SCROLL-VIEW))
                 (fx= ck (p/AM-VIEW-NATIVE)))
-          (values -1 0 0 0)
+          nil
           (let* ((st (ui/vnode-style c))
                  (sh (ui/style-h-q4 st)))
             (if (or (fx< sh 0) (not (fx= (ui/style-flex-grow st) 0))
                     (not (fx= (ui/style-flex-shrink st) 0))
                     (fx>= (ui/style-flex-basis-q4 st) 0))
-              (values -1 0 0 0)
+              nil
               (let* ((sw (ui/style-w-q4 st))
                      (basis (if (fx>= sw 0)
                               sw
@@ -682,27 +685,30 @@
                                                    (t 0))))
                                 (fx+ (fx+ content (ui/style-pad-left-q4 st)) (ui/style-pad-right-q4 st))))))
                 (if (or (fx< basis 0) (fx> basis (p/AM-Q4-COORD-MAX)))
-                  (values (p/AM-ERR-OVERFLOW) 0 0 0)
+                  (make-widthplan parent (p/AM-ERR-OVERFLOW) 0 0 nil)
                   (let* ((mn-w (ui/style-min-w-q4 st))
-                         (cw (p/am-clamp-i64 basis mn-w (max2 mn-w (ui/style-max-w-q4 st))))
+                         (mx-w (ui/style-max-w-q4 st))
+                         (cw (if (and (fx<= mn-w basis) (fx<= basis mx-w)) basis (p/am-clamp-i64 basis mn-w (max2 mn-w mx-w))))
                          (nraw (fx+ raw-h sh)))
                     (if (or (fx> sh (p/AM-Q4-COORD-MAX)) (fx> nraw (p/AM-Q4-COORD-MAX)))
-                      ;; Fall back to general pass so width-pass errors elsewhere still outrank height overflows.
-                      (values -1 0 0 0)
-                      (let* ((mn-h (p/am-clamp-i64 (ui/style-min-h-q4 st) 0 (p/AM-Q4-COORD-MAX)))
-                             (mx-h (max2 mn-h (p/am-clamp-i64 (ui/style-max-h-q4 st) 0 (p/AM-Q4-COORD-MAX))))
-                             (ch (p/am-clamp-i64 sh mn-h mx-h))
+                      nil
+                      (let* ((mn-h (ui/style-min-h-q4 st))
+                             (mx-h (ui/style-max-h-q4 st))
+                             (ch (if (and (fx>= mn-h 0) (fx<= mn-h sh) (fx<= sh mx-h))
+                                   sh
+                                   (let ((cmn (p/am-clamp-i64 mn-h 0 (p/AM-Q4-COORD-MAX))))
+                                     (p/am-clamp-i64 sh cmn (max2 cmn (p/am-clamp-i64 mx-h 0 (p/AM-Q4-COORD-MAX)))))))
                              (ncl (fx+ cl-h ch)))
                         (if (fx> ncl (p/AM-Q4-COORD-MAX))
-                          (values -1 0 0 0)
-                          (vstack-fast-leaf-scan (cdr cs) ctx (max2 max-w cw) nraw ncl (fx+ cnt 1))))))))))))))
+                          nil
+                          (vstack-fast-leaf-scan parent pst (cdr cs) ctx (max2 max-w cw) nraw ncl (fx+ cnt 1))))))))))))))
 
-  ;; Specialized 6-arg hot loop (0 stack spills) for deferred non-flex leaf VSTACK with justify=START & align=STRETCH.
+  ;; Specialized direct loop for deferred non-flex leaf VSTACK with justify=START & align=STRETCH (zero values/lambda).
   (def- place-vstack-fast-stretch-loop ((cs (list ui/VNode)) (inner-w i64) (pad-l i64)
-                                        (pos-y i64) (gap i64) (acc (list LayoutNode)))
-    -> (values (list LayoutNode) (list ui/VNode) i64 i64)
+                                        (pos-y i64) (gap i64) (ctx LayoutCtx)
+                                        (acc (list LayoutNode))) -> (res/Result (list LayoutNode) i64)
     (if (null cs)
-      (values (reverse acc) nil pos-y 0)
+      (res/Ok (reverse acc))
       (let* ((c (car cs))
              (cst (ui/vnode-style c))
              (aself (ui/style-align-self cst)))
@@ -719,20 +725,15 @@
                          (p/am-clamp-i64 sh cmn (max2 cmn (p/am-clamp-i64 mx-h 0 536870911))))))
                  (cx (if (fx= cw inner-w) pad-l (fx+ pad-l (cross-offset inner-w cw 3)))))
             (if (rect-overflow-p cx pos-y cw ch)
-              (values nil nil pos-y (p/AM-ERR-OVERFLOW))
-              (place-vstack-fast-stretch-loop (cdr cs) inner-w pad-l (fx+ (fx+ pos-y ch) gap) gap
+              (lay-err (p/AM-ERR-OVERFLOW) "")
+              (place-vstack-fast-stretch-loop (cdr cs) inner-w pad-l (fx+ (fx+ pos-y ch) gap) gap ctx
                                               (cons (mk-laynode c (make-frame cx pos-y cw ch) nil (res/None) (res/None) "") acc))))
-          (values acc cs pos-y 1)))))
+          (place-vstack-fast-leaves cs inner-w pad-l 3 pos-y gap 0 0 0 nil ctx acc)))))
 
-  ;; Wrapper for place-vstack-fast-stretch-loop falling back cleanly to general place-vstack-fast-leaves.
+  ;; Entry point for deferred non-flex leaf VSTACK with justify=START & align=STRETCH.
   (def- place-vstack-fast-stretch ((cs (list ui/VNode)) (inner-w i64) (pad-l i64)
                                    (pos-y i64) (gap i64) (ctx LayoutCtx)) -> (res/Result (list LayoutNode) i64)
-    (bind ((acc (list LayoutNode)) (rem (list ui/VNode)) (py i64) (st i64))
-      (place-vstack-fast-stretch-loop cs inner-w pad-l pos-y gap nil)
-      (cond
-        ((fx= st 0) (res/Ok acc))
-        ((fx< st 0) (lay-err st ""))
-        (t (place-vstack-fast-leaves rem inner-w pad-l 3 py gap 0 0 0 nil ctx acc)))))
+    (place-vstack-fast-stretch-loop cs inner-w pad-l pos-y gap ctx nil))
 
   ;; Place a deferred non-flex leaf VSTACK directly from raw VNode children (zero WidthPlan, zero NodePlan!).
   (def- place-vstack-fast-leaves ((cs (list ui/VNode)) (inner-w i64) (pad-l i64) (parent-align i64)
@@ -764,25 +765,29 @@
         (if (rect-overflow-p cx pos-y cw ch)
           (lay-err (p/AM-ERR-OVERFLOW) "")
           (let* ((slot (fx+ extra-gap (if (fx< gap-idx gap-rem) 1 0)))
-                 (next-slot (fx+ extra-gap (if (fx< (fx+ gap-idx 1) gap-rem) 1 0)))
-                 (spacing (if around (fx+ (fx- slot (fx/ slot 2)) (fx/ next-slot 2)) slot))
+                 (spacing (if around
+                            (let ((next-slot (fx+ extra-gap (if (fx< (fx+ gap-idx 1) gap-rem) 1 0))))
+                              (fx+ (fx- slot (fxshr slot 1)) (fxshr next-slot 1)))
+                            slot))
                  (next-y (fx+ (fx+ (fx+ pos-y ch) base-gap) spacing)))
             (place-vstack-fast-leaves (cdr cs) inner-w pad-l parent-align next-y base-gap extra-gap
                                       gap-rem (fx+ gap-idx 1) around ctx
                                       (cons (mk-laynode c (make-frame cx pos-y cw ch) nil (res/None) (res/None) "") acc)))))))
 
-  ;; Single-pass check for an HSTACK of plain fixed-size leaves (no children, w >= 0, h >= 0, auto basis < 0,
-  ;; non-negative min/max, valid flex weights, not LAZY_LIST/SCROLL_VIEW/NATIVE).
-  ;; Returns (values acc-w max-h meta) where meta = cnt | (any-gr<<18) | (any-sh<<19) | (hyp<<20), acc-w=-1 bails, <=-2 errors.
-  (def- hstack-fast-leaf-scan ((cs (list ui/VNode)) (gap i64) (acc-w i64) (raw-w i64) (hyp i64)
-                               (max-h i64) (cnt i64) (fl i64)) -> (values i64 i64 i64)
+  ;; Single-pass check for an HSTACK of plain fixed-size leaves returning finished WidthPlan directly (zero values/lambda).
+  (def- hstack-fast-leaf-scan ((parent ui/VNode) (pst ui/Style) (cs (list ui/VNode)) (gap i64)
+                               (acc-w i64) (raw-w i64) (hyp i64) (max-h i64) (cnt i64) (fl i64)) -> (? WidthPlan)
     (if (null cs)
-      (values acc-w max-h (fxor (fxor cnt fl) (fxshl hyp 20)))
+      (let* ((pw (ui/style-w-q4 pst))
+             (pb (if (fx>= pw 0) pw (fx+ (fx+ acc-w (ui/style-pad-left-q4 pst)) (ui/style-pad-right-q4 pst)))))
+        (if (or (fx< pb 0) (fx> pb (p/AM-Q4-COORD-MAX)))
+          (make-widthplan parent (p/AM-ERR-OVERFLOW) 0 0 nil)
+          (make-widthplan parent pb max-h (fxor (fxor cnt fl) (fxshl hyp 20)) nil)))
       (let* ((c (car cs))
              (ck (ui/vnode-kind c)))
         (if (or (fx>= cnt (p/AM-MAX-CHILDREN)) (not (null (ui/vnode-children c)))
                 (fx= ck (p/AM-VIEW-LAZY-LIST)) (fx= ck (p/AM-VIEW-SCROLL-VIEW)) (fx= ck (p/AM-VIEW-NATIVE)))
-          (values -1 0 0)
+          nil
           (let* ((st (ui/vnode-style c))
                  (sw (ui/style-w-q4 st))
                  (sh (ui/style-h-q4 st))
@@ -796,19 +801,19 @@
               ((or (fx< sw 0) (fx< sh 0) (fx>= (ui/style-flex-basis-q4 st) 0)
                    (fx< mn-w 0) (fx< mx-w 0) (fx< mn-h 0) (fx< mx-h 0)
                    (fx< gr 0) (fx> gr (p/AM-FLEX-WEIGHT-MAX)) (fx< shk 0) (fx> shk (p/AM-FLEX-WEIGHT-MAX)))
-               (values -1 0 0))
-              ((fx> sw (p/AM-Q4-COORD-MAX)) (values (p/AM-ERR-OVERFLOW) 0 0))
+               nil)
+              ((fx> sw (p/AM-Q4-COORD-MAX)) (make-widthplan parent (p/AM-ERR-OVERFLOW) 0 0 nil))
               (t
-               (let* ((cw (p/am-clamp-i64 sw mn-w (max2 mn-w mx-w)))
+               (let* ((cw (if (and (fx<= mn-w sw) (fx<= sw mx-w)) sw (p/am-clamp-i64 sw mn-w (max2 mn-w mx-w))))
                       (nw (fx+ (fx+ acc-w cw) (if (fx= cnt 0) 0 gap)))
                       (nraw (fx+ raw-w sw)) (nhyp (fx+ hyp cw)))
                  (cond
-                   ((fx> nw (p/AM-Q4-COORD-MAX)) (values (p/AM-ERR-OVERFLOW) 0 0))
+                   ((fx> nw (p/AM-Q4-COORD-MAX)) (make-widthplan parent (p/AM-ERR-OVERFLOW) 0 0 nil))
                    ((or (fx> sh (p/AM-Q4-COORD-MAX)) (fx> nraw (p/AM-Q4-COORD-MAX)) (fx> nhyp (p/AM-Q4-COORD-MAX)))
-                    (values -1 0 0))
-                   (t (let* ((ch (p/am-clamp-i64 sh mn-h (max2 mn-h mx-h)))
+                    nil)
+                   (t (let* ((ch (if (and (fx<= mn-h sh) (fx<= sh mx-h)) sh (p/am-clamp-i64 sh mn-h (max2 mn-h mx-h))))
                              (fl1 (fxor fl (fxor (if (fx> gr 0) 262144 0) (if (fx> shk 0) 524288 0)))))
-                        (hstack-fast-leaf-scan (cdr cs) gap nw nraw nhyp (max2 max-h ch) (fx+ cnt 1) fl1))))))))))))
+                        (hstack-fast-leaf-scan parent pst (cdr cs) gap nw nraw nhyp (max2 max-h ch) (fx+ cnt 1) fl1))))))))))))
 
   ;; Fill packed flex vector directly from deferred leaf VNodes (zero WidthPlan/NodePlan allocation).
   (def- fv-fill-row-vnodes ((cs (list ui/VNode)) (off i64) (sb i64) (fv !i64-vec)) -> !i64-vec
@@ -830,8 +835,10 @@
              (cy (if (fx= ch inner-h) pad-t (fx+ pad-t (cross-offset inner-h ch (effective-align (ui/style-align-self cst) parent-align))))))
         (if (rect-overflow-p pos-x cy cw ch) (lay-err (p/AM-ERR-OVERFLOW) "")
           (let* ((slot (fx+ extra-gap (if (fx< gap-idx gap-rem) 1 0)))
-                 (nslot (fx+ extra-gap (if (fx< (fx+ gap-idx 1) gap-rem) 1 0)))
-                 (sp (if around (fx+ (fx- slot (fx/ slot 2)) (fx/ nslot 2)) slot)))
+                 (sp (if around
+                       (let ((nslot (fx+ extra-gap (if (fx< (fx+ gap-idx 1) gap-rem) 1 0))))
+                         (fx+ (fx- slot (fxshr slot 1)) (fxshr nslot 1)))
+                       slot)))
             (place-hstack-leaves (cdr cs) fv use-fv (fx+ idx 1) inner-h pad-t parent-align
                                  (fx+ (fx+ (fx+ pos-x cw) base-gap) sp) base-gap extra-gap gap-rem (fx+ gap-idx 1) around
                                  (cons (mk-laynode c (make-frame pos-x cy cw ch) nil (res/None) (res/None) "") acc)))))))
@@ -913,29 +920,21 @@
                (match (finish-width-plan n 0 nil ctx "")
                  ((res/Err e) (lay-err e ""))
                  ((res/Ok wp) (width-plan-loop 1 n depth wp stk ctx in-row)))
-               (let ((is-vs (and (fx= kind (p/AM-VIEW-VSTACK)) (fx< depth (p/AM-MAX-TREE-DEPTH))))
-                     (is-hs (and (fx= kind (p/AM-VIEW-HSTACK)) (fx< depth (p/AM-MAX-TREE-DEPTH))
-                                 (fx>= (ui/style-gap-q4 st) 0))))
-                 (bind ((fw i64) (aux-w i64) (aux-h i64))
-                   (cond
-                     (is-vs (bind ((vfw i64) (vcl i64) (_vr i64) (vcnt i64))
-                              (vstack-fast-leaf-scan cs ctx 0 0 0 0) (values vfw vcl vcnt)))
-                     (is-hs (hstack-fast-leaf-scan cs (ui/style-gap-q4 st) 0 0 0 0 0 0))
-                     (t (values -1 0 0)))
-                   (cond
-                     ((fx>= fw 0)
-                      (let* ((w (ui/style-w-q4 st))
-                             (basis (if (fx>= w 0) w (fx+ (fx+ fw (ui/style-pad-left-q4 st)) (ui/style-pad-right-q4 st)))))
-                        (if (or (fx< basis 0) (fx> basis (p/AM-Q4-COORD-MAX)))
-                          (lay-err (p/AM-ERR-OVERFLOW) "")
-                          (width-plan-loop 1 n depth (make-widthplan n basis aux-w aux-h nil) stk ctx in-row))))
-                     ((fx< fw -1) (lay-err fw ""))
-                     (t
-                      (width-plan-loop 0 (car cs) (fx+ depth 1) ret
-                                       (cons (mk-wpframe n (fx= kind (p/AM-VIEW-HSTACK)) (ui/style-gap-q4 st)
-                                                         (fx+ depth 1) 0 (cdr cs) nil " ")
-                                             stk)
-                                       ctx in-row))))))))))))
+               (let ((fast-wp (cond
+                                ((and (fx= kind (p/AM-VIEW-VSTACK)) (fx< depth (p/AM-MAX-TREE-DEPTH)))
+                                 (vstack-fast-leaf-scan n st cs ctx 0 0 0 0))
+                                ((and (fx= kind (p/AM-VIEW-HSTACK)) (fx< depth (p/AM-MAX-TREE-DEPTH)) (fx>= (ui/style-gap-q4 st) 0))
+                                 (hstack-fast-leaf-scan n st cs (ui/style-gap-q4 st) 0 0 0 0 0 0))
+                                (t nil))))
+                 (cond
+                   ((null fast-wp)
+                    (width-plan-loop 0 (car cs) (fx+ depth 1) ret
+                                     (cons (mk-wpframe n (fx= kind (p/AM-VIEW-HSTACK)) (ui/style-gap-q4 st)
+                                                       (fx+ depth 1) 0 (cdr cs) nil " ")
+                                           stk)
+                                     ctx in-row))
+                   ((fx< (widthplan-basis fast-wp) 0) (lay-err (widthplan-basis fast-wp) ""))
+                   (t (width-plan-loop 1 n depth fast-wp stk ctx in-row)))))))))))
 
   ;; Plan intrinsic widths bottom-up in O(1) call stack; height measurement does not participate in this pass.
   (def- width-plan ((n ui/VNode) (ctx LayoutCtx) (depth i64) (in-row bool)) -> (res/Result WidthPlan i64)
@@ -984,7 +983,7 @@
 
   ;; Direct self-tail-recursive top-down width / bottom-up height planner (O(1) stack on --wasm-no-tail-call).
   (def- plan-heights-loop ((mode i64) (wp WidthPlan) (w i64) (ret NodePlan)
-                           (stk (list PHFrame)) (ctx LayoutCtx)) -> (res/Result NodePlan i64)
+                           (stk (list PHFrame)) (ctx LayoutCtx) (empty-fv i64-vec)) -> (res/Result NodePlan i64)
     (if (fx= mode 1)
       (if (null stk)
         (res/Ok ret)
@@ -999,11 +998,11 @@
             ((null (phframe-rem fr))
              (match (finish-height-plan (phframe-wp fr) (phframe-w fr) (phframe-inner fr) next (reverse plans1) ctx "")
                ((res/Err e) (lay-err e ""))
-               ((res/Ok np) (plan-heights-loop 1 wp w np rest ctx))))
+               ((res/Ok np) (plan-heights-loop 1 wp w np rest ctx empty-fv))))
             (t
              (let* ((rem (phframe-rem fr)) (cwp (car rem)) (idx1 (fx+ (phframe-idx fr) 1))
                     (cw (if (phframe-use-fv fr)
-                          (i64-vec-ref (phframe-fv fr) (fx+ (fx* idx1 8) 6))
+                          (i64-vec-ref (phframe-fv fr) (fx+ (fxshl idx1 3) 6))
                           (child-width (ui/vnode-style (widthplan-node cwp)) (widthplan-basis cwp)
                                        (phframe-inner fr) (phframe-align fr)))))
                (plan-heights-loop 0 cwp cw ret
@@ -1011,7 +1010,7 @@
                                                     (phframe-column fr) (phframe-align fr) (phframe-gap fr)
                                                     (phframe-fv fr) (phframe-use-fv fr) idx1 next (cdr rem) plans1 "")
                                         rest)
-                                  ctx))))))
+                                  ctx empty-fv))))))
       (let* ((n (widthplan-node wp))
              (st (ui/vnode-style n))
              (ps (widthplan-children wp))
@@ -1031,17 +1030,17 @@
                  (let ((basis (if (fx>= h 0) h (fx+ (fx+ acc-h (ui/style-pad-top-q4 st)) (ui/style-pad-bot-q4 st)))))
                    (if (or (fx< basis 0) (fx> basis (p/AM-Q4-COORD-MAX)))
                      (lay-err (p/AM-ERR-OVERFLOW) "")
-                     (plan-heights-loop 1 wp w (make-nodeplan w wp basis nil) stk ctx))))))
+                     (plan-heights-loop 1 wp w (make-nodeplan w wp basis nil) stk ctx empty-fv))))))
             ((and (fx= kind (p/AM-VIEW-HSTACK)) (not (null (ui/vnode-children n))))
              (let* ((max-h (widthplan-text-w wp)) (h (ui/style-h-q4 st))
                     (basis (if (fx>= h 0) h (fx+ (fx+ max-h (ui/style-pad-top-q4 st)) (ui/style-pad-bot-q4 st)))))
                (if (or (fx< basis 0) (fx> basis (p/AM-Q4-COORD-MAX)))
                  (lay-err (p/AM-ERR-OVERFLOW) "")
-                 (plan-heights-loop 1 wp w (make-nodeplan w wp basis nil) stk ctx))))
+                 (plan-heights-loop 1 wp w (make-nodeplan w wp basis nil) stk ctx empty-fv))))
             (t
              (match (finish-height-plan wp w inner 0 nil ctx "")
                ((res/Err e) (lay-err e ""))
-               ((res/Ok np) (plan-heights-loop 1 wp w np stk ctx)))))
+               ((res/Ok np) (plan-heights-loop 1 wp w np stk ctx empty-fv)))))
           (let* ((row (fx= kind (p/AM-VIEW-HSTACK)))
                  (column (or (fx= kind (p/AM-VIEW-VSTACK)) (fx= kind (p/AM-VIEW-SCROLL-VIEW))))
                  (gap (ui/style-gap-q4 st))
@@ -1053,15 +1052,15 @@
                 ((res/Ok fv)
                  (plan-heights-loop 0 c0 (i64-vec-ref fv 6) ret
                                     (cons (mk-phframe wp w inner column align gap fv t 0 0 (cdr ps) nil " ") stk)
-                                    ctx)))
+                                    ctx empty-fv)))
               (let ((cw0 (child-width (ui/vnode-style (widthplan-node c0)) (widthplan-basis c0) inner align)))
                 (plan-heights-loop 0 c0 cw0 ret
-                                   (cons (mk-phframe wp w inner column align gap (i64-vec-make 0 0) nil 0 0 (cdr ps) nil "") stk)
-                                   ctx))))))))
+                                   (cons (mk-phframe wp w inner column align gap empty-fv nil 0 0 (cdr ps) nil "") stk)
+                                   ctx empty-fv))))))))
 
-  ;; Resolve horizontal sizes top-down, then build wrapped height bases bottom-up (O(1) stack).
+  ;; Resolve horizontal sizes top-down, then build wrapped height bases bottom-up (O(1) stack, shared empty-fv).
   (def- plan-heights ((wp WidthPlan) (w i64) (ctx LayoutCtx)) -> (res/Result NodePlan i64)
-    (plan-heights-loop 0 wp w (make-nodeplan w wp 0 nil) nil ctx))
+    (plan-heights-loop 0 wp w (make-nodeplan w wp 0 nil) nil ctx (i64-vec-make 0 0)))
 
   ;; Resolve explicit align-self (0..3) or inherit parent-align on auto (255 or -1).
   (def- effective-align ((aself i64) (parent-align i64)) -> i64
@@ -1190,11 +1189,11 @@
              (q2 (if (fx>= cur d-cur) (fx+ q1 a2) q1)))
         (fx-muldiv-loop a2 cur1 d rem1 q2))))
 
-  ;; Exact floor((a * b) / d) for nonnegative 61-bit fixnums (0 <= b <= d < 2^59) without BigInt.
+  ;; Exact floor((a * b) / d) for nonnegative 61-bit fixnums (0 <= b <= d < 2^59) without BigInt or extra idiv.
   (def- fx-muldiv-floor ((a i64) (b i64) (d i64)) -> i64
     (cond
       ((or (fx<= a 0) (fx<= b 0)) 0)
-      ((fx<= a (fx/ 1152921504606846975 b)) (fx/ (fx* a b) d))
+      ((or (and (fx< a 1073741824) (fx< b 1073741824)) (fx<= a (fx/ 1152921504606846975 b))) (fx/ (fx* a b) d))
       (t (fx-muldiv-loop a (fxmod b d) d 0 (fx* a (fx/ b d))))))
 
   ;; Evaluate all unfrozen items, storing clamped in size slot, target in in_e slot, and tot-viol in sb+0.
@@ -1362,7 +1361,7 @@
              (cst (ui/vnode-style c))
              (main-sz (cond
                         (is-row (nodeplan-width np))
-                        ((fx> (len fv) 0) (i64-vec-ref fv (fx+ (fx* idx 8) 6)))
+                        ((fx> (i64-vec-len fv) 0) (i64-vec-ref fv (fx+ (fxshl idx 3) 6)))
                         (t
                          (let* ((basis (ui/style-flex-basis-q4 cst))
                                 (base (if (fx>= basis 0) basis (nodeplan-height-basis np)))
@@ -1379,8 +1378,10 @@
              (cy (if is-row cross-pos pos-main))
              (ch (if is-row cross-sz main-sz))
              (slot (fx+ extra-gap (if (fx< gap-idx gap-rem) 1 0)))
-             (next-slot (fx+ extra-gap (if (fx< (fx+ gap-idx 1) gap-rem) 1 0)))
-             (spacing (if around (fx+ (fx- slot (fx/ slot 2)) (fx/ next-slot 2)) slot))
+             (spacing (if around
+                        (let ((next-slot (fx+ extra-gap (if (fx< (fx+ gap-idx 1) gap-rem) 1 0))))
+                          (fx+ (fx- slot (fxshr slot 1)) (fxshr next-slot 1)))
+                        slot))
              (next-pos (fx+ (fx+ (fx+ pos-main main-sz) base-gap) spacing)))
         (prep-flex-jobs (cdr plans) fv (fx+ idx 1) is-row inner-cross pad-cross-start
                         parent-align next-pos base-gap extra-gap
@@ -1918,27 +1919,29 @@
                 (match (layout-lazy-list node x y w h ctx depth "")
                   ((res/Err e) (lay-err e ""))
                   ((res/Ok ln) (place-loop 1 job ln stk ctx))))
-               ((container-kind? kind)
-                (bind ((ok bool) (vnode2 ui/VNode) (sinfo (res/Option ScrollViewInfo)) (jobs (list PlaceJob)) (err i64))
-                  (cond
-                    ((or (fx= kind (p/AM-VIEW-VSTACK)) (fx= kind (p/AM-VIEW-HSTACK)))
-                     (match (prep-flex-container plan w h (fx= kind (p/AM-VIEW-HSTACK)) depth "")
-                       ((res/Err e) (values nil node (res/None) nil e))
-                       ((res/Ok js) (values t node (res/None) js 0))))
-                    ((or (fx= kind (p/AM-VIEW-BOX)) (fx= kind (p/AM-VIEW-ZSTACK)))
-                     (let* ((st (ui/vnode-style node)) (pl (ui/style-pad-left-q4 st)) (pt (ui/style-pad-top-q4 st))
-                            (iw (max2 0 (fx- w (fx+ pl (ui/style-pad-right-q4 st)))))
-                            (ih (max2 0 (fx- h (fx+ pt (ui/style-pad-bot-q4 st))))))
-                       (values t node (res/None)
-                               (prep-overlay-jobs (nodeplan-children plan) pl pt iw ih (ui/style-align-items st) depth nil) 0)))
-                    (t
-                     (match (prep-scroll-view plan w h ctx depth "")
-                       ((res/Err e) (values nil node (res/None) nil e))
-                       ((res/Ok t3) (values t (at t3 0) (res/Some (at t3 1)) (at t3 2) 0)))))
-                  (cond
-                    ((not ok) (lay-err err ""))
-                    ((null jobs) (place-loop 1 job (mk-laynode vnode2 fr nil (res/None) sinfo "") stk ctx))
-                    (t (place-loop 0 (car jobs) ret (cons (make-placeframe vnode2 fr sinfo (cdr jobs) nil) stk) ctx)))))
+               ((or (fx= kind (p/AM-VIEW-VSTACK)) (fx= kind (p/AM-VIEW-HSTACK)))
+                (match (prep-flex-container plan w h (fx= kind (p/AM-VIEW-HSTACK)) depth "")
+                  ((res/Err e) (lay-err e ""))
+                  ((res/Ok jobs)
+                   (if (null jobs)
+                     (place-loop 1 job (mk-laynode node fr nil (res/None) (res/None) "") stk ctx)
+                     (place-loop 0 (car jobs) ret (cons (make-placeframe node fr (res/None) (cdr jobs) nil) stk) ctx)))))
+               ((or (fx= kind (p/AM-VIEW-BOX)) (fx= kind (p/AM-VIEW-ZSTACK)))
+                (let* ((st (ui/vnode-style node)) (pl (ui/style-pad-left-q4 st)) (pt (ui/style-pad-top-q4 st))
+                       (iw (max2 0 (fx- w (fx+ pl (ui/style-pad-right-q4 st)))))
+                       (ih (max2 0 (fx- h (fx+ pt (ui/style-pad-bot-q4 st)))))
+                       (jobs (prep-overlay-jobs (nodeplan-children plan) pl pt iw ih (ui/style-align-items st) depth nil)))
+                  (if (null jobs)
+                    (place-loop 1 job (mk-laynode node fr nil (res/None) (res/None) "") stk ctx)
+                    (place-loop 0 (car jobs) ret (cons (make-placeframe node fr (res/None) (cdr jobs) nil) stk) ctx))))
+               ((fx= kind (p/AM-VIEW-SCROLL-VIEW))
+                (match (prep-scroll-view plan w h ctx depth "")
+                  ((res/Err e) (lay-err e ""))
+                  ((res/Ok t3)
+                   (let ((v2 (at t3 0)) (si (res/Some (at t3 1))) (jobs (at t3 2)))
+                     (if (null jobs)
+                       (place-loop 1 job (mk-laynode v2 fr nil (res/None) si "") stk ctx)
+                       (place-loop 0 (car jobs) ret (cons (make-placeframe v2 fr si (cdr jobs) nil) stk) ctx))))))
                (t (place-loop 1 job (mk-laynode node fr nil (res/None) (res/None) "") stk ctx)))))))))
 
   ;; Place a measured node in O(1) call stack. The width and text metrics are already fixed.
