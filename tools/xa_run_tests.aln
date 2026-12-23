@@ -1148,7 +1148,7 @@
                                                  "trap 'cleanup_sig' EXIT; trap 'cleanup_sig; trap - EXIT; exit 1' HUP INT TERM; "
                                                  "mkfifo \"$last\"; "
                                                  "\"$to_bin\" 10s \"$@\" > \"$d/interruption\" 2>&1 & writer=$!; "
-                                                 "while :; do set -- \"$d/src\"/.xa_compiler_all.*; [ ! -s \"$1\" ] || break; "
+                                                 "while :; do set -- \"$d/build\"/.xa_compiler_all.*; [ ! -s \"$1\" ] || break; "
                                                  "if ! kill -0 \"$writer\" 2>/dev/null; then cat \"$d/interruption\"; exit 1; fi; "
                                                  "sleep 0.05 2>/dev/null || sleep 1; done; "
                                                  "kill -TERM \"$writer\"; if wait \"$writer\" 2>/dev/null; then exit 1; fi; writer=\"\"; "
@@ -1171,6 +1171,7 @@
   (let* ((src-dir (sh/path-join d "src"))
          (alien-bin (sh/path-join repo-root "build/alien"))
          (out (sh/path-join d "src/xa_compiler_all.aln"))
+         (make-out (sh/path-join d "build/xa_compiler_all.aln"))
          (expected (sh/path-join d "expected"))
          (mods (xrt-compiler-modules))
          (last-mod (xrt-last-item mods))
@@ -1217,7 +1218,7 @@
                                           (mres (xrt-resolve-bin-in-path mbin aug-path))
                                           (tres (xrt-which-in-path "timeout" aug-path)))
                                      (if (and (not (null mres)) (not (null tres)))
-                                       (xrt-assemble-make-checks repo-root d out expected last mp mres tres aug-path)
+                                       (xrt-assemble-make-checks repo-root d make-out expected last mp mres tres aug-path)
                                        (vec 0 (cat (if (null mres) (cat "[SKIP] assemble-atomicity (make assemble checks): " mbin " not found\n") "")
                                                    (if (null tres) "[SKIP] assemble-atomicity (make assemble checks): timeout not found\n" "")) ""))))))))))))))))))))))
 
@@ -1749,7 +1750,7 @@
       nil
       (xrt-tool-shard-files-loop repo-root tools-abs (s/sort-strings (sys-readdir tools-abs)) nil))))
 
-;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). The
+;; Collect all source files checked by alien-fmt --check (excluding the generated build/xa_compiler_all.aln). The
 ;; stack pillar lib dirs and tool entrypoints listed here are already formatter-clean; lib/dw is not yet.
 (def xrt-fmt-check-files (repo-root) !fs-ro
   (let* ((src-fs (xrt-list-matching-files repo-root "src" "xa_" ".aln" "xa_compiler_all.aln"))
@@ -2328,7 +2329,7 @@
   (if (not (and (sh/file-p st-bin) (sh/exec-p st-bin)))
     nil
     (let ((bin-mt (xrt-path-mtime st-bin))
-          (inputs (cons "build/alien-compiler" (cons "src/xa_compiler_all.aln" (xrt-compiler-selftest-modules)))))
+          (inputs (cons "build/alien-compiler" (cons "build/xa_compiler_all.aln" (xrt-compiler-selftest-modules)))))
       (and (fx> bin-mt 0) (xrt-inputs-older-p repo inputs bin-mt)))))
 
 ;; Atomically rename src to dst via sys-rename (fails closed if dst is an existing directory).
@@ -2347,7 +2348,7 @@
              (tmp-src (sh/mktemp-file bdir ".st_all"))
              (tmp-bin (sh/mktemp-file bdir ".st_bin"))
              (comp (sh/path-join repo "build/alien-compiler"))
-             (files (cons "src/xa_compiler_all.aln" (xrt-compiler-selftest-modules))))
+             (files (cons "build/xa_compiler_all.aln" (xrt-compiler-selftest-modules))))
         (if (or (null tmp-src) (null tmp-bin))
           (progn
             (if (not (null tmp-src)) (sh/rm-rf tmp-src) nil)

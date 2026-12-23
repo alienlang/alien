@@ -2,7 +2,7 @@
 ;;; Linux `build/alien-compiler` is a packed ELF whose runtime `_start` parses `--call <fn>`, `--aln-file-arg`,
 ;;; `--aln-manifest`, `--arg`, `--out`, `--out-elf`, `--raw`, ... and looks the entry up in `xa_exports_table`.
 ;;; Relocatable `--out-obj` builds (the native macOS Apple Silicon compiler: Mach-O + clang) have no such runtime
-;;; dispatcher, so the Makefile appends this file to `src/xa_compiler_all.aln` (via `--aln-manifest`): its
+;;; dispatcher, so the Makefile appends this file to `build/xa_compiler_all.aln` (via `--aln-manifest`): its
 ;;; `xa-cli-main` becomes the C `main` entry and reproduces the same argv convention over a fixed table of the compiler
 ;;; entry points the Makefile, `build/alien`, `alien-link`, `alien-run` and the test suites invoke.
 

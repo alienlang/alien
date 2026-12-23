@@ -337,7 +337,7 @@
          (asm-chk (tk/check-assembled ".")))
     (cond
       ((not (car asm-chk))
-       (progn (print-err (cat "FAIL: src/xa_compiler_all.aln is stale (run make assemble): " (cdr asm-chk))) 1))
+       (progn (print-err (cat "FAIL: build/xa_compiler_all.aln is stale (run make assemble): " (cdr asm-chk))) 1))
       ((or (null work) (not (sh/mkdir-p work)))
        (progn (print-err (cat "FAIL: cannot create " (str work))) 1))
       ((or (not (clear-mirs work (append (mir-cases) (d4a-mir-cases)))) (not (sh/exec-p verifier)))
@@ -346,7 +346,7 @@
          (if own-work (sh/rm-rf work))
          1))
       (t
-       (let* ((combined (bytes-concat (list (read-file "src/xa_compiler_all.aln")
+       (let* ((combined (bytes-concat (list (read-file "build/xa_compiler_all.aln")
                                             "\n"
                                             (read-file "tests/alien_s_os_selftest.aln")
                                             "\n"

@@ -1152,6 +1152,7 @@
          (asm-real (tk/check-assembled repo-root))
          (fake-repo (sh/path-join td "repo"))
          (_mk1 (sh/mkdir-p (sh/path-join fake-repo "src")))
+         (_mk1b (sh/mkdir-p (sh/path-join fake-repo "build")))
          (_mkf (write-file (sh/path-join fake-repo "Makefile")
                            (cat "# COMPILER_MODULES := src/xa_wrong.aln\n"
                                 "COMPILER_MODULES := $(addprefix src/xa_, \\\n"
@@ -1159,17 +1160,17 @@
                                 "  b.aln) # trailing comment must be stripped\n")))
          (_ma (write-file (sh/path-join fake-repo "src/xa_a.aln") "(def a () 1)\n"))
          (_mb (write-file (sh/path-join fake-repo "src/xa_b.aln") "(def b () 2)\n"))
-         (_mall-ok (write-file (sh/path-join fake-repo "src/xa_compiler_all.aln") "(def a () 1)\n\n(def b () 2)\n"))
+         (_mall-ok (write-file (sh/path-join fake-repo "build/xa_compiler_all.aln") "(def a () 1)\n\n(def b () 2)\n"))
          (asm-syn-ok (tk/check-assembled fake-repo))
          (dac-read-ok (dac-read-enforced-p))
          (_ch-unr (sh/chmod "044" (sh/path-join fake-repo "src/xa_a.aln")))
          (asm-syn-unr (tk/check-assembled fake-repo))
          (_ch-fix (sh/chmod "644" (sh/path-join fake-repo "src/xa_a.aln")))
-         (_mall-bad (write-file (sh/path-join fake-repo "src/xa_compiler_all.aln") "(def a () 999)\n"))
+         (_mall-bad (write-file (sh/path-join fake-repo "build/xa_compiler_all.aln") "(def a () 999)\n"))
          (asm-syn-bad (tk/check-assembled fake-repo))
          ;; Multi-addprefix + mixed plain module + earlier continuation line containing COMPILER_MODULES := bogus
          (_mc (write-file (sh/path-join fake-repo "src/extra.aln") "(def c () 3)\n"))
-         (_mall-multi (write-file (sh/path-join fake-repo "src/xa_compiler_all.aln") "(def a () 1)\n\n(def b () 2)\n\n(def c () 3)\n"))
+         (_mall-multi (write-file (sh/path-join fake-repo "build/xa_compiler_all.aln") "(def a () 1)\n\n(def b () 2)\n\n(def c () 3)\n"))
          (_mkf-multi (write-file (sh/path-join fake-repo "Makefile")
                                  (cat "OTHER := x \\\n"
                                       "  COMPILER_MODULES := src/bogus.aln\n"

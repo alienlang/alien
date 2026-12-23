@@ -1,4 +1,4 @@
-;;; Append to src/xa_compiler_all.aln and call xa-obj-bundle-r16-test.
+;;; Append to build/xa_compiler_all.aln and call xa-obj-bundle-r16-test.
 
 ;; Fail immediately on the first encoding or compatibility mismatch.
 (def xa-obj-r16-check (name ok)

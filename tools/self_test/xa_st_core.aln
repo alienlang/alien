@@ -641,7 +641,7 @@
 ;;;            tools/ vs src/ Name Collision Audit (100% Native Lisp + Persistent HAMT!)
 ;;; ============================================================================
 
-;; Return the canonical compiler module concatenation order for assembling `src/xa_compiler_all.aln`.
+;; Return the canonical compiler module concatenation order for assembling `build/xa_compiler_all.aln`.
 (def xat-compiler-modules ()
   (list "xa_ir_asm" "xa_ir_asm_enc" "xa_obj_elf" "xa_obj_macho" "xa_obj_coff" "xa_obj_wasm" "xa_stdlib" "xa_stdlib_embed"
         "xa_air" "xa_air_fmt" "xa_air_verify" "xa_air_verify_term" "xa_air_verify_b" "xa_air_lower" "xa_air_lower_plan" "xa_air_lower_expr" "xa_air_lower_mod" "xa_air_lower_dual" "xa_air_lower_h2l" "xa_air_lower_h2l_ops" "xa_air_lower_h2l_flow" "xa_air_lower_tvec" "xa_ffi_abi" "xa_air_rt" "xa_air_rt_expand" "xa_air_rt_core" "xa_air_rt_core_str" "xa_air_rt_link" "xa_air_rt_link_b" "xa_air_rt_pal" "xa_air_rt_pal_ffi" "xa_air_rt_pal_lib" "xa_air_rt_pal_win"

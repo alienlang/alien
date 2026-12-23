@@ -1,5 +1,5 @@
 ;;; tests/multi_target/ws2_pal_test.aln -- WS-2 OS PAL, Reentrant GC, FFI & --lib Lifecycle Verification Suite
-;;; Compiled by appending to src/xa_compiler_all.aln and running `--call ws2-pal-test-main`.
+;;; Compiled by appending to build/xa_compiler_all.aln and running `--call ws2-pal-test-main`.
 
 ;; Assert cond is true, raising a descriptive error on failure.
 (def ws2-assert (cond-p msg)

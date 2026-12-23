@@ -1,6 +1,6 @@
 ;;; examples/alien_os/boot_stage1/stage1_kvm_leaves.aln
 ;;; Freestanding Typed Alien-S Stage 1 & SPINE-9 (k)/(m)/(n) hardware leaves for bare-metal /dev/kvm boot.
-;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln,
+;;; Appended after build/xa_compiler_all.aln, tests/alien_s_os_selftest.aln,
 ;;; bench/alien_os/kvm/kvm_os_{inline,kernels}.aln, and examples/alien_os/smp_net_x64/net_emit.aln.
 ;;; All leaves are pure Typed Alien-S (no heap, no FP, <= 6 flattened ABI words, zero constant pool)
 ;;; and pass build/alien-ir-verify --strict-unpriv on both x86-64 and AArch64.

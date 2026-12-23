@@ -1480,7 +1480,7 @@ make check        # Full gate: test + examples + formal proof verification
 
 ## Repository Layout
 
-- [`src/`](src/): 261 Stage-0 compiler sources (`241` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
+- [`src/`](src/): 261 Stage-0 compiler sources (`241` core + `20` ACR `xa_acr_*.aln`) + build-time `build/xa_compiler_all.aln` (via `make assemble`).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
 - [`tools/`](tools/): 17 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`, `alien-tv`.

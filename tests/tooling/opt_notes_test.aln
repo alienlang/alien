@@ -1186,7 +1186,7 @@
     "    (write-file \"" p-bw-diff-w "\" (xa-on-finalize-wire '((def fbw () 1)) nil nil (list (cons \"fbw\" nil)) (xa-on-cat (cdr r-bwr) (cdr r-bwd)) \"O2\" \"x86-64-linux\" \"m4b\")))\n"
     "  0)\n"))
 
-;; 14. Direct Layer-1 compiled pass & reducer harness (compiled against src/xa_compiler_all.aln):
+;; 14. Direct Layer-1 compiled pass & reducer harness (compiled against build/xa_compiler_all.aln):
 ;; exercises REAL compiler `-on` passes (ZERO handwritten pass events!) + R6-H1 diamond + R7-M1 SLP/SSA/BW decision fixtures!
 (def- test-layer1-pass-matrix ((td str)) -> bool (!io !fs !exec !try)
   (let* ((d14 (cat td "/l1"))
@@ -1199,7 +1199,7 @@
          (p-bw-diff-w (cat d14 "/bw_diff.wire")))
     (on-sh (cat "mkdir -p '" d14 "'"))
     (write-file p-src (l1t-probe-code p-ret-w p-real-w p-bw-rec-w p-bw-diff-w))
-    (write-file p-man (cat "src/xa_compiler_all.aln\n" p-src "\n"))
+    (write-file p-man (cat "build/xa_compiler_all.aln\n" p-src "\n"))
     (let* ((rc (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" p-man "--out-elf" p-bin)))
            (rr (if (fx= (nth 0 rc) 0) (on-exec (list p-bin "--call" "xa-l1t-run")) rc))
            (v-src (cat d14 "/v_l2.aln"))

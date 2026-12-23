@@ -10,7 +10,7 @@ Current numbers, charts, and summaries live in **[Benchmarks & Charts](../docs/b
 
 - **1:**
   - **Workload:** `parse-audit`
-  - **Input:** the assembled compiler `src/xa_compiler_all.aln`
+  - **Input:** the assembled compiler `build/xa_compiler_all.aln`
   - **Exact output line:** `AUDIT defuns=<D> forms=<F> nodes=<N> issues=<I>`
 - **2:**
   - **Workload:** `eval-symbolic`
