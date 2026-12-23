@@ -205,9 +205,9 @@
   (def i32-vec->i64-vec ((a i32-vec)) -> i64-vec
     (let ((n (len a))) (widen-i32-lp (i64-vec-make n 0) a 0 n)))
 
-  ;; Loads one signed 64-bit little-endian lane from borrowed &u8-vec b at offset p without BigInt boxing.
+  ;; Loads one signed 64-bit little-endian lane from borrowed &u8-vec b at offset p via single unaligned u64 load.
   (defmacro u8-i64-at (b p)
-    `(u64->i64 (u64-or (u64 (u8-vec-u32-at ,b ,p)) (u64-shl (u64 (u8-vec-u32-at ,b (fx+ ,p 4))) 32))))
+    `(u64->i64 (u8-vec-u64-at ,b ,p)))
 
   ;; Scalar tail for copying INT64 values from borrowed &u8-vec b[0..8*cnt) into out[base..base+cnt).
   (def- u8-to-i64-tail ((b &u8-vec) (out !i64-vec) (base i64) (k i64) (cnt i64)) -> !i64-vec
@@ -232,9 +232,9 @@
   (def u8-to-i64-into! ((b &u8-vec) (out !i64-vec) (base i64) (cnt i64)) -> !i64-vec
     (u8-to-i64-loop out b base 0 (fx- cnt 7) cnt))
 
-  ;; Loads one IEEE-754 DOUBLE directly from borrowed &u8-vec b at offset p without temporary vector allocation.
+  ;; Loads one IEEE-754 DOUBLE directly from borrowed &u8-vec b at offset p via single unaligned u64 load.
   (defmacro u8-f64-at (b p)
-    `(bits->f64 (u64-or (u64 (u8-vec-u32-at ,b ,p)) (u64-shl (u64 (u8-vec-u32-at ,b (fx+ ,p 4))) 32))))
+    `(bits->f64 (u8-vec-u64-at ,b ,p)))
 
   ;; Scalar tail for copying DOUBLE values from borrowed &u8-vec b[0..8*cnt) into out[base..base+cnt).
   (def- u8-to-f64-tail ((out !f64-vec) (b &u8-vec) (base i64) (k i64) (cnt i64)) -> !f64-vec
