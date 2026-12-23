@@ -2906,11 +2906,11 @@
       (t (xa-air-rt-s-zero-tail ptr (fx+ off 1) n (cons (list 'store 'i8 ptr off '(trunc i8 0)) acc))))))
 
 ;; Build zero-initialization statements for `(local-buf name N)` rounded up to an 8-byte multiple strictly inside
-;; its 16-byte-aligned `l.alloca` slot (unrolled for `<= 16` under x86-64 `-Os` or `<= 64` under `-O1`/`-O2`/AArch64 `-Os`,
-;; else an unsigned-guarded 8-byte loop with zero sub-word tail stores).
+;; its 16-byte-aligned `l.alloca` slot (unrolled in ascending offset order for `<= 16` under x86-64 `-Os`, `<= 32`
+;; under wasm32 `-Os`, or `<= 64` otherwise, else an unsigned-guarded 8-byte loop).
 (def xa-air-rt-s-zero-init (ptr (n i64) (id i64) opt-size)
   (let* ((n8 (xa-air-rt-s-align-up n 8))
-         (thresh (if (or (eq opt-size 'x64-os) (eq opt-size t)) 16 64)))
+         (thresh (cond ((or (eq opt-size 'x64-os) (eq opt-size t)) 16) ((eq opt-size 'w32-os) 32) (t 64))))
     (if (fx<= n8 thresh)
       (xa-air-rt-s-zero-tail ptr 0 n8 nil)
       (let ((zi (string-to-symbol (cat "xa-s-lbz-" (str id)))))
