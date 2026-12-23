@@ -185,6 +185,26 @@ Contracts are checked statically by the [native verifier](verification-and-secur
      (unwrap-positive (None) 7)))
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+enum option<a> { none(), some(val: a) }
+
+/// Extracts a positive payload, falling back to a non-negative default.
+pub fn `unwrap-positive`(opt: option<i64>, fallback: i64 where fallback >= 0) -> (i64 where result >= 0) {
+  match opt {
+    none => fallback,
+    some(v) if v > 0 => v,
+    some(_) => fallback,
+  }
+}
+
+pub fn demo() -> (i64 where result >= 0) { `unwrap-positive`(some(42), 0) + `unwrap-positive`(none(), 7) }
+```
+
+</details>
+
 Compile, run, and verify it:
 
 ```bash
@@ -230,6 +250,15 @@ theorem unwrap_positive_spec (__xal_var_opt : OptionVal Int) (__xal_var_fallback
   (if (> spend balance) 0 (- balance spend)))  ; dropping the `if` fails --verify / --verify-native
 ```
 
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+pub fn `debit-safe`(balance: i64 where balance >= 0, spend: i64 where spend >= 0) -> (i64 where result >= 0 && result <= balance) { if spend > balance { 0 } else { balance - spend } } // dropping the `if` fails --verify / --verify-native
+```
+
+</details>
+
 If a refactor drops the guard, unit tests with `spend <= balance` still pass, but both `alien --verify-native` and `alien --verify` reject the changed implementation.
 
 - **Extracted examples**: 13 auto-extracted theorems in [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) and 8 compiler/evaluator theorems in [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean).
@@ -261,6 +290,31 @@ Pair them with pure [`Option`](../lib/result.aln#L19)/[`Result`](../lib/result.a
           (result-unwrap-or (total-pair scores "alice" "bob") -1)
           (result-unwrap-or (total-pair scores "alice" "carol") -1))))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.al</code>)</summary>
+
+```rust
+import result;
+
+import macros;
+
+type scores = map<str, i64>;
+
+pub fn swap<a, b>(p: pair<a, b>) -> pair<b, a> { cons(cdr(p), car(p)) }
+
+pub fn `total-pair`(scores: scores, k1: str, k2: str) -> result<i64, str> {
+  `let-result`(a(`option-to-result`(`map-get-opt`(scores, k1), "missing k1"))(b(`option-to-result`(`map-get-opt`(scores, k2), "missing k2"))), ok(a + b))
+}
+
+pub fn demo() {
+  let_par { scores = put(put(`make-map`(), "alice", 19), "bob", 23) } {
+    list(swap(cons("ok", 42)), `result-unwrap-or`(`total-pair`(scores, "alice", "bob"), -1), `result-unwrap-or`(`total-pair`(scores, "alice", "carol"), -1))
+  }
+}
+```
+
+</details>
 
 ```bash
 build/alien --lib-dir lib --file scores.aln --caps none --run demo
