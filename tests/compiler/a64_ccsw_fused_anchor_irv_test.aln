@@ -6,11 +6,7 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Non-empty environment variable value or fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+(import compiler_test_io :only (env-or))
 
 ;; Prints one PASS/FAIL line and returns its failure count (0 or 1).
 (def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io

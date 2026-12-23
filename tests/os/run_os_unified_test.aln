@@ -7,12 +7,10 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Prints one check outcome and returns its status symbol.
-(def- report ((ok bool) (name str) (detail str)) -> sym !io
-  (progn
-    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
-    (if ok 'pass 'fail)))
+(import os_kvm_test_helpers :only (report kvm-available-p field stale-files-p u16-le u32-le))
+(import os_test_util :only (bad-cli-whole bit drop-entry keep-lines patch-nth rep-cmd tally tcase vcase with-base))
+(import os_test_io :only (read-all write-fakes))
+(import os_test_text :only (lines-with map-off))
 
 ;; Prints a skipped check with its missing prerequisite.
 (def- skip ((name str) (why str)) -> sym !io
@@ -21,11 +19,6 @@
 ;; Prints one host-CPU-feature skip that --require-kvm tolerates (a pre-UMIP KVM host).
 (def- skip-host ((name str) (why str)) -> sym !io
   (progn (print (cat "[SKIP] " name ": " why)) 'skip-host))
-
-;; True when /dev/kvm exists and opens read-write.
-(def- kvm-available-p () -> bool (!fs-ro !exec)
-  (and (sh/exists-p "/dev/kvm")
-       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
 
 ;; True when /proc/cpuinfo advertises a host CPU flag (smep, smap, umip).
 (def- host-cpu-flag-p ((flag str)) -> bool !fs-ro
@@ -37,38 +30,9 @@
 (def- host-prot () -> (vec bool) !fs-ro
   (vec (host-cpu-flag-p "smep") (host-cpu-flag-p "smap") (host-cpu-flag-p "umip")))
 
-;; "1" or "0" for a boolean, as the guest prints protection bits.
-(def- bit ((b bool)) -> str
-  (if b "1" "0"))
-
-;; Number of statuses equal to `want`.
-(def- tally ((st (list sym)) (want sym)) -> i64
-  (cond ((null st) 0) ((eq (car st) want) (fx+ 1 (tally (cdr st) want))) (t (tally (cdr st) want))))
-
-;; Lines of `ls` that contain `needle`, in order.
-(def- keep-lines ((ls (list str)) (needle str)) -> (list str)
-  (cond
-    ((null ls) nil)
-    ((fx>= (string-find (car ls) needle 0) 0) (cons (car ls) (keep-lines (cdr ls) needle)))
-    (t (keep-lines (cdr ls) needle))))
-
-;; Every output line containing `needle`.
-(def- lines-with ((out str) (needle str)) -> (list str)
-  (keep-lines (s/split-lines out) needle))
-
 ;; First output line containing `needle`, or "".
 (def- line-with ((out str) (needle str)) -> str
   (let ((hits (lines-with out needle))) (if (null hits) "" (car hits))))
-
-;; Value of `key=` in a whitespace-separated line, or "" when absent.
-(def- field ((line str) (key str)) -> str
-  (let* ((pat (cat " " key "="))
-         (padded (cat " " line))
-         (i (string-find padded pat 0)))
-    (if (fx< i 0) ""
-      (let* ((b (fx+ i (len pat)))
-             (e (string-find padded " " b)))
-        (sub padded b (if (fx< e 0) (len padded) e))))))
 
 ;; Signed decimal value of `key=` (or -999999 when absent or malformed).
 (def- ifield ((line str) (key str)) -> i64
@@ -88,10 +52,6 @@
 (def- hfield ((line str) (key str)) -> i64
   (let ((v (field line key)))
     (if (and (fx> (len v) 2) (equal (sub v 0 2) "0x")) (hex-val v 2 0) -1)))
-
-;; Repeats `line` `n` times into one serial script.
-(def- rep-cmd ((line str) (n i64) (acc str)) -> str
-  (if (fx<= n 0) acc (rep-cmd line (fx- n 1) (cat acc line))))
 
 ;; Runs kvm_unified with a serial script on the built kernel and disk; returns #(rc stdout stderr).
 (def- vmm ((work str) (cpus i64) (extra (list str)) (script str)) -> (vec any) (!fs-ro !exec)
@@ -282,32 +242,6 @@
             (cond ((fx= (len verifier) 0) nil) ((equal verifier "-EMPTY-") (list "")) (t (list verifier))))
     nil))
 
-;; Removes the dump entry whose header starts with `head` up to the next entry header `next`.
-(def- drop-entry ((dump str) (head str) (next str)) -> str
-  (let* ((i (string-find dump head 0))
-         (j (if (fx< i 0) -1 (string-find dump next (fx+ i 1)))))
-    (if (fx< j 0) dump (cat (sub dump 0 i) (sub dump j (len dump))))))
-
-;; Copy of xs with element i replaced by v.
-(def- patch-nth ((xs (list str)) (i i64) (v str) (k i64)) -> (list str)
-  (if (null xs) nil (cons (if (fx= k i) v (car xs)) (patch-nth (cdr xs) i v (fx+ k 1)))))
-
-;; One tamper case: the nine gate inputs with slot `slot` replaced, default verifier, wanted diagnostic.
-(def- tcase ((base (list str)) (slot i64) (text str) (want str)) -> (list str)
-  (append (patch-nth base slot text 0) (list "" want)))
-
-;; One verifier case: unmodified gate inputs run against `verifier`, with wanted diagnostic ("PASS" = accept).
-(def- vcase ((base (list str)) (verifier str) (want str)) -> (list str)
-  (append base (list verifier want)))
-
-;; Writes one executable /bin/sh fake verifier per body; returns their paths in order.
-(def- write-fakes ((dir str) (bodies (list str)) (idx i64)) -> (list str) (!fs-ro !fs !exec)
-  (if (null bodies) nil
-    (let ((p (cat dir "/fake-verify-" (str idx))))
-      (write-file p (cat "#!/bin/sh\n" (car bodies) "\n"))
-      (sh/chmod "755" p)
-      (cons p (write-fakes dir (cdr bodies) (fx+ idx 1))))))
-
 ;; Fake verifiers: index 0 is an exact-format control (accepts 60/60 leaves + 6/6 non-strict ISA, rejects strict ISA
 ;; with the verifier's privileged-op diagnostic); 1..8 defeat non-anchored PASS checks; 9 accepts --strict-unpriv on
 ;; the privileged ISA dump; 10 exits 1 with generic "crash" (no privileged-op diagnostic) on strict ISA.
@@ -340,16 +274,6 @@
                        crash-isa-strict)))
     (sh/mkdir-p dir)
     (write-fakes dir bodies 0)))
-
-;; Decimal offset recorded for sym in a leaf map text, or "" when absent.
-(def- map-off ((m str) (sym str)) -> str
-  (map-off-loop (s/split-lines m) sym))
-
-;; Tail-recursive scan of `name offset` lines for an exact first-token match.
-(def- map-off-loop ((lines (list str)) (sym str)) -> str
-  (if (null lines) ""
-    (let ((parts (s/split-ws (car lines))))
-      (if (and (fx= (length parts) 2) (equal (car parts) sym)) (cadr parts) (map-off-loop (cdr lines) sym)))))
 
 ;; Dump, map and verifier tamper cases for the unprivileged leaves and fake verifiers.
 (def- mir-dump-cases ((b (list str)) (fakes (list str))) -> (list (list str))
@@ -436,10 +360,6 @@
       (if ok (run-mir-neg work base (cdr cases) (fx+ idx 1))
         (cat "case " (str idx) " (want \"" want "\"): rc=" (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2))))))))
 
-;; Read work/<name> for every name, in order.
-(def- read-all ((work str) (names (list str))) -> (list str) !fs-ro
-  (if (null names) nil (cons (read-file (cat work (car names))) (read-all work (cdr names)))))
-
 ;; Build MIR gate: pristine pass + tampered leaf/ISA dump/map/wrapper/blob + fake non-anchored verifier rejections.
 (def- check-mir-gate ((work str) (build-out str)) -> sym (!fs-ro !fs !exec !io)
   (let* ((base (read-all work (gate-files)))
@@ -457,13 +377,6 @@
         ((fx= (len why) 0) (cat pass ", " (str n) "/" (str n) " cases handled"))
         ((fx= (len pass) 0) "build printed no MIR-GATE PASS line")
         (t why)))))
-
-;; Seeds stale regular files, or confirms the build removed each entry.
-(def- stale-files-p ((dir str) (names (list str)) (seed bool)) -> bool (!fs-ro !fs)
-  (if (null names) t
-    (let ((p (cat dir "/" (car names))))
-      (and (if seed (progn (write-file p "stale\n") t) (null (sys-lstat p)))
-           (stale-files-p dir (cdr names) seed)))))
 
 ;; build_unified.aln fails closed on directory blockers while removing every stale regular file & dangling symlink,
 ;; and rejects root-equivalent WORKDIR spellings ("//", "/.") with exit 2.
@@ -500,16 +413,6 @@
                    (cat "stale=" (s/trim (cat (at r 1) (at r 2))) " //=" (str (at r1 0)) " /.=" (str (at r2 0))))))))))
 
 ;; ---- Pre-KVM ELF64, script/disk regular-file, EXIT_NO_KVM(77), and strict CLI guards ----
-
-;; Unsigned 16-bit little-endian reader from `buf` at `off`.
-(def- u16-le ((buf str) (off i64)) -> i64
-  (fx+ (byte buf off) (fxshl (byte buf (fx+ off 1)) 8)))
-
-;; Unsigned 32-bit little-endian reader from `buf` at `off`.
-(def- u32-le ((buf str) (off i64)) -> i64
-  (fx+ (byte buf off)
-       (fx+ (fxshl (byte buf (fx+ off 1)) 8)
-            (fx+ (fxshl (byte buf (fx+ off 2)) 16) (fxshl (byte buf (fx+ off 3)) 24)))))
 
 ;; Exact unsigned 64-bit little-endian reader from `buf` at `off`.
 (def- u64-le ((buf str) (off i64)) -> int
@@ -702,22 +605,12 @@
         (list "--quiet" "--quiet") (list "--nosmap" "--nosmap") (list "--noumip" "--noumip")
         (list "--bogus") (list "-x") (list "positional") (list "--kernel" k)))
 
-;; Whole bad argument vectors (missing/empty/option-like kernel).
-(def- bad-cli-whole () -> (list (list str))
-  (list nil (list "--kernel") (list "--kernel" "") (list "--kernel" "--cpus" "1") (list "--cpus" "1")
-        (list "--script-text" "halt\n")))
-
 ;; Runs bad CLI vectors and returns "" or the first case that failed to exit 2 with Usage:.
 (def- run-bad-cli ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
   (if (null cases) ""
     (let ((r (sh/exec-timeout 15 nil (cons exe (car cases)) nil)))
       (if (and (fx= (at r 0) 2) (s/contains (at r 2) "Usage:")) (run-bad-cli exe (cdr cases) (fx+ idx 1))
         (cat "cli case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
-
-;; Prefixes every suffix with a valid kernel and script.
-(def- with-base ((k str) (cases (list (list str)))) -> (list (list str))
-  (if (null cases) nil
-    (cons (append (list "--kernel" k "--script-text" "halt\n") (car cases)) (with-base k (cdr cases)))))
 
 ;; Strict CLI parsing (exit 2 with Usage: on stderr).
 (def- check-vmm-args ((work str)) -> sym (!fs-ro !exec !io)

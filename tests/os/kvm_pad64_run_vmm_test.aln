@@ -13,14 +13,11 @@
 
 (import str :as s)
 (import sh :as sh)
+(import os_test_util :only (has-sub))
 
 ;; Fail loudly when an assertion does not hold.
 (def- check ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "FAIL kvm_pad64_run_vmm_test: " msg))))
-
-;; True when `hay` contains `needle`.
-(def- contains-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
 
 ;; Builds the K1 IR-legality and pad64-step unit-test portion appended after kvm_os_kernels.aln.
 (def- k1-unit-payload () -> str
@@ -401,11 +398,11 @@
          (_ (check (fx= (at dbr 0) 0) (cat "compile run_vmm_drv: " (at dbr 1) (at dbr 2))))
          (rr (sh/exec-timeout 180 nil (list drv-bin prod-bin work) "")))
     (check (fx= (at rr 0) 0) (cat "run_vmm_drv failed: stdout=" (at rr 1) " stderr=" (at rr 2)))
-    (check (contains-p (at rr 1) "RUN_VMM_LIFECYCLE_OK") (cat "missing OK marker: " (at rr 1)))
-    (check (contains-p (at rr 2) "LIVE_STDERR_OK") "live stderr missing on ok path")
-    (check (contains-p (at rr 2) "LIVE_STDERR_FAIL") "live stderr missing on non-zero exit path")
-    (check (contains-p (at rr 2) "LIVE_STDERR_BIGLINE") "live stderr missing on >16 MiB line overflow path")
-    (check (contains-p (at rr 2) "LIVE_STDERR_MULTIMB") "live stderr missing on early-abort drain path")
+    (check (has-sub (at rr 1) "RUN_VMM_LIFECYCLE_OK") (cat "missing OK marker: " (at rr 1)))
+    (check (has-sub (at rr 2) "LIVE_STDERR_OK") "live stderr missing on ok path")
+    (check (has-sub (at rr 2) "LIVE_STDERR_FAIL") "live stderr missing on non-zero exit path")
+    (check (has-sub (at rr 2) "LIVE_STDERR_BIGLINE") "live stderr missing on >16 MiB line overflow path")
+    (check (has-sub (at rr 2) "LIVE_STDERR_MULTIMB") "live stderr missing on early-abort drain path")
     t))
 
 ;; Preflights required binaries and runs both the K1 pad64 and KVM-MD run-vmm regressions.

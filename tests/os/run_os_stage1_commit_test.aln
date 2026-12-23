@@ -21,13 +21,11 @@
 (import os.boot_commit :as cm)
 (import os.keystore_be :as be)
 (import os.keystore_sim :as sim)
+(import os_test_text :only (zbytes))
 
 ;; Assert ok; print [FAIL] with msg on failure and propagate pass flag.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
   (if ok passed (progn (print-err (cat "[FAIL] os_stage1_commit: " msg)) nil)))
-
-;; Fixed-length zero byte string.
-(def- zbytes ((n i64)) -> str (s/repeat (bytes-byte 0) n))
 
 ;; 16-bit little-endian.
 (def- u16le ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))

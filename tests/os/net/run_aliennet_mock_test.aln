@@ -32,6 +32,7 @@
 (import os.net_wasm_port :as wp)
 (import os.net_wasm :as nw)
 (import os.net_mock :as nm)
+(import net_test_util :only (mem-str))
 
 ;; True iff outcome carries NetOk.
 (def- is-ok-p ((out abi/NetOutcome)) -> bool
@@ -1115,10 +1116,10 @@
 
 ;; Run CR2/CR3 JS bridge & AlienBrowser chrome runtime reserved-header regressions.
 (def- run-cr2-js-and-chrome-suite () -> (vec i64) (!io !fs-ro !fs !exec)
-  (let* ((has-node (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v node >/dev/null 2>&1") "") 0) 0))
-         (js-ok (if (not has-node)
+  (let* ((node (sh/which "node"))
+         (js-ok (if (null node)
                   (progn (print "[SKIP] web_net_bridge.mjs CR2/CR3 tests: node not found") t)
-                  (let ((r (sh/exec-cmd (list "node" "--input-type=module" "-e" (js-bridge-test-script)) "")))
+                  (let ((r (sh/exec-cmd (list node "--input-type=module" "-e" (js-bridge-test-script)) "")))
                     (and (fx= (at r 0) 0) (s/contains (at r 1) "JS_BRIDGE_OK")))))
          ;; Opus L2: execute chrome-strip-broker-headers directly at runtime on mixed-case Sec. 6.4 headers.
          (tdir (sh/mktemp-dir "chrome-hdr-test"))
@@ -1137,13 +1138,6 @@
                    js-ok)
                (ck "chrome-strip-broker-headers strips all 15 mixed-case Section 6.4 headers at runtime"
                    chrome-rt-ok)))))
-
-;; True iff string x is in xs.
-(def- mem-str ((x str) (xs (list str))) -> bool
-  (cond
-    ((null xs) nil)
-    ((equal x (car xs)) t)
-    (t (mem-str x (cdr xs)))))
 
 ;; Append elements of ys not already in xs.
 (def- union-str ((xs (list str)) (ys (list str))) -> (list str)
@@ -1648,8 +1642,8 @@
                        "--lib-dir" "lib" "--file" "examples/alien_os/net_wasm_mock.aln"
                        "--out-obj" mock-out)
                  ""))
-         (has-node (fx= (at (sh/exec-cmd (list "sh" "-c" "command -v node >/dev/null 2>&1") "") 0) 0)))
-    (if (not has-node)
+         (node (sh/which "node")))
+    (if (null node)
       (progn
         (print "[SKIP] Wasm32 live Node WebAssembly E2E: node not found")
         (sh/rm-rf tmp-dir)
@@ -1665,7 +1659,7 @@
                           (wasm32-e2e-js-part4)
                           (wasm32-e2e-js-part5)
                           (wasm32-e2e-js-part6)))
-             (r-node (sh/exec-cmd (list "node" "--input-type=module" "-e" js-src) ""))
+             (r-node (sh/exec-cmd (list node "--input-type=module" "-e" js-src) ""))
              (node-ok (and (fx= (at r-node 0) 0)
                            (s/contains (at r-node 1) "WASM32_LIVE_E2E_OK"))))
         (sh/rm-rf tmp-dir)

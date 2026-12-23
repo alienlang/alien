@@ -8,21 +8,13 @@
 
 (import sh :as sh)
 (import str :as s)
+(import compiler_test_io :only (skip-chk))
 
 ;; Check `ok`, printing `[PASS]` or `[FAIL]` and returning incremented failure count.
 (def- chk ((lbl str) (ok bool) (detail str) (fail i64)) -> i64 !io
   (if ok
     (progn (print (cat "  [PASS] " lbl)) fail)
     (progn (print (cat "  [FAIL] " lbl " :: " detail)) (fx+ fail 1))))
-
-;; Print an explicit `[SKIP]` line for an unavailable optional host tool without altering failure count.
-(def- skip-chk ((lbl str) (tool str) (fail i64)) -> i64 !io
-  (progn (print (cat "  [SKIP] " lbl ": " tool " not found")) fail))
-
-;; Count non-overlapping occurrences of `needle` inside `hay` starting at `pos`.
-(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-substr hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
 ;; Main native test fixture covering shared i64 traps, -Os direct runtime calls, and GC across alloc-direct.
 (def- main-fixture-src () -> str
@@ -662,7 +654,7 @@
   (if (null cands)
     nil
     (let ((p (car cands)))
-      (if (and (stringp p) (sh/file-p p)
+      (if (and (stringp p) (sh/safe-exe-p p)
                (fx= (at (sh/exec-cmd (list p "-d" "--disassemble=xa_init_program" obj-path) "") 0) 0))
         p
         (find-a64-objdump (cdr cands) obj-path)))))

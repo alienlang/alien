@@ -1,0 +1,68 @@
+;;; Shared pure byte-fixture and lookup helpers for AlienNet tests (no capabilities, strict-types clean).
+(module net_test_util
+  (export all-zero-range-p any-sub-p digest32 has-acr-live-flag-p has-flag-p ip4 mac6 mem-str mk-bytes rep-byte
+          rep-bytes repeat-byte repeat-byte-loop)
+
+  ;; True iff every byte in s[i..end) is zero.
+  (def all-zero-range-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((not (fx= (byte s i) 0)) nil)
+      (t (all-zero-range-p s (fx+ i 1) end))))
+
+  ;; True when some string of `needles` occurs in hay (left to right, stopping at the first hit).
+  (def any-sub-p ((hay str) (needles (list str))) -> bool
+    (and (not (null needles)) (or (fx>= (string-find hay (car needles) 0) 0) (any-sub-p hay (cdr needles)))))
+
+  ;; Construct a 32-byte non-zero deterministic digest filled with byte b.
+  (def digest32 ((b i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i 32) (strbuf-to-str sb) (digest32 b (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ b i) 255)))))
+
+  ;; True iff --acr-live appears in argv.
+  (def has-acr-live-flag-p ((args (list str))) -> bool
+    (cond
+      ((null args) nil)
+      ((equal (car args) "--acr-live") t)
+      (t (has-acr-live-flag-p (cdr args)))))
+
+  ;; Check whether CLI arguments contain flag.
+  (def has-flag-p ((args (list str)) (flag str)) -> bool
+    (if (null args) nil (or (equal (car args) flag) (has-flag-p (cdr args) flag))))
+
+  ;; Build 4-byte IPv4 string.
+  (def ip4 ((a i64) (b i64) (c i64) (d i64)) -> str
+    (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c) (bytes-byte d)))))
+
+  ;; Build 6-byte MAC string.
+  (def mac6 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> str
+    (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c)
+         (cat (bytes-byte d) (cat (bytes-byte e) (bytes-byte f)))))))
+
+  ;; True iff string x is in xs.
+  (def mem-str ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal x (car xs)) t)
+      (t (mem-str x (cdr xs)))))
+
+  ;; Build repeating n-byte string of byte b.
+  (def mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+  ;; Repeat a byte b n times into sb.
+  (def rep-byte ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (rep-byte b (fx+ i 1) n (strbuf-push-byte! sb b))))
+
+  ;; Alias of mk-bytes under the name the v4 suites use.
+  (def rep-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+    (mk-bytes n b sb))
+
+  ;; Repeat byte b n times into a raw string.
+  (def repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+  ;; Alias of repeat-byte under the loop name the virtio/l2l3 suites use.
+  (def repeat-byte-loop ((b i64) (n i64) (sb !strbuf)) -> str
+    (repeat-byte b n sb)))

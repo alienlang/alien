@@ -26,23 +26,19 @@
 (import sh :as sh)
 (import result :as res)
 (import os.boot_codec :as bc)
+(import os_test_util :only (has-flag))
 
 (def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
   (if ok prev (progn (print-err (cat "[FAIL] bpk_kvm: " msg)) nil)))
-
-(def- has-flag-p ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag-p (cdr args) flag))))
 
 ;; Locate gcc, ld & libtpms flags: returns (vec ok inc-flag lib-flag gcc-path ld-path skip-reason).
 (def- find-kvm-toolchain () -> (vec any) (!fs-ro !exec !try)
   (let* ((gcc-p (sh/which "gcc"))
          (ld-p (sh/which "ld"))
          (home (sh/getenv "HOME"))
-         (h-loc (if (null home) "" (sh/path-join home ".local/include/libtpms/tpm_library.h")))
-         (a-loc (if (null home) "" (sh/path-join home ".local/lib/libtpms.a")))
+         (rooted (and (not (null home)) (s/starts-with home "/")))
+         (h-loc (if rooted (sh/path-join home ".local/include/libtpms/tpm_library.h") ""))
+         (a-loc (if rooted (sh/path-join home ".local/lib/libtpms.a") ""))
          (has-loc (and (fx> (len h-loc) 0) (sh/file-p h-loc) (sh/file-p a-loc)))
          (has-sys (and (sh/file-p "/usr/include/libtpms/tpm_library.h")
                        (or (sh/file-p "/usr/lib64/libtpms.so") (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.so")
@@ -267,9 +263,11 @@
          (cat "K11: 5-reboot /dev/kvm + persistent libtpms CTR-BOOT NV power-cut soak: " o11 " " (at r11 2))
          t)))
 
+;; Entry point: leaf audit, then the KVM boot gates; a missing toolchain or /dev/kvm prints [SKIP] and exits 0 unless
+;; `--require-kvm`, which fails closed.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (req-kvm (has-flag-p args "--require-kvm"))
+         (req-kvm (has-flag args "--require-kvm"))
          (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
          (tc (find-kvm-toolchain))
          (td0 (sh/mktemp-dir "bpk-kvm")) (td (if (null td0) nil (sh/realpath-existing td0))))

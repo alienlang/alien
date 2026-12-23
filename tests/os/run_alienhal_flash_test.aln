@@ -19,6 +19,7 @@
 (import os.hal_flash_ro :as fro)
 (import os.hal_flash :as fl)
 (import os.hal_sim_flash :as sim)
+(import os_test_util :only (rep-byte))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -39,17 +40,6 @@
 ;; Build a deterministic byte pattern of length n starting at s0.
 (def- pat-bytes ((n i64) (s0 i64) (acc str)) -> str
   (if (fx<= n 0) acc (pat-bytes (fx- n 1) (fxand (fx+ (fx* s0 31) 17) 255) (cat acc (bytes-byte s0)))))
-
-;; Repeat byte b n times via doubling.
-(def- rep-byte ((b i64) (n i64)) -> str
-  (rep-loop (bytes-byte b) n ""))
-
-;; Exponential-doubling loop for rep-byte.
-(def- rep-loop ((chunk str) (n i64) (acc str)) -> str
-  (cond
-    ((fx<= n 0) acc)
-    ((fx= (fxand n 1) 1) (rep-loop (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
-    (t (rep-loop (cat chunk chunk) (fxshr n 1) acc))))
 
 ;; Drive an os.hal_flash_ro affine bus step loop against SimFlash, returning the updated FlashRoBus.
 (def- drive-ro-bus ((bus fro/FlashRoBus) (m sim/SimFlash) (iter i64)) -> fro/FlashRoBus

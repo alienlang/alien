@@ -6,6 +6,7 @@
 ;; 4) Compound DW_TAG_structure_type / DW_TAG_member / DW_TAG_pointer_type & .debug_str deduplication + live gdb
 
 (import sh)
+(import compiler_test_util :only (all-found count-str rd-u-loop))
 
 ;; Run `argv` via sys-exec and return `(rc . combined-stdout-stderr)`.
 (def- run-cmd ((argv (list str))) -> any (!exec !try)
@@ -15,27 +16,27 @@
          (err (nth 2 r)))
     (cons rc (if (fx= (len err) 0) out (cat out "\n" err)))))
 
-;; Probe candidate paths for an optional external binary; return its path or nil.
-(def- find-tool ((cands (list str))) -> any (!fs-ro !try)
+;; First candidate path of an optional external binary that passes sh/safe-exe-p, or nil.
+(def- find-tool ((cands (list str))) -> any (!fs-ro !exec !try)
   (cond
     ((null cands) nil)
-    ((sh/file-p (car cands)) (car cands))
+    ((sh/safe-exe-p (car cands)) (car cands))
     (t (find-tool (cdr cands)))))
 
 ;; Locate `llvm-dwarfdump` if installed.
-(def- find-dwarfdump () -> any (!fs-ro !try)
+(def- find-dwarfdump () -> any (!fs-ro !exec !try)
   (find-tool (list "/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump" "/usr/local/bin/llvm-dwarfdump")))
 
 ;; Locate `llvm-nm` if installed.
-(def- find-llvm-nm () -> any (!fs-ro !try)
+(def- find-llvm-nm () -> any (!fs-ro !exec !try)
   (find-tool (list "/opt/llvm/bin/llvm-nm" "/usr/bin/llvm-nm" "/usr/local/bin/llvm-nm")))
 
 ;; Locate `dsymutil` if installed.
-(def- find-dsymutil () -> any (!fs-ro !try)
+(def- find-dsymutil () -> any (!fs-ro !exec !try)
   (find-tool (list "/opt/llvm/bin/dsymutil" "/usr/bin/dsymutil" "/usr/local/bin/dsymutil")))
 
 ;; Locate `gdb` if installed.
-(def- find-gdb () -> any (!fs-ro !try)
+(def- find-gdb () -> any (!fs-ro !exec !try)
   (find-tool (list "/usr/local/bin/gdb" "/usr/bin/gdb")))
 
 ;; Record a pass or fail with diagnostic detail; returns 0 on pass, 1 on fail.
@@ -48,20 +49,9 @@
 (def- has-str ((hay str) (needle str)) -> bool
   (fx>= (string-find hay needle 0) 0))
 
-;; Count non-overlapping occurrences of `needle` in `hay` starting at `pos`.
-(def- count-str ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-str hay needle (fx+ i (len needle)) (fx+ acc 1)))))
-
 ;; Read unsigned little-endian `w`-byte integer at offset `off` in byte string `b`.
 (def- rd-u ((b str) (off i64) (w i64)) -> i64
   (rd-u-loop b off 0 w 0))
-
-;; Tail-recursive accumulator for `rd-u`.
-(def- rd-u-loop ((b str) (off i64) (i i64) (w i64) (acc i64)) -> i64
-  (if (fx>= i w)
-    acc
-    (rd-u-loop b off (fx+ i 1) w (fxor acc (fxshl (char-code-at b (fx+ off i)) (fx* i 8))))))
 
 ;; Extract ELF64 section `target-name` bytes from object `b`, or `nil` when absent.
 (def- elf-sec-bytes ((b str) (target-name str)) -> any
@@ -265,10 +255,8 @@
                0
                (chk (cat tgt " -O2 -g has locals, params, inlined frames, structs, prefix-map")
                     (and (has-str di "DW_TAG_formal_parameter")
-                         (has-str di "DW_TAG_variable")
-                         (has-str di "DW_TAG_inlined_subroutine")
-                         (has-str di "DW_TAG_structure_type")
-                         (has-str di "/android-src/prog.aln")
+                         (all-found di '("DW_TAG_variable" "DW_TAG_inlined_subroutine" "DW_TAG_structure_type"
+                                         "/android-src/prog.aln"))
                          (not (null dstr))
                          (not (has-str dstr tmp)))
                     "")))
@@ -304,12 +292,8 @@
                0
                (chk "Win64 COFF -O2 -g has DW_TAG_variable, DW_TAG_lexical_block, nested DW_TAG_inlined_subroutine, structs"
                     (and (has-str di "DW_TAG_formal_parameter")
-                         (has-str di "DW_TAG_variable")
-                         (has-str di "DW_TAG_lexical_block")
-                         (has-str di "DW_TAG_inlined_subroutine")
-                         (has-str di "DW_AT_inline")
-                         (has-str di "DW_TAG_structure_type")
-                         (has-str di "DW_TAG_member"))
+                         (all-found di '("DW_TAG_variable" "DW_TAG_lexical_block" "DW_TAG_inlined_subroutine"
+                                         "DW_AT_inline" "DW_TAG_structure_type" "DW_TAG_member")))
                     "")))
          (f3 (if (null nm)
                (progn (print "[SKIP] Win64 COFF llvm-nm xdbg check: llvm-nm not found") 0)
@@ -350,12 +334,8 @@
                0
                (chk "Wasm32 -O2 -g emits DW_OP_WASM_location params/locals, DW_TAG_inlined_subroutine & structs"
                     (and (has-str di "DW_TAG_formal_parameter")
-                         (has-str di "DW_TAG_variable")
-                         (has-str di "DW_OP_WASM_location")
-                         (has-str di "DW_TAG_inlined_subroutine")
-                         (has-str di "DW_AT_inline")
-                         (has-str di "DW_TAG_structure_type")
-                         (has-str di "DW_TAG_member")
+                         (all-found di '("DW_TAG_variable" "DW_OP_WASM_location" "DW_TAG_inlined_subroutine"
+                                         "DW_AT_inline" "DW_TAG_structure_type" "DW_TAG_member"))
                          (has-str (cdr v4) "DW_OP_WASM_location"))
                     ""))))
     (fx+ (fx+ f0 f1) (fx+ (fx+ (car v1) (car v2)) (fx+ (fx+ (car v3) (car v4)) f2)))))
@@ -425,11 +405,8 @@
                 (has-str gb-blk "DW_AT_data_member_location\t(16)")
                 (has-str gv2-blk "DW_AT_byte_size\t(32)")
                 (fx= (count-str gv2-blk "DW_TAG_member" 0 0) 2)
-                (has-str gv2-blk "DW_AT_name\t(\"x\")")
-                (has-str gv2-blk "DW_AT_name\t(\"y\")")
-                (has-str gv2-blk "\"f64\")")
-                (has-str gv2-blk "DW_AT_data_member_location\t(16)")
-                (has-str gv2-blk "DW_AT_data_member_location\t(24)")
+                (all-found gv2-blk '("DW_AT_name\t(\"x\")" "DW_AT_name\t(\"y\")" "\"f64\")"
+                                     "DW_AT_data_member_location\t(16)" "DW_AT_data_member_location\t(24)"))
                 (has-str gv3-blk "DW_AT_byte_size\t(40)")
                 (fx= (count-str gv3-blk "DW_TAG_member" 0 0) 3)
                 (has-str gv3-blk "DW_AT_name\t(\"z\")")
@@ -440,17 +417,12 @@
                 (has-str gq-blk "DW_AT_data_member_location\t(40)")
                 (has-str gm-blk "DW_AT_byte_size\t(40)")
                 (fx= (count-str gm-blk "DW_TAG_member" 0 0) 2)
-                (has-str gm-blk "DW_AT_name\t(\"tag\")")
-                (has-str gm-blk "DW_AT_name\t(\"cnt\")")
-                (has-str gm-blk "DW_AT_data_member_location\t(24)")
-                (has-str gm-blk "DW_AT_data_member_location\t(32)")
+                (all-found gm-blk '("DW_AT_name\t(\"tag\")" "DW_AT_name\t(\"cnt\")"
+                                    "DW_AT_data_member_location\t(24)" "DW_AT_data_member_location\t(32)"))
                 (has-str gsp-blk "DW_AT_byte_size\t(32)")
                 (fx= (count-str gsp-blk "DW_TAG_member" 0 0) 2)
-                (has-str gsp-blk "DW_AT_name\t(\"lo\")")
-                (has-str gsp-blk "DW_AT_name\t(\"hi\")")
-                (has-str gsp-blk "\"i64\")")
-                (has-str gsp-blk "DW_AT_data_member_location\t(16)")
-                (has-str gsp-blk "DW_AT_data_member_location\t(24)"))
+                (all-found gsp-blk '("DW_AT_name\t(\"lo\")" "DW_AT_name\t(\"hi\")" "\"i64\")"
+                                     "DW_AT_data_member_location\t(16)" "DW_AT_data_member_location\t(24)")))
            ""))))
 
 ;; Live gdb verification of grouped typed `(struct S ((f T) ...))` and newtype-aliased unboxed structs.
@@ -519,10 +491,9 @@
                                 (has-str du-blk "DW_AT_data_member_location\t(24)")
                                 (has-str up-blk "DW_AT_byte_size\t(40)")
                                 (fx= (count-str up-blk "DW_TAG_member" 0 0) 2)
-                                (has-str up-blk "DW_AT_name\t(\"x\")")
-                                (has-str up-blk "DW_AT_name\t(\"y\")")
-                                (has-str up-blk "DW_AT_data_member_location\t(24)")
-                                (has-str up-blk "DW_AT_data_member_location\t(32)")
+                                (all-found up-blk '("DW_AT_name\t(\"x\")" "DW_AT_name\t(\"y\")"
+                                                    "DW_AT_data_member_location\t(24)"
+                                                    "DW_AT_data_member_location\t(32)"))
                                 (has-str mx-blk "DW_AT_byte_size\t(40)")
                                 (has-str mx-blk "DW_AT_data_member_location\t(24)")
                                 (has-str mx-blk "DW_AT_data_member_location\t(32)")

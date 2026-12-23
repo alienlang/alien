@@ -25,59 +25,10 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
-
-;; Corpus dir for one bucket: the canonical nested `<root>/<bucket>` when it exists, else `<root>` itself (a flat
-;; REGRESS_DIR override holding the fixtures directly).
-(def- regress-bucket-dir ((root str) (bucket str)) -> str !fs-ro
-  (let ((nested (join-path root bucket)))
-    (if (sh/dir-p nested) nested root)))
-
-;; Prints one PASS/FAIL line (with a short detail on failure) and returns its failure count.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
-
-;; Prints a [SKIP] line for a check whose optional tool is missing; counts as no failure.
-(def- skip ((lbl str) (tool str)) -> i64 !io
-  (print (cat "[SKIP] " (cat lbl (cat ": " (cat tool " not found")))))
-  0)
-
-;; First line of `out` without its line ending.
-(def- first-line ((out str)) -> str
-  (let ((nl (string-find out "\n" 0)))
-    (if (fx< nl 0) out (sub out 0 nl))))
-
-;; Compiles src with `flags` (ending in an output flag) to `out` and runs `pre out args`: `(ok . stdout-or-error)`.
-(def- build-run ((alien str) (flags (list str)) (src str) (out str) (pre (list str)) (args (list str)))
-  -> (pair bool str) !exec
-  (let ((c (sh/exec-cmd (append (list alien "--file" src) (append flags (list out))) "")))
-    (if (not (fx= (at c 0) 0))
-      (cons nil (cat "compile failed: " (cat (at c 1) (at c 2))))
-      (let ((r (sh/exec-cmd (append pre (cons out args)) "")))
-        (if (fx= (at r 0) 0)
-          (cons t (at r 1))
-          (cons nil (cat "run failed rc=" (cat (str (at r 0)) (cat ": " (at r 2))))))))))
-
-;; Checks that a run printed `want` as its first line.
-(def- ck-line ((lbl str) (res (pair bool str)) (want str)) -> i64 !io
-  (ck (and (car res) (equal (first-line (cdr res)) want)) lbl (cdr res)))
-
-;; Node script running a wasm32-wasi module (argv[1]) through the WASI preview1 host, exiting with its exit code.
-(def- wasi-js () -> str
-  (cat "const fs=require('fs'),{WASI}=require('wasi');"
-       "(async()=>{const w=new WASI({version:'preview1',returnOnExit:true});"
-       "const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
-       "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});"
-       "process.exitCode=w.start(i)||0;})().catch(e=>{console.error(String(e));process.exit(2);});"))
+(import air_fixture_text :only (func-text))
+(import compiler_test_util :only (all-found first-line join-path parse-alloc per-op wasi-js count-str))
+(import compiler_test_io :only (alloc-bytes build-run env-or regress-bucket-dir skip trap-ok))
+(import compiler_test_check :only (check-corpus-wasm check-errors check-irv-files ck ck-line))
 
 ;; The x86-64 rows of the corpus parity matrix: -O1, -O2 --verify-ir, a 64 KiB heap, no AVX2 and the ACR runtime.
 (def- check-corpus-x64 ((alien str) (src str) (want str) (b str)) -> i64 (!io !exec)
@@ -113,20 +64,6 @@
          (f5 (check-objs alien src work (obj-rows) 0)))
     (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5))))
 
-;; wasm32-wasi -O1 and -O2 runs of the corpus under node (its main printed at top level), or [SKIP].
-(def- check-corpus-wasm ((alien str) (node (? str)) (src str) (want str) (work str)) -> i64 (!io !fs !exec)
-  (if (null node)
-    (skip "corpus wasm32-wasi" "node")
-    (let* ((wsrc (join-path work "corpus_wasm.aln"))
-           (_w (write-file wsrc (cat (read-file src) "\n(print (main))\n")))
-           (pre (list node "-e" (wasi-js))))
-      (fx+ (ck-line "corpus wasm32-wasi -O1 (node)"
-                    (build-run alien (list "--target" "wasm32-wasi" "-O1" "--out-obj") wsrc (join-path work "c1.wasm") pre nil)
-                    want)
-           (ck-line "corpus wasm32-wasi -O2 (node)"
-                    (build-run alien (list "--target" "wasm32-wasi" "-O2" "--out-obj") wsrc (join-path work "c2.wasm") pre nil)
-                    want)))))
-
 ;; Object targets of check 1: `(target routine-names)`, each name required in the object (Mach-O keeps none).
 (def- obj-rows () -> list
   (let ((x64 (list "rt_b_bytes_find_html_special" "rt_w1d_html_special_words" "rt_w1x_html_special_sse"
@@ -148,33 +85,6 @@
         (fx+ fails (ck (and (fx= (at c 0) 0) (all-found bytes (nth 1 (car rows)))) (cat "corpus " (cat tgt " -O2 object"))
                        (cat (at c 1) (at c 2))))))))
 
-;; True when every string of `names` occurs in `text`.
-(def- all-found ((text str) (names (list str))) -> bool
-  (cond
-    ((null names) t)
-    ((fx< (string-find text (car names) 0) 0) nil)
-    (t (all-found text (cdr names)))))
-
-;; The error corpus parity matrix of check 2 (xa-try is not a wasm32 capability, so wasm runs uncaught traps instead).
-(def- check-errors ((alien str) (ev str) (qemu (? str)) (src str) (want str) (work str)) -> i64 (!io !fs !exec)
-  (let* ((b (join-path work "errs"))
-         (f1 (ck-line "errors x86-64 -O1" (build-run alien (list "-O1" "--out-elf") src (cat b "_o1") nil (list "--call" "main"))
-                      want))
-         (f2 (ck-line "errors x86-64 -O2 --verify-ir"
-                      (build-run alien (list "-O2" "--verify-ir" "--out-elf") src (cat b "_o2") nil (list "--call" "main")) want))
-         (f3 (ck-line "errors x86-64 -O2 GC64K"
-                      (build-run alien (list "-O2" "--out-elf") src (cat b "_g") nil (list "--gc-size" "65536" "--call" "main"))
-                      want))
-         (f4 (if (null qemu)
-               (skip "errors aarch64 -O2" "qemu-aarch64")
-               (ck-line "errors aarch64 -O2 (qemu-aarch64)"
-                        (build-run alien (list "--target" "aarch64-linux" "-O2" "--out-elf") src (cat b "_a64") (list qemu)
-                                   (list "--call" "main"))
-                        want)))
-         (er (sh/exec-cmd (list ev "--eval-file" src "--call" "main") ""))
-         (f5 (ck (and (fx= (at er 0) 0) (equal (first-line (at er 1)) want)) "errors alien-eval" (cat (at er 1) (at er 2)))))
-    (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5))))
-
 ;; Uncaught-error programs `(label source message)`: each must fail with `message` on stderr on every target.
 (def- trap-programs () -> list
   (list
@@ -183,13 +93,6 @@
     (list "float start" "(def- h (x) x)\n(print (bytes-find-html-special \"a<b\" (h 1.5)))\n" "Index out of bounds")
     (list "BigInt start" "(def- h (x) x)\n(print (bytes-find-html-special \"a<b\" (h (* 1152921504606846976 4))))\n"
           "Index out of bounds")))
-
-;; Builds and runs one trap program on one target; true when it exits non-zero with `msg` on stderr.
-(def- trap-ok ((alien str) (flags (list str)) (src str) (out str) (pre (list str)) (msg str)) -> bool !exec
-  (let ((c (sh/exec-cmd (append (list alien "--file" src) (append flags (list out))) "")))
-    (and (fx= (at c 0) 0)
-         (let ((r (sh/exec-cmd (append pre (list out)) "")))
-           (and (not (fx= (at r 0) 0)) (fx>= (string-find (cat (at r 1) (at r 2)) msg 0) 0))))))
 
 ;; Uncaught traps of check 2 on x86-64 -O1/-O2, AArch64 -O2 and wasm32-wasi -O2 (each target that is available).
 (def- check-traps ((alien str) (qemu (? str)) (node (? str)) (progs list) (k i64) (work str) (fails i64)) -> i64
@@ -229,19 +132,6 @@
     "(def main () !io\n"
     "  (let* ((args (reverse (sys-argv))) (n (int (nth 0 args))) (w (nth 1 args)) (d (doc)))\n"
     "    (cond ((equal w \"s\") (spin d n 0)) ((equal w \"f\") (spin-fc bytes-find-html-special d n 0)) (t (spin-a d n 0)))))\n"))
-
-;; `ALLOC_BYTES` reported by `--gc-stats` in a run's output, or -1.
-(def- parse-alloc ((out str)) -> i64
-  (let ((i (string-find out "ALLOC_BYTES=" 0)))
-    (if (fx< i 0)
-      -1
-      (let ((j (string-find out " " (fx+ i 12))))
-        (int (sub out (fx+ i 12) (if (fx< j 0) (len out) j)))))))
-
-;; `ALLOC_BYTES` of one run of workload `w` at `n` iterations, or -1.
-(def- alloc-bytes ((pre (list str)) (bin str) (w str) (n i64)) -> i64 !exec
-  (let ((r (sh/exec-cmd (append pre (list bin "--gc-stats" "--call" "main" "--" w (str n))) "")))
-    (if (fx= (at r 0) 0) (parse-alloc (cat (at r 1) (at r 2))) -1)))
 
 ;; Heap bytes 1000 extra iterations of workload `w` allocate (-1 on a failed run).
 (def- alloc-delta ((pre (list str)) (bin str) (w str)) -> i64 !exec
@@ -305,14 +195,6 @@
         "sandbox: results match the host; 1 MiB clean scan stops at 1000 fuel, finishes at 100000, an early hit is cheap"
         (cat (at r 1) (at r 2)))))
 
-;; AIR-L text of function `name` (from its header to the next function header), or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0)
-      ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
-
 ;; Caller of check 5: a typed walk over every special.
 (def- caller-src () -> str
   (cat "(def- count-specials ((s str) (i i64) (acc i64)) -> i64\n"
@@ -339,11 +221,6 @@
       (let ((j (string-find dis "\n\n" i)))
         (sub dis i (if (fx< j 0) (len dis) j))))))
 
-;; Number of non-overlapping occurrences of `needle` in `text` from `pos`.
-(def- count-of ((text str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find text needle pos)))
-    (if (fx< i 0) acc (count-of text needle (fx+ i (len needle)) (fx+ acc 1)))))
-
 ;; Check 5 (machine code): the entry and both kernels are frameless, SSE2 uses pcmpeqb/pmovmskb, AVX2 uses ymm
 ;; vpcmpeqb/vpmovmskb and clears the upper halves on every return.
 (def- check-disasm ((alien str) (work str)) -> i64 (!io !fs !exec)
@@ -362,7 +239,7 @@
              (sse-ok (and (fx>= (string-find sse "pcmpeqb" 0) 0) (fx>= (string-find sse "pmovmskb" 0) 0)))
              (avx-ok (and (fx>= (string-find avx "vpcmpeqb" 0) 0) (fx>= (string-find avx "%ymm" 0) 0)
                           (fx>= (string-find avx "vpmovmskb" 0) 0)
-                          (fx= (count-of avx "vzeroupper" 0 0) (count-of avx "\tret" 0 0)))))
+                          (fx= (count-str avx "vzeroupper" 0 0) (count-str avx "\tret" 0 0)))))
         (ck (and (fx= (at d 0) 0) frameless sse-ok avx-ok)
             "disasm x86-64: frameless entry, SSE2 pcmpeqb/pmovmskb kernel, AVX2 ymm kernel with vzeroupper on each ret"
             (cat "frameless=" (cat (str frameless) (cat " sse=" (cat (str sse-ok) (cat " avx=" (str avx-ok)))))))))))
@@ -378,14 +255,6 @@
     (fx+ fc (if (sh/exec-p irv)
               (check-irv-files irv srcs 0)
               (skip "alien-ir-verify --file" irv)))))
-
-;; alien-ir-verify --file on each corpus.
-(def- check-irv-files ((irv str) (srcs (list str)) (fails i64)) -> i64 (!io !exec)
-  (if (null srcs)
-    fails
-    (let ((r (sh/exec-cmd (list "timeout" "900" irv "--file" (car srcs)) "")))
-      (check-irv-files irv (cdr srcs)
-        (fx+ fails (ck (fx= (at r 0) 0) (cat "alien-ir-verify --file " (car srcs)) (cat (at r 1) (at r 2))))))))
 
 ;; The --bench program: argv `(variant input iterations)`; prints `(ps-per-op checksum)`. Each op finds the first
 ;; special of clean text from 0 (the whole string), or walks every special of a 4 KB document (`markup`: repeated
@@ -445,10 +314,6 @@
     "                  ((equal w \"html\") (spin-wh s n 0)) (t (spin-ws s n 0))))\n"
     "         (t1 (sys-time-ns)))\n"
     "    (print (list (fx/ (fx* (fx- t1 t0) 1000) n) r))))\n"))
-
-;; Per-operation difference of two whole-run measurements at n and 2n iterations (setup cancels), or -1.
-(def- per-op ((a i64) (b i64) (n i64)) -> i64
-  (if (or (fx< a 0) (fx< b 0)) -1 (fx/ (fx- b a) n)))
 
 ;; User-space count of perf event `ev` (`cycles:u`, `instructions:u`) for one run per `perf stat`, or -1.
 (def- perf-count ((perf str) (ev str) (pin (list str)) (bin str) (w str) (in str) (n i64)) -> i64 !exec

@@ -27,14 +27,11 @@
 (import os.dev_profiles :as dprof)
 (import os.dev_cert :as dcert)
 (import os.ui_profiles :as uprof)
+(import os_test_io :only (chk))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared assertion, byte, ELF64 & fixture builders
 ;; ---------------------------------------------------------------------------
-
-;; Record one assertion, printing [FAIL] on failure.
-(def- chk ((cond-ok bool) (label str) (prev bool)) -> bool !io
-  (if cond-ok prev (progn (print-err (cat "[FAIL] " label)) nil)))
 
 ;; Unwrap SvcRt for dom (returns sentinel SvcRt if absent).
 (def- must-rt ((sup ini/InitSup) (d i64)) -> ini/SvcRt

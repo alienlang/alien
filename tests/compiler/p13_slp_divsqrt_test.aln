@@ -11,29 +11,14 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Directory and file name joined.
-(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+(import compiler_test_util :only (extract-fn join-path))
+(import compiler_test_io :only (env-or))
 
 ;; Prints one PASS/FAIL line and returns its failure count.
 (def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
   (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
   (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 300 "..."))))
   (if ok 0 1))
-
-;; AIR-L text of function `name` in an --emit-air-l dump.
-(def- extract-fn ((air str) (name str)) -> str
-  (let* ((needle (cat "  (func " (cat name " ")))
-         (p (string-find air needle 0)))
-    (if (fx< p 0)
-      ""
-      (let ((q (string-find air "\n  (func " (fx+ p 1))))
-        (sub air p (if (fx< q 0) (len air) q))))))
 
 ;; AIR-L checks (function, needle) on the -O2 dump: every kernel of the corpus is vectorized with v.div / v.sqrt.
 (def- ir-specs () -> list
@@ -84,13 +69,18 @@
   (list "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13" "xmm14" "xmm15"))
 
 ;; An objdump whose `--info` lists AArch64 (the distribution one often lacks it), or nil.
-(def- find-a64-objdump () -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
-                          (cat "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do "
-                               "if command -v \"$b\" >/dev/null 2>&1 && \"$b\" --info 2>&1 | grep -qi aarch64; then "
-                               "command -v \"$b\"; exit 0; fi; done; exit 1"))
-             "")))
-    (if (fx= (vec-ref r 0) 0) (s/trim (vec-ref r 1)) nil)))
+(def- find-a64-objdump () -> (? str) (!fs-ro !exec)
+  (first-a64-objdump (list "/usr/local/bin/objdump" (sh/which "llvm-objdump") (sh/which "aarch64-linux-gnu-objdump")
+                           "/usr/bin/objdump")))
+
+;; First candidate that passes sh/safe-exe-p and whose `--info` output names AArch64, or nil.
+(def- first-a64-objdump ((cands list)) -> (? str) (!fs-ro !exec)
+  (if (null cands)
+    nil
+    (let* ((od (car cands))
+           (r (if (sh/safe-exe-p od) (sh/exec-cmd (list od "--info") "") nil))
+           (info (if (null r) "" (cat (vec-ref r 1) (vec-ref r 2)))))
+      (if (or (s/contains info "aarch64") (s/contains info "AArch64")) od (first-a64-objdump (cdr cands))))))
 
 ;; Disassembly of a raw binary with the host objdump for `arch`, or "" when objdump is missing or fails.
 (def- disasm ((od (? str)) (arch str) (bin str)) -> str (!io !exec)

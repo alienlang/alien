@@ -36,18 +36,13 @@
 (import browser.net_tab :as nt)
 (import browser.net_svc :as nsvc)
 (import result :as res)
+(import net_test_util :only (repeat-byte))
 
 ;; Record pass/fail status for one security assertion.
 (def- chk ((cond-ok bool) (msg str) (acc bool)) -> bool (!io)
   (if cond-ok
     acc
     (progn (print-err (cat "[FAIL] os_net_fuzz_security: " msg)) nil)))
-
-;; Build a string of n copies of byte b.
-(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0)
-    (strbuf-to-str sb)
-    (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
 
 ;; Construct a raw string from a list of byte values.
 (def- bytes-of ((bs (list i64)) (sb !strbuf)) -> str

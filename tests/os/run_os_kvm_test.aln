@@ -5,6 +5,8 @@
 (import os_kvm_test_helpers :only (apply-elf-patches field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
 (import str :as s)
+(import os_test_util :only (tcase))
+(import os_test_io :only (read-all))
 
 ;; File offset of the record of the section named `want` (via bounded section headers), or -1.
 (def- find-section ((buf str) (want str)) -> i64
@@ -88,14 +90,6 @@
   (let ((parts (s/split-ws (line-with m (cat sym " ")))))
     (if (and (fx= (length parts) 2) (equal (car parts) sym)) (cadr parts) "")))
 
-;; One tamper case: (wrapper map x64 a64 offsets blob verifier expected-stderr-substring).
-(def- tcase ((base (list str)) (slot i64) (text str) (want str)) -> (list str)
-  (append (patch-nth base slot text 0) (list "" want)))
-
-;; Copy of xs with element i replaced by v.
-(def- patch-nth ((xs (list str)) (i i64) (v str) (k i64)) -> (list str)
-  (if (null xs) nil (cons (if (fx= k i) v (car xs)) (patch-nth (cdr xs) i v (fx+ k 1)))))
-
 ;; Build the 17 tampered MIR/wrapper/map/offsets/blob/verifier cases against the real emitted artifacts.
 (def- mir-tamper-cases ((b (list str))) -> (list (list str))
   (let* ((w (nth 0 b)) (m (nth 1 b)) (x (nth 2 b)) (a (nth 3 b)) (o (nth 4 b)) (blob (nth 5 b))
@@ -141,10 +135,6 @@
            (ok (and (fx= (at r 0) 1) (s/contains err "FAIL: MIR gate:") (s/contains err (nth 7 c)))))
       (if ok (run-mir-tamper work (cdr cases) (fx+ idx 1))
         (cat "case " (str idx) " (want \"" (nth 7 c) "\"): rc=" (str (at r 0)) " " (s/trim err))))))
-
-;; Read work/<name> for every name, in order.
-(def- read-all ((work str) (names (list str))) -> (list str) !fs-ro
-  (if (null names) nil (cons (read-file (cat work (car names))) (read-all work (cdr names)))))
 
 ;; Verify the positive MIR gate and the rejection of every tampered MIR/wrapper/map/offsets/verifier case.
 (def- check-mir-gate ((work str) (build-out str)) -> sym (!fs-ro !fs !exec !io)

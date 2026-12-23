@@ -36,16 +36,14 @@
 (import os.boot_sig :as sg)
 (import os.boot_kdf :as kd)
 (import os.boot_policy :as bp)
+(import os_test_util :only (all-p design-doc flip splice))
+(import os_test_text :only (fenced unhex unhex-all))
 
 ;; Assert ok; prints [FAIL] with msg and returns nil on failure, else passes `passed` through.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
   (if ok
       passed
     (progn (print-err (cat "[FAIL] os_boot codec: " msg)) nil)))
-
-;; True when every element is true.
-(def- all-p ((xs (list bool))) -> bool
-  (or (null xs) (and (car xs) (all-p (cdr xs)))))
 
 ;; The error code prefix of an Err result ("" for Ok).
 (def- err-code ((r (res/Result any str))) -> str
@@ -57,11 +55,6 @@
 ;; True when r failed with exactly this error code.
 (def- fails-with-p ((r (res/Result any str)) (code str)) -> bool
   (equal (err-code r) code))
-
-;; Raw bytes of a hex string ("" when malformed).
-(def- unhex ((h str)) -> str
-  (let ((b (s/hex-to-bytes h)))
-    (if (null b) "" b)))
 
 ;; True when got equals a non-empty expected value (so a missing marker or a failed computation never passes).
 (def- same ((got str) (want str)) -> bool
@@ -87,21 +80,9 @@
 (def- seq-acc ((base i64) (i i64) (n i64) (acc str)) -> str
   (if (fx>= i n) acc (seq-acc base (fx+ i 1) n (cat acc (bytes-byte (fxand (fx+ base i) 255))))))
 
-;; b with byte at index i xor-ed with mask.
-(def- flip ((b str) (i i64) (mask i64)) -> str
-  (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) mask)) (sub b (fx+ i 1) (len b))))
-
-;; b with bytes [i, i + len(x)) replaced by x.
-(def- splice ((b str) (i i64) (x str)) -> str
-  (cat (sub b 0 i) x (sub b (fx+ i (len x)) (len b))))
-
 ;; ---------------------------------------------------------------------------
 ;; Appendix C loader
 ;; ---------------------------------------------------------------------------
-
-;; The design document, relative to the repository root.
-(def- design-doc () -> str
-  "docs/designs/os/alien-os-boot-pkg-keystore-design.md")
 
 ;; The text of the section starting at heading `from` up to heading `to` ("" when absent).
 (def- section ((doc str) (from str) (to str)) -> str
@@ -162,21 +143,8 @@
      (int-digits t0 (fx+ p 1) acc))
     (t acc)))
 
-;; The fenced hex blocks of text in order (each block's lines concatenated).
-(def- fenced ((ls (list str)) (in bool) (cur str) (acc (list str))) -> (list str)
-  (cond
-    ((null ls) (reverse acc))
-    ((s/starts-with (s/trim (car ls)) "```")
-     (if in (fenced (cdr ls) nil "" (cons cur acc)) (fenced (cdr ls) t "" acc)))
-    (in (fenced (cdr ls) t (cat cur (s/trim (car ls))) acc))
-    (t (fenced (cdr ls) nil cur acc))))
-
 ;; The loaded vectors: Appendix C text, its fenced blocks (raw bytes), and the AlienFS Appendix A.3 text.
 (struct Kat (c str) (blocks (list str)) (fs str))
-
-;; Raw bytes of each hex block.
-(def- unhex-all ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (unhex-all (cdr xs) (cons (unhex (car xs)) acc))))
 
 ;; Load Appendix C of the design and the AlienFS boundary fixtures.
 (def- load-vec () -> Kat (!io !fs-ro)

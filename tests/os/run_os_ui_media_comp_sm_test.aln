@@ -13,12 +13,10 @@
 (import os.media_ops :as mop)
 (import os.media :as med)
 (import os.ui_comp_sm :as csm)
-
-;; Record one boolean check result and print a failure message on nil.
-(def- chk ((cond bool) (msg str) (ok bool)) -> bool !io
-  (if cond
-    ok
-    (progn (print-err (cat "[FAIL] " msg)) nil)))
+(import os_test_io :only (chk))
+(import os_test_text :only (all-theorems-printed-p error-in-span-p exact-lean-4360-p first-bad-import
+                            infra-failure-p no-escape-tokens-p once-p only-std-axioms-p theorem-line-span))
+(import os_test_check :only (find-lean-bin))
 
 ;; Build a solid RGBA8 test buffer of w*h pixels.
 (def- make-rgba ((w i64) (h i64) (r i64) (g i64) (b i64)) -> u8-vec
@@ -285,64 +283,6 @@
 ;; Gate 3 & 4: Lean 4.36.0 Verification, Axiom Audit & 18 Targeted Mutations
 ;; ---------------------------------------------------------------------------
 
-;; Probe PATH and $HOME/.local/bin for a lean executable; returns "" if absent.
-(def- find-lean-bin () -> str (!io !exec !try)
-  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v lean 2>/dev/null || true") "")))
-    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
-      (s/trim (at r 1))
-      (let ((r2 (sh/exec-cmd (list "sh" "-c" "test -x \"$HOME/.local/bin/lean\" && printf '%s' \"$HOME/.local/bin/lean\" || true") "")))
-        (if (and (fx= (at r2 0) 0) (fx> (len (s/trim (at r2 1))) 0)) (s/trim (at r2 1)) "")))))
-
-;; True iff lean --version declares exact Lean 4.36.0.
-(def- exact-lean-4360-p ((out str)) -> bool
-  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ")
-      (s/contains out "version 4.36.0\n") (s/ends-with (s/trim out) "version 4.36.0")))
-
-;; Return the first disallowed `import <mod>` found in Lean file text, or "" if all allowed.
-(def- first-bad-import ((lines (list str)) (allowed (list str))) -> str
-  (if (null lines)
-    ""
-    (let ((l (s/trim (car lines))))
-      (if (s/starts-with l "import ")
-        (let* ((rest (s/trim (sub l 7 (len l))))
-               (sp (s/index-of rest " "))
-               (mod (if (fx< sp 0) rest (sub rest 0 sp))))
-          (if (null (member mod allowed)) mod (first-bad-import (cdr lines) allowed)))
-        (first-bad-import (cdr lines) allowed)))))
-
-;; True iff byte b is an ASCII identifier character (alphanumeric or underscore).
-(def- ident-byte-p ((b i64)) -> bool
-  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
-      (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
-
-;; True iff line l contains whole identifier token tok starting at or after index i.
-(def- has-ident-at ((l str) (tok str) (i i64)) -> bool
-  (let* ((nl (len l)) (nt (len tok)))
-    (if (fx> (fx+ i nt) nl)
-      nil
-      (let ((pos (s/index-of (sub l i nl) tok)))
-        (if (fx< pos 0)
-          nil
-          (let* ((abs (fx+ i pos))
-                 (end (fx+ abs nt))
-                 (pre-ok (or (fx= abs 0) (not (ident-byte-p (byte l (fx- abs 1))))))
-                 (post-ok (or (fx>= end nl) (not (ident-byte-p (byte l end))))))
-            (if (and pre-ok post-ok) t (has-ident-at l tok (fx+ abs 1)))))))))
-
-;; True iff Lean source lines contain no proof-escape tokens outside line/block comments.
-(def- no-escape-tokens-p ((lines (list str)) (in-blk bool)) -> bool
-  (if (null lines)
-    t
-    (let ((l (s/trim (car lines))))
-      (cond
-        (in-blk (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
-        ((s/starts-with l "/-") (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
-        ((s/starts-with l "--") (no-escape-tokens-p (cdr lines) nil))
-        ((or (has-ident-at l "sorry" 0) (has-ident-at l "admit" 0)
-             (has-ident-at l "axiom" 0) (has-ident-at l "native_decide" 0))
-         nil)
-        (t (no-escape-tokens-p (cdr lines) nil))))))
-
 ;; All 48 required public theorems in OsUiMediaSmSafety.lean.
 (def- required-media-theorems () -> (list str)
   (list "id_ok_iff" "ts_ok_iff" "fence_clear_iff" "fence_blocks_locked_or_quarantined"
@@ -396,83 +336,6 @@
         "hit_owner_top_wins_over_bottom" "hit_owner_hidden_top_falls_through_to_bottom"
         "hit_owner_miss_both_returns_tcb"
         "hit_owner_strip_overrides_even_covering_untrusted_windows"))
-
-;; True iff every comma-separated axiom token inside a `#print axioms` bracket list is standard Lean.
-(def- axiom-tokens-ok-p ((toks (list str))) -> bool
-  (if (null toks)
-    t
-    (let ((tk (s/trim (car toks))))
-      (and (or (equal tk "") (equal tk "propext") (equal tk "Classical.choice") (equal tk "Quot.sound"))
-           (axiom-tokens-ok-p (cdr toks))))))
-
-;; True iff every `[...]` axiom block in Lean's `#print axioms` output uses only standard Lean axioms.
-(def- only-std-axioms-p ((txt str)) -> bool
-  (let ((i (s/index-of txt "[")))
-    (if (fx< i 0)
-      t
-      (let* ((rest (sub txt (fx+ i 1) (len txt)))
-             (j (s/index-of rest "]")))
-        (if (fx< j 0)
-          nil
-          (and (axiom-tokens-ok-p (s/split-str (sub rest 0 j) ","))
-               (only-std-axioms-p (sub rest (fx+ j 1) (len rest)))))))))
-
-;; True iff every required theorem in namespace ns appears in Lean #print axioms output.
-(def- all-theorems-printed-p ((out str) (ns str) (names (list str))) -> bool
-  (if (null names)
-    t
-    (let ((hdr1 (cat "'" ns "." (car names) "' depends on axioms:"))
-          (hdr2 (cat "'" ns "." (car names) "' does not depend on any axioms")))
-      (and (or (s/contains out hdr1) (s/contains out hdr2))
-           (all-theorems-printed-p out ns (cdr names))))))
-
-;; True iff Lean output reports an infrastructure failure rather than a real proof rejection.
-(def- infra-failure-p ((out str)) -> bool
-  (or (s/contains out "unknown module prefix") (s/contains out "object file")
-      (s/contains out "No such file") (s/contains out "does not exist")
-      (s/contains out "unknown package")))
-
-;; Parse leading decimal digits from string str0 starting at index i, or -1 if none.
-(def- parse-leading-nat ((str0 str) (i i64) (acc i64)) -> i64
-  (if (fx>= i (len str0))
-    (if (fx> i 0) acc -1)
-    (let ((b (byte str0 i)))
-      (cond
-        ((and (fx>= b 48) (fx<= b 57))
-         (parse-leading-nat str0 (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))))
-        ((fx> i 0) acc)
-        (t -1)))))
-
-;; Find 1-indexed [start, end) line span of `theorem <thm-name>` inside a Lean safety file.
-(def- theorem-line-span ((lines (list str)) (thm-name str) (ln i64) (start i64) (ns str)) -> (pair i64 i64)
-  (if (null lines)
-    (cons start (if (fx> start 0) ln 0))
-    (let ((l (s/trim (car lines))))
-      (cond
-        ((fx= start 0)
-         (if (or (s/starts-with l (cat "theorem " thm-name " "))
-                 (s/starts-with l (cat "theorem " thm-name "("))
-                 (equal l (cat "theorem " thm-name)))
-           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) ln ns)
-           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) 0 ns)))
-        ((or (s/starts-with l "theorem ") (s/starts-with l "private theorem ")
-             (s/starts-with l (cat "end " ns)))
-         (cons start ln))
-        (t (theorem-line-span (cdr lines) thm-name (fx+ ln 1) start ns))))))
-
-;; True iff Lean output contains an `: error` diagnostic on saf-file within [lo, hi).
-(def- error-in-span-p ((lines (list str)) (saf-file str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let* ((l (car lines))
-           (needle (cat saf-file ":"))
-           (idx (s/index-of l needle))
-           (hit (if (and (fx>= idx 0) (s/contains l ": error"))
-                  (let* ((after (sub l (fx+ idx (len needle)) (len l)))
-                         (err-ln (parse-leading-nat after 0 0)))
-                    (and (fx>= err-ln lo) (fx< err-ln hi)))
-                  nil)))
-      (if hit t (error-in-span-p (cdr lines) saf-file lo hi)))))
 
 ;; 10 targeted negative semantic mutations for lib/os/media_sm.aln.
 (def- media-mutations () -> (list (list str))
@@ -553,11 +416,6 @@
           "(if (fx< py strip-h) 0 o2)"
           "(if (fx< py 0) 0 o2)"
           "hit_owner_agrees_with_paint_owner")))
-
-;; True when needle occurs exactly once in hay.
-(def- once-p ((hay str) (needle str)) -> bool
-  (let ((i (s/index-of hay needle)))
-    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
 
 ;; Run targeted semantic mutations for one kernel; each must fail inside its targeted theorem span.
 (def- run-mutations-loop ((root str) (src str) (aln-name str) (roots str) (ext-mod str)

@@ -32,6 +32,8 @@
 (import os.keystore_sim :as sim)
 (import os.fs_wire :as fw)
 (import os.fs_log :as fl)
+(import os_test_util :only (all-p flip splice))
+(import os_test_text :only (fenced unhex unhex-all))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
@@ -43,32 +45,11 @@
       passed
     (progn (print-err (cat "[FAIL] os_boot_ctl: " msg)) nil)))
 
-;; True when every element is true.
-(def- all-p ((xs (list bool))) -> bool
-  (or (null xs) (and (car xs) (all-p (cdr xs)))))
-
-;; Raw bytes of a hex string ("" when malformed).
-(def- unhex ((h str)) -> str
-  (let ((b (s/hex-to-bytes h)))
-    (if (null b) "" b)))
-
-;; The fenced blocks of a text, each joined without whitespace.
-(def- fenced ((ls (list str)) (in bool) (cur str) (acc (list str))) -> (list str)
-  (cond
-    ((null ls) (reverse acc))
-    ((s/starts-with (s/trim (car ls)) "```") (if in (fenced (cdr ls) nil "" (cons cur acc)) (fenced (cdr ls) t "" acc)))
-    (in (fenced (cdr ls) t (cat cur (s/trim (car ls))) acc))
-    (t (fenced (cdr ls) nil cur acc))))
-
 ;; The Appendix C fenced blocks of the design document, as raw bytes.
 (def- appc-blocks () -> (list str) (!io !fs-ro)
   (let* ((doc (read-file "docs/designs/os/alien-os-boot-pkg-keystore-design.md"))
          (a (string-find doc "\n## Appendix C" 0)) (b (string-find doc "\n## Appendix D" a)))
     (if (or (fx< a 0) (fx< b 0)) nil (unhex-all (fenced (s/split-lines (sub doc a b)) nil "" nil) nil))))
-
-;; Raw bytes of each hex text.
-(def- unhex-all ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (unhex-all (cdr xs) (cons (unhex (car xs)) acc))))
 
 ;; The fenced block of Appendix C whose bytes start with "AOSC" and carry crc at 124 (unique), or "".
 (def- aosc-block ((bs (list str)) (crc i64)) -> str
@@ -80,14 +61,6 @@
 ;; u32 little-endian at p.
 (def- rd32 ((b str) (p i64)) -> i64
   (fx+ (fx+ (byte b p) (fxshl (byte b (fx+ p 1)) 8)) (fx+ (fxshl (byte b (fx+ p 2)) 16) (fxshl (byte b (fx+ p 3)) 24))))
-
-;; b with byte i xor mask.
-(def- flip ((b str) (i i64) (mask i64)) -> str
-  (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) mask)) (sub b (fx+ i 1) (len b))))
-
-;; b with bytes at i replaced by x.
-(def- splice ((b str) (i i64) (x str)) -> str
-  (cat (sub b 0 i) x (sub b (fx+ i (len x)) (len b))))
 
 ;; b with byte i set to v and its CRC recomputed (a well-formed record whose fields may be invalid).
 (def- set-byte ((b str) (i i64) (v i64)) -> str

@@ -5,6 +5,7 @@
 (import os_kvm_test_helpers :only (apply-elf-patches field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le))
 (import sh :as sh)
 (import str :as s)
+(import os_test_check :only (check-rc77-loop run-bad-cli))
 
 ;; Build the K4 density guest and VMM via kvm_build.aln, returning #(ok stdout stderr).
 (def- run-k4-build ((work str)) -> (vec any) (!fs-ro !exec)
@@ -304,15 +305,6 @@
     (list "--io-case" "0" "probe")
     (list "probe" "extra")))
 
-;; Check every bad CLI vector exits 2 with "Usage:" on stderr; returns "" or first mismatch.
-(def- run-bad-cli ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
-  (if (null cases) ""
-    (let* ((argv (cons exe (car cases)))
-           (r (sh/exec-timeout 15 nil argv nil))
-           (ok (and (fx= (at r 0) 2) (s/contains (at r 2) "Usage:"))))
-      (if ok (run-bad-cli exe (cdr cases) (fx+ idx 1))
-        (cat "cli case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
-
 ;; Verify all 23 invalid CLI invocations exit 2 with Usage: on stderr.
 (def- check-cli-args ((work str)) -> sym (!fs-ro !exec !io)
   (let* ((cases (bad-cli-cases))
@@ -344,13 +336,6 @@
                     (if (fx= (len why) 0)
                       (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM calls exit 77")
                       why))))))
-
-;; Tail-recursive check verifying each argv returns exit code 77.
-(def- check-rc77-loop ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
-  (if (null cases) ""
-    (let ((r (sh/exec-timeout 15 nil (cons exe (car cases)) nil)))
-      (if (fx= (at r 0) 77) (check-rc77-loop exe (cdr cases) (fx+ idx 1))
-        (cat "case " (str idx) " " (str (car cases)) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
 
 ;; Verify live KVM_EXIT_IO fail-closed policy across unmodeled port, bad widths, and IN direction.
 (def- check-live-io-policy ((work str)) -> sym (!fs-ro !exec !io)

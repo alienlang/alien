@@ -25,6 +25,8 @@
 (import os.boot_sm :as sm)
 (import os.boot_access :as ba)
 (import os.init :as ini)
+(import os_test_util :only (all-subs-p))
+(import os_test_text :only (exact-lean-4360-p once-p))
 
 (def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
   (if ok prev (progn (print-err (cat "[FAIL] boot_sm: " msg)) nil)))
@@ -178,6 +180,7 @@
 ;; Gate 2: Production Caller-Link Audit
 ;; ---------------------------------------------------------------------------
 
+;; Gate 2: audits that lib/os boot_ctl, boot_commit, keystore and init import os.boot_sm and call its transitions.
 (def- test-caller-links ((root str)) -> bool (!io !fs-ro)
   (let* ((ctl-src (read-file (sh/path-join root "lib/os/boot_ctl.aln")))
          (com-src (read-file (sh/path-join root "lib/os/boot_commit.aln")))
@@ -185,25 +188,18 @@
          (ini-src (read-file (sh/path-join root "lib/os/init.aln")))
          (ok t)
          (ok (chk (and (s/contains ctl-src "(import os.boot_sm :as sm)")
-                       (s/contains ctl-src "sm/sm-ctl-mirror-winner")
-                       (s/contains ctl-src "sm/sm-ctl-trial-next-state")
-                       (s/contains ctl-src "sm/sm-ctl-trial-next-tries")
-                       (s/contains ctl-src "sm/sm-ctl-seq-next")
-                       (s/contains ctl-src "sm/sm-ctl-anchor-copy-safe"))
+                       (all-subs-p ctl-src '("sm/sm-ctl-mirror-winner" "sm/sm-ctl-trial-next-state"
+                                             "sm/sm-ctl-trial-next-tries" "sm/sm-ctl-seq-next"
+                                             "sm/sm-ctl-anchor-copy-safe")))
                   "Gate 2a: lib/os/boot_ctl.aln invokes all 5 Family-1 os_boot_sm functions" ok))
          (ok (chk (and (s/contains com-src "(import os.boot_sm :as sm)")
-                       (s/contains com-src "sm/sm-com-claim-admit")
-                       (s/contains com-src "sm/sm-com-c3-next-latch")
-                       (s/contains com-src "sm/sm-com-c6-ram-ok")
-                       (s/contains com-src "sm/sm-ctl-anchor-copy-safe"))
+                       (all-subs-p com-src '("sm/sm-com-claim-admit" "sm/sm-com-c3-next-latch"
+                                             "sm/sm-com-c6-ram-ok" "sm/sm-ctl-anchor-copy-safe")))
                   "Gate 2b: lib/os/boot_commit.aln invokes claim-admit, c3-next-latch, c6-ram-ok & anchor-copy-safe" ok))
          (ok (chk (and (s/contains ks-src "(import os.boot_sm :as sm)")
-                       (s/contains ks-src "sm/sm-ks-freeze-next")
-                       (s/contains ks-src "sm/sm-ks-prepare-ok")
-                       (s/contains ks-src "sm/sm-ks-commit-ok")
-                       (s/contains ks-src "sm/sm-ks-abort-next-reconciled")
-                       (s/contains ks-src "sm/sm-ks-oneshot-next-active")
-                       (s/contains ks-src "sm/sm-ks-cap-live"))
+                       (all-subs-p ks-src '("sm/sm-ks-freeze-next" "sm/sm-ks-prepare-ok" "sm/sm-ks-commit-ok"
+                                            "sm/sm-ks-abort-next-reconciled" "sm/sm-ks-oneshot-next-active"
+                                            "sm/sm-ks-cap-live")))
                   "Gate 2c: lib/os/keystore.aln invokes all 6 Family-3 os_boot_sm functions" ok))
          (ok (chk (and (s/contains ini-src "(import os.boot_sm :as sm)")
                        (s/contains ini-src "sm/sm-init-health-ok")
@@ -252,16 +248,6 @@
       (if (fx= (at r 0) 0)
           (progn (print (s/trim (at r 1))) (verify-lean-mods ar ld rv root lean-bin (cdr mods)))
         (progn (print-err (cat "[FAIL] verify-alienboot: " (car mods) " failed:\n" (at r 1) (at r 2))) nil)))))
-
-;; True when needle occurs exactly once in hay.
-(def- once-p ((hay str) (needle str)) -> bool
-  (let ((i (s/index-of hay needle)))
-    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
-
-;; True iff Lean --version output declares the exact version token 4.36.0.
-(def- exact-lean-4360-p ((out str)) -> bool
-  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
-      (s/ends-with (s/trim out) "version 4.36.0")))
 
 ;; Negative semantic mutation test: mutate lib/os/boot_sm.aln, re-extract, compile mutated olean, verify safety module FAILS with error inside mod-name.
 (def- neg-mutant-rejected-p ((root str) (lean-bin str) (td str) (tag str) (old-s str) (new-s str) (mod-file str))

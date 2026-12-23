@@ -26,6 +26,7 @@
 (import os.net_host_loop :as hloop)
 (import acr_quic_sansio_core :as qso)
 (import acr_quic_sansio :as aquic)
+(import net_test_util :only (rep-byte))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Assertions & Deterministic Pure Zero-Crypto Fixtures
@@ -36,10 +37,6 @@
   (if ok
     passed
     (progn (print-err (cat "[FAIL] os_net_quic_v1_test: " msg)) nil)))
-
-;; Repeat byte b n times into a deterministic string.
-(def- rep-byte ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb) (rep-byte b (fx+ i 1) n (strbuf-push-byte! sb b))))
 
 ;; True iff NetOutcome is NetOk.
 (def- outcome-ok-p ((out abi/NetOutcome)) -> bool

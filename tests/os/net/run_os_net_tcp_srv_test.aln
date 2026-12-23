@@ -28,6 +28,7 @@
 (import os.net_l2l3 :as l2)
 (import os.net_ipv6 :as ip6)
 (import os.net_native_dualstack :as ds)
+(import net_test_util :only (digest32))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Harness & Fixtures
@@ -51,10 +52,6 @@
 
 ;; Build a caller identity on boot 1.
 (def- mk-caller ((dom i64) (gen i64)) -> cs/NetCaller (cs/make-netcaller 1 dom gen))
-
-;; Construct a 32-byte non-zero deterministic digest filled with byte b.
-(def- digest32 ((b i64) (i i64) (sb !strbuf)) -> str
-  (if (fx>= i 32) (strbuf-to-str sb) (digest32 b (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ b i) 255)))))
 
 ;; Build a valid 30-byte ListenGrantSpec row for dom/lid/port with family-mask and zones.
 (def- mk-listen-row ((dom i64) (lid i64) (pmin i64) (pmax i64) (fmask i64) (zmask i64)) -> v6/ListenGrantSpec

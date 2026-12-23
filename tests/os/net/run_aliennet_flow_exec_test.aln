@@ -34,6 +34,7 @@
 (import os.net_entropy_host :as ent)
 (import os.net_host_loop :as hloop)
 (import os.net_flow_exec :as fex)
+(import net_test_util :only (has-acr-live-flag-p rep-byte))
 
 ;; Assert ok; print diagnostic and propagate failure status.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -140,10 +141,6 @@
       ((fx< n 256) (cat (bytes-byte tag) (bytes-byte 129) (bytes-byte n) body))
       (t (cat (bytes-byte tag) (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255)) body)))))
 
-;; Repeat byte b n times for deterministic test fixture bytes.
-(def- repeat-byte-loop ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb) (repeat-byte-loop b (fx+ i 1) n (strbuf-push-byte! sb b))))
-
 ;; Build a static parseable Ed25519 X.509v3 test CA DER certificate without importing acr_tls.
 (def- make-static-test-ca-der () -> str
   (let* ((ed-oid (der-tlv 6 (cat (bytes-byte 43) (bytes-byte 101) (bytes-byte 112))))
@@ -153,10 +150,10 @@
          (cn-oid (der-tlv 6 (cat (bytes-byte 85) (bytes-byte 4) (bytes-byte 3))))
          (dn (der-tlv 48 (der-tlv 49 (der-tlv 48 (cat cn-oid (der-tlv 12 "alien-flow-test-ca"))))))
          (val (der-tlv 48 (cat (der-tlv 23 "240101000000Z") (der-tlv 23 "340101000000Z"))))
-         (pub (repeat-byte-loop 90 0 32 (strbuf-new 32)))
+         (pub (rep-byte 90 0 32 (strbuf-new 32)))
          (spki (der-tlv 48 (cat sig-alg (der-tlv 3 (cat (bytes-byte 0) pub)))))
          (tbs (der-tlv 48 (cat version serial sig-alg dn val dn spki)))
-         (sig (repeat-byte-loop 0 0 64 (strbuf-new 64))))
+         (sig (rep-byte 0 0 64 (strbuf-new 64))))
     (der-tlv 48 (cat tbs sig-alg (der-tlv 3 (cat (bytes-byte 0) sig))))))
 
 ;; Boot HostLoopState + FlowExecState pair for a given FsStore and now-ms.
@@ -1178,13 +1175,6 @@
             (if (fx> (len out) 0) (print out) nil)
             (if (fx> (len err-s) 0) (print-err err-s) nil)
             (chk (fx= rc 0) (cat "T11: --acr-live exited " (str rc)) t)))))))
-
-;; True iff --acr-live appears in argv.
-(def- has-acr-live-flag-p ((args (list str))) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) "--acr-live") t)
-    (t (has-acr-live-flag-p (cdr args)))))
 
 ;; Consolidated anet-6 test runner entry point (Section 13.1 item 6).
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try !actors)
