@@ -140,7 +140,26 @@
          (ir-nz-a (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'gpr 0) (list 'var "a") t lm vm fr (map) (list nil nil cmod0)))))
          (ir-nz-sp (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'mem -16) (list 'var "b") t lm vm fr (map) (list nil nil cmod0)))))
          (ir-z-d (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'gpr 0) (list 'var "b") nil lm vm fr (map) (list nil nil cmod0)))))
-         (ir-z-sp (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'mem -16) (list 'var "b") nil lm vm fr (map) (list nil nil cmod0))))))
+         (ir-z-sp (reverse (nth 0 (xa-be-x64-emit-clz-ex (cons 'mem -16) (list 'var "b") nil lm vm fr (map) (list nil nil cmod0)))))
+         ;; P0 fix-forward: liveness must never retarget bsr/bsf onto uninitialized dst or drop xor32 dst, dst,
+         ;; nz-ctz guard stripping must keep xor32 dst, dst when dst != src, sw-pure-info must mark dst read,
+         ;; and r11-dead-cfg-p must treat bsr/bsf r11, s as reading r11.
+         (lv-bsr (xa-be-x64-liveness-opt-r3
+                   '((0 "f") (28 7 7) (6 "e" 14) (163 1 1) (139 1 7) (33 1 63) (1 11 1) (4 1 63) (24 1 11) (1 0 1) (21) (0 14) (21))
+                   (put (map) 14 t) nil nil nil nil))
+         (lv-bsf (xa-be-x64-liveness-opt-r3
+                   '((0 "f2") (28 7 7) (6 "e" 14) (163 1 1) (78 1 7) (1 11 1) (4 1 63) (24 1 11) (1 0 1) (21) (0 14) (21))
+                   (put (map) 14 t) nil nil nil nil))
+         (lv-nzg (xa-be-x64-liveness-opt-r3
+                   '((0 "f3") (28 7 7) (6 "e" 14) (4 11 127) (139 1 7) (76 "e" 1 11) (33 1 63) (1 0 1) (21) (0 14) (21))
+                   (put (map) 14 t) nil nil nil nil))
+         (lv-nza (xa-be-x64-liveness-opt-r3
+                   '((0 "f4") (28 7 7) (6 "e" 14) (4 11 127) (139 7 7) (76 "e" 7 11) (33 7 63) (1 0 7) (21) (0 14) (21))
+                   (put (map) 14 t) nil nil nil nil))
+         (sw-bsr (xa-be-x64-sw-pure-info '(139 1 7) nil))
+         (sw-bsf (xa-be-x64-sw-pure-info '(78 1 7) nil))
+         (r11-bsr (xa-be-x64-r11-dead-cfg-p '((139 11 7) (21)) (map) (map)))
+         (r11-bsf (xa-be-x64-r11-dead-cfg-p '((78 11 7) (21)) (map) (map))))
     (if (and (not (null m-pos)) (has m-pos "r")
              (not (fx= (fxand fscan-clz 32) 0))
              (or (null m-nk) (not (has m-nk "r")))
@@ -157,14 +176,28 @@
              (xa-be-x64-ir-has-exact-op-p ir-nz-a '(33 0 63))
              (not (xa-be-x64-ir-has-op-p ir-nz-a 76))
              ;; Spilled dst with nz-p = t emits xor r11d + bsr r11 + xor 63 + store (no branch/cmov).
+             (xa-be-x64-ir-has-exact-op-p ir-nz-sp '(163 11 11))
              (xa-be-x64-ir-has-exact-op-p ir-nz-sp '(139 11 1))
              (xa-be-x64-ir-has-exact-op-p ir-nz-sp '(33 11 63))
              (not (xa-be-x64-ir-has-op-p ir-nz-sp 5))
-             ;; nz-p = nil must preserve cmov (76) / zero-branch (5) for clz(0) == 64.
+             ;; nz-p = nil must preserve cmov (76) / zero-branch (5) for clz(0) == 64 and xor32 r11 before bsr r11.
              (xa-be-x64-ir-has-op-p ir-z-d 76)
              (xa-be-x64-ir-has-exact-op-p ir-z-d '(4 11 127))
              (xa-be-x64-ir-has-exact-op-p ir-z-d '(33 0 63))
-             (xa-be-x64-ir-has-op-p ir-z-sp 5))
+             (xa-be-x64-ir-has-op-p ir-z-sp 5)
+             (xa-be-x64-ir-has-exact-op-p ir-z-sp '(163 11 11))
+             (xa-be-x64-ir-has-exact-op-p lv-bsr '(163 1 1))
+             (not (xa-be-x64-ir-has-exact-op-p lv-bsr '(139 11 7)))
+             (xa-be-x64-ir-has-exact-op-p lv-bsf '(163 1 1))
+             (not (xa-be-x64-ir-has-exact-op-p lv-bsf '(78 11 7)))
+             (xa-be-x64-ir-has-exact-op-p lv-nzg '(163 1 1))
+             (not (xa-be-x64-ir-has-op-p lv-nzg 76))
+             (not (xa-be-x64-ir-has-op-p lv-nza 163))
+             (not (xa-be-x64-ir-has-op-p lv-nza 76))
+             (equal sw-bsr '(130 . 2))
+             (equal sw-bsf '(130 . 2))
+             (null r11-bsr)
+             (null r11-bsf))
       t
       (error "x64 selftest: Wave-4J non-zero l.clz regression"))))
 
