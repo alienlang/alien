@@ -1423,13 +1423,14 @@
 (def xa-air-sbce-x64-ir-bytes (xs (acc i64)) -> i64
   (if (null xs) acc (xa-air-sbce-x64-ir-bytes (cdr xs) (fx+ acc (xa-inst-size (car xs) 0)))))
 
-;; Fast zero-alloc prescan: true iff x86-64 MIR `xs` contains at least 4 SIB vector ops (`210`/`211`).
+;; Fast zero-alloc prescan: true iff x86-64 MIR `xs` contains at least 4 coalescable SIB vector ops (`210`/`211`, `k < 8`).
 (def- xa-air-sbce-x64-has-vsib-p (xs (cnt i64)) -> bool
   (cond
     ((fx>= cnt 4) t)
     ((null xs) nil)
-    (t (let ((op (car (car xs))))
-         (xa-air-sbce-x64-has-vsib-p (cdr xs) (if (or (fx= op 210) (fx= op 211)) (fx+ cnt 1) cnt))))))
+    (t (let* ((ins (car xs)) (op (car ins)))
+         (xa-air-sbce-x64-has-vsib-p (cdr xs)
+           (if (and (or (fx= op 210) (fx= op 211)) (fx< (nth 6 ins) 8)) (fx+ cnt 1) cnt))))))
 
 ;; Map SIB vector move kind `k` (`0..7`) + `st-p` to its base+disp MIR opcode, or `-1`.
 (def- xa-air-sbce-x64-vsib-opc ((k i64) st-p) -> i64

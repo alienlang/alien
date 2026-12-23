@@ -348,6 +348,17 @@
     (list "x86-64" "488b7708 488b06 488b4e08 4809c8 7400 c3" t "" "rt_aead_aes128_gcm_hw")
     (list "x86-64" "488b442408 4885c0 7400 c3" nil "stack load above the entry stack pointer")
     (list "x86-64" "488b4424c0 4885c0 7400 c3" nil "conditional branch on secret data")
+    ;; Direct SIB scalar FP memory stores (`F2/F3 0F 11` mod!=3): exact 8B/4B widths + base/index taint checks.
+    (list "x86-64" "f30f6f07 f20f1104f6 660fefc0 c3" t "")
+    (list "x86-64" "f30f6f07 f30f1104b6 660fefc0 c3" t "")
+    (list "x86-64" "488b07 f20f1104c6 660fefc0 c3" nil "secret-indexed memory access")
+    (list "x86-64" "488b07 f30f110486 660fefc0 c3" nil "secret-indexed memory access")
+    (list "x86-64" "488b07 f20f1104f0 660fefc0 c3" nil "secret-indexed memory access")
+    ;; 8B secret `movsd` (`f2 0f 11`) scrubbed by 8B public `movsd` (`f2 0f 11`) -> PASS;
+    ;; 8B secret `movsd` (`f2 0f 11`) scrubbed only by 4B public `movss` (`f3 0f 11`) -> FAIL (upper 4B stay tainted).
+    (list "x86-64" "4883ec10 f30f6f07 f20f110424 660fefc0 f20f110424 4883c410 c3" t "")
+    (list "x86-64" "4883ec10 f30f6f07 f20f110424 660fefc0 f30f110424 4883c410 c3" nil "stack cells hold secret")
+    (list "x86-64" "f20f11c1 c3" nil "scalar FP (unmodeled)")
     (list "aarch64" "ff4300d1 e10340f9 610000b4 ff430091 c0035fd6 ff430091 c0035fd6" nil "conditional branch on secret data")
     (list "x86-64" "488b7708 488b06 488b4e08 08c8 7a00 c3" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
     (list "x86-64" "488b7708 488b06 488b4e08 09c8 7800 c3" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")

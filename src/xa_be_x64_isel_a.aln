@@ -2775,7 +2775,7 @@
           (fx= op 184) (fx= op 185)
           (and (fx>= op 192) (fx<= op 206))
           (fx= op 208) (fx= op 209)
-          (and (or (fx= op 210) (fx= op 211)) (fx< (nth 6 ins) 2))
+          (and (or (fx= op 210) (fx= op 211)) (or (fx< (nth 6 ins) 2) (fx>= (nth 6 ins) 9)))
           (and (fx>= op 217) (fx<= op 224))
           (and (fx>= op 239) (fx<= op 242))
           (fx= op 262) (fx= op 319) (fx= op 320)
