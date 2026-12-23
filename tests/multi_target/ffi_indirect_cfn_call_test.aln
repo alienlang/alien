@@ -28,10 +28,25 @@
       (sub out 0 (fx- (len out) 1))
       "")))
 
-;; Resolve an AArch64 static linker (`ld.lld` first, falling back to GNU `aarch64-linux-gnu-ld`).
-(def- resolve-a64-ld () -> str (!io !exec)
-  (let ((p (resolve-cmd "ld.lld")))
-    (if (fx> (len p) 0) p (resolve-cmd "aarch64-linux-gnu-ld"))))
+;; Return the first executable path from `cands`, or `""`.
+(def- first-exec-path ((cands (list str))) -> str (!fs-ro)
+  (cond
+    ((null cands) "")
+    ((and (fx> (len (car cands)) 0) (sh/exec-p (car cands))) (car cands))
+    (t (first-exec-path (cdr cands)))))
+
+;; Resolve an AArch64 static linker (`$LLD`, `ld.lld` on PATH, Android NDK / rustup / `/opt/llvm` bundled `ld.lld`, or `aarch64-linux-gnu-ld`).
+(def- resolve-a64-ld () -> str (!io !fs-ro !exec)
+  (let* ((env-lld (sh/getenv-or "LLD" ""))
+         (in-path (resolve-cmd "ld.lld"))
+         (ndk (sh/getenv-or "ANDROID_NDK_HOME" ""))
+         (ndk-lld (if (fx> (len ndk) 0) (sh/path-join ndk "toolchains/llvm/prebuilt/linux-x86_64/bin/ld.lld") ""))
+         (home (sh/getenv-or "HOME" ""))
+         (rust-lld (if (fx> (len home) 0)
+                     (sh/path-join home ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld")
+                     ""))
+         (found (first-exec-path (list env-lld in-path ndk-lld rust-lld "/opt/llvm/bin/ld.lld"))))
+    (if (fx> (len found) 0) found (resolve-cmd "aarch64-linux-gnu-ld"))))
 
 ;; Read a binary file's raw bytes as an immutable string, or "".
 (def- slurp ((p str)) -> str (!fs-ro !try)
