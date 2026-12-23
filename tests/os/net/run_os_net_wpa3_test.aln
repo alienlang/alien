@@ -24,14 +24,11 @@
 (import os.net_wpa3 :as wpa3)
 (import os.net_wlan_drv :as wdrv)
 (import os.net_wland :as wland)
+(import net_test_util :only (mk-bytes))
 
 ;; Assert okp is true; prints [FAIL] and returns nil on failure.
 (def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
   (if okp acc (progn (print-err (cat "[FAIL] os_net_wpa3: " msg)) nil)))
-
-;; Build repeating n-byte string of byte b.
-(def- mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
 
 ;; Build an exact 16-byte raw IPv6 address from prefix bytes (p0, p1) and host byte tail.
 (def- mk-v6 ((p0 i64) (p1 i64) (tail i64)) -> str

@@ -35,6 +35,7 @@
 (import os.net_wwan :as wwan)
 (import os.net_wwan_drv :as wdrv)
 (import os.net_wwand :as wwand)
+(import net_test_util :only (mk-bytes))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Helpers
@@ -49,10 +50,6 @@
   (match r
     ((res/Err e) (s/contains e needle))
     ((res/Ok _) nil)))
-
-;; Build an n-byte string filled with repeated byte b.
-(def- mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
 
 ;; Build a 4-byte IPv4 address from four octets.
 (def- mk-v4 ((a i64) (b i64) (c i64) (d i64)) -> str

@@ -12,14 +12,12 @@
 
 (import sh :as sh)
 (import str :as s)
+(import compiler_test_util :only (has-sub))
+(import compiler_test_text :only (parse-alloc-bytes parse-pkg-sizes))
 
 ;; Print failure diagnostic to stderr and return non-zero exit status.
 (def- fail ((msg str)) -> i64 !io
   (progn (print-err (cat "[FAIL] live_codegen_demand_shake_test: " msg)) 1))
-
-;; True iff `hay` contains `needle`.
-(def- has-sub ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
 
 ;; Fallback AOT `--target` triple from `uname -s` / `uname -m` when binary header inspection is inconclusive.
 (def- uname-aot-target () -> str !exec
@@ -75,27 +73,6 @@
 ;; Execute `argv` with optional emulator prefix `pfx` and empty stdin.
 (def- run-cmd ((pfx (list str)) (argv (list str))) -> (vec any) !exec
   (sh/exec-cmd (if (null pfx) argv (append pfx argv)) ""))
-
-;; Parse `ALLOC_BYTES=<int>` from `--gc-stats` stderr, returning -1 if absent.
-(def- parse-alloc-bytes ((err str)) -> i64
-  (let ((p (string-find err "ALLOC_BYTES=" 0)))
-    (if (fx< p 0)
-      -1
-      (let* ((tail (sub err (fx+ p 12) (len err)))
-             (sp (string-find tail " " 0))
-             (tok (if (fx< sp 0) (s/trim tail) (sub tail 0 sp)))
-             (v (s/parse-int-strict tok)))
-        (if (null v) -1 v)))))
-
-;; Parse `(tot dataoff ...)` from a printed JIT package S-expression, returning `(tot . dataoff)` or nil.
-(def- parse-pkg-sizes ((out str)) -> (? (pair i64 i64))
-  (let* ((head (if (fx> (len out) 128) (sub out 0 128) out))
-         (toks (s/split-ws (s/replace-all head "(" " "))))
-    (if (fx< (len toks) 2)
-      nil
-      (let ((t0 (s/parse-int-strict (nth 0 toks)))
-            (d0 (s/parse-int-strict (nth 1 toks))))
-        (if (and (not (null t0)) (not (null d0))) (cons t0 d0) nil)))))
 
 ;; Generate one heavy unreachable user function `dead-u-k`.
 (def- dead-fn-src ((k i64)) -> str

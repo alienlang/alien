@@ -13,23 +13,16 @@
 
 (import sh :as sh)
 (import str :as s)
-
-;; Print PASS/FAIL for one check and return updated failure count.
-(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
-  (if ok
-    (progn (print (cat "  [PASS] " msg)) fail)
-    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 300 "..."))) (fx+ fail 1))))
-
-;; Count non-overlapping occurrences of `needle` inside `hay` in O(n) with zero allocations.
-(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((i (string-find hay needle pos)))
-    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+(import compiler_test_util :only (count-str))
+(import compiler_test_check :only (chk))
 
 ;; Locate an objdump capable of disassembling AArch64 objects (prefers llvm-objdump / /usr/local/bin/objdump).
+;; The plain objdump fallback is vetted too, so a path sh/safe-exe-p rejects is never returned through it.
 (def- find-a64-objdump () -> any (!fs-ro !exec)
   (or (sh/which "llvm-objdump")
-      (if (sh/file-p "/usr/local/bin/objdump") "/usr/local/bin/objdump" nil)
-      (sh/which "objdump")))
+      (if (sh/safe-exe-p "/usr/local/bin/objdump") "/usr/local/bin/objdump" nil)
+      (let ((od (sh/which "objdump")))
+        (if (sh/safe-exe-p od) od nil))))
 
 ;; Build the Pillar 1 parity fixture exercising match_arity, match_fail, type, 1-arg rt_err_val, and sb==2 scrubbing.
 (def- pillar1-src () -> str
@@ -243,7 +236,7 @@
          (u-pos (if (fx= (at dao 0) 0) (string-find (at dao 1) "<xfn_1>:" 0) -1))
          (u-end0 (if (fx>= u-pos 0) (string-find (at dao 1) "<__xa_a64_epi_0>:" u-pos) -1))
          (u-blk (if (and (fx>= u-pos 0) (fx> u-end0 u-pos)) (sub (at dao 1) u-pos u-end0) ""))
-         (mtt-traps (count-sub u-blk "<rt_err_not_num>" 0 0))
+         (mtt-traps (count-str u-blk "<rt_err_not_num>" 0 0))
          (exp-out (s/trim (at rx2 1)))
          (f1 (->> fail
                (chk (and (fx= (at rx2 0) 0) (s/starts-with exp-out "P234=")) "P234 x64 -O2 runs" (cat (at rx2 1) (at rx2 2)))

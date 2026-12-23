@@ -12,12 +12,8 @@
 ;;;      plus zero gs:0xe0 and zero [x28, #0xe0] in verified sv-nomv workers.
 
 (import sh)
-
-;; Print PASS/FAIL line and return 0 on pass, 1 on fail.
-(def- chk ((name str) (ok bool) (detail str)) -> i64 (!io)
-  (if ok
-    (progn (print (cat "[PASS] " name)) 0)
-    (progn (print (cat "[FAIL] " (if (fx> (len detail) 0) (cat name (cat ": " detail)) name))) 1)))
+(import compiler_test_util :only (count-str has-sub))
+(import compiler_test_io :only (chk elf-loaded-eq-p))
 
 ;; Run command list and return `(exit-code . combined-output)`.
 (def- run-cmd ((cmd any)) -> any (!exec !try)
@@ -36,30 +32,9 @@
   (let ((w (sh/sys-which name)))
     (if (not (null w)) w (find-tool-extras extras))))
 
-;; True when substring `needle` occurs inside `hay`.
-(def- has-sub-p ((hay str) (needle str)) -> bool
-  (fx>= (string-find hay needle 0) 0))
-
-;; Count non-overlapping occurrences of `needle` inside `hay` starting at `pos`.
-(def- count-sub-loop ((hay str) (needle str) (pos i64) (acc i64)) -> i64
-  (let ((hit (string-find hay needle pos)))
-    (if (fx< hit 0)
-      acc
-      (count-sub-loop hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
-
 ;; Count occurrences of `needle` in `hay`.
 (def- count-sub ((hay str) (needle str)) -> i64
-  (count-sub-loop hay needle 0 0))
-
-;; Compare loaded bytes of two ELF64 executables (skipping e_shoff/e_shnum at bytes 40..64) for 0-byte -g drift.
-(def- elf-loaded-equal-p ((p1 str) (p2 str)) -> bool (!fs-ro !try)
-  (let* ((pb (read-file p1))
-         (db (read-file p2))
-         (pn (len pb)))
-    (and (fx>= pn 64)
-         (fx>= (len db) pn)
-         (equal (sub pb 0 40) (sub db 0 40))
-         (equal (sub pb 64 pn) (sub db 64 pn)))))
+  (count-str hay needle 0 0))
 
 ;; Core program exercising 14/40-arg leaves, non-leaf overflow clobber + GC, and all MV/bind/closure safety cases.
 (def- safety-prog-src () -> str
@@ -224,11 +199,11 @@
                     (fm (chk "Mach-O 64 .o emits direct [x28, #0x2..] reads and preserves x29/x30 frame across bl _mmap"
                           (and (fx= (car dm) 0) (fx> (count-sub dmt "x28, #0x2") 10)
                                (fx>= mp 0)
-                               (has-sub-p mwin "stp\tx29, x30, [sp, #-0x10]!")
-                               (has-sub-p mwin "ldp\tx29, x30, [sp], #0x10"))
+                               (has-sub mwin "stp\tx29, x30, [sp, #-0x10]!")
+                               (has-sub mwin "ldp\tx29, x30, [sp], #0x10"))
                           "missing direct [x28, #0x2..] or stripped ldp x29/x30 around bl _mmap in Mach-O 64"))
                     (fa (chk "Android x86-64 tc-r15 .o emits zero %gs: accesses"
-                          (and (fx= (car da) 0) (not (has-sub-p (cdr da) "%gs:")))
+                          (and (fx= (car da) 0) (not (has-sub (cdr da) "%gs:")))
                           "unexpected %gs: in Android tc-r15 .o")))
                (fx+ fm fa)))))
     (fx+ f1 f2)))
@@ -238,16 +213,16 @@
   (let* ((ca (run-cmd (list alien "--file" dsrc "--emit-air-l" "-O2")))
          (air-txt (if (fx= (car ca) 0) (cdr ca) ""))
          (f-air (chk "AIR-L lowers cleanly with zero __ipa_ mangling"
-                  (and (fx= (car ca) 0) (has-sub-p air-txt "(func kern35 ")
-                       (not (has-sub-p air-txt "__ipa_kern35")))
+                  (and (fx= (car ca) 0) (has-sub air-txt "(func kern35 ")
+                       (not (has-sub air-txt "__ipa_kern35")))
                   (if (fx> (len air-txt) 200) (sub air-txt 0 200) air-txt)))
          (f-nm
            (if (null nm)
              (progn (print "[SKIP] llvm-nm symbol check: llvm-nm not found") 0)
              (let ((rn (run-cmd (list nm b-x64g))))
                (chk "llvm-nm shows readable kern35.lambda0 and zero toplevel.lambda"
-                 (and (fx= (car rn) 0) (has-sub-p (cdr rn) "kern35.lambda0")
-                      (not (has-sub-p (cdr rn) "toplevel.lambda")))
+                 (and (fx= (car rn) 0) (has-sub (cdr rn) "kern35.lambda0")
+                      (not (has-sub (cdr rn) "toplevel.lambda")))
                  (cdr rn)))))
          (f-od
            (if (null objdump)
@@ -256,19 +231,19 @@
                     (da (run-cmd (list objdump "-d" "--disassemble-symbols=kern35-priv" b-a64g)))
                     (dl (run-cmd (list objdump "-d" "--disassemble-symbols=caller-const" b-a64g)))
                     (fx1 (chk "x86-64 kern35.lambda0: direct %gs:0x2.. reads, zero gs:0xe0, compact frame (zero pushq %rbp)"
-                           (and (fx= (car dx) 0) (has-sub-p (cdr dx) "<kern35.lambda0>:")
+                           (and (fx= (car dx) 0) (has-sub (cdr dx) "<kern35.lambda0>:")
                                 (fx> (count-sub (cdr dx) "%gs:0x2") 10)
                                 (fx= (count-sub (cdr dx) "%gs:0xe0") 0)
-                                (not (has-sub-p (cdr dx) "pushq\t%rbp")))
+                                (not (has-sub (cdr dx) "pushq\t%rbp")))
                            "unexpected gs:0xe0 or rbp frame in kern35.lambda0"))
                     (fa1 (chk "AArch64 kern35-priv: direct [x28, #0x2..] reads, zero stur x16 -> [x29] copy loop, zero [x28, #0xe0]"
-                           (and (fx= (car da) 0) (has-sub-p (cdr da) "<kern35-priv>:")
+                           (and (fx= (car da) 0) (has-sub (cdr da) "<kern35-priv>:")
                                 (fx> (count-sub (cdr da) "x28, #0x2") 20)
                                 (fx= (count-sub (cdr da) "stur\tx16, [x29") 0)
                                 (fx= (count-sub (cdr da) "x28, #0xe0") 0))
                            "unexpected eager overflow copy or [x28, #0xe0] in AArch64 kern35-priv"))
                     (fa2 (chk "AArch64 caller-const: zero [x28, #0xe0] clear in verified sv-nomv loop"
-                           (and (fx= (car dl) 0) (has-sub-p (cdr dl) "<caller-const>:")
+                           (and (fx= (car dl) 0) (has-sub (cdr dl) "<caller-const>:")
                                 (fx= (count-sub (cdr dl) "x28, #0xe0") 0))
                            "unexpected [x28, #0xe0] in AArch64 caller-const")))
                (fx+ fx1 (fx+ fa1 fa2)))))
@@ -280,7 +255,7 @@
                     (dn (run-cmd (list dwarfdump "--name=kern35.lambda0" b-x64g))))
                (chk "llvm-dwarfdump --verify clean on x86-64 & AArch64 -O2 -g + kern35.lambda0 DIE present"
                  (and (fx= (car dv1) 0) (fx= (car dv2) 0) (fx= (car dn) 0)
-                      (has-sub-p (cdr dn) "kern35.lambda0"))
+                      (has-sub (cdr dn) "kern35.lambda0"))
                  (cat (cdr dv1) (cat (cdr dv2) (cdr dn))))))))
     (fx+ f-air (fx+ f-nm (fx+ f-od f-dw)))))
 
@@ -317,16 +292,16 @@
          (f1 (chk "x86-64 -O1 == -O2 == GC64K == -O2 -g parity (14/40-arg leaf, non-leaf, MV bind/tail/closure/__fx)"
                (and (fx= (car rx1) 0) (fx= (car rx2) 0) (fx= (car rxgc) 0) (fx= (car rx2g) 0)
                     (equal (cdr rx1) (cdr rx2)) (equal (cdr rx2) (cdr rxgc)) (equal (cdr rx2) (cdr rx2g))
-                    (has-sub-p (cdr rx2) " 1 1 1 1 1\n"))
+                    (has-sub (cdr rx2) " 1 1 1 1 1\n"))
                (cat "o1=" (cat (cdr rx1) (cat " o2=" (cdr rx2))))))
          (f1fx
            (if (null nm)
              (progn (print "[SKIP] kern-fx.lambda symbol check: llvm-nm not found") 0)
              (let ((rn (run-cmd (list nm b-x2g))))
                (chk "x86-64 -O2 -g emits non-inlined __fx clone kern-fx.lambdaN for MV closure regression"
-                 (and (fx= (car rn) 0) (has-sub-p (cdr rn) "kern-fx.lambda"))
+                 (and (fx= (car rn) 0) (has-sub (cdr rn) "kern-fx.lambda"))
                  "missing kern-fx.lambdaN in p6_x64_o2g"))))
-         (f2 (chk "x86-64 -O2 vs -O2 -g 0-byte PT_LOAD drift" (elf-loaded-equal-p b-x2 b-x2g) "loaded bytes differ"))
+         (f2 (chk "x86-64 -O2 vs -O2 -g 0-byte PT_LOAD drift" (elf-loaded-eq-p b-x2 b-x2g) "loaded bytes differ"))
          (f3
            (if (null qemu)
              (progn (print "[SKIP] AArch64 live execution: qemu-aarch64 not found") 0)

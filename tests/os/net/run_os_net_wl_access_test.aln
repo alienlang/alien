@@ -14,6 +14,7 @@
 (import os.net_wl_abi :as wlabi)
 (import os.net_wl_profiles :as wlp)
 (import os.sys :as sys)
+(import net_test_util :only (mk-bytes))
 
 ;; Assert okp is true; prints [FAIL] and returns nil on failure.
 (def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
@@ -36,10 +37,6 @@
       (print-err (cat "[FAIL] os_net_wl_access: " label " (got: "
                       (if (res/err-p r) (res/err-err r) "Ok") ")"))
       nil)))
-
-;; Build repeating n-byte string of byte b.
-(def- mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
 
 ;; --- 1. Decision Kernel Roots 1..11 ---
 

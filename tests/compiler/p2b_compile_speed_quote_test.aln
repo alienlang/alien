@@ -10,23 +10,9 @@
 
 (import str :as s)
 (import sh :as sh)
-
-;; Return non-empty environment variable value or `fallback`.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Print one `[PASS]`/`[FAIL]` line and return 0 on pass or 1 on failure.
-(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
-  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
-  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
-  (if ok 0 1))
-
-;; Generate `n` small dummy functions so the program exceeds the 64-function M4b par-fused threshold.
-(def- gen-pad-fns ((i i64) (n i64) (acc str)) -> str
-  (if (fx>= i n)
-    acc
-    (gen-pad-fns (fx+ i 1) n (cat acc "(def pad-fn-" (str i) " (x) (fx+ x " (str i) "))\n"))))
+(import compiler_test_util :only (extract-u64-after gen-pad-fns))
+(import compiler_test_io :only (env-or))
+(import compiler_test_check :only (ck find-tool))
 
 ;; Build the static-quote DAG soundness fixture exercising shared subtrees, wide fixnums, bignums, f64s, dotted pairs,
 ;; eager vector/map quotes, concurrent `pmap` first use, and GC pressure.
@@ -129,11 +115,6 @@
            (ck (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "42")) "quote-dag -O2 run == 42" (cat (at r2 1) (at r2 2)))
            (ck (and (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) "42")) "quote-dag GC64K run == 42" (cat (at rg 1) (at rg 2))))))))
 
-;; Find an optional host binary via `command -v`, returning its path or empty string.
-(def- find-tool ((name str)) -> str !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name " || true")) "")))
-    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
-
 ;; Check x86-64 `--out-obj` (`-O1`, `-O2`, `--verify-ir`, `--lib`) plus native link/run when `cc` is present.
 (def- check-x64-obj ((alien str) (wd str)) -> i64 (!io !exec !fs)
   (let* ((src (cat wd "/obj_app.aln"))
@@ -202,22 +183,6 @@
                 "a64 --bin -O1 qemu-aarch64 run" (cat (at r1 1) (at r1 2)))
             (ck (and (fx= (at r2 0) 0) (s/contains (at r2 1) "OBJ_OK=5057"))
                 "a64 --bin -O2 qemu-aarch64 run" (cat (at r2 1) (at r2 2)))))))))
-
-;; Accumulate non-negative decimal digits in `txt` starting at `i` until a non-digit.
-(def- parse-u64-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64
-  (if (or (fx>= i n) (fx< (at txt i) 48) (fx> (at txt i) 57))
-    acc
-    (parse-u64-loop txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- (at txt i) 48)))))
-
-;; Extract non-negative integer immediately following `key` in `txt`, or -1 when absent.
-(def- extract-u64-after ((txt str) (key str)) -> i64
-  (let ((p (string-find txt key 0)))
-    (if (fx< p 0)
-      -1
-      (let ((st (fx+ p (len key))))
-        (if (or (fx>= st (len txt)) (fx< (at txt st) 48) (fx> (at txt st) 57))
-          -1
-          (parse-u64-loop txt st (len txt) 0))))))
 
 ;; Check compiler init-prefix headroom on Linux x86-64 (`xa-qs-min-cells == 4`, `ALLOC_BYTES <= 1200000`).
 (def- check-init-prefix ((comp str)) -> i64 (!io !exec)

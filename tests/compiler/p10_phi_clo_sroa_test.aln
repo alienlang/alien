@@ -22,21 +22,10 @@
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
-
-;; Returns a non-empty environment variable value or the fallback.
-(def- env-or ((name str) (fallback str)) -> str !exec
-  (let ((v (sh/getenv name)))
-    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
-
-;; Joins a directory and a file name.
-(def- join-path ((dir str) (name str)) -> str
-  (cat dir (cat "/" name)))
-
-;; Prints one result line and returns 1 on failure, 0 otherwise.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+(import air_fixture_text :only (func-text))
+(import compiler_test_util :only (expected-sum join-path parse-alloc))
+(import compiler_test_io :only (env-or report))
+(import compiler_test_check :only (alloc-delta allocating-hots))
 
 ;; Corpus types and loop-carried record loops.
 (def- loops-src-a () -> str
@@ -125,10 +114,6 @@
     "       (fx+ (fx+ (tstep (vec 5 6) 0 n) (mstep (make-pt 1 1) 0 n)) (fx+ (llp 0 n 0 3) (hlp 0 n 0 3)))))\n"
     "(export-c \"p10_run_all\" run-all ((n i64)) -> i64)\n"))
 
-;; Sum of the first `k` expected lines (the 8 hot loop results), the wasm32 checksum at 1000 iterations.
-(def- expected-sum ((xs (list str)) (k i64) (acc i64)) -> i64
-  (if (or (null xs) (fx<= k 0)) acc (expected-sum (cdr xs) (fx- k 1) (fx+ acc (int (car xs))))))
-
 ;; Compiles `src` with `alien` (flags first) into `out`, returning `#(rc stdout stderr)`.
 (def- build ((alien str) (flags (list str)) (src str) (out str)) !exec
   (sh/exec-cmd (append (cons alien flags) (list "--file" src "--bin" out)) ""))
@@ -162,33 +147,6 @@
                     (check-mode "aarch64 -O2" (run-mode alien (cons "-O2" a64) nil qemu src (join-path work "c-a2")))))))
     (fx+ (fx+ f1 f2) (fx+ f3 fa))))
 
-;; `ALLOC_BYTES` reported by `--gc-stats` in a run's combined output, or -1.
-(def- parse-alloc ((out str)) -> i64
-  (let ((i (string-find out "ALLOC_BYTES=" 0)))
-    (if (fx< i 0)
-      -1
-      (let ((j (string-find out " " (fx+ i 12))))
-        (int (sub out (fx+ i 12) (if (fx< j 0) (len out) j)))))))
-
-;; `ALLOC_BYTES` of one run of hot loop `w` at `n` iterations, or -1.
-(def- alloc-bytes ((pre (list str)) (bin str) (w str) (n i64)) -> i64 !exec
-  (let ((r (sh/exec-cmd (append pre (list bin "--gc-stats" "--" w (str n))) "")))
-    (if (fx= (at r 0) 0) (parse-alloc (cat (at r 1) (at r 2))) -1)))
-
-;; Heap bytes hot loop `w` allocates for 100000 extra iterations (-1 on a failed run).
-(def- alloc-delta ((pre (list str)) (bin str) (w str)) -> i64 !exec
-  (let ((a (alloc-bytes pre bin w 1000))
-        (b (alloc-bytes pre bin w 101000)))
-    (if (or (fx< a 0) (fx< b 0)) -1 (fx- b a))))
-
-;; Hot loops among `ws` whose 100000 extra iterations allocate (or fail). Up to 1 KiB of slack covers the longer printed
-;; result; any per-iteration record or closure would add at least 2.4 MB.
-(def- allocating-hots ((pre (list str)) (bin str) (ws (list str)) (acc (list str))) -> (list str) !exec
-  (if (null ws)
-    (reverse acc)
-    (let ((d (alloc-delta pre bin (car ws))))
-      (allocating-hots pre bin (cdr ws) (if (and (fx>= d 0) (fx< d 1024)) acc (cons (car ws) acc))))))
-
 ;; Hot loops among `ws` that do not allocate per iteration at -O1 (the measure-sanity baseline).
 (def- quiet-hots ((bin str) (ws (list str)) (acc (list str))) -> (list str) !exec
   (if (null ws)
@@ -211,14 +169,6 @@
       (let* ((ca (build alien (list "-O2" "--target" "aarch64-linux") src ba))
              (xa (if (fx= (at ca 0) 0) (allocating-hots (list qemu) ba (hot-names) nil) (list "compile failed"))))
         (fx+ fx (report (null xa) "heap: -O2 aarch64 hot loops allocate 0 B/iteration" (format-sexp xa)))))))
-
-;; Text of the AIR-L function `name` (from its header to the next function header), or "".
-(def- func-text ((air str) (name str)) -> str
-  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
-    (if (fx< i 0)
-      ""
-      (let ((j (string-find air "\n  (func " (fx+ i 1))))
-        (sub air i (if (fx< j 0) (len air) j))))))
 
 ;; True when an AIR-L function text creates a closure or calls a function (directly or through a closure).
 (def- clo-or-calls ((ft str)) -> bool

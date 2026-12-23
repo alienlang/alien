@@ -21,6 +21,7 @@
 (import os.net_ble_gatt :as gatt)
 (import os.net_ble_drv :as bdrv)
 (import os.net_bled :as bled)
+(import net_test_util :only (mk-bytes))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Shared Test Helpers
@@ -35,10 +36,6 @@
   (match r
     ((res/Err e) (s/contains e needle))
     ((res/Ok _) nil)))
-
-;; Build repeating n-byte string of byte b.
-(def- mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
 
 ;; Encode an unsigned 16-bit little-endian value into a 2-byte string.
 (def- u16-le ((v i64)) -> str

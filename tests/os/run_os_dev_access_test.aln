@@ -35,6 +35,9 @@
 (import os.dev_cert :as cert)
 (import os.sys :as sys)
 (import os.dev :as od)
+(import os_test_util :only (skip-line))
+(import os_test_helpers :only (lcg))
+(import os_test_text :only (exact-lean-4360-p))
 
 ;; ACC_MAX_ID = 2^52 - 1.
 (def- MAXV () -> i64 4503599627370495)
@@ -44,10 +47,6 @@
   (vec -1 0 1 2 3 4 5 6 7 8 12 14 15 16 20 30 31 32 33 40 48 63 64 100 127 128 255 256 511 512
        1000 2048 2049 4095 4096 4097 8192 12288 16384 65535 65536 65537 1048576 4294967296
        4503599627370494 4503599627370495 4503599627370496))
-
-;; Linear congruential step modulo 2^31.
-(def- lcg ((x i64)) -> i64
-  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
 
 ;; Replace element i of v by x (fresh vector).
 (def- vset ((v (vec any)) (i i64) (x any)) -> (vec any)
@@ -69,8 +68,6 @@
            (x (cond ((fx= choice 0) (fx+ cur 1)) ((fx= choice 1) (fx- cur 1)) (t (at p (fxmod s3 (len p)))))))
       (mutate (vset v i x) (fx- k 1) (lcg s3)))))
 
-;; 1 for true, 0 for false.
-(def- b2i ((b bool)) -> i64 (if b 1 0))
 ;; Material implication p -> q.
 (def- imp ((p bool) (q bool)) -> bool (or (not p) q))
 ;; True iff 0 <= x <= ACC_MAX_ID.
@@ -1015,10 +1012,6 @@
     (and ok (test-validator-negatives) (test-validator-regressions) (test-validator-audit-regressions)
          (test-lean-witness-pins root))))
 
-;; Index of the first newline at or after i in src (or n).
-(def- skip-to-nl ((src str) (i i64) (n i64)) -> i64
-  (cond ((fx>= i n) n) ((fx= (byte src i) 10) i) (t (skip-to-nl src (fx+ i 1) n))))
-
 ;; Lean source with -- line comments and nested /- ... -/ block comments (docstrings included) removed.
 (def- strip-lean ((src str)) -> str
   (strip-lean-loop src 0 (len src) 0 (strbuf-new (len src))))
@@ -1032,7 +1025,7 @@
          (strip-lean-loop src (fx+ i 2) n (fx- depth 1) sb))
         ((fx> depth 0) (strip-lean-loop src (fx+ i 1) n depth sb))
         ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 45))
-         (strip-lean-loop src (skip-to-nl src i n) n depth sb))
+         (strip-lean-loop src (skip-line src i n) n depth sb))
         (t (strip-lean-loop src (fx+ i 1) n depth (strbuf-push-byte! sb (byte src i))))))
 
 ;; True iff every pinned witness theorem occurs in the comment-stripped source st (quiet).
@@ -1201,13 +1194,6 @@
          (ok (chk (and (d/os-dev-blk-range-ok 0 M (fx- M 8) 8 M) (not (d/os-dev-blk-range-ok 0 (fx+ M 1) 0 8 (fx+ M 1))))
                   "Root 7 at the 52-bit boundary" ok)))
     ok))
-
-;; 3. Lean gate. True iff `lean --version` declares the exact version token 4.36.0.
-(def- exact-lean-4360-p ((out str)) -> bool
-  (or (s/contains out "version 4.36.0,")
-      (s/contains out "version 4.36.0 ")
-      (s/contains out "version 4.36.0\n")
-      (s/ends-with (s/trim out) "version 4.36.0")))
 
 ;; Run --verify-acr-file on each HW-HAL Lean 4 module in order.
 (def- verify-lean-mods ((ar str) (ld str) (rv str) (root str) (lean-bin str)

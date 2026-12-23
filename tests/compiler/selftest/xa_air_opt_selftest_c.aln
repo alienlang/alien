@@ -560,16 +560,15 @@
     ((equal (xa-air-v-get-attr (xa-air-fn-attrs (car fns)) "ipa-owner") (cons t owner)) (xa-air-fn-rets (car fns)))
     (t (xa-air-ipa-ret-st-rets (cdr fns) owner))))
 
-;; Runs the return-slot self-test: Pass B over the fixtures (clone lane types, rewritten and kept call sites), SROA
-;; after it (no allocation left in the readers), the threading pipeline on the merged dispatch, and the AIR verifier on
-;; every result. Returns nil on success or a list of failing check names.
+;; Return-slot self-test: Pass B over the fixtures, SROA after it, the merged-dispatch threading pipeline and the AIR
+;; verifier on every result; returns nil on success or a list of failing check names.
 (def xa-air-ipa-ret-selftest ()
   (let ((pr (xa-air-parse-str (cat "(air-module st_ipa_ret\n" (cat (xa-air-ipa-ret-st-src-a) (xa-air-ipa-ret-st-src-b))))))
     (if (xa-air-err-p pr)
       (list (cat "ipa-ret-parse: " (str (cdr pr))))
       (let* ((m0 (cdr pr))
              (f1 (xa-air-ipa-ret-sroa (xa-air-mod-funcs m0) (map)))
-             (f2 (xa-air-sroa-st-map f1 nil))
+             (f2 (xa-air-map-list-loop xa-air-opt-sroa-fn f1 nil))
              (mb (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) f1 (xa-air-mod-attrs m0)))
              (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) f2 (xa-air-mod-attrs m0)))
              (tj (xa-air-opt-h-fn-dk (xa-air-opt-licm-st-find-fn m0 "tt_join") (map)))
@@ -1458,11 +1457,7 @@
 
 ;; Module `m` with xa-air-opt-bw-fn applied to every function.
 (def xa-air-opt-bw-st-mod (m)
-  (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-opt-bw-st-fns (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
-
-;; xa-air-opt-bw-fn over the functions `fns`.
-(def xa-air-opt-bw-st-fns (fns acc)
-  (if (null fns) (reverse acc) (xa-air-opt-bw-st-fns (cdr fns) (cons (xa-air-opt-bw-fn (car fns)) acc))))
+  (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-map-list-loop xa-air-opt-bw-fn (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m)))
 
 ;; Window self-test (part of xa-air-opt-lv-selftest): the fixtures verify before and after the pass, three reads keep
 ;; two hot checks (the head's and one guard), two reads stay as they were, a descending window adds a sign test, a
@@ -1861,12 +1856,8 @@
 
 ;; Module m with xa-air-opt-kb-fn applied to every function, as the first AIR-L pass leaves it.
 (def xa-air-opt-kb-st-kb-mod (m)
-  (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-opt-kb-st-kb-fns (xa-air-mod-funcs m) nil)
+  (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) (xa-air-map-list-loop xa-air-opt-kb-fn (xa-air-mod-funcs m) nil)
     (xa-air-mod-attrs m)))
-
-;; xa-air-opt-kb-fn over a function list.
-(def xa-air-opt-kb-st-kb-fns (fns acc)
-  (if (null fns) (reverse acc) (xa-air-opt-kb-st-kb-fns (cdr fns) (cons (xa-air-opt-kb-fn (car fns)) acc))))
 
 ;; Defining instruction of SSA value dn in function fname of module m, or nil.
 (def xa-air-opt-kb-st-def (m fname dn)
@@ -2067,10 +2058,6 @@
     "      (= (r val) (l.fix.word t1) (attr tag0 t))\n"
     "      (ret r))))\n"))
 
-;; Apply `xa-air-opt-kb-lo32-fn` across a function list.
-(def- xa-air-opt-lo32-st-fns (fns acc)
-  (if (null fns) (reverse acc) (xa-air-opt-lo32-st-fns (cdr fns) (cons (xa-air-opt-kb-lo32-fn (car fns)) acc))))
-
 ;; Self-test for `xa-air-opt-kb-lo32-fn`, bounded variable `l.shl`, and `l.rotr32` known-bits transfers.
 (def xa-air-opt-lo32-selftest ()
   (let* ((av-b (xa-air-opt-kb-mk nil 0 7 0 7))
@@ -2084,7 +2071,7 @@
       (list "lo32-parse")
       (let* ((m0 (cdr pr))
              (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
-                   (xa-air-opt-lo32-st-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))))
+                   (xa-air-map-list-loop xa-air-opt-kb-lo32-fn (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))))
         (xa-air-opt-licm-st-fails
           (list
             (xa-air-opt-kb-st-check (and (pairp av-sh) (= (xa-air-opt-kb-m av-sh) 2040)
@@ -2181,10 +2168,6 @@
     "      (= (r val) (l.fix.word c) (attr tag0 t))\n"
     "      (ret r))))\n"))
 
-;; xa-air-opt-l-cse-imm64-fn over a function list.
-(def xa-air-opt-ci64-st-fns (fns acc)
-  (if (null fns) (reverse acc) (xa-air-opt-ci64-st-fns (cdr fns) (cons (xa-air-opt-l-cse-imm64-fn (car fns)) acc))))
-
 ;; Non-imm32 constant CSE self-test: the call-free pair shares one materialized constant, the pair split by a call
 ;; shares none, and the rewritten module verifies. Returns the failing check names.
 (def xa-air-opt-ci64-selftest ()
@@ -2193,7 +2176,7 @@
       (list "ci64-parse")
       (let* ((m0 (cdr pr))
              (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
-                  (xa-air-opt-ci64-st-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))))
+                  (xa-air-map-list-loop xa-air-opt-l-cse-imm64-fn (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))))
         (xa-air-opt-licm-st-fails
           (list
             (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m)))) "ci64-out-verify")
@@ -2366,14 +2349,13 @@
      t)
     (t (xa-air-opt-kb-f64-st-mul-insts-p insts (fx+ i 1) m fname bits))))
 
-;; f64 folding self-test: exact pattern decoding, the reciprocal rule and its identities on the host's own IEEE-754
-;; arithmetic (signed zeros, subnormals, DBL_MAX and infinities included), and the fixture's rewrites. Returns the
-;; failing check names.
+;; f64 folding self-test: exact pattern decoding, reciprocal-rule identities on host IEEE-754 (zeros, subnormals, inf),
+;; and the fixture's rewrites; returns the failing check names.
 (def xa-air-opt-kb-f64-selftest ()
   (let* ((pr (xa-air-parse-str (xa-air-opt-kb-f64-st-src)))
          (m0 (if (xa-air-err-p pr) nil (cdr pr)))
          (m (if (null m0) nil (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
-                                (xa-air-opt-kb-f64-st-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))))
+                                (xa-air-map-list-loop xa-air-opt-kb-f64-fn (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))))
          (ks (list 1 2 3 100 1022 0)))
     (if (null m)
       (list "kbf-parse")
@@ -2417,10 +2399,6 @@
           (xa-air-opt-kb-st-check (and (xa-air-opt-kb-st-folded-p m "kbf_cmp" "k1") (xa-air-opt-kb-st-folded-p m "kbf_cmp" "k2"))
             "kbf-fcmp-fold"))
         nil))))
-
-;; xa-air-opt-kb-f64-fn over a function list.
-(def xa-air-opt-kb-f64-st-fns (fns acc)
-  (if (null fns) (reverse acc) (xa-air-opt-kb-f64-st-fns (cdr fns) (cons (xa-air-opt-kb-f64-fn (car fns)) acc))))
 
 ;; AIR-L fixtures for the 7 sealed Round-1 soundness bugs (sar-raw, sar-raw-headroom, sar-narrow-cmp, kb wrap,
 ;; kb subword, rng zext64, vec subword width) plus -2^60 u8-sat/u8-rng matcher no-trap probes.
@@ -2985,15 +2963,11 @@
               (error (cat "verify-err: " (str (nth 1 v1))))
               (progn (write-file out-path (xa-air-print-mod m1)) "OK"))))))))
 
-;; Apply `xa-air-opt-l-demanded-mask-fn` to each function in `fns`.
-(def- xa-air-opt-l-dm-map-fns (fns acc)
-  (if (null fns) (reverse acc) (xa-air-opt-l-dm-map-fns (cdr fns) (cons (xa-air-opt-l-demanded-mask-fn (car fns)) acc))))
-
 ;; Parse an AIR-L module from `in-path`, run `xa-air-opt-l-demanded-mask-fn` on every function + `xa-air-verify-mod`, and write to `out-path`.
 (def xa-air-opt-l-dm-mod-file ((in-path str) (out-path str)) -> str (!fs !io)
   (let ((pr (xa-air-parse-str (read-file in-path))))
     (if (xa-air-err-p pr) (error (cat "parse-err: " (str (cdr pr))))
       (let* ((m0 (cdr pr))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-air-opt-l-dm-map-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-air-map-list-loop xa-air-opt-l-demanded-mask-fn (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
              (v1 (xa-air-verify-mod m1)))
         (if (null (car v1)) (error (cat "verify-err: " (str (nth 1 v1)))) (progn (write-file out-path (xa-air-print-mod m1)) "OK"))))))

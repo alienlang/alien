@@ -19,20 +19,11 @@
 
 (import str :as s)
 (import sh :as sh)
+(import os_test_util :only (forbidden-tokens id-char-p missing-required-theorem skip-block skip-line skip-string))
 
 ;; Allowed import targets inside `OsCapstoneBridge.lean`.
 (def- allowed-imports () -> (list str)
   (list "Init" "ExtractedUnified" "UnifiedRefinementProofs"))
-
-;; Forbidden Lean 4 escape-hatch tokens rejected outside comments and literals.
-(def- forbidden-tokens () -> (list str)
-  (list "sorry" "sorryAx" "admit" "axiom" "opaque" "instance"
-        "native_decide" "bv_decide" "config" "DecideConfig"
-        "ofReduceBool" "ofReduceNat" "reduceBool" "reduceNat" "trustCompiler"
-        "unsafe" "partial" "meta" "macro" "macro_rules" "elab" "elab_rules"
-        "syntax" "notation" "infix" "prefix" "postfix" "local" "scoped"
-        "run_cmd" "run_meta" "initialize" "builtin_initialize"
-        "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
 ;; All 92 required C1..C13 + Boot Stage-1 + IPC32 + A64 headline theorems in `OsCapstoneBridge.lean`.
 (def- required-headline-theorems () -> (list str)
@@ -136,45 +127,6 @@
         "AlienOSCapstoneBridge.capstone_c14_cls_escalation_denied"
         "AlienOSCapstoneBridge.capstone_c14_admit_implies_sound"
         "AlienOSCapstoneBridge.capstone_c14_valid_admitted"))
-
-;; Return the first required qualified theorem missing from `pubs`, or "".
-(def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
-  (cond
-    ((null req) "")
-    ((not (null (member (car req) pubs))) (missing-required-theorem (cdr req) pubs))
-    (t (car req))))
-
-;; True for identifier continuation bytes.
-(def- id-char-p ((b i64)) -> bool
-  (or (and (fx>= b 48) (fx<= b 57))
-      (and (fx>= b 65) (fx<= b 90))
-      (and (fx>= b 97) (fx<= b 122))
-      (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63) (fx>= b 128)))
-
-;; Skip a nested `/- ... -/` block comment (returns -1 on EOF).
-(def- skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
-  (cond
-    ((fx>= i n) -1)
-    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
-     (skip-block src (fx+ i 2) n (fx+ depth 1)))
-    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 47))
-     (if (fx= depth 1) (fx+ i 2) (skip-block src (fx+ i 2) n (fx- depth 1))))
-    (t (skip-block src (fx+ i 1) n depth))))
-
-;; Skip a `--` line comment up to newline.
-(def- skip-line ((src str) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) n)
-    ((fx= (byte src i) 10) i)
-    (t (skip-line src (fx+ i 1) n))))
-
-;; Skip a double-quoted string literal (returns -1 on EOF).
-(def- skip-string ((src str) (i i64) (n i64)) -> i64
-  (cond
-    ((fx>= i n) -1)
-    ((fx= (byte src i) 92) (if (fx< (fx+ i 1) n) (skip-string src (fx+ i 2) n) -1))
-    ((fx= (byte src i) 34) (fx+ i 1))
-    (t (skip-string src (fx+ i 1) n))))
 
 ;; Strip comments and string literals into spaces; returns `#(ok stripped-or-err)`.
 (def- strip-lean-loop ((src str) (i i64) (n i64) (acc (list str))) -> (vec any)

@@ -226,6 +226,17 @@
          (s-tail (strbuf-to-str (pu32be (pu32be (strbuf-new 8) 2) 9))))
     (build-dtb rsv (cat s-root s-mem s-chosen s-psci s-intc s-soc s-pcie s-tail) strings)))
 
+;; DTB with root cells (ra, rs), one bus node (ba, bs, `ranges` payload) and its child `dev` carrying `reg`;
+;; `rstr` holds #address-cells, #size-cells, ranges, reg at offsets 0, 15, 27, 34 and `cap` only sizes the buffer.
+(def- bus-dev-dtb ((z16 str) (rstr str) (cap i64) (ra i64) (rs i64) (bus str) (ba i64) (bs i64) (ranges str) (dev str)
+                   (reg str)) -> str
+  (build-dtb z16
+    (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+      (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+        (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new cap) 1) "") 0 (u32be-str ra)) 15 (u32be-str rs))
+        1) bus) 0 (u32be-str ba)) 15 (u32be-str bs)) 27 ranges)
+      1) dev) 34 reg) 2) 2) 2) 9)) rstr))
+
 ;; Build a nested DTB with exact node depth d (root is depth 1).
 (def- build-depth-dtb ((d i64)) -> str
   (build-dtb (strbuf-to-str (pzeros (strbuf-new 16) 16))
@@ -926,14 +937,8 @@
                                (fdt/make-fdtrange 1152921504606781440 65536)))
                           "reg: N-H2 61-bit wrap in fdt-translate-addr rejected")))))))
          ;; Overlapping ranges child windows rejected (N-H3 / O-M2)
-         (ov-dtb (build-dtb z16
-                   (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
-                         0 (u32be-str 1)) 15 (u32be-str 1))
-                       1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1))
-                       27 (u32s-be (vec 0 1048576 65536 0 2097152 65536)))
-                     1) "d") 34 (u32s-be (vec 4096 16))) 2) 2) 2) 9)) rstr))
+         (ov-dtb (bus-dev-dtb z16 rstr 256 1 1 "soc" 1 1
+                   (u32s-be (vec 0 1048576 65536 0 2097152 65536)) "d" (u32s-be (vec 4096 16))))
          (s8 (match (fdt/fdt-parse ov-dtb)
                ((res/Err e) (chk s7 nil (cat "reg: ov-dtb parse: " e)))
                ((res/Ok tr)
@@ -943,15 +948,9 @@
                    (chk s7 (err-with-token-p (fdt/fdt-node-reg-translated tr nd))
                         "reg: overlapping ranges child windows rejected"))))))
          ;; 3-cell PCI bus with I/O (0x01000000) and MMIO (0x02000000) ranges (O-M2 / N-M5)
-         (pci-dtb (build-dtb z16
-                    (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                      (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                        (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 320) 1) "")
-                          0 (u32be-str 2)) 15 (u32be-str 2))
-                        1) "pcie") 0 (u32be-str 3)) 15 (u32be-str 2))
-                        27 (u32s-be (vec 16777216 0 0 0 1056899072 0 65536
-                                         33554432 0 0 0 268435456 0 65536)))
-                      1) "nvme") 34 (u32s-be (vec 33554432 0 4096 0 4096))) 2) 2) 2) 9)) rstr))
+         (pci-dtb (bus-dev-dtb z16 rstr 320 2 2 "pcie" 3 2
+                    (u32s-be (vec 16777216 0 0 0 1056899072 0 65536 33554432 0 0 0 268435456 0 65536))
+                    "nvme" (u32s-be (vec 33554432 0 4096 0 4096))))
          (s9 (match (fdt/fdt-parse pci-dtb)
                ((res/Err e) (chk s8 nil (cat "reg: pci-dtb parse: " e)))
                ((res/Ok tr)
@@ -1203,13 +1202,7 @@
   (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
          (rstr (cat (cstr "#address-cells") (cstr "#size-cells") (cstr "ranges") (cstr "reg")))
          ;; P1: root ac=2,sc=2; /pcie ac=3,sc=2 empty ranges; /pcie/dev PCI IO reg -> rejected
-         (p1-dtb (build-dtb z16
-                   (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
-                         0 (u32be-str 2)) 15 (u32be-str 2))
-                       1) "pcie") 0 (u32be-str 3)) 15 (u32be-str 2)) 27 "")
-                     1) "dev") 34 (u32s-be (vec 16777216 0 4096 0 16))) 2) 2) 2) 9)) rstr))
+         (p1-dtb (bus-dev-dtb z16 rstr 256 2 2 "pcie" 3 2 "" "dev" (u32s-be (vec 16777216 0 4096 0 16))))
          (s1 (match (fdt/fdt-parse p1-dtb)
                ((res/Err e) (chk st nil (cat "r2-p1 parse: " e)))
                ((res/Ok tr)
@@ -1218,13 +1211,7 @@
                                (err-with-token-p (fdt/fdt-translate-pci-addr tr nd 1 (fdt/make-fdtrange 4096 16))))
                        "r2-O-M1 P1: empty ranges on 3-cell PCI under 2-cell root rejected")))))
          ;; P2: root ac=1,sc=1; /bus ac=2,sc=1 empty ranges; /bus/dev reg=<1 0 0x1000> -> rejected
-         (p2-dtb (build-dtb z16
-                   (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
-                         0 (u32be-str 1)) 15 (u32be-str 1))
-                       1) "bus") 0 (u32be-str 2)) 15 (u32be-str 1)) 27 "")
-                     1) "dev") 34 (u32s-be (vec 1 0 4096))) 2) 2) 2) 9)) rstr))
+         (p2-dtb (bus-dev-dtb z16 rstr 256 1 1 "bus" 2 1 "" "dev" (u32s-be (vec 1 0 4096))))
          (s2 (match (fdt/fdt-parse p2-dtb)
                ((res/Err e) (chk s1 nil (cat "r2-p2 parse: " e)))
                ((res/Ok tr)
@@ -1271,22 +1258,9 @@
                      (chk s3 (and (fx= (len rs) 2) (fx= (car (at rs 0)) 1) (fx= (car (at rs 1)) 0))
                           "r2-O-L1 P5: fdt-node-reg-tagged preserves distinct phys.hi")))))))
          ;; N-L1 & O-L3: adjacent ranges boundary for zero-size range & zero-length ranges entry rejected
-         (adj-dtb (build-dtb z16
-                    (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                      (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                        (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
-                          0 (u32be-str 1)) 15 (u32be-str 1))
-                        1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1))
-                        27 (u32s-be (vec 0 268435456 4096 4096 536870912 4096)))
-                      1) "d") 34 (u32s-be (vec 0 16))) 2) 2) 2) 9)) rstr))
-         (zlen-dtb (build-dtb z16
-                     (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                       (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                         (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
-                           0 (u32be-str 1)) 15 (u32be-str 1))
-                         1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1))
-                         27 (u32s-be (vec 0 268435456 0)))
-                       1) "d") 34 (u32s-be (vec 0 0))) 2) 2) 2) 9)) rstr))
+         (adj-dtb (bus-dev-dtb z16 rstr 256 1 1 "soc" 1 1
+                    (u32s-be (vec 0 268435456 4096 4096 536870912 4096)) "d" (u32s-be (vec 0 16))))
+         (zlen-dtb (bus-dev-dtb z16 rstr 256 1 1 "soc" 1 1 (u32s-be (vec 0 268435456 0)) "d" (u32s-be (vec 0 0))))
          (s5 (match (fdt/fdt-parse adj-dtb)
                ((res/Err e) (chk s4 nil (cat "r2-nl1 parse: " e)))
                ((res/Ok tr)
@@ -1358,14 +1332,8 @@
   (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
          (rstr (cat (cstr "#address-cells") (cstr "#size-cells") (cstr "ranges") (cstr "reg")))
          ;; 1-cell parent bus ranges overflow past 2^32 (0xFFFF0000 + 0x20000)
-         (ov32-dtb (build-dtb z16
-                     (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                       (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                         (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "")
-                           0 (u32be-str 1)) 15 (u32be-str 1))
-                         1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1))
-                         27 (u32s-be (vec 0 4294901760 131072)))
-                       1) "d") 34 (u32s-be (vec 4096 4096))) 2) 2) 2) 9)) rstr))
+         (ov32-dtb (bus-dev-dtb z16 rstr 256 1 1 "soc" 1 1
+                     (u32s-be (vec 0 4294901760 131072)) "d" (u32s-be (vec 4096 4096))))
          ;; 3-cell root with non-zero phys.hi on direct child reg
          (hi3-dtb (build-dtb z16
                     (strbuf-to-str (pu32be (pu32be (pu32be
@@ -1533,22 +1501,13 @@
                     (cstr "device_type") (cstr "status")))
          ;; Offsets: 0:#ac 15:#sc 27:ranges 34:reg 38:device_type 50:status
          ;; r02: 1-cell child wrap (0xFFFF0000 + 0x20000) under 2-cell root -> rejected
-         (r02-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 2)) 15 (u32be-str 2))
-                      1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1)) 27 (u32s-be (vec 4294901760 0 268435456 131072)))
-                    1) "d") 34 (u32s-be (vec 4294905856 4096))) 2) 2) 2) 9)) rstr))
+         (r02-dtb (bus-dev-dtb z16 rstr 256 2 2 "soc" 1 1
+                    (u32s-be (vec 4294901760 0 268435456 131072)) "d" (u32s-be (vec 4294905856 4096))))
          ;; r03 / r16: exact 2^32 end on 1-cell child and 1-cell parent -> accepted
-         (r03-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 1)) 15 (u32be-str 1))
-                      1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1)) 27 (u32s-be (vec 4026531840 4026531840 268435456)))
-                    1) "d") 34 (u32s-be (vec 4294963200 4096))) 2) 2) 2) 9)) rstr))
-         (r16-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 1)) 15 (u32be-str 1))
-                      1) "soc") 0 (u32be-str 1)) 15 (u32be-str 1)) 27 (u32s-be (vec 0 4294901760 65536)))
-                    1) "d") 34 (u32s-be (vec 61440 4096))) 2) 2) 2) 9)) rstr))
+         (r03-dtb (bus-dev-dtb z16 rstr 256 1 1 "soc" 1 1
+                    (u32s-be (vec 4026531840 4026531840 268435456)) "d" (u32s-be (vec 4294963200 4096))))
+         (r16-dtb (bus-dev-dtb z16 rstr 256 1 1 "soc" 1 1
+                    (u32s-be (vec 0 4294901760 65536)) "d" (u32s-be (vec 61440 4096))))
          ;; r05 / r06 (MED-1): 1-cell root direct reg and /memory crossing 2^32 -> rejected
          (r05-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
                     (pfdt-prop (pfdt-name (pu32be
@@ -1559,16 +1518,9 @@
                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 192) 1) "") 0 (u32be-str 1)) 15 (u32be-str 1))
                       1) "memory@c0000000") 38 (cstr "memory")) 34 (u32s-be (vec 3221225472 2147483648))) 2) 2) 9)) rstr))
          ;; r08 / r10 (LOW-1): 3-cell root via nested identity bus or ranges bus -> rejected
-         (r08-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 3)) 15 (u32be-str 2))
-                      1) "bus") 0 (u32be-str 3)) 15 (u32be-str 2)) 27 "")
-                    1) "dev") 34 (u32s-be (vec 33554432 0 4096 0 4096))) 2) 2) 2) 9)) rstr))
-         (r10-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                    (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                      (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 3)) 15 (u32be-str 1))
-                      1) "bus") 0 (u32be-str 1)) 15 (u32be-str 1)) 27 (u32s-be (vec 0 1 0 0 65536)))
-                    1) "dev") 34 (u32s-be (vec 4096 256))) 2) 2) 2) 9)) rstr))
+         (r08-dtb (bus-dev-dtb z16 rstr 256 3 2 "bus" 3 2 "" "dev" (u32s-be (vec 33554432 0 4096 0 4096))))
+         (r10-dtb (bus-dev-dtb z16 rstr 256 3 1 "bus" 1 1
+                    (u32s-be (vec 0 1 0 0 65536)) "dev" (u32s-be (vec 4096 256))))
          ;; n03: /memory with status="reserved" skipped
          (n03-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
                     (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
@@ -1720,11 +1672,7 @@
          (ap-max (fdt/fdt-check-apertures (vec (fdt/make-fdtrange 4096 4096)
                                                (fdt/make-fdtrange 6144 1152921504606846975)) aps))
          ;; Bus with #address-cells=0 and non-empty ranges under 2-cell root -> rejected.
-         (zbus-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
-                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
-                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 2)) 15 (u32be-str 1))
-                       1) "bus") 0 (u32be-str 0)) 15 (u32be-str 1)) 27 (u32s-be (vec 0 268435456 4096)))
-                     1) "dev") 34 (u32be-str 256)) 2) 2) 2) 9)) rstr))
+         (zbus-dtb (bus-dev-dtb z16 rstr 256 2 1 "bus" 0 1 (u32s-be (vec 0 268435456 4096)) "dev" (u32be-str 256)))
          ;; Root with #address-cells=0 -> rejected.
          (zroot-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
                       (pfdt-prop (pfdt-name (pu32be
