@@ -536,6 +536,7 @@
          (code (cat "#define ALIEN_ML_HAVE_W2G_LEAVES 1\n"
                     "#define ALIEN_ML_HAVE_W3D_LEAVES 1\n"
                     "#define ALIEN_ML_HAVE_W4A_LEAVES 1\n"
+                    "#define ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES 1\n"
                     "#define ALIEN_ML_HAVE_W2H_LEAVES 1\n"
                     "#include \"" hdr "\"\nint dummy(void) { return 0; }\n"))
          (_w (write-file src code))

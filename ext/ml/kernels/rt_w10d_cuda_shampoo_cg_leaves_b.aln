@@ -1,0 +1,205 @@
+;;; ext/ml/kernels/rt_w10d_cuda_shampoo_cg_leaves_b.aln -- Wave 10D freestanding Typed Alien-S leaves
+;;; for ext/ml/rt_cuda_cg_patch.h (prefix w10d_cgp_*).
+;;;
+;;; Ports genuinely new pure-integer host planning, validation, site recording,
+;;; site compaction, buffer survival counting, and wrap-checked non-kernel retargeting
+;;; WITHOUT duplicating any Wave 4A extent/segtree/overlap leaves (all 16 w4a_cgp_* stay live):
+;;;   - w10d_cgp_check_addr_site     : Matched address delta/limit/overflow validator
+;;;   - w10d_cgp_validate_params     : Kernel parameter offset/size layout validator
+;;;   - w10d_cgp_record_site         : Bounds-checked matched-site record writer (kernel and mem nodes)
+;;;   - w10d_cgp_compact_sites       : In-place surviving site compaction
+;;;   - w10d_cgp_finalize_buf_counts : Surviving buffer site counting and zero-site pruning
+;;;   - w10d_cgp_retarget_nonkernel  : Atomic preflighted u64-wrap-safe MEMCPY/MEMSET retargeter
+;;;
+;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --verify-ir --visibility hidden (0 FP/SIMD).
+
+;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_cg_patch.h.
+(def xa-w10d-cgp-layout-src ()
+  '(
+    ;; RtCgpInterval (24 B).
+    (struct-layout W10dCgpInterval
+      (lo u64) (last u64) (idx u32) (pad u32))
+
+    ;; RtCgpSite (24 B).
+    (struct-layout W10dCgpSite
+      (node u32) (where u32) (buf u32) (pad u32) (delta u64))
+
+    ;; RtCgpBufDesc (32 B).
+    (struct-layout W10dCgpBufDesc
+      (base u64) (span u64) (limit u64) (cand u8) (p0 u8) (p1 u16) (p2 u32))))
+
+;; Private integer helpers.
+(def xa-w10d-cgp-priv-src ()
+  '(
+    ;; Sign-extends low 32 bits of v to signed i64.
+    (def- w10d_cgp_sext32 ((v i64)) -> i64
+      (return (sar (shl v 32) 32)))
+
+    ;; Validates power-of-two P in [1, 2^29].
+    (def- w10d_cgp_pow2_ok ((P i64)) -> i64
+      (if (or (<= P 0) (> P 536870912) (!= (bit-and P (- P 1)) 0)) (return 0))
+      (return 1))))
+
+;; Address-site validation, parameter validation, and site recording exports.
+(def xa-w10d-cgp-scan-src ()
+  '(
+    ;; Validates matched address (base, extent) against desc[b] and ok[b] (nbuf = len(ok)).
+    ;; Writes delta into out_delta[0..8). Returns 1 (add site), 2 (kill buf b), 0 (skip), -1 (invalid counts/ABI).
+    (def w10d_cgp_check_addr_site ((desc (slice u8)) (ok (slice u8)) (base i64) (extent i64)
+                                   (b i64) (n_iv i64) (P i64) (out_delta (slice u8 mut))) -> i64
+      (if (or (slice-null? ok) (slice-null? desc) (slice-null? out_delta) (< (len out_delta) 8)) (return -1))
+      (let ((nbuf i64 (len ok)))
+        (if (or (<= nbuf 0) (> nbuf 536870912) (< (len desc) (* nbuf 32))
+                (<= n_iv 0) (> n_iv 536870912)
+                (= (call-leaf w10d_cgp_pow2_ok P) 0) (> n_iv P))
+          (return -1))
+        (if (= b -1) (return 0))
+        (if (or (< b -1) (>= b nbuf)) (return -1))
+        (if (= (at ok b) 0) (return 0))
+        (let* ((doff i64 (* b 32))
+               (dbase i64 (field-get W10dCgpBufDesc base desc doff))
+               (lim i64 (field-get W10dCgpBufDesc limit desc doff)))
+          (if (u< base dbase) (return 2))
+          (let ((delta i64 (- base dbase)))
+            (if (or (u> extent (- -1 delta)) (u> (+ delta extent) lim) (u>= delta lim))
+              (return 2))
+            (put-u64! out_delta 0 delta)
+            (return 1)))))
+
+    ;; Validates all n kernel parameter (off[i], sz[i]) pairs (0 <= n < 1024, max 32768 B); writes blob size.
+    ;; Returns 1 (valid), 0 (invalid param layout), -1 (invalid negative/null ABI args).
+    (def w10d_cgp_validate_params ((off (slice u8)) (sz (slice u8)) (n i64) (out_blob (slice u8 mut))) -> i64
+      (if (or (< n 0) (slice-null? out_blob) (< (len out_blob) 8)) (return -1))
+      (if (>= n 1024) (return 0))
+      (if (= n 0) (progn (put-u64! out_blob 0 0) (return 1)))
+      (let ((need i64 (shl n 3)))
+        (if (or (slice-null? off) (< (len off) need) (slice-null? sz) (< (len sz) need)) (return -1))
+        (let ((blob i64 0) (i i64 0))
+          (while (< i n)
+            (let ((oi i64 (load-u64 off (shl i 3))) (si i64 (load-u64 sz (shl i 3))))
+              (if (or (= si 0) (u> oi 32768) (u> si (- 32768 oi))) (return 0))
+              (let ((end_o i64 (+ oi si)))
+                (if (u> end_o blob) (set! blob end_o))))
+            (set! i (+ i 1)))
+          (put-u64! out_blob 0 blob)
+          (return 1))))
+
+    ;; Writes one matched site record at index ns (kernel-parameter and MEMCPY/MEMSET matches alike).
+    ;; Returns 1 (recorded), 0 (sites[] full), -1 (invalid metadata/ABI). b was matched by w4a_cgp_match
+    ;; and classified by w10d_cgp_check_addr_site.
+    (def w10d_cgp_record_site ((sites (slice u8 mut)) (ns i64) (node_idx i64) (where i64)
+                               (b i64) (delta i64)) -> i64
+      (if (or (< ns 0) (> ns 536870912)
+              (< node_idx 0) (> node_idx 4294967295)
+              (< where 0) (> where 4294967295)
+              (< b 0) (> b 536870911))
+        (return -1))
+      (let ((soff i64 (* ns 24)))
+        (if (or (slice-null? sites) (< (len sites) (+ soff 24))) (return 0))
+        (field-put! W10dCgpSite node sites soff node_idx)
+        (field-put! W10dCgpSite where sites soff where)
+        (field-put! W10dCgpSite buf sites soff b)
+        (field-put! W10dCgpSite pad sites soff 0)
+        (field-put! W10dCgpSite delta sites soff delta)
+        (return 1)))))
+
+;; Site compaction, surviving buffer counting, and atomic preflighted non-kernel retargeting exports.
+(def xa-w10d-cgp-post-src ()
+  '(
+    ;; Compacts sites[first..n_sites) in place keeping only entries whose buf has ok[buf] != 0.
+    (def w10d_cgp_compact_sites ((sites (slice u8 mut)) (ok (slice u8)) (first i64) (n_sites i64)) -> i64
+      (if (or (< first 0) (< n_sites first) (> n_sites 536870912)
+              (slice-null? ok) (<= (len ok) 0) (> (len ok) 536870912))
+        (return -1))
+      (if (= first n_sites) (return first))
+      (if (or (slice-null? sites) (< (len sites) (* n_sites 24))) (return -1))
+      (let ((nbuf i64 (len ok)) (w i64 first) (s i64 first))
+        (while (< s n_sites)
+          (let* ((soff i64 (* s 24))
+                 (b i64 (call-leaf w10d_cgp_sext32 (field-get W10dCgpSite buf sites soff))))
+            (if (and (>= b 0) (< b nbuf) (!= (at ok b) 0))
+              (progn
+                (if (!= w s)
+                  (let ((woff i64 (* w 24)))
+                    (put-u64! sites woff (load-u64 sites soff))
+                    (put-u64! sites (+ woff 8) (load-u64 sites (+ soff 8)))
+                    (put-u64! sites (+ woff 16) (load-u64 sites (+ soff 16)))))
+                (set! w (+ w 1)))))
+          (set! s (+ s 1)))
+        (return w)))
+
+    ;; Counts sites per buffer, clears ok[b] for buffers with count[b] == 0, and returns alive buffer count.
+    ;; Returns >= 0 on success, -1 on invalid/negative counts or short slices.
+    (def w10d_cgp_finalize_buf_counts ((sites (slice u8)) (ok (slice u8 mut)) (count (slice u8 mut))
+                                       (nbuf i64) (n_sites i64)) -> i64
+      (if (or (<= nbuf 0) (> nbuf 268435456) (< n_sites 0) (> n_sites 536870912)
+              (slice-null? ok) (< (len ok) nbuf)
+              (slice-null? count) (< (len count) (shl nbuf 2)))
+        (return -1))
+      (if (and (> n_sites 0) (or (slice-null? sites) (< (len sites) (* n_sites 24)))) (return -1))
+      (let ((b i64 0))
+        (while (< b nbuf)
+          (put-u32! count (shl b 2) 0)
+          (set! b (+ b 1))))
+      (let ((s i64 0))
+        (while (< s n_sites)
+          (let ((bi i64 (call-leaf w10d_cgp_sext32 (field-get W10dCgpSite buf sites (* s 24)))))
+            (if (and (>= bi 0) (< bi nbuf))
+              (let ((co i64 (shl bi 2)))
+                (put-u32! count co (+ (load-u32 count co) 1)))))
+          (set! s (+ s 1))))
+      (let ((alive i64 0) (b i64 0))
+        (while (< b nbuf)
+          (if (= (load-u32 count (shl b 2)) 0)
+            (put! ok b 0)
+            (if (!= (at ok b) 0) (set! alive (+ alive 1))))
+          (set! b (+ b 1)))
+        (return alive)))
+
+    ;; Atomic wrap-checked retargeting of MEMCPY/MEMSET sites directly in nodes[] (stride 344 B).
+    ;; Preflights EVERY site (both kernel and non-kernel) for node bounds, node type, non-null kernel blob
+    ;; (at offset 88), and target + delta u64 wraparound BEFORE mutating any node!
+    ;; Returns 1 if any KERNEL site exists, 0 if all non-kernel done, -1 on bounds/type/wraparound error.
+    (def w10d_cgp_retarget_nonkernel ((sites (slice u8)) (nodes (slice u8 mut))
+                                      (first i64) (cnt i64) (target i64) (nn i64)) -> i64
+      (if (or (< first 0) (< cnt 0) (< nn 0) (> nn 268435456)
+              (> first 536870912) (> cnt (- 536870912 first)))
+        (return -1))
+      (if (= cnt 0) (return 0))
+      (let ((end_s i64 (+ first cnt)))
+        (if (or (slice-null? sites) (< (len sites) (* end_s 24))
+                (slice-null? nodes) (< (len nodes) (* nn 344)))
+          (return -1))
+        (let ((chk i64 first))
+          (while (< chk end_s)
+            (let* ((soff i64 (* chk 24))
+                   (ni i64 (call-leaf w10d_cgp_sext32 (field-get W10dCgpSite node sites soff)))
+                   (wh i64 (field-get W10dCgpSite where sites soff))
+                   (delta i64 (field-get W10dCgpSite delta sites soff)))
+              (if (or (< ni 0) (>= ni nn) (u> target (- -1 delta))) (return -1))
+              (let* ((noff i64 (* ni 344))
+                     (nt i64 (call-leaf w10d_cgp_sext32 (load-u32 nodes (+ noff 8)))))
+                (if (or (< nt 0) (> nt 2)
+                        (and (= nt 0) (= (load-u64 nodes (+ noff 88)) 0))
+                        (and (= nt 1) (> wh 1))
+                        (and (= nt 2) (!= wh 0)))
+                  (return -1))))
+            (set! chk (+ chk 1))))
+        (let ((has_k i64 0) (s i64 first))
+          (while (< s end_s)
+            (let* ((soff i64 (* s 24))
+                   (ni i64 (call-leaf w10d_cgp_sext32 (field-get W10dCgpSite node sites soff)))
+                   (wh i64 (field-get W10dCgpSite where sites soff))
+                   (delta i64 (field-get W10dCgpSite delta sites soff))
+                   (v i64 (+ target delta))
+                   (noff i64 (* ni 344))
+                   (nt i64 (call-leaf w10d_cgp_sext32 (load-u32 nodes (+ noff 8)))))
+              (if (= nt 0)
+                (set! has_k 1)
+                (progn
+                  (if (= nt 1)
+                    (put-u64! nodes (+ noff (if (= wh 0) 152 240)) v)
+                    (put-u64! nodes (+ noff 304) v))
+                  (put! nodes (+ noff 12) 1))))
+            (set! s (+ s 1)))
+          (return has_k))))))

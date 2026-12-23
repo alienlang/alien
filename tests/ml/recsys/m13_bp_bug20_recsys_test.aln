@@ -27,14 +27,15 @@
     (if (not (null g)) g (sh/which "cc"))))
 
 ;; Compiles and runs a C11 probe with GCC -Wall -Wextra -Werror and verifies marker on stdout.
-(def- run-c-probe! ((tmp str) (cc str) (tag str) (src-text str) (extra-libs (list str)) (marker str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-c-probe! ((tmp str) (cc str) (tag str) (src-text str) (selector str) (extra-libs (list str)) (marker str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join tmp (cat tag ".c")))
          (bin (sh/path-join tmp (cat tag "_bin")))
          (_w (write-file src src-text))
-         (w2f (rb/w2-leaf-flags "." tmp))
+         (leaves (rb/emit-ptx-overlays-into "." tmp selector))
+         (_ok (check (cat "build " selector " leaves: " (str (cdr leaves))) (eq (car leaves) 'ok)))
          (argv (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
                              "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." "-Iext/ml" src)
-                       (append w2f (append (list "-o" bin) extra-libs))))
+                       (append (cdr leaves) (append (list "-o" bin) extra-libs))))
          (comp (sh/exec-cmd argv "")))
     (check (cat tag " compile failed: " (at comp 2)) (fx= (at comp 0) 0))
     (let ((run (sh/exec-cmd (list bin) "")))
@@ -57,7 +58,7 @@
                   "    printf(\"GATE1_RT_COMMON_OK\\n\");\n"
                   "    return 0;\n"
                   "}\n")))
-    (run-c-probe! tmp cc "g1_rt_common" src (list "-pthread" "-lm") "GATE1_RT_COMMON_OK")
+    (run-c-probe! tmp cc "g1_rt_common" src "w2" (list "-pthread" "-lm") "GATE1_RT_COMMON_OK")
     (print "[PASS] Gate 1: ext/ml/rt_common.h compiles cleanly under GCC -Wall -Wextra -Werror")
     t))
 
@@ -167,10 +168,9 @@
 
 ;; Gates 2-4: verifies SMP_MAX_H, rt_bulk_shm_append_output guards, and rt_cublaslt_try_dispatch capture failure.
 (def- gates234-runtime! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((w4r (rb/emit-ptx-overlays-into "." tmp "w4-batch1"))
-         (_w4 (check (cat "build W4 Batch 1 leaves: " (str (cdr w4r))) (eq (car w4r) 'ok))))
-    (run-c-probe! tmp cc "g234_runtime" (runtime-gates-c-src)
-                  (append (cdr w4r) (list "-pthread" "-ldl" "-lm")) "GATES_2_3_4_OK")
+  (progn
+    (run-c-probe! tmp cc "g234_runtime" (runtime-gates-c-src) "w2+w4"
+                  (list "-pthread" "-ldl" "-lm") "GATES_2_3_4_OK")
     (print "[PASS] Gate 2: SMP_MAX_H == INT32_MAX - 255 exact rep-penalty history bound")
     (print "[PASS] Gate 3: rt_bulk_shm_append_output clamps n > cap and guards malformed replies")
     (print "[PASS] Gate 4: rt_cublaslt_try_dispatch marks CUDA Graph capture failed on SiLU failure")
