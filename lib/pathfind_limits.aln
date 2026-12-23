@@ -569,11 +569,18 @@
 
   ;; ---------------------------------------------------------------------------
   ;; O(1) Strict-No-Corner-Cut JPS+ 8-Direction Jump Table Builder (3 Linear DP Passes)
-  ;; Layout: jpsp[(p << 3) + d] for d = 0:N, 1:S, 2:W, 3:E, 4:NW, 5:NE, 6:SW, 7:SE.
+  ;; Layout: 4 packed i16-pair i32 words per cell at (p << 2) + (d >> 1), d = 0:N, 1:S, 2:W, 3:E, 4:NW, 5:NE, 6:SW, 7:SE.
   ;; Positive = exact steps to primary/straight jump point; negative = -walkable steps before wall; 0 = blocked at step 1.
   ;; ---------------------------------------------------------------------------
 
-  ;; Pass 1: top-to-bottom sweep filling N (d=0), W (d=2), and E (d=3) jump distances.
+  ;; Packs signed lo16 and hi16 (each in [-32768, 32767]) into one signed i32 without overflowing i32 range.
+  (defmacro pack-i16-pair (lo hi) `(fxor (fxshl ,hi 16) (fxand ,lo 65535)))
+  ;; Unpacks low signed i16 from packed i32 word.
+  (defmacro unpack-lo16 (w) `(fx- (fxxor (fxand ,w 65535) 32768) 32768))
+  ;; Unpacks high signed i16 from packed i32 word via arithmetic shift.
+  (defmacro unpack-hi16 (w) `(fxshr ,w 16))
+
+  ;; Pass 1: top-to-bottom sweep filling packed N (slot 0 lo), W (slot 1 lo), and E (slot 1 hi) (4*pn i32s).
   (def- jpsp-pass-nwe ((pad u8-vec) (w i64) (h i64) (s i64) (y i64) (x i64) (rev bool) (out !i32-vec)) -> !i32-vec
     (cond
       ((fx> y h) out)
@@ -583,18 +590,19 @@
        (let ((p (fx+ (fx* y s) x)))
          (if (not (fx= (u8-vec-ref pad p) 0))
            (jpsp-pass-nwe pad w h s y (fx+ x 1) nil out)
-           (let* ((o (fxshl p 3))
+           (let* ((o (fxshl p 2))
                   (vn (if (not (fx= (u8-vec-ref pad (fx- p s)) 0)) 0
                         (let ((q (fx- p s)))
                           (if (or (and (not (fx= (u8-vec-ref pad (fx- p 1)) 0)) (fx= (u8-vec-ref pad (fx- q 1)) 0))
                                   (and (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)) (fx= (u8-vec-ref pad (fx+ q 1)) 0)))
-                            1 (let ((d (i32-vec-ref out (fxshl q 3)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))))
+                            1 (let ((d (unpack-lo16 (i32-vec-ref out (fxshl q 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))))
                   (vw (if (not (fx= (u8-vec-ref pad (fx- p 1)) 0)) 0
                         (let ((q (fx- p 1)))
                           (if (or (and (not (fx= (u8-vec-ref pad (fx- p s)) 0)) (fx= (u8-vec-ref pad (fx- q s)) 0))
                                   (and (not (fx= (u8-vec-ref pad (fx+ p s)) 0)) (fx= (u8-vec-ref pad (fx+ q s)) 0)))
-                            1 (let ((d (i32-vec-ref out (fx+ (fxshl q 3) 2)))) (if (fx> d 0) (fx+ d 1) (fx- d 1))))))))
-             (jpsp-pass-nwe pad w h s y (fx+ x 1) nil (i32-vec-set (i32-vec-set out o vn) (fx+ o 2) vw))))))
+                            1 (let ((d (unpack-lo16 (i32-vec-ref out (fx+ (fxshl q 2) 1))))) (if (fx> d 0) (fx+ d 1) (fx- d 1))))))))
+             (jpsp-pass-nwe pad w h s y (fx+ x 1) nil
+               (i32-vec-set (i32-vec-set out o (fxand vn 65535)) (fx+ o 1) (fxand vw 65535)))))))
       (t
        (let ((p (fx+ (fx* y s) x)))
          (if (or (not (fx= (u8-vec-ref pad p) 0)) (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)))
@@ -602,10 +610,12 @@
            (let* ((q (fx+ p 1))
                   (ve (if (or (and (not (fx= (u8-vec-ref pad (fx- p s)) 0)) (fx= (u8-vec-ref pad (fx- q s)) 0))
                               (and (not (fx= (u8-vec-ref pad (fx+ p s)) 0)) (fx= (u8-vec-ref pad (fx+ q s)) 0)))
-                        1 (let ((d (i32-vec-ref out (fx+ (fxshl q 3) 3)))) (if (fx> d 0) (fx+ d 1) (fx- d 1))))))
-             (jpsp-pass-nwe pad w h s y (fx- x 1) t (i32-vec-set out (fx+ (fxshl p 3) 3) ve))))))))
+                        1 (let ((d (unpack-hi16 (i32-vec-ref out (fx+ (fxshl q 2) 1))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                  (o1 (fx+ (fxshl p 2) 1))
+                  (lo (i32-vec-ref out o1)))
+             (jpsp-pass-nwe pad w h s y (fx- x 1) t (i32-vec-set out o1 (pack-i16-pair lo ve)))))))))
 
-  ;; Pass 2: bottom-to-top sweep filling S (d=1), SW (d=6), and SE (d=7) jump distances.
+  ;; Pass 2: bottom-to-top sweep filling S (slot 0 hi), SW (slot 3 lo), and SE (slot 3 hi).
   (def- jpsp-pass-s-dn ((pad u8-vec) (w i64) (s i64) (y i64) (x i64) (out !i32-vec)) -> !i32-vec
     (cond
       ((fx< y 1) out)
@@ -614,26 +624,29 @@
        (let ((p (fx+ (fx* y s) x)))
          (if (not (fx= (u8-vec-ref pad p) 0))
            (jpsp-pass-s-dn pad w s y (fx+ x 1) out)
-           (let* ((o (fxshl p 3)) (sok (fx= (u8-vec-ref pad (fx+ p s)) 0))
+           (let* ((o (fxshl p 2)) (sok (fx= (u8-vec-ref pad (fx+ p s)) 0))
                   (vs (if (not sok) 0
                         (let ((q (fx+ p s)))
                           (if (or (and (not (fx= (u8-vec-ref pad (fx- p 1)) 0)) (fx= (u8-vec-ref pad (fx- q 1)) 0))
                                   (and (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)) (fx= (u8-vec-ref pad (fx+ q 1)) 0)))
-                            1 (let ((d (i32-vec-ref out (fx+ (fxshl q 3) 1)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))))
+                            1 (let ((d (unpack-hi16 (i32-vec-ref out (fxshl q 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))))
                   (vsw (if (and sok (fx= (u8-vec-ref pad (fx- p 1)) 0) (fx= (u8-vec-ref pad (fx- (fx+ p s) 1)) 0))
-                         (let ((qo (fxshl (fx- (fx+ p s) 1) 3)))
-                           (if (or (fx> (i32-vec-ref out (fx+ qo 2)) 0) (fx> (i32-vec-ref out (fx+ qo 1)) 0))
-                             1 (let ((d (i32-vec-ref out (fx+ qo 6)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                         (let ((qo (fxshl (fx- (fx+ p s) 1) 2)))
+                           (if (or (fx> (unpack-lo16 (i32-vec-ref out (fx+ qo 1))) 0)
+                                   (fx> (unpack-hi16 (i32-vec-ref out qo)) 0))
+                             1 (let ((d (unpack-lo16 (i32-vec-ref out (fx+ qo 3))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
                          0))
                   (vse (if (and sok (fx= (u8-vec-ref pad (fx+ p 1)) 0) (fx= (u8-vec-ref pad (fx+ (fx+ p s) 1)) 0))
-                         (let ((qo (fxshl (fx+ (fx+ p s) 1) 3)))
-                           (if (or (fx> (i32-vec-ref out (fx+ qo 3)) 0) (fx> (i32-vec-ref out (fx+ qo 1)) 0))
-                             1 (let ((d (i32-vec-ref out (fx+ qo 7)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
-                         0)))
+                         (let ((qo (fxshl (fx+ (fx+ p s) 1) 2)))
+                           (if (or (fx> (unpack-hi16 (i32-vec-ref out (fx+ qo 1))) 0)
+                                   (fx> (unpack-hi16 (i32-vec-ref out qo)) 0))
+                             1 (let ((d (unpack-hi16 (i32-vec-ref out (fx+ qo 3))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                         0))
+                  (old0 (i32-vec-ref out o)))
              (jpsp-pass-s-dn pad w s y (fx+ x 1)
-               (i32-vec-set (i32-vec-set (i32-vec-set out (fx+ o 1) vs) (fx+ o 6) vsw) (fx+ o 7) vse))))))))
+               (i32-vec-set (i32-vec-set out o (pack-i16-pair old0 vs)) (fx+ o 3) (pack-i16-pair vsw vse)))))))))
 
-  ;; Pass 3: top-to-bottom sweep filling NW (d=4) and NE (d=5) jump distances.
+  ;; Pass 3: top-to-bottom sweep filling NW (slot 2 lo) and NE (slot 2 hi) in one packed i32 store.
   (def- jpsp-pass-diag-up ((pad u8-vec) (w i64) (h i64) (s i64) (y i64) (x i64) (out !i32-vec)) -> !i32-vec
     (cond
       ((fx> y h) out)
@@ -642,24 +655,26 @@
        (let ((p (fx+ (fx* y s) x)))
          (if (or (not (fx= (u8-vec-ref pad p) 0)) (not (fx= (u8-vec-ref pad (fx- p s)) 0)))
            (jpsp-pass-diag-up pad w h s y (fx+ x 1) out)
-           (let* ((o (fxshl p 3))
+           (let* ((o (fxshl p 2))
                   (vnw (if (and (fx= (u8-vec-ref pad (fx- p 1)) 0) (fx= (u8-vec-ref pad (fx- (fx- p s) 1)) 0))
-                         (let ((qo (fxshl (fx- (fx- p s) 1) 3)))
-                           (if (or (fx> (i32-vec-ref out (fx+ qo 2)) 0) (fx> (i32-vec-ref out qo) 0))
-                             1 (let ((d (i32-vec-ref out (fx+ qo 4)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                         (let ((qo (fxshl (fx- (fx- p s) 1) 2)))
+                           (if (or (fx> (unpack-lo16 (i32-vec-ref out (fx+ qo 1))) 0)
+                                   (fx> (unpack-lo16 (i32-vec-ref out qo)) 0))
+                             1 (let ((d (unpack-lo16 (i32-vec-ref out (fx+ qo 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
                          0))
                   (vne (if (and (fx= (u8-vec-ref pad (fx+ p 1)) 0) (fx= (u8-vec-ref pad (fx+ (fx- p s) 1)) 0))
-                         (let ((qo (fxshl (fx+ (fx- p s) 1) 3)))
-                           (if (or (fx> (i32-vec-ref out (fx+ qo 3)) 0) (fx> (i32-vec-ref out qo) 0))
-                             1 (let ((d (i32-vec-ref out (fx+ qo 5)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                         (let ((qo (fxshl (fx+ (fx- p s) 1) 2)))
+                           (if (or (fx> (unpack-hi16 (i32-vec-ref out (fx+ qo 1))) 0)
+                                   (fx> (unpack-lo16 (i32-vec-ref out qo)) 0))
+                             1 (let ((d (unpack-hi16 (i32-vec-ref out (fx+ qo 2))))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
                          0)))
              (jpsp-pass-diag-up pad w h s y (fx+ x 1)
-               (i32-vec-set (i32-vec-set out (fx+ o 4) vnw) (fx+ o 5) vne))))))))
+               (i32-vec-set out (fx+ o 2) (pack-i16-pair vnw vne)))))))))
 
-  ;; Builds flat 8-direction strict JPS+ jump table (8*pn i32s), or empty i32-vec if grid exceeds 33M-int cap.
+  ;; Builds 16B/cell packed i16-pair strict JPS+ jump table (4*pn i32s = 4.2MB for 512x512), or empty if grid > 32766.
   (def build-jps-plus ((pad u8-vec) (w i64) (h i64) (s i64)) -> i32-vec
-    (let ((tot (fxshl (len pad) 3)))
-      (if (fx> tot 33554432) (i32-vec-make 0 0)
+    (let ((tot (fxshl (len pad) 2)))
+      (if (or (fx> w 32766) (fx> h 32766) (fx> tot 33554432)) (i32-vec-make 0 0)
         (jpsp-pass-diag-up pad w h s 1 1
           (jpsp-pass-s-dn pad w s h 1
             (jpsp-pass-nwe pad w h s 1 1 nil (i32-vec-make tot 0)))))))
@@ -845,7 +860,7 @@
              ((lm2 !i32-vec) (store-lm-col d2 lm1 (fx+ (fxshl k 1) 1) 0 n)))
         (build-alt-loop foff ftw roff rtw n (fx+ k 1) nxt-lm d2 m1 lm2))))
 
-  ;; Builds cache-packed 4-landmark ALT distance table (8*n + 1 i32s: [df0,db0,...,df3,db3] per node, lm[8*n]=1 iff all reachable).
+  ;; Builds 32B-packed 4-landmark ALT table (8*n + 1 i32s: [df0,db0,...,df3,db3]/node, lm[8*n]=1 iff all reachable).
   (def build-alt-landmarks ((foff &i32-vec) (ftw &i32-vec) (roff &i32-vec) (rtw &i32-vec)
                             (n i64) (m i64)) -> i32-vec
     (let* ((p0 (fx+ n 274))
@@ -858,22 +873,20 @@
            ((lm0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ (fxshl n 3) 1) 536870911) (fxshl n 3) 1)))
       (build-alt-loop foff ftw roff rtw n 0 l0 b2 mind lm0)))
 
-  ;; Unrolled branchless 4-landmark ALT potential for connected graphs (1 32B cache line, zero INF/reach checks).
+  ;; Low-register-pressure sequential 4-landmark ALT potential (32B/node, <=4 live GPRs, zero spills).
   (def alt-pot-fast ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64)) -> i64
-    (let* ((f0 (i32-vec-ref lm o)) (b0 (i32-vec-ref lm (fx+ o 1)))
-           (f1 (i32-vec-ref lm (fx+ o 2))) (b1 (i32-vec-ref lm (fx+ o 3)))
-           (f2 (i32-vec-ref lm (fx+ o 4))) (b2 (i32-vec-ref lm (fx+ o 5)))
-           (f3 (i32-vec-ref lm (fx+ o 6))) (b3 (i32-vec-ref lm (fx+ o 7)))
-           (t0 (i64-max (fx- (i32-vec-ref ws q0) f0) (fx- b0 (i32-vec-ref ws (fx+ q0 1)))))
-           (s0 (i64-max (fx- f0 (i32-vec-ref ws (fx+ q0 2))) (fx- (i32-vec-ref ws (fx+ q0 3)) b0)))
-           (t1 (i64-max (fx- (i32-vec-ref ws (fx+ q0 4)) f1) (fx- b1 (i32-vec-ref ws (fx+ q0 5)))))
-           (s1 (i64-max (fx- f1 (i32-vec-ref ws (fx+ q0 6))) (fx- (i32-vec-ref ws (fx+ q0 7)) b1)))
-           (t2 (i64-max (fx- (i32-vec-ref ws (fx+ q0 8)) f2) (fx- b2 (i32-vec-ref ws (fx+ q0 9)))))
-           (s2 (i64-max (fx- f2 (i32-vec-ref ws (fx+ q0 10))) (fx- (i32-vec-ref ws (fx+ q0 11)) b2)))
-           (t3 (i64-max (fx- (i32-vec-ref ws (fx+ q0 12)) f3) (fx- b3 (i32-vec-ref ws (fx+ q0 13)))))
-           (s3 (i64-max (fx- f3 (i32-vec-ref ws (fx+ q0 14))) (fx- (i32-vec-ref ws (fx+ q0 15)) b3)))
-           (pt (i64-max 0 (i64-max (i64-max t0 t1) (i64-max t2 t3))))
-           (ps (i64-max 0 (i64-max (i64-max s0 s1) (i64-max s2 s3)))))
+    (let* ((f (i32-vec-ref lm o)) (b (i32-vec-ref lm (fx+ o 1)))
+           (pt (i64-max 0 (i64-max (fx- (i32-vec-ref ws q0) f) (fx- b (i32-vec-ref ws (fx+ q0 1))))))
+           (ps (i64-max 0 (i64-max (fx- f (i32-vec-ref ws (fx+ q0 2))) (fx- (i32-vec-ref ws (fx+ q0 3)) b))))
+           (f (i32-vec-ref lm (fx+ o 2))) (b (i32-vec-ref lm (fx+ o 3)))
+           (pt (i64-max pt (i64-max (fx- (i32-vec-ref ws (fx+ q0 4)) f) (fx- b (i32-vec-ref ws (fx+ q0 5))))))
+           (ps (i64-max ps (i64-max (fx- f (i32-vec-ref ws (fx+ q0 6))) (fx- (i32-vec-ref ws (fx+ q0 7)) b))))
+           (f (i32-vec-ref lm (fx+ o 4))) (b (i32-vec-ref lm (fx+ o 5)))
+           (pt (i64-max pt (i64-max (fx- (i32-vec-ref ws (fx+ q0 8)) f) (fx- b (i32-vec-ref ws (fx+ q0 9))))))
+           (ps (i64-max ps (i64-max (fx- f (i32-vec-ref ws (fx+ q0 10))) (fx- (i32-vec-ref ws (fx+ q0 11)) b))))
+           (f (i32-vec-ref lm (fx+ o 6))) (b (i32-vec-ref lm (fx+ o 7)))
+           (pt (i64-max pt (i64-max (fx- (i32-vec-ref ws (fx+ q0 12)) f) (fx- b (i32-vec-ref ws (fx+ q0 13))))))
+           (ps (i64-max ps (i64-max (fx- f (i32-vec-ref ws (fx+ q0 14))) (fx- (i32-vec-ref ws (fx+ q0 15)) b)))))
       (fxshr (fx- pt ps) 1)))
 
   ;; Fallback 4-landmark ALT potential for disconnected directed graphs; returns -1073741824 when v is provably pruned.
