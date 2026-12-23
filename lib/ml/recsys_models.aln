@@ -85,9 +85,6 @@
     (temperature f64)
     (normalize-p bool))
 
-  ;; Internal tuple (score . (label . orig-index)) used for stable metric sorting.
-  (type MetricItem (pair f64 (pair f64 i64)))
-
   ;; ---------------------------------------------------------------------------
   ;; Shared internal helpers
   ;; ---------------------------------------------------------------------------
@@ -817,87 +814,101 @@
   (def- pure-buf-f64 ((pv any) (i i64)) -> f64
     (pure-elem-f64 (kern/pure-buf-ref pv i)))
 
-  ;; Self-tail-recursive size-K min-heap top-K selector over row [row-off, row-off + n) of pv.
-  ;; Keeps the worst of the K best entries at root 0; modes: 0=seed, 1=heapify, 2=scan, 3=extract.
-  (def- topk-row-loop ((pv any) (row-off i64) (n i64) (k i64)
-                       (hv !f64-vec) (hi !i64-vec)
-                       (mode i64) (idx i64) (hsz i64) (si i64)) -> (pair f64-vec i64-vec)
+  ;; Resumes the active top-K phase (0=heapify, 1=scan, 2=extract) after topk-sift-down settles.
+  (def- topk-sift-done ((hs !f64-vec) (hi !i64-vec) (hsz i64) (phase i64) (idx i64) (ctx vec)) -> (pair (list f64) (list i64))
     (cond
-      ((fx>= si 0)
-       (let ((l (fx+ (fxshl si 1) 1)))
-         (if (fx>= l hsz)
-           (topk-row-loop pv row-off n k hv hi mode idx hsz -1)
-           (let* ((r (fx+ l 1))
-                  (v0 (f64-vec-ref hv si))
-                  (i0 (i64-vec-ref hi si))
-                  (vl (f64-vec-ref hv l))
-                  (il (i64-vec-ref hi l))
-                  (w1 (if (topk-better-p v0 i0 vl il) l si))
-                  (vw1 (if (fx= w1 l) vl v0))
-                  (iw1 (if (fx= w1 l) il i0))
-                  (w2 (if (and (fx< r hsz) (topk-better-p vw1 iw1 (f64-vec-ref hv r) (i64-vec-ref hi r))) r w1)))
-             (if (fx= w2 si)
-               (topk-row-loop pv row-off n k hv hi mode idx hsz -1)
-               (let* ((vw2 (f64-vec-ref hv w2))
-                      (iw2 (i64-vec-ref hi w2))
-                      ((hv1 !f64-vec) (f64-vec-set (f64-vec-set hv si vw2) w2 v0))
-                      ((hi1 !i64-vec) (i64-vec-set (i64-vec-set hi si iw2) w2 i0)))
-                 (topk-row-loop pv row-off n k hv1 hi1 mode idx hsz w2)))))))
-      ((fx= mode 0)
-       (if (fx< idx k)
-         (let* ((v (pure-buf-f64 pv (fx+ row-off idx)))
-                ((hv1 !f64-vec) (f64-vec-set hv idx v))
-                ((hi1 !i64-vec) (i64-vec-set hi idx idx)))
-           (topk-row-loop pv row-off n k hv1 hi1 0 (fx+ idx 1) k -1))
-         (topk-row-loop pv row-off n k hv hi 1 (fx- (fxshr k 1) 1) k -1)))
-      ((fx= mode 1)
-       (if (fx>= idx 0)
-         (topk-row-loop pv row-off n k hv hi 1 (fx- idx 1) k idx)
-         (topk-row-loop pv row-off n k hv hi 2 k k -1)))
-      ((fx= mode 2)
-       (if (fx< idx n)
-         (let ((vj (pure-buf-f64 pv (fx+ row-off idx)))
-               (r0 (f64-vec-ref hv 0)))
-           (cond
-             ((and (f64= vj vj) (f64= r0 r0) (not (f64> vj r0)))
-              (topk-row-loop pv row-off n k hv hi 2 (fx+ idx 1) k -1))
-             ((topk-better-p vj idx r0 (i64-vec-ref hi 0))
-              (let (((hv1 !f64-vec) (f64-vec-set hv 0 vj))
-                    ((hi1 !i64-vec) (i64-vec-set hi 0 idx)))
-                (topk-row-loop pv row-off n k hv1 hi1 2 (fx+ idx 1) k 0)))
-             (t (topk-row-loop pv row-off n k hv hi 2 (fx+ idx 1) k -1))))
-         (topk-row-loop pv row-off n k hv hi 3 (fx- k 1) k -1)))
-      (t
-       (if (fx> idx 0)
-         (let* ((v0 (f64-vec-ref hv 0))
-                (i0 (i64-vec-ref hi 0))
-                (ve (f64-vec-ref hv idx))
-                (ie (i64-vec-ref hi idx))
-                ((hv1 !f64-vec) (f64-vec-set (f64-vec-set hv 0 ve) idx v0))
-                ((hi1 !i64-vec) (i64-vec-set (i64-vec-set hi 0 ie) idx i0)))
-           (topk-row-loop pv row-off n k hv1 hi1 3 (fx- idx 1) idx 0))
-         (cons hv hi)))))
+      ((fx= phase 0) (topk-heapify-loop hs hi (fx- idx 1) hsz ctx))
+      ((fx= phase 1)
+       (topk-scan-loop (at ctx 0) (at ctx 1) (at ctx 3) hsz (fx+ idx 1) (f64-vec-ref hs 0) (i64-vec-ref hi 0) hs hi ctx))
+      (t (topk-extract-loop hs hi (fx- idx 1) ctx))))
 
-  ;; Prepends k elements from a row's selected score/index vectors onto reversed row-major accumulators.
-  (def- topk-append-row ((hv f64-vec) (hi i64-vec) (i i64) (k i64)
+  ;; Sifts node si down in a reusable length-K min-heap (hs, hi) with worst of K best at index 0.
+  ;; @opt-hot
+  (def- topk-sift-down ((hs !f64-vec) (hi !i64-vec) (si i64) (hsz i64)
+                        (phase i64) (idx i64) (ctx vec)) -> (pair (list f64) (list i64))
+    (let ((l (fx+ (fxshl si 1) 1)))
+      (if (fx>= l hsz)
+        (topk-sift-done hs hi hsz phase idx ctx)
+        (let* ((r (fx+ l 1))
+               (v0 (f64-vec-ref hs si)) (i0 (i64-vec-ref hi si))
+               (vl (f64-vec-ref hs l)) (il (i64-vec-ref hi l))
+               (w1 (if (topk-better-p v0 i0 vl il) l si))
+               (vw1 (if (fx= w1 l) vl v0)) (iw1 (if (fx= w1 l) il i0))
+               (w2 (if (and (fx< r hsz) (topk-better-p vw1 iw1 (f64-vec-ref hs r) (i64-vec-ref hi r))) r w1)))
+          (if (fx= w2 si)
+            (topk-sift-done hs hi hsz phase idx ctx)
+            (let ((vw2 (f64-vec-ref hs w2)) (iw2 (i64-vec-ref hi w2)))
+              (topk-sift-down (f64-vec-set (f64-vec-set hs si vw2) w2 v0)
+                              (i64-vec-set (i64-vec-set hi si iw2) w2 i0)
+                              w2 hsz phase idx ctx)))))))
+
+  ;; Writes one score into affine heap vector hs without pvec-ref PWF interference.
+  (def- topk-put-score ((hs !f64-vec) (idx i64) (v f64)) -> !f64-vec
+    (if (fx< idx 0) (topk-put-score hs idx v) (f64-vec-set hs idx v)))
+
+  ;; Seeds heap index slots [idx, k) with initial column indices 0..k-1.
+  (def- topk-seed-idx ((k i64) (idx i64) (hi !i64-vec)) -> !i64-vec
+    (if (fx>= idx k) hi (topk-seed-idx k (fx+ idx 1) (i64-vec-set hi idx idx))))
+
+  ;; Seeds length-K score buffer hs directly from pv[row-off .. row-off + k) with zero O(N) copy.
+  (def- topk-seed-loop ((pv any) (row-off i64) (k i64) (idx i64)
+                        (hs !f64-vec) (hi !i64-vec) (ctx vec)) -> (pair (list f64) (list i64))
+    (if (fx>= idx k)
+      (topk-heapify-loop hs hi (fx- (fxshr k 1) 1) k ctx)
+      (let ((v (pure-buf-f64 pv (fx+ row-off idx))))
+        (topk-seed-loop pv row-off k (fx+ idx 1) (topk-put-score hs idx v) hi ctx))))
+
+  ;; Bottom-up Floyd heapify over internal nodes [idx..0], transitioning to direct scan on completion.
+  ;; @opt-hot
+  (def- topk-heapify-loop ((hs !f64-vec) (hi !i64-vec) (idx i64) (k i64) (ctx vec)) -> (pair (list f64) (list i64))
+    (if (fx< idx 0)
+      (topk-scan-loop (at ctx 0) (at ctx 1) (at ctx 3) k k (f64-vec-ref hs 0) (i64-vec-ref hi 0) hs hi ctx)
+      (topk-sift-down hs hi idx k 0 idx ctx)))
+
+  ;; Scans pv[row-off + k .. row-off + n) directly without copying N scores, keeping root (r0, i0) in scalars.
+  (def- topk-scan-loop ((pv any) (row-off i64) (n i64) (k i64) (idx i64) (r0 f64) (i0 i64)
+                        (hs !f64-vec) (hi !i64-vec) (ctx vec)) -> (pair (list f64) (list i64))
+    (if (fx>= idx n)
+      (topk-extract-loop hs hi (fx- k 1) ctx)
+      (let ((vj (pure-buf-f64 pv (fx+ row-off idx))))
+        (cond
+          ((and (f64= vj vj) (f64= r0 r0) (not (f64> vj r0)))
+           (topk-scan-loop pv row-off n k (fx+ idx 1) r0 i0 hs hi ctx))
+          ((topk-better-p vj idx r0 i0)
+           (topk-sift-down (topk-put-score hs 0 vj) (i64-vec-set hi 0 idx) 0 k 1 idx ctx))
+          (t (topk-scan-loop pv row-off n k (fx+ idx 1) r0 i0 hs hi ctx))))))
+
+  ;; Extracts sorted descending top-K entries in place via heapsort pop, then advances to the next query row.
+  ;; @opt-hot
+  (def- topk-extract-loop ((hs !f64-vec) (hi !i64-vec) (idx i64) (ctx vec)) -> (pair (list f64) (list i64))
+    (if (fx<= idx 0)
+      (let ((acc (topk-append-row hs hi 0 (at ctx 4) (at ctx 5) (at ctx 6))))
+        (topk-rows-loop (at ctx 0) (fx+ (at ctx 2) 1) (at ctx 7) (at ctx 3) (at ctx 4) hs hi (car acc) (cdr acc)))
+      (let ((v0 (f64-vec-ref hs 0)) (i0 (i64-vec-ref hi 0))
+            (ve (f64-vec-ref hs idx)) (ie (i64-vec-ref hi idx)))
+        (topk-sift-down (f64-vec-set (f64-vec-set hs 0 ve) idx v0)
+                        (i64-vec-set (i64-vec-set hi 0 ie) idx i0)
+                        0 idx 2 idx ctx))))
+
+  ;; Prepends k elements from borrowed length-K heap buffers (hs, hi) onto reversed row-major accumulators.
+  (def- topk-append-row ((hs &f64-vec) (hi &i64-vec) (i i64) (k i64)
                          (rev-s (list f64)) (rev-i (list i64))) -> (pair (list f64) (list i64))
     (if (fx>= i k)
       (cons rev-s rev-i)
-      (topk-append-row hv hi (fx+ i 1) k (cons (f64-vec-ref hv i) rev-s) (cons (i64-vec-ref hi i) rev-i))))
+      (topk-append-row hs hi (fx+ i 1) k (cons (f64-vec-ref hs i) rev-s) (cons (i64-vec-ref hi i) rev-i))))
 
-  ;; Runs O(N + K log K) min-heap top-K selection across all Q score rows.
-  (def- topk-rows-loop ((pv any) (qi i64) (q i64) (n i64) (k i64)
+  ;; Runs O(N log K) worst-case (O(N + K log K) random-order expected) min-heap top-K selection across Q rows
+  ;; reusing two length-K scratch vectors (hs, hi) with zero O(N) score copies.
+  (def- topk-rows-loop ((pv any) (qi i64) (q i64) (n i64) (k i64) (hs !f64-vec) (hi !i64-vec)
                         (rev-s (list f64)) (rev-i (list i64))) -> (pair (list f64) (list i64))
     (if (fx>= qi q)
       (cons (reverse rev-s) (reverse rev-i))
-      (let* (((hv0 !f64-vec) (f64-vec-make k 0.0))
-             ((hi0 !i64-vec) (i64-vec-make k 0))
-             (sel (topk-row-loop pv (fx* qi n) n k hv0 hi0 0 0 k -1))
-             (acc (topk-append-row (car sel) (cdr sel) 0 k rev-s rev-i)))
-        (topk-rows-loop pv (fx+ qi 1) q n k (car acc) (cdr acc)))))
+      (let* ((row-off (fx* qi n))
+             (ctx (vec pv row-off qi n k rev-s rev-i q)))
+        (topk-seed-loop pv row-off k 0 hs (topk-seed-idx k 0 hi) ctx))))
 
   ;; Computes exact top-K dot-product retrieval returning (top-scores . top-indices) of shape [Q, min(k, N)].
-  ;; Uses an O(Q * (N + K log K)) size-K min-heap on pure tensors and preserves lazy DAG ops for symbolic/rt/AD.
+  ;; Uses an O(Q * N log K) worst-case (O(Q * (N + K log K)) random-order expected) size-K min-heap on pure tensors.
   (def topk-dot-retrieve ((query-embs ten/Tensor) (corpus-embs ten/Tensor)
                           (k i64)) -> (pair ten/Tensor ten/Tensor)
     (let* ((qsh (ten/tensor-shape query-embs))
@@ -926,7 +937,9 @@
                                scores0
                                (ten/ml-eval-pure (ten/t-contiguous scores0))))
                      (pv (car (cdr (ten/tensor-storage scores))))
-                     (res (topk-rows-loop pv 0 q n k-eff nil nil))
+                     ((hs0 !f64-vec) (f64-vec-make k-eff 0.0))
+                     ((hi0 !i64-vec) (i64-vec-make k-eff 0))
+                     (res (topk-rows-loop pv 0 q n k-eff hs0 hi0 nil nil))
                      (out-sh (list q k-eff))
                      (top-idx (ten/tensor-from-i64-list out-sh (cdr res)))
                      (top-scores
@@ -962,42 +975,34 @@
         (error (cat who ": NaN values are not allowed"))
         x)))
 
-  ;; Converts an f64-vec, f32-vec, vec, or list of numbers into an f64-vec with NaN validation.
+  ;; Converts an f64-vec, f32-vec, vec, or list of numbers into an f64-vec with NaN validation (zero list alloc for vecs).
   (def- seq-to-f64-vec ((who str) (xs any)) -> f64-vec
     (cond
       ((f64-vecp xs) (validate-f64-vec who xs 0 (f64-vec-len xs)))
       ((null xs) (f64-vec-from-list '()))
       ((pairp xs) (f64-vec-from-list (validate-list-f64 who xs '())))
-      ((f32-vecp xs) (f64-vec-from-list (f32-vec-to-list-checked who xs (fx- (f32-vec-len xs) 1) '())))
-      ((vecp xs) (f64-vec-from-list (vec-to-list-checked who xs (fx- (len xs) 1) '())))
+      ((f32-vecp xs) (let ((n (f32-vec-len xs))) (f32-vec-to-f64-checked who xs 0 n (f64-vec-make n 0.0))))
+      ((vecp xs) (let ((n (len xs))) (vec-to-f64-checked who xs (fx- n 1) (f64-vec-make n 0.0))))
       (t (error (cat who ": expected list or f64-vec")))))
 
   ;; Verifies that no lane of an f64-vec is NaN.
   (def- validate-f64-vec ((who str) (v f64-vec) (i i64) (n i64)) -> f64-vec
-    (cond
-      ((fx>= i n) v)
-      ((num/f64-nan-p (f64-vec-ref v i))
-       (error (cat who ": NaN values are not allowed")))
-      (t (validate-f64-vec who v (fx+ i 1) n))))
+    (cond ((fx>= i n) v) ((num/f64-nan-p (f64-vec-ref v i)) (error (cat who ": NaN values are not allowed"))) (t (validate-f64-vec who v (fx+ i 1) n))))
 
   ;; Converts and validates a list of numbers into a list of non-NaN f64 values.
   (def- validate-list-f64 ((who str) (xs any) (acc (list f64))) -> (list f64)
-    (cond
-      ((null xs) (reverse acc))
-      ((pairp xs) (validate-list-f64 who (cdr xs) (cons (metric-elem-f64 who (car xs)) acc)))
-      (t (error (cat who ": expected proper list")))))
+    (cond ((null xs) (reverse acc)) ((pairp xs) (validate-list-f64 who (cdr xs) (cons (metric-elem-f64 who (car xs)) acc))) (t (error (cat who ": expected proper list")))))
 
-  ;; Copies lanes of an f32-vec into a validated list of non-NaN f64 values.
-  (def- f32-vec-to-list-checked ((who str) (v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (f32-vec-to-list-checked who v (fx- i 1) (cons (metric-elem-f64 who (f32-vec-ref v i)) acc))))
+  ;; Copies lanes of an f32-vec directly into an affine f64-vec with NaN rejection (zero list allocation).
+  (def- f32-vec-to-f64-checked ((who str) (v f32-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((x (f32-vec-ref v i)))
+        (if (num/f64-nan-p x) (error (cat who ": NaN values are not allowed"))
+          (f32-vec-to-f64-checked who v (fx+ i 1) n (f64-vec-set out i x))))))
 
-  ;; Copies elements of a generic vec into a validated list of non-NaN f64 values.
-  (def- vec-to-list-checked ((who str) (v any) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0)
-      acc
-      (vec-to-list-checked who v (fx- i 1) (cons (metric-elem-f64 who (at v i)) acc))))
+  ;; Copies elements of a generic vec directly into an affine f64-vec right-to-left (preserving parent error precedence).
+  (def- vec-to-f64-checked ((who str) (v any) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx< i 0) out (vec-to-f64-checked who v (fx- i 1) (f64-vec-set out i (metric-elem-f64 who (at v i))))))
 
   ;; Binds names (a-vec b-vec n) to validated f64-vecs of xs and ys, raising who's what-named length
   ;; mismatch error before trying the given cond clauses.
@@ -1013,87 +1018,94 @@
             (recsys-model-error ,(cat who ": " what " must have equal length")))
            ,@clauses))))
 
-  ;; Builds a list of MetricItem (score . (label . idx)) from equal-length f64-vecs.
-  (def- build-metric-items ((sv f64-vec) (lv f64-vec) (i i64) (acc (list MetricItem))) -> (list MetricItem)
-    (if (fx< i 0)
-      acc
-      (let ((item (cons (f64-vec-ref sv i) (cons (f64-vec-ref lv i) i))))
-        (build-metric-items sv lv (fx- i 1) (cons item acc)))))
+  ;; Fills affine i64-vec out[i..n) with identity indices 0..n-1.
+  ;; @opt-hot
+  (def- iota-i64-vec ((out !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) out (iota-i64-vec (i64-vec-set out i i) (fx+ i 1) n)))
 
-  ;; Compares two MetricItems canonically by score, breaking ties by ascending label/relevance then index.
-  (def- metric-item-le ((a MetricItem) (b MetricItem) (desc-p bool)) -> bool
-    (let* ((sa (car a))
-           (sb (car b))
-           (la (car (cdr a)))
-           (lb (car (cdr b)))
-           (ia (cdr (cdr a)))
-           (ib (cdr (cdr b))))
-      (if desc-p
-        (or (f64> sa sb)
-            (and (f64= sa sb) (or (f64< la lb) (and (f64= la lb) (fx<= ia ib)))))
-        (or (f64< sa sb)
-            (and (f64= sa sb) (or (f64< la lb) (and (f64= la lb) (fx<= ia ib))))))))
+  ;; Canonical total-order comparison on index pair (ia, ib): score (desc or asc), then ascending label, then index.
+  (def- metric-idx-le ((sv f64-vec) (lv f64-vec) (ia i64) (ib i64) (desc-p bool)) -> bool
+    (let ((sa (f64-vec-ref sv ia))
+          (sb (f64-vec-ref sv ib)))
+      (cond
+        ((not (f64= sa sb)) (if desc-p (f64> sa sb) (f64< sa sb)))
+        (t
+         (let ((la (f64-vec-ref lv ia))
+               (lb (f64-vec-ref lv ib)))
+           (or (f64< la lb) (and (f64= la lb) (fx<= ia ib))))))))
 
-  ;; Tail-recursively splits a MetricItem list into two balanced halves.
-  (def- split-items ((xs (list MetricItem)) (a (list MetricItem))
-                     (b (list MetricItem))) -> (pair (list MetricItem) (list MetricItem))
+  ;; Merges sorted index runs src[i..m) and src[j..r) into dst[k..r) without heap allocation.
+  ;; @opt-hot
+  (def- metric-merge-run ((sv f64-vec) (lv f64-vec) (desc-p bool) (src &i64-vec) (dst !i64-vec)
+                          (m i64) (r i64) (i i64) (j i64) (k i64)) -> !i64-vec
     (cond
-      ((null xs) (cons a b))
-      ((null (cdr xs)) (cons (cons (car xs) a) b))
-      (t (split-items (cdr (cdr xs)) (cons (car xs) a) (cons (car (cdr xs)) b)))))
-
-  ;; Prepends reversed acc onto tail in O(len(acc)).
-  (def- rev-append-items ((acc (list MetricItem)) (tail (list MetricItem))) -> (list MetricItem)
-    (if (null acc) tail (rev-append-items (cdr acc) (cons (car acc) tail))))
-
-  ;; Tail-recursively merges two sorted MetricItem lists preserving stability.
-  (def- merge-items ((a (list MetricItem)) (b (list MetricItem)) (desc-p bool)
-                     (acc (list MetricItem))) -> (list MetricItem)
-    (cond
-      ((null a) (rev-append-items acc b))
-      ((null b) (rev-append-items acc a))
-      ((metric-item-le (car a) (car b) desc-p)
-       (merge-items (cdr a) b desc-p (cons (car a) acc)))
+      ((fx>= k r) dst)
+      ((fx>= i m)
+       (metric-merge-run sv lv desc-p src (i64-vec-set dst k (i64-vec-ref src j)) m r i (fx+ j 1) (fx+ k 1)))
+      ((fx>= j r)
+       (metric-merge-run sv lv desc-p src (i64-vec-set dst k (i64-vec-ref src i)) m r (fx+ i 1) j (fx+ k 1)))
       (t
-       (merge-items a (cdr b) desc-p (cons (car b) acc)))))
+       (let ((ia (i64-vec-ref src i))
+             (ib (i64-vec-ref src j)))
+         (if (metric-idx-le sv lv ia ib desc-p)
+           (metric-merge-run sv lv desc-p src (i64-vec-set dst k ia) m r (fx+ i 1) j (fx+ k 1))
+           (metric-merge-run sv lv desc-p src (i64-vec-set dst k ib) m r i (fx+ j 1) (fx+ k 1)))))))
 
-  ;; Stable O(N log N) merge sort over MetricItem lists.
-  (def- sort-metric-items ((xs (list MetricItem)) (desc-p bool)) -> (list MetricItem)
-    (if (or (null xs) (null (cdr xs)))
-      xs
-      (let* ((sp (split-items xs '() '()))
-             (left (sort-metric-items (car sp) desc-p))
-             (right (sort-metric-items (cdr sp) desc-p)))
-        (merge-items left right desc-p '()))))
+  ;; Merges adjacent runs of length width across src[0..n) into dst[0..n).
+  (def- metric-merge-pass ((sv f64-vec) (lv f64-vec) (desc-p bool) (src &i64-vec) (dst !i64-vec)
+                           (n i64) (width i64) (l i64)) -> !i64-vec
+    (if (fx>= l n)
+      dst
+      (let* ((m0 (fx+ l width))
+             (m (if (fx< m0 n) m0 n))
+             (r0 (fx+ l (fxshl width 1)))
+             (r (if (fx< r0 n) r0 n)))
+        (metric-merge-pass sv lv desc-p src (metric-merge-run sv lv desc-p src dst m r l m l) n width r))))
+
+  ;; Ping-pong bottom-up merge sort over two flat i64-vecs (O(N log N) time, 2 flat buffers, zero cons cells).
+  (def- metric-sort-loop ((sv f64-vec) (lv f64-vec) (desc-p bool)
+                          (src !i64-vec) (dst !i64-vec) (n i64) (width i64)) -> i64-vec
+    (if (fx>= width n)
+      src
+      (let (((dst1 !i64-vec) (metric-merge-pass sv lv desc-p src dst n width 0)))
+        (metric-sort-loop sv lv desc-p dst1 src n (fxshl width 1)))))
+
+  ;; Returns an i64-vec of indices 0..n-1 sorted canonically by (score, asc label, asc idx).
+  (def- sort-metric-indices ((sv f64-vec) (lv f64-vec) (n i64) (desc-p bool)) -> i64-vec
+    (let* (((a0 !i64-vec) (iota-i64-vec (i64-vec-make n 0) 0 n))
+           ((b0 !i64-vec) (i64-vec-make n 0)))
+      (metric-sort-loop sv lv desc-p a0 b0 n 1)))
 
   ;; Counts items with label > 0.0 in an f64-vec.
+  ;; @opt-hot
   (def- count-positives ((lv f64-vec) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
       (count-positives lv (fx+ i 1) n (if (f64> (f64-vec-ref lv i) 0.0) (fx+ acc 1) acc))))
 
-  ;; Consumes one tie group sharing score target-s, returning (rest . (group-count . group-pos)).
-  (def- consume-tie-group ((xs (list MetricItem)) (target-s f64)
-                           (cnt i64) (pos i64)) -> (pair (list MetricItem) (pair i64 i64))
-    (if (or (null xs) (not (f64= (car (car xs)) target-s)))
-      (cons xs (cons cnt pos))
-      (let ((lbl (car (cdr (car xs)))))
-        (consume-tie-group (cdr xs) target-s (fx+ cnt 1)
-                           (if (f64> lbl 0.0) (fx+ pos 1) pos)))))
+  ;; Scans one tie group starting at pos in ord[0..n) with score == target-s, returning (values next-pos pos-count).
+  (def- scan-tie-pos ((sv f64-vec) (lv f64-vec) (ord i64-vec) (pos i64) (n i64)
+                      (target-s f64) (g-pos i64)) -> (values i64 i64)
+    (if (fx>= pos n)
+      (values pos g-pos)
+      (let ((idx (i64-vec-ref ord pos)))
+        (if (not (f64= (f64-vec-ref sv idx) target-s))
+          (values pos g-pos)
+          (scan-tie-pos sv lv ord (fx+ pos 1) n target-s
+                        (if (f64> (f64-vec-ref lv idx) 0.0) (fx+ g-pos 1) g-pos))))))
 
   ;; Accumulates tie-averaged 1-based positive ranks for Wilcoxon-Mann-Whitney ROC-AUC.
-  (def- roc-rank-sum-loop ((xs (list MetricItem)) (rank-start i64) (acc f64)) -> f64
-    (if (null xs)
+  ;; @opt-hot
+  (def- roc-rank-sum-loop ((sv f64-vec) (lv f64-vec) (ord i64-vec) (pos i64) (n i64) (acc f64)) -> f64
+    (if (fx>= pos n)
       acc
-      (let* ((s (car (car xs)))
-             (grp (consume-tie-group xs s 0 0))
-             (rest (car grp))
-             (g-cnt (car (cdr grp)))
-             (g-pos (cdr (cdr grp)))
-             (rank-end (fx- (fx+ rank-start g-cnt) 1))
-             (avg-rank (f64* 0.5 (f64 (fx+ rank-start rank-end))))
-             (next-acc (f64+ acc (f64* (f64 g-pos) avg-rank))))
-        (roc-rank-sum-loop rest (fx+ rank-end 1) next-acc))))
+      (let ((s (f64-vec-ref sv (i64-vec-ref ord pos))))
+        (bind ((nxt i64) (g-pos i64)) (scan-tie-pos sv lv ord pos n s 0)
+          (let* ((rank-start (fx+ pos 1))
+                 (rank-end nxt)
+                 (avg-rank (f64* 0.5 (f64 (fx+ rank-start rank-end))))
+                 (next-acc (f64+ acc (f64* (f64 g-pos) avg-rank))))
+            (roc-rank-sum-loop sv lv ord nxt n next-acc))))))
 
   ;; Computes exact tie-aware ROC-AUC, returning (ok . auc) or (err . 'single-class).
   (def roc-auc-checked ((scores any) (labels any)) -> (pair sym any)
@@ -1103,9 +1115,8 @@
                (n-neg (fx- n n-pos)))
           (if (or (fx= n-pos 0) (fx= n-neg 0))
             (cons 'err 'single-class)
-            (let* ((items (build-metric-items sv lv (fx- n 1) '()))
-                   (sorted (sort-metric-items items nil))
-                   (rank-sum (roc-rank-sum-loop sorted 1 0.0))
+            (let* ((ord (sort-metric-indices sv lv n nil))
+                   (rank-sum (roc-rank-sum-loop sv lv ord 0 n 0.0))
                    (fp (f64 n-pos))
                    (fn (f64 n-neg))
                    (u (f64- rank-sum (f64* 0.5 (f64* fp (f64+ fp 1.0))))))
@@ -1117,22 +1128,18 @@
       (if (eq (car res) 'ok) (cdr res) 0.5)))
 
   ;; Accumulates tie-grouped Average Precision sum_k (R_k - R_{k-1}) * P_k in descending score order.
-  (def- pr-auc-loop ((xs (list MetricItem)) (tp i64) (seen i64) (total-pos f64) (acc f64)) -> f64
-    (if (null xs)
+  ;; @opt-hot
+  (def- pr-auc-loop ((sv f64-vec) (lv f64-vec) (ord i64-vec) (pos i64) (n i64)
+                     (tp i64) (total-pos f64) (acc f64)) -> f64
+    (if (fx>= pos n)
       acc
-      (let* ((s (car (car xs)))
-             (grp (consume-tie-group xs s 0 0))
-             (rest (car grp))
-             (g-cnt (car (cdr grp)))
-             (g-pos (cdr (cdr grp)))
-             (tp1 (fx+ tp g-pos))
-             (seen1 (fx+ seen g-cnt))
-             (next-acc (if (fx> g-pos 0)
-                         (let* ((delta-r (f64/ (f64 g-pos) total-pos))
-                                (prec (f64/ (f64 tp1) (f64 seen1))))
-                           (f64+ acc (f64* delta-r prec)))
-                         acc)))
-        (pr-auc-loop rest tp1 seen1 total-pos next-acc))))
+      (let ((s (f64-vec-ref sv (i64-vec-ref ord pos))))
+        (bind ((nxt i64) (g-pos i64)) (scan-tie-pos sv lv ord pos n s 0)
+          (let* ((tp1 (fx+ tp g-pos))
+                 (next-acc (if (fx> g-pos 0)
+                             (f64+ acc (f64* (f64/ (f64 g-pos) total-pos) (f64/ (f64 tp1) (f64 nxt))))
+                             acc)))
+            (pr-auc-loop sv lv ord nxt n tp1 total-pos next-acc))))))
 
   ;; Computes exact tie-aware Average Precision (PR-AUC) matching sklearn.metrics.average_precision_score.
   (def pr-auc ((scores any) (labels any)) -> f64
@@ -1141,11 +1148,11 @@
         (let ((n-pos (count-positives lv 0 n 0)))
           (if (fx= n-pos 0)
             0.0
-            (let* ((items (build-metric-items sv lv (fx- n 1) '()))
-                   (sorted (sort-metric-items items t)))
-              (pr-auc-loop sorted 0 0 (f64 n-pos) 0.0)))))))
+            (let ((ord (sort-metric-indices sv lv n t)))
+              (pr-auc-loop sv lv ord 0 n 0 (f64 n-pos) 0.0)))))))
 
   ;; Accumulates per-bin sum_p and sum_y into affine f64-vecs for binned ECE.
+  ;; @opt-hot
   (def- ece-accum-loop ((pv f64-vec) (lv f64-vec) (i i64) (n i64) (num-bins i64)
                         (sum-p !f64-vec) (sum-y !f64-vec)) -> (pair f64-vec f64-vec)
     (if (fx>= i n)
@@ -1157,10 +1164,8 @@
                   ((fx< raw-b 0) 0)
                   ((fx>= raw-b num-bins) (fx- num-bins 1))
                   (t raw-b)))
-             (sp-new (f64+ (f64-vec-ref sum-p b) p))
-             (sy-new (f64+ (f64-vec-ref sum-y b) y))
-             ((sum-p1 !f64-vec) (put sum-p b sp-new))
-             ((sum-y1 !f64-vec) (put sum-y b sy-new)))
+             ((sum-p1 !f64-vec) (f64-vec-set sum-p b (f64+ (f64-vec-ref sum-p b) p)))
+             ((sum-y1 !f64-vec) (f64-vec-set sum-y b (f64+ (f64-vec-ref sum-y b) y))))
         (ece-accum-loop pv lv (fx+ i 1) n num-bins sum-p1 sum-y1))))
 
   ;; Sums |sum_y_b - sum_p_b| across bins 0 .. num-bins-1.
@@ -1218,29 +1223,30 @@
       acc
       (sum-inv-log2-discounts (fx+ r 1) r-end (f64+ acc (f64/ 1.0 (mp/log2 (f64 (fx+ r 1))))))))
 
-  ;; Consumes one score tie group, returning (rest . (group-count . sum-of-gains)).
-  (def- consume-tie-gain-group ((xs (list MetricItem)) (target-s f64) (max-rel f64)
-                                (cnt i64) (gain-sum f64)) -> (pair (list MetricItem) (pair i64 f64))
-    (if (or (null xs) (not (f64= (car (car xs)) target-s)))
-      (cons xs (cons cnt gain-sum))
-      (let ((rel (car (cdr (car xs)))))
-        (consume-tie-gain-group (cdr xs) target-s max-rel (fx+ cnt 1)
-                                (f64+ gain-sum (ndcg-gain rel max-rel))))))
+  ;; Scans one score tie group starting at pos in ord[0..n), returning (values next-pos sum-of-gains).
+  (def- scan-tie-gain ((sv f64-vec) (rv f64-vec) (ord i64-vec) (pos i64) (n i64)
+                       (target-s f64) (max-rel f64) (gain-sum f64)) -> (values i64 f64)
+    (if (fx>= pos n)
+      (values pos gain-sum)
+      (let ((idx (i64-vec-ref ord pos)))
+        (if (not (f64= (f64-vec-ref sv idx) target-s))
+          (values pos gain-sum)
+          (scan-tie-gain sv rv ord (fx+ pos 1) n target-s max-rel
+                         (f64+ gain-sum (ndcg-gain (f64-vec-ref rv idx) max-rel)))))))
 
   ;; Computes symmetric tie-averaged DCG@K over descending score tie groups (permutation-invariant).
-  (def- dcg-tie-loop ((xs (list MetricItem)) (rank i64) (k i64) (max-rel f64) (acc f64)) -> f64
-    (if (or (null xs) (fx> rank k))
-      acc
-      (let* ((s (car (car xs)))
-             (grp (consume-tie-gain-group xs s max-rel 0 0.0))
-             (rest (car grp))
-             (g-cnt (car (cdr grp)))
-             (g-gain (cdr (cdr grp)))
-             (mean-gain (f64/ g-gain (f64 g-cnt)))
-             (r-end0 (fx- (fx+ rank g-cnt) 1))
-             (r-end (if (fx> r-end0 k) k r-end0))
-             (disc-sum (sum-inv-log2-discounts rank r-end 0.0)))
-        (dcg-tie-loop rest (fx+ rank g-cnt) k max-rel (f64+ acc (f64* mean-gain disc-sum))))))
+  (def- dcg-tie-loop ((sv f64-vec) (rv f64-vec) (ord i64-vec) (pos i64) (n i64)
+                      (k i64) (max-rel f64) (acc f64)) -> f64
+    (let ((rank (fx+ pos 1)))
+      (if (or (fx>= pos n) (fx> rank k))
+        acc
+        (let ((s (f64-vec-ref sv (i64-vec-ref ord pos))))
+          (bind ((nxt i64) (g-gain f64)) (scan-tie-gain sv rv ord pos n s max-rel 0.0)
+            (let* ((g-cnt (fx- nxt pos))
+                   (mean-gain (f64/ g-gain (f64 g-cnt)))
+                   (r-end (if (fx> nxt k) k nxt))
+                   (disc-sum (sum-inv-log2-discounts rank r-end 0.0)))
+              (dcg-tie-loop sv rv ord nxt n k max-rel (f64+ acc (f64* mean-gain disc-sum)))))))))
 
   ;; Computes exact symmetric tie-averaged NDCG@K with overflow-safe exponential gain (permutation-invariant).
   (def ndcg-at-k ((scores any) (relevances any) (k i64)) -> f64
@@ -1249,12 +1255,12 @@
         (t
          (let* ((max-rel (check-nonneg-relevances rv 0 n 0.0))
                 (k-eff (if (fx> k n) n k))
-                (pred-items (sort-metric-items (build-metric-items sv rv (fx- n 1) '()) t))
-                (ideal-items (sort-metric-items (build-metric-items rv rv (fx- n 1) '()) t))
-                (idcg (dcg-tie-loop ideal-items 1 k-eff max-rel 0.0)))
+                (ideal-ord (sort-metric-indices rv rv n t))
+                (idcg (dcg-tie-loop rv rv ideal-ord 0 n k-eff max-rel 0.0)))
            (if (not (f64> idcg 0.0))
              0.0
-             (f64/ (dcg-tie-loop pred-items 1 k-eff max-rel 0.0) idcg))))))
+             (let ((pred-ord (sort-metric-indices sv rv n t)))
+               (f64/ (dcg-tie-loop sv rv pred-ord 0 n k-eff max-rel 0.0) idcg)))))))
 
   ;; Computes exact expected reciprocal rank for the first positive in a tie group of size m with p positives.
   (def- mrr-group-expected ((rank-start i64) (k i64) (m i64) (p i64)
@@ -1269,41 +1275,43 @@
           (mrr-group-expected rank-start k m p (fx+ t-idx 1) next-surv (f64+ acc contrib))))))
 
   ;; Computes exact expected MRR@K over descending score tie groups (permutation-invariant).
-  (def- mrr-tie-loop ((xs (list MetricItem)) (rank i64) (k i64)) -> f64
-    (if (or (null xs) (fx> rank k))
-      0.0
-      (let* ((s (car (car xs)))
-             (grp (consume-tie-group xs s 0 0))
-             (rest (car grp))
-             (g-cnt (car (cdr grp)))
-             (g-pos (cdr (cdr grp))))
-        (if (fx> g-pos 0)
-          (mrr-group-expected rank k g-cnt g-pos 0 1.0 0.0)
-          (mrr-tie-loop rest (fx+ rank g-cnt) k)))))
+  (def- mrr-tie-loop ((sv f64-vec) (lv f64-vec) (ord i64-vec) (pos i64) (n i64) (k i64)) -> f64
+    (let ((rank (fx+ pos 1)))
+      (if (or (fx>= pos n) (fx> rank k))
+        0.0
+        (let ((s (f64-vec-ref sv (i64-vec-ref ord pos))))
+          (bind ((nxt i64) (g-pos i64)) (scan-tie-pos sv lv ord pos n s 0)
+            (if (fx> g-pos 0)
+              (mrr-group-expected rank k (fx- nxt pos) g-pos 0 1.0 0.0)
+              (mrr-tie-loop sv lv ord nxt n k)))))))
+
+  ;; Single-pass O(N) scan returning expected top-1 hit probability p/m for the max-score tie group (k == 1 fast path).
+  (def- top1-tie-ratio ((sv f64-vec) (lv f64-vec) (i i64) (n i64) (best f64) (m i64) (p i64)) -> f64
+    (if (fx>= i n)
+      (if (fx> p 0) (f64/ (f64 p) (f64 m)) 0.0)
+      (let ((s (f64-vec-ref sv i)) (pos (if (f64> (f64-vec-ref lv i) 0.0) 1 0)))
+        (cond
+          ((f64> s best) (top1-tie-ratio sv lv (fx+ i 1) n s 1 pos))
+          ((f64= s best) (top1-tie-ratio sv lv (fx+ i 1) n best (fx+ m 1) (fx+ p pos)))
+          (t (top1-tie-ratio sv lv (fx+ i 1) n best m p))))))
 
   ;; Computes symmetric tie-averaged Mean Reciprocal Rank at K (MRR@K), invariant to input order on ties.
   (def mrr-at-k ((scores any) (labels any) (k i64)) -> f64
     (with-metric-vecs (sv lv n) "mrr-at-k" "scores and labels" scores labels
         ((or (fx= n 0) (fx<= k 0)) 0.0)
-        (t
-         (let* ((k-eff (if (fx> k n) n k))
-                (sorted (sort-metric-items (build-metric-items sv lv (fx- n 1) '()) t)))
-           (mrr-tie-loop sorted 1 k-eff)))))
+        ((fx= k 1) (top1-tie-ratio sv lv 1 n (f64-vec-ref sv 0) 1 (if (f64> (f64-vec-ref lv 0) 0.0) 1 0)))
+        (t (mrr-tie-loop sv lv (sort-metric-indices sv lv n t) 0 n (if (fx> k n) n k)))))
 
   ;; Accumulates expected positive hits within top k over descending score tie groups (permutation-invariant).
-  (def- hits-at-k-tie-loop ((xs (list MetricItem)) (rank i64) (k i64) (acc f64)) -> f64
-    (if (or (null xs) (fx> rank k))
-      acc
-      (let* ((s (car (car xs)))
-             (grp (consume-tie-group xs s 0 0))
-             (rest (car grp))
-             (g-cnt (car (cdr grp)))
-             (g-pos (cdr (cdr grp)))
-             (r-end0 (fx- (fx+ rank g-cnt) 1))
-             (r-end (if (fx> r-end0 k) k r-end0))
-             (slots (fx+ (fx- r-end rank) 1))
-             (exp-hits (f64* (f64 slots) (f64/ (f64 g-pos) (f64 g-cnt)))))
-        (hits-at-k-tie-loop rest (fx+ rank g-cnt) k (f64+ acc exp-hits)))))
+  (def- hits-at-k-tie-loop ((sv f64-vec) (lv f64-vec) (ord i64-vec) (pos i64) (n i64) (k i64) (acc f64)) -> f64
+    (let ((rank (fx+ pos 1)))
+      (if (or (fx>= pos n) (fx> rank k))
+        acc
+        (let ((s (f64-vec-ref sv (i64-vec-ref ord pos))))
+          (bind ((nxt i64) (g-pos i64)) (scan-tie-pos sv lv ord pos n s 0)
+            (let* ((g-cnt (fx- nxt pos)) (r-end (if (fx> nxt k) k nxt))
+                   (exp-hits (f64* (f64 (fx+ (fx- r-end rank) 1)) (f64/ (f64 g-pos) (f64 g-cnt)))))
+              (hits-at-k-tie-loop sv lv ord nxt n k (f64+ acc exp-hits))))))))
 
   ;; Computes symmetric tie-averaged Recall@K, invariant to input order on score ties (0.0 if no positives).
   (def recall-at-k ((scores any) (labels any) (k i64)) -> f64
@@ -1311,9 +1319,10 @@
         ((or (fx= n 0) (fx<= k 0)) 0.0)
         (t
          (let ((total-pos (count-positives lv 0 n 0)))
-           (if (fx= total-pos 0)
-             0.0
-             (let* ((k-eff (if (fx> k n) n k))
-                    (sorted (sort-metric-items (build-metric-items sv lv (fx- n 1) '()) t))
-                    (hits (hits-at-k-tie-loop sorted 1 k-eff 0.0)))
-               (f64/ hits (f64 total-pos)))))))))
+           (cond
+             ((fx= total-pos 0) 0.0)
+             ((fx= k 1)
+              (f64/ (top1-tie-ratio sv lv 1 n (f64-vec-ref sv 0) 1 (if (f64> (f64-vec-ref lv 0) 0.0) 1 0)) (f64 total-pos)))
+             (t
+              (let ((hits (hits-at-k-tie-loop sv lv (sort-metric-indices sv lv n t) 0 n (if (fx> k n) n k) 0.0)))
+                (f64/ hits (f64 total-pos))))))))))

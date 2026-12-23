@@ -5,6 +5,7 @@
 ;;; shared-memory uninit/RAW/WAR/WAW checks, and global intra/cross-block/atomic race checks.
 
 (module ml.simt_sim
+  (import internal_util :only (u64->fx))
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
   (import ml.math_pure :as mp)
@@ -739,74 +740,69 @@
 
   ;; Returns t iff expression e contains any warp-shuffle subexpression.
   (def- expr-has-shfl-p ((e any)) -> bool
-    (let ((tag (ir/expr-tag e)))
+    (let ((tag (car e)) (r2 (cddr e)))
       (cond
         ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor)) t)
         ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned)) nil)
         ((or (eq tag 'e-unop) (eq tag 'e-cast) (eq tag 'e-load-global) (eq tag 'e-load-shared))
-          (expr-has-shfl-p (nth 3 e)))
-        ((eq tag 'e-binop)
-          (or (expr-has-shfl-p (nth 3 e)) (expr-has-shfl-p (nth 4 e))))
+         (expr-has-shfl-p (cadr r2)))
+        ((or (eq tag 'e-binop) (eq tag 'e-atomic-add))
+         (or (expr-has-shfl-p (cadr r2)) (expr-has-shfl-p (car (cddr r2)))))
         ((or (eq tag 'e-fma) (eq tag 'e-select))
-          (or (expr-has-shfl-p (nth 2 e))
-              (expr-has-shfl-p (nth 3 e))
-              (expr-has-shfl-p (nth 4 e))))
-        ((eq tag 'e-atomic-add)
-          (or (expr-has-shfl-p (nth 3 e)) (expr-has-shfl-p (nth 4 e))))
+         (or (expr-has-shfl-p (car r2)) (expr-has-shfl-p (cadr r2)) (expr-has-shfl-p (car (cddr r2)))))
         (t nil))))
 
   ;; Evaluates a shuffle-free expression e for a single lane tid, returning (ok (val . st)) or (err msg).
   (def- eval-expr-lane ((ctx SimCtx) (st BlkState) (tid i64) (e any)) -> (pair sym any)
-    (let ((tag (ir/expr-tag e))
-          (ty (ir/expr-ty e)))
+    (let ((tag (car e)) (ty (cadr e)) (r2 (cddr e)))
       (cond
         ((eq tag 'e-lit)
-         (cons 'ok (cons (norm-scalar ty (nth 2 e)) st)))
+         (cons 'ok (cons (norm-scalar ty (car r2)) st)))
         ((eq tag 'e-var)
-         (cons 'ok (cons (get (pvec-ref (blkstate-lanes st) tid) (nth 2 e)) st)))
+         (cons 'ok (cons (get (pvec-ref (blkstate-lanes st) tid) (car r2)) st)))
         ((eq tag 'e-coord)
-         (cons 'ok (cons (eval-coord ctx st tid (nth 2 e)) st)))
+         (cons 'ok (cons (eval-coord ctx st tid (car r2)) st)))
         ((eq tag 'e-slice-len)
-         (let* ((bid (get (simctx-param-bid ctx) (nth 2 e)))
+         (let* ((bid (get (simctx-param-bid ctx) (car r2)))
                 (blen (pvec-len (get (blkstate-gbufs st) bid))))
            (cons 'ok (cons (num/u64-from-fixnum blen) st))))
         ((eq tag 'e-slice-aligned)
          (cons 'ok (cons 1 st)))
         ((eq tag 'e-unop)
-         (with-ok-st ((va st1 (eval-expr-lane ctx st tid (nth 3 e))))
-           (cons 'ok (cons (eval-unop ty (nth 2 e) va) st1))))
+         (with-ok-st ((va st1 (eval-expr-lane ctx st tid (cadr r2))))
+           (cons 'ok (cons (eval-unop ty (car r2) va) st1))))
         ((eq tag 'e-binop)
-         (let ((a-e (nth 3 e)))
+         (let ((a-e (cadr r2)))
            (with-ok-st ((va st1 (eval-expr-lane ctx st tid a-e))
-                        (vb st2 (eval-expr-lane ctx st1 tid (nth 4 e))))
-             (let* ((res (eval-binop ty (ir/expr-ty a-e) (nth 2 e) va vb))
+                        (vb st2 (eval-expr-lane ctx st1 tid (car (cddr r2)))))
+             (let* ((res (eval-binop ty (ir/expr-ty a-e) (car r2) va vb))
                     (st3 (if (cdr res) (blkstate-with-err-flag st2 1) st2)))
                (cons 'ok (cons (car res) st3))))))
         ((eq tag 'e-fma)
-         (with-ok-st ((va st1 (eval-expr-lane ctx st tid (nth 2 e)))
-                      (vb st2 (eval-expr-lane ctx st1 tid (nth 3 e)))
-                      (vc st3 (eval-expr-lane ctx st2 tid (nth 4 e))))
+         (with-ok-st ((va st1 (eval-expr-lane ctx st tid (car r2)))
+                      (vb st2 (eval-expr-lane ctx st1 tid (cadr r2)))
+                      (vc st3 (eval-expr-lane ctx st2 tid (car (cddr r2)))))
            (cons 'ok (cons (if (eq ty 'f32) (bc/f32-fma va vb vc) (sim-f64-fma va vb vc)) st3))))
         ((eq tag 'e-cast)
-         (with-ok-st ((va st1 (eval-expr-lane ctx st tid (nth 3 e))))
-           (let* ((res (eval-cast ty (nth 2 e) va))
+         (with-ok-st ((va st1 (eval-expr-lane ctx st tid (cadr r2))))
+           (let* ((res (eval-cast ty (car r2) va))
                   (st2 (if (cdr res) (blkstate-with-err-flag st1 1) st1)))
              (cons 'ok (cons (car res) st2)))))
         ((eq tag 'e-select)
-         (with-ok-st ((vc st1 (eval-expr-lane ctx st tid (nth 2 e)))
-                      (vt st2 (eval-expr-lane ctx st1 tid (nth 3 e)))
-                      (vf st3 (eval-expr-lane ctx st2 tid (nth 4 e))))
+         (with-ok-st ((vc st1 (eval-expr-lane ctx st tid (car r2)))
+                      (vt st2 (eval-expr-lane ctx st1 tid (cadr r2)))
+                      (vf st3 (eval-expr-lane ctx st2 tid (car (cddr r2)))))
            (cons 'ok (cons (if (fx= vc 0) vf vt) st3))))
         ((eq tag 'e-load-global)
-         (with-ok-st ((vi st1 (eval-expr-lane ctx st tid (nth 3 e))))
-           (global-load ctx st1 tid (nth 2 e) ty vi)))
+         (with-ok-st ((vi st1 (eval-expr-lane ctx st tid (cadr r2))))
+           (global-load ctx st1 tid (car r2) ty vi)))
         ((eq tag 'e-load-shared)
-         (with-ok-st ((vi st1 (eval-expr-lane ctx st tid (nth 3 e))))
-           (shared-load st1 tid (nth 2 e) vi)))
+         (with-ok-st ((vi st1 (eval-expr-lane ctx st tid (cadr r2))))
+           (shared-load st1 tid (car r2) vi)))
         ((eq tag 'e-atomic-add)
-         (with-ok-st ((vi st1 (eval-expr-lane ctx st tid (nth 3 e)))
-                      (vv st2 (eval-expr-lane ctx st1 tid (nth 4 e))))
-           (global-atomic-add ctx st2 (nth 2 e) ty vi vv)))
+         (with-ok-st ((vi st1 (eval-expr-lane ctx st tid (cadr r2)))
+                      (vv st2 (eval-expr-lane ctx st1 tid (car (cddr r2)))))
+           (global-atomic-add ctx st2 (car r2) ty vi vv)))
         (t (cons 'err (cat "unsupported expression tag: " (str tag)))))))
 
   ;; Evaluates a shuffle-free expression e across all active lanes into a pvec of bdim values.
@@ -876,28 +872,25 @@
       ((> n 0) (big-bitlen (/ n 2) (fx+ acc 1)))
       (t acc)))
 
-  ;; Splits finite non-zero f64 x into (list sign mant exp) with |x| = mant * 2^exp exactly.
+  ;; Splits finite non-zero f64 x into (list sign mant exp) with |x| = mant * 2^exp via native f64->bits.
   (def- f64-split ((x f64)) -> (list any)
-    (let* ((bits (bc/f64-to-bits x))
-           (lo (car bits))
-           (hi (cdr bits))
-           (ef (fxand (fxshr hi 20) 2047))
-           (m52 (fx+ (fx* (fxand hi 1048575) 4294967296) lo)))
+    (let* ((b (f64->bits x))
+           (sgn (u64->fx (u64-shr b 63)))
+           (ef (u64->fx (u64-and (u64-shr b 52) 2047)))
+           (m52 (u64->fx (u64-and b 4503599627370495))))
       (if (fx= ef 0)
-        (list (fxshr hi 31) m52 -1074)
-        (list (fxshr hi 31) (fx+ m52 4503599627370496) (fx- ef 1075)))))
+        (list sgn m52 -1074)
+        (list sgn (fx+ m52 4503599627370496) (fx- ef 1075)))))
 
-  ;; Encodes sign and an RNE-rounded significand q (<= 2^53) at unbiased exponent ex as f64 bits;
-  ;; ex below -1022 means q is already the subnormal significand (scaled by 2^-1074).
+  ;; Encodes sign and an RNE-rounded significand q (<= 2^53) at unbiased exponent ex as f64 bits via native bits->f64.
   (def- f64-encode ((sign i64) (q any) (ex i64)) -> f64
     (cond
       ((and (fx>= ex -1022) (= q 9007199254740992)) (f64-encode sign 4503599627370496 (fx+ ex 1)))
       ((fx> ex 1023) (if (fx= sign 1) (num/f64-ninf) (num/f64-inf)))
       ((fx>= ex -1022)
-       (let ((m (- q 4503599627370496)))
-         (bc/bits-to-f64 (cons (mod m 4294967296)
-                               (fxor (fxshl sign 31) (fxor (fxshl (fx+ ex 1023) 20) (/ m 4294967296)))))))
-      (t (bc/bits-to-f64 (cons (mod q 4294967296) (fxor (fxshl sign 31) (/ q 4294967296)))))))
+       (bits->f64 (u64-or (u64-shl sign 63) (u64-or (u64-shl (fx+ ex 1023) 52) (u64-and (- q 4503599627370496) 4503599627370495)))))
+      ;; Subnormal rounding may carry q up to 2^52, which naturally sets exponent field 1 (min normal +/-2^-1022).
+      (t (bits->f64 (u64-or (u64-shl sign 63) q)))))
 
   ;; Rounds the exact non-zero value (-1)^sign * n * 2^e (n > 0) to the nearest f64, ties to even.
   (def- f64-round-exact ((sign i64) (n any) (e i64)) -> f64
@@ -1280,8 +1273,8 @@
   (def- bf16-hi ((w i64)) -> f64
     (num/f32-round (bc/bits-to-bf16 (fxand (fxshr w 16) 65535))))
 
-  ;; Assembles the 16x16 BF16 A matrix (decoded to f32) from warp lane fragments a0..a3.
-  (def- mma-assemble-a ((a0 any) (a1 any) (a2 any) (a3 any) (wbase i64) (lane i64) (mat any)) -> any
+  ;; Assembles the 16x16 BF16 A matrix (decoded to f32) into flat unboxed !f64-vec from warp lane fragments a0..a3.
+  (def- mma-assemble-a ((a0 any) (a1 any) (a2 any) (a3 any) (wbase i64) (lane i64) (mat !f64-vec)) -> f64-vec
     (if (fx>= lane 32)
       mat
       (let* ((tid (fx+ wbase lane))
@@ -1293,14 +1286,14 @@
              (v3 (pvec-ref a3 tid))
              (r0 (fxshl g 4))
              (r1 (fxshl (fx+ g 8) 4))
-             (m1 (pvec-set (pvec-set mat (fx+ r0 t2) (bf16-lo v0)) (fx+ r0 (fx+ t2 1)) (bf16-hi v0)))
-             (m2 (pvec-set (pvec-set m1 (fx+ r1 t2) (bf16-lo v1)) (fx+ r1 (fx+ t2 1)) (bf16-hi v1)))
-             (m3 (pvec-set (pvec-set m2 (fx+ r0 (fx+ t2 8)) (bf16-lo v2)) (fx+ r0 (fx+ t2 9)) (bf16-hi v2)))
-             (m4 (pvec-set (pvec-set m3 (fx+ r1 (fx+ t2 8)) (bf16-lo v3)) (fx+ r1 (fx+ t2 9)) (bf16-hi v3))))
+             ((m1 !f64-vec) (f64-vec-set (f64-vec-set mat (fx+ r0 t2) (bf16-lo v0)) (fx+ r0 (fx+ t2 1)) (bf16-hi v0)))
+             ((m2 !f64-vec) (f64-vec-set (f64-vec-set m1 (fx+ r1 t2) (bf16-lo v1)) (fx+ r1 (fx+ t2 1)) (bf16-hi v1)))
+             ((m3 !f64-vec) (f64-vec-set (f64-vec-set m2 (fx+ r0 (fx+ t2 8)) (bf16-lo v2)) (fx+ r0 (fx+ t2 9)) (bf16-hi v2)))
+             ((m4 !f64-vec) (f64-vec-set (f64-vec-set m3 (fx+ r1 (fx+ t2 8)) (bf16-lo v3)) (fx+ r1 (fx+ t2 9)) (bf16-hi v3))))
         (mma-assemble-a a0 a1 a2 a3 wbase (fx+ lane 1) m4))))
 
-  ;; Assembles the 16x8 BF16 B matrix (decoded to f32, stored row-major [k*8+n]) from warp lane fragments b0..b1.
-  (def- mma-assemble-b ((b0 any) (b1 any) (wbase i64) (lane i64) (mat any)) -> any
+  ;; Assembles the 16x8 BF16 B matrix (decoded to f32, stored row-major [k*8+n]) into flat unboxed !f64-vec.
+  (def- mma-assemble-b ((b0 any) (b1 any) (wbase i64) (lane i64) (mat !f64-vec)) -> f64-vec
     (if (fx>= lane 32)
       mat
       (let* ((tid (fx+ wbase lane))
@@ -1308,22 +1301,23 @@
              (t2 (fxshl (fxand lane 3) 1))
              (v0 (pvec-ref b0 tid))
              (v1 (pvec-ref b1 tid))
-             (m1 (pvec-set (pvec-set mat (fx+ (fxshl t2 3) g) (bf16-lo v0))
-                           (fx+ (fxshl (fx+ t2 1) 3) g) (bf16-hi v0)))
-             (m2 (pvec-set (pvec-set m1 (fx+ (fxshl (fx+ t2 8) 3) g) (bf16-lo v1))
-                           (fx+ (fxshl (fx+ t2 9) 3) g) (bf16-hi v1))))
+             ((m1 !f64-vec) (f64-vec-set (f64-vec-set mat (fx+ (fxshl t2 3) g) (bf16-lo v0))
+                                         (fx+ (fxshl (fx+ t2 1) 3) g) (bf16-hi v0)))
+             ((m2 !f64-vec) (f64-vec-set (f64-vec-set m1 (fx+ (fxshl (fx+ t2 8) 3) g) (bf16-lo v1))
+                                         (fx+ (fxshl (fx+ t2 9) 3) g) (bf16-hi v1))))
         (mma-assemble-b b0 b1 wbase (fx+ lane 1) m2))))
 
-  ;; Computes acc + sum_{k=0..15} A[row, k] * B[k, col] using exact f32-fma in k=0..15 order.
-  (def- mma-dot16 ((mat-a any) (mat-b any) (row i64) (col i64) (k i64) (acc f64)) -> f64
+  ;; Computes acc + sum_{k=0..15} A[row, k] * B[k, col] using exact f32-fma over flat unboxed f64-vecs.
+  ;; @opt-hot
+  (def- mma-dot16 ((mat-a f64-vec) (mat-b f64-vec) (row i64) (col i64) (k i64) (acc f64)) -> f64
     (if (fx>= k 16)
       acc
-      (let ((av (pvec-ref mat-a (fx+ (fxshl row 4) k)))
-            (bv (pvec-ref mat-b (fx+ (fxshl k 3) col))))
+      (let ((av (f64-vec-ref mat-a (fx+ (fxshl row 4) k)))
+            (bv (f64-vec-ref mat-b (fx+ (fxshl k 3) col))))
         (mma-dot16 mat-a mat-b row col (fx+ k 1) (bc/f32-fma av bv acc)))))
 
   ;; Writes MMA m16n8k16 outputs d0..d3 for all 32 lanes of warp wbase into lanes.
-  (def- mma-scatter-warp ((mat-a any) (mat-b any) (c0 any) (c1 any) (c2 any) (c3 any)
+  (def- mma-scatter-warp ((mat-a f64-vec) (mat-b f64-vec) (c0 any) (c1 any) (c2 any) (c3 any)
                           (dvars (list str)) (lanes any) (wbase i64) (lane i64)) -> any
     (if (fx>= lane 32)
       lanes
@@ -1335,10 +1329,10 @@
              (d2 (mma-dot16 mat-a mat-b (fx+ g 8) t2 0 (pvec-ref c2 tid)))
              (d3 (mma-dot16 mat-a mat-b (fx+ g 8) (fx+ t2 1) 0 (pvec-ref c3 tid)))
              (env0 (pvec-ref lanes tid))
-             (env1 (put (put (put (put env0 (nth 0 dvars) d0)
-                                  (nth 1 dvars) d1)
-                             (nth 2 dvars) d2)
-                        (nth 3 dvars) d3)))
+             (env1 (put (put (put (put env0 (car dvars) d0)
+                                  (cadr dvars) d1)
+                             (car (cddr dvars)) d2)
+                        (cadr (cddr dvars)) d3)))
         (mma-scatter-warp mat-a mat-b c0 c1 c2 c3 dvars (pvec-set lanes tid env1) wbase (fx+ lane 1)))))
 
   ;; Executes warp-level m16n8k16 BF16 MMA across all warps in the block.
@@ -1346,12 +1340,12 @@
                         (dvars (list str)) (lanes any) (wbase i64) (bdim i64)) -> any
     (if (fx>= wbase bdim)
       lanes
-      (let* ((mat-a (mma-assemble-a (nth 0 a-vals) (nth 1 a-vals) (nth 2 a-vals) (nth 3 a-vals)
-                                    wbase 0 (pvec-fill-loop 256 0.0 (pvec-empty))))
-             (mat-b (mma-assemble-b (nth 0 b-vals) (nth 1 b-vals)
-                                    wbase 0 (pvec-fill-loop 128 0.0 (pvec-empty))))
+      (let* ((mat-a (mma-assemble-a (car a-vals) (cadr a-vals) (car (cddr a-vals)) (cadr (cddr a-vals))
+                                    wbase 0 (f64-vec-make 256 0.0)))
+             (mat-b (mma-assemble-b (car b-vals) (cadr b-vals)
+                                    wbase 0 (f64-vec-make 128 0.0)))
              (lanes1 (mma-scatter-warp mat-a mat-b
-                                       (nth 0 c-vals) (nth 1 c-vals) (nth 2 c-vals) (nth 3 c-vals)
+                                       (car c-vals) (cadr c-vals) (car (cddr c-vals)) (cadr (cddr c-vals))
                                        dvars lanes wbase 0)))
         (mma-exec-warps a-vals b-vals c-vals dvars lanes1 (fx+ wbase 32) bdim))))
 
