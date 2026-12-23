@@ -202,22 +202,10 @@ final class AndroidViewChromeStyle {
         }
     }
 
-    static boolean chromeOwnsElevation(String role) {
-        return (TextMeasureCache.chromeFlags(TextMeasureCache.chromeRoleId(role)) & 8) != 0;
-    }
-
-    static boolean chromeOwnsRadius(String role) {
-        return (TextMeasureCache.chromeFlags(TextMeasureCache.chromeRoleId(role)) & 2) != 0;
-    }
-
-    static boolean chromeOwnsBorder(String role) {
-        return (TextMeasureCache.chromeFlags(TextMeasureCache.chromeRoleId(role)) & 4) != 0;
-    }
-
     static void restoreAppChromeProps(NodeRecord rec, String oldRole) {
         int oldId = TextMeasureCache.chromeRoleId(oldRole);
         long[] out = new long[3];
-        int act = TextMeasureCache.chromeApply(rec.state, -1, oldId, 0, 0, 0, 0, out);
+        int act = TextMeasureCache.chromeApply(rec.state, -1, oldId, 0f, out);
         if ((act & 16) != 0) {
             View v = rec.view;
             float defElev = (v instanceof PooledButton) ? ((PooledButton) v).defaultElevation : 0f;
@@ -231,19 +219,17 @@ final class AndroidViewChromeStyle {
         }
     }
 
-    /** Apply M3 chrome role styling via Typed Alien-S; returns true when background/clip needs flushing. */
+    /**
+     * Apply M3 chrome role styling via Typed Alien-S (8dp/16dp radii and 1dp/0.75dp outlines are derived
+     * from density in float32/float64 math inside the leaf); returns true when background/clip needs flushing.
+     */
     static boolean applyChromeRole(NodeRecord rec, String role, boolean isDarkSurface,
                                    float density, ThemeSyncCallback themeSync,
                                    IdentityHashMap<View, NodeRecord> viewIndex) {
         rec.chromeRole = role;
         int roleId = TextMeasureCache.chromeRoleId(role);
-        int rad8 = Float.floatToRawIntBits(8f * density);
-        int rad16 = Float.floatToRawIntBits(16f * density);
-        int bw1 = Math.max(1, (int) Math.round(1.0 * density));
-        int bw075 = Math.max(1, (int) Math.round(0.75 * density));
         long[] out = new long[3];
-        int act = TextMeasureCache.chromeApply(
-            rec.state, roleId, isDarkSurface ? 1 : 0, rad8, rad16, bw1, bw075, out);
+        int act = TextMeasureCache.chromeApply(rec.state, roleId, isDarkSurface ? 1 : 0, density, out);
         if ((act & 2) != 0) {
             themeSync.onRootTheme(out[2] != 0L);
         }
@@ -268,11 +254,6 @@ final class AndroidViewChromeStyle {
         rec.setDirty(AndroidViewTypes.DIRTY_Z,
             v.getElevation() != (button != null ? button.defaultElevation : 0f)
             || v.getTranslationZ() != (button != null ? button.defaultTranslationZ : 0f));
-    }
-
-    static boolean usesRoundedClip(NodeRecord rec) {
-        return rec.view instanceof ImageView
-            || (TextMeasureCache.chromeFlags(rec.chromeRoleId()) & 32) != 0;
     }
 
     static void applyRoundedClip(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
@@ -466,60 +447,53 @@ final class AndroidViewChromeStyle {
         va.start();
     }
 
+    /**
+     * Write only the changed compositor properties; which setters run and the recomputed
+     * translate/rotate/scale dirty bits are planned over raw float32 bits in am_sdk_s_xform_apply.
+     */
     static void applyTransformValues(NodeRecord rec, float tx, float ty, float rotation, float scale) {
         View v = rec.view;
-        int dirty = rec.dirtyFlags;
-        if ((tx != 0f || (dirty & AndroidViewTypes.DIRTY_TRANSLATE_X) != 0) && v.getTranslationX() != tx) {
-            v.setTranslationX(tx);
-        }
-        if ((ty != 0f || (dirty & AndroidViewTypes.DIRTY_TRANSLATE_Y) != 0) && v.getTranslationY() != ty) {
-            v.setTranslationY(ty);
-        }
-        if ((rotation != 0f || (dirty & AndroidViewTypes.DIRTY_ROTATION) != 0) && v.getRotation() != rotation) {
-            v.setRotation(rotation);
-        }
-        if ((scale != 1f || (dirty & AndroidViewTypes.DIRTY_SCALE) != 0)
-                && (v.getScaleX() != scale || v.getScaleY() != scale)) {
-            v.setScaleX(scale);
-            v.setScaleY(scale);
-        }
-        rec.setDirty(AndroidViewTypes.DIRTY_TRANSLATE_X, tx != 0f);
-        rec.setDirty(AndroidViewTypes.DIRTY_TRANSLATE_Y, ty != 0f);
-        rec.setDirty(AndroidViewTypes.DIRTY_ROTATION, rotation != 0f);
-        rec.setDirty(AndroidViewTypes.DIRTY_SCALE, scale != 1f);
+        int m = TextMeasureCache.xformApply(tx, ty, rotation, scale, v.getTranslationX(), v.getTranslationY(),
+            v.getRotation(), v.getScaleX(), v.getScaleY(), rec.dirtyFlags);
+        setTransformValues(rec, m, tx, ty, rotation, scale);
+    }
+
+    private static void setTransformValues(NodeRecord rec, int m, float tx, float ty, float rotation, float scale) {
+        View v = rec.view;
+        if ((m & 1) != 0) v.setTranslationX(tx);
+        if ((m & 2) != 0) v.setTranslationY(ty);
+        if ((m & 4) != 0) v.setRotation(rotation);
+        if ((m & 8) != 0) { v.setScaleX(scale); v.setScaleY(scale); }
+        rec.dirtyFlags = m >>> 4;
     }
 
     static void applyCompositorTransform(final NodeRecord rec, float density) {
         final View v = rec.view;
-        final float targetTx = (rec.state[TextMeasureCache.NS_TX_Q4] / 16.0f) * density;
-        final float targetTy = (rec.state[TextMeasureCache.NS_TY_Q4] / 16.0f) * density;
-        final float targetRot = rec.state[TextMeasureCache.NS_ROT_Q4] / 16.0f;
-        final float targetScale = rec.state[TextMeasureCache.NS_SCALE_Q8] / 256.0f;
-        boolean matches = v.getTranslationX() == targetTx && v.getTranslationY() == targetTy
-            && v.getRotation() == targetRot && v.getScaleX() == targetScale && v.getScaleY() == targetScale;
+        long[] xo = rec.xformOut;
         int inFlags = (rec.transformAnimator != null ? 1 : 0)
             | (ValueAnimator.areAnimatorsEnabled() ? 2 : 0)
-            | (matches ? 4 : 0)
-            | ((rec.dirtyFlags & AndroidViewTypes.DIRTY_PIVOT) != 0 ? 8 : 0);
+            | (rec.dirtyFlags << 4);
         /* Live 120 Hz pinch/pan/scroll zero-alloc fast path (animDurationMs <= 0),
-         * lazy centered pivot on first non-identity scale/rotate, and same-endpoint
-         * animation coalescing are planned in am_sdk_s_xform_op. */
-        int act = TextMeasureCache.xformOp(rec.state, 0,
-            Float.floatToRawIntBits(targetTx), Float.floatToRawIntBits(targetTy),
-            Float.floatToRawIntBits(targetRot), Float.floatToRawIntBits(targetScale),
-            inFlags, null);
+         * lazy centered pivot on first non-identity scale/rotate, same-endpoint
+         * animation coalescing, and the float32 q4/density targets are planned in
+         * am_sdk_s_compositor_plan (xo[0..3] = target bits, xo[4..5] = pivot frame px); immediate updates
+         * also get the setter mask (act bits 4..7) and dirty flags (bits 8..) in this single JNI crossing. */
+        int act = TextMeasureCache.compositorPlan(rec.state, density, v.getTranslationX(), v.getTranslationY(),
+            v.getRotation(), v.getScaleX(), v.getScaleY(), inFlags, xo);
+        final float targetTx = Float.intBitsToFloat((int) xo[0]);
+        final float targetTy = Float.intBitsToFloat((int) xo[1]);
+        final float targetRot = Float.intBitsToFloat((int) xo[2]);
+        final float targetScale = Float.intBitsToFloat((int) xo[3]);
         if ((act & 1) != 0) {
-            int wPx = Math.max(0, Math.round((rec.state[TextMeasureCache.NS_FRAME_W] / 16.0f) * density));
-            int hPx = Math.max(0, Math.round((rec.state[TextMeasureCache.NS_FRAME_H] / 16.0f) * density));
-            v.setPivotX(wPx * 0.5f);
-            v.setPivotY(hPx * 0.5f);
+            v.setPivotX(xo[4] * 0.5f);
+            v.setPivotY(xo[5] * 0.5f);
             rec.dirtyFlags |= AndroidViewTypes.DIRTY_PIVOT;
         }
         if ((act & 2) != 0) {
             cancelTransformAnimation(rec);
         }
         if ((act & 4) != 0) {
-            applyTransformValues(rec, targetTx, targetTy, targetRot, targetScale);
+            setTransformValues(rec, act >>> 4, targetTx, targetTy, targetRot, targetScale);
             return;
         }
         if ((act & 8) == 0) {

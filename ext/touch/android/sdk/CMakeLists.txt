@@ -80,7 +80,8 @@ function(am_configure_leaf prebuilt stem)
             set(_hdr "${CMAKE_CURRENT_BINARY_DIR}/${stem}.h")
             add_custom_command(
                 OUTPUT "${_obj}" "${_hdr}"
-                COMMAND "${ALIEN_COMPILER}" --alien-s --hidden --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
+                COMMAND "${ALIEN_COMPILER}" --alien-s --hidden --allow-fp-simd
+                        --target "${AM_JNI_LEAF_TARGET}" -O2 --verify-ir
                         ${AM_JNI_LEAF_EXTRA_FLAGS} --emit-header "${_hdr}" --file "${_src}" --out-obj "${_obj}"
                 DEPENDS "${_src}" "${ALIEN_COMPILER}"
                 COMMENT "Compiling Typed Alien-S ${stem} (${AM_JNI_LEAF_TARGET})"

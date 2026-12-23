@@ -92,6 +92,18 @@ final class TextMeasureCache {
 
     static native int imgAssetOp(byte[] data, int op, int a0, int a1, int a2, long[] out);
 
+    static native int xformApply(float tx, float ty, float rot, float sc, float cx, float cy,
+                                 float crot, float csx, float csy, int dirty);
+
+    static native int compositorPlan(long[] st, float density, float cx, float cy, float crot,
+                                     float csx, float csy, int inFlags, long[] out);
+
+    static native int viewportOp(long[] vp, int op, int w, int h, int flags, float density, long[] out);
+
+    static long scalarPlan(int op, long a0, long a1, float density) {
+        return scalarOp(6, op, a0, a1, Float.floatToRawIntBits(density), 0);
+    }
+
     static int scrollVelQ4(long dy, long dt) {
         return (int) scalarOp(1, dy, dt, 0, 0, 0);
     }
@@ -117,9 +129,8 @@ final class TextMeasureCache {
         return stateOp(1, st, kind, 0, 0, 0, 0, 0, null);
     }
 
-    static int chromeApply(long[] st, int roleId, int isDark, int r8Bits, int r16Bits,
-                           int bw1Px, int bw075Px, long[] out) {
-        return stateOp(2, st, roleId, isDark, r8Bits, r16Bits, bw1Px, bw075Px, out);
+    static int chromeApply(long[] st, int roleId, int isDark, float density, long[] out) {
+        return stateOp(2, st, roleId, isDark, Float.floatToRawIntBits(density), 0, 0, 0, out);
     }
 
     static int bgClipPlan(long[] st, int dirty, int inFlags, long[] out) {
@@ -141,6 +152,10 @@ final class TextMeasureCache {
     static int touchFsmOp(long[] ts, int act, int pid, long timeMs, long xQ4, long yQ4,
                           int flags, long[] out) {
         return stateOp(7, ts, act, pid, timeMs, xQ4, yQ4, flags, out);
+    }
+
+    static int clipPlan(long[] st, int value, int outlineDirty) {
+        return stateOp(8, st, value, outlineDirty, 0, 0, 0, 0, null);
     }
 
     static int scrollPlanOp(int op, long a0, long a1, long a2, long a3,
