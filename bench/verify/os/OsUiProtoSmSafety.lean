@@ -27,33 +27,23 @@ def inFix61 (n : Int) : Prop :=
 def PSM_MAX_ID : Int := 4503599627370495
 
 private theorem aFxWrap_of_inFix61 {n : Int} (h : inFix61 n) : aFxWrap n = n := by
-  unfold inFix61 at h
-  unfold aFxWrap aFxModVal aFxHalf
-  dsimp only
-  by_cases hge : 0 <= n
-  . have hmod : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hge (by omega)
-    rw [hmod]
-    split <;> omega
-  . have hmod : Int.emod n 2305843009213693952 = n + 2305843009213693952 := by
-      have h1 : Int.emod (n + 2305843009213693952) 2305843009213693952 =
-          n + 2305843009213693952 :=
-        Int.emod_eq_of_lt (by omega) (by omega)
-      rw [<- h1]
-      exact (Int.add_emod_right n 2305843009213693952).symm
-    rw [hmod]
-    split <;> omega
+  unfold inFix61 at h; unfold aFxWrap aFxModVal aFxHalf; dsimp only; by_cases hge : 0 <= n
+  . have hmod : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt hge (by omega); rw [hmod]; split <;> omega
+  have hmod : Int.emod n 2305843009213693952 = n + 2305843009213693952 := by
+    have h1 : Int.emod (n + 2305843009213693952) 2305843009213693952 =
+        n + 2305843009213693952 :=
+      Int.emod_eq_of_lt (by omega) (by omega); rw [<- h1]; exact (Int.add_emod_right n 2305843009213693952).symm
+  rw [hmod]; split <;> omega
 
 private theorem aFxAddInt_of_inFix61 {a b : Int}
     (ha : inFix61 a) (hb : inFix61 b) (hab : inFix61 (a + b)) :
     aFxAddInt a b = a + b := by
-  unfold aFxAddInt
-  rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hab]
+  unfold aFxAddInt; rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hab]
 
 private theorem aFxMulInt_of_inFix61 {a b : Int}
     (ha : inFix61 a) (hb : inFix61 b) (hab : inFix61 (a * b)) :
     aFxMulInt a b = a * b := by
-  unfold aFxMulInt
-  rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hab]
+  unfold aFxMulInt; rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hab]
 
 private theorem aFxDivInt_two_of_range {n : Int}
     (hlo : 0 <= n) (hhi : n <= 4503599627370495) :
@@ -62,24 +52,15 @@ private theorem aFxDivInt_two_of_range {n : Int}
   have hf_eq : Int.fdiv n 2 = n / 2 := Int.fdiv_eq_ediv_of_nonneg n (by omega)
   have hf_in : inFix61 (n / 2) := by unfold inFix61; omega
   have hdiv : aFxDivInt n 2 = n / 2 := by
-    unfold aFxDivInt
-    rw [aFxWrap_of_inFix61 hn]
-    have h2 : aFxWrap 2 = 2 := rfl
-    rw [h2]
-    dsimp only
-    rw [hf_eq]
-    have hne : ((2 : Int) == 0) = false := rfl
-    rw [hne]
-    simp only [Bool.false_eq_true, ite_false]
+    unfold aFxDivInt; rw [aFxWrap_of_inFix61 hn]; have h2 : aFxWrap 2 = 2 := rfl; rw [h2]; dsimp only; rw [hf_eq]
+    have hne : ((2 : Int) == 0) = false := rfl; rw [hne]; simp only [Bool.false_eq_true, ite_false]
     exact aFxWrap_of_inFix61 hf_in
   exact And.intro hdiv (And.intro (by omega) (by omega))
 
 private theorem two_mul_div_two_eq {n : Int}
     (hlo : 0 <= n) (hhi : n <= 4503599627370495) :
     aFxWrap (aFxMulInt 2 (aFxDivInt n 2)) = 2 * (n / 2) := by
-  have hd := aFxDivInt_two_of_range hlo hhi
-  rw [hd.1]
-  have h2 : inFix61 2 := by unfold inFix61; omega
+  have hd := aFxDivInt_two_of_range hlo hhi; rw [hd.1]; have h2 : inFix61 2 := by unfold inFix61; omega
   have hq : inFix61 (n / 2) := by unfold inFix61; omega
   have hm : inFix61 (2 * (n / 2)) := by unfold inFix61; omega
   rw [aFxMulInt_of_inFix61 h2 hq hm, aFxWrap_of_inFix61 hm]
@@ -88,19 +69,19 @@ private theorem dite_10_eq_1 {p : Prop} [Decidable p] :
     (if _ : p then (1 : Int) else 0) = 1 <-> p := by
   by_cases h : p
   . rw [dite_eq_left h]; exact Iff.intro (fun _ => h) (fun _ => rfl)
-  . rw [dite_eq_right h]; exact Iff.intro (fun hc => absurd hc (by omega)) (fun hp => absurd hp h)
+  rw [dite_eq_right h]; exact Iff.intro (fun hc => absurd hc (by omega)) (fun hp => absurd hp h)
 
 private theorem dite_10_eq_0 {p : Prop} [Decidable p] :
     (if _ : p then (1 : Int) else 0) = 0 <-> Not p := by
   by_cases h : p
   . rw [dite_eq_left h]; exact Iff.intro (fun hc => absurd hc (by omega)) (fun hn => absurd h hn)
-  . rw [dite_eq_right h]; exact Iff.intro (fun _ => h) (fun _ => rfl)
+  rw [dite_eq_right h]; exact Iff.intro (fun _ => h) (fun _ => rfl)
 
 private theorem dite_bool_true_iff {p : Prop} [Decidable p] {b : Bool} :
     (if _ : p then b else false) = true <-> (p /\ b = true) := by
   by_cases h : p
   . rw [dite_eq_left h]; exact Iff.intro (fun hb => And.intro h hb) (fun hp => hp.2)
-  . rw [dite_eq_right h]; exact Iff.intro (fun hf => Bool.noConfusion hf) (fun hp => absurd hp.1 h)
+  rw [dite_eq_right h]; exact Iff.intro (fun hf => Bool.noConfusion hf) (fun hp => absurd hp.1 h)
 
 private theorem w0 : aFxWrap 0 = 0 := rfl
 private theorem w1 : aFxWrap 1 = 1 := rfl
@@ -127,30 +108,25 @@ theorem xfer_resv_cap_formula (ms : Int) (h : inFix61 ms) :
         2 * (if ms > 1 then ms else 1) + 2) /\
     ((ms < 0 \/ ms > 64) ->
       os_ui_proto_sm_os_ui_psm_xfer_resv_cap_typed ms = 0) := by
-  unfold os_ui_proto_sm_os_ui_psm_xfer_resv_cap_typed
-  rw [aFxWrap_of_inFix61 h, w0, w1, w64]
-  constructor
+  unfold os_ui_proto_sm_os_ui_psm_xfer_resv_cap_typed; rw [aFxWrap_of_inFix61 h, w0, w1, w64]; constructor
   . intro hrg
     have hcond : (decide (ms >= 0) && decide (ms <= 64)) = true := by
       simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-    rw [dite_eq_left hcond]
-    by_cases hgt : ms > 1
+    rw [dite_eq_left hcond]; by_cases hgt : ms > 1
     . rw [dite_eq_left hgt, ite_eq_left hgt]
       rw [aFxMulInt_of_inFix61 (by unfold inFix61; omega) h (by unfold inFix61; omega)]
       rw [aFxAddInt_of_inFix61 (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)]
-    . rw [dite_eq_right hgt, ite_eq_right hgt]
-      rfl
-  . intro hout
-    have hcond : Not ((decide (ms >= 0) && decide (ms <= 64)) = true) := by
-      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-    rw [dite_eq_right hcond]
+    rw [dite_eq_right hgt, ite_eq_right hgt]; rfl
+  intro hout
+  have hcond : Not ((decide (ms >= 0) && decide (ms <= 64)) = true) := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+  rw [dite_eq_right hcond]
 
 private theorem resv_cap_inFix61 (ms : Int) (h : inFix61 ms) :
     inFix61 (os_ui_proto_sm_os_ui_psm_xfer_resv_cap_typed ms) := by
-  have hf := xfer_resv_cap_formula ms h
-  by_cases hrg : 0 <= ms /\ ms <= 64
+  have hf := xfer_resv_cap_formula ms h; by_cases hrg : 0 <= ms /\ ms <= 64
   . rw [hf.1 hrg]; split <;> unfold inFix61 <;> omega
-  . rw [hf.2 (by omega)]; unfold inFix61; omega
+  rw [hf.2 (by omega)]; unfold inFix61; omega
 
 theorem xfer_reserve_ok_frame_iff (nbytes max_fb max_s out env_in env_b req_b cred audio_st : Int)
     (h1 : inFix61 nbytes) (h2 : inFix61 max_fb) (h3 : inFix61 max_s)
@@ -166,33 +142,22 @@ theorem xfer_reserve_ok_frame_iff (nbytes max_fb max_s out env_in env_b req_b cr
      1 <= max_fb /\ max_fb <= PSM_MAX_ID /\
      1 <= nbytes /\ nbytes <= max_fb /\
      cred = 1) := by
-  have hcap_in := resv_cap_inFix61 max_s h3
-  have hcap_eq := (xfer_resv_cap_formula max_s h3).1
+  have hcap_in := resv_cap_inFix61 max_s h3; have hcap_eq := (xfer_resv_cap_formula max_s h3).1
   unfold os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed PSM_MAX_ID
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
       aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6,
       aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 hcap_in,
-      w0, w1, w16, w64, w65536, wmax]
-  rw [dite_10_eq_1]
-  simp only [dite_bool_true_iff]
-  constructor
+      w0, w1, w16, w64, w65536, wmax]; rw [dite_10_eq_1]; simp only [dite_bool_true_iff]; constructor
   . intro hc
     let And.intro hms0 (And.intro hms64 (And.intro hout0 (And.intro houtc (And.intro hei0 (And.intro hei16 (And.intro heb0 (And.intro heb65 (And.intro hrb0 (And.intro hrb65 (And.intro hsum (hf))))))))))) := hc
-    rw [dite_true] at hf
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hf
+    rw [dite_true] at hf; simp only [Bool.and_eq_true, decide_eq_true_eq] at hf
     have hadd : aFxWrap (aFxAddInt env_b req_b) = env_b + req_b := by
-      rw [aFxAddInt_of_inFix61 h6 h7 (by unfold inFix61; omega)]
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-    rw [hadd] at hsum
-    rw [hcap_eq (And.intro (hms0) (hms64))] at houtc
-    omega
-  . intro hpre
-    have hadd : aFxWrap (aFxAddInt env_b req_b) = env_b + req_b := by
-      rw [aFxAddInt_of_inFix61 h6 h7 (by unfold inFix61; omega)]
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-    rw [hadd, hcap_eq (And.intro (hpre.1) (hpre.2.1)), dite_true]
-    simp only [Bool.and_eq_true, decide_eq_true_eq]
-    omega
+      rw [aFxAddInt_of_inFix61 h6 h7 (by unfold inFix61; omega)]; exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
+    rw [hadd] at hsum; rw [hcap_eq (And.intro (hms0) (hms64))] at houtc; omega
+  intro hpre
+  have hadd : aFxWrap (aFxAddInt env_b req_b) = env_b + req_b := by
+    rw [aFxAddInt_of_inFix61 h6 h7 (by unfold inFix61; omega)]; exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  rw [hadd, hcap_eq (And.intro (hpre.1) (hpre.2.1)), dite_true]; simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
 
 theorem xfer_reserve_ok_audio_iff (nbytes max_fb max_s out env_in env_b req_b cred audio_st : Int)
     (h1 : inFix61 nbytes) (h2 : inFix61 max_fb) (h3 : inFix61 max_s)
@@ -208,41 +173,29 @@ theorem xfer_reserve_ok_audio_iff (nbytes max_fb max_s out env_in env_b req_b cr
      1 <= nbytes /\ nbytes <= 16384 /\
      0 <= audio_st /\ audio_st <= 65536 /\
      audio_st + nbytes <= 65536) := by
-  have hcap_in := resv_cap_inFix61 max_s h3
-  have hcap_eq := (xfer_resv_cap_formula max_s h3).1
+  have hcap_in := resv_cap_inFix61 max_s h3; have hcap_eq := (xfer_resv_cap_formula max_s h3).1
   unfold os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4,
       aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7,
       aFxWrap_of_inFix61 h9, aFxWrap_of_inFix61 hcap_in,
-      w0, w1, w2, w16, w64, w16384, w65536]
-  rw [dite_10_eq_1]
-  have h2ne1 : Not ((2 : Int) = 1) := by omega
-  simp only [dite_bool_true_iff]
-  constructor
+      w0, w1, w2, w16, w64, w16384, w65536]; rw [dite_10_eq_1]; have h2ne1 : Not ((2 : Int) = 1) := by omega
+  simp only [dite_bool_true_iff]; constructor
   . intro hc
     let And.intro hms0 (And.intro hms64 (And.intro hout0 (And.intro houtc (And.intro hei0 (And.intro hei16 (And.intro heb0 (And.intro heb65 (And.intro hrb0 (And.intro hrb65 (And.intro hsum (ha))))))))))) := hc
-    rw [dite_eq_right h2ne1, dite_true] at ha
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at ha
+    rw [dite_eq_right h2ne1, dite_true] at ha; simp only [Bool.and_eq_true, decide_eq_true_eq] at ha
     have hadd1 : aFxWrap (aFxAddInt env_b req_b) = env_b + req_b := by
-      rw [aFxAddInt_of_inFix61 h6 h7 (by unfold inFix61; omega)]
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-    rw [hadd1] at hsum
-    rw [hcap_eq (And.intro (hms0) (hms64))] at houtc
+      rw [aFxAddInt_of_inFix61 h6 h7 (by unfold inFix61; omega)]; exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
+    rw [hadd1] at hsum; rw [hcap_eq (And.intro (hms0) (hms64))] at houtc
     have hadd2 : aFxWrap (aFxAddInt audio_st nbytes) = audio_st + nbytes := by
-      rw [aFxAddInt_of_inFix61 h9 h1 (by unfold inFix61; omega)]
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-    rw [hadd2] at ha
-    omega
-  . intro hpre
-    have hadd1 : aFxWrap (aFxAddInt env_b req_b) = env_b + req_b := by
-      rw [aFxAddInt_of_inFix61 h6 h7 (by unfold inFix61; omega)]
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-    have hadd2 : aFxWrap (aFxAddInt audio_st nbytes) = audio_st + nbytes := by
-      rw [aFxAddInt_of_inFix61 h9 h1 (by unfold inFix61; omega)]
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-    rw [hadd1, hadd2, hcap_eq (And.intro (hpre.1) (hpre.2.1)), dite_eq_right h2ne1, dite_true]
-    simp only [Bool.and_eq_true, decide_eq_true_eq]
-    omega
+      rw [aFxAddInt_of_inFix61 h9 h1 (by unfold inFix61; omega)]; exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
+    rw [hadd2] at ha; omega
+  intro hpre
+  have hadd1 : aFxWrap (aFxAddInt env_b req_b) = env_b + req_b := by
+    rw [aFxAddInt_of_inFix61 h6 h7 (by unfold inFix61; omega)]; exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  have hadd2 : aFxWrap (aFxAddInt audio_st nbytes) = audio_st + nbytes := by
+    rw [aFxAddInt_of_inFix61 h9 h1 (by unfold inFix61; omega)]; exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  rw [hadd1, hadd2, hcap_eq (And.intro (hpre.1) (hpre.2.1)), dite_eq_right h2ne1, dite_true]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
 
 theorem xfer_reserve_rejects_bad_purpose_or_quota
     (purpose nbytes max_fb max_s out env_in env_b req_b cred audio_st : Int)
@@ -258,20 +211,16 @@ theorem xfer_reserve_rejects_bad_purpose_or_quota
   . subst hp1
     have hiff := xfer_reserve_ok_frame_iff nbytes max_fb max_s out env_in env_b req_b cred audio_st h1 h2 h3 h4 h5 h6 h7 h8 h9
     unfold os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed at hiff |-
-    rw [dite_10_eq_0]; intro ht
-    have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
+    rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
     rcases hbad with hne | hq | hei | heb <;> omega
   . by_cases hp2 : purpose = 2
     . subst hp2
       have hiff := xfer_reserve_ok_audio_iff nbytes max_fb max_s out env_in env_b req_b cred audio_st h1 h2 h3 h4 h5 h6 h7 h8 h9
       unfold os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed at hiff |-
-      rw [dite_10_eq_0]; intro ht
-      have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
+      rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
       rcases hbad with hne | hq | hei | heb <;> omega
-    . unfold os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed
-      rw [aFxWrap_of_inFix61 hp, w1, w2, dite_10_eq_0]
-      simp only [dite_bool_true_iff, dite_eq_right hp1, dite_eq_right hp2]
-      intro hc
+    . unfold os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed; rw [aFxWrap_of_inFix61 hp, w1, w2, dite_10_eq_0]
+      simp only [dite_bool_true_iff, dite_eq_right hp1, dite_eq_right hp2]; intro hc
       let And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (hf))))))))))) := hc
       exact Bool.noConfusion hf
 
@@ -284,9 +233,7 @@ theorem xfer_reserve_audio_rejects_oversize_or_staging_overflow
     os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed 2 nbytes max_fb max_s out env_in env_b req_b cred audio_st = 0 := by
   have hiff := xfer_reserve_ok_audio_iff nbytes max_fb max_s out env_in env_b req_b cred audio_st h1 h2 h3 h4 h5 h6 h7 h8 h9
   unfold os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed at hiff |-
-  rw [dite_10_eq_0]; intro ht
-  have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
-  omega
+  rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht); omega
 
 theorem xfer_reserve_frame_requires_surface_credit
     (nbytes max_fb max_s out env_in env_b req_b cred audio_st : Int)
@@ -297,8 +244,7 @@ theorem xfer_reserve_frame_requires_surface_credit
     os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed 1 nbytes max_fb max_s out env_in env_b req_b cred audio_st = 0 := by
   have hiff := xfer_reserve_ok_frame_iff nbytes max_fb max_s out env_in env_b req_b cred audio_st h1 h2 h3 h4 h5 h6 h7 h8 h9
   unfold os_ui_proto_sm_os_ui_psm_xfer_reserve_ok_typed at hiff |-
-  rw [dite_10_eq_0]; intro ht
-  have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
+  rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
   exact absurd hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 hnc
 
 theorem xfer_detach_ok_iff (tok exp_len act_len : Int)
@@ -307,8 +253,7 @@ theorem xfer_detach_ok_iff (tok exp_len act_len : Int)
     (tok = 1 /\ 1 <= exp_len /\ exp_len <= PSM_MAX_ID /\ act_len = exp_len) := by
   unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed PSM_MAX_ID
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3, w1, wmax, dite_10_eq_1]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  constructor <;> intro hc <;> omega
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; constructor <;> intro hc <;> omega
 
 theorem xfer_next_token_detach_iff (e a r : Int)
     (he : inFix61 e) (ha : inFix61 a) (hr : inFix61 r) :
@@ -316,51 +261,39 @@ theorem xfer_next_token_detach_iff (e a r : Int)
     (r = 0 /\ os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1) := by
   have hd_in : inFix61 (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a) := by
     unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed; split <;> unfold inFix61 <;> omega
-  unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
-  rw [aFxWrap_of_inFix61 hr, aFxWrap_of_inFix61 hd_in, w0, w1]
+  unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed; rw [aFxWrap_of_inFix61 hr, aFxWrap_of_inFix61 hd_in, w0, w1]
   constructor
-  . intro h2
-    by_cases hr1 : r = 1
-    . subst hr1
-      have hy : (decide ((1 : Int) = 1) && decide ((1 : Int) = 1)) = true := by decide
+  . intro h2; by_cases hr1 : r = 1
+    . subst hr1; have hy : (decide ((1 : Int) = 1) && decide ((1 : Int) = 1)) = true := by decide
       rw [dite_eq_left hy] at h2; omega
-    . have hn1 : Not ((decide ((1 : Int) = 1) && decide (r = 1)) = true) := by
-        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-      rw [dite_eq_right hn1] at h2
-      by_cases hr0 : r = 0
-      . rw [dite_eq_left hr0] at h2
-        by_cases hd1 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1
-        . exact And.intro hr0 hd1
-        . have hdf : Not (decide (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1) = true) := by
-            simp only [decide_eq_true_eq]; exact hd1
-          rw [dite_eq_right hdf] at h2; omega
-      . rw [dite_eq_right hr0] at h2
-        have hf : Not (false = true) := by decide
-        rw [dite_eq_right hf] at h2; omega
-  . intro hpre
-    have hr0 := hpre.1
-    have hd1 := hpre.2
     have hn1 : Not ((decide ((1 : Int) = 1) && decide (r = 1)) = true) := by
       simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-    rw [dite_eq_right hn1, dite_eq_left hr0]
-    have hdt : decide (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1) = true := by
-      simp only [decide_eq_true_eq]; exact hd1
-    rw [dite_eq_left hdt]
+    rw [dite_eq_right hn1] at h2; by_cases hr0 : r = 0
+    . rw [dite_eq_left hr0] at h2; by_cases hd1 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1
+      . exact And.intro hr0 hd1
+      have hdf : Not (decide (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1) = true) := by
+        simp only [decide_eq_true_eq]; exact hd1
+      rw [dite_eq_right hdf] at h2; omega
+    rw [dite_eq_right hr0] at h2; have hf : Not (false = true) := by decide
+    rw [dite_eq_right hf] at h2; omega
+  intro hpre; have hr0 := hpre.1; have hd1 := hpre.2
+  have hn1 : Not ((decide ((1 : Int) = 1) && decide (r = 1)) = true) := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+  rw [dite_eq_right hn1, dite_eq_left hr0]
+  have hdt : decide (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1) = true := by
+    simp only [decide_eq_true_eq]; exact hd1
+  rw [dite_eq_left hdt]
 
 theorem xfer_next_token_single_detach (exp_len act_len exp2 act2 : Int)
     (h1 : inFix61 exp_len) (h2 : inFix61 act_len) (h3 : inFix61 exp2) (h4 : inFix61 act2)
     (hok : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 exp_len act_len = 1) :
     let next_tok := os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 exp_len act_len 0
     next_tok = 2 /\ os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed next_tok exp2 act2 = 0 := by
-  dsimp only
-  have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 exp_len act_len 0 = 2 :=
-    (xfer_next_token_detach_iff exp_len act_len 0 h1 h2 (by unfold inFix61; omega)).mpr (And.intro rfl hok)
-  rw [hnt]
-  refine And.intro rfl ?_
-  unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed
+  dsimp only; have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 exp_len act_len 0 = 2 :=
+    (xfer_next_token_detach_iff exp_len act_len 0 h1 h2 (by unfold inFix61; omega)).mpr (And.intro rfl hok); rw [hnt]
+  refine And.intro rfl ?_; unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed
   rw [aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, w1, w2, wmax, dite_10_eq_0]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  omega
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
 
 theorem xfer_next_token_retired_never_detaches (exp1 act1 exp2 act2 : Int)
     (h3 : inFix61 exp2) (h4 : inFix61 act2) :
@@ -368,36 +301,29 @@ theorem xfer_next_token_retired_never_detaches (exp1 act1 exp2 act2 : Int)
     next_tok = 3 /\ os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed next_tok exp2 act2 = 0 := by
   dsimp only
   have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 exp1 act1 1 = 3 := by
-    unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
-    rw [w1]
+    unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed; rw [w1]
     have hy : (decide ((1 : Int) = 1) && decide ((1 : Int) = 1)) = true := by decide
     rw [dite_eq_left hy]
-  rw [hnt]
-  refine And.intro rfl ?_
-  unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed
+  rw [hnt]; refine And.intro rfl ?_; unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed
   rw [aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, w1, w3, wmax, dite_10_eq_0]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  omega
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
 
 theorem xfer_next_state_fail_always_scrubs (st : Int)
     (h1 : st = 1 \/ st = 2 \/ st = 3) :
     os_ui_proto_sm_os_ui_psm_xfer_next_state_typed st 4 = 5 := by
-  unfold os_ui_proto_sm_os_ui_psm_xfer_next_state_typed
-  rcases h1 with rfl | rfl | rfl <;>
+  unfold os_ui_proto_sm_os_ui_psm_xfer_next_state_typed; rcases h1 with rfl | rfl | rfl <;>
     simp only [w0, w1, w2, w3, w4, w5] <;> decide
 
 theorem xfer_next_state_terminal_absorbing (ev : Int) (h : inFix61 ev) :
     os_ui_proto_sm_os_ui_psm_xfer_next_state_typed 4 ev = 4 /\
     os_ui_proto_sm_os_ui_psm_xfer_next_state_typed 5 ev = 5 := by
-  unfold os_ui_proto_sm_os_ui_psm_xfer_next_state_typed
-  rw [w0, w1, w2, w3, w4, w5]
+  unfold os_ui_proto_sm_os_ui_psm_xfer_next_state_typed; rw [w0, w1, w2, w3, w4, w5]
   constructor <;> repeat (split <;> try omega)
 
 theorem xfer_next_state_in_range (st ev : Int) :
     0 <= os_ui_proto_sm_os_ui_psm_xfer_next_state_typed st ev /\
     os_ui_proto_sm_os_ui_psm_xfer_next_state_typed st ev <= 5 := by
-  unfold os_ui_proto_sm_os_ui_psm_xfer_next_state_typed
-  repeat (split <;> try omega)
+  unfold os_ui_proto_sm_os_ui_psm_xfer_next_state_typed; repeat (split <;> try omega)
 
 theorem xfer_outbound_admit_iff (slots bytes nbytes cap pslots pbytes : Int)
     (h1 : inFix61 slots) (h2 : inFix61 bytes) (h3 : inFix61 nbytes) (h4 : inFix61 cap) :
@@ -409,21 +335,15 @@ theorem xfer_outbound_admit_iff (slots bytes nbytes cap pslots pbytes : Int)
      bytes + nbytes <= cap) := by
   unfold os_ui_proto_sm_os_ui_psm_xfer_outbound_admit_typed PSM_MAX_ID
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4,
-      w0, w1, w8, wmax, dite_10_eq_1]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  constructor
+      w0, w1, w8, wmax, dite_10_eq_1]; simp only [Bool.and_eq_true, decide_eq_true_eq]; constructor
   . intro hc
     have hadd : aFxWrap (aFxAddInt bytes nbytes) = bytes + nbytes := by
-      rw [aFxAddInt_of_inFix61 h2 h3 (by unfold inFix61; omega)]
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-    rw [hadd] at hc
-    omega
-  . intro hpre
-    have hadd : aFxWrap (aFxAddInt bytes nbytes) = bytes + nbytes := by
-      rw [aFxAddInt_of_inFix61 h2 h3 (by unfold inFix61; omega)]
-      exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
-    rw [hadd]
-    omega
+      rw [aFxAddInt_of_inFix61 h2 h3 (by unfold inFix61; omega)]; exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
+    rw [hadd] at hc; omega
+  intro hpre
+  have hadd : aFxWrap (aFxAddInt bytes nbytes) = bytes + nbytes := by
+    rw [aFxAddInt_of_inFix61 h2 h3 (by unfold inFix61; omega)]; exact aFxWrap_of_inFix61 (by unfold inFix61; omega)
+  rw [hadd]; omega
 
 theorem xfer_outbound_noninterference (slots bytes nbytes cap ps1 pb1 ps2 pb2 : Int) :
     os_ui_proto_sm_os_ui_psm_xfer_outbound_admit_typed slots bytes nbytes cap ps1 pb1 =
@@ -436,9 +356,7 @@ theorem xfer_outbound_rejects_full_slots_or_cap (slots bytes nbytes cap pslots p
     os_ui_proto_sm_os_ui_psm_xfer_outbound_admit_typed slots bytes nbytes cap pslots pbytes = 0 := by
   have hiff := xfer_outbound_admit_iff slots bytes nbytes cap pslots pbytes h1 h2 h3 h4
   unfold os_ui_proto_sm_os_ui_psm_xfer_outbound_admit_typed at hiff |-
-  rw [dite_10_eq_0]; intro ht
-  have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
-  omega
+  rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht); omega
 
 -- ===========================================================================
 -- Section B: Family 1b - Seqlock Bracket & Reader Acceptance (8 theorems)
@@ -447,13 +365,10 @@ theorem xfer_outbound_rejects_full_slots_or_cap (slots bytes nbytes cap pslots p
 theorem seq_is_even_iff (gen : Int) (h : inFix61 gen) :
     os_ui_proto_sm_os_ui_psm_seq_is_even_typed gen = 1 <->
     (0 <= gen /\ gen <= PSM_MAX_ID /\ gen % 2 = 0) := by
-  unfold os_ui_proto_sm_os_ui_psm_seq_is_even_typed PSM_MAX_ID
-  rw [aFxWrap_of_inFix61 h, w0, wmax, dite_10_eq_1]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  by_cases hrg : 0 <= gen /\ gen <= 4503599627370495
-  . rw [two_mul_div_two_eq hrg.1 hrg.2]
-    constructor <;> intro hc <;> omega
-  . constructor <;> intro hc <;> omega
+  unfold os_ui_proto_sm_os_ui_psm_seq_is_even_typed PSM_MAX_ID; rw [aFxWrap_of_inFix61 h, w0, wmax, dite_10_eq_1]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; by_cases hrg : 0 <= gen /\ gen <= 4503599627370495
+  . rw [two_mul_div_two_eq hrg.1 hrg.2]; constructor <;> intro hc <;> omega
+  constructor <;> intro hc <;> omega
 
 theorem seq_begin_write_even_to_odd (cur : Int)
     (hlo : 0 <= cur) (hhi : cur < PSM_MAX_ID) :
@@ -462,24 +377,17 @@ theorem seq_begin_write_even_to_odd (cur : Int)
       os_ui_proto_sm_os_ui_psm_seq_is_even_typed (os_ui_proto_sm_os_ui_psm_seq_begin_write_typed cur) = 0) /\
     (cur % 2 = 1 ->
       os_ui_proto_sm_os_ui_psm_seq_begin_write_typed cur = cur) := by
-  unfold PSM_MAX_ID at hhi
-  have hc_in : inFix61 cur := by unfold inFix61; omega
+  unfold PSM_MAX_ID at hhi; have hc_in : inFix61 cur := by unfold inFix61; omega
   have hc1_in : inFix61 (cur + 1) := by unfold inFix61; omega
   have h1_in : inFix61 1 := by unfold inFix61; omega
-  have h2d := two_mul_div_two_eq hlo (by omega)
-  unfold os_ui_proto_sm_os_ui_psm_seq_begin_write_typed
-  rw [aFxWrap_of_inFix61 hc_in, w0, wmax, h2d]
-  constructor
+  have h2d := two_mul_div_two_eq hlo (by omega); unfold os_ui_proto_sm_os_ui_psm_seq_begin_write_typed
+  rw [aFxWrap_of_inFix61 hc_in, w0, wmax, h2d]; constructor
   . intro heven
     have hcond : ((decide (cur >= 0) && decide (cur < 4503599627370495)) && decide (cur = 2 * (cur / 2))) = true := by
       simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-    rw [dite_eq_left hcond, aFxAddInt_of_inFix61 hc_in h1_in hc1_in]
-    refine And.intro rfl ?_
-    have his := seq_is_even_iff (cur + 1) hc1_in
-    unfold os_ui_proto_sm_os_ui_psm_seq_is_even_typed at his |-
-    rw [dite_10_eq_0]; intro ht
-    have hbad := his.mp ((dite_10_eq_1).mpr ht)
-    omega
+    rw [dite_eq_left hcond, aFxAddInt_of_inFix61 hc_in h1_in hc1_in]; refine And.intro rfl ?_
+    have his := seq_is_even_iff (cur + 1) hc1_in; unfold os_ui_proto_sm_os_ui_psm_seq_is_even_typed at his |-
+    rw [dite_10_eq_0]; intro ht; have hbad := his.mp ((dite_10_eq_1).mpr ht); omega
   . intro hodd
     have hcond : Not (((decide (cur >= 0) && decide (cur < 4503599627370495)) && decide (cur = 2 * (cur / 2))) = true) := by
       simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
@@ -492,29 +400,24 @@ theorem seq_end_write_odd_to_even (cur commit : Int)
       os_ui_proto_sm_os_ui_psm_seq_is_even_typed (os_ui_proto_sm_os_ui_psm_seq_end_write_typed cur commit) = 1) /\
     (cur % 2 = 0 ->
       os_ui_proto_sm_os_ui_psm_seq_end_write_typed cur commit = cur) := by
-  unfold PSM_MAX_ID at hhi
-  have hc_in : inFix61 cur := by unfold inFix61; omega
+  unfold PSM_MAX_ID at hhi; have hc_in : inFix61 cur := by unfold inFix61; omega
   have hc1_in : inFix61 (cur + 1) := by unfold inFix61; omega
   have h1_in : inFix61 1 := by unfold inFix61; omega
   have hcm_in : inFix61 commit := by unfold inFix61; omega
-  have h2d := two_mul_div_two_eq hlo (by omega)
-  unfold os_ui_proto_sm_os_ui_psm_seq_end_write_typed
-  rw [aFxWrap_of_inFix61 hc_in, aFxWrap_of_inFix61 hcm_in, w0, w1, wmax, h2d]
-  constructor
+  have h2d := two_mul_div_two_eq hlo (by omega); unfold os_ui_proto_sm_os_ui_psm_seq_end_write_typed
+  rw [aFxWrap_of_inFix61 hc_in, aFxWrap_of_inFix61 hcm_in, w0, w1, wmax, h2d]; constructor
   . intro hodd
     have hcond : (((decide (cur >= 0) && decide (cur < 4503599627370495)) && !(decide (cur = 2 * (cur / 2)))) &&
                   (decide (commit = 0) || decide (commit = 1))) = true := by
       simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not]
       omega
-    rw [dite_eq_left hcond, aFxAddInt_of_inFix61 hc_in h1_in hc1_in]
-    refine And.intro rfl ?_
+    rw [dite_eq_left hcond, aFxAddInt_of_inFix61 hc_in h1_in hc1_in]; refine And.intro rfl ?_
     exact (seq_is_even_iff (cur + 1) hc1_in).mpr (And.intro (by omega) ((And.intro (by unfold PSM_MAX_ID; omega) (by omega))))
-  . intro heven
-    have hcond : Not ((((decide (cur >= 0) && decide (cur < 4503599627370495)) && !(decide (cur = 2 * (cur / 2)))) &&
-                  (decide (commit = 0) || decide (commit = 1))) = true) := by
-      simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not]
-      omega
-    rw [dite_eq_right hcond]
+  intro heven
+  have hcond : Not ((((decide (cur >= 0) && decide (cur < 4503599627370495)) && !(decide (cur = 2 * (cur / 2)))) &&
+                (decide (commit = 0) || decide (commit = 1))) = true) := by
+    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not]; omega
+  rw [dite_eq_right hcond]
 
 theorem seq_end_published_iff (cur commit : Int) (h1 : inFix61 cur) (h2 : inFix61 commit) :
     os_ui_proto_sm_os_ui_psm_seq_end_published_typed cur commit = 1 <->
@@ -523,24 +426,19 @@ theorem seq_end_published_iff (cur commit : Int) (h1 : inFix61 cur) (h2 : inFix6
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, w0, w1, wmax, dite_10_eq_1]
   simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not]
   by_cases hrg : 0 <= cur /\ cur < 4503599627370495
-  . rw [two_mul_div_two_eq hrg.1 (by omega)]
-    constructor <;> intro hc <;> omega
-  . constructor <;> intro hc <;> omega
+  . rw [two_mul_div_two_eq hrg.1 (by omega)]; constructor <;> intro hc <;> omega
+  constructor <;> intro hc <;> omega
 
 theorem seq_write_roundtrip_advances_by_two (cur commit : Int)
     (hlo : 0 <= cur) (hhi : cur + 1 < PSM_MAX_ID) (heven : cur % 2 = 0)
     (hc : commit = 0 \/ commit = 1) :
     os_ui_proto_sm_os_ui_psm_seq_end_write_typed (os_ui_proto_sm_os_ui_psm_seq_begin_write_typed cur) commit = cur + 2 := by
-  have hb := (seq_begin_write_even_to_odd cur hlo (by unfold PSM_MAX_ID at hhi |-; omega)).1 heven
-  rw [hb.1]
-  have he := (seq_end_write_odd_to_even (cur + 1) commit (by omega) hhi hc).1 (by omega)
-  rw [he.1]
-  omega
+  have hb := (seq_begin_write_even_to_odd cur hlo (by unfold PSM_MAX_ID at hhi |-; omega)).1 heven; rw [hb.1]
+  have he := (seq_end_write_odd_to_even (cur + 1) commit (by omega) hhi hc).1 (by omega); rw [he.1]; omega
 
 private theorem seq_is_even_inFix61 (g : Int) :
     inFix61 (os_ui_proto_sm_os_ui_psm_seq_is_even_typed g) := by
-  unfold os_ui_proto_sm_os_ui_psm_seq_is_even_typed
-  split <;> unfold inFix61 <;> omega
+  unfold os_ui_proto_sm_os_ui_psm_seq_is_even_typed; split <;> unfold inFix61 <;> omega
 
 theorem seq_reader_accept_iff (g1 g2 pub tsid rsid tep rep : Int)
     (h1 : inFix61 g1) (h2 : inFix61 g2) (h3 : inFix61 pub)
@@ -549,20 +447,14 @@ theorem seq_reader_accept_iff (g1 g2 pub tsid rsid tep rep : Int)
     (0 <= g1 /\ g1 <= PSM_MAX_ID /\ g1 % 2 = 0 /\ g1 = g2 /\ pub = 1 /\
      1 <= tsid /\ tsid <= PSM_MAX_ID /\ tsid = rsid /\
      1 <= tep /\ tep <= PSM_MAX_ID /\ tep = rep) := by
-  have hev_iff := seq_is_even_iff g1 h1
-  have hev_in := seq_is_even_inFix61 g1
+  have hev_iff := seq_is_even_iff g1 h1; have hev_in := seq_is_even_inFix61 g1
   unfold os_ui_proto_sm_os_ui_psm_seq_reader_accept_typed PSM_MAX_ID at hev_iff |-
   rw [aFxWrap_of_inFix61 hev_in, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2,
       aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5,
       aFxWrap_of_inFix61 h6, aFxWrap_of_inFix61 h7, w1, wmax, dite_10_eq_1]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  constructor
-  . intro hc
-    have hg := hev_iff.mp hc.1.1.1.1.1.1.1.1
-    omega
-  . intro hpre
-    have hg1 := hev_iff.mpr (And.intro (hpre.1) ((And.intro (hpre.2.1) (hpre.2.2.1))))
-    omega
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; constructor
+  . intro hc; have hg := hev_iff.mp hc.1.1.1.1.1.1.1.1; omega
+  intro hpre; have hg1 := hev_iff.mpr (And.intro (hpre.1) ((And.intro (hpre.2.1) (hpre.2.2.1)))); omega
 
 theorem seq_reader_rejects_torn_or_odd (g1 g2 pub tsid rsid tep rep : Int)
     (h1 : inFix61 g1) (h2 : inFix61 g2) (h3 : inFix61 pub)
@@ -571,9 +463,7 @@ theorem seq_reader_rejects_torn_or_odd (g1 g2 pub tsid rsid tep rep : Int)
     os_ui_proto_sm_os_ui_psm_seq_reader_accept_typed g1 g2 pub tsid rsid tep rep = 0 := by
   have hiff := seq_reader_accept_iff g1 g2 pub tsid rsid tep rep h1 h2 h3 h4 h5 h6 h7
   unfold os_ui_proto_sm_os_ui_psm_seq_reader_accept_typed at hiff |-
-  rw [dite_10_eq_0]; intro ht
-  have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
-  omega
+  rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht); omega
 
 theorem seq_reader_rejects_unpublished_or_stale_tag (g1 g2 pub tsid rsid tep rep : Int)
     (h1 : inFix61 g1) (h2 : inFix61 g2) (h3 : inFix61 pub)
@@ -582,9 +472,7 @@ theorem seq_reader_rejects_unpublished_or_stale_tag (g1 g2 pub tsid rsid tep rep
     os_ui_proto_sm_os_ui_psm_seq_reader_accept_typed g1 g2 pub tsid rsid tep rep = 0 := by
   have hiff := seq_reader_accept_iff g1 g2 pub tsid rsid tep rep h1 h2 h3 h4 h5 h6 h7
   unfold os_ui_proto_sm_os_ui_psm_seq_reader_accept_typed at hiff |-
-  rw [dite_10_eq_0]; intro ht
-  have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
-  rcases hbad with h1b | h2b | h3b <;> omega
+  rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht); rcases hbad with h1b | h2b | h3b <;> omega
 
 -- ===========================================================================
 -- Section C: Family 2 - 7-Lock DAG, Version Words & P8 receipt-burn (16)
@@ -593,17 +481,14 @@ theorem seq_reader_rejects_unpublished_or_stale_tag (g1 g2 pub tsid rsid tep rep
 theorem dag_rank_iff (lid : Int) (h : inFix61 lid) :
     ((1 <= lid /\ lid <= 7) -> os_ui_proto_sm_os_ui_psm_dag_rank_typed lid = lid) /\
     ((lid < 1 \/ lid > 7) -> os_ui_proto_sm_os_ui_psm_dag_rank_typed lid = 0) := by
-  unfold os_ui_proto_sm_os_ui_psm_dag_rank_typed
-  rw [aFxWrap_of_inFix61 h, w1, w2, w3, w4, w5, w6, w7]
-  constructor
+  unfold os_ui_proto_sm_os_ui_psm_dag_rank_typed; rw [aFxWrap_of_inFix61 h, w1, w2, w3, w4, w5, w6, w7]; constructor
   . intro hrg; repeat (split <;> try omega)
-  . intro hout; repeat (split <;> try omega)
+  intro hout; repeat (split <;> try omega)
 
 theorem dag_rank_bounds (lid : Int) :
     0 <= os_ui_proto_sm_os_ui_psm_dag_rank_typed lid /\
     os_ui_proto_sm_os_ui_psm_dag_rank_typed lid <= 7 := by
-  unfold os_ui_proto_sm_os_ui_psm_dag_rank_typed
-  repeat (split <;> try omega)
+  unfold os_ui_proto_sm_os_ui_psm_dag_rank_typed; repeat (split <;> try omega)
 
 theorem dag_acquire_ok_iff (held_rank hal_held next_lock : Int)
     (h1 : inFix61 held_rank) (hhal : inFix61 hal_held) (h2 : inFix61 next_lock) :
@@ -614,14 +499,11 @@ theorem dag_acquire_ok_iff (held_rank hal_held next_lock : Int)
   have hrb := dag_rank_bounds next_lock
   have hri : inFix61 (os_ui_proto_sm_os_ui_psm_dag_rank_typed next_lock) := by
     unfold inFix61; omega
-  have hr := dag_rank_iff next_lock h2
-  unfold os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed
-  dsimp only
+  have hr := dag_rank_iff next_lock h2; unfold os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed; dsimp only
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 hhal, aFxWrap_of_inFix61 hri, w0, w7, dite_10_eq_1]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  by_cases hrg : 1 <= next_lock /\ next_lock <= 7
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; by_cases hrg : 1 <= next_lock /\ next_lock <= 7
   . rw [hr.1 hrg]; constructor <;> intro hc <;> omega
-  . rw [hr.2 (by omega)]; constructor <;> intro hc <;> omega
+  rw [hr.2 (by omega)]; constructor <;> intro hc <;> omega
 
 theorem dag_acquire_blocks_when_hal_held (held_rank hal_held next_lock : Int)
     (h1 : inFix61 held_rank) (hhal : inFix61 hal_held) (h2 : inFix61 next_lock)
@@ -630,12 +512,9 @@ theorem dag_acquire_blocks_when_hal_held (held_rank hal_held next_lock : Int)
   have hrb := dag_rank_bounds next_lock
   have hri : inFix61 (os_ui_proto_sm_os_ui_psm_dag_rank_typed next_lock) := by
     unfold inFix61; omega
-  unfold os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed
-  dsimp only
+  unfold os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed; dsimp only
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 hhal, aFxWrap_of_inFix61 hri, w0, w7, dite_10_eq_0]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  intro hc
-  exact absurd hc.1.1.1.1 hheld
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; intro hc; exact absurd hc.1.1.1.1 hheld
 
 theorem dag_acquire_strict_order (held_rank hal_held next_lock : Int)
     (h1 : inFix61 held_rank) (hhal : inFix61 hal_held) (h2 : inFix61 next_lock)
@@ -644,9 +523,7 @@ theorem dag_acquire_strict_order (held_rank hal_held next_lock : Int)
     held_rank < os_ui_proto_sm_os_ui_psm_dag_rank_typed next_lock /\
     os_ui_proto_sm_os_ui_psm_dag_rank_typed next_lock <= 7 := by
   have hpre := (dag_acquire_ok_iff held_rank hal_held next_lock h1 hhal h2).mp hok
-  have hr := (dag_rank_iff next_lock h2).1 (And.intro (hpre.2.2.2.1) (hpre.2.2.2.2.1))
-  rw [hr]
-  omega
+  have hr := (dag_rank_iff next_lock h2).1 (And.intro (hpre.2.2.2.1) (hpre.2.2.2.2.1)); rw [hr]; omega
 
 theorem dag_permit_is_innermost_leaf (hal_held next_lock : Int)
     (hhal : inFix61 hal_held) (h2 : inFix61 next_lock) :
@@ -654,9 +531,7 @@ theorem dag_permit_is_innermost_leaf (hal_held next_lock : Int)
   have hiff := dag_acquire_ok_iff 7 hal_held next_lock (by unfold inFix61; omega) hhal h2
   unfold os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed at hiff |-
   dsimp only at hiff |-
-  rw [dite_10_eq_0]; intro ht
-  have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
-  omega
+  rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht); omega
 
 theorem dag_hal_exception_ok_iff (hal_held held_rank next_lock : Int)
     (h1 : inFix61 hal_held) (h2 : inFix61 held_rank) (h3 : inFix61 next_lock) :
@@ -665,13 +540,11 @@ theorem dag_hal_exception_ok_iff (hal_held held_rank next_lock : Int)
   have hrb := dag_rank_bounds next_lock
   have hri : inFix61 (os_ui_proto_sm_os_ui_psm_dag_rank_typed next_lock) := by
     unfold inFix61; omega
-  have hr := dag_rank_iff next_lock h3
-  unfold os_ui_proto_sm_os_ui_psm_dag_hal_exception_ok_typed
+  have hr := dag_rank_iff next_lock h3; unfold os_ui_proto_sm_os_ui_psm_dag_hal_exception_ok_typed
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 hri, w0, w1, w7, dite_10_eq_1]
-  simp only [dite_bool_true_iff, decide_eq_true_eq]
-  by_cases hrg : 1 <= next_lock /\ next_lock <= 7
+  simp only [dite_bool_true_iff, decide_eq_true_eq]; by_cases hrg : 1 <= next_lock /\ next_lock <= 7
   . rw [hr.1 hrg]
-  . rw [hr.2 (by omega)]; constructor <;> intro hc <;> omega
+  rw [hr.2 (by omega)]; constructor <;> intro hc <;> omega
 
 theorem dag_hal_exception_blocks_non_permit_and_post_acquire (hal_held held_rank next_lock : Int)
     (h1 : inFix61 hal_held) (h2 : inFix61 held_rank) (h3 : inFix61 next_lock)
@@ -679,97 +552,74 @@ theorem dag_hal_exception_blocks_non_permit_and_post_acquire (hal_held held_rank
     os_ui_proto_sm_os_ui_psm_dag_hal_exception_ok_typed hal_held held_rank next_lock = 0 := by
   have hiff := dag_hal_exception_ok_iff hal_held held_rank next_lock h1 h2 h3
   unfold os_ui_proto_sm_os_ui_psm_dag_hal_exception_ok_typed at hiff |-
-  rw [dite_10_eq_0]; intro ht
-  have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
-  rcases hbad with h1b | h2b | h3b <;> omega
+  rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht); rcases hbad with h1b | h2b | h3b <;> omega
 
 theorem ver_is_stable_iff (ver : Int) (h : inFix61 ver) :
     os_ui_proto_sm_os_ui_psm_ver_is_stable_typed ver = 1 <->
     (0 <= ver /\ ver <= PSM_MAX_ID /\ ver % 2 = 0) := by
-  unfold os_ui_proto_sm_os_ui_psm_ver_is_stable_typed PSM_MAX_ID
-  rw [aFxWrap_of_inFix61 h, w0, wmax, dite_10_eq_1]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  by_cases hrg : 0 <= ver /\ ver <= 4503599627370495
-  . rw [two_mul_div_two_eq hrg.1 hrg.2]
-    constructor <;> intro hc <;> omega
-  . constructor <;> intro hc <;> omega
+  unfold os_ui_proto_sm_os_ui_psm_ver_is_stable_typed PSM_MAX_ID; rw [aFxWrap_of_inFix61 h, w0, wmax, dite_10_eq_1]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; by_cases hrg : 0 <= ver /\ ver <= 4503599627370495
+  . rw [two_mul_div_two_eq hrg.1 hrg.2]; constructor <;> intro hc <;> omega
+  constructor <;> intro hc <;> omega
 
 private theorem ver_is_stable_inFix61 (v : Int) :
     inFix61 (os_ui_proto_sm_os_ui_psm_ver_is_stable_typed v) := by
-  unfold os_ui_proto_sm_os_ui_psm_ver_is_stable_typed
-  split <;> unfold inFix61 <;> omega
+  unfold os_ui_proto_sm_os_ui_psm_ver_is_stable_typed; split <;> unfold inFix61 <;> omega
 
 theorem ver_snapshot_ok_iff (vb va : Int) (h1 : inFix61 vb) (h2 : inFix61 va) :
     os_ui_proto_sm_os_ui_psm_ver_snapshot_ok_typed vb va = 1 <->
     (0 <= vb /\ vb <= PSM_MAX_ID /\ vb % 2 = 0 /\ vb = va) := by
-  have hst := ver_is_stable_iff vb h1
-  have hin := ver_is_stable_inFix61 vb
+  have hst := ver_is_stable_iff vb h1; have hin := ver_is_stable_inFix61 vb
   unfold os_ui_proto_sm_os_ui_psm_ver_snapshot_ok_typed
   rw [aFxWrap_of_inFix61 hin, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, w1, dite_10_eq_1]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
-  constructor
-  . intro hc
-    have hok := hst.mp hc.1
-    exact (And.intro (hok.1) ((And.intro (hok.2.1) ((And.intro (hok.2.2) (hc.2))))))
-  . intro hpre
-    exact (And.intro (hst.mpr (And.intro (hpre.1) ((And.intro (hpre.2.1) (hpre.2.2.1))))) (hpre.2.2.2))
+  simp only [Bool.and_eq_true, decide_eq_true_eq]; constructor
+  . intro hc; have hok := hst.mp hc.1; exact (And.intro (hok.1) ((And.intro (hok.2.1) ((And.intro (hok.2.2) (hc.2))))))
+  intro hpre; exact (And.intro (hst.mpr (And.intro (hpre.1) ((And.intro (hpre.2.1) (hpre.2.2.1))))) (hpre.2.2.2))
 
 theorem ver_next_begin_update_to_updating (cur : Int)
     (hlo : 0 <= cur) (hhi : cur < PSM_MAX_ID) (heven : cur % 2 = 0) :
     os_ui_proto_sm_os_ui_psm_ver_next_typed cur 0 = cur + 1 /\
     os_ui_proto_sm_os_ui_psm_ver_is_stable_typed (os_ui_proto_sm_os_ui_psm_ver_next_typed cur 0) = 0 := by
-  unfold PSM_MAX_ID at hhi
-  have hc_in : inFix61 cur := by unfold inFix61; omega
+  unfold PSM_MAX_ID at hhi; have hc_in : inFix61 cur := by unfold inFix61; omega
   have hc1_in : inFix61 (cur + 1) := by unfold inFix61; omega
   have h1_in : inFix61 1 := by unfold inFix61; omega
-  have h2d := two_mul_div_two_eq hlo (by omega)
-  unfold os_ui_proto_sm_os_ui_psm_ver_next_typed
+  have h2d := two_mul_div_two_eq hlo (by omega); unfold os_ui_proto_sm_os_ui_psm_ver_next_typed
   rw [aFxWrap_of_inFix61 hc_in, w0, wmax, h2d]
   have hcond : (((decide ((0 : Int) = 0) && decide (cur >= 0)) && decide (cur < 4503599627370495)) &&
                 decide (cur = 2 * (cur / 2))) = true := by
     simp only [Bool.and_eq_true, decide_eq_true_eq]
     exact And.intro (And.intro (And.intro True.intro (by omega)) (by omega)) (by omega)
-  rw [dite_eq_left hcond, aFxAddInt_of_inFix61 hc_in h1_in hc1_in]
-  refine And.intro rfl ?_
-  have hst := ver_is_stable_iff (cur + 1) hc1_in
-  unfold os_ui_proto_sm_os_ui_psm_ver_is_stable_typed at hst |-
-  rw [dite_10_eq_0]; intro ht
-  have hbad := hst.mp ((dite_10_eq_1).mpr ht)
-  omega
+  rw [dite_eq_left hcond, aFxAddInt_of_inFix61 hc_in h1_in hc1_in]; refine And.intro rfl ?_
+  have hst := ver_is_stable_iff (cur + 1) hc1_in; unfold os_ui_proto_sm_os_ui_psm_ver_is_stable_typed at hst |-
+  rw [dite_10_eq_0]; intro ht; have hbad := hst.mp ((dite_10_eq_1).mpr ht); omega
 
 theorem ver_next_publish_or_recover_to_stable (cur ev : Int)
     (hlo : 0 <= cur) (hhi : cur < PSM_MAX_ID) (hodd : cur % 2 = 1)
     (hev : ev = 1 \/ ev = 3) :
     os_ui_proto_sm_os_ui_psm_ver_next_typed cur ev = cur + 1 /\
     os_ui_proto_sm_os_ui_psm_ver_is_stable_typed (os_ui_proto_sm_os_ui_psm_ver_next_typed cur ev) = 1 := by
-  unfold PSM_MAX_ID at hhi
-  have hc_in : inFix61 cur := by unfold inFix61; omega
+  unfold PSM_MAX_ID at hhi; have hc_in : inFix61 cur := by unfold inFix61; omega
   have hc1_in : inFix61 (cur + 1) := by unfold inFix61; omega
   have h1_in : inFix61 1 := by unfold inFix61; omega
   have hev_in : inFix61 ev := by unfold inFix61; omega
-  have h2d := two_mul_div_two_eq hlo (by omega)
-  unfold os_ui_proto_sm_os_ui_psm_ver_next_typed
+  have h2d := two_mul_div_two_eq hlo (by omega); unfold os_ui_proto_sm_os_ui_psm_ver_next_typed
   rw [aFxWrap_of_inFix61 hc_in, aFxWrap_of_inFix61 hev_in, w0, w1, w3, wmax, h2d]
   have hneg1 : Not ((((decide (ev = 0) && decide (cur >= 0)) && decide (cur < 4503599627370495)) &&
                     decide (cur = 2 * (cur / 2))) = true) := by
     simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
   have hpos2 : ((((decide (ev = 1) || decide (ev = 3)) && decide (cur >= 0)) && decide (cur < 4503599627370495)) &&
                 !(decide (cur = 2 * (cur / 2)))) = true := by
-    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not]
-    omega
-  rw [dite_eq_right hneg1, dite_eq_left hpos2, aFxAddInt_of_inFix61 hc_in h1_in hc1_in]
-  refine And.intro rfl ?_
+    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not]; omega
+  rw [dite_eq_right hneg1, dite_eq_left hpos2, aFxAddInt_of_inFix61 hc_in h1_in hc1_in]; refine And.intro rfl ?_
   exact (ver_is_stable_iff (cur + 1) hc1_in).mpr (And.intro (by omega) ((And.intro (by unfold PSM_MAX_ID; omega) (by omega))))
 
 theorem ver_next_crash_stall_preserves_updating (cur : Int)
     (hlo : 0 <= cur) (hhi : cur <= PSM_MAX_ID) (hodd : cur % 2 = 1) :
     os_ui_proto_sm_os_ui_psm_ver_next_typed cur 2 = cur /\
     os_ui_proto_sm_os_ui_psm_ver_is_stable_typed (os_ui_proto_sm_os_ui_psm_ver_next_typed cur 2) = 0 := by
-  unfold PSM_MAX_ID at hhi
-  have hc_in : inFix61 cur := by unfold inFix61; omega
+  unfold PSM_MAX_ID at hhi; have hc_in : inFix61 cur := by unfold inFix61; omega
   have hnext : os_ui_proto_sm_os_ui_psm_ver_next_typed cur 2 = cur := by
-    unfold os_ui_proto_sm_os_ui_psm_ver_next_typed
-    rw [w0, w1, w2, w3]
+    unfold os_ui_proto_sm_os_ui_psm_ver_next_typed; rw [w0, w1, w2, w3]
     have h1n : Not ((((decide ((2 : Int) = 0) && decide (aFxWrap cur >= 0)) && decide (aFxWrap cur < aFxWrap 4503599627370495)) &&
                      decide (aFxWrap cur = aFxWrap (aFxMulInt 2 (aFxDivInt cur 2)))) = true) := by
       simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
@@ -777,13 +627,9 @@ theorem ver_next_crash_stall_preserves_updating (cur : Int)
                      !(decide (aFxWrap cur = aFxWrap (aFxMulInt 2 (aFxDivInt cur 2))))) = true) := by
       simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]; omega
     rw [dite_eq_right h1n, dite_eq_right h2n]
-  rw [hnext]
-  refine And.intro rfl ?_
-  have hst := ver_is_stable_iff cur hc_in
+  rw [hnext]; refine And.intro rfl ?_; have hst := ver_is_stable_iff cur hc_in
   unfold os_ui_proto_sm_os_ui_psm_ver_is_stable_typed at hst |-
-  rw [dite_10_eq_0]; intro ht
-  have hbad := hst.mp ((dite_10_eq_1).mpr ht)
-  omega
+  rw [dite_10_eq_0]; intro ht; have hbad := hst.mp ((dite_10_eq_1).mpr ht); omega
 
 theorem ver_next_monotone (cur ev : Int)
     (hlo : 0 <= cur) (hhi : cur <= PSM_MAX_ID) (hev : inFix61 ev) :
@@ -793,23 +639,17 @@ theorem ver_next_monotone (cur ev : Int)
   have hc_in : inFix61 cur := by unfold inFix61; omega
   have h1_in : inFix61 1 := by unfold inFix61; omega
   unfold os_ui_proto_sm_os_ui_psm_ver_next_typed
-  rw [aFxWrap_of_inFix61 hc_in, aFxWrap_of_inFix61 hev, w0, w1, w3, wmax]
+  rw [aFxWrap_of_inFix61 hc_in, aFxWrap_of_inFix61 hev, w0, w1, w3, wmax]; split
+  . rename_i hc1; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc1
+    rw [aFxAddInt_of_inFix61 hc_in h1_in (by unfold inFix61; omega)]; omega
   split
-  . rename_i hc1
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc1
-    rw [aFxAddInt_of_inFix61 hc_in h1_in (by unfold inFix61; omega)]
-    omega
-  . split
-    . rename_i hc2
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hc2
-      rw [aFxAddInt_of_inFix61 hc_in h1_in (by unfold inFix61; omega)]
-      omega
-    . omega
+  . rename_i hc2; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc2
+    rw [aFxAddInt_of_inFix61 hc_in h1_in (by unfold inFix61; omega)]; omega
+  omega
 
 private theorem ver_snapshot_inFix61 (vb va : Int) :
     inFix61 (os_ui_proto_sm_os_ui_psm_ver_snapshot_ok_typed vb va) := by
-  unfold os_ui_proto_sm_os_ui_psm_ver_snapshot_ok_typed
-  split <;> unfold inFix61 <;> omega
+  unfold os_ui_proto_sm_os_ui_psm_ver_snapshot_ok_typed; split <;> unfold inFix61 <;> omega
 
 theorem burn_allowed_iff (unused tgt cgen lcgen dep ldep now dl lok fro qs vb va : Int)
     (h1 : inFix61 unused) (h2 : inFix61 tgt) (h3 : inFix61 cgen) (h4 : inFix61 lcgen)
@@ -824,22 +664,17 @@ theorem burn_allowed_iff (unused tgt cgen lcgen dep ldep now dl lok fro qs vb va
      0 <= dl /\ dl <= PSM_MAX_ID /\
      now <= dl /\ lok = 1 /\ fro = 0 /\ qs = 0 /\
      0 <= vb /\ vb <= PSM_MAX_ID /\ vb % 2 = 0 /\ vb = va) := by
-  have hsn := ver_snapshot_ok_iff vb va h12 h13
-  have hsn_in := ver_snapshot_inFix61 vb va
+  have hsn := ver_snapshot_ok_iff vb va h12 h13; have hsn_in := ver_snapshot_inFix61 vb va
   unfold os_ui_proto_sm_os_ui_psm_burn_allowed_typed PSM_MAX_ID at hsn |-
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
       aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, aFxWrap_of_inFix61 h6,
       aFxWrap_of_inFix61 h7, aFxWrap_of_inFix61 h8, aFxWrap_of_inFix61 h9,
       aFxWrap_of_inFix61 h10, aFxWrap_of_inFix61 h11, aFxWrap_of_inFix61 hsn_in,
-      w0, w1, wmax, dite_10_eq_1]
-  simp only [dite_bool_true_iff, decide_eq_true_eq]
-  constructor
+      w0, w1, wmax, dite_10_eq_1]; simp only [dite_bool_true_iff, decide_eq_true_eq]; constructor
   . intro hc
     let And.intro hu (And.intro ht (And.intro hc1 (And.intro hc2 (And.intro hce (And.intro hd1 (And.intro hd2 (And.intro hde (And.intro hn1 (And.intro hn2 (And.intro hdl1 (And.intro hdl2 (And.intro hndl (And.intro hlok (And.intro hfro (And.intro hqs (hsn1)))))))))))))))) := hc
-    have hv := hsn.mp hsn1
-    omega
-  . intro hpre
-    have hsn1 : os_ui_proto_sm_os_ui_psm_ver_snapshot_ok_typed vb va = 1 :=
+    have hv := hsn.mp hsn1; omega
+  . intro hpre; have hsn1 : os_ui_proto_sm_os_ui_psm_ver_snapshot_ok_typed vb va = 1 :=
       hsn.mpr (And.intro (hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) ((And.intro (hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) ((And.intro (hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2))))))
     omega
 
@@ -855,8 +690,7 @@ theorem burn_blocked_by_fence_or_stale_or_updating
   have hiff := burn_allowed_iff unused tgt cgen lcgen dep ldep now dl lok fro qs vb va
                  h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13
   unfold os_ui_proto_sm_os_ui_psm_burn_allowed_typed at hiff |-
-  rw [dite_10_eq_0]; intro ht
-  have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
+  rw [dite_10_eq_0]; intro ht; have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
   rcases hbad with hb | hb | hb | hb | hb | hb | hb | hb | hb | hb <;> omega
 
 -- Explicitly proves that every non-RUNNING quarantine state (PENDING=1, QUARANTINED=2,
@@ -869,10 +703,8 @@ theorem burn_blocked_by_non_running_qstates
     (h12 : inFix61 vb) (h13 : inFix61 va)
     (hqs : qs = 1 \/ qs = 2 \/ qs = 3) :
     os_ui_proto_sm_os_ui_psm_burn_allowed_typed unused tgt cgen lcgen dep ldep now dl lok fro qs vb va = 0 := by
-  unfold os_ui_proto_sm_os_ui_psm_burn_allowed_typed
-  rw [aFxWrap_of_inFix61 h11, w0, dite_10_eq_0]
-  simp only [dite_bool_true_iff, decide_eq_true_eq]
-  intro hc
+  unfold os_ui_proto_sm_os_ui_psm_burn_allowed_typed; rw [aFxWrap_of_inFix61 h11, w0, dite_10_eq_0]
+  simp only [dite_bool_true_iff, decide_eq_true_eq]; intro hc
   let And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro hq _))))))))))))))) := hc
   rcases hqs with rfl | rfl | rfl <;> omega
 
@@ -913,9 +745,7 @@ private theorem execXferTrace_absorbing_4 (trace : List XferStep) :
   | cons s rest ih =>
     cases s with
     | Event ev hev =>
-      unfold execXferTrace
-      rw [(xfer_next_state_terminal_absorbing ev hev).1]
-      exact ih
+      unfold execXferTrace; rw [(xfer_next_state_terminal_absorbing ev hev).1]; exact ih
 
 private theorem execXferTrace_absorbing_5 (trace : List XferStep) :
     execXferTrace 5 trace = 5 := by
@@ -924,9 +754,7 @@ private theorem execXferTrace_absorbing_5 (trace : List XferStep) :
   | cons s rest ih =>
     cases s with
     | Event ev hev =>
-      unfold execXferTrace
-      rw [(xfer_next_state_terminal_absorbing ev hev).2]
-      exact ih
+      unfold execXferTrace; rw [(xfer_next_state_terminal_absorbing ev hev).2]; exact ih
 
 -- Multi-step trace theorem 1: across ANY arbitrary List XferStep, once a reservation is
 -- CONSUMED(4) or SCRUBBED(5), it stays terminal forever (never returning to DETACHED(2) or
@@ -940,9 +768,7 @@ theorem xfer_trace_scrub_terminal (st : Int) (trace : List XferStep) :
   refine And.intro ?_ (And.intro ?_ ?_)
   . intro h4; subst h4; rw [execXferTrace_absorbing_4 trace]; omega
   . intro h5; subst h5; rw [execXferTrace_absorbing_5 trace]; omega
-  . intro h123
-    rw [xfer_next_state_fail_always_scrubs st h123]
-    exact execXferTrace_absorbing_5 trace
+  intro h123; rw [xfer_next_state_fail_always_scrubs st h123]; exact execXferTrace_absorbing_5 trace
 
 inductive TokStep where
   | Attempt (exp_len act_len retire_unsent : Int)
@@ -962,31 +788,25 @@ private theorem countDetaches_dead (tok : Int) (ht : inFix61 tok) (hne : Ne tok 
   | cons s rest ih =>
     cases s with
     | Attempt e a r h1 h2 h3 =>
-      unfold countDetaches
-      dsimp only
+      unfold countDetaches; dsimp only
       have hd0 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed tok e a = 0 := by
         unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed
         rw [aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, w1, wmax, dite_10_eq_0]
-        simp only [Bool.and_eq_true, decide_eq_true_eq]
-        intro hc; exact absurd hc.1.1.1 hne
+        simp only [Bool.and_eq_true, decide_eq_true_eq]; intro hc; exact absurd hc.1.1.1 hne
       have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed tok e a r = tok := by
         unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
         rw [hd0, aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 h3, w0, w1]
         have hn1 : Not ((decide (tok = 1) && decide (r = 1)) = true) := by
           simp only [Bool.and_eq_true, decide_eq_true_eq]; intro hc; exact absurd hc.1 hne
-        rw [dite_eq_right hn1]
-        by_cases hr0 : r = 0
-        . rw [dite_eq_left hr0]
-          have hn2 : Not (decide ((0 : Int) = 1) = true) := by decide
+        rw [dite_eq_right hn1]; by_cases hr0 : r = 0
+        . rw [dite_eq_left hr0]; have hn2 : Not (decide ((0 : Int) = 1) = true) := by decide
           rw [dite_eq_right hn2]
-        . rw [dite_eq_right hr0]
-          have hf : Not (false = true) := by decide
-          rw [dite_eq_right hf]
+        rw [dite_eq_right hr0]; have hf : Not (false = true) := by decide
+        rw [dite_eq_right hf]
       rw [hd0, hnt]
       have hne01 : Not ((decide (r = 0) && decide ((0 : Int) = 1)) = true) := by
         simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-      rw [ite_eq_right hne01, Nat.zero_add]
-      exact ih
+      rw [ite_eq_right hne01, Nat.zero_add]; exact ih
 
 -- Multi-step trace theorem 2: across ANY arbitrary List TokStep starting from READY(1),
 -- at most ONE detach succeeds across the entire trace (strict 1-send token linearity).
@@ -998,42 +818,30 @@ theorem xfer_trace_no_double_detach (trace : List TokStep) :
   | cons s rest ih =>
     cases s with
     | Attempt e a r h1 h2 h3 =>
-      unfold countDetaches
-      dsimp only
-      by_cases hr1 : r = 1
-      . subst hr1
-        have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a 1 = 3 :=
+      unfold countDetaches; dsimp only; by_cases hr1 : r = 1
+      . subst hr1; have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a 1 = 3 :=
           (xfer_next_token_retired_never_detaches e a e a h1 h2).1
         rw [hnt, countDetaches_dead 3 (by unfold inFix61; omega) (by omega) rest]
         have hf : Not ((decide ((1 : Int) = 0) && decide (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1)) = true) := by
           simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-        rw [ite_eq_right hf]
-        omega
+        rw [ite_eq_right hf]; omega
       . by_cases hr0 : r = 0
-        . subst hr0
-          by_cases hd1 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1
+        . subst hr0; by_cases hd1 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1
           . have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a 0 = 2 :=
               (xfer_next_token_detach_iff e a 0 h1 h2 (by unfold inFix61; omega)).mpr (And.intro rfl hd1)
-            rw [hd1, hnt, countDetaches_dead 2 (by unfold inFix61; omega) (by omega) rest]
-            split <;> omega
-          . have hd0 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 0 := by
-              unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed at hd1 |-
-              rw [dite_10_eq_0]; intro ht
-              exact hd1 ((dite_10_eq_1).mpr ht)
-            have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a 0 = 1 := by
-              unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
-              rw [hd0, w0, w1]
-              have hn1 : Not ((decide ((1 : Int) = 1) && decide ((0 : Int) = 1)) = true) := by decide
-              have h00 : (0 : Int) = 0 := rfl
-              have hn2 : Not (decide ((0 : Int) = 1) = true) := by decide
-              rw [dite_eq_right hn1, dite_eq_left h00, dite_eq_right hn2]
-            rw [hd0, hnt]
-            have hne01 : Not ((decide ((0 : Int) = 0) && decide ((0 : Int) = 1)) = true) := by decide
-            rw [ite_eq_right hne01, Nat.zero_add]
-            exact ih
+            rw [hd1, hnt, countDetaches_dead 2 (by unfold inFix61; omega) (by omega) rest]; split <;> omega
+          have hd0 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 0 := by
+            unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed at hd1 |-
+            rw [dite_10_eq_0]; intro ht; exact hd1 ((dite_10_eq_1).mpr ht)
+          have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a 0 = 1 := by
+            unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed; rw [hd0, w0, w1]
+            have hn1 : Not ((decide ((1 : Int) = 1) && decide ((0 : Int) = 1)) = true) := by decide
+            have h00 : (0 : Int) = 0 := rfl; have hn2 : Not (decide ((0 : Int) = 1) = true) := by decide
+            rw [dite_eq_right hn1, dite_eq_left h00, dite_eq_right hn2]
+          rw [hd0, hnt]; have hne01 : Not ((decide ((0 : Int) = 0) && decide ((0 : Int) = 1)) = true) := by decide
+          rw [ite_eq_right hne01, Nat.zero_add]; exact ih
         . have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a r = 1 := by
-            unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
-            rw [aFxWrap_of_inFix61 h3, w0, w1]
+            unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed; rw [aFxWrap_of_inFix61 h3, w0, w1]
             have hn1 : Not ((decide ((1 : Int) = 1) && decide (r = 1)) = true) := by
               simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
             have hf : Not (false = true) := by decide
@@ -1041,8 +849,7 @@ theorem xfer_trace_no_double_detach (trace : List TokStep) :
           rw [hnt]
           have hne0 : Not ((decide (r = 0) && decide (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1)) = true) := by
             simp only [Bool.and_eq_true, decide_eq_true_eq]; intro hc; exact hr0 hc.1
-          rw [ite_eq_right hne0, Nat.zero_add]
-          exact ih
+          rw [ite_eq_right hne0, Nat.zero_add]; exact ih
 
 -- ---- D2. Seqlock Slot-Reuse Safety ----
 
@@ -1101,72 +908,46 @@ private theorem stepSeq_preserves (st : SeqSlotState) (s : SeqStep) (hinv : seqI
     seqInv (stepSeq st s) /\ st.gen <= (stepSeq st s).gen := by
   cases s with
   | BeginWrite =>
-    unfold stepSeq; dsimp only
-    by_cases hw : st.writing = true
+    unfold stepSeq; dsimp only; by_cases hw : st.writing = true
     . simp only [hw, ite_true]; exact And.intro hinv (Int.le_refl st.gen)
-    . have hwf : st.writing = false := Bool.eq_false_iff.mpr hw
-      simp only [hwf, Bool.false_eq_true, ite_false]
-      split
-      . rename_i hrg
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hrg
-        have hev := hinv.2.2.2 hwf
-        have hb := (seq_begin_write_even_to_odd st.gen hrg.1 hrg.2).1 hev
-        rw [hb.1]
-        unfold seqInv; dsimp only
-        refine And.intro (And.intro (by omega) (And.intro (by unfold PSM_MAX_ID at hrg |-; omega)
-          (And.intro (fun _ => And.intro (by omega) rfl) (fun h => absurd h (by decide))))) (by omega)
-      . exact And.intro hinv (Int.le_refl st.gen)
+    have hwf : st.writing = false := Bool.eq_false_iff.mpr hw; simp only [hwf, Bool.false_eq_true, ite_false]; split
+    . rename_i hrg; simp only [Bool.and_eq_true, decide_eq_true_eq] at hrg; have hev := hinv.2.2.2 hwf
+      have hb := (seq_begin_write_even_to_odd st.gen hrg.1 hrg.2).1 hev; rw [hb.1]; unfold seqInv; dsimp only
+      refine And.intro (And.intro (by omega) (And.intro (by unfold PSM_MAX_ID at hrg |-; omega)
+        (And.intro (fun _ => And.intro (by omega) rfl) (fun h => absurd h (by decide))))) (by omega)
+    exact And.intro hinv (Int.le_refl st.gen)
   | CommitWrite =>
-    unfold stepSeq; dsimp only
-    by_cases hw : st.writing = true
-    . simp only [hw, Bool.not_true, Bool.false_eq_true, ite_false]
-      split
-      . rename_i hrg
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hrg
-        have hodd := (hinv.2.2.1 hw).1
-        have he := (seq_end_write_odd_to_even st.gen 1 hrg.1 hrg.2 (Or.inr rfl)).1 hodd
-        rw [he.1]
+    unfold stepSeq; dsimp only; by_cases hw : st.writing = true
+    . simp only [hw, Bool.not_true, Bool.false_eq_true, ite_false]; split
+      . rename_i hrg; simp only [Bool.and_eq_true, decide_eq_true_eq] at hrg; have hodd := (hinv.2.2.1 hw).1
+        have he := (seq_end_write_odd_to_even st.gen 1 hrg.1 hrg.2 (Or.inr rfl)).1 hodd; rw [he.1]
         unfold seqInv; dsimp only
         refine And.intro (And.intro (by omega) (And.intro (by unfold PSM_MAX_ID at hrg |-; omega)
           (And.intro (fun h => absurd h (by decide)) (fun _ => by omega)))) (by omega)
-      . exact And.intro hinv (Int.le_refl st.gen)
-    . have hwf : st.writing = false := Bool.eq_false_iff.mpr hw
-      simp only [hwf, Bool.not_false, ite_true]
       exact And.intro hinv (Int.le_refl st.gen)
+    have hwf : st.writing = false := Bool.eq_false_iff.mpr hw; simp only [hwf, Bool.not_false, ite_true]
+    exact And.intro hinv (Int.le_refl st.gen)
   | AbortWrite =>
-    unfold stepSeq; dsimp only
-    by_cases hw : st.writing = true
-    . simp only [hw, Bool.not_true, Bool.false_eq_true, ite_false]
-      split
-      . rename_i hrg
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hrg
-        have hodd := (hinv.2.2.1 hw).1
-        have he := (seq_end_write_odd_to_even st.gen 0 hrg.1 hrg.2 (Or.inl rfl)).1 hodd
-        rw [he.1]
+    unfold stepSeq; dsimp only; by_cases hw : st.writing = true
+    . simp only [hw, Bool.not_true, Bool.false_eq_true, ite_false]; split
+      . rename_i hrg; simp only [Bool.and_eq_true, decide_eq_true_eq] at hrg; have hodd := (hinv.2.2.1 hw).1
+        have he := (seq_end_write_odd_to_even st.gen 0 hrg.1 hrg.2 (Or.inl rfl)).1 hodd; rw [he.1]
         unfold seqInv; dsimp only
         refine And.intro (And.intro (by omega) (And.intro (by unfold PSM_MAX_ID at hrg |-; omega)
           (And.intro (fun h => absurd h (by decide)) (fun _ => by omega)))) (by omega)
-      . exact And.intro hinv (Int.le_refl st.gen)
-    . have hwf : st.writing = false := Bool.eq_false_iff.mpr hw
-      simp only [hwf, Bool.not_false, ite_true]
       exact And.intro hinv (Int.le_refl st.gen)
+    have hwf : st.writing = false := Bool.eq_false_iff.mpr hw; simp only [hwf, Bool.not_false, ite_true]
+    exact And.intro hinv (Int.le_refl st.gen)
   | Reassign nsid nep =>
-    unfold stepSeq; dsimp only
-    by_cases hw : st.writing = true
+    unfold stepSeq; dsimp only; by_cases hw : st.writing = true
     . simp only [hw, ite_true]; exact And.intro hinv (Int.le_refl st.gen)
-    . have hwf : st.writing = false := Bool.eq_false_iff.mpr hw
-      simp only [hwf, Bool.false_eq_true, ite_false]
-      split
-      . rename_i hrg
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hrg
-        have hev := hinv.2.2.2 hwf
-        have hrt := seq_write_roundtrip_advances_by_two st.gen 0 hrg.1 hrg.2 hev (Or.inl rfl)
-        dsimp only
-        rw [hrt]
-        unfold seqInv; dsimp only
-        refine And.intro (And.intro (by omega) (And.intro (by unfold PSM_MAX_ID at hrg |-; omega)
-          (And.intro (fun h => absurd h (by decide)) (fun _ => by omega)))) (by omega)
-      . exact And.intro hinv (Int.le_refl st.gen)
+    have hwf : st.writing = false := Bool.eq_false_iff.mpr hw; simp only [hwf, Bool.false_eq_true, ite_false]; split
+    . rename_i hrg; simp only [Bool.and_eq_true, decide_eq_true_eq] at hrg; have hev := hinv.2.2.2 hwf
+      have hrt := seq_write_roundtrip_advances_by_two st.gen 0 hrg.1 hrg.2 hev (Or.inl rfl); dsimp only; rw [hrt]
+      unfold seqInv; dsimp only
+      refine And.intro (And.intro (by omega) (And.intro (by unfold PSM_MAX_ID at hrg |-; omega)
+        (And.intro (fun h => absurd h (by decide)) (fun _ => by omega)))) (by omega)
+    exact And.intro hinv (Int.le_refl st.gen)
 
 -- Multi-step trace theorem 3: across ANY arbitrary List SeqStep, slot_gen is strictly
 -- non-decreasing and maintains exact parity (odd iff write-in-progress, published = 0 while writing).
@@ -1175,9 +956,7 @@ theorem seqlock_trace_monotone_gen (st : SeqSlotState) (trace : List SeqStep) (h
   induction trace generalizing st with
   | nil => unfold execSeqTrace; exact And.intro hinv (Int.le_refl st.gen)
   | cons s rest ih =>
-    unfold execSeqTrace
-    have hs := stepSeq_preserves st s hinv
-    have hr := ih (stepSeq st s) hs.1
+    unfold execSeqTrace; have hs := stepSeq_preserves st s hinv; have hr := ih (stepSeq st s) hs.1
     exact And.intro hr.1 (Int.le_trans hs.2 hr.2)
 
 -- Multi-step trace theorem 4: after ANY trace preserving seqInv, no reader ever accepts
@@ -1191,18 +970,16 @@ theorem seqlock_no_torn_or_stale_accept (st : SeqSlotState) (trace : List SeqSte
     let fin := execSeqTrace st trace
     (fin.writing = true \/ fin.published = 0 \/ Ne fin.sid req_sid \/ Ne fin.epoch req_ep \/ Ne fin.gen g2) ->
     os_ui_proto_sm_os_ui_psm_seq_reader_accept_typed fin.gen g2 fin.published fin.sid req_sid fin.epoch req_ep = 0 := by
-  dsimp only
-  have htr := (seqlock_trace_monotone_gen st trace hinv).1
+  dsimp only; have htr := (seqlock_trace_monotone_gen st trace hinv).1
   have hgin : inFix61 (execSeqTrace st trace).gen := by
     unfold seqInv PSM_MAX_ID at htr; unfold inFix61; omega
-  intro hbad
-  rcases hbad with hw | hnp | hns | hne | hng
+  intro hbad; rcases hbad with hw | hnp | hns | hne | hng
   . have hodd := (htr.2.2.1 hw).1
     exact seq_reader_rejects_torn_or_odd _ g2 _ _ req_sid _ req_ep hgin hg2 hpub htsid hrsid htep hrep (Or.inr hodd)
   . exact seq_reader_rejects_unpublished_or_stale_tag _ g2 _ _ req_sid _ req_ep hgin hg2 hpub htsid hrsid htep hrep (Or.inl (by omega))
   . exact seq_reader_rejects_unpublished_or_stale_tag _ g2 _ _ req_sid _ req_ep hgin hg2 hpub htsid hrsid htep hrep (Or.inr (Or.inl hns))
   . exact seq_reader_rejects_unpublished_or_stale_tag _ g2 _ _ req_sid _ req_ep hgin hg2 hpub htsid hrsid htep hrep (Or.inr (Or.inr hne))
-  . exact seq_reader_rejects_torn_or_odd _ g2 _ _ req_sid _ req_ep hgin hg2 hpub htsid hrsid htep hrep (Or.inl hng)
+  exact seq_reader_rejects_torn_or_odd _ g2 _ _ req_sid _ req_ep hgin hg2 hpub htsid hrsid htep hrep (Or.inl hng)
 
 -- Predicate: trace contains at least one active write/reassign step that strictly advances gen.
 def traceAdvancesGen (st : SeqSlotState) : List SeqStep -> Prop
@@ -1216,13 +993,9 @@ private theorem seqlock_trace_advances_gen_strict (st : SeqSlotState) (trace : L
   induction trace generalizing st with
   | nil => exact False.elim hadv
   | cons s rest ih =>
-    unfold execSeqTrace
-    have hs := stepSeq_preserves st s hinv
-    rcases hadv with hlt | hrest
-    . have hr := (seqlock_trace_monotone_gen (stepSeq st s) rest hs.1).2
-      omega
-    . have hlt := ih (stepSeq st s) hs.1 hrest
-      omega
+    unfold execSeqTrace; have hs := stepSeq_preserves st s hinv; rcases hadv with hlt | hrest
+    . have hr := (seqlock_trace_monotone_gen (stepSeq st s) rest hs.1).2; omega
+    have hlt := ih (stepSeq st s) hs.1 hrest; omega
 
 -- Proves that every enabled BeginWrite, CommitWrite, AbortWrite, or Reassign step strictly
 -- advances gen and therefore satisfies traceAdvancesGen on any continuation trace.
@@ -1236,48 +1009,29 @@ theorem seqlock_trace_write_step_advances_gen (st : SeqSlotState) (rest : List S
     ((st.writing = false /\ st.gen + 1 < PSM_MAX_ID) ->
       traceAdvancesGen st (.Reassign nsid nep :: rest)) := by
   refine And.intro ?_ (And.intro ?_ ?_)
-  . intro hpair
-    have hwf := hpair.1
-    have hhi := hpair.2
-    apply Or.inl
-    unfold stepSeq; dsimp only
+  . intro hpair; have hwf := hpair.1; have hhi := hpair.2; apply Or.inl; unfold stepSeq; dsimp only
     simp only [hwf, Bool.false_eq_true, ite_false]
     have hrg : (decide (0 <= st.gen) && decide (st.gen < PSM_MAX_ID)) = true := by
       simp only [Bool.and_eq_true, decide_eq_true_eq]; exact And.intro hinv.1 hhi
-    rw [ite_eq_left hrg]; dsimp only
-    have hb := (seq_begin_write_even_to_odd st.gen hinv.1 hhi).1 (hinv.2.2.2 hwf)
+    rw [ite_eq_left hrg]; dsimp only; have hb := (seq_begin_write_even_to_odd st.gen hinv.1 hhi).1 (hinv.2.2.2 hwf)
     rw [hb.1]; omega
-  . intro hpair
-    have hwt := hpair.1
-    have hhi := hpair.2
-    constructor
-    . apply Or.inl
-      unfold stepSeq; dsimp only
-      simp only [hwt, Bool.not_true, Bool.false_eq_true, ite_false]
+  . intro hpair; have hwt := hpair.1; have hhi := hpair.2; constructor
+    . apply Or.inl; unfold stepSeq; dsimp only; simp only [hwt, Bool.not_true, Bool.false_eq_true, ite_false]
       have hrg : (decide (0 <= st.gen) && decide (st.gen < PSM_MAX_ID)) = true := by
         simp only [Bool.and_eq_true, decide_eq_true_eq]; exact And.intro hinv.1 hhi
       rw [ite_eq_left hrg]; dsimp only
-      have he := (seq_end_write_odd_to_even st.gen 1 hinv.1 hhi (Or.inr rfl)).1 (hinv.2.2.1 hwt).1
-      rw [he.1]; omega
-    . apply Or.inl
-      unfold stepSeq; dsimp only
-      simp only [hwt, Bool.not_true, Bool.false_eq_true, ite_false]
-      have hrg : (decide (0 <= st.gen) && decide (st.gen < PSM_MAX_ID)) = true := by
-        simp only [Bool.and_eq_true, decide_eq_true_eq]; exact And.intro hinv.1 hhi
-      rw [ite_eq_left hrg]; dsimp only
-      have he := (seq_end_write_odd_to_even st.gen 0 hinv.1 hhi (Or.inl rfl)).1 (hinv.2.2.1 hwt).1
-      rw [he.1]; omega
-  . intro hpair
-    have hwf := hpair.1
-    have hhi := hpair.2
-    apply Or.inl
-    unfold stepSeq; dsimp only
-    simp only [hwf, Bool.false_eq_true, ite_false]
-    have hrg : (decide (0 <= st.gen) && decide (st.gen + 1 < PSM_MAX_ID)) = true := by
+      have he := (seq_end_write_odd_to_even st.gen 1 hinv.1 hhi (Or.inr rfl)).1 (hinv.2.2.1 hwt).1; rw [he.1]; omega
+    apply Or.inl; unfold stepSeq; dsimp only; simp only [hwt, Bool.not_true, Bool.false_eq_true, ite_false]
+    have hrg : (decide (0 <= st.gen) && decide (st.gen < PSM_MAX_ID)) = true := by
       simp only [Bool.and_eq_true, decide_eq_true_eq]; exact And.intro hinv.1 hhi
     rw [ite_eq_left hrg]; dsimp only
-    have hrt := seq_write_roundtrip_advances_by_two st.gen 0 hinv.1 hhi (hinv.2.2.2 hwf) (Or.inl rfl)
-    rw [hrt]; omega
+    have he := (seq_end_write_odd_to_even st.gen 0 hinv.1 hhi (Or.inl rfl)).1 (hinv.2.2.1 hwt).1; rw [he.1]; omega
+  intro hpair; have hwf := hpair.1; have hhi := hpair.2; apply Or.inl; unfold stepSeq; dsimp only
+  simp only [hwf, Bool.false_eq_true, ite_false]
+  have hrg : (decide (0 <= st.gen) && decide (st.gen + 1 < PSM_MAX_ID)) = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]; exact And.intro hinv.1 hhi
+  rw [ite_eq_left hrg]; dsimp only
+  have hrt := seq_write_roundtrip_advances_by_two st.gen 0 hinv.1 hhi (hinv.2.2.2 hwf) (Or.inl rfl); rw [hrt]; omega
 
 -- Multi-step trace theorem: models a real reader that snapshots gen1 := st.gen BEFORE executing
 -- an arbitrary trace containing at least one advancing write/reassign step (BeginWrite,
@@ -1292,8 +1046,7 @@ theorem seqlock_trace_pre_post_snapshot_rejects_write (st : SeqSlotState) (trace
     let gen2 := (execSeqTrace st trace).gen
     gen1 < gen2 /\
     os_ui_proto_sm_os_ui_psm_seq_reader_accept_typed gen1 gen2 pub tsid rsid tep rep = 0 := by
-  dsimp only
-  have hlt := seqlock_trace_advances_gen_strict st trace hinv hadv
+  dsimp only; have hlt := seqlock_trace_advances_gen_strict st trace hinv hadv
   have htr := (seqlock_trace_monotone_gen st trace hinv).1
   have hg1 : inFix61 st.gen := by unfold seqInv PSM_MAX_ID at hinv; unfold inFix61; omega
   have hg2 : inFix61 (execSeqTrace st trace).gen := by unfold seqInv PSM_MAX_ID at htr; unfold inFix61; omega
@@ -1347,29 +1100,20 @@ private theorem dagStep_strict (st : DagState) (s : DagStep)
   have hh_in : inFix61 st.hal_held := by unfold dagStateValid at hvs; unfold inFix61; omega
   cases s with
   | AcquireHal =>
-    unfold dagStepOk at hok
-    unfold dagStepNext dagStateValid dagStateRank; dsimp only
-    rw [ite_eq_left hok.1]
+    unfold dagStepOk at hok; unfold dagStepNext dagStateValid dagStateRank; dsimp only; rw [ite_eq_left hok.1]
     have h1ne0 : Not ((1 : Int) = 0) := by omega
-    rw [ite_eq_right h1ne0]
-    exact And.intro (And.intro (by omega) (And.intro (by omega) (Or.inr rfl))) (by omega)
+    rw [ite_eq_right h1ne0]; exact And.intro (And.intro (by omega) (And.intro (by omega) (Or.inr rfl))) (by omega)
   | AcquireDesktop lk hlk =>
-    unfold dagStepOk at hok
-    have hso := dag_acquire_strict_order st.cur_rank st.hal_held lk hr_in hh_in hlk hok
-    have hrb := dag_rank_bounds lk
-    unfold dagStepNext dagStateValid dagStateRank; dsimp only
-    rw [ite_eq_left hso.1]
+    unfold dagStepOk at hok; have hso := dag_acquire_strict_order st.cur_rank st.hal_held lk hr_in hh_in hlk hok
+    have hrb := dag_rank_bounds lk; unfold dagStepNext dagStateValid dagStateRank; dsimp only; rw [ite_eq_left hso.1]
     exact And.intro (And.intro hrb.1 (And.intro hrb.2 (Or.inl hso.1))) (by omega)
   | AcquireHalLeaf lk hlk =>
-    unfold dagStepOk at hok
-    have hex := (dag_hal_exception_ok_iff st.hal_held st.cur_rank lk hh_in hr_in hlk).mp hok
+    unfold dagStepOk at hok; have hex := (dag_hal_exception_ok_iff st.hal_held st.cur_rank lk hh_in hr_in hlk).mp hok
     have hrk : os_ui_proto_sm_os_ui_psm_dag_rank_typed lk = 7 := by
       rw [hex.2.2]; exact (dag_rank_iff 7 (by unfold inFix61; omega)).1 (by omega)
-    unfold dagStepNext dagStateValid dagStateRank; dsimp only
-    rw [hrk, hex.1, hex.2.1]
+    unfold dagStepNext dagStateValid dagStateRank; dsimp only; rw [hrk, hex.1, hex.2.1]
     have h1ne0 : Not ((1 : Int) = 0) := by omega
-    rw [ite_eq_right h1ne0]
-    exact And.intro (And.intro (by omega) (And.intro (by omega) (Or.inr rfl))) (by omega)
+    rw [ite_eq_right h1ne0]; exact And.intro (And.intro (by omega) (And.intro (by omega) (Or.inr rfl))) (by omega)
 
 private theorem dagChain_monotone (st : DagState) (chain : List DagStep)
     (hvs : dagStateValid st) (hval : validDagChain st chain) :
@@ -1377,12 +1121,9 @@ private theorem dagChain_monotone (st : DagState) (chain : List DagStep)
     (Ne chain [] -> dagStateRank st < dagStateRank (dagChainEnd st chain)) := by
   induction chain generalizing st with
   | nil =>
-    unfold dagChainEnd
-    exact And.intro (Int.le_refl _) (fun h => absurd rfl h)
+    unfold dagChainEnd; exact And.intro (Int.le_refl _) (fun h => absurd rfl h)
   | cons s rest ih =>
-    unfold dagChainEnd
-    have hs := dagStep_strict st s hvs hval.1
-    have hrec := ih (dagStepNext st s) hs.1 hval.2
+    unfold dagChainEnd; have hs := dagStep_strict st s hvs hval.1; have hrec := ih (dagStepNext st s) hs.1 hval.2
     exact And.intro (by omega) (fun _ => by omega)
 
 -- Multi-step trace theorem 5: strict deadlock freedom over the COMBINED (HAL + 7-lock) graph.
@@ -1394,11 +1135,7 @@ theorem dag_no_cycle (st : DagState) (chain : List DagStep)
     (hval : validDagChain st chain) :
     dagStateRank st < dagStateRank (dagChainEnd st chain) /\
     Ne (dagChainEnd st chain) st := by
-  have hm := (dagChain_monotone st chain hvs hval).2 hne
-  refine And.intro hm ?_
-  intro heq
-  rw [heq] at hm
-  omega
+  have hm := (dagChain_monotone st chain hvs hval).2 hne; refine And.intro hm ?_; intro heq; rw [heq] at hm; omega
 
 -- Multi-step trace theorem 6: after the P8 HAL-guard -> PermitLock(7) leaf exception,
 -- NO subsequent desktop lock acquisition (regular with hal_held=1 or hal_held=0, or HAL-exception)
@@ -1415,8 +1152,7 @@ theorem dag_hal_trace_no_followup (first_lock next_lock : Int)
   have hfl := (dag_hal_exception_ok_iff 1 0 first_lock (by unfold inFix61; omega) (by unfold inFix61; omega) h1).mp hex
   have hr1 : os_ui_proto_sm_os_ui_psm_dag_rank_typed first_lock = 7 := by
     rw [hfl.2.2]; exact (dag_rank_iff 7 (by unfold inFix61; omega)).1 (by omega)
-  rw [hr1]
-  refine And.intro rfl
+  rw [hr1]; refine And.intro rfl
     (And.intro (dag_permit_is_innermost_leaf 1 next_lock (by unfold inFix61; omega) h2)
       (And.intro (dag_permit_is_innermost_leaf 0 next_lock (by unfold inFix61; omega) h2) ?_))
   exact dag_hal_exception_blocks_non_permit_and_post_acquire 1 7 next_lock
@@ -1458,16 +1194,12 @@ private theorem execVerTrace_stays_odd (ver : Int) (trace : List VerStep)
     | Publish => exact False.elim hnpr
     | RecoverPublish => exact False.elim hnpr
     | CrashStall =>
-      unfold execVerTrace verStepCode
-      rw [(ver_next_crash_stall_preserves_updating ver hlo hhi hodd).1]
-      exact ih hnpr
+      unfold execVerTrace verStepCode; rw [(ver_next_crash_stall_preserves_updating ver hlo hhi hodd).1]; exact ih hnpr
     | BeginUpdate =>
       unfold execVerTrace verStepCode
       have hnoop : os_ui_proto_sm_os_ui_psm_ver_next_typed ver 0 = ver := by
-        unfold PSM_MAX_ID at hhi
-        have hvin : inFix61 ver := by unfold inFix61; omega
-        have h2d := two_mul_div_two_eq hlo hhi
-        unfold os_ui_proto_sm_os_ui_psm_ver_next_typed
+        unfold PSM_MAX_ID at hhi; have hvin : inFix61 ver := by unfold inFix61; omega
+        have h2d := two_mul_div_two_eq hlo hhi; unfold os_ui_proto_sm_os_ui_psm_ver_next_typed
         rw [aFxWrap_of_inFix61 hvin, w0, w1, w3, wmax, h2d]
         have hneg1 : Not ((((decide ((0 : Int) = 0) && decide (ver >= 0)) && decide (ver < 4503599627370495)) &&
                            decide (ver = 2 * (ver / 2))) = true) := by
@@ -1476,8 +1208,7 @@ private theorem execVerTrace_stays_odd (ver : Int) (trace : List VerStep)
                            !(decide (ver = 2 * (ver / 2)))) = true) := by
           simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]; omega
         rw [dite_eq_right hneg1, dite_eq_right hneg2]
-      rw [hnoop]
-      exact ih hnpr
+      rw [hnoop]; exact ih hnpr
 
 -- Multi-step trace theorem 7: once a version word enters UPDATING (odd), across ANY sequence of
 -- CrashStall / BeginUpdate steps with no Publish or RecoverPublish, the version word stays odd
@@ -1495,12 +1226,10 @@ theorem ver_trace_updating_blocks_burn (cur : Int) (trace : List VerStep)
     v_mid % 2 = 1 /\
     os_ui_proto_sm_os_ui_psm_burn_allowed_typed unused tgt cgen lcgen dep ldep now dl lok fro qs v_mid va = 0 /\
     cur < v_rec /\ v_rec % 2 = 0 /\ os_ui_proto_sm_os_ui_psm_ver_is_stable_typed v_rec = 1 := by
-  dsimp only
-  have hbeg := ver_next_begin_update_to_updating cur hlo (by unfold PSM_MAX_ID at hhi |-; omega) heven
+  dsimp only; have hbeg := ver_next_begin_update_to_updating cur hlo (by unfold PSM_MAX_ID at hhi |-; omega) heven
   rw [hbeg.1]
   have hmid := execVerTrace_stays_odd (cur + 1) trace (by omega) (by unfold PSM_MAX_ID at hhi |-; omega) (by omega) hnpr
-  rw [hmid]
-  have hrec := ver_next_publish_or_recover_to_stable (cur + 1) 3 (by omega) hhi (by omega) (Or.inr rfl)
+  rw [hmid]; have hrec := ver_next_publish_or_recover_to_stable (cur + 1) 3 (by omega) hhi (by omega) (Or.inr rfl)
   have hmid_in : inFix61 (cur + 1) := by unfold PSM_MAX_ID at hhi; unfold inFix61; omega
   have hblk := burn_blocked_by_fence_or_stale_or_updating unused tgt cgen lcgen dep ldep now dl lok fro qs (cur + 1) va
     h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 hmid_in h13 (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (by omega))))))))))
@@ -1556,18 +1285,14 @@ private theorem burn_trace_from_spent (trace : List BurnStep) :
     countBurns 0 trace = 0 /\ allBurnsSafe 0 trace := by
   induction trace with
   | nil =>
-    unfold countBurns allBurnsSafe
-    exact And.intro rfl True.intro
+    unfold countBurns allBurnsSafe; exact And.intro rfl True.intro
   | cons s rest ih =>
-    unfold countBurns allBurnsSafe burnStepOk
-    dsimp only
+    unfold countBurns allBurnsSafe burnStepOk; dsimp only
     have hp := burn_next_spent_permanent 0 s.tgt s.cgen s.lcgen s.dep s.ldep
                  s.now s.dl s.lok s.fro s.qs s.vb s.va
-                 s.h2 s.h3 s.h4 s.h5 s.h6 s.h7 s.h8 s.h9 s.h10 s.h11 s.h12 s.h13
-    rw [hp.2.2, hp.2.1]
+                 s.h2 s.h3 s.h4 s.h5 s.h6 s.h7 s.h8 s.h9 s.h10 s.h11 s.h12 s.h13; rw [hp.2.2, hp.2.1]
     have h0ne1 : Not ((0 : Int) = 1) := by omega
-    rw [ite_eq_right h0ne1, Nat.zero_add]
-    exact And.intro ih.1 (And.intro (fun h => absurd h h0ne1) ih.2)
+    rw [ite_eq_right h0ne1, Nat.zero_add]; exact And.intro ih.1 (And.intro (fun h => absurd h h0ne1) ih.2)
 
 -- Multi-step trace theorem 8: across ANY arbitrary List BurnStep starting from unused = 1,
 -- a receipt burns AT MOST ONCE across all epochs, and EVERY successful burn occurs strictly
@@ -1576,35 +1301,25 @@ theorem burn_trace_single_use_and_unlocked (trace : List BurnStep) :
     countBurns 1 trace <= 1 /\ allBurnsSafe 1 trace := by
   induction trace with
   | nil =>
-    unfold countBurns allBurnsSafe
-    exact And.intro (by omega) True.intro
+    unfold countBurns allBurnsSafe; exact And.intro (by omega) True.intro
   | cons s rest ih =>
-    unfold countBurns allBurnsSafe
-    dsimp only
-    by_cases hok : burnStepOk 1 s = 1
+    unfold countBurns allBurnsSafe; dsimp only; by_cases hok : burnStepOk 1 s = 1
     . have hpre := (burn_allowed_iff 1 s.tgt s.cgen s.lcgen s.dep s.ldep
                       s.now s.dl s.lok s.fro s.qs s.vb s.va
                       (by unfold inFix61; omega) s.h2 s.h3 s.h4 s.h5 s.h6 s.h7 s.h8
                       s.h9 s.h10 s.h11 s.h12 s.h13).mp hok
       have hsp : os_ui_proto_sm_os_ui_psm_burn_next_spent_typed 1 1 = 0 := by
         unfold os_ui_proto_sm_os_ui_psm_burn_next_spent_typed; rw [w1]; decide
-      have hrest := burn_trace_from_spent rest
-      rw [hok, hsp]
-      have h1eq1 : (1 : Int) = 1 := rfl
-      rw [ite_eq_left h1eq1]
-      refine And.intro (by rw [hrest.1]; omega) (And.intro ?_ hrest.2)
-      intro _
+      have hrest := burn_trace_from_spent rest; rw [hok, hsp]; have h1eq1 : (1 : Int) = 1 := rfl; rw [ite_eq_left h1eq1]
+      refine And.intro (by rw [hrest.1]; omega) (And.intro ?_ hrest.2); intro _
       exact (And.intro (hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.1) ((And.intro (hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) ((And.intro (hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) ((And.intro (hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hpre.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2))))))))
-    . have hok0 : burnStepOk 1 s = 0 := by
-        unfold burnStepOk os_ui_proto_sm_os_ui_psm_burn_allowed_typed at hok |-
-        rw [dite_10_eq_0]; intro ht
-        exact hok ((dite_10_eq_1).mpr ht)
-      have hkeep : os_ui_proto_sm_os_ui_psm_burn_next_spent_typed 1 0 = 1 := by
-        unfold os_ui_proto_sm_os_ui_psm_burn_next_spent_typed; rw [w0, w1]; decide
-      rw [hok0, hkeep]
-      have h0ne1 : Not ((0 : Int) = 1) := by omega
-      rw [ite_eq_right h0ne1, Nat.zero_add]
-      exact And.intro ih.1 (And.intro (fun h => absurd h h0ne1) ih.2)
+    have hok0 : burnStepOk 1 s = 0 := by
+      unfold burnStepOk os_ui_proto_sm_os_ui_psm_burn_allowed_typed at hok |-
+      rw [dite_10_eq_0]; intro ht; exact hok ((dite_10_eq_1).mpr ht)
+    have hkeep : os_ui_proto_sm_os_ui_psm_burn_next_spent_typed 1 0 = 1 := by
+      unfold os_ui_proto_sm_os_ui_psm_burn_next_spent_typed; rw [w0, w1]; decide
+    rw [hok0, hkeep]; have h0ne1 : Not ((0 : Int) = 1) := by omega
+    rw [ite_eq_right h0ne1, Nat.zero_add]; exact And.intro ih.1 (And.intro (fun h => absurd h h0ne1) ih.2)
 
 -- Multi-step trace theorem 9: once spent (unused = 0), across ANY future List BurnStep
 -- (arbitrary future display epochs, consumer generations, timestamps, and version words),
