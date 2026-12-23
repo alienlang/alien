@@ -666,6 +666,27 @@
       (list "lib/os/hal_flash_ej.aln")
       (list "bench/verify/os/typed_extract/OsFsFlashJournalTypedProofs.lean")
       "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-fs-wire-typed" "OsFsWireTypedExtracted"
+      "bench/verify/os/typed_extract/OsFsWireTypedExtracted.lean"
+      (list "lib/os/fs_wire.aln")
+      (list "bench/verify/os/typed_extract/OsFsWireTypedProofs.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-ipc-cap-typed" "OsIpcCapTypedExtracted"
+      "bench/verify/os/typed_extract/OsIpcCapTypedExtracted.lean"
+      (list "lib/os/access.aln" "lib/os/ref_ipc.aln")
+      (list "bench/verify/os/typed_extract/OsIpcCapTypedProofs.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-boot-keystore-typed" "OsBootKeystoreTypedExtracted"
+      "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean"
+      (list "lib/os/keystore.aln" "lib/os/boot_commit.aln" "lib/os/vault_sm.aln")
+      (list "bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
+    (rv-entry "os-net-hardening-typed" "OsNetHardeningTypedExtracted"
+      "bench/verify/os/typed_extract/OsNetHardeningTypedExtracted.lean"
+      (list "lib/os/net_quic_reasm.aln" "lib/os/net_h2.aln" "lib/os/net_wl_abi.aln"
+            "lib/os/net_wpan.aln" "lib/os/net_wl_failover.aln")
+      (list "bench/verify/os/typed_extract/OsNetHardeningTypedProofs.lean")
+      "./bench/verify/run_verify.aln --alienfs-extract")
     (rv-entry "os-whole-system-v4" "OsWholeSystemV4Extracted" "bench/verify/whole_v4/OsWholeSystemV4Extracted.lean"
       (list "lib/os/whole_v4_access.aln") (list "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean")
       "make crypto-extract")))
