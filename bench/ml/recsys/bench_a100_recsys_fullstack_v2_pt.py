@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 """PyTorch 2.8 A100 baseline + JSON merger for 9-Module Full-Stack RecSys v2 E2E."""
-import argparse, datetime, json, math, re, subprocess, time
+import argparse, sys
+from pathlib import Path
 import torch
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import (
+    gpu_hw_info,
+    short_git_sha,
+    software_info,
+    time_eager_and_cudagraph,
+    utc_now_iso,
+    write_compact_json,
+)
 
 def run_serve_pt(b_req, l_seq, iters=120):
     n = b_req * l_seq
@@ -75,23 +86,7 @@ def run_serve_pt(b_req, l_seq, iters=120):
         return mm @ wh
 
     with torch.no_grad():
-        for _ in range(25): fn()
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(iters): fn()
-        torch.cuda.synchronize()
-        eager_us = (time.perf_counter() - t0) * 1e6 / iters
-
-        cg = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(cg):
-            _o = fn()
-        for _ in range(25): cg.replay()
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(iters): cg.replay()
-        torch.cuda.synchronize()
-        cg_us = (time.perf_counter() - t0) * 1e6 / iters
-    return eager_us, cg_us
+        return time_eager_and_cudagraph(fn, warmup=25, iters=iters)
 
 def run_train_pt(b_req, l_seq, iters=40):
     n = b_req * l_seq
@@ -180,23 +175,7 @@ def run_train_pt(b_req, l_seq, iters=40):
             w_gu.copy_(p_m)
         return loss
 
-    for _ in range(10): fn()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters): fn()
-    torch.cuda.synchronize()
-    eager_us = (time.perf_counter() - t0) * 1e6 / iters
-
-    cg = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(cg):
-        _l = fn()
-    for _ in range(10): cg.replay()
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    for _ in range(iters): cg.replay()
-    torch.cuda.synchronize()
-    cg_us = (time.perf_counter() - t0) * 1e6 / iters
-    return eager_us, cg_us
+    return time_eager_and_cudagraph(fn, warmup=10, iters=iters)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -234,21 +213,20 @@ def main():
             }
         rows.append(row)
         print(f"V2 {cell:40s} alien={aus:7.1f}us pt_e={eu:7.1f}us pt_cg={cu:7.1f}us vs_e={eu/aus:.2f}x vs_cg={cu/aus:.2f}x")
-    git_sha = subprocess.check_output(["git", "rev-parse", "--short=9", "HEAD"]).decode().strip()
     doc = {
         "schema_version": 1,
         "suite": "a100_recsys_fullstack_v2_9mod_vs_pytorch",
         "provenance": {
-            "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "git_commit": git_sha,
+            "date_utc": utc_now_iso(),
+            "git_commit": short_git_sha(9),
             "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/recsys/bench_a100_recsys_fullstack_v2.aln --out-elf /tmp/bench_fsv2 && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_fsv2 --call main > /tmp/aln_fsv2.log",
             "reproduce_merge": "python3 bench/ml/recsys/bench_a100_recsys_fullstack_v2_pt.py --alien-log /tmp/aln_fsv2.log --out bench/ml/results_a100_recsys_fullstack_v2.json"
         },
-        "hardware": {"gpu": torch.cuda.get_device_name(0), "vram_gib": int(torch.cuda.get_device_properties(0).total_memory // (1024**3))},
-        "software": {"pytorch_version": torch.__version__, "cuda_version": torch.version.cuda},
+        "hardware": gpu_hw_info(),
+        "software": software_info(),
         "rows": rows,
     }
-    json.dump(doc, open(args.out, "w"), indent=2)
+    write_compact_json(args.out, doc)
     print("WROTE", args.out)
 
 if __name__ == "__main__":

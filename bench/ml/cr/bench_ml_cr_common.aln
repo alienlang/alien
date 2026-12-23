@@ -1,0 +1,19 @@
+;;; bench/ml/cr/bench_ml_cr_common.aln -- Shared helpers for bench/ml/cr/*.aln benchmark entry files.
+;;; Usage: (import bench_ml_cr_common :as bmc), compiled with --lib-dir lib.
+;;; Alien resolves imports only from the entry file's directory plus --lib-dir, so each bench/ml subdirectory
+;;; with shared helpers keeps one sibling bench_ml_<dir>_common.aln (bench/ml/bench_ml_common.aln is the root).
+
+(module bench_ml_cr_common
+  (import sh :as sh)
+  (import ml.runtime :as rt)
+  (export resolve-daemon!)
+
+  ;; Resolves executable $ALIEN_ML_RT_BIN or the source-fingerprinted daemon build; `who` prefixes build errors.
+  (def resolve-daemon! ((who str)) -> str (!io !fs !fs-ro !exec !try)
+    (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+      (cond
+        ((equal bin "")
+         (let ((r (rt/rt-build-daemon "." nil)))
+           (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat who " rt-build-daemon: " (format-sexp r))))))
+        ((sh/exec-p bin) bin)
+        (t (error "ALIEN_ML_RT_BIN is not executable"))))))

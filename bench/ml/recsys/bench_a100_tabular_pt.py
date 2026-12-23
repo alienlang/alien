@@ -10,9 +10,13 @@ bench/ml/results/results_a100_tabular.json.
 import argparse
 import json
 import math
+import sys
 import time
-from datetime import datetime, timezone
+from pathlib import Path
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import gpu_hw_info, software_info, utc_now_iso, write_compact_json
 
 
 def sync():
@@ -131,24 +135,16 @@ def main():
         "schema_version": 1,
         "suite": "a100_tabular_ple_node_vs_pytorch",
         "provenance": {
-            "date_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "date_utc": utc_now_iso(),
             "git_commit": args.git_commit,
             "reproduce_alien": "build/alien -O2 --lib-dir lib --file bench/ml/recsys/bench_a100_tabular.aln --out-elf /tmp/bench_a100_tab && /tmp/bench_a100_tab --call main -- --out /tmp/aln_tab.json",
             "reproduce_merge": "python3 bench/ml/recsys/bench_a100_tabular_pt.py --alien /tmp/aln_tab.json --out bench/ml/results/results_a100_tabular.json",
         },
-        "hardware": {
-            "gpu": torch.cuda.get_device_name(0),
-            "vram_gib": round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)),
-        },
-        "software": {
-            "pytorch_version": torch.__version__,
-            "cuda_version": torch.version.cuda,
-        },
+        "hardware": gpu_hw_info(round_vram=True),
+        "software": software_info(),
         "rows": merged,
     }
-    with open(args.out, "w") as f:
-        json.dump(out_obj, f, indent=2)
-        f.write("\n")
+    write_compact_json(args.out, out_obj)
     print(f"Wrote {args.out} ({len(merged)} cells)")
 
 

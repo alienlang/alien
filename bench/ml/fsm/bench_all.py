@@ -23,11 +23,15 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 import numpy as np
 import torch
 import xgrammar
 import llguidance
 import outlines_core
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 BENCH_SO = os.environ.get("ALIEN_FSM_BENCH_SO", os.path.join(os.path.dirname(__file__), "build", "libcpp_ref_bench.so"))
 lib = ctypes.CDLL(BENCH_SO)
@@ -581,6 +585,5 @@ if __name__ == "__main__":
     for vs in [32000, 128256, 151936]:
         all_res[str(vs)] = run_suite(vs, n_rounds=60)
     out_json = os.path.join(os.path.dirname(__file__), "results.json")
-    with open(out_json, "w") as f:
-        json.dump(all_res, f, indent=2)
+    write_compact_json(out_json, all_res)
     print(f"\nSaved {out_json}")

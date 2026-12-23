@@ -24,6 +24,7 @@
 (import ml.cuda_graph :as cg)
 (import sh :as sh)
 (import str :as s)
+(import bench_ml_cr_common :as bmc)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (pass bool)) -> bool
@@ -213,19 +214,11 @@
   (if (null ws) acc
     (steady-all! lt sym (cdr ws) iters rounds (append acc (steady-rows! lt sym (car ws) '(128 1000 4096 8192) iters rounds nil)))))
 
-;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
-(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
-  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-      ((sh/exec-p bin) bin)
-      (t (error "ALIEN_ML_RT_BIN is not executable")))))
-
 ;; Main entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((steps (env-int "ALIEN_BENCH_STEPS" 64)) (iters (env-int "ALIEN_BENCH_ITERS" 50))
          (rounds (env-int "ALIEN_BENCH_ROUNDS" 3))
-         (dir (sh/mktemp-dir "alien-cr11-bench")) (bin (resolve-daemon!))
+         (dir (sh/mktemp-dir "alien-cr11-bench")) (bin (bmc/resolve-daemon! "bench_cr11_sym_gemm"))
          (lt (start-env! dir bin "lt" "ALIEN_ML_SYM_GEMM=0"))
          (auto (start-env! dir bin "auto" "ALIEN_ML_SYM_GEMM=auto"))
          (ns (start-env! dir bin "nostall" "ALIEN_ML_SYM_GEMM=0 ALIEN_ML_LT_NO_STALL_CACHE=1"))

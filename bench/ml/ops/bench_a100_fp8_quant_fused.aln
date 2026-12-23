@@ -1,10 +1,10 @@
 ;;; bench/ml/ops/bench_a100_fp8_quant_fused.aln -- Reproducible A100 benchmark for ml.cuda_fp8_quant_fused
 ;;; (34-kernel pure --caps none FP8 E4M3FN / E5M2 quantize, dynamic amax, transpose, dual, dequant).
 
-(import str :as s)
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.cuda_fp8_quant_fused :as fp8)
+(import bench_ml_ops_common :as bmc)
 
 (def- unwrap ((who str) (r any)) -> any
   (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat who ": " (format-sexp r)))))
@@ -14,17 +14,6 @@
     ((null args) defv)
     ((and (equal (car args) key) (not (null (cdr args)))) (car (cdr args)))
     (t (arg-get (cdr args) key defv))))
-
-(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
-  (let* ((kl (rt/rt-kernel-list sess))
-         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
-    (if (fx> dhit 0) (cons 'ok dhit)
-      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
-        (if (eq (car ra) 'err) ra
-          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
-                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
-                 (_w (write-file path ptx)))
-            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
 
 (def- fill-dt! ((sess any) (dt sym) (n i64) (val f64)) -> i64 (!io !fs !net !exec !try)
   (let ((hf (unwrap "up" (rt/rt-fill sess 'f32 n val))))
@@ -49,7 +38,7 @@
          (hx (fill-dt! sess sdt n 0.37))
          (dq-pair (if (eq kind 'dequant)
                     (let* ((ht (unwrap "ctq" (fp8/fp8-quant-tensor-plan-compile!
-                                               (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx))
+                                               (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx))
                                                (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
                                                cfg r-x 1)))
                            (ot (unwrap "rtq" (rt/rt-plan-run sess (fp8/fp8handle-pid ht) (list hx) nil)))
@@ -63,11 +52,11 @@
          (in-hs (if (eq kind 'dequant) (list hq his) (list hx)))
          (t-c0 (sys-time-ns))
          (h (cond
-              ((eq kind 'tensor)    (unwrap "c" (fp8/fp8-quant-tensor-plan-compile! (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg r-x 1)))
-              ((eq kind 'rowwise)   (unwrap "c" (fp8/fp8-quant-rowwise-plan-compile! (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg r-x 1)))
-              ((eq kind 'transpose) (unwrap "c" (fp8/fp8-quant-transpose-plan-compile! (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg r-x 1)))
-              ((eq kind 'dual)      (unwrap "c" (fp8/fp8-quant-dual-plan-compile! (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg r-x 1)))
-              (t                    (unwrap "c" (fp8/fp8-dequant-plan-compile! (lambda ((nm str) (p str) (bx i64)) (load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg 0 r-dq 2)))))
+              ((eq kind 'tensor)    (unwrap "c" (fp8/fp8-quant-tensor-plan-compile! (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg r-x 1)))
+              ((eq kind 'rowwise)   (unwrap "c" (fp8/fp8-quant-rowwise-plan-compile! (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg r-x 1)))
+              ((eq kind 'transpose) (unwrap "c" (fp8/fp8-quant-transpose-plan-compile! (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg r-x 1)))
+              ((eq kind 'dual)      (unwrap "c" (fp8/fp8-quant-dual-plan-compile! (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg r-x 1)))
+              (t                    (unwrap "c" (fp8/fp8-dequant-plan-compile! (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx)) (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls)) cfg 0 r-dq 2)))))
          (t-c1 (sys-time-ns))
          (pid (fp8/fp8handle-pid h))
          (w-o (run-iters! sess pid in-hs nil 0 warm))

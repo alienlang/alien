@@ -7,13 +7,14 @@ can be compared apples-to-apples at matched thread counts and CPU affinity.
 """
 
 import argparse
-import json
 import math
 import os
 import platform
 import statistics
+import sys
 import tempfile
 import time
+from pathlib import Path
 
 import numpy as np
 import safetensors
@@ -21,6 +22,9 @@ import scipy.signal
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 
 def make_f32(shape, seed=0):
@@ -291,8 +295,7 @@ def main():
         "threads": args.threads,
         "rows": rows,
     }
-    with open(args.out_json, "w") as f:
-        json.dump(doc, f, indent=2)
+    write_compact_json(args.out_json, doc)
     for r in rows:
         if r["category"] == "istft":
             print(f"PT {r['name']:28s}  f64={r['torch_f64_ms']:8.3f} ms  f32={r['torch_f32_ms']:8.3f} ms  scipy={r['scipy_f64_ms']:8.3f} ms")

@@ -7,15 +7,18 @@ Matches Alien RecSys GPU Serving v3 exact architectures & batch sweep (B = 64..4
   3. Wukong-8L (D=2048, T=16, R=2048, D_emb=64, 8 FMB+LCB+RMSNorm blocks -> 4)
   4. HSTU-12L  (D=1024, H=8, Dh=128, S=4, FFN=2048, T=8, R=2048, D_emb=128, 12 blocks -> 4)
 """
-import json
 import math
 import os
 import sys
 import time
+from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _bench_common import write_compact_json
 
 HAS_FBGEMM = False
 try:
@@ -322,8 +325,7 @@ def main():
     del m4; torch.cuda.empty_cache()
 
     out_path = os.environ.get("PT_BENCH_JSON", "/tmp/alien-w7-r2/pt_bench.json")
-    with open(out_path, "w") as f:
-        json.dump(out, f, indent=2)
+    write_compact_json(out_path, out)
     print(f"\nWrote {out_path}")
 
 
