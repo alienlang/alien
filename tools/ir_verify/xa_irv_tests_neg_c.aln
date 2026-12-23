@@ -2741,3 +2741,245 @@
       (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-fs-stack-cases) (xav-air-neg-raw-s-cases)
       (xav-air-neg-wb1-cases) (xav-air-neg-str6-cases) (xav-air-neg-str6-seal-cases)
       (xav-air-neg-xbit-ord-cases) (xav-air-neg-call-ext-arity-cases) (xav-air-neg-ext-ind-cases)) nil))
+
+;; Relation proven on a branch edge: `cc` (x86-64 `jcc` / AArch64 `b.cond` spelling) when `taken`, else its negation.
+(def- xav-s-mpd-rel ((cc str) (taken bool)) -> sym
+  (let ((r (cond ((or (equal cc "b") (equal cc "c") (equal cc "nae") (equal cc "lo") (equal cc "cc")) 'ult)
+                 ((or (equal cc "be") (equal cc "na") (equal cc "ls")) 'ule)
+                 ((or (equal cc "a") (equal cc "nbe") (equal cc "hi")) 'ugt)
+                 ((or (equal cc "ae") (equal cc "nb") (equal cc "nc") (equal cc "hs") (equal cc "cs")) 'uge)
+                 ((or (equal cc "l") (equal cc "lt") (equal cc "nge")) 'slt)
+                 ((or (equal cc "le") (equal cc "ng")) 'sle)
+                 ((or (equal cc "g") (equal cc "gt") (equal cc "nle")) 'sgt)
+                 ((or (equal cc "ge") (equal cc "nl")) 'sge)
+                 ((equal cc "ns") 'ns) ((equal cc "s") 's)
+                 ((or (equal cc "eq") (equal cc "e") (equal cc "z")) 'eq) ((or (equal cc "ne") (equal cc "nz")) 'ne)
+                 (t 'none))))
+    (if taken r
+      (case r (ult 'uge) (uge 'ult) (ule 'ugt) (ugt 'ule) (slt 'sge) (sge 'slt) (sle 'sgt) (sgt 'sle) (ns 's) (s 'ns)
+        (eq 'ne) (ne 'eq) (else 'none)))))
+
+;; Refine state `st` with relation `rel` proven between compare operands `a` and `b` (`imm-p`: `b` is an immediate;
+;; `kind` 2: a `tst`/`test` self-compare where only signed and sign relations are meaningful, `16 + s`: `b` is an operand
+;; shifted right by `s`, usable only as a bound). An unsigned `a < b` against a valid slice-length bound `b` marks REGISTER
+;; `a` checked (`cpr`); a signed one marks it checked once `a` is known non-negative (`nnr`/`ubv`), else pending (`hir`).
+;; The bound's taint is recorded per register (`depr`) and charged where the checked register admits a dereference, so
+;; callers can never pass a memory-loaded value as a callee bound (Opus R3 M3 / Neon R3 H2). Numeric bounds (immediates,
+;; known constants, registers with a known `ubv`, or `2^50` for slice-length bounds) tighten the checked register's `ubv`.
+(def- xav-s-mpd-refine (st (a i64) b (imm-p bool) (rel sym) (n i64) (kind i64)) -> any
+  (if (or (null st) (eq rel 'none) (fx< a 0) (fx>= a n) (and (fx= kind 2) (case rel ((ult ule ugt uge) t) (else nil)))) st
+    (let* ((tv (at st 0)) (sl (at st 3)) (va (at tv a))
+           (b-reg (and (not imm-p) (fixnump b) (fx>= b 0) (fx< b n)))
+           (vb (if b-reg (at tv b) 0))
+           (b-chk (and b-reg (fx= kind 0)))
+           (sa (fx+ (if (fx>= kind 16) (fx- kind 16) 0) (if b-reg (get-or (at st 16) b 0) 0)))
+           (sa-a (get-or (at st 16) a 0))
+           (bnd-b (if imm-p (and (fixnump b) (fx>= b 0) (fx<= b 65536)) (and b-reg (not (fx= (fxand sl (xav-bit b)) 0)))))
+           (bnd-a (not (fx= (fxand sl (xav-bit a)) 0)))
+           (bnd-bs (or bnd-b (and b-chk (not (fx= (fxand (at st 14) (xav-bit b)) 0)))))
+           (bnd-as (or bnd-a (not (fx= (fxand (at st 14) (xav-bit a)) 0))))
+           (ub-b (if (fx>= kind 16) 0 (xav-s-mpd-ub-bnd st b imm-p (and b-reg (not (fx= (fxand sl (xav-bit b)) 0))))))
+           (ub-a (xav-s-mpd-ub-bnd st a nil bnd-a))
+           (kb (cond (imm-p b) ((and b-chk (has (at st 12) b)) (get (at st 12) b)) ((and (not imm-p) (fx= kind 0) (equal b 31) (fx= n 28)) 0) (t nil))))
+      (case rel
+        ((ult ule)
+         (let* ((s0 (if bnd-b (xav-s-mpd-chk st a vb sa) st))
+                (s1 (xav-s-mpd-ubr s0 a ub-b (eq rel 'ule) imm-p))
+                (la (cond ((has (at st 12) a) (get (at st 12) a)) (t (get-or (at st 11) a 0))))
+                (kl (if (and b-chk (fx>= la 1) (fx<= la 1073741824)) (if (eq rel 'ult) (fx+ la 1) la) 0)))
+           (if (fx> kl 0) (xav-s-mpd-set-lb s1 b kl) s1)))
+        ((ugt uge)
+         (let* ((kb2 (cond ((fixnump kb) kb) (b-chk (let ((l (get-or (at st 11) b 0))) (if (fx>= l 1) l nil))) (t nil)))
+                (kl (if (and (fixnump kb2) (fx>= kb2 1) (fx<= kb2 1073741824)) (if (eq rel 'ugt) (fx+ kb2 1) kb2) 0))
+                (s0 (if (fx> kl 0) (xav-s-mpd-set-lb st a kl) st)))
+           (if (not b-chk) s0 (xav-s-mpd-ubr (if bnd-a (xav-s-mpd-chk s0 b va sa-a) s0) b ub-a (eq rel 'uge) nil))))
+        ((slt sle) (let* ((s0 (if bnd-bs (xav-s-mpd-schk st a vb sa) st))
+                          (s1 (if (and b-chk (not (fx= a b))) (put s0 23 (put (at s0 23) a (fxor (get-or (at s0 23) a 0) (xav-bit b)))) s0))
+                          ;; `0 <= a <= b` (signed, unshifted) proves `b >= 0` (Sol R4b H4)
+                          (nn-a (xav-s-mpd-nn-p st a))
+                          (s2 (if (and b-chk nn-a) (xav-s-mpd-nn s1 b) s1))
+                          (ka (cond ((has (at st 12) a) (get (at st 12) a)) (nn-a (let ((l (get-or (at st 11) a 0))) (if (fx>= l 1) l nil))) (t nil)))
+                          (kl (if (and b-chk (fixnump ka) (fx>= ka 1) (fx<= ka 1073741824)) (if (eq rel 'slt) (fx+ ka 1) ka) 0))
+                          (s3 (if (fx> kl 0) (xav-s-mpd-set-lb s2 b kl) s2)))
+                     (if nn-a (xav-s-mpd-ubr s3 a ub-b (eq rel 'sle) imm-p) s3)))
+        ((sgt sge) (let* ((nn-b (and b-chk (xav-s-mpd-nn-p st b)))
+                          (s0 (if (and b-chk (not (fx= a b))) (put st 23 (put (at st 23) b (fxor (get-or (at st 23) b 0) (xav-bit a)))) st))
+                          (s1 (if (or (and (fixnump kb) (fx>= kb 0)) nn-b) (xav-s-mpd-nn s0 a) s0))
+                          (kb2 (cond ((fixnump kb) kb) (nn-b (let ((l (get-or (at st 11) b 0))) (if (fx>= l 1) l nil))) (t nil)))
+                          (kl (if (and (fixnump kb2) (fx>= kb2 1) (fx<= kb2 1073741824)) (if (eq rel 'sgt) (fx+ kb2 1) kb2) 0))
+                          (s2 (if (fx> kl 0) (xav-s-mpd-set-lb s1 a kl) s1)))
+                     (if (not b-chk) s2
+                       (let ((s3 (if bnd-as (xav-s-mpd-schk s2 b va sa-a) s2)))
+                         (if (xav-s-mpd-nn-p s2 b) (xav-s-mpd-ubr s3 b ub-a (eq rel 'sge) nil) s3)))))
+        (ns (if (fx= kind 2) (xav-s-mpd-nn st a) st))
+        (eq (if (and (fx< kind 16) (fixnump kb)) (xav-s-mpd-eqk st a kb) st))
+        (else st)))))
+
+;; Refine `st` for x86-64 `op 388` (`cmp a, [ea]`) against aligned own-frame slot `ea < 0`.
+(def- xav-s-mpd-refine-mem (st (a i64) (ea i64) (rel sym)) -> any
+  (if (or (null st) (eq rel 'none) (fx< a 0) (fx>= a 16) (fx>= ea 0) (not (fx= (fxand ea 7) 0))) st
+    (let* ((sv (get-or (at st 25) ea 0)) (fl (fxand sv 255))
+           (mt (xav-s-mpd-stk-rd (at st 1) ea))
+           (bnd-m (not (fx= (fxand fl 1) 0))) (bnd-ms (not (fx= (fxand fl 3) 0)))
+           (bnd-a (not (fx= (fxand (at st 3) (xav-bit a)) 0)))
+           (va (at (at st 0) a)))
+      (case rel
+        ((ult ule) (if bnd-m (xav-s-mpd-ubr (xav-s-mpd-chk st a mt 0) a 1125899906842624 (eq rel 'ule) nil) st))
+        ((slt sle) (let ((s1 (if bnd-ms (xav-s-mpd-schk st a mt 0) st)))
+                     (if (and bnd-m (xav-s-mpd-nn-p st a)) (xav-s-mpd-ubr s1 a 1125899906842624 (eq rel 'sle) nil) s1)))
+        ((ugt uge) (if (not bnd-a) st
+                     (put (put st 25 (put (at st 25) ea (fxor sv 4))) 26 (put (at st 26) ea va))))
+        (else st)))))
+
+;; Exclusive bound of compare operand `b` for interval facts: its constant or `ubv`, else `2^50` for a slice-length bound
+;; register (`sl-p`; valid slice lengths stay below `2^50`, and the check charges `b` to every caller like any bound).
+(def- xav-s-mpd-ub-bnd (st b (imm-p bool) (sl-p bool)) -> i64
+  (let ((u (xav-s-mpd-ub-op st b imm-p))) (if (and (fx= u 0) sl-p) 1125899906842624 u)))
+
+;; Set `ubv[r]` from a proven `r < B` (`incl`: `r <= B`) where `ub` is the exclusive bound of operand `B` (`B <= ub - 1`):
+;; a numeric bound replaces the current one unless that would loosen a bound `<= 65537` (so loop counters reach a stable
+;; bound in one pass), while the `2^50` slice-length bound only ever tightens.
+(def- xav-s-mpd-ubr (st (r i64) (ub i64) (incl bool) (k-p bool)) -> vec
+  (if (fx<= ub 0) st
+    (let ((u (if incl ub (fx- ub 1))))
+      (if (fx< u 1) st (xav-s-mpd-ubp st r u (not (fx= ub 1125899906842624)))))))
+
+;; Mark register `r` checked, charging bound taint `bt` (`depr[r]`).
+;; Mark register `r` checked, charging bound taint `bt` (`depr[r]`) with left-shift allowance `sa` (`sha[r]`, `0` = none);
+;; through `rel[r] = (src, off)` with `off >= 0` and `src >= 0`, `src <= r` is checked by the same bound.
+(def- xav-s-mpd-chk (st (r i64) (bt i64) (sa i64)) -> vec
+  (let* ((s1 (xav-s-mpd-chk-fwd (xav-s-mpd-chk1 st r bt sa) st r bt)) (v (get-or (at st 17) r 0))
+         (src (fx- (fxshr v 24) 1)) (off (fx- (fxand v 16777215) 8388608)) (nns (and (not (fx= v 0)) (xav-s-mpd-nn-p st src))))
+    (if (fx= v 0) s1
+      ;; `src` (when `off >= 0`) and siblings `d = src + off_d <= r` (`0 <= off_d` with `src >= 0`, or `d >= 0`)
+      (map-fold (lambda ((ac vec) (d i64) (vd i64)) -> vec
+                  (let ((od (fx- (fxand vd 16777215) 8388608)))
+                    (if (or (fx= d r) (not (fx= (fx- (fxshr vd 24) 1) src)) (fx> od off)
+                            (not (or (and nns (fx>= od 0)) (xav-s-mpd-nn-p st d))))
+                      ac (xav-s-mpd-chk1 ac d bt 0))))
+                (if (and nns (fx>= off 0)) (xav-s-mpd-chk1 s1 src bt 0) s1) (at st 17)))))
+
+;; Registers `d = r + off_d` with `off_d == 0`, or `off_d < 0` and `d >= 0`, are checked by `r`'s bound.
+(def- xav-s-mpd-chk-fwd (s1 st (r i64) (bt i64)) -> vec
+  (if (fx= (map-len (at st 17)) 0) s1
+    (map-fold (lambda ((ac vec) (d i64) (vd i64)) -> vec
+                (let ((od (fx- (fxand vd 16777215) 8388608)))
+                  (if (or (fx= d r) (not (fx= (fx- (fxshr vd 24) 1) r)) (fx> od 0) (and (fx< od 0) (not (xav-s-mpd-nn-p st d)))) ac
+                    (xav-s-mpd-chk1 ac d bt 0))))
+              s1 (at st 17))))
+
+(def- xav-s-mpd-chk1 (st (r i64) (bt i64) (sa i64)) -> vec
+  (let* ((rb (xav-bit r))
+         (keep0 (and (not (fx= (fxand (at st 2) rb) 0)) (fx= (at (at st 10) r) 0)))
+         (nbt (if keep0 0 bt))
+         (s1 (put (put st 2 (fxor (at st 2) rb)) 10 (put (at st 10) r nbt)))
+         (s2 (if (fx> sa 0) (put s1 15 (put (at s1 15) r sa)) s1)))
+    (if (not (has (at s2 24) r)) s2
+      (let ((ea (get (at s2 24) r)))
+        (put (put s2 25 (put (at s2 25) ea (fxor (get-or (at s2 25) ea 0) 4)))
+             26 (put (at s2 26) ea nbt))))))
+
+;; Signed upper bound on register `r`: checked when `r` is known non-negative, else pending (`hir`) until it is.
+(def- xav-s-mpd-schk (st (r i64) (bt i64) (sa i64)) -> vec
+  (if (xav-s-mpd-nn-p st r) (xav-s-mpd-chk st r bt sa)
+    (let ((s1 (put (put st 8 (fxor (at st 8) (xav-bit r))) 10 (if (fx= bt 0) (at st 10) (put (at st 10) r (fxor (at (at st 10) r) bt))))))
+      (if (fx> sa 0) (put s1 15 (put (at s1 15) r sa)) s1))))
+
+;; Register `r` (and every `orm[r]` and `sge[r]` register) is non-negative (`nnr`); pending signed upper bounds become
+;; complete checks, and `rsl[r]` records `nn` on the backing own-frame slot.
+(def- xav-s-mpd-nn (st (r i64)) -> vec
+  (let* ((rb (fxor (xav-bit r) (fxor (get-or (at st 19) r 0) (get-or (at st 23) r 0))))
+         (s1 (put st 13 (fxor (at st 13) rb)))
+         (s2 (put (put s1 2 (fxor (at s1 2) (fxand (at st 8) rb))) 3 (fxor (at s1 3) (fxand (at st 14) rb)))))
+    (if (not (has (at s2 24) r)) s2
+      (let* ((ea (get (at s2 24) r)) (ov (get-or (at s2 25) ea 0)))
+        (if (not (fx= (fxand ov 16) 0)) s2 (put s2 25 (put (at s2 25) ea (fxor ov 16))))))))
+
+;; `orm[d]` for `d = a | b` written over registers `a`/`b` (sign-bit sources other than `d` itself).
+(def- xav-s-mpd-orm-set (st0 st (d i64) a b) -> vec
+  (if (not (and (fixnump a) (fixnump b) (fx>= a 0) (fx< a 36) (fx>= b 0) (fx< b 36) (fx>= d 0) (fx< d 36))) st
+    (let ((m (fxand (fxor (fxor (xav-bit a) (get-or (at st0 19) a 0)) (fxor (xav-bit b) (get-or (at st0 19) b 0)))
+                    (fxxor (xav-bit d) 68719476735))))
+      (if (fx= m 0) st (put st 19 (put (at st 19) d m))))))
+
+;; Dereference taint of `[base + (index << sh)]` (`bt`/`it` taints, `ir` = index register or `-1`, `sh` = log2 scale):
+;; applies scale-aware `xav-s-mpd-opchk` (Sol R4b H3) and charges bound taint as bound-only bits for arg registers.
+(def- xav-s-mpd-deref-taint ((bt i64) (it i64) (ir i64) (sh i64) cur) -> i64
+  (let ((chk (xav-s-mpd-opchk cur ir sh)) (is-x64 (fx= (vec-len (at cur 0)) 16)))
+    (fxor (fxand (xav-s-mpd-add-taint bt it nil chk is-x64) 1125899906842623)
+          (if chk (xav-s-mpd-as-bound (at (at cur 10) ir) is-x64) 0))))
+
+;; Summary bits for entry sources `t` used only as bounds: argument registers (x86-64 GPRs, AArch64 `x0..x7`) move to the
+;; bound-only region (bit `26 + r` / `36 + r`), where a caller may pass a memory-loaded value it has itself bounds-checked
+;; against a slice length; existing bound-only bits stay bound-only and every other source stays a dereference bit.
+(def xav-s-mpd-as-bound ((t0 i64) (is-x64 bool)) -> i64
+  (let* ((rm (if is-x64 65535 255)) (off (if is-x64 26 36)) (dm (if is-x64 67108863 68719476735))
+         (t1 (fxand t0 dm)) (bo (fxand (fxand t0 1125899906842623) (fxxor dm 1125899906842623))))
+    (fxor bo (fxor (fxand t1 (fxxor rm dm)) (fxshl (fxand t1 rm) off)))))
+
+;; A callee summary as seen by a caller's own summary: bound-only bits count as dereference bits (only a direct caller
+;; may satisfy them with its own bounds checks).
+(def xav-s-mpd-bound-as-deref ((cd i64) (is-x64 bool)) -> i64
+  (let ((n (if is-x64 26 36)) (rm (if is-x64 65535 255)))
+    (fxor (fxand cd (fx- (fxshl 1 n) 1)) (fxand (fxshr cd n) rm))))
+
+;; `d = a + b` taint where a checked operand register (`ra`/`rb`, or `-1`) folds into the other operand, carrying the
+;; bound taint its check relied on in the bound-only region (charged as bound-only wherever `d` is dereferenced).
+(def- xav-s-mpd-sum-taint ((ta i64) (tb i64) (ra i64) (rb i64) cur) -> i64
+  (let ((is-x64 (fx= (vec-len (at cur 0)) 16)))
+    (xav-s-mpd-drv (fxor (xav-s-mpd-add-taint ta tb (xav-s-mpd-rchk-p cur ra) (xav-s-mpd-rchk-p cur rb) is-x64)
+                         (xav-s-mpd-as-bound (xav-s-mpd-sum-dep cur ra rb) is-x64)))))
+
+;; True when operand register `r` shifted left by `sh` is a checked value: a complete check whose `len >> s` allowance
+;; covers `sh`, or a known bound still `<= 65537` after the shift.
+(def- xav-s-mpd-opchk (cur (r i64) (sh i64)) -> bool
+  (cond ((or (fx< r 0) (fx>= r 36)) nil) ((fx= sh 0) (xav-s-mpd-rchk-p cur r))
+        (t (let ((u (xav-s-mpd-ub-shl (xav-s-mpd-ub cur r) sh)))
+             (or (and (fx>= u 1) (fx<= u 65537))
+                 (and (fx>= (get-or (at cur 15) r 0) sh) (xav-s-mpd-rchk-p cur r)))))))
+
+;; Bound taint charged when checked operand registers `ra`/`rb` fold into a sum.
+(def- xav-s-mpd-sum-dep (cur (ra i64) (rb i64)) -> i64
+  (fxor (if (xav-s-mpd-rchk-p cur ra) (at (at cur 10) ra) 0) (if (xav-s-mpd-rchk-p cur rb) (at (at cur 10) rb) 0)))
+
+;; Step x86-64 `mp-deref` over one function body (`cur` = state, `lm` = label states, `res` = dereferenced entry sources).
+(def- xav-s-mpd-x64-fn ((insts list) (dm xai-str-int-map) (ipra map) cur (lm map) (res i64) prev) -> (values map i64)
+  (if (null insts) (values lm res)
+    (let* ((ins (car insts)) (op (car ins)) (rest (cdr insts)))
+      (cond
+        ((fx= op 0)
+         (let* ((k (xav-lbl-key (xav-i1 ins))) (j (xav-s-mpd-join cur (get-or lm k nil) 16 16)))
+           (xav-s-mpd-x64-fn rest dm ipra j (if (null j) lm (put lm k j)) res nil)))
+        ((null cur) (xav-s-mpd-x64-fn rest dm ipra nil lm res nil))
+        ((or (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267)) (xav-s-mpd-x64-fn rest dm ipra cur lm res prev))
+        ((or (fx= op 21) (fx= op 75)) (xav-s-mpd-x64-fn rest dm ipra nil lm res nil))
+        ((or (fx= op 5) (fx= op 6))
+         (let* ((cc (xav-i1 ins)) (tgt (xav-i2 ins))
+                (pop (if (pairp prev) (car prev) -1))
+                (sgn-p (and (pairp prev) (or (equal cc "s") (equal cc "ns")) (fixnump (xav-i1 prev))
+                            (or (fx= pop 11) (fx= pop 12) (fx= pop 23) (fx= pop 24) (fx= pop 25) (fx= pop 26) (fx= pop 27)
+                                (fx= pop 31) (fx= pop 32) (fx= pop 33))))
+                (sub-p (and (pairp prev) (fx= pop 12) (fixnump (xav-i1 prev)) (fixnump (xav-i2 prev))
+                            (fx>= (xav-i2 prev) 0) (fx<= (xav-i2 prev) 65536)
+                            (or (equal cc "l") (equal cc "le") (equal cc "g") (equal cc "ge"))))
+                (mem-p (and (pairp prev) (fx= pop 388) (fixnump (xav-i1 prev)) (fixnump (xav-i2 prev)) (fixnump (xav-i3 prev))))
+                (mea (if mem-p (xav-s-mpd-fea (xav-i2 prev) (xav-i3 prev) (at cur 5) (at cur 6) (at cur 7) 4 5) nil))
+                (cmp-p (and (pairp prev) (or (fx= pop 22) (fx= pop 10) (and (fx= pop 28) (equal (xav-i1 prev) (xav-i2 prev)))
+                                             sgn-p sub-p)))
+                (a (if (or cmp-p mem-p) (xav-i1 prev) -1))
+                (b (cond ((not cmp-p) nil) ((or (fx= pop 28) sgn-p sub-p) 0) (t (xav-i2 prev))))
+                (imm-p (or (fx= pop 10) (fx= pop 28) sgn-p sub-p))
+                (rel-t (xav-s-mpd-rel cc t))
+                (rel-f (xav-s-mpd-rel cc nil))
+                (kind (if (or (fx= pop 28) sgn-p sub-p) 2 0))
+                (st-t (cond ((and mem-p (fixnump mea) (fx< mea 0)) (xav-s-mpd-refine-mem cur a mea rel-t))
+                            ((and cmp-p (fixnump a)) (xav-s-mpd-refine cur a b imm-p rel-t 16 kind))
+                            (t cur)))
+                (st-f (cond ((and mem-p (fixnump mea) (fx< mea 0)) (xav-s-mpd-refine-mem cur a mea rel-f))
+                            ((and cmp-p (fixnump a)) (xav-s-mpd-refine cur a b imm-p rel-f 16 kind))
+                            (t cur)))
+                (lm1 (if (and (stringp tgt) (or (has dm tgt) (xav-trap-label-p tgt))) lm
+                       (let ((k (xav-lbl-key tgt))) (put lm k (xav-s-mpd-join (get-or lm k nil) st-t 16 16))))))
+           (xav-s-mpd-x64-fn rest dm ipra st-f lm1 res ins)))
+        (t (xav-s-mpd-x64-fn rest dm ipra (xav-s-mpd-x64-st ins op cur ipra)
+             (xav-s-mpd-x64-lm ins op cur lm dm) (fxor res (xav-s-mpd-x64-res ins op cur dm)) ins))))))

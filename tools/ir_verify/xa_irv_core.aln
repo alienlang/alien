@@ -2864,3 +2864,106 @@
                          (xav-a64-csp-tmap-set-fresh tm1a j d))))
              (xav-a64-csp-tmap-csel st tm0 tm2 d r1 r2 gcs)))
           (t (xav-a64-csp-tmap-fresh-wm tm1a wm j 0)))))))
+
+;; Merge the small integer maps at each key of `ks` (lower bounds, intervals, `len - k` provenance, non-negative slots).
+(def- xav-s-put-imap-inter-ks ((f xai-fp-map) (fpm1 xai-fp-map) (fpm2 xai-fp-map) (ks list)) -> xai-fp-map
+  (if (null ks) f
+    (xav-s-put-imap-inter-ks (xav-s-put-imap-inter f (car ks) (get-or fpm1 (car ks) nil) (get-or fpm2 (car ks) nil)) fpm1 fpm2 (cdr ks))))
+
+(def- xav-s-put-imap-min ((f xai-fp-map) (key i64) m1 m2 (snn-p bool)) -> xai-fp-map
+  (let* ((mr (cond ((or (not (mapp m1)) (not (mapp m2))) nil) ((eq m1 m2) m1)
+                   (t (map-fold (lambda ((ac xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+                                  (if (not (has m2 k)) ac
+                                    (let* ((vb (get m2 k))
+                                           (nv (if (not snn-p) (if (fx< va vb) va vb)
+                                                 (let ((la (fxshr va 1)) (lb (fxshr vb 1)))
+                                                   (fxor (fxand (fxand va vb) 1) (fxshl (if (fx< la lb) la lb) 1))))))
+                                      (if (fx> nv 0) (put ac k nv) ac)))) (map) m1))))
+         (cur (get-or f key nil)))
+    (cond ((or (null mr) (fx= (map-len mr) 0)) (if (has f key) (del f key) f))
+          ((and (mapp cur) (xav-a64-imap-eq-p cur mr)) f)
+          (t (put f key mr)))))
+
+;; Merge small integer maps `m1` and `m2` keeping exact matching `(k, v)` pairs; store at `key` in `f` preserving pointer.
+(def- xav-s-put-imap-inter ((f xai-fp-map) (key i64) m1 m2) -> xai-fp-map
+  (let* ((mr (cond ((or (not (mapp m1)) (not (mapp m2))) nil) ((eq m1 m2) m1)
+                   (t (map-fold (lambda ((ac xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+                                  (if (and (has m2 k) (fx= va (get m2 k))) (put ac k va) ac)) (map) m1))))
+         (cur (get-or f key nil)))
+    (cond ((or (null mr) (fx= (map-len mr) 0)) (if (has f key) (del f key) f))
+          ((and (mapp cur) (xav-a64-imap-eq-p cur mr)) f)
+          (t (put f key mr)))))
+
+;; Merge x86-64 `eq` maps `e1` and `e2` by bitwise intersection per register in O(1).
+(def- xav-s-eq-merge-loop ((e1 xai-int-int-map) (e2 xai-int-int-map) (r i64) (ac xai-int-int-map)) -> xai-int-int-map
+  (if (fx>= r 16) ac
+    (let ((ac1 (if (and (has e1 r) (has e2 r))
+                 (let ((nv (fxand (get e1 r) (get e2 r))))
+                   (if (fx= (fxand nv (fxxor (xav-bitm r) 65535)) 0) ac (put ac r nv)))
+                 ac)))
+      (xav-s-eq-merge-loop e1 e2 (fx+ r 1) ac1))))
+
+;; Merge x86-64 raw-s `fpm[52..60]` across CFG join (`cb/nz/sbase/bc/slen` intersect, `mp/xmp` union, pointer-preserving).
+(def xav-amir-s-ext-merge ((mfpm xai-fp-map) (fpm1 xai-fp-map) (fpm2 xai-fp-map)) -> xai-fp-map
+  (let* ((p1 (get-or fpm1 52 0)) (p2 (get-or fpm2 52 0)) (q1 (get-or fpm1 55 0)) (q2 (get-or fpm2 55 0))
+         (r1 (get-or fpm1 60 0)) (r2 (get-or fpm2 60 0))
+         (mp (fxor (fxand (fxand p1 65535) (fxand p2 65535))
+               (fxor (fxshl (fxand (fxand (fxshr p1 16) 65535) (fxand (fxshr p2 16) 65535)) 16)
+                     (fxshl (fxor (fxand (fxshr p1 32) 65535) (fxand (fxshr p2 32) 65535)) 32))))
+         (mq (fxor (fxand (fxand q1 65535) (fxand q2 65535))
+               (fxor (fxshl (fxand (fxand (fxshr q1 16) 65535) (fxand (fxshr q2 16) 65535)) 16)
+                     (fxshl (fxand (fxand (fxshr q1 32) 65535) (fxand (fxshr q2 32) 65535)) 32))))
+         (me60 (fxand (fxand r1 65535) (fxand r2 65535)))
+         (ms60 (fxand (fxand (fxor (fxand r1 65535) (fxand (fxshr r1 32) 65535)) (fxor (fxand r2 65535) (fxand (fxshr r2 32) 65535)))
+                      (fxxor me60 65535)))
+         (mr60 (fxor me60 (fxor (fxshl (fxor (fxand (fxshr r1 16) 65535) (fxand (fxshr r2 16) 65535)) 16) (fxshl ms60 32))))
+         (f1 (cond ((fx= mp (get-or mfpm 52 0)) mfpm) ((fx= mp 0) (del mfpm 52)) (t (put mfpm 52 mp))))
+         (f2 (cond ((fx= mq (get-or f1 55 0)) f1) ((fx= mq 0) (del f1 55)) (t (put f1 55 mq))))
+         (s1 (get-or fpm1 53 nil)) (s2 (get-or fpm2 53 nil))
+         (ms (cond ((and (null s1) (null s2)) nil) ((eq s1 s2) s1)
+                   (t (xav-s-sf-merge (if (mapp s1) s1 (map)) (if (mapp s2) s2 (map))))))
+         (cur-s (get-or f2 53 nil))
+         (f3 (cond ((or (null ms) (fx= (map-len ms) 0)) (if (has f2 53) (del f2 53) f2))
+                   ((and (mapp cur-s) (xav-a64-imap-eq-p cur-s ms)) f2) (t (put f2 53 ms))))
+         (f4 (xav-s-put-imap-inter f3 54 (get-or fpm1 54 nil) (get-or fpm2 54 nil)))
+         (e1 (get-or fpm1 56 nil)) (e2 (get-or fpm2 56 nil))
+         (me (cond ((or (not (mapp e1)) (not (mapp e2))) nil) ((eq e1 e2) e1) (t (xav-s-eq-merge-loop e1 e2 0 (map)))))
+         (cur-e (get-or f4 56 nil))
+         (f5 (cond ((or (null me) (fx= (map-len me) 0)) (if (has f4 56) (del f4 56) f4))
+                   ((and (mapp cur-e) (xav-a64-imap-eq-p cur-e me)) f4) (t (put f4 56 me))))
+         (f6 (xav-s-put-imap-inter f5 57 (get-or fpm1 57 nil) (get-or fpm2 57 nil)))
+         (f7a (xav-s-put-imap-inter f6 58 (get-or fpm1 58 nil) (get-or fpm2 58 nil)))
+         (f7b0 (xav-s-put-imap-min (xav-s-put-imap-min f7a 61 (get-or fpm1 61 nil) (get-or fpm2 61 nil) nil)
+                                   64 (get-or fpm1 64 nil) (get-or fpm2 64 nil) t))
+         (f70 (xav-s-put-imap-inter-ks f7b0 fpm1 fpm2 '(62 63 66 67 69)))
+         (msp (get-or f70 66 nil))
+         (mrv (if (and (mapp msp) (fx> (map-len msp) 0)) (xav-s-spv-rebuild-rev msp 17 131071) nil))
+         (f7 (cond ((or (null mrv) (fx= (map-len mrv) 0)) (if (has f70 68) (del f70 68) f70))
+                   ((and (mapp (get-or f70 68 nil)) (xav-a64-imap-eq-p (get f70 68) mrv)) f70)
+                   (t (put f70 68 mrv))))
+         (m65 (fxand (get-or fpm1 65 0) (get-or fpm2 65 0)))
+         (f7b (cond ((fx= m65 (get-or f7 65 0)) f7) ((fx= m65 0) (del f7 65)) (t (put f7 65 m65))))
+         (md (xav-s-der-merge (get-or fpm1 59 nil) (get-or fpm2 59 nil)))
+         (f8 (cond ((null md) (if (has f7b 59) (del f7b 59) f7b)) ((equal md (get-or f7b 59 nil)) f7b) (t (put f7b 59 md)))))
+    (cond ((fx= mr60 (get-or f8 60 0)) f8) ((fx= mr60 0) (del f8 60)) (t (put f8 60 mr60)))))
+
+;; Join x86-64 slot maps: positive facts valid on both sides survive (re-normalized to generation 0 so loop-body clears
+;; converge in finite height), `mp` unions.
+(def- xav-s-sf-merge ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (let* ((m0 (map-fold (lambda ((ac xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+                         (if (fx= k 1000002) ac
+                           (let* ((fa (xav-s-sfv a k)) (fb (xav-s-sfv b k))
+                                  (nv (fxor (fxand (fxand fa fb) 59) (fxand (fxor fa fb) 4))))
+                             (if (fx= nv 0) ac (put ac k nv)))))
+                       (map) a)))
+    (map-fold (lambda ((ac xai-int-int-map) (k i64) (vb i64)) -> xai-int-int-map
+                (if (or (has a k) (fx= k 1000002) (fx= (fxand vb 4) 0)) ac (put ac k 4))) m0 b)))
+
+;; Update spill-slot bit `fbit` (`2=nz`, `16=bc`) for every register in mask `rm` present in x86-64 `rsl`.
+(def xav-s-sf-mark-rsl ((sf any) (rsl any) (rm i64) (fbit i64) (r i64)) -> any
+  (cond ((or (not (mapp rsl)) (fx= rm 0) (fx>= r 16)) sf)
+        ((fx= (fxand rm 1) 0) (xav-s-sf-mark-rsl sf rsl (fxshr rm 1) fbit (fx+ r 1)))
+        ((has rsl r)
+         (let ((ea (get rsl r)))
+           (xav-s-sf-mark-rsl (xav-s-sf-putv sf ea (fxor (xav-s-sfv sf ea) fbit)) rsl (fxshr rm 1) fbit (fx+ r 1))))
+        (t (xav-s-sf-mark-rsl sf rsl (fxshr rm 1) fbit (fx+ r 1)))))

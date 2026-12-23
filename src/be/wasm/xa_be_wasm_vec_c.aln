@@ -846,6 +846,29 @@
 ;; Prepend a length-prefixed Wasm UTF-8/ASCII name string onto reversed accumulator `acc`.
 (def- xa-fs-wasm-name (s acc) (xa-obj-unpack-str s 0 (len s) (xa-obj-wasm-uleb (len s) acc)))
 
+;; Reject 64-bit struct-hosted pointer / c-fn field declarations on 32-bit `wasm32-none` fail-closed.
+(def- xa-fs-wasm-check-sfields (fs snm)
+  (if (null fs)
+    t
+    (let* ((f (car fs)) (fty (if (and (pairp f) (pairp (cdr f))) (nth 1 f) nil)))
+      (cond
+        ((or (eq fty 'c-ptr) (and (pairp fty) (or (eq (car fty) 'ptr) (eq (car fty) 'c-fn))))
+         (error (cat "freestanding wasm32-none: pointer and c-fn struct fields are not supported in " snm)))
+        (t (xa-fs-wasm-check-sfields (cdr fs) snm))))))
+
+;; Reject unsupported 64-bit pointer/c-fn struct layouts on `wasm32-none` before expansion.
+(def xa-fs-wasm-check-forms (forms)
+  (if (null forms)
+    t
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'struct-layout) (pairp (cdr f)))
+        (let* ((r (cdr f))
+               (after (if (and (symbolp (car r)) (equal (symbol-to-string (car r)) ":packed")) (cdr r) r))
+               (snm (if (pairp after) (xa-air-rt-s-name (car after)) "")))
+          (progn (xa-fs-wasm-check-sfields (if (pairp after) (cdr after) nil) snm)
+                 (xa-fs-wasm-check-forms (cdr forms))))
+        (xa-fs-wasm-check-forms (cdr forms))))))
+
 ;; Map Typed Alien-S source parameter metadata `(list (pnm kind) ...)` to LLVM Wasm32 C-ABI valtypes.
 (def- xa-fs-wasm-abi-vts (ps allow-fp acc)
   (if (null ps)
@@ -859,7 +882,9 @@
         ((and allow-fp (pairp pk) (eq (car pk) 'slice))
          (xa-fs-wasm-abi-vts (cdr ps) allow-fp (cons 126 (cons 127 acc))))
         ((and (pairp pk) (eq (car pk) 'ptr)
-              (or allow-fp (not (or (eq (nth 1 pk) 'f32) (eq (nth 1 pk) 'f64)))))
+              (let ((el (nth 1 pk)))
+                (or (eq el 'u8) (eq el 'u16) (eq el 'u32) (eq el 'i32) (eq el 'u64) (eq el 'i64)
+                    (and allow-fp (or (eq el 'f32) (eq el 'f64))))))
          (xa-fs-wasm-abi-vts (cdr ps) allow-fp (cons 127 acc)))
         (t (error (cat "freestanding wasm32-none: unsupported parameter kind: " (str pk))))))))
 

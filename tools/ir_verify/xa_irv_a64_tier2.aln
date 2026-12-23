@@ -2915,3 +2915,64 @@
 ;; Verify Tier-2, raw-mv, AIR call-vs-callee `(abi ...)`, and fail-closed MIR<->AIR binding across all AArch64 entries.
 (def xav-a64-tier2-verify-mod (fents lmod (v2-p bool)) -> (values bool str)
   (xav-tier2-verify-mod "a64" fents lmod v2-p))
+
+;; Full provenance, ISR ban, stack-alignment, 60-bit `sa-m`, and positive non-NULL indirect-target audit for AArch64 `--allow-extern-c`.
+(def xav-a64-s-ext-call-err ((ins list) (st vec) (ctx vec) (fn-name str) (idx i64)) -> str
+  (let* ((op (car ins)) (sp (at st 0)) (framed (at st 1))
+         (sm (if (and (fx> (vec-len ctx) 14) (vecp (at ctx 14))) (at ctx 14) nil))
+         (is-isr (and (vecp sm) (has (at sm 1) fn-name)))
+         (sa-all (fxor (fxand (at st 25) 1073741823) (fxshr (at st 25) 30)))
+         (p32 (get-or (at st 13) 15032 0)))
+    (cond
+      (is-isr (cat fn-name "@" (str idx) ": forbidden extern-c/callback call inside ISR leaf"))
+      ((or (not framed) (not (fx= (fxand sp 15) 0)))
+       (cat fn-name "@" (str idx) ": extern-c/callback call requires framed 16-byte-aligned sp"))
+      ((eq op 'blr)
+       (let ((tr (xav-i1 ins)))
+         (cond
+           ((not (and (fixnump tr) (fx= tr 9)))
+            (cat fn-name "@" (str idx) ": forbidden indirect blr target register (must be x9, got x" (str tr) ")"))
+           ((not (fx= (fxand (fxor (xav-a64-all-ptr-mask st) (fxor sa-all (at st 33))) 512) 0))
+            (cat fn-name "@" (str idx) ": forbidden indirect blr to frame/stack/TC/rodata/dead pointer in x9"))
+           ((fx= (fxand p32 512) 0)
+            (cat fn-name "@" (str idx) ": forbidden indirect blr x9 without valid non-constant callback provenance"))
+           ((fx= (fxand (fxshr p32 28) 512) 0)
+            (cat fn-name "@" (str idx) ": forbidden indirect blr x9 without dominating non-NULL check"))
+           (t (xav-a64-s-ext-arg-err 0 st ctx fn-name idx)))))
+      (t (xav-a64-s-ext-arg-err 0 st ctx fn-name idx)))))
+
+;; Dump and verify a `.aln` source file through default AArch64 MIR at `-O1` or `-O2`.
+(def xav-a64-verify-lisp-rt ((comp str) (lisp-path str) (td str) (tag str) (o2 bool) (rt-tbls list))
+  -> (values bool str i64 i64 i64) (!fs-ro !exec !try)
+  (xav-a64-verify-lisp-rt-tgt comp lisp-path td tag o2 rt-tbls nil nil))
+
+;; Dump and verify a Typed Alien-S `.aln` module file through AArch64 MIR.
+(def xav-a64-verify-s-lisp-rt ((comp str) (s-path str) (td str) (tag str) (rt-tbls list))
+  -> (values bool str i64 i64 i64) (!fs-ro !exec !try)
+  (let ((ap (xav-path-join td (cat tag ".a64sdump"))))
+    (bind (ok-d msg-d)
+      (xav-run-cmd (list comp "--call" "xa-dump-air-a64-s-mir-to" "--aln-file-arg" s-path "--arg" ap)
+                   (cat "dump-a64-s " tag))
+      (if (null ok-d)
+        (values nil msg-d 0 0 0)
+        (xav-a64-verify-air-file-rt ap rt-tbls)))))
+
+;; True when `imap[i]` is the middle load `(ldr-x r1 r0 0)` of the compiler's 3-instruction catch-record pop
+;; `(ldr-x r0 28 208) (ldr-x r1 r0 0) (str-x r1 28 208)`.
+(def xav-a64-sa-tco-cpop-p ((imap vec) (i i64) (e i64)) -> bool
+  (and (fx> i 0) (fx< (fx+ i 1) e)
+       (let ((ins (at imap i)) (prev (at imap (fx- i 1))) (nxt (at imap (fx+ i 1))))
+         (and (eq (car ins) 'ldr-x) (equal (xav-i3 ins) 0) (fixnump (xav-i1 ins)) (fixnump (xav-i2 ins))
+              (equal prev (list 'ldr-x (xav-i2 ins) 28 208))
+              (equal nxt (list 'str-x (xav-i1 ins) 28 208))))))
+
+;; Return the 30-bit GPR dest mask written by load `ins` over private TC pointer slots `[208, 216)` or `[224, 232)`.
+(def xav-a64-sa-tco-priv-mask ((ins list) (op sym) (lo i64) (hi i64)) -> i64
+  (let ((ov-p (lambda ((a i64) (b i64)) -> bool
+                (or (and (fx< a 216) (fx> b 208)) (and (fx< a 232) (fx> b 224))))))
+    (if (or (eq op 'ldp-off) (eq op 'ldp-post))
+      (let ((r1 (xav-i1 ins)) (r2 (xav-i2 ins)))
+        (fxor (if (and (funcall ov-p lo (fx+ lo 8)) (fixnump r1) (fx>= r1 0) (fx< r1 30)) (xav-bit r1) 0)
+          (if (and (funcall ov-p (fx+ lo 8) hi) (fixnump r2) (fx>= r2 0) (fx< r2 30)) (xav-bit r2) 0)))
+      (let ((r1 (xav-i1 ins)))
+        (if (and (funcall ov-p lo hi) (fixnump r1) (fx>= r1 0) (fx< r1 30)) (xav-bit r1) 0)))))

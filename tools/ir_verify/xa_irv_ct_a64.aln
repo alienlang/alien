@@ -2911,3 +2911,70 @@
            (if (not ok) (values nil msg (vec))
              (let (((v0 (!vec any)) (vec-make n 2)))
                (values t "OK" (xav-raw-s-sp-fill "x64" 0 nb bmap imap in-m v0))))))))))
+
+;; Refine `st` on `bcond cc` (`taken-p`: branch taken vs fallthrough) using pending `om[640]` (`ridx < len(rv)*8` or `< len(rv)`).
+(def xav-a64-gc-fxv-bcond ((st vec) (cc str) (taken-p bool)) -> vec
+  (let ((om (at st 15)))
+    (if (not (has om 640))
+      st
+      (let* ((p (get om 640)) (sc8 (not (fx= (fxand p 1024) 0))) (ri (fxand (fxshr p 5) 31)) (rv (fxand p 31))
+             (om0 (del om 640))
+             (ok (if taken-p
+                   (or (equal cc "cc") (equal cc "lo") (equal cc "b"))
+                   (or (equal cc "cs") (equal cc "hs") (equal cc "ae")))))
+        (put st 15 (if (and ok (fx= (get-or om0 (fx+ 600 rv) 0) 1)) (put om0 (fx+ 600 ri) (fx+ (if sc8 82 50) rv)) om0))))))
+
+;; Build merged `(100..104)` discriminant correlation preserving `ca`'s correlation against `cb`/`eb`/`sa-b`, or nil.
+(def xav-a64-merge-disc-keep ((c1 xai-int-int-map) (ca xai-int-int-map) (cb xai-int-int-map)
+                              (eb xai-int-int-map) (sa-b i64)) -> any
+  (if (not (and (has ca 100) (has ca 101)))
+    nil
+    (let* ((k (get ca 100)) (w (get ca 101)) (dr0 (get-or ca 102 0))
+           (dm (get-or ca 104 (xav-bit dr0)))
+           (clean-b (if (fx< w 0) (fx= (fxand (get-or eb w 0) 18) 0) (fx= (fxand sa-b w) 0)))
+           (same-b (and (has cb 100) (has cb 101) (fx= (get cb 100) k) (fx= (get cb 101) w)))
+           (dmb (if same-b (fxand dm (get-or cb 104 (xav-bit (get-or cb 102 0)))) 0))
+           (mr (xav-a64-disc-match-dr dm cb k))
+           (ndm (cond (clean-b dm) ((fx> dmb 0) dmb) ((fx>= mr 0) (xav-bit mr)) (t 0))))
+      (if (fx= ndm 0)
+        nil
+        (let* ((dr (if (not (fx= (fxand ndm (xav-bit dr0)) 0)) dr0 (xav-a64-first-bit ndm 0)))
+               (m0 (put (put (put c1 100 k) 101 w) 102 dr))
+               (m (if (not (fx= ndm (xav-bit dr))) (put m0 104 ndm) m0)))
+          (if (and (has ca 103)
+                   (let ((sw (get ca 103)))
+                     (or (fx= (fxand (get-or eb sw 0) 18) 0)
+                         (and same-b (fx> dmb 0) (fx= (fxand ndm (fxxor dmb 1073741823)) 0)
+                              (has cb 103) (fx= (get cb 103) sw))
+                         (and (fx= ndm (xav-bit dr)) (has cb dr) (xav-a64-k48-p (get cb dr)) (fx= (get cb dr) k)))))
+            (put m 103 (get ca 103)) m))))))
+
+;; Update tracked exact 48-bit `x0` constant `x0k` (`-281474976710657` = unknown) across `movz`/`movk` on `x0`.
+(def xav-a64-sa-step-x0k ((op sym) (ins list) (x0k i64)) -> i64
+  (cond
+    ((not (equal (xav-i1 ins) 0)) x0k)
+    ((and (eq op 'movz) (fx<= (xav-i3 ins) 2)) (fxshl (xav-i2 ins) (fx* (xav-i3 ins) 16)))
+    ((and (eq op 'movk) (xav-a64-k48-p x0k) (fx<= (xav-i3 ins) 2))
+     (let* ((hw (xav-i3 ins))
+            (lo (fxand x0k 281474976710655))
+            (nlo (fxor (fxand lo (fxxor (fxshl 65535 (fx* hw 16)) 281474976710655)) (fxshl (xav-i2 ins) (fx* hw 16)))))
+       (if (fx< x0k 0) (fx- nlo 281474976710656) nlo)))
+    (t -281474976710657)))
+
+;; Precompute proven return upper bounds `callee -> U > 0` strictly for direct callees of `ro-set` functions in `cfgm`.
+(def xav-a64-build-ret-ubs ((cfgm map) (ro-set xai-str-set)) -> xai-str-int-map
+  (if (fx= (map-len ro-set) 0)
+    (map)
+    (let ((cands (map-fold
+                   (lambda ((acc xai-str-set) (nm str) _v) -> xai-str-set
+                     (let ((cfg (get-or cfgm nm nil)))
+                       (if (pairp cfg)
+                         (xav-list-fold (lambda ((a xai-str-set) (t0 str)) -> xai-str-set
+                                          (if (and (stringp t0) (has cfgm t0)) (put a t0 t) a))
+                           acc (nth 6 cfg))
+                         acc)))
+                   (map) ro-set)))
+      (map-fold (lambda ((m xai-str-int-map) (cn str) _v) -> xai-str-int-map
+                  (let ((u (xav-a64-fn-ret-ubnd (get cfgm cn))))
+                    (if (fx> u 0) (put m cn u) m)))
+        (map) cands))))

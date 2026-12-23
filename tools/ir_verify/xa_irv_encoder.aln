@@ -2815,3 +2815,112 @@
                 (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
                 (stur-x 0 29 -24) (ldr-x 0 28 512) (ldur-x 1 29 -24) (bl "xfn_sp_w")
                 (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))) err))))
+
+;;; ---- x86-64 raw-s interval lane (`fpm[62]`: reg -> exclusive unsigned upper bound in `1..2^50`) used by the plain
+;;; `--strict-unpriv` memory-loaded-pointer audit (a bound `<= 65537` is a complete bounds proof, like a small immediate) ----
+
+(def xav-s-ub-get ((fpm xai-fp-map) r) -> i64
+  (let ((m (get-or fpm 62 nil))) (if (and (mapp m) (fixnump r) (has m r)) (get m r) 0)))
+
+(def- xav-s-ub-put ((f xai-fp-map) (r i64) (u i64)) -> xai-fp-map
+  (if (or (fx< r 0) (fx>= r 16) (fx< u 1) (fx> u 1125899906842624)) f
+    (put (put f 62 (put (if (mapp (get-or f 62 nil)) (get f 62) (map)) r u)) 49 (fxor (get-or f 49 0) (xav-bitm r)))))
+
+;; Registers with an interval bound `<= 65537`.
+(def xav-s-ub-small ((fpm xai-fp-map)) -> i64
+  (let ((m (get-or fpm 62 nil)))
+    (if (not (mapp m)) 0
+      (map-fold (lambda ((ac i64) (k i64) (v i64)) -> i64 (if (and (fx>= k 0) (fx< k 16) (fx<= v 65537)) (fxor ac (xav-bitm k)) ac))
+                0 m))))
+
+;; Advance `fpm[62]` across x86-64 `ins` (pre-state `fpm`, post-state `f`, destination `d`, written mask `wm16`): copies,
+;; immediates, `add`/`lea` by `k >= 0`, `sub`/`lea` by `k <= lb`, `and`/`shr`/`sar`/`shl`/`imul` by constants, and register
+;; sums carry or narrow the bound; every other write drops it.
+(def xav-s-ub-step ((ins list) (op i64) (fpm xai-fp-map) (f xai-fp-map) (d i64) (wm16 i64)) -> xai-fp-map
+  (let ((m0 (get-or fpm 62 nil)))
+    (if (or (fx= wm16 0) (and (not (mapp m0)) (not (case op ((1 4 11 14 23 31 34 35 36 38 40 56 77 24 27 135 148 163 245 246 247) t) (else nil)))))
+      f
+      (let* ((m1 (if (mapp m0) (xav-s-rsl-del-mask m0 wm16 0 16) nil))
+             (f1
+               (cond
+                 ((and (mapp m1) (fx> (map-len m1) 0)) (put f 62 m1))
+                 ((has f 62) (del f 62))
+                 (t f)))
+             (s2 (if (pairp (cdr (cdr ins))) (xav-i2 ins) nil))
+             (k3 (if (pairp (cdr (cdr (cdr ins)))) (xav-i3 ins) nil))
+             (ud (xav-s-ub-get fpm d))
+             (us (xav-s-ub-get fpm s2))
+             (lb (get-or fpm 61 nil))
+             (nu (cond ((not (and (fx>= d 0) (fx< d 16))) 0)
+                       ((fx= op 1) us)
+                       ((fx= op 4) (if (and (fixnump s2) (fx>= s2 0) (fx< s2 1125899906842623)) (fx+ s2 1) 0))
+                       ((and (fx= op 11) (fixnump s2) (fx>= s2 0) (fx<= s2 65536) (fx> ud 0) (fx< ud 1099511627776)) (fx+ ud s2))
+                       ((and (fx= op 12) (fixnump s2) (fx>= s2 0) (fx> ud s2) (mapp lb) (fx>= (get-or lb d 0) s2)) (fx- ud s2))
+                       ((and (fx= op 14) (fixnump k3) (fx>= k3 0) (fx<= k3 65536) (fx> us 0) (fx< us 1099511627776)) (fx+ us k3))
+                       ((and (fx= op 14) (fixnump k3) (fx< k3 0) (fx> us (fx- 0 k3)) (mapp lb) (fixnump s2) (fx>= (get-or lb s2 0) (fx- 0 k3)))
+                        (fx+ us k3))
+                       ((and (fx= op 31) (fixnump s2) (fx>= s2 0) (fx< s2 1125899906842623)) (if (and (fx> ud 0) (fx<= ud (fx+ s2 1))) ud (fx+ s2 1)))
+                       ((and (fx= op 34) (fixnump s2) (fx>= s2 0) (fx<= s2 40) (fx> ud 0) (fx< ud (fxshr 1099511627776 s2))) (fx+ (fxshl (fx- ud 1) s2) 1))
+                       ((and (fx= op 35) (fixnump s2) (fx>= s2 1) (fx< s2 64))
+                        (cond ((fx> ud 0) (fx+ (fxshr (fx- ud 1) s2) 1)) ((fx>= s2 14) (fxshl 1 (fx- 64 s2))) (t 0)))
+                       ((and (fx= op 36) (fixnump s2) (fx>= s2 1) (fx< s2 64) (fx> ud 0)) (fx+ (fxshr (fx- ud 1) s2) 1))
+                       ((or (fx= op 38) (fx= op 40)) 256)
+                       ((or (fx= op 245) (fx= op 246)) 65536)
+                       ((or (fx= op 135) (fx= op 247)) 4294967296)
+                       ((fx= op 56) (if (and (fx> us 0) (fx< us 4294967296)) us 4294967296))
+                       ((and (fx= op 148) (equal (xav-i4 ins) 0) (pairp (cdr (cdr (cdr (cdr (cdr ins)))))) (fixnump (xav-i5 ins))
+                             (fx>= (xav-i5 ins) 0) (fx<= (xav-i5 ins) 65536) (fx> us 0) (fx< us 1099511627776))
+                        (let ((u2 (xav-s-ub-get fpm k3)))
+                          (if (and (fx> u2 0) (fx< u2 1099511627776)) (fx+ (fx- (fx+ us u2) 1) (xav-i5 ins)) 0)))
+                       ((and (fx= op 77) (fixnump k3) (fx>= k3 0) (fx> us 0))
+                        (cond ((or (fx= k3 0) (fx= us 1)) 1)
+                              ((fx<= (fx- us 1) (fx/ 1125899906842623 k3)) (fx+ (fx* (fx- us 1) k3) 1))
+                              (t 0)))
+                       ((and (fx= op 23) (fx> ud 0) (fx> us 0) (fx< ud 1099511627776) (fx< us 1099511627776)) (fx- (fx+ ud us) 1))
+                       ((and (or (fx= op 24) (fx= op 27) (fx= op 163)) (equal d s2)) 1)
+                       (t 0))))
+        (if (fx> nu 0) (xav-s-ub-put f1 d nu) f1)))))
+
+;; Refine `fpm[62]` on both edges of a block ending in `cmp a, K` / `cmp a, b` + `jcc`: an unsigned `a < K` / `a <= K`
+;; (signed ones when `a` is known non-negative) against an immediate or a register with a known bound narrows `a`.
+(def xav-s-ub-edges ((edges xai-edge-list) (imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (nb1 i64)) -> xai-edge-list
+  (if (fx< (fx- e s) 2) edges
+    (let* ((j (at imap (fx- e 1))) (c (at imap (fx- e 2))) (jop (car j)) (cop (car c)))
+      (if (not (and (or (fx= jop 5) (fx= jop 6)) (or (fx= cop 10) (fx= cop 22)) (fixnump (xav-i1 c)) (fx>= (xav-i1 c) 0) (fx< (xav-i1 c) 16)))
+        edges
+        (let* ((cc (xav-i1 j)) (tblk (get-or l2b (xav-lbl-key (xav-i2 j)) -1))
+               (tr (cond ((or (equal cc "b") (equal cc "c") (equal cc "nae")) 'ult) ((or (equal cc "be") (equal cc "na")) 'ule)
+                         ((or (equal cc "a") (equal cc "nbe")) 'ugt) ((or (equal cc "ae") (equal cc "nb") (equal cc "nc")) 'uge)
+                         ((or (equal cc "l") (equal cc "nge")) 'slt) ((or (equal cc "le") (equal cc "ng")) 'sle)
+                         ((or (equal cc "g") (equal cc "nle")) 'sgt) ((or (equal cc "ge") (equal cc "nl")) 'sge) (t 'none)))
+               (fr (case tr (ult 'uge) (uge 'ult) (ule 'ugt) (ugt 'ule) (slt 'sge) (sge 'slt) (sle 'sgt) (sgt 'sle) (else 'none)))
+               (e1 (if (and (fx>= tblk 0) (not (fx= tblk nb1))) (xav-s-ub-edge1 edges tblk (xav-i1 c) (xav-i2 c) cop tr) edges)))
+          (if (fx= tblk nb1) e1 (xav-s-ub-edge1 e1 nb1 (xav-i1 c) (xav-i2 c) cop fr)))))))
+
+(def- xav-s-ub-edge1 ((edges xai-edge-list) (tb i64) (a i64) b (cop i64) rel) -> xai-edge-list
+  (if (or (fx< tb 0) (not (case rel ((ult ule slt sle) t) (else nil)))) edges
+    (xav-amir-s-refine-blk edges tb (lambda (es) -> xai-fp-map
+      (let* ((ef (at es 10))
+             (kmax (cond ((fx= cop 10) (if (and (fixnump b) (fx>= b 0)) b -1))
+                         ((and (fixnump b) (fx>= b 0) (fx< b 16)) (let ((u (xav-s-ub-get ef b))) (if (fx> u 0) (fx- u 1) -1)))
+                         (t -1)))
+             (nn (or (not (fx= (fxand (fxor (at es 12) (get-or ef 49 0)) (xav-bitm a)) 0)) (fx> (xav-s-ub-get ef a) 0)))
+             (u (cond ((fx< kmax 0) 0) ((or (eq rel 'ult) (and (eq rel 'slt) nn)) kmax)
+                      ((or (eq rel 'ule) (and (eq rel 'sle) nn)) (fx+ kmax 1)) (t 0)))
+             (o (xav-s-ub-get ef a)))
+        (if (or (fx< u 1) (and (fx> o 0) (fx<= o u))) ef (xav-s-ub-put ef a u)))))))
+
+;; Enforce module-wide jump-table symbol uniqueness across all AArch64 MIR functions (ISR and non-ISR) in O(V+T).
+(def xav-a64-dup-jtbl-fns ((mir-fns list) (owners xai-str-str-map)) -> (? str)
+  (if (not (pairp mir-fns)) nil
+    (let ((f (car mir-fns)))
+      (if (and (pairp f) (fx>= (xav-list-len f) 6))
+        (bind (o1 err) (xav-amir-dup-jtbl-names (nth 5 f) (str (car f)) owners)
+          (if (not (null err)) err (xav-a64-dup-jtbl-fns (cdr mir-fns) o1)))
+        (xav-a64-dup-jtbl-fns (cdr mir-fns) owners)))))
+
+;; Scan all AArch64 MIR functions enforcing `--allow-fp-simd`, no FP pools, and closed ISR reachability
+;; (module-wide jtbl uniqueness is enforced once upfront by `xav-a64-dup-jtbl-fns` in `xav-a64-verify-air-form-rt`).
+(def xav-a64-check-fs-fp-fns ((mir-fns list) (allow-fp bool)) -> (? str)
+  (bind (e isr-set) (xav-a64-check-fs-fp-pass1 mir-fns allow-fp (map))
+    (cond ((not (null e)) e) ((fx= (map-len isr-set) 0) nil) (t (xav-a64-check-isr-graph mir-fns isr-set)))))

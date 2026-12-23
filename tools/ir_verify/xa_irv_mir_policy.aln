@@ -1383,7 +1383,7 @@
                         (if raw-s -3 -1) -1 fn-name idx))))
              (if (or (not (equal e1 "")) (not raw-s))
                e1
-               (xav-amir-s-call-param-err cm 0 st tgt (xav-rt-tbl rt-tbls 27 nil) rt-tbls fn-name idx))))))
+               (xav-amir-s-call-param-err op cm 0 st tgt (xav-rt-tbl rt-tbls 27 nil) rt-tbls fn-name idx))))))
       ((equal tgt "rt_arena_unwind_to")
        ;; Legitimate compiler calls live inside the structurally verified `xav-amir-catch-arena-unwind-p` block
        ;; which bypasses `xav-amir-step-call`; any standalone call to `rt_arena_unwind_to` is rejected.
@@ -1889,6 +1889,7 @@
     (let ((adr-m (xav-amir-transfer-adr-mask st)))
       (cond
         ((fx= (fxand adr-m 53199) 0) "")
+        ((xav-amir-s-ext-call-p op (if (fx= op 9) (xav-i1 ins) nil) rt-tbls) "")
         ((fx= op 21)
          (let* ((mvk (fxand (xav-cd-mv (at st 13)) 7))
                 (rmex (xav-rt-raw-mv-extra-mask rt-tbls fn-name))
@@ -2915,3 +2916,63 @@
     (if (fx= (map-len rmv-rets) 0)
       (values t "OK")
       (xav-t2-rmv-fns-loop (equal arch "a64") fents rmv-rets))))
+
+;; True when x86-64 `op` (`9` direct external `call` or `59` indirect `call-r`) is an audited `--allow-extern-c` call
+;; inside a verified raw `x64-alien-s` dump (never on hosted GC dumps, never without `--allow-extern-c`).
+(def xav-amir-s-ext-call-p ((op i64) tgt (rt-tbls any)) -> bool
+  (and (xav-rt-raw-s-p rt-tbls) (xav-rt-allow-extern-c-p rt-tbls)
+       (or (fx= op 59)
+           (and (fx= op 9) (stringp tgt) (not (xav-str-starts-with-p tgt "rt_"))
+                (not (has (xav-rt-tbl rt-tbls 7 (map)) tgt))
+                (xav-alien-s-ext-sym-ok-p tgt)))))
+
+;; Verify SysV arg regs `rdi..r9` for an audited raw `x64-alien-s` `--allow-extern-c` call:
+;; rejects TC pointers, unknown-offset/unframed `'raw` frame pointers, callee-saved/header/out-of-frame pointers, and code labels.
+(def- xav-amir-s-ext-arg-err ((regs list) (st xai-amir-st) (rt-tbls any) (fn-name str) (idx i64)) -> str
+  (if (null regs) ""
+    (let* ((r (car regs)) (fpm (at st 10))
+           (rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1))
+           (ea (xav-fp-base-ea r rsp framed fpm))
+           (ahi (xav-amir-alloca-hi (at st 7) rt-tbls fn-name)))
+      (cond
+        ((has fpm (fx+ r 16))
+         (cat fn-name "@" (str idx) ": forbidden TC pointer in " (xav-reg-name r) " passed to extern-c/callback"))
+        ((and (not (null ea)) (not (fixnump ea)))
+         (cat fn-name "@" (str idx) ": forbidden unknown-offset/unframed frame pointer in " (xav-reg-name r) " passed to extern-c/callback"))
+        ((and (fixnump ea) (or (not framed) (fx< ea rsp) (fx>= ea ahi)))
+         (cat fn-name "@" (str idx) ": forbidden frame-header/callee-save/out-of-frame pointer in " (xav-reg-name r) " passed to extern-c/callback"))
+        ((not (fx= (fxand (get-or fpm 36 0) (xav-bitm r)) 0))
+         (cat fn-name "@" (str idx) ": forbidden local code label in " (xav-reg-name r) " passed to extern-c/callback"))
+        (t (xav-amir-s-ext-arg-err (cdr regs) st rt-tbls fn-name idx))))))
+
+;; Full provenance, ISR ban, stack-alignment, and positive non-NULL indirect-target audit for x86-64 `--allow-extern-c`.
+(def xav-amir-s-ext-call-err ((op i64) (ins list) (st xai-amir-st) (rt-tbls any) (fn-name str) (idx i64)) -> str
+  (let* ((rsp (at st 0)) (fpm (at st 10)) (dm (xav-cd-dead (at st 13)))
+         (ss (xav-rt-tbl rt-tbls 27 nil))
+         (is-isr (and (vecp ss) (has (at ss 2) fn-name)))
+         (p52 (get-or fpm 52 0)))
+    (cond
+      (is-isr (cat fn-name "@" (str idx) ": forbidden extern-c/callback call inside ISR leaf"))
+      ((or (fx> rsp -8) (not (fx= (fxand rsp 15) 8)))
+       (cat fn-name "@" (str idx) ": extern-c/callback call requires 16-byte-aligned rsp (got rsp=" (str rsp) ")"))
+      ((fx= op 59)
+       (let ((tr (xav-i1 ins)))
+         (cond
+           ((not (and (fixnump tr) (fx= tr 10)))
+            (cat fn-name "@" (str idx) ": forbidden indirect call-r target register (must be r10, got " (str tr) ")"))
+           ((has fpm (fx+ tr 16))
+            (cat fn-name "@" (str idx) ": forbidden indirect call-r to TC pointer in " (xav-reg-name tr)))
+           ((has fpm tr)
+            (cat fn-name "@" (str idx) ": forbidden indirect call-r to frame/stack pointer in " (xav-reg-name tr)))
+           ((not (fx= (fxand dm (xav-bitm tr)) 0))
+            (cat fn-name "@" (str idx) ": forbidden indirect call-r to call-clobbered dead register " (xav-reg-name tr)))
+           ((not (fx= (fxand (get-or fpm 36 0) (xav-bitm tr)) 0))
+            (cat fn-name "@" (str idx) ": forbidden indirect call-r to local code label"))
+           ((xav-amir-ro-reg-p fpm tr)
+            (cat fn-name "@" (str idx) ": forbidden indirect call-r to .rodata pointer in " (xav-reg-name tr)))
+           ((fx= (fxand p52 1024) 0)
+            (cat fn-name "@" (str idx) ": forbidden indirect call-r r10 without valid non-constant callback provenance"))
+           ((fx= (fxand (fxshr p52 16) 1024) 0)
+            (cat fn-name "@" (str idx) ": forbidden indirect call-r r10 without dominating non-NULL check"))
+           (t (xav-amir-s-ext-arg-err '(7 6 2 1 8 9) st rt-tbls fn-name idx)))))
+      (t (xav-amir-s-ext-arg-err '(7 6 2 1 8 9) st rt-tbls fn-name idx)))))

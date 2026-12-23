@@ -2074,3 +2074,857 @@
 (def xav-resolve-regress-jobs ((jobs list)) -> list (!fs-ro !exec !try)
   (let ((ue (xav-resolve-regress-unit-err)))
     (xav-resolve-regress-jobs-loop jobs (if ue (cons nil (cat "resolver unit check failed: " ue)) (xav-build-regress-index)) nil)))
+
+;;; ============================================================================
+;;; Section 11: Raw Alien-S Round-4 Forged-Dump Pins (`cb-ret`/`cb-req`, `ext-cb-ret`, frame-pointer calls, `ccmp`,
+;;;             `cmov`/`csel`, and plain `--strict-unpriv` `mp`/`slen`/FP/stack-slot laundering on both ISAs)
+;;; ============================================================================
+
+;; x86-64 raw-s dump entry `name` over `insts` (label prepended); `ev` is an optional evidence element.
+(def- xav-r4-xf ((name str) (insts list) ev) -> list
+  (if (null ev) (list name 0 0 t (cons (list 0 name) insts) nil) (list name 0 0 t (cons (list 0 name) insts) nil ev)))
+
+(def- xav-r4-x64 ((fns list) (v2 bool)) -> list
+  (list (if v2 'xa-air-mir-dump-v2 'xa-air-mir-dump) "x64-alien-s" nil nil fns))
+
+;; Wrap x86-64 `body` in the canonical framed prologue (`rsp` 8 mod 16 at calls with `sub rsp, k`) and epilogue.
+(def- xav-r4-fr ((body list) (k i64)) -> list
+  (append (list '(18 5) '(1 5 4) '(20 0) (list 12 4 k)) (append body '((1 4 5) (19 5) (21)))))
+
+;; AArch64 raw-s dump entry with `csp-v1` call evidence `calls` and optional extra evidence sections `extra`.
+(def- xav-r4-af ((name str) (insts list) (calls list) (fb i64) (extra list)) -> list
+  (list name 0 fb t (cons (list 'lbl name) insts) nil
+        (append (list 'ev 1 (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls calls))) extra)))
+
+(def- xav-r4-a64 ((fns list)) -> list (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil fns))
+
+;; Wrap AArch64 `body` in the canonical `stp x29, x30` frame.
+(def- xav-r4-afr ((body list)) -> list
+  (append '((stp-pre 29 30 31 -2) (mov-rr 29 31)) (append body '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+
+(def- xav-r4-x64-cb-rows () -> list
+  (let* ((call-ret (lambda ((pre list) (callee str)) -> list
+                     (xav-r4-xf "xfn:top" (xav-r4-fr (append pre (list (list 9 callee) '(28 0 0) '(5 "e" "rt_prim_oob") '(1 10 0) '(59 10))) 8) nil)))
+         (id (xav-r4-xf "xfn:id" '((1 0 7) (21)) nil))
+         (callp (xav-r4-xf "xfn:callp" (xav-r4-fr '((28 7 7) (5 "e" "rt_prim_oob") (1 10 7) (59 10)) 8) nil)))
+    (list
+      (list "x64-r4-neg-cbret-id-const" (xav-r4-x64 (list id (funcall call-ret '((4 7 1094795585)) "xfn:id")) nil) nil "provenance")
+      (list "x64-r4-pos-cbret-id-param" (xav-r4-x64 (list id (funcall call-ret nil "xfn:id")) nil) t nil)
+      (list "x64-r4-pos-cbret-relay2"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:get" '((2 0 7 0) (21)) nil) (xav-r4-xf "xfn:fwd" (xav-r4-fr '((9 "xfn:get")) 8) nil)
+                              (funcall call-ret nil "xfn:fwd")) nil) t nil)
+      (list "x64-r4-neg-cbret-frame-alias"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:fa" (xav-r4-fr '((4 1 4096) (3 5 -16 1) (14 8 5 -16) (2 0 8 0)) 24) nil)
+                              (funcall call-ret nil "xfn:fa")) nil) nil "provenance")
+      (list "x64-r4-neg-cbret-rodata"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:bad" '((15 8 "xbx_dr_0") (2 0 8 0) (21)) nil) (funcall call-ret nil "xfn:bad")) nil) nil nil)
+      (list "x64-r4-neg-cbreq-const" (xav-r4-x64 (list callp (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 4096) (9 "xfn:callp")) 8) nil)) nil)
+            nil "callback-invoking")
+      (list "x64-r4-neg-cbreq-tail-const" (xav-r4-x64 (list callp (xav-r4-xf "xfn:top" '((4 7 4096) (7 "xfn:callp")) nil)) nil)
+            nil "callback-invoking")
+      (list "x64-r4-pos-cbreq-param" (xav-r4-x64 (list callp (xav-r4-xf "xfn:top" (xav-r4-fr '((9 "xfn:callp")) 8) nil)) nil) t nil)
+      (list "x64-r4-neg-fw-frame-arg"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:fw" '((4 1 16705) (3 7 8 1) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((28 7 7) (5 "e" "rt_prim_oob") (3 5 -24 7) (14 7 5 -32) (9 "xfn:fw") (2 10 5 -24) (59 10)) 40) nil))
+                        nil) nil "provenance")
+      (list "x64-r4-pos-cmov-cb"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((28 7 7) (5 "e" "rt_prim_oob") (28 6 6) (5 "e" "rt_prim_oob") (1 10 7) (22 2 1) (76 "l" 10 6) (59 10)) 8) nil)) nil)
+            t nil)
+      (list "x64-r4-neg-cmov-const"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((28 7 7) (5 "e" "rt_prim_oob") (4 11 4096) (1 10 7) (22 2 1) (76 "l" 10 11) (59 10)) 8) nil)) nil)
+            nil "provenance")
+      (list "x64-r4-neg-extcbret-local"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:id" '((1 0 7) (21)) '(ev 1 (ext-cb-ret)))
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 4096) (9 "xfn:id") (28 0 0) (5 "e" "rt_prim_oob") (1 10 0) (59 10)) 8) '(ev 1 (ext-cb-ret 6)))) t)
+            nil "ext-cb-ret")
+      (list "x64-r4-neg-extcbret-oob" (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 1) (9 "c_get_cb")) 8) '(ev 1 (ext-cb-ret 99)))) t)
+            nil "out of range")
+      (list "x64-r4-pos-extcbret-ext"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 1) (9 "c_get_cb") (28 0 0) (5 "e" "rt_prim_oob") (1 10 0) (59 10)) 8) '(ev 1 (ext-cb-ret 6)))) t)
+            t nil))))
+
+(def- xav-r4-x64-mp-rows () -> list
+  (let ((fr24 (lambda ((b list)) -> list (xav-r4-xf "xfn:f" (xav-r4-fr b 24) nil))))
+    (list
+      (list "x64-r4-neg-mp-misalign-spill" (xav-r4-x64 (list (funcall fr24 '((2 0 7 8) (3 5 -20 0) (2 0 5 -20) (2 0 0 0)))) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-op39-hibyte" (xav-r4-x64 (list (funcall fr24 '((2 0 7 8) (3 5 -24 0) (4 1 0) (39 5 -17 1) (2 0 5 -24) (2 0 0 0)))) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-op136-hi32" (xav-r4-x64 (list (funcall fr24 '((2 0 7 8) (3 5 -24 0) (4 1 0) (136 5 -20 1) (2 0 5 -24) (2 0 0 0)))) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-cmp-m1-add" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (4 8 -1) (22 0 8) (5 "ae" "rt_prim_oob") (23 6 0) (2 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-cmp-m1-sib" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (4 8 -1) (22 0 8) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-bogus-big" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (4 1 9223372036854775807) (22 0 1) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-bogus-imm" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (10 0 1000000) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-big-ubnd" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (10 0 70000) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-self" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (14 1 0 1) (22 0 1) (5 "ae" "rt_prim_oob") (187 0 6 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-ptr-minus-base"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 0) (24 0 7) (4 1 140737488355327) (22 0 1) (5 "ae" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-pos-mp-cmp-len" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (22 0 6) (5 "ae" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil) t nil)
+      (list "x64-r4-neg-mp-argl-cmp-m1"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:deref" '((4 8 -1) (22 7 8) (5 "ae" "rt_prim_oob") (23 6 7) (2 0 6 0) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 7 7 8) (9 "xfn:deref")) 8) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-argl-bound"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:deref" '((22 7 6) (5 "ae" "rt_prim_oob") (187 0 2 7) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 7 1 8) (2 6 1 16) (9 "xfn:deref")) 8) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-rbx-chan"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:rbxd" '((2 0 3 0) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((3 5 -16 3) (2 3 7 8) (9 "xfn:rbxd") (2 3 5 -16)) 24) nil)) nil) nil "memory-loaded")
+      (list "x64-r4-neg-mp-unk-store"
+            (xav-r4-x64 (list (funcall fr24 '((4 1 0) (3 5 -24 1) (2 0 7 8) (14 2 5 -32) (23 2 6) (3 2 0 0) (2 0 5 -24) (2 0 0 0)))) nil) nil nil))))
+
+(def- xav-r4-a64-cb-rows () -> list
+  (let* ((top-call (lambda ((pre list) (callee str) (i i64)) -> list
+                     (xav-r4-af "top" (xav-r4-afr (append pre (list (list 'bl callee) '(cbz 0 "rt_prim_oob") '(mov-rr 9 0) '(blr 9))))
+                                (list (list i (list 'call callee) 1) (list (fx+ i 3) '(icall) 1)) 32 nil)))
+         (id (xav-r4-af "id" '((ret)) nil 0 nil)))
+    (list
+      (list "a64-r4-neg-cbret-id-const" (xav-r4-a64 (list id (funcall top-call '((movz 0 4096 0)) "id" 4))) nil "provenance")
+      (list "a64-r4-pos-cbret-id-param" (xav-r4-a64 (list id (funcall top-call nil "id" 3))) t nil)
+      (list "a64-r4-neg-cbret-frame-alias"
+            (xav-r4-a64 (list (xav-r4-af "fa" (xav-r4-afr '((sub-i 31 31 16) (movz 1 4096 0) (stur-x 1 29 -16) (sub-i 8 29 16) (ldr-x 0 8 0))) nil 48 nil)
+                              (funcall top-call nil "fa" 3))) nil "provenance")
+      (list "a64-r4-neg-cbret-tbnz-skip"
+            (xav-r4-a64 (list (xav-r4-af "bad" '((movz 0 4096 0) (tbnz 1 0 ".Lr") (ldr-x 0 2 0) (lbl ".Lr") (ret)) nil 0 nil)
+                              (funcall top-call nil "bad" 3))) nil "provenance")
+      (list "a64-r4-neg-cbreq-const"
+            (xav-r4-a64 (list (xav-r4-af "callp" (xav-r4-afr '((cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9))) '((5 (icall) 1)) 32 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((movz 0 4096 0) (bl "callp"))) '((4 (call "callp") 1)) 32 nil))) nil "callback-invoking")
+      (list "a64-r4-neg-fw-frame-arg"
+            (xav-r4-a64 (list (xav-r4-af "fw" '((movz 1 16705 0) (str-x 1 0 16) (ret)) nil 0 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((sub-i 31 31 32) (cbz 0 "rt_prim_oob") (stur-x 0 29 -16) (sub-i 0 29 32) (bl "fw") (ldur-x 9 29 -16) (blr 9)))
+                                         '((7 (call "fw") 1) (9 (icall) 1)) 64 nil))) nil "provenance")
+      (list "a64-r4-pos-ccmp-nz"
+            (xav-r4-a64 (list (xav-r4-af "top" (xav-r4-afr '((mov-rr 9 0) (cmp-r 2 1) (ccmp-i 9 0 4 "cs") (bcond "eq" "rt_prim_oob") (blr 9))) '((7 (icall) 1)) 32 nil))) t nil)
+      (list "a64-r4-pos-csel-cb"
+            (xav-r4-a64 (list (xav-r4-af "top" (xav-r4-afr '((cbz 0 "rt_prim_oob") (cbz 1 "rt_prim_oob") (cmp-r 2 3) (csel 9 1 0 "lt") (blr 9))) '((7 (icall) 1)) 32 nil))) t nil)
+      (list "a64-r4-neg-csel-const"
+            (xav-r4-a64 (list (xav-r4-af "top" (xav-r4-afr '((cbz 0 "rt_prim_oob") (movz 1 4096 0) (cmp-r 2 3) (csel 9 1 0 "lt") (blr 9))) '((7 (icall) 1)) 32 nil))) nil "provenance")
+      (list "a64-r4-neg-extcbret-local"
+            (xav-r4-a64 (list id (xav-r4-af "top" (xav-r4-afr '((movz 0 4096 0) (bl "id") (cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9)))
+                                            '((4 (call "id") 1) (7 (icall) 1)) 32 '((ext-cb-ret 4))))) nil "ext-cb-ret")
+      (list "a64-r4-pos-extcbret-ext"
+            (xav-r4-a64 (list (xav-r4-af "top" (xav-r4-afr '((movz 0 1 0) (bl "c_get_cb") (cbz 0 "rt_prim_oob") (mov-rr 9 0) (blr 9)))
+                                         '((4 (call "c_get_cb") 1) (7 (icall) 1)) 32 '((ext-cb-ret 4))))) t nil))))
+
+(def- xav-r4-a64-mp-rows () -> list
+  (let ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16))) (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list
+      (list "a64-r4-neg-mp-hibyte"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((ldr-x 8 0 8) (stur-x 8 29 -16) (movz 9 0 0) (stur-b 9 29 -9) (ldur-x 8 29 -16) (ldr-x 0 8 0)) post)) nil 48 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-misalign"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((ldr-x 8 0 8) (stur-x 8 29 -12) (ldur-x 8 29 -12) (ldr-x 0 8 0)) post)) nil 48 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-cmp-m1-add"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (movn 9 0 0) (cmp-r 8 9) (bcond "hs" "rt_prim_oob") (add-r 1 1 8) (ldr-x 0 1 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-cmp-m1-rx"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (movn 9 0 0) (cmp-r 8 9) (bcond "hs" "rt_prim_oob") (ldr-rx 0 1 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-big-movz"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (movz 9 2 1) (cmp-r 8 9) (bcond "hs" "rt_prim_oob") (ldr-rx 0 1 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-big-imm12"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (cmp-i12 8 4000) (bcond "hs" "rt_prim_oob") (ldr-rx 0 1 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-pos-mp-cmp-len"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (cmp-r 8 2) (bcond "hs" "rt_prim_oob") (ldr-rx 0 1 8 0) (ret)) nil 0 nil))) t nil)
+      (list "a64-r4-neg-mp-ptrminus"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 2 0 0) (sub-r 2 2 0) (tbnz 2 63 "rt_prim_oob") (movz 9 32767 3) (cmp-r 2 9) (bcond "gt" "rt_prim_oob") (ldr-rx 0 0 2 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-ltmax"
+            (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 2 0 0) (tbnz 2 63 "rt_prim_oob") (movz 9 32767 3) (cmp-r 2 9) (bcond "ge" "rt_prim_oob") (tbnz 2 63 "rt_prim_oob") (ldr-rx 0 1 2 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-argl-cmp-m1"
+            (xav-r4-a64 (list (xav-r4-af "deref" '((movn 9 0 0) (cmp-r 0 9) (bcond "hs" "rt_prim_oob") (add-r 1 1 0) (ldr-x 0 1 0) (ret)) nil 0 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((ldr-x 0 0 8) (bl "deref"))) '((4 (call "deref") 1)) 32 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-x23-chan"
+            (xav-r4-a64 (list (xav-r4-af "x23d" '((ldr-x 0 23 0) (ret)) nil 0 nil)
+                              (xav-r4-af "top" (append pre (append '((stur-x 23 29 -16) (ldr-x 23 0 8) (bl "x23d") (ldur-x 23 29 -16)) post)) '((6 (call "x23d") 1)) 48 nil)))
+            nil "memory-loaded")
+      (list "a64-r4-neg-mp-dynstore"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((stur-x 31 29 -16) (ldr-x 8 0 8) (movz 9 0 0) (sub-i 10 29 16) (str-rx 8 10 9 0) (ldur-x 8 29 -16) (ldr-x 0 8 0)) post)) nil 48 nil)))
+            nil nil))))
+
+;; FP/SIMD round-trip `mp` laundering pins (`--strict-unpriv --allow-fp-simd`, Neon R3 H2 family 3).
+(def- xav-r4-fp-rows () -> list
+  (list (list "x64-r4-neg-mp-op79-80" (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (79 0 0) (80 0 0) (2 0 0 0) (21)) nil)) nil) nil "memory-loaded")
+        (list "a64-r4-neg-mp-fmov-rt" (xav-r4-a64 (list (xav-r4-af "f" '((ldr-x 8 0 8) (fmov-dx 0 8) (fmov-xd 8 0) (ldr-x 0 8 0) (ret)) nil 0 nil))) nil "memory-loaded")
+        (list "a64-r4-neg-mp-fpld" (xav-r4-a64 (list (xav-r4-af "f" '((ldr-d 0 0 8) (fmov-xd 8 0) (ldr-x 0 8 0) (ret)) nil 0 nil))) nil "memory-loaded")))
+
+;; Round-4 forged-dump pins: callback provenance under `--allow-extern-c`, plain `--strict-unpriv` `mp` laundering, and
+;; `ext-cb-ret` evidence rejection without `--allow-extern-c`.
+;; Round-4b x86-64 and AArch64 forged-dump regression pins for sub-jl/js, op3-skip, spv, bdep, sib, orm, rlb, ccmp,
+;; descending-counter termination, and loop-body O(1) slot-clear generation normalization.
+(def- xav-r4b-x64-rows () -> list
+  (let ((pre '((18 5) (1 5 4) (20 0) (12 4 32))) (post '((1 4 5) (19 5) (21))))
+    (list
+      (list "x64-r4b-neg-sub-js-wrap"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (12 6 4) (5 "s" "rt_prim_oob") (22 0 6) (5 "a" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-pos-sub-jl"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((2 0 7 8) (12 6 4) (5 "l" "rt_prim_oob") (22 0 6) (5 "a" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil)
+            t nil)
+      (list "x64-r4b-neg-op3-skip-388"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append pre (append '((2 0 7 8) (2 1 7 16) (3 5 -16 1) (388 0 5 -16) (3 5 -16 6) (5 "a" "rt_prim_oob") (187 0 7 0)) post)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-pos-op3-skip-add"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append pre (append '((2 11 7 8) (11 11 922) (3 5 -16 11) (5 "s" "rt_prim_oob") (22 11 6) (5 "ge" "rt_prim_oob") (40 0 7 11)) post)) nil)) nil)
+            t nil)
+      (list "x64-r4b-neg-spv-src-overwrite"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append pre (append '((3 5 -16 6) (2 11 5 -16) (12 11 8) (3 5 -24 11) (4 11 1000) (3 5 -16 11) (2 11 5 -16) (10 11 8) (5 "l" "rt_prim_oob") (2 0 7 8) (388 0 5 -24) (5 "a" "rt_prim_oob") (187 0 7 0)) post)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-bdep-spill-launder"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:cal" (append pre (append '((22 2 6) (5 "ae" "rt_prim_oob") (23 7 2) (3 5 -16 7) (2 0 5 -16) (2 0 0 0)) post)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 6 7 8) (9 "xfn:cal")) 8) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-sib-scaled-swap"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:cal" '((22 2 6) (5 "ae" "rt_prim_oob") (44 0 2 7) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 7 7 8) (9 "xfn:cal")) 8) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-orm-unsigned"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:cal" '((22 2 1) (5 "ae" "rt_prim_oob") (28 2 2) (5 "s" "rt_prim_oob") (22 1 6) (5 "ge" "rt_prim_oob") (40 0 7 1) (21)) nil)
+                              (xav-r4-xf "xfn:top" (xav-r4-fr '((2 1 7 8) (9 "xfn:cal")) 8) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-rlb-unsigned-src"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((10 8 16) (5 "b" "rt_prim_oob") (22 6 8) (5 "l" "rt_prim_oob") (14 1 6 -8) (2 0 7 8) (22 0 1) (5 "a" "rt_prim_oob") (187 0 7 0) (21)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-neg-loop-mutate-len"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" '((163 9 9) (0 1) (14 2 6 -8) (14 10 9 132360) (22 6 10) (5 "l" "rt_prim_oob") (2 0 7 8) (22 0 2) (5 "a" "rt_prim_oob") (187 0 7 0) (12 6 100) (11 9 48) (22 1 8) (5 "l" 1) (21)) nil)) nil)
+            nil "memory-loaded")
+      (list "x64-r4b-pos-loop-clear-term"
+            (xav-r4-x64 (list (xav-r4-xf "xfn:f" (append pre (append '((3 5 -16 6) (14 1 5 -32) (4 2 0) (0 1) (41 1 2 0) (11 2 1) (10 2 16) (5 "b" 1) (4 0 0)) post)) nil)) nil)
+            t nil))))
+
+(def- xav-r4b-a64-rows () -> list
+  (let ((pre '((stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32))) (post '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list
+      (list "a64-r4b-neg-spv-src-overwrite"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((stur-x 1 29 -16) (ldur-x 16 29 -16) (sub-i 16 16 8) (stur-x 16 29 -24) (movz 16 1000 0) (stur-x 16 29 -16) (ldur-x 16 29 -16) (cmp-i 16 8) (bcond "lt" "rt_prim_oob") (ldr-x 8 0 8) (ldur-x 16 29 -24) (cmp-r 8 16) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0)) post)) nil 64 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-neg-ccmp-bad-nzcv"
+            (xav-r4-a64 (list (xav-r4-af "f" '((cmp-i 1 16) (ccmp-i 2 1 8 "ge") (ccmp-i 2 3 4 "ge") (bcond "gt" "rt_prim_oob") (sub-i 3 1 8) (ldr-x 8 0 8) (cmp-r 8 3) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-pos-ccmp-2deep"
+            (xav-r4-a64 (list (xav-r4-af "f" '((cmp-i 1 16) (ccmp-i 2 1 8 "ge") (ccmp-i 2 3 0 "ge") (bcond "gt" "rt_prim_oob") (sub-i 3 1 8) (ldr-x 8 0 8) (cmp-r 8 3) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0) (ret)) nil 0 nil)))
+            t nil)
+      (list "a64-r4b-neg-bdep-spill-launder"
+            (xav-r4-a64 (list (xav-r4-af "cal" (append pre (append '((cmp-r 2 1) (bcond "hs" "rt_prim_oob") (add-r 0 0 2) (stur-x 0 29 -16) (ldur-x 8 29 -16) (ldr-x 0 8 0)) post)) nil 64 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((ldr-x 1 0 8) (bl "cal"))) '((4 (call "cal") 1)) 32 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-neg-snn-slot-overwrite"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((stur-x 1 29 -16) (ldur-x 16 29 -16) (cmp-i 16 8) (bcond "lt" "rt_prim_oob") (stur-x 3 29 -16) (ldur-x 16 29 -16) (sub-i 4 16 8) (ldr-x 8 0 8) (cmp-r 8 4) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0)) post)) nil 64 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-neg-rlb-unsigned-src"
+            (xav-r4-a64 (list (xav-r4-af "f" '((cmp-i 2 16) (bcond "lo" "rt_prim_oob") (cmp-r 1 2) (bcond "lt" "rt_prim_oob") (sub-i 3 1 8) (ldr-x 8 0 8) (cmp-r 8 3) (bcond "hi" "rt_prim_oob") (ldr-rx 0 0 8 0) (ret)) nil 0 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-neg-orm-killed"
+            (xav-r4-a64 (list (xav-r4-af "cal" '((cmp-r 2 3) (bcond "ge" "rt_prim_oob") (sub-i 3 3 100) (tbnz 2 63 "rt_prim_oob") (cmp-r 3 1) (bcond "ge" "rt_prim_oob") (ldr-rx 0 0 3 0) (ret)) nil 0 nil)
+                              (xav-r4-af "top" (xav-r4-afr '((ldr-x 3 0 8) (bl "cal"))) '((4 (call "cal") 1)) 32 nil)))
+            nil "memory-loaded")
+      (list "a64-r4b-pos-dec-loop-term"
+            (xav-r4-a64 (list (xav-r4-af "f" '((movz 7 10000 0) (lbl 1) (sub-i 7 7 1) (cbnz 7 1) (movz 0 0 0) (ret)) nil 0 nil)))
+            t nil)
+      (list "a64-r4b-pos-loop-clear-term"
+            (xav-r4-a64 (list (xav-r4-af "f" (append pre (append '((stur-x 1 29 -16) (sub-i 2 29 32) (movz 3 0 0) (movz 4 0 0) (lbl 1) (str-rb 3 2 4 0) (add-i 4 4 1) (cmp-i 4 16) (bcond "cc" 1) (movz 0 0 0)) post)) nil 64 nil)))
+            t nil))))
+
+(def xav-fs-test-extern-c-r4 ((rt-b list)) -> (? str)
+  (let* ((rt-ec (xav-rt-with-allow-extern-c rt-b)) (rt-fp (xav-rt-with-allow-fp-simd rt-b))
+         (x64-cbret-plain (xav-r4-x64 (list (xav-r4-xf "xfn:top" (xav-r4-fr '((4 7 1) (9 "c_get_cb")) 8) '(ev 1 (ext-cb-ret 6)))) t)))
+    (or (xav-fs-run-rows (xav-r4-x64-cb-rows) rt-ec "x86-64" t)
+        (xav-fs-run-rows (xav-r4-x64-mp-rows) rt-b "x86-64" t)
+        (xav-fs-run-rows (xav-r4b-x64-rows) rt-b "x86-64" t)
+        (xav-fs-run-rows (list (list "x64-r4-neg-extcbret-plain" x64-cbret-plain nil nil)) rt-b "x86-64" t)
+        (xav-fs-run-rows (xav-r4-a64-cb-rows) rt-ec "aarch64" t)
+        (xav-fs-run-rows (xav-r4-a64-mp-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (xav-r4b-a64-rows) rt-b "aarch64" t)
+        (xav-fs-run-rows (list (nth 0 (xav-r4-fp-rows))) rt-fp "x86-64" t)
+        (xav-fs-run-rows (cdr (xav-r4-fp-rows)) rt-fp "aarch64" t))))
+
+;;; ---- Linear O(V+E) Interprocedural `mp-deref` (All GPRs + Stack Args, Entry-Relative Frame Slots, Strict `slen`) ----
+;;; State `(vec tv stk cpr sl xv sp fp fpr hir ubv depr lb kc nnr sls sha shs rel mode)`: `tv`/`xv` = per-GPR / per-FP entry-source taint
+;;; (x86-64 bits 0..15 GPRs and 16..25 stack args; AArch64 bits 0..27 GPRs and 28..35 stack args), `stk` = entry-relative
+;;; frame slot taint (key `-999999` = unknown-slot bucket, `-999998` = running union of every frame store and stack-arg
+;;; seed), `sl` = exact slice-length bound regs, `sp`/`fp` = entry-relative `rsp`/`rbp` (`sp`/`x29`) or `-999999`, `fpr` =
+;;; GPRs holding other frame-derived addresses (their accesses resolve to the bucket / running union). Bounds checks are
+;;; per REGISTER value, never per entry source (a check on `x` says nothing about `x + 8` or `x << 3`): `cpr` = registers
+;;; whose current value is bounds-checked, `hir` = registers with a signed upper bound awaiting `>= 0`, `depr[r]` = taint
+;;; of the bounds `r`'s check relied on (charged where `r` admits a dereference), `lb`/`kc` = per-register unsigned lower
+;;; bounds / known constants, `nnr` = registers known non-negative, `sls` = signed-only `len - k` bound registers, `ubv` =
+;;; exclusive unsigned upper bounds `1..2^52` (a bound `<= 65537` is a complete check), `sha[r]` = how far a register
+;;; checked against `len >> s` may still be shifted left (`x < len >> 4` admits `x << 4`), `shs[b]` = `s` for a bound
+;;; register `b = len >> s`, `rel[d]` = `(src, off)` for `d = src + off` (a bound proven on `d` also bounds `src`), and
+;;; `mode` = `1` when joins intersect `ubv` exactly (the fallback when max-joins do not converge within the fuel), and
+;;; `orm[d]` = registers whose sign bit `d = a | b` covers (`d >= 0` proves each of them non-negative), and `bw[r]` = `w`
+;;; for `r < 2^w` (`w <= 63`) when the bound is too large for `ubv` (shifted-down packed fields, their sums), and
+;;; `bub[s]` / `bbi[s]` = `(U, bias)` for a source with `s + bias` (mod `2^64`) proven in `[0, U)` (any later
+;;; `d = s + off` with `off >= bias` then lies in `[0, U + off - bias)`).
+
+;; Helper: OR vector entries selected by bitmask `m` across `r..n-1`.
+(def- xav-s-mpd-or-mask ((tv vec) (m i64) (r i64) (n i64) (acc i64)) -> i64
+  (cond ((or (fx= m 0) (fx>= r n)) acc)
+        ((fx= (fxand m 1) 0) (xav-s-mpd-or-mask tv (fxshr m 1) (fx+ r 1) n acc))
+        (t (xav-s-mpd-or-mask tv (fxshr m 1) (fx+ r 1) n (fxor acc (at tv r))))))
+
+(def- xav-s-mpd-put-mask ((tv vec) (m i64) (val i64) (r i64) (n i64)) -> vec
+  (cond ((or (fx= m 0) (fx>= r n)) tv)
+        ((fx= (fxand m 1) 0) (xav-s-mpd-put-mask tv (fxshr m 1) val (fx+ r 1) n))
+        (t (xav-s-mpd-put-mask (put tv r val) (fxshr m 1) val (fx+ r 1) n))))
+
+;; Taint of `base + index`: a bounds-checked operand added to a disjoint unchecked one drops the checked side completely
+;; (both dereference and bound-only bits, since the checked side's own fresh check covers it).
+(def- xav-s-mpd-add-taint ((ta i64) (tb i64) (ca bool) (cb bool) (is-x64 bool)) -> i64
+  (let* ((dm (if is-x64 67108863 68719476735))
+         (da (fxand ta dm)) (db (fxand tb dm))
+         (dj (fx= (fxand da db) 0)))
+    (cond ((and (not (fx= da 0)) dj cb) ta)
+          ((and (not (fx= db 0)) dj ca) tb)
+          (t (fxor ta tb)))))
+
+;; Taint bit `2^50` marks a value computed from (not copied from) its entry sources: only an exact copy of an argument
+;; register may satisfy a callee's bound-only parameter with the caller's own bounds check.
+(def- xav-s-mpd-drv ((t0 i64)) -> i64 (if (fx= t0 0) 0 (fxor t0 1125899906842624)))
+
+(def- xav-s-mpd-join-vec ((a vec) (b vec) (i i64) (n i64)) -> vec
+  (if (fx>= i n) a (xav-s-mpd-join-vec (put a i (fxor (at a i) (at b i))) b (fx+ i 1) n)))
+
+;; Join frame-slot taint maps (per-key union; a missing key is an untouched slot carrying its entry seed in both maps).
+(def- xav-s-mpd-join-stk ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (if (eq a b) a
+    (map-fold (lambda ((ac xai-int-int-map) (k i64) (vb i64)) -> xai-int-int-map
+                (put ac k (fxor (get-or ac k 0) vb))) a b)))
+
+(def- xav-s-mpd-join (a b (n i64) (nf i64)) -> any
+  (cond ((null a) b) ((null b) a) ((eq a b) a)
+        (t (let* ((sslm (xav-s-mpd-ssl-join (at a 25) (at b 25)))
+                  (sdepm (xav-s-mpd-sdepr-join sslm (at a 26) (at b 26)))
+                  (spvm (xav-s-mpd-imap-inter (at a 28) (at b 28))))
+             (vec (xav-s-mpd-join-vec (at a 0) (at b 0) 0 n) (xav-s-mpd-join-stk (at a 1) (at b 1))
+                  (fxand (at a 2) (at b 2)) (fxand (at a 3) (at b 3)) (xav-s-mpd-join-vec (at a 4) (at b 4) 0 nf)
+                  (if (fx= (at a 5) (at b 5)) (at a 5) -999999) (if (fx= (at a 6) (at b 6)) (at a 6) -999999)
+                  (fxor (at a 7) (at b 7)) (fxand (at a 8) (at b 8))
+                  (xav-s-mpd-ub-join (at a 9) (at b 9) (fxor (at a 18) (at b 18)))
+                  (xav-s-mpd-join-vec (at a 10) (at b 10) 0 36) (xav-s-mpd-imap-inter (at a 11) (at b 11))
+                  (xav-s-mpd-imap-inter (at a 12) (at b 12)) (fxand (at a 13) (at b 13)) (fxand (at a 14) (at b 14))
+                  (xav-s-mpd-imap-inter (at a 15) (at b 15)) (xav-s-mpd-imap-inter (at a 16) (at b 16))
+                  (xav-s-mpd-imap-inter (at a 17) (at b 17)) (fxor (at a 18) (at b 18)) (xav-s-mpd-imap-inter (at a 19) (at b 19))
+                  (xav-s-mpd-bw-join (at a 20) (at b 20) (fxor (at a 18) (at b 18)))
+                  (xav-s-mpd-imap-inter (at a 21) (at b 21)) (xav-s-mpd-imap-inter (at a 22) (at b 22))
+                  (xav-s-mpd-mask-inter (at a 23) (at b 23)) (xav-s-mpd-imap-inter (at a 24) (at b 24))
+                  sslm sdepm
+                  (xav-s-mpd-imap-inter (at a 27) (at b 27)) spvm (xav-s-spv-rebuild-rev spvm 18 262143))))))
+
+;; Union `sdepr` bound dependencies for every slot whose `cpr` bit (4) survived `ssl-join` (Sol R4b H2).
+(def- xav-s-mpd-sdepr-join ((sslm xai-int-int-map) (da xai-int-int-map) (db xai-int-int-map)) -> xai-int-int-map
+  (cond ((or (fx= (map-len sslm) 0) (and (fx= (map-len da) 0) (fx= (map-len db) 0))) (map))
+        (t (let ((m1 (map-fold (lambda ((ac xai-int-int-map) (ea i64) (va i64)) -> xai-int-int-map
+                                 (if (fx= (fxand (get-or sslm ea 0) 4) 0) ac
+                                   (let ((u (fxor va (get-or db ea 0)))) (if (fx= u 0) ac (put ac ea u))))) (map) da)))
+             (map-fold (lambda ((ac xai-int-int-map) (ea i64) (vb i64)) -> xai-int-int-map
+                         (if (or (has da ea) (fx= vb 0) (fx= (fxand (get-or sslm ea 0) 4) 0)) ac (put ac ea vb))) m1 db)))))
+
+;; Intersect two register-keyed bitmask maps (`sge`: bitwise AND per key).
+(def- xav-s-mpd-mask-inter ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (cond ((eq a b) a) ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+        (t (map-fold (lambda ((ac xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+                       (if (has b k)
+                         (let ((v (fxand va (get b k)))) (if (fx= v 0) ac (put ac k v)))
+                         ac)) (map) a))))
+
+;; Join own-frame slot flag maps `ssl` (`(lb << 8) | (sl:1 | sls:2 | cpr:4 | ub50:8 | snn:16)`): bitwise-AND flags,
+;; exact `lb` match, keeping `snn` (bit 16) strictly independent from unsigned `lb` (Sol R4b H1).
+(def- xav-s-mpd-ssl-join ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (cond ((eq a b) a) ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+        (t (map-fold (lambda ((ac xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+                       (if (not (has b k)) ac
+                         (let* ((vb (get b k)) (fl (fxand (fxand va 255) (fxand vb 255)))
+                                (la (fxshr va 8)) (lb (fxshr vb 8)) (lv (if (fx= la lb) la 0))
+                                (v (fxor fl (fxshl lv 8))))
+                           (if (fx= v 0) ac (put ac k v))))) (map) a))))
+
+;; Join bit-width maps: keys in both at the wider width (exact intersection in fallback mode, `63` once widening).
+(def- xav-s-mpd-bw-join ((a xai-int-int-map) (b xai-int-int-map) (mode i64)) -> xai-int-int-map
+  (cond ((not (fx= (fxand mode 1) 0)) (xav-s-mpd-imap-inter a b))
+        ((fx= (fxand mode 2) 0) (xav-s-mpd-imap-max a b))
+        ((eq a b) a) ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+        (t (map-fold (lambda ((ac xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+                       (if (has b k) (put ac k (if (fx= (get b k) va) va 63)) ac)) (map) a))))
+
+;; Join upper-bound maps by `mode`: exact intersection (bit 1, the non-convergence fallback), else keep keys present in
+;; both at the larger bound, widened to the `2^52` cap when they differ (bit 2, after the first passes) so every loop
+;; converges.
+(def- xav-s-mpd-ub-join ((a xai-int-int-map) (b xai-int-int-map) (mode i64)) -> xai-int-int-map
+  (cond ((not (fx= (fxand mode 1) 0)) (xav-s-mpd-imap-inter a b))
+        ((fx= (fxand mode 2) 0) (xav-s-mpd-imap-max a b))
+        ((eq a b) a) ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+        (t (map-fold (lambda ((ac xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+                       (if (has b k) (put ac k (if (fx= (get b k) va) va 4503599627370496)) ac)) (map) a))))
+
+;; Join two upper-bound maps keeping keys present in both at the larger (looser) bound.
+(def- xav-s-mpd-imap-max ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (cond ((eq a b) a) ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+        (t (map-fold (lambda ((ac xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+                       (if (has b k) (put ac k (if (fx> (get b k) va) (get b k) va)) ac)) (map) a))))
+
+;; Intersect two small register-keyed maps keeping equal `(k, v)` pairs.
+(def- xav-s-mpd-imap-inter ((a xai-int-int-map) (b xai-int-int-map)) -> xai-int-int-map
+  (cond ((eq a b) a) ((or (fx= (map-len a) 0) (fx= (map-len b) 0)) (map))
+        (t (map-fold (lambda ((ac xai-int-int-map) (k i64) (va i64)) -> xai-int-int-map
+                       (if (and (has b k) (fx= (get b k) va)) (put ac k va) ac)) (map) a))))
+
+;; Drop known-constant (`kc`, 12), lower-bound (`lb`, 11), non-negative (`nnr`, 13), and signed-only `len - k` bound
+;; (`sls`, 14) facts of written registers `wm`, then record `d`'s new facts.
+;; Drop every per-register fact (`cpr` 2, `hir` 8, `depr` 10, `lb` 11, `kc` 12, `nnr` 13, `sls` 14) of written registers
+;; `wm`, then record `d`'s new facts: `cs` = copy source register whose `cpr`/`hir`/`nnr`/`depr` facts `d` inherits (or
+;; `-1`), and `chk-p` = `d` is a small mask in `0..65535` (checked without any bound).
+(def- xav-s-mpd-lbkc ((st vec) (wm i64) (n i64) (d i64) (nkc any) (nlb i64) (nn bool) (sls-p bool) (cs i64) (chk-p bool)) -> vec
+  (if (fx= wm 0) st
+    (let* ((st0 (xav-s-mpd-clr-w st wm))
+           (kc1 (at st0 12)) (lb1 (at st0 11))
+           (d-ok (and (fx>= d 0) (fx< d n)))
+           (db (if d-ok (xav-bit d) 0))
+           (cb (if (and d-ok (fx>= cs 0) (fx< cs n)) (xav-bit cs) 0))
+           (kc2 (if (and (fixnump nkc) d-ok) (put kc1 d nkc) kc1))
+           (lb2 (if (and (fx> nlb 0) d-ok) (put lb1 d nlb) lb1))
+           (cpr (fxor (at st0 2) (fxor (xav-s-mpd-cbit (at st 2) cb db) (if chk-p db 0))))
+           (hir (fxor (at st0 8) (xav-s-mpd-cbit (at st 8) cb db)))
+           (nnr (fxor (at st0 13) (fxor (xav-s-mpd-cbit (at st 13) cb db) (if nn db 0))))
+           (sls (fxor (at st0 14) (if sls-p db 0)))
+           (dep (if (and (not (fx= cb 0)) (not (fx= (at (at st 10) cs) 0))) (put (at st0 10) d (at (at st 10) cs)) (at st0 10))))
+      (put (put (put (put (put (put (put st0 2 cpr) 8 hir) 10 dep) 11 lb2) 12 kc2) 13 nnr) 14 sls))))
+
+;; `db` when copy-source bit `cb` is set in mask `m`, else `0`.
+(def- xav-s-mpd-cbit ((m i64) (cb i64) (db i64)) -> i64 (if (or (fx= cb 0) (fx= (fxand m cb) 0)) 0 db))
+
+;; O(1) kill of `spv` entries whose register source `r` is in bitmask `wm` via reverse index `spvr` (slot 29).
+(def- xav-s-mpd-spvr-kill-w ((sp xai-int-int-map) (rv xai-int-int-map) (wm i64) (r i64))
+  (cond ((or (fx= wm 0) (fx>= r 36) (fx= (map-len rv) 0)) (values sp rv))
+        ((fx= (fxand wm 1) 0) (xav-s-mpd-spvr-kill-w sp rv (fxshr wm 1) (fx+ r 1)))
+        (t (bind (sp1 rv1) (xav-s-spv-inval-se sp rv r) (xav-s-mpd-spvr-kill-w sp1 rv1 (fxshr wm 1) (fx+ r 1))))))
+
+;; Clear EVERY per-register fact (`cpr`, `hir`, `ubv`, `depr`, `lb`, `kc`, `nnr`, `sls`, `sha`, `shs`, `rel`, `orm`,
+;; `bw`, `bub`, `bbi`, `sge`, `rsl`, `rpv`, and `spv`/`spvr` via O(1) reverse index) of written regs `wm` (Sol R4b H5 + Big-O).
+(def- xav-s-mpd-clr-w ((st vec) (wm i64)) -> vec
+  (if (fx= wm 0) st
+    (let ((nm (fxxor wm 68719476735)))
+      (bind (sp1 rv1) (xav-s-mpd-spvr-kill-w (at st 28) (at st 29) wm 0)
+        (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put st 2 (fxand (at st 2) nm)) 8 (fxand (at st 8) nm))
+                                      9 (xav-s-rsl-del-mask (at st 9) wm 0 36))
+                                 10 (xav-s-mpd-dep-clr (at st 10) wm 0))
+                            11 (xav-s-rsl-del-mask (at st 11) wm 0 36))
+                       12 (xav-s-rsl-del-mask (at st 12) wm 0 36))
+                  13 (fxand (at st 13) nm))
+             14 (fxand (at st 14) nm))
+        15 (xav-s-rsl-del-mask (at st 15) wm 0 36))
+        16 (xav-s-rsl-del-mask (at st 16) wm 0 36))
+        17 (xav-s-mpd-rel-kill (at st 17) wm))
+        19 (xav-s-mpd-orm-kill (at st 19) wm))
+        20 (xav-s-rsl-del-mask (at st 20) wm 0 36))
+        21 (xav-s-rsl-del-mask (at st 21) wm 0 36))
+        22 (xav-s-rsl-del-mask (at st 22) wm 0 36))
+        23 (xav-s-mpd-sge-kill (at st 23) wm nm))
+        24 (xav-s-rsl-del-mask (at st 24) wm 0 36))
+        27 (xav-s-mpd-pv-kill-w (at st 27) wm t))
+        28 sp1) 29 rv1)))))
+
+;; Drop `sge` entries of written keys and strip written bits from remaining masks.
+(def- xav-s-mpd-sge-kill ((m xai-int-int-map) (wm i64) (nm i64)) -> xai-int-int-map
+  (if (fx= (map-len m) 0) m
+    (map-fold (lambda ((ac xai-int-int-map) (k i64) (v i64)) -> xai-int-int-map
+                (if (not (fx= (fxand wm (xav-bit k)) 0)) ac
+                  (let ((nv (fxand v nm))) (if (fx= nv 0) ac (put ac k nv))))) (map) m)))
+
+;; Drop `rpv` entries (`<= 36` regs) whose register key (when `reg-k`) or register source (`src_enc < 64`) is in `wm`.
+(def- xav-s-mpd-pv-kill-w ((m xai-int-int-map) (wm i64) (reg-k bool)) -> xai-int-int-map
+  (if (fx= (map-len m) 0) m
+    (map-fold (lambda ((ac xai-int-int-map) (k i64) (v i64)) -> xai-int-int-map
+                (let ((se (fxshr v 18)))
+                  (if (or (and reg-k (not (fx= (fxand wm (xav-bit k)) 0)))
+                          (and (fx< se 64) (not (fx= (fxand wm (xav-bit se)) 0)))) ac (put ac k v)))) (map) m)))
+
+;; Encode own-frame aligned slot `ea < 0` as `src_enc >= 64` for `rpv`/`spv`.
+(def- xav-s-mpd-slot-enc ((ea i64)) -> i64 (fx+ 64 (fxshr (fx- 0 ea) 3)))
+
+;; O(1) invalidation of own-frame slot facts overlapping `[lo, hi)` across `rsl` (24), `ssl` (25), `sdepr` (26),
+;; `rpv` (27), and `spv`/`spvr` (28/29) (Neon H2 / Sol M1 / Opus M3 Big-O fix).
+(def- xav-s-mpd-slot-inval-range ((st vec) (lo i64) (hi i64)) -> vec
+  (if (fx>= lo hi) st
+    (let* ((sm (fx<= (fx- hi lo) 512)) (a0 (fxand lo -8))
+           (rsl1 (if (fx= (map-len (at st 24)) 0) (at st 24)
+                   (map-fold (lambda ((ac xai-int-int-map) (r i64) (ea i64)) -> xai-int-int-map
+                               (if (and (fx< ea hi) (fx> (fx+ ea 8) lo)) ac (put ac r ea))) (map) (at st 24))))
+           (ssl1 (cond ((fx= (map-len (at st 25)) 0) (at st 25))
+                       (sm (xav-s-imap-del-aligned (at st 25) a0 hi))
+                       (t (map-fold (lambda ((ac xai-int-int-map) (ea i64) (v i64)) -> xai-int-int-map
+                                      (if (and (fx< ea hi) (fx> (fx+ ea 8) lo)) ac (put ac ea v))) (map) (at st 25)))))
+           (sd1 (cond ((fx= (map-len (at st 26)) 0) (at st 26))
+                      (sm (xav-s-imap-del-aligned (at st 26) a0 hi))
+                      (t (map-fold (lambda ((ac xai-int-int-map) (ea i64) (v i64)) -> xai-int-int-map
+                                     (if (and (fx< ea hi) (fx> (fx+ ea 8) lo)) ac (put ac ea v))) (map) (at st 26)))))
+           (rpv1 (if (fx= (map-len (at st 27)) 0) (at st 27)
+                   (map-fold (lambda ((ac xai-int-int-map) (r i64) (v i64)) -> xai-int-int-map
+                               (let ((se (fxshr v 18)))
+                                 (if (and (fx>= se 64)
+                                          (let ((sea (fx- 0 (fxshl (fx- se 64) 3)))) (and (fx< sea hi) (fx> (fx+ sea 8) lo))))
+                                   ac (put ac r v)))) (map) (at st 27)))))
+      (bind (spv1 rv1) (cond ((fx= (map-len (at st 28)) 0) (values (at st 28) (at st 29)))
+                             (sm (xav-s-spv-del-aligned (at st 28) (at st 29) a0 hi 18 262143))
+                             (t (values (map) (map))))
+        (put (put (put (put (put (put st 24 rsl1) 25 ssl1) 26 sd1) 27 rpv1) 28 spv1) 29 rv1)))))
+
+;; Clear all own-frame slot facts on unknown-offset own-frame stores or frame-pointer-receiving calls.
+(def- xav-s-mpd-slot-clear-own ((st vec)) -> vec
+  (let ((rpv1 (if (fx= (map-len (at st 27)) 0) (at st 27)
+                (map-fold (lambda ((ac xai-int-int-map) (r i64) (v i64)) -> xai-int-int-map
+                            (if (fx>= (fxshr v 18) 64) ac (put ac r v))) (map) (at st 27)))))
+    (put (put (put (put (put (put st 24 (map)) 25 (map)) 26 (map)) 27 rpv1) 28 (map)) 29 (map))))
+
+;; Record own-frame aligned 8-byte spill store of register `s` into `ea < 0` in `rsl`/`ssl`/`sdepr`/`spv`/`spvr`:
+;; reads post-invalidation `s0[27]` (Neon C4) and keeps `snn` (bit 16) independent from `lb` (Sol H1).
+(def- xav-s-mpd-slot-wr ((st vec) (s i64) (ea i64)) -> vec
+  (if (fx= ea -999999) (xav-s-mpd-slot-clear-own st)
+    (let ((s0 (xav-s-mpd-slot-inval-range st ea (fx+ ea 8))))
+      (if (not (and (fx< ea 0) (fx>= ea -65536) (fx= (fxand ea 7) 0) (fx>= s 0) (fx< s 36))) s0
+        (let* ((sb (xav-bit s))
+               (chk (xav-s-mpd-rchk-p st s))
+               (u (xav-s-mpd-ub st s))
+               (fl (fxor (if (fx= (fxand (at st 3) sb) 0) 0 1)
+                     (fxor (if (fx= (fxand (at st 14) sb) 0) 0 2)
+                       (fxor (if chk 4 0)
+                         (fxor (if (and (fx> u 0) (fx<= u 1125899906842624)) 8 0)
+                               (if (xav-s-mpd-nn-p st s) 16 0))))))
+               (lbv (get-or (at st 11) s 0))
+               (sv (fxor fl (fxshl lbv 8)))
+               (s1 (put s0 24 (put (at s0 24) s ea)))
+               (s2 (if (fx= sv 0) s1 (put s1 25 (put (at s1 25) ea sv))))
+               (s3 (if (and chk (not (fx= (at (at st 10) s) 0))) (put s2 26 (put (at s2 26) ea (at (at st 10) s))) s2)))
+          (if (not (has (at s0 27) s)) s3
+            (let ((pv (get (at s0 27) s)))
+              (if (fx= (fxshr pv 18) (xav-s-mpd-slot-enc ea)) s3
+                (bind (sp1 rv1) (xav-s-spv-put-pair (at s3 28) (at s3 29) ea pv 18 262143)
+                  (put (put s3 28 sp1) 29 rv1))))))))))
+
+;; Restore own-frame aligned 8-byte slot facts at `ea < 0` into register `d` (`snn` bit 16 independent from `lb`, Sol H1).
+(def- xav-s-mpd-slot-rd ((st vec) (d i64) (ea i64)) -> vec
+  (if (not (and (fx< ea 0) (fx>= ea -65536) (fx= (fxand ea 7) 0) (fx>= d 0) (fx< d 36))) st
+    (let* ((db (xav-bit d))
+           (v (get-or (at st 25) ea 0)) (fl (fxand v 255)) (lbv (fxshr v 8))
+           (s1 (put st 24 (put (at st 24) d ea)))
+           (s2 (if (fx= (fxand fl 1) 0) s1 (put s1 3 (fxor (at s1 3) db))))
+           (s3 (if (fx= (fxand fl 2) 0) s2 (put s2 14 (fxor (at s2 14) db))))
+           (s4 (if (fx= (fxand fl 4) 0) s3
+                 (let ((dt (get-or (at st 26) ea 0)))
+                   (put (put s3 2 (fxor (at s3 2) db)) 10 (if (fx= dt 0) (at s3 10) (put (at s3 10) d dt))))))
+           (s4b (if (fx= (fxand fl 8) 0) s4 (xav-s-mpd-ubset s4 d 1125899906842624)))
+           (s5 (if (fx= (fxand fl 16) 0) s4b (put s4b 13 (fxor (at s4b 13) db))))
+           (s6 (if (fx< lbv 1) s5 (put s5 11 (put (at s5 11) d lbv)))))
+      (if (has (at st 28) ea)
+        (let ((pv (get (at st 28) ea))) (if (fx= (fxshr pv 18) d) s6 (put s6 27 (put (at s6 27) d pv)))) s6))))
+
+;; Promote `rpv`/`spv` entries derived from register `a` (or its spill slot `rsl[a]`) with offset `<= k` to exact `sl`/`ssl` in O(1).
+(def- xav-s-mpd-pv-prom-se ((ssl xai-int-int-map) (sp xai-int-int-map) (rv xai-int-int-map) (se i64) (k i64)) -> xai-int-int-map
+  (let ((w (if (fx>= se 0) (get-or rv se 0) 0)))
+    (if (fx= w 0) ssl
+      (xav-s-rev4-fold w ssl (lambda ((ac xai-int-int-map) (d i64)) -> xai-int-int-map
+        (let* ((ea (fx- 0 (fxshl d 3))) (v (get-or sp ea 0)))
+          (if (and (fx> v 0) (fx= (fxshr v 18) se) (fx<= (fxand v 262143) k))
+            (put ac ea (fxor (get-or ac ea 0) 1)) ac)))))))
+
+(def- xav-s-mpd-pv-promote ((st vec) (a i64) (k i64)) -> vec
+  (if (or (fx< k 1) (fx< a 0) (fx>= a 36)) st
+    (let* ((sea (if (has (at st 24) a) (xav-s-mpd-slot-enc (get (at st 24) a)) -1))
+           (sl1 (if (fx= (map-len (at st 27)) 0) (at st 3)
+                  (map-fold (lambda ((ac i64) (d i64) (v i64)) -> i64
+                              (let ((se (fxshr v 18)))
+                                (if (and (not (fx= se d)) (or (fx= se a) (and (fx>= sea 64) (fx= se sea)))
+                                         (fx<= (fxand v 262143) k)) (fxor ac (xav-bit d)) ac))) (at st 3) (at st 27))))
+           (ssl0 (at st 25))
+           (ssl1 (if (fx= (map-len (at st 29)) 0) ssl0
+                   (xav-s-mpd-pv-prom-se (xav-s-mpd-pv-prom-se ssl0 (at st 28) (at st 29) a k) (at st 28) (at st 29) sea k))))
+      (put (put st 3 sl1) 25 ssl1))))
+
+;; Record unsigned lower bound `a >=u kl` (`kl >= 1`) on `a` and all exact copies (`rel` offset 0), updating `lb`,
+;; `ssl[rsl]` (bits 8.. ONLY, never `snn` bit 16, Sol H1), and promoting `rpv`/`spv`.
+(def- xav-s-mpd-set-lb1 ((st vec) (a i64) (kl i64)) -> vec
+  (let* ((s1 (if (fx< (get-or (at st 11) a 0) kl) (put st 11 (put (at st 11) a kl)) st))
+         (s2 (if (not (has (at s1 24) a)) s1
+               (let* ((ea (get (at s1 24) a)) (ov (get-or (at s1 25) ea 0)) (ol (fxshr ov 8)))
+                 (if (fx>= ol kl) s1 (put s1 25 (put (at s1 25) ea (fxor (fxand ov 255) (fxshl kl 8)))))))))
+    (xav-s-mpd-pv-promote s2 a kl)))
+
+(def- xav-s-mpd-set-lb ((st vec) (a i64) (kl i64)) -> vec
+  (if (or (fx< kl 1) (fx> kl 1073741824) (fx< a 0) (fx>= a 36)) st
+    (let* ((s1 (xav-s-mpd-set-lb1 st a kl))
+           (va (get-or (at st 17) a 0))
+           (base (if (and (not (fx= va 0)) (fx= (fx- (fxand va 16777215) 8388608) 0)) (fx- (fxshr va 24) 1) a))
+           (s2 (if (fx= base a) s1 (xav-s-mpd-set-lb1 s1 base kl))))
+      (map-fold (lambda ((ac vec) (r i64) (v i64)) -> vec
+                  (if (and (not (fx= r a)) (fx= (fx- (fxshr v 24) 1) base) (fx= (fx- (fxand v 16777215) 8388608) 0))
+                    (xav-s-mpd-set-lb1 ac r kl) ac))
+                s2 (at st 17)))))
+
+;; Find a spill slot or non-`d` register copy `c` of `s` via `rel` (`c = s + 0` or `s = c + 0`), or `-1` if none (Neon C4).
+(def- xav-s-mpd-rpv-src ((st0 vec) (d i64) (s i64)) -> i64
+  (let* ((is-x64 (fx= (vec-len (at st0 0)) 16))
+         (csm (if is-x64 61448 267911168))
+         (sv (get-or (at st0 17) s 0))
+         (sbase (if (and (not (fx= sv 0)) (fx= (fx- (fxand sv 16777215) 8388608) 0)) (fx- (fxshr sv 24) 1) -1)))
+    (cond
+      ((has (at st0 24) s) (xav-s-mpd-slot-enc (get (at st0 24) s)))
+      ((and (not (fx= s d)) (not (fx= (fxand csm (xav-bit s)) 0))) s)
+      ((and (fx>= sbase 0) (not (fx= sbase d)) (not (fx= (fxand csm (xav-bit sbase)) 0))) sbase)
+      (t (let ((hit (map-fold (lambda ((ac i64) (r i64) (v i64)) -> i64
+                                (if (and (fx< ac 0) (not (fx= r d)) (fx= (fx- (fxshr v 24) 1) s)
+                                         (fx= (fx- (fxand v 16777215) 8388608) 0) (not (fx= (fxand csm (xav-bit r)) 0))) r ac))
+                              -1 (at st0 17))))
+           (cond ((fx>= hit 0) hit) ((not (fx= s d)) s) ((and (fx>= sbase 0) (not (fx= sbase d))) sbase) (t -1)))))))
+
+;; Record `rpv[d]` for `d = s - k` (`1 <= k <= 65536`) when `s` was an exact `sl` bound in `st0` (never self-referential `se == d`).
+(def- xav-s-mpd-rpv-set ((st0 vec) (st vec) (d i64) (s i64) (k i64)) -> vec
+  (if (not (and (fx>= d 0) (fx< d 36) (fx>= s 0) (fx< s 36) (fx>= k 1) (fx<= k 65536)
+                (not (fx= (fxand (at st0 3) (xav-bit s)) 0)))) st
+    (let ((se (xav-s-mpd-rpv-src st0 d s)))
+      (if (or (fx< se 0) (fx= se d)) st
+        (put st 27 (put (at st 27) d (fxor (fxshl se 18) k)))))))
+
+;; Drop `orm` entries of written registers and every entry covering a written register.
+(def- xav-s-mpd-orm-kill ((m xai-int-int-map) (wm i64)) -> xai-int-int-map
+  (if (fx= (map-len m) 0) m
+    (map-fold (lambda ((ac xai-int-int-map) (k i64) (v i64)) -> xai-int-int-map
+                (if (or (not (fx= (fxand wm (xav-bit k)) 0)) (not (fx= (fxand wm v) 0))) ac (put ac k v))) (map) m)))
+
+;; Drop relations `d = src + off` whose `d` or `src` is written (`wm`).
+(def- xav-s-mpd-rel-kill ((m xai-int-int-map) (wm i64)) -> xai-int-int-map
+  (if (fx= (map-len m) 0) m
+    (map-fold (lambda ((ac xai-int-int-map) (k i64) (v i64)) -> xai-int-int-map
+                (if (or (not (fx= (fxand wm (xav-bit k)) 0)) (not (fx= (fxand wm (xav-bit (fx- (fxshr v 24) 1))) 0))) ac (put ac k v)))
+              (map) m)))
+
+(def- xav-s-mpd-dep-clr ((dep vec) (m i64) (r i64)) -> vec
+  (cond ((or (fx= m 0) (fx>= r 36)) dep)
+        ((or (fx= (fxand m 1) 0) (fx= (at dep r) 0)) (xav-s-mpd-dep-clr dep (fxshr m 1) (fx+ r 1)))
+        (t (xav-s-mpd-dep-clr (put dep r 0) (fxshr m 1) (fx+ r 1)))))
+
+;; New lower bound of `d = s + k` (`0` when unknown or not positive).
+;; New unsigned lower bound of `d = s + k` (`0` when unknown or not positive): subtracting less than the bound never
+;; wraps, and adding `k > 0` is carried only when `s < 2^62` (no wrap-around could make the sum small).
+(def- xav-s-mpd-lb-add ((st vec) (s i64) (k any)) -> i64
+  (if (and (fixnump s) (fixnump k) (fx>= k -1073741824) (fx<= k 1073741824) (or (fx<= k 0) (fx<= (xav-s-mpd-bw st s) 62)))
+    (let* ((l0 (get-or (at st 11) s 0)) (l (fx+ l0 k)))
+      (if (and (or (fx> l0 0) (fx> k 0)) (fx> l 0) (fx<= l 1073741824)) l 0))
+    0))
+
+;; True when register `r` holds a bounds-checked value (`cpr`).
+(def- xav-s-mpd-rchk-p (cur (r i64)) -> bool
+  (and (fx>= r 0) (fx< r 36)
+       (let ((rb (xav-bit r)) (u (xav-s-mpd-ub cur r)))
+         (or (not (fx= (fxand (at cur 2) rb) 0)) (and (fx>= u 1) (fx<= u 65537))
+             (and (not (fx= (fxand (at cur 8) rb) 0)) (xav-s-mpd-nn-p cur r))))))
+
+;; Exclusive unsigned upper bound of register `r` (`ubv`), or `0` when unknown.
+(def- xav-s-mpd-ub (st r) -> i64 (if (and (fixnump r) (fx>= r 0) (fx< r 36) (has (at st 9) r)) (get (at st 9) r) 0))
+
+;; True when register `r` is known non-negative (`nnr`, or any known unsigned upper bound).
+(def- xav-s-mpd-nn-p (st (r i64)) -> bool
+  (and (fx>= r 0) (fx< r 36) (or (not (fx= (fxand (at st 13) (xav-bit r)) 0)) (fx> (xav-s-mpd-ub st r) 0) (has (at st 20) r))))
+
+;; Bit width `w` with `r < 2^w` (from `ubv` or `bw`; `64` when unknown).
+(def- xav-s-mpd-bw (st r) -> i64
+  (let ((u (xav-s-mpd-ub st r)))
+    (cond ((fx> u 0) (xav-s-mpd-log2c u 0)) ((and (fixnump r) (fx>= r 0) (fx< r 36) (has (at st 20) r)) (get (at st 20) r)) (t 64))))
+
+;; Smallest `w >= w0` with `u <= 2^w`.
+(def- xav-s-mpd-log2c ((u i64) (w i64)) -> i64 (if (or (fx>= w 62) (fx<= u (fxshl 1 w))) w (xav-s-mpd-log2c u (fx+ w 1))))
+
+;; Record `bw[d] = w` (and `d >= 0`) when `w <= 63` and `d` has no `ubv`.
+(def- xav-s-mpd-bwset (st (d i64) (w i64)) -> vec
+  (if (or (fx> w 63) (fx< w 1) (fx< d 0) (fx>= d 36) (fx> (xav-s-mpd-ub st d) 0)) st
+    (put (put st 20 (put (at st 20) d w)) 13 (fxor (at st 13) (xav-bit d)))))
+
+;; Width of a sum of operands with widths `w1`, `w2` (`64` = unknown).
+(def- xav-s-mpd-bw-add ((w1 i64) (w2 i64)) -> i64 (if (or (fx>= w1 64) (fx>= w2 64)) 64 (fx+ (if (fx> w1 w2) w1 w2) 1)))
+
+;; Clamp a computed exclusive bound to `1..2^55` (`0` = unknown; widening jumps to `2^52`, leaving room for sums).
+(def- xav-s-mpd-ubc ((u i64)) -> i64 (if (and (fx>= u 1) (fx<= u 36028797018963968)) u 0))
+
+;; Bound of `x << t` for `x < u` (`0` when unknown or above `2^55`).
+(def- xav-s-mpd-ub-shl ((u i64) (t i64)) -> i64
+  (if (and (fx> u 0) (fx>= t 0) (fx<= t 55) (fx<= (fx- u 1) (fxshr 36028797018963967 t))) (fx+ (fxshl (fx- u 1) t) 1) 0))
+
+;; Bound of `x * c` for `x < u` and `0 <= c < uc` (`0` when unknown or above `2^55`).
+(def- xav-s-mpd-ub-mul ((u i64) (uc i64)) -> i64
+  (cond ((or (fx<= u 0) (fx<= uc 0)) 0) ((or (fx= u 1) (fx= uc 1)) 1)
+        ((fx<= (fx- u 1) (fx/ 36028797018963967 (fx- uc 1))) (fx+ (fx* (fx- u 1) (fx- uc 1)) 1)) (t 0)))
+
+;; Bound of `x + y` for `x < u1`, `y < u2` (`0` when either is unknown).
+(def- xav-s-mpd-ub-add ((u1 i64) (u2 i64)) -> i64 (if (or (fx<= u1 0) (fx<= u2 0)) 0 (xav-s-mpd-ubc (fx- (fx+ u1 u2) 1))))
+
+;; Bound of `d = a - b`: `a - K` for a constant `K <= lb(a)`, or `K - b` for a constant `K = a` with `b <= K`.
+(def- xav-s-mpd-ub-subr (st a b) -> i64
+  (let ((kb (if (and (fixnump b) (has (at st 12) b)) (get (at st 12) b) nil))
+        (ka (if (and (fixnump a) (has (at st 12) a)) (get (at st 12) a) nil)) (ua (xav-s-mpd-ub st a)) (ub (xav-s-mpd-ub st b)))
+    (cond ((and (fixnump kb) (fx>= kb 0) (fx> ua kb) (fixnump a) (fx>= (get-or (at st 11) a 0) kb)) (fx- ua kb))
+          ((and (fixnump ka) (fx>= ka 0) (fx> ub 0) (fx<= (fx- ub 1) ka)) (xav-s-mpd-ub-k ka))
+          (t 0))))
+
+;; Smallest power of two `>= u` (starting from `p`), so `x < u` has all bits below it.
+(def- xav-s-mpd-pow2-ceil ((u i64) (p i64)) -> i64 (if (or (fx>= p u) (fx>= p 36028797018963968)) p (xav-s-mpd-pow2-ceil u (fxshl p 1))))
+
+;; Bound of a known constant `k` as a value (`k + 1`), or `0`.
+(def- xav-s-mpd-ub-k (k) -> i64 (if (and (fixnump k) (fx>= k 0)) (xav-s-mpd-ubc (fx+ k 1)) 0))
+
+;; Exclusive bound of register-or-constant operand `b` (`imm-p`: `b` is an immediate), via `kc` or `ubv`.
+(def- xav-s-mpd-ub-op (st b (imm-p bool)) -> i64
+  (cond (imm-p (xav-s-mpd-ub-k b))
+        ((and (fixnump b) (fx>= b 0) (fx< b 36) (has (at st 12) b)) (xav-s-mpd-ub-k (get (at st 12) b)))
+        (t (xav-s-mpd-ub st b))))
+
+;; Record the new upper bound `u` (`0` = none) of written register `d` after `xav-s-mpd-lbkc` (a bound also proves
+;; `d >= 0`, kept in `nnr` so it survives joins with differing bounds). A value below `65537` is as harmless as an
+;; immediate offset, whatever it was computed from, so it carries no entry-source taint.
+(def- xav-s-mpd-ubset (st (d i64) (u i64)) -> vec
+  (if (or (fx<= u 0) (fx< d 0) (fx>= d 36)) st
+    (let* ((s1 (put (put st 9 (put (at st 9) d u)) 13 (fxor (at st 13) (xav-bit d))))
+           (s2 (if (and (fx<= u 1125899906842624) (has (at s1 24) d))
+                 (let ((ea (get (at s1 24) d))) (put s1 25 (put (at s1 25) ea (fxor (get-or (at s1 25) ea 0) 8)))) s1)))
+      (if (and (fx<= u 65537) (fx< d (vec-len (at st 0)))) (put s2 0 (put (at s2 0) d 0)) s2))))
+
+;; Left shift `d = s << t`: a register checked against `len >> a` with `t <= a` stays checked (allowance `a - t`, same
+;; bound taint); a source bound against `len >> a` (`shs`) is applied by the caller.
+(def- xav-s-mpd-lsl-chk (st0 st (d i64) (s i64) (t i64)) -> vec
+  (if (or (fx< d 0) (fx>= d 36) (fx< s 0) (fx>= s 36) (fx< t 0)) st
+    (let ((a (get-or (at st0 15) s 0)))
+      (if (or (fx< a t) (fx= a 0) (not (xav-s-mpd-rchk-p st0 s))) st
+        (let ((s1 (put (put st 2 (fxor (at st 2) (xav-bit d))) 10 (put (at st 10) d (at (at st0 10) s)))))
+          (if (fx> a t) (put s1 15 (put (at s1 15) d (fx- a t))) s1))))))
+
+;; Record relation `d = s + k`, composed through an existing `rel[s] = (src, off)` (pre-state `st0`) into
+;; `d = src + off + k` when `src != d`.
+(def- xav-s-mpd-rel-comp (st0 st (d i64) s k) -> vec
+  (let ((v (if (and (fixnump s) (fx>= s 0) (fx< s 36)) (get-or (at st0 17) s 0) 0)))
+    (if (and (not (fx= v 0)) (fixnump k) (not (fx= (fx- (fxshr v 24) 1) d)))
+      (xav-s-mpd-rel-bub st0 (xav-s-mpd-rel-set st d (fx- (fxshr v 24) 1) (fx+ (fx- (fxand v 16777215) 8388608) k))
+                         d (fx- (fxshr v 24) 1) (fx+ (fx- (fxand v 16777215) 8388608) k))
+      (xav-s-mpd-rel-bub st0 (xav-s-mpd-rel-set st d s k) d s k))))
+
+;; Bound `d = src + off` by a biased bound `bub[src]` / `bbi[src]` (`src + bias` in `[0, U)`, `off >= bias`).
+(def- xav-s-mpd-rel-bub (st0 st (d i64) src off) -> vec
+  (if (not (and (fixnump src) (fixnump off) (fx>= src 0) (fx< src 36) (has (at st0 21) src) (fx>= off (get-or (at st0 22) src 0)))) st
+    (xav-s-mpd-ubmin st d (xav-s-mpd-ubc (fx+ (get (at st0 21) src) (fx- off (get-or (at st0 22) src 0)))) nil)))
+
+;; Record relation `d = src + off` (`|off| <= 2^22`, `d != src`).
+(def- xav-s-mpd-rel-set (st (d i64) (src any) (off any)) -> vec
+  (if (and (fx>= d 0) (fx< d 36) (fixnump src) (fx>= src 0) (fx< src 36) (not (fx= d src)) (fixnump off)
+           (fx>= off -4194304) (fx<= off 4194304))
+    (put st 17 (put (at st 17) d (fxor (fxshl (fx+ src 1) 24) (fx+ off 8388608)))) st))
+
+;; Tighten `ubv[r]` to `u` (keeping a tighter existing bound), or with `repl` replace it unless that loosens a bound
+;; `<= 65537` past `65537`.
+(def- xav-s-mpd-ubmin (st (r i64) (u i64) (repl bool)) -> vec
+  (let ((o (xav-s-mpd-ub st r)))
+    (cond ((fx<= u 0) st) ((fx<= o 0) (xav-s-mpd-ubset st r u))
+          ((and repl (or (fx<= u 65537) (fx> o 65537))) (xav-s-mpd-ubset st r u))
+          ((fx<= o u) st) (t (xav-s-mpd-ubset st r u)))))
+
+;; Apply proven `r < u` (exclusive bound `u`) to `r` and, through `rel[r] = (src, off)`, to `src`: `src = r - off` lies in
+;; `[-off, u - off)` when `off <= 0` (also recording the unsigned lower bound `-off`), and in `[0, u - off)` when `off > 0`
+;; and `src` is known non-negative.
+(def- xav-s-mpd-ubp (st (r i64) (u i64) (repl bool)) -> vec
+  (let ((s1 (xav-s-mpd-ubp-fwd (xav-s-mpd-ubp1 st r u repl) st r u repl)) (v (get-or (at st 17) r 0)))
+    (if (fx= v 0) s1
+      (let ((src (fx- (fxshr v 24) 1)) (off (fx- (fxand v 16777215) 8388608)))
+        ;; siblings `d = src + off_d` with `off_d >= off` are `r + (off_d - off)`
+        (map-fold (lambda ((ac vec) (d i64) (vd i64)) -> vec
+                    (let ((od (fx- (fxand vd 16777215) 8388608)))
+                      (if (or (fx= d r) (not (fx= (fx- (fxshr vd 24) 1) src)) (fx< od off)) ac
+                        (xav-s-mpd-ubmin ac d (xav-s-mpd-ubc (fx+ u (fx- od off))) repl))))
+                  s1 (at st 17))))))
+
+;; Registers `d = r + off_d` (`off_d >= 0`) derived from `r` lie below `u + off_d`.
+(def- xav-s-mpd-ubp-fwd (s1 st (r i64) (u i64) (repl bool)) -> vec
+  (if (fx= (map-len (at st 17)) 0) s1
+    (map-fold (lambda ((ac vec) (d i64) (vd i64)) -> vec
+                (let ((od (fx- (fxand vd 16777215) 8388608)))
+                  (if (or (fx= d r) (not (fx= (fx- (fxshr vd 24) 1) r)) (fx< od 0)) ac
+                    (xav-s-mpd-ubmin ac d (xav-s-mpd-ubc (fx+ u od)) repl))))
+              s1 (at st 17))))
+
+(def- xav-s-mpd-ubp1 (st (r i64) (u i64) (repl bool)) -> vec
+  (let ((s1 (xav-s-mpd-ubmin st r u repl)) (v (get-or (at st 17) r 0)))
+    (if (fx= v 0) s1
+      (let ((src (fx- (fxshr v 24) 1)) (off (fx- (fxand v 16777215) 8388608)))
+        (cond ((fx< off 0) (let ((s2 (xav-s-mpd-ubmin s1 src (xav-s-mpd-ubc (fx- u off)) repl)))
+                             (if (and (fx<= (fx- 0 off) 1073741824) (fx< (get-or (at s2 11) src 0) (fx- 0 off)))
+                               (put s2 11 (put (at s2 11) src (fx- 0 off))) s2)))
+              ((fx= off 0) (xav-s-mpd-ubmin s1 src u repl))
+              ((and (fx> u off) (xav-s-mpd-nn-p st src)) (xav-s-mpd-ubmin s1 src (fx- u off) repl))
+              ((and (fx> off 0) (or (not (has (at s1 21) src)) (not (fx= (get-or (at s1 22) src 0) off)) (fx< u (get (at s1 21) src))))
+               (put (put s1 21 (put (at s1 21) src u)) 22 (put (at s1 22) src off)))
+              (t s1))))))
+
+;; Proven `r == k` for constant `k`: `r` (and `src` through `rel[r]`) no longer depends on any entry source.
+(def- xav-s-mpd-eqk (st (r i64) k) -> vec
+  (if (not (and (fixnump k) (fx>= r 0) (fx< r 36))) st
+    (let* ((s1 (put (put st 0 (put (at st 0) r 0)) 12 (put (at st 12) r k)))
+           (s2 (if (fx>= k 0) (xav-s-mpd-ubp s1 r (xav-s-mpd-ub-k k) t) s1)) (v (get-or (at st 17) r 0)))
+      (if (fx= v 0) s2
+        (let ((src (fx- (fxshr v 24) 1)) (off (fx- (fxand v 16777215) 8388608)))
+          (put (put s2 0 (put (at s2 0) src 0)) 12 (put (at s2 12) src (fx- k off))))))))
+
+;; Record `shs[d] = sh` for a bound register `d = len >> sh` (`0` = none).
+(def- xav-s-mpd-shs-set (st (d i64) (sh i64)) -> vec
+  (if (or (fx<= sh 0) (fx> sh 63) (fx< d 0) (fx>= d 36)) st (put st 16 (put (at st 16) d sh))))
+
+;; Read the taint of an 8-byte frame access at entry-relative `ea` (`-999999` = unknown slot -> running union).
+(def- xav-s-mpd-stk-rd ((stk xai-int-int-map) (ea i64)) -> i64
+  (if (fx= ea -999999) (fxor (get-or stk -999998 0) (get-or stk -999999 0))
+    (let ((a0 (fxand ea -8)))
+      (fxor (get-or stk -999999 0) (fxor (get-or stk a0 0) (if (fx= a0 ea) 0 (get-or stk (fx+ a0 8) 0)))))))
+
+;; Record frame store taint `v` of width `w` at entry-relative `ea` (exact aligned 8-byte stores overwrite their slot).
+(def- xav-s-mpd-stk-wr ((stk xai-int-int-map) (ea i64) (w i64) (v i64)) -> xai-int-int-map
+  (let ((s0 (put stk -999998 (fxor (get-or stk -999998 0) v))))
+    (cond
+      ((fx= ea -999999) (put s0 -999999 (fxor (get-or s0 -999999 0) v)))
+      ((and (fx= w 8) (fx= (fxand ea 7) 0)) (put s0 ea v))
+      (t (xav-s-mpd-stk-or s0 (fxand ea -8) (fx+ ea (if (fx> w 0) w 8)) v)))))
+
+(def- xav-s-mpd-stk-or ((stk xai-int-int-map) (a i64) (hi i64) (v i64)) -> xai-int-int-map
+  (if (fx>= a hi) stk (xav-s-mpd-stk-or (put stk a (fxor (get-or stk a 0) v)) (fx+ a 8) hi v)))
+
+;; Entry-relative address of `[base + disp]` when `base` is the tracked stack/frame pointer; `-999999` for another or
+;; unknown frame-derived base; `nil` for non-frame memory.
+(def- xav-s-mpd-fea ((b i64) dp (sp i64) (fp i64) (fpr i64) (spr i64) (fpreg i64)) -> any
+  (cond
+    ((or (fx< b 0) (fx> b 31)) nil)
+    ((fx= b spr) (if (and (fixnump dp) (not (fx= sp -999999))) (fx+ sp dp) -999999))
+    ((and (fx= b fpreg) (not (fx= fp -999999))) (if (fixnump dp) (fx+ fp dp) -999999))
+    ((not (fx= (fxand fpr (xav-bit b)) 0)) -999999)
+    (t nil)))
+
+;; Callee dereference taint of a call: union of caller register taints for callee GPR bits and caller stack-arg slot
+;; taints (`[sp + 8k]`) for callee stack bits (`16..25` x86-64, `28..35` AArch64).
+(def- xav-s-mpd-call-taint ((cd0 i64) (tv vec) (stk xai-int-int-map) (sp i64) (is-x64 bool)) -> i64
+  (let* ((nb (if is-x64 26 36)) (rm (if is-x64 65535 255))
+         (cd (fxand cd0 (fx- (fxshl 1 nb) 1))) (bd (fxand (fxand (fxshr cd0 nb) rm) (fxxor (fxand cd rm) rm)))
+         (n (if is-x64 16 28)) (nstk (if is-x64 10 8)) (gmask (if is-x64 65535 268435455))
+         (gr (xav-s-mpd-or-mask tv (fxand cd gmask) 0 n 0)))
+    (fxor (fxand (xav-s-mpd-call-stk-loop (fxand (fxshr cd n) (fx- (fxshl 1 nstk) 1)) stk sp 0 nstk gr) 1125899906842623)
+          (xav-s-mpd-call-bnd tv bd 0 is-x64 0))))
+
+;; Charges for bound-only callee parameters `bd`: an exact copy (no derived bit) charges its sources as bounds, a computed
+;; value as dereferences.
+(def- xav-s-mpd-call-bnd ((tv vec) (bd i64) (r i64) (is-x64 bool) (acc i64)) -> i64
+  (cond ((or (fx= bd 0) (fx>= r 16)) acc)
+        ((fx= (fxand bd 1) 0) (xav-s-mpd-call-bnd tv (fxshr bd 1) (fx+ r 1) is-x64 acc))
+        (t (let ((t0 (at tv r)))
+             (xav-s-mpd-call-bnd tv (fxshr bd 1) (fx+ r 1) is-x64
+               (fxor acc (if (fx= (fxand t0 1125899906842624) 0)
+                           (xav-s-mpd-as-bound t0 is-x64)
+                           (xav-s-mpd-bound-as-deref (fxand t0 1125899906842623) is-x64))))))))
+
+(def- xav-s-mpd-call-stk-loop ((sm i64) (stk xai-int-int-map) (sp i64) (k i64) (nstk i64) (acc i64)) -> i64
+  (cond ((or (fx= sm 0) (fx>= k nstk)) acc)
+        ((fx= (fxand sm 1) 0) (xav-s-mpd-call-stk-loop (fxshr sm 1) stk sp (fx+ k 1) nstk acc))
+        (t (xav-s-mpd-call-stk-loop (fxshr sm 1) stk sp (fx+ k 1) nstk
+             (fxor acc (xav-s-mpd-stk-rd stk (if (fx= sp -999999) -999999 (fx+ sp (fx* k 8)))))))))
