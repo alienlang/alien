@@ -48,9 +48,13 @@
  * ------------------------------------------------------------------------- */
 
 #include <stdarg.h>
+#include <stdint.h>
 
 #ifndef RT_PA_GEN_ONLY
 #include "rt_common.h"
+#endif
+#ifndef ALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES
+#error "ext/ml/rt_cuda_paged_attn.h requires -DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES and rt_w10_paged_mla_leaves.o"
 #endif
 
 #define RT_PA_BLOCK 16
@@ -58,6 +62,16 @@
 #define RT_PA_THREADS (RT_PA_NW * 32)
 #define RT_PA_NVAR 16
 #define RT_PA_MAX_PARTS 1024   /* reduce kernel stages one weight per partition in 4 KiB smem */
+
+extern int64_t w10_pm_pa_variant_idx(int64_t, int64_t, int64_t);
+extern int64_t w10_pm_pa_kernel_name(int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t w10_pm_pa_ws_find(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t w10_pm_pa_classify_verb(const uint8_t *, int64_t);
+extern int64_t w10_pm_pa_make_plan(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                   uint8_t *, int64_t);
+extern int64_t w10_pm_pa_write_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t w10_pm_pa_decode_plan(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
+extern int64_t w10_pm_pa_rope_plan(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
 
 /* ---------------------------------------------------------------------------
  * Static PTX: fused paged KV write + split-KV partition reduce (f32 / bf16 out)
@@ -78,21 +92,14 @@ typedef struct {
     bool oom;
 } RtPaBuf;
 
-static int rt_pa_log2i(int x) {
-    if (x <= 1) return 0;
-    int l = 0;
-    while (l < 30 && (1u << l) < (unsigned)x) ++l;
-    return l;
-}
-
 /* Variant index: dt (0=f32,1=bf16) x D (64,128) x GC (1,2,4,8). */
-static int rt_pa_variant_idx(int bf16, int D, int GC) {
-    return ((bf16 ? 2 : 0) + (D == 128 ? 1 : 0)) * 4 + rt_pa_log2i(GC);
+static inline int rt_pa_variant_idx(int bf16, int D, int GC) {
+    return (int)w10_pm_pa_variant_idx(bf16, D, GC);
 }
 
 static inline void rt_pa_kernel_name(char *out, size_t sz, int bf16, int D, int GC) {
-    if (bf16 && GC == 8) snprintf(out, sz, "alien_paged_attn_decode_bf16_mma_d%d", D);
-    else snprintf(out, sz, "alien_paged_attn_decode_%s_d%d_g%d", bf16 ? "bf16" : "f32", D, GC);
+    if (!out || sz == 0) return;
+    if (w10_pm_pa_kernel_name(bf16, D, GC, (uint8_t *)out, (int64_t)sz) < 0) out[0] = '\0';
 }
 
 static inline bool rt_pa_copy_overlay(RtPaBuf *b, int vi, bool with_header) {
@@ -155,10 +162,52 @@ typedef struct {
 } RtPagedAttnState;
 
 typedef struct {
-    int G, GC, NC, PB, NP;
+    int G, GC, NC, PB, NP, _pad;
     size_t ws_bytes;
     uint64_t ctas;
 } RtPagedAttnPlan;
+
+typedef struct {
+    int64_t dt, numel;
+    uint64_t ptr;
+} RtPaSlotDesc;
+
+typedef struct {
+    int64_t ntok, cpr, nslots, gx;
+} RtPaWritePlan;
+
+typedef struct {
+    int64_t g, gc, nc, pb, np, nblocks, bf16, dec_threads, grid_y;
+    uint64_t ws_bytes, mp_off, lp_off;
+} RtPaDecodePlan;
+
+typedef struct {
+    int64_t nslots, np, flags, gx, threads;
+} RtPaRopePlan;
+
+#define PA_F(T, f, o) (offsetof(T, f) == (o))
+_Static_assert(RT_PA_BLOCK == 16 && RT_PA_NW == 4 && RT_PA_THREADS == 128 && RT_PA_NVAR == 16 &&
+                   RT_PA_MAX_PARTS == 1024 && DT_F32 == 0 && DT_I32 == 2 && DT_BF16 == 8 && sizeof(int) == 4 &&
+                   sizeof(size_t) == 8,
+               "W10 PA constants/dtype pin");
+_Static_assert(sizeof(RtPagedAttnPlan) == 40 && PA_F(RtPagedAttnPlan, G, 0) && PA_F(RtPagedAttnPlan, GC, 4) &&
+                   PA_F(RtPagedAttnPlan, NC, 8) && PA_F(RtPagedAttnPlan, PB, 12) && PA_F(RtPagedAttnPlan, NP, 16) &&
+                   PA_F(RtPagedAttnPlan, _pad, 20) && PA_F(RtPagedAttnPlan, ws_bytes, 24) &&
+                   PA_F(RtPagedAttnPlan, ctas, 32) && sizeof(RtPaStreamWs) == 24 && PA_F(RtPaStreamWs, stream, 0) &&
+                   PA_F(RtPaStreamWs, ws, 8) && PA_F(RtPaStreamWs, ws_bytes, 16) && sizeof(RtPaSlotDesc) == 24 &&
+                   PA_F(RtPaSlotDesc, dt, 0) && PA_F(RtPaSlotDesc, numel, 8) && PA_F(RtPaSlotDesc, ptr, 16),
+               "W10 PA Plan/Ws/Slot ABI pin");
+_Static_assert(sizeof(RtPaWritePlan) == 32 && PA_F(RtPaWritePlan, ntok, 0) && PA_F(RtPaWritePlan, cpr, 8) &&
+                   PA_F(RtPaWritePlan, nslots, 16) && PA_F(RtPaWritePlan, gx, 24) && sizeof(RtPaDecodePlan) == 96 &&
+                   PA_F(RtPaDecodePlan, g, 0) && PA_F(RtPaDecodePlan, gc, 8) && PA_F(RtPaDecodePlan, nc, 16) &&
+                   PA_F(RtPaDecodePlan, pb, 24) && PA_F(RtPaDecodePlan, np, 32) && PA_F(RtPaDecodePlan, nblocks, 40) &&
+                   PA_F(RtPaDecodePlan, bf16, 48) && PA_F(RtPaDecodePlan, dec_threads, 56) &&
+                   PA_F(RtPaDecodePlan, grid_y, 64) && PA_F(RtPaDecodePlan, ws_bytes, 72) &&
+                   PA_F(RtPaDecodePlan, mp_off, 80) && PA_F(RtPaDecodePlan, lp_off, 88) && sizeof(RtPaRopePlan) == 40 &&
+                   PA_F(RtPaRopePlan, nslots, 0) && PA_F(RtPaRopePlan, np, 8) && PA_F(RtPaRopePlan, flags, 16) &&
+                   PA_F(RtPaRopePlan, gx, 24) && PA_F(RtPaRopePlan, threads, 32),
+               "W10 PA Write/Decode/Rope ABI pin");
+#undef PA_F
 
 static void rt_cuda_paged_attn_teardown(RtState *st) {
     RtPagedAttnState *pa = (RtPagedAttnState *)st->cu.paged_attn;
@@ -293,11 +342,9 @@ static CUresult rt_cuda_paged_attn_on_stream_free(RtState *st, CUstream stream) 
     if (!st || !stream || !st->cu.paged_attn) return CUDA_SUCCESS;
     RtPagedAttnState *pa = (RtPagedAttnState *)st->cu.paged_attn;
     CUresult first_err = CUDA_SUCCESS;
-    for (int s = 0; s < pa->n_sws;) {
-        if (pa->sws[s].stream != stream) {
-            ++s;
-            continue;
-        }
+    int s = 0;
+    while ((s = (int)w10_pm_pa_ws_find((const uint8_t *)pa->sws, (int64_t)sizeof(pa->sws),
+                                       pa->n_sws, s, (int64_t)(uintptr_t)stream, 0)) >= 0) {
         if (pa->sws[s].ws && st->cu.loaded && st->cu.cuMemFree_v2) {
             CUresult r = st->cu.cuMemFree_v2(pa->sws[s].ws);
             if (r != CUDA_SUCCESS) {
@@ -327,13 +374,13 @@ static bool rt_pa_reclaim_dead_streams(RtState *st, RtPagedAttnState *pa) {
 /* Per-stream eager scratch + per-(graph, capture_stream) capture scratch (zero aliasing). */
 static CUdeviceptr rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t need,
                                    char *errcode, char *errbuf, size_t errsz) {
+    int64_t cur_s = (int64_t)(uintptr_t)st->cu.stream;
     if (st->cu.is_capturing) {
         int gid = st->cu.capturing_gid;
         if (gid == 0) {
-            for (int s = 0; s < pa->n_sws; ++s) {
-                if (pa->sws[s].stream == st->cu.stream && pa->sws[s].ws && pa->sws[s].ws_bytes >= need)
-                    return pa->sws[s].ws;
-            }
+            int idx = (int)w10_pm_pa_ws_find((const uint8_t *)pa->sws, (int64_t)sizeof(pa->sws),
+                                             pa->n_sws, 0, cur_s, (int64_t)need);
+            if (idx >= 0 && pa->sws[idx].ws) return pa->sws[idx].ws;
         }
         CUdeviceptr ptr = (gid > 0 && gid < RT_MAX_CGRAPHS)
             ? rt_cg_capture_stream_ws(st, gid, &st->cgraphs[gid].paged_attn_ws, st->cu.stream, need) : 0;
@@ -343,10 +390,8 @@ static CUdeviceptr rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t nee
         }
         return ptr;
     }
-    RtPaStreamWs *sw = NULL;
-    for (int s = 0; s < pa->n_sws; ++s) {
-        if (pa->sws[s].stream == st->cu.stream) { sw = &pa->sws[s]; break; }
-    }
+    int idx = (int)w10_pm_pa_ws_find((const uint8_t *)pa->sws, (int64_t)sizeof(pa->sws), pa->n_sws, 0, cur_s, 0);
+    RtPaStreamWs *sw = (idx >= 0) ? &pa->sws[idx] : NULL;
     if (!sw) {
         if (!rt_pa_reclaim_dead_streams(st, pa)) {
             st->poisoned = true;
@@ -384,143 +429,57 @@ static CUdeviceptr rt_pa_ensure_ws(RtState *st, RtPagedAttnState *pa, size_t nee
     return ptr;
 }
 
-static int rt_pa_next_pow2(int x) {
-    int p = 1;
-    while (p < x) p <<= 1;
-    return p;
-}
-
 /* Static-shape launch plan (independent of the runtime context_lens => graph-safe). */
 static bool rt_pa_make_plan(int bf16, int B, int Hq, int Hkv, int D, int mbps, int num_sms, int pb_override,
                             RtPagedAttnPlan *pl) {
-    if (B <= 0 || B > 65535 || Hq <= 0 || Hkv <= 0 || Hkv > 65535 || mbps <= 0 || (Hq % Hkv) != 0 ||
-        !(D == 64 || D == 128) || pb_override < 0 || num_sms <= 0) return false;
-    /* same 32-bit indexing bounds the kernels rely on (q/out rows, block tables, context clamp) */
-    if ((int64_t)B * Hq * D > (int64_t)INT32_MAX || (int64_t)B * mbps > (int64_t)INT32_MAX ||
-        (int64_t)mbps * RT_PA_BLOCK > (int64_t)INT32_MAX) return false;
-    int G = Hq / Hkv;
-    /* bf16: tensor-core kernel, always 8 query heads per CTA (MMA N = 8);
-     * f32: CUDA-core kernel, GC = next_pow2(G) capped by the register budget. */
-    int gcmax = bf16 ? 8 : ((D == 128) ? 4 : 8);
-    int GC = bf16 ? 8 : rt_pa_next_pow2(G < gcmax ? G : gcmax);
-    int NC = (G + GC - 1) / GC;
-    int64_t units = (int64_t)B * Hkv * NC;
-    int PB;
-    if (pb_override > 0) {
-        PB = pb_override;
-    } else if (units >= (int64_t)(bf16 ? 4 : 2) * num_sms || mbps <= 8) {
-        PB = mbps;
-    } else if (bf16 && D == 128) {
-        /* 2-warp D-split (64 threads, 1.5 KB SMEM, <=80 regs -> 12 CTAs/SM = 1,296 CTAs/wave on A100):
-         * target 1 full 10-12 CTA/SM wave (1,024 CTAs on B*Hkv=8/32/64) for maximum HBM2e saturation. */
-        int64_t wave = (int64_t)10 * num_sms;
-        int64_t np_want = wave / units;
-        if (np_want < 1) np_want = 1;
-        int64_t pb = (mbps + np_want - 1) / np_want;
-        if (pb < 8) pb = 8;
-        PB = (int)pb;
-    } else if (bf16) {
-        int64_t wave = (int64_t)5 * num_sms;
-        int64_t np_want = wave / units;
-        if (np_want < 1 || (units * np_want * 10 < wave * 8 && mbps >= 64)) {
-            np_want = (2 * wave) / units;
-        }
-        if (np_want < 1) np_want = 1;
-        int64_t pb = (mbps + np_want - 1) / np_want;
-        if (pb < 8) pb = 8;
-        pb = (pb + RT_PA_NW - 1) / RT_PA_NW * RT_PA_NW;
-        PB = (int)pb;
-    } else {
-        int64_t target = (int64_t)4 * num_sms;
-        int64_t np_want = (target + units - 1) / units;
-        int64_t pb = (mbps + np_want - 1) / np_want;
-        if (pb < 8) pb = 8;
-        pb = (pb + RT_PA_NW - 1) / RT_PA_NW * RT_PA_NW;
-        PB = (int)pb;
-    }
-    if (PB > mbps) PB = mbps;
-    if (((int64_t)mbps + PB - 1) / PB > RT_PA_MAX_PARTS) PB = (int)(((int64_t)mbps + RT_PA_MAX_PARTS - 1) / RT_PA_MAX_PARTS);
-    int NP = (int)(((int64_t)mbps + PB - 1) / PB);
-    if (NP == 1) PB = mbps;
-    pl->G = G;
-    pl->GC = GC;
-    pl->NC = NC;
-    pl->PB = PB;
-    pl->NP = NP;
-    pl->ws_bytes = (NP > 1) ? (size_t)B * (size_t)Hq * (size_t)NP * ((size_t)D + 2u) * 4u : 0;
-    pl->ctas = (uint64_t)units * (uint64_t)NP;
-    return true;
+    if (!pl) return false;
+    return w10_pm_pa_make_plan(bf16, B, Hq, Hkv, D, mbps, num_sms, pb_override,
+                               (uint8_t *)pl, (int64_t)sizeof(*pl)) == 0;
 }
 
 /* ---------------------------------------------------------------------------
- * C wrappers
+ * C wrappers (pure validation/planning delegated to Typed Alien-S w10_pm_pa_* leaves)
  * ------------------------------------------------------------------------- */
-static bool rt_pa_overlap(const RtSlot *a, int64_t na, const RtSlot *b, int64_t nb) {
-    if (!a || !b || na <= 0 || nb <= 0) return false;
-    uint64_t ab = (uint64_t)na * (uint64_t)rt_dtype_size(a->dtype);
-    uint64_t bb = (uint64_t)nb * (uint64_t)rt_dtype_size(b->dtype);
-    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
-    return (a0 <= b0) ? ((b0 - a0) < ab) : ((a0 - b0) < bb);
+static bool rt_pa_pack_slots(RtSlot *const *ss, int n, RtPaSlotDesc *out) {
+    for (int i = 0; i < n; ++i) {
+        if (!ss[i] || !ss[i]->is_cuda) return false;
+        out[i] = (RtPaSlotDesc){ ss[i]->dtype, ss[i]->numel, (uint64_t)ss[i]->dev_ptr };
+    }
+    return true;
 }
 
 static bool rt_paged_kv_write(RtState *st, RtSlot *kn, RtSlot *vn, RtSlot *kc, RtSlot *vc, RtSlot *slots,
                               int Hkv, int D, int bs, char *errcode, char *errbuf, size_t errsz) {
     RtPagedAttnState *pa = rt_pa_ensure(st, errcode, errbuf, errsz);
     if (!pa) return false;
-    if (!kn || !vn || !kc || !vc || !slots ||
-        !kn->is_cuda || !vn->is_cuda || !kc->is_cuda || !vc->is_cuda || !slots->is_cuda) {
+    RtSlot *ss[5] = { kn, vn, kc, vc, slots };
+    RtPaSlotDesc sd[5];
+    if (!rt_pa_pack_slots(ss, 5, sd)) {
         rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_KV_WRITE: bad handle");
         return false;
     }
-    if (kn->dtype != kc->dtype || vn->dtype != kc->dtype || vc->dtype != kc->dtype ||
-        (kc->dtype != DT_F32 && kc->dtype != DT_BF16) || slots->dtype != DT_I32) {
+    RtPaWritePlan wp;
+    int64_t rc = w10_pm_pa_write_plan((const uint8_t *)sd, (int64_t)sizeof(sd), Hkv, D, bs, pa->num_sms,
+                                      (uint8_t *)&wp, (int64_t)sizeof(wp));
+    if (rc != 0) {
+        static const char *const kMsg[] = {
+            "PAGED_KV_WRITE: k/v new + caches must share f32|bf16 dtype, slot_mapping must be i32",
+            "PAGED_KV_WRITE: bad H_kv/D/block_size (D*elem must be 16B multiple)",
+            "PAGED_KV_WRITE: shape mismatch",
+            "PAGED_KV_WRITE: new K/V, slots, and K/V pools must not overlap",
+            "PAGED_KV_WRITE: slot_mapping too short or sizes overflow",
+            "PAGED_KV_WRITE: K/V buffers must be 16-byte aligned and slots 4-byte aligned",
+        };
         rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
-                      "PAGED_KV_WRITE: k/v new + caches must share f32|bf16 dtype, slot_mapping must be i32");
+                      (rc <= -1 && rc >= -6) ? kMsg[-rc - 1] : "PAGED_KV_WRITE: bad plan");
         return false;
     }
-    size_t es = rt_dtype_size(kc->dtype);
-    if (Hkv <= 0 || D <= 0 || bs <= 0 || Hkv > 65536 || D > 65536 || bs > 65536 || ((size_t)D * es) % 16u != 0) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_KV_WRITE: bad H_kv/D/block_size (D*elem must be 16B multiple)");
-        return false;
-    }
-    int64_t row = (int64_t)Hkv * D;
-    int64_t tile = row * bs;
-    if (kn->numel % row != 0 || vn->numel != kn->numel || kc->numel % tile != 0 || vc->numel != kc->numel) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_KV_WRITE: shape mismatch");
-        return false;
-    }
-    int64_t ntok = kn->numel / row;
-    int64_t nblocks = kc->numel / tile;
-    int64_t cpr = (int64_t)D * (int64_t)es / 16;
-    if (kn->dev_ptr == kc->dev_ptr || kn->dev_ptr == vc->dev_ptr || vn->dev_ptr == kc->dev_ptr ||
-        vn->dev_ptr == vc->dev_ptr || kc->dev_ptr == vc->dev_ptr ||
-        rt_pa_overlap(kc, kc->numel, kn, kn->numel) || rt_pa_overlap(kc, kc->numel, vn, vn->numel) ||
-        rt_pa_overlap(kc, kc->numel, slots, ntok) || rt_pa_overlap(vc, vc->numel, kn, kn->numel) ||
-        rt_pa_overlap(vc, vc->numel, vn, vn->numel) || rt_pa_overlap(vc, vc->numel, slots, ntok) ||
-        rt_pa_overlap(kc, kc->numel, vc, vc->numel)) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_KV_WRITE: new K/V, slots, and K/V pools must not overlap");
-        return false;
-    }
-    if (slots->numel < ntok || ntok * Hkv * cpr > (int64_t)INT32_MAX ||
-        nblocks * Hkv > (int64_t)INT32_MAX || nblocks * bs > (int64_t)INT32_MAX) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_KV_WRITE: slot_mapping too short or sizes overflow");
-        return false;
-    }
-    if (ntok == 0) return true;
-    if ((((uint64_t)kn->dev_ptr | (uint64_t)vn->dev_ptr | (uint64_t)kc->dev_ptr | (uint64_t)vc->dev_ptr) & 15u) != 0 ||
-        ((uint64_t)slots->dev_ptr & 3u) != 0) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_KV_WRITE: K/V buffers must be 16-byte aligned and slots 4-byte aligned");
-        return false;
-    }
-    uint32_t u_ntok = (uint32_t)ntok, u_hkv = (uint32_t)Hkv, u_cpr = (uint32_t)cpr, u_bs = (uint32_t)bs;
-    uint32_t u_nslots = (uint32_t)(nblocks * bs);
+    if (wp.ntok == 0) return true;
+    uint32_t u_ntok = (uint32_t)wp.ntok, u_hkv = (uint32_t)Hkv, u_cpr = (uint32_t)wp.cpr;
+    uint32_t u_bs = (uint32_t)bs, u_nslots = (uint32_t)wp.nslots;
     CUdeviceptr p0 = kn->dev_ptr, p1 = vn->dev_ptr, p2 = kc->dev_ptr, p3 = vc->dev_ptr, p4 = slots->dev_ptr;
     void *params[10] = { &p0, &p1, &p2, &p3, &p4, &u_ntok, &u_hkv, &u_cpr, &u_bs, &u_nslots };
-    uint64_t total = (uint64_t)ntok * (uint64_t)Hkv * (uint64_t)cpr;
-    uint64_t gx = (total + 255u) / 256u;
-    uint64_t gmax = (uint64_t)pa->num_sms * 32u;
-    if (gx > gmax) gx = gmax;
-    CUresult r = st->cu.cuLaunchKernel(pa->fn_kv_write, (unsigned int)gx, 1u, 1u, 256u, 1u, 1u, 0,
+    CUresult r = st->cu.cuLaunchKernel(pa->fn_kv_write, (unsigned int)wp.gx, 1u, 1u, 256u, 1u, 1u, 0,
                                        st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         if (errcode) strcpy(errcode, "ERR_CUDA");
@@ -537,70 +496,45 @@ static bool rt_paged_attn_decode(RtState *st, RtSlot *out, RtSlot *q, RtSlot *kc
                                  char *errcode, char *errbuf, size_t errsz) {
     RtPagedAttnState *pa = rt_pa_ensure(st, errcode, errbuf, errsz);
     if (!pa) return false;
-    if (!out || !q || !kc || !vc || !bt || !cl ||
-        !out->is_cuda || !q->is_cuda || !kc->is_cuda || !vc->is_cuda || !bt->is_cuda || !cl->is_cuda) {
+    RtSlot *ss[6] = { out, q, kc, vc, bt, cl };
+    RtPaSlotDesc sd[6];
+    if (!rt_pa_pack_slots(ss, 6, sd)) {
         rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: bad handle");
         return false;
     }
-    if (q->dtype != kc->dtype || vc->dtype != kc->dtype || out->dtype != kc->dtype ||
-        (kc->dtype != DT_F32 && kc->dtype != DT_BF16) || bt->dtype != DT_I32 || cl->dtype != DT_I32) {
+    uint32_t sbits = 0;
+    memcpy(&sbits, &scale, sizeof(sbits));
+    int64_t dims[9] = { B, Hq, Hkv, D, bs, mbps, pb_override, pa->num_sms, (int64_t)sbits };
+    RtPaDecodePlan dp;
+    int64_t rc = w10_pm_pa_decode_plan((const uint8_t *)sd, (int64_t)sizeof(sd),
+                                       (const uint8_t *)dims, (int64_t)sizeof(dims),
+                                       (uint8_t *)&dp, (int64_t)sizeof(dp));
+    if (rc != 0) {
+        static const char *const kMsg[] = {
+            "PAGED_ATTN_DECODE: out/q/caches must share f32|bf16 dtype; block_tables/context_lens must be i32",
+            "PAGED_ATTN_DECODE: requires block_size=16, D in {64,128}, H_q % H_kv == 0, B/mbps > 0",
+            "PAGED_ATTN_DECODE: shape mismatch",
+            "PAGED_ATTN_DECODE: out must not overlap q or the KV pools / tables",
+            "PAGED_ATTN_DECODE: q/k_cache/v_cache must be 16-byte aligned",
+            "PAGED_ATTN_DECODE: sizes overflow 32-bit indexing",
+            "PAGED_ATTN_DECODE: bad plan",
+            "PAGED_ATTN_DECODE: grid too large",
+        };
         rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
-                      "PAGED_ATTN_DECODE: out/q/caches must share f32|bf16 dtype; block_tables/context_lens must be i32");
+                      (rc <= -1 && rc >= -8) ? kMsg[-rc - 1] : "PAGED_ATTN_DECODE: bad plan");
         return false;
     }
-    if (bs != RT_PA_BLOCK || !(D == 64 || D == 128) || B <= 0 || B > 65535 || Hkv <= 0 || Hq <= 0 ||
-        (Hq % Hkv) != 0 || mbps <= 0 || pb_override < 0 || !isfinite(scale)) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
-                      "PAGED_ATTN_DECODE: requires block_size=16, D in {64,128}, H_q % H_kv == 0, B/mbps > 0");
-        return false;
-    }
-    int64_t qn = (int64_t)B * Hq * D;
-    int64_t tile = (int64_t)Hkv * RT_PA_BLOCK * D;
-    if (q->numel != qn || out->numel != qn || kc->numel % tile != 0 || kc->numel == 0 || vc->numel != kc->numel ||
-        bt->numel < (int64_t)B * mbps || cl->numel < B) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: shape mismatch");
-        return false;
-    }
-    if (rt_pa_overlap(out, qn, q, qn) || rt_pa_overlap(out, qn, kc, kc->numel) ||
-        rt_pa_overlap(out, qn, vc, vc->numel) || rt_pa_overlap(out, qn, bt, (int64_t)B * mbps) ||
-        rt_pa_overlap(out, qn, cl, B)) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: out must not overlap q or the KV pools / tables");
-        return false;
-    }
-    if ((((uint64_t)q->dev_ptr | (uint64_t)kc->dev_ptr | (uint64_t)vc->dev_ptr) & 15u) != 0 ||
-        ((uint64_t)out->dev_ptr & ((uint64_t)rt_dtype_size(out->dtype) - 1u)) != 0 ||
-        (((uint64_t)bt->dev_ptr | (uint64_t)cl->dev_ptr) & 3u) != 0) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: q/k_cache/v_cache must be 16-byte aligned");
-        return false;
-    }
-    int64_t nblocks = kc->numel / tile;
-    if (nblocks * Hkv > (int64_t)INT32_MAX || (int64_t)B * mbps > (int64_t)INT32_MAX ||
-        (int64_t)mbps * RT_PA_BLOCK > (int64_t)INT32_MAX || qn > (int64_t)INT32_MAX) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: sizes overflow 32-bit indexing");
-        return false;
-    }
-    RtPagedAttnPlan pl;
-    int bf16 = (kc->dtype == DT_BF16) ? 1 : 0;
-    if (!rt_pa_make_plan(bf16, B, Hq, Hkv, D, mbps, pa->num_sms, pb_override, &pl)) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: bad plan");
-        return false;
-    }
-    if ((int64_t)Hkv * pl.NC > 65535 || (int64_t)B * Hq * pl.NP * (D + 2) > (int64_t)INT32_MAX) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: grid too large");
-        return false;
-    }
-    CUfunction fn = rt_pa_ensure_decode(st, pa, bf16, D, pl.GC, errcode, errbuf, errsz);
+    CUfunction fn = rt_pa_ensure_decode(st, pa, (int)dp.bf16, D, (int)dp.gc, errcode, errbuf, errsz);
     if (!fn) return false;
     CUdeviceptr tmp = 0, mp = 0, lp = 0;
-    if (pl.NP > 1) {
-        tmp = rt_pa_ensure_ws(st, pa, pl.ws_bytes, errcode, errbuf, errsz);
+    if (dp.np > 1) {
+        tmp = rt_pa_ensure_ws(st, pa, (size_t)dp.ws_bytes, errcode, errbuf, errsz);
         if (!tmp) return false;
-        size_t nml = (size_t)B * (size_t)Hq * (size_t)pl.NP;
-        mp = tmp + (CUdeviceptr)(nml * (size_t)D * 4u);
-        lp = mp + (CUdeviceptr)(nml * 4u);
+        mp = tmp + (CUdeviceptr)dp.mp_off;
+        lp = tmp + (CUdeviceptr)dp.lp_off;
     }
-    uint32_t u_hq = (uint32_t)Hq, u_hkv = (uint32_t)Hkv, u_g = (uint32_t)pl.G, u_nc = (uint32_t)pl.NC;
-    uint32_t u_mbps = (uint32_t)mbps, u_nb = (uint32_t)nblocks, u_pb = (uint32_t)pl.PB, u_np = (uint32_t)pl.NP;
+    uint32_t u_hq = (uint32_t)Hq, u_hkv = (uint32_t)Hkv, u_g = (uint32_t)dp.g, u_nc = (uint32_t)dp.nc;
+    uint32_t u_mbps = (uint32_t)mbps, u_nb = (uint32_t)dp.nblocks, u_pb = (uint32_t)dp.pb, u_np = (uint32_t)dp.np;
     float sl2 = scale * 1.4426950408889634f;
     if (!isfinite(sl2)) {
         rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_DECODE: scale out of range");
@@ -610,19 +544,18 @@ static bool rt_paged_attn_decode(RtState *st, RtSlot *out, RtSlot *q, RtSlot *kc
     CUdeviceptr p_bt = bt->dev_ptr, p_cl = cl->dev_ptr;
     void *params[18] = { &p_out, &p_q, &p_kc, &p_vc, &p_bt, &p_cl, &tmp, &mp, &lp,
                          &u_hq, &u_hkv, &u_g, &u_nc, &u_mbps, &u_nb, &u_pb, &u_np, &sl2 };
-    unsigned int dec_threads = (bf16 && D == 128) ? 64u : (unsigned int)RT_PA_THREADS;
-    CUresult r = st->cu.cuLaunchKernel(fn, (unsigned int)pl.NP, (unsigned int)(Hkv * pl.NC), (unsigned int)B,
-                                       dec_threads, 1u, 1u, 0, st->cu.stream, params, NULL);
+    CUresult r = st->cu.cuLaunchKernel(fn, (unsigned int)dp.np, (unsigned int)dp.grid_y, (unsigned int)B,
+                                       (unsigned int)dp.dec_threads, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "PAGED_ATTN_DECODE launch failed: %d", r);
         return false;
     }
     st->cuda_launches++;
-    if (pl.NP > 1) {
+    if (dp.np > 1) {
         uint32_t u_d = (uint32_t)D;
         void *rparams[10] = { &p_out, &tmp, &mp, &lp, &p_cl, &u_hq, &u_d, &u_np, &u_pb, &u_mbps };
-        r = st->cu.cuLaunchKernel(bf16 ? pa->fn_reduce_bf16 : pa->fn_reduce_f32, (unsigned int)Hq, (unsigned int)B, 1u,
+        r = st->cu.cuLaunchKernel(dp.bf16 ? pa->fn_reduce_bf16 : pa->fn_reduce_f32, (unsigned int)Hq, (unsigned int)B, 1u,
                                   256u, 1u, 1u, 0, st->cu.stream, rparams, NULL);
         if (r != CUDA_SUCCESS) {
             if (errcode) strcpy(errcode, "ERR_CUDA");
@@ -637,10 +570,23 @@ static bool rt_paged_attn_decode(RtState *st, RtSlot *out, RtSlot *q, RtSlot *kc
 /* ---------------------------------------------------------------------------
  * RPC dispatcher. Returns 1 = handled OK, -1 = handled ERROR, 0 = unknown verb.
  * ------------------------------------------------------------------------- */
-static RtSlot *rt_pa_slot(RtState *st, const char *tok) {
-    uint64_t h = 0;
-    if (!rt_parse_u64(tok, &h)) return NULL;
-    return rt_lookup_handle(st, h);
+static bool rt_pa_parse_ints(char **toks, int off, int n, int *out) {
+    for (int i = 0; i < n; ++i)
+        if (!rt_parse_int(toks[off + i], &out[i])) return false;
+    return true;
+}
+
+static void rt_pa_resolve_slots(RtState *st, char **toks, int n, RtSlot **out) {
+    for (int i = 0; i < n; ++i) {
+        uint64_t h = 0;
+        out[i] = rt_parse_u64(toks[3 + i], &h) ? rt_lookup_handle(st, h) : NULL;
+    }
+}
+
+static inline int64_t rt_pa_bounded_len(const char *s, int64_t cap) {
+    int64_t n = 0;
+    while (n < cap && s[n]) ++n;
+    return n;
 }
 
 /* ROPE_PAGED_KV_WRITE qkv q_out k_cache v_cache cos sin pos slot_mapping T Hq Hkv D ld block_size interleaved
@@ -649,62 +595,52 @@ static RtSlot *rt_pa_slot(RtState *st, const char *tok) {
  * invalid slots skip K/V but still write Q. Valid destinations must be unique across tokens. */
 static bool rt_pa_rope_write(RtState *st, char **toks, int ntoks,
                              char *errcode, char *errbuf, size_t errsz) {
-    int t, hq, hkv, d, ld, bs, inter;
-    if (ntoks != 18 || !rt_parse_int(toks[11], &t) || !rt_parse_int(toks[12], &hq) ||
-        !rt_parse_int(toks[13], &hkv) || !rt_parse_int(toks[14], &d) || !rt_parse_int(toks[15], &ld) ||
-        !rt_parse_int(toks[16], &bs) || !rt_parse_int(toks[17], &inter)) {
+    int iv[7];
+    if (ntoks != 18 || !rt_pa_parse_ints(toks, 11, 7, iv)) {
         rt_pa_set_err(errcode, "ERR_PARSE", errbuf, errsz, "ROPE_PAGED_KV_WRITE expects eight tensors and T Hq Hkv D ld block_size interleaved");
         return false;
     }
-    if (t < 1 || hq < 1 || hq > 65536 || hkv < 1 || hkv > 65536 || hq % hkv != 0 ||
-        d < 2 || d > 512 || d % 2 != 0 || ld < (hq + 2 * hkv) * d || bs < 1 || bs > 65536 ||
-        (inter != 0 && inter != 1) || (int64_t)t * (hq + hkv) > INT_MAX) {
+    int64_t dims[7] = { iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6] };
+    RtPaSlotDesc sd[8] = {{ -1, 0, 0 }};
+    RtPaRopePlan rp;
+    if (w10_pm_pa_rope_plan((const uint8_t *)sd, (int64_t)sizeof(sd),
+                            (const uint8_t *)dims, (int64_t)sizeof(dims),
+                            (uint8_t *)&rp, (int64_t)sizeof(rp)) == -1) {
         rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: bad shape/layout");
         return false;
     }
     RtSlot *a[8];
     for (int i = 0; i < 8; ++i) {
-        a[i] = rt_pa_slot(st, toks[3 + i]);
+        uint64_t h = 0;
+        a[i] = rt_parse_u64(toks[3 + i], &h) ? rt_lookup_handle(st, h) : NULL;
         if (!a[i] || !a[i]->is_cuda || !a[i]->dev_ptr) {
             rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: bad CUDA handle");
             return false;
         }
+        sd[i] = (RtPaSlotDesc){ a[i]->dtype, a[i]->numel, (uint64_t)a[i]->dev_ptr };
     }
-    RtDtype dt = a[0]->dtype;
-    int64_t pool_row = (int64_t)hkv * d, page = pool_row * bs;
-    int64_t nslots = a[2]->numel / pool_row, np = a[4]->numel / (d / 2);
-    int64_t qkv_need = (int64_t)(t - 1) * ld + (hq + 2 * hkv) * d, qo_need = (int64_t)t * hq * d;
-    if ((dt != DT_F32 && dt != DT_BF16) || a[1]->dtype != dt || a[2]->dtype != dt || a[3]->dtype != dt ||
-        a[4]->dtype != DT_F32 || a[5]->dtype != DT_F32 || a[6]->dtype != DT_I32 || a[7]->dtype != DT_I32 ||
-        a[0]->numel < qkv_need || a[1]->numel < qo_need ||
-        a[2]->numel % page != 0 || a[3]->numel != a[2]->numel || nslots < 1 || nslots > INT_MAX ||
-        np < 1 || np > INT_MAX || a[4]->numel % (d / 2) != 0 || a[5]->numel != a[4]->numel ||
-        (a[6]->numel != 1 && a[6]->numel < t) || a[7]->numel < t) {
-        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: bad dtype or tensor size");
+    int64_t rc = w10_pm_pa_rope_plan((const uint8_t *)sd, (int64_t)sizeof(sd),
+                                     (const uint8_t *)dims, (int64_t)sizeof(dims),
+                                     (uint8_t *)&rp, (int64_t)sizeof(rp));
+    if (rc != 0) {
+        static const char *const kMsg[] = {
+            "ROPE_PAGED_KV_WRITE: bad shape/layout",
+            "ROPE_PAGED_KV_WRITE: bad CUDA handle",
+            "ROPE_PAGED_KV_WRITE: bad dtype or tensor size",
+            "ROPE_PAGED_KV_WRITE: output overlaps another tensor",
+        };
+        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz,
+                      (rc <= -1 && rc >= -4) ? kMsg[-rc - 1] : "ROPE_PAGED_KV_WRITE: bad plan");
         return false;
-    }
-    {
-        const int64_t ext[8] = {qkv_need, qo_need, a[2]->numel, a[3]->numel, a[4]->numel, a[5]->numel,
-                                a[6]->numel == 1 ? 1 : t, t};
-        for (int i = 1; i <= 3; ++i) {
-            for (int j = 0; j < 8; ++j) {
-                if (i != j && rt_pa_overlap(a[i], ext[i], a[j], ext[j])) {
-                    rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "ROPE_PAGED_KV_WRITE: output overlaps another tensor");
-                    return false;
-                }
-            }
-        }
     }
     RtPagedAttnState *pa = rt_pa_ensure(st, errcode, errbuf, errsz);
     if (!pa) return false;
-    unsigned flags = (dt == DT_BF16 ? 1u : 0u) | (inter ? 2u : 0u) | (a[6]->numel == 1 ? 4u : 0u);
-    unsigned uslots = (unsigned)nslots, upos = (unsigned)np;
+    unsigned uslots = (unsigned)rp.nslots, upos = (unsigned)rp.np, flags = (unsigned)rp.flags;
     void *params[] = {&a[0]->dev_ptr, &a[1]->dev_ptr, &a[2]->dev_ptr, &a[3]->dev_ptr,
                       &a[4]->dev_ptr, &a[5]->dev_ptr, &a[6]->dev_ptr, &a[7]->dev_ptr,
-                      &hq, &hkv, &d, &ld, &bs, &uslots, &upos, &flags};
-    unsigned threads = ((unsigned)(d / 2) + 31u) & ~31u;
-    CUresult r = st->cu.cuLaunchKernel(pa->fn_rope_write, (unsigned)(t * (hq + hkv)), 1u, 1u,
-                                       threads, 1u, 1u, 0u, st->cu.stream, params, NULL);
+                      &iv[1], &iv[2], &iv[3], &iv[4], &iv[5], &uslots, &upos, &flags};
+    CUresult r = st->cu.cuLaunchKernel(pa->fn_rope_write, (unsigned)rp.gx, 1u, 1u,
+                                       (unsigned)rp.threads, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         rt_cgraph_mark_failed(st);
         if (errcode) strcpy(errcode, "ERR_CUDA");
@@ -718,27 +654,25 @@ static bool rt_pa_rope_write(RtState *st, char **toks, int ntoks,
 static int rt_cuda_paged_attn_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                            char *payload, size_t payload_sz,
                                            char *errcode, char *errbuf, size_t errsz) {
-    bool rope_write = strcmp(verb, "ROPE_PAGED_KV_WRITE") == 0;
-    if (!rope_write && strncmp(verb, "PAGED_", 6) != 0) return 0;
+    if (verb[0] != 'P' && verb[0] != 'R') return 0;
+    int64_t vid = w10_pm_pa_classify_verb((const uint8_t *)verb, rt_pa_bounded_len(verb, 32));
+    if (vid <= 0) return 0;
     payload[0] = '\0';
-    if (rope_write) return rt_pa_rope_write(st, toks, ntoks, errcode, errbuf, errsz) ? 1 : -1;
-    if (strcmp(verb, "PAGED_KV_WRITE") == 0) {
-        int Hkv = 0, D = 0, bs = 0;
-        if (ntoks != 11 || !rt_parse_int(toks[8], &Hkv) || !rt_parse_int(toks[9], &D) || !rt_parse_int(toks[10], &bs)) {
+    if (vid == 1) return rt_pa_rope_write(st, toks, ntoks, errcode, errbuf, errsz) ? 1 : -1;
+    int v[7] = { 0 };
+    RtSlot *s[6];
+    if (vid == 2) {
+        if (ntoks != 11 || !rt_pa_parse_ints(toks, 8, 3, v)) {
             rt_pa_set_err(errcode, "ERR_PARSE", errbuf, errsz,
                           "PAGED_KV_WRITE expects k_new v_new k_cache v_cache slot_mapping H_kv D block_size");
             return -1;
         }
-        return rt_paged_kv_write(st, rt_pa_slot(st, toks[3]), rt_pa_slot(st, toks[4]), rt_pa_slot(st, toks[5]),
-                                 rt_pa_slot(st, toks[6]), rt_pa_slot(st, toks[7]), Hkv, D, bs,
+        rt_pa_resolve_slots(st, toks, 5, s);
+        return rt_paged_kv_write(st, s[0], s[1], s[2], s[3], s[4], v[0], v[1], v[2],
                                  errcode, errbuf, errsz) ? 1 : -1;
     }
-    if (strcmp(verb, "PAGED_ATTN_DECODE") == 0) {
-        int B = 0, Hq = 0, Hkv = 0, D = 0, bs = 0, mbps = 0, pbo = 0;
-        float scale = 0.0f;
-        if ((ntoks != 16 && ntoks != 17) ||
-            !rt_parse_int(toks[9], &B) || !rt_parse_int(toks[10], &Hq) || !rt_parse_int(toks[11], &Hkv) ||
-            !rt_parse_int(toks[12], &D) || !rt_parse_int(toks[13], &bs) || !rt_parse_int(toks[14], &mbps)) {
+    if (vid == 3) {
+        if ((ntoks != 16 && ntoks != 17) || !rt_pa_parse_ints(toks, 9, 6, v)) {
             rt_pa_set_err(errcode, "ERR_PARSE", errbuf, errsz,
                           "PAGED_ATTN_DECODE expects out q k_cache v_cache block_tables context_lens B H_q H_kv D block_size max_blocks scale [part_blocks]");
             return -1;
@@ -749,37 +683,31 @@ static int rt_cuda_paged_attn_try_dispatch(RtState *st, const char *verb, char *
             rt_pa_set_err(errcode, "ERR_PARSE", errbuf, errsz, "PAGED_ATTN_DECODE: bad scale");
             return -1;
         }
-        scale = (float)sv;
-        if (ntoks == 17 && !rt_parse_int(toks[16], &pbo)) {
+        if (ntoks == 17 && !rt_parse_int(toks[16], &v[6])) {
             rt_pa_set_err(errcode, "ERR_PARSE", errbuf, errsz, "PAGED_ATTN_DECODE: bad part_blocks");
             return -1;
         }
-        return rt_paged_attn_decode(st, rt_pa_slot(st, toks[3]), rt_pa_slot(st, toks[4]), rt_pa_slot(st, toks[5]),
-                                    rt_pa_slot(st, toks[6]), rt_pa_slot(st, toks[7]), rt_pa_slot(st, toks[8]),
-                                    B, Hq, Hkv, D, bs, mbps, scale, pbo, errcode, errbuf, errsz) ? 1 : -1;
+        rt_pa_resolve_slots(st, toks, 6, s);
+        return rt_paged_attn_decode(st, s[0], s[1], s[2], s[3], s[4], s[5],
+                                    v[0], v[1], v[2], v[3], v[4], v[5], (float)sv, v[6],
+                                    errcode, errbuf, errsz) ? 1 : -1;
     }
-    if (strcmp(verb, "PAGED_ATTN_PLAN") == 0) {
-        int B = 0, Hq = 0, Hkv = 0, D = 0, mbps = 0, pbo = 0, bf16 = 0;
-        if ((ntoks != 9 && ntoks != 10) ||
-            (strcmp(toks[3], "f32") != 0 && strcmp(toks[3], "bf16") != 0) ||
-            !rt_parse_int(toks[4], &B) || !rt_parse_int(toks[5], &Hq) ||
-            !rt_parse_int(toks[6], &Hkv) || !rt_parse_int(toks[7], &D) || !rt_parse_int(toks[8], &mbps) ||
-            (ntoks == 10 && !rt_parse_int(toks[9], &pbo)) || pbo < 0) {
-            rt_pa_set_err(errcode, "ERR_PARSE", errbuf, errsz, "PAGED_ATTN_PLAN expects f32|bf16 B H_q H_kv D max_blocks [part_blocks]");
-            return -1;
-        }
-        bf16 = (strcmp(toks[3], "bf16") == 0);
-        RtPagedAttnState *pa = (RtPagedAttnState *)st->cu.paged_attn;
-        int sms = (pa && pa->num_sms > 0) ? pa->num_sms : rt_pa_query_sms(st);
-        RtPagedAttnPlan pl;
-        if (!rt_pa_make_plan(bf16, B, Hq, Hkv, D, mbps, sms, pbo, &pl)) {
-            rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_PLAN: bad shape");
-            return -1;
-        }
-        snprintf(payload, payload_sz, "%d %d %d %d %zu %" PRIu64, pl.GC, pl.NC, pl.PB, pl.NP, pl.ws_bytes, pl.ctas);
-        return 1;
+    if ((ntoks != 9 && ntoks != 10) ||
+        (strcmp(toks[3], "f32") != 0 && strcmp(toks[3], "bf16") != 0) ||
+        !rt_pa_parse_ints(toks, 4, 5, v) ||
+        (ntoks == 10 && !rt_parse_int(toks[9], &v[5])) || v[5] < 0) {
+        rt_pa_set_err(errcode, "ERR_PARSE", errbuf, errsz, "PAGED_ATTN_PLAN expects f32|bf16 B H_q H_kv D max_blocks [part_blocks]");
+        return -1;
     }
-    return 0;
+    RtPagedAttnState *pa = (RtPagedAttnState *)st->cu.paged_attn;
+    int sms = (pa && pa->num_sms > 0) ? pa->num_sms : rt_pa_query_sms(st);
+    RtPagedAttnPlan pl;
+    if (!rt_pa_make_plan(strcmp(toks[3], "bf16") == 0, v[0], v[1], v[2], v[3], v[4], sms, v[5], &pl)) {
+        rt_pa_set_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "PAGED_ATTN_PLAN: bad shape");
+        return -1;
+    }
+    snprintf(payload, payload_sz, "%d %d %d %d %zu %" PRIu64, pl.GC, pl.NC, pl.PB, pl.NP, pl.ws_bytes, pl.ctas);
+    return 1;
 }
 
 #endif /* RT_PA_GEN_ONLY */
