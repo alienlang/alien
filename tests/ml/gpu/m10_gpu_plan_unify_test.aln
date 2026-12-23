@@ -70,9 +70,11 @@
          (_ws (sh/write-atomic src (ptx-extractor-src) 384))
          (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
          (_w2 (check (cat "build common leaf: " (str (cdr w2c))) (eq (car w2c) 'ok)))
+         (w9c (rb/emit-ptx-overlays-into "." pdir "w9c"))
+         (_w9 (check (cat "build w9c leaf: " (str (cdr w9c))) (eq (car w9c) 'ok)))
          (build (sh/exec-cmd (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
                                            (cat "-I" pdir) "-Iext/ml" src)
-                                     (append (cdr w2c) (list "-o" bin "-lm"))) ""))
+                                     (append (cdr w2c) (append (cdr w9c) (list "-o" bin "-lm")))) ""))
          (_bb (check (cat "compile PTX extractor: " (at build 2)) (fx= 0 (at build 0))))
          (run (sh/exec-cmd (list bin) ""))
          (_rb (check (cat "run PTX extractor: rc=" (str (at run 0))) (fx= 0 (at run 0))))
