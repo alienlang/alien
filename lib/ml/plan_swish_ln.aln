@@ -33,7 +33,8 @@
           swish-ln-bwd-dwdb-1k-ast swish-ln-bwd-dwdb-1k-key
           swish-ln-bwd-dwdb-1k-ast-dt swish-ln-bwd-dwdb-1k-key-dt
           swish-ln-bwd-dwdb-1k-grid swish-ln-bwd-dwdb-1k-block swish-ln-bwd-dwdb-1k-args
-          warp-row-p ln-warp-fwd-ast ln-warp-fwd-key ln-warp-dx-ast ln-warp-dx-key ln-warp-grid ln-warp-block
+          warp-row-p ln-warp-fwd-ast ln-warp-fwd-key ln-warp-fwd-args ln-bf16-fwd-match
+          ln-warp-dx-ast ln-warp-dx-key ln-warp-grid ln-warp-block
           ln-warp-dwdb-splits ln-warp-dwdb-rps ln-warp-dwdb-np ln-warp-dwdb-partials-len
           ln-warp-dwdb-s1-ast ln-warp-dwdb-s2-ast ln-warp-dwdb-s1-key ln-warp-dwdb-s2-key
           ln-warp-dwdb-s1-grid ln-warp-dwdb-s2-grid ln-warp-dwdb-s1-args ln-warp-dwdb-s2-args swish-ln-warp-dwdb-s2-args
@@ -355,17 +356,19 @@
                  (put! partials pi ga)
                  ,@(if biased '((put! partials (+ pi d) ba)) nil))))))))
   ;; Parameterized 128-thread Stage 2 fold generator for LN (packed out) and SwishLN (separate dw/db).
-  (def- make-dwdb-s2-ast ((swish bool) (dt sym) (wdt sym) (biased bool)) -> any
+  ;; For bf16 weights, nat == nil (B2 AMP) stores f64 -> f32 -> bf16; nat == t (B3/B4) single-rounds f64 -> bf16.
+  (def- make-dwdb-s2-ast ((swish bool) (dt sym) (wdt sym) (biased bool) (nat bool)) -> any
     (let* ((acc (swish-ln-stats-dt dt))
-           (kname (sym (if swish (cat "swish_ln_bwd_dwdb_s2_" (sln-dt-tag dt wdt biased))
+           (kname (sym (if swish (swish-ln-bwd-dwdb-s2-key-dt dt wdt biased nat)
                          (cat "ln_fast_dwdb_s2_f32" (if biased "_bias" "")))))
            (params (if swish
                      (append `((partials (slice ,acc global)) (dw ,(w-slice wdt)))
                              (if biased `((db ,(w-slice wdt))) nil) '((cols i32) (splits i32)))
                      '((partials (slice f64 global)) (out (slice f32 global mut)) (rows i32) (cols i32) (splits i32))))
+           (st-dw (if nat (store-acc wdt acc 'dw 'c 'ga 0) (store-f32 wdt 'dw 'c (acc-to-f32 acc 'ga))))
+           (st-db (if nat (store-acc wdt acc 'db 'c 'ba 1) (store-f32 wdt 'db 'c (acc-to-f32 acc 'ba))))
            (stores (if swish
-                     (cons (store-acc wdt acc 'dw 'c 'ga 0)
-                           (if biased (list (store-acc wdt acc 'db 'c 'ba 1)) nil))
+                     (cons st-dw (if biased (list st-db) nil))
                      (cons '(put! out (+ md c) (cast f32 ga))
                            (if biased '((put! out (+ (+ md d) c) (cast f32 ba))) nil)))))
       `(def-kernel ,kname ,params
@@ -415,8 +418,12 @@
            (w0-cond (if swish '(and (= warp 0) (< col d)) '(and (= warp 0) (< col d) (>= nr (cast i64 0)))))
            (w0-body (if swish
                       `(let ((c0 i32 col_in_tile))
-                         ,(store-acc wdt acc 'dw 'col (dwdb-1k-smem-sum 's_dw) 0)
-                         ,@(if biased (list (store-acc wdt acc 'db 'col (dwdb-1k-smem-sum 's_db) 1)) nil))
+                         ,(if nat (store-acc wdt acc 'dw 'col (dwdb-1k-smem-sum 's_dw) 0)
+                            (store-f32 wdt 'dw 'col (acc-to-f32 acc (dwdb-1k-smem-sum 's_dw))))
+                         ,@(if biased
+                             (list (if nat (store-acc wdt acc 'db 'col (dwdb-1k-smem-sum 's_db) 1)
+                                     (store-f32 wdt 'db 'col (acc-to-f32 acc (dwdb-1k-smem-sum 's_db)))))
+                             nil))
                       `(let ((c0 i32 col_in_tile) (md i64 (* nr d)))
                          (put! out (+ md col) (cast f32 ,(dwdb-1k-smem-sum 's_dw)))
                          ,@(if biased `((put! out (+ (+ md d) col) (cast f32 ,(dwdb-1k-smem-sum 's_db)))) nil)))))
@@ -474,7 +481,7 @@
   ;; Coalesced 128-thread 2D split-row f32 LayerNorm dW/dB Stage 1 GIR kernel AST.
   (def ln-fast-dwdb-s1-ast ((biased bool)) -> any (make-dwdb-s1-ast nil 'f32 'f32 biased nil))
   ;; Coalesced 128-thread f32 LayerNorm dW/dB Stage 2 fold GIR kernel AST.
-  (def ln-fast-dwdb-s2-ast ((biased bool)) -> any (make-dwdb-s2-ast nil 'f32 'f32 biased))
+  (def ln-fast-dwdb-s2-ast ((biased bool)) -> any (make-dwdb-s2-ast nil 'f32 'f32 biased nil))
   ;; Cache key of ln-fast-dwdb-s1-ast.
   (def ln-fast-dwdb-s1-key ((biased bool)) -> str (if biased "ln_fast_dwdb_s1_f32_bias" "ln_fast_dwdb_s1_f32"))
   ;; Cache key of ln-fast-dwdb-s2-ast.
@@ -536,20 +543,21 @@
   (def swish-ln-bwd-dx-grid ((rows i64)) -> (list i64) (list rows 1 1))
   ;; Launch block (128, 1, 1) of swish-ln-bwd-dx-ast.
   (def swish-ln-bwd-dx-block () -> (list i64) '(128 1 1))
-  ;; Cache keys / ASTs of SwishLayerNorm dW/dB Stage 1 (nat: native bf16 rounding) and Stage 2 for f32 and bf16.
+  ;; Cache keys / ASTs of SwishLayerNorm dW/dB Stage 1 and Stage 2 (nat: native bf16 rounding) for f32 and bf16.
   (def swish-ln-bwd-dwdb-s1-key-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> str
     (cat "swish_ln_bwd_dwdb_s1_" (sln-dt-tag dt wdt biased) (if nat "_nat" "")))
-  (def swish-ln-bwd-dwdb-s2-key-dt ((dt sym) (wdt sym) (biased bool)) -> str (cat "swish_ln_bwd_dwdb_s2_" (sln-dt-tag dt wdt biased)))
+  (def swish-ln-bwd-dwdb-s2-key-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> str
+    (cat "swish_ln_bwd_dwdb_s2_" (sln-dt-tag dt wdt biased) (if nat "_nat" "")))
   (def swish-ln-bwd-dwdb-s1-ast-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> any (make-dwdb-s1-ast t dt wdt biased nat))
-  (def swish-ln-bwd-dwdb-s2-ast-dt ((dt sym) (wdt sym) (biased bool)) -> any (make-dwdb-s2-ast t dt wdt biased))
+  (def swish-ln-bwd-dwdb-s2-ast-dt ((dt sym) (wdt sym) (biased bool) (nat bool)) -> any (make-dwdb-s2-ast t dt wdt biased nat))
   ;; Coalesced 128-thread 2D split-row f32 SwishLayerNorm dW/dB Stage 1 GIR kernel AST.
   (def swish-ln-bwd-dwdb-s1-ast ((biased bool)) -> any (swish-ln-bwd-dwdb-s1-ast-dt 'f32 'f32 biased nil))
   ;; Coalesced 128-thread f32 SwishLayerNorm dW/dB Stage 2 fold GIR kernel AST.
-  (def swish-ln-bwd-dwdb-s2-ast ((biased bool)) -> any (swish-ln-bwd-dwdb-s2-ast-dt 'f32 'f32 biased))
+  (def swish-ln-bwd-dwdb-s2-ast ((biased bool)) -> any (swish-ln-bwd-dwdb-s2-ast-dt 'f32 'f32 biased nil))
   ;; Cache key of swish-ln-bwd-dwdb-s1-ast.
   (def swish-ln-bwd-dwdb-s1-key ((biased bool)) -> str (swish-ln-bwd-dwdb-s1-key-dt 'f32 'f32 biased nil))
   ;; Cache key of swish-ln-bwd-dwdb-s2-ast.
-  (def swish-ln-bwd-dwdb-s2-key ((biased bool)) -> str (swish-ln-bwd-dwdb-s2-key-dt 'f32 'f32 biased))
+  (def swish-ln-bwd-dwdb-s2-key ((biased bool)) -> str (swish-ln-bwd-dwdb-s2-key-dt 'f32 'f32 biased nil))
   ;; Launch grid of swish-ln-bwd-dwdb-s1-ast.
   (def swish-ln-bwd-dwdb-s1-grid ((rows i64) (cols i64)) -> (list i64) (ln-fast-dwdb-s1-grid rows cols))
   ;; Launch grid of swish-ln-bwd-dwdb-s2-ast.
@@ -820,6 +828,12 @@
   ;; KERNEL_LAUNCH arguments of the LN packed-output Stage 2 (out holds dx | dw | db).
   (def ln-warp-dwdb-s2-args ((dt sym) (rows i64) (cols i64) (part-ref str) (out-ref str)) -> (list str)
     (list (cat "r:f64:" part-ref) (cat "w:" (str dt) ":" out-ref) (i32-tok rows) (i32-tok cols) (i32-tok (ln-warp-dwdb-np rows))))
+  ;; KERNEL_LAUNCH arguments of ln-warp-fwd-ast for dt in {f32, bf16} (b-ref "" omits bias).
+  (def ln-warp-fwd-args ((dt sym) (rows i64) (cols i64) (eps f64) (x-ref str) (w-ref str) (b-ref str) (y-ref str))
+    -> (list str)
+    (let ((ds (str dt)))
+      (append (list (cat "r:" ds ":" x-ref) (cat "r:" ds ":" w-ref)) (opt-tok (cat "r:" ds ":") b-ref)
+              (list (cat "w:" ds ":" y-ref) (i32-tok rows) (i32-tok cols) (f64-tok eps)))))
   ;; KERNEL_LAUNCH arguments of the SwishLN Stage 2 (db-ref "" omits bias).
   (def swish-ln-warp-dwdb-s2-args ((dt sym) (rows i64) (cols i64) (part-ref str) (dw-ref str) (db-ref str)) -> (list str)
     (append (list (cat "r:f64:" part-ref) (cat "w:" (str dt) ":" dw-ref)) (opt-tok (cat "w:" (str dt) ":") db-ref)
@@ -1068,6 +1082,26 @@
                     (make-swishlnfwdmatch root (at u 0) (at u 1) (at u 2) (at u 3) (at u 4) (at u 5) 2) nil)))))
            (t nil)))
         (t nil))))
+  ;; Unwraps cast(f32, src_bf16) only when tn is an un-memoized, unrealized cast node (never bypassing plan inputs p:N).
+  (def- unwrap-unmemoized-bf16-cast ((tn ten/Tensor) (memo any)) -> any
+    (if (and (null (ten/tensor-storage tn)) (not (has memo (ten/tensor-id tn))))
+      (unwrap-bf16-cast tn)
+      nil))
+  ;; Matches AMP cast-wrapped bf16 LayerNorm forward: cast(bf16, layer-norm(cast(f32, x_bf16), cast(f32, w_bf16),
+  ;; [cast(f32, b_bf16)], eps)) at cols == 64 (exact f64 -> f32 -> bf16 parity with ln_warp_fwd_bf16[_bias]).
+  (def ln-bf16-fwd-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? prw/LnMatch)
+    (if (not (and (not (null ctx)) (eq (ten/tensor-dtype tn) 'bf16) (eq (node-op tn) 'cast))) nil
+      (let ((ln (car (node-ins tn))))
+        (if (not (inner-n-p ln 1 ctx memo)) nil
+          (let ((u32 (unpack-ln-f32 ln)))
+            (if (or (null u32) (not (fx= (at u32 5) 64))) nil
+              (let* ((xb (unwrap-unmemoized-bf16-cast (at u32 0) memo))
+                     (wb (unwrap-unmemoized-bf16-cast (at u32 1) memo))
+                     (b32 (at u32 2))
+                     (bb (if (null b32) nil (unwrap-unmemoized-bf16-cast b32 memo))))
+                (if (and (not (null xb)) (not (null wb)) (or (null b32) (not (null bb))))
+                  (prw/make-lnmatch tn xb wb bb (at u32 3) (at u32 4) (at u32 5))
+                  nil))))))))
   ;; Matches F2: cast(bf16, mul(x32, sigmoid(layer-norm(x32, w32, [b32], eps)))) where x32 = cast(f32, x_bf16).
   (def- try-fwd-cast-bf16 ((tn ten/Tensor) (ctx any) (memo any)) -> (? SwishLnFwdMatch)
     (let ((inner (car (node-ins tn))))
