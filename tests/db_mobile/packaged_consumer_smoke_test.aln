@@ -178,7 +178,7 @@
                      "Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId"
                      "Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint"
                      "close_db_impl(NULL, handle, NULL)"
-                     "ADM_JNI_DUR_RECORD" "adm_jni_s_valid_utf8_no_nul" "adm_jni_leaf_s.h"
+                     "ADM_JNI_DUR_RECORD" "adm_jni_s_valid_jstr" "adm_jni_leaf_s.h" "ADM_JNI_ARGS"
                      "adm_jni_s_bytes_plan" "adm_jni_s_open_plan" "adm_jni_s_seal_plan" "adm_jni_s_claim_owner"
                      "adm_jni_s_slot_op" "ADM_JNI_UNPIN" "AdmJniPin")
                (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars")))
@@ -1407,10 +1407,11 @@
         (progn (print (s/rstrip-nl (at r 1))) 0)
         (progn (print-err (cat "[FAIL] adm_jni absent weak sync-open rc=" (str (at r 0)) " " (at r 2))) 1)))))
 
-;; Wave 12X adm_jni.c host mutants (find replace expected-exit): dropped unpins on the scalar, byte-op, create, and
+;; Wave 12X/13G adm_jni.c host mutants (find replace expected-exit): dropped unpins on the scalar, byte-op, create, and
 ;; failed-open paths, swapped pin kinds, a misattached or re-attached DB response buffer, a skipped dur-calloc guard,
-;; a skipped open-DB decrement or publish pin move, a swapped publish shell pack, a lost generation, a wrong
-;; close-loss flag, a zero dur length, and a write-failure result map; each must exit the wrapped driver exactly.
+;; a skipped open-DB decrement, a swapped publish shell pack, an unclaimed publish owner, a lost generation, a wrong
+;; close-loss flag, a zero dur length, a write-failure result map, a jstring checked in the wrong mode or accepted on
+;; a 0 (invalid) verdict, and an inverted scalar name-copy flag; each must exit the wrapped driver exactly.
 (def- jni-host-mutants () -> (list (vec str))
   (list (vec "        unpin(&pin);\n    }\n    int64_t width" "    }\n    int64_t width" "35")
         (vec "    if (pin.gen != 0) free(pin.resp);\n    else unpin(&pin);" "    if (pin.gen != 0) free(pin.resp);"
@@ -1422,16 +1423,20 @@
              "if (err != ADM_OK || !want_resp) return err;" "112")
         (vec "dur_state, 0, 0, &loss[1]) > 0) loss[0] = 1;" "dur_state, 0, 0, &loss[1]) >= 0) loss[0] = 1;" "68")
         (vec "    (void)locked_op(ADM_JNI_SH_DEC_DBS, NULL, io[3], io[4], NULL);\n" "" "61")
-        (vec "            (void)slot_op(ADM_JNI_SH_ON_DB_PUB, NULL, pin.idx, pin.gen, NULL);\n" "" "61")
+        (vec "adm_jni_s_claim_owner(&g_thread_owner, &g_last_owner)" "adm_jni_s_claim_owner(NULL, &g_last_owner)" "6")
         (vec "        unpin(&pin);\n        write_int3n(env, out_flags, 3" "        write_int3n(env, out_flags, 3" "26")
         (vec "acquire_pin(io[1] != 0 ? ADM_JNI_PIN_DB" "acquire_pin(io[1] == 0 ? ADM_JNI_PIN_DB" "2")
         (vec "(plan[0] & ADM_JNI_PLAN_SHELL) != 0 ? ADM_JNI_PIN_SHELL"
              "(plan[0] & ADM_JNI_PLAN_SHELL) == 0 ? ADM_JNI_PIN_SHELL" "5")
         (vec "dur != NULL ? (int64_t)sizeof(*dur) : 0" "0" "20")
-        (vec "tid, (pin.gen << 32) | pin.idx, io)" "tid, (pin.idx << 32) | pin.gen, io)" "6")
-        (vec "            g_next_gen = io[0];\n" "" "56")
+        (vec "(pin.gen << 32) | pin.idx, io)" "(pin.idx << 32) | pin.gen, io)" "6")
+        (vec "        g_next_gen = io[0];\n" "" "56")
         (vec "    return (jint)(ok ? io[1] : io[2]);" "    return (jint)(ok ? io[1] : io[1]);" "89")
-        (vec "    if (st == ADM_OK && dur == NULL) st = ADM_ERR_CAPACITY_EXCEEDED;\n" "" "127")))
+        (vec "    if (st == ADM_OK && dur == NULL) st = ADM_ERR_CAPACITY_EXCEEDED;\n" "" "127")
+        (vec "(int64_t)utf_len, mode) > 0 ? ADM_OK" "(int64_t)utf_len, mode | ADM_JNI_STR_NAME) > 0 ? ADM_OK" "31")
+        (vec "(int64_t)utf_len, mode) > 0 ? ADM_OK" "(int64_t)utf_len, mode) >= 0 ? ADM_OK" "31")
+        (vec "if (rc == ADM_OK && io[2] != 0) rc = copy_jstring_utf8"
+             "if (rc == ADM_OK && io[2] == 0) rc = copy_jstring_utf8" "2")))
 
 ;; Relink the Linux wrapped mock-JNI driver against each adm_jni.c host mutant and require its exact exit code (never
 ;; a signal, which `timeout` reports as >= 128, or a 124 timeout); returns 0 when every mutant dies exactly, else 1.
