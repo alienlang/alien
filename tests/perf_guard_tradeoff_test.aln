@@ -811,6 +811,42 @@
   (let ((x (pgt/f64-log-ratio -1.0 -1.0)))
     (chk (not (f64= x x)) "log-ratio of two negative operands returns NaN" fails)))
 
+;; Pin compiler-self-size-metric-p membership: all 5 compiler self-size / pure-.aln tools metrics IN;
+;; size.tools_non_aln.loc (Rule 2a, +0) and all non-compiler / emitted user-program metrics strictly OUT.
+(def- test-compiler-self-size-policy ((pol any) (fails i64)) -> i64 !io
+  (let* ((f1 (chk (and (pgt/compiler-self-size-metric-p "size.src.loc")
+                       (pgt/compiler-self-size-metric-p "size.compiler.text")
+                       (pgt/compiler-self-size-metric-p "size.compiler.bytes")
+                       (pgt/compiler-self-size-metric-p "size.compiler.data")
+                       (pgt/compiler-self-size-metric-p "size.tools.loc"))
+                  "compiler-self-size-metric-p must include compiler self-size + pure-.aln size.tools.loc"
+                  fails))
+         (f2 (chk (and (not (pgt/compiler-self-size-metric-p "size.tools_non_aln.loc"))
+                       (not (pgt/compiler-self-size-metric-p "size.tests_non_aln.loc"))
+                       (not (pgt/compiler-self-size-metric-p "size.examples_non_aln.loc"))
+                       (not (pgt/compiler-self-size-metric-p "size.lib.loc"))
+                       (not (pgt/compiler-self-size-metric-p "size.rt_templates.bytes"))
+                       (not (pgt/compiler-self-size-metric-p "size.hello_o1_x64.bytes"))
+                       (not (pgt/compiler-self-size-metric-p "size.deltablue_o2_a64.bytes"))
+                       (not (pgt/compiler-self-size-metric-p "size.app_crypto_x64.bytes")))
+                  "compiler-self-size-metric-p must exclude size.tools_non_aln.loc and non-compiler/emitted metrics"
+                  f1)))
+    (chk (and (equal (pgt/metric-rule pol "size.tools.loc") "rule5")
+              (equal (pgt/metric-rule pol "size.compiler.data") "rule4")
+              (equal (pgt/metric-rule pol "size.tools_non_aln.loc") "rule2a")
+              (not (pgt/priced-raise-needs-tf-p pol "size.tools.loc" 520280 541308
+                     "compiler-size-policy: pure-.aln tools" nil (make-map)))
+              (pgt/priced-raise-needs-tf-p pol "size.tools.loc" 520280 541308
+                "ordinary raise without marker" nil (make-map))
+              (not (pgt/priced-raise-needs-tf-p pol "size.src.loc" 541894 586377
+                     "compiler-size-policy: Ruling B" nil (make-map)))
+              (pgt/priced-raise-needs-tf-p pol "size.src.loc" 541894 586377
+                "ordinary raise without marker" nil (make-map))
+              (pgt/priced-raise-needs-tf-p pol "size.lib.loc" 100000 110000
+                "compiler-size-policy: disallowed on lib" nil (make-map)))
+         "rule classification and priced-raise-needs-tf-p gating for compiler-size-policy failed"
+         f2)))
+
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
 (def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !try)
   (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json")
@@ -831,7 +867,8 @@
         (test-cap-boundary-and-paydown-json pol pt)
         test-decimal-rounding
         (test-two-bucket-debt-and-confirmation pol)
-        test-invalid-log-ratio))))
+        test-invalid-log-ratio
+        (test-compiler-self-size-policy pol)))))
 
 ;; Entry point for tests/run_pkg_test.aln and --run main invocations.
 (def main () -> str (!io !fs-ro !try)
