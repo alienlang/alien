@@ -2572,12 +2572,14 @@
   (if (null edits) dst
     (let ((e (car edits))) (xa-air-opt-apply-ed-v (cdr edits) (vec-set dst (car e) (cdr e))))))
 
-;; Convert a list of `(b . new-blk)` edits into a `!map` for the `nb > 1024` fallback path.
+;; Convert a list of `(b . new-blk)` edits into a `!map` for the map-merge path (`nb > 1024`, or the Stage-0 VM).
 (def- xa-air-opt-edits-to-map (edits (m !map)) -> !map
   (if (null edits) m
     (let ((e (car edits))) (xa-air-opt-edits-to-map (cdr edits) (put m (car e) (cdr e))))))
 
-;; Apply `(b . new-blk)` edits to `blocks` without HAMT maps (direct `vec-set` for 1-2 edits, 1-pass `!vec` clone for 3+).
+;; Apply `(b . new-blk)` edits to `blocks`: direct `vec-set` for 1-2 edits; for 3+, a 1-pass `!vec` clone updated in
+;; place natively up to 1024 blocks, else one O(B log E) map merge (above 1024 blocks, and always in the Stage-0 VM,
+;; whose `vec-set` copies the whole vector, so per-edit sets would make E edits cost O(E * B) there).
 (def xa-air-opt-apply-edits-list ((blocks vec) edits) -> vec
   (cond
     ((null edits) blocks)
@@ -2585,7 +2587,7 @@
     ((null (cddr edits))
      (let ((e0 (car edits)) (e1 (cadr edits))) (vec-set (vec-set blocks (car e0) (cdr e0)) (car e1) (cdr e1))))
     (t (let ((nb (vec-len blocks)))
-         (if (fx<= nb 1024)
+         (if (and (fx<= nb 1024) (not (xa-stage0-p)))
            (xa-air-opt-apply-ed-v edits (xa-air-opt-vec-clone blocks nb))
            (xa-air-opt-h-merge-blks blocks 0 nb (xa-air-opt-edits-to-map edits (map)) nil))))))
 
