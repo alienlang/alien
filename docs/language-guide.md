@@ -106,7 +106,12 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
 Alien compiles pure S-expression ASTs directly across 10 targets spanning x86-64, AArch64, and WebAssembly (`wasm32`): standalone, static, zero-libc Linux ELF64 executables by default, relocatable ELF64 / Apple Silicon Mach-O 64 / Win64 COFF64 objects (with C-ABI FFI), final `.wasm` / WASI modules, strict W^X in-process JIT code, and kernel-checked Lean 4 proofs ([Multi-Target Guide](multi-target.md)).
 
 - **Pure S-expression ASTs & 1-token defaults**: Surface forms use short 1-token names (`def`, `def-`, `struct`, `data`, `module`, `import`, `with-arena`, `par-let`, `future`, `recv-match`, `bind`, `map`, `match`, `case`) paired with [12 type-directed polymorphic defaults](api-reference.md#1-1-token-type-directed-polymorphic-operations) (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`).
-- **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers. Persistent collections (32-way HAMT maps, 32-way [`pvec`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib) vectors, flat `#(...)` vectors, packed SIMD vectors, zero-copy slices, and immutable [`bytes-*`](api-reference.md#5-byte-scanners--immutable-binary-operations)) replace mutation, while explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
+- **Strictly immutable**: Alien has no mutable variables, no mutable globals, and no heap write barriers.
+  Persistent collections (32-way HAMT maps, 32-way
+  [`pvec`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib) vectors, flat `#(...)` vectors,
+  packed SIMD vectors, zero-copy slices, and immutable
+  [`bytes-*`](api-reference.md#5-byte-scanners--immutable-binary-operations)) replace mutation, while
+  explicit affine uniqueness (`!T`) and compiler-proven FBIP recover in-place speed safely.
 - **Pure by default**: Every `def` and `def-` with no capability annotations is statically pure. Side effects must be declared explicitly and transitively (`!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, `!jit`, `!try`, `!dyn`).
 - **Boolean truthiness**: Only `nil` is false; every other value (`t`, `0`, `""`, empty vectors, maps, etc.) is truthy.
 
@@ -270,7 +275,12 @@ Every reader in the Alien ecosystem implements the exact same lexical and gramma
 
 ### Optional Surface Syntax: Alien-H (`.al` and `.aln`)
 
-Canonical S-expressions (`.aln`) remain Alien's primary syntax. If you prefer curly braces, infix expressions, and Rust/Swift-style blocks while authoring or reviewing code, **Alien-H** (for humans, `.al`) provides an optional, 100% Pure-Alien bidirectional surface syntax ([`lib/surface/`](../lib/surface/), [`tools/xa_surface.aln`](../tools/xa_surface.aln), [design spec](designs/compiler/alien-surface-syntax-design.md)) with zero edits to `src/` and zero extra syscalls or allocations on `.aln` compile paths.
+Canonical S-expressions (`.aln`) remain Alien's primary syntax. If you prefer curly braces, infix
+expressions, and Rust/Swift-style blocks while authoring or reviewing code, **Alien-H** (for humans, `.al`)
+provides an optional, 100% Pure-Alien bidirectional surface syntax ([`lib/surface/`](../lib/surface/),
+[`tools/xa_surface.aln`](../tools/xa_surface.aln),
+[design spec](designs/compiler/alien-surface-syntax-design.md)) with zero edits to `src/` and zero extra
+syscalls or allocations on `.aln` compile paths.
 
 - **Lossless round-trip:** Every `.aln` program converts to `.al` and back with exact AST equivalence (`--verify`).
   - Hyphenated identifiers use backticks in `.al` (for example `` `format-cents` ``, `` `i64-vec` ``).
@@ -309,7 +319,13 @@ Canonical S-expressions (`.aln`) remain Alien's primary syntax. If you prefer cu
   - Convert `.al` -> `.aln` with an `ALMAP1` source map: `build/alien-surface to-aln app.al --out app.aln --sourcemap app.al.map`
   - Validate `.al` syntax or remap compiler diagnostics piped on stdin back to `.al` line/column spans: `build/alien-surface check app.al` and `build/alien --file app.aln --check-only 2>&1 | build/alien-surface map-errors --map app.al.map`
   - Integrated Linux `.al` hook (runs via sibling `build/alien-surface` with source-mapped compile errors; standalone `build/alien-surface` works identically on Linux and macOS): `build/alien --file app.al --run main`, `build/alien --file app.al --bin app`, `build/alien --file app.al --check-only`
-- **Browser / Wasm32 embedding:** The pure [`lib/surface/alien_h.aln`](../lib/surface/alien_h.aln) facade targets `--target wasm32 --caps none`, while [`lib/surface/alien_h_wasm.aln`](../lib/surface/alien_h_wasm.aln) targets `--target wasm32-web` and exports four C-ABI functions (`alien_h_to_aln`, `alien_h_to_aln_with_map`, `alien_h_from_aln`, and `alien_h_map_errors`) verified in [`tests/surface/test_wasm32.aln`](../tests/surface/test_wasm32.aln), powering the live `S-expr (.aln)` / `Alien-H (.al)` syntax toggle in the [Live Browser Playground](https://alienlang.github.io/alien/playground/).
+- **Browser / Wasm32 embedding:** The pure [`lib/surface/alien_h.aln`](../lib/surface/alien_h.aln) facade
+  targets `--target wasm32 --caps none`, while
+  [`lib/surface/alien_h_wasm.aln`](../lib/surface/alien_h_wasm.aln) targets `--target wasm32-web` and
+  exports four C-ABI functions (`alien_h_to_aln`, `alien_h_to_aln_with_map`, `alien_h_from_aln`, and
+  `alien_h_map_errors`) verified in [`tests/surface/test_wasm32.aln`](../tests/surface/test_wasm32.aln),
+  powering the live `S-expr (.aln)` / `Alien-H (.al)` syntax toggle in the
+  [Live Browser Playground](https://alienlang.github.io/alien/playground/).
 
 ---
 
@@ -370,9 +386,36 @@ pub fn summary(m: map) {
   - Maximum nesting depth is **1,709** levels.
   - Concurrent task bodies (`pmap`, `pmap-vec`, `pfold`, `par-let`, `future`) install a task barrier: calling `return-val` inside a task body cannot escape to an outer `catch-return` and raises `return-val outside catch-return` in every mode. See [`catch-return` Barrier in Concurrent Tasks](#catch-return-barrier-in-concurrent-tasks).
 - **`(unwind-protect protected cleanup...)` & `(defer cleanup...)`**: Deterministic lexical LIFO cleanup across normal return, early `return-val` (lexical and cross-function on native targets, `alien-air-eval`, and `alien-eval`), and runtime trap unwinding toward enclosing `unwind-protect`/`defer`, `xa-try`, or `--lib` `export-c :on-error` boundaries without an external C trampoline.
-  - `(unwind-protect protected cleanup1 cleanup2 ...)` evaluates `protected` preserving its exact static type `T` (including multi-value `(values T1 T2 ...)` results across normal exit and `return-val`), executes `cleanup...` unconditionally on every exit, preserves GC roots for all return values across cleanup, and re-raises traps after cleanup completes. If a cleanup handler itself traps, the outer handler is already restored so it unwinds cleanly to the next enclosing handler without double-running or looping.
-  - `(defer cleanup1 cleanup2 ...)` is block-scoped sugar inside any lexical body sequence (`def`, `def-`, `defun`, `defun-local`, `lambda`, `let`, `let*`, `mv-let`, `bind`, `progn`, `with-arena`, `catch-return`, `cond`/`case`/`match`/`recv-match` arms, top-level script sequences, and macros expanding into them): sequential and tail-nested `defer`s lower linearly (`O(N)` captures, closures, and code size) onto a single scope-local defer cell drained in strict LIFO order, running only cleanups whose `(defer ...)` was reached and running all remaining cleanups even if an earlier cleanup traps. Defining a function or macro (`def`, `def-`, `defun`, `defun-local`, `defmacro`) named `defer` or `unwind-protect` is rejected at compile time (local variable bindings named `defer` remain valid).
-  - Requires only `caps(protected) U caps(cleanup...)` (no `!try` capability required; pure and `!ffi` `--lib` functions work under `--caps=none` or `--caps=ffi`). Bare `return-val` escaping a cleanup clause (including from evaluated optional record-pattern defaults) is rejected at compile time, and a runtime catch barrier blocks indirect `return-val` from helpers called by cleanup on all exit paths (normal, `return-val`, and trap), while a local `catch-return` inside cleanup remains usable. In bare native execution (outside any enclosing `catch-return`, `xa-try`, or `xa-jit-sandbox`, including a cleanup handler with no enclosing catch frame), recursive `unwind-protect`/`defer` nesting depth is bounded only by the OS stack; inside an enclosing `catch-return`, `xa-try`, or `xa-jit-sandbox`, active nested scopes share the TC catch-stack and barrier budget (1,709 primary catch-stack entries plus 94 barrier-spill entries, up to 1,803 total records; flat/tail-coalesced `defer`s within one lexical scope consume only 1 entry regardless of count). In `alien-eval`, flat sequential `defer`s within one lexical scope use a single cleanup cell (unbounded count), while recursively nested `unwind-protect`/`defer` scopes share the host interpreter's catch-stack budget (~850 nested levels). Inside `xa-jit-sandbox` / sandboxed execution (`TC[320]` = 1 or 2), normal and `return-val` cleanups run while all traps (resource, capability, and user/runtime errors) unwind directly to `rt_sb_catch` without running cleanups; `--freestanding` rejects `defer`/`unwind-protect` fail-closed.
+  - `(unwind-protect protected cleanup1 cleanup2 ...)` evaluates `protected` preserving its exact static
+    type `T` (including multi-value `(values T1 T2 ...)` results across normal exit and `return-val`),
+    executes `cleanup...` unconditionally on every exit, preserves GC roots for all return values across
+    cleanup, and re-raises traps after cleanup completes. If a cleanup handler itself traps, the outer
+    handler is already restored so it unwinds cleanly to the next enclosing handler without double-running
+    or looping.
+  - `(defer cleanup1 cleanup2 ...)` is block-scoped sugar inside any lexical body sequence (`def`, `def-`,
+    `defun`, `defun-local`, `lambda`, `let`, `let*`, `mv-let`, `bind`, `progn`, `with-arena`,
+    `catch-return`, `cond`/`case`/`match`/`recv-match` arms, top-level script sequences, and macros
+    expanding into them): sequential and tail-nested `defer`s lower linearly (`O(N)` captures, closures, and
+    code size) onto a single scope-local defer cell drained in strict LIFO order, running only cleanups
+    whose `(defer ...)` was reached and running all remaining cleanups even if an earlier cleanup traps.
+    Defining a function or macro (`def`, `def-`, `defun`, `defun-local`, `defmacro`) named `defer` or
+    `unwind-protect` is rejected at compile time (local variable bindings named `defer` remain valid).
+  - Requires only `caps(protected) U caps(cleanup...)` (no `!try` capability required; pure and `!ffi`
+    `--lib` functions work under `--caps=none` or `--caps=ffi`). Bare `return-val` escaping a cleanup clause
+    (including from evaluated optional record-pattern defaults) is rejected at compile time, and a runtime
+    catch barrier blocks indirect `return-val` from helpers called by cleanup on all exit paths (normal,
+    `return-val`, and trap), while a local `catch-return` inside cleanup remains usable. In bare native
+    execution (outside any enclosing `catch-return`, `xa-try`, or `xa-jit-sandbox`, including a cleanup
+    handler with no enclosing catch frame), recursive `unwind-protect`/`defer` nesting depth is bounded only
+    by the OS stack; inside an enclosing `catch-return`, `xa-try`, or `xa-jit-sandbox`, active nested scopes
+    share the TC catch-stack and barrier budget (1,709 primary catch-stack entries plus 94 barrier-spill
+    entries, up to 1,803 total records; flat/tail-coalesced `defer`s within one lexical scope consume only 1
+    entry regardless of count). In `alien-eval`, flat sequential `defer`s within one lexical scope use a
+    single cleanup cell (unbounded count), while recursively nested `unwind-protect`/`defer` scopes share
+    the host interpreter's catch-stack budget (~850 nested levels). Inside `xa-jit-sandbox` / sandboxed
+    execution (`TC[320]` = 1 or 2), normal and `return-val` cleanups run while all traps (resource,
+    capability, and user/runtime errors) unwind directly to `rt_sb_catch` without running cleanups;
+    `--freestanding` rejects `defer`/`unwind-protect` fail-closed.
   - Zero overhead (`+0 B`) on standard standalone, library, and `--acr` builds that do not use `defer` or `unwind-protect` (`rt_b_unwind_protect` and `rt_b_defer_*` shake out completely when unreferenced).
 
 ### Static Binding & Well-Formedness Checks
@@ -469,7 +512,11 @@ pub fn total(xs: list<int>) -> int { apply(`+`, xs) }
 - **`int` vs `i64` compatibility**:
   - `int` is the arbitrary-precision exact integer and `i64` (alias `fixnum`) is the signed 61-bit tagged fixnum; widening `i64 -> int` is free (`int` accepts all fixnums plus BigInts; write `i64`/`fixnum` where the 61-bit bound is required).
   - Integer literals outside signed 64-bit `[-9223372036854775808, 9223372036854775807]` infer only `int` (dispatching to `(impl (... int) ...)` and rejecting `i64`). Narrowing `int -> i64` requires [`fixnump`](api-reference.md#predicates--equality) (`(if (fixnump x) (fx+ x 1) 0)`).
-- **`fixnump` narrows `int` and `num` to `i64`**: `(fixnump x)` is `t` exactly when `x` is an exact integer inside `-1152921504606846976 .. 1152921504606846975`, and `nil` for a wider BigInt, an `f64` and every non-number. In the true branch of a `fixnump` test the compiler, `alien-eval`, `alien-verify` and `alien-lean` all narrow an `int` or `num` value to `i64`, which is what makes the `fx` operators available on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing.
+- **`fixnump` narrows `int` and `num` to `i64`**: `(fixnump x)` is `t` exactly when `x` is an exact integer
+  inside `-1152921504606846976 .. 1152921504606846975`, and `nil` for a wider BigInt, an `f64` and every
+  non-number. In the true branch of a `fixnump` test the compiler, `alien-eval`, `alien-verify` and
+  `alien-lean` all narrow an `int` or `num` value to `i64`, which is what makes the `fx` operators available
+  on it. The false branch, an unrelated boolean guard and a shadowed `fixnump` narrow nothing.
 - **Shadowing `num` and `number`**:
   - Both are builtin type names, and an explicit user declaration may shadow either cleanly: `(type Num i64)`, `(struct Num ...)`, `(data Num ...)` and `(trait (Num a) ...)` all take the name, and from that point the annotation `num` means the declaration.
   - Neither name may be a trait or generic type PARAMETER, where it would silently capture the builtin: `(trait (Ord num) ...)`, `(def (pick (num Ord)) ...)` and `(impl ((num Show)) ...)` are rejected. A declaration inside a `(module ...)` takes the module-qualified identity as usual.
@@ -967,7 +1014,12 @@ pub fn ack() -> 'ok { 'ok }
 - **Subtyping**: `'get <: (or 'get 'post) <: sym`. A singleton widens into any union that lists it and into `sym`; `sym` never narrows back to a singleton, and a union never narrows to one of its members without a test.
 - **Mixed unions**: members may be mixed, as in `(or 'ok str)`, and all the [closed union](#closed-unions-or) rules (flow-sensitive narrowing, nullable `nil` members, per-position variance) apply unchanged.
 - **Only plain symbols**: `'nil` and `'t` are rejected, because `nil` and `bool` already name those values, and so are `'(a b)`, `'"s"` and `'3`.
-- **Exhaustive `case`**: `case` clause keys are unevaluated datums, so a singleton union is dispatched with **bare symbol keys**, `((get) t)` and the multi-key `((get post) t)`, never the quoted `(('get) t)`, which would compare against the two-element list `(quote get)` and match nothing. A quoted key on a singleton-union scrutinee is rejected with a diagnostic naming the bare spelling. When a `case` scrutinee's static type is a singleton or a union of nothing but singletons, the arms are checked against the union:
+- **Exhaustive `case`**: `case` clause keys are unevaluated datums, so a singleton union is dispatched with
+  **bare symbol keys**, `((get) t)` and the multi-key `((get post) t)`, never the quoted `(('get) t)`, which
+  would compare against the two-element list `(quote get)` and match nothing. A quoted key on a
+  singleton-union scrutinee is rejected with a diagnostic naming the bare spelling. When a `case`
+  scrutinee's static type is a singleton or a union of nothing but singletons, the arms are checked against
+  the union:
   - a key that is not a member is rejected as unreachable, so the typo `((geet) 1)` fails instead of silently never matching;
   - a key repeated across arms (or inside one arm's key list) is rejected as a duplicate;
   - with no `t` or `else` arm, the keys must cover every member, and a missing member is rejected.
@@ -1376,7 +1428,11 @@ pub fn `cell-count`(cs: `f64-vec`<4>) -> i64 { len(cs) }
   - `def-` loop helpers import `i >= 0`, exact-length, and equal-length facts when every call proves them (see [Internals](internals.md)); nullable `(? (f64-vec N))`, rebound names, and unproven indices keep checks, preserving exact `-O1`/`-O2`/GC64K/AArch64 parity.
 - **Unindexed forms stay valid**: Bare `vec`, `(vec T)`, and the packed vector names keep their gradual meanings; only a literal natural number in the length position turns an annotation into a length-indexed one.
 - **Literal or polymorphic lengths**: The length position accepts a literal natural number or a length parameter declared in a generic header (see [Polymorphic Lengths](#polymorphic-length-parameters-f64-vec-n) below). A symbolic name that no header declares is rejected (`undeclared length parameter n`).
-- **Verification**: `alien-verify` reads a parameter length index as an implicit `requires` and a `def` return length index as an implicit `ensures`, so `(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))` discharges its bound with no handwritten contract. Float lanes carry no modelled length, so `(f64-vec N)` and `(f32-vec N)` fail closed under `alien-verify` (`Unmodelled float-lane length index`) even though the compiler accepts them; see [Verification & Security](verification-and-security.md#model-fidelity-policy).
+- **Verification**: `alien-verify` reads a parameter length index as an implicit `requires` and a `def`
+  return length index as an implicit `ensures`, so `(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))`
+  discharges its bound with no handwritten contract. Float lanes carry no modelled length, so `(f64-vec N)`
+  and `(f32-vec N)` fail closed under `alien-verify` (`Unmodelled float-lane length index`) even though the
+  compiler accepts them; see [Verification & Security](verification-and-security.md#model-fidelity-policy).
 - **Nesting**: Length indexes compose, so `(vec (vec i64 2) 3)` is a 3-element vector of 2-element vectors.
 
 ### Polymorphic Length Parameters (`(f64-vec N)`)
@@ -1425,7 +1481,11 @@ A length slot in any of the six vector families can use a sum, a difference, or 
 
 The compiler canonicalizes the expression and solves all indexed arguments together, independently of their order. Only indexed arguments can establish a caller-side length; an expected return type cannot supply a missing length, so a gradual or unindexed argument leaves an otherwise unbound result length unindexed.
 
-Every variable used in a compound length needs a guaranteed-present anchor, typically a parameter whose length is just that variable. A required direct record field can also supply an atomic anchor. A sole parameter of length `(+ C (* K N))` can anchor `N` when `K` is positive; the entry guard checks that the length determines an exact, non-negative quotient. The entry guard checks non-negativity even if the difference occurs only in the return type. Record field length slots themselves remain atomic.
+Every variable used in a compound length needs a guaranteed-present anchor, typically a parameter whose
+length is just that variable. A required direct record field can also supply an atomic anchor.
+A sole parameter of length `(+ C (* K N))` can anchor `N` when `K` is positive; the entry guard checks that
+the length determines an exact, non-negative quotient. The entry guard checks non-negativity even if the
+difference occurs only in the return type. Record field length slots themselves remain atomic.
 
 `vec-append`, `vec-push`, `vec-sub`, `vec-take`, `vec-drop`, and `vec-tail` return fresh vectors of the input family. The checker preserves a result length only when the inputs and slice bounds justify it. See [the vector API](api-reference.md#family-preserving-vector-operations) for runtime behavior and [`examples/linear_vecn_par_demo.aln`](../examples/linear_vecn_par_demo.aln) for a runnable, formally verified showcase.
 
@@ -1703,7 +1763,12 @@ Each impl binds them positionally after its type targets: `(impl (Store Mem) ...
   (put cfg ':host h))
 ```
 
-- **Required, optional, and open fields**: `(:k T)` requires key `:k` with value type `T`. `(:k :opt T)` allows `:k` to be absent or present with value `T` (distinct from `(:k (? T))`, which requires `:k` to be present with `T` or `nil`). Records are closed (exact key set) by default; trailing `&open` admits extra keys, and `&open r` binds a header row variable with lacks checks so `with-host` returns the caller's exact record shape. Field order is irrelevant; duplicate keys and nesting deeper than 16 levels are rejected.
+- **Required, optional, and open fields**: `(:k T)` requires key `:k` with value type `T`. `(:k :opt T)`
+  allows `:k` to be absent or present with value `T` (distinct from `(:k (? T))`, which requires `:k` to be
+  present with `T` or `nil`). Records are closed (exact key set) by default; trailing `&open` admits extra
+  keys, and `&open r` binds a header row variable with lacks checks so `with-host` returns the caller's
+  exact record shape. Field order is irrelevant; duplicate keys and nesting deeper than 16 levels are
+  rejected.
 - **Literal vs declared records**: A non-empty `(map ':k1 v1 ...)` literal with all-distinct quoted keyword keys infers a growable closed literal record (`put` extends or replaces keys functionally; `del` removes keys functionally). A record type from an annotation is rigid: unknown-key `get`/`put`, wrong value types, and deleting a required key are static errors. `(has r ':k)` narrows an optional field to required in the true branch (dropped on `setq` or unique consumption).
 - **Gradual boundaries and runtime guards**:
   - Untyped values (`any`, bare `map`) cast into a record only at guarded boundaries (function/lambda params/returns, struct/ADT fields), never at unguarded `let`/`let*`/`bind`/`match`/`setq`, inside containers, into `&open r`, or when any field claims an effect.
@@ -1714,7 +1779,11 @@ Each impl binds them positionally after its type targets: `(impl (Store Mem) ...
 
 `alien-render` maps Alien's extended type system across all 11 targets (Alien-H, Python, JS, TypeScript, Rust, Go, Erlang, C++20, Swift, Kotlin, and `compact`).
 
-Covered constructs include closed unions, singleton symbol types and their exhaustive `case`, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, length-indexed vectors (literal and length-variable), refinement types and refined `struct`/`data` fields, the exact numeric types `int` and `num`, the `trait` extensions (`:super` supertraits, default methods, parameterized impls), multi-parameter `trait` / `:where` / associated types, and structural `record` / `!record` types:
+Covered constructs include closed unions, singleton symbol types and their exhaustive `case`, typed actor
+handles, typed `&rest` parameters, effect-parameterized declarations, length-indexed vectors (literal and
+length-variable), refinement types and refined `struct`/`data` fields, the exact numeric types `int` and
+`num`, the `trait` extensions (`:super` supertraits, default methods, parameterized impls), multi-parameter
+`trait` / `:where` / associated types, and structural `record` / `!record` types:
 
 - **`(or T1 T2)`:**
   - **Python:** `T1 | T2`
@@ -2232,7 +2301,11 @@ enum bounds { range(lo: nonneg, hi: nonneg), empty() }
 
   </details>
 
-  In `alien --verify`, a refined `data` field lowers to a Lean subtype so `match` binders automatically carry its predicate and every typed constructor call must prove its argument. Both verifiers still fail closed on unextracted or untyped paths that could forge an invariant-carrying record (top-level expressions, effectful or untyped functions invoking proof-carrying constructors, or raw `vec-set`/`put`; see [Verification & Security](verification-and-security.md#1-contracts--inline-refinements)).
+  In `alien --verify`, a refined `data` field lowers to a Lean subtype so `match` binders automatically
+  carry its predicate and every typed constructor call must prove its argument. Both verifiers still fail
+  closed on unextracted or untyped paths that could forge an invariant-carrying record (top-level
+  expressions, effectful or untyped functions invoking proof-carrying constructors, or raw `vec-set`/`put`;
+  see [Verification & Security](verification-and-security.md#1-contracts--inline-refinements)).
 
 Under `--check-contracts`, `(make-endpoint "" 80)`, `(make-endpoint "ok" 0)` and
 `(endpoint-with-port ep 70000)` all trap with `Contract violation: requires in <helper>` at `-O1`, `-O2`, GC64K
@@ -2408,7 +2481,12 @@ A `match` is **typed** when a top-level arm (or a top-level `or` alternative) is
 - **Reachability**: an arm whose values are all matched by earlier unguarded arms is an error; a guarded arm covers nothing.
 - **Admissibility**:
   - **Inexact patterns:** A type pattern is rejected when another remaining union member passes the same runtime test and the target type is inexact (`(: v (vec i64))` after `Pt`; `(: m (map str i64))` after `Cfg`). Parameterized nominals, element-typed containers, signature-typed functions, refined aliases, row-variable records, and effect-claiming types are inexact and never admissible against `any` (checked at every nested position, including `(: _ T)`).
-  - **Struct & variant arms against vectors/`any`:** Refused against plain, tuple, or heterogeneous vectors whose slot 0 could forge the tag header (unless the nominal is exact and remaining slots fit the fields; unboxed all-`i64`/`f64` 1..6-field structs cannot be forged by plain vectors), against type parameters or length-indexed vectors, and against `any` when casting is disallowed (refined newtypes, effect claims, or binding declared fields of a boxed struct or variant under `--strict-types`; unboxed all-`i64`/`f64` structs stay admitted because no value forges their raw header).
+  - **Struct & variant arms against vectors/`any`:** Refused against plain, tuple, or heterogeneous vectors
+    whose slot 0 could forge the tag header (unless the nominal is exact and remaining slots fit the fields;
+    unboxed all-`i64`/`f64` 1..6-field structs cannot be forged by plain vectors), against type parameters
+    or length-indexed vectors, and against `any` when casting is disallowed (refined newtypes, effect
+    claims, or binding declared fields of a boxed struct or variant under `--strict-types`; unboxed
+    all-`i64`/`f64` structs stay admitted because no value forges their raw header).
   - **Nested checks:** Exact nominal and record type patterns apply the same rule field-by-field (undeclared keys of open records may hold anything); nested variant/struct patterns inside record/type/list/vector patterns check their field types, and under `--strict-types` an untyped `match` over a non-ADT binds variant fields to fresh opaque types.
 - **Record rules**:
   - A closed pattern that omits a required key, or lists a key a closed record lacks, can never match it; `(:k :opt nil)` covers a key an open record does not declare only when the record is closed; a single rigid record scrutinee reports `record pattern key <k> is not a key of <R>` and `key <k> is required in <R>; drop :opt`; a default must have the field's type.
@@ -2430,7 +2508,11 @@ Four compiler builtins bind optional values without `(import macros)`:
 (when-match (cons a _) e body ...)                  ; else nil
 ```
 
-`if-some` tests for non-`nil` (Alien's one false value, so this is the truthiness test of `lib/macros.aln` `if-let`, which is unchanged), narrows each binder to the non-`nil` part of its type, accepts typed binders `((x T) e)` checked at every placement, and keeps a single `else`. `if-match` is `(match e (pat then) (_ else))` with the binders scoped over `then` only and no reachability error on the fallback arm. The four names are reserved: they cannot be redefined as macros and are bad heads for `->>`.
+`if-some` tests for non-`nil` (Alien's one false value, so this is the truthiness test of `lib/macros.aln`
+`if-let`, which is unchanged), narrows each binder to the non-`nil` part of its type, accepts typed binders
+`((x T) e)` checked at every placement, and keeps a single `else`. `if-match` is
+`(match e (pat then) (_ else))` with the binders scoped over `then` only and no reachability error on the
+fallback arm. The four names are reserved: they cannot be redefined as macros and are bad heads for `->>`.
 
 ### Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields
 
@@ -2632,7 +2714,12 @@ The qualifier is static and erased before lowering: it costs nothing at run time
 - **Pure `par-let` borrows**:
   - Top-level pure `par-let` branches may read outer `!T` owners and `&T` parameters in borrow positions (concurrent sibling reads, re-lending to `&T` helpers, dynamically nested `par-let` inside `&T` callees) while keeping `!T` owned for post-join FBIP updates (see [`examples/linear_vecn_par_demo.aln`](../examples/linear_vecn_par_demo.aln)).
   - Returning, consuming/updating/storing, assigning, or capturing an outer `!T`/`&T` in a nested `lambda`/`future`/`spawn`/`pmap-vec`/`pfold`/lexically nested `par-let` fails statically; identical semantics hold under `--acr` (see [ACR structured parallelism](acr.md#structured-parallelism-on-green-actors)).
-- **Tools**: `alien-eval`, `alien-verify`, and `alien-lean` treat `(&T)` as its base type `T` (exact for value semantics); `alien-render` keeps `&` spellings verbatim in `alien-h` and `compact` (matching `alien-fmt`) and projects `&T` into idiomatic read-only views across the other 9 human targets (Python `Sequence[T]`/`Mapping[K, V]`, TypeScript `readonly T[]`/`ReadonlyMap<K, V>`/`Readonly<...>`, Rust `&[T]`/`&HashMap<K, V>`/`&T` with call-site `&arg` and bare re-lending, C++20 `const T&`, Go/Erlang `&borrow` comments, Swift/Kotlin base types).
+- **Tools**: `alien-eval`, `alien-verify`, and `alien-lean` treat `(&T)` as its base type `T` (exact for
+  value semantics); `alien-render` keeps `&` spellings verbatim in `alien-h` and `compact` (matching
+  `alien-fmt`) and projects `&T` into idiomatic read-only views across the other 9 human targets (Python
+  `Sequence[T]`/`Mapping[K, V]`, TypeScript `readonly T[]`/`ReadonlyMap<K, V>`/`Readonly<...>`, Rust
+  `&[T]`/`&HashMap<K, V>`/`&T` with call-site `&arg` and bare re-lending, C++20 `const T&`, Go/Erlang
+  `&borrow` comments, Swift/Kotlin base types).
 
 ### Scoped Pure Bump Arenas (`with-arena`)
 
@@ -2647,8 +2734,45 @@ The qualifier is static and erased before lowering: it costs nothing at run time
 
 Runtime guarantees:
 - **64-deep bump stack per thread and per task**: Arenas may nest up to 64 levels deep; the 65th raises `with-arena nesting depth exceeded`. Every concurrent task body starts with a fresh 64-level budget (see [Fresh `with-arena` Budget per Task](#fresh-with-arena-budget-per-task)).
-- **Cheney evacuation**: On normal single-value exit, only the live return value graph is evacuated out of the arena; all temporary allocations inside `with-arena` are reclaimed in O(1) without a GC cycle whenever the compacted result fits in the active nursery. For an ungrown scope, `rt_w1s_arena_evac_nur` uses available free nursery scratch `[cur_hp, min(hl, nursery-end))` (capped at `max(64 KiB, min(1 MiB, arena_bytes/8))` when `arena_bytes > 128 KiB` so large mostly-live returns promote directly to old-gen instead of double-copying, with a full-`avail` nursery-compaction rescue retry if initial old-gen mapping would fail under tight memory limits); for a grown scope (`had_grow != 0`), scratch is capped at `min(1 MiB, arena_bytes/8)` and strictly below the shrink-GC threshold, with reservation-tail extension via `rt_w1s_arena_grow_at` available only at outermost exit (`new_depth == 0`) and lowered back on shrink without calling `madvise`. When that disjoint scratch holds the live return graph, no weak-future entries need forwarding, and no HAMT map (`hdr == 6312`) appears in the live return graph, evacuation compacts the return graph directly in the nursery with zero old-gen promotion and zero remembered-set writes; if live bytes exceed that budget (`ok == 0`) or a HAMT map is reached (root hit or `< 4 KiB` unwound child prefix `ok == 2`, or `>= 4 KiB` unwound child prefix `ok == 3` with full `rt_w1s_evac_unfwd_bfs` header rollback), exit falls back to single-copy old-gen evacuation (`rt_w1s_arena_evac_val`) with two partitioned per-thread exponential-backoff + 55-bit full-period LCG-jitter cooldown slots (`TC+73816` for non-map frames and `TC+73824` for map-allocating frames with `arena-stack[d].flags` bit 2 set: child-map `ok == 3` escalates `4, 16` into `32..47`; high-live `ok == 0` primes 1 exit with `0` skips then escalates `4, 16` into `32..47`; when `sk == 0`, `ok == 1` or cheap fallback clears `sk`/`lvl` of only the selected slot while preserving LCG state so interleaved map-free frames never reset `TC+73824`, temporary-map frames clear `TC+73824` once probed at `sk == 0`, and repeating periodic batches cannot phase-lock; bypassed in sandbox mode 2 and cleared to `0` on ACR actor retirement and parked TC detach) and an optional fail-open Path-B minor GC when nursery occupancy is high. Multi-value `(with-arena (values ...))` scopes use frameless `rt_arena_exit_mv`: small scopes (`<= 4 KiB`, or `<= 8 KiB` on Wasm32) and scopes under active MV cooldown take an immediate dirty no-rewind exit (with a depth-0 `rt_w1s_nursery_shrink` tail-call only if the nursery grew), while larger scopes tail-call `rt_w1s_arena_exit_mv_slow` (verifying caller FP `ent+24 == [fp+0]` across x86-64, AArch64, and Wasm32) to rewind immediately on immediate/pre-arena results or run nursery-only multi-root evacuation (`rt_w1s_arena_evac_nur_mv`) capped at `min(avail, 1 MiB, arena_bytes/4)`, falling back directly to dirty no-rewind exit without old-gen promotion or GC and backing off via dedicated MV cooldown slots `TC+73920` / `TC+73928` (`16 -> 64 -> 96..111` skips, actor-tagged on ACR).
-- **Region growth**: On the main thread, a scope that outgrows the 32 MiB nursery keeps bump-allocating into a demand-paged reservation of up to 8x the nursery (256 MiB, falling back to 4x / 128 MiB under tighter `RLIMIT_AS`/`RLIMIT_DATA`) instead of copying its live temporaries in a minor GC, using proportional tail steps (starting at 256 KiB and doubling up to the nursery size) for small overflows so the O(1) exit reset still applies without faulting unused tail pages. Past that budget, inside `xa-jit-sandbox`, on actors and pool workers, or under `RLIMIT_AS`/`RLIMIT_DATA` limits too tight for the reservation, the normal GC runs; the outermost scope's exit (or the next GC) shrinks the nursery back and may run a strictly fail-open Path-B minor GC when nursery occupancy is high.
+- **Cheney evacuation**: On normal single-value exit, only the live return value graph is evacuated out of
+  the arena; all temporary allocations inside `with-arena` are reclaimed in O(1) without a GC cycle whenever
+  the compacted result fits in the active nursery. For an ungrown scope, `rt_w1s_arena_evac_nur` uses
+  available free nursery scratch `[cur_hp, min(hl, nursery-end))` (capped at
+  `max(64 KiB, min(1 MiB, arena_bytes/8))` when `arena_bytes > 128 KiB` so large mostly-live returns promote
+  directly to old-gen instead of double-copying, with a full-`avail` nursery-compaction rescue retry if
+  initial old-gen mapping would fail under tight memory limits); for a grown scope (`had_grow != 0`),
+  scratch is capped at `min(1 MiB, arena_bytes/8)` and strictly below the shrink-GC threshold, with
+  reservation-tail extension via `rt_w1s_arena_grow_at` available only at outermost exit (`new_depth == 0`)
+  and lowered back on shrink without calling `madvise`. When that disjoint scratch holds the live return
+  graph, no weak-future entries need forwarding, and no HAMT map (`hdr == 6312`) appears in the live return
+  graph, evacuation compacts the return graph directly in the nursery with zero old-gen promotion and zero
+  remembered-set writes; if live bytes exceed that budget (`ok == 0`) or a HAMT map is reached (root hit or
+  `< 4 KiB` unwound child prefix `ok == 2`, or `>= 4 KiB` unwound child prefix `ok == 3` with full
+  `rt_w1s_evac_unfwd_bfs` header rollback), exit falls back to single-copy old-gen evacuation
+  (`rt_w1s_arena_evac_val`) with two partitioned per-thread exponential-backoff + 55-bit full-period
+  LCG-jitter cooldown slots (`TC+73816` for non-map frames and `TC+73824` for map-allocating frames with
+  `arena-stack[d].flags` bit 2 set: child-map `ok == 3` escalates `4, 16` into `32..47`; high-live `ok == 0`
+  primes 1 exit with `0` skips then escalates `4, 16` into `32..47`; when `sk == 0`, `ok == 1` or cheap
+  fallback clears `sk`/`lvl` of only the selected slot while preserving LCG state so interleaved map-free
+  frames never reset `TC+73824`, temporary-map frames clear `TC+73824` once probed at `sk == 0`, and
+  repeating periodic batches cannot phase-lock; bypassed in sandbox mode 2 and cleared to `0` on ACR actor
+  retirement and parked TC detach) and an optional fail-open Path-B minor GC when nursery occupancy is high.
+  Multi-value `(with-arena (values ...))` scopes use frameless `rt_arena_exit_mv`: small scopes (`<= 4 KiB`,
+  or `<= 8 KiB` on Wasm32) and scopes under active MV cooldown take an immediate dirty no-rewind exit (with
+  a depth-0 `rt_w1s_nursery_shrink` tail-call only if the nursery grew), while larger scopes tail-call
+  `rt_w1s_arena_exit_mv_slow` (verifying caller FP `ent+24 == [fp+0]` across x86-64, AArch64, and Wasm32) to
+  rewind immediately on immediate/pre-arena results or run nursery-only multi-root evacuation
+  (`rt_w1s_arena_evac_nur_mv`) capped at `min(avail, 1 MiB, arena_bytes/4)`, falling back directly to dirty
+  no-rewind exit without old-gen promotion or GC and backing off via dedicated MV cooldown slots `TC+73920`
+  / `TC+73928` (`16 -> 64 -> 96..111` skips, actor-tagged on ACR).
+- **Region growth**: On the main thread, a scope that outgrows the 32 MiB nursery keeps bump-allocating into
+  a demand-paged reservation of up to 8x the nursery (256 MiB, falling back to 4x / 128 MiB under tighter
+  `RLIMIT_AS`/`RLIMIT_DATA`) instead of copying its live temporaries in a minor GC, using proportional tail
+  steps (starting at 256 KiB and doubling up to the nursery size) for small overflows so the O(1) exit reset
+  still applies without faulting unused tail pages. Past that budget, inside `xa-jit-sandbox`, on actors and
+  pool workers, or under `RLIMIT_AS`/`RLIMIT_DATA` limits too tight for the reservation, the normal GC runs;
+  the outermost scope's exit (or the next GC) shrinks the nursery back and may run a strictly fail-open
+  Path-B minor GC when nursery occupancy is high.
 - **Permanent symbol interning**: Symbols interned inside an arena remain safely allocated in permanent symbol storage.
 - **Safety guards**: Protected by a dirty-write guard, unwind-safe on `catch-return` / errors, and fully accounted against the cumulative `max_bytes` limit (nursery + oldgen + `with-arena`) inside `xa-jit-sandbox`.
 
@@ -2777,7 +2901,12 @@ pub fn main() !io { print(fib(30, 0, 1)) }
 
 </details>
 
-Capabilities are checked both statically (within modules and across `.xao2` via `CAP_EXPORT`/`CAP_CHECKED`/`EFF_ESCAPE`/`PURE_IND_CALL`, plus pure-worker gates on `pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) and at runtime via the capability bitmask in the thread context (`TC+496`), integrated with module-level `--caps none|all|<comma-list>`. For full security semantics, W^X/seccomp sandboxing, and Lean 4 proofs of capability isolation, see [Verification & Security](verification-and-security.md).
+Capabilities are checked both statically (within modules and across `.xao2` via
+`CAP_EXPORT`/`CAP_CHECKED`/`EFF_ESCAPE`/`PURE_IND_CALL`, plus pure-worker gates on
+`pmap`/`pmap-vec`/`pfold`/`par-let`/`future`) and at runtime via the capability bitmask in the thread
+context (`TC+496`), integrated with module-level `--caps none|all|<comma-list>`. For full security
+semantics, W^X/seccomp sandboxing, and Lean 4 proofs of capability isolation, see
+[Verification & Security](verification-and-security.md).
 
 ### C-ABI Foreign Interop (`export-c`, `extern-c`, `!ffi`)
 
@@ -3114,7 +3243,13 @@ When compiling with `--acr --lib-dir lib`, import `(import acr_supervisor)` (or 
 - **`(link pid)` / `(unlink pid)`**: Establish or remove a bidirectional link; an abnormal exit propagates to linked peers unless they trap exits.
 - **`(trap-exit flag)`**: Enables (`t`) or disables (`nil`) exit trapping on the current actor, delivering exit signals as `(exit from-pid reason)` mailbox messages instead of terminating the actor.
 - **`(exit-actor pid reason)`**: Sends an exit signal (including untrappable `'kill`) to `pid`. Untrappable `'kill` bypasses the mailbox and terminates immediately; non-`'kill` signals to a `trap-exit` actor obey `ALIEN_ACR_MAX_MBOX` (raising `mailbox capacity exceeded` at cap), whereas runtime-generated linked `exit` and local/remote monitor `down`/`:down` notices are cap-exempt.
-- **`(start-supervisor strategy child-specs max-restarts)`** and **`(start-supervisor-opts strategy child-specs max-restarts max-seconds)`**: Starts a supervisor actor managing `(list id fn args)` child specs under `'one-for-one`, `'one-for-all`, or `'rest-for-one` restart strategies with a sliding restart-intensity window (`max-restarts` within `max-seconds`; `start-supervisor` defaults to 60 seconds). See [Concurrency Guide: Links, Trapping Exits & Supervision Trees](concurrency-guide.md#5-links-trapping-exits--supervision-trees) for protocol messages and full examples.
+- **`(start-supervisor strategy child-specs max-restarts)`** and
+  **`(start-supervisor-opts strategy child-specs max-restarts max-seconds)`**: Starts a supervisor actor
+  managing `(list id fn args)` child specs under `'one-for-one`, `'one-for-all`, or `'rest-for-one` restart
+  strategies with a sliding restart-intensity window (`max-restarts` within `max-seconds`;
+  `start-supervisor` defaults to 60 seconds). See
+  [Concurrency Guide: Links, Trapping Exits & Supervision Trees](concurrency-guide.md#5-links-trapping-exits--supervision-trees)
+  for protocol messages and full examples.
 
 ### Non-Blocking Socket & File I/O under ACR
 
@@ -3150,19 +3285,52 @@ This holds across x86-64/AArch64 (AOT and JIT), `alien-eval`, and `alien-air-eva
 
 These guidelines reflect the conventions enforced across Alien's standard library, native tools, and scripts.
 
-- **Hot-Kernel Optimization Annotation (`;; @opt-hot`):** Place `;; @opt-hot` above a top-level `def`, `def-`, `defun`, or `defun-local` (or inside the direct body of a single-level `(module <m> ...)`) to target that function automatically under `-O2 --opt-notes` and `--fail-on-opt-fallback` (`0 B` binary overhead; ignored in ordinary builds). The scanner skips blank lines and intervening `;` comments to bind the next definition (keeping the marker adjacent is recommended style); nested `(module ...)`/`(impl ...)` targets or a dangling `;; @opt-hot` fail closed with exit code `1` (see [`docs/cli-and-tooling.md`](cli-and-tooling.md) and [`docs/designs/compiler/alien-opt-notes-design.md`](designs/compiler/alien-opt-notes-design.md)).
+- **Hot-Kernel Optimization Annotation (`;; @opt-hot`):** Place `;; @opt-hot` above a top-level `def`,
+  `def-`, `defun`, or `defun-local` (or inside the direct body of a single-level `(module <m> ...)`) to
+  target that function automatically under `-O2 --opt-notes` and `--fail-on-opt-fallback` (`0 B` binary
+  overhead; ignored in ordinary builds). The scanner skips blank lines and intervening `;` comments to bind
+  the next definition (keeping the marker adjacent is recommended style); nested `(module ...)`/`(impl ...)`
+  targets or a dangling `;; @opt-hot` fail closed with exit code `1` (see
+  [`docs/cli-and-tooling.md`](cli-and-tooling.md) and
+  [`docs/designs/compiler/alien-opt-notes-design.md`](designs/compiler/alien-opt-notes-design.md)).
 
-- **Functional Core, Imperative Shell (Minimize Impure Code)**: Keep parsing, domain logic, transformations, formatting, and validation pure (no capability tags). Pure functions are `--caps none` testable, eligible for `-O2` CSE/DCE, parallelizable via [`par-let`](api-reference.md#zero-capability-pure-concurrency)/[`pmap-vec`](api-reference.md#zero-capability-pure-concurrency)/[`pfold`](api-reference.md#zero-capability-pure-concurrency), and directly extractable to Lean 4. Push `!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, and `!try` to thin outer entrypoints and adapters, and prefer `!fs-ro` over `!fs` for read-only filesystem helpers.
+- **Functional Core, Imperative Shell (Minimize Impure Code)**: Keep parsing, domain logic, transformations,
+  formatting, and validation pure (no capability tags). Pure functions are `--caps none` testable, eligible
+  for `-O2` CSE/DCE, parallelizable via
+  [`par-let`](api-reference.md#zero-capability-pure-concurrency)/[`pmap-vec`](api-reference.md#zero-capability-pure-concurrency)/[`pfold`](api-reference.md#zero-capability-pure-concurrency),
+  and directly extractable to Lean 4. Push `!io`, `!fs-ro`, `!fs`, `!net`, `!exec`, `!actors`, and `!try` to
+  thin outer entrypoints and adapters, and prefer `!fs-ro` over `!fs` for read-only filesystem helpers.
 - **Use Gradual Static Typing & Parameterized Containers**:
   - Annotate function parameters, return types (`-> T`), `struct` and `data` fields, and typed collections (`(vec T)`, `(list T)`, `(pvec T)`, `(map K V)`, `(fn (A ...) R)`), along with `(type ...)` aliases and [`newtype`](#nominal-newtype), to catch mismatches at compile time and unlock unboxed native storage (`RAW_I64_STRUCT`, `RAW_F64_STRUCT`, unboxed `f64`).
   - Note that `src/xa_*.aln` compiler modules must remain Stage-0 compliant, whereas [`tools/`](../tools/), [`lib/`](../lib/), [`tools/scripts/`](../tools/scripts/), [`examples/`](../examples/), and user code should adopt full gradual typing. Reserve [`--no-typecheck`](cli-and-tooling.md#--no-typecheck-reference--compatibility) only for rapid scratch iteration.
 - **Mark Internal Helpers `def-` & Use Canonical 1-Token Defaults**:
   - Mark module-private helpers `def-` rather than `def`: this unlocks closed-world guard elision and unboxed `f64` and `u64` internal calling conventions with no boxed entry wrapper (a public `def` keeps one for external callers), `-O2` inter-procedural bounds-check elimination (BCE), macro-only dead-code pruning, and clean module exports.
   - Prefer canonical 1-token forms (`def`, `def-`, `struct`, `bind`) and [polymorphic defaults](api-reference.md#1-1-token-type-directed-polymorphic-operations) (`len`, `at`, `put`, `str`, `sym`, `int`, `cat`, `sub`, `byte`, `get`, `has`, `del`) over verbose long-form aliases.
-- **Follow the 3-Layer Error Handling Split & Safe Equality**: Prefer Layer 1 safe lookups ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)/`get-or`, [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) and Layer 2 pure `Option`/`Result` ([`lib/result.aln`](../lib/result.aln), [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros), [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros) from [`lib/macros.aln`](../lib/macros.aln)) for expected domain errors. Reserve Layer 3 ([`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) and actor [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)+[`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes)) for coarse fault boundaries. Always compare strings, BigInts, floats, and compound structures with [`equal`](api-reference.md#predicates--equality) (or `=`/`f64=`), never `eq`.
+- **Follow the 3-Layer Error Handling Split & Safe Equality**: Prefer Layer 1 safe lookups
+  ([`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)/`get-or`,
+  [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6),
+  [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6),
+  [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6),
+  [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)) and Layer 2
+  pure `Option`/`Result` ([`lib/result.aln`](../lib/result.aln),
+  [`let-result`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros),
+  [`let-some`](api-reference.md#11-standard-pure-macro-library-libmacrosaln-15-macros) from
+  [`lib/macros.aln`](../lib/macros.aln)) for expected domain errors. Reserve Layer 3
+  ([`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) and actor
+  [`spawn`](api-reference.md#os-thread-actors--distributed-tcp-nodes)+[`monitor`](api-reference.md#os-thread-actors--distributed-tcp-nodes))
+  for coarse fault boundaries. Always compare strings, BigInts, floats, and compound structures with
+  [`equal`](api-reference.md#predicates--equality) (or `=`/`f64=`), never `eq`.
 - **Performance & Memory Idioms (Zero-GC Hot Paths)**:
   - Write loops with tail recursion (keeping in mind the [tail-call return-guard caveat](#tail-calls) for indirect `funcall`/`apply` calls returning composite types), and use affine `!T` unique containers (`!map`, `!vec`, `!i64-vec`, `!f64-vec`) for zero-branch FBIP updates.
-  - Wrap short-lived intermediate allocations in [`(with-arena ...)`](#scoped-pure-bump-arenas-with-arena), use [`slice`](api-reference.md#zero-copy-slices-slice), [`bytes-*`](api-reference.md#5-byte-scanners--immutable-binary-operations), [`u8-vec-u64-at`](api-reference.md#packed-32-wide-avx2-u8-vec-21) / [`slice-u64-at`](api-reference.md#zero-copy-slices-slice) + [unboxed `u64` ALU builtins](api-reference.md#unboxed-64-bit-wrapping-arithmetic-25) for zero-allocation 64-bit hashing and binary scanning, [`string-eq-at`](api-reference.md#zero-allocation-string-helpers), and [`string-find`](api-reference.md#zero-allocation-string-helpers) for zero-allocation scanning, and use pure `par-let`/`pmap-vec`/`pfold` for deterministic multicore work.
+  - Wrap short-lived intermediate allocations in [`(with-arena ...)`](#scoped-pure-bump-arenas-with-arena),
+    use [`slice`](api-reference.md#zero-copy-slices-slice),
+    [`bytes-*`](api-reference.md#5-byte-scanners--immutable-binary-operations),
+    [`u8-vec-u64-at`](api-reference.md#packed-32-wide-avx2-u8-vec-21) /
+    [`slice-u64-at`](api-reference.md#zero-copy-slices-slice) +
+    [unboxed `u64` ALU builtins](api-reference.md#unboxed-64-bit-wrapping-arithmetic-25) for zero-allocation
+    64-bit hashing and binary scanning, [`string-eq-at`](api-reference.md#zero-allocation-string-helpers),
+    and [`string-find`](api-reference.md#zero-allocation-string-helpers) for zero-allocation scanning, and
+    use pure `par-let`/`pmap-vec`/`pfold` for deterministic multicore work.
 - **Inline Contracts & Verification**: Attach `requires`/`ensures`/`decreases` clauses or inline refinements `(x i64 (> x 0)) -> (i64 (>= result 0))` to core pure invariants and prove them with [`--verify-native`](verification-and-security.md#3-zero-dependency-native-certifying-verifier---verify-native--alien-verify) or [`--verify`](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify) (zero runtime overhead by default unless `--check-contracts` is enabled).
 - **Documentation, Formatting & Alien-First Scripting**:
   - Place a concise 1-2 line `;;` docblock directly above every top-level definition explaining **why** it exists and **what** it guarantees (never repeating basic parameter/return signatures, avoiding prose em dashes, and leaving no blank line before `def`/`def-` so [`alien-render`](cli-and-tooling.md#7-human-code-review-rendering--git-diffs-alien-render) preserves it).
@@ -3285,7 +3453,19 @@ Alien maintains strict value and error parity across AOT (`-O1`, `-O2`, GC64K), 
 
 ### Embedded Stdlib Everywhere
 
-The embedded standard library ([`src/stdlib/xa_stdlib_embed.aln`](../src/stdlib/xa_stdlib_embed.aln) and [`src/stdlib/xa_stdlib.aln`](../src/stdlib/xa_stdlib.aln), including the 12 public stdlib functions: 6 persistent 32-way vector ops [`pvec-empty`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib), `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`, alongside [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-program`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1552), and [`xa-std-f64-parse`](../src/stdlib/xa_stdlib.aln#L845)) is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
+The embedded standard library ([`src/stdlib/xa_stdlib_embed.aln`](../src/stdlib/xa_stdlib_embed.aln) and
+[`src/stdlib/xa_stdlib.aln`](../src/stdlib/xa_stdlib.aln), including the 12 public stdlib functions: 6
+persistent 32-way vector ops
+[`pvec-empty`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib), `pvecp`, `pvec-len`,
+`pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers
+[`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), `get-or`,
+`vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`, alongside
+[`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15),
+[`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15),
+[`format-program`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15),
+[`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1552), and
+[`xa-std-f64-parse`](../src/stdlib/xa_stdlib.aln#L845)) is present in **AOT, `--jit-aln`, and
+`xa-jit-sandbox`**.
 
 - **Immunity to user shadowing**: If a user program defines a function with the same name as a builtin (`reverse`, `get`, `cons`, `len`, `str`, `cat`, `<`, `vec`, `apply`, etc.), the compiler respells the embedded stdlib's internal call sites and value references to the real builtins so `map-keys`, `format-sexp`, `parse-lisp`, `format-program`, and `pvec-*` keep working reliably.
 - The self-test verifies every builtin in the compiler's builtin tables plus all public stdlib functions across AOT, `--jit-aln`, and sandbox (excluding `xa-jit-*` inside sandboxes, which can never hold `jit`).
@@ -3297,7 +3477,12 @@ The embedded standard library ([`src/stdlib/xa_stdlib_embed.aln`](../src/stdlib/
   - Mixing an integer with an `f64` is an error (`Expected integer`) in both typed and untyped code; convert explicitly with `(f64 n)` or `(f64->int x)`. When the first two operands of `+`, `-` or `*` are both `f64` the whole call is an `f64` fold, so a later non-`f64` operand raises `expected an f64 value, got <type>` instead (`(+ 1.5 2.5 3)`), identically for direct calls, `apply`, first-class calls, the sandboxes and `alien-eval`.
   - `<=`, `>=`, and unary `-` are **not** defined on `f64` and raise `Expected integer` in both modes. Negate a float with `(* a -1.0)` or `(* a (f64 "-1.0"))`.
 - **`f32-vec` reductions accumulate in `f64`**:
-  - [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10) and `f32-vec-sum` widen every element to `f64` (the product of two `f32` values is exact in `f64`) and accumulate in `f64` across every path (AVX2 main loop, scalar tail, and SSE2 fallback). Thus `f32-vec-dot` on 40 elements of `1e30` produces `~4.0e+61` (`4.0000001203797307e+61`), matching 3 elements giving `~3.0e+60` (`3.000000090284798e+60`) rather than overflowing to `inf`. Only the 4-wide lane summation order differs between the vector loop and scalar tail.
+  - [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10) and `f32-vec-sum` widen every element to
+    `f64` (the product of two `f32` values is exact in `f64`) and accumulate in `f64` across every path
+    (AVX2 main loop, scalar tail, and SSE2 fallback). Thus `f32-vec-dot` on 40 elements of `1e30` produces
+    `~4.0e+61` (`4.0000001203797307e+61`), matching 3 elements giving `~3.0e+60` (`3.000000090284798e+60`)
+    rather than overflowing to `inf`. Only the 4-wide lane summation order differs between the vector loop
+    and scalar tail.
   - `f32-vec-add` and `f32-vec-scale` are element-wise IEEE `f32` operations on every path (producing `inf` on `f32` overflow).
 - **`i32-vec` arithmetic**:
   - [`i32-vec-add`](api-reference.md#packed-8-wide-avx2-i32-vec-9) wraps 32-bit lanes modulo `2^32`; `i32-vec-dot` and `i32-vec-sum` return exact arbitrary-precision integers.
@@ -3323,7 +3508,14 @@ The embedded standard library ([`src/stdlib/xa_stdlib_embed.aln`](../src/stdlib/
 Tail calls execute in constant stack space on both x86-64 and AArch64:
 - **Guarded & indirect tail calls:** `funcall`, `apply`, and functions with scalar or built-in collection return types (`any`, `bool`, `i64`, `f64`, `str`, `sym`, `pair`, `list`, `vec`, `map`, `fn`, `slice`, `pid`, packed SIMD vectors) run in O(1) stack via [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1013).
 - **Direct & raw-`f64` tail calls:** Direct tail calls (including mutual recursion) to known callees with matching `struct`, `data`/ADT, or `pvec` return types jump in O(1) stack. A `def-` returning raw unboxed `f64` ([AIR §7.2](air.md#72-entries-and-representations)) executes an indirect closure/`funcall`/`apply`/`dyn` tail call as an ordinary call that checks and unboxes the result (no tail-call loop passes through one).
-- **Branching `fx+`/`fx*` TRMC at `-O2`:** This `-O2` optimization applies to eligible branching self-recursive functions, requiring (among other conditions, such as a single `"val"` return value, no exception handlers, arena scopes, stack allocas, or closure-self ops, and disabled under `--opt-size`/`--wasm-compact`) a single accumulator operator (`fx+` or `fx*`) across all matching return blocks, bounded CFG size (`<= 32` blocks and `<= 128` instructions), no tailcalls, provably-fixnum operands, and `>= 2` direct self-calls in the matching block. For eligible functions, the trailing self-call reuses the current frame via an accumulator loop while earlier self-calls still grow the stack, and this pass does not transform single-call linear recursion (`1` self-call in the block).
+- **Branching `fx+`/`fx*` TRMC at `-O2`:** This `-O2` optimization applies to eligible branching
+  self-recursive functions, requiring (among other conditions, such as a single `"val"` return value, no
+  exception handlers, arena scopes, stack allocas, or closure-self ops, and disabled under
+  `--opt-size`/`--wasm-compact`) a single accumulator operator (`fx+` or `fx*`) across all matching return
+  blocks, bounded CFG size (`<= 32` blocks and `<= 128` instructions), no tailcalls, provably-fixnum
+  operands, and `>= 2` direct self-calls in the matching block. For eligible functions, the trailing
+  self-call reuses the current frame via an accumulator loop while earlier self-calls still grow the stack,
+  and this pass does not transform single-call linear recursion (`1` self-call in the block).
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`.

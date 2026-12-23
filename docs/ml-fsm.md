@@ -40,7 +40,13 @@ All 15 core theorems in `bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpecula
 - `low_water_rollback_exact` and `failed_accept_zero_mutation`: exact stack and `stack_eof_ok` restoration across compound push/pop tokens and zero observable state mutation on rejected tokens.
 - `pruned_subtree_soundness`, `speculative_tree_equivalence`, and `commit_tree_path_equiv`: exact equivalence of speculative draft-tree pruning, post-token masks, and dry-run atomic path commits to sequential constrained decoding.
 
-Trusted Computing Base (TCB) scope: Lean 4.36.0 proves the abstract DPDA, UTF-8 byte DFA, two-tier classifier, Delta Cache, low-water UndoJournal, and speculative tree models. The `.aln` runtime, schema/regex/EBNF frontends, x86-64 codegen, and CUDA kernel sit outside the Lean kernel TCB and are verified via `alien_fsm_validate_grammar`, `alien --verify-ir`, CPU-vs-GPU bit-exact parity tests, and `153,980` executed three-layer differential fuzz assertions (including `160` unique Layer-2C UTF-8 fixture pairs sampled over `1,500` randomized trials) plus `40,000` C-ABI stress repetitions ([`ext/ml/fsm/tests/fuzz_100k.aln`](../ext/ml/fsm/tests/fuzz_100k.aln), `0` divergences).
+Trusted Computing Base (TCB) scope: Lean 4.36.0 proves the abstract DPDA, UTF-8 byte DFA, two-tier
+classifier, Delta Cache, low-water UndoJournal, and speculative tree models. The `.aln` runtime,
+schema/regex/EBNF frontends, x86-64 codegen, and CUDA kernel sit outside the Lean kernel TCB and are
+verified via `alien_fsm_validate_grammar`, `alien --verify-ir`, CPU-vs-GPU bit-exact parity tests, and
+`153,980` executed three-layer differential fuzz assertions (including `160` unique Layer-2C UTF-8 fixture
+pairs sampled over `1,500` randomized trials) plus `40,000` C-ABI stress repetitions
+([`ext/ml/fsm/tests/fuzz_100k.aln`](../ext/ml/fsm/tests/fuzz_100k.aln), `0` divergences).
 
 ## 3. Verified Performance Summary
 
@@ -57,7 +63,14 @@ CPU measurements on AMD EPYC-Genoa (pinned core, warm steady state, zero hot-pat
   - Native fill p50 across `S1..S5`: `0.171 - 0.181 us` (`0.240 - 0.361 us` Python C-ext) vs C++20 `0.171 - 0.180 us` (`S4` `#1` `1.05x`, `S2`/`S5` tie `1.00x`, `S1` `0.994x`, `S3` `0.180` vs `0.171 us` Active WIP), `xgrammar` `1.252 - 2.604 us`, and `llguidance` `1.663 - 46.460 us` (`V = 32,000` `0.105 - 0.126` vs C++20 `0.070 - 0.084 us` remains Active WIP).
 - **Live NVIDIA A100 (`SM 8.0`, 50% mask density, warm L2):**
   - Historical full A100 80GB baseline (`B = 1`, `fp16`/`bf16`): `1.74 us` CUDA Graph at `V = 128,256` (`2.92 us` stream), `1.80 us` CUDA Graph at `V = 151,936` (`2.93 us` `bf16` stream), and `5.975 ms/tok` constrained vs `6.082 ms/tok` unconstrained (`64/64` legal tokens) on the 8B-scale FP16 (`CUBLAS_COMPUTE_32F`) decode loop.
-  - Pure-Alien `.aln -> PTX 7.0` certification on live A100 MIG `1g.10gb` (`SM 8.0`, CUDA 13.3.0): 100% bit-exact CPU-vs-GPU parity across `V = 32,000, 50,257, 128,256, 151,936` (`B = 1` and `B = 8`, `fp32/fp16/bf16`, exact CPU-oracle FP16 argmax including lowest-index cross-stripe ties `V = 3, 257, 512, 17`, and fresh-logit CUDA Graph replay), `4`-tool `compute-sanitizer` `0/0/0/0` (`memcheck`, `racecheck`, `initcheck`, `synccheck`), `2.27 us` (`V = 128,256`) / `2.44 us` (`V = 151,936`) `B = 1` CUDA Graph on the `1g.10gb` MIG slice, and `64/64` grammar-legal tokens with zero measurable decode stall (`24.94 ms/tok` constrained vs `25.01 ms/tok` unconstrained on the `cublasHgemm` FP16 8B-scale decode loop).
+  - Pure-Alien `.aln -> PTX 7.0` certification on live A100 MIG `1g.10gb` (`SM 8.0`, CUDA 13.3.0): 100%
+    bit-exact CPU-vs-GPU parity across `V = 32,000, 50,257, 128,256, 151,936` (`B = 1` and `B = 8`,
+    `fp32/fp16/bf16`, exact CPU-oracle FP16 argmax including lowest-index cross-stripe ties
+    `V = 3, 257, 512, 17`, and fresh-logit CUDA Graph replay), `4`-tool `compute-sanitizer` `0/0/0/0`
+    (`memcheck`, `racecheck`, `initcheck`, `synccheck`), `2.27 us` (`V = 128,256`) / `2.44 us`
+    (`V = 151,936`) `B = 1` CUDA Graph on the `1g.10gb` MIG slice, and `64/64` grammar-legal tokens with
+    zero measurable decode stall (`24.94 ms/tok` constrained vs `25.01 ms/tok` unconstrained on the
+    `cublasHgemm` FP16 8B-scale decode loop).
 
 ## 4. Build, Test, and Verification Quickstart
 

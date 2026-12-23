@@ -162,11 +162,22 @@ build/alien --acr -O2 --lib-dir lib --file bench/db/bench_htap_dw.aln --run main
 1. **50,000-row Zero-ETL handoff**: compares zero-copy `ColSegment` handoff (`db.dw_bridge/db-snap->dw-table-fast`) against row-by-row `dw.db_bridge/dw-db-ingest-snap`.
 2. **Concurrent `--acr -O2` HTAP**: runs a live OLTP writer (`2,000` mixed update/insert/delete transactions streaming CDC to an HTAP actor) concurrently with an OLAP reader executing `20` analytical `GROUP BY region SUM(amount)` rollups, asserting bit-exact final checksum parity.
 
-The pinned [Parquet sweep](../bench/dw/results.json) wins **5/5 `#1`** against DuckDB 2.0.1, Polars 2.2.0, DataFusion 55.0.0, and `chdb` 4.5.1 using direct-on-page raw streaming (zero extra `bytes-to-vec` copies on unfiltered Q1 `sp <= 8` and Q6 `disc`/`qty`/`ep` pages), bounded `w`-RG waves for Q1 (resetting each worker's scratch nursery per RG), and data-only half-RG Q6 page partitioning batched across `<= w` workers with O(1) bounded accumulator storage (`<= 384 KiB/worker`, separate from per-page inflation buffers). All five queries are live-verified bit-exact between AlienDW `T=1` and `T=8` (with identical internal `rgs`/`cols`/`bytes` scan statistics) and match external engines on exact discrete values and `<1e-12` relative finite float sums.
+The pinned [Parquet sweep](../bench/dw/results.json) wins **5/5 `#1`** against DuckDB 2.0.1, Polars 2.2.0,
+DataFusion 55.0.0, and `chdb` 4.5.1 using direct-on-page raw streaming (zero extra `bytes-to-vec` copies on
+unfiltered Q1 `sp <= 8` and Q6 `disc`/`qty`/`ep` pages), bounded `w`-RG waves for Q1 (resetting each
+worker's scratch nursery per RG), and data-only half-RG Q6 page partitioning batched across `<= w` workers
+with O(1) bounded accumulator storage (`<= 384 KiB/worker`, separate from per-page inflation buffers).
+All five queries are live-verified bit-exact between AlienDW `T=1` and `T=8` (with identical internal
+`rgs`/`cols`/`bytes` scan statistics) and match external engines on exact discrete values and `<1e-12`
+relative finite float sums.
 
 ### Scale-Out, AlienQL, Direct-on-Parquet `io_uring`, Streaming Spill & 8x A100 GPU Benchmarks
 
-The four primary 53-query CPU suites (Core 1M `13/13`, TPC-H SF1 Dynamic AQL `22/22`, ClickBench 1M `13/13`, and Direct-on-Disk Parquet Lake 6M `5/5`) are measured interleaved on pinned quiet Genoa cores against one unified latest rival baseline (**DuckDB `2.0.1`**, **Polars `2.2.0`**, **Apache DataFusion `55.0.0`**, **PyArrow `26.0.1`**, **ClickHouse `chdb` `4.5.1`**, and **SQLite `3.53.1`**); additional spill, multimodal, distributed, and 8x A100 GPU suites below retain their checked-in harness baselines:
+The four primary 53-query CPU suites (Core 1M `13/13`, TPC-H SF1 Dynamic AQL `22/22`, ClickBench 1M `13/13`,
+and Direct-on-Disk Parquet Lake 6M `5/5`) are measured interleaved on pinned quiet Genoa cores against one
+unified latest rival baseline (**DuckDB `2.0.1`**, **Polars `2.2.0`**, **Apache DataFusion `55.0.0`**,
+**PyArrow `26.0.1`**, **ClickHouse `chdb` `4.5.1`**, and **SQLite `3.53.1`**); additional spill, multimodal,
+distributed, and 8x A100 GPU suites below retain their checked-in harness baselines:
 
 - **Dynamic AQL 22-Query TPC-H SF1 (`T=8`, `22/22 #1`):**
   - Full 22-query total: **`331.1 ms`** (**2.46x** faster than DuckDB 2.0.1's `815.7 ms` and **3.63x** faster than DataFusion 55.0.0's `1,201.8 ms`; **22/22 `#1`** with every single query **1.11x-7.85x** faster than the best rival, deterministic `T=8` SHA-256 across runs, and DuckDB 2.0.1 row-count and first-row 2-decimal checksum parity).
@@ -216,7 +227,12 @@ The four primary 53-query CPU suites (Core 1M `13/13`, TPC-H SF1 Dynamic AQL `22
   - **Size comparison:** **>800x smaller** than DuckDB-Wasm (~35 MiB raw / ~11 MiB gzip)
   - **Parity:** **2,500/2,500** 4-oracle fuzzer parity; HLL within `<= 3.9%` across `1..10,000` distinct keys
 - **Dynamic AQL ClickBench 1M (T=8, 13/13 `#1`):**
-  - **ClickBench latencies (`0.003-1.087 ms`, `4.66 ms` total vs DuckDB 2.0.1 `54.26 ms` / `chdb` 4.5.1 `59.20 ms` / Polars 2.2.0 `60.88 ms` / DataFusion 55.0.0 `62.01 ms`):** `CB_Q0` **0.003 ms** (`7.00x`), `CB_Q1` **0.389 ms** (`2.15x`), `CB_Q2` **0.177 ms** (`1.31x`), `CB_Q3` **0.174 ms** (`2.13x`), `CB_Q4` **0.518 ms** (`12.25x`), `CB_Q5` **0.350 ms** (`11.01x`), `CB_Q6` **0.008 ms** (`22.62x`), `CB_Q7` **0.424 ms** (`3.17x`), `CB_Q8` **0.481 ms** (`4.09x`), `CB_Q11` **0.403 ms** (`14.25x`), `CB_Q16` **1.087 ms** (`7.94x`), `CB_Q20` **0.287 ms** (`18.23x`), `CB_Q21` **0.358 ms** (`20.18x`)
+  - **ClickBench latencies (`0.003-1.087 ms`, `4.66 ms` total vs DuckDB 2.0.1 `54.26 ms` / `chdb` 4.5.1
+    `59.20 ms` / Polars 2.2.0 `60.88 ms` / DataFusion 55.0.0 `62.01 ms`):** `CB_Q0` **0.003 ms** (`7.00x`),
+    `CB_Q1` **0.389 ms** (`2.15x`), `CB_Q2` **0.177 ms** (`1.31x`), `CB_Q3` **0.174 ms** (`2.13x`), `CB_Q4`
+    **0.518 ms** (`12.25x`), `CB_Q5` **0.350 ms** (`11.01x`), `CB_Q6` **0.008 ms** (`22.62x`), `CB_Q7`
+    **0.424 ms** (`3.17x`), `CB_Q8` **0.481 ms** (`4.09x`), `CB_Q11` **0.403 ms** (`14.25x`), `CB_Q16`
+    **1.087 ms** (`7.94x`), `CB_Q20` **0.287 ms** (`18.23x`), `CB_Q21` **0.358 ms** (`20.18x`)
 - **10B-Row Out-of-VRAM (480 GB) & GPU Analytics (8x A100-40GB):**
   - **Single-GPU analytics:** HLL 5M (**0.48 ms**), Dict LUT 60M (**1.71 ms**), Window 60M (**13.5 ms**)
   - **Single-GPU VRAM ReLU MLP:** 8.4M rows x 15 epochs in **53.0 ms** (MSE `1.46 -> 0.031`)

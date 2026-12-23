@@ -76,7 +76,13 @@ Machine-checked **Init-only Lean 4.36.0** formal verification suite for the Alie
 - **Transfer safety & partition integrity:**
   - [`cross_domain_transfer_preserves_active_caps`](../bench/verify/os/KernelInvariants.lean#L507): empty-target-slot discipline prevents cross-domain capability clobbering.
   - [`partition_integrity_step`](../bench/verify/os/KernelInvariants.lean#L571): under bidirectional [`NoCrossBoundaryAuthority`](../bench/verify/os/AlienOSModel.lean#L908), any single step by `actor not in S` leaves every `d in S`'s capability table, liveness/generation, page tables, frame ownership, and bound IPC rings strictly unchanged.
-- **Provenance & confinement:** [`reachableTrace_cap_provenance`](../bench/verify/os/KernelInvariants.lean#L828), [`reachable_global_non_escalation`](../bench/verify/os/KernelInvariants.lean#L836), and [`domain_isolation_confinement`](../bench/verify/os/KernelInvariants.lean#L896) trace every valid capability via object-exact [`HasAuth`](../bench/verify/os/AlienOSModel.lean#L874) along creation and transfer events, never exceeding `creator_rights` and staying confined outside any partition `S` without cross-boundary transfer.
+- **Provenance & confinement:**
+  [`reachableTrace_cap_provenance`](../bench/verify/os/KernelInvariants.lean#L828),
+  [`reachable_global_non_escalation`](../bench/verify/os/KernelInvariants.lean#L836), and
+  [`domain_isolation_confinement`](../bench/verify/os/KernelInvariants.lean#L896) trace every valid
+  capability via object-exact [`HasAuth`](../bench/verify/os/AlienOSModel.lean#L874) along creation and
+  transfer events, never exceeding `creator_rights` and staying confined outside any partition `S` without
+  cross-boundary transfer.
 - **Dead-domain cleanup:** [`dead_domain_cannot_step`](../bench/verify/os/KernelInvariants.lean#L713), [`dead_domain_all_caps_inactive`](../bench/verify/os/KernelInvariants.lean#L719), [`dead_domain_no_pages`](../bench/verify/os/KernelInvariants.lean#L723), and [`kill_domain_inert_and_isolated`](../bench/verify/os/KernelInvariants.lean#L736) prove killed domains cannot step and satisfy full cleanup (`cap_active = false`, no mapped PTEs, no owned frames, bumped `dom_gen`, reclaimed frames).
 - **End-to-end safety & 15-step witness:**
   - [`alienos_master_kernel_safety`](../bench/verify/os/KernelInvariants.lean#L910) combines the full safety guarantees.
@@ -119,7 +125,14 @@ Machine-checked **Init-only Lean 4.36.0** formal verification suite for the Alie
   - Proves a complete 64-bit partition (`8b rights | 24b obj_id | 31b epoch | 1b active`) and exact `BitVec 64` round-trip.
 - **Canonical x86-64 PTE bitfields & hardware checks:**
   - [`pte_masks_disjoint`](../bench/verify/os/CapProofs.lean#L162), [`pte_pfn_pack`](../bench/verify/os/CapProofs.lean#L180), [`pte_phys_pack`](../bench/verify/os/CapProofs.lean#L203) (`0x000FFFFFFFFFF000 = 4503599627366400`), and [`pte_present_pack`](../bench/verify/os/CapProofs.lean#L243) through [`pte_nx_pack`](../bench/verify/os/CapProofs.lean#L287).
-  - [`pte_pack_canonical`](../bench/verify/os/CapProofs.lean#L313), [`pte_pack_no_hugepage_ps`](../bench/verify/os/CapProofs.lean#L341), [`pte_pack_unpack_eq`](../bench/verify/os/CapProofs.lean#L348), [`pte_pack_wx_enforces_wx`](../bench/verify/os/CapProofs.lean#L384), [`pte_pack_wx_enforces_tombstone`](../bench/verify/os/CapProofs.lean#L399), [`pte_mk_moved_properties`](../bench/verify/os/CapProofs.lean#L415), [`pte_check_hw_ro_allows_read`](../bench/verify/os/CapProofs.lean#L427), and [`pte_wx_denies_rwx_check`](../bench/verify/os/CapProofs.lean#L448).
+  - [`pte_pack_canonical`](../bench/verify/os/CapProofs.lean#L313),
+    [`pte_pack_no_hugepage_ps`](../bench/verify/os/CapProofs.lean#L341),
+    [`pte_pack_unpack_eq`](../bench/verify/os/CapProofs.lean#L348),
+    [`pte_pack_wx_enforces_wx`](../bench/verify/os/CapProofs.lean#L384),
+    [`pte_pack_wx_enforces_tombstone`](../bench/verify/os/CapProofs.lean#L399),
+    [`pte_mk_moved_properties`](../bench/verify/os/CapProofs.lean#L415),
+    [`pte_check_hw_ro_allows_read`](../bench/verify/os/CapProofs.lean#L427), and
+    [`pte_wx_denies_rwx_check`](../bench/verify/os/CapProofs.lean#L448).
 
 ### VFS, Launcher & Scheduler Rollback Invariants (T15 through T18, [`KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean))
 

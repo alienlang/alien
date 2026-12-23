@@ -19,7 +19,16 @@ Keep `README.md` concise and human-friendly (highlights, verified runnable examp
 - Human-facing overview of multi-agent workflow, review gates, automated audits, and status -> [`docs/how-alien-is-built.md`](../how-alien-is-built.md)
 - Daily engineering changelogs since initial public release -> [`docs/CHANGELOG.md`](../CHANGELOG.md) and `docs/changelog/YYYY-MM-DD.md` (format every daily summary in `docs/CHANGELOG.md` as short nested bullet points under the date header, never run-on multi-clause sentences)
 
-- **Canonical `docs/` Layout & Lowercase Kebab-Case Gate:** Keep `docs/` root strictly for live, current-state canonical docs in lowercase kebab-case (sole uppercase exceptions: `docs/README.md`, `docs/CHANGELOG.md`, and subfolder index `README.md` files; generated files under `docs/rendered/*/examples/` preserve source filenames). Put all new design docs (`*-design.md`), versioned specs (`*-v2*`/`v3`/`v4`), wave/phase plans, and addenda (`*-addendum.md`) under `docs/designs/<domain>/`, and standalone engineering audits, censuses, and benchmark reports under `docs/reports/<kebab>.md` (both indexed from [`docs/README.md`](../README.md) and enforced mechanically by `tools/scripts/check_pre_push.aln`). All Alien specs, roadmaps, and engineering reports live canonically in GitHub rather than off-repo trackers; keep per-round review summaries concise in commit `Reviewed-By:` trailers, PR reviews, or `docs/`.
+- **Canonical `docs/` Layout & Lowercase Kebab-Case Gate:** Keep `docs/` root strictly for live,
+  current-state canonical docs in lowercase kebab-case (sole uppercase exceptions: `docs/README.md`,
+  `docs/CHANGELOG.md`, and subfolder index `README.md` files; generated files under
+  `docs/rendered/*/examples/` preserve source filenames). Put all new design docs (`*-design.md`), versioned
+  specs (`*-v2*`/`v3`/`v4`), wave/phase plans, and addenda (`*-addendum.md`) under `docs/designs/<domain>/`,
+  and standalone engineering audits, censuses, and benchmark reports under `docs/reports/<kebab>.md` (both
+  indexed from [`docs/README.md`](../README.md) and enforced mechanically by
+  `tools/scripts/check_pre_push.aln`). All Alien specs, roadmaps, and engineering reports live canonically
+  in GitHub rather than off-repo trackers; keep per-round review summaries concise in commit `Reviewed-By:`
+  trailers, PR reviews, or `docs/`.
 - **One Data Point Per Sub-Bullet:** Always split lines packing multiple benchmark comparisons or metrics into separate sub-bullets (one comparison/metric per sub-bullet).
 - **Default Alien-H (`.al`) `<details>` Toggles on `.aln` Examples:** Whenever adding or updating real `.aln` code examples in `README.md` or canonical `docs/*.md` guides, include a collapsible `<details><summary>View in Alien-H (<code>.al</code>)</summary>` block right below the `.aln` code fence, generated and round-trip verified via `build/alien-surface from-aln --verify` (skipping S-expression data/DSL fragments that fall back to `sexp("...")`).
 
@@ -33,12 +42,38 @@ Keep `README.md` concise and human-friendly (highlights, verified runnable examp
   - Test every new or modified `.aln` example **and CLI flag** against live `build/alien*` binaries (never copy stale counts or guess argument order).
   - Run `make sync-doc-links` whenever refactors shift line numbers (`#L<line>` deep links), and pass `./tools/scripts/sync-doc-links.aln --check` before pushing.
   - Index every new `docs/*.md` (outside `docs/rendered/`) in [`docs/README.md`](../README.md) (`[ORPHAN-DOC]`; major guides also in `README.md`) with zero malformed link tails (`[GARBLED-LINK]`) and zero near-consecutive duplicate long lines (`[DUP-LINE]`).
-  - Keep volatile counts in their authoritative owner and sync `[COMPILER-MOD-COUNT]`, `[SUBSYS-MOD-COUNT]`, `[TOOL-COUNT]` (across `README.md`, `AGENTS.md`, `docs/README.md`, `docs/cli-and-tooling.md`, `docs/internals.md`, `docs/language-intro.md`, `docs/benchmarks.md`), `[LEAN-INVENTORY]` (always distinguishing **public (non-private)** vs **total** theorems), `[VERIFY-TARGET-DOC]`, `[TEST-TARGET-DOC]`, `[X64-OPCODE-MAX]`, `[BENCH-MARKER]`, `[BENCH-OUTPUT-COUNT]`, `[BROWSER-BENCH-SYNC]`, and renamed-subsystem paths (`[LAYOUT-DIR-DOC]`, `[RENDERED-LANG-DOC]`, `[STALE-PATH]`) in the same commit.
-  - Remove stale negation/placeholder notes ("not yet supported / deferred / planned"), resolved Known Issues in `docs/internals.md`, and completed campaign/design plan statuses (`docs/designs/compiler/refactoring-plan.md`, `docs/designs/<domain>/*-design.md`) in the same commit a feature lands. Update `docs/cli-and-tooling.md` and `docs/verification-and-security.md` together whenever `Makefile` `verify:` prerequisites change, and sync `docs/benchmarks.md`, `docs/concurrency-guide.md`, `docs/acr.md`, owning canonical `docs/*.md` guides, `bench/*/README.md`, and both `README.md` top-pillar highlights and section body/doc-map whenever benchmark prose changes.
+  - Keep volatile counts in their authoritative owner and sync `[COMPILER-MOD-COUNT]`, `[SUBSYS-MOD-COUNT]`,
+    `[TOOL-COUNT]` (across `README.md`, `AGENTS.md`, `docs/README.md`, `docs/cli-and-tooling.md`,
+    `docs/internals.md`, `docs/language-intro.md`, `docs/benchmarks.md`), `[LEAN-INVENTORY]` (always
+    distinguishing **public (non-private)** vs **total** theorems), `[VERIFY-TARGET-DOC]`,
+    `[TEST-TARGET-DOC]`, `[X64-OPCODE-MAX]`, `[BENCH-MARKER]`, `[BENCH-OUTPUT-COUNT]`,
+    `[BROWSER-BENCH-SYNC]`, and renamed-subsystem paths (`[LAYOUT-DIR-DOC]`, `[RENDERED-LANG-DOC]`,
+    `[STALE-PATH]`) in the same commit.
+  - Remove stale negation/placeholder notes ("not yet supported / deferred / planned"), resolved Known
+    Issues in `docs/internals.md`, and completed campaign/design plan statuses
+    (`docs/designs/compiler/refactoring-plan.md`, `docs/designs/<domain>/*-design.md`) in the same commit a
+    feature lands. Update `docs/cli-and-tooling.md` and `docs/verification-and-security.md` together
+    whenever `Makefile` `verify:` prerequisites change, and sync `docs/benchmarks.md`,
+    `docs/concurrency-guide.md`, `docs/acr.md`, owning canonical `docs/*.md` guides, `bench/*/README.md`,
+    and both `README.md` top-pillar highlights and section body/doc-map whenever benchmark prose changes.
 
 ## 3. Responsive, Mobile-Friendly Visual Assets (SVGs & GIFs)
 
 - **No Stacked Text-Box, Architecture, or Scorecard SVGs:** Reserve SVGs strictly for **banners/lockups/icons** and **numeric data charts**. Render stacked boxes, architecture diagrams, and scorecards as selectable HTML/Markdown (`<blockquote>`/`<details>` + nested bullets).
-- **Light/Dark & Mobile/Desktop Compatibility:** Every SVG (and raster/GIF visual where applicable) must render cleanly on both GitHub Mobile (`358px-390px`) and Desktop (`~840px-890px`) in Light and Dark themes using GitHub `<picture>` blocks (`prefers-color-scheme: dark` / `light`). Never rely on GitHub-stripped HTML/CSS (`<style>`, `style="..."`, `class="..."`, `<img srcset/sizes>`) or compound `(prefers-color-scheme: ...) and (max-width: ...)` media queries that break GitHub's manual theme switcher.
-- **Reflowing Inline Panel Layout & Pixel Floor:** Emit individual self-contained panel SVGs (`width="390"` for 2-col desktop -> 1-col mobile benchmark charts; `width="168"` with `<br>` row breaks for 4x2 -> 2x4 icon tiles; `<= 560px` viewBox with `>= 19.5px` subtitles for banners/lockups) wrapped in `<p align="center">`. Author text to meet the iPhone 13 rendered-pixel targets (`effective_px = font_size * min(1, 358 / viewBox_width)` targeting `>= 12.0px` for badges/captions, `>= 13.0px` for bar labels/body, `>= 15.0px` for headings; `tools/scripts/bench_docs_xml.aln` mechanically enforces the `11.5px` minimum floor on qualifying SVGs). Prefer compact `386px` panel viewBoxes (`>= 13px` badges, `14.5px` labels, `16.5px` titles), wrap long subtitles onto 2 lines, and verify zero text/box overflows under wider fallback fonts. Implement generated-SVG changes in `tools/scripts/update-bench-docs.aln` and chart generators, never by hand-editing generated SVGs.
+- **Light/Dark & Mobile/Desktop Compatibility:** Every SVG (and raster/GIF visual where applicable) must
+  render cleanly on both GitHub Mobile (`358px-390px`) and Desktop (`~840px-890px`) in Light and Dark themes
+  using GitHub `<picture>` blocks (`prefers-color-scheme: dark` / `light`). Never rely on GitHub-stripped
+  HTML/CSS (`<style>`, `style="..."`, `class="..."`, `<img srcset/sizes>`) or compound
+  `(prefers-color-scheme: ...) and (max-width: ...)` media queries that break GitHub's manual theme
+  switcher.
+- **Reflowing Inline Panel Layout & Pixel Floor:** Emit individual self-contained panel SVGs (`width="390"`
+  for 2-col desktop -> 1-col mobile benchmark charts; `width="168"` with `<br>` row breaks for 4x2 -> 2x4
+  icon tiles; `<= 560px` viewBox with `>= 19.5px` subtitles for banners/lockups) wrapped in
+  `<p align="center">`. Author text to meet the iPhone 13 rendered-pixel targets
+  (`effective_px = font_size * min(1, 358 / viewBox_width)` targeting `>= 12.0px` for badges/captions,
+  `>= 13.0px` for bar labels/body, `>= 15.0px` for headings; `tools/scripts/bench_docs_xml.aln` mechanically
+  enforces the `11.5px` minimum floor on qualifying SVGs). Prefer compact `386px` panel viewBoxes (`>= 13px`
+  badges, `14.5px` labels, `16.5px` titles), wrap long subtitles onto 2 lines, and verify zero text/box
+  overflows under wider fallback fonts. Implement generated-SVG changes in
+  `tools/scripts/update-bench-docs.aln` and chart generators, never by hand-editing generated SVGs.
 - **Interactive Showcase GIFs:** Follow [`docs/agents/mobile-embedded.md`](mobile-embedded.md) and [`docs/writing-style-guide.md`](../writing-style-guide.md) for live-captured pure-Alien GIF generators (`lib/gif_encode.aln` + `lib/png.aln`), fail-closed `--check` gates, keyframe inspection, and placement in both `README.md` (icon row + pillar section) and the owning guide.

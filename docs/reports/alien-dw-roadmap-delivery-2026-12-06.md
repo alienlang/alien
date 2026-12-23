@@ -15,7 +15,11 @@
 - **Wave 1c:** Milestone: **M1c** AVX2 Codegen, LZ4/CRC32C & Hotfix; Commit SHA: `7b93e6b5c` + `c0541ad9c`; Key Capabilities Delivered: AVX2 `vcmppd`/`vpcmpgtd`/`vmovmsk`, vectorized runtime builtins, slicing-by-8 CRC32C, `CODEC-LZ4`, **30/30 undefeated sweep** (Q1--Q10, Q7 cold-file, TPC-H SF1 6M, ClickBench 2M)
 - **Wave 2:** Milestone: **M2a** Multi-Writer Storage, Out-of-Core Streaming & Live HTAP; Commit SHA: `a6ecd6738`; Key Capabilities Delivered: Crash-safe `ALNDWC1` `LOCK-MODE-M2` (`dw-upgrade-lock-mode!`, linearizable `leases/.gate.flock` online vacuum, `dw-commit-cdc-compact!`), 20M-row out-of-core streaming (`exec_stream.aln`: mmap/pread/`io_uring`), live Zero-ETL AlienDB HTAP CDC actor (`db_cdc_actor.aln`)
 - **Wave 3:** Milestone: **M2b** Arrow/Parquet Interop, ACR Wire Server, Hybrid ANN & UDF JIT; Commit SHA: `6f0903b1c`; Key Capabilities Delivered: Pure `--caps none` Arrow IPC (`codec_arrow.aln`) & Parquet (`codec_parquet.aln`) with PyArrow/DuckDB/Polars binary interop, hardened ACR multi-protocol server (`server_wire.aln`: ALNR/HTTP/PG v3), Hybrid SIMD Exact + IVF-Flat `ANN_TOPK` (`ml_bridge.aln`), hygienic NULL-safe UDF JIT macro `(defquery-udf-filter-agg)` (`query_dsl.aln`)
-- **Wave 4:** Milestone: **M3** Distributed Cloud Lakehouse; Commit SHA: `383f362b2b`; Key Capabilities Delivered: 3-node `acr_raft` linearizable catalog (`lakehouse.aln`, single-CAS `dw/catalog/index`, leader failover), pure-Alien AWS SigV4 S3/HTTP client + embedded SigV4 mock S3 (Howard Hinnant UTC conversion, +/-15 min replay window, Content-Length & 206/200 range verification), persistent multi-node ACR worker cluster & 2-stage adaptive AVX2 exchange shuffle (`dist_exec.aln`), deterministic `acr_chaos` DST verifier
+- **Wave 4:** Milestone: **M3** Distributed Cloud Lakehouse; Commit SHA: `383f362b2b`; Key Capabilities
+  Delivered: 3-node `acr_raft` linearizable catalog (`lakehouse.aln`, single-CAS `dw/catalog/index`, leader
+  failover), pure-Alien AWS SigV4 S3/HTTP client + embedded SigV4 mock S3 (Howard Hinnant UTC conversion,
+  +/-15 min replay window, Content-Length & 206/200 range verification), persistent multi-node ACR worker
+  cluster & 2-stage adaptive AVX2 exchange shuffle (`dist_exec.aln`), deterministic `acr_chaos` DST verifier
 
 ---
 

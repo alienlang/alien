@@ -7,7 +7,15 @@ Branch `os-swarm/k1-os-bench-kvm` (base `d4eed4911`), 2 local commits, not pushe
 
 ## TL;DR
 
-- **New, self-contained OSS benchmark** in `bench/alien_os/` (zero deps beyond Linux + gcc). A C VMM boots a real long-mode guest in `/dev/kvm` with a real GDT, IDT, TSS and 4-level page tables (supervisor kernel pages, a U=1 user page), `STAR`/`LSTAR`/`SFMASK` and `EFER.SCE`, enters Ring 3 with `SYSRET`, and times Ring-3 loops of hardware `SYSCALL`s with guest `RDTSC`. One shared Ring-0 entry stub dispatches through a 64-byte descriptor table to **actual compiled Typed Alien-S Layer-0 machine code** (bitmap frame alloc/free, PTE encode/walk/check, CapSlot mint/check/revoke, IpcRing push/pop) or to a bare-metal C `-O3` twin. Host Linux syscalls (`getpid`, `clock_gettime` vDSO and raw, `eventfd`, `pipe2` 8B/64B ping-pong, `mmap`/`munmap` 4 KiB, plus the `fcntl`/`mprotect` analogs) are timed on the same pinned CPU. Without `/dev/kvm` the guest arms print `[SKIP]` and everything else still runs.
+- **New, self-contained OSS benchmark** in `bench/alien_os/` (zero deps beyond Linux + gcc). A C VMM boots a
+  real long-mode guest in `/dev/kvm` with a real GDT, IDT, TSS and 4-level page tables (supervisor kernel
+  pages, a U=1 user page), `STAR`/`LSTAR`/`SFMASK` and `EFER.SCE`, enters Ring 3 with `SYSRET`, and times
+  Ring-3 loops of hardware `SYSCALL`s with guest `RDTSC`. One shared Ring-0 entry stub dispatches through a
+  64-byte descriptor table to **actual compiled Typed Alien-S Layer-0 machine code** (bitmap frame
+  alloc/free, PTE encode/walk/check, CapSlot mint/check/revoke, IpcRing push/pop) or to a bare-metal C `-O3`
+  twin. Host Linux syscalls (`getpid`, `clock_gettime` vDSO and raw, `eventfd`, `pipe2` 8B/64B ping-pong,
+  `mmap`/`munmap` 4 KiB, plus the `fcntl`/`mprotect` analogs) are timed on the same pinned CPU.
+  Without `/dev/kvm` the guest arms print `[SKIP]` and everything else still runs.
 - **AlienOS vs bare-metal C in Ring 0 (after):** AOS is faster on `cap_check` (0.90x), `pte_map` (0.90x) and `ipc_send_recv` (0.93x), equal on `null` (1.00x), and slower on `cap_mint_check_revoke` (1.03x) and `frame_alloc_free` (1.07x). Before this work it trailed on 4 of 6, by up to 12%.
 - **AlienOS vs host Linux, same CPU:** null syscall 1.71x faster than `getpid`, capability check 2.13x faster than `fcntl(F_GETFD)`, IPC send+recv 2.62x faster than `eventfd` write+read, PTE update 23x faster than `mprotect`, frame alloc+free 27x faster than `mmap`+`munmap` of a 4 KiB page. The Linux calls do more work (see Methodology), so these numbers show the cost of a full Linux entry path, not of equivalent kernels.
 - **Hardware ceiling:** a bare `SYSCALL`->`SYSRET` round trip costs **47.0 cycles** (`hw_floor`). AOS null = 52.3 cycles: floor + 5.3 cycles for the stub (stack switch, bounds check, descriptor loads, indirect call). C null is the same 52.3. On null, AOS sits at the measured floor of this ABI.
@@ -74,7 +82,15 @@ Other Linux rows: `clock_gettime` vDSO 51.6 cycles (33.3 ns), raw syscall 165.8 
 
 ## What was optimized (root causes, each measured)
 
-1. **Call depth (the dominant gap).** `c_noipa_kvm` ~ `aos_kvm(before)`: the C deficit came from call boundaries, not instruction quality. Each Alien-S syscall was a framed wrapper -> `call-leaf` -> framed leaf (-> `obj_get_epoch`). Fix: `bench/alien_os/kvm/kvm_os_inline.aln`, an **AIR-L call-leaf inliner** for the kernel image build. It copies a callee of at most 64 instructions into its caller, renames every SSA value and block (with collision-checked `il#k#` prefixes), substitutes parameters by call operands, turns `ret` into a jump to a continuation block, copies trap blocks verbatim, and recomputes effects. The AIR-L optimizer then runs. The result must pass the privileged AIR verifier and the S1 leaf checks (noguard, no `val`, zero MIR safepoints) before codegen. Handlers become frameless and call-free. Impact: `cap_check` and `pte_map` -17..-20% in-ring, and about 2x faster as direct calls.
+1. **Call depth (the dominant gap).** `c_noipa_kvm` ~ `aos_kvm(before)`: the C deficit came from call
+   boundaries, not instruction quality. Each Alien-S syscall was a framed wrapper -> `call-leaf` -> framed
+   leaf (-> `obj_get_epoch`). Fix: `bench/alien_os/kvm/kvm_os_inline.aln`, an **AIR-L call-leaf inliner**
+   for the kernel image build. It copies a callee of at most 64 instructions into its caller, renames every
+   SSA value and block (with collision-checked `il#k#` prefixes), substitutes parameters by call operands,
+   turns `ret` into a jump to a continuation block, copies trap blocks verbatim, and recomputes effects.
+   The AIR-L optimizer then runs. The result must pass the privileged AIR verifier and the S1 leaf checks
+   (noguard, no `val`, zero MIR safepoints) before codegen. Handlers become frameless and call-free.
+   Impact: `cap_check` and `pte_map` -17..-20% in-ring, and about 2x faster as direct calls.
 2. **4K store->load aliasing in the shared stub (harness, affected every arm).** The stub saved the user RSP at `0x7000`, and the very next handler load is the bitmap at `0x10000`: the same low 12 bits. This was masquerading as an "inlining regression" on IPC. A bisection with hybrid images showed only the inlined recv was slow, and a slower recv made the pair faster. Moving the slot to `0x7f80` (clear of every hot 4 KiB offset) made IPC an AOS win (111 -> 94-100) and evened out null.
 3. **Routine alignment.** The byte-identical `sys_null` (`xor eax,eax; ret`) differed by about 3.5 cycles depending on placement. The emitter now starts each routine on a 16-byte boundary (`align16`), as gcc does.
 4. **Methodology fixes found along the way.** A C-twin UB found by UBSan (signed overflow at `INT64_MIN - 1` in pte_map, reached by the fuzz; Alien-S wraps, so the C now wraps explicitly). The kernel `uname` suffix is not recorded. Multi-process pooling.
