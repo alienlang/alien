@@ -1941,3 +1941,29 @@
   (if (or (< need 1) (> need 67108864)) (return -11))
   (ptr-put-i64! extra 0 (if (> need held) (- need held) 0))
   (return need))
+
+;; Plan reopen (0), rebuild (1) or drop (2) after retired-ID validation. NULL means malformed.
+;; Preserve a possibly live token on failure. Refund only the new heap hold, never the old SID.
+(def adm_s_vec_commit ((mode i64) (tok i64) (held i64) (rv (ptr i64 mut))) -> i64
+  (let ((fail i64 (bit-or (if (> tok 0) 3 1) (if (> held 0) 32 0))))
+    (if (or (ptr-null? rv) (u> mode 2) (< tok 0) (< held 0)) (return fail))
+    (let ((a i64 (ptr-load-i64 rv 0)) (b i64 (ptr-load-i64 rv 1)) (n i64 (ptr-load-i64 rv 3)))
+      (if (or (< a 0) (< b 0) (u>= n 96)) (return fail))
+      ;; 1 poison, 2 record token, 4 revoke new, 8 drop heap, 16 retain, 32 refund, 64 retire old.
+      (let ((retire i64 (if (> n 0) 64 0)))
+        (if (= mode 0)
+          (progn
+            ;; Only an empty snapshot may release its backing without retaining a shard.
+            (if (or (> b 1) (and (= b 0) (!= a 0))) (return fail))
+            (if (or (and (= tok 0) (= held 0)) (and (> tok 0) (> held 0))) (return fail))
+            (if (> tok 0) (return (bit-or retire (if (= b 0) 12 10))))
+            (return (bit-or retire (if (= b 0) 40 16)))))
+        (if (or (!= tok 0) (!= held 0)) (return fail))
+        ;; Normalize rebuild's reversed counters to {live, shards}. Drop has no counters.
+        (if (= mode 1)
+          (progn
+            (if (> a 4294967295) (return fail))
+            (ptr-put-i64! rv 0 b)
+            (ptr-put-i64! rv 1 a))
+          (if (or (!= a 1) (!= b 0)) (return fail)))
+        (return (bit-or retire 8))))))
