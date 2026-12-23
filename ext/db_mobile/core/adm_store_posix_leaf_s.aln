@@ -6,10 +6,11 @@
 ;;; destroy per-edition action plan, (Wave 12F) the name-directory lifecycle plan, the pinned manifest/active-log
 ;;; descriptor routing, the engine-listing cache handoff, a zero-GC edition-dir/engine-file name classifier, and
 ;;; (Wave 12L) the table-driven POSIX errno -> AdmStatus policy and the no-follow path walk step, (Wave 12S) the
-;;; zero-GC boot id check and .intent-failed-* marker policy, (Wave 12Z) the zero-GC .intent-failed-* marker name, and
-;;; (Wave 13C) the zero-GC /proc boot id intake from ext/db_mobile/core/adm_store_posix.c; the syscalls (open, fsync,
-;;; getdents64/readdir, unlinkat) stay in C. C11 prototypes are the verbatim --emit-header lines: Waves 10F/11D in
-;;; adm_leaf_s.h, Waves 12F/12L/12S/12Z/13C in adm_store_posix.c.
+;;; zero-GC boot id check and .intent-failed-* marker policy, (Wave 12Z) the zero-GC .intent-failed-* marker name,
+;;; (Wave 13C) the zero-GC /proc boot id intake, and (Wave 13H) the zero-GC edition evidence of use + 6-state verdict
+;;; from ext/db_mobile/core/adm_store_posix.c; the syscalls (open, fsync, getdents64/readdir, unlinkat) stay in C. C11
+;;; prototypes are the verbatim --emit-header lines: Waves 10F/11D in adm_leaf_s.h, Waves 12F/12L/12S/12Z/13C/13H in
+;;; adm_store_posix.c.
 ;;; Self-contained by design: it calls no lib/db_mobile leaf, so the object carries 0 UND relocations.
 
 ;; Return 1 iff a[0..n) equals all of b (same length, byte-for-byte), else 0; n is clamped by both lengths.
@@ -462,3 +463,29 @@
     (let ((b (slice u8) (slice-sub raw 0 n)))
       (if (or (= (call-leaf adm_sp_s_boot_ok b) 0) (>= n (len out))) (return -1))
       (return (call-leaf adm_sp_s_put_staged out 0 b n)))))
+
+;; Wave 13H zero-GC evidence of use + 6-state verdict replacing classify_edition_internal's adm_s_store_policy mode 0
+;; vector, unreadable-flag fold, and adm_s_ed_classify_state 10-value vector, once the log-1.adml header read and the
+;; engine-file scan are done. cls is the classified 944-byte AdmEdClass row (offsets pinned by _Static_assert in
+;; adm_store_posix.c), lk the log-1.adml fstatat outcome (0 absent or unprobed, 1 non-regular, 2 regular file of lsz
+;; bytes, 3 an error other than ENOENT), scan 1 when the directory was scanned. Sets evidence_of_use (byte 856) for a
+;; valid manifest.1, a valid manifest.0 past generation 1, or (scan) a regular log-1.adml over 36 bytes other than its
+;; 100-byte header, then returns 2 = UNREADABLE_META (unr, lk 1 or 3, or an unreadable flag at byte 22, 284, 569, 858,
+;; or 889), 3 = STABLE (.created and .stable agree on mode, class, heap budget), 4 = UNSTABLE (.created alone, no
+;; evidence), 5 = CORRUPT (any other marker or evidence mix), or 6 = GARBAGE. A NULL or short row or an lk outside
+;; 0..3 returns 2 (fail closed, cls untouched).
+(def adm_sp_s_ed_verdict ((cls (slice u8 mut)) (lk i64) (lsz i64) (scan i64) (unr i64)) -> i64
+  (if (or (slice-null? cls) (< (len cls) 944) (< lk 0) (> lk 3)) (return 2))
+  (if (or (!= (at cls 888) 0) (and (!= (at cls 857) 0) (u>= (load-u64 cls 864) 2))
+          (and (= lk 2) (> lsz 36) (!= lsz 100) (!= scan 0)))
+    (put! cls 856 1))
+  (if (or (!= unr 0) (= lk 1) (= lk 3)) (return 2))
+  (if (!= (bit-or (bit-or (at cls 22) (at cls 284)) (bit-or (bit-or (at cls 569) (at cls 858)) (at cls 889))) 0)
+    (return 2))
+  (let ((hc i64 (at cls 283)) (hs i64 (at cls 568)) (ev i64 (at cls 856)))
+    (cond
+      ((and (!= hc 0) (!= hs 0))
+       (return (if (and (= (load-u16 cls 288) (load-u16 cls 576)) (= (load-u64 cls 296) (load-u64 cls 584))) 3 5)))
+      ((and (!= hc 0) (= ev 0)) (return 4))
+      ((or (!= hc 0) (!= hs 0) (!= ev 0)) (return 5))
+      (t (return 6)))))
