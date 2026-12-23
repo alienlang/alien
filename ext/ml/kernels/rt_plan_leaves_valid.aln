@@ -571,20 +571,26 @@
             (set! j (+ j 1)))
           (return 1))))
 
+    ;; Fail-closed host byte-range overlap check (0 if either ptr or len is 0; huge unsigned lengths overlap).
+    (def- w6v_ptr_ov ((p0 i64) (n0 i64) (p1 i64) (n1 i64)) -> i64
+      (if (or (= p0 0) (= p1 0) (= n0 0) (= n1 0)) (return 0))
+      (if (or (u> n0 (- -1 p0)) (u> n1 (- -1 p1))) (return 1))
+      (return (if (and (u< p0 (+ p1 n1)) (u< p1 (+ p0 n0))) 1 0)))
+
     ;; Pure-host validation for rt_plan_lt_gemm_cpu over 5 packed RtSlot copies sc[0..5) (a,b,bias,c_in,aux; 1120 B).
     ;; Works for both st->slots and external DLPack CPU slots with zero pointer subtraction.
     ;; io (>= 104 B): [0]=ep, [8]=odt, [16]=M, [24]=N, [32]=K, [40]=a_id, [48]=b_id,
     ;;   [56]=bias_id(0 none), [64]=cin_id(0 none), [72]=aux_id(0 none),
     ;;   [80]=mn_out, [88]=aux_ld_out, [96]=is_bgrad_out.
-    ;; Returns 1 ok, -1 BAD_DTYPE, -2 SHAPE_MISMATCH (bias/shape), -3 SHAPE_MISMATCH (aux).
+    ;; Returns 1 ok, -1 BAD_DTYPE, -2 SHAPE_MISMATCH (bias/shape/alias/mixed-dtype dbias length), -3 SHAPE_MISMATCH (aux).
     (def w6v_lt_gemm_cpu_check ((sc (slice u8)) (io (slice u8 mut))) -> i64
-      (if (or (< (len sc) 1120) (< (len io) 104)) (return -1))
+      (if (or (slice-null? sc) (slice-null? io) (< (len sc) 1120) (< (len io) 104)) (return -1))
       (let* ((ep i64 (load-u64 io 0)) (odt i64 (load-u64 io 8))
              (m i64 (load-u64 io 16)) (n i64 (load-u64 io 24))
              (aid i64 (load-u64 io 40)) (bid i64 (load-u64 io 48))
              (biid i64 (load-u64 io 56)) (ciid i64 (load-u64 io 64)) (axid i64 (load-u64 io 72))
              (is_fwd i64 (if (or (= ep 1) (= ep 4) (= ep 2) (= ep 6) (= ep 32) (= ep 36) (= ep 65537) (= ep 65540)) 1 0))
-             (is_bg i64 (if (or (= ep 256) (= ep 152)) 1 0))
+             (is_bg i64 (if (or (= ep 256) (= ep 512) (= ep 152)) 1 0))
              (need_aux i64 (if (= ep 152) 1 0))
              (takes_b i64 (if (and (!= ep 1) (!= ep 2) (!= ep 32) (!= ep 65537)) 1 0)))
         (if (or (= aid 0) (= bid 0)) (return -1))
@@ -608,11 +614,20 @@
             (if (!= biid 0)
               (progn
                 (if (!= is_bg 0)
-                  (let ((mm i64 (at sc 500)) (mw i64 (at sc 501)))
+                  (let ((mm i64 (at sc 500)) (mw i64 (at sc 501))
+                        (bp i64 (load-u64 sc 544)) (bn i64 (load-u64 sc 480))
+                        (ap i64 (load-u64 sc 96)) (an i64 (load-u64 sc 32))
+                        (xp i64 (load-u64 sc 320)) (xn i64 (load-u64 sc 256))
+                        (up i64 (load-u64 sc 992)) (un i64 (load-u64 sc 928)))
                     (if (or (= biid aid) (= biid bid) (= biid axid) (!= (at sc 497) 0)
-                            (and (!= mm 0) (= mw 0)) (!= (at sc 502) 0) (!= (at sc 504) 0))
+                            (and (!= mm 0) (= mw 0)) (!= (at sc 502) 0) (!= (at sc 504) 0)
+                            (!= (call-leaf w6v_ptr_ov bp bn ap an) 0)
+                            (!= (call-leaf w6v_ptr_ov bp bn xp xn) 0)
+                            (and (!= axid 0) (!= (call-leaf w6v_ptr_ov bp bn up un) 0)))
                       (return -2))))
-                (if (< (load-u64 sc 472) n) (return -2))))
+                ;; A mixed-dtype bgrad bias holds exactly blen elements (as on CUDA, lt_as_pr_lt_check).
+                (let ((blen i64 (if (= ep 512) m n)) (bnel i64 (load-u64 sc 472)))
+                  (if (or (< bnel blen) (and (!= is_bg 0) (!= bias_dt adt) (!= bnel blen))) (return -2)))))
             (if (and (!= ciid 0) (< (load-u64 sc 696) mn)) (return -2))
             (let ((aux_ld i64 (if (!= need_aux 0) (bit-and (+ n 127) -128) 0)))
               (if (!= need_aux 0)

@@ -323,7 +323,8 @@
               (_l2 i64 (call-leaf w8a_b_put_lay out_lays 2 dt (load-u64 geom 88) (load-u64 geom 96) (load-u64 geom 104)))
               (nl i64 3))
           (if (!= tr_f 0)
-            (let ((_l3 i64 (call-leaf w8a_b_put_lay out_lays 3 dt (load-u64 geom 112) (load-u64 geom 88) key_ldb)))
+            (let ((_l3 i64 (call-leaf w8a_b_put_lay out_lays 3 dt (load-u64 geom 112)
+                                      (load-u64 geom (if (= tr_f 2) 96 88)) key_ldb)))
               (set! nl 4)))
           (return (bit-or na (shl nl 8))))))))
 

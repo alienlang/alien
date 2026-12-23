@@ -81,7 +81,8 @@
                (equal v "EMBEDDING_BAG") (equal v "EMBEDDING_BAG_BWD")) t)
           ((equal v "LT_GEMM")
            (let ((epi (if (pairp (cdr ts)) (cadr ts) "")))
-             (not (or (s/starts-with epi "bgradb") (s/starts-with epi "drelu_bgrad") (s/starts-with epi "dgelu_bgrad")))))
+             (not (or (s/starts-with epi "bgradb") (s/starts-with epi "bgrada")
+                      (s/starts-with epi "drelu_bgrad") (s/starts-with epi "dgelu_bgrad")))))
           ((equal v "KERNEL_LAUNCH") (not (klaunch-writes-ext? (cdr ts))))
           (t nil)))))
   ;; Parses EMBEDDING_BAG[_BWD] <p0> <vals> <offs> <w|none> <V> <B> <D> <mode_code> -> (idx kind mode p0 vals offs w V D -1 B).
@@ -440,13 +441,13 @@
   ;; True when string x occurs in xs.
   (def- str-member-p ((x str) (xs (list str))) -> bool
     (and (pairp xs) (or (equal x (car xs)) (str-member-p x (cdr xs)))))
-  ;; Returns (LT_GEMM_ACC, LT_GEMM bgradb, DCN cross launch) line counts.
+  ;; Returns (LT_GEMM_ACC, LT_GEMM bgradb / bgrada (incl. _tf32), DCN cross launch) line counts.
   (def count-fused-ops ((ops (list str)) (dcn-kids (list str)) (a i64) (b i64) (d i64)) -> (list i64)
     (if (null ops) (list a b d)
       (let ((l (car ops)))
         (count-fused-ops (cdr ops) dcn-kids
                          (if (s/starts-with l "LT_GEMM_ACC ") (fx+ a 1) a)
-                         (if (s/starts-with l "LT_GEMM bgradb ") (fx+ b 1) b)
+                         (if (or (s/starts-with l "LT_GEMM bgradb") (s/starts-with l "LT_GEMM bgrada")) (fx+ b 1) b)
                          (if (and (s/starts-with l "KERNEL_LAUNCH ") (str-member-p (cadr (s/split-ws l)) dcn-kids)) (fx+ d 1) d)))))
   ;; Kernel ids (as strings) of kcache entries whose key starts with pre.
   (def kcache-kids ((kc any) (ks (list any)) (pre str) (acc (list str))) -> (list str)

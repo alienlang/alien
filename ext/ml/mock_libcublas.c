@@ -145,7 +145,7 @@ static cublasStatus_t mock_gemm_dispatch(const char *fn, MockGemmDesc *d, int al
         const struct cublasContext *h = (const struct cublasContext *)d->handle;
         const MockStreamAbi *ms = (const MockStreamAbi *)(const void *)h->stream;
         if (ms && ms->magic == MOCK_STREAM_MAGIC && ms->enqueue_host) {
-            /* Only cublasSgemm_v2 and cublasGemmStridedBatchedEx use hooked streams;
+            /* Sgemm, GemmEx, and GemmStridedBatchedEx use hooked streams;
              * touch scalars under ASan before snapshotting into desc->alpha_v/beta_v. */
 #ifdef MOCK_CUBLAS_ASAN
             size_t ssz = (d->compute_type == CUBLAS_COMPUTE_64F) ? sizeof(double) : sizeof(float);
@@ -213,7 +213,7 @@ cublasStatus_t cublasGemmEx(cublasHandle_t h, cublasOperation_t ta, cublasOperat
                             cublasComputeType_t comp, cublasGemmAlgo_t algo) {
     (void)algo;
     MockGemmDesc d = {(int32_t)ta, (int32_t)tb, m, n, k, lda, ldb, ldc, 1, (int32_t)At, (int32_t)Bt, (int32_t)Ct, (int32_t)comp, 1, 0, 0, 0, h, a, b, A, B, C, 0, 0};
-    return mock_gemm_dispatch("cublasGemmEx", &d, 0);
+    return mock_gemm_dispatch("cublasGemmEx", &d, 1);
 }
 cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
                                           const void *a, const void *A, cudaDataType_t At, int lda, long long int sA,

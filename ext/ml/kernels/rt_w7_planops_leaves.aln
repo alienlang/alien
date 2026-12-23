@@ -570,7 +570,9 @@
   '(
     ;; Validates LT_GEMM / LT_GEMM_ACC and computes classic scratch plan.
     ;; slots[0..4] = (a, b, bias, c_in, aux). out[0..4] = (mn, act, flags, classic_need, gx).
-    ;; flags: bit0=epi, bit1=g_tmp, bit2=w_tmp, bit3=b_tmp, bit4=c_tmp, bit5=classic_scratch_ovf.
+    ;; bgrad epilogues (256 / 512 / 152 / 208) write a bias of blen = M (512) or N elements that may not alias
+    ;; A / B / aux bytes, be readonly or a KV pool; a mixed-dtype bgrad bias holds exactly blen elements.
+    ;; flags: bit0=epi, bit1=g_tmp, bit2=w_tmp, bit3=b_tmp, bit4=c_tmp, bit5=classic_scratch_ovf (bgrad: g_tmp only).
     (def w7_po_plan_lt_gemm ((sl (slice u8)) (ep i64) (odt i64) (m i64) (n i64) (k i64)
                              (out (slice u8 mut))) -> i64
       (if (or (slice-null? sl) (slice-null? out) (< (len sl) 240) (< (len out) 40)) (return -1))
@@ -598,7 +600,8 @@
                 (and (!= hb 0) (or (= (bit-and f2 2) 0) (and (!= d2 0) (!= d2 8) (!= d2 7))))
                 (and (!= hc 0) (or (= (bit-and f3 2) 0) (and (!= d3 0) (!= d3 8) (!= d3 7)))))
           (return -1))
-        (let* ((is_bg i64 (if (or (= ep 256) (= ep 152)) 1 0))
+        (let* ((is_bg i64 (if (or (= ep 256) (= ep 512) (= ep 152) (= ep 208)) 1 0))
+               (blen i64 (if (= ep 512) m n))
                (need_aux i64 (if (= ep 152) 1 0))
                (takes_b i64 (if (and (!= ep 1) (!= ep 2) (!= ep 32) (!= ep 65537)) 1 0))
                (is_fwd i64 (if (or (= ep 1) (= ep 4) (= ep 2) (= ep 6)
@@ -608,14 +611,17 @@
                (h2 i64 (load-u64 sl 136))
                (h4 i64 (load-u64 sl 232)))
           (if (or (!= takes_b hb) (and (!= hc 0) (= is_fwd 0)) (!= need_aux ha)
-                  (and (!= is_bg 0) (or (= h2 h0) (= h2 h1) (= h2 h4) (!= (bit-and f2 8) 0))))
+                  (and (!= is_bg 0) (or (= h2 h0) (= h2 h1) (= h2 h4) (!= (bit-and f2 12) 0)
+                                        (!= (call-leaf w7p_slots_ov sl 2 0) 0) (!= (call-leaf w7p_slots_ov sl 2 1) 0)
+                                        (!= (call-leaf w7p_slots_ov sl 2 4) 0))))
             (return -2))
           (let ((mk i64 (call-leaf w7p_mul_nn m k))
                 (kn i64 (call-leaf w7p_mul_nn k n))
                 (mn i64 (call-leaf w7p_mul_nn m n)))
             (if (or (<= m 0) (<= n 0) (<= k 0) (> m 2147483647) (> n 2147483647) (> k 2147483647)
                     (< mk 0) (< kn 0) (< mn 0) (< n0 mk) (< n1 kn)
-                    (and (!= hb 0) (< n2 n)) (and (!= hc 0) (< n3 mn)))
+                    (and (!= hb 0) (< n2 blen)) (and (!= is_bg 0) (!= d2 d0) (!= n2 blen))
+                    (and (!= hc 0) (< n3 mn)))
               (return -3))
             (if (!= need_aux 0)
               (let* ((ald i64 (bit-and (+ n 127) -128))
@@ -624,10 +630,10 @@
             (let* ((act i64 (if (or (= ep 2) (= ep 6)) 1
                               (if (or (= ep 32) (= ep 36)) 4
                                 (if (or (= ep 65537) (= ep 65540)) 2 0))))
-                   (epi i64 (if (or (!= hb 0) (!= hc 0) (!= act 0)) 1 0))
+                   (epi i64 (if (and (= is_bg 0) (or (!= hb 0) (!= hc 0) (!= act 0))) 1 0))
                    (gt i64 (if (!= d0 odt) 1 0))
                    (wt i64 (if (and (!= epi 0) (!= d0 0) (!= odt 0)) 1 0))
-                   (bt i64 (if (and (!= hb 0) (!= d2 0)) 1 0))
+                   (bt i64 (if (and (= is_bg 0) (!= hb 0) (!= d2 0)) 1 0))
                    (ct i64 (if (and (!= hc 0) (!= d3 0)) 1 0))
                    (fl i64 (bit-or epi (bit-or (shl gt 1) (bit-or (shl wt 2) (bit-or (shl bt 3) (shl ct 4))))))
                    (nb0 i64 (if (!= gt 0) (call-leaf w7p_tmp_bytes d0 mn) 0))

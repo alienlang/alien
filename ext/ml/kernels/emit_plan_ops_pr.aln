@@ -193,6 +193,45 @@
                     (cg/c-if (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 4))
                       (gemm-epi-gelu-tanh-stmts) nil))))))))))
 
+  ;; Predicate x == v over u64.
+  (def- u64-is ((x any) (v i64)) -> any
+    (cg/c-cmp 'eq 'u64 x (tbe/u64-lit v)))
+
+  ;; Emits act 7 / 8 (bias gradient): bias[o] = sum over q of c[o * so + q * si], M row sums of c[M, N] (act 7) or N
+  ;; column sums (act 8). a / b carry the c / bias dtype codes (0 f32, 1 bf16, 2 f16): 16-bit elements are loaded
+  ;; one at a time, so any element-aligned VIEW works, and bias is stored rounded to nearest even.
+  (def- bgrad-sum-stmt ((pM any) (pN any)) -> any
+    (let* ((act (tbe/v-i32 "act")) (row (tbe/v-bool "bg_row")) (one (tbe/i64-lit 1))
+           (sdt (tbe/v-u64 "a")) (bdt (tbe/v-u64 "b")) (acc (tbe/v-f32 "r_acc")) (o (tbe/v-i64 "o_idx"))
+           (e (tbe/v-i64 "e_idx")) (h (cg/c-var 'u16 "e_h")) (c (tbe/v-u64 "c")) (bias (tbe/v-u64 "bias")))
+      (cg/c-if (tbe/p-or (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 7)) (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 8)))
+          (list
+            (cg/c-let "bg_row" 'bool (cg/c-cmp 'eq 'i32 act (tbe/i32-lit 7)))
+            (cg/c-let "bg_cnt" 'i64 (cg/c-select 'i64 row pN pM))
+            (cg/c-let "bg_so" 'i64 (cg/c-select 'i64 row pN one))
+            (cg/c-let "bg_si" 'i64 (cg/c-select 'i64 row one pN))
+            (cg/c-for "o_idx" 'i64 (tbe/grid-1d-i64) (cg/c-select 'i64 row pM pN) (tbe/v-i64 "stride")
+              (list
+                (cg/c-let "r_acc" 'f32 (tbe/f32-lit 0.0))
+                (cg/c-for "q_idx" 'i64 (tbe/i64-lit 0) (tbe/v-i64 "bg_cnt") one
+                  (list
+                    (cg/c-let "e_idx" 'i64 (tbe/i64-add (tbe/i64-mul o (tbe/v-i64 "bg_so"))
+                                                        (tbe/i64-mul (tbe/v-i64 "q_idx") (tbe/v-i64 "bg_si"))))
+                    (cg/c-if (u64-is sdt 0)
+                      (list (cg/c-set "r_acc" 'f32 (tbe/f32-add acc (cg/c-ld 'f32 'global (tbe/ptr-off-i64 c e 2)))))
+                      (list
+                        (cg/c-let "e_h" 'u16 (cg/c-ld 'u16 'global (tbe/ptr-off-i64 c e 1)))
+                        (cg/c-set "r_acc" 'f32
+                                  (tbe/f32-add acc (cg/c-select 'f32 (u64-is sdt 1)
+                                                                (cg/c-bf16-to-f32 h) (cg/c-f16-to-f32 h))))))))
+                (cg/c-if (u64-is bdt 0)
+                  (list (cg/c-st 'global 'f32 (tbe/ptr-off-i64 bias o 2) acc))
+                  (list (cg/c-st 'global 'u16 (tbe/ptr-off-i64 bias o 1)
+                                 (cg/c-select 'u16 (u64-is bdt 1) (cg/c-f32-to-bf16 acc)
+                                              (cg/c-f32-to-f16 acc)))))))
+            (cg/c-return))
+          nil)))
+
   ;; Builds kernel 9: alien_pr_gemm_epi (fused bias/residual/activation + rank-1 K==1 product).
   (def k-pr-gemm-epi () -> cg/CabiKernel
     (let ((pM (tbe/v-i64 "M")) (pN (tbe/v-i64 "N")) (i (tbe/v-i64 "i"))
@@ -210,6 +249,7 @@
           (cg/c-let "total" 'i64 (tbe/i64-mul pM pN))
           (cg/c-let "stride" 'i64
                     (tbe/u64->i64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x))))
+          (bgrad-sum-stmt pM pN)
           (cg/c-for "i" 'i64 (tbe/grid-1d-i64) (tbe/v-i64 "total") (tbe/v-i64 "stride")
             (list
               (cg/c-let "off4" 'u64 (tbe/i64->u64 (tbe/i64-shl i 2)))
