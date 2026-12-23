@@ -12,17 +12,30 @@
     (or (fx= v 9) (fx= v 10) (fx= v 13) (and (fx>= v 32) (fx<= v 55295)) (and (fx>= v 57344) (fx<= v 65533))
         (and (fx>= v 65536) (fx<= v 1114111))))
 
-  ;; True when every byte of s[i..n) forms valid UTF-8 XML characters.
-  (def xml-chars-ok ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (cond
-          ((fx< b 32) (and (or (fx= b 9) (fx= b 10) (fx= b 13)) (xml-chars-ok s (fx+ i 1) n)))
-          ((fx< b 128) (xml-chars-ok s (fx+ i 1) n))
-          (t
-           (let ((k (utf8-len s i n)))
-             (and (fx> k 0) (not (and (fx= k 3) (nonchar-p s i))) (xml-chars-ok s (fx+ i k) n))))))))
+  ;; Advances i past ASCII 32..127 bytes 8 bytes at a time via fixnum SWAR + ctz.
+  (def- skip-xml-ascii ((s str) (i i64) (n i64)) -> i64
+    (if (fx<= (fx+ i 8) n)
+      (let* ((w0 (bytes-u32-at s i))
+             (m0 (fxand (fxor w0 (fx- w0 538976288)) 2155905152)))
+        (if (not (fx= m0 0))
+          (fx+ i (fxshr (i64-ctz m0) 3))
+          (let* ((w1 (bytes-u32-at s (fx+ i 4)))
+                 (m1 (fxand (fxor w1 (fx- w1 538976288)) 2155905152)))
+            (if (fx= m1 0) (skip-xml-ascii s (fx+ i 8) n) (fx+ (fx+ i 4) (fxshr (i64-ctz m1) 3))))))
+      i))
+
+  ;; True when every byte of s[i..n) forms valid UTF-8 XML characters, using 8-byte fixnum SWAR for ASCII.
+  (def xml-chars-ok ((s str) (i0 i64) (n i64)) -> bool
+    (let ((i (skip-xml-ascii s i0 n)))
+      (if (fx>= i n)
+        t
+        (let ((b (byte s i)))
+          (cond
+            ((fx< b 32) (and (or (fx= b 9) (fx= b 10) (fx= b 13)) (xml-chars-ok s (fx+ i 1) n)))
+            ((fx< b 128) (xml-chars-ok s (fx+ i 1) n))
+            (t
+             (let ((k (utf8-len s i n)))
+               (and (fx> k 0) (not (and (fx= k 3) (nonchar-p s i))) (xml-chars-ok s (fx+ i k) n)))))))))
 
   ;; Validates the entity reference at s[i] ('&'), returning the index after its ';' or -1.
   (def- xc-entity ((s str) (i i64) (n i64)) -> i64
@@ -37,13 +50,26 @@
             ((and (fx> (len nm) 1) (string-eq-at nm 0 "#")) (if (xml-code-p (dec-uint (sub nm 1 (len nm)))) (fx+ j 1) -1))
             (t -1))))))
 
-  ;; True when s[i..e) is valid attribute or text content (no '<', only valid entity references).
-  (def- xc-content-ok ((s str) (i i64) (e i64) (n i64)) -> bool
-    (cond
-      ((fx>= i e) t)
-      ((fx= (byte s i) 60) nil)
-      ((fx= (byte s i) 38) (let ((j (xc-entity s i n))) (and (fx> j 0) (fx<= j e) (xc-content-ok s j e n))))
-      (t (xc-content-ok s (fx+ i 1) e n))))
+  ;; Advances i past 4-byte runs containing neither pat1 nor pat2 (broadcast 32-bit patterns) via SWAR + ctz.
+  (def- skip-not2-u32 ((s str) (i i64) (e i64) (pat1 i64) (pat2 i64)) -> i64
+    (if (fx<= (fx+ i 4) e)
+      (let* ((w (bytes-u32-at s i))
+             (x1 (fxxor w pat1))
+             (x2 (fxxor w pat2))
+             (m (fxand (fxor (fxand (fx- x1 16843009) (fxxor x1 -1))
+                             (fxand (fx- x2 16843009) (fxxor x2 -1)))
+                       2155905152)))
+        (if (fx= m 0) (skip-not2-u32 s (fx+ i 4) e pat1 pat2) (fx+ i (fxshr (i64-ctz m) 3))))
+      i))
+
+  ;; True when s[i..e) is valid attribute or text content (no '<', only valid entity references), with 4-byte SWAR.
+  (def- xc-content-ok ((s str) (i0 i64) (e i64) (n i64)) -> bool
+    (let ((i (skip-not2-u32 s i0 e 1010580540 640034342)))
+      (cond
+        ((fx>= i e) t)
+        ((fx= (byte s i) 60) nil)
+        ((fx= (byte s i) 38) (let ((j (xc-entity s i n))) (and (fx> j 0) (fx<= j e) (xc-content-ok s j e n))))
+        (t (xc-content-ok s (fx+ i 1) e n)))))
 
   ;; True for a byte that may appear in an XML name.
   (def- xc-name-byte-p ((b i64)) -> bool
@@ -234,12 +260,13 @@
   (def xc-loop ((s str) (i i64) (n i64) (stack (list str)) (elems i64) (scripts i64)) -> (r/Result (pair i64 i64) str)
     (xc-loop-d s i n stack (length stack) elems scripts))
 
-  ;; Validates a text run s[i..e) (entities and ']]>' checks), returning nil when valid or an error message.
-  (def- xc-text-err ((s str) (i i64) (e i64) (n i64)) -> (? str)
-    (cond
-      ((fx>= i e) nil)
-      ((fx= (byte s i) 38)
-       (let ((j (xc-entity s i n)))
-         (if (or (fx< j 0) (fx> j e)) (cat "invalid entity reference at byte " (str i)) (xc-text-err s j e n))))
-      ((string-eq-at s i "]]>") (cat "']]>' in text at byte " (str i)))
-      (t (xc-text-err s (fx+ i 1) e n)))))
+  ;; Validates a text run s[i..e) (entities and ']]>' checks) using shared 4-byte SWAR skip.
+  (def- xc-text-err ((s str) (i0 i64) (e i64) (n i64)) -> (? str)
+    (let ((i (skip-not2-u32 s i0 e 640034342 1566399837)))
+      (cond
+        ((fx>= i e) nil)
+        ((fx= (byte s i) 38)
+         (let ((j (xc-entity s i n)))
+           (if (or (fx< j 0) (fx> j e)) (cat "invalid entity reference at byte " (str i)) (xc-text-err s j e n))))
+        ((string-eq-at s i "]]>") (cat "']]>' in text at byte " (str i)))
+        (t (xc-text-err s (fx+ i 1) e n))))))
