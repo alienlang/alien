@@ -1143,7 +1143,7 @@
       fn
       (let* ((valtbl (xa-air-fn-valtbl fn))
              (dm (xa-air-r4d3-all-defs blocks 0 nb (map)))
-             (dt (xa-air-v-dom-euler (nth 2 (xa-air-opt-blks-pri blocks bi)) nb))
+             (dt (xa-air-v-dom-euler (cdr (xa-air-opt-blks-rpo-idom blocks bi)) nb))
              (info (xa-air-opt-ac-find-loop 0 nb blocks bi dm valtbl dt)))
         (if (null info) fn (xa-air-opt-ac-apply fn info blocks bi valtbl dt))))))
 ;;; Modular Affine Chain Tree-Height Reduction & Low-32 Shift-Trunc Fold
@@ -1699,7 +1699,7 @@
         (let* ((vt (xa-air-fn-valtbl fn)) (sm (xa-air-r17ss-scan-sext-u blks 0 nb (vec) 0 0 vt (map))))
           (if (or (fx= (map-len sm) 0) (not (xa-air-r17ss-any-st-u blks 0 nb (vec) 0 0 sm)))
             fn
-            (let* ((idom (nth 2 (xa-air-opt-blks-pri blks (xa-air-fn-blkidx fn))))
+            (let* ((idom (cdr (xa-air-opt-blks-rpo-idom blks (xa-air-fn-blkidx fn))))
                    (dt (xa-air-v-dom-euler idom nb))
                    (cr (xa-air-r17ss-cnt-u blks 0 nb (vec) 0 0 sm dt (map) (map))))
               (if (fx= (map-len (car cr)) 0)
@@ -2181,7 +2181,7 @@
          (d2iv (xa-air-blk-insts d2b0)))
     (if (or (not (xa-air-opt-loop-enabled-p f-d3)) (fx< nb 6) (fx> nb 96) (fx< (vec-len iv0) 4) (fx< (vec-len d2iv) 4)
             (not (xa-air-r4-no-reg-p blks 0 nb)) (null (xa-air-r4d3-find-sites blks 0 nb d2nm -1 -1 -1))
-            (pairp (get (nth 0 (xa-air-opt-blks-pri blks bi)) 0))
+            (xa-air-r17sp-has-b0-back-p blks 0 nb (xa-air-blk-name b0))
             (has (xa-air-dbp-inst-tgts-blks blks 0 nb (map)) (str (xa-air-blk-name b0))))
       f-d3
       (let* ((i0 (vec-ref iv0 0))

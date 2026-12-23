@@ -2056,23 +2056,6 @@
        (let ((r (xa-air-opt-l-shl-factor-fn fn)))
          (if (eq r fn) fn (xa-air-opt-l-demanded-mask-fn (xa-air-opt-l-idx-disp-fn (xa-air-opt-l-ovf-cse-fn r))))))
       (t fn))))
-;; True when a dominator of block `b` (up to `n` steps) proves `k <=u len(vr)` via `(br (l.ule (i k2) N) ...)` with `k2 >= k`.
-(def xa-air-opt-bw-ule-dom-p (vr (k i64) (b i64) cx (n i64))
-  (let* ((p (get (vec-ref cx 5) b))
-         (tm (if (or (null p) (fx= p b)) nil (xa-air-blk-term (xa-air-opt-bw-blk p cx))))
-         (as (if (null tm) nil (xa-air-term-args tm))))
-    (cond
-      ((or (null tm) (fx<= n 0)) nil)
-      ((and (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br") (fx= (xa-list-len as) 3)
-            (equal (xa-air-opt-bw-rid (nth 1 as) cx) b) (not (equal (xa-air-opt-bw-rid (nth 2 as) cx) b))
-            (equal (get (vec-ref cx 3) b) (list p)) (equal (xa-air-opt-loop-def-op (nth 0 as) cx) "l.ule")
-            (let* ((ca (xa-air-opt-loop-def-args (nth 0 as) cx))
-                   (k2 (if (fx= (xa-list-len ca) 2) (xa-air-opt-loop-imm (nth 0 ca)) nil)))
-              (and (numberp k2) (fx>= k2 k) (xa-air-opt-licm-var-p (nth 1 ca))
-                   (equal (xa-air-opt-bw-count (nth 1 ca) p cx) vr))))
-       t)
-      (t (xa-air-opt-bw-ule-dom-p vr k p cx (fx- n 1))))))
-
 ;; True when any function in `fns` is compiled at strict `-O2` (`loop-opt` without `opt-size`).
 (def xa-air-any-o2-non-size-p (fns)
   (cond ((null fns) nil)

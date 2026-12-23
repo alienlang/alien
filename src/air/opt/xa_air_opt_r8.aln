@@ -274,7 +274,7 @@
       (if (or (fx< nb 3) (not (xa-air-r22-za-cand-p blks 0 nb 0))) fn
         (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn)) (pri (if (null pri0) (xa-air-opt-blks-pri-v blks bi) pri0)) (rpo (nth 1 pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn (let ((r (xa-air-r22-za-rpo rpo fn blks bi (let ((pv (nth 0 pri))) (if (vecp pv) (xa-air-opt-pv-to-map pv 0 nb (map)) pv)) (nth 2 pri) vt (if (null dm0) (xa-air-r4d3-all-defs blks 0 nb (map)) dm0)
-                       (xa-air-opt-count-uses-blks blks 0 nb (map)) (xa-air-r22-iref-blks blks 0 nb (map))
+                       (xa-air-opt-count-uses-blks-u blks 0 nb (vec) 0 0 (map)) (xa-air-r22-iref-blks blks 0 nb (map))
                        (if (xa-air-opt-sf-has-bp-p blks 1 nb) (xa-air-r18rf-build-eidx blks 0 nb (map) (map)) (cons (map) (map))) nb
                        (xa-air-r18rf-seed-params (xa-air-fn-params fn) (map)) (map) (map) (map) 0 nil)))
               (if (not (cdr r)) fn (xa-air-r22-za-rounds (xa-air-opt-l-cfg-dce (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn (car r)))) (fx- rem 1) nil nil)))))))))

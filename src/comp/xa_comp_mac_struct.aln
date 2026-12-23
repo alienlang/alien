@@ -6,10 +6,10 @@
 
 ;; Scans a string slice for any ASCII uppercase byte (`A`-`Z`) so frontend and macro scanners can skip
 ;; `string-downcase` on already-lowercase identifiers.
-(def xa-str-has-upper-p (s i n)
+(def xa-str-has-upper-p ((s str) (i i64) (n i64)) -> bool
   (if (fx>= i n)
     nil
-    (let ((c (at s i))) (if (and (fx>= c 65) (fx<= c 90)) t (xa-str-has-upper-p s (fx+ i 1) n)))))
+    (let ((c (byte s i))) (if (and (fx>= c 65) (fx<= c 90)) t (xa-str-has-upper-p s (fx+ i 1) n)))))
 
 ;; Records any `__xm_`, `__pl_`, or `__th_` symbol (case-insensitively) into the used-name AVL set so
 ;; macro gensyms never collide with user identifiers.

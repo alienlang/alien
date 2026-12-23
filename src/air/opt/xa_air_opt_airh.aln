@@ -347,13 +347,13 @@
      (xa-air-opt-pmap-put shr1-m d0 t))
     (t shr1-m)))
 
-;; Propagates intra-block facts and substitutions, recording predicate evidence for CFG edges.
+;; Propagates intra-block facts and Bloom-guarded substitutions, recording predicate evidence for CFG edges.
 ;; Carries the pre-catch snapshot and preserves the original instruction vector until an edit.
-(def- xa-air-opt-h-facts-insts ((insts vec) (i i64) (n i64) fm chk-m cond-m carcdr-m cint-m shr1-m subst pre-fm pre-chk has-ce acc chg mv-m)
+(def- xa-air-opt-h-facts-insts ((insts vec) (i i64) (n i64) fm chk-m cond-m carcdr-m cint-m shr1-m subst (sbm i64) pre-fm pre-chk has-ce acc chg mv-m)
   (if (fx>= i n)
-    (list (if chg (xa-air-list-to-vec (reverse acc)) insts) fm chk-m cond-m cint-m shr1-m subst chg pre-fm pre-chk has-ce carcdr-m)
+    (vec (if chg (xa-air-list-to-vec (reverse acc)) insts) fm chk-m cond-m cint-m shr1-m subst chg pre-fm pre-chk has-ce carcdr-m sbm)
     (let* ((orig (vec-ref insts i))
-           (ins0 (if (fx= (map-len subst) 0) orig (xa-air-opt-subst-inst orig subst)))
+           (ins0 (if (fx= sbm 0) orig (xa-air-opt-subst-inst-bm orig subst sbm)))
            (sub-chg (not (eq ins0 orig)))
            (dsts (vec-ref ins0 1))
            (op (vec-ref ins0 2))
@@ -366,7 +366,7 @@
         ((and (fx= (len opstr) 4) (fx= (char-code-at opstr 0) 99) (equal opstr "call"))
          (let* ((fm0 (if (and (stringp d0) (not (null facts0))) (xa-air-opt-fmap-add-list fm d0 facts0) fm))
                 (nfm (if (and (not (null mv-m)) (pairp dsts) (pairp (cdr dsts))) (xa-air-opt-h-mv-seed-fm opstr dsts args attrs mv-m fm0) fm0)))
-           (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m cond-m carcdr-m cint-m shr1-m subst pre-fm pre-chk has-ce
+           (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m cond-m carcdr-m cint-m shr1-m subst sbm pre-fm pre-chk has-ce
              (cond (chg (cons ins0 acc)) (sub-chg (cons ins0 (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil)) (or chg sub-chg) mv-m)))
         ((and (fx= (len opstr) 7) (fx= (char-code-at opstr 2) 99) (equal opstr "h.const")
               (pairp dsts) (null (cdr dsts)) (pairp args))
@@ -384,7 +384,7 @@
                          ((eq tg 'var) (let ((c0 (xa-air-opt-pmap-get cint-m (xa-air-v-op-arg1 a0))))
                                          (if (null c0) cint-m (xa-air-opt-pmap-put cint-m d0 (cdr c0)))))
                          (t cint-m))))
-           (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m cond-m carcdr-m ncint shr1-m subst pre-fm pre-chk has-ce
+           (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m cond-m carcdr-m ncint shr1-m subst sbm pre-fm pre-chk has-ce
              (cond (chg (cons nins acc)) ((or sub-chg fchg) (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))
              (or chg sub-chg fchg) mv-m)))
         (t
@@ -401,13 +401,14 @@
                 (if can-elide
                   (if (eq (xa-air-v-op-tag x-op) 'var)
                     (let ((nsubst (xa-air-opt-h-facts-check-subst subst chk-m d0 x-op kind)))
-                      (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m cond-m carcdr-m cint-m shr1-m nsubst npre-fm npre-chk nhas-ce
+                      (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m cond-m carcdr-m cint-m shr1-m nsubst
+                        (if (eq nsubst subst) sbm (xa-air-opt-bm-add sbm d0)) npre-fm npre-chk nhas-ce
                         (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t mv-m))
                     (let* ((kf (xa-air-opt-h-kind-to-fact kind))
                            (nfacts (if (null kf) facts0 (xa-air-opt-facts-add facts0 kf)))
                            (nins (xa-air-mk-inst dsts "h.const" (list x-op) nfacts (vec-ref ins0 5) attrs))
                            (nfm (xa-air-opt-fmap-add-list fm d0 nfacts)))
-                      (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce
+                      (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm chk-m cond-m carcdr-m cint-m shr1-m subst sbm npre-fm npre-chk nhas-ce
                         (if chg (cons nins acc) (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) t mv-m)))
                   (let* ((kf (xa-air-opt-h-kind-to-fact kind))
                          (nfacts (if (null kf) facts0 (xa-air-opt-facts-add facts0 kf)))
@@ -417,7 +418,7 @@
                          (xvar (if (eq (xa-air-v-op-tag x-op) 'var) (xa-air-v-op-arg1 x-op) nil))
                          (fm2 (xa-air-opt-h-facts-check-source xvar kf carcdr-m fm1))
                          (nchk (if (stringp xvar) (xa-air-opt-fmap-put-once chk-m (xa-air-opt-h-chk-key xvar kind) (list d0)) chk-m)))
-                    (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm2 nchk cond-m carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce
+                    (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm2 nchk cond-m carcdr-m cint-m shr1-m subst sbm npre-fm npre-chk nhas-ce
                       (cond (chg (cons nins acc)) ((or sub-chg fchg) (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))
                       (or chg sub-chg fchg) mv-m)))))
              (class
@@ -426,11 +427,11 @@
                      (truth (xa-air-opt-h-facts-test-truth class (xa-air-opt-h-op-facts x-op fm) kind)))
                 (if (eq truth 'unknown)
                   (let ((ncond (xa-air-opt-h-facts-test-source class cond-m d0 x-op kind)))
-                    (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m ncond carcdr-m cint-m shr1-m subst npre-fm npre-chk nhas-ce
+                    (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m ncond carcdr-m cint-m shr1-m subst sbm npre-fm npre-chk nhas-ce
                       (cond (chg (cons ins0 acc)) (sub-chg (cons ins0 (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))
                       (or chg sub-chg) mv-m))
                   (let ((nins (xa-air-opt-h-b1-fold-inst dsts (vec-ref ins0 5) attrs truth)))
-                    (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m (put cond-m d0 (list 'k truth)) carcdr-m cint-m shr1-m subst
+                    (xa-air-opt-h-facts-insts insts (fx+ i 1) n fm chk-m (put cond-m d0 (list 'k truth)) carcdr-m cint-m shr1-m subst sbm
                       npre-fm npre-chk nhas-ce (if chg (cons nins acc) (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) t mv-m)))))
              (t
               (let* ((single-dst (and (pairp dsts) (null (cdr dsts)))) (ol (len opstr)) (c2 (if (fx>= ol 3) (char-code-at opstr 2) 0))
@@ -455,7 +456,7 @@
                               (xa-air-opt-h-facts-shr1-map opstr d0 args cint-m shr1-m) shr1-m))
                      (ncond (if (and (stringp d0) (or (fx= ol 4) (fx= ol 5) (fx= ol 10)))
                               (xa-air-opt-h-note-cond-src cond-m opstr d0 args) cond-m)))
-                (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm nchk ncond ncarcdr ncint nshr1 subst npre-fm npre-chk2 nhas-ce
+                (xa-air-opt-h-facts-insts insts (fx+ i 1) n nfm nchk ncond ncarcdr ncint nshr1 subst sbm npre-fm npre-chk2 nhas-ce
                   (cond (chg (cons nins acc)) ((or sub-chg fchg) (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))
                   (or chg sub-chg fchg) mv-m))))))))))
 
@@ -842,12 +843,12 @@
 ;; Drives AIR-H forward fact propagation in RPO order, joining predecessors, isolating catch handlers,
 ;; and falling back to pre-catch immediate-dominator facts at loop headers. Uses dense `!vec` `exit-m`
 ;; when `use-v` (`nb <= 1024`) and `!map` `exit-map` fallback when `nb > 1024` to avoid Stage-0 O(nb^2) COW.
-(def- xa-air-opt-h-facts-rpo-loop (rpo (blocks vec) (succs-v vec) preds-m in-edges-m rpo-num idom lh-pfacts use-v (exit-m !vec) (exit-map !map) cond-m carcdr-m subst (blks-m !map) live-m mv-m pwl pacc)
+(def- xa-air-opt-h-facts-rpo-loop (rpo (blocks vec) (succs-v vec) preds-m in-edges-m rpo-num idom lh-pfacts use-v (exit-m !vec) (exit-map !map) cond-m carcdr-m subst (sbm i64) (blks-m !map) live-m mv-m pwl pacc)
   (cond
     ((pairp pwl)
      (let ((sn (if use-v (vec-ref exit-m (car pwl)) (get exit-map (car pwl)))))
        (xa-air-opt-h-facts-rpo-loop rpo blocks succs-v preds-m in-edges-m rpo-num idom lh-pfacts
-         use-v exit-m exit-map cond-m carcdr-m subst blks-m live-m mv-m (cdr pwl) (if (null sn) pacc (put pacc (car pwl) sn)))))
+         use-v exit-m exit-map cond-m carcdr-m subst sbm blks-m live-m mv-m (cdr pwl) (if (null sn) pacc (put pacc (car pwl) sn)))))
     ((null rpo) (list subst blks-m))
     (t
      (let* ((b (car rpo))
@@ -864,7 +865,7 @@
        (if need-pacc
          (let ((nps (if is-handler (xa-air-opt-h-edge-preds in-edges0 nil) rpreds)))
            (xa-air-opt-h-facts-rpo-loop rpo blocks succs-v preds-m in-edges-m rpo-num idom lh-pfacts
-             use-v exit-m exit-map cond-m carcdr-m subst blks-m live-m mv-m nps (map)))
+             use-v exit-m exit-map cond-m carcdr-m subst sbm blks-m live-m mv-m nps (map)))
          (let* ((lpm (if (null lh-pfacts) nil (get lh-pfacts b)))
                 (ap (if (or (null lpm) (null bparams0))
                       (cons bparams0 nil)
@@ -932,30 +933,12 @@
                             (fm0 (if (null fm1) (xa-air-opt-fmap-empty) fm1))
                             (ck0 (if (null ck1) (xa-air-opt-fmap-empty) ck1)))
                        (cons (if (null bparams) fm0 (xa-air-opt-h-seed-params bparams fm0)) ck0)))))
-                (ir (xa-air-opt-h-facts-insts insts 0 (vec-len insts) (car in-res) (cdr in-res) cond-m carcdr-m
-                      (car in-meta) (cdr in-meta) subst nil nil nil nil nil mv-m))
-                ;; Walk the 12-slot result once (a constant `nth` above 3 is a runtime call).
-                (ninsts (car ir))
-                (ir1 (cdr ir))
-                (efm (car ir1))
-                (ir2 (cdr ir1))
-                (echk (car ir2))
-                (ir3 (cdr ir2))
-                (ncond (car ir3))
-                (ir4 (cdr ir3))
-                (ecint (car ir4))
-                (ir5 (cdr ir4))
-                (eshr1 (car ir5))
-                (ir6 (cdr ir5))
-                (nsubst (car ir6))
-                (ir7 (cdr ir6))
-                (ichg (car ir7))
-                (ir8 (cdr ir7))
-                (ir9 (cdr ir8))
-                (ir10 (cdr ir9))
-                (has-ce (car ir10))
-                (ncarcdr (car (cdr ir10)))
-                (nterm (if (fx= (map-len nsubst) 0) term0 (xa-air-opt-subst-term term0 nsubst)))
+                ((ir vec) (xa-air-opt-h-facts-insts insts 0 (vec-len insts) (car in-res) (cdr in-res) cond-m carcdr-m
+                            (car in-meta) (cdr in-meta) subst sbm nil nil nil nil nil mv-m))
+                (ninsts (vec-ref ir 0)) (efm (vec-ref ir 1)) (echk (vec-ref ir 2)) (ncond (vec-ref ir 3))
+                (ecint (vec-ref ir 4)) (eshr1 (vec-ref ir 5)) (nsubst (vec-ref ir 6)) (ichg (vec-ref ir 7))
+                (has-ce (vec-ref ir 10)) (ncarcdr (vec-ref ir 11)) (nsbm (vec-ref ir 12))
+                (nterm (if (fx= nsbm 0) term0 (xa-air-opt-subst-term-bm term0 nsubst nsbm)))
                 (bchg (or pchg ichg (not (eq nterm term0))))
                 (has-out (not (null (vec-ref succs-v b))))
                 (nlive (cond
@@ -963,11 +946,11 @@
                          (dead-p (put live-m b 'none))
                          (t (let ((ls (xa-air-opt-h-decided-succ nterm ncond)))
                               (if (null ls) live-m (put live-m b ls))))))
-                (snap (if has-out (vec efm echk (cons ecint eshr1) (if has-ce (car ir8) nil) (if has-ce (car ir9) nil)) nil)))
+                (snap (if has-out (vec efm echk (cons ecint eshr1) (if has-ce (vec-ref ir 8) nil) (if has-ce (vec-ref ir 9) nil)) nil)))
            (xa-air-opt-h-facts-rpo-loop (cdr rpo) blocks succs-v preds-m in-edges-m rpo-num idom lh-pfacts
              use-v (if (and has-out use-v) (vec-set exit-m b snap) exit-m)
              (if (and has-out (not use-v)) (put exit-map b snap) exit-map)
-             ncond ncarcdr nsubst
+             ncond ncarcdr nsubst nsbm
              (if bchg (put blks-m b (xa-air-mk-blk b bname bparams ninsts nterm battrs)) blks-m)
              nlive mv-m nil nil)))))))
 
@@ -1035,14 +1018,13 @@
          (insts (vec-ref blk 4))
          (term (vec-ref blk 5))
          (rr (cons (list 0) (put (map) 0 0)))
-         (ir (xa-air-opt-h-facts-insts insts 0 (vec-len insts)
-               (xa-air-opt-h-seed-params params (xa-air-opt-fmap-empty)) (xa-air-opt-fmap-empty)
-               (map) (map) (xa-air-opt-pmap-empty) (xa-air-opt-pmap-empty) (map) nil nil nil nil nil mv-m))
-         (ir6 (cddr (cddr (cddr ir))))
-         (nsubst (car ir6))
-         (nt (if (fx= (map-len nsubst) 0) term (xa-air-opt-subst-term term nsubst))))
-    (if (or (cadr ir6) (not (eq term nt)))
-      (list (vec (xa-air-mk-blk 0 (vec-ref blk 2) params (car ir) nt (vec-ref blk 6))) t rr)
+         ((ir vec) (xa-air-opt-h-facts-insts insts 0 (vec-len insts)
+                     (xa-air-opt-h-seed-params params (xa-air-opt-fmap-empty)) (xa-air-opt-fmap-empty)
+                     (map) (map) (xa-air-opt-pmap-empty) (xa-air-opt-pmap-empty) (map) 0 nil nil nil nil nil mv-m))
+         (nsubst (vec-ref ir 6)) (nsbm (vec-ref ir 12))
+         (nt (if (fx= nsbm 0) term (xa-air-opt-subst-term-bm term nsubst nsbm))))
+    (if (or (vec-ref ir 7) (not (eq term nt)))
+      (list (vec (xa-air-mk-blk 0 (vec-ref blk 2) params (vec-ref ir 0) nt (vec-ref blk 6))) t rr)
       (list blocks nil rr))))
 
 ;; Executes AIR-H fact propagation and guard elimination with optional multi-value return-slot facts `mv-m`.
@@ -1068,14 +1050,14 @@
          (idom (if has-loop
                  (if (i64-vecp rpo-num)
                    (xa-air-opt-idom-dense-pv-v rpo preds-m nb rpo-num)
-                   (xa-air-v-compute-idom-loop rpo (xa-air-opt-pv-to-map preds-m 0 nb (map)) (put (map) 0 0) (xa-air-opt-rn-map rpo rpo-num)))
+                   (xa-air-opt-idom-s-run rpo preds-m rpo-num))
                  (map)))
          (lhs (if has-loop (xa-air-opt-h-find-lh-bparams rpo blocks preds-m in-edges-m rpo-num nil) nil))
          (lh-pfacts (if (null lhs) nil (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (map) 3 mv-m)))
          (all-vis (fx= (xa-air-opt-rn-count rpo-num) nb))
          (use-v (xa-dense-alloc-ok-p nb))
          (res (xa-air-opt-h-facts-rpo-loop rpo blocks (nth 0 hcfg) preds-m in-edges-m (if all-vis nil rpo-num)
-                idom lh-pfacts use-v (if use-v (xa-air-mk-vec-fill nb nil) (vec)) (map) (map) (map) (map) (map) (map) mv-m nil nil))
+                idom lh-pfacts use-v (if use-v (xa-air-mk-vec-fill nb nil) (vec)) (map) (map) (map) (map) 0 (map) (map) mv-m nil nil))
          (subst (nth 0 res))
          (blks-m (nth 1 res))
          (changed (fx> (map-len blks-m) 0))

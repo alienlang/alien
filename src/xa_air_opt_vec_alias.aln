@@ -1687,7 +1687,7 @@
 ;; Dominator-tree RPO walk for `xa-air-opt-imm-len-cse-fn`.
 (def- xa-air-ilc-rpo (rpo (blks vec) idom vt def-m len-ok out-lm sub-m edits chg)
   (if (null rpo) (list edits sub-m chg)
-    (let* ((b (car rpo)) (blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (id (if (fx= b 0) nil (get idom b)))
+    (let* ((b (car rpo)) (blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (id (if (fx= b 0) nil (xa-air-opt-dp-idom-at idom b)))
            (lm0 (if (and (numberp id) (has out-lm id)) (get out-lm id) (map)))
            (r (xa-air-ilc-iv iv 0 (vec-len iv) vt def-m len-ok lm0 sub-m nil nil))
            (ed1 (if (nth 3 r) (put edits b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk))) edits)))
@@ -1707,10 +1707,10 @@
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 2) (not (xa-air-ilc-has-cand-p blks 0 nb (vec) 0 0 0 0))) fn
-        (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)))
+        (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((def-m (xa-air-r4d3-all-defs blks 0 nb (map)))
-                   (r (xa-air-ilc-rpo rpo blks (nth 2 pri) vt def-m (xa-air-ilc-hdr-safe-p blks 0 nb (vec) 0 0 vt (xa-air-opt-fn-raw-call-p fn)) (map) (map) (map) nil)))
+                   (r (xa-air-ilc-rpo rpo blks (cdr pri) vt def-m (xa-air-ilc-hdr-safe-p blks 0 nb (vec) 0 0 vt (xa-air-opt-fn-raw-call-p fn)) (map) (map) (map) nil)))
               (if (not (nth 2 r)) fn
                 (xa-air-opt-l-cfg-dce (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn
                   (xa-air-opt-apply-subst-blks (xa-air-r2-apply-edits blks 0 nb (nth 0 r) nil) 0 nb (nth 1 r) nil))))))))))))
@@ -1857,7 +1857,7 @@
                (lim (if (stringp c1) (xa-r23-v (cadr la)) nil))
                (li (if (stringp lim) (xa-air-spb-lim-info lim def-m vt) nil))
                (b2id (if (pairp li) (get bi (xa-air-v-op-arg1 (nth 1 tas))) nil))
-               (hp (if (and (numberp b2id) (not (fx= b2id b)) (equal (get pred-cnt b2id) 1)
+               (hp (if (and (numberp b2id) (not (fx= b2id b)) (equal (xa-air-opt-dp-pc-at pred-cnt b2id) 1)
                             (not (has edits b2id)) (not (has skip-m b2id)))
                      (xa-air-spb-hop-info b b2id blks bi edits skip-m) nil))
                (b2bid (if (pairp hp) (nth 0 hp) -1))
@@ -1932,7 +1932,7 @@
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (bi (xa-air-fn-blkidx fn)))
       (if (or (fx< nb 3) (not (xa-air-spb-has-pair-p blks 0 nb bi))) fn
         (let* ((vt (xa-air-fn-valtbl fn))
-               (pred-cnt (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
+               (pred-cnt (xa-air-opt-l-dp-pred-counts-v blks nb bi t))
                (def-m (xa-air-r4d3-all-defs blks 0 nb (map)))
                (ub-m (xa-air-spb-ub-blks blks 0 nb (vec) 0 0 0 (map)))
                (r (xa-air-spb-scan blks 0 nb bi pred-cnt def-m ub-m vt 0 0 0 (map) (map) (map) nil nil)))
@@ -2983,7 +2983,7 @@
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)) (at (xa-air-fn-attrs fn)))
     (if (or (fx< nb 4) (fx> nb 1600) (xa-air-v-has-attr-p at "tgt-wasm") (xa-air-v-has-attr-p at "opt-size")
             (xa-air-v-has-attr-p at "wproof-body") (not (xa-air-r2h-si-has-cand-p blks 1 nb)) (xa-air-opt-has-handler-p blks 0 nb) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
-      (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+      (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)) (idom (cdr pri)))
         (if (or (not (fx= (xa-list-len rpo) nb)) (xa-air-opt-rpo-has-hcase-p rpo blks)) fn
           (let* ((hm (xa-air-opt-licm-backedges rpo blks bi idom (map))) (hdrs (reverse (xa-air-opt-licm-headers rpo hm nil))))
             (if (null hdrs) fn
