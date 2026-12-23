@@ -484,8 +484,7 @@ theorem cheney_copyPtr_preserves_wellformed (fromH : GHeap) (st : CheneyState)
             refine ⟨obj, hfx, ?_⟩
             have hyLt : y < st.toHeap.length := hwf.fwdBounds x y hrest
             have hgetEq : st'.toHeap[y]? = st.toHeap[y]? := by
-              change (st.toHeap ++ [origObj])[y]? = st.toHeap[y]?
-              exact List.getElem?_append_left hyLt
+              grind
             change (if y < st.scanIdx then _ else _)
             split
             · rename_i hlt
@@ -1533,9 +1532,7 @@ theorem chunkAt_level12_lt_16 (h : Nat) : chunkAt h 12 < 16 := by
     rw [Nat.shiftRight_eq_div_pow]
   rw [hshr]
   have hlt16 : hash64 h / 2 ^ 60 < 16 := by
-    have hpow : (2 : Nat) ^ 64 = 16 * 2 ^ 60 := by decide
-    rw [hpow] at h64
-    exact Nat.div_lt_of_lt_mul h64
+    omega
   rw [Nat.mod_eq_of_lt (by omega)]
   exact hlt16
 
@@ -2291,11 +2288,7 @@ private theorem makeTwoBranch_valid (hash : K → Nat) (depth i₁ i₂ : Nat)
     refine ⟨hbmLt, hbm12, by simp [hpop], fun j hj hbj => ?_⟩
     rw [Nat.testBit_or, testBit_bitAt, testBit_bitAt] at hbj
     have hcases : j = i₁ ∨ j = i₂ := by
-      by_cases h1 : i₁ = j
-      · exact Or.inl h1.symm
-      · by_cases h2 : i₂ = j
-        · exact Or.inr h2.symm
-        · simp [h1, h2] at hbj
+      grind
     rcases hcases with hj1 | hj2
     · subst j
       have hidx : compressIdx (bitAt i₁ ||| bitAt i₂) i₁ = 0 := by
@@ -2319,11 +2312,7 @@ private theorem makeTwoBranch_valid (hash : K → Nat) (depth i₁ i₂ : Nat)
     refine ⟨hbmLt, hbm12, by simp [hpop], fun j hj hbj => ?_⟩
     rw [Nat.testBit_or, testBit_bitAt, testBit_bitAt] at hbj
     have hcases : j = i₁ ∨ j = i₂ := by
-      by_cases h1 : i₁ = j
-      · exact Or.inl h1.symm
-      · by_cases h2 : i₂ = j
-        · exact Or.inr h2.symm
-        · simp [h1, h2] at hbj
+      grind
     rcases hcases with hj1 | hj2
     · subst j
       have hidx : compressIdx (bitAt i₁ ||| bitAt i₂) i₁ = 1 := by
@@ -2506,6 +2495,27 @@ private theorem hamtDelAt_allLeaves [DecidableEq K] (hash : K → Nat) (P : Nat 
     · exact hm
 termination_by MAX_DEPTH - depth
 
+/-- Replacing the child at a set bitmap slot by a valid, correctly-routed subtree keeps a branch valid. -/
+private theorem valid_branch_replace (hash : K -> Nat) {depth bm i : Nat} {children : List (Hamt K V)}
+    {c : Hamt K V} (hlt : depth < MAX_DEPTH) (hbmLt : bm < 2 ^ 32) (hbm12 : depth = 12 -> bm < 2 ^ 16)
+    (hlen : children.length = popcnt32 bm)
+    (hkids : forall j, j < 32 -> bm.testBit j = true -> exists c, children[compressIdx bm j]? = some c /\
+      ValidHamtAt hash (depth + 1) c /\ AllLeaves (fun h => chunkAt h depth = j) c)
+    (hiLt : i < 32) (hbi : bm.testBit i = true)
+    (hv : ValidHamtAt hash (depth + 1) c) (hl : AllLeaves (fun h => chunkAt h depth = i) c) :
+    ValidHamtAt hash depth (.branch bm (listReplaceAt children (compressIdx bm i) c)) := by
+  have hidxLt : compressIdx bm i < children.length := by rw [hlen]; exact popcnt_compress_idx_lt bm i hiLt hbi
+  rw [ValidHamtAt.eq_def]
+  simp only [hlt, reduceDIte]
+  refine And.intro hbmLt (And.intro hbm12 (And.intro (by rw [listReplaceAt_length, hlen]) fun j hj hbj => ?_))
+  by_cases hji : j = i
+  . subst hji; exact .intro c (And.intro (listReplaceAt_getElem?_self children _ _ hidxLt) (And.intro hv hl))
+  . have hk := hkids j hj hbj
+    cases hk; rename_i cj hcj
+    refine .intro cj (And.intro ?_ hcj.2)
+    rw [listReplaceAt_getElem?_ne children _ _ _ (compressIdx_ne_of_ne_set bm j i hj hiLt hji hbj hbi)]
+    exact hcj.1
+
 private theorem hamtPutAt_valid [DecidableEq K] (hash : K → Nat) (depth : Nat)
     (m : Hamt K V) (k : K) (v : V)
     (hv : ValidHamtAt hash depth m) (hpath : AllLeaves (SamePathAt depth (hash k)) m) :
@@ -2568,20 +2578,7 @@ private theorem hamtPutAt_valid [DecidableEq K] (hash : K → Nat) (depth : Nat)
         have hvChild' := hamtPutAt_valid hash (depth + 1) child k v hvChild hpathChild'
         have hlChild' := hamtPutAt_allLeaves hash (fun h => chunkAt h depth = i) (depth + 1)
           child k v hlChild rfl
-        have hidxLt : idx < children.length := by
-          rw [hlen]; exact popcnt_compress_idx_lt bm i hiLt hbi
-        rw [ValidHamtAt.eq_def]
-        simp only [hlt, ↓reduceDIte]
-        refine ⟨hbmLt, hbm12, by rw [listReplaceAt_length, hlen], fun j hj hbj => ?_⟩
-        by_cases hji : j = i
-        · subst hji
-          exact ⟨hamtPutAt hash (depth + 1) child k v,
-            listReplaceAt_getElem?_self children idx _ hidxLt, hvChild', hlChild'⟩
-        · have hidxNe : compressIdx bm j ≠ idx :=
-            compressIdx_ne_of_ne_set bm j i hj hiLt hji hbj hbi
-          rcases hkids j hj hbj with ⟨cj, hgetJ, hvJ, hlJ⟩
-          exact ⟨cj, by rw [listReplaceAt_getElem?_ne children idx (compressIdx bm j) _ hidxNe, hgetJ],
-            hvJ, hlJ⟩
+        exact valid_branch_replace hash hlt hbmLt hbm12 hlen hkids hiLt hbi hvChild' hlChild'
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte]
         let bm' := bm ||| bitAt i
@@ -2727,10 +2724,8 @@ private theorem hamtDelAt_valid [DecidableEq K] (hash : K → Nat) (depth : Nat)
           child k hlChild
         have hidxLt : idx < children.length := by
           rw [hlen]; exact popcnt_compress_idx_lt bm i hiLt hbi
-        cases hchild' : hamtDelAt hash (depth + 1) child k with
-        | empty =>
-          dsimp only
-          let bm' := bm ^^^ bitAt i
+        split
+        . let bm' := bm ^^^ bitAt i
           cases hrem : listRemoveAt children idx with
           | nil =>
             simp only [List.isEmpty_nil, ↓reduceIte]
@@ -2784,48 +2779,7 @@ private theorem hamtDelAt_valid [DecidableEq K] (hash : K → Nat) (depth : Nat)
               exact ⟨cj, by
                 rw [listRemoveAt_getElem?_ge children idx _ hgeIdx, hcompEq, hgetJ],
                 hvJ, hlJ⟩
-        | leaf h' k' v' =>
-          rw [hchild'] at hvChild' hlChild'
-          rw [ValidHamtAt.eq_def]
-          simp only [hlt, ↓reduceDIte]
-          refine ⟨hbmLt, hbm12, by rw [listReplaceAt_length, hlen], fun j hj hbj => ?_⟩
-          by_cases hji : j = i
-          · subst hji
-            exact ⟨.leaf h' k' v', listReplaceAt_getElem?_self children idx _ hidxLt,
-              hvChild', hlChild'⟩
-          · have hidxNe : compressIdx bm j ≠ idx :=
-              compressIdx_ne_of_ne_set bm j i hj hiLt hji hbj hbi
-            rcases hkids j hj hbj with ⟨cj, hgetJ, hvJ, hlJ⟩
-            exact ⟨cj, by rw [listReplaceAt_getElem?_ne children idx _ _ hidxNe, hgetJ],
-              hvJ, hlJ⟩
-        | collision bm' h' b' =>
-          rw [hchild'] at hvChild' hlChild'
-          rw [ValidHamtAt.eq_def]
-          simp only [hlt, ↓reduceDIte]
-          refine ⟨hbmLt, hbm12, by rw [listReplaceAt_length, hlen], fun j hj hbj => ?_⟩
-          by_cases hji : j = i
-          · subst hji
-            exact ⟨.collision bm' h' b', listReplaceAt_getElem?_self children idx _ hidxLt,
-              hvChild', hlChild'⟩
-          · have hidxNe : compressIdx bm j ≠ idx :=
-              compressIdx_ne_of_ne_set bm j i hj hiLt hji hbj hbi
-            rcases hkids j hj hbj with ⟨cj, hgetJ, hvJ, hlJ⟩
-            exact ⟨cj, by rw [listReplaceAt_getElem?_ne children idx _ _ hidxNe, hgetJ],
-              hvJ, hlJ⟩
-        | branch bm' cs' =>
-          rw [hchild'] at hvChild' hlChild'
-          rw [ValidHamtAt.eq_def]
-          simp only [hlt, ↓reduceDIte]
-          refine ⟨hbmLt, hbm12, by rw [listReplaceAt_length, hlen], fun j hj hbj => ?_⟩
-          by_cases hji : j = i
-          · subst hji
-            exact ⟨.branch bm' cs', listReplaceAt_getElem?_self children idx _ hidxLt,
-              hvChild', hlChild'⟩
-          · have hidxNe : compressIdx bm j ≠ idx :=
-              compressIdx_ne_of_ne_set bm j i hj hiLt hji hbj hbi
-            rcases hkids j hj hbj with ⟨cj, hgetJ, hvJ, hlJ⟩
-            exact ⟨cj, by rw [listReplaceAt_getElem?_ne children idx _ _ hidxNe, hgetJ],
-              hvJ, hlJ⟩
+        . exact valid_branch_replace hash hlt hbmLt hbm12 hlen hkids hiLt hbi hvChild' hlChild'
     · simp only [hlt, ↓reduceDIte] at hv
 termination_by MAX_DEPTH - depth
 
