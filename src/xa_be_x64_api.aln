@@ -1027,7 +1027,7 @@
                 (xa-be-x64-gs-rebuild iv 0 n g0 nil)
                 ir))))))))
 
-;;; ---- Proven-nonzero l.ctz operands (tzcnt with no zero guard) ----
+;;; ---- Proven-nonzero l.ctz operands (bare bsf with no zero fix-up) ----
 
 ;; Counts the `(blk-ref name ...)` operands naming each block anywhere in the worklist of operand trees, so a block
 ;; reached by any branch, switch arm or handler edge other than the one being examined is never treated as single-entry.
@@ -1183,7 +1183,7 @@
 
 ;; Map of the `l.ctz` destinations whose i64 operand is nonzero on every path: the ctz sits in the sole successor
 ;; reached when a dominating `v != k` branch holds, and its operand is v (k = 0) or a value zero only at v = k.
-;; Returns nil for functions without l.ctz. The x86-64 backend then emits a bare tzcnt (op 189).
+;; Returns nil for functions without l.ctz. Outside BMI2 clones x86-64 emits a bare bsf (78).
 (def- xa-be-x64-nz-ctz-map (air-fn)
   (let* ((blks (xa-air-fn-blocks air-fn)) (n (xa-air-v-nblks blks)))
     (if (or (fx= n 0) (not (xa-be-x64-nzc-has-ctz-p blks 0 n)))
