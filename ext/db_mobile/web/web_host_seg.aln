@@ -18,12 +18,6 @@
       0
       (progn (ffi-write-u8 st i 0) (zero-state st (fx+ i 1)))))
 
-  ;; Copy n bytes from src[0..n) into dst[0..n).
-  (def- copy-bytes ((dst int) (src int) (i i64) (n i64)) -> i64 !ffi
-    (if (fx>= i n)
-      0
-      (progn (ffi-write-u8 dst i (ffi-read-u8 src i)) (copy-bytes dst src (fx+ i 1) n))))
-
   ;; Request next ADRS directory entry, or finish with EOF check (or immediate OK for adrs-only).
   (def- next-adrs-tbl ((st int) (out-req int)) -> i64 !ffi
     (let ((tbl (ffi-read-u32 st 48))
@@ -103,7 +97,7 @@
                       (wc/write-u32-le! st 0 1)
                       (emit-req out-req 80 ch 1))))
                 (progn
-                  (copy-bytes (+ st 4224) buf 0 80)
+                  (wc/copy-b! (+ st 4224) 0 buf 0 0 80)
                   (wc/write-u32-le! st 0 3)
                   (emit-req out-req (fx+ 80 pay-len) ft-len 1)))))))))
 
@@ -134,7 +128,7 @@
       (if (or (not (fx= rc 0)) (fx> nb 1024))
         -4
         (progn
-          (copy-bytes (+ st 128) (+ buf 16) 0 (fx* nb 4))
+          (wc/copy-b! (+ st 128) 0 buf 16 0 (fx* nb 4))
           (wc/write-u32-le! st 32 0)
           (if (fx= nb 0)
             (start-adrs-or-eof st out-req)
