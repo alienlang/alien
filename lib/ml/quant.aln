@@ -36,6 +36,7 @@
       (t (cons 'err (cat "quantize-weight!: unsupported scheme " (symbol-to-string scheme))))))
 
   ;; Returns t iff QGEMM execution mode is compatible with packed weight scheme.
+  ;; @opt-hot
   (def- mode-compatible-p ((mode sym) (packed-scheme sym)) -> bool
     (cond
       ((or (eq mode 'q8_0) (eq mode 'q8_vnni)) (eq packed-scheme 'q8_0))
@@ -48,27 +49,30 @@
   ;; Compute exact packed bytes per row for scheme, including scales, using overflow-free integer arithmetic.
   (def- packed-row-bytes ((scheme sym) (k i64) (gsz i64)) -> any
     (cond
-      ((eq scheme 'ggml_q8_0) (* (fx/ k 32) 34))
-      ((eq scheme 'ggml_q4_0) (* (fx/ k 32) 18))
+      ((eq scheme 'ggml_q8_0) (* (fxshr k 5) 34))
+      ((eq scheme 'ggml_q4_0) (* (fxshr k 5) 18))
       ((fx= gsz 0) (+ k 4))
-      (t (+ (fx/ k 2) (* (fx/ k gsz) 4)))))
+      (t (+ (fxshr k 1) (* (fx/ k gsz) 4)))))
 
   ;; Rows a GGUF packing allocates: n rounded up to whole 32-row panel pairs without fixnum wraparound.
   (def- ggml-alloc-rows ((n i64)) -> any
-    (* 32 (/ (+ n 31) 32)))
+    (if (fx= (fxand n -33554432) 0) (fxshl (fxshr (fx+ n 31) 5) 5) (* 32 (/ (+ n 31) 32))))
 
   ;; Returns (list w-dtype w-numel s-dtype s-numel), the daemon extents of qw's packed handles, so
   ;; static plans can type-check borrowed QGEMM operands at capture.
+  ;; @opt-hot
   (def quant-packed-extents ((qw QuantWeight)) -> (list any)
-    (let* ((sch (quantweight-scheme qw))
-           (n (quantweight-n qw))
-           (k (quantweight-k qw))
-           (gs (quantweight-group-size qw)))
+    (let* ((sch (quantweight-scheme qw)) (n (quantweight-n qw)) (k (quantweight-k qw))
+           (gs (quantweight-group-size qw)) (fast (fx= (fxand (fxor n k) -33554432) 0)))
       (cond
         ((quant-ggml-scheme-p sch)
-         (let ((blocks (* (ggml-alloc-rows n) (fx/ k 32))))
-           (list "u8" (* blocks (if (eq sch 'ggml_q8_0) 32 16)) "f16" blocks)))
-        ((fx= gs 0) (list "u8" (* n k) "f32" n))
+         (if fast
+           (let ((blocks (fx* (fxshl (fxshr (fx+ n 31) 5) 5) (fxshr k 5))))
+             (list "u8" (fxshl blocks (if (eq sch 'ggml_q8_0) 5 4)) "f16" blocks))
+           (let ((blocks (* (ggml-alloc-rows n) (fx/ k 32))))
+             (list "u8" (* blocks (if (eq sch 'ggml_q8_0) 32 16)) "f16" blocks))))
+        ((fx= gs 0) (list "u8" (if fast (fx* n k) (* n k)) "f32" n))
+        (fast (list "u8" (fx* n (fxshr k 1)) "f32" (fx* n (fx/ k gs))))
         (t (list "u8" (* n (fx/ k 2)) "f32" (* n (fx/ k gs)))))))
 
   ;; Packs a GGUF tensor already resident as raw u8 blocks (n rows x k/32 blocks of 34 or 18 bytes) into
@@ -183,6 +187,7 @@
   ;; Returns the QGEMM mode that runs qw under the model mode: the model mode when it fits the packed
   ;; scheme (q8_vnni on q8_0 packs), else the packed scheme's own kernel, so a q4 model's q8_0 fallback
   ;; projections (K not group-aligned) still dispatch correctly.
+  ;; @opt-hot
   (def quant-run-mode ((mode sym) (qw QuantWeight)) -> sym
     (if (mode-compatible-p mode (quantweight-scheme qw)) mode (quantweight-scheme qw)))
 
