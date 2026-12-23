@@ -92,13 +92,7 @@ theorem tlsRecordLimit_pos (c : TlsCipherSuite) : 0 < tlsRecordLimit c := by
   cases c <;> exact Nat.pow_pos (by decide)
 
 theorem tlsRecordLimit_le_seqMax (c : TlsCipherSuite) : tlsRecordLimit c <= TLS_SEQ_MAX := by
-  cases c with
-  | aes128GcmSha256 =>
-    have h1 : 2 ^ 23 < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by decide)
-    simp only [tlsRecordLimit, TLS_SEQ_MAX]; omega
-  | chacha20Poly1305Sha256 =>
-    have h1 : 2 ^ 36 < 2 ^ 64 := Nat.pow_lt_pow_right (by decide) (by decide)
-    simp only [tlsRecordLimit, TLS_SEQ_MAX]; omega
+  cases c <;> decide
 
 /-- RFC 8446 Section 5.3 per-record nonce: `iv XOR seq`. -/
 def tlsNonce (iv seq : Nat) : Nat := iv ^^^ seq
@@ -117,18 +111,9 @@ theorem tls_key_nonce_unique
     (hEq : (keyAt e1, tlsNonce (ivAt e1) s1) = (keyAt e2, tlsNonce (ivAt e2) s2)) :
     (e1, s1) = (e2, s2) := by
   have hK : keyAt e1 = keyAt e2 := congrArg Prod.fst hEq
-  have hN : tlsNonce (ivAt e1) s1 = tlsNonce (ivAt e2) s2 := congrArg Prod.snd hEq
-  have he : e1 = e2 := by
-    by_cases h : e1 = e2
-    · exact h
-    · have hne : (e1 != e2) = true := bne_iff_ne.mpr h
-      have hkne := hKeySep e1 e2 hne
-      have hkne' : keyAt e1 ≠ keyAt e2 := bne_iff_ne.mp hkne
-      exact absurd hK hkne'
+  have he : e1 = e2 := Decidable.byContradiction fun h => bne_iff_ne.mp (hKeySep e1 e2 (bne_iff_ne.mpr h)) hK
   subst he
-  have hs : s1 = s2 := tlsNonce_injective (ivAt e1) s1 s2 hN
-  subst hs
-  rfl
+  rw [tlsNonce_injective (ivAt e1) s1 s2 (congrArg Prod.snd hEq)]
 
 /-- Strict lexicographic ordering on `(epoch, seq)` coordinates. -/
 def pairLt (a b : Nat × Nat) : Prop :=
@@ -151,6 +136,20 @@ theorem pairLt_ne {a b : Nat × Nat} (h : pairLt a b) : a ≠ b := by
   intro heq
   subst heq
   exact pairLt_irrefl a h
+
+private theorem hist_push {e q lim : Nat} {hist : List (Prod Nat Nat)}
+    (hBelow : forall p, Membership.mem hist p -> pairLt p (e, q)) (hNodup : hist.Nodup)
+    (hBnd : forall p, Membership.mem hist p -> p.2 < lim) (hLim : q < lim) :
+    (forall p, Membership.mem ((e, q) :: hist) p -> pairLt p (e, q + 1)) /\ ((e, q) :: hist).Nodup /\
+      (forall p, Membership.mem ((e, q) :: hist) p -> p.2 < lim) := by
+  refine And.intro (fun p hp => ?_) (And.intro (List.nodup_cons.mpr
+    (And.intro (fun hIn => pairLt_irrefl _ (hBelow _ hIn)) hNodup)) (fun p hp => ?_))
+  . rcases List.mem_cons.mp hp with rfl | hIn
+    . exact Or.inr (And.intro rfl (Nat.lt_succ_self q))
+    . exact pairLt_trans (hBelow p hIn) (Or.inr (And.intro rfl (Nat.lt_succ_self q)))
+  . rcases List.mem_cons.mp hp with rfl | hIn
+    . exact hLim
+    . exact hBnd p hIn
 
 /-- Transmit lifecycle status for a single-owner TLS 1.3 connection. -/
 inductive TlsTxStatus where
@@ -293,56 +292,22 @@ inductive TlsSteps : TlsConnState -> TlsConnState -> Prop where
   | step {s1 s2 s3 : TlsConnState} : TlsStep s1 s2 -> TlsSteps s2 s3 -> TlsSteps s1 s3
 
 theorem tlsInit_inv (c : TlsCipherSuite) : TlsConnInv (tlsInit c) := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · intro p hp; simp [tlsInit] at hp
-  · simp [tlsInit]
-  · intro p hp; simp [tlsInit] at hp
-  · intro p hp; simp [tlsInit] at hp
-  · simp [tlsInit]
-  · intro p hp; simp [tlsInit] at hp
-  · intro total sent h; simp [tlsInit] at h
+  refine .mk ?_ ?_ ?_ ?_ ?_ ?_ ?_
+  all_goals first | (intro p hp; simp [tlsInit] at hp) | (intro total sent h; simp [tlsInit] at h) | simp [tlsInit]
 
 theorem tlsStep_preserves_inv {s s' : TlsConnState}
     (hInv : TlsConnInv s) (hStep : TlsStep s s') : TlsConnInv s' := by
   cases hStep with
   | txSealComplete _ _ _ hLim =>
-    have hFresh : (s.txEpoch, s.txSeq) ∉ s.txHistory := fun hIn =>
-      pairLt_irrefl (s.txEpoch, s.txSeq) (hInv.txBelow _ hIn)
-    refine ⟨?_, ?_, ?_, hInv.rxBelow, hInv.rxNodup, hInv.rxBounded, hInv.pendValid⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩
-      · exact pairLt_trans (hInv.txBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩)
-    · exact List.nodup_cons.mpr ⟨hFresh, hInv.txNodup⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact hLim
-      · exact hInv.txBounded p hIn
+    have h := hist_push hInv.txBelow hInv.txNodup hInv.txBounded hLim
+    exact .mk h.1 h.2.1 h.2.2 hInv.rxBelow hInv.rxNodup hInv.rxBounded hInv.pendValid
   | txSealPartial total sent _ _ _ hLim hPart =>
-    have hFresh : (s.txEpoch, s.txSeq) ∉ s.txHistory := fun hIn =>
-      pairLt_irrefl (s.txEpoch, s.txSeq) (hInv.txBelow _ hIn)
-    refine ⟨?_, ?_, ?_, hInv.rxBelow, hInv.rxNodup, hInv.rxBounded, ?_⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩
-      · exact pairLt_trans (hInv.txBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩)
-    · exact List.nodup_cons.mpr ⟨hFresh, hInv.txNodup⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact hLim
-      · exact hInv.txBounded p hIn
-    · intro t' s' hEq
-      injection hEq with hPair
-      injection hPair with ht hs
-      subst ht; subst hs
-      exact ⟨hPart, rfl⟩
+    have h := hist_push hInv.txBelow hInv.txNodup hInv.txBounded hLim
+    exact .mk h.1 h.2.1 h.2.2 hInv.rxBelow hInv.rxNodup hInv.rxBounded fun t' s' hEq => by
+      cases hEq; exact And.intro hPart rfl
   | txFlushProgress total sent sent' _ hPendStatus _ _ hRem =>
-    refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, hInv.rxBelow, hInv.rxNodup, hInv.rxBounded, ?_⟩
-    intro t' s' hEq
-    injection hEq with hPair
-    injection hPair with ht hs
-    subst ht; subst hs
-    exact ⟨hRem, hPendStatus⟩
+    exact .mk hInv.txBelow hInv.txNodup hInv.txBounded hInv.rxBelow hInv.rxNodup hInv.rxBounded fun t' s' hEq => by
+      cases hEq; exact And.intro hRem hPendStatus
   | txFlushComplete total sent _ _ _ =>
     refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, hInv.rxBelow, hInv.rxNodup, hInv.rxBounded, ?_⟩
     intro t' s' hEq; simp at hEq
@@ -354,33 +319,11 @@ theorem tlsStep_preserves_inv {s s' : TlsConnState}
     refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, hInv.rxBelow, hInv.rxNodup, hInv.rxBounded, ?_⟩
     intro t' s' hEq; simp at hEq
   | txCloseNotify _ _ hNoPend hLim =>
-    have hFresh : (s.txEpoch, s.txSeq) ∉ s.txHistory := fun hIn =>
-      pairLt_irrefl (s.txEpoch, s.txSeq) (hInv.txBelow _ hIn)
-    refine ⟨?_, ?_, ?_, hInv.rxBelow, hInv.rxNodup, hInv.rxBounded, ?_⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩
-      · exact pairLt_trans (hInv.txBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩)
-    · exact List.nodup_cons.mpr ⟨hFresh, hInv.txNodup⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact hLim
-      · exact hInv.txBounded p hIn
-    · intro t' s' hEq
-      simp [hNoPend] at hEq
+    have h := hist_push hInv.txBelow hInv.txNodup hInv.txBounded hLim
+    exact .mk h.1 h.2.1 h.2.2 hInv.rxBelow hInv.rxNodup hInv.rxBounded fun t' s' hEq => by simp [hNoPend] at hEq
   | rxAcceptRecord rbuf' _ _ hLim =>
-    have hFresh : (s.rxEpoch, s.rxSeq) ∉ s.rxHistory := fun hIn =>
-      pairLt_irrefl (s.rxEpoch, s.rxSeq) (hInv.rxBelow _ hIn)
-    refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, ?_, ?_, ?_, hInv.pendValid⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.rxSeq⟩
-      · exact pairLt_trans (hInv.rxBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.rxSeq⟩)
-    · exact List.nodup_cons.mpr ⟨hFresh, hInv.rxNodup⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact hLim
-      · exact hInv.rxBounded p hIn
+    have h := hist_push hInv.rxBelow hInv.rxNodup hInv.rxBounded hLim
+    exact .mk hInv.txBelow hInv.txNodup hInv.txBounded h.1 h.2.1 h.2.2 hInv.pendValid
   | rxKeyUpdate _ _ =>
     refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, ?_, hInv.rxNodup, hInv.rxBounded, hInv.pendValid⟩
     intro p hp
@@ -564,43 +507,14 @@ theorem tlsSplitTxStep_preserves_inv {s s' : TlsSplitTx}
     (hInv : TlsSplitTxInv s) (hStep : TlsSplitTxStep s s') : TlsSplitTxInv s' := by
   cases hStep with
   | sealComplete _ _ hLim =>
-    have hFresh : (s.txEpoch, s.txSeq) ∉ s.txHistory := fun hIn =>
-      pairLt_irrefl (s.txEpoch, s.txSeq) (hInv.txBelow _ hIn)
-    refine ⟨?_, ?_, ?_, hInv.pendValid⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩
-      · exact pairLt_trans (hInv.txBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩)
-    · exact List.nodup_cons.mpr ⟨hFresh, hInv.txNodup⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact hLim
-      · exact hInv.txBounded p hIn
+    have h := hist_push hInv.txBelow hInv.txNodup hInv.txBounded hLim
+    exact .mk h.1 h.2.1 h.2.2 hInv.pendValid
   | sealPartial total sent _ _ hLim hPart =>
-    have hFresh : (s.txEpoch, s.txSeq) ∉ s.txHistory := fun hIn =>
-      pairLt_irrefl (s.txEpoch, s.txSeq) (hInv.txBelow _ hIn)
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩
-      · exact pairLt_trans (hInv.txBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩)
-    · exact List.nodup_cons.mpr ⟨hFresh, hInv.txNodup⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact hLim
-      · exact hInv.txBounded p hIn
-    · intro t' s' hEq
-      injection hEq with hPair
-      injection hPair with ht hs
-      subst ht; subst hs
-      exact ⟨hPart, rfl⟩
+    have h := hist_push hInv.txBelow hInv.txNodup hInv.txBounded hLim
+    exact .mk h.1 h.2.1 h.2.2 fun t' s' hEq => by cases hEq; exact And.intro hPart rfl
   | flushProgress total sent sent' hPendStatus _ _ hRem =>
-    refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, ?_⟩
-    intro t' s' hEq
-    injection hEq with hPair
-    injection hPair with ht hs
-    subst ht; subst hs
-    exact ⟨hRem, hPendStatus⟩
+    exact .mk hInv.txBelow hInv.txNodup hInv.txBounded fun t' s' hEq => by
+      cases hEq; exact And.intro hRem hPendStatus
   | flushComplete _ _ _ _ =>
     refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, ?_⟩
     intro t' s' hEq; simp at hEq
@@ -612,36 +526,15 @@ theorem tlsSplitTxStep_preserves_inv {s s' : TlsSplitTx}
     refine ⟨hInv.txBelow, hInv.txNodup, hInv.txBounded, ?_⟩
     intro t' s' hEq; simp at hEq
   | closeNotify _ hNoPend hLim =>
-    have hFresh : (s.txEpoch, s.txSeq) ∉ s.txHistory := fun hIn =>
-      pairLt_irrefl (s.txEpoch, s.txSeq) (hInv.txBelow _ hIn)
-    refine ⟨?_, ?_, ?_, ?_⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩
-      · exact pairLt_trans (hInv.txBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.txSeq⟩)
-    · exact List.nodup_cons.mpr ⟨hFresh, hInv.txNodup⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact hLim
-      · exact hInv.txBounded p hIn
-    · intro t' s' hEq; simp [hNoPend] at hEq
+    have h := hist_push hInv.txBelow hInv.txNodup hInv.txBounded hLim
+    exact .mk h.1 h.2.1 h.2.2 fun t' s' hEq => by simp [hNoPend] at hEq
 
 theorem tlsSplitRxStep_preserves_inv {s s' : TlsSplitRx}
     (hInv : TlsSplitRxInv s) (hStep : TlsSplitRxStep s s') : TlsSplitRxInv s' := by
   cases hStep with
   | acceptRecord rbuf' _ hLim =>
-    have hFresh : (s.rxEpoch, s.rxSeq) ∉ s.rxHistory := fun hIn =>
-      pairLt_irrefl (s.rxEpoch, s.rxSeq) (hInv.rxBelow _ hIn)
-    refine ⟨?_, ?_, ?_⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact Or.inr ⟨rfl, Nat.lt_succ_self s.rxSeq⟩
-      · exact pairLt_trans (hInv.rxBelow p hIn) (Or.inr ⟨rfl, Nat.lt_succ_self s.rxSeq⟩)
-    · exact List.nodup_cons.mpr ⟨hFresh, hInv.rxNodup⟩
-    · intro p hp
-      rcases List.mem_cons.mp hp with rfl | hIn
-      · exact hLim
-      · exact hInv.rxBounded p hIn
+    have h := hist_push hInv.rxBelow hInv.rxNodup hInv.rxBounded hLim
+    exact .mk h.1 h.2.1 h.2.2
   | keyUpdate _ =>
     refine ⟨?_, hInv.rxNodup, hInv.rxBounded⟩
     intro p hp
@@ -1072,16 +965,7 @@ theorem quicLimits_pos (c : QuicCipherSuite) :
 
 theorem quicConfLimit_le_pnMax (c : QuicCipherSuite) :
     quicConfLimit c <= QUIC_PN_MAX := by
-  cases c with
-  | aes128Gcm =>
-    have h1 : 2 ^ 23 < 2 ^ 62 := Nat.pow_lt_pow_right (by decide) (by decide)
-    simp only [quicConfLimit, QUIC_PN_MAX]; omega
-  | aes256Gcm =>
-    have h1 : 2 ^ 23 < 2 ^ 62 := Nat.pow_lt_pow_right (by decide) (by decide)
-    simp only [quicConfLimit, QUIC_PN_MAX]; omega
-  | chacha20Poly1305 =>
-    have h1 : 2 ^ 36 < 2 ^ 62 := Nat.pow_lt_pow_right (by decide) (by decide)
-    simp only [quicConfLimit, QUIC_PN_MAX]; omega
+  cases c <;> decide
 
 /-- Initial packet space is explicitly excluded from confidentiality and peer-authentication claims. -/
 def quicSpaceConfidential : QuicSpace -> Bool
@@ -1211,93 +1095,41 @@ theorem quicInit_inv (c : QuicCipherSuite) : QuicConnInv (quicInit c) := by
     simp [quicInit] at h
     omega
 
+private theorem quic_push {s s' : QuicConnState} (hInv : QuicConnInv s) (sp0 : QuicSpace) (kp0 : Nat)
+    (hL : s'.sentPns = (sp0, kp0, quicNextPn s sp0) :: s.sentPns)
+    (hMono : forall sp, quicNextPn s sp <= quicNextPn s' sp) (hNew : quicNextPn s sp0 < quicNextPn s' sp0)
+    (hApp : s'.encAppCount <= quicConfLimit s'.suite) (hHs : s'.encHsCount <= quicConfLimit s'.suite)
+    (hInt : s'.aeadFailCount >= quicIntegLimit s'.suite -> s'.closed = true) : QuicConnInv s' := by
+  have hB := hInv.pnBelow
+  refine .mk (fun sp kp pn hMem => ?_) ?_ ?_ hApp hHs hInt
+  . rw [hL] at hMem
+    rcases List.mem_cons.mp hMem with hEq | hOld
+    . cases hEq; exact hNew
+    . exact Nat.lt_of_lt_of_le (hB sp kp pn hOld) (hMono sp)
+  . rw [hL]
+    refine List.nodup_cons.mpr (And.intro (fun hIn => ?_) hInv.pnPairNodup)
+    have .intro x (.intro hMem hEq) := List.mem_map.mp hIn
+    have h := hB x.1 x.2.1 x.2.2 hMem
+    rw [(Prod.mk.inj hEq).2, (Prod.mk.inj hEq).1] at h
+    exact Nat.lt_irrefl _ h
+  . rw [hL]
+    exact List.nodup_cons.mpr (And.intro (fun hMem => Nat.lt_irrefl _ (hB _ _ _ hMem)) hInv.pnTripNodup)
+
 theorem quicStep_preserves_inv {s s' : QuicConnState}
     (hInv : QuicConnInv s) (hStep : QuicStep s s') : QuicConnInv s' := by
   cases hStep with
   | sendInitial _ _ =>
-    have hFreshPair : (QuicSpace.initial, s.nextPnInit) ∉ s.sentPns.map (fun x => (x.1, x.2.2)) := by
-      intro hIn
-      rcases List.mem_map.mp hIn with ⟨⟨sp, kp, pn⟩, hMem, hEq⟩
-      injection hEq with hSp hPn
-      subst hSp; subst hPn
-      have hLt := hInv.pnBelow .initial kp s.nextPnInit hMem
-      simp [quicNextPn] at hLt
-    have hFreshTrip : (QuicSpace.initial, 0, s.nextPnInit) ∉ s.sentPns := fun hMem => by
-      have hLt := hInv.pnBelow .initial 0 s.nextPnInit hMem
-      simp [quicNextPn] at hLt
-    refine ⟨?_, ?_, ?_, hInv.appConfOk, hInv.hsConfOk, hInv.integOk⟩
-    · intro sp kp pn hMem
-      rcases List.mem_cons.mp hMem with hEq | hOld
-      · injection hEq with h1 h2; injection h2 with _ h3; subst h1; subst h3
-        simp [quicNextPn]
-      · have hLt := hInv.pnBelow sp kp pn hOld
-        cases sp <;> simp [quicNextPn] at hLt ⊢ <;> omega
-    · simp only [List.map_cons]
-      exact List.nodup_cons.mpr ⟨hFreshPair, hInv.pnPairNodup⟩
-    · exact List.nodup_cons.mpr ⟨hFreshTrip, hInv.pnTripNodup⟩
+    refine quic_push hInv .initial 0 ?_ ?_ ?_ hInv.appConfOk hInv.hsConfOk hInv.integOk
+    all_goals first | rfl | (intro sp; cases sp <;> simp [quicNextPn]) | simp [quicNextPn]
   | sendHandshake _ _ hConf =>
-    have hFreshPair : (QuicSpace.handshake, s.nextPnHs) ∉ s.sentPns.map (fun x => (x.1, x.2.2)) := by
-      intro hIn
-      rcases List.mem_map.mp hIn with ⟨⟨sp, kp, pn⟩, hMem, hEq⟩
-      injection hEq with hSp hPn
-      subst hSp; subst hPn
-      have hLt := hInv.pnBelow .handshake kp s.nextPnHs hMem
-      simp [quicNextPn] at hLt
-    have hFreshTrip : (QuicSpace.handshake, 0, s.nextPnHs) ∉ s.sentPns := fun hMem => by
-      have hLt := hInv.pnBelow .handshake 0 s.nextPnHs hMem
-      simp [quicNextPn] at hLt
-    refine ⟨?_, ?_, ?_, hInv.appConfOk, Nat.succ_le_of_lt hConf, hInv.integOk⟩
-    · intro sp kp pn hMem
-      rcases List.mem_cons.mp hMem with hEq | hOld
-      · injection hEq with h1 h2; injection h2 with _ h3; subst h1; subst h3
-        simp [quicNextPn]
-      · have hLt := hInv.pnBelow sp kp pn hOld
-        cases sp <;> simp [quicNextPn] at hLt ⊢ <;> omega
-    · simp only [List.map_cons]
-      exact List.nodup_cons.mpr ⟨hFreshPair, hInv.pnPairNodup⟩
-    · exact List.nodup_cons.mpr ⟨hFreshTrip, hInv.pnTripNodup⟩
+    refine quic_push hInv .handshake 0 ?_ ?_ ?_ hInv.appConfOk (Nat.succ_le_of_lt hConf) hInv.integOk
+    all_goals first | rfl | (intro sp; cases sp <;> simp [quicNextPn]) | simp [quicNextPn]
   | sendApp1RTT _ _ hConf =>
-    have hFreshPair : (QuicSpace.app1RTT, s.nextPnApp) ∉ s.sentPns.map (fun x => (x.1, x.2.2)) := by
-      intro hIn
-      rcases List.mem_map.mp hIn with ⟨⟨sp, kp, pn⟩, hMem, hEq⟩
-      injection hEq with hSp hPn
-      subst hSp; subst hPn
-      have hLt := hInv.pnBelow .app1RTT kp s.nextPnApp hMem
-      simp [quicNextPn] at hLt
-    have hFreshTrip : (QuicSpace.app1RTT, s.keyPhase, s.nextPnApp) ∉ s.sentPns := fun hMem => by
-      have hLt := hInv.pnBelow .app1RTT s.keyPhase s.nextPnApp hMem
-      simp [quicNextPn] at hLt
-    refine ⟨?_, ?_, ?_, Nat.succ_le_of_lt hConf, hInv.hsConfOk, hInv.integOk⟩
-    · intro sp kp pn hMem
-      rcases List.mem_cons.mp hMem with hEq | hOld
-      · injection hEq with h1 h2; injection h2 with _ h3; subst h1; subst h3
-        simp [quicNextPn]
-      · have hLt := hInv.pnBelow sp kp pn hOld
-        cases sp <;> simp [quicNextPn] at hLt ⊢ <;> omega
-    · simp only [List.map_cons]
-      exact List.nodup_cons.mpr ⟨hFreshPair, hInv.pnPairNodup⟩
-    · exact List.nodup_cons.mpr ⟨hFreshTrip, hInv.pnTripNodup⟩
+    refine quic_push hInv .app1RTT s.keyPhase ?_ ?_ ?_ (Nat.succ_le_of_lt hConf) hInv.hsConfOk hInv.integOk
+    all_goals first | rfl | (intro sp; cases sp <;> simp [quicNextPn]) | simp [quicNextPn]
   | retransmitApp1RTT _ _ _ _ hConf =>
-    have hFreshPair : (QuicSpace.app1RTT, s.nextPnApp) ∉ s.sentPns.map (fun x => (x.1, x.2.2)) := by
-      intro hIn
-      rcases List.mem_map.mp hIn with ⟨⟨sp, kp, pn⟩, hMem, hEq⟩
-      injection hEq with hSp hPn
-      subst hSp; subst hPn
-      have hLt := hInv.pnBelow .app1RTT kp s.nextPnApp hMem
-      simp [quicNextPn] at hLt
-    have hFreshTrip : (QuicSpace.app1RTT, s.keyPhase, s.nextPnApp) ∉ s.sentPns := fun hMem => by
-      have hLt := hInv.pnBelow .app1RTT s.keyPhase s.nextPnApp hMem
-      simp [quicNextPn] at hLt
-    refine ⟨?_, ?_, ?_, Nat.succ_le_of_lt hConf, hInv.hsConfOk, hInv.integOk⟩
-    · intro sp kp pn hMem
-      rcases List.mem_cons.mp hMem with hEq | hOld
-      · injection hEq with h1 h2; injection h2 with _ h3; subst h1; subst h3
-        simp [quicNextPn]
-      · have hLt := hInv.pnBelow sp kp pn hOld
-        cases sp <;> simp [quicNextPn] at hLt ⊢ <;> omega
-    · simp only [List.map_cons]
-      exact List.nodup_cons.mpr ⟨hFreshPair, hInv.pnPairNodup⟩
-    · exact List.nodup_cons.mpr ⟨hFreshTrip, hInv.pnTripNodup⟩
+    refine quic_push hInv .app1RTT s.keyPhase ?_ ?_ ?_ (Nat.succ_le_of_lt hConf) hInv.hsConfOk hInv.integOk
+    all_goals first | rfl | (intro sp; cases sp <;> simp [quicNextPn]) | simp [quicNextPn]
   | keyPhaseUpdate _ =>
     refine ⟨hInv.pnBelow, hInv.pnPairNodup, hInv.pnTripNodup, Nat.zero_le _, hInv.hsConfOk, hInv.integOk⟩
   | recordAeadFailure _ =>
@@ -1501,27 +1333,16 @@ theorem derLen_canonical_unique (bs1 bs2 : List Nat) (n : Nat)
   | _, [] => simp [derLenDecode] at h2
   | [a], [b] =>
     simp only [derLenDecode] at h1 h2
-    split at h1
-    · split at h2
-      · injection h1 with h1'; injection h2 with h2'
-        have hab : a = b := h1'.trans h2'.symm
-        subst hab; rfl
-      · contradiction
-    · contradiction
+    split at h1 <;> split at h2 <;> (try contradiction)
+    cases h1; cases h2; rfl
   | [a], hdr2 :: b2 :: t2 =>
     simp only [derLenDecode] at h1 h2
-    split at h1
-    · split at h2
-      · injection h1 with h1'; injection h2 with h2'; omega
-      · contradiction
-    · contradiction
+    split at h1 <;> split at h2 <;> (try contradiction)
+    injection h1 with h1'; injection h2 with h2'; omega
   | hdr1 :: b1 :: t1, [b] =>
     simp only [derLenDecode] at h1 h2
-    split at h1
-    · split at h2
-      · injection h1 with h1'; injection h2 with h2'; omega
-      · contradiction
-    · contradiction
+    split at h1 <;> split at h2 <;> (try contradiction)
+    injection h1 with h1'; injection h2 with h2'; omega
   | hdr1 :: b1 :: t1, hdr2 :: b2 :: t2 =>
     simp only [derLenDecode] at h1 h2
     split at h1
@@ -1819,17 +1640,7 @@ theorem pkcs1v15_exact_ps_length (em di ps : List Nat)
     ps.length + di.length + 3 = em.length /\ ps = List.replicate ps.length 255 := by
   constructor
   · rw [hEq]; simp only [List.length_cons, List.length_append]; omega
-  · have hRep : forall (l : List Nat), (forall b, b ∈ l -> b = 255) -> l = List.replicate l.length 255 := by
-      intro l hl
-      induction l with
-      | nil => rfl
-      | cons x xs ih =>
-        have hx : x = 255 := hl x (List.mem_cons_self ..)
-        have hxs := ih (fun y hy => hl y (List.mem_cons_of_mem _ hy))
-        subst hx
-        simp only [List.length_cons, List.replicate_succ]
-        exact congrArg (255 :: ·) hxs
-    exact hRep ps hff
+  . exact List.eq_replicate_iff.mpr (And.intro rfl hff)
 
 /-- Helper: splitting a `0x00`-run terminated by `0x01` is unique (RSA-PSS `DB` parse uniqueness). -/
 theorem zero_run_one_split_unique :

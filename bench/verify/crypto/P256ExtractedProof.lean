@@ -1425,23 +1425,13 @@ private theorem divsteps_step_eval [AValModel] (fuel : Nat) (i delta f g u v q r
     rw [h1, h2, h3, h4]
     have hf1 : aIsFix (if 0 < delta then -1 else 0) = true := by split <;> decide
     simp only [aFxAnd, hf1, aval_isfix (-(g % 2)) (by omega) (by omega), Bool.and_self, ite_true, h5]
-  have hnegf : aFxSub (AVal.int 0) (AVal.int f) = AVal.int (-f) := by
-    have := sub_eq 0 f (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-    simp only [aFxSub, aval_isfix 0 (by omega) (by omega), aval_isfix f (by omega) (by omega),
+  have hneg (y : Int) (h1 : -(2 ^ 52 : Int) <= y) (h2 : y <= 2 ^ 52) :
+      aFxSub (AVal.int 0) (AVal.int y) = AVal.int (-y) := by
+    have := sub_eq 0 y (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+    simp only [aFxSub, aval_isfix 0 (by omega) (by omega), aval_isfix y (by omega) (by omega),
       Bool.and_self, ite_true]; congr 1; omega
-  have hnegu : aFxSub (AVal.int 0) (AVal.int u) = AVal.int (-u) := by
-    have := sub_eq 0 u (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-    simp only [aFxSub, aval_isfix 0 (by omega) (by omega), aval_isfix u (by omega) (by omega),
-      Bool.and_self, ite_true]; congr 1; omega
-  have hnegv : aFxSub (AVal.int 0) (AVal.int v) = AVal.int (-v) := by
-    have := sub_eq 0 v (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-    simp only [aFxSub, aval_isfix 0 (by omega) (by omega), aval_isfix v (by omega) (by omega),
-      Bool.and_self, ite_true]; congr 1; omega
-  have hnegd : aFxSub (AVal.int 0) (AVal.int delta) = AVal.int (-delta) := by
-    have := sub_eq 0 delta (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-    simp only [aFxSub, aval_isfix 0 (by omega) (by omega), aval_isfix delta (by omega) (by omega),
-      Bool.and_self, ite_true]; congr 1; omega
-  rw [hfx_x, hnegf, hnegu, hnegv, hnegd]
+  rw [hfx_x, hneg f (by omega) (by omega), hneg u (by omega) (by omega), hneg v (by omega) (by omega),
+    hneg delta (by omega) (by omega)]
   rw [ct_sel_aval x f g hx_b ⟨by omega, by omega⟩ ⟨by omega, by omega⟩,
       ct_sel_mask_val x f g hx_m (by omega) (by omega) (by omega) (by omega), ← hnf_d]
   rw [ct_sel_aval x g (-f) hx_b ⟨by omega, by omega⟩ ⟨by omega, by omega⟩,
@@ -1489,24 +1479,19 @@ private theorem divsteps_step_eval [AValModel] (fuel : Nat) (i delta f g u v q r
   have hfx_v1 : aFxShl (AVal.int nv) (AVal.int 1) = AVal.int v1 := by
     simp only [aFxShl, aval_isfix nv (by omega) (by omega), aval_isfix 1 (by omega) (by omega),
       Bool.and_self, ite_true, shl1 nv (by omega) (by omega), hv1_d]
-  have hfx_q1 : aFxAdd (AVal.int nq) (aFxAnd (AVal.int nu) (AVal.int c)) = AVal.int q1 := by
-    have hca : aFxAnd (AVal.int nu) (AVal.int c) = AVal.int (if c = -1 then nu else 0) := by
-      simp only [aFxAnd, aval_isfix nu (by omega) (by omega), aval_isfix c hc_b.1 hc_b.2,
-        Bool.and_self, ite_true, and_neg1_mask c hc_m nu (by omega) (by omega)]
+  have hqr (a b w : Int) (ha : -(2 ^ 27 : Int) <= a /\ a <= 2 ^ 27) (hb : -(2 ^ 27 : Int) <= b /\ b <= 2 ^ 27)
+      (hw : w = a + if c = -1 then b else 0) : aFxAdd (AVal.int a) (aFxAnd (AVal.int b) (AVal.int c)) = AVal.int w := by
+    have hca : aFxAnd (AVal.int b) (AVal.int c) = AVal.int (if c = -1 then b else 0) := by
+      simp only [aFxAnd, aval_isfix b (by omega) (by omega), aval_isfix c hc_b.1 hc_b.2,
+        Bool.and_self, ite_true, and_neg1_mask c hc_m b (by omega) (by omega)]
     rw [hca]
-    have h3 : -(2 ^ 27 : Int) ≤ (if c = -1 then nu else 0) ∧ (if c = -1 then nu else 0) ≤ 2 ^ 27 := by split <;> omega
-    simp only [aFxAdd, aval_isfix nq (by omega) (by omega),
-      aval_isfix (if c = -1 then nu else 0) (by omega) (by omega), Bool.and_self, ite_true,
-      add_eq nq (if c = -1 then nu else 0) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega), hq1_d]
-  have hfx_r1 : aFxAdd (AVal.int nr) (aFxAnd (AVal.int nv) (AVal.int c)) = AVal.int r1 := by
-    have hca : aFxAnd (AVal.int nv) (AVal.int c) = AVal.int (if c = -1 then nv else 0) := by
-      simp only [aFxAnd, aval_isfix nv (by omega) (by omega), aval_isfix c hc_b.1 hc_b.2,
-        Bool.and_self, ite_true, and_neg1_mask c hc_m nv (by omega) (by omega)]
-    rw [hca]
-    have h3 : -(2 ^ 27 : Int) ≤ (if c = -1 then nv else 0) ∧ (if c = -1 then nv else 0) ≤ 2 ^ 27 := by split <;> omega
-    simp only [aFxAdd, aval_isfix nr (by omega) (by omega),
-      aval_isfix (if c = -1 then nv else 0) (by omega) (by omega), Bool.and_self, ite_true,
-      add_eq nr (if c = -1 then nv else 0) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega), hr1_d]
+    have h3 : -(2 ^ 27 : Int) <= (if c = -1 then b else 0) /\ (if c = -1 then b else 0) <= 2 ^ 27 := by
+      split <;> omega
+    simp only [aFxAdd, aval_isfix a (by omega) (by omega),
+      aval_isfix (if c = -1 then b else 0) (by omega) (by omega), Bool.and_self, ite_true,
+      add_eq a (if c = -1 then b else 0) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega), hw]
+  have hfx_q1 := hqr nq nu q1 hnq_b hnu_b hq1_d
+  have hfx_r1 := hqr nr nv r1 hnr_b hnv_b hr1_d
   rw [hfx_c, hfx_i1, hfx_nd, hfx_g1, hfx_u1, hfx_v1, hfx_q1, hfx_r1]
   simp only [aGuardTy, hraw, ite_true]
 

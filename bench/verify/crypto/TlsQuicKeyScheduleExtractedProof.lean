@@ -595,60 +595,9 @@ theorem tls_u16_be_roundtrip (v : Int) (hv0 : 0 ≤ v) (hv1 : v < 65536) :
   rw [hrec]
   simp only [aRet61, in61_true hfv, ite_true]
 
-private theorem nat_or_eq_add_of_disj (a b : Nat) (h : ∀ i : Nat, (a.testBit i && b.testBit i) = false) :
-    a ||| b = a + b := by
-  have hb : ∀ k : Nat, ∀ a b : Nat, a < 2 ^ k → b < 2 ^ k → (∀ i : Nat, (a.testBit i && b.testBit i) = false) → a ||| b = a + b := by
-    intro k
-    induction k with
-    | zero =>
-      intro a b ha hb _
-      have ha0 : a = 0 := by omega
-      have hb0 : b = 0 := by omega
-      rw [ha0, hb0]; rfl
-    | succ k ih =>
-      intro a b ha hb hd
-      have hdiv : (a / 2) ||| (b / 2) = a / 2 + b / 2 := ih (a / 2) (b / 2) (by omega) (by omega) (fun i => by
-        have := hd (i + 1)
-        rwa [Nat.testBit_succ, Nat.testBit_succ] at this)
-      have h0 := hd 0
-      simp only [Nat.testBit_zero] at h0
-      have hmod : (a % 2) ||| (b % 2) = a % 2 + b % 2 := by
-        have ha2 : a % 2 = 0 ∨ a % 2 = 1 := by omega
-        have hb2 : b % 2 = 0 ∨ b % 2 = 1 := by omega
-        rcases ha2 with ha0 | ha1 <;> rcases hb2 with hb0 | hb1
-        · rw [ha0, hb0]; decide
-        · rw [ha0, hb1]; decide
-        · rw [ha1, hb0]; decide
-        · simp [ha1, hb1] at h0
-      have hmod_lt : (a % 2) ||| (b % 2) < 2 := by
-        rw [hmod]
-        have ha2 : a % 2 = 0 ∨ a % 2 = 1 := by omega
-        have hb2 : b % 2 = 0 ∨ b % 2 = 1 := by omega
-        rcases ha2 with ha | ha <;> rcases hb2 with hb | hb <;> simp [ha, hb] at h0 ⊢
-      have hsplit : a ||| b = 2 * ((a / 2) ||| (b / 2)) + ((a % 2) ||| (b % 2)) := by
-        apply Nat.eq_of_testBit_eq
-        intro i
-        cases i with
-        | zero =>
-          rw [Nat.testBit_or, Nat.testBit_zero, Nat.testBit_zero, Nat.testBit_zero]
-          have : (2 * (a / 2 ||| b / 2) + (a % 2 ||| b % 2)) % 2 = (a % 2 ||| b % 2) := by omega
-          rw [this, hmod]
-          have ha2 : a % 2 = 0 ∨ a % 2 = 1 := by omega
-          have hb2 : b % 2 = 0 ∨ b % 2 = 1 := by omega
-          rcases ha2 with ha | ha <;> rcases hb2 with hb | hb <;> simp [ha, hb] at h0 ⊢
-        | succ i =>
-          rw [Nat.testBit_or, Nat.testBit_succ, Nat.testBit_succ, Nat.testBit_succ]
-          have : (2 * (a / 2 ||| b / 2) + (a % 2 ||| b % 2)) / 2 = (a / 2 ||| b / 2) := by omega
-          rw [this, Nat.testBit_or]
-      rw [hsplit, hdiv, hmod]
-      omega
-  have hka : a < 2 ^ (a + b + 1) := by
-    have : a + 1 ≤ 2 ^ (a + b + 1) := Nat.le_trans (by omega) (Nat.lt_two_pow_self (n := a + b + 1))
-    omega
-  have hkb : b < 2 ^ (a + b + 1) := by
-    have : b + 1 ≤ 2 ^ (a + b + 1) := Nat.le_trans (by omega) (Nat.lt_two_pow_self (n := a + b + 1))
-    omega
-  exact hb (a + b + 1) a b hka hkb h
+private theorem or_add_of_dvd {a b k : Nat} (hb : b < 2 ^ k) (ha : Dvd.dvd (2 ^ k) a) : a ||| b = a + b := by
+  have .intro q hq := ha
+  rw [hq, Nat.two_pow_add_eq_or_of_lt hb]
 
 private theorem swap32_nat (x : Int) (hx0 : 0 ≤ x) (hx1 : x < 2 ^ 60) :
     swap32 (AVal.int x) =
@@ -680,31 +629,13 @@ private theorem swap32_nat (x : Int) (hx0 : 0 ≤ x) (hx1 : x < 2 ^ 60) :
     change aFxWrap (Int.ofNat ((y % 2305843009213693952).toNat &&& 65280)) = ((y / 256) % 256) * 256
     rw [Int.emod_eq_of_lt hy0 (by omega)]
     have hn : y.toNat &&& 65280 = ((y.toNat / 256) % 256) * 256 := by
-      apply Nat.eq_of_testBit_eq
-      intro i
-      rw [Nat.testBit_and]
-      have h1 : (((y.toNat / 256) % 256) * 256) = ((y.toNat >>> 8) &&& (2 ^ 8 - 1)) <<< 8 := by
-        rw [Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, Nat.and_two_pow_sub_one_eq_mod]
-      rw [h1, Nat.testBit_shiftLeft, Nat.testBit_and, Nat.testBit_shiftRight]
-      by_cases hi : i < 8
-      · have h65 : Nat.testBit 65280 i = false := by
-          have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
-          rcases this with h | h | h | h | h | h | h | h <;> (rw [h]; decide)
-        simp [show ¬(8 ≤ i) by omega, h65]
-      · by_cases hi16 : i < 16
-        · have h65 : Nat.testBit 65280 i = true := by
-            have : i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 ∨ i = 12 ∨ i = 13 ∨ i = 14 ∨ i = 15 := by omega
-            rcases this with h | h | h | h | h | h | h | h <;> (rw [h]; decide)
-          have h255 : Nat.testBit (2 ^ 8 - 1) (i - 8) = true := by
-            have : i - 8 = 0 ∨ i - 8 = 1 ∨ i - 8 = 2 ∨ i - 8 = 3 ∨ i - 8 = 4 ∨ i - 8 = 5 ∨ i - 8 = 6 ∨ i - 8 = 7 := by omega
-            rcases this with h | h | h | h | h | h | h | h <;> (rw [h]; decide)
-          have hidx : 8 + (i - 8) = i := by omega
-          simp [show 8 ≤ i by omega, h65, h255, hidx]
-        · have h65 : Nat.testBit 65280 i = false := Nat.testBit_lt_two_pow (by
-            have : 2 ^ 16 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega); omega)
-          have h255 : Nat.testBit (2 ^ 8 - 1) (i - 8) = false := Nat.testBit_lt_two_pow (by
-            have : 2 ^ 8 ≤ 2 ^ (i - 8) := Nat.pow_le_pow_right (by decide) (by omega); omega)
-          simp [show 8 ≤ i by omega, h65, h255]
+      apply Nat.eq_of_testBit_eq; intro i
+      rw [show (65280 : Nat) = (2 ^ 8 - 1) * 2 ^ 8 from rfl, show (256 : Nat) = 2 ^ 8 from rfl]
+      simp only [Nat.testBit_and, Nat.testBit_mul_two_pow, Nat.testBit_two_pow_sub_one, Nat.testBit_mod_two_pow,
+        Nat.testBit_div_two_pow]
+      by_cases h : 8 <= i
+      . simp [h, Nat.sub_add_cancel h, Bool.and_comm]
+      . simp [h]
     rw [hn, Int.ofNat_eq_natCast, Int.natCast_mul, Int.natCast_emod, Int.natCast_ediv, Int.toNat_of_nonneg hy0]
     exact wrap_eq ⟨by unfold aFxHalf; omega, by unfold aFxHalf; omega⟩
   have hshl_nat : ∀ (y : Int) (k : Nat), 0 ≤ y → y < 2 ^ 16 → k ≤ 24 → aFxShlInt y k = y * 2 ^ k := by
@@ -722,13 +653,11 @@ private theorem swap32_nat (x : Int) (hx0 : 0 ≤ x) (hx1 : x < 2 ^ 60) :
     have hyk : y * (2 : Int) ^ k ≤ 2 ^ 16 * 2 ^ 24 := Int.mul_le_mul (by omega) hpk hp0 (by omega)
     have hyk0 : 0 ≤ y * (2 : Int) ^ k := Int.mul_nonneg hy0 hp0
     exact wrap_eq (fix_of_bounds (by omega) (by omega))
-  have hor_disj : ∀ (a b : Int), 0 ≤ a → 0 ≤ b → a < 2 ^ 32 → b < 2 ^ 32 →
-      (∀ i : Nat, (a.toNat.testBit i && b.toNat.testBit i) = false) →
-      aFxOrInt a b = a + b := by
-    intro a b ha0 hb0 ha1 hb1 hdisj
+  have hor_disj : forall (a b : Int) (k : Nat), 0 <= a -> 0 <= b -> a < 2 ^ 32 -> b < 2 ^ 32 ->
+      b.toNat < 2 ^ k -> Dvd.dvd (2 ^ k) a.toNat -> aFxOrInt a b = a + b := by
+    intro a b k ha0 hb0 ha1 hb1 hk hd
     change aFxWrap (Int.ofNat ((a % 2305843009213693952).toNat ||| (b % 2305843009213693952).toNat)) = a + b
-    rw [Int.emod_eq_of_lt ha0 (by omega), Int.emod_eq_of_lt hb0 (by omega),
-      nat_or_eq_add_of_disj a.toNat b.toNat hdisj,
+    rw [Int.emod_eq_of_lt ha0 (by omega), Int.emod_eq_of_lt hb0 (by omega), or_add_of_dvd hk hd,
       Int.ofNat_eq_natCast, Int.natCast_add, Int.toNat_of_nonneg ha0, Int.toNat_of_nonneg hb0]
     exact wrap_eq (fix_of_bounds (by omega) (by omega))
   let c0 := x % 256
@@ -753,45 +682,14 @@ private theorem swap32_nat (x : Int) (hx0 : 0 ≤ x) (hx1 : x < 2 ^ 60) :
     rw [this]; rfl
   have ht4 : aFxAndInt (aFxShrInt x 24) 255 = c3 := by
     rw [hs24, hand_ff (x / 16777216) (by omega) (by omega)]
-  have hdisj1 : ∀ i : Nat, ((c0 * 2 ^ 24).toNat.testBit i && (c1 * 2 ^ 16).toNat.testBit i) = false := by
-    intro i
-    by_cases hi : i < 24
-    · have h0 : (c0 * 2 ^ 24).toNat.testBit i = false := by
-        have he : (c0 * 2 ^ 24).toNat = c0.toNat <<< 24 := by rw [Nat.shiftLeft_eq]; omega
-        rw [he, Nat.testBit_shiftLeft]; simp [show ¬(24 ≤ i) by omega]
-      rw [h0]; rfl
-    · have hlt : (c1 * 2 ^ 16).toNat < 2 ^ i := by
-        have : 2 ^ 24 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega); omega
-      rw [Nat.testBit_lt_two_pow hlt]; exact Bool.and_false _
-  have hdisj2 : ∀ i : Nat, ((c2 * 2 ^ 8).toNat.testBit i && c3.toNat.testBit i) = false := by
-    intro i
-    by_cases hi : i < 8
-    · have h0 : (c2 * 2 ^ 8).toNat.testBit i = false := by
-        have he : (c2 * 2 ^ 8).toNat = c2.toNat <<< 8 := by rw [Nat.shiftLeft_eq]; omega
-        rw [he, Nat.testBit_shiftLeft]; simp [show ¬(8 ≤ i) by omega]
-      rw [h0]; rfl
-    · have hlt : c3.toNat < 2 ^ i := by
-        have : 2 ^ 8 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega); omega
-      rw [Nat.testBit_lt_two_pow hlt]; exact Bool.and_false _
-  have hdisj3 : ∀ i : Nat, ((c0 * 2 ^ 24 + c1 * 2 ^ 16).toNat.testBit i &&
-      (c2 * 2 ^ 8 + c3).toNat.testBit i) = false := by
-    intro i
-    by_cases hi : i < 16
-    · have h0 : (c0 * 2 ^ 24 + c1 * 2 ^ 16).toNat.testBit i = false := by
-        have he : (c0 * 2 ^ 24 + c1 * 2 ^ 16).toNat = (c0.toNat * 256 + c1.toNat) <<< 16 := by
-          rw [Nat.shiftLeft_eq]; omega
-        rw [he, Nat.testBit_shiftLeft]; simp [show ¬(16 ≤ i) by omega]
-      rw [h0]; rfl
-    · have hlt : (c2 * 2 ^ 8 + c3).toNat < 2 ^ i := by
-        have : 2 ^ 16 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega); omega
-      rw [Nat.testBit_lt_two_pow hlt]; exact Bool.and_false _
   have hhi_or : aFxOrInt (c0 * 2 ^ 24) (c1 * 2 ^ 16) = c0 * 2 ^ 24 + c1 * 2 ^ 16 :=
-    hor_disj _ _ (by omega) (by omega) (by omega) (by omega) hdisj1
+    hor_disj _ _ 24 (by omega) (by omega) (by omega) (by omega) (by omega) (Exists.intro c0.toNat (by omega))
   have hlo_or : aFxOrInt (c2 * 2 ^ 8) c3 = c2 * 2 ^ 8 + c3 :=
-    hor_disj _ _ (by omega) (by omega) (by omega) (by omega) hdisj2
+    hor_disj _ _ 8 (by omega) (by omega) (by omega) (by omega) (by omega) (Exists.intro c2.toNat (by omega))
   have htot_or : aFxOrInt (c0 * 2 ^ 24 + c1 * 2 ^ 16) (c2 * 2 ^ 8 + c3) =
       (c0 * 2 ^ 24 + c1 * 2 ^ 16) + (c2 * 2 ^ 8 + c3) :=
-    hor_disj _ _ (by omega) (by omega) (by omega) (by omega) hdisj3
+    hor_disj _ _ 16 (by omega) (by omega) (by omega) (by omega) (by omega)
+      (Exists.intro (c0.toNat * 256 + c1.toNat) (by omega))
   have hfix_c0 : aIsFix (aFxAndInt x 255) = true := by rw [hand_ff x hx0 hx1]; exact isfix_of_bounds (by omega) (by omega)
   have hfix_c1 : aIsFix (aFxAndInt x 65280) = true := by rw [hand_ff00 x hx0 hx1]; exact isfix_of_bounds (by omega) (by omega)
   have hfix_s8 : aIsFix (aFxShrInt x 8) = true := by rw [hs8]; exact isfix_of_bounds (by omega) (by omega)
@@ -818,85 +716,21 @@ private theorem byte4_testBit (x0 x1 x2 x3 : UInt8) (i : Nat) :
       else if i < 32 then x3.toNat.testBit (i - 24)
       else false := by
   have hx0 := x0.toNat_lt; have hx1 := x1.toNat_lt; have hx2 := x2.toNat_lt; have hx3 := x3.toNat_lt
-  rw [Nat.testBit_eq_decide_div_mod_eq]
+  rw [show x0.toNat + x1.toNat * 256 + x2.toNat * 65536 + x3.toNat * 16777216 =
+      2 ^ 8 * (2 ^ 8 * (2 ^ 8 * x3.toNat + x2.toNat) + x1.toNat) + x0.toNat by omega,
+    Nat.testBit_two_pow_mul_add _ hx0, Nat.testBit_two_pow_mul_add _ hx1, Nat.testBit_two_pow_mul_add _ hx2]
   by_cases h8 : i < 8
-  · simp only [h8, ite_true, Nat.testBit_eq_decide_div_mod_eq]
-    have hd : 2 ^ i ∣ 256 := show 2 ^ i ∣ 2 ^ 8 from Nat.pow_dvd_pow 2 (by omega)
-    obtain ⟨m, hm⟩ := hd
-    have hm_even : 2 ∣ m := by
-      have : 2 ^ (i + 1) ∣ 2 ^ 8 := Nat.pow_dvd_pow 2 (by omega)
-      rw [Nat.pow_succ] at this
-      have : 2 ^ i * 2 ∣ 2 ^ i * m := by rw [← hm]; exact this
-      exact (Nat.mul_dvd_mul_iff_left (Nat.pos_of_ne_zero (by simp))).mp this
-    obtain ⟨m', rfl⟩ := hm_even
-    have hq : x0.toNat + x1.toNat * 256 + x2.toNat * 65536 + x3.toNat * 16777216 =
-        x0.toNat + 2 ^ i * (2 * (x1.toNat * m' + x2.toNat * (m' * 256) + x3.toNat * (m' * 65536))) := by
-      have h1 : x1.toNat * 256 = 2 ^ i * (2 * (x1.toNat * m')) := by rw [hm]; ac_rfl
-      have h2 : x2.toNat * 65536 = 2 ^ i * (2 * (x2.toNat * (m' * 256))) := by
-        have : 65536 = 256 * 256 := rfl; rw [this, hm]; ac_rfl
-      have h3 : x3.toNat * 16777216 = 2 ^ i * (2 * (x3.toNat * (m' * 65536))) := by
-        have : 16777216 = 256 * 65536 := rfl; rw [this, hm]; ac_rfl
-      rw [Nat.add_assoc, Nat.add_assoc, h1, h2, h3, ← Nat.mul_add, ← Nat.mul_add, ← Nat.mul_add, ← Nat.mul_add, ← Nat.add_assoc]
-    rw [hq, Nat.add_mul_div_left _ _ (Nat.pos_of_ne_zero (by simp)), Nat.add_mul_mod_self_left]
-  · by_cases h16 : i < 16
-    · simp only [h8, h16, ite_false, ite_true, Nat.testBit_eq_decide_div_mod_eq]
-      have hpow : 2 ^ i = 256 * 2 ^ (i - 8) := by
-        have : i = 8 + (i - 8) := by omega
-        conv => lhs; rw [this, Nat.pow_add]; rfl
-      rw [hpow, ← Nat.div_div_eq_div_mul]
-      have hdiv1 : (x0.toNat + x1.toNat * 256 + x2.toNat * 65536 + x3.toNat * 16777216) / 256 =
-          x1.toNat + x2.toNat * 256 + x3.toNat * 65536 := by omega
-      rw [hdiv1]
-      have hd : 2 ^ (i - 8) ∣ 256 := show 2 ^ (i - 8) ∣ 2 ^ 8 from Nat.pow_dvd_pow 2 (by omega)
-      obtain ⟨m, hm⟩ := hd
-      have hm_even : 2 ∣ m := by
-        have : 2 ^ (i - 8 + 1) ∣ 2 ^ 8 := Nat.pow_dvd_pow 2 (by omega)
-        rw [Nat.pow_succ] at this
-        have : 2 ^ (i - 8) * 2 ∣ 2 ^ (i - 8) * m := by rw [← hm]; exact this
-        exact (Nat.mul_dvd_mul_iff_left (Nat.pos_of_ne_zero (by simp))).mp this
-      obtain ⟨m', rfl⟩ := hm_even
-      have hq : x1.toNat + x2.toNat * 256 + x3.toNat * 65536 =
-          x1.toNat + 2 ^ (i - 8) * (2 * (x2.toNat * m' + x3.toNat * (m' * 256))) := by
-        have h1 : x2.toNat * 256 = 2 ^ (i - 8) * (2 * (x2.toNat * m')) := by rw [hm]; ac_rfl
-        have h2 : x3.toNat * 65536 = 2 ^ (i - 8) * (2 * (x3.toNat * (m' * 256))) := by
-          have : 65536 = 256 * 256 := rfl; rw [this, hm]; ac_rfl
-        rw [Nat.add_assoc, h1, h2, ← Nat.mul_add, ← Nat.mul_add]
-      rw [hq, Nat.add_mul_div_left _ _ (Nat.pos_of_ne_zero (by simp)), Nat.add_mul_mod_self_left]
-    · by_cases h24 : i < 24
-      · simp only [h8, h16, h24, ite_false, ite_true, Nat.testBit_eq_decide_div_mod_eq]
-        have hpow : 2 ^ i = 65536 * 2 ^ (i - 16) := by
-          have : i = 16 + (i - 16) := by omega
-          conv => lhs; rw [this, Nat.pow_add]; rfl
-        rw [hpow, ← Nat.div_div_eq_div_mul]
-        have hdiv1 : (x0.toNat + x1.toNat * 256 + x2.toNat * 65536 + x3.toNat * 16777216) / 65536 =
-            x2.toNat + x3.toNat * 256 := by omega
-        rw [hdiv1]
-        have hd : 2 ^ (i - 16) ∣ 256 := show 2 ^ (i - 16) ∣ 2 ^ 8 from Nat.pow_dvd_pow 2 (by omega)
-        obtain ⟨m, hm⟩ := hd
-        have hm_even : 2 ∣ m := by
-          have : 2 ^ (i - 16 + 1) ∣ 2 ^ 8 := Nat.pow_dvd_pow 2 (by omega)
-          rw [Nat.pow_succ] at this
-          have : 2 ^ (i - 16) * 2 ∣ 2 ^ (i - 16) * m := by rw [← hm]; exact this
-          exact (Nat.mul_dvd_mul_iff_left (Nat.pos_of_ne_zero (by simp))).mp this
-        obtain ⟨m', rfl⟩ := hm_even
-        have hq : x2.toNat + x3.toNat * 256 = x2.toNat + 2 ^ (i - 16) * (2 * (x3.toNat * m')) := by
-          have h1 : x3.toNat * 256 = 2 ^ (i - 16) * (2 * (x3.toNat * m')) := by rw [hm]; ac_rfl
-          rw [h1]
-        rw [hq, Nat.add_mul_div_left _ _ (Nat.pos_of_ne_zero (by simp)), Nat.add_mul_mod_self_left]
-      · by_cases h32 : i < 32
-        · simp only [h8, h16, h24, h32, ite_false, ite_true, Nat.testBit_eq_decide_div_mod_eq]
-          have hpow : 2 ^ i = 16777216 * 2 ^ (i - 24) := by
-            have : i = 24 + (i - 24) := by omega
-            conv => lhs; rw [this, Nat.pow_add]; rfl
-          rw [hpow, ← Nat.div_div_eq_div_mul]
-          have hdiv1 : (x0.toNat + x1.toNat * 256 + x2.toNat * 65536 + x3.toNat * 16777216) / 16777216 =
-              x3.toNat := by omega
-          rw [hdiv1]
-        · simp only [h8, h16, h24, h32, ite_false]
-          have : 2 ^ 32 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
-          have hq0 : (x0.toNat + x1.toNat * 256 + x2.toNat * 65536 + x3.toNat * 16777216) / 2 ^ i = 0 :=
-            Nat.div_eq_of_lt (by omega)
-          simp [hq0]
+  . simp [h8]
+  by_cases h16 : i < 16
+  . simp [h8, h16, show i - 8 < 8 by omega]
+  have h1 : Not (i - 8 < 8) := by omega
+  by_cases h24 : i < 24
+  . simp [h8, h16, h24, h1, show i - 8 - 8 = i - 16 by omega, show i - 16 < 8 by omega]
+  have h2 : Not (i - 8 - 8 < 8) := by omega
+  by_cases h32 : i < 32
+  . simp [h8, h16, h24, h32, h1, h2, show i - 8 - 8 - 8 = i - 24 by omega]
+  . simp [h8, h16, h24, h32, h1, h2, Nat.testBit_lt_two_pow
+      (Nat.lt_of_lt_of_le hx3 (Nat.pow_le_pow_right Nat.zero_lt_two (show 8 <= i - 8 - 8 - 8 by omega)))]
 
 private theorem aLeBytes4 (r0 r1 r2 r3 : UInt8) :
     aLeBytes 4 (r0.toNat + r1.toNat * 256 + r2.toNat * 65536 + r3.toNat * 16777216) = [r0, r1, r2, r3] := by
@@ -1017,22 +851,16 @@ private theorem pn_nonce_bytes (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 : UInt8)
   have hsw1 := swap32_nat (pn / 2 ^ 32) (by omega) (by omega)
   have hsw2 := swap32_nat pn hpn0 hpn1
   obtain ⟨hd56, hd48, hd40⟩ := div_2p32_splits pn
-  have hc4_e : (c4.toNat : Int) = (pn / 2 ^ 32 / 2 ^ 24) % 256 := by
-    rw [hd56]; dsimp only [c4]; rw [u8_toNat_ofNat _ (by omega)]; omega
-  have hc5_e : (c5.toNat : Int) = (pn / 2 ^ 32 / 2 ^ 16) % 256 := by
-    rw [hd48]; dsimp only [c5]; rw [u8_toNat_ofNat _ (by omega)]; omega
-  have hc6_e : (c6.toNat : Int) = (pn / 2 ^ 32 / 2 ^ 8) % 256 := by
-    rw [hd40]; dsimp only [c6]; rw [u8_toNat_ofNat _ (by omega)]; omega
-  have hc7_e : (c7.toNat : Int) = (pn / 2 ^ 32) % 256 := by
-    dsimp only [c7]; rw [u8_toNat_ofNat _ (by omega)]; omega
-  have hc8_e : (c8.toNat : Int) = (pn / 2 ^ 24) % 256 := by
-    dsimp only [c8]; rw [u8_toNat_ofNat _ (by omega)]; omega
-  have hc9_e : (c9.toNat : Int) = (pn / 2 ^ 16) % 256 := by
-    dsimp only [c9]; rw [u8_toNat_ofNat _ (by omega)]; omega
-  have hc10_e : (c10.toNat : Int) = (pn / 2 ^ 8) % 256 := by
-    dsimp only [c10]; rw [u8_toNat_ofNat _ (by omega)]; omega
-  have hc11_e : (c11.toNat : Int) = pn % 256 := by
-    dsimp only [c11]; rw [u8_toNat_ofNat _ (by omega)]; omega
+  have hc (y : Int) (hy : 0 <= y) : ((UInt8.ofNat (y % 256).toNat).toNat : Int) = y % 256 := by
+    rw [u8_toNat_ofNat _ (by omega)]; omega
+  have hc4_e : (c4.toNat : Int) = (pn / 2 ^ 32 / 2 ^ 24) % 256 := by rw [hd56]; exact hc (pn / 2 ^ 56) (by omega)
+  have hc5_e : (c5.toNat : Int) = (pn / 2 ^ 32 / 2 ^ 16) % 256 := by rw [hd48]; exact hc (pn / 2 ^ 48) (by omega)
+  have hc6_e : (c6.toNat : Int) = (pn / 2 ^ 32 / 2 ^ 8) % 256 := by rw [hd40]; exact hc (pn / 2 ^ 40) (by omega)
+  have hc7_e : (c7.toNat : Int) = (pn / 2 ^ 32) % 256 := hc (pn / 2 ^ 32) (by omega)
+  have hc8_e : (c8.toNat : Int) = (pn / 2 ^ 24) % 256 := hc (pn / 2 ^ 24) (by omega)
+  have hc9_e : (c9.toNat : Int) = (pn / 2 ^ 16) % 256 := hc (pn / 2 ^ 16) (by omega)
+  have hc10_e : (c10.toNat : Int) = (pn / 2 ^ 8) % 256 := hc (pn / 2 ^ 8) (by omega)
+  have hc11_e : (c11.toNat : Int) = pn % 256 := hc pn hpn0
   have hlen12 : aNot (aFxEq (aLen (AVal.str [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11])) (AVal.int 12)) = AVal.nil := by
     have h12f : aIsFix (Int.ofNat 12) = true := by simp only [aIsFix, aFxHalf, decide_eq_true_eq, Int.ofNat_eq_natCast]; omega
     have h12f' : aIsFix 12 = true := by simp only [aIsFix, aFxHalf, decide_eq_true_eq]; omega
@@ -1125,30 +953,20 @@ theorem quic_pn_nonce_injective (iv : List UInt8) (hiv : iv.length = 12)
     have hc : ∀ a c : UInt8, a ^^^ (a ^^^ c) = c := by
       intro a c; apply UInt8.eq_of_toBitVec_eq; simp [← BitVec.xor_assoc]
     simpa [hc] using this
-  have hbe : ∀ x y : Int, 0 ≤ x → x < 256 → 0 ≤ y → y < 256 →
-      UInt8.ofNat x.toNat = UInt8.ofNat y.toNat → x = y := by
-    intro x y hx0 hx1 hy0 hy1 h
+  have hbe (x y : Int) (h : UInt8.ofNat (x % 256).toNat = UInt8.ofNat (y % 256).toNat) : x % 256 = y % 256 := by
     have := congrArg UInt8.toNat h
     rw [u8_toNat_ofNat _ (by omega), u8_toNat_ofNat _ (by omega)] at this
     omega
   simp only [List.cons.injEq] at hlist
   obtain ⟨_, _, _, _, e4, e5, e6, e7, e8, e9, e10, e11, _⟩ := hlist
-  have q4 := hbe _ _ (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide))
-    (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide)) (hxor_inj b4 _ _ (h4 ▸ g4 ▸ e4))
-  have q5 := hbe _ _ (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide))
-    (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide)) (hxor_inj b5 _ _ (h5 ▸ g5 ▸ e5))
-  have q6 := hbe _ _ (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide))
-    (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide)) (hxor_inj b6 _ _ (h6 ▸ g6 ▸ e6))
-  have q7 := hbe _ _ (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide))
-    (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide)) (hxor_inj b7 _ _ (h7 ▸ g7 ▸ e7))
-  have q8 := hbe _ _ (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide))
-    (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide)) (hxor_inj b8 _ _ (h8 ▸ g8 ▸ e8))
-  have q9 := hbe _ _ (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide))
-    (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide)) (hxor_inj b9 _ _ (h9 ▸ g9 ▸ e9))
-  have q10 := hbe _ _ (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide))
-    (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide)) (hxor_inj b10 _ _ (h10 ▸ g10 ▸ e10))
-  have q11 := hbe _ _ (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide))
-    (Int.emod_nonneg _ (by decide)) (Int.emod_lt_of_pos _ (by decide)) (hxor_inj b11 _ _ (h11 ▸ g11 ▸ e11))
+  have q4 := hbe _ _ (hxor_inj b4 _ _ (h4.symm.trans (e4.trans g4)))
+  have q5 := hbe _ _ (hxor_inj b5 _ _ (h5.symm.trans (e5.trans g5)))
+  have q6 := hbe _ _ (hxor_inj b6 _ _ (h6.symm.trans (e6.trans g6)))
+  have q7 := hbe _ _ (hxor_inj b7 _ _ (h7.symm.trans (e7.trans g7)))
+  have q8 := hbe _ _ (hxor_inj b8 _ _ (h8.symm.trans (e8.trans g8)))
+  have q9 := hbe _ _ (hxor_inj b9 _ _ (h9.symm.trans (e9.trans g9)))
+  have q10 := hbe _ _ (hxor_inj b10 _ _ (h10.symm.trans (e10.trans g10)))
+  have q11 := hbe _ _ (hxor_inj b11 _ _ (h11.symm.trans (e11.trans g11)))
   have hhi_eq : pn1 / 2 ^ 32 = pn2 / 2 ^ 32 := by
     obtain ⟨d4, d5, d6⟩ := div_2p32_splits pn1
     obtain ⟨d4', d5', d6'⟩ := div_2p32_splits pn2
