@@ -117,6 +117,7 @@
       "tests/core/fs_safe_test.aln" "tests/stdlib/net/sse_jsonrpc_test.aln"
       "tests/stdlib/net/sse_regress_test.aln" "tests/stdlib/net/jsonrpc_regress_test.aln"
       "tests/core/lib_fastpaths_test.aln" "tests/stdlib/text/lsp_test.aln" "tests/stdlib/text/lsp_e2e_test.aln"
+      "tests/stdlib/text/mcp_e2e_test.aln"
       "tests/core/prop_test.aln" "tests/tooling/prop_cli_test.aln"
       "tests/stdlib/text/regex_test.aln" "tests/stdlib/text/regex_redos_test.aln" "tests/stdlib/text/regex_diff_test.aln"
       "tests/stdlib/text/regex_perf_time.aln"
