@@ -311,9 +311,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make stage0-verify`:** On Linux x86-64 hosts, builds [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) in a temp dir with `$(CC)` and runs `--verify-stage1 --bootstrap` to verify full typechecked `Stage-1 == Stage-2 == Stage-3` byte-for-byte fixed point (`[SKIP]` on non-Linux or non-x86-64 hosts).
 - **`make setup-deps`:** Runs [`./tools/scripts/setup-deps.sh`](../tools/scripts/setup-deps.sh) to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`).
 - **`make check-deps` / `make deps`:** Runs [`./tools/scripts/setup-deps.sh`](../tools/scripts/setup-deps.sh) `--check` or `build/alien-runner deps` dependency preflight.
-- **`make setup-git-merge`:** Registers [`tools/scripts/git-merge-derived.sh`](../tools/scripts/git-merge-derived.sh) in local git config as the `merge=alien-derived` driver for generated files (`src/xa_air_rt_x64_tmpl*.aln`, `docs/rendered/*/**`), keeping hand-written edits intact.
+- **`make setup-git-merge`:** Registers [`tools/scripts/git-merge-derived.sh`](../tools/scripts/git-merge-derived.sh) in local git config as the `merge=alien-derived` driver for generated files (`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl*.aln`, `docs/rendered/*/**`), keeping hand-written edits intact.
 - **`make templates` / `make templates-check` *(aliases `air-m4b-templates*`)*:**
-  - Regenerates (or checks freshness of) x86-64 runtime template shards `src/xa_air_rt_x64_tmpl_*.aln` through the shared derived cache (`$ALIEN_DERIVED_CACHE` or `<git-common-dir>/alien-derived-cache`, bypassed with `NO_CACHE=1`; `templates-check` never consults the cache).
+  - Regenerates (or checks freshness of) x86-64 runtime template shards `src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_*.aln` through the shared derived cache (`$ALIEN_DERIVED_CACHE` or `<git-common-dir>/alien-derived-cache`, bypassed with `NO_CACHE=1`; `templates-check` never consults the cache).
   - Rewrites only changed shards and runs `make assemble`; run after changing the runtime, AIR pipeline, or x86-64 backend kit.
 - **`make clean` / `make clean-cache`:**
   - `clean` removes `build` and `.xao_cache`.
@@ -325,7 +325,7 @@ make bootstrap
 make test
 
 # Everyday workflow once build/alien-compiler exists
-make assemble     # after editing src/xa_*.aln
+make assemble     # after editing src/**/*.aln
 make all
 make check        # full gate: test + examples + verify
 ```
@@ -1083,7 +1083,7 @@ build/alien --setup-git-diff alien-h             # apply atomically (also accept
 ```bash
 # Check formatting (exits 1 if any file needs formatting)
 build/alien --file app.aln --fmt-check
-build/alien-fmt --check src/*.aln
+build/alien-fmt --check src/**/*.aln
 
 # Format in place (atomic rename with safety checks)
 build/alien --file app.aln --fmt-in-place   # or -i

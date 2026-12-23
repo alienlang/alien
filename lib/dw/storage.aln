@@ -1099,7 +1099,7 @@
                 ((res/Err e) (res/Err e))
                 ((res/Ok _) (cleanup-dirs-loop mode (cdr dirs) (fx+ acc k)))))))))))
 
-  ;; Portable Alien fd-open bitmask constants (src/xa_air_rt_w1_fd.aln/rt_w1f_flags always ORs O_CLOEXEC):
+  ;; Portable Alien fd-open bitmask constants (src/air/rt/xa_air_rt_w1_fd.aln/rt_w1f_flags always ORs O_CLOEXEC):
   ;; 0=RDONLY, 1=WRONLY, 2=RDWR, 4=CREAT, 8=EXCL, 16=TRUNC, 32=APPEND, 64=NOFOLLOW.
   (def- fd-rdonly-nofollow () -> i64 64)
   (def- fd-rdwr-creat-excl-nofollow () -> i64 78)

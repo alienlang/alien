@@ -1,6 +1,6 @@
 ;; regress: modes=o1,o2,gc64k,noa64
 ;; a262ae14 arena-CFG refusal, live through the allocators: each MIR fixture of `xa-air-ra-arena-edge-fixture`
-;; (src/xa_air_ra.aln), hand-built or (`air-`) lowered from AIR by the AIR-to-MIR bridge, is allocated by
+;; (src/air/xa_air_ra.aln), hand-built or (`air-`) lowered from AIR by the AIR-to-MIR bridge, is allocated by
 ;; `./build/alien-compiler-selftest --call xa-air-ra-arena-edge-refusal`. Only abnormal catch edges skip the region-stack
 ;; check: a normal jump, branch or back edge into a snapshot-seeded handler with another region stack (after its
 ;; frame closed, or from inside it, m3 and m4, also from a block with no catch edge of its own, open and m5), and a

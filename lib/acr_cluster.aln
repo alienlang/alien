@@ -66,7 +66,7 @@
   ;; 1. Remote Monitor Cancellation Hook
   ;; ============================================================================
 
-  ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
+  ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
   ;; Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
   (def- __acr_rt_demonitor ((ref i64)) -> bool !actors
     (let ((_s (self)))

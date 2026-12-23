@@ -1,8 +1,8 @@
 ;;; ============================================================================
 ;;; Section 13c: Machine-Code Constant-Time Leaf Auditor (alien-ir-verify --ct-leaf)
 ;;; ============================================================================
-;;; The hand-emitted hardware crypto leaves (src/xa_comp_aead_x64.aln, src/xa_comp_aead_a64.aln, the SHA-256 leaves
-;;; of src/xa_comp_mod_tramp.aln and src/xa_be_a64_prog_a.aln) bypass the MIR CT-taint levels, so this auditor
+;;; The hand-emitted hardware crypto leaves (src/xa_comp_aead_x64.aln, src/comp/xa_comp_aead_a64.aln, the SHA-256 leaves
+;;; of src/xa_comp_mod_tramp.aln and src/be/a64/xa_be_a64_prog_a.aln) bypass the MIR CT-taint levels, so this auditor
 ;;; decodes their actual machine code (the bytes of each leaf's STT_FUNC symbol in a `-g` ELF, or a raw hex stream)
 ;;; with a pure Alien x86-64 / AArch64 decoder and runs a fail-closed taint fixpoint over every path:
 ;;;   1. every byte decodes to a modeled instruction (no unknown opcodes, literal pools or inline data), and no

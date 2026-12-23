@@ -4110,7 +4110,7 @@ send_wire_file \"done.bin\" 0
 ;; JIT runtime on the fused path, that every emitted runtime routine has a record, and that every string bind of those
 ;; records hits a pre-interned program literal.
 (def- check-template-coverage (live source pass) !exec
-  (let ((cov (template-helper live "xa-air-m4b-gen-coverage" (list source "src/xa_air_rt_x64_tmpl.aln"))))
+  (let ((cov (template-helper live "xa-air-m4b-gen-coverage" (list source "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln"))))
     (cond
       ((not (car cov)) (cons nil (cat "FAIL: M4b template coverage: " (cdr cov))))
       ((not (and (pairp (cdr cov)) (fx= (len (cdr cov)) 7)))
@@ -4129,7 +4129,7 @@ send_wire_file \"done.bin\" 0
 ;; Compile the coverage program with both compilers at -O1 and -O2, require identical ELFs, run the template build, and
 ;; require every record linked with every template string bind hitting a pre-interned program literal.
 (def- check-template-cover-program (ctx live pass) (!fs-ro !fs !exec)
-  (let ((strs (template-helper live "xa-air-m4b-gen-strings" (list "src/xa_air_rt_x64_tmpl.aln"))))
+  (let ((strs (template-helper live "xa-air-m4b-gen-strings" (list "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln"))))
     (if (not (and (car strs) (pairp (cdr strs))))
       (cons nil (cat "FAIL: M4b template strings: " (str (cdr strs))))
       (let* ((n (len (cdr strs)))

@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/p7_headroom_warn_unreach_test.aln -- Compiler headroom splits & --warn=unreachable verification:
-;;; 1. All 10 split core modules exist and stay <= 3,000 LOC and every non-generated src/*.aln stays <= 3,000 LOC.
+;;; 1. All 10 split core modules exist and stay <= 3,000 LOC and every non-generated src/**/*.aln stays <= 3,000 LOC.
 ;;; 2. Opt-in --warn=unreachable static lint: cond catch-all, match unguarded wildcard/variable, dead constant if
 ;;;    branches, zero false positives on guarded :when / constructors / shadowed t / quotes, exact caret spans,
 ;;;    valid escaped --json, -Werror non-zero exit with no stale output binary, --warn=unused,unreachable,
@@ -32,10 +32,15 @@
   (let ((txt (read-file path)))
     (count-lines-loop txt 0 (len txt) 0)))
 
-;; True when `name` is a generated src/ file exempt from the 3,000-LOC source cap.
-(def- generated-src-p ((name str)) -> bool
-  (or (equal name "xa_compiler_all.aln")
-      (s/starts-with name "xa_air_rt_x64_tmpl_")))
+;; True iff repo-relative path `p` is one of the exact 7 generated x86-64 template shards exempt from the 3,000-LOC cap.
+(def- generated-src-p ((p str)) -> bool
+  (or (equal p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_core.aln")
+      (equal p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_num.aln")
+      (equal p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_data.aln")
+      (equal p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_sys.aln")
+      (equal p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_sb.aln")
+      (equal p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_par.aln")
+      (equal p "src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl_pal.aln")))
 
 ;; Check every split file in `paths` is <= `cap` LOC, returning error details or "".
 (def- check-split-caps ((paths (list str)) (cap i64) (errs (list str))) -> str !fs-ro
@@ -46,29 +51,78 @@
            (e2 (if (fx> n cap) (cons (cat p "=" (str n) ">" (str cap)) errs) errs)))
       (check-split-caps (cdr paths) cap e2))))
 
-;; Check every non-generated `src/*.aln` file is <= 3,000 LOC, returning error details or "".
-(def- check-all-src-caps ((entries (list str)) (errs (list str))) -> str !fs-ro
-  (if (null entries)
-    (string-join (reverse errs) "; ")
-    (let ((nm (car entries)))
-      (if (and (s/ends-with nm ".aln") (not (generated-src-p nm)))
-        (let* ((p (cat "src/" nm))
-               (n (file-loc p))
-               (e2 (if (fx> n 3000) (cons (cat p "=" (str n) ">3000") errs) errs)))
-          (check-all-src-caps (cdr entries) e2))
-        (check-all-src-caps (cdr entries) errs)))))
+;; Return S_IFMT bits (16384 dir, 32768 regular file, 40960 symlink) of `path` via no-follow `sys-lstat` under `xa-try`, or 0.
+(def- lstat-kind ((path str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-lstat path)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (fxand (nth 2 (at r 1)) 61440) 0)))
 
-;; Verify Deliverable 1: all 10 split modules exist and stay <= 3,000 LOC and every non-generated src/*.aln <= 3,000 LOC.
-(def- test-headroom-splits () -> i64 (!io !fs-ro)
-  (let* ((splits (list "src/xa_comp_mac_expand.aln" "src/xa_comp_mac_expand_b.aln"
-                       "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln"
-                       "src/xa_be_wasm_isel.aln" "src/xa_be_wasm_isel_b.aln"
-                       "src/xa_air_opt_airl_a.aln" "src/xa_air_opt_airl_a2.aln"
-                       "src/xa_be_x64_api.aln" "src/xa_be_x64_api_b.aln"))
+;; Tail-recursively process directory entries under `dir`, failing closed on `lstat` errors, symlinks, non-regular files, and over-cap `.aln` files.
+(def- check-all-src-caps-step ((dir str) (entries (list str)) (work (list str)) (errs (list str))) -> (list str) (!fs-ro !try)
+  (if (null entries) (check-all-src-caps-work work errs)
+    (let ((nm (car entries)))
+      (if (or (fx= (len nm) 0) (equal nm ".") (equal nm ".."))
+        (check-all-src-caps-step dir (cdr entries) work errs)
+        (let* ((p (cat dir "/" nm)) (k (lstat-kind p)))
+          (cond
+            ((fx= k 0) (check-all-src-caps-step dir (cdr entries) work (cons (cat p ": lstat failed") errs)))
+            ((fx= k 40960) (check-all-src-caps-step dir (cdr entries) work (cons (cat p ": symlink forbidden under src/") errs)))
+            ((fx= k 16384) (check-all-src-caps-step dir (cdr entries) (cons p work) errs))
+            ((fx= k 32768)
+             (if (and (s/ends-with nm ".aln") (not (generated-src-p p)))
+               (let* ((n (file-loc p)) (e2 (if (fx> n 3000) (cons (cat p "=" (str n) ">3000") errs) errs)))
+                 (check-all-src-caps-step dir (cdr entries) work e2))
+               (check-all-src-caps-step dir (cdr entries) work errs)))
+            (t (check-all-src-caps-step dir (cdr entries) work (cons (cat p ": non-regular entry under src/") errs)))))))))
+
+;; Tail-recursively drain pending directories under `src/`, failing closed on any unreadable directory (`sys-readdir-result` errno).
+(def- check-all-src-caps-work ((work (list str)) (errs (list str))) -> (list str) (!fs-ro !try)
+  (if (null work) errs
+    (let* ((dir (car work)) (es (sys-readdir-result dir)))
+      (if (numberp es)
+        (check-all-src-caps-work (cdr work) (cons (cat dir ": unreadable dir (errno " (str es) ")") errs))
+        (check-all-src-caps-step dir es (cdr work) errs)))))
+
+;; Check every non-generated `.aln` file under `root` is <= 3,000 LOC (fail-closed on unreadable dirs, lstat errors, or symlinks, including hidden entries).
+(def- check-src-caps-root ((root str)) -> str (!fs-ro !try)
+  (if (not (fx= (lstat-kind root) 16384))
+    (cat root "/: missing, symlink, or non-dir")
+    (string-join (reverse (check-all-src-caps-work (list root) nil)) "; ")))
+
+;; Check every non-generated `src/**/*.aln` file is <= 3,000 LOC (fail-closed on unreadable dirs, lstat errors, or symlinks).
+(def- check-all-src-caps () -> str (!fs-ro !try)
+  (check-src-caps-root "src"))
+
+;; Regression check: hidden symlinks and over-cap hidden `.aln` modules under `src/` must fail closed.
+(def- test-headroom-hidden-regressions ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((sroot (cat tmp "/hr_src"))
+         (sdir (cat sroot "/ir"))
+         (ok-p (cat sdir "/ok.aln"))
+         (sym-p (cat sdir "/.hidden-symlink.aln"))
+         (hid-p (cat sdir "/.hidden.aln")))
+    (sh/mkdir-p sdir)
+    (bytes-write-file ";; ok\n" ok-p 384)
+    (let* ((_ln (sys-exec (list "ln" "-s" "ok.aln" sym-p) ""))
+           (e-sym (check-src-caps-root sroot))
+           (_rm (sys-unlink sym-p))
+           (_wr (bytes-write-file (s/repeat ";; filler\n" 3007) hid-p 384))
+           (e-hid (check-src-caps-root sroot))
+           (f0 (report (has-sub e-sym "symlink forbidden under src/")
+                 "headroom: hidden symlink under src/ fails closed" e-sym))
+           (f1 (report (has-sub e-hid ".hidden.aln=3007>3000")
+                 "headroom: over-cap hidden .aln module under src/ fails closed" e-hid)))
+      (fx+ f0 f1))))
+
+;; Verify Deliverable 1: all 10 split modules exist and stay <= 3,000 LOC and every non-generated src/**/*.aln <= 3,000 LOC.
+(def- test-headroom-splits () -> i64 (!io !fs-ro !try)
+  (let* ((splits (list "src/comp/xa_comp_mac_expand.aln" "src/comp/xa_comp_mac_expand_b.aln"
+                       "src/be/x64/xa_be_x64_isel_b.aln" "src/be/x64/xa_be_x64_isel_c.aln"
+                       "src/be/wasm/xa_be_wasm_isel.aln" "src/be/wasm/xa_be_wasm_isel_b.aln"
+                       "src/air/opt/xa_air_opt_airl_a.aln" "src/air/opt/xa_air_opt_airl_a2.aln"
+                       "src/be/x64/xa_be_x64_api.aln" "src/be/x64/xa_be_x64_api_b.aln"))
          (e1 (check-split-caps splits 3000 nil))
-         (e2 (check-all-src-caps (sys-readdir "src") nil))
+         (e2 (check-all-src-caps))
          (f0 (report (equal e1 "") "headroom: all 10 split modules are <= 3,000 LOC" e1))
-         (f1 (report (equal e2 "") "headroom: all non-generated src/*.aln modules are <= 3,000 LOC" e2)))
+         (f1 (report (equal e2 "") "headroom: all non-generated src/**/*.aln modules are <= 3,000 LOC" e2)))
     (fx+ f0 f1)))
 
 ;; Run `build/alien` on `src-path` with `extra` flags and return `(vec rc stdout stderr)`.
@@ -336,9 +390,10 @@
   (let* ((f-hr (test-headroom-splits))
          (f-wu (sh/with-temp-dir "p7_wu_"
                  (lambda ((tmp str)) -> i64
-                   (fx+ (test-unreach-core tmp)
-                        (fx+ (test-unreach-json-werr-combo tmp)
-                             (test-unreach-r2-regressions tmp))))))
+                   (fx+ (test-headroom-hidden-regressions tmp)
+                        (fx+ (test-unreach-core tmp)
+                             (fx+ (test-unreach-json-werr-combo tmp)
+                                  (test-unreach-r2-regressions tmp)))))))
          (fails (fx+ f-hr f-wu)))
     (print (cat "=== p7_headroom_warn_unreach_test: " (if (fx= fails 0) "PASS" "FAIL")
                 " (failures=" (str fails) ") ==="))

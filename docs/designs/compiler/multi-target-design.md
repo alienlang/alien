@@ -72,8 +72,8 @@ Added to `tools/xa_cli.aln`, `src/xa_comp_mod.aln`, and `src/xa_air_rt_w1_sys.al
 
 Capability `"ffi"` is **bit 9 (`512`)**; every parser, decoder, validator, and scanner updates in lockstep:
 
-1. `src/xa_comp_mac.aln`: `xa-cap-name-valid-p` accepts `"ffi"`; `xa-cap-one-mask` `("ffi" 512)`; `xa-mask-to-caps` decodes `512` -> `"ffi"`; dedup before `fxor` accumulation so `(!ffi !ffi)` never cancels bit 9.
-2. `src/xa_air.aln`: capability decoder and AIR cap parser (`xa-air-cap-*`) widen the valid mask from `0..511` to **`0..1023`** (bit 10+ `>= 1024` rejected fail-closed). `src/xa_air_lower.aln`: cap lowering & formatting support bit 9.
+1. `src/comp/xa_comp_mac.aln`: `xa-cap-name-valid-p` accepts `"ffi"`; `xa-cap-one-mask` `("ffi" 512)`; `xa-mask-to-caps` decodes `512` -> `"ffi"`; dedup before `fxor` accumulation so `(!ffi !ffi)` never cancels bit 9.
+2. `src/air/xa_air.aln`: capability decoder and AIR cap parser (`xa-air-cap-*`) widen the valid mask from `0..511` to **`0..1023`** (bit 10+ `>= 1024` rejected fail-closed). `src/air/xa_air_lower.aln`: cap lowering & formatting support bit 9.
 3. `src/xa_air_rt_w2_sb.aln`: `rt_sb_parse_cap_tok` / `rt_sb_parse_caps` **unconditionally reject `"ffi"` in sandboxes**; `rt_w2s_sb_is_all_str` keeps `"all"` / `"*"` at **`191` = `io|fs-ro|fs-rw|net|exec|actors|try`** (never `511`, which would leak `!jit` and `!dyn`, and never bit 9 `!ffi = 512`).
 4. `tools/xa_xao_linker.aln`: `CAP_CHECKED` widens to `0..1023`; the independent capability scanner recognizes `"ffi"`, `extern-c`, and `ffi-*` builtins with dedup (or bitwise OR instead of unguarded `fxor`) so repeated `!ffi` never cancels; **bump the scanner version hash** so stale `XSG8`/`XIF1` caches invalidate.
 5. `tools/bootstrap/stage0_vm.c`: add `"ffi"` to the reserved effect names.
@@ -120,7 +120,7 @@ Capability `"ffi"` is **bit 9 (`512`)**; every parser, decoder, validator, and s
 (export-c "exact_compute" my-compute ((a i64) (b f64)) -> f64)
 ```
 
-**Static validation (`src/xa_comp_caps.aln`):**
+**Static validation (`src/comp/xa_comp_caps.aln`):**
 
 1. `--lib-prefix` (if non-empty) and every `export-c` / `extern-c` C name match `^[A-Za-z_][A-Za-z0-9_]*$`.
 2. Final linker names apply target `sym-pfx` (`""` on Linux, `"_"` on Darwin) to (a) user `export-c` names (not `--lib-prefix`ed), (b) emitted lifecycle exports (6 core `<pfx>alien_{abi_version,lib_init,lib_thread_detach,lib_thread_trim,lib_shutdown,last_error}` plus 13 `<pfx>alien_ext_bytes_*` on hosted POSIX native targets), (c) user `extern-c` names (not prefixed), and (d) reserved entries (`main`, `_start`); any collision across these sets is rejected.
@@ -131,11 +131,13 @@ Capability `"ffi"` is **bit 9 (`512`)**; every parser, decoder, validator, and s
 
 ## 4. Phase 1A: OS Platform Abstraction Layer (`PAL`)
 
-### 4.1 Hierarchical `(impl ...)` Dispatch (`src/xa_air_rt.aln`)
+<a id="41-hierarchical-impl--dispatch-srcxa_air_rtaln"></a>
+### 4.1 Hierarchical `(impl ...)` Dispatch (`src/air/rt/xa_air_rt.aln`)
 
 `xa-air-rt-pick-impl` takes the descriptor's `impl-chain` (e.g. `("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")`) and selects the first matching arm in chain order; existing `(x86-64 ...)`, `(aarch64 ...)`, and `(portable ...)` SIMD/numeric arms work unchanged.
 
-### 4.2 New Module: `src/xa_air_rt_pal.aln`
+<a id="42-new-module-srcxa_air_rt_palaln"></a>
+### 4.2 New Module: `src/air/rt/xa_air_rt_pal.aln`
 
 All OS interactions in `xa_air_rt.aln`, `w1_data`, `w1_sys`, `w2_par`, and `w2_sb` route through `rt_pal_*` routines:
 
@@ -175,7 +177,8 @@ Every `rt_pal_*` returns `>= 0` on success and a **canonical negative errno** (`
 
 ## 5. Phase 1B: AIR `call.ext` / `call.ext.raw`, Safe Reentrant GC, and C-ABI Trampolines
 
-### 5.1 Dedicated, Collision-Free FFI TC Slot Block (`src/xa_air.aln`)
+<a id="51-dedicated-collision-free-ffi-tc-slot-block-srcxa_airaln"></a>
+### 5.1 Dedicated, Collision-Free FFI TC Slot Block (`src/air/xa_air.aln`)
 
 Audited against every raw numeric TC offset in `src/xa_*.aln` (non-ACR ends at `TC+69960`, the pool output arena words `TC+69952..69967`; ACR starts at `TC+122880`). All FFI slots live in a new non-scanned 16-byte-aligned block **`TC+70016..70079` (inclusive, 8 qwords at offsets `70016..70072`)**, registered in `xa-air-tc-slot-info` and `docs/air.md` Appendix B (self-test asserts zero overlap). All are scanned = `nil`:
 
@@ -197,9 +200,9 @@ Audited against every raw numeric TC offset in `src/xa_*.aln` (non-ACR ends at `
 ```
 
 - **Why two ops:** C-ABI lifecycle routines (`rt_lib_ensure_init_locked`, `rt_lib_tc_destroy`, `alien_lib_init`, `alien_lib_thread_detach`, `alien_lib_shutdown`, `alien_last_error`) run on **host `gs:`** (x86-64) / **host `x28`** (AArch64) with no active Alien TC (in `rt_lib_tc_destroy`, *after* `tc` is unmapped); `call.ext.raw` emits a plain SysV / AAPCS64 / Darwin-ARM64 `call`/`bl` touching none of `gs:`, `x28`, `hp`, `hl`, `TC[70056]`.
-- **Verifier rules (`src/xa_air.aln`):** (1) both ops are privileged; all operands and the optional return are raw (`i64`, `ptr`, `f64`, `f32`), **never `val`**.
+- **Verifier rules (`src/air/xa_air.aln`):** (1) both ops are privileged; all operands and the optional return are raw (`i64`, `ptr`, `f64`, `f32`), **never `val`**.
   - (2) With `nfixed > 0` (variadic), every operand `idx >= nfixed` MUST be promoted (`i64`, `ptr`, or `f64`; `f32`/`i32` rejected fail-closed), and `argc == nfixed` (e.g. 2-arg `_open(path, O_RDONLY)`, `_fcntl(fd, F_GETFL)`) allocates 0 bytes of variadic stack; (3) `call.ext` is `may-safepoint`, `call.ext.raw` is `nogc` (only in `noguard`/no-`val` routines).
-- **Shared RA update (`src/xa_air_ra.aln`, owned in Wave 0):** `xa-air-ra-bridge-inst` gives `call.ext` `clobbers = (append (xa-air-ra-tgt-all-caller target) (xa-air-ra-tgt-roots target))` (also `rbx/r14/r15` on x86-64, `x19..x22` on AArch64; SIMD already spills across calls), forcing `xa-air-ra` to spill every `val` live across `call.ext` into the caller's counted GC frame and reload it after.
+- **Shared RA update (`src/air/xa_air_ra.aln`, owned in Wave 0):** `xa-air-ra-bridge-inst` gives `call.ext` `clobbers = (append (xa-air-ra-tgt-all-caller target) (xa-air-ra-tgt-roots target))` (also `rbx/r14/r15` on x86-64, `x19..x22` on AArch64; SIMD already spills across calls), forcing `xa-air-ra` to spill every `val` live across `call.ext` into the caller's counted GC frame and reload it after.
   - `xa-air-ra-bridge-build-uses-raw` skips the **2 leading metadata operands** `(sym "...") (i nfixed)` of both ops.
 - **Backend lowering of `call.ext`** (outbound FP chain & `hp`/`hl` flush when `lib-mode-p` or the module has `export-c`):
   1. Push 2-qword node `{ prev_seg = TC[70056], outer_fp = fp }` on the stack; store `&node` into `TC[70056]`. 2. Flush `hp -> TC[70016]`, `hl -> TC[70024]`.
@@ -256,15 +259,16 @@ Every `export-c` trampoline establishes:
      - `rt_lib_init_state == -2` -> release, return `0`; `rt_lib_init_state == 0` or `-1` -> `store.rel(rt_lib_init_state, -2)`, release, return `0`.
      - `rt_lib_init_state == 1`: `rt_lib_tc_count != 0` -> release, return `-1` (`EBUSY`: active or still-detaching threads); else commit `store.rel(rt_lib_init_state, -2)`, `call.ext.raw pthread_key_delete(rt_lib_tc_key)` (no leaked keys across `dlopen`/`dlclose`), walk `rt_perm_chunk_head` and `call.ext.raw munmap` every slab (reset `rt_perm_ptr/end/chunk_head = 0`), on Darwin/iOS `_pthread_cond_destroy` + `_pthread_mutex_destroy` all 64 buckets, release, return `0`.
 
-## 6. Phase 1C: ELF64 Relocatable Object Emitter (`src/xa_obj_elf.aln`)
+<a id="6-phase-1c-elf64-relocatable-object-emitter-srcxa_obj_elfaln"></a>
+## 6. Phase 1C: ELF64 Relocatable Object Emitter (`src/obj/xa_obj_elf.aln`)
 
 ### 6.1 Bypassing x86-64 Preassembled Templates in `--out-obj` Mode
 
-`src/xa_air_rt_x64_tmpl.aln` stays strictly for the static zero-libc `--out-elf` path; `--out-obj` on `x86-64-linux` lowers reachable Alien-S runtime routines live through AIR-L (as on AArch64), giving full relocation provenance and `--lib` PAL/`gs:` support with zero template-table changes.
+`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln` stays strictly for the static zero-libc `--out-elf` path; `--out-obj` on `x86-64-linux` lowers reachable Alien-S runtime routines live through AIR-L (as on AArch64), giving full relocation provenance and `--lib` PAL/`gs:` support with zero template-table changes.
 
 ### 6.2 ELF64 `ET_REL` Section, Symbol, and Relocation Contract
 
-New Stage-0 module **`src/xa_obj_elf.aln`** (`EM_X86_64=62` and `EM_AARCH64=183`).
+New Stage-0 module **`src/obj/xa_obj_elf.aln`** (`EM_X86_64=62` and `EM_AARCH64=183`).
 
 - **Exact section table (10 sections):** `[0] SHT_NULL`, `[1] .text` (`ALLOC|EXECINSTR`, align 16), `[2] .data` (`ALLOC|WRITE`, align 16), `[3] .bss` (`SHT_NOBITS`, `ALLOC|WRITE`, align 16, `sh_size = bss_size`), `[4] .rela.text` (`sh_link=6, sh_info=1`), `[5] .rela.data` (`sh_link=6, sh_info=2`), `[6] .symtab` (`sh_link=7, sh_info=first_global_idx`), `[7] .strtab`, `[8] .shstrtab`, `[9] .note.GNU-stack` (`SHT_PROGBITS, flags=0, size=0`).
 - **Deterministic symbol table:** (1) index `0` `STN_UNDEF`; (2) `1..3` `STT_SECTION` (`STB_LOCAL`) for `.text`, `.data`, `.bss`; (3) `STB_LOCAL` symbols for every `ObjBundle.local-defs` entry, which MUST contain every internal label referenced by any `text-reloc` or `data-reloc` plus the root anchors and internal function debug symbols with accurate `st_size`.
@@ -276,7 +280,8 @@ New Stage-0 module **`src/xa_obj_elf.aln`** (`EM_X86_64=62` and `EM_AARCH64=183`
   - `adrp-lbl` / `adrp-add-lbl` / `adrp-ldr-lbl` / `adrp-str-lbl`: `adrp` -> `R_AARCH64_ADR_PREL_PG_HI21` (275) and `add` -> `R_AARCH64_ADD_ABS_LO12_NC` (277), both `sym = sec_sym`, `addend = target_sec_off + imm_addend`; `ldr`/`str` -> `R_AARCH64_LDST64_ABS_LO12_NC` (286, 8B align), `LDST32` (285, 4B), `LDST16` (284, 2B), `LDST8` (278, 1B: no alignment constraint) by instruction size field, fail-closed if misaligned or unknown.
 - **Code model**: small PIC (`+/-2 GiB` `.text`/`.data`/`.bss`); the emitter fails closed if any section or relocation addend overflows.
 
-## 7. Phase 2: Mach-O 64-bit ARM64 Object Emitter (`src/xa_obj_macho.aln`)
+<a id="7-phase-2-mach-o-64-bit-arm64-object-emitter-srcxa_obj_machoaln"></a>
+## 7. Phase 2: Mach-O 64-bit ARM64 Object Emitter (`src/obj/xa_obj_macho.aln`)
 
 Verified against `clang --target=arm64-apple-macos14.0 -O2 -c` output inspected via `/opt/llvm/bin/llvm-readobj` and `/opt/llvm/bin/llvm-objdump`.
 
@@ -344,11 +349,11 @@ Execution proceeds in **3 structured waves** with **strictly disjoint file owner
 
 **Wave 0 (Coordinator, Sequential: Frozen Shared Interfaces on `feat/mt-wave0-base`)** lands compile-verified, Stage-0-compliant shared definitions so WS-1..WS-4 branch off **100% frozen contracts**:
 
-1. **`src/xa_air.aln`**: `(xa-tgt-lookup name)` -> `#(name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain)` + accessors (`xa-tgt-name`, `xa-tgt-isa`, `xa-tgt-os`, `xa-tgt-obj-fmt`, `xa-tgt-sym-pfx`, `xa-tgt-macho-plat`, `xa-tgt-impl-chain`, `xa-tgt-darwin-p`, `xa-tgt-ios-p`); AIR ops `call.ext` (privileged, `may-safepoint`, raw args/ret, promoted-only variadic tail) and `call.ext.raw` (privileged, `nogc`, no TC access).
+1. **`src/air/xa_air.aln`**: `(xa-tgt-lookup name)` -> `#(name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain)` + accessors (`xa-tgt-name`, `xa-tgt-isa`, `xa-tgt-os`, `xa-tgt-obj-fmt`, `xa-tgt-sym-pfx`, `xa-tgt-macho-plat`, `xa-tgt-impl-chain`, `xa-tgt-darwin-p`, `xa-tgt-ios-p`); AIR ops `call.ext` (privileged, `may-safepoint`, raw args/ret, promoted-only variadic tail) and `call.ext.raw` (privileged, `nogc`, no TC access).
    - Capability mask widened to `0..1023` (`!ffi` = `512`); FFI TC slots `ffi-saved-hp` (`70016`) through `ffi-tramp-prev` (`70072`) in `xa-air-tc-slot-info` (+ overlap self-test).
-2. **`src/xa_air_ra.aln` (owned in Wave 0)**: `xa-air-ra-bridge-inst`: `call.ext` clobbers `(append (xa-air-ra-tgt-all-caller target) (xa-air-ra-tgt-roots target))`, `call.ext.raw` clobbers `(xa-air-ra-tgt-all-caller target)`; `xa-air-ra-bridge-build-uses-raw` skips both leading metadata operands `(sym "...") (i nfixed)`.
-3. **Frozen FFI descriptor tuples (`src/xa_ffi_abi.aln` stub header)**: extern `(list 'extern-c alien-name c-sym params-typed ret-type)` with each param `(name . ffi-ty-str)`; export `(list 'export-c c-sym alien-fn params-typed ret-type)`.
-4. **Frozen unified relocatable object bundle (`src/xa_obj_elf.aln` & `src/xa_obj_macho.aln` stubs)**, with `xa-obj-elf-emit (bundle) -> str` and `xa-obj-macho-emit (bundle) -> bytes-list`:
+2. **`src/air/xa_air_ra.aln` (owned in Wave 0)**: `xa-air-ra-bridge-inst`: `call.ext` clobbers `(append (xa-air-ra-tgt-all-caller target) (xa-air-ra-tgt-roots target))`, `call.ext.raw` clobbers `(xa-air-ra-tgt-all-caller target)`; `xa-air-ra-bridge-build-uses-raw` skips both leading metadata operands `(sym "...") (i nfixed)`.
+3. **Frozen FFI descriptor tuples (`src/comp/xa_ffi_abi.aln` stub header)**: extern `(list 'extern-c alien-name c-sym params-typed ret-type)` with each param `(name . ffi-ty-str)`; export `(list 'export-c c-sym alien-fn params-typed ret-type)`.
+4. **Frozen unified relocatable object bundle (`src/obj/xa_obj_elf.aln` & `src/obj/xa_obj_macho.aln` stubs)**, with `xa-obj-elf-emit (bundle) -> str` and `xa-obj-macho-emit (bundle) -> bytes-list`:
    ```lisp
    ;; ObjBundle = #(arch os obj-fmt lib-p lib-pfx minos sdk text-bytes data-bytes bss-size
    ;;               text-relocs data-relocs local-defs global-defs ext-syms)
@@ -365,16 +370,16 @@ Execution proceeds in **3 structured waves** with **strictly disjoint file owner
 
 **Wave 1 (4 Parallel Neon Workers on Isolated Worktrees Branched Off Wave 0: Strictly Disjoint Files!)** (branch/worktree; owned files; deliverables & self-tests):
 
-- **WS-1 Frontend, `!ffi`, AIR Lowering & Header Gen** (`feat/mt-ws1-frontend`): `src/xa_comp_mac.aln`, `src/xa_comp_caps.aln`, `src/xa_air_lower.aln`, `src/xa_ffi_abi.aln`, `tools/bootstrap/stage0_vm.c`; `!ffi` (bit 9) in analysis/typecheck/Stage-0, `(extern-c ...)` / `(export-c ...)` parsing/validation/typechecking, `ffi-*` builtins, lowering to `call.ext`, C99 `--emit-header`, pure unit tests.
-- **WS-2 OS PAL (Linux + Darwin/iOS `libSystem`) & Reentrant GC Walk** (`feat/mt-ws2-pal`): `src/xa_air_rt_pal.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_w1_data.aln`, `src/xa_air_rt_w1_sys.aln`, `src/xa_air_rt_w2_par.aln`, `src/xa_air_rt_w2_sb.aln`.
+- **WS-1 Frontend, `!ffi`, AIR Lowering & Header Gen** (`feat/mt-ws1-frontend`): `src/comp/xa_comp_mac.aln`, `src/comp/xa_comp_caps.aln`, `src/air/xa_air_lower.aln`, `src/comp/xa_ffi_abi.aln`, `tools/bootstrap/stage0_vm.c`; `!ffi` (bit 9) in analysis/typecheck/Stage-0, `(extern-c ...)` / `(export-c ...)` parsing/validation/typechecking, `ffi-*` builtins, lowering to `call.ext`, C99 `--emit-header`, pure unit tests.
+- **WS-2 OS PAL (Linux + Darwin/iOS `libSystem`) & Reentrant GC Walk** (`feat/mt-ws2-pal`): `src/air/rt/xa_air_rt_pal.aln`, `src/air/rt/xa_air_rt.aln`, `src/air/rt/xa_air_rt_w1_data.aln`, `src/xa_air_rt_w1_sys.aln`, `src/air/rt/xa_air_rt_w2_par.aln`, `src/xa_air_rt_w2_sb.aln`.
   - Deliverables: `(impl ...)` chain dispatch; complete `rt_pal_*` (Linux static, Linux `--lib`, Darwin, iOS with verified flags/4-class errnos/144B `stat`/64-bucket `pthread_mutex+cond` parking); GC walker `TC[70056]` FP-segment hop; linearizable `rt_lib_lifecycle_lock` init/attach/detach/shutdown + tracked `rt_perm_chunk_head` teardown + full freeze of `xa_const_globals`/`rt_static_roots`/`rt_sym_buckets`; `rt_lib_tc_free`/`rt_lib_tc_destroy` (`no-tc`); sandbox `"all"=191` & `"ffi"` rejection.
-- **WS-3 ELF64 `.o` Writer + x86-64 `call.ext` & C-Export Trampoline** (`feat/mt-ws3-x64-elf`): `src/xa_obj_elf.aln`, `src/xa_ir_asm.aln`, `src/xa_be_x64.aln`.
+- **WS-3 ELF64 `.o` Writer + x86-64 `call.ext` & C-Export Trampoline** (`feat/mt-ws3-x64-elf`): `src/obj/xa_obj_elf.aln`, `src/ir/xa_ir_asm.aln`, `src/be/x64/xa_be_x64.aln`.
   - Deliverables: full ELF64 `ET_REL` emitter (`EM_X86_64` & `EM_AARCH64` + `.note.GNU-stack`), x86-64 reloc-collecting stream emitter (bypassing templates for `--out-obj`), `call.ext` & `call.ext.raw` (`FSGSBASE`/`arch_prctl` `gs:` save/restore, FP-segment push/pop), x86-64 `export-c` trampoline (`[tramp_fp]=0`, root scrub, `rt_arena_unwind_to_depth`) + `readelf`/`gcc` unit tests.
-- **WS-4 Mach-O 64-bit `.o` Writer + AArch64 `call.ext` / Darwin Trampolines** (`feat/mt-ws4-a64-macho`): `src/xa_obj_macho.aln`, `src/xa_be_a64.aln`; full `MH_OBJECT` emitter (verified against `clang`/`llvm-readobj`/`llvm-objdump`), AArch64 reloc-collecting emitter (ELF and Mach-O `.o`), AArch64 `call.ext` & `call.ext.raw` (Darwin promoted variadic stack args, FP-segment push/pop, `x18` preserved), AArch64 `export-c` trampoline (`[tramp_fp]=0`, root scrub) + Darwin `_main`.
+- **WS-4 Mach-O 64-bit `.o` Writer + AArch64 `call.ext` / Darwin Trampolines** (`feat/mt-ws4-a64-macho`): `src/obj/xa_obj_macho.aln`, `src/be/a64/xa_be_a64.aln`; full `MH_OBJECT` emitter (verified against `clang`/`llvm-readobj`/`llvm-objdump`), AArch64 reloc-collecting emitter (ELF and Mach-O `.o`), AArch64 `call.ext` & `call.ext.raw` (Darwin promoted variadic stack args, FP-segment push/pop, `x18` preserved), AArch64 `export-c` trampoline (`[tramp_fp]=0`, root scrub) + Darwin `_main`.
 
 **Wave 2 (Integration + WS-5 Parallel Tools/Tests/Docs + Independent Red-Team Reviews):**
 
-1. **Integration merge** (coordinator): merge WS-1..WS-4 onto latest `origin/main`, wire `src/xa_comp_mod.aln` & `Makefile` (`COMPILER_MODULES`), assemble `src/xa_compiler_all.aln`, regenerate `src/xa_air_rt_x64_tmpl.aln`, verify exact **Stage-2 == Stage-3**.
+1. **Integration merge** (coordinator): merge WS-1..WS-4 onto latest `origin/main`, wire `src/xa_comp_mod.aln` & `Makefile` (`COMPILER_MODULES`), assemble `src/xa_compiler_all.aln`, regenerate `src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln`, verify exact **Stage-2 == Stage-3**.
 2. **WS-5A (CLI & tool parity)**: `tools/xa_cli.aln`, `tools/xa_xao_linker.aln` (dedup + scanner version bump), `tools/xa_fmt.aln`, `tools/xa_render.aln`, `tools/xa_lean.aln` (pure proofs on `export-c` targets kept), `tools/xa_verify.aln`, `tools/xa_eval_ext.aln`, `tools/xa_air_eval.aln`, `tools/xa_ir_verify.aln`.
    - **WS-5B (Phase 1 & 2 E2E suites + docs)**: live C/pthreads/`-O2 -fomit-frame-pointer`/`gs:`/reentrant-GC/fault-containment/dual-`.a`/`dlopen`-`dlclose` Linux `.o`/`.a`/`.so` harness, Mach-O `llvm-readobj`/`llvm-objdump`/`llvm-ar` + `clang` differential harness, Darwin PAL AIR-verifier gate, docs (`docs/multi-target.md`, `docs/air.md`, `docs/cli-and-tooling.md`, `docs/language-guide.md`, `docs/internals.md`).
 3. **Mandatory adversarial red-team review gate**: independent read-only adversarial reviewers (cross-model) over the full merged diff before pushing to `origin/main`.

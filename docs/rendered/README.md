@@ -415,7 +415,7 @@ Render a single file to stdout (or a file) in any supported language without tou
 
 ```bash
 ./build/alien-render --lang alien-h --file examples/hello_pure.aln
-./build/alien-render --lang py --file src/xa_air.aln
+./build/alien-render --lang py --file src/air/xa_air.aln
 ./build/alien-render --lang rust --file lib/db/aql.aln
 ./build/alien-render --lang ts --file examples/alienpic/alienpic.aln
 ```

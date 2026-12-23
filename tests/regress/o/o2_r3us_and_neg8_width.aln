@@ -1,5 +1,5 @@
 ;; regress: modes=o1,o2,gc64k,eval
-;; Regression pin for `xa-air-r3us-inst-sw` (`src/xa_air_opt_r3.aln`):
+;; Regression pin for `xa-air-r3us-inst-sw` (`src/air/opt/xa_air_opt_r3.aln`):
 ;; `(l.and x -8)` clears the low 3 bits, mapping `-1` (signed width 1) to `-8` (signed width 4).
 ;; Propagating `sw(x) < 4` unchanged across `(l.and x -8)` let `(l.shl t0 58/59)` report
 ;; signed width `<= 60` (`<= 61` after `l.add`) so `r3us` unsoundly unwrapped `(l.shl _ 3)`

@@ -1082,7 +1082,7 @@
     (t (xa-air-m4b-inline-sub-map (cdr names) m keep acc))))
 
 ;; Final candidate set for one compile: the private picks plus thin callees with their thin chains collapsed
-;; (relocated single core `xa-air-m4b-inline-final-cands-on` lives in `src/xa_opt_notes.aln`).
+;; (relocated single core `xa-air-m4b-inline-final-cands-on` lives in `src/comp/xa_opt_notes.aln`).
 (def xa-air-m4b-inline-final-cands (cands0 plan) (xa-air-m4b-inline-final-cands-on cands0 plan nil))
 
 ;; Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee.

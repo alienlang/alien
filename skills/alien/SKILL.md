@@ -180,9 +180,9 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
   - Keep optional features strictly opt-in; use `--wasm-strip`, `--wasm-compact`, `--wasm-no-eh` (plus `--wasm-minimal-abi --wasm-embedded --wasm-max-pages 1` for 1-page MCU Wasm32), `--lib --out-obj <out.o> --lib-shared-rt` for lean native shared-runtime objects, and `examples/touch/touch_cli.aln build <APP.aln> --target <ios-arm64|ios-sim|android-arm64> --out <dir> --release --aot-only` for native zero-VM AlienTouch release bundles (`--target wasm` without `--aot-only` for Wasm).
 - **Repository Conventions (When Contributing to `alienlang/alien`):**
   - Reuse existing [`lib/`](../../lib/) modules before adding new ones; write new developer scripts in executable `.aln` (`#!/usr/bin/env alien-run`).
-  - Respect size caps: `lib/**/*.aln <= 2,000` LOC, `src/*.aln` and `tools/**/*.aln <= 3,000` LOC, every function `<= 150` LOC (target `<= 80-100` LOC).
+  - Respect size caps: `lib/**/*.aln <= 2,000` LOC, `src/**/*.aln` and `tools/**/*.aln <= 3,000` LOC, every function `<= 150` LOC (target `<= 80-100` LOC).
   - Put a concise 1-2 line why/what `;;` docblock directly above every top-level definition (no blank line between docblock and definition; no signature repetition).
-  - If editing compiler modules under `src/xa_*.aln`: stay Stage-0 compliant (`def`, `let`/`let*`, `->>`, `cond`, no non-tail self-recursion), run `make assemble` (and `make templates` if runtime routines changed), and verify byte-identical Stage-2 == Stage-3 fixed point.
+  - If editing compiler modules under `src/**/*.aln`: stay Stage-0 compliant (`def`, `let`/`let*`, `->>`, `cond`, no non-tail self-recursion), run `make assemble` (and `make templates` if runtime routines changed), and verify byte-identical Stage-2 == Stage-3 fixed point.
   - Keep all public files and docs pure open-source, clean ASCII, zero em dashes, and bullet-first (no Markdown tables); verify doc links with `build/alien-run --lib-dir lib tools/scripts/sync-doc-links.aln --check`.
 
 ---
