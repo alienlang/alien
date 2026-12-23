@@ -509,8 +509,10 @@
     (wv-ok "5: relaxed-SIMD with --wasm-feature relaxed-simd" "verified"
       (wv-vargs irv rx (list "--allow-fp-simd" "--wasm-feature" "relaxed-simd")))
     (wv-fail "5: unguarded direct recursion kill" "unguarded direct recursion through {func#0}" (wv-vargs irv rc nil))
-    (wv-fail "5: --allow-bounded-recursion fails closed" "bounded recursion is unsupported; --allow-bounded-recursion fails closed"
+    (wv-fail "5: --max-recursion-depth fails closed" "--max-recursion-depth is unsupported and fails closed"
       (wv-vargs irv rc (list "--allow-bounded-recursion" "--max-recursion-depth" "4")))
+    (wv-fail "5: unguarded recursion fails closed under --allow-bounded-recursion" "missing trailing i64 depth parameter"
+      (wv-vargs irv rc (list "--allow-bounded-recursion")))
     (let ((nb (wv-put dir "nop_bomb.wasm" (wv-nop-bomb 16777216))))
       (wv-fail "5: 16 MiB nop bomb hits the instruction cap" "module exceeds the 2000000-instruction verifier cap"
         (wv-vargs irv nb nil)))
@@ -530,6 +532,79 @@
     (wv-ok "5: --target wasm32-unknown-none alias" "verified"
       (list irv "--target" "wasm32-unknown-none" "--strict-unpriv" "--verify-wasm-fs" base))))
 
+;; Test 7: end-to-end Wasm32 bounded-recursion certification across -O1/-O2/-Os + 1-byte shadow-stack budget boundary.
+(def- wv-test-br ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let ((bsrc (wv-put dir "br_w32.aln"
+                (bytes-concat (list
+                  "(def- rec_lb ((n i64) (d i64)) -> i64\n"
+                  "  (attrs (max-depth 4))\n"
+                  "  (local-buf b 32)\n"
+                  "  (put! b 0 n)\n"
+                  "  (let ((v i64 (at b 0)))\n"
+                  "    (if (<= n 0) (return v))\n"
+                  "    (return (+ v (call-leaf rec_lb (- n 1) (+ d 1))))))\n"
+                  "(def ent_lb ((n i64)) -> i64\n"
+                  "  (return (call-leaf rec_lb n 0)))\n")))))
+    (wv-test-br-opts alien irv dir bsrc (list "-O1" "-O2" "-Os"))))
+
+(def- wv-test-br-opts ((alien str) (irv str) (dir str) (bsrc str) (opts (list str))) -> i64 (!io !fs !exec)
+  (if (null opts)
+    0
+    (let* ((opt (car opts))
+           (o (cat dir "/br_" opt ".o")))
+      (wv-ok (cat "7: wasm32 bounded-recursion --verify-ir at " opt) "Built"
+        (list alien "--target" "wasm32-none" opt "--allow-bounded-recursion" "--max-stack-bytes" "0x1000"
+              "--verify-ir" "--file" bsrc "--out-obj" o))
+      (wv-ok (cat "7: exact 192B budget passes at " opt) "shadow-stack<=192B"
+        (wv-vargs irv o (list "--allow-bounded-recursion" "--max-stack-bytes" "192")))
+      (wv-fail (cat "7: 191B budget fails by 1 byte at " opt) "exceeds --max-stack-bytes 191"
+        (wv-vargs irv o (list "--allow-bounded-recursion" "--max-stack-bytes" "191")))
+      (wv-test-br-opts alien irv dir bsrc (cdr opts)))))
+
+;; Build a 4,000-local x 40,000-branch bounded-recursion `.wasm` module to verify strictly linear O(V + E + N) scaling.
+(def- wv-br-init-locs ((k i64) (n i64) (acc (list str))) -> str
+  (if (fx>= k n)
+    (bytes-concat (reverse acc))
+    (let ((b (append (list 66 0 33) (wv-uleb (fx+ 2 k) nil))))
+      (wv-br-init-locs (fx+ k 1) n (cons (bytes-concat (wv-strs b nil)) acc)))))
+
+(def- wv-br-scale-wasm () -> str
+  (let* ((loc-hdr (bytes-concat (wv-strs (append (list 1) (append (wv-uleb 4000 nil) (list 126))) nil)))
+         (guard (bytes-concat (wv-strs (list 32 1 66 4 86 4 64 0 11) nil)))
+         (inits (wv-br-init-locs 0 4000 nil))
+         (blks-open (s/repeat (bytes-concat (list (bytes-byte 2) (bytes-byte 64))) 16))
+         (one-br (bytes-concat (wv-strs (list 66 1 33 2 65 0 13 15) nil)))
+         (brs (s/repeat one-br 40000))
+         (blks-close (s/repeat (bytes-byte 11) 16))
+         (tail (bytes-concat (wv-strs (list 32 0 66 0 87 4 64 66 0 15 11
+                                            32 0 66 1 125 32 1 66 1 124 16 0 11) nil)))
+         (b0-raw (bytes-concat (list loc-hdr guard inits blks-open brs blks-close tail)))
+         (b0 (bytes-concat (list (bytes-concat (wv-strs (wv-uleb (len b0-raw) nil) nil)) b0-raw)))
+         (b1 (bytes-concat (wv-strs (list 8 0 32 0 66 0 16 0 11) nil)))
+         (code-pay (bytes-concat (list (bytes-byte 2) b0 b1)))
+         (code-sec (bytes-concat (list (bytes-byte 10) (bytes-concat (wv-strs (wv-uleb (len code-pay) nil) nil)) code-pay)))
+         (pre (bytes-concat (wv-strs
+                (append (list 0 97 115 109 1 0 0 0)
+                        (wv-flat (list (wv-sec 1 (list 2 96 2 126 126 1 126 96 1 126 1 126))
+                                       (wv-sec 3 (list 2 0 1))
+                                       (wv-sec 5 (list 1 0 1))
+                                       (wv-sec 6 (list 1 127 1 65 128 8 11))
+                                       (wv-sec 7 (append (list 1) (append (wv-name "ent") (list 0 1)))))
+                                 nil))
+                nil))))
+    (bytes-concat (list pre code-sec))))
+
+;; Test 8: strictly linear O(V + E + N) scaling on 4,000 locals x 40,000 branches under `--allow-bounded-recursion`.
+(def- wv-test-br-scale ((irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((p (wv-put dir "scale_4k_40k.wasm" (wv-br-scale-wasm)))
+         (t0 (sys-time-ns))
+         (out (wv-ok "8: 4k-local x 40k-branch bounded-recursion scaling PASS" "verified"
+                (wv-vargs irv p (list "--allow-bounded-recursion"))))
+         (ms (/ (fx- (sys-time-ns) t0) 1000000)))
+    (print (cat "  [SCALE] 4k-local x 40k-branch wasm32 verified in " (str ms) " ms (" (s/trim out) ")"))
+    (wv-check (cat "8: 4k-local x 40k-branch scaling < 1000 ms (" (str ms) " ms)") (fx< ms 1000))
+    0))
+
 (def main () -> i64 (!io !fs !exec !try)
   (let* ((alien (wv-bin "ALIEN_BIN" "build/alien"))
          (irv (wv-bin "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
@@ -547,6 +622,8 @@
                          (wv-test-rodata alien irv dir)
                          (wv-test-traps alien irv dir)
                          (wv-test-name-cap irv dir)
+                         (wv-test-br alien irv dir)
+                         (wv-test-br-scale irv dir)
                          (let ((s1 (wv-test-def-trap alien irv dir (wv-put dir "trap_dt.aln" (wv-trap-src))))
                                (s2 (wv-test-mutant-and-link irv dir)))
                            (if (or (eq s1 'skipped) (eq s2 'skipped)) 'skipped 'ok)))))))

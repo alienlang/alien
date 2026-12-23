@@ -1,0 +1,227 @@
+;;; src/be/a64/xa_be_a64_p3.aln -- Typed Alien-S AArch64 ergonomics & code-size helpers:
+;;;   1. Range-gated inline OOB trap stub folding (`bcond/cbz/cbnz/tbz/tbnz/b "rt_prim_oob"`)
+;;;   2. Frameless true-leaf prologue elision (call-free, non-ISR, 0-alloca, 0-spill, inline/tail-jump trap only)
+;;;   3. CFG-aware worst-case AArch64 stack frame byte accounting for whole-entry bounded-recursion certificates
+;;;   4. Multi-word `raw-mv` `call.rt` lowering hook (zero TC x28 access)
+;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-a64-p3- namespace).
+;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion.
+
+;; Match a cold AArch64 OOB trap stub `[(stp-pre 29 30 31 -2) (mov-rr 29 31)] (bl "rt_prim_oob") (brk 0)` at `xs`.
+;; Returns the remaining tail after `(brk 0)` or `'no`.
+(def- xa-be-a64-p3-oob-stub-tail (xs)
+  (cond
+    ((and (pairp xs) (pairp (cdr xs))
+          (equal (car xs) '(bl "rt_prim_oob")) (equal (nth 1 xs) '(brk 0)))
+     (cdr (cdr xs)))
+    ((and (pairp xs) (pairp (cdr xs)) (pairp (cdr (cdr xs))) (pairp (cdr (cdr (cdr xs))))
+          (equal (car xs) '(stp-pre 29 30 31 -2)) (equal (nth 1 xs) '(mov-rr 29 31))
+          (equal (nth 2 xs) '(bl "rt_prim_oob")) (equal (nth 3 xs) '(brk 0)))
+     (cdr (cdr (cdr (cdr xs)))))
+    (t 'no)))
+
+;; Collect local integer labels of cold AArch64 OOB trap stubs into `m` (only valid under inline trap mode).
+(def- xa-be-a64-p3-find-oob-lbls (xs prev-term m)
+  (if (null xs)
+    m
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (if (and prev-term (eq op 'lbl) (numberp (nth 1 ins))
+               (not (eq (xa-be-a64-p3-oob-stub-tail r1) 'no)))
+        (xa-be-a64-p3-find-oob-lbls (xa-be-a64-p3-oob-stub-tail r1) t (put m (nth 1 ins) t))
+        (xa-be-a64-p3-find-oob-lbls r1 (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'brk)) m)))))
+
+;; Collect local labels targeted by range-limited branches (`tbz`/`tbnz` when `not allow-tbz`, `bcond`/`cbz`/`cbnz` when `not allow-b19`).
+(def- xa-be-a64-p3-pinned-oob-lbls (xs allow-tbz allow-b19 pin)
+  (if (null xs)
+    pin
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (not allow-tbz) (or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far)) (numberp (nth 3 ins)))
+         (xa-be-a64-p3-pinned-oob-lbls (cdr xs) allow-tbz allow-b19 (put pin (nth 3 ins) t)))
+        ((and (not allow-b19) (or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbz-far) (eq op 'cbnz) (eq op 'cbnz-far)) (numberp (nth 2 ins)))
+         (xa-be-a64-p3-pinned-oob-lbls (cdr xs) allow-tbz allow-b19 (put pin (nth 2 ins) t)))
+        (t (xa-be-a64-p3-pinned-oob-lbls (cdr xs) allow-tbz allow-b19 pin))))))
+
+;; Retarget eligible AArch64 branches targeting OOB stub labels in `om` directly to `"rt_prim_oob"` and drop unpinned dead stubs.
+(def- xa-be-a64-p3-fold-oob-loop (xs om pin allow-tbz allow-b19 prev-term acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and prev-term (eq op 'lbl) (numberp (nth 1 ins)) (has om (nth 1 ins)) (not (has pin (nth 1 ins))))
+         (xa-be-a64-p3-fold-oob-loop (xa-be-a64-p3-oob-stub-tail r1) om pin allow-tbz allow-b19 t acc))
+        ((and (or (eq op 'b) (eq op 'b-far)) (has om (nth 1 ins)))
+         (xa-be-a64-p3-fold-oob-loop r1 om pin allow-tbz allow-b19 t (cons (list op "rt_prim_oob") acc)))
+        ((and allow-b19 (or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbz-far)
+                            (eq op 'cbnz) (eq op 'cbnz-far)) (has om (nth 2 ins)))
+         (xa-be-a64-p3-fold-oob-loop r1 om pin allow-tbz allow-b19 nil (cons (list op (nth 1 ins) "rt_prim_oob") acc)))
+        ((and allow-tbz (or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far)) (has om (nth 3 ins)))
+         (xa-be-a64-p3-fold-oob-loop r1 om pin allow-tbz allow-b19 nil (cons (list op (nth 1 ins) (nth 2 ins) "rt_prim_oob") acc)))
+        (t (xa-be-a64-p3-fold-oob-loop r1 om pin allow-tbz allow-b19 (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'brk))
+             (cons ins acc)))))))
+
+;; Fold cold AArch64 inline OOB trap stubs into direct branch/cond-branch to `"rt_prim_oob"`, gated by conservative `.text` size
+;; (`tbz`/`tbnz` requires `< 28 KiB`, `bcond`/`cbz`/`cbnz` requires `< 900 KiB`).
+(def xa-be-a64-p3-fold-inline-oob (ir ext-trap-p tot-text-bytes)
+  (if ext-trap-p
+    ir
+    (let ((om (xa-be-a64-p3-find-oob-lbls ir nil (map))))
+      (if (fx= (map-len om) 0)
+        ir
+        (let* ((allow-tbz (< tot-text-bytes 28672))
+               (allow-b19 (< tot-text-bytes 921600))
+               (pin (xa-be-a64-p3-pinned-oob-lbls ir allow-tbz allow-b19 (map))))
+          (xa-be-a64-p3-fold-oob-loop ir om pin allow-tbz allow-b19 nil nil))))))
+
+;; True when any register in list `gs` is `x29` (29), `x30` (30), or `sp` (31).
+(def- xa-be-a64-p3-regs-hit-fp-sp-p (gs)
+  (cond
+    ((null gs) nil)
+    ((or (equal (car gs) 29) (equal (car gs) 30) (equal (car gs) 31)) t)
+    (t (xa-be-a64-p3-regs-hit-fp-sp-p (cdr gs)))))
+
+;; True when AArch64 instruction `ins` calls or touches `x29`/`x30`/`sp`.
+(def- xa-be-a64-p3-uses-frame-or-call-p (ins)
+  (let ((op (car ins)))
+    (cond
+      ((or (eq op 'bl) (eq op 'blr) (eq op 'stp-pre) (eq op 'ldp-post) (eq op 'stp-off) (eq op 'ldp-off)
+           (eq op 'stp-d-off) (eq op 'ldp-d-off) (eq op 'stp-q-off) (eq op 'ldp-q-off)) t)
+      ((or (eq op 'lbl) (eq op 'nop) (eq op 'ret) (eq op 'b) (eq op 'b-far) (eq op 'bcond) (eq op 'bcond-far)
+           (eq op 'brk) (eq op 'dmb-ish) (eq op 'dmb-ishld) (eq op 'dmb-osh) (eq op 'dmb-oshld)
+           (eq op 'dsb-sy) (eq op 'dsb-ish) (eq op 'dsb-ishst) (eq op 'isb)) nil)
+      (t (xa-be-a64-p3-regs-hit-fp-sp-p (xa-fs-a64-gpr-ops-pub ins))))))
+
+;; Match canonical AArch64 framed prologue `(stp-pre 29 30 31 -2) (mov-rr 29 31) [(sub-i/sub-i12 31 31 N)]`; returns tail or `nil`.
+(def- xa-be-a64-p3-strip-pro (xs)
+  (if (and (pairp xs) (equal (car xs) '(stp-pre 29 30 31 -2))
+           (pairp (cdr xs)) (equal (nth 1 xs) '(mov-rr 29 31)))
+    (let* ((r0 (cdr (cdr xs)))
+           (r1 (if (and (pairp r0) (or (eq (car (car r0)) 'sub-i) (eq (car (car r0)) 'sub-i12))
+                        (fx= (nth 1 (car r0)) 31) (fx= (nth 2 (car r0)) 31))
+                 (cdr r0) r0)))
+      r1)
+    nil))
+
+;; Verify every body instruction outside canonical epilogues `[(mov-rr 31 29)] (ldp-post 29 30 31 2) (ret)` is call-free and frame-free.
+(def- xa-be-a64-p3-body-frameless-ok-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp (cdr xs)) (equal (car xs) '(mov-rr 31 29)) (equal (nth 1 xs) '(ldp-post 29 30 31 2))
+          (pairp (cdr (cdr xs))) (equal (nth 2 xs) '(ret)))
+     (xa-be-a64-p3-body-frameless-ok-p (cdr (cdr (cdr xs)))))
+    ((and (pairp (cdr xs)) (equal (car xs) '(ldp-post 29 30 31 2)) (equal (nth 1 xs) '(ret)))
+     (xa-be-a64-p3-body-frameless-ok-p (cdr (cdr xs))))
+    ((xa-be-a64-p3-uses-frame-or-call-p (car xs)) nil)
+    (t (xa-be-a64-p3-body-frameless-ok-p (cdr xs)))))
+
+;; Strip canonical AArch64 epilogues `[(mov-rr 31 29)] (ldp-post 29 30 31 2)` immediately before `(ret)`.
+(def- xa-be-a64-p3-strip-epis (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (cdr xs)) (equal (car xs) '(mov-rr 31 29)) (equal (nth 1 xs) '(ldp-post 29 30 31 2))
+          (pairp (cdr (cdr xs))) (equal (nth 2 xs) '(ret)))
+     (xa-be-a64-p3-strip-epis (cdr (cdr (cdr xs))) (cons '(ret) acc)))
+    ((and (pairp (cdr xs)) (equal (car xs) '(ldp-post 29 30 31 2)) (equal (nth 1 xs) '(ret)))
+     (xa-be-a64-p3-strip-epis (cdr (cdr xs)) (cons '(ret) acc)))
+    (t (xa-be-a64-p3-strip-epis (cdr xs) (cons (car xs) acc)))))
+
+;; Strip dead `(movz 0 7 0)` (Alien nil sentinel) immediately before `(ret)` on pure-FP `no-tc` leaves.
+(def- xa-be-a64-p3-drop-fp-nil (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (cdr xs)) (equal (car xs) '(movz 0 7 0)) (equal (nth 1 xs) '(ret)))
+     (xa-be-a64-p3-drop-fp-nil (cdr (cdr xs)) (cons '(ret) acc)))
+    (t (xa-be-a64-p3-drop-fp-nil (cdr xs) (cons (car xs) acc)))))
+
+;; Fold inline OOB trap stubs and elide unnecessary AArch64 frames on call-free, non-ISR, 0-alloca, 0-spill true leaves.
+;; Non-leaves retain full `stp x29, x30` frame records (preserving Apple/AAPCS64 frame chains).
+(def xa-be-a64-p3-elide-true-leaf (ir isr-p ext-trap-p fp-only-ret-p tot-text-bytes)
+  (let* ((ir0 (xa-be-a64-p3-fold-inline-oob ir ext-trap-p tot-text-bytes))
+         (ir1 (if (or isr-p (null ir0) (not (eq (car (car ir0)) 'lbl)))
+                ir0
+                (let ((body (xa-be-a64-p3-strip-pro (cdr ir0))))
+                  (if (and (not (null body)) (xa-be-a64-p3-body-frameless-ok-p body))
+                    (cons (car ir0) (xa-be-a64-p3-strip-epis body nil))
+                    ir0)))))
+    (if fp-only-ret-p (xa-be-a64-p3-drop-fp-nil ir1 nil) ir1)))
+
+;; Index label -> instruction index in AArch64 MIR vector `v[i..n)` into map `lm`.
+(def- xa-be-a64-p3-idx-lbls (v i n lm)
+  (if (fx>= i n)
+    lm
+    (let ((ins (vec-ref v i)))
+      (xa-be-a64-p3-idx-lbls v (fx+ i 1) n (if (eq (car ins) 'lbl) (put lm (nth 1 ins) i) lm)))))
+
+;; Update CFG worklist `wl` and max-SP-depth map `dm` for edge to instruction index `tgt` with depth `d`.
+(def- xa-be-a64-p3-fb-push (tgt d n dm wl)
+  (if (or (fx< tgt 0) (fx>= tgt n))
+    (cons dm wl)
+    (let ((old (if (has dm tgt) (get dm tgt) -1)))
+      (if (fx> d old) (cons (put dm tgt d) (cons tgt wl)) (cons dm wl)))))
+
+;; Step one AArch64 instruction `ins` at SP depth `cur`, returning `(list next-cur peak-depth over-align-pad)`.
+(def- xa-be-a64-p3-fb-step (ins cur)
+  (let ((op (car ins)))
+    (cond
+      ((and (eq op 'stp-pre) (fx= (nth 3 ins) 31) (fx< (nth 4 ins) 0))
+       (let ((c1 (fx+ cur (fx* (fx- 0 (nth 4 ins)) 8)))) (list c1 c1 0)))
+      ((and (eq op 'ldp-post) (fx= (nth 3 ins) 31) (fx> (nth 4 ins) 0))
+       (let ((d (fx* (nth 4 ins) 8))) (list (if (fx>= cur d) (fx- cur d) 0) cur 0)))
+      ((and (or (eq op 'sub-i) (eq op 'sub-i12)) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+       (let* ((d (if (eq op 'sub-i12) (fxshl (nth 3 ins) 12) (nth 3 ins))) (c1 (fx+ cur d))) (list c1 c1 0)))
+      ((and (or (eq op 'add-i) (eq op 'add-i12)) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31))
+       (let ((d (if (eq op 'add-i12) (fxshl (nth 3 ins) 12) (nth 3 ins))))
+         (list (if (fx>= cur d) (fx- cur d) 0) cur 0)))
+      ((and (eq op 'and-i) (fx= (nth 1 ins) 31) (fx= (nth 2 ins) 31) (numberp (nth 3 ins)) (fx< (nth 3 ins) -16))
+       (list cur cur (fx- (fx- 0 (nth 3 ins)) 16)))
+      ((equal ins '(mov-rr 31 29)) (list 16 cur 0))
+      (t (list cur cur 0)))))
+
+;; CFG-aware worst-case AArch64 SP depth worklist (early `ret` cannot reset SP depth of sibling blocks).
+;; Fails closed if worklist fuel runs out while nodes remain pending.
+(def- xa-be-a64-p3-fb-wl (v n lm wl dm mx pad fuel)
+  (cond
+    ((null wl) (fx+ mx pad))
+    ((fx<= fuel 0) (error "freestanding AArch64: frame-bytes CFG analysis exceeded step budget"))
+    (t
+     (let* ((i (car wl)) (rest (cdr wl)) (cur (get dm i))
+            (ins (vec-ref v i)) (op (car ins))
+            (st (xa-be-a64-p3-fb-step ins cur))
+            (nxt (nth 0 st)) (pk (nth 1 st)) (p0 (nth 2 st))
+            (mx1 (if (fx> pk mx) pk mx))
+            (pad1 (if (fx> p0 pad) p0 pad)))
+       (cond
+         ((or (eq op 'ret) (eq op 'brk))
+          (xa-be-a64-p3-fb-wl v n lm rest dm mx1 pad1 (fx- fuel 1)))
+         ((or (eq op 'b) (eq op 'b-far))
+          (let* ((t1 (if (and (pairp (cdr ins)) (has lm (nth 1 ins))) (get lm (nth 1 ins)) -1))
+                 (r1 (xa-be-a64-p3-fb-push t1 nxt n dm rest)))
+            (xa-be-a64-p3-fb-wl v n lm (cdr r1) (car r1) mx1 pad1 (fx- fuel 1))))
+         ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbz-far) (eq op 'cbnz) (eq op 'cbnz-far))
+          (let* ((t1 (if (and (fx>= (xa-list-len ins) 3) (has lm (nth 2 ins))) (get lm (nth 2 ins)) -1))
+                 (r1 (xa-be-a64-p3-fb-push t1 nxt n dm rest))
+                 (r2 (xa-be-a64-p3-fb-push (fx+ i 1) nxt n (car r1) (cdr r1))))
+            (xa-be-a64-p3-fb-wl v n lm (cdr r2) (car r2) mx1 pad1 (fx- fuel 1))))
+         ((or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far))
+          (let* ((t1 (if (and (fx>= (xa-list-len ins) 4) (has lm (nth 3 ins))) (get lm (nth 3 ins)) -1))
+                 (r1 (xa-be-a64-p3-fb-push t1 nxt n dm rest))
+                 (r2 (xa-be-a64-p3-fb-push (fx+ i 1) nxt n (car r1) (cdr r1))))
+            (xa-be-a64-p3-fb-wl v n lm (cdr r2) (car r2) mx1 pad1 (fx- fuel 1))))
+         (t
+          (let ((r1 (xa-be-a64-p3-fb-push (fx+ i 1) nxt n dm rest)))
+            (xa-be-a64-p3-fb-wl v n lm (cdr r1) (car r1) mx1 pad1 (fx- fuel 1)))))))))
+
+;; Exact CFG-aware worst-case stack bytes consumed by one AArch64 leaf MIR (`0` for frameless true leaves).
+(def xa-be-a64-p3-frame-bytes (ir)
+  (let* ((v (xa-air-list-to-vec ir)) (n (vec-len v)))
+    (if (fx<= n 0)
+      0
+      (xa-be-a64-p3-fb-wl v n (xa-be-a64-p3-idx-lbls v 0 n (map)) '(0) (put (map) 0 0) 0 0 (fx+ 256 (fx* n 16))))))
+
+;; Lower an AArch64 freestanding `call.rt` carrying `(abi ...)` (dispatching `raw-mv` to zero-TC `xa-be-a64-call-recv`).
+(def xa-be-a64-p3-lower-abi-call-rt (ins dsts args valtbl loc-map vmap fr data-map use-cnt-m st)
+  (let ((st1 (->> st
+               (xa-be-a64-call-stage-args ins args valtbl loc-map vmap fr data-map)
+               (xa-be-a64-e2 'bl (xa-air-v-callee-name args)))))
+    (if (xa-air-int-call-raw-mv-p ins)
+      (xa-be-a64-call-recv ins dsts loc-map vmap fr use-cnt-m st1)
+      (xa-be-a64-emit-recv-results-ex-pub dsts loc-map vmap fr use-cnt-m st1))))

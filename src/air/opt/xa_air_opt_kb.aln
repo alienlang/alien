@@ -651,7 +651,7 @@
               (let* ((dn (car (car dsts))) (dt0 (cadr (car dsts))) (dty (if (stringp dt0) dt0 (str dt0))))
                 (cond
                   ((equal dty "b1")
-                   (if (and (pairp args) (pairp (cdr args)) (xa-air-opt-l-cmp-op-p opstr))
+                   (if (and (pairp args) (pairp (cdr args)) (xa-air-opt-l-cmp-op-p opstr) (not (xa-air-v-has-attr-p (vec-ref ins 6) "keep-guard")))
                      (let ((tv (xa-air-opt-kb-cmp opstr (xa-air-opt-kb-word (car args) av-m valtbl)
                                  (xa-air-opt-kb-word (nth 1 args) av-m valtbl))))
                        (if (null tv)

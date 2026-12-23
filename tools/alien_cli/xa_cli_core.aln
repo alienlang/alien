@@ -1843,6 +1843,7 @@
     ((or (equal a "--bin") (equal a "--out-elf")) "bin")
     ((equal a "--out-obj") "out-obj")
     ((equal a "--emit-header") "emit-header")
+    ((equal a "--max-stack-bytes") "max-stack-bytes")
     ((equal a "--emit-modulemap") "emit-modulemap")
     ((equal a "--link-exe") "link-exe")
     ((equal a "--link-shared") "link-shared")

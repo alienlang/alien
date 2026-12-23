@@ -1519,8 +1519,10 @@
       (let* ((mvraw (xav-cd-mv cd))
              (mvk (fxand mvraw 7))
              (rmex (xav-rt-raw-mv-extra-mask rt-tbls fn-name))
-             (e0 (if (and (not (xav-rt-raw-s-p rt-tbls)) (xav-str-ends-with-p fn-name "$f64")) ""
-                   (xav-amir-check-arg-reg 0 fpm dm "<return>" -1 -1 -1 fn-name idx))))
+             (e0 (cond
+                   ((xav-rt-raw-s-p rt-tbls) (xav-fs-p3-raw-s-ret-err st rt-tbls fn-name idx))
+                   ((xav-str-ends-with-p fn-name "$f64") "")
+                   (t (xav-amir-check-arg-reg 0 fpm dm "<return>" -1 -1 -1 fn-name idx)))))
         (cond
           ((not (equal e0 "")) e0)
           ((not (fx= (fxand mvraw 8) 0))

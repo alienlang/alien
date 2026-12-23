@@ -1231,7 +1231,7 @@
                    (xa-air-opt-l-dp-keep-acc insts i ins acc chg sub-chg) sub-chg))
                 ((and (fx= dc0 98) (equal dty "b1") (pairp args) (pairp (cdr args)))
                  (let* ((a0 (car args)) (a1 (cadr args))
-                        (ub-hit (and (fx> (map-len ubnd) 0) (or (equal op "l.ugt") (equal op "l.ule"))
+                        (ub-hit (and (fx> (map-len ubnd) 0) (xa-air-opt-l-sr-cmp-attrs-ok-p attrs) (or (equal op "l.ugt") (equal op "l.ule"))
                                      (pairp a0) (eq (car a0) 'var) (pairp a1) (eq (car a1) 'imm-i)
                                      (let ((u (get ubnd (cadr a0))) (m (cadr a1))) (and (not (null u)) (numberp m) (not (f64p m)) (>= m u)))))
                         (i64-cmp (and (not ub-hit) (xa-air-opt-l-sr-cmp-attrs-ok-p attrs) (xa-air-opt-l-cmp-op-p op)

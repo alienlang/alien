@@ -1487,7 +1487,9 @@
       (cond
         ((not (null rw0)) (xa-cl2 rw0 ins (cdr r1)))
         ((and (let ((c0 (car (car r1)))) (or (fx= c0 10) (fx= c0 22) (fx= c0 13) (fx= c0 28))) (pairp (cdr r1))
-              (let ((b0 (car (cadr r1)))) (or (fx= b0 5) (fx= b0 6))) (pairp (cddr r1)))
+              (let ((b0 (car (cadr r1)))) (or (fx= b0 5) (fx= b0 6))) (pairp (cddr r1))
+              (not (and (fx= (car (car r1)) 10) (fx= (nth 1 (car r1)) idx)
+                        (let ((cc (nth 1 (cadr r1)))) (or (equal cc "a") (equal cc "ae") (equal cc "nb") (equal cc "nbe"))))))
          (let ((rw2 (xa-be-x64-pp-lea-sib-rw idx base k (car (cddr r1)))))
            (if (not (null rw2)) (xa-cl4 rw2 (cadr r1) (car r1) ins (cdr (cddr r1))) nil)))
         (t nil)))))

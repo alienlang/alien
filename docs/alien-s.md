@@ -193,22 +193,37 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
 
 ### Fixed-Layout Plain-Data Structs (`struct-layout`)
 
-- **Declaration:** `(struct-layout [:packed] Name (field u8|u16|u32|u64|i64) ...)` with `sizeof <= 65536` bytes. Without `:packed`, fields use natural alignment and tail padding; `:packed` lays out fields at byte granularity.
+- **Declaration:** `(struct-layout [:packed] Name (field u8|i8|u16|i16|u32|i32|u64|i64|f32|f64|usize|isize|c-ptr|NestedStruct) ...)` with `sizeof <= 65536` bytes. Without `:packed`, fields use natural alignment and tail padding; `:packed` lays out fields at byte granularity; `usize`, `isize`, and `c-ptr` use target pointer width (`8` bytes on x86-64/AArch64, `4` bytes on `wasm32-none`).
 - **Compile-time layout queries:** `(sizeof Name)` and `(offsetof Name field)` fold to exact integer constants and feed directly into difference-constraint bounds proofs.
+- **Language-guarded C/C++ struct headers (`--emit-struct-defs`):** Passing `--emit-struct-defs` with `--emit-header <path>` emits `typedef struct Name { ... } Name;` (with `#pragma pack(push, 1)` / `#pragma pack(pop)` for `:packed` layouts, `struct <Nested>` C++20-safe nested field types, and field/struct name collision rejection) plus language-guarded `sizeof` and per-field `offsetof` static assertions (`static_assert` in C++20, `_Static_assert` in C11, and `typedef char ...[(cond)?1:-1]` in strict C99).
 - **Checked field accessors:**
   - `(field-get Name field slice base-off)` loads the field at `base-off + offsetof(Name, field)`.
   - `(field-put! Name field mut-slice base-off val)` stores `val` into the field after verifying both bounds and sub-64-bit value range.
   - Both validate `base-off` against `offset + width` **before** adding `offset` so integer wraparound cannot forge an in-bounds address.
+- **Overlap-safe byte-slice bulk operations (GPR-only, ISR-safe, zero SIMD):**
+  - `(slice-memcpy! dst d-off src s-off n)`: copies `n` bytes from `(slice u8)` `src` into `(slice u8 mut)` `dst` using 8-byte + 1-byte GPR loops with overflow-safe bounds checks and runtime disjointness traps (overlapping non-zero ranges trap fail-closed).
+  - `(slice-memmove! dst d-off src s-off n)`: overlap-safe forward/backward GPR copy (`DF=0`, works identically on overlapping slices and `local-buf` buffers).
+  - `(slice-memset! dst d-off byte n)`: fills `n` bytes with `(byte & 255)` using 8-byte + 1-byte GPR loops.
+  - `(slice-memcmp a a-off b b-off n) -> i64`: unsigned bytewise lexicographical compare returning `<0`, `0`, or `>0`.
+  - All four reject non-`u8` slices fail-closed, preserve `local-buf` alloca provenance through `--verify-ir`, and enforce 32-bit `<= 2^32` address bounds on `wasm32-none`.
 
-### Acyclic Leaf Calls (`call-leaf`)
+### Acyclic Leaf Calls, Multi-Word Returns, and Opt-In Bounded Recursion
 
 - **Call form:** `(call-leaf callee arg ...)` invokes another Typed Alien-S leaf defined in the same module.
+- **Multi-word scalar returns (`(values T0 T1)` and typed `let-mv`):**
+  - Internal `def-` leaves may return any 2-word scalar pair `(values T0 T1)` over `{i64, u64, i32, u32, usize, isize, f32, f64, c-ptr, (ptr ...)}` across x86-64 (`rax`/`rdx`/`xmm0`/`xmm1`), AArch64 (`x0`/`x1`/`d0`/`d1`), and `wasm32-none` (emitting the `+multivalue` target feature). Callers bind results via `(let-mv ((a T0) (b T1)) (call-leaf callee ...) body...)` with strict signedness and type matching.
+  - Exported native `def` leaves support homogeneous 64-bit pairs (`{i64, u64, usize, isize, c-ptr, ptr} x 2` or `(values f64 f64)`), emitting C-ABI `typedef struct <sym>_ret_t { ... v0; ... v1; } <sym>_ret_t;` in `--emit-header`. Exported `(values ...)` returns are rejected fail-closed on `wasm32-none` (use `def-` internally or out-pointer parameters at the C-ABI boundary).
+- **Opt-in whole-entry bounded recursion (`--allow-bounded-recursion`, `--max-stack-bytes <B>`):**
+  - Without `--allow-bounded-recursion`, direct and mutual recursion cycles are rejected statically.
+  - With `--allow-bounded-recursion`, cyclic call-graph SCCs are accepted only when every SCC member is a non-exported `def-` carrying `(attrs (max-depth N))` (`1 <= N <= 64`, never combined with `isr`), takes a trailing immutable unshadowed `i64`/`u64` depth parameter (`<= 15` user ABI words), increments exact `(+ depth 1)` on every intra-SCC edge (verified on both source AST and lowered SSA AIR-L), enters through a single entry symbol initialized with literal `0`, never escapes via `leaf-addr`, and satisfies the whole-entry worst-case stack budget `(N + 2) * max_scc_frame + caller_prefix + downstream <= --max-stack-bytes` (default `65536`, charging `N + 2` activations to cover depths `0..N` plus the trapping activation at `N + 1`, over-alignment padding, and x86-64 external trap-call return addresses).
+  - On `wasm32-none`, bounded recursion also certifies both activation depth and linear shadow-stack bytes and restores `__stack_pointer` cleanly before every Alien-emitted trap (bounds, depth, narrowing, wraparound, and division by zero), so caught Alien traps leak zero shadow-stack bytes. Raw caller-supplied `(ptr ...)` addresses pointing outside Wasm linear memory trap directly inside the Wasm engine per the caller pointer contract without running Alien trap epilogues.
+  - Note on `local-buf` across recursive calls: a `local-buf` pointer may remain live in a callee-saved register across a `call-leaf` (including recursive calls) when the callee does not read or escape that callee-saved register before overwriting it and every indexed access to the `local-buf` is proven disjoint from spilled callee-saved registers and depth slots; otherwise read any needed bytes into scalar locals before the call.
 - **Compile-time safety checks:**
   - Inherits the module leaf `<= 16` flattened ABI word cap (6 register words + up to 10 ordered stack words on x86-64; 8 register words + up to 8 ordered stack words on AArch64; sibling tail-call elimination is disabled for `fs-stack` callees).
   - Allows narrowing `(slice u8 mut) -> (slice u8)` automatically, while rejecting `(slice u8) -> (slice u8 mut)`.
-  - Rejects direct or mutual recursion cycles statically (guaranteeing bounded stack depth).
   - Rejects passing the same mutable slice variable twice as `(slice u8 mut)` in one call (preventing same-parameter mutable aliasing).
 - **Lowering:** Compiles to `call.rt` with `(nogc t)` and zero MIR safepoints on both x86-64 and AArch64.
+- **Size optimization (`-Os`) & frameless true leaves:** Under `-Os`, cost-gated small `def-` inlining (`(sites - 1) * callee_size <= sites * call_cost`, excluding recursive, address-taken, `local-buf`, ISA-incompatible, and Wasm32 32-bit-narrowed callees) runs with post-inline AIR verification/auditing, RA spill-increase and byte-size abort guards, and dead-callee pruning. Call-free, non-ISR, zero-alloca, zero-spill true leaves elide frame prologues/epilogues on x86-64 and AArch64 (preserving full frame records on all non-leaves), and AArch64 ELF inline OOB stubs fold into range-gated branches (`< 28 KiB` for `tbz`/`tbnz`, `< 900 KiB` for `b.cond`/`cbz`/`cbnz`).
 
 ```lisp
 ;; Fixed 32-byte capability slot and bounds-check-elided lookup using sar-scaled entry count.
@@ -789,8 +804,9 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     `build/alien-ir-verify --target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd]` on native
     targets, and the independent Wasm32 object verifier
     `build/alien-ir-verify --target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o>` on
-    `wasm32-none`, before atomic publication, which rejects all direct recursion (bounded recursion is
-    unsupported, so its `--allow-bounded-recursion` fails closed); see [`multi-target.md`](multi-target.md)
+    `wasm32-none`, before atomic publication, supporting full 3-target (`x86-64`, `AArch64`, `Wasm32`)
+    independent bounded-recursion and stack-budget certification under `--allow-bounded-recursion` and
+    `--max-stack-bytes <B>`; see [`multi-target.md`](multi-target.md)
     and [Freestanding Wasm32 verification](cli-and-tooling.md#freestanding-wasm32-verification)).
 - **Related ordinary-Alien freestanding & FFI flags (outside `--alien-s`):**
   - Ordinary Alien `--target wasm32 --lib --wasm-embedded --wasm-reloc` (canonical `wasm32-unknown-unknown`)
@@ -840,17 +856,22 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   static atomics, Local-Exec `:tls` on hosted ELF64 Linux/Android, Wasm32 `wasm-heap-base` /
   `wasm-memory-size` / opt-in `wasm-memory-grow`, and `alien-ir-verify --allow-static-mut --obj-file` (see
   [Module-Level Static Storage](#module-level-static-storage-tls-and-wasm32-linear-memory)).
-- **Supported in `--alien-s`:** `i64`/`u64` leaves, 7..16 flattened ABI words, checked `(slice u8 [mut])`
-  and `(ptr T [mut])`, `(slice-null? s)`, stack-allocated `local-buf`, `.rodata` constant tables and
-  `(bytes ...)`, `struct-layout`, acyclic `call-leaf`, signed `/` and `mod` + checked
-  `udiv`/`urem`/`sdiv`/`srem`, hardware `crc32c*`, `secure-wipe!`, checked MMIO + fences + 32/64-bit
-  atomics + `(attrs isr)`, opt-in `--allow-fp-simd` (`f32`/`f64`/`v128`) across
-  x86-64/AArch64/`wasm32-none`, opt-in `--allow-syscall` (`linux-syscall` on Linux/Android, `a64-svc0` on
-  `aarch64-none`, `x64-syscall0` on `x86-64-none`), `--emit-header` / `--header-size-t` / `--hidden`,
-  `--verify-ir` (which invokes `alien-ir-verify --strict-unpriv` internally on native targets), and direct
-  `alien-lean --alien-s` Lean 4 extraction.
+- **Supported in `--alien-s`:** `i64`/`u64`/`usize`/`isize`/`c-ptr` leaves (`i32`/`u32` in `(values T0 T1)` /
+  `let-mv` / `struct-layout`), 7..16 flattened ABI words, checked `(slice u8 [mut])` and `(ptr T [mut])`,
+  `(slice-null? s)`, overlap-safe GPR-only byte-slice bulk ops (`slice-memcpy!`, `slice-memmove!`,
+  `slice-memset!`, `slice-memcmp`), stack-allocated `local-buf`, `.rodata` constant tables and `(bytes ...)`,
+  `struct-layout` + language-guarded `--emit-struct-defs`, acyclic `call-leaf`, `(values T0 T1)` multi-word
+  scalar returns + typed `let-mv`, opt-in `--allow-bounded-recursion` + `--max-stack-bytes <B>` with full
+  3-target (`x86-64`, `AArch64`, `Wasm32`) independent bounded-recursion verification (`alien-ir-verify
+  --strict-unpriv` on native targets and `--verify-wasm-fs` on `wasm32-none`), `-Os` cost-gated small `def-`
+  inlining + frameless true leaves, signed `/` and `mod` + checked `udiv`/`urem`/`sdiv`/`srem`, hardware
+  `crc32c*`, `secure-wipe!`, checked MMIO + fences + 32/64-bit atomics + `(attrs isr)`, opt-in
+  `--allow-fp-simd` (`f32`/`f64`/`v128`) across x86-64/AArch64/`wasm32-none`, opt-in `--allow-syscall`
+  (`linux-syscall` on Linux/Android, `a64-svc0` on `aarch64-none`, `x64-syscall0` on `x86-64-none`),
+  `--emit-header` / `--header-size-t` / `--hidden`, `--verify-ir` (which invokes `alien-ir-verify
+  --strict-unpriv` internally on native targets), and direct `alien-lean --alien-s` Lean 4 extraction.
 - **Not yet supported in `--alien-s`:**
   - External C/host function declarations and indirect function-pointer calls (`extern-fn` / `call-indirect`) inside Typed Alien-S modules.
   - Wider SIMD and low-precision lanes (`v256`/`v512`, `f16`/`bf16`, NEON `SDOT`) beyond portable 128-bit `v128`.
-  - Cross-module Typed Alien-S imports, multi-return values, and bounded recursion (bounded recursion is unsupported today, and `alien-ir-verify --verify-wasm-fs --allow-bounded-recursion` fails closed).
+  - Cross-module Typed Alien-S imports (`extern-leaf`).
   - Expanded `--allow-priv-isa` interrupt-handler and bare-metal boot intrinsics.

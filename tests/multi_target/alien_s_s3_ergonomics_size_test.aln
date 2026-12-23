@@ -1,0 +1,2133 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s_s3_ergonomics_size_test.aln
+;;; Typed Alien-S ergonomics & `-Os` code-size verification gate:
+;;;   1. -Os cost-gated small def- inlining & frameless true-leaf prologue elision (x86-64, AArch64, Wasm32) + >40 KiB AArch64 -Os
+;;;   2. Extended let-mv + (values T0 T1) across scalar ABI classes (x86-64, live qemu-aarch64 at -O1/-O2/-Os, Wasm32 +multivalue)
+;;;   3. Language-guarded --emit-struct-defs headers under clang -std=c99/-std=c11, clang++ -std=c++20, g++ -std=c++20 -pedantic-errors
+;;;   4. Target-width usize/isize (Node -O1/-O2/-Os parity for f(-5) & f(2^32)) & overlap-safe byte-slice bulk ops incl. local-buf --verify-ir
+;;;   5. Opt-in whole-entry bounded recursion (--allow-bounded-recursion, --max-stack-bytes <B>), depth-shadowing kills,
+;;;      Wasm32 0-byte shadow-stack unwind on repeated caught traps, and all 6 CFG verifier mutants
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS or fail closed with diagnostic message.
+(def- s35-chk ((label str) (ok bool)) -> bool (!io)
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Run command expecting exit code 0, returning combined stdout+stderr.
+(def- s35-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (s35-chk label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Run command expecting non-zero exit code and diagnostic substring `want`.
+(def- s35-fail ((label str) (argv (list str)) (want str)) -> bool (!io !exec)
+  (let* ((r (sys-exec argv ""))
+         (rc (at r 0))
+         (out (cat (at r 1) (at r 2))))
+    (if (and (not (fx= rc 0)) (or (fx= (len want) 0) (s/contains out want)))
+      (s35-chk label t)
+      (error (cat "[FAIL] " label " expected failure containing '" want "' (rc=" (str rc) "):\n" out)))))
+
+;; Resolve a repo-relative build binary, honoring an environment override.
+(def- s35-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+;; Probe an optional host binary on PATH (`""` when absent).
+(def- s35-which ((name str)) -> str (!exec !fs-ro)
+  (let ((w (sh/which name)))
+    (if (and (stringp w) (sh/exec-p w)) w "")))
+
+;; Generate `k` small AArch64 leaves with `tbz`/`tbnz` & bounds checks to build a `> 40 KiB` `-Os` ELF object.
+(def- s35-big-a64-src-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((fn (cat "(def big_leaf_" (str i) " ((s (slice u8)) (k i64)) -> i64\n"
+                   "  (let ((a i64 (at s k)) (b i64 (at s (+ k 1))) (c i64 (at s (+ k 2))) (d i64 (at s (+ k 3))))\n"
+                   "    (if (!= (bit-and a 1) 0) (return (+ (+ a b) (+ c d))))\n"
+                   "    (if (!= (bit-and b 2) 0) (return (+ (* a 3) (+ b (* c 5)))))\n"
+                   "    (if (!= (bit-and c 4) 0) (return (+ (+ a c) (* d 7))))\n"
+                   "    (return (+ (+ (+ a b) (+ c d)) " (str i) "))))\n")))
+      (s35-big-a64-src-loop (fx+ i 1) n (cons fn acc)))))
+
+;; Source exercising Suite 1: -Os cost-gated def- inlining and frameless true leaves.
+(def- s35-inl-src () -> str
+  (bytes-concat (list
+    "(def- tiny_once ((x i64)) -> i64 (return (+ (* x 3) 11)))\n"
+    "(def- tiny_shared ((x i64)) -> i64 (return (+ x 5)))\n"
+    "(def caller_inl ((a i64) (b i64)) -> i64\n"
+    "  (return (+ (call-leaf tiny_once a) (+ (call-leaf tiny_shared a) (call-leaf tiny_shared b)))))\n"
+    "(def first_byte_leaf ((s (slice u8))) -> i64\n"
+    "  (return (at s 0)))\n"
+    "(def sum4_leaf ((s (slice f32))) -> f32\n"
+    "  (let ((v v128 (load-v128-f32 s 0)))\n"
+    "    (return (v128-f32x4-hsum v))))\n"
+    "(def nonleaf_keep ((x i64)) -> i64\n"
+    "  (return (+ 1 (call-leaf caller_inl x (+ x 1)))))\n")))
+
+;; Suite 1: Verify -Os def- inlining size win, frameless true leaves, >40 KiB AArch64 -Os OOB folding, and verifier kills.
+(def- s35-suite-inline-frameless ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (sh/path-join dir "inl.aln"))
+         (x64-o1 (sh/path-join dir "inl_x64_o1.o"))
+         (x64-os (sh/path-join dir "inl_x64_os.o"))
+         (x64-mir (sh/path-join dir "inl_x64_os.mir"))
+         (a64-o1 (sh/path-join dir "inl_a64_o1.o"))
+         (a64-os (sh/path-join dir "inl_a64_os.o"))
+         (a64-mir (sh/path-join dir "inl_a64_os.mir"))
+         (w32-o1 (sh/path-join dir "inl_w32_o1.o"))
+         (w32-os (sh/path-join dir "inl_w32_os.o"))
+         (big-src (sh/path-join dir "big_a64.aln"))
+         (big-o (sh/path-join dir "big_a64.o")))
+    (write-file src-p (s35-inl-src))
+    (s35-ok "s1-x64-o1" (list alien "--target" "x86-64-none" "-O1" "--allow-fp-simd" "--file" src-p "--out-obj" x64-o1 "--verify-ir"))
+    (s35-ok "s1-x64-os" (list alien "--target" "x86-64-none" "-Os" "--allow-fp-simd" "--file" src-p "--out-obj" x64-os "--emit-mir" x64-mir "--verify-ir"))
+    (s35-ok "s1-a64-o1" (list alien "--target" "aarch64-none" "-O1" "--allow-fp-simd" "--file" src-p "--out-obj" a64-o1 "--verify-ir"))
+    (s35-ok "s1-a64-os" (list alien "--target" "aarch64-none" "-Os" "--allow-fp-simd" "--file" src-p "--out-obj" a64-os "--emit-mir" a64-mir "--verify-ir"))
+    (s35-ok "s1-w32-o1" (list alien "--target" "wasm32-none" "-O1" "--allow-fp-simd" "--file" src-p "--out-obj" w32-o1))
+    (s35-ok "s1-w32-os" (list alien "--target" "wasm32-none" "-Os" "--allow-fp-simd" "--file" src-p "--out-obj" w32-os))
+    (let* ((sz-x1 (len (read-file x64-o1))) (sz-xs (len (read-file x64-os)))
+           (sz-a1 (len (read-file a64-o1))) (sz-as (len (read-file a64-os)))
+           (sz-w1 (len (read-file w32-o1))) (sz-ws (len (read-file w32-os)))
+           (amir (read-file a64-mir))
+           (xmir (read-file x64-mir)))
+      (s35-chk (cat "s1-x64-os-shrink(" (str sz-xs) "<=" (str sz-x1) ")") (fx<= sz-xs sz-x1))
+      (s35-chk (cat "s1-a64-os-shrink(" (str sz-as) "<=" (str sz-a1) ")") (fx<= sz-as sz-a1))
+      (s35-chk (cat "s1-w32-os-shrink(" (str sz-ws) "<=" (str sz-w1) ")") (fx<= sz-ws sz-w1))
+      (s35-chk "s1-x64-tiny-once-pruned" (not (s/contains xmir "xfn:tiny_once")))
+      (s35-chk "s1-a64-tiny-once-pruned" (not (s/contains amir "\"tiny_once\"")))
+      (s35-chk "s1-a64-first-byte-frameless" (s/contains amir "(\"first_byte_leaf\" 0 0 t"))
+      (s35-chk "s1-a64-sum4-frameless" (s/contains amir "(\"sum4_leaf\" 0 0 t"))
+      (s35-chk "s1-a64-nonleaf-retains-frame" (s/contains amir "stp-pre 29 30 31 -2")))
+    ;; >40 KiB AArch64 -Os test: gates tbz/tbnz inline OOB folding cleanly with zero imm14 overflow!
+    (write-file big-src (s35-big-a64-src-loop 0 260 nil))
+    (s35-ok "s1-a64-gt40k-os" (list alien "--target" "aarch64-none" "-Os" "--file" big-src "--out-obj" big-o "--verify-ir"))
+    (s35-chk (cat "s1-a64-gt40k-size(" (str (len (read-file big-o))) ">40960)") (fx> (len (read-file big-o)) 40960))
+    ;; Negative forged-MIR tests: unframed AArch64 non-leaf `bl` & unframed x86-64 indirect `call-r` (59) must be rejected!
+    (let ((bad-mir (sh/path-join dir "bad_unframed_call.mir"))
+          (bad-x64 (sh/path-join dir "bad_x64_icall.mir")))
+      (write-file bad-mir
+        (bytes-concat (list
+          "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+          "(\"leaf_ok\" 0 0 t ((lbl \"leaf_ok\") (add-r 0 0 1) (ret)) nil "
+          "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"leaf_ok\") "
+          "(tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"bad_caller\" 0 0 t ((lbl \"bad_caller\") (bl \"leaf_ok\") (ret)) nil "
+          "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (1 (call \"leaf_ok\") 1))) (air-fn \"bad_caller\") "
+          "(tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "))\n")))
+      (s35-fail "s1-neg-unframed-nonleaf-mir"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" bad-mir) "")
+      (write-file bad-x64
+        (bytes-concat (list
+          "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+          "(\"xfn:leaf_ok\" 0 0 t ((0 \"xfn:leaf_ok\") (4 0 1) (21)) nil "
+          "(ev 1 (air-fn \"leaf_ok\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"xfn:bad_icall\" 0 0 t ((0 \"xfn:bad_icall\") (18 5) (1 5 4) (20 0) (163 10 10) (15 7 \"xfn:leaf_ok\") (59 7) (1 4 5) (19 5) (21)) nil "
+          "(ev 1 (air-fn \"bad_icall\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "))\n")))
+      (s35-fail "s1-neg-unframed-x64-icall"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" bad-x64) "16-byte aligned stack frame"))
+    0))
+
+;; Source exercising Suite 2 & 3: structs, usize/isize, mixed let-mv, (values y x), (values x x), >6-arg raw-mv, exported (values ...).
+(def- s35-mv-hdr-src () -> str
+  (bytes-concat (list
+    "(struct-layout AlignedHdr (tag u8) (flags u16) (val u32) (ts i64))\n"
+    "(struct-layout :packed PackInner (k u8) (v u64))\n"
+    "(struct-layout :packed PackOuter (hdr PackInner) (cnt usize) (delta isize) (ptr c-ptr) (code u16))\n"
+    "(def- mix_if64 ((a i64) (b f64)) -> (values i64 f64)\n"
+    "  (return (values (+ a 100) (f64+ b 1.25))))\n"
+    "(def- mix_f64i64 ((a f64) (b i64)) -> (values f64 i64)\n"
+    "  (return (values (f64+ a 2.5) (+ b 7))))\n"
+    "(def- mix_f32i32 ((a i64) (b f32)) -> (values f32 i32)\n"
+    "  (return (values (f32+ b (f32 2.5)) (- a 10))))\n"
+    "(def- mix_u32ptr ((n usize) (p c-ptr)) -> (values u32 c-ptr)\n"
+    "  (return (values (+ n 7) p)))\n"
+    "(def- pair_gt6 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> (values i64 i64)\n"
+    "  (return (values (+ (+ (+ a b) (+ c d)) (+ (+ e f) g)) (- g a))))\n"
+    "(def call_mixed_mv ((a i64) (b f64) (n usize) (d isize) (p c-ptr)) -> i64\n"
+    "  (let-mv ((ri i64) (rf f64)) (call-leaf mix_if64 (+ a (+ n d)) b)\n"
+    "    (let-mv ((rf2 f64) (ri2 i64)) (call-leaf mix_f64i64 rf ri)\n"
+    "      (let-mv ((rf32 f32) (ri32 i32)) (call-leaf mix_f32i32 ri (f64->f32 rf))\n"
+    "        (let-mv ((ru32 u32) (rp c-ptr)) (call-leaf mix_u32ptr n p)\n"
+    "          (let-mv ((gs i64) (gd i64)) (call-leaf pair_gt6 1 2 3 4 5 6 10)\n"
+    "            (return (+ (+ (+ ri32 ru32) (+ (f64->i64 (f32->f64 rf32)) (f64->i64 rf2))) (+ (+ ri2 (+ gs gd)) (if (!= rp 0) 1 0))))))))))\n"
+    "(def swap_pair ((x i64) (y i64)) -> (values i64 i64) (return (values y x)))\n"
+    "(def dup_pair ((x i64)) -> (values i64 i64) (return (values x x)))\n"
+    "(def exp_i64_pair ((x i64) (y i64)) -> (values i64 i64)\n"
+    "  (return (values (+ x y) (- x y))))\n"
+    "(def exp_u64_pair ((x u64) (y u64)) -> (values u64 u64)\n"
+    "  (return (values (bit-xor x y) (+ x 1))))\n"
+    "(def exp_f64_pair ((x f64) (y f64)) -> (values f64 f64)\n"
+    "  (return (values (f64+ x y) (f64* x y))))\n"
+    "(def use_exported_pair ((x i64) (y i64)) -> i64\n"
+    "  (let-mv ((s i64) (d i64)) (call-leaf exp_i64_pair x y)\n"
+    "    (return (+ (* s 10) d))))\n")))
+
+;; Portable C body verifying all multi-word returns (`swap_pair`, `dup_pair`, `exp_f64_pair`, mixed `i64+f64`, `f64+i64`, `gt6`).
+(def- s35-mv-c-body () -> str
+  (bytes-concat (list
+    "static int run_mv_checks(void) {\n"
+    "  swap_pair_ret_t sw = swap_pair(11, 29);\n"
+    "  if (sw.v0 != 29 || sw.v1 != 11) return 10;\n"
+    "  dup_pair_ret_t dp = dup_pair(77);\n"
+    "  if (dp.v0 != 77 || dp.v1 != 77) return 11;\n"
+    "  exp_i64_pair_ret_t p1 = exp_i64_pair(40, 13);\n"
+    "  if (p1.v0 != 53 || p1.v1 != 27) return 1;\n"
+    "  exp_u64_pair_ret_t p2 = exp_u64_pair(0xAA00ULL, 0x0055ULL);\n"
+    "  if (p2.v0 != 0xAA55ULL || p2.v1 != 0xAA01ULL) return 2;\n"
+    "  exp_f64_pair_ret_t p3 = exp_f64_pair(3.5, 2.0);\n"
+    "  if (p3.v0 != 5.5 || p3.v1 != 7.0) return 3;\n"
+    "  if (use_exported_pair(40, 13) != 557) return 4;\n"
+    "  int dummy = 0;\n"
+    "  int64_t r = call_mixed_mv(5, 2.25, 3, -1, &dummy);\n"
+    "  /* ri=107 rf=3.5; rf2=6.0 ri2=114; rf32=6.0 ri32=97; ru32=10 rp!=0(+1); gs=31 gd=9 -> 97+10+6+6+114+40+1 = 274 */\n"
+    "  if (r != 274) return 5;\n"
+    "  if (sizeof(packouter) != 35 || offsetof(packouter, ptr) != 25) return 6;\n"
+    "  return 0;\n"
+    "}\n")))
+
+;; Suite 2 & 3: Multi-word scalar returns (x86-64, live qemu-aarch64 at -O1/-O2/-Os, Wasm32 +multivalue) & C99/C11/C++20 headers.
+(def- s35-suite-mv-headers ((alien str) (irv str) (dir str) (clang str) (clangxx str) (gxx str) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (sh/path-join dir "mv_hdr.aln"))
+         (x64-o (sh/path-join dir "mv_x64.o"))
+         (x64-h (sh/path-join dir "mv_x64.h"))
+         (a64-o1 (sh/path-join dir "mv_a64_o1.o"))
+         (a64-o2 (sh/path-join dir "mv_a64_o2.o"))
+         (a64-os (sh/path-join dir "mv_a64_os.o"))
+         (a64-h (sh/path-join dir "mv_a64.h"))
+         (w32-src (sh/path-join dir "mv_w32.aln"))
+         (w32-o1 (sh/path-join dir "mv_w32_o1.o"))
+         (w32-o2 (sh/path-join dir "mv_w32_o2.o"))
+         (w32-os (sh/path-join dir "mv_w32_os.o")))
+    (write-file src-p (s35-mv-hdr-src))
+    (s35-ok "s2-x64-o1" (list alien "--target" "x86-64-none" "-O1" "--allow-fp-simd" "--file" src-p "--out-obj" x64-o "--emit-header" x64-h "--emit-struct-defs" "--verify-ir"))
+    (s35-ok "s2-a64-o1" (list alien "--target" "aarch64-none" "-O1" "--allow-fp-simd" "--file" src-p "--out-obj" a64-o1 "--emit-header" a64-h "--emit-struct-defs" "--verify-ir"))
+    (s35-ok "s2-a64-o2" (list alien "--target" "aarch64-none" "-O2" "--allow-fp-simd" "--file" src-p "--out-obj" a64-o2 "--verify-ir"))
+    (s35-ok "s2-a64-os" (list alien "--target" "aarch64-none" "-Os" "--allow-fp-simd" "--file" src-p "--out-obj" a64-os "--verify-ir"))
+    ;; Strict C99, C11, C++20 (Clang + GCC) header compilation + x86-64 live execution.
+    (if (fx> (len clang) 0)
+      (progn
+        (s35-ok "s3-clang-c99-pedantic" (list clang "-std=c99" "-pedantic-errors" "-Wall" "-Wextra" "-fsyntax-only" "-x" "c" x64-h))
+        (s35-ok "s3-clang-c11-pedantic" (list clang "-std=c11" "-pedantic-errors" "-Wall" "-Wextra" "-fsyntax-only" "-x" "c" x64-h))
+        (let ((c-drv (sh/path-join dir "mv_drv.c")) (c-exe (sh/path-join dir "mv_drv_c11")))
+          (write-file c-drv (cat "#include <stdint.h>\n#include \"" x64-h "\"\n" (s35-mv-c-body) "int main(void){return run_mv_checks();}\n"))
+          (s35-ok "s2-c11-link" (list clang "-std=c11" "-pedantic-errors" c-drv x64-o "-o" c-exe))
+          (s35-ok "s2-c11-run" (list c-exe))))
+      (print "[SKIP] s3-clang-c99/c11: clang not found"))
+    (if (fx> (len clangxx) 0)
+      (progn
+        (s35-ok "s3-clangxx-cpp20-pedantic" (list clangxx "-std=c++20" "-pedantic-errors" "-Wall" "-Wextra" "-fsyntax-only" "-x" "c++" x64-h))
+        (let ((cpp-drv (sh/path-join dir "mv_drv.cpp")) (cpp-exe (sh/path-join dir "mv_drv_cpp20")))
+          (write-file cpp-drv (cat "#include <stdint.h>\n#include \"" x64-h "\"\n" (s35-mv-c-body) "int main(void){return run_mv_checks();}\n"))
+          (s35-ok "s2-cpp20-link" (list clangxx "-std=c++20" "-pedantic-errors" cpp-drv x64-o "-o" cpp-exe))
+          (s35-ok "s2-cpp20-run" (list cpp-exe))))
+      (print "[SKIP] s3-clangxx-cpp20: clang++ not found"))
+    (if (fx> (len gxx) 0)
+      (s35-ok "s3-gxx-cpp20-pedantic" (list gxx "-std=c++20" "-pedantic-errors" "-Wall" "-Wextra" "-fsyntax-only" "-x" "c++" x64-h))
+      (print "[SKIP] s3-gxx-cpp20: g++ not found"))
+    ;; Live qemu-aarch64 execution at -O1, -O2, -Os testing (values y x), (values x x), (values i64 f64), (values f64 i64), (values f64 f64)!
+    (if (and (fx> (len clang) 0) (fx> (len lld) 0) (fx> (len qemu) 0))
+      (let ((ac (sh/path-join dir "mv_a64_drv.c")) (ao (sh/path-join dir "mv_a64_drv.o")))
+        (write-file ac
+          (cat "#include \"" a64-h "\"\n" (s35-mv-c-body)
+               "static void exit_group(int code) { register long x0 __asm__(\"x0\") = code; register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8)); for (;;) {} }\n"
+               "void _start(void) { exit_group(run_mv_checks()); }\n"))
+        (s35-ok "s2-a64-clang-drv" (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib" "-Wall" "-Wextra" "-Werror" "-c" ac "-o" ao))
+        (s35-ok "s2-a64-link-o1" (list lld "-static" "-e" "_start" ao a64-o1 "-o" (sh/path-join dir "mv_a64_o1.elf")))
+        (s35-ok "s2-a64-qemu-o1" (list qemu (sh/path-join dir "mv_a64_o1.elf")))
+        (s35-ok "s2-a64-link-o2" (list lld "-static" "-e" "_start" ao a64-o2 "-o" (sh/path-join dir "mv_a64_o2.elf")))
+        (s35-ok "s2-a64-qemu-o2" (list qemu (sh/path-join dir "mv_a64_o2.elf")))
+        (s35-ok "s2-a64-link-os" (list lld "-static" "-e" "_start" ao a64-os "-o" (sh/path-join dir "mv_a64_os.elf")))
+        (s35-ok "s2-a64-qemu-os" (list qemu (sh/path-join dir "mv_a64_os.elf"))))
+      (print "[SKIP] s2-a64-qemu: clang, ld.lld, or qemu-aarch64 not found"))
+    ;; Verifier negative mutant: AArch64 2-word GPR raw-mv leaf returning uninitialized x1 must fail closed!
+    (let ((bad-rmv (sh/path-join dir "bad_a64_rmv_x1.mir")))
+      (write-file bad-rmv
+        (bytes-concat (list
+          "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+          "(\"dup_bad\" 0 0 t ((lbl \"dup_bad\") (ret)) nil "
+          "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"dup_bad\") "
+          "(tier2-v1 (sig (params i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "))\n")))
+      (s35-fail "s2-neg-a64-rmv-uninit-x1"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" bad-rmv) "uninitialized GPR return"))
+    ;; Wasm32: exported (values ...) rejected + internal def- mixed int/FP + call-leaf negative isize f(-5) & f(2^32) parity at -O1/-O2/-Os!
+    (s35-fail "s2-neg-wasm32-export-values"
+      (list alien "--target" "wasm32-none" "-O1" "--allow-fp-simd" "--file" src-p "--out-obj" w32-o1)
+      "exported C-ABI (values ...)")
+    (write-file w32-src
+      (bytes-concat (list
+        "(def- mix_if64 ((a i64) (b f64)) -> (values i64 f64) (return (values (+ a 100) (f64+ b 1.25))))\n"
+        "(def- mix_f32i32 ((a i64) (b f32)) -> (values f32 i32) (return (values (f32+ b (f32 2.5)) (- a 10))))\n"
+        "(def- neg_isize_cal ((d isize)) -> i64 (return (+ d 10)))\n"
+        "(def- pos_usize_cal ((u usize)) -> i64 (return (+ u 1)))\n"
+        "(def call_isize_w32 ((v i64)) -> i64 (return (call-leaf neg_isize_cal v)))\n"
+        "(def call_usize_w32 ((v i64)) -> i64 (return (call-leaf pos_usize_cal v)))\n"
+        "(def call_mixed_w32 ((a i64) (b f64) (n usize) (d isize)) -> i64\n"
+        "  (let-mv ((ri i64) (rf f64)) (call-leaf mix_if64 (+ a (+ n d)) b)\n"
+        "    (let-mv ((rf32 f32) (ri32 i32)) (call-leaf mix_f32i32 ri (f64->f32 rf))\n"
+        "      (return (+ ri32 (f64->i64 (f32->f64 rf32)))))))\n")))
+    (s35-ok "s2-wasm32-o1" (list alien "--target" "wasm32-none" "-O1" "--allow-fp-simd" "--file" w32-src "--out-obj" w32-o1))
+    (s35-ok "s2-wasm32-o2" (list alien "--target" "wasm32-none" "-O2" "--allow-fp-simd" "--file" w32-src "--out-obj" w32-o2))
+    (s35-ok "s2-wasm32-os" (list alien "--target" "wasm32-none" "-Os" "--allow-fp-simd" "--file" w32-src "--out-obj" w32-os))
+    (s35-chk "s2-wasm32-has-multivalue-feat" (s/contains (read-file w32-o1) "multivalue"))
+    (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+      (let* ((run-w32
+               (lambda ((tag str) (obj str))
+                 (let ((wm (sh/path-join dir (cat "mv_" tag ".wasm"))))
+                   (s35-ok (cat "s2-wasm32-link-" tag) (list wasm-ld "--no-entry" "--export-all" "--allow-undefined" obj "-o" wm))
+                   (s35-ok (cat "s2-wasm32-run-" tag)
+                     (list node "-e"
+                       (cat "const fs=require('fs');const b=fs.readFileSync('" wm "');"
+                            "WebAssembly.instantiate(b,{}).then(({instance})=>{"
+                            "const e=instance.exports;"
+                            "if(e.call_mixed_w32(5n,2.25,3,-1)!==103n)process.exit(1);"
+                            "if(e.call_isize_w32(-5n)!==5n)process.exit(2);"
+                            "let t1=false;try{e.call_usize_w32(4294967296n);}catch(x){t1=true;}if(!t1)process.exit(3);"
+                            "let t2=false;try{e.call_isize_w32(4294967296n);}catch(x){t2=true;}if(!t2)process.exit(4);"
+                            "});")))))))
+        (progn (run-w32 "o1" w32-o1) (run-w32 "o2" w32-o2) (run-w32 "os" w32-os)))
+      (print "[SKIP] s2-wasm32-run: wasm-ld or node not found"))
+    ;; Negative kills: heterogeneous export, let-mv type/signedness mismatches, struct field/type C++20 collision.
+    (let ((neg1 (sh/path-join dir "neg_exp_mix.aln"))
+          (neg2 (sh/path-join dir "neg_mv_mis.aln"))
+          (neg3 (sh/path-join dir "neg_no_letmv.aln"))
+          (neg4 (sh/path-join dir "neg_mv_sign.aln"))
+          (neg5 (sh/path-join dir "neg_cpp_col.aln")))
+      (write-file neg1 "(def bad ((x i64) (y f64)) -> (values i64 f64) (return (values x y)))\n")
+      (s35-fail "s2-neg-export-mixed" (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" neg1 "--out-obj" (sh/path-join dir "n1.o")) "homogeneous 64-bit pair")
+      (write-file neg2 "(def- p ((x i64)) -> (values i64 f64) (return (values x (i64->f64 x))))\n(def q ((x i64)) -> i64 (let-mv ((a f64) (b i64)) (call-leaf p x) (return b)))\n")
+      (s35-fail "s2-neg-letmv-type-mismatch" (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" neg2 "--out-obj" (sh/path-join dir "n2.o")) "mismatches callee return type")
+      (write-file neg3 "(def- p ((x i64)) -> (values i64 i64) (return (values x x)))\n(def q ((x i64)) -> i64 (return (call-leaf p x)))\n")
+      (s35-fail "s2-neg-values-without-letmv" (list alien "--target" "x86-64-none" "--file" neg3 "--out-obj" (sh/path-join dir "n3.o")) "must be bound with let-mv")
+      (write-file neg4 "(def- p ((x i64)) -> (values u32 usize) (return (values x x)))\n(def q ((x i64)) -> i64 (let-mv ((a i32) (b isize)) (call-leaf p x) (return (+ a b))))\n")
+      (s35-fail "s2-neg-letmv-signedness" (list alien "--target" "x86-64-none" "--file" neg4 "--out-obj" (sh/path-join dir "n4s.o")) "mismatches callee return type")
+      (write-file neg5 "(struct-layout Inner (x u32))\n(struct-layout Outer (Inner Inner))\n(def f ((x i64)) -> i64 (return x))\n")
+      (s35-fail "s3-neg-cpp20-field-type-collision" (list alien "--target" "x86-64-none" "--file" neg5 "--out-obj" (sh/path-join dir "n5.o") "--emit-header" (sh/path-join dir "n5.h") "--emit-struct-defs") "collides with struct type name")
+      (s35-fail "s3-neg-sdefs-no-hdr" (list alien "--target" "x86-64-none" "--emit-struct-defs" "--file" src-p "--out-obj" (sh/path-join dir "n4.o")) "--emit-struct-defs requires --emit-header"))
+    0))
+
+;; Source exercising Suite 4: overlap-safe byte-slice bulk ops on BOTH params AND `local-buf` with dynamic `n` (GPR-only, ISR clean).
+(def- s35-bulk-src () -> str
+  (bytes-concat (list
+    "(def bulk_memcpy ((dst (slice u8 mut)) (doff i64) (src (slice u8)) (soff i64) (n i64)) -> i64\n"
+    "  (slice-memcpy! dst doff src soff n) (return 0))\n"
+    "(def bulk_memmove ((dst (slice u8 mut)) (doff i64) (src (slice u8)) (soff i64) (n i64)) -> i64\n"
+    "  (slice-memmove! dst doff src soff n) (return 0))\n"
+    "(def bulk_memset ((dst (slice u8 mut)) (doff i64) (b i64) (n i64)) -> i64\n"
+    "  (slice-memset! dst doff b n) (return 0))\n"
+    "(def bulk_memcmp ((a (slice u8)) (aoff i64) (b (slice u8)) (boff i64) (n i64)) -> i64\n"
+    "  (return (slice-memcmp a aoff b boff n)))\n"
+    "(def lbuf_bulk_dyn ((src (slice u8)) (off i64) (n i64)) -> i64\n"
+    "  (local-buf a 64)\n"
+    "  (local-buf b 64)\n"
+    "  (slice-memset! a 0 65 n)\n"
+    "  (slice-memcpy! b 0 src off n)\n"
+    "  (slice-memmove! b 2 b 0 n)\n"
+    "  (return (slice-memcmp a 0 b 2 n)))\n"
+    "(def isr_bulk ((dst (slice u8 mut)) (src (slice u8)) (n i64)) -> i64\n"
+    "  (attrs isr)\n"
+    "  (slice-memmove! dst 0 src 0 n) (return 0))\n")))
+
+;; C driver testing overlap traps, memmove fwd/bwd, negative/near-limit bounds, memcmp, and dynamic `local-buf` bulk ops.
+(def- s35-bulk-c-driver ((hdr str)) -> str
+  (bytes-concat (list
+    "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <setjmp.h>\n#include \"" hdr "\"\n"
+    "static jmp_buf g_jb;\n"
+    "void test_trap_hit(void) { longjmp(g_jb, 1); }\n"
+    "static int expect_trap_cpy(uint8_t *d, int64_t dl, int64_t doff, const uint8_t *s, int64_t sl, int64_t soff, int64_t n) {\n"
+    "  if (setjmp(g_jb) == 0) { bulk_memcpy(d, dl, doff, s, sl, soff, n); return 0; }\n"
+    "  return 1;\n"
+    "}\n"
+    "static int expect_trap_mov(uint8_t *d, int64_t dl, int64_t doff, const uint8_t *s, int64_t sl, int64_t soff, int64_t n) {\n"
+    "  if (setjmp(g_jb) == 0) { bulk_memmove(d, dl, doff, s, sl, soff, n); return 0; }\n"
+    "  return 1;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  uint8_t buf[64], ref[64];\n"
+    "  bulk_memset(buf, 64, 0, 0x5A, 64);\n"
+    "  for (int i = 0; i < 64; i++) if (buf[i] != 0x5A) return 1;\n"
+    "  for (int i = 0; i < 64; i++) buf[i] = (uint8_t)i;\n"
+    "  bulk_memcpy(buf, 64, 0, buf, 64, 16, 16);\n"
+    "  if (bulk_memcmp(buf, 64, 0, buf, 64, 16, 16) != 0) return 2;\n"
+    "  bulk_memcpy(buf, 64, 32, buf, 64, 16, 16);\n"
+    "  if (bulk_memcmp(buf, 64, 32, buf, 64, 16, 16) != 0) return 3;\n"
+    "  if (!expect_trap_cpy(buf, 64, 0, buf, 64, 4, 16)) return 4;\n"
+    "  if (!expect_trap_cpy(buf, 64, 4, buf, 64, 0, 16)) return 5;\n"
+    "  if (!expect_trap_cpy(buf, 64, 8, buf, 64, 8, 1)) return 6;\n"
+    "  bulk_memcpy(buf, 64, 64, buf, 64, 64, 0);\n"
+    "  for (int i = 0; i < 64; i++) { buf[i] = (uint8_t)(i + 1); ref[i] = buf[i]; }\n"
+    "  bulk_memmove(buf, 64, 3, buf, 64, 0, 19); memmove(ref + 3, ref, 19);\n"
+    "  if (bulk_memcmp(buf, 64, 0, ref, 64, 0, 64) != 0) return 7;\n"
+    "  bulk_memmove(buf, 64, 0, buf, 64, 5, 19); memmove(ref, ref + 5, 19);\n"
+    "  if (bulk_memcmp(buf, 64, 0, ref, 64, 0, 64) != 0) return 8;\n"
+    "  buf[10] = 10; ref[10] = 20;\n"
+    "  if (bulk_memcmp(buf, 64, 0, ref, 64, 0, 64) >= 0) return 9;\n"
+    "  if (bulk_memcmp(ref, 64, 0, buf, 64, 0, 64) <= 0) return 10;\n"
+    "  if (!expect_trap_mov(buf, 64, 0, buf, 64, 0, -1)) return 11;\n"
+    "  if (!expect_trap_mov(buf, 64, -1, buf, 64, 0, 1)) return 12;\n"
+    "  if (!expect_trap_mov(buf, 64, 64, buf, 64, 0, 1)) return 13;\n"
+    "  if (!expect_trap_mov(buf, 64, 0, buf, 64, 0, 65)) return 14;\n"
+    "  if (!expect_trap_mov(buf, INT64_MAX, INT64_MAX, buf, 64, 0, 1)) return 15;\n"
+    "  memset(buf, 65, 32);\n"
+    "  if (lbuf_bulk_dyn(buf, 32, 0, 19) != 0) return 16;\n"
+    "  buf[10] = 66;\n"
+    "  if (lbuf_bulk_dyn(buf, 32, 0, 19) >= 0) return 17;\n"
+    "  return 0;\n"
+    "}\n")))
+
+;; Suite 4: Overlap-safe byte-slice bulk ops, dynamic local-buf --verify-ir, non-u8 slice rejection, and live execution.
+(def- s35-suite-bulk-ops ((alien str) (dir str) (clang str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (sh/path-join dir "bulk.aln"))
+         (x64-o (sh/path-join dir "bulk_x64.o"))
+         (x64-h (sh/path-join dir "bulk_x64.h"))
+         (a64-o (sh/path-join dir "bulk_a64.o"))
+         (w32-src (sh/path-join dir "bulk_w32.aln"))
+         (w32-o (sh/path-join dir "bulk_w32.o"))
+         (w32-wasm (sh/path-join dir "bulk_w32.wasm")))
+    (write-file src-p (s35-bulk-src))
+    (s35-ok "s4-x64-nofp-isr-lbuf-verify" (list alien "--target" "x86-64-none" "-Os" "--trap-mode" "sym:test_trap_hit" "--file" src-p "--out-obj" x64-o "--emit-header" x64-h "--verify-ir"))
+    (s35-ok "s4-a64-nofp-isr-lbuf-verify" (list alien "--target" "aarch64-none" "-Os" "--file" src-p "--out-obj" a64-o "--verify-ir"))
+    (if (fx> (len clang) 0)
+      (let ((c-drv (sh/path-join dir "bulk_drv.c")) (c-exe (sh/path-join dir "bulk_drv")))
+        (write-file c-drv (s35-bulk-c-driver x64-h))
+        (s35-ok "s4-x64-link" (list clang "-std=c11" c-drv x64-o "-o" c-exe))
+        (s35-ok "s4-x64-run" (list c-exe)))
+      (print "[SKIP] s4-x64-run: clang not found"))
+    (write-file w32-src
+      (bytes-concat (list
+        "(def w_cpy ((d (slice u8 mut)) (doff i64) (s (slice u8)) (soff i64) (n i64)) -> i64 (slice-memcpy! d doff s soff n) (return 0))\n"
+        "(def w_mov ((d (slice u8 mut)) (doff i64) (s (slice u8)) (soff i64) (n i64)) -> i64 (slice-memmove! d doff s soff n) (return 0))\n")))
+    (s35-ok "s4-wasm32-compile" (list alien "--target" "wasm32-none" "-Os" "--file" w32-src "--out-obj" w32-o))
+    (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+      (progn
+        (s35-ok "s4-wasm32-link" (list wasm-ld "--no-entry" "--export-all" "--allow-undefined" w32-o "-o" w32-wasm))
+        (s35-ok "s4-wasm32-run"
+          (list node "-e"
+            (cat "const fs=require('fs');const b=fs.readFileSync('" w32-wasm "');"
+                 "WebAssembly.instantiate(b,{}).then(({instance})=>{"
+                 "const u=new Uint8Array(instance.exports.memory.buffer);"
+                 "for(let i=0;i<16;i++)u[i]=i+1;"
+                 "let trapped=false;try{instance.exports.w_cpy(0,32n,2n,0,32n,0n,8n);}catch(e){trapped=true;}"
+                 "if(!trapped)process.exit(1);"
+                 "instance.exports.w_mov(0,32n,2n,0,32n,0n,10n);"
+                 "if(u[2]!==1||u[11]!==10)process.exit(2);});"))))
+      (print "[SKIP] s4-wasm32-run: wasm-ld or node not found"))
+    (let ((nf32 (sh/path-join dir "neg_f32_bulk.aln"))
+          (nf64 (sh/path-join dir "neg_f64_bulk.aln")))
+      (write-file nf32 "(def bad ((d (slice f32 mut)) (s (slice f32))) -> i64 (slice-memcpy! d 0 s 0 4) (return 0))\n")
+      (s35-fail "s4-neg-f32-memcpy" (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" nf32 "--out-obj" (sh/path-join dir "nf32.o")) "(slice u8")
+      (write-file nf64 "(def bad ((a (slice f64)) (b (slice f64))) -> i64 (return (slice-memcmp a 0 b 0 4)))\n")
+      (s35-fail "s4-neg-f64-memcmp" (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" nf64 "--out-obj" (sh/path-join dir "nf64.o")) "(slice u8"))
+    0))
+
+;; Run the 6 independent CFG bounded-recursion verifier mutants on BOTH x86-64 and AArch64.
+(def- s35-suite-br-cfg-mutants ((irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((mk-x64
+           (lambda ((tag str) (rec-body str) (ent-body str))
+             (let ((p (sh/path-join dir (cat "mut_x64_" tag ".mir"))))
+               (write-file p
+                 (bytes-concat (list
+                   "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+                   "(\"xfn:rec\" 0 24 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 8) " rec-body " (1 4 5) (19 5) (21)) nil "
+                   "(ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+                   "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) " ent-body " (1 4 5) (19 5) (21)) nil "
+                   "(ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+                   "))\n")))
+               p)))
+         (mk-a64
+           (lambda ((tag str) (rec-body str) (rec-cs str) (ent-body str))
+             (let ((p (sh/path-join dir (cat "mut_a64_" tag ".mir"))))
+               (write-file p
+                 (bytes-concat (list
+                   "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+                   "(\"rec\" 0 16 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) " rec-body " (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+                   "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls " rec-cs ")) (air-fn \"rec\") "
+                   "(tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+                   "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) " ent-body " (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+                   "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") "
+                   "(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+                   "))\n")))
+               p)))
+         (good-x64 "(10 6 4) (6 \"a\" 99) (11 6 1) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)")
+         (good-ent-x64 "(163 6 6) (9 \"xfn:rec\")")
+         (good-a64 "(cmp-i 1 4) (bcond \"hi\" 99) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0)")
+         (good-a64-cs "(6 (call \"rec\") 1) (9 (rt trap) 0)")
+         (good-ent-a64 "(movz 1 0 0) (bl \"rec\")"))
+    ;; Positive controls for both x86-64 and AArch64 (including real x86-64 `cmp-rr` op 22 and `ud2` `(48 "\x0f\x0b")`)!
+    (s35-ok "s5-mut-x64-pos" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--air-file" (mk-x64 "pos" good-x64 good-ent-x64)))
+    (s35-ok "s5-mut-x64-cmp-rr-pos" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--air-file"
+      (mk-x64 "cmprr" "(4 0 4) (22 6 0) (6 \"a\" 99) (11 6 1) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)))
+    (s35-ok "s5-mut-a64-pos" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--air-file" (mk-a64 "pos" good-a64 good-a64-cs good-ent-a64)))
+    ;; Mutant 1: wrong reg (compares rdi/x0 instead of depth reg rsi/x1)
+    (s35-fail "s5-mut-x64-wrong-reg" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "wreg" "(10 7 4) (6 \"a\" 99) (11 6 1) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "not dominated")
+    (s35-fail "s5-mut-a64-wrong-reg" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "wreg" "(cmp-i 0 4) (bcond \"hi\" 99) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0)" good-a64-cs good-ent-a64)) "not dominated")
+    ;; Mutant 2: signed cmp (jg / b.gt)
+    (s35-fail "s5-mut-x64-signed-cmp" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "scmp" "(10 6 4) (6 \"g\" 99) (11 6 1) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "not dominated")
+    (s35-fail "s5-mut-a64-signed-cmp" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "scmp" "(cmp-i 1 4) (bcond \"gt\" 99) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0)" good-a64-cs good-ent-a64)) "not dominated")
+    ;; Mutant 3: non-trap target (ja/b.hi branches into recursive call instead of trap)
+    (s35-fail "s5-mut-x64-nontrap-tgt" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "ntrap" "(10 6 4) (6 \"a\" 99) (4 0 0) (8 100) (0 99) (11 6 1) (9 \"xfn:rec\") (0 100)" good-ent-x64)) "not dominated")
+    (s35-fail "s5-mut-a64-nontrap-tgt" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "ntrap" "(cmp-i 1 4) (bcond \"hi\" 99) (movz 0 0 0) (b 100) (lbl 99) (add-i 1 1 1) (bl \"rec\") (lbl 100)" "(9 (call \"rec\") 1)" good-ent-a64)) "not dominated")
+    ;; Mutant 4: missing increment (passes depth instead of depth + 1)
+    (s35-fail "s5-mut-x64-no-inc" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "noinc" "(10 6 4) (6 \"a\" 99) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "depth + 1")
+    (s35-fail "s5-mut-a64-no-inc" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "noinc" "(cmp-i 1 4) (bcond \"hi\" 99) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0)" "(5 (call \"rec\") 1) (8 (rt trap) 0)" good-ent-a64)) "depth + 1")
+    ;; Mutant 5: non-zero external entry (passes 1 instead of 0)
+    (s35-fail "s5-mut-x64-nonzero-ent" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "nzent" good-x64 "(4 6 1) (9 \"xfn:rec\")")) "literal 0 depth")
+    (s35-fail "s5-mut-a64-nonzero-ent" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "nzent" good-a64 good-a64-cs "(movz 1 1 0) (bl \"rec\")")) "literal 0 depth")
+    ;; Mutant 6: bypassed guard (early branch jumps past cmp directly to recursive call)
+    (s35-fail "s5-mut-x64-bypass-guard" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "byp" "(10 7 0) (6 \"e\" 50) (10 6 4) (6 \"a\" 99) (0 50) (11 6 1) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "not dominated")
+    (s35-fail "s5-mut-a64-bypass-guard" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "byp" "(cbz 0 50) (cmp-i 1 4) (bcond \"hi\" 99) (lbl 50) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0)" "(8 (call \"rec\") 1) (11 (rt trap) 0)" good-ent-a64)) "not dominated")
+    ;; R2 Item 3 mutants: `pause` (75) before unguarded recurse, `pause` before 100 KiB stack sub, `or-rr` (25) mutating depth!
+    (s35-fail "s5-mut-x64-pause-before-rec" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "pbrec" "(75) (11 6 1) (9 \"xfn:rec\") (4 0 0)" good-ent-x64)) "not dominated")
+    (s35-fail "s5-mut-x64-pause-before-100k-sub" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--air-file"
+      (mk-x64 "pb100k" "(75) (12 4 102400) (11 4 102400) (10 6 4) (6 \"a\" 99) (11 6 1) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "budget exceeded")
+    (s35-fail "s5-mut-x64-or-rr-depth" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "orrr" "(4 0 4) (25 6 0) (6 \"a\" 99) (11 6 1) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "not dominated")
+    ;; R2 Item 4 mutants: sm invalidation on partial/overlapping/aliased stores (x64 mov-mr8 39, mov-mi64 142, overlap +-4, lea alias; a64 str-b/str-w)!
+    (s35-fail "s5-mut-x64-sm-mr8" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "sm39" "(10 6 4) (6 \"a\" 99) (11 6 1) (3 5 -16 6) (4 0 0) (39 5 -16 0) (2 6 5 -16) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "depth + 1")
+    (s35-fail "s5-mut-x64-sm-mi64" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "sm142" "(10 6 4) (6 \"a\" 99) (11 6 1) (3 5 -16 6) (142 5 -16 0) (2 6 5 -16) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "depth + 1")
+    (s35-fail "s5-mut-x64-sm-overlap4" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "smov4" "(12 4 16) (10 6 4) (6 \"a\" 99) (11 6 1) (3 5 -24 6) (4 0 0) (3 5 -20 0) (2 6 5 -24) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "depth + 1")
+    (s35-fail "s5-mut-x64-sm-lea-alias" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-x64 "smlea" "(12 4 16) (10 6 4) (6 \"a\" 99) (11 6 1) (3 5 -24 6) (14 0 5 -24) (4 1 0) (3 0 0 1) (2 6 5 -24) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0)" good-ent-x64)) "depth + 1")
+    (s35-fail "s5-mut-a64-sm-str-b" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "smstrb" "(sub-i 31 31 16) (cmp-i 1 4) (bcond \"hi\" 99) (add-i 1 1 1) (stur-x 1 29 -16) (str-b 31 31 0) (ldur-x 1 29 -16) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0)" "(10 (call \"rec\") 1) (13 (rt trap) 0)" good-ent-a64)) "depth + 1")
+    (s35-fail "s5-mut-a64-sm-str-w" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "smstrw" "(sub-i 31 31 16) (cmp-i 1 4) (bcond \"hi\" 99) (add-i 1 1 1) (stur-x 1 29 -16) (str-w 31 31 0) (ldur-x 1 29 -16) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0)" "(10 (call \"rec\") 1) (13 (rt trap) 0)" good-ent-a64)) "depth + 1")
+    ;; R2 Item 5 mutants: AArch64 NZCV clobber by `cmp-r-lsl` and `cmp-i12`!
+    (s35-fail "s5-mut-a64-nzcv-cmp-r-lsl" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "nz1" "(cmp-i 1 4) (cmp-r-lsl 0 0 1) (bcond \"hi\" 99) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0)" "(7 (call \"rec\") 1) (10 (rt trap) 0)" good-ent-a64)) "not dominated")
+    (s35-fail "s5-mut-a64-nzcv-cmp-i12" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file"
+      (mk-a64 "nz2" "(cmp-i 1 4) (cmp-i12 0 1) (bcond \"hi\" 99) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0)" "(7 (call \"rec\") 1) (10 (rt trap) 0)" good-ent-a64)) "not dominated")
+    0))
+
+;; Suite 5: Opt-in bounded recursion across native, qemu-aarch64, Wasm32 0-leak caught traps, depth shadowing & CFG mutants.
+(def- s35-suite-bounded-rec ((alien str) (irv str) (dir str) (clang str) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (sh/path-join dir "brec.aln"))
+         (x64-o (sh/path-join dir "brec_x64.o"))
+         (x64-h (sh/path-join dir "brec_x64.h"))
+         (x64-mir (sh/path-join dir "brec_x64.mir"))
+         (a64-o (sh/path-join dir "brec_a64.o"))
+         (a64-h (sh/path-join dir "brec_a64.h"))
+         (w32-o (sh/path-join dir "brec_w32.o")))
+    (write-file src-p
+      (bytes-concat (list
+        "(def- down_leaf ((x i64)) -> i64 (return (+ x 1)))\n"
+        "(def- ping ((n i64) (depth i64)) -> i64\n"
+        "  (attrs (max-depth 12))\n"
+        "  (if (<= n 0) (return (call-leaf down_leaf 0)))\n"
+        "  (if (>= depth 12) (return n))\n"
+        "  (return (+ 1 (call-leaf pong (- n 1) (+ depth 1)))))\n"
+        "(def- pong ((n i64) (depth i64)) -> i64\n"
+        "  (attrs (max-depth 12))\n"
+        "  (if (<= n 0) (return (call-leaf down_leaf 1)))\n"
+        "  (if (>= depth 12) (return n))\n"
+        "  (return (+ 2 (call-leaf ping (- n 1) (+ depth 1)))))\n"
+        "(def entry_ping ((n i64)) -> i64 (return (call-leaf ping n 0)))\n")))
+    (s35-ok "s5-x64-pass" (list alien "--target" "x86-64-none" "-O1" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--file" src-p "--out-obj" x64-o "--emit-header" x64-h "--emit-mir" x64-mir "--verify-ir"))
+    (s35-ok "s5-a64-pass" (list alien "--target" "aarch64-none" "-O1" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--file" src-p "--out-obj" a64-o "--emit-header" a64-h "--verify-ir"))
+    (s35-ok "s5-w32-pass" (list alien "--target" "wasm32-none" "-O1" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--file" src-p "--out-obj" w32-o))
+    (if (fx> (len clang) 0)
+      (let ((cd (sh/path-join dir "brec_drv.c")) (ce (sh/path-join dir "brec_drv")))
+        (write-file cd (cat "#include \"" x64-h "\"\nint main(void){return entry_ping(4)==7 ? 0 : 1;}\n"))
+        (s35-ok "s5-x64-link" (list clang "-std=c11" cd x64-o "-o" ce))
+        (s35-ok "s5-x64-run" (list ce)))
+      (print "[SKIP] s5-x64-run: clang not found"))
+    (if (and (fx> (len clang) 0) (fx> (len lld) 0) (fx> (len qemu) 0))
+      (let ((ac (sh/path-join dir "brec_a64_drv.c")) (ao (sh/path-join dir "brec_a64_drv.o")) (ae (sh/path-join dir "brec_a64.elf")))
+        (write-file ac
+          (cat "#include \"" a64-h "\"\n"
+               "static void exit_group(int code) { register long x0 __asm__(\"x0\") = code; register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8)); for (;;) {} }\n"
+               "void _start(void) { exit_group(entry_ping(4) == 7 ? 0 : 1); }\n"))
+        (s35-ok "s5-a64-clang-drv" (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib" "-c" ac "-o" ao))
+        (s35-ok "s5-a64-link" (list lld "-static" "-e" "_start" ao a64-o "-o" ae))
+        (s35-ok "s5-a64-qemu-run" (list qemu ae)))
+      (print "[SKIP] s5-a64-qemu-run: clang, ld.lld, or qemu-aarch64 not found"))
+    ;; Wasm32 repeated caught bounded-recursion traps with local-buf shadow stack must leak 0 B!
+    (let ((unw-src (sh/path-join dir "w32_unw.aln"))
+          (unw-o (sh/path-join dir "w32_unw.o"))
+          (unw-w (sh/path-join dir "w32_unw.wasm")))
+      (write-file unw-src
+        (bytes-concat (list
+          "(def- rec_lbuf ((n i64) (d i64)) -> i64\n"
+          "  (attrs (max-depth 4))\n"
+          "  (local-buf tmp 256)\n"
+          "  (put! tmp 0 (bit-and n 255))\n"
+          "  (if (<= n 0) (return (at tmp 0)))\n"
+          "  (return (+ (at tmp 0) (call-leaf rec_lbuf (- n 1) (+ d 1)))))\n"
+          "(def run_rec_lbuf ((n i64)) -> i64 (return (call-leaf rec_lbuf n 0)))\n")))
+      (s35-ok "s5-w32-unw-compile" (list alien "--target" "wasm32-none" "-O1" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--file" unw-src "--out-obj" unw-o))
+      (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+        (progn
+          (s35-ok "s5-w32-unw-link" (list wasm-ld "--no-entry" "--export-all" "--allow-undefined" unw-o "-o" unw-w))
+          (s35-ok "s5-w32-unw-0leak-run"
+            (list node "-e"
+              (cat "const fs=require('fs');const b=fs.readFileSync('" unw-w "');"
+                   "WebAssembly.instantiate(b,{}).then(({instance})=>{"
+                   "const e=instance.exports;"
+                   "if(e.run_rec_lbuf(3n)!==6n)process.exit(1);"
+                   "for(let i=0;i<500;i++){let tr=false;try{e.run_rec_lbuf(10n);}catch(x){tr=true;}if(!tr)process.exit(2);}"
+                   "if(e.run_rec_lbuf(3n)!==6n)process.exit(3);"
+                   "});"))))
+        (print "[SKIP] s5-w32-unw-0leak-run: wasm-ld or node not found")))
+    ;; Negative kills: missing flag, tight stack budget (compiler + ir-verify), depth shadowing (let, let*, let-mv, mutual), non-rec max-depth!
+    (s35-fail "s5-neg-no-flag" (list alien "--target" "x86-64-none" "--file" src-p "--out-obj" (sh/path-join dir "b1.o")) "--allow-bounded-recursion")
+    (s35-fail "s5-neg-tight-budget-compiler" (list alien "--target" "x86-64-none" "--allow-bounded-recursion" "--max-stack-bytes" "64" "--file" src-p "--out-obj" (sh/path-join dir "b2.o")) "budget exceeded")
+    (s35-fail "s5-neg-irv-no-flag" (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" x64-mir) "--allow-bounded-recursion")
+    (s35-fail "s5-neg-irv-tight-budget" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--max-stack-bytes" "64" "--air-file" x64-mir) "budget exceeded")
+    (let ((nexp (sh/path-join dir "neg_exp_scc.aln"))
+          (nstep (sh/path-join dir "neg_bad_step.aln"))
+          (nwsh (sh/path-join dir "neg_w32_shadow.aln"))
+          (ns1 (sh/path-join dir "neg_sh_let.aln"))
+          (ns2 (sh/path-join dir "neg_sh_lets.aln"))
+          (ns3 (sh/path-join dir "neg_sh_letmv.aln"))
+          (ns4 (sh/path-join dir "neg_sh_mut.aln"))
+          (nnonrec (sh/path-join dir "neg_nonrec_md.aln")))
+      (write-file nexp "(def bad_exp ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (if (<= n 0) (return 0)) (return (call-leaf bad_exp (- n 1) (+ d 1))))\n")
+      (s35-fail "s5-neg-exported-scc" (list alien "--target" "x86-64-none" "--allow-bounded-recursion" "--file" nexp "--out-obj" (sh/path-join dir "be.o")) "non-exported def-")
+      (write-file nstep "(def- bad_st ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (if (<= n 0) (return 0)) (return (call-leaf bad_st (- n 1) d)))\n(def e ((n i64)) -> i64 (return (call-leaf bad_st n 0)))\n")
+      (s35-fail "s5-neg-bad-depth-step" (list alien "--target" "x86-64-none" "--allow-bounded-recursion" "--file" nstep "--out-obj" (sh/path-join dir "bs.o")) "(+ depth 1)")
+      (write-file nwsh "(def- sh_rec ((n i64) (d i64)) -> i64 (attrs (max-depth 16)) (local-buf tmp 256) (if (<= n 0) (return 0)) (if (>= d 16) (return n)) (return (+ (at tmp 0) (call-leaf sh_rec (- n 1) (+ d 1)))))\n(def e ((n i64)) -> i64 (return (call-leaf sh_rec n 0)))\n")
+      (s35-fail "s5-neg-w32-shadow-budget" (list alien "--target" "wasm32-none" "--allow-bounded-recursion" "--max-stack-bytes" "1024" "--file" nwsh "--out-obj" (sh/path-join dir "bw.o")) "shadow-stack budget exceeded")
+      (write-file ns1 "(def- r1 ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (if (<= n 0) (return 0)) (let ((d i64 0)) (return (call-leaf r1 (- n 1) (+ d 1)))))\n(def e ((n i64)) -> i64 (return (call-leaf r1 n 0)))\n")
+      (s35-fail "s5-neg-shadow-let" (list alien "--target" "x86-64-none" "--allow-bounded-recursion" "--file" ns1 "--out-obj" (sh/path-join dir "ns1.o")) "shadowed")
+      (write-file ns2 "(def- r2 ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (if (<= n 0) (return 0)) (let* ((x i64 1) (d i64 0)) (return (+ x (call-leaf r2 (- n 1) (+ d 1))))))\n(def e ((n i64)) -> i64 (return (call-leaf r2 n 0)))\n")
+      (s35-fail "s5-neg-shadow-letstar" (list alien "--target" "x86-64-none" "--allow-bounded-recursion" "--file" ns2 "--out-obj" (sh/path-join dir "ns2.o")) "shadowed")
+      (write-file ns3 "(def- z () -> (values i64 i64) (return (values 0 0)))\n(def- r3 ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (if (<= n 0) (return 0)) (let-mv ((d i64) (y i64)) (call-leaf z) (return (+ y (call-leaf r3 (- n 1) (+ d 1))))))\n(def e ((n i64)) -> i64 (return (call-leaf r3 n 0)))\n")
+      (s35-fail "s5-neg-shadow-letmv" (list alien "--target" "x86-64-none" "--allow-bounded-recursion" "--file" ns3 "--out-obj" (sh/path-join dir "ns3.o")) "shadowed")
+      (write-file ns4 "(def- ma ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (if (<= n 0) (return 0)) (return (call-leaf mb (- n 1) (+ d 1))))\n(def- mb ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (if (<= n 0) (return 0)) (let ((d i64 0)) (return (call-leaf ma (- n 1) (+ d 1)))))\n(def e ((n i64)) -> i64 (return (call-leaf ma n 0)))\n")
+      (s35-fail "s5-neg-shadow-mutual" (list alien "--target" "x86-64-none" "--allow-bounded-recursion" "--file" ns4 "--out-obj" (sh/path-join dir "ns4.o")) "shadowed")
+      (write-file nnonrec "(def- nr () -> i64 (attrs (max-depth 4)) (return 1))\n(def e () -> i64 (return (call-leaf nr)))\n")
+      (s35-fail "s5-neg-nonrec-max-depth-no-param" (list alien "--target" "x86-64-none" "--allow-bounded-recursion" "--file" nnonrec "--out-obj" (sh/path-join dir "nnr.o")) "trailing (depth i64)"))
+    (s35-suite-br-cfg-mutants irv dir)
+    0))
+
+;; Suite 6 (R2 Hardening): local-buf subslice bulk ops (all 4 cases), Wasm32 let/let*/set! narrowing bounds traps,
+;; signed struct-layout fields across x86-64/qemu-aarch64/Wasm32 + FP/nested field diagnostics, Wasm32 sp-unwind
+;; 300x 0-alloca wraparound + stale-root C-frame tests, local-buf bulk ops at -O1/-O2/-Os, BR positive cases
+;; (6-word, 15-word, d==0 fold), and verifier mutants (RMV x86-64/AArch64 tail, over-aligned unknown SP, indirect call).
+(def- s35-suite-r2-subslice-and-narrow ((alien str) (dir str) (clang str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+  (let* ((sub-src (sh/path-join dir "r2_subslice.aln"))
+         (sub-o (sh/path-join dir "r2_subslice.o"))
+         (sub-h (sh/path-join dir "r2_subslice.h"))
+         (sub-c (sh/path-join dir "r2_subslice.c"))
+         (sub-exe (sh/path-join dir "r2_subslice"))
+         (nar-src (sh/path-join dir "r2_w32_narrow.aln"))
+         (nar-o (sh/path-join dir "r2_w32_narrow.o"))
+         (nar-w (sh/path-join dir "r2_w32_narrow.wasm")))
+    ;; Item 1: all 4 local-buf subslice cases (disjoint memmove, overlapping bwd memmove, disjoint memcpy, overlapping memcpy trap)!
+    (write-file sub-src
+      (bytes-concat (list
+        "(def lb_sub_cases ((mode i64)) -> i64\n"
+        "  (local-buf b 32)\n"
+        "  (let ((i i64 0)) (while (< i 16) (put! b i (+ i 10)) (set! i (+ i 1))))\n"
+        "  (slice-sub s1 b 0 20)\n"
+        "  (slice-sub s2 b 16 16)\n"
+        "  (slice-sub ov b 4 20)\n"
+        "  (if (= mode 1) (progn (slice-memmove! s2 0 s1 0 16) (return (+ (* (at b 16) 100) (at b 31)))))\n"
+        "  (if (= mode 2) (progn (slice-memmove! ov 0 s1 0 16) (return (+ (* (at b 4) 100) (at b 19)))))\n"
+        "  (if (= mode 3) (progn (slice-memcpy! s2 0 s1 0 16) (return (+ (* (at b 16) 100) (at b 31)))))\n"
+        "  (if (= mode 4) (progn (slice-memcpy! ov 0 s1 0 16) (return 0)))\n"
+        "  (return -1))\n")))
+    (s35-ok "r2-i1-subslice-x64-o1" (list alien "--target" "x86-64-none" "-O1" "--trap-mode" "sym:r2_trap" "--file" sub-src "--out-obj" sub-o "--emit-header" sub-h "--verify-ir"))
+    (s35-ok "r2-i1-subslice-x64-o2" (list alien "--target" "x86-64-none" "-O2" "--file" sub-src "--out-obj" (sh/path-join dir "r2_sub_o2.o") "--verify-ir"))
+    (s35-ok "r2-i1-subslice-a64-os" (list alien "--target" "aarch64-none" "-Os" "--file" sub-src "--out-obj" (sh/path-join dir "r2_sub_a64.o") "--verify-ir"))
+    (if (fx> (len clang) 0)
+      (progn
+        (write-file sub-c
+          (cat "#include <stdint.h>\n#include <setjmp.h>\n#include \"" sub-h "\"\n"
+               "static jmp_buf jb; void r2_trap(void){longjmp(jb,1);}\n"
+               "int main(void){\n"
+               "  if(lb_sub_cases(1)!=1025)return 1;\n"
+               "  if(lb_sub_cases(2)!=1025)return 2;\n"
+               "  if(lb_sub_cases(3)!=1025)return 3;\n"
+               "  if(setjmp(jb)==0){lb_sub_cases(4);return 4;}\n"
+               "  return 0;\n}\n"))
+        (s35-ok "r2-i1-subslice-link" (list clang "-std=c11" sub-c sub-o "-o" sub-exe))
+        (s35-ok "r2-i1-subslice-run" (list sub-exe)))
+      (print "[SKIP] r2-i1-subslice-run: clang not found"))
+    ;; Item 2: Wasm32 let, let*, and set! narrowing bounds-fact soundness for usize, isize, and c-ptr!
+    (write-file nar-src
+      (bytes-concat (list
+        "(def t_let_usize ((s (slice u8 mut)) (i i64)) -> i64 (if (>= i (len s)) (return -7)) (let ((x usize i)) (put! s x 99)) (return 0))\n"
+        "(def t_let_isize ((s (slice u8 mut)) (i i64)) -> i64 (if (>= i (len s)) (return -7)) (let ((x isize i)) (put! s x 99)) (return 0))\n"
+        "(def t_let_cptr ((s (slice u8 mut)) (i i64)) -> i64 (if (>= i (len s)) (return -7)) (let ((x c-ptr i)) (put! s x 99)) (return 0))\n"
+        "(def t_lets_usize ((s (slice u8 mut)) (i i64)) -> i64 (if (>= i (len s)) (return -7)) (let* ((x usize i)) (put! s x 99)) (return 0))\n"
+        "(def t_lets_isize ((s (slice u8 mut)) (i i64)) -> i64 (if (>= i (len s)) (return -7)) (let* ((x isize i)) (put! s x 99)) (return 0))\n"
+        "(def t_lets_cptr ((s (slice u8 mut)) (i i64)) -> i64 (if (>= i (len s)) (return -7)) (let* ((x c-ptr i)) (put! s x 99)) (return 0))\n"
+        "(def t_set_usize ((s (slice u8 mut)) (i i64)) -> i64 (if (>= i (len s)) (return -7)) (let ((x usize 0)) (set! x i) (put! s x 99)) (return 0))\n"
+        "(def t_set_isize ((s (slice u8 mut)) (i i64)) -> i64 (if (>= i (len s)) (return -7)) (let ((x isize 0)) (set! x i) (put! s x 99)) (return 0))\n"
+        "(def t_set_cptr ((s (slice u8 mut)) (i i64)) -> i64 (if (>= i (len s)) (return -7)) (let ((x c-ptr 0)) (set! x i) (put! s x 99)) (return 0))\n")))
+    (s35-ok "r2-i2-w32-narrow-compile" (list alien "--target" "wasm32-none" "-O2" "--file" nar-src "--out-obj" nar-o))
+    (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+      (progn
+        (s35-ok "r2-i2-w32-narrow-link" (list wasm-ld "--no-entry" "--export-all" "--allow-undefined" nar-o "-o" nar-w))
+        (s35-ok "r2-i2-w32-narrow-run"
+          (list node "-e"
+            (cat "const fs=require('fs');const b=fs.readFileSync('" nar-w "');"
+                 "WebAssembly.instantiate(b,{}).then(({instance})=>{"
+                 "const e=instance.exports;const bad=-4294967296n+200n;"
+                 "for(const fn of ['t_let_usize','t_let_isize','t_let_cptr','t_lets_usize','t_lets_isize','t_lets_cptr','t_set_usize','t_set_isize','t_set_cptr']){"
+                 "  let tr=false;try{e[fn](0,16n,bad);}catch(x){tr=true;}if(!tr){console.error('MISSED TRAP:',fn);process.exit(1);}"
+                 "  if(e[fn](0,16n,3n)!==0n)process.exit(2);"
+                 "}});"))))
+      (print "[SKIP] r2-i2-w32-narrow-run: wasm-ld or node not found"))
+    0))
+
+;; Item 6 (signed/FP/nested struct-layout across x86-64/qemu-aarch64/Wasm32) + Item 7 (Wasm32 sp-unwind 300x wraparound & engine-trap stale root).
+(def- s35-suite-r2-structs-and-wasm-unwind ((alien str) (dir str) (clang str) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+  (let* ((st-src (sh/path-join dir "r2_sstruct.aln"))
+         (st-x64-o (sh/path-join dir "r2_sstruct_x64.o"))
+         (st-x64-h (sh/path-join dir "r2_sstruct_x64.h"))
+         (st-a64-o (sh/path-join dir "r2_sstruct_a64.o"))
+         (st-a64-h (sh/path-join dir "r2_sstruct_a64.h"))
+         (st-w32-o (sh/path-join dir "r2_sstruct_w32.o"))
+         (st-w32-w (sh/path-join dir "r2_sstruct_w32.wasm")))
+    (write-file st-src
+      (bytes-concat (list
+        "(struct-layout SRec (a i8) (b i16) (c i32) (d isize))\n"
+        "(def srec_rt ((buf (slice u8 mut)) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> i64\n"
+        "  (field-put! SRec a buf 0 v1)\n"
+        "  (field-put! SRec b buf 0 v2)\n"
+        "  (field-put! SRec c buf 0 v3)\n"
+        "  (field-put! SRec d buf 0 v4)\n"
+        "  (return (+ (+ (field-get SRec a buf 0) (field-get SRec b buf 0))\n"
+        "             (+ (field-get SRec c buf 0) (field-get SRec d buf 0)))))\n")))
+    (s35-ok "r2-i6-x64-compile" (list alien "--target" "x86-64-none" "-O1" "--trap-mode" "sym:st_trap" "--file" st-src "--out-obj" st-x64-o "--emit-header" st-x64-h "--verify-ir"))
+    (s35-ok "r2-i6-a64-compile" (list alien "--target" "aarch64-none" "-O1" "--file" st-src "--out-obj" st-a64-o "--emit-header" st-a64-h "--verify-ir"))
+    (s35-ok "r2-i6-w32-compile" (list alien "--target" "wasm32-none" "-O1" "--file" st-src "--out-obj" st-w32-o))
+    (if (fx> (len clang) 0)
+      (let ((c (sh/path-join dir "r2_st.c")) (exe (sh/path-join dir "r2_st")))
+        (write-file c (cat "#include <stdint.h>\n#include <setjmp.h>\n#include \"" st-x64-h "\"\n"
+                           "static jmp_buf jb; void st_trap(void){longjmp(jb,1);}\n"
+                           "int main(void){uint8_t b[32]={0};if(srec_rt(b,32,-1,-2,-3,-5)!=-11)return 1;"
+                           "if(setjmp(jb)==0){srec_rt(b,32,128,0,0,0);return 2;}"
+                           "if(setjmp(jb)==0){srec_rt(b,32,-129,0,0,0);return 3;}return 0;}\n"))
+        (s35-ok "r2-i6-x64-link" (list clang "-std=c11" c st-x64-o "-o" exe))
+        (s35-ok "r2-i6-x64-run" (list exe)))
+      (print "[SKIP] r2-i6-x64-run: clang not found"))
+    (if (and (fx> (len clang) 0) (fx> (len lld) 0) (fx> (len qemu) 0))
+      (let ((ac (sh/path-join dir "r2_st_a64.c")) (ao (sh/path-join dir "r2_st_a64.o")) (ae (sh/path-join dir "r2_st_a64.elf")))
+        (write-file ac (cat "#include <stdint.h>\n#include \"" st-a64-h "\"\n"
+                            "static void exit_group(int code){register long x0 __asm__(\"x0\")=code;register long x8 __asm__(\"x8\")=94;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));for(;;){}}\n"
+                            "void _start(void){uint8_t b[32]={0};exit_group(srec_rt(b,32,-1,-2,-3,-5)==-11?0:1);}\n"))
+        (s35-ok "r2-i6-a64-cc" (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib" "-c" ac "-o" ao))
+        (s35-ok "r2-i6-a64-link" (list lld "-static" "-e" "_start" ao st-a64-o "-o" ae))
+        (s35-ok "r2-i6-a64-qemu" (list qemu ae)))
+      (print "[SKIP] r2-i6-a64-qemu: clang/lld/qemu missing"))
+    (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+      (progn
+        (s35-ok "r2-i6-w32-link" (list wasm-ld "--no-entry" "--export-all" "--allow-undefined" st-w32-o "-o" st-w32-w))
+        (s35-ok "r2-i6-w32-run"
+          (list node "-e"
+            (cat "const fs=require('fs');const b=fs.readFileSync('" st-w32-w "');"
+                 "WebAssembly.instantiate(b,{}).then(({instance})=>{"
+                 "const e=instance.exports;"
+                 "if(e.srec_rt(0,32n,-1n,-2n,-3n,-5n)!==-11n)process.exit(1);"
+                 "let t1=false;try{e.srec_rt(0,32n,128n,0n,0n,0n);}catch(x){t1=true;}if(!t1)process.exit(2);"
+                 "let t2=false;try{e.srec_rt(0,32n,-1n,-2n,-3n,2147483648n);}catch(x){t2=true;}if(!t2)process.exit(3);"
+                 "});"))))
+      (print "[SKIP] r2-i6-w32-run: wasm-ld or node not found"))
+    ;; Item 6 compile-time diagnostics for FP & nested struct fields
+    (let ((nfp (sh/path-join dir "neg_fp_fld.aln"))
+          (nnst (sh/path-join dir "neg_nest_fld.aln")))
+      (write-file nfp "(struct-layout S (x f64))\n(def f ((s (slice u8))) -> i64 (return (field-get S x s 0)))\n")
+      (s35-fail "r2-i6-neg-fp-field-get" (list alien "--target" "x86-64-none" "--allow-fp-simd" "--file" nfp "--out-obj" (sh/path-join dir "nfp.o")) "floating-point field")
+      (write-file nnst "(struct-layout In (a u64) (b u64))\n(struct-layout Out (in In))\n(def f ((s (slice u8))) -> i64 (return (field-get Out in s 0)))\n")
+      (s35-fail "r2-i6-neg-nested-field-get" (list alien "--target" "x86-64-none" "--file" nnst "--out-obj" (sh/path-join dir "nnst.o")) "nested struct field"))
+    ;; Item 7: Wasm32 sp-unwind (a) 300x 0-alloca wraparound trap without exhausting memory, (b) engine trap + lower-SP C frame + caught depth trap!
+    (let ((u7-src (sh/path-join dir "r2_w32_u7.aln"))
+          (u7-o (sh/path-join dir "r2_w32_u7.o"))
+          (u7-c (sh/path-join dir "r2_w32_u7_c.c"))
+          (u7-co (sh/path-join dir "r2_w32_u7_c.o"))
+          (u7-w (sh/path-join dir "r2_w32_u7.wasm")))
+      (write-file u7-src
+        (bytes-concat (list
+          "(def- zero_alloca_wrap ((s (slice u8)) (i i64)) -> i64 (return (load-u64 s i)))\n"
+          "(def- rec_d ((n i64) (d i64)) -> i64 (attrs (max-depth 3)) (local-buf tmp 1024)\n"
+          "  (put! tmp 0 (bit-and n 255)) (if (<= n 0) (return (at tmp 0)))\n"
+          "  (return (+ (at tmp 0) (call-leaf rec_d (- n 1) (+ d 1)))))\n"
+          "(def call_wrap_under_lbuf ((s (slice u8)) (i i64)) -> i64\n"
+          "  (local-buf pad 1024) (put! pad 0 7)\n"
+          "  (return (+ (at pad 0) (call-leaf zero_alloca_wrap s i))))\n"
+          "(def eng_trap_oob ((p (ptr u64))) -> i64 (return (ptr-load-u64 p 1048576)))\n"
+          "(def run_rec_d ((n i64)) -> i64 (return (call-leaf rec_d n 0)))\n")))
+      (s35-ok "r2-i7-w32-compile" (list alien "--target" "wasm32-none" "-O1" "--allow-bounded-recursion" "--max-stack-bytes" "8192" "--file" u7-src "--out-obj" u7-o))
+      (if (and (fx> (len clang) 0) (fx> (len wasm-ld) 0) (fx> (len node) 0))
+        (progn
+          (write-file u7-c
+            (bytes-concat (list
+              "#include <stdint.h>\n"
+              "extern int64_t run_rec_d(int64_t n);\n"
+              "extern int64_t js_call_rec_catch(int64_t n);\n"
+              "__attribute__((export_name(\"c_frame_canary_test\")))\n"
+              "int64_t c_frame_canary_test(void) {\n"
+              "  volatile uint64_t canary[32];\n"
+              "  for (int i = 0; i < 32; i++) canary[i] = 0xCAFE0000ULL + (uint64_t)i;\n"
+              "  int64_t trapped = js_call_rec_catch(10);\n"
+              "  if (trapped != 1) return -1;\n"
+              "  for (int i = 0; i < 32; i++) if (canary[i] != 0xCAFE0000ULL + (uint64_t)i) return -2;\n"
+              "  return 42;\n"
+              "}\n")))
+          (s35-ok "r2-i7-w32-cc" (list clang "--target=wasm32-unknown-unknown" "-O2" "-c" u7-c "-o" u7-co))
+          (s35-ok "r2-i7-w32-link" (list wasm-ld "--no-entry" "--export-all" "--allow-undefined" u7-o u7-co "-o" u7-w))
+          (s35-ok "r2-i7-w32-run"
+            (list node "-e"
+              (cat "const fs=require('fs');const b=fs.readFileSync('" u7-w "');"
+                   "let ex;"
+                   "const imports={env:{js_call_rec_catch:(n)=>{try{ex.run_rec_d(n);return 0n;}catch(e){return 1n;}}}};"
+                   "WebAssembly.instantiate(b,imports).then(({instance})=>{"
+                   "ex=instance.exports;"
+                   "for(let i=0;i<300;i++){let tr=false;try{ex.call_wrap_under_lbuf(0xFFFFFFFE,16n,0n);}catch(e){tr=true;}if(!tr)process.exit(1);}"
+                   "if(ex.run_rec_d(2n)!==3n)process.exit(2);"
+                   "let et=false;try{ex.eng_trap_oob(16);}catch(e){et=true;}if(!et)process.exit(3);"
+                   "if(ex.c_frame_canary_test()!==42n)process.exit(4);"
+                   "});"))))
+        (print "[SKIP] r2-i7-w32-run: clang/wasm-ld/node not found")))
+    0))
+
+;; Items 8, 9, 10, 11, 12: symmetric RMV/tail mutants, over-aligned unknown SP mutant, valid BR positive cases
+;; (6-word, 15-word, d==0 constant fold, helper clobber), local-buf bulk ops at -O1/-O2/-Os, and indirect call/ext-map kills.
+(def- s35-suite-r2-verifier-and-bulk ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((b11-src (sh/path-join dir "r2_i11_bulk.aln"))
+         (b10-src (sh/path-join dir "r2_i10_br_pos.aln")))
+    ;; Item 11: local-buf bulk ops under --verify-ir at ALL THREE levels (-O1, -O2, -Os) on BOTH x86-64 and AArch64!
+    (write-file b11-src
+      (bytes-concat (list
+        "(def lb_ms0 ((x i64)) -> i64 (local-buf bb 40) (slice-memset! bb 0 x 40) (return (at bb 0)))\n"
+        "(def lb_ms4 ((x i64)) -> i64 (local-buf bb 40) (slice-memset! bb 4 x 20) (return (at bb 4)))\n"
+        "(def lb_mc4 ((src (slice u8))) -> i64 (local-buf bb 40) (slice-memcpy! bb 4 src 0 20) (return (at bb 4)))\n"
+        "(def lb_mm4 ((src (slice u8))) -> i64 (local-buf bb 40) (slice-memcpy! bb 0 src 0 32) (slice-memmove! bb 4 bb 0 20) (return (at bb 4)))\n")))
+    (s35-ok "r2-i11-x64-o1" (list alien "--target" "x86-64-none" "-O1" "--file" b11-src "--out-obj" (sh/path-join dir "b11_x1.o") "--verify-ir"))
+    (s35-ok "r2-i11-x64-o2" (list alien "--target" "x86-64-none" "-O2" "--file" b11-src "--out-obj" (sh/path-join dir "b11_x2.o") "--verify-ir"))
+    (s35-ok "r2-i11-x64-os" (list alien "--target" "x86-64-none" "-Os" "--file" b11-src "--out-obj" (sh/path-join dir "b11_xs.o") "--verify-ir"))
+    (s35-ok "r2-i11-a64-o1" (list alien "--target" "aarch64-none" "-O1" "--file" b11-src "--out-obj" (sh/path-join dir "b11_a1.o") "--verify-ir"))
+    (s35-ok "r2-i11-a64-o2" (list alien "--target" "aarch64-none" "-O2" "--file" b11-src "--out-obj" (sh/path-join dir "b11_a2.o") "--verify-ir"))
+    (s35-ok "r2-i11-a64-os" (list alien "--target" "aarch64-none" "-Os" "--file" b11-src "--out-obj" (sh/path-join dir "b11_as.o") "--verify-ir"))
+    ;; Item 10: valid bounded-recursion --verify-ir positive cases (6-word, 15-word, d==0 constant fold, helper clobber)!
+    (write-file b10-src
+      (bytes-concat (list
+        "(def- tiny_hlp ((x i64)) -> i64 (return (+ (* x 3) 1)))\n"
+        "(def- rec6 ((a i64) (b i64) (c i64) (e i64) (f i64) (g i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 6))\n"
+        "  (if (<= a 0) (return (+ (+ b c) (+ (+ e f) g))))\n"
+        "  (let ((h i64 (call-leaf tiny_hlp a)))\n"
+        "    (return (+ h (call-leaf rec6 (- a 1) b c e f g (+ d 1))))))\n"
+        "(def ent6 ((a i64)) -> i64 (return (call-leaf rec6 a 1 2 3 4 5 0)))\n"
+        "(def- rec15 ((a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)\n"
+        "             (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 4))\n"
+        "  (if (<= a1 0) (return (+ a14 a15)))\n"
+        "  (return (+ a2 (call-leaf rec15 (- a1 1) a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 (+ d 1)))))\n"
+        "(def ent15 ((a i64)) -> i64 (return (call-leaf rec15 a 1 2 3 4 5 6 7 8 9 10 11 12 13 14 0)))\n"
+        "(def- rec_d0 ((x i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 6))\n"
+        "  (if (= d 0) (return (+ 1 (call-leaf rec_d0 x (+ d 1)))))\n"
+        "  (if (<= x 0) (return d))\n"
+        "  (return (+ 2 (call-leaf rec_d0 (- x 1) (+ d 1)))))\n"
+        "(def ent_d0 ((x i64)) -> i64 (return (call-leaf rec_d0 x 0)))\n")))
+    (s35-ok "r2-i10-x64-o1" (list alien "--target" "x86-64-none" "-O1" "--allow-bounded-recursion" "--max-stack-bytes" "8192" "--file" b10-src "--out-obj" (sh/path-join dir "b10_x1.o") "--verify-ir"))
+    (s35-ok "r2-i10-x64-o2" (list alien "--target" "x86-64-none" "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "8192" "--file" b10-src "--out-obj" (sh/path-join dir "b10_x2.o") "--verify-ir"))
+    (s35-ok "r2-i10-a64-o1" (list alien "--target" "aarch64-none" "-O1" "--allow-bounded-recursion" "--max-stack-bytes" "8192" "--file" b10-src "--out-obj" (sh/path-join dir "b10_a1.o") "--verify-ir"))
+    (s35-ok "r2-i10-a64-o2" (list alien "--target" "aarch64-none" "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "8192" "--file" b10-src "--out-obj" (sh/path-join dir "b10_a2.o") "--verify-ir"))
+    ;; Item 8 negative mutants: AArch64 f64->i64 tail jump, AArch64 2-f64->1-f64 tail jump, x86-64 raw-mv uninit rdx & xmm1!
+    (let ((m8a (sh/path-join dir "m8_a64_f2i.mir"))
+          (m8b (sh/path-join dir "m8_a64_2f1f.mir"))
+          (m8c (sh/path-join dir "m8_x64_rdx.mir"))
+          (m8d (sh/path-join dir "m8_x64_xmm1.mir"))
+          (m9 (sh/path-join dir "m9_unk_sp.mir"))
+          (m12x (sh/path-join dir "m12_x64_icall.mir"))
+          (m12a (sh/path-join dir "m12_a64_blr.mir")))
+      (write-file m8a
+        (bytes-concat (list
+          "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+          "(\"ret_i\" 0 0 t ((lbl \"ret_i\") (movz 0 1 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"ret_i\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"bad_f\" 0 0 t ((lbl \"bad_f\") (b \"ret_i\")) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"bad_f\") (tier2-v1 (sig (params) (rets f64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+      (s35-fail "r2-i8-neg-a64-f64-tail-i64" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" m8a) "tail jump return-class mismatch")
+      (write-file m8b
+        (bytes-concat (list
+          "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+          "(\"ret_1f\" 0 0 t ((lbl \"ret_1f\") (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"ret_1f\") (tier2-v1 (sig (params f64) (rets f64) legacy) (layout (0 f64 fp d0)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"bad_2f\" 0 0 t ((lbl \"bad_2f\") (b \"ret_1f\")) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"bad_2f\") (tier2-v1 (sig (params f64) (rets f64 f64) (raw-mv)) (layout (0 f64 fp d0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+      (s35-fail "r2-i8-neg-a64-2f64-tail-1f64" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" m8b) "tail jump return-class mismatch")
+      (write-file m8c
+        (bytes-concat (list
+          "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+          "(\"xfn:bad_rdx\" 0 0 t ((0 \"xfn:bad_rdx\") (1 0 7) (21)) nil (ev 1 (air-fn \"bad_rdx\") (tier2-v1 (sig (params i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+      (s35-fail "r2-i8-neg-x64-uninit-rdx" (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" m8c) "uninitialized GPR return")
+      (write-file m8d
+        (bytes-concat (list
+          "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+          "(\"xfn:bad_x1\" 0 0 t ((0 \"xfn:bad_x1\") (21)) nil (ev 1 (air-fn \"bad_x1\") (tier2-v1 (sig (params f64) (rets f64 f64) (raw-mv)) (layout (0 f64 fp xmm0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+      (s35-fail "r2-i8-neg-x64-uninit-xmm1" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" m8d) "uninitialized FP return")
+      ;; Item 9 mutant: over-alignment `(31 4 -32)` followed by genuine unknown SP `(24 4 7)` must FAIL CLOSED!
+      (write-file m9
+        (bytes-concat (list
+          "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+          "(\"xfn:unk_al\" 0 24 t ((0 \"xfn:unk_al\") (18 5) (1 5 4) (31 4 -32) (24 4 7) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"unk_al\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+      (s35-fail "r2-i9-neg-overalign-unk-sp" (list irv "--target" "x86-64-none" "--strict-unpriv" "--max-stack-bytes" "4096" "--air-file" m9) "")
+      ;; Item 12 mutants: opaque indirect call `59` / `blr` inside bounded-recursion SCC!
+      (write-file m12x
+        (bytes-concat (list
+          "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+          "(\"xfn:hlp\" 0 0 t ((0 \"xfn:hlp\") (4 0 1) (21)) nil (ev 1 (air-fn \"hlp\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"xfn:rec\" 0 24 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 8) (10 6 4) (6 \"a\" 99) (11 6 1) (9 \"xfn:rec\") (163 10 10) (15 7 \"xfn:hlp\") (59 7) (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:rec\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+      (s35-fail "r2-i12-neg-x64-icall-in-br" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m12x) "opaque foreign call edge")
+      (write-file m12a
+        (bytes-concat (list
+          "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+          "(\"rec\" 0 16 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cmp-i 1 4) (bcond \"hi\" 99) (blr 0) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"rec\") 1) (10 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+      (s35-fail "r2-i12-neg-a64-blr-in-br" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m12a) ""))
+    0))
+
+;; Tail-recursive helper testing Finding 1 (signed narrow field-get traps) across opts `(-O1 -O2 -Os)`.
+(def- s35-r3-f1-loop ((opts (list str)) (alien str) (dir str) (f1-src str) (clang str) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+  (if (null opts)
+    0
+    (let* ((opt (car opts))
+           (xo (sh/path-join dir (cat "r3_f1_x64" opt ".o")))
+           (xh (sh/path-join dir (cat "r3_f1_x64" opt ".h")))
+           (ao (sh/path-join dir (cat "r3_f1_a64" opt ".o")))
+           (ah (sh/path-join dir (cat "r3_f1_a64" opt ".h")))
+           (wo (sh/path-join dir (cat "r3_f1_w32" opt ".o")))
+           (ww (sh/path-join dir (cat "r3_f1_w32" opt ".wasm"))))
+      (s35-ok (cat "r3-f1-x64" opt) (list alien "--target" "x86-64-none" opt "--trap-mode" "sym:f1_trap" "--file" f1-src "--out-obj" xo "--emit-header" xh "--verify-ir"))
+      (s35-ok (cat "r3-f1-a64" opt) (list alien "--target" "aarch64-none" opt "--trap-mode" "sym:f1_trap" "--file" f1-src "--out-obj" ao "--emit-header" ah "--verify-ir"))
+      (s35-ok (cat "r3-f1-w32" opt) (list alien "--target" "wasm32-none" opt "--file" f1-src "--out-obj" wo))
+      (if (fx> (len clang) 0)
+        (let ((c (sh/path-join dir (cat "r3_f1_x64" opt ".c"))) (exe (sh/path-join dir (cat "r3_f1_x64" opt))))
+          (write-file c (cat "#include <stdint.h>\n#include <setjmp.h>\n#include \"" xh "\"\n"
+                             "static jmp_buf jb; void f1_trap(void){longjmp(jb,1);}\n"
+                             "int main(void){uint8_t s[256]={0}; s[0]=5;\n"
+                             "if(f_idx(s,256)!=0||s[5]!=17)return 1;\n"
+                             "if(g_neg(s,256)!=0)return 2;\n"
+                             "if(h_val(s,256)!=5)return 3;\n"
+                             "s[0]=255;\n"
+                             "if(setjmp(jb)==0){f_idx(s,256);return 4;}\n"
+                             "if(setjmp(jb)==0){g_neg(s,256);return 5;}\n"
+                             "if(setjmp(jb)==0){h_val(s,256);return 6;}\n"
+                             "uint8_t w[256]={0}; w[2]=255; w[3]=255;\n"
+                             "if(setjmp(jb)==0){k_wide(w,256);return 7;}\n"
+                             "return 0;}\n"))
+          (s35-ok (cat "r3-f1-x64-cc" opt) (list clang "-std=c11" c xo "-o" exe))
+          (s35-ok (cat "r3-f1-x64-run" opt) (list exe)))
+        nil)
+      (if (and (fx> (len clang) 0) (fx> (len lld) 0) (fx> (len qemu) 0))
+        (let ((ac (sh/path-join dir (cat "r3_f1_a64" opt ".c")))
+              (aco (sh/path-join dir (cat "r3_f1_a64_c" opt ".o")))
+              (ae (sh/path-join dir (cat "r3_f1_a64" opt ".elf"))))
+          (write-file ac (cat "#include <stdint.h>\n#include \"" ah "\"\n"
+                              "static void exit_group(int code){register long x0 __asm__(\"x0\")=code;register long x8 __asm__(\"x8\")=94;__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));for(;;){}}\n"
+                              "void f1_trap(void){exit_group(0);}\n"
+                              "void _start(void){uint8_t s[256]={0}; s[0]=5; if(f_idx(s,256)!=0||s[5]!=17)exit_group(1); s[0]=255; f_idx(s,256); exit_group(2);}\n"))
+          (s35-ok (cat "r3-f1-a64-cc" opt) (list clang "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib" "-c" ac "-o" aco))
+          (s35-ok (cat "r3-f1-a64-ld" opt) (list lld "-static" "-e" "_start" aco ao "-o" ae))
+          (s35-ok (cat "r3-f1-a64-qemu" opt) (list qemu ae)))
+        nil)
+      (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+        (progn
+          (s35-ok (cat "r3-f1-w32-ld" opt) (list wasm-ld "--no-entry" "--export-all" "--allow-undefined" wo "-o" ww))
+          (s35-ok (cat "r3-f1-w32-run" opt)
+            (list node "-e"
+              (cat "const fs=require('fs');const b=fs.readFileSync('" ww "');"
+                   "WebAssembly.instantiate(b,{}).then(({instance})=>{"
+                   "const e=instance.exports;const m=new Uint8Array(e.memory.buffer);"
+                   "m.fill(0,0,256);m[0]=5;"
+                   "if(e.f_idx(0,256n)!==0n||m[5]!==17)process.exit(1);"
+                   "if(e.g_neg(0,256n)!==0n)process.exit(2);"
+                   "if(e.h_val(0,256n)!==5n)process.exit(3);"
+                   "m[0]=255;"
+                   "for(const fn of ['f_idx','g_neg','h_val']){let tr=false;try{e[fn](0,256n);}catch(x){tr=true;}if(!tr)process.exit(4);}"
+                   "m.fill(0,0,256);m[8]=255;m[9]=255;m[10]=255;m[11]=255;"
+                   "let tw=false;try{e.k_wide(0,256n);}catch(x){tw=true;}if(!tw)process.exit(5);"
+                   "});"))))
+        nil)
+      (s35-r3-f1-loop (cdr opts) alien dir f1-src clang lld qemu wasm-ld node))))
+
+;; Tail-recursive helper testing Finding 5 (Wasm32 single-return isize/i32 call-leaf stackification) across opts.
+(def- s35-r3-f5-loop ((opts (list str)) (alien str) (dir str) (f5-src str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+  (if (null opts)
+    0
+    (let* ((opt (car opts))
+           (wo (sh/path-join dir (cat "r3_f5_w32" opt ".o")))
+           (ww (sh/path-join dir (cat "r3_f5_w32" opt ".wasm"))))
+      (s35-ok (cat "r3-f5-w32" opt) (list alien "--target" "wasm32-none" opt "--file" f5-src "--out-obj" wo))
+      (if (and (fx> (len wasm-ld) 0) (fx> (len node) 0))
+        (progn
+          (s35-ok (cat "r3-f5-w32-ld" opt) (list wasm-ld "--no-entry" "--export-all" "--allow-undefined" wo "-o" ww))
+          (s35-ok (cat "r3-f5-w32-run" opt)
+            (list node "-e"
+              (cat "const fs=require('fs');const b=fs.readFileSync('" ww "');"
+                   "WebAssembly.instantiate(b,{}).then(({instance})=>{"
+                   "const e=instance.exports;"
+                   "if(e.wrap_ret_isize(-5)!==-5)process.exit(1);"
+                   "if(e.wrap_add_isize(-5)!==10n)process.exit(2);"
+                   "if(e.wrap_pair_i32(-3)!==6n)process.exit(3);"
+                   "});"))))
+        nil)
+      (s35-r3-f5-loop (cdr opts) alien dir f5-src wasm-ld node))))
+
+;; Tail-recursive helper testing Finding 6 (local-buf bulk ops --verify-ir matrix) across targets x opts.
+(def- s35-r3-f6-opts-loop ((tgt str) (opts (list str)) (alien str) (dir str) (f6-src str)) -> i64 (!io !exec)
+  (if (null opts)
+    0
+    (let ((opt (car opts)))
+      (s35-ok (cat "r3-f6-matrix-" tgt opt)
+        (list alien "--target" tgt opt "--verify-ir" "--file" f6-src
+              "--out-obj" (sh/path-join dir (cat "r3_f6_" tgt opt ".o"))))
+      (s35-r3-f6-opts-loop tgt (cdr opts) alien dir f6-src))))
+
+;; R3 Findings 1, 5, 7, 8, 10: signed narrow field-get traps across x64/a64/w32 x -O1/-O2/-Os, Wasm32 single-return
+;; isize/i32 call-leaf stackification, ISA let-mv shadowing u32, user param named lb:q, hex --max-stack-bytes, native usize BCE.
+(def- s35-suite-r3-signed-wasm-misc ((alien str) (dir str) (clang str) (lld str) (qemu str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+  (let* ((f1-src (sh/path-join dir "r3_f1_sfield.aln"))
+         (f5-src (sh/path-join dir "r3_f5_w32_isize.aln"))
+         (f7-src (sh/path-join dir "r3_f7_isa_mv.aln"))
+         (f8-src (sh/path-join dir "r3_f8_lbq.aln"))
+         (f10-src (sh/path-join dir "r3_f10_usize_hex.aln")))
+    ;; Finding 1: signed narrow struct-layout field-get (i8/i16/i32/isize) MUST NOT propagate nonneg / unsigned range facts!
+    (write-file f1-src
+      (bytes-concat (list
+        "(struct-layout S (a i8) (b i16) (c i32) (d isize))\n"
+        "(def f_idx ((s (slice u8 mut))) -> i64\n"
+        "  (if (< (len s) 256) (return -7))\n"
+        "  (let ((v i64 (field-get S a s 0))) (put! s v 17))\n"
+        "  (return 0))\n"
+        "(def g_neg ((s (slice u8 mut))) -> i64\n"
+        "  (let ((v i64 (field-get S a s 0))) (if (>= v (len s)) (return -7)) (put! s v 17))\n"
+        "  (return 0))\n"
+        "(def h_val ((s (slice u8 mut))) -> i64\n"
+        "  (if (< (len s) 16) (return -7))\n"
+        "  (put! s 1 (field-get S a s 0))\n"
+        "  (return (at s 1)))\n"
+        "(def k_wide ((s (slice u8 mut))) -> i64\n"
+        "  (if (< (len s) 256) (return -7))\n"
+        "  (let ((v1 i64 (field-get S b s 0)) (v2 i64 (field-get S c s 0)) (v3 i64 (field-get S d s 0)))\n"
+        "    (put! s v1 1) (put! s v2 2) (put! s v3 3))\n"
+        "  (return 0))\n")))
+    (s35-r3-f1-loop (list "-O1" "-O2" "-Os") alien dir f1-src clang lld qemu wasm-ld node)
+    ;; Finding 5: Wasm32 single-return isize call-leaf stackification in (return (call-leaf ...)) and (+ (call-leaf ...) 5)
+    (write-file f5-src
+      (bytes-concat (list
+        "(def- ret_isize ((x isize)) -> isize (return x))\n"
+        "(def- neg_isize ((x isize)) -> isize (return (- 0 x)))\n"
+        "(def- pair_i32 ((x isize)) -> (values i32 isize) (return (values x (+ x 2))))\n"
+        "(def wrap_ret_isize ((x isize)) -> isize (return (call-leaf ret_isize x)))\n"
+        "(def wrap_add_isize ((x isize)) -> i64 (return (+ (call-leaf neg_isize x) 5)))\n"
+        "(def wrap_pair_i32 ((x isize)) -> i64\n"
+        "  (let-mv ((a i32) (b isize)) (call-leaf pair_i32 x) (return (+ (+ a b) 10))))\n")))
+    (s35-r3-f5-loop (list "-O1" "-O2" "-Os") alien dir f5-src wasm-ld node)
+    ;; Finding 7: ISA let-mv shadowing a u32 local MUST clear narrow type so (set! a (shl 1 40)) does not truncate to 0!
+    (write-file f7-src
+      (bytes-concat (list
+        "(def- mk_u32_pair ((x i64)) -> (values u32 i64) (return (values x 0)))\n"
+        "(def f7_shadow ((x i64)) -> i64\n"
+        "  (let-mv ((a u32) (p i64)) (call-leaf mk_u32_pair x)\n"
+        "    (let-mv ((a i64) (b i64) (c i64) (d i64)) (x64-cpuid 0 0)\n"
+        "      (set! a (shl 1 40))\n"
+        "      (return (+ a p)))))\n")))
+    (let ((o7 (sh/path-join dir "r3_f7.o")) (h7 (sh/path-join dir "r3_f7.h")))
+      (s35-ok "r3-f7-x64-compile" (list alien "--target" "x86-64-none" "-O2" "--allow-priv-isa" "--file" f7-src "--out-obj" o7 "--emit-header" h7 "--verify-ir"))
+      (if (fx> (len clang) 0)
+        (let ((c7 (sh/path-join dir "r3_f7.c")) (e7 (sh/path-join dir "r3_f7")))
+          (write-file c7 (cat "#include <stdint.h>\n#include \"" h7 "\"\nint main(void){return f7_shadow(7)==(1LL<<40)?0:1;}\n"))
+          (s35-ok "r3-f7-x64-cc" (list clang "-std=c11" c7 o7 "-o" e7))
+          (s35-ok "r3-f7-x64-run" (list e7)))
+        nil))
+    ;; Finding 8: parameter named `lb:q` MUST NOT be treated as a stack `local-buf` (must keep wrap/overlap checks)!
+    (write-file f8-src
+      (bytes-concat (list
+        "(def f8_lbq ((lb:q (slice u8 mut)) (src (slice u8)) (n i64)) -> i64\n"
+        "  (slice-memcpy! lb:q 0 src 0 n)\n"
+        "  (return (at lb:q 0)))\n")))
+    (let ((o8 (sh/path-join dir "r3_f8.o")))
+      (s35-ok "r3-f8-x64-compile" (list alien "--target" "x86-64-none" "-O2" "--trap-mode" "sym:f8_trap" "--file" f8-src "--out-obj" o8 "--verify-ir"))
+      (if (fx> (len clang) 0)
+        (let ((c8 (sh/path-join dir "r3_f8.c")) (e8 (sh/path-join dir "r3_f8")))
+          (write-file c8 (cat "#include <stdint.h>\n#include <setjmp.h>\n"
+                              "extern int64_t f8_lbq(uint8_t*, int64_t, const uint8_t*, int64_t, int64_t);\n"
+                              "static jmp_buf jb; void f8_trap(void){longjmp(jb,1);}\n"
+                              "int main(void){uint8_t b[16]={1,2,3,4}; uint8_t d[16]={0};\n"
+                              "if(f8_lbq(d,16,b,16,4)!=1)return 1;\n"
+                              "if(setjmp(jb)==0){f8_lbq(b,16,b,16,4);return 2;}\n"
+                              "if(setjmp(jb)==0){f8_lbq((uint8_t*)(uintptr_t)0xFFFFFFFFFFFFFFF8ULL,16,b,16,12);return 3;}\n"
+                              "return 0;}\n"))
+          (s35-ok "r3-f8-x64-cc" (list clang "-std=c11" c8 o8 "-o" e8))
+          (s35-ok "r3-f8-x64-run" (list e8)))
+        nil))
+    ;; Finding 10: hex --max-stack-bytes 0x1000 --verify-ir harmonized + native 64-bit usize loop BCE preservation
+    (write-file f10-src
+      (bytes-concat (list
+        "(def- rec10 ((n i64) (d i64)) -> i64 (attrs (max-depth 4))\n"
+        "  (if (<= n 0) (return 1)) (return (+ 1 (call-leaf rec10 (- n 1) (+ d 1)))))\n"
+        "(def entry10 ((n i64)) -> i64 (return (call-leaf rec10 n 0)))\n"
+        "(def sum_usize ((s (slice u8))) -> i64\n"
+        "  (let ((i usize 0) (acc i64 0))\n"
+        "    (while (< i (len s)) (set! acc (+ acc (at s i))) (set! i (+ i 1)))\n"
+        "    (return acc)))\n")))
+    (s35-ok "r3-f10-hex-x64" (list alien "--target" "x86-64-none" "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "0x1000" "--verify-ir" "--file" f10-src "--out-obj" (sh/path-join dir "r3_f10_x64.o")))
+    (s35-ok "r3-f10-hex-a64" (list alien "--target" "aarch64-none" "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "0x1000" "--verify-ir" "--file" f10-src "--out-obj" (sh/path-join dir "r3_f10_a64.o")))
+    0))
+
+;; R3 Findings 2, 3, 4, 6: verifier negative mutants (A64 mov-rr 31, x64 IPRA mask 4039, x64/A64 stack escape in sm)
+;; and the full 60-config local-buf bulk ops --verify-ir matrix across {x86-64-none, aarch64-none} x {-O1, -O2, -Os}.
+(def- s35-suite-r3-verif-mutants-and-lbuf-matrix ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((m2 (sh/path-join dir "r3_f2_a64_movrr31.mir"))
+         (m3 (sh/path-join dir "r3_f3_x64_ipra_rax.mir"))
+         (m4x (sh/path-join dir "r3_f4_x64_sm_esc.mir"))
+         (m4a (sh/path-join dir "r3_f4_a64_sm_esc.mir"))
+         (m4a2 (sh/path-join dir "r3_f4_a64_sm_esc_sp.mir")))
+    ;; Finding 2 mutant: AArch64 (mov-rr 9 31) reads SP (not xzr!), so (cmp-r 1 9) (bcond "hi" ...) MUST NOT verify as depth <= 0!
+    (write-file m2
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"rec\" 0 16 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 9 31) (cmp-r 1 9) (bcond \"hi\" 99) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"rec\") 1) (10 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r3-f2-neg-a64-movrr31-br" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m2) "not dominated by verified unsigned depth guard")
+    ;; Finding 3 mutant: FP-returning callee clobbering rax must invalidate caller's ubnd on rax (IPRA mask 4039, not 4038)!
+    (write-file m3
+      (bytes-concat (list
+        "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+        "(\"xfn:fp_clob\" 0 0 t ((0 \"xfn:fp_clob\") (4 0 200) (21)) nil (ev 1 (air-fn \"fp_clob\") (tier2-v1 (sig (params f64) (rets f64) legacy) (layout (0 f64 fp xmm0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:caller\" 0 88 t ((0 \"xfn:caller\") (18 5) (1 5 4) (20 0) (12 4 72) (14 10 4 0) (142 10 0 0) (142 10 8 0) (142 10 16 0) (142 10 24 0) (142 10 32 0) (142 10 40 0) (142 10 48 0) (142 10 56 0) (4 0 0) (9 \"xfn:fp_clob\") (40 0 10 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"caller\") (tier2-v1 (sig (params f64) (rets i64) legacy) (layout (0 f64 fp xmm0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r3-f3-neg-x64-ipra-fp-clob-rax" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" m3) "R4 violation: SIB load")
+    ;; Finding 4 mutants: stack address escape via lea/sub-i/mov-rr across call/bl MUST clear sm so stale 'depth+1 fails!
+    (write-file m4x
+      (bytes-concat (list
+        "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+        "(\"xfn:clob\" 0 0 t ((0 \"xfn:clob\") (142 7 0 0) (4 0 0) (21)) nil (ev 1 (air-fn \"clob\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:rec\" 0 56 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 40) (10 6 4) (6 \"a\" 99) (14 8 6 1) (3 5 -32 8) (14 7 5 -32) (9 \"xfn:clob\") (2 6 5 -32) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:rec\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r3-f4-neg-x64-sm-escape" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m4x) "does not pass exact depth + 1")
+    (write-file m4a
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"clob\" 0 16 t ((lbl \"clob\") (str-x 31 0 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"clob\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"rec\" 0 48 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (cmp-i 1 4) (bcond \"hi\" 99) (add-i 9 1 1) (stur-x 9 29 -16) (sub-i 0 29 16) (bl \"clob\") (ldur-x 1 29 -16) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (9 (call \"clob\") 1) (11 (call \"rec\") 1) (14 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r3-f4-neg-a64-sm-escape-subi" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m4a) "does not pass exact depth + 1")
+    (write-file m4a2
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"clob\" 0 16 t ((lbl \"clob\") (str-x 31 0 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"clob\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"rec\" 0 48 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (cmp-i 1 4) (bcond \"hi\" 99) (add-i 9 1 1) (str-x 9 31 0) (mov-rr 0 31) (bl \"clob\") (ldr-x 1 31 0) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (9 (call \"clob\") 1) (11 (call \"rec\") 1) (14 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r3-f4-neg-a64-sm-escape-movrr-sp" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m4a2) "does not pass exact depth + 1")
+    ;; Finding 6 full --verify-ir matrix across {x86-64-none, aarch64-none} x {-O1, -O2, -Os} covering all patterns (a)-(e) + memset
+    (let ((f6-src (sh/path-join dir "r3_f6_lbuf_matrix.aln")))
+      (write-file f6-src
+        (bytes-concat (list
+          "(def f6_a ((src (slice u8)) (n i64)) -> i64\n"
+          "  (local-buf b 64) (let ((off i64 4)) (slice-memcpy! b off src 0 n) (return (at b 4))))\n"
+          "(def f6_b ((n i64)) -> i64 (local-buf b 64) (slice-memmove! b 4 b 8 n) (return (at b 4)))\n"
+          "(def f6_c1 ((n i64)) -> i64 (local-buf b 64) (slice-memmove! b 8 b 4 n) (return (at b 8)))\n"
+          "(def f6_c2 ((x i64)) -> i64\n"
+          "  (local-buf b 64) (slice-sub lo b 2 32) (slice-sub hi b 5 32) (slice-memmove! hi 2 lo 1 x) (return (at b 7)))\n"
+          "(def f6_c3 ((o i64) (n i64)) -> i64 (local-buf L 64) (slice-memmove! L (+ o 3) L 4 n) (return (at L 4)))\n"
+          "(def f6_d ((n i64)) -> i64 (local-buf L 64) (local-buf M 48) (slice-memcpy! L 5 M 0 n) (return (at L 5)))\n"
+          "(def f6_e1 ((src (slice u8)) (n i64)) -> i64\n"
+          "  (local-buf b 64) (let ((off i64 4)) (return (slice-memcmp b off src 0 n))))\n"
+          "(def f6_e2 ((s2 (slice u8)) (n i64)) -> i64\n"
+          "  (local-buf b 64) (slice-sub s1 b 0 40) (return (slice-memcmp s1 4 s2 0 n)))\n"
+          "(def f6_e3 ((S (slice u8))) -> i64 (local-buf L 64) (return (slice-memcmp L 5 S 0 9)))\n"
+          "(def f6_ms ((n i64)) -> i64\n"
+          "  (local-buf b 64) (let ((off i64 5)) (slice-memset! b off 42 n) (return (at b 5))))\n")))
+      (s35-r3-f6-opts-loop "x86-64-none" (list "-O1" "-O2" "-Os") alien dir f6-src)
+      (s35-r3-f6-opts-loop "aarch64-none" (list "-O1" "-O2" "-Os") alien dir f6-src))
+    0))
+
+;; Build `n` independent bounded-recursive SCC pairs (`2*n` functions) for linear O(V + E) scaling verification.
+(def- s35-r4-build-scc-mir ((arch str) (k i64) (n i64) (acc (list str))) -> str
+  (if (fx>= k n)
+    (bytes-concat (cons (if (equal arch "x64")
+                          "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+                          "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n")
+                        (append (reverse acc) (list "))\n"))))
+    (let* ((l1 (str (fx+ 1000 (fx* 2 k))))
+           (l2 (str (fx+ 1001 (fx* 2 k))))
+           (ks (str k))
+           (pair-s
+             (if (equal arch "x64")
+               (bytes-concat (list
+                 "(\"xfn:r" ks "\" 0 24 t ((0 \"xfn:r" ks "\") (18 5) (1 5 4) (20 0) (12 4 8) (10 6 4) (6 \"a\" " l1
+                 ") (11 6 1) (9 \"xfn:r" ks "\") (8 " l2 ") (0 " l1 ") (9 \"rt_prim_oob\") (0 " l2
+                 ") (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"r" ks
+                 "\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+                 "(\"xfn:e" ks "\" 0 24 t ((0 \"xfn:e" ks "\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:r" ks
+                 "\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"e" ks
+                 "\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"))
+               (bytes-concat (list
+                 "(\"r" ks "\" 0 16 t ((lbl \"r" ks "\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cmp-i 1 4) (bcond \"hi\" " l1
+                 ") (add-i 1 1 1) (bl \"r" ks "\") (b " l2 ") (lbl " l1 ") (bl \"rt_prim_oob\") (brk 0) (lbl " l2
+                 ") (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (6 (call \"r" ks
+                 "\") 1) (9 (rt trap) 0))) (air-fn \"r" ks
+                 "\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+                 "(\"e" ks "\" 0 16 t ((lbl \"e" ks "\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"r" ks
+                 "\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"r" ks
+                 "\") 1))) (air-fn \"e" ks
+                 "\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n")))))
+      (s35-r4-build-scc-mir arch (fx+ k 1) n (cons pair-s acc)))))
+
+;; Compile `src` across all `opts` for `tgt` with optional extra flags and `--verify-ir`.
+(def- s35-r4-opts-loop ((tag str) (tgt str) (opts (list str)) (extra (list str)) (alien str) (dir str) (src str)) -> i64 (!io !fs !exec)
+  (if (null opts)
+    0
+    (let* ((opt (car opts))
+           (o (sh/path-join dir (cat tag "_" tgt "_" opt ".o"))))
+      (s35-ok (cat tag "-" tgt opt)
+        (append (list alien "--target" tgt opt) (append extra (list "--verify-ir" "--file" src "--out-obj" o))))
+      (s35-r4-opts-loop tag tgt (cdr opts) extra alien dir src))))
+
+;; Verify Wasm32 `(ptr u8)` return-lane normalization parity across `-O1`, `-O2`, `-Os` (4294967297 -> 1, -1 -> 4294967295).
+(def- s35-r4-w32-ptr-norm-loop ((opts (list str)) (alien str) (dir str) (src str) (wasm-ld str) (node str)) -> i64 (!io !fs !exec)
+  (if (null opts)
+    0
+    (let* ((opt (car opts))
+           (wo (sh/path-join dir (cat "r4_f2_w32" opt ".o")))
+           (ww (sh/path-join dir (cat "r4_f2_w32" opt ".wasm"))))
+      (s35-ok (cat "r4-f2-w32-compile" opt) (list alien "--target" "wasm32-none" opt "--verify-ir" "--file" src "--out-obj" wo))
+      (if (and (stringp wasm-ld) (stringp node))
+        (let ((js (bytes-concat (list
+                    "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('" ww "'));"
+                    "const i=new WebAssembly.Instance(m,{});const e=i.exports;"
+                    "if(e.norm_p(4294967297n)!==1n)throw new Error('bad hi:'+e.norm_p(4294967297n));"
+                    "if(e.norm_p(-1n)!==4294967295n)throw new Error('bad neg:'+e.norm_p(-1n));"))))
+          (s35-ok (cat "r4-f2-w32-link" opt) (list wasm-ld "--no-entry" "--export-all" "--initial-memory=65536" "-o" ww wo))
+          (s35-ok (cat "r4-f2-w32-run" opt) (list node "-e" js)))
+        0)
+      (s35-r4-w32-ptr-norm-loop (cdr opts) alien dir src wasm-ld node))))
+
+;; R4 Surgical Finalizer suite covering ALL 8 R4 findings (reg 31 mutants, Wasm32 -Os ptr norm, typed ptr let-mv,
+;; local-buf 1..9 + dynamic slice-sub 4-op matrix, AArch64 ccmp-i depth guard, 256-SCC O(V+E) scaling, Wasm32 BR --verify-ir).
+(def- s35-suite-r4-all-findings ((alien str) (irv str) (dir str) (wasm-ld any) (node any)) -> i64 (!io !fs !exec)
+  (let* ((opts (list "-O1" "-O2" "-Os"))
+         (m1a (sh/path-join dir "r4_f1_a64_ldur31_cmpr31.mir"))
+         (m1b (sh/path-join dir "r4_f1_a64_movz31_addi31.mir"))
+         (f2-src (sh/path-join dir "r4_f2_ptr_norm.aln"))
+         (f3-pos (sh/path-join dir "r4_f3_ptr_letmv_pos.aln"))
+         (f3-neg1 (sh/path-join dir "r4_f3_ptr_letmv_arith.aln"))
+         (f3-neg2 (sh/path-join dir "r4_f3_ptr_letmv_mut.aln"))
+         (f4-src (sh/path-join dir "r4_f4_lbuf_1_9_sub.aln"))
+         (f5-src (sh/path-join dir "r4_f5_ccmp.aln"))
+         (f5-neg (sh/path-join dir "r4_f5_ccmp_bad_nzcv.mir"))
+         (f6-x64 (sh/path-join dir "r4_f6_scale256_x64.mir"))
+         (f6-a64 (sh/path-join dir "r4_f6_scale256_a64.mir"))
+         (f7-src (sh/path-join dir "r4_f7_w32_br.aln")))
+    ;; Finding 1: AArch64 reg 31 (XZR/SP) forged-MIR negative mutants!
+    (write-file m1a
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"rec\" 0 48 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-x 1 29 -16) (ldur-x 31 29 -16) (movz 9 4 0) (cmp-r 31 9) (bcond \"hi\" 99) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (10 (call \"rec\") 1) (13 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r4-f1-neg-a64-ldur31-cmpr31" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m1a) "not dominated by verified unsigned depth guard")
+    (write-file m1b
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"rec\" 0 16 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 31 0 0) (add-i 9 31 0) (cmp-r 1 9) (bcond \"hi\" 99) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (8 (call \"rec\") 1) (11 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r4-f1-neg-a64-movz31-addi31" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m1b) "not dominated by verified unsigned depth guard")
+    ;; Finding 2: Wasm32 -Os inlining (ptr u8) return-lane normalization parity!
+    (write-file f2-src
+      (bytes-concat (list
+        "(def- mk_p ((x i64)) -> (values (ptr u8) i64) (return (values x 0)))\n"
+        "(def norm_p ((x i64)) -> i64\n"
+        "  (let-mv ((q (ptr u8)) (i i64)) (call-leaf mk_p x)\n"
+        "    (return (+ (ptr-addr q) i))))\n")))
+    (s35-r4-w32-ptr-norm-loop opts alien dir f2-src wasm-ld node)
+    ;; Finding 3: Typed (ptr T) let-mv bindings preserve pointer type (+ positive & negative tests)!
+    (write-file f3-pos
+      (bytes-concat (list
+        "(def- pair ((p (ptr u8))) -> (values (ptr u8) i64) (return (values p 2)))\n"
+        "(def use_pair ((p (ptr u8))) -> i64\n"
+        "  (let-mv ((q (ptr u8)) (i i64)) (call-leaf pair p)\n"
+        "    (return (ptr-load-u8 q i))))\n")))
+    (s35-r4-opts-loop "r4-f3" "x86-64-none" opts nil alien dir f3-pos)
+    (s35-r4-opts-loop "r4-f3" "aarch64-none" opts nil alien dir f3-pos)
+    (s35-r4-opts-loop "r4-f3" "wasm32-none" opts nil alien dir f3-pos)
+    (write-file f3-neg1
+      (bytes-concat (list
+        "(def- pair ((p (ptr u8))) -> (values (ptr u8) i64) (return (values p 2)))\n"
+        "(def bad_arith ((p (ptr u8))) -> i64\n"
+        "  (let-mv ((q (ptr u8)) (i i64)) (call-leaf pair p)\n"
+        "    (return (+ q 1))))\n")))
+    (s35-fail "r4-f3-neg-ptr-arith" (list alien "--target" "x86-64-none" "--file" f3-neg1 "--out-obj" (sh/path-join dir "f3n1.o")) "pointer isn't a scalar")
+    (write-file f3-neg2
+      (bytes-concat (list
+        "(def- pair ((p (ptr u8))) -> (values (ptr u8) i64) (return (values p 2)))\n"
+        "(def bad_mut ((p (ptr u8))) -> i64\n"
+        "  (let-mv ((q (ptr u8 mut)) (i i64)) (call-leaf pair p)\n"
+        "    (return (ptr-load-u8 q i))))\n")))
+    (s35-fail "r4-f3-neg-ptr-ro-to-mut" (list alien "--target" "x86-64-none" "--file" f3-neg2 "--out-obj" (sh/path-join dir "f3n2.o")) "mismatches callee return type")
+    ;; Finding 4: Direct local-buf sizes 1..9 AND dynamic slice-sub (runtime off, runtime len, both) x 4 bulk ops!
+    (write-file f4-src
+      (bytes-concat (list
+        "(def lb1 ((e (slice u8 mut)) (n i64) (x i64)) -> i64 (local-buf b 1) (slice-memset! b 0 x n) (slice-memcpy! e 0 b 0 n) (slice-memmove! b 0 b 0 n) (return (slice-memcmp b 0 e 0 n)))\n"
+        "(def lb2 ((e (slice u8 mut)) (n i64) (x i64)) -> i64 (local-buf b 2) (slice-memset! b 0 x n) (slice-memcpy! e 0 b 0 n) (slice-memmove! b 0 b 0 n) (return (slice-memcmp b 0 e 0 n)))\n"
+        "(def lb3 ((e (slice u8 mut)) (n i64) (x i64)) -> i64 (local-buf b 3) (slice-memset! b 0 x n) (slice-memcpy! e 0 b 0 n) (slice-memmove! b 0 b 0 n) (return (slice-memcmp b 0 e 0 n)))\n"
+        "(def lb4 ((e (slice u8 mut)) (n i64) (x i64)) -> i64 (local-buf b 4) (slice-memset! b 0 x n) (slice-memcpy! e 0 b 0 n) (slice-memmove! b 0 b 0 n) (return (slice-memcmp b 0 e 0 n)))\n"
+        "(def lb5 ((e (slice u8 mut)) (n i64) (x i64)) -> i64 (local-buf b 5) (slice-memset! b 0 x n) (slice-memcpy! e 0 b 0 n) (slice-memmove! b 0 b 0 n) (return (slice-memcmp b 0 e 0 n)))\n"
+        "(def lb6 ((e (slice u8 mut)) (n i64) (x i64)) -> i64 (local-buf b 6) (slice-memset! b 0 x n) (slice-memcpy! e 0 b 0 n) (slice-memmove! b 0 b 0 n) (return (slice-memcmp b 0 e 0 n)))\n"
+        "(def lb7 ((e (slice u8 mut)) (n i64) (x i64)) -> i64 (local-buf b 7) (slice-memset! b 0 x n) (slice-memcpy! e 0 b 0 n) (slice-memmove! b 0 b 0 n) (return (slice-memcmp b 0 e 0 n)))\n"
+        "(def lb8 ((e (slice u8 mut)) (n i64) (x i64)) -> i64 (local-buf b 8) (slice-memset! b 0 x n) (slice-memcpy! e 0 b 0 n) (slice-memmove! b 0 b 0 n) (return (slice-memcmp b 0 e 0 n)))\n"
+        "(def lb9 ((e (slice u8 mut)) (n i64) (x i64)) -> i64 (local-buf b 9) (slice-memset! b 0 x n) (slice-memcpy! e 0 b 0 n) (slice-memmove! b 0 b 0 n) (return (slice-memcmp b 0 e 0 n)))\n"
+        "(def sub_off ((e (slice u8 mut)) (o i64) (n i64) (x i64)) -> i64 (local-buf b 32) (slice-sub s b o 8) (slice-memset! s 0 x n) (slice-memcpy! e 0 s 0 n) (slice-memmove! s 0 s 0 n) (return (slice-memcmp s 0 e 0 n)))\n"
+        "(def sub_len ((e (slice u8 mut)) (l i64) (n i64) (x i64)) -> i64 (local-buf b 32) (slice-sub s b 4 l) (slice-memset! s 0 x n) (slice-memcpy! e 0 s 0 n) (slice-memmove! s 0 s 0 n) (return (slice-memcmp s 0 e 0 n)))\n"
+        "(def sub_both ((e (slice u8 mut)) (o i64) (l i64) (n i64) (x i64)) -> i64 (local-buf b 32) (slice-sub s b o l) (slice-memset! s 0 x n) (slice-memcpy! e 0 s 0 n) (slice-memmove! s 0 s 0 n) (return (slice-memcmp s 0 e 0 n)))\n")))
+    (s35-r4-opts-loop "r4-f4" "x86-64-none" opts nil alien dir f4-src)
+    (s35-r4-opts-loop "r4-f4" "aarch64-none" opts nil alien dir f4-src)
+    (s35-r4-opts-loop "r4-f4" "wasm32-none" opts nil alien dir f4-src)
+    ;; Finding 5: Opus AArch64 fused ccmp-i depth guard (both positive shapes + forged wrong-nzcv negative mutant)!
+    (write-file f5-src
+      (bytes-concat (list
+        "(def- rec_put ((s (slice u8 mut)) (a i64) (d i64)) -> i64 (attrs (max-depth 4))\n"
+        "  (put! s 0 7) (if (<= a 0) (return 0)) (return (+ 1 (call-leaf rec_put s (- a 1) (+ d 1)))))\n"
+        "(def ent_put ((s (slice u8 mut)) (a i64)) -> i64 (return (call-leaf rec_put s a 0)))\n"
+        "(def- rec_at ((s (slice u8)) (a i64) (d i64)) -> i64 (attrs (max-depth 4))\n"
+        "  (let ((v i64 (at s 0))) (if (<= a 0) (return v)) (return (+ v (call-leaf rec_at s (- a 1) (+ d 1))))))\n"
+        "(def ent_at ((s (slice u8)) (a i64)) -> i64 (return (call-leaf rec_at s a 0)))\n")))
+    (s35-r4-opts-loop "r4-f5" "aarch64-none" opts (list "--allow-bounded-recursion" "--max-stack-bytes" "4096") alien dir f5-src)
+    (write-file f5-neg
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"rec\" 0 16 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cmp-i 1 4) (ccmp-i 0 0 0 \"ls\") (bcond \"le\" 99) (add-i 1 1 1) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"rec\") 1) (10 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r4-f5-neg-a64-ccmp-bad-nzcv" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" f5-neg) "not dominated by verified unsigned depth guard")
+    ;; Finding 6: Strictly linear O(V + E) 256-SCC (512-fn) scaling test on BOTH x86-64 and AArch64!
+    (write-file f6-x64 (s35-r4-build-scc-mir "x64" 0 256 nil))
+    (write-file f6-a64 (s35-r4-build-scc-mir "a64" 0 256 nil))
+    (s35-ok "r4-f6-scale256-x64" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--air-file" f6-x64))
+    (s35-ok "r4-f6-scale256-a64" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--max-stack-bytes" "4096" "--air-file" f6-a64))
+    ;; Finding 7: Wasm32 --allow-bounded-recursion --max-stack-bytes 0x1000 --verify-ir across -O1/-O2/-Os!
+    (write-file f7-src
+      (bytes-concat (list
+        "(def- rec_w ((n i64) (d i64)) -> i64 (attrs (max-depth 4))\n"
+        "  (local-buf b 32) (put! b 0 n)\n"
+        "  (let ((v i64 (at b 0))) (if (<= n 0) (return v)) (return (+ v (call-leaf rec_w (- n 1) (+ d 1))))))\n"
+        "(def ent_w ((n i64)) -> i64 (return (call-leaf rec_w n 0)))\n")))
+    (s35-r4-opts-loop "r4-f7" "wasm32-none" opts (list "--allow-bounded-recursion" "--max-stack-bytes" "0x1000") alien dir f7-src)
+    0))
+
+;; Suite R5: All 8 zero-src R5 verifier findings end-to-end across -O1/-O2/-Os (Findings 4, 5, 7, 8).
+(def- s35-suite-r5-verifier-findings ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((opts (list "-O1" "-O2" "-Os"))
+         (br-fl (list "--allow-bounded-recursion" "--max-stack-bytes" "4096"))
+         (f4-src (sh/path-join dir "r5_f4_mv_usize.aln"))
+         (f5-src (sh/path-join dir "r5_f5_loops_brt.aln"))
+         (f7-src (sh/path-join dir "r5_f7_a64_dead.aln"))
+         (f7-mir (sh/path-join dir "r5_f7_a64_dead.mir"))
+         (f7-neg (sh/path-join dir "r5_f7_a64_unk_sp.mir"))
+         (f8-src (sh/path-join dir "r5_f8_lbuf_byte.aln")))
+    ;; Finding 4 (Astra M1): Wasm32 committed-frame bounded-recursive (values i64 i64) and usize returns across -O1/-O2/-Os.
+    (write-file f4-src
+      (bytes-concat (list
+        "(def- rec_mv ((n i64) (d i64)) -> (values i64 i64)\n"
+        "  (attrs (max-depth 4))\n"
+        "  (local-buf tmp 32)\n"
+        "  (put! tmp 0 (bit-and n 255))\n"
+        "  (if (<= n 0) (return (values (at tmp 0) d)))\n"
+        "  (let-mv ((a i64) (b i64)) (call-leaf rec_mv (- n 1) (+ d 1))\n"
+        "    (return (values (+ a (at tmp 0)) (+ b 1)))))\n"
+        "(def- rec_usize ((n i64) (d i64)) -> usize\n"
+        "  (attrs (max-depth 4))\n"
+        "  (local-buf tmp 32)\n"
+        "  (put! tmp 0 (bit-and n 255))\n"
+        "  (if (<= n 0) (return (at tmp 0)))\n"
+        "  (return (+ (at tmp 0) (call-leaf rec_usize (- n 1) (+ d 1)))))\n"
+        "(def ent_mv ((n i64)) -> i64 (let-mv ((a i64) (b i64)) (call-leaf rec_mv n 0) (return (+ a b))))\n"
+        "(def ent_usize ((n i64)) -> usize (return (call-leaf rec_usize n 0)))\n")))
+    (s35-r4-opts-loop "r5-f4" "wasm32-none" opts br-fl alien dir f4-src)
+    ;; Finding 5 (Opus M2): Wasm32 loop local invalidation (hoisted d+1) + br_table dispatcher preservation across -O1/-O2/-Os.
+    (write-file f5-src
+      (bytes-concat (list
+        "(def- rec_while_void ((n i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 4))\n"
+        "  (if (<= n 0) (return 1))\n"
+        "  (let ((i i64 0))\n"
+        "    (while (< i n)\n"
+        "      (call-leaf rec_while_void (- n 1) (+ d 1))\n"
+        "      (set! i (+ i 1)))\n"
+        "    (return i)))\n"
+        "(def- rec_while_acc ((n i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 4))\n"
+        "  (if (<= n 0) (return 1))\n"
+        "  (let ((i i64 0) (acc i64 0))\n"
+        "    (while (< i n)\n"
+        "      (set! acc (+ acc (call-leaf rec_while_acc (- n 1) (+ d 1))))\n"
+        "      (set! i (+ i 1)))\n"
+        "    (return acc)))\n"
+        "(def- rec_plain_loop ((n i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 4))\n"
+        "  (if (<= n 0) (return 1))\n"
+        "  (let ((i i64 0) (s i64 0))\n"
+        "    (while (< i n)\n"
+        "      (set! s (+ s i))\n"
+        "      (set! i (+ i 1)))\n"
+        "    (return (+ s (call-leaf rec_plain_loop (- n 1) (+ d 1))))))\n"
+        "(def ent_wv ((n i64)) -> i64 (return (call-leaf rec_while_void n 0)))\n"
+        "(def ent_wa ((n i64)) -> i64 (return (call-leaf rec_while_acc n 0)))\n"
+        "(def ent_pl ((n i64)) -> i64 (return (call-leaf rec_plain_loop n 0)))\n")))
+    (s35-r4-opts-loop "r5-f5" "wasm32-none" opts br-fl alien dir f5-src)
+    ;; Finding 7 (Opus M3): AArch64 unreachable dead block after unconditional branch passes --max-stack-bytes 4096 --verify-ir.
+    (write-file f7-src
+      (bytes-concat (list
+        "(def dead_after_ret ((x i64)) -> i64\n"
+        "  (if (< x 0) (return (- 0 x)) (return (+ x 1)))\n"
+        "  (return (+ x 99)))\n")))
+    (s35-r4-opts-loop "r5-f7-a64" "aarch64-none" opts (list "--max-stack-bytes" "4096") alien dir f7-src)
+    (write-file f7-mir
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"hlp\" 0 0 t ((lbl \"hlp\") (movz 0 7 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"hlp\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"dead_blk\" 0 32 t ((lbl \"dead_blk\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (b 2) (lbl 1) (sub-i 31 31 16) (bl \"hlp\") (lbl 2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"hlp\") 1))) (air-fn \"dead_blk\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-ok "r5-f7-a64-mir-dead-blk-pass"
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--max-stack-bytes" "4096" "--air-file" f7-mir))
+    (write-file f7-neg
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"unk_sp\" 0 32 t ((lbl \"unk_sp\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 1) (sub-i 31 31 16) (lbl 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"unk_sp\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r5-f7-a64-mir-reachable-unk-sp-fail"
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--max-stack-bytes" "4096" "--air-file" f7-neg) "stack/frame mismatch")
+    ;; Finding 8 (Opus M5): AArch64 + x86-64 local-buf dynamic scalar byte load live across recursive call across -O1/-O2/-Os.
+    (write-file f8-src
+      (bytes-concat (list
+        "(def- r_m5 ((n i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 4))\n"
+        "  (local-buf b 32)\n"
+        "  (let ((i i64 0))\n"
+        "    (while (< i 32) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (<= n 0) (return (at b 0)))\n"
+        "  (let ((x i64 (at b (bit-and n 31))))\n"
+        "    (return (+ x (call-leaf r_m5 (- n 1) (+ d 1))))))\n"
+        "(def ent_m5 ((n i64)) -> i64 (return (call-leaf r_m5 n 0)))\n")))
+    (s35-r4-opts-loop "r5-f8-a64" "aarch64-none" opts br-fl alien dir f8-src)
+    (s35-r4-opts-loop "r5-f8-x64" "x86-64-none" opts br-fl alien dir f8-src)
+    0))
+
+;; Suite R6 (Opus M1): local-buf + loop + register pressure spilling d+1 across recursive calls passes
+;; {x86-64-none, aarch64-none, wasm32-none} x {-O1, -O2, -Os} with --verify-ir, while forged indirect/undeclared
+;; stack-pointer escape mutants (read-only id passthrough and undeclared reg clobber) still fail closed!
+(def- s35-suite-r6-lbuf-spill-and-mutants ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((opts (list "-O1" "-O2" "-Os"))
+         (br-fl (list "--allow-bounded-recursion" "--max-stack-bytes" "8192"))
+         (r6-src (sh/path-join dir "r6_opus_m1_r1_e1.aln"))
+         (m-id (sh/path-join dir "r6_neg_x64_id_passthru.mir"))
+         (m-r8 (sh/path-join dir "r6_neg_x64_r8_clob.mir"))
+         (m-x2 (sh/path-join dir "r6_neg_a64_x2_clob.mir")))
+    (write-file r6-src
+      (bytes-concat (list
+        "(def- r1 ((n i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 4))\n"
+        "  (local-buf b 32)\n"
+        "  (let ((i i64 0) (acc i64 0)\n"
+        "        (v1 i64 (+ n 1)) (v2 i64 (+ n 2)) (v3 i64 (+ n 3)) (v4 i64 (+ n 4)) (v5 i64 (+ n 5)))\n"
+        "    (while (< i 32) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1)))\n"
+        "    (set! acc (at b (bit-and n 31)))\n"
+        "    (if (<= n 0) (return acc))\n"
+        "    (set! i 0)\n"
+        "    (while (< i 2)\n"
+        "      (set! acc (+ acc (call-leaf r1 (- n 1) (+ d 1))))\n"
+        "      (set! v1 (+ v1 1)) (set! v2 (+ v2 2)) (set! v3 (+ v3 3)) (set! v4 (+ v4 4)) (set! v5 (+ v5 5))\n"
+        "      (set! i (+ i 1)))\n"
+        "    (return (+ acc (+ (+ v1 v2) (+ (+ v3 v4) v5))))))\n"
+        "(def e1 ((n i64)) -> i64 (return (call-leaf r1 n 0)))\n"
+        "(def- r1_dead ((n i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 4))\n"
+        "  (local-buf b 32)\n"
+        "  (let ((i i64 0) (acc i64 0)\n"
+        "        (v1 i64 (+ n 1)) (v2 i64 (+ n 2)) (v3 i64 (+ n 3)) (v4 i64 (+ n 4)) (v5 i64 (+ n 5)))\n"
+        "    (put! b 0 (bit-and n 255))\n"
+        "    (if (<= n 0) (return (at b 0)))\n"
+        "    (set! acc (at b 0))\n"
+        "    (while (< i 2)\n"
+        "      (set! acc (+ acc (call-leaf r1_dead (- n 1) (+ d 1))))\n"
+        "      (set! v1 (+ v1 1)) (set! v2 (+ v2 2)) (set! v3 (+ v3 3)) (set! v4 (+ v4 4)) (set! v5 (+ v5 5))\n"
+        "      (set! i (+ i 1)))\n"
+        "    (return (+ acc (+ (+ v1 v2) (+ (+ v3 v4) v5))))))\n"
+        "(def e1_dead ((n i64)) -> i64 (return (call-leaf r1_dead n 0)))\n"
+        "(def- r1_7 ((n i64) (a i64) (b0 i64) (c i64) (e i64) (f i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 4))\n"
+        "  (local-buf b 32)\n"
+        "  (let ((i i64 0) (acc i64 0))\n"
+        "    (while (< i 32) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1)))\n"
+        "    (set! acc (at b (bit-and n 31)))\n"
+        "    (if (<= n 0) (return acc))\n"
+        "    (set! i 0)\n"
+        "    (while (< i 2)\n"
+        "      (set! acc (+ acc (call-leaf r1_7 (- n 1) (+ a i) (+ b0 1) (+ c 2) (+ e 3) (+ f 4) (+ d 1))))\n"
+        "      (set! i (+ i 1)))\n"
+        "    (return (+ acc (+ (+ a b0) (+ (+ c e) f))))))\n"
+        "(def e1_7 ((n i64)) -> i64 (return (call-leaf r1_7 n 1 2 3 4 5 0)))\n")))
+    (s35-r4-opts-loop "r6-m1-x64" "x86-64-none" opts br-fl alien dir r6-src)
+    (s35-r4-opts-loop "r6-m1-a64" "aarch64-none" opts br-fl alien dir r6-src)
+    (s35-r4-opts-loop "r6-m1-w32" "wasm32-none" opts br-fl alien dir r6-src)
+    ;; Negative mutant A (Neon H4): `raw-mv` passthrough returning `&local-buf` in rdx -> caught at Tier-1!
+    ;; Positive control: non-escaping read-only `raw-mv` returning `(0, 0)` passes Tier-1 & Tier-2 even when `rdx` goes to `clob`!
+    (let ((m-id-pos (cat dir "/r6_m1_id_pos.mir")))
+      (write-file m-id
+        (bytes-concat (list
+          "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+          "(\"xfn:id_fn\" 0 0 t ((0 \"xfn:id_fn\") (4 0 0) (1 2 8) (21)) nil (ev 1 (air-fn \"id_fn\") (tier2-v1 (sig (params i64 i64 i64 i64 i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"xfn:clob\" 0 0 t ((0 \"xfn:clob\") (142 7 0 0) (4 0 0) (21)) nil (ev 1 (air-fn \"clob\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"xfn:rec\" 0 56 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 40) (10 6 4) (6 \"a\" 99) (14 9 6 1) (3 5 -32 9) (14 8 5 -32) (4 7 0) (4 6 0) (4 2 0) (4 1 0) (9 \"xfn:id_fn\") (1 7 2) (9 \"xfn:clob\") (2 6 5 -32) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:rec\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+      (s35-fail "r6-m1-neg-x64-id-passthru-escape" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m-id) "passed to escaping param of xfn:id_fn")
+      (write-file m-id-pos
+        (bytes-concat (list
+          "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+          "(\"xfn:id_fn\" 0 0 t ((0 \"xfn:id_fn\") (4 0 0) (4 2 0) (21)) nil (ev 1 (air-fn \"id_fn\") (tier2-v1 (sig (params i64 i64 i64 i64 i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"xfn:clob\" 0 0 t ((0 \"xfn:clob\") (142 7 0 0) (4 0 0) (21)) nil (ev 1 (air-fn \"clob\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"xfn:rec\" 0 56 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 40) (10 6 4) (6 \"a\" 99) (14 9 6 1) (3 5 -32 9) (14 8 5 -32) (4 7 0) (4 6 0) (4 2 0) (4 1 0) (9 \"xfn:id_fn\") (1 7 2) (9 \"xfn:clob\") (2 6 5 -32) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+          "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:rec\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+      (s35-ok "r6-m1-pos-x64-id-passthru-no-clob" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m-id-pos)))
+    ;; Negative mutant B: undeclared-reg r8 read by memory-writing callee!
+    (write-file m-r8
+      (bytes-concat (list
+        "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+        "(\"xfn:clob8\" 0 0 t ((0 \"xfn:clob8\") (142 8 0 0) (4 0 0) (21)) nil (ev 1 (air-fn \"clob8\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:rec\" 0 56 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 40) (10 6 4) (6 \"a\" 99) (14 9 6 1) (3 5 -32 9) (14 8 5 -32) (9 \"xfn:clob8\") (2 6 5 -32) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:rec\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r6-m1-neg-x64-undeclared-r8-escape" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m-r8) "does not pass exact depth + 1")
+    ;; Negative mutant C: AArch64 undeclared-reg x2 read by memory-writing callee!
+    (write-file m-x2
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"clob2\" 0 16 t ((lbl \"clob2\") (str-x 31 2 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"clob2\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"rec\" 0 48 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (cmp-i 1 4) (bcond \"hi\" 99) (add-i 9 1 1) (stur-x 9 29 -16) (sub-i 2 29 16) (bl \"clob2\") (ldur-x 1 29 -16) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (9 (call \"clob2\") 1) (11 (call \"rec\") 1) (14 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r6-m1-neg-a64-undeclared-x2-escape" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m-x2) "does not pass exact depth + 1")
+    0))
+
+;; R7 verifier precision & negative-control suite:
+;; - Opus M1: read-only helper `hp` reading `(slice u8)` called with `local-buf` while `d` is spilled (`no-mem-write` + `out-sp`)
+;; - Astra M2: CFG-aware definite-definition `rd` mask (`r1` + post-recursion indexed `local-buf` reads)
+;; - Astra M3: disjoint `sm` preservation across proven-in-bounds `local-buf` stores + forged clobber negative control
+;; - Opus M2: callee-saved own-frame `local-buf` live across recursive call + x64/a64 pre-overwrite read negative controls
+(def- s35-suite-r7-precision-and-negatives ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((opts (list "-O1" "-O2" "-Os"))
+         (br-fl (list "--allow-bounded-recursion"))
+         (r7-src (sh/path-join dir "r7_prec.aln"))
+         (m-x64-cs (sh/path-join dir "r7_om2_x64_cs_neg.mir"))
+         (m-a64-cs (sh/path-join dir "r7_om2_a64_cs_neg.mir"))
+         (m-m3-clob (sh/path-join dir "r7_m3_x64_clob_neg.mir")))
+    (write-file r7-src
+      (bytes-concat (list
+        ;; Opus M1: read-only helper `hp` + spilled `d` recursion
+        "(def- hp ((s (slice u8)) (i i64) (m i64)) -> i64\n"
+        "  (let ((acc i64 0) (k i64 0))\n"
+        "    (while (< k m) (set! acc (+ acc (at s (bit-and (+ i k) 31)))) (set! k (+ k 1)))\n"
+        "    (return acc)))\n"
+        "(def- r_m1 ((n i64) (a i64) (c i64) (e1 i64) (f i64) (g i64) (h i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 8))\n"
+        "  (local-buf b 32)\n"
+        "  (let ((i i64 0)) (while (< i 32) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (or (<= n 0) (>= d 8)) (return (call-leaf hp b n 4)))\n"
+        "  (let ((x i64 (call-leaf hp b n 4)))\n"
+        "    (return (+ x (+ a (+ c (+ e1 (+ f (+ g (+ h (call-leaf r_m1 (- n 1) a c e1 f g h (+ d 1))))))))))))\n"
+        "(def e_m1 ((n i64)) -> i64 (return (call-leaf r_m1 n 1 2 3 4 5 6 0)))\n"
+        ;; Astra M2: post-recursion loop reading `local-buf b`
+        "(def- r_m2 ((n i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 8))\n"
+        "  (local-buf b 32)\n"
+        "  (let ((i i64 0)) (while (< i 32) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (or (<= n 0) (>= d 8)) (return (at b (bit-and n 31))))\n"
+        "  (let ((acc i64 (call-leaf r_m2 (- n 1) (+ d 1))) (i i64 0))\n"
+        "    (while (< i 32) (set! acc (+ acc (at b (bit-and (+ n i) 31)))) (set! i (+ i 1)))\n"
+        "    (return acc)))\n"
+        "(def e_m2 ((n i64)) -> i64 (return (call-leaf r_m2 n 0)))\n"
+        ;; Astra M3: `(put! b i (bit-and acc 255))` before recursive call + `(at b ...)` after
+        "(def- r_m3 ((n i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 8))\n"
+        "  (local-buf b 32)\n"
+        "  (let ((acc i64 n) (i i64 0))\n"
+        "    (while (< i 32) (put! b i (bit-and acc 255)) (set! acc (+ acc 1)) (set! i (+ i 1)))\n"
+        "    (if (or (<= n 0) (>= d 8)) (return (at b (bit-and n 31))))\n"
+        "    (let ((sub i64 (call-leaf r_m3 (- n 1) (+ d 1))))\n"
+        "      (return (+ sub (at b (bit-and (+ n sub) 31)))))))\n"
+        "(def e_m3 ((n i64)) -> i64 (return (call-leaf r_m3 n 0)))\n"
+        ;; Opus M2: dynamic index `(bit-and a 31)` after recursive call (`rbx`/`x23` live own-frame)
+        "(def- r_om2 ((n i64) (d i64)) -> i64\n"
+        "  (attrs (max-depth 8))\n"
+        "  (local-buf b 32)\n"
+        "  (let ((i i64 0)) (while (< i 32) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (or (<= n 0) (>= d 8)) (return (at b (bit-and n 31))))\n"
+        "  (let ((a i64 (call-leaf r_om2 (- n 1) (+ d 1))))\n"
+        "    (return (+ a (at b (bit-and a 31))))))\n"
+        "(def e_om2 ((n i64)) -> i64 (return (call-leaf r_om2 n 0)))\n")))
+    (s35-r4-opts-loop "r7-prec-x64" "x86-64-none" opts br-fl alien dir r7-src)
+    (s35-r4-opts-loop "r7-prec-a64" "aarch64-none" opts br-fl alien dir r7-src)
+    (s35-r4-opts-loop "r7-prec-w32" "wasm32-none" opts br-fl alien dir r7-src)
+    ;; Negative control (Opus M2 x64): callee reads caller's `rbx` BEFORE overwriting -> rejected!
+    (write-file m-x64-cs
+      (bytes-concat (list
+        "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+        "(\"xfn:leak_rbx\" 0 0 t ((0 \"xfn:leak_rbx\") (1 0 3) (21)) nil (ev 1 (air-fn \"leak_rbx\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:caller\" 0 48 t ((0 \"xfn:caller\") (18 5) (1 5 4) (20 0) (12 4 40) (3 5 -16 3) (14 3 5 -48) (142 3 0 0) (9 \"xfn:leak_rbx\") (2 3 5 -16) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"caller\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r7-om2-neg-x64-cs-read-before-overwrite" (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" m-x64-cs) "frame/stack/TC pointer in callee-saved rbx live across call")
+    ;; Negative control (Opus M2 a64): callee reads caller's `x23` BEFORE overwriting -> rejected!
+    (write-file m-a64-cs
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"leak_x23\" 0 0 t ((lbl \"leak_x23\") (mov-rr 0 23) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"leak_x23\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"caller\" 0 64 t ((lbl \"caller\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stp-off 23 31 29 -2) (sub-i 23 29 48) (stp-off 31 31 23 0) (bl \"leak_x23\") (ldur-x 23 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"leak_x23\") 1))) (air-fn \"caller\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r7-om2-neg-a64-cs-read-before-overwrite" (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" m-a64-cs) "frame/stack/TC pointer in callee-saved x23 live across call")
+    ;; Negative control (Astra M3): forged indexed alloca store `[rbp-64 + 32]` overlapping depth spill `[rbp-32]` -> rejected!
+    (write-file m-m3-clob
+      (bytes-concat (list
+        "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+        "(\"xfn:rec\" 0 80 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 56) (10 6 4) (6 \"a\" 99) (14 9 6 1) (3 5 -32 9) (14 0 5 -64) (4 1 32) (4 2 0) (41 0 1 2) (2 6 5 -32) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:rec\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r7-m3-neg-x64-forged-alloca-clob-depth" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" m-m3-clob) "does not pass exact depth + 1")
+    0))
+
+;; Helper: forge an x86-64 bounded-recursion MIR mutant inserting `clob-ins` between `cmp r1, 16` and `jae` to kill stale `cmp-ub`.
+(def- s35-r8-x64-cmpub-neg ((irv str) (dir str) (tag str) (clob-ins str)) -> bool (!io !fs !exec)
+  (let ((p (sh/path-join dir (cat "r8_i1_" tag ".mir"))))
+    (write-file p
+      (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+           "(\"xfn:rec\" 0 80 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 56) (10 6 4) (6 \"a\" 99) "
+           "(14 9 6 1) (3 5 -32 9) (14 0 5 -64) (4 1 0) (10 1 16) " clob-ins " (6 \"ae\" 99) (4 2 0) "
+           "(41 0 1 2) (2 6 5 -32) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0) (1 4 5) (19 5) (21)) nil "
+           "(ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+           "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:rec\") (1 4 5) (19 5) (21)) nil "
+           "(ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+    (s35-fail (cat "r8-i1-neg-" tag)
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" p)
+      "does not pass exact depth + 1")))
+
+;; Helper: forge an AArch64 bounded-recursion MIR mutant inserting `clob-ins` between `cmp-i 2 16` and `bcond "hs"` to kill stale `cmp-ub`.
+(def- s35-r8-a64-cmpub-neg ((irv str) (dir str) (tag str) (clob-ins str)) -> bool (!io !fs !exec)
+  (let ((p (sh/path-join dir (cat "r8_i1_" tag ".mir"))))
+    (write-file p
+      (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+           "(\"rec\" 0 80 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (cmp-i 1 4) (bcond \"hi\" 99) "
+           "(add-i 9 1 1) (stur-x 9 29 -32) (sub-i 3 29 64) (movz 2 0 0) (movz 4 32 0) (cmp-i 2 16) " clob-ins " (bcond \"hs\" 99) "
+           "(str-rb 31 3 2 0) (ldur-x 1 29 -32) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+           "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (16 (call \"rec\") 1) (19 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+           "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil "
+           "(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+    (s35-fail (cat "r8-i1-neg-" tag)
+      (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-bounded-recursion" "--air-file" p)
+      "does not pass exact depth + 1")))
+
+;; R8 negative controls: Items 1 (stale `cmp-ub` on x64 mov/lea & A64 movz/add-i/mov-rr),
+;; 2 (`sp-rel` on x64 push;pop;[rsp+16] & A64 stp-pre/sub-i12), 3 (FP/XMM laundering in `out-sp-wl`),
+;; and 4 (Tier-1 2nd `raw-mv` return lane `rdx`/`x1` under plain `--strict-unpriv`).
+(def- s35-suite-r8-negatives ((irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((p-x64-pop (sh/path-join dir "r8_i2_x64_pop.mir"))
+         (p-a64-stp (sh/path-join dir "r8_i2_a64_stp_pre.mir"))
+         (p-a64-i12 (sh/path-join dir "r8_i2_a64_sub_i12.mir"))
+         (p-x64-xmm (sh/path-join dir "r8_i3_x64_xmm_launder.mir"))
+         (p-x64-xmm-pos (sh/path-join dir "r8_i3_x64_xmm_clean.mir"))
+         (p-a64-fp (sh/path-join dir "r8_i3_a64_fp_launder.mir"))
+         (p-a64-fp-pos (sh/path-join dir "r8_i3_a64_fp_clean.mir"))
+         (p-x64-rmv (sh/path-join dir "r8_i4_x64_rmv_rdx.mir"))
+         (p-a64-rmv (sh/path-join dir "r8_i4_a64_rmv_x1.mir")))
+    ;; Item 1: stale `cmp-ub` killed on flag-preserving overwrites (x64 mov/lea; A64 movz/add-i/mov-rr)
+    (s35-r8-x64-cmpub-neg irv dir "x64-mov-imm" "(4 1 32)")
+    (s35-r8-x64-cmpub-neg irv dir "x64-lea" "(14 1 1 32)")
+    (s35-r8-a64-cmpub-neg irv dir "a64-movz" "(movz 2 32 0)")
+    (s35-r8-a64-cmpub-neg irv dir "a64-add-i" "(add-i 2 2 32)")
+    (s35-r8-a64-cmpub-neg irv dir "a64-mov-rr" "(mov-rr 2 4)")
+    ;; Item 2: `sp-rel` updated/invalidated across x64 push;pop;[rsp+16], A64 stp-pre;[sp+16], A64 sub-i12;[sp+4080]
+    (write-file p-x64-pop
+      (bytes-concat (list
+        "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+        "(\"xfn:leak_pop\" 0 48 t ((0 \"xfn:leak_pop\") (18 5) (1 5 4) (20 0) (12 4 24) (3 5 -16 3) (4 0 0) (18 0) (19 0) (2 0 4 16) (2 3 5 -16) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"leak_pop\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:caller\" 0 48 t ((0 \"xfn:caller\") (18 5) (1 5 4) (20 0) (12 4 40) (3 5 -16 3) (14 3 5 -48) (142 3 0 0) (9 \"xfn:leak_pop\") (2 3 5 -16) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"caller\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r8-i2-neg-x64-push-pop-rsp16" (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" p-x64-pop) "frame/stack/TC pointer in callee-saved rbx live across call")
+    (write-file p-a64-stp
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"leak_stp\" 0 48 t ((lbl \"leak_stp\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 23 29 -16) (stp-pre 31 31 31 -2) (ldr-x 0 31 16) (ldur-x 23 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"leak_stp\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"caller\" 0 64 t ((lbl \"caller\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stp-off 23 31 29 -2) (sub-i 23 29 48) (stp-off 31 31 23 0) (bl \"leak_stp\") (ldur-x 23 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"leak_stp\") 1))) (air-fn \"caller\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r8-i2-neg-a64-stp-pre-sp16" (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" p-a64-stp) "frame/stack/TC pointer in callee-saved x23 live across call")
+    (write-file p-a64-i12
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"leak_i12\" 0 4112 t ((lbl \"leak_i12\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i12 31 31 1) (stur-x 23 29 -16) (ldr-x 0 31 4080) (ldur-x 23 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"leak_i12\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"caller\" 0 64 t ((lbl \"caller\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stp-off 23 31 29 -2) (sub-i 23 29 48) (stp-off 31 31 23 0) (bl \"leak_i12\") (ldur-x 23 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"leak_i12\") 1))) (air-fn \"caller\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r8-i2-neg-a64-sub-i12-sp4080" (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" p-a64-i12) "frame/stack/TC pointer in callee-saved x23 live across call")
+    ;; Item 3 (R9 L1): FP/XMM laundering negative controls MUST consume transferred `rdx`/`x1` + clean scalar positive controls
+    (write-file p-x64-xmm
+      (bytes-concat (list
+        "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+        "(\"xfn:launder\" 0 0 t ((0 \"xfn:launder\") (79 0 8) (80 2 0) (168 0 0) (4 0 0) (21)) nil (ev 1 (air-fn \"launder\") (tier2-v1 (sig (params i64 i64 i64 i64 i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:clob\" 0 0 t ((0 \"xfn:clob\") (142 7 0 0) (4 0 0) (21)) nil (ev 1 (air-fn \"clob\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:rec\" 0 56 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 40) (10 6 4) (6 \"a\" 99) (14 9 6 1) (3 5 -32 9) (14 8 5 -32) (4 7 0) (4 6 0) (4 2 0) (4 1 0) (9 \"xfn:launder\") (1 7 2) (9 \"xfn:clob\") (2 6 5 -32) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:rec\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r8-i3-neg-x64-xmm-launder" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-bounded-recursion" "--air-file" p-x64-xmm) "passed to escaping param of xfn:launder")
+    (write-file p-x64-xmm-pos
+      (bytes-concat (list
+        "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+        "(\"xfn:clean\" 0 0 t ((0 \"xfn:clean\") (2 2 8 0) (168 0 0) (4 0 0) (21)) nil (ev 1 (air-fn \"clean\") (tier2-v1 (sig (params i64 i64 i64 i64 i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:clob\" 0 0 t ((0 \"xfn:clob\") (142 7 0 0) (4 0 0) (21)) nil (ev 1 (air-fn \"clob\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:rec\" 0 56 t ((0 \"xfn:rec\") (18 5) (1 5 4) (20 0) (12 4 40) (10 6 4) (6 \"a\" 99) (14 9 6 1) (3 5 -32 9) (14 8 5 -32) (4 7 0) (4 6 0) (4 2 0) (4 1 0) (9 \"xfn:clean\") (1 7 2) (9 \"xfn:clob\") (2 6 5 -32) (9 \"xfn:rec\") (8 100) (0 99) (9 \"rt_prim_oob\") (0 100) (4 0 0) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:ent\" 0 24 t ((0 \"xfn:ent\") (18 5) (1 5 4) (20 0) (12 4 8) (163 6 6) (9 \"xfn:rec\") (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-ok "r8-i3-pos-x64-clean-scalar" (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-bounded-recursion" "--air-file" p-x64-xmm-pos))
+    (write-file p-a64-fp
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"launder\" 0 0 t ((lbl \"launder\") (fmov-dx 0 4) (fmov-xd 1 0) (fmov-di 0 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"launder\") (tier2-v1 (sig (params i64 i64 i64 i64 i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"clob\" 0 0 t ((lbl \"clob\") (str-x 31 0 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"clob\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"rec\" 0 48 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (cmp-i 1 4) (bcond \"hi\" 99) (add-i 9 1 1) (stur-x 9 29 -16) (sub-i 4 29 16) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (bl \"launder\") (mov-rr 0 1) (bl \"clob\") (ldur-x 1 29 -16) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (13 (call \"launder\") 1) (15 (call \"clob\") 1) (17 (call \"rec\") 1) (20 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r8-i3-neg-a64-fp-launder" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-bounded-recursion" "--air-file" p-a64-fp) "frame/stack/TC pointer passed in x4 to launder")
+    (write-file p-a64-fp-pos
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"clean\" 0 0 t ((lbl \"clean\") (ldr-x 1 4 0) (fmov-di 0 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"clean\") (tier2-v1 (sig (params i64 i64 i64 i64 i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3) (4 i64 gpr 4)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"clob\" 0 0 t ((lbl \"clob\") (str-x 31 0 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"clob\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"rec\" 0 48 t ((lbl \"rec\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (cmp-i 1 4) (bcond \"hi\" 99) (add-i 9 1 1) (stur-x 9 29 -16) (sub-i 4 29 16) (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (bl \"clean\") (mov-rr 0 1) (bl \"clob\") (ldur-x 1 29 -16) (bl \"rec\") (b 100) (lbl 99) (bl \"rt_prim_oob\") (brk 0) (lbl 100) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (13 (call \"clean\") 1) (15 (call \"clob\") 1) (17 (call \"rec\") 1) (20 (rt trap) 0))) (air-fn \"rec\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"ent\" 0 16 t ((lbl \"ent\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0) (bl \"rec\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"rec\") 1))) (air-fn \"ent\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-ok "r8-i3-pos-a64-clean-scalar" (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd" "--allow-bounded-recursion" "--air-file" p-a64-fp-pos))
+    ;; Item 4: Tier-1 non-escape tracks 2nd `raw-mv` GPR return lane (`rdx` / `x1`) under plain `--strict-unpriv`!
+    (write-file p-x64-rmv
+      (bytes-concat (list
+        "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil (\n"
+        "(\"xfn:id_mv\" 0 0 t ((0 \"xfn:id_mv\") (4 0 0) (1 2 7) (21)) nil (ev 1 (air-fn \"id_mv\") (tier2-v1 (sig (params i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"xfn:dangle\" 0 48 t ((0 \"xfn:dangle\") (18 5) (1 5 4) (20 0) (12 4 32) (14 7 5 -32) (142 7 0 0) (9 \"xfn:id_mv\") (1 0 2) (1 4 5) (19 5) (21)) nil (ev 1 (air-fn \"dangle\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r8-i4-neg-x64-rmv-dangling-rdx" (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" p-x64-rmv) "passed to escaping param of xfn:id_mv")
+    (write-file p-a64-rmv
+      (bytes-concat (list
+        "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil (\n"
+        "(\"id_mv\" 0 0 t ((lbl \"id_mv\") (mov-rr 1 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"id_mv\") (tier2-v1 (sig (params i64) (rets i64 i64) (raw-mv)) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
+        "(\"dangle\" 0 48 t ((lbl \"dangle\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (sub-i 0 29 16) (str-x 31 0 0) (bl \"id_mv\") (mov-rr 0 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (6 (call \"id_mv\") 1))) (air-fn \"dangle\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n))\n")))
+    (s35-fail "r8-i4-neg-a64-rmv-dangling-x1" (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" p-a64-rmv) "frame/stack/TC pointer passed in x0 to id_mv")
+    0))
+
+;; R8 Item 6: 256B x86-64 (`op 141` `movzx`) and 4 KiB / 8 KiB AArch64 (`add-i12`/`sub-i12`) `local-buf` matrix across -O1/-O2/-Os.
+(def- s35-suite-r8-lbuf-sizes ((alien str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((opts (list "-O1" "-O2" "-Os"))
+         (x64-256 (sh/path-join dir "r8_i6_x64_256.aln"))
+         (a64-4k8k (sh/path-join dir "r8_i6_a64_4k_8k.aln")))
+    (write-file x64-256
+      (bytes-concat (list
+        "(def- r_m2_256 ((n i64) (d i64)) -> i64 (attrs (max-depth 8)) (local-buf b 256)\n"
+        "  (let ((i i64 0)) (while (< i 256) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (or (<= n 0) (>= d 8)) (return (at b (bit-and n 255))))\n"
+        "  (let ((acc i64 (call-leaf r_m2_256 (- n 1) (+ d 1))) (i i64 0))\n"
+        "    (while (< i 256) (set! acc (+ acc (at b (bit-and (+ n i) 255)))) (set! i (+ i 1)))\n"
+        "    (return acc)))\n"
+        "(def e_m2_256 ((n i64)) -> i64 (return (call-leaf r_m2_256 n 0)))\n"
+        "(def- r_m3_256 ((n i64) (d i64)) -> i64 (attrs (max-depth 8)) (local-buf b 256)\n"
+        "  (let ((acc i64 n) (i i64 0))\n"
+        "    (while (< i 256) (put! b i (bit-and acc 255)) (set! acc (+ acc 1)) (set! i (+ i 1)))\n"
+        "    (if (or (<= n 0) (>= d 8)) (return (at b (bit-and n 255))))\n"
+        "    (let ((sub i64 (call-leaf r_m3_256 (- n 1) (+ d 1)))) (return (+ sub (at b (bit-and (+ n sub) 255)))))))\n"
+        "(def e_m3_256 ((n i64)) -> i64 (return (call-leaf r_m3_256 n 0)))\n"
+        "(def- r_om2_256 ((n i64) (d i64)) -> i64 (attrs (max-depth 8)) (local-buf b 256)\n"
+        "  (let ((i i64 0)) (while (< i 256) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (or (<= n 0) (>= d 8)) (return (at b (bit-and n 255))))\n"
+        "  (let ((a i64 (call-leaf r_om2_256 (- n 1) (+ d 1)))) (return (+ a (at b (bit-and a 255))))))\n"
+        "(def e_om2_256 ((n i64)) -> i64 (return (call-leaf r_om2_256 n 0)))\n")))
+    (write-file a64-4k8k
+      (bytes-concat (list
+        "(def- r_m2_4k ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (local-buf b 4096)\n"
+        "  (let ((i i64 0)) (while (< i 64) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (or (<= n 0) (>= d 4)) (return (at b (bit-and n 4095))))\n"
+        "  (let ((acc i64 (call-leaf r_m2_4k (- n 1) (+ d 1))) (i i64 0))\n"
+        "    (while (< i 64) (set! acc (+ acc (at b (bit-and (+ n i) 4095)))) (set! i (+ i 1)))\n"
+        "    (return acc)))\n"
+        "(def e_m2_4k ((n i64)) -> i64 (return (call-leaf r_m2_4k n 0)))\n"
+        "(def- r_m3_4k ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (local-buf b 4096)\n"
+        "  (let ((acc i64 n) (i i64 0))\n"
+        "    (while (< i 64) (put! b i (bit-and acc 255)) (set! acc (+ acc 1)) (set! i (+ i 1)))\n"
+        "    (if (or (<= n 0) (>= d 4)) (return (at b (bit-and n 4095))))\n"
+        "    (let ((sub i64 (call-leaf r_m3_4k (- n 1) (+ d 1)))) (return (+ sub (at b (bit-and (+ n sub) 4095)))))))\n"
+        "(def e_m3_4k ((n i64)) -> i64 (return (call-leaf r_m3_4k n 0)))\n"
+        "(def- r_om2_4k ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (local-buf b 4096)\n"
+        "  (let ((i i64 0)) (while (< i 64) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (or (<= n 0) (>= d 4)) (return (at b (bit-and n 4095))))\n"
+        "  (let ((a i64 (call-leaf r_om2_4k (- n 1) (+ d 1)))) (return (+ a (at b (bit-and a 4095))))))\n"
+        "(def e_om2_4k ((n i64)) -> i64 (return (call-leaf r_om2_4k n 0)))\n"
+        "(def- r_m2_8k ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (local-buf b 8192)\n"
+        "  (let ((i i64 0)) (while (< i 64) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (or (<= n 0) (>= d 4)) (return (at b (bit-and n 8191))))\n"
+        "  (let ((acc i64 (call-leaf r_m2_8k (- n 1) (+ d 1))) (i i64 0))\n"
+        "    (while (< i 64) (set! acc (+ acc (at b (bit-and (+ n i) 8191)))) (set! i (+ i 1)))\n"
+        "    (return acc)))\n"
+        "(def e_m2_8k ((n i64)) -> i64 (return (call-leaf r_m2_8k n 0)))\n"
+        "(def- r_m3_8k ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (local-buf b 8192)\n"
+        "  (let ((acc i64 n) (i i64 0))\n"
+        "    (while (< i 64) (put! b i (bit-and acc 255)) (set! acc (+ acc 1)) (set! i (+ i 1)))\n"
+        "    (if (or (<= n 0) (>= d 4)) (return (at b (bit-and n 8191))))\n"
+        "    (let ((sub i64 (call-leaf r_m3_8k (- n 1) (+ d 1)))) (return (+ sub (at b (bit-and (+ n sub) 8191)))))))\n"
+        "(def e_m3_8k ((n i64)) -> i64 (return (call-leaf r_m3_8k n 0)))\n"
+        "(def- r_om2_8k ((n i64) (d i64)) -> i64 (attrs (max-depth 4)) (local-buf b 8192)\n"
+        "  (let ((i i64 0)) (while (< i 64) (put! b i (bit-and (+ n i) 255)) (set! i (+ i 1))))\n"
+        "  (if (or (<= n 0) (>= d 4)) (return (at b (bit-and n 8191))))\n"
+        "  (let ((a i64 (call-leaf r_om2_8k (- n 1) (+ d 1)))) (return (+ a (at b (bit-and a 8191))))))\n"
+        "(def e_om2_8k ((n i64)) -> i64 (return (call-leaf r_om2_8k n 0)))\n")))
+    (s35-r4-opts-loop "r8-i6-x64-256" "x86-64-none" opts (list "--allow-bounded-recursion") alien dir x64-256)
+    (s35-r4-opts-loop "r8-i6-a64-4k8k" "aarch64-none" opts (list "--allow-bounded-recursion" "--max-stack-bytes" "65536") alien dir a64-4k8k)
+    0))
+
+;; R9 Astra H1/M1/L1 direct unit regression suite against live `tools/ir_verify/xa_irv_fs_p3.aln`.
+(def- s35-suite-r9-astra-fixes ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((ev (s35-bin "ALIEN_EVAL_BIN" "build/alien-eval"))
+         (p3-src (read-file "tools/ir_verify/xa_irv_fs_p3.aln"))
+         (drv (sh/path-join dir "r9_astra_unit.aln"))
+         (hdr (bytes-concat (list
+           "(type xai-str-int-map map)\n(type xai-int-int-map map)\n(type xai-amir-st vec)\n(type xai-str-list list)\n"
+           "(def xav-list-len (xs) (len xs))\n(def xav-bit (n) (fxshl 1 n))\n(def xav-lbl-key (k) (str k))\n"
+           "(def xav-i1 (ins) (nth 1 ins))\n(def xav-i2 (ins) (nth 2 ins))\n(def xav-i3 (ins) (nth 3 ins))\n"
+           "(def xav-a64-gpr-val-read-mask (ins)\n"
+           "  (case (car ins) ((mov-rr) (fxshl 1 (nth 2 ins))) ((fmov-dx) (fxshl 1 (nth 2 ins))) ((cbz) (fxshl 1 (nth 1 ins))) (else 0)))\n"
+           "(def xav-a64-gpr-write-mask (ins)\n"
+           "  (case (car ins) ((mov-rr movz fmov-xd ldr-x) (let ((d (nth 1 ins))) (if (fx< d 31) (fxshl 1 d) 0))) (else 0)))\n"
+           "(def xav-a64-fp-src-mask (ins) (if (eq (car ins) 'fmov-xd) (fxshl 1 (nth 2 ins)) 0))\n"
+           "(def xav-a64-fp-dest-mask (ins) (case (car ins) ((fmov-dx fmov-di) (fxshl 1 (nth 1 ins))) (else 0)))\n"
+           "(def xav-amir-rw-masks (ins)\n"
+           "  (case (car ins)\n"
+           "    (79 (values (fxshl 1 (nth 2 ins)) 0 0 (fxshl 1 (nth 1 ins))))\n"
+           "    (80 (values 0 (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins)) 0))\n"
+           "    (168 (values 0 0 0 (fxshl 1 (nth 1 ins))))\n"
+           "    (4 (values 0 (fxshl 1 (nth 1 ins)) 0 0))\n"
+           "    (2 (values (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 1 ins)) 0 0))\n"
+           "    (else (values 0 0 0 0))))\n"
+           "(def xav-amir-mem-info (ins) (if (fx= (car ins) 2) (values 1 (nth 2 ins) (nth 3 ins) 8) (values 0 -1 0 0)))\n")))
+         (body (bytes-concat (list
+           "(def r9-run-all ()\n"
+           "  (let* (\n"
+           "    ;; H1a: x64 no-read-hit conditional overwrite preserves incoming r8 taint & clears sm on subsequent clob\n"
+           "    (xcm (put (put (map) \"xfn:cond_clr\" (vec 257 0 nil 128 65534)) \"xfn:clob\" (vec 1 0 t 128 65535)))\n"
+           "    (xst0 (vec (map) (put (map) -32 'depth+1) nil nil nil (cons 256 nil) (map) (map)))\n"
+           "    (xst1 (xav-fs-p3-x64-br-step '(9 \"xfn:cond_clr\") xst0 -40 xcm))\n"
+           "    (xst2 (xav-fs-p3-x64-br-step '(1 7 8) xst1 -40 xcm))\n"
+           "    (xst3 (xav-fs-p3-x64-br-step '(9 \"xfn:clob\") xst2 -40 xcm))\n"
+           "    (ok-h1a (and (not (fx= (fxand (car (at xst1 5)) 256) 0)) (cdr (at xst3 5)) (fx= (map-len (at xst3 1)) 0)))\n"
+           "    ;; H1b: A64 no-read-hit conditional overwrite preserves incoming x4 taint & clears sm on subsequent clob\n"
+           "    (acm0 (put (put (map) \"cond_clr\" (vec 17 0 nil 1 2147483646)) \"clob\" (vec 1 0 t 1 2147483647)))\n"
+           "    (ast0 (vec (map) (put (map) -16 'depth+1) nil nil nil (cons 16 nil) (map) (map)))\n"
+           "    (ast1 (xav-fs-p3-a64-br-step '(bl \"cond_clr\") ast0 -32 acm0))\n"
+           "    (ast2 (xav-fs-p3-a64-br-step '(mov-rr 0 4) ast1 -32 acm0))\n"
+           "    (ast3 (xav-fs-p3-a64-br-step '(bl \"clob\") ast2 -32 acm0))\n"
+           "    (ok-h1b (and (not (fx= (fxand (car (at ast1 5)) 16) 0)) (cdr (at ast3 5)) (fx= (map-len (at ast3 1)) 0)))\n"
+           "    ;; H1c+H1d: A64 standalone x4 <- sp out-sp propagation across direct call AND tail-summary composition\n"
+           "    (fset (put (put (put (map) \"mk_sp\" t) \"wrap_tail\" t) \"wrap_btail\" t))\n"
+           "    (im-mk (vec '(lbl \"mk_sp\") '(mov-rr 4 31) '(movz 0 0 0) '(ret)))\n"
+           "    (lm-mk (put (map) \"mk_sp\" 0))\n"
+           "    (dc-mk (xav-fs-p3-clob-cfg-wl \"a64\" im-mk 4 lm-mk fset '(0) (put (map) 0 0) 0 0 nil 0 (map) -1 256))\n"
+           "    (os-mk (xav-fs-p3-out-sp-wl \"a64\" im-mk 4 lm-mk fset (map) '(0) (put (map) 0 2147483647) 0 256))\n"
+           "    (gs-mk (xav-fs-p3-sp-wl \"a64\" im-mk 4 lm-mk fset (map) t nil '(0) (put (map) 0 0) 0 256))\n"
+           "    (cm-mk (put acm0 \"mk_sp\" (vec (at dc-mk 0) (at dc-mk 1) (at dc-mk 2) (at dc-mk 3) os-mk gs-mk (at dc-mk 5))))\n"
+           "    (ast-c0 (vec (map) (put (map) -16 'depth+1) nil nil nil (cons 0 nil) (map) (map)))\n"
+           "    (ast-c1 (xav-fs-p3-a64-br-step '(bl \"mk_sp\") ast-c0 -32 cm-mk))\n"
+           "    (ast-c2 (xav-fs-p3-a64-br-step '(mov-rr 0 4) ast-c1 -32 cm-mk))\n"
+           "    (ast-c3 (xav-fs-p3-a64-br-step '(bl \"clob\") ast-c2 -32 cm-mk))\n"
+           "    (ok-h1c (and (fx= (at dc-mk 3) 0) (not (at dc-mk 2)) (not (fx= (fxand os-mk 16) 0))\n"
+           "                 (not (fx= (fxand (car (at ast-c1 5)) 16) 0)) (fx= (map-len (at ast-c3 1)) 0)))\n"
+           "    (im-wt (vec '(lbl \"wrap_tail\") '(movz 4 0 0) '(b \"mk_sp\")))\n"
+           "    (os-wt (xav-fs-p3-out-sp-wl \"a64\" im-wt 3 (put (map) \"wrap_tail\" 0) fset cm-mk '(0) (put (map) 0 2147483647) 0 256))\n"
+           "    (im-wb (vec '(lbl \"wrap_btail\") '(movz 4 0 0) '(cbz 0 \"mk_sp\") '(movz 0 0 0) '(ret)))\n"
+           "    (os-wb (xav-fs-p3-out-sp-wl \"a64\" im-wb 5 (put (map) \"wrap_btail\" 0) fset cm-mk '(0) (put (map) 0 2147483647) 0 256))\n"
+           "    (cm-wt (put cm-mk \"wrap_tail\" (vec 17 0 nil 0 os-wt)))\n"
+           "    (ast-d1 (xav-fs-p3-a64-br-step '(bl \"wrap_tail\") ast-c0 -32 cm-wt))\n"
+           "    (ok-h1d (and (not (fx= (fxand os-wt 16) 0)) (not (fx= (fxand os-wb 16) 0))\n"
+           "                 (not (fx= (fxand (car (at ast-d1 5)) 16) 0))))\n"
+           "    ;; M1: x64 RSP-restore (1 4 5) + sub rsp (12 4 16) + indirect call-r (59 7) + overlapping [rsp+0] load\n"
+           "    (c0 (xav-p3-css-init))\n"
+           "    (c1 (xav-p3-x64-css-step c0 '(1 5 4) 32))\n"
+           "    (c2 (xav-p3-x64-css-step c1 '(12 4 32) 16))\n"
+           "    (c3 (xav-p3-x64-css-put c2 5 -16 8))\n"
+           "    (c4 (xav-p3-x64-css-step c3 '(1 4 5) 16))\n"
+           "    (c5 (xav-p3-x64-css-step c4 '(12 4 16) 16))\n"
+           "    (c6 (xav-p3-x64-css-step c5 '(59 7) 4039))\n"
+           "    (c-lea (xav-p3-x64-css-step c3 '(14 4 5 -32) 16))\n"
+           "    (c-stale (vec (at c6 0) (at c6 1) (put (at c6 2) 4 0) (at c6 3) 1))\n"
+           "    (ok-m1 (and (fx= (at c6 4) 1) (not (has (at c6 2) 4))\n"
+           "                (xav-p3-x64-css-load-p c6 '(2 0 4 0) t 1 4 0 8 (map))\n"
+           "                (xav-p3-x64-css-load-p c-stale '(2 0 4 0) t 1 4 0 8 (map))\n"
+           "                (fx= (at c-lea 4) 1) (not (has (at c-lea 2) 4))))\n"
+           "    ;; L1: direct out-sp-wl verification of FP/XMM laundering vs clean scalar load on x64 & A64\n"
+           "    (xl (xav-fs-p3-out-sp-wl \"x64\" (vec '(0 \"l\") '(79 0 8) '(80 2 0) '(168 0 0) '(4 0 0) '(21)) 6 (map) (map) (map) '(0) (put (map) 0 65535) 0 256))\n"
+           "    (xc (xav-fs-p3-out-sp-wl \"x64\" (vec '(0 \"c\") '(2 2 8 0) '(168 0 0) '(4 0 0) '(21)) 5 (map) (map) (map) '(0) (put (map) 0 65535) 0 256))\n"
+           "    (al (xav-fs-p3-out-sp-wl \"a64\" (vec '(lbl \"l\") '(fmov-dx 0 4) '(fmov-xd 1 0) '(fmov-di 0 0) '(movz 0 0 0) '(ret)) 6 (map) (map) (map) '(0) (put (map) 0 2147483647) 0 256))\n"
+           "    (ac (xav-fs-p3-out-sp-wl \"a64\" (vec '(lbl \"c\") '(ldr-x 1 4 0) '(fmov-di 0 0) '(movz 0 0 0) '(ret)) 5 (map) (map) (map) '(0) (put (map) 0 2147483647) 0 256))\n"
+           "    (ok-l1 (and (not (fx= (fxand xl 4) 0)) (fx= (fxand xc 5) 0)\n"
+           "                (not (fx= (fxand al 2) 0)) (fx= (fxand ac 3) 0))))\n"
+           "    (list ok-h1a ok-h1b ok-h1c ok-h1d ok-m1 ok-l1)))\n"))))
+    (write-file drv (bytes-concat (list hdr p3-src "\n" body)))
+    (let ((out (s35-ok "r9-astra-h1-m1-l1-unit" (list ev "--eval-file" drv "--call" "r9-run-all" "--args" "()"))))
+      (s35-chk "r9-astra-all-6-assertions" (s/contains out "(t t t t t t)")))
+    0))
+
+;; Minimal stub header for direct `xa_irv_fs_p3.aln` unit evaluation in `s35-suite-r10-opus-fixes`.
+(def- s35-r10-unit-hdr () -> str
+  (bytes-concat (list
+    "(type xai-str-int-map map)\n(type xai-int-int-map map)\n(type xai-amir-st vec)\n(type xai-str-list list)\n"
+    "(def xav-list-len (xs) (len xs))\n(def xav-bit (n) (fxshl 1 n))\n(def xav-lbl-key (k) (str k))\n"
+    "(def xav-list-fold (f acc xs) (if (null xs) acc (xav-list-fold f (funcall f acc (car xs)) (cdr xs))))\n"
+    "(def xav-i1 (ins) (nth 1 ins))\n(def xav-i2 (ins) (nth 2 ins))\n(def xav-i3 (ins) (nth 3 ins))\n"
+    "(def xav-a64-gpr-val-read-mask (ins)\n"
+    "  (case (car ins)\n"
+    "    ((mov-rr) (fxshl 1 (nth 2 ins)))\n"
+    "    ((cbz str-x) (fxshl 1 (nth 1 ins)))\n"
+    "    (else 0)))\n"
+    "(def xav-a64-gpr-write-mask (ins)\n"
+    "  (case (car ins) ((mov-rr movz) (let ((d (nth 1 ins))) (if (fx< d 31) (fxshl 1 d) 0))) (else 0)))\n"
+    "(def xav-a64-fp-src-mask (ins) 0)\n(def xav-a64-fp-dest-mask (ins) 0)\n"
+    "(def xav-amir-rw-masks (ins)\n"
+    "  (case (car ins)\n"
+    "    (3 (values (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 3 ins))) 0 0 0))\n"
+    "    (4 (values 0 (fxshl 1 (nth 1 ins)) 0 0))\n"
+    "    (10 (values (fxshl 1 (nth 1 ins)) 0 0 0))\n"
+    "    (else (values 0 0 0 0))))\n"
+    "(def xav-amir-mem-info (ins) (if (fx= (car ins) 3) (values 3 (nth 1 ins) (nth 2 ins) 8) (values 0 -1 0 0)))\n")))
+
+;; R10/R11/R12 Opus & Sol regression suite:
+;; - R10 M1 + R11 Opus M1 + R12: 9-param spilled-depth bounded recursion calling `f64->i64` helper `fh`, `local-buf` helper `lb_h`,
+;;   2-hop wrapper `r3 -> h_2hop -> lb_h -> wr`, plus R12 shapes: (a) `lb_st` (`local-buf` + `wr` + scalar `put!`),
+;;   (b) `lb_fp` (`local-buf` + `wr` + FP convert of return `k`), and (c) 2-hop `r6 -> h_st -> g_st -> wr` with `local-buf` store,
+;;   across `-O1`/`-O2`/`-Os` on x86-64 & AArch64.
+;; - R10 L1/L2 + R11 Sol M1: direct `xav-fs-p3-compute-clob-map` & `xav-fs-p3-br-call-step` unit tests including Sol's mixed AArch64 helper
+;;   (calls writer `wr_a` with `local-buf` AND then stores SP-derived value into its own frame -> sets `sp-st`, `mem-esc = t`, clears `sm`).
+(def- s35-r10-m1-src () -> str
+  (bytes-concat (list
+    "(def- fh ((n i64)) -> i64\n"
+    "  (return (f64->i64 (f64* (i64->f64 n) 1.5))))\n"
+    "(def- wr ((s (slice u8 mut)) (v i64)) -> i64\n"
+    "  (let ((i i64 0) (n i64 (slice-len s)))\n"
+    "    (while (< i n) (put! s i (bit-and (+ v i) 255)) (set! i (+ i 1))))\n"
+    "  (return v))\n"
+    "(def- lb_h ((n i64)) -> i64\n"
+    "  (local-buf b 32)\n"
+    "  (let ((k i64 (call-leaf wr b n)))\n"
+    "    (return (+ k (at b (bit-and n 31))))))\n"
+    "(def- lb_st ((n i64)) -> i64\n"
+    "  (local-buf b 32)\n"
+    "  (let ((k i64 (call-leaf wr b n)))\n"
+    "    (put! b (bit-and n 31) (bit-and k 255))\n"
+    "    (return (+ k (at b (bit-and n 31))))))\n"
+    "(def- lb_fp ((n i64)) -> i64\n"
+    "  (local-buf b 32)\n"
+    "  (let ((k i64 (call-leaf wr b n)))\n"
+    "    (return (+ (f64->i64 (f64* (i64->f64 k) 1.5)) (at b (bit-and n 31))))))\n"
+    "(def- g_st ((n i64)) -> i64\n"
+    "  (local-buf b 32)\n"
+    "  (let ((k i64 (call-leaf wr b n)))\n"
+    "    (put! b (bit-and n 31) (bit-and k 255))\n"
+    "    (return (+ k (at b (bit-and n 31))))))\n"
+    "(def- h_st ((s (slice u8 mut)) (n i64)) -> i64\n"
+    "  (local-buf b2 32)\n"
+    "  (let ((v i64 (call-leaf g_st n)) (i i64 0) (m i64 (slice-len s)))\n"
+    "    (put! b2 (bit-and n 31) (bit-and v 255))\n"
+    "    (while (< i m) (put! s i (bit-and (+ v i) 255)) (set! i (+ i 1)))\n"
+    "    (return (+ (f64->i64 (f64* (i64->f64 v) 1.5)) (at b2 (bit-and n 31))))))\n"
+    "(def- h_2hop ((s (slice u8 mut)) (n i64)) -> i64\n"
+    "  (let ((v i64 (call-leaf lb_h n)) (i i64 0) (m i64 (slice-len s)))\n"
+    "    (while (< i m) (put! s i (bit-and (+ v i) 255)) (set! i (+ i 1)))\n"
+    "    (return (f64->i64 (f64* (i64->f64 v) 1.5)))))\n"
+    "(def- r1 ((s (slice u8 mut)) (n i64) (a i64) (b i64) (c i64) (e1 i64) (f i64) (g i64) (d i64)) -> i64\n"
+    "  (attrs (max-depth 8))\n"
+    "  (if (or (<= n 0) (>= d 8)) (return (+ a (+ b (+ c (+ e1 (+ f g)))))))\n"
+    "  (let ((v i64 (call-leaf fh n)))\n"
+    "    (call-leaf wr s v)\n"
+    "    (return (+ v (call-leaf r1 s (- n 1) a b c e1 f g (+ d 1))))))\n"
+    "(def- r2 ((s (slice u8 mut)) (n i64) (a i64) (b i64) (c i64) (e1 i64) (f i64) (g i64) (d i64)) -> i64\n"
+    "  (attrs (max-depth 8))\n"
+    "  (if (or (<= n 0) (>= d 8)) (return (+ a (+ b (+ c (+ e1 (+ f g)))))))\n"
+    "  (let ((v i64 (call-leaf lb_h n)))\n"
+    "    (call-leaf wr s v)\n"
+    "    (return (+ v (call-leaf r2 s (- n 1) a b c e1 f g (+ d 1))))))\n"
+    "(def- r3 ((s (slice u8 mut)) (n i64) (a i64) (b i64) (c i64) (e1 i64) (f i64) (g i64) (d i64)) -> i64\n"
+    "  (attrs (max-depth 8))\n"
+    "  (if (or (<= n 0) (>= d 8)) (return (+ a (+ b (+ c (+ e1 (+ f g)))))))\n"
+    "  (let ((v i64 (call-leaf h_2hop s n)))\n"
+    "    (call-leaf wr s v)\n"
+    "    (return (+ v (call-leaf r3 s (- n 1) a b c e1 f g (+ d 1))))))\n"
+    "(def- r4 ((s (slice u8 mut)) (n i64) (a i64) (b i64) (c i64) (e1 i64) (f i64) (g i64) (d i64)) -> i64\n"
+    "  (attrs (max-depth 8))\n"
+    "  (if (or (<= n 0) (>= d 8)) (return (+ a (+ b (+ c (+ e1 (+ f g)))))))\n"
+    "  (let ((v i64 (call-leaf lb_st n)))\n"
+    "    (call-leaf wr s v)\n"
+    "    (return (+ v (call-leaf r4 s (- n 1) a b c e1 f g (+ d 1))))))\n"
+    "(def- r5 ((s (slice u8 mut)) (n i64) (a i64) (b i64) (c i64) (e1 i64) (f i64) (g i64) (d i64)) -> i64\n"
+    "  (attrs (max-depth 8))\n"
+    "  (if (or (<= n 0) (>= d 8)) (return (+ a (+ b (+ c (+ e1 (+ f g)))))))\n"
+    "  (let ((v i64 (call-leaf lb_fp n)))\n"
+    "    (call-leaf wr s v)\n"
+    "    (return (+ v (call-leaf r5 s (- n 1) a b c e1 f g (+ d 1))))))\n"
+    "(def- r6 ((s (slice u8 mut)) (n i64) (a i64) (b i64) (c i64) (e1 i64) (f i64) (g i64) (d i64)) -> i64\n"
+    "  (attrs (max-depth 8))\n"
+    "  (if (or (<= n 0) (>= d 8)) (return (+ a (+ b (+ c (+ e1 (+ f g)))))))\n"
+    "  (let ((v i64 (call-leaf h_st s n)))\n"
+    "    (call-leaf wr s v)\n"
+    "    (return (+ v (call-leaf r6 s (- n 1) a b c e1 f g (+ d 1))))))\n"
+    "(def e_h2 ((s (slice u8 mut)) (n i64)) -> i64 (return (call-leaf h_2hop s n)))\n"
+    "(def e_hst ((s (slice u8 mut)) (n i64)) -> i64 (return (call-leaf h_st s n)))\n"
+    "(def e_r1 ((s (slice u8 mut)) (n i64)) -> i64 (return (call-leaf r1 s n 1 2 3 4 5 6 0)))\n"
+    "(def e_r2 ((s (slice u8 mut)) (n i64)) -> i64 (return (call-leaf r2 s n 1 2 3 4 5 6 0)))\n"
+    "(def e_r3 ((s (slice u8 mut)) (n i64)) -> i64 (return (call-leaf r3 s n 1 2 3 4 5 6 0)))\n"
+    "(def e_r4 ((s (slice u8 mut)) (n i64)) -> i64 (return (call-leaf r4 s n 1 2 3 4 5 6 0)))\n"
+    "(def e_r5 ((s (slice u8 mut)) (n i64)) -> i64 (return (call-leaf r5 s n 1 2 3 4 5 6 0)))\n"
+    "(def e_r6 ((s (slice u8 mut)) (n i64)) -> i64 (return (call-leaf r6 s n 1 2 3 4 5 6 0)))\n")))
+
+(def- s35-suite-r10-opus-fixes ((alien str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((opts (list "-O1" "-O2" "-Os"))
+         (m1-src (sh/path-join dir "r10_m1_helpers.aln"))
+         (ev (s35-bin "ALIEN_EVAL_BIN" "build/alien-eval"))
+         (p3-src (read-file "tools/ir_verify/xa_irv_fs_p3.aln"))
+         (drv (sh/path-join dir "r10_opus_unit.aln")))
+    (write-file m1-src (s35-r10-m1-src))
+    (s35-r4-opts-loop "r10-m1-x64" "x86-64-none" opts (list "--allow-bounded-recursion" "--allow-fp-simd") alien dir m1-src)
+    (s35-r4-opts-loop "r10-m1-a64" "aarch64-none" opts (list "--allow-bounded-recursion" "--allow-fp-simd") alien dir m1-src)
+    (let ((body (bytes-concat (list
+            "(def r10-run-all ()\n"
+            "  (let* (\n"
+            "    ;; L1a-x64: conditional overwrite via real xav-fs-p3-compute-clob-map (`must-def != cm`, preserves r8 taint)\n"
+            "    (xf-cc (list (list \"xfn:cond_clr\")))\n"
+            "    (xfs-cc (put (map) \"xfn:cond_clr\" t))\n"
+            "    (xim-cc (put (map) \"xfn:cond_clr\" (vec '(0 \"xfn:cond_clr\") '(10 7 0) '(6 \"e\" 1) '(4 8 0) '(0 1) '(4 0 0) '(21))))\n"
+            "    (xlm-cc (put (map) \"xfn:cond_clr\" (put (put (map) \"xfn:cond_clr\" 0) \"1\" 4)))\n"
+            "    (xcm-cc (xav-fs-p3-compute-clob-map \"x64\" xf-cc xfs-cc (map) (list (list \"xfn:cond_clr\")) xim-cc xlm-cc))\n"
+            "    (xce-cc (get xcm-cc \"xfn:cond_clr\"))\n"
+            "    (xst0 (vec (map) (put (map) -32 'depth+1) nil nil nil (cons 256 nil) (map) (map)))\n"
+            "    (xst1 (xav-fs-p3-x64-br-step '(9 \"xfn:cond_clr\") xst0 -40 xcm-cc))\n"
+            "    (ok-l1a-x64 (and (fx>= (vec-len xce-cc) 7) (fx= (at xce-cc 0) 257) (fx= (at xce-cc 6) 1)\n"
+            "                     (not (fx= (fxand (car (at xst1 5)) 256) 0)) (not (cdr (at xst1 5)))))\n"
+            "    ;; L1a-a64: conditional overwrite via real xav-fs-p3-compute-clob-map (`must-def != cm`, preserves x4 taint)\n"
+            "    (af-cc (list (list \"cond_clr\")))\n"
+            "    (afs-cc (put (map) \"cond_clr\" t))\n"
+            "    (aim-cc (put (map) \"cond_clr\" (vec '(lbl \"cond_clr\") '(cbz 0 1) '(movz 4 0 0) '(lbl 1) '(movz 0 0 0) '(ret))))\n"
+            "    (alm-cc (put (map) \"cond_clr\" (put (put (map) \"cond_clr\" 0) \"1\" 3)))\n"
+            "    (acm-cc (xav-fs-p3-compute-clob-map \"a64\" af-cc afs-cc (map) (list (list \"cond_clr\")) aim-cc alm-cc))\n"
+            "    (ace-cc (get acm-cc \"cond_clr\"))\n"
+            "    (ast0 (vec (map) (put (map) -16 'depth+1) nil nil nil (cons 16 nil) (map) (map)))\n"
+            "    (ast1 (xav-fs-p3-a64-br-step '(bl \"cond_clr\") ast0 -32 acm-cc))\n"
+            "    (ok-l1a-a64 (and (fx>= (vec-len ace-cc) 7) (fx= (at ace-cc 0) 17) (fx= (at ace-cc 6) 1)\n"
+            "                     (not (fx= (fxand (car (at ast1 5)) 16) 0)) (not (cdr (at ast1 5)))))\n"
+            "    ;; L1b: 2-function cyclic callee (`xav-fs-p3-scc-gen-fix` propagates `gen-sp` x4 across cyc_b -> cyc_a)\n"
+            "    (af-cy (list (list \"cyc_a\") (list \"cyc_b\")))\n"
+            "    (afs-cy (put (put (map) \"cyc_a\" t) \"cyc_b\" t))\n"
+            "    (aed-cy (put (put (map) \"cyc_a\" (list \"cyc_b\")) \"cyc_b\" (list \"cyc_a\")))\n"
+            "    (aim-cy (put (put (map) \"cyc_a\" (vec '(lbl \"cyc_a\") '(cbz 0 1) '(bl \"cyc_b\") '(lbl 1) '(movz 0 0 0) '(ret)))\n"
+            "                 \"cyc_b\" (vec '(lbl \"cyc_b\") '(mov-rr 4 31) '(cbz 0 1) '(bl \"cyc_a\") '(lbl 1) '(movz 0 0 0) '(ret))))\n"
+            "    (alm-cy (put (put (map) \"cyc_a\" (put (put (map) \"cyc_a\" 0) \"1\" 3))\n"
+            "                 \"cyc_b\" (put (put (map) \"cyc_b\" 0) \"1\" 4)))\n"
+            "    (acm-cy (xav-fs-p3-compute-clob-map \"a64\" af-cy afs-cy aed-cy (list (list \"cyc_a\" \"cyc_b\")) aim-cy alm-cy))\n"
+            "    (ast-c0 (vec (map) (put (map) -16 'depth+1) nil nil nil (cons 0 nil) (map) (map)))\n"
+            "    (ast-ca (xav-fs-p3-a64-br-step '(bl \"cyc_a\") ast-c0 -32 acm-cy))\n"
+            "    (ok-l1b (and (not (fx= (fxand (at (get acm-cy \"cyc_b\") 5) 16) 0))\n"
+            "                 (not (fx= (fxand (at (get acm-cy \"cyc_a\") 5) 16) 0))\n"
+            "                 (not (fx= (fxand (car (at ast-ca 5)) 16) 0))))\n"
+            "    ;; L1c+L2-a64: callee storing sp to memory (`st-val-tainted-p`) zeroes all GPRs; `sp-st` propagates via caller & cycle and sets `mem-esc = t`\n"
+            "    (af-st (list (list \"st_sp\") (list \"wrap_st\") (list \"cs1\") (list \"cs2\")))\n"
+            "    (afs-st (put (put (put (put (map) \"st_sp\" t) \"wrap_st\" t) \"cs1\" t) \"cs2\" t))\n"
+            "    (aed-st (put (put (put (map) \"wrap_st\" (list \"st_sp\")) \"cs1\" (list \"cs2\")) \"cs2\" (list \"cs1\")))\n"
+            "    (aim-st (put (put (put (put (map)\n"
+            "                 \"st_sp\" (vec '(lbl \"st_sp\") '(mov-rr 4 31) '(str-x 4 0 0) '(movz 4 0 0) '(movz 0 0 0) '(ret)))\n"
+            "                 \"wrap_st\" (vec '(lbl \"wrap_st\") '(bl \"st_sp\") '(movz 0 0 0) '(ret)))\n"
+            "                 \"cs1\" (vec '(lbl \"cs1\") '(cbz 0 1) '(bl \"cs2\") '(lbl 1) '(movz 0 0 0) '(ret)))\n"
+            "                 \"cs2\" (vec '(lbl \"cs2\") '(mov-rr 4 31) '(str-x 4 0 0) '(cbz 0 1) '(bl \"cs1\") '(lbl 1) '(movz 4 0 0) '(movz 0 0 0) '(ret))))\n"
+            "    (alm-st (put (put (put (put (map)\n"
+            "                 \"st_sp\" (put (map) \"st_sp\" 0))\n"
+            "                 \"wrap_st\" (put (map) \"wrap_st\" 0))\n"
+            "                 \"cs1\" (put (put (map) \"cs1\" 0) \"1\" 3))\n"
+            "                 \"cs2\" (put (put (map) \"cs2\" 0) \"1\" 5)))\n"
+            "    (acm-st (xav-fs-p3-compute-clob-map \"a64\" af-st afs-st aed-st (list (list \"st_sp\") (list \"wrap_st\") (list \"cs1\" \"cs2\")) aim-st alm-st))\n"
+            "    (ast-s1 (xav-fs-p3-a64-br-step '(bl \"st_sp\") ast-c0 -32 acm-st))\n"
+            "    (ast-sw (xav-fs-p3-a64-br-step '(bl \"wrap_st\") ast-c0 -32 acm-st))\n"
+            "    (ast-sc (xav-fs-p3-a64-br-step '(bl \"cs1\") ast-c0 -32 acm-st))\n"
+            "    (ok-l1c-l2-a64 (and (not (fx= (fxand (at (get acm-st \"st_sp\") 5) 4294967296) 0))\n"
+            "                        (not (fx= (fxand (at (get acm-st \"wrap_st\") 5) 4294967296) 0))\n"
+            "                        (not (fx= (fxand (at (get acm-st \"cs1\") 5) 4294967296) 0))\n"
+            "                        (cdr (at ast-s1 5)) (fx= (map-len (at ast-s1 1)) 0)\n"
+            "                        (cdr (at ast-sw 5)) (fx= (map-len (at ast-sw 1)) 0)\n"
+            "                        (cdr (at ast-sc 5)) (fx= (map-len (at ast-sc 1)) 0)))\n"
+            "    ;; L1c+L2-x64: callee storing rsp to [rdi+0] and zeroing ONLY rax (`cm = 1`) still sets `mem-esc = t` & clears `sm`\n"
+            "    (xf-st (list (list \"xfn:st_sp\")))\n"
+            "    (xfs-st (put (map) \"xfn:st_sp\" t))\n"
+            "    (xim-st (put (map) \"xfn:st_sp\" (vec '(0 \"xfn:st_sp\") '(3 7 0 4) '(4 0 0) '(21))))\n"
+            "    (xlm-st (put (map) \"xfn:st_sp\" (put (map) \"xfn:st_sp\" 0)))\n"
+            "    (xcm-st (xav-fs-p3-compute-clob-map \"x64\" xf-st xfs-st (map) (list (list \"xfn:st_sp\")) xim-st xlm-st))\n"
+            "    (xst-c0 (vec (map) (put (map) -32 'depth+1) nil nil nil (cons 0 nil) (map) (map)))\n"
+            "    (xst-s1 (xav-fs-p3-x64-br-step '(9 \"xfn:st_sp\") xst-c0 -40 xcm-st))\n"
+            "    (ok-l1c-l2-x64 (and (fx= (at (get xcm-st \"xfn:st_sp\") 0) 1)\n"
+            "                        (not (fx= (fxand (at (get xcm-st \"xfn:st_sp\") 5) 4294967296) 0))\n"
+            "                        (cdr (at xst-s1 5)) (fx= (map-len (at xst-s1 1)) 0)))\n"
+            "    ;; R11 Sol M1 + Opus M1: mixed helper calling writer with local-buf THEN storing SP to frame sets `sp-st` & `mem-esc=t`,\n"
+            "    ;; while clean `clean_h -> wr_a` and 2-hop `wrap_h -> clean_h` storing return `x0` keep `sp-st` clear and preserve `sm`\n"
+            "    (af-mx (list (list \"wr_a\") (list \"mixed_h\") (list \"clean_h\") (list \"wrap_h\")))\n"
+            "    (afs-mx (put (put (put (put (map) \"wr_a\" t) \"mixed_h\" t) \"clean_h\" t) \"wrap_h\" t))\n"
+            "    (aed-mx (put (put (put (map) \"mixed_h\" (list \"wr_a\")) \"clean_h\" (list \"wr_a\")) \"wrap_h\" (list \"clean_h\")))\n"
+            "    (aim-mx (put (put (put (put (map)\n"
+            "                 \"wr_a\" (vec '(lbl \"wr_a\") '(str-x 1 0 0) '(movz 0 0 0) '(ret)))\n"
+            "                 \"mixed_h\" (vec '(lbl \"mixed_h\") '(mov-rr 0 31) '(bl \"wr_a\") '(mov-rr 4 31) '(str-x 4 31 0) '(movz 0 0 0) '(ret)))\n"
+            "                 \"clean_h\" (vec '(lbl \"clean_h\") '(mov-rr 0 31) '(bl \"wr_a\") '(movz 0 0 0) '(ret)))\n"
+            "                 \"wrap_h\" (vec '(lbl \"wrap_h\") '(bl \"clean_h\") '(str-x 0 1 0) '(ret))))\n"
+            "    (alm-mx (put (put (put (put (map) \"wr_a\" (put (map) \"wr_a\" 0)) \"mixed_h\" (put (map) \"mixed_h\" 0))\n"
+            "                 \"clean_h\" (put (map) \"clean_h\" 0)) \"wrap_h\" (put (map) \"wrap_h\" 0)))\n"
+            "    (acm-mx (xav-fs-p3-compute-clob-map \"a64\" af-mx afs-mx aed-mx\n"
+            "              (list (list \"wr_a\") (list \"mixed_h\") (list \"clean_h\") (list \"wrap_h\")) aim-mx alm-mx))\n"
+            "    (ast-mx (xav-fs-p3-br-call-step \"a64\" \"mixed_h\" ast-c0 acm-mx))\n"
+            "    (ast-wh (xav-fs-p3-br-call-step \"a64\" \"wrap_h\" ast-c0 acm-mx))\n"
+            "    (ok-r11-sol-opus (and (at (get acm-mx \"wr_a\") 2) (not (fx= (fxand (at (get acm-mx \"wr_a\") 3) 1) 0))\n"
+            "                          (fx= (fxand (at (get acm-mx \"wr_a\") 5) 4294967296) 0)\n"
+            "                          (not (fx= (fxand (at (get acm-mx \"mixed_h\") 5) 4294967296) 0))\n"
+            "                          (cdr (at ast-mx 5)) (fx= (map-len (at ast-mx 1)) 0)\n"
+            "                          (fx= (fxand (at (get acm-mx \"clean_h\") 5) 4294967296) 0)\n"
+            "                          (fx= (fxand (at (get acm-mx \"wrap_h\") 5) 4294967296) 0)\n"
+            "                          (not (cdr (at ast-wh 5))) (fx= (map-len (at ast-wh 1)) 1))))\n"
+            "    (list ok-l1a-x64 ok-l1a-a64 ok-l1b ok-l1c-l2-a64 ok-l1c-l2-x64 ok-r11-sol-opus)))\n"))))
+      (write-file drv (bytes-concat (list (s35-r10-unit-hdr) p3-src "\n" body)))
+      (let ((out (s35-ok "r10-opus-l1-l2-unit" (list ev "--eval-file" drv "--call" "r10-run-all" "--args" "()"))))
+        (s35-chk "r10-opus-all-6-assertions" (s/contains out "(t t t t t t)"))))
+    0))
+
+;; Run all Typed Alien-S ergonomics, `-Os` code-size, and R2/R3/R4/R5/R6/R7/R8/R9/R10 hardening verification suites inside an isolated temp directory.
+(def main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (s35-bin "ALIEN_BIN" "build/alien"))
+         (irv (s35-bin "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
+         (clang (s35-which "clang"))
+         (clangxx (s35-which "clang++"))
+         (gxx (s35-which "g++"))
+         (lld (s35-which "ld.lld"))
+         (qemu (s35-which "qemu-aarch64"))
+         (wasm-ld (s35-which "wasm-ld"))
+         (node (s35-which "node")))
+    (sh/with-temp-dir "alien-s-ergonomics-"
+      (lambda ((dir str))
+        (progn
+          (s35-suite-inline-frameless alien irv dir)
+          (s35-suite-mv-headers alien irv dir clang clangxx gxx lld qemu wasm-ld node)
+          (s35-suite-bulk-ops alien dir clang wasm-ld node)
+          (s35-suite-bounded-rec alien irv dir clang lld qemu wasm-ld node)
+          (s35-suite-r2-subslice-and-narrow alien dir clang wasm-ld node)
+          (s35-suite-r2-structs-and-wasm-unwind alien dir clang lld qemu wasm-ld node)
+          (s35-suite-r2-verifier-and-bulk alien irv dir)
+          (s35-suite-r3-signed-wasm-misc alien dir clang lld qemu wasm-ld node)
+          (s35-suite-r3-verif-mutants-and-lbuf-matrix alien irv dir)
+          (s35-suite-r4-all-findings alien irv dir wasm-ld node)
+          (s35-suite-r5-verifier-findings alien irv dir)
+          (s35-suite-r6-lbuf-spill-and-mutants alien irv dir)
+          (s35-suite-r7-precision-and-negatives alien irv dir)
+          (s35-suite-r8-negatives irv dir)
+          (s35-suite-r8-lbuf-sizes alien dir)
+          (s35-suite-r9-astra-fixes dir)
+          (s35-suite-r10-opus-fixes alien dir)
+          (print "=== ALL TYPED ALIEN-S ERGONOMICS & SIZE CHECKS PASSED ===")
+          0)))))
+
+(main)

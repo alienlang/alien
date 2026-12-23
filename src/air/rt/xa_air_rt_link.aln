@@ -2246,8 +2246,8 @@
     (t (error "Alien-S: struct-layout field type must be u8, u16, u32, u64, or i64"))))
 ;; Rounds non-negative byte offset up to the next multiple of power-of-two alignment `align`.
 (def xa-air-rt-s-align-up (off align) (let ((rem (mod off align))) (if (= rem 0) off (+ off (- align rem)))))
-;; Parses struct-layout fields into `(total-size max-align field-map)`, enforcing natural or packed alignment.
-(def- xa-air-rt-s-parse-fields (fs packed-p off maxa fmap)
+;; Parses struct-layout fields into `(total-size max-align field-map)`, supporting nested structs and target `ptr-bytes`.
+(def- xa-air-rt-s-parse-fields (fs packed-p off maxa fmap stbl ptr-bytes)
   (if (null fs)
     (let ((tot (if packed-p off (xa-air-rt-s-align-up off maxa))))
       (if (> tot 65536) (error "Alien-S: struct-layout exceeds 65536-byte limit") (list tot maxa fmap)))
@@ -2255,13 +2255,14 @@
            (ok (if (xa-air-rt-s-form-p f 2) t (error "Alien-S: expected (field type) in struct-layout")))
            (fnm (xa-air-rt-s-name (car f)))
            (dup (if (null (xa-sb-get fnm fmap)) t (error (cat "Alien-S: duplicate struct field " fnm))))
-           (w (xa-air-rt-s-field-width (nth 1 f)))
-           (fa (if packed-p 1 w))
+           (lo (xa-fs-p3-field-layout (nth 1 f) stbl ptr-bytes))
+           (w (car lo))
+           (fa (if packed-p 1 (cdr lo)))
            (aoff (xa-air-rt-s-align-up off fa))
            (nmaxa (if (> fa maxa) fa maxa)))
-      (xa-air-rt-s-parse-fields (cdr fs) packed-p (+ aoff w) nmaxa (xa-sb-put fnm (list aoff w) fmap)))))
-;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form and inserts it into `stbl`.
-(def xa-air-rt-s-parse-struct (form stbl)
+      (xa-air-rt-s-parse-fields (cdr fs) packed-p (+ aoff w) nmaxa (xa-sb-put fnm (list aoff w (nth 1 f)) fmap) stbl ptr-bytes))))
+;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form with target pointer width `ptr-bytes` into `stbl`.
+(def xa-air-rt-s-parse-struct-w (form stbl ptr-bytes)
   (let* ((rest (cdr form))
          (packed-p (and (pairp rest) (symbolp (car rest)) (equal (symbol-to-string (car rest)) ":packed")))
          (after (if packed-p (cdr rest) rest)))
@@ -2269,8 +2270,10 @@
       (error "Alien-S: expected (struct-layout [:packed] Name (field ty) ...)")
       (let* ((snm (xa-air-rt-s-name (car after)))
              (dup (if (null (xa-sb-get snm stbl)) t (error (cat "Alien-S: duplicate struct-layout " snm))))
-             (desc (xa-air-rt-s-parse-fields (cdr after) packed-p 0 1 (map))))
+             (desc (xa-air-rt-s-parse-fields (cdr after) packed-p 0 1 (map) stbl ptr-bytes)))
         (xa-sb-put snm desc stbl)))))
+;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form (64-bit native pointer default) into `stbl`.
+(def xa-air-rt-s-parse-struct (form stbl) (xa-air-rt-s-parse-struct-w form stbl 8))
 ;; Returns true if `s` starts with prefix `pfx`.
 (def xa-air-rt-s-pfx-p (s pfx) (let ((n (len pfx))) (and (fx>= (len s) n) (equal (substring s 0 n) pfx))))
 ;; Validates a module-level typed Alien-S leaf name, rejecting reserved runtime and assembler namespaces.
@@ -2355,37 +2358,6 @@
 ;; Collects dependencies as (distinct-callees . direct-sync) from expression and statement nodes in O(N).
 (def xa-air-rt-s-collect-deps (stk callees sync)
   (xa-air-rt-s-collect-deps-map stk callees (xa-air-rt-s-seed-seen callees (map)) sync))
-;; Queries already-completed callees in dependency order to propagate synchronization transitively.
-(def- xa-air-rt-s-sync-callee-p (callees state)
-  (cond
-    ((null callees) nil)
-    ((eq (xa-sb-get-val (car callees) state) 'sync) t)
-    (t (xa-air-rt-s-sync-callee-p (cdr callees) state))))
-;; Checks the leaf graph for cycles and finalizes each callee's synchronization effect before its callers.
-(def- xa-air-rt-s-dag-dfs (stk edges state)
-  (if (null stk)
-    state
-    (let* ((top (car stk)) (kind (car top)) (nm (cdr top)) (mark (xa-sb-get-val nm state)))
-      (cond
-        ((eq kind 'done)
-         (let* ((dep (xa-sb-get-val nm edges))
-                (sync (and (pairp dep) (or (cdr dep) (xa-air-rt-s-sync-callee-p (car dep) state)))))
-           (xa-air-rt-s-dag-dfs (cdr stk) edges (xa-sb-put nm (if sync 'sync 'nosync) state))))
-        ((eq mark 'gray) (error (cat "Alien-S: recursive call-leaf cycle involving " nm)))
-        ((not (null mark)) (xa-air-rt-s-dag-dfs (cdr stk) edges state))
-        (t
-         (let ((dep (xa-sb-get-val nm edges)))
-           (xa-air-rt-s-dag-dfs
-             (xa-air-rt-s-push-visits (if (pairp dep) (car dep) nil) (cons (cons 'done nm) (cdr stk)))
-             edges (xa-sb-put nm 'gray state))))))))
-;; Pushes `(visit . callee)` entries onto the DFS worklist.
-(def- xa-air-rt-s-push-visits (cs stk)
-  (if (null cs) stk (xa-air-rt-s-push-visits (cdr cs) (cons (cons 'visit (car cs)) stk))))
-;; Checks every leaf and returns the finalized name-to-sync-mark map.
-(def xa-air-rt-s-check-dag (names edges state)
-  (if (null names)
-    state
-    (xa-air-rt-s-check-dag (cdr names) edges (xa-air-rt-s-dag-dfs (list (cons 'visit (car names))) edges state))))
 
 ;; Count flattened GPR (`i64`) routine parameters in `ps` (excluding `f32`/`f64` FP register parameters).
 (def xa-air-rt-s-gpr-param-count (ps acc)
@@ -2400,6 +2372,9 @@
     (let* ((ty (cdr (car vals)))
            (fp-p (or (equal ty "f32") (equal ty "f64"))))
       (xa-air-rt-s-call-val-reps (cdr vals) (if fp-p ngpr (fx+ ngpr 1)) (cons (if fp-p ty "i64") acc)))))
+
+;; Public wrapper over `xa-air-rt-s-call-val-reps` for `src/comp/xa_fs_s3_p3.aln`.
+(def xa-air-rt-s-call-val-reps-pub (vals ngpr acc) (xa-air-rt-s-call-val-reps vals ngpr acc))
 
 ;; Build AIR-L call attributes for a Typed Alien-S `call-leaf` (`fs-stack` ABI annotation when passing > 6 GPR words).
 (def xa-air-rt-s-call-leaf-attrs (vals rty has-io)

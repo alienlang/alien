@@ -1905,7 +1905,7 @@
 (def- run-p1-deep-clob-scaling ((irv str) (d str)) -> bool (!io !fs !exec)
   (let* ((mk-clob
            (lambda ((path str) (k i64) (step i64) (joins i64)) -> str
-             (let* ((fs (fx+ 336 (fx* k step)))
+             (let* ((fs (fx+ 344 (fx* k step)))
                     (hdr (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
                               "(\"xfn:dcl_cal\" 0 0 t ((0 \"xfn:dcl_cal\") (4 1 7) (4 0 1) (21)) nil"
                               " (ev 1 (air-fn \"dcl_cal\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
@@ -1941,8 +1941,8 @@
                  (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
                       "(\"xfn:clob_cal\" 0 0 t ((0 \"xfn:clob_cal\") (4 1 7) (4 0 1) (21)) nil"
                       " (ev 1 (air-fn \"clob_cal\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))\n"
-                      "(\"xfn:clob_sib\" 0 2056 t ("
-                      "(0 \"xfn:clob_sib\") (18 5) (1 5 4) (20 0) (12 4 2048) (3 5 -16 7) "
+                      "(\"xfn:clob_sib\" 0 2064 t ("
+                      "(0 \"xfn:clob_sib\") (18 5) (1 5 4) (20 0) (12 4 2056) (3 5 -16 7) "
                       "(14 8 5 -2048) (163 10 10) (8 3) (0 4) (163 0 0) (188 8 10 0) (11 10 8) (0 3) (10 10 2000) (6 \"b\" 4) "
                       "(9 \"xfn:clob_cal\") " post-call
                       " (2 2 5 -16) (31 2 " (str mask) ") (14 8 5 -2048) (187 0 8 2 " (str disp) ") (1 4 5) (19 5) (21)) nil"
@@ -2043,8 +2043,8 @@
                (cat "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
                     "(\"xfn:zr_ro\" 0 0 t ((0 \"xfn:zr_ro\") (10 6 1) (5 \"l\" 1) (38 0 7 0) (21) (0 1) (4 0 0) (21)) nil"
                     " (ev 1 (air-fn \"zr_ro\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))\n"
-                    "(\"xfn:zr_caller\" 0 296 t ("
-                    "(0 \"xfn:zr_caller\") (18 5) (1 5 4) (20 0) (12 4 288) " pre
+                    "(\"xfn:zr_caller\" 0 304 t ("
+                    "(0 \"xfn:zr_caller\") (18 5) (1 5 4) (20 0) (12 4 296) " pre
                     " (163 10 10) (8 3) (0 4) " body " (11 10 8) (0 3) (10 10 128) (6 \"b\" 4) "
                     "(14 7 5 -160) (4 6 128) (9 \"xfn:zr_ro\") (1 4 5) (19 5) (21)) nil"
                     " (ev 1 (air-fn \"zr_caller\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
@@ -2067,30 +2067,30 @@
     ;; 1. x86-64 alloca-sib-clob: disjoint adjacent positive (kills x_noexempt) + boundary -184 load/store negatives (kills m6/m7/x_nodisj)
     (fp-ok "P1 IRV pos (Opus M1 x_noexempt): disjoint 'clob at [rbp-176] above [rbp-304..-176) SIB load accepted"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
-            (mk-sib-clob (cat d "/p1_sib_clob_ok.mir") 304 -304 128 120 -176 nil)))
+            (mk-sib-clob (cat d "/p1_sib_clob_ok.mir") 312 -304 128 120 -176 nil)))
     (fp-fail "P1 IRV neg (Neon m6/m7 / Opus x_nodisj): SIB load overlapping 'clob at [rbp-184] rejected"
       "SIB access through a frame address while a call-clobbered spill is live"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
-            (mk-sib-clob (cat d "/p1_sib_clob_ld_bad.mir") 304 -304 128 120 -184 nil)))
+            (mk-sib-clob (cat d "/p1_sib_clob_ld_bad.mir") 312 -304 128 120 -184 nil)))
     (fp-fail "P1 IRV neg (Neon m6/m7): SIB store overlapping 'clob at [rbp-184] rejected"
       "SIB access through a frame address while a call-clobbered spill is live"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
-            (mk-sib-clob (cat d "/p1_sib_clob_st_bad.mir") 304 -304 128 120 -184 t)))
+            (mk-sib-clob (cat d "/p1_sib_clob_st_bad.mir") 312 -304 128 120 -184 t)))
     ;; 2. Sol R2 M2: 64 KiB sparse SIB-clobber span positive (disjoint at -48) and negative (overlapping at -56)
     (fp-ok "P1 IRV pos (Sol R2 M2): 64 KiB SIB span disjoint from 'clob at [rbp-48] accepted"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
-            (mk-sib-clob (cat d "/p1_sib_64k_ok.mir") 65584 -65584 65536 65528 -48 nil)))
+            (mk-sib-clob (cat d "/p1_sib_64k_ok.mir") 65592 -65584 65536 65528 -48 nil)))
     (fp-fail "P1 IRV neg (Sol R2 M2): 64 KiB SIB span overlapping 'clob at [rbp-56] rejected"
       "SIB access through a frame address while a call-clobbered spill is live"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
-            (mk-sib-clob (cat d "/p1_sib_64k_bad.mir") 65584 -65584 65536 65528 -56 nil)))
+            (mk-sib-clob (cat d "/p1_sib_64k_bad.mir") 65592 -65584 65536 65528 -56 nil)))
     ;; 3. x86-64 remat zinit: rbp + rsp positive controls, decoy lea base (m10), overlapping rbp/rsp soff (m8)
     (fp-ok "P1 IRV pos: x86-64 remat rbp zinit with disjoint soff [rbp-24] accepted"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
             (mk-x64-zinit (cat d "/p1_zinit_x64_ok.mir") "" "(3 5 -24 0) (163 0 0) (14 11 5 -160) (188 11 10 0) (2 0 5 -24)")))
-    (fp-ok "P1 IRV pos (Opus R2 M2): x86-64 remat rsp-relative zinit (14 11 4 136) accepted"
+    (fp-ok "P1 IRV pos (Opus R2 M2): x86-64 remat rsp-relative zinit (14 11 4 144) accepted"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
-            (mk-x64-zinit (cat d "/p1_zinit_x64_rsp_ok.mir") "" "(3 5 -24 0) (163 0 0) (14 11 4 136) (188 11 10 0) (2 0 5 -24)")))
+            (mk-x64-zinit (cat d "/p1_zinit_x64_rsp_ok.mir") "" "(3 5 -24 0) (163 0 0) (14 11 4 144) (188 11 10 0) (2 0 5 -24)")))
     (fp-fail "P1 IRV neg (Neon m10): x86-64 remat zinit decoy lea r11 while op 188 writes r8 rejected"
       "uninitialized bytes read by xfn:zr_ro"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
@@ -2099,10 +2099,10 @@
       "uninitialized bytes read by xfn:zr_ro"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
             (mk-x64-zinit (cat d "/p1_zinit_x64_m8.mir") "" "(3 5 -40 0) (163 0 0) (14 11 5 -160) (188 11 10 0) (2 0 5 -40)")))
-    (fp-fail "P1 IRV neg (Opus R2 M2): x86-64 remat rsp zinit scratch save [rsp+144] overlapping [rsp+136..+264) rejected"
+    (fp-fail "P1 IRV neg (Opus R2 M2): x86-64 remat rsp zinit scratch save [rsp+152] overlapping [rsp+144..+272) rejected"
       "uninitialized bytes read by xfn:zr_ro"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "x86-64-none" "--air-file"
-            (mk-x64-zinit (cat d "/p1_zinit_x64_rsp_bad.mir") "" "(3 4 144 0) (163 0 0) (14 11 4 136) (188 11 10 0) (2 0 4 144)")))
+            (mk-x64-zinit (cat d "/p1_zinit_x64_rsp_bad.mir") "" "(3 4 152 0) (163 0 0) (14 11 4 144) (188 11 10 0) (2 0 4 152)")))
     ;; 4. AArch64 remat zinit: positive control + decoy sub-i base (m11)
     (fp-ok "P1 IRV pos: AArch64 remat fp zinit (sub-i 16 29 144 + str-rx 31 16 3 0) accepted"
       (list irv "--strict-unpriv" "--allow-fp-simd" "--target" "aarch64-none" "--air-file"

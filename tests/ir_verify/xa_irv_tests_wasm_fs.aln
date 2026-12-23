@@ -331,11 +331,373 @@
 ;;; ============================================================================
 
 ;; Every case: `(vec name module-bytes cli-flags expected-failure-substring-or-nil)`.
+;; Hand-assembled linked `sp-unwind` bounded-recursion fixture:
+;; global 0 = SP (1024), global 1 = `__xa_sp_root` (0);
+;; func 0 = private `rec` `(i64, i64)->(i64)` (type 0, 1 i32 local),
+;; func 1 = private `ent_priv` `(i64)->(i64)` (type 1),
+;; func 2 = exported `ent` `sp-unwind` wrapper `(i64)->(i64)` (type 1, 1 i32 local).
+(def- xwt-linked-br-full ((rec-body list) (ent-body list) (wrap-body list) (xtra-fns list) (tbl bool) (elem list)) -> str
+  (let* ((f0 (vec (list 1 1 127) rec-body))
+         (f1 (vec (list 0) ent-body))
+         (f2 (vec (list 1 1 127) wrap-body))
+         (all-b (append (list f0 f1 f2) (xwt-br-xtra-bodies xtra-fns nil)))
+         (all-t (append (list 0 1 1) (xwt-br-xtra-types xtra-fns nil)))
+         (cr (xwt-code all-b 0 nil)))
+    (xwt-module
+      (xwt-drop-nil
+        (list (xwt-sec 1 (xwt-vec (list (list 96 2 126 126 1 126) (list 96 1 126 1 126) (list 96 2 126 126 2 126 126) (list 96 1 126 1 127))))
+              (xwt-sec 3 (xwt-vec (xwt-br-tbytes all-t nil)))
+              (if tbl (xwt-sec 4 (list 1 112 0 4)) nil)
+              (xwt-sec 5 (list 1 0 1))
+              (xwt-sec 6 (xwt-vec (list (list 127 1 65 128 8 11) (list 127 1 65 0 11))))
+              (xwt-sec 7 (xwt-vec (list (append (xwt-name "ent") (list 0 2)))))
+              (if (pairp elem) (xwt-sec 9 elem) nil)
+              (xwt-sec 10 (at cr 0)))
+        nil))))
+
+(def- xwt-br-xtra-bodies ((xs list) (acc list)) -> list
+  (if (null xs) (reverse acc) (xwt-br-xtra-bodies (cdr xs) (cons (vec (at (car xs) 1) (at (car xs) 2)) acc))))
+
+(def- xwt-br-xtra-types ((xs list) (acc list)) -> list
+  (if (null xs) (reverse acc) (xwt-br-xtra-types (cdr xs) (cons (at (car xs) 0) acc))))
+
+(def- xwt-br-tbytes ((ts list) (acc list)) -> list
+  (if (null ts) (reverse acc) (xwt-br-tbytes (cdr ts) (cons (xwt-uleb (car ts)) acc))))
+
+;; Standard `sp-unwind` wrapper for 1-param private callee `idx` (saves/sets/restores global 1 `__xa_sp_root`).
+(def- xwt-br-wrap-1 ((idx i64)) -> list
+  (list 35 1 33 1 35 0 36 1 32 0 16 idx 32 1 36 1 11))
+
+;; Whole-entry `sp-unwind` trap block for a committed 32B frame (local 2 = SP):
+;; `g.get 1; if; g.get 1; g.set 0; i32.const 0; g.set 1; else; l.get 2; i32.const 32; i32.add; g.set 0; end; unreachable`.
+(def- xwt-br-unw-trap32 () -> list
+  (list 35 1 4 64 35 1 36 0 65 0 36 1 5 32 2 65 32 106 36 0 11 0))
+
+;; Shorthand 3-function linked `sp-unwind` bounded-recursion module.
+(def- xwt-linked-br ((rec-body list) (ent-body list)) -> str
+  (xwt-linked-br-full rec-body ent-body (xwt-br-wrap-1 1) nil nil nil))
+
+;; Valid 32B-framed bounded-recursive body (max-depth 4 -> `(4+2)*32 = 192 B` shadow stack) with whole-entry `sp-unwind`.
+(def- xwt-br-good-rec () -> list
+  (append (list 35 0 65 32 107 34 2 36 0 32 1 66 4 86 4 64)
+          (append (xwt-br-unw-trap32)
+                  (list 11
+                        32 0 66 0 87 4 64 32 2 65 32 106 36 0 66 0 15 11
+                        32 0 66 1 125 32 1 66 1 124 16 0 33 0
+                        32 2 65 32 106 36 0 32 0 11))))
+
+;; Frame-local-epilogue-only recursive body (Astra H2 negative: leaks 32 B/trap of committed ancestors!).
+(def- xwt-br-local-epi-rec () -> list
+  (list 35 0 65 32 107 34 2 36 0
+        32 1 66 4 86 4 64 32 2 65 32 106 36 0 0 11
+        32 0 66 0 87 4 64 32 2 65 32 106 36 0 66 0 15 11
+        32 0 66 1 125 32 1 66 1 124 16 0 33 0
+        32 2 65 32 106 36 0 32 0 11))
+
+;; Valid entry calling `rec(n, 0)`.
+(def- xwt-br-good-ent () -> list
+  (list 32 0 66 0 16 0 11))
+
+;; Forged `.o` relocatable object with a cyclic SCC member (`rec` = func 0) targeted by `R_WASM_TABLE_INDEX_SLEB`
+;; (`in-data-p = nil`) or `R_WASM_TABLE_INDEX_I32` (`in-data-p = t`) to test Opus M1 `addr-fns` population.
+(def- xwt-obj-br-tbl-reloc ((in-data-p bool)) -> str
+  (let* ((rec-b (list 32 1 66 4 86 4 64 0 11
+                      32 0 66 0 87 4 64 66 0 15 11
+                      32 0 66 1 125 32 1 66 1 124 16 (vec 0 0 0) 11))
+         (ent-b (if in-data-p
+                  (list 32 0 66 0 16 (vec 0 0 0) 11)
+                  (list 65 (vec 1 0 0) 26 32 0 66 0 16 (vec 0 0 0) 11)))
+         (cr (xwt-code (list (vec (list 0) rec-b) (vec (list 0) ent-b)) 0 t))
+         (mem (append (xwt-name "env") (append (xwt-name "__linear_memory") (list 2 0 1))))
+         (sp (append (xwt-name "env") (append (xwt-name "__stack_pointer") (list 3 127 1))))
+         (syms (append (list (append (list 0 2) (append (xwt-uleb 0) (xwt-name "rec")))
+                             (append (list 0 0) (append (xwt-uleb 1) (xwt-name "ent")))
+                             (list 2 16 0))
+                       (if in-data-p (list (append (list 1 2) (append (xwt-name "tbl") (list 0 0 4)))) nil)))
+         (symtab (xwt-vec syms))
+         (si (append (list 1) (append (xwt-name ".rodata.tbl") (list 0 0))))
+         (xlink (if in-data-p (append (list 5) (append (xwt-uleb (xwt-len si)) si)) nil))
+         (drel (xwt-custom "reloc.DATA" (list 4 1 2 6 0))))
+    (xwt-module
+      (xwt-drop-nil
+        (list (xwt-sec 1 (xwt-vec (list (list 96 2 126 126 1 126) (list 96 1 126 1 126))))
+              (xwt-sec 2 (xwt-vec (list mem sp)))
+              (xwt-sec 3 (list 2 0 1))
+              (xwt-sec 10 (at cr 0))
+              (if in-data-p (xwt-sec 11 (xwt-vec (list (list 0 65 0 11 4 0 0 0 0)))) nil)
+              (xwt-custom "linking" (append (list 2 8) (append (xwt-uleb (xwt-len symtab)) (append symtab xlink))))
+              (xwt-custom "reloc.CODE" (append (list 3) (append (xwt-uleb (xwt-len (at cr 1))) (xwt-relocs (at cr 1) nil))))
+              (if in-data-p drel nil)
+              (xwt-custom "target_features" (xwt-vec (xwt-feats-base))))
+        nil))))
+
+;; Bounded-recursion positive & forged-Wasm negative cases for `--verify-wasm-fs --allow-bounded-recursion`
+;; covering R5 Findings 1 (loop params), 2 (sp-unwind exclusivity & recursive trap unwind), 3 (table relocs),
+;; 4 (multi-value/narrowed epilogue), and 5 (forged br_table bypass).
+(def- xwt-cases-br () -> list
+  (let ((good (xwt-linked-br (xwt-br-good-rec) (xwt-br-good-ent)))
+        (no-guard (xwt-linked-br
+                    (list 35 0 65 32 107 34 2 36 0
+                          32 0 66 1 125 32 1 66 1 124 16 0 33 0
+                          32 2 65 32 106 36 0 32 0 11)
+                    (xwt-br-good-ent)))
+        (no-inc (xwt-linked-br
+                  (append (list 35 0 65 32 107 34 2 36 0 32 1 66 4 86 4 64)
+                          (append (xwt-br-unw-trap32)
+                                  (list 11 32 0 66 1 125 32 1 16 0 33 0 32 2 65 32 106 36 0 32 0 11)))
+                  (xwt-br-good-ent)))
+        (bad-ent (xwt-linked-br (xwt-br-good-rec) (list 32 0 66 1 16 0 11)))
+        ;; Finding 1a: inside-SCC `(loop (param i64 i64) (result i64))` (type 0) re-entering with unincremented depth `0`.
+        (loop-scc-neg (xwt-linked-br
+                        (append (list 35 0 65 32 107 34 2 36 0 32 1 66 4 86 4 64)
+                                (append (xwt-br-unw-trap32)
+                                        (list 11 32 0 66 1 125 32 1 66 1 124
+                                              3 0 16 0 26 66 0 66 0 12 0 11 33 0
+                                              32 2 65 32 106 36 0 32 0 11)))
+                        (xwt-br-good-ent)))
+        ;; Finding 1b: external-entry `(loop (param i64) (result i64))` (type 1) passing literal 0 then `-1` on back-edge.
+        (loop-ext-neg (xwt-linked-br (xwt-br-good-rec)
+                        (list 66 0 3 1 33 0 32 0 32 0 16 0 26 66 127 12 0 11 11)))
+        ;; Finding 2a (Neon H2): internally-called sp-unwind wrapper (func 3 with 64B frame calls exported wrapper func 2).
+        (wrap-call-neg (xwt-linked-br-full (xwt-br-good-rec) (xwt-br-good-ent) (xwt-br-wrap-1 1)
+                         (list (vec 1 (list 1 1 127)
+                                 (list 35 0 65 192 0 107 34 1 36 0 32 0 16 2 33 0 32 1 65 192 0 106 36 0 32 0 11)))
+                         nil nil))
+        ;; Finding 2a (Neon H2): non-exported sp-unwind wrapper (func 3 has wrapper body, not in exp-fns).
+        (wrap-priv-neg (xwt-linked-br-full (xwt-br-good-rec) (xwt-br-good-ent) (xwt-br-wrap-1 1)
+                         (list (vec 1 (list 1 1 127) (xwt-br-wrap-1 1))) nil nil))
+        ;; Finding 2a (Neon H2): ref.func of exported sp-unwind wrapper (func 2).
+        (wrap-ref-neg (xwt-linked-br-full (xwt-br-good-rec) (xwt-br-good-ent) (xwt-br-wrap-1 1)
+                        (list (vec 1 (list 0) (list 210 2 26 66 0 11))) t nil))
+        ;; Finding 2a (Neon H2): element segment referencing exported sp-unwind wrapper (func 2).
+        (wrap-elem-neg (xwt-linked-br-full (xwt-br-good-rec) (xwt-br-good-ent) (xwt-br-wrap-1 1)
+                         nil t (list 1 0 65 0 11 1 2)))
+        ;; Finding 2b (Astra H2): recursive committed-frame function using frame-local epilogue before trap (leaks 32B/trap).
+        (local-epi-neg (xwt-linked-br (xwt-br-local-epi-rec) (xwt-br-good-ent)))
+        ;; Finding 2b (Astra H2): unwrapped exported function calling trapping recursive callee (spr stays 0!).
+        (unwrap-exp-neg (xwt-linked-br-full (xwt-br-good-rec) (xwt-br-good-ent) (list 32 0 16 1 11) nil nil nil))
+        ;; Finding 4 (Astra M1): committed-frame multi-value + narrowed-scalar epilogue positive & load-after-restore negative.
+        (mv-pos (xwt-linked-br-full (xwt-br-good-rec) (xwt-br-good-ent) (xwt-br-wrap-1 1)
+                  (list (vec 2 (list 1 1 127)
+                          (list 35 0 65 32 107 34 2 36 0 32 2 65 32 106 36 0 32 0 32 1 15 11))
+                        (vec 3 (list 1 1 127)
+                          (list 35 0 65 32 107 34 1 36 0 32 1 65 32 106 36 0 32 0 167 15 11)))
+                  nil nil))
+        (mv-load-neg (xwt-linked-br-full (xwt-br-good-rec) (xwt-br-good-ent) (xwt-br-wrap-1 1)
+                       (list (vec 3 (list 1 1 127)
+                               (list 35 0 65 32 107 34 1 36 0 32 1 65 32 106 36 0 65 0 40 2 0 15 11)))
+                       nil nil))
+        ;; Finding 5 (Opus M2): forged br_table dispatcher starting at pc=2 (skips block 0 depth guard!).
+        (brt-bypass-neg (xwt-linked-br
+                          (list 65 2 33 2
+                                3 64 2 64 2 64 2 64 32 2 14 3 0 1 2 0
+                                11 32 1 66 4 86 4 64 12 0 5 12 1 11
+                                11 0
+                                11 32 0 66 1 125 32 1 66 1 124 16 0 15
+                                11 0 11)
+                          (xwt-br-good-ent))))
+    (list
+      (vec "br valid linked bounded recursion (192B exact)" good (list "--allow-bounded-recursion" "--max-stack-bytes" "192") nil)
+      (vec "br valid linked bounded recursion rejected without flag" good nil "mutable global 1 requires --allow-static-mut")
+      (vec "br forged unbounded recursion (no guard)" no-guard (list "--allow-bounded-recursion") "not dominated by verified unsigned depth guard")
+      (vec "br forged missing depth+1" no-inc (list "--allow-bounded-recursion") "does not pass exact depth + 1")
+      (vec "br forged bad entry depth (1 != 0)" bad-ent (list "--allow-bounded-recursion") "does not pass literal 0 depth")
+      (vec "br stack budget exceeded by 1 byte (191 < 192)" good (list "--allow-bounded-recursion" "--max-stack-bytes" "191")
+           "exceeds --max-stack-bytes 191")
+      (vec "br forged inside-SCC loop(param i64 i64) unbounded recursion" loop-scc-neg (list "--allow-bounded-recursion")
+           "does not pass exact depth + 1")
+      (vec "br forged external-entry loop(param i64) passing -1" loop-ext-neg (list "--allow-bounded-recursion")
+           "does not pass literal 0 depth")
+      (vec "br forged internally-called sp-unwind wrapper" wrap-call-neg (list "--allow-bounded-recursion")
+           "internal direct call to sp-unwind wrapper")
+      (vec "br forged non-exported sp-unwind wrapper" wrap-priv-neg (list "--allow-bounded-recursion")
+           "unrecognized env.__stack_pointer access")
+      (vec "br forged ref.func of sp-unwind wrapper" wrap-ref-neg (list "--allow-bounded-recursion" "--allow-extern-c" "none")
+           "ref.func of sp-unwind wrapper")
+      (vec "br forged table elem of sp-unwind wrapper" wrap-elem-neg (list "--allow-bounded-recursion" "--allow-extern-c" "none")
+           "sp-unwind wrapper must not appear in a table or ref.func")
+      (vec "br forged recursive frame-local epilogue before trap (Astra H2)" local-epi-neg (list "--allow-bounded-recursion")
+           "must execute whole-entry sp-unwind")
+      (vec "br forged unwrapped export reaching trapping recursive callee" unwrap-exp-neg (list "--allow-bounded-recursion")
+           "must be an sp-unwind wrapper")
+      (vec "obj br R_WASM_TABLE_INDEX_SLEB targeting cyclic SCC member" (xwt-obj-br-tbl-reloc nil)
+           (list "--allow-bounded-recursion" "--allow-extern-c" "none") "must not appear in a table or ref.func")
+      (vec "obj br R_WASM_TABLE_INDEX_I32 targeting cyclic SCC member" (xwt-obj-br-tbl-reloc t)
+           (list "--allow-bounded-recursion" "--allow-extern-c" "none") "must not appear in a table or ref.func")
+      (vec "br committed-frame multi-value & i32.wrap_i64 return epilogue" mv-pos (list "--allow-bounded-recursion") nil)
+      (vec "br committed-frame load between restore and return rejected" mv-load-neg (list "--allow-bounded-recursion")
+           "is not a verified frame epilogue")
+      (vec "br forged br_table dispatcher skipping depth guard rejected" brt-bypass-neg (list "--allow-bounded-recursion")
+           "not dominated by verified unsigned depth guard"))))
+
+;; Helper: 3-function linked BR module with `n-i32` extra i32 locals in `rec` (func 0).
+(def- xwt-linked-br-n ((rec-body list) (ent-body list) (n-i32 i64)) -> str
+  (let* ((f0 (vec (if (fx> n-i32 0) (list 1 n-i32 127) (list 0)) rec-body))
+         (f1 (vec (list 0) ent-body))
+         (f2 (vec (list 1 1 127) (xwt-br-wrap-1 1)))
+         (cr (xwt-code (list f0 f1 f2) 0 nil)))
+    (xwt-module
+      (list (xwt-sec 1 (xwt-vec (list (list 96 2 126 126 1 126) (list 96 1 126 1 126))))
+            (xwt-sec 3 (xwt-vec (list (list 0) (list 1) (list 1))))
+            (xwt-sec 5 (list 1 0 1))
+            (xwt-sec 6 (xwt-vec (list (list 127 1 65 128 8 11) (list 127 1 65 0 11))))
+            (xwt-sec 7 (xwt-vec (list (append (xwt-name "ent") (list 0 2)))))
+            (xwt-sec 10 (at cr 0))))))
+
+;; Repeat `nb` `block (void)` (`2 64`) headers onto `acc`.
+(def- xwt-br-vblocks ((k i64) (acc list)) -> list
+  (if (fx<= k 0) acc (xwt-br-vblocks (fx- k 1) (cons 2 (cons 64 acc)))))
+
+;; Build `br_table` immediate bytes `nb, 0, 1, ..., nb-1, def`.
+(def- xwt-br-tbl-bytes ((k i64) (nb i64) (def i64) (acc list)) -> list
+  (if (fx>= k nb)
+    (append (xwt-uleb nb) (xwt-flat (reverse (cons (xwt-uleb def) acc)) nil))
+    (xwt-br-tbl-bytes (fx+ k 1) nb def (cons (xwt-uleb k) acc))))
+
+;; Build `nb`-slot zig-zag (forward+backward) constant-PC `br_table` dispatcher body:
+;; `0 -> nb-1 -> 1 -> nb-2 -> ... -> mid` (`mid = nb/2` calls `rec(n-1, d+1)`).
+(def- xwt-br-chain-slots ((k i64) (nb i64) (mid i64) (guarded-p bool) (acc list)) -> list
+  (if (fx>= k nb)
+    (xwt-flat (reverse acc) nil)
+    (let* ((br-l (fx- (fx- nb 1) k))
+           (nxt (if (fx< k mid) (fx- (fx- nb 1) k) (fx- nb k)))
+           (slot
+             (cond
+               ((fx= k mid)
+                (list 11 32 0 66 0 87 4 64 66 0 15 11
+                      32 0 66 1 125 32 1 66 1 124 16 0 15))
+               ((and (fx= k 0) guarded-p)
+                (append (list 11 32 1 66 4 86 4 64 0 11 65)
+                        (append (xwt-sleb nxt nil) (append (list 33 2 12) (xwt-uleb br-l)))))
+               (t
+                (append (list 11 65)
+                        (append (xwt-sleb nxt nil) (append (list 33 2 12) (xwt-uleb br-l))))))))
+      (xwt-br-chain-slots (fx+ k 1) nb mid guarded-p (cons slot acc)))))
+
+(def- xwt-br-chain-disp ((nb i64) (guarded-p bool)) -> str
+  (let* ((mid (fxshr nb 1))
+         (hdr (append (list 65 0 33 2 3 64)
+                      (append (xwt-br-vblocks nb nil)
+                              (append (list 32 2 14) (xwt-br-tbl-bytes 0 nb 0 nil)))))
+         (body (append hdr (append (xwt-br-chain-slots 0 nb mid guarded-p nil) (list 11 0 11)))))
+    (xwt-linked-br body (xwt-br-good-ent))))
+
+;; Build `nb`-slot mixed dispatcher body (even slots constant-PC, odd slots unknown-PC `i32.wrap_i64(n)`, final slot `rec`).
+(def- xwt-br-mixed-slots ((k i64) (nb i64) (acc list)) -> list
+  (if (fx>= k nb)
+    (xwt-flat (reverse acc) nil)
+    (let* ((br-l (fx- (fx- nb 1) k))
+           (slot
+             (cond
+               ((fx= k (fx- nb 1))
+                (list 11 32 0 66 0 87 4 64 66 0 15 11
+                      32 0 66 1 125 32 1 66 1 124 16 0 15))
+               ((fx= (fxand k 1) 0)
+                (append (list 11 65)
+                        (append (xwt-sleb (fx+ k 1) nil) (append (list 33 2 12) (xwt-uleb br-l)))))
+               (t
+                (append (list 11 32 0 167 33 2 12) (xwt-uleb br-l))))))
+      (xwt-br-mixed-slots (fx+ k 1) nb (cons slot acc)))))
+
+(def- xwt-br-mixed-disp ((nb i64) (guarded-p bool)) -> str
+  (let* ((pre (if guarded-p (list 32 1 66 4 86 4 64 0 11) nil))
+         (hdr (append pre (append (list 65 0 33 2 3 64)
+                                  (append (xwt-br-vblocks nb nil)
+                                          (append (list 32 2 14) (xwt-br-tbl-bytes 0 nb 0 nil))))))
+         (body (append hdr (append (xwt-br-mixed-slots 0 nb nil) (list 11 0 11)))))
+    (xwt-linked-br body (xwt-br-good-ent))))
+
+;; R6 verifier regression cases: Opus H1 (dead-code stack pops), Neon H1 + Opus H2 (nested loop mutating pc-loc),
+;; Astra M1 (linear mixed dispatcher fanout), and Astra M2 (11-slot & 20-slot forward+backward dispatchers).
+(def- xwt-cases-br-r6 () -> list
+  (let* (;; Opus H1a: inside-SCC `d+1; n-1; 0; block; br 0; drop; drop; end; call rec` passes 0 as depth!
+         (dead-scc-neg (xwt-linked-br
+                         (append (list 35 0 65 32 107 34 2 36 0 32 1 66 4 86 4 64)
+                                 (append (xwt-br-unw-trap32)
+                                         (list 11
+                                               32 0 66 0 87 4 64 32 2 65 32 106 36 0 66 0 15 11
+                                               32 1 66 1 124 32 0 66 1 125 66 0
+                                               2 64 12 0 26 26 11
+                                               16 0 124 33 0
+                                               32 2 65 32 106 36 0 32 0 11)))
+                         (xwt-br-good-ent)))
+         ;; Opus H1b: external-entry `0; n; 1; block; br 0; drop; drop; end; call rec` passes 1 as depth!
+         (dead-ext-neg (xwt-linked-br (xwt-br-good-rec)
+                         (list 66 0 32 0 66 1 2 64 12 0 26 26 11 16 0 124 11)))
+         ;; Opus H1c: positive control -- dead `drop; drop` with real `d+1` / `0` on top of stack!
+         (dead-pos (xwt-linked-br
+                     (append (list 35 0 65 32 107 34 2 36 0 32 1 66 4 86 4 64)
+                             (append (xwt-br-unw-trap32)
+                                     (list 11
+                                           32 0 66 0 87 4 64 32 2 65 32 106 36 0 66 0 15 11
+                                           32 0 66 1 125 32 1 66 1 124
+                                           2 64 12 0 26 26 11
+                                           16 0 33 0
+                                           32 2 65 32 106 36 0 32 0 11)))
+                     (list 32 0 66 0 2 64 12 0 26 26 11 16 0 11)))
+         ;; Opus H2: `pc=1; c=0; loop M { if (c) br L; pc=2; c=1; br M }` inside 3-slot br_table dispatcher.
+         (loop-pc-opus-neg (xwt-linked-br-n
+                             (list 65 0 33 2
+                                   3 64 2 64 2 64 2 64 32 2 14 3 0 1 2 0
+                                   11 65 1 33 2 65 0 33 3
+                                      3 64 32 3 4 64 12 4 11 65 2 33 2 65 1 33 3 12 0 11 0
+                                   11 32 1 66 4 86 4 64 0 11 65 2 33 2 12 1
+                                   11 32 0 66 0 87 4 64 66 0 15 11
+                                      32 0 66 1 125 32 1 66 1 124 16 0 15
+                                   11 0 11)
+                             (xwt-br-good-ent) 2))
+         ;; Neon H1 (`repro_disp.wasm`): `pc=1; loop M { if (n==0) br_if L; pc=2; n=n-1; br M }`.
+         (loop-pc-neon-neg (xwt-linked-br
+                             (list 65 0 33 2
+                                   3 64 2 64 2 64 2 64 32 2 14 3 0 1 2 0
+                                   11 65 1 33 2
+                                      3 64 32 0 80 13 3 65 2 33 2 32 0 66 1 125 33 0 12 0 11 0
+                                   11 32 1 66 4 86 4 64 0 11 65 2 33 2 12 1
+                                   11 32 0 66 0 87 4 64 66 0 15 11
+                                      32 0 66 1 125 32 1 66 1 124 16 0 15
+                                   11 0 11)
+                             (xwt-br-good-ent)))
+         ;; Positive control for Item 2: nested `loop M` does NOT write `pc` (local 2), preserves `cur-pc = 1`.
+         (loop-pc-pos (xwt-linked-br-n
+                        (list 65 0 33 2
+                              3 64 2 64 2 64 2 64 32 2 14 3 0 1 2 0
+                              11 65 1 33 2 65 0 33 3
+                                 3 64 32 3 4 64 12 4 11 65 1 33 3 12 0 11 0
+                              11 32 1 66 4 86 4 64 0 11 65 2 33 2 12 1
+                              11 32 0 66 0 87 4 64 66 0 15 11
+                                 32 0 66 1 125 32 1 66 1 124 16 0 15
+                              11 0 11)
+                        (xwt-br-good-ent) 2)))
+    (list
+      (vec "br R6 Opus H1 inside-SCC dead-code drop stack corruption rejected" dead-scc-neg (list "--allow-bounded-recursion")
+           "does not pass exact depth + 1")
+      (vec "br R6 Opus H1 external-entry dead-code drop stack corruption rejected" dead-ext-neg (list "--allow-bounded-recursion")
+           "does not pass literal 0 depth")
+      (vec "br R6 Opus H1 positive control with dead-code drop passes" dead-pos (list "--allow-bounded-recursion") nil)
+      (vec "br R6 Opus H2 nested loop mutating pc-loc (if/br) rejected" loop-pc-opus-neg (list "--allow-bounded-recursion")
+           "not dominated by verified unsigned depth guard")
+      (vec "br R6 Neon H1 nested loop mutating pc-loc (br_if) rejected" loop-pc-neon-neg (list "--allow-bounded-recursion")
+           "not dominated by verified unsigned depth guard")
+      (vec "br R6 nested loop NOT mutating pc-loc positive control passes" loop-pc-pos (list "--allow-bounded-recursion") nil)
+      (vec "br R6 Astra M2 11-slot fwd+bwd constant-PC dispatcher passes" (xwt-br-chain-disp 11 t) (list "--allow-bounded-recursion") nil)
+      (vec "br R6 Astra M2 20-slot fwd+bwd constant-PC dispatcher passes" (xwt-br-chain-disp 20 t) (list "--allow-bounded-recursion") nil)
+      (vec "br R6 Astra M2 11-slot unguarded dispatcher rejected (fail-closed)" (xwt-br-chain-disp 11 nil) (list "--allow-bounded-recursion")
+           "not dominated by verified unsigned depth guard")
+      (vec "br R6 Astra M1 128-slot mixed dispatcher O(N) passes" (xwt-br-mixed-disp 128 t) (list "--allow-bounded-recursion") nil)
+      (vec "br R6 Astra M1 64-slot unguarded mixed dispatcher rejected" (xwt-br-mixed-disp 64 nil) (list "--allow-bounded-recursion")
+           "not dominated by verified unsigned depth guard")
+      (vec "br R7 Astra M1 256-slot fwd+bwd constant-PC dispatcher O(N) passes" (xwt-br-chain-disp 256 t) (list "--allow-bounded-recursion") nil)
+      (vec "br R7 Astra M1 512-slot fwd+bwd constant-PC dispatcher O(N) passes" (xwt-br-chain-disp 512 t) (list "--allow-bounded-recursion") nil)
+      (vec "br R7 Astra M1 512-slot mixed dispatcher O(N) passes" (xwt-br-mixed-disp 512 t) (list "--allow-bounded-recursion") nil)
+      (vec "br R7 Astra M1 256-slot unguarded constant-PC dispatcher rejected" (xwt-br-chain-disp 256 nil) (list "--allow-bounded-recursion")
+           "not dominated by verified unsigned depth guard"))))
+
 (def xwt-cases () -> list
   (xwt-flat (list (xwt-cases-obj) (xwt-cases-sym) (xwt-cases-decode) (xwt-cases-frame) (xwt-cases-data) (xwt-cases-stack)
                   (xwt-cases-merge) (xwt-cases-merge-b) (xwt-cases-reach) (xwt-cases-gates) (xwt-cases-trap-budget)
                   (xwt-cases-def-trap) (xwt-cases-def-trap-neg) (xwt-cases-bulk) (xwt-cases-r4) (xwt-cases-r5)
-                  (xwt-cases-r6-h1) (xwt-cases-r6-h2) (xwt-cases-linked) (xwt-cases-limits) (xwt-cases-names))
+                  (xwt-cases-r6-h1) (xwt-cases-r6-h2) (xwt-cases-linked) (xwt-cases-limits) (xwt-cases-names)
+                  (xwt-cases-br) (xwt-cases-br-r6))
             nil))
 
 ;; Symbol-binding cases: `BINDING_WEAK` and `WASM_SYM_EXPORTED` are rejected on every symbol kind.
@@ -366,8 +728,8 @@
     (vec "obj framed object within --max-stack-bytes" (xwt-obj-base) (list "--max-stack-bytes" "32") nil)
     (vec "obj shadow-stack budget overflow" (xwt-obj-base) (list "--max-stack-bytes" "31") "exceeds --max-stack-bytes")
     (vec "obj unguarded direct recursion" (xwt-obj-leaf (list 16 (vec 0 0 0) 11)) nil "unguarded direct recursion")
-    (vec "obj --allow-bounded-recursion fails closed" (xwt-obj-leaf (list 16 (vec 0 0 0) 11)) (list "--allow-bounded-recursion")
-         "bounded recursion is unsupported; --allow-bounded-recursion fails closed")
+    (vec "obj --allow-bounded-recursion rejects unguarded recursion" (xwt-obj-leaf (list 16 (vec 0 0 0) 11)) (list "--allow-bounded-recursion")
+         "missing trailing i64 depth parameter")
     (vec "obj --max-recursion-depth fails closed" (xwt-obj-base) (list "--max-recursion-depth" "4")
          "--max-recursion-depth is unsupported and fails closed")
     (vec "obj unpermitted memory.grow" (xwt-obj-leaf (list 65 1 64 0 26 66 7 11)) nil "requires --allow-wasm-grow")
@@ -1402,7 +1764,7 @@
                                     "puts:i32->i32,")))
        "malformed --allow-extern-c value accepted")
       ((not (stringp (xwt-policy (list "--max-recursion-depth" "8") t))) "--max-recursion-depth accepted")
-      ((not (stringp (xwt-policy (list "--allow-bounded-recursion") t))) "--allow-bounded-recursion accepted")
+      ((not (mapp (xwt-policy (list "--allow-bounded-recursion") t))) "--allow-bounded-recursion rejected")
       ((not (stringp (xwt-policy (list "--wasm-feature" "relaxed-simd") t))) "relaxed-simd accepted without --allow-fp-simd")
       ((not (stringp (xwf-check-cfg (put base "arch-val" "x86-64")))) "--arch accepted with --verify-wasm-fs")
       ((not (stringp (xwf-check-cfg (put base "file" "x.aln")))) "--file accepted with --verify-wasm-fs")

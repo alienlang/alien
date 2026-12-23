@@ -2155,6 +2155,10 @@
         ((fx= ng 1) (if (car gpr-live) (xa-be-a64-store-gpr (car gpr-xl) 0 st1) st1))
         (t (xa-be-a64-emit-mv-gpr-recv-core gpr-ra gpr-xl gpr-live fr nil st1))))))
 
+;; Public wrapper over `xa-be-a64-emit-recv-results-ex` for `src/be/a64/xa_be_a64_p3.aln`.
+(def xa-be-a64-emit-recv-results-ex-pub (dsts loc-map vmap fr use-cnt-m st)
+  (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st))
+
 ;; Compute the base pointer to GC-staged argv slots (or 0 when `argc == 0`) into `reg`.
 (def xa-be-a64-emit-argv-ptr (reg argc fr st)
   (if (fx= argc 0)

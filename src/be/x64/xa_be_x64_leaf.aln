@@ -1509,6 +1509,9 @@
       (error (cat "raw-mv recv GPR parcopy error: " (nth 1 movs)))
       (xa-be-x64-emit-parcopy-movs movs fr st1))))
 
+;; Public wrapper over `xa-be-x64-emit-recv-raw-mv` for `src/be/x64/xa_be_x64_p3.aln`.
+(def xa-be-x64-emit-recv-raw-mv-pub (dsts loc-map vmap fr st) (xa-be-x64-emit-recv-raw-mv dsts loc-map vmap fr st))
+
 ;; Lower a direct `call` / `call.u` instruction carrying `(attr abi ...)` (`raw-f64-v2` and/or `raw-mv`).
 (def xa-be-x64-lower-abi-call (ins ctx st args dsts data-map loc-map vmap fr valtbl)
   (let* ((rdsts (xa-be-x64-mv-live-dsts dsts (vec-ref ctx 8)))
