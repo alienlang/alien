@@ -504,7 +504,7 @@
          (jf (xa-be-wasm-joint-loop export-fidxs (map) (map) nil base-ref (nth 0 sr) (nth 1 sr) (nth 2 sr)
                mod (xa-cmod-xcmfunord mod) (reverse (xa-cmod-xcmstrord mod)) rt-blks raw-blks mc3 oob-fidx))
          (live-seen (nth 0 jf))
-         (ref-final (nth 1 jf))
+         (ref-final (if (xa-be-wasm-o mc3 "reloc") (xa-wr-live-static-refs (nth 1 jf)) (nth 1 jf)))
          (mc3b (xa-be-wasm-alloc-thunks (nth 4 jf) mc3))
          (tail-rev (xa-be-wasm-build-tail-rev mod ref-final))
          (rtdata (xa-be-wasm-flatten-live-blks rt-blks ref-final nil))
@@ -518,7 +518,8 @@
                   (xa-rev-prepend (reverse tail-rev))
                   reverse
                   xa-norm-insts))
-         (data-raw (xa-append-fast rtdata (xa-append-fast udata own-kept)))
+         (data-raw0 (xa-append-fast rtdata (xa-append-fast udata own-kept)))
+         (data-raw (if (xa-be-wasm-o mc3b "reloc") (xa-wr-patch-static-ptrs data-raw0 nil) data-raw0))
          (dd (xa-be-wasm-dedup-loop data-raw 0 (map) (map) nil))
          (data-all (car dd))
          (daliases (cdr dd))
@@ -538,7 +539,7 @@
                  (xa-be-wasm-mput "rt_wasm_ffi_base" ffi-base)
                  (xa-be-wasm-mput "rt_wasm_ffi_limit" ffi-limit)))
          (p2 (xa-be-wasm-data-pass2 data-all base amap mc3b nil))
-         (segs (xa-be-wasm-segments (reverse (car p2)) base)))
+         (segs (if (xa-be-wasm-o mc3b "reloc") (if (pairp (car p2)) (list (list base (reverse (car p2)))) nil) (xa-be-wasm-segments (reverse (car p2)) base))))
     (list segs amap ffi-base ffi-limit mmap-base (if (null tv-p) (cdr p2) (put (cdr p2) "tv-wasm-data" (cons data-all daliases))) live-seen)))
 ;;; ============================================================================
 ;;; Wasm32 User AIR Shaking, Closed-World Subtype Analysis & Compact Runtime Diet
@@ -700,13 +701,13 @@
 ;; True when runtime helper or builtin-closure target `nm` writes the non-WASI stdout/stderr output buffer.
 (def xa-be-wasm-rt-uses-outbuf-p (nm)
   (and (stringp nm)
-       (xa-set-has nm " rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_print_nl_fd rt_b_sys_fd_write_bytes rt_b_sys_fd_write_ptr rt_b_fd_write_append rt_clo_print rt_clo_print_err rt_clo_write_stdout rt_clo_sys_fd_write_bytes rt_clo_sys_fd_write_ptr rt_clo_fd_write_append ")))
+       (xa-set-has nm " rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_wasm_print_str_fd rt_wasm_print_str_sp rt_wasm_print_nl_fd rt_wasm_sys_write rt_wasm_write_all rt_wasm_host_write rt_b_sys_fd_write_bytes rt_b_sys_fd_write_ptr rt_b_fd_write_append rt_clo_print rt_clo_print_err rt_clo_write_stdout rt_clo_sys_fd_write_bytes rt_clo_sys_fd_write_ptr rt_clo_fd_write_append ")))
 ;; Update capability flags from a runtime callee or builtin-closure target name `nm`.
 (def- xa-be-wasm-caps-rt-name (nm m)
-  (if (or (not (stringp nm)) (not (string-eq-at nm 0 "rt_")))
+  (if (or (not (stringp nm)) (not (string-eq-at nm 0 "rt_")) (and (get m "reloc-p") (or (equal nm "rt_ffi_i64_to_val") (equal nm "rt_ffi_u64_to_val"))))
     m
-    (let* ((m0 (if (or (xa-be-wasm-rt-nogc-p nm) (string-eq-at nm 0 "rt_err_")
-                       (xa-set-has nm " rt_fatal_str rt_div_zero rt_prim_oob rt_sb_stack_err rt_ffi_alloc_buf "))
+    (let* ((m0 (if (or (xa-be-wasm-rt-nogc-p nm) (string-eq-at nm 0 "rt_err_") (xa-set-has nm " rt_fatal_str rt_div_zero rt_prim_oob rt_sb_stack_err rt_ffi_alloc_buf ")
+                       (and (get m "reloc-p") (xa-set-has nm " rt_ffi_val_to_i64 rt_ffi_val_to_u64 rt_ffi_val_to_i32 rt_ffi_val_to_u32 rt_ffi_val_to_f64 rt_ffi_val_to_f32 ")))
                  m (put m "uses-heap" t)))
            (m1 (if (string-eq-at nm 0 "rt_arena_") (put m0 "uses-arena" t) m0))
            (m1b (if (xa-be-wasm-rt-uses-outbuf-p nm) (put m1 "uses-outbuf" t) m1))
@@ -849,7 +850,7 @@
            (uf (and (pairp fps) (equal (str (xa-air-v-param-type (car fps))) "f64")))
            (m1 (cond
                  ((or (equal ty "f64") (equal ty "f32")) (if uf m (put (put m "has-f64" t) "uses-heap" t)))
-                 ((or (equal ty "i64") (equal ty "u64") (equal ty "int")) (put (put m "has-big" t) "uses-heap" t))
+                 ((or (equal ty "i64") (equal ty "u64") (equal ty "int")) (if (get m "reloc-p") m (put (put m "has-big" t) "uses-heap" t)))
                  ((or (equal ty "c-str") (equal ty "c-bytes")) (put m "uses-heap" t))
                  ((or (equal ty "c-mut-bytes") (equal ty "c-bytes-view"))
                   (put (put (put m "uses-heap" t) "uses-ffi-cleanup" t) "has-mut-bytes" t))
@@ -871,21 +872,23 @@
     m
     (let* ((rt (str (xa-ffi-ext-ret (car exts))))
            (m1 (cond
-                 ((or (equal rt "f64") (equal rt "f32")) (put (put m "has-f64" t) "uses-heap" t))
-                 ((or (equal rt "i64") (equal rt "u64") (equal rt "int")) (put (put m "has-big" t) "uses-heap" t))
+                 ((or (equal rt "f64") (equal rt "f32")) (if (get m "reloc-p") (put m "has-f64" t) (put (put m "has-f64" t) "uses-heap" t)))
+                 ((or (equal rt "i64") (equal rt "u64") (equal rt "int")) (if (get m "reloc-p") m (put (put m "has-big" t) "uses-heap" t)))
                  (t m))))
       (xa-be-wasm-caps-exts (cdr exts) m1))))
 ;; Compute closed-world capability and constructible-subtype flags for a shaken wasm32 user module.
-(def xa-be-wasm-analyze-caps (lmod dm exps exts bclo-flbls)
-  (let* ((fns (xa-air-mod-funcs lmod))
-         (m0 (if (pairp exts) (xa-be-wasm-caps-exts exts (map)) (map)))
+(def xa-be-wasm-analyze-caps-opts (lmod dm exps exts bclo-flbls reloc-p)
+  (let* ((fns (xa-air-mod-funcs lmod)) (m-init (if reloc-p (put (map) "reloc-p" t) (map)))
+         (m0 (if (pairp exts) (xa-be-wasm-caps-exts exts m-init) m-init))
          (m1 (if (pairp exps) (xa-be-wasm-caps-exps exps (xa-be-wasm-fn-map fns (map)) m0) m0))
          (m2 (xa-be-wasm-caps-flbls bclo-flbls m1))
          (m3 (xa-be-wasm-caps-fns fns dm m2))
          (af (if (get m3 "uses-arena") (xa-lrt-arena-flags-mod lmod (and (null exts) (null (get m3 "uses-ext-ind")))) (cons nil nil)))
          (m4 (if (car af) (put m3 "arena-no-evac" t) m3))
-         (m5 (if (cdr af) (put m4 "arena-no-nest" t) m4)))
-    (if (get m5 "uses-syms") (put m5 "uses-heap" t) m5)))
+         (m5 (if (cdr af) (put m4 "arena-no-nest" t) m4))
+         (m6 (if (get m5 "uses-syms") (put m5 "uses-heap" t) m5)))
+    (if reloc-p (del m6 "reloc-p") m6)))
+(def xa-be-wasm-analyze-caps (lmod dm exps exts bclo-flbls) (xa-be-wasm-analyze-caps-opts lmod dm exps exts bclo-flbls nil))
 ;; Scan compiled record bodies for referenced `xsym_*`, `xbig_*`, and `xq_*` data labels into set `m`.
 (def- xa-be-wasm-rec-data-lbls (rev m)
   (if (null rev)
@@ -990,7 +993,7 @@
 ;; Build `--wasm-compact` global promotion plan for `rt_val_t`, `rt_val_empty_str`, and top-30 frozen `xsym_*` slots;
 ;; stores `"promo-m"`, `"promo-rt"`, `"promo-syms"`, and `"promo-n"` on `mc`.
 (def xa-be-wasm-build-promo-plan (recs mc)
-  (if (not (xa-be-wasm-o mc "compact"))
+  (if (or (not (xa-be-wasm-o mc "compact")) (xa-be-wasm-o mc "reloc"))
     mc
     (let* ((cnt-m (xa-be-wasm-promo-scan-recs recs (map)))
            (gbase (fx+ (if (xa-be-wasm-has-tg-p mc) 30 28) (if (xa-be-wasm-has-pages-p mc) 1 0)))
@@ -1614,12 +1617,14 @@
 (def xa-be-wasm-mcu-cand-p (td lib-p caps exps exts bclo-flbls ufns)
   (let ((wo (nth 8 td)))
     (and lib-p (pairp exps) (xa-obj-wasm-embedded-wo-p wo)
-         (equal (get wo "min-pages") 1)
+         (or (equal (get wo "min-pages") 1) (not (null (get wo "reloc"))))
          (null (get wo "stack-kib"))
          (null (get caps "uses-heap")) (null (get caps "uses-syms")) (null (get caps "uses-ext-ind"))
          (null (get caps "uses-arena")) (null (get caps "uses-ffi-cleanup"))
-         (null exts) (null bclo-flbls)
-         (xa-be-wasm-exps-scalar-only-p exps)
+         (or (null (get wo "reloc")) (null (get caps "uses-outbuf")))
+         (or (null exts) (and (not (null (get wo "reloc"))) (xa-wr-decls-ok-p exts)))
+         (null bclo-flbls)
+         (if (not (null (get wo "reloc"))) (xa-wr-decls-ok-p exps) (xa-be-wasm-exps-scalar-only-p exps))
          (xa-be-wasm-fns-no-high-tc-p ufns))))
 ;; Context-aware lowest shadow-stack address (8 KiB in compact-TC / 1-page MCU mode, 135168 otherwise).
 (def xa-be-wasm-shadow-lo-mc (mc) (if (xa-be-wasm-compact-mem-p mc) 8192 (xa-be-wasm-shadow-lo)))
@@ -1951,7 +1956,7 @@
 ;; True when the module tracks errors through `$g_leaf_err` (heap-free, BigInt-free, import-free `--wasm-no-eh` modules).
 (def xa-be-wasm-uses-leaf-err-p (mc)
   (let ((caps (get mc "caps")) (imps (get mc "imports")))
-    (and (xa-be-wasm-o mc "no-eh") (not (null caps)) (null (get caps "has-big"))
+    (and (xa-be-wasm-o mc "no-eh") (not (xa-be-wasm-o mc "reloc")) (not (null caps)) (null (get caps "has-big"))
          (or (null imps) (fx= (map-len imps) 0))
          (null (get caps "uses-heap")))))
 ;; Raw 61-bit overflow string matching `rt_d_msg_i64ovf` (reused at `xstr_<sid>+16` when already interned).

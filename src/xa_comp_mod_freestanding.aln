@@ -2933,7 +2933,11 @@
                  ("rt_ffi_write_u64_be" "rt_fs_write_u64_be_p" 8 val (store i64 (i64->ptr addr) 0 (bswap64 (call "rt_fs_val_to_u64" v))))
                  ("rt_ffi_write_f32_u" "rt_fs_write_f32_u_p" 4 f64 (store f32 (i64->ptr addr) 0 (f64->f32 v)))
                  ("rt_ffi_write_f64_u" "rt_fs_write_f64_u_p" 8 f64 (store f64 (i64->ptr addr) 0 v))) t nil)))
-    (xa-append-fast (xa-fsc-rt-core-forms) (xa-append-fast rds (xa-append-fast wrs (xa-append-fast (xa-fsc-rt-bulk-forms) (xa-fsc-rt-fp-forms)))))))
+    (xa-append-fast (xa-fsc-rt-core-forms)
+      (xa-append-fast rds
+        (xa-append-fast wrs
+          (xa-append-fast (xa-fsc-rt-bulk-forms)
+            (xa-append-fast (xa-fsc-rt-fp-forms) (xa-fsc-rt-fp-extra-forms))))))))
 
 ;; Filter `forms` keeping only routines whose name is present in visited set `vis`.
 (def- xa-fsc-pick-forms (forms vis acc)
