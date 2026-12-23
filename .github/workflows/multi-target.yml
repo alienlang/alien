@@ -246,13 +246,13 @@ jobs:
             WDIR=$(mktemp -d build/.warm.XXXXXX)
             echo "[warm-bootstrap] Seeding Stage-1 from cached alien-compiler, then proving explicit Stage-2 == Stage-3 on HEAD"
             if .ci-seed-cache/alien-compiler --call xa-compile-air-m4b-elf-packed \
-                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s1" \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s1" -- --compiler-host \
                && chmod +x "$WDIR/s1" \
                && "$WDIR/s1" --call xa-compile-air-m4b-elf-packed \
-                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s2" \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s2" -- --compiler-host \
                && chmod +x "$WDIR/s2" \
                && "$WDIR/s2" --call xa-compile-air-m4b-elf-packed \
-                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s3" \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s3" -- --compiler-host \
                && chmod +x "$WDIR/s3" \
                && cmp -s "$WDIR/s2" "$WDIR/s3"; then
               mv -f "$WDIR/s3" build/alien-compiler
@@ -269,7 +269,7 @@ jobs:
           else
             # Verify Makefile recognizes build/alien-compiler as up to date and build all tools in parallel.
             compiler_stamp=$(stat -c '%i:%y' build/alien-compiler)
-            make compiler NO_CACHE=1
+            make build/alien-compiler NO_CACHE=1
             test "$(stat -c '%i:%y' build/alien-compiler)" = "$compiler_stamp"
             make -j"$NPROC" NO_CACHE=1 COMPILER=build/alien-compiler tools build/alien-compiler-selftest
           fi
