@@ -1,7 +1,7 @@
-;;; lib/dsp_filter.aln -- Pure IIR/FIR filtering: RBJ biquads, TDF-II SOS cascades, zero-phase filtfilt,
+;;; lib/num/dsp_filter.aln -- Pure IIR/FIR filtering: RBJ biquads, TDF-II SOS cascades, zero-phase filtfilt,
 ;;; Butterworth design, windowed-sinc FIR design and filtering, polyphase rational resampling
 ;;; Usage:
-;;;   (import dsp_filter :as df)
+;;;   (import num.dsp_filter :as df)
 ;;;   (df/dsp-butter-sos 8 1000.0 48000.0 'lowpass)       ; -> (res/Result Sos str), scipy.signal.butter(output='sos')
 ;;;   (df/dsp-sos-filter sos x)                           ; -> (res/Result f64-vec str), scipy.signal.sosfilt
 ;;;   (df/dsp-sos-filtfilt sos x)                         ; -> zero-phase, scipy.signal.sosfiltfilt (odd padding)
@@ -15,7 +15,7 @@
 ;;; Second-order sections use scipy's layout [b0 b1 b2 a0 a1 a2] (a0 normalized to 1) and the same transposed
 ;;; direct form II arithmetic, so outputs match scipy.signal to the last bits.
 
-(module dsp_filter
+(module num.dsp_filter
   (export Sos sos-p sos-sections sos-coefs
           dsp-sos-new dsp-biquad-coeffs dsp-biquad-filter dsp-sos-filter dsp-sos-filter-zi dsp-sos-zi
           dsp-sos-filtfilt dsp-sos-filtfilt-pad dsp-sos-stable-p dsp-sos-gain-at
@@ -26,7 +26,7 @@
 
   (import result :as res)
   (import ml.math_pure :as mp)
-  (import dsp_core :as dc)
+  (import num.dsp_core :as dc)
 
   ;; A cascade of `sections` second-order sections, coefs row-major [sections x 6] as [b0 b1 b2 1 a1 a2].
   (struct Sos (sections i64) (coefs f64-vec))

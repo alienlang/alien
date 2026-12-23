@@ -4,7 +4,7 @@
 ;;; - `lower-comp`: stereo/multi-channel linked lookahead feed-forward compressor with peak-hold lookahead
 ;;;   window (`la` frames, covering both incoming and delayed peaks) and true dB-domain gain reduction
 ;;;   `gain = (thr / max(thr, env))^(1 - 1/ratio)` computed via IEEE-754 log2/exp2 polynomials (zero libm,
-;;;   zero `Inf/Inf` NaN, exact 1:1 bypass at `ratio = 1.0`, matching `lib/dsp.aln` `dsp-compress`).
+;;;   zero `Inf/Inf` NaN, exact 1:1 bypass at `ratio = 1.0`, matching `lib/num/dsp.aln` `dsp-compress`).
 ;;; - `lower-limiter`: stereo/multi-channel linked lookahead brickwall peak limiter holding peaks across the
 ;;;   full `la`-frame lookahead window so isolated & asymmetric transients receive exact linked stereo gain
 ;;;   without premature release, plus a rounding-backstop clamp guaranteeing `|y| <= ceil`.

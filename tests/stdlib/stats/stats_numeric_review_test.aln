@@ -3,7 +3,7 @@
 (import stats.core :as s)
 (import stats.dist :as sd)
 (import stats.num :as n)
-(import optim :as o)
+(import num.optim :as o)
 (import stats.trees :as tml)
 
 ;; Compares a Result to a finite reference with an absolute tolerance.

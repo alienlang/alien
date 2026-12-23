@@ -2,7 +2,7 @@
 (import result :as res)
 (import num.autodiff :as ad)
 (import num.autodiff_rev :as rev)
-(import nlsq :as lm)
+(import num.nlsq :as lm)
 (import ml.math_pure :as math)
 (import raster_math :as rm)
 

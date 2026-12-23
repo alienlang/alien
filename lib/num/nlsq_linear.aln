@@ -1,5 +1,5 @@
-;;; Deterministic packed normal equations and direct inline Cholesky for nlsq.
-(module nlsq_linear
+;;; Deterministic packed normal equations and direct inline Cholesky for num.nlsq.
+(module num.nlsq_linear
   (export normal-gradient normal-hessian normal-gradient-into! normal-hessian-into!
           normal-max-elems cholesky-step cholesky-step-ws! chol-factor-ws!
           predicted-decrease predicted-decrease-b predicted-decrease-gram-b cost-half-norm2 norm-inf)
