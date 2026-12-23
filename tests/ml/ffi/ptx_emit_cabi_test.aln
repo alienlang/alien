@@ -89,6 +89,14 @@
     (check! "negative u16 literal masked to 65535" (s/contains ptx "mov.u16 %vrhu0, 65535;"))
     (check! "ops PTX verifies" (eq (car (cg/verify-cabi-ptx ptx)) 'ok))))
 
+;; Checks each multi-entry mutant separately, preserving its failure label.
+(def- check-multi-entry-rejections! ((cases (list (tuple str str)))) -> bool !io
+  (if (null cases) t
+    (let ((row (car cases)))
+      (check! (cat "verify-cabi-ptx rejects " (at row 0))
+              (eq (car (cg/verify-cabi-ptx (at row 1))) 'err))
+      (check-multi-entry-rejections! (cdr cases)))))
+
 ;; Tests fail-closed validation in emit-cabi-module and multi-entry verify-cabi-ptx.
 (def- test-negative-validation () -> bool !io
   (let* ((bad-bool-ld (cg/emit-cabi-module 'sm_80
@@ -100,65 +108,34 @@
          (bad-atom (cg/emit-cabi-module 'sm_80
                      (list (cg/make-cabikernel "bad_at" (list (cg/cparam-ptr "p")) 32 nil nil
                              (list (cg/c-atom "" 'param 'add 'u32 (cg/c-var 'u64 "p") (cg/c-lit 'u32 1)))))))
-         (multi-bad-op (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                            ".visible .entry k0()\n{\n ret;\n}\n"
-                            ".visible .entry k1()\n{\n bogus.u32 %r0, 1;\n ret;\n}\n"))
-         (multi-bad-bra (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                             ".visible .entry k0()\n{\n ret;\n}\n"
-                             ".visible .entry k1()\n{\n bra L_MISSING;\n ret;\n}\n"))
-         (multi-bad-loc (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                             ".visible .entry k0()\n{\n ret;\n}\n"
-                             ".visible .entry k1()\n{\n ld.local.u32 %r0, [0];\n ret;\n}\n"))
-         (multi-bad-loc-tab (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                                 ".visible .entry k0()\n{\n ret;\n}\n"
-                                 ".visible .entry k1()\n{\n .local\t.b8 s[4];\n ret;\n}\n"))
-         (multi-bad-loc-cmt (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                                 ".visible .entry k0()\n{\n ret;\n}\n"
-                                 ".visible .entry k1()\n{\n /*c*/.local.b8 s[4];\n ret;\n}\n"))
-         (multi-dup-entry (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                               ".visible .entry k0()\n{\n ret;\n}\n"
-                               ".visible .entry k0()\n{\n ret;\n}\n"))
-         (multi-no-body (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                             ".visible .entry k0()\n"
-                             ".visible .entry k1()\n{\n ret;\n}\n"))
-         (multi-no-body-tab (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                                 ".visible\t.entry k0()\n"
-                                 ".visible .entry k1()\n{\n ret;\n}\n"))
-         (multi-no-body-cmt (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                                 "/*c*/ .visible .entry k0()\n"
-                                 ".visible .entry k1()\n{\n ret;\n}\n"
-                                 ".visible .entry k2()\n{\n ret;\n}\n"))
-         (multi-bad-semi (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                              ".visible .entry k0()\n{\n ret; bogus.u32 %r0, 1;\n}\n"
-                              ".visible .entry k1()\n{\n ret;\n}\n"))
-         (multi-cmt-hdr (cat "// .version 7.0\n// .target sm_80\n// .address_size 64\n"
-                             ".visible .entry k0()\n{\n ret;\n}\n"
-                             ".visible .entry k1()\n{\n ret;\n}\n"))
-         (multi-semi-decl (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                               ".visible .entry k0();\n{\n ret;\n}\n"
-                               ".visible .entry k1()\n{\n ret;\n}\n"))
-         (multi-bad-colon (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                               ".visible .entry k0()\n{\n bogus.u32 %r0:\n ret;\n}\n"
-                               ".visible .entry k1()\n{\n ret;\n}\n"))
-         (multi-ok (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
-                        ".visible .entry k0()\n{\nL0:\n bra L0;\n ret;\n}\n"
-                        ".visible .entry k1()\n{\n ret;\n}\n")))
+         (hdr ".version 7.0\n.target sm_80\n.address_size 64\n")
+         (e0 ".visible .entry k0()\n")
+         (e1 ".visible .entry k1()\n")
+         (ret-body "{\n ret;\n}\n")
+         (k0 (cat e0 ret-body)) (k1 (cat e1 ret-body))
+         (bad-k1 (lambda ((stmt str)) (cat hdr k0 e1 "{\n " stmt "\n ret;\n}\n")))
+         (mutants
+           (list
+             (vec "invalid opcode in multi-entry module" (bad-k1 "bogus.u32 %r0, 1;"))
+             (vec "undefined branch target in multi-entry module" (bad-k1 "bra L_MISSING;"))
+             (vec "ld.local.u32 in 2-entry module" (bad-k1 "ld.local.u32 %r0, [0];"))
+             (vec "tab-separated .local in 2-entry module" (bad-k1 ".local\t.b8 s[4];"))
+             (vec "comment-adjacent .local in 2-entry module" (bad-k1 "/*c*/.local.b8 s[4];"))
+             (vec "duplicate entry names" (cat hdr k0 k0))
+             (vec "entry declaration without body" (cat hdr e0 k1))
+             (vec "tab-separated entry declaration without body" (cat hdr ".visible\t.entry k0()\n" k1))
+             (vec "comment-prefixed entry declaration without body"
+                  (cat hdr "/*c*/ " e0 k1 ".visible .entry k2()\n" ret-body))
+             (vec "illegal opcode after ret; on same line" (cat hdr e0 "{\n ret; bogus.u32 %r0, 1;\n}\n" k1))
+             (vec "header directives only inside comments"
+                  (cat "// .version 7.0\n// .target sm_80\n// .address_size 64\n" k0 k1))
+             (vec "semicolon-ended entry declaration" (cat hdr ".visible .entry k0();\n" ret-body k1))
+             (vec "malformed label statement ending in ':'" (cat hdr e0 "{\n bogus.u32 %r0:\n ret;\n}\n" k1))))
+         (multi-ok (cat hdr e0 "{\nL0:\n bra L0;\n ret;\n}\n" k1)))
     (check! "rejects c-ld 'bool" (eq (car bad-bool-ld) 'err))
     (check! "rejects 64-bit register shift count" (eq (car bad-shift) 'err))
     (check! "rejects illegal atomic space" (eq (car bad-atom) 'err))
-    (check! "verify-cabi-ptx rejects invalid opcode in multi-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-op)) 'err))
-    (check! "verify-cabi-ptx rejects undefined branch target in multi-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-bra)) 'err))
-    (check! "verify-cabi-ptx rejects ld.local.u32 in 2-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-loc)) 'err))
-    (check! "verify-cabi-ptx rejects tab-separated .local in 2-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-loc-tab)) 'err))
-    (check! "verify-cabi-ptx rejects comment-adjacent .local in 2-entry module" (eq (car (cg/verify-cabi-ptx multi-bad-loc-cmt)) 'err))
-    (check! "verify-cabi-ptx rejects duplicate entry names" (eq (car (cg/verify-cabi-ptx multi-dup-entry)) 'err))
-    (check! "verify-cabi-ptx rejects entry declaration without body" (eq (car (cg/verify-cabi-ptx multi-no-body)) 'err))
-    (check! "verify-cabi-ptx rejects tab-separated entry declaration without body" (eq (car (cg/verify-cabi-ptx multi-no-body-tab)) 'err))
-    (check! "verify-cabi-ptx rejects comment-prefixed entry declaration without body" (eq (car (cg/verify-cabi-ptx multi-no-body-cmt)) 'err))
-    (check! "verify-cabi-ptx rejects illegal opcode after ret; on same line" (eq (car (cg/verify-cabi-ptx multi-bad-semi)) 'err))
-    (check! "verify-cabi-ptx rejects header directives only inside comments" (eq (car (cg/verify-cabi-ptx multi-cmt-hdr)) 'err))
-    (check! "verify-cabi-ptx rejects semicolon-ended entry declaration" (eq (car (cg/verify-cabi-ptx multi-semi-decl)) 'err))
-    (check! "verify-cabi-ptx rejects malformed label statement ending in ':'" (eq (car (cg/verify-cabi-ptx multi-bad-colon)) 'err))
+    (check-multi-entry-rejections! mutants)
     (check! "verify-cabi-ptx accepts valid 2-entry module" (equal (cg/verify-cabi-ptx multi-ok) '(ok . 2)))))
 
 ;; Verifies c-gelu-tanh-fast halves x before multiplying by (1 + tanh) so x=2^127 stays finite.
@@ -273,6 +250,22 @@
             (and (s/contains ptx89 "cvt.rn.satfinite.e4m3x2.f32")
                  (s/contains ptx89 "cvt.rn.f16x2.e4m3x2")))))
 
+;; Checks named sm_80 emission failures in fixture order.
+(def- check-sm80-emission-rejections! ((cases (list (tuple str any)))) -> bool !io
+  (if (null cases) t
+    (let ((row (car cases)))
+      (check! (cat "rejects " (at row 0))
+              (eq (car (cg/emit-cabi-module 'sm_80 (list (at row 1)))) 'err))
+      (check-sm80-emission-rejections! (cdr cases)))))
+
+;; Checks the O2 structure verifier first, then C-ABI, for each individual mutant.
+(def- all-structure-then-cabi-rejected-p ((ptxs (list str))) -> bool
+  (if (null ptxs) t
+    (let ((ptx (car ptxs)))
+      (and (eq (car (o2/verify-lowered-ptx-structure ptx)) 'err)
+           (eq (car (cg/verify-cabi-ptx ptx)) 'err)
+           (all-structure-then-cabi-rejected-p (cdr ptxs))))))
+
 ;; Tests c-tanhf-ieee, c-gelu-tanh-ieee, with-maxnreg, and strict negative validation across CABI & O2.
 (def- test-w3b-neg-and-ieee () -> bool !io
   (let* ((ps (list (cg/cparam-ptr "out") (cg/cparam-scalar "a" 'f32) (cg/cparam-scalar "u" 'u32)))
@@ -308,12 +301,15 @@
                      (list (cg/c-red-scoped 'bogus 'add 'u32 (cg/c-var 'u64 "out") (cg/c-lit 'u32 1)))))
          (k-bad-f64 (cg/make-cabikernel "bf64" ps 32 nil nil
                       (list (cg/c-let "d" 'f64 (cg/c-math-f64 'bogus (cg/c-lit 'f64 1.0))))))
-         (bad-warp ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n    bar.sync.warp 0;\n    ret;\n}\n")
-         (bad-warp2 ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n    bar.warp.sync 0, 1;\n    ret;\n}\n")
-         (bad-warp3 ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n    barrier.warp.sync 0;\n    ret;\n}\n")
-         (bad-dp4a-rnd ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n    .reg .f32 %f<4>;\n    dp4a.rn.f32.f32 %f0, %f1, %f2, %f3;\n    ret;\n}\n")
-         (bad-dp4a-reg ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n    .reg .f32 %f<4>;\n    dp4a.s32.s32 %f0, %f1, %f2, %f3;\n    ret;\n}\n")
-         (bad-dp4a-mask ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n    .reg .f32 %x<4>;\n    .reg .u32 %x9;\n    dp4a.s32.s32 %x0, %x1, %x2, %x3;\n    ret;\n}\n")
+         (mk (lambda ((body str))
+               (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n"
+                    body "\n    ret;\n}\n")))
+         (bad-warp (list (mk "    bar.sync.warp 0;") (mk "    bar.warp.sync 0, 1;")
+                         (mk "    barrier.warp.sync 0;")))
+         (bad-dp4a-rnd (mk "    .reg .f32 %f<4>;\n    dp4a.rn.f32.f32 %f0, %f1, %f2, %f3;"))
+         (bad-dp4a
+           (list (mk "    .reg .f32 %f<4>;\n    dp4a.s32.s32 %f0, %f1, %f2, %f3;")
+                 (mk "    .reg .f32 %x<4>;\n    .reg .u32 %x9;\n    dp4a.s32.s32 %x0, %x1, %x2, %x3;")))
          (bad-fp8-multi (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
                              ".visible .entry k0()\n{\n    ret;\n}\n"
                              ".visible .entry k1()\n{\n    .reg .b16 %h<2>;\n    .reg .f32 %f<2>;\n"
@@ -323,31 +319,20 @@
             (and (s/contains p-ie "\n.maxnreg 40\n")
                  (s/contains p-ie "setp.eq.f32 ")
                  (not (s/contains p-ie "tanh.approx"))))
-    (check! "rejects c-mul-wide i64<-u32" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-mw))) 'err))
-    (check! "rejects c-mul-wide u64<-u32 with u64 operands" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-mwo))) 'err))
-    (check! "rejects c-ldv global-release-gpu" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-ldv))) 'err))
-    (check! "rejects c-stv global-acquire" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-stv))) 'err))
-    (check! "rejects c-pred-ldv 256-bit global-acquire on sm_80" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-pldv))) 'err))
-    (check! "rejects c-pred-stv 256-bit global-relaxed on sm_80" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-pstv))) 'err))
-    (check! "rejects invalid c-fence" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-fn))) 'err))
-    (check! "rejects invalid c-membar" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-mb))) 'err))
-    (check! "rejects invalid c-red-scoped" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-rs))) 'err))
-    (check! "rejects invalid c-math-f64" (eq (car (cg/emit-cabi-module 'sm_80 (list k-bad-f64))) 'err))
+    (check-sm80-emission-rejections!
+      (list (vec "c-mul-wide i64<-u32" k-bad-mw)
+            (vec "c-mul-wide u64<-u32 with u64 operands" k-bad-mwo)
+            (vec "c-ldv global-release-gpu" k-bad-ldv) (vec "c-stv global-acquire" k-bad-stv)
+            (vec "c-pred-ldv 256-bit global-acquire on sm_80" k-bad-pldv)
+            (vec "c-pred-stv 256-bit global-relaxed on sm_80" k-bad-pstv)
+            (vec "invalid c-fence" k-bad-fn) (vec "invalid c-membar" k-bad-mb)
+            (vec "invalid c-red-scoped" k-bad-rs) (vec "invalid c-math-f64" k-bad-f64)))
     (check! "O2+CABI reject bar.sync.warp, 2-arg bar.warp.sync, barrier.warp.sync"
-            (and (eq (car (o2/verify-lowered-ptx-structure bad-warp)) 'err)
-                 (eq (car (cg/verify-cabi-ptx bad-warp)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-structure bad-warp2)) 'err)
-                 (eq (car (cg/verify-cabi-ptx bad-warp2)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-structure bad-warp3)) 'err)
-                 (eq (car (cg/verify-cabi-ptx bad-warp3)) 'err)))
+            (all-structure-then-cabi-rejected-p bad-warp))
     (check! "O2+CABI reject dp4a.rn.f32.f32"
-            (and (eq (car (o2/verify-lowered-ptx-structure bad-dp4a-rnd)) 'err)
-                 (eq (car (cg/verify-cabi-ptx bad-dp4a-rnd)) 'err)))
+            (all-structure-then-cabi-rejected-p (list bad-dp4a-rnd)))
     (check! "O2+CABI reject dp4a with float regs or masked scalar bank"
-            (and (eq (car (o2/verify-lowered-ptx-structure bad-dp4a-reg)) 'err)
-                 (eq (car (cg/verify-cabi-ptx bad-dp4a-reg)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-structure bad-dp4a-mask)) 'err)
-                 (eq (car (cg/verify-cabi-ptx bad-dp4a-mask)) 'err)))
+            (all-structure-then-cabi-rejected-p bad-dp4a))
     (check! "O2+CABI reject multi-entry FP8 on sm_80"
             (and (eq (car (o2/verify-lowered-ptx-isa bad-fp8-multi)) 'err)
                  (eq (car (cg/verify-cabi-ptx bad-fp8-multi)) 'err)))))
@@ -521,6 +506,14 @@
               (and (eq (car r) 'err) (s/contains (str (cdr r)) sub)))
       (check-err-sub! (cdr xs)))))
 
+;; Builds a single-result GIR guard case with its expected diagnostic.
+(def- expr-guard-case ((label str) (want str) (ps (list any)) (ty sym) (expr any)) -> (list any)
+  (list label want (emit-one "k" ps (list (cg/c-let "r" ty expr)))))
+
+;; Builds a static struct-param load mutant without duplicating its enclosing GIR.
+(def- param-load-guard-case ((label str) (want str) (ps (list any)) (ty sym) (off i64)) -> (list any)
+  (expr-guard-case label want ps ty (cg/c-param-ld ty "p" off)))
+
 ;; Checks fail-closed rejection of illegal unary, binary, bitcast, shfl, and param ops.
 (def- test-soundness-expr-guards () -> bool !io
   (let* ((ps1 (list (cg/cparam-ptr "out") (cg/cparam-scalar "x" 'u32)))
@@ -539,8 +532,7 @@
          (ld-f16 (cg/c-param-ld 'f16 "p" 0)) (ld-bf16 (cg/c-param-ld 'bf16 "p" 0))
          (cases
            (list
-             (list "neg bool" "illegal neg type" (emit-one "k" ps-b
-               (list (cg/c-let "r" 'bool (cg/c-unop 'bool 'neg vb)))))
+             (expr-guard-case "neg bool" "illegal neg type" ps-b 'bool (cg/c-unop 'bool 'neg vb))
              (list "neg u8" "illegal neg type" (emit-one "k" ps1
                (list (cg/c-let "a" 'u8 (cg/c-lit 'u8 1))
                      (cg/c-let "r" 'u8 (cg/c-unop 'u8 'neg (cg/c-var 'u8 "a"))))))
@@ -550,14 +542,10 @@
              (list "neg b8" "illegal neg type" (emit-one "k" ps-s
                (list (cg/c-let "a" 'b8 ld-b8)
                      (cg/c-let "r" 'b8 (cg/c-unop 'b8 'neg (cg/c-var 'b8 "a"))))))
-             (list "abs u32" "illegal abs type" (emit-one "k" ps1
-               (list (cg/c-let "r" 'u32 (cg/c-unop 'u32 'abs vx)))))
-             (list "not u32" "illegal not type" (emit-one "k" ps1
-               (list (cg/c-let "r" 'u32 (cg/c-unop 'u32 'not vx)))))
-             (list "bit-not bool" "illegal bit-not type" (emit-one "k" ps-b
-               (list (cg/c-let "r" 'bool (cg/c-unop 'bool 'bit-not vb)))))
-             (list "bit-not u8" "illegal bit-not type" (emit-one "k" ps1
-               (list (cg/c-let "r" 'u8 (cg/c-unop 'u8 'bit-not (cg/c-lit 'u8 1))))))
+             (expr-guard-case "abs u32" "illegal abs type" ps1 'u32 (cg/c-unop 'u32 'abs vx))
+             (expr-guard-case "not u32" "illegal not type" ps1 'u32 (cg/c-unop 'u32 'not vx))
+             (expr-guard-case "bit-not bool" "illegal bit-not type" ps-b 'bool (cg/c-unop 'bool 'bit-not vb))
+             (expr-guard-case "bit-not u8" "illegal bit-not type" ps1 'u8 (cg/c-unop 'u8 'bit-not (cg/c-lit 'u8 1)))
              (list "binop u8" "illegal 8-bit binop" (emit-one "k" ps1
                (list (cg/c-let "a" 'u8 (cg/c-lit 'u8 1))
                      (cg/c-let "r" 'u8
@@ -574,15 +562,10 @@
                (list (cg/c-let "a" 'b8 ld-b8)
                      (cg/c-let "r" 'b8
                        (cg/c-binop 'b8 'add (cg/c-var 'b8 "a") (cg/c-var 'b8 "a"))))))
-             (list "binop bool add" "illegal bool binop" (emit-one "k" ps-b
-               (list (cg/c-let "r" 'bool (cg/c-binop 'bool 'add vb vb)))))
-             (list "binop bool shl" "illegal bool binop" (emit-one "k" ps-b
-               (list (cg/c-let "r" 'bool (cg/c-binop 'bool 'shl vb u1)))))
-             (list "rem f32" "illegal float rem" (emit-one "k" ps-f
-               (list (cg/c-let "r" 'f32 (cg/c-binop 'f32 'rem vf (cg/c-lit 'f32 2.0))))))
-             (list "rem f64" "illegal float rem" (emit-one "k" ps-f64
-               (list (cg/c-let "r" 'f64
-                       (cg/c-binop 'f64 'rem vf64 (cg/c-lit 'f64 2.0))))))
+             (expr-guard-case "binop bool add" "illegal bool binop" ps-b 'bool (cg/c-binop 'bool 'add vb vb))
+             (expr-guard-case "binop bool shl" "illegal bool binop" ps-b 'bool (cg/c-binop 'bool 'shl vb u1))
+             (expr-guard-case "rem f32" "illegal float rem" ps-f 'f32 (cg/c-binop 'f32 'rem vf (cg/c-lit 'f32 2.0)))
+             (expr-guard-case "rem f64" "illegal float rem" ps-f64 'f64 (cg/c-binop 'f64 'rem vf64 (cg/c-lit 'f64 2.0)))
              (list "rem f16" "illegal float rem" (emit-one "k" ps-s
                (list (cg/c-let "h" 'f16 ld-f16)
                      (cg/c-let "r" 'f16
@@ -592,54 +575,36 @@
                      (cg/c-let "r" 'bf16
                        (cg/c-binop 'bf16 'rem (cg/c-var 'bf16 "h")
                                    (cg/c-var 'bf16 "h"))))))
-             (list "min-nan u32" "illegal NaN min/max" (emit-one "k" ps1
-               (list (cg/c-let "r" 'u32 (cg/c-binop 'u32 'min-nan vx u1)))))
-             (list "max-nan u32" "illegal NaN min/max" (emit-one "k" ps1
-               (list (cg/c-let "r" 'u32 (cg/c-binop 'u32 'max-nan vx u1)))))
-             (list "min-nan f64" "illegal NaN min/max" (emit-one "k" ps-f64
-               (list (cg/c-let "r" 'f64 (cg/c-binop 'f64 'min-nan vf64 vf64)))))
-             (list "max-nan f64" "illegal NaN min/max" (emit-one "k" ps-f64
-               (list (cg/c-let "r" 'f64 (cg/c-binop 'f64 'max-nan vf64 vf64)))))
-             (list "e2m1 lane -1" "out of range" (emit-one "k" ps1
-               (list (cg/c-let "r" 'f32 (cg/c-e2m1-lane vx -1)))))
-             (list "e2m1 lane 8" "out of range" (emit-one "k" ps1
-               (list (cg/c-let "r" 'f32 (cg/c-e2m1-lane vx 8)))))
-             (list "bitcast u64->f32" "illegal c-bitcast" (emit-one "k" ps-u64
-               (list (cg/c-let "r" 'f32 (cg/c-bitcast 'f32 'u64 vu64)))))
-             (list "bitcast u32->u64" "illegal c-bitcast" (emit-one "k" ps1
-               (list (cg/c-let "r" 'u64 (cg/c-bitcast 'u64 'u32 vx)))))
-             (list "bitcast u16->u32" "illegal c-bitcast" (emit-one "k" ps-u16
-               (list (cg/c-let "r" 'u32 (cg/c-bitcast 'u32 'u16 vu16)))))
-             (list "bitcast bool" "illegal c-bitcast" (emit-one "k" ps-b
-               (list (cg/c-let "r" 'bool (cg/c-bitcast 'bool 'bool vb)))))
-             (list "param-ld neg" "out of bounds" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'u32 (cg/c-param-ld 'u32 "p" -4)))))
-             (list "param-ld neg -1" "out of bounds" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'u8 (cg/c-param-ld 'u8 "p" -1)))))
-             (list "param-ld u8 oob 16" "out of bounds" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'u8 (cg/c-param-ld 'u8 "p" 16)))))
-             (list "param-ld u16 oob 15" "out of bounds" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'u16 (cg/c-param-ld 'u16 "p" 15)))))
-             (list "param-ld u32 oob 13" "out of bounds" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'u32 (cg/c-param-ld 'u32 "p" 13)))))
-             (list "param-ld f16x2 oob 13" "out of bounds" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'f16x2 (cg/c-param-ld 'f16x2 "p" 13)))))
-             (list "param-ld bf16x2 oob 13" "out of bounds" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'bf16x2 (cg/c-param-ld 'bf16x2 "p" 13)))))
-             (list "param-ld u64 oob 9" "out of bounds" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'u64 (cg/c-param-ld 'u64 "p" 9)))))
-             (list "param-ld bool" "illegal struct param" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'bool (cg/c-param-ld 'bool "p" 0)))))
-             (list "param-ld-dyn bool" "illegal struct param" (emit-one "k" ps-s
-               (list (cg/c-let "r" 'bool
-                       (cg/c-param-ld-dyn 'bool "p" (cg/c-lit 'u64 0))))))
-             (list "shfl u64" "c-shfl requires 32-bit" (emit-one "k" ps-u64
-               (list (cg/c-let "r" 'u64 (cg/c-shfl 'u64 'bfly vu64 u1 u31 um)))))
-             (list "shfl u16" "c-shfl requires 32-bit" (emit-one "k" ps-u16
-               (list (cg/c-let "r" 'u16 (cg/c-shfl 'u16 'bfly vu16 u1 u31 um)))))
-             (list "shfl bool" "c-shfl requires 32-bit" (emit-one "k" ps-b
-               (list (cg/c-let "r" 'bool (cg/c-shfl 'bool 'bfly vb u1 u31 um))))))))
+             (expr-guard-case "min-nan u32" "illegal NaN min/max" ps1 'u32 (cg/c-binop 'u32 'min-nan vx u1))
+             (expr-guard-case "max-nan u32" "illegal NaN min/max" ps1 'u32 (cg/c-binop 'u32 'max-nan vx u1))
+             (expr-guard-case "min-nan f64" "illegal NaN min/max" ps-f64 'f64 (cg/c-binop 'f64 'min-nan vf64 vf64))
+             (expr-guard-case "max-nan f64" "illegal NaN min/max" ps-f64 'f64 (cg/c-binop 'f64 'max-nan vf64 vf64))
+             (expr-guard-case "e2m1 lane -1" "out of range" ps1 'f32 (cg/c-e2m1-lane vx -1))
+             (expr-guard-case "e2m1 lane 8" "out of range" ps1 'f32 (cg/c-e2m1-lane vx 8))
+             (expr-guard-case "bitcast u64->f32" "illegal c-bitcast" ps-u64 'f32 (cg/c-bitcast 'f32 'u64 vu64))
+             (expr-guard-case "bitcast u32->u64" "illegal c-bitcast" ps1 'u64 (cg/c-bitcast 'u64 'u32 vx))
+             (expr-guard-case "bitcast u16->u32" "illegal c-bitcast" ps-u16 'u32 (cg/c-bitcast 'u32 'u16 vu16))
+             (expr-guard-case "bitcast bool" "illegal c-bitcast" ps-b 'bool (cg/c-bitcast 'bool 'bool vb))
+             (param-load-guard-case "param-ld neg" "out of bounds" ps-s 'u32 -4)
+             (param-load-guard-case "param-ld neg -1" "out of bounds" ps-s 'u8 -1)
+             (param-load-guard-case "param-ld u8 oob 16" "out of bounds" ps-s 'u8 16)
+             (param-load-guard-case "param-ld u16 oob 15" "out of bounds" ps-s 'u16 15)
+             (param-load-guard-case "param-ld u32 oob 13" "out of bounds" ps-s 'u32 13)
+             (param-load-guard-case "param-ld f16x2 oob 13" "out of bounds" ps-s 'f16x2 13)
+             (param-load-guard-case "param-ld bf16x2 oob 13" "out of bounds" ps-s 'bf16x2 13)
+             (param-load-guard-case "param-ld u64 oob 9" "out of bounds" ps-s 'u64 9)
+             (param-load-guard-case "param-ld bool" "illegal struct param" ps-s 'bool 0)
+             (expr-guard-case "param-ld-dyn bool" "illegal struct param" ps-s 'bool
+                              (cg/c-param-ld-dyn 'bool "p" (cg/c-lit 'u64 0)))
+             (expr-guard-case "shfl u64" "c-shfl requires 32-bit" ps-u64 'u64 (cg/c-shfl 'u64 'bfly vu64 u1 u31 um))
+             (expr-guard-case "shfl u16" "c-shfl requires 32-bit" ps-u16 'u16 (cg/c-shfl 'u16 'bfly vu16 u1 u31 um))
+             (expr-guard-case "shfl bool" "c-shfl requires 32-bit" ps-b 'bool (cg/c-shfl 'bool 'bfly vb u1 u31 um)))))
     (check-err-sub! cases)))
+
+;; Makes the two-statement fixture for a c-set type mismatch.
+(def- set-mismatch-case ((ps (list any)) (dst-ty sym) (dst any) (src-ty sym) (src any)) -> (list any)
+  (list (cat "c-set " (str dst-ty) "<-" (str src-ty)) "type mismatch"
+        (emit-one "k" ps (list (cg/c-let "a" dst-ty dst) (cg/c-set "a" src-ty src)))))
 
 ;; Checks fail-closed statement guards across c-set, reg-arrays, vector ld/st, and red/atom.
 (def- test-soundness-stmt-guards () -> bool !io
@@ -652,35 +617,23 @@
          (vs (cg/c-var 's32 "s")) (vf (cg/c-var 'f32 "f"))
          (vu64 (cg/c-var 'u64 "u64")) (vs64 (cg/c-var 's64 "s64"))
          (vf64 (cg/c-var 'f64 "f64")) (vb (cg/c-var 'bool "b"))
+         (vu16 (cg/c-var 'u16 "u16"))
          (u0 (cg/c-lit 'u32 0)) (u1 (cg/c-lit 'u32 1)) (u2 (cg/c-lit 'u32 2))
          (neg-cases
            (list
-             (list "c-set u32<-f32" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'u32 u0) (cg/c-set "a" 'f32 vf))))
-             (list "c-set s32<-f32" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 's32 vs) (cg/c-set "a" 'f32 vf))))
-             (list "c-set f32<-u32" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'f32 vf) (cg/c-set "a" 'u32 vu))))
-             (list "c-set f32<-s32" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'f32 vf) (cg/c-set "a" 's32 vs))))
-             (list "c-set u64<-f64" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'u64 vu64) (cg/c-set "a" 'f64 vf64))))
-             (list "c-set s64<-f64" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 's64 vs64) (cg/c-set "a" 'f64 vf64))))
-             (list "c-set f64<-u64" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'f64 vf64) (cg/c-set "a" 'u64 vu64))))
-             (list "c-set f64<-s64" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'f64 vf64) (cg/c-set "a" 's64 vs64))))
-             (list "c-set u32<-u64" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'u32 u0) (cg/c-set "a" 'u64 vu64))))
-             (list "c-set u16<-u32" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'u16 (cg/c-var 'u16 "u16")) (cg/c-set "a" 'u32 vu))))
-             (list "c-set u32<-bool" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'u32 u0) (cg/c-set "a" 'bool vb))))
-             (list "c-set u16<-bool" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'u16 (cg/c-var 'u16 "u16")) (cg/c-set "a" 'bool vb))))
-             (list "c-set u64<-bool" "type mismatch" (emit-one "k" ps
-               (list (cg/c-let "a" 'u64 vu64) (cg/c-set "a" 'bool vb))))
+             (set-mismatch-case ps 'u32 u0 'f32 vf)
+             (set-mismatch-case ps 's32 vs 'f32 vf)
+             (set-mismatch-case ps 'f32 vf 'u32 vu)
+             (set-mismatch-case ps 'f32 vf 's32 vs)
+             (set-mismatch-case ps 'u64 vu64 'f64 vf64)
+             (set-mismatch-case ps 's64 vs64 'f64 vf64)
+             (set-mismatch-case ps 'f64 vf64 'u64 vu64)
+             (set-mismatch-case ps 'f64 vf64 's64 vs64)
+             (set-mismatch-case ps 'u32 u0 'u64 vu64)
+             (set-mismatch-case ps 'u16 vu16 'u32 vu)
+             (set-mismatch-case ps 'u32 u0 'bool vb)
+             (set-mismatch-case ps 'u16 vu16 'bool vb)
+             (set-mismatch-case ps 'u64 vu64 'bool vb)
              (list "c-ra-set u32<-f32" "invalid reg-array set" (emit-one "k" ps
                (list (cg/c-reg-array "a" 'u32 2) (cg/c-ra-set "a" 'f32 0 vf))))
              (list "c-ra-get f32<-u32" "invalid reg-array access" (emit-one "k" ps
@@ -972,6 +925,12 @@
                    (s/contains ptx "mov.b32 %tf0, %vrb2;")
                    (not (s/contains ptx "mov.u32 %vf")))))))
 
+;; Tests each body in its own module and stops at the first unexpected ISA verdict.
+(def- all-isa-bodies-p ((header str) (bodies (list str)) (want sym)) -> bool
+  (if (null bodies) t
+    (and (eq (car (o2/verify-lowered-ptx-isa (cat header (car bodies) "\n    ret;\n}\n"))) want)
+         (all-isa-bodies-p header (cdr bodies) want))))
+
 ;; Verifies O2 .reg type/vector limits, malformed .reg, ptxas overlap/lookup, and immediates.
 (def- test-o2-reg-and-imm-guards () -> bool !io
   (let* ((h70 ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n")
@@ -990,27 +949,6 @@
                          "    .reg .v4 .f32 %c3; .reg .v4 .f16x2 %c4;\n    ret;\n}\n"))
          (ok-v2-64 (cat h70 "    .reg .v2 .b64 %d0; .reg .v2 .u64 %d1;\n"
                         "    .reg .v2 .s64 %d2; .reg .v2 .f64 %d3;\n    ret;\n}\n"))
-         (bad-v2-p (cat h70 "    .reg .v2 .pred %p0;\n    ret;\n}\n"))
-         (bad-v4-p (cat h70 "    .reg .v4 .pred %p0;\n    ret;\n}\n"))
-         (bad-v4-b64 (cat h70 "    .reg .v4 .b64 %d0;\n    ret;\n}\n"))
-         (bad-v4-u64 (cat h70 "    .reg .v4 .u64 %d0;\n    ret;\n}\n"))
-         (bad-v4-s64 (cat h70 "    .reg .v4 .s64 %d0;\n    ret;\n}\n"))
-         (bad-v4-f64 (cat h70 "    .reg .v4 .f64 %d0;\n    ret;\n}\n"))
-         (bad-v2-128 (cat h83 "    .reg .v2 .b128 %q0;\n    ret;\n}\n"))
-         (bad-v4-128 (cat h83 "    .reg .v4 .b128 %q0;\n    ret;\n}\n"))
-         (bad-bf16 (cat h70 "    .reg .bf16 %h0;\n    ret;\n}\n"))
-         (bad-bf16x2 (cat h70 "    .reg .bf16x2 %r0;\n    ret;\n}\n"))
-         (bad-v2-bf (cat h70 "    .reg .v2 .bf16 %h0;\n    ret;\n}\n"))
-         (bad-v4-bf2 (cat h70 "    .reg .v4 .bf16x2 %r0;\n    ret;\n}\n"))
-         (bad-v8 (cat h70 "    .reg .v8 .b32 %r0;\n    ret;\n}\n"))
-         (bad-reg-ns (cat h70 "    .reg .b32 %r0\n    ret;\n}\n"))
-         (bad-reg-ty (cat h70 "    .reg .bogus %r0;\n    ret;\n}\n"))
-         (bad-reg-nd (cat h70 "    .reg xb32 %r0;\n    ret;\n}\n"))
-         (bad-reg-bare (cat h70 "    .reg\n    ret;\n}\n"))
-         (ok-reg-tab (cat h70 "    .reg\t.b32 %r0;\n    bar.warp.sync %r0;\n    ret;\n}\n"))
-         (bad-vec-w (cat h70 "    .reg .v2 .u32 %vu;\n    bar.warp.sync %vu;\n    ret;\n}\n"))
-         (bad-vec-dp (cat h70 "    .reg .v4 .b32 %vb;\n    .reg .u32 %r<4>;\n"
-                          "    dp4a.s32.s32 %vb, %r1, %r2, %r3;\n    ret;\n}\n"))
          (ok-vec-bank (cat h70 "    .reg .v4 .u32 %v<4>;\n    .reg .u32 %r<4>;\n"
                            "    dp4a.s32.s32 %v01.w, %v01.x, %r2, %r3;\n    ret;\n}\n"))
          (bad-vec-lane (cat h70 "    .reg .v2 .u32 %v;\n"
@@ -1027,36 +965,27 @@
                        "    bar.warp.sync -1U;\n    bar.warp.sync -0U;\n"
                        "    bar.warp.sync 4294967296;\n    bar.warp.sync 0x100000000;\n"
                        "    bar.warp.sync -2147483649;\n"
-                       "    dp4a.s32.s32 %r0, 4294967296, %r2, %r3;\n    ret;\n}\n"))
-         (bad-imm-x (cat h70 "    bar.warp.sync 0x;\n    ret;\n}\n"))
-         (bad-imm-b (cat h70 "    bar.warp.sync 0b;\n    ret;\n}\n"))
-         (bad-imm-b2 (cat h70 "    bar.warp.sync 0b12;\n    ret;\n}\n")))
+                       "    dp4a.s32.s32 %r0, 4294967296, %r2, %r3;\n    ret;\n}\n")))
     (check! "O2 accepts all 18 scalar .reg types, 12 .v4 <=32b, and 4 .v2 64b forms"
             (and (eq (car (o2/verify-lowered-ptx-isa ok-sc-all)) 'ok)
                  (eq (car (o2/verify-lowered-ptx-isa ok-v4-all)) 'ok)
                  (eq (car (o2/verify-lowered-ptx-isa ok-v2-64)) 'ok)))
     (check! "O2 rejects .v2/.v4 .pred, >128b vectors, .bf16/.bf16x2, and .v8 .reg decls"
-            (and (eq (car (o2/verify-lowered-ptx-isa bad-v2-p)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-p)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-b64)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-u64)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-s64)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-f64)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v2-128)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-128)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-bf16)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-bf16x2)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v2-bf)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v4-bf2)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-v8)) 'err)))
+            (and (all-isa-bodies-p h70
+                   '("    .reg .v2 .pred %p0;" "    .reg .v4 .pred %p0;"
+                     "    .reg .v4 .b64 %d0;" "    .reg .v4 .u64 %d0;"
+                     "    .reg .v4 .s64 %d0;" "    .reg .v4 .f64 %d0;") 'err)
+                 (all-isa-bodies-p h83 '("    .reg .v2 .b128 %q0;" "    .reg .v4 .b128 %q0;") 'err)
+                 (all-isa-bodies-p h70
+                   '("    .reg .bf16 %h0;" "    .reg .bf16x2 %r0;" "    .reg .v2 .bf16 %h0;"
+                     "    .reg .v4 .bf16x2 %r0;" "    .reg .v8 .b32 %r0;") 'err)))
     (check! "O2 fails closed on malformed .reg, accepts tab .reg, blocks vector ops"
-            (and (eq (car (o2/verify-lowered-ptx-isa bad-reg-ns)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-ty)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-nd)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-reg-bare)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa ok-reg-tab)) 'ok)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-vec-w)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-vec-dp)) 'err)))
+            (and (all-isa-bodies-p h70
+                   '("    .reg .b32 %r0" "    .reg .bogus %r0;" "    .reg xb32 %r0;" "    .reg") 'err)
+                 (all-isa-bodies-p h70 '("    .reg\t.b32 %r0;\n    bar.warp.sync %r0;") 'ok)
+                 (all-isa-bodies-p h70
+                   '("    .reg .v2 .u32 %vu;\n    bar.warp.sync %vu;"
+                     "    .reg .v4 .b32 %vb;\n    .reg .u32 %r<4>;\n    dp4a.s32.s32 %vb, %r1, %r2, %r3;") 'err)))
     (check! "O2 resolves a padded vector-bank lane but rejects an invalid lane suffix"
             (and (eq (car (o2/verify-lowered-ptx-isa ok-vec-bank)) 'ok)
                  (eq (car (o2/verify-lowered-ptx-isa bad-vec-lane)) 'err)))
@@ -1067,9 +996,8 @@
                  (eq (car (o2/verify-lowered-ptx-isa bad-db-w)) 'err)
                  (eq (car (o2/verify-lowered-ptx-isa ok-imms)) 'ok)
                  (eq (car (pp/ptx-parse ok-imms)) 'ok)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-imm-x)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-imm-b)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa bad-imm-b2)) 'err)))))
+                 (all-isa-bodies-p h70
+                   '("    bar.warp.sync 0x;" "    bar.warp.sync 0b;" "    bar.warp.sync 0b12;") 'err)))))
 
 ;; Helper emitting a single-kernel sm_80 module with common typed parameters.
 (def- emit-guard-k ((nm str) (body (list any))) -> (pair sym any)
@@ -1185,7 +1113,6 @@
 ;; Pins same-width CABI class parity, c-set/c-ra-set alias checks, and O2 .reg limits.
 (def- test-o2-and-cabi-class-pins () -> bool !io
   (let* ((h ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n")
-         (e "\n    ret;\n}\n")
          (bad-cv-sw (emit-guard-k "b_cvsw"
                       (list (cg/c-let "x" 's32 (cg/c-var 's32 "u")))))
          (bad-cc-sw (emit-guard-k "b_ccsw"
@@ -1209,12 +1136,7 @@
                            (cg/c-set "fh" 'b32 (cg/c-var 'f32 "a")))))
          (bad-rs-al (emit-guard-k "b_rsal"
                       (list (cg/c-reg-array "ra" 'b32 2)
-                            (cg/c-ra-set "ra" 'f16x2 0 (cg/c-var 'f32 "a")))))
-         (r-tf32 (cat h "    .reg .tf32 %r0;" e))
-         (r-e4m3 (cat h "    .reg .e4m3 %r0;" e))
-         (r-e5m2 (cat h "    .reg .e5m2 %r0;" e))
-         (r-f128 (cat h "    .reg .f128 %r0;" e))
-         (r-b4 (cat h "    .reg .b4 %r0;" e)))
+                            (cg/c-ra-set "ra" 'f16x2 0 (cg/c-var 'f32 "a"))))))
     (check! "CABI rejects same-width wrong-class decl parity at all 5 sites"
             (and (eq (car bad-cv-sw) 'err) (eq (car bad-cc-sw) 'err)
                  (eq (car bad-rg-sw) 'err) (eq (car bad-cs-sw) 'err)
@@ -1225,11 +1147,9 @@
                  (s/contains (cdr ok-cs-al) "mov.b32 %vrb1, %vf0;")
                  (eq (car bad-rs-al) 'err)))
     (check! "O2 rejects .tf32/.e4m3/.e5m2/.f128/.b4 .reg decls"
-            (and (eq (car (o2/verify-lowered-ptx-isa r-tf32)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa r-e4m3)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa r-e5m2)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa r-f128)) 'err)
-                 (eq (car (o2/verify-lowered-ptx-isa r-b4)) 'err)))))
+            (all-isa-bodies-p h
+              '("    .reg .tf32 %r0;" "    .reg .e4m3 %r0;" "    .reg .e5m2 %r0;"
+                "    .reg .f128 %r0;" "    .reg .b4 %r0;") 'err))))
 
 ;; Checks each scalar declaration independently so one rejection cannot mask another.
 (def- check-reg-types! ((h str) (types (list str)) (want sym)) -> bool !io
@@ -1491,6 +1411,12 @@
        "ld.param.u64 %rd0, [p_a];\n" body "\nret;\n}\n"
        ".visible .entry k1()\n{\nret;\n}\n"))
 
+;; Rejects each body in its own two-entry module under the given PTX version and target.
+(def- all-cabi-ptx2-rejected-p ((ver str) (target str) (bodies (list str))) -> bool
+  (if (null bodies) t
+    (and (eq (car (cg/verify-cabi-ptx (mk-ptx2 ver target (car bodies)))) 'err)
+         (all-cabi-ptx2-rejected-p ver target (cdr bodies)))))
+
 ;; Verifies R1 verifier hardening: multi-entry OOB reg & tcgen05 width/wait/ncols/target/floors, per-root mods, and header spoofing.
 (def- test-w3c-r1-verifier-hardening () -> bool !io
   (let* ((k-oob (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
@@ -1515,13 +1441,13 @@
             (and (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.6" "sm_100" "tcgen05.fence::before_thread_sync;"))) 'err)
                  (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.8" "sm_103" "tcgen05.fence::before_thread_sync;"))) 'err)
                  (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.7" "sm_120" "tcgen05.fence::before_thread_sync;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r0], 33;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %b0, 96;"))) 'err)))
+                 (all-cabi-ptx2-rejected-p "9.0" "sm_100f"
+                   '("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r0], 33;"
+                     "tcgen05.dealloc.cta_group::1.sync.aligned.b32 %b0, 96;"))))
     (check! "per-root modifiers reject ld.st, ld.mma, st.commit, atom.alloc, red.v2.u32, cvt.rn.u32.u32, and op-less cp.reduce"
-            (and (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "ld.st.global.u32 %r0, [%rd0];"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "ld.mma.global.u32 %r0, [%rd0];"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "st.commit.global.u32 [%rd0], %r0;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "atom.alloc.global.add.u32 %r0, [%rd0], %r1;"))) 'err)
+            (and (all-cabi-ptx2-rejected-p "7.0" "sm_80"
+                   '("ld.st.global.u32 %r0, [%rd0];" "ld.mma.global.u32 %r0, [%rd0];"
+                     "st.commit.global.u32 [%rd0], %r0;" "atom.alloc.global.add.u32 %r0, [%rd0], %r1;"))
                  (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.1" "sm_90" "red.global.add.v2.u32 [%rd0], {%r0, %r1};"))) 'err)
                  (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "cvt.rn.u32.u32 %r0, %r1;"))) 'err)
                  (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "cp.reduce.async.bulk.tensor.3d.global.shared::cta.tile.bulk_group [%rd0, {%r0, %r1, %r2}], [%r3];"))) 'err)))
@@ -1623,32 +1549,34 @@
          (k-b16-89 (cat ".version 8.6\n.target sm_89\n.address_size 64\n.visible .entry k0()\n{\n"
                         ".reg .b16 %h<2>;\n.reg .f32 %f<2>;\ncvt.rz.satfinite.ue8m0x2.f32 %h0, %f0, %f1;\nret;\n}\n")))
     (check! "CFG TMEM worklist rejects predicated wait, branch-over-wait, early ret, loop back-edge, and st clobber"
-            (and (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.ld.sync.aligned.32x32b.x2.b32 {%b0, %b1}, [%b2];\n@%p0 tcgen05.wait::ld.sync.aligned;\nmov.b32 %b3, %b0;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.ld.sync.aligned.32x32b.x2.b32 {%b0, %b1}, [%b2];\nbra L_SK;\ntcgen05.wait::ld.sync.aligned;\nL_SK:\nmov.b32 %b3, %b0;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.ld.sync.aligned.32x32b.x2.b32 {%b0, %b1}, [%b2];\nret;\nL_D:\ntcgen05.wait::ld.sync.aligned;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "L_LP:\nmov.b32 %b3, %b0;\ntcgen05.ld.sync.aligned.32x32b.x2.b32 {%b0, %b1}, [%b2];\n@%p0 bra L_LP;\ntcgen05.wait::ld.sync.aligned;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.st.sync.aligned.32x32b.x2.b32 [%b2], {%b0, %b1};\nmov.b32 %b0, 0;\ntcgen05.wait::st.sync.aligned;"))) 'err)))
+            (all-cabi-ptx2-rejected-p "9.0" "sm_100f"
+              '("tcgen05.ld.sync.aligned.32x32b.x2.b32 {%b0, %b1}, [%b2];\n@%p0 tcgen05.wait::ld.sync.aligned;\nmov.b32 %b3, %b0;"
+                "tcgen05.ld.sync.aligned.32x32b.x2.b32 {%b0, %b1}, [%b2];\nbra L_SK;\ntcgen05.wait::ld.sync.aligned;\nL_SK:\nmov.b32 %b3, %b0;"
+                "tcgen05.ld.sync.aligned.32x32b.x2.b32 {%b0, %b1}, [%b2];\nret;\nL_D:\ntcgen05.wait::ld.sync.aligned;"
+                "L_LP:\nmov.b32 %b3, %b0;\ntcgen05.ld.sync.aligned.32x32b.x2.b32 {%b0, %b1}, [%b2];\n@%p0 bra L_LP;\ntcgen05.wait::ld.sync.aligned;"
+                "tcgen05.st.sync.aligned.32x32b.x2.b32 [%b2], {%b0, %b1};\nmov.b32 %b0, 0;\ntcgen05.wait::st.sync.aligned;")))
     (check! "single-entry CFG restore and unconditional cp.async byte-width bounds hold"
             (and (eq (car (cg/verify-cabi-ptx k-1cp)) 'err)
                  (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "cp.async.cg.shared.global [%r0], [%rd0], 8;\ncp.async.commit_group;\ncp.async.wait_group 0;"))) 'err)))
     (check! "strict per-root modifiers, TMEM operand arity/classes, mov.bN width, and cvt matrix hold"
-            (and (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "add.tile.u32 %r0, %r1, %r2;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "ld.m16n8k16.global.u32 %r0, [%rd0];"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "add.3d.u32 %r0, %r1, %r2;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.bogus.tile.bulk_group [%rd0, {%r0, %r1, %r2}], [%r3];"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.min.tile.bulk_group [%rd0, {%r0, %r1, %r2}], [%r3];"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "cp.async.bulk.tensor.m16n8k16.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r0], [%rd0, {%r1, %r2, %r3}], [%r4];"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.1" "sm_90" "red.global.v4.f32 [%rd0], {%f0, %f1, %f2, %f3};"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.1" "sm_90" "red.shared.add.v4.f32 [%r0], {%f0, %f1, %f2, %f3};"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.1" "sm_90" "red.global.max.v4.f32 [%rd0], {%f0, %f1, %f2, %f3};"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.1" "sm_90" "red.global.add.v4.f32 [%rd0], {%f0, %f1, %f2};"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.wait::ld.sync.aligned %r0;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.ld.sync.aligned.32x32b.x1.b32 {%p0}, [%b1];\ntcgen05.wait::ld.sync.aligned;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.ld.sync.aligned.32x32b.x2.b32 [%b2], {%b0, %b1};\ntcgen05.wait::ld.sync.aligned;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "9.0" "sm_100f" "tcgen05.mma.cta_group::1.kind::f16 %b0, %rd0, %rd1, %r0, 7;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "mov.b32 %f0, %rd0;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "cvt.rna.u32.u32 %r0, %r1;"))) 'err)
-                 (eq (car (cg/verify-cabi-ptx (mk-ptx2 "7.0" "sm_80" "cvt.s32.f32 %r0, %f0;"))) 'err)))
+            (and (all-cabi-ptx2-rejected-p "7.0" "sm_80"
+                   '("add.tile.u32 %r0, %r1, %r2;" "ld.m16n8k16.global.u32 %r0, [%rd0];" "add.3d.u32 %r0, %r1, %r2;"))
+                 (all-cabi-ptx2-rejected-p "9.0" "sm_100f"
+                   '("cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.bogus.tile.bulk_group [%rd0, {%r0, %r1, %r2}], [%r3];"
+                     "cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.min.tile.bulk_group [%rd0, {%r0, %r1, %r2}], [%r3];"
+                     "cp.async.bulk.tensor.m16n8k16.shared::cta.global.tile.mbarrier::complete_tx::bytes [%r0], [%rd0, {%r1, %r2, %r3}], [%r4];"))
+                 (all-cabi-ptx2-rejected-p "8.1" "sm_90"
+                   '("red.global.v4.f32 [%rd0], {%f0, %f1, %f2, %f3};"
+                     "red.shared.add.v4.f32 [%r0], {%f0, %f1, %f2, %f3};"
+                     "red.global.max.v4.f32 [%rd0], {%f0, %f1, %f2, %f3};"
+                     "red.global.add.v4.f32 [%rd0], {%f0, %f1, %f2};"))
+                 (all-cabi-ptx2-rejected-p "9.0" "sm_100f"
+                   '("tcgen05.wait::ld.sync.aligned %r0;"
+                     "tcgen05.ld.sync.aligned.32x32b.x1.b32 {%p0}, [%b1];\ntcgen05.wait::ld.sync.aligned;"
+                     "tcgen05.ld.sync.aligned.32x32b.x2.b32 [%b2], {%b0, %b1};\ntcgen05.wait::ld.sync.aligned;"
+                     "tcgen05.mma.cta_group::1.kind::f16 %b0, %rd0, %rd1, %r0, 7;"))
+                 (all-cabi-ptx2-rejected-p "7.0" "sm_80"
+                   '("mov.b32 %f0, %rd0;" "cvt.rna.u32.u32 %r0, %r1;" "cvt.s32.f32 %r0, %f0;"))))
     (check! "exact ISA floors and module header/extern ordering hold"
             (and (eq (car (cg/verify-cabi-ptx (mk-ptx2 "8.4" "sm_80" "mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.f32.bf16.bf16.f32 {%f0,%f1,%f2,%f3}, {%b0,%b1,%b2,%b3}, {%b4,%b5,%b6,%b7}, {%f4,%f5,%f6,%f7}, %b0, 0x0;"))) 'err)
                  (equal (cg/verify-cabi-ptx (mk-ptx2 "8.5" "sm_80" "mma.sp::ordered_metadata.sync.aligned.m16n8k32.row.col.f32.bf16.bf16.f32 {%f0,%f1,%f2,%f3}, {%b0,%b1,%b2,%b3}, {%b4,%b5,%b6,%b7}, {%f4,%f5,%f6,%f7}, %b0, 0x0;")) '(ok . 2))
@@ -3625,30 +3553,22 @@
                  (eq (car (cg/verify-cabi-ptx m-oct-ov)) 'err)
                  (eq (car r-nest-pop) 'err)
                  (s/contains (str (cdr r-nest-pop)) "match.any.sync.b32")
-                 (eq (car (cg/verify-cabi-ptx
-                            (mk-ptx2 "7.0" "sm_80" "match.any.b32 %r0, %r1, 0xffffffff;")))
-                     'err)
-                 (eq (car (cg/verify-cabi-ptx
-                            (mk-ptx2 "7.0" "sm_80" "match.any.sync.b32 %r0, %r1;")))
-                     'err)
-                 (eq (car (cg/verify-cabi-ptx
-                            (mk-ptx2 "7.0" "sm_80"
-                              "match.any.sync.b32 %f0, %r1, 0xffffffff;")))
-                     'err)
-                 (eq (car (cg/verify-cabi-ptx
-                            (mk-ptx2 "7.0" "sm_80"
-                              "match.any.sync.b32 %r0, %f1, 0xffffffff;")))
-                     'err)
-                 (eq (car (cg/verify-cabi-ptx
-                            (mk-ptx2 "7.0" "sm_80"
-                              "match.any.sync.b32 %rd0, %r1, 0xffffffff;")))
-                     'err)
-                 (eq (car (cg/verify-cabi-ptx
-                            (mk-ptx2 "7.0" "sm_80" "match.any.sync.b32 %r0, %r1, %rd0;")))
-                     'err)
-                 (eq (car (cg/verify-cabi-ptx
-                            (mk-ptx2 "7.0" "sm_80" "match.any.sync.b32 %r0, %r1, 0xzzzz;")))
-                     'err)))))
+                 (all-cabi-ptx2-rejected-p "7.0" "sm_80"
+                   '("match.any.b32 %r0, %r1, 0xffffffff;"
+                     "match.any.sync.b32 %r0, %r1;"
+                     "match.any.sync.b32 %f0, %r1, 0xffffffff;"
+                     "match.any.sync.b32 %r0, %f1, 0xffffffff;"
+                     "match.any.sync.b32 %rd0, %r1, 0xffffffff;"
+                     "match.any.sync.b32 %r0, %r1, %rd0;"
+                     "match.any.sync.b32 %r0, %r1, 0xzzzz;"))))))
+
+;; Checks one kernel per emission, using the default version only for nil.
+(def- all-cabi-kernels-rejected-p ((target sym) (ver (? str)) (kernels (list any))) -> bool
+  (if (null kernels) t
+    (let* ((one (list (car kernels)))
+           (r (if (null ver) (cg/emit-cabi-module target one)
+                (cg/emit-cabi-module-ver target ver one))))
+      (and (eq (car r) 'err) (all-cabi-kernels-rejected-p target ver (cdr kernels))))))
 
 ;; Verifies Wave 5B Batch 2 R2/R3/R4/R5 strict GIR compiler & verifier validation: c-nanosleep (incl. non-fixnum/u32-overflow/sm80+7.0),
 ;; c-bar-red-or, c-match-any (incl. verify-cabi-ptx .target whitespace, .reg 32b-int types, <=10-digit O(1) param lookup cap, multi-stmt lines),
@@ -3732,33 +3652,19 @@
       (and
         (eq (car (cg/emit-cabi-module-ver 'sm_75 "7.0" (list k-ns))) 'err)
         (eq (car (cg/emit-cabi-module-ver 'sm_80 "6.5" (list k-ns))) 'err)
-        (eq (car (cg/emit-cabi-module-ver 'sm_80 "7.0" (list k-ns-neg))) 'err)
-        (eq (car (cg/emit-cabi-module-ver 'sm_80 "7.0" (list k-ns-flt))) 'err)
-        (eq (car (cg/emit-cabi-module-ver 'sm_80 "7.0" (list k-ns-big))) 'err)
-        (eq (car (cg/emit-cabi-module-ver 'sm_80 "7.0" (list k-ns-ty))) 'err)
+        (all-cabi-kernels-rejected-p 'sm_80 "7.0" (list k-ns-neg k-ns-flt k-ns-big k-ns-ty))
         (eq (car (cg/emit-cabi-module-ver 'sm_80 "7.3" (list k-l2))) 'err)
         (eq (car (cg/emit-cabi-module-ver 'sm_75 "7.4" (list k-l2))) 'err)
         (eq (car (cg/emit-cabi-module-ver 'sm_80 "7.3" (list k-ev))) 'err)
         (eq (car (cg/emit-cabi-module-ver 'sm_75 "7.4" (list k-ev))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-ord-gpu2))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-ord-gpu4))) 'err)
+        (all-cabi-kernels-rejected-p 'sm_80 nil (list k-ord-gpu2 k-ord-gpu4))
         (eq (car (cg/emit-cabi-module-ver 'sm_50 "6.0" (list k-ord-sys2))) 'err)
         (eq (car (cg/emit-cabi-module-ver 'sm_100 "8.8" (list k-ord-256))) 'err)
         (eq (car (cg/emit-cabi-module-ver 'sm_50 "7.0" (list k-br))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-br-id))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-br-ty))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-br-pt))) 'err)
+        (all-cabi-kernels-rejected-p 'sm_80 nil (list k-br-id k-br-ty k-br-pt))
         (eq (car (cg/emit-cabi-module-ver 'sm_50 "7.0" (list k-ma))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-ma-vt))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-ma-mt))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-raw-kw))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-raw-dig))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-raw-dup))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-raw-gir))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-raw-us))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-raw-lbl))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-raw-ds))) 'err)
-        (eq (car (cg/emit-cabi-module 'sm_80 (list k-raw-sm))) 'err)))
+        (all-cabi-kernels-rejected-p 'sm_80 nil
+          (list k-ma-vt k-ma-mt k-raw-kw k-raw-dig k-raw-dup k-raw-gir k-raw-us k-raw-lbl k-raw-ds k-raw-sm))))
     (test-w5b-r2-match-guards)))
 
 ;; CLI entrypoint running all ptx_emit_cabi compiler unit tests.

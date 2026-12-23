@@ -12,16 +12,11 @@
 (import ml.graph :as gr)
 (import ml.runtime :as rt)
 (import ml.exec_rt :as xrt)
+(import ml_core_test_helpers :only (allclose-loop assert-err assert-true json-i64-list to-f64))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and comparison helpers
 ;; ---------------------------------------------------------------------------
-
-;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
-(def assert-true (name cond-val)
-  (if cond-val
-    t
-    (error (cat "ASSERTION FAILED (expected true): " name))))
 
 ;; Asserts that expected equals actual structurally, raising a formatted error otherwise.
 (def assert-eq (name expected actual)
@@ -35,17 +30,6 @@
     (cdr res)
     (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
 
-;; Asserts that result pair res is (err . msg).
-(def assert-err (name res)
-  (if (or (and (pairp res) (eq (car res) 'err))
-          (and (vecp res) (fx>= (len res) 1) (eq (at res 0) 'err)))
-    t
-    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
-
-;; Converts an Alien number (f64 or i64) to f64.
-(def to-f64 (v)
-  (if (f64p v) v (f64 v)))
-
 ;; Converts a JSON array (vector or list) of numbers into a list of f64.
 (def json-f64-list-loop (v i n acc)
   (if (fx< i 0)
@@ -57,39 +41,6 @@
   (if (vecp x)
     (json-f64-list-loop x (fx- (len x) 1) (len x) nil)
     (map to-f64 x)))
-
-;; Converts a JSON vector of integers into a list of i64.
-(def json-i64-list-loop (v i acc)
-  (if (fx< i 0)
-    acc
-    (json-i64-list-loop v (fx- i 1) (cons (at v i) acc))))
-
-;; Converts a JSON vector or list of integers into a flat list of i64.
-(def json-i64-list (x)
-  (if (vecp x)
-    (json-i64-list-loop x (fx- (len x) 1) nil)
-    x))
-
-;; Returns the absolute difference |a - b| for f64 values.
-(def f64-abs-diff (a b)
-  (let ((d (f64- a b)))
-    (if (f64< d 0.0) (f64- 0.0 d) d)))
-
-;; Checks elementwise allclose between two flat numeric lists within absolute tolerance tol.
-(def allclose-loop (name xs ys tol idx)
-  (cond
-    ((and (null xs) (null ys)) t)
-    ((or (null xs) (null ys))
-     (error (cat "ASSERTION FAILED in " name ": length mismatch at index " (str idx))))
-    (t
-     (let* ((a (to-f64 (car xs)))
-            (b (to-f64 (car ys)))
-            (d (f64-abs-diff a b)))
-       (if (num/f64-le d tol)
-         (allclose-loop name (cdr xs) (cdr ys) tol (fx+ idx 1))
-         (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
-                     ": expected " (str b) " got " (str a)
-                     " diff=" (str d) " tol=" (str tol))))))))
 
 ;; Asserts that actual numeric list matches expected within tol.
 (def assert-allclose (name actual expected tol)

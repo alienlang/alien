@@ -28,6 +28,7 @@
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_xform_ops :as xf)
+(import ml_cpu_test_helpers :only (fabs))
 
 ;; Fails the test with a labelled message unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
@@ -66,10 +67,6 @@
     (if (fx= (fxmod n 2) 1)
       (nth h v)
       (f64* 0.5 (f64+ (nth (fx- h 1) v) (nth h v))))))
-
-;; Absolute value.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Converts decoded JSON numbers to f64.
 (def- nums ((xs (list any))) -> (list f64)

@@ -14,14 +14,11 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
+(import ml_recsys_test_helpers :only (relay-lines))
 
 ;; Reports a failed check and exits non-zero.
 (def- check! ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m11_etbe_adversarial_test: " label))))
-
-;; Prints each line of text with a prefix.
-(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
-  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
 
 ;; Strict C flags shared by every build.
 (def- c-flags () -> (list str)

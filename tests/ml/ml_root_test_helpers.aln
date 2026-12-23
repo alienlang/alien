@@ -1,0 +1,197 @@
+;;; ML top-level tests: shared harness helpers.
+
+(module ml_root_test_helpers
+  (export
+    arg-or check check! collect! consensus drop-runtime-flags emit f32-strs fill-i32
+    find-torch-python fixture-prompt has-flag int-strs member-p ms-since must opt read-i32-list
+    reject-rt-bin-eq! req-int resolve-eff-cf resolve-rt-env-opt! route-ids route-lines slices
+    spawn! trace-tokens x86-64-host?)
+
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as sj)
+
+  ;; Returns the CLI option value after flag, or fallback.
+  (def arg-or ((args (list str)) (flag str) (fallback str)) -> str
+    (cond
+      ((or (null args) (null (cdr args))) fallback)
+      ((equal (car args) flag) (cadr args))
+      (t (arg-or (cdr args) flag fallback))))
+
+  ;; Stops the test at the first violated invariant.
+  (def check ((label str) (passed bool)) -> bool
+    (if passed t (error (cat "FAILED: " label))))
+
+  ;; Raises unless the condition holds; prints a PASS line otherwise.
+  (def check! (name ok) !io
+    (if ok
+      (print (cat "[PASS] " name))
+      (error (cat "FAILED [" name "]"))))
+
+  ;; Waits for every worker; t iff all exited 0.
+  (def collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+    (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+  ;; t iff dir/<prefix><r><suffix> equals rank 0's for every rank r.
+  (def consensus ((dir str) (prefix str) (suffix str) (r i64)) -> bool (!fs-ro !try)
+    (cond ((fx>= r 8) t)
+          ((sh/files-equal-p (sh/path-join dir (cat prefix "0" suffix)) (sh/path-join dir (cat prefix (str r) suffix)))
+           (consensus dir prefix suffix (fx+ r 1)))
+          (t nil)))
+
+  ;; Tail-recursive little-endian i32 decoder.
+  (def- decode-i32-go ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((o (fx* i 4))
+             (u (fxor (fxor (byte raw o) (fxshl (byte raw (fx+ o 1)) 8))
+                      (fxor (fxshl (byte raw (fx+ o 2)) 16) (fxshl (byte raw (fx+ o 3)) 24)))))
+        (decode-i32-go raw (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
+
+  ;; Drops Alien runtime flags (--call, --args, --gc-size, --bench, --gc-stats, --profile) before parsing.
+  (def drop-runtime-flags ((args (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null args) (reverse acc))
+      ((equal (car args) "--") (append (reverse acc) (cdr args)))
+      ((and (or (equal (car args) "--call") (equal (car args) "--args")
+                (equal (car args) "--gc-size") (equal (car args) "--bench"))
+            (pairp (cdr args))
+            (fx> (len (car (cdr args))) 0)
+            (not (s/starts-with (car (cdr args)) "-")))
+       (drop-runtime-flags (cdr (cdr args)) acc))
+      ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
+      (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
+
+  ;; Writes `text` to dir/name (0600).
+  (def emit ((dir str) (name str) (text str)) -> bool (!fs !try)
+    (check (cat "write " name) (sh/write-atomic (sh/path-join dir name) text 384)))
+
+  ;; Lanes [0, n) of v as decimals.
+  (def f32-strs ((v f32-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (f32-strs v (fx- i 1) (cons (str (f32-vec-ref v i)) acc))))
+
+  ;; Writes the i64 list xs into the mutable i32-vec v starting at index i.
+  (def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Resolves the PyTorch reference Python interpreter or nil when absent.
+  (def find-torch-python () -> (? str) !exec
+    (let* ((env-py (sh/getenv "PYTHON3"))
+           (cand (if (and (stringp env-py) (fx> (len env-py) 0)) env-py "/tmp/torch_python")))
+      (if (fx= (at (sh/exec-cmd (list "/usr/bin/test" "-x" cand) "") 0) 0) cand nil)))
+
+  ;; The synthetic prompt (prompt.json of the fixture).
+  (def fixture-prompt ((dir str)) -> (list i64) (!fs-ro !try)
+    (let* ((dec (must "prompt.json" (sj/decode (read-file (sh/path-join dir "prompt.json")))))
+           (pv (sj/jget-vec dec "prompt_ids" (vec))))
+      (vec-ints pv 0 (len pv) nil)))
+
+  ;; True when flag appears anywhere in args.
+  (def has-flag ((args (list str)) (flag str)) -> bool
+    (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+  ;; Decimal strings of xs.
+  (def int-strs ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; True when x is an element of xs.
+  (def member-p ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-p x (cdr xs)))))
+
+  ;; Milliseconds since t0.
+  (def ms-since ((t0 i64)) -> i64 !io
+    (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+  ;; Unwraps an (ok . v) reply or raises with its label.
+  (def must ((label str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat label " failed: " (str (cdr r))))))
+
+  ;; Reads a flag value with a default for the parent and its re-executed ranks.
+  (def opt ((args (list str)) (key str) (fallback str)) -> str
+    (cond
+      ((null args) fallback)
+      ((equal (car args) key)
+       (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
+      (t (opt (cdr args) key fallback))))
+
+  ;; Decodes little-endian i32 bytes from a binary fixture file into a list of i64.
+  (def read-i32-list ((path str) (n i64)) -> (list i64) (!io !fs-ro)
+    (let ((raw (read-file path)))
+      (if (fx= (len raw) (fx* n 4))
+        (decode-i32-go raw 0 n nil)
+        (error (cat "bad i32 length in " path)))))
+
+  ;; Rejects any --rt-bin=* equals-form token in raw argv before runtime-flag stripping.
+  (def reject-rt-bin-eq! ((args (list str))) -> bool
+    (cond
+      ((null args) t)
+      ((s/starts-with (car args) "--rt-bin=") (error (cat "unknown argument: " (car args))))
+      (t (reject-rt-bin-eq! (cdr args)))))
+
+  ;; Relays a worker's output and returns its exit status.
+  (def- relay! ((p i64)) -> i64 (!io !exec)
+    (let ((line (proc-read-line p)))
+      (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
+
+  ;; Strict integer in [lo, hi].
+  (def req-int ((label str) (v str) (lo i64) (hi i64)) -> i64
+    (let ((n (s/parse-int-strict v)))
+      (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label " " v)))))
+
+  ;; Resolves effective C flags: Valgrind on x86_64 disables AVX-512; the default is -O3 (plus -march=native on x86_64).
+  (def resolve-eff-cf ((cf (list str)) (want-vg bool) (is-x64 bool)) -> (list str)
+    (cond
+      ((and want-vg is-x64) (append (if (null cf) (list "-O2") cf) (list "-mno-avx512f")))
+      ((not (null cf)) cf)
+      (is-x64 (list "-O3" "-march=native"))
+      (t (list "-O3"))))
+
+  ;; Reads the highest-precedence set runtime env var; nil if all 3 are unset, or raises if explicitly empty.
+  (def resolve-rt-env-opt! () -> (? str) !exec
+    (let* ((a (sh/getenv "ALIEN_ML_RT"))
+           (b (if (stringp a) a (sh/getenv "ALIEN_TEST_RT_BIN")))
+           (v (if (stringp b) b (sh/getenv "ALIEN_ML_RT_BIN"))))
+      (cond
+        ((null v) nil)
+        ((fx= (len v) 0) (error "explicit runtime env override is empty"))
+        (t v))))
+
+  ;; k consecutive record entries from index i.
+  (def route-ids ((v i32-vec) (i i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx<= k 0) (reverse acc) (route-ids v (fx+ i 1) (fx- k 1) (cons (i32-vec-ref v i) acc))))
+
+  ;; "ROUTE pos layer e0 .. ek-1" lines for rows [0, rows) of an i32 [layers, rows, k] routing record (positions p0 ..).
+  (def route-lines ((v i32-vec) (layers i64) (rows i64) (k i64) (p0 i64) (l i64) (r i64) (acc (list str))) -> (list str)
+    (cond ((fx>= l layers) acc)
+          ((fx>= r rows) (route-lines v layers rows k p0 (fx+ l 1) 0 acc))
+          (t (route-lines v layers rows k p0 l (fx+ r 1)
+                          (cons (cat "ROUTE " (str (fx+ p0 r)) " " (str l) " "
+                                     (string-join (int-strs (route-ids v (fx* (fx+ (fx* l rows) r) k) k nil) nil) " "))
+                                acc)))))
+
+  ;; dir/<prefix><r>.trace for r = 0..7.
+  (def slices ((dir str) (prefix str) (r i64) (acc (list str))) -> (list str)
+    (if (fx>= r 8) (reverse acc) (slices dir prefix (fx+ r 1) (cons (sh/path-join dir (cat prefix (str r) ".trace")) acc))))
+
+  ;; Spawns the 8 ranks.
+  (def spawn! ((args (list str)) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) (!io !exec)
+    (if (fx= rank 8)
+      (reverse out)
+      (spawn! args port dir (fx+ rank 1)
+              (cons (proc-spawn (append (list (car (sys-argv)) "--call" "main" "--" "--rank" (str rank) "--port" (str port)
+                                              "--dir" dir) args)) out))))
+
+  ;; Tokens of the STEP lines (field 2).
+  (def trace-tokens ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) (reverse acc))
+          ((s/starts-with (car lines) "STEP ") (trace-tokens (cdr lines) (cons (nth 2 (s/split-char (car lines) 32)) acc)))
+          (t (trace-tokens (cdr lines) acc))))
+
+  ;; Elements i..n-1 of a decoded JSON vector as integers.
+  (def- vec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (vec-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+  ;; Returns true on x86_64 Linux hosts (for Valgrind -mno-avx512f and native AVX-512 default flags).
+  (def x86-64-host? () -> bool !exec
+    (let ((r (sh/exec-cmd (list "uname" "-m") "")))
+      (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64")))))

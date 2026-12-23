@@ -42,71 +42,16 @@
 (import ml.cuda_quant_w4_turbo :as w4t)
 (import ml.llama3_serve :as l3)
 (import ml.llama4_maverick_tp8 :as l4)
+(import ml_root_test_helpers :only (check collect! consensus emit f32-strs fill-i32 fixture-prompt int-strs member-p ms-since must opt req-int slices spawn! trace-tokens))
+(import ml_root_runtime_helpers :only (check-no-leaks gpu-count))
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers
 ;; ---------------------------------------------------------------------------
 
-;; Unwraps an (ok . v) reply or raises with its label.
-(def- must ((label str) (r (pair sym any))) -> any
-  (if (eq (car r) 'ok) (cdr r) (error (cat label " failed: " (str (cdr r))))))
-
-;; Stops the test at the first violated invariant.
-(def- check ((label str) (passed bool)) -> bool
-  (if passed t (error (cat "FAILED: " label))))
-
-;; Value after `key`, or `fallback`.
-(def- opt ((args (list str)) (key str) (fallback str)) -> str
-  (cond ((null args) fallback)
-        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
-        (t (opt (cdr args) key fallback))))
-
-;; Strict integer in [lo, hi].
-(def- req-int ((label str) (v str) (lo i64) (hi i64)) -> i64
-  (let ((n (s/parse-int-strict v)))
-    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label " " v)))))
-
-;; Decimal strings of xs.
-(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
-
 ;; Space-joined decimals.
 (def- ints ((xs (list i64))) -> str
   (string-join (int-strs xs nil) " "))
-
-;; Lanes [0, n) of v as decimals.
-(def- f32-strs ((v f32-vec) (i i64) (acc (list str))) -> (list str)
-  (if (fx< i 0) acc (f32-strs v (fx- i 1) (cons (str (f32-vec-ref v i)) acc))))
-
-;; True when x is an element of xs.
-(def- member-p ((x i64) (xs (list i64))) -> bool
-  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-p x (cdr xs)))))
-
-;; Milliseconds since t0.
-(def- ms-since ((t0 i64)) -> i64 !io
-  (fx/ (fx- (sys-time-ns) t0) 1000000))
-
-;; Writes `text` to dir/name (0600).
-(def- emit ((dir str) (name str) (text str)) -> bool (!fs !try)
-  (check (cat "write " name) (sh/write-atomic (sh/path-join dir name) text 384)))
-
-;; Zero live handles, blobs and graphs.
-(def- check-no-leaks ((sess rt/RtSession) (what str)) -> bool (!io !net !try)
-  (let ((info (must "info" (rt/rt-info sess))))
-    (check (cat what ": runtime leaked handles, blobs or graphs (" (get-or info "active_handles" "?") "/"
-                (get-or info "active_blobs" "?") "/" (get-or info "live_graphs" "?") ")")
-           (and (equal (get-or info "active_handles" "") "0") (equal (get-or info "active_blobs" "") "0")
-                (equal (get-or info "live_graphs" "") "0")))))
-
-;; Elements i..n-1 of a decoded JSON vector as integers.
-(def- vec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) (reverse acc) (vec-ints v (fx+ i 1) n (cons (at v i) acc))))
-
-;; The synthetic prompt (prompt.json of the fixture).
-(def- fixture-prompt ((dir str)) -> (list i64) (!fs-ro !try)
-  (let* ((dec (must "prompt.json" (sj/decode (read-file (sh/path-join dir "prompt.json")))))
-         (pv (sj/jget-vec dec "prompt_ids" (vec))))
-    (vec-ints pv 0 (len pv) nil)))
 
 ;; The reference interpreter ($PYTHON3, default /usr/bin/python3) when it has numpy, else "".
 (def- ref-python () -> str (!io !exec !try)
@@ -133,10 +78,6 @@
 (def- up-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
   (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
     (must "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
-
-;; Fills a unique i32-vec from a list.
-(def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
 
 ;; Plus one for each element.
 (def- incs ((xs (list i64)) (acc (list i64))) -> (list i64)
@@ -328,12 +269,6 @@
                    (cons (cat "STEP " (str k) " " (str tok) " " (string-join (f32-strs lg (fx- vl 1) nil) " ")) acc)
                    (route-lines rv nmoe 1 (fx+ sl (fx- k 1)) 0 0 racc)))))
 
-;; Tokens of the STEP lines (field 2).
-(def- trace-tokens ((lines (list str)) (acc (list str))) -> (list str)
-  (cond ((null lines) (reverse acc))
-        ((s/starts-with (car lines) "STEP ") (trace-tokens (cdr lines) (cons (nth 2 (s/split-char (car lines) 32)) acc)))
-        (t (trace-tokens (cdr lines) acc))))
-
 ;; Loads the fixture on one rank of world and runs the graph trace into dir/<name>.trace and, unless eager is "", an
 ;; eager-engine trace into dir/<eager>.trace (bit-identical on one GPU; the coordinator compares several ranks').
 (def- fixture-trace! ((sess rt/RtSession) (fx str) (rank i64) (world i64) (pg i64) (etp i64) (dir str) (name str)
@@ -444,41 +379,6 @@
     (check "daemon shutdown" (fx= (must "stop" (rt/rt-stop sess)) 0))
     (print (cat "RANK " (str rank) " M11_L4_RANK_PASS handles=0 blobs=0 graphs=0"))
     0))
-
-;; Spawns the 8 ranks.
-(def- spawn! ((args (list str)) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) (!io !exec)
-  (if (fx= rank 8)
-    (reverse out)
-    (spawn! args port dir (fx+ rank 1)
-            (cons (proc-spawn (append (list (car (sys-argv)) "--call" "main" "--" "--rank" (str rank) "--port" (str port)
-                                            "--dir" dir) args)) out))))
-
-;; Relays a worker's output and returns its exit status.
-(def- relay! ((p i64)) -> i64 (!io !exec)
-  (let ((line (proc-read-line p)))
-    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
-
-;; Waits for every worker; t iff all exited 0.
-(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
-  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
-
-;; t iff dir/<prefix><r><suffix> equals rank 0's for every rank r.
-(def- consensus ((dir str) (prefix str) (suffix str) (r i64)) -> bool (!fs-ro !try)
-  (cond ((fx>= r 8) t)
-        ((sh/files-equal-p (sh/path-join dir (cat prefix "0" suffix)) (sh/path-join dir (cat prefix (str r) suffix)))
-         (consensus dir prefix suffix (fx+ r 1)))
-        (t nil)))
-
-;; dir/<prefix><r>.trace for r = 0..7.
-(def- slices ((dir str) (prefix str) (r i64) (acc (list str))) -> (list str)
-  (if (fx>= r 8) (reverse acc) (slices dir prefix (fx+ r 1) (cons (sh/path-join dir (cat prefix (str r) ".trace")) acc))))
-
-;; Number of CUDA devices that start a daemon (stops at the first failure, at most 8).
-(def- gpu-count ((runtime str) (d i64)) -> i64 (!io !fs !net !exec !try)
-  (if (fx>= d 8)
-    8
-    (let ((r (rt/rt-start-device runtime "cuda" d)))
-      (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) (gpu-count runtime (fx+ d 1))) d))))
 
 ;; Assembles dir/<name>.trace from the 8 vocab-parallel slices dir/<name>-<r>.trace.
 (def- assemble! ((py str) (dir str) (name str)) -> str (!io !exec !try)

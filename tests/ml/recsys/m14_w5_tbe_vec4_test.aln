@@ -16,6 +16,7 @@
 (import ml.runtime :as rt)
 (import ml.cuda_graph :as cg)
 (import ml.num :as num)
+(import ml_recsys_test_helpers :only (fabs))
 
 ;; Unwraps an (ok . v) runtime response or fails with context.
 (def- must ((ctx str) (r (pair sym any))) -> any
@@ -40,10 +41,6 @@
 ;; Produces a quiet NaN in f64.
 (def- make-nan () -> f64
   (f64/ 0.0 0.0))
-
-;; Returns |x| in f64.
-(def- fabs ((x f64)) -> f64
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Returns max(a, b) for finite f64 inputs.
 (def- fmax ((a f64) (b f64)) -> f64

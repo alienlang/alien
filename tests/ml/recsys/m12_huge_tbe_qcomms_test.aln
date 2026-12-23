@@ -22,12 +22,7 @@
 (import ml.tbe :as tbe)
 (import ml.dyn_emb :as de)
 (import ml.dyn_emb_rt :as dert)
-
-;; Asserts res is (ok . val) and returns val, raising an error otherwise.
-(def assert-ok (name res)
-  (if (and (pairp res) (eq (car res) 'ok))
-    (cdr res)
-    (error (cat "FAILED in " name ": " (format-sexp res)))))
+(import ml_recsys_test_helpers :only (assert-eq assert-ok cli-has-flag f64-abs parse-daemon-pid read-proc-rss-kb!))
 
 ;; Asserts res is (err . msg) containing needle, returning msg.
 (def assert-err-contains (name res needle)
@@ -41,17 +36,6 @@
 ;; Asserts condition cond-val is truthy.
 (def assert-true (name cond-val)
   (if cond-val t (error (cat "ASSERTION FAILED: " name))))
-
-;; Asserts two values are structurally equal.
-(def assert-eq (name expected actual)
-  (if (equal expected actual)
-    t
-    (error (cat "ASSERTION FAILED: " name " expected=" (format-sexp expected)
-                " actual=" (format-sexp actual)))))
-
-;; Returns absolute value of f64 x.
-(def f64-abs (x)
-  (if (f64< x 0.0) (f64- 0.0 x) x))
 
 ;; Asserts two f32-vecs are bit-identical at every index.
 (def assert-f32-vec-exact-loop (name a b i n)
@@ -98,34 +82,6 @@
 (def max-abs-diff-list (xs ys)
   (max-abs-diff-list-loop xs ys 0.0))
 
-;; Extracts the daemon PID from rtsession-dir (".../alien-ml-<uid>-<pid>-<nonce>").
-(def parse-daemon-pid (session-dir)
-  (let* ((base (sh/basename session-dir))
-         (parts (s/split-char base "-")))
-    (if (fx>= (length parts) 5)
-      (s/parse-int-strict (nth 3 parts))
-      nil)))
-
-;; Finds the VmRSS line in /proc/<pid>/status lines and returns KiB as i64, or -1.
-(def find-vmrss-kb-loop (lines)
-  (if (null lines)
-    -1
-    (let ((ln (car lines)))
-      (if (s/starts-with ln "VmRSS:")
-        (let ((toks (s/split-ws ln)))
-          (if (fx>= (length toks) 2)
-            (let ((v (s/parse-int-strict (nth 1 toks))))
-              (if (null v) -1 v))
-            -1))
-        (find-vmrss-kb-loop (cdr lines))))))
-
-;; Reads VmRSS in KiB for the given daemon PID from /proc/<pid>/status.
-(def read-proc-rss-kb! (pid) (!fs-ro)
-  (let ((path (cat "/proc/" (str pid) "/status")))
-    (if (not (sh/file-p path))
-      -1
-      (find-vmrss-kb-loop (s/split-lines (read-file path))))))
-
 ;; Verifies the daemon session has zero leaked handles.
 (def assert-no-handles! (sess label) (!io !net !try)
   (let ((info (assert-ok (cat label " info") (rt/rt-info sess))))
@@ -137,13 +93,6 @@
     ((null argv) defval)
     ((and (equal (car argv) flag) (not (null (cdr argv)))) (car (cdr argv)))
     (t (cli-flag-or (cdr argv) flag defval))))
-
-;; Returns t iff argv contains flag.
-(def cli-has-flag (argv flag)
-  (cond
-    ((null argv) nil)
-    ((equal (car argv) flag) t)
-    (t (cli-has-flag (cdr argv) flag))))
 
 ;; Fills an affine f32-vec with deterministic smooth values.
 (def fill-f32-pattern-loop ((v !f32-vec) (i i64) (n i64) (seed f64)) -> !f32-vec

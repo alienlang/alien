@@ -25,21 +25,11 @@
 (import fs_safe :as fs-safe)
 (import sh :as sh)
 (import str :as s)
-
-;; Asserts ok is true, raising error with msg on failure.
-(def- check! ((msg str) (ok bool)) -> bool !io
-  (if ok t (error (cat "FAIL: " msg))))
+(import ml_ffi_test_helpers :only (check! entry-from-map extract-c-ptx find-alien-run ptxas-info-body))
 
 ;; True iff hay contains needle.
 (def- has? ((hay str) (needle str)) -> bool
   (s/contains hay needle))
-
-;; Locates build/alien-run or PATH alien-run.
-(def- find-alien-run () -> str (!fs-ro !exec)
-  (if (and (sh/file-p "build/alien-run") (sh/exec-p "build/alien-run"))
-    "./build/alien-run"
-    (let ((w (sh/which "alien-run")))
-      (if (stringp w) w (error "alien-run not found")))))
 
 ;; Locates build/alien or PATH alien.
 (def- find-alien () -> str (!fs-ro !exec)
@@ -102,28 +92,6 @@
           (max-fn-loc-loop (cdr ls) (fx+ idx 1) idx nb))
         (max-fn-loc-loop (cdr ls) (fx+ idx 1) cur-start best)))))
 
-;; Unescapes quoted C string lines from a generated PTX array in O(N).
-(def- extract-ptx-lines ((lines (list str)) (acc (list str))) -> str
-  (if (null lines)
-    (string-join (reverse acc) "")
-    (let* ((ln (s/trim (car lines)))
-           (n (len ln)))
-      (if (and (fx>= n 2) (fx= (byte ln 0) 34) (fx= (byte ln (fx- n 1)) 34))
-        (let* ((inner (sub ln 1 (fx- n 1)))
-               (unesc (s/replace-all (s/replace-all inner "\\n" "\n") "\\\"" "\"")))
-          (extract-ptx-lines (cdr lines) (cons unesc acc)))
-        (extract-ptx-lines (cdr lines) acc)))))
-
-;; Extracts static const char <arr-name>[] from generated overlay header text hdr.
-(def- extract-c-ptx ((hdr str) (arr-name str)) -> str !io
-  (let* ((marker (cat "static const char " arr-name "[] ="))
-         (pos (string-find hdr marker 0)))
-    (check! (cat arr-name " declaration present") (fx>= pos 0))
-    (let* ((tail (sub hdr (fx+ pos (len marker)) (len hdr)))
-           (semi (string-find tail ";\n" 0)))
-      (check! (cat arr-name " terminator present") (fx>= semi 0))
-      (extract-ptx-lines (s/split-lines (sub tail 0 semi)) nil))))
-
 ;; Counts non-overlapping occurrences of needle in hay starting at pos.
 (def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
   (let ((idx (string-find hay needle pos)))
@@ -141,12 +109,6 @@
              (nx (string-find ptx ".visible .entry " lp))
              (end (if (fx< nx 0) n nx)))
         (index-entries-go ptx end n (cons kn names) (put emap kn (sub ptx st end)))))))
-
-;; Looks up one entry block from O(N) HAMT entry-map emap, failing if absent.
-(def- entry-from-map ((emap any) (kname str)) -> str !io
-  (let ((blk (get emap kname)))
-    (check! (cat "entry present: " kname) (stringp blk))
-    (str blk)))
 
 ;; Trims each string in xs in O(N) tail-recursively.
 (def- trim-list ((xs (list str)) (acc (list str))) -> (list str)
@@ -785,25 +747,6 @@
     (verify-rs-scatter-simt! emap)
     (print "[PASS] m18_p2w3f1_elastic_tbe SIMT parity: init_tables, scale, gather/scatter, bwd_update FMA/NaN, ln_fwd -0.0f, fwd_bf16, rs_scatter")
     t))
-
-;; True iff every byte in s[i..end) is ASCII space or tab.
-(def- ws-span-p ((s str) (i i64) (end i64)) -> bool
-  (if (fx>= i end)
-    t
-    (let ((c (byte s i)))
-      (and (or (fx= c 32) (fx= c 9)) (ws-span-p s (fx+ i 1) end)))))
-
-;; Extracts the trimmed message body from a "<prog> info   : <body>" ptxas line (supporting ptxas/ptxas128/129/135).
-(def- ptxas-info-body ((tl str)) -> (? str)
-  (let ((ii (string-find tl " info" 0)))
-    (if (fx<= ii 0)
-      nil
-      (let* ((prog (sub tl 0 ii))
-             (ci (string-find tl ":" (fx+ ii 5))))
-        (if (and (fx< (string-find prog " " 0) 0) (fx< (string-find prog "\t" 0) 0)
-                 (fx> ci 0) (ws-span-p tl (fx+ ii 5) ci))
-          (s/trim (sub tl (fx+ ci 1) (len tl)))
-          nil)))))
 
 ;; Builds a HAMT set mapping every name in names to t in O(N).
 (def- names-to-set ((names (list str)) (m any)) -> any

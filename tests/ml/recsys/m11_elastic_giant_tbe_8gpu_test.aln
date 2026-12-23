@@ -26,6 +26,7 @@
 (import ml.cuda_graph :as cg)
 (import ml.elastic_ft_8gpu :as eft)
 (import ml.elastic_giant_tbe_train :as et)
+(import ml_recsys_test_helpers :only (abs-f64 cli-get))
 
 ;; Unwraps an (ok . v) result or raises a contextual error.
 (def must ((r (pair sym any)) (ctx str)) -> any !io
@@ -35,18 +36,9 @@
 (def check ((label str) (cond-val bool)) -> bool !io
   (if cond-val t (error (cat "ASSERTION FAILED: " label))))
 
-;; Absolute value of an f64.
-(def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
 ;; Returns argv tail after "--".
 (def after-dd ((xs (list str))) -> (list str)
   (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
-
-;; Extracts flag value from CLI args or returns dflt.
-(def cli-get ((args (list str)) (flag str) (dflt str)) -> str
-  (cond ((or (null args) (null (cdr args))) dflt)
-        ((equal (car args) flag) (car (cdr args)))
-        (t (cli-get (cdr args) flag dflt))))
 
 ;; Strict decimal integer parse with fallback.
 (def int-or ((x str) (dflt i64)) -> i64

@@ -15,6 +15,8 @@
 (import sh :as sh)
 (import ml.runtime :as rt)
 (import ml.cuda_streams :as cs)
+(import ml_llm_test_helpers :only (cli-get parse-i64 wait-all!))
+(import ml_llm_runtime_helpers :only (expect-err! free-list! rpc!))
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- ok! ((label str) (res (pair sym any))) -> any
@@ -23,30 +25,6 @@
 ;; Asserts cond-v is true, raising label otherwise.
 (def- check! ((label str) (cond-v bool)) -> bool
   (if cond-v t (error (cat "ASSERTION FAILED: " label))))
-
-;; Reads --flag value from argv list.
-(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
-  (cond ((or (null args) (null (cdr args))) dflt) ((equal (car args) flag) (car (cdr args)))
-        (t (cli-get (cdr args) flag dflt))))
-
-;; Parses i64 from string with default.
-(def- parse-i64 ((st str) (dflt i64)) -> i64
-  (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
-
-;; Monotonic request id string.
-(def- rid! () -> str !io
-  (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
-
-;; V1 raw RPC helper.
-(def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
-  (let* ((rid (rid!))
-         (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
-    (if (eq (car rr) 'err) rr
-      (let* ((resp (cdr rr)) (pfx (cat "OK " rid)))
-        (cond ((equal resp pfx) (cons 'ok ""))
-              ((s/starts-with resp (cat pfx " "))
-               (cons 'ok (sub resp (fx+ (len pfx) 1) (len resp))))
-              (t (cons 'err resp)))))))
 
 ;; Parses i64 from RPC response.
 (def- rpc-i64! ((sess rt/RtSession) (cmd str) (label str)) -> i64 (!io !net !try)
@@ -62,10 +40,6 @@
 (def- fill! ((sess rt/RtSession) (dt str) (n i64) (val str)) -> i64 (!io !net !try)
   (rpc-i64! sess (cat "FILL " dt " " (str n) " " val) "fill"))
 
-;; Frees every handle in hs.
-(def- free-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
-  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-list! sess (cdr hs)))))
-
 ;; Frees all slots in vector v from index l to nl.
 (def- free-vec! ((sess rt/RtSession) (v i64-vec) (l i64) (nl i64)) -> bool (!io !net !try)
   (if (fx>= l nl) t (progn (rt/rt-free sess (at v l)) (free-vec! sess v (fx+ l 1) nl))))
@@ -73,12 +47,6 @@
 ;; Returns active_handles count.
 (def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
   (parse-i64 (get (ok! "info" (rt/rt-info sess)) "active_handles") -1))
-
-;; Checks if RPC returns error (expected for negative tests).
-(def- expect-err! ((sess rt/RtSession) (cmd str) (label str)) -> bool (!io !net !try)
-  (let ((r (rpc! sess cmd)))
-    (if (eq (car r) 'err) (progn (print-err (cat "  OK negative: " label)) t)
-      (error (cat "Expected error for " label ", got ok: " (str (cdr r)))))))
 
 ;; Absolute value of f64.
 (def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
@@ -802,12 +770,6 @@
                               self "--call" "xa-cli-main" "--" "--role" "worker"
                               "--rt" rt-bin "--rank" (str r) "--world" (str w)
                               "--port" port)) acc))))
-
-;; Waits on all workers and aborts if any exited non-zero.
-(def- wait-all! ((pids (list i64))) -> bool (!exec)
-  (if (null pids) t
-    (let ((rc (proc-wait (car pids))))
-      (if (fx= rc 0) (wait-all! (cdr pids)) (error (cat "worker failed rc=" (str rc)))))))
 
 ;; Checks that at least 8 CUDA GPUs exist; prints [SKIP] otherwise.
 (def- check-gpus! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)

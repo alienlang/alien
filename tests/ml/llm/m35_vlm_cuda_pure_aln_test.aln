@@ -23,14 +23,11 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml_llm_test_helpers :only (has? resolve-tool))
 
 ;; Fails immediately with msg when cond-val is nil.
 (def- check! ((msg str) (cond-val bool)) -> bool !io
   (if cond-val t (error (cat "FAIL: " msg))))
-
-;; Returns true iff sub-s appears inside text.
-(def- has? ((text str) (sub-s str)) -> bool
-  (fx>= (string-find text sub-s 0) 0))
 
 ;; Verifies every kernel name in names appears as .visible .entry <name>( in ptx.
 (def- check-entries ((ptx str) (names (list str))) -> bool !io
@@ -44,22 +41,6 @@
 (def- count-sub ((text str) (needle str) (pos i64) (acc i64)) -> i64
   (let ((idx (string-find text needle pos)))
     (if (fx< idx 0) acc (count-sub text needle (fx+ idx (len needle)) (fx+ acc 1)))))
-
-;; Resolves an executable from env override or fallback list.
-(def- resolve-tool ((env-k str) (cands (list str))) -> str (!fs-ro !exec)
-  (let ((ev (sh/getenv env-k)))
-    (if (and (not (null ev)) (not (equal ev "")) (sh/exec-p ev)) ev
-      (let ((w (resolve-cands cands)))
-        (if (equal w "") (car cands) w)))))
-
-;; Helper scanning candidate paths/commands.
-(def- resolve-cands ((cands (list str))) -> str (!fs-ro !exec)
-  (if (null cands) ""
-    (let ((c (car cands)))
-      (cond
-        ((sh/exec-p c) c)
-        ((not (null (sh/which c))) (or (sh/which c) ""))
-        (t (resolve-cands (cdr cands)))))))
 
 ;; Checks --caps none --check-only on every module path in files.
 (def- check-caps-none ((alien str) (files (list str))) -> bool (!io !fs-ro !exec)

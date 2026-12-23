@@ -1,0 +1,16 @@
+;;; ML recsys tests: runtime command and session helpers.
+
+(module ml_recsys_runtime_helpers
+  (export
+    free-all! rpc!)
+
+  (import ml.runtime :as rt)
+  (import ml_recsys_test_helpers :only (legacy))
+
+  ;; Frees handles, ignoring stale ones.
+  (def free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+  ;; Sends one V1 command and returns its payload, raising on an error reply.
+  (def rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+    (str (legacy (rt/rt-rpc sess cmd)))))
