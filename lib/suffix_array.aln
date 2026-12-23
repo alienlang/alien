@@ -536,13 +536,67 @@
                 (scatter-sort4 dst0 cur1 lms s c8 0 m1 sl bits nb kcap)
                 (scatter-sort2 dst0 cur1 lms s 0 m1 sl nb kcap))))))))
 
-  ;; Completes level-0 SA-IS over text + u8 typ, using fast direct LMS sort with guaranteed O(n) SA-IS fallback.
+  ;; Seeds sorted non-sentinel LMS positions packed with (s[p-1] << 22) | p into S-bucket tails (sa at param 0 -> __pwf).
+  (def- seed-packed-str ((sa !i32-vec) (cur !i32-vec) (s str) (lms i32-vec) (j i64)) -> !i32-vec
+    (if (fx< j 1) sa
+      (let* ((p (i32-vec-ref lms j)) (a (fx+ (byte s p) 1)) (b (byte s (fx- p 1)))
+             (dest (fx- (i32-vec-ref cur a) 1)))
+        (seed-packed-str (i32-vec-set sa dest (fxor (fxshl b 22) p)) (i32-vec-set cur a dest) s lms (fx- j 1)))))
+
+  ;; Final L-type packed induction (sa at param 0 -> __pwf): skips v <= 0 with zero memory lookup and avoids 1 MiB typ reads!
+  (def- induce-l-packed ((sa !i32-vec) (heads !i32-vec) (s str) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) sa
+      (let ((v (i32-vec-ref sa i)))
+        (if (fx<= v 0)
+          (induce-l-packed sa heads s (fx+ i 1) n)
+          (let* ((q (fxand v 4194303)) (a (fxshr v 22)) (c (fx+ a 1))
+                 (dest (i32-vec-ref heads c))
+                 ((h1 !i32-vec) (i32-vec-set heads c (fx+ dest 1)))
+                 ((sa1 !i32-vec) (i32-vec-set sa i q)))
+            (if (fx> q 1)
+              (let* ((p (fx- q 1)) (b (byte s (fx- p 1))) (pk (fxor (fxshl b 22) p))
+                     (enc (if (fx< b a) (fx- -1 pk) pk)))
+                (induce-l-packed (i32-vec-set sa1 dest enc) h1 s (fx+ i 1) n))
+              (induce-l-packed (i32-vec-set sa1 dest 0) h1 s (fx+ i 1) n)))))))
+
+  ;; Final S-type packed induction counting UP k=0..sl at sa[sl-k] (unlocks Loop BCE + wf hoisting, skips v >= 0 with 0 loads!).
+  (def- induce-s-packed ((sa !i32-vec) (tails !i32-vec) (s str) (k i64) (sl i64)) -> !i32-vec
+    (if (fx>= k sl) sa
+      (let* ((j (fx- sl k)) (v (i32-vec-ref sa j)))
+        (if (fx>= v 0)
+          (induce-s-packed sa tails s (fx+ k 1) sl)
+          (let* ((u (fxxor v -1)) (q (fxand u 4194303)) (a (fxshr u 22)) (c (fx+ a 1))
+                 (dest (fx- (i32-vec-ref tails c) 1))
+                 ((t1 !i32-vec) (i32-vec-set tails c dest))
+                 ((sa1 !i32-vec) (i32-vec-set sa j q)))
+            (if (fx> q 1)
+              (let* ((p (fx- q 1)) (b (byte s (fx- p 1)))
+                     (enc (if (fx<= b a) (fx- -1 (fxor (fxshl b 22) p)) p)))
+                (induce-s-packed (i32-vec-set sa1 dest enc) t1 s (fx+ k 1) sl))
+              (induce-s-packed (i32-vec-set sa1 dest 0) t1 s (fx+ k 1) sl)))))))
+
+  ;; Runs single-pass packed (prev_byte << 22 | p) induction for 2 <= sl <= 4,194,303 (halves random L3 reads vs typ lookup).
+  (def- run-induce-packed ((s str) (sorted i32-vec) (cnt i32-vec) (n i64)) -> !i32-vec
+    (let* ((sl (fx- n 1)) (p0 (fx- sl 1)) (a0 (byte s p0)) (b0 (byte s (fx- p0 1)))
+           ((cur0 !i32-vec) (cursors (i32-vec-make 257 0) cnt 0 257 0 t))
+           ((sa0 !i32-vec) (seed-packed-str (i32-vec-set (i32-vec-make n 0) 0 sl) cur0 s sorted (fx- (len sorted) 1)))
+           ((heads !i32-vec) (cursors (i32-vec-make 257 0) cnt 0 257 0 nil))
+           (c0 (fx+ a0 1)) (d0 (i32-vec-ref heads c0)) (pk0 (fxor (fxshl b0 22) p0))
+           (enc0 (if (fx< b0 a0) (fx- -1 pk0) pk0))
+           ((h1 !i32-vec) (i32-vec-set heads c0 (fx+ d0 1)))
+           ((sa1 !i32-vec) (induce-l-packed (i32-vec-set sa0 d0 enc0) h1 s 1 n))
+           ((tails !i32-vec) (cursors (i32-vec-make 257 0) cnt 0 257 0 t)))
+      (induce-s-packed sa1 tails s 0 sl)))
+
+  ;; Completes level-0 SA-IS over text + u8 typ, using fast direct LMS sort + packed induction with O(n) SA-IS fallback.
   (def- sais-bytes-finish ((s str) (typ u8-vec) (n i64) (m i64) (cnt i32-vec) (ascii bool)) -> !i32-vec
     (let* ((sl (fx- n 1))
            (lms (lms-positions-u8 (i32-vec-make m 0) typ 1 sl 0 (fxand (u8-vec-ref typ 0) 1))))
       (bind (sorted ok) (if (and (fx>= sl 2048) (fx>= m 64)) (try-sort-lms s lms cnt sl m) (values lms nil))
         (if ok
-          (run-induce-bytes (i32-vec-make n -1) s typ sorted cnt n ascii)
+          (if (fx<= sl 4194303)
+            (run-induce-packed s sorted cnt n)
+            (run-induce-bytes (i32-vec-make n -1) s typ sorted cnt n ascii))
           (let (((sa0 !i32-vec) (run-induce-bytes (i32-vec-make n -1) s typ lms cnt n ascii)))
             (name-finish-bytes (i32-vec-make (fxshr (fx+ n 1) 1) 0) sa0 s typ lms cnt 0 n m -1 -1 ascii))))))
 
