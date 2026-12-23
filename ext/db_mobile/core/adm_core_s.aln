@@ -6,9 +6,10 @@
 ;;; `adm_hc_verify_adrs_step` io marshalling, the GC host-codec engine file-name / log-sequence checks plus
 ;;; checkpoint response name extraction, the obsolete-file name filter plus MvStr list walk, the open-phase
 ;;; OP-LOAD plan (host mmap, small read, chunk streaming, sealed open/unseal), the OP-MAINTAIN checkpoint
-;;; persist plan (chunk streaming, write, flush, readback or mmap attach, seal + reopen verify), and the WAL rotation
+;;; persist plan (chunk streaming, write, flush, readback or mmap attach, seal + reopen verify), the WAL rotation
 ;;; plan (rotate-start, deferred or eager open-end, plain or sealed log header and manifest slot, publish, and the
-;;; manifest-failed / poison policy) from ext/db_mobile/core/adm_core.c.
+;;; manifest-failed / poison policy), and the open-phase scan plan (engine file list growth, OP-INSPECT rounds and
+;;; suspect batches, OP-OPEN-DEFS, OP-LOAD, and the OP-LOAD finalize) from ext/db_mobile/core/adm_core.c.
 ;;; Leaves never call C; the C shell performs each requested bounded pread, CRC32C span, structural validator,
 ;;; store, seal, or engine call.
 
@@ -1339,5 +1340,540 @@
     (if (not (ptr-null? rq)) (set! k (call-leaf adm_s_rw_step ws rc rq)))
     (if (and (= k -1) (!= m 2) (= (ptr-load-i64 ws 10) 0) (or (> ph 2) (and (= ph 2) (>= rc 0))))
       (ptr-put-i64! ws 10 (if (= m 1) 2 1)))
+    (if (!= k 1) (ptr-put-i64! ws 0 -1))
+    (return k)))
+
+;; ---------------------------------------------------------------------------
+;; Section 10: Open-Phase Scan and Open-End Plan Walker
+;; ---------------------------------------------------------------------------
+;; Zero-GC port of the adm_core.c open phase after OP-OPEN-BEGIN (open_phase_inspect, open_inspect_suspect_batch, the
+;; open_phase_begin_and_load tail, and open_phase_end): engine file list growth (tables of 32, 512, 2048, 8192, then
+;; 32768 names), the OP-INSPECT directory message, inspect rounds (round 0 obsolete names, required names, and suspect
+;; names under the open_flow_plan round limits), each suspect batch (open_flow_plan size fit under 16 MiB - 1 KiB,
+;; reads, sealed header unseal or plaintext frame scan, framing, and obsolete registration), OP-OPEN-DEFS, every
+;; OP-LOAD, the OP-LOAD finalize, then OP-OPEN-END (deferred, or with a nonce when writable after a BUSY or no-defer
+;; verdict), the open-end flow plan verdict (deferred, eager rotation with OP-MANIFEST-PUBLISHED, obsolete deletion and
+;; its OP-MAINTAIN notice, or read-only), the handle commit, the writable requirement, and the fence checkpoint.
+;; Walker state ws[0..96) (int64 slots, caller-zeroed): ws[0] phase; inputs ws[1] flags (bit 0 sealed, bit 1
+;;   OP-OPEN-DEFS, bit 2 writable, bit 3 writable required), ws[2] definitions length (positive with bit 1, else 0),
+;;   ws[3] max log sequence (seeded with the active log) and ws[4] max checkpoint id, both raised by each inspect
+;;   header, ws[64] active log sequence; caller results ws[5] engine file count, ws[6] reply body length, ws[7] suspect
+;;   size, ws[8] suspect log sequence, ws[9] suspect bytes, ws[10] plaintext header verdict, ws[11] any non-inline
+;;   load, ws[20..29) the inspect header {seen log, seen checkpoint, obsolete count, position, required count,
+;;   position, suspect count, position, has more}, ws[66] obsolete set size, ws[67..77) the open-end table {writable,
+;;   degraded, slot, manifest o, n, name o, n, log header o, n, fence}, ws[77] flow plan sequence, ws[78] any deletion
+;;   failed; walker state ws[12] list attempt, ws[13] round, ws[14] round limit, ws[15] previous suspect count, ws[16]
+;;   suspects taken, ws[17] index, ws[18] suspects fitted, ws[19] batch bytes, ws[29] parse result, ws[30] frame
+;;   position (then framed length), ws[32..64) fitted suspect sizes, ws[65] open-end mode (1 deferred, 2 nonce),
+;;   ws[79] flow verdict + 1, ws[80..88) flow plan inputs, ws[88] final has more, ws[89] open-end progress.
+;; Request rq[0..4) = {op, a, b, c}: op 0 rc = status of listing at most a engine files (1 when the table allocation
+;;   failed); op 1 rc = framed length (kind b 0 directory of the listed files, 2 definitions) or next position (kind 1
+;;   batch header of c suspects) in a fresh a-byte message, else a negative status; op 2 rc = send status of a framed
+;;   bytes (sensitive b); op 3 rc = inspect header parse result (a = 1 skips the obsolete names); op 4 rc = status of
+;;   adding a obsolete names at b; ops 5..6 rc = copy result of a required or suspect names at b (or a status); op 7
+;;   rc = size status of suspect a; op 8 rc = status of reading a bytes of suspect b; op 9 rc = unseal status of the
+;;   header of sequence a; op 10 rc = 1 iff the plaintext log scans clean; op 11 rc = next position after framing c
+;;   bytes of sequence b at a; op 12 rc = 1 iff suspect a joined the obsolete set; op 13 rc = framed length after the
+;;   trailer at a for b listed files; op 14 rc = OP-LOAD status of required file a (final b); op 15 rc = OP-LOAD
+;;   finalize status; op 16 rc = open_can_defer verdict for next log a (after committing the scan); op 17 rc = nonce
+;;   status; op 18 rc = OP-OPEN-END send status for next log a (b = 1 deferred, else with the nonce); op 19 rc =
+;;   open-end parse result; op 20 rc = flow plan verdict over the name at a of b bytes; op 21 sets the deferred next
+;;   log a (0 none) and active log b with next c; op 22 rc = eager rotation status of sequence a; op 23 rc =
+;;   OP-MANIFEST-PUBLISHED status; op 24 deletes the obsolete set; op 25 rc = OP-MAINTAIN notice status (has more a);
+;;   op 26 commits next checkpoint a, has more b, writable c; op 27 rc = fence checkpoint status. Ops 21, 24, and 26
+;;   cannot fail and their rc is ignored.
+;; Phases: 1 list, 2..3 directory message and send, 4 parse, 5 obsolete names, 6 required names, 7 suspect names,
+;;   8 suspect size, 9 batch message, 10 read, 11 unseal, 12 plaintext scan, 13 frame, 14 obsolete registration,
+;;   15 trailer, 16 batch send, 17..18 definitions message and send, 19 load, 20 finalize, 21 defer verdict, 22
+;;   deferred send, 23 nonce, 24 send, 25 open-end parse, 26 flow plan, 27 deferred or read-only state, 28 rotation,
+;;   29 publish, 30 deletion, 31 notice, 32 commit, 33 fence. AdmStatus values used: 0 OK, -1 BAD_ARG, -2 BAD_RECORD,
+;;   -6 CORRUPT, -8 DURABILITY_UNAVAILABLE, -11 CAPACITY_EXCEEDED, -20 BUSY.
+
+;; Emit scan request rq[0..4) = {op, a, b, c} for phase p, store p in ws[0], and return 1.
+(def- adm_s_os_req ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64) (op i64) (a i64) (b i64) (c i64)) -> i64
+  (ptr-put-i64! rq 0 op)
+  (ptr-put-i64! rq 1 a)
+  (ptr-put-i64! rq 2 b)
+  (ptr-put-i64! rq 3 c)
+  (ptr-put-i64! ws 0 p)
+  (return 1))
+
+;; Walker result for a nonzero caller status rc: negative AdmStatus values pass through, a positive one fails closed.
+(def- adm_s_os_st ((rc i64)) -> i64
+  (return (if (< rc 0) rc -1)))
+
+;; Engine name table size of list attempt n (0..4): 32, 512, 2048, 8192, or 32768 names; else -1.
+(def- adm_s_os_cap ((n i64)) -> i64
+  (return (cond
+            ((= n 0) 32)
+            ((= n 1) 512)
+            ((= n 2) 2048)
+            ((= n 3) 8192)
+            ((= n 4) 32768)
+            (t -1))))
+
+;; 1 iff reply position pos lies in 0..ws[6] with the reply body length ws[6] in 0..4 MiB, else 0.
+(def- adm_s_os_pos ((ws (ptr i64 mut)) (pos i64)) -> i64
+  (let ((bl i64 (ptr-load-i64 ws 6)))
+    (return (if (or (< bl 0) (> bl 4194304) (< pos 0) (> pos bl)) 0 1))))
+
+;; 1 iff the round state is in range: round 0 <= ws[13] below the limit ws[14] (17..2^32 + 1), previous suspect count
+;; ws[15] in 1..2^32 - 1; else 0.
+(def- adm_s_os_rok ((ws (ptr i64 mut))) -> i64
+  (let ((r i64 (ptr-load-i64 ws 13)) (mr i64 (ptr-load-i64 ws 14)) (ps i64 (ptr-load-i64 ws 15)))
+    (return (if (or (< r 0) (>= r mr) (< mr 17) (> mr 4294967297) (< ps 1) (> ps 4294967295)) 0 1))))
+
+;; Emit list or directory phase p (1..3): list attempt ws[12] (0..4); the directory message of 44 + 68 count bytes
+;; (<= 16 MiB) for the ws[5] files listed by that attempt; and its send of 17..bytes - 4 framed bytes ws[30] (else -1).
+(def- adm_s_os_dir ((p i64) (ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((cap i64 (call-leaf adm_s_os_cap (ptr-load-i64 ws 12)))
+        (fc i64 (ptr-load-i64 ws 5))
+        (pre i64 (ptr-load-i64 ws 30)))
+    (if (< cap 0) (return -1))
+    (if (= p 1) (return (call-leaf adm_s_os_req ws rq 1 0 cap 0 0)))
+    (if (or (< fc 0) (> fc cap) (> (+ 44 (* 68 fc)) 16777216)) (return -1))
+    (if (= p 2) (return (call-leaf adm_s_os_req ws rq 2 1 (+ 44 (* 68 fc)) 0 fc)))
+    (if (or (< pre 17) (> pre (+ 40 (* 68 fc)))) (return -1))
+    (return (call-leaf adm_s_os_req ws rq 3 2 pre 0 0))))
+
+;; Emit inspect round phase p (4..7) under a valid round state: the header parse (skipping obsolete names past round
+;; 0); round 0 obsolete names (1..32768) of a header parsed 1 or -2; then for a header parsed 1 its required names
+;; (1..512) and the first ws[16] = min(suspect count, 32) suspect names (count 1..2^32 - 1). Positions lie in the reply
+;; body; anything else is -1.
+(def- adm_s_os_round ((p i64) (ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let* ((r i64 (ptr-load-i64 ws 13))
+         (pz i64 (ptr-load-i64 ws 29))
+         (cnt i64 (ptr-load-i64 ws (+ 12 (* 2 p))))
+         (pos i64 (ptr-load-i64 ws (+ 13 (* 2 p))))
+         (n i64 (if (= p 7) (ptr-load-i64 ws 16) cnt)))
+    (if (= (call-leaf adm_s_os_rok ws) 0) (return -1))
+    (if (= p 4) (return (call-leaf adm_s_os_req ws rq 4 3 (if (= r 0) 0 1) 0 0)))
+    (if (or (< n 1) (= (call-leaf adm_s_os_pos ws pos) 0)) (return -1))
+    (if (= p 5)
+      (return (if (or (!= r 0) (> n 32768) (and (!= pz 1) (!= pz -2))) -1 (call-leaf adm_s_os_req ws rq 5 4 n pos 0))))
+    (if (!= pz 1) (return -1))
+    (if (= p 6) (return (if (> n 512) -1 (call-leaf adm_s_os_req ws rq 6 5 n pos 0))))
+    (if (or (> cnt 4294967295) (!= n (if (< cnt 32) cnt 32))) (return -1))
+    (return (call-leaf adm_s_os_req ws rq 7 6 n pos 0))))
+
+;; Emit per-suspect phase p (10..13) for fitted suspect j = ws[17]: the read of its 0..27 MiB fitted size; the sealed
+;; header unseal of sequence ws[8] (>= 0); the frame scan of a plaintext log above 16 MiB - 1 KiB (read bytes ws[9]
+;; within the size); then the frame of the 36 unsealed bytes (sealed), 36 or 0 bytes per the header verdict ws[10]
+;; (0..1) of a scanned log, or all ws[9] bytes. Skipped phases 11..12 return 0; anything out of range is -1.
+(def- adm_s_os_frame ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64)) -> i64
+  (let* ((j i64 (ptr-load-i64 ws 17))
+         (sz i64 (ptr-load-i64 ws (+ 32 j)))
+         (sl i64 (bit-and (ptr-load-i64 ws 1) 1))
+         (sq i64 (ptr-load-i64 ws 8))
+         (got i64 (ptr-load-i64 ws 9))
+         (hk i64 (ptr-load-i64 ws 10)))
+    (if (or (< sz 0) (> sz 28311552)) (return -1))
+    (if (= p 10) (return (call-leaf adm_s_os_req ws rq 10 8 sz j 0)))
+    (if (< sq 0) (return -1))
+    (if (= p 11) (return (if (= sl 0) 0 (call-leaf adm_s_os_req ws rq 11 9 sq 0 0))))
+    (if (and (= sl 0) (or (< got 0) (> got sz))) (return -1))
+    (if (= p 12) (return (if (or (!= sl 0) (<= got 16776192)) 0 (call-leaf adm_s_os_req ws rq 12 10 0 0 0))))
+    (if (or (and (!= sl 0) (!= got 36)) (< hk 0) (> hk 1)) (return -1))
+    (return (call-leaf adm_s_os_req ws rq 13 11 (ptr-load-i64 ws 30) sq
+                       (cond
+                         ((!= sl 0) 36)
+                         ((> got 16776192) (* 36 hk))
+                         (t got))))))
+
+;; Emit suspect batch phase p (8..16) of a header parsed 1 with suspects under a valid round state: taken ws[16]
+;; (1..32), fitted ws[18] (0..taken, positive past sizing), batch bytes ws[19] (256..16 MiB), index ws[17] (the next
+;; unsized suspect while sizing, else a fitted one), and frame position ws[30] (31..bytes - 4) once framing starts;
+;; per-suspect phases 10..13 defer to adm_s_os_frame. Anything out of range is -1.
+(def- adm_s_os_batch ((p i64) (ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((tk i64 (ptr-load-i64 ws 16))
+        (ft i64 (ptr-load-i64 ws 18))
+        (bb i64 (ptr-load-i64 ws 19))
+        (j i64 (ptr-load-i64 ws 17))
+        (pos i64 (ptr-load-i64 ws 30)))
+    (if (or (= (call-leaf adm_s_os_rok ws) 0) (!= (ptr-load-i64 ws 29) 1) (< (ptr-load-i64 ws 26) 1) (< tk 1)
+            (> tk 32) (< ft 0) (> ft tk) (< bb 256) (> bb 16777216) (< j 0))
+      (return -1))
+    (if (= p 8) (return (if (or (!= j ft) (>= j tk)) -1 (call-leaf adm_s_os_req ws rq 8 7 j 0 0))))
+    (if (or (< ft 1) (>= j ft)) (return -1))
+    (if (= p 9) (return (call-leaf adm_s_os_req ws rq 9 1 bb 1 ft)))
+    (if (or (< pos 31) (> pos (- bb 4))) (return -1))
+    (if (= p 14) (return (call-leaf adm_s_os_req ws rq 14 12 j 0 0)))
+    (if (= p 15) (return (call-leaf adm_s_os_req ws rq 15 13 pos (ptr-load-i64 ws 5) 0)))
+    (if (= p 16) (return (call-leaf adm_s_os_req ws rq 16 2 pos (bit-and (ptr-load-i64 ws 1) 1) 0)))
+    (return (call-leaf adm_s_os_frame ws rq p))))
+
+;; Emit tail phase p (17..20) once the last header (parsed 1) has no suspects: with flag bit 1 the OP-OPEN-DEFS message
+;; of 20 + ws[2] bytes (1..16 MiB - 20 definitions bytes) and its send of exactly 16 + ws[2] framed bytes; the OP-LOAD
+;; of required file ws[17] below the final required count ws[24] (0..512; final when last); and the OP-LOAD finalize
+;; once a load ran non-inline (ws[11] 0..1, set only with required files). Skipped phases return 0, else -1 out of
+;; range.
+(def- adm_s_os_tail ((p i64) (ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((fl i64 (ptr-load-i64 ws 1))
+        (dl i64 (ptr-load-i64 ws 2))
+        (rn i64 (ptr-load-i64 ws 24))
+        (i i64 (ptr-load-i64 ws 17))
+        (an i64 (ptr-load-i64 ws 11)))
+    (if (or (!= (ptr-load-i64 ws 29) 1) (!= (ptr-load-i64 ws 26) 0) (< rn 0) (> rn 512) (< an 0) (> an 1)
+            (and (= an 1) (= rn 0)))
+      (return -1))
+    (if (<= p 18)
+      (progn
+        (if (= (bit-and fl 2) 0) (return 0))
+        (if (or (< dl 1) (> dl 16777196)) (return -1))
+        (if (= p 17) (return (call-leaf adm_s_os_req ws rq 17 1 (+ dl 20) 2 0)))
+        (if (!= (ptr-load-i64 ws 30) (+ dl 16)) (return -1))
+        (return (call-leaf adm_s_os_req ws rq 18 2 (+ dl 16) (bit-and fl 1) 0))))
+    (if (= p 19)
+      (progn
+        (if (= rn 0) (return 0))
+        (if (or (< i 0) (>= i rn)) (return -1))
+        (return (call-leaf adm_s_os_req ws rq 19 14 i (if (= (+ i 1) rn) 1 0) 0))))
+    (return (if (= an 0) 0 (call-leaf adm_s_os_req ws rq 20 15 0 0 0)))))
+
+;; 1 iff the scan finished with a final header (parsed 1, no suspects, has more -1..1), an active log ws[64] in
+;; 0..max log ws[3], a max checkpoint id of at most 2^60 - 1 (whose next id 2^60 stays representable), and a max log of
+;; at most 2^60 - 2 (so ws[3] + 1 is exact); 2 when only the max log is 2^60 - 1 or above (no next log); else 0.
+(def- adm_s_os_fin_ok ((ws (ptr i64 mut))) -> i64
+  (let ((hm i64 (ptr-load-i64 ws 28)) (al i64 (ptr-load-i64 ws 64)))
+    (return (cond
+              ((or (!= (ptr-load-i64 ws 29) 1) (!= (ptr-load-i64 ws 26) 0) (< hm -1) (> hm 1)
+                   (> (ptr-load-i64 ws 4) 1152921504606846975) (< al 0) (> al (ptr-load-i64 ws 3)))
+               0)
+              ((> (ptr-load-i64 ws 3) 1152921504606846974) 2)
+              (t 1)))))
+
+;; Emit the open-end flow plan (phase 26) after the parse (progress 1) in mode md with handle writable wr: the name span
+;; ws[72..74) must lie in the reply body with at most 63 bytes; fills the flow inputs ws[80..88) = {0, writable,
+;; degraded, fence, slot, manifest bytes, wr, deferred}.
+(def- adm_s_os_flow ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (md i64) (wr i64)) -> i64
+  (let ((no i64 (ptr-load-i64 ws 72)) (nn i64 (ptr-load-i64 ws 73)) (bl i64 (ptr-load-i64 ws 6)))
+    (if (or (!= (ptr-load-i64 ws 89) 1) (< no 0) (< nn 0) (> nn 63) (< bl 0) (> bl 4194304) (> no (- bl nn)))
+      (return -1))
+    (ptr-put-i64! ws 80 0)
+    (ptr-put-i64! ws 81 (ptr-load-i64 ws 67))
+    (ptr-put-i64! ws 82 (ptr-load-i64 ws 68))
+    (ptr-put-i64! ws 83 (ptr-load-i64 ws 76))
+    (ptr-put-i64! ws 84 (ptr-load-i64 ws 69))
+    (ptr-put-i64! ws 85 (ptr-load-i64 ws 71))
+    (ptr-put-i64! ws 86 wr)
+    (ptr-put-i64! ws 87 (if (= md 1) 1 0))
+    (return (call-leaf adm_s_os_req ws rq 26 20 no nn 0))))
+
+;; Emit open-end phase p (21..27) once the scan finished (checked first, so the max log is at most 2^60 - 2 before
+;; ns adds 1; a max log of 2^60 - 1 or above leaves no next log, CORRUPT at a fresh defer verdict after every scan,
+;; definitions, and load status, as the parent's open end, else -1): the defer verdict for next log ns (max log + 1,
+;; else 2); the deferred send (mode 1) or, in nonce mode 2, the nonce when writable (else skipped) and the send; the
+;; parse; the flow plan; and the deferred (verdict 2) or read-only (verdict 0) state over active log as (ws[64], else
+;; 1). Anything else is -1.
+(def- adm_s_os_end ((p i64) (ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let ((f i64 (call-leaf adm_s_os_fin_ok ws)))
+    (if (!= f 1)
+      (return (if (and (= f 2) (= p 21) (= (ptr-load-i64 ws 65) 0) (= (ptr-load-i64 ws 89) 0)) -6 -1))))
+  (let* ((ml i64 (ptr-load-i64 ws 3))
+         (ns i64 (if (> ml 0) (+ ml 1) 2))
+         (md i64 (ptr-load-i64 ws 65))
+         (pg i64 (ptr-load-i64 ws 89))
+         (v i64 (ptr-load-i64 ws 79))
+         (as i64 (if (> (ptr-load-i64 ws 64) 0) (ptr-load-i64 ws 64) 1))
+         (wr i64 (bit-and (shr (ptr-load-i64 ws 1) 2) 1)))
+    (if (or (< md 0) (> md 2)) (return -1))
+    (if (= p 21) (return (if (or (!= md 0) (!= pg 0)) -1 (call-leaf adm_s_os_req ws rq 21 16 ns 0 0))))
+    (if (or (= md 0) (and (< p 26) (!= pg 0))) (return -1))
+    (if (= p 22) (return (if (= md 1) (call-leaf adm_s_os_req ws rq 22 18 ns 1 0) -1)))
+    (if (or (= p 23) (= p 24))
+      (return (cond
+                ((!= md 2) -1)
+                ((= p 24) (call-leaf adm_s_os_req ws rq 24 18 ns 0 0))
+                ((= wr 0) 0)
+                (t (call-leaf adm_s_os_req ws rq 23 17 0 0 0)))))
+    (if (= p 25) (return (call-leaf adm_s_os_req ws rq 25 19 0 0 0)))
+    (if (= p 26) (return (call-leaf adm_s_os_flow ws rq md wr)))
+    (if (or (!= pg 2) (and (!= v 1) (!= v 3))) (return -1))
+    (return (call-leaf adm_s_os_req ws rq 27 21 (if (= v 3) ns 0) as (if (= v 3) (+ ns 1) (+ as 1))))))
+
+;; Emit open-end phase p (28..33) after a flow verdict ws[79] in 1..3: the eager rotation of flow sequence ws[77]
+;; (1..2^60 - 1) after verdict 1 (progress 2), its publish (progress 3), the obsolete deletion (progress 4) and the
+;; notice of has more ws[88] (progress 5), the commit (progress 6) of the next checkpoint (max + 1, else 1), has more
+;; ws[88] (0..1), and writable (handle and reply), and the fence checkpoint (progress 7, writable and fenced). Anything
+;; else is -1.
+(def- adm_s_os_fin ((p i64) (ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
+  (let* ((pg i64 (ptr-load-i64 ws 89))
+         (v i64 (ptr-load-i64 ws 79))
+         (mc i64 (ptr-load-i64 ws 4))
+         (sq i64 (ptr-load-i64 ws 77))
+         (hm i64 (ptr-load-i64 ws 88))
+         (wr i64 (if (and (!= (bit-and (ptr-load-i64 ws 1) 4) 0) (!= (ptr-load-i64 ws 67) 0)) 1 0)))
+    (if (or (!= (call-leaf adm_s_os_fin_ok ws) 1) (< v 1) (> v 3) (< hm 0) (> hm 1)) (return -1))
+    (if (= p 28)
+      (return (if (or (!= pg 2) (!= v 2) (< sq 1) (> sq 1152921504606846975))
+                -1
+                (call-leaf adm_s_os_req ws rq 28 22 sq 0 0))))
+    (if (= p 29) (return (if (or (!= pg 3) (!= v 2)) -1 (call-leaf adm_s_os_req ws rq 29 23 0 0 0))))
+    (if (= p 30) (return (if (!= pg 4) -1 (call-leaf adm_s_os_req ws rq 30 24 0 0 0))))
+    (if (= p 31) (return (if (!= pg 5) -1 (call-leaf adm_s_os_req ws rq 31 25 hm 0 0))))
+    (if (= p 32) (return (if (!= pg 6) -1 (call-leaf adm_s_os_req ws rq 32 26 (if (> mc 0) (+ mc 1) 1) hm wr))))
+    (return (if (or (!= pg 7) (= wr 0) (!= (ptr-load-i64 ws 76) 1)) -1 (call-leaf adm_s_os_req ws rq 33 27 0 0 0)))))
+
+;; Emit the request of phase p (1..33), returning 1, 0 when a conditional phase (11, 12, 17..20, 23) is skipped, or -1
+;; when the walker state is out of range for it; an emitted opcode outside 0..27 also rejects (-1).
+(def- adm_s_os_emit ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64)) -> i64
+  (let ((r i64 (cond
+                 ((<= p 3) (call-leaf adm_s_os_dir p ws rq))
+                 ((<= p 7) (call-leaf adm_s_os_round p ws rq))
+                 ((<= p 16) (call-leaf adm_s_os_batch p ws rq))
+                 ((<= p 20) (call-leaf adm_s_os_tail p ws rq))
+                 ((<= p 27) (call-leaf adm_s_os_end p ws rq))
+                 (t (call-leaf adm_s_os_fin p ws rq)))))
+    (if (and (= r 1) (or (< (ptr-load-i64 rq 0) 0) (> (ptr-load-i64 rq 0) 27))) (return -1))
+    (return r)))
+
+;; List result rc (phase 1): CAPACITY_EXCEEDED retries the next larger table (final after 32768 names), 1 (table
+;; allocation failure) is CAPACITY_EXCEEDED, and other failures pass through; a listing beyond its table rejects (-1)
+;; and one whose directory message would pass 16 MiB is CAPACITY_EXCEEDED.
+(def- adm_s_os_listed ((ws (ptr i64 mut)) (rc i64)) -> i64
+  (let ((n i64 (ptr-load-i64 ws 12)) (fc i64 (ptr-load-i64 ws 5)))
+    (if (= rc 1) (return -11))
+    (if (and (= rc -11) (< n 4))
+      (progn
+        (ptr-put-i64! ws 12 (+ n 1))
+        (return 1)))
+    (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))
+    (if (or (< fc 0) (> fc (call-leaf adm_s_os_cap n))) (return -1))
+    (if (> (+ 44 (* 68 fc)) 16777216) (return -11))
+    (return 2)))
+
+;; Suspect plan for sc suspects after the required names (open_flow_plan inspect round): none ends the rounds (has more
+;; -1..1; definitions above 16 MiB - 20 bytes are CAPACITY_EXCEEDED) at the definitions phase with the load index
+;; rewound; else round 0 raises the limit to suspects + 2, the next round must stay below it and the suspect count
+;; must shrink (else CORRUPT), and up to 32 suspect names are taken. A suspect count outside 0..2^32 - 1 rejects (-1).
+(def- adm_s_os_after ((ws (ptr i64 mut)) (sc i64)) -> i64
+  (let ((r i64 (ptr-load-i64 ws 13)) (mr i64 (ptr-load-i64 ws 14)))
+    (if (or (< sc 0) (> sc 4294967295)) (return -1))
+    (if (= sc 0)
+      (progn
+        (if (or (< (ptr-load-i64 ws 28) -1) (> (ptr-load-i64 ws 28) 1)) (return -1))
+        (if (and (!= (bit-and (ptr-load-i64 ws 1) 2) 0) (> (ptr-load-i64 ws 2) 16777196)) (return -11))
+        (ptr-put-i64! ws 17 0)
+        (return 17)))
+    (if (and (= r 0) (u> (+ sc 2) mr)) (set! mr (+ sc 2)))
+    (if (or (u>= (+ r 1) mr) (u>= sc (ptr-load-i64 ws 15))) (return -6))
+    (ptr-put-i64! ws 14 mr)
+    (ptr-put-i64! ws 15 sc)
+    (ptr-put-i64! ws 16 (if (< sc 32) sc 32))
+    (return 7)))
+
+;; After the obsolete names of a header parsed pz: -2 is CAPACITY_EXCEEDED, else copy the required names (6) or plan
+;; the suspects.
+(def- adm_s_os_reqs ((ws (ptr i64 mut)) (pz i64)) -> i64
+  (if (= pz -2) (return -11))
+  (if (> (ptr-load-i64 ws 24) 0) (return 6))
+  (return (call-leaf adm_s_os_after ws (ptr-load-i64 ws 26))))
+
+;; Parse result rc (phase 4): 0 is BAD_RECORD; 1, or -2 (above 512 required names), keeps the header (obsolete count
+;; 0..32768, required count 0..512 when 1, else -1), raises the max log sequence and checkpoint id, and continues with
+;; the round 0 obsolete names, then the required names or the suspect plan.
+(def- adm_s_os_parsed ((ws (ptr i64 mut)) (rc i64)) -> i64
+  (let ((ob i64 (ptr-load-i64 ws 22)) (rn i64 (ptr-load-i64 ws 24)))
+    (if (= rc 0) (return -2))
+    (if (or (and (!= rc 1) (!= rc -2)) (< ob 0) (> ob 32768) (< rn 0) (and (= rc 1) (> rn 512))) (return -1))
+    (ptr-put-i64! ws 29 rc)
+    (if (> (ptr-load-i64 ws 20) (ptr-load-i64 ws 3)) (ptr-put-i64! ws 3 (ptr-load-i64 ws 20)))
+    (if (> (ptr-load-i64 ws 21) (ptr-load-i64 ws 4)) (ptr-put-i64! ws 4 (ptr-load-i64 ws 21)))
+    (if (and (= (ptr-load-i64 ws 13) 0) (> ob 0)) (return 5))
+    (return (call-leaf adm_s_os_reqs ws rc))))
+
+;; Size result rc of suspect ws[18] (phase 8) under the open_flow_plan batch fit: a size above 27 MiB (sealed) or
+;; 16 MiB (plaintext), or a batch byte overflow, is CORRUPT; each suspect adds 68 bytes (sealed or above 16 MiB - 1 KiB)
+;; or size + 32; a later suspect that would push the batch past 16 MiB - 1 KiB, or the last taken one, ends sizing
+;; (batch clamped to 16 MiB, index rewound) at the batch message.
+(def- adm_s_os_sized ((ws (ptr i64 mut)) (rc i64)) -> i64
+  (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))
+  (let* ((fsz i64 (ptr-load-i64 ws 7))
+         (sl i64 (bit-and (ptr-load-i64 ws 1) 1))
+         (ft i64 (ptr-load-i64 ws 18))
+         (bb i64 (ptr-load-i64 ws 19))
+         (wa i64 (if (or (!= sl 0) (u> fsz 16776192)) 68 (+ fsz 32))))
+    (if (or (< fsz 0) (u> fsz (if (!= sl 0) 28311552 16777216)) (u> bb (- -1 wa))) (return -6))
+    (if (or (= ft 0) (u<= (+ bb wa) 16776192))
+      (progn
+        (ptr-put-i64! ws (+ 32 ft) fsz)
+        (ptr-put-i64! ws 18 (+ ft 1))
+        (ptr-put-i64! ws 19 (+ bb wa))
+        (ptr-put-i64! ws 17 (+ ft 1))
+        (if (< (+ ft 1) (ptr-load-i64 ws 16)) (return 8))))
+    (if (u> (ptr-load-i64 ws 19) 16777216) (ptr-put-i64! ws 19 16777216))
+    (ptr-put-i64! ws 17 0)
+    (return 9)))
+
+;; Consume result rc of directory, round, or tail phase ph (1..7, 17..20): returns the phase to scan from next (21 ends
+;; the scan) or a terminal status. Message results below 0 (or a directory below 17 bytes) are CAPACITY_EXCEEDED; a
+;; directory past bytes - 4 or definitions other than 16 + ws[2] bytes reject (-1); a failed name copy (-1) is
+;; BAD_RECORD; the directory send starts round 0 with limit 17.
+(def- adm_s_os_done_a ((ws (ptr i64 mut)) (ph i64) (rc i64)) -> i64
+  (if (= ph 1) (return (call-leaf adm_s_os_listed ws rc)))
+  (if (= ph 4) (return (call-leaf adm_s_os_parsed ws rc)))
+  (if (or (= ph 2) (= ph 17))
+    (progn
+      (if (or (< rc 0) (and (= ph 2) (< rc 17))) (return -11))
+      (if (or (and (= ph 2) (> rc (+ 40 (* 68 (ptr-load-i64 ws 5)))))
+              (and (= ph 17) (!= rc (+ (ptr-load-i64 ws 2) 16))))
+        (return -1))
+      (ptr-put-i64! ws 30 rc)
+      (return (+ ph 1))))
+  (if (or (= ph 6) (= ph 7))
+    (progn
+      (if (= rc -1) (return -2))
+      (if (< rc 0) (return rc))
+      (if (= ph 6) (return (call-leaf adm_s_os_after ws (ptr-load-i64 ws 26))))
+      (ptr-put-i64! ws 17 0)
+      (ptr-put-i64! ws 18 0)
+      (ptr-put-i64! ws 19 256)
+      (return 8)))
+  (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))
+  (if (= ph 3)
+    (progn
+      (ptr-put-i64! ws 13 0)
+      (ptr-put-i64! ws 14 17)
+      (ptr-put-i64! ws 15 4294967295)
+      (return 4)))
+  (if (= ph 5) (return (call-leaf adm_s_os_reqs ws (ptr-load-i64 ws 29))))
+  (if (= ph 18) (progn (ptr-put-i64! ws 17 0) (return 19)))
+  (if (and (= ph 19) (< (+ (ptr-load-i64 ws 17) 1) (ptr-load-i64 ws 24)))
+    (progn (ptr-put-i64! ws 17 (+ (ptr-load-i64 ws 17) 1)) (return 19)))
+  (return (+ ph 1)))
+
+;; Consume result rc of suspect batch phase ph (8..16): returns the next phase (4 starts the next round below the
+;; limit, else CORRUPT) or a terminal status. The batch header must land at position 31 and each frame or trailer
+;; advance within bytes - 4 (negative: CAPACITY_EXCEEDED; trailer below 17: CAPACITY_EXCEEDED); a read must stay within
+;; the fitted size with a nonnegative sequence; an unsealed header must be 36 bytes and a plaintext scan clean (else
+;; CORRUPT); a refused obsolete registration is CAPACITY_EXCEEDED.
+(def- adm_s_os_done_b ((ws (ptr i64 mut)) (ph i64) (rc i64)) -> i64
+  (let ((j i64 (ptr-load-i64 ws 17)) (bb i64 (ptr-load-i64 ws 19)) (pos i64 (ptr-load-i64 ws 30)))
+    (if (= ph 8) (return (call-leaf adm_s_os_sized ws rc)))
+    (if (or (= ph 9) (= ph 13) (= ph 15))
+      (progn
+        (if (or (< rc 0) (and (= ph 15) (< rc 17))) (return -11))
+        (if (or (> rc (- bb 4)) (and (= ph 9) (!= rc 31)) (and (> ph 9) (<= rc pos))) (return -1))
+        (ptr-put-i64! ws 30 rc)
+        (return (+ ph 1))))
+    (if (= ph 12) (return (cond ((= rc 1) 13) ((= rc 0) -6) (t -1))))
+    (if (= ph 14)
+      (progn
+        (if (= rc 0) (return -11))
+        (if (!= rc 1) (return -1))
+        (if (>= (+ j 1) (ptr-load-i64 ws 18)) (return 15))
+        (ptr-put-i64! ws 17 (+ j 1))
+        (return 10)))
+    (if (!= rc 0) (return (call-leaf adm_s_os_st rc)))
+    (if (= ph 10)
+      (return (if (or (< (ptr-load-i64 ws 9) 0) (> (ptr-load-i64 ws 9) (ptr-load-i64 ws (+ 32 j)))
+                      (< (ptr-load-i64 ws 8) 0))
+                -1
+                11)))
+    (if (= ph 11) (return (if (= (ptr-load-i64 ws 9) 36) 13 -6)))
+    (let ((r i64 (+ (ptr-load-i64 ws 13) 1)))
+      (if (u>= r (ptr-load-i64 ws 14)) (return -6))
+      (ptr-put-i64! ws 13 r)
+      (return 4))))
+
+;; Open-end parse result rc (phase 25): 0 is BAD_RECORD; 1 with boolean writable, degraded, and fence flags moves to the
+;; flow plan (progress 1); anything else rejects (-1).
+(def- adm_s_os_ended ((ws (ptr i64 mut)) (rc i64)) -> i64
+  (let ((w i64 (ptr-load-i64 ws 67)) (d i64 (ptr-load-i64 ws 68)) (f i64 (ptr-load-i64 ws 76)))
+    (if (= rc 0) (return -2))
+    (if (or (!= rc 1) (< w 0) (> w 1) (< d 0) (> d 1) (< f 0) (> f 1)) (return -1))
+    (ptr-put-i64! ws 89 1)
+    (return 26)))
+
+;; Flow plan verdict rc (phase 26): negative statuses pass through; 2 (deferred) and 0 (read-only) set the state (27)
+;; and 1 rotates eagerly (28), recording verdict + 1 at progress 2; anything else rejects (-1).
+(def- adm_s_os_flowed ((ws (ptr i64 mut)) (rc i64)) -> i64
+  (if (< rc 0) (return rc))
+  (if (> rc 2) (return -1))
+  (ptr-put-i64! ws 79 (+ rc 1))
+  (ptr-put-i64! ws 89 2)
+  (return (if (= rc 1) 28 27)))
+
+;; Commit (phase 32, progress 7): a required-writable open whose handle or reply is not writable is
+;; DURABILITY_UNAVAILABLE; a writable fenced open runs the fence checkpoint (33); else the open completes (34).
+(def- adm_s_os_committed ((ws (ptr i64 mut)) (fl i64)) -> i64
+  (let ((wr i64 (if (and (!= (bit-and fl 4) 0) (!= (ptr-load-i64 ws 67) 0)) 1 0)))
+    (ptr-put-i64! ws 89 7)
+    (if (and (!= (bit-and fl 8) 0) (= wr 0)) (return -8))
+    (return (if (and (= wr 1) (= (ptr-load-i64 ws 76) 1)) 33 34))))
+
+;; Consume result rc of open-end phase ph (21..33): returns the next phase (34 completes the open) or a terminal status.
+;; The defer verdict must be 0..1 (1 sends deferred, else nonce mode); a deferred BUSY falls back to nonce mode; failed
+;; sends, rotation, publish, notice, and fence pass through; a publish with obsolete names or more to reclaim deletes
+;; and notifies (has more or any failed deletion, 0..1) before the commit, else commits with the scan's has more.
+(def- adm_s_os_done_e ((ws (ptr i64 mut)) (ph i64) (rc i64)) -> i64
+  (let ((hm i64 (if (= (ptr-load-i64 ws 28) 1) 1 0)) (an i64 (ptr-load-i64 ws 78)))
+    (if (= ph 21)
+      (progn
+        (if (or (< rc 0) (> rc 1)) (return -1))
+        (ptr-put-i64! ws 65 (- 2 rc))
+        (return (- 23 rc))))
+    (if (and (= ph 22) (= rc -20)) (progn (ptr-put-i64! ws 65 2) (return 23)))
+    (if (= ph 25) (return (call-leaf adm_s_os_ended ws rc)))
+    (if (= ph 26) (return (call-leaf adm_s_os_flowed ws rc)))
+    (if (and (!= rc 0) (!= ph 27) (!= ph 30) (!= ph 32)) (return (call-leaf adm_s_os_st rc)))
+    (if (or (= ph 22) (= ph 24)) (return 25))
+    (if (= ph 23) (return 24))
+    (if (= ph 28) (progn (ptr-put-i64! ws 89 3) (return 29)))
+    (if (= ph 32) (return (call-leaf adm_s_os_committed ws (ptr-load-i64 ws 1))))
+    (if (= ph 33) (progn (ptr-put-i64! ws 89 8) (return 34)))
+    (if (and (= ph 29) (< (ptr-load-i64 ws 66) 0)) (return -1))
+    (if (and (= ph 29) (or (> (ptr-load-i64 ws 66) 0) (= hm 1))) (progn (ptr-put-i64! ws 89 4) (return 30)))
+    (if (= ph 30)
+      (progn
+        (if (or (< an 0) (> an 1)) (return -1))
+        (ptr-put-i64! ws 88 (bit-or hm an))
+        (ptr-put-i64! ws 89 5)
+        (return 31)))
+    (if (!= ph 31) (ptr-put-i64! ws 88 hm))
+    (ptr-put-i64! ws 89 6)
+    (return 32)))
+
+;; Entry checks: flag bit 1 needs a positive definitions length (else it must be 0), slots ws[5..96) other than the
+;; active log input ws[64] start clean, and the active log lies in 0..max log ws[3] (a max log of 2^60 - 1 or above is
+;; CORRUPT only at the open end). Returns 1 to scan from phase 1, else -1.
+(def- adm_s_os_entry ((ws (ptr i64 mut))) -> i64
+  (let ((df i64 (bit-and (ptr-load-i64 ws 1) 2)) (dl i64 (ptr-load-i64 ws 2)) (i i64 5) (al i64 (ptr-load-i64 ws 64)))
+    (if (or (and (= df 0) (!= dl 0)) (and (!= df 0) (< dl 1))) (return -1))
+    (while (< i 96)
+      (if (and (!= i 64) (!= (ptr-load-i64 ws i) 0)) (return -1))
+      (set! i (+ i 1)))
+    (return (if (or (< al 0) (> al (ptr-load-i64 ws 3))) -1 1))))
+
+;; One open-phase transition: reject (-1) a phase outside 0..33 or flags outside 0..15, check the entry slots on phase
+;; 0, or re-emit the outstanding phase (it must still emit a request under the current state) and consume rc for it;
+;; then emit the first request from the next phase on. Scanning past phase 33 completes the open (0). At most 33 phase
+;; probes per call (O(1)).
+(def- adm_s_os_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (let ((ph i64 (ptr-load-i64 ws 0)) (fl i64 (ptr-load-i64 ws 1)) (nx i64 1))
+    (if (or (< ph 0) (> ph 33) (< fl 0) (> fl 15)) (return -1))
+    (if (= ph 0)
+      (if (!= (call-leaf adm_s_os_entry ws) 1) (return -1)))
+    (if (> ph 0)
+      (progn
+        (if (!= (call-leaf adm_s_os_emit ws rq ph) 1) (return -1))
+        (set! nx (cond
+                   ((or (<= ph 7) (and (>= ph 17) (<= ph 20))) (call-leaf adm_s_os_done_a ws ph rc))
+                   ((<= ph 16) (call-leaf adm_s_os_done_b ws ph rc))
+                   (t (call-leaf adm_s_os_done_e ws ph rc))))
+        (if (<= nx 0) (return (if (= nx 0) -1 nx)))))
+    (while (<= nx 33)
+      (let ((r i64 (call-leaf adm_s_os_emit ws rq nx)))
+        (if (!= r 0) (return r)))
+      (set! nx (+ nx 1)))
+    (return 0)))
+
+;; Advance the open phase given the previous request result rc (ignored on entry). Returns 1 with rq[0..4) set
+;; (perform the request), 0 once the open completed, or a negative AdmStatus. Fails closed (-1) on null ws/rq; terminal
+;; results latch ws[0] = -1.
+(def adm_s_open_scan_walk ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
+  (if (ptr-null? ws) (return -1))
+  (let ((k i64 -1))
+    (if (not (ptr-null? rq)) (set! k (call-leaf adm_s_os_step ws rc rq)))
     (if (!= k 1) (ptr-put-i64! ws 0 -1))
     (return k)))
