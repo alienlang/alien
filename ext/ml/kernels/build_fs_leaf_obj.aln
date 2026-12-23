@@ -714,13 +714,15 @@
 (def- unlock-out! ((lfd i64)) -> i64 !fs
   (if (fx>= lfd 0) (progn (fd-flock lfd 8) (fd-close lfd) 0) 0))
 
-;; Formats the .sha256 sidecar payload: strict-int stays 3-field "<key>:<sha256>:<minos>" (backward-compatible),
-;; while --allow-fp-simd appends a 4th ":fp-simd" mode field. Because minos is validated numeric M[.m[.p]]
-;; (ending in an ASCII digit), strict-int and fp-simd sidecars are mathematically disjoint for ALL --stamp-key values.
+;; Formats the .sha256 sidecar payload: strict-int stays "<key>:<sha256>:<minos>" (or "<key>:<sha256>" when
+;; minos-opt is empty under --stamp-key), while --allow-fp-simd appends a trailing ":fp-simd" mode field.
+;; Because minos is validated numeric M[.m[.p]] and obj-sha is 64 lowercase hex digits (neither ending in ":fp-simd"),
+;; strict-int and fp-simd sidecars are mathematically disjoint for ALL --stamp-key values.
 (def- sidecar-value ((key str) (obj-sha str) (minos-opt str) (allow-fp-simd bool)) -> str
-  (if allow-fp-simd
-    (cat key ":" obj-sha ":" minos-opt ":fp-simd")
-    (cat key ":" obj-sha ":" minos-opt)))
+  (let ((base (if (fx> (len minos-opt) 0)
+                (cat key ":" obj-sha ":" minos-opt)
+                (cat key ":" obj-sha))))
+    (if allow-fp-simd (cat base ":fp-simd") base)))
 
 ;; Hashes verified private tmp-obj BEFORE publish, then atomically publishes out.sha256 + out
 ;; serialized under out.lock so concurrent builds never pair build A's key with build B's bytes.
@@ -898,8 +900,9 @@
                 (t t)))
          (in-hash (if (fx> (len stamp-key) 0)
                     stamp-key
-                    (leaf-input-hash src qdef prelude hidden meta-key))))
-    (if (and (not no-cache) (cache-hit-and-touch! out in-hash minos-opt allow-fp-simd))
+                    (leaf-input-hash src qdef prelude hidden meta-key)))
+         (sc-minos (if (fx> (len stamp-key) 0) "" minos-opt)))
+    (if (and (not no-cache) (cache-hit-and-touch! out in-hash sc-minos allow-fp-simd))
       0
       (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
              (has-pre (fx> (len prelude) 0))
@@ -915,7 +918,7 @@
                         src))
              (eff-qdef (if has-pre (cat "xa-w3-common-src," qdef) qdef))
              (tr (xa-try (lambda () -> i64
-                           (compile-verify-publish! eff-src eff-qdef out sc-path in-hash minos-opt
+                           (compile-verify-publish! eff-src eff-qdef out sc-path in-hash sc-minos
                                                     alien comp verifier tgt fmt hidden allow-fp-simd
                                                     plat-id minos-u32 tok)))))
         (if need-tmp (sys-unlink tmp-src) nil)
@@ -1226,7 +1229,26 @@
     (list (list "ext/ml/kernels/rt_cuda_recsys_fast_leaves.aln" "auto" "rt_cuda_recsys_fast_leaves.o"))
     nil))
 
-;; Returns all selected Wave 1B..9C freestanding Typed Alien-S leaf specs.
+;; Returns true iff batch selector sel includes Wave 8B (CUDA Core) freestanding Typed Alien-S leaves.
+(def- w8b-cuda-core-selected-p ((sel str)) -> bool
+  (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
+      (equal sel "w8b-cuda-core") (equal sel "fs-leaves")))
+
+;; Returns Wave 8B (rt_cuda_kernels.h / rt_cuda_streams.h / rt_cuda_graph.h) freestanding leaf specs matching sel.
+(def- w8b-cuda-core-leaf-specs ((sel str)) -> (list (list str))
+  (if (w8b-cuda-core-selected-p sel)
+    (list (list "ext/ml/kernels/rt_w8b_cuda_core_leaves_a.aln"
+                "xa-w8b-ck-layout-src,xa-w8b-ck-prim-src,xa-w8b-ck-hwcaps-src,xa-w8b-ck-path-a-src,xa-w8b-ck-path-b-src,xa-w8b-ck-dir-a-src,xa-w8b-ck-dir-b-src,xa-w8b-ck-life-src,xa-w8b-ck-life-b-src,xa-w8b-ck-pool-a-src,xa-w8b-ck-pool-b-src,xa-w8b-ck-cache-src,xa-w8b-ck-kslot-a-src,xa-w8b-ck-kslot-b-src,xa-w8b-ck-launch-a-src,xa-w8b-ck-launch-b-src"
+                "rt_w8b_cuda_core_leaves_a.o")
+          (list "ext/ml/kernels/rt_w8b_cuda_core_leaves_b.aln"
+                "xa-w8b-stm-layout-src,xa-w8b-stm-prim-src,xa-w8b-stm-pool-src,xa-w8b-stm-shut-src,xa-w8b-stm-coll-src,xa-w8b-stm-disp-src"
+                "rt_w8b_cuda_core_leaves_b.o")
+          (list "ext/ml/kernels/rt_w8b_cuda_core_leaves_c.aln"
+                "xa-w8b-cg-layout-src,xa-w8b-cg-table-src,xa-w8b-cg-life-src"
+                "rt_w8b_cuda_core_leaves_c.o"))
+    nil))
+
+;; Returns all selected Wave 1B..9C + Wave 8B freestanding Typed Alien-S leaf specs.
 (def- w2-leaf-specs ((sel str)) -> (list (list str))
   (let* ((want-b2 (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2b2")))
          (want-w5a (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w5a")))
@@ -1253,7 +1275,7 @@
                                 "rt_w2g_awq_leaves.o"))
                     nil))
          (w5a-specs (if want-w5a (w5a-leaf-specs) nil)))
-    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (w9c-leaf-specs sel)))))))))))))))))))
+    (append (w1b-leaf-specs sel) (append d-specs (append g-specs (append (w2-b1-specs sel) (append w5a-specs (append (w3-leaf-specs sel) (append (w4-leaf-specs sel) (append (w7a-leaf-specs sel) (append (w7c-leaf-specs sel) (append (w9b-leaf-specs sel) (append (w9a-leaf-specs sel) (append (w6-plan-leaf-specs sel) (append (w7-cpufused-leaf-specs sel) (append (w7-cuda-ops-leaf-specs sel) (append (w7rt-leaf-specs sel) (append (w7-tbe-ann-leaf-specs sel) (append (w9c-leaf-specs sel) (w8b-cuda-core-leaf-specs sel))))))))))))))))))))
 
 ;; Returns Wave 4 Batch 1 freestanding Typed Alien-S leaf specs (rel-src qdefs out-name) matching sel.
 (def- w4-b1-leaf-specs ((sel str)) -> (list (list str))
@@ -1324,7 +1346,8 @@
       (if (w7-cuda-ops-selected-p sel) (list "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES") nil)
       (if (w7rt-selected-p sel) (list "-DALIEN_ML_HAVE_W7_RT_LEAVES") nil)
       (if (w7-tbe-ann-selected-p sel) (list "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES") nil)
-      (if (w9c-selected-p sel) (list "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES") nil))))
+      (if (w9c-selected-p sel) (list "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES") nil)
+      (if (w8b-cuda-core-selected-p sel) (list "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES") nil))))
 
 ;; Tail-recursively builds each leaf in specs and collects its output object path.
 (def- run-batch-loop ((rem (list (list str))) (repo str) (out-dir str) (alien str) (comp str) (verifier str)
