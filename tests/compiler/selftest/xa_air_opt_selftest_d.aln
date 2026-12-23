@@ -6449,8 +6449,8 @@
          (jn3-iv (if (null jn3) (vec) (xa-air-blk-insts jn3)))
          (ok-r3 (and pre-r3 v3-1 (pairp jn3-ps) (null (cdr jn3-ps))
                      (equal (str (xa-air-v-param-type (car jn3-ps))) "i64")
-                     (fx= (xa-air-opt-st-count-op-insts jn3-iv 0 (vec-len jn3-iv) "l.val.bits" 0) 0)
-                     (fx= (xa-air-opt-st-count-op-insts jn3-iv 0 (vec-len jn3-iv) "l.and" 0) 0))))
+                     (fx= (xa-air-uiv2-st-count-op jn3-iv 0 (vec-len jn3-iv) "l.val.bits" 0) 0)
+                     (fx= (xa-air-uiv2-st-count-op jn3-iv 0 (vec-len jn3-iv) "l.and" 0) 0))))
     (xa-air-opt-licm-st-fails
       (list (xa-air-opt-licm-st-check ok-r5 "r5-inv0-exhausted-hoists-remaining-invariants")
             (xa-air-opt-licm-st-check ok-r3 "r3-join-val-uiv2-unboxes-two-exit-fix-join"))
