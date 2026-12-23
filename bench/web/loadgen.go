@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 // serverPgid is the process group of a server started by bench mode (0 when none); fatal kills it so no
@@ -242,7 +244,7 @@ func runHTTP(mode string, port, clients, reqsPerClient, srvPid int) string {
 	p50 := float64(lats[total/2]) / 1000.0
 	p99 := float64(lats[(total*99)/100]) / 1000.0
 	rps := float64(total) / elapsed.Seconds()
-	line := fmt.Sprintf("mode=%s total=%d rps=%.1f p50_us=%.1f p99_us=%.1f elapsed_ms=%.2f checksum=%x p95_us=%.1f p999_us=%.1f lg_cpu_ms=%.1f ordered_checksum=%x",
+	line := fmt.Sprintf("mode=%s total=%d rps=%.1f p50_us=%.1f p99_us=%.1f elapsed_ms=%.2f checksum=%016x p95_us=%.1f p999_us=%.1f lg_cpu_ms=%.1f ordered_checksum=%016x",
 		mode, total, rps, p50, p99, float64(elapsed.Nanoseconds())/1e6, checksum,
 		float64(lats[(total*95)/100])/1000.0, float64(lats[(total*999)/1000])/1000.0, lgCPU, ordsum)
 	if srvPid > 0 {
@@ -429,7 +431,7 @@ func procHWMkb(pid int) int {
 	return total
 }
 
-// waitFirst200 polls GET path until HTTP 200 (1 ms connect timeout, 50 us between attempts, 10 s budget) and
+// waitFirst200 polls GET path until HTTP 200 (1 ms connect timeout, precise 50 us between attempts, 10 s budget) and
 // returns the elapsed time since t0 in microseconds.
 func waitFirst200(port int, path string, t0 time.Time) float64 {
 	addr := net.JoinHostPort(benchHost(), strconv.Itoa(port))
@@ -447,7 +449,11 @@ func waitFirst200(port int, path string, t0 time.Time) float64 {
 			}
 			c.Close()
 		}
-		time.Sleep(50 * time.Microsecond)
+		// Precise 50 us back-off: time.Sleep rounds sub-millisecond sleeps up to the timer slack (~1 ms on a busy
+		// host), which would quantize every arm's first200 to the polling cadence instead of the server's readiness.
+		for tb := time.Now(); time.Since(tb) < 50*time.Microsecond; {
+			runtime.Gosched()
+		}
 	}
 	fatal("bench: no HTTP 200 within 10 s\n")
 	return 0
@@ -457,11 +463,19 @@ func waitFirst200(port int, path string, t0 time.Time) float64 {
 // (server CPU sampled at the throughput clock's barriers), and reports the server process tree's summed VmHWM; the
 // server's UK_* stdout lines are relayed after it stops, and a server that exits early fails the run.
 func runBench(mode string, port, clients, reqs int, path string, argv []string) {
-	// Leading --env=K=V arguments set the server's environment directly (no env(1) exec hop).
+	// Leading --env=K=V arguments set the server's environment directly (no env(1) exec hop), and a leading
+	// --cpu-mask=HEX pins the server to that affinity mask (no taskset(1) exec hop): the spawning thread's
+	// affinity, which the child inherits across clone and exec, is set for cmd.Start only.
 	env := os.Environ()
-	for len(argv) > 0 && strings.HasPrefix(argv[0], "--env=") {
-		env = append(env, strings.TrimPrefix(argv[0], "--env="))
-		argv = argv[1:]
+	var cpus []byte
+	for ; len(argv) > 0; argv = argv[1:] {
+		if v, ok := strings.CutPrefix(argv[0], "--env="); ok {
+			env = append(env, v)
+		} else if v, ok := strings.CutPrefix(argv[0], "--cpu-mask="); ok {
+			cpus = cpuMask(v)
+		} else {
+			break
+		}
 	}
 	if len(argv) == 0 {
 		fmt.Fprintf(os.Stderr, "bench: missing server command\n")
@@ -481,9 +495,20 @@ func runBench(mode string, port, clients, reqs int, path string, argv []string) 
 	if _, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, 41, 0, 0); e != 0 {
 		fatal("bench: prctl(PR_SET_THP_DISABLE, 0): %v\n", e)
 	}
+	var saved []byte
+	if cpus != nil {
+		runtime.LockOSThread()
+		saved = make([]byte, len(cpus))
+		setAffinity(syscall.SYS_SCHED_GETAFFINITY, saved)
+		setAffinity(syscall.SYS_SCHED_SETAFFINITY, cpus)
+	}
 	t0 := time.Now()
 	if err := cmd.Start(); err != nil {
 		fatal("bench: start: %v\n", err)
+	}
+	if cpus != nil {
+		setAffinity(syscall.SYS_SCHED_SETAFFINITY, saved)
+		runtime.UnlockOSThread()
 	}
 	serverPgid = cmd.Process.Pid
 	exited := make(chan error, 1)
@@ -527,6 +552,22 @@ func runBench(mode string, port, clients, reqs int, path string, argv []string) 
 	fmt.Printf("%s first200_us=%.1f srv_hwm_kb=%d srv_thp=%d\n", line, f200, hwm, thp)
 }
 
+// cpuMask zero-pads a --cpu-mask hex mask (CPU i is byte i>>3 bit i&7) to 1024 CPUs; a bad or all-zero mask fails.
+func cpuMask(h string) []byte {
+	b, err := hex.DecodeString(h)
+	if err != nil || len(b) > 128 || bytes.Count(b, []byte{0}) == len(b) {
+		fatal("bench: invalid --cpu-mask %q\n", h)
+	}
+	return append(b, make([]byte, 128-len(b))...)
+}
+
+// setAffinity gets or sets the calling thread's CPU affinity mask (sched_getaffinity / sched_setaffinity on tid 0).
+func setAffinity(nr uintptr, mask []byte) {
+	if _, _, e := syscall.RawSyscall(nr, 0, uintptr(len(mask)), uintptr(unsafe.Pointer(&mask[0]))); e != 0 {
+		fatal("bench: sched affinity syscall %d: %v\n", nr, e)
+	}
+}
+
 // procTHPEnabled reports the server's THP_enabled status line (1 = huge pages allowed, 0 = disabled, -1 unknown).
 func procTHPEnabled(pid int) int {
 	st, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
@@ -549,7 +590,7 @@ func main() {
 	}
 	if len(os.Args) < 5 {
 		fmt.Fprintf(os.Stderr, "Usage: loadgen <w1|w3|w4|w8> <port> <clients> <reqs_per_client> [svc_id schema_hash]\n"+
-			"       loadgen bench <w1|w4|w8> <port> <clients> <reqs> <ready-path> [--env=K=V...] <server-cmd> [args...]\n")
+			"       loadgen bench <w1|w4|w8> <port> <clients> <reqs> <ready-path> [--env=K=V...] [--cpu-mask=HEX] <server-cmd> [args...]\n")
 		os.Exit(2)
 	}
 	mode := os.Args[1]
@@ -559,7 +600,7 @@ func main() {
 			os.Exit(2)
 		}
 		if len(os.Args) < 8 {
-			fmt.Fprintf(os.Stderr, "Usage: loadgen bench <w1|w4|w8> <port> <clients> <reqs> <ready-path> [--env=K=V...] <server-cmd> [args...]\n")
+			fmt.Fprintf(os.Stderr, "Usage: loadgen bench <w1|w4|w8> <port> <clients> <reqs> <ready-path> [--env=K=V...] [--cpu-mask=HEX] <server-cmd> [args...]\n")
 			os.Exit(2)
 		}
 		runBench(os.Args[2], mustAtoi(os.Args[3]), mustAtoi(os.Args[4]), mustAtoi(os.Args[5]), os.Args[6], os.Args[7:])
