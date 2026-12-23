@@ -8,6 +8,7 @@
           emit-program emit-doc-str emit-node-str emit-comment-line)
 
   (import surface.smap :as smap)
+  (import surface.lex :as lx)
 
   ;; ---- Record constructors ----
 
@@ -685,8 +686,8 @@
     (if (fx>= i n)
       acc
       (let* ((tok (at toks i))
-             (acc1 (push-nonblank-cmts (at tok 6) acc))
-             (acc2 (push-nonblank-cmts (at tok 7) acc1)))
+             (acc1 (push-nonblank-cmts (lx/tok-lead tok) acc))
+             (acc2 (push-nonblank-cmts (lx/tok-trail tok) acc1)))
         (collect-tok-cmts toks (fx+ i 1) n acc2))))
 
   ;; Iteratively records all emitted comment keys across an EmitNode list without host stack recursion.

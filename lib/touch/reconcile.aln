@@ -36,22 +36,44 @@
   ;; Committed tree snapshot and reconciler output structs
   ;; ---------------------------------------------------------------------------
 
-  ;; Committed mounted node with assigned monotonic node-id and resolved metadata.
-  (struct MountedNode
-    (node-id i64)
-    (kind i64)
-    (key i64)
-    (field-id i64)
-    (list-id i64)
-    (props-i32 (list ui/PropI32))
-    (props-str (list ui/PropStr))
-    (binds (list ui/EventBind))
-    (frame lay/Frame)
-    (children (list MountedNode))
-    (list-window (res/Option lay/ListWindowInfo))
-    (scroll-info (res/Option lay/ScrollViewInfo))
-    (last-core-rev i64)
-    (last-host-rev i64))
+  ;; Rare metadata for TEXT_FIELD / LAZY_LIST / SCROLL_VIEW mounted nodes (nil for all other kinds).
+  (struct MountedMeta (field-id i64) (list-id i64) (list-window (res/Option lay/ListWindowInfo))
+    (scroll-info (res/Option lay/ScrollViewInfo)) (last-core-rev i64) (last-host-rev i64))
+
+  ;; Compact 9-field mounted node (inline bump-alloc, zero rt_b_vec, 40% smaller than flat 14-field layout).
+  (struct MNode (node-id i64) (kind i64) (key i64) (props-i32 (list ui/PropI32))
+    (props-str (list ui/PropStr)) (binds (list ui/EventBind)) (frame lay/Frame)
+    (children (list MNode)) (meta (? MountedMeta)))
+
+  ;; Exported MountedNode alias backed by compact 9-field MNode + optional MountedMeta.
+  (type MountedNode MNode)
+
+  ;; Construct a MountedNode, allocating MountedMeta only when any rare field is non-default.
+  (def make-mountednode ((nid i64) (kind i64) (key i64) (fid i64) (lid i64)
+                         (pi (list ui/PropI32)) (ps (list ui/PropStr)) (bs (list ui/EventBind))
+                         (fr lay/Frame) (kids (list MountedNode))
+                         (lw (res/Option lay/ListWindowInfo)) (si (res/Option lay/ScrollViewInfo))
+                         (crev i64) (hrev i64)) -> MountedNode
+    (let ((meta (if (and (fx= fid 0) (fx= lid 0) (res/none-p lw) (res/none-p si) (fx= crev 0) (fx= hrev 0))
+                  nil (make-mountedmeta fid lid lw si crev hrev))))
+      (make-mnode nid kind key pi ps bs fr kids meta)))
+
+  ;; Exported MountedNode predicate and accessors preserving the exact 14-field public API.
+  (def (mountednode-p a) ((x a)) -> bool (mnode-p x))
+  (def mountednode-node-id ((n MountedNode)) -> i64 (mnode-node-id n))
+  (def mountednode-kind ((n MountedNode)) -> i64 (mnode-kind n))
+  (def mountednode-key ((n MountedNode)) -> i64 (mnode-key n))
+  (def mountednode-field-id ((n MountedNode)) -> i64 (let ((m (mnode-meta n))) (if (null m) 0 (mountedmeta-field-id m))))
+  (def mountednode-list-id ((n MountedNode)) -> i64 (let ((m (mnode-meta n))) (if (null m) 0 (mountedmeta-list-id m))))
+  (def mountednode-props-i32 ((n MountedNode)) -> (list ui/PropI32) (mnode-props-i32 n))
+  (def mountednode-props-str ((n MountedNode)) -> (list ui/PropStr) (mnode-props-str n))
+  (def mountednode-binds ((n MountedNode)) -> (list ui/EventBind) (mnode-binds n))
+  (def mountednode-frame ((n MountedNode)) -> lay/Frame (mnode-frame n))
+  (def mountednode-children ((n MountedNode)) -> (list MountedNode) (mnode-children n))
+  (def mountednode-list-window ((n MountedNode)) -> (res/Option lay/ListWindowInfo) (let ((m (mnode-meta n))) (if (null m) (res/None) (mountedmeta-list-window m))))
+  (def mountednode-scroll-info ((n MountedNode)) -> (res/Option lay/ScrollViewInfo) (let ((m (mnode-meta n))) (if (null m) (res/None) (mountedmeta-scroll-info m))))
+  (def mountednode-last-core-rev ((n MountedNode)) -> i64 (let ((m (mnode-meta n))) (if (null m) 0 (mountedmeta-last-core-rev m))))
+  (def mountednode-last-host-rev ((n MountedNode)) -> i64 (let ((m (mnode-meta n))) (if (null m) 0 (mountedmeta-last-host-rev m))))
 
   ;; Committed presentation stack screen entry.
   (struct MountedPresentEntry
@@ -691,7 +713,7 @@
   (def- mount-fresh-node ((ln lay/LayoutNode) (is-reset bool) (acc DiffAcc)
                           (fops (list cod/BpOp)) (ps5 (list cod/BpOp)))
     -> (values MountedNode DiffAcc (list cod/BpOp) (list cod/BpOp))
-    (let ((dummy (make-mountednode 0 0 0 0 0 nil nil nil (lay/layoutnode-frame ln) nil (res/None) (res/None) 0 0)))
+    (let ((dummy (make-mnode 0 0 0 nil nil nil (lay/layoutnode-frame ln) nil nil)))
       (mount-loop 0 ln dummy nil is-reset acc fops ps5)))
 
   ;; Mount all children of a newly created parent and emit ascending OP_INSERT_CHILD ops (O(1) stack).
@@ -744,11 +766,10 @@
        (children-same-order? (cdr old-cs) (cdr new-cs)))
       (t nil)))
 
-  ;; Compact helper for plain TEXT leaf MountedNode construction (reuses oc's None list-window/scroll-info).
+  ;; Compact inline bump-alloc helper for plain TEXT leaf MountedNode construction (zero rt_b_vec, zero MountedMeta).
   (def- mk-text-mounted ((nid i64) (key i64) (ps (list ui/PropStr)) (fr lay/Frame)
-                         (oc MountedNode)) -> MountedNode
-    (make-mountednode nid 4 key 0 0 nil ps nil fr nil
-                      (mountednode-list-window oc) (mountednode-scroll-info oc) 0 0))
+                         (_oc MountedNode)) -> MountedNode
+    (make-mnode nid 4 key nil ps nil fr nil nil))
 
   ;; Pending child reconciliation job (old=nil means fresh mount + BpInsertChild at idx under parent-id).
   (struct DiffJob (old (? MountedNode)) (ln lay/LayoutNode) (parent-id i64) (idx i64))
@@ -756,14 +777,11 @@
   ;; Parent continuation frame for O(1)-stack iterative diff-matched-node.
   (struct DiffFrame (shell MountedNode) (rem (list DiffJob)) (acc-kids (list MountedNode)))
 
-  ;; Return a copy of shell with its children replaced by mchildren.
+  ;; Return a copy of shell with its children replaced by mchildren (inline 9-field MNode, zero rt_b_vec).
   (def- mn-with-kids ((shell MountedNode) (mchildren (list MountedNode))) -> MountedNode
-    (make-mountednode (mountednode-node-id shell) (mountednode-kind shell) (mountednode-key shell)
-                      (mountednode-field-id shell) (mountednode-list-id shell)
-                      (mountednode-props-i32 shell) (mountednode-props-str shell) (mountednode-binds shell)
-                      (mountednode-frame shell) mchildren
-                      (mountednode-list-window shell) (mountednode-scroll-info shell)
-                      (mountednode-last-core-rev shell) (mountednode-last-host-rev shell)))
+    (make-mnode (mnode-node-id shell) (mnode-kind shell) (mnode-key shell)
+                (mnode-props-i32 shell) (mnode-props-str shell) (mnode-binds shell)
+                (mnode-frame shell) mchildren (mnode-meta shell)))
 
   ;; Zip-prepare same-order children, handling leading plain TEXT leaves inline and returning remaining DiffJobs.
   (def- prep-zip-jobs ((old-cs (list MountedNode)) (new-cs (list lay/LayoutNode))
@@ -790,7 +808,7 @@
                      (nfr (lay/layoutnode-frame nc))
                      (fsame (frame-eq? (mountednode-frame oc) nfr))
                      (cv (ui/propstr-val (car vn-ps)))
-                     (ssame (equal (ui/propstr-val (car old-ps)) cv))
+                     (ssame (rp/str-eq-fast (ui/propstr-val (car old-ps)) cv))
                      (fops1 (if fsame fops
                               (cons (cod/BpSetFrame nid (lay/frame-x-q4 nfr) (lay/frame-y-q4 nfr)
                                                     (lay/frame-w-q4 nfr) (lay/frame-h-q4 nfr)) fops)))
@@ -876,8 +894,13 @@
           (match-new-against-old-flat (cdr new-cs) (fx+ j 1) old-vec old-ht mask
                                       (i64-vec-set mb (fx+ mbase j) -1) m n k prev-idx is-asc)
           (let* ((oidx (fx- hit 1))
-                 (oc (at old-vec oidx)))
-            (if (not (vnode-identity-match? oc ln vn))
+                 (oc (at old-vec oidx))
+                 (ok (mountednode-kind oc))
+                 (id-ok (if (fx= ok (ui/vnode-kind vn))
+                          (if (or (fx= ok 6) (fx= ok 9) (fx= ok 12))
+                            (vnode-identity-match? oc ln vn) t)
+                          nil)))
+            (if (not id-ok)
               (match-new-against-old-flat (cdr new-cs) (fx+ j 1) old-vec old-ht mask
                                           (i64-vec-set mb (fx+ mbase j) -1) m n k prev-idx is-asc)
               (let* ((asc1 (and is-asc (> oidx prev-idx)))
@@ -946,7 +969,7 @@
                          (nfr (lay/layoutnode-frame nc))
                          (fsame (frame-eq? (mountednode-frame oc) nfr))
                          (cv (ui/propstr-val (car vn-ps)))
-                         (ssame (equal (ui/propstr-val (car old-ps)) cv))
+                         (ssame (rp/str-eq-fast (ui/propstr-val (car old-ps)) cv))
                          (fops1 (if fsame fops
                                   (cons (cod/BpSetFrame nid (lay/frame-x-q4 nfr) (lay/frame-y-q4 nfr)
                                                         (lay/frame-w-q4 nfr) (lay/frame-h-q4 nfr)) fops)))
@@ -1238,7 +1261,7 @@
            (lw-ln (lay/layoutnode-list-window ln))
            (si-ln (lay/layoutnode-scroll-info ln))
            (has-kids (or (not (null (mountednode-children old))) (not (null (lay/layoutnode-children ln))))))
-      (if (and (not is-tf) (null vn-pi) (null old-pi) (null vn-bs) (null old-bs)
+      (if (and (not is-tf) (null (mnode-meta old)) (null vn-pi) (null old-pi) (null vn-bs) (null old-bs)
                (res/none-p lw-ln) (res/none-p si-ln)
                (or (null vn-ps) (and (null (cdr vn-ps)) (> (len (ui/propstr-val (car vn-ps))) 0)))
                (or (null old-ps) (null (cdr old-ps))))
@@ -1246,24 +1269,24 @@
                                      (= (ui/propstr-prop-id (car old-ps)) (ui/propstr-prop-id (car vn-ps)))))
                (str-same (cond
                            ((and (null old-ps) (null vn-ps)) t)
-                           (single-same-pid (equal (ui/propstr-val (car old-ps)) (ui/propstr-val (car vn-ps))))
+                           (single-same-pid (rp/str-eq-fast (ui/propstr-val (car old-ps)) (ui/propstr-val (car vn-ps))))
                            (t nil)))
-               (ps0 (if str-same old-ps vn-ps))
-               (mk-sh (lambda () -> MountedNode
-                        (make-mountednode nid kind (ui/vnode-key vn) (mountednode-field-id old) (mountednode-list-id old)
-                                          nil ps0 nil nfr nil lw-ln si-ln
-                                          (mountednode-last-core-rev old) (mountednode-last-host-rev old)))))
+               (ps0 (if str-same old-ps vn-ps)))
           (cond
             (str-same
-             (values (if (and (not has-kids) frame-same) old (mk-sh)) has-kids acc fops1 ps5))
+             (values (if (and (not has-kids) frame-same) old
+                       (make-mnode nid kind (ui/vnode-key vn) nil ps0 nil nfr nil nil))
+                     has-kids acc fops1 ps5))
             ((or single-same-pid (null old-ps))
              (let* ((c0 (car vn-ps))
                     (ps5-1 (cons (cod/BpSetPropStr nid (ui/propstr-prop-id c0) (ui/propstr-val c0)) ps5)))
-               (values (mk-sh) has-kids acc fops1 ps5-1)))
+               (values (make-mnode nid kind (ui/vnode-key vn) nil ps0 nil nfr nil nil)
+                       has-kids acc fops1 ps5-1)))
             (t
              (let* ((ps-ops (rp/diff-props-str nid nil nil old-ps ps0 nil))
                     (acc1 (acc-push-patch acc (make-nodepatch nid ps-ops nil (res/None) nil))))
-               (values (mk-sh) has-kids acc1 fops1 ps5)))))
+               (values (make-mnode nid kind (ui/vnode-key vn) nil ps0 nil nfr nil nil)
+                       has-kids acc1 fops1 ps5)))))
         (diff-node-self-slow old ln nid vn kind is-tf nfr edits acc fops1 ps5))))
 
   ;; Direct self-tail-recursive tree diff state machine (O(1) stack on --wasm-no-tail-call).
@@ -1612,57 +1635,72 @@
              (reconcile-pres-entries (cdr next-ps) old-ps is-reset edits acc1 fops1 ps5-1
                                      (cons (make-mountedpresententry sid mn pk title) acc-out))))))))
 
-  ;; Index operations by the node that determines their canonical traversal order.
-  (def- index-ops ((ops (list cod/BpOp)) (out (!map i64 (list cod/BpOp)))) -> (!map i64 (list cod/BpOp))
-    (if (null ops) out
-      (let* ((op (car ops))
-             (id (match op
-                   ((cod/BpInsertChild parent _ _) parent)
-                   ((cod/BpMoveChild parent _ _) parent)
-                   ((cod/BpRemoveChild _ child) child)
-                   ((cod/BpDestroy node) node)
-                   (_ 0))))
-        (index-ops (cdr ops) (put out id (cons op (get-or out id nil)))))))
-
-  ;; Explicit-stack tree walk emitting each node's own ops before (pre=t) or after (pre=nil) children (O(1) stack).
+  ;; Explicit-stack tree walk emitting each node's ops via dense bucket vector (mn..mx) or HAMT map fallback.
   (def- ordered-ops-loop ((stk (list (pair (? MountedNode) (list MountedNode))))
+                          (bks (? (vec (list cod/BpOp)))) (mn i64) (mx i64)
                           (ops (map i64 (list cod/BpOp))) (pre bool) (acc (list cod/BpOp))) -> (list cod/BpOp)
-    (if (null stk) acc
-      (let* ((top (car stk)) (post (car top)) (cs (cdr top)) (rest (cdr stk)))
+    (if (null stk)
+      acc
+      (let* ((top (car stk))
+             (post (car top))
+             (cs (cdr top))
+             (rest (cdr stk)))
         (cond
           ((not (null post))
-           (ordered-ops-loop rest ops pre (rev-append-ops (get-or ops (mountednode-node-id post) nil) acc)))
-          ((null cs) (ordered-ops-loop rest ops pre acc))
+           (let* ((nid (mnode-node-id post))
+                  (own
+                    (cond
+                      ((null bks) (get-or ops nid nil))
+                      ((and (fx>= nid mn) (fx<= nid mx))
+                       (at bks (fx- nid mn)))
+                      (t nil))))
+             (ordered-ops-loop rest bks mn mx ops pre (rev-append-ops own acc))))
+          ((null cs) (ordered-ops-loop rest bks mn mx ops pre acc))
           (t
-           (let* ((n (car cs)) (own (get-or ops (mountednode-node-id n) nil)) (kids (mountednode-children n))
+           (let* ((n (car cs))
+                  (nid (mnode-node-id n))
+                  (own
+                    (cond
+                      ((null bks) (get-or ops nid nil))
+                      ((and (fx>= nid mn) (fx<= nid mx))
+                       (at bks (fx- nid mn)))
+                      (t nil)))
+                  (kids (mnode-children n))
                   (r1 (if (null (cdr cs)) rest (cons (cons nil (cdr cs)) rest))))
              (if pre
-               (let ((a1 (rev-append-ops own acc)))
-                 (ordered-ops-loop (if (null kids) r1 (cons (cons nil kids) r1)) ops pre a1))
+               (ordered-ops-loop (if (null kids) r1 (cons (cons nil kids) r1))
+                                 bks mn mx ops pre (rev-append-ops own acc))
                (let ((r2 (if (null own) r1 (cons (cons n nil) r1))))
-                 (ordered-ops-loop (if (null kids) r2 (cons (cons nil kids) r2)) ops pre acc)))))))))
-
-  ;; Walk one tree, emitting each node's own operations before or after its children (O(1) stack).
-  (def- ordered-node-ops ((node MountedNode) (ops (map i64 (list cod/BpOp)))
-                          (pre bool) (acc (list cod/BpOp))) -> (list cod/BpOp)
-    (ordered-ops-loop (list (cons nil (list node))) ops pre acc))
+                 (ordered-ops-loop (if (null kids) r2 (cons (cons nil kids) r2))
+                                   bks mn mx ops pre acc)))))))))
 
   ;; Visit presentation roots in stack order after the main root.
-  (def- ordered-pres-ops ((pres (list MountedPresentEntry)) (ops (map i64 (list cod/BpOp)))
+  (def- ordered-pres-ops ((pres (list MountedPresentEntry)) (bks (? (vec (list cod/BpOp))))
+                          (mn i64) (mx i64) (ops (map i64 (list cod/BpOp)))
                           (pre bool) (acc (list cod/BpOp))) -> (list cod/BpOp)
     (if (null pres) acc
-      (ordered-pres-ops (cdr pres) ops pre
-                        (ordered-node-ops (mountedpresententry-root (car pres)) ops pre acc))))
+      (ordered-pres-ops (cdr pres) bks mn mx ops pre
+                        (ordered-ops-loop (list (cons nil (list (mountedpresententry-root (car pres)))))
+                                          bks mn mx ops pre acc))))
 
-  ;; Canonicalize a staged operation stream against its old or new tree.
+  ;; Canonicalize a staged operation stream against its old or new tree (O(1) single-op / O(K) single-node / dense bucket).
   (def- tree-ordered-ops ((root (res/Option MountedNode)) (pres (list MountedPresentEntry))
                            (ops (list cod/BpOp)) (pre bool)) -> (list cod/BpOp)
-    (if (null ops) nil
-      (let* ((by-node (index-ops ops (map)))
-             (main (match root
-                     ((res/None) nil)
-                     ((res/Some node) (ordered-node-ops node by-node pre nil)))))
-        (reverse (ordered-pres-ops pres by-node pre main)))))
+    (cond
+      ((null ops) nil)
+      ((null (cdr ops)) ops)
+      (t
+       (let ((id0 (rp/op-order-id (car ops))))
+         (bind ((mn i64) (mx i64)) (rp/ops-id-bounds (cdr ops) id0 id0)
+           (if (fx= mn mx)
+             (reverse ops)
+             (let* ((dense (and (fx>= mn 0) (fx< (fx- mx mn) 4096)))
+                    (bks (if dense (rp/index-ops-vec ops mn (vec-make (fx+ (fx- mx mn) 1) nil)) nil))
+                    (by-node (if dense (map) (rp/index-ops ops (map))))
+                    (main (match root
+                            ((res/None) nil)
+                            ((res/Some node) (ordered-ops-loop (list (cons nil (list node))) bks mn mx by-node pre nil)))))
+               (reverse (ordered-pres-ops pres bks mn mx by-node pre main)))))))))
 
   ;; FULL_RESET wire-sizing dry-run helpers (reset-cost, reset-cost-fits?,
   ;; dry-run-*) live in touch.reconcile_dryrun to keep this file below the
