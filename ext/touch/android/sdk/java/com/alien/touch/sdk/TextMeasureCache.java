@@ -8,7 +8,8 @@ import java.util.Arrays;
 /**
  * Bounded four-way cache keyed by the original text and primitive font/constraint fields,
  * plus the package-private JNI bridge to freestanding Typed Alien-S SDK leaves
- * ({@code ext/touch/android/sdk/am_sdk_leaf_s.aln}, zero Java fallbacks).
+ * ({@code ext/touch/android/sdk/am_sdk_leaf_s.aln}). The SDK is intentionally native-only (zero Java
+ * fallbacks, unlike the pure-Java fallbacks in {@code ext/touch/android/src/main/java/com/alien/touch/}).
  */
 final class TextMeasureCache {
     private static final int WAYS = 4;
@@ -56,6 +57,13 @@ final class TextMeasureCache {
     static final long SF_LAZY = 1L;
     static final long SF_LAST_TIME = 32L;
     static final long SF_PENDING_PHYS = 64L;
+
+    /* NodeRecord.binds (am_sdk_s_gesture_op): [0..4] touch FSM, then (handler, view epoch) at these words. */
+    static final int BIND_WORDS = 13;
+    static final int B_LONG_PRESS = 5;
+    static final int B_SWIPE = 7;
+    static final int B_REFRESH = 9;
+    static final int B_DISMISS = 11;
 
     static {
         loadNative();
@@ -157,16 +165,16 @@ final class TextMeasureCache {
         return stateOp(6, buf, op, idx, a0, a1, 0, 0, null);
     }
 
-    static int touchFsmOp(long[] ts, int act, int pid, long timeMs, long xQ4, long yQ4,
-                          int flags, long[] out) {
-        return stateOp(7, ts, act, pid, timeMs, xQ4, yQ4, flags, out);
+    /** am_sdk_s_gesture_op: 0 reset, 1 bind, 2 DOWN, 3 POINTER_DOWN/CANCEL, 4 MOVE/UP (out[0..3]), 5 LP timer. */
+    static int gestureOp(long[] g, int op, long a0, long a1, long a2, long a3, long a4, long[] out) {
+        return stateOp(7, g, op, a0, a1, a2, a3, a4, out);
     }
 
     static int clipPlan(long[] st, int value, int outlineDirty) {
         return stateOp(8, st, value, outlineDirty, 0, 0, 0, 0, null);
     }
 
-    /** am_sdk_s_asset_op: bundled-asset buckets + NF_HAS_BUNDLED_ASSET (op 0..6, density used by op 6 only). */
+    /** am_sdk_s_asset_op: bundled-asset buckets + image flags (op 0..7, density used by op 6 only). */
     static int assetOp(long[] st, int op, int a0, int a1, float density) {
         return stateOp(9, st, op, a0, a1, Float.floatToRawIntBits(density), 0, 0, null);
     }
@@ -177,8 +185,9 @@ final class TextMeasureCache {
             out);
     }
 
-    static int textRevOp(long[] tr, int op, long rev) {
-        return stateOp(11, tr, op, rev, 0, 0, 0, 0, null);
+    /** am_sdk_s_text_rev_op on TextFieldState.rev: 0..2 (text, rev) pairing, 3 bind, 4 PROP_ENABLED, 5 IME action. */
+    static int textRevOp(long[] tr, int op, long a0, long a1, long a2) {
+        return stateOp(11, tr, op, a0, a1, a2, 0, 0, null);
     }
 
     static int surfaceOp(long[] sf, int op, int w, int h, long base, long origin) {

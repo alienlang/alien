@@ -187,8 +187,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
     private final AmProtocol.LongSet pendingAssetNodes = new AmProtocol.LongSet(16);
     private final long[] propOut = new long[2];
 
-    private float density;
-    private float fontScale;
+    private float density = 1.0f;
+    private float fontScale = 1.0f;
     private float scaledDensity;
     private long nextScrollBindIncarnation = 0L;
 
@@ -250,11 +250,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
         this.appContext = (context.getApplicationContext() != null) ? context.getApplicationContext() : context;
         this.rootContainer = rootContainer;
         this.imageLoader = new AndroidWave3ImageLoader(context, this.instanceGen);
-        DisplayMetrics dm = context.getResources().getDisplayMetrics();
-        Configuration cfg = context.getResources().getConfiguration();
-        this.density = (dm.density > 0f) ? dm.density : 1.0f;
-        this.fontScale = (cfg != null && cfg.fontScale > 0f) ? cfg.fontScale : 1.0f;
-        this.scaledDensity = this.density * this.fontScale;
+        /* Positive DisplayMetrics density (else 1f) and fontScale, planned like a configuration change. */
+        refreshConfiguration(null);
 
         this.mainLayer = new FrameLayout(context);
         FrameLayout modalLayer = new FrameLayout(context);
@@ -707,25 +704,20 @@ public final class AndroidViewBackend implements AlienViewBackend {
 
                     @Override
                     public void afterTextChanged(Editable s) {
-                        if (st.suppressCallback || st.changeHandlerId == 0L || textChangeListener == null) {
+                        if (st.suppressCallback || st.rev[3] == 0L || textChangeListener == null) {
                             return;
                         }
-                        textChangeListener.onTextChange(id, st.changeHandlerId, s.toString(), st.viewEpoch);
+                        textChangeListener.onTextChange(id, st.rev[3], s.toString(), st.rev[4]);
                     }
                 });
                 et.setOnEditorActionListener(new TextView.OnEditorActionListener() {
                     @Override
                     public boolean onEditorAction(TextView tv, int actionId, KeyEvent event) {
-                        boolean submit = actionId == EditorInfo.IME_ACTION_DONE
-                            || actionId == EditorInfo.IME_ACTION_GO
-                            || actionId == EditorInfo.IME_ACTION_SEARCH
-                            || actionId == EditorInfo.IME_ACTION_SEND
-                            || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
-                                && event.getAction() == KeyEvent.ACTION_UP);
-                        if (submit && textSubmitListener != null) {
-                            long ep = (st.submitHandlerId != 0L) ? st.submitViewEpoch : st.viewEpoch;
-                            textSubmitListener.onTextSubmit(
-                                id, st.submitHandlerId, tv.getText().toString(), ep);
+                        /* DONE / GO / SEARCH / SEND or an ENTER key up submits (am_sdk_s_text_rev_op 5). */
+                        if (textSubmitListener != null && TextMeasureCache.textRevOp(st.rev, 5, actionId,
+                                event != null ? event.getKeyCode() : -1, event != null ? event.getAction() : -1) == 1) {
+                            long ep = (st.rev[5] != 0L) ? st.rev[6] : st.rev[4];
+                            textSubmitListener.onTextSubmit(id, st.rev[5], tv.getText().toString(), ep);
                             return true;
                         }
                         return false;
@@ -1050,16 +1042,14 @@ public final class AndroidViewBackend implements AlienViewBackend {
             return;
         }
         rec.imageRequestGen = imageLoader.nextRequestGen();
-        TextMeasureCache.assetOp(rec.state, 1, 1, 0, 0f);
+        /* Asset op 7 drops the pending bucket, clears bundled / pinned / dirty: b0 = was pinned, b1 = was dirty. */
+        int was = TextMeasureCache.assetOp(rec.state, 7, 0, 0, 0f);
         AlienImageLruCache.Key oldKey = rec.committedImageKey;
         rec.committedImageKey = null;
         decCommittedImageRef(oldKey);
-        boolean unpin = rec.hasFlag(TextMeasureCache.NF_IMAGE_PINNED);
-        rec.setFlag(TextMeasureCache.NF_IMAGE_PINNED, false);
-        releaseImageKey(oldKey, unpin);
+        releaseImageKey(oldKey, (was & 1) != 0);
         rec.pendingImageKey = null;
-        if (rec.hasFlag(TextMeasureCache.NF_IMAGE_DIRTY)) {
-            rec.setFlag(TextMeasureCache.NF_IMAGE_DIRTY, false);
+        if ((was & 2) != 0) {
             dirtyImageCount--;
         }
     }
@@ -1306,7 +1296,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         TextFieldState st = (rec != null) ? rec.textField : null;
         if (st != null) {
             st.committedText = (committedText != null) ? committedText : "";
-            TextMeasureCache.textRevOp(st.rev, 2, committedRev);
+            TextMeasureCache.textRevOp(st.rev, 2, committedRev, 0L, 0L);
         }
     }
 
@@ -1325,15 +1315,19 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override
     public void restoreCommittedToggle(long nodeId, boolean committedChecked) {
         checkUiThread();
-        NodeRecord rec = nodes.get(nodeId);
+        setCommittedToggle(nodes.get(nodeId), committedChecked, false);
+    }
+
+    /* force (PROP_CHECKED) always calls setChecked so an in-flight Android 15 Switch thumb animation retargets. */
+    private static void setCommittedToggle(NodeRecord rec, boolean checked, boolean force) {
         if (rec != null && rec.view instanceof Switch && rec.toggle != null) {
             ToggleState ts = rec.toggle;
-            ts.committedChecked = committedChecked;
+            ts.committedChecked = checked;
             Switch sw = (Switch) rec.view;
-            if (sw.isChecked() != committedChecked) {
+            if (force || sw.isChecked() != checked) {
                 ts.suppressCallback = true;
                 try {
-                    sw.setChecked(committedChecked);
+                    sw.setChecked(checked);
                 } finally {
                     ts.suppressCallback = false;
                 }
@@ -1632,9 +1626,10 @@ public final class AndroidViewBackend implements AlienViewBackend {
             public void emit(int eventCode, long arg1U, int arg2, String payload) {
                 NodeRecord cur = nodes.get(id);
                 if (cur == null || cur.mountGen != capturedMountGen) return;
-                if (nativeEventListener != null && cur.dismissHandlerId != 0L) {
-                    long ep = (liveViewEpoch != 0L) ? liveViewEpoch : cur.dismissViewEpoch;
-                    nativeEventListener.onNativeEvent(id, cur.dismissHandlerId, eventCode,
+                long handlerId = cur.binds[TextMeasureCache.B_DISMISS];
+                if (nativeEventListener != null && handlerId != 0L) {
+                    long ep = (liveViewEpoch != 0L) ? liveViewEpoch : cur.binds[TextMeasureCache.B_DISMISS + 1];
+                    nativeEventListener.onNativeEvent(id, handlerId, eventCode,
                         (int) arg1U, arg2, (payload != null) ? payload : "", ep);
                 }
             }
@@ -1740,26 +1735,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 AndroidViewChromeStyle.updateZDirty(rec);
                 break;
             case AmProtocol.PROP_CHECKED:
-                if (v instanceof Switch) {
-                    ToggleState ts = rec.toggle;
-                    if (ts != null) {
-                        ts.committedChecked = (value != 0);
-                        ts.suppressCallback = true;
-                    }
-                    try {
-                        ((Switch) v).setChecked(value != 0);
-                    } finally {
-                        if (ts != null) {
-                            ts.suppressCallback = false;
-                        }
-                    }
-                }
+                setCommittedToggle(rec, value != 0, true);
                 break;
             case AmProtocol.PROP_ENABLED:
                 TextMeasureCache.propIntOp(rec.state, propId, value, 0, null);
                 if (rec.textField != null) {
-                    rec.textField.propEnabled = (value != 0);
-                    v.setEnabled(rec.textField.propEnabled && rec.textField.changeHandlerId != 0L);
+                    v.setEnabled(TextMeasureCache.textRevOp(rec.textField.rev, 4, value, 0L, 0L) == 1);
                 } else {
                     v.setEnabled(value != 0);
                     rec.setDirty(AndroidViewTypes.DIRTY_ENABLED, value == 0);
@@ -2110,27 +2091,22 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 rec.setDirty(AndroidViewTypes.DIRTY_TAP, handlerId != 0L
                     || (tapTarget instanceof PooledButton && ((PooledButton) tapTarget).defaultClickable));
                 if (rec.textField != null) {
-                    rec.textField.submitHandlerId = handlerId;
-                    rec.textField.submitViewEpoch = viewEpoch;
+                    TextMeasureCache.textRevOp(rec.textField.rev, 3, 1, handlerId, viewEpoch);
                 }
                 AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
                 break;
             }
             case AmProtocol.EV_LONG_PRESS:
-                rec.longPressHandlerId = handlerId;
-                rec.longPressViewEpoch = viewEpoch;
-                AndroidViewChromeStyle.updateWave3GestureTouchListener(id, rec, gestureHost);
-                break;
             case AmProtocol.EV_SWIPE:
-                rec.swipeHandlerId = handlerId;
-                rec.swipeViewEpoch = viewEpoch;
-                AndroidViewChromeStyle.updateWave3GestureTouchListener(id, rec, gestureHost);
-                break;
             case AmProtocol.EV_REFRESH:
-                rec.refreshHandlerId = handlerId;
-                rec.refreshViewEpoch = viewEpoch;
-                AndroidViewChromeStyle.updateWave3GestureTouchListener(id, rec, gestureHost);
+            case AmProtocol.EV_DISMISS_MODAL: {
+                /* am_sdk_s_gesture_op 1: 2 = dismiss stored, else 1 iff any gesture handler is still bound. */
+                int bound = TextMeasureCache.gestureOp(rec.binds, 1, eventKind, handlerId, viewEpoch, 0L, 0L, null);
+                if (bound == 0 || bound == 1) {
+                    AndroidViewChromeStyle.updateWave3GestureTouchListener(id, rec, bound == 1, gestureHost);
+                }
                 break;
+            }
             case AmProtocol.EV_SCROLL: {
                 AlienScrollView sv = rec.scrollView;
                 if (sv != null) {
@@ -2141,13 +2117,11 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.EV_TEXT_CHANGE: {
-                TextFieldState st = rec.textField;
-                if (st != null) {
-                    st.changeHandlerId = handlerId;
-                    st.viewEpoch = viewEpoch;
-                    if (v instanceof EditText) {
-                        v.setEnabled(st.propEnabled && handlerId != 0L);
-                    }
+                /* Stores the change binding; the field is enabled iff PROP_ENABLED and a handler is bound. */
+                int enabled = (rec.textField != null)
+                    ? TextMeasureCache.textRevOp(rec.textField.rev, 3, 0, handlerId, viewEpoch) : -1;
+                if (enabled >= 0 && v instanceof EditText) {
+                    v.setEnabled(enabled == 1);
                 }
                 break;
             }
@@ -2161,10 +2135,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 AndroidViewChromeStyle.applyWave3Accessibility(profile, rec);
                 break;
             }
-            case AmProtocol.EV_DISMISS_MODAL:
-                rec.dismissHandlerId = handlerId;
-                rec.dismissViewEpoch = (handlerId != 0L) ? viewEpoch : 1L;
-                break;
             default:
                 break;
         }
