@@ -511,9 +511,10 @@
              (w1b-r (rtbuild/emit-ptx-overlays-into "." tmp "w1b"))
              (w7a-r (rtbuild/emit-ptx-overlays-into "." tmp "w7a"))
              (w7c-r (rtbuild/emit-ptx-overlays-into "." tmp "w7c"))
-             (_wg (chk! (cat "build W2G/W2B1/W5A/W3/W1B/W7A/W7C leaves for UBSan host: " (str (cdr w2g-r)))
-                        (and (eq (car w2g-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7c-r) 'ok))))
-             (w2g-flags (append (cdr w2g-r) (append (cdr w2b1-r) (append (cdr w5a-r) (append (cdr w3-r) (append (cdr w1b-r) (append (cdr w7a-r) (cdr w7c-r))))))))
+             (w6p-r (rtbuild/emit-ptx-overlays-into "." tmp "w6-plan"))
+             (_wg (chk! (cat "build W2G/W2B1/W5A/W3/W1B/W7A/W7C/W6-Plan leaves for UBSan host: " (str (cdr w2g-r)))
+                        (and (eq (car w2g-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7c-r) 'ok) (eq (car w6p-r) 'ok))))
+             (w2g-flags (append (cdr w2g-r) (append (cdr w2b1-r) (append (cdr w5a-r) (append (cdr w3-r) (append (cdr w1b-r) (append (cdr w7a-r) (append (cdr w7c-r) (cdr w6p-r)))))))))
              (csrc (sh/path-join tmp "w2d_ubsan.c"))
              (exe (sh/path-join tmp "w2d_ubsan"))
              (_w (write-file csrc (ubsan-harness-src)))
@@ -554,16 +555,17 @@
          (w3 (rtbuild/emit-ptx-overlays-into "." tmp "w3"))
          (w1b (rtbuild/emit-ptx-overlays-into "." tmp "w1b"))
          (w7a (rtbuild/emit-ptx-overlays-into "." tmp "w7a"))
-         (w7c (rtbuild/emit-ptx-overlays-into "." tmp "w7c")))
-    (chk! "space-dir returned 51 leaf .o paths (6 W1B + 18 W2 + 3 W5A + 14 W3 + 5 W4 + 3 W7A + 2 W7C)" (fx= (len objs) 51))
+         (w7c (rtbuild/emit-ptx-overlays-into "." tmp "w7c"))
+         (w6p (rtbuild/emit-ptx-overlays-into "." tmp "w6-plan")))
+    (chk! "space-dir returned 55 leaf .o paths (6 W1B + 18 W2 + 3 W5A + 14 W3 + 5 W4 + 3 W7A + 2 W7C + 4 W6-Plan)" (fx= (len objs) 55))
     (chk! "space-dir paths preserved intact on disk" (all-objs-exist-with objs "space dir"))
-    (chk! "w2b1+w5a+w3+w1b+w7a+w7c leaves for standalone cpu daemon"
-          (and (eq (car w2b1) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7c) 'ok)))
+    (chk! "w2b1+w5a+w3+w1b+w7a+w7c+w6-plan leaves for standalone cpu daemon"
+          (and (eq (car w2b1) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7c) 'ok) (eq (car w6p) 'ok)))
     (let* ((cpu-exe (sh/path-join tmp "alien_ml_rt_plain_cpu"))
            (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                           "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
                                     (append (cdr w2b1)
-                                            (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7c) (list "-o" cpu-exe "-pthread" "-ldl" "-lm")))))))) ""))
+                                            (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7c) (append (cdr w6p) (list "-o" cpu-exe "-pthread" "-ldl" "-lm"))))))))) ""))
            (_c (chk! (cat "plain-C standalone alien_ml_rt.c build failed: " (at cr 2)) (fx= (at cr 0) 0)))
            (probe (sh/exec-cmd
                     (list "/bin/sh" "-c"
