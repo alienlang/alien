@@ -33,6 +33,7 @@
 (import browser.webauthn_v18 :as wa18)
 (import browser.webauthn_v18_autofill :as wa18af)
 (import browser.os_browser_v18 :as desk18)
+(import browser_test_helpers :only (rep-str u2 u3))
 
 (def- check ((ok bool) (name str) (p i64)) -> i64 !io
   (cond
@@ -40,12 +41,6 @@
     (ok (fx+ p 1))
     (t
      (progn (print (cat "[FAIL] test_browser_security_v18: " name "\n")) -1))))
-
-(def- u2 ((b0 i64) (b1 i64)) -> str
-  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) b0) b1)))
-
-(def- u3 ((b0 i64) (b1 i64) (b2 i64)) -> str
-  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) b0) b1) b2)))
 
 (def- u32-be ((v i64)) -> str
   (strbuf-to-str
@@ -823,23 +818,19 @@
                    "r1103-sec-ip-blocked-localhost-subdomains" p)))
     p))
 
-;; Repeat string `s` `n` times into a single string for bounded linear-time DoS regression checks.
-(def- rep-str-go ((s str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-go s (fx- n 1) (strbuf-push-str! sb s))))
-
 ;; Wrap `inner` in `depth` nested `for(const x of a){...}` frames to guard against exponential re-desugar.
 (def- wrap-for-const ((depth i64) (inner str)) -> str
   (if (fx<= depth 0) inner (cat "for(const x of a){" (wrap-for-const (fx- depth 1) inner) "}")))
 
 ;; Regression checks for linear-time ES6 for-of desugar, linear-time BiDi FSI resolution, and shift-rows bounds.
 (def- test-g7-dos-and-bounds-regressions ((p0 i64)) -> i64 (!io !try)
-  (let* ((pad (cat "/*" (rep-str-go "A" 16000 (strbuf-new 16000)) "*/function(){}"))
+  (let* ((pad (cat "/*" (rep-str "A" 16000 (strbuf-new 16000)) "*/function(){}"))
          (exp-src (wrap-for-const 10 pad))
          (t0 (sys-time-ns))
          (exp-r (es6/v18-es6-desugar exp-src))
          (exp-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
          (p (check (and (res/ok-p exp-r) (equal (res/ok-val exp-r) exp-src) (fx< exp-ms 200)) "es6-nested-const-forof-closure-linear" p0))
-         (unc-src (rep-str-go "for(var x of a){" 2000 (strbuf-new 32000)))
+         (unc-src (rep-str "for(var x of a){" 2000 (strbuf-new 32000)))
          (t1 (sys-time-ns))
          (unc-r (es6/v18-es6-desugar unc-src))
          (unc-ms (fx/ (fx- (sys-time-ns) t1) 1000000))
@@ -854,7 +845,7 @@
          ;; Outer FSI skips inner LRI..PDI containing Latin 'a', then sees Hebrew -> resolves RTL (level 1).
          (mix-rtl (bd18/v18-bidi-resolve-levels (cat fsi lri "a" pdi heb pdi) nil))
          (p (check (and (fx= (len mix-rtl) 6) (fx= (at mix-rtl 4) 1)) "bidi-fsi-nested-isolate-rtl-parity" p))
-         (fsi-4k (rep-str-go fsi 4000 (strbuf-new 12000)))
+         (fsi-4k (rep-str fsi 4000 (strbuf-new 12000)))
          (t2 (sys-time-ns))
          (fsi-lvs (bd18/v18-bidi-resolve-levels fsi-4k nil))
          (fsi-ms (fx/ (fx- (sys-time-ns) t2) 1000000))
