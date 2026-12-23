@@ -458,13 +458,19 @@
   (def- cells ((r (vec dbt/DbVal)) (i i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
     (if (fx= i (len r)) acc (cells r (fx+ i 1) (cons (at r i) acc))))
 
+  ;; Fast-path row concatenation for 2+2 rows; falls back to cells/reverse/apply vec.
+  (def- join-concat ((l (vec dbt/DbVal)) (r (vec dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (and (fx= (len l) 2) (fx= (len r) 2))
+      (vec (at l 0) (at l 1) (at r 0) (at r 1))
+      (apply vec (reverse (cells r 0 (cells l 0 nil))))))
+
   ;; Emit one row against a whole equal-key group, retaining duplicates.
-  (def- emit ((l (list dbt/DbVal)) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null rs) acc (emit l (cdr rs) (cons (apply vec (reverse (cells (car rs) 0 l))) acc))))
+  (def- emit ((l (vec dbt/DbVal)) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rs) acc (emit l (cdr rs) (cons (join-concat l (car rs)) acc))))
 
   ;; Generate the equal-key Cartesian product in the accumulating merge output.
   (def- product ((ls (list (vec dbt/DbVal))) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null ls) acc (product (cdr ls) rs (emit (cells (car ls) 0 nil) rs acc))))
+    (if (null ls) acc (product (cdr ls) rs (emit (car ls) rs acc))))
 
   ;; Exclude NULL and NaN keys without allocating the hash encoding.
   (def- joinable ((v dbt/DbVal)) -> bool
@@ -488,10 +494,27 @@
               (reverse (positions 0 (node-width b) (positions (node-width b) (node-width a) nil)))))
       (t (aq/aql-hash-join (aq/AqlInner) ls rs lk rk (node-width b)))))
 
+  ;; Find inclusive (lo . hi) DbInt bounds over column col of rows sorted ascending under aql-val-cmp, or nil if none.
+  (def- int-key-bounds ((rows (list (vec dbt/DbVal))) (col i64) (lo i64) (hi i64) (seen bool)) -> (? (pair i64 i64))
+    (if (null rows)
+      (if seen (cons lo hi) nil)
+      (match (at (car rows) col)
+        ((dbt/DbInt x) (int-key-bounds (cdr rows) col (if seen lo x) x t))
+        (_ (if seen (cons lo hi) (int-key-bounds (cdr rows) col lo hi nil))))))
+
   ;; Worklist items for O(1)-stack iterative execution of arbitrary-depth physical join trees.
   (data ExecWork
     (EwEval (n Node))
+    (EwMergePk (rb Relation) (lk i64) (rk i64))
     (EwJoin (a Node) (b Node) (lk (list i64)) (rk (list i64)) (merge bool) (swap bool)))
+
+  ;; True when b is a full-scan leaf whose ascending sort key matches rk (PK-aligned integer scan eligible for bounding).
+  (def- pk-scan-leaf-rel ((b Node) (rk i64)) -> (? Relation)
+    (if (not (fx= (node-sorted b) rk))
+      nil
+      (match (node-physical b)
+        ((Leaf rb (Scan)) rb)
+        (_ nil))))
 
   ;; Strictly self-tail-recursive physical tree executor (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- execute-loop ((snap st/DbSnap) (work (list ExecWork)) (vals (list (list (vec dbt/DbVal)))))
@@ -505,18 +528,62 @@
             (execute-loop snap (cdr work)
               (cons (aq/aql-filter (access-rows snap (relation-table r) a) (relation-where r)) vals)))
            ((Join a b lk rk merge swap)
-            (execute-loop snap (cons (EwEval a) (cons (EwEval b) (cons (EwJoin a b lk rk merge swap) (cdr work)))) vals))))
+            (let ((rb (if merge (pk-scan-leaf-rel b (car rk)) nil)))
+              (if (not (null rb))
+                (execute-loop snap (cons (EwEval a) (cons (EwMergePk rb (car lk) (car rk)) (cdr work))) vals)
+                (execute-loop snap (cons (EwEval a) (cons (EwEval b) (cons (EwJoin a b lk rk merge swap) (cdr work)))) vals))))))
+        ((EwMergePk rb lk rk)
+         (let* ((ls (car vals))
+                (bnds (if (null ls) nil (int-key-bounds ls lk 0 0 nil)))
+                (joined (if (null bnds)
+                          nil
+                          (let* ((rs0 (access-rows snap (relation-table rb) (UsePk (car bnds) (cdr bnds))))
+                                 (rs (aq/aql-filter rs0 (relation-where rb))))
+                            (merge-sorted ls rs lk rk nil)))))
+           (execute-loop snap (cdr work) (cons joined (cdr vals)))))
         ((EwJoin a b lk rk merge swap)
          (let ((rs (car vals)) (ls (car (cdr vals))))
            (execute-loop snap (cdr work) (cons (join-rows a b ls rs lk rk merge swap) (cdr (cdr vals)))))))))
+
+  ;; True when cols is the identity projection (0 1 .. w-1).
+  (def- id-proj-p ((cols (list i64)) (i i64) (w i64)) -> bool
+    (cond
+      ((null cols) (fx= i w))
+      ((fx= (car cols) i) (id-proj-p (cdr cols) (fx+ i 1) w))
+      (t nil)))
+
+  ;; True when every row in rows has exact width w (safe to skip identity projection without padding/truncating).
+  (def- rows-width-p ((rows (list (vec dbt/DbVal))) (w i64)) -> bool
+    (cond
+      ((null rows) t)
+      ((fx= (len (car rows)) w) (rows-width-p (cdr rows) w))
+      (t nil)))
+
+  ;; Fast single-row predicate check for PkLookup plans (inlines AqlTrue and DbInt AqlEq before aql-pred-eval).
+  (def- pred-ok-1 ((p aq/AqlPred) (row (vec dbt/DbVal))) -> bool
+    (match p
+      ((aq/AqlTrue) t)
+      ((aq/AqlEq c (dbt/DbInt tv))
+       (if (and (fx>= c 0) (fx< c (len row)))
+         (match (at row c) ((dbt/DbInt x) (fx= x tv)) (_ nil))
+         nil))
+      (_ (fx= (aq/aql-pred-eval p row) 1))))
 
   ;; Execute the physical tree against the root used to plan it (O(1)-stack iterative worklist).
   (def- execute ((snap st/DbSnap) (n Node)) -> (list (vec dbt/DbVal))
     (execute-loop snap (list (EwEval n)) nil))
 
-  ;; Execute a plan and project in logical column order via AQL.
+  ;; Execute a plan and project in logical column order via AQL (direct fast path for single-leaf PK lookup and identity proj).
   (def aql-opt-execute ((p Planned)) -> (list (vec dbt/DbVal))
-    (aq/aql-project (execute (planned-snap p) (planned-root p)) (planned-project p)))
+    (let* ((snap (planned-snap p)) (root (planned-root p)) (proj (planned-project p)) (w (node-width root))
+           (rows (match (node-physical root)
+                   ((Leaf r (UsePk lo hi))
+                    (if (fx= lo hi)
+                      (let ((row (aq/aql-pk snap (relation-table r) lo)))
+                        (if (or (null row) (not (pred-ok-1 (relation-where r) row))) nil (list row)))
+                      (execute snap root)))
+                   (_ (execute snap root)))))
+      (if (and (id-proj-p proj 0 w) (rows-width-p rows w)) rows (aq/aql-project rows proj))))
 
   ;; Estimate predicate selectivity against analyzed table statistics (used by opt-in multimodal planners).
   (def aql-opt-selectivity ((s AqlStats) (p aq/AqlPred)) -> f64
